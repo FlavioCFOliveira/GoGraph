@@ -1,0 +1,314 @@
+# Memory audit: `rmp graph serve` on the `gograph` graph (GoGraph v0.17.2)
+
+Task: rmp #3129, sprint #371. Opened 2026-11-12; the full-load measurements were taken on 2026-11-23.
+Scope: measurement only. No GoGraph code was changed.
+
+## Question and answer
+
+`rmp graph serve -r gograph` (Groadmap v1.21.0, GoGraph v0.17.2) held 12.7 GB RSS for a 2.2 GB
+snapshot. Where does every byte go?
+
+Opening an unmodified copy of the graph through Groadmap's own open path reproduces the live server
+exactly: physical footprint 10.3 GiB, peak 13.1 GiB (live server: 10.3 GB, peak 13.0 GB). The
+11,084,523,864 B footprint splits into:
+
+| Component | Bytes | Share of footprint |
+|---|---:|---:|
+| Live heap objects after GC | 4,340,200,296 | 39.2% |
+| Free space inside in-use heap spans (`/memory/classes/heap/unused`) | 4,046,408,856 | 36.5% |
+| Free heap pages Go cannot return to the OS (`/memory/classes/heap/free` after `debug.FreeOSMemory`) | 2,242,445,312 | 20.2% |
+| Go runtime metadata, stacks, other | 356,332,640 | 3.2% |
+| Unattributed residue | 99,136,760 | 0.9% |
+
+Only 39% of the footprint is live data. 57% is free memory that stays charged to the process. That
+free memory is what is left after the open allocates **218.6 GiB** in 47 s, 86% of it in one function.
+RSS (13,561,840 KB) is higher than the footprint because it also counts 2,691,612,672 B of pages Go
+has already released (`MADV_FREE_REUSABLE`, reported as "reclaimable" by `footprint`). The kernel
+takes those pages back when it needs them.
+
+## Causes ranked by bytes
+
+Shares are of the 10.32 GiB footprint, and of the live heap where a row is live data. The live rows
+come from the sampled heap profile (`inuse_space`, total 4,182.8 MiB against the exact HeapAlloc of
+4,139.2 MiB, +1.1% sampling error). Source locations are GoGraph v0.17.2 unless marked otherwise.
+
+| # | Cause | MiB | Footprint share | Live share | Location | Attribution |
+|---|---|---:|---:|---:|---|---|
+| 1 | Free space inside in-use spans, left by load-time garbage | 3,859.0 | 36.5% | — | garbage source: `graph/lpg/edge_property_column.go:539-565` (`edgePropCols.set`) | Size measured. The garbage source is measured (cause 1a); that this garbage produces the fragmentation is inferred. |
+| 2 | Per-handle edge property bags, replayed from `edgehandles.bin` | 2,372.8 | 22.4% | 56.7% | `graph/lpg/edge_handle_durable.go:590-616` | Measured |
+| 2a | — map tier: 9 properties per `GG_REL` edge exceed `smallBagMax = 8` (`propbag.go:94`), so every bag is promoted to a `map[PropertyKeyID]PropertyValue` | 1,245.6 | | | `graph/lpg/propbag.go:430` | Measured |
+| 2b | — the 8-record stream buffer, kept alive after promotion because the map values alias it | 779.5 | | | `graph/lpg/propbag.go:487` | Measured; the alias is documented at `propbag.go:433-435` |
+| 2c | — `map[edgeKey]instMap` per shard | 159.9 | | | `graph/lpg/edge_handle_durable.go:615` | Measured |
+| 2d | — boxed string headers created on promotion (`PropertyValue{kind, v any}`) | 118.5 | | | `graph/lpg/property.go:118` via `propbag.go:286` | Measured |
+| 2e | — per-handle `instMap` entries | 85.5 | | | `graph/lpg/instmap.go:129` | Measured |
+| 3 | Free heap pages that cannot be returned to the OS | 2,138.6 | 20.2% | — | Go 1.27.3 `src/runtime/mgcscavenge.go:744-751` | Size measured. Cause read from the runtime source and not measured separately: darwin/arm64 physical pages are 16 KiB and Go pages are 8 KiB, and the scavenger releases only aligned runs of 2 free pages. A free 8 KiB page next to an in-use page is never returned. |
+| 4 | Per-pair edge properties and node properties, replayed from `properties.bin` | 1,302.9 | 12.3% | 31.1% | `store/snapshot` `ApplyPropertiesToGraph` | Measured |
+| 4a | — decoded string values (`string(raw)` copy) | 776.7 | | | `store/snapshot/properties.go:1112` | Measured |
+| 4b | — per-pair columnar blocks | 353.4 | | | `graph/lpg/edge_property_column.go:541,563,723,1156,2008,2051` | Measured |
+| 4c | — node property bags (96 B per node property) | 163.3 | | | `graph/lpg/property.go:406` → `propbag.go` | Measured |
+| 5 | Go runtime metadata (mspan, GC, other), stacks | 339.8 | 3.2% | — | runtime | Measured |
+| 6 | Per-handle edge labels | 259.8 | 2.5% | 6.2% | `graph/lpg/edge_handle_durable.go:552`, `instmap.go` | Measured |
+| 7 | Edge-handle property values from the snapshot read, still referenced | 85.0 | 0.8% | 2.0% | `store/snapshot/edgehandles.go` `readEdgeHandleProp` → `properties.go:1112` | Size measured. The likely holder is the 9th property, which `propBag.set` stores straight into the map without copying (`propbag.go:482-485`). This is inferred from the code. |
+| 8 | Unattributed residue | 94.5 | 0.9% | — | — | See [Residue](#residue) |
+| 9 | Adjacency / CSR | 80.1 | 0.8% | 1.9% | `graph/adjlist/adjlist.go:980-999`, `reverse.go:134` | Measured |
+| 10 | Recovered indexes (hydrated by the Cypher engine) | 45.6 | 0.4% | 1.1% | `cypher` `hydrateRecoveredIndex`, `graph/index/hash/index.go:1159` | Measured |
+| 11 | Other live allocations (labels, mapper, constraints) | 36.5 | 0.3% | 0.9% | various | Measured |
+
+### Cause 1a: the load-time transient
+
+`graphstore.Open` allocates 223,805 MiB (218.6 GiB) in 516.9 M allocations and runs 58 GCs during the
+open. The `alloc_space` profile attributes **188.2 GiB (86.1%)** to `edgePropCols.set`
+(`graph/lpg/edge_property_column.go:539-565`). That block is immutable and holds one block per
+source node (file header, lines 14-23). Every per-pair property set clones the whole block of its
+source node (`clone` :723, `cloneCol` :1156) and then inserts into the cloned columns. One set
+therefore copies O(degree × keys) bytes, and replaying a source node copies O(degree² × keys).
+
+| Allocation site (flat) | GiB |
+|---|---:|
+| `insertStr` `edge_property_column.go:2110` | 41.9 |
+| `cloneStr` `:2008` | 39.0 |
+| `(*edgePropCols).clone` `:723` | 28.7 |
+| `cloneU64` `:2051` | 26.3 |
+| `insertI32` `:2103` | 20.1 |
+| `insertU64` `:2036` | 18.9 |
+| `cloneI32Idx` `:2146` | 11.4 |
+
+At the end of the open, HeapAlloc is 12,053 MiB, of which 7,914 MiB is garbage that has not yet been
+collected. HeapInuse peaks at 13,052 MiB, and the process footprint peaks at 14,050,404,696 B
+(`/usr/bin/time -l`). After GC, 3,859 MiB of free space remains scattered across spans that still
+hold live objects, and 2,139 MiB of free pages cannot be returned (cause 3).
+
+### Steady state against transient
+
+| Measurement (run 1) | MiB |
+|---|---:|
+| Load peak HeapInuse | 13,052.3 |
+| Load peak HeapAlloc | 12,052.3 |
+| Peak footprint (`/usr/bin/time -l`) | 13,399.5 |
+| HeapAlloc after `runtime.GC()` | 4,139.2 |
+| HeapInuse after GC | 7,998.1 |
+| HeapIdle after GC | 5,061.3 |
+| HeapReleased after `debug.FreeOSMemory()` | 2,922.7 |
+| Sys | 13,399.2 |
+| Footprint while held | 10,571.0 |
+| RSS while held | 13,244.0 |
+
+## Bytes per entity
+
+Graph inventory: 144,210 nodes and 1,967,993 edges. 1,941,380 edges (98.6%) are `GG_REL` with 9
+properties each. There are 17,528,679 per-handle edge properties, 17,529,369 per-pair edge
+properties and 1,783,570 node properties.
+
+| Metric | Bytes |
+|---|---:|
+| Footprint per edge | 5,632 |
+| Live heap per edge | 2,205 |
+| Per-handle edge property, resident (cause 2) | 141.9 per property, 1,264 per edge |
+| Per-pair edge property, resident (causes 4a + 4b) | 67.6 per property |
+| Node property, resident (cause 4c) | 96.0 per property, 1,188 per node |
+| Per-handle edge labels (cause 6) | 138.4 per edge |
+| Adjacency (cause 9) | 42.7 per edge |
+| Average edge property value on disk | 42.6 |
+
+## Duplication on disk and in memory
+
+Measured on 2026-11-12 (task #3129 work log) by a streaming parse of a copy of the snapshot. Format
+source: `store/snapshot/edgehandles.go:1-30`, `store/snapshot/properties.go:3-40`.
+
+* `edgehandles.bin` (975,373,067 B) repeats every edge property that `properties.bin`
+  (1,301,056,352 B) already stores per pair. 1,967,618 of 1,967,628 pairs have exactly one handle,
+  and for 1,967,394 of them the per-handle property multiset is identical to the per-pair one. Both
+  files carry 746.8 MB of edge property values.
+* The duplication carries over into memory. The same values are resident as per-handle bags (cause 2,
+  2,372.8 MiB) and as per-pair columns plus decoded strings (causes 4a and 4b, 1,130.1 MiB). Replaying
+  the per-pair copy also produces the load-time transient (cause 1a).
+
+## Residue
+
+Footprint 11,084,523,864 B minus Go-retained memory (`/memory/classes/total` 14,050,079,840 B minus
+`/memory/classes/heap/released` 3,064,692,736 B, which gives 10,985,387,104 B) leaves **99,136,760 B
+(0.9%)**. Of this, 89,820,064 B sits inside the `Untagged` (Go heap) region, whose dirty size is
+11,075,207,168 B. The rest is page tables (7.1 MB) and image data. The cause of the 89.8 MB is not
+established.
+
+## Reproducibility and variance
+
+Two full loads were run on fresh APFS clones (run 2 on a second clone):
+
+| Measurement | Run 1 | Run 2 |
+|---|---:|---:|
+| HeapAlloc after GC (MiB) | 4,139.2 | 4,139.1 |
+| HeapInuse after GC (MiB) | 7,998.1 | 7,917.4 |
+| Heap free not released (MiB) | 2,138.6 | 2,075.4 |
+| Sys − HeapReleased (MiB) | 10,476.5 | 10,326.8 |
+| TotalAlloc during open (MiB) | 223,805 | 223,804 |
+| Peak footprint (B) | 14,050,404,696 | 13,810,968,824 |
+
+The live heap and the allocation volume are deterministic. Figures that depend on fragmentation vary
+by 1-3% between runs.
+
+Cross-check against the fractional loads of 2026-11-12: those loads extrapolated a 4.9 GB live heap.
+The full load measures 4,139 MiB, 15.5% lower, because growth is sublinear. This refutes the numeric
+criterion of the task's hypothesis. The mechanism it proposed is confirmed: most of the footprint is
+fragmentation plus pages that are not returned.
+
+## Limits
+
+* The heap profile is sampled (`MemProfileRate` default, 512 KiB). Its rows carry about ±1% error
+  against the exact HeapAlloc.
+* The harness measures right after the open. A long-running server also allocates per statement; that
+  is outside this audit. The live server's footprint (10.3 GB, observed at 9 m 10 s uptime) matches
+  the harness, so statement traffic did not change the picture in that window.
+* Causes 1 (link to fragmentation), 3 (alignment mechanism) and 7 (holder) are attributed from code,
+  not by a differential experiment.
+* Measured on a real disk, not the RAM drive. Memory figures do not depend on the storage medium; the
+  open time (47 s) does.
+
+## Reproduce
+
+Environment: Apple M4, 10 cores, 32 GiB RAM, 16 KiB pages, macOS 27.2.1, go1.27.3 (the toolchain
+`rmp` v1.21.0 is built with). `GOGC`, `GOMEMLIMIT` and `GODEBUG` are unset, as in the live server.
+A full load needs about 14 GB of free memory; check `memory_pressure` first.
+
+```sh
+W=/path/to/scratch          # any scratch directory on disk
+mkdir -p $W/runs
+
+# 1. An APFS clone of the graph. Never point the harness at ~/.roadmaps/<name>/graph itself.
+cp -c -R ~/.roadmaps/gograph/graph $W/graphcopy
+
+# 2. Groadmap v1.21.0 source (origin f5526d71). It requires GoGraph v0.17.2,
+#    h1:E0A2wK9JME5yPm1o9uZHKrSCM0mSO5kYavOqq3EtTug=, the same module hash as the rmp binary.
+#    The harness lives inside the module because graphstore is an internal package.
+D=$(go mod download -json github.com/FlavioCFOliveira/Groadmap@v1.21.0 | sed -n 's/.*"Dir": "\(.*\)".*/\1/p')
+cp -R "$D" $W/groadmap && chmod -R u+w $W/groadmap
+mkdir -p $W/groadmap/cmd/gograph-memaudit-harness
+# write main.go below into that directory, then:
+(cd $W/groadmap && GOTOOLCHAIN=go1.27.3 go build -o $W/gograph-memaudit-harness ./cmd/gograph-memaudit-harness)
+
+# 3. Full load. While READY is held, capture the process from another shell.
+/usr/bin/time -l $W/gograph-memaudit-harness -dir $W/graphcopy -out $W/runs/full1 -hold 240s > $W/runs/full1.log 2>&1
+#   vmmap --summary <pid>;  footprint <pid>;  footprint --json $W/runs/fp.json <pid>
+
+# 4. Profiles.
+go tool pprof -sample_index=inuse_space -top -nodefraction=0 $W/runs/full1/heap.pprof
+go tool pprof -sample_index=inuse_space -top -lines -nodefraction=0 $W/runs/full1/heap.pprof
+go tool pprof -sample_index=inuse_space -top -cum -nodefraction=0 $W/runs/full1/heap.pprof
+go tool pprof -sample_index=alloc_space -top -lines -nodefraction=0 $W/runs/full1/heap.pprof
+```
+
+Harness (`cmd/gograph-memaudit-harness/main.go`):
+
+```go
+// Command gograph-memaudit-harness opens a Groadmap graph directory through
+// the production open path (internal/graphstore.Open) and reports memory.
+package main
+
+import (
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"runtime/debug"
+	"runtime/metrics"
+	"runtime/pprof"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"github.com/FlavioCFOliveira/Groadmap/internal/graphstore"
+)
+
+const mb = 1 << 20
+
+func ms(tag string) runtime.MemStats {
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	fmt.Printf("%-16s HeapAlloc=%.1fMB HeapInuse=%.1fMB HeapIdle=%.1fMB HeapReleased=%.1fMB HeapSys=%.1fMB Sys=%.1fMB StackInuse=%.1fMB MSpanInuse=%.1fMB GCSys=%.1fMB OtherSys=%.1fMB HeapObjects=%d NumGC=%d TotalAlloc=%.1fMB Mallocs=%d\n",
+		tag, f(m.HeapAlloc), f(m.HeapInuse), f(m.HeapIdle), f(m.HeapReleased), f(m.HeapSys), f(m.Sys),
+		f(m.StackInuse), f(m.MSpanInuse), f(m.GCSys), f(m.OtherSys), m.HeapObjects, m.NumGC, f(m.TotalAlloc), m.Mallocs)
+	return m
+}
+
+func f(v uint64) float64 { return float64(v) / mb }
+
+func maxRSS() float64 {
+	var ru syscall.Rusage
+	_ = syscall.Getrusage(syscall.RUSAGE_SELF, &ru)
+	return float64(ru.Maxrss) / mb // bytes on darwin
+}
+
+func dumpMetrics(path string) {
+	descs := metrics.All()
+	s := make([]metrics.Sample, 0, len(descs))
+	for _, d := range descs {
+		if d.Kind == metrics.KindUint64 {
+			s = append(s, metrics.Sample{Name: d.Name})
+		}
+	}
+	metrics.Read(s)
+	fh, _ := os.Create(path)
+	defer fh.Close()
+	for _, x := range s {
+		fmt.Fprintf(fh, "%s %d\n", x.Name, x.Value.Uint64())
+	}
+}
+
+func main() {
+	dir := flag.String("dir", "", "graph directory (a clone)")
+	out := flag.String("out", "", "output directory")
+	hold := flag.Duration("hold", 0, "keep the loaded store alive this long (for vmmap/footprint)")
+	flag.Parse()
+	_ = os.MkdirAll(*out, 0o755)
+	fmt.Printf("pid=%d go=%s GOGC=%q GOMEMLIMIT=%q\n", os.Getpid(), runtime.Version(), os.Getenv("GOGC"), os.Getenv("GOMEMLIMIT"))
+
+	// Load-time sampler: peak HeapInuse / HeapAlloc / HeapSys every 50 ms.
+	var stop atomic.Bool
+	var pkInuse, pkAlloc, pkSys uint64
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for !stop.Load() {
+			var m runtime.MemStats
+			runtime.ReadMemStats(&m)
+			pkInuse, pkAlloc, pkSys = max(pkInuse, m.HeapInuse), max(pkAlloc, m.HeapAlloc), max(pkSys, m.HeapSys)
+			time.Sleep(50 * time.Millisecond)
+		}
+	}()
+
+	ms("before-open")
+	t0 := time.Now()
+	st, err := graphstore.Open(*dir)
+	if err != nil {
+		fmt.Println("open:", err)
+		os.Exit(1)
+	}
+	el := time.Since(t0)
+	stop.Store(true)
+	<-done
+	fmt.Printf("open-elapsed=%s liveOrder=%d\n", el, st.Graph().LiveOrder())
+	fmt.Printf("load-peak HeapInuse=%.1fMB HeapAlloc=%.1fMB HeapSys=%.1fMB maxRSS=%.1fMB\n", f(pkInuse), f(pkAlloc), f(pkSys), maxRSS())
+	ms("after-open")
+	dumpMetrics(filepath.Join(*out, "metrics-after-open.txt"))
+
+	runtime.GC()
+	ms("after-GC")
+	if fh, err := os.Create(filepath.Join(*out, "heap.pprof")); err == nil {
+		_ = pprof.Lookup("heap").WriteTo(fh, 0) // reflects the GC just completed
+		fh.Close()
+	}
+	debug.FreeOSMemory()
+	ms("after-FreeOSMem")
+	dumpMetrics(filepath.Join(*out, "metrics-after-free.txt"))
+	fmt.Printf("maxRSS=%.1fMB\n", maxRSS())
+	fmt.Println("READY")
+	time.Sleep(*hold)
+	ms("after-hold")
+	runtime.KeepAlive(st)
+}
+```
+
+The harness prints `MB` for binary megabytes (MiB). The process does not call `Close`, so the clone is
+left as it was found; run 1's clone was verified to have the same file sizes and mtimes as the source
+after the open.
