@@ -152,6 +152,44 @@ The full load measures 4,139 MiB, 15.5% lower, because growth is sublinear. This
 criterion of the task's hypothesis. The mechanism it proposed is confirmed: most of the footprint is
 fragmentation plus pages that are not returned.
 
+## Follow-up: rmp #3130, per-pair column clone removed
+
+Measured on 2026-11-23 with the same harness, built against the working tree that contains the fix
+(a copy of the Groadmap module with a `replace` directive), on a fresh APFS clone, go1.27.3.
+
+The fix: `ApplyPropertiesToGraph` (`store/snapshot/properties.go`) now hands the records of each
+source node to `lpg.Graph.RestoreEdgeProperties` as one run. That method rebuilds the node's columnar
+block once with `edgePropColsBuilder` (`graph/lpg/edge_property_column.go`), which copies each column
+at most once and writes the rest of the run into that private copy. `edgePropCols.set` is now a
+one-set builder run, so online writes keep the same copy-on-write path. The on-disk format is
+unchanged.
+
+| Measurement | Before (run 1) | After | Change |
+|---|---:|---:|---:|
+| TotalAlloc during open (MiB) | 223,805 | 29,060 | −87.0% |
+| `edgePropCols` path, `alloc_space` cumulative | 188.2 GiB | 1.08 GiB | −99.4% |
+| HeapAlloc after GC (MiB) | 4,139.2 | 4,199.9 | +1.47% |
+| HeapInuse after GC (MiB) | 7,998.1 | 7,765.1 | −2.9% |
+| Load peak HeapInuse (MiB) | 13,052.3 | 13,148.3 | +0.7% |
+| Footprint while held (B) | 11,084,523,864 | 11,047,283,104 | −0.3% |
+| Peak footprint (B, `/usr/bin/time -l`) | 14,050,404,696 | 14,271,097,416 | +1.6% |
+| Open time (s) | 47 | 24.8 | −47% |
+
+The footprint did not fall. Removing 86% of the open's allocations left the footprint, the load peak
+and the free space inside spans where they were. The inference in cause 1, that this garbage source
+produces the fragmentation, is therefore **refuted**. The remaining 29,060 MiB of `alloc_space` is:
+
+| Allocation path (cumulative) | MiB |
+|---|---:|
+| Per-handle bags: `SetEdgePropertyByHandleID` → `pushHandlePropVersion` (`clonePropBag`, `propBag.set`, `promote`) | 9,656 |
+| Snapshot decode: `ReadProperties` 5,827 and `ReadEdgeHandles` 3,678 | 9,798 |
+| Edge labels: `ApplyLabelsToGraph` → `SetEdgeRelTypeAtSlotByID` → `adjlist.setEdgeLabelSlotsAtTx` | 5,132 |
+| Per-pair edge properties: `ApplyPropertiesToGraph`, including `edgePropColsBuilder.set` 1,106 | 2,665 |
+| `mvcc.NewCommitInfo`, one per direct write | 774 |
+
+The decoded snapshot readback is held live for the whole apply phase. That it drives the 13.1 GiB
+peak and the fragmentation is plausible but not measured differentially.
+
 ## Limits
 
 * The heap profile is sampled (`MemProfileRate` default, 512 KiB). Its rows carry about ±1% error

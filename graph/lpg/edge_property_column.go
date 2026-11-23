@@ -537,8 +537,107 @@ func (c *edgePropCols) lenOrZero() int {
 // that slot in every other column, then writes the new value. This reproduces
 // the old single-PropertyValue-per-key bag semantics exactly.
 func (c *edgePropCols) set(keyID PropertyKeyID, slot, length int, v PropertyValue) *edgePropCols {
+	b := newEdgePropColsBuilder(c, length)
+	b.set(keyID, slot, v)
+	return b.block()
+}
+
+// edgePropColsBuilder applies a run of per-slot sets to ONE private copy of a
+// block and yields the result as a new block, leaving the source block
+// untouched. It is the single implementation of [edgePropCols.set]: a one-set
+// run is exactly the copy-on-write set, and a longer run reaches the same final
+// block as the same sets applied one [edgePropCols.set] at a time.
+//
+// The difference is cost. [edgePropCols.set] copies the block's column slice
+// and the whole target column on every call, so n sets on a column of d slots
+// copy O(n·d) cells: a source node replayed pair by pair at load costs
+// O(degree²·keys) bytes (rmp #3130 measured 188 GiB of such garbage to build a
+// 4 GiB heap). The builder copies the column slice once, on the first set, and
+// each column at most once, on the first set that touches it; later sets write
+// into that private copy in place, so a run costs O(degree·keys).
+//
+// In-place writes are safe because nothing outside the builder can reach the
+// copy: the source block's backings are never written (a column is copied
+// before its first write), and the built block is published only after the
+// run, by the caller's single atomic store. A builder is therefore used under
+// the adjacency shard write lock, inside one [adjlist.AdjList.UpdateEntryAux]
+// transform, and is not safe for concurrent use.
+type edgePropColsBuilder struct {
+	base *edgePropCols
+	out  *edgePropCols // nil until the first set
+	// ownedLo has bit i set when out.cols[i] owns its backings (i < 64);
+	// ownedHi holds the same flag for i >= 64 and stays nil below that, so a
+	// one-set run allocates nothing for ownership tracking.
+	ownedLo uint64
+	ownedHi []bool
+	length  int
+}
+
+// newEdgePropColsBuilder returns a builder over base for a block spanning
+// length slots. base may be nil. Nothing is copied until the first set.
+func newEdgePropColsBuilder(base *edgePropCols, length int) edgePropColsBuilder {
+	return edgePropColsBuilder{base: base, length: length}
+}
+
+// block returns the built block, or the source block when no set was applied.
+func (b *edgePropColsBuilder) block() *edgePropCols {
+	if b.out == nil {
+		return b.base
+	}
+	return b.out
+}
+
+// changed reports whether at least one set was applied.
+func (b *edgePropColsBuilder) changed() bool { return b.out != nil }
+
+func (b *edgePropColsBuilder) owned(i int) bool {
+	if i < 64 {
+		return b.ownedLo&(1<<uint(i)) != 0
+	}
+	return i-64 < len(b.ownedHi) && b.ownedHi[i-64]
+}
+
+func (b *edgePropColsBuilder) markOwned(i int, v bool) {
+	if i < 64 {
+		if v {
+			b.ownedLo |= 1 << uint(i)
+		} else {
+			b.ownedLo &^= 1 << uint(i)
+		}
+		return
+	}
+	for len(b.ownedHi) <= i-64 {
+		b.ownedHi = append(b.ownedHi, false)
+	}
+	b.ownedHi[i-64] = v
+}
+
+// own makes out.cols[i] writable: it copies the column on its first write and
+// is a no-op afterwards.
+func (b *edgePropColsBuilder) own(i int) {
+	if !b.owned(i) {
+		b.out.cols[i] = b.out.cols[i].cloneCol()
+		b.markOwned(i, true)
+	}
+}
+
+// set records v for keyID on slot, with the semantics documented on
+// [edgePropCols.set].
+//
+// One live value per (slot, key): a key may carry different kinds across
+// different slots (openCypher allows this), so the block stores at most one
+// column per (key, kind). But on a SINGLE slot a key has at most one value —
+// last write wins regardless of kind. So a set that lands on a slot already
+// carrying keyID under a DIFFERENT kind-column first clears keyID's presence on
+// that slot in every other column, then writes the new value.
+func (b *edgePropColsBuilder) set(keyID PropertyKeyID, slot int, v PropertyValue) {
+	if b.out == nil {
+		// clone gives a fresh cols slice whose elements still alias the source
+		// block's immutable backings; own copies each one before its first write.
+		b.out = b.base.clone(b.length)
+	}
+	out := b.out
 	kind, days, _ := classify(v)
-	out := c.clone(length)
 	// Clear keyID on this slot in every column of a DIFFERENT kind, so the slot
 	// ends up carrying the new value under exactly one column (last-write-wins).
 	// In the common single-kind-per-key case nothing is cleared.
@@ -548,7 +647,7 @@ func (c *edgePropCols) set(keyID PropertyKeyID, slot, length int, v PropertyValu
 			continue
 		}
 		if out.cols[i].slotValid(slot) {
-			out.cols[i] = out.cols[i].cloneCol()
+			b.own(i)
 			out.cols[i].clearSlot(slot)
 			out.cols[i] = out.cols[i].reshaped() // fill dropped: may demote to sparse
 			clearedOther = true
@@ -557,12 +656,14 @@ func (c *edgePropCols) set(keyID PropertyKeyID, slot, length int, v PropertyValu
 	ci := out.columnIndex(keyID, kind)
 	if ci < 0 {
 		// New (key, kind) column: newColumn picks the representation for a
-		// single-slot fill, then setSlot writes the first value.
-		col := newColumn(keyID, kind, length)
+		// single-slot fill, then setSlot writes the first value. The column is
+		// freshly allocated, so it is owned from the start.
+		col := newColumn(keyID, kind, b.length)
 		col.setSlot(slot, v, days)
 		out.cols = append(out.cols, col.reshaped())
+		b.markOwned(len(out.cols)-1, true)
 	} else {
-		out.cols[ci] = out.cols[ci].cloneCol()
+		b.own(ci)
 		out.cols[ci].setSlot(slot, v, days)
 		out.cols[ci] = out.cols[ci].reshaped() // fill rose: may promote to dense
 	}
@@ -571,9 +672,28 @@ func (c *edgePropCols) set(keyID PropertyKeyID, slot, length int, v PropertyValu
 	// empty husk behind (which would also break the cardinality oracle). Only
 	// needed when a cross-kind clear actually happened.
 	if clearedOther {
-		out.dropEmptyColumns()
+		b.dropEmptyColumns()
 	}
-	return out
+}
+
+// dropEmptyColumns is [edgePropCols.dropEmptyColumns] on the builder's private
+// block, compacting the ownership flags in step with the columns.
+func (b *edgePropColsBuilder) dropEmptyColumns() {
+	c := b.out
+	w := 0
+	for i := range c.cols {
+		if c.cols[i].nonEmpty() {
+			o := b.owned(i)
+			c.cols[w] = c.cols[i]
+			b.markOwned(w, o)
+			w++
+		}
+	}
+	for i := w; i < len(c.cols); i++ {
+		b.markOwned(i, false)
+	}
+	clear(c.cols[w:]) // release the dropped columns' backings
+	c.cols = c.cols[:w]
 }
 
 // del returns a new block equal to c but with the value for keyID cleared on

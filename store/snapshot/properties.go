@@ -62,6 +62,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgrestore"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
@@ -1261,6 +1262,33 @@ func ApplyPropertiesToGraph[N comparable, W any](g *lpg.Graph[N, W], rb Properti
 			return fmt.Errorf("snapshot.ApplyPropertiesToGraph: SetNodeProperty: %w", err)
 		}
 	}
+	// Edge properties are applied one source node at a time (rmp #3130). The
+	// writer emits every record of a source contiguously
+	// ([collectEdgePropertyRecords]), so consecutive records with the same
+	// source form a run, and the run is handed whole to lpg's bulk restore
+	// through [lpgrestore.RestoreEdgeProperties] (module-private, not public
+	// API): it rebuilds the source's columnar block once instead of once per
+	// record, which copied the block O(degree²·keys) bytes per source. Runs are
+	// correct whatever the record order: a record of another source closes the
+	// run, and records of one source keep their file order inside each run, so
+	// the result equals one SetEdgeProperty per record in file order.
+	var (
+		run    []lpgrestore.EdgeProperty[lpg.PropertyValue]
+		runSrc graph.NodeID
+	)
+	flush := func() {
+		if len(run) == 0 {
+			return
+		}
+		// No schema validator during snapshot restore, and no concurrent
+		// transaction, so no refusal is expected; one would leave the run
+		// unapplied, exactly as the per-record call this replaces ignored its
+		// error.
+		_ = lpgrestore.RestoreEdgeProperties(g, runSrc, run)
+		clear(run) // drop the decoded values' references before reuse
+		run = run[:0]
+	}
+	defer flush()
 	for i := range rb.EdgeProperties {
 		ep := &rb.EdgeProperties[i]
 		if uint64(ep.KeyIdx) >= uint64(len(rb.Keys)) {
@@ -1286,7 +1314,22 @@ func ApplyPropertiesToGraph[N comparable, W any](g *lpg.Graph[N, W], rb Properti
 			metrics.IncCounter("store.snapshot.ApplyProperties.unresolved", 1)
 			continue
 		}
-		_ = g.SetEdgeProperty(srcN, dstN, rb.Keys[ep.KeyIdx], v) // no schema validator during snapshot restore
+		// The ids SetEdgeProperty(srcN, dstN, …) would write through: the
+		// mapper's forward lookups of the resolved keys. A key that does not
+		// look up was a no-op there and is skipped here.
+		srcID, ok := adj.Mapper().Lookup(srcN)
+		if !ok {
+			continue
+		}
+		dstID, ok := adj.Mapper().Lookup(dstN)
+		if !ok {
+			continue
+		}
+		if srcID != runSrc {
+			flush()
+			runSrc = srcID
+		}
+		run = append(run, lpgrestore.EdgeProperty[lpg.PropertyValue]{Dst: dstID, Key: rb.Keys[ep.KeyIdx], Value: v})
 	}
 	return nil
 }
