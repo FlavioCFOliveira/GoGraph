@@ -349,6 +349,42 @@ buffer would address it (**inferred**). Lowering the live heap itself is the sub
   `fileSystem` abstraction, skips the pre-image unconditionally, and was checked for equivalence only
   by re-serialisation.
 
+## Follow-up: rmp #3133, per-slot label column copy removed
+
+Measured on 2026-11-23 with the same harness, built against the working tree that contains the fix,
+on fresh APFS clones of the same graph copy, go1.27.3 (run r2). A second run built with go1.27.4 (r1)
+gave the same allocation figures.
+
+The cause: `ApplyLabelsToGraph` (`store/snapshot/labels.go`) called
+`lpg.Graph.SetEdgeRelTypeAtSlotByID` once per per-slot record. Each call reached
+`adjlist.setEdgeLabelSlotsAtTx` (`graph/adjlist/adjlist.go`), which copies the node's whole label
+column, so a node of degree d cost O(d²) bytes during the open.
+
+The fix: `ApplyLabelsToGraph` hands the consecutive per-slot records of each source node to an
+unexported lpg restore as one run, through `internal/lpgrestore`. The restore resolves every record's
+canonical ordinal and makes one adjacency write for the run: an unexported adjlist method, reached
+through the same package, copies the label column once, applies the per-record rule (free slot: write;
+same type: no-op; other type: spill to the pair's overflow list) and publishes once. The result equals
+one `SetEdgeRelTypeAtSlotByID` per record in file order. Online label writes are unchanged, no API is
+exported, and the on-disk format is unchanged.
+
+| Measurement | Before (#3130 run) | After (r2) | Change |
+|---|---:|---:|---:|
+| `adjlist.setEdgeLabelSlotsAtTx`, `alloc_space` cumulative (MiB) | 5,131.9 | 0 | −100% |
+| Label column copies in the new adjlist write (MiB) | — | 19.0 | — |
+| Per-slot restore path, cumulative (MiB) | 5,184.9 | 80.3 | −98.5% |
+| `ApplyLabelsToGraph`, cumulative (MiB) | 5,213.2 | 113.8 | −97.8% |
+| TotalAlloc during open (MiB) | 29,059.7 | 23,919.7 | −17.7% |
+| HeapAlloc after GC (MiB) | 4,199.9 | 4,199.9 | 0.0% |
+| Load peak HeapAlloc (MiB) | 12,681.7 | 12,853.5 | +1.4% |
+| Peak footprint (B, `/usr/bin/time -l`) | 14,271,097,416 | 14,438,034,064 | +1.2% |
+| Open time (s) | 24.8 | 23.2 | −6.5% |
+
+The live heap is unchanged, as expected for garbage that died at once. The load peak and the peak
+footprint did not fall: the open ran one collection fewer (17 against 18), and the peak moves with GC
+timing (**inferred**; one run per configuration). Of the 80.3 MiB that remain on the restore path,
+54.7 MiB are the per-run record slices of the lpg restore.
+
 ## Limits
 
 * The heap profile is sampled (`MemProfileRate` default, 512 KiB). Its rows carry about ±1% error

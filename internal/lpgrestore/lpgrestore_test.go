@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
+	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 )
 
 // withRegistration runs f with restore set to fn and puts the previous value
@@ -57,4 +58,52 @@ func TestRestoreEdgeProperties_ProgrammingErrorsPanic(t *testing.T) {
 		mustPanic(t, "value type mismatch", func() { _ = RestoreEdgeProperties[int](nil, 0, nil) })
 		mustPanic(t, "second Register", func() { Register(fn) })
 	})
+}
+
+// TestRestoreEdgeRelTypeSlots_Routes pins that the call reaches the registered
+// function with its arguments and returns its results unchanged, and that a
+// missing or second registration panics.
+func TestRestoreEdgeRelTypeSlots_Routes(t *testing.T) {
+	prev := relTypeSlots
+	defer func() { relTypeSlots = prev }()
+
+	relTypeSlots = nil
+	mustPanic(t, "unregistered", func() { _, _ = RestoreEdgeRelTypeSlots(nil, 0, nil) })
+
+	want := errors.New("refused")
+	var gotSrc graph.NodeID
+	var gotLen int
+	fn := func(g any, src graph.NodeID, recs []EdgeSlotRelType) (int, error) {
+		gotSrc, gotLen = src, len(recs)
+		return 3, want
+	}
+	RegisterRelTypeSlots(fn)
+	missing, err := RestoreEdgeRelTypeSlots(struct{}{}, 9, []EdgeSlotRelType{{Name: "A"}, {Name: "B"}})
+	if !errors.Is(err, want) || missing != 3 || gotSrc != 9 || gotLen != 2 {
+		t.Fatalf("missing=%d err=%v src=%d len=%d", missing, err, gotSrc, gotLen)
+	}
+	mustPanic(t, "second RegisterRelTypeSlots", func() { RegisterRelTypeSlots(fn) })
+}
+
+// TestSetEdgeLabelSlotsIfFree_Routes pins the same for the label-slot write.
+func TestSetEdgeLabelSlotsIfFree_Routes(t *testing.T) {
+	prev := labelSlots
+	defer func() { labelSlots = prev }()
+
+	labelSlots = nil
+	mustPanic(t, "unregistered", func() { _, _ = SetEdgeLabelSlotsIfFree(nil, 0, nil, mvcc.Tx{}) })
+
+	want := errors.New("refused")
+	var gotSrc graph.NodeID
+	var gotLen int
+	fn := func(adj any, src graph.NodeID, writes []LabelSlot, tx mvcc.Tx) (int, error) {
+		gotSrc, gotLen = src, len(writes)
+		return 1, want
+	}
+	RegisterLabelSlots(fn)
+	n, err := SetEdgeLabelSlotsIfFree(struct{}{}, 4, []LabelSlot{{Idx: 0}}, mvcc.Tx{})
+	if !errors.Is(err, want) || n != 1 || gotSrc != 4 || gotLen != 1 {
+		t.Fatalf("n=%d err=%v src=%d len=%d", n, err, gotSrc, gotLen)
+	}
+	mustPanic(t, "second RegisterLabelSlots", func() { RegisterLabelSlots(fn) })
 }
