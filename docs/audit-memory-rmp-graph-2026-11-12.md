@@ -190,6 +190,165 @@ produces the fragmentation, is therefore **refuted**. The remaining 29,060 MiB o
 The decoded snapshot readback is held live for the whole apply phase. That it drives the 13.1 GiB
 peak and the fragmentation is plausible but not measured differentially.
 
+## Follow-up: rmp #3132, what holds the open peak and the post-open free space
+
+Measured on 2026-11-23 at HEAD `531297bd` (the #3130 fix applied), go1.27.3, on fresh APFS clones of
+the same graph copy. Every figure below comes from a run; nothing is attributed by reading code alone.
+Each row is marked **measured** (a profile, a span probe or a differential run shows it) or
+**inferred**.
+
+### Method
+
+* A scratch copy of the GoGraph tree adds a hook after each open phase: snapshot decode
+  (`LoadSnapshot`), mapper and CSR, labels, properties, edge handles, WAL replay, the end of
+  `recovery.openCodec`, and in Groadmap's `graphstore.Open` after `openWAL`, `NewStore` and the Cypher
+  engine (index hydration). At each hook the harness records `runtime.MemStats`, `runtime/metrics` and
+  a span probe. With `-gcphase` it also forces `runtime.GC()` and writes a heap profile.
+* The span probe is a function added to a scratch copy of the go1.27.3 runtime. With the world
+  stopped it walks every in-use span and reports, per span class, the pages, slots and allocated slots.
+  It also counts free 8 KiB pages whose 16 KiB physical page partner holds an in-use span.
+* Differential runs use the same binary, switched by environment variable in the scratch copy:
+  D1 clears each snapshot readback after its apply; D2 skips the per-handle MVCC pre-image
+  (`pushHandlePropVersion`) on the restore path; D4 copies restored per-handle string values;
+  S streams `properties.bin` and `edgehandles.bin` in chunks of 65,536 records instead of materialising
+  them; G sets `GOGC`; SC forces `runtime.GC()` every N streamed chunks.
+* Noise floor, two baseline runs (N1, N2): HeapInuse after GC differs by 2.0%, stranded pages by 5.1%,
+  peak HeapInuse by 2.8%. The live heap after GC is 4,199-4,202 MiB in every run, whatever the switch.
+
+### The open, phase by phase
+
+Natural run N1 (no forced GC). Peak HeapInuse is 13,739.5 MiB at t = 23.2 s, **inside the edge-handle
+apply**. Peak footprint (`/usr/bin/time -l`) is 14,876,077,000 B.
+
+| Phase end | t (s) | HeapAlloc MiB | HeapInuse MiB | Live after forced GC (run G1) MiB | In-span free after forced GC (G1) MiB |
+|---|---:|---:|---:|---:|---:|
+| Decode (`LoadSnapshot`) | 4.98 | 4,982.7 | 5,127.1 | 4,571.0 | 445.2 |
+| Mapper and CSR | 6.11 | 5,629.5 | 5,788.4 | 4,679.1 | 519.4 |
+| Labels | 7.94 | 8,276.1 | 8,765.2 | 4,702.6 | 554.6 |
+| Properties | 16.73 | 6,835.8 | 7,155.8 | 6,014.5 | 563.5 |
+| Edge handles | 23.99 | 9,532.0 | 11,721.0 | **8,636.1** | **2,500.3** |
+| WAL replay | 24.02 | 9,557.0 | 11,743.7 | 8,636.1 | 2,500.1 |
+| End of `openCodec` (readback dead) | 24.04 | 9,557.1 | 11,743.7 | **4,171.8** | **3,507.8** |
+| Engine (index hydration) | 24.68 | 9,756.1 | 11,925.9 | 4,216.3 | 3,491.4 |
+| After `runtime.GC()` | 25.17 | 4,202.2 | 8,010.2 | 4,200.6 | 3,491.4 |
+
+The WAL replay costs 0.03 s and 24.9 MiB of allocation and adds no free space: the store is already
+consolidated, and everything below is produced by restoring the snapshot itself.
+
+### What holds the peak
+
+At the peak the heap holds three things (run N2: peak HeapInuse 13,361.6 MiB, HeapAlloc 12,892.0 MiB):
+
+| Holder | MiB | Share of peak HeapInuse | Location | Attribution |
+|---|---:|---:|---|---|
+| Live graph structures built so far | 4,172 | 31% | per-handle bags, per-pair columns, adjacency (see causes 2, 4, 6, 9 above) | Measured (G1 profile at the edge-handle hook, minus the readback) |
+| **Snapshot readback, still referenced** | **4,464** | **33%** | `snapshot.LoadedSnapshot` held by `openCodec` (`store/recovery/recovery.go`) until it returns | Measured (G1: live heap falls by 4,464 MiB when `openCodec` returns) |
+| — `ReadEdgeHandles`: one `map[string]PropertyValue` per record | 1,466.9 | | `store/snapshot/edgehandles.go:510` | Measured (G1 profile) |
+| — `ReadProperties`: one value buffer per record | 917.9 | | `store/snapshot/properties.go:973` | Measured |
+| — `ReadProperties`: the `[]EdgePropertyEntry` slice | 874.0 | | `store/snapshot/properties.go:941` | Measured |
+| — of the readback above, the properties and labels readback held **past its last use** | 1,948.7 | | `ReadProperties` 1,899.6 + `ReadLabels` 49.1, still live at the edge-handle hook after their applies ended | Measured (G1 profile at hook 06) |
+| Garbage not yet collected | ~4,256 | 32% | allocation churn of the edge-handle apply (see the in-span table) | Measured as peak HeapAlloc minus live heap at that phase |
+| Free space inside in-use spans | ~470 | 4% | | Measured as peak HeapInuse minus peak HeapAlloc |
+
+Clearing each readback right after its apply (D1) lowers the peak HeapInuse to 10,097.0 MiB (−3.3 GiB)
+and the peak footprint to 11,078,803,808 B. **Measured.**
+
+### What the open leaves behind
+
+After the open and `debug.FreeOSMemory()`, the baseline process (`vmmap --summary`, run F0) has a
+physical footprint of 10.8G (peak 13.9G) for a live heap of 4,199.6 MiB. `runtime/metrics`:
+
+| Component | MiB | Needed by the live graph? |
+|---|---:|---|
+| `/memory/classes/heap/objects` | 4,199.6 | yes |
+| `/memory/classes/heap/unused` (free space inside in-use spans) | 3,836.2 | no |
+| `/memory/classes/heap/free` (free pages not returned) | 2,622.1 | no |
+| span and other runtime metadata | 345.5 | partly; it scales with the span count |
+
+**#3129 cause 3 is measured.** The span probe counts 333,212 free 8 KiB pages whose 16 KiB physical page
+is shared with an in-use span: 2,603.2 MiB. MemStats at the same instant give
+`HeapIdle − HeapReleased = 2,603.4 MiB`. Every unreturned free byte is one of these stranded pages, so
+`debug.FreeOSMemory` cannot return them, however often it runs.
+
+The free space inside in-use spans, by size class (N1 after GC, total 3,808.0 MiB), with the sites
+whose freed objects fill each class (after-GC profile, `alloc_space − inuse_space` per object size)
+and the differential that removes it:
+
+| Size class | In-span free MiB | Share | Freed by (alloc − inuse, MiB) | Removed by | Attribution |
+|---|---:|---:|---|---|---|
+| 352, 384, 416, 448 B noscan | 1,912.8 | 50.2% | per-handle pre-image clones `clonePropBag` `graph/lpg/mvcc_props.go:256` (2,306); stream-tier rebuilds `propBag.set` `graph/lpg/propbag.go:487` (1,554) | D2 −999, D1 −472, S2 −1,374 (vs N2) | Measured |
+| 16 B noscan | 431.9 | 11.3% | per-value decode buffers `readLenPrefixedValue` `store/snapshot/properties.go:973` from `ReadProperties` (700) and `ReadEdgeHandles` (549) | S1 −316; unchanged by D1 and D2 | Measured |
+| 32 B scan | 382.4 | 10.0% | one `mvcc.NewCommitInfo` per restored write, `graph/mvcc/mvcc.go:98` (598 in the edge-handle apply) | D2 −328 | Measured |
+| 288, 320 B noscan | 549.9 | 14.4% | decoded strings of the readback (`ReadEdgeHandles` 971, `ReadProperties` 501) and pre-image clones (491) | S1 −196, S2 −212 | Measured |
+| 16 B scan | 146.7 | 3.9% | decode-time small objects | S1 −109 | Measured |
+| all other classes | 384.3 | 10.1% | | | Not attributed |
+
+**#3129 cause 7 is measured.** Copying each restored per-handle string value (D4) drops the in-use
+bytes attributed to `ReadEdgeHandles` from 93.0 to 18.0 MiB; the 18 MiB left are boxed numbers
+(`graph/lpg/property.go:121,124`). The holder is the per-handle property bags, which keep the values
+the snapshot read decoded.
+
+### Redesign options for a restore that leaves nothing behind
+
+Requirement (user, 2026-11-23): when the restore ends, it must hold no memory the server does not
+need. The target is a footprint close to the live heap (4.2 GiB). All runs below rebuild the same
+graph: after the open, `WriteLabels`, `WriteProperties` and `WriteEdgeHandles` produce identical size
+and CRC32C for the baseline and for the SG prototype.
+
+| Option (prototype) | Open s | Peak footprint B | HeapInuse after GC MiB | Stranded MiB | Footprint held | Attribution |
+|---|---:|---:|---:|---:|---:|---|
+| Baseline (N2) | 24.3 | 14,476,307,112 | 7,851.6 | 2,470.9 | 10.8G (F0) | Measured |
+| Drop each readback after its apply (D1) | 24.0 | 11,078,803,808 | 7,267.5 | 1,694.2 | | Measured |
+| No pre-image clone on the unpublished graph (D2) | 22.0 | 11,620,573,896 | 6,483.6 | 1,532.2 | | Measured |
+| Stream properties and edge handles (S1) | 23.6 | 7,812,945,944 | 5,983.2 | 711.1 | | Measured |
+| `GOGC=25` for the whole process (G25) | 27.0 | 10,956,431,616 | 6,232.2 | 1,166.0 | | Measured |
+| Stream + no clone (S2) | 20.9 | 6,628,807,888 | 5,334.7 | 314.0 | | Measured |
+| **Stream + no clone + `runtime.GC()` every 4 chunks (SC4)** | **24.0** | **5,592,961,512** | **4,772.0** | **87.9** | | Measured |
+| Stream + no clone + `GOGC=25` (SG) | 22.7 | 5,485,482,424 | 4,660.2 | 76.3 | 4.8G (F1) | Measured |
+| Separate consolidation process | +~24 | ≥ 14.5 GB in the child, plus the parent's own load | unchanged | unchanged | unchanged | Inferred |
+
+* **Separate process.** The store is already consolidated (WAL replay: 0.03 s, 24.9 MiB), so a child
+  that checkpoints hands the parent the same kind of snapshot, and the parent's restore of it is the
+  baseline above. A Go heap cannot be passed between processes; only a new on-disk format that the
+  parent maps without rebuilding (for example an mmap-able image) would avoid the rebuild, and that is
+  a format redesign. Cost: one more 2.2 GB snapshot write and read, the exclusive store lock
+  (`graphlock.AcquireExclusive`) handed from child to parent, and a child peak equal to today's open.
+  A child crash leaves the previous snapshot valid, because the snapshot publish is already a
+  crash-atomic three-step swap. **Inferred**; not prototyped.
+* **Forced page release.** Already in the baseline (`debug.FreeOSMemory`); it cannot return the
+  stranded pages. **Measured.**
+* **Arena or region allocation.** Go has no supported arena API. **Not measured.**
+* **Streaming decode.** Keeps CRC32C verification over the whole file; a mismatch fails the open
+  before the graph is returned, so atomicity holds because nothing is published. One read of each file,
+  as today. **Measured** in the scratch prototype.
+* **No pre-image on the unpublished graph.** During recovery no reader or transaction can see the graph,
+  so the MVCC pre-image and its commit record have no consumer. The prototype skips the whole
+  `pushHandlePropVersion` call; the production change must keep online writes on the versioned path,
+  as #3130 did for per-pair columns. **Measured** effect; the safe scope is **inferred**.
+* **GC pacing inside the restore.** A collection every 4 streamed chunks equals `GOGC=25` within 2.5%
+  without changing a process-global setting; the library must not set `GOGC` on its caller's behalf.
+  **Measured.**
+
+**Recommendation:** the combination of streaming decode, no pre-image on the unpublished graph, and
+GC pacing inside the restore. Measured result: post-open footprint 4.8G (−55%), peak 5.5 GB (−62%), open
+time unchanged, re-serialised graph byte-identical. The remainder after it is 461 MiB of in-span free
+space, mostly noscan 288-384 B and 16 B from the per-value decode buffers
+(`store/snapshot/properties.go:973`) and the per-record property map
+(`store/snapshot/edgehandles.go:510`), which still die between live objects; decoding into a reused
+buffer would address it (**inferred**). Lowering the live heap itself is the subject of #3131
+(edge properties held twice: per-handle bags and per-pair columns, 3.9 GiB live together).
+
+### Residue
+
+* In-span free space in size classes not listed above: 384.3 MiB of 3,808.0 MiB (10.1%), not
+  attributed to a site.
+* The process footprint was read with `vmmap --summary` at 0.1G resolution; the difference between the
+  footprint and the `runtime/metrics` total was not re-measured in this follow-up (#3129 measured it at
+  0.9%).
+* The streaming prototype is a measurement vehicle, not an implementation: it bypasses the
+  `fileSystem` abstraction, skips the pre-image unconditionally, and was checked for equivalence only
+  by re-serialisation.
+
 ## Limits
 
 * The heap profile is sampled (`MemProfileRate` default, 512 KiB). Its rows carry about ±1% error
@@ -197,8 +356,8 @@ peak and the fragmentation is plausible but not measured differentially.
 * The harness measures right after the open. A long-running server also allocates per statement; that
   is outside this audit. The live server's footprint (10.3 GB, observed at 9 m 10 s uptime) matches
   the harness, so statement traffic did not change the picture in that window.
-* Causes 1 (link to fragmentation), 3 (alignment mechanism) and 7 (holder) are attributed from code,
-  not by a differential experiment.
+* Causes 1 (link to fragmentation), 3 (alignment mechanism) and 7 (holder) were attributed from code
+  in #3129. The #3130 follow-up refuted cause 1's link; the #3132 follow-up measured causes 3 and 7.
 * Measured on a real disk, not the RAM drive. Memory figures do not depend on the storage medium; the
   open time (47 s) does.
 
