@@ -97,7 +97,7 @@ func firstSymbolLabel(row []any, idx int) string {
 
 func readTaskNodes(repo, roadmap string) ([]taskNode, error) {
 	const q = `MATCH (t:Task)
-RETURN t.id AS id, t.status AS status, t.title AS title, t.name AS name,
+RETURN labels(t) AS labels, t.id AS id, t.status AS status, t.title AS title, t.name AS name,
        t.task_id AS taskID, t.number AS number`
 	r, err := graphQuery(repo, roadmap, q)
 	if err != nil {
@@ -126,6 +126,11 @@ RETURN labels(a) AS src, type(r) AS type, labels(b) AS dst, count(*) AS n`
 	if err != nil {
 		return nil, err
 	}
+	return edgeShapesFrom(rows), nil
+}
+
+// edgeShapesFrom decodes a readEdgeShapes reply.
+func edgeShapesFrom(rows *rows) []edgeShape {
 	iSrc, iType, iDst, iN := rows.col("src"), rows.col("type"), rows.col("dst"), rows.col("n")
 	out := make([]edgeShape, 0, len(rows.Rows))
 	for _, row := range rows.Rows {
@@ -141,7 +146,7 @@ RETURN labels(a) AS src, type(r) AS type, labels(b) AS dst, count(*) AS n`
 			Count: count,
 		})
 	}
-	return out, nil
+	return out
 }
 
 func readLabelCounts(repo, roadmap string) (map[string]int, error) {
@@ -150,6 +155,11 @@ func readLabelCounts(repo, roadmap string) (map[string]int, error) {
 	if err != nil {
 		return nil, err
 	}
+	return labelCountsFrom(rows), nil
+}
+
+// labelCountsFrom decodes a readLabelCounts reply into a per-label node count.
+func labelCountsFrom(rows *rows) map[string]int {
 	iLabels, iN := rows.col("labels"), rows.col("n")
 	out := map[string]int{}
 	for _, row := range rows.Rows {
@@ -161,11 +171,11 @@ func readLabelCounts(repo, roadmap string) (map[string]int, error) {
 			out[l] += count
 		}
 	}
-	return out, nil
+	return out
 }
 
 func readComponentNodes(repo, roadmap string) ([]componentNode, error) {
-	const q = `MATCH (n:Component) RETURN n.name AS name, n.path AS path, n.file AS file`
+	const q = `MATCH (n:Component) RETURN labels(n) AS labels, n.name AS name, n.path AS path, n.file AS file`
 	rows, err := graphQuery(repo, roadmap, q)
 	if err != nil {
 		return nil, err

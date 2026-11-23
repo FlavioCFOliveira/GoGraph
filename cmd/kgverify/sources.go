@@ -82,6 +82,9 @@ func graphQueryArgs(roadmap, cypher string) []string {
 // It needs a running `rmp graph serve` for the roadmap: with nothing listening
 // the client exits 1 and opens nothing — it does not fall back to reading the
 // store.
+//
+// Every reply is passed through excludeGGNamespace before it is returned, so no
+// check or inventory ever sees the gg skill's namespace; see ggnamespace.go.
 func graphQuery(dir, roadmap, cypher string) (*rows, error) {
 	out, err := runCmd(dir, "rmp", graphQueryArgs(roadmap, cypher)...)
 	if err != nil {
@@ -90,6 +93,9 @@ func graphQuery(dir, roadmap, cypher string) (*rows, error) {
 	var r rows
 	if err := json.Unmarshal(out, &r); err != nil {
 		return nil, fmt.Errorf("decode graph reply: %w", err)
+	}
+	if err := excludeGGNamespace(&r); err != nil {
+		return nil, err
 	}
 	return &r, nil
 }
