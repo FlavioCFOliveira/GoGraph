@@ -1,7 +1,7 @@
 // Package lpgrestore lets the snapshot loader reach the bulk restore entry
 // points of graph/lpg, and lets graph/lpg reach the bulk label-slot write of
 // graph/adjlist, without any of them being part of the module's public API
-// (rmp #3130, rmp #3133).
+// (rmp #3130, rmp #3133, rmp #3135).
 //
 // # Why this package exists
 //
@@ -13,7 +13,11 @@
 //   - [RestoreEdgeRelTypeSlots]: the per-slot relationship type restore of
 //     lpg.Graph, called by store/snapshot ApplyLabelsToGraph (rmp #3133);
 //   - [SetEdgeLabelSlotsIfFree]: the bulk label-slot write of adjlist.AdjList,
-//     called by that relationship type restore (rmp #3133).
+//     called by that relationship type restore (rmp #3133);
+//   - [RestoreEdgeHandle]: the per-handle relationship type and property
+//     restore of lpg.Graph, called by the edge-handle applier of
+//     internal/snaprestore, which store/snapshot ApplyEdgeHandlesToGraph and
+//     the streamed restore use (rmp #3135).
 //
 // Each caller lives in another package and cannot name an unexported method.
 // Go's internal-package rule makes this package importable only from inside the
@@ -26,11 +30,12 @@
 // The implementing package registers each implementation once, from an init
 // function. A function value cannot be generic, and this package cannot import
 // graph/lpg or graph/adjlist (both import it), so each registered function
-// takes the graph or adjacency as an any. The edge property record is
+// takes the graph or adjacency as an any. The edge property records are
 // parameterised by the property-value type: lpg and store/snapshot both use
-// [EdgeProperty] instantiated with lpg.PropertyValue, which is one type.
-// [RestoreEdgeProperties] recovers the typed function with one type assertion
-// per call, which does not allocate.
+// [EdgeProperty] and [EdgeHandleProperty] instantiated with lpg.PropertyValue,
+// which is one type. [RestoreEdgeProperties] and [RestoreEdgeHandle] recover
+// the typed function with one type assertion per call, which does not
+// allocate.
 //
 // # Concurrency
 //
@@ -201,4 +206,50 @@ func SetEdgeLabelSlotsIfFree(adj any, src graph.NodeID, writes []LabelSlot, tx m
 		panic("lpgrestore: no label-slot write registered")
 	}
 	return labelSlots(adj, src, writes, tx)
+}
+
+// EdgeHandleProperty is one per-handle edge property assignment: Value under
+// Key on the edge instance the call names. V is lpg.PropertyValue.
+type EdgeHandleProperty[V any] struct {
+	Value V
+	Key   string
+}
+
+// edgeHandle holds the registered per-handle restore, a
+// func(g any, src, dst graph.NodeID, handle uint64, labels []string,
+// props []EdgeHandleProperty[V]) error. Written once by [RegisterEdgeHandle]
+// during package initialisation; read-only afterwards.
+var edgeHandle any
+
+// RegisterEdgeHandle installs fn as the per-handle restore. graph/lpg calls it
+// once, from an init function. A second registration is a programming error and
+// panics. It is not safe for concurrent use; it is meant for package
+// initialisation only.
+func RegisterEdgeHandle(fn any) {
+	if edgeHandle != nil {
+		panic("lpgrestore: RegisterEdgeHandle called twice")
+	}
+	edgeHandle = fn
+}
+
+// RestoreEdgeHandle applies labels and then props, in order, to the edge
+// instance handle of the directed pair (src, dst) in g, with the result of one
+// lpg.Graph.SetEdgeLabelByHandleID per label and one
+// lpg.Graph.SetEdgePropertyByHandleID per property in the same order, and
+// publishes them as one write. g must be an *lpg.Graph. It returns the
+// implementation's error: a token longer than lpg.MaxTokenLen, refused before
+// any state changes, or a refusal wrapping lpg.ErrDirectWriteConflict while
+// another transaction holds an uncommitted write on the instance.
+//
+// A missing registration or a mismatched value type is a programming error and
+// panics: with graph/lpg linked in, its init has always registered before any
+// caller runs.
+//
+// Safe for concurrent use.
+func RestoreEdgeHandle[V any](g any, src, dst graph.NodeID, handle uint64, labels []string, props []EdgeHandleProperty[V]) error {
+	fn, ok := edgeHandle.(func(any, graph.NodeID, graph.NodeID, uint64, []string, []EdgeHandleProperty[V]) error)
+	if !ok {
+		panic(fmt.Sprintf("lpgrestore: no per-handle restore registered for value type %T", *new(V)))
+	}
+	return fn(g, src, dst, handle, labels, props)
 }

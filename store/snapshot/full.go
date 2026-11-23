@@ -72,6 +72,10 @@ type LoadedSnapshot struct {
 	// the snapshot with the old semantics, folds each edge to one
 	// relationship, and checkpoints the store in the current format.
 	Legacy LegacyShape
+	// streamed locates the components [loadSnapshotStreamed] left on disk for
+	// [restoreProperties] and [restoreEdgeHandles] to stream. Both are nil for a
+	// snapshot loaded by [LoadSnapshotFull].
+	streamed streamedComponents
 }
 
 // WriteSnapshotFull is the high-level helper: it lays out a
@@ -1047,7 +1051,7 @@ func writeAndSync(
 // verification use the same TeeReader pattern so a corrupted
 // component surfaces as [ErrCorrupted].
 func LoadSnapshotFull(dir string) (LoadedSnapshot, error) {
-	return loadSnapshotFullWith(osBackend{}, dir)
+	return loadSnapshotFullWith(osBackend{}, dir, false)
 }
 
 // LoadSnapshotFullFS is the filesystem-seam variant of [LoadSnapshotFull]:
@@ -1056,14 +1060,19 @@ func LoadSnapshotFull(dir string) (LoadedSnapshot, error) {
 // (internal/sim) uses to load a snapshot backed by an in-memory disk.
 // Passing osBackend{} reproduces [LoadSnapshotFull] exactly.
 func LoadSnapshotFullFS(fsys fileSystem, dir string) (LoadedSnapshot, error) {
-	return loadSnapshotFullWith(fsys, dir)
+	return loadSnapshotFullWith(fsys, dir, false)
 }
 
 // loadSnapshotFullWith is the seam-threaded implementation behind
 // [LoadSnapshotFull] and [LoadSnapshotFullFS]: every filesystem read goes
 // through fsys, so the OS backend reproduces the historical behaviour
 // byte-for-byte while the simulator can supply an in-memory disk.
-func loadSnapshotFullWith(fsys fileSystem, dir string) (LoadedSnapshot, error) {
+//
+// With stream set, properties.bin and edgehandles.bin are neither read nor
+// verified here: the returned snapshot records where they are, and
+// [restoreProperties] / [restoreEdgeHandles] read, verify and apply them later
+// (see [loadSnapshotStreamed]).
+func loadSnapshotFullWith(fsys fileSystem, dir string, stream bool) (LoadedSnapshot, error) {
 	defer metrics.Time("store.snapshot.LoadSnapshotFull").Stop()
 	manifestPath := filepath.Join(dir, "manifest.json")
 	m, err := readManifestFileWith(fsys, manifestPath)
@@ -1093,8 +1102,11 @@ func loadSnapshotFullWith(fsys fileSystem, dir string) (LoadedSnapshot, error) {
 		}
 	}
 
+	var streamed streamedComponents
 	var propsParsed PropertiesReadback
-	if propsEntry != nil {
+	if propsEntry != nil && stream {
+		streamed.properties = newStreamedComponent(fsys, filepath.Join(dir, PropertiesFile), PropertiesFile, propsEntry)
+	} else if propsEntry != nil {
 		propsParsed, err = readVerifiedProperties(fsys, filepath.Join(dir, PropertiesFile), propsEntry.CRC32C, propsEntry.Size)
 		if err != nil {
 			metrics.IncCounter("store.snapshot.LoadSnapshotFull.errors", 1)
@@ -1156,7 +1168,9 @@ func loadSnapshotFullWith(fsys fileSystem, dir string) (LoadedSnapshot, error) {
 	// the readback stays empty (backward compatibility). When present its
 	// CRC32C is verified exactly like the other components.
 	var edgeHandlesParsed EdgeHandlesReadback
-	if ehEntry := findEntry(m.Files, EdgeHandlesFile); ehEntry != nil {
+	if ehEntry := findEntry(m.Files, EdgeHandlesFile); ehEntry != nil && stream {
+		streamed.edgeHandles = newStreamedComponent(fsys, filepath.Join(dir, EdgeHandlesFile), EdgeHandlesFile, ehEntry)
+	} else if ehEntry != nil {
 		edgeHandlesParsed, err = readVerifiedEdgeHandles(fsys, filepath.Join(dir, EdgeHandlesFile), ehEntry.CRC32C, ehEntry.Size)
 		if err != nil {
 			metrics.IncCounter("store.snapshot.LoadSnapshotFull.errors", 1)
@@ -1213,6 +1227,7 @@ func loadSnapshotFullWith(fsys fileSystem, dir string) (LoadedSnapshot, error) {
 		EdgeHandles: edgeHandlesParsed,
 		Constraints: constraintsParsed,
 		IndexDefs:   indexDefsParsed,
+		streamed:    streamed,
 	}
 	// A snapshot an undirected graph wrote keeps both directions of every edge;
 	// recovery folds them once the WAL above it is replayed (rmp #3072).

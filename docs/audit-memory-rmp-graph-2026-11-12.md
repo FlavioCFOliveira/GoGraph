@@ -385,6 +385,79 @@ footprint did not fall: the open ran one collection fewer (17 against 18), and t
 timing (**inferred**; one run per configuration). Of the 80.3 MiB that remain on the restore path,
 54.7 MiB are the per-run record slices of the lpg restore.
 
+## Follow-up: rmp #3134, #3135 and #3136, a restore that leaves nothing behind
+
+Measured on 2026-11-23 with the #3132 phase harness (span probe in a scratch go1.27.3 runtime,
+phase hooks removed), built against the working tree at each stage and against an export of HEAD
+`1501f1ba` (the #3133 fix applied) for the baseline, on a fresh APFS clone of the same graph copy per
+run. The footprint is read with `vmmap --summary` while the store is held, after
+`debug.FreeOSMemory`; stranded pages come from the span probe at the same instant. Every figure below
+is **measured** unless marked otherwise.
+
+The changes, all on the open path; online writes and the on-disk format are unchanged:
+
+* **Streamed restore (#3134).** Recovery loads the snapshot through an unexported loader of
+  `store/snapshot` that reads every component except `properties.bin` and `edgehandles.bin`. Two
+  unexported restore functions then read each file once through the snapshot `fileSystem`, decoding
+  and applying one record at a time into reused storage. `store/recovery` reaches all three through
+  the module-private package `internal/snaprestore`, where `store/snapshot` registers them; no API
+  is exported. The CRC32C still covers the whole file. A
+  mismatch is known only after the last record has been applied, so recovery discards the graph on any
+  restore error and returns the empty diagnostic graph, as the materialising loader did by failing
+  before any apply. Corruption is reported in preference to the apply error it may cause.
+* **Allocation-free field decode (part of #3134).** `encoding/binary.Read` allocates a scratch slice on
+  every call. On this store those tiny objects stayed live inside 16 B blocks next to live strings
+  (5,144,652 live objects attributed to `binary.Read` after GC in run s2). The record decoders now read
+  fixed-width fields through `bufio.Reader.Peek`.
+* **Per-handle restore without undo copies (#3135).** Each `edgehandles.bin` record is restored as
+  one versioned write through `internal/lpgrestore`: the instance's property bag is built once, at its
+  final size, and the MVCC pre-image of a restored instance is the absent bag, so no bag is cloned.
+  Before, every property after the first cloned the whole bag (`clonePropBag`) and rebuilt it one
+  record larger, each in its own transaction.
+
+| Measurement | Baseline b0 (HEAD) | #3134 s1 | #3134 + #3135 s2 | + field decode s2b (3 runs) |
+|---|---:|---:|---:|---:|
+| Peak HeapInuse (MiB) | 14,074.1 | 6,783.2 | 5,128.8 | 4,752.2-4,779.3 |
+| HeapInuse after GC (MiB) | 8,086.5 | 5,574.5 | 4,481.5 | 4,308.9-4,311.8 |
+| Live heap after GC (MiB) | 4,199.2 | 4,205.0 | 4,196.3 | 4,131.4-4,132.6 |
+| Stranded free pages (MiB) | 2,659.0 | 656.8 | 228.9 | 76.3-89.6 |
+| TotalAlloc during open (MiB) | 23,915 | 15,910 | 8,426 | 7,616-7,623 |
+| Edge-handle restore, `alloc_space` cumulative (MiB) | 14,121.5 | 11,384.8 | 3,805.9 | |
+| Footprint held | 10.9G | 6.3G | 4.8G | 4.4G |
+| Peak footprint (vmmap) | 14.1G | 6.8G | 5.2G | 4.8G |
+| Open (s) | 23.1 | 21.3 | 16.4 | 14.95-14.99 |
+
+* The baseline edge-handle figure is `ApplyEdgeHandlesToGraph` (10,390.3 MiB) plus the
+  `ReadEdgeHandles` decode (3,731.2 MiB); the later figures are the whole streamed restore, decode
+  included. Of the 3,805.9 MiB in s2, the per-handle writes are 2,751.8 MiB.
+* After GC, `WriteLabels`, `WriteProperties` and `WriteEdgeHandles` produce the same size and CRC32C in
+  every run: labels 48,964,362 B `8fbbe0c9`, properties 1,301,056,352 B `4ead59bf`, edge handles
+  975,373,067 B `43d6d7d2`.
+* The live heap falls by 64 MiB with the field decode. The scratch slices of `binary.Read` that shared
+  a tiny block with a live string kept that block alive.
+* The post-open footprint is 4.4G for a live heap of 4,132 MiB. Of the 6.2 GiB the baseline open left
+  behind that the live graph does not need (in-span free space and stranded pages), about 177 MiB of
+  in-span free space and 76-90 MiB of stranded pages remain.
+
+GC pacing inside the streamed restore (#3136) was prototyped, measured and rejected. The prototype
+forced one `runtime.GC()` every N chunks of 65,536 records, measured on top of s2b with N fixed in a
+scratch copy:
+
+| Pacing | Open s | Peak HeapInuse MiB | HeapInuse after GC MiB | Stranded MiB | Footprint held / peak |
+|---|---:|---:|---:|---:|---|
+| none (s2b, 3 runs) | 14.95-14.99 | 4,752-4,779 | 4,308.9-4,311.8 | 76.3-89.6 | 4.4G / 4.8G |
+| every 16 chunks (2 runs) | 15.66-15.76 | 4,966-4,967 | 4,294.7-4,294.8 | 182.0-183.5 | 4.5G / 5.0G |
+| every 8 chunks (2 runs) | 16.30-16.69 | 4,703 | 4,261.7-4,262.4 | 77.4-77.5 | 4.4G / 4.7G |
+| every 4 chunks (2 runs) | 17.97-17.98 | 4,569 | 4,240.4-4,241.0 | 27.2-27.3 | 4.3G / 4.6G |
+
+Without pacing, the open already meets the #3136 memory targets (HeapInuse after GC ≤ 4.9 GiB,
+stranded pages ≤ 150 MiB, footprint held ≤ 5.2 GB). Pacing every 8 chunks saves 47 MiB of HeapInuse
+at +9 to +11% open time. Pacing every 4 chunks saves 69 MiB and 55 MiB of stranded pages at +20%.
+Pacing every 16 chunks raises the stranded pages and the peak, reproducibly. The garbage that pacing
+removed in the #3132 prototype came from the per-record maps, the per-value buffers and the bag
+clones, which the open no longer allocates (**inferred** from the profiles). On this evidence the
+user rejected pacing (2026-11-23): the restore forces no collection, and the pacing code was removed.
+
 ## Limits
 
 * The heap profile is sampled (`MemProfileRate` default, 512 KiB). Its rows carry about ±1% error
