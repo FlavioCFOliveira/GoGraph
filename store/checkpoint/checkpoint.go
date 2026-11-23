@@ -42,6 +42,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"runtime"
 	"runtime/pprof"
 	"sync"
 	"sync/atomic"
@@ -1081,6 +1082,17 @@ func (c *Checkpointer[N, W]) writeAndTruncate(seq uint64, capt *snapshot.Capture
 		c.setErr(seq, err)
 		return err
 	}
+	// RELEASE THE IMAGE BEFORE THE READBACK (rmp #3144). The capture is the whole
+	// serialised snapshot in memory (2.3 GiB on the audited store) and nothing
+	// after the write needs it, so the reference is dropped and one collection is
+	// forced: the verification below then streams the published files on the live
+	// graph's heap alone instead of on top of an uncollected image. The collection
+	// is the checkpoint's own (see snapshot.captureBoundary for the same rule
+	// inside the capture); GOGC and GOMEMLIMIT are never changed. Measured on the
+	// audited store: 210 ms for a 4.1 GiB live heap, against a 9.1-9.6 s
+	// checkpoint whose peak it keeps at the capture's (rmp #3144).
+	capt = nil //nolint:ineffassign,wastedassign // drops the last reference before the forced collection
+	runtime.GC()
 	// READ THE PUBLISHED SNAPSHOT BACK BEFORE ANY WAL BYTE IS DISCARDED
 	// (rmp #2749, rmp #2780). The self-sufficiency test below matches manifest
 	// file NAMES; only this readback, by the reader and codec recovery uses,

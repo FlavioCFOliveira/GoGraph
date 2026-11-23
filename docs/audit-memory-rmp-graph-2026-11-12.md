@@ -520,6 +520,37 @@ records and 1,967,996 per-slot edge records; it holds no bitmaps. `snapshot.Read
 and keeps a 51,500,032 B readback. That is 0.8% of the 15 s open and 1.2% of the live heap. The
 readback is freed when recovery returns. **Measured.**
 
+## Follow-up: rmp #3144, the checkpoint capture without transient copies
+
+Measured on 2026-11-23 with the #3139 checkpoint harness (one checkpoint after the open), comparing
+an export of `e69e50e2` with the working tree, on a fresh APFS clone per run.
+
+The change keeps the capture in memory and keeps the rule that the MVCC horizon is released before
+the snapshot is written. It removes the transient copies the #3144 profile attributed:
+
+* Edge-property and edge-handle records are serialised straight into in-memory chunks as the walk
+  reaches them; they are no longer materialised as record slices first. Edge-handle records name
+  their labels and keys by provisional indices, which are rewritten in place to the sorted tables'
+  indices once every name is known.
+* No `bytes.Buffer` doubling, and no join of the chunks into one slice: the image is kept as chunks
+  and written chunk by chunk.
+* Edge handles are captured first, while the image is still empty.
+* A `runtime.GC()` runs at each of the four component boundaries of a checkpoint's capture, and once
+  more after the write, before the snapshot is verified. GOGC and GOMEMLIMIT are not changed.
+
+| Run | Checkpoint s | Peak HeapInuse MiB | Peak HeapAlloc MiB | TotalAlloc MiB |
+|---|---:|---:|---:|---:|
+| `e69e50e2` (2 runs) | 9.80-10.39 | 12,658.5-12,666.2 | 12,396.3-12,404.9 | 16,174.6 |
+| Working tree (2 runs) | 9.22-9.64 | 6,846.0-6,846.7 | 6,620.6-6,621.5 | 5,552.9 |
+
+* The checkpoint's peak HeapInuse fell from 12.4 GiB to 6.69 GiB, below the 7.5 GiB target. The
+  checkpoint got 4-7% faster. **Measured.**
+* Each forced collection takes 200.6-245.2 ms at a live heap of 4.1-6.4 GiB, 1.07 s for all five.
+  The checkpoint still got faster because it allocates 10,622 MiB less. **Measured.**
+* The published snapshot is byte-identical: in both pairs of runs, all 44 manifest entries (9
+  component files and 35 index payloads) have the same size and CRC32C, and every other manifest
+  field except `created_at` is identical. **Measured.**
+
 ## Limits
 
 * The heap profile is sampled (`MemProfileRate` default, 512 KiB). Its rows carry about ±1% error

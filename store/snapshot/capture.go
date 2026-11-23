@@ -6,12 +6,14 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"runtime"
 	"slices"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/crashpoint"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
@@ -24,8 +26,13 @@ import (
 // present distinguishes "this optional component was not emitted" (tombstones
 // for a graph that never deleted a node, mapper for a non-string key type with
 // no codec) from "emitted and empty".
+//
+// The bytes are kept as the list of chunks they were serialised into, never
+// joined into one slice: joining a 1.3 GB properties.bin copied it once more
+// and held both copies at the capture's peak (rmp #3144). The publish step
+// writes the chunks in order.
 type component struct {
-	bytes   []byte
+	chunks  [][]byte
 	size    int64
 	crc     uint32
 	present bool
@@ -399,12 +406,29 @@ func captureGraph[N comparable, W any](
 	}
 
 	var err error
+	// edgehandles.bin — emitted ONLY when the graph carries per-handle edge
+	// metadata; WriteEdgeHandles reports that itself via emitted. It is
+	// captured FIRST because its walk produces the most garbage (one property
+	// map per handle from lpg's per-handle reader): run while the image is
+	// still empty, that garbage peaks on the smallest live heap (rmp #3144).
+	// Every component reads the same instant, so the order changes no byte.
+	var ehSink chunkSink
+	size, crc, emitted, ehErr := WriteEdgeHandles(&ehSink, g, at)
+	if ehErr != nil {
+		return nil, fmt.Errorf("snapshot: capture %s: %w", EdgeHandlesFile, ehErr)
+	}
+	if emitted {
+		out.edgeHandles = component{chunks: ehSink.take(), size: size, crc: crc, present: true}
+	}
+	captureBoundary(at)
+
 	// labels.bin — always emitted (possibly empty), matching the writer.
 	if out.labels, err = captureComponent(func(w io.Writer) (int64, uint32, error) {
 		return writeLabels(w, g, at, snapshotRegistry, captureBufSize)
 	}); err != nil {
 		return nil, fmt.Errorf("snapshot: capture %s: %w", LabelsFile, err)
 	}
+	captureBoundary(at)
 
 	// properties.bin — always emitted (possibly empty), matching the writer.
 	if out.properties, err = captureComponent(func(w io.Writer) (int64, uint32, error) {
@@ -412,6 +436,7 @@ func captureGraph[N comparable, W any](
 	}); err != nil {
 		return nil, fmt.Errorf("snapshot: capture %s: %w", PropertiesFile, err)
 	}
+	captureBoundary(at)
 
 	// mapper.bin — emitted for every key type when a codec is supplied,
 	// otherwise for string-keyed graphs only (the v2 fallback).
@@ -483,16 +508,7 @@ func captureGraph[N comparable, W any](
 		}
 	}
 
-	// edgehandles.bin — emitted ONLY when the graph carries per-handle edge
-	// metadata; WriteEdgeHandles reports that itself via emitted.
-	var buf bytes.Buffer
-	size, crc, emitted, ehErr := WriteEdgeHandles(&buf, g, at)
-	if ehErr != nil {
-		return nil, fmt.Errorf("snapshot: capture %s: %w", EdgeHandlesFile, ehErr)
-	}
-	if emitted {
-		out.edgeHandles = component{bytes: buf.Bytes(), size: size, crc: crc, present: true}
-	}
+	captureBoundary(at)
 
 	// indexes/<name>.bin — one payload per registered index that implements
 	// [index.Serializer]. Captured here so the payloads match the adjacency
@@ -520,7 +536,44 @@ func captureComponent(write func(io.Writer) (int64, uint32, error)) (component, 
 	if err != nil {
 		return component{}, err
 	}
-	return component{bytes: sink.bytes(), size: size, crc: crc, present: true}, nil
+	return component{chunks: sink.take(), size: size, crc: crc, present: true}, nil
+}
+
+// captureBoundary forces a garbage collection between two components of a
+// capture taken at an MVCC instant — the checkpointer's capture (and the one
+// recovery takes when it migrates a legacy store, which is a checkpoint). A
+// present-time capture (at == nil, the offline writer) never collects.
+//
+// # Why the collection is forced
+//
+// A checkpoint runs against the live heap of the whole graph (4.1 GiB on the
+// audited store), and the Go GC paces itself against that heap: with GOGC=100
+// it lets the heap reach about twice the live heap before it collects. A
+// capture allocates gigabytes of short-lived data while it walks the graph, so
+// left to the pacer the checkpoint peaked at 11-14 GiB (rmp #3144). Collecting
+// at each component boundary returns the heap to the live graph plus the image
+// built so far before the next component starts, so each component's garbage
+// stacks on that floor and not on the previous components' garbage. It never
+// changes GOGC or GOMEMLIMIT for the process.
+//
+// # Cost
+//
+// Four forced collections per capture, each a full mark of the live heap
+// (the checkpointer forces a fifth before it verifies the published snapshot).
+// Measured on the audited store (rmp #3144, live heap 5.1-6.4 GiB at the
+// boundaries): 200-245 ms each, about 1.07 s for the five. The checkpoint as a
+// whole still got faster, 9.80-10.39 s at e69e50e2 against 9.07-9.64 s, because
+// the capture now allocates 5,553 MiB instead of 16,175 MiB; and its peak
+// HeapInuse fell from 12,658-12,666 MiB to 6,846-6,847 MiB. On a small graph a
+// collection costs well under a millisecond.
+func captureBoundary(at *lpg.Snapshot) {
+	if at != nil {
+		// Crash-injection point between two components of a checkpoint's
+		// capture, with part of the image in memory and nothing published
+		// (rmp #3144). Compiled out (no-op) in every released binary.
+		crashpoint.Breakpoint("snapshot.capture.component-boundary")
+		runtime.GC()
+	}
 }
 
 // Chunk sizes of a [chunkSink]: the first chunk is chunkSinkFirst bytes and
@@ -532,10 +585,11 @@ const (
 
 // chunkSink is the append-only in-memory io.Writer [captureComponent] serialises
 // a component into. It stores the bytes in a list of chunks that are never
-// copied while writing, and [chunkSink.bytes] joins them once into a slice of
-// exactly the written length. The total allocation is therefore the
-// component's size plus the chunks — at most about twice the component's size,
-// against two to four times for a bytes.Buffer grown by doubling.
+// copied, while writing or after: [chunkSink.take] hands the chunks over as
+// they are, and [chunkSink.adopt] takes another sink's chunks without copying.
+// The total allocation is therefore the component's size plus at most one
+// partly filled chunk, against two to four times the size for a bytes.Buffer
+// grown by doubling, or twice for chunks joined into one slice.
 //
 // A chunkSink is used by one goroutine at a time; it is not safe for
 // concurrent use. The zero value is ready to use.
@@ -566,21 +620,25 @@ func (s *chunkSink) Write(p []byte) (int, error) {
 	return written, nil
 }
 
-// bytes returns the written bytes as one slice of length and capacity equal to
-// the total written. A single chunk is returned as is, without a copy.
-func (s *chunkSink) bytes() []byte {
-	switch len(s.chunks) {
-	case 0:
-		return nil
-	case 1:
-		return s.chunks[0]
-	}
-	out := make([]byte, 0, s.n)
-	for _, c := range s.chunks {
-		out = append(out, c...)
-	}
-	s.chunks = nil
+// take returns the written bytes as the list of chunks they were written into,
+// in order, and empties the sink. No byte is copied.
+func (s *chunkSink) take() [][]byte {
+	out := s.chunks
+	s.chunks, s.n = nil, 0
 	return out
+}
+
+// adopt appends chunks, in order, as if their bytes had been written, without
+// copying them; the sink owns them from then on. A later Write may fill the
+// spare capacity of the last adopted chunk, which the sink now owns.
+func (s *chunkSink) adopt(chunks [][]byte) {
+	for _, c := range chunks {
+		if len(c) == 0 {
+			continue
+		}
+		s.chunks = append(s.chunks, c)
+		s.n += len(c)
+	}
 }
 
 // captureMapper serialises the NodeID->key interning table. With a codec it is
@@ -669,7 +727,7 @@ func captureIndexes(m *index.Manager) ([]capturedIndex, error) {
 		out = append(out, capturedIndex{
 			name: name,
 			comp: component{
-				bytes:   b,
+				chunks:  [][]byte{b},
 				size:    int64(len(b)),
 				crc:     crc32.Checksum(b, castagnoli),
 				present: true,

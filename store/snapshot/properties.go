@@ -54,6 +54,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash"
 	"hash/crc32"
 	"io"
 	"math"
@@ -251,8 +252,8 @@ func writeProperties[N comparable, W any](
 		return 0, 0, err
 	}
 
-	// Capture the property-key table and collect the node/edge property
-	// records as ONE consistent unit BEFORE writing any of them. Phase 2 is
+	// Capture the property-key table and serialise the node/edge property
+	// records as ONE consistent unit BEFORE emitting any of them. Phase 2 is
 	// lock-free, so a concurrent commit may intern a brand-new property key
 	// between the key snapshot and the node/edge walk, making that key visible
 	// to the walk but absent from the snapshot; the collectors detect this and
@@ -262,13 +263,27 @@ func writeProperties[N comparable, W any](
 	// adversarial churn falls back to the prior fail-stop (return the error →
 	// the checkpoint attempt aborts, the WAL is retained, the next tick
 	// retries) — no correctness or durability regression (#1880). Each attempt
-	// uses a FRESH value arena: the records' ValueBytes are sub-slices into it,
-	// so a discarded attempt's arena must not leak into the written records.
+	// uses a FRESH value arena and fresh record bodies, so nothing of a
+	// discarded attempt reaches the output.
+	//
+	// The records are serialised straight into two in-memory bodies (one for
+	// the node section, one for the edge section) as the walk produces them,
+	// because the format writes each section's COUNT before its records. Until
+	// rmp #3144 they were first materialised as []NodePropertyEntry /
+	// []EdgePropertyEntry plus a value arena (5.5 GiB of transient records on
+	// the audited store) and serialised afterwards; the bodies hold exactly the
+	// bytes that will be emitted, and are handed on without a copy.
 	var keys []string
-	var nodeRecs []NodePropertyEntry
-	var edgeRecs []EdgePropertyEntry
+	var nodeBody, edgeBody chunkSink
+	var nodeCount, edgeCount uint64
+	var nodeBytes, edgeBytes int64
+	// scratch is the reusable fixed-header buffer for every node and edge
+	// record (25 bytes covers the larger edge header).
+	var scratch [25]byte
 	for attempt := 0; ; attempt++ {
 		keys = snapKeys(g.PropertyKeys())
+		nodeBody, edgeBody = chunkSink{}, chunkSink{}
+		nodeCount, edgeCount, nodeBytes, edgeBytes = 0, 0, 0, 0
 		// EMPTY-REGISTRY SHORT-CIRCUIT (rmp #2271), the property counterpart of
 		// the one in writeLabels. Both collectors are O(V), the edge one
 		// O(V + E), and this runs inside the checkpoint's exclusion window where
@@ -283,20 +298,44 @@ func writeProperties[N comparable, W any](
 		// Measured on 200 000 nodes and 100 000 edges carrying no properties:
 		// 14.578 ms before, and the walk is skipped entirely after.
 		if len(keys) == 0 {
-			nodeRecs, edgeRecs = nil, nil
 			// See the note on MetricLabelsSkippedEmptyRegistry: the skip changes
 			// no byte and no allocation, so this counter is the only way a test
 			// can prove it engaged rather than silently not firing.
 			metrics.IncCounter(MetricPropertiesSkippedEmptyRegistry, 1)
 			break
 		}
-		// A fresh arena per attempt; the surviving records' ValueBytes are
-		// sub-slices into it and keep its backing arrays alive via the GC.
+		// A fresh arena per attempt; it is reset after every node and pair, so
+		// it never holds more than one node's or one pair's values.
 		arena := newArena()
-		var cerr error
-		nodeRecs, cerr = collectNodePropertyRecords(g, at, keys, arena)
+		// werr is a serialisation refusal (a value over the format's cap): it is
+		// not a key-table race, so it fails the write at once instead of
+		// retrying.
+		var werr error
+		cerr := streamNodePropertyRecords(g, at, keys, arena, func(rec *NodePropertyEntry) error {
+			n, err := writeNodePropRecord(&nodeBody, scratch[:], rec)
+			if err != nil {
+				werr = err
+				return err
+			}
+			nodeBytes += n
+			nodeCount++
+			return nil
+		})
 		if cerr == nil {
-			edgeRecs, cerr = collectEdgePropertyRecords(g, at, keys, arena)
+			cerr = streamEdgePropertyRecords(g, at, keys, arena, func(rec *EdgePropertyEntry) error {
+				n, err := writeEdgePropRecord(&edgeBody, scratch[:], rec)
+				if err != nil {
+					werr = err
+					return err
+				}
+				edgeBytes += n
+				edgeCount++
+				return nil
+			})
+		}
+		if werr != nil {
+			metrics.IncCounter("store.snapshot.WriteProperties.errors", 1)
+			return 0, 0, werr
 		}
 		if cerr == nil {
 			break
@@ -330,36 +369,21 @@ func writeProperties[N comparable, W any](
 		}
 	}
 
-	if err := binary.Write(tee, binary.LittleEndian, uint64(len(nodeRecs))); err != nil {
+	if err := binary.Write(tee, binary.LittleEndian, nodeCount); err != nil {
 		metrics.IncCounter("store.snapshot.WriteProperties.errors", 1)
 		return 0, 0, err
 	}
-	// scratch is the reusable fixed-header buffer for every node and edge
-	// record (25 bytes covers the larger edge header). Allocated once here, it
-	// escapes through the io.Writer chain a single time rather than per record.
-	var scratch [25]byte
-	nodeBytes := int64(0)
-	for i := range nodeRecs {
-		nb, err := writeNodePropRecord(tee, scratch[:], &nodeRecs[i])
-		if err != nil {
-			metrics.IncCounter("store.snapshot.WriteProperties.errors", 1)
-			return 0, 0, err
-		}
-		nodeBytes += nb
-	}
-
-	if err := binary.Write(tee, binary.LittleEndian, uint64(len(edgeRecs))); err != nil {
+	if err := emitBody(w, bw, hasher, &nodeBody); err != nil {
 		metrics.IncCounter("store.snapshot.WriteProperties.errors", 1)
 		return 0, 0, err
 	}
-	edgeBytes := int64(0)
-	for i := range edgeRecs {
-		eb, err := writeEdgePropRecord(tee, scratch[:], &edgeRecs[i])
-		if err != nil {
-			metrics.IncCounter("store.snapshot.WriteProperties.errors", 1)
-			return 0, 0, err
-		}
-		edgeBytes += eb
+	if err := binary.Write(tee, binary.LittleEndian, edgeCount); err != nil {
+		metrics.IncCounter("store.snapshot.WriteProperties.errors", 1)
+		return 0, 0, err
+	}
+	if err := emitBody(w, bw, hasher, &edgeBody); err != nil {
+		metrics.IncCounter("store.snapshot.WriteProperties.errors", 1)
+		return 0, 0, err
 	}
 
 	if err := bw.Flush(); err != nil {
@@ -378,6 +402,31 @@ func writeProperties[N comparable, W any](
 	total += 8 + nodeBytes
 	total += 8 + edgeBytes
 	return total, hasher.Sum32(), nil
+}
+
+// emitBody appends a serialised section held in body to the component stream:
+// bw (the buffered writer over w) is flushed so the section lands after
+// everything already written, the section's bytes are fed to hasher, and the
+// chunks are handed to w without a copy when w is itself a [chunkSink] (a
+// capture), or written to w in order otherwise. body is empty afterwards.
+func emitBody(w io.Writer, bw *bufio.Writer, hasher hash.Hash32, body *chunkSink) error {
+	if err := bw.Flush(); err != nil {
+		return err
+	}
+	chunks := body.take()
+	for _, c := range chunks {
+		_, _ = hasher.Write(c) // hash.Hash.Write never returns an error
+	}
+	if dst, ok := w.(*chunkSink); ok {
+		dst.adopt(chunks)
+		return nil
+	}
+	for _, c := range chunks {
+		if _, err := w.Write(c); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // writeNodePropRecord writes one node property record and returns the
@@ -459,20 +508,26 @@ func snapshotPropertyKeys(reg *lpg.PropertyKeyRegistry) []string {
 	return out
 }
 
-// collectNodePropertyRecords walks every interned node and emits one
-// [NodePropertyEntry] per (node, key, value) triple. keys is the
+// streamNodePropertyRecords walks every interned node and hands emit one
+// [NodePropertyEntry] per (node, key, value) triple, in the order the format
+// requires. An entry, and the value bytes it points into the arena, are valid
+// only during the emit call. keys is the
 // registry snapshot taken by [snapshotPropertyKeys]; we re-intern
 // each key name to translate the LPG's runtime PropertyKeyID back
 // into the snapshot's key-table index. The two indexes are equal in
 // practice (both follow interning order), but the explicit lookup
 // keeps the writer robust against a future divergence.
-func collectNodePropertyRecords[N comparable, W any](
+func streamNodePropertyRecords[N comparable, W any](
 	g *lpg.Graph[N, W],
 	at *lpg.Snapshot,
 	keys []string,
 	arena *propValueArena,
-) ([]NodePropertyEntry, error) {
+	emit func(*NodePropertyEntry) error,
+) error {
 	idx := buildKeyIndex(keys)
+	// out holds ONE node's records at a time: they are sorted, emitted and
+	// dropped before the next node is visited, so the collector never holds
+	// more than one node's properties (rmp #3144).
 	out := make([]NodePropertyEntry, 0, 32)
 	// Snapshot node IDs inside Mapper.Walk; resolve properties afterwards by
 	// streaming each node's bag through the lock-free
@@ -510,13 +565,16 @@ func collectNodePropertyRecords[N comparable, W any](
 	}
 	for _, id := range collectInternedNodeIDs(g) {
 		curNodeID = uint64(id)
-		start := len(out)
+		clear(out)
+		out = out[:0]
+		arena.reset()
+		start := 0
 		g.NodePropertiesByIDFuncAsOf(id, at, visit)
 		if visitErr != nil {
-			return nil, visitErr
+			return visitErr
 		}
 		// Emit each node's records in ascending KeyIdx order, exactly as
-		// [collectEdgePropertyRecords] does for a pair. The bag is visited in
+		// [streamEdgePropertyRecords] does for a pair. The bag is visited in
 		// its own order, and a bag promoted to the map tier (more than
 		// smallBagMax entries, or a kind the stream does not model, such as a
 		// list) is visited in Go's randomised map order, so two snapshots of
@@ -527,24 +585,32 @@ func collectNodePropertyRecords[N comparable, W any](
 				return cmp.Compare(a.KeyIdx, b.KeyIdx)
 			})
 		}
+		for i := range out {
+			if err := emit(&out[i]); err != nil {
+				return err
+			}
+		}
 	}
-	return out, nil
+	return nil
 }
 
-// collectEdgePropertyRecords walks every interned source node,
+// streamEdgePropertyRecords walks every interned source node,
 // snapshots its adjacency via the lock-free [adjlist.AdjList.LoadEntry],
-// and emits one [EdgePropertyEntry] per (src, dst, key, value) tuple.
+// and hands emit one [EdgePropertyEntry] per (src, dst, key, value) tuple.
+// An entry, and the value bytes it points into the arena, are valid only
+// during the emit call.
 // Each (src, dst) pair is visited once even when the graph is a
 // multigraph: edge properties in v1 are keyed by endpoints only,
 // mirroring the LPG's in-memory shard semantics.
-func collectEdgePropertyRecords[N comparable, W any](
+func streamEdgePropertyRecords[N comparable, W any](
 	g *lpg.Graph[N, W],
 	at *lpg.Snapshot,
 	keys []string,
 	arena *propValueArena,
-) ([]EdgePropertyEntry, error) {
+	emit func(*EdgePropertyEntry) error,
+) error {
 	idx := buildKeyIndex(keys)
-	out := make([]EdgePropertyEntry, 0, 32)
+	var rec EdgePropertyEntry
 	adj := g.AdjList()
 	// seen dedups the (possibly parallel-edge) destinations of one source so each
 	// (src,dst) pair is emitted once; coalesce reproduces EdgePropertiesByID's
@@ -587,9 +653,10 @@ func collectEdgePropertyRecords[N comparable, W any](
 		dsts = distinctDestinationsSorted(neighbours, seen, dsts)
 		for _, dstID := range dsts {
 			clear(coalesce)
+			arena.reset()
 			g.ForEachEdgePropertyByIDAsOf(srcID, dstID, at, visit)
 			if visitErr != nil {
-				return nil, visitErr
+				return visitErr
 			}
 			dst := uint64(dstID)
 			// Emit in ascending KeyIdx order. Ranging over coalesce directly
@@ -606,19 +673,22 @@ func collectEdgePropertyRecords[N comparable, W any](
 				val := coalesce[ki]
 				vb, encErr := encodePropertyValueInto(arena, val)
 				if encErr != nil {
-					return nil, encErr
+					return encErr
 				}
-				out = append(out, EdgePropertyEntry{
+				rec = EdgePropertyEntry{
 					Src:        src,
 					Dst:        dst,
 					KeyIdx:     ki,
 					Kind:       val.Kind(),
 					ValueBytes: vb,
-				})
+				}
+				if err := emit(&rec); err != nil {
+					return err
+				}
 			}
 		}
 	}
-	return out, nil
+	return nil
 }
 
 // buildKeyIndex returns name -> keyTableIndex.
@@ -745,6 +815,12 @@ func encodeListPropertyValue(v lpg.PropertyValue) ([]byte, error) {
 // the collected records retain until they are written). It is owned by the
 // single snapshot-writer goroutine and is NOT safe for concurrent use.
 type propValueArena struct{ chunk []byte }
+
+// reset makes the arena's current chunk available again from its start. Every
+// slice reserve handed out before the reset may then be overwritten, so the
+// caller resets only once it no longer uses them (the snapshot writer resets
+// after each node's or pair's records are serialised, rmp #3144).
+func (a *propValueArena) reset() { a.chunk = a.chunk[:0] }
 
 // propValueArenaChunk is the default backing-chunk size; a value larger than it
 // gets its own exact-sized chunk.

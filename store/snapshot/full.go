@@ -957,11 +957,15 @@ func writeCaptureCore[W any](
 // producing a component whose manifest entry disagrees with its bytes.
 func writeCapturedComponent(fsys fileSystem, path string, c component) error {
 	_, _, err := writeAndSync(fsys, path, func(w io.Writer) (int64, uint32, error) {
-		n, werr := w.Write(c.bytes)
-		if werr != nil {
-			return 0, 0, werr
+		var n int64
+		for _, chunk := range c.chunks {
+			k, werr := w.Write(chunk)
+			n += int64(k)
+			if werr != nil {
+				return 0, 0, werr
+			}
 		}
-		if int64(n) != c.size {
+		if n != c.size {
 			return 0, 0, fmt.Errorf("snapshot: short write for %s: wrote %d of %d bytes", filepath.Base(path), n, c.size)
 		}
 		return c.size, c.crc, nil
