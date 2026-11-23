@@ -48,7 +48,8 @@ func restoreEdgeRelTypeSlotsAny(g any, src graph.NodeID, recs []edgeSlotRelTypeR
 //
 // It is the bulk form the snapshot load uses (store/snapshot
 // ApplyLabelsToGraph, through internal/lpgrestore; it is not public API), and it
-// differs from the per-call form in cost and in granularity only. It copies
+// differs from the per-call form in cost, in granularity, and in one effect
+// on the type registry. The graph content is the same. It copies
 // src's label column ONCE for the whole of recs; replaying a source of degree d
 // one call per slot copies the column once per slot, O(d²) bytes (rmp #3133).
 //
@@ -59,6 +60,12 @@ func restoreEdgeRelTypeSlotsAny(g any, src graph.NodeID, recs []edgeSlotRelTypeR
 // holds an uncommitted write on src's adjacency or on a touched pair's overflow.
 // A name longer than [MaxTokenLen] refuses the whole of recs, before any state
 // changes, with an error wrapping [ErrTokenTooLong].
+//
+// Unlike the per-call form, it registers a relationship-type name only for a
+// record whose ordinal resolves to a slot. The per-call form interns the name
+// before resolving the ordinal (edge_slot_reltype.go), so a record that names
+// no slot still adds its name to the registry there; here it does not. No slot,
+// overflow entry or edge index entry differs (rmp #3143 F6).
 //
 // Safe for concurrent use.
 func (g *Graph[N, W]) restoreEdgeRelTypeSlots(src graph.NodeID, recs []edgeSlotRelTypeRestore) (int, error) {

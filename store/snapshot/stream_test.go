@@ -28,7 +28,7 @@ import (
 // in runs of several sources, and per-handle labels and properties on parallel
 // edges (one with more than eight properties, so its bag reaches the map
 // tier), and writes it as a full snapshot under t.TempDir().
-func streamFixture(t *testing.T, nodes int) (*lpg.Graph[string, float64], string) {
+func streamFixture(t testing.TB, nodes int) (*lpg.Graph[string, float64], string) {
 	t.Helper()
 	g := lpg.New[string, float64](adjlist.Config{})
 	name := func(i int) string { return fmt.Sprintf("n%05d", i) }

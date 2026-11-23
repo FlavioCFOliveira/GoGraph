@@ -42,14 +42,26 @@
 package snaprestore
 
 import (
+	"errors"
+
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/lpgrestore"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
+// ErrOpen marks a failure to open a snapshot component a streamed restore or
+// verification reads (rmp #3143 F5). store/snapshot wraps the open error in it;
+// store/recovery reports such a failure as a snapshot-open failure, as it
+// reports the loader's own open errors. The underlying error stays in the chain
+// (for example fs.ErrNotExist for a missing file).
+var ErrOpen = errors.New("snaprestore: open snapshot component")
+
 // PropertySink receives the decoded records of properties.bin in file order.
 // Flush is called once after the last record.
+//
+// Implementations are used by one goroutine restoring one unpublished graph;
+// the interface promises no safety for concurrent use.
 type PropertySink interface {
 	// NodeProperty applies v under key to the node id. The error is the
 	// graph's refusal of the write.
@@ -62,6 +74,9 @@ type PropertySink interface {
 
 // EdgeHandleSink receives the decoded records of edgehandles.bin in file
 // order. labels and props are valid only for the duration of the call.
+//
+// Implementations are used by one goroutine restoring one unpublished graph;
+// the interface promises no safety for concurrent use.
 type EdgeHandleSink interface {
 	EdgeHandle(src, dst graph.NodeID, handle uint64, labels []string, props []lpgrestore.EdgeHandleProperty[lpg.PropertyValue]) error
 }
@@ -69,19 +84,31 @@ type EdgeHandleSink interface {
 // LoadFunc loads the snapshot rooted at dir, read through fsys (nil: the OS),
 // and returns a snapshot.LoadedSnapshot that leaves properties.bin and
 // edgehandles.bin on disk.
+//
+// The registered function is safe for concurrent use on distinct snapshot
+// directories; it does not mutate shared state.
 type LoadFunc func(fsys any, dir string) (any, error)
 
 // VerifyFunc runs the parse half of snapshot.VerifySnapshotReadable on the
 // snapshot rooted at dir, read through fsys (nil: the OS), and returns its
 // snapshot.MapperReadback for the decode half.
+//
+// The registered function is safe for concurrent use with readers of dir; it
+// does not mutate shared state.
 type VerifyFunc func(fsys any, dir string) (any, error)
 
 // PropertiesFunc streams the properties of ls, a *snapshot.LoadedSnapshot, into
 // sink and returns the number of records it decoded.
+//
+// The registered function is not safe for concurrent use on one ls or sink:
+// one goroutine restores one unpublished graph.
 type PropertiesFunc func(ls any, sink PropertySink) (int, error)
 
 // EdgeHandlesFunc streams the per-handle edge metadata of ls, a
 // *snapshot.LoadedSnapshot, into sink.
+//
+// The registered function is not safe for concurrent use on one ls or sink:
+// one goroutine restores one unpublished graph.
 type EdgeHandlesFunc func(ls any, sink EdgeHandleSink) error
 
 // The registered functions. Written once by [Register] during package
@@ -163,7 +190,8 @@ func RestoreEdgeHandles[N comparable, W any](g *lpg.Graph[N, W], ls any) error {
 }
 
 // PropertyApplier is the [PropertySink] that writes properties.bin records to a
-// graph. It is used by one goroutine; it is not safe for concurrent use.
+// graph. It is used by one goroutine restoring one unpublished graph; it is not
+// safe for concurrent use.
 type PropertyApplier[N comparable, W any] struct {
 	g *lpg.Graph[N, W]
 	// Edge properties are applied one source node at a time (rmp #3130). The
@@ -254,7 +282,8 @@ func (a *PropertyApplier[N, W]) Flush() {
 }
 
 // EdgeHandleApplier is the [EdgeHandleSink] that writes edgehandles.bin records
-// to a graph. It holds no state of its own beyond the graph.
+// to a graph. It holds no state of its own beyond the graph. It is used by one
+// goroutine restoring one unpublished graph; it is not safe for concurrent use.
 type EdgeHandleApplier[N comparable, W any] struct {
 	g *lpg.Graph[N, W]
 }

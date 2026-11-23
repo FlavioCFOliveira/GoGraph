@@ -71,12 +71,16 @@ func newStreamedComponent(fsys fileSystem, path, name string, entry *FileEntry) 
 // of the decode (wrapped under [ErrCorrupted] here) or the error of an apply.
 // Whatever decodeApply leaves unread is drained through the checksum, and a
 // CRC32C mismatch is returned in preference to either error; a decode error is
-// still chained under it, so the component's typed sentinel stays matchable. The reader is
-// bounded to the manifest size, as [readVerifiedProperties] bounds it.
+// still chained under it, so the component's typed sentinel stays matchable. An
+// open failure is wrapped in snaprestore.ErrOpen. The reader is bounded to the
+// manifest size, as [readVerifiedProperties] bounds it.
 func (c *streamedComponent) stream(decodeApply func(br *bufio.Reader) (decodeErr, applyErr error)) error {
 	f, err := c.fsys.OpenComponent(c.path)
 	if err != nil {
-		return err
+		// A component the manifest lists but that cannot be opened fails the
+		// snapshot open, as the materialising loader's open failure did: the
+		// caller matches snaprestore.ErrOpen (rmp #3143 F5).
+		return fmt.Errorf("%w %s: %w", snaprestore.ErrOpen, c.name, err)
 	}
 	// best-effort: read-only file, close err is non-actionable for callers.
 	defer func() { _ = f.Close() }()

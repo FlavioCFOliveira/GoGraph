@@ -54,6 +54,9 @@ import (
 
 // EdgeProperty is one per-pair edge property assignment: Value under Key on the
 // directed edge from the call's source node to Dst. V is lpg.PropertyValue.
+//
+// It is a plain value: safe to copy and to read concurrently, not to mutate
+// while another goroutine reads it.
 type EdgeProperty[V any] struct {
 	Value V
 	Key   string
@@ -99,6 +102,9 @@ func RestoreEdgeProperties[V any](g any, src graph.NodeID, props []EdgeProperty[
 // slot at canonical ordinal Ordinal among the slots of the directed pair from
 // the call's source node to Dst. It is the record of
 // lpg.Graph.SetEdgeRelTypeAtSlotByID.
+//
+// It is a plain value: safe to copy and to read concurrently, not to mutate
+// while another goroutine reads it.
 type EdgeSlotRelType struct {
 	Name    string
 	Dst     graph.NodeID
@@ -108,6 +114,9 @@ type EdgeSlotRelType struct {
 // RelTypeSlotsFunc is the signature of the registered relationship type
 // restore: it applies recs to the slots of src in g and returns how many
 // records named no slot.
+//
+// The registered function is safe for concurrent use; see
+// [RestoreEdgeRelTypeSlots].
 type RelTypeSlotsFunc func(g any, src graph.NodeID, recs []EdgeSlotRelType) (missing int, err error)
 
 // relTypeSlots holds the registered relationship type restore. Written once by
@@ -145,6 +154,8 @@ func RestoreEdgeRelTypeSlots(g any, src graph.NodeID, recs []EdgeSlotRelType) (m
 
 // LabelSlotOutcome reports what [SetEdgeLabelSlotsIfFree] did with one
 // [LabelSlot].
+//
+// It is an immutable value, safe for concurrent use.
 type LabelSlotOutcome uint8
 
 // The outcomes of one [LabelSlot] write.
@@ -163,6 +174,10 @@ const (
 // LabelSlot is one write of [SetEdgeLabelSlotsIfFree]: Value on the adjacency
 // slot Idx of the call's source node, provided that slot's neighbour is Dst.
 // Outcome is set by the call.
+//
+// It is a plain value that [SetEdgeLabelSlotsIfFree] writes Outcome into: a
+// slice of LabelSlot belongs to the one goroutine that passes it, and is not
+// safe for concurrent use during the call.
 type LabelSlot struct {
 	Dst     graph.NodeID
 	Idx     int
@@ -171,6 +186,9 @@ type LabelSlot struct {
 }
 
 // LabelSlotsFunc is the signature of the registered bulk label-slot write.
+//
+// The registered function is safe for concurrent use; see
+// [SetEdgeLabelSlotsIfFree].
 type LabelSlotsFunc func(adj any, src graph.NodeID, writes []LabelSlot, tx mvcc.Tx) (written int, err error)
 
 // labelSlots holds the registered bulk label-slot write. Written once by
@@ -210,6 +228,9 @@ func SetEdgeLabelSlotsIfFree(adj any, src graph.NodeID, writes []LabelSlot, tx m
 
 // EdgeHandleProperty is one per-handle edge property assignment: Value under
 // Key on the edge instance the call names. V is lpg.PropertyValue.
+//
+// It is a plain value: safe to copy and to read concurrently, not to mutate
+// while another goroutine reads it.
 type EdgeHandleProperty[V any] struct {
 	Value V
 	Key   string

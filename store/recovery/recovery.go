@@ -1905,22 +1905,30 @@ func openCodec[N comparable, W any](
 // so the open fails with nothing returned or published — the outcome
 // snapshot.LoadSnapshotFull gave by rejecting the file before any apply. A
 // corrupt component is reported as a snapshot-open failure wrapping
-// snapshot.ErrCorrupted, as that loader reported it.
+// snapshot.ErrCorrupted, as that loader reported it; so is a listed component
+// that cannot be opened (snaprestore.ErrOpen).
 func restoreSnapshotStreams[N comparable, W any](g *lpg.Graph[N, W], loaded *snapshot.LoadedSnapshot) (int, error) {
 	n, err := snaprestore.RestoreProperties(g, loaded)
 	if err != nil {
-		if errors.Is(err, snapshot.ErrCorrupted) {
+		if snapshotOpenFailure(err) {
 			return 0, fmt.Errorf("recovery: snapshot open: %w", err)
 		}
 		return 0, fmt.Errorf("recovery: apply snapshot properties: %w", err)
 	}
 	if err := snaprestore.RestoreEdgeHandles(g, loaded); err != nil {
-		if errors.Is(err, snapshot.ErrCorrupted) {
+		if snapshotOpenFailure(err) {
 			return 0, fmt.Errorf("recovery: snapshot open: %w", err)
 		}
 		return 0, fmt.Errorf("recovery: apply snapshot edge handles: %w", err)
 	}
 	return n, nil
+}
+
+// snapshotOpenFailure reports whether err from a streamed restore is a failure
+// of the snapshot itself — a corrupt component, or one the manifest lists that
+// cannot be opened (rmp #3143 F5) — rather than the graph refusing a write.
+func snapshotOpenFailure(err error) bool {
+	return errors.Is(err, snapshot.ErrCorrupted) || errors.Is(err, snaprestore.ErrOpen)
 }
 
 // ensurePrefixMarker makes the WAL prefix marker for walPath durable when due
