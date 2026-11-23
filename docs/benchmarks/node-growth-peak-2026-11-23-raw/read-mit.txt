@@ -1,0 +1,41 @@
+goos: darwin
+goarch: arm64
+pkg: github.com/FlavioCFOliveira/GoGraph/graph/lpg
+cpu: Apple M4
+BenchmarkProto2405_Read/cur/G1-10         	      10	 216511354 ns/op	       206.5 ns/read
+BenchmarkProto2405_Read/cur/G1-10         	      10	 211808750 ns/op	       202.0 ns/read
+BenchmarkProto2405_Read/cur/G1-10         	      10	 216443125 ns/op	       206.4 ns/read
+BenchmarkProto2405_Read/cur/G1-10         	      10	 210877571 ns/op	       201.1 ns/read
+BenchmarkProto2405_Read/cur/G1-10         	      10	 214959500 ns/op	       205.0 ns/read
+BenchmarkProto2405_Read/cur/G1-10         	      10	 213868529 ns/op	       204.0 ns/read
+BenchmarkProto2405_Read/cur/G8-10         	      10	  52443429 ns/op	        50.01 ns/read
+BenchmarkProto2405_Read/cur/G8-10         	      10	  51940083 ns/op	        49.53 ns/read
+BenchmarkProto2405_Read/cur/G8-10         	      10	  51856650 ns/op	        49.45 ns/read
+BenchmarkProto2405_Read/cur/G8-10         	      10	  53771188 ns/op	        51.28 ns/read
+BenchmarkProto2405_Read/cur/G8-10         	      10	  52925979 ns/op	        50.47 ns/read
+BenchmarkProto2405_Read/cur/G8-10         	      10	  51313996 ns/op	        48.94 ns/read
+BenchmarkProto2405_Read/cur/G64-10        	      10	  43546646 ns/op	        41.53 ns/read
+BenchmarkProto2405_Read/cur/G64-10        	      10	  42696204 ns/op	        40.72 ns/read
+BenchmarkProto2405_Read/cur/G64-10        	      10	  46017950 ns/op	        43.89 ns/read
+BenchmarkProto2405_Read/cur/G64-10        	      10	  44017817 ns/op	        41.98 ns/read
+BenchmarkProto2405_Read/cur/G64-10        	      10	  43413258 ns/op	        41.40 ns/read
+BenchmarkProto2405_Read/cur/G64-10        	      10	  43487975 ns/op	        41.47 ns/read
+BenchmarkProto2405_Read/curpre/G1-10      	      10	 216032208 ns/op	       206.0 ns/read
+BenchmarkProto2405_Read/curpre/G1-10      	      10	 213957721 ns/op	       204.0 ns/read
+BenchmarkProto2405_Read/curpre/G1-10      	      10	 211607138 ns/op	       201.8 ns/read
+BenchmarkProto2405_Read/curpre/G1-10      	      10	 216242821 ns/op	       206.2 ns/read
+BenchmarkProto2405_Read/curpre/G1-10      	      10	 210242196 ns/op	       200.5 ns/read
+BenchmarkProto2405_Read/curpre/G1-10      	      10	 216700158 ns/op	       206.7 ns/read
+BenchmarkProto2405_Read/curpre/G8-10      	      10	  51172812 ns/op	        48.80 ns/read
+BenchmarkProto2405_Read/curpre/G8-10      	      10	  51700221 ns/op	        49.31 ns/read
+BenchmarkProto2405_Read/curpre/G8-10      	      10	  52539904 ns/op	        50.11 ns/read
+BenchmarkProto2405_Read/curpre/G8-10      	      10	  52114288 ns/op	        49.70 ns/read
+BenchmarkProto2405_Read/curpre/G8-10      	      10	  52443862 ns/op	        50.01 ns/read
+BenchmarkProto2405_Read/curpre/G8-10      	      10	  52663900 ns/op	        50.22 ns/read
+BenchmarkProto2405_Read/curpre/G64-10     	      10	  45810058 ns/op	        43.69 ns/read
+BenchmarkProto2405_Read/curpre/G64-10     	      10	  42886346 ns/op	        40.90 ns/read
+BenchmarkProto2405_Read/curpre/G64-10     	      10	  44817971 ns/op	        42.74 ns/read
+BenchmarkProto2405_Read/curpre/G64-10     	      10	  44284733 ns/op	        42.23 ns/read
+BenchmarkProto2405_Read/curpre/G64-10     	      10	  46481175 ns/op	        44.33 ns/read
+BenchmarkProto2405_Read/curpre/G64-10     	      10	  43127692 ns/op	        41.13 ns/read
+PASS

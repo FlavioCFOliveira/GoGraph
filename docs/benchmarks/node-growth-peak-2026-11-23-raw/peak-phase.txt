@@ -1,0 +1,6 @@
+default                real    n= 1900000 hint=     0 gcs= 26 peak=  893.9 steady=  710.4 live=  606.6 maxrss=  903.9 pk/st=1.258 pk/live=1.474 rss/st=1.272 t=2.274933334s
+default                real    n= 1900000 hint=     0 gcs= 25 peak=  943.4 steady=  729.9 live=  607.1 maxrss=  953.3 pk/st=1.293 pk/live=1.554 rss/st=1.306 t=2.334561708s
+default                real    n= 3000000 hint=     0 gcs= 27 peak= 1059.0 steady=  820.7 live=  671.1 maxrss= 1069.4 pk/st=1.290 pk/live=1.578 rss/st=1.303 t=3.441997083s
+default                real    n= 3000000 hint=     0 gcs= 27 peak= 1125.5 steady=  846.0 live=  671.1 maxrss= 1135.6 pk/st=1.330 pk/live=1.677 rss/st=1.342 t=3.465544291s
+default                real    n= 6000000 hint=     0 gcs= 30 peak= 1990.8 steady= 1630.4 live= 1328.1 maxrss= 2001.6 pk/st=1.221 pk/live=1.499 rss/st=1.228 t=7.239744333s
+default                real    n= 6000000 hint=     0 gcs= 30 peak= 2166.7 steady= 1631.2 live= 1328.1 maxrss= 2177.5 pk/st=1.328 pk/live=1.631 rss/st=1.335 t=7.249795167s

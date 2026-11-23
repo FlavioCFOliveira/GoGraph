@@ -1,0 +1,23 @@
+goos: darwin
+goarch: arm64
+pkg: github.com/FlavioCFOliveira/GoGraph/graph/lpg
+cpu: Apple M4
+BenchmarkProto2405_Read/curlim/G1-10         	      10	 218025742 ns/op	       207.9 ns/read
+BenchmarkProto2405_Read/curlim/G1-10         	      10	 220518942 ns/op	       210.3 ns/read
+BenchmarkProto2405_Read/curlim/G1-10         	      10	 217940625 ns/op	       207.8 ns/read
+BenchmarkProto2405_Read/curlim/G1-10         	      10	 222703029 ns/op	       212.4 ns/read
+BenchmarkProto2405_Read/curlim/G1-10         	      10	 218979579 ns/op	       208.8 ns/read
+BenchmarkProto2405_Read/curlim/G1-10         	      10	 216953788 ns/op	       206.9 ns/read
+BenchmarkProto2405_Read/curlim/G8-10         	      10	  55105704 ns/op	        52.55 ns/read
+BenchmarkProto2405_Read/curlim/G8-10         	      10	  54402400 ns/op	        51.88 ns/read
+BenchmarkProto2405_Read/curlim/G8-10         	      10	  56222654 ns/op	        53.62 ns/read
+BenchmarkProto2405_Read/curlim/G8-10         	      10	  54605662 ns/op	        52.08 ns/read
+BenchmarkProto2405_Read/curlim/G8-10         	      10	  57310267 ns/op	        54.66 ns/read
+BenchmarkProto2405_Read/curlim/G8-10         	      10	  55902617 ns/op	        53.31 ns/read
+BenchmarkProto2405_Read/curlim/G64-10        	      10	  50009133 ns/op	        47.69 ns/read
+BenchmarkProto2405_Read/curlim/G64-10        	      10	  48283071 ns/op	        46.05 ns/read
+BenchmarkProto2405_Read/curlim/G64-10        	      10	  50224217 ns/op	        47.90 ns/read
+BenchmarkProto2405_Read/curlim/G64-10        	      10	  49697000 ns/op	        47.39 ns/read
+BenchmarkProto2405_Read/curlim/G64-10        	      10	  49599117 ns/op	        47.30 ns/read
+BenchmarkProto2405_Read/curlim/G64-10        	      10	  48102433 ns/op	        45.87 ns/read
+PASS
