@@ -485,6 +485,41 @@ the verification the heap still holds that image, about 4.2 GiB, on top of the l
 capture image released after the write, and the capture streamed to disk instead of built whole;
 neither is in #3139's scope.
 
+## Follow-up: rmp #3144 and #3044, the checkpoint capture and the label decode
+
+Measured on 2026-11-23 with the #3139 checkpoint harness, on the working tree at `e69e50e2`, with a
+hook at capture start, CSR built, capture built, write end and verify end. A forced GC and a heap
+profile were taken at each hook, so the peaks are lower than in a natural run.
+
+| Hook | t s | Peak HeapInuse since previous hook MiB | HeapAlloc after forced GC MiB |
+|---|---:|---:|---:|
+| Capture start | 0 | 4,311 | 4,132.6 |
+| CSR built | 0.27 | 4,359 | 4,178.8 |
+| Capture built | 7.90 | 11,310.5 | 6,517.5 |
+| Write end | 9.12 | 7,775.4 | 4,132.6 |
+| Verify end | 11.15 | 6,698.9 | |
+
+* The capture leaves a live image of 2,338.7 MiB: `properties.bin` 1,290.6 MiB (the join of its
+  in-memory chunks) and `edgehandles.bin` 1,048.6 MiB (held in a `bytes.Buffer`). **Measured.**
+* At the end of the write the image is no longer referenced: a forced GC returns the heap to the
+  4,132.6 MiB base. The ~4.2 GiB above the base seen during verification in the #3139 section is
+  uncollected garbage, so that inference is **refuted**.
+* The capture allocates 14,946.6 MiB. Of this, 5,533.5 MiB materialises every edge-property record
+  before writing, 3,117.0 MiB materialises every edge-handle record, 2,098.3 MiB is the
+  `bytes.Buffer` doubling, and 2,577.6 MiB is the chunks and their join. **Measured** (alloc_space
+  difference between the two profiles).
+* With a live heap of 4.13 GiB, the GC pacer (GOGC=100) lets the heap reach about 8.3 GiB before
+  it collects. A capture that allocates more than about 3.4 GiB therefore peaks near or above that
+  figure, whatever it keeps live. Lowering the checkpoint peak below 7.5 GiB needs that allocation
+  cut by about 77%, or collections forced inside the capture (**inferred**; the options are recorded
+  on #3144).
+
+Label decode (#3044). The gograph `labels.bin` (48,964,362 B) holds 151 label strings, 144,211 node
+records and 1,967,996 per-slot edge records; it holds no bitmaps. `snapshot.ReadLabels` decodes it in
+121.8-126.7 ms (median 123.1 ms, 10 runs). Each decode allocates 197,014,224 B in 8,160,873 objects
+and keeps a 51,500,032 B readback. That is 0.8% of the 15 s open and 1.2% of the live heap. The
+readback is freed when recovery returns. **Measured.**
+
 ## Limits
 
 * The heap profile is sampled (`MemProfileRate` default, 512 KiB). Its rows carry about ±1% error
