@@ -72,7 +72,7 @@ type LoadedSnapshot struct {
 	// the snapshot with the old semantics, folds each edge to one
 	// relationship, and checkpoints the store in the current format.
 	Legacy LegacyShape
-	// streamed locates the components [loadSnapshotStreamed] left on disk for
+	// streamed locates the components [loadSnapshotStreamedWith] left on disk for
 	// [restoreProperties] and [restoreEdgeHandles] to stream. Both are nil for a
 	// snapshot loaded by [LoadSnapshotFull].
 	streamed streamedComponents
@@ -1071,7 +1071,7 @@ func LoadSnapshotFullFS(fsys fileSystem, dir string) (LoadedSnapshot, error) {
 // With stream set, properties.bin and edgehandles.bin are neither read nor
 // verified here: the returned snapshot records where they are, and
 // [restoreProperties] / [restoreEdgeHandles] read, verify and apply them later
-// (see [loadSnapshotStreamed]).
+// (see [loadSnapshotStreamedWith]).
 func loadSnapshotFullWith(fsys fileSystem, dir string, stream bool) (LoadedSnapshot, error) {
 	defer metrics.Time("store.snapshot.LoadSnapshotFull").Stop()
 	manifestPath := filepath.Join(dir, "manifest.json")

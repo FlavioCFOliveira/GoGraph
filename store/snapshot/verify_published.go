@@ -14,11 +14,15 @@ var ErrPublishedLegacyShape = errors.New("snapshot: published snapshot declares 
 // VerifySnapshotReadable establishes that the snapshot published at snapDir
 // can be read back and applied by recovery, before anything that depends on
 // it — truncating the write-ahead log below it — is done. It returns nil only
-// when both halves recovery performs succeed, each with the call recovery
-// makes:
+// when both halves recovery performs succeed, each with the reader recovery
+// uses:
 //
-//   - THE PARSE: [LoadSnapshotFull], which opens and parses every component
-//     the manifest declares (rmp #2749).
+//   - THE PARSE: the streamed loader recovery opens a store with (rmp #2749,
+//     #3134). Every component the manifest declares is opened, parsed and
+//     checksummed; properties.bin and edgehandles.bin are streamed record by
+//     record through reused buffers, with the same structural checks
+//     [ReadProperties] and [ReadEdgeHandles] apply and a CRC32C over each
+//     whole file, but never decoded whole into memory (rmp #3139).
 //   - THE DECODE: [VerifyMapperDecodable] over the mapper readback the parse
 //     produced, decoding every codec-encoded key through codec as
 //     [ApplyMapperToGraphWithCodec] does next (rmp #2780).
@@ -32,14 +36,47 @@ var ErrPublishedLegacyShape = errors.New("snapshot: published snapshot declares 
 // checkpointer and recovery's migration of a legacy store run, and is safe for
 // concurrent use with readers of snapDir.
 func VerifySnapshotReadable[N comparable](snapDir string, codec keyDecoder[N]) error {
-	loaded, err := LoadSnapshotFull(snapDir)
+	mapper, err := verifyPublishedWith(osBackend{}, snapDir)
 	if err != nil {
 		return err
 	}
-	if loaded.Legacy.Any() {
-		return fmt.Errorf("%w: %s", ErrPublishedLegacyShape, snapDir)
+	return VerifyMapperDecodable[N](mapper, codec)
+}
+
+// verifyPublishedWith is the parse half of [VerifySnapshotReadable], read
+// through fsys: it loads the snapshot with the streamed loader, refuses a
+// legacy shape, then streams properties.bin and edgehandles.bin through the
+// parse-only restore, and returns the mapper readback for the decode half.
+// Everything else the load decoded (the CSR above all) is released before the
+// two files are streamed, so the verification never holds the decoded image
+// and a streamed file at once.
+func verifyPublishedWith(fsys fileSystem, snapDir string) (MapperReadback, error) {
+	mapper, streamed, err := loadForVerify(fsys, snapDir)
+	if err != nil {
+		return MapperReadback{}, err
 	}
-	return VerifyMapperDecodable[N](loaded.Mapper, codec)
+	parsed := LoadedSnapshot{streamed: streamed}
+	if _, err := restoreProperties(&parsed, nil); err != nil {
+		return MapperReadback{}, err
+	}
+	if err := restoreEdgeHandles(&parsed, nil); err != nil {
+		return MapperReadback{}, err
+	}
+	return mapper, nil
+}
+
+// loadForVerify loads the snapshot at snapDir with the streamed loader and
+// returns only what [verifyPublishedWith] still needs, so the rest of the
+// readback is garbage once it returns.
+func loadForVerify(fsys fileSystem, snapDir string) (MapperReadback, streamedComponents, error) {
+	loaded, err := loadSnapshotStreamedWith(fsys, snapDir)
+	if err != nil {
+		return MapperReadback{}, streamedComponents{}, err
+	}
+	if loaded.Legacy.Any() {
+		return MapperReadback{}, streamedComponents{}, fmt.Errorf("%w: %s", ErrPublishedLegacyShape, snapDir)
+	}
+	return loaded.Mapper, loaded.streamed, nil
 }
 
 // SelfSufficient reports whether a snapshot whose manifest lists files can

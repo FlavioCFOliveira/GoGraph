@@ -458,6 +458,33 @@ removed in the #3132 prototype came from the per-record maps, the per-value buff
 clones, which the open no longer allocates (**inferred** from the profiles). On this evidence the
 user rejected pacing (2026-11-23): the restore forces no collection, and the pacing code was removed.
 
+## Follow-up: rmp #3139, checkpoint verification streamed
+
+Measured on 2026-11-23 with the same harness plus one step: after the open, a
+`checkpoint.Checkpointer` wired as Groadmap's server wires it runs one `RunCheckpoint`, while
+`runtime.MemStats` is sampled every 10 ms. HEAD `9fc3bea9` is compared against the working tree, on a
+fresh APFS clone per run.
+
+The change: `snapshot.VerifySnapshotReadable`, the check the checkpointer runs on each new snapshot
+before it truncates the write-ahead log, now parses the snapshot with the streamed reader recovery
+uses. `properties.bin` and `edgehandles.bin` are read record by record into reused buffers, with the
+same structural checks and a CRC32C over each whole file, and are never decoded whole. A corrupt
+snapshot is still refused before any truncation, and the publish swap is unchanged.
+
+| Run | Checkpoint s | Peak HeapInuse MiB | Peak HeapAlloc MiB | TotalAlloc MiB |
+|---|---:|---:|---:|---:|
+| HEAD (2 runs) | 10.43-12.88 | 13,623.9-14,480.5 | 13,372.7-14,275.2 | 23,275.1 |
+| Working tree (2 runs) | 9.28-9.55 | 12,652.8-13,419.9 | 12,391.2-13,158.8 | 16,174.6 |
+
+The checkpoint's peak HeapInuse fell by 971-1,061 MiB, run by run. The verification phase alone fell
+by 3,909 MiB, from 13,637.8 to 9,729.3 MiB, in phase-instrumented runs (a hook at capture start and
+end, write end and verify end). The whole-checkpoint peak is now set by the capture phase: 12,987.5
+MiB at HEAD and 12,673.4 MiB in the working tree, where the snapshot image is built in memory. During
+the verification the heap still holds that image, about 4.2 GiB, on top of the live graph
+(**inferred** from HeapAlloc levels, not profiled). Lowering the checkpoint peak further needs the
+capture image released after the write, and the capture streamed to disk instead of built whole;
+neither is in #3139's scope.
+
 ## Limits
 
 * The heap profile is sampled (`MemProfileRate` default, 512 KiB). Its rows carry about ±1% error

@@ -6,7 +6,7 @@ package snapshot
 // [LoadSnapshotFull] decodes every component into memory before the caller
 // applies any of it, so the open held the whole decoded properties and edge
 // handle readback (4,464 MiB on the audited store, a third of the open's peak)
-// until recovery returned. [loadSnapshotStreamed] leaves those two components
+// until recovery returned. [loadSnapshotStreamedWith] leaves those two components
 // on disk; [restoreProperties] and [restoreEdgeHandles] read each one once,
 // decoding one record at a time into reused storage and handing it to the
 // graph-side applier, so the decoded form of a record is garbage before the
@@ -45,7 +45,7 @@ import (
 // size of each read from the file.
 const restoreReadBuffer = 256 << 10
 
-// streamedComponents holds the components [loadSnapshotStreamed] left on disk.
+// streamedComponents holds the components [loadSnapshotStreamedWith] left on disk.
 type streamedComponents struct {
 	properties  *streamedComponent
 	edgeHandles *streamedComponent
@@ -70,7 +70,8 @@ func newStreamedComponent(fsys fileSystem, path, name string, entry *FileEntry) 
 // every byte of which is checksummed. decodeApply returns the structural error
 // of the decode (wrapped under [ErrCorrupted] here) or the error of an apply.
 // Whatever decodeApply leaves unread is drained through the checksum, and a
-// CRC32C mismatch is returned in preference to either error. The reader is
+// CRC32C mismatch is returned in preference to either error; a decode error is
+// still chained under it, so the component's typed sentinel stays matchable. The reader is
 // bounded to the manifest size, as [readVerifiedProperties] bounds it.
 func (c *streamedComponent) stream(decodeApply func(br *bufio.Reader) (decodeErr, applyErr error)) error {
 	f, err := c.fsys.OpenComponent(c.path)
@@ -87,6 +88,12 @@ func (c *streamedComponent) stream(decodeApply func(br *bufio.Reader) (decodeErr
 	// when they were read, and the drain hashes the rest.
 	_, drainErr := io.Copy(io.Discard, tee)
 	if got := hasher.Sum32(); got != c.crc {
+		if decodeErr != nil {
+			// Keep the component's typed sentinel (ErrPropertiesCorrupted,
+			// ErrEdgeHandlesCorrupted) in the chain, as the materialising reader
+			// did: callers and the simulator's corruption scenario match it.
+			return fmt.Errorf("%w: %s crc32c=%d want=%d: %w", ErrCorrupted, c.name, got, c.crc, decodeErr)
+		}
 		return fmt.Errorf("%w: %s crc32c=%d want=%d", ErrCorrupted, c.name, got, c.crc)
 	}
 	switch {
@@ -100,11 +107,13 @@ func (c *streamedComponent) stream(decodeApply func(br *bufio.Reader) (decodeErr
 	return nil
 }
 
-// init registers the streamed restore with internal/snaprestore, the
-// module-private route by which store/recovery reaches it (rmp #3134).
+// init registers the streamed restore and the streamed verification with
+// internal/snaprestore, the module-private route by which store/recovery and
+// the simulator reach them (rmp #3134, #3139, #3140).
 func init() {
 	snaprestore.Register(
-		func(dir string) (any, error) { return loadSnapshotStreamed(dir) },
+		func(fsys any, dir string) (any, error) { return loadSnapshotStreamedWith(seamFS(fsys), dir) },
+		func(fsys any, dir string) (any, error) { return verifyPublishedWith(seamFS(fsys), dir) },
 		func(ls any, sink snaprestore.PropertySink) (int, error) {
 			return restoreProperties(mustLoaded(ls), sink)
 		},
@@ -112,6 +121,21 @@ func init() {
 			return restoreEdgeHandles(mustLoaded(ls), sink)
 		},
 	)
+}
+
+// seamFS returns the fileSystem a caller of internal/snaprestore passed: nil
+// selects the OS backend; any other value must implement this package's
+// fileSystem seam (the simulator's in-memory disk does), and anything else is a
+// programming error and panics.
+func seamFS(fsys any) fileSystem {
+	if fsys == nil {
+		return osBackend{}
+	}
+	f, ok := fsys.(fileSystem)
+	if !ok {
+		panic(fmt.Sprintf("snapshot: snaprestore passed filesystem %T, which does not implement the snapshot seam", fsys))
+	}
+	return f
 }
 
 // mustLoaded returns ls as the *LoadedSnapshot every caller of
@@ -124,25 +148,30 @@ func mustLoaded(ls any) *LoadedSnapshot {
 	return p
 }
 
-// loadSnapshotStreamed is [LoadSnapshotFull] for a caller that restores the
-// snapshot into a graph: it verifies and decodes every component except
+// loadSnapshotStreamedWith is [LoadSnapshotFullFS] for a caller that restores
+// the snapshot into a graph: it reads through fsys and verifies and decodes every component except
 // properties.bin and edgehandles.bin, which it leaves on disk. Its
 // [LoadedSnapshot.Properties] and [LoadedSnapshot.EdgeHandles] are therefore
 // empty; [restoreProperties] and [restoreEdgeHandles] stream those components
 // into the graph. The snapshot directory must stay unchanged until both have
 // returned. It is the loader store/recovery opens a store with, through
-// internal/snaprestore.
-func loadSnapshotStreamed(dir string) (LoadedSnapshot, error) {
-	return loadSnapshotFullWith(osBackend{}, dir, true)
+// internal/snaprestore (the simulator passes its own fileSystem there).
+func loadSnapshotStreamedWith(fsys fileSystem, dir string) (LoadedSnapshot, error) {
+	return loadSnapshotFullWith(fsys, dir, true)
 }
 
 // restoreProperties hands the properties of ls to sink and returns the number
 // of records decoded, unresolved ones included (the count
 // len(NodeProperties)+len(EdgeProperties) of the readback). For a snapshot from
-// [loadSnapshotStreamed] it streams properties.bin, verifying its CRC32C over
+// [loadSnapshotStreamedWith] it streams properties.bin, verifying its CRC32C over
 // the whole file; otherwise it feeds [LoadedSnapshot.Properties] record by
 // record. Both make the same calls on sink, and a snapshot without properties
 // makes none but the final Flush.
+//
+// A nil sink parses without applying: every record is read and checked
+// structurally and the whole file is checksummed, exactly as [ReadProperties]
+// checks it, but no value is decoded or applied (the published-snapshot
+// verification, [verifyPublishedWith]).
 //
 // An error wrapping [ErrCorrupted] is returned after records have been applied:
 // the graph behind sink must then be discarded (see the file comment).
@@ -150,8 +179,10 @@ func restoreProperties(ls *LoadedSnapshot, sink snaprestore.PropertySink) (int, 
 	c := ls.streamed.properties
 	if c == nil {
 		rb := &ls.Properties
-		if err := feedPropertiesReadback(rb, sink); err != nil {
-			return 0, err
+		if sink != nil {
+			if err := feedPropertiesReadback(rb, sink); err != nil {
+				return 0, err
+			}
 		}
 		return len(rb.NodeProperties) + len(rb.EdgeProperties), nil
 	}
@@ -174,8 +205,10 @@ func restoreProperties(ls *LoadedSnapshot, sink snaprestore.PropertySink) (int, 
 			if err := readNodePropRecord(br, &np, keyCount, &scratch); err != nil {
 				return err, nil
 			}
-			if err := feedNodeProperty(&np, keys, sink); err != nil {
-				return nil, err
+			if sink != nil {
+				if err := feedNodeProperty(&np, keys, sink); err != nil {
+					return nil, err
+				}
 			}
 			records++
 		}
@@ -189,10 +222,14 @@ func restoreProperties(ls *LoadedSnapshot, sink snaprestore.PropertySink) (int, 
 			if err := readEdgePropRecord(br, &ep, keyCount, &scratch); err != nil {
 				return err, nil
 			}
-			feedEdgeProperty(&ep, keys, sink)
+			if sink != nil {
+				feedEdgeProperty(&ep, keys, sink)
+			}
 			records++
 		}
-		sink.Flush()
+		if sink != nil {
+			sink.Flush()
+		}
 		return nil, nil
 	})
 	if err != nil {
@@ -205,10 +242,15 @@ func restoreProperties(ls *LoadedSnapshot, sink snaprestore.PropertySink) (int, 
 }
 
 // restoreEdgeHandles hands the per-handle edge metadata of ls to sink. For a
-// snapshot from [loadSnapshotStreamed] it streams edgehandles.bin, verifying
+// snapshot from [loadSnapshotStreamedWith] it streams edgehandles.bin, verifying
 // its CRC32C over the whole file; otherwise it feeds
 // [LoadedSnapshot.EdgeHandles] record by record. Both make the same calls on
 // sink.
+//
+// A nil sink parses without applying: every record is read, its values
+// decoded and checked, and the whole file checksummed, exactly as
+// [ReadEdgeHandles] checks it, but nothing is applied (the published-snapshot
+// verification, [verifyPublishedWith]).
 //
 // Errors are those of [ApplyEdgeHandlesToGraph], plus [ErrCorrupted] for a
 // malformed or mismatching file. After any error the graph behind sink must be
@@ -216,6 +258,9 @@ func restoreProperties(ls *LoadedSnapshot, sink snaprestore.PropertySink) (int, 
 func restoreEdgeHandles(ls *LoadedSnapshot, sink snaprestore.EdgeHandleSink) error {
 	c := ls.streamed.edgeHandles
 	if c == nil {
+		if sink == nil {
+			return nil
+		}
 		return feedEdgeHandleRecords(ls.EdgeHandles.Records, sink)
 	}
 	defer metrics.Time("store.snapshot.RestoreEdgeHandles").Stop()
@@ -229,6 +274,9 @@ func restoreEdgeHandles(ls *LoadedSnapshot, sink snaprestore.EdgeHandleSink) err
 		for i := uint64(0); i < count; i++ {
 			if err := readEdgeHandleRow(br, labels, keys, &row, &scratch); err != nil {
 				return fmt.Errorf("%w: record %d: %w", ErrEdgeHandlesCorrupted, i, err), nil
+			}
+			if sink == nil {
+				continue
 			}
 			if err := feedEdgeHandleRow(&row, sink); err != nil {
 				return nil, err

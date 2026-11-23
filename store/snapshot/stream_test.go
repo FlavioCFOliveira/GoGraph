@@ -211,6 +211,12 @@ func TestRestoreStreamed_CorruptionFails(t *testing.T) {
 				if !errors.Is(err, ErrCorrupted) || !strings.Contains(err.Error(), "crc32c=") || !strings.Contains(err.Error(), file) {
 					t.Fatalf("restore error = %v, want ErrCorrupted naming the %s CRC mismatch", err, file)
 				}
+				// A damaged header also fails the decode: the component's typed
+				// sentinel must stay in the chain, as the materialising reader
+				// reported it (the simulator's corruption scenario asserts it).
+				if off == 0 && !errors.Is(err, componentSentinel(file)) {
+					t.Fatalf("restore error = %v, want it to wrap %v", err, componentSentinel(file))
+				}
 			})
 		}
 	}
@@ -256,10 +262,92 @@ func TestLoadSnapshotStreamed_HoldsNoReadback(t *testing.T) {
 		return least
 	}
 	full := allocated(LoadSnapshotFull)
-	streamed := allocated(loadSnapshotStreamed)
+	streamed := allocated(func(d string) (LoadedSnapshot, error) { return loadSnapshotStreamedWith(osBackend{}, d) })
 	t.Logf("components on disk %d B; allocated: materialising %d B, streamed %d B", onDisk, full, streamed)
 	if full-streamed < onDisk {
 		t.Fatalf("streamed loader allocates %d B, only %d B less than the materialising loader's %d B; "+
 			"want at least the %d B of the streamed components on disk less", streamed, full-streamed, full, onDisk)
 	}
+}
+
+// TestVerifySnapshotReadable_StreamsComponents is the regression gate for rmp
+// #3139. The checkpoint verified each new snapshot with LoadSnapshotFull, which
+// decodes properties.bin and edgehandles.bin whole: on the audited store the
+// multi-GiB decode #3134 removed from the open came back at every checkpoint.
+// The verification now streams the two files. It must allocate at least their
+// on-disk size LESS than LoadSnapshotFull followed by the same mapper decode,
+// the old verification; a verification that materialised them would allocate
+// as much and fail. Allocation is read from TotalAlloc, the smallest of three
+// runs each.
+func TestVerifySnapshotReadable_StreamsComponents(t *testing.T) {
+	_, dir := streamFixture(t, 4000)
+	var onDisk int64
+	for _, f := range []string{PropertiesFile, EdgeHandlesFile} {
+		st, err := os.Stat(filepath.Join(dir, f))
+		if err != nil {
+			t.Fatal(err)
+		}
+		onDisk += st.Size()
+	}
+	allocated := func(verify func() error) int64 {
+		least := int64(-1)
+		for range 3 {
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			if err := verify(); err != nil {
+				t.Fatal(err)
+			}
+			runtime.ReadMemStats(&after)
+			if n := int64(after.TotalAlloc - before.TotalAlloc); least < 0 || n < least {
+				least = n
+			}
+		}
+		return least
+	}
+	materialising := allocated(func() error {
+		ls, err := LoadSnapshotFull(dir)
+		if err != nil {
+			return err
+		}
+		return VerifyMapperDecodable[string](ls.Mapper, nil)
+	})
+	streamed := allocated(func() error { return VerifySnapshotReadable[string](dir, nil) })
+	t.Logf("components on disk %d B; allocated: materialising verification %d B, streamed %d B", onDisk, materialising, streamed)
+	if materialising-streamed < onDisk {
+		t.Fatalf("VerifySnapshotReadable allocates %d B, only %d B less than the materialising verification's %d B; "+
+			"want at least the %d B of the streamed components on disk less", streamed, materialising-streamed, materialising, onDisk)
+	}
+}
+
+// TestVerifySnapshotReadable_RejectsCorruptStreamedComponent pins that the
+// streamed verification still refuses a damaged snapshot, so a checkpoint never
+// truncates the log below it: the last byte of each streamed component (a value
+// byte, found only by the whole-file checksum) and its magic (a decode failure)
+// both yield ErrCorrupted.
+func TestVerifySnapshotReadable_RejectsCorruptStreamedComponent(t *testing.T) {
+	t.Parallel()
+	for _, file := range []string{PropertiesFile, EdgeHandlesFile} {
+		for _, off := range []int{-1, 0} {
+			t.Run(fmt.Sprintf("%s@%d", file, off), func(t *testing.T) {
+				t.Parallel()
+				_, dir := streamFixture(t, 40)
+				if err := VerifySnapshotReadable[string](dir, nil); err != nil {
+					t.Fatalf("intact snapshot refused: %v", err)
+				}
+				corruptByte(t, filepath.Join(dir, file), off)
+				if err := VerifySnapshotReadable[string](dir, nil); !errors.Is(err, ErrCorrupted) {
+					t.Fatalf("verification error = %v, want ErrCorrupted", err)
+				}
+			})
+		}
+	}
+}
+
+// componentSentinel returns the typed corruption sentinel of a streamed
+// component's structural reader.
+func componentSentinel(file string) error {
+	if file == PropertiesFile {
+		return ErrPropertiesCorrupted
+	}
+	return ErrEdgeHandlesCorrupted
 }

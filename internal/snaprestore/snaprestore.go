@@ -15,9 +15,12 @@
 //
 // # Mechanism
 //
-// store/snapshot registers three functions once, from an init function: a
-// loader that leaves the two components on disk, and one streaming function
-// per component. They are not generic, because a function value cannot be,
+// store/snapshot registers four functions once, from an init function: a
+// loader that leaves the two components on disk, the parse half of the
+// published-snapshot verification, and one streaming function per component.
+// The loader and the verification take the snapshot filesystem as an any: nil
+// selects the OS, and the simulator passes its in-memory disk adapter, which
+// implements store/snapshot's filesystem seam (rmp #3139, #3140). They are not generic, because a function value cannot be,
 // and this package cannot import store/snapshot (store/snapshot imports it), so
 // the loaded snapshot travels as an any: the loader returns a
 // snapshot.LoadedSnapshot, and each streaming function takes a
@@ -63,10 +66,15 @@ type EdgeHandleSink interface {
 	EdgeHandle(src, dst graph.NodeID, handle uint64, labels []string, props []lpgrestore.EdgeHandleProperty[lpg.PropertyValue]) error
 }
 
-// LoadFunc loads the snapshot rooted at dir and returns a
-// snapshot.LoadedSnapshot that leaves properties.bin and edgehandles.bin on
-// disk.
-type LoadFunc func(dir string) (any, error)
+// LoadFunc loads the snapshot rooted at dir, read through fsys (nil: the OS),
+// and returns a snapshot.LoadedSnapshot that leaves properties.bin and
+// edgehandles.bin on disk.
+type LoadFunc func(fsys any, dir string) (any, error)
+
+// VerifyFunc runs the parse half of snapshot.VerifySnapshotReadable on the
+// snapshot rooted at dir, read through fsys (nil: the OS), and returns its
+// snapshot.MapperReadback for the decode half.
+type VerifyFunc func(fsys any, dir string) (any, error)
 
 // PropertiesFunc streams the properties of ls, a *snapshot.LoadedSnapshot, into
 // sink and returns the number of records it decoded.
@@ -80,6 +88,7 @@ type EdgeHandlesFunc func(ls any, sink EdgeHandleSink) error
 // initialisation; read-only afterwards.
 var (
 	load        LoadFunc
+	verify      VerifyFunc
 	properties  PropertiesFunc
 	edgeHandles EdgeHandlesFunc
 )
@@ -88,11 +97,11 @@ var (
 // once, from an init function. A second registration is a programming error
 // and panics. Register is not safe for concurrent use; it is meant for package
 // initialisation only.
-func Register(l LoadFunc, p PropertiesFunc, e EdgeHandlesFunc) {
+func Register(l LoadFunc, v VerifyFunc, p PropertiesFunc, e EdgeHandlesFunc) {
 	if load != nil {
 		panic("snaprestore: Register called twice")
 	}
-	load, properties, edgeHandles = l, p, e
+	load, verify, properties, edgeHandles = l, v, p, e
 }
 
 // mustRegistered panics when store/snapshot has not registered: with
@@ -110,7 +119,27 @@ func mustRegistered() {
 // snapshot directory must stay unchanged until both restores have returned.
 func Load(dir string) (any, error) {
 	mustRegistered()
-	return load(dir)
+	return load(nil, dir)
+}
+
+// LoadFS is [Load] reading through fsys, which must implement store/snapshot's
+// filesystem seam; the simulator passes its in-memory disk adapter. The
+// streamed components keep reading through fsys when [RestoreProperties] and
+// [RestoreEdgeHandles] stream them.
+func LoadFS(fsys any, dir string) (any, error) {
+	mustRegistered()
+	return load(fsys, dir)
+}
+
+// VerifyFS runs the parse half of snapshot.VerifySnapshotReadable on the
+// snapshot rooted at dir, reading through fsys as [LoadFS] does: every
+// component is parsed and checksummed, properties.bin and edgehandles.bin
+// streamed without being decoded whole, and a legacy shape refused. It returns
+// the snapshot.MapperReadback, for the caller to run
+// snapshot.VerifyMapperDecodable with its codec.
+func VerifyFS(fsys any, dir string) (any, error) {
+	mustRegistered()
+	return verify(fsys, dir)
 }
 
 // RestoreProperties applies the properties of ls, a *snapshot.LoadedSnapshot
