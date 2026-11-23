@@ -2,8 +2,10 @@
 
 ## Status
 
-Accepted (deferred) — rmp gograph #1714, filed 2026-06-24, status BACKLOG,
-user decision recorded.
+Accepted (deferred). The user decided on 2026-06-24 to keep `Leiden`
+serial; rmp gograph #1714 records that decision. The 2026-11-23 backlog
+audit (#1714 comment 1587) classified #1714 as resolved: the decision meets
+its acceptance criteria. No open rmp task tracks a revisit of this decision.
 
 ## Context
 
@@ -12,10 +14,10 @@ Leiden's local-move and refinement phases visit nodes in `NodeID` order,
 with a fixed "first candidate community wins" tie-break rule for equal
 modularity-gain moves. The godoc states this makes the algorithm
 "bit-for-bit reproducible" across runs on the same input, same machine, and
-same Go toolchain (`search/community/leiden.go:91` and surrounding
-comments). By the 2026-06-24 performance audit, Leiden is the module's
-heaviest analytic and its last remaining sequential one: 1.43s / 96.5MB / 0
-goroutines on the audited workload (`docs/audit-performance-2026-06-24.md:123`).
+same Go toolchain (`search/community/leiden.go:97-116`). By the 2026-06-24
+performance audit, Leiden is the module's heaviest analytic and its last
+remaining sequential one: 1.43s / 96.5MB / 0 goroutines on the audited
+workload (`docs/audit-performance-2026-06-24.md:123`).
 
 Parallelizing Leiden's local-moving phase was evaluated as a performance
 lever. The state-of-the-art parallel Leiden formulations in the literature
@@ -53,9 +55,10 @@ own godoc promises today, which is a determinism-contract change, not a
 performance-only change, and requires explicit user sign-off rather than
 being treated as a routine optimization.
 
-The user's recorded decision is to preserve the existing determinism
-contract on `Leiden` rather than weaken it, and to rely on
-`LabelPropagation` for the fast/approximate tier in the meantime.
+The user's decision, recorded on #1714 on 2026-06-24 ("DEFERRED
+2026-06-24 (USER DECISION: keep serial)"), is to preserve the existing
+determinism contract on `Leiden` and to rely on `LabelPropagation` for the
+fast/approximate tier.
 
 ## Consequences
 
@@ -73,14 +76,17 @@ contract on `Leiden` rather than weaken it, and to rely on
   new, separately named, non-deterministic-but-quality-equivalent API, and
   (b) a modularity-within-epsilon quality battery across seeds to certify
   that the async variant's output quality does not regress versus serial
-  Leiden, per the acceptance criteria already recorded on the deferred
-  ticket.
+  Leiden, as stated in the acceptance criteria of #1714.
 
 ## Evidence / links
 
-- `search/community/leiden.go:80-99` — determinism contract godoc (node
+- `search/community/leiden.go:97-116` — determinism contract godoc (node
   order, tie-break rule, bit-for-bit reproducibility claim).
-- `docs/audit-performance-2026-06-24.md:123,135,149,153` — Leiden identified
+- `search/community/leiden.go:94-95` — concurrency contract godoc.
+- `search/community/leiden.go:117,128` — `Leiden` and `LeidenCtx`, the only
+  Leiden entry points. Neither starts a goroutine; the module has no
+  `LeidenParallel`.
+- `docs/audit-performance-2026-06-24.md:123,153-154` — Leiden identified
   as the last sequential heavy analytic (1.43s/96.5MB/#1713-#1714).
 - Traag et al., 2019, "From Louvain to Leiden: guaranteeing well-connected
   communities" — the serial algorithm GoGraph implements.
@@ -90,6 +96,8 @@ contract on `Leiden` rather than weaken it, and to rely on
 - Lu, Halappanavar, et al., Grappolo — parallel modularity-based clustering
   literature describing the swap problem.
 - rmp gograph task #1714 — `Leiden parallel: separate LeidenParallel with
-  documented non-bit-identical contract (USER DECISION)`, status BACKLOG,
-  records the rejected-alternative rationale and acceptance criteria for a
-  future `LeidenParallel` verbatim.
+  documented non-bit-identical contract (USER DECISION)`. Its technical
+  requirements record the user's 2026-06-24 "keep serial" decision and the
+  rejected-alternative rationale; its acceptance criteria state the
+  conditions for a future `LeidenParallel`. Comment 1587 (2026-11-23)
+  classifies it as resolved.

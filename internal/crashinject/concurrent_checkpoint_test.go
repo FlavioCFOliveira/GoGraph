@@ -237,6 +237,33 @@ func TestCrashRecovery_ConcurrentCheckpoint_PrePrefixTruncate(t *testing.T) {
 		scenario, g.LiveOrder(), g.AdjList().Size(), len(acked))
 }
 
+// ccpCaptureBoundariesPerCheckpoint is how many times the
+// snapshot.capture.component-boundary breakpoint fires in one checkpoint's
+// capture: after the edge handles, the labels, the properties, and the mapper /
+// node-id / tombstone components (store/snapshot captureGraph).
+const ccpCaptureBoundariesPerCheckpoint = 4
+
+// TestCrashRecovery_ConcurrentCheckpoint_MidCapture crashes the child INSIDE the
+// in-memory capture of a checkpoint running concurrently with four committing
+// writers (rmp #3144): between the property and the mapper components of the
+// sixth checkpoint, with part of the image built and nothing of that checkpoint
+// written. Recovery must ignore the lost capture entirely — the previous
+// published snapshot plus the WAL — and reconstruct a state in which every
+// transaction is whole and every acknowledged one is present.
+func TestCrashRecovery_ConcurrentCheckpoint_MidCapture(t *testing.T) {
+	const scenario = "snapshot.capture.component-boundary"
+	// Five whole checkpoints' worth of boundaries, then two more: the crash
+	// lands after the sixth capture's properties component.
+	const skip = 5*ccpCaptureBoundariesPerCheckpoint + 2
+	dir, acked := runConcurrentCheckpointCrash(t, scenario, skip)
+	g := recoverGraph(t, dir)
+	if v := checkConcurrentCheckpoint(g, ccpUniverse, acked); len(v) > 0 {
+		t.Errorf("%s: recovery violated the ACID contract:\n%s", scenario, strings.Join(v, "\n"))
+	}
+	t.Logf("%s: recovered %d nodes / %d arcs, %d acknowledged transactions all whole",
+		scenario, g.LiveOrder(), g.AdjList().Size(), len(acked))
+}
+
 // TestCrashRecovery_ConcurrentCheckpoint_OracleReportsTearing is the checker's own
 // negative control: it feeds checkConcurrentCheckpoint a graph carrying a
 // deliberately TORN transaction — two endpoints whose arc is missing, which is

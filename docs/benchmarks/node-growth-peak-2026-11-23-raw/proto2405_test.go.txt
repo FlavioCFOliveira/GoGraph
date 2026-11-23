@@ -1,0 +1,749 @@
+package lpg
+
+// THROWAWAY PROTOTYPE for rmp #2405 / #2407 (scratch copy only, never merged).
+//
+// Four node-attribute stores, all using the REAL labelBag / propBag /
+// PropertyValue code and NodeIDs issued by the REAL graph.Mapper:
+//
+//	cur    — today's layout: 256 stripes x { map[NodeID]labelBag } and
+//	         256 stripes x { map[NodeID]propBag }, two locks per labelled+propertied write.
+//	merged — option (a): 256 stripes x { map[NodeID]nodeAttrs{labelBag, propBag} }.
+//	dense  — option (b): 256 stripes x a segmented array of nodeAttrs indexed by
+//	         the intra-shard index id>>8 (dense by the Mapper's construction).
+//	compact— option (b'): as dense, with a 40-byte record (inline single label +
+//	         inline property stream + an overflow pointer for multi-label/promoted).
+//
+// The segmented array grows 8,8,16,...,512 records, then 1024-record segments:
+// nothing is ever copied on growth, so there is no rehash transient.
+
+import (
+	"fmt"
+	"math/bits"
+	"os"
+	"runtime"
+	"runtime/debug"
+	"runtime/metrics"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/FlavioCFOliveira/GoGraph/graph"
+	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
+)
+
+const pShards = 256
+
+type attrStore interface {
+	setLabel(id graph.NodeID, lid LabelID)
+	setProp(id graph.NodeID, k PropertyKeyID, v PropertyValue)
+	hasLabel(id graph.NodeID, lid LabelID) bool
+	getProp(id graph.NodeID, k PropertyKeyID) (PropertyValue, bool)
+}
+
+// ---- cur ----
+
+type curStore struct {
+	l [pShards]struct {
+		mu sync.RWMutex
+		m  map[graph.NodeID]labelBag
+		d  map[graph.NodeID]*nodeLabelDelta
+	}
+	p [pShards]struct {
+		mu sync.RWMutex
+		m  map[graph.NodeID]propBag
+		d  map[graph.NodeID]*nodePropDelta
+	}
+}
+
+func newCur(hint int) *curStore {
+	s := &curStore{}
+	for i := range s.l {
+		s.l[i].m = make(map[graph.NodeID]labelBag, hint)
+		s.p[i].m = make(map[graph.NodeID]propBag, hint)
+	}
+	return s
+}
+
+func (s *curStore) setLabel(id graph.NodeID, lid LabelID) {
+	sh := &s.l[uint64(id)&(pShards-1)]
+	sh.mu.Lock()
+	b := sh.m[id]
+	b.add(lid)
+	sh.m[id] = b
+	sh.mu.Unlock()
+}
+
+func (s *curStore) setProp(id graph.NodeID, k PropertyKeyID, v PropertyValue) {
+	sh := &s.p[uint64(id)&(pShards-1)]
+	sh.mu.Lock()
+	b := sh.m[id]
+	b.set(k, v)
+	sh.m[id] = b
+	sh.mu.Unlock()
+}
+
+func (s *curStore) hasLabel(id graph.NodeID, lid LabelID) bool {
+	sh := &s.l[uint64(id)&(pShards-1)]
+	sh.mu.RLock()
+	b := sh.m[id]
+	ok := b.has(lid)
+	sh.mu.RUnlock()
+	return ok
+}
+
+func (s *curStore) getProp(id graph.NodeID, k PropertyKeyID) (PropertyValue, bool) {
+	sh := &s.p[uint64(id)&(pShards-1)]
+	sh.mu.RLock()
+	b := sh.m[id]
+	v, ok := b.get(k)
+	sh.mu.RUnlock()
+	return v, ok
+}
+
+// ---- merged (a) ----
+
+type nodeAttrs struct {
+	lb labelBag
+	pb propBag
+}
+
+type mergedStore struct {
+	s [pShards]struct {
+		mu sync.RWMutex
+		m  map[graph.NodeID]nodeAttrs
+		dl map[graph.NodeID]*nodeLabelDelta
+		dp map[graph.NodeID]*nodePropDelta
+	}
+}
+
+func newMerged(hint int) *mergedStore {
+	s := &mergedStore{}
+	for i := range s.s {
+		s.s[i].m = make(map[graph.NodeID]nodeAttrs, hint)
+	}
+	return s
+}
+
+func (s *mergedStore) setLabel(id graph.NodeID, lid LabelID) {
+	sh := &s.s[uint64(id)&(pShards-1)]
+	sh.mu.Lock()
+	a := sh.m[id]
+	a.lb.add(lid)
+	sh.m[id] = a
+	sh.mu.Unlock()
+}
+
+func (s *mergedStore) setProp(id graph.NodeID, k PropertyKeyID, v PropertyValue) {
+	sh := &s.s[uint64(id)&(pShards-1)]
+	sh.mu.Lock()
+	a := sh.m[id]
+	a.pb.set(k, v)
+	sh.m[id] = a
+	sh.mu.Unlock()
+}
+
+func (s *mergedStore) hasLabel(id graph.NodeID, lid LabelID) bool {
+	sh := &s.s[uint64(id)&(pShards-1)]
+	sh.mu.RLock()
+	a := sh.m[id]
+	ok := a.lb.has(lid)
+	sh.mu.RUnlock()
+	return ok
+}
+
+func (s *mergedStore) getProp(id graph.NodeID, k PropertyKeyID) (PropertyValue, bool) {
+	sh := &s.s[uint64(id)&(pShards-1)]
+	sh.mu.RLock()
+	a := sh.m[id]
+	v, ok := a.pb.get(k)
+	sh.mu.RUnlock()
+	return v, ok
+}
+
+// ---- segmented array ----
+
+const (
+	segSmallLog = 3  // first segment holds 8
+	segBigLog   = 10 // steady segments hold 1024
+	segBig      = 1 << segBigLog
+)
+
+// segOf maps an intra-shard index to (segment, offset).
+func segOf(idx uint64) (int, uint64) {
+	if idx < segBig {
+		if idx < 1<<segSmallLog {
+			return 0, idx
+		}
+		k := bits.Len64(idx >> segSmallLog) // 1..7
+		return k, idx - (1 << (segSmallLog + k - 1))
+	}
+	j := idx - segBig
+	return (segBigLog - segSmallLog + 1) + int(j>>segBigLog), j & (segBig - 1)
+}
+
+func segLen(k int) int {
+	if k == 0 {
+		return 1 << segSmallLog
+	}
+	if k <= segBigLog-segSmallLog {
+		return 1 << (segSmallLog + k - 1)
+	}
+	return segBig
+}
+
+type segArr[T any] struct{ segs [][]T }
+
+func (a *segArr[T]) at(idx uint64) *T {
+	k, off := segOf(idx)
+	if k >= len(a.segs) {
+		return nil
+	}
+	return &a.segs[k][off]
+}
+
+func (a *segArr[T]) slot(idx uint64) *T {
+	k, off := segOf(idx)
+	for len(a.segs) <= k {
+		a.segs = append(a.segs, make([]T, segLen(len(a.segs))))
+	}
+	return &a.segs[k][off]
+}
+
+// ---- dense (b) ----
+
+type denseStore struct {
+	s [pShards]struct {
+		mu sync.RWMutex
+		a  segArr[nodeAttrs]
+		dl map[graph.NodeID]*nodeLabelDelta
+		dp map[graph.NodeID]*nodePropDelta
+	}
+}
+
+func newDense(int) *denseStore { return &denseStore{} }
+
+func (s *denseStore) setLabel(id graph.NodeID, lid LabelID) {
+	sh := &s.s[uint64(id)&(pShards-1)]
+	sh.mu.Lock()
+	sh.a.slot(uint64(id) >> 8).lb.add(lid)
+	sh.mu.Unlock()
+}
+
+func (s *denseStore) setProp(id graph.NodeID, k PropertyKeyID, v PropertyValue) {
+	sh := &s.s[uint64(id)&(pShards-1)]
+	sh.mu.Lock()
+	sh.a.slot(uint64(id) >> 8).pb.set(k, v)
+	sh.mu.Unlock()
+}
+
+func (s *denseStore) hasLabel(id graph.NodeID, lid LabelID) bool {
+	sh := &s.s[uint64(id)&(pShards-1)]
+	sh.mu.RLock()
+	r := sh.a.at(uint64(id) >> 8)
+	ok := r != nil && r.lb.has(lid)
+	sh.mu.RUnlock()
+	return ok
+}
+
+func (s *denseStore) getProp(id graph.NodeID, k PropertyKeyID) (PropertyValue, bool) {
+	sh := &s.s[uint64(id)&(pShards-1)]
+	sh.mu.RLock()
+	r := sh.a.at(uint64(id) >> 8)
+	var v PropertyValue
+	ok := false
+	if r != nil {
+		v, ok = r.pb.get(k)
+	}
+	sh.mu.RUnlock()
+	return v, ok
+}
+
+// ---- compact (b') ----
+
+// compactRec is 40 bytes: the property stream inline, the dominant
+// single-label case inline, everything rarer behind ext.
+type compactRec struct {
+	buf    []byte // propBag stream state
+	ext    *compactExt
+	single LabelID
+	count  uint8 // 0 or 1 inline; 2 = labels live in ext.lb
+}
+
+type compactExt struct {
+	lb labelBag
+	pm map[PropertyKeyID]PropertyValue // promoted property map
+}
+
+type compactStore struct {
+	s [pShards]struct {
+		mu sync.RWMutex
+		a  segArr[compactRec]
+		dl map[graph.NodeID]*nodeLabelDelta
+		dp map[graph.NodeID]*nodePropDelta
+	}
+}
+
+func newCompact(int) *compactStore { return &compactStore{} }
+
+func (r *compactRec) addLabel(lid LabelID) {
+	switch r.count {
+	case 0:
+		r.single, r.count = lid, 1
+	case 1:
+		if r.single == lid {
+			return
+		}
+		if r.ext == nil {
+			r.ext = &compactExt{}
+		}
+		r.ext.lb.add(r.single)
+		r.ext.lb.add(lid)
+		r.single, r.count = 0, 2
+	default:
+		r.ext.lb.add(lid)
+	}
+}
+
+func (r *compactRec) hasLabelR(lid LabelID) bool {
+	switch r.count {
+	case 0:
+		return false
+	case 1:
+		return r.single == lid
+	default:
+		return r.ext.lb.has(lid)
+	}
+}
+
+func (r *compactRec) bag() propBag {
+	b := propBag{buf: r.buf}
+	if r.ext != nil {
+		b.m = r.ext.pm
+	}
+	return b
+}
+
+func (s *compactStore) setLabel(id graph.NodeID, lid LabelID) {
+	sh := &s.s[uint64(id)&(pShards-1)]
+	sh.mu.Lock()
+	sh.a.slot(uint64(id) >> 8).addLabel(lid)
+	sh.mu.Unlock()
+}
+
+func (s *compactStore) setProp(id graph.NodeID, k PropertyKeyID, v PropertyValue) {
+	sh := &s.s[uint64(id)&(pShards-1)]
+	sh.mu.Lock()
+	r := sh.a.slot(uint64(id) >> 8)
+	b := r.bag()
+	b.set(k, v)
+	r.buf = b.buf
+	if b.m != nil {
+		if r.ext == nil {
+			r.ext = &compactExt{}
+		}
+		r.ext.pm = b.m
+		r.buf = nil
+	}
+	sh.mu.Unlock()
+}
+
+func (s *compactStore) hasLabel(id graph.NodeID, lid LabelID) bool {
+	sh := &s.s[uint64(id)&(pShards-1)]
+	sh.mu.RLock()
+	r := sh.a.at(uint64(id) >> 8)
+	ok := r != nil && r.hasLabelR(lid)
+	sh.mu.RUnlock()
+	return ok
+}
+
+func (s *compactStore) getProp(id graph.NodeID, k PropertyKeyID) (PropertyValue, bool) {
+	sh := &s.s[uint64(id)&(pShards-1)]
+	sh.mu.RLock()
+	r := sh.a.at(uint64(id) >> 8)
+	var v PropertyValue
+	ok := false
+	if r != nil {
+		b := r.bag()
+		v, ok = b.get(k)
+	}
+	sh.mu.RUnlock()
+	return v, ok
+}
+
+// ---- harness ----
+
+func newStore(kind string, hint int) attrStore {
+	switch kind {
+	case "cur":
+		return newCur(hint)
+	case "merged":
+		return newMerged(hint)
+	case "dense":
+		return newDense(hint)
+	case "compact":
+		return newCompact(hint)
+	case "curpre":
+		return newCur(max(hint, benchN/pShards))
+	}
+	panic(kind)
+}
+
+var protoKinds = []string{"cur", "merged", "dense", "compact"}
+
+func benchKinds() []string {
+	if v := os.Getenv("PROTO_BENCH_KINDS"); v != "" {
+		return strings.Split(v, ",")
+	}
+	return protoKinds
+}
+
+func pKey(i int) string { return "__cx_" + strconv.FormatUint(uint64(i), 16) }
+
+func pVal(i int) PropertyValue { return StringValue(fmt.Sprintf("p%08d", i)) }
+
+func pLive() uint64 {
+	runtime.GC()
+	runtime.GC()
+	debug.FreeOSMemory()
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	return m.HeapAlloc
+}
+
+func envInt(name string, def int) int {
+	if v := os.Getenv(name); v != "" {
+		n, err := strconv.Atoi(v)
+		if err == nil {
+			return n
+		}
+	}
+	return def
+}
+
+// TestProto2405_PerNode measures live heap per node of mapper + one store,
+// one store kind per process (PROTO_KIND), PROTO_N nodes, PROTO_SHAPE
+// "lp" (1 label + 1 nine-char string property) or "l" (label only).
+func TestProto2405_PerNode(t *testing.T) {
+	kind := os.Getenv("PROTO_KIND")
+	if kind == "" {
+		t.Skip("PROTO_KIND unset")
+	}
+	n := envInt("PROTO_N", 1_000_000)
+	shape := os.Getenv("PROTO_SHAPE")
+	before := pLive()
+	m := graph.NewMapper[string]()
+	var st attrStore
+	if kind != "mapper" {
+		st = newStore(kind, 0)
+	}
+	for i := range n {
+		id := m.Intern(pKey(i))
+		if st != nil {
+			st.setLabel(id, 1)
+			if shape != "l" {
+				st.setProp(id, 1, pVal(i))
+			}
+		}
+	}
+	after := pLive()
+	t.Logf("PERNODE kind=%s shape=%s n=%d bytes_per_node=%.2f", kind, shape, n, float64(after-before)/float64(n))
+	runtime.KeepAlive(m)
+	runtime.KeepAlive(st)
+}
+
+func protoIDs(n int) []graph.NodeID {
+	m := graph.NewMapper[string]()
+	ids := make([]graph.NodeID, n)
+	for i := range ids {
+		ids[i] = m.Intern(pKey(i))
+	}
+	return ids
+}
+
+var (
+	idsOnce sync.Once
+	idsAll  []graph.NodeID
+	valsAll []PropertyValue
+)
+
+const benchN = 1 << 20
+
+func benchData() ([]graph.NodeID, []PropertyValue) {
+	idsOnce.Do(func() {
+		idsAll = protoIDs(benchN)
+		valsAll = make([]PropertyValue, benchN)
+		for i := range valsAll {
+			valsAll[i] = pVal(i)
+		}
+	})
+	return idsAll, valsAll
+}
+
+func fanOut(g, n int, fn func(lo, hi int)) {
+	var wg sync.WaitGroup
+	per := n / g
+	for w := range g {
+		lo, hi := w*per, (w+1)*per
+		if w == g-1 {
+			hi = n
+		}
+		wg.Add(1)
+		go func() { defer wg.Done(); fn(lo, hi) }()
+	}
+	wg.Wait()
+}
+
+// BenchmarkProto2405_Write: one op = 1 Mi fresh node inserts (label + prop)
+// into an empty store, split across G goroutines over disjoint id ranges.
+func BenchmarkProto2405_Write(b *testing.B) {
+	ids, vals := benchData()
+	for _, kind := range benchKinds() {
+		for _, g := range []int{1, 8, 64} {
+			b.Run(fmt.Sprintf("%s/G%d", kind, g), func(b *testing.B) {
+				for b.Loop() {
+					b.StopTimer()
+					st := newStore(kind, 0)
+					runtime.GC()
+					b.StartTimer()
+					fanOut(g, benchN, func(lo, hi int) {
+						for i := lo; i < hi; i++ {
+							st.setLabel(ids[i], 1)
+							st.setProp(ids[i], 1, vals[i])
+						}
+					})
+				}
+				b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N)/benchN, "ns/node")
+			})
+		}
+	}
+}
+
+// BenchmarkProto2405_Read: one op = 1 Mi (hasLabel + getProp) reads over a
+// preloaded store, split across G goroutines, each striding the id list.
+func BenchmarkProto2405_Read(b *testing.B) {
+	ids, vals := benchData()
+	for _, kind := range benchKinds() {
+		st := newStore(kind, 0)
+		for i := range ids {
+			st.setLabel(ids[i], 1)
+			st.setProp(ids[i], 1, vals[i])
+		}
+		for _, g := range []int{1, 8, 64} {
+			b.Run(fmt.Sprintf("%s/G%d", kind, g), func(b *testing.B) {
+				var sink sync.Mutex
+				for b.Loop() {
+					fanOut(g, benchN, func(lo, hi int) {
+						hit := 0
+						for i := lo; i < hi; i++ {
+							// spread: a multiplicative stride over the whole id set
+							id := ids[(i*2654435761)&(benchN-1)]
+							if st.hasLabel(id, 1) {
+								if _, ok := st.getProp(id, 1); ok {
+									hit++
+								}
+							}
+						}
+						if hit != hi-lo {
+							sink.Lock()
+							panic("miss")
+						}
+					})
+				}
+				b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N)/benchN, "ns/read")
+			})
+		}
+	}
+}
+
+// ---- #2407 peak sampler ----
+
+var peakNames = []string{
+	"/memory/classes/total:bytes",
+	"/memory/classes/heap/released:bytes",
+	"/memory/classes/heap/objects:bytes",
+	"/gc/heap/allocs:bytes",
+	"/gc/cycles/total:gc-cycles",
+}
+
+type peakSampler struct {
+	s                           []metrics.Sample
+	peakRes, peakObj            uint64
+	peakAt                      int
+	allocStart                  uint64
+	samples                     int
+}
+
+func newPeakSampler() *peakSampler {
+	p := &peakSampler{s: make([]metrics.Sample, len(peakNames))}
+	for i, n := range peakNames {
+		p.s[i].Name = n
+	}
+	metrics.Read(p.s)
+	p.allocStart = p.s[3].Value.Uint64()
+	return p
+}
+
+func (p *peakSampler) read() (res, obj, alloc, gcs uint64) {
+	metrics.Read(p.s)
+	res = p.s[0].Value.Uint64() - p.s[1].Value.Uint64()
+	return res, p.s[2].Value.Uint64(), p.s[3].Value.Uint64(), p.s[4].Value.Uint64()
+}
+
+func (p *peakSampler) sample(at int) {
+	res, obj, _, _ := p.read()
+	p.samples++
+	if res > p.peakRes {
+		p.peakRes, p.peakAt = res, at
+	}
+	if obj > p.peakObj {
+		p.peakObj = obj
+	}
+}
+
+func maxRSS() uint64 {
+	var ru syscall.Rusage
+	_ = syscall.Getrusage(syscall.RUSAGE_SELF, &ru)
+	return uint64(ru.Maxrss) // bytes on darwin
+}
+
+// TestProto2407_Peak loads PROTO_N nodes (label + 9-char string property)
+// monotonically, sampling the runtime's resident estimate every
+// PROTO_EVERY nodes. PROTO_KIND is "real" (the real lpg.Graph) or a
+// prototype store kind (with its own Mapper). PROTO_HINT pre-sizes each of
+// the prototype's shard maps to that many entries.
+func TestProto2407_Peak(t *testing.T) {
+	kind := os.Getenv("PROTO_KIND")
+	if kind == "" {
+		t.Skip("PROTO_KIND unset")
+	}
+	n := envInt("PROTO_N", 1_000_000)
+	every := envInt("PROTO_EVERY", 5000)
+	hint := envInt("PROTO_HINT", 0)
+	base := pLive()
+	baseRSS := maxRSS()
+	p := newPeakSampler()
+	start := time.Now()
+	var keep any
+	if kind == "real" {
+		g := New[string, float64](adjlist.Config{})
+		for i := range n {
+			k := pKey(i)
+			if err := g.SetNodeLabel(k, "P1"); err != nil {
+				t.Fatal(err)
+			}
+			if err := g.SetNodeProperty(k, "sid", pVal(i)); err != nil {
+				t.Fatal(err)
+			}
+			if (i+1)%every == 0 {
+				p.sample(i + 1)
+			}
+		}
+		keep = g
+	} else {
+		m := graph.NewMapper[string]()
+		st := newStore(kind, hint)
+		for i := range n {
+			id := m.Intern(pKey(i))
+			st.setLabel(id, 1)
+			st.setProp(id, 1, pVal(i))
+			if (i+1)%every == 0 {
+				p.sample(i + 1)
+			}
+		}
+		keep = [2]any{m, st}
+	}
+	elapsed := time.Since(start)
+	defer func() {
+		if g, ok := keep.(*Graph[string, float64]); ok {
+			_ = g.Close()
+		}
+	}()
+	resEnd, objEnd, allocEnd, gcs := p.read()
+	live := pLive() - base
+	resSteady, _, _, _ := p.read()
+	t.Logf("PEAK kind=%s n=%d every=%d hint=%d samples=%d gcs=%d elapsed=%s "+
+		"peak_res=%d peak_at=%d peak_obj=%d res_end_preGC=%d obj_end=%d "+
+		"steady_res=%d live=%d alloc_during_load=%d maxrss=%d base_maxrss=%d "+
+		"RATIO peak_res/steady_res=%.3f peak_res/live=%.3f maxrss/steady_res=%.3f alloc/live=%.3f",
+		kind, n, every, hint, p.samples, gcs, elapsed,
+		p.peakRes, p.peakAt, p.peakObj, resEnd, objEnd,
+		resSteady, live, allocEnd-p.allocStart, maxRSS(), baseRSS,
+		float64(p.peakRes)/float64(resSteady), float64(p.peakRes)/float64(live),
+		float64(maxRSS())/float64(resSteady), float64(allocEnd-p.allocStart)/float64(live))
+	runtime.KeepAlive(keep)
+}
+
+// TestProto2405_Equivalence checks every prototype store answers like cur,
+// including the multi-label and promoted-property paths.
+func TestProto2405_Equivalence(t *testing.T) {
+	ids := protoIDs(5000)
+	stores := map[string]attrStore{}
+	for _, k := range protoKinds {
+		stores[k] = newStore(k, 0)
+	}
+	for i, id := range ids {
+		for _, st := range stores {
+			for l := 0; l <= i%12; l++ {
+				st.setLabel(id, LabelID(l+1))
+			}
+			for k := 0; k <= i%20; k++ {
+				st.setProp(id, PropertyKeyID(k+1), pVal(i*31+k))
+			}
+		}
+	}
+	ref := stores["cur"]
+	for i, id := range ids {
+		for _, k := range protoKinds {
+			st := stores[k]
+			for l := 1; l <= 14; l++ {
+				if st.hasLabel(id, LabelID(l)) != ref.hasLabel(id, LabelID(l)) {
+					t.Fatalf("%s label mismatch node %d label %d", k, i, l)
+				}
+			}
+			for p := 1; p <= 22; p++ {
+				v1, ok1 := st.getProp(id, PropertyKeyID(p))
+				v0, ok0 := ref.getProp(id, PropertyKeyID(p))
+				if ok1 != ok0 || (ok0 && !propValuesDefinitelyEqual(v0, v1)) {
+					t.Fatalf("%s prop mismatch node %d key %d", k, i, p)
+				}
+			}
+		}
+	}
+	// absent node
+	for _, k := range protoKinds {
+		if stores[k].hasLabel(graph.NodeID(1<<40), 1) {
+			t.Fatalf("%s: absent node has a label", k)
+		}
+	}
+}
+
+// BenchmarkProto2405_Update: one op = 1 Mi in-place writes (re-assert the
+// label + overwrite the property) on a PRELOADED store, random id order, so no
+// growth happens: it isolates per-write cost from growth cost.
+func BenchmarkProto2405_Update(b *testing.B) {
+	ids, vals := benchData()
+	for _, kind := range benchKinds() {
+		st := newStore(kind, 0)
+		for i := range ids {
+			st.setLabel(ids[i], 1)
+			st.setProp(ids[i], 1, vals[i])
+		}
+		for _, g := range []int{1, 8, 64} {
+			b.Run(fmt.Sprintf("%s/G%d", kind, g), func(b *testing.B) {
+				for b.Loop() {
+					fanOut(g, benchN, func(lo, hi int) {
+						for i := lo; i < hi; i++ {
+							j := (i * 2654435761) & (benchN - 1)
+							st.setLabel(ids[j], 1)
+							st.setProp(ids[j], 1, vals[(j+1)&(benchN-1)])
+						}
+					})
+				}
+				b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N)/benchN, "ns/write")
+			})
+		}
+	}
+}

@@ -204,8 +204,8 @@ func TestCheckpoint_EngineCommitOrdering_KeepsAnAckedCommit(t *testing.T) {
 	}()
 
 	if err := cp.Trigger(); err != nil {
-		<-writerDone
-		t.Fatalf("checkpoint: %v", err)
+		werr := <-writerDone
+		t.Fatalf("checkpoint: %v (late writer returned %v)", err, werr)
 	}
 	if err := <-writerDone; err != nil {
 		t.Fatalf("late writer: %v", err)

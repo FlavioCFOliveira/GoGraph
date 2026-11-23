@@ -67,7 +67,7 @@ func TestEdgeHandleRecord_PerRecordCountBoundary_2784(t *testing.T) {
 		}
 		var scratch [28]byte
 		return writeEdgeHandleRecord(io.Discard, scratch[:], &raw,
-			map[string]uint32{"L": 0}, map[string]uint32{"k": 0})
+			map[string]uint32{"L": 0}, map[string]uint32{"k": 0}, nil)
 	}
 
 	for _, tc := range []struct {

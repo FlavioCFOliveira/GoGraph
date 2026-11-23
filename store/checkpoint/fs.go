@@ -20,8 +20,8 @@ import (
 //
 // The default backend ([osSnapshotBackend]) calls
 // snapshot.WriteSnapshotFullWith* / snapshot.ReadManifestFile /
-// snapshot.LoadSnapshotFull / snapshot.VerifyMapperDecodable verbatim, so the
-// production checkpoint path is byte-identical to the pre-seam code. The
+// snapshot.VerifySnapshotReadable verbatim, so the production checkpoint path
+// is byte-identical to the pre-seam code. The
 // deterministic-simulation harness supplies an in-memory backend via
 // [WithSnapshotFS].
 //
@@ -58,9 +58,12 @@ type snapshotBackend[N comparable, W any] interface {
 	// An implementation MUST perform BOTH halves, each with the same call
 	// recovery makes, and MUST NOT substitute a cheaper proxy for either:
 	//
-	//   - THE PARSE — snapshot.LoadSnapshotFull, matching
-	//     store/recovery.osBackend.LoadSnapshot. Not stat-ing the files, not
-	//     re-reading the manifest, not checking a CRC alone (rmp #2749).
+	//   - THE PARSE — the streamed snapshot reader store/recovery's
+	//     osBackend.LoadSnapshot opens a store with (rmp #3134), parsing every
+	//     component and streaming properties.bin and edgehandles.bin record by
+	//     record with a CRC32C over each whole file (rmp #3139). Not stat-ing
+	//     the files, not re-reading the manifest, not checking a CRC alone
+	//     (rmp #2749).
 	//   - THE DECODE — snapshot.VerifyMapperDecodable over the mapper readback
 	//     the parse produced, matching the decode step of
 	//     snapshot.ApplyMapperToGraphWithCodec, which is what recovery calls
@@ -119,9 +122,12 @@ func (osSnapshotBackend[N, W]) ReadManifest(path string) (snapshot.Manifest, err
 // legacy store also runs — in the two steps recovery performs, in recovery's
 // order:
 //
-//  1. snapshot.LoadSnapshotFull — the SAME call store/recovery makes to load a
-//     snapshot at startup (recovery.osBackend.LoadSnapshot), so a snapshot this
-//     accepts is one recovery's reader can parse (rmp #2749).
+//  1. the streamed snapshot reader — the SAME reader store/recovery loads a
+//     snapshot with at startup (recovery.osBackend.LoadSnapshot), so a snapshot
+//     this accepts is one recovery's reader can parse (rmp #2749). It parses
+//     every component and streams properties.bin and edgehandles.bin record by
+//     record, checksumming each whole file, without decoding them whole
+//     (rmp #3139).
 //  2. snapshot.VerifyMapperDecodable — the decode step of the SAME call
 //     recovery makes next on the readback it just obtained
 //     (snapshot.ApplyMapperToGraphWithCodec, store/recovery/recovery.go), so a
@@ -134,8 +140,9 @@ func (osSnapshotBackend[N, W]) ReadManifest(path string) (snapshot.Manifest, err
 // the codec belongs to the store.
 //
 // The parsed image is discarded once both steps agree: only the error is
-// load-bearing, and holding the readback alive would double the checkpoint's
-// peak footprint for no gain.
+// load-bearing. Holding a decoded readback alive would add it to the
+// checkpoint's peak footprint for no gain, which is why the two largest
+// components are streamed and never decoded whole.
 func (osSnapshotBackend[N, W]) VerifySnapshotReadable(snapDir string, codec txn.Codec[N]) error {
 	return snapshot.VerifySnapshotReadable[N](snapDir, codec)
 }

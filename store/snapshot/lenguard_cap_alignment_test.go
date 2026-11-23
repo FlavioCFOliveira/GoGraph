@@ -205,7 +205,7 @@ func TestEdgeHandleWriterWiresTheValueGuard(t *testing.T) {
 		propVals: []lpg.PropertyValue{lpg.BytesValue([]byte("small"))},
 	}
 	var buf bytes.Buffer
-	n, err := writeEdgeHandleRecord(&buf, make([]byte, 32), raw, map[string]uint32{}, map[string]uint32{"k": 0})
+	n, err := writeEdgeHandleRecord(&buf, make([]byte, 32), raw, map[string]uint32{}, map[string]uint32{"k": 0}, nil)
 	if err != nil {
 		t.Fatalf("in-cap edge-handle record must still write: %v", err)
 	}

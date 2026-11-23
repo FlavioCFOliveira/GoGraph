@@ -149,10 +149,14 @@ func TestCoverGateReclaimsItsTemporariesOnSignal(t *testing.T) {
 			done := make(chan error, 1)
 			go func() { done <- cmd.Wait() }()
 			select {
-			case <-done:
+			case werr := <-done:
+				// The shell was signalled on purpose, so a non-zero exit is its
+				// expected result; what is asserted is the temporaries it left.
+				_ = werr
 			case <-time.After(30 * time.Second):
 				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-				<-done
+				werr := <-done
+				_ = werr // killed just above; the receive only reaps it
 				t.Fatalf("cover_gate.sh did not exit within 30s of %s; the handler is "+
 					"deferred, which is what happens when the instrumented run is in "+
 					"the FOREGROUND instead of backgrounded and waited on (rmp #2549). "+

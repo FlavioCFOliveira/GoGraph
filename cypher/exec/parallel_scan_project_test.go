@@ -188,8 +188,12 @@ func TestParallelScanProject_Cancellation(t *testing.T) {
 	cancel()
 
 	select {
-	case <-done:
-		// Clean completion or cancellation error both acceptable; only a hang fails.
+	case err := <-done:
+		// Clean completion or cancellation error both acceptable; any other
+		// error is a defect.
+		if err != nil && !errors.Is(err, context.Canceled) {
+			t.Fatalf("ParallelScanProject after cancellation: %v, want nil or context.Canceled", err)
+		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("ParallelScanProject did not return within 2s after cancellation")
 	}

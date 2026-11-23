@@ -1444,13 +1444,16 @@ func driveBoltServer(ctx context.Context, w io.Writer, eng *cypher.Engine) error
 	shutErr := srv.Shutdown(shutCtx)
 	shutCancel()
 	serveCancel()
-	<-serveErr
+	serveRet := <-serveErr
 
 	if driveErr != nil {
 		return driveErr
 	}
 	if shutErr != nil {
 		return fmt.Errorf("shutdown: %w", shutErr)
+	}
+	if serveRet != nil {
+		return fmt.Errorf("serve: %w", serveRet)
 	}
 	return nil
 }

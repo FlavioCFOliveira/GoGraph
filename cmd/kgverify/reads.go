@@ -97,7 +97,7 @@ func firstSymbolLabel(row []any, idx int) string {
 
 func readTaskNodes(repo, roadmap string) ([]taskNode, error) {
 	const q = `MATCH (t:Task)
-RETURN t.id AS id, t.status AS status, t.title AS title, t.name AS name,
+RETURN labels(t) AS labels, t.id AS id, t.status AS status, t.title AS title, t.name AS name,
        t.task_id AS taskID, t.number AS number`
 	r, err := graphQuery(repo, roadmap, q)
 	if err != nil {
@@ -119,13 +119,86 @@ RETURN t.id AS id, t.status AS status, t.title AS title, t.name AS name,
 	return out, nil
 }
 
+// edgeTypeBatch bounds how many relationship types one edge-shape statement
+// names, so the statement length stays bounded however many types the graph
+// holds. Batches name disjoint types, so concatenating their replies is exact.
+const edgeTypeBatch = 128
+
+// readEdgeShapes reads every live edge form with its count, in two steps.
+//
+// The gg namespace dwarfs the curated graph (GG_REL alone outnumbers the
+// curated edges about seventy to one), and a single `MATCH (a)-[r]->(b)` scans
+// it all even with a WHERE on type(r), which pushed this read past the graph
+// server's statement budget under load. So step 1 lists the relationship types
+// with db.relationshipTypes() and drops the gg ones; step 2 matches only the
+// curated types by name, which the engine serves without touching gg edges.
+//
+// Completeness rests on the procedure's contract: db.relationshipTypes() is
+// backed by graph/lpg RelationshipTypesInUse (graph/lpg/introspect.go at
+// v0.17.2, the engine the rmp server embeds), which walks the inline and
+// overflow type label of every live edge, uncommitted writes included. It
+// therefore returns a superset of the types any MATCH can see, and no live
+// edge type is skipped. graphQuery's post-filter still drops every gg row,
+// including curated-type edges that touch a gg node.
 func readEdgeShapes(repo, roadmap string) ([]edgeShape, error) {
-	const q = `MATCH (a)-[r]->(b)
-RETURN labels(a) AS src, type(r) AS type, labels(b) AS dst, count(*) AS n`
-	rows, err := graphQuery(repo, roadmap, q)
+	types, err := graphQuery(repo, roadmap,
+		"CALL db.relationshipTypes() YIELD relationshipType RETURN relationshipType AS type")
 	if err != nil {
 		return nil, err
 	}
+	var out []edgeShape
+	for _, q := range edgeShapeStatements(curatedRelTypes(types), edgeTypeBatch) {
+		rows, err := graphQuery(repo, roadmap, q)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, edgeShapesFrom(rows)...)
+	}
+	return out, nil
+}
+
+// curatedRelTypes reads the type names out of a db.relationshipTypes() reply,
+// leaving out the gg namespace.
+func curatedRelTypes(r *rows) []string {
+	idx := r.col(ggRelTypeColumn)
+	out := make([]string, 0, len(r.Rows))
+	for _, row := range r.Rows {
+		if t, ok := r.str(row, idx); ok && t != "" && !isGGRelType(t) {
+			out = append(out, t)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// edgeShapeStatements builds the step-2 statements, at most batch types each.
+// No types yields no statements, so nothing is issued.
+func edgeShapeStatements(types []string, batch int) []string {
+	if batch < 1 {
+		batch = 1
+	}
+	out := make([]string, 0, (len(types)+batch-1)/batch)
+	for i := 0; i < len(types); i += batch {
+		group := types[i:min(i+batch, len(types))]
+		quoted := make([]string, len(group))
+		for j, t := range group {
+			quoted[j] = quoteIdent(t)
+		}
+		out = append(out, "MATCH (a)-[r:"+strings.Join(quoted, "|")+
+			"]->(b) RETURN labels(a) AS src, type(r) AS type, labels(b) AS dst, count(*) AS n")
+	}
+	return out
+}
+
+// quoteIdent renders a name as an openCypher escaped symbolic name: wrapped in
+// backticks, with each embedded backtick doubled, so no type name can end the
+// identifier early or inject Cypher.
+func quoteIdent(s string) string {
+	return "`" + strings.ReplaceAll(s, "`", "``") + "`"
+}
+
+// edgeShapesFrom decodes a readEdgeShapes reply.
+func edgeShapesFrom(rows *rows) []edgeShape {
 	iSrc, iType, iDst, iN := rows.col("src"), rows.col("type"), rows.col("dst"), rows.col("n")
 	out := make([]edgeShape, 0, len(rows.Rows))
 	for _, row := range rows.Rows {
@@ -141,7 +214,7 @@ RETURN labels(a) AS src, type(r) AS type, labels(b) AS dst, count(*) AS n`
 			Count: count,
 		})
 	}
-	return out, nil
+	return out
 }
 
 func readLabelCounts(repo, roadmap string) (map[string]int, error) {
@@ -150,6 +223,11 @@ func readLabelCounts(repo, roadmap string) (map[string]int, error) {
 	if err != nil {
 		return nil, err
 	}
+	return labelCountsFrom(rows), nil
+}
+
+// labelCountsFrom decodes a readLabelCounts reply into a per-label node count.
+func labelCountsFrom(rows *rows) map[string]int {
 	iLabels, iN := rows.col("labels"), rows.col("n")
 	out := map[string]int{}
 	for _, row := range rows.Rows {
@@ -161,11 +239,11 @@ func readLabelCounts(repo, roadmap string) (map[string]int, error) {
 			out[l] += count
 		}
 	}
-	return out, nil
+	return out
 }
 
 func readComponentNodes(repo, roadmap string) ([]componentNode, error) {
-	const q = `MATCH (n:Component) RETURN n.name AS name, n.path AS path, n.file AS file`
+	const q = `MATCH (n:Component) RETURN labels(n) AS labels, n.name AS name, n.path AS path, n.file AS file`
 	rows, err := graphQuery(repo, roadmap, q)
 	if err != nil {
 		return nil, err

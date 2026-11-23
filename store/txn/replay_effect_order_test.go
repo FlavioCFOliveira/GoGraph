@@ -161,8 +161,8 @@ func TestCommit_NoOpOpsAreNotLoggedSoReplayMatchesMemory(t *testing.T) {
 			// recover to the acknowledged state.
 			if err := b.Commit(); err != nil && !errors.Is(err, mvcc.ErrSerializationConflict) {
 				close(v.release)
-				<-doneA
-				t.Fatalf("B commit: %v", err)
+				errA := <-doneA
+				t.Fatalf("B commit: %v (A commit returned %v)", err, errA)
 			}
 			close(v.release)
 			if err := <-doneA; err != nil {

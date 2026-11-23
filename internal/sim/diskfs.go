@@ -11,6 +11,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/snaprestore"
 	"github.com/FlavioCFOliveira/GoGraph/store/csrfile"
 	"github.com/FlavioCFOliveira/GoGraph/store/snapshot"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
@@ -85,9 +86,10 @@ func (s simCSRFS) ReadFile(path string) ([]byte, error) { return s.disk.ReadFile
 func (s simCSRFS) ParentDirSync(childPath string) error { return s.disk.ParentDirSync(childPath) }
 
 // simRecoveryFS adapts a [SimDisk] to the store/recovery filesystem seam. Its
-// LoadSnapshot forwards to snapshot.LoadSnapshotFullFS with a [simSnapshotFS]
-// over the same disk, so the satisfaction check for the snapshot seam happens
-// in this package (where the concrete adapter is named).
+// LoadSnapshot forwards to the streamed loader production recovery uses
+// (snaprestore.LoadFS) with a [simSnapshotFS] over the same disk, so the
+// simulated recovery streams properties.bin and edgehandles.bin off the
+// in-memory disk exactly as production streams them off the OS (rmp #3140).
 type simRecoveryFS struct{ disk *SimDisk }
 
 func (s simRecoveryFS) Stat(path string) (fs.FileInfo, error) { return s.disk.Stat(path) }
@@ -129,7 +131,15 @@ func (s simRecoveryFS) WritePrefixMarker(walPath string) error {
 }
 
 func (s simRecoveryFS) LoadSnapshot(snapDir string) (snapshot.LoadedSnapshot, error) {
-	return snapshot.LoadSnapshotFullFS(simSnapshotFS(s), snapDir)
+	v, err := snaprestore.LoadFS(simSnapshotFS(s), snapDir)
+	if err != nil {
+		return snapshot.LoadedSnapshot{}, err
+	}
+	ls, ok := v.(snapshot.LoadedSnapshot)
+	if !ok {
+		return snapshot.LoadedSnapshot{}, fmt.Errorf("sim: snaprestore.LoadFS returned %T, want snapshot.LoadedSnapshot", v)
+	}
+	return ls, nil
 }
 
 // simWALFS adapts a [SimDisk] to the store/wal path-based filesystem seam
@@ -196,14 +206,16 @@ func (s simCheckpointBackend[N, W]) ReadManifest(path string) (snapshot.Manifest
 }
 
 // VerifySnapshotReadable mirrors the production readback
-// ([checkpoint.osSnapshotBackend.VerifySnapshotReadable]) step for step, off the
-// in-memory disk:
+// ([checkpoint.osSnapshotBackend.VerifySnapshotReadable], that is
+// snapshot.VerifySnapshotReadable) step for step, off the in-memory disk:
 //
-//  1. it parses the published snapshot with the SAME full reader the simulated
-//     recovery uses ([simRecoveryFS.LoadSnapshot] ->
-//     snapshot.LoadSnapshotFullFS), so the checkpointer's pre-truncation
-//     readback (rmp #2749) is exercised inside DST with the simulator's fault
-//     injection applied to it, exactly as it is in production;
+//  1. it parses the published snapshot with the SAME streamed reader the
+//     simulated recovery uses ([simRecoveryFS.LoadSnapshot]), through
+//     snaprestore.VerifyFS: every component parsed and checksummed,
+//     properties.bin and edgehandles.bin streamed record by record, a legacy
+//     shape refused — so the checkpointer's pre-truncation readback (rmp #2749,
+//     #3139) is exercised inside DST with the simulator's fault injection
+//     applied to it, exactly as it is in production;
 //  2. it then decodes every codec-encoded mapper key with the store's codec,
 //     the step the simulated recovery performs next
 //     (snapshot.ApplyMapperToGraphWithCodec), so DST also exercises the
@@ -215,11 +227,15 @@ func (s simCheckpointBackend[N, W]) ReadManifest(path string) (snapshot.Manifest
 // seam and not the other would leave the simulator testing a weaker guarantee
 // than the module ships.
 func (s simCheckpointBackend[N, W]) VerifySnapshotReadable(snapDir string, codec txn.Codec[N]) error {
-	loaded, err := snapshot.LoadSnapshotFullFS(simSnapshotFS(s), snapDir)
+	v, err := snaprestore.VerifyFS(simSnapshotFS(s), snapDir)
 	if err != nil {
 		return err
 	}
-	return snapshot.VerifyMapperDecodable[N](loaded.Mapper, codec)
+	mapper, ok := v.(snapshot.MapperReadback)
+	if !ok {
+		return fmt.Errorf("sim: snaprestore.VerifyFS returned %T, want snapshot.MapperReadback", v)
+	}
+	return snapshot.VerifyMapperDecodable[N](mapper, codec)
 }
 
 // simWALSegments returns the segment files of the WAL at walPath on disk,

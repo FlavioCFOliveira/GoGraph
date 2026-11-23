@@ -2,6 +2,7 @@ package server_test
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"os"
 	"testing"
@@ -60,7 +61,11 @@ func TestMain(m *testing.M) {
 	// unblocks Accept and allows Serve to return.
 	cancel()
 	select {
-	case <-serveErr:
+	case err := <-serveErr:
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "TestMain: shared server Serve returned %v at teardown, want nil\n", err)
+			code = 1
+		}
 	case <-time.After(5 * time.Second):
 		// Best effort; do not block exit indefinitely on a stuck server.
 	}

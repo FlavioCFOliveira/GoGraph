@@ -56,7 +56,7 @@ func holeImage(t *testing.T, g *lpg.Graph[string, float64], at *lpg.Snapshot) (m
 	if err != nil {
 		t.Fatalf("CaptureGraph: %v", err)
 	}
-	rb, err := ReadMapperString(bytes.NewReader(capt.mapper.bytes))
+	rb, err := ReadMapperString(bytes.NewReader(capt.mapper.joined()))
 	if err != nil {
 		t.Fatalf("ReadMapperString: %v", err)
 	}
@@ -66,7 +66,7 @@ func holeImage(t *testing.T, g *lpg.Graph[string, float64], at *lpg.Snapshot) (m
 	}
 	var dead []graph.NodeID
 	if capt.tombstones.present {
-		tb, terr := ReadTombstones(bytes.NewReader(capt.tombstones.bytes))
+		tb, terr := ReadTombstones(bytes.NewReader(capt.tombstones.joined()))
 		if terr != nil {
 			t.Fatalf("ReadTombstones: %v", terr)
 		}
@@ -75,7 +75,7 @@ func holeImage(t *testing.T, g *lpg.Graph[string, float64], at *lpg.Snapshot) (m
 	if !capt.nodeIDs.present {
 		t.Fatal("the capture emitted mapper.bin without nodeids.bin")
 	}
-	next, err := ReadNodeIDs(bytes.NewReader(capt.nodeIDs.bytes))
+	next, err := ReadNodeIDs(bytes.NewReader(capt.nodeIDs.joined()))
 	if err != nil {
 		t.Fatalf("ReadNodeIDs: %v", err)
 	}
@@ -250,7 +250,7 @@ func TestCapture_QuiescedInstantEmitsEveryVisibleNode(t *testing.T) {
 		t.Fatalf("CaptureGraph on a quiesced instant: %v", err)
 	}
 
-	rb, err := ReadMapperString(bytes.NewReader(capt.mapper.bytes))
+	rb, err := ReadMapperString(bytes.NewReader(capt.mapper.joined()))
 	if err != nil {
 		t.Fatalf("ReadMapperString: %v", err)
 	}

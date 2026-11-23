@@ -54,11 +54,14 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"slices"
 	"sort"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgrestore"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
+	"github.com/FlavioCFOliveira/GoGraph/internal/snaprestore"
 )
 
 // EdgeHandlesFile is the conventional file name carrying the durable
@@ -140,12 +143,32 @@ type edgeHandleRaw struct {
 func WriteEdgeHandles[N comparable, W any](w io.Writer, g *lpg.Graph[N, W], at *lpg.Snapshot) (size int64, crc uint32, emitted bool, err error) {
 	defer metrics.Time("store.snapshot.WriteEdgeHandles").Stop()
 
-	raws, labelNames, keyNames := collectEdgeHandleRecords(g, at)
-	if len(raws) == 0 {
+	// The format writes the sorted label and key tables and the record count
+	// BEFORE the records, and a record names its labels and keys by their
+	// index in those tables. Until rmp #3144 every record was therefore first
+	// materialised (3.1 GiB of transient records on the audited store) and
+	// serialised afterwards. Now each record is serialised as the walk reaches
+	// it, into an in-memory body, naming its labels and keys by PROVISIONAL
+	// indices (first-seen order); once the walk has seen every name, the
+	// indices in the body are rewritten in place to the sorted tables'. The
+	// body then holds exactly the bytes the old writer emitted.
+	var body chunkSink
+	labelIDs := newProvisionalTable()
+	keyIDs := newProvisionalTable()
+	count, bodyBytes, err := streamEdgeHandleRecords(g, at, &body, labelIDs, keyIDs)
+	if err != nil {
+		metrics.IncCounter("store.snapshot.WriteEdgeHandles.errors", 1)
+		return 0, 0, false, err
+	}
+	if count == 0 {
 		return 0, 0, false, nil
 	}
-	labelIdx := buildNameIndex(labelNames)
-	keyIdx := buildKeyIndex(keyNames)
+	labelNames, labelRemap := labelIDs.sorted()
+	keyNames, keyRemap := keyIDs.sorted()
+	if err := remapEdgeHandleBody(body.chunks, count, labelRemap, keyRemap); err != nil {
+		metrics.IncCounter("store.snapshot.WriteEdgeHandles.errors", 1)
+		return 0, 0, false, err
+	}
 
 	bw := bufio.NewWriterSize(w, 1<<16)
 	hasher := crc32.New(castagnoli)
@@ -177,23 +200,16 @@ func WriteEdgeHandles[N comparable, W any](w io.Writer, g *lpg.Graph[N, W], at *
 		metrics.IncCounter("store.snapshot.WriteEdgeHandles.errors", 1)
 		return 0, 0, false, err
 	}
-	if err := writeU64(uint64(len(raws))); err != nil {
+	if err := writeU64(count); err != nil {
 		metrics.IncCounter("store.snapshot.WriteEdgeHandles.errors", 1)
 		return 0, 0, false, err
 	}
 	total += 8
-
-	// scratch is the reusable per-record packing buffer (28 bytes covers the
-	// largest fixed group), allocated once so records cost no per-field allocs.
-	var scratch [28]byte
-	for i := range raws {
-		n, werr := writeEdgeHandleRecord(tee, scratch[:], &raws[i], labelIdx, keyIdx)
-		if werr != nil {
-			metrics.IncCounter("store.snapshot.WriteEdgeHandles.errors", 1)
-			return 0, 0, false, werr
-		}
-		total += n
+	if err := emitBody(w, bw, hasher, &body); err != nil {
+		metrics.IncCounter("store.snapshot.WriteEdgeHandles.errors", 1)
+		return 0, 0, false, err
 	}
+	total += bodyBytes
 
 	if err := bw.Flush(); err != nil {
 		metrics.IncCounter("store.snapshot.WriteEdgeHandles.errors", 1)
@@ -202,12 +218,221 @@ func WriteEdgeHandles[N comparable, W any](w io.Writer, g *lpg.Graph[N, W], at *
 	return total, hasher.Sum32(), true, nil
 }
 
-// writeEdgeHandleRecord serialises one record and returns the byte count.
+// provisionalTable assigns each distinct name a provisional index in
+// first-seen order while edge-handle records are serialised, and later the
+// permutation to the sorted table the format stores. It is used by one
+// goroutine; it is not safe for concurrent use.
+type provisionalTable struct {
+	ids   map[string]uint32
+	names []string
+}
+
+func newProvisionalTable() *provisionalTable {
+	return &provisionalTable{ids: make(map[string]uint32)}
+}
+
+// sorted returns the names in ascending order and remap, where remap[p] is the
+// sorted index of the name with provisional index p.
+func (t *provisionalTable) sorted() (names []string, remap []uint32) {
+	names = slices.Clone(t.names)
+	sort.Strings(names)
+	final := make(map[string]uint32, len(names))
+	for i, n := range names {
+		final[n] = uint32(i)
+	}
+	remap = make([]uint32, len(t.names))
+	for p, n := range t.names {
+		remap[p] = final[n]
+	}
+	return names, remap
+}
+
+// streamEdgeHandleRecords walks every live durable edge handle at `at` and
+// serialises each one that carries a label or a property into body, in the
+// walk's deterministic order, with label and key names given provisional
+// indices by labels and keys. Within a record the label names and property keys
+// are sorted for byte-stability, exactly as before. It returns the number of
+// records and of body bytes.
+func streamEdgeHandleRecords[N comparable, W any](g *lpg.Graph[N, W], at *lpg.Snapshot, body io.Writer, labels, keys *provisionalTable) (count uint64, bodyBytes int64, err error) {
+	var raw edgeHandleRaw
+	var arena propValueArena
+	// scratch is the reusable per-record packing buffer (28 bytes covers the
+	// largest fixed group), allocated once so records cost no per-field allocs.
+	var scratch [28]byte
+	g.WalkEdgeHandlesAsOf(at, func(t lpg.EdgeHandleTriple) bool {
+		lbls := g.EdgeLabelsByHandleIDAsOf(t.Src, t.Dst, t.Handle, at)
+		props := g.EdgePropertiesByHandleIDAsOf(t.Src, t.Dst, t.Handle, at)
+		if len(lbls) == 0 && len(props) == 0 {
+			return true
+		}
+		sort.Strings(lbls)
+		raw.propKeys = raw.propKeys[:0]
+		for k := range props {
+			raw.propKeys = append(raw.propKeys, k)
+		}
+		sort.Strings(raw.propKeys)
+		clear(raw.propVals)
+		raw.propVals = raw.propVals[:0]
+		for _, k := range raw.propKeys {
+			raw.propVals = append(raw.propVals, props[k])
+		}
+		for _, l := range lbls {
+			labels.add(l)
+		}
+		for _, k := range raw.propKeys {
+			keys.add(k)
+		}
+		raw.src, raw.dst, raw.handle, raw.labels = uint64(t.Src), uint64(t.Dst), t.Handle, lbls
+		arena.reset()
+		n, werr := writeEdgeHandleRecord(body, scratch[:], &raw, labels.ids, keys.ids, &arena)
+		if werr != nil {
+			err = werr
+			return false
+		}
+		bodyBytes += n
+		count++
+		return true
+	})
+	return count, bodyBytes, err
+}
+
+// add gives name a provisional index if it has none.
+func (t *provisionalTable) add(name string) {
+	if _, ok := t.ids[name]; ok {
+		return
+	}
+	t.ids[name] = uint32(len(t.names)) //nolint:gosec // G115: bounded by the table ceiling, as in sorted
+	t.names = append(t.names, name)
+}
+
+// remapEdgeHandleBody rewrites, in place, every label index and property-key
+// index of the count serialised edge-handle records in chunks from provisional
+// to final indices. It walks the records with the layout
+// [writeEdgeHandleRecord] emits; a field may straddle two chunks. It returns an
+// error only for a body that does not hold count well-formed records, which
+// would be a defect of the writer.
+func remapEdgeHandleBody(chunks [][]byte, count uint64, labelRemap, keyRemap []uint32) error {
+	identity := func(m []uint32) bool {
+		for i, v := range m {
+			if uint32(i) != v {
+				return false
+			}
+		}
+		return true
+	}
+	if identity(labelRemap) && identity(keyRemap) {
+		return nil
+	}
+	c := chunkCursor{chunks: chunks}
+	for r := uint64(0); r < count; r++ {
+		c.skip(24) // src, dst, handle
+		labelCount := c.u32()
+		for range labelCount {
+			if err := c.remapU32(labelRemap); err != nil {
+				return err
+			}
+		}
+		propCount := c.u32()
+		for range propCount {
+			if err := c.remapU32(keyRemap); err != nil {
+				return err
+			}
+			c.skip(1) // kind
+			c.skip(int(c.u32()))
+		}
+		if c.err != nil {
+			return c.err
+		}
+	}
+	return c.err
+}
+
+// chunkCursor reads and patches a byte stream held as a list of chunks, in
+// order. A fixed-width field may straddle two chunks. Reading past the end
+// sets err and yields zeros.
+type chunkCursor struct {
+	err    error
+	chunks [][]byte
+	ci     int // current chunk
+	off    int // offset in the current chunk
+}
+
+// at returns a pointer to the next byte and advances past it.
+func (c *chunkCursor) next() *byte {
+	for c.ci < len(c.chunks) && c.off == len(c.chunks[c.ci]) {
+		c.ci++
+		c.off = 0
+	}
+	if c.ci == len(c.chunks) {
+		if c.err == nil {
+			c.err = errors.New("snapshot: edge handle body shorter than its records")
+		}
+		return nil
+	}
+	p := &c.chunks[c.ci][c.off]
+	c.off++
+	return p
+}
+
+// skip advances n bytes.
+func (c *chunkCursor) skip(n int) {
+	for n > 0 && c.err == nil {
+		for c.ci < len(c.chunks) && c.off == len(c.chunks[c.ci]) {
+			c.ci++
+			c.off = 0
+		}
+		if c.ci == len(c.chunks) {
+			c.err = errors.New("snapshot: edge handle body shorter than its records")
+			return
+		}
+		k := min(n, len(c.chunks[c.ci])-c.off)
+		c.off += k
+		n -= k
+	}
+}
+
+// u32 reads one little-endian uint32.
+func (c *chunkCursor) u32() uint32 {
+	var v uint32
+	for i := range 4 {
+		p := c.next()
+		if p == nil {
+			return 0
+		}
+		v |= uint32(*p) << (8 * i)
+	}
+	return v
+}
+
+// remapU32 replaces the next little-endian uint32 v with m[v], in place.
+func (c *chunkCursor) remapU32(m []uint32) error {
+	var ps [4]*byte
+	var v uint32
+	for i := range 4 {
+		ps[i] = c.next()
+		if ps[i] == nil {
+			return c.err
+		}
+		v |= uint32(*ps[i]) << (8 * i)
+	}
+	if uint64(v) >= uint64(len(m)) {
+		return fmt.Errorf("snapshot: edge handle body names provisional index %d of %d", v, len(m))
+	}
+	nv := m[v]
+	for i := range 4 {
+		*ps[i] = byte(nv >> (8 * i)) //nolint:gosec // G115: deliberate truncation, one little-endian byte of nv per iteration
+	}
+	return nil
+}
+
+// writeEdgeHandleRecord serialises one record and returns the byte count. A
+// non-nil arena receives the encoded values (the caller resets it between
+// records); nil encodes each value into a fresh slice.
 // scratch must be a caller-owned buffer of at least 28 bytes, reused across
 // records so each fixed-width field group is packed with PutUintNN and emitted
 // in one Write — byte-identical to the per-field binary.Write it replaces, but
 // without that path's per-field reflection/boxing and per-record allocation.
-func writeEdgeHandleRecord(w io.Writer, scratch []byte, r *edgeHandleRaw, labelIdx, keyIdx map[string]uint32) (int64, error) {
+func writeEdgeHandleRecord(w io.Writer, scratch []byte, r *edgeHandleRaw, labelIdx, keyIdx map[string]uint32, arena *propValueArena) (int64, error) {
 	total := int64(0)
 	// Fixed prefix: src(8) | dst(8) | handle(8) | labelCount(4) = 28 bytes.
 	binary.LittleEndian.PutUint64(scratch[0:8], r.src)
@@ -247,7 +472,13 @@ func writeEdgeHandleRecord(w io.Writer, scratch []byte, r *edgeHandleRaw, labelI
 		if !ok {
 			return 0, fmt.Errorf("snapshot: edge handle property key %q not in table", key)
 		}
-		valBytes, verr := encodePropertyValue(r.propVals[j])
+		var valBytes []byte
+		var verr error
+		if arena != nil {
+			valBytes, verr = encodePropertyValueInto(arena, r.propVals[j])
+		} else {
+			valBytes, verr = encodePropertyValue(r.propVals[j])
+		}
 		if verr != nil {
 			return 0, verr
 		}
@@ -270,61 +501,6 @@ func writeEdgeHandleRecord(w io.Writer, scratch []byte, r *edgeHandleRaw, labelI
 	return total, nil
 }
 
-// collectEdgeHandleRecords walks every live durable edge handle and gathers
-// the per-handle labels and properties, returning the raw records plus the
-// de-duplicated, sorted label-name and property-key tables. A handle with no
-// label and no property is skipped (nothing to persist for it). Within each
-// record the label names and property keys are sorted for byte-stability.
-func collectEdgeHandleRecords[N comparable, W any](g *lpg.Graph[N, W], at *lpg.Snapshot) (raws []edgeHandleRaw, labelNames, keyNames []string) {
-	labelSet := make(map[string]struct{})
-	keySet := make(map[string]struct{})
-	g.WalkEdgeHandlesAsOf(at, func(t lpg.EdgeHandleTriple) bool {
-		labels := g.EdgeLabelsByHandleIDAsOf(t.Src, t.Dst, t.Handle, at)
-		props := g.EdgePropertiesByHandleIDAsOf(t.Src, t.Dst, t.Handle, at)
-		if len(labels) == 0 && len(props) == 0 {
-			return true
-		}
-		sort.Strings(labels)
-		propKeys := make([]string, 0, len(props))
-		for k := range props {
-			propKeys = append(propKeys, k)
-		}
-		sort.Strings(propKeys)
-		propVals := make([]lpg.PropertyValue, len(propKeys))
-		for i, k := range propKeys {
-			propVals[i] = props[k]
-		}
-		for _, l := range labels {
-			labelSet[l] = struct{}{}
-		}
-		for _, k := range propKeys {
-			keySet[k] = struct{}{}
-		}
-		raws = append(raws, edgeHandleRaw{
-			src:      uint64(t.Src),
-			dst:      uint64(t.Dst),
-			handle:   t.Handle,
-			labels:   labels,
-			propKeys: propKeys,
-			propVals: propVals,
-		})
-		return true
-	})
-	labelNames = sortedSetKeys(labelSet)
-	keyNames = sortedSetKeys(keySet)
-	return raws, labelNames, keyNames
-}
-
-// sortedSetKeys returns the keys of set in ascending order.
-func sortedSetKeys(set map[string]struct{}) []string {
-	out := make([]string, 0, len(set))
-	for k := range set {
-		out = append(out, k)
-	}
-	sort.Strings(out)
-	return out
-}
-
 // ReadEdgeHandles parses an edgehandles.bin payload produced by
 // [WriteEdgeHandles]. It performs strict structural validation: a missing or
 // wrong magic, an unsupported version, an implausible count, a label/key index
@@ -336,49 +512,58 @@ func ReadEdgeHandles(r io.Reader) (EdgeHandlesReadback, error) {
 	defer metrics.Time("store.snapshot.ReadEdgeHandles").Stop()
 	br := bufio.NewReader(r)
 
-	var magic, version uint32
-	if err := binary.Read(br, binary.LittleEndian, &magic); err != nil {
-		return failEdgeHandles(err)
-	}
-	if magic != edgeHandlesMagic {
-		return failEdgeHandles(fmt.Errorf("bad magic %#x", magic))
-	}
-	if err := binary.Read(br, binary.LittleEndian, &version); err != nil {
-		return failEdgeHandles(err)
-	}
-	if version != edgeHandlesFormatVersion {
-		return failEdgeHandles(fmt.Errorf("unsupported version %d", version))
-	}
-
-	labels, err := readEdgeHandleStrTable(br)
+	labels, keys, count, err := readEdgeHandlesHeader(br)
 	if err != nil {
 		return failEdgeHandles(err)
-	}
-	keys, err := readEdgeHandleStrTable(br)
-	if err != nil {
-		return failEdgeHandles(err)
-	}
-
-	var count uint64
-	if err := binary.Read(br, binary.LittleEndian, &count); err != nil {
-		return failEdgeHandles(err)
-	}
-	if count > edgeHandlesMaxCount {
-		return failEdgeHandles(fmt.Errorf("implausible record count %d", count))
 	}
 	hint := count
 	if hint > edgeHandlesCapHintMax {
 		hint = edgeHandlesCapHintMax
 	}
 	records := make([]EdgeHandleRecord, 0, hint)
+	var row edgeHandleRow
+	var scratch []byte
 	for i := uint64(0); i < count; i++ {
-		rec, rerr := readEdgeHandleRecord(br, labels, keys)
-		if rerr != nil {
+		if rerr := readEdgeHandleRow(br, labels, keys, &row, &scratch); rerr != nil {
 			return failEdgeHandles(fmt.Errorf("record %d: %w", i, rerr))
 		}
-		records = append(records, rec)
+		records = append(records, row.record())
 	}
 	return EdgeHandlesReadback{Records: records}, nil
+}
+
+// readEdgeHandlesHeader reads the edgehandles.bin header (magic and format
+// version), the label and key string tables, and the record count, rejecting
+// an implausible count. It is shared by [ReadEdgeHandles] and the streamed
+// restore ([restoreEdgeHandles]). The caller wraps a failure under
+// [ErrEdgeHandlesCorrupted].
+func readEdgeHandlesHeader(br *bufio.Reader) (labels, keys []string, count uint64, err error) {
+	var magic, version uint32
+	if err := binary.Read(br, binary.LittleEndian, &magic); err != nil {
+		return nil, nil, 0, err
+	}
+	if magic != edgeHandlesMagic {
+		return nil, nil, 0, fmt.Errorf("bad magic %#x", magic)
+	}
+	if err := binary.Read(br, binary.LittleEndian, &version); err != nil {
+		return nil, nil, 0, err
+	}
+	if version != edgeHandlesFormatVersion {
+		return nil, nil, 0, fmt.Errorf("unsupported version %d", version)
+	}
+	if labels, err = readEdgeHandleStrTable(br); err != nil {
+		return nil, nil, 0, err
+	}
+	if keys, err = readEdgeHandleStrTable(br); err != nil {
+		return nil, nil, 0, err
+	}
+	if err := binary.Read(br, binary.LittleEndian, &count); err != nil {
+		return nil, nil, 0, err
+	}
+	if count > edgeHandlesMaxCount {
+		return nil, nil, 0, fmt.Errorf("implausible record count %d", count)
+	}
+	return labels, keys, count, nil
 }
 
 // failEdgeHandles wraps err under [ErrEdgeHandlesCorrupted] and bumps the
@@ -446,21 +631,59 @@ func readEdgeHandleStrTable(br *bufio.Reader) ([]string, error) {
 	return out, nil
 }
 
-// readEdgeHandleRecord reads one (src, dst, handle, labels, props) record.
-func readEdgeHandleRecord(br *bufio.Reader, labels, keys []string) (EdgeHandleRecord, error) {
-	var rec EdgeHandleRecord
-	if err := binary.Read(br, binary.LittleEndian, &rec.Src); err != nil {
-		return rec, err
+// edgeHandleProp is one property of an edgehandles.bin record, decoded. It is
+// the internal/lpgrestore record, so a row's properties are handed to lpg's
+// bulk per-handle restore as they are (rmp #3135).
+type edgeHandleProp = lpgrestore.EdgeHandleProperty[lpg.PropertyValue]
+
+// edgeHandleRow is one edgehandles.bin record decoded into reusable storage:
+// [readEdgeHandleRow] overwrites it, keeping the capacity of labels and props,
+// so a stream of records allocates nothing for the record itself. Labels and
+// keys are strings of the file's tables; each value is decoded into storage of
+// its own, so a row's contents stay valid after the next read reuses it, but
+// the slices themselves do not.
+type edgeHandleRow struct {
+	labels           []string
+	props            []edgeHandleProp
+	src, dst, handle uint64
+}
+
+// record returns the row as an [EdgeHandleRecord] that owns its storage: nil
+// Labels and Properties when the row has none, exactly as the reader produced
+// before rows existed.
+func (r *edgeHandleRow) record() EdgeHandleRecord {
+	rec := EdgeHandleRecord{Src: r.src, Dst: r.dst, Handle: r.handle}
+	if len(r.labels) > 0 {
+		rec.Labels = slices.Clone(r.labels)
 	}
-	if err := binary.Read(br, binary.LittleEndian, &rec.Dst); err != nil {
-		return rec, err
+	if len(r.props) > 0 {
+		rec.Properties = make(map[string]lpg.PropertyValue, len(r.props))
+		for i := range r.props {
+			rec.Properties[r.props[i].Key] = r.props[i].Value
+		}
 	}
-	if err := binary.Read(br, binary.LittleEndian, &rec.Handle); err != nil {
-		return rec, err
+	return rec
+}
+
+// readEdgeHandleRow reads one (src, dst, handle, labels, props) record into
+// row, reusing its slices. scratch holds each value's raw bytes until the value
+// is decoded (see [readLenPrefixedValueInto]); decoded values never alias it.
+func readEdgeHandleRow(br *bufio.Reader, labels, keys []string, row *edgeHandleRow, scratch *[]byte) error {
+	clear(row.props) // drop the previous record's values before reuse
+	row.labels, row.props = row.labels[:0], row.props[:0]
+	var err error
+	if row.src, err = readUint64LE(br); err != nil {
+		return err
 	}
-	var labelCount uint32
-	if err := binary.Read(br, binary.LittleEndian, &labelCount); err != nil {
-		return rec, err
+	if row.dst, err = readUint64LE(br); err != nil {
+		return err
+	}
+	if row.handle, err = readUint64LE(br); err != nil {
+		return err
+	}
+	labelCount, err := readUint32LE(br)
+	if err != nil {
+		return err
 	}
 	// A per-record ceiling that CAN fail. This compared labelCount against
 	// edgeHandlesMaxCount (1<<40) until rmp #2743: labelCount is a uint32, so
@@ -472,57 +695,48 @@ func readEdgeHandleRecord(br *bufio.Reader, labels, keys []string) (EdgeHandleRe
 	// ceiling (checkSnapshotPerRecordCount in writeEdgeHandleRecord), so the two
 	// halves admit exactly the same records.
 	if uint64(labelCount) > maxPerRecordCount {
-		return rec, fmt.Errorf("implausible label count %d (max %d)", labelCount, maxPerRecordCount)
+		return fmt.Errorf("implausible label count %d (max %d)", labelCount, maxPerRecordCount)
 	}
 	for j := uint32(0); j < labelCount; j++ {
-		var li uint32
-		if err := binary.Read(br, binary.LittleEndian, &li); err != nil {
-			return rec, err
+		li, err := readUint32LE(br)
+		if err != nil {
+			return err
 		}
 		if uint64(li) >= uint64(len(labels)) {
-			return rec, fmt.Errorf("label idx %d >= %d", li, len(labels))
+			return fmt.Errorf("label idx %d >= %d", li, len(labels))
 		}
-		rec.Labels = append(rec.Labels, labels[li])
+		row.labels = append(row.labels, labels[li])
 	}
-	var propCount uint32
-	if err := binary.Read(br, binary.LittleEndian, &propCount); err != nil {
-		return rec, err
+	propCount, err := readUint32LE(br)
+	if err != nil {
+		return err
 	}
 	// The sibling of the label ceiling above, and vacuous in exactly the same way
 	// before rmp #2743: a uint32 never exceeds 1<<40.
 	if uint64(propCount) > maxPerRecordCount {
-		return rec, fmt.Errorf("implausible prop count %d (max %d)", propCount, maxPerRecordCount)
+		return fmt.Errorf("implausible prop count %d (max %d)", propCount, maxPerRecordCount)
 	}
-	if propCount > 0 {
-		// Clamp the eager map reservation to edgeHandlesCapHintMax exactly as
-		// every sibling reader (and this file's own string-table reader at
-		// readEdgeHandleStrTable) does: propCount is a u32 read from a possibly
-		// hostile/corrupt file and is validated above against maxPerRecordCount
-		// (1 Mi) — a ceiling a uint32 CAN exceed, unlike the edgeHandlesMaxCount
-		// (1<<40) comparison it replaced, which could not fail. make(map, hint)
-		// eagerly pre-allocates hash buckets proportional to the hint, so an
-		// unclamped propCount near uint32-max would attempt a multi-gigabyte
-		// allocation and OOM the process at recovery before the per-property
-		// loop below ever reaches EOF on a truncated body. The loop still grows
-		// the map to the true count for a legitimate file (a few extra rehashes
-		// beyond the clamp), and a truncated hostile body now fails fast in
-		// readEdgeHandleProp (io.ReadFull EOF -> ErrEdgeHandlesCorrupted).
-		rec.Properties = make(map[string]lpg.PropertyValue, capHint(uint64(propCount), edgeHandlesCapHintMax))
-	}
+	// No eager reservation from propCount, a u32 read from a possibly hostile
+	// file (#1829): props grows by append as tuples actually arrive, so a
+	// truncated body fails in readEdgeHandleProp (io.ReadFull EOF ->
+	// ErrEdgeHandlesCorrupted) long before a forged count could drive a large
+	// allocation.
 	for j := uint32(0); j < propCount; j++ {
-		key, val, perr := readEdgeHandleProp(br, keys)
+		key, val, perr := readEdgeHandleProp(br, keys, scratch)
 		if perr != nil {
-			return rec, perr
+			return perr
 		}
-		rec.Properties[key] = val
+		row.props = append(row.props, edgeHandleProp{Key: key, Value: val})
 	}
-	return rec, nil
+	return nil
 }
 
 // readEdgeHandleProp reads one (keyIdx, kind, valueLen, value) property tuple.
-func readEdgeHandleProp(br *bufio.Reader, keys []string) (string, lpg.PropertyValue, error) {
-	var ki uint32
-	if err := binary.Read(br, binary.LittleEndian, &ki); err != nil {
+// scratch is used as in [readLenPrefixedValueInto]; the decoded value does not
+// alias it.
+func readEdgeHandleProp(br *bufio.Reader, keys []string, scratch *[]byte) (string, lpg.PropertyValue, error) {
+	ki, err := readUint32LE(br)
+	if err != nil {
 		return "", lpg.PropertyValue{}, err
 	}
 	if uint64(ki) >= uint64(len(keys)) {
@@ -536,17 +750,19 @@ func readEdgeHandleProp(br *bufio.Reader, keys []string) (string, lpg.PropertyVa
 	if !validKind(kind) {
 		return "", lpg.PropertyValue{}, fmt.Errorf("unknown property kind %d", kindByte)
 	}
-	var valueLen uint32
-	if err := binary.Read(br, binary.LittleEndian, &valueLen); err != nil {
+	valueLen, err := readUint32LE(br)
+	if err != nil {
 		return "", lpg.PropertyValue{}, err
 	}
 	if valueLen > 1<<30 {
 		return "", lpg.PropertyValue{}, fmt.Errorf("implausible value length %d", valueLen)
 	}
-	raw, err := readLenPrefixedValue(br, valueLen)
+	raw, err := readLenPrefixedValueInto(br, valueLen, scratch)
 	if err != nil {
 		return "", lpg.PropertyValue{}, err
 	}
+	// decodePropertyValue copies every variable-width payload (string, bytes,
+	// list elements), so the value never aliases scratch.
 	val, derr := decodePropertyValue(kind, raw)
 	if derr != nil {
 		return "", lpg.PropertyValue{}, derr
@@ -573,21 +789,37 @@ func readEdgeHandleProp(br *bufio.Reader, keys []string) (string, lpg.PropertyVa
 // nothing.
 func ApplyEdgeHandlesToGraph[N comparable, W any](g *lpg.Graph[N, W], rb EdgeHandlesReadback) error {
 	defer metrics.Time("store.snapshot.ApplyEdgeHandlesToGraph").Stop()
-	for i := range rb.Records {
-		rec := &rb.Records[i]
-		srcID := graph.NodeID(rec.Src)
-		dstID := graph.NodeID(rec.Dst)
-		for _, name := range rec.Labels {
-			if err := g.SetEdgeLabelByHandleID(srcID, dstID, rec.Handle, name); err != nil {
-				return fmt.Errorf("snapshot.ApplyEdgeHandlesToGraph: %w", err)
-			}
-		}
+	return feedEdgeHandleRecords(rb.Records, snaprestore.NewEdgeHandleApplier(g))
+}
+
+// feedEdgeHandleRecords hands every record to sink in order.
+func feedEdgeHandleRecords(records []EdgeHandleRecord, sink snaprestore.EdgeHandleSink) error {
+	var row edgeHandleRow
+	for i := range records {
+		rec := &records[i]
+		clear(row.props)
+		row.src, row.dst, row.handle = rec.Src, rec.Dst, rec.Handle
+		row.labels, row.props = rec.Labels, row.props[:0]
 		for key, val := range rec.Properties {
-			if err := g.SetEdgePropertyByHandleID(srcID, dstID, rec.Handle, key, val); err != nil {
-				return fmt.Errorf("snapshot.ApplyEdgeHandlesToGraph: %w", err)
-			}
+			row.props = append(row.props, edgeHandleProp{Key: key, Value: val})
 		}
-		g.SeedEdgeHandle(rec.Handle + 1)
+		if err := feedEdgeHandleRow(&row, sink); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// feedEdgeHandleRow hands one decoded record to sink, the graph-side applier
+// shared by [ApplyEdgeHandlesToGraph] and the streamed restore
+// ([restoreEdgeHandles]). The applier restores the record's labels and
+// properties as ONE write through lpg's bulk per-handle restore, which builds
+// the instance's property bag once with no MVCC pre-image copy where one
+// SetEdgePropertyByHandleID per property copied the whole bag on every
+// property after the first (rmp #3135), then seeds the handle high-water mark.
+func feedEdgeHandleRow(row *edgeHandleRow, sink snaprestore.EdgeHandleSink) error {
+	if err := sink.EdgeHandle(graph.NodeID(row.src), graph.NodeID(row.dst), row.handle, row.labels, row.props); err != nil {
+		return fmt.Errorf("snapshot.ApplyEdgeHandlesToGraph: %w", err)
 	}
 	return nil
 }

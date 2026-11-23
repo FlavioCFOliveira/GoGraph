@@ -426,6 +426,18 @@ func (sh *edgeLabelShard) clearOverflow(k edgeKey) int {
 // N and edge weight type W. It composes an [adjlist.AdjList] with a
 // label registry and per-vertex / per-edge label storage backed by
 // [label.Index] bitmaps.
+//
+// Memory during growth: while nodes are being added, resident memory can peak
+// at up to about 1.35× the level it settles to once the load ends and the
+// garbage collector has run. A monotonic load of 250,000 to 6,000,000 nodes,
+// each with one label and one string property, measured a peak-over-steady
+// ratio of 1.19–1.33 on darwin/arm64 with go1.27 and default GOGC, and the
+// ratio did not grow with the node count; other platforms and Go releases
+// were not measured. A memory-capped deployment (for example a container)
+// should set GOMEMLIMIT with at least 1.2× headroom over the expected live
+// heap; at that headroom the measured peak fell by 13–17%. See
+// docs/benchmarks/node-growth-peak-2026-11-23.md and the bench/nodegrowth
+// benchmark.
 type Graph[N comparable, W any] struct {
 	adj     *adjlist.AdjList[N, W]
 	reg     *LabelRegistry

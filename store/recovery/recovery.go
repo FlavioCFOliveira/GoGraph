@@ -37,6 +37,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/crashpoint"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
+	"github.com/FlavioCFOliveira/GoGraph/internal/snaprestore"
 	"github.com/FlavioCFOliveira/GoGraph/store/snapshot"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
@@ -1422,10 +1423,8 @@ func openCodec[N comparable, W any](
 	}
 
 	var snapLabels snapshot.LabelsReadback
-	var snapProps snapshot.PropertiesReadback
-	var snapEdgeHandles snapshot.EdgeHandlesReadback
 	var snapIndexes []snapshot.IndexReadback
-	var haveSnapLabels, haveSnapProps, haveSnapEdgeHandles bool
+	var haveSnapLabels bool
 	// snapshotSideAppliedEarly records that the snapshot's labels and
 	// properties were applied BEFORE WAL replay (the self-sufficient path);
 	// the deferred after-WAL apply below is then skipped for them.
@@ -1529,8 +1528,6 @@ func openCodec[N comparable, W any](
 		// is zero and contributes nothing.
 		res.MaxCommitTS = loaded.Manifest.CommitTS
 		snapLabels = loaded.Labels
-		snapProps = loaded.Properties
-		snapEdgeHandles = loaded.EdgeHandles
 		snapIndexes = loaded.Indexes
 		// Seed the constraint accumulator with the snapshot's durable
 		// constraint set so a checkpoint that truncated the WAL prefix does
@@ -1558,8 +1555,6 @@ func openCodec[N comparable, W any](
 			})
 		}
 		haveSnapLabels = len(loaded.Labels.NodeLabels) > 0 || len(loaded.Labels.EdgeLabels) > 0
-		haveSnapProps = len(loaded.Properties.NodeProperties) > 0 || len(loaded.Properties.EdgeProperties) > 0
-		haveSnapEdgeHandles = len(loaded.EdgeHandles.Records) > 0
 
 		// v3 snapshot: the mapper.bin payload re-seeds the in-memory
 		// interning table BEFORE WAL replay so the rest of the load
@@ -1660,26 +1655,20 @@ func openCodec[N comparable, W any](
 				}
 				res.SnapshotLabels = len(loaded.Labels.NodeLabels) + len(loaded.Labels.EdgeLabels)
 			}
-			if haveSnapProps {
-				if err := snapshot.ApplyPropertiesToGraph(g, loaded.Properties); err != nil {
-					metrics.IncCounter("store.recovery.openCodec.errors", 1)
-					return res, fmt.Errorf("recovery: apply snapshot properties: %w", err)
-				}
-				res.SnapshotProperties = len(loaded.Properties.NodeProperties) + len(loaded.Properties.EdgeProperties)
-			}
-			// Per-handle edge metadata: re-attach each parallel edge's
-			// per-CREATE type and properties keyed to the stable handle the
-			// CSR component already re-stamped onto the adjacency slot. Applied
+			// Properties, then per-handle edge metadata: each parallel edge's
+			// per-CREATE type and properties keyed to the stable handle the CSR
+			// component already re-stamped onto the adjacency slot. Applied
 			// BEFORE WAL replay (self-sufficient path) so the WAL tail's
 			// per-handle mutations win chronologically, and seeded with the
 			// handle high-water counter so post-recovery edge creation never
-			// re-mints a live handle (invariant I5).
-			if haveSnapEdgeHandles {
-				if err := snapshot.ApplyEdgeHandlesToGraph(g, loaded.EdgeHandles); err != nil {
-					metrics.IncCounter("store.recovery.openCodec.errors", 1)
-					return res, fmt.Errorf("recovery: apply snapshot edge handles: %w", err)
-				}
+			// re-mints a live handle (invariant I5). Both are streamed from the
+			// snapshot directory; see restoreSnapshotStreams.
+			n, err := restoreSnapshotStreams(g, &loaded)
+			if err != nil {
+				metrics.IncCounter("store.recovery.openCodec.errors", 1)
+				return Result[N, W]{Graph: lpg.New[N, W](defaultRecoveryConfig())}, err
 			}
+			res.SnapshotProperties = n
 			snapshotSideAppliedEarly = true
 		}
 	}
@@ -1804,24 +1793,20 @@ func openCodec[N comparable, W any](
 	// Apply snapshot-side properties after labels for symmetry with
 	// the write order. Resilient skip-on-unresolved semantics mirror
 	// the labels apply path.
-	if haveSnapProps && !snapshotSideAppliedEarly {
-		if err := snapshot.ApplyPropertiesToGraph(g, snapProps); err != nil {
-			metrics.IncCounter("store.recovery.openCodec.errors", 1)
-			return res, fmt.Errorf("recovery: apply snapshot properties: %w", err)
-		}
-		res.SnapshotProperties = len(snapProps.NodeProperties) + len(snapProps.EdgeProperties)
-	}
+	//
 	// Per-handle edge metadata on the mapper-less (v2) path: applied after the
 	// WAL replay so the mapper has interned every node the snapshot records.
 	// The handle-keyed stores are NodeID-keyed and do not require the edge to
 	// be present, so this is safe even when the v2 CSR carried no handle
-	// column. The self-sufficient path applied these before WAL replay
-	// (snapshotSideAppliedEarly), so it is skipped here.
-	if haveSnapEdgeHandles && !snapshotSideAppliedEarly {
-		if err := snapshot.ApplyEdgeHandlesToGraph(g, snapEdgeHandles); err != nil {
+	// column. The self-sufficient path applied both before WAL replay
+	// (snapshotSideAppliedEarly), so they are skipped here.
+	if haveManifest && !snapshotSideAppliedEarly {
+		n, err := restoreSnapshotStreams(g, &loaded)
+		if err != nil {
 			metrics.IncCounter("store.recovery.openCodec.errors", 1)
-			return res, fmt.Errorf("recovery: apply snapshot edge handles: %w", err)
+			return Result[N, W]{Graph: lpg.New[N, W](defaultRecoveryConfig())}, err
 		}
+		res.SnapshotProperties = n
 	}
 	// SECONDARY INDEXES ARE REPORTED, NEVER LOADED (rmp #2490).
 	//
@@ -1906,6 +1891,44 @@ func openCodec[N comparable, W any](
 		return res, err
 	}
 	return res, nil
+}
+
+// restoreSnapshotStreams applies the snapshot's properties and then its
+// per-handle edge metadata to g, streaming properties.bin and edgehandles.bin
+// from the snapshot directory when loaded came from the streamed loader
+// (internal/snaprestore, rmp #3134), and returns the number of property
+// records applied. A snapshot without either component applies nothing.
+//
+// A streamed component's CRC32C is known only after its last record has been
+// applied, so on ANY error g holds a partial, possibly corrupt restore: the
+// caller must discard g and return the empty diagnostic graph, never res.Graph,
+// so the open fails with nothing returned or published — the outcome
+// snapshot.LoadSnapshotFull gave by rejecting the file before any apply. A
+// corrupt component is reported as a snapshot-open failure wrapping
+// snapshot.ErrCorrupted, as that loader reported it; so is a listed component
+// that cannot be opened (snaprestore.ErrOpen).
+func restoreSnapshotStreams[N comparable, W any](g *lpg.Graph[N, W], loaded *snapshot.LoadedSnapshot) (int, error) {
+	n, err := snaprestore.RestoreProperties(g, loaded)
+	if err != nil {
+		if snapshotOpenFailure(err) {
+			return 0, fmt.Errorf("recovery: snapshot open: %w", err)
+		}
+		return 0, fmt.Errorf("recovery: apply snapshot properties: %w", err)
+	}
+	if err := snaprestore.RestoreEdgeHandles(g, loaded); err != nil {
+		if snapshotOpenFailure(err) {
+			return 0, fmt.Errorf("recovery: snapshot open: %w", err)
+		}
+		return 0, fmt.Errorf("recovery: apply snapshot edge handles: %w", err)
+	}
+	return n, nil
+}
+
+// snapshotOpenFailure reports whether err from a streamed restore is a failure
+// of the snapshot itself — a corrupt component, or one the manifest lists that
+// cannot be opened (rmp #3143 F5) — rather than the graph refusing a write.
+func snapshotOpenFailure(err error) bool {
+	return errors.Is(err, snapshot.ErrCorrupted) || errors.Is(err, snaprestore.ErrOpen)
 }
 
 // ensurePrefixMarker makes the WAL prefix marker for walPath durable when due

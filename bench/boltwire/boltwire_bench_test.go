@@ -176,7 +176,9 @@ func (r *rig) close(tb testing.TB) {
 		tb.Errorf("server shutdown: %v", err)
 	}
 	r.cancel()
-	<-r.served
+	if err := <-r.served; err != nil {
+		tb.Errorf("serve: %v", err)
+	}
 	if r.metrics {
 		metrics.SetBackend(nil)
 	}

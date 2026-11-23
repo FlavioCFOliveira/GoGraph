@@ -54,6 +54,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash"
 	"hash/crc32"
 	"io"
 	"math"
@@ -63,6 +64,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
+	"github.com/FlavioCFOliveira/GoGraph/internal/snaprestore"
 )
 
 // PropertiesFile is the conventional file name carrying the durable
@@ -250,8 +252,8 @@ func writeProperties[N comparable, W any](
 		return 0, 0, err
 	}
 
-	// Capture the property-key table and collect the node/edge property
-	// records as ONE consistent unit BEFORE writing any of them. Phase 2 is
+	// Capture the property-key table and serialise the node/edge property
+	// records as ONE consistent unit BEFORE emitting any of them. Phase 2 is
 	// lock-free, so a concurrent commit may intern a brand-new property key
 	// between the key snapshot and the node/edge walk, making that key visible
 	// to the walk but absent from the snapshot; the collectors detect this and
@@ -261,13 +263,27 @@ func writeProperties[N comparable, W any](
 	// adversarial churn falls back to the prior fail-stop (return the error →
 	// the checkpoint attempt aborts, the WAL is retained, the next tick
 	// retries) — no correctness or durability regression (#1880). Each attempt
-	// uses a FRESH value arena: the records' ValueBytes are sub-slices into it,
-	// so a discarded attempt's arena must not leak into the written records.
+	// uses a FRESH value arena and fresh record bodies, so nothing of a
+	// discarded attempt reaches the output.
+	//
+	// The records are serialised straight into two in-memory bodies (one for
+	// the node section, one for the edge section) as the walk produces them,
+	// because the format writes each section's COUNT before its records. Until
+	// rmp #3144 they were first materialised as []NodePropertyEntry /
+	// []EdgePropertyEntry plus a value arena (5.5 GiB of transient records on
+	// the audited store) and serialised afterwards; the bodies hold exactly the
+	// bytes that will be emitted, and are handed on without a copy.
 	var keys []string
-	var nodeRecs []NodePropertyEntry
-	var edgeRecs []EdgePropertyEntry
+	var nodeBody, edgeBody chunkSink
+	var nodeCount, edgeCount uint64
+	var nodeBytes, edgeBytes int64
+	// scratch is the reusable fixed-header buffer for every node and edge
+	// record (25 bytes covers the larger edge header).
+	var scratch [25]byte
 	for attempt := 0; ; attempt++ {
 		keys = snapKeys(g.PropertyKeys())
+		nodeBody, edgeBody = chunkSink{}, chunkSink{}
+		nodeCount, edgeCount, nodeBytes, edgeBytes = 0, 0, 0, 0
 		// EMPTY-REGISTRY SHORT-CIRCUIT (rmp #2271), the property counterpart of
 		// the one in writeLabels. Both collectors are O(V), the edge one
 		// O(V + E), and this runs inside the checkpoint's exclusion window where
@@ -282,20 +298,44 @@ func writeProperties[N comparable, W any](
 		// Measured on 200 000 nodes and 100 000 edges carrying no properties:
 		// 14.578 ms before, and the walk is skipped entirely after.
 		if len(keys) == 0 {
-			nodeRecs, edgeRecs = nil, nil
 			// See the note on MetricLabelsSkippedEmptyRegistry: the skip changes
 			// no byte and no allocation, so this counter is the only way a test
 			// can prove it engaged rather than silently not firing.
 			metrics.IncCounter(MetricPropertiesSkippedEmptyRegistry, 1)
 			break
 		}
-		// A fresh arena per attempt; the surviving records' ValueBytes are
-		// sub-slices into it and keep its backing arrays alive via the GC.
+		// A fresh arena per attempt; it is reset after every node and pair, so
+		// it never holds more than one node's or one pair's values.
 		arena := newArena()
-		var cerr error
-		nodeRecs, cerr = collectNodePropertyRecords(g, at, keys, arena)
+		// werr is a serialisation refusal (a value over the format's cap): it is
+		// not a key-table race, so it fails the write at once instead of
+		// retrying.
+		var werr error
+		cerr := streamNodePropertyRecords(g, at, keys, arena, func(rec *NodePropertyEntry) error {
+			n, err := writeNodePropRecord(&nodeBody, scratch[:], rec)
+			if err != nil {
+				werr = err
+				return err
+			}
+			nodeBytes += n
+			nodeCount++
+			return nil
+		})
 		if cerr == nil {
-			edgeRecs, cerr = collectEdgePropertyRecords(g, at, keys, arena)
+			cerr = streamEdgePropertyRecords(g, at, keys, arena, func(rec *EdgePropertyEntry) error {
+				n, err := writeEdgePropRecord(&edgeBody, scratch[:], rec)
+				if err != nil {
+					werr = err
+					return err
+				}
+				edgeBytes += n
+				edgeCount++
+				return nil
+			})
+		}
+		if werr != nil {
+			metrics.IncCounter("store.snapshot.WriteProperties.errors", 1)
+			return 0, 0, werr
 		}
 		if cerr == nil {
 			break
@@ -329,36 +369,21 @@ func writeProperties[N comparable, W any](
 		}
 	}
 
-	if err := binary.Write(tee, binary.LittleEndian, uint64(len(nodeRecs))); err != nil {
+	if err := binary.Write(tee, binary.LittleEndian, nodeCount); err != nil {
 		metrics.IncCounter("store.snapshot.WriteProperties.errors", 1)
 		return 0, 0, err
 	}
-	// scratch is the reusable fixed-header buffer for every node and edge
-	// record (25 bytes covers the larger edge header). Allocated once here, it
-	// escapes through the io.Writer chain a single time rather than per record.
-	var scratch [25]byte
-	nodeBytes := int64(0)
-	for i := range nodeRecs {
-		nb, err := writeNodePropRecord(tee, scratch[:], &nodeRecs[i])
-		if err != nil {
-			metrics.IncCounter("store.snapshot.WriteProperties.errors", 1)
-			return 0, 0, err
-		}
-		nodeBytes += nb
-	}
-
-	if err := binary.Write(tee, binary.LittleEndian, uint64(len(edgeRecs))); err != nil {
+	if err := emitBody(w, bw, hasher, &nodeBody); err != nil {
 		metrics.IncCounter("store.snapshot.WriteProperties.errors", 1)
 		return 0, 0, err
 	}
-	edgeBytes := int64(0)
-	for i := range edgeRecs {
-		eb, err := writeEdgePropRecord(tee, scratch[:], &edgeRecs[i])
-		if err != nil {
-			metrics.IncCounter("store.snapshot.WriteProperties.errors", 1)
-			return 0, 0, err
-		}
-		edgeBytes += eb
+	if err := binary.Write(tee, binary.LittleEndian, edgeCount); err != nil {
+		metrics.IncCounter("store.snapshot.WriteProperties.errors", 1)
+		return 0, 0, err
+	}
+	if err := emitBody(w, bw, hasher, &edgeBody); err != nil {
+		metrics.IncCounter("store.snapshot.WriteProperties.errors", 1)
+		return 0, 0, err
 	}
 
 	if err := bw.Flush(); err != nil {
@@ -377,6 +402,31 @@ func writeProperties[N comparable, W any](
 	total += 8 + nodeBytes
 	total += 8 + edgeBytes
 	return total, hasher.Sum32(), nil
+}
+
+// emitBody appends a serialised section held in body to the component stream:
+// bw (the buffered writer over w) is flushed so the section lands after
+// everything already written, the section's bytes are fed to hasher, and the
+// chunks are handed to w without a copy when w is itself a [chunkSink] (a
+// capture), or written to w in order otherwise. body is empty afterwards.
+func emitBody(w io.Writer, bw *bufio.Writer, hasher hash.Hash32, body *chunkSink) error {
+	if err := bw.Flush(); err != nil {
+		return err
+	}
+	chunks := body.take()
+	for _, c := range chunks {
+		_, _ = hasher.Write(c) // hash.Hash.Write never returns an error
+	}
+	if dst, ok := w.(*chunkSink); ok {
+		dst.adopt(chunks)
+		return nil
+	}
+	for _, c := range chunks {
+		if _, err := w.Write(c); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // writeNodePropRecord writes one node property record and returns the
@@ -458,20 +508,26 @@ func snapshotPropertyKeys(reg *lpg.PropertyKeyRegistry) []string {
 	return out
 }
 
-// collectNodePropertyRecords walks every interned node and emits one
-// [NodePropertyEntry] per (node, key, value) triple. keys is the
+// streamNodePropertyRecords walks every interned node and hands emit one
+// [NodePropertyEntry] per (node, key, value) triple, in the order the format
+// requires. An entry, and the value bytes it points into the arena, are valid
+// only during the emit call. keys is the
 // registry snapshot taken by [snapshotPropertyKeys]; we re-intern
 // each key name to translate the LPG's runtime PropertyKeyID back
 // into the snapshot's key-table index. The two indexes are equal in
 // practice (both follow interning order), but the explicit lookup
 // keeps the writer robust against a future divergence.
-func collectNodePropertyRecords[N comparable, W any](
+func streamNodePropertyRecords[N comparable, W any](
 	g *lpg.Graph[N, W],
 	at *lpg.Snapshot,
 	keys []string,
 	arena *propValueArena,
-) ([]NodePropertyEntry, error) {
+	emit func(*NodePropertyEntry) error,
+) error {
 	idx := buildKeyIndex(keys)
+	// out holds ONE node's records at a time: they are sorted, emitted and
+	// dropped before the next node is visited, so the collector never holds
+	// more than one node's properties (rmp #3144).
 	out := make([]NodePropertyEntry, 0, 32)
 	// Snapshot node IDs inside Mapper.Walk; resolve properties afterwards by
 	// streaming each node's bag through the lock-free
@@ -509,13 +565,16 @@ func collectNodePropertyRecords[N comparable, W any](
 	}
 	for _, id := range collectInternedNodeIDs(g) {
 		curNodeID = uint64(id)
-		start := len(out)
+		clear(out)
+		out = out[:0]
+		arena.reset()
+		start := 0
 		g.NodePropertiesByIDFuncAsOf(id, at, visit)
 		if visitErr != nil {
-			return nil, visitErr
+			return visitErr
 		}
 		// Emit each node's records in ascending KeyIdx order, exactly as
-		// [collectEdgePropertyRecords] does for a pair. The bag is visited in
+		// [streamEdgePropertyRecords] does for a pair. The bag is visited in
 		// its own order, and a bag promoted to the map tier (more than
 		// smallBagMax entries, or a kind the stream does not model, such as a
 		// list) is visited in Go's randomised map order, so two snapshots of
@@ -526,24 +585,32 @@ func collectNodePropertyRecords[N comparable, W any](
 				return cmp.Compare(a.KeyIdx, b.KeyIdx)
 			})
 		}
+		for i := range out {
+			if err := emit(&out[i]); err != nil {
+				return err
+			}
+		}
 	}
-	return out, nil
+	return nil
 }
 
-// collectEdgePropertyRecords walks every interned source node,
+// streamEdgePropertyRecords walks every interned source node,
 // snapshots its adjacency via the lock-free [adjlist.AdjList.LoadEntry],
-// and emits one [EdgePropertyEntry] per (src, dst, key, value) tuple.
+// and hands emit one [EdgePropertyEntry] per (src, dst, key, value) tuple.
+// An entry, and the value bytes it points into the arena, are valid only
+// during the emit call.
 // Each (src, dst) pair is visited once even when the graph is a
 // multigraph: edge properties in v1 are keyed by endpoints only,
 // mirroring the LPG's in-memory shard semantics.
-func collectEdgePropertyRecords[N comparable, W any](
+func streamEdgePropertyRecords[N comparable, W any](
 	g *lpg.Graph[N, W],
 	at *lpg.Snapshot,
 	keys []string,
 	arena *propValueArena,
-) ([]EdgePropertyEntry, error) {
+	emit func(*EdgePropertyEntry) error,
+) error {
 	idx := buildKeyIndex(keys)
-	out := make([]EdgePropertyEntry, 0, 32)
+	var rec EdgePropertyEntry
 	adj := g.AdjList()
 	// seen dedups the (possibly parallel-edge) destinations of one source so each
 	// (src,dst) pair is emitted once; coalesce reproduces EdgePropertiesByID's
@@ -586,9 +653,10 @@ func collectEdgePropertyRecords[N comparable, W any](
 		dsts = distinctDestinationsSorted(neighbours, seen, dsts)
 		for _, dstID := range dsts {
 			clear(coalesce)
+			arena.reset()
 			g.ForEachEdgePropertyByIDAsOf(srcID, dstID, at, visit)
 			if visitErr != nil {
-				return nil, visitErr
+				return visitErr
 			}
 			dst := uint64(dstID)
 			// Emit in ascending KeyIdx order. Ranging over coalesce directly
@@ -605,19 +673,22 @@ func collectEdgePropertyRecords[N comparable, W any](
 				val := coalesce[ki]
 				vb, encErr := encodePropertyValueInto(arena, val)
 				if encErr != nil {
-					return nil, encErr
+					return encErr
 				}
-				out = append(out, EdgePropertyEntry{
+				rec = EdgePropertyEntry{
 					Src:        src,
 					Dst:        dst,
 					KeyIdx:     ki,
 					Kind:       val.Kind(),
 					ValueBytes: vb,
-				})
+				}
+				if err := emit(&rec); err != nil {
+					return err
+				}
 			}
 		}
 	}
-	return out, nil
+	return nil
 }
 
 // buildKeyIndex returns name -> keyTableIndex.
@@ -745,6 +816,12 @@ func encodeListPropertyValue(v lpg.PropertyValue) ([]byte, error) {
 // single snapshot-writer goroutine and is NOT safe for concurrent use.
 type propValueArena struct{ chunk []byte }
 
+// reset makes the arena's current chunk available again from its start. Every
+// slice reserve handed out before the reset may then be overwritten, so the
+// caller resets only once it no longer uses them (the snapshot writer resets
+// after each node's or pair's records are serialised, rmp #3144).
+func (a *propValueArena) reset() { a.chunk = a.chunk[:0] }
+
 // propValueArenaChunk is the default backing-chunk size; a value larger than it
 // gets its own exact-sized chunk.
 const propValueArenaChunk = 64 << 10
@@ -842,68 +919,17 @@ func ReadProperties(r io.Reader) (PropertiesReadback, error) {
 	defer metrics.Time("store.snapshot.ReadProperties").Stop()
 	br := bufio.NewReader(r)
 
-	var magic uint32
-	if err := binary.Read(br, binary.LittleEndian, &magic); err != nil {
+	keys, err := readPropertiesKeys(br)
+	if err != nil {
 		metrics.IncCounter("store.snapshot.ReadProperties.errors", 1)
-		return PropertiesReadback{}, fmt.Errorf("%w: %w", ErrPropertiesCorrupted, err)
+		return PropertiesReadback{}, err
 	}
-	if magic != propertiesMagic {
-		metrics.IncCounter("store.snapshot.ReadProperties.errors", 1)
-		return PropertiesReadback{}, fmt.Errorf("%w: bad magic %#x", ErrPropertiesCorrupted, magic)
-	}
-	var version uint32
-	if err := binary.Read(br, binary.LittleEndian, &version); err != nil {
-		metrics.IncCounter("store.snapshot.ReadProperties.errors", 1)
-		return PropertiesReadback{}, fmt.Errorf("%w: %w", ErrPropertiesCorrupted, err)
-	}
-	if version != propertiesFormatVersion {
-		metrics.IncCounter("store.snapshot.ReadProperties.errors", 1)
-		return PropertiesReadback{}, fmt.Errorf("%w: unsupported properties format version %d",
-			ErrPropertiesCorrupted, version)
-	}
+	keyCount := uint64(len(keys))
 
-	var keyCount uint64
-	if err := binary.Read(br, binary.LittleEndian, &keyCount); err != nil {
+	nodeCount, err := readPropertiesSectionCount(br, "node-property")
+	if err != nil {
 		metrics.IncCounter("store.snapshot.ReadProperties.errors", 1)
-		return PropertiesReadback{}, fmt.Errorf("%w: %w", ErrPropertiesCorrupted, err)
-	}
-	if keyCount > 1<<30 {
-		metrics.IncCounter("store.snapshot.ReadProperties.errors", 1)
-		return PropertiesReadback{}, fmt.Errorf("%w: implausible key count %d",
-			ErrPropertiesCorrupted, keyCount)
-	}
-	// Clamp the eager reservation: a hostile keyCount (up to 1<<30, a ~16 GiB
-	// string-header allocation) is bounded to propertiesCapHintMax; the
-	// per-key read loop grows via append and fails on the first truncated read.
-	keys := make([]string, 0, capHint(keyCount, propertiesCapHintMax))
-	for i := uint64(0); i < keyCount; i++ {
-		var n uint32
-		if err := binary.Read(br, binary.LittleEndian, &n); err != nil {
-			metrics.IncCounter("store.snapshot.ReadProperties.errors", 1)
-			return PropertiesReadback{}, fmt.Errorf("%w: %w", ErrPropertiesCorrupted, err)
-		}
-		if n > maxStringTableLen {
-			metrics.IncCounter("store.snapshot.ReadProperties.errors", 1)
-			return PropertiesReadback{}, fmt.Errorf("%w: implausible key len %d",
-				ErrPropertiesCorrupted, n)
-		}
-		buf := make([]byte, n)
-		if _, err := io.ReadFull(br, buf); err != nil {
-			metrics.IncCounter("store.snapshot.ReadProperties.errors", 1)
-			return PropertiesReadback{}, fmt.Errorf("%w: %w", ErrPropertiesCorrupted, err)
-		}
-		keys = append(keys, string(buf))
-	}
-
-	var nodeCount uint64
-	if err := binary.Read(br, binary.LittleEndian, &nodeCount); err != nil {
-		metrics.IncCounter("store.snapshot.ReadProperties.errors", 1)
-		return PropertiesReadback{}, fmt.Errorf("%w: %w", ErrPropertiesCorrupted, err)
-	}
-	if nodeCount > 1<<40 {
-		metrics.IncCounter("store.snapshot.ReadProperties.errors", 1)
-		return PropertiesReadback{}, fmt.Errorf("%w: implausible node-property count %d",
-			ErrPropertiesCorrupted, nodeCount)
+		return PropertiesReadback{}, err
 	}
 	// Clamp the eager reservation: a hostile nodeCount (up to 1<<40, a make()
 	// of nodeCount*40 bytes) is bounded to propertiesCapHintMax; the per-record
@@ -911,29 +937,25 @@ func ReadProperties(r io.Reader) (PropertiesReadback, error) {
 	nodes := make([]NodePropertyEntry, 0, capHint(nodeCount, propertiesCapHintMax))
 	for i := uint64(0); i < nodeCount; i++ {
 		var rec NodePropertyEntry
-		if err := readNodePropRecord(br, &rec, keyCount); err != nil {
+		// nil scratch: every record keeps its own value bytes.
+		if err := readNodePropRecord(br, &rec, keyCount, nil); err != nil {
 			metrics.IncCounter("store.snapshot.ReadProperties.errors", 1)
 			return PropertiesReadback{}, err
 		}
 		nodes = append(nodes, rec)
 	}
 
-	var edgeCount uint64
-	if err := binary.Read(br, binary.LittleEndian, &edgeCount); err != nil {
+	edgeCount, err := readPropertiesSectionCount(br, "edge-property")
+	if err != nil {
 		metrics.IncCounter("store.snapshot.ReadProperties.errors", 1)
-		return PropertiesReadback{}, fmt.Errorf("%w: %w", ErrPropertiesCorrupted, err)
-	}
-	if edgeCount > 1<<40 {
-		metrics.IncCounter("store.snapshot.ReadProperties.errors", 1)
-		return PropertiesReadback{}, fmt.Errorf("%w: implausible edge-property count %d",
-			ErrPropertiesCorrupted, edgeCount)
+		return PropertiesReadback{}, err
 	}
 	// Clamp the eager reservation: a hostile edgeCount (up to 1<<40) is bounded
 	// to propertiesCapHintMax; the per-record read loop grows via append.
 	edges := make([]EdgePropertyEntry, 0, capHint(edgeCount, propertiesCapHintMax))
 	for i := uint64(0); i < edgeCount; i++ {
 		var rec EdgePropertyEntry
-		if err := readEdgePropRecord(br, &rec, keyCount); err != nil {
+		if err := readEdgePropRecord(br, &rec, keyCount, nil); err != nil {
 			metrics.IncCounter("store.snapshot.ReadProperties.errors", 1)
 			return PropertiesReadback{}, err
 		}
@@ -945,6 +967,72 @@ func ReadProperties(r io.Reader) (PropertiesReadback, error) {
 		NodeProperties: nodes,
 		EdgeProperties: edges,
 	}, nil
+}
+
+// readPropertiesKeys reads the properties.bin header (magic and format
+// version) and the embedded key string table. Every failure wraps
+// [ErrPropertiesCorrupted]. It is shared by [ReadProperties] and the streamed
+// restore ([restoreProperties]), so both enforce one structural contract.
+func readPropertiesKeys(br *bufio.Reader) ([]string, error) {
+	var magic uint32
+	if err := binary.Read(br, binary.LittleEndian, &magic); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrPropertiesCorrupted, err)
+	}
+	if magic != propertiesMagic {
+		return nil, fmt.Errorf("%w: bad magic %#x", ErrPropertiesCorrupted, magic)
+	}
+	var version uint32
+	if err := binary.Read(br, binary.LittleEndian, &version); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrPropertiesCorrupted, err)
+	}
+	if version != propertiesFormatVersion {
+		return nil, fmt.Errorf("%w: unsupported properties format version %d",
+			ErrPropertiesCorrupted, version)
+	}
+
+	var keyCount uint64
+	if err := binary.Read(br, binary.LittleEndian, &keyCount); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrPropertiesCorrupted, err)
+	}
+	if keyCount > 1<<30 {
+		return nil, fmt.Errorf("%w: implausible key count %d",
+			ErrPropertiesCorrupted, keyCount)
+	}
+	// Clamp the eager reservation: a hostile keyCount (up to 1<<30, a ~16 GiB
+	// string-header allocation) is bounded to propertiesCapHintMax; the
+	// per-key read loop grows via append and fails on the first truncated read.
+	keys := make([]string, 0, capHint(keyCount, propertiesCapHintMax))
+	for i := uint64(0); i < keyCount; i++ {
+		var n uint32
+		if err := binary.Read(br, binary.LittleEndian, &n); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrPropertiesCorrupted, err)
+		}
+		if n > maxStringTableLen {
+			return nil, fmt.Errorf("%w: implausible key len %d",
+				ErrPropertiesCorrupted, n)
+		}
+		buf := make([]byte, n)
+		if _, err := io.ReadFull(br, buf); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrPropertiesCorrupted, err)
+		}
+		keys = append(keys, string(buf))
+	}
+	return keys, nil
+}
+
+// readPropertiesSectionCount reads the record count that opens the node or the
+// edge section of properties.bin (what names it in the error) and rejects an
+// implausible one. Every failure wraps [ErrPropertiesCorrupted].
+func readPropertiesSectionCount(br *bufio.Reader, what string) (uint64, error) {
+	var count uint64
+	if err := binary.Read(br, binary.LittleEndian, &count); err != nil {
+		return 0, fmt.Errorf("%w: %w", ErrPropertiesCorrupted, err)
+	}
+	if count > 1<<40 {
+		return 0, fmt.Errorf("%w: implausible %s count %d",
+			ErrPropertiesCorrupted, what, count)
+	}
+	return count, nil
 }
 
 // snapshotEagerReadCap bounds the up-front allocation for a length-prefixed
@@ -983,30 +1071,97 @@ func readLenPrefixedValue(br *bufio.Reader, n uint32) ([]byte, error) {
 	return b.Bytes(), nil
 }
 
-// readNodePropRecord parses one node property record.
+// readLenPrefixedValueInto is [readLenPrefixedValue] for a caller that
+// consumes the bytes before it reads the next value. With a non-nil scratch,
+// a value up to [snapshotEagerReadCap] is read into *scratch, which grows to
+// the largest such value seen and is reused, so a stream of values allocates
+// nothing per value. A larger value, or a nil scratch, takes
+// [readLenPrefixedValue]'s fresh allocation. The returned slice aliases
+// *scratch until the next call; the caller must not retain it.
+func readLenPrefixedValueInto(br *bufio.Reader, n uint32, scratch *[]byte) ([]byte, error) {
+	if scratch == nil || n > snapshotEagerReadCap {
+		return readLenPrefixedValue(br, n)
+	}
+	if n == 0 {
+		return nil, nil
+	}
+	if cap(*scratch) < int(n) {
+		*scratch = make([]byte, n)
+	}
+	buf := (*scratch)[:n]
+	if _, err := io.ReadFull(br, buf); err != nil {
+		return nil, err
+	}
+	return buf, nil
+}
+
+// readFixedLE returns the next n bytes of br, consuming them, without
+// allocating. binary.Read allocates a scratch slice on every call (it reads
+// through an io.Reader), which on the streamed restore of a 2.3 GB snapshot
+// was millions of tiny objects sharing heap blocks with live strings (rmp
+// #3134). Errors match binary.Read's: io.EOF when no byte is left,
+// io.ErrUnexpectedEOF when fewer than n are, or the reader's own error. n
+// must not exceed br's buffer size.
+func readFixedLE(br *bufio.Reader, n int) ([]byte, error) {
+	b, err := br.Peek(n)
+	if len(b) < n {
+		if err == io.EOF && len(b) > 0 {
+			err = io.ErrUnexpectedEOF
+		}
+		return nil, err
+	}
+	// Peek returned n bytes, so Discard(n) cannot fail.
+	_, _ = br.Discard(n)
+	return b, nil
+}
+
+// readUint32LE reads one little-endian uint32 from br without allocating;
+// see [readFixedLE].
+func readUint32LE(br *bufio.Reader) (uint32, error) {
+	b, err := readFixedLE(br, 4)
+	if err != nil {
+		return 0, err
+	}
+	return binary.LittleEndian.Uint32(b), nil
+}
+
+// readUint64LE reads one little-endian uint64 from br without allocating;
+// see [readFixedLE].
+func readUint64LE(br *bufio.Reader) (uint64, error) {
+	b, err := readFixedLE(br, 8)
+	if err != nil {
+		return 0, err
+	}
+	return binary.LittleEndian.Uint64(b), nil
+}
+
+// readNodePropRecord parses one node property record. A non-nil scratch makes
+// out.ValueBytes alias *scratch until the next read (see
+// [readLenPrefixedValueInto]); nil gives the record bytes of its own.
 //
 // record read: id + keyIdx + kind + length-prefixed value with bounds checks
-func readNodePropRecord(br *bufio.Reader, out *NodePropertyEntry, keyCount uint64) error {
-	if err := binary.Read(br, binary.LittleEndian, &out.NodeID); err != nil {
+func readNodePropRecord(br *bufio.Reader, out *NodePropertyEntry, keyCount uint64, scratch *[]byte) error {
+	var err error
+	if out.NodeID, err = readUint64LE(br); err != nil {
 		return fmt.Errorf("%w: %w", ErrPropertiesCorrupted, err)
 	}
-	if err := binary.Read(br, binary.LittleEndian, &out.KeyIdx); err != nil {
+	if out.KeyIdx, err = readUint32LE(br); err != nil {
 		return fmt.Errorf("%w: %w", ErrPropertiesCorrupted, err)
 	}
 	if uint64(out.KeyIdx) >= keyCount {
 		return fmt.Errorf("%w: node key idx %d >= %d",
 			ErrPropertiesCorrupted, out.KeyIdx, keyCount)
 	}
-	var kind [1]byte
-	if _, err := io.ReadFull(br, kind[:]); err != nil {
+	kind, err := br.ReadByte()
+	if err != nil {
 		return fmt.Errorf("%w: %w", ErrPropertiesCorrupted, err)
 	}
-	out.Kind = lpg.PropertyKind(kind[0])
+	out.Kind = lpg.PropertyKind(kind)
 	if !validKind(out.Kind) {
 		return fmt.Errorf("%w: node unknown kind %d", ErrPropertiesCorrupted, out.Kind)
 	}
-	var valLen uint32
-	if err := binary.Read(br, binary.LittleEndian, &valLen); err != nil {
+	valLen, err := readUint32LE(br)
+	if err != nil {
 		return fmt.Errorf("%w: %w", ErrPropertiesCorrupted, err)
 	}
 	if valLen > maxValueLen {
@@ -1015,7 +1170,7 @@ func readNodePropRecord(br *bufio.Reader, out *NodePropertyEntry, keyCount uint6
 	if err := validateFixedLen(out.Kind, valLen); err != nil {
 		return err
 	}
-	vb, err := readLenPrefixedValue(br, valLen)
+	vb, err := readLenPrefixedValueInto(br, valLen, scratch)
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrPropertiesCorrupted, err)
 	}
@@ -1023,33 +1178,35 @@ func readNodePropRecord(br *bufio.Reader, out *NodePropertyEntry, keyCount uint6
 	return nil
 }
 
-// readEdgePropRecord parses one edge property record.
+// readEdgePropRecord parses one edge property record. scratch is used as in
+// [readNodePropRecord].
 //
 // record read: src + dst + keyIdx + kind + length-prefixed value with bounds checks
-func readEdgePropRecord(br *bufio.Reader, out *EdgePropertyEntry, keyCount uint64) error {
-	if err := binary.Read(br, binary.LittleEndian, &out.Src); err != nil {
+func readEdgePropRecord(br *bufio.Reader, out *EdgePropertyEntry, keyCount uint64, scratch *[]byte) error {
+	var err error
+	if out.Src, err = readUint64LE(br); err != nil {
 		return fmt.Errorf("%w: %w", ErrPropertiesCorrupted, err)
 	}
-	if err := binary.Read(br, binary.LittleEndian, &out.Dst); err != nil {
+	if out.Dst, err = readUint64LE(br); err != nil {
 		return fmt.Errorf("%w: %w", ErrPropertiesCorrupted, err)
 	}
-	if err := binary.Read(br, binary.LittleEndian, &out.KeyIdx); err != nil {
+	if out.KeyIdx, err = readUint32LE(br); err != nil {
 		return fmt.Errorf("%w: %w", ErrPropertiesCorrupted, err)
 	}
 	if uint64(out.KeyIdx) >= keyCount {
 		return fmt.Errorf("%w: edge key idx %d >= %d",
 			ErrPropertiesCorrupted, out.KeyIdx, keyCount)
 	}
-	var kind [1]byte
-	if _, err := io.ReadFull(br, kind[:]); err != nil {
+	kind, err := br.ReadByte()
+	if err != nil {
 		return fmt.Errorf("%w: %w", ErrPropertiesCorrupted, err)
 	}
-	out.Kind = lpg.PropertyKind(kind[0])
+	out.Kind = lpg.PropertyKind(kind)
 	if !validKind(out.Kind) {
 		return fmt.Errorf("%w: edge unknown kind %d", ErrPropertiesCorrupted, out.Kind)
 	}
-	var valLen uint32
-	if err := binary.Read(br, binary.LittleEndian, &valLen); err != nil {
+	valLen, err := readUint32LE(br)
+	if err != nil {
 		return fmt.Errorf("%w: %w", ErrPropertiesCorrupted, err)
 	}
 	if valLen > maxValueLen {
@@ -1058,7 +1215,7 @@ func readEdgePropRecord(br *bufio.Reader, out *EdgePropertyEntry, keyCount uint6
 	if err := validateFixedLen(out.Kind, valLen); err != nil {
 		return err
 	}
-	vb, err := readLenPrefixedValue(br, valLen)
+	vb, err := readLenPrefixedValueInto(br, valLen, scratch)
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrPropertiesCorrupted, err)
 	}
@@ -1239,54 +1396,57 @@ func decodeListPropertyValue(raw []byte) (lpg.PropertyValue, error) {
 // apply: bounds + mapper resolve + edge resolve + kind decode
 func ApplyPropertiesToGraph[N comparable, W any](g *lpg.Graph[N, W], rb PropertiesReadback) error {
 	defer metrics.Time("store.snapshot.ApplyPropertiesToGraph").Stop()
-	adj := g.AdjList()
+	return feedPropertiesReadback(&rb, snaprestore.NewPropertyApplier(g))
+}
+
+// feedPropertiesReadback hands every record of rb to sink in file order, then
+// flushes it.
+func feedPropertiesReadback(rb *PropertiesReadback, sink snaprestore.PropertySink) error {
 	for i := range rb.NodeProperties {
-		np := &rb.NodeProperties[i]
-		if uint64(np.KeyIdx) >= uint64(len(rb.Keys)) {
-			metrics.IncCounter("store.snapshot.ApplyProperties.unresolved", 1)
-			continue
-		}
-		n, ok := adj.Mapper().Resolve(graph.NodeID(np.NodeID))
-		if !ok {
-			metrics.IncCounter("store.snapshot.ApplyProperties.unresolved", 1)
-			continue
-		}
-		v, err := decodePropertyValue(np.Kind, np.ValueBytes)
-		if err != nil {
-			metrics.IncCounter("store.snapshot.ApplyProperties.unresolved", 1)
-			continue
-		}
-		if err := g.SetNodeProperty(n, rb.Keys[np.KeyIdx], v); err != nil {
-			metrics.IncCounter("store.snapshot.ApplyProperties.setNodePropertyErrors", 1)
-			return fmt.Errorf("snapshot.ApplyPropertiesToGraph: SetNodeProperty: %w", err)
+		if err := feedNodeProperty(&rb.NodeProperties[i], rb.Keys, sink); err != nil {
+			return err
 		}
 	}
 	for i := range rb.EdgeProperties {
-		ep := &rb.EdgeProperties[i]
-		if uint64(ep.KeyIdx) >= uint64(len(rb.Keys)) {
-			metrics.IncCounter("store.snapshot.ApplyProperties.unresolved", 1)
-			continue
-		}
-		srcN, ok := adj.Mapper().Resolve(graph.NodeID(ep.Src))
-		if !ok {
-			metrics.IncCounter("store.snapshot.ApplyProperties.unresolved", 1)
-			continue
-		}
-		dstN, ok := adj.Mapper().Resolve(graph.NodeID(ep.Dst))
-		if !ok {
-			metrics.IncCounter("store.snapshot.ApplyProperties.unresolved", 1)
-			continue
-		}
-		if !adj.HasEdge(srcN, dstN) {
-			metrics.IncCounter("store.snapshot.ApplyProperties.edgeMissing", 1)
-			continue
-		}
-		v, err := decodePropertyValue(ep.Kind, ep.ValueBytes)
-		if err != nil {
-			metrics.IncCounter("store.snapshot.ApplyProperties.unresolved", 1)
-			continue
-		}
-		_ = g.SetEdgeProperty(srcN, dstN, rb.Keys[ep.KeyIdx], v) // no schema validator during snapshot restore
+		feedEdgeProperty(&rb.EdgeProperties[i], rb.Keys, sink)
+	}
+	sink.Flush()
+	return nil
+}
+
+// feedNodeProperty decodes one node property record and hands it to sink, the
+// graph-side applier shared by [ApplyPropertiesToGraph] and the streamed
+// restore ([restoreProperties]), so both make the same calls on the graph. A
+// record whose key index or value does not resolve is skipped and counted; the
+// error is the graph's refusal of the write.
+func feedNodeProperty(np *NodePropertyEntry, keys []string, sink snaprestore.PropertySink) error {
+	if uint64(np.KeyIdx) >= uint64(len(keys)) {
+		metrics.IncCounter("store.snapshot.ApplyProperties.unresolved", 1)
+		return nil
+	}
+	v, err := decodePropertyValue(np.Kind, np.ValueBytes)
+	if err != nil {
+		metrics.IncCounter("store.snapshot.ApplyProperties.unresolved", 1)
+		return nil //nolint:nilerr // an undecodable value is skipped and counted, never fatal (see ApplyPropertiesToGraph)
+	}
+	if err := sink.NodeProperty(graph.NodeID(np.NodeID), keys[np.KeyIdx], v); err != nil {
+		return fmt.Errorf("snapshot.ApplyPropertiesToGraph: SetNodeProperty: %w", err)
 	}
 	return nil
+}
+
+// feedEdgeProperty decodes one edge property record and hands it to sink (see
+// [feedNodeProperty]). It decodes the value, so ep.ValueBytes may be reused
+// once it returns.
+func feedEdgeProperty(ep *EdgePropertyEntry, keys []string, sink snaprestore.PropertySink) {
+	if uint64(ep.KeyIdx) >= uint64(len(keys)) {
+		metrics.IncCounter("store.snapshot.ApplyProperties.unresolved", 1)
+		return
+	}
+	v, err := decodePropertyValue(ep.Kind, ep.ValueBytes)
+	if err != nil {
+		metrics.IncCounter("store.snapshot.ApplyProperties.unresolved", 1)
+		return
+	}
+	sink.EdgeProperty(graph.NodeID(ep.Src), graph.NodeID(ep.Dst), keys[ep.KeyIdx], v)
 }

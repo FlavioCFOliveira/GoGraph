@@ -33,8 +33,11 @@ package lpg
 // RemoveEdgeLabel can be called on an absent edge).
 
 import (
+	"fmt"
+
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgrestore"
 )
 
 // SetEdgeProperty records the named property on the directed edge
@@ -131,6 +134,123 @@ func (g *Graph[N, W]) setEdgePropertyInfo(src, dst N, key string, value Property
 		return block, true
 	})
 	return adjErr(tx, err)
+}
+
+// edgePropertyRestore is one per-pair edge property assignment applied by
+// [Graph.restoreEdgeProperties]: Value under Key on the directed edge from the
+// call's source node to Dst. It is the internal/lpgrestore record, so
+// store/snapshot can build it without the type being exported from lpg.
+type edgePropertyRestore = lpgrestore.EdgeProperty[PropertyValue]
+
+// edgePropertyRestorer is satisfied by every instantiation of *Graph and by
+// nothing outside this package, because its method is unexported.
+type edgePropertyRestorer interface {
+	restoreEdgeProperties(src graph.NodeID, props []edgePropertyRestore) error
+}
+
+// init registers the bulk restore with internal/lpgrestore, the module-private
+// route by which store/snapshot reaches [Graph.restoreEdgeProperties] (rmp #3130).
+func init() { lpgrestore.Register(restoreEdgePropertiesAny) }
+
+// restoreEdgePropertiesAny is the registered form of
+// [Graph.restoreEdgeProperties]. g must be a *Graph of any instantiation;
+// anything else is a programming error and panics.
+func restoreEdgePropertiesAny(g any, src graph.NodeID, props []edgePropertyRestore) error {
+	r, ok := g.(edgePropertyRestorer)
+	if !ok {
+		panic(fmt.Sprintf("lpg: restoreEdgeProperties on %T, want *lpg.Graph", g))
+	}
+	return r.restoreEdgeProperties(src, props)
+}
+
+// restoreEdgeProperties applies props, in order, to the edges out of the node
+// src, with the result of calling [Graph.SetEdgeProperty] once per element in
+// the same order: each value is written to every adjacency slot of src whose
+// neighbour is Dst, the last write to a (pair, key) wins, and an element whose
+// edge does not exist is a no-op. An element whose key [Graph.SetEdgeProperty]
+// would refuse ([CheckToken], or the installed [SchemaValidator]) is skipped,
+// as the per-call form refuses it without changing state.
+//
+// It is the bulk form the snapshot load uses (store/snapshot ApplyPropertiesToGraph,
+// through internal/lpgrestore; it is not public API), and it differs from the per-call form in cost and in granularity only. It
+// rebuilds src's columnar block ONCE: the block and each column it touches are
+// copied once, and every write after that goes into the private copy in place.
+// Replaying a source of degree d one call per pair copies its columns once per
+// pair, O(d²·keys) bytes; this call copies them O(d·keys) (rmp #3130).
+//
+// The whole of props is one write: one transaction on src's adjacency entry,
+// published with a single atomic store. A concurrent reader observes either
+// none of props or all of it, never a prefix, and a reader holding the prior
+// entry keeps its view unchanged. It refuses with an error wrapping
+// [ErrDirectWriteConflict], and changes nothing, while another transaction
+// holds an uncommitted write on src's adjacency entry.
+//
+// A property key is interned only when its element matches at least one slot.
+// The interning happens under src's adjacency shard lock; the property key
+// registry's lock is a leaf lock, so this takes no lock out of order.
+//
+// Safe for concurrent use.
+func (g *Graph[N, W]) restoreEdgeProperties(src graph.NodeID, props []edgePropertyRestore) error {
+	props = g.restorableEdgeProperties(props)
+	if len(props) == 0 {
+		return nil
+	}
+	return g.direct(func(tx *writeCtx) error {
+		if err := g.adjVer.noteExclusive(src, tx); err != nil {
+			return err
+		}
+		_, err := g.adj.Writer(tx.adjTx()).UpdateEntryAux(src, func(cur adjlist.AuxColumn, neighbours []graph.NodeID) (adjlist.AuxColumn, bool) {
+			b := newEdgePropColsBuilder(asEdgePropCols(cur), len(neighbours))
+			for i := range props {
+				p := &props[i]
+				var keyID PropertyKeyID
+				interned := false
+				for slot, nb := range neighbours {
+					if nb != p.Dst {
+						continue
+					}
+					if !interned {
+						keyID = g.pkeys.intern(p.Key)
+						interned = true
+					}
+					b.set(keyID, slot, p.Value)
+				}
+			}
+			if !b.changed() {
+				return cur, false
+			}
+			return b.block(), true
+		})
+		return adjErr(tx, err)
+	})
+}
+
+// restorableEdgeProperties returns props without the elements
+// [Graph.SetEdgeProperty] would refuse before changing state: a key
+// [CheckToken] rejects, or a value the installed [SchemaValidator] rejects. It
+// returns props itself, allocating nothing, when every element is accepted.
+func (g *Graph[N, W]) restorableEdgeProperties(props []edgePropertyRestore) []edgePropertyRestore {
+	v := g.validator.load()
+	accept := func(p *edgePropertyRestore) bool {
+		if CheckToken("property key", p.Key) != nil {
+			return false
+		}
+		return v == nil || v.Validate(p.Key, p.Value) == nil
+	}
+	for i := range props {
+		if accept(&props[i]) {
+			continue
+		}
+		out := make([]edgePropertyRestore, i, len(props)-1)
+		copy(out, props[:i])
+		for j := i + 1; j < len(props); j++ {
+			if accept(&props[j]) {
+				out = append(out, props[j])
+			}
+		}
+		return out
+	}
+	return props
 }
 
 // GetEdgeProperty returns the property value attached to the

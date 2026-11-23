@@ -57,7 +57,9 @@ func ExampleServer_Serve() {
 	if err != nil {
 		fmt.Println("driver:", err)
 		cancel()
-		<-serveErr
+		if err := <-serveErr; err != nil {
+			fmt.Println("serve:", err)
+		}
 		return
 	}
 
@@ -78,7 +80,9 @@ func ExampleServer_Serve() {
 	// returns after every connection goroutine has finished.
 	_ = driver.Close(ctx)
 	cancel()
-	<-serveErr
+	if err := <-serveErr; err != nil {
+		fmt.Println("serve:", err)
+	}
 	// Output:
 	// n = 1
 }

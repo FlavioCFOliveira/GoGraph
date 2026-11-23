@@ -33,7 +33,7 @@ COVER_PROFILE   := coverage.out
 # slim or fat tzdata build. See cypher/tck/testdata/README.md.
 export ZONEINFO := $(CURDIR)/cypher/tck/testdata/zoneinfo-slim.zip
 
-GOLANGCI_LINT_VERSION ?= v2.13.1
+GOLANGCI_LINT_VERSION ?= v2.15.0
 
 .PHONY: help
 help: ## Show this help

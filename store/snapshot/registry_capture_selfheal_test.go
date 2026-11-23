@@ -62,12 +62,13 @@ func TestSnapshotRegistryCapture_PropertyKeySelfHeals(t *testing.T) {
 		t.Fatalf("SetNodeProperty: %v", err)
 	}
 
-	if _, err := collectNodePropertyRecords(g, nil, stale, &propValueArena{}); err == nil {
-		t.Fatal("collectNodePropertyRecords with a stale key snapshot must detect the missing key and error")
+	discard := func(*NodePropertyEntry) error { return nil }
+	if err := streamNodePropertyRecords(g, nil, stale, &propValueArena{}, discard); err == nil {
+		t.Fatal("streamNodePropertyRecords with a stale key snapshot must detect the missing key and error")
 	}
 
 	fresh := snapshotPropertyKeys(g.PropertyKeys())
-	if _, err := collectNodePropertyRecords(g, nil, fresh, &propValueArena{}); err != nil {
-		t.Fatalf("collectNodePropertyRecords after re-capture must succeed (self-heal), got %v", err)
+	if err := streamNodePropertyRecords(g, nil, fresh, &propValueArena{}, discard); err != nil {
+		t.Fatalf("streamNodePropertyRecords after re-capture must succeed (self-heal), got %v", err)
 	}
 }
