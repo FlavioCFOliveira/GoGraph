@@ -15,8 +15,8 @@ func TestForTest_Switches(t *testing.T) {
 	if l == nil || l.Seed() != 12345 {
 		t.Fatalf("ForTest with %s=12345: %v", EnvSeed, l)
 	}
-	if lo, hi := l.Bounds(); lo != Min || hi != Max {
-		t.Fatalf("bounds %v-%v, want %v-%v", lo, hi, Min, Max)
+	if lo, hi := l.Bounds(); lo != Floor || hi != Max {
+		t.Fatalf("bounds %v-%v, want %v-%v", lo, hi, Floor, Max)
 	}
 	t.Setenv(EnvSeed, "not-a-number")
 	if _, err := Seed(); err == nil {

@@ -40,6 +40,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -307,7 +308,9 @@ func startBolt(ctx context.Context, eng *cypher.Engine, auth server.AuthHandler,
 		sErr := srv.Shutdown(shutCtx)
 		shutCancel()
 		serveCancel()
-		<-serveErr
+		if err := <-serveErr; err != nil {
+			return errors.Join(sErr, fmt.Errorf("serve: %w", err))
+		}
 		return sErr
 	}
 	return addr, stop, nil

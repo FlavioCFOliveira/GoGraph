@@ -29,11 +29,11 @@ const (
 	EnvSeed   = "GOGRAPH_FSYNC_LATENCY_SEED"
 )
 
-// Min and Max bound the injected delay per fsync: uniform in [Min, Max], the
-// range of a consumer SSD's fsync under light load.
+// Floor and Max bound the injected delay per fsync: uniform in [Floor, Max],
+// the range of a consumer SSD's fsync under light load.
 const (
-	Min = 1 * time.Millisecond
-	Max = 5 * time.Millisecond
+	Floor = 1 * time.Millisecond
+	Max   = 5 * time.Millisecond
 )
 
 // ForTest returns a seeded [wal.SyncLatency] for tb, or nil when
@@ -49,10 +49,10 @@ func ForTest(tb testing.TB) *wal.SyncLatency {
 	if err != nil {
 		tb.Fatal(err)
 	}
-	l := wal.NewSyncLatency(seed, Min, Max)
+	l := wal.NewSyncLatency(seed, Floor, Max)
 	tb.Cleanup(func() {
 		if tb.Failed() {
-			tb.Logf("fsync latency %v-%v, seed %d (replay with %s=%d)", Min, Max, seed, EnvSeed, seed)
+			tb.Logf("fsync latency %v-%v, seed %d (replay with %s=%d)", Floor, Max, seed, EnvSeed, seed)
 		}
 	})
 	return l

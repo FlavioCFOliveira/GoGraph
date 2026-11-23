@@ -231,14 +231,19 @@ func wvCell(t *testing.T, setup func(WriteView[string, float64]) error, b, a wvO
 	}()
 	select {
 	case <-inB:
-	case <-doneB:
-		return "" // B refused on its own: nothing is in flight
+	case errB := <-doneB:
+		// B's apply refused on its own (an op that errors over this setup):
+		// nothing is in flight, so the cell tests nothing.
+		_ = errB
+		return ""
 	}
 	go func() { time.Sleep(10 * time.Millisecond); close(releaseB) }()
 	refused, errA := wvRunA(g, a, mode)
-	<-doneB
+	errB := <-doneB
 	got := wvDump(g)
 	switch {
+	case !errors.Is(errB, errWVInjected):
+		return fmt.Sprintf("B returned %v, want its injected durable-step failure", errB)
 	case refused && mode != wvExplicit:
 		return fmt.Sprintf("A was refused (%v) instead of waiting for B", errA)
 	case refused:

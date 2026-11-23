@@ -116,7 +116,9 @@ func strongWithdrawnFastPathAttempt(t *testing.T, mode string) bool {
 		return s.owned || len(strongErr) == 1
 	})
 	if len(strongErr) == 1 {
-		<-strongErr
+		if err := <-strongErr; err == nil {
+			t.Fatal("StrongLockCtx acquired the gate while a weak holder was in place")
+		}
 		g.WeakUnlock(holder)
 		return false
 	}
@@ -127,7 +129,9 @@ func strongWithdrawnFastPathAttempt(t *testing.T, mode string) bool {
 	awaitState(t, &g, "a parked weak acquirer", func(s gateState) bool { return s.weakParked != 0 || !s.owned })
 	if g.state().weakParked == 0 {
 		// The deadline fired first; the acquirer may have taken the fast path.
-		<-strongErr
+		if err := <-strongErr; err == nil {
+			t.Fatal("StrongLockCtx acquired the gate while a weak holder was in place")
+		}
 		g.WeakUnlock(<-parked)
 		g.WeakUnlock(holder)
 		return false

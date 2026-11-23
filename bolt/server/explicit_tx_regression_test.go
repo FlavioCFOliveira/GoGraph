@@ -89,7 +89,10 @@ func startTestServerWithEngine(t *testing.T, eng *cypher.Engine, opts server.Opt
 	t.Cleanup(func() {
 		cancel()
 		select {
-		case <-serveErr:
+		case err := <-serveErr:
+			if err != nil {
+				t.Errorf("Serve returned %v at teardown, want nil", err)
+			}
 		case <-time.After(5 * time.Second):
 			t.Log("startTestServerWithEngine: Serve goroutine did not exit in cleanup")
 		}

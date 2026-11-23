@@ -14,6 +14,7 @@ package exec_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"runtime"
@@ -470,7 +471,12 @@ func TestParallelAggregateScan_Cancellation(t *testing.T) {
 	time.Sleep(2 * time.Millisecond)
 	cancel()
 	select {
-	case <-done:
+	case err := <-done:
+		// A clean completion (the scan may finish before cancel lands) or the
+		// cancellation itself is acceptable; any other error is a defect.
+		if err != nil && !errors.Is(err, context.Canceled) {
+			t.Fatalf("ParallelAggregateScan after cancellation: %v, want nil or context.Canceled", err)
+		}
 	case <-time.After(500 * time.Millisecond):
 		t.Fatal("ParallelAggregateScan did not return within 500ms after cancellation")
 	}

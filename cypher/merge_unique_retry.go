@@ -76,11 +76,11 @@ const (
 	// runs while it keeps losing a UNIQUE creation race. With the pause below it
 	// caps the wait for one in-flight holder at about 0.3 s.
 	mergeRaceMaxAttempts = 64
-	// mergeRaceBackoffMin and mergeRaceBackoffMax bound the pause before every
+	// mergeRaceBackoffFloor and mergeRaceBackoffMax bound the pause before every
 	// re-run after the first: the first re-run follows the commit-frontier wait
 	// alone, which is all a winner that has already reached its commit needs.
-	mergeRaceBackoffMin = 50 * time.Microsecond
-	mergeRaceBackoffMax = 5 * time.Millisecond
+	mergeRaceBackoffFloor = 50 * time.Microsecond
+	mergeRaceBackoffMax   = 5 * time.Millisecond
 )
 
 // runInTxMergeRaceRetry runs an autocommit statement and, while it fails as the
@@ -113,7 +113,7 @@ func (e *Engine) awaitMergeRaceHolder(ctx context.Context, attempt int) error {
 	if attempt > 1 {
 		d := mergeRaceBackoffMax
 		if shift := attempt - 2; shift < 7 {
-			d = min(mergeRaceBackoffMin<<shift, mergeRaceBackoffMax)
+			d = min(mergeRaceBackoffFloor<<shift, mergeRaceBackoffMax)
 		}
 		t := time.NewTimer(d)
 		select {

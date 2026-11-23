@@ -139,7 +139,8 @@ func runMidPublishCrash(t *testing.T, seed uint64) midPublishFingerprint {
 			return
 		}
 		select {
-		case <-done:
+		case cerr := <-done:
+			_ = cerr // faults were armed above so the publish aborts: its error is the injected one
 		case <-time.After(midPublishJoinBudget):
 			t.Errorf("parked checkpoint did not return within %v after release", midPublishJoinBudget)
 		}

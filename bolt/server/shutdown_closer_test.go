@@ -128,7 +128,10 @@ func startServeBackground(t *testing.T, srv *server.Server) string {
 	t.Cleanup(func() {
 		serveCancel()
 		select {
-		case <-serveErr:
+		case err := <-serveErr:
+			if err != nil {
+				t.Errorf("Serve returned %v at teardown, want nil", err)
+			}
 		case <-time.After(5 * time.Second):
 		}
 	})

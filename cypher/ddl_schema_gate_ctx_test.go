@@ -245,7 +245,10 @@ func runDDLGateCase(t *testing.T, wiring, ddl string, entry ddlGateEntry) {
 	}
 	t.Cleanup(func() {
 		releaseHold()
-		<-h.done
+		// Joins the parked write. Its result is re-published for this receive
+		// after the test body has checked it, or the body has already failed.
+		werr := <-h.done
+		_ = werr
 	})
 	go func() {
 		h.done <- ddlGateExec(bg, setup, "CREATE (n:T {name:'t'}) WITH n CALL gate.hold() YIELD x RETURN x")

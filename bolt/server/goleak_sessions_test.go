@@ -113,7 +113,10 @@ func TestGoleak_Sessions_AllTransitions(t *testing.T) {
 	// Cancel the listener so Serve returns cleanly.
 	serveCancel()
 	select {
-	case <-serveErr:
+	case err := <-serveErr:
+		if err != nil {
+			t.Errorf("Serve returned %v at teardown, want nil", err)
+		}
 	case <-time.After(5 * time.Second):
 		t.Log("TestGoleak_Sessions_AllTransitions: Serve did not return in 5 s")
 	}

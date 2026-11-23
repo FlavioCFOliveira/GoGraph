@@ -113,7 +113,10 @@ func (w *world) cancelMidStatement(name, query string) isolationtest.Step {
 func (w *world) releaseHeld() {
 	if h := w.held; h != nil {
 		h.cancel()
-		<-h.done
+		// The statement was abandoned and cancelled on purpose: its result is
+		// that cancellation, and the receive only joins its goroutine.
+		err := <-h.done
+		_ = err
 		w.held = nil
 	}
 }

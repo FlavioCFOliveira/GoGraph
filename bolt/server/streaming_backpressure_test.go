@@ -150,7 +150,10 @@ func startPipeServer(t *testing.T) net.Conn {
 		cancel()
 		_ = cliConn.Close() // teardown; unblocks any parked server write
 		select {
-		case <-serveErr:
+		case err := <-serveErr:
+			if err != nil {
+				t.Errorf("Serve returned %v at teardown, want nil", err)
+			}
 		case <-time.After(10 * time.Second):
 			t.Log("startPipeServer: Serve goroutine did not exit in cleanup")
 		}

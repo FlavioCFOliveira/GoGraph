@@ -132,7 +132,10 @@ func startICServer(t *testing.T) (addr string, driver neo4j.DriverWithContext) {
 		_ = srv.Shutdown(shutCtx) // shutdown errors not actionable in teardown
 		srvCancel()
 		select {
-		case <-serveErr:
+		case err := <-serveErr:
+			if err != nil {
+				t.Errorf("Serve returned %v at teardown, want nil", err)
+			}
 		case <-time.After(5 * time.Second):
 			t.Log("startICServer: Serve goroutine did not exit in cleanup")
 		}

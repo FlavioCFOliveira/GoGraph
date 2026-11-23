@@ -110,10 +110,17 @@ func run(args []string) (code int) {
 		defer cancel()
 		if err := srv.Shutdown(shutdownCtx); err != nil {
 			fmt.Fprintf(os.Stderr, "error: shutdown: %v\n", err)
-			<-serveErr
+			if serr := <-serveErr; serr != nil {
+				fmt.Fprintf(os.Stderr, "error: serve: %v\n", serr)
+			}
 			return 1
 		}
-		<-serveErr // let the serve goroutine finish
+		// Let the serve goroutine finish; a failure it reports (for example a
+		// failed close of the owned durability stack) fails the run.
+		if err := <-serveErr; err != nil {
+			fmt.Fprintf(os.Stderr, "error: serve: %v\n", err)
+			return 1
+		}
 		fmt.Fprintln(os.Stderr, "shutdown complete")
 		return 0
 	}

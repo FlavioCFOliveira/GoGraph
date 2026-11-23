@@ -325,7 +325,10 @@ func newBenchServerSeeded(b *testing.B, seedNodes int) string {
 		}
 		srvCancel()
 		select {
-		case <-serveErr:
+		case err := <-serveErr:
+			if err != nil {
+				b.Errorf("Serve returned %v at teardown, want nil", err)
+			}
 		case <-time.After(10 * time.Second):
 			b.Log("newBenchServer: Serve goroutine did not exit after shutdown")
 		}

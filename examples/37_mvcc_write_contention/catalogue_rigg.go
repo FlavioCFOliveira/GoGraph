@@ -948,7 +948,10 @@ func (w *world) newAwaiter() *awaiter {
 func (a *awaiter) stop() {
 	if a.cancel != nil {
 		a.cancel()
-		<-a.done
+		// The wait was abandoned and cancelled on purpose: its result is that
+		// cancellation, and the receive only joins its goroutine.
+		err := <-a.done
+		_ = err
 		a.cancel = nil
 	}
 }

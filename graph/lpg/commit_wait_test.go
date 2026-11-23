@@ -45,10 +45,13 @@ func TestApplyDurable_WaiterParksUntilTheBlockerEnds(t *testing.T) {
 	cases := []struct {
 		name string
 		end  func() error
+		// blockerFails reports whether the blocker's durable step fails, so its
+		// ApplyDurable must return an error.
+		blockerFails bool
 	}{
-		{"published", func() error { return nil }},
-		{"fsync failed", func() error { return boom }},
-		{"panicked", func() error { panic("injected durable panic") }},
+		{"published", func() error { return nil }, false},
+		{"fsync failed", func() error { return boom }, true},
+		{"panicked", func() error { panic("injected durable panic") }, true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -71,7 +74,9 @@ func TestApplyDurable_WaiterParksUntilTheBlockerEnds(t *testing.T) {
 				t.Errorf("waiter ran its apply %d times while the blocker held its claim, want 1 (parked)", n)
 			}
 			close(release)
-			<-blockerDone
+			if berr := <-blockerDone; (berr != nil) != c.blockerFails {
+				t.Fatalf("blocker returned %v, want an error: %v", berr, c.blockerFails)
+			}
 			select {
 			case err := <-waiterDone:
 				if err != nil {
@@ -127,7 +132,9 @@ func TestApplyDurable_WaitersAreServedInArrivalOrder(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	close(release)
-	<-blockerDone
+	if err := <-blockerDone; err != nil {
+		t.Fatalf("blocker: %v", err)
+	}
 	wg.Wait()
 	for i, got := range order {
 		if got != i {
@@ -147,7 +154,9 @@ func TestDirectWrite_ParksOnABoundedCommit(t *testing.T) {
 	go func() { done <- g.SetNodeProperty("x", "p", Int64Value(3)) }()
 	time.Sleep(20 * time.Millisecond)
 	close(release)
-	<-blockerDone
+	if err := <-blockerDone; err != nil {
+		t.Fatalf("blocker: %v", err)
+	}
 	if err := <-done; err != nil {
 		t.Fatalf("direct write: %v", err)
 	}

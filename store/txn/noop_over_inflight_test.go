@@ -296,13 +296,16 @@ func ioRunCase(t *testing.T, setup []ioOp, b, a *ioOp, want ioOracle) string {
 	errA := ioCommit(st, *a)
 	crash := t.TempDir()
 	ioCopyDir(t, dir, crash)
-	<-doneB
+	errB := <-doneB
 	<-released
 	mem := ioDump(g)
 	if err := w.Close(); err != nil {
 		t.Fatal(err)
 	}
 	var verdicts []string
+	if errB == nil {
+		verdicts = append(verdicts, "B returned nil although its durable step was failed")
+	}
 	if (errA != nil) != want.err {
 		verdicts = append(verdicts, fmt.Sprintf("A error %v, serial error %v", errA, want.err))
 	}
@@ -420,8 +423,8 @@ func TestNoOpOverInFlight_AckedAddNodeSurvivesCrash(t *testing.T) {
 		time.Sleep(50 * time.Microsecond)
 	}
 	select {
-	case <-doneB:
-		t.Fatal("B finished before A began: the interleaving was not driven")
+	case errB := <-doneB:
+		t.Fatalf("B finished (err=%v) before A began: the interleaving was not driven", errB)
 	default:
 	}
 	errA := ioCommit(st, ioOp{Kind: txn.OpAddNode, Src: "x"})
