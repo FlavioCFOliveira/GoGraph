@@ -37,9 +37,10 @@ func isGGRelType(t string) bool { return strings.HasPrefix(t, ggRelTypePrefix) }
 // label is a gg node, whatever else it carries, and an edge touching one is a
 // gg edge), or whose relationship-type column names a GG_* type.
 //
-// A reply with rows but no label column is rejected: it means a query was added
-// without projecting its nodes' labels, and such a query would count gg nodes
-// silently. Failing loudly is the only safe direction.
+// A reply with rows but neither a label column nor a relationship-type column
+// is rejected: it means a query was added without projecting what identifies
+// the gg namespace, and such a query would count gg entities silently. Failing
+// loudly is the only safe direction.
 func excludeGGNamespace(r *rows) error {
 	labelIdx := make([]int, 0, len(ggLabelColumns))
 	for _, c := range ggLabelColumns {
@@ -47,13 +48,14 @@ func excludeGGNamespace(r *rows) error {
 			labelIdx = append(labelIdx, i)
 		}
 	}
-	if len(labelIdx) == 0 {
+	typeIdx := r.col(ggRelTypeColumn)
+	if len(labelIdx) == 0 && typeIdx < 0 {
 		if len(r.Rows) == 0 {
 			return nil
 		}
-		return fmt.Errorf("graph reply has no label column (one of %q) to exclude the gg namespace by; columns %q", ggLabelColumns, r.Columns)
+		return fmt.Errorf("graph reply has neither a label column (one of %q) nor a %q column to exclude the gg namespace by; columns %q",
+			ggLabelColumns, ggRelTypeColumn, r.Columns)
 	}
-	typeIdx := r.col(ggRelTypeColumn)
 	kept := r.Rows[:0]
 	for _, row := range r.Rows {
 		if !ggRow(r, row, labelIdx, typeIdx) {

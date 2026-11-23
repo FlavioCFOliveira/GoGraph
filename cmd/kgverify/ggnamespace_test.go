@@ -125,3 +125,59 @@ func TestGGNamespacePrefixes(t *testing.T) {
 		}
 	}
 }
+
+// TestCuratedRelTypesDropsTheGGNamespace pins step 1 of readEdgeShapes: the
+// type list it matches on never names a gg relationship type, whether or not
+// graphQuery's post-filter already removed it.
+func TestCuratedRelTypesDropsTheGGNamespace(t *testing.T) {
+	r := &rows{
+		Columns: []string{"type"},
+		Rows:    [][]any{{"VERIFIES"}, {ggRelTypePrefix + "REL"}, {"CALLS"}, {""}, {nil}, {"GGX"}},
+	}
+	got := curatedRelTypes(r)
+	want := []string{"CALLS", "GGX", "VERIFIES"} // GGX is not GG_-prefixed: curated
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("curatedRelTypes = %q, want %q", got, want)
+	}
+	if err := excludeGGNamespace(r); err != nil {
+		t.Fatalf("a type-only reply was rejected: %v", err)
+	}
+	for _, row := range r.Rows {
+		if s, _ := row[0].(string); isGGRelType(s) {
+			t.Errorf("post-filter kept gg type %q", s)
+		}
+	}
+}
+
+func TestEdgeShapeStatements(t *testing.T) {
+	if got := edgeShapeStatements(nil, edgeTypeBatch); len(got) != 0 {
+		t.Fatalf("no curated types produced %d statements, want none", len(got))
+	}
+	got := edgeShapeStatements([]string{"A", "B", "C"}, 2)
+	want := []string{
+		"MATCH (a)-[r:`A`|`B`]->(b) RETURN labels(a) AS src, type(r) AS type, labels(b) AS dst, count(*) AS n",
+		"MATCH (a)-[r:`C`]->(b) RETURN labels(a) AS src, type(r) AS type, labels(b) AS dst, count(*) AS n",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %d statements, want %d: %q", len(got), len(want), got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("statement %d = %q, want %q", i, got[i], want[i])
+		}
+	}
+}
+
+func TestQuoteIdent(t *testing.T) {
+	for in, want := range map[string]string{
+		"CALLS":            "`CALLS`",
+		"has space":        "`has space`",
+		"a`b":              "`a``b`",
+		"`]->(x) DELETE x": "```]->(x) DELETE x`",
+		"":                 "``",
+	} {
+		if got := quoteIdent(in); got != want {
+			t.Errorf("quoteIdent(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
