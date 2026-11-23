@@ -118,6 +118,15 @@ type Checkpointer interface {
 // Concurrency: [DB.Close] is safe to call from any number of goroutines and
 // any number of times; the underlying work runs once and every caller observes
 // the same result.
+//
+// Memory during growth: while nodes are being added to the in-memory
+// [lpg.Graph] behind a store, resident memory can peak at up to about 1.35× the level it settles to once the load ends and
+// the garbage collector has run (measured 1.19–1.33 for 250,000 to 6,000,000
+// nodes on darwin/arm64 with go1.27 and default GOGC; other platforms and Go
+// releases were not measured). A memory-capped deployment (for example a
+// container) should set GOMEMLIMIT with at least 1.2× headroom over the
+// expected live heap; at that headroom the measured peak fell by 13–17%. See
+// docs/benchmarks/node-growth-peak-2026-11-23.md.
 type DB struct {
 	cp             Checkpointer // nil when the DB owns no checkpointer
 	closeErr       error

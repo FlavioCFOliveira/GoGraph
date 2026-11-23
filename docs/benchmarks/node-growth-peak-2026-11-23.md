@@ -5,6 +5,25 @@ M4 (10 cores), 32 GiB, GOGC=100, no GOMEMLIMIT unless stated. Companion spike:
 `docs/design-node-record-2026-11.md` (rmp #2405). Raw output and harness:
 `node-growth-peak-2026-11-23-raw/` (`proto2405_test.go.txt`, test `TestProto2407_Peak`).
 
+## Permanent benchmark
+
+The real-lpg measurement is committed as `BenchmarkNodeGrowthPeak` in `bench/nodegrowth/`. It
+uses the workload and sampling method below and reports `peak/steady`, `peak-MiB`, `steady-MiB`
+and `live-MiB` through `b.ReportMetric`. It does not carry the replica stores or the `ru_maxrss`
+cross-check. Without the soak layer, `-bench` runs only the 250,000-node size. The command that
+reproduces the real-lpg table (one process per size and run):
+
+```sh
+for n in 250000 1000000 4000000; do for r in 1 2; do
+  SOAK_FULL=1 go test -run='^$' -bench="BenchmarkNodeGrowthPeak/n=${n}\$" \
+    -benchtime=1x -count=1 ./bench/nodegrowth/
+done; done
+```
+
+First run of that command (2026-11-23, same machine, load average up to 6.6), peak/steady:
+250k **1.252 / 1.227**, 1M **1.255 / 1.260**, 4M **1.334 / 1.204**. Live heap matched the table
+below (77.7 / 312.5 / 1240 MiB).
+
 ## Verdict
 
 **For a monotonic node load, peak resident memory is 1.19–1.33× the steady state at every size
