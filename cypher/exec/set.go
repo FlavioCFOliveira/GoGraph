@@ -546,10 +546,10 @@ func (op *SetProperty) applyToRelationship(ent entityBinding, row Row) error {
 	for _, p := range op.parsedMap {
 		keep[p.key] = struct{}{}
 	}
-	// The teardown enumerates the UNION of the per-pair aggregate keys and the
-	// targeted instance's own by-handle bag (relClearKeys, #2502): a key the
-	// aggregate lost to a twin-pinned REMOVE would otherwise survive the
-	// replace on this instance, and reads are bag-authoritative.
+	// The teardown enumerates the keys of the targeted instance's own slot, in
+	// the raw present and in this transaction's view (relClearKeys, #2502,
+	// #2943): the pair aggregate would also name keys only a parallel twin
+	// carries, and reads route to the instance's own slot.
 	for k := range relClearKeys(op.mutator, ent.relSrcKey, ent.relDstKey, ent.relHandle) {
 		if _, ok := keep[k]; ok {
 			continue
@@ -566,48 +566,17 @@ func (op *SetProperty) applyToRelationship(ent entityBinding, row Row) error {
 	return nil
 }
 
-// setRelProp writes key=value to the bound relationship's per-pair store and
-// mirrors it to the per-instance by-handle store. The by-handle write is a
-// no-op when ent.relHandle is 0. The per-pair write is authoritative for reads
-// (until #1684 routes reads by-handle); both land in the same transaction and
-// visibility barrier.
+// setRelProp writes key=value to the bound relationship alone: the cell of its
+// own slot, or the per-pair store for a handle-less slot (rmp #3137).
 func (op *SetProperty) setRelProp(ent entityBinding, key string, value lpg.PropertyValue) error {
-	if err := op.mutator.SetEdgeProperty(ent.relSrcKey, ent.relDstKey, key, value); err != nil {
-		return err
-	}
-	if ent.relHandle != 0 {
-		if err := op.mutator.SetEdgePropertyByHandle(ent.relSrcKey, ent.relDstKey, ent.relHandle, key, value); err != nil {
-			return err
-		}
-	}
-	return nil
+	return setRelPropByHandleOrPair(op.mutator, ent.relSrcKey, ent.relDstKey, ent.relHandle, key, value)
 }
 
-// delRelProp removes key from the bound relationship's per-pair store and
-// mirrors the removal to the per-instance by-handle store (no-op when
-// ent.relHandle is 0). When the instance's stable handle is resolved and the
-// mutator implements [relInstancePropRemover], both removals are performed by
-// the mutator itself so -properties is gated on the TARGETED instance's own
-// bag rather than the per-pair aggregate — on parallel edges the aggregate
-// probe reports a SET-to-null removal only once per (src, dst) pair (#2501,
-// the SET-path residual of #2500). The handle==0 fallback keeps the pairwise
-// path byte-identical.
+// delRelProp removes key from the bound relationship alone, under the rule of
+// [setRelProp]; -properties is gated on the targeted instance's own cells
+// (#2501, the SET-path residual of #2500).
 func (op *SetProperty) delRelProp(ent entityBinding, key string) error {
-	if m, ok := op.mutator.(relInstancePropRemover); ok && ent.relHandle != 0 {
-		if err := m.DelEdgePropertyOnInstance(ent.relSrcKey, ent.relDstKey, ent.relHandle, key); err != nil {
-			return err
-		}
-		return nil
-	}
-	if err := op.mutator.DelEdgeProperty(ent.relSrcKey, ent.relDstKey, key); err != nil {
-		return err
-	}
-	if ent.relHandle != 0 {
-		if err := op.mutator.DelEdgePropertyByHandle(ent.relSrcKey, ent.relDstKey, ent.relHandle, key); err != nil {
-			return err
-		}
-	}
-	return nil
+	return delRelPropByHandleOrPair(op.mutator, ent.relSrcKey, ent.relDstKey, ent.relHandle, key)
 }
 
 // Close closes the child operator.
@@ -683,11 +652,11 @@ func (op *SetProperty) refreshNodeRowProperties(row Row, pv any) {
 // The whole map is rebuilt rather than the single key patched, because a
 // REPLACE (`SET r = {…}`) and a SET-to-null both remove keys, and because the
 // authoritative post-write map is one mutator call away. It mirrors
-// [SetAllProperties.refreshRowEntity] — including its routing rule: the
-// instance's OWN by-handle bag when its stable handle resolves and the bag is
-// non-empty, the per-pair aggregate otherwise, which is exactly how reads
-// route. Refreshing from the aggregate would leak a parallel twin's keys into
-// this row's snapshot (#2502).
+// [SetAllProperties.refreshRowEntity] — including its routing rule: the cells
+// of the instance's OWN slot when a slot carries its handle, an empty map
+// included, and the per-pair store otherwise, which is exactly how reads route
+// ([relInstanceProps]). Refreshing from the aggregate would leak a parallel
+// twin's keys into this row's snapshot (#2502).
 //
 // No-op when the slot holds a raw IntegerValue edge id (a projection re-reads
 // the graph live for that shape), or when the column is out of range.
@@ -700,13 +669,7 @@ func (op *SetProperty) refreshRelRowProperties(row Row, ent entityBinding) {
 	if !isRel {
 		return
 	}
-	props := op.mutator.EdgeProperties(ent.relSrcKey, ent.relDstKey)
-	if ent.relHandle != 0 {
-		if bag := op.mutator.EdgePropertiesByHandle(ent.relSrcKey, ent.relDstKey, ent.relHandle); len(bag) > 0 {
-			props = bag
-		}
-	}
-	rv.Properties = lpgPropsToMapValue(props)
+	rv.Properties = lpgPropsToMapValue(relInstanceProps(op.mutator, ent.relSrcKey, ent.relDstKey, ent.relHandle))
 	row[colIdx] = rv
 }
 

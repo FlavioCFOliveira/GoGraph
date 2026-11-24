@@ -47,6 +47,21 @@ func buildDeleteGraph(tb testing.TB, preloaded int) (*Graph[string, float64], []
 		}
 		live = append(live, key)
 	}
+	// RestoreTombstones is the snapshot-load primitive: it records no death
+	// instant, so it presumes nodes that carry no life record. AddNode on an
+	// armed graph leaves a birth record per node until the asynchronous vacuum
+	// reclaims it, and a node restored as a tombstone while its birth record is
+	// retained still exists at the newest committed state: TombstoneCount then
+	// under-counts by the preloaded nodes the vacuum has not swept yet, a number
+	// that varies run to run (rmp #3137 verification: 10 of 10 runs failed the
+	// check below, on f5bdcfc2 and on the branch alike). Sweep them first, so the
+	// graph holds what a snapshot load starts from.
+	if err := g.ApplyAtomically(func() error { g.ReclaimNow(); return nil }); err != nil {
+		tb.Fatalf("ReclaimNow: %v", err)
+	}
+	if n := g.nodeLifeActive.Load(); n != 0 {
+		tb.Fatalf("preload: %d node life records survived ReclaimNow", n)
+	}
 	if err := g.RestoreTombstones(ids); err != nil {
 		tb.Fatalf("g.RestoreTombstones(ids): %v", err)
 	}

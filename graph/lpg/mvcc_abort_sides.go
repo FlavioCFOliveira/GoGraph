@@ -102,41 +102,6 @@ func (g *Graph[N, W]) withdrawAbortedHandleLabelLocked(sh *edgeHandleLabelShard,
 	return n
 }
 
-// withdrawAbortedHandlePropsLocked is the per-handle property counterpart.
-func (g *Graph[N, W]) withdrawAbortedHandlePropsLocked(sh *edgeHandlePropShard) int {
-	if sh.v.d == nil {
-		return 0
-	}
-	freed := 0
-	for k := range sh.v.d {
-		freed += g.withdrawAbortedHandlePropLocked(sh, k)
-	}
-	return freed
-}
-
-// withdrawAbortedHandlePropLocked is [Graph.withdrawAbortedHandlePropsLocked] for the one key k.
-func (g *Graph[N, W]) withdrawAbortedHandlePropLocked(sh *edgeHandlePropShard, k edgeHandleKey) int {
-	pre, had, n, withdrew := sh.v.withdrawAborted(k)
-	if !withdrew {
-		return 0
-	}
-	// The zero instMap is a valid empty one, so an absent pair needs no
-	// special case: set materialises it and the write-back installs it.
-	im := sh.m[k.pair]
-	if had {
-		im.set(k.handle, pre)
-		sh.m[k.pair] = im
-		return n
-	}
-	im.del(k.handle)
-	if im.len() == 0 {
-		delete(sh.m, k.pair)
-	} else {
-		sh.m[k.pair] = im
-	}
-	return n
-}
-
 // withdrawAbortedInstanceLabelsLocked restores the by-ordinal relationship-type
 // store, whose value is nested: pair -> ordinal -> bag.
 func (g *Graph[N, W]) withdrawAbortedInstanceLabelsLocked(sh *edgeInstanceLabelShard) int {

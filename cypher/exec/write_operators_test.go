@@ -63,6 +63,11 @@ type stubMutator struct {
 	// tests can assert that a SET/REMOVE on one parallel edge instance touches
 	// only that instance (#1686). Keyed by "src|dst|handle" → prop map.
 	byHandleProps map[string]map[string]lpg.PropertyValue
+	// slots lists the handles of each pair's adjacency slots ("src|dst" →
+	// handles), so the stub models rmp #3137: a handled relationship's
+	// properties are its own slot's cells, the per-pair surface is a view over
+	// the pair's slots, and a per-pair write lands on every slot of the pair.
+	slots map[string][]uint64
 	// forward-CSR edge position so the write operators exercise the by-handle
 	// firstHandle, when set, resolves the by-pair first-slot handle so the MERGE
 	// ON MATCH / ON CREATE action path exercises the by-handle dual-write.
@@ -121,8 +126,43 @@ func (s *stubMutator) AddEdgeH(src, dst string, w float64) (srcID, dstID graph.N
 	s.mu.Lock()
 	s.handleSeq++
 	handle = s.handleSeq
+	s.addSlotHandleLocked(src, dst, handle)
 	s.mu.Unlock()
 	return srcID, dstID, handle, nil
+}
+
+// addSlotHandle records handle as a slot of the pair (src, dst).
+func (s *stubMutator) addSlotHandle(src, dst string, handle uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.addSlotHandleLocked(src, dst, handle)
+}
+
+func (s *stubMutator) addSlotHandleLocked(src, dst string, handle uint64) {
+	if s.slots == nil {
+		s.slots = make(map[string][]uint64)
+	}
+	k := src + "|" + dst
+	if !slices.Contains(s.slots[k], handle) {
+		s.slots[k] = append(s.slots[k], handle)
+	}
+}
+
+// pairHandlesLocked returns the handles of the pair's slots — registered slots
+// and handles carrying a by-handle bag — in ascending order. The caller holds
+// s.mu.
+func (s *stubMutator) pairHandlesLocked(src, dst string) []uint64 {
+	out := slices.Clone(s.slots[src+"|"+dst])
+	prefix := src + "|" + dst + "|"
+	for k := range s.byHandleProps {
+		if strings.HasPrefix(k, prefix) {
+			if h, err := strconv.ParseUint(k[len(prefix):], 10, 64); err == nil && !slices.Contains(out, h) {
+				out = append(out, h)
+			}
+		}
+	}
+	slices.Sort(out)
+	return out
 }
 
 func (s *stubMutator) RemoveEdge(src, dst string) {
@@ -141,6 +181,13 @@ func (s *stubMutator) RemoveEdgeByHandle(src, dst string, handle uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.byHandleProps, byHandleKey(src, dst, handle))
+	k := src + "|" + dst
+	if i := slices.Index(s.slots[k], handle); i >= 0 {
+		s.slots[k] = slices.Delete(s.slots[k], i, i+1)
+	}
+	if len(s.slots[k]) > 0 {
+		return // a sibling instance remains for this pair
+	}
 	prefix := src + "|" + dst + "|"
 	for k := range s.byHandleProps {
 		if len(k) >= len(prefix) && k[:len(prefix)] == prefix {
@@ -238,6 +285,13 @@ func (s *stubMutator) SetEdgeLabel(src, dst, label string) error {
 func (s *stubMutator) SetEdgeProperty(src, dst, key string, value lpg.PropertyValue) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if hs := s.pairHandlesLocked(src, dst); len(hs) > 0 {
+		// Every slot of the pair takes the value (rmp #3137).
+		for _, h := range hs {
+			s.setByHandleLocked(src, dst, h, key, value)
+		}
+		return nil
+	}
 	k := src + "|" + dst
 	if s.edgeProps == nil {
 		s.edgeProps = make(map[string]map[string]lpg.PropertyValue)
@@ -252,6 +306,11 @@ func (s *stubMutator) SetEdgeProperty(src, dst, key string, value lpg.PropertyVa
 func (s *stubMutator) DelEdgeProperty(src, dst, key string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	for _, h := range s.pairHandlesLocked(src, dst) {
+		if m := s.byHandleProps[byHandleKey(src, dst, h)]; m != nil {
+			delete(m, key)
+		}
+	}
 	k := src + "|" + dst
 	if s.edgeProps != nil && s.edgeProps[k] != nil {
 		delete(s.edgeProps[k], key)
@@ -264,6 +323,16 @@ func (s *stubMutator) DelEdgeProperty(src, dst, key string) error {
 func (s *stubMutator) EdgeProperties(src, dst string) map[string]lpg.PropertyValue {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if hs := s.pairHandlesLocked(src, dst); len(hs) > 0 {
+		// The per-pair view: the pair's slots coalesced, the highest winning.
+		out := map[string]lpg.PropertyValue{}
+		for _, h := range hs {
+			for kk, vv := range s.byHandleProps[byHandleKey(src, dst, h)] {
+				out[kk] = vv
+			}
+		}
+		return out
+	}
 	k := src + "|" + dst
 	if s.edgeProps == nil || s.edgeProps[k] == nil {
 		return map[string]lpg.PropertyValue{}
@@ -307,6 +376,11 @@ func (s *stubMutator) SetEdgePropertyByHandle(src, dst string, handle uint64, ke
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.setByHandleLocked(src, dst, handle, key, value)
+	return nil
+}
+
+func (s *stubMutator) setByHandleLocked(src, dst string, handle uint64, key string, value lpg.PropertyValue) {
 	if s.byHandleProps == nil {
 		s.byHandleProps = make(map[string]map[string]lpg.PropertyValue)
 	}
@@ -315,7 +389,6 @@ func (s *stubMutator) SetEdgePropertyByHandle(src, dst string, handle uint64, ke
 		s.byHandleProps[k] = make(map[string]lpg.PropertyValue)
 	}
 	s.byHandleProps[k][key] = value
-	return nil
 }
 
 func (s *stubMutator) DelEdgePropertyByHandle(src, dst string, handle uint64, key string) error {
@@ -351,10 +424,11 @@ func (s *stubMutator) EdgePropertiesByHandle(src, dst string, handle uint64) map
 	return out
 }
 
-func (s *stubMutator) RemoveEdgeInstanceByHandle(src, dst string, handle uint64) {
+func (s *stubMutator) RemoveEdgeInstanceByHandle(src, dst string, handle uint64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.byHandleProps, byHandleKey(src, dst, handle))
+	return nil
 }
 
 func (s *stubMutator) FirstEdgeHandle(src, dst string) (uint64, bool) {
@@ -373,17 +447,9 @@ func (s *stubMutator) EdgeHandles(src, dst string, buf []uint64) []uint64 {
 	}
 	start := len(buf)
 	s.mu.Lock()
-	prefix := src + "|" + dst + "|"
-	for k := range s.byHandleProps {
-		if strings.HasPrefix(k, prefix) {
-			if h, err := strconv.ParseUint(k[len(prefix):], 10, 64); err == nil {
-				buf = append(buf, h)
-			}
-		}
-	}
+	buf = append(buf, s.pairHandlesLocked(src, dst)...)
 	s.mu.Unlock()
 	if len(buf) > start {
-		slices.Sort(buf[start:])
 		return buf
 	}
 	h, _ := s.FirstEdgeHandle(src, dst)

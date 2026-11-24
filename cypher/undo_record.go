@@ -567,7 +567,12 @@ func (m mutationUndo) captureRemovedEdgeH(src, dst string, handle uint64) remove
 		pre.weight = w
 	}
 	pre.labels = m.wv.Graph().EdgeLabelsAsOf(src, dst, nil)
-	pre.props = m.wv.Graph().EdgePropertiesAsOf(src, dst, nil)
+	if handle == 0 {
+		// A handle-less slot is reachable only through the per-pair surface. A
+		// handled instance's properties are its own slot's cells, captured below,
+		// and its removal leaves every sibling's cells unchanged (rmp #3137).
+		pre.props = m.wv.Graph().EdgePropertiesAsOf(src, dst, nil)
+	}
 	pre.createCount = m.wv.Graph().EdgeCreateCount(src, dst)
 	// When the removed instance carries a stable handle, snapshot that handle's
 	// per-instance labels and properties so the inverse re-adds the instance
@@ -605,6 +610,9 @@ func (m mutationUndo) recordRemoveEdge(pre *removedEdgePreimage, wasPresent bool
 		for _, lbl := range pre.labels {
 			_ = m.wv.SetEdgeLabel(pre.src, pre.dst, lbl) // replays a name the forward write accepted (rmp #2748)
 		}
+		// pre.props is captured for a handle-less slot only: a per-pair write
+		// fans out to every slot of the pair and would overwrite the cells of
+		// the handled siblings the removal never touched (rmp #3137).
 		for k, v := range pre.props {
 			_ = m.wv.SetEdgeProperty(pre.src, pre.dst, k, v)
 		}

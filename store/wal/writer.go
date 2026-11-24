@@ -400,7 +400,10 @@ func (w *Writer) closeFiles() {
 }
 
 // initControl creates the control file of a directory that has none: a fresh
-// store, or a legacy single-file store being migrated.
+// store, at [ControlVersion], or a legacy single-file store being migrated, at
+// [ControlVersionLegacy], because its history was written by a build that
+// predates the current edge-property format; recovery raises it with
+// [Writer.MarkFormatCurrent] once that history is folded.
 func (w *Writer) initControl(lfs LogFS) (Control, error) {
 	names, err := w.fsys.ReadDir(SegmentDir(w.path))
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -423,9 +426,11 @@ func (w *Writer) initControl(lfs LogFS) (Control, error) {
 		StoreID:          id,
 		PrevFramePosAtOR: NoFramePos,
 		CreatedUnixNano:  uint64(time.Now().UnixNano()),
+		Version:          ControlVersion,
 	}
 	if migrating {
 		c.Flags = ControlLegacyV1Pending
+		c.Version = ControlVersionLegacy
 		metrics.IncCounter("store.wal.migrate.started", 1)
 	}
 	b := encodeControl(c)
@@ -1359,6 +1364,57 @@ func (w *Writer) MarkCheckpoint(redoPos int64) error {
 	if err := writeFileDurably(w.fsys, w.dirFsync, ControlPath(w.path), b[:],
 		"checkpoint.control-tmp-pre-rename", "checkpoint.control-renamed-pre-dirfsync"); err != nil {
 		metrics.IncCounter("store.wal.MarkCheckpoint.errors", 1)
+		return err
+	}
+	w.ctl = c
+	return nil
+}
+
+// ControlVersion returns the version of the control file the writer last read
+// or wrote: [ControlVersionLegacy] or [ControlVersion]. It is 0 for a writer
+// without segments. Safe for concurrent use.
+func (w *Writer) ControlVersion() uint16 {
+	if !w.segmented {
+		return 0
+	}
+	w.ctlMu.Lock()
+	defer w.ctlMu.Unlock()
+	v := w.ctl.Version
+	if v == 0 {
+		v = ControlVersion
+	}
+	return v
+}
+
+// MarkFormatCurrent records in the control file that the store's whole history
+// is in the current edge-property format: it rewrites the file at
+// [ControlVersion], keeping every other field. It is the last step of the
+// migration of a store written before rmp #3138, called once the migration
+// checkpoint has published a current-format snapshot and folded the legacy
+// history under it; from then on a build that predates that format refuses the
+// store. It does nothing when the file is already at [ControlVersion].
+//
+// The file is written temp, fsync, rename, directory fsync, so a crash leaves
+// the old or the new one. It never takes the append lock. Safe for concurrent
+// use; control writes serialise among themselves.
+func (w *Writer) MarkFormatCurrent() error {
+	if !w.segmented {
+		return ErrSegmentsUnsupported
+	}
+	if w.closed.Load() {
+		return ErrWriterClosed
+	}
+	w.ctlMu.Lock()
+	defer w.ctlMu.Unlock()
+	if w.ctl.Version == ControlVersion || w.ctl.Version == 0 {
+		return nil
+	}
+	c := w.ctl
+	c.Version = ControlVersion
+	b := encodeControl(c)
+	if err := writeFileDurably(w.fsys, w.dirFsync, ControlPath(w.path), b[:],
+		"wal.control-v2.tmp-pre-rename", "wal.control-v2.renamed-pre-dirfsync"); err != nil {
+		metrics.IncCounter("store.wal.MarkFormatCurrent.errors", 1)
 		return err
 	}
 	w.ctl = c

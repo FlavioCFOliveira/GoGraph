@@ -286,7 +286,10 @@ func restoreEdgeHandles(ls *LoadedSnapshot, sink snaprestore.EdgeHandleSink) err
 				return nil, err
 			}
 		}
-		return nil, nil
+		if sink == nil {
+			return nil, nil
+		}
+		return nil, flushEdgeHandleSink(sink)
 	})
 	if errors.Is(err, ErrCorrupted) {
 		metrics.IncCounter("store.snapshot.ReadEdgeHandles.errors", 1)

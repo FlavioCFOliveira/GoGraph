@@ -57,6 +57,7 @@ package lpg
 import (
 	"math"
 	"math/bits"
+	"sync/atomic"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 )
@@ -245,6 +246,26 @@ type edgePropCols struct {
 	// clear, in which case cols[i] is an ordinary self-describing column.
 	np  [maxSharedCols]int32
 	shr uint8
+	// hidx is the handle-to-slot index of the adjacency entry this block belongs
+	// to (rmp #3137, condition C6 of docs/design-edge-property-dedup-2026-11.md):
+	// the entry's handles in order, each beside its slot, so a
+	// by-handle read or write locates its slot by binary search instead of a
+	// linear scan of a hub's handle column.
+	//
+	// It lives inside the block, and therefore inside the immutable adjacency
+	// entry, so a reader resolves the handle, the slot and the cell from ONE
+	// entry version: the block is published by the same atomic store as the
+	// handle column it indexes. It is derived data, built lazily by the first
+	// lookup on an entry of at least [handleIndexMinDegree] slots and cached by
+	// compare-and-swap; the pointer is the only mutable word of a published
+	// block, which is why it is atomic. A rebuild that keeps the slots — every
+	// property write, through [edgePropCols.clone], and [edgePropCols.Compact] —
+	// carries it; a rebuild that moves slots — [edgePropCols.GrowSlot],
+	// [edgePropCols.GrowSlotWithValue], [edgePropCols.CompactSlot] — leaves it nil,
+	// so an append or a removal resets it. Every lookup verifies the slot it
+	// returns against the handle column, so an index can cost a fallback scan
+	// but can never name a wrong slot.
+	hidx atomic.Pointer[handleSlotIndex]
 }
 
 // --- adjlist.AuxColumn implementation -------------------------------------
@@ -450,14 +471,21 @@ func (c *edgePropCols) Compact() auxColumn {
 	if c == nil || len(c.cols) == 0 {
 		return c
 	}
+	// The freeze keeps the slots, so every block it returns keeps the
+	// handle-to-slot index (rmp #3137).
+	hidx := c.hidx.Load()
 	// A shared append buffer is materialised at exact length: the freeze pass
 	// releases its amortised-growth slack and its tie to later versions.
-	c = c.unshared(true)
+	if u := c.unshared(true); u != c {
+		u.hidx.Store(hidx)
+		c = u
+	}
 	var out *edgePropCols
 	ensureOut := func() {
 		if out == nil {
 			out = &edgePropCols{length: c.length, cols: make([]edgePropColumn, len(c.cols))}
 			copy(out.cols, c.cols)
+			out.hidx.Store(hidx)
 		}
 	}
 	for i := range c.cols {
@@ -676,6 +704,75 @@ func (b *edgePropColsBuilder) set(keyID PropertyKeyID, slot int, v PropertyValue
 	}
 }
 
+// clearSlot removes every property of slot, in every column, leaving the other
+// slots unchanged. A column it empties is dropped. It is the replace half of a
+// whole-instance write: the restore of an edgehandles.bin record, which REPLACES
+// its slot's property set (rmp #3137, condition C4), and the property half of
+// [Graph.RemoveEdgeInstanceByHandle]. A slot that carries nothing changes
+// nothing, and the builder stays unchanged when no slot was cleared.
+func (b *edgePropColsBuilder) clearSlot(slot int) {
+	b.clearSlotExcept(slot, nil)
+}
+
+// clearSlotExcept is [edgePropColsBuilder.clearSlot] leaving the cells of the
+// keys in keep in place: the replace half of a whole-instance write whose new
+// set names those keys, which the following sets overwrite where they stand.
+// Clearing them first would shift a sparse column's backing once to remove the
+// cell and once more to re-insert it, O(present cells) per key, which on a
+// source of degree d made a run of d replacements O(d²) (rmp #3137, measured
+// on the gograph restore: 7.9 s of 34.7 s in the sparse clear).
+func (b *edgePropColsBuilder) clearSlotExcept(slot int, keep []PropertyKeyID) {
+	kept := func(k PropertyKeyID) bool {
+		for _, x := range keep {
+			if x == k {
+				return true
+			}
+		}
+		return false
+	}
+	src := b.out
+	if src == nil {
+		src = b.base
+	}
+	if src == nil {
+		return
+	}
+	var tmp edgePropColumn
+	present := false
+	for i := range src.cols {
+		var col *edgePropColumn
+		if b.out == nil {
+			col = src.colAt(i, &tmp)
+		} else {
+			col = &src.cols[i]
+		}
+		if col.slotValid(slot) && !kept(src.cols[i].key) {
+			present = true
+			break
+		}
+	}
+	if !present {
+		return
+	}
+	if b.out == nil {
+		b.out = b.base.clone(b.length)
+	}
+	out := b.out
+	cleared := false
+	for i := range out.cols {
+		if kept(out.cols[i].key) || !out.cols[i].slotValid(slot) {
+			continue
+		}
+		b.own(i)
+		out.cols[i].clearSlot(slot)
+		out.cols[i] = out.cols[i].reshaped() // fill dropped: may demote to sparse
+		cleared = true
+	}
+	if cleared {
+		b.dropEmptyColumns()
+	}
+}
+
 // dropEmptyColumns is [edgePropCols.dropEmptyColumns] on the builder's private
 // block, compacting the ownership flags in step with the columns.
 func (b *edgePropColsBuilder) dropEmptyColumns() {
@@ -837,7 +934,12 @@ func (c *edgePropCols) clone(length int) *edgePropCols {
 	if c != nil && c.length > length {
 		out.length = c.length
 	}
-	if c == nil || len(c.cols) == 0 {
+	if c == nil {
+		return out
+	}
+	// A clone keeps the slots, so it keeps the handle-to-slot index (rmp #3137).
+	out.hidx.Store(c.hidx.Load())
+	if len(c.cols) == 0 {
 		return out
 	}
 	out.cols = make([]edgePropColumn, len(c.cols))
@@ -1922,12 +2024,16 @@ func (col *edgePropColumn) slotValid(slot int) bool {
 // idx (or absent when the slot is not in idx). Presence reuses slotValid, so the
 // bounds and bitmap reasoning live in exactly one place.
 func (col *edgePropColumn) backingIndex(slot int) (int, bool) {
+	if col.sparse {
+		// One search answers both presence and position; slotValid would run it
+		// a second time.
+		if slot < 0 || slot >= col.length {
+			return 0, false
+		}
+		return col.sparsePos(slot)
+	}
 	if !col.slotValid(slot) {
 		return 0, false
-	}
-	if col.sparse {
-		pos, _ := col.sparsePos(slot) // present (slotValid true) ⇒ found
-		return pos, true
 	}
 	return slot, true
 }

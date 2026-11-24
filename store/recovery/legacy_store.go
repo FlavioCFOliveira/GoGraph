@@ -63,8 +63,20 @@ var ErrLegacyMigrationNeedsCodec = errors.New("recovery: legacy store migration 
 // legacyReplay is the old semantics the WAL above a legacy snapshot was
 // written under. A nil *legacyReplay applies none.
 type legacyReplay struct {
+	// compat is the compatibility replay of a store written before rmp #3138
+	// (see compat_replay.go); nil for a store in the current format.
+	compat     *compatReplay
 	undirected bool
 	simple     bool
+}
+
+// compatState returns the compatibility replay state, nil for a nil
+// *legacyReplay or a store in the current format.
+func (l *legacyReplay) compatState() *compatReplay {
+	if l == nil {
+		return nil
+	}
+	return l.compat
 }
 
 // legacyReplayOf returns the replay semantics for loaded: nil unless its
@@ -149,6 +161,12 @@ type legacyCheckpoint[N comparable, W any] struct {
 // point therefore leaves either the legacy snapshot with its whole WAL, which
 // the next open migrates again, or the new snapshot, above whose redo position
 // no legacy frame lies.
+//
+// A store written before rmp #3138 (legacy.compat non-nil) is then marked
+// current: the WAL control file is rewritten at [wal.ControlVersion] once the
+// checkpoint has folded the legacy history under the current-format snapshot.
+// A crash before that rewrite leaves a current manifest beside a version-1
+// control file, which the next recovery completes ([finishFormatMigration]).
 func migrateLegacyStore[N comparable, W any](fsys recoveryFS, dir string, legacy *legacyReplay, clean bool, c legacyCheckpoint[N, W]) error {
 	if legacy == nil || !clean {
 		return nil
@@ -164,10 +182,49 @@ func migrateLegacyStore[N comparable, W any](fsys recoveryFS, dir string, legacy
 	if err != nil {
 		return fmt.Errorf("recovery: legacy migration: open WAL: %w", err)
 	}
-	if err := errors.Join(checkpointLegacy(dir, w, c), w.Close()); err != nil {
+	err = checkpointLegacy(dir, w, c)
+	if err == nil && legacy.compat != nil {
+		crashpoint.Breakpoint("recovery.prea-migration.reclaimed-pre-control-v2")
+		if err = w.MarkFormatCurrent(); err != nil {
+			err = fmt.Errorf("WAL control file version: %w", err)
+		}
+	}
+	if err := errors.Join(err, w.Close()); err != nil {
 		return fmt.Errorf("recovery: legacy migration: %w", err)
 	}
 	metrics.IncCounter("store.recovery.legacyMigration.checkpointed", 1)
+	if legacy.compat != nil {
+		metrics.IncCounter("store.recovery.preAMigration.migrated", 1)
+	}
+	return nil
+}
+
+// finishFormatMigration completes the migration of a store written before rmp
+// #3138 that died after publishing its current-format snapshot and before
+// rewriting the WAL control file: it reclaims the WAL segments below the
+// snapshot's redo position and rewrites the control file at
+// [wal.ControlVersion]. need is [needsFormatFinish]'s verdict; it does nothing
+// when need is false or the recovery was not clean (an unclean store opens
+// read-only and accepts no write the rewrite would have to precede).
+func finishFormatMigration(fsys recoveryFS, dir string, need, clean bool) error {
+	if !need || !clean {
+		return nil
+	}
+	if _, ok := fsys.(osBackend); !ok {
+		return ErrLegacyMigrationUnsupportedFS
+	}
+	w, err := wal.Open(filepath.Join(dir, "wal"))
+	if err != nil {
+		return fmt.Errorf("recovery: finish edge-property format migration: open WAL: %w", err)
+	}
+	_, rerr := w.ReclaimSegments()
+	if rerr == nil {
+		rerr = w.MarkFormatCurrent()
+	}
+	if err := errors.Join(rerr, w.Close()); err != nil {
+		return fmt.Errorf("recovery: finish edge-property format migration: %w", err)
+	}
+	metrics.IncCounter("store.recovery.preAMigration.finished", 1)
 	return nil
 }
 

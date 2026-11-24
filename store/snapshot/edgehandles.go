@@ -807,16 +807,26 @@ func feedEdgeHandleRecords(records []EdgeHandleRecord, sink snaprestore.EdgeHand
 			return err
 		}
 	}
+	return flushEdgeHandleSink(sink)
+}
+
+// flushEdgeHandleSink applies what sink still buffers after the last record:
+// the property sets of the last source run (rmp #3137).
+func flushEdgeHandleSink(sink snaprestore.EdgeHandleSink) error {
+	if err := sink.Flush(); err != nil {
+		return fmt.Errorf("snapshot.ApplyEdgeHandlesToGraph: %w", err)
+	}
 	return nil
 }
 
 // feedEdgeHandleRow hands one decoded record to sink, the graph-side applier
 // shared by [ApplyEdgeHandlesToGraph] and the streamed restore
 // ([restoreEdgeHandles]). The applier restores the record's labels and
-// properties as ONE write through lpg's bulk per-handle restore, which builds
-// the instance's property bag once with no MVCC pre-image copy where one
-// SetEdgePropertyByHandleID per property copied the whole bag on every
-// property after the first (rmp #3135), then seeds the handle high-water mark.
+// properties through lpg's per-source slot restore, which replaces the cells
+// of the relationship's own adjacency slot in one entry rebuild with no MVCC
+// pre-image copy, where one SetEdgePropertyByHandleID per property would copy
+// the whole block on every property (rmp #3135, #3137), then seeds the handle
+// high-water mark.
 func feedEdgeHandleRow(row *edgeHandleRow, sink snaprestore.EdgeHandleSink) error {
 	if err := sink.EdgeHandle(graph.NodeID(row.src), graph.NodeID(row.dst), row.handle, row.labels, row.props); err != nil {
 		return fmt.Errorf("snapshot.ApplyEdgeHandlesToGraph: %w", err)

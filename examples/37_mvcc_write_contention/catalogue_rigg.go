@@ -580,8 +580,10 @@ func ri06ParallelLPG(w *world) *isolationtest.Spec {
 	e1 := lpgEdge{name: "e1", src: "a", dst: "b", id: 1}
 	e2 := lpgEdge{name: "e2", src: "a", dst: "b", id: 2}
 	return &isolationtest.Spec{
-		Name:  "ri06-parallel-edges-disjoint-lpg",
-		Doc:   ri06ParallelDoc + "\nThrough the lpg API: SetEdgePropertyByHandle on each instance." + riDoc,
+		Name: "ri06-parallel-edges-disjoint-lpg",
+		Doc: ri06ParallelDoc + "\nThrough the lpg API: SetEdgePropertyByHandle on each instance. The properties live in\n" +
+			"the source node's adjacency entry, so the write claims node a, exactly as Cypher's\n" +
+			"SET does: the second writer is refused at the statement in every order (rmp #3137)." + riDoc,
 		Setup: steps(w.lpgGraphFixture(h, []string{"a", "b"}, e1, e2)),
 		Sessions: twoLPGTx(a, b, steps(a.setEdgePropByHandle("s1w", e1, h, "w", 1)),
 			steps(b.setEdgePropByHandle("s2w", e2, h, "w", 2))),

@@ -35,14 +35,16 @@ func TestRestoreEdgeProperties_Routes(t *testing.T) {
 	want := errors.New("refused")
 	var gotSrc graph.NodeID
 	var gotLen int
-	fn := func(g any, src graph.NodeID, props []EdgeProperty[int]) error {
-		gotSrc, gotLen = src, len(props)
+	var gotTarget SlotTarget
+	fn := func(g any, src graph.NodeID, props []EdgeProperty[int], target SlotTarget) error {
+		gotSrc, gotLen, gotTarget = src, len(props), target
 		return want
 	}
 	withRegistration(t, fn, func() {
-		err := RestoreEdgeProperties[int](struct{}{}, 7, []EdgeProperty[int]{{Value: 1}, {Value: 2}})
-		if !errors.Is(err, want) || gotSrc != 7 || gotLen != 2 {
-			t.Fatalf("err=%v src=%d len=%d", err, gotSrc, gotLen)
+		target := SlotTarget{HandlelessOnly: true, MintedAbove: 9}
+		err := RestoreEdgeProperties[int](struct{}{}, 7, []EdgeProperty[int]{{Value: 1}, {Value: 2}}, target)
+		if !errors.Is(err, want) || gotSrc != 7 || gotLen != 2 || gotTarget != target {
+			t.Fatalf("err=%v src=%d len=%d target=%+v", err, gotSrc, gotLen, gotTarget)
 		}
 	})
 }
@@ -51,11 +53,11 @@ func TestRestoreEdgeProperties_Routes(t *testing.T) {
 // registration, a registration for another value type, and a second Register.
 func TestRestoreEdgeProperties_ProgrammingErrorsPanic(t *testing.T) {
 	withRegistration(t, nil, func() {
-		mustPanic(t, "unregistered", func() { _ = RestoreEdgeProperties[int](nil, 0, nil) })
+		mustPanic(t, "unregistered", func() { _ = RestoreEdgeProperties[int](nil, 0, nil, SlotTarget{}) })
 	})
-	fn := func(any, graph.NodeID, []EdgeProperty[string]) error { return nil }
+	fn := func(any, graph.NodeID, []EdgeProperty[string], SlotTarget) error { return nil }
 	withRegistration(t, fn, func() {
-		mustPanic(t, "value type mismatch", func() { _ = RestoreEdgeProperties[int](nil, 0, nil) })
+		mustPanic(t, "value type mismatch", func() { _ = RestoreEdgeProperties[int](nil, 0, nil, SlotTarget{}) })
 		mustPanic(t, "second Register", func() { Register(fn) })
 	})
 }

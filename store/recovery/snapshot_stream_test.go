@@ -84,8 +84,12 @@ func TestRecovery_StreamedRestore_RoundTrip(t *testing.T) {
 		t.Fatalf("Open: %v", err)
 	}
 	g := res.Graph
-	if res.SnapshotProperties != 128 {
-		t.Errorf("SnapshotProperties = %d, want 128 (64 node + 64 per-pair edge records)", res.SnapshotProperties)
+	// 64 node records and no edge record: both slots of every pair carry a
+	// stable handle, and since manifest version 6 (rmp #3138) a handled slot's
+	// properties are stored once, in its edgehandles.bin record, so
+	// properties.bin carries no per-pair edge record for them.
+	if res.SnapshotProperties != 64 {
+		t.Errorf("SnapshotProperties = %d, want 64 (64 node records, no per-pair edge record)", res.SnapshotProperties)
 	}
 	if v, ok := g.GetNodeProperty("n07", "name"); !ok {
 		t.Error("n07.name missing")

@@ -177,7 +177,11 @@ func TestEmptyRegistry_OutputIsUnchanged(t *testing.T) {
 		}
 		for i := 0; i < 300; i++ {
 			s, d := fmt.Sprintf("n%d", i%500), fmt.Sprintf("n%d", (i*7+1)%500)
-			if err := g.AddEdge(s, d, 1); err != nil {
+			// Handle-less slots (handle 0, the no-handle sentinel): since
+			// manifest version 6 (rmp #3138) properties.bin carries edge
+			// records for such slots only, so they keep the edge cases below
+			// writing edge records.
+			if err := g.AdjList().AddEdgeH(s, d, 1, 0); err != nil {
 				t.Fatalf("AddEdge: %v", err)
 			}
 			if edgeAttrs {

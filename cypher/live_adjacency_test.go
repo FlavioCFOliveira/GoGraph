@@ -529,7 +529,7 @@ func TestLiveTopo_EveryAdjacencyWriteIsJournaled(t *testing.T) {
 				t.Fatal(err)
 			}
 		},
-		"RemoveEdgeInstanceByHandle": func(m exec.GraphMutator) { m.RemoveEdgeInstanceByHandle("a", "b", 1) },
+		"RemoveEdgeInstanceByHandle": func(m exec.GraphMutator) { _ = m.RemoveEdgeInstanceByHandle("a", "b", 1) },
 		"RemoveAllEdgesFrom":         func(m exec.GraphMutator) { m.RemoveAllEdgesFrom("a") },
 	}
 	if len(calls) != len(liveJournaledMethods) {

@@ -75,7 +75,7 @@ func mirrorLegacyEdgeOp[N comparable, W any](g *lpg.Graph[N, W], kind txn.OpKind
 			_, err := g.RemoveEdgeByHandle(dst, src, h)
 			return err == nil
 		}
-		return g.RemoveEdgeInstanceByHandle(dst, src, h) == nil
+		return replayRemoveEdgeInstanceByHandle(g, dst, src, h) == nil
 	}
 	return true
 }
@@ -124,13 +124,17 @@ func legacyBodyHandle(rest []byte) (uint64, bool) {
 }
 
 // legacySide is what one direction of a pair holds: its arcs by handle, the
-// relationship type in each arc's label column, the pair's overflow types and
-// properties, and each arc's handle-keyed types and properties.
+// relationship type in each arc's label column, the pair's overflow types, and
+// each arc's handle-keyed types and properties.
+//
+// An arc's properties are the cells of its adjacency slot, the one home of a
+// relationship's properties since rmp #3137: what the legacy engine kept as the
+// pair's properties and as the arc's by-handle bag reach the same cells when
+// the store is replayed, so they are read, compared and folded per arc.
 type legacySide[W any] struct {
 	arcs        map[uint64]W // weight by handle
 	slotType    map[uint64]string
 	overflow    []string
-	props       map[string]lpg.PropertyValue
 	handleTypes map[uint64][]string
 	handleProps map[uint64]map[string]lpg.PropertyValue
 }
@@ -163,7 +167,6 @@ func readLegacySide[N comparable, W any](g *lpg.Graph[N, W], src, dst graph.Node
 		}
 	})
 	g.ForEachPairOverflowRelTypeByID(src, dst, func(name string) { s.overflow = append(s.overflow, name) })
-	s.props = g.EdgePropertiesByID(src, dst)
 	for h := range s.arcs {
 		if t := g.EdgeLabelsByHandleID(src, dst, h); len(t) > 0 {
 			s.handleTypes[h] = t
@@ -181,7 +184,11 @@ func foldLegacyStore[N comparable, W any](g *lpg.Graph[N, W], legacy *legacyRepl
 	if legacy == nil || !legacy.undirected {
 		return nil
 	}
-	return foldLegacyUndirected(g)
+	var pairProps map[[2]graph.NodeID]map[string]lpg.PropertyValue
+	if c := legacy.compatState(); c != nil {
+		pairProps = c.pairProps
+	}
+	return foldLegacyUndirected(g, pairProps)
 }
 
 // legacyPair is one unordered pair of a two-sided legacy image, lo < hi.
@@ -197,8 +204,15 @@ type legacyPair struct{ lo, hi graph.NodeID }
 // direction and is left as it is.
 //
 // It refuses, before changing g, with an error wrapping
-// [ErrLegacyMirrorConflict] when the two directions disagree.
-func foldLegacyUndirected[N comparable, W any](g *lpg.Graph[N, W]) error {
+// [ErrLegacyMirrorConflict] when the two directions disagree: in a relationship
+// type, in a property of one relationship's cells, or, when pairProps is
+// non-nil, in a property of the old build's per-pair store, which pairProps
+// shadows by directed pair (rmp #3138). That store is gone from the replayed
+// graph, whose cells hold what the old build's Cypher read, but the old build
+// refused a store whose two directions disagreed there, and so does this one:
+// folding such a store would keep one of two values its writer held for the
+// same edge, chosen by an artefact of how it was stored.
+func foldLegacyUndirected[N comparable, W any](g *lpg.Graph[N, W], pairProps map[[2]graph.NodeID]map[string]lpg.PropertyValue) error {
 	m := g.AdjList().Mapper()
 	pairs := map[legacyPair]struct{}{}
 	m.Walk(func(id graph.NodeID, _ N) bool {
@@ -222,6 +236,9 @@ func foldLegacyUndirected[N comparable, W any](g *lpg.Graph[N, W]) error {
 	for _, p := range order {
 		pl := plan{pair: p, fwd: readLegacySide(g, p.lo, p.hi), rev: readLegacySide(g, p.hi, p.lo)}
 		conflicts = append(conflicts, legacyConflicts(p, &pl.fwd, &pl.rev)...)
+		for _, k := range conflictingKeys(pairProps[[2]graph.NodeID{p.lo, p.hi}], pairProps[[2]graph.NodeID{p.hi, p.lo}]) {
+			conflicts = append(conflicts, fmt.Sprintf("(%d)-(%d) property %q", p.lo, p.hi, k))
+		}
 		plans = append(plans, pl)
 	}
 	if len(conflicts) > 0 {
@@ -247,9 +264,6 @@ func foldLegacyUndirected[N comparable, W any](g *lpg.Graph[N, W]) error {
 func legacyConflicts[W any](p legacyPair, fwd, rev *legacySide[W]) []string {
 	var out []string
 	name := func(what string) string { return fmt.Sprintf("(%d)-(%d) %s", p.lo, p.hi, what) }
-	for _, k := range conflictingKeys(fwd.props, rev.props) {
-		out = append(out, name(fmt.Sprintf("property %q", k)))
-	}
 	if len(fwd.overflow) > 0 && len(rev.overflow) > 0 && !sameTypeSet(fwd.overflow, rev.overflow) {
 		out = append(out, name("relationship types"))
 	}
@@ -263,7 +277,7 @@ func legacyConflicts[W any](p legacyPair, fwd, rev *legacySide[W]) []string {
 			out = append(out, name(fmt.Sprintf("relationship %d type", h)))
 		}
 		for _, k := range conflictingKeys(fwd.handleProps[h], rev.handleProps[h]) {
-			out = append(out, name(fmt.Sprintf("relationship %d property %q", h, k)))
+			out = append(out, name(fmt.Sprintf("property %q", k)))
 		}
 	}
 	return out
@@ -351,13 +365,6 @@ func foldLegacyPair[N comparable, W any](g *lpg.Graph[N, W], p legacyPair, lo, h
 	}
 	if reoriented > 0 {
 		metrics.IncCounter("store.recovery.legacyUndirected.reoriented", reoriented)
-	}
-	for k, v := range rev.props {
-		if _, ok := fwd.props[k]; !ok {
-			if err := g.SetEdgeProperty(lo, hi, k, v); err != nil {
-				return err
-			}
-		}
 	}
 	if len(fwd.overflow) == 0 {
 		for _, t := range rev.overflow {

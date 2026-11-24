@@ -105,10 +105,11 @@ func restoreFrom(t *testing.T, ls *LoadedSnapshot) (*lpg.Graph[string, float64],
 	if err := ApplyLabelsToGraph(g, ls.Labels); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := snaprestore.RestoreProperties(g, ls); err != nil {
+	if _, err := snaprestore.RestoreProperties(g, ls, snaprestore.PropertyRestoreOptions{HandlelessEdges: ls.Manifest.Version >= ManifestVersionSlotProps, MintedAbove: maxCSRHandle(&ls.CSR)}); err != nil {
 		return g, err
 	}
-	return g, snaprestore.RestoreEdgeHandles(g, ls)
+	_, err := snaprestore.RestoreEdgeHandles(g, ls, snaprestore.EdgeHandleRestoreOptions{})
+	return g, err
 }
 
 // serialised returns the labels, properties and edge-handle components g

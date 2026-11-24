@@ -803,7 +803,7 @@ func (op *Merge) resolveActionValue(a *mergeAction, evals map[string]ValueEvalFn
 // instance ent names — a relationship bound by a clause preceding the MERGE
 // (rmp #2511). ent.relHandle is the row's own stable handle, so the write pins
 // the bound parallel instance rather than the pair's first edge; 0 means the
-// storage carries no stable handle and only the per-pair bag exists.
+// storage carries no stable handle and only the per-pair store exists.
 //
 // A label-set action cannot occur on a relationship (sema rejects `SET r:Foo`),
 // so it is a defensive no-op. Value resolution reuses [Merge.resolveActionValue]

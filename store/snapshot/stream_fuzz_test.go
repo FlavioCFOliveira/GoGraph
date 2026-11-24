@@ -51,10 +51,11 @@ func restoreIntoFresh(tb testing.TB, ls *LoadedSnapshot) error {
 	if err := ApplyLabelsToGraph(g, ls.Labels); err != nil {
 		tb.Fatal(err)
 	}
-	if _, err := snaprestore.RestoreProperties(g, ls); err != nil {
+	if _, err := snaprestore.RestoreProperties(g, ls, snaprestore.PropertyRestoreOptions{HandlelessEdges: ls.Manifest.Version >= ManifestVersionSlotProps, MintedAbove: maxCSRHandle(&ls.CSR)}); err != nil {
 		return err
 	}
-	return snaprestore.RestoreEdgeHandles(g, ls)
+	_, err := snaprestore.RestoreEdgeHandles(g, ls, snaprestore.EdgeHandleRestoreOptions{})
+	return err
 }
 
 // FuzzRestoreStreamed feeds arbitrary bytes, as properties.bin or as
@@ -141,8 +142,8 @@ func TestRestoreStreamed_DecodeErrorBehindValidChecksum(t *testing.T) {
 
 // firstRecordIndexOffset returns the offset of the first record's table index
 // in a valid component: the key index of the first node record of
-// properties.bin, or the first label index of the first record of
-// edgehandles.bin (which must carry a label).
+// properties.bin, or the first label index — else the first property key index
+// — of the first record of edgehandles.bin.
 func firstRecordIndexOffset(t *testing.T, file string, data []byte) int {
 	t.Helper()
 	skipTable := func(off int) int {
@@ -161,10 +162,17 @@ func firstRecordIndexOffset(t *testing.T, file string, data []byte) int {
 	off = skipTable(off) // key table
 	off += 8             // record count
 	off += 8 + 8 + 8     // src, dst, handle
-	if leUint32(data[off:]) == 0 {
-		t.Fatal("fixture's first edge-handle record carries no label")
+	if leUint32(data[off:]) != 0 {
+		return off + 4 // label count
 	}
-	return off + 4 // label count
+	// A record without a label: since rmp #3137 a relationship's properties are
+	// its slot's cells, so a Go-API relationship written per pair has a record
+	// of properties only. Its first property's key index is the table index.
+	off += 4 // label count (0)
+	if leUint32(data[off:]) == 0 {
+		t.Fatal("fixture's first edge-handle record carries neither a label nor a property")
+	}
+	return off + 4 // property count
 }
 
 func leUint32(b []byte) uint32 {

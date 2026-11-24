@@ -52,7 +52,7 @@ func TestFoldLegacyUndirected_UnpairedArcIsKept(t *testing.T) {
 	addArc(t, g, "b", "a", 4, 1)
 	addArc(t, g, "b", "a", 9, 2)
 	mustDo(t, g.SetEdgePropertyByHandle("b", "a", 2, "k", lpg.Int64Value(7)))
-	mustDo(t, foldLegacyUndirected(g))
+	mustDo(t, foldLegacyUndirected(g, nil))
 	hs := g.AppendEdgeHandles("a", "b", nil)
 	slices.Sort(hs)
 	if !slices.Equal(hs, []uint64{1, 2}) || len(g.AppendEdgeHandles("b", "a", nil)) != 0 || g.AdjList().Size() != 2 {
@@ -86,8 +86,11 @@ func TestFoldLegacyUndirected_MergesTheReverseDirection(t *testing.T) {
 	mustDo(t, g.SetEdgeLabel("b", "a", "T"))
 	mustDo(t, g.SetEdgeLabelByHandle("b", "a", 1, "H"))
 	mustDo(t, g.SetEdgePropertyByHandle("b", "a", 1, "z", lpg.Int64Value(3)))
-	mustDo(t, foldLegacyUndirected(g))
-	want := map[string]lpg.PropertyValue{"x": lpg.Int64Value(1), "y": lpg.Int64Value(2)}
+	mustDo(t, foldLegacyUndirected(g, nil))
+	// Since rmp #3137 the pair property a -> b x=1 and b -> a y=2 and the handle
+	// property z=3 are all cells of relationship 1's slot in their direction, so
+	// the folded relationship carries the three.
+	want := map[string]lpg.PropertyValue{"x": lpg.Int64Value(1), "y": lpg.Int64Value(2), "z": lpg.Int64Value(3)}
 	if got := g.EdgeProperties("a", "b"); !reflect.DeepEqual(got, want) {
 		t.Errorf("a -> b properties = %v, want %v", got, want)
 	}
@@ -115,7 +118,7 @@ func TestFoldLegacyUndirected_RefusesBeforeChanging(t *testing.T) {
 	addArc(t, g, "b", "a", 0, 1)
 	mustDo(t, g.SetEdgePropertyByHandle("a", "b", 1, "w", lpg.StringValue("x")))
 	mustDo(t, g.SetEdgePropertyByHandle("b", "a", 1, "w", lpg.StringValue("y")))
-	if err := foldLegacyUndirected(g); !errors.Is(err, ErrLegacyMirrorConflict) {
+	if err := foldLegacyUndirected(g, nil); !errors.Is(err, ErrLegacyMirrorConflict) {
 		t.Fatalf("err = %v, want ErrLegacyMirrorConflict", err)
 	}
 	if g.AdjList().Size() != 2 || !g.HasEdgeHandle("b", "a", 1) {

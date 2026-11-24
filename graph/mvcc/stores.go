@@ -36,6 +36,10 @@ const (
 	StoreEdgeTypes       = "edge relationship types"
 	StoreEdgeTypesHandle = "edge relationship types by handle"
 	StoreEdgeTypesOrd    = "edge relationship types by ordinal"
+	// StoreEdgePropsHandle named the per-handle edge property bags. Since rmp
+	// #3137 a relationship's properties are the cells of its adjacency slot, so
+	// a conflict on them is reported in [StoreAdjacency] and no store reports
+	// this name; it is kept so its metric series and existing callers stay valid.
 	StoreEdgePropsHandle = "edge properties by handle"
 	StoreEdgePropsOrd    = "edge properties by ordinal"
 	// StoreNodeConstraint is the per-node constraint stamp (rmp #2353). It is the

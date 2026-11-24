@@ -1,7 +1,9 @@
 spec ri06-parallel-edges-disjoint-lpg: 2 sessions, 6 permutations
 # RI06, parallel edges. s1 SETs r.w on edge id 1, s2 on edge id 2; both run from a
 # to b. The catalogue expects no conflict: the two are different relationships.
-# Through the lpg API: SetEdgePropertyByHandle on each instance.
+# Through the lpg API: SetEdgePropertyByHandle on each instance. The properties live in
+# the source node's adjacency entry, so the write claims node a, exactly as Cypher's
+# SET does: the second writer is refused at the statement in every order (rmp #3137).
 # The final dangling probe must count 0 in every permutation: an edge to a dead node
 # is never committed (catalogue §9 point 3).
 
@@ -9,12 +11,14 @@ starting permutation: s1w s1c s2w s2c
 step s1w: lpg: SetEdgePropertyByHandle(a, b, <id 1>, w, 1)
 step s1c: lpg: Session.EndVersionedTx
 step s2w: lpg: SetEdgePropertyByHandle(a, b, <id 2>, w, 2)
+ERROR: serialization conflict
 step s2c: lpg: Session.EndVersionedTx
+ERROR: serialization conflict
 final weights: MATCH (:N {name:'a'})-[r]->(:N {name:'b'}) RETURN r.id AS id, r.w AS w ORDER BY id
-id|w
---+-
-1 |1
-2 |2
+id|w   
+--+----
+1 |1   
+2 |null
 (2 rows)
 final final: MATCH (n) RETURN n.name AS name ORDER BY name
 name
@@ -37,13 +41,15 @@ live_arcs|dangling
 starting permutation: s1w s2w s1c s2c
 step s1w: lpg: SetEdgePropertyByHandle(a, b, <id 1>, w, 1)
 step s2w: lpg: SetEdgePropertyByHandle(a, b, <id 2>, w, 2)
+ERROR: serialization conflict
 step s1c: lpg: Session.EndVersionedTx
 step s2c: lpg: Session.EndVersionedTx
+ERROR: serialization conflict
 final weights: MATCH (:N {name:'a'})-[r]->(:N {name:'b'}) RETURN r.id AS id, r.w AS w ORDER BY id
-id|w
---+-
-1 |1
-2 |2
+id|w   
+--+----
+1 |1   
+2 |null
 (2 rows)
 final final: MATCH (n) RETURN n.name AS name ORDER BY name
 name
@@ -66,13 +72,15 @@ live_arcs|dangling
 starting permutation: s1w s2w s2c s1c
 step s1w: lpg: SetEdgePropertyByHandle(a, b, <id 1>, w, 1)
 step s2w: lpg: SetEdgePropertyByHandle(a, b, <id 2>, w, 2)
+ERROR: serialization conflict
 step s2c: lpg: Session.EndVersionedTx
+ERROR: serialization conflict
 step s1c: lpg: Session.EndVersionedTx
 final weights: MATCH (:N {name:'a'})-[r]->(:N {name:'b'}) RETURN r.id AS id, r.w AS w ORDER BY id
-id|w
---+-
-1 |1
-2 |2
+id|w   
+--+----
+1 |1   
+2 |null
 (2 rows)
 final final: MATCH (n) RETURN n.name AS name ORDER BY name
 name
@@ -95,13 +103,15 @@ live_arcs|dangling
 starting permutation: s2w s1w s1c s2c
 step s2w: lpg: SetEdgePropertyByHandle(a, b, <id 2>, w, 2)
 step s1w: lpg: SetEdgePropertyByHandle(a, b, <id 1>, w, 1)
+ERROR: serialization conflict
 step s1c: lpg: Session.EndVersionedTx
+ERROR: serialization conflict
 step s2c: lpg: Session.EndVersionedTx
 final weights: MATCH (:N {name:'a'})-[r]->(:N {name:'b'}) RETURN r.id AS id, r.w AS w ORDER BY id
-id|w
---+-
-1 |1
-2 |2
+id|w   
+--+----
+1 |null
+2 |2   
 (2 rows)
 final final: MATCH (n) RETURN n.name AS name ORDER BY name
 name
@@ -124,13 +134,15 @@ live_arcs|dangling
 starting permutation: s2w s1w s2c s1c
 step s2w: lpg: SetEdgePropertyByHandle(a, b, <id 2>, w, 2)
 step s1w: lpg: SetEdgePropertyByHandle(a, b, <id 1>, w, 1)
+ERROR: serialization conflict
 step s2c: lpg: Session.EndVersionedTx
 step s1c: lpg: Session.EndVersionedTx
+ERROR: serialization conflict
 final weights: MATCH (:N {name:'a'})-[r]->(:N {name:'b'}) RETURN r.id AS id, r.w AS w ORDER BY id
-id|w
---+-
-1 |1
-2 |2
+id|w   
+--+----
+1 |null
+2 |2   
 (2 rows)
 final final: MATCH (n) RETURN n.name AS name ORDER BY name
 name
@@ -154,12 +166,14 @@ starting permutation: s2w s2c s1w s1c
 step s2w: lpg: SetEdgePropertyByHandle(a, b, <id 2>, w, 2)
 step s2c: lpg: Session.EndVersionedTx
 step s1w: lpg: SetEdgePropertyByHandle(a, b, <id 1>, w, 1)
+ERROR: serialization conflict
 step s1c: lpg: Session.EndVersionedTx
+ERROR: serialization conflict
 final weights: MATCH (:N {name:'a'})-[r]->(:N {name:'b'}) RETURN r.id AS id, r.w AS w ORDER BY id
-id|w
---+-
-1 |1
-2 |2
+id|w   
+--+----
+1 |null
+2 |2   
 (2 rows)
 final final: MATCH (n) RETURN n.name AS name ORDER BY name
 name

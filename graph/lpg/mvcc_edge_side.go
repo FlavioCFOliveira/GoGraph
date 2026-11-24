@@ -197,59 +197,6 @@ func (g *Graph[N, W]) handleLabelBagAsOf(sh *edgeHandleLabelShard, k edgeKey, ha
 	return sh.v.asOfSnap(edgeHandleKey{pair: k, handle: handle}, bag, had, s, s.startTS, s.txID)
 }
 
-// ── per-handle properties ────────────────────────────────────────────────────
-
-// pushHandlePropVersion records the property bag of one edge instance before a
-// change. The caller must hold the shard's lock.
-// It returns FALSE when tx may not displace the newest version; see
-// [Graph.pushOverflowVersion].
-func (g *Graph[N, W]) pushHandlePropVersion(sh *edgeHandlePropShard, k edgeKey, handle uint64, tx *writeCtx) bool {
-	if !g.mvccArmed {
-		return true
-	}
-	key := edgeHandleKey{pair: k, handle: handle}
-	if head := sh.v.headStamp(key); tx.conflicts(head) {
-		_ = tx.conflictErr(mvcc.StoreEdgePropsHandle, head)
-		return false
-	}
-	var pre propBag
-	had := false
-	if im, ok := sh.m[k]; ok {
-		var bag propBag
-		bag, had = im.get(handle)
-		if had {
-			pre = clonePropBag(bag)
-		}
-	}
-	info, ts := g.deltaStamp(tx.record())
-	sh.v.push(key, pre, had, info, ts, &g.edgeHandlePropVersionActive)
-	tx.noteSide(sideHandleProps, uint64(key.pair.src), uint64(key.pair.dst), key.handle)
-	return true
-}
-
-// checkHandlePropConflict runs the write-write conflict test of
-// [Graph.pushHandlePropVersion] for a property delete that finds no bag to
-// change, recording a conflict on tx, and pushes no version. The caller must
-// hold the shard's lock.
-//
-// A delete that finds the handle's bag absent is NOT a write nobody can collide
-// with (rmp #2943): the raw map already carries another in-flight transaction's
-// eager removal, and when that removal took the instance's last property the bag
-// entry is gone. Returning without the test let the delete commit as a no-op; the
-// peer's rollback then restored the value and the committed removal was lost. The
-// head is read from the version chain, which the peer's removal pushed to, so the
-// test answers correctly with no bag at all. An untouched chain yields zero and
-// never conflicts. This is the rule [Graph.removeNodeLabelInfo] applies to labels
-// (rmp #2354).
-func (g *Graph[N, W]) checkHandlePropConflict(sh *edgeHandlePropShard, k edgeKey, handle uint64, tx *writeCtx) {
-	if !g.mvccArmed {
-		return
-	}
-	if head := sh.v.headStamp(edgeHandleKey{pair: k, handle: handle}); tx.conflicts(head) {
-		_ = tx.conflictErr(mvcc.StoreEdgePropsHandle, head)
-	}
-}
-
 // ── per-instance relationship types and properties (keyed by ordinal) ────────
 
 // pushInstanceLabelVersion records the label bag of the (pair, ordinal)
@@ -349,29 +296,6 @@ func (g *Graph[N, W]) pushHandleLabelVersionsForPair(sh *edgeHandleLabelShard, k
 	return ok
 }
 
-func (g *Graph[N, W]) pushHandlePropVersionsForPair(sh *edgeHandlePropShard, k edgeKey, tx *writeCtx) bool {
-	if !g.mvccArmed {
-		return true
-	}
-	im := sh.m[k]
-	if !sh.v.empty() {
-		// See [Graph.pushHandleLabelVersionsForPair] (rmp #2947, audit F3).
-		if head := sh.v.conflictWhere(func(x edgeHandleKey) bool {
-			_, present := im.get(x.handle)
-			return x.pair == k && !present
-		}, tx); head != 0 {
-			_ = tx.conflictErr(mvcc.StoreEdgePropsHandle, head)
-			return false
-		}
-	}
-	ok := true
-	im.forEachKey(func(handle uint64) bool {
-		ok = g.pushHandlePropVersion(sh, k, handle, tx)
-		return ok
-	})
-	return ok
-}
-
 func (g *Graph[N, W]) pushInstanceLabelVersionsForPair(sh *edgeInstanceLabelShard, k edgeKey, tx *writeCtx) bool {
 	if !g.mvccArmed {
 		return true
@@ -451,9 +375,6 @@ func (g *Graph[N, W]) reclaimEdgeSideVersions(watermark uint64) int {
 	if n := g.reclaimHandleLabelVersions(watermark, hist); n > 0 {
 		freed += n
 	}
-	if n := g.reclaimHandlePropVersions(watermark, hist); n > 0 {
-		freed += n
-	}
 	if n := g.reclaimInstanceLabelVersions(watermark, hist); n > 0 {
 		freed += n
 	}
@@ -514,23 +435,6 @@ func (g *Graph[N, W]) reclaimHandleLabelVersions(watermark uint64, hist *mvcc.De
 	return freed
 }
 
-func (g *Graph[N, W]) reclaimHandlePropVersions(watermark uint64, hist *mvcc.DepthHist) int {
-	if g.edgeHandlePropVersionActive.Load() == 0 {
-		return 0
-	}
-	freed := 0
-	for i := range g.edgeHandlePropShards {
-		sh := &g.edgeHandlePropShards[i]
-		sh.mu.Lock()
-		// ABORTED heads first; see rmp #2318 and mvcc_abort_sides.go.
-		freed += g.withdrawAbortedHandlePropsLocked(sh)
-		freed += sh.v.reclaim(watermark, hist)
-		sh.mu.Unlock()
-	}
-	g.edgeHandlePropVersionActive.Add(-int64(freed))
-	return freed
-}
-
 // EdgeSideVersionCount returns the number of live per-edge side-store version
 // records: overflow relationship types plus per-handle types and properties.
 //
@@ -538,7 +442,6 @@ func (g *Graph[N, W]) reclaimHandlePropVersions(watermark uint64, hist *mvcc.Dep
 func (g *Graph[N, W]) EdgeSideVersionCount() int64 {
 	return g.edgeLabelVersionActive.Load() +
 		g.edgeHandleLabelVersionActive.Load() +
-		g.edgeHandlePropVersionActive.Load() +
 		g.edgeInstanceLabelVersionActive.Load() +
 		g.edgeInstancePropVersionActive.Load()
 }

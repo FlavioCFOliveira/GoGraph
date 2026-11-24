@@ -8,6 +8,7 @@ package sim
 import (
 	"errors"
 	"os"
+	"slices"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
@@ -80,14 +81,18 @@ func TestDiskFS_RecoveryLoadsSnapshotStreamed(t *testing.T) {
 	if err := snapshot.ApplyCSRToGraph(g, &ls.CSR); err != nil {
 		t.Fatal(err)
 	}
-	n, err := snaprestore.RestoreProperties(g, &ls)
+	n, err := snaprestore.RestoreProperties(g, &ls, snaprestore.PropertyRestoreOptions{HandlelessEdges: ls.Manifest.Version >= snapshot.ManifestVersionSlotProps, MintedAbove: slices.Max(append([]uint64{0}, ls.CSR.Handles...))})
 	if err != nil {
 		t.Fatalf("RestoreProperties: %v", err)
 	}
-	if n != 16 {
-		t.Errorf("streamed %d property records, want 16 (8 node + 8 per-pair edge)", n)
+	// 8 node records and no edge record: both slots of every pair carry a
+	// stable handle, and since manifest version 6 (rmp #3138) a handled slot's
+	// properties (w on the first slot, k on the second) are stored once, in its
+	// edgehandles.bin record, which the restore below streams.
+	if n != 8 {
+		t.Errorf("streamed %d property records, want 8 (8 node records, no per-pair edge record)", n)
 	}
-	if err := snaprestore.RestoreEdgeHandles(g, &ls); err != nil {
+	if _, err := snaprestore.RestoreEdgeHandles(g, &ls, snaprestore.EdgeHandleRestoreOptions{}); err != nil {
 		t.Fatalf("RestoreEdgeHandles: %v", err)
 	}
 	if v, ok := g.GetNodeProperty(nodeKey(3), "name"); !ok {

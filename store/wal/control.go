@@ -104,11 +104,29 @@ const (
 	ControlLegacyV1Pending uint32 = 1 << 1
 )
 
+// Control file versions (docs/design-edge-property-dedup-2026-11.md, storage
+// section 2). The version says which edge-property semantics the history the
+// control file governs was written under; the layout of the file is the same in
+// both.
 const (
-	controlSize    = 64
-	controlVersion = 1
-	segHeaderSize  = 32
-	segVersion     = 2
+	// ControlVersionLegacy is the control version of a store whose history was
+	// written before rmp #3138: a Cypher relationship write logged a per-pair
+	// frame and a by-handle frame, and edge properties lived in two stores.
+	// Recovery replays such a history with its compatibility rule and migrates
+	// the store before it admits a write.
+	ControlVersionLegacy uint16 = 1
+	// ControlVersion is the control version this build writes for a store whose
+	// history is in the current format: a relationship's properties are the
+	// cells of its adjacency slot (rmp #3137). A build that predates it refuses
+	// the file with [ErrControlCorrupt], which is what keeps such a build away
+	// from a migrated store.
+	ControlVersion uint16 = 2
+)
+
+const (
+	controlSize   = 64
+	segHeaderSize = 32
+	segVersion    = 2
 )
 
 var (
@@ -135,12 +153,19 @@ type Control struct {
 	CreatedUnixNano uint64
 	// Flags holds [ControlPrefixTruncated] and [ControlLegacyV1Pending].
 	Flags uint32
+	// Version is the control version: [ControlVersionLegacy] or
+	// [ControlVersion]. Zero is encoded as [ControlVersion].
+	Version uint16
 }
 
 func encodeControl(c Control) [controlSize]byte {
 	var b [controlSize]byte
 	copy(b[0:4], controlMagic[:])
-	binary.LittleEndian.PutUint16(b[4:6], controlVersion)
+	v := c.Version
+	if v == 0 {
+		v = ControlVersion
+	}
+	binary.LittleEndian.PutUint16(b[4:6], v)
 	binary.LittleEndian.PutUint16(b[6:8], controlSize)
 	binary.LittleEndian.PutUint64(b[8:16], c.StoreID)
 	binary.LittleEndian.PutUint32(b[16:20], c.Flags)
@@ -154,12 +179,13 @@ func encodeControl(c Control) [controlSize]byte {
 
 func decodeControl(b []byte) (Control, error) {
 	if len(b) != controlSize || [4]byte(b[0:4]) != controlMagic ||
-		binary.LittleEndian.Uint16(b[4:6]) != controlVersion ||
+		!knownControlVersion(binary.LittleEndian.Uint16(b[4:6])) ||
 		binary.LittleEndian.Uint16(b[6:8]) != controlSize ||
 		binary.LittleEndian.Uint32(b[56:60]) != crc32.Checksum(b[0:56], castagnoli) {
 		return Control{}, ErrControlCorrupt
 	}
 	c := Control{
+		Version:           binary.LittleEndian.Uint16(b[4:6]),
 		StoreID:           binary.LittleEndian.Uint64(b[8:16]),
 		Flags:             binary.LittleEndian.Uint32(b[16:20]),
 		OldestRetainedPos: binary.LittleEndian.Uint64(b[24:32]),
@@ -171,6 +197,11 @@ func decodeControl(b []byte) (Control, error) {
 		return Control{}, ErrControlCorrupt
 	}
 	return c, nil
+}
+
+// knownControlVersion reports whether v is a control version this build reads.
+func knownControlVersion(v uint16) bool {
+	return v == ControlVersionLegacy || v == ControlVersion
 }
 
 // newStoreID draws a non-zero random 64-bit store id.

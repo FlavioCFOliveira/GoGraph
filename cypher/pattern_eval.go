@@ -42,6 +42,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	lpg "github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/edgepropseam"
 )
 
 // patternEvaluator implements [expr.PatternEvaluator] using the live LPG
@@ -836,8 +837,9 @@ func nodeValueForID(g *lpg.ReadView[string, float64], id graph.NodeID) expr.Node
 //     startNode(r)=c / endNode(r)=x — the exact inverse of the orientation
 //     rmp #2504 pinned and cypher/tck/features/clauses/merge/Merge5.feature
 //     asserts.
-//   - Properties come from the bound instance's by-handle bag when the pair has
-//     one, falling back to the per-pair coalesced union otherwise. Reading them
+//   - Properties come from the cells of the bound instance's own slot when a
+//     slot of the pair carries its handle (rmp #3137), falling back to the
+//     per-pair coalesced union otherwise. Reading them
 //     under the transposed keys returned nothing at all, so every reverse hop
 //     reported null properties.
 func relValueFromHop(g *lpg.ReadView[string, float64], hop candidateHop, rel *ast.RelationshipPattern) expr.RelationshipValue {
@@ -883,26 +885,15 @@ func relValueFromHop(g *lpg.ReadView[string, float64], hop candidateHop, rel *as
 // hop bound, mirroring the routing ladder [buildEdgeProps] applies on the
 // primary Expand path so both routes report the same map for the same edge.
 //
-// hasByHandleLabel is the membership signal, carried in from the type
-// resolution the caller has already done: Cypher CREATE/MERGE always records
-// the mandatory relationship TYPE by handle, so a by-handle label entry marks a
-// per-instance edge even when it holds no properties at all — which is what
-// keeps a zero-property parallel edge from leaking a propertied sibling's keys.
-// A non-zero handle alone is NOT sufficient, because the public Go API stamps a
-// handle on the slot while writing only the per-pair store (rmp #1684).
-//
-// The by-handle property probe is skipped when the graph has never recorded one
-// (rmp #2387): the latch being false proves the store is empty, so the probe
-// could only return nil and the decision reduces to hasByHandleLabel.
+// A relationship whose handle a slot carries reads that slot's cells, an empty
+// set included, which keeps a zero-property parallel edge from leaking a
+// propertied sibling's keys (rmp #3137). hasByHandleLabel, the by-handle type
+// record the caller already resolved, keeps that rule for a recorded instance
+// whose slot this read cannot find. Only a slot without a handle reads the
+// per-pair store.
 func relPropsFromHop(g *lpg.ReadView[string, float64], hop candidateHop, hasByHandleLabel bool) expr.MapValue {
-	if hop.handle != 0 {
-		var byHandle expr.MapValue
-		if hasByHandleLabel || g.AnyEdgeHandlePropertyEverWritten() {
-			byHandle = edgePropsByHandleToExprMap(g, hop.srcKey, hop.dstKey, hop.handle)
-		}
-		if hasByHandleLabel || len(byHandle) > 0 {
-			return byHandle
-		}
+	if byHandle, found := edgePropsByHandleToExprMap(g, hop.srcKey, hop.dstKey, hop.handle); found || hasByHandleLabel {
+		return byHandle
 	}
 	// Per-pair fallback: stream the coalesced properties straight into the expr
 	// map (M2 / #1662), dropping the transient lpg map the prior two-step build
@@ -1467,7 +1458,7 @@ func (pe *patternEvaluator) slotQualifies(srcID, dstID graph.NodeID, srcKey, dst
 // pair may carry different properties, and only the one the slot holds counts.
 //
 // The store it reads is the one [relPropsFromHop] reads for the same slot — the
-// by-handle bag when the instance has one, the per-pair store otherwise — so a
+// slot's own cells when a slot carries the handle, the per-pair store otherwise — so a
 // hop's property map filters exactly the properties `r.k` reports for the
 // relationship the hop binds. Values are compared with openCypher equality, so
 // a missing property or a NULL wanted value never matches.
@@ -1475,11 +1466,9 @@ func (pe *patternEvaluator) slotPropsMatch(srcID, dstID graph.NodeID, srcKey, ds
 	if len(props) == 0 {
 		return true
 	}
-	byHandle := false
-	if handle != 0 {
-		byHandle = len(pe.g.EdgeLabelsByHandleID(srcID, dstID, handle)) > 0 ||
-			(pe.g.AnyEdgeHandlePropertyEverWritten() && len(pe.g.EdgePropertiesByHandle(srcKey, dstKey, handle)) > 0)
-	}
+	// The relationship owns its slot's cells when a slot carries its handle
+	// (rmp #3137); only a slot without a handle reads the per-pair store.
+	byHandle := handle != 0 && edgepropseam.ForEachEdgePropertyByHandle[lpg.PropertyValue](pe.g, srcID, dstID, handle, nil)
 	for k, want := range props {
 		var (
 			pv    lpg.PropertyValue

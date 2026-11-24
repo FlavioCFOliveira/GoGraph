@@ -69,19 +69,18 @@ func relRows(t *testing.T, eng *Engine) []string {
 func TestEdgeHandleInstance_GoAPIEdgeNotTypedAsCypherSibling(t *testing.T) {
 	g, eng := mixedPairFixture(t)
 
-	// The Go-API edge's w is the pair's coalesced per-pair value: every Cypher
-	// CREATE on (a, b) fans its SetEdgeProperty out to every a->b slot, so the
-	// latest one (U's w: 3) is what the Go-API slot carries.
-	want := []string{`"G"|3`, `"T"|2`, `"U"|3`, `"X"|1`, `"Y"|4`, `"Z"|5`}
+	// The Go-API edge was given no property, and a Cypher CREATE writes its
+	// properties to its own slot only (rmp #3137), so G carries no w: every
+	// relationship is a distinct element with its own property map.
+	want := []string{`"G"|null`, `"T"|2`, `"U"|3`, `"X"|1`, `"Y"|4`, `"Z"|5`}
 	if got := relRows(t, eng); strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("before delete: got %v, want %v", got, want)
 	}
 
-	// properties(r) per relationship: by handle for the Cypher edges, the
-	// per-pair coalesced map for the Go-API edge.
+	// properties(r) per relationship: each slot's own cells.
 	props := runRows(t, eng, "MATCH (x:P {id: 0})-[r]->(y) RETURN type(r), properties(r)")
 	sort.Strings(props)
-	wantProps := []string{`"G"|{w: 3}`, `"T"|{w: 2}`, `"U"|{w: 3}`, `"X"|{w: 1}`, `"Y"|{w: 4}`, `"Z"|{w: 5}`}
+	wantProps := []string{`"G"|{}`, `"T"|{w: 2}`, `"U"|{w: 3}`, `"X"|{w: 1}`, `"Y"|{w: 4}`, `"Z"|{w: 5}`}
 	if strings.Join(props, ",") != strings.Join(wantProps, ",") {
 		t.Fatalf("properties: got %v, want %v", props, wantProps)
 	}
@@ -89,7 +88,7 @@ func TestEdgeHandleInstance_GoAPIEdgeNotTypedAsCypherSibling(t *testing.T) {
 	// Delete the first slot so every later slot's position shifts by one and
 	// handles and positions diverge further.
 	mustRun(t, eng, "MATCH (:P {id: 0})-[r:X]->() DELETE r")
-	want = []string{`"G"|3`, `"T"|2`, `"U"|3`, `"Y"|4`, `"Z"|5`}
+	want = []string{`"G"|null`, `"T"|2`, `"U"|3`, `"Y"|4`, `"Z"|5`}
 	if got := relRows(t, eng); strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("after deleting X: got %v, want %v", got, want)
 	}
@@ -97,7 +96,7 @@ func TestEdgeHandleInstance_GoAPIEdgeNotTypedAsCypherSibling(t *testing.T) {
 	// Delete a Cypher sibling on the Go-API edge's own pair: the union is now
 	// {G, U}, still resolving to G.
 	mustRun(t, eng, "MATCH (:P {id: 0})-[r:T]->() DELETE r")
-	want = []string{`"G"|3`, `"U"|3`, `"Y"|4`, `"Z"|5`}
+	want = []string{`"G"|null`, `"U"|3`, `"Y"|4`, `"Z"|5`}
 	if got := relRows(t, eng); strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("after deleting T: got %v, want %v", got, want)
 	}

@@ -222,8 +222,8 @@ func TestRemoveAbsentRelProperty_RealConflictStaysRefused_3006(t *testing.T) {
 }
 
 // TestRemoveAbsentRelProperty_LogsNoRemoval_3006: on the persisted store, a
-// committed removal of an absent key appends no per-pair removal record to the
-// WAL; the control removal of a present key appends exactly one.
+// committed removal of an absent key appends no removal record to the WAL; the
+// control removal of a present key appends exactly one, by handle.
 func TestRemoveAbsentRelProperty_LogsNoRemoval_3006(t *testing.T) {
 	t.Parallel()
 	for _, c := range []struct {
@@ -243,8 +243,13 @@ func TestRemoveAbsentRelProperty_LogsNoRemoval_3006(t *testing.T) {
 				t.Fatalf("commit: %v", err)
 			}
 			closeFn()
-			if got := countWALOps3006(t, filepath.Join(dir, "wal"), txn.OpDelEdgeProperty); got != c.want {
-				t.Errorf("REMOVE r.%s logged %d OpDelEdgeProperty records, want %d", c.key, got, c.want)
+			// The removal is logged by handle, as the one frame of a relationship
+			// property removal (rmp #3137); no per-pair frame beside it.
+			if got := countWALOps3006(t, filepath.Join(dir, "wal"), txn.OpDelEdgePropertyByHandle); got != c.want {
+				t.Errorf("REMOVE r.%s logged %d OpDelEdgePropertyByHandle records, want %d", c.key, got, c.want)
+			}
+			if got := countWALOps3006(t, filepath.Join(dir, "wal"), txn.OpDelEdgeProperty); got != 0 {
+				t.Errorf("REMOVE r.%s logged %d per-pair OpDelEdgeProperty records, want 0", c.key, got)
 			}
 		})
 	}

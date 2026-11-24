@@ -30,8 +30,23 @@ import (
 // (WAL replay reconstructs the natural-key mapper), and by the legacy
 // [WriteSnapshotCSR] code path (CSR-only snapshots). Which components a
 // snapshot carries is read from its file list, never from its version.
-// The loader accepts versions 1 to 5; versions 1 to 4 are only read,
+// The loader accepts versions 1 to 6; versions 1 to 5 are only read,
 // with the meaning the builds that wrote them gave them.
+//
+// Version 6 (rmp #3138) stores each edge property once. A relationship's
+// properties are the cells of its adjacency slot (rmp #3137), and
+// edgehandles.bin is their only home: properties.bin carries edge records
+// only for slots without a stable handle, coalesced per (src, dst) over those
+// slots alone, and a v6 per-pair edge record restores onto handle-less slots
+// only. Up to version 5 properties.bin also carried every handled slot's
+// properties, coalesced per pair, and a restore applies the v1 rule: per-pair
+// records onto every slot of the pair, then each edgehandles.bin record
+// replaces its slot's whole property set. A build that predates version 6
+// would read a v6 snapshot with the handled relationships' per-pair
+// properties silently missing, so it must refuse the file, which it does with
+// [ErrManifestUnsupported]. The internal format version of properties.bin and
+// edgehandles.bin is unchanged: version 6 changes which records they hold, not
+// how a record is laid out.
 //
 // Version 5 (rmp #3072) is version 4 for a store in which every graph is a
 // directed multigraph: its graph_config carries neither "directed" nor
@@ -41,7 +56,12 @@ import (
 // (WAL v2 step 1) and version 3 is what builds before that wrote with a
 // mapper; both still load, and a version-4 or older manifest that declares
 // an undirected or simple graph is migrated by recovery.
-const ManifestVersion = 5
+const ManifestVersion = 6
+
+// ManifestVersionSlotProps is the first manifest version whose properties.bin
+// carries edge records only for slots without a stable handle; see
+// [ManifestVersion].
+const ManifestVersionSlotProps = 6
 
 // manifestVersionV2 is the schema version that builds before rmp #3072
 // stamped on a [WriteSnapshotFull] manifest without mapper.bin. This

@@ -1066,10 +1066,8 @@ func (op *MergePattern) createChain(childRow Row) (binding, error) {
 			}
 			hopProps = hp
 		}
+		// Written to the new relationship's own slot only (rmp #3137).
 		for _, p := range hopProps {
-			if err := op.mutator.SetEdgeProperty(srcKey, dstKey, p.key, p.value); err != nil {
-				return nil, fmt.Errorf("SetEdgeProperty %s: %w", p.key, err)
-			}
 			if err := op.mutator.SetEdgePropertyByHandle(srcKey, dstKey, handle, p.key, p.value); err != nil {
 				return nil, fmt.Errorf("SetEdgePropertyByHandle %s: %w", p.key, err)
 			}
@@ -1132,8 +1130,8 @@ func (op *MergePattern) emitRow(childRow Row, b binding) (Row, error) {
 		// writes landed on. It used to be a synthetic `src<<32|dst` packing,
 		// which every consumer of a post-projection relationship binding then
 		// read AS a handle (set.go, set_all.go, remove.go): a standalone
-		// `SET r.k` after the MERGE mirrored into an orphan by-handle bag that
-		// no read consults, and `id(r)` disagreed with MATCH (rmp #2705).
+		// `SET r.k` after the MERGE mirrored into an orphan by-handle entry
+		// that no read consults, and `id(r)` disagreed with MATCH (rmp #2705).
 		row[hop.relCol] = expr.RelationshipValue{
 			ID:         handle,
 			StartID:    uint64(b[srcIdx].node),
@@ -1395,43 +1393,17 @@ func (op *MergePattern) applyRelAction(srcKey, dstKey string, handle uint64, act
 			return evalErr
 		}
 		if remove {
-			// Gate -properties on the merge-bound instance's OWN bag via the
-			// optional [relInstancePropRemover] seam when its stable handle is
-			// resolved (#2501): the per-pair aggregate can carry a key only a
-			// parallel SIBLING wrote, and removing that must count 0. The
-			// handle==0 fallback keeps the pairwise path byte-identical.
-			if handle != 0 {
-				if m, isInst := op.mutator.(relInstancePropRemover); isInst {
-					if err := m.DelEdgePropertyOnInstance(srcKey, dstKey, handle, act.key); err != nil {
-						return err
-					}
-					return nil
-				}
-				if err := op.mutator.DelEdgeProperty(srcKey, dstKey, act.key); err != nil {
-					return err
-				}
-				if err := op.mutator.DelEdgePropertyByHandle(srcKey, dstKey, handle, act.key); err != nil {
-					return err
-				}
-				return nil
-			}
-			if err := op.mutator.DelEdgeProperty(srcKey, dstKey, act.key); err != nil {
-				return err
-			}
-			return nil
+			// The merge-bound instance alone; -properties is gated on its own
+			// cells (#2501, rmp #3137).
+			return delRelPropByHandleOrPair(op.mutator, srcKey, dstKey, handle, act.key)
 		}
 		if !resolved {
 			return nil
 		}
 		v = val
 	}
-	if err := op.mutator.SetEdgeProperty(srcKey, dstKey, act.key, v); err != nil {
+	if err := setRelPropByHandleOrPair(op.mutator, srcKey, dstKey, handle, act.key, v); err != nil {
 		return fmt.Errorf("exec: MergePattern: SetEdgeProperty: %w", err)
-	}
-	if handle != 0 {
-		if err := op.mutator.SetEdgePropertyByHandle(srcKey, dstKey, handle, act.key, v); err != nil {
-			return fmt.Errorf("exec: MergePattern: SetEdgePropertyByHandle: %w", err)
-		}
 	}
 	return nil
 }

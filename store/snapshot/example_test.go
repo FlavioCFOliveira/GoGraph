@@ -54,7 +54,7 @@ func Example() {
 	fmt.Printf("label strings=%d\n", len(loaded.Labels.Strings))
 
 	// Output:
-	// manifest version=5
+	// manifest version=6
 	// csr edges=1
 	// label strings=1
 }
@@ -90,6 +90,6 @@ func ExampleWriteSnapshotCSR() {
 	fmt.Printf("csr edges=%d\n", len(loaded.CSR.Edges))
 
 	// Output:
-	// manifest version=5
+	// manifest version=6
 	// csr edges=2
 }

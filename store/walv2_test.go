@@ -518,6 +518,13 @@ func legacyReaderRefuses(t *testing.T, path string) bool {
 // the id the old build gave it, the legacy file is sealed so the old build's
 // reader refuses the directory, and new commits land in segments. A checkpoint
 // then replaces the legacy file with its seal stub, and the ids still hold.
+//
+// Such a store predates the single edge-property format too, so since rmp
+// #3138 its open also runs the migration checkpoint before it admits a write:
+// the open itself folds the legacy history under a current snapshot, replaces
+// the legacy file with its seal stub, clears the pending flag and writes a
+// version-2 control file. The explicit checkpoint below then finds the stub in
+// place.
 func TestWALv2_LegacyStoreMigratesKeepingIDs(t *testing.T) {
 	t.Parallel()
 	for _, fx := range []string{"plain", "checkpoint"} {
@@ -542,8 +549,9 @@ func TestWALv2_LegacyStoreMigratesKeepingIDs(t *testing.T) {
 				t.Fatal(err)
 			}
 			ctl, ok := log.Control()
-			if !ok || ctl.Flags&wal.ControlLegacyV1Pending == 0 {
-				t.Fatalf("the migration did not record the pending legacy log: %+v (present %t)", ctl, ok)
+			if !ok || ctl.Flags&wal.ControlLegacyV1Pending != 0 || ctl.Version != wal.ControlVersion {
+				t.Fatalf("the open did not complete the migration (legacy log stubbed, version-%d control file): %+v (present %t)",
+					wal.ControlVersion, ctl, ok)
 			}
 			if !legacyReaderRefuses(t, walPath) {
 				t.Fatal("the sealed legacy log is still accepted by the pre-v2 reader: an old build would ignore the segments")

@@ -82,15 +82,32 @@ func TestRecovery_MultiOpTransactionAtomic_TornAtEveryBoundary(t *testing.T) {
 		return false
 	}
 
-	// Reuse one recovery dir, overwriting dir/wal with each truncated prefix.
+	// Reuse one recovery dir, resetting it to a lone dir/wal holding each
+	// truncated prefix. The reset is needed since rmp #3138: a single-file log is
+	// the history of a store written before that task, so a clean recovery
+	// migrates the directory (snapshot, segmented log, control file), and the
+	// next prefix must again be the directory's whole history.
 	dir := t.TempDir()
 	walPath := filepath.Join(dir, "wal")
-
-	// 1..len(raw)-1: every truncation loses (part of) the marker => empty.
-	for off := 1; off < len(raw); off++ {
+	resetDir := func(off int) {
+		t.Helper()
+		ents, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range ents {
+			if err := os.RemoveAll(filepath.Join(dir, e.Name())); err != nil {
+				t.Fatal(err)
+			}
+		}
 		if err := os.WriteFile(walPath, raw[:off], 0o600); err != nil { //nolint:gosec // path under t.TempDir
 			t.Fatalf("WriteFile(off=%d): %v", off, err)
 		}
+	}
+
+	// 1..len(raw)-1: every truncation loses (part of) the marker => empty.
+	for off := 1; off < len(raw); off++ {
+		resetDir(off)
 		res, err := Open[string, int64](dir, opts)
 		if err != nil {
 			t.Fatalf("Open(off=%d): %v", off, err)
@@ -104,9 +121,7 @@ func TestRecovery_MultiOpTransactionAtomic_TornAtEveryBoundary(t *testing.T) {
 	}
 
 	// The complete WAL recovers the ENTIRE transaction.
-	if err := os.WriteFile(walPath, raw, 0o600); err != nil { //nolint:gosec // path under t.TempDir
-		t.Fatalf("WriteFile(full): %v", err)
-	}
+	resetDir(len(raw))
 	res, err := Open[string, int64](dir, opts)
 	if err != nil {
 		t.Fatalf("Open(full): %v", err)

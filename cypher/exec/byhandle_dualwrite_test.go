@@ -42,12 +42,16 @@ func relColsAt0() exec.RelCols {
 // newRelStub seeds two nodes and a per-pair edge. The handle argument is what the
 // caller must now put in the row's identity column; there is no resolver, because
 // the row carries the handle itself (rmp #2317).
-func newRelStub(t *testing.T, _ uint64) (*stubMutator, uint64, uint64) {
+func newRelStub(t *testing.T, handle uint64) (*stubMutator, uint64, uint64) {
 	t.Helper()
 	mut := newStubMutator()
 	aID := mustAddNode(t, mut, "a")
 	bID := mustAddNode(t, mut, "b")
 	mustAddEdge(t, mut, "a", "b", 0)
+	if handle != 0 {
+		// The relationship's slot carries handle (rmp #3137).
+		mut.addSlotHandle("a", "b", handle)
+	}
 	return mut, uint64(aID), uint64(bID)
 }
 

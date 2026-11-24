@@ -62,7 +62,9 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
+	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/edgepropseam"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	"github.com/FlavioCFOliveira/GoGraph/internal/snaprestore"
 )
@@ -130,6 +132,20 @@ type PropertiesReadback struct {
 	Keys           []string
 	NodeProperties []NodePropertyEntry
 	EdgeProperties []EdgePropertyEntry
+	// slotRule is non-nil when the readback came from a snapshot of manifest
+	// version [ManifestVersionSlotProps] or later, whose edge records describe
+	// the slots without a stable handle only; see [slotPropsRule].
+	// [LoadSnapshotFull] sets it; a readback parsed by [ReadProperties] alone
+	// carries the v1 rule (nil). A pointer keeps the readback the size it was.
+	slotRule *slotPropsRule
+}
+
+// slotPropsRule is the edge-record rule of a version-6 snapshot: a record
+// restores onto the slots that carried no stable handle when the snapshot was
+// written, which are those with handle 0 and those whose handle the CSR apply
+// minted above mintedAbove, the largest handle of the snapshot's csr.bin.
+type slotPropsRule struct {
+	mintedAbove uint64
 }
 
 // timeValueSize is the fixed on-disk size of an encoded PropTime
@@ -237,6 +253,29 @@ func writeProperties[N comparable, W any](
 	newArena func() *propValueArena,
 	bufSize int,
 ) (size int64, crc uint32, err error) {
+	return writePropertiesSlots(w, g, at, snapKeys, newArena, bufSize, false)
+}
+
+// writePropertiesSlots is [writeProperties] choosing which slots a pair's edge
+// record coalesces. With allEdgeSlots false (every snapshot whose csr.bin
+// carries the graph's handle column) it coalesces the handle-less slots only,
+// because each handled slot's properties are its edgehandles.bin record (rmp
+// #3138). With allEdgeSlots true it coalesces every slot of the pair: the
+// snapshot's csr.bin carries no handle column, so its edgehandles.bin records
+// name handles the restored slots will not carry, and the per-pair records are
+// the only form of the edge properties that restore finds a slot for. Restoring
+// such a snapshot, the CSR apply mints every slot's handle above the image's
+// (absent) maximum, so a version-6 per-pair record reaches every slot of its
+// pair, as it was written.
+func writePropertiesSlots[N comparable, W any](
+	w io.Writer,
+	g *lpg.Graph[N, W],
+	at *lpg.Snapshot,
+	snapKeys func(*lpg.PropertyKeyRegistry) []string,
+	newArena func() *propValueArena,
+	bufSize int,
+	allEdgeSlots bool,
+) (size int64, crc uint32, err error) {
 	defer metrics.Time("store.snapshot.WriteProperties").Stop()
 
 	bw := bufio.NewWriterSize(w, bufSize)
@@ -322,7 +361,7 @@ func writeProperties[N comparable, W any](
 			return nil
 		})
 		if cerr == nil {
-			cerr = streamEdgePropertyRecords(g, at, keys, arena, func(rec *EdgePropertyEntry) error {
+			cerr = streamEdgePropertyRecords(g, at, keys, arena, allEdgeSlots, func(rec *EdgePropertyEntry) error {
 				n, err := writeEdgePropRecord(&edgeBody, scratch[:], rec)
 				if err != nil {
 					werr = err
@@ -600,13 +639,19 @@ func streamNodePropertyRecords[N comparable, W any](
 // An entry, and the value bytes it points into the arena, are valid only
 // during the emit call.
 // Each (src, dst) pair is visited once even when the graph is a
-// multigraph: edge properties in v1 are keyed by endpoints only,
-// mirroring the LPG's in-memory shard semantics.
+// multigraph: an edge record is keyed by endpoints only.
+//
+// Since manifest version 6 (rmp #3138) a pair's record coalesces only the
+// slots that carry no stable handle, unless allSlots (see
+// [writePropertiesSlots]). A handled slot's properties are the cells its
+// edgehandles.bin record carries, their only on-disk home; writing them here
+// too stored every handled relationship's properties twice.
 func streamEdgePropertyRecords[N comparable, W any](
 	g *lpg.Graph[N, W],
 	at *lpg.Snapshot,
 	keys []string,
 	arena *propValueArena,
+	allSlots bool,
 	emit func(*EdgePropertyEntry) error,
 ) error {
 	idx := buildKeyIndex(keys)
@@ -646,7 +691,7 @@ func streamEdgePropertyRecords[N comparable, W any](
 	}
 	for _, srcID := range collectInternedNodeIDs(g) {
 		neighbours, _ := adj.LoadEntry(srcID)
-		if len(neighbours) == 0 {
+		if len(neighbours) == 0 || (!allSlots && allSlotsHandled(g.EntryViewAsOf(srcID, at))) {
 			continue
 		}
 		src := uint64(srcID)
@@ -654,7 +699,11 @@ func streamEdgePropertyRecords[N comparable, W any](
 		for _, dstID := range dsts {
 			clear(coalesce)
 			arena.reset()
-			g.ForEachEdgePropertyByIDAsOf(srcID, dstID, at, visit)
+			if allSlots {
+				g.ForEachEdgePropertyByIDAsOf(srcID, dstID, at, visit)
+			} else {
+				edgepropseam.ForEachHandlelessEdgeProperty(g, srcID, dstID, at, visit)
+			}
 			if visitErr != nil {
 				return visitErr
 			}
@@ -689,6 +738,25 @@ func streamEdgePropertyRecords[N comparable, W any](
 		}
 	}
 	return nil
+}
+
+// allSlotsHandled reports whether every slot of the entry v carries a stable
+// handle, or v carries no edge property at all: either way none of its pairs
+// has an edge record in a version-6 properties.bin, and the per-pair reads are
+// skipped.
+func allSlotsHandled[W any](v adjlist.EntryView[W]) bool {
+	if v.Aux == nil {
+		return true
+	}
+	if len(v.Handles) != len(v.Neighbours) {
+		return false
+	}
+	for _, h := range v.Handles {
+		if h == 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // buildKeyIndex returns name -> keyTableIndex.
@@ -1393,10 +1461,23 @@ func decodeListPropertyValue(raw []byte) (lpg.PropertyValue, error) {
 // `store.snapshot.ApplyProperties.edgeMissing`; this matches
 // [lpg.Graph.SetEdgeProperty]'s own no-op-on-missing-edge contract.
 //
+// An edge record of a readback that [LoadSnapshotFull] read from a snapshot of
+// manifest version [ManifestVersionSlotProps] or later writes only the slots
+// of its pair that carried no stable handle when the snapshot was written:
+// handle 0, or a handle [ApplyCSRToGraph] minted above every handle of that
+// snapshot's csr.bin. Any other edge record writes every slot of its pair, as
+// [lpg.Graph.SetEdgeProperty] does.
+//
 // apply: bounds + mapper resolve + edge resolve + kind decode
+//
+//nolint:gocritic // hugeParam: rb is taken by value as it always was (exported signature); it grew by one pointer, the v6 edge rule.
 func ApplyPropertiesToGraph[N comparable, W any](g *lpg.Graph[N, W], rb PropertiesReadback) error {
 	defer metrics.Time("store.snapshot.ApplyPropertiesToGraph").Stop()
-	return feedPropertiesReadback(&rb, snaprestore.NewPropertyApplier(g))
+	var opts snaprestore.PropertyRestoreOptions
+	if rb.slotRule != nil {
+		opts.HandlelessEdges, opts.MintedAbove = true, rb.slotRule.mintedAbove
+	}
+	return feedPropertiesReadback(&rb, snaprestore.NewPropertyApplierWith(g, opts))
 }
 
 // feedPropertiesReadback hands every record of rb to sink in file order, then
@@ -1449,4 +1530,17 @@ func feedEdgeProperty(ep *EdgePropertyEntry, keys []string, sink snaprestore.Pro
 		return
 	}
 	sink.EdgeProperty(graph.NodeID(ep.Src), graph.NodeID(ep.Dst), keys[ep.KeyIdx], v)
+}
+
+// maxCSRHandle returns the largest stable handle rb carries, 0 when it carries
+// none. Restoring rb, [ApplyCSRToGraph] mints every handle it assigns to a
+// handle-less slot above this value; a version-6 per-pair edge record restores
+// onto exactly those slots (rmp #3138). It is a pure function, safe for
+// concurrent use.
+func maxCSRHandle(rb *CSRReadback) uint64 {
+	var m uint64
+	for _, h := range rb.Handles {
+		m = max(m, h)
+	}
+	return m
 }
