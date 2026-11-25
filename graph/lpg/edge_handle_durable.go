@@ -503,11 +503,11 @@ func (g *Graph[N, W]) EdgePropertyByHandleIDAsOf(srcID, dstID graph.NodeID, hand
 		if (i >= maxSharedCols || b.shr&(1<<uint(i)) == 0) && !c.sparse && slot < c.length && c.denseValid(slot) {
 			switch c.kind {
 			case PropInt64:
-				return Int64Value(int64(c.nums[slot])), true
+				return Int64Value(int64(cellAt[uint64](c, slot))), true
 			case PropFloat64:
-				return Float64Value(math.Float64frombits(c.nums[slot])), true
+				return Float64Value(math.Float64frombits(cellAt[uint64](c, slot))), true
 			case PropString:
-				return StringValue(c.str[slot]), true
+				return StringValue(cellAt[string](c, slot)), true
 			}
 		}
 		if pv, ok := b.colAt(i, &tmp).slotValue(slot); ok {

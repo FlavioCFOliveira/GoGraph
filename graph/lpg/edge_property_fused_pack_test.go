@@ -39,9 +39,9 @@ import (
 func colPhysicalBytes(col *edgePropColumn) int {
 	n := cap(col.idx)*4 + cap(col.valid)*8
 	if col.packedDate {
-		return n + cap(col.nums)*8 + forHeaderBytes
+		return n + cap(col.nums())*8 + forHeaderBytes
 	}
-	return n + cap(col.days)*4
+	return n + cap(col.days())*4
 }
 
 // buildFusedDateColumn builds a block exactly as the fused append path does: the
@@ -146,7 +146,7 @@ func TestFusedPack_FusedMatchesSetAfter(t *testing.T) {
 			}
 			// The value planes must be byte-identical too.
 			if fc.forWidth == sc.forWidth {
-				if got, want := cap(fc.nums)*8, cap(sc.nums)*8; got != want {
+				if got, want := cap(fc.nums())*8, cap(sc.nums())*8; got != want {
 					t.Fatalf("packed value plane differs: fused %d bytes, set-after %d", got, want)
 				}
 			}
@@ -264,7 +264,7 @@ func TestFusedPack_WideRangeStaysUnpacked(t *testing.T) {
 	// Both hold the same plain int32 value plane; only the set-after path's
 	// unnecessary validity bitmap separates their totals, as in
 	// TestFusedPack_FusedMatchesSetAfter.
-	if got, want := cap(fc.days)*4, degree*4; got != want {
+	if got, want := cap(fc.days())*4, degree*4; got != want {
 		t.Fatalf("fused value plane = %d bytes, want %d (one int32 per slot)", got, want)
 	}
 }
@@ -287,7 +287,7 @@ func TestFusedPack_SlotLostAfterFreezeReadsCorrectPresence(t *testing.T) {
 			allocDenseBacking(&col, dateKind, degree)
 			col.valid = make([]uint64, words(degree))
 			for i := 0; i < degree; i++ {
-				col.days[i] = int32(1000 + i)
+				col.days()[i] = int32(1000 + i)
 				col.valid[i>>6] |= 1 << (uint(i) & 63)
 			}
 
@@ -320,7 +320,7 @@ func TestFusedPack_SlotLostAfterFreezeReadsCorrectPresence(t *testing.T) {
 				if !frozen.slotValid(i) {
 					t.Fatalf("slot %d lost presence when slot %d was cleared", i, cleared)
 				}
-				if got, want := frozen.days[i], int32(1000+i); got != want {
+				if got, want := frozen.days()[i], int32(1000+i); got != want {
 					t.Fatalf("slot %d value = %d, want %d", i, got, want)
 				}
 			}
