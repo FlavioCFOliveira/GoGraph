@@ -839,7 +839,7 @@ neither slope check had evaluated anything.
 | `TestGCPause_Stable` | **max GC pause < 200 ms** — a ceiling needs no regression, so it asserts from a single sample | pause-slope regression |
 | `TestNoGrowth_HeapFDGoroutine` | nothing; it exercises the workload and writes the CSV | heap / goroutine / fd slopes |
 | `TestLatencyP99_Stable` | that round-trips succeeded at all (zero successes is an error) | p99-over-time slope |
-| `TestBoltSoak_60s`, `TestBoltCypherMixed_Smoke`, `TestCypherRW_Analytics_Smoke` | success/failure counts, cap errors, goroutine deltas | — |
+| `TestBoltSoak_Smoke` (short layer; `TestBoltSoak_60s` is soak layer since rmp #3160), `TestBoltCypherMixed_Smoke`, `TestCypherRW_Analytics_Smoke` | success/failure counts, cap errors, goroutine deltas | — |
 
 A slope check that cannot run **skips** rather than passing, so `go test -v`
 shows `--- SKIP` and names the setting that would make it assert. Run the soak
