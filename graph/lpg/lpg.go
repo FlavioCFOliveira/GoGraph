@@ -1046,6 +1046,9 @@ type Graph[N comparable, W any] struct {
 	// self-terminating goroutine that owns reclamation (rmp #2308). See
 	// mvcc_vacuum.go.
 	vac vacuumState
+	// ret is the retention budget and its enforcement counters (rmp #3141). See
+	// mvcc_retention.go.
+	ret retentionState
 	// writeCounts is the write-side MVCC telemetry: writers in flight, commits,
 	// aborts and serialization conflicts by store (rmp #2312). Striped over
 	// cache-line-isolated banks keyed by transaction id, so observing the commit

@@ -45,7 +45,9 @@ package mvcc
 // That is not a defect to be engineered away — it is the same contract
 // PostgreSQL has with a long-running transaction and VACUUM, and the same one
 // Memgraph has. What the module owes is that the cost be OBSERVABLE, which is
-// why [Horizon.Active] exists.
+// why [Horizon.Active] exists — and, for a reader that opted in, BOUNDED: such a
+// reader can be revoked when the versions retained behind it exceed a budget
+// (rmp #3141, horizon_revoke.go), after which it no longer holds the watermark.
 
 import (
 	"math/bits"
@@ -376,7 +378,9 @@ func (h *Horizon) StaleLeaves() int64 { return h.staleLeave.Load() }
 // the watermark.
 //
 // The instant is decoded: it is what [Horizon.Oldest] would contribute for this
-// slot, so a reader can compare it against its OWN start timestamp. A slot claimed
+// slot, so a reader can compare it against its OWN start timestamp. A REVOKED
+// slot (see [Horizon.RevokeOldest]) still reports its occupant's instant, although
+// [Horizon.Oldest] no longer counts it; [Horizon.Revoked] tells the two apart. A slot claimed
 // but not yet published reads as (0, true), which is the hold-everything state.
 // An unregistered slot reads as (0, false).
 //
@@ -395,7 +399,7 @@ func (h *Horizon) SlotState(slot int) (startTS uint64, occupied bool) {
 	if v == 0 {
 		return 0, occupied
 	}
-	return v - 1, occupied
+	return (v &^ slotFlags) - 1, occupied
 }
 
 // Oldest returns the reclamation watermark: the oldest start timestamp any
@@ -476,7 +480,13 @@ func (h *Horizon) Oldest(fallback uint64) uint64 {
 			if v == 0 {
 				return 0
 			}
-			if ts := v - 1; ts < oldest {
+			if v&slotRevoked != 0 {
+				// A REVOKED reader (rmp #3141) no longer holds anything back: it
+				// fails its next validation with ErrSnapshotTooOld, so the versions
+				// it alone needed are reclaimable. See [Horizon.RevokeOldest].
+				continue
+			}
+			if ts := (v &^ slotFlags) - 1; ts < oldest {
 				oldest = ts
 			}
 		}

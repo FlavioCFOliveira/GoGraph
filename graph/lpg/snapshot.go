@@ -55,6 +55,12 @@ type Snapshot struct {
 	// slot is the horizon slot this reader occupies, returned to
 	// [Graph.EndRead].
 	slot int
+	// revocable is set when the owner opted in to revocation
+	// ([Graph.MarkRevocable], rmp #3141), before the snapshot is shared. Only
+	// then does [Graph.CheckSnapshot] consult the horizon: a snapshot that never
+	// registered a slot carries the zero slot number, which names another
+	// reader's slot.
+	revocable bool
 	// interned is the mapper watermark taken at this snapshot's instant by
 	// [Graph.BeginCaptureRead], or nil for every other snapshot. When set,
 	// [Graph.NodeInternedAsOf] answers from it exactly instead of inferring
@@ -289,6 +295,12 @@ func (s *Snapshot) TxID() uint64 { return s.txID }
 //
 // It returns nil when versioning is disarmed, which is the correct "read the
 // current value" snapshot and costs nothing.
+//
+// The snapshot is PLAIN: it is never revoked, so every read through it is exact
+// for as long as it is open — and for as long as it is the oldest reader, every
+// version written after it began is retained, whatever the retention budget
+// ([Graph.SetMVCCRetentionBudget]). A reader that can validate its results should
+// use [Graph.BeginReadRevocable] instead, which the budget bounds.
 //
 // Safe for concurrent use.
 func (g *Graph[N, W]) BeginRead() *Snapshot {

@@ -2726,11 +2726,16 @@ func (e *Engine) runRead(ctx context.Context, query string, params map[string]ex
 	// then owned by the handle, so it is NOT released here — releasing a
 	// snapshot the caller still holds would let reclamation free versions the
 	// next statement of that transaction can still reach.
+	//
+	// The statement's own snapshot is REVOCABLE (rmp #3141): every row is
+	// materialised below while the snapshot is held, and the snapshot is validated
+	// after the drain, so a statement whose snapshot the retention budget revoked
+	// returns ErrSnapshotTooOld and never a row read after its versions were freed.
 	var snap *lpg.Snapshot
 	if at != nil {
 		snap = at.snap
 	} else {
-		snap = e.g.BeginRead()
+		snap = e.g.BeginReadRevocable()
 		defer e.g.EndRead(snap)
 	}
 	// NO SWEEP HERE (rmp #2308). This used to call lpg.Graph.ReclaimIdle, which
@@ -2754,6 +2759,13 @@ func (e *Engine) runRead(ctx context.Context, query string, params map[string]ex
 	}()
 	if buildErr != nil {
 		return nil, fmt.Errorf("cypher: build plan: %w", buildErr)
+	}
+	// Validated AFTER the drain: a nil result proves every row was read before any
+	// version this snapshot needed could be freed (rmp #3141).
+	if serr := e.g.CheckSnapshot(snap); serr != nil {
+		_ = r.Close() // releases the engine-wide memory charge; the rows are discarded
+		cmetrics.IncCounter("cypher.snapshotTooOld", 1)
+		return nil, fmt.Errorf("cypher: %w", serr)
 	}
 	return r, nil
 }
@@ -3214,7 +3226,7 @@ func (e *Engine) profileMaterialised(
 	if at != nil {
 		snap = at.snap
 	} else {
-		snap = e.g.BeginRead()
+		snap = e.g.BeginReadRevocable() // validated after the drain (rmp #3141)
 		defer e.g.EndRead(snap)
 	}
 	func() {
@@ -3242,6 +3254,11 @@ func (e *Engine) profileMaterialised(
 	}()
 	if buildErr != nil {
 		return nil, exec.PlanNode{}, fmt.Errorf("cypher: build plan: %w", buildErr)
+	}
+	if serr := e.g.CheckSnapshot(snap); serr != nil {
+		_ = res.Close()
+		cmetrics.IncCounter("cypher.snapshotTooOld", 1)
+		return nil, exec.PlanNode{}, fmt.Errorf("cypher: %w", serr)
 	}
 	return res, tree, nil
 }

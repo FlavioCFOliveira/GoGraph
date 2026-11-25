@@ -170,16 +170,22 @@ func (s *Session) awaitOwnWrites(ctx context.Context) error {
 // snapshot rather than taking a second one is what keeps the wait and the snapshot
 // atomic: a snapshot taken after a separate wait could still be older than the floor
 // if the horizon moved in between.
+//
+// The snapshot is REVOCABLE (rmp #3141): every statement of the transaction runs
+// through [Engine.runRead], which validates it after materialising its rows, so a
+// transaction the retention budget revoked fails its next statement with
+// ErrSnapshotTooOld instead of retaining versions without limit.
 func beginReadFor(ctx context.Context, e *Engine, sess *lpg.Session[string, float64]) *lpg.Snapshot {
 	if sess == nil {
-		return e.g.BeginRead()
+		return e.g.BeginReadRevocable()
 	}
 	snap, err := sess.BeginReadCtx(ctx)
 	if err != nil || snap == nil {
 		// The wait was interrupted. Fall back to an unwaited snapshot rather than
 		// returning nil, which every caller of this would dereference; the handle is
 		// then merely as weak as a sessionless one, not broken.
-		return e.g.BeginRead()
+		return e.g.BeginReadRevocable()
 	}
+	e.g.MarkRevocable(snap)
 	return snap
 }
