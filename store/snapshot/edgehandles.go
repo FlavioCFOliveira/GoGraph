@@ -56,6 +56,7 @@ import (
 	"io"
 	"slices"
 	"sort"
+	"strings"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
@@ -792,7 +793,12 @@ func ApplyEdgeHandlesToGraph[N comparable, W any](g *lpg.Graph[N, W], rb EdgeHan
 	return feedEdgeHandleRecords(rb.Records, snaprestore.NewEdgeHandleApplier(g))
 }
 
-// feedEdgeHandleRecords hands every record to sink in order.
+// feedEdgeHandleRecords hands every record to sink in order, each record's
+// properties in ascending key-name order: the order [streamEdgeHandleRecords]
+// writes them and the streamed restore reads them. The applier interns a key
+// on its first write, so ranging over the Properties map instead made the
+// restored key registry, and the key table of every later properties.bin,
+// follow Go's randomised map order (rmp #3137).
 func feedEdgeHandleRecords(records []EdgeHandleRecord, sink snaprestore.EdgeHandleSink) error {
 	var row edgeHandleRow
 	for i := range records {
@@ -803,6 +809,7 @@ func feedEdgeHandleRecords(records []EdgeHandleRecord, sink snaprestore.EdgeHand
 		for key, val := range rec.Properties {
 			row.props = append(row.props, edgeHandleProp{Key: key, Value: val})
 		}
+		slices.SortFunc(row.props, func(a, b edgeHandleProp) int { return strings.Compare(a.Key, b.Key) })
 		if err := feedEdgeHandleRow(&row, sink); err != nil {
 			return err
 		}
