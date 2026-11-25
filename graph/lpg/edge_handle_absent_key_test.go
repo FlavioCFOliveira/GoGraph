@@ -1,8 +1,10 @@
 package lpg
 
 // edge_handle_absent_key_test.go — rmp #3009: removing a by-handle property the
-// instance's bag does not carry must write no version, and must still be refused
-// wherever a peer's write makes the verdict "absent" unsafe.
+// relationship does not carry must write no version, and must still be refused
+// wherever a peer's write makes the verdict "absent" unsafe. Since rmp #3137 the
+// property is a cell of the relationship's adjacency slot, so the refusal is the
+// source node's adjacency conflict.
 
 import (
 	"errors"
@@ -40,7 +42,9 @@ func absentHandleGraph(t *testing.T) (*Graph[string, int64], uint64) {
 func TestDelEdgePropertyByHandle_AbsentKeyWritesNoVersion_3009(t *testing.T) {
 	g, h := absentHandleGraph(t)
 	t1 := g.beginLabelTx()
-	g.delEdgePropertyByHandleInfo("a", "b", h, "absent", t1.ctx)
+	if err := g.delEdgePropertyByHandleInfo("a", "b", h, "absent", t1.ctx); err != nil {
+		t.Fatalf("removal of an absent key: %v", err)
+	}
 	if n := t1.ctx.tx.Versions(); n != 0 {
 		t.Errorf("removing an absent by-handle key wrote %d versions, want 0", n)
 	}
@@ -73,7 +77,9 @@ func TestDelEdgePropertyByHandle_AbsentKeyStillRefusedOverPeer_3009(t *testing.T
 		commit    bool
 	}{
 		{"peer_removal", "p", func(g *Graph[string, int64], h uint64, tx *writeCtx) {
-			g.delEdgePropertyByHandleInfo("a", "b", h, "p", tx)
+			if err := g.delEdgePropertyByHandleInfo("a", "b", h, "p", tx); err != nil {
+				panic(err) // the relationship exists: no refusal but a conflict, recorded on tx
+			}
 		}, false},
 		{"peer_set", "absent", func(g *Graph[string, int64], h uint64, tx *writeCtx) {
 			_ = g.setEdgePropertyByHandleInfo("a", "b", h, "absent", Int64Value(5), tx)
@@ -95,10 +101,14 @@ func TestDelEdgePropertyByHandle_AbsentKeyStillRefusedOverPeer_3009(t *testing.T
 					t.Fatalf("peer commit: %v", err)
 				}
 			}
-			g.delEdgePropertyByHandleInfo("a", "b", h, c.key, t1.ctx)
+			if err := g.delEdgePropertyByHandleInfo("a", "b", h, c.key, t1.ctx); err != nil {
+				t.Fatalf("T1's removal: %v, want nil with the conflict recorded on T1", err)
+			}
 			var cf *mvcc.Conflict
-			if err := t1.ctx.err(); !errors.As(err, &cf) || cf.Store != mvcc.StoreEdgePropsHandle {
-				t.Errorf("T1's removal over the peer's write: err=%v, want a conflict in %q", err, mvcc.StoreEdgePropsHandle)
+			// The cells live in the adjacency entry, so the conflict is the source
+			// node's adjacency claim (rmp #3137).
+			if err := t1.ctx.err(); !errors.As(err, &cf) || cf.Store != mvcc.StoreAdjacency {
+				t.Errorf("T1's removal over the peer's write: err=%v, want a conflict in %q", err, mvcc.StoreAdjacency)
 			}
 			if _, err := t1.commit(); !errors.Is(err, mvcc.ErrSerializationConflict) {
 				t.Errorf("T1 commit: %v, want a serialization conflict", err)

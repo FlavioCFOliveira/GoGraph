@@ -9,21 +9,22 @@ package lpg
 // entry as its [adjlist.AuxColumn], with one de-boxed typed column per
 // (propertyKeyID, kind). See edge_property_column.go for the block.
 //
-// # Per-pair contract preserved exactly
+// # Per-pair surface over per-relationship cells
 //
-// The public surface is unchanged: [Graph.EdgeProperties] returns one coalesced,
-// latest-wins map per (src,dst), folding any parallel edges; [Graph.GetEdgeProperty],
-// [Graph.SetEdgeProperty], and [Graph.DelEdgeProperty] keep their semantics. The
-// reconciliation between the per-slot columns and the per-pair surface is:
+// Each adjacency slot's cells are the properties of the relationship whose
+// handle the slot carries, and they are the ONLY copy of them (rmp #3137): the
+// by-handle surface in edge_handle_slot.go reads and writes one slot. The
+// per-pair surface here — [Graph.EdgeProperties], [Graph.GetEdgeProperty],
+// [Graph.SetEdgeProperty], [Graph.DelEdgeProperty] — is a view over the same
+// cells:
 //
 //   - WRITE: SetEdgeProperty writes the value to EVERY adjacency slot of src
-//     whose neighbour is dst (all parallel edges to dst get the identical value).
+//     whose neighbour is dst, so every parallel relationship of the pair takes it.
 //   - READ: EdgeProperties / GetEdgeProperty COALESCE across every dst-matching
-//     slot, latest slot winning per key. Because the write fans out to all
-//     dst-matching slots, the live slots carry the identical set; a slot that was
-//     appended after the last write (and so is still absent) simply contributes
-//     nothing, which is exactly what the per-pair coalesce expects. This makes
-//     the derived per-pair view byte-identical to the old single-bag-per-pair map.
+//     slot, the HIGHEST slot carrying a key winning for that key. When parallel
+//     relationships carry different values (each written by handle), the
+//     per-pair answer is therefore the most recently created relationship's,
+//     not the value written last.
 //   - DELETE: DelEdgeProperty clears the key on EVERY dst-matching slot.
 //
 // Because SetEdgeProperty is gated on the edge existing (HasEdge), a property
@@ -117,6 +118,7 @@ func (g *Graph[N, W]) setEdgePropertyInfo(src, dst N, key string, value Property
 		return nil
 	}
 	keyID := g.pkeys.intern(key)
+	g.anyHandleProp.Store(true) // before the write is visible; see [Graph.anyHandleProp]
 	_, err := g.adj.Writer(tx.adjTx()).UpdateEntryAux(srcID, func(cur adjlist.AuxColumn, neighbours []graph.NodeID) (adjlist.AuxColumn, bool) {
 		block := asEdgePropCols(cur)
 		length := len(neighbours)
@@ -145,7 +147,7 @@ type edgePropertyRestore = lpgrestore.EdgeProperty[PropertyValue]
 // edgePropertyRestorer is satisfied by every instantiation of *Graph and by
 // nothing outside this package, because its method is unexported.
 type edgePropertyRestorer interface {
-	restoreEdgeProperties(src graph.NodeID, props []edgePropertyRestore) error
+	restoreEdgeProperties(src graph.NodeID, props []edgePropertyRestore, target lpgrestore.SlotTarget) error
 }
 
 // init registers the bulk restore with internal/lpgrestore, the module-private
@@ -155,12 +157,12 @@ func init() { lpgrestore.Register(restoreEdgePropertiesAny) }
 // restoreEdgePropertiesAny is the registered form of
 // [Graph.restoreEdgeProperties]. g must be a *Graph of any instantiation;
 // anything else is a programming error and panics.
-func restoreEdgePropertiesAny(g any, src graph.NodeID, props []edgePropertyRestore) error {
+func restoreEdgePropertiesAny(g any, src graph.NodeID, props []edgePropertyRestore, target lpgrestore.SlotTarget) error {
 	r, ok := g.(edgePropertyRestorer)
 	if !ok {
 		panic(fmt.Sprintf("lpg: restoreEdgeProperties on %T, want *lpg.Graph", g))
 	}
-	return r.restoreEdgeProperties(src, props)
+	return r.restoreEdgeProperties(src, props, target)
 }
 
 // restoreEdgeProperties applies props, in order, to the edges out of the node
@@ -189,8 +191,15 @@ func restoreEdgePropertiesAny(g any, src graph.NodeID, props []edgePropertyResto
 // The interning happens under src's adjacency shard lock; the property key
 // registry's lock is a leaf lock, so this takes no lock out of order.
 //
+// With target.HandlelessOnly an element writes only the slots of its pair that
+// carried no stable handle when the snapshot was written: handle 0, or a handle
+// above target.MintedAbove, which the CSR apply minted for such a slot. That is
+// the restore of a version-6 properties.bin, whose edge records describe those
+// slots alone: every handled slot's properties are stored once, in
+// edgehandles.bin (rmp #3138).
+//
 // Safe for concurrent use.
-func (g *Graph[N, W]) restoreEdgeProperties(src graph.NodeID, props []edgePropertyRestore) error {
+func (g *Graph[N, W]) restoreEdgeProperties(src graph.NodeID, props []edgePropertyRestore, target lpgrestore.SlotTarget) error {
 	props = g.restorableEdgeProperties(props)
 	if len(props) == 0 {
 		return nil
@@ -199,14 +208,21 @@ func (g *Graph[N, W]) restoreEdgeProperties(src graph.NodeID, props []edgeProper
 		if err := g.adjVer.noteExclusive(src, tx); err != nil {
 			return err
 		}
+		g.anyHandleProp.Store(true) // before the write is visible; see [Graph.anyHandleProp]
 		_, err := g.adj.Writer(tx.adjTx()).UpdateEntryAux(src, func(cur adjlist.AuxColumn, neighbours []graph.NodeID) (adjlist.AuxColumn, bool) {
 			b := newEdgePropColsBuilder(asEdgePropCols(cur), len(neighbours))
+			var hs []uint64
+			if target.HandlelessOnly {
+				if hs = g.adj.LoadEntryView(src).Handles; len(hs) != len(neighbours) {
+					hs = nil // no handle column: every slot is handle-less
+				}
+			}
 			for i := range props {
 				p := &props[i]
 				var keyID PropertyKeyID
 				interned := false
 				for slot, nb := range neighbours {
-					if nb != p.Dst {
+					if nb != p.Dst || (slot < len(hs) && hs[slot] != 0 && hs[slot] <= target.MintedAbove) {
 						continue
 					}
 					if !interned {
@@ -255,8 +271,16 @@ func (g *Graph[N, W]) restorableEdgeProperties(props []edgePropertyRestore) []ed
 
 // GetEdgeProperty returns the property value attached to the
 // directed edge (src, dst) under key. When several parallel edges connect the
-// pair the latest-winning value across their slots is returned (the slots carry
-// the identical value by the SetEdgeProperty fan-out, so this is well-defined).
+// pair it returns the value of the HIGHEST adjacency slot towards dst that
+// carries key — the most recently created relationship that has it.
+//
+// Each parallel relationship owns the cells of its own slot (rmp #3137): a
+// by-handle write ([Graph.SetEdgePropertyByHandle], and every Cypher write)
+// changes one relationship only, so parallel relationships may carry different
+// values and the per-pair answer is the highest slot's, not the value written
+// last. A [Graph.SetEdgeProperty] writes every slot of the pair, so after it the
+// pair reads back the value it wrote, and every parallel relationship reports
+// it through the by-handle read as well.
 //
 // It reads the newest COMMITTED state: a version no transaction has published
 // is stepped back over (rmp #2965, round 5). A transaction reads its own

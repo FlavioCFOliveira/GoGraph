@@ -8,6 +8,7 @@ import (
 	"pgregory.net/rapid"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgrestore"
 )
 
 // restoreValue draws a value of every storage kind the columnar block keys on,
@@ -109,7 +110,7 @@ func TestRestoreEdgeProperties_MatchesSequentialSets(t *testing.T) {
 			dstID, _ := bulk.adj.Mapper().Lookup(dst)
 			props = append(props, edgePropertyRestore{Dst: dstID, Key: key, Value: v})
 		}
-		if err := bulk.restoreEdgeProperties(srcID, props); err != nil {
+		if err := bulk.restoreEdgeProperties(srcID, props, lpgrestore.SlotTarget{}); err != nil {
 			t.Fatalf("restoreEdgeProperties: %v", err)
 		}
 
@@ -154,7 +155,7 @@ func TestRestoreEdgeProperties_LeavesPriorBlockIntact(t *testing.T) {
 			edgePropertyRestore{Dst: dstID, Key: "k", Value: Int64Value(int64(1000 + d))},
 			edgePropertyRestore{Dst: dstID, Key: "k2", Value: StringValue("x")})
 	}
-	if err := g.restoreEdgeProperties(srcID, props); err != nil {
+	if err := g.restoreEdgeProperties(srcID, props, lpgrestore.SlotTarget{}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -192,7 +193,7 @@ func TestRestoreEdgeProperties_SkipsRefusedKeys(t *testing.T) {
 		{Dst: dID, Key: "ok", Value: Int64Value(2)},
 		{Dst: oID, Key: "never", Value: Int64Value(3)},
 	}
-	if err := g.restoreEdgeProperties(srcID, props); err != nil {
+	if err := g.restoreEdgeProperties(srcID, props, lpgrestore.SlotTarget{}); err != nil {
 		t.Fatal(err)
 	}
 	if got := g.EdgeProperties("s", "d"); !reflect.DeepEqual(got, map[string]PropertyValue{"ok": Int64Value(2)}) {
@@ -201,4 +202,55 @@ func TestRestoreEdgeProperties_SkipsRefusedKeys(t *testing.T) {
 	if _, ok := g.pkeys.Lookup("never"); ok {
 		t.Fatal("key of an absent edge was interned")
 	}
+}
+
+// TestRestoreEdgeProperties_HandlelessTarget pins the slot selection of a
+// version-6 properties.bin restore (rmp #3138): with
+// lpgrestore.SlotTarget.HandlelessOnly an element writes only the slots of its
+// pair that carried no stable handle when the snapshot was written, which are
+// the slots with handle 0 and the slots whose handle the CSR apply minted above
+// every handle of the image (MintedAbove). A slot restored with its own handle
+// is left as it was. The zero target writes every slot (the v1 rule).
+func TestRestoreEdgeProperties_HandlelessTarget(t *testing.T) {
+	t.Parallel()
+	build := func(t *testing.T) (*Graph[string, int64], uint64) {
+		g := New[string, int64](adjlist.Config{})
+		if err := g.AdjList().AddEdgeH("s", "d", 0, 0); err != nil { // handle 0
+			t.Fatal(err)
+		}
+		h, err := g.AddEdgeH("s", "d", 0) // restored with its own handle
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := g.AdjList().AddEdgeH("s", "d", 0, h+100); err != nil { // minted above the image
+			t.Fatal(err)
+		}
+		return g, h
+	}
+	t.Run("handleless", func(t *testing.T) {
+		g, h := build(t)
+		srcID, _ := g.adj.Mapper().Lookup("s")
+		dstID, _ := g.adj.Mapper().Lookup("d")
+		props := []edgePropertyRestore{{Dst: dstID, Key: "k", Value: Int64Value(5)}}
+		if err := g.restoreEdgeProperties(srcID, props, lpgrestore.SlotTarget{HandlelessOnly: true, MintedAbove: h + 50}); err != nil {
+			t.Fatal(err)
+		}
+		want := []map[string]PropertyValue{{"k": Int64Value(5)}, {}, {"k": Int64Value(5)}}
+		if got := slotContents(g, "s"); !reflect.DeepEqual(got, want) {
+			t.Fatalf("slots = %v, want %v (the handled slot must be left alone)", got, want)
+		}
+	})
+	t.Run("v1", func(t *testing.T) {
+		g, _ := build(t)
+		srcID, _ := g.adj.Mapper().Lookup("s")
+		dstID, _ := g.adj.Mapper().Lookup("d")
+		props := []edgePropertyRestore{{Dst: dstID, Key: "k", Value: Int64Value(5)}}
+		if err := g.restoreEdgeProperties(srcID, props, lpgrestore.SlotTarget{}); err != nil {
+			t.Fatal(err)
+		}
+		k5 := map[string]PropertyValue{"k": Int64Value(5)}
+		if got := slotContents(g, "s"); !reflect.DeepEqual(got, []map[string]PropertyValue{k5, k5, k5}) {
+			t.Fatalf("slots = %v, want k=5 on every slot", got)
+		}
+	})
 }

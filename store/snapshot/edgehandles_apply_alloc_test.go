@@ -19,11 +19,13 @@ import (
 // property copied the instance's whole bag as the MVCC pre-image on every
 // property after the first and rebuilt the bag one record larger each time:
 // on the audited store the edge-handle restore allocated 10,551 MiB, 4,670 MiB
-// of it in those copies (rmp #3132). The apply now restores each record as one
-// write that builds the bag once. For records of one label and 8 properties of
+// of it in those copies (rmp #3132). The apply then restored each record as one
+// write that built the bag once. For records of one label and 8 properties of
 // 48-byte strings, the per-call apply allocated 4,887-4,917 B per record and
-// the bulk apply allocates 1,339-1,342 B (both measured); the 2,560 B budget
-// separates them,
+// the bulk apply 1,339-1,342 B (both measured). Since rmp #3137 the properties
+// are the cells of the record's slot, restored per source in one block rebuild:
+// 1,492 B per record (measured, 2,001 parallel slots of one source); the
+// 2,560 B budget still separates it from the per-call apply,
 // and the restored values are checked so a cheaper but wrong apply cannot pass.
 func TestApplyEdgeHandlesToGraph_NoPreImageCopy(t *testing.T) {
 	const (
@@ -31,9 +33,15 @@ func TestApplyEdgeHandlesToGraph_NoPreImageCopy(t *testing.T) {
 		nProps   = 8
 		budget   = 2560 // bytes per record
 	)
+	// Every record names a real slot: since rmp #3137 a record's properties are
+	// the cells of the slot its handle names, and a record naming none is
+	// dropped. The slots are parallel a -> b relationships, one per record,
+	// restored in one per-source run.
 	g := lpg.New[string, int64](adjlist.Config{})
-	if err := g.AddEdge("a", "b", 0); err != nil {
-		t.Fatal(err)
+	for range nRecords + 1 {
+		if _, err := g.AddEdgeH("a", "b", 0); err != nil {
+			t.Fatal(err)
+		}
 	}
 	m := g.AdjList().Mapper()
 	aID, _ := m.Lookup("a")
@@ -46,11 +54,12 @@ func TestApplyEdgeHandlesToGraph_NoPreImageCopy(t *testing.T) {
 		return EdgeHandleRecord{Src: uint64(aID), Dst: uint64(bID), Handle: h, Labels: []string{"REL"}, Properties: props}
 	}
 	// Intern every token first so the measured apply counts only the restore.
-	if err := ApplyEdgeHandlesToGraph(g, EdgeHandlesReadback{Records: []EdgeHandleRecord{record(1)}}); err != nil {
+	hs := g.AppendEdgeHandles("a", "b", nil)
+	if err := ApplyEdgeHandlesToGraph(g, EdgeHandlesReadback{Records: []EdgeHandleRecord{record(hs[0])}}); err != nil {
 		t.Fatal(err)
 	}
 	rb := EdgeHandlesReadback{Records: make([]EdgeHandleRecord, 0, nRecords)}
-	for h := uint64(2); h < nRecords+2; h++ {
+	for _, h := range hs[1:] {
 		rb.Records = append(rb.Records, record(h))
 	}
 
@@ -64,11 +73,11 @@ func TestApplyEdgeHandlesToGraph_NoPreImageCopy(t *testing.T) {
 	perRecord := (after.TotalAlloc - before.TotalAlloc) / nRecords
 	t.Logf("ApplyEdgeHandlesToGraph: %d B per record", perRecord)
 
-	got := g.EdgePropertiesByHandleID(graph.NodeID(aID), graph.NodeID(bID), nRecords+1)
+	got := g.EdgePropertiesByHandleID(graph.NodeID(aID), graph.NodeID(bID), hs[nRecords])
 	if len(got) != nProps {
 		t.Fatalf("last record restored %d properties, want %d", len(got), nProps)
 	}
-	if l := g.EdgeLabelsByHandleID(graph.NodeID(aID), graph.NodeID(bID), nRecords+1); len(l) != 1 || l[0] != "REL" {
+	if l := g.EdgeLabelsByHandleID(graph.NodeID(aID), graph.NodeID(bID), hs[nRecords]); len(l) != 1 || l[0] != "REL" {
 		t.Fatalf("last record restored labels %v, want [REL]", l)
 	}
 	if perRecord > budget {

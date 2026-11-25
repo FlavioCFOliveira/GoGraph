@@ -342,7 +342,7 @@ func TestCapBoundaryStillWrites(t *testing.T) {
 func craftEdgeHandleRecordWithLabelCount(labelCount int) []byte {
 	var b bytes.Buffer
 	_ = binary.Write(&b, binary.LittleEndian, uint32(edgeHandlesMagic))
-	_ = binary.Write(&b, binary.LittleEndian, uint32(edgeHandlesFormatVersion))
+	_ = binary.Write(&b, binary.LittleEndian, uint32(edgeHandlesFormatVersionPlain))
 	// Two empty string tables (labels, keys).
 	_ = binary.Write(&b, binary.LittleEndian, uint64(0))
 	_ = binary.Write(&b, binary.LittleEndian, uint64(0))

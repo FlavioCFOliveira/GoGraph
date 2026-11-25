@@ -116,11 +116,12 @@ func TestEdgeOverflowVersion_AddAndRemove(t *testing.T) {
 // pins them TOGETHER in one transaction so the atomicity question is asked of
 // the pair rather than of each in isolation.
 func TestEdgeHandleVersion_LabelsAndProperties(t *testing.T) {
-	g, srcID, dstID := sideGraph(t)
+	// The properties are cells of the relationship's slot (rmp #3137), so the
+	// handle must be one a slot carries.
+	g, srcID, dstID, handle := slotGraph(t)
 	// A reader must actually EXIST for the past this test reads through snapAt
 	// to be retained; see pinHorizon.
 	pinHorizon(t, g)
-	const handle = uint64(7)
 
 	before := g.readTS()
 	var mid uint64
@@ -238,12 +239,17 @@ func TestEdgeSideVersion_SurvivesWholePairDrop(t *testing.T) {
 	// A reader must actually EXIST for the past this test reads through snapAt
 	// to be retained; see pinHorizon.
 	pinHorizon(t, g)
+	// The types are recorded for handles no slot carries, so the pair's one
+	// handle-less edge is its last: its removal drops the whole pair. A live
+	// by-handle write refuses such a handle (rmp #3137), so the records are
+	// seeded through the unchecked write the WAL replay and the snapshot restore
+	// use, which can still leave them.
 	const h1, h2 = uint64(11), uint64(12)
 	if err := g.ApplyAtomicallyTx(func(tx WriteTx) error {
-		if err := g.Writer(tx).SetEdgeLabelByHandle("a", "b", h1, "KNOWS"); err != nil {
+		if err := g.setEdgeLabelByHandleRaw(srcID, dstID, h1, "KNOWS", tx.w); err != nil {
 			t.Fatal(err)
 		}
-		if err := g.Writer(tx).SetEdgeLabelByHandle("a", "b", h2, "LIKES"); err != nil {
+		if err := g.setEdgeLabelByHandleRaw(srcID, dstID, h2, "LIKES", tx.w); err != nil {
 			t.Fatal(err)
 		}
 		return nil
@@ -279,10 +285,17 @@ func TestEdgeSideVersion_ReclaimReturnsToZero(t *testing.T) {
 	g, _, _ := sideGraph(t)
 	for i := 0; i < 64; i++ {
 		if err := g.ApplyAtomicallyTx(func(tx WriteTx) error {
-			if err := g.Writer(tx).SetEdgeLabelByHandle("a", "b", uint64(i+1), "T"); err != nil {
+			// A by-handle write needs a slot that carries the handle (rmp #3137).
+			h, err := g.Writer(tx).AddEdgeH("a", "b", 1)
+			if err != nil {
+				return err
+			}
+			if err := g.Writer(tx).SetEdgeLabelByHandle("a", "b", h, "T"); err != nil {
 				t.Fatal(err)
 			}
-			_ = g.Writer(tx).SetEdgePropertyByHandle("a", "b", uint64(i+1), "w", Int64Value(int64(i)))
+			if err := g.Writer(tx).SetEdgePropertyByHandle("a", "b", h, "w", Int64Value(int64(i))); err != nil {
+				t.Fatal(err)
+			}
 			if err := g.Writer(tx).SetEdgeLabelAt("a", "b", int64(i+1), "T"); err != nil {
 				t.Fatal(err)
 			}

@@ -1,0 +1,21 @@
+read=all
+0|1|"T"|{rid: 1, w: 5}
+0|1|"T"|{rid: 3}
+read=properties
+1|{rid: 1, w: 5}
+3|{rid: 3}
+read=keys
+1|["rid", "w"]
+3|["rid"]
+read=key_x
+1|null
+3|null
+read=presence_y
+1|false
+3|false
+read=with_rematerialised
+1|{rid: 1, w: 5}
+3|{rid: 3}
+read=with_key_z
+1|null
+3|null

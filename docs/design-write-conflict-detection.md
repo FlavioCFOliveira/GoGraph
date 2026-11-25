@@ -229,6 +229,12 @@ already has a `mustUndo`-shaped stamp accessor (`preimageDelta.stamp`,
 | per-ordinal properties | ✅ | `pushInstancePropVersion` |
 | **adjacency entries** | ❌ **remaining** | `graph/adjlist`, blocked on the same package's per-transaction commit window (rmp #2301 part b) |
 
+> **Superseded by rmp #3137.** The per-handle property store no longer exists: a
+> relationship's properties are the cells of its slot in the source node's
+> adjacency entry, so they are versioned with that entry and a by-handle
+> property write is conflict-checked on the source node's adjacency claim
+> (`adjVersions.noteExclusive`).
+
 Each wired store has a test in `graph/lpg/mvcc_conflict_stores_test.go` or
 `graph/lpg/mvcc_writectx_test.go`, and **each was verified to report the lost
 update against a build with `writeCtx.conflicts` forced to false** — all six
@@ -273,7 +279,7 @@ key:
 | object | conflict unit | where |
 |---|---|---|
 | node | the node's property delta chain (`nodePropShard.headStamp`) | `Graph.delNodePropertyInfo`, `Graph.delNodePropertyShared` in `graph/lpg/property.go` |
-| relationship instance | the per-handle property bag (`Graph.checkHandlePropConflict`) | `Graph.delEdgePropertyByHandleInfo` in `graph/lpg/edge_handle.go` |
+| relationship instance | the source node's adjacency entry, which holds the relationship's property cells since rmp #3137 (`adjVersions.noteExclusive`, `Graph.slotWriteNeeded`); before that, the per-handle property bag | `Graph.delEdgePropertyBySlot` in `graph/lpg/edge_handle_slot.go` |
 
 So `REMOVE n.k` is refused with `mvcc.ErrSerializationConflict` when a peer
 committed a write to **any** property of `n` after the transaction began, or

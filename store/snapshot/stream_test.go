@@ -105,10 +105,11 @@ func restoreFrom(t *testing.T, ls *LoadedSnapshot) (*lpg.Graph[string, float64],
 	if err := ApplyLabelsToGraph(g, ls.Labels); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := snaprestore.RestoreProperties(g, ls); err != nil {
+	if _, err := snaprestore.RestoreProperties(g, ls, snaprestore.PropertyRestoreOptions{HandlelessEdges: ls.Manifest.Version >= ManifestVersionSlotProps, MintedAbove: maxCSRHandle(&ls.CSR)}); err != nil {
 		return g, err
 	}
-	return g, snaprestore.RestoreEdgeHandles(g, ls)
+	_, err := snaprestore.RestoreEdgeHandles(g, ls, snaprestore.EdgeHandleRestoreOptions{})
+	return g, err
 }
 
 // serialised returns the labels, properties and edge-handle components g
@@ -164,8 +165,15 @@ func TestRestoreStreamed_EquivalentToMaterialised(t *testing.T) {
 	// compared by size and the two restores byte for byte.
 	fullBytes, streamBytes := serialised(t, gFull), serialised(t, gStream)
 	for i, name := range []string{"labels", "properties", "edgehandles"} {
-		if len(fullBytes[i]) != len(want[i]) {
-			t.Errorf("materialised %s: %d bytes, source %d", name, len(fullBytes[i]), len(want[i]))
+		gotLen, wantLen := len(fullBytes[i]), len(want[i])
+		if i == 2 {
+			// edgehandles.bin is compressed, and its record order follows the
+			// restored graph, so only its decompressed payload length is the
+			// source's.
+			gotLen, wantLen = len(ehPayload(t, fullBytes[i])), len(ehPayload(t, want[i]))
+		}
+		if gotLen != wantLen {
+			t.Errorf("materialised %s: %d bytes, source %d", name, gotLen, wantLen)
 		}
 		if !bytes.Equal(streamBytes[i], fullBytes[i]) {
 			t.Errorf("streamed %s differs from the materialised restore (%d vs %d bytes)", name, len(streamBytes[i]), len(fullBytes[i]))

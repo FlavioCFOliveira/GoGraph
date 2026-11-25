@@ -29,10 +29,10 @@ import (
 // ─────────────────────────────────────────────────────────────────────────────
 
 // relInstancePropRemover is the optional per-instance removal seam (#2500): a
-// mutator implementing it removes key from both the per-pair store and the
-// targeted instance's by-handle bag, gating -properties on the instance's OWN
-// bag rather than the per-pair aggregate — on parallel edges the aggregate
-// probe reports the removal only once per (src, dst) pair. Both engine
+// mutator implementing it removes key from the targeted instance's own slot
+// alone (rmp #3137), gating -properties on the instance's OWN cells rather than
+// the per-pair aggregate — on parallel edges the aggregate probe reports the
+// removal only once per (src, dst) pair. Both engine
 // adapters implement it; the interface stays optional so pairwise-only
 // mutators keep compiling. It returns an error for the reason every
 // token-taking [GraphMutator] method does (rmp #2748).
@@ -126,26 +126,11 @@ func (op *RemoveProperty) Next(out *Row) (bool, error) {
 
 	if op.propertyKey != "" {
 		if ent.isRel {
-			// Per-pair removal (authoritative for reads), mirrored to the
-			// per-instance by-handle store so REMOVE r.x affects only the bound
-			// parallel edge (#1686). The by-handle removal is a no-op when the
-			// instance has no resolvable stable handle. When the handle IS
-			// resolved, a mutator implementing [relInstancePropRemover] performs
-			// both removals itself so -properties is gated on the TARGETED
-			// instance's own bag, not the per-pair aggregate (#2500).
-			if m, ok := op.mutator.(relInstancePropRemover); ok && ent.relHandle != 0 {
-				if err := m.DelEdgePropertyOnInstance(ent.relSrcKey, ent.relDstKey, ent.relHandle, op.propertyKey); err != nil {
-					return false, err
-				}
-			} else {
-				if err := op.mutator.DelEdgeProperty(ent.relSrcKey, ent.relDstKey, op.propertyKey); err != nil {
-					return false, err
-				}
-				if ent.relHandle != 0 {
-					if err := op.mutator.DelEdgePropertyByHandle(ent.relSrcKey, ent.relDstKey, ent.relHandle, op.propertyKey); err != nil {
-						return false, err
-					}
-				}
+			// REMOVE r.x affects only the bound relationship: the cell of its
+			// own slot, never the per-pair surface, which would clear x on every
+			// parallel relationship of the pair (#1686, rmp #3137).
+			if err := delRelPropByHandleOrPair(op.mutator, ent.relSrcKey, ent.relDstKey, ent.relHandle, op.propertyKey); err != nil {
+				return false, err
 			}
 		} else {
 			// DelNodeProperty frees the constrained slot, at the mutator choke

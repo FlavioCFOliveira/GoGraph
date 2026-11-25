@@ -51,10 +51,11 @@ func restoreIntoFresh(tb testing.TB, ls *LoadedSnapshot) error {
 	if err := ApplyLabelsToGraph(g, ls.Labels); err != nil {
 		tb.Fatal(err)
 	}
-	if _, err := snaprestore.RestoreProperties(g, ls); err != nil {
+	if _, err := snaprestore.RestoreProperties(g, ls, snaprestore.PropertyRestoreOptions{HandlelessEdges: ls.Manifest.Version >= ManifestVersionSlotProps, MintedAbove: maxCSRHandle(&ls.CSR)}); err != nil {
 		return err
 	}
-	return snaprestore.RestoreEdgeHandles(g, ls)
+	_, err := snaprestore.RestoreEdgeHandles(g, ls, snaprestore.EdgeHandleRestoreOptions{})
+	return err
 }
 
 // FuzzRestoreStreamed feeds arbitrary bytes, as properties.bin or as
@@ -128,8 +129,17 @@ func TestRestoreStreamed_DecodeErrorBehindValidChecksum(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			off := firstRecordIndexOffset(t, file, data)
-			data[off], data[off+1], data[off+2], data[off+3] = 0xff, 0xff, 0xff, 0x7f
+			if file == EdgeHandlesFile {
+				// The index lies inside the zstd payload: patch the payload
+				// (laid out as version 1 for the offset walk) and recompress it.
+				v1 := ehV1(ehPayload(t, data))
+				off := firstRecordIndexOffset(t, file, v1)
+				v1[off], v1[off+1], v1[off+2], v1[off+3] = 0xff, 0xff, 0xff, 0x7f
+				data = ehV2(uint64(len(v1)-8), zstdStream(t, v1[8:]))
+			} else {
+				off := firstRecordIndexOffset(t, file, data)
+				data[off], data[off+1], data[off+2], data[off+3] = 0xff, 0xff, 0xff, 0x7f
+			}
 			ls := streamedFromBytes(t, &base, t.TempDir(), file, data, crc32.Checksum(data, castagnoli))
 			err = restoreIntoFresh(t, &ls)
 			if !errors.Is(err, ErrCorrupted) || !errors.Is(err, componentSentinel(file)) {
@@ -141,8 +151,9 @@ func TestRestoreStreamed_DecodeErrorBehindValidChecksum(t *testing.T) {
 
 // firstRecordIndexOffset returns the offset of the first record's table index
 // in a valid component: the key index of the first node record of
-// properties.bin, or the first label index of the first record of
-// edgehandles.bin (which must carry a label).
+// properties.bin, or the first label index — else the first property key index
+// — of the first record of edgehandles.bin, given in its uncompressed version-1
+// form.
 func firstRecordIndexOffset(t *testing.T, file string, data []byte) int {
 	t.Helper()
 	skipTable := func(off int) int {
@@ -161,10 +172,17 @@ func firstRecordIndexOffset(t *testing.T, file string, data []byte) int {
 	off = skipTable(off) // key table
 	off += 8             // record count
 	off += 8 + 8 + 8     // src, dst, handle
-	if leUint32(data[off:]) == 0 {
-		t.Fatal("fixture's first edge-handle record carries no label")
+	if leUint32(data[off:]) != 0 {
+		return off + 4 // label count
 	}
-	return off + 4 // label count
+	// A record without a label: since rmp #3137 a relationship's properties are
+	// its slot's cells, so a Go-API relationship written per pair has a record
+	// of properties only. Its first property's key index is the table index.
+	off += 4 // label count (0)
+	if leUint32(data[off:]) == 0 {
+		t.Fatal("fixture's first edge-handle record carries neither a label nor a property")
+	}
+	return off + 4 // property count
 }
 
 func leUint32(b []byte) uint32 {

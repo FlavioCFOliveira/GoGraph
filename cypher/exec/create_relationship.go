@@ -185,15 +185,16 @@ func (op *CreateRelationship) Next(out *Row) (bool, error) {
 		return false, mErr
 	}
 
+	// Each property is written to THIS relationship only, by its handle: its
+	// value is the cell of the relationship's adjacency slot, the one home of an
+	// edge property (rmp #3137). A per-pair write would fan the value out onto
+	// every parallel relationship of the pair.
 	for _, p := range props {
-		if err := op.mutator.SetEdgeProperty(srcLabel, dstLabel, p.key, p.value); err != nil {
-			return false, fmt.Errorf("exec: CreateRelationship SetEdgeProperty %q: %w", p.key, err)
-		}
 		if err := op.mutator.SetEdgePropertyAt(srcLabel, dstLabel, instanceIdx, p.key, p.value); err != nil {
 			return false, fmt.Errorf("exec: CreateRelationship SetEdgePropertyAt %q: %w", p.key, err)
 		}
-		if err := op.mutator.SetEdgePropertyByHandle(srcLabel, dstLabel, handle, p.key, p.value); err != nil {
-			return false, fmt.Errorf("exec: CreateRelationship SetEdgePropertyByHandle %q: %w", p.key, err)
+		if err := setRelPropByHandleOrPair(op.mutator, srcLabel, dstLabel, handle, p.key, p.value); err != nil {
+			return false, fmt.Errorf("exec: CreateRelationship SetEdgeProperty %q: %w", p.key, err)
 		}
 	}
 
@@ -226,8 +227,8 @@ func (op *CreateRelationship) Next(out *Row) (bool, error) {
 	// in set.go, its whole-entity twin in set_all.go, remove.go, and the
 	// MERGE outer-target resolvers — so a standalone `SET r.k` / `REMOVE r.k`
 	// on a CREATE-bound variable mirrored its write into an ORPHAN by-handle
-	// bag keyed by the packing, while the read path routed exclusively to the
-	// real handle's bag and reported null: a silent lost write. And `id(r)`
+	// entry keyed by the packing, while the read path routed exclusively to the
+	// real handle and reported null: a silent lost write. And `id(r)`
 	// returns this field verbatim, so it disagreed with the `id(r)` the same
 	// relationship reports through MATCH.
 	//

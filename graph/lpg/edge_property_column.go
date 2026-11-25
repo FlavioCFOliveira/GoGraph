@@ -57,6 +57,8 @@ package lpg
 import (
 	"math"
 	"math/bits"
+	"sync/atomic"
+	"unsafe"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 )
@@ -104,7 +106,8 @@ type edgePropPayload struct {
 //	  (see [denseFillThreshold]); for a sparse-within-a-high-degree-node key it
 //	  drops the (length-P) absent value cells the dense backing would allocate.
 //
-// Exactly one of the typed backing slices is non-nil, selected by kind. The
+// The values live in one typed backing slice whose element type kind selects,
+// held type-erased in vptr, vlen and vcap (see edge_property_cells.go). The
 // physical representation is re-evaluated with hysteresis at each mutation (see
 // [edgePropColumn.reshaped]) so it tracks the actual current fill without
 // thrashing at the boundary.
@@ -112,44 +115,42 @@ type edgePropPayload struct {
 // A column is immutable once it is part of a published block; the mutation
 // helpers return a fresh column.
 type edgePropColumn struct {
-	// De-boxed scalar backings. Exactly one is used per column, by kind:
-	//   PropInt64   -> i64
-	//   PropFloat64 -> f64
-	//   PropBool    -> packed bits in boolBits (1 bit/slot)
-	//   date        -> days (int32 epoch-day), OR the frame-of-reference
-	//                  bit-packed form when packedDate is set; see dateKind below
-	//   PropString  -> str
+	// vptr, vlen and vcap hold the column's ONE value backing, type-erased: the
+	// base, length and capacity of a typed slice whose element type the kind
+	// derives ([backingOf]). Each kind's backing is read through its accessor
+	// ([edgePropColumn.nums], [edgePropColumn.days], [edgePropColumn.strs],
+	// [edgePropColumn.boxed]) and stored through the matching setter. The
+	// GC-safety, alignment and bounds contract is in edge_property_cells.go.
+	//
+	//   PropInt64   -> nums: the value, two's-complement, per slot
+	//   PropFloat64 -> nums: the value's IEEE-754 bits (math.Float64bits), per slot
+	//   PropBool    -> nums: packed bits, one per slot (DENSE only)
+	//   date        -> days (int32 epoch-day), OR nums holding the
+	//                  frame-of-reference bit-packed residuals when packedDate is
+	//                  set; see dateKind below
+	//   PropString  -> strs
 	//   PropBytes / PropList / collision spill -> boxed
 	//
 	// DENSE: length elements, indexed by slot. SPARSE: P elements, indexed by
 	// position in idx (the k-th element is the value of slot idx[k]). Bit-packed
-	// bool is never sparse (its break-even fill is ~0.06, see reshaped), so
-	// boolBits always has the dense, slot-indexed meaning.
-	// nums is the shared 8-byte-word backing for every POINTER-FREE scalar
-	// representation, of which a column uses exactly one:
-	//   PropInt64   -> the value, two's-complement, per slot
-	//   PropFloat64 -> the value's IEEE-754 bits (math.Float64bits), per slot
-	//   PropBool    -> packed bits, one per slot (DENSE only; bool is never sparse)
-	//   date        -> the frame-of-reference bit-packed residuals, when
-	//                  packedDate is set (see packed's former documentation below)
-	// They shared no bytes before sprint 339 (#2406) and cost four slice headers
-	// of which three were always nil: the audit of 2026-08-11 measured the whole
-	// struct at 240 B, instantiated once per (source node, property key), which
-	// is 34 B/edge at degree 8 and 144 B/edge at degree 2. Merging them is free
-	// because int64<->uint64 is the two's-complement identity and
-	// Float64bits/Float64frombits is an exact bijection including NaN payloads
-	// and negative zero.
-	nums  []uint64
-	days  []int32
-	str   []string
-	boxed []PropertyValue
+	// bool is never sparse (its break-even fill is ~0.06, see reshaped), so its
+	// nums backing always has the dense, slot-indexed meaning.
+	//
+	// The int64, float64, bool and packed-date backings shared one []uint64 from
+	// sprint 339 (#2406), because int64<->uint64 is the two's-complement identity
+	// and Float64bits/Float64frombits is an exact bijection including NaN
+	// payloads and negative zero. The four remaining slice headers, of which
+	// three were always nil, were erased into these 16 bytes by rmp #3155: the
+	// struct went from 176 B to 96 B, instantiated once per (source node,
+	// property key).
+	vptr unsafe.Pointer
 
 	// packed is the frame-of-reference (FOR) bit-packed form of a DENSE date
 	// column, produced by [edgePropCols.Compact] when the value range is narrow
 	// enough that bit-packing the (value - forMin) residuals costs fewer bytes
 	// than the 4 B/slot []int32 backing (see [maybePackDate]). When packedDate is
-	// set, days is nil and the value of slot i is forMin + the forWidth-bit
-	// residual at bit offset i*forWidth in packed (LSB-first within each uint64,
+	// set, the backing is nums, not days, and the value of slot i is forMin + the
+	// forWidth-bit residual at bit offset i*forWidth in it (LSB-first within each uint64,
 	// the same layout boolBits uses). The constant case forWidth == 0 (every
 	// present slot equals forMin) carries packed == nil. The packed form is a
 	// THIRD physical state layered on the dense representation: it is dense-only
@@ -183,6 +184,9 @@ type edgePropColumn struct {
 	// from every date before bit-packing). Meaningful only when packedDate is set.
 	forMin int32
 
+	// vlen and vcap are the length and capacity of the value backing at vptr.
+	vlen, vcap int32
+
 	kind PropertyKind
 
 	// forWidth is the number of bits each packed residual occupies. 0 ⇔ the
@@ -192,9 +196,10 @@ type edgePropColumn struct {
 	forWidth uint8
 
 	// packedDate selects the FOR bit-packed physical form for a DENSE date
-	// column: true ⇔ the value lives in packed (forMin/forWidth), days is nil;
-	// false ⇔ the ordinary representation (days for dense/sparse date columns, or
-	// a non-date kind). It is the unambiguous discriminator between a packed date
+	// column: true ⇔ the backing is nums holding the packed residuals
+	// (forMin/forWidth); false ⇔ the ordinary representation (days for
+	// dense/sparse date columns, or a non-date kind). With kind it selects the
+	// backing's element type ([backingOf]). It is the unambiguous discriminator between a packed date
 	// column and a constant-width-0 packed column (which has packed == nil), so a
 	// nil packed slice is never mistaken for "not packed".
 	packedDate bool
@@ -245,6 +250,26 @@ type edgePropCols struct {
 	// clear, in which case cols[i] is an ordinary self-describing column.
 	np  [maxSharedCols]int32
 	shr uint8
+	// hidx is the handle-to-slot index of the adjacency entry this block belongs
+	// to (rmp #3137, condition C6 of docs/design-edge-property-dedup-2026-11.md):
+	// the entry's handles in order, each beside its slot, so a
+	// by-handle read or write locates its slot by binary search instead of a
+	// linear scan of a hub's handle column.
+	//
+	// It lives inside the block, and therefore inside the immutable adjacency
+	// entry, so a reader resolves the handle, the slot and the cell from ONE
+	// entry version: the block is published by the same atomic store as the
+	// handle column it indexes. It is derived data, built lazily by the first
+	// lookup on an entry of at least [handleIndexMinDegree] slots and cached by
+	// compare-and-swap; the pointer is the only mutable word of a published
+	// block, which is why it is atomic. A rebuild that keeps the slots — every
+	// property write, through [edgePropCols.clone], and [edgePropCols.Compact] —
+	// carries it; a rebuild that moves slots — [edgePropCols.GrowSlot],
+	// [edgePropCols.GrowSlotWithValue], [edgePropCols.CompactSlot] — leaves it nil,
+	// so an append or a removal resets it. Every lookup verifies the slot it
+	// returns against the handle column, so an index can cost a fallback scan
+	// but can never name a wrong slot.
+	hidx atomic.Pointer[handleSlotIndex]
 }
 
 // --- adjlist.AuxColumn implementation -------------------------------------
@@ -450,14 +475,21 @@ func (c *edgePropCols) Compact() auxColumn {
 	if c == nil || len(c.cols) == 0 {
 		return c
 	}
+	// The freeze keeps the slots, so every block it returns keeps the
+	// handle-to-slot index (rmp #3137).
+	hidx := c.hidx.Load()
 	// A shared append buffer is materialised at exact length: the freeze pass
 	// releases its amortised-growth slack and its tie to later versions.
-	c = c.unshared(true)
+	if u := c.unshared(true); u != c {
+		u.hidx.Store(hidx)
+		c = u
+	}
 	var out *edgePropCols
 	ensureOut := func() {
 		if out == nil {
 			out = &edgePropCols{length: c.length, cols: make([]edgePropColumn, len(c.cols))}
 			copy(out.cols, c.cols)
+			out.hidx.Store(hidx)
 		}
 	}
 	for i := range c.cols {
@@ -676,6 +708,75 @@ func (b *edgePropColsBuilder) set(keyID PropertyKeyID, slot int, v PropertyValue
 	}
 }
 
+// clearSlot removes every property of slot, in every column, leaving the other
+// slots unchanged. A column it empties is dropped. It is the replace half of a
+// whole-instance write: the restore of an edgehandles.bin record, which REPLACES
+// its slot's property set (rmp #3137, condition C4), and the property half of
+// [Graph.RemoveEdgeInstanceByHandle]. A slot that carries nothing changes
+// nothing, and the builder stays unchanged when no slot was cleared.
+func (b *edgePropColsBuilder) clearSlot(slot int) {
+	b.clearSlotExcept(slot, nil)
+}
+
+// clearSlotExcept is [edgePropColsBuilder.clearSlot] leaving the cells of the
+// keys in keep in place: the replace half of a whole-instance write whose new
+// set names those keys, which the following sets overwrite where they stand.
+// Clearing them first would shift a sparse column's backing once to remove the
+// cell and once more to re-insert it, O(present cells) per key, which on a
+// source of degree d made a run of d replacements O(d²) (rmp #3137, measured
+// on the gograph restore: 7.9 s of 34.7 s in the sparse clear).
+func (b *edgePropColsBuilder) clearSlotExcept(slot int, keep []PropertyKeyID) {
+	kept := func(k PropertyKeyID) bool {
+		for _, x := range keep {
+			if x == k {
+				return true
+			}
+		}
+		return false
+	}
+	src := b.out
+	if src == nil {
+		src = b.base
+	}
+	if src == nil {
+		return
+	}
+	var tmp edgePropColumn
+	present := false
+	for i := range src.cols {
+		var col *edgePropColumn
+		if b.out == nil {
+			col = src.colAt(i, &tmp)
+		} else {
+			col = &src.cols[i]
+		}
+		if col.slotValid(slot) && !kept(src.cols[i].key) {
+			present = true
+			break
+		}
+	}
+	if !present {
+		return
+	}
+	if b.out == nil {
+		b.out = b.base.clone(b.length)
+	}
+	out := b.out
+	cleared := false
+	for i := range out.cols {
+		if kept(out.cols[i].key) || !out.cols[i].slotValid(slot) {
+			continue
+		}
+		b.own(i)
+		out.cols[i].clearSlot(slot)
+		out.cols[i] = out.cols[i].reshaped() // fill dropped: may demote to sparse
+		cleared = true
+	}
+	if cleared {
+		b.dropEmptyColumns()
+	}
+}
+
 // dropEmptyColumns is [edgePropCols.dropEmptyColumns] on the builder's private
 // block, compacting the ownership flags in step with the columns.
 func (b *edgePropColsBuilder) dropEmptyColumns() {
@@ -837,7 +938,12 @@ func (c *edgePropCols) clone(length int) *edgePropCols {
 	if c != nil && c.length > length {
 		out.length = c.length
 	}
-	if c == nil || len(c.cols) == 0 {
+	if c == nil {
+		return out
+	}
+	// A clone keeps the slots, so it keeps the handle-to-slot index (rmp #3137).
+	out.hidx.Store(c.hidx.Load())
+	if len(c.cols) == 0 {
 		return out
 	}
 	out.cols = make([]edgePropColumn, len(c.cols))
@@ -1055,7 +1161,7 @@ func (col *edgePropColumn) toSparse() edgePropColumn {
 			continue
 		}
 		out.idx = append(out.idx, int32(slot))
-		out.appendSparseValueFromDense(col, slot)
+		out.appendCellFrom(col, slot)
 	}
 	return out
 }
@@ -1091,72 +1197,66 @@ func (col *edgePropColumn) toDense() edgePropColumn {
 // future kind change routes through.
 func allocSparseBacking(col *edgePropColumn, kind PropertyKind, p int) {
 	switch kind {
-	case PropInt64:
-		col.nums = make([]uint64, 0, p)
-	case PropFloat64:
-		col.nums = make([]uint64, 0, p)
+	case PropInt64, PropFloat64:
+		col.setNums(make([]uint64, 0, p))
 	case dateKind:
-		col.days = make([]int32, 0, p)
+		col.setDays(make([]int32, 0, p))
 	case PropString:
-		col.str = make([]string, 0, p)
+		col.setStrs(make([]string, 0, p))
 	case PropBool:
 		// Unreachable: bool never goes sparse. A bit-packed bool has no compact
 		// COO value array; fall back to a per-present-slot bit word.
-		col.nums = make([]uint64, words(p))
+		col.setNums(make([]uint64, words(p)))
 	default:
-		col.boxed = make([]PropertyValue, 0, p)
+		col.setBoxed(make([]PropertyValue, 0, p))
 	}
 }
 
 // allocDenseBacking allocates the slot-indexed typed backing of length n.
 func allocDenseBacking(col *edgePropColumn, kind PropertyKind, n int) {
 	switch kind {
-	case PropInt64:
-		col.nums = make([]uint64, n)
-	case PropFloat64:
-		col.nums = make([]uint64, n)
+	case PropInt64, PropFloat64:
+		col.setNums(make([]uint64, n))
 	case PropBool:
-		col.nums = make([]uint64, words(n))
+		col.setNums(make([]uint64, words(n)))
 	case dateKind:
-		col.days = make([]int32, n)
+		col.setDays(make([]int32, n))
 	case PropString:
-		col.str = make([]string, n)
+		col.setStrs(make([]string, n))
 	default:
-		col.boxed = make([]PropertyValue, n)
-	}
-}
-
-// appendSparseValueFromDense appends the value of dense slot `slot` of src to the
-// receiver's compacted sparse backing (the receiver being built by toSparse).
-func (col *edgePropColumn) appendSparseValueFromDense(src *edgePropColumn, slot int) {
-	switch col.kind {
-	case PropInt64:
-		col.nums = append(col.nums, src.nums[slot])
-	case PropFloat64:
-		col.nums = append(col.nums, src.nums[slot])
-	case dateKind:
-		col.days = append(col.days, src.days[slot])
-	case PropString:
-		col.str = append(col.str, src.str[slot])
-	default:
-		col.boxed = append(col.boxed, src.boxed[slot])
+		col.setBoxed(make([]PropertyValue, n))
 	}
 }
 
 // scatterDenseValueFromSparse writes the k-th sparse value of src to dense slot s
 // of the receiver (the receiver being built by toDense).
 func (col *edgePropColumn) scatterDenseValueFromSparse(src *edgePropColumn, k, s int) {
-	switch col.kind {
-	case PropInt64:
-		col.nums[s] = src.nums[k]
-	case PropFloat64:
-		col.nums[s] = src.nums[k]
-	case dateKind:
-		col.days[s] = src.days[k]
-	case PropString:
-		col.str[s] = src.str[k]
+	switch col.backing() {
+	case backingNums:
+		col.nums()[s] = src.nums()[k]
+	case backingDays:
+		col.days()[s] = src.days()[k]
+	case backingStrs:
+		col.strs()[s] = src.strs()[k]
 	default:
-		col.boxed[s] = src.boxed[k]
+		col.boxed()[s] = src.boxed()[k]
+	}
+}
+
+// appendCellFrom appends cell k of src's value backing to the receiver's
+// backing. Both columns have the same kind and neither is FOR-packed. toSparse
+// uses it to copy dense slot k into the compacted backing it builds, and
+// compactedSparse to copy the surviving entries in order.
+func (col *edgePropColumn) appendCellFrom(src *edgePropColumn, k int) {
+	switch col.backing() {
+	case backingNums:
+		col.setNums(append(col.nums(), src.nums()[k]))
+	case backingDays:
+		col.setDays(append(col.days(), src.days()[k]))
+	case backingStrs:
+		col.setStrs(append(col.strs(), src.strs()[k]))
+	default:
+		col.setBoxed(append(col.boxed(), src.boxed()[k]))
 	}
 }
 
@@ -1224,20 +1324,7 @@ func newColumn(key PropertyKeyID, kind PropertyKind, length int) edgePropColumn 
 		return col
 	}
 	col := edgePropColumn{key: key, kind: kind, length: length}
-	switch kind {
-	case PropInt64:
-		col.nums = make([]uint64, length)
-	case PropFloat64:
-		col.nums = make([]uint64, length)
-	case PropBool:
-		col.nums = make([]uint64, words(length))
-	case dateKind:
-		col.days = make([]int32, length)
-	case PropString:
-		col.str = make([]string, length)
-	default: // PropBytes, PropList, and any collision spill.
-		col.boxed = make([]PropertyValue, length)
-	}
+	allocDenseBacking(&col, kind, length)
 	// A multi-slot DENSE column created for a single live slot starts mostly
 	// absent: allocate the validity bitmap so the other slots read null. A
 	// length-1 column is dense and keeps valid nil.
@@ -1263,19 +1350,15 @@ func (col *edgePropColumn) cloneCol() edgePropColumn {
 		return col.unpackedDate() // fresh dense []int32 column, nothing aliased
 	}
 	out := *col
-	switch col.kind {
-	case PropInt64:
-		out.nums = cloneU64(col.nums)
-	case PropFloat64:
-		out.nums = cloneU64(col.nums)
-	case PropBool:
-		out.nums = cloneU64(col.nums)
-	case dateKind:
-		out.days = cloneI32(col.days)
-	case PropString:
-		out.str = cloneStr(col.str)
+	switch col.backing() {
+	case backingNums:
+		out.setNums(cloneU64(col.nums()))
+	case backingDays:
+		out.setDays(cloneI32(col.days()))
+	case backingStrs:
+		out.setStrs(cloneStr(col.strs()))
 	default:
-		out.boxed = cloneBoxed(col.boxed)
+		out.setBoxed(cloneBoxed(col.boxed()))
 	}
 	out.valid = cloneU64(col.valid)
 	out.idx = cloneI32Idx(col.idx)
@@ -1290,21 +1373,7 @@ func (col *edgePropColumn) hasSlack() bool {
 	if !col.sparse {
 		return false
 	}
-	if cap(col.idx) > len(col.idx) {
-		return true
-	}
-	switch col.kind {
-	case PropInt64:
-		return cap(col.nums) > len(col.nums)
-	case PropFloat64:
-		return cap(col.nums) > len(col.nums)
-	case dateKind:
-		return cap(col.days) > len(col.days)
-	case PropString:
-		return cap(col.str) > len(col.str)
-	default:
-		return cap(col.boxed) > len(col.boxed)
-	}
+	return cap(col.idx) > len(col.idx) || col.vcap > col.vlen
 }
 
 // compactBacking returns a copy of the sparse column with idx and the value
@@ -1313,17 +1382,15 @@ func (col *edgePropColumn) hasSlack() bool {
 func (col *edgePropColumn) compactBacking() edgePropColumn {
 	out := *col
 	out.idx = exactI32(col.idx)
-	switch col.kind {
-	case PropInt64:
-		out.nums = exactU64(col.nums)
-	case PropFloat64:
-		out.nums = exactU64(col.nums)
-	case dateKind:
-		out.days = exactI32Vals(col.days)
-	case PropString:
-		out.str = exactStr(col.str)
+	switch col.backing() {
+	case backingNums:
+		out.setNums(exactU64(col.nums()))
+	case backingDays:
+		out.setDays(exactI32Vals(col.days()))
+	case backingStrs:
+		out.setStrs(exactStr(col.strs()))
 	default:
-		out.boxed = exactBoxed(col.boxed)
+		out.setBoxed(exactBoxed(col.boxed()))
 	}
 	return out
 }
@@ -1357,20 +1424,7 @@ func (col *edgePropColumn) grown(oldLen int) edgePropColumn {
 		return out.reshaped()
 	}
 	out := edgePropColumn{key: col.key, kind: col.kind, length: newLen}
-	switch col.kind {
-	case PropInt64:
-		out.nums = growU64(col.nums, newLen)
-	case PropFloat64:
-		out.nums = growU64(col.nums, newLen)
-	case PropBool:
-		out.nums = growU64(col.nums, words(newLen))
-	case dateKind:
-		out.days = growI32(col.days, newLen)
-	case PropString:
-		out.str = growStr(col.str, newLen)
-	default:
-		out.boxed = growBoxed(col.boxed, newLen)
-	}
+	out.growCellsFrom(col, newLen)
 	out.valid = col.materialiseValidity(oldLen, newLen)
 	return out.reshaped()
 }
@@ -1396,20 +1450,7 @@ func (col *edgePropColumn) grownTo(newLen int) edgePropColumn {
 		return out.reshaped()
 	}
 	out := edgePropColumn{key: col.key, kind: col.kind, length: newLen}
-	switch col.kind {
-	case PropInt64:
-		out.nums = growU64(col.nums, newLen)
-	case PropFloat64:
-		out.nums = growU64(col.nums, newLen)
-	case PropBool:
-		out.nums = growU64(col.nums, words(newLen))
-	case dateKind:
-		out.days = growI32(col.days, newLen)
-	case PropString:
-		out.str = growStr(col.str, newLen)
-	default:
-		out.boxed = growBoxed(col.boxed, newLen)
-	}
+	out.growCellsFrom(col, newLen)
 	// Every added slot in [col.length, newLen) is absent. Materialise a bitmap
 	// that preserves the existing presence and clears the added slots.
 	v := make([]uint64, words(newLen))
@@ -1424,6 +1465,24 @@ func (col *edgePropColumn) grownTo(newLen int) edgePropColumn {
 	// Added slots stay clear (absent) — no action needed.
 	out.valid = v
 	return out.reshaped()
+}
+
+// growCellsFrom stores in the receiver a fresh dense value backing for newLen
+// slots holding a copy of src's cells: src's slots keep their values, and the
+// added slots are zero. src is a plain dense column of the receiver's kind.
+func (col *edgePropColumn) growCellsFrom(src *edgePropColumn, newLen int) {
+	switch col.kind {
+	case PropInt64, PropFloat64:
+		col.setNums(growU64(src.nums(), newLen))
+	case PropBool:
+		col.setNums(growU64(src.nums(), words(newLen)))
+	case dateKind:
+		col.setDays(growI32(src.days(), newLen))
+	case PropString:
+		col.setStrs(growStr(src.strs(), newLen))
+	default:
+		col.setBoxed(growBoxed(src.boxed(), newLen))
+	}
 }
 
 // materialiseValidity returns the validity bitmap for a column grown from oldLen
@@ -1516,9 +1575,9 @@ func (col *edgePropColumn) grownWithValue(oldLen int, v PropertyValue, days int3
 		// A bit-packed bool column must NEVER be sparsified. The sparse
 		// representation has no compact COO value array for a bit-packed value —
 		// [allocSparseBacking] falls back to a per-present-slot bit word,
-		// [appendSparseValueFromDense] has no bool case at all (it would read the
-		// nil boxed backing), and the sparse READ path assumes a bool column is
-		// dense ([edgePropColumn.slotValue]: "bool is never sparse, so i == slot").
+		// [edgePropColumn.appendCellFrom] copies whole elements, not bits, and the
+		// sparse READ path assumes a bool column is dense
+		// ([edgePropColumn.slotValue]: "bool is never sparse, so i == slot").
 		// Before this guard a fused append whose target key already had a DENSE
 		// bool column on the same source PANICKED with an index-out-of-range inside
 		// toSparse, reachable from the public [Graph.AddEdgeLabeledWithProperty] on
@@ -1620,17 +1679,17 @@ func (col *edgePropColumn) tailAppendSparse(slotIdx int32, v PropertyValue, days
 	switch col.kind {
 	case PropInt64:
 		i, _ := v.Int64()
-		col.nums = append(col.nums, uint64(i))
+		col.setNums(append(col.nums(), uint64(i)))
 	case PropFloat64:
 		f, _ := v.Float64()
-		col.nums = append(col.nums, math.Float64bits(f))
+		col.setNums(append(col.nums(), math.Float64bits(f)))
 	case dateKind:
-		col.days = append(col.days, days)
+		col.setDays(append(col.days(), days))
 	case PropString:
 		s, _ := v.String()
-		col.str = append(col.str, s)
+		col.setStrs(append(col.strs(), s))
 	default:
-		col.boxed = append(col.boxed, v)
+		col.setBoxed(append(col.boxed(), v))
 	}
 }
 
@@ -1669,18 +1728,16 @@ func (col *edgePropColumn) compacted(idx int) edgePropColumn {
 	n := col.length
 	out := edgePropColumn{key: col.key, kind: col.kind, length: n - 1}
 	switch col.kind {
-	case PropInt64:
-		out.nums = spliceU64(col.nums, idx)
-	case PropFloat64:
-		out.nums = spliceU64(col.nums, idx)
+	case PropInt64, PropFloat64:
+		out.setNums(spliceU64(col.nums(), idx))
 	case PropBool:
-		out.nums = spliceBits(col.nums, idx, n)
+		out.setNums(spliceBits(col.nums(), idx, n))
 	case dateKind:
-		out.days = spliceI32(col.days, idx)
+		out.setDays(spliceI32(col.days(), idx))
 	case PropString:
-		out.str = spliceStr(col.str, idx)
+		out.setStrs(spliceStr(col.strs(), idx))
 	default:
-		out.boxed = spliceBoxed(col.boxed, idx)
+		out.setBoxed(spliceBoxed(col.boxed(), idx))
 	}
 	if col.valid != nil {
 		out.valid = spliceBits(col.valid, idx, n)
@@ -1710,27 +1767,9 @@ func (col *edgePropColumn) compactedSparse(idx int) edgePropColumn {
 		default:
 			out.idx = append(out.idx, slot) // below idx: unchanged
 		}
-		out.appendSparseValueFromSparse(col, k)
+		out.appendCellFrom(col, k)
 	}
 	return out
-}
-
-// appendSparseValueFromSparse appends src's k-th sparse value to the receiver's
-// sparse backing (used by compactedSparse, which copies surviving entries in
-// order).
-func (col *edgePropColumn) appendSparseValueFromSparse(src *edgePropColumn, k int) {
-	switch col.kind {
-	case PropInt64:
-		col.nums = append(col.nums, src.nums[k])
-	case PropFloat64:
-		col.nums = append(col.nums, src.nums[k])
-	case dateKind:
-		col.days = append(col.days, src.days[k])
-	case PropString:
-		col.str = append(col.str, src.str[k])
-	default:
-		col.boxed = append(col.boxed, src.boxed[k])
-	}
 }
 
 // setSlot records v on the slot in place (the column must already be cloned for
@@ -1747,28 +1786,7 @@ func (col *edgePropColumn) setSlot(slot int, v PropertyValue, days int32) {
 		col.setSlotSparse(slot, v, days)
 		return
 	}
-	switch col.kind {
-	case PropInt64:
-		i, _ := v.Int64()
-		col.nums[slot] = uint64(i)
-	case PropFloat64:
-		f, _ := v.Float64()
-		col.nums[slot] = math.Float64bits(f)
-	case PropBool:
-		b, _ := v.Bool()
-		if b {
-			col.nums[slot>>6] |= 1 << (uint(slot) & 63)
-		} else {
-			col.nums[slot>>6] &^= 1 << (uint(slot) & 63)
-		}
-	case dateKind:
-		col.days[slot] = days
-	case PropString:
-		s, _ := v.String()
-		col.str[slot] = s
-	default:
-		col.boxed[slot] = v
-	}
+	col.writeCell(slot, v, days)
 	col.markValid(slot)
 }
 
@@ -1777,29 +1795,38 @@ func (col *edgePropColumn) setSlot(slot int, v PropertyValue, days int32) {
 func (col *edgePropColumn) setSlotSparse(slot int, v PropertyValue, days int32) {
 	pos, present := col.sparsePos(slot)
 	if present {
-		col.overwriteSparseValue(pos, v, days)
+		col.writeCell(pos, v, days)
 		return
 	}
 	col.idx = insertI32(col.idx, pos, int32(slot))
 	col.insertSparseValue(pos, v, days)
 }
 
-// overwriteSparseValue replaces the value at position pos of the sparse backing.
-func (col *edgePropColumn) overwriteSparseValue(pos int, v PropertyValue, days int32) {
+// writeCell writes v into cell i of the value backing, in the kind's de-boxed
+// form. days carries the pre-classified epoch-day of a date column and is
+// ignored for other kinds. A bit-packed bool column is always dense, so its
+// cell i is bit i, the slot's bit.
+func (col *edgePropColumn) writeCell(i int, v PropertyValue, days int32) {
 	switch col.kind {
 	case PropInt64:
-		i, _ := v.Int64()
-		col.nums[pos] = uint64(i)
+		n, _ := v.Int64()
+		col.nums()[i] = uint64(n)
 	case PropFloat64:
 		f, _ := v.Float64()
-		col.nums[pos] = math.Float64bits(f)
+		col.nums()[i] = math.Float64bits(f)
+	case PropBool:
+		if b, _ := v.Bool(); b {
+			col.nums()[i>>6] |= 1 << (uint(i) & 63)
+		} else {
+			col.nums()[i>>6] &^= 1 << (uint(i) & 63)
+		}
 	case dateKind:
-		col.days[pos] = days
+		col.days()[i] = days
 	case PropString:
 		s, _ := v.String()
-		col.str[pos] = s
+		col.strs()[i] = s
 	default:
-		col.boxed[pos] = v
+		col.boxed()[i] = v
 	}
 }
 
@@ -1809,17 +1836,17 @@ func (col *edgePropColumn) insertSparseValue(pos int, v PropertyValue, days int3
 	switch col.kind {
 	case PropInt64:
 		i, _ := v.Int64()
-		col.nums = insertU64(col.nums, pos, uint64(i))
+		col.setNums(insertU64(col.nums(), pos, uint64(i)))
 	case PropFloat64:
 		f, _ := v.Float64()
-		col.nums = insertU64(col.nums, pos, math.Float64bits(f))
+		col.setNums(insertU64(col.nums(), pos, math.Float64bits(f)))
 	case dateKind:
-		col.days = insertI32(col.days, pos, days)
+		col.setDays(insertI32(col.days(), pos, days))
 	case PropString:
 		s, _ := v.String()
-		col.str = insertStr(col.str, pos, s)
+		col.setStrs(insertStr(col.strs(), pos, s))
 	default:
-		col.boxed = insertBoxed(col.boxed, pos, v)
+		col.setBoxed(insertBoxed(col.boxed(), pos, v))
 	}
 }
 
@@ -1847,10 +1874,11 @@ func (col *edgePropColumn) clearSlot(slot int) {
 	col.valid[slot>>6] &^= 1 << (uint(slot) & 63)
 	// Drop the slot's string reference so it can be GC'd; the value is now
 	// don't-care and keeping a dead string pointer would defeat the memory win.
-	if col.kind == PropString {
-		col.str[slot] = ""
-	} else if col.boxed != nil {
-		col.boxed[slot] = PropertyValue{}
+	switch col.backing() {
+	case backingStrs:
+		col.strs()[slot] = ""
+	case backingBoxed:
+		col.boxed()[slot] = PropertyValue{}
 	}
 }
 
@@ -1863,17 +1891,15 @@ func (col *edgePropColumn) clearSlotSparse(slot int) {
 		return
 	}
 	col.idx = removeI32(col.idx, pos)
-	switch col.kind {
-	case PropInt64:
-		col.nums = removeU64(col.nums, pos)
-	case PropFloat64:
-		col.nums = removeU64(col.nums, pos)
-	case dateKind:
-		col.days = removeI32(col.days, pos)
-	case PropString:
-		col.str = removeStr(col.str, pos)
+	switch col.backing() {
+	case backingNums:
+		col.setNums(removeU64(col.nums(), pos))
+	case backingDays:
+		col.setDays(removeI32(col.days(), pos))
+	case backingStrs:
+		col.setStrs(removeStr(col.strs(), pos))
 	default:
-		col.boxed = removeBoxed(col.boxed, pos)
+		col.setBoxed(removeBoxed(col.boxed(), pos))
 	}
 }
 
@@ -1922,12 +1948,16 @@ func (col *edgePropColumn) slotValid(slot int) bool {
 // idx (or absent when the slot is not in idx). Presence reuses slotValid, so the
 // bounds and bitmap reasoning live in exactly one place.
 func (col *edgePropColumn) backingIndex(slot int) (int, bool) {
+	if col.sparse {
+		// One search answers both presence and position; slotValid would run it
+		// a second time.
+		if slot < 0 || slot >= col.length {
+			return 0, false
+		}
+		return col.sparsePos(slot)
+	}
 	if !col.slotValid(slot) {
 		return 0, false
-	}
-	if col.sparse {
-		pos, _ := col.sparsePos(slot) // present (slotValid true) ⇒ found
-		return pos, true
 	}
 	return slot, true
 }
@@ -1941,12 +1971,12 @@ func (col *edgePropColumn) slotValue(slot int) (PropertyValue, bool) {
 	}
 	switch col.kind {
 	case PropInt64:
-		return Int64Value(int64(col.nums[i])), true
+		return Int64Value(int64(cellAt[uint64](col, i))), true
 	case PropFloat64:
-		return Float64Value(math.Float64frombits(col.nums[i])), true
+		return Float64Value(math.Float64frombits(cellAt[uint64](col, i))), true
 	case PropBool:
 		// bool is never sparse, so i == slot here.
-		return BoolValue(col.nums[i>>6]&(1<<(uint(i)&63)) != 0), true
+		return BoolValue(cellAt[uint64](col, i>>6)&(1<<(uint(i)&63)) != 0), true
 	case dateKind:
 		if col.packedDate {
 			// FOR bit-packed dense date column: the packed form is dense and
@@ -1957,15 +1987,15 @@ func (col *edgePropColumn) slotValue(slot int) (PropertyValue, bool) {
 			// the read is byte-identical to the plain form.
 			ed := col.forMin
 			if col.forWidth != 0 {
-				ed += int32(unpackResidualLSB(col.nums, i, col.forWidth))
+				ed += int32(unpackResidualLSB(col.nums(), i, col.forWidth))
 			}
 			return StringValue(epochDayToString(ed)), true
 		}
-		return StringValue(epochDayToString(col.days[i])), true
+		return StringValue(epochDayToString(cellAt[int32](col, i))), true
 	case PropString:
-		return StringValue(col.str[i]), true
+		return StringValue(cellAt[string](col, i)), true
 	default:
-		return col.boxed[i], true
+		return cellAt[PropertyValue](col, i), true
 	}
 }
 
@@ -2362,7 +2392,7 @@ const (
 // constant case (every present value equal, width 0) carries packed == nil and
 // reads back as forMin with no packed allocation at all.
 func (col *edgePropColumn) maybePackDate() (edgePropColumn, bool) {
-	if col.kind != dateKind || col.sparse || col.packedDate || col.days == nil {
+	if col.kind != dateKind || col.sparse || col.packedDate || col.days() == nil {
 		return *col, false // not a plain dense date column
 	}
 	if col.length < minPackLength {
@@ -2396,7 +2426,7 @@ func (col *edgePropColumn) maybePackDate() (edgePropColumn, bool) {
 	if width == 0 {
 		return out, true // constant column: packed stays nil, reads return forMin
 	}
-	out.nums = packResidualsLSB(col.days, col.length, mn, width, col.slotValid)
+	out.setNums(packResidualsLSB(col.days(), col.length, mn, width, col.slotValid))
 	return out, true
 }
 
@@ -2406,11 +2436,12 @@ func (col *edgePropColumn) maybePackDate() (edgePropColumn, bool) {
 // validity bitmap via slotValid so absent slots' don't-care cells never widen the
 // range.
 func (col *edgePropColumn) presentDateRange() (mn, mx int32, found bool) {
+	days := col.days()
 	for slot := 0; slot < col.length; slot++ {
 		if !col.slotValid(slot) {
 			continue
 		}
-		v := col.days[slot]
+		v := days[slot]
 		if !found {
 			mn, mx, found = v, v, true
 			continue
@@ -2445,22 +2476,24 @@ func (col *edgePropColumn) unpackedDate() edgePropColumn {
 		kind:   dateKind,
 		length: col.length,
 		valid:  cloneU64(col.valid),
-		days:   make([]int32, col.length),
 	}
+	days := make([]int32, col.length)
+	out.setDays(days)
 	if col.forWidth == 0 {
 		// Constant column: every present slot equals forMin. Absent slots are
 		// don't-care; writing forMin everywhere is harmless (validity gates reads)
 		// and keeps the backing uniform.
-		for slot := 0; slot < col.length; slot++ {
-			out.days[slot] = col.forMin
+		for slot := range days {
+			days[slot] = col.forMin
 		}
 		return out
 	}
-	for slot := 0; slot < col.length; slot++ {
+	packed := col.nums()
+	for slot := range days {
 		if !col.slotValid(slot) {
 			continue // leave absent slots at the zero value
 		}
-		out.days[slot] = col.forMin + int32(unpackResidualLSB(col.nums, slot, col.forWidth))
+		days[slot] = col.forMin + int32(unpackResidualLSB(packed, slot, col.forWidth))
 	}
 	return out
 }

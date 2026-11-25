@@ -919,6 +919,10 @@ func (g *Graph[N, W]) releaseWriterSnapshot(w *writeCtx) {
 		return
 	}
 	g.writeTx.CompareAndSwap(w, nil)
+	// Detached BEFORE the slot is released (rmp #3141): once released, the slot
+	// may belong to another reader, whose revocation must not doom this
+	// finished transaction.
+	w.revoker = nil
 	g.horizon.Leave(w.snap.slot)
 	// BEFORE the state is recycled: the id is read off w, and after releaseWriteCtx
 	// another bracket may already own it (rmp #2312).

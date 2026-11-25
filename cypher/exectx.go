@@ -526,6 +526,12 @@ func (e *Engine) beginTxSession(ctx context.Context, sess *lpg.Session[string, f
 	} else {
 		tx.wtx = tx.eng.g.BeginVersionedTx()
 	}
+	// REVOCABLE (rmp #3141): an explicit transaction can stay open across client
+	// round-trips, so it is the retention budget's main subject. Every statement is
+	// validated after its rows are materialised (see [ExplicitTx.Exec]), and once
+	// revoked the transaction's WriteTx.Err reports ErrSnapshotTooOld, so COMMIT
+	// rolls it back like a serialization conflict.
+	tx.eng.g.MarkTxRevocable(tx.wtx)
 	cmetrics.IncCounter("cypher.BeginTx.opened", 1)
 	return tx, nil
 }
@@ -751,6 +757,15 @@ func (tx *ExplicitTx) Exec(query string, params map[string]expr.Value) (res *Res
 		tx.failed = true
 		return nil, &ErrStatementPipeline{Err: stmtErr}
 	}
+	// Validated AFTER the rows were materialised (rmp #3141): a read-only statement
+	// writes nothing, so nothing else would notice that the transaction's snapshot
+	// was revoked and its rows may postdate it.
+	if serr := tx.wtx.Err(); errors.Is(serr, lpg.ErrSnapshotTooOld) {
+		_ = r.Close()
+		tx.failed = true
+		cmetrics.IncCounter("cypher.snapshotTooOld", 1)
+		return nil, &ErrStatementPipeline{Err: serr}
+	}
 	if prof != nil {
 		// The plan-time advisories every prefixed statement carries; see
 		// [Engine.runPlanPrefixed].
@@ -869,7 +884,12 @@ func (tx *ExplicitTx) Commit() (err error) {
 		// NULL violation and the fsync failure below, so none of its eager writes
 		// survive the barrier.
 		if cerr := tx.wtx.Err(); cerr != nil {
-			cmetrics.IncCounter("cypher.ExplicitTx.serializationConflicts", 1)
+			if errors.Is(cerr, lpg.ErrSnapshotTooOld) {
+				// Revoked by the retention budget (rmp #3141), not a conflict.
+				cmetrics.IncCounter("cypher.snapshotTooOld", 1)
+			} else {
+				cmetrics.IncCounter("cypher.ExplicitTx.serializationConflicts", 1)
+			}
 			conflictErr = cerr
 			if undoOK := tx.rollbackInBarrierLocked(); !undoOK {
 				conflictErr = wrapUndoFailure(conflictErr)

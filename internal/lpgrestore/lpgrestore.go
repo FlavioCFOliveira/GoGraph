@@ -17,7 +17,17 @@
 //   - [RestoreEdgeHandle]: the per-handle relationship type and property
 //     restore of lpg.Graph, called by the edge-handle applier of
 //     internal/snaprestore, which store/snapshot ApplyEdgeHandlesToGraph and
-//     the streamed restore use (rmp #3135).
+//     the streamed restore use (rmp #3135);
+//   - [RestoreEdgeHandleSlots]: the per-source restore of edgehandles.bin
+//     property sets onto adjacency slots (rmp #3137);
+//   - [WriteEdgePropertyCompat] and [ClearEdgeSlotProperties]: the writes the
+//     replay of a history written before rmp #3138 needs, called by
+//     store/recovery (rmp #3138).
+//   - [ReplayEdgeLabelByHandle] and [ReplayRemoveEdgeInstanceByHandle]: the
+//     by-handle type write and instance removal of the WAL replay, called by
+//     store/recovery. They do not refuse a handle no slot carries, as the live
+//     writes do with lpg.ErrEdgeHandleNotFound, so a store whose log holds such
+//     a frame replays as it did before that refusal existed (rmp #3137).
 //
 // Each caller lives in another package and cannot name an unexported method.
 // Go's internal-package rule makes this package importable only from inside the
@@ -63,9 +73,28 @@ type EdgeProperty[V any] struct {
 	Dst   graph.NodeID
 }
 
+// SlotTarget selects the slots of a pair a per-pair edge property restore
+// writes. The zero value selects every slot of the pair: the v1 rule.
+//
+// It is a plain value: safe to copy and to read concurrently.
+type SlotTarget struct {
+	// MintedAbove is the largest stable handle the restored image's csr.bin
+	// carries. Restoring a slot that carried no handle, the CSR apply mints a
+	// fresh one above every handle of the image, so with HandlelessOnly a slot
+	// whose handle exceeds MintedAbove is one that carried none when the
+	// snapshot was written.
+	MintedAbove uint64
+	// HandlelessOnly restricts the restore to the slots that carried no stable
+	// handle when the snapshot was written: handle 0, or a handle above
+	// MintedAbove. It is the rule of a version-6 properties.bin, whose edge
+	// records describe those slots alone (rmp #3138).
+	HandlelessOnly bool
+}
+
 // restore holds the registered implementation, a
-// func(g any, src graph.NodeID, props []EdgeProperty[V]) error. Written once by
-// [Register] during package initialisation; read-only afterwards.
+// func(g any, src graph.NodeID, props []EdgeProperty[V], target SlotTarget) error.
+// Written once by [Register] during package initialisation; read-only
+// afterwards.
 var restore any
 
 // Register installs fn as the restore implementation. graph/lpg calls it once,
@@ -81,21 +110,25 @@ func Register(fn any) {
 
 // RestoreEdgeProperties applies props, in order, to the edges out of src in g,
 // with the result of one lpg.Graph.SetEdgeProperty per element in the same
-// order, and publishes them as one write. g must be an *lpg.Graph. It returns
-// the implementation's error: a refusal wrapping lpg.ErrDirectWriteConflict
-// while another transaction holds an uncommitted write on src's adjacency.
+// order, and publishes them as one write. g must be an *lpg.Graph. An element
+// writes the slots of its pair target selects: every slot, or with
+// [SlotTarget.HandlelessOnly] only those that carried no stable handle when
+// the snapshot was written, the restore of a version-6 properties.bin, which
+// holds edge records for those slots alone (rmp #3138). It returns the implementation's
+// error: a refusal wrapping lpg.ErrDirectWriteConflict while another
+// transaction holds an uncommitted write on src's adjacency.
 //
 // A missing registration or a mismatched value type is a programming error and
 // panics: with graph/lpg linked in, its init has always registered before any
 // caller runs.
 //
 // Safe for concurrent use.
-func RestoreEdgeProperties[V any](g any, src graph.NodeID, props []EdgeProperty[V]) error {
-	fn, ok := restore.(func(any, graph.NodeID, []EdgeProperty[V]) error)
+func RestoreEdgeProperties[V any](g any, src graph.NodeID, props []EdgeProperty[V], target SlotTarget) error {
+	fn, ok := restore.(func(any, graph.NodeID, []EdgeProperty[V], SlotTarget) error)
 	if !ok {
 		panic(fmt.Sprintf("lpgrestore: no restore registered for value type %T", *new(V)))
 	}
-	return fn(g, src, props)
+	return fn(g, src, props, target)
 }
 
 // EdgeSlotRelType is one per-slot relationship type assignment: Name on the
@@ -273,4 +306,164 @@ func RestoreEdgeHandle[V any](g any, src, dst graph.NodeID, handle uint64, label
 		panic(fmt.Sprintf("lpgrestore: no per-handle restore registered for value type %T", *new(V)))
 	}
 	return fn(g, src, dst, handle, labels, props)
+}
+
+// EdgeHandleSlot is the property set of one edgehandles.bin record: Props on
+// the slot carrying Handle among the edges from the call's source node to Dst.
+// V is lpg.PropertyValue.
+//
+// It is a plain value: safe to copy and to read concurrently, not to mutate
+// while another goroutine reads it.
+type EdgeHandleSlot[V any] struct {
+	Props  []EdgeHandleProperty[V]
+	Dst    graph.NodeID
+	Handle uint64
+}
+
+// edgeHandleSlots holds the registered per-source slot restore, a
+// func(g any, src graph.NodeID, recs []EdgeHandleSlot[V], countMixed bool) (int, int, error).
+// Written once by [RegisterEdgeHandleSlots] during package initialisation;
+// read-only afterwards.
+var edgeHandleSlots any
+
+// RegisterEdgeHandleSlots installs fn as the per-source slot restore. graph/lpg
+// calls it once, from an init function. A second registration is a programming
+// error and panics. It is not safe for concurrent use; it is meant for package
+// initialisation only.
+func RegisterEdgeHandleSlots(fn any) {
+	if edgeHandleSlots != nil {
+		panic("lpgrestore: RegisterEdgeHandleSlots called twice")
+	}
+	edgeHandleSlots = fn
+}
+
+// RestoreEdgeHandleSlots applies recs, all of source src, to g, which must be an
+// *lpg.Graph: each record REPLACES the property set of the slot its handle names
+// (rmp #3137), and the whole of recs is published as one write. It returns the
+// number of records whose handle named no slot of src towards their Dst; with
+// countMixed, the number of pairs of src that hold both a slot a record of recs
+// named and a slot none named (the mixed pairs of condition C4, rmp #3138),
+// else 0; and the implementation's error: a property key longer than
+// lpg.MaxTokenLen, refused before any state changes, or a refusal wrapping
+// lpg.ErrDirectWriteConflict while another transaction holds an uncommitted
+// write on src's adjacency.
+//
+// A missing registration or a mismatched value type is a programming error and
+// panics: with graph/lpg linked in, its init has always registered before any
+// caller runs.
+//
+// Safe for concurrent use.
+func RestoreEdgeHandleSlots[V any](g any, src graph.NodeID, recs []EdgeHandleSlot[V], countMixed bool) (missing, mixed int, err error) {
+	fn, ok := edgeHandleSlots.(func(any, graph.NodeID, []EdgeHandleSlot[V], bool) (int, int, error))
+	if !ok {
+		panic(fmt.Sprintf("lpgrestore: no slot restore registered for value type %T", *new(V)))
+	}
+	return fn(g, src, recs, countMixed)
+}
+
+// compatWrite and compatClear hold the registered compatibility writes, a
+// func(g any, srcID, dstID graph.NodeID, key string, value V, del bool,
+// recorded func(uint64) bool) error and a
+// func(g any, srcID, dstID graph.NodeID, handle uint64) (bool, error). Written
+// once by [RegisterCompat] during package initialisation; read-only afterwards.
+var compatWrite, compatClear any
+
+// RegisterCompat installs the compatibility writes. graph/lpg calls it once,
+// from an init function. A second registration is a programming error and
+// panics. It is not safe for concurrent use; it is meant for package
+// initialisation only.
+func RegisterCompat(write, clearSlot any) {
+	if compatWrite != nil {
+		panic("lpgrestore: RegisterCompat called twice")
+	}
+	compatWrite, compatClear = write, clearSlot
+}
+
+// WriteEdgePropertyCompat applies the per-pair property write (del false) or
+// removal (del true) of key on the edges from srcID to dstID in g, an
+// *lpg.Graph, to every slot of the pair except those whose stable handle
+// recorded reports true; a slot with handle 0 is always written. It is the
+// per-pair frame of the compatibility replay of a history written before rmp
+// #3138 (condition C1): recorded is the record bit. It returns the
+// implementation's error: a key longer than lpg.MaxTokenLen, refused before any
+// state changes.
+//
+// A missing registration or a mismatched value type is a programming error and
+// panics: with graph/lpg linked in, its init has always registered before any
+// caller runs.
+//
+// It is meant for a single-threaded recovery on a graph nothing else can reach.
+func WriteEdgePropertyCompat[V any](g any, srcID, dstID graph.NodeID, key string, value V, del bool, recorded func(handle uint64) bool) error {
+	fn, ok := compatWrite.(func(any, graph.NodeID, graph.NodeID, string, V, bool, func(uint64) bool) error)
+	if !ok {
+		panic(fmt.Sprintf("lpgrestore: no compatibility write registered for value type %T", *new(V)))
+	}
+	return fn(g, srcID, dstID, key, value, del, recorded)
+}
+
+// ClearEdgeSlotProperties removes every property of the relationship handle on
+// the directed pair (srcID, dstID) in g, an *lpg.Graph, leaving every slot in
+// place, and reports whether a slot of srcID towards dstID carries handle.
+//
+// A missing registration is a programming error and panics.
+//
+// It is meant for a single-threaded recovery on a graph nothing else can reach.
+func ClearEdgeSlotProperties(g any, srcID, dstID graph.NodeID, handle uint64) (bool, error) {
+	fn, ok := compatClear.(func(any, graph.NodeID, graph.NodeID, uint64) (bool, error))
+	if !ok {
+		panic("lpgrestore: no compatibility clear registered")
+	}
+	return fn(g, srcID, dstID, handle)
+}
+
+// replayLabel and replayRemove hold the registered replay writes, a
+// func(g any, srcID, dstID graph.NodeID, handle uint64, name string) error and
+// a func(g any, srcID, dstID graph.NodeID, handle uint64) error. Written once by
+// [RegisterReplay] during package initialisation; read-only afterwards.
+var replayLabel, replayRemove func(g any, srcID, dstID graph.NodeID, handle uint64, name string) error
+
+// RegisterReplay installs the replay writes: label records a relationship type
+// by handle, remove drops a handle's types and properties (its name argument is
+// unused). graph/lpg calls it once, from an init function. A second
+// registration is a programming error and panics. It is not safe for
+// concurrent use; it is meant for package initialisation only.
+func RegisterReplay(label, remove func(g any, srcID, dstID graph.NodeID, handle uint64, name string) error) {
+	if replayLabel != nil {
+		panic("lpgrestore: RegisterReplay called twice")
+	}
+	replayLabel, replayRemove = label, remove
+}
+
+// ReplayEdgeLabelByHandle records the relationship type name for handle on the
+// directed pair (srcID, dstID) in g, an *lpg.Graph, as one direct write. It is
+// lpg.Graph.SetEdgeLabelByHandleID except that a handle no slot of the pair
+// carries is recorded, not refused: the replay of an OpSetEdgeLabelByHandle
+// frame. Handle 0 is a no-op. It returns the implementation's error: a name
+// longer than lpg.MaxTokenLen, or a direct-write refusal.
+//
+// A missing registration is a programming error and panics.
+//
+// Safe for concurrent use.
+func ReplayEdgeLabelByHandle(g any, srcID, dstID graph.NodeID, handle uint64, name string) error {
+	if replayLabel == nil {
+		panic("lpgrestore: no replay registered")
+	}
+	return replayLabel(g, srcID, dstID, handle, name)
+}
+
+// ReplayRemoveEdgeInstanceByHandle drops every relationship type and every
+// property of handle on the directed pair (srcID, dstID) in g, an *lpg.Graph,
+// as one direct write, leaving the slot in place. It is
+// lpg.Graph.RemoveEdgeInstanceByHandle except that a handle no slot carries is
+// not refused: its types are dropped and no property changes. It replays an
+// OpRemoveEdgeInstanceByHandle frame. Handle 0 is a no-op.
+//
+// A missing registration is a programming error and panics.
+//
+// Safe for concurrent use.
+func ReplayRemoveEdgeInstanceByHandle(g any, srcID, dstID graph.NodeID, handle uint64) error {
+	if replayRemove == nil {
+		panic("lpgrestore: no replay registered")
+	}
+	return replayRemove(g, srcID, dstID, handle, "")
 }

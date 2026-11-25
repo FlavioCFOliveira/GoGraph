@@ -43,19 +43,19 @@ const (
 	// tmplSetKnowsNote plants `note` on exactly the instance identified by
 	// $eid. On a parallel pair this is the instance-only-key seed for the
 	// replace teardown (rmp #2502): a later whole-entity replace on ANY
-	// instance of the pair must tear `note` down from that instance's own bag
+	// instance of the pair must tear `note` down from that instance's own slot
 	// even after the per-pair aggregate entry has been cleared by an op pinned
 	// to a sibling.
 	tmplSetKnowsNote = "MATCH (a:Person {name:$a})-[r:KNOWS]->(b:Person {name:$b}) WHERE r.eid = $eid SET r.note = $note"
 	// tmplReplaceKnowsInst is the whole-entity replace on one instance: the
 	// openCypher contract is "the resulting property map equals exactly the
 	// given map", so any key the instance carried outside the map — `note`
-	// included, however the aggregate/bag stores diverged — must be gone
+	// included, whatever the pair aggregate shows — must be gone
 	// afterwards (rmp #2502, suspicion 1).
 	tmplReplaceKnowsInst = "MATCH (a:Person {name:$a})-[r:KNOWS]->(b:Person {name:$b}) WHERE r.eid = $eid SET r = {eid: $eid, since: $since, weight: $weight}"
 	// tmplReplaceKnowsInstWith is [tmplReplaceKnowsInst] issued AFTER a WITH
 	// projection boundary: the bound RelationshipValue must keep carrying its
-	// stable handle so the replace reaches the instance's own bag instead of
+	// stable handle so the replace reaches the instance's own slot instead of
 	// degrading to the pairwise path (rmp #2502, suspicion 2 — class #2334).
 	tmplReplaceKnowsInstWith = "MATCH (a:Person {name:$a})-[r:KNOWS]->(b:Person {name:$b}) WHERE r.eid = $eid WITH r SET r = {eid: $eid, since: $since, weight: $weight}"
 	// tmplCopyKnowsInst is the copy-from-instance whole-entity assignment (rmp
@@ -172,7 +172,7 @@ func (w *EdgePropsWriter) NextOp(seed *Seed, oracle *GraphOracle) Op {
 		case pick < 12:
 			// ~7%: whole-entity replace on one instance — the resulting map must
 			// equal exactly {eid, since, weight}, dropping any planted `note`
-			// however the aggregate/bag stores diverged (rmp #2502).
+			// whatever the pair aggregate shows (rmp #2502).
 			if insts := oracle.KnowsInstancesByEID(); len(insts) > 0 {
 				t := insts[seed.IntN(len(insts))]
 				return w.opReplaceInstance(seed, t, tmplReplaceKnowsInst)
@@ -187,7 +187,7 @@ func (w *EdgePropsWriter) NextOp(seed *Seed, oracle *GraphOracle) Op {
 			}
 		case pick < 14:
 			// ~7%: copy-from-instance assignment (rmp #2503): SET twin = pinned
-			// instance. The copied map must be the SOURCE instance's own bag,
+			// instance. The copied map must be the SOURCE instance's own slot,
 			// never the per-pair aggregate; a parallel twin is preferred as the
 			// target, with the degenerate self-copy as the no-twin fallback.
 			if insts := oracle.KnowsInstancesByEID(); len(insts) > 0 {
@@ -546,10 +546,10 @@ func CheckEdgeProperties(tick int64, oracle *GraphOracle, engine *EngineAdapter)
 // Checkpointing is enabled (rmp #2468) so the per-instance property maps are
 // proven across BOTH durable paths. A crash before the next checkpoint restores
 // them by replaying the WAL through the transaction codec; a crash after one
-// restores them from the published snapshot, where the per-handle bag has its
-// own component (store/snapshot/edgehandles.go) precisely because labels.bin
-// and properties.bin deliberately collapse parallel edges onto a single
-// per-pair record. A snapshot that lost the per-handle bag would hand every
+// restores them from the published snapshot, where each relationship's
+// properties have their own record (store/snapshot/edgehandles.go) precisely
+// because labels.bin and properties.bin deliberately collapse parallel edges
+// onto a single per-pair record. A snapshot that lost those records would hand every
 // twin of a pair the per-pair UNION of their maps — which is exactly what the
 // eid-pinned read-back below refuses.
 func edgePropertiesScenario() Scenario {
@@ -633,7 +633,7 @@ func runEdgePropertiesWith(ctx context.Context, cfg Config) (*Simulator, *SimRep
 			}
 		}
 		// A real checkpoint folds the committed prefix into a snapshot — the
-		// per-handle bag included, via edgehandles.bin — and truncates the WAL, so
+		// per-relationship properties included, via edgehandles.bin — and truncates the WAL, so
 		// the NEXT crash recovers the parallel instances through the snapshot path
 		// rather than by WAL replay. The call is explicit because a
 		// [CheckpointConfig] is INERT unless the run loop makes it (only

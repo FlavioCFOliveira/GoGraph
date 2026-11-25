@@ -73,14 +73,14 @@ func TestEdgePropCols_DateFoldsToInt32(t *testing.T) {
 	if col.kind != dateKind {
 		t.Fatalf("date value stored under kind %d, want dateKind(%d)", col.kind, dateKind)
 	}
-	if col.days == nil {
+	if col.backing() != backingDays {
+		t.Fatalf("date column backing = %d, want the int32 epoch-day backing (%d)", col.backing(), backingDays)
+	}
+	if col.days() == nil {
 		t.Fatalf("date column has no int32 epoch-day backing")
 	}
-	if col.nums != nil || col.str != nil || col.boxed != nil {
-		t.Fatalf("date column unexpectedly allocated a non-date backing")
-	}
 	// 2020-01-15 is 18276 days after the Unix epoch.
-	if got := col.days[0]; got != 18276 {
+	if got := col.days()[0]; got != 18276 {
 		t.Fatalf("epoch-day = %d, want 18276", got)
 	}
 	v, ok := block.get(key, 0)
@@ -526,17 +526,17 @@ func poisonValues(col *edgePropColumn) {
 	for i := 0; i < n; i++ {
 		switch col.kind {
 		case PropInt64:
-			col.nums[i] = uint64(math.MaxInt64)
+			col.nums()[i] = uint64(math.MaxInt64)
 		case PropFloat64:
-			col.nums[i] = math.Float64bits(math.NaN())
+			col.nums()[i] = math.Float64bits(math.NaN())
 		case PropBool:
-			col.nums[i>>6] = ^uint64(0)
+			col.nums()[i>>6] = ^uint64(0)
 		case dateKind:
-			col.days[i] = math.MaxInt32
+			col.days()[i] = math.MaxInt32
 		case PropString:
-			col.str[i] = "POISON"
+			col.strs()[i] = "POISON"
 		default:
-			col.boxed[i] = StringValue("POISON")
+			col.boxed()[i] = StringValue("POISON")
 		}
 	}
 }
@@ -772,8 +772,8 @@ func TestEdgePropCols_DatePacksAtCompact(t *testing.T) {
 	if !pc.packedDate {
 		t.Fatalf("dense narrow-range date column was not packed at Compact")
 	}
-	if pc.days != nil {
-		t.Fatalf("packed column still carries a days[] backing")
+	if pc.backing() != backingNums {
+		t.Fatalf("packed column backing = %d, want the packed residual words (%d)", pc.backing(), backingNums)
 	}
 	if pc.forWidth != 12 {
 		t.Fatalf("forWidth = %d, want 12 (bits.Len(2192))", pc.forWidth)
@@ -807,9 +807,9 @@ func TestEdgePropCols_DatePacksAtCompact(t *testing.T) {
 // int32 backing.
 func datesColBytes(col *edgePropColumn) int {
 	if col.packedDate {
-		return cap(col.nums)*8 + forHeaderBytes
+		return cap(col.nums())*8 + forHeaderBytes
 	}
-	return cap(col.days) * 4
+	return cap(col.days()) * 4
 }
 
 // TestEdgePropCols_DatePackRoundTripWithNulls asserts FOR packing preserves the
@@ -879,8 +879,8 @@ func TestEdgePropCols_DateConstantColumnWidth0(t *testing.T) {
 	if pc.forWidth != 0 {
 		t.Fatalf("forWidth = %d, want 0 for a constant column", pc.forWidth)
 	}
-	if pc.nums != nil {
-		t.Fatalf("constant column allocated a packed slice (%d words), want nil", len(pc.nums))
+	if words := pc.nums(); words != nil {
+		t.Fatalf("constant column allocated a packed slice (%d words), want nil", len(words))
 	}
 	for i := 0; i < n; i++ {
 		got, ok := pc.slotValue(i)
@@ -914,7 +914,7 @@ func TestEdgePropCols_WideRangeDateNotPacked(t *testing.T) {
 	if pc.packedDate {
 		t.Fatalf("a full int32-range date column was packed; the byte gate should reject it")
 	}
-	if pc.days == nil {
+	if pc.days() == nil {
 		t.Fatalf("rejected column lost its days[] backing")
 	}
 }
@@ -1133,8 +1133,8 @@ func BenchmarkDateColumnPacking(b *testing.B) {
 		b.Fatalf("date column not packed; benchmark would be meaningless")
 	}
 
-	plainBytes := cap(plainCol.days) * 4
-	packedBytes := cap(packedCol.nums)*8 + forHeaderBytes
+	plainBytes := cap(plainCol.days()) * 4
+	packedBytes := cap(packedCol.nums())*8 + forHeaderBytes
 	// Log the headline before/after so the evidence is visible even when the
 	// benchmark formatter suppresses same-unit custom metric columns.
 	b.Logf("date column value backing: plain=%d B (%.3f B/slot) -> packed=%d B (%.3f B/slot), %.1f%% smaller",

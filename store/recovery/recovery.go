@@ -36,6 +36,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/crashpoint"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgrestore"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	"github.com/FlavioCFOliveira/GoGraph/internal/snaprestore"
 	"github.com/FlavioCFOliveira/GoGraph/store/snapshot"
@@ -1504,7 +1505,23 @@ func openCodec[N comparable, W any](
 		return res, lerr
 	}
 	defer func() { _ = wlog.Close() }()
-	_, segmented := wlog.Control()
+	ctl, segmented := wlog.Control()
+
+	// MIGRATE A STORE WRITTEN BEFORE rmp #3138 (see compat_replay.go). Its WAL
+	// is replayed with the compatibility rule, its snapshot restored with the v1
+	// rule, and the store is checkpointed and its control file rewritten before
+	// this function returns. A current manifest beside a version-1 control file
+	// is such a migration that died after publishing its snapshot: only the
+	// control file is left to rewrite.
+	preA := isPreAStore(fsys, walPath, haveManifest, loaded.Manifest.Version, ctl, segmented)
+	finishFormat := needsFormatFinish(haveManifest, loaded.Manifest.Version, ctl, segmented)
+	if preA {
+		if legacy == nil {
+			legacy = &legacyReplay{}
+		}
+		legacy.compat = newCompatReplay(legacy.undirected)
+		metrics.IncCounter("store.recovery.preAMigration.started", 1)
+	}
 
 	// Reconstruct the graph with the persisted shape (or the default when no
 	// manifest / no persisted config). The config is fixed for the lifetime
@@ -1663,7 +1680,7 @@ func openCodec[N comparable, W any](
 			// handle high-water counter so post-recovery edge creation never
 			// re-mints a live handle (invariant I5). Both are streamed from the
 			// snapshot directory; see restoreSnapshotStreams.
-			n, err := restoreSnapshotStreams(g, &loaded)
+			n, err := restoreSnapshotStreams(g, &loaded, legacy)
 			if err != nil {
 				metrics.IncCounter("store.recovery.openCodec.errors", 1)
 				return Result[N, W]{Graph: lpg.New[N, W](defaultRecoveryConfig())}, err
@@ -1801,7 +1818,7 @@ func openCodec[N comparable, W any](
 	// column. The self-sufficient path applied both before WAL replay
 	// (snapshotSideAppliedEarly), so they are skipped here.
 	if haveManifest && !snapshotSideAppliedEarly {
-		n, err := restoreSnapshotStreams(g, &loaded)
+		n, err := restoreSnapshotStreams(g, &loaded, legacy)
 		if err != nil {
 			metrics.IncCounter("store.recovery.openCodec.errors", 1)
 			return Result[N, W]{Graph: lpg.New[N, W](defaultRecoveryConfig())}, err
@@ -1890,6 +1907,12 @@ func openCodec[N comparable, W any](
 		metrics.IncCounter("store.recovery.openCodec.errors", 1)
 		return res, err
 	}
+	// FINISH AN INTERRUPTED EDGE-PROPERTY FORMAT MIGRATION (rmp #3138): a
+	// current-format snapshot beside a version-1 control file.
+	if err := finishFormatMigration(fsys, dir, finishFormat, res.IsClean()); err != nil {
+		metrics.IncCounter("store.recovery.openCodec.errors", 1)
+		return res, err
+	}
 	return res, nil
 }
 
@@ -1907,15 +1930,43 @@ func openCodec[N comparable, W any](
 // corrupt component is reported as a snapshot-open failure wrapping
 // snapshot.ErrCorrupted, as that loader reported it; so is a listed component
 // that cannot be opened (snaprestore.ErrOpen).
-func restoreSnapshotStreams[N comparable, W any](g *lpg.Graph[N, W], loaded *snapshot.LoadedSnapshot) (int, error) {
-	n, err := snaprestore.RestoreProperties(g, loaded)
+//
+// A version-6 snapshot restores its edge records onto the handle-less slots
+// only (rmp #3138). For a store written before that task (legacy.compat
+// non-nil) the restore seeds the compatibility replay's record bits from
+// edgehandles.bin, feeds the per-pair shadow of a legacy undirected store, and
+// counts and logs the pairs that mix slots with and without a record
+// (condition C4 of the design).
+func restoreSnapshotStreams[N comparable, W any](g *lpg.Graph[N, W], loaded *snapshot.LoadedSnapshot, legacy *legacyReplay) (int, error) {
+	popts := snaprestore.PropertyRestoreOptions{
+		HandlelessEdges: loaded.Manifest.Version >= snapshot.ManifestVersionSlotProps,
+		MintedAbove:     maxHandleOf(loaded.CSR.Handles),
+	}
+	var hopts snaprestore.EdgeHandleRestoreOptions
+	c := legacy.compatState()
+	if c != nil {
+		hopts.CountMixedPairs = true
+		hopts.ObserveHandle = func(src, _ graph.NodeID, handle uint64) { c.set(src, handle) }
+		if c.pairProps != nil {
+			popts.ObserveEdge = c.observePairProperty
+		}
+	}
+	n, err := snaprestore.RestoreProperties(g, loaded, popts)
 	if err != nil {
 		if snapshotOpenFailure(err) {
 			return 0, fmt.Errorf("recovery: snapshot open: %w", err)
 		}
 		return 0, fmt.Errorf("recovery: apply snapshot properties: %w", err)
 	}
-	if err := snaprestore.RestoreEdgeHandles(g, loaded); err != nil {
+	stats, err := snaprestore.RestoreEdgeHandles(g, loaded, hopts)
+	if c != nil {
+		c.mixedPairs, c.slotMissing = stats.MixedPairs, stats.SlotMissing
+		if stats.MixedPairs > 0 {
+			metrics.IncCounter("store.recovery.preAMigration.mixedPairs", uint64(stats.MixedPairs))
+		}
+		logPreARestore(stats)
+	}
+	if err != nil {
 		if snapshotOpenFailure(err) {
 			return 0, fmt.Errorf("recovery: snapshot open: %w", err)
 		}
@@ -2481,13 +2532,23 @@ func applyOpCodec[N comparable, W any](
 	if mirror && op.Kind == txn.OpRemoveEdge {
 		removing = g.AppendEdgeHandles(src, dst, nil)
 	}
+	c := legacy.compatState()
+	if c != nil {
+		if done, ok := compatBefore(c, g, op.Kind, src, dst, rest); done {
+			return ok
+		}
+	}
 	if !applyDecodedOp(g, op, src, dst, rest, wcodec, touched) {
 		return false
 	}
+	ok := true
 	if mirror {
-		return mirrorLegacyEdgeOp(g, op.Kind, src, dst, rest, removing)
+		ok = mirrorLegacyEdgeOp(g, op.Kind, src, dst, rest, removing)
 	}
-	return true
+	if c != nil && ok {
+		compatAfter(c, g, op.Kind, src, dst, rest)
+	}
+	return ok
 }
 
 // applyDecodedOp applies op, whose endpoints src and dst [applyOpCodec] has
@@ -2778,12 +2839,41 @@ func applySetEdgeLabelByHandle[N comparable, W any](g *lpg.Graph[N, W], src, dst
 	if !ok {
 		return false
 	}
-	if err := g.SetEdgeLabelByHandle(src, dst, handle, label); err != nil {
+	if err := replayEdgeLabelByHandle(g, src, dst, handle, label); err != nil {
 		metrics.IncCounter("store.recovery.applyOp.setEdgeLabelErrors", 1)
 		return false
 	}
 	g.SeedEdgeHandle(handle + 1)
 	return true
+}
+
+// replayEdgeLabelByHandle records label for handle on (src, dst) as the replay
+// of an OpSetEdgeLabelByHandle frame. Unlike the live
+// [lpg.Graph.SetEdgeLabelByHandle], it does not refuse a handle no slot carries
+// with [lpg.ErrEdgeHandleNotFound]: a build that predates that refusal accepted
+// such a write and logged it, and its replay must reproduce what that build
+// held. An endpoint the mapper does not know is a no-op, as it was there.
+func replayEdgeLabelByHandle[N comparable, W any](g *lpg.Graph[N, W], src, dst N, handle uint64, label string) error {
+	m := g.AdjList().Mapper()
+	srcID, okS := m.Lookup(src)
+	dstID, okD := m.Lookup(dst)
+	if !okS || !okD {
+		return nil
+	}
+	return lpgrestore.ReplayEdgeLabelByHandle(g, srcID, dstID, handle, label)
+}
+
+// replayRemoveEdgeInstanceByHandle drops handle's types and properties on (src,
+// dst) as the replay of an OpRemoveEdgeInstanceByHandle frame, without the live
+// refusal of a handle no slot carries; see [replayEdgeLabelByHandle].
+func replayRemoveEdgeInstanceByHandle[N comparable, W any](g *lpg.Graph[N, W], src, dst N, handle uint64) error {
+	m := g.AdjList().Mapper()
+	srcID, okS := m.Lookup(src)
+	dstID, okD := m.Lookup(dst)
+	if !okS || !okD {
+		return nil
+	}
+	return lpgrestore.ReplayRemoveEdgeInstanceByHandle(g, srcID, dstID, handle)
 }
 
 // applySetEdgePropertyByHandle applies an [txn.OpSetEdgePropertyByHandle]
@@ -2810,11 +2900,50 @@ func applySetEdgePropertyByHandle[N comparable, W any](g *lpg.Graph[N, W], src, 
 	if !ok {
 		return false
 	}
+	if !byHandleSlotPresent(g, src, dst, handle) {
+		return true
+	}
 	if err := g.SetEdgePropertyByHandle(src, dst, handle, key, val); err != nil {
 		return false
 	}
 	g.SeedEdgeHandle(handle + 1)
 	return true
+}
+
+// maxHandleOf returns the largest stable handle of a csr.bin handle column, 0
+// for none: the CSR apply mints every handle it gives a handle-less slot above
+// it, which is how a version-6 per-pair edge record finds the slots it
+// describes (rmp #3138).
+func maxHandleOf(hs []uint64) uint64 {
+	var m uint64
+	for _, h := range hs {
+		m = max(m, h)
+	}
+	return m
+}
+
+// byHandleSlotPresent reports whether a slot of src towards dst carries handle,
+// the precondition of a by-handle property frame (condition C8 of
+// docs/design-edge-property-dedup-2026-11.md, rmp #3138). A relationship's
+// properties are the cells of its slot, so a frame naming no slot has nothing to
+// write, and its replay is a COUNTED NO-OP: it is counted under
+// `store.recovery.applyOp.byHandleSlotMissing` and replay continues, with the
+// handle high-water counter still seeded past the handle the frame names.
+//
+// It is not a fail-stop because such a frame is a legitimate committed write: a
+// build that predates rmp #3137 kept a relationship's by-handle properties in a
+// bag keyed independently of the slot and accepted a by-handle write on a handle
+// with no slot, and this build's in-memory by-handle write on a missing slot is
+// itself a no-op, so replaying the frame as a no-op reproduces exactly what the
+// writing process held. Refusing the open instead would make such a store
+// unopenable for no repair.
+func byHandleSlotPresent[N comparable, W any](g *lpg.Graph[N, W], src, dst N, handle uint64) bool {
+	if g.HasEdgeHandle(src, dst, handle) {
+		return true
+	}
+	metrics.IncCounter("store.recovery.applyOp.byHandleSlotMissing", 1)
+	g.SeedEdgeHandle(handle + 1)
+	return false
 }
 
 // applyDelEdgePropertyByHandle applies an [txn.OpDelEdgePropertyByHandle]
@@ -2846,6 +2975,9 @@ func applyDelEdgePropertyByHandle[N comparable, W any](g *lpg.Graph[N, W], src, 
 	if !ok {
 		return false
 	}
+	if !byHandleSlotPresent(g, src, dst, handle) {
+		return true
+	}
 	if err := g.DelEdgePropertyByHandle(src, dst, handle, key); err != nil {
 		metrics.IncCounter("store.recovery.applyOp.delEdgePropertyErrors", 1)
 		return false
@@ -2872,7 +3004,7 @@ func applyRemoveEdgeInstanceByHandle[N comparable, W any](g *lpg.Graph[N, W], sr
 	if !ok {
 		return false
 	}
-	if err := g.RemoveEdgeInstanceByHandle(src, dst, handle); err != nil {
+	if err := replayRemoveEdgeInstanceByHandle(g, src, dst, handle); err != nil {
 		// Nothing can be pending during replay; a refusal is reported, never dropped.
 		metrics.IncCounter("store.recovery.applyOp.removeEdgeErrors", 1)
 		return false

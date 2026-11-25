@@ -35,13 +35,11 @@ import (
 func TestProperties_RoundtripAllKinds(t *testing.T) {
 	t.Parallel()
 
+	// Handle-less slots: since manifest version 6 properties.bin carries edge
+	// records for those slots only (see addHandlelessEdge).
 	g := lpg.New[string, int64](adjlist.Config{})
-	if err := g.AddEdge("alice", "bob", 1); err != nil {
-		t.Fatalf("AddEdge: %v", err)
-	}
-	if err := g.AddEdge("bob", "carol", 2); err != nil {
-		t.Fatalf("AddEdge: %v", err)
-	}
+	addHandlelessEdge(t, g, "alice", "bob", 1)
+	addHandlelessEdge(t, g, "bob", "carol", 2)
 
 	// Node-side property fixture: one of each kind.
 	if err := g.SetNodeProperty("alice", "name", lpg.StringValue("Álice")); err != nil {
@@ -110,12 +108,8 @@ func TestProperties_RoundtripAllKinds(t *testing.T) {
 	// Materialise into a fresh graph with the same adjacency replayed,
 	// then apply the properties readback.
 	restored := lpg.New[string, int64](adjlist.Config{})
-	if err := restored.AddEdge("alice", "bob", 0); err != nil {
-		t.Fatalf("AddEdge: %v", err)
-	}
-	if err := restored.AddEdge("bob", "carol", 0); err != nil {
-		t.Fatalf("AddEdge: %v", err)
-	}
+	addHandlelessEdge(t, restored, "alice", "bob", 0)
+	addHandlelessEdge(t, restored, "bob", "carol", 0)
 	if err := ApplyPropertiesToGraph(restored, loaded.Properties); err != nil {
 		t.Fatalf("ApplyPropertiesToGraph: %v", err)
 	}
@@ -146,9 +140,8 @@ func TestProperties_RoundtripAllKinds(t *testing.T) {
 func TestProperties_ManifestCurrent_WithBothLabelsAndProperties_Loads(t *testing.T) {
 	t.Parallel()
 	g := lpg.New[string, int64](adjlist.Config{})
-	if err := g.AddEdge("a", "b", 1); err != nil {
-		t.Fatalf("AddEdge: %v", err)
-	}
+	addHandlelessEdge(t, g, "a", "b", 1) // its edge property is a properties.bin record
+
 	if err := g.SetNodeLabel("a", "L"); err != nil {
 		t.Fatalf("SetNodeLabel: %v", err)
 	}
@@ -443,9 +436,7 @@ func TestProperties_PropertyRoundtrip(t *testing.T) {
 			si := rapid.IntRange(0, n-1).Draw(t, "src")
 			di := rapid.IntRange(0, n-1).Draw(t, "dst")
 			s, d := nodes[si], nodes[di]
-			if err := g.AddEdge(s, d, 0); err != nil {
-				t.Fatalf("AddEdge: %v", err)
-			}
+			addHandlelessEdge(t, g, s, d, 0) // a properties.bin edge record since manifest v6
 			k := rapid.IntRange(0, 3).Draw(t, "edge-prop-count")
 			for j := 0; j < k; j++ {
 				key := fmt.Sprintf("ek%d", rapid.IntRange(0, 4).Draw(t, "edge-key-id"))
@@ -478,9 +469,7 @@ func TestProperties_PropertyRoundtrip(t *testing.T) {
 		}
 		for _, s := range nodes {
 			for nb := range g.AdjList().Neighbours(s) {
-				if err := restored.AddEdge(s, nb, 0); err != nil {
-					t.Fatalf("AddEdge: %v", err)
-				}
+				addHandlelessEdge(t, restored, s, nb, 0)
 			}
 		}
 		if err := ApplyPropertiesToGraph(restored, loaded.Properties); err != nil {
@@ -682,9 +671,7 @@ func TestProperties_MultipleNodesEdges(t *testing.T) {
 	}
 	for i := 0; i < N-1; i++ {
 		s, d := fmt.Sprintf("n%d", i), fmt.Sprintf("n%d", i+1)
-		if err := g.AddEdge(s, d, 0); err != nil {
-			t.Fatalf("AddEdge: %v", err)
-		}
+		addHandlelessEdge(t, g, s, d, 0) // a properties.bin edge record since manifest v6
 		if err := g.SetEdgeProperty(s, d, "ord", lpg.Int64Value(int64(i))); err != nil {
 			t.Fatalf("SetEdgeProperty: %v", err)
 		}
@@ -713,9 +700,7 @@ func TestProperties_MultipleNodesEdges(t *testing.T) {
 		}
 	}
 	for i := 0; i < N-1; i++ {
-		if err := restored.AddEdge(fmt.Sprintf("n%d", i), fmt.Sprintf("n%d", i+1), 0); err != nil {
-			t.Fatalf("AddEdge: %v", err)
-		}
+		addHandlelessEdge(t, restored, fmt.Sprintf("n%d", i), fmt.Sprintf("n%d", i+1), 0)
 	}
 	if err := ApplyPropertiesToGraph(restored, loaded.Properties); err != nil {
 		t.Fatal(err)
@@ -911,5 +896,22 @@ func mustGetEdgeBytes(t *testing.T, g *lpg.Graph[string, int64], src, dst, key s
 	}
 	if !bytes.Equal(got, want) {
 		t.Fatalf("edge(%s,%s).%s = %x, want %x", src, dst, key, got, want)
+	}
+}
+
+// addHandlelessEdge appends a src -> dst slot that carries no stable handle:
+// the adjacency's AddEdgeH stamps the handle it is given, and 0 is the
+// no-handle sentinel (every other append mints one, rmp #2317). Since manifest
+// version 6 (rmp #3138) properties.bin carries edge records for such slots
+// only; every handled slot's properties live in edgehandles.bin. The
+// properties.bin codec tests build their edges this way so their edge records
+// are still written and read back.
+func addHandlelessEdge[W any](tb interface {
+	Helper()
+	Fatalf(format string, args ...any)
+}, g *lpg.Graph[string, W], src, dst string, w W) {
+	tb.Helper()
+	if err := g.AdjList().AddEdgeH(src, dst, w, 0); err != nil {
+		tb.Fatalf("AdjList().AddEdgeH(%s, %s, 0): %v", src, dst, err)
 	}
 }

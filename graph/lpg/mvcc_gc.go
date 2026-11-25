@@ -119,6 +119,10 @@ func (g *Graph[N, W]) chargeReclaimDebt(n int64) {
 		}
 		return
 	}
+	// The retention budget (rmp #3141) is checked here, at the churn signal and not
+	// below it: a dozen atomic loads on a commit that has already passed the
+	// threshold, and one channel-length test while a signal is pending.
+	g.signalRetentionBudget()
 	g.wakeVacuum()
 	if debt >= reclaimDebtCeiling {
 		g.awaitVacuumProgress()

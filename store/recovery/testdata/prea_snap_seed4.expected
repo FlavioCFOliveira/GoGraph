@@ -1,0 +1,70 @@
+read=all
+0|1|"T"|{rid: 18, x: 89, y: 90, z: 75}
+0|1|"T"|{rid: 24}
+0|2|"T"|{rid: 16, x: 65, y: 66, z: 0}
+1|0|"T"|{rid: 6, x: 0, y: 60, z: 64}
+1|1|"T"|{rid: 17, x: 41}
+1|1|"T"|{rid: 19, x: 51, y: 52, z: 38}
+2|0|"T"|{rid: 23, x: 64, y: 31}
+2|1|"T"|{rid: 13, z: 24}
+2|1|"T"|{rid: 21}
+read=properties
+13|{rid: 13, z: 24}
+16|{rid: 16, x: 65, y: 66, z: 0}
+17|{rid: 17, x: 41}
+18|{rid: 18, x: 89, y: 90, z: 75}
+19|{rid: 19, x: 51, y: 52, z: 38}
+21|{rid: 21}
+23|{rid: 23, x: 64, y: 31}
+24|{rid: 24}
+6|{rid: 6, x: 0, y: 60, z: 64}
+read=keys
+13|["rid", "z"]
+16|["rid", "x", "y", "z"]
+17|["rid", "x"]
+18|["rid", "x", "y", "z"]
+19|["rid", "x", "y", "z"]
+21|["rid"]
+23|["rid", "x", "y"]
+24|["rid"]
+6|["rid", "x", "y", "z"]
+read=key_x
+13|null
+16|65
+17|41
+18|89
+19|51
+21|null
+23|64
+24|null
+6|0
+read=presence_y
+13|false
+16|true
+17|false
+18|true
+19|true
+21|false
+23|true
+24|false
+6|true
+read=with_rematerialised
+13|{rid: 13, z: 24}
+16|{rid: 16, x: 65, y: 66, z: 0}
+17|{rid: 17, x: 41}
+18|{rid: 18, x: 89, y: 90, z: 75}
+19|{rid: 19, x: 51, y: 52, z: 38}
+21|{rid: 21}
+23|{rid: 23, x: 64, y: 31}
+24|{rid: 24}
+6|{rid: 6, x: 0, y: 60, z: 64}
+read=with_key_z
+13|24
+16|0
+17|null
+18|75
+19|38
+21|null
+23|null
+24|null
+6|64

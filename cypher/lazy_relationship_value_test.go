@@ -283,9 +283,10 @@ func TestLazyRelationshipIsProducedForScalarUse(t *testing.T) {
 			if route.name == "by_handle" && !c.hasByHandle {
 				t.Fatalf("the by-handle fixture produced no by-handle entry, so this route is untested")
 			}
-			if route.name == "per_pair" && c.view.AnyEdgeHandlePropertyEverWritten() {
-				t.Fatalf("the per-pair fixture wrote a by-handle property, so this route is untested")
-			}
+			// Since rmp #3137 a slot carrying a handle reads its own cells, so the
+			// per-pair fixture's relationship is materialised by handle as well; the
+			// per-pair arm itself is exercised with a handle-less coordinate in
+			// TestLazyRelationshipPropertyIsByteIdenticalToTheEagerMap.
 
 			for _, q := range lazyRelReachQueries {
 				t.Run("lazy/"+q, func(t *testing.T) {
@@ -512,6 +513,11 @@ func TestLazyRelationshipPropertyIsByteIdenticalToTheEagerMap(t *testing.T) {
 		t.Run(route.name, func(t *testing.T) {
 			g := route.build(t)
 			c := lazyRelEdgeCoords(t, g)
+			if route.name == "per_pair" {
+				// The per-pair arm serves a slot WITHOUT a handle (rmp #3137): read
+				// the per-pair fixture through a handle-less coordinate.
+				c.handle, c.hasByHandle = 0, false
+			}
 
 			eager := buildEdgeProps(c.view, c.srcKey, c.dstKey, c.handle, c.hasByHandle, nil)
 			if len(eager) == 0 {

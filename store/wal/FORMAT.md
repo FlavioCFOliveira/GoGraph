@@ -62,7 +62,7 @@ the old or the new file.
 | Offset | Field | Size | Meaning |
 |---|---|---|---|
 | 0 | magic | 4 | ASCII `GGCT`. |
-| 4 | version | 2 | `1`. |
+| 4 | version | 2 | `1` or `2`; see below. |
 | 6 | length | 2 | `64`. |
 | 8 | storeID | 8 | Random, non-zero, created once. |
 | 16 | flags | 4 | bit 0 `PrefixTruncated` (history requires a snapshot); bit 1 `LegacyV1Pending` (the legacy file still holds history). |
@@ -76,6 +76,19 @@ the old or the new file.
 
 A bad magic, version, length or checksum, or a zero store id, is
 `ErrControlCorrupt`.
+
+The version names the edge-property format of the history the file governs;
+the layout is the same for both:
+
+- `2` (written for a new store): a relationship's properties are the cells of
+  its adjacency slot, and a Cypher relationship write logs one by-handle frame.
+- `1`: the history was written by a build that predates that format, which
+  logged a per-pair frame beside the by-handle frame. A control file created
+  while converting a legacy single-file log is written at `1`, and every rewrite
+  of a version-1 file keeps `1`. Recovery replays such a history with its
+  compatibility rule, publishes a current-format snapshot, folds the log under
+  it, and then rewrites the file at `2` before it admits a write. A build that
+  reads only version `1` refuses a version-2 file.
 
 ## Segments
 

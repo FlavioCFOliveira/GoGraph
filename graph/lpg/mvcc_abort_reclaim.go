@@ -204,7 +204,6 @@ const (
 	sideAdjClaim                        // A: node id
 	sideEdgeOverflow                    // A, B: pair
 	sideHandleLabels                    // A, B: pair; C: handle
-	sideHandleProps                     // A, B: pair; C: handle
 	sideInstanceLabels                  // A, B: pair; C: ordinal
 	sideInstanceProps                   // A, B: pair; C: ordinal
 )
@@ -230,7 +229,7 @@ func (g *Graph[N, W]) withdrawAbortedWrites(writes []mvcc.SideWrite) int {
 	}
 	var (
 		labels, props, life, overflow int
-		hLabels, hProps, iLabels      int
+		hLabels, iLabels              int
 		iProps                        int
 		lifeIDs, claimIDs             []graph.NodeID
 	)
@@ -274,11 +273,6 @@ func (g *Graph[N, W]) withdrawAbortedWrites(writes []mvcc.SideWrite) int {
 			sh.mu.Lock()
 			hLabels += g.withdrawAbortedHandleLabelLocked(sh, edgeHandleKey{pair: pair, handle: w.C})
 			sh.mu.Unlock()
-		case sideHandleProps:
-			sh := g.edgeHandlePropShardFor(pair)
-			sh.mu.Lock()
-			hProps += g.withdrawAbortedHandlePropLocked(sh, edgeHandleKey{pair: pair, handle: w.C})
-			sh.mu.Unlock()
 		case sideInstanceLabels:
 			sh := g.edgeInstanceLabelShardFor(pair)
 			sh.mu.Lock()
@@ -303,9 +297,6 @@ func (g *Graph[N, W]) withdrawAbortedWrites(writes []mvcc.SideWrite) int {
 	if hLabels > 0 {
 		g.edgeHandleLabelVersionActive.Add(-int64(hLabels))
 	}
-	if hProps > 0 {
-		g.edgeHandlePropVersionActive.Add(-int64(hProps))
-	}
 	if iLabels > 0 {
 		g.edgeInstanceLabelVersionActive.Add(-int64(iLabels))
 	}
@@ -318,7 +309,7 @@ func (g *Graph[N, W]) withdrawAbortedWrites(writes []mvcc.SideWrite) int {
 	if len(claimIDs) > 0 {
 		g.adjVer.clearAbortedOf(claimIDs)
 	}
-	return labels + props + life + overflow + hLabels + hProps + iLabels + iProps
+	return labels + props + life + overflow + hLabels + iLabels + iProps
 }
 
 // countSideStores counts the entries of writes in the node-life and the
@@ -512,17 +503,6 @@ func (g *Graph[N, W]) withdrawAbortedSides() int {
 			sh.mu.Unlock()
 		}
 		g.edgeHandleLabelVersionActive.Add(-int64(n))
-		freed += n
-	}
-	if g.edgeHandlePropVersionActive.Load() != 0 {
-		n := 0
-		for i := range g.edgeHandlePropShards {
-			sh := &g.edgeHandlePropShards[i]
-			sh.mu.Lock()
-			n += g.withdrawAbortedHandlePropsLocked(sh)
-			sh.mu.Unlock()
-		}
-		g.edgeHandlePropVersionActive.Add(-int64(n))
 		freed += n
 	}
 	if g.edgeInstanceLabelVersionActive.Load() != 0 {

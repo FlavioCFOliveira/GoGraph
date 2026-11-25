@@ -386,10 +386,12 @@ func stageProps(tx *Tx[string, float64], h uint64, lo, hi int) {
 func TestStagesHandleRecordGrowth_2784(t *testing.T) {
 	t.Parallel()
 
-	grows := []OpKind{OpSetEdgePropertyByHandle, OpSetEdgeLabelByHandle}
+	// A per-pair property write grows the record of every handled slot of its
+	// pair since rmp #3137, when the slot cells became the records' content.
+	grows := []OpKind{OpSetEdgePropertyByHandle, OpSetEdgeLabelByHandle, OpSetEdgeProperty}
 	inert := []OpKind{
 		OpAddNode, OpSetNodeProperty, OpSetNodeLabel, OpAddEdgeWeighted,
-		OpSetEdgeProperty, OpSetEdgeLabel, OpAddEdgeH, OpCreateIndex,
+		OpSetEdgeLabel, OpAddEdgeH, OpCreateIndex,
 		OpDelEdgePropertyByHandle, OpRemoveEdgeInstanceByHandle, OpRemoveEdgeByHandle,
 	}
 	for _, k := range grows {
@@ -518,5 +520,115 @@ func TestCheckFoldableHandleRecords_CountsExistingGraphState_2784(t *testing.T) 
 func stageLabels(tx *Tx[string, float64], h uint64, lo, hi int) {
 	for i := lo; i < hi; i++ {
 		_ = tx.SetEdgeLabelByHandle("a", "b", h, "L"+strconv.Itoa(i))
+	}
+}
+
+// TestCheckFoldableHandleRecords_PerPairFanOut_3137 is the regression gate of
+// condition C7 of docs/design-edge-property-dedup-2026-11.md. Since rmp #3137 a
+// relationship's properties are the cells of its adjacency slot, and a per-pair
+// SetEdgeProperty writes EVERY slot of its pair, so it grows the edge-handle
+// record of every handled slot. A guard simulating only the by-handle kinds
+// admits a per-pair write that pushes a record past the cap: it commits, and
+// every checkpoint then refuses edgehandles.bin while the WAL grows (the trap of
+// rmp #2784). The guard must refuse it, and must admit the at-cap record and a
+// write whose fan-out an earlier removal of the slot in the same transaction
+// takes away.
+//
+// It drives the guard, not Commit, for the reason
+// TestCheckFoldableHandleRecords_AtCapAccepted_2784 records.
+func TestCheckFoldableHandleRecords_PerPairFanOut_3137(t *testing.T) {
+	const seeded = 3
+	for _, tc := range []struct {
+		name        string
+		stage       int  // fresh per-pair keys this transaction writes
+		removeFirst bool // stage a per-pair RemoveEdge before the writes
+		wantRefused bool
+	}{
+		{"lands exactly on the cap", maxSnapshotPerRecordCount - seeded, false, false},
+		{"lands one over the cap", maxSnapshotPerRecordCount - seeded + 1, false, true},
+		{"slot removed first in the same transaction", maxSnapshotPerRecordCount - seeded + 1, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st, g, _, cleanup := newHandleRecordTestStore(t)
+			defer cleanup()
+			h := seedHandleEdge(t, st, g)
+			seed := st.Begin()
+			stageProps(seed, h, 0, seeded)
+			if err := seed.Commit(); err != nil {
+				t.Fatalf("commit seed: %v", err)
+			}
+			if got := len(g.EdgePropertiesByHandle("a", "b", h)); got != seeded {
+				t.Fatalf("the handle carries %d properties after seeding, want %d", got, seeded)
+			}
+
+			tx := st.Begin()
+			if tc.removeFirst {
+				if err := tx.RemoveEdge("a", "b"); err != nil {
+					t.Fatalf("RemoveEdge: %v", err)
+				}
+			}
+			for i := seeded; i < seeded+tc.stage; i++ {
+				if err := tx.SetEdgeProperty("a", "b", "k"+strconv.Itoa(i), lpg.Int64Value(1)); err != nil {
+					t.Fatalf("SetEdgeProperty staging at i=%d: %v", i, err)
+				}
+			}
+			err := tx.checkFoldableHandleRecords()
+			_ = tx.Rollback()
+			switch {
+			case tc.wantRefused && err == nil:
+				t.Fatalf("the guard ADMITTED a per-pair write leaving handle %d with %d properties "+
+					"against a cap of %d: the record commits and every checkpoint fails (rmp #2784, "+
+					"condition C7)", h, seeded+tc.stage, maxSnapshotPerRecordCount)
+			case tc.wantRefused && !errors.Is(err, ErrFieldTooLong):
+				t.Fatalf("refusal %v does not wrap ErrFieldTooLong", err)
+			case tc.wantRefused && !strings.Contains(err.Error(), "edge handle property count"):
+				t.Errorf("refusal %q does not name the quantity it bounds", err.Error())
+			case !tc.wantRefused && err != nil:
+				t.Fatalf("over-restricted: %v", err)
+			}
+		})
+	}
+}
+
+// TestCommitRefusesPerPairFanOutPastCap_3138 is crash test 7 of the storage
+// section of docs/design-edge-property-dedup-2026-11.md (rmp #3138), the
+// analogue of TestCommitRefusesOverCapHandlePropertyRecord_2784 for a per-pair
+// write: since rmp #3137 a per-pair SetEdgeProperty lands on the cells of every
+// handled slot of the pair, so it grows those relationships' edgehandles.bin
+// records. A transaction whose per-pair writes would leave a handled
+// relationship one property past the cap must be refused AT COMMIT, with nothing
+// written to the WAL and nothing applied, or it would commit and make every
+// later checkpoint fail while the WAL grows (the trap of rmp #2784).
+func TestCommitRefusesPerPairFanOutPastCap_3138(t *testing.T) {
+	const seeded = 3
+	st, g, walPath, cleanup := newHandleRecordTestStore(t)
+	defer cleanup()
+	h := seedHandleEdge(t, st, g)
+	seed := st.Begin()
+	stageProps(seed, h, 0, seeded)
+	if err := seed.Commit(); err != nil {
+		t.Fatalf("commit seed: %v", err)
+	}
+	before := walSize(t, walPath)
+
+	tx := st.Begin()
+	for i := seeded; i <= maxSnapshotPerRecordCount; i++ {
+		if err := tx.SetEdgeProperty("a", "b", "k"+strconv.Itoa(i), lpg.Int64Value(1)); err != nil {
+			t.Fatalf("SetEdgeProperty staging at i=%d: %v", i, err)
+		}
+	}
+	err := tx.Commit()
+	if err == nil {
+		t.Fatalf("Commit ACCEPTED per-pair writes leaving handle %d with %d properties against a cap of %d",
+			h, maxSnapshotPerRecordCount+1, maxSnapshotPerRecordCount)
+	}
+	if !errors.Is(err, ErrFieldTooLong) || !strings.Contains(err.Error(), "edge handle property count") {
+		t.Fatalf("Commit refused with %v, want an ErrFieldTooLong naming the edge handle property count", err)
+	}
+	if after := walSize(t, walPath); after != before {
+		t.Errorf("the refused transaction wrote %d bytes to the WAL; a refusal must make nothing durable", after-before)
+	}
+	if n := len(g.EdgePropertiesByHandle("a", "b", h)); n != seeded {
+		t.Errorf("the handle carries %d properties after the refusal, want the %d it had", n, seeded)
 	}
 }

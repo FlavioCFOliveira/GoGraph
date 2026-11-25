@@ -10,9 +10,12 @@ package exec
 // SET and REMOVE all name the instance the read path resolves.
 //
 // The instance rule is the read path's rule (see buildEdgeProps in package
-// cypher): a handle whose type or property record exists is authoritative for
-// that instance; a handle-less slot, or a handle with no record at all (an edge
-// stamped through the Go API), falls back to the per-pair store.
+// cypher): a relationship whose handle a stored slot carries owns that slot's
+// property cells, the one home of its properties (rmp #3137), so it is read and
+// written by handle and never through the per-pair surface, which folds every
+// parallel relationship of the pair. A handle-less slot — handle 0, or the
+// positional identity a graph without handles emits — has no other identity,
+// and falls back to the per-pair surface.
 
 import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
@@ -32,20 +35,50 @@ func relInstanceLabels(mut GraphMutator, src, dst string, handle uint64) []strin
 	return mut.EdgeLabels(src, dst)
 }
 
+// relHasSlot reports whether handle names a stored relationship of the
+// directed pair (src, dst): one whose properties are the cells of its own slot.
+func relHasSlot(mut GraphMutator, src, dst string, handle uint64) bool {
+	return handle != 0 && mut.HasEdgeHandle(src, dst, handle)
+}
+
 // relInstanceProps returns the property map of the instance handle stored as
-// (src, dst). The instance's own by-handle bag is authoritative whenever the
-// instance carries a by-handle type or property record — including an EMPTY
-// bag, which must never be read as the pair aggregate, because the aggregate
-// holds the properties of every parallel sibling. Otherwise it returns the
-// per-pair store.
+// (src, dst): the cells of its own slot, an EMPTY map included, which must never
+// be read as the pair aggregate, because the aggregate holds the properties of
+// every parallel sibling. A handle no slot carries falls back to the per-pair
+// store.
 func relInstanceProps(mut GraphMutator, src, dst string, handle uint64) map[string]lpg.PropertyValue {
 	if handle != 0 {
-		bag := mut.EdgePropertiesByHandle(src, dst, handle)
-		if len(bag) > 0 || len(mut.EdgeLabelsByHandle(src, dst, handle)) > 0 {
+		if bag := mut.EdgePropertiesByHandle(src, dst, handle); len(bag) > 0 || mut.HasEdgeHandle(src, dst, handle) {
 			return bag
 		}
 	}
 	return mut.EdgeProperties(src, dst)
+}
+
+// setRelPropByHandleOrPair writes key=value on the relationship handle of
+// (src, dst): on its own slot when a slot carries handle, through the per-pair
+// surface otherwise (see [relHasSlot]). It is the single write rule of every
+// operator that sets a relationship property, so they all write what the read
+// path reads (rmp #3137).
+func setRelPropByHandleOrPair(mut GraphMutator, src, dst string, handle uint64, key string, value lpg.PropertyValue) error {
+	if relHasSlot(mut, src, dst, handle) {
+		return mut.SetEdgePropertyByHandle(src, dst, handle, key, value)
+	}
+	return mut.SetEdgeProperty(src, dst, key, value)
+}
+
+// delRelPropByHandleOrPair removes key from the relationship handle of
+// (src, dst), under the rule of [setRelPropByHandleOrPair]. When the mutator
+// implements [relInstancePropRemover] the by-handle removal goes through it, so
+// -properties is gated on the targeted instance's own cells (#2500, #2501).
+func delRelPropByHandleOrPair(mut GraphMutator, src, dst string, handle uint64, key string) error {
+	if !relHasSlot(mut, src, dst, handle) {
+		return mut.DelEdgeProperty(src, dst, key)
+	}
+	if m, ok := mut.(relInstancePropRemover); ok {
+		return m.DelEdgePropertyOnInstance(src, dst, handle, key)
+	}
+	return mut.DelEdgePropertyByHandle(src, dst, handle, key)
 }
 
 // relInstanceHasType reports whether the instance handle stored as (src, dst)
@@ -119,16 +152,12 @@ func relValueEntity(mut GraphMutator, v expr.RelationshipValue) (entityBinding, 
 // whose deleted-row value already carries its type pass false and skip the read.
 func removeBoundRelationship(mut GraphMutator, srcKey, dstKey string, handle uint64, wantType bool) (relType string, props expr.MapValue) {
 	if st, en, ok := relStoredOrder(mut, srcKey, dstKey, handle); ok {
-		// The rule of relInstanceLabels / relInstanceProps, reading the
-		// by-handle type record at most once.
-		bag := mut.EdgePropertiesByHandle(st, en, handle)
+		// The rule of relInstanceProps: relStoredOrder found the slot, so the
+		// instance's own cells are its properties, even when there are none.
+		raw := mut.EdgePropertiesByHandle(st, en, handle)
 		var labels []string
-		if wantType || len(bag) == 0 {
+		if wantType {
 			labels = mut.EdgeLabelsByHandle(st, en, handle)
-		}
-		raw := bag
-		if len(bag) == 0 && len(labels) == 0 {
-			raw = mut.EdgeProperties(st, en)
 		}
 		if wantType {
 			if len(labels) == 0 {
@@ -198,8 +227,8 @@ func pairHasHandlelessSlot(mut GraphMutator, a, b string) bool {
 
 // RelationshipValueFromCols resolves the relationship a row binds through the
 // Expand triplet rc to the value a read of the same variable produces: its
-// stable handle as ID, its endpoints in STORAGE order, and the instance's own
-// property bag. It also returns the instance's stored type set, from which the
+// stable handle as ID, its endpoints in STORAGE order, and the properties of
+// the instance's own slot. It also returns the instance's stored type set, from which the
 // caller picks the type its pattern accepted.
 //
 // The instance is resolved exactly as a SET on the same variable resolves its

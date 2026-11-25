@@ -134,8 +134,9 @@ architectural correction rather than an optimisation. See
 
 ```
 <dir>/
-  wal.control        — 64-byte WAL control file: store id, oldest retained
-                       position, checkpoint redo position (store/wal/FORMAT.md)
+  wal.control        — 64-byte WAL control file: edge-property format version,
+                       store id, oldest retained position, checkpoint redo
+                       position (store/wal/FORMAT.md)
   wal.d/             — the WAL segments, <016x segNo>.wal, numbered from 1
   wal                — the legacy single-file log of a store written before
                        WAL v2, ending with its seal, or a one-frame seal stub
@@ -149,10 +150,12 @@ architectural correction rather than an optimisation. See
                        16-byte CRC32C trailer (see "Manifest integrity")
     csr.bin          — serialised CSR (vertices / edges / weights / handles)
     labels.bin       — serialised LPG labels (v2+ manifests only)
-    properties.bin   — serialised LPG typed properties (v2+ manifests only)
+    properties.bin   — serialised LPG typed properties (v2+ manifests only;
+                       from v6, edge records only for slots without a handle)
     mapper.bin       — durable NodeID→key interning table (v3 manifests only)
     tombstones.bin   — durable node-removal set (only when ≥1 node is tombstoned)
-    edgehandles.bin  — per-handle edge type/property records (only when ≥1 record)
+    edgehandles.bin  — per-relationship type and property records, keyed by
+                       stable handle (only when ≥1 record)
     constraints.bin  — declared schema constraints (only when the writer is
                        given a constraint set)
     indexdefs.bin    — declared secondary-index definitions (only when the
@@ -518,12 +521,16 @@ and only present when at least one secondary index registered with
 
 ## Snapshot file format
 
-The manifest schema is versioned. `snapshot.ManifestVersion` is **5**:
+The manifest schema is versioned. `snapshot.ManifestVersion` is **6**:
 it is the highest version this build understands and the version it
 stamps on **every** manifest it writes, whatever components the snapshot
 carries. Which components a snapshot carries is read from its file list,
-never from its version. The loader accepts versions 1 to 5; versions 1 to
-4 are only read, with the meaning the builds that wrote them gave them.
+never from its version. The loader accepts versions 1 to 6; versions 1 to
+5 are only read, with the meaning the builds that wrote them gave them.
+Version 6 stores each edge property once; see
+[Version 6: each edge property stored once](#version-6-each-edge-property-stored-once).
+A build that predates version 6 refuses a version-6 manifest with
+`snapshot.ErrManifestUnsupported`.
 Version 5 is version 4 for a store in which every graph is a directed
 multigraph: its `graph_config` carries neither `"directed"` nor
 `"multigraph"`. Builds up to and including `v0.16.0` refuse a version-5
@@ -562,7 +569,7 @@ one produced before the component existed:
 | Component        | Emitted when                                                    |
 |------------------|-----------------------------------------------------------------|
 | `tombstones.bin` | the graph currently has ≥ 1 tombstoned node                       |
-| `edgehandles.bin`| the graph currently has ≥ 1 per-handle edge type/property record  |
+| `edgehandles.bin`| the graph has ≥ 1 handled relationship with a type record or a property |
 | `constraints.bin`| the writer was given a non-empty constraint set                   |
 | `indexdefs.bin`  | the writer was given a non-empty index-definition set             |
 
@@ -573,13 +580,93 @@ without losing it; the checkpointer refuses to truncate when the graph has
 either and the snapshot does not carry the matching component (see
 [Checkpoint policy](#checkpoint-policy)).
 
-`snapshot.LoadManifest` accepts versions 1 to 5; a manifest whose
-version exceeds `ManifestVersion` (6 or higher) surfaces
+`snapshot.LoadManifest` accepts versions 1 to 6; a manifest whose
+version exceeds `ManifestVersion` (7 or higher) surfaces
 `snapshot.ErrManifestUnsupported`. The high-level
 `snapshot.LoadSnapshotFull` reads every shape and returns empty
 `LabelsReadback` / `PropertiesReadback` / `MapperReadback` /
 `TombstonesReadback` / `EdgeHandlesReadback` / `ConstraintsReadback` /
 `IndexDefsReadback` for components that are absent.
+
+### Version 6: each edge property stored once
+
+A relationship's properties are the cells of its adjacency slot, the only copy
+of them in memory, and version 6 stores them once on disk too:
+
+- **`edgehandles.bin`** holds one record per relationship whose slot carries a
+  stable handle and has a relationship type record or at least one property.
+  The record's property set is read from the slot. It is the only home of a
+  handled relationship's properties.
+- **`properties.bin`** holds node records as before, and edge records only for
+  the slots of a pair that carry no stable handle (slots written through the
+  Go API without a handle), coalesced per `(src, dst)` over those slots alone.
+- The record layout of both files is unchanged (`formatVersion` 1). Version 6
+  changes which records they hold, not how a record is laid out.
+
+A restore applies the rule of the version that wrote the snapshot:
+
+- **Version 6.** A `properties.bin` edge record is written onto the slots of its
+  pair that carried no handle when the snapshot was taken: handle 0, or a
+  handle above the largest handle in `csr.bin`, which the CSR apply minted for
+  a handle-less slot. Each `edgehandles.bin` record then replaces its slot's
+  whole property set.
+- **Version 5 and older** (the v1 rule). A `properties.bin` edge record is
+  written onto every slot of its pair, and each `edgehandles.bin` record then
+  replaces its slot's whole property set, a record with no property included.
+  That reproduces what Cypher read from such a store, where a relationship with
+  a by-handle record read its own set and never the per-pair values. A record
+  whose handle names no slot changes nothing and is counted.
+
+### Migration of a store written before version 6
+
+Since this format, the WAL control file records which edge-property format its
+history was written under (`store/wal/FORMAT.md`):
+
+- **Control version 2** is written for every new store. A Cypher relationship
+  write logs one by-handle frame (`OpSetEdgePropertyByHandle`,
+  `OpDelEdgePropertyByHandle`); a Go-API per-pair write logs `OpSetEdgeProperty`
+  / `OpDelEdgeProperty` and writes every slot of the pair.
+- **Control version 1** marks a history written by an earlier build, which
+  logged a per-pair frame beside the by-handle frame of a Cypher write. A
+  control file created while converting a legacy single-file log is written at
+  version 1, and every rewrite of a version-1 file keeps version 1.
+
+Recovery treats a store as **pre-migration** when its manifest version is 5 or
+lower, or when it has no manifest and its WAL is a version-1 control file with
+segments or a non-empty legacy single-file log. The first clean open of such a
+store migrates it before `recovery.Open` returns:
+
+1. The snapshot is restored with the v1 rule above. The number of pairs that
+   hold both a slot an `edgehandles.bin` record names and a slot no record names
+   (`mixed_pairs`), and the number of records whose handle names no slot
+   (`records_without_slot`), are counted and logged in one line.
+2. The WAL suffix is replayed with the compatibility rule: one bit per slot
+   records whether the relationship had a by-handle record. A per-pair Set or
+   Del frame writes only the slots whose bit is clear, and the first by-handle
+   frame for a slot whose bit is clear first clears that slot's properties.
+   This reproduces what the earlier build's Cypher read.
+3. The recovered graph is checkpointed: a version-6 snapshot is published with
+   the usual swap, and the WAL below its redo position is reclaimed.
+4. The control file is rewritten at version 2 (`wal.Writer.MarkFormatCurrent`).
+
+A crash before step 3 publishes its snapshot leaves the pre-migration store, and
+the next open repeats the migration, which is deterministic. A crash after the
+publication and before step 4 leaves a version-6 manifest beside a version-1
+control file; the next clean open only reclaims the folded segments and rewrites
+the control file. An unclean recovery opens read-only and does not migrate.
+
+After the migration a build that predates version 6 refuses the store: the
+manifest by `snapshot.ErrManifestUnsupported`, and the version-2 control file by
+`wal.ErrControlCorrupt`, which also keeps such a build away from a new store
+that has never been checkpointed.
+
+A live by-handle write to a handle that no slot of its pair carries is refused
+with `lpg.ErrEdgeHandleNotFound` and changes nothing; through `store/txn` it
+refuses the whole commit, and nothing is logged. A WAL frame of that shape can
+therefore only come from an earlier build: replay skips a by-handle property
+frame whose handle names no slot and counts it under
+`store.recovery.applyOp.byHandleSlotMissing`, and replays a by-handle type
+frame or instance removal as that build applied it.
 
 The **checkpointer** does not call `WriteSnapshotFull*` at all: it serialises
 the graph into a `snapshot.Capture` under an MVCC instant and publishes it with
@@ -1127,6 +1214,9 @@ Edge property records whose endpoints resolve but whose edge is
 absent from the adjacency list are skipped and counted via
 `store.snapshot.ApplyProperties.edgeMissing`. This matches
 `lpg.Graph.SetEdgeProperty`'s own no-op-on-missing-edge contract.
+From manifest version 6 an edge record is applied only to the slots of its
+pair that carried no stable handle; see
+[Version 6: each edge property stored once](#version-6-each-edge-property-stored-once).
 
 #### WAL coverage for properties (T931)
 
@@ -1166,26 +1256,38 @@ byte-identical.
 
 ### `snapshot/edgehandles.bin` (binary, optional)
 
-The per-handle edge metadata: each parallel edge's own relationship type and
-properties, keyed by its stable handle. `labels.bin` and `properties.bin`
-deliberately collapse parallel edges onto a single `(src, dst)` per-pair record,
-and `csr.bin`'s trailing handle column restores the identities but not the
-metadata — so without this component a self-sufficient snapshot would recover
+The per-relationship edge metadata: each handled relationship's own
+relationship type and properties, keyed by its stable handle. `labels.bin`
+collapses parallel edges onto a single `(src, dst)` per-pair record, and from
+manifest version 6 `properties.bin` carries no edge record for a handled slot
+at all, so this component is the only home of a handled relationship's
+properties. `csr.bin`'s trailing handle column restores the identities but not
+the metadata: without this component a self-sufficient snapshot would recover
 the right parallel edges with the right handles, and every one of them would
-read back the per-pair *union* of types instead of its own.
+read back the per-pair *union* of types and no property. See
+[Version 6: each edge property stored once](#version-6-each-edge-property-stored-once)
+for which records it holds and how a restore applies them.
 
-Little-endian throughout; the CRC32C is in the manifest entry.
+Little-endian throughout. The CRC32C in the manifest entry covers the file
+bytes as written, that is the compressed form.
 
 | Offset | Field         | Type                                                   |
 |--------|---------------|--------------------------------------------------------|
 | 0      | magic         | uint32 LE = `0x44484553` (`'SEHD'`)                    |
-| 4      | formatVersion | uint32 LE (currently 1)                                |
-| 8      | labelTableLen | uint64 LE                                              |
-| ...    | labels        | labelTableLen × (uint32 utf8Len, [utf8Len]byte)        |
-| ...    | keyTableLen   | uint64 LE                                              |
-| ...    | keys          | keyTableLen × (uint32 utf8Len, [utf8Len]byte)          |
-| ...    | recordCount   | uint64 LE                                              |
-| ...    | records       | see below                                              |
+| 4      | formatVersion | uint32 LE (currently 2)                                |
+| 8      | payloadLen    | uint64 LE, the decompressed payload length in bytes    |
+| 16     | payload       | one zstd frame (RFC 8878) holding payloadLen bytes     |
+
+The decompressed payload is:
+
+| Field         | Type                                                   |
+|---------------|--------------------------------------------------------|
+| labelTableLen | uint64 LE                                              |
+| labels        | labelTableLen × (uint32 utf8Len, [utf8Len]byte)        |
+| keyTableLen   | uint64 LE                                              |
+| keys          | keyTableLen × (uint32 utf8Len, [utf8Len]byte)          |
+| recordCount   | uint64 LE                                              |
+| records       | see below                                              |
 
 Each record is:
 
@@ -1198,6 +1300,35 @@ uint32 labelCount
 uint32 propCount
 [propCount × (uint32 keyIdx, uint8 kind, uint32 valueLen, [valueLen]byte)]
 ```
+
+The writer compresses the payload as a stream, chunk by chunk, with
+`github.com/klauspost/compress/zstd` at level 1 (`SpeedFastest`), a 4 MiB
+window, a single-threaded encoder, the payload length as the frame content
+size, and a content checksum. The encoder is deterministic, so two snapshots of
+the same state are byte-identical for a given build of the library.
+
+Both readers (the materialising `LoadSnapshotFull` and the streamed restore)
+decode the frame as a stream and bound it:
+
+- `payloadLen` above 1 TiB, or a `recordCount` that `payloadLen` cannot hold at
+  32 bytes per record, is refused before any record is read.
+- The decoder refuses a frame whose window, or single-segment content size,
+  exceeds 4 MiB, so decoding memory stays at the window plus the per-value
+  caps whatever the file declares.
+- The decoded stream is read through a limit of `payloadLen` bytes. After the
+  last record the limit must be exhausted and the frame must end there with a
+  matching content checksum. A frame that decodes to more than `payloadLen`
+  (a decompression bomb) is refused after at most one zstd block past it.
+
+Every one of these failures, like a truncated or damaged frame, is
+`snapshot.ErrEdgeHandlesCorrupted`, wrapped in `snapshot.ErrCorrupted` by the
+loaders.
+
+**Format version 1** is the same payload stored uncompressed directly after the
+`formatVersion` field, with no `payloadLen`. Snapshots written before
+format version 2, released ones included, carry it; both readers still accept
+it. The writer emits only version 2. Version 2 does not change the manifest
+version.
 
 The per-kind value bytes are identical to `properties.bin`, so the two
 components share one value codec.
@@ -1801,9 +1932,9 @@ two over an injected filesystem — return a `Result` containing the rebuilt
 - `SnapshotHit bool` — whether `snapshot/manifest.json` was found
   and validated.
 - `SnapshotSchemaVersion int` — the on-disk manifest version of the
-  snapshot that was loaded (1 for legacy CSR-only directories, 2 for
-  the labels + properties + indexes shape, 3 when `mapper.bin` is also
-  present). 0 when no snapshot was found.
+  snapshot that was loaded: 6 for every snapshot this build writes, 1 to 5 for
+  one an earlier build wrote (see "Snapshot file format"). 0 when no snapshot
+  was found.
 - `SnapshotLabels int` — how many label records the snapshot's
   `labels.bin` contributed back into the graph (before WAL replay on the
   self-sufficient path, after it on the WAL-authoritative one — see

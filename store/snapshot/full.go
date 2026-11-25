@@ -84,8 +84,8 @@ type LoadedSnapshot struct {
 // string-keyed (N=string), or a node-key codec is supplied, the writer
 // additionally emits mapper.bin — the durable (NodeID -> natural key)
 // interning table. Without it, recovery relies on WAL replay to
-// re-intern keys. The manifest is stamped at [ManifestVersion] (v5)
-// in both cases, so a build that predates v5 refuses every snapshot
+// re-intern keys. The manifest is stamped at [ManifestVersion] (v6)
+// in both cases, so a build that predates v6 refuses every snapshot
 // this writer produces.
 //
 // Atomic publication is achieved by assembling the snapshot under
@@ -743,7 +743,9 @@ func writeCaptureCore[W any](
 	// Every manifest this build writes is stamped [ManifestVersion], with
 	// or without mapper.bin: a v5 manifest omits "directed" and
 	// "multigraph", which a build that predates v5 would read as an
-	// undirected simple graph, so such a build must refuse it (rmp #3072).
+	// undirected simple graph, so such a build must refuse it (rmp #3072);
+	// a v6 properties.bin omits the handled slots' edge properties, which a
+	// build that predates v6 would read as missing (rmp #3138).
 	// Whether mapper.bin is present is read from the file list, never
 	// from the version.
 	files := []FileEntry{
@@ -931,6 +933,7 @@ func writeCaptureCore[W any](
 		metrics.IncCounter("store.snapshot.WriteSnapshotFullCtx.errors", 1)
 		return fmt.Errorf("snapshot: publish rename: %w", err)
 	}
+	crashpoint.Breakpoint("snapshot.publish.renamed-pre-dirfsync")
 	// Make the rename durable: fsync the parent directory so the
 	// new directory entry survives a crash within the journal
 	// writeback window. No-op on platforms that lack a directory
@@ -1232,6 +1235,11 @@ func loadSnapshotFullWith(fsys fileSystem, dir string, stream bool) (LoadedSnaps
 		Constraints: constraintsParsed,
 		IndexDefs:   indexDefsParsed,
 		streamed:    streamed,
+	}
+	// A version-6 properties.bin describes the handle-less slots only (rmp
+	// #3138); ApplyPropertiesToGraph restores its edge records onto them alone.
+	if m.Version >= ManifestVersionSlotProps {
+		ls.Properties.slotRule = &slotPropsRule{mintedAbove: maxCSRHandle(&ls.CSR)}
 	}
 	// A snapshot an undirected graph wrote keeps both directions of every edge;
 	// recovery folds them once the WAL above it is replayed (rmp #3072).

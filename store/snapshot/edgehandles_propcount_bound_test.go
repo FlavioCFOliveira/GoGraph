@@ -35,7 +35,7 @@ func TestSec_Store_EdgeHandlesPropCountMapBounded(t *testing.T) {
 	putU64 := func(v uint64) { b = binary.LittleEndian.AppendUint64(b, v) }
 
 	putU32(edgeHandlesMagic)
-	putU32(edgeHandlesFormatVersion)
+	putU32(edgeHandlesFormatVersionPlain)
 	putU64(0) // labels string table: empty
 	putU64(0) // keys string table: empty
 	putU64(1) // record count = 1

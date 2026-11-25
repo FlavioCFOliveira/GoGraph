@@ -89,6 +89,13 @@ type writeCtx struct {
 	// snap is the read view this transaction resolves through, held inline so
 	// [Graph.writerView] can hand out &w.snap without allocating.
 	snap Snapshot
+	// revoker is the horizon a REVOCABLE transaction validates against, or nil
+	// for every other transaction (rmp #3141). Set once by
+	// [Graph.MarkTxRevocable] before the transaction is shared, cleared when
+	// the state is re-armed. When the horizon has revoked this transaction's
+	// slot, [writeCtx.err] reports [ErrSnapshotTooOld], which refuses its further
+	// writes and aborts it at its end like any other doomed transaction.
+	revoker *mvcc.Horizon
 	// snapMemo is snap's verdict memo, held inline so a transaction's view costs
 	// no allocation; snap.memo points here (see [Snapshot.memo]). A write
 	// transaction's view may be read by several goroutines writing through it.
@@ -331,6 +338,7 @@ func (g *Graph[N, W]) acquireWriteCtx(startTS, txID uint64) *writeCtx {
 	w.startTS, w.txID = startTS, txID
 	clear(w.snapMemo.verdict)
 	w.snap = Snapshot{startTS: startTS, txID: txID, memo: &w.snapMemo}
+	w.revoker = nil
 	w.counts = &g.writeCounts
 	w.conflict.Store(nil)
 	// EVERY mutable field must be reset here, because this state is RECYCLED. A
@@ -524,13 +532,20 @@ func (w *writeCtx) doomed() bool {
 	return w != nil && w.conflict.Load() != nil && !w.undoing.Load()
 }
 
-// err returns the conflict that doomed this transaction, or nil.
+// err returns the conflict that doomed this transaction, [ErrSnapshotTooOld] when
+// its revocable snapshot was revoked, or nil.
 func (w *writeCtx) err() error {
 	if w == nil {
 		return nil
 	}
 	if c := w.conflict.Load(); c != nil {
 		return c
+	}
+	// A revoked snapshot dooms the transaction too (rmp #3141): its reads may no
+	// longer be exact, so nothing it decides from them may commit. One nil test
+	// for every transaction that did not opt in.
+	if w.revoker != nil && w.revoker.Revoked(w.snap.slot) {
+		return ErrSnapshotTooOld
 	}
 	return nil
 }

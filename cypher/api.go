@@ -128,6 +128,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/internal/crashpoint"
+	"github.com/FlavioCFOliveira/GoGraph/internal/edgepropseam"
 	"github.com/FlavioCFOliveira/GoGraph/internal/memlimit"
 	cmetrics "github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	"github.com/FlavioCFOliveira/GoGraph/internal/planseam"
@@ -2725,11 +2726,16 @@ func (e *Engine) runRead(ctx context.Context, query string, params map[string]ex
 	// then owned by the handle, so it is NOT released here — releasing a
 	// snapshot the caller still holds would let reclamation free versions the
 	// next statement of that transaction can still reach.
+	//
+	// The statement's own snapshot is REVOCABLE (rmp #3141): every row is
+	// materialised below while the snapshot is held, and the snapshot is validated
+	// after the drain, so a statement whose snapshot the retention budget revoked
+	// returns ErrSnapshotTooOld and never a row read after its versions were freed.
 	var snap *lpg.Snapshot
 	if at != nil {
 		snap = at.snap
 	} else {
-		snap = e.g.BeginRead()
+		snap = e.g.BeginReadRevocable()
 		defer e.g.EndRead(snap)
 	}
 	// NO SWEEP HERE (rmp #2308). This used to call lpg.Graph.ReclaimIdle, which
@@ -2753,6 +2759,13 @@ func (e *Engine) runRead(ctx context.Context, query string, params map[string]ex
 	}()
 	if buildErr != nil {
 		return nil, fmt.Errorf("cypher: build plan: %w", buildErr)
+	}
+	// Validated AFTER the drain: a nil result proves every row was read before any
+	// version this snapshot needed could be freed (rmp #3141).
+	if serr := e.g.CheckSnapshot(snap); serr != nil {
+		_ = r.Close() // releases the engine-wide memory charge; the rows are discarded
+		cmetrics.IncCounter("cypher.snapshotTooOld", 1)
+		return nil, fmt.Errorf("cypher: %w", serr)
 	}
 	return r, nil
 }
@@ -3213,7 +3226,7 @@ func (e *Engine) profileMaterialised(
 	if at != nil {
 		snap = at.snap
 	} else {
-		snap = e.g.BeginRead()
+		snap = e.g.BeginReadRevocable() // validated after the drain (rmp #3141)
 		defer e.g.EndRead(snap)
 	}
 	func() {
@@ -3241,6 +3254,11 @@ func (e *Engine) profileMaterialised(
 	}()
 	if buildErr != nil {
 		return nil, exec.PlanNode{}, fmt.Errorf("cypher: build plan: %w", buildErr)
+	}
+	if serr := e.g.CheckSnapshot(snap); serr != nil {
+		_ = res.Close()
+		cmetrics.IncCounter("cypher.snapshotTooOld", 1)
+		return nil, exec.PlanNode{}, fmt.Errorf("cypher: %w", serr)
 	}
 	return res, tree, nil
 }
@@ -15299,61 +15317,71 @@ func edgePropsToExprMap(g *lpg.ReadView[string, float64], srcKey, dstKey string)
 	return edgeProps
 }
 
-// edgePropsByHandleToExprMap builds the relationship property map for the SINGLE
+// edgePropsByHandleToExprMap builds the relationship property map of the SINGLE
 // parallel edge instance identified by handle on the directed pair
-// (srcKey -> dstKey), rather than the latest-wins coalesced union over every
-// parallel slot that [edgePropsToExprMap] returns. It is the per-instance
-// counterpart used to give a bound relationship variable its OWN properties when
-// several parallel edges connect the same node pair (rmp #1684): two edges
-// (a)-[:R1 {w:10}]->(b) and (a)-[:R2 {w:20}]->(b) must each report their own w,
-// not a merged value.
+// (srcKey -> dstKey) — the cells of its own adjacency slot (rmp #3137) — rather
+// than the latest-wins coalesced union over every parallel slot that
+// [edgePropsToExprMap] returns. Two edges (a)-[:R1 {w:10}]->(b) and
+// (a)-[:R2 {w:20}]->(b) each report their own w (rmp #1684).
 //
-// It reads the per-handle property store via [lpg.Graph.EdgePropertiesByHandle]
-// (which both write paths — CreateRelationship and MergeRelationship — populate
-// per CSR slot) and applies the SAME [lpgPropToExpr] conversion as the per-pair
-// builder, so the resulting values are byte-identical in shape: temporals stored
-// as SOH-tagged strings decode to native temporal values, and a stored PropTime /
-// PropBytes maps to expr.Null exactly as it would through the coalesced path
-// (the temporal storage contract, graph/lpg/edge_property.go). Returns nil (an
-// absent map) when the handle is 0, was never written, or the pair carries no
-// properties for it.
+// found reports whether a slot of srcKey towards dstKey carries handle. A found
+// relationship with no property returns (nil, true): an EMPTY map that is the
+// relationship's own and must never be replaced by the per-pair union, which
+// holds the properties of every parallel sibling (rmp #2705). Only found ==
+// false — handle 0, or a value whose identity no slot carries, such as the
+// positional identity of a graph without handles — leaves the caller to fall
+// back to the per-pair store.
 //
-// A nil return is NOT a fallback signal. This sentence used to end "— the caller
-// then falls back to the per-pair map", which described the pre-#1684 ladder in
-// which the by-handle map was an OVERRIDE layered over the coalesced one. It has
-// not been true since #1684 made the routing EXCLUSIVE, and the two statements
-// contradicted each other for long enough to be worth naming (rmp #2705). The
-// exclusive behaviour is the intended one, and it is what runs: [buildEdgeProps]
-// decides the route once per row from the by-handle MEMBERSHIP signal
-// (hasByHandleEntry, resolved from the separate by-handle LABEL store) — never
-// from whether this map came back empty. So a bound instance that has a
-// by-handle label and an empty property bag correctly reports keys(r) = [] and
-// r.k IS NULL, instead of inheriting a propertied parallel sibling's keys from
-// the per-pair union. The per-pair store is reached only when the membership
-// signal is absent altogether (a 0-handle or pre-handle edge, or a
-// Go-API edge that stamped a handle but wrote the per-pair store only). See
-// [lazyRelResolver] and [expr.RelSource], which state the same exclusivity.
+// The values are converted with the SAME [lpgPropToExpr] as the per-pair
+// builder, so temporals stored as SOH-tagged strings decode to native temporal
+// values, and a stored PropTime / PropBytes maps to expr.Null exactly as it
+// would through the coalesced path.
 //
-// Designed as the reusable by-handle property accessor: it is keyed purely on
-// (srcKey, dstKey, handle) so the same primitive serves the path / VLE renderers
-// (rmp #1685) without a per-call-site copy.
+// It streams the cells through the module-private read of internal/edgepropseam
+// instead of materialising the map lpg.ReadView.EdgePropertiesByHandle returns,
+// which every row paid for and discarded at once (rmp #2919).
 //
-// Isolation: it returns a freshly owned map and aliases no graph-internal state;
-// it is safe for concurrent use under the same per-shard contract as
-// [lpg.Graph.EdgePropertiesByHandle]. To read a view consistent with the
-// adjacency layer, the caller resolves the correlated reads through one
-// [lpg.ReadView] pinned by [lpg.Graph.BeginRead] / [lpg.Graph.ReadAt] and released
-// with [lpg.Graph.EndRead] — which is exactly what the g parameter already is.
-func edgePropsByHandleToExprMap(g *lpg.ReadView[string, float64], srcKey, dstKey string, handle uint64) expr.MapValue {
-	raw := g.EdgePropertiesByHandle(srcKey, dstKey, handle)
-	if len(raw) == 0 {
-		return nil
+// Isolation: it reads one adjacency entry version at g's instant and returns a
+// freshly owned map. Safe for concurrent use.
+func edgePropsByHandleToExprMap(g *lpg.ReadView[string, float64], srcKey, dstKey string, handle uint64) (props expr.MapValue, found bool) {
+	if handle == 0 {
+		return nil, false
 	}
-	out := make(expr.MapValue, len(raw))
-	for name, pv := range raw {
-		out[name] = lpgPropToExpr(pv)
+	m := g.AdjList().Mapper()
+	srcID, ok := m.Lookup(srcKey)
+	if !ok {
+		return nil, false
 	}
-	return out
+	dstID, ok := m.Lookup(dstKey)
+	if !ok {
+		return nil, false
+	}
+	found = edgepropseam.ForEachEdgePropertyByHandle(g, srcID, dstID, handle, func(name string, pv lpg.PropertyValue) {
+		if props == nil {
+			props = make(expr.MapValue, 8)
+		}
+		props[name] = lpgPropToExpr(pv)
+	})
+	return props, found
+}
+
+// relHasHandleSlot reports whether a slot of srcKey towards dstKey carries
+// handle at g's instant: whether the relationship's properties are its own
+// slot's cells. It allocates nothing.
+func relHasHandleSlot(g *lpg.ReadView[string, float64], srcKey, dstKey string, handle uint64) bool {
+	if handle == 0 {
+		return false
+	}
+	m := g.AdjList().Mapper()
+	srcID, ok := m.Lookup(srcKey)
+	if !ok {
+		return false
+	}
+	dstID, ok := m.Lookup(dstKey)
+	if !ok {
+		return false
+	}
+	return edgepropseam.ForEachEdgePropertyByHandle[lpg.PropertyValue](g, srcID, dstID, handle, nil)
 }
 
 func lpgPropToExpr(pv lpg.PropertyValue) expr.Value {
@@ -15967,8 +15995,8 @@ type lazyRelResolver struct {
 // Value equivalence with the eager build, per route:
 //
 //   - by-handle — [lpg.ReadView.EdgePropertyByHandle] returns exactly the cell
-//     [lpg.ReadView.EdgePropertiesByHandle] would hold under key (same shard,
-//     same instance bag, same snapshot reconstruction), and lpgPropToExpr is the
+//     [lpg.ReadView.EdgePropertiesByHandle] would hold under key (same entry,
+//     same slot, same snapshot reconstruction), and lpgPropToExpr is the
 //     same conversion [edgePropsByHandleToExprMap] applies to it.
 //   - per-pair — [lpg.ReadView.GetEdgeProperty] scans the same entry view with
 //     the same bound and the same latest-dst-matching-slot-wins rule that
@@ -16060,14 +16088,12 @@ func relLazyRoute(g *lpg.ReadView[string, float64], stKey, enKey string, fwdHand
 	if relUse == nil || relUse.needsWholeNode || relUse.hasScalarFnNeed() || len(relUse.keys) == 0 {
 		return expr.RelSource{}, false
 	}
-	switch {
-	case fwdHandle != 0 && hasByHandleEntry:
+	// The rule of [buildEdgeProps]: by handle exactly when a slot carries the
+	// handle (rmp #3137); the per-pair store otherwise.
+	if fwdHandle != 0 && (hasByHandleEntry || relHasHandleSlot(g, stKey, enKey, fwdHandle)) {
 		return expr.RelSource{StartKey: stKey, EndKey: enKey, Handle: fwdHandle, ByHandle: true}, true
-	case fwdHandle == 0 || !g.AnyEdgeHandlePropertyEverWritten():
-		return expr.RelSource{StartKey: stKey, EndKey: enKey}, true
-	default:
-		return expr.RelSource{}, false
 	}
+	return expr.RelSource{StartKey: stKey, EndKey: enKey}, true
 }
 
 // upgradeNodeIDToValuePartial is the lazy counterpart of [upgradeNodeIDToValue].
@@ -16997,20 +17023,14 @@ func buildRelationshipValueFromRow(row exec.Row, meta *edgeVarInfo, g *lpg.ReadV
 			// latest-wins union over parallel siblings — keeping the property
 			// granularity congruent with the type granularity.
 			handled := false
-			// hasByHandleEntry is the by-handle MEMBERSHIP signal that gates the
-			// property routing below (rmp #1684). A non-zero fwdHandle is NOT on
-			// its own sufficient: the public Go API (Graph.AddEdge[H] +
-			// Graph.SetEdgeProperty) stamps a handle on the slot but writes the
-			// per-pair store ONLY, leaving the by-handle store with NO entry — so
-			// routing such an edge's reads by-handle would drop all its properties.
-			// Cypher CREATE/MERGE always record the (mandatory, immutable)
-			// relationship TYPE by-handle, so a per-instance edge — even one with
-			// zero properties — always has a by-handle LABEL entry. The label entry
-			// is therefore the reliable presence marker: it survives an emptied
-			// property bag (REMOVE of the last property prunes the bag but never the
-			// label), so a zero-property Cypher parallel edge still routes
-			// by-handle and reports keys(r)=[] / r.x IS NULL without leaking a
-			// propertied sibling's keys. len(perHandle) > 0 captures it here.
+			// hasByHandleEntry reports whether the bound instance has a by-handle
+			// TYPE record (rmp #1684). Cypher CREATE/MERGE always record the
+			// (mandatory, immutable) relationship type by handle; an edge created
+			// through the public Go API (Graph.AddEdge[H]) has none, and its type
+			// is the pair's derived union. Since rmp #3137 the signal no longer
+			// routes the properties: buildEdgeProps reads the cells of the slot
+			// that carries fwdHandle, an empty set included, for a Go-API
+			// relationship as for a Cypher one. len(perHandle) > 0 captures it here.
 			hasByHandleEntry := false
 			if fwdHandle != 0 {
 				if perHandle := g.EdgeLabelsByHandleID(stID, enID, fwdHandle); len(perHandle) > 0 {
@@ -17239,31 +17259,24 @@ var relPresencePlaceholder = expr.BoolValue(true)
 //     map for exactly the present presence keys, resolved via
 //     [lpg.Graph.EdgeHasProperty]; absent keys are omitted so IS NULL sees null.
 //
-// fwdHandle, gated by hasByHandleEntry, disambiguates parallel edges (rmp #1684).
-// hasByHandleEntry is the by-handle MEMBERSHIP signal resolved in
-// [buildRelationshipValueFromRow]: the bound relationship has a by-handle entry
-// (its mandatory type was recorded by-handle by Cypher CREATE/MERGE, or a
-// property was). When it holds (and fwdHandle is non-zero), the row's bound
-// relationship is a SPECIFIC parallel instance and every branch sources from that
-// ONE edge's per-handle property store ([edgePropsByHandleToExprMap]) instead of
-// the latest-wins coalesced union over all parallel slots, so r.foo /
-// properties(r) / RETURN r / keys(r) / r.k IS [NOT] NULL all report THAT edge's
-// own state — congruent with the already-per-instance type(r). A zero-property
-// Cypher parallel edge still routes by-handle (its by-handle TYPE entry sets the
-// signal) and correctly reports keys(r)=[] / r.x IS NULL without leaking a
-// propertied sibling's keys.
+// fwdHandle disambiguates parallel edges (rmp #1684). When a slot of the pair
+// carries fwdHandle (rmp #3137), the row's bound relationship is a SPECIFIC
+// parallel instance and every branch sources from the cells of that ONE slot
+// ([edgePropsByHandleToExprMap]) instead of the latest-wins coalesced union over
+// all parallel slots, so r.foo / properties(r) / RETURN r / keys(r) /
+// r.k IS [NOT] NULL all report THAT edge's own state — congruent with the
+// already-per-instance type(r). A zero-property parallel edge reads its own
+// empty slot and correctly reports keys(r)=[] / r.x IS NULL without leaking a
+// propertied sibling's keys. This holds for a Go-API relationship as for a
+// Cypher one; hasByHandleEntry, the by-handle TYPE record, no longer routes.
 //
 // Otherwise every branch falls back to the per-pair coalesced surfaces,
-// byte-identical to the original build. The fallback covers (a) a legacy /
-// 0-sentinel edge (fwdHandle == 0), AND (b) an edge created through
-// the public Go API (Graph.AddEdge[H] + Graph.SetEdgeProperty), which stamps a
-// handle but writes the per-pair store ONLY, so it has NO by-handle entry and
-// per-pair is its sole materialised property mapping (hasByHandleEntry false). It
-// is the same fallback ladder the type path uses above.
+// byte-identical to the original build. The fallback covers a legacy /
+// 0-sentinel edge (fwdHandle == 0) and a handle no slot of the pair carries.
 //
 // C9 holds because, on each side of the fallback, the value map, the presence
-// test, and the key enumeration expose the same view: per-handle when the by-
-// handle entry is present (all three read the one by-handle map, kind-gated as
+// test, and the key enumeration expose the same view: the slot's cells when a
+// slot carries fwdHandle (all three read the one by-handle map, kind-gated as
 // below), per-pair coalesced otherwise. In every field-extractor / presence case
 // the relationship value carries no real property value, so only the scalar/list
 // the function extracts ever escapes into a result row (#1659 / #1638).
@@ -17276,31 +17289,14 @@ var relPresencePlaceholder = expr.BoolValue(true)
 // r.k IS [NOT] NULL on the bound instance.
 func buildEdgeProps(g *lpg.ReadView[string, float64], stKey, enKey string, fwdHandle uint64, hasByHandleEntry bool, relUse *nodeScalarUse) expr.MapValue {
 	// useByHandle is the single routing decision shared by all branches so the
-	// whole map, keys(r), and the presence test stay congruent. The property-map
-	// disjunct (a non-empty by-handle bag) is load-bearing for any future writer
-	// that records a by-handle property without a by-handle label; today every
-	// by-handle edge also has its type recorded, which is what hasByHandleEntry
-	// already captures from the type-resolution path.
-	//
-	// The probe is skipped when the graph has NEVER recorded a by-handle edge
-	// property (rmp #2387). That leaves the routing decision below unchanged
-	// rather than approximating it: with the latch false the by-handle store is
-	// provably empty, so edgePropsByHandleToExprMap could only return nil, so
-	// the len(byHandle) > 0 disjunct could only be false — and the decision
-	// reduces to hasByHandleEntry, which is resolved from the separate by-handle
-	// TYPE store and is untouched here. When hasByHandleEntry DOES hold the
-	// probe still runs, because byHandle is then the value source every branch
-	// reads. The future writer the disjunct exists for is preserved too: a
-	// writer that records a by-handle property without a by-handle label sets
-	// the latch by doing so, which re-enables the probe that then observes it.
-	// The latch is one atomic load in place of two Mapper lookups, a shard
-	// mutex and a double map lookup, and the load is only reached when a handle
-	// is actually bound.
-	var byHandle expr.MapValue
-	if fwdHandle != 0 && (hasByHandleEntry || g.AnyEdgeHandlePropertyEverWritten()) {
-		byHandle = edgePropsByHandleToExprMap(g, stKey, enKey, fwdHandle)
-	}
-	useByHandle := fwdHandle != 0 && (hasByHandleEntry || len(byHandle) > 0)
+	// whole map, keys(r), and the presence test stay congruent. A relationship
+	// whose handle a slot carries owns that slot's cells, the one home of its
+	// properties (rmp #3137): it reads them, an empty set included, and never
+	// the per-pair union. The per-pair store serves only a slot without a
+	// handle. hasByHandleEntry, the by-handle TYPE record, no longer decides:
+	// the slot itself answers, for a Go-API relationship as for a Cypher one.
+	byHandle, useByHandle := edgePropsByHandleToExprMap(g, stKey, enKey, fwdHandle)
+	_ = hasByHandleEntry // kept in the signature: the type resolution supplies it
 	if relUse != nil && !relUse.needsWholeNode && len(relUse.keys) == 0 {
 		switch {
 		case relUse.needsKeyNames:
@@ -18055,8 +18051,8 @@ func buildIRProjection(
 										edgeType = pickEdgeType(ets, capturedMeta.acceptedTypes)
 									}
 									// The properties follow the SAME per-instance routing
-									// as the type: the bound edge's own by-handle bag when
-									// it has one, the per-pair store otherwise. Reading the
+									// as the type: the cells of the bound edge's own slot when
+									// a slot carries its handle, the per-pair store otherwise. Reading the
 									// per-pair store unconditionally reported the coalesced
 									// value of a parallel sibling (rmp #2910).
 									edgeProps = buildEdgeProps(capturedG, propSrc, propDst, edgeID, hasByHandleEntry, nil)
@@ -22398,8 +22394,8 @@ func (a *lpgMutatorAdapter) NodePropertiesInTx(n string) map[string]lpg.Property
 	return a.g.WriterViewOf(a.wtx).NodeProperties(n)
 }
 
-// EdgePropertiesByHandleInTx is [lpgMutatorAdapter.NodePropertiesInTx] for one
-// relationship instance's by-handle bag (rmp #2943; see [exec.relClearKeys]).
+// EdgePropertiesByHandleInTx is [lpgMutatorAdapter.NodePropertiesInTx] for the
+// cells of one relationship's own slot (rmp #2943, #3137; see [exec.relClearKeys]).
 func (a *lpgMutatorAdapter) EdgePropertiesByHandleInTx(src, dst string, handle uint64) map[string]lpg.PropertyValue {
 	return a.g.WriterViewOf(a.wtx).EdgePropertiesByHandle(src, dst, handle)
 }
@@ -22488,8 +22484,8 @@ func (a *lpgMutatorAdapter) DelEdgeProperty(src, dst, key string) error {
 }
 
 // delEdgePropertyUncounted is [lpgMutatorAdapter.DelEdgeProperty] without the
-// -properties gate, so DelEdgePropertyOnInstance can attribute the counter by
-// the targeted instance's own bag instead of the per-pair aggregate (#2500).
+// -properties gate, so a caller can attribute the counter by the targeted
+// instance's own cells instead of the per-pair aggregate (#2500).
 //
 // It reports whether the removal wrote a version. The lpg primitive is void, so a
 // REFUSED removal — a peer's uncommitted write heads the entry — dooms the
@@ -22525,24 +22521,35 @@ func (a *lpgMutatorAdapter) delEdgePropertyUncounted(src, dst, key string) (took
 	return took, nil
 }
 
-// DelEdgePropertyOnInstance removes key from the (src, dst) per-pair store and
-// from the targeted instance's by-handle bag, gating -properties on the
-// BY-HANDLE presence probe (#2500): the per-pair entry is aggregate state
-// shared by every parallel instance, so gating on it reports the removal only
-// once per pair — a REMOVE that strips a present property from a sibling
-// instance must still count 1, and a REMOVE of a property absent on the
-// targeted instance must count 0 (openCypher: a no-op).
+// enqueueEdgePropertyChange queues the index change of a relationship
+// property write or removal on (src, dst), when the adapter buffers changes. A
+// removal passes the zero value.
+func (a *lpgMutatorAdapter) enqueueEdgePropertyChange(op index.ChangeOp, src, dst, key string, value lpg.PropertyValue) {
+	if a.buf == nil {
+		return
+	}
+	c := index.Change{Op: op, Node: a.resolveID(src), Dst: a.resolveID(dst), Property: checkedKeyID(a.g, key)}
+	if op == index.OpSetEdgeProperty {
+		c.NewValue = value
+	}
+	a.buf.Enqueue(c)
+}
+
+// DelEdgePropertyOnInstance removes key from the targeted instance alone — the
+// cell of its own adjacency slot (rmp #3137) — gating -properties on that
+// instance's presence probe (#2500): a REMOVE that strips a present property
+// from one parallel instance counts 1, and a REMOVE of a property absent on the
+// targeted instance counts 0 (openCypher: a no-op).
 func (a *lpgMutatorAdapter) DelEdgePropertyOnInstance(src, dst string, handle uint64, key string) error {
 	if err := lpg.CheckToken("edge property key", key); err != nil {
 		return err
 	}
 	var present bool
 	if a.counters != nil {
-		_, present = a.g.EdgePropertiesByHandleAsOf(src, dst, handle, nil)[key]
+		_, present = a.g.EdgePropertyByHandleAsOf(src, dst, handle, key, nil)
 	}
-	if _, err := a.delEdgePropertyUncounted(src, dst, key); err != nil {
-		return err
-	}
+	// The instance's own cell only (rmp #3137): a per-pair removal would clear
+	// key on every parallel relationship of the pair.
 	took, err := a.delEdgePropertyByHandle(src, dst, handle, key)
 	if err != nil {
 		return err
@@ -22654,12 +22661,17 @@ func (a *lpgMutatorAdapter) SetEdgePropertyByHandle(src, dst string, handle uint
 	var prev lpg.PropertyValue
 	var had bool
 	if r.active() && handle != 0 {
-		prev, had = a.g.EdgePropertiesByHandleAsOf(src, dst, handle, nil)[key]
+		prev, had = a.g.EdgePropertyByHandleAsOf(src, dst, handle, key, nil)
 	}
 	if err := a.w().SetEdgePropertyByHandle(src, dst, handle, key, value); err != nil {
 		return err
 	}
+	// The by-handle write is the relationship's only property write (rmp #3137),
+	// so it counts the +properties side effect and queues the index change the
+	// per-pair write queued.
+	a.countPropertySet()
 	r.recordSetEdgePropertyByHandle(src, dst, handle, key, prev, had)
+	a.enqueueEdgePropertyChange(index.OpSetEdgeProperty, src, dst, key, value)
 	return nil
 }
 func (a *lpgMutatorAdapter) DelEdgePropertyByHandle(src, dst string, handle uint64, key string) error {
@@ -22677,8 +22689,8 @@ func (a *lpgMutatorAdapter) delEdgePropertyByHandle(src, dst string, handle uint
 	r := a.rec()
 	var prev lpg.PropertyValue
 	var had bool
-	if r.active() && handle != 0 {
-		prev, had = a.g.EdgePropertiesByHandleAsOf(src, dst, handle, nil)[key]
+	if (r.active() || a.buf != nil) && handle != 0 {
+		prev, had = a.g.EdgePropertyByHandleAsOf(src, dst, handle, key, nil)
 	}
 	mark, counted := a.effectMark()
 	if err := a.w().DelEdgePropertyByHandle(src, dst, handle, key); err != nil {
@@ -22686,14 +22698,22 @@ func (a *lpgMutatorAdapter) delEdgePropertyByHandle(src, dst string, handle uint
 	}
 	took = a.tookEffect(mark, counted)
 	r.recordDelEdgePropertyByHandle(src, dst, handle, key, prev, had && took)
+	// The index change is gated on the effect, as the per-pair removal's is
+	// (rmp #3005).
+	if had && took {
+		a.enqueueEdgePropertyChange(index.OpDelEdgeProperty, src, dst, key, lpg.PropertyValue{})
+	}
 	return took, nil
 }
 func (a *lpgMutatorAdapter) EdgePropertiesByHandle(src, dst string, handle uint64) map[string]lpg.PropertyValue {
 	return a.g.EdgePropertiesByHandleAsOf(src, dst, handle, nil)
 }
-func (a *lpgMutatorAdapter) RemoveEdgeInstanceByHandle(src, dst string, handle uint64) {
-	a.liveTopo.beforeAdjWrite(src)                         // rmp #2883: journal the Init-instant run first
-	_ = a.w().RemoveEdgeInstanceByHandle(src, dst, handle) // rmp #2947: the adapter carries its statement's transaction, so the direct-write refusal, the only error, cannot occur; [exec.GraphMutator] returns nothing.
+func (a *lpgMutatorAdapter) RemoveEdgeInstanceByHandle(src, dst string, handle uint64) error {
+	a.liveTopo.beforeAdjWrite(src) // rmp #2883: journal the Init-instant run first
+	// The adapter carries its statement's transaction, so the direct-write
+	// refusal cannot occur (rmp #2947); the error is lpg.ErrEdgeHandleNotFound
+	// for a handle no slot of the pair carries (rmp #3137).
+	return a.w().RemoveEdgeInstanceByHandle(src, dst, handle)
 }
 
 // RecordConstraintInverse appends inv to this statement's undo log so a rollback
@@ -23904,8 +23924,8 @@ func (a *walMutatorAdapter) DelEdgeProperty(src, dst, key string) error {
 }
 
 // delEdgePropertyUncounted is [walMutatorAdapter.DelEdgeProperty] without the
-// -properties gate, so DelEdgePropertyOnInstance can attribute the counter by
-// the targeted instance's own bag instead of the per-pair aggregate (#2500).
+// -properties gate, so a caller can attribute the counter by the targeted
+// instance's own cells instead of the per-pair aggregate (#2500).
 //
 // It reports whether the removal wrote a version; a refused one records no
 // inverse (rmp #3003, see [lpgMutatorAdapter.delEdgePropertyUncounted]).
@@ -23946,21 +23966,33 @@ func (a *walMutatorAdapter) delEdgePropertyUncounted(src, dst, key string) (took
 	return took, txErr
 }
 
+// enqueueEdgePropertyChange is [lpgMutatorAdapter.enqueueEdgePropertyChange]
+// for the durable write path.
+func (a *walMutatorAdapter) enqueueEdgePropertyChange(op index.ChangeOp, src, dst, key string, value lpg.PropertyValue) {
+	if a.buf == nil {
+		return
+	}
+	c := index.Change{Op: op, Node: a.resolveID(src), Dst: a.resolveID(dst), Property: checkedKeyID(a.g, key)}
+	if op == index.OpSetEdgeProperty {
+		c.NewValue = value
+	}
+	a.buf.Enqueue(c)
+}
+
 // DelEdgePropertyOnInstance is [lpgMutatorAdapter.DelEdgePropertyOnInstance]
-// for the durable write path (#2500): the per-pair removal, the by-handle
-// removal, and their WAL ops all land as before; only the -properties gate
-// moves from the per-pair aggregate probe to the targeted instance's own bag.
+// for the durable write path (#2500): the by-handle removal and its one WAL op
+// ([txn.OpDelEdgePropertyByHandle]); no per-pair removal and no per-pair frame
+// (rmp #3137).
 func (a *walMutatorAdapter) DelEdgePropertyOnInstance(src, dst string, handle uint64, key string) error {
 	if err := txn.CheckSchemaField("edge property key", key); err != nil {
 		return err
 	}
 	var present bool
 	if a.counters != nil {
-		_, present = a.g.EdgePropertiesByHandleAsOf(src, dst, handle, nil)[key]
+		_, present = a.g.EdgePropertyByHandleAsOf(src, dst, handle, key, nil)
 	}
-	if _, err := a.delEdgePropertyUncounted(src, dst, key); err != nil {
-		return err
-	}
+	// The instance's own cell only (rmp #3137): a per-pair removal would clear
+	// key on every parallel relationship of the pair.
 	took, err := a.delEdgePropertyByHandle(src, dst, handle, key)
 	if err != nil {
 		return err
@@ -24099,13 +24131,18 @@ func (a *walMutatorAdapter) SetEdgePropertyByHandle(src, dst string, handle uint
 	var prev lpg.PropertyValue
 	var had bool
 	if r.active() && handle != 0 {
-		prev, had = a.g.EdgePropertiesByHandleAsOf(src, dst, handle, nil)[key]
+		prev, had = a.g.EdgePropertyByHandleAsOf(src, dst, handle, key, nil)
 	}
 	mark, counted := a.effectMark()
 	if err := a.w().SetEdgePropertyByHandle(src, dst, handle, key, value); err != nil {
 		return err
 	}
+	// The by-handle write is the relationship's only property write (rmp #3137),
+	// so it counts the +properties side effect and queues the index change the
+	// per-pair write queued.
+	a.countPropertySet()
 	r.recordSetEdgePropertyByHandle(src, dst, handle, key, prev, had)
+	a.enqueueEdgePropertyChange(index.OpSetEdgeProperty, src, dst, key, value)
 	// PreValidated: see the SetNodeProperty twin (rmp #2602).
 	// rmp #2747: propagated, never discarded.
 	// [txn.Tx.SetEdgePropertyByHandlePreValidated] returns ErrTxFinished
@@ -24131,8 +24168,8 @@ func (a *walMutatorAdapter) delEdgePropertyByHandle(src, dst string, handle uint
 	r := a.rec()
 	var prev lpg.PropertyValue
 	var had bool
-	if r.active() && handle != 0 {
-		prev, had = a.g.EdgePropertiesByHandleAsOf(src, dst, handle, nil)[key]
+	if (r.active() || a.buf != nil) && handle != 0 {
+		prev, had = a.g.EdgePropertyByHandleAsOf(src, dst, handle, key, nil)
 	}
 	mark, counted := a.effectMark()
 	if err := a.w().DelEdgePropertyByHandle(src, dst, handle, key); err != nil {
@@ -24140,6 +24177,11 @@ func (a *walMutatorAdapter) delEdgePropertyByHandle(src, dst string, handle uint
 	}
 	took = a.tookEffect(mark, counted)
 	r.recordDelEdgePropertyByHandle(src, dst, handle, key, prev, had && took)
+	// The index change is gated on the effect, as the per-pair removal's is
+	// (rmp #3005).
+	if had && took {
+		a.enqueueEdgePropertyChange(index.OpDelEdgeProperty, src, dst, key, lpg.PropertyValue{})
+	}
 	// rmp #2956: propagated, never discarded. The token gate at the top of this
 	// method refuses every name the WAL cannot carry before any write, so the
 	// in-memory write and this staged op succeed or fail together.
@@ -24152,13 +24194,21 @@ func (a *walMutatorAdapter) delEdgePropertyByHandle(src, dst string, handle uint
 func (a *walMutatorAdapter) EdgePropertiesByHandle(src, dst string, handle uint64) map[string]lpg.PropertyValue {
 	return a.g.EdgePropertiesByHandleAsOf(src, dst, handle, nil)
 }
-func (a *walMutatorAdapter) RemoveEdgeInstanceByHandle(src, dst string, handle uint64) {
+func (a *walMutatorAdapter) RemoveEdgeInstanceByHandle(src, dst string, handle uint64) error {
 	a.liveTopo.beforeAdjWrite(src) // rmp #2883: journal the Init-instant run first
 	mark, counted := a.effectMark()
-	_ = a.w().RemoveEdgeInstanceByHandle(src, dst, handle) // rmp #2947: the adapter carries its statement's transaction, so the direct-write refusal, the only error, cannot occur; [exec.GraphMutator] returns nothing.
-	if a.tookEffect(mark, counted) {                       // see [walMutatorAdapter.effectMark]
-		_ = a.tx.RemoveEdgeInstanceByHandle(src, dst, handle) // rmp #2747: [txn.Tx.RemoveEdgeInstanceByHandle] returns ErrTxFinished and nothing else, unreachable here; it stages no schema string. Discarded: [exec.GraphMutator.RemoveEdgeInstanceByHandle] returns nothing.
+	// The adapter carries its statement's transaction, so the direct-write
+	// refusal cannot occur (rmp #2947); the error is lpg.ErrEdgeHandleNotFound
+	// for a handle no slot of the pair carries (rmp #3137), and nothing is staged.
+	if err := a.w().RemoveEdgeInstanceByHandle(src, dst, handle); err != nil {
+		return err
 	}
+	if !a.tookEffect(mark, counted) { // see [walMutatorAdapter.effectMark]
+		return nil
+	}
+	// rmp #2747: [txn.Tx.RemoveEdgeInstanceByHandle] returns ErrTxFinished and
+	// nothing else; it stages no schema string. Propagated, never discarded.
+	return a.tx.RemoveEdgeInstanceByHandle(src, dst, handle)
 }
 
 // RecordConstraintInverse is [lpgMutatorAdapter.RecordConstraintInverse] for the

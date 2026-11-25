@@ -672,48 +672,38 @@ type Graph[N comparable, W any] struct {
 	edgeInstanceLabelShards [propMapShards]edgeInstanceLabelShard
 	edgeInstancePropShards  [propMapShards]edgeInstancePropShard
 
-	// edgeHandleLabelShards / edgeHandlePropShards are the stable-handle
-	// keyed analogue of the *InstanceLabel/*InstanceProp stores above.
-	// Where the instance stores key per-CREATE metadata by the 1-based
-	// per-pair CREATE index — which the read path had to re-derive
-	// positionally from CSR slot order, breaking after a delete — these
-	// stores key by the immutable per-edge handle allocated by
-	// [Graph.AddEdgeH], so the read path resolves an edge's type and
-	// properties by an identity that survives sibling-edge deletion.
+	// edgeHandleLabelShards is the stable-handle keyed analogue of the
+	// *InstanceLabel store above. Where the instance stores key per-CREATE
+	// metadata by the 1-based per-pair CREATE index — which the read path had
+	// to re-derive positionally from CSR slot order, breaking after a delete —
+	// this store keys by the immutable per-edge handle allocated by
+	// [Graph.AddEdgeH], so the read path resolves an edge's type by an identity
+	// that survives sibling-edge deletion. An edge's PROPERTIES are the cells of
+	// its adjacency slot and have no per-handle store (rmp #3137).
 	//
-	// cypher/exec.CreateRelationship calls [Graph.AddEdgeH] unconditionally
-	// and the adjacency stamps a handle on every new slot, so the read path
-	// resolves by handle (rmp #2402 measured these stores at ~45 % of a
-	// Cypher-built graph).
-	//
-	// See edge_handle.go.
+	// See edge_handle.go and edge_handle_slot.go.
 	edgeHandleLabelShards [propMapShards]edgeHandleLabelShard
-	edgeHandlePropShards  [propMapShards]edgeHandlePropShard
 
-	// anyHandleProp latches true the first time a by-handle edge PROPERTY is
-	// written and is NEVER cleared. It exists so a reader that only needs to
-	// know whether the by-handle property store can hold anything at all can
-	// answer with one atomic load instead of two Mapper lookups, a shard
-	// mutex and a double map lookup — the shape rmp #2387 measured at 1.15%
-	// of example 26's CPU, where the probe ran 17 009 744 times and its
-	// result was used zero times because the graph is built through the Go
-	// API, which writes the per-pair store only.
+	// anyHandleProp latches true the first time an edge PROPERTY is written,
+	// through any surface, and is NEVER cleared. It exists so a reader that
+	// only needs to know whether a relationship can carry any property at all
+	// can answer with one atomic load — the shape rmp #2387 measured at 1.15%
+	// of example 26's CPU, where the probe ran 17 009 744 times.
 	//
 	// Monotonicity is what makes it safe, and it is deliberately one-way:
-	//   - It is set BEFORE the write takes the shard lock, so any by-handle
+	//   - It is set BEFORE the write rebuilds the adjacency entry, so any
 	//     property that is visible to a reader was preceded, in the
 	//     sequentially-consistent order Go's memory model gives atomics, by
 	//     the latch store. A false observation of `false` therefore cannot
 	//     hide a visible property.
-	//   - It is never cleared, so a delete, an abort-withdraw or a vacuum
-	//     can only ever leave it conservatively true. Over-reporting costs a
-	//     probe that returns nothing; under-reporting would lose a stored
-	//     property, so the asymmetry is chosen on purpose.
-	// The two writers are setEdgePropertyByHandleInfo (edge_handle.go) and
-	// setEdgePropertyByHandleIDInfo (edge_handle_durable.go); every other
-	// shard site is a read, a delete, or the abort path's restore of a
-	// pre-image, which by definition needs a prior write that already
-	// latched. See [Graph.AnyEdgeHandlePropertyEverWritten].
+	//   - It is never cleared, so a delete, an abort or a vacuum can only ever
+	//     leave it conservatively true. Over-reporting costs a probe that
+	//     returns nothing; under-reporting would lose a stored property, so the
+	//     asymmetry is chosen on purpose.
+	// Every writer of the columnar block latches it: the per-pair write
+	// (edge_property.go), its bulk restore, the by-handle write and the
+	// per-source slot restore (edge_handle_slot.go), and the fused
+	// property-carrying append. See [Graph.AnyEdgeHandlePropertyEverWritten].
 	anyHandleProp atomic.Bool
 
 	// tombstones records NodeIDs that have been removed by RemoveNode.
@@ -1031,7 +1021,6 @@ type Graph[N comparable, W any] struct {
 	// and node-property pairs have, for the same reason. See mvcc_edge_side.go.
 	edgeLabelVersionActive         atomic.Int64
 	edgeHandleLabelVersionActive   atomic.Int64
-	edgeHandlePropVersionActive    atomic.Int64
 	edgeInstanceLabelVersionActive atomic.Int64
 	edgeInstancePropVersionActive  atomic.Int64
 	// stamp NAMES the write transaction a write that carries none must resolve
@@ -1057,6 +1046,9 @@ type Graph[N comparable, W any] struct {
 	// self-terminating goroutine that owns reclamation (rmp #2308). See
 	// mvcc_vacuum.go.
 	vac vacuumState
+	// ret is the retention budget and its enforcement counters (rmp #3141). See
+	// mvcc_retention.go.
+	ret retentionState
 	// writeCounts is the write-side MVCC telemetry: writers in flight, commits,
 	// aborts and serialization conflicts by store (rmp #2312). Striped over
 	// cache-line-isolated banks keyed by transaction id, so observing the commit
@@ -3116,6 +3108,9 @@ func (g *Graph[N, W]) labeledPropAppend(relType, key string, value PropertyValue
 			return 0, nil, err
 		}
 	}
+	// The payload becomes the new slot's property cell: latch before the append
+	// makes it visible; see [Graph.anyHandleProp].
+	g.anyHandleProp.Store(true)
 	return encodeSlotLabel(g.reg.intern(relType)), &edgePropPayload{keyID: g.pkeys.intern(key), value: value}, nil
 }
 
@@ -3291,16 +3286,20 @@ func (g *Graph[N, W]) removeArcInfo(src, dst N, handle uint64, tx *writeCtx) boo
 	}
 	last := count <= 1
 
-	// Capture the per-pair label set and property maps BEFORE the adjacency
-	// removal when a parallel edge will survive. The removed slot may be the
-	// very one carrying an inline relationship type or a property value the
-	// surviving edges still share, so the captured surfaces are re-asserted onto
-	// the survivors (the per-pair coalesced-union contract).
+	// Capture the per-pair label set BEFORE the adjacency removal when a
+	// parallel edge will survive. The removed slot may be the very one carrying
+	// an inline relationship type the surviving edges still share, so the
+	// captured set is re-asserted onto the survivors.
+	//
+	// Properties are NOT re-asserted (rmp #3137). Each slot's cells are the
+	// properties of its own relationship and the only copy of them: the removed
+	// slot's cells leave with it, and every survivor keeps its own. Writing the
+	// pair's coalesced map back onto the survivors, as this did when the slot
+	// cells were a per-pair mirror, overwrote each surviving relationship with
+	// the values of the highest slot.
 	var fwdLabels []LabelID
-	var fwdProps map[string]PropertyValue
 	if !last {
 		fwdLabels = g.pairLabelIDs(srcID, dstID)
-		fwdProps = g.EdgePropertiesAsOf(src, dst, nil) // stored: see own writes
 	}
 
 	// Step 2: the side stores, before the adjacency.
@@ -3308,7 +3307,7 @@ func (g *Graph[N, W]) removeArcInfo(src, dst N, handle uint64, tx *writeCtx) boo
 		// The removed instance's per-handle labels and properties. Sibling
 		// handles are untouched. Through the transaction-carrying form: the
 		// exported one would open a transaction of its own (rmp #2320).
-		g.removeEdgeInstanceByHandleInfo(src, dst, handle, tx)
+		g.removeEdgeInstanceByHandleRaw(srcID, dstID, handle, tx)
 	}
 	if last {
 		g.clearPairSides(k, tx)
@@ -3352,7 +3351,7 @@ func (g *Graph[N, W]) removeArcInfo(src, dst N, handle uint64, tx *writeCtx) boo
 		return false
 	}
 	// Deferred, not immediate: the bump must follow the LAST write to any
-	// epoch-keyed state, and the label/property re-assertion below is such a
+	// epoch-keyed state, and the label re-assertion below is such a
 	// write. A reader that samples the epoch between an immediate bump and that
 	// re-assertion would cache a filter missing a surviving parallel edge's
 	// re-asserted type, under the FINAL epoch.
@@ -3365,7 +3364,6 @@ func (g *Graph[N, W]) removeArcInfo(src, dst N, handle uint64, tx *writeCtx) boo
 		if h := g.edgeRemovalHookForTest; h != nil && tx.implicit() {
 			h(true)
 		}
-		g.reassertPairProps(src, dst, fwdProps, tx)
 		return true
 	}
 	if h := g.edgeRemovalHookForTest; h != nil && tx.implicit() {
@@ -3547,30 +3545,6 @@ func (g *Graph[N, W]) repairEdgeLabelLocked(k edgeKey, lid LabelID, tx *writeCtx
 	}
 }
 
-// reassertPairProps re-applies every property in props to the directed pair
-// (src, dst), fanning each back onto every surviving dst-matching adjacency
-// slot. It is the property analogue of [Graph.reassertPairLabelsLocked], called
-// after removing one of several parallel edges when the removed slot might have
-// carried a value the surviving edges still share (a newly-appended parallel
-// slot is absent until the next set, so the value may have lived only on the
-// removed slot). It is idempotent: writing the same value to a slot that already
-// carries it is a no-op. Called only when at least one parallel edge survives,
-// so the presence guard of [Graph.setEdgePropertyInfo] passes.
-//
-// tx is the removal's own transaction, and the re-assertion is stamped with it:
-// it is part of that removal. It used to go through the direct
-// [Graph.SetEdgeProperty], which resolved a transaction only through the ambient
-// slot — the one write path the rmp #2947 audit found that belonged to a
-// transaction and did not carry it. The validator already accepted these values
-// when they were first set, so a validator error is not expected and is ignored
-// to keep the removal total; an adjacency conflict is recorded on tx by the
-// write itself.
-func (g *Graph[N, W]) reassertPairProps(src, dst N, props map[string]PropertyValue, tx *writeCtx) {
-	for key, v := range props {
-		_ = g.setEdgePropertyInfo(src, dst, key, v, tx)
-	}
-}
-
 // RemoveAllEdgesFrom removes all edges incident from src in O(d) time for a
 // degree-d hub, rather than the O(d²) cost of d sequential [Graph.RemoveEdge]
 // calls. After clearing the adjacency layer it also clears the per-pair edge
@@ -3730,11 +3704,11 @@ func (g *Graph[N, W]) clearPairSides(k edgeKey, tx *writeCtx) bool {
 	if dropped > 0 {
 		g.edgeLabelOverflowActive.Add(int64(-dropped))
 	}
-	// Drop the stable-handle keyed per-instance metadata for the pair too,
+	// Drop the stable-handle keyed per-instance types for the pair too,
 	// matching the per-pair hygiene above: once the last edge between the
 	// endpoints is gone, no handle for the pair can be resolved again, so
 	// re-creating an edge between the same endpoints must not resurrect a
-	// removed edge's per-handle type or properties.
+	// removed edge's per-handle type. Its properties left with its slot.
 	hlsh := g.edgeHandleLabelShardFor(k)
 	hlsh.mu.Lock()
 	ok := g.pushHandleLabelVersionsForPair(hlsh, k, tx)
@@ -3742,16 +3716,6 @@ func (g *Graph[N, W]) clearPairSides(k edgeKey, tx *writeCtx) bool {
 		delete(hlsh.m, k)
 	}
 	hlsh.mu.Unlock()
-	if !ok {
-		return false
-	}
-	hpsh := g.edgeHandlePropShardFor(k)
-	hpsh.mu.Lock()
-	ok = g.pushHandlePropVersionsForPair(hpsh, k, tx)
-	if ok {
-		delete(hpsh.m, k)
-	}
-	hpsh.mu.Unlock()
 	if !ok {
 		return false
 	}

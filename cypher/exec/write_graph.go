@@ -181,19 +181,24 @@ type GraphMutator interface {
 	// stable `handle` on the (src, dst) pair (see [GraphMutator.AddEdgeH]).
 	// The handle-keyed analogue of SetEdgeLabelAt; the read path resolves a
 	// parallel CREATE's type by this identity instead of a positional CSR
-	// index. No-op when handle is 0.
+	// index. On the lpg-backed mutators it returns an error wrapping
+	// lpg.ErrEdgeHandleNotFound when no slot of the pair carries handle.
 	SetEdgeLabelByHandle(src, dst string, handle uint64, label string) error
 	// EdgeLabelsByHandle returns the labels recorded for the edge
 	// identified by `handle` on the (src, dst) pair, or nil when none.
 	EdgeLabelsByHandle(src, dst string, handle uint64) []string
 	// SetEdgePropertyByHandle records `key`=`value` on the edge identified
-	// by the stable `handle` on the (src, dst) pair. No-op when handle is 0.
-	// Returns any error returned by the installed SchemaValidator.
+	// by the stable `handle` on the (src, dst) pair. Returns any error returned
+	// by the installed SchemaValidator and, on the lpg-backed mutators, an
+	// error wrapping lpg.ErrEdgeHandleNotFound when no slot of the pair carries
+	// handle.
 	SetEdgePropertyByHandle(src, dst string, handle uint64, key string, value lpg.PropertyValue) error
-	// DelEdgePropertyByHandle removes exactly `key` from the property bag of
+	// DelEdgePropertyByHandle removes exactly `key` from the slot cells of
 	// the edge identified by the stable `handle` on the (src, dst) pair,
-	// leaving sibling handles untouched. No-op when handle is 0 or the handle
-	// never carried the key. The single-key removal analogue of
+	// leaving sibling handles untouched. No-op when the handle does not carry
+	// the key; on the lpg-backed mutators an error wrapping
+	// lpg.ErrEdgeHandleNotFound when no slot of the pair carries handle. The
+	// single-key removal analogue of
 	// RemoveEdgeInstanceByHandle (which drops ALL of a handle's metadata); used
 	// by REMOVE r.x / SET r.x = null on one parallel relationship instance.
 	DelEdgePropertyByHandle(src, dst string, handle uint64, key string) error
@@ -202,8 +207,10 @@ type GraphMutator interface {
 	EdgePropertiesByHandle(src, dst string, handle uint64) map[string]lpg.PropertyValue
 	// RemoveEdgeInstanceByHandle drops every per-handle label and property
 	// associated with (src, dst) at `handle`. Used by DELETE to discard a
-	// specific logical edge while leaving sibling handles untouched.
-	RemoveEdgeInstanceByHandle(src, dst string, handle uint64)
+	// specific logical edge while leaving sibling handles untouched. On the
+	// lpg-backed mutators it returns an error wrapping lpg.ErrEdgeHandleNotFound
+	// when no slot of the pair carries handle, and changes nothing.
+	RemoveEdgeInstanceByHandle(src, dst string, handle uint64) error
 
 	// FirstEdgeHandle returns the stable per-edge handle stamped on the FIRST
 	// adjacency slot from src to dst, and whether such a handled slot exists.

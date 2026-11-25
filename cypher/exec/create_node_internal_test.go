@@ -125,14 +125,14 @@ func (m *seedStubMutator) DelEdgePropertyByHandle(string, string, uint64, string
 func (m *seedStubMutator) EdgePropertiesByHandle(string, string, uint64) map[string]lpg.PropertyValue {
 	return nil
 }
-func (m *seedStubMutator) RemoveEdgeInstanceByHandle(string, string, uint64) {}
-func (m *seedStubMutator) FirstEdgeHandle(string, string) (uint64, bool)     { return 0, false }
-func (m *seedStubMutator) EdgeHandles(_, _ string, buf []uint64) []uint64    { return buf }
-func (m *seedStubMutator) HasEdgeHandle(string, string, uint64) bool         { return false }
-func (m *seedStubMutator) OutNeighbours(string) []string                     { panic("unused") }
-func (m *seedStubMutator) InNeighbours(string) []string                      { panic("unused") }
-func (m *seedStubMutator) RemoveAllEdgesFrom(string)                         { panic("unused") }
-func (m *seedStubMutator) OutDegree(string) int                              { panic("unused") }
+func (m *seedStubMutator) RemoveEdgeInstanceByHandle(string, string, uint64) error { return nil }
+func (m *seedStubMutator) FirstEdgeHandle(string, string) (uint64, bool)           { return 0, false }
+func (m *seedStubMutator) EdgeHandles(_, _ string, buf []uint64) []uint64          { return buf }
+func (m *seedStubMutator) HasEdgeHandle(string, string, uint64) bool               { return false }
+func (m *seedStubMutator) OutNeighbours(string) []string                           { panic("unused") }
+func (m *seedStubMutator) InNeighbours(string) []string                            { panic("unused") }
+func (m *seedStubMutator) RemoveAllEdgesFrom(string)                               { panic("unused") }
+func (m *seedStubMutator) OutDegree(string) int                                    { panic("unused") }
 
 // ResolveNodeID answers mintNodeKey's probe (rmp #3015) from the stub's keys.
 func (m *seedStubMutator) ResolveNodeID(k string) (graph.NodeID, bool) {

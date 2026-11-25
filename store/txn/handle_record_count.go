@@ -165,14 +165,24 @@ func (s *handleRecordSim) labelCount() int {
 // # Exactness
 //
 // The simulation replays the five by-handle op kinds IN ORDER against the
-// handle's current bags, so a transaction that deletes a key and re-adds it, or
-// that clears the instance and repopulates it, is measured at the count it
+// handle's current record, so a transaction that deletes a key and re-adds it,
+// or that clears the instance and repopulates it, is measured at the count it
 // actually leaves behind. Over-restriction would be a new defect, not a fix.
 //
-// It does NOT model [OpRemoveEdge], which names no handle and only sometimes
-// strips per-handle metadata. Ignoring it can only make the simulated count too
-// LARGE, and only for a transaction that removes a pair and then writes more
-// than 1 Mi properties onto a handle of that same pair in the same commit.
+// # Per-pair writes (rmp #3137)
+//
+// A relationship's properties are the cells of its adjacency slot, and a
+// per-pair [OpSetEdgeProperty] or [OpDelEdgeProperty] writes every slot of its
+// pair, so it grows or shrinks the record of every handled slot the pair holds
+// when the op applies. Left out, it would let a per-pair write push a record
+// past the cap: committed, then refused by every checkpoint while the WAL grows
+// without bound — the trap of rmp #2784 reopened (condition C7 of
+// docs/design-edge-property-dedup-2026-11.md). For each pair such an op writes,
+// the simulation follows the pair's slots through the transaction: read from the
+// graph, then grown by edge creations and shrunk by [OpRemoveEdge] (its first
+// slot, whose record it retires) and [OpRemoveEdgeByHandle], in op order. A
+// transaction staging no per-pair property op — every Cypher write since rmp
+// #3137 — pays nothing for this.
 //
 // # What it cannot promise
 //
@@ -191,22 +201,61 @@ func (t *Tx[N, W]) checkFoldableHandleRecords() error {
 	// transaction, map iteration would name a different one from run to run and
 	// the error would not be testable.
 	var order []handleRecordKey[N]
-	for i := range t.ops {
-		op := &t.ops[i]
-		switch op.Kind {
-		case OpSetEdgePropertyByHandle, OpDelEdgePropertyByHandle,
-			OpSetEdgeLabelByHandle, OpRemoveEdgeInstanceByHandle, OpRemoveEdgeByHandle:
-		default:
-			continue
-		}
-		key := handleRecordKey[N]{src: op.Src, dst: op.Dst, handle: op.Handle}
+	simFor := func(key handleRecordKey[N]) *handleRecordSim {
 		sim, ok := sims[key]
 		if !ok {
 			sim = &handleRecordSim{}
 			sims[key] = sim
 			order = append(order, key)
 		}
-		t.applyToHandleSim(sim, op)
+		return sim
+	}
+	// pairs holds, for every pair a per-pair property op of this transaction
+	// writes, the handles of the pair's slots in slot order as each op of the
+	// transaction leaves them (rmp #3137). It is nil when no per-pair property
+	// op is staged, which is the Cypher engine's case: it writes relationship
+	// properties by handle only.
+	pairs := t.perPairPropertyPairs()
+	for i := range t.ops {
+		op := &t.ops[i]
+		switch op.Kind {
+		case OpSetEdgePropertyByHandle, OpDelEdgePropertyByHandle,
+			OpSetEdgeLabelByHandle, OpRemoveEdgeInstanceByHandle, OpRemoveEdgeByHandle:
+			t.applyToHandleSim(simFor(handleRecordKey[N]{src: op.Src, dst: op.Dst, handle: op.Handle}), op)
+			if op.Kind == OpRemoveEdgeByHandle && pairs != nil {
+				pairs.removeHandle(op)
+			}
+		case OpSetEdgeProperty, OpDelEdgeProperty:
+			if pairs == nil {
+				continue
+			}
+			// The per-pair write lands on every slot of the pair, so it adds or
+			// removes the key on every handled slot's record.
+			kind := OpSetEdgePropertyByHandle
+			if op.Kind == OpDelEdgeProperty {
+				kind = OpDelEdgePropertyByHandle
+			}
+			for _, h := range pairs.handles(op) {
+				if h == 0 {
+					continue
+				}
+				fan := Op[N, W]{Kind: kind, Src: op.Src, Dst: op.Dst, Handle: h, Key: op.Key}
+				t.applyToHandleSim(simFor(handleRecordKey[N]{src: op.Src, dst: op.Dst, handle: h}), &fan)
+			}
+		case OpAddEdgeH, OpAddEdge, OpAddEdgeWeighted:
+			if pairs != nil {
+				pairs.appendSlot(op)
+			}
+		case OpRemoveEdge:
+			if pairs == nil {
+				continue
+			}
+			// The first slot of the pair goes, and with it its record.
+			if h, ok := pairs.removeFirst(op); ok && h != 0 {
+				retire := Op[N, W]{Kind: OpRemoveEdgeInstanceByHandle, Src: op.Src, Dst: op.Dst, Handle: h}
+				t.applyToHandleSim(simFor(handleRecordKey[N]{src: op.Src, dst: op.Dst, handle: h}), &retire)
+			}
+		}
 	}
 	for _, key := range order {
 		sim := sims[key]
@@ -224,14 +273,103 @@ func (t *Tx[N, W]) checkFoldableHandleRecords() error {
 	return nil
 }
 
+// pairKey identifies one directed pair of a staged op.
+type pairKey[N comparable] struct{ src, dst N }
+
+// pairSlotSim is the slot handles of the pairs a transaction's per-pair
+// property ops write, as the transaction's ops leave them: each list is read
+// from the graph on first use and then folded op by op, so a per-pair write
+// reaches exactly the slots it reaches when the transaction applies.
+//
+// An edge creation that names no handle ([OpAddEdge], [OpAddEdgeWeighted]) is
+// folded as a slot without one. A node removal is not folded: it can only leave
+// a list too LONG, which over-counts, and only for a transaction that removes a
+// node and then writes more than 1 Mi properties on one of its pairs.
+type pairSlotSim[N comparable, W any] struct {
+	t     *Tx[N, W]
+	lists map[pairKey[N]][]uint64
+}
+
+// perPairPropertyPairs returns the slot simulation for the pairs a staged
+// per-pair property op writes, or nil when the transaction stages none.
+func (t *Tx[N, W]) perPairPropertyPairs() *pairSlotSim[N, W] {
+	var sim *pairSlotSim[N, W]
+	for i := range t.ops {
+		switch t.ops[i].Kind {
+		case OpSetEdgeProperty, OpDelEdgeProperty:
+			if sim == nil {
+				sim = &pairSlotSim[N, W]{t: t, lists: make(map[pairKey[N]][]uint64)}
+			}
+			sim.lists[pairKey[N]{src: t.ops[i].Src, dst: t.ops[i].Dst}] = nil
+		}
+	}
+	return sim
+}
+
+// list returns the slot handles of op's pair, reading them from the graph's
+// newest committed state on first use, and whether the simulation follows the
+// pair at all.
+func (p *pairSlotSim[N, W]) list(op *Op[N, W]) ([]uint64, bool) {
+	k := pairKey[N]{src: op.Src, dst: op.Dst}
+	l, ok := p.lists[k]
+	if !ok {
+		return nil, false
+	}
+	if l == nil {
+		l = p.t.store.g.AppendEdgeHandles(op.Src, op.Dst, make([]uint64, 0, 4))
+		p.lists[k] = l
+	}
+	return l, true
+}
+
+// handles returns the slot handles of op's pair as the ops before op leave them.
+func (p *pairSlotSim[N, W]) handles(op *Op[N, W]) []uint64 {
+	l, _ := p.list(op)
+	return l
+}
+
+// appendSlot folds an edge creation: a new slot at the end of the pair, carrying
+// op's handle (0 for a creation that names none).
+func (p *pairSlotSim[N, W]) appendSlot(op *Op[N, W]) {
+	if l, ok := p.list(op); ok {
+		p.lists[pairKey[N]{src: op.Src, dst: op.Dst}] = append(l, op.Handle)
+	}
+}
+
+// removeFirst folds a per-pair edge removal, which retires the pair's first
+// slot, and returns that slot's handle.
+func (p *pairSlotSim[N, W]) removeFirst(op *Op[N, W]) (uint64, bool) {
+	l, ok := p.list(op)
+	if !ok || len(l) == 0 {
+		return 0, false
+	}
+	p.lists[pairKey[N]{src: op.Src, dst: op.Dst}] = l[1:]
+	return l[0], true
+}
+
+// removeHandle folds a by-handle edge removal.
+func (p *pairSlotSim[N, W]) removeHandle(op *Op[N, W]) {
+	l, ok := p.list(op)
+	if !ok {
+		return
+	}
+	for i, x := range l {
+		if x == op.Handle {
+			p.lists[pairKey[N]{src: op.Src, dst: op.Dst}] = append(l[:i:i], l[i+1:]...)
+			return
+		}
+	}
+}
+
 // stagesHandleRecordGrowth reports whether ops contains an op that can make an
-// edge handle's label or property record LARGER. Only those two kinds can push a
-// record over the cap; a transaction holding neither cannot fire the guard, so
-// it is not worth building a simulation for.
+// edge handle's label or property record LARGER. Only those kinds can push a
+// record over the cap; a transaction holding none cannot fire the guard, so
+// it is not worth building a simulation for. A per-pair property write grows
+// the record of every handled slot of its pair (rmp #3137).
 func stagesHandleRecordGrowth[N comparable, W any](ops []Op[N, W]) bool {
 	for i := range ops {
 		switch ops[i].Kind {
-		case OpSetEdgePropertyByHandle, OpSetEdgeLabelByHandle:
+		case OpSetEdgePropertyByHandle, OpSetEdgeLabelByHandle, OpSetEdgeProperty:
 			return true
 		}
 	}

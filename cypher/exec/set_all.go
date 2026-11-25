@@ -475,17 +475,11 @@ func (op *SetAllProperties) refreshRowEntity(row Row, target entityBinding) {
 		v.Properties = lpgPropsToMapValue(op.mutator.NodeProperties(target.nodeKey))
 		row[colIdx] = v
 	case expr.RelationshipValue:
-		// Route the refresh exactly as reads route: the instance's own by-handle
-		// bag when its stable handle resolves and the bag is non-empty, the
-		// per-pair aggregate otherwise. Refreshing from the aggregate leaked a
-		// parallel TWIN's keys into this row's snapshot (#2502).
-		props := op.mutator.EdgeProperties(target.relSrcKey, target.relDstKey)
-		if target.relHandle != 0 {
-			if bag := op.mutator.EdgePropertiesByHandle(target.relSrcKey, target.relDstKey, target.relHandle); len(bag) > 0 {
-				props = bag
-			}
-		}
-		v.Properties = lpgPropsToMapValue(props)
+		// Route the refresh exactly as reads route: the cells of the instance's
+		// own slot when a slot carries its handle, the per-pair store otherwise
+		// ([relInstanceProps]). Refreshing from the aggregate leaked a parallel
+		// TWIN's keys into this row's snapshot (#2502).
+		v.Properties = lpgPropsToMapValue(relInstanceProps(op.mutator, target.relSrcKey, target.relDstKey, target.relHandle))
 		row[colIdx] = v
 	}
 }
@@ -537,7 +531,7 @@ func (op *SetAllProperties) applyExprValue(target entityBinding, v expr.Value) e
 			return nil
 		}
 		// Since rmp #2317 the value's ID IS the stable handle: carry it so
-		// copyFromSource reads the evaluated instance's own bag, not the
+		// copyFromSource reads the evaluated instance's own slot, not the
 		// per-pair aggregate (#2503).
 		return op.copyFromSource(target, entityBinding{isRel: true, relSrcKey: srcKey, relDstKey: dstKey, relHandle: src.ID})
 	default:
@@ -643,21 +637,16 @@ func (op *SetAllProperties) applyEntityCopy(target entityBinding, row Row) error
 // relationship onto itself is safe. Existing target properties are cleared
 // first for `=` (replace) semantics.
 //
-// A relationship source is read exactly as reads route: the bound instance's
-// own by-handle bag when its stable handle resolves and the bag is non-empty,
-// the per-pair aggregate otherwise. Copying from the aggregate leaked a
+// A relationship source is read exactly as reads route: the cells of the bound
+// instance's own slot when a slot carries its handle, the per-pair store
+// otherwise ([relInstanceProps]). Copying from the aggregate leaked a
 // parallel TWIN's keys into the target — `SET x = r` copied a map that
 // `RETURN properties(r)` never showed (#2503, the source-side sibling of the
 // #2502 refresh routing).
 func (op *SetAllProperties) copyFromSource(target, src entityBinding) error {
 	var sourceProps map[string]lpg.PropertyValue
 	if src.isRel {
-		sourceProps = op.mutator.EdgeProperties(src.relSrcKey, src.relDstKey)
-		if src.relHandle != 0 {
-			if bag := op.mutator.EdgePropertiesByHandle(src.relSrcKey, src.relDstKey, src.relHandle); len(bag) > 0 {
-				sourceProps = bag
-			}
-		}
+		sourceProps = relInstanceProps(op.mutator, src.relSrcKey, src.relDstKey, src.relHandle)
 	} else {
 		sourceProps = op.mutator.NodeProperties(src.nodeKey)
 	}
@@ -737,7 +726,7 @@ func (op *SetAllProperties) clearTarget(target entityBinding) error {
 type txVisiblePropertyEnumerator interface {
 	// NodePropertiesInTx returns n's properties in this transaction's view.
 	NodePropertiesInTx(n string) map[string]lpg.PropertyValue
-	// EdgePropertiesByHandleInTx returns the by-handle bag of one relationship
+	// EdgePropertiesByHandleInTx returns the slot cells of one relationship
 	// instance in this transaction's view.
 	EdgePropertiesByHandleInTx(src, dst string, handle uint64) map[string]lpg.PropertyValue
 }
@@ -772,28 +761,22 @@ func nodeClearKeys(mut GraphMutator, n string) map[string]struct{} {
 }
 
 // relClearKeys returns the set of property keys a whole-entity replace must
-// tear down for the bound relationship: the per-pair aggregate keys plus —
-// when the instance's stable handle is resolved — the keys of that instance's
-// own by-handle bag. The aggregate alone is NOT sufficient: a REMOVE pinned to
-// a parallel twin deletes the pair-level entry while the targeted instance's
-// bag still carries the key, and reads are bag-authoritative — enumerating the
-// aggregate let that key survive `SET r = {…}` (#2502). Shared by
-// [SetAllProperties.clearTarget] and [SetProperty.applyToRelationship].
+// tear down for the bound relationship: the keys of its own slot, or of the
+// per-pair store for a handle-less slot ([relInstanceProps]). The pair
+// aggregate would also name keys only a parallel twin carries (#2502). Shared
+// by [SetAllProperties.clearTarget] and [SetProperty.applyToRelationship].
 //
-// With a resolved handle the instance's bag is also read in THIS transaction's
+// With a resolved handle the instance's slot is also read in THIS transaction's
 // view, for the reason [nodeClearKeys] records (rmp #2943): a peer's
-// uncommitted removal of the instance's only property empties the raw bag, and
+// uncommitted removal of the instance's only property empties the raw read, and
 // a replace that enumerates nothing writes nothing and conflicts with nothing.
 func relClearKeys(mut GraphMutator, srcKey, dstKey string, handle uint64) map[string]struct{} {
-	pair := mut.EdgeProperties(srcKey, dstKey)
-	keys := make(map[string]struct{}, len(pair))
-	for k := range pair {
+	own := relInstanceProps(mut, srcKey, dstKey, handle)
+	keys := make(map[string]struct{}, len(own))
+	for k := range own {
 		keys[k] = struct{}{}
 	}
-	if handle != 0 {
-		for k := range mut.EdgePropertiesByHandle(srcKey, dstKey, handle) {
-			keys[k] = struct{}{}
-		}
+	if relHasSlot(mut, srcKey, dstKey, handle) {
 		if tv, ok := mut.(txVisiblePropertyEnumerator); ok {
 			for k := range tv.EdgePropertiesByHandleInTx(srcKey, dstKey, handle) {
 				keys[k] = struct{}{}
@@ -811,17 +794,11 @@ func relClearKeys(mut GraphMutator, srcKey, dstKey string, handle uint64) map[st
 // error so the enclosing statement rolls back atomically rather than being
 // silently skipped (a partial-commit / silent-data-loss defect). This mirrors
 // setNodePropConstrained in merge_setall.go and the per-property SET path in
-// set.go. For relationships the per-pair write is mirrored to the per-instance
-// by-handle store (#1686).
+// set.go. A relationship write goes to its own slot when a slot carries its
+// handle, and to the per-pair store otherwise ([setRelPropByHandleOrPair]).
 func (op *SetAllProperties) writeOne(target entityBinding, key string, value lpg.PropertyValue) error {
 	if target.isRel {
-		if serr := op.mutator.SetEdgeProperty(target.relSrcKey, target.relDstKey, key, value); serr != nil {
-			return serr
-		}
-		if target.relHandle != 0 {
-			_ = op.mutator.SetEdgePropertyByHandle(target.relSrcKey, target.relDstKey, target.relHandle, key, value)
-		}
-		return nil
+		return setRelPropByHandleOrPair(op.mutator, target.relSrcKey, target.relDstKey, target.relHandle, key, value)
 	}
 	// Released-then-reserved inside SetNodeProperty, at the mutator choke point,
 	// which is also what returns a genuine violation as an error so the enclosing
@@ -833,34 +810,16 @@ func (op *SetAllProperties) writeOne(target entityBinding, key string, value lpg
 }
 
 // deleteOne removes a single property from the target, dispatching to the
-// node or relationship mutator method. For relationships the per-pair removal
-// is mirrored to the per-instance by-handle store (#1686). For node writes
+// node or relationship mutator method. A relationship removal follows the rule
+// of [SetAllProperties.writeOne] ([delRelPropByHandleOrPair]). For node writes
 // with a constraint registry attached, the removed value's UNIQUE reservation
 // is released so the registry stays in sync with the graph.
 func (op *SetAllProperties) deleteOne(target entityBinding, key string) error {
 	if target.isRel {
-		// When the targeted instance's stable handle is resolved and the
-		// mutator implements [relInstancePropRemover], it performs both
-		// removals itself so -properties is gated on that instance's OWN bag
-		// rather than the per-pair aggregate (#2501): a whole-entity replace
-		// teardown must not count a key the targeted parallel instance never
-		// carried. The handle==0 fallback keeps the pairwise path
-		// byte-identical.
-		if m, ok := op.mutator.(relInstancePropRemover); ok && target.relHandle != 0 {
-			if err := m.DelEdgePropertyOnInstance(target.relSrcKey, target.relDstKey, target.relHandle, key); err != nil {
-				return err
-			}
-			return nil
-		}
-		if err := op.mutator.DelEdgeProperty(target.relSrcKey, target.relDstKey, key); err != nil {
-			return err
-		}
-		if target.relHandle != 0 {
-			if err := op.mutator.DelEdgePropertyByHandle(target.relSrcKey, target.relDstKey, target.relHandle, key); err != nil {
-				return err
-			}
-		}
-		return nil
+		// The targeted instance alone; -properties is gated on its own cells
+		// (#2501): a whole-entity replace teardown must not count a key the
+		// targeted parallel instance never carried.
+		return delRelPropByHandleOrPair(op.mutator, target.relSrcKey, target.relDstKey, target.relHandle, key)
 	}
 	// DelNodeProperty releases, at the mutator choke point (rmp #2358).
 	if err := op.mutator.DelNodeProperty(target.nodeKey, key); err != nil {
@@ -915,8 +874,9 @@ func resolveEntityBinding(
 		// Post-projection row: since rmp #2317 the value's ID IS the stable
 		// handle. Leaving it at 0 here degraded a whole-entity SET issued after
 		// a WITH boundary to the pairwise path — the per-pair store changed
-		// while the instance's own bag, which reads route through, kept the
-		// pre-SET map (#2502, the SetAllProperties residual of #2334).
+		// while the instance's own by-handle properties, which reads route
+		// through, kept the pre-SET map (#2502, the SetAllProperties residual
+		// of #2334).
 		// The endpoints are normalised to the stored order (rmp #2945).
 		ent, ok := relValueEntity(mut, v)
 		if !ok {

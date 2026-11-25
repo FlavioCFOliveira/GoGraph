@@ -8,8 +8,8 @@ package lpg
 // build fast path [edgePropCols.GrowSlotWithValue] drives — converted a DENSE
 // column to the sparse (COO) representation unconditionally. A bit-packed bool
 // column has no sparse representation: [allocSparseBacking] says so in its own
-// comment ("bool is never sparse"), [appendSparseValueFromDense] has no bool
-// case and falls through to the boxed backing (nil for a bool column), and
+// comment ("bool is never sparse"), the dense-to-sparse value copy had no bool
+// case and fell through to the boxed backing (nil for a bool column), and
 // [edgePropColumn.slotValue]'s bool arm reads the bit at index i on the
 // assumption that i == slot, which only holds while the column is dense.
 //

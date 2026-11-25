@@ -8,8 +8,8 @@ package cypher
 // relationship builder reads a non-Cypher edge through those per-pair reads. The index must return exactly what the scanning
 // per-pair surfaces return. The oracle here is those scanning surfaces, read
 // directly from the graph (lpg.Graph.EdgeLabels / EdgeProperties /
-// GetEdgeProperty / EdgeHasProperty for a Go-API slot; the by-handle stores for
-// a Cypher-created slot), on random multigraphs whose hub is above the index's
+// GetEdgeProperty / EdgeHasProperty for a handle-less slot; the slot's own cells,
+// through the by-handle read, for a slot carrying a handle, rmp #3137), on random multigraphs whose hub is above the index's
 // degree floor and mixes Go-API multi-type pairs, per-slot properties, Cypher
 // parallel edges and deletes — at the present instant and through a read
 // transaction pinned before further writes.
@@ -122,11 +122,16 @@ func slotsEquivOracle(t *testing.T, g *lpg.Graph[string, float64]) (whole, lazyP
 		var qPresent bool
 		if byH := g.EdgeLabelsByHandle("h", tk, h); len(byH) > 0 {
 			typ = pickEdgeType(byH, nil)
+		} else {
+			typ = pickEdgeType(g.EdgeLabels("h", tk), nil)
+		}
+		// A slot carrying a handle owns its cells, Go-API slot or Cypher slot
+		// alike (rmp #3137); only a handle-less slot reads the per-pair union.
+		if h != 0 {
 			props = toMap(g.EdgePropertiesByHandle("h", tk, h))
 			v, has := props["q"]
 			qPresent = has && !expr.IsNull(v)
 		} else {
-			typ = pickEdgeType(g.EdgeLabels("h", tk), nil)
 			props = toMap(g.EdgeProperties("h", tk))
 			qPresent = g.EdgeHasProperty("h", tk, "q")
 		}

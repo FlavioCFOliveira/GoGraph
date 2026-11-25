@@ -432,7 +432,10 @@ func captureGraph[N comparable, W any](
 
 	// properties.bin — always emitted (possibly empty), matching the writer.
 	if out.properties, err = captureComponent(func(w io.Writer) (int64, uint32, error) {
-		return writeProperties(w, g, at, snapshotPropertyKeys, newPropValueArena, captureBufSize)
+		// A CSR without a handle column cannot carry the identities
+		// edgehandles.bin keys properties by, so the per-pair records carry
+		// every slot's (see writePropertiesSlots).
+		return writePropertiesSlots(w, g, at, snapshotPropertyKeys, newPropValueArena, captureBufSize, cs.HandlesSlice() == nil)
 	}); err != nil {
 		return nil, fmt.Errorf("snapshot: capture %s: %w", PropertiesFile, err)
 	}

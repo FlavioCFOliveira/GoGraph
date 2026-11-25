@@ -150,11 +150,10 @@ func applyWholeEntityValueToNode(
 // which only ever sees the narrow both-endpoints-bound, all-literal-map shape, so
 // every other shape had no writer at all and was lost silently (rmp #2510).
 //
-// Each write goes to the per-pair aggregate first and is then mirrored to the
-// instance's own by-handle bag, which is what reads route through; only the
-// aggregate write is counted, so the statement reports one +properties per
-// assignment. This is the idiom [MergePattern.applyRelAction] and
-// [SetAllProperties.writeOne] already use.
+// Each write goes to the instance's own slot when a slot carries its handle,
+// and to the per-pair store otherwise ([setEdgeProp]), which is what reads
+// route through; each write counts one +properties. This is the rule
+// [MergePattern.applyRelAction] and [SetAllProperties.writeOne] already use.
 func applyWholeEntityValueToEdge(
 	mut GraphMutator,
 	targetVar, srcKey, dstKey string,
@@ -213,9 +212,10 @@ func applyWholeEntityValueToEdge(
 
 // relSourceProps reads the property map of the SOURCE relationship of a
 // whole-entity copy. Since rmp #2317 a [expr.RelationshipValue]'s ID is the
-// instance's stable handle, and reads are bag-authoritative, so a resolved handle
-// reads that instance's own bag; only a handle-less value falls back to the
-// per-pair aggregate, which in a multigraph is the union over parallel twins.
+// instance's stable handle, and reads route to the instance's own slot, so a
+// handle a slot carries reads that slot's cells; only a value no slot carries
+// falls back to the per-pair aggregate, which in a multigraph is the union over
+// parallel twins.
 //
 // [applyWholeEntityValueToNode]'s own relationship-source branch still reads the
 // aggregate unconditionally. Aligning it would change what `MERGE (n) ON CREATE
@@ -223,12 +223,7 @@ func applyWholeEntityValueToEdge(
 // is correct for every non-parallel graph and outside rmp #2510's scope — so it is
 // deliberately left alone rather than altered in passing.
 func relSourceProps(mut GraphMutator, srcKey, dstKey string, handle uint64) map[string]lpg.PropertyValue {
-	if handle != 0 {
-		if bag := mut.EdgePropertiesByHandle(srcKey, dstKey, handle); len(bag) > 0 {
-			return bag
-		}
-	}
-	return mut.EdgeProperties(srcKey, dstKey)
+	return relInstanceProps(mut, srcKey, dstKey, handle)
 }
 
 // copyPropsToEdge writes every entry of srcProps onto the edge with =/+=
@@ -259,9 +254,9 @@ func copyPropsToEdge(
 }
 
 // clearEdgeProps removes every property a whole-entity replace must tear down:
-// the per-pair aggregate keys plus, when the handle is resolved, the targeted
-// instance's own bag — [relClearKeys]'s union, because the aggregate alone can
-// miss a key only the instance carries (#2502).
+// the keys of the targeted instance's own slot, or of the per-pair store for a
+// handle no slot carries ([relClearKeys]); the pair aggregate would also name
+// keys only a parallel twin carries (#2502).
 func clearEdgeProps(mut GraphMutator, srcKey, dstKey string, handle uint64) error {
 	for k := range relClearKeys(mut, srcKey, dstKey, handle) {
 		if err := delEdgeProp(mut, srcKey, dstKey, handle, k); err != nil {
@@ -271,35 +266,16 @@ func clearEdgeProps(mut GraphMutator, srcKey, dstKey string, handle uint64) erro
 	return nil
 }
 
-// delEdgeProp removes one property from the edge. With a resolved handle and a
-// mutator implementing [relInstancePropRemover], the removal is gated on that
-// instance's OWN bag so -properties is not counted for a key only a parallel
-// sibling carried (#2501); the handle-less fallback is the pairwise removal.
+// delEdgeProp removes one property from the bound relationship alone, under
+// the rule of [setEdgeProp]; -properties is not counted for a key only a
+// parallel sibling carried (#2501).
 func delEdgeProp(mut GraphMutator, srcKey, dstKey string, handle uint64, key string) error {
-	if handle != 0 {
-		if m, ok := mut.(relInstancePropRemover); ok {
-			if err := m.DelEdgePropertyOnInstance(srcKey, dstKey, handle, key); err != nil {
-				return err
-			}
-			return nil
-		}
-		if err := mut.DelEdgeProperty(srcKey, dstKey, key); err != nil {
-			return err
-		}
-		if err := mut.DelEdgePropertyByHandle(srcKey, dstKey, handle, key); err != nil {
-			return err
-		}
-		return nil
-	}
-	if err := mut.DelEdgeProperty(srcKey, dstKey, key); err != nil {
-		return err
-	}
-	return nil
+	return delRelPropByHandleOrPair(mut, srcKey, dstKey, handle, key)
 }
 
-// setEdgeProp writes one (key, value) pair to the edge: the per-pair aggregate
-// (which counts the +properties side effect) and then the instance's own
-// by-handle bag (which reads route through, and which does not double-count).
+// setEdgeProp writes one (key, value) pair to the bound relationship alone: the
+// cell of its own slot, or the per-pair store for a handle-less slot (rmp
+// #3137). Either write counts the +properties side effect once.
 func setEdgeProp(
 	mut GraphMutator,
 	srcKey, dstKey string,
@@ -307,13 +283,8 @@ func setEdgeProp(
 	key string,
 	val lpg.PropertyValue,
 ) error {
-	if err := mut.SetEdgeProperty(srcKey, dstKey, key, val); err != nil {
+	if err := setRelPropByHandleOrPair(mut, srcKey, dstKey, handle, key, val); err != nil {
 		return fmt.Errorf("exec: MERGE ON action SetEdgeProperty %q: %w", key, err)
-	}
-	if handle != 0 {
-		if err := mut.SetEdgePropertyByHandle(srcKey, dstKey, handle, key, val); err != nil {
-			return fmt.Errorf("exec: MERGE ON action SetEdgePropertyByHandle %q: %w", key, err)
-		}
 	}
 	return nil
 }
