@@ -1268,18 +1268,26 @@ read back the per-pair *union* of types and no property. See
 [Version 6: each edge property stored once](#version-6-each-edge-property-stored-once)
 for which records it holds and how a restore applies them.
 
-Little-endian throughout; the CRC32C is in the manifest entry.
+Little-endian throughout. The CRC32C in the manifest entry covers the file
+bytes as written, that is the compressed form.
 
 | Offset | Field         | Type                                                   |
 |--------|---------------|--------------------------------------------------------|
 | 0      | magic         | uint32 LE = `0x44484553` (`'SEHD'`)                    |
-| 4      | formatVersion | uint32 LE (currently 1)                                |
-| 8      | labelTableLen | uint64 LE                                              |
-| ...    | labels        | labelTableLen × (uint32 utf8Len, [utf8Len]byte)        |
-| ...    | keyTableLen   | uint64 LE                                              |
-| ...    | keys          | keyTableLen × (uint32 utf8Len, [utf8Len]byte)          |
-| ...    | recordCount   | uint64 LE                                              |
-| ...    | records       | see below                                              |
+| 4      | formatVersion | uint32 LE (currently 2)                                |
+| 8      | payloadLen    | uint64 LE, the decompressed payload length in bytes    |
+| 16     | payload       | one zstd frame (RFC 8878) holding payloadLen bytes     |
+
+The decompressed payload is:
+
+| Field         | Type                                                   |
+|---------------|--------------------------------------------------------|
+| labelTableLen | uint64 LE                                              |
+| labels        | labelTableLen × (uint32 utf8Len, [utf8Len]byte)        |
+| keyTableLen   | uint64 LE                                              |
+| keys          | keyTableLen × (uint32 utf8Len, [utf8Len]byte)          |
+| recordCount   | uint64 LE                                              |
+| records       | see below                                              |
 
 Each record is:
 
@@ -1292,6 +1300,35 @@ uint32 labelCount
 uint32 propCount
 [propCount × (uint32 keyIdx, uint8 kind, uint32 valueLen, [valueLen]byte)]
 ```
+
+The writer compresses the payload as a stream, chunk by chunk, with
+`github.com/klauspost/compress/zstd` at level 1 (`SpeedFastest`), a 4 MiB
+window, a single-threaded encoder, the payload length as the frame content
+size, and a content checksum. The encoder is deterministic, so two snapshots of
+the same state are byte-identical for a given build of the library.
+
+Both readers (the materialising `LoadSnapshotFull` and the streamed restore)
+decode the frame as a stream and bound it:
+
+- `payloadLen` above 1 TiB, or a `recordCount` that `payloadLen` cannot hold at
+  32 bytes per record, is refused before any record is read.
+- The decoder refuses a frame whose window, or single-segment content size,
+  exceeds 4 MiB, so decoding memory stays at the window plus the per-value
+  caps whatever the file declares.
+- The decoded stream is read through a limit of `payloadLen` bytes. After the
+  last record the limit must be exhausted and the frame must end there with a
+  matching content checksum. A frame that decodes to more than `payloadLen`
+  (a decompression bomb) is refused after at most one zstd block past it.
+
+Every one of these failures, like a truncated or damaged frame, is
+`snapshot.ErrEdgeHandlesCorrupted`, wrapped in `snapshot.ErrCorrupted` by the
+loaders.
+
+**Format version 1** is the same payload stored uncompressed directly after the
+`formatVersion` field, with no `payloadLen`. Snapshots written before
+format version 2, released ones included, carry it; both readers still accept
+it. The writer emits only version 2. Version 2 does not change the manifest
+version.
 
 The per-kind value bytes are identical to `properties.bin`, so the two
 components share one value codec.

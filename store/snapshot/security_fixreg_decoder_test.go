@@ -99,7 +99,7 @@ func fixRegBuildMapperStringBody(pairCount uint64) []byte {
 func fixRegBuildEdgeHandlesBody(recordCount uint64) []byte {
 	var b []byte
 	b = secStorePutU32(b, edgeHandlesMagic)
-	b = secStorePutU32(b, edgeHandlesFormatVersion)
+	b = secStorePutU32(b, edgeHandlesFormatVersionPlain)
 	b = secStorePutU64(b, 0) // empty label table
 	b = secStorePutU64(b, 0) // empty key table
 	b = secStorePutU64(b, recordCount)

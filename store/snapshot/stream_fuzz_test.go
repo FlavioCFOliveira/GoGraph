@@ -129,8 +129,17 @@ func TestRestoreStreamed_DecodeErrorBehindValidChecksum(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			off := firstRecordIndexOffset(t, file, data)
-			data[off], data[off+1], data[off+2], data[off+3] = 0xff, 0xff, 0xff, 0x7f
+			if file == EdgeHandlesFile {
+				// The index lies inside the zstd payload: patch the payload
+				// (laid out as version 1 for the offset walk) and recompress it.
+				v1 := ehV1(ehPayload(t, data))
+				off := firstRecordIndexOffset(t, file, v1)
+				v1[off], v1[off+1], v1[off+2], v1[off+3] = 0xff, 0xff, 0xff, 0x7f
+				data = ehV2(uint64(len(v1)-8), zstdStream(t, v1[8:]))
+			} else {
+				off := firstRecordIndexOffset(t, file, data)
+				data[off], data[off+1], data[off+2], data[off+3] = 0xff, 0xff, 0xff, 0x7f
+			}
 			ls := streamedFromBytes(t, &base, t.TempDir(), file, data, crc32.Checksum(data, castagnoli))
 			err = restoreIntoFresh(t, &ls)
 			if !errors.Is(err, ErrCorrupted) || !errors.Is(err, componentSentinel(file)) {
@@ -143,7 +152,8 @@ func TestRestoreStreamed_DecodeErrorBehindValidChecksum(t *testing.T) {
 // firstRecordIndexOffset returns the offset of the first record's table index
 // in a valid component: the key index of the first node record of
 // properties.bin, or the first label index — else the first property key index
-// — of the first record of edgehandles.bin.
+// — of the first record of edgehandles.bin, given in its uncompressed version-1
+// form.
 func firstRecordIndexOffset(t *testing.T, file string, data []byte) int {
 	t.Helper()
 	skipTable := func(off int) int {

@@ -247,7 +247,7 @@ func TestSec_Store_EdgeHandlesStringTableEagerCount(t *testing.T) {
 	}
 	var b []byte
 	b = secStorePutU32(b, edgeHandlesMagic)
-	b = secStorePutU32(b, edgeHandlesFormatVersion)
+	b = secStorePutU32(b, edgeHandlesFormatVersionPlain)
 	// First string table (labels): length one past the 1<<30 ceiling.
 	b = secStorePutU64(b, uint64(1<<30)+1) // labelTableLen > ceiling, no string bytes follow
 	secStoreAssertBoundedCorruptReject(t, "edgehandles/string-table", b, ErrEdgeHandlesCorrupted, func(p []byte) error {

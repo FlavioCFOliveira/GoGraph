@@ -53,7 +53,6 @@ func TestWriteEdgeHandles_StreamedRemapRoundTrip(t *testing.T) {
 	if err != nil || !emitted {
 		t.Fatalf("WriteEdgeHandles to a chunk sink: emitted=%v err=%v", emitted, err)
 	}
-	chunks := len(sink.chunks)
 	viaSink := sink.bytes()
 	var buf bytes.Buffer
 	size2, crc2, _, err := WriteEdgeHandles(&buf, g, nil)
@@ -64,8 +63,11 @@ func TestWriteEdgeHandles_StreamedRemapRoundTrip(t *testing.T) {
 		t.Fatalf("chunk sink and plain writer disagree: size %d/%d crc %08x/%08x len %d/%d",
 			size, size2, crc, crc2, len(viaSink), buf.Len())
 	}
-	if chunks < 3 {
-		t.Fatalf("body spans %d chunks; the fixture must cross chunk boundaries", chunks)
+	// The uncompressed body is serialised into chunks of chunkSinkFirst bytes
+	// doubling; a payload above three times that spans at least three, so the
+	// in-place rewrite crosses chunk boundaries.
+	if n := len(ehPayload(t, viaSink)); n <= 3*chunkSinkFirst {
+		t.Fatalf("payload of %d B spans fewer than three body chunks; the fixture must cross chunk boundaries", n)
 	}
 
 	rb, err := ReadEdgeHandles(bytes.NewReader(viaSink))

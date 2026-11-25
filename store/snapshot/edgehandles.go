@@ -3,21 +3,31 @@ package snapshot
 // edgehandles.bin format (little-endian throughout).
 //
 //   ['SEHD' magic = 0x44484553]  uint32
-//   [format-version = 1]         uint32
-//   [labelTableLen]              uint64
-//   [labels: labelTableLen × (uint32 utf8Len, [utf8Len]byte)]
-//   [keyTableLen]                uint64
-//   [keys:   keyTableLen   × (uint32 utf8Len, [utf8Len]byte)]
-//   [recordCount]                uint64
-//   [records:
-//       uint64 src
-//       uint64 dst
-//       uint64 handle
-//       uint32 labelCount
-//       [labelCount × uint32 labelIdx]            (index into label table)
-//       uint32 propCount
-//       [propCount × (uint32 keyIdx, uint8 kind, uint32 valueLen, [valueLen]byte value)]
+//   [format-version = 2]         uint32
+//   [payloadLen]                 uint64   (decompressed payload length)
+//   [one zstd frame whose content is the payloadLen-byte payload:
+//     [labelTableLen]              uint64
+//     [labels: labelTableLen × (uint32 utf8Len, [utf8Len]byte)]
+//     [keyTableLen]                uint64
+//     [keys:   keyTableLen   × (uint32 utf8Len, [utf8Len]byte)]
+//     [recordCount]                uint64
+//     [records:
+//         uint64 src
+//         uint64 dst
+//         uint64 handle
+//         uint32 labelCount
+//         [labelCount × uint32 labelIdx]            (index into label table)
+//         uint32 propCount
+//         [propCount × (uint32 keyIdx, uint8 kind, uint32 valueLen, [valueLen]byte value)]
+//     ]
 //   ]
+//
+// The zstd frame (RFC 8878) is written at level 1 (SpeedFastest) with a 4 MiB
+// window, the payload length as its frame content size, and a content
+// checksum. Format version 1 is the same payload stored uncompressed directly
+// after the version field, with no payloadLen; the writer emits only version 2
+// and the readers accept both (snapshots written before rmp #3138 carry
+// version 1).
 //
 // The value bytes per kind are identical to properties.bin (see
 // [encodePropertyValue] / [decodePropertyValue]), so the two components share
@@ -77,10 +87,15 @@ const EdgeHandlesFile = "edgehandles.bin"
 // as 'SEHD'.
 const edgeHandlesMagic uint32 = 0x44484553
 
-// edgeHandlesFormatVersion is the edgehandles.bin internal format version,
-// independent of [ManifestVersion] (the same discipline the sibling
-// components follow).
-const edgeHandlesFormatVersion uint32 = 1
+// edgeHandlesFormatVersion is the edgehandles.bin internal format version the
+// writer emits, independent of [ManifestVersion] (the same discipline the
+// sibling components follow): version 2, the record payload in one zstd frame.
+const edgeHandlesFormatVersion uint32 = 2
+
+// edgeHandlesFormatVersionPlain is the earlier internal format version, the
+// record payload stored uncompressed. The readers still accept it, because
+// snapshots written before rmp #3138, released ones included, carry it.
+const edgeHandlesFormatVersionPlain uint32 = 1
 
 // edgeHandlesMaxCount bounds a declared count read from a hostile or corrupt
 // file, mirroring the implausibility ceilings the sibling readers apply.
@@ -136,9 +151,15 @@ type edgeHandleRaw struct {
 //
 // Records are emitted in the deterministic order [lpg.Graph.WalkEdgeHandles]
 // yields (the same source-node order csr.bin / labels.bin use), and within a
-// record the label names and property keys are sorted, so the component is
+// record the label names and property keys are sorted, so the payload is
 // byte-stable across writes of the same logical state — the cross-process
-// byte-equality contract the snapshot relies on.
+// byte-equality contract the snapshot relies on. The payload is compressed by
+// a single-threaded zstd encoder at a fixed level and window, which is
+// deterministic, so the file bytes are byte-stable too for a given build of
+// the compression library.
+//
+// WriteEdgeHandles is safe for concurrent use with distinct writers; each call
+// takes its own encoder from a pool.
 //
 // edgehandles write: collect + two string tables + per-record labels + per-record props, each guarded
 func WriteEdgeHandles[N comparable, W any](w io.Writer, g *lpg.Graph[N, W], at *lpg.Snapshot) (size int64, crc uint32, emitted bool, err error) {
@@ -171,52 +192,77 @@ func WriteEdgeHandles[N comparable, W any](w io.Writer, g *lpg.Graph[N, W], at *
 		return 0, 0, false, err
 	}
 
+	size, crc, err = writeEdgeHandlesFile(w, labelNames, keyNames, count, bodyBytes, &body)
+	if err != nil {
+		metrics.IncCounter("store.snapshot.WriteEdgeHandles.errors", 1)
+		return 0, 0, false, err
+	}
+	return size, crc, true, nil
+}
+
+// writeEdgeHandlesFile writes a version-2 edgehandles.bin to w: the header,
+// then the payload (the two string tables, count, and the bodyBytes of
+// serialised records in body) compressed as one zstd frame. The compression is
+// streamed: each body chunk is compressed as it is reached and then dropped, so
+// the uncompressed body shrinks while the compressed file grows and no second
+// full copy exists. It returns the bytes written to w and their CRC32C, the
+// file bytes as written, which the manifest entry records.
+func writeEdgeHandlesFile(w io.Writer, labelNames, keyNames []string, count uint64, bodyBytes int64, body *chunkSink) (size int64, crc uint32, err error) {
+	payloadLen := edgeHandleStrTableLen(labelNames) + edgeHandleStrTableLen(keyNames) + 8 + bodyBytes
+
 	bw := bufio.NewWriterSize(w, 1<<16)
 	hasher := crc32.New(castagnoli)
-	tee := io.MultiWriter(bw, hasher)
-	total := int64(0)
+	out := &byteCountWriter{w: io.MultiWriter(bw, hasher)}
 
-	writeU32 := func(v uint32) error { return binary.Write(tee, binary.LittleEndian, v) }
-	writeU64 := func(v uint64) error { return binary.Write(tee, binary.LittleEndian, v) }
-	writeStrTable := func(names []string) error {
-		n, err := writeEdgeHandleStrTable(tee, names)
-		total += n
-		return err
+	var hdr [16]byte
+	binary.LittleEndian.PutUint32(hdr[0:4], edgeHandlesMagic)
+	binary.LittleEndian.PutUint32(hdr[4:8], edgeHandlesFormatVersion)
+	binary.LittleEndian.PutUint64(hdr[8:16], uint64(payloadLen)) //nolint:gosec // G115: a byte count, never negative
+	if _, err := out.Write(hdr[:]); err != nil {
+		return 0, 0, err
 	}
 
-	if err := writeU32(edgeHandlesMagic); err != nil {
-		metrics.IncCounter("store.snapshot.WriteEdgeHandles.errors", 1)
-		return 0, 0, false, err
+	// The frame content size makes the encoder's Close fail if the payload
+	// written differs from the length the header declares.
+	enc, err := getEdgeHandlesEncoder(out, payloadLen)
+	if err != nil {
+		return 0, 0, err
 	}
-	if err := writeU32(edgeHandlesFormatVersion); err != nil {
-		metrics.IncCounter("store.snapshot.WriteEdgeHandles.errors", 1)
-		return 0, 0, false, err
+	defer putEdgeHandlesEncoder(enc)
+	if _, err := writeEdgeHandleStrTable(enc, labelNames); err != nil {
+		return 0, 0, err
 	}
-	total += 8
-	if err := writeStrTable(labelNames); err != nil {
-		metrics.IncCounter("store.snapshot.WriteEdgeHandles.errors", 1)
-		return 0, 0, false, err
+	if _, err := writeEdgeHandleStrTable(enc, keyNames); err != nil {
+		return 0, 0, err
 	}
-	if err := writeStrTable(keyNames); err != nil {
-		metrics.IncCounter("store.snapshot.WriteEdgeHandles.errors", 1)
-		return 0, 0, false, err
+	binary.LittleEndian.PutUint64(hdr[0:8], count)
+	if _, err := enc.Write(hdr[:8]); err != nil {
+		return 0, 0, err
 	}
-	if err := writeU64(count); err != nil {
-		metrics.IncCounter("store.snapshot.WriteEdgeHandles.errors", 1)
-		return 0, 0, false, err
+	chunks := body.take()
+	for i, c := range chunks {
+		if _, err := enc.Write(c); err != nil {
+			return 0, 0, err
+		}
+		chunks[i] = nil // compressed: let the collector reclaim it
 	}
-	total += 8
-	if err := emitBody(w, bw, hasher, &body); err != nil {
-		metrics.IncCounter("store.snapshot.WriteEdgeHandles.errors", 1)
-		return 0, 0, false, err
+	if err := enc.Close(); err != nil {
+		return 0, 0, err
 	}
-	total += bodyBytes
-
 	if err := bw.Flush(); err != nil {
-		metrics.IncCounter("store.snapshot.WriteEdgeHandles.errors", 1)
-		return 0, 0, false, err
+		return 0, 0, err
 	}
-	return total, hasher.Sum32(), true, nil
+	return out.n, hasher.Sum32(), nil
+}
+
+// edgeHandleStrTableLen returns the encoded length of a string table, the
+// byte count [writeEdgeHandleStrTable] emits for names.
+func edgeHandleStrTableLen(names []string) int64 {
+	n := int64(8)
+	for _, s := range names {
+		n += 4 + int64(len(s))
+	}
+	return n
 }
 
 // provisionalTable assigns each distinct name a provisional index in
@@ -502,21 +548,29 @@ func writeEdgeHandleRecord(w io.Writer, scratch []byte, r *edgeHandleRaw, labelI
 	return total, nil
 }
 
-// ReadEdgeHandles parses an edgehandles.bin payload produced by
-// [WriteEdgeHandles]. It performs strict structural validation: a missing or
-// wrong magic, an unsupported version, an implausible count, a label/key index
-// past its table, an unknown property kind, or a truncated record all surface
-// as [ErrEdgeHandlesCorrupted].
+// ReadEdgeHandles parses an edgehandles.bin file produced by
+// [WriteEdgeHandles], of format version 2 or 1. It performs strict structural
+// validation: a missing or wrong magic, an unsupported version, an implausible
+// declared payload length or count, a label/key index past its table, an
+// unknown property kind, a truncated record, a damaged or truncated zstd frame,
+// and a decompressed payload longer or shorter than its declared length (a
+// decompression bomb is refused after at most one block past that length) all
+// surface as [ErrEdgeHandlesCorrupted]. Decoding memory is bounded by the 4 MiB
+// zstd window and the per-value caps, whatever the file declares.
+//
+// ReadEdgeHandles is safe for concurrent use with distinct readers; each call
+// takes its own decoder from a pool.
 //
 // edgehandles read: header + two string tables + per-record labels + per-record props, each bounds-checked
 func ReadEdgeHandles(r io.Reader) (EdgeHandlesReadback, error) {
 	defer metrics.Time("store.snapshot.ReadEdgeHandles").Stop()
 	br := bufio.NewReader(r)
 
-	labels, keys, count, err := readEdgeHandlesHeader(br)
+	payload, labels, keys, count, err := readEdgeHandlesHeader(br)
 	if err != nil {
 		return failEdgeHandles(err)
 	}
+	defer payload.release()
 	hint := count
 	if hint > edgeHandlesCapHintMax {
 		hint = edgeHandlesCapHintMax
@@ -525,46 +579,78 @@ func ReadEdgeHandles(r io.Reader) (EdgeHandlesReadback, error) {
 	var row edgeHandleRow
 	var scratch []byte
 	for i := uint64(0); i < count; i++ {
-		if rerr := readEdgeHandleRow(br, labels, keys, &row, &scratch); rerr != nil {
+		if rerr := readEdgeHandleRow(payload.r, labels, keys, &row, &scratch); rerr != nil {
 			return failEdgeHandles(fmt.Errorf("record %d: %w", i, rerr))
 		}
 		records = append(records, row.record())
+	}
+	if err := payload.finish(); err != nil {
+		return failEdgeHandles(err)
 	}
 	return EdgeHandlesReadback{Records: records}, nil
 }
 
 // readEdgeHandlesHeader reads the edgehandles.bin header (magic and format
-// version), the label and key string tables, and the record count, rejecting
-// an implausible count. It is shared by [ReadEdgeHandles] and the streamed
-// restore ([restoreEdgeHandles]). The caller wraps a failure under
-// [ErrEdgeHandlesCorrupted].
-func readEdgeHandlesHeader(br *bufio.Reader) (labels, keys []string, count uint64, err error) {
+// version; for version 2 also the declared payload length, after which it
+// opens the bounded zstd payload), then the label and key string tables and the
+// record count from the payload, rejecting an implausible length or count. The
+// records follow in payload.r; the caller reads them, calls payload.finish, and
+// releases payload in every case once the header succeeded. It is shared by
+// [ReadEdgeHandles] and the streamed restore ([restoreEdgeHandles]). The caller
+// wraps a failure under [ErrEdgeHandlesCorrupted].
+func readEdgeHandlesHeader(br *bufio.Reader) (payload *edgeHandlesPayload, labels, keys []string, count uint64, err error) {
 	var magic, version uint32
 	if err := binary.Read(br, binary.LittleEndian, &magic); err != nil {
-		return nil, nil, 0, err
+		return nil, nil, nil, 0, err
 	}
 	if magic != edgeHandlesMagic {
-		return nil, nil, 0, fmt.Errorf("bad magic %#x", magic)
+		return nil, nil, nil, 0, fmt.Errorf("bad magic %#x", magic)
 	}
 	if err := binary.Read(br, binary.LittleEndian, &version); err != nil {
-		return nil, nil, 0, err
+		return nil, nil, nil, 0, err
 	}
-	if version != edgeHandlesFormatVersion {
-		return nil, nil, 0, fmt.Errorf("unsupported version %d", version)
+	payloadLen := uint64(0)
+	switch version {
+	case edgeHandlesFormatVersionPlain:
+		payload = &edgeHandlesPayload{r: br}
+	case edgeHandlesFormatVersion:
+		if payloadLen, err = readUint64LE(br); err != nil {
+			return nil, nil, nil, 0, err
+		}
+		if payloadLen > edgeHandlesMaxPayload {
+			return nil, nil, nil, 0, fmt.Errorf("implausible payload length %d (max %d)", payloadLen, edgeHandlesMaxPayload)
+		}
+		dec, derr := getEdgeHandlesDecoder(br, payloadLen)
+		if derr != nil {
+			return nil, nil, nil, 0, derr
+		}
+		payload = &edgeHandlesPayload{r: dec.br, dec: dec}
+	default:
+		return nil, nil, nil, 0, fmt.Errorf("unsupported version %d", version)
 	}
-	if labels, err = readEdgeHandleStrTable(br); err != nil {
-		return nil, nil, 0, err
+	fail := func(err error) (*edgeHandlesPayload, []string, []string, uint64, error) {
+		payload.release()
+		return nil, nil, nil, 0, err
 	}
-	if keys, err = readEdgeHandleStrTable(br); err != nil {
-		return nil, nil, 0, err
+	if labels, err = readEdgeHandleStrTable(payload.r); err != nil {
+		return fail(err)
 	}
-	if err := binary.Read(br, binary.LittleEndian, &count); err != nil {
-		return nil, nil, 0, err
+	if keys, err = readEdgeHandleStrTable(payload.r); err != nil {
+		return fail(err)
+	}
+	if err := binary.Read(payload.r, binary.LittleEndian, &count); err != nil {
+		return fail(err)
 	}
 	if count > edgeHandlesMaxCount {
-		return nil, nil, 0, fmt.Errorf("implausible record count %d", count)
+		return fail(fmt.Errorf("implausible record count %d", count))
 	}
-	return labels, keys, count, nil
+	// A version-2 payload must hold count records of at least the minimum
+	// encoded size, so a count its declared length cannot carry is refused
+	// before a record is read.
+	if payload.dec != nil && count > payloadLen/edgeHandlesMinRecordLen {
+		return fail(fmt.Errorf("record count %d exceeds what the %d-byte payload can hold", count, payloadLen))
+	}
+	return payload, labels, keys, count, nil
 }
 
 // failEdgeHandles wraps err under [ErrEdgeHandlesCorrupted] and bumps the

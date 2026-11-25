@@ -151,7 +151,7 @@ func TestSec_FixReg_WeightsByteLenOverflow(t *testing.T) {
 func TestSec_FixReg_EdgeHandlesNestedCount(t *testing.T) {
 	var b []byte
 	b = secStorePutU32(b, edgeHandlesMagic)
-	b = secStorePutU32(b, edgeHandlesFormatVersion)
+	b = secStorePutU32(b, edgeHandlesFormatVersionPlain)
 	b = secStorePutU64(b, 0) // empty label table
 	b = secStorePutU64(b, 0) // empty key table
 	b = secStorePutU64(b, 1) // one record
