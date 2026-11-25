@@ -35,6 +35,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/testlayers"
 )
 
 const (
@@ -168,7 +169,12 @@ func TestSession_DeliversReadYourOwnWritesUnderSixteenWriters(t *testing.T) {
 // deterministic proof that the hazard is reachable lives in
 // mvcc.TestClock_FrontierStallsBehindOneInFlightCommit; this is the engine-level
 // view of the same fact.
+//
+// Layer: soak. It asserts nothing a defect could fail — only that the bare read
+// returns without error, which every short-layer read test already covers — and
+// it costs 16 busy writers for 4 000 rounds, so the short layer does not run it.
 func TestSession_BareEngineIsTheDistinguishingControl(t *testing.T) {
+	testlayers.RequireSoak(t)
 	eng, _ := storelessEngineWithGraph(t)
 	ctx := context.Background()
 

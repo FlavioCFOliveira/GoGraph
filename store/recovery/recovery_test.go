@@ -110,9 +110,19 @@ func TestRecovery_TornTailDropsLastOp(t *testing.T) {
 	}
 }
 
+// TestRecovery_FuzzedTruncation truncates single-op-transaction WALs of 5 to 24
+// transactions at random offsets and asserts that recovery yields a prefix.
+//
+// 64 iterations (rmp #3159, was 200): with this fixed seed the first 64 cuts
+// already cover every one of the 20 transaction counts, all 16 sixteenths of a
+// transaction's ~164-byte extent (from one byte past a boundary to the last byte
+// of a commit frame), cuts inside the first transaction (nothing recovered) and
+// inside the last; cuts 65-200 add no class the first 64 miss. Exhaustive
+// every-offset coverage is the job of TestReader_TornAtEveryOffset (store/wal)
+// and TestRecovery_MultiOpTransactionAtomic_TornAtEveryBoundary.
 func TestRecovery_FuzzedTruncation(t *testing.T) {
 	t.Parallel()
-	const iterations = 200
+	const iterations = 64
 	r := rand.New(rand.NewPCG(1, 1)) //nolint:gosec // deterministic test RNG
 	for it := 0; it < iterations; it++ {
 		dir := t.TempDir()
