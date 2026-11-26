@@ -89,7 +89,8 @@ working template in-tree.
 **What would invalidate it:** nothing measured; the exponent is 1.920 with r²=0.99894 across
 four sizes.
 **Validation:** `cypher/count_subquery_test.go`, `cypher/count_subquery_where_test.go`, the TCK
-suite, and `TestScaling_SubqueryComplexity` in `bench/audit352/` as the regression gate.
+suite, and `TestScaling_SubqueryRowCounts` in `bench/audit352/` as the regression gate (the timed
+fit, `TestScaling_SubqueryComplexity`, is soak-layer).
 
 ---
 
@@ -698,7 +699,7 @@ go test -run='^$' -count=8 -benchmem \
 go test -run='^$' -bench='^BenchmarkShipSweep_' -benchmem -count=8 ./bench/audit352/
 
 # Complexity fit (SCB-2) and relationship-property materialisation (SCB-4)
-go test -run '^(TestScaling_SubqueryComplexity|TestRelPropertyMaterialisationCount)$' \
+go test -tags=soak -run '^(TestScaling_SubqueryComplexity|TestRelPropertyMaterialisationCount)$' \
   -v -timeout 40m ./bench/audit352/
 
 # Fresh fixed/marginal CPU model (§3.1, §3.2)
@@ -714,7 +715,7 @@ go test -run='^$' -bench='^BenchmarkConcurrentRead$' -benchmem -count=5 \
 go test -run='^$' -bench='^BenchmarkPlanCacheScaling$' -count=5 ./bench/audit352/
 
 # Plans and per-operator PROFILE output
-go test -tags=soak -run='^(TestLogPlans|TestProfileShapes|TestPaginationPlans|TestExpandShapePlans)$' \
+go test -tags=soak -run='^(TestLogPlans|TestProfileShapes|TestPaginationPlans|TestPaginationRowCounts|TestExpandShapePlans|TestExpandShapeRowCounts|TestProjectionShapeRowCounts)$' \
   -v ./bench/audit352/
 
 # search/ and store/wal (§2 "not a bottleneck")

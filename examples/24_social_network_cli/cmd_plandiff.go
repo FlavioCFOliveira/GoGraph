@@ -58,6 +58,11 @@ import (
 type plandiffConfig struct {
 	dir   string
 	scale int // multiplies the synthetic content population (>= 1)
+	// timingRuns is how many timed runs each scenario's wall-clock median is taken
+	// over; zero means plandiffTimingRuns. The subcommand never sets it. The
+	// acceptance tests set 1: they assert no timing, so further timed runs add
+	// cost and no evidence.
+	timingRuns int
 }
 
 // Synthetic-content base sizes (multiplied by scale). Chosen so both peepholes
@@ -193,6 +198,11 @@ func runPlandiff(ctx context.Context, cfg plandiffConfig, out io.Writer) (retErr
 		}
 	}()
 
+	timingRuns := cfg.timingRuns
+	if timingRuns <= 0 {
+		timingRuns = plandiffTimingRuns
+	}
+
 	seeded, err := ensurePlandiffContent(ctx, o.store, cfg)
 	if err != nil {
 		return fmt.Errorf("plandiff: %w", err)
@@ -235,6 +245,7 @@ func runPlandiff(ctx context.Context, cfg plandiffConfig, out io.Writer) (retErr
 	// contrast is the number of starting rows scanned: |Post| (disabled) vs
 	// |Comment| (enabled).
 	if err := runPlandiffScenario(ctx, out, &plandiffScenario{
+		timingRuns:  timingRuns,
 		name:        "anchor-swap",
 		query:       plandiffAnchorQuery,
 		onEng:       onEng,
@@ -251,6 +262,7 @@ func runPlandiff(ctx context.Context, cfg plandiffConfig, out io.Writer) (retErr
 	// contrast is the inner re-initialisation count: |User| (disabled) vs
 	// |Comment| (enabled).
 	if err := runPlandiffScenario(ctx, out, &plandiffScenario{
+		timingRuns:  timingRuns,
 		name:        "disjoint-reorder",
 		query:       plandiffDisjointQuery,
 		onEng:       onEng,
@@ -280,13 +292,14 @@ func runPlandiff(ctx context.Context, cfg plandiffConfig, out io.Writer) (retErr
 	// social product uses to detect friendship. The closing hop's destination is
 	// already bound, so it seeks instead of walking b's whole followee list.
 	if err := runPlandiffScenario(ctx, out, &plandiffScenario{
-		name:     "expand-into-mutual",
-		query:    plandiffMutualQuery,
-		onEng:    onEng,
-		offEng:   seekOffEng,
-		physical: true,
-		offLabel: "ExpandInto seek DISABLED (enumerate + filter)",
-		onLabel:  "ExpandInto seek ENABLED",
+		timingRuns: timingRuns,
+		name:       "expand-into-mutual",
+		query:      plandiffMutualQuery,
+		onEng:      onEng,
+		offEng:     seekOffEng,
+		physical:   true,
+		offLabel:   "ExpandInto seek DISABLED (enumerate + filter)",
+		onLabel:    "ExpandInto seek ENABLED",
 	}); err != nil {
 		return fmt.Errorf("plandiff: expand-into scenario: %w", err)
 	}
@@ -296,13 +309,14 @@ func runPlandiff(ctx context.Context, cfg plandiffConfig, out io.Writer) (retErr
 	// however fast the closing hop becomes: a win here is real but cannot be as large,
 	// and folding it into the headline would overstate the change.
 	if err := runPlandiffScenario(ctx, out, &plandiffScenario{
-		name:     "expand-into-triangle",
-		query:    plandiffTriangleQuery,
-		onEng:    onEng,
-		offEng:   seekOffEng,
-		physical: true,
-		offLabel: "ExpandInto seek DISABLED (enumerate + filter)",
-		onLabel:  "ExpandInto seek ENABLED",
+		timingRuns: timingRuns,
+		name:       "expand-into-triangle",
+		query:      plandiffTriangleQuery,
+		onEng:      onEng,
+		offEng:     seekOffEng,
+		physical:   true,
+		offLabel:   "ExpandInto seek DISABLED (enumerate + filter)",
+		onLabel:    "ExpandInto seek ENABLED",
 	}); err != nil {
 		return fmt.Errorf("plandiff: triangle scenario: %w", err)
 	}
@@ -321,6 +335,7 @@ func runPlandiff(ctx context.Context, cfg plandiffConfig, out io.Writer) (retErr
 		return fmt.Errorf("plandiff: count firehose out-edges: %w", err)
 	}
 	if err := runPlandiffScenario(ctx, out, &plandiffScenario{
+		timingRuns:  timingRuns,
 		name:        "symmetric-anchor-swap",
 		query:       plandiffSymmetricSwapQuery,
 		onEng:       onEng,
@@ -341,6 +356,8 @@ func runPlandiff(ctx context.Context, cfg plandiffConfig, out io.Writer) (retErr
 // model compares (used as the db-hits-style evidence the engine has no public
 // PROFILE facility for).
 type plandiffScenario struct {
+	// timingRuns is how many timed runs the wall-clock median is taken over.
+	timingRuns  int
 	name        string
 	query       string
 	onEng       *cypher.Engine
@@ -419,11 +436,11 @@ func runPlandiffScenario(ctx context.Context, out io.Writer, s *plandiffScenario
 		}
 	}
 
-	offCost, err := measurePlandiffRun(ctx, s.offEng, s.query)
+	offCost, err := measurePlandiffRun(ctx, s.offEng, s.query, s.timingRuns)
 	if err != nil {
 		return fmt.Errorf("time (disabled): %w", err)
 	}
-	onCost, err := measurePlandiffRun(ctx, s.onEng, s.query)
+	onCost, err := measurePlandiffRun(ctx, s.onEng, s.query, s.timingRuns)
 	if err != nil {
 		return fmt.Errorf("time (enabled): %w", err)
 	}
@@ -464,11 +481,11 @@ type plandiffCost struct {
 //
 // The two are measured in DIFFERENT runs on purpose: reading runtime.MemStats forces
 // a stop-the-world, so folding it into the timed run would inflate the very number the
-// scenario reports. The timing is the median of plandiffTimingRuns; the allocation
+// scenario reports. The timing is the median of runs timed runs; the allocation
 // sample is one further run bracketed by MemStats reads after a GC, so the delta is
 // this query's own and not a leftover from the previous scenario.
-func measurePlandiffRun(ctx context.Context, eng *cypher.Engine, q string) (plandiffCost, error) {
-	elapsed, err := medianRunDuration(ctx, eng, q)
+func measurePlandiffRun(ctx context.Context, eng *cypher.Engine, q string, runs int) (plandiffCost, error) {
+	elapsed, err := medianRunDuration(ctx, eng, q, runs)
 	if err != nil {
 		return plandiffCost{}, err
 	}
@@ -542,11 +559,11 @@ func writePlandiffDegreeProfile(ctx context.Context, out io.Writer, eng *cypher.
 	return nil
 }
 
-// medianRunDuration runs q on eng plandiffTimingRuns times, fully draining and
-// closing each Result, and returns the median wall-clock duration.
-func medianRunDuration(ctx context.Context, eng *cypher.Engine, q string) (time.Duration, error) {
-	durs := make([]time.Duration, 0, plandiffTimingRuns)
-	for i := 0; i < plandiffTimingRuns; i++ {
+// medianRunDuration runs q on eng runs times, fully draining and closing each
+// Result, and returns the median wall-clock duration.
+func medianRunDuration(ctx context.Context, eng *cypher.Engine, q string, runs int) (time.Duration, error) {
+	durs := make([]time.Duration, 0, runs)
+	for i := 0; i < runs; i++ {
 		start := time.Now()
 		res, err := eng.Run(ctx, q, nil)
 		if err != nil {

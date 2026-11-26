@@ -71,6 +71,22 @@ const (
 // of liBenchOverlap, plus the nested :Inner ⊂ :Outer pair for the break-even arm.
 func buildLabelIntersectBench(tb testing.TB, disable bool) *cypher.Engine {
 	tb.Helper()
+	return labelIntersectEngine(buildLabelIntersectGraph(tb), disable)
+}
+
+// labelIntersectEngine returns an engine over g with the bitmap intersection
+// disabled or enabled. The two arms differ in nothing else.
+func labelIntersectEngine(g *lpg.Graph[string, float64], disable bool) *cypher.Engine {
+	return cypher.NewEngineWithOptions(g, cypher.EngineOptions{
+		DisableBitmapIntersection: disable,
+		MaxResultRows:             cypher.MaxResultRowsUnlimited,
+	})
+}
+
+// buildLabelIntersectGraph builds the fixture graph buildLabelIntersectBench
+// wraps in an engine.
+func buildLabelIntersectGraph(tb testing.TB) *lpg.Graph[string, float64] {
+	tb.Helper()
 	// Directed + Multigraph is the openCypher storage model, and it also stops the
 	// engine logging its non-directed / non-multigraph warnings, which would
 	// interleave with the benchmark output and make benchstat drop samples.
@@ -112,10 +128,7 @@ func buildLabelIntersectBench(tb testing.TB, disable bool) *cypher.Engine {
 		set(key, "Outer")
 	}
 
-	return cypher.NewEngineWithOptions(g, cypher.EngineOptions{
-		DisableBitmapIntersection: disable,
-		MaxResultRows:             cypher.MaxResultRowsUnlimited,
-	})
+	return g
 }
 
 // countLabelIntersectRows drains q and returns the row count.
@@ -164,9 +177,14 @@ func firstInt(tb testing.TB, eng *cypher.Engine, q string) int64 {
 // TestLabelIntersectBenchAgree is the companion correctness gate: both arms of both
 // fixtures must produce the same ANSWER. Without it the benchmark could report a
 // large win that is really a wrong answer.
+//
+// Both arms run over ONE built graph: the fixture is 300 000 nodes and the arms
+// differ only in the engine option, so building it once per arm only doubled the
+// cost. The benchmarks still build one graph per arm.
 func TestLabelIntersectBenchAgree(t *testing.T) {
-	on := buildLabelIntersectBench(t, false)
-	off := buildLabelIntersectBench(t, true)
+	g := buildLabelIntersectGraph(t)
+	on := labelIntersectEngine(g, false)
+	off := labelIntersectEngine(g, true)
 
 	if got := firstInt(t, on, liBenchQuery); got != liBenchOverlap {
 		t.Fatalf("enabled count = %d, want %d", got, liBenchOverlap)

@@ -182,7 +182,12 @@ quantity it measures. `TestScaling_SubqueryComplexity` (33.40 s) was
 **deliberately left in the short layer**: it asserts that every subquery shape
 ships exactly one row per outer row at every graph size, which is a check that can
 catch a cardinality regression, and this document's own rule is that coverage is
-not traded for a cost target.
+not traded for a cost target. rmp #2618 kept that check and moved only the timing:
+the row-count assertion runs in the short layer as `TestScaling_SubqueryRowCounts`
+(one run per cell, 0.38 s), and the timed complexity fit, which is logged and never
+asserted, is `TestScaling_SubqueryComplexity` in the soak layer. Most of the old
+cost was the fixture: it was written through one Cypher `MATCH … CREATE` per
+relationship, Θ(n²), and is now written through the lpg API.
 
 ‡‡ **`cypher/exec`: the 58.4× was ONE test, and it is now fixed (rmp #2672).**
 The arrow figures above are before → after that task; the whole note below
@@ -444,6 +449,27 @@ assertions guard behaviour was checked with a production mutation applied throug
 
 The four together measured **92.8 s → 3.8 s** wall and **105 s → 3 s** CPU
 (medians of 3 alternating runs).
+
+#### `examples/` and `bench/` short-layer cuts (rmp #2618, #2992)
+
+Measured on 2026-11-26 (M4, 10 cores, RAM drive, shared host): each package's
+`go test -race -c` binary run standalone, `GOGRAPH_PARALLEL_SUITE=1`, medians of 3
+alternating before/after runs. Every reduced size or window was checked with a
+mutation applied through `-overlay`; the short layer fails on it after the cut as
+it did before. The moved tests run under
+`-tags=soak`.
+
+| Package | Wall | CPU | Change |
+|---|---|---|---|
+| `bench/csrorder` | 83.8 s → 3.4 s | 261 s → 11 s | The fixture guards build small fixtures with the benchmark fixtures' code: hub graphs of 8 192 arcs over 4 096 targets through `buildHubGraph`, Barabási–Albert n = 2 000, RMAT scale 11. The same guards on the benchmark-sized fixtures, and the `TestFixtureDegreeDistribution` report, are in `csrorder_soak_test.go`. |
+| `bench/audit352` | 150.9 s → 99.7 s | 189 s → 138 s | `buildRelGraphN` writes through the lpg API instead of one Θ(n) Cypher `MATCH … CREATE` per relationship (result sets verified identical). The scaling fit and the logged row-count drains of the 120 000-node fixture (`TestScaling_SubqueryComplexity`, `TestProjectionShapeRowCounts`, `TestExpandShapeRowCounts`, `TestPaginationRowCounts`) are soak; `TestScaling_SubqueryRowCounts` and `TestHeadlineShapesRunOnSmallGraph` keep their assertions in the short layer. |
+| `bench/contention` | 62.0 s → 40.9 s | 166 s → 88 s | `TestObserveTopSitesAreStable` (reproducibility of a measurement) is soak; `TestObserveAttributesModuleSites` keeps its non-vacuity check (one observation). |
+| `examples/26_social_scale_bench` | 56.8 s → 24.5 s | 61 s → 27 s | `TestCyclicJoinExercise` runs at rings of 400 and 1 200 users; `TestCyclicJoinExerciseAtExampleScales` (soak) at 4 000 and 12 000. One shared run serves four tests that each drove an identical run. |
+| `examples/24_social_network_cli` | 26.6 s → 13.7 s | 34 s → 13 s | The plandiff tests share two runs instead of three, at one timed run per scenario arm (`plandiffConfig.timingRuns`); the subcommand still times three. |
+| `examples/20_concurrent_reads` | 13.3 s → 8.2 s | 56 s → 30 s | One shared default run serves `TestRun`, `TestDeterministic` and the 8-worker arm of `TestConcurrencyInvariant`. |
+| `bench/cypher_ldbc` | 26.4 s → 19.0 s | 33 s → 23 s | `TestLabelIntersectBenchAgree` builds its 300 000-node fixture once for both engine arms. |
+
+The seven together: **419.8 s → 209.4 s** wall and **800 s → 329 s** CPU (the `bench/contention` after-figure is the median of 3 later runs).
 
 #### Where `internal/sim` spends its time
 

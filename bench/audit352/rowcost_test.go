@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
+	"github.com/FlavioCFOliveira/GoGraph/internal/testlayers"
 )
 
 // selectivityPcts are the sweep points. `bucket` is i%100, so `bucket < K`
@@ -115,7 +116,13 @@ func BenchmarkProjectionShape(b *testing.B) {
 // TestProjectionShapeRowCounts records what each shape actually ships, so
 // the benchmark table can never be read as if two shapes moved the same
 // number of rows when they did not.
+//
+// Layer: soak (testlayers.RequireSoak). It is a report: the counts are logged,
+// never asserted, and draining every shape over the 120 000-node fixture costs
+// about 5 s under -race. That every shape executes without error stays in the
+// short layer as TestHeadlineShapesRunOnSmallGraph.
 func TestProjectionShapeRowCounts(t *testing.T) {
+	testlayers.RequireSoak(t)
 	engine := cypher.NewEngine(benchGraph)
 	for _, s := range projectionShapes {
 		t.Logf("%-14s ships %d rows", s.name, countRows(t, engine, s.query))
@@ -193,9 +200,21 @@ func TestPaginationPlans(t *testing.T) {
 		got := orderingPlanOps(p)
 		if strings.Join(got, ",") != strings.Join(s.wantOps, ",") {
 			t.Errorf("%s: ordering operators %v, want %v\n%s", s.name, got, s.wantOps, p)
-			continue
 		}
-		t.Logf("%-18s ops=%v ships %d rows", s.name, got, countRows(t, engine, s.query))
+	}
+}
+
+// TestPaginationRowCounts reports what each pagination shape ships over the
+// benchmark fixture.
+//
+// Layer: soak (testlayers.RequireSoak). The counts are logged, never asserted;
+// the plan assertion is TestPaginationPlans (short), and execution without error
+// is TestHeadlineShapesRunOnSmallGraph (short).
+func TestPaginationRowCounts(t *testing.T) {
+	testlayers.RequireSoak(t)
+	engine := cypher.NewEngine(benchGraph)
+	for _, s := range paginationShapes {
+		t.Logf("%-18s ships %d rows", s.name, countRows(t, engine, s.query))
 	}
 }
 
@@ -219,6 +238,8 @@ func BenchmarkExpandShape(b *testing.B) {
 	}
 }
 
+// TestExpandShapePlans asserts every expand shape plans without error on the
+// benchmark fixture and logs the plan.
 func TestExpandShapePlans(t *testing.T) {
 	engine := cypher.NewEngine(benchGraph)
 	for _, s := range expandShapes {
@@ -226,6 +247,20 @@ func TestExpandShapePlans(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Explain(%q): %v", s.query, err)
 		}
-		t.Logf("%s ships %d rows\n%s", s.name, countRows(t, engine, s.query), p)
+		t.Logf("%s\n%s", s.name, p)
+	}
+}
+
+// TestExpandShapeRowCounts reports what each expand shape ships over the
+// benchmark fixture's ~960 000 :KNOWS edges.
+//
+// Layer: soak (testlayers.RequireSoak). The counts are logged, never asserted,
+// and draining the four shapes costs about 18 s under -race. Execution without
+// error is TestHeadlineShapesRunOnSmallGraph (short).
+func TestExpandShapeRowCounts(t *testing.T) {
+	testlayers.RequireSoak(t)
+	engine := cypher.NewEngine(benchGraph)
+	for _, s := range expandShapes {
+		t.Logf("%s ships %d rows", s.name, countRows(t, engine, s.query))
 	}
 }

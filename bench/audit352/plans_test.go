@@ -69,7 +69,42 @@ func TestProfileShapes(t *testing.T) {
 // carries, on a graph of the fixture's shape small enough for the short
 // layer: PROFILE of every headline shape returns without error.
 func TestProfileShapesSucceed(t *testing.T) {
-	const n = 64
+	engine := cypher.NewEngine(smallPersonGraph(smallShapeNodes))
+	for _, q := range profileShapeQueries {
+		if _, err := engine.Profile(t.Context(), q, nil); err != nil {
+			t.Fatalf("Profile(%q): %v", q, err)
+		}
+	}
+}
+
+// smallShapeNodes is the node count of the short-layer shape graph.
+const smallShapeNodes = 64
+
+// TestHeadlineShapesRunOnSmallGraph is the short-layer execution check of the
+// projection, pagination and expand shapes: each must run to completion without
+// error on a graph of the fixture's shape. The row-count reports over the
+// 120 000-node fixture (TestProjectionShapeRowCounts, TestPaginationRowCounts,
+// TestExpandShapeRowCounts) are soak-layer.
+func TestHeadlineShapesRunOnSmallGraph(t *testing.T) {
+	engine := cypher.NewEngine(smallPersonGraph(smallShapeNodes))
+	queries := make([]string, 0, len(projectionShapes)+len(paginationShapes)+len(expandShapes))
+	for _, s := range projectionShapes {
+		queries = append(queries, s.query)
+	}
+	for _, s := range paginationShapes {
+		queries = append(queries, s.query)
+	}
+	for _, s := range expandShapes {
+		queries = append(queries, s.query)
+	}
+	for _, q := range queries {
+		countRows(t, engine, q)
+	}
+}
+
+// smallPersonGraph builds an n-node graph of the benchmark fixture's shape:
+// :Person nodes carrying firstName, age, salary and bucket, and a :KNOWS ring.
+func smallPersonGraph(n int) *lpg.Graph[string, float64] {
 	g := lpg.New[string, float64](adjlist.Config{})
 	for i := 0; i < n; i++ {
 		key := fmt.Sprintf("n%d", i)
@@ -85,10 +120,5 @@ func TestProfileShapesSucceed(t *testing.T) {
 		must(g.AddEdge(src, dst, 0))
 		must(g.SetEdgeLabel(src, dst, "KNOWS"))
 	}
-	engine := cypher.NewEngine(g)
-	for _, q := range profileShapeQueries {
-		if _, err := engine.Profile(t.Context(), q, nil); err != nil {
-			t.Fatalf("Profile(%q): %v", q, err)
-		}
-	}
+	return g
 }
