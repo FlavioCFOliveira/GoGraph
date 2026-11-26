@@ -56,7 +56,23 @@ type WireClient struct {
 	// single-flight and a decoded message copies every payload it returns.
 	rd  bytes.Reader
 	dec *packstream.Decoder
+	// wbuf and enc are reused by every [WireClient.send] (rmp #3173), mirroring
+	// rd and dec: an encoder per request allocated a fresh 4 KiB bufio.Writer
+	// and a regrown buffer each time (13-16 MB in the race-enabled
+	// production-profile runs). enc is created on the first send and writes
+	// only into wbuf. Bound: one encoder per client, and wbuf retains at most
+	// maxRetainedSendBufCap between requests. Reuse is sound for the same reason
+	// as dec: the client is single-flight, and WriteMessage consumes the encoded
+	// bytes before send returns.
+	wbuf bytes.Buffer
+	enc  *packstream.Encoder
 }
+
+// maxRetainedSendBufCap bounds the request buffer a [WireClient] retains
+// between requests, so one oversized request (a large parameter) does not pin
+// a big buffer for the rest of the client's life. It matches the server's
+// per-connection response-buffer cap.
+const maxRetainedSendBufCap = 64 << 10 // 64 KiB
 
 // NewWireClient wraps a [SimConn] with chunked reader/writer framing. clk is
 // retained for deadline-bearing operations; conn and clk must be non-nil.
@@ -546,15 +562,25 @@ func (c *WireClient) NetConn() net.Conn { return c.conn }
 // send encodes msg as a PackStream request and writes it as one chunked Bolt
 // message.
 func (c *WireClient) send(msg any) error {
-	var buf bytes.Buffer
-	enc := packstream.NewEncoder(&buf)
-	if err := proto.EncodeRequest(enc, msg); err != nil {
+	if c.enc == nil {
+		c.enc = packstream.NewEncoder(&c.wbuf)
+	} else {
+		// Discard any bytes a prior failed encode left in the encoder's bufio.
+		c.enc.Reset(&c.wbuf)
+	}
+	c.wbuf.Reset()
+	defer func() {
+		if c.wbuf.Cap() > maxRetainedSendBufCap {
+			c.wbuf = bytes.Buffer{}
+		}
+	}()
+	if err := proto.EncodeRequest(c.enc, msg); err != nil {
 		return fmt.Errorf("sim: encode %T: %w", msg, err)
 	}
-	if err := enc.Flush(); err != nil {
+	if err := c.enc.Flush(); err != nil {
 		return fmt.Errorf("sim: flush %T: %w", msg, err)
 	}
-	if err := c.cw.WriteMessage(buf.Bytes()); err != nil {
+	if err := c.cw.WriteMessage(c.wbuf.Bytes()); err != nil {
 		return fmt.Errorf("sim: write %T: %w", msg, err)
 	}
 	return nil

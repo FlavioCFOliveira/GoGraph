@@ -541,8 +541,16 @@ retaining objects between calls):
 | `search.pool.dfs.get` / `.put` | `dfsPool` acquire / release (iterative DFS). |
 | `search.pool.bfs_do.get` / `.put` | `bfsDoScratchPool` acquire / release (direction-optimising BFS). |
 | `search.pool.dijkstra.get` / `.put` | `dijkstraPool[W]` acquire / release (all Dijkstra variants). |
-| `bolt.pool.encoder.get` / `.put` | `EncodePool` acquire / release (Bolt PackStream encoder). |
-| `bolt.pool.decoder.get` / `.put` | `DecodePool` acquire / release (Bolt PackStream decoder). |
+| `bolt.pool.encoder.get` / `.put` | `packstream.EncodePool` acquire / release (Bolt PackStream encoder). |
+| `bolt.pool.decoder.get` / `.put` | `packstream.DecodePool` acquire / release (Bolt PackStream decoder). |
+
+The two `bolt.pool.*` pairs are emitted only by callers of the exported
+`packstream.EncodePool` and `packstream.DecodePool`. The Bolt server
+(`bolt/server`) uses neither: each connection owns one response encoder
+(`respBuf`) and one request decoder (`reqDecoder`), created with the connection
+and dropped with it, so it emits no `bolt.pool.*` counter. These per-connection
+buffers have no metric of their own; their bound is one of each per live
+connection, at most `Options.MaxConnections`.
 
 ### `graph/lpg` — the MVCC substrate
 

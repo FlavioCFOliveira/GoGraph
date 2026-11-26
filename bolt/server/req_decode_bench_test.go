@@ -4,10 +4,10 @@ package server
 //
 // The Bolt read path decodes one PackStream request frame per message. Before
 // #1517 each decode built a fresh packstream.Decoder (with its ~4 KiB bufio
-// buffer) and a bytes.Reader; after, the serve loop reuses a per-connection
-// bytes.Reader and a pooled Decoder (reqDecPool). These two benchmarks compare
-// the pooled path the serve loop now uses against the old fresh-per-message
-// path. Layer: short.
+// buffer) and a bytes.Reader; after, the serve loop reuses them. Since #3173
+// they are owned by the connection (reqDecoder) instead of a sync.Pool. These
+// two benchmarks compare the per-connection path the serve loop now uses
+// against the old fresh-per-message path. Layer: short.
 //
 // Run with:
 //
@@ -40,20 +40,18 @@ func encodeRun(b *testing.B) []byte {
 	return buf.Bytes()
 }
 
-// BenchmarkRequestDecode_Pooled measures the #1517 read path: the pooled Decoder
-// reset to a reused bytes.Reader, exactly as the serve loop now does it.
+// BenchmarkRequestDecode_Pooled measures the read path the serve loop uses: the
+// connection's reqDecoder, reused for every message (#1517, #3173). The name is
+// kept so benchstat compares it across the change.
 func BenchmarkRequestDecode_Pooled(b *testing.B) {
 	raw := encodeRun(b)
-	var rdr bytes.Reader
+	rq := newReqDecoder()
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		rdr.Reset(raw)
-		dec := reqDecPool.Get(&rdr)
-		if _, err := proto.DecodeRequest(dec); err != nil {
+		if _, err := rq.decodeRequestBudgeted(raw, nil); err != nil {
 			b.Fatal(err)
 		}
-		reqDecPool.Put(dec)
 	}
 }
 

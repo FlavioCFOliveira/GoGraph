@@ -1475,11 +1475,9 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 	// timeout still receives a typed FAILURE.
 	var txTimer clock.Timer
 	var txTimerC <-chan time.Time
-	// reqReader is reset to each inbound frame's bytes and fed to a pooled
-	// Decoder, so request decoding allocates neither a Decoder (with its ~4 KiB
-	// bufio) nor a bytes.Reader per message (#1517). It is owned by this single
-	// message-loop goroutine, so no synchronisation is needed on it.
-	var reqReader bytes.Reader
+	// The connection's own request decoder; see reqDecoder for why it is not
+	// drawn from a shared pool (#1517, #3173).
+	reqDec := newReqDecoder()
 	// txTimerAt is the instant txTimer is currently armed for, so the timer is
 	// only rebuilt when the effective deadline actually moves. The IDLE deadline
 	// moves on every message, so unlike the total-lifetime deadline it cannot be
@@ -1630,14 +1628,13 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 				return
 			}
 
-			// Decode request from PackStream bytes, reusing the per-connection
-			// reqReader and a pooled Decoder (#1517). DecodeRequest fully
-			// materialises msg — ReadString/ReadBytes copy into fresh allocations
+			// Decode request from PackStream bytes through the connection's own
+			// reqDecoder (#1517, #3173). DecodeRequest fully materialises msg —
+			// ReadString/ReadBytes copy into fresh allocations
 			// (packstream/decoder.go), never aliasing the Decoder's bufio buffer —
-			// so the Decoder is safe to return to the pool the moment it returns,
+			// so the decoder is free for the next message the moment it returns,
 			// even on a decode error.
-			reqReader.Reset(res.raw)
-			msg, decErr := decodeRequestBudgeted(&reqReader, s.inbound)
+			msg, decErr := reqDec.decodeRequestBudgeted(res.raw, s.inbound)
 			if decErr != nil {
 				if errors.Is(decErr, packstream.ErrInboundBudgetExceeded) {
 					// The engine-wide inbound-decode memory ceiling was reached:
@@ -1853,28 +1850,57 @@ func (s *Server) writeResponse(cw *proto.ChunkedWriter, rb *respBuf, conn net.Co
 	return true
 }
 
-// reqDecPool pools request Decoders for the read path: each Get resets a pooled
-// Decoder (with its ~4 KiB bufio) to read from the caller's bytes.Reader
-// (#1517). The serve loop pairs it with a per-connection reqReader, so request
-// decoding reuses both the Decoder and the Reader instead of allocating a fresh
-// pair per message. sync.Pool keeps it safe across connections.
-var reqDecPool = packstream.NewDecodePool()
+// reqDecoder bundles a reusable bytes.Reader with the packstream Decoder
+// permanently bound to it, so the per-message request read path allocates
+// neither a Decoder (with its 4 KiB bufio.Reader) nor a bytes.Reader for every
+// inbound Bolt message (#1517).
+//
+// Ownership: each connection owns exactly one reqDecoder, created by handleConn
+// and dropped with the connection; there is no shared pool. A package-level
+// sync.Pool here allocated a fresh Decoder on every miss, and under the race
+// detector sync.Pool.Put drops one value in four by design, so a race-enabled
+// run built a new decoder for about one request in four (rmp #3173, the same
+// cause as the response encoder in #3171; see respBuf).
+//
+// Bound: one reqDecoder per live connection, so at most MaxConnections in
+// total; each retains a fixed ~4.2 KiB (the Decoder, its 4 KiB bufio.Reader and
+// the bytes.Reader header). It retains no message bytes: the reader is pointed
+// at each frame only for the duration of its decode.
+//
+// Concurrency: a reqDecoder is NOT safe for concurrent use. It is used only by
+// its connection's single message-handling goroutine, which decodes one request
+// at a time.
+type reqDecoder struct {
+	rd  bytes.Reader
+	dec *packstream.Decoder
+}
 
-// decodeRequestBudgeted decodes one Bolt request from src through a pooled
-// decoder, charging its decoded collections against the engine-wide inbound
-// budget so aggregate pre-auth decode memory is bounded across connections
-// (#1845). The reserved bytes are returned when decoding completes — on the
-// normal, error, and panic paths alike — via a deferred release, before the
-// decoder is returned to the pool. A nil/disabled budget makes this a plain
-// pooled decode with no extra accounting.
-func decodeRequestBudgeted(src *bytes.Reader, budget *packstream.InboundBudget) (any, error) {
-	dec := reqDecPool.Get(src)
-	dec.SetInboundBudget(budget)
+// newReqDecoder returns a reqDecoder whose Decoder reads from its own reader.
+func newReqDecoder() *reqDecoder {
+	rq := &reqDecoder{}
+	rq.dec = packstream.NewDecoder(&rq.rd)
+	return rq
+}
+
+// decodeRequestBudgeted decodes one Bolt request from raw, charging its decoded
+// collections against the engine-wide inbound budget so aggregate pre-auth
+// decode memory is bounded across connections (#1845). The reserved bytes are
+// returned when decoding completes — on the normal, error, and panic paths
+// alike — via a deferred release. A nil/disabled budget makes this a plain
+// decode with no extra accounting.
+func (rq *reqDecoder) decodeRequestBudgeted(raw []byte, budget *packstream.InboundBudget) (any, error) {
+	rq.rd.Reset(raw)
+	// Reset discards any bytes a prior decode left buffered, detaches a stale
+	// budget, and recomputes the message byte bound from the new frame.
+	rq.dec.Reset(&rq.rd)
+	rq.dec.SetInboundBudget(budget)
 	defer func() {
-		dec.ReleaseInboundBudget()
-		reqDecPool.Put(dec)
+		rq.dec.ReleaseInboundBudget()
+		// Drop the reference to the frame so an idle connection does not pin
+		// the last request's bytes.
+		rq.rd.Reset(nil)
 	}()
-	return proto.DecodeRequest(dec)
+	return proto.DecodeRequest(rq.dec)
 }
 
 // respBuf bundles a reusable encode buffer with the packstream Encoder
