@@ -91,7 +91,9 @@ import (
 // The capacity survives rmp #2292 unchanged: the defect there was the SCAN, not the
 // size, and once the scan is O(active readers) the capacity no longer prices it.
 //
-// The cost is 128 KiB per [Horizon], one heap allocation per Graph.
+// The cost is up to 128 KiB per [Horizon], allocated lazily in 8 KiB pages of 64
+// slots as concurrency demands them (rmp #3168; see horizon_pages.go): a graph
+// read by one goroutine at a time holds one page.
 // TestHorizon_ExhaustionCliffAtCapacity pins the capacity so it cannot regress
 // silently.
 const horizonSlots = 1024
@@ -152,7 +154,24 @@ type horizonOcc struct {
 //
 // The zero value is ready to use. Safe for concurrent use.
 type Horizon struct {
-	slots [horizonSlots]horizonSlot
+	// inline holds the slots of occupancy words 0 and 1, so a graph whose
+	// readers never contend — the claim keeps them in those two words
+	// ([Horizon.register]) — allocates no page. See horizon_pages.go for why
+	// two words and not one.
+	inline [inlinePages]horizonPage
+	// pages[w] is occupancy word w's page, published on the first claim in
+	// that word: &inline[w] for an inline word, a fresh allocation for any
+	// other. Every reader of a page goes through this array, inline words
+	// included, so no read path branches on whether a word is inline — that
+	// branch is unpredictable once the span is wide and measurably slowed
+	// concurrent registration (rmp #3168). A page is never freed, and a slot's
+	// occupancy bit is set only after its page is published, so every set bit
+	// names a slot whose page exists.
+	pages [horizonWords]atomic.Pointer[horizonPage]
+	// span is how many occupancy words [Horizon.claim] rotates over, a power of
+	// two widened on contention ([Horizon.widen]); zero reads as inlinePages.
+	span atomic.Uint32
+	_    [cacheLine - 4]byte
 	// occ marks which slots are occupied, so [Horizon.Oldest] visits only those.
 	//
 	// THE BIT IS THE OCCUPANCY, NOT THE TIMESTAMP. A slot's ts is meaningful only
@@ -182,6 +201,38 @@ type Horizon struct {
 	_          [cacheLine - 8]byte
 }
 
+// register claims a slot for [Horizon.Enter] and [Horizon.EnterHolding].
+//
+// Its body is the common case: while the span is still the two inline words —
+// zero reads as that — it alternates between them and claims with one load
+// and one CAS, so a graph whose readers do not contend never allocates a page
+// (rmp #3168). The bit-before-timestamp order of [Horizon.claim] holds
+// unchanged. A lost CAS widens the span, as it does in [Horizon.claim]. A
+// wider span, a full word or a lost CAS falls back to claim, passing the span
+// read here; claim widens the span on the fullness it observes itself.
+func (h *Horizon) register() (int, *horizonSlot) {
+	span := h.span.Load()
+	if span <= inlinePages {
+		w := int(h.next.Add(1) & (inlinePages - 1))
+		// The page BEFORE the bit, as in [Horizon.claim]: published once per
+		// inline word, then one load of a line nothing writes.
+		if h.pages[w].Load() == nil {
+			h.pages[w].CompareAndSwap(nil, &h.inline[w])
+		}
+		occ := &h.occ[w].bits
+		if cur := occ.Load(); cur != ^uint64(0) {
+			b := bits.TrailingZeros64(^cur)
+			if occ.CompareAndSwap(cur, cur|1<<uint(b)) {
+				return w<<6 + b, &h.inline[w][b]
+			}
+			// Contention, observed exactly as [Horizon.claim] observes it:
+			// widen, so concurrent readers spread as they did before.
+			h.widen(spanOf(span))
+		}
+	}
+	return h.claim(span)
+}
+
 // claim reserves a slot exclusively and returns it, or [unregistered] when every
 // slot is taken.
 //
@@ -192,27 +243,54 @@ type Horizon struct {
 // first can only make the scan see a slot whose timestamp is not yet stored, which
 // reads as zero — [Horizon.Leave] invalidated it — and [Horizon.Oldest] answers zero
 // by holding everything back.
-func (h *Horizon) claim() int {
-	// Rotate over WORDS rather than over slots: the word's cache line is the unit
-	// two registering readers can contend on, so spreading across words is what
-	// spreading is for. Within a word the lowest free bit is taken, which costs
-	// nothing extra because each slot has its own line regardless.
-	start := int(h.next.Add(1) & (horizonWords - 1))
-	for i := 0; i < horizonWords; i++ {
-		w := (start + i) & (horizonWords - 1)
-		for {
-			cur := h.occ[w].bits.Load()
+//
+// It is the general path, over a span of any width; the registration methods
+// go through [Horizon.register], which tries the inline words first and
+// passes the raw span it read as seen.
+func (h *Horizon) claim(seen uint32) (int, *horizonSlot) {
+	for {
+		span := spanOf(seen)
+		// Rotate over WORDS rather than over slots: the word's cache line is the
+		// unit two registering readers can contend on, so spreading across words
+		// is what spreading is for. Within a word the lowest free bit is taken,
+		// which costs nothing extra because each slot has its own line regardless.
+		start := int(h.next.Add(1) & uint64(span-1))
+		for i := 0; i < span; i++ {
+			w := (start + i) & (span - 1)
+			occ := &h.occ[w].bits
+			cur := occ.Load()
 			if cur == ^uint64(0) {
-				break // full; try the next word
+				continue // full; try the next word
 			}
-			b := bits.TrailingZeros64(^cur)
-			if h.occ[w].bits.CompareAndSwap(cur, cur|1<<uint(b)) {
-				return w<<6 + b
+			// The page BEFORE the bit: a set bit must always name a slot that
+			// exists, for [Horizon.Oldest] and the revocation scan.
+			p := h.pageIfPresent(w)
+			if p == nil {
+				p = h.allocPage(w)
+			}
+			for {
+				b := bits.TrailingZeros64(^cur)
+				if occ.CompareAndSwap(cur, cur|1<<uint(b)) {
+					return w<<6 + b, &p[b]
+				}
+				// Another reader changed this word between the load and the CAS:
+				// two registrations are contending on one line, which is what
+				// spreading exists to prevent.
+				h.widen(span)
+				if cur = occ.Load(); cur == ^uint64(0) {
+					break
+				}
 			}
 		}
+		if span == horizonWords {
+			break
+		}
+		// Every word in the span is full; the capacity beyond it is still there.
+		h.widen(span)
+		seen = h.span.Load()
 	}
 	h.unreg.Add(1)
-	return unregistered
+	return unregistered, nil
 }
 
 // unregistered is the slot value returned when no free slot was available. A
@@ -254,11 +332,11 @@ const unregistered = -1
 // cannot be told apart from one that has passed a live reader. See [Horizon.Leave] for
 // the measurement that decided it and for what the invariant buys.
 func (h *Horizon) Enter(startTS uint64) int {
-	slot := h.claim()
+	slot, sl := h.register()
 	if slot == unregistered {
 		return unregistered
 	}
-	h.slots[slot].ts.Store(startTS + 1)
+	sl.ts.Store(startTS + 1)
 	return slot
 }
 
@@ -287,11 +365,11 @@ const holdEverything = 1
 // excluded every writer, and only writers reclaimed. Once reads stop taking the
 // barrier, neither half of that is true.
 func (h *Horizon) EnterHolding() int {
-	slot := h.claim()
+	slot, sl := h.register()
 	if slot == unregistered {
 		return unregistered
 	}
-	h.slots[slot].ts.Store(holdEverything)
+	sl.ts.Store(holdEverything)
 	return slot
 }
 
@@ -302,7 +380,7 @@ func (h *Horizon) Publish(slot int, startTS uint64) {
 	if slot == unregistered {
 		return
 	}
-	h.slots[slot].ts.Store(startTS + 1)
+	h.slotAt(slot).ts.Store(startTS + 1)
 }
 
 // Leave releases the slot a reader took from [Horizon.Enter].
@@ -351,7 +429,11 @@ func (h *Horizon) Leave(slot int) {
 		h.unreg.Add(-1)
 		return
 	}
-	h.slots[slot].ts.Store(0)
+	// A slot nobody claimed may have no page; its release is stale, and the bit
+	// test below reports it.
+	if sl := h.slotIfPresent(slot); sl != nil {
+		sl.ts.Store(0)
+	}
 	mask := uint64(1) << uint(slot&63)
 	if old := h.occ[slot>>6].bits.And(^mask); old&mask == 0 {
 		h.staleLeave.Add(1)
@@ -395,7 +477,11 @@ func (h *Horizon) SlotState(slot int) (startTS uint64, occupied bool) {
 		return 0, false
 	}
 	occupied = h.occ[slot>>6].bits.Load()&(uint64(1)<<uint(slot&63)) != 0
-	v := h.slots[slot].ts.Load()
+	sl := h.slotIfPresent(slot)
+	if sl == nil {
+		return 0, occupied
+	}
+	v := sl.ts.Load()
 	if v == 0 {
 		return 0, occupied
 	}
@@ -473,10 +559,14 @@ func (h *Horizon) Oldest(fallback uint64) uint64 {
 	oldest := fallback
 	for w := 0; w < horizonWords; w++ {
 		m := h.occ[w].bits.Load()
+		if m == 0 {
+			continue
+		}
+		p := h.pageIfPresent(w) // non-nil: a bit is set in this word
 		for m != 0 {
 			b := bits.TrailingZeros64(m)
 			m &= m - 1
-			v := h.slots[w<<6+b].ts.Load()
+			v := p[b].ts.Load()
 			if v == 0 {
 				return 0
 			}

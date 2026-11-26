@@ -99,7 +99,7 @@ type edgeHandleLabelShard struct {
 
 // edgeHandleLabelShardFor selects the responsible label shard for k.
 func (g *Graph[N, W]) edgeHandleLabelShardFor(k edgeKey) *edgeHandleLabelShard {
-	return &g.edgeHandleLabelShards[uint64(k.src)&(propMapShards-1)]
+	return &g.edgeInstStores().handles[uint64(k.src)&(propMapShards-1)]
 }
 
 // AnyEdgeHandlePropertyEverWritten reports whether an edge property has EVER

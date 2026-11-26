@@ -248,6 +248,7 @@ func (g *Graph[N, W]) acquireImplicit() *writeCtx {
 	id := g.mvccClock.NextImplicitTxID()
 	w.tx.Arm(id)
 	w.startTS, w.txID = implicitStartTS, id
+	w.topoAtStart = g.topoGeneration.Load()
 	w.snap.startTS, w.snap.txID, w.snap.slot = implicitStartTS, id, 0
 	w.snap.memo = &w.snapMemo
 	if len(w.snapMemo.verdict) != 0 {
@@ -286,7 +287,7 @@ func (g *Graph[N, W]) finishImplicit(w *writeCtx, err error) error {
 		return err
 	}
 	if info != nil {
-		ts := g.mvccClock.AllocateFor(info, true)
+		ts := g.allocateReadyNoted(info, w)
 		info.Commit(ts)
 		g.mvccClock.PublishCommit(info, ts)
 	}

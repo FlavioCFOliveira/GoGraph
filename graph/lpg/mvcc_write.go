@@ -618,6 +618,10 @@ func (g *Graph[N, W]) RestoreMVCCClock(floor uint64) {
 		return
 	}
 	g.mvccClock.RatchetTo(floor)
+	// Recovery applied whatever it replayed without recording topology commits,
+	// so no structure derived from an instant before the floor may be reused
+	// across it (rmp #3167).
+	g.mvccClock.NoteTopologyCommit(g.mvccClock.ReadTS())
 }
 
 // AllocateCommitTS reserves this transaction's commit timestamp WITHOUT making it
@@ -1082,12 +1086,16 @@ func (g *Graph[N, W]) commitAndApply(info *mvcc.CommitInfo, w *writeCtx, applier
 		g.abortWake(created-adjFreed, &w.tx)
 	}()
 	mask := applier.CommitApplyShards(CommitNodes{life: &g.nodeLifeShards, info: info})
+	var shards *[commitApplyShards]commitApplyShard
+	if mask != 0 {
+		shards = g.commitApplyTable()
+	}
 	for m := mask; m != 0; m &= m - 1 {
-		g.commitApply[bits.TrailingZeros64(m)].mu.Lock()
+		shards[bits.TrailingZeros64(m)].mu.Lock()
 	}
 	defer func() {
 		for m := mask; m != 0; m &= m - 1 {
-			g.commitApply[bits.TrailingZeros64(m)].mu.Unlock()
+			shards[bits.TrailingZeros64(m)].mu.Unlock()
 		}
 	}()
 	// Every stamped commit is below TxIDBase and therefore at or below this
@@ -1100,7 +1108,7 @@ func (g *Graph[N, W]) commitAndApply(info *mvcc.CommitInfo, w *writeCtx, applier
 	// takes one from the graph's pool instead and returns it after the apply.
 	var snap *Snapshot
 	if mask != 0 {
-		sh := &g.commitApply[bits.TrailingZeros64(mask)]
+		sh := &shards[bits.TrailingZeros64(mask)]
 		snap = &sh.snap
 		snap.memo = &sh.memo
 	} else {
@@ -1160,8 +1168,11 @@ func (w *writeCtx) registeredRecord(info *mvcc.CommitInfo) *mvcc.CommitInfo {
 // stamps and publishes, and does not care whether a helper did so first.
 func (g *Graph[N, W]) allocateReady(info *mvcc.CommitInfo, w *writeCtx) uint64 {
 	if ts := w.commitTS; ts != 0 {
+		// Allocated before the fsync and not ready yet, so no helper can have
+		// published it: the topology note still precedes its visibility.
+		g.noteTopologyCommit(w, ts)
 		info.MarkReady()
 		return ts
 	}
-	return g.mvccClock.AllocateFor(info, true)
+	return g.allocateReadyNoted(info, w)
 }

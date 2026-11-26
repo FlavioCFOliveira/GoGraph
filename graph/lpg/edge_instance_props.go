@@ -163,5 +163,5 @@ func (g *Graph[N, W]) EdgePropertiesAtAsOf(src, dst N, idx int64, snap *Snapshot
 
 // edgeInstancePropShardFor selects the responsible shard.
 func (g *Graph[N, W]) edgeInstancePropShardFor(k edgeKey) *edgeInstancePropShard {
-	return &g.edgeInstancePropShards[uint64(k.src)&(propMapShards-1)]
+	return &g.edgeInstStores().props[uint64(k.src)&(propMapShards-1)]
 }

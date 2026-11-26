@@ -177,7 +177,7 @@ func (t *labelTx[N, W]) commit() (uint64, error) {
 		return 0, nil
 	}
 	// Allocate, store, publish — in that order; see [mvcc.Clock.ReadTS].
-	ts := t.g.mvccClock.AllocateFor(info, true)
+	ts := t.g.allocateReadyNoted(info, t.ctx)
 	info.Commit(ts)
 	t.g.mvccClock.PublishCommit(info, ts)
 	// Counted on the same rule [Graph.endWrite] uses: a published instant is a
@@ -233,6 +233,10 @@ func (g *Graph[N, W]) deltaStamp(info *commitInfo) (*commitInfo, uint64) {
 		// Unversioned: nothing reads this timestamp back, but publish it anyway
 		// so the two counters cannot drift if the substrate is armed later.
 		ts := g.nextCommitTS()
+		// Recorded as a topology commit before it is published, exactly as
+		// [mvcc.WriteStamp.UntransactedStamp] records every untransacted write:
+		// nothing here says whether the write changed topology (rmp #3167).
+		g.mvccClock.NoteTopologyCommit(ts)
 		g.mvccClock.PublishCommitTS(ts)
 		return nil, ts
 	}

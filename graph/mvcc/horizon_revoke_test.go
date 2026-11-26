@@ -118,7 +118,7 @@ func TestHorizonRevoke_MarkIsANoOpWithoutAPublishedSlot(t *testing.T) {
 	}
 	s := h.EnterHolding()
 	h.MarkRevocable(s) // not yet published: must not set the bit on holdEverything
-	if v := h.slots[s].ts.Load(); v != holdEverything {
+	if v := h.slotAt(s).ts.Load(); v != holdEverything {
 		t.Fatalf("MarkRevocable before Publish changed the slot to %#x", v)
 	}
 	h.Leave(s)

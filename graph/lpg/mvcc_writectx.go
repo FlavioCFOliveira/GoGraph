@@ -106,6 +106,10 @@ type writeCtx struct {
 	// it can tell a version it may overwrite from one it may not.
 	startTS uint64
 	txID    uint64
+	// topoAtStart is [Graph.TopoGeneration] sampled when the transaction began,
+	// before any of its writes. Its commit is recorded as a topology commit when
+	// the epoch has moved since (rmp #3167); see [Graph.noteTopologyCommit].
+	topoAtStart uint64
 	// conflict is the first serialization conflict this transaction hit, and
 	// the ONLY mutable field here. It is the flag Memgraph carries as
 	// `transaction->must_abort` (memgraph/memgraph, branch master, read
@@ -280,7 +284,7 @@ func (w *writeCtx) recyclable() bool {
 func (g *Graph[N, W]) beginWriteCtx() *writeCtx {
 	startTS := g.readTS()
 	id := g.nextTxID()
-	w := &writeCtx{startTS: startTS, txID: id, counts: &g.writeCounts}
+	w := &writeCtx{startTS: startTS, txID: id, counts: &g.writeCounts, topoAtStart: g.topoGeneration.Load()}
 	w.snap = Snapshot{startTS: startTS, txID: id, memo: &w.snapMemo}
 	w.tx.Arm(id)
 	return w
@@ -336,6 +340,7 @@ func (g *Graph[N, W]) acquireWriteCtx(startTS, txID uint64) *writeCtx {
 		w.tx.Arm(txID)
 	}
 	w.startTS, w.txID = startTS, txID
+	w.topoAtStart = g.topoGeneration.Load()
 	clear(w.snapMemo.verdict)
 	w.snap = Snapshot{startTS: startTS, txID: txID, memo: &w.snapMemo}
 	w.revoker = nil

@@ -669,8 +669,12 @@ type Graph[N comparable, W any] struct {
 	// untouched while the per-instance surfaces unlock Match2 [6] /
 	// Match7 [29] / Merge5 [21] / Match6 [14]. See
 	// edge_instance_labels.go and edge_instance_props.go.
-	edgeInstanceLabelShards [propMapShards]edgeInstanceLabelShard
-	edgeInstancePropShards  [propMapShards]edgeInstancePropShard
+	//
+	// They live, with edgeHandleLabelShards below, in the lazily allocated
+	// [edgeInstanceStores] behind edgeInst ([Graph.edgeInstStores]): a graph
+	// that never writes a relationship through those surfaces never pays their
+	// 26 KB (rmp #3168).
+	edgeInst atomic.Pointer[edgeInstanceStores]
 
 	// edgeHandleLabelShards is the stable-handle keyed analogue of the
 	// *InstanceLabel store above. Where the instance stores key per-CREATE
@@ -681,8 +685,8 @@ type Graph[N comparable, W any] struct {
 	// that survives sibling-edge deletion. An edge's PROPERTIES are the cells of
 	// its adjacency slot and have no per-handle store (rmp #3137).
 	//
-	// See edge_handle.go and edge_handle_slot.go.
-	edgeHandleLabelShards [propMapShards]edgeHandleLabelShard
+	// See edge_handle.go and edge_handle_slot.go. It is a field of
+	// [edgeInstanceStores], reached through edgeInst above.
 
 	// anyHandleProp latches true the first time an edge PROPERTY is written,
 	// through any surface, and is NEVER cleared. It exists so a reader that
@@ -952,8 +956,10 @@ type Graph[N comparable, W any] struct {
 	writeTx atomic.Pointer[writeCtx]
 	// commitApply serialises the stamp-and-apply step of transactions that
 	// registered a [CommitApplier] and touch a common node shard. See
-	// [CommitApplier] and [Graph.commitAndApply].
-	commitApply [commitApplyShards]commitApplyShard
+	// [CommitApplier] and [Graph.commitAndApply]. Allocated on the first such
+	// commit ([Graph.commitApplyTable]): a graph with no index never registers
+	// an applier, and the table is 13 KB of its fixed cost otherwise (rmp #3168).
+	commitApply atomic.Pointer[[commitApplyShards]commitApplyShard]
 	// commitApplySnaps recycles the snapshot of a [CommitApplier] that holds no
 	// shard lock, and so owns no shard's snapshot. See [Graph.commitAndApply].
 	commitApplySnaps sync.Pool
@@ -2261,21 +2267,15 @@ func New[N comparable, W any](cfg adjlist.Config) *Graph[N, W] {
 		edgeIdx: label.NewIndex(),
 		horizon: &mvcc.Horizon{},
 	}
-	for i := range g.nodeLabelShards {
-		g.nodeLabelShards[i].m = make(map[graph.NodeID]labelBag)
-	}
-	// The edge-label overflow maps stay nil until the first label spills there
-	// (a multi-label or orphaned-label pair); a single-label graph keeps every
-	// relationship type inline in the adjacency slot column and never allocates
-	// these sixteen maps.
-	for i := range g.nodePropShards {
-		g.nodePropShards[i].m = make(map[graph.NodeID]propBag)
-	}
+	// Every per-shard map — node labels, node properties, the edge-label
+	// overflow, the CREATE-call counters — stays nil until its shard takes its
+	// first write, under the shard's write lock ([nodeLabelShard.setBag],
+	// [nodePropShard.setBag], [Graph.IncEdgeCreateCount]). A nil map reads as
+	// empty, so readers need no change. Eager, the three maps cost 256 headers
+	// each, about 36 KB of an empty graph's fixed cost (rmp #3168).
+	//
 	// Edge properties need no per-shard map: they are carried in the adjacency
 	// entries' columnar aux blocks, allocated lazily on the first SetEdgeProperty.
-	for i := range g.edgeCreateCountShards {
-		g.edgeCreateCountShards[i].m = make(map[edgeKey]int64)
-	}
 	// Register the aux-column factory the fused property-carrying append path
 	// (AddEdgeLabeledWithProperty) uses to build a node's FIRST edge-property
 	// block: adjlist cannot construct the opaque columnar block itself, so it
@@ -3924,7 +3924,7 @@ func (g *Graph[N, W]) setNodeLabelInfo(n N, name string, tx *writeCtx) error {
 		versioned = true
 	}
 	bag.add(lid)
-	sh.m[id] = bag
+	sh.setBag(id, bag)
 	// Withdraw any pending removal for this entry BEFORE adding it, not after.
 	// Re-attaching a label the same statement stripped is what a ROLLBACK does, and a
 	// surviving deferred removal would delete the restored entry at the next sweep.
@@ -5627,7 +5627,7 @@ func (g *Graph[N, W]) removeNodeLabelInfo(n N, name string, tx *writeCtx) {
 			// no map slot (matches the prior map behaviour).
 			delete(sh.m, id)
 		} else {
-			sh.m[id] = bag
+			sh.setBag(id, bag)
 		}
 		// INDEX MAINTENANCE UNDER THE SAME LOCK AS THE BAG WRITE (rmp #2326).
 		//

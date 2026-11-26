@@ -276,7 +276,7 @@ func (m *Mapper[N]) PlaceUnborn(k N, id NodeID) (placed bool, err error) {
 	} else {
 		s.bindAtLocked(idx, k)
 	}
-	s.forward[k] = id
+	s.bindForwardLocked(k, id)
 	s.next = max(s.next, idx+1)
 	return true, nil
 }
