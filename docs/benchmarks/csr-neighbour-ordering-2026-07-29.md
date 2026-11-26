@@ -267,14 +267,28 @@ reports a wrong number with full confidence:
   slot as the scan it replaces, over a run dense in parallel edges, across every
   sub-range.
 - `TestBuildHubGraph_DegreeIsExact` — the swept degree is the degree the fixture
-  actually has, and the arc count is constant across the sweep.
+  actually has, and the arc count is the one the builder was asked for.
 - `TestProbeArena_MissKeysAreInRange` — an out-of-range miss key would let both
   algorithms bail early and measure nothing.
-- `TestPowerLawFixtureIsSkewed` / `TestRMATOverstatesTheWin` — the primary
-  fixture must stay a power law, and RMAT must keep overstating, or the contrast
-  it exists to provide is gone.
+- `TestPowerLawGeneratorIsSkewed` / `TestRMATOverstatesTheWinSmall` — the primary
+  fixture's generator must stay a power law, and RMAT must keep overstating, or the
+  contrast it exists to provide is gone. `TestProfileFractionsAreOrdered` holds
+  every fixture kind to costFrac >= edgeFrac >= vertexFrac.
 - The benchmarks themselves assert their work: the hit arm fails unless every
   probe hit, the miss arm unless every probe missed.
 
-The short layer runs in ~4 s. The §2.4 reproduction is soak-gated because the
-Barabási–Albert generator is O(n²) by construction.
+Since rmp #2992 the short layer runs these guards on small fixtures built by the
+same code — hub graphs of 8 192 arcs over 4 096 targets through the unexported
+`buildHubGraph` that `BuildHubGraph` calls, Barabási–Albert n = 2 000 and RMAT
+scale 11 with the benchmark fixtures' seeds — and runs in ~4 s under `-race`
+(it was 88 s: nine benchmark-sized hub builds, the RMAT projection and the power
+law). The same guards on the benchmark-sized fixtures, and the fixture report
+`TestFixtureDegreeDistribution`, are soak-layer (`csrorder_soak_test.go`); run them
+before quoting a result from this package:
+
+```
+go test -tags=soak -run 'TestBuildHubGraph_DegreeIsExactAtBenchmarkSize|TestFixtureDegreeDistribution|TestPowerLawFixtureIsSkewed|TestRMATOverstatesTheWin$' -v ./bench/csrorder/...
+```
+
+The §2.4 reproduction is soak-gated because the Barabási–Albert generator is
+O(n²) by construction.

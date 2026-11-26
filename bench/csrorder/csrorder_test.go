@@ -5,6 +5,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
 // csrorder_test.go — the guards that keep this benchmark package honest.
@@ -17,9 +18,32 @@ import (
 // harness against something independent, so every load-bearing assumption this
 // package makes is asserted here rather than trusted.
 //
-// These tests are short-layer: the fixtures they touch are the small ones, and
-// the expensive §2.4 reproduction is gated to the soak layer in
+// These tests are short-layer. The hub-fixture guards build their graph through
+// buildHubGraph, the construction code BuildHubGraph runs, at smallHubArcs arcs
+// over smallHubSpace targets: the properties they assert (exact degree, scattered
+// runs, ordering, the profile arithmetic) are properties of that code, not of the
+// fixture's size, and a benchmark-sized hub graph costs about 11 s to build under
+// -race. The same guards at the benchmark size, and the expensive §2.4
+// reproduction, are gated to the soak layer in csrorder_soak_test.go and
 // distribution_soak_test.go.
+
+// smallHubArcs and smallHubSpace size the short-layer hub fixture: 1/64 of
+// HubFixtureArcs over 1/16 of TargetSpace. smallHubSpace is a power of two, as
+// buildHubGraph requires, and holds the largest degree the guards sweep (512).
+const (
+	smallHubArcs  = 8 << 10
+	smallHubSpace = 1 << 12
+)
+
+// smallHubGraph builds the short-layer hub fixture for degree.
+func smallHubGraph(t *testing.T, degree int) *lpg.Graph[string, float64] {
+	t.Helper()
+	g, err := buildHubGraph(degree, smallHubArcs, smallHubSpace)
+	if err != nil {
+		t.Fatalf("buildHubGraph(%d): %v", degree, err)
+	}
+	return g
+}
 
 // TestUnorderedArrays_MatchesOrderedAfterOrdering pins [UnorderedArrays] to
 // csr.BuildFromAdjList.
@@ -34,10 +58,7 @@ func TestUnorderedArrays_MatchesOrderedAfterOrdering(t *testing.T) {
 
 	// Degree 64 is above order.go's insertion-sort cutoff of 32, so this exercises
 	// the merge path and its scratch buffers rather than only the insertion sort.
-	g, err := BuildHubGraph(64)
-	if err != nil {
-		t.Fatalf("BuildHubGraph: %v", err)
-	}
+	g := smallHubGraph(t, 64)
 	adj := g.AdjList()
 
 	want := csr.BuildFromAdjList(adj)
@@ -84,10 +105,7 @@ func TestUnorderedArrays_MatchesOrderedAfterOrdering(t *testing.T) {
 func TestUnorderedArrays_AreActuallyUnordered(t *testing.T) {
 	t.Parallel()
 
-	g, err := BuildHubGraph(64)
-	if err != nil {
-		t.Fatalf("BuildHubGraph: %v", err)
-	}
+	g := smallHubGraph(t, 64)
 	vertices, edges, _, _ := UnorderedArrays(g.AdjList())
 
 	var disordered int
@@ -113,10 +131,7 @@ func TestUnorderedArrays_AreActuallyUnordered(t *testing.T) {
 func TestOrderedCSR_RunsOrdered(t *testing.T) {
 	t.Parallel()
 
-	g, err := BuildHubGraph(32)
-	if err != nil {
-		t.Fatalf("BuildHubGraph: %v", err)
-	}
+	g := smallHubGraph(t, 32)
 	if c := OrderedCSR(g); !c.RunsOrdered() {
 		t.Fatal("OrderedCSR produced unordered runs")
 	}
@@ -170,10 +185,20 @@ func TestSearchFirstDst_MatchesScan(t *testing.T) {
 func TestBuildHubGraph_DegreeIsExact(t *testing.T) {
 	t.Parallel()
 
+	checkHubDegreeIsExact(t, smallHubArcs, func(d int) (*lpg.Graph[string, float64], error) {
+		return buildHubGraph(d, smallHubArcs, smallHubSpace)
+	})
+}
+
+// checkHubDegreeIsExact is the body of the degree guard, shared by the
+// short-layer test (small fixture) and the soak-layer test (BuildHubGraph at the
+// benchmark size). wantArcs is the arc total build was asked for.
+func checkHubDegreeIsExact(t *testing.T, wantArcs int, build func(degree int) (*lpg.Graph[string, float64], error)) {
+	t.Helper()
 	for _, d := range []int{8, 16, 64, 512} {
-		g, err := BuildHubGraph(d)
+		g, err := build(d)
 		if err != nil {
-			t.Fatalf("BuildHubGraph(%d): %v", d, err)
+			t.Fatalf("build hub graph degree %d: %v", d, err)
 		}
 		p := ProfileDegrees(g.AdjList(), probeThreshold)
 		if p.MaxDegree != d {
@@ -183,7 +208,7 @@ func TestBuildHubGraph_DegreeIsExact(t *testing.T) {
 			t.Errorf("degree %d: median out-degree is %d, want exactly %d (every hub "+
 				"must carry the full degree, or the sweep's x-axis is wrong)", d, p.P50, d)
 		}
-		if want := uint64(HubFixtureArcs); p.Arcs != want {
+		if want := uint64(wantArcs); p.Arcs != want {
 			t.Errorf("degree %d: arc count is %d, want %d — the sweep holds arcs "+
 				"constant so probe COUNT is fixed and only per-probe cost varies",
 				d, p.Arcs, want)
@@ -202,10 +227,7 @@ func TestBuildHubGraph_DegreeIsExact(t *testing.T) {
 func TestProfileDegrees_FractionsAreConsistent(t *testing.T) {
 	t.Parallel()
 
-	g, err := BuildHubGraph(32)
-	if err != nil {
-		t.Fatalf("BuildHubGraph: %v", err)
-	}
+	g := smallHubGraph(t, 32)
 	adj := g.AdjList()
 
 	above := ProfileDegrees(adj, 16)
