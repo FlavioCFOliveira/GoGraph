@@ -126,3 +126,59 @@ func TestConflict_AbortedStampKeepsDisplacedCommit(t *testing.T) {
 		})
 	}
 }
+
+// TestConflict_ReclaimCannotDropAStampAnOpenTxMustTest pins rmp #3176: an open
+// transaction holds the reclamation watermark at its start, so a vacuum pass
+// between the displacer's abort and the deleter's claim cannot truncate the
+// stamp entry — the peer's commit, kept as the floor — that refuses the claim.
+//
+// The background sweeper the abort wakes can make that pass at any instant;
+// [Graph.ReclaimNow] makes it at the one instant that matters. On the build where
+// [Graph.beginWriteCtx] took no horizon slot the watermark was the clock, the pass
+// dropped the entry, and the removal of hub was admitted with a nil commit error.
+func TestConflict_ReclaimCannotDropAStampAnOpenTxMustTest(t *testing.T) {
+	g := New[string, int64](adjlist.Config{})
+	for _, n := range []string{"hub", "x", "y"} {
+		if err := g.AddNode(n); err != nil {
+			t.Fatalf("AddNode(%s): %v", n, err)
+		}
+	}
+
+	deleter := g.beginLabelTx()
+	peer := g.beginLabelTx()
+	if err := peer.addEdge("x", "hub", 1); err != nil {
+		t.Fatalf("peer write: %v", err)
+	}
+	if _, err := peer.commit(); err != nil {
+		t.Fatalf("peer commit: %v", err)
+	}
+	d := g.beginLabelTx()
+	if err := d.addEdge("y", "hub", 1); err != nil {
+		t.Fatalf("displacer write was refused, so it displaced nothing: %v", err)
+	}
+	d.abort()
+	held := g.horizon.Active() // the deleter's slot alone; checked after the claim
+
+	g.ReclaimNow() // the pass the abort's vacuum wake may run before the claim
+
+	if deleter.removeNode("hub") {
+		_, err := deleter.commit()
+		t.Fatalf("a reclaim while the deleter was open dropped the stamp that refuses it: "+
+			"the removal of hub was admitted (commit err=%v) (rmp #3176)", err)
+	}
+	_, err := deleter.commit()
+	var cf *mvcc.Conflict
+	if !errors.As(err, &cf) || cf.Store != mvcc.StoreAdjacency {
+		t.Fatalf("deleter commit: err=%v, want a serialization conflict in %q", err, mvcc.StoreAdjacency)
+	}
+	if held != 1 {
+		t.Fatalf("%d horizon slots held with only the deleter open, want 1", held)
+	}
+	if n := g.horizon.Active(); n != 0 {
+		t.Fatalf("%d horizon slots held after every transaction ended, want 0", n)
+	}
+	g.ReclaimNow()
+	if n := g.adjVer.len(); n != 0 {
+		t.Fatalf("%d adjacency stamp entries survive a reclaim with no open transaction", n)
+	}
+}

@@ -149,6 +149,9 @@ func (t *labelTx[N, W]) commit() (uint64, error) {
 		panic("lpg: labelTx committed or aborted twice")
 	}
 	t.done = true
+	// The slot is returned after the record is published or aborted, as
+	// [Graph.releaseWriterSnapshot] returns a bracket's (rmp #3176).
+	defer t.g.leaveWriteCtx(t.ctx)
 	// Retract closes the window and hands back the record together with the
 	// number of versions stamped on it. A nil record means the transaction
 	// versioned nothing, which is the lazy-allocation case: there is nothing to
@@ -202,6 +205,7 @@ func (t *labelTx[N, W]) abort() {
 		panic("lpg: labelTx committed or aborted twice")
 	}
 	t.done = true
+	defer t.g.leaveWriteCtx(t.ctx)
 	info, versions := t.ctx.tx.Retract()
 	// An explicit abort is a refusal whether or not the transaction versioned
 	// anything; see [labelTx.commit] for why the count is outside the guard.
