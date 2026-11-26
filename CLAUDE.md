@@ -329,6 +329,14 @@ favour of efficiency, is forbidden. Efficient work may be delivered only when it
 also effective; a first version may be effective only, and be made efficient
 afterwards.
 
+**Effectiveness and efficiency are observed empirically.** Apply all the profiling
+knowledge available about the project to two questions: which executed operations
+do not contribute to the objective of the code, the feature, or the tests, and
+whether a more efficient way exists to produce the same result. The evidence rules
+are in [Measure to decide](#measure-to-decide),
+[Investigation and optimisation](#investigation-and-optimisation), and
+[ULTRA EFFICIENT by Design](#4-ultra-efficient-by-design).
+
 ---
 
 ## Work synergy policy
