@@ -426,6 +426,25 @@ for it. `internal/scriptgate` asserts every key still names an existing package
 directory, because a stale suffix left behind after a rename is not inert — it
 starts covering whatever package later ends with it.
 
+#### `cypher` short-layer cuts (rmp #3152, #2992)
+
+Measured standalone under `-race` on 2026-11-26 (M4, 10 cores, RAM drive, load
+average 5-8 from a concurrent run), with `go test -c -race` and
+`-test.v=test2json`: the package took **317.0 s** wall and 713 s user CPU before
+these cuts. The four largest short-layer costs were cut. Each of the three whose
+assertions guard behaviour was checked with a production mutation applied through
+`-overlay`: the short layer still fails 3/3 after the cut, as it did before.
+
+| Test | Before | Change |
+|---|---|---|
+| `TestJoinReorderStats_AcceptanceScale` | 44.9 s | **soak layer** (`testlayers.RequireSoak`). Every assertion is also made at 20 000 :A by `TestJoinReorderStats_FilteredComponentDrives`, and the statistics are exact, so no code path depends on the 1 000 000 scale; only the literal #2766 scale is deferred. |
+| `TestRelTypeResidentMemory` | 22.0 s | **soak layer**: a measurement whose output is a logged heap delta; it asserts only that the workload ran. |
+| `TestUnwindBoundKey_StageWalkAgreesWithTheCounter` | 16.9 s | the `{N=2000, B=200000}` cell runs in the **soak layer** only (`testlayers.RequireSoak` per cell). The short layer covers B up to 10N with `{400, 4000}`; the B = 100N cell guards only a cost-gate change above B = 10N, so the layers together still cover it. |
+| `TestRelTypeColumnSize` | 9.3 s | one size (25 000) instead of two: the assertion is an exact byte equality independent of n. |
+
+The four together measured **92.8 s → 3.8 s** wall and **105 s → 3 s** CPU
+(medians of 3 alternating runs).
+
 #### Where `internal/sim` spends its time
 
 Recorded so the next person does not re-derive it. Whole package,

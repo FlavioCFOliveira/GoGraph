@@ -808,12 +808,21 @@ const (
 // straddleAll keeps every case.
 func straddleAll(int) bool { return true }
 
+// straddleShortWorkers is the short layer's worker count. Every case runs on its
+// own engine and the shared oracle cache and report are safe for concurrent use,
+// so the workers only overlap the cases' work and their injected WAL fsync
+// latency: with one worker the test waited on that latency for most of its wall
+// time (rmp #3166). Two, not more: measured under -race, 2 workers cut the wall
+// from 17.5 s to 10.1 s for +7% CPU, while 4 cut it to 6.2 s for +42% CPU, which
+// the race detector spends on contention and a loaded make ci host pays in full.
+const straddleShortWorkers = 2
+
 func TestConstraintStraddle_Enumeration(t *testing.T) {
 	mem := straddleCases(false, func(i int) bool { return i%straddleShortStride == 0 })
 	mem = append(mem, straddleSeqCases(false, func(i int) bool { return i%straddleSeqShortStride == 0 })...)
 	walCases := straddleCases(true, func(i int) bool { return i%(straddleShortStride*16) == 0 })
 	walCases = append(walCases, straddleSeqCases(true, func(i int) bool { return i%(straddleSeqShortStride*16) == 0 })...)
-	rep := runStraddleCases(t, append(mem, walCases...), 1, false)
+	rep := runStraddleCases(t, append(mem, walCases...), straddleShortWorkers, false)
 	t.Logf("enumerated %d in-memory and %d WAL-backed of %d cases per wiring: %s; first reproduced-alone refusals: %q",
 		len(mem), len(walCases), len(straddleCases(false, straddleAll))+len(straddleSeqCases(false, straddleAll)), rep.summary(), rep.isoFirst)
 }

@@ -36,6 +36,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/testlayers"
 )
 
 // heapAfterGC returns HeapAlloc after two collections, so finalised-but-unswept
@@ -80,7 +81,13 @@ func buildTypedFixture(tb testing.TB, n int) *lpg.Graph[string, float64] {
 
 // TestRelTypeResidentMemory reports the retained-heap delta an Engine adds over a
 // typed workload, for one and for three distinct relationship-type sets.
+//
+// Layer: soak (rmp #3152). It is a measurement: its output is the logged
+// retained-heap delta, and its assertions only check that the workload ran and
+// the heap grew. The structural size check it is read against,
+// TestRelTypeColumnSize, stays in the short layer.
 func TestRelTypeResidentMemory(t *testing.T) {
+	testlayers.RequireSoak(t)
 	ctx := context.Background()
 	for _, n := range []int{25_000, 100_000} {
 		for _, tc := range []struct {

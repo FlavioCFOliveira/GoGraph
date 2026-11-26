@@ -21,6 +21,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/testlayers"
 )
 
 // buildSkewGraph creates nA nodes labelled :A carrying an integer "x" — the first
@@ -226,7 +227,15 @@ func containsSubstr(hay, needle string) bool {
 // plan re-scans a million rows a thousand times, so it is NOT run here — the
 // reference is the analytically known result (3 * 1000 rows, every one carrying
 // ax = 1) plus the plan the reorder-disabled engine RENDERS, which is cheap.
+//
+// Layer: soak (rmp #3152). Every assertion here — the reorder fires, the
+// filtered component drives the rendered plan, the default plan drives with :B,
+// the exact row bag — is also made by TestJoinReorderStats_FilteredComponentDrives
+// on the same shape at 20 000 :A, and the statistics it reads are exact (no
+// sampling path depends on the label's size). What only this test adds is the
+// literal #2766 scale, which cost 45 s under -race in the short layer.
 func TestJoinReorderStats_AcceptanceScale(t *testing.T) {
+	testlayers.RequireSoak(t)
 	g := buildSkewGraph(t, 1000000, 1000, 3)
 	on, off := statsReorderPair(t, g)
 	const q = "MATCH (b:B), (a:A {x: 1}) RETURN a.x AS ax, b.y AS bv"
