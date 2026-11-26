@@ -69,20 +69,39 @@ type world struct {
 	nodesRemovedBefore uint64
 	edgesAddedBefore   uint64
 	edgesRemovedBefore uint64
+
+	// pristine is true from [newWorld] until the scenario's first step ends:
+	// the graph and engine are then exactly what "an empty graph" would build,
+	// so that step keeps them instead of allocating a second pair.
+	pristine bool
 }
 
 // newWorld allocates a fresh world backed by an empty directed graph.
 func newWorld() *world {
 	g := lpg.New[string, float64](adjlist.Config{})
-	return &world{g: g, eng: cypher.NewEngineWithOptions(g, tckEngineOptions())}
+	return &world{g: g, eng: cypher.NewEngineWithOptions(g, tckEngineOptions()), pristine: true}
+}
+
+// release cancels the last query and drops every reference the world holds, so
+// the scenario's graph and engine can be collected once it ends; godog keeps
+// the step closures, and therefore w itself, until the suite ends.
+func (w *world) release() {
+	if w.queryCancel != nil {
+		w.queryCancel()
+	}
+	*w = world{}
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Given steps
 // ─────────────────────────────────────────────────────────────────────────────
 
-// givenAnEmptyGraph resets the world to a fresh empty graph.
+// givenAnEmptyGraph resets the world to a fresh empty graph. A pristine world
+// already holds one, built by [newWorld], and is kept.
 func (w *world) givenAnEmptyGraph(_ context.Context) error {
+	if w.pristine {
+		return nil
+	}
 	if w.queryCancel != nil {
 		w.queryCancel()
 		w.queryCancel = nil
