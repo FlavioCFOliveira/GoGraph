@@ -100,8 +100,12 @@ func getEdgeHandlesDecoder(src io.Reader, payloadLen uint64) (*edgeHandlesDecode
 	}
 	//nolint:gosec // G115: payloadLen <= edgeHandlesMaxPayload (1 TiB), checked by the caller
 	d.lim = io.LimitedReader{R: d.dec, N: int64(payloadLen)}
-	if d.br == nil {
-		d.br = bufio.NewReaderSize(&d.lim, restoreReadBuffer)
+	// A pooled reader is reused when its buffer is at least what this payload
+	// can use; a smaller one is replaced, so a decoder first pooled by a small
+	// file never throttles a large one.
+	//nolint:gosec // G115: payloadLen <= edgeHandlesMaxPayload (1 TiB), checked by the caller
+	if size := restoreBufferSize(int64(payloadLen)); d.br == nil || d.br.Size() < size {
+		d.br = bufio.NewReaderSize(&d.lim, size)
 	} else {
 		d.br.Reset(&d.lim)
 	}
