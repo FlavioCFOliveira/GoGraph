@@ -754,6 +754,13 @@ func (tx *ExplicitTx) Exec(query string, params map[string]expr.Value) (res *Res
 		return nil, fmt.Errorf("cypher: build plan: %w", buildErr)
 	}
 	if stmtErr := r.Err(); stmtErr != nil {
+		// Close the Result the caller will never receive (rmp #3069): dropping it
+		// left its engine-wide memory charge held and counted it as leaked when a
+		// GC later ran its finalizer. An explicit-tx statement's Result carries no
+		// index buffer and no WAL transaction, so closing it neither commits nor
+		// rolls back anything; its Close error is the statement error already
+		// being returned.
+		_ = r.Close()
 		tx.failed = true
 		return nil, &ErrStatementPipeline{Err: stmtErr}
 	}
