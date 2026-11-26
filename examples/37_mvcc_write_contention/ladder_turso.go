@@ -417,10 +417,23 @@ func rowBankCheckpoint(ctx context.Context, lc *ladderConfig, out *ladderOut, le
 	var cpOK, cpErrs atomic.Int64
 	var cpFirstErr atomic.Pointer[error]
 	writersDone := make(chan struct{})
+	// cpFirst closes once the first checkpoint attempt has returned, success or
+	// error, so the writer that claims the image can wait for it without ever
+	// waiting on a checkpointer that has failed. imgClaimed closes when that
+	// writer claims the image; only the holdFirstCheckpoint hook waits on it.
+	cpFirst := make(chan struct{})
+	imgClaimed := make(chan struct{})
 	var bg sync.WaitGroup
 	bg.Add(1)
 	go func() {
 		defer bg.Done()
+		if lc.holdFirstCheckpoint {
+			select {
+			case <-imgClaimed:
+			case <-writersDone:
+			}
+		}
+		first := true
 		for {
 			select {
 			case <-writersDone:
@@ -435,6 +448,10 @@ func rowBankCheckpoint(ctx context.Context, lc *ladderConfig, out *ladderOut, le
 				cpFirstErr.CompareAndSwap(nil, &err)
 			} else {
 				cpOK.Add(1)
+			}
+			if first {
+				first = false
+				close(cpFirst)
 			}
 			time.Sleep(time.Millisecond)
 		}
@@ -516,8 +533,20 @@ func rowBankCheckpoint(ctx context.Context, lc *ladderConfig, out *ladderOut, le
 			ackMu.Unlock()
 			// The crash image: once, half-way, after a checkpoint has completed,
 			// between checkpoints, and under the commit lock so the acknowledged
-			// count and the durable offset describe one instant.
-			if n >= half && cpOK.Load() > 0 && imgTaken.CompareAndSwap(false, true) {
+			// count and the durable offset describe one instant. The writer that
+			// crosses half-way claims it and waits for the first checkpoint to
+			// return: requiring a completed checkpoint at some later
+			// acknowledgement instead lost the race whenever the checkpoint
+			// outlasted the remaining writes, which a loaded host makes routine
+			// (rmp #3162). The other writers keep committing meanwhile, so the
+			// image still lands mid-run.
+			if n >= half && imgTaken.CompareAndSwap(false, true) {
+				close(imgClaimed)
+				select {
+				case <-cpFirst:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
 				cpMu.Lock()
 				imgAfterCheckpoint.Store(cpOK.Load() > 0)
 				imgErr = m.o.Store().RunUnderCommitLock(func() error {

@@ -123,3 +123,19 @@ func TestLadder(t *testing.T) {
 	lc.syncLatency = lat
 	runLadder(t, &lc)
 }
+
+// TestLadderL22ImageFollowsCheckpoint guards L22's crash-image trigger (rmp
+// #3162). The hook starts the checkpointer only once the image is claimed, the
+// worst case of the race a loaded host produces: the first checkpoint has not
+// finished at the half-way acknowledgement. The old trigger required a
+// completed checkpoint before claiming, so under the hook it never claimed and
+// crash_image_after_checkpoint failed on every run; the image must now be
+// taken, after a checkpoint, and recover every acknowledged transfer.
+func TestLadderL22ImageFollowsCheckpoint(t *testing.T) {
+	lc := defaultLadderConfig()
+	lc.levels = []int{8}
+	lc.rows = []string{"L22"}
+	lc.syncLatency = synclatency.ForTest(t)
+	lc.holdFirstCheckpoint = true
+	runLadder(t, &lc)
+}

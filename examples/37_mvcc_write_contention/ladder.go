@@ -77,6 +77,11 @@ type ladderConfig struct {
 	// device's commit window (rmp #3022). The tests set it through
 	// internal/synclatency; the binary leaves it nil.
 	syncLatency *wal.SyncLatency
+	// holdFirstCheckpoint, a test hook, makes L22's checkpointer start only once
+	// the crash image has been claimed: the worst case of the race between the
+	// first checkpoint and the half-way acknowledgement (rmp #3162). The binary
+	// leaves it false.
+	holdFirstCheckpoint bool
 }
 
 // minOpsPerWorker is the floor of operations each goroutine performs, so the top
