@@ -17,6 +17,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/gcgate"
 	"github.com/FlavioCFOliveira/GoGraph/store/snapshot"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
@@ -68,7 +69,10 @@ func (b *releaseProbeBackend) VerifySnapshotReadable(snapDir string, codec txn.C
 // read back, so the verification does not run on top of it. It fails if
 // anything still references the capture during the verification, and if the
 // checkpointer stops forcing the collection that frees it before verifying.
+// The collection is forced only on a live heap of at least
+// gcgate.CheckpointThreshold (rmp #3175), so the test holds one.
 func TestCheckpoint_CaptureImageReleasedBeforeVerify(t *testing.T) {
+	holdLiveHeapAtLeast(t, gcgate.CheckpointThreshold)
 	dir := t.TempDir()
 	w, err := wal.Open(filepath.Join(dir, "wal"))
 	if err != nil {
