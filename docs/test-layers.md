@@ -460,6 +460,27 @@ skipped), **570.1 s** summed against a ~530 s wall.
 | `TestMergeRel_MultiSeed` | 19.82 s | 3.5 % |
 | *top 20 combined* | *331.4 s* | *58.1 %* |
 
+**Re-measured 2026-11-26 (rmp #2559, #3152).** Standalone, `-race`, the package
+split into two `test2json` shards on a RAM drive (load 4–7), HEAD `8cfc7db1`:
+**1036 top-level tests, 774.8 s wall, 1241 s user** — 37 % above the August
+figure. The NonVacuity sweep alone grew to **167.9 s**. Most of the package's
+cost is one engine cost: every `InvariantChecker.Check` after a commit rebuilds
+the `cypher` CSR pair and its relationship-type column, because the pair cache is
+keyed on the reader's `startTS` and 79 % of those commits do not change topology
+(rmp #3167). After removing bit-reproducible duplicate runs (schema-mutation
+DefaultSeed ×6 → 2, type-coverage ×4 → 1, merge-rel and index-diversity ×2 → 1,
+production profile ×3 → 1) and the per-message decoder allocation in the sim
+`WireClient`: **1029 tests, 695.0 s wall, 1094 s user**, all passing. No scenario
+left the short layer.
+
+| Test (2026-11-26, after) | Cost |
+|---|---|
+| `TestSchemaMutation_NonVacuityGatesAreNotVerdicts` | 160.3 s |
+| `TestMVCCSessionsCrash_Deterministic` | 38.7 s |
+| `TestMVCCSessionsCrash_SplitLifePairSeeds` | 24.0 s |
+| `TestMVCCSessions_NoParallelEdgeAbort_SeedSweep` | 23.2 s |
+| `TestMergeRel_MultiSeed` | 22.1 s |
+
 **The package was re-baselined rather than split, and that was a coverage
 decision, not an arithmetic one.** Removing even the single largest test leaves
 ~433 s — still above the old 420 s figure — so no surgical cut reaches the

@@ -12,11 +12,46 @@ import (
 	"go.uber.org/goleak"
 )
 
-// TestProductionProfile_ShortRunsClean runs the catalogue scenario by name at
-// the short-layer size: two full crash+recovery cycles over the durable store
-// with the complete role population, zero violations.
-func TestProductionProfile_ShortRunsClean(t *testing.T) {
+// TestProductionProfile_DefaultSeed is the short-layer gate for the catalogue
+// entry: ONE run of the profile at its DefaultSeed and short size, adjudicated
+// by three subtests (rmp #3165).
+//
+// The three claims used to be three tests, each repeating this identical run
+// (about 4.85 s CPU apiece): the run is a pure function of the seed and the
+// size, so the repeats added cost and no evidence. Each subtest asserts exactly
+// what its former test asserted, over the same evidence.
+func TestProductionProfile_DefaultSeed(t *testing.T) {
 	defer goleak.VerifyNone(t)
+
+	sc := productionProfileScenario()
+	size := shortProductionProfile()
+	report, ev, err := runProductionProfileEvidence(context.Background(), sc.DefaultSeed, size)
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+
+	t.Run("ShortRunsClean", func(t *testing.T) {
+		assertProductionProfileShortRunsClean(t, report, size)
+	})
+	t.Run("CrossesTheSnapshotBoundary", func(t *testing.T) {
+		assertProductionProfileCrossesTheSnapshotBoundary(t, report, &ev, size)
+	})
+	t.Run("CounterAdjudicationIsNotVacuous", func(t *testing.T) {
+		assertProductionProfileCounterAdjudicationIsNotVacuous(t, report, &ev, sc.DefaultSeed)
+	})
+}
+
+// assertProductionProfileShortRunsClean is the catalogue gate: the scenario is
+// registered by name, its catalogue entry runs the seed and the size the shared
+// run used, and that run — two full crash+recovery cycles over the durable store
+// with the complete role population — reported zero violations.
+//
+// The catalogue entry's run function is runProductionProfile(ctx, seed,
+// shortProductionProfile()), which is the shared run with its evidence
+// discarded; the soak TestCatalogue_EachScenarioRunsClean still drives it
+// through [Scenario.Run] by name.
+func assertProductionProfileShortRunsClean(t *testing.T, report *SimReport, size productionProfileConfig) {
+	t.Helper()
 	reg, err := DefaultRegistry()
 	if err != nil {
 		t.Fatalf("registry: %v", err)
@@ -25,40 +60,41 @@ func TestProductionProfile_ShortRunsClean(t *testing.T) {
 	if !ok {
 		t.Fatalf("scenario %q not in the catalogue", ScenarioProductionProfile)
 	}
-	report, err := sc.Run(context.Background(), sc.DefaultSeed)
-	if err != nil {
-		t.Fatalf("run: %v", err)
+	if want := productionProfileScenario().DefaultSeed; sc.DefaultSeed != want {
+		t.Fatalf("catalogue DefaultSeed=%#x, the gate ran %#x", sc.DefaultSeed, want)
+	}
+	if sc.Connections != size.connections || sc.OpsPerConn != size.opsPerConn {
+		t.Fatalf("catalogue size %dx%d, the gate ran %dx%d",
+			sc.Connections, sc.OpsPerConn, size.connections, size.opsPerConn)
 	}
 	if report != nil {
 		t.Fatalf("production profile failed:\n%s", report.String())
 	}
 }
 
-// TestProductionProfile_CrossesTheSnapshotBoundary is the rmp #2469 gate: the
-// profile's crash cycles now checkpoint WHILE their MVCC traffic is in flight,
-// and the run must have entered — measurably — the three cases it adjudicates:
-// a checkpoint overlapped by live commits, a recovery through snapshot plus a
+// assertProductionProfileCrossesTheSnapshotBoundary is the rmp #2469 gate: the
+// profile's crash cycles checkpoint WHILE their MVCC traffic is in flight, and
+// the run must have entered — measurably — the three cases it adjudicates: a
+// checkpoint overlapped by live commits, a recovery through snapshot plus a
 // replayed WAL tail, and a recovery through the snapshot ALONE.
 //
 // Every number here is measured from the durable image, never inferred: the WAL
 // bytes either side of each checkpoint, the MVCC instants and transaction
 // sequences the commit markers carry, and the instant the manifest recorded.
-func TestProductionProfile_CrossesTheSnapshotBoundary(t *testing.T) {
-	defer goleak.VerifyNone(t)
-	report, ev, err := runProductionProfileEvidence(
-		context.Background(), productionProfileScenario().DefaultSeed, shortProductionProfile())
-	if err != nil {
-		t.Fatalf("run: %v", err)
-	}
+func assertProductionProfileCrossesTheSnapshotBoundary(
+	t *testing.T, report *SimReport, ev *productionProfileEvidence, size productionProfileConfig,
+) {
+	t.Helper()
 	if report != nil {
 		t.Fatalf("production profile failed:\n%s", report.String())
 	}
-	if len(ev.cycles) != shortProductionProfile().cycles {
-		t.Fatalf("measured %d cycles, want %d", len(ev.cycles), shortProductionProfile().cycles)
+	if len(ev.cycles) != size.cycles {
+		t.Fatalf("measured %d cycles, want %d", len(ev.cycles), size.cycles)
 	}
 
 	var overlapped, tails int
-	for _, c := range ev.cycles {
+	for i := range ev.cycles {
+		c := &ev.cycles[i]
 		t.Logf("cycle %d: %d commits published during the checkpoint (clients still running=%t), "+
 			"WAL %d -> %d bytes, snapshot instant %d | %s",
 			c.cycle, c.commitsDuringCheckpoint, c.clientsRunningAfterCheckpoint,
@@ -106,6 +142,53 @@ func TestProductionProfile_CrossesTheSnapshotBoundary(t *testing.T) {
 	if ev.crossing.post[0].ts <= ev.crossing.snapshotInstant {
 		t.Fatalf("the first post-recovery commit was made visible at instant %d, at or below the instant %d the "+
 			"image records", ev.crossing.post[0].ts, ev.crossing.snapshotInstant)
+	}
+}
+
+// assertProductionProfileCounterAdjudicationIsNotVacuous proves the production
+// profile really exercises the counter adjudication it claims to, at the seed
+// its catalogue entry runs.
+//
+// The profile is the one caller that NAMES its counter namespace
+// ([productionProfileCounterNS]) rather than taking the seed-derived default,
+// because it is one logical run spread over several [RunConcurrent] calls: it
+// accumulates each cycle's acknowledged increments and compares the total
+// against the counter's value read back after crash and recovery, through a name
+// it forms itself with [contendedCounterName].
+//
+// That comparison holds trivially at zero. A run in which no connection drew the
+// contended role, or none of whose increments was acknowledged, would compare
+// nothing against nothing and pass whatever the counters were called — so the
+// name the run WRITES and the name the adjudication READS could drift apart
+// unnoticed. This asserts the witness that makes the clean-run gate
+// load-bearing: increments really were acknowledged, so a name that did not
+// match would surface as a lost update in the ShortRunsClean subtest rather than
+// as silence.
+func assertProductionProfileCounterAdjudicationIsNotVacuous(
+	t *testing.T, report *SimReport, ev *productionProfileEvidence, seed uint64,
+) {
+	t.Helper()
+	if report != nil {
+		t.Fatalf("production profile failed:\n%s", report.String())
+	}
+
+	var conns int
+	var acked int64
+	for i := range ev.cycles {
+		c := &ev.cycles[i]
+		t.Logf("cycle %d: %d contended connection(s), %d acknowledged increment(s)",
+			c.cycle, c.contendedConnections, c.contendedAcked)
+		conns += c.contendedConnections
+		acked += c.contendedAcked
+	}
+	if conns == 0 {
+		t.Fatalf("no cycle drew a contended writer at seed %#x, so the profile never touched a"+
+			" counter: pick a seed that does, or this gate proves nothing", seed)
+	}
+	if acked == 0 {
+		t.Fatalf("%d contended connection(s) acknowledged no increment at all: the accumulated"+
+			" total is zero, so the post-recovery counter read is compared against zero and"+
+			" would pass under any counter name (rmp #2729)", conns)
 	}
 }
 

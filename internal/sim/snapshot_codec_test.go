@@ -91,7 +91,7 @@ func TestCrossSnapshotBoundary_RefusesAWALOnlyStore(t *testing.T) {
 // type-coverage: the typed matrix through the snapshot codec
 // ─────────────────────────────────────────────────────────────────────────────
 
-// TestTypeCoverage_SnapshotSourcedRecoveryMeasured is the evidence test for the
+// assertTypeCoverageSnapshotSourcedRecoveryMeasured is the evidence check for the
 // type-coverage half of rmp #2468. It runs the scenario and asserts on the
 // MEASURED durable image rather than on the run merely passing: the terminal
 // checkpoint must have emptied a non-empty WAL, and the recovery that followed
@@ -99,14 +99,8 @@ func TestCrossSnapshotBoundary_RefusesAWALOnlyStore(t *testing.T) {
 // re-verified (string, integer, float, boolean, list, the plain-ISO control, the
 // six temporals and the absent key, each on its expr KIND) can only have come
 // out of the snapshot codec.
-func TestTypeCoverage_SnapshotSourcedRecoveryMeasured(t *testing.T) {
-	sm, report, err := runTypeCoverageSim(context.Background(), 0x7A9E5)
-	if sm != nil {
-		t.Cleanup(func() { _ = sm.Close() })
-	}
-	if err != nil {
-		t.Fatalf("runTypeCoverageSim: %v", err)
-	}
+func assertTypeCoverageSnapshotSourcedRecoveryMeasured(t *testing.T, sm *Simulator, report *SimReport) {
+	t.Helper()
 	if report != nil {
 		t.Fatalf("type-coverage reported a violation:\n%s", report)
 	}
@@ -134,7 +128,9 @@ func TestTypeCoverage_SnapshotSourcedRecoveryMeasured(t *testing.T) {
 	if !ok {
 		t.Fatalf("Typed{id:%d} is not modelled", ids[0])
 	}
+	origS := props["s"]
 	props["s"] = "perturbed-by-the-test"
+	defer func() { props["s"] = origS }()
 	if v := checkTypedAll(1, sm.oracle, sm.engine); len(v) == 0 {
 		t.Fatal("the typed battery accepted a perturbed model on the SNAPSHOT-recovered graph:" +
 			" a value the snapshot codec dropped or corrupted would pass unnoticed")

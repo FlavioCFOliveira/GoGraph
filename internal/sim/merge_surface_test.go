@@ -611,8 +611,9 @@ func assertNoConstructedShortfall(t *testing.T, what string, coverage []string) 
 //     any clause of it — fails here. It also requires the run itself to come
 //     back CLEAN, which is rmp #2554's whole point: a run that proved little is
 //     uninformative, never faulty, and must not exit 1 as an engine deviation.
-//   - "full" runs the scenario's real budget at its default seed and requires
-//     the shortfall list to be EMPTY. It therefore fails if the gate stops being
+//   - "full" (TestSchemaMutation_DefaultSeed/MergeGateFed) runs the scenario's
+//     real budget at its default seed and requires no CONSTRUCTED shortfall.
+//     It therefore fails if the gate stops being
 //     FED — drop merges.noteOp from the loop and the starved leg still passes
 //     while this one fires every clause — and it is the standing proof that the
 //     live workload really does issue the node-only outer-relationship family
@@ -659,24 +660,9 @@ func TestSchemaMutation_MergeGateWired(t *testing.T) {
 		t.Logf("starved run (%d ticks) shortfalls:\n  %s", cfg.MaxTicks, strings.Join(coverage, "\n  "))
 	})
 
-	t.Run("full", func(t *testing.T) {
-		report, coverage, err := runSchemaMutationCfg(context.Background(), sc.DeterministicConfig(sc.DefaultSeed))
-		if err != nil {
-			t.Fatalf("runSchemaMutationCfg: %v", err)
-		}
-		if report != nil {
-			t.Fatalf("the default seed must pass every verdict:\n%s", report)
-		}
-		// Unplugging merges.noteOp leaves every family "vacuous" and every branch
-		// unfired, so this is what makes the starved leg above insufficient on its
-		// own. What it deliberately does NOT assert is an empty shortfall list: two
-		// of the gate's clauses are a function of where the crash schedule landed,
-		// and pinning those would rebuild the defect this test exists to prevent.
-		if tolerated := assertNoConstructedShortfall(t, "default seed", coverage); len(tolerated) > 0 {
-			t.Logf("default seed left %d draw-dependent clause(s) unreached:\n  %s",
-				len(tolerated), strings.Join(tolerated, "\n  "))
-		}
-	})
+	// The "full" leg — the scenario's real budget at its default seed, with no
+	// constructed shortfall — runs as TestSchemaMutation_DefaultSeed/MergeGateFed,
+	// over the default-seed run the package shares.
 }
 
 // TestMergeHandleBranch_ConstructsBothCreateCells pins the construction rmp #2554
