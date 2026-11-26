@@ -49,6 +49,13 @@ type WireClient struct {
 	cw  *proto.ChunkedWriter
 	clk clock.Clock
 	ver proto.Version
+	// rd and dec are reused by every [WireClient.recv] (rmp #2559). A decoder
+	// per message allocated a fresh 4 KiB bufio buffer each time: measured, the
+	// production-profile no-contended-writer run allocated 22.4 GB of them, 72 %
+	// of everything it allocated. Reuse is sound because the client is
+	// single-flight and a decoded message copies every payload it returns.
+	rd  bytes.Reader
+	dec *packstream.Decoder
 }
 
 // NewWireClient wraps a [SimConn] with chunked reader/writer framing. clk is
@@ -559,8 +566,13 @@ func (c *WireClient) recv() (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	dec := packstream.NewDecoder(bytes.NewReader(raw))
-	msg, err := proto.DecodeResponse(dec)
+	c.rd.Reset(raw)
+	if c.dec == nil {
+		c.dec = packstream.NewDecoder(&c.rd)
+	} else {
+		c.dec.Reset(&c.rd)
+	}
+	msg, err := proto.DecodeResponse(c.dec)
 	if err != nil {
 		return nil, fmt.Errorf("sim: decode response: %w", err)
 	}
