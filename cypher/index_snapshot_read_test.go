@@ -296,16 +296,32 @@ func TestIndexSnapshotRead_ProofHoldsServesTheIndex(t *testing.T) {
 // snapStressKeys is the value domain the stress writers move their nodes across.
 const snapStressKeys = 8
 
+// snapStressWindow bounds each stress run. With the proof off it still detects
+// the defect in every run measured: 10 of 10 per subtest at 30 ms (66 or more
+// mismatches each) and, under -race, 10 of 10 at 100 ms (34 or more), against a
+// 500 ms window before (rmp #3163).
+const snapStressWindow = 100 * time.Millisecond
+
 // runSnapReadStress drives writers autocommit writers, each moving its own two
 // :L nodes across snapStressKeys string keys and 64 integer values, against four
 // readers that each hold a read snapshot across at least one commit and compare,
 // in that snapshot, every equality seek and a set of range seeks with the label
 // scan the index replaces. It returns the comparisons made and the mismatches.
-func runSnapReadStress(t *testing.T, eng *Engine, writers int, d time.Duration) (compared, mismatched int64) {
+// The run lasts d, or ends at the first mismatch when stopOnMismatch is set: a
+// negative control has its answer then.
+func runSnapReadStress(t *testing.T, eng *Engine, writers int, d time.Duration, stopOnMismatch bool) (compared, mismatched int64) {
 	t.Helper()
 	ctx := context.Background()
 	var commits atomic.Int64
 	stop := make(chan struct{})
+	found := make(chan struct{})
+	var foundOnce sync.Once
+	mismatch := func(mis *atomic.Int64) {
+		mis.Add(1)
+		if stopOnMismatch {
+			foundOnce.Do(func() { close(found) })
+		}
+	}
 	var wg sync.WaitGroup
 	var firstErr atomic.Pointer[error]
 	fail := func(err error) { firstErr.CompareAndSwap(nil, &err) }
@@ -389,7 +405,7 @@ func runSnapReadStress(t *testing.T, eng *Engine, writers int, d time.Duration) 
 					scan := count(`MATCH (n:L) WHERE n.s + '' = $k RETURN count(n) AS c`, key)
 					cmp.Add(1)
 					if seek != scan {
-						mis.Add(1)
+						mismatch(&mis)
 					}
 				}
 				for lo := int64(0); lo < 64; lo += 16 {
@@ -398,14 +414,17 @@ func runSnapReadStress(t *testing.T, eng *Engine, writers int, d time.Duration) 
 					scan := count(`MATCH (n:L) WHERE n.p + 0 >= $lo AND n.p + 0 < $hi RETURN count(n) AS c`, rng)
 					cmp.Add(1)
 					if seek != scan {
-						mis.Add(1)
+						mismatch(&mis)
 					}
 				}
 				_ = tx.Rollback()
 			}
 		}()
 	}
-	time.Sleep(d)
+	select {
+	case <-time.After(d):
+	case <-found:
+	}
 	close(stop)
 	wg.Wait()
 	if p := firstErr.Load(); p != nil {
@@ -443,7 +462,7 @@ func TestIndexSnapshotRead_SeekVsScanStress(t *testing.T) {
 			t.Run(fmt.Sprintf("%s/writers=%d", w.name, writers), func(t *testing.T) {
 				eng := newSnapReadEngine(t, w.wal, snapStressSeed(t, writers), snapStressDDL...)
 				before := indexSnapshotDeclines()
-				compared, mismatched := runSnapReadStress(t, eng, writers, 500*time.Millisecond)
+				compared, mismatched := runSnapReadStress(t, eng, writers, snapStressWindow, false)
 				t.Logf("compared %d, mismatched %d, declined %d", compared, mismatched, indexSnapshotDeclines()-before)
 				if compared == 0 {
 					t.Fatal("no comparison was made")
@@ -460,11 +479,12 @@ func TestIndexSnapshotRead_SeekVsScanStress(t *testing.T) {
 }
 
 // TestIndexSnapshotRead_SeekVsScanStressNegativeControl is the stress with the
-// proof off; it must see seeks disagree with the scan.
+// proof off; it must see seeks disagree with the scan within the window the
+// stress itself uses, and it stops at the first disagreement.
 func TestIndexSnapshotRead_SeekVsScanStressNegativeControl(t *testing.T) {
 	eng := newSnapReadEngine(t, false, snapStressSeed(t, 64), snapStressDDL...)
 	setTrustIndexSnapshot(eng, true)
-	compared, mismatched := runSnapReadStress(t, eng, 64, 500*time.Millisecond)
+	compared, mismatched := runSnapReadStress(t, eng, 64, snapStressWindow, true)
 	t.Logf("compared %d, mismatched %d", compared, mismatched)
 	if compared == 0 {
 		t.Fatal("no comparison was made")

@@ -40,26 +40,32 @@ import (
 )
 
 const (
-	reentry2897Run      = 3 * time.Second  // how long readers and the writer overlap
+	reentry2897Run      = 3 * time.Second  // upper bound on the overlap; the run ends when the writer does
 	reentry2897Deadline = 60 * time.Second // no-progress watchdog
 	reentry2897Readers  = 4
 )
 
 // runWalkReentryStress runs reentry2897Readers goroutines calling read in a
 // loop and one goroutine calling write(i) for i = 0, 1, … until write reports
-// done, all for reentry2897Run. It fails the test when the set does not finish
-// within reentry2897Deadline, attaching a goroutine dump, and when either side
-// made no progress (a run that never overlapped proves nothing).
+// done, and stops the readers when the writer returns or after reentry2897Run,
+// whichever comes first: the re-entry deadlocks only against a writer queued on
+// a shard's write lock, so reads after the writer's last write detect nothing.
+// A deadlocked writer never returns, so the run then lasts reentry2897Run as
+// before. It fails the test when the set does not finish within
+// reentry2897Deadline, attaching a goroutine dump, and when either side made no
+// progress (a run that never overlapped proves nothing).
 func runWalkReentryStress(t *testing.T, read func() error, write func(i int) (done bool, err error)) {
 	t.Helper()
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
 	var reads, writes atomic.Uint64
 	errs := make(chan error, reentry2897Readers+1)
+	writerDone := make(chan struct{})
 
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		defer close(writerDone)
 		for i := 0; ; i++ {
 			select {
 			case <-stop:
@@ -98,7 +104,10 @@ func runWalkReentryStress(t *testing.T, read func() error, write func(i int) (do
 
 	done := make(chan struct{})
 	go func() {
-		time.Sleep(reentry2897Run)
+		select {
+		case <-time.After(reentry2897Run):
+		case <-writerDone:
+		}
 		close(stop)
 		wg.Wait()
 		close(done)

@@ -37,7 +37,7 @@ import (
 
 const (
 	walkReentryInDegree = 4096            // arcs into the hub: the hits each walk resolves
-	walkReentryRun      = 3 * time.Second // how long readers and the writer overlap
+	walkReentryRun      = 3 * time.Second // upper bound on the overlap; the run ends when the writer does
 	walkReentryDeadline = 60 * time.Second
 	walkReentryMaxNodes = 400_000 // bounds the writer's growth
 )
@@ -88,10 +88,16 @@ func TestPatternEval_IncomingWalkDoesNotReenterMapper(t *testing.T) {
 	var wg sync.WaitGroup
 	var evals, interned atomic.Uint64
 	errs := make(chan error, 8)
+	// writerDone ends the run: the re-entry deadlocks only against a writer
+	// queued on a shard's write lock, so evaluations that outlive the writer can
+	// detect nothing. A deadlocked writer never closes it, and the run then
+	// lasts walkReentryRun and fails on walkReentryDeadline as before.
+	writerDone := make(chan struct{})
 
 	wg.Add(1)
 	go func() { // writer: every AddNode of a fresh key takes a shard's write lock
 		defer wg.Done()
+		defer close(writerDone)
 		for i := 0; i < walkReentryMaxNodes; i++ {
 			select {
 			case <-stop:
@@ -138,7 +144,10 @@ func TestPatternEval_IncomingWalkDoesNotReenterMapper(t *testing.T) {
 
 	done := make(chan struct{})
 	go func() {
-		time.Sleep(walkReentryRun)
+		select {
+		case <-time.After(walkReentryRun):
+		case <-writerDone:
+		}
 		close(stop)
 		wg.Wait()
 		close(done)

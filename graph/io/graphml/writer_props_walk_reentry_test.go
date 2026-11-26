@@ -38,9 +38,9 @@ import (
 const (
 	reentryTallShard   = 0
 	reentryTargetShard = 1
-	reentryTallHeight  = 12_000 // nodes in the tallest shard: bounds the writer
-	reentryTargetStart = 2_000  // nodes in the target shard before the writer runs
-	reentryRun         = 3 * time.Second
+	reentryTallHeight  = 12_000          // nodes in the tallest shard: bounds the writer
+	reentryTargetStart = 2_000           // nodes in the target shard before the writer runs
+	reentryRun         = 3 * time.Second // upper bound on the overlap; the run ends when the writer does
 	reentryDeadline    = 60 * time.Second
 	reentryReaders     = 4
 )
@@ -110,10 +110,16 @@ func TestWriteWithProps_ConcurrentWriterDoesNotDeadlock(t *testing.T) {
 	// bounded, and a budget spent before any export starts overlaps nothing.
 	started := make(chan struct{})
 	var startOnce sync.Once
+	// writerDone ends the run: the re-entry deadlocks only against a writer
+	// queued on a shard's write lock, so readers that outlive the writer can
+	// detect nothing. A deadlocked writer never closes it, and the run then
+	// lasts reentryRun and fails on reentryDeadline as before.
+	writerDone := make(chan struct{})
 
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		defer close(writerDone)
 		select {
 		case <-started:
 		case <-stop:
@@ -154,7 +160,10 @@ func TestWriteWithProps_ConcurrentWriterDoesNotDeadlock(t *testing.T) {
 
 	done := make(chan struct{})
 	go func() {
-		time.Sleep(reentryRun)
+		select {
+		case <-time.After(reentryRun):
+		case <-writerDone:
+		}
 		close(stop)
 		wg.Wait()
 		close(done)
