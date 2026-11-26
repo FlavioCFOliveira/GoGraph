@@ -184,6 +184,15 @@ type Frame struct {
 // written by earlier releases can still be built.
 func Encode(w io.Writer, f Frame) (int, error) {
 	defer metrics.Time("store.wal.Encode").Stop()
+	return encodeBounded(w, f, maxFrameSize)
+}
+
+// encodeBounded is [Encode] with the payload ceiling passed in. [Encode] always
+// passes maxFrameSize; only tests pass a smaller limit, so the boundary can be
+// exercised with a few bytes instead of a gigabyte (rmp #3169). The limit is an
+// argument rather than state, so no caller can change the bound another sees.
+// limit must not exceed maxFrameSize: the uint32 length casts below rely on it.
+func encodeBounded(w io.Writer, f Frame, limit int) (int, error) {
 	// AGGREGATE BOUND (rmp #2742). The per-field guards in store/txn bound each
 	// string a frame carries, but only the framer sees the assembled payload: a
 	// property list of many individually-legal elements still adds up. Refusing
@@ -193,7 +202,7 @@ func Encode(w io.Writer, f Frame) (int, error) {
 	// the whole record in XLogRecordAssemble against XLogRecordMaxSize, for the
 	// same reason. Above 4 GiB the uint32 cast below would silently wrap; the
 	// 1 GiB ceiling is reached first and rejects both cases.
-	if len(f.Payload) > maxFrameSize {
+	if len(f.Payload) > limit {
 		metrics.IncCounter("store.wal.Encode.errors", 1)
 		return 0, ErrFrameTooLarge
 	}

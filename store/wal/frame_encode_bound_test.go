@@ -17,17 +17,25 @@ import (
 	"bytes"
 	"errors"
 	"testing"
+
+	"github.com/FlavioCFOliveira/GoGraph/internal/testlayers"
 )
 
 // oversizePayload returns a slice one byte past maxFrameSize.
 //
-// The allocation is virtual only: Go serves a slice this large from fresh
-// pre-zeroed OS pages and Encode rejects it on len() alone, without touching a
-// byte, so the test costs address space rather than resident memory (measured:
-// ~0.2 ms, no measurable RSS growth).
+// Encode rejects it on len() alone, but the allocation is NOT reliably virtual:
+// run alone the test stays near 11 MiB of RSS, yet inside the package's
+// parallel suite it intermittently faulted in the whole gigabyte (measured 4 of
+// 5 full runs at 1.10-1.18 GiB peak RSS), because the runtime zeroes a large
+// span it serves from previously used heap memory (rmp #3169).
 func oversizePayload() []byte { return make([]byte, maxFrameSize+1) }
 
+// TestEncodeRefusesOversizeFrame_2742 is the refusal at the PRODUCTION ceiling,
+// through Encode itself. It is in the soak layer for the RSS reason recorded on
+// oversizePayload; the short layer proves the same comparison at an injected
+// limit in [TestEncodeBoundedBoundary_3169] (rmp #3169).
 func TestEncodeRefusesOversizeFrame_2742(t *testing.T) {
+	testlayers.RequireSoak(t)
 	t.Parallel()
 
 	var buf bytes.Buffer
@@ -47,20 +55,60 @@ func TestEncodeRefusesOversizeFrame_2742(t *testing.T) {
 	}
 }
 
-// TestEncodeAcceptsFrameAtCap_2742 is the over-restriction guard: a payload of
-// exactly maxFrameSize is what Decode accepts, so Encode must produce it. It
-// round-trips the frame to prove the boundary is not merely accepted but
-// correct.
-func TestEncodeAcceptsFrameAtCap_2742(t *testing.T) {
+// testFrameCap is the injected payload ceiling the short-layer boundary tests
+// run at (rmp #3169). The comparison under test is the same one [Encode]
+// applies at maxFrameSize; only the limit differs.
+const testFrameCap = 64
+
+// TestEncodeBoundedBoundary_3169 pins the frame bound at its exact boundary
+// through [encodeBounded], the function [Encode] delegates to, at a small
+// injected limit: a payload of exactly the limit is encoded and round-trips,
+// one byte more is refused with nothing written. It fails if the bound is
+// removed (cap+1 is accepted) or tightened by one (the at-cap frame is refused).
+func TestEncodeBoundedBoundary_3169(t *testing.T) {
 	t.Parallel()
 
-	// A full 1 GiB round trip would be a 2 GiB, multi-second test. The boundary
-	// that can regress is the comparison operator, so this asserts the operator
-	// directly against maxFrameSize and round-trips a small frame to prove the
-	// guard did not break ordinary encoding.
-	if maxFrameSize != 1<<30 {
-		t.Fatalf("maxFrameSize = %d, want 1<<30", maxFrameSize)
+	for _, version := range []uint16{LegacyVersion, CurrentVersion} {
+		atCap := bytes.Repeat([]byte{0xA5}, testFrameCap)
+		var buf bytes.Buffer
+		n, err := encodeBounded(&buf, Frame{Version: version, Payload: atCap}, testFrameCap)
+		if err != nil {
+			t.Fatalf("v%d: over-restricted: a payload of exactly the limit (%d bytes) was refused: %v",
+				version, testFrameCap, err)
+		}
+		if want := headerSizeFor(version) + testFrameCap; n != want || buf.Len() != want {
+			t.Fatalf("v%d: encoded %d bytes (sink holds %d) at the limit, want %d", version, n, buf.Len(), want)
+		}
+		f, err := Decode(&buf)
+		if err != nil {
+			t.Fatalf("v%d: Decode of the at-limit frame: %v", version, err)
+		}
+		if !bytes.Equal(f.Payload, atCap) {
+			t.Fatalf("v%d: at-limit round trip corrupted the payload", version)
+		}
+
+		var over bytes.Buffer
+		n, err = encodeBounded(&over, Frame{Version: version, Payload: make([]byte, testFrameCap+1)}, testFrameCap)
+		if !errors.Is(err, ErrFrameTooLarge) {
+			t.Fatalf("v%d: encodeBounded accepted or mis-typed a payload one byte over the limit: err=%v", version, err)
+		}
+		if n != 0 || over.Len() != 0 {
+			t.Fatalf("v%d: a refused frame reported %d bytes and wrote %d; a refusal must write nothing",
+				version, n, over.Len())
+		}
 	}
+}
+
+// TestEncodeAcceptsFrameAtCap_2742 is the over-restriction guard at the
+// PRODUCTION ceiling: a payload of exactly maxFrameSize is what Decode accepts,
+// so Encode must produce it. It is in the soak layer because it faults in a
+// gigabyte (the payload's CRC reads every page); the boundary itself is pinned
+// in the short layer by [TestEncodeBoundedBoundary_3169] at an injected limit,
+// and the production value by [TestMaxFrameSizeProductionValue_3169] (rmp #3169).
+func TestEncodeAcceptsFrameAtCap_2742(t *testing.T) {
+	testlayers.RequireSoak(t)
+	t.Parallel()
+
 	payload := make([]byte, maxFrameSize)
 	var sink countingWriter
 	if _, err := Encode(&sink, Frame{Payload: payload}); err != nil {
@@ -69,17 +117,16 @@ func TestEncodeAcceptsFrameAtCap_2742(t *testing.T) {
 	if want := int64(HeaderSize + maxFrameSize); sink.n != want {
 		t.Fatalf("Encode wrote %d bytes at cap, want %d", sink.n, want)
 	}
+}
 
-	var buf bytes.Buffer
-	if _, err := Encode(&buf, Frame{Payload: []byte("still works")}); err != nil {
-		t.Fatalf("ordinary frame refused after the bound was added: %v", err)
-	}
-	f, err := Decode(&buf)
-	if err != nil {
-		t.Fatalf("Decode: %v", err)
-	}
-	if string(f.Payload) != "still works" {
-		t.Fatalf("round trip corrupted: %q", f.Payload)
+// TestMaxFrameSizeProductionValue_3169 pins the production ceiling Encode
+// passes to [encodeBounded]. The boundary tests run at an injected limit, so
+// this is what keeps the shipped value from drifting unnoticed.
+func TestMaxFrameSizeProductionValue_3169(t *testing.T) {
+	t.Parallel()
+
+	if maxFrameSize != 1<<30 {
+		t.Fatalf("maxFrameSize = %d, want 1<<30", maxFrameSize)
 	}
 }
 

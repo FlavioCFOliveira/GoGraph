@@ -57,17 +57,28 @@ import "github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 const maxSnapshotPerRecordCount = 1 << 20
 
 // checkSnapshotFoldableCount rejects a per-edge-handle label or property count
-// above [maxSnapshotPerRecordCount] — a record that would commit durably and
-// then make every checkpoint fail for as long as it lived (rmp #2784).
+// above limit — a record that would commit durably and then make every
+// checkpoint fail for as long as it lived (rmp #2784). Production passes
+// [maxSnapshotPerRecordCount] through [Store.perRecordCountCap].
 //
 // It takes the count rather than the record so the bound can be pinned at its
 // exact boundary without materialising a million properties, the way
 // store/snapshot's own checkSnapshotPerRecordCount is pinned.
-func checkSnapshotFoldableCount(what string, n int) error {
-	if n > maxSnapshotPerRecordCount {
-		return errFieldTooLong(ErrFieldTooLong, what, n, maxSnapshotPerRecordCount)
+func checkSnapshotFoldableCount(what string, n, limit int) error {
+	if n > limit {
+		return errFieldTooLong(ErrFieldTooLong, what, n, uint64(limit)) //nolint:gosec // G115: limit is a positive cap (maxSnapshotPerRecordCount or a smaller test cap)
 	}
 	return nil
+}
+
+// perRecordCountCap is the per-edge-handle label and property count this store
+// admits: [maxSnapshotPerRecordCount] unless a test lowered it through
+// recordCountCap (rmp #3169).
+func (s *Store[N, W]) perRecordCountCap() int {
+	if s.recordCountCap > 0 {
+		return s.recordCountCap
+	}
+	return maxSnapshotPerRecordCount
 }
 
 // handleRecordKey identifies the one edge-handle record a by-handle op acts on.
@@ -257,15 +268,16 @@ func (t *Tx[N, W]) checkFoldableHandleRecords() error {
 			}
 		}
 	}
+	limit := t.store.perRecordCountCap()
 	for _, key := range order {
 		sim := sims[key]
 		if sim.propsLoaded {
-			if err := checkSnapshotFoldableCount("edge handle property count", sim.propCount()); err != nil {
+			if err := checkSnapshotFoldableCount("edge handle property count", sim.propCount(), limit); err != nil {
 				return err
 			}
 		}
 		if sim.labelLoaded {
-			if err := checkSnapshotFoldableCount("edge handle label count", sim.labelCount()); err != nil {
+			if err := checkSnapshotFoldableCount("edge handle label count", sim.labelCount(), limit); err != nil {
 				return err
 			}
 		}
