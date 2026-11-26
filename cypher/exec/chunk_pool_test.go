@@ -182,3 +182,80 @@ func TestColumnarFilter_CloseReleasesScratchWithoutAliasing(t *testing.T) {
 	check(second)
 	check(first)
 }
+
+// projectEvens builds the property-read-back shape (rmp #3175): a ColumnarProject
+// with chunk input over a ColumnarFilter over a node scan of n ids, projecting the
+// node id itself.
+func projectEvens(t *testing.T, n int) *ColumnarProject {
+	t.Helper()
+	cf := NewColumnarFilter(NewAllNodesScan(poolWalker(n)), poolKeepEvenBoxed, poolKeepEven)
+	items := []ProjectionItem{{Alias: "id", Eval: func(r Row) (expr.Value, error) { return r[0], nil }}}
+	fillers := []ColumnFiller{func(r Row, dst *Chunk, col int) error { dst.AppendValue(col, r[0]); return nil }}
+	cp, err := NewColumnarProject(cf, items, fillers)
+	if err != nil {
+		t.Fatalf("NewColumnarProject: %v", err)
+	}
+	copyID := func(src *Chunk, srcRow int, dst *Chunk, dstCol int) error {
+		v, _ := src.Int64(0, srcRow)
+		dst.AppendValue(dstCol, expr.IntegerValue(v))
+		return nil
+	}
+	if err := cp.WithChunkInput([]ChunkColumnFiller{copyID}); err != nil {
+		t.Fatalf("WithChunkInput: %v", err)
+	}
+	return cp
+}
+
+// TestColumnarProject_CloseReleasesScratch is the rmp #3175 regression test: a
+// chunk-input ColumnarProject must return its source batch on Close, as
+// ColumnarFilter does its scratch. Before the fix the batch was never released, so
+// every statement of this shape allocated one DefaultChunkCapacity-row chunk. The
+// projected rows must stay exact across statements that reuse the released
+// chunks, and across a re-Init of the same operator.
+func TestColumnarProject_CloseReleasesScratch(t *testing.T) {
+	const n = 9000
+	cp := projectEvens(t, n)
+	drain := func() {
+		t.Helper()
+		if err := cp.Init(context.Background()); err != nil {
+			t.Fatalf("Init: %v", err)
+		}
+		dst := cp.NewOutputChunk(DefaultChunkCapacity)
+		total := 0
+		for {
+			got, err := cp.FillChunk(dst, DefaultChunkCapacity)
+			if err != nil {
+				t.Fatalf("FillChunk: %v", err)
+			}
+			total += got
+			if got < DefaultChunkCapacity {
+				break
+			}
+		}
+		if cp.scratch == nil {
+			t.Fatal("FillChunk took no source batch: the chunk-input path did not run")
+		}
+		if err := cp.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		if cp.scratch != nil {
+			t.Fatal("Close kept the source batch: it is never returned to the pool (rmp #3175)")
+		}
+		if total != (n+1)/2 {
+			t.Fatalf("projected %d rows, want %d", total, (n+1)/2)
+		}
+		for r := 0; r < dst.Len(); r++ {
+			if v := dst.BoxCell(0, r); v != expr.IntegerValue(2*r) {
+				t.Fatalf("row %d = %v, want %d", r, v, 2*r)
+			}
+		}
+	}
+	drain()
+	for _, m := range []int{5000, 7, 12_000} {
+		countEvens(t, m) // reuses whatever the pool holds
+	}
+	drain()                            // re-initialised after Close
+	if err := cp.Close(); err != nil { // a repeated Close is a no-op
+		t.Fatalf("second Close: %v", err)
+	}
+}
