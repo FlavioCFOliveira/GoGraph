@@ -507,14 +507,25 @@ If the answer to any of these is "no" or "I do not know", the cheap alternative 
       drive stands in for a real disk and the graph behaves exactly as on one.
     - **It never holds anything else:** no executables, no test binaries
       (`go test -c` output), no build output or Go build temporaries, no logs, no
-      profiles or traces, no benchmark or `benchstat` output, no scratch scripts.
-      Those go to disk (the session scratchpad or the build cache).
-    - **The one exception: the Go build cache.** `GOCACHE` may be placed on the
-      RAM drive (for example `<ram>/gocache`), provided it never takes space the
-      graph data files of the tests and examples need. Graph data has priority:
-      keep a free-space margin for the largest graph workload, and when space runs
-      short, trim or move the cache — never the graph directories, and never by
-      cleaning the default on-disk cache.
+      profiles or traces, no benchmark or `benchstat` output, no scratch scripts,
+      and no Go build cache. Build artefacts go to the external disk described
+      below.
+  - **Go build artefacts live on the external disk `/Volumes/DataAUX`.** The
+    module cache, the build cache, the build temporaries, test binaries,
+    `internal/testbin` child binaries, profiles and logs are kept there, never on
+    the internal disk and never on the RAM drive. The locations are set
+    machine-wide with `go env -w` and apply to every project:
+    - `GOCACHE=/Volumes/DataAUX/go/cache`
+    - `GOMODCACHE=/Volumes/DataAUX/go/mod`
+    - `GOTMPDIR=/Volumes/DataAUX/go/tmp`
+    - `~/Library/Caches/gograph-testbin` is a symbolic link to
+      `/Volumes/DataAUX/cache/gograph-testbin`.
+    - `~/.cache/gograph-campaign` (profiles and logs) is a symbolic link to
+      `/Volumes/DataAUX/cache/gograph-campaign`.
+
+    When `/Volumes/DataAUX` is not mounted, Go commands fail by design
+    (`failed to initialize build cache`). Mount the disk; never repoint these
+    variables or links to the internal disk.
   - **Exceptions — only where effectiveness would be compromised.** A test stays on
     disk only when the RAM drive would weaken what it proves: a test that measures
     real-device fsync latency or throughput, and any test whose finding depends on
@@ -533,21 +544,25 @@ If the answer to any of these is "no" or "I do not know", the cheap alternative 
     `/Volumes/<Name>`. `newfs_apfs` followed by `mount -t apfs` fails (exit 66) and
     leaves images that cannot be detached until a reboot. The build and the test
     process need different directories, and **under Go 1.27 `t.TempDir()` follows
-    `GOTMPDIR`, not `TMPDIR`** (measured: with `TMPDIR` on the RAM drive and
-    `GOTMPDIR` on disk, `t.TempDir()` writes to disk). So:
-    - **`go`'s own environment** keeps `GOTMPDIR` **on disk**: the build
-      temporaries and the test binaries stay there. `GOCACHE` stays on disk too,
-      unless it is placed on the RAM drive under the build-cache exception above.
+    `GOTMPDIR` when it is set in the test process's environment, and `TMPDIR`
+    otherwise** (measured: with `GOTMPDIR` exported on the external disk and
+    `TMPDIR` on the RAM drive, `t.TempDir()` writes to the external disk). The
+    value set with `go env -w GOTMPDIR` is not exported to the test process; with
+    no `-exec`, `t.TempDir()` follows the default `TMPDIR` on the internal disk.
+    So:
+    - **`go`'s own environment** keeps `GOTMPDIR` on `/Volumes/DataAUX`, as set
+      with `go env -w`: the build temporaries and the test binaries stay there.
     - **The test process** gets the RAM drive for both variables through `-exec`:
-      `GOTMPDIR=<disk> go test -exec "env TMPDIR=<ram>/<sub> GOTMPDIR=<ram>/<sub>" ./pkg/...`.
+      `go test -exec "env TMPDIR=<ram>/<sub> GOTMPDIR=<ram>/<sub>" ./pkg/...`.
       `t.TempDir()` and `os.MkdirTemp` then create the graph directories on the
-      RAM drive while the binary itself stays on disk. A binary built with
-      `go test -c -o <disk>` is run the same way, with both variables on the RAM
-      drive in its own environment only.
+      RAM drive while the binary itself stays on `/Volumes/DataAUX`. A binary
+      built with `go test -c -o /Volumes/DataAUX/<path>` is run the same way, with
+      both variables on the RAM drive in its own environment only.
     - A test harness builds its child binaries through `internal/testbin`, which
       writes them and the child `go` command's temporaries under
-      `os.UserCacheDir()/gograph-testbin` on disk, never under `TMPDIR` or `GOTMPDIR`.
-    - Logs, profiles and benchmark files are written to disk.
+      `os.UserCacheDir()/gograph-testbin` (linked to `/Volumes/DataAUX`), never
+      under `TMPDIR` or `GOTMPDIR`.
+    - Logs, profiles and benchmark files are written to `/Volumes/DataAUX`.
     At the end, delete the subdirectory, and eject the drive
     (`diskutil eject $dev`) only if this run created it.
   - Tests whose workload is sized by elapsed time grow with the medium's speed and
