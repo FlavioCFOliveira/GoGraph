@@ -315,7 +315,8 @@ The pipeline runs, in this order, `go mod tidy`, `gofmt`, `go vet`,
 `go build`, the knowledge-graph fidelity gate, `govulncheck`,
 `golangci-lint run`, and then the three test phases — the
 uninstrumented phase, the serial timing phase, and the short test
-layer under the race detector (`go test -race ./...`). The order is
+layer under the race detector (`go test -race` over every package except
+`./examples/...`, which `make test-examples` runs deliberately). The order is
 deliberate: every check that concludes in seconds runs before any test
 phase, so a lint or vet failure costs seconds rather than the whole
 suite, and the module suite runs **exactly once**. It must be green

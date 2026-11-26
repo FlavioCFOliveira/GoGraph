@@ -262,7 +262,9 @@ reports a wrong number with full confidence:
   copied layout logic cannot drift and silently invert the reported cost delta.
 - `TestUnorderedArrays_AreActuallyUnordered` — if the fixture's destinations
   arrived ascending, `BenchmarkOrderRuns` would measure the already-ordered fast
-  path instead of a real sort.
+  path instead of a real sort. It bounds the inversion and descent fractions of
+  every hub run, so ascending, descending and rotated layouts all fail
+  (rmp #3172).
 - `TestSearchFirstDst_MatchesScan` — the binary probe must return the *same*
   slot as the scan it replaces, over a run dense in parallel edges, across every
   sub-range.

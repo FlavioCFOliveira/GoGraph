@@ -471,6 +471,50 @@ it did before. The moved tests run under
 
 The seven together: **419.8 s → 209.4 s** wall and **800 s → 329 s** CPU (the `bench/contention` after-figure is the median of 3 later runs).
 
+#### Second pass, and the examples leave the per-push gate (rmp #2618, #3172)
+
+**Packages that left the per-push gate.** All 38 packages under `./examples/`.
+`test-short` (and therefore `make ci`) now tests every package except
+`./examples/...`; `make test-examples` runs them with the same flags, the same
+`GOGRAPH_PARALLEL_SUITE` and the same per-package budget, and is not a member of
+`ci`. Why: the examples are exercise harnesses and usage simulators outside the
+module (CLAUDE.md, "Examples"); on 2026-08-25 they were 398 s of the gate's 2 417 s
+summed package time. No test was deleted and no build tag was added, so
+`go test ./examples/...` and `make test-soak` still run them. `cover-gate` is
+unaffected: `scripts/cover_gate.sh` runs its own `go test -coverpkg=./... ./...`,
+not `test-short`. On 2026-11-26 `make test-examples` passed (38 packages `ok`);
+`examples/37_mvcc_write_contention` was over the 60 s soft budget at 83.2 s.
+
+**No `bench/` package left the gate.** Moving one out of `test-short` would not
+change `cover-gate` (above), but each holds short-layer correctness checks of its
+own (plan and fixture guards, row counts, allocation wins); the costs were cut in
+place instead.
+
+In-place cuts, measured as in the previous section (medians of 3 alternating
+runs, other agents' in-flight files pinned to HEAD with `-overlay`):
+
+| Package | Wall | CPU | Change |
+|---|---|---|---|
+| `bench/cypher_scale` | 44.0 s → 2.9 s | 48.4 s → 2.2 s | The 120 000-node benchmark graph is built on first use by a benchmark (`benchGraph`), no longer in `TestMain`; it is unchanged. `TestCypherScale_QueriesRun` runs on `seedGraph(6000)`, built by the same code; every query shape profiles to the same physical plan at both sizes. `TestCypherScale_QueriesRunAtBenchmarkSize` (soak) runs the same checks at 120 000. |
+| `bench/cyclicjoin` | 40.2 s → 16.8 s | 39.8 s → 16.5 s | `TestCyclicJoin_FusedArmAllocatesLess` asserts engagement and the per-point allocation win on the full sweep, untimed. `TestCyclicJoin_FittedExponents` (exponents, wall-clock guard) requires a quiet machine: it skips in the parallel run and asserts in `make test-timing`, the soak layer and any single-package run. |
+| `bench/csrorder` | 3.5 s → 3.3 s | 9.8 s → 9.7 s | `TestUnorderedArrays_AreActuallyUnordered` bounds every hub run's inversion and descent fractions (rmp #3172); cost unchanged. |
+
+Left as they are, each for a stated reason:
+
+* `bench/audit352` `TestMain` fixture (120 000 nodes, about 30 s under `-race`):
+  short-layer tests (`TestResultCapAB_Preconditions`, `TestSweepPreconditions`,
+  `TestSchemaWalkIsNotPerRow*` and others) assert plans and preconditions of the benchmarks on
+  this exact graph, and those plans depend on its size (the parallel-scan
+  threshold is 50 000 nodes). Benchmark fixtures stay unchanged.
+* `bench/audit352` `TestResultCapAB_Preconditions` (24 s): about 4 s per arm is
+  `cypher.NewEngineWithOptions` on the 120 000-node graph, under 0.15 s the query.
+  Each of the six benchmark arms needs its own engine for the single-variable
+  claim, so there is no test-side excess.
+* `examples/37_mvcc_write_contention` (57 s wall, 178 s CPU standalone):
+  `TestDurability` 21 s and `TestLadder` 17 s are correctness gates at the
+  published concurrency levels, already sized by rmp #3159 and #3162. It leaves
+  the per-push gate with the other examples.
+
 #### Where `internal/sim` spends its time
 
 Recorded so the next person does not re-derive it. Whole package,
@@ -652,7 +696,8 @@ discipline is enforced by tooling, not folklore.
 
 | Target | Layer | Equivalent command |
 |---|---|---|
-| `make test-short` | short | `GOGRAPH_PARALLEL_SUITE=1 go test -race -count=1 -timeout=$(SHORT_TIMEOUT) ./... \| bash scripts/pkg_time_budget.sh` |
+| `make test-short` | short | `GOGRAPH_PARALLEL_SUITE=1 go test -race -count=1 -timeout=$(SHORT_TIMEOUT) <every package but ./examples/...> \| bash scripts/pkg_time_budget.sh` |
+| `make test-examples` | short (examples) | `GOGRAPH_PARALLEL_SUITE=1 go test -race -count=1 -timeout=$(SHORT_TIMEOUT) ./examples/... \| bash scripts/pkg_time_budget.sh` — not a member of `make ci` |
 | `make test-timing` | short (serial phase) | `go test -race -count=1 -p 1 -timeout=$(TIMING_TIMEOUT) -run '$(TIMING_RUN)' $(TIMING_PKGS)` |
 | `make test-uninstrumented` | short (uninstrumented phase) | `go test -count=1 -p 1 -timeout=$(UNINSTR_TIMEOUT) $(UNINSTR_PKGS)` |
 | `make test-soak` | soak | `go test -race -count=1 -timeout=$(SOAK_TIMEOUT) -tags=soak ./...` |
@@ -807,7 +852,7 @@ the three cannot drift apart. `make ci-stages` prints it.
 | 8 | `lint` | 2.0 s warm / **252 s cold** | `golangci-lint run ./...` |
 | 9 | `test-uninstrumented` | 50 s | neither `-race` nor coverage — the only phase that compiles `//go:build !race` files |
 | 10 | `test-timing` | ~100 s | the wall-clock gates, serial, on a quiet machine |
-| 11 | `test-short` | ~25 min | `go test -race -count=1 ./...` — the whole module suite, **once** |
+| 11 | `test-short` | ~25 min | `go test -race -count=1` over every package but `./examples/...` — the whole module suite, **once** (the examples run in `make test-examples`, rmp #2618) |
 
 Costs measured 2026-09-15 on the reference host (Apple M4, 10 cores, 32 GB,
 `darwin/arm64`, go1.27.1, golangci-lint 2.13.2), each with the host's load
@@ -1041,7 +1086,9 @@ The rules this yields:
   allocation counts, operation counts, fitted exponents — and only where its
   power against the actual defect is established. `bench/cyclicjoin` is the
   worked example: its per-point win is asserted in allocations (2.7×–27× margin,
-  run-to-run spread below 0.01%) while its wall-clock arm is only a coarse guard.
+  run-to-run spread below 0.01%) by `TestCyclicJoin_FusedArmAllocatesLess` in the
+  short layer, while its fitted exponents and coarse wall-clock guard are in
+  `TestCyclicJoin_FittedExponents`, which requires a quiet machine (rmp #2618).
 - **Where no invariant quantity exists, guard the timing assertion with
   `testlayers.RequireQuietMachine`** rather than widening its tolerance. For
   roughly a third of the audited assertions — the plain "elapsed vs a constant"
@@ -1187,6 +1234,7 @@ by developer discipline before pushing or tagging:
 | Layer | When to run | Command |
 |---|---|---|
 | **short** | before every push (also folded into `make ci`) | `make test-short` |
+| **short, examples** | deliberately: when an example or the module surface it exercises changes, and before a release | `make test-examples` |
 | **soak** | periodically and before a major release | dedicated soak harness / `SOAK_FULL=1 make soak` |
 | **nightly** | periodically | `make test-nightly` |
 
@@ -1238,7 +1286,7 @@ of GoGraph's public surface.
 | `RequireUninstrumented(tb, detail)` | function | skips `tb` when built with coverage instrumentation, which compresses the arms a concurrency-**effect control** compares. For controls only (rmp #2319) |
 | `Instrumented() bool` | function | reports whether coverage instrumentation is active, for a caller that adjusts rather than skips |
 | `RequireQuietMachine(tb, detail)` | function | skips `tb` when `GOGRAPH_PARALLEL_SUITE` is set, i.e. when packages are being tested in parallel and a **timing** assertion would measure machine load. Defaults to ASSERTING; the assertion still runs in `make test-timing` (rmp #2517) |
-| `InParallelSuite() bool` | function | reports whether this is a parallel whole-suite run, for a test with BOTH load-independent and timing arms that must guard only the timing one — `bench/cyclicjoin` is the worked example |
+| `InParallelSuite() bool` | function | reports whether this is a parallel whole-suite run, for a test with BOTH load-independent and timing arms that must guard only the timing one |
 
 `detail` is mandatory on both `Require*` guards above and must name the quantity
 the caller was about to assert on. That is what makes a skip self-explaining, so a
