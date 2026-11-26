@@ -1296,6 +1296,9 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 	// budget (the default when no GOMEMLIMIT is set) detaches the accounting.
 	cr.SetInboundBudget(s.inbound)
 	cw := proto.NewChunkedWriter(conn)
+	// The connection's own response encoder; see respBuf for why it is not
+	// drawn from a shared pool (#3171).
+	rb := newRespBuf()
 	// Every response frame accumulates in the writer's buffer instead of costing
 	// a write syscall of its own. Delivery is this function's responsibility from
 	// here on; see "The flush obligation" at the message loop below.
@@ -1332,7 +1335,7 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 	// makes handlePull stop streaming and the message loop below tear the
 	// connection down.
 	sess.setRecordSink(func(rec *proto.Record) error {
-		if !s.writeResponse(cw, conn, rec, remote) {
+		if !s.writeResponse(cw, rb, conn, rec, remote) {
 			return errRecordWrite
 		}
 		return nil
@@ -1644,7 +1647,7 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 					// intact; nothing was allocated). #1845 (CWE-770).
 					s.log.Warn("bolt: inbound decode memory budget exceeded",
 						slog.String("remote", remote))
-					if !s.writeResponse(cw, conn, &proto.Failure{
+					if !s.writeResponse(cw, rb, conn, &proto.Failure{
 						Code:    "Neo.TransientError.General.OutOfMemoryError",
 						Message: "server inbound decode memory limit reached; retry later",
 					}, remote) {
@@ -1667,7 +1670,7 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 				s.log.Warn("bolt: decode error",
 					slog.String("remote", remote),
 					slog.String("err", decErr.Error()))
-				if !s.writeResponse(cw, conn, &proto.Failure{
+				if !s.writeResponse(cw, rb, conn, &proto.Failure{
 					Code:    "Neo.ClientError.Request.Invalid",
 					Message: "malformed Bolt message",
 				}, remote) {
@@ -1702,7 +1705,7 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 				s.log.Error("bolt: handler error",
 					slog.String("remote", remote),
 					slog.String("err", handlerErr.Error()))
-				if !s.writeResponse(cw, conn, &proto.Failure{
+				if !s.writeResponse(cw, rb, conn, &proto.Failure{
 					Code: "Neo.DatabaseError.General.UnknownError",
 					// Route through sanitiseErr so this branch upholds the same
 					// no-internal-leak invariant as every other FAILURE path: a
@@ -1718,7 +1721,7 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 			// Send all response messages.
 			done := false
 			for _, resp := range responses {
-				if !s.writeResponse(cw, conn, resp, remote) {
+				if !s.writeResponse(cw, rb, conn, resp, remote) {
 					done = true
 					break
 				}
@@ -1837,11 +1840,11 @@ func (s *Server) flushOnTeardown(cw *proto.ChunkedWriter, conn net.Conn, remote 
 // writes one response, logging and returning false on a write error so the
 // caller tears the connection down. It centralises the write-deadline handling
 // the per-read deadline (now owned by the reader goroutine) no longer covers.
-func (s *Server) writeResponse(cw *proto.ChunkedWriter, conn net.Conn, msg any, remote string) bool {
+func (s *Server) writeResponse(cw *proto.ChunkedWriter, rb *respBuf, conn net.Conn, msg any, remote string) bool {
 	// Zero ConnTimeout CLEARS the write deadline rather than arming an immediate
 	// one; see readDeadlineAt.
 	_ = conn.SetWriteDeadline(readDeadlineAt(s.opts.ConnTimeout)) // a write error below tears the conn down anyway
-	if err := sendResponse(cw, msg); err != nil {
+	if err := sendResponse(cw, rb, msg); err != nil {
 		s.log.Warn("bolt: write error",
 			slog.String("remote", remote),
 			slog.String("err", err.Error()))
@@ -1875,48 +1878,64 @@ func decodeRequestBudgeted(src *bytes.Reader, budget *packstream.InboundBudget) 
 }
 
 // respBuf bundles a reusable encode buffer with the packstream Encoder
-// permanently bound to it. It is pooled so the hot per-message sendResponse path
-// does not allocate a fresh bytes.Buffer, Encoder, and internal bufio.Writer for
-// every Bolt response frame — every SUCCESS / RECORD / FAILURE goes through
-// sendResponse, so under a streaming PULL or a busy connection that is one
-// allocation set per row (#1518).
+// permanently bound to it, so the per-message sendResponse path does not
+// allocate a fresh bytes.Buffer, Encoder, and internal bufio.Writer for every
+// Bolt response frame — every SUCCESS / RECORD / FAILURE goes through
+// sendResponse, so under a streaming PULL that is one allocation set per row
+// (#1518).
+//
+// Ownership: each connection owns exactly one respBuf, created by handleConn
+// and dropped with the connection; there is no shared pool. A package-level
+// sync.Pool here allocated a fresh respBuf on every miss, and under the race
+// detector sync.Pool.Put drops one value in four by design, so a race-enabled
+// run allocated a new encoder for about one message in four (5.5 GB in the
+// internal/sim production profile, rmp #3171). Binding the encoder to the
+// connection is also what the reference Bolt implementations do: the
+// neo4j-go-driver keeps one chunker buffer and packer per connection
+// (neo4j/internal/bolt/bolt5.go, chunker.go), and the Neo4j server installs its
+// PackStream encoders per Netty channel (PackstreamStructEncoder,
+// ChunkFrameEncoder).
+//
+// Bound: one respBuf per live connection, so at most MaxConnections in total;
+// each retains its Encoder (with a 4 KiB bufio.Writer) and a byte buffer whose
+// capacity never exceeds maxRetainedRespBufCap after a message completes.
+//
+// Concurrency: a respBuf is NOT safe for concurrent use. It is used only by its
+// connection's single message-handling goroutine — the same goroutine that owns
+// the connection's ChunkedWriter, which is not concurrency-safe either.
 type respBuf struct {
 	enc *packstream.Encoder
 	buf bytes.Buffer
 }
 
-// maxPooledRespBufCap bounds the backing array a pooled respBuf may retain: a
-// single oversized RECORD (a large string/list property) must not pin a big
-// buffer in the pool indefinitely. Buffers that grew past this are dropped on
-// return and a fresh one is allocated on the next miss.
-const maxPooledRespBufCap = 64 << 10 // 64 KiB
-
-// respBufPool pools respBuf values across all connections. The Encoder wraps
-// &rb.buf for the lifetime of the respBuf; sendResponse resets both before each
-// use, so a respBuf returned after a mid-encode error is cleaned on next Get.
-var respBufPool = sync.Pool{
-	New: func() any {
-		rb := &respBuf{}
-		rb.enc = packstream.NewEncoder(&rb.buf)
-		return rb
-	},
+// newRespBuf returns a respBuf whose Encoder writes into its own buffer.
+func newRespBuf() *respBuf {
+	rb := &respBuf{}
+	rb.enc = packstream.NewEncoder(&rb.buf)
+	return rb
 }
 
-// sendResponse encodes a single proto response message and writes it as a
-// chunked Bolt message, reusing a pooled buffer+encoder (#1518).
-func sendResponse(cw *proto.ChunkedWriter, msg any) error {
-	//nolint:forcetypeassert // respBufPool is an unexported package-level sync.Pool whose New returns *respBuf, and every Put in this package passes *respBuf, so Get cannot yield another type
-	rb := respBufPool.Get().(*respBuf)
+// maxRetainedRespBufCap bounds the backing array a respBuf may retain between
+// messages: a single oversized RECORD (a large string/list property) must not
+// pin a big buffer for the rest of the connection's life. A buffer that grew
+// past this is released once its message is written, and the next message
+// starts from an empty buffer.
+const maxRetainedRespBufCap = 64 << 10 // 64 KiB
+
+// sendResponse encodes a single proto response message into rb and writes it
+// as a chunked Bolt message to cw. rb must be the calling connection's own
+// respBuf (#1518, #3171).
+func sendResponse(cw *proto.ChunkedWriter, rb *respBuf, msg any) error {
 	// Reset the encoder's internal bufio.Writer (discards any bytes left
 	// buffered by a prior mid-encode error) and clear the byte buffer.
 	rb.enc.Reset(&rb.buf)
 	rb.buf.Reset()
 	defer func() {
 		// WriteMessage below consumes buf.Bytes() synchronously, so the buffer
-		// is safe to reuse the moment sendResponse returns. Drop oversized
-		// buffers instead of pooling them to bound retained memory.
-		if rb.buf.Cap() <= maxPooledRespBufCap {
-			respBufPool.Put(rb)
+		// is free the moment sendResponse returns. Release an oversized backing
+		// array instead of retaining it to bound per-connection memory.
+		if rb.buf.Cap() > maxRetainedRespBufCap {
+			rb.buf = bytes.Buffer{}
 		}
 	}()
 	if rec, ok := msg.(*proto.Record); ok {
