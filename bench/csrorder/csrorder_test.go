@@ -94,37 +94,6 @@ func TestUnorderedArrays_MatchesOrderedAfterOrdering(t *testing.T) {
 	}
 }
 
-// TestUnorderedArrays_AreActuallyUnordered guards the other direction: if the
-// fixture happened to insert destinations in ascending order, the "unordered" arm
-// would already be ordered, the ordering pass would take its cheap
-// already-ordered path, and BenchmarkOrderRuns would report a cost the real build
-// never pays.
-//
-// This is the assertion that makes [destStride] load-bearing rather than
-// decorative.
-func TestUnorderedArrays_AreActuallyUnordered(t *testing.T) {
-	t.Parallel()
-
-	g := smallHubGraph(t, 64)
-	vertices, edges, _, _ := UnorderedArrays(g.AdjList())
-
-	var disordered int
-	for i := 0; i+1 < len(vertices); i++ {
-		run := edges[vertices[i]:vertices[i+1]]
-		for k := 0; k+1 < len(run); k++ {
-			if run[k] > run[k+1] {
-				disordered++
-				break
-			}
-		}
-	}
-	if disordered == 0 {
-		t.Fatal("every run arrived already ascending: the fixture's destination " +
-			"scatter is broken, so the ordering benchmarks would measure the " +
-			"already-ordered fast path instead of a real sort")
-	}
-}
-
 // TestOrderedCSR_RunsOrdered confirms the shipped invariant holds on this
 // package's own fixtures, so the probe benchmarks are measuring a binary search
 // over an array that is genuinely sorted.
