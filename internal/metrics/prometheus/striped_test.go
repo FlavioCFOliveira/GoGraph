@@ -19,6 +19,7 @@ package prometheus
 
 import (
 	"bytes"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -302,30 +303,80 @@ func TestExposition_IdenticalWhetherPromoted(t *testing.T) {
 // TestExposition_PromotedUnderConcurrencyMatchesTotals closes the loop between
 // the two halves: a series really promoted by real contention must expose the
 // same totals the emitters applied.
+//
+// # Why the goroutines run until promotion (rmp #3177)
+//
+// The probe promotes only when another goroutine writes inside its
+// load-to-swap window, so the test proves something only while its goroutines
+// actually overlap. A fixed 8,000 emissions each takes about a millisecond, and
+// on a loaded host the idle Ps' threads are not woken in that time: measured
+// under 14 CPU burners with -covermode=atomic, 6 of 40 runs had at most ONE
+// goroutine in the emission loop at any instant, and none of them promoted.
+// That is the engine being right, not wrong: contention that never happened was
+// not reported.
+//
+// So each goroutine emits until both series are promoted, bounded by
+// promoteBudget emissions; the scheduler gets as long as it needs to run the
+// goroutines side by side, and a probe that cannot fire (promotion disabled)
+// still exhausts the budget and fails. Once promoted, each goroutine emits
+// afterPromote more, so the shard half of the total carries real volume and
+// the exposition below checks both halves, not only the pre-promotion value.
 func TestExposition_PromotedUnderConcurrencyMatchesTotals(t *testing.T) {
 	const (
 		goroutines = 12
-		each       = 8000
+		// afterPromote is the per-goroutine volume emitted once both series
+		// are promoted, all of which lands on the shards.
+		afterPromote = 8000
+		// promoteBudget bounds the emissions one goroutine spends waiting
+		// for promotion: 64 times the volume that promoted on every one of
+		// 40 idle runs, so only a probe that cannot fire reaches it.
+		promoteBudget = 64 * 8000
+		// checkEvery spaces the promotion check, so the loop stays the
+		// emission loop the probe samples.
+		checkEvery = 64
 	)
 	r := New()
+	hc, hh := r.getOrCreateCounter("hot.counter"), r.getOrCreateHistogram("hot.hist")
+	promoted := func() bool { return hc.shards.Load() != nil && hh.shards.Load() != nil }
+
 	var wg sync.WaitGroup
-	for i := 0; i < goroutines; i++ {
+	start := make(chan struct{})
+	emitted := make([]int, goroutines)
+	for i := range goroutines {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for j := 0; j < each; j++ {
+			<-start
+			n := 0
+			for n < promoteBudget && (n%checkEvery != 0 || !promoted()) {
 				r.IncCounter("hot.counter", 2)
 				r.ObserveLatency("hot.hist", time.Millisecond)
+				n++
 			}
+			if promoted() {
+				for range afterPromote {
+					r.IncCounter("hot.counter", 2)
+					r.ObserveLatency("hot.hist", time.Millisecond)
+				}
+				n += afterPromote
+			}
+			emitted[i] = n
 		}()
 	}
+	close(start)
 	wg.Wait()
 
-	if s := r.getOrCreateCounter("hot.counter").shards.Load(); s == nil {
-		t.Error("counter was never promoted despite 12 goroutines contending; the contention signal did not fire")
+	total := 0
+	for _, n := range emitted {
+		total += n
 	}
-	if s := r.getOrCreateHistogram("hot.hist").shards.Load(); s == nil {
-		t.Error("histogram was never promoted despite 12 goroutines contending; the contention signal did not fire")
+	if hc.shards.Load() == nil {
+		t.Errorf("counter was never promoted despite %d goroutines contending over %d emissions; the contention signal did not fire",
+			goroutines, total)
+	}
+	if hh.shards.Load() == nil {
+		t.Errorf("histogram was never promoted despite %d goroutines contending over %d emissions; the contention signal did not fire",
+			goroutines, total)
 	}
 	var buf bytes.Buffer
 	if err := r.WriteText(&buf); err != nil {
@@ -333,14 +384,15 @@ func TestExposition_PromotedUnderConcurrencyMatchesTotals(t *testing.T) {
 	}
 	out := buf.String()
 	for _, want := range []string{
-		"hot_counter 192000",   // 12 * 8000 * 2
-		"hot_hist_count 96000", // 12 * 8000
-		`hot_hist_bucket{le="+Inf"} 96000`,
+		fmt.Sprintf("hot_counter %d\n", 2*total),
+		fmt.Sprintf("hot_hist_count %d\n", total),
+		fmt.Sprintf("hot_hist_bucket{le=\"+Inf\"} %d\n", total),
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("exposition missing %q; got:\n%s", want, out)
 		}
 	}
+	t.Logf("%d emissions in total, %d of them after promotion", total, goroutines*afterPromote)
 }
 
 // TestShardIndex_SpreadsAcrossShards is the guard that a wrong [minStackShift]
