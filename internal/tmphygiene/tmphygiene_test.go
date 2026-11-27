@@ -917,18 +917,60 @@ func TestTempArea_VolumeHasRoomForTheGate(t *testing.T) {
 	t.Logf("repository volume %s: %.2f GiB free (floor %.2f GiB)",
 		root, float64(free)/(1<<30), float64(gateFreeBytesFloor)/(1<<30))
 
-	if free < gateFreeBytesFloor {
-		t.Errorf("only %.2f GiB free on the volume holding the repository %s; the coverage gate needs at least %.2f GiB.\n\n"+
-			"READ ANY WAL DURABILITY FAILURE IN THIS RUN AS ENVIRONMENTAL. On a full volume "+
-			"fsync fails with ENOSPC and store/wal correctly refuses to acknowledge the write, "+
-			"reporting a poisoned writer that discarded its un-synced suffix. That message is "+
-			"identical to the one a genuine durability defect produces, and in rmp #2527 it "+
-			"turned seventeen red packages into a suspected data-loss bug. Free space first, "+
-			"then re-read the failures.\n\n"+
-			"The floor is what scripts/cover_gate.sh writes in the repository root: up to three "+
-			"copies each of cover.out (~607 MiB) and cover.lib.out (~476 MiB) while publishing "+
-			"them, ~3.2 GiB.",
-			float64(free)/(1<<30), root, float64(gateFreeBytesFloor)/(1<<30))
+	if err := gateRoomError(root, free); err != nil {
+		t.Error(err)
+	}
+}
+
+// gateRoomError is the decision of [TestTempArea_VolumeHasRoomForTheGate]: nil
+// when free bytes on the volume holding root reach [gateFreeBytesFloor], and the
+// diagnostic otherwise. It is separate from the statfs read so that
+// [TestGateRoomError_FailsBelowTheFloor] can prove the gate fails on a short
+// volume without filling one (rmp #3076).
+func gateRoomError(root string, free uint64) error {
+	if free >= gateFreeBytesFloor {
+		return nil
+	}
+	return fmt.Errorf("only %.2f GiB free on the volume holding the repository %s; the coverage gate needs at least %.2f GiB.\n\n"+
+		"READ ANY WAL DURABILITY FAILURE IN THIS RUN AS ENVIRONMENTAL. On a full volume "+
+		"fsync fails with ENOSPC and store/wal correctly refuses to acknowledge the write, "+
+		"reporting a poisoned writer that discarded its un-synced suffix. That message is "+
+		"identical to the one a genuine durability defect produces, and in rmp #2527 it "+
+		"turned seventeen red packages into a suspected data-loss bug. Free space first, "+
+		"then re-read the failures.\n\n"+
+		"The floor is what scripts/cover_gate.sh writes in the repository root: up to three "+
+		"copies each of cover.out (~607 MiB) and cover.lib.out (~476 MiB) while publishing "+
+		"them, ~3.2 GiB.",
+		float64(free)/(1<<30), root, float64(gateFreeBytesFloor)/(1<<30))
+}
+
+// TestGateRoomError_FailsBelowTheFloor is the negative case of the free-space
+// gate (rmp #3076). The gate measures the repository volume, which on a working
+// host is far above the floor, so the live test alone never shows that the gate
+// can fail. This pins the boundary: one byte short of the floor fails and the
+// floor itself passes.
+func TestGateRoomError_FailsBelowTheFloor(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name     string
+		free     uint64
+		wantFail bool
+	}{
+		{"an empty volume fails", 0, true},
+		{"one byte below the floor fails", gateFreeBytesFloor - 1, true},
+		{"exactly the floor passes", gateFreeBytesFloor, false},
+		{"far above the floor passes", 64 << 30, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			err := gateRoomError("/repo", tc.free)
+			if gotFail := err != nil; gotFail != tc.wantFail {
+				t.Fatalf("gateRoomError(free=%d) = %v, want failure=%v (floor %d)",
+					tc.free, err, tc.wantFail, uint64(gateFreeBytesFloor))
+			}
+		})
 	}
 }
 
