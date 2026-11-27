@@ -582,7 +582,9 @@ func parsePropLiteralDeferred(s string) ([]propLiteral, error) {
 			return nil, fmt.Errorf("missing ':' in map item %q", part)
 		}
 		key := strings.TrimSpace(part[:colonIdx])
-		key = strings.Trim(key, "`")
+		// key is already the decoded name: the map string is MapLiteral.String(),
+		// whose keys the parser unescaped once (unescapeSymbolicName). Stripping
+		// backticks again removed ones that belong to the name (rmp #3179).
 		valStr := strings.TrimSpace(part[colonIdx+1:])
 
 		if strings.HasPrefix(valStr, "$") {
@@ -813,7 +815,9 @@ func parsePropLiteralWithParamsCtx(s string, params map[string]expr.Value, merge
 			return nil, fmt.Errorf("missing ':' in map item %q", part)
 		}
 		key := strings.TrimSpace(part[:colonIdx])
-		key = strings.Trim(key, "`")
+		// key is already the decoded name: the map string is MapLiteral.String(),
+		// whose keys the parser unescaped once (unescapeSymbolicName). Stripping
+		// backticks again removed ones that belong to the name (rmp #3179).
 		valStr := strings.TrimSpace(part[colonIdx+1:])
 
 		pv, err := parsePropValueWithParams(valStr, params)
