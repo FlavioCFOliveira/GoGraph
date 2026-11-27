@@ -42,7 +42,7 @@ func bestOf(tb testing.TB, eng *cypher.Engine, q string, reps int) time.Duration
 		if err != nil {
 			tb.Fatalf("Run(%q): %v", q, err)
 		}
-		for res.Next() { //nolint:revive // intentional full drain
+		for res.Next() { // intentional full drain
 		}
 		if err := res.Err(); err != nil {
 			tb.Fatalf("Err(%q): %v", q, err)

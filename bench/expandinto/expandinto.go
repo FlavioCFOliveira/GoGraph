@@ -70,42 +70,23 @@ const OpenControlQuery = `MATCH (a:P)-[:K]->(b:P)-[:K]->(c:P) RETURN count(*) AS
 // false for the pure-waste worst case (the audit's own fixture) and true for a
 // fixture that also emits rows.
 func SeedRing(n, degree int, mutual bool) (*lpg.Graph[string, float64], error) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	s := seeder{g: lpg.New[string, float64](adjlist.Config{})}
 	keys := make([]string, n)
 	for i := 0; i < n; i++ {
 		k := "n" + itoa(i)
 		keys[i] = k
-		if err := g.AddNode(k); err != nil {
-			return nil, fmt.Errorf("AddNode(%s): %w", k, err)
-		}
-		if err := g.SetNodeLabel(k, "P"); err != nil {
-			return nil, fmt.Errorf("SetNodeLabel(%s): %w", k, err)
-		}
-		if err := g.SetNodeProperty(k, "i", lpg.Int64Value(int64(i))); err != nil {
-			return nil, fmt.Errorf("SetNodeProperty(%s): %w", k, err)
-		}
+		s.node(k, "P")
+		s.intProperty(k, "i", int64(i))
 	}
 	for i := 0; i < n; i++ {
 		for d := 1; d <= degree; d++ {
-			j := (i + d) % n
-			if err := g.AddEdge(keys[i], keys[j], 1.0); err != nil {
-				return nil, fmt.Errorf("AddEdge(%s->%s): %w", keys[i], keys[j], err)
-			}
-			if err := g.SetEdgeLabel(keys[i], keys[j], "K"); err != nil {
-				return nil, err
-			}
+			s.edge(keys[i], keys[(i+d)%n], "K")
 		}
 		if mutual {
-			j := (i - 1 + n) % n
-			if err := g.AddEdge(keys[i], keys[j], 1.0); err != nil {
-				return nil, fmt.Errorf("AddEdge back(%s->%s): %w", keys[i], keys[j], err)
-			}
-			if err := g.SetEdgeLabel(keys[i], keys[j], "K"); err != nil {
-				return nil, err
-			}
+			s.edge(keys[i], keys[(i-1+n)%n], "K")
 		}
 	}
-	return g, nil
+	return s.result()
 }
 
 // SeedReverseHub builds the anchor-swap fixture: one :Hub node with hubOut
@@ -117,50 +98,78 @@ func SeedRing(n, degree int, mutual bool) (*lpg.Graph[string, float64], error) {
 // the price of scanning nLeaf nodes and probing the Hub's forward range for that
 // edge. Before #2150 that re-rooting was vetoed for being reverse-introducing.
 func SeedReverseHub(hubOut, nLeaf int) (*lpg.Graph[string, float64], error) {
-	g := lpg.New[string, float64](adjlist.Config{})
-	if err := g.AddNode("hub"); err != nil {
-		return nil, fmt.Errorf("AddNode(hub): %w", err)
-	}
-	if err := g.SetNodeLabel("hub", "Hub"); err != nil {
-		return nil, fmt.Errorf("SetNodeLabel(Hub): %w", err)
-	}
-	if err := g.SetNodeProperty("hub", "tag", lpg.Int64Value(0)); err != nil {
-		return nil, fmt.Errorf("SetNodeProperty(tag): %w", err)
-	}
+	s := seeder{g: lpg.New[string, float64](adjlist.Config{})}
+	s.node("hub", "Hub")
+	s.intProperty("hub", "tag", 0)
 	for i := 0; i < hubOut-1; i++ {
 		k := "o" + itoa(i)
-		if err := g.AddNode(k); err != nil {
-			return nil, fmt.Errorf("AddNode(%s): %w", k, err)
-		}
-		if err := g.SetNodeLabel(k, "Other"); err != nil {
-			return nil, fmt.Errorf("SetNodeLabel(Other): %w", err)
-		}
-		if err := g.AddEdge("hub", k, 1.0); err != nil {
-			return nil, fmt.Errorf("AddEdge(hub->%s): %w", k, err)
-		}
-		if err := g.SetEdgeLabel("hub", k, "R"); err != nil {
-			return nil, err
-		}
+		s.node(k, "Other")
+		s.edge("hub", k, "R")
 	}
 	for i := 0; i < nLeaf; i++ {
 		k := "l" + itoa(i)
-		if err := g.AddNode(k); err != nil {
-			return nil, fmt.Errorf("AddNode(%s): %w", k, err)
-		}
-		if err := g.SetNodeLabel(k, "Leaf"); err != nil {
-			return nil, fmt.Errorf("SetNodeLabel(Leaf): %w", err)
-		}
-		if err := g.SetNodeProperty(k, "i", lpg.Int64Value(int64(i))); err != nil {
-			return nil, fmt.Errorf("SetNodeProperty(i): %w", err)
-		}
+		s.node(k, "Leaf")
+		s.intProperty(k, "i", int64(i))
 	}
-	if err := g.AddEdge("hub", "l0", 1.0); err != nil {
-		return nil, fmt.Errorf("AddEdge(hub->l0): %w", err)
+	s.edge("hub", "l0", "R")
+	return s.result()
+}
+
+// seeder writes a fixture into g one lpg call at a time and keeps the first
+// error, so each call's error wrapping exists once rather than at every call
+// site. After an error every later call is a no-op, and result reports that
+// error. The calls, and their order, are exactly those the seed functions made
+// before the helper existed; on success the graph is identical. A seeder is
+// not safe for concurrent use.
+type seeder struct {
+	g   *lpg.Graph[string, float64]
+	err error
+}
+
+// node adds key with label.
+func (s *seeder) node(key, label string) {
+	if s.err != nil {
+		return
 	}
-	if err := g.SetEdgeLabel("hub", "l0", "R"); err != nil {
-		return nil, err
+	if err := s.g.AddNode(key); err != nil {
+		s.err = fmt.Errorf("AddNode(%s): %w", key, err)
+		return
 	}
-	return g, nil
+	if err := s.g.SetNodeLabel(key, label); err != nil {
+		s.err = fmt.Errorf("SetNodeLabel(%s, %s): %w", key, label, err)
+	}
+}
+
+// intProperty sets the integer property name of key to v.
+func (s *seeder) intProperty(key, name string, v int64) {
+	if s.err != nil {
+		return
+	}
+	if err := s.g.SetNodeProperty(key, name, lpg.Int64Value(v)); err != nil {
+		s.err = fmt.Errorf("SetNodeProperty(%s, %s): %w", key, name, err)
+	}
+}
+
+// edge adds the directed edge src->dst with weight 1 and relationship type label.
+func (s *seeder) edge(src, dst, label string) {
+	if s.err != nil {
+		return
+	}
+	if err := s.g.AddEdge(src, dst, 1.0); err != nil {
+		s.err = fmt.Errorf("AddEdge(%s->%s): %w", src, dst, err)
+		return
+	}
+	if err := s.g.SetEdgeLabel(src, dst, label); err != nil {
+		s.err = fmt.Errorf("SetEdgeLabel(%s->%s, %s): %w", src, dst, label, err)
+	}
+}
+
+// result returns the seeded graph, or nil and the first error.
+func (s *seeder) result() (*lpg.Graph[string, float64], error) {
+	if s.err != nil {
+		return nil, s.err
+	}
+	return s.g, nil
 }
 
 // SwapQuery is the single-edge pattern whose cheaper anchor requires a reverse
@@ -185,7 +194,9 @@ const SwapQuery = `MATCH (a:Hub)-[:R]->(b:Leaf) RETURN a.tag AS at, b.i AS bi`
 // tiny non-zero value and the division returns a finite, entirely plausible 0.25.
 // A harness that reports a confident number for an undefined quantity is precisely
 // the failure this package's comments warn about, so the degenerate case is
-// rejected on the inputs instead.
+// rejected on the inputs instead. Distinct means distinct in x = log(degree), not
+// as integers: degrees 2^53 and 2^53+1 differ as ints but share one float64, and
+// an integer comparison let them through to a finite exponent.
 func FitExponent(degrees []int, costs []float64) float64 {
 	if len(degrees) != len(costs) || len(degrees) < 2 {
 		return math.NaN()
@@ -193,14 +204,15 @@ func FitExponent(degrees []int, costs []float64) float64 {
 	var sx, sy, sxx, sxy float64
 	n := float64(len(degrees))
 	distinct := false
+	x0 := math.Log(float64(degrees[0]))
 	for i, d := range degrees {
 		if d <= 0 || costs[i] <= 0 {
 			return math.NaN()
 		}
-		if d != degrees[0] {
+		x, y := math.Log(float64(d)), math.Log(costs[i])
+		if x != x0 {
 			distinct = true
 		}
-		x, y := math.Log(float64(d)), math.Log(costs[i])
 		sx += x
 		sy += y
 		sxx += x * x
