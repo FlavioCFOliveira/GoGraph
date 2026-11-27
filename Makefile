@@ -199,6 +199,18 @@ export SOFT_BUDGET HARD_BUDGET PKG_HARD_BUDGET_OVERRIDES
 # same assertions run and ASSERT in `make test-timing`, which `ci` invokes.
 # The variable is exported by presence, not value, so an empty expansion cannot
 # silently re-enable a gate under load.
+# `test-short`, and therefore the per-push `make ci` gate, tests every package
+# except the examples. The examples are exercise harnesses
+# and usage simulators outside the module (CLAUDE.md, "Examples"); they cost about
+# a third of the gate's package time and add nothing to the module's own
+# correctness gates, so they run deliberately through `make test-examples`, with
+# the same flags and the same per-package budget (rmp #2618). The rationale and
+# measurements are in docs/test-layers.md. The filter is written inside the
+# test-short recipe, so `go list` runs only when that target runs and the recipe
+# still names $(PACKAGES), which internal/scriptgate requires of it.
+MODULE_PATH   := github.com/FlavioCFOliveira/GoGraph
+EXAMPLES_PKGS := ./examples/...
+
 .PHONY: test-short
 # The pipe carries the per-package cost budget. The script echoes the go test
 # output through VERBATIM, so what the developer sees is unchanged, and it reads
@@ -210,8 +222,15 @@ export SOFT_BUDGET HARD_BUDGET PKG_HARD_BUDGET_OVERRIDES
 # the 3.81 macOS ships it was inert, this pipeline reported the budget script's
 # status alone, and a real `FAIL` read as exit 0 (rmp #2672). `shell-guard` is a
 # prerequisite of this target so that regime cannot return unnoticed.
-test-short: shell-guard ## [layer: short]   local default — race detector, no build tags, per-package cost budget (SHORT_TIMEOUT/SOFT_BUDGET/HARD_BUDGET overridable)
-	GOGRAPH_PARALLEL_SUITE=1 $(GO) test $(RACE_FLAGS) -count=1 -timeout=$(SHORT_TIMEOUT) $(PACKAGES) | bash scripts/pkg_time_budget.sh
+test-short: shell-guard ## [layer: short]   local default — every package but ./examples/... (see test-examples), race detector, no build tags, per-package cost budget (SHORT_TIMEOUT/SOFT_BUDGET/HARD_BUDGET overridable)
+	GOGRAPH_PARALLEL_SUITE=1 $(GO) test $(RACE_FLAGS) -count=1 -timeout=$(SHORT_TIMEOUT) $(filter-out $(MODULE_PATH)/examples/%,$(shell $(GO) list $(PACKAGES))) | bash scripts/pkg_time_budget.sh
+
+# test-examples runs the examples' short layer exactly as test-short ran it before
+# they left the per-push gate (rmp #2618): race detector, GOGRAPH_PARALLEL_SUITE,
+# SHORT_TIMEOUT and the per-package cost budget. It is NOT a member of `ci`.
+.PHONY: test-examples
+test-examples: shell-guard ## [layer: short]   the examples (./examples/...), outside the per-push gate — race detector, per-package cost budget; run deliberately
+	GOGRAPH_PARALLEL_SUITE=1 $(GO) test $(RACE_FLAGS) -count=1 -timeout=$(SHORT_TIMEOUT) $(EXAMPLES_PKGS) | bash scripts/pkg_time_budget.sh
 
 # TIMING_PKGS are the packages holding short-layer assertions whose subject is a
 # duration, a throughput, or a ratio of them. The full inventory, with the

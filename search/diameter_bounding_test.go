@@ -276,13 +276,17 @@ func TestDiameterCtx_BoundingMatchesOracle(t *testing.T) {
 	t.Logf("%d graph cases, %d with a mid-run cancellation", cases.Load(), midRun.Load())
 }
 
-// TestDiameterCtx_BoundingFixedSeeds2000 checks fixed seeds 1-32 at 2000
-// vertices against the oracle. 2000 vertices clears
-// diameterParallelMinComponent on connected shapes, so DiameterCtx's own
-// worker selection takes the batched arm.
+// TestDiameterCtx_BoundingFixedSeeds2000 checks fixed seeds 1-32 at 1100
+// vertices against the oracle. boundingDiameters takes the batched arm when
+// more than diameterParallelMinComponent candidates survive the seed sweep,
+// and that sweep removes only the seed, so the arm needs a seed component of
+// at least diameterParallelMinComponent+1 vertices. 1100 clears it on every
+// connected shape (asserted below), while the all-pairs oracle, which
+// dominates this test's cost, grows with n times the edge count. The name
+// keeps its historical size.
 func TestDiameterCtx_BoundingFixedSeeds2000(t *testing.T) {
 	t.Parallel()
-	const n = 2000
+	const n = 1100
 	for seed := uint64(1); seed <= 32; seed++ {
 		r := rand.New(rand.NewPCG(seed, 2000)) //nolint:gosec // deterministic test RNG
 		g := &diameterTestGraph{n: n, deadLow: seed%5 == 0}
@@ -297,8 +301,42 @@ func TestDiameterCtx_BoundingFixedSeeds2000(t *testing.T) {
 			diameterShape(g, 6, n, r, 0.002) // bridged dense communities
 		}
 		c := g.build(t)
+		if seed%4 != 0 { // connected shapes: DiameterCtx must take the batched arm
+			if comp := seedComponentOrder(c); comp-1 < diameterParallelMinComponent {
+				t.Fatalf("seed %d (%s): seed component has %d vertices, so %d candidates survive "+
+					"the seed sweep, below diameterParallelMinComponent (%d): the batched arm is not exercised",
+					seed, g.shapeTag, comp, comp-1, diameterParallelMinComponent)
+			}
+		}
 		checkDiameterCase(t, c, int(seed%7)+1, g.shapeTag)
 	}
+}
+
+// seedComponentOrder returns the vertex count of the component holding the
+// lowest NodeID with an outgoing edge (boundingDiameters' seed), or 0 when
+// the graph has no edge.
+func seedComponentOrder(c *csr.CSR[struct{}]) int {
+	n := int(c.MaxNodeID())
+	verts, edges := c.VerticesSlice(), c.EdgesSlice()
+	for s := 0; s < n; s++ {
+		if verts[s+1] == verts[s] {
+			continue
+		}
+		seen := make([]bool, n)
+		seen[s] = true
+		queue := append(make([]int, 0, n), s)
+		for h := 0; h < len(queue); h++ {
+			v := queue[h]
+			for k := verts[v]; k < verts[v+1]; k++ {
+				if w := int(edges[k]); !seen[w] {
+					seen[w] = true
+					queue = append(queue, w)
+				}
+			}
+		}
+		return len(queue)
+	}
+	return 0
 }
 
 // TestDiameterCtx_ParallelBatchStillExact runs the batched worker arm on a

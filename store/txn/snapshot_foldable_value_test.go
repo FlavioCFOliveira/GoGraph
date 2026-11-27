@@ -10,6 +10,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/testlayers"
 	"github.com/FlavioCFOliveira/GoGraph/store/snapshot"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
@@ -169,14 +170,14 @@ func TestSnapshotValueCapAgreement_2750(t *testing.T) {
 func TestCheckSnapshotFoldableLen_Boundary_2750(t *testing.T) {
 	t.Parallel()
 
-	if err := checkSnapshotFoldableLen("probe", 0); err != nil {
+	if err := checkSnapshotFoldableLen("probe", 0, maxSnapshotValueLen); err != nil {
 		t.Fatalf("checkSnapshotFoldableLen(0) = %v, want nil", err)
 	}
-	if err := checkSnapshotFoldableLen("probe", maxSnapshotValueLen); err != nil {
+	if err := checkSnapshotFoldableLen("probe", maxSnapshotValueLen, maxSnapshotValueLen); err != nil {
 		t.Fatalf("over-restricted: a value of exactly maxSnapshotValueLen (%d) was refused: %v",
 			maxSnapshotValueLen, err)
 	}
-	err := checkSnapshotFoldableLen("probe", maxSnapshotValueLen+1)
+	err := checkSnapshotFoldableLen("probe", maxSnapshotValueLen+1, maxSnapshotValueLen)
 	if err == nil {
 		t.Fatalf("checkSnapshotFoldableLen(%d) = nil; store/snapshot's ReadProperties "+
 			"refuses that length, so the value could never be folded", maxSnapshotValueLen+1)
@@ -189,34 +190,90 @@ func TestCheckSnapshotFoldableLen_Boundary_2750(t *testing.T) {
 	}
 }
 
+// testValueCap is the property-value fold bound the short-layer wiring tests
+// inject (rmp #3169). The comparison under test is the one production applies
+// at maxSnapshotValueLen; only the limit differs.
+const testValueCap = 64
+
 // TestCommitRefusesUnfoldableValue_2750 is the wiring proof: the guard is
-// reached from Commit, and a value in the window #2750 named — above
-// store/snapshot's 1 GiB cap, below the WAL prefix's 4 GiB — is refused there
-// with the typed sentinel instead of being made durable.
+// reached from Commit, and a value above the fold bound is refused there with
+// the typed sentinel instead of being made durable. It runs at testValueCap;
+// [TestCommitRefusesUnfoldableValue_ProductionCap_2750] runs the same body at
+// maxSnapshotValueLen in the soak layer (rmp #3169).
 //
-// # Why this fixture costs almost nothing
+// At the injected cap a neutralised guard lets the 65-byte value commit, so the
+// test fails on the err == nil branch at once.
+func TestCommitRefusesUnfoldableValue_2750(t *testing.T) {
+	t.Parallel()
+	commitRefusesUnfoldableValue(t, testValueCap)
+}
+
+// TestCommitRefusesUnfoldableEdgeValue_2750 is
+// [TestCommitRefusesUnfoldableValue_2750] for the edge-property encoder, which
+// is a separate call site of checkFoldablePropertyValue and would otherwise be
+// unguarded evidence.
+func TestCommitRefusesUnfoldableEdgeValue_2750(t *testing.T) {
+	t.Parallel()
+	commitRefusesUnfoldableEdgeValue(t, testValueCap)
+}
+
+// TestCommitRefusesUnfoldableValue_ProductionCap_2750 runs both wiring proofs at
+// the PRODUCTION bound, through a store whose cap is left at its default, so
+// the value is in the window #2750 named — above store/snapshot's 1 GiB cap,
+// below the WAL prefix's 4 GiB.
 //
-// The value is a []byte of maxSnapshotValueLen+1 that is never written to.
+// # Why it is in the soak layer
+//
+// The value is a []byte of maxSnapshotValueLen+1 that the code never writes to:
 // snapshotEncodedScalarLen reads only its len, and the refusal happens before
-// encodePropertyValue appends a single byte of it, so the pages are never
-// faulted in: the allocation is 1 GiB of address space and a few pages of RSS.
-// Removing the guard is what makes it expensive — the encoder then copies the
-// whole gigabyte into the WAL scratch buffer before wal.Encode rejects the
-// assembled frame.
+// appendPropertyValue touches a byte of it. It was documented as costing
+// address space only, but inside the package's parallel suite the runtime
+// zeroes such a span when it serves it from reused heap memory, and the two
+// tests together drove store/txn's short-layer peak RSS past 1.3 GiB (measured,
+// rmp #3169).
 //
 // # What it looks like without the fix
 //
 // Before the guard this commit did not fail with ErrFieldTooLong. It failed with
 // wal.ErrFrameTooLarge — the WAL's own frame ceiling, reached only because this
 // particular value is a scalar and its op frame is 17-odd bytes larger than the
-// value. That is why this assertion is on the SENTINEL and not merely on
+// value. That is why the assertion is on the SENTINEL and not merely on
 // "an error": the refusal has to come from the bound that knows about the
 // checkpoint format, not from an unrelated ceiling that happens to sit nearby
 // and does not cover the list case at all.
-func TestCommitRefusesUnfoldableValue_2750(t *testing.T) {
+func TestCommitRefusesUnfoldableValue_ProductionCap_2750(t *testing.T) {
+	testlayers.RequireSoak(t)
+
+	t.Run("node", func(t *testing.T) { commitRefusesUnfoldableValue(t, maxSnapshotValueLen) })
+	t.Run("edge", func(t *testing.T) { commitRefusesUnfoldableEdgeValue(t, maxSnapshotValueLen) })
+}
+
+// TestSnapshotValueCapDefault_3169 pins that every Store constructor leaves the
+// production property-value bound in force: the short-layer wiring tests run at
+// an injected cap, so this is what proves the shipped guard still binds at
+// maxSnapshotValueLen.
+func TestSnapshotValueCapDefault_3169(t *testing.T) {
 	t.Parallel()
 
-	st, cleanup := newFoldableTestStore(t)
+	g := lpg.New[string, float64](adjlist.Config{})
+	opts := Options[string, float64]{Codec: NewStringCodec(), WeightCodec: NewFloat64WeightCodec()}
+	for name, st := range map[string]*Store[string, float64]{
+		"NewStoreWithCodec":         NewStoreWithCodec[string, float64](g, nil, NewStringCodec()),
+		"NewStoreWithCodecCapped":   NewStoreWithCodecCapped[string, float64](g, nil, NewStringCodec(), 8),
+		"NewStoreWithOptions":       NewStoreWithOptions(g, nil, opts),
+		"NewStoreWithOptionsCapped": NewStoreWithOptionsCapped(g, nil, opts, 8),
+		"NewReadOnlyStore":          NewReadOnlyStore(g, opts),
+	} {
+		if got := st.snapshotValueCap(); got != maxSnapshotValueLen {
+			t.Errorf("%s: snapshotValueCap() = %d, want the production bound %d", name, got, maxSnapshotValueLen)
+		}
+	}
+}
+
+// commitRefusesUnfoldableValue is the body of
+// [TestCommitRefusesUnfoldableValue_2750] at the given bound.
+func commitRefusesUnfoldableValue(t *testing.T, limit int64) {
+	st, cleanup := newFoldableTestStore(t, limit)
 	defer cleanup()
 
 	tx := st.Begin()
@@ -227,10 +284,8 @@ func TestCommitRefusesUnfoldableValue_2750(t *testing.T) {
 		t.Fatalf("commit node: %v", err)
 	}
 
-	// One byte over the cap store/snapshot's ReadProperties enforces, and well
-	// under the 4 GiB the WAL's uint32 prefix could express: squarely inside the
-	// window rmp #2750 named.
-	unfoldable := make([]byte, maxSnapshotValueLen+1)
+	// One byte over the bound.
+	unfoldable := make([]byte, limit+1)
 
 	tx2 := st.Begin()
 	if err := tx2.SetNodeProperty("n", "p", lpg.BytesValue(unfoldable)); err != nil {
@@ -239,10 +294,10 @@ func TestCommitRefusesUnfoldableValue_2750(t *testing.T) {
 	}
 	err := tx2.Commit()
 	if err == nil {
-		t.Fatalf("Commit ACCEPTED a %d-byte property value. store/snapshot's ReadProperties "+
-			"caps a value at %d, so CaptureGraph would refuse it on every checkpoint, the WAL "+
-			"prefix would never be truncated, and the WAL would grow without bound for as long "+
-			"as the value lived in the graph (rmp #2750)", len(unfoldable), maxSnapshotValueLen)
+		t.Fatalf("Commit ACCEPTED a %d-byte property value against a %d bound. store/snapshot's "+
+			"ReadProperties refuses such a value, so CaptureGraph would refuse it on every "+
+			"checkpoint, the WAL prefix would never be truncated, and the WAL would grow without "+
+			"bound for as long as the value lived in the graph (rmp #2750)", len(unfoldable), limit)
 	}
 	if !errors.Is(err, ErrFieldTooLong) {
 		t.Fatalf("Commit refused with %v, which does not wrap ErrFieldTooLong. The refusal must "+
@@ -255,11 +310,11 @@ func TestCommitRefusesUnfoldableValue_2750(t *testing.T) {
 	}
 
 	// Control: the SAME store still takes an ordinary value, so the guard bounds
-	// rather than blocks. A scalar at exactly maxSnapshotValueLen is deliberately
-	// NOT the control here — it passes this bound and is then refused by
-	// wal.Encode's frame ceiling, because the op frame carries the value plus its
-	// framing. The at-cap control that CAN commit is a list, and it is in the
-	// soak test.
+	// rather than blocks. At the production bound a scalar at exactly
+	// maxSnapshotValueLen is deliberately NOT the control — it passes this bound
+	// and is then refused by wal.Encode's frame ceiling, because the op frame
+	// carries the value plus its framing. The at-cap control that CAN commit is a
+	// list, and it is in the soak test.
 	tx3 := st.Begin()
 	if err := tx3.SetNodeProperty("n", "p", lpg.BytesValue([]byte("ordinary"))); err != nil {
 		t.Fatalf("control SetNodeProperty: %v", err)
@@ -267,16 +322,25 @@ func TestCommitRefusesUnfoldableValue_2750(t *testing.T) {
 	if err := tx3.Commit(); err != nil {
 		t.Fatalf("over-restricted: an ordinary value was refused after the guard was added: %v", err)
 	}
+
+	// Below the production bound the at-cap scalar fits in a WAL frame, so the
+	// boundary is pinned through Commit as well: a value of exactly limit bytes
+	// commits (rmp #3169).
+	if limit < maxSnapshotValueLen {
+		tx4 := st.Begin()
+		if err := tx4.SetNodeProperty("n", "p", lpg.BytesValue(make([]byte, limit))); err != nil {
+			t.Fatalf("at-cap SetNodeProperty: %v", err)
+		}
+		if err := tx4.Commit(); err != nil {
+			t.Fatalf("over-restricted: a value of exactly the %d-byte bound was refused: %v", limit, err)
+		}
+	}
 }
 
-// TestCommitRefusesUnfoldableEdgeValue_2750 is
-// [TestCommitRefusesUnfoldableValue_2750] for the edge-property encoder, which
-// is a separate call site of encodePropertyValue and would otherwise be
-// unguarded evidence.
-func TestCommitRefusesUnfoldableEdgeValue_2750(t *testing.T) {
-	t.Parallel()
-
-	st, cleanup := newFoldableTestStore(t)
+// commitRefusesUnfoldableEdgeValue is the body of
+// [TestCommitRefusesUnfoldableEdgeValue_2750] at the given bound.
+func commitRefusesUnfoldableEdgeValue(t *testing.T, limit int64) {
+	st, cleanup := newFoldableTestStore(t, limit)
 	defer cleanup()
 
 	tx := st.Begin()
@@ -287,15 +351,15 @@ func TestCommitRefusesUnfoldableEdgeValue_2750(t *testing.T) {
 		t.Fatalf("commit edge: %v", err)
 	}
 
-	unfoldable := make([]byte, maxSnapshotValueLen+1)
+	unfoldable := make([]byte, limit+1)
 	tx2 := st.Begin()
 	if err := tx2.SetEdgeProperty("a", "b", "p", lpg.BytesValue(unfoldable)); err != nil {
 		t.Fatalf("SetEdgeProperty refused while staging: %v", err)
 	}
 	err := tx2.Commit()
 	if err == nil {
-		t.Fatalf("Commit ACCEPTED a %d-byte EDGE property value; the snapshot caps it at %d (rmp #2750)",
-			len(unfoldable), maxSnapshotValueLen)
+		t.Fatalf("Commit ACCEPTED a %d-byte EDGE property value against a %d bound (rmp #2750)",
+			len(unfoldable), limit)
 	}
 	if !errors.Is(err, ErrFieldTooLong) {
 		t.Fatalf("edge-property refusal %v does not wrap ErrFieldTooLong (rmp #2750)", err)
@@ -303,8 +367,10 @@ func TestCommitRefusesUnfoldableEdgeValue_2750(t *testing.T) {
 }
 
 // newFoldableTestStore returns a WAL-backed store over a temporary directory,
-// with the WAL closed by the returned cleanup.
-func newFoldableTestStore(t *testing.T) (*Store[string, float64], func()) {
+// with the WAL closed by the returned cleanup, enforcing limit as its
+// property-value fold bound. At maxSnapshotValueLen it leaves valueCap unset,
+// so the default path is the one exercised.
+func newFoldableTestStore(t *testing.T, limit int64) (*Store[string, float64], func()) {
 	t.Helper()
 	w, err := wal.Open(t.TempDir() + "/wal")
 	if err != nil {
@@ -316,5 +382,9 @@ func newFoldableTestStore(t *testing.T) (*Store[string, float64], func()) {
 		}
 	})
 	g := lpg.New[string, float64](adjlist.Config{})
-	return NewStoreWithCodec[string, float64](g, w, NewStringCodec()), func() { _ = w.Close() }
+	st := NewStoreWithCodec[string, float64](g, w, NewStringCodec())
+	if limit != maxSnapshotValueLen {
+		st.valueCap = limit
+	}
+	return st, func() { _ = w.Close() }
 }

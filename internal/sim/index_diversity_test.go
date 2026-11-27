@@ -56,49 +56,6 @@ const (
 	indexDiversityShortTicks = 100
 )
 
-// TestIndexDiversity_CheckpointCrashWiredShort drives the SAME index-diversity
-// loop at a short-layer budget and proves, with measured counters, that
-// checkpointing is not merely configured but actually fires: a
-// [CheckpointConfig] is inert unless the custom run loop calls
-// [Simulator.maybeCheckpoint], which is exactly the trap rmp #2457 hit.
-//
-// A published checkpoint truncates the WAL prefix that declared the three
-// indexes, so the crashes that follow recover their DEFINITIONS from the
-// snapshot's indexdefs.bin rather than by replaying CREATE INDEX — the property
-// the whole scenario now covers and did not before.
-func TestIndexDiversity_CheckpointCrashWiredShort(t *testing.T) {
-	sc := indexDiversityScenario()
-	if !sc.Checkpoint.Enabled {
-		t.Fatal("the index-diversity scenario no longer enables checkpointing")
-	}
-	cfg := sc.DeterministicConfig(sc.DefaultSeed)
-	cfg.MaxTicks = indexDiversityShortTicks
-	// Crash more often than the full-scale scenario so the short budget still
-	// contains crash/recovery cycles after a checkpoint.
-	cfg.Crash.CrashProb = 1.0 / 25.0
-
-	ev := &indexDiversityEvidence{}
-	sm, report, err := runIndexDiversitySim(context.Background(), sc.DefaultSeed, cfg, indexDiversityShortBulk, ev)
-	if sm != nil {
-		t.Cleanup(func() { _ = sm.Close() })
-	}
-	if err != nil {
-		t.Fatalf("runIndexDiversitySim: %v", err)
-	}
-	if report != nil {
-		t.Fatalf("index-diversity (short slice) reported a violation:\n%s", report)
-	}
-	t.Logf("index-diversity short slice: checkpoints=%d crashes=%d replayedWALOps=%d",
-		sm.CheckpointCount(), sm.CrashCount(), sm.ReplayedOps())
-	if sm.CheckpointCount() == 0 {
-		t.Fatal("the run published NO checkpoint: the loop does not call maybeCheckpoint," +
-			" so the index definitions never crossed the snapshot boundary")
-	}
-	if sm.CrashCount() == 0 {
-		t.Fatal("the run never crashed: the post-checkpoint recovery path was never exercised")
-	}
-}
-
 // TestIndexDiversity_CheckpointGateWired proves the terminal checkpoint
 // non-vacuity gate is really wired into the index-diversity run rather than
 // merely present: with checkpointing DISABLED the run must report the gate's
@@ -173,6 +130,30 @@ func TestIndexDiversity_HydrationAndIntersectShort(t *testing.T) {
 	if report != nil {
 		t.Fatalf("index-diversity (short slice) reported a violation:\n%s", report)
 	}
+
+	// checkpoint-crash-wired was TestIndexDiversity_CheckpointCrashWiredShort,
+	// which ran this identical configuration a second time (rmp #2559). It
+	// proves, with measured counters, that checkpointing is not merely
+	// configured but actually fires: a [CheckpointConfig] is inert unless the
+	// custom run loop calls [Simulator.maybeCheckpoint], which is exactly the
+	// trap rmp #2457 hit. A published checkpoint truncates the WAL prefix that
+	// declared the three indexes, so the crashes that follow recover their
+	// DEFINITIONS from the snapshot's indexdefs.bin rather than by replaying
+	// CREATE INDEX.
+	t.Run("checkpoint-crash-wired", func(t *testing.T) {
+		if !sc.Checkpoint.Enabled {
+			t.Fatal("the index-diversity scenario no longer enables checkpointing")
+		}
+		t.Logf("index-diversity short slice: checkpoints=%d crashes=%d replayedWALOps=%d",
+			sm.CheckpointCount(), sm.CrashCount(), sm.ReplayedOps())
+		if sm.CheckpointCount() == 0 {
+			t.Fatal("the run published NO checkpoint: the loop does not call maybeCheckpoint," +
+				" so the index definitions never crossed the snapshot boundary")
+		}
+		if sm.CrashCount() == 0 {
+			t.Fatal("the run never crashed: the post-checkpoint recovery path was never exercised")
+		}
+	})
 
 	// The deserialize-not-rebuild decision, asserted in BOTH directions. The two
 	// outcomes are indistinguishable in every answer the engine gives — a

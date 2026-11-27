@@ -189,6 +189,19 @@ func TestSwarm_DoesNotCoScheduleAClampingScenario(t *testing.T) {
 	})
 }
 
+// unguardedClampVisibleWithin is how long
+// [TestCPUStarvation_HoldsGOMAXPROCSExclusively] watches for the clamp when the
+// clamp is observable. Sized by experiment (rmp #3166): with the exclusive hold
+// removed from [runCPUStarvation], the clamp was observed in every run, under a
+// concurrently loaded machine, well inside this window.
+const unguardedClampVisibleWithin = 250 * time.Millisecond
+
+// unguardedCompletesWithin is the completion-only window, used when the clamp
+// cannot be observed: about 28x the ~108 ms an unguarded run takes, so erring
+// long only ever costs a false GREEN on an absurdly loaded machine, never a
+// false red.
+const unguardedCompletesWithin = 3 * time.Second
+
 // TestCPUStarvation_HoldsGOMAXPROCSExclusively pins the production path itself:
 // `runCPUStarvation` must hold [gomaxprocsMu] exclusively for the whole clamped
 // run, so a concurrent shared holder cannot acquire while it is in flight.
@@ -212,16 +225,48 @@ func TestCPUStarvation_HoldsGOMAXPROCSExclusively(t *testing.T) {
 		}
 	}()
 
-	// The run takes ~108 ms measured. This window is ~28x that, so a build whose
-	// clamp ignores the lock finishes well inside it. Erring long only ever costs
-	// a false GREEN on an absurdly loaded machine, never a false red.
-	const unguardedWouldFinishIn = 3 * time.Second
-	select {
-	case <-done:
-		release()
-		t.Fatalf("runCPUStarvation completed while a shared hold was held: the clamp is " +
-			"not exclusive, so a co-resident scenario would inherit the single core")
-	case <-time.After(unguardedWouldFinishIn):
+	// Two observations convict an unguarded clamp, and the earlier one is the
+	// CLAMP itself, not the end of the run: [runCPUStarvation] writes
+	// GOMAXPROCS before anything else, so a build whose clamp ignores the lock
+	// shows the clamped value within moments of the goroutine starting, and
+	// completion — about 108 ms later, more under -race — is only the fallback.
+	//
+	// Both are attributable to the run under test. Every GOMAXPROCS writer in
+	// this package is a declared clamper that takes gomaxprocsMu exclusively
+	// ([TestGOMAXPROCSWrites_AreAllDeclaredClampers]), which this goroutine's
+	// shared hold excludes, so a clamped value seen here can only come from a
+	// clamp that ignored the lock.
+	//
+	// The clamp is invisible when the process already runs at the clamped value
+	// (go test -cpu 1, GOMAXPROCS=1), so only completion can convict there and
+	// the window reverts to the completion-sized one.
+	original := runtime.GOMAXPROCS(0)
+	clampVisible := original != cpuStarvationGOMAXPROCS
+	window := unguardedCompletesWithin
+	if clampVisible {
+		window = unguardedClampVisibleWithin
+	}
+	poll := time.NewTicker(time.Millisecond)
+	defer poll.Stop()
+	expired := time.After(window)
+watch:
+	for {
+		select {
+		case <-done:
+			release()
+			t.Fatalf("runCPUStarvation completed while a shared hold was held: the clamp is " +
+				"not exclusive, so a co-resident scenario would inherit the single core")
+		case <-poll.C:
+			if clampVisible && runtime.GOMAXPROCS(0) == cpuStarvationGOMAXPROCS {
+				release()
+				<-done
+				t.Fatalf("runCPUStarvation clamped GOMAXPROCS to %d while a shared hold was held: "+
+					"the clamp is not exclusive, so a co-resident scenario would inherit the single core",
+					cpuStarvationGOMAXPROCS)
+			}
+		case <-expired:
+			break watch
+		}
 	}
 
 	// Liveness: it must then complete once the shared hold is dropped, so the

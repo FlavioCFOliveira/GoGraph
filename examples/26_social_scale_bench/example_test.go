@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -26,17 +27,39 @@ func testConfig() config {
 	}
 }
 
+// sharedRun holds the output of ONE run of the example at testConfig, shared by
+// TestRun, TestRunCompact (its explicit-type arm), TestDeterministic (its first
+// run) and TestStatisticsExercise. Each used to drive its own identical run; the
+// output is a pure function of the config and seed, and every reader only parses
+// it, so one run serves all four assertion sets. TestDeterministic still drives a
+// second, independent run to compare against.
+var (
+	sharedRunOnce sync.Once
+	sharedRunOut  string
+	sharedRunErr  error
+)
+
+// sharedRunOutput returns the shared run's output, running it on first use.
+func sharedRunOutput(t *testing.T) string {
+	t.Helper()
+	sharedRunOnce.Do(func() {
+		var buf bytes.Buffer
+		sharedRunErr = run(context.Background(), &buf, testConfig())
+		sharedRunOut = buf.String()
+	})
+	if sharedRunErr != nil {
+		t.Fatalf("shared run: %v", sharedRunErr)
+	}
+	return sharedRunOut
+}
+
 // TestRun drives run into a buffer and asserts only the deterministic
 // invariants — node counts, edge-count bounds, and that every query in
 // the battery returned a self-consistent answer. The volatile telemetry
 // lines (prefixed "# ") are ignored, as required by the examples
 // standard for non-deterministic output.
 func TestRun(t *testing.T) {
-	var buf bytes.Buffer
-	if err := run(context.Background(), &buf, testConfig()); err != nil {
-		t.Fatalf("run: %v", err)
-	}
-	out := buf.String()
+	out := sharedRunOutput(t)
 	facts := parseFacts(t, out)
 	cfg := testConfig()
 
@@ -291,14 +314,10 @@ func mustContain(t *testing.T, out, s string) {
 // endpoint-inferred relationship queries return the same counts as the
 // explicit-type mode for the same seed.
 func TestRunCompact(t *testing.T) {
-	explicit := testConfig()
 	compact := testConfig()
 	compact.relTypes = false
 
-	var eb, cb bytes.Buffer
-	if err := run(context.Background(), &eb, explicit); err != nil {
-		t.Fatalf("run explicit: %v", err)
-	}
+	var cb bytes.Buffer
 	if err := run(context.Background(), &cb, compact); err != nil {
 		t.Fatalf("run compact: %v", err)
 	}
@@ -308,7 +327,7 @@ func TestRunCompact(t *testing.T) {
 	// full fact-line set (minus that one line) is equal covers every fact —
 	// the count/coverage/traversal battery and the analytical + temporal
 	// facts, including the float lines parseFacts cannot capture.
-	e := dropLine(factLines(eb.String()), "config.rel_types=")
+	e := dropLine(factLines(sharedRunOutput(t)), "config.rel_types=")
 	c := dropLine(factLines(cb.String()), "config.rel_types=")
 	if e != c {
 		t.Errorf("explicit vs compact fact lines differ beyond config.rel_types:\n--- explicit ---\n%s\n--- compact ---\n%s", e, c)
@@ -353,16 +372,15 @@ func TestRunHonoursCancellation(t *testing.T) {
 // TestDeterministic confirms the dataset shape is reproducible: two runs
 // with the same config produce identical deterministic fact lines.
 func TestDeterministic(t *testing.T) {
-	var a, b bytes.Buffer
-	if err := run(context.Background(), &a, testConfig()); err != nil {
-		t.Fatalf("run a: %v", err)
-	}
+	// a is the shared run; b is a second, independent run in this process.
+	a := sharedRunOutput(t)
+	var b bytes.Buffer
 	if err := run(context.Background(), &b, testConfig()); err != nil {
 		t.Fatalf("run b: %v", err)
 	}
-	if factLines(a.String()) != factLines(b.String()) {
+	if factLines(a) != factLines(b.String()) {
 		t.Errorf("deterministic fact lines differ between runs:\n--- a ---\n%s\n--- b ---\n%s",
-			factLines(a.String()), factLines(b.String()))
+			factLines(a), factLines(b.String()))
 	}
 }
 
@@ -374,12 +392,8 @@ func TestDeterministic(t *testing.T) {
 // exact for the label scan, and within the equi-depth histogram's certified error
 // for the range.
 func TestStatisticsExercise(t *testing.T) {
-	var buf bytes.Buffer
 	cfg := testConfig()
-	if err := run(context.Background(), &buf, cfg); err != nil {
-		t.Fatalf("run: %v", err)
-	}
-	out := buf.String()
+	out := sharedRunOutput(t)
 
 	// Five (label, property) pairs are tracked: (USER,id), (USER,name),
 	// (USER,country), (ARTICLE,id), (ARTICLE,title). USER gained the country
@@ -572,12 +586,34 @@ func factLines(out string) string {
 //     a node-label predicate interposes a Selection between the cycle's hops, so the
 //     fusion correctly refuses, and pinning it keeps the limitation visible in the
 //     example's own output rather than buried in a design document.
+//
+// It runs the exercise at testCyclicScaleSmall and testCyclicScaleLarge, a tenth
+// of the example's own scales: every assertion is a deterministic row count or
+// engagement flag, which holds at any ring larger than three times cyclicFriends,
+// while the two-Expand arm's Θ(n·d²) intermediate rows made the example scales
+// cost 31 s under -race. TestCyclicJoinExerciseAtExampleScales (soak layer) runs
+// the same assertions at cyclicScaleSmall and cyclicScaleLarge.
 func TestCyclicJoinExercise(t *testing.T) {
 	var buf bytes.Buffer
-	if err := cyclicJoinExercise(context.Background(), testConfig(), &buf); err != nil {
-		t.Fatalf("cyclicJoinExercise: %v", err)
+	if err := cyclicJoinExerciseAt(context.Background(), &buf, testCyclicScaleSmall, testCyclicScaleLarge); err != nil {
+		t.Fatalf("cyclicJoinExerciseAt: %v", err)
 	}
-	out := buf.String()
+	checkCyclicJoin(t, buf.String(), testCyclicScaleSmall, testCyclicScaleLarge)
+}
+
+// testCyclicScaleSmall and testCyclicScaleLarge are the short-layer ring sizes of
+// TestCyclicJoinExercise: a tenth of cyclicScaleSmall and cyclicScaleLarge, and
+// still both far above the 3*cyclicFriends below which a ring closes extra
+// triangles through wrap-around.
+const (
+	testCyclicScaleSmall = 400
+	testCyclicScaleLarge = 1_200
+)
+
+// checkCyclicJoin holds the exercise output for the two ring sizes small and
+// large to every deterministic fact the exercise reports.
+func checkCyclicJoin(t *testing.T, out string, small, large int) {
+	t.Helper()
 
 	// Both scales must appear, so the SCALING behaviour is observable in the example's
 	// own output rather than only in a benchmark.
@@ -585,8 +621,8 @@ func TestCyclicJoinExercise(t *testing.T) {
 		users int
 		pref  string
 	}{
-		{cyclicScaleSmall, "cyclic.n" + strconv.Itoa(cyclicScaleSmall)},
-		{cyclicScaleLarge, "cyclic.n" + strconv.Itoa(cyclicScaleLarge)},
+		{small, "cyclic.n" + strconv.Itoa(small)},
+		{large, "cyclic.n" + strconv.Itoa(large)},
 	} {
 		if got := telemetryInt(t, out, sc.pref+".users"); got != int64(sc.users) {
 			t.Errorf("%s.users = %d, want %d", sc.pref, got, sc.users)
@@ -617,10 +653,10 @@ func TestCyclicJoinExercise(t *testing.T) {
 
 	// The larger scale must report strictly more triangles, or the two rows are not
 	// actually measuring different scales.
-	small := factInt(t, out, "cyclic.n"+strconv.Itoa(cyclicScaleSmall)+".triangles")
-	large := factInt(t, out, "cyclic.n"+strconv.Itoa(cyclicScaleLarge)+".triangles")
-	if large <= small {
-		t.Errorf("triangles did not grow with scale: small=%d large=%d", small, large)
+	smallTri := factInt(t, out, "cyclic.n"+strconv.Itoa(small)+".triangles")
+	largeTri := factInt(t, out, "cyclic.n"+strconv.Itoa(large)+".triangles")
+	if largeTri <= smallTri {
+		t.Errorf("triangles did not grow with scale: small=%d large=%d", smallTri, largeTri)
 	}
 }
 

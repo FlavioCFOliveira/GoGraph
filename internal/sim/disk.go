@@ -675,6 +675,30 @@ func (f *simFile) preserveDurableBelow(off int64) {
 	f.durableData = buf
 }
 
+// growTo extends data to size bytes, every byte past the old length zero, as a
+// fresh make-and-copy would leave them (rmp #3175).
+//
+// It grows the backing array geometrically, through append, rather than to the
+// exact size: an append-only writer such as the WAL used to copy the whole file
+// on every growing Write, quadratic in the file's length. Spare capacity is
+// invisible to the model — file size, the disk-space budget, the durable
+// watermark and every reader use len(data), never cap(data) — and it is never
+// aliased: the watermark image data[:durableLen] lies below len, and every
+// shrink that leaves durable bytes beyond the new length first pins them in
+// durableData ([simFile.truncatePendingTo]). Bytes a shrink left between len and
+// cap are stale, so they are cleared before they become visible again.
+//
+// The caller must hold the disk lock and must have checked size > len(data).
+func (f *simFile) growTo(size int64) {
+	oldLen := int64(len(f.data))
+	if size <= int64(cap(f.data)) {
+		f.data = f.data[:size]
+		clear(f.data[oldLen:])
+		return
+	}
+	f.data = append(f.data, make([]byte, size-oldLen)...)
+}
+
 // truncatePendingTo records a truncation to size that is VISIBLE IMMEDIATELY
 // but NOT YET DURABLE.
 //
@@ -3176,9 +3200,7 @@ func (h *SimFileHandle) Write(p []byte) (int, error) {
 			p = p[:fits]
 			end = h.pos + fits
 		}
-		grown := make([]byte, end)
-		copy(grown, h.file.data)
-		h.file.data = grown
+		h.file.growTo(end)
 	}
 	// A write back into already-durable bytes makes the page cache and the
 	// platter disagree, so the durable image must be pinned before the bytes

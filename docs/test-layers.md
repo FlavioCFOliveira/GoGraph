@@ -182,7 +182,12 @@ quantity it measures. `TestScaling_SubqueryComplexity` (33.40 s) was
 **deliberately left in the short layer**: it asserts that every subquery shape
 ships exactly one row per outer row at every graph size, which is a check that can
 catch a cardinality regression, and this document's own rule is that coverage is
-not traded for a cost target.
+not traded for a cost target. rmp #2618 kept that check and moved only the timing:
+the row-count assertion runs in the short layer as `TestScaling_SubqueryRowCounts`
+(one run per cell, 0.38 s), and the timed complexity fit, which is logged and never
+asserted, is `TestScaling_SubqueryComplexity` in the soak layer. Most of the old
+cost was the fixture: it was written through one Cypher `MATCH … CREATE` per
+relationship, Θ(n²), and is now written through the lpg API.
 
 ‡‡ **`cypher/exec`: the 58.4× was ONE test, and it is now fixed (rmp #2672).**
 The arrow figures above are before → after that task; the whole note below
@@ -426,6 +431,90 @@ for it. `internal/scriptgate` asserts every key still names an existing package
 directory, because a stale suffix left behind after a rename is not inert — it
 starts covering whatever package later ends with it.
 
+#### `cypher` short-layer cuts (rmp #3152, #2992)
+
+Measured standalone under `-race` on 2026-11-26 (M4, 10 cores, RAM drive, load
+average 5-8 from a concurrent run), with `go test -c -race` and
+`-test.v=test2json`: the package took **317.0 s** wall and 713 s user CPU before
+these cuts. The four largest short-layer costs were cut. Each of the three whose
+assertions guard behaviour was checked with a production mutation applied through
+`-overlay`: the short layer still fails 3/3 after the cut, as it did before.
+
+| Test | Before | Change |
+|---|---|---|
+| `TestJoinReorderStats_AcceptanceScale` | 44.9 s | **soak layer** (`testlayers.RequireSoak`). Every assertion is also made at 20 000 :A by `TestJoinReorderStats_FilteredComponentDrives`, and the statistics are exact, so no code path depends on the 1 000 000 scale; only the literal #2766 scale is deferred. |
+| `TestRelTypeResidentMemory` | 22.0 s | **soak layer**: a measurement whose output is a logged heap delta; it asserts only that the workload ran. |
+| `TestUnwindBoundKey_StageWalkAgreesWithTheCounter` | 16.9 s | the `{N=2000, B=200000}` cell runs in the **soak layer** only (`testlayers.RequireSoak` per cell). The short layer covers B up to 10N with `{400, 4000}`; the B = 100N cell guards only a cost-gate change above B = 10N, so the layers together still cover it. |
+| `TestRelTypeColumnSize` | 9.3 s | one size (25 000) instead of two: the assertion is an exact byte equality independent of n. |
+
+The four together measured **92.8 s → 3.8 s** wall and **105 s → 3 s** CPU
+(medians of 3 alternating runs).
+
+#### `examples/` and `bench/` short-layer cuts (rmp #2618, #2992)
+
+Measured on 2026-11-26 (M4, 10 cores, RAM drive, shared host): each package's
+`go test -race -c` binary run standalone, `GOGRAPH_PARALLEL_SUITE=1`, medians of 3
+alternating before/after runs. Every reduced size or window was checked with a
+mutation applied through `-overlay`; the short layer fails on it after the cut as
+it did before. The moved tests run under
+`-tags=soak`.
+
+| Package | Wall | CPU | Change |
+|---|---|---|---|
+| `bench/csrorder` | 83.8 s → 3.4 s | 261 s → 11 s | The fixture guards build small fixtures with the benchmark fixtures' code: hub graphs of 8 192 arcs over 4 096 targets through `buildHubGraph`, Barabási–Albert n = 2 000, RMAT scale 11. The same guards on the benchmark-sized fixtures, and the `TestFixtureDegreeDistribution` report, are in `csrorder_soak_test.go`. |
+| `bench/audit352` | 150.9 s → 99.7 s | 189 s → 138 s | `buildRelGraphN` writes through the lpg API instead of one Θ(n) Cypher `MATCH … CREATE` per relationship (result sets verified identical). The scaling fit and the logged row-count drains of the 120 000-node fixture (`TestScaling_SubqueryComplexity`, `TestProjectionShapeRowCounts`, `TestExpandShapeRowCounts`, `TestPaginationRowCounts`) are soak; `TestScaling_SubqueryRowCounts` and `TestHeadlineShapesRunOnSmallGraph` keep their assertions in the short layer. |
+| `bench/contention` | 62.0 s → 40.9 s | 166 s → 88 s | `TestObserveTopSitesAreStable` (reproducibility of a measurement) is soak; `TestObserveAttributesModuleSites` keeps its non-vacuity check (one observation). |
+| `examples/26_social_scale_bench` | 56.8 s → 24.5 s | 61 s → 27 s | `TestCyclicJoinExercise` runs at rings of 400 and 1 200 users; `TestCyclicJoinExerciseAtExampleScales` (soak) at 4 000 and 12 000. One shared run serves four tests that each drove an identical run. |
+| `examples/24_social_network_cli` | 26.6 s → 13.7 s | 34 s → 13 s | The plandiff tests share two runs instead of three, at one timed run per scenario arm (`plandiffConfig.timingRuns`); the subcommand still times three. |
+| `examples/20_concurrent_reads` | 13.3 s → 8.2 s | 56 s → 30 s | One shared default run serves `TestRun`, `TestDeterministic` and the 8-worker arm of `TestConcurrencyInvariant`. |
+| `bench/cypher_ldbc` | 26.4 s → 19.0 s | 33 s → 23 s | `TestLabelIntersectBenchAgree` builds its 300 000-node fixture once for both engine arms. |
+
+The seven together: **419.8 s → 209.4 s** wall and **800 s → 329 s** CPU (the `bench/contention` after-figure is the median of 3 later runs).
+
+#### Second pass, and the examples leave the per-push gate (rmp #2618, #3172)
+
+**Packages that left the per-push gate.** All 38 packages under `./examples/`.
+`test-short` (and therefore `make ci`) now tests every package except
+`./examples/...`; `make test-examples` runs them with the same flags, the same
+`GOGRAPH_PARALLEL_SUITE` and the same per-package budget, and is not a member of
+`ci`. Why: the examples are exercise harnesses and usage simulators outside the
+module (CLAUDE.md, "Examples"); on 2026-08-25 they were 398 s of the gate's 2 417 s
+summed package time. No test was deleted and no build tag was added, so
+`go test ./examples/...` and `make test-soak` still run them. `cover-gate` is
+unaffected: `scripts/cover_gate.sh` runs its own `go test -coverpkg=./... ./...`,
+not `test-short`. On 2026-11-26 `make test-examples` passed (38 packages `ok`);
+`examples/37_mvcc_write_contention` was over the 60 s soft budget at 83.2 s.
+
+**No `bench/` package left the gate.** Moving one out of `test-short` would not
+change `cover-gate` (above), but each holds short-layer correctness checks of its
+own (plan and fixture guards, row counts, allocation wins); the costs were cut in
+place instead.
+
+In-place cuts, measured as in the previous section (medians of 3 alternating
+runs, other agents' in-flight files pinned to HEAD with `-overlay`):
+
+| Package | Wall | CPU | Change |
+|---|---|---|---|
+| `bench/cypher_scale` | 44.0 s → 2.9 s | 48.4 s → 2.2 s | The 120 000-node benchmark graph is built on first use by a benchmark (`benchGraph`), no longer in `TestMain`; it is unchanged. `TestCypherScale_QueriesRun` runs on `seedGraph(6000)`, built by the same code; every query shape profiles to the same physical plan at both sizes. `TestCypherScale_QueriesRunAtBenchmarkSize` (soak) runs the same checks at 120 000. |
+| `bench/cyclicjoin` | 40.2 s → 16.8 s | 39.8 s → 16.5 s | `TestCyclicJoin_FusedArmAllocatesLess` asserts engagement and the per-point allocation win on the full sweep, untimed. `TestCyclicJoin_FittedExponents` (exponents, wall-clock guard) requires a quiet machine: it skips in the parallel run and asserts in `make test-timing`, the soak layer and any single-package run. |
+| `bench/csrorder` | 3.5 s → 3.3 s | 9.8 s → 9.7 s | `TestUnorderedArrays_AreActuallyUnordered` bounds every hub run's inversion and descent fractions (rmp #3172); cost unchanged. |
+
+Left as they are, each for a stated reason:
+
+* `bench/audit352` `TestMain` fixture (120 000 nodes, about 30 s under `-race`):
+  short-layer tests (`TestResultCapAB_Preconditions`, `TestSweepPreconditions`,
+  `TestSchemaWalkIsNotPerRow*` and others) assert plans and preconditions of the benchmarks on
+  this exact graph, and those plans depend on its size (the parallel-scan
+  threshold is 50 000 nodes). Benchmark fixtures stay unchanged.
+* `bench/audit352` `TestResultCapAB_Preconditions` (24 s): about 4 s per arm is
+  `cypher.NewEngineWithOptions` on the 120 000-node graph, under 0.15 s the query.
+  Each of the six benchmark arms needs its own engine for the single-variable
+  claim, so there is no test-side excess.
+* `examples/37_mvcc_write_contention` (57 s wall, 178 s CPU standalone):
+  `TestDurability` 21 s and `TestLadder` 17 s are correctness gates at the
+  published concurrency levels, already sized by rmp #3159 and #3162. It leaves
+  the per-push gate with the other examples.
+
 #### Where `internal/sim` spends its time
 
 Recorded so the next person does not re-derive it. Whole package,
@@ -440,6 +529,27 @@ skipped), **570.1 s** summed against a ~530 s wall.
 | `TestMVCCSessions_IsolationGreen20Seeds` | 25.56 s | 4.5 % |
 | `TestMergeRel_MultiSeed` | 19.82 s | 3.5 % |
 | *top 20 combined* | *331.4 s* | *58.1 %* |
+
+**Re-measured 2026-11-26 (rmp #2559, #3152).** Standalone, `-race`, the package
+split into two `test2json` shards on a RAM drive (load 4–7), HEAD `8cfc7db1`:
+**1036 top-level tests, 774.8 s wall, 1241 s user** — 37 % above the August
+figure. The NonVacuity sweep alone grew to **167.9 s**. Most of the package's
+cost is one engine cost: every `InvariantChecker.Check` after a commit rebuilds
+the `cypher` CSR pair and its relationship-type column, because the pair cache is
+keyed on the reader's `startTS` and 79 % of those commits do not change topology
+(rmp #3167). After removing bit-reproducible duplicate runs (schema-mutation
+DefaultSeed ×6 → 2, type-coverage ×4 → 1, merge-rel and index-diversity ×2 → 1,
+production profile ×3 → 1) and the per-message decoder allocation in the sim
+`WireClient`: **1029 tests, 695.0 s wall, 1094 s user**, all passing. No scenario
+left the short layer.
+
+| Test (2026-11-26, after) | Cost |
+|---|---|
+| `TestSchemaMutation_NonVacuityGatesAreNotVerdicts` | 160.3 s |
+| `TestMVCCSessionsCrash_Deterministic` | 38.7 s |
+| `TestMVCCSessionsCrash_SplitLifePairSeeds` | 24.0 s |
+| `TestMVCCSessions_NoParallelEdgeAbort_SeedSweep` | 23.2 s |
+| `TestMergeRel_MultiSeed` | 22.1 s |
 
 **The package was re-baselined rather than split, and that was a coverage
 decision, not an arithmetic one.** Removing even the single largest test leaves
@@ -586,7 +696,8 @@ discipline is enforced by tooling, not folklore.
 
 | Target | Layer | Equivalent command |
 |---|---|---|
-| `make test-short` | short | `GOGRAPH_PARALLEL_SUITE=1 go test -race -count=1 -timeout=$(SHORT_TIMEOUT) ./... \| bash scripts/pkg_time_budget.sh` |
+| `make test-short` | short | `GOGRAPH_PARALLEL_SUITE=1 go test -race -count=1 -timeout=$(SHORT_TIMEOUT) <every package but ./examples/...> \| bash scripts/pkg_time_budget.sh` |
+| `make test-examples` | short (examples) | `GOGRAPH_PARALLEL_SUITE=1 go test -race -count=1 -timeout=$(SHORT_TIMEOUT) ./examples/... \| bash scripts/pkg_time_budget.sh` — not a member of `make ci` |
 | `make test-timing` | short (serial phase) | `go test -race -count=1 -p 1 -timeout=$(TIMING_TIMEOUT) -run '$(TIMING_RUN)' $(TIMING_PKGS)` |
 | `make test-uninstrumented` | short (uninstrumented phase) | `go test -count=1 -p 1 -timeout=$(UNINSTR_TIMEOUT) $(UNINSTR_PKGS)` |
 | `make test-soak` | soak | `go test -race -count=1 -timeout=$(SOAK_TIMEOUT) -tags=soak ./...` |
@@ -741,7 +852,7 @@ the three cannot drift apart. `make ci-stages` prints it.
 | 8 | `lint` | 2.0 s warm / **252 s cold** | `golangci-lint run ./...` |
 | 9 | `test-uninstrumented` | 50 s | neither `-race` nor coverage — the only phase that compiles `//go:build !race` files |
 | 10 | `test-timing` | ~100 s | the wall-clock gates, serial, on a quiet machine |
-| 11 | `test-short` | ~25 min | `go test -race -count=1 ./...` — the whole module suite, **once** |
+| 11 | `test-short` | ~25 min | `go test -race -count=1` over every package but `./examples/...` — the whole module suite, **once** (the examples run in `make test-examples`, rmp #2618) |
 
 Costs measured 2026-09-15 on the reference host (Apple M4, 10 cores, 32 GB,
 `darwin/arm64`, go1.27.1, golangci-lint 2.13.2), each with the host's load
@@ -839,7 +950,7 @@ neither slope check had evaluated anything.
 | `TestGCPause_Stable` | **max GC pause < 200 ms** — a ceiling needs no regression, so it asserts from a single sample | pause-slope regression |
 | `TestNoGrowth_HeapFDGoroutine` | nothing; it exercises the workload and writes the CSV | heap / goroutine / fd slopes |
 | `TestLatencyP99_Stable` | that round-trips succeeded at all (zero successes is an error) | p99-over-time slope |
-| `TestBoltSoak_60s`, `TestBoltCypherMixed_Smoke`, `TestCypherRW_Analytics_Smoke` | success/failure counts, cap errors, goroutine deltas | — |
+| `TestBoltSoak_Smoke` (short layer; `TestBoltSoak_60s` is soak layer since rmp #3160), `TestBoltCypherMixed_Smoke`, `TestCypherRW_Analytics_Smoke` | success/failure counts, cap errors, goroutine deltas | — |
 
 A slope check that cannot run **skips** rather than passing, so `go test -v`
 shows `--- SKIP` and names the setting that would make it assert. Run the soak
@@ -975,7 +1086,9 @@ The rules this yields:
   allocation counts, operation counts, fitted exponents — and only where its
   power against the actual defect is established. `bench/cyclicjoin` is the
   worked example: its per-point win is asserted in allocations (2.7×–27× margin,
-  run-to-run spread below 0.01%) while its wall-clock arm is only a coarse guard.
+  run-to-run spread below 0.01%) by `TestCyclicJoin_FusedArmAllocatesLess` in the
+  short layer, while its fitted exponents and coarse wall-clock guard are in
+  `TestCyclicJoin_FittedExponents`, which requires a quiet machine (rmp #2618).
 - **Where no invariant quantity exists, guard the timing assertion with
   `testlayers.RequireQuietMachine`** rather than widening its tolerance. For
   roughly a third of the audited assertions — the plain "elapsed vs a constant"
@@ -1121,6 +1234,7 @@ by developer discipline before pushing or tagging:
 | Layer | When to run | Command |
 |---|---|---|
 | **short** | before every push (also folded into `make ci`) | `make test-short` |
+| **short, examples** | deliberately: when an example or the module surface it exercises changes, and before a release | `make test-examples` |
 | **soak** | periodically and before a major release | dedicated soak harness / `SOAK_FULL=1 make soak` |
 | **nightly** | periodically | `make test-nightly` |
 
@@ -1172,7 +1286,7 @@ of GoGraph's public surface.
 | `RequireUninstrumented(tb, detail)` | function | skips `tb` when built with coverage instrumentation, which compresses the arms a concurrency-**effect control** compares. For controls only (rmp #2319) |
 | `Instrumented() bool` | function | reports whether coverage instrumentation is active, for a caller that adjusts rather than skips |
 | `RequireQuietMachine(tb, detail)` | function | skips `tb` when `GOGRAPH_PARALLEL_SUITE` is set, i.e. when packages are being tested in parallel and a **timing** assertion would measure machine load. Defaults to ASSERTING; the assertion still runs in `make test-timing` (rmp #2517) |
-| `InParallelSuite() bool` | function | reports whether this is a parallel whole-suite run, for a test with BOTH load-independent and timing arms that must guard only the timing one — `bench/cyclicjoin` is the worked example |
+| `InParallelSuite() bool` | function | reports whether this is a parallel whole-suite run, for a test with BOTH load-independent and timing arms that must guard only the timing one |
 
 `detail` is mandatory on both `Require*` guards above and must name the quantity
 the caller was about to assert on. That is what makes a skip self-explaining, so a

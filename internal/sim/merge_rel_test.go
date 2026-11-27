@@ -27,9 +27,11 @@ func TestMergeRel_Scenario_Passes(t *testing.T) {
 	}
 }
 
-// TestMergeRel_MultiSeed exercises the op mix across seeds.
+// TestMergeRel_MultiSeed exercises the op mix across seeds. The DefaultSeed
+// (0x3E4EE10) is not among them: [TestMergeRel_Scenario_Passes] runs it through
+// the catalogue, and the run is a pure function of the seed.
 func TestMergeRel_MultiSeed(t *testing.T) {
-	for _, seed := range []uint64{1, 7, 0xBEEF, 0x3E4EE10} {
+	for _, seed := range []uint64{1, 7, 0xBEEF} {
 		report, err := runMergeRel(context.Background(), seed)
 		if err != nil {
 			t.Fatalf("runMergeRel(%#x): %v", seed, err)

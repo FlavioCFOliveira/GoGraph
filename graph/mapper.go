@@ -493,11 +493,11 @@ func (s *mapperShard[N]) trimTrailingHolesLocked() {
 
 // NewMapper returns a fresh, empty Mapper ready for concurrent use.
 func NewMapper[N comparable]() *Mapper[N] {
-	m := &Mapper[N]{kind: detectKeyKind[N]()}
-	for i := range m.shards {
-		m.shards[i].forward = make(map[N]NodeID)
-	}
-	return m
+	// Each shard's forward map stays nil until the shard interns its first key,
+	// under the shard's write lock (see [mapperShard.bindForwardLocked]); a nil
+	// map reads as empty. Allocating all of them here cost every Mapper about
+	// 12 KB before it held a single key (rmp #3168).
+	return &Mapper[N]{kind: detectKeyKind[N]()}
 }
 
 // Reserve pre-allocates interning capacity for an expected total of n
@@ -637,7 +637,7 @@ func (m *Mapper[N]) internSlowHook(s *mapperShard[N], shardIdx uint64, k N, onCr
 		s.bindAtLocked(idx, k)
 	}
 	s.next = idx + 1
-	s.forward[k] = id
+	s.bindForwardLocked(k, id)
 	if onCreate != nil {
 		onCreate(id)
 	}

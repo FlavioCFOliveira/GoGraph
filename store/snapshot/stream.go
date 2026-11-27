@@ -45,6 +45,22 @@ import (
 // size of each read from the file.
 const restoreReadBuffer = 256 << 10
 
+// restoreBufferSize returns the buffered-reader size for a stream of at most n
+// bytes: [restoreReadBuffer], or n when the stream is shorter (rmp #3175).
+//
+// A buffer larger than its bounded stream can never be filled, so the clamp
+// changes no byte the decoder sees, no read it issues past the bound, and no
+// checksum; it only stops every restore of a small component from allocating
+// the full 256 KiB. bufio raises a size below its own minimum (16 bytes), which
+// still exceeds the largest fixed-width read the decoders peek ([readFixedLE],
+// 8 bytes). An unknown length (n <= 0) keeps the full buffer.
+func restoreBufferSize(n int64) int {
+	if n <= 0 || n >= restoreReadBuffer {
+		return restoreReadBuffer
+	}
+	return int(n)
+}
+
 // streamedComponents holds the components [loadSnapshotStreamedWith] left on disk.
 type streamedComponents struct {
 	properties  *streamedComponent
@@ -87,7 +103,7 @@ func (c *streamedComponent) stream(decodeApply func(br *bufio.Reader) (decodeErr
 
 	hasher := crc32.New(castagnoli)
 	tee := io.TeeReader(boundedComponentReader(f, c.size), hasher)
-	decodeErr, applyErr := decodeApply(bufio.NewReaderSize(tee, restoreReadBuffer))
+	decodeErr, applyErr := decodeApply(bufio.NewReaderSize(tee, restoreBufferSize(c.size)))
 	// bufio may have read ahead past the last record; those bytes were hashed
 	// when they were read, and the drain hashes the rest.
 	_, drainErr := io.Copy(io.Discard, tee)

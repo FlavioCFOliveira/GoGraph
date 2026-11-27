@@ -86,7 +86,7 @@ statement about the audit and does not silently drift as the tree grows.
 | bench/mvccwrite | gate_test.go:562 | TestWriteScalingInstrument_SeesConcurrency | spin-work 8/1 throughput | floor 3.00 | **#2499**, measured 2.984x vs 3.00x |
 | bench/mvccwrite | gate_test.go:570 | TestWriteScalingInstrument_SeesConcurrency | serialisation ratio of parallel spin work | floor 3.00 | same statistic; 100–150k/s vs 65–89k/s drift within one run |
 | bench/mvccwrite | gate_test.go:631 | TestWriteScalingInstrument_SeesSerialisation | serialised work must measure **below** target | `< 3.00`, worst of 3 | inverse gate on the same ratio |
-| bench/soak | bolt_soak_test.go:137 | TestBoltSoak_60s | HeapAlloc after ÷ baseline over a 10 s window | `> 2.0` | heap growth over a time window; package has **no** build tag |
+| bench/soak | bolt_soak_test.go | TestBoltSoak_60s | HeapAlloc after ÷ baseline over 32 × 5 000 round-trips | `> 2.0` | heap growth over a run; since rmp #3160 soak layer only (`testlayers.RequireSoak`, fixed operation count); the short layer runs the same checks in `TestBoltSoak_Smoke` (8 × 25 round-trips) |
 | bolt/server | abandoned_tx_test.go:84 | TestAbandonedTx_IdleReaperBoundsTheReaderStall | reader stall < total tx timeout | 20 s | elapsed vs constant |
 | bolt/server | abandoned_tx_test.go:90 | same | stall on the idle bound's timescale | 5.3 s | elapsed vs constant |
 | bolt/server | e2e_autocommit_read_no_block_test.go:161 | TestE2E_ConcurrentAutocommitReadsRunInParallel | 8 concurrent reads' total wall time | 6.0x a measured baseline | ratio of two measured times; already has a `CoverMode()` escape hatch |

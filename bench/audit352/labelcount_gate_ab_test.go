@@ -244,6 +244,37 @@ var pushdownGraphs = map[int]*lpg.Graph[string, float64]{}
 // pushdownEngines caches one warmed engine per size.
 var pushdownEngines = map[int]*cypher.Engine{}
 
+// vacuumQuiesceTimeout bounds the wait for a graph's background vacuum to exit.
+// A sweep of a few hundred thousand versions takes milliseconds; a vacuum still
+// running after this long is churning, and measuring through it would be wrong.
+const vacuumQuiesceTimeout = 10 * time.Second
+
+// quiescePushdownVacuums reclaims every cached pushdown graph's superseded
+// versions synchronously and waits until no graph's background vacuum goroutine
+// is alive, so testing.AllocsPerRun, which counts process-wide mallocs, measures
+// the query alone.
+//
+// Without it the smallest graph is measured while its vacuum is still sweeping
+// the 3n versions its construction left: the build is too short for the sweep to
+// finish first. Measured under -coverpkg on a quiet host (rmp #2618): a fresh
+// 1 000-node graph read 17.0, 23.0 and 28.0 allocs/op with the vacuum running and
+// 17.0 every time once it had exited, while the 10 000- and 100 000-node graphs,
+// whose builds outlast the sweep, read 17.0 either way. Under load the window
+// stretches and the excess fails the constant-allocation assertion.
+func quiescePushdownVacuums(tb testing.TB) {
+	tb.Helper()
+	for n, g := range pushdownGraphs {
+		g.ReclaimNow()
+		deadline := time.Now().Add(vacuumQuiesceTimeout)
+		for g.VacuumStats().Running {
+			if time.Now().After(deadline) {
+				tb.Fatalf("n=%d: the graph's vacuum is still running after %v; allocs/op cannot be measured without its mallocs", n, vacuumQuiesceTimeout)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+}
+
 // buildPushdownGraph creates n nodes all carrying pushdownLabel, each with an
 // integer property v = i%100.
 //
@@ -425,6 +456,9 @@ func TestLabelCountPushdownIsConstantTime(t *testing.T) {
 		e := pushdownEngine(t, n)
 		// Warm, then measure. AllocsPerRun does its own GC and warm-up run.
 		drainQuery(t, e, pushdownQuery)
+		// AllocsPerRun counts every malloc in the process, so no background sweep
+		// may run inside the window (see quiescePushdownVacuums).
+		quiescePushdownVacuums(t)
 		allocs := testing.AllocsPerRun(100, func() { drainQuery(t, e, pushdownQuery) })
 
 		// Bytes: bracket a fixed number of iterations with TotalAlloc. TotalAlloc

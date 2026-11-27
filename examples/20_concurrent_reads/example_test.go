@@ -19,6 +19,7 @@ import (
 	"bytes"
 	"context"
 	"strings"
+	"sync"
 	"testing"
 
 	"go.uber.org/goleak"
@@ -30,6 +31,31 @@ func TestMain(m *testing.M) {
 	goleak.VerifyTestMain(m)
 }
 
+// sharedDefault holds the output of ONE run at defaultConfig, shared by TestRun,
+// TestDeterministic (its first run) and TestConcurrencyInvariant (its 8-worker
+// arm). Each used to drive its own identical run; the deterministic fact lines
+// those tests read are a pure function of the config and seed, so one run serves
+// the three. TestDeterministic still drives a second, independent run.
+var (
+	sharedDefaultOnce sync.Once
+	sharedDefaultOut  string
+	sharedDefaultErr  error
+)
+
+// sharedDefaultRun returns the shared run's output, running it on first use.
+func sharedDefaultRun(t *testing.T) string {
+	t.Helper()
+	sharedDefaultOnce.Do(func() {
+		var buf bytes.Buffer
+		sharedDefaultErr = run(context.Background(), &buf, defaultConfig())
+		sharedDefaultOut = buf.String()
+	})
+	if sharedDefaultErr != nil {
+		t.Fatalf("shared default run: %v", sharedDefaultErr)
+	}
+	return sharedDefaultOut
+}
+
 // TestRun drives run into a buffer and asserts the deterministic
 // invariants regardless of goroutine scheduling: that BFS reaches every
 // node (connected-by-construction), that the Dijkstra distance and
@@ -38,12 +64,8 @@ func TestMain(m *testing.M) {
 // single-threaded reference. It never asserts on "# " telemetry or on
 // per-goroutine ordering.
 func TestRun(t *testing.T) {
-	var buf bytes.Buffer
 	cfg := defaultConfig()
-	if err := run(context.Background(), &buf, cfg); err != nil {
-		t.Fatalf("run: %v", err)
-	}
-	out := buf.String()
+	out := sharedDefaultRun(t)
 	facts := parseFacts(t, out)
 
 	// Node count is exact and independent of the RNG.
@@ -92,17 +114,15 @@ func TestRun(t *testing.T) {
 // reproducible: two runs with the same config produce identical
 // deterministic fact lines (the volatile "# " telemetry is dropped).
 func TestDeterministic(t *testing.T) {
-	var a, b bytes.Buffer
-	cfg := defaultConfig()
-	if err := run(context.Background(), &a, cfg); err != nil {
-		t.Fatalf("run a: %v", err)
-	}
-	if err := run(context.Background(), &b, cfg); err != nil {
+	// a is the shared default run; b is a second, independent run.
+	a := sharedDefaultRun(t)
+	var b bytes.Buffer
+	if err := run(context.Background(), &b, defaultConfig()); err != nil {
 		t.Fatalf("run b: %v", err)
 	}
-	if factLines(a.String()) != factLines(b.String()) {
+	if factLines(a) != factLines(b.String()) {
 		t.Errorf("deterministic fact lines differ between runs:\n--- a ---\n%s\n--- b ---\n%s",
-			factLines(a.String()), factLines(b.String()))
+			factLines(a), factLines(b.String()))
 	}
 }
 
@@ -114,26 +134,26 @@ func TestDeterministic(t *testing.T) {
 func TestConcurrencyInvariant(t *testing.T) {
 	serial := defaultConfig()
 	serial.workers = 1
-	parallel := defaultConfig()
-	parallel.workers = 8
+	// The parallel arm is the shared default run, whose config has 8 workers.
+	if w := defaultConfig().workers; w != 8 {
+		t.Fatalf("defaultConfig().workers = %d; the parallel arm needs 8", w)
+	}
 
-	var sb, pb bytes.Buffer
+	var sb bytes.Buffer
 	if err := run(context.Background(), &sb, serial); err != nil {
 		t.Fatalf("run serial: %v", err)
 	}
-	if err := run(context.Background(), &pb, parallel); err != nil {
-		t.Fatalf("run parallel: %v", err)
-	}
-	sf, pf := parseFacts(t, sb.String()), parseFacts(t, pb.String())
+	par := sharedDefaultRun(t)
+	sf, pf := parseFacts(t, sb.String()), parseFacts(t, par)
 	for _, k := range []string{"nodes.count", "ref.bfs_reached", "ref.dijkstra_dist"} {
 		if sf[k] != pf[k] {
 			t.Errorf("%s: serial=%d parallel=%d (must be equal)", k, sf[k], pf[k])
 		}
 	}
-	if s, p := mustField(t, sb.String(), "ref.pagerank_topk="), mustField(t, pb.String(), "ref.pagerank_topk="); s != p {
+	if s, p := mustField(t, sb.String(), "ref.pagerank_topk="), mustField(t, par, "ref.pagerank_topk="); s != p {
 		t.Errorf("ref.pagerank_topk: serial=%q parallel=%q (must be equal)", s, p)
 	}
-	for _, out := range []string{sb.String(), pb.String()} {
+	for _, out := range []string{sb.String(), par} {
 		if got := mustField(t, out, "reads.agree="); got != "true" {
 			t.Errorf("reads.agree = %q, want \"true\"", got)
 		}

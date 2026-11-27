@@ -2515,6 +2515,15 @@ const (
 func cyclicJoinExercise(ctx context.Context, _ config, w io.Writer) error {
 	// The config is accepted for symmetry with the other exercises but deliberately
 	// unused: this exercise runs at its own fixed scales, never the -users scale.
+	return cyclicJoinExerciseAt(ctx, w, cyclicScaleSmall, cyclicScaleLarge)
+}
+
+// cyclicJoinExerciseAt is [cyclicJoinExercise] at the given user counts, in order.
+// The example always runs it at cyclicScaleSmall and cyclicScaleLarge; the
+// short-layer test passes smaller counts, because its assertions are the
+// deterministic row counts and engagement flags, which hold at any ring larger
+// than three times cyclicFriends.
+func cyclicJoinExerciseAt(ctx context.Context, w io.Writer, scales ...int) error {
 	be := &cyclicBackend{}
 	metrics.SetBackend(be)
 	defer metrics.SetBackend(nil)
@@ -2522,7 +2531,7 @@ func cyclicJoinExercise(ctx context.Context, _ config, w io.Writer) error {
 	fmt.Fprintln(w, "# --- fused cyclic expand exercise (#2157) ---")
 	fmt.Fprintf(w, "# cyclic.friends=%d\n", cyclicFriends)
 
-	for _, users := range []int{cyclicScaleSmall, cyclicScaleLarge} {
+	for _, users := range scales {
 		if err := ctx.Err(); err != nil {
 			return err
 		}

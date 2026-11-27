@@ -9,7 +9,9 @@ scale-parametrised scenario while **collecting evidence** — timing and
 throughput, memory and allocation, contention, and correctness. Each is a
 standalone `package main` with its own `README.md`, and each pins its
 deterministic facts with a regression test so the results below are
-guaranteed by CI, not just illustrative.
+checked, not just illustrative. Those tests run with `make test-examples`
+(race detector, short layer); they are not part of the per-push `make ci`
+gate.
 
 Run any example at its small deterministic default, or scale it up:
 

@@ -16,8 +16,13 @@ import (
 // retained-memory probe uses, and asserts the structural invariant that makes it
 // predictable: 4 bytes per arc per direction, and NO patch list for a graph whose
 // arcs each carry one type.
+//
+// One size, 25 000 nodes (rmp #3152): the assertion is an exact equality that does
+// not depend on n, so a spurious patch entry fails it at any size; the 100 000
+// size it also ran added only cost. The 100 000 retained-memory reading lives in
+// the soak-layer TestRelTypeResidentMemory.
 func TestRelTypeColumnSize(t *testing.T) {
-	for _, n := range []int{25_000, 100_000} {
+	for _, n := range []int{25_000} {
 		g := lpg.New[string, float64](adjlist.Config{})
 		for i := 0; i < n; i++ {
 			k := fmt.Sprintf("n%d", i)

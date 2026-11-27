@@ -45,6 +45,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/parser"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/testlayers"
 )
 
 // The two spellings under investigation. They are semantically identical
@@ -292,12 +293,23 @@ func TestUnwindBoundKey_IRShapeOfBothSpellings(t *testing.T) {
 // is never trusted on its own.
 func TestUnwindBoundKey_StageWalkAgreesWithTheCounter(t *testing.T) {
 	const mod = 20
-	type cell struct{ n, b int }
-	// The grid spans both sides of the population floor and of the cost gate.
+	// soak marks a cell that runs only in the soak layer.
+	type cell struct {
+		n, b int
+		soak bool
+	}
+	// The grid spans both sides of the population floor. The cost gate admits
+	// every B for N below 2^indexSeekLevelsPerHashRow = 32768 (see
+	// TestIndexNestedLoopCrossover and the threshold check in this file), so no
+	// cell here reaches its decline side; the short layer covers B up to 10N with
+	// {400, 4000}. {2000, 200000} covers B = 100N, which only a change to the gate
+	// above B = 10N would distinguish; it costs 16 s under -race, so it runs in the
+	// soak layer (rmp #3152).
 	cells := []cell{
-		{40, 4}, {40, 20}, {63, 20}, {64, 20},
-		{400, 20}, {400, 400}, {400, 4000},
-		{2000, 1}, {2000, 20}, {2000, 2000}, {2000, 200000},
+		{40, 4, false}, {40, 20, false}, {63, 20, false}, {64, 20, false},
+		{400, 20, false}, {400, 400, false}, {400, 4000, false},
+		{2000, 1, false}, {2000, 20, false}, {2000, 2000, false},
+		{2000, 200000, true},
 	}
 	for _, spelling := range []struct {
 		name  string
@@ -308,6 +320,9 @@ func TestUnwindBoundKey_StageWalkAgreesWithTheCounter(t *testing.T) {
 	} {
 		for _, c := range cells {
 			t.Run(fmt.Sprintf("%s/N=%d/B=%d", spelling.name, c.n, c.b), func(t *testing.T) {
+				if c.soak {
+					testlayers.RequireSoak(t)
+				}
 				eng := inljFixture(t, c.n, mod)
 				seek, hash := inljObserve(t, eng, spelling.query, inljAnyParams(c.b, mod))
 				stage := inljTriggerStage(inljLowerPlan(t, spelling.query), inljParams(c.b, mod), c.n)

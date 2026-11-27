@@ -89,7 +89,8 @@ working template in-tree.
 **What would invalidate it:** nothing measured; the exponent is 1.920 with r²=0.99894 across
 four sizes.
 **Validation:** `cypher/count_subquery_test.go`, `cypher/count_subquery_where_test.go`, the TCK
-suite, and `TestScaling_SubqueryComplexity` in `bench/audit352/` as the regression gate.
+suite, and `TestScaling_SubqueryRowCounts` in `bench/audit352/` as the regression gate (the timed
+fit, `TestScaling_SubqueryComplexity`, is soak-layer).
 
 ---
 
@@ -366,7 +367,7 @@ The model below is the in-process equivalent, measured with `getrusage(RUSAGE_SE
 | `UNWIND range(1,k) RETURN count(i)` — produce only | fixed 3.28 µs, marginal **40.1 ns/row** | 1.0000 |
 | **Ship cost per row** (difference) | **18.6 ns/row** | — |
 
-Reproduce: `go test -run '^TestCPUModel_FixedAndMarginal$' -v -timeout 30m ./bench/audit352/`
+Reproduce: `go test -tags=soak -run '^TestCPUModel_FixedAndMarginal$' -v -timeout 30m ./bench/audit352/`
 
 ### 3.2 Scan-path primitives (GOMAXPROCS=1, n=50 000, stable across n=5 000)
 
@@ -379,7 +380,7 @@ Reproduce: `go test -run '^TestCPUModel_FixedAndMarginal$' -v -timeout 30m ./ben
 
 **Cost of reading one property per scanned node: 45.95 ns/node.**
 
-Reproduce: `go test -run '^TestCPUModel_ScanShapes$' -v -timeout 20m ./bench/audit352/`
+Reproduce: `go test -tags=soak -run '^TestCPUModel_ScanShapes$' -v -timeout 20m ./bench/audit352/`
 
 ### 3.3 Per-row cost — the module's known weak axis, re-derived
 
@@ -698,11 +699,11 @@ go test -run='^$' -count=8 -benchmem \
 go test -run='^$' -bench='^BenchmarkShipSweep_' -benchmem -count=8 ./bench/audit352/
 
 # Complexity fit (SCB-2) and relationship-property materialisation (SCB-4)
-go test -run '^(TestScaling_SubqueryComplexity|TestRelPropertyMaterialisationCount)$' \
+go test -tags=soak -run '^(TestScaling_SubqueryComplexity|TestRelPropertyMaterialisationCount)$' \
   -v -timeout 40m ./bench/audit352/
 
 # Fresh fixed/marginal CPU model (§3.1, §3.2)
-go test -run '^(TestCPUInstrumentSanity|TestCPUModel_FixedAndMarginal|TestCPUModel_ScanShapes)$' \
+go test -tags=soak -run '^(TestCPUInstrumentSanity|TestCPUModel_FixedAndMarginal|TestCPUModel_ScanShapes)$' \
   -v -timeout 40m ./bench/audit352/
 
 # GC tax of a resident graph (§3.5)
@@ -714,7 +715,7 @@ go test -run='^$' -bench='^BenchmarkConcurrentRead$' -benchmem -count=5 \
 go test -run='^$' -bench='^BenchmarkPlanCacheScaling$' -count=5 ./bench/audit352/
 
 # Plans and per-operator PROFILE output
-go test -run='^(TestLogPlans|TestProfileShapes|TestPaginationPlans|TestExpandShapePlans)$' \
+go test -tags=soak -run='^(TestLogPlans|TestProfileShapes|TestPaginationPlans|TestPaginationRowCounts|TestExpandShapePlans|TestExpandShapeRowCounts|TestProjectionShapeRowCounts)$' \
   -v ./bench/audit352/
 
 # search/ and store/wal (§2 "not a bottleneck")

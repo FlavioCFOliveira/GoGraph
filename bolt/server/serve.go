@@ -1296,6 +1296,9 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 	// budget (the default when no GOMEMLIMIT is set) detaches the accounting.
 	cr.SetInboundBudget(s.inbound)
 	cw := proto.NewChunkedWriter(conn)
+	// The connection's own response encoder; see respBuf for why it is not
+	// drawn from a shared pool (#3171).
+	rb := newRespBuf()
 	// Every response frame accumulates in the writer's buffer instead of costing
 	// a write syscall of its own. Delivery is this function's responsibility from
 	// here on; see "The flush obligation" at the message loop below.
@@ -1332,7 +1335,7 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 	// makes handlePull stop streaming and the message loop below tear the
 	// connection down.
 	sess.setRecordSink(func(rec *proto.Record) error {
-		if !s.writeResponse(cw, conn, rec, remote) {
+		if !s.writeResponse(cw, rb, conn, rec, remote) {
 			return errRecordWrite
 		}
 		return nil
@@ -1472,11 +1475,9 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 	// timeout still receives a typed FAILURE.
 	var txTimer clock.Timer
 	var txTimerC <-chan time.Time
-	// reqReader is reset to each inbound frame's bytes and fed to a pooled
-	// Decoder, so request decoding allocates neither a Decoder (with its ~4 KiB
-	// bufio) nor a bytes.Reader per message (#1517). It is owned by this single
-	// message-loop goroutine, so no synchronisation is needed on it.
-	var reqReader bytes.Reader
+	// The connection's own request decoder; see reqDecoder for why it is not
+	// drawn from a shared pool (#1517, #3173).
+	reqDec := newReqDecoder()
 	// txTimerAt is the instant txTimer is currently armed for, so the timer is
 	// only rebuilt when the effective deadline actually moves. The IDLE deadline
 	// moves on every message, so unlike the total-lifetime deadline it cannot be
@@ -1627,14 +1628,13 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 				return
 			}
 
-			// Decode request from PackStream bytes, reusing the per-connection
-			// reqReader and a pooled Decoder (#1517). DecodeRequest fully
-			// materialises msg — ReadString/ReadBytes copy into fresh allocations
+			// Decode request from PackStream bytes through the connection's own
+			// reqDecoder (#1517, #3173). DecodeRequest fully materialises msg —
+			// ReadString/ReadBytes copy into fresh allocations
 			// (packstream/decoder.go), never aliasing the Decoder's bufio buffer —
-			// so the Decoder is safe to return to the pool the moment it returns,
+			// so the decoder is free for the next message the moment it returns,
 			// even on a decode error.
-			reqReader.Reset(res.raw)
-			msg, decErr := decodeRequestBudgeted(&reqReader, s.inbound)
+			msg, decErr := reqDec.decodeRequestBudgeted(res.raw, s.inbound)
 			if decErr != nil {
 				if errors.Is(decErr, packstream.ErrInboundBudgetExceeded) {
 					// The engine-wide inbound-decode memory ceiling was reached:
@@ -1644,7 +1644,7 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 					// intact; nothing was allocated). #1845 (CWE-770).
 					s.log.Warn("bolt: inbound decode memory budget exceeded",
 						slog.String("remote", remote))
-					if !s.writeResponse(cw, conn, &proto.Failure{
+					if !s.writeResponse(cw, rb, conn, &proto.Failure{
 						Code:    "Neo.TransientError.General.OutOfMemoryError",
 						Message: "server inbound decode memory limit reached; retry later",
 					}, remote) {
@@ -1667,7 +1667,7 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 				s.log.Warn("bolt: decode error",
 					slog.String("remote", remote),
 					slog.String("err", decErr.Error()))
-				if !s.writeResponse(cw, conn, &proto.Failure{
+				if !s.writeResponse(cw, rb, conn, &proto.Failure{
 					Code:    "Neo.ClientError.Request.Invalid",
 					Message: "malformed Bolt message",
 				}, remote) {
@@ -1702,7 +1702,7 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 				s.log.Error("bolt: handler error",
 					slog.String("remote", remote),
 					slog.String("err", handlerErr.Error()))
-				if !s.writeResponse(cw, conn, &proto.Failure{
+				if !s.writeResponse(cw, rb, conn, &proto.Failure{
 					Code: "Neo.DatabaseError.General.UnknownError",
 					// Route through sanitiseErr so this branch upholds the same
 					// no-internal-leak invariant as every other FAILURE path: a
@@ -1718,7 +1718,7 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 			// Send all response messages.
 			done := false
 			for _, resp := range responses {
-				if !s.writeResponse(cw, conn, resp, remote) {
+				if !s.writeResponse(cw, rb, conn, resp, remote) {
 					done = true
 					break
 				}
@@ -1837,11 +1837,11 @@ func (s *Server) flushOnTeardown(cw *proto.ChunkedWriter, conn net.Conn, remote 
 // writes one response, logging and returning false on a write error so the
 // caller tears the connection down. It centralises the write-deadline handling
 // the per-read deadline (now owned by the reader goroutine) no longer covers.
-func (s *Server) writeResponse(cw *proto.ChunkedWriter, conn net.Conn, msg any, remote string) bool {
+func (s *Server) writeResponse(cw *proto.ChunkedWriter, rb *respBuf, conn net.Conn, msg any, remote string) bool {
 	// Zero ConnTimeout CLEARS the write deadline rather than arming an immediate
 	// one; see readDeadlineAt.
 	_ = conn.SetWriteDeadline(readDeadlineAt(s.opts.ConnTimeout)) // a write error below tears the conn down anyway
-	if err := sendResponse(cw, msg); err != nil {
+	if err := sendResponse(cw, rb, msg); err != nil {
 		s.log.Warn("bolt: write error",
 			slog.String("remote", remote),
 			slog.String("err", err.Error()))
@@ -1850,73 +1850,118 @@ func (s *Server) writeResponse(cw *proto.ChunkedWriter, conn net.Conn, msg any, 
 	return true
 }
 
-// reqDecPool pools request Decoders for the read path: each Get resets a pooled
-// Decoder (with its ~4 KiB bufio) to read from the caller's bytes.Reader
-// (#1517). The serve loop pairs it with a per-connection reqReader, so request
-// decoding reuses both the Decoder and the Reader instead of allocating a fresh
-// pair per message. sync.Pool keeps it safe across connections.
-var reqDecPool = packstream.NewDecodePool()
+// reqDecoder bundles a reusable bytes.Reader with the packstream Decoder
+// permanently bound to it, so the per-message request read path allocates
+// neither a Decoder (with its 4 KiB bufio.Reader) nor a bytes.Reader for every
+// inbound Bolt message (#1517).
+//
+// Ownership: each connection owns exactly one reqDecoder, created by handleConn
+// and dropped with the connection; there is no shared pool. A package-level
+// sync.Pool here allocated a fresh Decoder on every miss, and under the race
+// detector sync.Pool.Put drops one value in four by design, so a race-enabled
+// run built a new decoder for about one request in four (rmp #3173, the same
+// cause as the response encoder in #3171; see respBuf).
+//
+// Bound: one reqDecoder per live connection, so at most MaxConnections in
+// total; each retains a fixed ~4.2 KiB (the Decoder, its 4 KiB bufio.Reader and
+// the bytes.Reader header). It retains no message bytes: the reader is pointed
+// at each frame only for the duration of its decode.
+//
+// Concurrency: a reqDecoder is NOT safe for concurrent use. It is used only by
+// its connection's single message-handling goroutine, which decodes one request
+// at a time.
+type reqDecoder struct {
+	rd  bytes.Reader
+	dec *packstream.Decoder
+}
 
-// decodeRequestBudgeted decodes one Bolt request from src through a pooled
-// decoder, charging its decoded collections against the engine-wide inbound
-// budget so aggregate pre-auth decode memory is bounded across connections
-// (#1845). The reserved bytes are returned when decoding completes — on the
-// normal, error, and panic paths alike — via a deferred release, before the
-// decoder is returned to the pool. A nil/disabled budget makes this a plain
-// pooled decode with no extra accounting.
-func decodeRequestBudgeted(src *bytes.Reader, budget *packstream.InboundBudget) (any, error) {
-	dec := reqDecPool.Get(src)
-	dec.SetInboundBudget(budget)
+// newReqDecoder returns a reqDecoder whose Decoder reads from its own reader.
+func newReqDecoder() *reqDecoder {
+	rq := &reqDecoder{}
+	rq.dec = packstream.NewDecoder(&rq.rd)
+	return rq
+}
+
+// decodeRequestBudgeted decodes one Bolt request from raw, charging its decoded
+// collections against the engine-wide inbound budget so aggregate pre-auth
+// decode memory is bounded across connections (#1845). The reserved bytes are
+// returned when decoding completes — on the normal, error, and panic paths
+// alike — via a deferred release. A nil/disabled budget makes this a plain
+// decode with no extra accounting.
+func (rq *reqDecoder) decodeRequestBudgeted(raw []byte, budget *packstream.InboundBudget) (any, error) {
+	rq.rd.Reset(raw)
+	// Reset discards any bytes a prior decode left buffered, detaches a stale
+	// budget, and recomputes the message byte bound from the new frame.
+	rq.dec.Reset(&rq.rd)
+	rq.dec.SetInboundBudget(budget)
 	defer func() {
-		dec.ReleaseInboundBudget()
-		reqDecPool.Put(dec)
+		rq.dec.ReleaseInboundBudget()
+		// Drop the reference to the frame so an idle connection does not pin
+		// the last request's bytes.
+		rq.rd.Reset(nil)
 	}()
-	return proto.DecodeRequest(dec)
+	return proto.DecodeRequest(rq.dec)
 }
 
 // respBuf bundles a reusable encode buffer with the packstream Encoder
-// permanently bound to it. It is pooled so the hot per-message sendResponse path
-// does not allocate a fresh bytes.Buffer, Encoder, and internal bufio.Writer for
-// every Bolt response frame — every SUCCESS / RECORD / FAILURE goes through
-// sendResponse, so under a streaming PULL or a busy connection that is one
-// allocation set per row (#1518).
+// permanently bound to it, so the per-message sendResponse path does not
+// allocate a fresh bytes.Buffer, Encoder, and internal bufio.Writer for every
+// Bolt response frame — every SUCCESS / RECORD / FAILURE goes through
+// sendResponse, so under a streaming PULL that is one allocation set per row
+// (#1518).
+//
+// Ownership: each connection owns exactly one respBuf, created by handleConn
+// and dropped with the connection; there is no shared pool. A package-level
+// sync.Pool here allocated a fresh respBuf on every miss, and under the race
+// detector sync.Pool.Put drops one value in four by design, so a race-enabled
+// run allocated a new encoder for about one message in four (5.5 GB in the
+// internal/sim production profile, rmp #3171). Binding the encoder to the
+// connection is also what the reference Bolt implementations do: the
+// neo4j-go-driver keeps one chunker buffer and packer per connection
+// (neo4j/internal/bolt/bolt5.go, chunker.go), and the Neo4j server installs its
+// PackStream encoders per Netty channel (PackstreamStructEncoder,
+// ChunkFrameEncoder).
+//
+// Bound: one respBuf per live connection, so at most MaxConnections in total;
+// each retains its Encoder (with a 4 KiB bufio.Writer) and a byte buffer whose
+// capacity never exceeds maxRetainedRespBufCap after a message completes.
+//
+// Concurrency: a respBuf is NOT safe for concurrent use. It is used only by its
+// connection's single message-handling goroutine — the same goroutine that owns
+// the connection's ChunkedWriter, which is not concurrency-safe either.
 type respBuf struct {
 	enc *packstream.Encoder
 	buf bytes.Buffer
 }
 
-// maxPooledRespBufCap bounds the backing array a pooled respBuf may retain: a
-// single oversized RECORD (a large string/list property) must not pin a big
-// buffer in the pool indefinitely. Buffers that grew past this are dropped on
-// return and a fresh one is allocated on the next miss.
-const maxPooledRespBufCap = 64 << 10 // 64 KiB
-
-// respBufPool pools respBuf values across all connections. The Encoder wraps
-// &rb.buf for the lifetime of the respBuf; sendResponse resets both before each
-// use, so a respBuf returned after a mid-encode error is cleaned on next Get.
-var respBufPool = sync.Pool{
-	New: func() any {
-		rb := &respBuf{}
-		rb.enc = packstream.NewEncoder(&rb.buf)
-		return rb
-	},
+// newRespBuf returns a respBuf whose Encoder writes into its own buffer.
+func newRespBuf() *respBuf {
+	rb := &respBuf{}
+	rb.enc = packstream.NewEncoder(&rb.buf)
+	return rb
 }
 
-// sendResponse encodes a single proto response message and writes it as a
-// chunked Bolt message, reusing a pooled buffer+encoder (#1518).
-func sendResponse(cw *proto.ChunkedWriter, msg any) error {
-	//nolint:forcetypeassert // respBufPool is an unexported package-level sync.Pool whose New returns *respBuf, and every Put in this package passes *respBuf, so Get cannot yield another type
-	rb := respBufPool.Get().(*respBuf)
+// maxRetainedRespBufCap bounds the backing array a respBuf may retain between
+// messages: a single oversized RECORD (a large string/list property) must not
+// pin a big buffer for the rest of the connection's life. A buffer that grew
+// past this is released once its message is written, and the next message
+// starts from an empty buffer.
+const maxRetainedRespBufCap = 64 << 10 // 64 KiB
+
+// sendResponse encodes a single proto response message into rb and writes it
+// as a chunked Bolt message to cw. rb must be the calling connection's own
+// respBuf (#1518, #3171).
+func sendResponse(cw *proto.ChunkedWriter, rb *respBuf, msg any) error {
 	// Reset the encoder's internal bufio.Writer (discards any bytes left
 	// buffered by a prior mid-encode error) and clear the byte buffer.
 	rb.enc.Reset(&rb.buf)
 	rb.buf.Reset()
 	defer func() {
 		// WriteMessage below consumes buf.Bytes() synchronously, so the buffer
-		// is safe to reuse the moment sendResponse returns. Drop oversized
-		// buffers instead of pooling them to bound retained memory.
-		if rb.buf.Cap() <= maxPooledRespBufCap {
-			respBufPool.Put(rb)
+		// is free the moment sendResponse returns. Release an oversized backing
+		// array instead of retaining it to bound per-connection memory.
+		if rb.buf.Cap() > maxRetainedRespBufCap {
+			rb.buf = bytes.Buffer{}
 		}
 	}()
 	if rec, ok := msg.(*proto.Record); ok {

@@ -291,3 +291,16 @@ func (op *ColumnarProject) fillChunkFromChunk(dst *Chunk, maxRows int) (int, err
 	}
 	return n, err
 }
+
+// Close returns the chunk-input source batch to the node-scan chunk pool and
+// closes the child (rmp #3175). The batch is owned by this operator alone: every
+// chunk filler copies the cells it reads into the caller's destination, so
+// nothing references the batch after Close. It is cleared so a later
+// Init/FillChunk cycle takes a fresh one and a repeated Close is a no-op for it.
+// [releaseChunk] pools only the node-ID shape, so a scalar-input batch is simply
+// dropped.
+func (op *ColumnarProject) Close() error {
+	releaseChunk(op.scratch)
+	op.scratch = nil
+	return op.Project.Close()
+}

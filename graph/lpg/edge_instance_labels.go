@@ -265,5 +265,5 @@ func (g *Graph[N, W]) removeEdgeInstanceInfo(src, dst N, idx int64, tx *writeCtx
 
 // edgeInstanceLabelShardFor selects the responsible shard.
 func (g *Graph[N, W]) edgeInstanceLabelShardFor(k edgeKey) *edgeInstanceLabelShard {
-	return &g.edgeInstanceLabelShards[uint64(k.src)&(propMapShards-1)]
+	return &g.edgeInstStores().labels[uint64(k.src)&(propMapShards-1)]
 }

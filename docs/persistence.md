@@ -2147,9 +2147,13 @@ before returning.
 
 The recovery contract is verified by the fuzz test in
 `store/recovery/recovery_test.go::TestRecovery_FuzzedTruncation`,
-which truncates the WAL at random offsets for 200 iterations and
+which truncates the WAL at random offsets for 64 iterations and
 asserts that the recovered graph is always a prefix of the
-committed op sequence.
+committed op sequence. With its fixed seed, 64 cuts cover every
+transaction count (5 to 24), every sixteenth of a transaction's
+extent, and cuts in the first and the last transaction; every-offset
+truncation is covered by `store/wal` `TestReader_TornAtEveryOffset`
+and `TestRecovery_MultiOpTransactionAtomic_TornAtEveryBoundary`.
 
 ## Rolling-upgrade harness
 

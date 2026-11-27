@@ -87,12 +87,55 @@ func runLadder(t *testing.T, lc *ladderConfig) {
 	}
 }
 
+// ladderSoloOps is the per-arm total at level 1 in the short layer (rmp #3159).
+// One goroutine has no peer to contend with, so level 1 proves only that every
+// arm's checks hold on an uncontended run; each operation there is a serial
+// commit paying a full injected fsync, which made level 1 the slowest level.
+// At 8 every level-1 check evaluates on observed work (L01 3 read
+// transactions, L06 an own-write seek, L10 commits overlapping checkpoints);
+// 4, the per-goroutine floor, also passes but leaves L01 one read transaction.
+// Arms in rowOps keep their measured totals (forRow overrides this).
+const ladderSoloOps = 8
+
 // TestLadder is the short layer: 1, 8 and 64 goroutines.
 //
-// The durable stores run with injected fsync latency (internal/synclatency,
-// rmp #3022), so the commit window a RAM drive shrinks stays open.
+// Level 1 runs every per-level arm at ladderSoloOps operations; levels 8 and 64
+// run the default totals, the once-per-run arms at 64, and the check that every
+// counter was emitted. The durable stores run with injected fsync latency
+// (internal/synclatency, rmp #3022), so the commit window a RAM drive shrinks
+// stays open.
 func TestLadder(t *testing.T) {
+	lat := synclatency.ForTest(t)
+
+	solo := defaultLadderConfig()
+	solo.levels = []int{1}
+	solo.totalOps = ladderSoloOps
+	solo.syncLatency = lat
+	for _, r := range ladderRows() {
+		if !r.once {
+			solo.rows = append(solo.rows, r.id)
+		}
+	}
+	runLadder(t, &solo)
+
 	lc := defaultLadderConfig()
+	lc.levels = []int{8, 64}
+	lc.syncLatency = lat
+	runLadder(t, &lc)
+}
+
+// TestLadderL22ImageFollowsCheckpoint guards L22's crash-image trigger (rmp
+// #3162). The hook starts the checkpointer only once the image is claimed, the
+// worst case of the race a loaded host produces: the first checkpoint has not
+// finished at the half-way acknowledgement. The old trigger required a
+// completed checkpoint before claiming, so under the hook it never claimed and
+// crash_image_after_checkpoint failed on every run; the image must now be
+// taken, after a checkpoint, and recover every acknowledged transfer.
+func TestLadderL22ImageFollowsCheckpoint(t *testing.T) {
+	lc := defaultLadderConfig()
+	lc.levels = []int{8}
+	lc.rows = []string{"L22"}
 	lc.syncLatency = synclatency.ForTest(t)
+	lc.holdFirstCheckpoint = true
 	runLadder(t, &lc)
 }

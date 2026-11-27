@@ -35,6 +35,11 @@ func TestFitExponent_RejectsBadInput(t *testing.T) {
 		{"zero cost", []int{1, 2}, []float64{0, 2}},
 		{"negative cost", []int{1, 2}, []float64{-1, 2}},
 		{"repeated degree (no spread)", []int{4, 4}, []float64{1, 2}},
+		// Distinct as ints, one value as float64 (2^53+1 rounds to 2^53): the
+		// x = log(degree) values have no spread, so the slope is undefined. The
+		// old integer distinctness check let it through and returned a finite
+		// slope (rmp #2618).
+		{"degrees equal as float64", []int{1 << 53, 1<<53 + 1}, []float64{1, 2}},
 	} {
 		if got := expandinto.FitExponent(tc.degrees, tc.costs); !math.IsNaN(got) {
 			t.Fatalf("%s: FitExponent = %v, want NaN", tc.name, got)

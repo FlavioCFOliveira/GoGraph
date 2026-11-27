@@ -42,7 +42,6 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
-	"runtime"
 	"runtime/pprof"
 	"sync"
 	"sync/atomic"
@@ -53,6 +52,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/clock"
 	"github.com/FlavioCFOliveira/GoGraph/internal/crashpoint"
+	"github.com/FlavioCFOliveira/GoGraph/internal/gcgate"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	"github.com/FlavioCFOliveira/GoGraph/store/snapshot"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
@@ -1090,9 +1090,12 @@ func (c *Checkpointer[N, W]) writeAndTruncate(seq uint64, capt *snapshot.Capture
 	// is the checkpoint's own (see snapshot.captureBoundary for the same rule
 	// inside the capture); GOGC and GOMEMLIMIT are never changed. Measured on the
 	// audited store: 210 ms for a 4.1 GiB live heap, against a 9.1-9.6 s
-	// checkpoint whose peak it keeps at the capture's (rmp #3144).
+	// checkpoint whose peak it keeps at the capture's (rmp #3144). Like the
+	// capture's, the collection is forced only on a live heap of at least
+	// gcgate.CheckpointThreshold: on a smaller one the image is small too, and
+	// the pacer bounds it (rmp #3175).
 	capt = nil //nolint:ineffassign,wastedassign // drops the last reference before the forced collection
-	runtime.GC()
+	gcgate.CollectIfLiveAtLeast(gcgate.CheckpointThreshold)
 	// READ THE PUBLISHED SNAPSHOT BACK BEFORE ANY WAL BYTE IS DISCARDED
 	// (rmp #2749, rmp #2780). The self-sufficiency test below matches manifest
 	// file NAMES; only this readback, by the reader and codec recovery uses,

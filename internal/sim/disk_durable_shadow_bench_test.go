@@ -36,9 +36,9 @@ import (
 //
 // Against the same tree with markSyncedTo replaced by an unconditional
 // durableData clone, the cost is a clean doubling of the entire append path,
-// flat across sizes because SimDisk's own growing Write already reallocates the
-// whole buffer per append — the clone simply copies every one of those bytes a
-// second time:
+// flat across sizes because SimDisk's own growing Write then reallocated the
+// whole buffer per append (geometric since rmp #3175) — the clone simply copied
+// every one of those bytes a second time:
 //
 //	geomean  sec/op +97.64%   B/op +99.94%   allocs/op +97.84%   (p=0.002, all sizes)
 //

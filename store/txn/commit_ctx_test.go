@@ -7,8 +7,6 @@ package txn_test
 import (
 	"context"
 	"errors"
-	"os"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -16,25 +14,22 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
+	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
-// walBytes is the total size of the files under dir, the WAL lock excluded.
-func walBytes(t *testing.T, dir string) int64 {
-	t.Helper()
-	var n int64
-	err := filepath.Walk(dir, func(_ string, info os.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
-		if !info.IsDir() && info.Name() != "wal.lock" {
-			n += info.Size()
-		}
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return n
+// walAppended reports how many frames, and how many frame bytes, w has
+// appended over its lifetime: every frame a commit logs, flushed or still
+// buffered, and nothing else.
+//
+// It replaces a sum of the file sizes under the WAL directory (rmp #3142). That
+// sum also counted the spare segment the writer's background preparer creates
+// after a rollover-capable open: an empty 32-byte segment file that appears at
+// a time the test does not control. Under host load it appeared after the
+// baseline was taken, and the test reported the WAL growing from 311 to 343
+// bytes although no frame had been appended.
+func walAppended(w *wal.Writer) (frames, bytes uint64) {
+	st := w.Stats()
+	return st.Frames, st.Bytes
 }
 
 func TestCommitCtx_CancelledWhileWaitingLogsNothing(t *testing.T) {
@@ -49,7 +44,7 @@ func TestCommitCtx_CancelledWhileWaitingLogsNothing(t *testing.T) {
 	if err := setup.Commit(); err != nil {
 		t.Fatalf("setup: %v", err)
 	}
-	before := walBytes(t, dir)
+	beforeFrames, beforeBytes := walAppended(w)
 
 	// A bounded commit holds an uncommitted version of x.p across its durable
 	// step until released.
@@ -89,8 +84,9 @@ func TestCommitCtx_CancelledWhileWaitingLogsNothing(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("CommitCtx did not return after cancellation")
 	}
-	if after := walBytes(t, dir); after != before {
-		t.Errorf("the cancelled commit grew the WAL from %d to %d bytes", before, after)
+	if frames, bytes := walAppended(w); frames != beforeFrames || bytes != beforeBytes {
+		t.Errorf("the cancelled commit appended to the WAL: %d frames / %d bytes before, %d / %d after",
+			beforeFrames, beforeBytes, frames, bytes)
 	}
 
 	close(releaseB)

@@ -17,6 +17,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/bench/contention"
 	"github.com/FlavioCFOliveira/GoGraph/internal/subproc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/testlayers"
 )
 
 // trivialWorkload is a fixture with a KNOWN contention shape: every operation
@@ -284,6 +285,31 @@ func TestObserveNegativeControl(t *testing.T) {
 	}
 }
 
+// stabilityWorkload and stabilityLevel are the real module workload and
+// concurrency level the reproducibility criterion and its short-layer
+// non-vacuity check observe.
+const (
+	stabilityWorkload = "cypher-write-mem"
+	stabilityLevel    = 16
+	// minModuleSites is the fewest GoGraph lock sites one observation of
+	// stabilityWorkload must attribute for a ranking of them to mean anything.
+	minModuleSites = 3
+)
+
+// TestObserveAttributesModuleSites is the short-layer half of the
+// reproducibility criterion: ONE fresh-process observation of a real module
+// workload must attribute at least minModuleSites GoGraph lock sites. Without
+// it, an instrument that had stopped attributing module frames at all (a
+// profile that no longer carries them, or a moduleSites that no longer parses
+// pprof's output) would only be caught in the soak layer.
+func TestObserveAttributesModuleSites(t *testing.T) {
+	sites := moduleSites(t, runObservation(t, stabilityWorkload, stabilityLevel))
+	if len(sites) < minModuleSites {
+		t.Fatalf("one observation of %s at level %d attributed %d module lock sites, want >= %d: %v",
+			stabilityWorkload, stabilityLevel, len(sites), minModuleSites, sites)
+	}
+}
+
 // TestObserveTopSitesAreStable is the reproducibility criterion. Two runs of
 // the same workload at the same level, each in its own fresh process, must
 // agree on the top module lock sites: a ranking that moves between runs cannot
@@ -292,26 +318,30 @@ func TestObserveNegativeControl(t *testing.T) {
 // It drives a REAL module workload rather than the synthetic control. The
 // question is whether GoGraph's own lock sites rank stably, and a fixture with
 // a single mutex could not answer it.
+//
+// Layer: soak (testlayers.RequireSoak). Its subject is the reproducibility of a
+// measurement: two fresh-process profiling runs of a real workload, about 22 s
+// under -race. The short layer keeps the instrument's non-vacuity on a real
+// workload through TestObserveAttributesModuleSites (one run), and its
+// attribution through TestObserveSeesKnownContention and
+// TestObserveNegativeControl.
 func TestObserveTopSitesAreStable(t *testing.T) {
-	const (
-		workload = "cypher-write-mem"
-		level    = 16
-		topN     = 5
-	)
-	first := moduleSites(t, runObservation(t, workload, level))
-	second := moduleSites(t, runObservation(t, workload, level))
+	testlayers.RequireSoak(t)
+	const topN = 5
+	first := moduleSites(t, runObservation(t, stabilityWorkload, stabilityLevel))
+	second := moduleSites(t, runObservation(t, stabilityWorkload, stabilityLevel))
 
 	// Non-vacuity. Two empty rankings agree, so without this the test would
 	// pass most loudly in exactly the case where the instrument had stopped
 	// attributing anything at all.
-	const wantAtLeast = 3
+	const wantAtLeast = minModuleSites
 	if len(first) < wantAtLeast || len(second) < wantAtLeast {
 		t.Fatalf("ranking attributed too few module sites to constitute a stability test: %d and %d, want >= %d each\n first: %v\nsecond: %v",
 			len(first), len(second), wantAtLeast, first, second)
 	}
 	if diff := rankDisagreements(first, second, topN); len(diff) > 0 {
 		t.Errorf("top-%d module lock sites of %s at level %d rank differently between two runs (tolerance %.2f cum%% points):\n%s\n first: %v\nsecond: %v",
-			topN, workload, level, cumTieTolerance, strings.Join(diff, "\n"),
+			topN, stabilityWorkload, stabilityLevel, cumTieTolerance, strings.Join(diff, "\n"),
 			first[:min(topN, len(first))], second[:min(topN, len(second))])
 	}
 }

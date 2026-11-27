@@ -19,7 +19,7 @@ func TestCommitCtx_HonoursDeadlineBehindHeldVisibilityGate(t *testing.T) {
 	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
 
 	dir := t.TempDir()
-	_, g, st := ioOpen(t, dir)
+	w, g, st := ioOpen(t, dir)
 	setup := st.Begin()
 	if err := setup.AddNode("x"); err != nil {
 		t.Fatal(err)
@@ -27,7 +27,7 @@ func TestCommitCtx_HonoursDeadlineBehindHeldVisibilityGate(t *testing.T) {
 	if err := setup.Commit(); err != nil {
 		t.Fatalf("setup: %v", err)
 	}
-	before := walBytes(t, dir)
+	beforeFrames, beforeBytes := walAppended(w)
 
 	// The longest-lived strong holder: an embedder's LockBarrier, held from
 	// another goroutine until released.
@@ -72,8 +72,9 @@ func TestCommitCtx_HonoursDeadlineBehindHeldVisibilityGate(t *testing.T) {
 		t.Fatalf("CommitCtx behind a held visibility gate: err = %v, want context.DeadlineExceeded", err)
 	}
 	release()
-	if after := walBytes(t, dir); after != before {
-		t.Fatalf("the refused commit grew the WAL from %d to %d bytes", before, after)
+	if frames, bytes := walAppended(w); frames != beforeFrames || bytes != beforeBytes {
+		t.Fatalf("the refused commit appended to the WAL: %d frames / %d bytes before, %d / %d after",
+			beforeFrames, beforeBytes, frames, bytes)
 	}
 	if _, ok := g.GetNodeProperty("x", "p"); ok {
 		t.Fatal("the refused commit left x.p visible")

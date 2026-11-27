@@ -209,18 +209,19 @@ func projectFwdToRevByTranspose(
 	useHandles := fwdHandles != nil && revHandles != nil &&
 		len(fwdHandles) >= len(fwdEdges) && len(revHandles) >= len(revEdges)
 
-	cursor := make([]uint64, len(revVerts))
+	cursor := acquireTransposeCursor(len(revVerts))
+	defer releaseTransposeCursor(cursor)
 	for u := uint64(0); u+1 < uint64(len(fwdVerts)); u++ {
 		for k := fwdVerts[u]; k < fwdVerts[u+1]; k++ {
 			v := uint64(fwdEdges[k])
 			if v+1 >= uint64(len(revVerts)) {
 				return false
 			}
-			revPos := revVerts[v] + cursor[v]
+			revPos := revVerts[v] + (*cursor)[v]
 			if revPos >= revVerts[v+1] {
 				return false
 			}
-			cursor[v]++
+			(*cursor)[v]++
 			if uint64(revEdges[revPos]) != u {
 				return false
 			}

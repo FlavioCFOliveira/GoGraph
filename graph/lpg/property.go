@@ -403,7 +403,7 @@ func (g *Graph[N, W]) setNodePropertyInfo(n N, key string, value PropertyValue, 
 		}
 	}
 	bag.set(keyID, value)
-	s.m[id] = bag
+	s.setBag(id, bag)
 	s.mu.Unlock()
 	// The write is CLAIMED in this store; now cross-check the existence store —
 	// a pending DETACH DELETE of this node by another transaction refuses the
@@ -553,7 +553,7 @@ func (g *Graph[N, W]) delNodePropertyInfo(n N, key string, tx *writeCtx) {
 		if bag.del(keyID) {
 			delete(s.m, id)
 		} else {
-			s.m[id] = bag
+			s.setBag(id, bag)
 		}
 	}
 	s.mu.Unlock()

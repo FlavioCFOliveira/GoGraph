@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
-	"runtime"
 	"slices"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
@@ -14,6 +13,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/crashpoint"
+	"github.com/FlavioCFOliveira/GoGraph/internal/gcgate"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
@@ -567,15 +567,23 @@ func captureComponent(write func(io.Writer) (int64, uint32, error)) (component, 
 // boundaries): 200-245 ms each, about 1.07 s for the five. The checkpoint as a
 // whole still got faster, 9.80-10.39 s at e69e50e2 against 9.07-9.64 s, because
 // the capture now allocates 5,553 MiB instead of 16,175 MiB; and its peak
-// HeapInuse fell from 12,658-12,666 MiB to 6,846-6,847 MiB. On a small graph a
-// collection costs well under a millisecond.
+// HeapInuse fell from 12,658-12,666 MiB to 6,846-6,847 MiB.
+//
+// # Only on a large heap (rmp #3175)
+//
+// The collection is forced only when the process's live heap is at least
+// [gcgate.CheckpointThreshold]. Below it the bound is not worth a full cycle:
+// the pacer already collects once the heap doubles, so a skip can add at most
+// about the threshold to the peak, while a forced cycle costs its fixed
+// stop-the-world overhead each time. The simulator's checkpoints, on a 2-6 MiB
+// live heap, spent 27 % of their test's CPU in these collections.
 func captureBoundary(at *lpg.Snapshot) {
 	if at != nil {
 		// Crash-injection point between two components of a checkpoint's
 		// capture, with part of the image in memory and nothing published
 		// (rmp #3144). Compiled out (no-op) in every released binary.
 		crashpoint.Breakpoint("snapshot.capture.component-boundary")
-		runtime.GC()
+		gcgate.CollectIfLiveAtLeast(gcgate.CheckpointThreshold)
 	}
 }
 

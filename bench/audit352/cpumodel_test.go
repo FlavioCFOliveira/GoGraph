@@ -16,6 +16,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/testlayers"
 )
 
 // --- CPU instrument -------------------------------------------------------
@@ -460,10 +461,15 @@ var cpuModelKs = []int{1, 10, 100, 1000, 10000}
 // Their difference at the same k isolates SHIPPING a row from PRODUCING it,
 // which is the whole question this audit is pointed at.
 //
+// Layer: soak. It is a time-sized measurement whose only assertions, the row
+// counts every op must ship, are kept in the short layer by
+// TestCPUModel_ShapesShipExpectedRows.
+//
 // Run explicitly:
 //
-//	go test -run '^TestCPUModel_FixedAndMarginal$' -v -timeout 30m ./bench/audit352/
+//	go test -tags=soak -run '^TestCPUModel_FixedAndMarginal$' -v -timeout 30m ./bench/audit352/
 func TestCPUModel_FixedAndMarginal(t *testing.T) {
+	testlayers.RequireSoak(t)
 	if testing.Short() {
 		t.Skip("cpu model sweep is not a short-layer test")
 	}
@@ -490,18 +496,18 @@ func TestCPUModel_FixedAndMarginal(t *testing.T) {
 	agg := make([]fitPoint, 0, len(cpuModelKs))
 	t.Logf("%-14s %8s %10s %12s %12s %12s", "arm", "k", "ops", "gross us/op", "net us/op", "ns/op")
 	for _, k := range cpuModelKs {
-		q := fmt.Sprintf(`UNWIND range(1,%d) AS i RETURN i`, k)
+		q := cpuModelUnwind(k)
 		r := runArm(t, engine, "unwind", k, q, nil, k, warm, idle, dur)
 		t.Logf("%-14s %8d %10d %12.2f %12.2f %12.0f", r.name, r.k, r.ops, r.cpuPerOp, r.netPerOp, r.nsPerOp)
 		unwind = append(unwind, fitPoint{k: k, cpu: r.netPerOp})
 
-		qa := fmt.Sprintf(`UNWIND range(1,%d) AS i RETURN count(i) AS c`, k)
+		qa := cpuModelUnwindAgg(k)
 		ra := runArm(t, engine, "unwind_agg", k, qa, nil, 1, warm, idle, dur)
 		t.Logf("%-14s %8d %10d %12.2f %12.2f %12.0f", ra.name, ra.k, ra.ops, ra.cpuPerOp, ra.netPerOp, ra.nsPerOp)
 		agg = append(agg, fitPoint{k: k, cpu: ra.netPerOp})
 	}
 
-	noop := runArm(t, engine, "noop", 1, `RETURN 1 AS x`, nil, 1, warm, idle, dur)
+	noop := runArm(t, engine, "noop", 1, cpuModelNoop, nil, 1, warm, idle, dur)
 	t.Logf("%-14s %8d %10d %12.2f %12.2f %12.0f", noop.name, noop.k, noop.ops, noop.cpuPerOp, noop.netPerOp, noop.nsPerOp)
 
 	au, bu, r2u := olsFit(unwind)
@@ -520,7 +526,11 @@ func TestCPUModel_FixedAndMarginal(t *testing.T) {
 //	scan_filter  MATCH (n:Person) WHERE n.age > $a RETURN count(n)  -- visit N, filter N, ship 1
 //
 // scan_filter - scan_count is one expression evaluation per node.
+//
+// Layer: soak, like TestCPUModel_FixedAndMarginal; its Explain and row-count
+// assertions run in the short layer in TestCPUModel_ShapesShipExpectedRows.
 func TestCPUModel_ScanShapes(t *testing.T) {
+	testlayers.RequireSoak(t)
 	if testing.Short() {
 		t.Skip("scan shape sweep is not a short-layer test")
 	}
@@ -535,37 +545,8 @@ func TestCPUModel_ScanShapes(t *testing.T) {
 	for _, n := range []int{5000, 50000} {
 		n := n
 		t.Run(fmt.Sprintf("nodes=%d", n), func(t *testing.T) {
-			g := lpg.New[string, float64](adjlist.Config{})
-			for i := 0; i < n; i++ {
-				k := fmt.Sprintf("p%d", i)
-				must(g.AddNode(k))
-				must(g.SetNodeLabel(k, "Person"))
-				must(g.SetNodeProperty(k, "age", lpg.Int64Value(int64(1000+i%65000))))
-				must(g.SetNodeProperty(k, "name", lpg.StringValue(k)))
-			}
-			engine := cypher.NewEngine(g)
-			// Median of the ACTUAL age range this n produces (ages are
-			// 1000+i%65000), so the predicate selects ~half the nodes at
-			// every n. A fixed threshold selected 0 rows at n=5000 and made
-			// the "shipping" delta meaningless.
-			span := n
-			if span > 65000 {
-				span = 65000
-			}
-			mid := int64(1000 + span/2)
-
-			// scan_count: the count store may answer this without scanning.
-			// The plan is logged so the reader can tell which happened.
-			qCount := `MATCH (n:Person) RETURN count(n) AS c`
-			qCountProp := `MATCH (n:Person) RETURN count(n.age) AS c`
-			qFilter := fmt.Sprintf(`MATCH (n:Person) WHERE n.age > %d RETURN count(n) AS c`, mid)
-			qShip := fmt.Sprintf(`MATCH (n:Person) WHERE n.age > %d RETURN n.name`, mid)
-			wantShip := 0
-			for i := 0; i < n; i++ {
-				if int64(1000+i%65000) > mid {
-					wantShip++
-				}
-			}
+			engine, sq := newScanShapes(n)
+			qCount, qCountProp, qFilter, qShip, wantShip := sq.count, sq.countProp, sq.filter, sq.ship, sq.wantShip
 			for _, q := range []string{qCount, qCountProp, qFilter, qShip} {
 				p, err := engine.Explain(q, nil)
 				if err != nil {
@@ -589,6 +570,113 @@ func TestCPUModel_ScanShapes(t *testing.T) {
 			t.Logf("RATIO scan_filter / scan_filter_ship = %.2fx  [NOT a matched pair: the aggregating form plans on the ROW path (Filter+Project), the shipping form on the COLUMNAR path (ColumnarFilter). Compare the PLANS above before reading this.]",
 				rf.nsPerOp/rs.nsPerOp)
 		})
+	}
+}
+
+// cpuModelNoop, cpuModelUnwind and cpuModelUnwindAgg are the query shapes
+// of TestCPUModel_FixedAndMarginal: the noop floor, k rows produced and
+// shipped, and k rows produced with one shipped.
+const cpuModelNoop = `RETURN 1 AS x`
+
+func cpuModelUnwind(k int) string { return fmt.Sprintf(`UNWIND range(1,%d) AS i RETURN i`, k) }
+
+func cpuModelUnwindAgg(k int) string {
+	return fmt.Sprintf(`UNWIND range(1,%d) AS i RETURN count(i) AS c`, k)
+}
+
+// scanShapes are the queries of TestCPUModel_ScanShapes over one fixture
+// size, and the row count the shipping query must return.
+type scanShapes struct {
+	count, countProp, filter, ship string
+	wantShip                       int
+}
+
+// newScanShapes builds the n-node :Person fixture of TestCPUModel_ScanShapes
+// and returns an engine over it with the four scan queries.
+func newScanShapes(n int) (*cypher.Engine, scanShapes) {
+	g := lpg.New[string, float64](adjlist.Config{})
+	for i := 0; i < n; i++ {
+		k := fmt.Sprintf("p%d", i)
+		must(g.AddNode(k))
+		must(g.SetNodeLabel(k, "Person"))
+		must(g.SetNodeProperty(k, "age", lpg.Int64Value(int64(1000+i%65000))))
+		must(g.SetNodeProperty(k, "name", lpg.StringValue(k)))
+	}
+	// Median of the ACTUAL age range this n produces (ages are
+	// 1000+i%65000), so the predicate selects ~half the nodes at
+	// every n. A fixed threshold selected 0 rows at n=5000 and made
+	// the "shipping" delta meaningless.
+	span := min(n, 65000)
+	mid := int64(1000 + span/2)
+	sq := scanShapes{
+		// scan_count: the count store may answer this without scanning.
+		// The plan is logged so the reader can tell which happened.
+		count:     `MATCH (n:Person) RETURN count(n) AS c`,
+		countProp: `MATCH (n:Person) RETURN count(n.age) AS c`,
+		filter:    fmt.Sprintf(`MATCH (n:Person) WHERE n.age > %d RETURN count(n) AS c`, mid),
+		ship:      fmt.Sprintf(`MATCH (n:Person) WHERE n.age > %d RETURN n.name`, mid),
+	}
+	for i := 0; i < n; i++ {
+		if int64(1000+i%65000) > mid {
+			sq.wantShip++
+		}
+	}
+	return cypher.NewEngine(g), sq
+}
+
+// shippedRows runs query to completion and returns the number of rows it
+// shipped, failing tb on any error.
+func shippedRows(tb testing.TB, engine *cypher.Engine, query string) int {
+	tb.Helper()
+	res, err := engine.Run(context.Background(), query, nil)
+	if err != nil {
+		tb.Fatalf("Run(%q): %v", query, err)
+	}
+	n := 0
+	for res.Next() {
+		n++
+	}
+	if err := res.Err(); err != nil {
+		tb.Fatalf("Err(%q): %v", query, err)
+	}
+	if err := res.Close(); err != nil {
+		tb.Fatalf("Close(%q): %v", query, err)
+	}
+	return n
+}
+
+// TestCPUModel_ShapesShipExpectedRows is the short-layer half of the two
+// soak-layer CPU-model sweeps: every shape they time compiles and ships the
+// row count runArm asserts on every op. One run per shape instead of a
+// timed window, and the scan shapes at the smaller fixture size only.
+func TestCPUModel_ShapesShipExpectedRows(t *testing.T) {
+	g := lpg.New[string, float64](adjlist.Config{})
+	must(g.AddNode("seed"))
+	must(g.SetNodeLabel("seed", "Seed"))
+	engine := cypher.NewEngine(g)
+	for _, k := range cpuModelKs {
+		if got := shippedRows(t, engine, cpuModelUnwind(k)); got != k {
+			t.Errorf("unwind k=%d shipped %d rows, want %d", k, got, k)
+		}
+		if got := shippedRows(t, engine, cpuModelUnwindAgg(k)); got != 1 {
+			t.Errorf("unwind_agg k=%d shipped %d rows, want 1", k, got)
+		}
+	}
+	if got := shippedRows(t, engine, cpuModelNoop); got != 1 {
+		t.Errorf("noop shipped %d rows, want 1", got)
+	}
+
+	scan, sq := newScanShapes(5000)
+	for _, c := range []struct {
+		q    string
+		want int
+	}{{sq.count, 1}, {sq.countProp, 1}, {sq.filter, 1}, {sq.ship, sq.wantShip}} {
+		if _, err := scan.Explain(c.q, nil); err != nil {
+			t.Fatalf("Explain(%q): %v", c.q, err)
+		}
+		if got := shippedRows(t, scan, c.q); got != c.want {
+			t.Errorf("%q shipped %d rows, want %d", c.q, got, c.want)
+		}
 	}
 }
 

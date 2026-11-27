@@ -123,6 +123,17 @@ import (
 // versioned keeps a present read from ever colliding with a snapshot read that
 // happens to carry startTS 0 — a legitimate value for a reader that started
 // before any commit.
+//
+// # Reuse across instants (rmp #3167)
+//
+// An exact key match is not the only hit. Two snapshot readers at different
+// instants S1 and S2 need the same pair exactly when no topology-changing
+// commit lies in (min(S1,S2), max(S1,S2)], and [lpg.Graph.TopoCommitTS] — the
+// largest such commit's timestamp, recorded BEFORE that commit can become
+// visible — bounds that set. See [csrPairKey.servesAcross] for the rule and its
+// proof. Before this, every commit — including the label- and property-only
+// commits that are most of a mixed workload — moved startTS and forced an
+// O(V+E) rebuild on the next read.
 type csrPairKey struct {
 	epoch     uint64
 	startTS   uint64
@@ -146,16 +157,31 @@ type csrPairCache struct {
 	col   *exec.RelTypeColumn
 	key   csrPairKey
 	valid bool
+	// beforeLookup, when non-nil, runs at the start of every lookup, after the
+	// caller drew its key and before the mutex is taken. It is set only by
+	// tests, before the cache is shared, to hold a reader inside that window
+	// deterministically (TestCSRPairCache_StaleTopoBoundRefused); production
+	// leaves it nil and pays one predictable branch.
+	beforeLookup func()
+}
+
+// topoCommitSource is what a lookup reads its topology bound from:
+// [lpg.ReadView.TopoCommitTS]. It is an interface only so that the bound is
+// read INSIDE the lookup, under the cache mutex ([csrPairKey.servesAcross]),
+// rather than by the caller beforehand.
+type topoCommitSource interface {
+	TopoCommitTS() uint64
 }
 
 // newCSRPairCache returns an empty cache.
 func newCSRPairCache() *csrPairCache { return &csrPairCache{} }
 
-// get returns the cached pair when it describes exactly the state key names, or
-// (nil, nil, false) when the caller must build one.
-func (c *csrPairCache) get(key csrPairKey) (fwd, rev *csr.CSR[float64], ok bool) {
-	f, r, _, ok := c.getWithColumn(key)
-	return f, r, ok
+// get returns the cached pair when it describes the state key names — exactly,
+// or across instants ([csrPairKey.servesAcross]) — with the key it is filed
+// under, or ok false when the caller must build one.
+func (c *csrPairCache) get(key csrPairKey, topo topoCommitSource) (fwd, rev *csr.CSR[float64], at csrPairKey, ok bool) {
+	f, r, _, at, ok := c.getWithColumn(key, topo)
+	return f, r, at, ok
 }
 
 // getWithColumn is [csrPairCache.get] also returning the pair's relationship-type
@@ -163,20 +189,102 @@ func (c *csrPairCache) get(key csrPairKey) (fwd, rev *csr.CSR[float64], ok bool)
 // both in ONE lookup is the point of storing them together: a typed expand asks
 // for its adjacency and its type information in a single mutex acquisition, where
 // the retired per-type-set LRU cost it a second one on every outer row.
+//
+// topo supplies [lpg.Graph.TopoCommitTS], which is read HERE, under the mutex,
+// after the entry is observed and only when an exact match fails; see
+// [csrPairKey.servesAcross] for why reading it any earlier is unsound. at is the
+// key the served entry was FILED under, which differs from key on a hit across
+// instants and is the one a pair-derived structure must be filed against
+// ([csrPairCache.putColumn]).
 func (c *csrPairCache) getWithColumn(
-	key csrPairKey,
-) (fwd, rev *csr.CSR[float64], col *exec.RelTypeColumn, ok bool) {
+	key csrPairKey, topo topoCommitSource,
+) (fwd, rev *csr.CSR[float64], col *exec.RelTypeColumn, at csrPairKey, ok bool) {
 	if c == nil {
-		return nil, nil, nil, false
+		return nil, nil, nil, csrPairKey{}, false
+	}
+	if c.beforeLookup != nil {
+		c.beforeLookup()
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.valid || c.key != key {
+	if !c.valid || (c.key != key && !c.servesAcrossLocked(key, topo)) {
 		metrics.IncCounter("cypher.csr_pair_cache.misses", 1)
-		return nil, nil, nil, false
+		return nil, nil, nil, csrPairKey{}, false
 	}
 	metrics.IncCounter("cypher.csr_pair_cache.hits", 1)
-	return c.fwd, c.rev, c.col, true
+	return c.fwd, c.rev, c.col, c.key, true
+}
+
+// servesAcrossLocked reports whether the valid entry also serves key, reading
+// the topology bound only when the cheap structural conditions already hold.
+// The caller holds c.mu and has observed the entry, which is the ordering
+// [csrPairKey.servesAcross] requires of the bound.
+func (c *csrPairCache) servesAcrossLocked(key csrPairKey, topo topoCommitSource) bool {
+	if !c.key.versioned || !key.versioned || c.key.epoch != key.epoch {
+		return false
+	}
+	return c.key.servesAcross(key, topo.TopoCommitTS())
+}
+
+// servesAcross reports whether a pair built for the snapshot state k describes
+// the snapshot state other as well, although their start instants differ.
+//
+// # The rule
+//
+// Both must be snapshot reads (versioned), at the same eager epoch, and topoTS
+// must be at most min(k.startTS, other.startTS), where topoTS is
+// [lpg.Graph.TopoCommitTS] read UNDER THE CACHE MUTEX, AFTER the entry filed
+// under k was observed ([csrPairCache.servesAcrossLocked]).
+//
+// # Why it is sound
+//
+// An as-of build at instant S contains exactly the arcs whose versions are
+// visible at S between nodes live at S. Its output at S1 and at S2 can differ
+// only through a commit with a timestamp in (min, max] that changed topology —
+// an edge added or removed, a node tombstoned or revived, an edge label set or
+// cleared — or through a change no commit timestamp orders.
+//
+//   - Commits. Let T change topology with min < T.ts <= max. The instant equal
+//     to max was drawn from the published frontier, so T was published before
+//     that draw, and T's committer recorded T.ts before T could become visible
+//     (graph/mvcc/topo_commit.go). Both draws happen before topoTS is read:
+//     the looking reader drew other.startTS before it called the lookup, and
+//     the building reader drew k.startTS before its [csrPairCache.put], which
+//     released the mutex this lookup has since acquired and under which it
+//     observed the entry. So topoTS >= T.ts > min, and the rule refuses. An
+//     untransacted write is its own commit and records itself the same way.
+//   - Everything else is what the epoch component has always covered, and it
+//     still must match: any change that bumps the epoch after k's build sampled
+//     it makes the epochs differ.
+//
+// # Why topoTS may not be read before the mutex (rmp #3167 audit)
+//
+// The ordering above needs BOTH draws before the read. A bound read by the
+// looking reader before it reaches the mutex precedes the BUILDER's draw
+// whenever the entry was filed in between, and then it proves nothing about
+// (min, max]:
+//
+//	reader A  draws S2, reads topoTS = M0 <= S2       (T applied, not published)
+//	writer T  records T.ts, publishes                  (S2 < T.ts)
+//	reader B  draws S1 >= T.ts, builds a pair with T's arc, files it at (E, S1)
+//	reader A  looks up (E, S2): M0 <= min(S1, S2)      -> served T's arc
+//
+// Reading the bound under the mutex after the entry is observed places it
+// after B's put, so A reads M >= T.ts > S2 and builds its own pair. The
+// alternative — filing the builder's own bound with the entry and requiring
+// max(entry bound, lookup bound) <= min — is equally sound but stores a word
+// per entry and reads the bound on every exact hit too; this costs one atomic
+// load, under a mutex the lookup already holds, on cross-instant candidates
+// only. Pinned by TestCSRPairCache_StaleTopoBoundRefused.
+//
+// A reader can therefore never be served a pair that omits an arc committed at
+// or before its instant, nor one that includes an arc committed after it.
+// Neither direction depends on which reader built the entry first: the rule is
+// symmetric in the two instants.
+func (k csrPairKey) servesAcross(other csrPairKey, topoTS uint64) bool {
+	return k.versioned && other.versioned &&
+		k.epoch == other.epoch &&
+		topoTS <= min(k.startTS, other.startTS)
 }
 
 // putColumn records col as the relationship-type column of the pair currently
@@ -264,9 +372,8 @@ func csrPairCachedAt(
 		f, r, built := csrPairFromGraphAt(g)
 		return f, r, built
 	}
-	key := csrPairKeyFor(g)
-	if f, r, ok := cache.get(key); ok {
-		return f, r, key
+	if f, r, at, ok := cache.get(csrPairKeyFor(g), g); ok {
+		return f, r, at
 	}
 	f, r, built := csrPairFromGraphAt(g)
 	cache.put(built, f, r)
@@ -349,6 +456,9 @@ func viewCarriesOwnWrites(g *lpg.ReadView[string, float64]) bool {
 
 // csrPairKeyFor is the key a lookup for g asks about. It must name exactly what
 // [csrPairFromGraphAt] stamps a pair with, so the two are kept adjacent.
+//
+// It deliberately does NOT read [lpg.Graph.TopoCommitTS]: the lookup reads that
+// bound itself, under the cache mutex ([csrPairKey.servesAcross]).
 func csrPairKeyFor(g *lpg.ReadView[string, float64]) csrPairKey {
 	key := csrPairKey{epoch: g.TopoGeneration()}
 	if snap := g.Snapshot(); snap != nil {
@@ -431,8 +541,10 @@ func csrPairAndColumnCachedFor(
 		return f, r, buildRelTypeColumn(g, f, r)
 	}
 	key := csrPairKeyFor(g)
-	f, r, c, ok := cache.getWithColumn(key)
-	if !ok {
+	f, r, c, at, ok := cache.getWithColumn(key, g)
+	if ok {
+		key = at
+	} else {
 		var built csrPairKey
 		f, r, built = csrPairFromGraphAt(g)
 		cache.put(built, f, r)

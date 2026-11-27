@@ -2,6 +2,7 @@ package cypher
 
 import (
 	"context"
+	"errors"
 	"runtime"
 	"sync/atomic"
 	"testing"
@@ -9,6 +10,7 @@ import (
 
 	cmetrics "github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 
+	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
@@ -40,6 +42,44 @@ func withLeakProbe(t *testing.T, fn func()) *leakProbe {
 	t.Cleanup(func() { cmetrics.SetBackend(nil) })
 	fn()
 	return p
+}
+
+// leakSentinel is an object whose only purpose is a finalizer that reports it
+// ran. It holds a pointer so it is never a tiny allocation, whose finalizer the
+// runtime may delay indefinitely.
+type leakSentinel struct{ p *int }
+
+// drainFinalizers settles every Result finalizer owed by garbage that already
+// exists, so a count p takes afterwards covers only what becomes garbage later.
+//
+// Sleeping after runtime.GC does not do this: the finalizer goroutine may not
+// have run, and the increments of Results an EARLIER test abandoned then land
+// inside the caller's measurement window (rmp #3069, "leak counter delta = 11"
+// under -shuffle). The drain is deterministic instead. runtime.GC returns with
+// every finalizer of that cycle queued; the finalizer goroutine runs one whole
+// queued batch before it takes the next, so once a sentinel queued by a LATER
+// cycle has run, every batch queued before it has finished. Each round runs two
+// such cycles, and rounds repeat until a round moves p's counter no more, which
+// also settles a finalizable object only reachable from another one.
+func drainFinalizers(t *testing.T, p *leakProbe) {
+	t.Helper()
+	for round := 0; round < 10; round++ {
+		before := p.leaked.Load()
+		for cycle := 0; cycle < 2; cycle++ {
+			done := make(chan struct{})
+			runtime.SetFinalizer(&leakSentinel{p: new(int)}, func(*leakSentinel) { close(done) })
+			runtime.GC()
+			select {
+			case <-done:
+			case <-time.After(10 * time.Second):
+				t.Fatal("a finalizer sentinel did not run within 10 s of a forced GC")
+			}
+		}
+		if p.leaked.Load() == before {
+			return
+		}
+	}
+	t.Fatal("Result finalizers kept firing after 10 drain rounds: something is still abandoning Results")
 }
 
 // newTinyEngine builds an Engine over a 1-node graph, sufficient for
@@ -85,27 +125,15 @@ func TestResult_Close_DisarmsFinalizer(t *testing.T) {
 	eng := newTinyEngine(t)
 
 	// Settle the finalizers owed by Results that EARLIER tests in this binary
-	// abandoned, BEFORE the probe is installed, so their increments land on the
-	// outgoing backend instead of this test's counter.
-	//
-	// Not defensive padding — a measured defect. Those Results are already
-	// unreachable but their finalizers have not necessarily run, so the two
-	// forced GCs further down would collect them INSIDE the measurement window
-	// and charge their increments to this test. Observed on a full-suite `make
-	// smoke` run as "leak counter delta = 13 after explicit Close" while the
-	// test passed in isolation and on three consecutive runs of this package
-	// alone — a latent flake, not a regression in Close.
-	//
-	// The test's own note below is right that a *parallel* sibling cannot
-	// interfere (Go defers parallel tests until the sequential ones finish), but
-	// that was never the contamination source; completed earlier tests were.
-	runtime.GC()
-	runtime.GC()
-	time.Sleep(20 * time.Millisecond)
-
+	// abandoned BEFORE sampling, so their increments are not charged to this test.
+	// Not defensive padding — a measured defect: observed on a full-suite `make
+	// smoke` run as "leak counter delta = 13 after explicit Close" while the test
+	// passed in isolation. A sleep after two forced GCs did not settle them
+	// reliably; drainFinalizers does (rmp #3069).
 	p := &leakProbe{}
 	cmetrics.SetBackend(p)
 	t.Cleanup(func() { cmetrics.SetBackend(nil) })
+	drainFinalizers(t, p)
 
 	before := p.leaked.Load()
 	res, err := eng.Run(context.Background(), "MATCH (n) RETURN n", nil)
@@ -118,12 +146,10 @@ func TestResult_Close_DisarmsFinalizer(t *testing.T) {
 	if err := res.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	// Drop and force-GC twice. The finalizer must not fire because
-	// Close already disarmed it.
+	// Drop it and settle every finalizer. Its own must not fire because Close
+	// already disarmed it.
 	res = nil //nolint:wastedassign // explicit drop to enable collection
-	runtime.GC()
-	runtime.GC()
-	time.Sleep(20 * time.Millisecond)
+	drainFinalizers(t, p)
 
 	if delta := p.leaked.Load() - before; delta != 0 {
 		t.Fatalf("leak counter delta = %d after explicit Close; want 0", delta)
@@ -155,16 +181,8 @@ func TestResult_Finalizer_DetectsLeak(t *testing.T) {
 			// Intentionally NO Close.
 		}
 		makeLeak()
-		// Force two GC cycles + brief sleep to let the finalizer queue
-		// drain. The runtime documents one GC cycle as sufficient for
-		// SetFinalizer; the second is paranoia against scheduler skew.
-		runtime.GC()
-		runtime.GC()
-		// Finalizer goroutines run concurrently; yield once so they
-		// can observe the increment before we assert on it.
-		time.Sleep(50 * time.Millisecond)
-		runtime.Gosched()
 	})
+	drainFinalizers(t, p)
 
 	if got := p.leaked.Load(); got == 0 {
 		t.Fatalf("cypher.result.leaked counter not incremented after abandoning Result")
@@ -181,31 +199,28 @@ func TestResult_Finalizer_BoundedUnderAbruptCancel(t *testing.T) {
 	const N = 64
 	eng := newTinyEngine(t)
 
-	p := withLeakProbe(t, func() {
-		for i := 0; i < N; i++ {
-			func() {
-				res, err := eng.Run(context.Background(), "MATCH (n) RETURN n", nil)
-				if err != nil {
-					t.Fatalf("Run %d: %v", i, err)
-				}
-				for res.Next() {
-					_ = res.Record()
-				}
-				// Abandon — do not Close.
-				_ = res
-			}()
-		}
-		runtime.GC()
-		runtime.GC()
-		time.Sleep(100 * time.Millisecond)
-		runtime.Gosched()
-	})
+	p := withLeakProbe(t, func() {})
+	drainFinalizers(t, p)
+	before := p.leaked.Load()
+	for i := 0; i < N; i++ {
+		func() {
+			res, err := eng.Run(context.Background(), "MATCH (n) RETURN n", nil)
+			if err != nil {
+				t.Fatalf("Run %d: %v", i, err)
+			}
+			for res.Next() {
+				_ = res.Record()
+			}
+			// Abandon — do not Close.
+			_ = res
+		}()
+	}
+	drainFinalizers(t, p)
 
-	if got := p.leaked.Load(); got < uint64(N/2) {
-		// Allow some headroom: a few finalizers may still be pending
-		// when we sample; we just need the order of magnitude to match.
-		t.Fatalf("cypher.result.leaked = %d after %d abandoned Results; want >= %d",
-			got, N, N/2)
+	// The drain settles every finalizer, so no leak may go undetected.
+	if got := p.leaked.Load() - before; got < N {
+		t.Fatalf("cypher.result.leaked rose by %d after %d abandoned Results; want >= %d",
+			got, N, N)
 	}
 }
 
@@ -249,6 +264,8 @@ func TestDDLSequences_DoNotLeakAnInternalResult(t *testing.T) {
 			// Not parallel: the leak counter is a process-global metric backend.
 			eng := newTinyEngine(t)
 			p := withLeakProbe(t, func() {})
+			// Settle what earlier tests abandoned before sampling (rmp #3069).
+			drainFinalizers(t, p)
 
 			before := p.leaked.Load()
 			for _, stmt := range tc.stmts {
@@ -265,12 +282,8 @@ func TestDDLSequences_DoNotLeakAnInternalResult(t *testing.T) {
 					t.Fatalf("%s: close: %v", stmt, err)
 				}
 			}
-			// Force the finalizer of anything the statement abandoned.
-			runtime.GC()
-			runtime.GC()
-			time.Sleep(20 * time.Millisecond)
-			runtime.GC()
-			time.Sleep(20 * time.Millisecond)
+			// Settle the finalizer of anything the statement abandoned.
+			drainFinalizers(t, p)
 
 			if delta := p.leaked.Load() - before; delta != 0 {
 				t.Fatalf("leak counter delta = %d after %d correctly-closed statement(s); want 0. "+
@@ -278,5 +291,56 @@ func TestDDLSequences_DoNotLeakAnInternalResult(t *testing.T) {
 					"which runs the operator for its effect without constructing one", delta, len(tc.stmts))
 			}
 		})
+	}
+}
+
+// TestExplicitTx_FailedStatementDoesNotLeakItsResult is the regression gate for a
+// product leak found by rmp #3069: ExplicitTx.Exec returned ErrStatementPipeline
+// for a statement whose rows failed to materialise and dropped the Result it had
+// built without closing it. Every failed statement inside an explicit transaction
+// therefore counted one `cypher.result.leaked` and held its engine-wide memory
+// charge until a GC ran its finalizer.
+func TestExplicitTx_FailedStatementDoesNotLeakItsResult(t *testing.T) {
+	ctx := context.Background()
+	eng := newTinyEngine(t)
+	for _, q := range []string{
+		`CREATE CONSTRAINT t_p_uniq FOR (n:T) REQUIRE n.p IS UNIQUE`,
+		`CREATE (:T {p: 1})`,
+	} {
+		res, err := eng.RunAny(ctx, q, nil)
+		if err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+		if err := res.Close(); err != nil {
+			t.Fatalf("%s: close: %v", q, err)
+		}
+	}
+	p := withLeakProbe(t, func() {})
+	drainFinalizers(t, p)
+	before := p.leaked.Load()
+
+	tx, err := eng.BeginTx(ctx)
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	res, err := tx.ExecAny(`CREATE (:T {p: 1})`, nil)
+	var pipe *ErrStatementPipeline
+	if !errors.As(err, &pipe) || !errors.Is(err, exec.ErrConstraintViolation) {
+		if res != nil {
+			_ = res.Close()
+		}
+		_ = tx.Rollback()
+		t.Fatalf("ExecAny of a duplicate under UNIQUE returned (%v, %v); want an "+
+			"ErrStatementPipeline wrapping ErrConstraintViolation, the path under test", res, err)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatalf("Rollback: %v", err)
+	}
+	drainFinalizers(t, p)
+
+	if delta := p.leaked.Load() - before; delta != 0 {
+		t.Fatalf("leak counter delta = %d after one failed statement in an explicit "+
+			"transaction; want 0: ExplicitTx.Exec dropped the failed statement's Result "+
+			"without closing it", delta)
 	}
 }

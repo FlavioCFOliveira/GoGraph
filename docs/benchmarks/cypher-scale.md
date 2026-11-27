@@ -25,10 +25,12 @@ each running against a shared 120 000-node graph.
 `18 + i%65`, i.e. uniformly spread across `[18, 82]`) property. Each node has
 8 outgoing `:KNOWS` edges to a deterministic pseudo-random spread of other
 nodes (`(i + k*104729) % 120000` for `k` in `1..8`), for 960 000 directed
-edges total. The graph is built once in `TestMain` and shared read-only
-across every benchmark; a short-layer smoke test
-(`TestCypherScale_QueriesRun`) verifies all three query shapes against it on
-every `go test` run, independent of `-bench`.
+edges total. The graph is built once, on first use by a benchmark, and shared
+read-only across every benchmark. A short-layer smoke test
+(`TestCypherScale_QueriesRun`) verifies the query shapes on every `go test`
+run, independent of `-bench`, against a 6 000-node graph built by the same
+code; `TestCypherScale_QueriesRunAtBenchmarkSize` (soak layer) verifies them
+against the 120 000-node graph itself.
 
 ## Query Shapes
 

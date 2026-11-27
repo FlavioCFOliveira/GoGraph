@@ -389,13 +389,15 @@ func (g *Graph[N, W]) reclaimInstanceLabelVersions(watermark uint64, hist *mvcc.
 		return 0
 	}
 	freed := 0
-	for i := range g.edgeInstanceLabelShards {
-		sh := &g.edgeInstanceLabelShards[i]
-		sh.mu.Lock()
-		// ABORTED heads first; see rmp #2318 and mvcc_abort_sides.go.
-		freed += g.withdrawAbortedInstanceLabelsLocked(sh)
-		freed += sh.v.reclaim(watermark, hist)
-		sh.mu.Unlock()
+	if st := g.edgeInst.Load(); st != nil {
+		for i := range st.labels {
+			sh := &st.labels[i]
+			sh.mu.Lock()
+			// ABORTED heads first; see rmp #2318 and mvcc_abort_sides.go.
+			freed += g.withdrawAbortedInstanceLabelsLocked(sh)
+			freed += sh.v.reclaim(watermark, hist)
+			sh.mu.Unlock()
+		}
 	}
 	g.edgeInstanceLabelVersionActive.Add(-int64(freed))
 	return freed
@@ -406,13 +408,15 @@ func (g *Graph[N, W]) reclaimInstancePropVersions(watermark uint64, hist *mvcc.D
 		return 0
 	}
 	freed := 0
-	for i := range g.edgeInstancePropShards {
-		sh := &g.edgeInstancePropShards[i]
-		sh.mu.Lock()
-		// ABORTED heads first; see rmp #2318 and mvcc_abort_sides.go.
-		freed += g.withdrawAbortedInstancePropsLocked(sh)
-		freed += sh.v.reclaim(watermark, hist)
-		sh.mu.Unlock()
+	if st := g.edgeInst.Load(); st != nil {
+		for i := range st.props {
+			sh := &st.props[i]
+			sh.mu.Lock()
+			// ABORTED heads first; see rmp #2318 and mvcc_abort_sides.go.
+			freed += g.withdrawAbortedInstancePropsLocked(sh)
+			freed += sh.v.reclaim(watermark, hist)
+			sh.mu.Unlock()
+		}
 	}
 	g.edgeInstancePropVersionActive.Add(-int64(freed))
 	return freed
@@ -423,13 +427,15 @@ func (g *Graph[N, W]) reclaimHandleLabelVersions(watermark uint64, hist *mvcc.De
 		return 0
 	}
 	freed := 0
-	for i := range g.edgeHandleLabelShards {
-		sh := &g.edgeHandleLabelShards[i]
-		sh.mu.Lock()
-		// ABORTED heads first; see rmp #2318 and mvcc_abort_sides.go.
-		freed += g.withdrawAbortedHandleLabelsLocked(sh)
-		freed += sh.v.reclaim(watermark, hist)
-		sh.mu.Unlock()
+	if st := g.edgeInst.Load(); st != nil {
+		for i := range st.handles {
+			sh := &st.handles[i]
+			sh.mu.Lock()
+			// ABORTED heads first; see rmp #2318 and mvcc_abort_sides.go.
+			freed += g.withdrawAbortedHandleLabelsLocked(sh)
+			freed += sh.v.reclaim(watermark, hist)
+			sh.mu.Unlock()
+		}
 	}
 	g.edgeHandleLabelVersionActive.Add(-int64(freed))
 	return freed

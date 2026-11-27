@@ -235,7 +235,7 @@ func TestForeach_NonVacuityGate(t *testing.T) {
 //
 // The crash-free leg can never satisfy the crash-after-FOREACH clause, so it
 // pins that the gate is present and can fire; the default-configuration leg
-// requires NO shortfall, so it pins that the gate is fed and that the scenario's
+// (TestSchemaMutation_DefaultSeed/ForeachGateFed) requires NO shortfall, so it pins that the gate is fed and that the scenario's
 // own budget reaches the FOREACH surface. Neither leg alone survives deleting
 // the gate or unplugging foreach.noteOp.
 func TestSchemaMutation_ForeachGateWired(t *testing.T) {
@@ -266,18 +266,7 @@ func TestSchemaMutation_ForeachGateWired(t *testing.T) {
 		t.Fatalf("no clause was attributed to the foreach gate: %v", coverage)
 	})
 
-	t.Run("full", func(t *testing.T) {
-		report, coverage, err := runSchemaMutationCfg(context.Background(), sc.DeterministicConfig(sc.DefaultSeed))
-		if err != nil {
-			t.Fatalf("runSchemaMutationCfg: %v", err)
-		}
-		if report != nil {
-			t.Fatalf("the default seed must pass every verdict:\n%s", report)
-		}
-		for _, c := range coverage {
-			if strings.HasPrefix(c, foreachGate+": ") {
-				t.Fatalf("the scenario's own budget and seed must reach the FOREACH surface, got: %v", coverage)
-			}
-		}
-	})
+	// The default-configuration leg runs as
+	// TestSchemaMutation_DefaultSeed/ForeachGateFed, over the default-seed run
+	// the package shares.
 }

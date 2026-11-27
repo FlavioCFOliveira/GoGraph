@@ -38,8 +38,12 @@ func TestGate_StrongExcludesWeak(t *testing.T) {
 	var weakRuns, strongRuns atomic.Int64
 	var wg sync.WaitGroup
 
-	const weakGoroutines = 8
-	const iterations = 2000
+	// Sized to the smallest load measured to still catch the drain-less StrongLock
+	// (rmp #3159): 4 weak goroutines that yield after every section, 500 strong
+	// sections. The yield keeps the spinners from burning a core each while the
+	// strong side waits; the race detector needs one overlap, not a saturated CPU.
+	const weakGoroutines = 4
+	const iterations = 500
 
 	stop := make(chan struct{})
 	for i := 0; i < weakGoroutines; i++ {
@@ -58,6 +62,7 @@ func TestGate_StrongExcludesWeak(t *testing.T) {
 				weakRuns.Add(1)
 				insideWeak.Add(-1)
 				g.WeakUnlock(tok)
+				runtime.Gosched()
 			}
 		}(uint64(i))
 	}

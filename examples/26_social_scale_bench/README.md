@@ -818,7 +818,9 @@ default population it would be unbounded.
 
 ### Indicators
 
-Deterministic facts (pinned by `TestCyclicJoinExercise`):
+Deterministic facts (pinned by `TestCyclicJoinExercise` at rings of 400 and 1 200
+users in the short layer, and by `TestCyclicJoinExerciseAtExampleScales` at the
+example's own 4 000 and 12 000 in the soak layer, `-tags=soak`):
 
 | Fact | Meaning |
 |---|---|

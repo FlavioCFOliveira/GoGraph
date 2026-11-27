@@ -106,6 +106,10 @@ type writeCtx struct {
 	// it can tell a version it may overwrite from one it may not.
 	startTS uint64
 	txID    uint64
+	// topoAtStart is [Graph.TopoGeneration] sampled when the transaction began,
+	// before any of its writes. Its commit is recorded as a topology commit when
+	// the epoch has moved since (rmp #3167); see [Graph.noteTopologyCommit].
+	topoAtStart uint64
 	// conflict is the first serialization conflict this transaction hit, and
 	// the ONLY mutable field here. It is the flag Memgraph carries as
 	// `transaction->must_abort` (memgraph/memgraph, branch master, read
@@ -272,18 +276,39 @@ func (w *writeCtx) recyclable() bool {
 }
 
 // beginWriteCtx opens per-transaction write state, NOT published on the graph's
-// slot: it is carried by the caller.
+// slot: it is carried by the caller, which returns its horizon slot with
+// [Graph.leaveWriteCtx] when the transaction ends.
 //
 // The order matters and is the same as [Graph.beginLabelTx]'s: the start
 // timestamp is read BEFORE the transaction id is minted, so a transaction can
 // never see a commit that happened after it began.
+//
+// # Why it holds a horizon slot (rmp #3176)
+//
+// It registers with the horizon exactly as [Graph.beginWrite] does — slot first,
+// then clock, then publish — so the reclamation watermark cannot pass its start
+// timestamp while it is open. Without the slot the watermark was the clock, and a
+// vacuum pass woken by any other transaction's abort could truncate an adjacency
+// stamp entry ([adjVersions.truncate]) whose sides or floor this transaction had
+// still to test: its later claim then found the node unstamped and wrote over a
+// commit it never saw. Measured as an intermittent admission in
+// TestConflict_AbortedStampKeepsDisplacedCommit, made certain by a reclaim between
+// the displacer's abort and the deleter's claim.
 func (g *Graph[N, W]) beginWriteCtx() *writeCtx {
+	slot := g.horizon.EnterHolding()
 	startTS := g.readTS()
+	g.horizon.Publish(slot, startTS)
 	id := g.nextTxID()
-	w := &writeCtx{startTS: startTS, txID: id, counts: &g.writeCounts}
-	w.snap = Snapshot{startTS: startTS, txID: id, memo: &w.snapMemo}
+	w := &writeCtx{startTS: startTS, txID: id, counts: &g.writeCounts, topoAtStart: g.topoGeneration.Load()}
+	w.snap = Snapshot{startTS: startTS, txID: id, memo: &w.snapMemo, slot: slot}
 	w.tx.Arm(id)
 	return w
+}
+
+// leaveWriteCtx returns the horizon slot [Graph.beginWriteCtx] took for w. It
+// runs once, when the transaction w belongs to has committed or aborted.
+func (g *Graph[N, W]) leaveWriteCtx(w *writeCtx) {
+	g.horizon.Leave(w.snap.slot)
 }
 
 // acquireWriteCtx takes per-transaction write state for a barrier bracket,
@@ -336,6 +361,7 @@ func (g *Graph[N, W]) acquireWriteCtx(startTS, txID uint64) *writeCtx {
 		w.tx.Arm(txID)
 	}
 	w.startTS, w.txID = startTS, txID
+	w.topoAtStart = g.topoGeneration.Load()
 	clear(w.snapMemo.verdict)
 	w.snap = Snapshot{startTS: startTS, txID: txID, memo: &w.snapMemo}
 	w.revoker = nil

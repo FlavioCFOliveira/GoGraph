@@ -496,33 +496,39 @@ func (g *Graph[N, W]) withdrawAbortedSides() int {
 	}
 	if g.edgeHandleLabelVersionActive.Load() != 0 {
 		n := 0
-		for i := range g.edgeHandleLabelShards {
-			sh := &g.edgeHandleLabelShards[i]
-			sh.mu.Lock()
-			n += g.withdrawAbortedHandleLabelsLocked(sh)
-			sh.mu.Unlock()
+		if st := g.edgeInst.Load(); st != nil {
+			for i := range st.handles {
+				sh := &st.handles[i]
+				sh.mu.Lock()
+				n += g.withdrawAbortedHandleLabelsLocked(sh)
+				sh.mu.Unlock()
+			}
 		}
 		g.edgeHandleLabelVersionActive.Add(-int64(n))
 		freed += n
 	}
 	if g.edgeInstanceLabelVersionActive.Load() != 0 {
 		n := 0
-		for i := range g.edgeInstanceLabelShards {
-			sh := &g.edgeInstanceLabelShards[i]
-			sh.mu.Lock()
-			n += g.withdrawAbortedInstanceLabelsLocked(sh)
-			sh.mu.Unlock()
+		if st := g.edgeInst.Load(); st != nil {
+			for i := range st.labels {
+				sh := &st.labels[i]
+				sh.mu.Lock()
+				n += g.withdrawAbortedInstanceLabelsLocked(sh)
+				sh.mu.Unlock()
+			}
 		}
 		g.edgeInstanceLabelVersionActive.Add(-int64(n))
 		freed += n
 	}
 	if g.edgeInstancePropVersionActive.Load() != 0 {
 		n := 0
-		for i := range g.edgeInstancePropShards {
-			sh := &g.edgeInstancePropShards[i]
-			sh.mu.Lock()
-			n += g.withdrawAbortedInstancePropsLocked(sh)
-			sh.mu.Unlock()
+		if st := g.edgeInst.Load(); st != nil {
+			for i := range st.props {
+				sh := &st.props[i]
+				sh.mu.Lock()
+				n += g.withdrawAbortedInstancePropsLocked(sh)
+				sh.mu.Unlock()
+			}
 		}
 		g.edgeInstancePropVersionActive.Add(-int64(n))
 		freed += n
@@ -587,7 +593,7 @@ func (g *Graph[N, W]) reclaimAbortedLabelsLocked(sh *nodeLabelShard, id graph.No
 	if clean.len() == 0 {
 		delete(sh.m, id)
 	} else {
-		sh.m[id] = clean
+		sh.setBag(id, clean)
 	}
 	// THE LABEL INDEX. A label the aborted transaction ADDED went into the bitmap
 	// immediately — only REMOVALS are deferred — so withdrawing it from the bag
@@ -643,7 +649,7 @@ func (g *Graph[N, W]) reclaimAbortedPropsLocked(sh *nodePropShard, id graph.Node
 	if clean.len() == 0 {
 		delete(sh.m, id)
 	} else {
-		sh.m[id] = clean
+		sh.setBag(id, clean)
 	}
 	return freed
 }

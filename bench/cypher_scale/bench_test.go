@@ -7,7 +7,7 @@
 // regression gate at a realistic scale).
 //
 // The seed graph (120 000 :Person nodes with firstName/age properties, each
-// with 8 outgoing :KNOWS edges) is built once in TestMain.
+// with 8 outgoing :KNOWS edges) is built once, on first use by a benchmark.
 //
 // Run with:
 //
@@ -17,14 +17,14 @@ package cypher_scale_test
 import (
 	"context"
 	"fmt"
-	"log"
-	"os"
+	"sync"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/testlayers"
 )
 
 // seedSize is the node count of the shared benchmark graph — comfortably
@@ -42,37 +42,58 @@ const knowsOutDegree = 8
 // filter cost the same as an unfiltered full scan.
 const mentorsEdgeCount = 8
 
-// benchGraph is the shared read-only graph seeded in TestMain.
-var benchGraph *lpg.Graph[string, float64]
+// benchGraphOnce builds the shared read-only benchmark graph on first use, so a
+// run that executes no benchmark (the short test layer) never pays for it.
+var (
+	benchGraphOnce sync.Once
+	benchGraphVal  *lpg.Graph[string, float64]
+	benchGraphErr  error
+)
 
-// TestMain seeds the benchmark graph once and runs all tests/benchmarks.
-func TestMain(m *testing.M) {
+// benchGraph returns the shared benchmark graph: seedGraph(seedSize), built once.
+func benchGraph(tb testing.TB) *lpg.Graph[string, float64] {
+	tb.Helper()
+	benchGraphOnce.Do(func() { benchGraphVal, benchGraphErr = seedGraph(seedSize) })
+	if benchGraphErr != nil {
+		tb.Fatalf("seed benchmark graph: %v", benchGraphErr)
+	}
+	return benchGraphVal
+}
+
+// seedGraph builds the seed graph with n :Person nodes: each has a firstName
+// and an age property and knowsOutDegree outgoing :KNOWS edges, and
+// mentorsEdgeCount :MENTORS edges join the first 2*mentorsEdgeCount nodes. The
+// benchmarks use n = seedSize; the short-layer test uses a smaller n, built by
+// this same code. n must be at least 2*mentorsEdgeCount, and k*stride mod n must
+// be distinct and non-zero for k in 1..knowsOutDegree, so every node's :KNOWS
+// destinations are distinct and none is the node itself.
+func seedGraph(n int) (*lpg.Graph[string, float64], error) {
 	g := lpg.New[string, float64](adjlist.Config{})
-	for i := 0; i < seedSize; i++ {
+	for i := 0; i < n; i++ {
 		key := fmt.Sprintf("n%d", i)
 		if err := g.AddNode(key); err != nil {
-			log.Fatalf("seed AddNode: %v", err)
+			return nil, fmt.Errorf("seed AddNode: %w", err)
 		}
 		if err := g.SetNodeLabel(key, "Person"); err != nil {
-			log.Fatalf("seed SetNodeLabel: %v", err)
+			return nil, fmt.Errorf("seed SetNodeLabel: %w", err)
 		}
 		if err := g.SetNodeProperty(key, "firstName", lpg.StringValue(fmt.Sprintf("Person%d", i))); err != nil {
-			log.Fatalf("seed SetNodeProperty(firstName): %v", err)
+			return nil, fmt.Errorf("seed SetNodeProperty(firstName): %w", err)
 		}
 		if err := g.SetNodeProperty(key, "age", lpg.Int64Value(int64(18+i%65))); err != nil {
-			log.Fatalf("seed SetNodeProperty(age): %v", err)
+			return nil, fmt.Errorf("seed SetNodeProperty(age): %w", err)
 		}
 	}
 	// A large odd stride spreads each node's neighbours across the id space
 	// (rather than a dense contiguous run) without needing a real RNG —
 	// deterministic seeding keeps benchmark runs byte-reproducible.
 	const stride = 104729 // prime, coprime with seedSize's factors
-	for i := 0; i < seedSize; i++ {
+	for i := 0; i < n; i++ {
 		src := fmt.Sprintf("n%d", i)
 		for k := 1; k <= knowsOutDegree; k++ {
-			dst := fmt.Sprintf("n%d", (i+k*stride)%seedSize)
+			dst := fmt.Sprintf("n%d", (i+k*stride)%n)
 			if err := g.AddEdge(src, dst, 0); err != nil {
-				log.Fatalf("seed AddEdge: %v", err)
+				return nil, fmt.Errorf("seed AddEdge: %w", err)
 			}
 			_ = g.SetEdgeLabel(src, dst, "KNOWS")
 		}
@@ -85,12 +106,11 @@ func TestMain(m *testing.M) {
 		src := fmt.Sprintf("n%d", 2*i)
 		dst := fmt.Sprintf("n%d", 2*i+1)
 		if err := g.AddEdge(src, dst, 0); err != nil {
-			log.Fatalf("seed AddEdge (mentors): %v", err)
+			return nil, fmt.Errorf("seed AddEdge (mentors): %w", err)
 		}
 		_ = g.SetEdgeLabel(src, dst, "MENTORS")
 	}
-	benchGraph = g
-	os.Exit(m.Run())
+	return g, nil
 }
 
 // runQuery executes query against the shared benchmark graph for b.N
@@ -98,7 +118,7 @@ func TestMain(m *testing.M) {
 // measured, not skipped).
 func runQuery(b *testing.B, query string) {
 	b.Helper()
-	engine := cypher.NewEngine(benchGraph)
+	engine := cypher.NewEngine(benchGraph(b))
 	ctx := context.Background()
 
 	b.ReportAllocs()
@@ -128,11 +148,12 @@ func runQuery(b *testing.B, query string) {
 func runQueryColdEngine(b *testing.B, query string) {
 	b.Helper()
 	ctx := context.Background()
+	g := benchGraph(b)
 
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		engine := cypher.NewEngine(benchGraph)
+		engine := cypher.NewEngine(g)
 		res, err := engine.Run(ctx, query, nil)
 		if err != nil {
 			b.Fatalf("Run: %v", err)
@@ -214,12 +235,45 @@ func BenchmarkExpand1HopSelective_Cold(b *testing.B) {
 	runQueryColdEngine(b, `MATCH (a:Person)-[:MENTORS]->(b:Person) RETURN a.firstName, b.age`)
 }
 
-// TestCypherScale_QueriesRun is a short-layer smoke test verifying the three
+// smallSeedSize is the node count of the short-layer seed graph. It keeps
+// 104729*k mod n distinct and non-zero for k in 1..knowsOutDegree, as seedGraph
+// requires.
+//
+// Every query shape runs the same physical plan on seedGraph(smallSeedSize) as
+// on seedGraph(seedSize), measured with Engine.Profile on 2026-11-26:
+// LabelCountScan for the count; NodeByLabelScan, ColumnarFilter and
+// ColumnarProject for the filter; and the same with columnarExpand beneath the
+// filter for both expands. No morsel-parallel plan engages at either size.
+const smallSeedSize = 6000
+
+// TestCypherScale_QueriesRun is a short-layer smoke test verifying the
 // benchmark query shapes execute correctly against the seed graph — always
 // run (no -bench flag required), so a broken query shape fails CI rather
 // than only being caught by a benchmark nobody runs by default.
+//
+// It runs on seedGraph(smallSeedSize), built by the code that builds the
+// benchmark graph. The same checks on the benchmark graph itself are
+// TestCypherScale_QueriesRunAtBenchmarkSize, soak layer.
 func TestCypherScale_QueriesRun(t *testing.T) {
-	engine := cypher.NewEngine(benchGraph)
+	g, err := seedGraph(smallSeedSize)
+	if err != nil {
+		t.Fatalf("seedGraph(%d): %v", smallSeedSize, err)
+	}
+	checkSeedQueries(t, cypher.NewEngine(g), smallSeedSize)
+}
+
+// TestCypherScale_QueriesRunAtBenchmarkSize runs the checks of
+// TestCypherScale_QueriesRun on the benchmark graph itself, seedSize nodes on a
+// default engine. Layer: soak (building the graph costs about 30 s under -race).
+func TestCypherScale_QueriesRunAtBenchmarkSize(t *testing.T) {
+	testlayers.RequireSoak(t)
+	checkSeedQueries(t, cypher.NewEngine(benchGraph(t)), seedSize)
+}
+
+// checkSeedQueries runs the benchmark query shapes on engine, whose graph is
+// seedGraph(n), and checks each result.
+func checkSeedQueries(t *testing.T, engine *cypher.Engine, n int) {
+	t.Helper()
 	ctx := context.Background()
 
 	t.Run("count", func(t *testing.T) {
@@ -235,8 +289,8 @@ func TestCypherScale_QueriesRun(t *testing.T) {
 		if !ok {
 			t.Fatalf("c: want IntegerValue, got %T", res.Record()["c"])
 		}
-		if int64(got) != seedSize {
-			t.Errorf("count(p) = %d, want %d", int64(got), seedSize)
+		if int64(got) != int64(n) {
+			t.Errorf("count(p) = %d, want %d", int64(got), n)
 		}
 	})
 
@@ -282,7 +336,7 @@ func TestCypherScale_QueriesRun(t *testing.T) {
 		if err := res.Err(); err != nil {
 			t.Fatalf("result.Err: %v", err)
 		}
-		want := seedSize * knowsOutDegree
+		want := n * knowsOutDegree
 		if rows != want {
 			t.Errorf("expand_1hop rows = %d, want %d", rows, want)
 		}

@@ -2318,84 +2318,101 @@ func parseUndefinedCount(raw []byte) int {
 
 // initScenario creates a fresh world per scenario and registers all step
 // definitions on it.
+//
+// godog keeps every scenario's matched step definitions until the suite ends,
+// and their closures hold w: without the After hook below, every scenario's
+// graph and engine stayed reachable for the whole run (peak RSS 2.8 GiB over
+// the 3,897 scenarios, rmp #3164). The hook releases them when the scenario
+// ends.
 func initScenario(sc *godog.ScenarioContext) {
 	w := newWorld()
 
+	// Any step taken leaves the world no longer pristine, so a later
+	// "an empty graph" rebuilds it (see [world.givenAnEmptyGraph]).
+	sc.StepContext().After(func(ctx context.Context, _ *godog.Step, _ godog.StepResultStatus, err error) (context.Context, error) {
+		w.pristine = false
+		return ctx, err
+	})
+	sc.After(func(ctx context.Context, _ *godog.Scenario, err error) (context.Context, error) {
+		w.release()
+		return ctx, err
+	})
+
 	// ── Given steps ──────────────────────────────────────────────────────────
-	sc.Step(`^an empty graph$`, func(ctx context.Context) error {
+	sc.Step(stepEmptyGraphRE, func(ctx context.Context) error {
 		return w.givenAnEmptyGraph(ctx)
 	})
-	sc.Step(`^any graph$`, func(ctx context.Context) error {
+	sc.Step(stepAnyGraphRE, func(ctx context.Context) error {
 		return w.givenAnyGraph(ctx)
 	})
-	sc.Step(`^the binary-tree-1 graph$`, func(ctx context.Context) error {
+	sc.Step(stepBinaryTree1RE, func(ctx context.Context) error {
 		return w.givenBinaryTree1(ctx)
 	})
-	sc.Step(`^the binary-tree-2 graph$`, func(ctx context.Context) error {
+	sc.Step(stepBinaryTree2RE, func(ctx context.Context) error {
 		return w.givenBinaryTree2(ctx)
 	})
 
 	// ── And/Background steps ─────────────────────────────────────────────────
-	sc.Step(`^having executed:$`, func(ctx context.Context, query *godog.DocString) error {
+	sc.Step(stepHavingExecutedRE, func(ctx context.Context, query *godog.DocString) error {
 		return w.havingExecuted(ctx, query)
 	})
-	sc.Step(`^parameters are:$`, func(ctx context.Context, params *godog.Table) error {
+	sc.Step(stepParametersRE, func(ctx context.Context, params *godog.Table) error {
 		return w.parametersAre(ctx, params)
 	})
 	// Procedure existence declarations — no-op stubs (engine resolves at runtime).
 	// These steps have a trailing table body (the procedure signature table), so
 	// the step function must accept *godog.Table as the second argument.
-	sc.Step(`^there exists a procedure (.+)$`, func(ctx context.Context, sig string, table *godog.Table) error {
+	sc.Step(stepProcedureRE, func(ctx context.Context, sig string, table *godog.Table) error {
 		return w.thereExistsAProcedure(ctx, sig, table)
 	})
 
 	// ── When steps ───────────────────────────────────────────────────────────
-	sc.Step(`^executing query:$`, func(ctx context.Context, query *godog.DocString) error {
+	sc.Step(stepExecutingQueryRE, func(ctx context.Context, query *godog.DocString) error {
 		return w.whenExecutingQuery(ctx, query)
 	})
-	sc.Step(`^executing control query:$`, func(ctx context.Context, query *godog.DocString) error {
+	sc.Step(stepExecutingControlQueryRE, func(ctx context.Context, query *godog.DocString) error {
 		return w.whenExecutingControlQuery(ctx, query)
 	})
 
 	// ── Then steps — result assertions ───────────────────────────────────────
-	sc.Step(`^the result should be empty$`, func(ctx context.Context) error {
+	sc.Step(stepResultEmptyRE, func(ctx context.Context) error {
 		return w.resultShouldBeEmpty(ctx)
 	})
-	sc.Step(`^the result should be, in any order:$`, func(ctx context.Context, table *godog.Table) error {
+	sc.Step(stepResultAnyOrderRE, func(ctx context.Context, table *godog.Table) error {
 		return w.resultShouldBeInAnyOrder(ctx, table)
 	})
-	sc.Step(`^the result should be, in order:$`, func(ctx context.Context, table *godog.Table) error {
+	sc.Step(stepResultInOrderRE, func(ctx context.Context, table *godog.Table) error {
 		return w.resultShouldBeInOrder(ctx, table)
 	})
-	sc.Step(`^the result should be \(ignoring element order for lists\):$`, func(ctx context.Context, table *godog.Table) error {
+	sc.Step(stepResultIgnoringListOrderRE, func(ctx context.Context, table *godog.Table) error {
 		return w.resultShouldBeInAnyOrderIgnoringListOrder(ctx, table)
 	})
-	sc.Step(`^the result should be, in order \(ignoring element order for lists\):$`, func(ctx context.Context, table *godog.Table) error {
+	sc.Step(stepResultInOrderIgnoringListOrderRE, func(ctx context.Context, table *godog.Table) error {
 		return w.resultShouldBeInOrderIgnoringListOrder(ctx, table)
 	})
 
 	// ── And steps — side effects ─────────────────────────────────────────────
-	sc.Step(`^no side effects$`, func(ctx context.Context) error {
+	sc.Step(stepNoSideEffectsRE, func(ctx context.Context) error {
 		return w.noSideEffects(ctx)
 	})
-	sc.Step(`^the side effects should be:$`, func(ctx context.Context, table *godog.Table) error {
+	sc.Step(stepSideEffectsRE, func(ctx context.Context, table *godog.Table) error {
 		return w.sideEffectsTable(ctx, table)
 	})
 
 	// ── Then steps — error assertions ────────────────────────────────────────
-	sc.Step(`^a SyntaxError should be raised at compile time: (.+)$`, func(ctx context.Context, errType string) error {
+	sc.Step(stepSyntaxErrorCompileRE, func(ctx context.Context, errType string) error {
 		return w.syntaxErrorAtCompileTime(ctx, errType)
 	})
-	sc.Step(`^a SyntaxError should be raised at runtime: (.+)$`, func(ctx context.Context, errType string) error {
+	sc.Step(stepSyntaxErrorRuntimeRE, func(ctx context.Context, errType string) error {
 		return w.syntaxErrorAtRuntime(ctx, errType)
 	})
-	sc.Step(`^a TypeError should be raised at runtime: (.+)$`, func(ctx context.Context, errType string) error {
+	sc.Step(stepTypeErrorRuntimeRE, func(ctx context.Context, errType string) error {
 		return w.typeErrorAtRuntime(ctx, errType)
 	})
-	sc.Step(`^a TypeError should be raised at any time: (.+)$`, func(ctx context.Context, errType string) error {
+	sc.Step(stepTypeErrorAnyTimeRE, func(ctx context.Context, errType string) error {
 		return w.typeErrorAtAnyTime(ctx, errType)
 	})
-	sc.Step(`^a TypeError should be raised at compile time: (.+)$`, func(ctx context.Context, errType string) error {
+	sc.Step(stepTypeErrorCompileRE, func(ctx context.Context, errType string) error {
 		return w.typeErrorAtCompileTime(ctx, errType)
 	})
 	// Generic handler for all other error categories. Must be registered AFTER
@@ -2404,13 +2421,44 @@ func initScenario(sc *godog.ScenarioContext) {
 	// any CamelCase identifier — TCK uses both "Error"-suffixed
 	// (ArgumentError, SemanticError, …) and non-suffixed categories
 	// (EntityNotFound, ConstraintVerificationFailed, ParameterMissing).
-	sc.Step(`^a ([A-Z]\w+) should be raised at runtime: (.+)$`, func(ctx context.Context, errCategory, errType string) error {
+	sc.Step(stepErrorRuntimeRE, func(ctx context.Context, errCategory, errType string) error {
 		return w.genericErrorAtRuntime(ctx, errCategory, errType)
 	})
-	sc.Step(`^a ([A-Z]\w+) should be raised at compile time: (.+)$`, func(ctx context.Context, errCategory, errType string) error {
+	sc.Step(stepErrorCompileRE, func(ctx context.Context, errCategory, errType string) error {
 		return w.genericErrorAtCompileTime(ctx, errCategory, errType)
 	})
-	sc.Step(`^a ([A-Z]\w+) should be raised at any time: (.+)$`, func(ctx context.Context, errCategory, errType string) error {
+	sc.Step(stepErrorAnyTimeRE, func(ctx context.Context, errCategory, errType string) error {
 		return w.genericErrorAtRuntime(ctx, errCategory, errType)
 	})
 }
+
+// The step expressions, compiled once for the whole suite: godog compiles a
+// string expression on every registration, and initScenario registers all of
+// them for each of the 3,897 scenarios. A *regexp.Regexp is safe for
+// concurrent use.
+var (
+	stepEmptyGraphRE                     = regexp.MustCompile(`^an empty graph$`)
+	stepAnyGraphRE                       = regexp.MustCompile(`^any graph$`)
+	stepBinaryTree1RE                    = regexp.MustCompile(`^the binary-tree-1 graph$`)
+	stepBinaryTree2RE                    = regexp.MustCompile(`^the binary-tree-2 graph$`)
+	stepHavingExecutedRE                 = regexp.MustCompile(`^having executed:$`)
+	stepParametersRE                     = regexp.MustCompile(`^parameters are:$`)
+	stepProcedureRE                      = regexp.MustCompile(`^there exists a procedure (.+)$`)
+	stepExecutingQueryRE                 = regexp.MustCompile(`^executing query:$`)
+	stepExecutingControlQueryRE          = regexp.MustCompile(`^executing control query:$`)
+	stepResultEmptyRE                    = regexp.MustCompile(`^the result should be empty$`)
+	stepResultAnyOrderRE                 = regexp.MustCompile(`^the result should be, in any order:$`)
+	stepResultInOrderRE                  = regexp.MustCompile(`^the result should be, in order:$`)
+	stepResultIgnoringListOrderRE        = regexp.MustCompile(`^the result should be \(ignoring element order for lists\):$`)
+	stepResultInOrderIgnoringListOrderRE = regexp.MustCompile(`^the result should be, in order \(ignoring element order for lists\):$`)
+	stepNoSideEffectsRE                  = regexp.MustCompile(`^no side effects$`)
+	stepSideEffectsRE                    = regexp.MustCompile(`^the side effects should be:$`)
+	stepSyntaxErrorCompileRE             = regexp.MustCompile(`^a SyntaxError should be raised at compile time: (.+)$`)
+	stepSyntaxErrorRuntimeRE             = regexp.MustCompile(`^a SyntaxError should be raised at runtime: (.+)$`)
+	stepTypeErrorRuntimeRE               = regexp.MustCompile(`^a TypeError should be raised at runtime: (.+)$`)
+	stepTypeErrorAnyTimeRE               = regexp.MustCompile(`^a TypeError should be raised at any time: (.+)$`)
+	stepTypeErrorCompileRE               = regexp.MustCompile(`^a TypeError should be raised at compile time: (.+)$`)
+	stepErrorRuntimeRE                   = regexp.MustCompile(`^a ([A-Z]\w+) should be raised at runtime: (.+)$`)
+	stepErrorCompileRE                   = regexp.MustCompile(`^a ([A-Z]\w+) should be raised at compile time: (.+)$`)
+	stepErrorAnyTimeRE                   = regexp.MustCompile(`^a ([A-Z]\w+) should be raised at any time: (.+)$`)
+)

@@ -71,7 +71,11 @@ func (h *Horizon) MarkRevocable(slot int) {
 	if slot < 0 || slot >= horizonSlots {
 		return
 	}
-	s := &h.slots[slot].ts
+	sl := h.slotIfPresent(slot)
+	if sl == nil {
+		return
+	}
+	s := &sl.ts
 	for {
 		v := s.Load()
 		if v <= holdEverything || v&slotRevocable != 0 {
@@ -93,7 +97,8 @@ func (h *Horizon) Revoked(slot int) bool {
 	if slot < 0 || slot >= horizonSlots {
 		return false
 	}
-	return h.slots[slot].ts.Load()&slotRevoked != 0
+	sl := h.slotIfPresent(slot)
+	return sl != nil && sl.ts.Load()&slotRevoked != 0
 }
 
 // RevokeResult is the outcome of [Horizon.RevokeOldest].
@@ -155,11 +160,15 @@ func (h *Horizon) RevokeOldest(fallback uint64) (RevokeResult, uint64) {
 	plainAtOldest := false
 	for w := 0; w < horizonWords; w++ {
 		m := h.occ[w].bits.Load()
+		if m == 0 {
+			continue
+		}
+		p := h.pageIfPresent(w) // non-nil: a bit is set in this word
 		for m != 0 {
 			b := bits.TrailingZeros64(m)
 			m &= m - 1
 			slot := w<<6 + b
-			v := h.slots[slot].ts.Load()
+			v := p[b].ts.Load()
 			if v == 0 || v == holdEverything {
 				return RevokeSuspended, 0
 			}
@@ -189,7 +198,7 @@ func (h *Horizon) RevokeOldest(fallback uint64) (RevokeResult, uint64) {
 	if plainAtOldest || victim < 0 {
 		return RevokeNotRevocable, oldest
 	}
-	if !h.slots[victim].ts.CompareAndSwap(victimV, victimV|slotRevoked) {
+	if !h.slotAt(victim).ts.CompareAndSwap(victimV, victimV|slotRevoked) {
 		return RevokeRaced, 0
 	}
 	return RevokeDone, oldest
