@@ -2,6 +2,7 @@ package ast
 
 import (
 	"strings"
+	"unicode/utf8"
 )
 
 // Print returns the canonical Cypher representation of q.
@@ -13,6 +14,14 @@ import (
 // only a single character in single-quotes, so multi-character values enclosed
 // in single-quotes are lexed as identifiers rather than string literals.
 // Double-quoted STRING_LITERAL has no such restriction.
+//
+// It also differs from String() in how it writes names. Every name in an
+// identifier position — variables, labels, relationship types, property and map
+// keys, aliases, parameters, function and procedure names — that is not a valid
+// unescaped symbolic name is written backtick-quoted, with each backtick inside
+// it doubled, per openCypher's EscapedSymbolicName. That covers the empty name, a
+// name containing any character outside the identifier set, a name starting with
+// a digit, and a name the lexer reads as a keyword (rmp #3178).
 //
 // All other formatting rules are inherited from the existing String() methods:
 //   - Keywords in UPPER CASE
@@ -125,6 +134,8 @@ func (p printer) updatingClause(uc UpdatingClause) string {
 		return p.detachDeleteClause(v)
 	case *Call:
 		return p.callClause(v)
+	case *Foreach:
+		return p.foreachClause(v)
 	default:
 		return uc.String()
 	}
@@ -151,7 +162,7 @@ func (p printer) whereClause(w *Where) string {
 }
 
 func (p printer) unwindClause(u *Unwind) string {
-	return "UNWIND " + p.expr(u.Expr) + " AS " + u.Variable
+	return "UNWIND " + p.expr(u.Expr) + " AS " + quoteName(u.Variable)
 }
 
 func (p printer) returnClause(r *Return) string {
@@ -164,6 +175,14 @@ func (p printer) withClause(w *With) string {
 		out += " " + p.whereClause(w.Where)
 	}
 	return out
+}
+
+func (p printer) foreachClause(f *Foreach) string {
+	parts := make([]string, len(f.Body))
+	for i, c := range f.Body {
+		parts[i] = p.updatingClause(c)
+	}
+	return "FOREACH (" + quoteName(f.Var) + " IN " + p.expr(f.Expr) + " | " + strings.Join(parts, " ") + ")"
 }
 
 func (p printer) createClause(c *Create) string {
@@ -201,7 +220,7 @@ func (p printer) setItem(s *SetItem) string {
 	if len(s.Labels) > 0 {
 		out := p.expr(s.Target)
 		for _, l := range s.Labels {
-			out += ":" + l
+			out += ":" + quoteName(l)
 		}
 		return out
 	}
@@ -220,7 +239,7 @@ func (p printer) removeItem(r *RemoveItem) string {
 	if len(r.Labels) > 0 {
 		out := p.expr(r.Target)
 		for _, l := range r.Labels {
-			out += ":" + l
+			out += ":" + quoteName(l)
 		}
 		return out
 	}
@@ -244,18 +263,18 @@ func (p printer) detachDeleteClause(d *DetachDelete) string {
 }
 
 func (p printer) callClause(c *Call) string {
-	parts := make([]string, 0, len(c.Namespace)+1)
-	parts = append(parts, c.Namespace...)
-	parts = append(parts, c.Procedure)
-	out := "CALL " + strings.Join(parts, ".")
+	out := "CALL " + p.qualifiedName(c.Namespace, c.Procedure)
 
-	if c.Args != nil {
-		argParts := make([]string, len(c.Args))
-		for i, a := range c.Args {
-			argParts[i] = p.expr(a)
-		}
-		out += "(" + strings.Join(argParts, ", ") + ")"
+	// The argument list is always written, "()" when empty: the parser yields a
+	// nil Args for both "CALL p" and "CALL p()", and openCypher's in-query CALL
+	// (ExplicitProcedureInvocation) requires the parentheses. Omitting them made
+	// the output depend on the parser's no-paren rewrite (normalizeCallNoParen),
+	// which does not read a doubled backtick in the procedure name (rmp #3178).
+	argParts := make([]string, len(c.Args))
+	for i, a := range c.Args {
+		argParts[i] = p.expr(a)
 	}
+	out += "(" + strings.Join(argParts, ", ") + ")"
 
 	if c.Yield != nil {
 		if len(c.Yield) == 0 {
@@ -263,7 +282,7 @@ func (p printer) callClause(c *Call) string {
 		} else {
 			yieldParts := make([]string, len(c.Yield))
 			for i, y := range c.Yield {
-				yieldParts[i] = y.String() // YieldItem has no string literals
+				yieldParts[i] = p.yieldItem(y)
 			}
 			out += " YIELD " + strings.Join(yieldParts, ", ")
 		}
@@ -273,6 +292,24 @@ func (p printer) callClause(c *Call) string {
 		out += " " + p.whereClause(c.Where)
 	}
 	return out
+}
+
+func (p printer) yieldItem(y *YieldItem) string {
+	if y.Alias != nil {
+		return quoteName(y.Name) + " AS " + quoteName(*y.Alias)
+	}
+	return quoteName(y.Name)
+}
+
+// qualifiedName writes a function or procedure name, each dot-separated part
+// quoted on its own: the grammar's invocationName is symbol (DOT symbol)*.
+func (p printer) qualifiedName(namespace []string, name string) string {
+	parts := make([]string, 0, len(namespace)+1)
+	for _, ns := range namespace {
+		parts = append(parts, quoteName(ns))
+	}
+	parts = append(parts, quoteName(name))
+	return strings.Join(parts, ".")
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -313,7 +350,7 @@ func (p printer) projection(proj *Projection) string {
 
 func (p printer) projectionItem(item *ProjectionItem) string {
 	if item.Alias != nil {
-		return p.expr(item.Expr) + " AS " + *item.Alias
+		return p.expr(item.Expr) + " AS " + quoteName(*item.Alias)
 	}
 	return p.expr(item.Expr)
 }
@@ -340,13 +377,12 @@ func (p printer) pattern(pat *Pattern) string {
 func (p printer) pathPattern(pp *PathPattern) string {
 	out := ""
 	if pp.Variable != nil {
-		out += *pp.Variable + " = "
+		out += quoteName(*pp.Variable) + " = "
 	}
 	el := pp.Head
 	for el != nil {
 		if el.Relationship != nil {
-			// RelationshipPattern.String() contains no string literals; safe to delegate.
-			out += el.Relationship.String()
+			out += p.relationshipPattern(el.Relationship)
 		}
 		if el.Node != nil {
 			out += p.nodePattern(el.Node)
@@ -362,16 +398,49 @@ func (p printer) nodePattern(n *NodePattern) string {
 	// [NodePattern.String] does, so the two renderings of the same pattern cannot
 	// disagree about whether an entity looks user-named.
 	if userWritten(n.Variable) {
-		out += *n.Variable
+		out += quoteName(*n.Variable)
 	}
 	for _, l := range n.Labels {
-		out += ":" + l
+		out += ":" + quoteName(l)
 	}
 	if n.Properties != nil {
 		out += " " + p.expr(n.Properties)
 	}
 	out += ")"
 	return out
+}
+
+// relationshipPattern mirrors [RelationshipPattern.String], quoting the variable
+// and the types, and printing the property map through [printer.expr].
+func (p printer) relationshipPattern(r *RelationshipPattern) string {
+	inner := "["
+	if userWritten(r.Variable) {
+		inner += quoteName(*r.Variable)
+	}
+	for i, t := range r.Types {
+		if i == 0 {
+			inner += ":"
+		} else {
+			inner += "|"
+		}
+		inner += quoteName(t)
+	}
+	if r.Range != nil {
+		inner += r.Range.String()
+	}
+	if r.Properties != nil {
+		inner += " " + p.expr(r.Properties)
+	}
+	inner += "]"
+
+	switch r.Direction {
+	case RelDirectionOutgoing:
+		return "-" + inner + "->"
+	case RelDirectionIncoming:
+		return "<-" + inner + "-"
+	default:
+		return "-" + inner + "-"
+	}
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -399,9 +468,9 @@ func (p printer) expr(e Expression) string {
 	case *NullLiteral:
 		return v.String()
 	case *Variable:
-		return v.String()
+		return quoteName(v.Name)
 	case *Parameter:
-		return v.String()
+		return p.parameter(v)
 	case *Property:
 		return p.property(v)
 	case *FunctionInvocation:
@@ -417,7 +486,9 @@ func (p printer) expr(e Expression) string {
 	case *PatternComprehension:
 		return p.patternComprehension(v)
 	case *ReduceExpr:
-		return v.String()
+		return p.reduceExpr(v)
+	case *LabelPredicate:
+		return p.labelPredicate(v)
 	case *MapProjection:
 		return p.mapProjection(v)
 	case *ExistsSubquery:
@@ -450,15 +521,35 @@ func (p printer) stringLiteral(s *StringLiteral) string {
 	return `"` + escaped + `"`
 }
 
+// parameter writes $name. A name made only of decimal digits is the numLit form
+// ($0) and is written bare; any other name is a symbol and quoted as needed.
+func (p printer) parameter(prm *Parameter) string {
+	if prm.Name != "" && strings.Trim(prm.Name, "0123456789") == "" {
+		return "$" + prm.Name
+	}
+	return "$" + quoteName(prm.Name)
+}
+
 func (p printer) property(prop *Property) string {
-	return p.expr(prop.Receiver) + "." + prop.Key
+	return p.expr(prop.Receiver) + "." + quoteName(prop.Key)
+}
+
+func (p printer) labelPredicate(l *LabelPredicate) string {
+	out := "(" + p.expr(l.Receiver)
+	for _, lbl := range l.Labels {
+		out += ":" + quoteName(lbl)
+	}
+	return out + ")"
+}
+
+func (p printer) reduceExpr(r *ReduceExpr) string {
+	return "reduce(" + quoteName(r.AccVar) + " = " + p.expr(r.Init) +
+		", " + quoteName(r.ElemVar) + " IN " + p.expr(r.Source) +
+		" | " + p.expr(r.Projection) + ")"
 }
 
 func (p printer) functionInvocation(f *FunctionInvocation) string {
-	parts := make([]string, 0, len(f.Namespace)+1)
-	parts = append(parts, f.Namespace...)
-	parts = append(parts, f.Name)
-	funcName := strings.Join(parts, ".")
+	funcName := p.qualifiedName(f.Namespace, f.Name)
 
 	if f.CountStar {
 		return funcName + "(*)"
@@ -504,7 +595,7 @@ func (p printer) caseExpression(c *CaseExpression) string {
 }
 
 func (p printer) listComprehension(lc *ListComprehension) string {
-	out := "[" + lc.Variable + " IN " + p.expr(lc.Source)
+	out := "[" + quoteName(lc.Variable) + " IN " + p.expr(lc.Source)
 	if lc.Predicate != nil {
 		out += " WHERE " + p.expr(lc.Predicate)
 	}
@@ -518,7 +609,7 @@ func (p printer) listComprehension(lc *ListComprehension) string {
 func (p printer) patternComprehension(pc *PatternComprehension) string {
 	out := "["
 	if pc.Variable != nil {
-		out += *pc.Variable + " = "
+		out += quoteName(*pc.Variable) + " = "
 	}
 	out += p.pathPattern(pc.Pattern)
 	if pc.Predicate != nil {
@@ -534,9 +625,13 @@ func (p printer) mapProjection(mp *MapProjection) string {
 		if item.IsAll {
 			parts[i] = ".*"
 		} else if item.Value == nil {
-			parts[i] = "." + item.Key
-		} else if item.Key != "" {
-			parts[i] = item.Key + ": " + p.expr(item.Value)
+			parts[i] = "." + quoteName(item.Key)
+		} else if _, selector := item.Value.(*Variable); item.Key != "" || !selector {
+			// A literal entry. Key "" with a non-variable value can only come
+			// from an entry whose key is the empty name (`` ``: 1``); with a
+			// variable value it is indistinguishable from the variable selector,
+			// to which both spellings parse.
+			parts[i] = quoteName(item.Key) + ": " + p.expr(item.Value)
 		} else {
 			parts[i] = p.expr(item.Value)
 		}
@@ -589,7 +684,92 @@ func (p printer) mapLiteral(ml *MapLiteral) string {
 	}
 	parts := make([]string, len(ml.Keys))
 	for i, k := range ml.Keys {
-		parts[i] = k + ": " + p.expr(ml.Values[i])
+		parts[i] = quoteName(k) + ": " + p.expr(ml.Values[i])
 	}
 	return "{" + strings.Join(parts, ", ") + "}"
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Names
+// ─────────────────────────────────────────────────────────────────────────────
+
+// quoteName returns name in the form the parser reads back as the same name:
+// bare when it is a valid unescaped symbolic name, otherwise enclosed in
+// backticks with every backtick inside doubled — openCypher's
+// EscapedSymbolicName (opencypher/openCypher 1.0.0-M23, basic-grammar.xml:
+// "Backticks are escaped with double backticks"). It is the inverse of the
+// parser's unescapeSymbolicName (cypher/parser/visitor.go), so
+// unescapeSymbolicName(quoteName(s)) == s for every s (rmp #3178).
+func quoteName(name string) string {
+	if isBareSymbolicName(name) {
+		return name
+	}
+	return "`" + strings.ReplaceAll(name, "`", "``") + "`"
+}
+
+// isBareSymbolicName reports whether name lexes, unquoted, as one token the
+// grammar's symbol rule accepts: an ID (CypherLexer.g4 ID: LetterOrDigit+, with
+// Letter = [a-z_] case-insensitively or any code point above U+007F) that does
+// not start with a digit, and is not a keyword other than those symbol admits.
+//
+// A leading digit is refused although ID would match it, because in property
+// position `n.1a` lexes the `.1` as a FLOAT. Refusing more than strictly needed
+// is harmless: a quoted name always denotes the same name.
+func isBareSymbolicName(name string) bool {
+	if name == "" || !utf8.ValidString(name) {
+		return false
+	}
+	for i, r := range name {
+		switch {
+		case r == '_', 'a' <= r && r <= 'z', 'A' <= r && r <= 'Z', r >= utf8.RuneSelf:
+		case '0' <= r && r <= '9':
+			if i == 0 {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return !isReservedKeyword(name)
+}
+
+// maxKeywordLen is the length of the longest keyword in reservedKeywords.
+const maxKeywordLen = len("DESCENDING")
+
+// reservedKeywords holds, upper-cased, every keyword token of CypherLexer.g4 that
+// the grammar's symbol rule does NOT accept, so a name spelled like one must be
+// quoted to be read as a name. The keywords symbol does accept (COUNT, FILTER,
+// EXTRACT, ANY, NONE, SINGLE, EXPLAIN, PROFILE, REDUCE) stay bare. The lexer is
+// caseInsensitive, hence the upper-case comparison. The parser test
+// TestPrint_QuotesEveryLexerKeyword fails if a keyword is added to the lexer and
+// not here. Read-only after initialisation.
+var reservedKeywords = map[string]struct{}{
+	"CALL": {}, "YIELD": {}, "ALL": {}, "ASC": {}, "ASCENDING": {}, "BY": {},
+	"CREATE": {}, "DELETE": {}, "DESC": {}, "DESCENDING": {}, "DETACH": {},
+	"EXISTS": {}, "LIMIT": {}, "MATCH": {}, "MERGE": {}, "ON": {}, "OPTIONAL": {},
+	"ORDER": {}, "REMOVE": {}, "RETURN": {}, "SET": {}, "SKIP": {}, "WHERE": {},
+	"WITH": {}, "UNION": {}, "UNWIND": {}, "AND": {}, "AS": {}, "CONTAINS": {},
+	"DISTINCT": {}, "ENDS": {}, "IN": {}, "IS": {}, "NOT": {}, "OR": {},
+	"STARTS": {}, "XOR": {}, "FALSE": {}, "TRUE": {}, "NULL": {}, "CONSTRAINT": {},
+	"DO": {}, "FOR": {}, "REQUIRE": {}, "UNIQUE": {}, "CASE": {}, "WHEN": {},
+	"THEN": {}, "ELSE": {}, "END": {}, "MANDATORY": {}, "SCALAR": {}, "OF": {},
+	"ADD": {}, "DROP": {}, "FOREACH": {},
+}
+
+// isReservedKeyword reports whether name, compared case-insensitively, is one of
+// reservedKeywords. It does not allocate.
+func isReservedKeyword(name string) bool {
+	if len(name) > maxKeywordLen {
+		return false
+	}
+	var buf [maxKeywordLen]byte
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if 'a' <= c && c <= 'z' {
+			c -= 'a' - 'A'
+		}
+		buf[i] = c
+	}
+	_, ok := reservedKeywords[string(buf[:len(name)])]
+	return ok
 }
