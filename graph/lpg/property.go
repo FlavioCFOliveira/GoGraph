@@ -1,6 +1,7 @@
 package lpg
 
 import (
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -110,6 +111,82 @@ func (p PropertyValue) List() ([]PropertyValue, bool) {
 	}
 	elems, _ := p.v.([]PropertyValue)
 	return elems, true
+}
+
+// PropertyScalar is an unboxed read of one stored property value, returned by
+// [Graph.NodePropertyScalarByIDAsOf] and [ReadView.NodePropertyScalarByID]. It
+// carries the four scalar kinds — PropString, PropInt64, PropFloat64 and
+// PropBool — without boxing them into an interface, so producing and reading it
+// allocates nothing. For PropTime, PropBytes and PropList it carries the kind
+// only: every typed accessor reports false, and the caller reads the value with
+// [Graph.NodePropertyByIDAsOf].
+//
+// A PropertyScalar is immutable and copied by value, so it is safe for
+// concurrent reads. A string it carries aliases the stored property buffer,
+// which is never written again.
+type PropertyScalar struct {
+	str  string
+	num  uint64 // int64 bits, float64 bits, or 1/0 for a bool
+	kind PropertyKind
+}
+
+// Kind returns the underlying type tag.
+func (p PropertyScalar) Kind() PropertyKind { return p.kind }
+
+// String returns the string value and true when p carries a string.
+func (p PropertyScalar) String() (string, bool) {
+	if p.kind != PropString {
+		return "", false
+	}
+	return p.str, true
+}
+
+// Int64 returns the int64 value and true when p carries an int64.
+func (p PropertyScalar) Int64() (int64, bool) {
+	if p.kind != PropInt64 {
+		return 0, false
+	}
+	return int64(p.num), true
+}
+
+// Float64 returns the float64 value and true when p carries a float64.
+func (p PropertyScalar) Float64() (float64, bool) {
+	if p.kind != PropFloat64 {
+		return 0, false
+	}
+	return math.Float64frombits(p.num), true
+}
+
+// Bool returns the bool value and true when p carries a bool.
+func (p PropertyScalar) Bool() (val, ok bool) {
+	if p.kind != PropBool {
+		return false, false
+	}
+	return p.num != 0, true
+}
+
+// scalarOf converts a boxed value into its unboxed form; reading the interface
+// allocates nothing. A non-scalar kind yields the kind alone.
+func scalarOf(v PropertyValue) PropertyScalar {
+	switch v.kind {
+	case PropString:
+		s, _ := v.v.(string)
+		return PropertyScalar{kind: PropString, str: s}
+	case PropInt64:
+		i, _ := v.v.(int64)
+		return PropertyScalar{kind: PropInt64, num: uint64(i)}
+	case PropFloat64:
+		f, _ := v.v.(float64)
+		return PropertyScalar{kind: PropFloat64, num: math.Float64bits(f)}
+	case PropBool:
+		b, _ := v.v.(bool)
+		var n uint64
+		if b {
+			n = 1
+		}
+		return PropertyScalar{kind: PropBool, num: n}
+	}
+	return PropertyScalar{kind: v.kind}
 }
 
 // String constructors.

@@ -20454,7 +20454,9 @@ func makeColumnarComparePredicate(op, propName string, cv expr.Value, nodeCol in
 		if !valid {
 			return false, false
 		}
-		pv, present := g.NodePropertyByID(graph.NodeID(id64), propName)
+		// The unboxed read (rmp #3149): a boxed PropertyValue heap-allocates every
+		// int64/float64 decoded from the node's property stream.
+		pv, present := g.NodePropertyScalarByID(graph.NodeID(id64), propName)
 		if !present {
 			// Absent property → NULL comparison → row dropped (three-valued logic),
 			// for every comparison operator.
@@ -20470,8 +20472,10 @@ func makeColumnarComparePredicate(op, propName string, cv expr.Value, nodeCol in
 // native operators; every other pairing — cross-type numeric included, which the
 // boxed path resolves with lossy promotion, and a temporal stored as a SOH-tagged
 // string — is reported undecided. It is the single comparison core of the chunk
-// ([makeColumnarComparePredicate]) and row ([typedPred.evalRow]) evaluators.
-func compareStoredScalar(op string, pv lpg.PropertyValue, cv expr.Value) (keep, decided bool) {
+// ([makeColumnarComparePredicate]) and row ([typedPred.evalRow]) evaluators; it
+// is generic so the chunk evaluator can pass the unboxed [lpg.PropertyScalar]
+// and the row evaluator its boxed [lpg.PropertyValue] through one body.
+func compareStoredScalar[P storedScalar](op string, pv P, cv expr.Value) (keep, decided bool) {
 	switch c := cv.(type) {
 	case expr.IntegerValue:
 		if pv.Kind() != lpg.PropInt64 {
@@ -20516,6 +20520,17 @@ func compareStoredScalar(op string, pv lpg.PropertyValue, cv expr.Value) (keep, 
 		return cmpKeepOrdered(op, boolToInt64(b), boolToInt64(bool(c))), true
 	}
 	return false, false
+}
+
+// storedScalar is the read surface [compareStoredScalar] needs, satisfied by
+// both [lpg.PropertyValue] and [lpg.PropertyScalar].
+type storedScalar interface {
+	lpg.PropertyValue | lpg.PropertyScalar
+	Kind() lpg.PropertyKind
+	Int64() (int64, bool)
+	Float64() (float64, bool)
+	String() (string, bool)
+	Bool() (val, ok bool)
 }
 
 // cmpKeepOrdered returns whether `a op b` holds for the openCypher comparison op,
@@ -20683,7 +20698,9 @@ func buildScalarPropertyFiller(nodeCol int, propName string, g *lpg.ReadView[str
 // dst column col, unboxing a plain scalar and boxing everything else via the
 // canonical [lpgPropToExpr] converter (see [buildScalarPropertyFiller]).
 func fillScalarProperty(dst *exec.Chunk, col int, g *lpg.ReadView[string, float64], id graph.NodeID, propName string) {
-	pv, present := g.NodePropertyByID(id, propName)
+	// The unboxed read (rmp #3149): a boxed PropertyValue heap-allocates every
+	// int64/float64 decoded from the node's property stream.
+	pv, present := g.NodePropertyScalarByID(id, propName)
 	if !present {
 		dst.PutNull(col) // absent property → NULL (matches lpgPropToExpr's miss → expr.Null)
 		return
@@ -20714,9 +20731,16 @@ func fillScalarProperty(dst *exec.Chunk, col int, g *lpg.ReadView[string, float6
 			return
 		}
 	}
-	// PropTime / PropBytes / PropList / a failed typed read: box via the canonical
-	// converter so the sink value is byte-identical to lpgPropToExpr.
-	dst.PutValue(col, lpgPropToExpr(pv))
+	// PropTime / PropBytes / PropList, which the unboxed read reports by kind only:
+	// read the boxed value and convert it via the canonical converter so the sink
+	// value is byte-identical to lpgPropToExpr. Under a snapshot the second read
+	// observes the same version; either way it is one atomic read of the value.
+	bv, ok := g.NodePropertyByID(id, propName)
+	if !ok {
+		dst.PutNull(col)
+		return
+	}
+	dst.PutValue(col, lpgPropToExpr(bv))
 }
 
 // execLabelAdapter bridges labelResolverIface to the exec.labelResolver
