@@ -238,6 +238,22 @@ func FailureCode(err error) string {
 		return "Neo.TransientError.Transaction.Outdated"
 	}
 
+	// A snapshot revoked by the MVCC retention budget ([mvcc.ErrSnapshotTooOld],
+	// rmp #3141, #3156): concurrent writes retained more versions behind this
+	// transaction than the budget allows, so its snapshot was invalidated. A
+	// retry takes a fresh snapshot and can succeed, so the code must be transient.
+	//
+	// Source: neo4j/neo4j branch 2025.10, commit 343dcdae9c050c7019eb7afee403e6cdf73debf5,
+	// community/common/src/main/java/org/neo4j/kernel/api/exceptions/Status.java,
+	// enum Transaction: Outdated(TransientError, "Transaction has seen state which
+	// has been invalidated by applied updates while transaction was active.
+	// Transaction may succeed if retried."). Not on the driver's reclassify() list
+	// (see the conflict arm above). It arrives wrapped (cypher.ErrStatementPipeline,
+	// wrapUndoFailure), hence errors.Is.
+	if errors.Is(err, mvcc.ErrSnapshotTooOld) {
+		return "Neo.TransientError.Transaction.Outdated"
+	}
+
 	// Resource-limit guards — a query whose result set or buffering aggregator
 	// would exceed the engine's configured cap. These are client-controllable
 	// conditions (a narrower query stays within budget), so they map to the same
