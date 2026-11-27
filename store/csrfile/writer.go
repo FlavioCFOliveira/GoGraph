@@ -149,8 +149,16 @@ func writeToFileWith[W any](fsys fs, path string, c *csr.CSR[W]) (Header, error)
 		// CSR has no weights at runtime; downgrade to unweighted.
 		weightKind = WeightAbsent
 	}
+	return writeSectionsToFile(fsys, path, uint64(len(verts)), uint64(len(edges)), weightKind, verts, edges, c.WeightsSlice())
+}
 
-	header, total, err := layoutForWrite(uint64(len(verts)), uint64(len(edges)), weightKind)
+// writeSectionsToFile lays out and publishes the sections. nVertices and nEdges
+// are len(verts) and len(edges) on every production path; they are separate
+// parameters so a test can hand the writer counts [Layout] refuses — which no
+// CSR that fits in memory can produce — and prove that it rejects them through
+// [layoutForWrite] before any file is created (rmp #2583).
+func writeSectionsToFile[W any](fsys fs, path string, nVertices, nEdges uint64, weightKind WeightKind, verts []uint64, edges []graph.NodeID, weights []W) (Header, error) {
+	header, total, err := layoutForWrite(nVertices, nEdges, weightKind)
 	if err != nil {
 		return Header{}, err
 	}
@@ -176,7 +184,7 @@ func writeToFileWith[W any](fsys fs, path string, c *csr.CSR[W]) (Header, error)
 	h := crc32.New(castagnoli)
 	tee := io.MultiWriter(bw, h)
 
-	if err := writeSections(tee, h, header, verts, edges, c.WeightsSlice()); err != nil {
+	if err := writeSections(tee, h, header, verts, edges, weights); err != nil {
 		_ = f.Close()        // best-effort: already on error path, writeSections err preserved
 		_ = fsys.Remove(tmp) // best-effort: tmp file cleanup, writeSections err preserved
 		return Header{}, err
