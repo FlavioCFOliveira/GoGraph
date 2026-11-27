@@ -145,6 +145,10 @@ type ackLog struct {
 	// clockMax is the largest MVCC instant reported with an acknowledgement (the
 	// kill -9 arm, whose child prints the clock with each ACK line).
 	clockMax uint64
+	// reached, when non-nil, is closed by the acknowledgement that brings acks
+	// to reachedAt (see [ackLog.whenAcked]).
+	reached   chan struct{}
+	reachedAt int
 }
 
 func newAckLog() *ackLog { return &ackLog{state: make(map[int64]attempt, 1024)} }
@@ -162,8 +166,29 @@ func (l *ackLog) end(id int64, o ackOutcome) {
 	l.state[id] = a
 	if o == oAcked {
 		l.acks = append(l.acks, id)
+		if l.reached != nil && len(l.acks) >= l.reachedAt {
+			close(l.reached)
+			l.reached = nil
+		}
 	}
 	l.mu.Unlock()
+}
+
+// whenAcked returns a channel closed once the log holds n acknowledgements:
+// at once if it already does, otherwise by the acknowledgement that reaches n.
+// It supports one pending waiter, which is all the abandon arm needs; the
+// channel is the crash trigger's synchronisation point, so the trigger does
+// not depend on a polling interval a loaded host can stretch (rmp #3157).
+func (l *ackLog) whenAcked(n int) <-chan struct{} {
+	ch := make(chan struct{})
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.acks) >= n {
+		close(ch)
+		return ch
+	}
+	l.reached, l.reachedAt = ch, n
+	return ch
 }
 
 func (l *ackLog) acked() int {
@@ -263,7 +288,21 @@ type writerSet struct {
 	// stopOnFailure ends a writer at its first non-refusal error (the D04 arm,
 	// where every commit after the poisoning fails).
 	stopOnFailure bool
+	// untilStopped keeps a writer that has spent its quota committing until stop
+	// is set, for at most untilStoppedFactor quotas more (the abandon arm). Its
+	// crash image is taken once half the quota is acknowledged, and on a loaded
+	// host the goroutine taking it can be descheduled until every writer has
+	// finished, which made "writers running at the crash" fail without any
+	// defect (rmp #3157). Writers that cannot finish before the image is taken
+	// remove that race; the extra work is bounded so a crash trigger that never
+	// fires still ends.
+	untilStopped bool
 }
+
+// untilStoppedFactor bounds the extra quotas an untilStopped writer may run:
+// past it the writer finishes and "writers running at the crash" fails, as it
+// should when the crash trigger is starved that long.
+const untilStoppedFactor = 8
 
 // regular runs one logical transaction with retries; each attempt takes a fresh
 // id, so a refused attempt's id stays refused.
@@ -305,7 +344,11 @@ func classify(err error) ackOutcome {
 func (ws *writerSet) runWriters(ctx context.Context, n, perWriter int, seed uint64) error {
 	return fanOut(ctx, n, func(ctx context.Context, gid int) error {
 		rng := newRand(seed, 0x2935+uint64(gid)) // #nosec G115 -- small id
-		for range perWriter {
+		limit := perWriter
+		if ws.untilStopped {
+			limit = perWriter * (1 + untilStoppedFactor)
+		}
+		for range limit {
 			if ws.stop.Load() {
 				return nil
 			}
@@ -1098,6 +1141,16 @@ func waitAcked(log *ackLog, n int, done <-chan struct{}) bool {
 	return true
 }
 
+// isClosed reports whether ch is closed, without blocking.
+func isClosed(ch <-chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
+}
+
 func perWriter(dc *durabilityConfig, level int) int { return max(minOpsPerWorker, dc.totalTxns/level) }
 
 // armAbandon is D01, D03, D05, D06, D07, D08, D10, D11, D12, D13, D14, D15: an
@@ -1119,7 +1172,7 @@ func armAbandon(ctx context.Context, dc *durabilityConfig, out *ladderOut, level
 		return err
 	}
 	log := newAckLog()
-	ws := &writerSet{eng: ls.eng, sink: log}
+	ws := &writerSet{eng: ls.eng, sink: log, untilStopped: true}
 	release := make(chan struct{})
 	opened := make(chan struct{})
 	var bg sync.WaitGroup
@@ -1136,13 +1189,23 @@ func armAbandon(ctx context.Context, dc *durabilityConfig, out *ladderOut, level
 	<-opened
 	writersDone := make(chan struct{})
 	var wErr error
+	half := log.whenAcked(dc.totalTxns / 2)
 	go func() {
 		wErr = ws.runWriters(ctx, level, perWriter(dc, level), dc.seed)
 		close(writersDone)
 	}()
 
 	// The crash: half of the transactions acknowledged, the writers still running.
-	running := waitAcked(log, dc.totalTxns/2, writersDone)
+	// The writers keep committing until ws.stop (untilStopped), so they are still
+	// running when the images below are taken however late this goroutine is
+	// scheduled; only a writer that errors out, or a trigger starved past
+	// untilStoppedFactor quotas, ends them first.
+	select {
+	case <-half:
+	case <-writersDone:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 	base := filepath.Join(filepath.Dir(ls.dir), filepath.Base(ls.dir)+"-img")
 	durable, written := base+"-durable", base+"-written"
 	defer func() {
@@ -1164,6 +1227,9 @@ func armAbandon(ctx context.Context, dc *durabilityConfig, out *ladderOut, level
 	}
 	br.after = log.acked()
 	brW.after = br.after
+	// Both images are taken: the writers were running at the crash only if
+	// half the transactions were acknowledged and none of them has finished.
+	running := isClosed(half) && !isClosed(writersDone)
 
 	// Abandon the live process: stop everything, then close it. The images are
 	// already taken, so nothing below reaches them.
