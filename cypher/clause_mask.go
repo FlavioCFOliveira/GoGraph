@@ -34,8 +34,10 @@ import "strings"
 //   - CHAR_LITERAL and STRING_LITERAL — single- and double-quoted, both with
 //     backslash EscapeSequence, so an escaped delimiter does not close the
 //     literal and the scan must skip it as one unit.
-//   - ESC_LITERAL — backtick-quoted identifier, non-greedy and with NO escape
-//     sequence at all, so a backslash inside one is an ordinary byte.
+//   - ESC_LITERAL — backtick-quoted identifier with no backslash escape, so a
+//     backslash inside one is an ordinary byte. Its one escape, a doubled
+//     backtick (rmp #3150), is two back-to-back quoted runs, so masking each run
+//     on its own covers exactly the token's bytes.
 //
 // # Unterminated regions
 //

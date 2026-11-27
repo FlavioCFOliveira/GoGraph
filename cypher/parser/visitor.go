@@ -2967,11 +2967,24 @@ func symbolText(ctx gen.ISymbolContext) string {
 	if ctx == nil {
 		return ""
 	}
-	t := ctx.GetText()
-	if strings.HasPrefix(t, "`") && strings.HasSuffix(t, "`") {
-		return t[1 : len(t)-1]
+	return unescapeSymbolicName(ctx.GetText())
+}
+
+// unescapeSymbolicName decodes an ESC_LITERAL token — openCypher's
+// EscapedSymbolicName, one or more back-to-back backtick-quoted runs — into the
+// name it denotes: the outer backticks are removed and every doubled backtick
+// inside becomes one (rmp #3150). Text that is not backtick-quoted is returned
+// unchanged. The lexer guarantees an even number of backticks in the token, so
+// inside the outer pair they occur only in adjacent pairs.
+func unescapeSymbolicName(t string) string {
+	if len(t) < 2 || t[0] != '`' || t[len(t)-1] != '`' {
+		return t
 	}
-	return t
+	inner := t[1 : len(t)-1]
+	if !strings.Contains(inner, "``") {
+		return inner
+	}
+	return strings.ReplaceAll(inner, "``", "`")
 }
 
 // nameText returns the text of a name context (symbol or reserved word).

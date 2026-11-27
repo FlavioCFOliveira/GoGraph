@@ -165,7 +165,14 @@ REDUCE: 'REDUCE';
 
 ID: LetterOrDigit+;
 
-ESC_LITERAL    : '`' .*? '`';
+// ESC_LITERAL is openCypher's EscapedSymbolicName (rmp #3150): one or more
+// back-to-back backtick-quoted runs, each holding any character but a backtick,
+// so a doubled backtick inside a quoted name is an escaped one — `a``b` is the
+// single name a`b. Source: opencypher/openCypher 1.0.0-M23 (007895af)
+// grammar/basic-grammar.xml, production EscapedSymbolicName ("Backticks are
+// escaped with double backticks"); likewise <double grave accent> in 2024.3
+// (677cbafa) grammar/openCypher.bnf. The visitor's symbolText unescapes it.
+ESC_LITERAL    : ('`' ~'`'* '`')+;
 CHAR_LITERAL   : '\'' (~['\\\r\n] | EscapeSequence)? '\'';
 STRING_LITERAL : '"' (~["\\\r\n] | EscapeSequence)* '"';
 
