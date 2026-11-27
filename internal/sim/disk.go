@@ -145,6 +145,18 @@ var _ walFile = (*SimFileHandle)(nil)
 //	                worked, which would have made a "retry once before poisoning"
 //	                optimisation look safe under simulation.
 //
+//	OpenFile flags  MODELLED since rmp #2546. os.O_CREATE|os.O_EXCL on an
+//	                existing path fails with fs.ErrExist (open(2) EEXIST), and a
+//	                Write through a handle opened with neither os.O_WRONLY nor
+//	                os.O_RDWR fails with EBADF in an *fs.PathError, the error
+//	                os.File.Write returns for an O_RDONLY descriptor. Both used
+//	                to succeed, so a "did a previous crash leave this behind"
+//	                guard built on O_EXCL, or a write through a read-only
+//	                handle, would have passed under simulation and failed on a
+//	                real disk. NOT MODELLED: Read through a write-only handle and
+//	                Truncate through a read-only one, whose errno differs by
+//	                platform.
+//
 //	DirSync         FIXED (rmp #2537), and NARROWER THAN REALITY in the safe
 //	                direction. It could not FAIL: the body ended in an
 //	                unconditional return nil while its sibling ParentDirSync
@@ -1301,7 +1313,11 @@ func (d *SimDisk) wouldExceedLocked(oldLen, newLen int64) bool {
 // zero otherwise. When os.O_TRUNC is set the file's contents are discarded. It
 // returns an error wrapping fs.ErrNotExist when the file is absent and
 // os.O_CREATE is not set, and one wrapping fs.ErrExist when os.O_CREATE and
-// os.O_EXCL are both set and the file exists.
+// os.O_EXCL are both set and the file exists — the open(2) EEXIST case.
+//
+// The access mode is honoured for writes: a handle opened with neither
+// os.O_WRONLY nor os.O_RDWR (that is, os.O_RDONLY) rejects [SimFileHandle.Write]
+// with EBADF, as os.File.Write does on a real disk (rmp #2546).
 func (d *SimDisk) OpenFile(path string, flag int) (*SimFileHandle, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -1331,7 +1347,13 @@ func (d *SimDisk) OpenFile(path string, flag int) (*SimFileHandle, error) {
 		f.data = f.data[:0]
 		f.faulted = make(map[int]bool)
 	}
-	h := &SimFileHandle{disk: d, file: f, path: path, crashGen: d.crashGen}
+	h := &SimFileHandle{
+		disk:     d,
+		file:     f,
+		path:     path,
+		crashGen: d.crashGen,
+		readOnly: flag&(os.O_WRONLY|os.O_RDWR) == 0,
+	}
 	if flag&os.O_APPEND != 0 {
 		h.pos = int64(len(f.data))
 	}
@@ -3082,6 +3104,9 @@ type SimFileHandle struct {
 	// this handle outlived the process that opened it (rmp #2544).
 	crashGen uint64
 	closed   bool
+	// readOnly is true when the handle was opened with neither os.O_WRONLY nor
+	// os.O_RDWR; Write then fails with EBADF, as on a real descriptor (rmp #2546).
+	readOnly bool
 }
 
 // ErrCrashedDisk is returned by every [SimFileHandle] method whose handle was
@@ -3162,6 +3187,12 @@ func (h *SimFileHandle) Write(p []byte) (int, error) {
 	// no name reaches any more, and were discarded in silence.
 	if err := h.deadLocked(); err != nil {
 		return 0, err
+	}
+	if h.readOnly {
+		// write(2) on a descriptor not open for writing: EBADF, wrapped exactly
+		// as os.File.Write wraps it, so errors.Is(err, syscall.EBADF) holds here
+		// as it does on a real disk.
+		return 0, &fs.PathError{Op: "write", Path: h.path, Err: syscall.EBADF}
 	}
 
 	end := h.pos + int64(len(p))
