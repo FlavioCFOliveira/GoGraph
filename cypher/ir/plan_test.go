@@ -4,6 +4,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
 )
 
@@ -518,7 +519,7 @@ func TestProduceResults(t *testing.T) {
 
 func TestCreateNode(t *testing.T) {
 	child := leafScan("_")
-	c := ir.NewCreateNode("n", []string{"Person"}, "{name: 'Alice'}", child)
+	c := ir.NewCreateNode("n", []string{"Person"}, &ast.MapLiteral{Keys: []string{"name"}, Values: []ast.Expression{&ast.StringLiteral{Value: "Alice"}}}, child)
 	assertOneChild(t, c, child)
 	assertVars(t, c, []string{"n"})
 	if len(c.Labels) != 1 || c.Labels[0] != "Person" {
@@ -527,7 +528,7 @@ func TestCreateNode(t *testing.T) {
 
 	t.Run("copies labels", func(t *testing.T) {
 		lb := []string{"X"}
-		c2 := ir.NewCreateNode("n", lb, "", child)
+		c2 := ir.NewCreateNode("n", lb, nil, child)
 		lb[0] = "mutated"
 		if c2.Labels[0] != "X" {
 			t.Error("constructor did not copy labels")
@@ -537,7 +538,7 @@ func TestCreateNode(t *testing.T) {
 
 func TestCreateRelationship(t *testing.T) {
 	child := leafScan("n")
-	c := ir.NewCreateRelationship("n", "m", "r", "KNOWS", "{since: 2020}", child)
+	c := ir.NewCreateRelationship("n", "m", "r", "KNOWS", &ast.MapLiteral{Keys: []string{"since"}, Values: []ast.Expression{&ast.IntLiteral{Value: 2020}}}, child)
 	assertOneChild(t, c, child)
 	assertVars(t, c, []string{"r"})
 	if c.RelType != "KNOWS" {

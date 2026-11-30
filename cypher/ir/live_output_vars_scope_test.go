@@ -48,7 +48,7 @@ func TestLiveOutputVarsSubqueryArms(t *testing.T) {
 	// A shared outer pipeline binding `a` (scan) and `made` (a write), with no
 	// Projection, so the walker must reach the operator under test.
 	newOuter := func() LogicalPlan {
-		return NewCreateNode("made", nil, "", &NodeByLabelScan{NodeVar: "a", Label: "P"})
+		return NewCreateNode("made", nil, nil, &NodeByLabelScan{NodeVar: "a", Label: "P"})
 	}
 	// A shared inner subplan binding `r` and `b` — private to the subquery.
 	newInner := func() LogicalPlan {
@@ -123,7 +123,7 @@ func TestLiveOutputVarsSubqueryArms(t *testing.T) {
 // compare.
 func TestLiveOutputVarSliceIsDeterministicAndScoped(t *testing.T) {
 	plan := NewSemiApply(
-		NewCreateNode("made", nil, "", &NodeByLabelScan{NodeVar: "a", Label: "P"}),
+		NewCreateNode("made", nil, nil, &NodeByLabelScan{NodeVar: "a", Label: "P"}),
 		NewExpand("a", "r", nil, DirectionOutgoing, "b", NewArgument([]string{"a"})),
 	)
 
@@ -161,7 +161,7 @@ func TestLiveOutputVarSliceIsDeterministicAndScoped(t *testing.T) {
 // correct (the repair fires) and this test fails, which is the intended split:
 // safety in the code, visibility in the suite.
 func TestLiveOutputVarSliceIntersectionInvariantHolds(t *testing.T) {
-	outer := NewCreateNode("made", nil, "", &NodeByLabelScan{NodeVar: "a", Label: "P"})
+	outer := NewCreateNode("made", nil, nil, &NodeByLabelScan{NodeVar: "a", Label: "P"})
 	inner := NewExpand("a", "r", nil, DirectionOutgoing, "b", NewArgument([]string{"a"}))
 
 	plans := map[string]LogicalPlan{

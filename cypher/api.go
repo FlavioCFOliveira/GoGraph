@@ -8852,7 +8852,7 @@ func buildOperatorWriteRec(
 		// the single-relationship MergeRelationship fast path does not
 		// silently accept `(a)-[r:X {num: null}]->(b)`. Closes
 		// Merge5 [29].
-		if p.RelProps != "" && exec.PropMapContainsNullLiteral(p.RelProps) {
+		if exec.PropMapHasNullLiteral(p.RelProps) {
 			return nil, fmt.Errorf("cypher: SemanticError.MergeReadOwnWrites: MERGE pattern contains a null property literal")
 		}
 		// Snapshot the driving-row schema BEFORE this operator's own relationship
@@ -8862,7 +8862,7 @@ func buildOperatorWriteRec(
 		// against the child row (which has no relationship column yet).
 		relPropsSchema := copySchema(schema)
 		op := exec.NewMergeRelationship(child, srcCol, dstCol, p.RelType, mutator)
-		if p.RelProps != "" {
+		if p.RelProps != nil {
 			op = op.WithRelProperties(p.RelProps)
 		}
 		// Resolve $param references in the inline relationship property map once,
@@ -8961,7 +8961,7 @@ func buildOperatorWriteRec(
 			WithLeadingClause(p.Child == nil)
 		nodeCols := make([]int, len(p.Nodes))
 		for i, n := range p.Nodes {
-			if exec.PropMapContainsNullLiteral(n.PropsRaw) {
+			if exec.PropMapHasNullLiteral(n.Props) {
 				return nil, fmt.Errorf("cypher: SemanticError.MergeReadOwnWrites: MERGE pattern contains a null property literal")
 			}
 			if n.Bound {
@@ -8985,7 +8985,7 @@ func buildOperatorWriteRec(
 			}
 			schema[nodeKey] = outCol
 			nodeCols[i] = outCol
-			mp.AddFreshNode(n.Var, n.Labels, n.PropsRaw, outCol)
+			mp.AddFreshNode(n.Var, n.Labels, n.Props, outCol)
 			// Evaluate against a schema that includes the pattern's own node
 			// columns assigned so far (this position and every earlier one), so
 			// an inline property can reference a fresh same-pattern node to its
@@ -8998,7 +8998,7 @@ func buildOperatorWriteRec(
 			}
 		}
 		for i, h := range p.Hops {
-			if exec.PropMapContainsNullLiteral(h.RelPropsRaw) {
+			if exec.PropMapHasNullLiteral(h.RelProps) {
 				return nil, fmt.Errorf("cypher: SemanticError.MergeReadOwnWrites: MERGE pattern contains a null property literal")
 			}
 			relCol := schemaWidth(schema)
@@ -9007,7 +9007,7 @@ func buildOperatorWriteRec(
 				relKey = fmt.Sprintf("__anon_merge_pattern_rel_%d_%d", i, relCol)
 			}
 			schema[relKey] = relCol
-			mp.AddHop(h.RelVar, relCol, h.RelType, h.RelPropsRaw, h.Undirected, h.Reversed)
+			mp.AddHop(h.RelVar, relCol, h.RelType, h.RelProps, h.Undirected, h.Reversed)
 			// Row-aware inline relationship property map on this hop: when it
 			// carries a non-literal value (a variable reference, property access,
 			// or arithmetic — e.g. `{kind: row.pk}`), install a per-row evaluator
@@ -9078,22 +9078,25 @@ func buildOperatorWriteRec(
 		if err != nil {
 			return nil, err
 		}
-		// Extract labels and properties from the pattern string. For the
-		// current IR the pattern is an opaque string; we surface the bound vars
-		// as the output schema columns.
+		// Extract the labels from the pattern string; the property map is the
+		// parsed head-node map (p.NodePropsAST), whose keys are never re-read
+		// from text (rmp #3180). The bound vars become the output schema
+		// columns.
 		for _, v := range p.BoundVars {
 			if v != "" {
 				schema[v] = schemaWidth(schema)
 			}
 		}
 		schemaCopy := copySchema(schema)
-		labels, props := parseNodePatternStr(p.Pattern)
+		labels := parseNodePatternLabels(p.Pattern)
+		props := p.NodePropsAST
 		// MERGE with a null property literal can never match its own write —
 		// null property comparisons are tri-valued false — so the spec
-		// rejects the pattern as MergeReadOwnWrites at runtime. The check
-		// scans the full pattern string so relationship-property maps in
-		// shapes like (a)-[r:T {k: null}]->(b) are also caught.
-		if exec.PropMapContainsNullLiteral(p.Pattern) {
+		// rejects the pattern as MergeReadOwnWrites at runtime. A pattern
+		// with a relationship never reaches this lone-node operator (the IR
+		// routes it to MergeRelationship or MergePattern, which run the same
+		// check), so the head node's map is the only one.
+		if exec.PropMapHasNullLiteral(props) {
 			return nil, fmt.Errorf("cypher: SemanticError.MergeReadOwnWrites: MERGE pattern contains a null property literal")
 		}
 		// Real MERGE search (T930): scan the live graph for a node whose
@@ -9531,7 +9534,7 @@ func mapLiteralHasNonLiteralValue(ml *ast.MapLiteral) bool {
 // null-evaluated entry is omitted. On MERGE the property map is also the search
 // predicate, and openCypher forbids merging on a null property value (it can
 // never match its own write); the literal case is rejected at build time via
-// [exec.PropMapContainsNullLiteral], and this raises the same
+// [exec.PropMapHasNullLiteral], and this raises the same
 // MergeReadOwnWrites error for a value that only evaluates to null at runtime
 // (e.g. `MERGE (n:L {p: row.missing})`) rather than silently merging with the
 // key omitted (#2023).
@@ -10518,25 +10521,26 @@ func firstVar(vars []string) string {
 	return ""
 }
 
-// parseNodePatternStr extracts labels and property string from an opaque IR
-// node-pattern string of the form "(var:Label1:Label2 {key:'val',...})".
-// Both outputs may be empty when the pattern is absent or unparseable.
+// parseNodePatternLabels extracts the labels from an opaque IR node-pattern
+// string of the form "(var:Label1:Label2 {key:'val',...})". The output is
+// empty when the pattern is absent or unparseable. The property map is not
+// read from this text: the caller takes the parsed map from the IR (rmp #3180).
 //
 // When the source pattern is a relationship MERGE such as
 // "(a)-[r:T {k:'v'}]->(b)", the head-node prefix has no labels or
 // properties, the leading "(...)" closes before the relationship body,
 // and the embedded "{...}" belongs to the relationship — not to the
 // head node. Both cases are handled defensively: only the head "(...)"
-// segment is scanned, and the property map is extracted by a
+// segment is scanned, and the property map is cut off by a
 // brace-balanced cursor so trailing pattern syntax never bleeds into
-// the props string.
-func parseNodePatternStr(pattern string) (labels []string, props string) {
+// the labels.
+func parseNodePatternLabels(pattern string) (labels []string) {
 	s := strings.TrimSpace(pattern)
 	s = leadingParenSegment(s)
 	if len(s) >= 2 && s[0] == '(' && s[len(s)-1] == ')' {
 		s = s[1 : len(s)-1]
 	}
-	s, props = extractBracedSuffix(s)
+	s, _ = extractBracedSuffix(s)
 
 	// Remaining: "var:Label1:Label2" — split on ':' and discard first token (var).
 	parts := strings.Split(s, ":")

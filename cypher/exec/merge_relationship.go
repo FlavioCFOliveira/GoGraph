@@ -37,6 +37,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 )
@@ -72,9 +73,9 @@ type MergeRelationship struct {
 	// builder did not thread one in.
 	schema map[string]int
 
-	relType     string // empty when the pattern declared no type (rejected upstream)
-	relVar      string // empty when the relationship is anonymous
-	relPropsRaw string // inline `{k: v, …}` source string, "" when absent
+	relType  string         // empty when the pattern declared no type (rejected upstream)
+	relVar   string         // empty when the relationship is anonymous
+	relProps ast.Expression // inline property map (*ast.MapLiteral), nil when absent
 
 	relPropPreds    []propLiteral // parsed predicate values (only literals)
 	onCreateActions []MergeRelAction
@@ -99,7 +100,7 @@ type MergeRelationship struct {
 	relCol     int // output-row column index for the bound relationship; -1 when anonymous
 	pendingIdx int
 
-	relPropPredsParsed bool // tracks one-time parse of relPropsRaw
+	relPropPredsParsed bool // tracks one-time resolution of relProps
 	// undirected reports whether the source pattern declared `(a)-[:T]-(b)`
 	// (no arrow head). When true, the match search probes both (src, dst)
 	// and (dst, src); the create path still uses the canonical (src, dst)
@@ -179,10 +180,11 @@ func (op *MergeRelationship) WithRelColumn(relCol int) *MergeRelationship {
 // WithRelProperties registers an inline relationship property predicate
 // (e.g. `{name: 'r2'}` from `MERGE (a)-[r:T {name: 'r2'}]->(b)`). When
 // set, the operator filters the existing-edge search by the predicate
-// AND writes the listed properties when a new edge is created. Pass an
-// empty string to clear.
-func (op *MergeRelationship) WithRelProperties(propsRaw string) *MergeRelationship {
-	op.relPropsRaw = propsRaw
+// AND writes the listed properties when a new edge is created. props is the
+// parsed map (a *ast.MapLiteral); its keys are used verbatim. Pass nil to
+// clear.
+func (op *MergeRelationship) WithRelProperties(props ast.Expression) *MergeRelationship {
+	op.relProps = props
 	op.relPropPredsParsed = false
 	op.relPropPreds = nil
 	return op
@@ -203,7 +205,7 @@ func (op *MergeRelationship) WithRelPropsEvalFn(fn PropsEvalFn) *MergeRelationsh
 }
 
 // WithParams attaches query parameters for $name substitution in the inline
-// relationship property map, re-parsing the raw map with parameter references
+// relationship property map, re-resolving the map with parameter references
 // resolved to concrete literal values. Mirrors [CreateNode.WithParams]:
 // resolving parameters once here, at build time, is cheaper than a per-row
 // evaluator and is correct because parameter values are constant for the whole
@@ -215,10 +217,10 @@ func (op *MergeRelationship) WithParams(params map[string]expr.Value) (*MergeRel
 	if len(params) == 0 {
 		return op, nil
 	}
-	if op.relPropsRaw != "" {
-		parsed, err := parsePropLiteralWithParamsMerge(op.relPropsRaw, params)
+	if !isNilPropMap(op.relProps) {
+		parsed, err := propMapWithParams(op.relProps, params, true)
 		if err != nil {
-			return nil, fmt.Errorf("exec: MergeRelationship: parse rel props %q: %w", op.relPropsRaw, err)
+			return nil, fmt.Errorf("exec: MergeRelationship: parse rel props %q: %w", propMapText(op.relProps), err)
 		}
 		op.relPropPreds = parsed
 		op.relPropPredsParsed = true
@@ -349,10 +351,10 @@ func (op *MergeRelationship) Next(out *Row) (bool, error) {
 	// is skipped. A non-literal value (e.g. `{kind: r.pk}`) is not captured here
 	// — it is deferred to relPropsEvalFn and merged per row below.
 	if !op.relPropPredsParsed {
-		if op.relPropsRaw != "" {
-			parsed, perr := parsePropLiteral(op.relPropsRaw)
+		if !isNilPropMap(op.relProps) {
+			parsed, perr := propMapDeferred(op.relProps)
 			if perr != nil {
-				return false, fmt.Errorf("exec: MergeRelationship: parse rel props %q: %w", op.relPropsRaw, perr)
+				return false, fmt.Errorf("exec: MergeRelationship: parse rel props %q: %w", propMapText(op.relProps), perr)
 			}
 			op.relPropPreds = parsed
 		}

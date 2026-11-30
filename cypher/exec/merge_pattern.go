@@ -90,6 +90,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index"
@@ -100,9 +101,9 @@ import (
 type mergePatternNode struct {
 	propsEvalFn PropsEvalFn // nil when every property is a literal
 	varName     string
-	propsRaw    string
+	propsMap    ast.Expression // inline property map (*ast.MapLiteral), nil when absent
 	labels      []string
-	props       []propLiteral // static (literal) props, parsed once from propsRaw
+	props       []propLiteral // static (literal) props, resolved once from propsMap
 	col         int           // valid when bound: input-row column holding the NodeID
 	outCol      int           // output-row column for this position's binding; -1 if none
 	bound       bool
@@ -127,7 +128,7 @@ type mergePatternHop struct {
 	relPropsEvalFn PropsEvalFn
 	relVar         string
 	relType        string
-	relPropsRaw    string
+	relPropsMap    ast.Expression // inline property map (*ast.MapLiteral), nil when absent
 	relProps       []propLiteral
 	relCol         int // -1 if anonymous
 	parsed         bool
@@ -259,9 +260,11 @@ func (op *MergePattern) AddBoundNode(varName string, col int) *MergePattern {
 // AddFreshNode appends a chain position this MERGE clause introduces fresh.
 // outCol is the output-row column that receives the matched-or-created
 // NodeID as an expr.IntegerValue; pass -1 if the variable is never
-// referenced downstream (still searched/created, just not projected).
-func (op *MergePattern) AddFreshNode(varName string, labels []string, propsRaw string, outCol int) *MergePattern {
-	op.nodes = append(op.nodes, mergePatternNode{varName: varName, bound: false, labels: labels, propsRaw: propsRaw, outCol: outCol})
+// referenced downstream (still searched/created, just not projected). props is
+// the node's parsed inline property map (a *ast.MapLiteral), nil when absent;
+// its keys are used verbatim.
+func (op *MergePattern) AddFreshNode(varName string, labels []string, props ast.Expression, outCol int) *MergePattern {
+	op.nodes = append(op.nodes, mergePatternNode{varName: varName, bound: false, labels: labels, propsMap: props, outCol: outCol})
 	return op
 }
 
@@ -278,7 +281,7 @@ func (op *MergePattern) WithLabelSource(src MergeLabelSource) *MergePattern {
 // most-recently-added fresh node (mirroring [CreateNode.WithPropsEvalFn|
 // CreateNode.WithPropsEvalFn]). Used when that node's property map contains
 // non-literal expressions (parameters, variable references) that
-// [parsePropLiteral] cannot resolve at plan-construction time; the dynamic
+// [propMapDeferred] cannot resolve at plan-construction time; the dynamic
 // entries are merged with the map's literal entries at both search and
 // create time (see [mergeProps]), taking precedence on key collision. Without
 // this, a node position's parameterised properties would be silently
@@ -304,7 +307,7 @@ func (op *MergePattern) effectiveNodeProps(n *mergePatternNode, childRow Row) ([
 // most-recently-added hop (mirroring [MergePattern.WithNodePropsEvalFn]). Used
 // when that hop's relationship property map contains a non-literal expression
 // (a variable reference, property access, or arithmetic — e.g.
-// `(a)-[:R {kind: row.pk}]->(b)`) that [parsePropLiteral] cannot resolve at
+// `(a)-[:R {kind: row.pk}]->(b)`) that [propMapDeferred] cannot resolve at
 // plan-construction time. The dynamic entries are merged with the map's literal
 // entries at both search and create time (see [MergePattern.effectiveHopProps]),
 // taking precedence on key collision. Without this, a hop's row-driven
@@ -342,15 +345,16 @@ func (op *MergePattern) effectiveHopProps(h *mergePatternHop, childRow Row) ([]p
 // chain positions. relCol is the output-row column for a named relationship
 // variable, or -1 for an anonymous one. reversed is true for an incoming
 // `<-` pattern, where the edge is stored from the next chain position back
-// to the current one.
-func (op *MergePattern) AddHop(relVar string, relCol int, relType, relPropsRaw string, undirected, reversed bool) *MergePattern {
-	op.hops = append(op.hops, mergePatternHop{relVar: relVar, relCol: relCol, relType: relType, relPropsRaw: relPropsRaw, undirected: undirected, reversed: reversed})
+// to the current one. relProps is the hop's parsed inline property map (a
+// *ast.MapLiteral), nil when absent; its keys are used verbatim.
+func (op *MergePattern) AddHop(relVar string, relCol int, relType string, relProps ast.Expression, undirected, reversed bool) *MergePattern {
+	op.hops = append(op.hops, mergePatternHop{relVar: relVar, relCol: relCol, relType: relType, relPropsMap: relProps, undirected: undirected, reversed: reversed})
 	return op
 }
 
 // WithParams attaches query parameters for $name substitution in every
-// node's and every hop's inline property map, re-parsing each non-empty raw
-// map with parameter references resolved to concrete literal values.
+// node's and every hop's inline property map, re-resolving each present map
+// with parameter references resolved to concrete literal values.
 // Mirrors [CreateNode.WithParams]: resolving parameters once here, at build
 // time, is cheaper than a per-row [PropsEvalFn] and is correct because
 // parameter values are constant for the whole query execution. Must be
@@ -361,24 +365,24 @@ func (op *MergePattern) WithParams(params map[string]expr.Value) (*MergePattern,
 	}
 	for i := range op.nodes {
 		n := &op.nodes[i]
-		if n.propsRaw == "" {
+		if isNilPropMap(n.propsMap) {
 			continue
 		}
-		props, err := parsePropLiteralWithParamsMerge(n.propsRaw, params)
+		props, err := propMapWithParams(n.propsMap, params, true)
 		if err != nil {
-			return nil, fmt.Errorf("exec: MergePattern: parse node %q properties %q: %w", n.varName, n.propsRaw, err)
+			return nil, fmt.Errorf("exec: MergePattern: parse node %q properties %q: %w", n.varName, propMapText(n.propsMap), err)
 		}
 		n.props = props
 		n.parsed = true
 	}
 	for i := range op.hops {
 		h := &op.hops[i]
-		if h.relPropsRaw == "" {
+		if isNilPropMap(h.relPropsMap) {
 			continue
 		}
-		props, err := parsePropLiteralWithParamsMerge(h.relPropsRaw, params)
+		props, err := propMapWithParams(h.relPropsMap, params, true)
 		if err != nil {
-			return nil, fmt.Errorf("exec: MergePattern: parse relationship properties %q: %w", h.relPropsRaw, err)
+			return nil, fmt.Errorf("exec: MergePattern: parse relationship properties %q: %w", propMapText(h.relPropsMap), err)
 		}
 		h.relProps = props
 		h.parsed = true
@@ -710,10 +714,10 @@ func (op *MergePattern) parseLazy() error {
 		if n.parsed {
 			continue
 		}
-		if n.propsRaw != "" {
-			props, err := parsePropLiteral(n.propsRaw)
+		if !isNilPropMap(n.propsMap) {
+			props, err := propMapDeferred(n.propsMap)
 			if err != nil {
-				return fmt.Errorf("parse node %q properties %q: %w", n.varName, n.propsRaw, err)
+				return fmt.Errorf("parse node %q properties %q: %w", n.varName, propMapText(n.propsMap), err)
 			}
 			n.props = props
 		}
@@ -724,10 +728,10 @@ func (op *MergePattern) parseLazy() error {
 		if h.parsed {
 			continue
 		}
-		if h.relPropsRaw != "" {
-			props, err := parsePropLiteral(h.relPropsRaw)
+		if !isNilPropMap(h.relPropsMap) {
+			props, err := propMapDeferred(h.relPropsMap)
 			if err != nil {
-				return fmt.Errorf("parse relationship properties %q: %w", h.relPropsRaw, err)
+				return fmt.Errorf("parse relationship properties %q: %w", propMapText(h.relPropsMap), err)
 			}
 			h.relProps = props
 		}

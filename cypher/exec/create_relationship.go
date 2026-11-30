@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
@@ -42,7 +43,7 @@ type CreateRelationship struct {
 	endVar      string
 	relVar      string
 	relType     string
-	propsRaw    string
+	propsMap    ast.Expression
 	props       []propLiteral
 
 	// pull receives every child Next call of this operator (see nextRow), so the
@@ -55,24 +56,27 @@ type CreateRelationship struct {
 // startVar and endVar are the variable names (column indices are looked up in
 // schema) of the source and destination nodes. relVar is the variable name
 // bound to the new relationship (may be empty). relType is the relationship
-// type label. properties is the opaque literal property-map string. schema
-// maps currently bound variable names to their column indices.
+// type label. properties is the parsed property map: nil when absent, a
+// *ast.MapLiteral, or a *ast.Parameter for a whole-map parameter (resolved by
+// [CreateRelationship.WithParams]). schema maps currently bound variable names
+// to their column indices.
 func NewCreateRelationship(
-	startVar, endVar, relVar, relType, properties string,
+	startVar, endVar, relVar, relType string,
+	properties ast.Expression,
 	schema map[string]int,
 	child Operator,
 	mutator GraphMutator,
 ) (*CreateRelationship, error) {
-	props, err := parsePropLiteral(properties)
+	props, err := propMapDeferred(properties)
 	if err != nil {
-		return nil, fmt.Errorf("exec: CreateRelationship: parse properties %q: %w", properties, err)
+		return nil, fmt.Errorf("exec: CreateRelationship: parse properties %q: %w", propMapText(properties), err)
 	}
 	return &CreateRelationship{
 		startVar: startVar,
 		endVar:   endVar,
 		relVar:   relVar,
 		relType:  relType,
-		propsRaw: properties,
+		propsMap: properties,
 		props:    props,
 		schema:   schema,
 		child:    child,
@@ -86,15 +90,15 @@ func (op *CreateRelationship) WithPropsEvalFn(fn PropsEvalFn) *CreateRelationshi
 	return op
 }
 
-// WithParams re-parses the property map with the supplied query parameters for
-// $name substitution. Returns op for chaining.
+// WithParams re-resolves the property map with the supplied query parameters
+// for $name substitution. Returns op for chaining.
 func (op *CreateRelationship) WithParams(params map[string]expr.Value) (*CreateRelationship, error) {
 	if len(params) == 0 {
 		return op, nil
 	}
-	props, err := parsePropLiteralWithParams(op.propsRaw, params)
+	props, err := propMapWithParams(op.propsMap, params, false)
 	if err != nil {
-		return nil, fmt.Errorf("exec: CreateRelationship: parse properties %q: %w", op.propsRaw, err)
+		return nil, fmt.Errorf("exec: CreateRelationship: parse properties %q: %w", propMapText(op.propsMap), err)
 	}
 	op.props = props
 	return op, nil

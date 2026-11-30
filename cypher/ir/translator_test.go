@@ -791,8 +791,8 @@ func TestTranslate_CreateNode(t *testing.T) {
 	if cn.NodeVar != "n" || len(cn.Labels) != 1 || cn.Labels[0] != "Person" {
 		t.Errorf("CreateNode = {%q, %v}", cn.NodeVar, cn.Labels)
 	}
-	if cn.Properties == "" {
-		t.Error("Properties should be non-empty")
+	if cn.Properties == nil {
+		t.Error("Properties should be non-nil")
 	}
 }
 

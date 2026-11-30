@@ -1535,21 +1535,22 @@ type CreateNode struct {
 	// references, property accesses, arithmetic) that must be evaluated at
 	// runtime against the current row. The physical builder uses PropertiesExpr
 	// when non-nil to construct a per-row evaluation closure; nil means all
-	// values were literals and Properties (the string form) is sufficient.
+	// values were literals and Properties alone is sufficient.
 	PropertiesExpr ast.Expression
+	// Properties is the parsed property map (a *ast.MapLiteral, or a
+	// *ast.Parameter for `CREATE (n $props)`); nil when absent. The exec
+	// operator reads its keys directly, never from printed text (rmp #3180).
+	Properties ast.Expression
 	// Child is the driving subplan.
 	Child LogicalPlan
 	// NodeVar is the variable name bound to the newly created node.
 	NodeVar string
-	// Properties is the opaque string representation of the property map
-	// expression (e.g. "{name: 'Alice'}").
-	Properties string
 	// Labels is the list of labels assigned to the new node.
 	Labels []string
 }
 
 // NewCreateNode creates a CreateNode operator.
-func NewCreateNode(nodeVar string, labels []string, properties string, child LogicalPlan) *CreateNode {
+func NewCreateNode(nodeVar string, labels []string, properties ast.Expression, child LogicalPlan) *CreateNode {
 	lb := make([]string, len(labels))
 	copy(lb, labels)
 	return &CreateNode{NodeVar: nodeVar, Labels: lb, Properties: properties, Child: child}
@@ -1558,7 +1559,7 @@ func NewCreateNode(nodeVar string, labels []string, properties string, child Log
 // NewCreateNodeExpr creates a CreateNode operator with a parsed AST for the
 // property map. Use when the property map contains non-literal expressions that
 // require runtime evaluation.
-func NewCreateNodeExpr(nodeVar string, labels []string, properties string, propertiesExpr ast.Expression, child LogicalPlan) *CreateNode {
+func NewCreateNodeExpr(nodeVar string, labels []string, properties, propertiesExpr ast.Expression, child LogicalPlan) *CreateNode {
 	lb := make([]string, len(labels))
 	copy(lb, labels)
 	return &CreateNode{NodeVar: nodeVar, Labels: lb, Properties: properties, PropertiesExpr: propertiesExpr, Child: child}
@@ -1589,13 +1590,13 @@ type CreateRelationship struct {
 	RelVar string
 	// RelType is the relationship type.
 	RelType string
-	// Properties is the opaque string representation of the property map
-	// expression.
-	Properties string
+	// Properties is the parsed property map (a *ast.MapLiteral or a
+	// *ast.Parameter); nil when absent. See [CreateNode.Properties].
+	Properties ast.Expression
 }
 
 // NewCreateRelationship creates a CreateRelationship operator.
-func NewCreateRelationship(startVar, endVar, relVar, relType, properties string, child LogicalPlan) *CreateRelationship {
+func NewCreateRelationship(startVar, endVar, relVar, relType string, properties ast.Expression, child LogicalPlan) *CreateRelationship {
 	return &CreateRelationship{
 		StartVar:   startVar,
 		EndVar:     endVar,
@@ -1608,7 +1609,7 @@ func NewCreateRelationship(startVar, endVar, relVar, relType, properties string,
 
 // NewCreateRelationshipExpr creates a CreateRelationship operator with a parsed
 // AST for the property map.
-func NewCreateRelationshipExpr(startVar, endVar, relVar, relType, properties string, propertiesExpr ast.Expression, child LogicalPlan) *CreateRelationship {
+func NewCreateRelationshipExpr(startVar, endVar, relVar, relType string, properties, propertiesExpr ast.Expression, child LogicalPlan) *CreateRelationship {
 	return &CreateRelationship{
 		StartVar:       startVar,
 		EndVar:         endVar,
@@ -1701,7 +1702,7 @@ type SetAllProperties struct {
 	// `SET n += {x: row.y}`). The physical builder installs a per-row map
 	// evaluator from it so the row-driven values are written (and null-valued
 	// keys removed). nil when the map is absent or every value is a literal
-	// (or a $param, resolved at build time via the opaque MapLiteral string).
+	// (or a $param, resolved at build time from MapLiteral).
 	// Without it a row-driven map value silently degrades to null on the target.
 	MapAST ast.Expression
 	// ExprAST carries a whole map-valued RHS expression for the
@@ -1721,10 +1722,10 @@ type SetAllProperties struct {
 	// SourceVar names a bound node/relationship whose properties are copied.
 	// Empty when the source is a literal map or a parameter reference.
 	SourceVar string
-	// MapLiteral holds the opaque literal-map string (e.g. `{a: 1, b: "x"}`)
-	// produced by the AST printer. Empty when the source is a SourceVar or a
-	// parameter reference.
-	MapLiteral string
+	// MapLiteral holds the parsed literal map (e.g. `{a: 1, b: "x"}`). nil when
+	// the source is a SourceVar, a parameter reference or an expression. The
+	// exec operator reads its keys directly (rmp #3180).
+	MapLiteral *ast.MapLiteral
 	// ParamName holds the `$name` reference text (without the dollar sign)
 	// when the source is a parameter. Empty otherwise.
 	ParamName string
@@ -1745,7 +1746,7 @@ func NewSetAllPropertiesFromEntity(entityVar, sourceVar string, isReplace bool, 
 
 // NewSetAllPropertiesFromMap creates a SetAllProperties operator writing every
 // key/value pair from a literal map expression to entityVar.
-func NewSetAllPropertiesFromMap(entityVar, mapLiteral string, isReplace bool, child LogicalPlan) *SetAllProperties {
+func NewSetAllPropertiesFromMap(entityVar string, mapLiteral *ast.MapLiteral, isReplace bool, child LogicalPlan) *SetAllProperties {
 	return &SetAllProperties{
 		EntityVar:  entityVar,
 		IsReplace:  isReplace,
@@ -2055,7 +2056,7 @@ type MergeRelationship struct {
 	// installs a per-row property evaluator from it so the map drives both
 	// the match-search predicate and the created edge's properties. nil when
 	// the map is absent or every value is a literal (or a $param, resolved at
-	// build time via the opaque RelProps string). Without it a row-driven
+	// build time from RelProps). Without it a row-driven
 	// inline property silently degrades to null on the created edge, since
 	// the literal-only parser drops the non-literal entry (fail-silent
 	// Consistency defect).
@@ -2071,12 +2072,12 @@ type MergeRelationship struct {
 	RelVar string
 	// RelType is the relationship type label.
 	RelType string
-	// RelProps is the opaque map-literal string representation of the
-	// inline relationship property predicate (e.g. `{name: 'r2'}`). Empty
-	// when the MERGE pattern declares no inline properties on the
-	// relationship. When non-empty the exec operator filters the
-	// search by these properties and writes them on creation.
-	RelProps string
+	// RelProps is the parsed inline relationship property predicate (a
+	// *ast.MapLiteral, e.g. `{name: 'r2'}`). nil when the MERGE pattern
+	// declares no inline properties on the relationship. When present the
+	// exec operator filters the search by these properties and writes them on
+	// creation.
+	RelProps ast.Expression
 	// OnCreate is the list of (key, value) pairs to set on the
 	// relationship when a new edge is created.
 	OnCreate []KVAction
@@ -2186,24 +2187,26 @@ func (m *Merge) Vars() []string { return m.BoundVars }
 // When Bound is true, Var names a variable already bound by an earlier
 // clause (a preceding MATCH/CREATE/MERGE/WITH); the physical operator pins
 // it to its existing value and never searches for or creates a node for it.
-// Labels/PropsRaw/PropsAST are unset in this case — openCypher forbids
+// Labels/Props/PropsAST are unset in this case — openCypher forbids
 // re-asserting new labels or properties on an already-bound MERGE variable
 // (rejected at compile time by sema's VariableAlreadyBound check).
 //
 // When Bound is false, Var names a variable this MERGE clause introduces
-// fresh: Labels and PropsRaw describe the node-pattern predicate used both
+// fresh: Labels and Props describe the node-pattern predicate used both
 // to search for a satisfying node and, when the whole pattern's search
 // fails, to create one.
 type MergePatternEndpoint struct {
 	// PropsAST carries the property-map AST when it contains non-literal
 	// expressions (variable references, property accesses, parameters).
-	// nil when the map is absent or fully literal, in which case PropsRaw
+	// nil when the map is absent or fully literal, in which case Props
 	// alone drives both the search predicate and the create-time write.
 	PropsAST ast.Expression
-	Var      string
-	PropsRaw string // opaque inline `{k: v, ...}` source string, "" when absent
-	Labels   []string
-	Bound    bool
+	// Props is the parsed inline `{k: v, ...}` map (*ast.MapLiteral), nil
+	// when absent.
+	Props  ast.Expression
+	Var    string
+	Labels []string
+	Bound  bool
 }
 
 // MergePatternHop describes one relationship connecting two consecutive
@@ -2213,16 +2216,18 @@ type MergePatternEndpoint struct {
 // are rejected at compile time as NoSingleRelationshipType), never
 // variable-length (rejected as CreatingVarLength), and the property map, when
 // present, is never a bare parameter reference (rejected as
-// InvalidParameterUse) — so RelPropsRaw/RelPropsAST only ever need to
+// InvalidParameterUse) — so RelProps/RelPropsAST only ever need to
 // represent a `{k: v, ...}` map literal, exactly like [MergePatternEndpoint].
 type MergePatternHop struct {
 	// RelPropsAST carries the property-map AST when it contains non-literal
 	// expressions; nil when the map is absent or fully literal.
 	RelPropsAST ast.Expression
-	RelVar      string // "" for an anonymous relationship
-	RelType     string
-	RelPropsRaw string // opaque inline `{k: v, ...}` source string, "" when absent
-	Undirected  bool
+	// RelProps is the parsed inline `{k: v, ...}` map (*ast.MapLiteral), nil
+	// when absent.
+	RelProps   ast.Expression
+	RelVar     string // "" for an anonymous relationship
+	RelType    string
+	Undirected bool
 	// Reversed is true for an incoming `<-` pattern: chain positions stay in
 	// pattern-declaration order, but the edge is stored/searched from the
 	// NEXT position back to this one rather than this one to the next.

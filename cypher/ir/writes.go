@@ -126,10 +126,7 @@ func (t *translator) createNode(np *ast.NodePattern, child LogicalPlan, bound ma
 	bound[nodeVar] = struct{}{}
 	labels := make([]string, len(np.Labels))
 	copy(labels, np.Labels)
-	props := ""
-	if np.Properties != nil {
-		props = np.Properties.String()
-	}
+	props := np.Properties
 	if np.Properties != nil {
 		if _, isLiteral := allMapValuesLiteral(np.Properties); !isLiteral {
 			// Property map contains non-literal expressions (variable refs,
@@ -157,10 +154,7 @@ func (t *translator) createRelationship(rp *ast.RelationshipPattern, to *ast.Nod
 	if len(rp.Types) > 0 {
 		relType = rp.Types[0]
 	}
-	props := ""
-	if rp.Properties != nil {
-		props = rp.Properties.String()
-	}
+	props := rp.Properties
 
 	// The destination's variable name has already been installed on
 	// to.Variable by [translator.ensureNodeVar] in createPathPattern;
@@ -256,7 +250,7 @@ func (t *translator) mergeClause(m *ast.Merge, child LogicalPlan) (LogicalPlan, 
 					onMatch, omOk := extractRelKVActions(m.OnMatch, r.relVar)
 					if ocOk && omOk {
 						mr := NewMergeRelationshipWithActions(r.srcVar, r.dstVar, r.relVar, r.relType, onCreate, onMatch, child)
-						mr.RelProps = r.relProps
+						mr.RelProps = r.relPropsAST
 						mr.RelPropsAST = r.relPropsAST
 						mr.Undirected = r.undirected
 						// Carry the non-literal RHS expression ASTs so the
@@ -530,16 +524,16 @@ type singleHopRel struct {
 	// physical builder can install a per-row evaluator when the map carries a
 	// non-literal value (e.g. `{kind: r.pk}`). nil when the relationship has no
 	// inline property map.
-	relPropsAST                               ast.Expression
-	srcVar, dstVar, relVar, relType, relProps string
-	undirected                                bool
+	relPropsAST                     ast.Expression
+	srcVar, dstVar, relVar, relType string
+	undirected                      bool
 }
 
 // mergeSingleHopRel returns a populated [singleHopRel] and true when pp is a
 // single-hop directed/undirected
 // relationship pattern with two named endpoints and at most one type
-// label. relProps carries the inline relationship property-map source
-// string when present, or "" when absent. undirected is true for the
+// label. relPropsAST carries the inline relationship property-map AST when
+// present, or nil when absent. undirected is true for the
 // `(a)-[r:T]-(b)` pattern. Returns ok=false for any other shape (zero
 // hops, multi-hop, anonymous endpoint, zero or multiple types). The
 // check is intentionally narrow: only the canonical Merge5-style shape
@@ -587,16 +581,11 @@ func mergeSingleHopRel(pp *ast.PathPattern) (singleHopRel, bool) {
 	}
 	und := step.Relationship.Direction != ast.RelDirectionOutgoing &&
 		step.Relationship.Direction != ast.RelDirectionIncoming
-	rp := ""
-	if step.Relationship.Properties != nil {
-		rp = step.Relationship.Properties.String()
-	}
 	return singleHopRel{
 		srcVar:      src,
 		dstVar:      dst,
 		relVar:      rv,
 		relType:     step.Relationship.Types[0],
-		relProps:    rp,
 		relPropsAST: step.Relationship.Properties,
 		undirected:  und,
 	}, true
@@ -659,7 +648,7 @@ func buildMergePatternChain(pp *ast.PathPattern, outer map[string]struct{}, onCr
 		if !bound {
 			ep.Labels = append([]string(nil), np.Labels...)
 			if np.Properties != nil {
-				ep.PropsRaw = np.Properties.String()
+				ep.Props = np.Properties
 				if _, isLiteral := allMapValuesLiteral(np.Properties); !isLiteral {
 					ep.PropsAST = np.Properties
 				}
@@ -695,7 +684,7 @@ func buildMergePatternChain(pp *ast.PathPattern, outer map[string]struct{}, onCr
 			hop.RelVar = *rp.Variable
 		}
 		if rp.Properties != nil {
-			hop.RelPropsRaw = rp.Properties.String()
+			hop.RelProps = rp.Properties
 			if _, isLiteral := allMapValuesLiteral(rp.Properties); !isLiteral {
 				hop.RelPropsAST = rp.Properties
 			}
@@ -753,7 +742,7 @@ func newSetAllForValue(entityVar string, value ast.Expression, isReplace bool, c
 	case *ast.Parameter:
 		return NewSetAllPropertiesFromParam(entityVar, v.Name, isReplace, child)
 	case *ast.MapLiteral:
-		sap := NewSetAllPropertiesFromMap(entityVar, v.String(), isReplace, child)
+		sap := NewSetAllPropertiesFromMap(entityVar, v, isReplace, child)
 		// Retain the map AST so the physical builder can install a per-row
 		// evaluator when the map carries a non-literal value (e.g.
 		// `SET n += {x: row.y}`); without it such a value is silently dropped.
@@ -765,7 +754,7 @@ func newSetAllForValue(entityVar string, value ast.Expression, isReplace bool, c
 		// gives both behaviours: isReplace=true clears, isReplace=false
 		// writes nothing. (Non-null, non-map literals are rejected earlier as
 		// a TypeError in the semantic-analysis pass.)
-		return NewSetAllPropertiesFromMap(entityVar, "{}", isReplace, child)
+		return NewSetAllPropertiesFromMap(entityVar, &ast.MapLiteral{}, isReplace, child)
 	default:
 		// A map-valued expression (properties(m), a map projection, coalesce,
 		// a subscript, …). Evaluated per row; the exec operator dispatches on

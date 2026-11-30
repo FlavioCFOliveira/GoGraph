@@ -273,7 +273,7 @@ func TestExprListToLPGList(t *testing.T) {
 	})
 }
 
-// TestParsePropLiteralWithParams exercises parsePropLiteralWithParams
+// TestParsePropLiteralWithParams exercises propMapWithParams (CREATE policy)
 // for all supported parameter value types including ListValue.
 func TestParsePropLiteralWithParams(t *testing.T) {
 	t.Parallel()
@@ -300,7 +300,7 @@ func TestParsePropLiteralWithParams(t *testing.T) {
 	for _, tc := range cases {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := parsePropLiteralWithParams(tc.input, params)
+			got, err := propMapWithParams(propMapAST(t, tc.input), params, false)
 			if tc.wantErr {
 				if err == nil {
 					t.Fatalf("expected error")
@@ -308,7 +308,7 @@ func TestParsePropLiteralWithParams(t *testing.T) {
 				return
 			}
 			if err != nil {
-				t.Fatalf("parsePropLiteralWithParams(%q): %v", tc.input, err)
+				t.Fatalf("propMapWithParams(%q): %v", tc.input, err)
 			}
 			found := false
 			for i := range got {

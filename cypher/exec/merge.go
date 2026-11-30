@@ -43,6 +43,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index"
@@ -85,7 +86,7 @@ type Merge struct {
 	onMatchEvals  map[string]ValueEvalFn
 
 	nodeVar  string
-	propsRaw string
+	propsMap ast.Expression // parsed property map (*ast.MapLiteral), nil when absent
 
 	labels          []string
 	props           []propLiteral
@@ -148,14 +149,16 @@ type mergeAction struct {
 // NewMerge creates a Merge operator.
 //
 // nodeVar is the variable bound to the merged node. labels and properties are
-// the node-pattern components used when creating a new node. onCreateStrs and
+// the node-pattern components used when creating a new node; properties is the
+// parsed property map (a *ast.MapLiteral, nil when absent), whose keys are used
+// verbatim. onCreateStrs and
 // onMatchStrs are opaque SET-item strings from the IR translator. searchFn
 // executes the read side of the match. schema maps variable names to column
 // indices. mutator is the graph write surface.
 func NewMerge(
 	nodeVar string,
 	labels []string,
-	properties string,
+	properties ast.Expression,
 	onCreateStrs, onMatchStrs []string,
 	searchFn MergeSearchFn,
 	schema map[string]int,
@@ -165,9 +168,9 @@ func NewMerge(
 	lb := make([]string, len(labels))
 	copy(lb, labels)
 
-	props, err := parsePropLiteral(properties)
+	props, err := propMapDeferred(properties)
 	if err != nil {
-		return nil, fmt.Errorf("exec: Merge: parse properties %q: %w", properties, err)
+		return nil, fmt.Errorf("exec: Merge: parse properties %q: %w", propMapText(properties), err)
 	}
 
 	onCreate, err := parseMergeActions(onCreateStrs)
@@ -182,7 +185,7 @@ func NewMerge(
 	return &Merge{
 		nodeVar:         nodeVar,
 		labels:          lb,
-		propsRaw:        properties,
+		propsMap:        properties,
 		props:           props,
 		onCreateActions: onCreate,
 		onMatchActions:  onMatch,
@@ -193,15 +196,15 @@ func NewMerge(
 	}, nil
 }
 
-// WithParams re-parses the property map with the supplied query parameters for
-// $name substitution. Returns op for chaining.
+// WithParams re-resolves the property map with the supplied query parameters
+// for $name substitution. Returns op for chaining.
 func (op *Merge) WithParams(params map[string]expr.Value) (*Merge, error) {
 	if len(params) == 0 {
 		return op, nil
 	}
-	props, err := parsePropLiteralWithParamsMerge(op.propsRaw, params)
+	props, err := propMapWithParams(op.propsMap, params, true)
 	if err != nil {
-		return nil, fmt.Errorf("exec: Merge: parse properties %q: %w", op.propsRaw, err)
+		return nil, fmt.Errorf("exec: Merge: parse properties %q: %w", propMapText(op.propsMap), err)
 	}
 	op.props = props
 	return op, nil
