@@ -182,9 +182,7 @@ func (r *snapshotSeekResidual) appendMatchingStrings(src lpgLabelResolver, keys 
 		}
 		for _, k := range keys {
 			if ks, _ := k.(expr.StringValue); s == string(ks) {
-				if _, isTemporal := decodeTemporalString(s); !isTemporal {
-					dst = append(dst, id)
-				}
+				dst = append(dst, id)
 				break
 			}
 		}
@@ -194,7 +192,7 @@ func (r *snapshotSeekResidual) appendMatchingStrings(src lpgLabelResolver, keys 
 
 // snapshotSeekKeyEquals reports whether a stored property equals a seek key under
 // openCypher `=`: a NULL key equals nothing, and a string key is compared without
-// converting the stored value, since only a non-temporal string can equal it.
+// converting the stored value, since only a string can equal it.
 func snapshotSeekKeyEquals(pv lpg.PropertyValue, k expr.Value) bool {
 	if k == nil || k.Kind() == expr.KindNull {
 		return false
@@ -204,11 +202,7 @@ func snapshotSeekKeyEquals(pv lpg.PropertyValue, k expr.Value) bool {
 			return false
 		}
 		s, ok := pv.String()
-		if !ok || s != string(ks) {
-			return false
-		}
-		_, isTemporal := decodeTemporalString(s)
-		return !isTemporal
+		return ok && s == string(ks)
 	}
 	return expr.IsTruthy(lpgPropToExpr(pv).Equal(k))
 }

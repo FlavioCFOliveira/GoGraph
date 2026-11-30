@@ -24,7 +24,7 @@ func restoreValue(t *rapid.T, label string) PropertyValue {
 	case 3:
 		return StringValue(rapid.SampledFrom([]string{"a", "b", ""}).Draw(t, label+".s"))
 	case 4:
-		return StringValue(rapid.SampledFrom([]string{"\x012020-01-15", "\x011999-12-31"}).Draw(t, label+".d"))
+		return dateOf(rapid.SampledFrom([]string{"2020-01-15", "1999-12-31"}).Draw(t, label+".d"))
 	case 5:
 		return BytesValue([]byte{byte(rapid.IntRange(0, 3).Draw(t, label+".y"))})
 	default:

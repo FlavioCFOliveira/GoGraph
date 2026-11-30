@@ -338,6 +338,10 @@ func sameLegacyValue(a, b lpg.PropertyValue) bool {
 		x, _ := a.Bytes()
 		y, _ := b.Bytes()
 		return bytes.Equal(x, y)
+	case lpg.PropTemporal:
+		x, _ := a.Temporal()
+		y, _ := b.Temporal()
+		return x == y
 	case lpg.PropList:
 		x, _ := a.List()
 		y, _ := b.List()

@@ -187,7 +187,7 @@ func TestEdgePropertyByHandle_Recovery_ValidatorRejection_IsFailStop(t *testing.
 	defer g.SetValidator(nil)
 
 	rest := buildSetEdgePropertyByHandleRest(propKey, 99, h)
-	ok := applySetEdgePropertyByHandle(g, "a", "b", rest)
+	ok := applySetEdgePropertyByHandle(g, "a", "b", rest, false)
 	if ok {
 		t.Fatal("applySetEdgePropertyByHandle returned true with a rejecting validator; expected false (fail-stop)")
 	}

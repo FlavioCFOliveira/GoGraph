@@ -26,11 +26,12 @@ import (
 )
 
 // ─────────────────────────────────────────────────────────────────────────────
-// decodeTemporalString — every SOH-tag branch (0x01 .. 0x06) plus the
-// short-input and unknown-tag fallbacks.
+// lpg.UpgradeLegacyTagged — the legacy reader of the pre-rmp-#3186 tagged
+// temporal strings: every tag branch (0x01 .. 0x06) plus the short-input and
+// unknown-tag fallbacks, and the conversion lpgPropToExpr then applies.
 // ─────────────────────────────────────────────────────────────────────────────
 
-func TestDecodeTemporalString_AllTagBranches(t *testing.T) {
+func TestUpgradeLegacyTagged_AllTagBranches(t *testing.T) {
 	t.Parallel()
 
 	cases := []struct {
@@ -71,15 +72,18 @@ func TestDecodeTemporalString_AllTagBranches(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			v, ok := decodeTemporalString(tc.in)
-			if ok != tc.want {
-				t.Fatalf("decodeTemporalString(%q): got ok=%v, want %v (value=%v)", tc.in, ok, tc.want, v)
+			up := lpg.UpgradeLegacyTagged(lpg.StringValue(tc.in))
+			if got := up.Kind() == lpg.PropTemporal; got != tc.want {
+				t.Fatalf("UpgradeLegacyTagged(%q): temporal=%v, want %v (value=%v)", tc.in, got, tc.want, up)
 			}
-			if tc.want && v == nil {
-				t.Fatal("decoded ok but value is nil")
+			if !tc.want {
+				if s, _ := up.String(); s != tc.in {
+					t.Fatalf("an unconverted value changed: %q -> %q", tc.in, s)
+				}
+				return
 			}
-			if !tc.want && v != nil {
-				t.Fatalf("decoded false but value non-nil: %v", v)
+			if v := lpgPropToExpr(up); v.Kind() < expr.KindDate {
+				t.Fatalf("converted %q reads back as %v (%T), want a temporal", tc.in, v, v)
 			}
 		})
 	}

@@ -12,6 +12,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"hash/crc32"
 	"os"
 	"path/filepath"
@@ -301,9 +302,9 @@ func TestEdgeHandles_V1StillReadable(t *testing.T) {
 		t.Fatalf("streamed restore of v1: %v", err)
 	}
 	// An unknown version is still refused.
-	v3 := bytes.Clone(v1)
-	binary.LittleEndian.PutUint32(v3[4:8], 3)
-	ehCorrupt(t, &base, v3, "unsupported version 3")
+	v4 := bytes.Clone(v1)
+	binary.LittleEndian.PutUint32(v4[4:8], edgeHandlesFormatVersion+1)
+	ehCorrupt(t, &base, v4, fmt.Sprintf("unsupported version %d", edgeHandlesFormatVersion+1))
 }
 
 // FuzzReadEdgeHandles feeds arbitrary bytes to the materialising reader. It

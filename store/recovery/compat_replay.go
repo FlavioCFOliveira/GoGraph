@@ -212,7 +212,7 @@ func compatPrunePair[N comparable, W any](c *compatReplay, g *lpg.Graph[N, W], s
 //   - An OpSetEdgeLabelByHandle or OpSetEdgePropertyByHandle for a slot whose
 //     bit is clear first clears the slot's cells and sets the bit; the frame is
 //     then applied as usual (not done).
-func compatBefore[N comparable, W any](c *compatReplay, g *lpg.Graph[N, W], kind txn.OpKind, src, dst N, rest []byte) (done, ok bool) {
+func compatBefore[N comparable, W any](c *compatReplay, g *lpg.Graph[N, W], kind txn.OpKind, src, dst N, rest []byte, legacyTags bool) (done, ok bool) {
 	m := g.AdjList().Mapper()
 	switch kind {
 	case txn.OpSetEdgeProperty, txn.OpDelEdgeProperty:
@@ -222,7 +222,7 @@ func compatBefore[N comparable, W any](c *compatReplay, g *lpg.Graph[N, W], kind
 		}
 		var val lpg.PropertyValue
 		if kind == txn.OpSetEdgeProperty {
-			v, _, err := decodeRecoveryPropertyValue(body)
+			v, _, err := decodeReplayPropertyValue(body, legacyTags)
 			if err != nil {
 				return true, false
 			}

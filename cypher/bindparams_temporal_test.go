@@ -1,8 +1,8 @@
 package cypher_test
 
 // bindparams_temporal_test.go — rmp #2200 (time.Time, time.Duration, named
-// scalars) and rmp #3185 (date-times with a year above 9999 stored as
-// properties).
+// scalars), rmp #3185 (date-times with a year above 9999 stored as properties)
+// and rmp #3186 (a tagged string stays a string).
 
 import (
 	"context"
@@ -197,40 +197,49 @@ func TestProperty_DateTimeYearAbove9999(t *testing.T) {
 	}
 }
 
-// TestProperty_LegacyUnsignedYearReadsBack pins that a value stored by the old
-// encoding — the tag followed by an UNSIGNED five-digit year — now reads back as
-// the date-time it is, so data written before rmp #3185 is recovered.
-func TestProperty_LegacyUnsignedYearReadsBack(t *testing.T) {
+// TestProperty_TaggedStringStaysString guards rmp #3186: a string whose first
+// byte was a temporal tag (0x01..0x06) — written through Cypher or straight into
+// the property layer — reads back as that string, never as a temporal.
+func TestProperty_TaggedStringStaysString(t *testing.T) {
 	t.Parallel()
 	g := lpg.New[string, float64](adjlist.Config{})
-	for key, raw := range map[string]string{
-		"ldt": "\x0212336-01-21T00:48:48.808464432",
-		"dt":  "\x0312336-01-21T00:00Z",
-	} {
+	raw := map[string]string{
+		"date": "\x012020-01-02",
+		"ldt":  "\x0212336-01-21T00:48:48.808464432",
+		"lt":   "\x0400:00",
+	}
+	for key, s := range raw {
 		if err := g.AddNode(key); err != nil {
 			t.Fatalf("AddNode: %v", err)
 		}
-		if err := g.SetNodeProperty(key, "v", lpg.StringValue(raw)); err != nil {
+		if err := g.SetNodeProperty(key, "v", lpg.StringValue(s)); err != nil {
 			t.Fatalf("SetNodeProperty: %v", err)
 		}
 	}
 	eng := cypher.NewEngine(g)
-	res, err := eng.RunAny(context.Background(), "MATCH (n) RETURN n.v AS v ORDER BY toString(n.v)", nil)
+	ctx := context.Background()
+	res, err := eng.RunInTxAny(ctx, "CREATE (n:Cy {v: $s}) RETURN n.v AS v", map[string]any{"s": "\x0612:00"})
+	if err != nil {
+		t.Fatalf("CREATE: %v", err)
+	}
+	if !res.Next() || res.ValueAt(0) != expr.StringValue("\x0612:00") {
+		t.Fatalf("Cypher-written tagged string reads back as %#v (err %v)", res.ValueAt(0), res.Err())
+	}
+	_ = res.Close()
+	res, err = eng.RunAny(ctx, "MATCH (n) WHERE NOT n:Cy RETURN n.v AS v", nil)
 	if err != nil {
 		t.Fatalf("MATCH: %v", err)
 	}
 	defer func() { _ = res.Close() }() // read-only
-	var kinds []expr.Kind
+	n := 0
 	for res.Next() {
-		kinds = append(kinds, res.ValueAt(0).Kind())
-	}
-	if res.Err() != nil || len(kinds) != 2 {
-		t.Fatalf("rows %v, err %v", kinds, res.Err())
-	}
-	for _, k := range kinds {
-		if k != expr.KindLocalDateTime && k != expr.KindDateTime {
-			t.Errorf("legacy-encoded value reads back as kind %v, want a date-time", k)
+		n++
+		if v := res.ValueAt(0); v.Kind() != expr.KindString {
+			t.Errorf("a tagged string reads back as %v (%T), want a string", v, v)
 		}
+	}
+	if n != len(raw) || res.Err() != nil {
+		t.Fatalf("%d rows (err %v), want %d", n, res.Err(), len(raw))
 	}
 }
 

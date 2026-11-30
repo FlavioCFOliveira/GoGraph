@@ -1637,6 +1637,9 @@ func humanConstraintValue(v lpg.PropertyValue) string {
 	case lpg.PropBytes:
 		raw, _ := v.Bytes()
 		return fmt.Sprintf("<%d bytes>", len(raw))
+	case lpg.PropTemporal:
+		t, _ := v.Temporal()
+		return t.String()
 	case lpg.PropList:
 		return "<list>"
 	}
@@ -1687,6 +1690,17 @@ func propertyValueToString(value lpg.PropertyValue) (string, bool) {
 	case lpg.PropBytes:
 		raw, _ := value.Bytes()
 		return "\x00x\x00" + base64.StdEncoding.EncodeToString(raw), true
+	case lpg.PropTemporal:
+		// The typed canonical text: kind-prefixed and canonical, so injective,
+		// and two values share a key exactly when they are the same value in the
+		// same representation — the identity the tagged string carried before
+		// rmp #3186.
+		t, _ := value.Temporal()
+		text, err := t.MarshalText()
+		if err != nil {
+			return "", false
+		}
+		return "\x00d\x00" + string(text), true
 	case lpg.PropList:
 		elems, _ := value.List()
 		return encodeListKey(elems), true

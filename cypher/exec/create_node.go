@@ -132,18 +132,9 @@ func exprScalarToProperty(v expr.Value) (lpg.PropertyValue, error) {
 		return lpg.Float64Value(float64(x)), nil
 	case expr.BoolValue:
 		return lpg.BoolValue(bool(x)), nil
-	case expr.DateValue:
-		return encodeTemporalProp(tempPrefixDate, x.String()), nil
-	case expr.LocalDateTimeValue:
-		return encodeTemporalProp(tempPrefixLocalDateTime, x.String()), nil
-	case expr.DateTimeValue:
-		return encodeTemporalProp(tempPrefixDateTime, x.String()), nil
-	case expr.LocalTimeValue:
-		return encodeTemporalProp(tempPrefixLocalTime, x.String()), nil
-	case expr.TimeValue:
-		return encodeTemporalProp(tempPrefixTime, x.String()), nil
-	case expr.DurationValue:
-		return encodeTemporalProp(tempPrefixDuration, x.String()), nil
+	case expr.DateValue, expr.LocalDateTimeValue, expr.DateTimeValue,
+		expr.LocalTimeValue, expr.TimeValue, expr.DurationValue:
+		return temporalProp(x), nil
 	case expr.ListValue, expr.MapValue:
 		return lpg.PropertyValue{}, ErrNestedPropertyValue
 	case expr.NodeValue, *expr.LazyNodeValue, expr.RelationshipValue, *expr.LazyRelationshipValue, expr.PathValue:

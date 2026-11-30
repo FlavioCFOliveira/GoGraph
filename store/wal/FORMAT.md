@@ -22,14 +22,21 @@ frames, and the first writable open migrates it.
 
 ## Frames
 
-Each frame is a header followed by `length` payload bytes. Two versions exist.
+Each frame is a header followed by `length` payload bytes. Three versions exist.
 
-### Version 2 (written)
+### Versions 3 (written) and 2 (read only)
+
+Both use the same 36-byte header; they differ only in what the payload means.
+In a version-3 frame a property string is always a string and a temporal is a
+`PropTemporal` value (rmp #3186). In a version-2 frame a temporal may be stored
+as a string whose first byte tags its kind (`0x01` Date … `0x06` Duration);
+recovery converts such a string to the temporal it encodes. A build that
+predates version 3 refuses a version-3 frame with `ErrUnsupportedVersion`.
 
 | Offset | Field | Size | Meaning |
 |---|---|---|---|
 | 0 | magic | 4 | ASCII `GGWA`. |
-| 4 | version | 2 | `2`. |
+| 4 | version | 2 | `3`, or `2` in logs written before rmp #3186. |
 | 6 | flags | 2 | Reserved, `0`. |
 | 8 | length | 4 | Payload length; at most 1 GiB. |
 | 12 | pos | 8 | Logical position: the number of frame bytes the log held before this frame. Never reset, independent of segments. |
@@ -145,10 +152,10 @@ This build writes and reads three kinds:
 | 2 | NextIDsExact | `0xFC 0x02`, 256 × uvarint: the exact per-shard high-water marks, written at a clean close (`txn.Store.Close`). |
 | 3 | LegacySeal | `0xFC 0x03`, storeID (8), v2StartPos (8) |
 
-The seal is written, as a version-2 frame with position 0, at the end of a
-migrated legacy file, and is the single frame of the seal stub. Because its
-version is 2, a build that predates segments refuses the directory instead of
-ignoring the segments.
+The seal is written, as a current-version (3) frame with position 0, at the end
+of a migrated legacy file, and is the single frame of the seal stub. Because its
+version is at least 2, a build that predates segments refuses the directory
+instead of ignoring the segments.
 
 ## Concurrency
 

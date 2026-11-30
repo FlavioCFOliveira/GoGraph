@@ -286,11 +286,14 @@ func (p withRange[N, W]) Match(g *lpg.Graph[N, W], id graph.NodeID) bool {
 //     one numeric order, compared EXACTLY. An int64 is never widened to
 //     float64, so 4611686018427387905 and 4611686018427387900 stay distinct
 //     even though both round to the same float64 (2^62).
-//   - Every other pair — a number against a string, or either side a stored
-//     [lpg.PropBool], [lpg.PropBytes], [lpg.PropTime] or [lpg.PropList] — is
-//     not comparable, and its bound test is false. (A Cypher temporal value is
-//     delivered to the property layer as a TAGGED PropString, not as a
-//     PropTime, so it is ordered as a string; that is unchanged by #2600.)
+//   - TEMPORAL against TEMPORAL of the same kind: [lpg.CompareTemporal] —
+//     Date by day, LocalTime by time of day, Time and DateTime by instant (then
+//     offset and zone, so only an identical value compares equal), LocalDateTime
+//     by wall clock. A Duration is not ordered (rmp #3186).
+//   - Every other pair — a number against a string, a temporal against a string
+//     or another temporal kind, or either side a stored [lpg.PropBool],
+//     [lpg.PropBytes], [lpg.PropTime] or [lpg.PropList] — is not comparable,
+//     and its bound test is false.
 //
 // A NaN operand makes every comparison FALSE (never null), which is the
 // IEEE-754 outcome openCypher adopts: a NaN property value never matches, and a
@@ -397,6 +400,13 @@ func compareValues(a, b lpg.PropertyValue) (int, bool) {
 			return 0, false // an operand is NaN
 		}
 		return 0, false
+	case lpg.PropTemporal:
+		x, _ := a.Temporal()
+		y, ok := b.Temporal()
+		if !ok {
+			return 0, false
+		}
+		return lpg.CompareTemporal(x, y)
 	}
 	// PropBool, PropTime, PropBytes and PropList are not ordered scalars under
 	// openCypher comparability, so no bound test over them can hold.

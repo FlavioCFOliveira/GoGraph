@@ -89,12 +89,20 @@ const edgeHandlesMagic uint32 = 0x44484553
 
 // edgeHandlesFormatVersion is the edgehandles.bin internal format version the
 // writer emits, independent of [ManifestVersion] (the same discipline the
-// sibling components follow): version 2, the record payload in one zstd frame.
-const edgeHandlesFormatVersion uint32 = 2
+// sibling components follow): version 3, the record payload in one zstd frame,
+// with PropTemporal values (rmp #3186). A build that predates version 3 refuses
+// the file as [ErrEdgeHandlesCorrupted] ("unsupported version").
+const edgeHandlesFormatVersion uint32 = 3
 
-// edgeHandlesFormatVersionPlain is the earlier internal format version, the
+// edgeHandlesFormatVersionZstd is version 2: the layout of version 3, written
+// before rmp #3186, so a temporal in it is a tagged PropString the reader
+// converts with [lpg.UpgradeLegacyTagged].
+const edgeHandlesFormatVersionZstd uint32 = 2
+
+// edgeHandlesFormatVersionPlain is the earliest internal format version, the
 // record payload stored uncompressed. The readers still accept it, because
-// snapshots written before rmp #3138, released ones included, carry it.
+// snapshots written before rmp #3138, released ones included, carry it. Like
+// version 2 it predates rmp #3186, so its tagged temporal strings are converted.
 const edgeHandlesFormatVersionPlain uint32 = 1
 
 // edgeHandlesMaxCount bounds a declared count read from a hostile or corrupt
@@ -579,7 +587,7 @@ func ReadEdgeHandles(r io.Reader) (EdgeHandlesReadback, error) {
 	var row edgeHandleRow
 	var scratch []byte
 	for i := uint64(0); i < count; i++ {
-		if rerr := readEdgeHandleRow(payload.r, labels, keys, &row, &scratch); rerr != nil {
+		if rerr := readEdgeHandleRow(payload.r, labels, keys, payload.legacyTags, &row, &scratch); rerr != nil {
 			return failEdgeHandles(fmt.Errorf("record %d: %w", i, rerr))
 		}
 		records = append(records, row.record())
@@ -612,8 +620,8 @@ func readEdgeHandlesHeader(br *bufio.Reader) (payload *edgeHandlesPayload, label
 	payloadLen := uint64(0)
 	switch version {
 	case edgeHandlesFormatVersionPlain:
-		payload = &edgeHandlesPayload{r: br}
-	case edgeHandlesFormatVersion:
+		payload = &edgeHandlesPayload{r: br, legacyTags: true}
+	case edgeHandlesFormatVersionZstd, edgeHandlesFormatVersion:
 		if payloadLen, err = readUint64LE(br); err != nil {
 			return nil, nil, nil, 0, err
 		}
@@ -624,7 +632,7 @@ func readEdgeHandlesHeader(br *bufio.Reader) (payload *edgeHandlesPayload, label
 		if derr != nil {
 			return nil, nil, nil, 0, derr
 		}
-		payload = &edgeHandlesPayload{r: dec.br, dec: dec}
+		payload = &edgeHandlesPayload{r: dec.br, dec: dec, legacyTags: version == edgeHandlesFormatVersionZstd}
 	default:
 		return nil, nil, nil, 0, fmt.Errorf("unsupported version %d", version)
 	}
@@ -755,7 +763,7 @@ func (r *edgeHandleRow) record() EdgeHandleRecord {
 // readEdgeHandleRow reads one (src, dst, handle, labels, props) record into
 // row, reusing its slices. scratch holds each value's raw bytes until the value
 // is decoded (see [readLenPrefixedValueInto]); decoded values never alias it.
-func readEdgeHandleRow(br *bufio.Reader, labels, keys []string, row *edgeHandleRow, scratch *[]byte) error {
+func readEdgeHandleRow(br *bufio.Reader, labels, keys []string, legacyTags bool, row *edgeHandleRow, scratch *[]byte) error {
 	clear(row.props) // drop the previous record's values before reuse
 	row.labels, row.props = row.labels[:0], row.props[:0]
 	var err error
@@ -809,7 +817,7 @@ func readEdgeHandleRow(br *bufio.Reader, labels, keys []string, row *edgeHandleR
 	// ErrEdgeHandlesCorrupted) long before a forged count could drive a large
 	// allocation.
 	for j := uint32(0); j < propCount; j++ {
-		key, val, perr := readEdgeHandleProp(br, keys, scratch)
+		key, val, perr := readEdgeHandleProp(br, keys, legacyTags, scratch)
 		if perr != nil {
 			return perr
 		}
@@ -821,7 +829,7 @@ func readEdgeHandleRow(br *bufio.Reader, labels, keys []string, row *edgeHandleR
 // readEdgeHandleProp reads one (keyIdx, kind, valueLen, value) property tuple.
 // scratch is used as in [readLenPrefixedValueInto]; the decoded value does not
 // alias it.
-func readEdgeHandleProp(br *bufio.Reader, keys []string, scratch *[]byte) (string, lpg.PropertyValue, error) {
+func readEdgeHandleProp(br *bufio.Reader, keys []string, legacyTags bool, scratch *[]byte) (string, lpg.PropertyValue, error) {
 	ki, err := readUint32LE(br)
 	if err != nil {
 		return "", lpg.PropertyValue{}, err
@@ -850,7 +858,7 @@ func readEdgeHandleProp(br *bufio.Reader, keys []string, scratch *[]byte) (strin
 	}
 	// decodePropertyValue copies every variable-width payload (string, bytes,
 	// list elements), so the value never aliases scratch.
-	val, derr := decodePropertyValue(kind, raw)
+	val, derr := decodeVersionedPropertyValue(kind, raw, legacyTags)
 	if derr != nil {
 		return "", lpg.PropertyValue{}, derr
 	}

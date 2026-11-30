@@ -201,7 +201,9 @@ func TestEmptyRegistry_OutputIsUnchanged(t *testing.T) {
 
 	// Captured from the pre-fix code on the identical fixtures, so these are a
 	// genuine before/after comparison rather than a re-recording of whatever
-	// the current code happens to emit.
+	// the current code happens to emit. The properties.bin CRCs were re-captured
+	// once for rmp #3186, whose only change to these images is the format-version
+	// field (1 -> 2): the sizes are unchanged.
 	cases := []struct {
 		name                 string
 		nodeAttrs, edgeAttrs bool
@@ -210,10 +212,10 @@ func TestEmptyRegistry_OutputIsUnchanged(t *testing.T) {
 		propSize             int64
 		propCRC              uint32
 	}{
-		{"no attributes", false, false, 32, 0x67a372c0, 32, 0x58fe37c2},
-		{"node attributes only", true, false, 6037, 0x87b0a745, 12537, 0xa924fd4a},
-		{"node and edge attributes", true, true, 13242, 0x4e4ec8cf, 22442, 0x2fbe205d},
-		{"edge attributes only", false, true, 7237, 0xbe2c9127, 9937, 0xd6942f7a},
+		{"no attributes", false, false, 32, 0x67a372c0, 32, 0xbb2cdc6f},
+		{"node attributes only", true, false, 6037, 0x87b0a745, 12537, 0xc5b85617},
+		{"node and edge attributes", true, true, 13242, 0x4e4ec8cf, 22442, 0x2823cfb7},
+		{"edge attributes only", false, true, 7237, 0xbe2c9127, 9937, 0xb8e33b6a},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

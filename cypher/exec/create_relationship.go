@@ -27,6 +27,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/temporalprop"
 )
 
 // CreateRelationship creates a new directed edge per input row between two
@@ -306,9 +307,8 @@ func (op *CreateRelationship) Close() error {
 }
 
 // lpgPropToExprBinding converts an [lpg.PropertyValue] into the
-// corresponding [expr.Value] for a row-binding payload. It mirrors the
-// SOH-tagged temporal decoding handled by cypher/api.go's
-// lpgPropToExpr / decodeTemporalString — duplicated here so the
+// corresponding [expr.Value] for a row-binding payload. It mirrors
+// cypher/api.go's lpgPropToExpr — duplicated here so the
 // CreateRelationship operator can populate the RelationshipValue.
 // Properties map without importing the cypher package (which would
 // be a cycle).
@@ -316,10 +316,11 @@ func lpgPropToExprBinding(pv lpg.PropertyValue) (expr.Value, bool) {
 	switch pv.Kind() {
 	case lpg.PropString:
 		if s, ok := pv.String(); ok {
-			if v, decoded := decodeTemporalBinding(s); decoded {
-				return v, true
-			}
 			return expr.StringValue(s), true
+		}
+	case lpg.PropTemporal:
+		if t, ok := pv.Temporal(); ok {
+			return temporalprop.ToExpr(t), true
 		}
 	case lpg.PropInt64:
 		if i, ok := pv.Int64(); ok {
@@ -364,69 +365,4 @@ func exprMapFromLPGProps(raw map[string]lpg.PropertyValue) expr.MapValue {
 		}
 	}
 	return out
-}
-
-// decodeTemporalBinding mirrors cypher/api.go's decodeTemporalString:
-// recognises the SOH-range tag introduced by
-// cypher/exec/temporal_literal.go and returns the matching temporal
-// Value. Returns (nil, false) when s does not start with a recognised
-// tag byte.
-func decodeTemporalBinding(s string) (expr.Value, bool) {
-	if len(s) < 2 {
-		return nil, false
-	}
-	body := s[1:]
-	switch s[0] {
-	case 0x01:
-		if v, err := expr.ParseDate(body); err == nil {
-			return v, true
-		}
-	case 0x02:
-		if v, err := expr.ParseLocalDateTime(body); err == nil {
-			return v, true
-		}
-		if b, ok := legacyExpandedYearBody(body); ok {
-			if v, err := expr.ParseLocalDateTime(b); err == nil {
-				return v, true
-			}
-		}
-	case 0x03:
-		if v, err := expr.ParseDateTime(body); err == nil {
-			return v, true
-		}
-		if b, ok := legacyExpandedYearBody(body); ok {
-			if v, err := expr.ParseDateTime(b); err == nil {
-				return v, true
-			}
-		}
-	case 0x04:
-		if v, err := expr.ParseLocalTime(body); err == nil {
-			return v, true
-		}
-	case 0x05:
-		if v, err := expr.ParseTime(body); err == nil {
-			return v, true
-		}
-	case 0x06:
-		if v, err := expr.ParseDuration(body); err == nil {
-			return v, true
-		}
-	}
-	return nil, false
-}
-
-// legacyExpandedYearBody returns body with an ISO-8601 expanded-year sign prepended when it starts
-// with five or more digits followed by '-'. Before rmp #3185 a LocalDateTime or
-// DateTime with a year above 9999 was stored without that sign, which the
-// parsers reject; this lets such previously stored values read back as the
-// temporal they are.
-func legacyExpandedYearBody(body string) (string, bool) {
-	n := 0
-	for n < len(body) && body[n] >= '0' && body[n] <= '9' {
-		n++
-	}
-	if n < 5 || n >= len(body) || body[n] != '-' {
-		return "", false
-	}
-	return "+" + body, true
 }

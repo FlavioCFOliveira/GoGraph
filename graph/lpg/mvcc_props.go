@@ -293,7 +293,7 @@ func propValuesDefinitelyEqual(a, b PropertyValue) bool {
 		return false
 	}
 	switch a.kind {
-	case PropString, PropInt64, PropFloat64, PropBool, PropTime:
+	case PropString, PropInt64, PropFloat64, PropBool, PropTime, PropTemporal:
 		return a.v == b.v
 	default:
 		// PropBytes and PropList carry slices; anything unrecognised is treated

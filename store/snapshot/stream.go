@@ -209,7 +209,7 @@ func restoreProperties(ls *LoadedSnapshot, sink snaprestore.PropertySink) (int, 
 	defer metrics.Time("store.snapshot.RestoreProperties").Stop()
 	records := 0
 	err := c.stream(func(br *bufio.Reader) (error, error) {
-		keys, err := readPropertiesKeys(br)
+		keys, legacyTags, err := readPropertiesKeys(br)
 		if err != nil {
 			return err, nil
 		}
@@ -226,7 +226,7 @@ func restoreProperties(ls *LoadedSnapshot, sink snaprestore.PropertySink) (int, 
 				return err, nil
 			}
 			if sink != nil {
-				if err := feedNodeProperty(&np, keys, sink); err != nil {
+				if err := feedNodeProperty(&np, keys, legacyTags, sink); err != nil {
 					return nil, err
 				}
 			}
@@ -243,7 +243,7 @@ func restoreProperties(ls *LoadedSnapshot, sink snaprestore.PropertySink) (int, 
 				return err, nil
 			}
 			if sink != nil {
-				feedEdgeProperty(&ep, keys, sink)
+				feedEdgeProperty(&ep, keys, legacyTags, sink)
 			}
 			records++
 		}
@@ -293,7 +293,7 @@ func restoreEdgeHandles(ls *LoadedSnapshot, sink snaprestore.EdgeHandleSink) err
 		var row edgeHandleRow
 		var scratch []byte
 		for i := uint64(0); i < count; i++ {
-			if err := readEdgeHandleRow(payload.r, labels, keys, &row, &scratch); err != nil {
+			if err := readEdgeHandleRow(payload.r, labels, keys, payload.legacyTags, &row, &scratch); err != nil {
 				return fmt.Errorf("%w: record %d: %w", ErrEdgeHandlesCorrupted, i, err), nil
 			}
 			if sink == nil {

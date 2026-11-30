@@ -51,11 +51,11 @@ import (
 // Fixtures
 // ─────────────────────────────────────────────────────────────────────────────
 
-// lazyRelTempProps are the SOH-tagged temporal encodings a Cypher write lays
-// down (cypher/exec/temporal_literal.go). They are written here through the raw
-// storage API so the PER-PAIR route carries them too — the Go public API has no
-// temporal property kind of its own, and a decode regression on this route would
-// otherwise be invisible.
+// lazyRelTempProps are one value of each temporal kind, in canonical text; they
+// are written as the PropTemporal a Cypher write lays down (rmp #3186), through
+// the raw storage API so the PER-PAIR route carries them too — a decode
+// regression on this route would otherwise be invisible. The key's leading tag
+// byte names the kind.
 var lazyRelTempProps = map[string]string{
 	"d_date":      "\x01" + "2020-01-02",
 	"d_localdt":   "\x02" + "2020-01-02T03:04:05",
@@ -108,7 +108,11 @@ func buildLazyRelPerPairGraph(t *testing.T) *lpg.Graph[string, float64] {
 	// map. Without these the null-mapping half of the conversion is untested.
 	set("p_bytes", lpg.BytesValue([]byte{1, 2, 3}))
 	for k, v := range lazyRelTempProps {
-		set(k, lpg.StringValue(v))
+		tv, ok := lpg.ParseTemporal(lpg.TemporalKind(v[0]), v[1:])
+		if !ok {
+			t.Fatalf("fixture %s: %q is not canonical temporal text", k, v)
+		}
+		set(k, lpg.TemporalValue(tv))
 	}
 	return g
 }

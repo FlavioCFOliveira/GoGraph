@@ -48,6 +48,8 @@ func kindName(k lpg.PropertyKind) string {
 		return "Time"
 	case lpg.PropBytes:
 		return "Bytes"
+	case lpg.PropTemporal:
+		return "Temporal"
 	default:
 		return fmt.Sprintf("PropertyKind(%d)", uint8(k))
 	}

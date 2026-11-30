@@ -132,6 +132,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/internal/memlimit"
 	cmetrics "github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	"github.com/FlavioCFOliveira/GoGraph/internal/planseam"
+	"github.com/FlavioCFOliveira/GoGraph/internal/temporalprop"
 	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
 	"github.com/FlavioCFOliveira/GoGraph/store/snapshot"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
@@ -10396,10 +10397,8 @@ func (m txViewRelMutator) EdgePropertiesByHandle(src, dst string, handle uint64)
 // (e.g. NodeValue, RelationshipValue, PathValue).
 //
 // Temporal values (Date, LocalDateTime, DateTime, LocalTime, Time,
-// Duration) are encoded as PropString with a SOH-range tag byte
-// (0x01..0x06) followed by the canonical openCypher textual form, the
-// same scheme used by [cypher.exec.parseTemporalLiteral] on the
-// literal-string write path. The decoder is [decodeTemporalString].
+// Duration) are stored as [lpg.PropTemporal] (rmp #3186); see
+// [temporalprop.Property].
 // isStorableProperty reports whether v can be stored as a node or
 // relationship property value. Maps and lists-containing-maps are
 // rejected; openCypher classifies an attempt to set such a value as
@@ -10513,18 +10512,9 @@ func exprValueToLPGProp(v expr.Value) (lpg.PropertyValue, bool) {
 		return lpg.Float64Value(float64(val)), true
 	case expr.BoolValue:
 		return lpg.BoolValue(bool(val)), true
-	case expr.DateValue:
-		return lpg.StringValue("\x01" + val.String()), true
-	case expr.LocalDateTimeValue:
-		return lpg.StringValue("\x02" + val.String()), true
-	case expr.DateTimeValue:
-		return lpg.StringValue("\x03" + val.String()), true
-	case expr.LocalTimeValue:
-		return lpg.StringValue("\x04" + val.String()), true
-	case expr.TimeValue:
-		return lpg.StringValue("\x05" + val.String()), true
-	case expr.DurationValue:
-		return lpg.StringValue("\x06" + val.String()), true
+	case expr.DateValue, expr.LocalDateTimeValue, expr.DateTimeValue,
+		expr.LocalTimeValue, expr.TimeValue, expr.DurationValue:
+		return temporalprop.Property(val)
 	case expr.ListValue:
 		elems := make([]lpg.PropertyValue, 0, len(val))
 		for _, el := range val {
@@ -15428,11 +15418,14 @@ func relHasHandleSlot(g *lpg.ReadView[string, float64], srcKey, dstKey string, h
 func lpgPropToExpr(pv lpg.PropertyValue) expr.Value {
 	switch pv.Kind() {
 	case lpg.PropString:
+		// A string is a string, whatever its first byte: since rmp #3186 a
+		// temporal is a PropTemporal, never a tagged string.
 		if s, ok := pv.String(); ok {
-			if v, decoded := decodeTemporalString(s); decoded {
-				return v
-			}
 			return expr.StringValue(s)
+		}
+	case lpg.PropTemporal:
+		if t, ok := pv.Temporal(); ok {
+			return temporalprop.ToExpr(t)
 		}
 	case lpg.PropInt64:
 		if i, ok := pv.Int64(); ok {
@@ -15456,69 +15449,6 @@ func lpgPropToExpr(pv lpg.PropertyValue) expr.Value {
 		}
 	}
 	return expr.Null
-}
-
-// decodeTemporalString recognises the SOH-range tag introduced by
-// cypher/exec/temporal_literal.go and returns the matching temporal Value.
-// Returns (nil, false) when s does not start with a recognised tag byte.
-func decodeTemporalString(s string) (expr.Value, bool) {
-	if len(s) < 2 {
-		return nil, false
-	}
-	body := s[1:]
-	switch s[0] {
-	case 0x01:
-		if v, err := expr.ParseDate(body); err == nil {
-			return v, true
-		}
-	case 0x02:
-		if v, err := expr.ParseLocalDateTime(body); err == nil {
-			return v, true
-		}
-		if b, ok := legacyExpandedYearBody(body); ok {
-			if v, err := expr.ParseLocalDateTime(b); err == nil {
-				return v, true
-			}
-		}
-	case 0x03:
-		if v, err := expr.ParseDateTime(body); err == nil {
-			return v, true
-		}
-		if b, ok := legacyExpandedYearBody(body); ok {
-			if v, err := expr.ParseDateTime(b); err == nil {
-				return v, true
-			}
-		}
-	case 0x04:
-		if v, err := expr.ParseLocalTime(body); err == nil {
-			return v, true
-		}
-	case 0x05:
-		if v, err := expr.ParseTime(body); err == nil {
-			return v, true
-		}
-	case 0x06:
-		if v, err := expr.ParseDuration(body); err == nil {
-			return v, true
-		}
-	}
-	return nil, false
-}
-
-// legacyExpandedYearBody returns body with an ISO-8601 expanded-year sign prepended when it starts
-// with five or more digits followed by '-'. Before rmp #3185 a LocalDateTime or
-// DateTime with a year above 9999 was stored without that sign, which the
-// parsers reject; this lets such previously stored values read back as the
-// temporal they are.
-func legacyExpandedYearBody(body string) (string, bool) {
-	n := 0
-	for n < len(body) && body[n] >= '0' && body[n] <= '9' {
-		n++
-	}
-	if n < 5 || n >= len(body) || body[n] != '-' {
-		return "", false
-	}
-	return "+" + body, true
 }
 
 // buildUnwindOperator builds the physical Unwind operator from the IR node.
@@ -20570,11 +20500,6 @@ func compareStoredScalar[P storedScalar](op string, pv P, cv expr.Value) (keep, 
 		if !sok {
 			return false, false
 		}
-		// A property physically stored as a SOH-tagged string is a temporal, not
-		// text: the boxed path compares it as a temporal, so fall back.
-		if _, isTemporal := decodeTemporalString(s); isTemporal {
-			return false, false
-		}
 		return cmpKeepOrdered(op, s, string(c)), true
 	case expr.BoolValue:
 		if pv.Kind() != lpg.PropBool {
@@ -20727,16 +20652,15 @@ func isNonNodeVar(name string, bopts *buildOpts) bool {
 // buildScalarPropertyFiller returns the columnar [exec.ColumnFiller] for a
 // scalar-property projection `var.propName` whose receiver occupies input-row
 // column nodeCol (#1704 P2). For a row whose cell is a resolvable bare NodeID it
-// reads the raw property and routes it: a plain int64/float64/bool/non-temporal
-// string goes into the Chunk's typed column UNBOXED; everything else (temporals,
-// lists, PropTime/PropBytes, an absent property) is classified by the SAME
-// converter the row path uses so the boxed result is byte-identical.
+// reads the raw property and routes it: a plain int64/float64/bool/string goes
+// into the Chunk's typed column UNBOXED; everything else (temporals, lists,
+// PropTime/PropBytes, an absent property) is classified by the SAME converter
+// the row path uses so the boxed result is byte-identical.
 //
-// The classification mirrors [lpgPropToExpr] exactly and reuses
-// [decodeTemporalString] as the single temporal classifier: a SOH-tagged
-// temporal string is boxed to its native temporal value, a plain string stays a
-// String, and any value [lpgPropToExpr] would map to [expr.Null] (an absent
-// property, PropTime, PropBytes, a failed typed read) maps to NULL. Any row whose
+// The classification mirrors [lpgPropToExpr] exactly: a PropTemporal is boxed to
+// its native temporal value, a string stays a String, and any value
+// [lpgPropToExpr] would map to [expr.Null] (an absent property, PropTime,
+// PropBytes, a failed typed read) maps to NULL. Any row whose
 // cell is not a resolvable bare NodeID (a LazyNodeValue, an eager/deleted
 // NodeValue, a non-node integer, a NULL) falls back to the item's row-at-a-time
 // eval, which is byte-identical to the pre-change path.
@@ -20790,15 +20714,11 @@ func fillScalarProperty(dst *exec.Chunk, col int, g *lpg.ReadView[string, float6
 		}
 	case lpg.PropString:
 		if s, ok := pv.String(); ok {
-			if tv, decoded := decodeTemporalString(s); decoded {
-				dst.PutValue(col, tv) // temporal → boxed native value
-			} else {
-				dst.PutString(col, s) // plain string → unboxed
-			}
+			dst.PutString(col, s) // a string is always a string (rmp #3186)
 			return
 		}
 	}
-	// PropTime / PropBytes / PropList, which the unboxed read reports by kind only:
+	// PropTemporal / PropTime / PropBytes / PropList, which the unboxed read reports by kind only:
 	// read the boxed value and convert it via the canonical converter so the sink
 	// value is byte-identical to lpgPropToExpr. Under a snapshot the second read
 	// observes the same version; either way it is one atomic read of the value.

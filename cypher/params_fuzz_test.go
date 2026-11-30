@@ -633,36 +633,10 @@ func FuzzParams(f *testing.F) {
 		// A refused property value is legitimate (maps and heterogeneous lists are
 		// not storable); an ACCEPTED one must read back unchanged.
 		got, ok = fzScalar(t, res, err, qStore)
-		if ok && !fzIdentical(got, typedBound) && !fzKnownTagCollision(typedBound) {
+		if ok && !fzIdentical(got, typedBound) {
 			t.Fatalf("stored %v (%T), read back %v (%T)", typedBound, typedBound, got, got)
 		}
 	})
-}
-
-// fzKnownTagCollision reports whether v holds a string whose first byte is
-// 0x01..0x06. The property store keeps temporals as strings tagged with such a
-// byte, so a user string with that prefix reads back as a temporal (or as itself
-// when its body does not parse) — the KNOWN defect rmp #3186, found by this
-// target. The store invariant excludes exactly that case so the target keeps
-// exploring past it; delete this exclusion together with the fix.
-func fzKnownTagCollision(v expr.Value) bool {
-	switch x := v.(type) {
-	case expr.StringValue:
-		return len(x) > 0 && x[0] >= 0x01 && x[0] <= 0x06
-	case expr.ListValue:
-		for _, e := range x {
-			if fzKnownTagCollision(e) {
-				return true
-			}
-		}
-	case expr.MapValue:
-		for _, e := range x {
-			if fzKnownTagCollision(e) {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 // resErr returns res's terminal error, tolerating a nil Result.

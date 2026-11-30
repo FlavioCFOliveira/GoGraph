@@ -491,6 +491,12 @@ func mergePropValueEquals(a, b lpg.PropertyValue) bool {
 			av, _ := a.Bytes()
 			bv, _ := b.Bytes()
 			return bytes.Equal(av, bv)
+		case lpg.PropTemporal:
+			// Same value in the same representation, as the tagged strings that
+			// stored temporals before rmp #3186 compared.
+			av, _ := a.Temporal()
+			bv, _ := b.Temporal()
+			return av == bv
 		case lpg.PropList:
 			ae, _ := a.List()
 			be, _ := b.List()

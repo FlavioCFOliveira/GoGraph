@@ -20,7 +20,7 @@ func TestEdgePropTier_PerKindRoundTripPublic(t *testing.T) {
 	g.mustSet(t, "a", "b", "f", Float64Value(1.5))
 	g.mustSet(t, "a", "b", "flag", BoolValue(true))
 	g.mustSet(t, "a", "b", "name", StringValue("edge"))
-	g.mustSet(t, "a", "b", "since", StringValue("\x012020-01-15")) // tagged Date
+	g.mustSet(t, "a", "b", "since", dateOf("2020-01-15")) // a Date
 
 	props := g.EdgeProperties("a", "b")
 	if len(props) != 5 {
@@ -38,7 +38,7 @@ func TestEdgePropTier_PerKindRoundTripPublic(t *testing.T) {
 	if s, _ := props["name"].String(); s != "edge" {
 		t.Fatalf("name = %q", s)
 	}
-	if s, _ := props["since"].String(); s != "\x012020-01-15" {
+	if s := dateText(props["since"]); s != "2020-01-15" {
 		t.Fatalf("since = %q (date round-trip)", s)
 	}
 }
@@ -341,7 +341,7 @@ func TestEdgePropTier_HeterogeneousKindAcrossEdges(t *testing.T) {
 	g.mustSet(t, "a", "c", "v", StringValue("forty-two"))
 	g.mustSet(t, "a", "d", "v", Float64Value(4.2))
 	g.mustSet(t, "a", "e", "v", BoolValue(true))
-	g.mustSet(t, "a", "f", "v", StringValue("\x012020-01-15")) // tagged Date
+	g.mustSet(t, "a", "f", "v", dateOf("2020-01-15")) // a Date
 
 	// Each edge reads back exactly its own kind and value.
 	check := func(dst string, kind PropertyKind, verify func(PropertyValue) bool) {
@@ -360,7 +360,7 @@ func TestEdgePropTier_HeterogeneousKindAcrossEdges(t *testing.T) {
 	check("c", PropString, func(v PropertyValue) bool { s, _ := v.String(); return s == "forty-two" })
 	check("d", PropFloat64, func(v PropertyValue) bool { f, _ := v.Float64(); return f == 4.2 })
 	check("e", PropBool, func(v PropertyValue) bool { b, _ := v.Bool(); return b })
-	check("f", PropString, func(v PropertyValue) bool { s, _ := v.String(); return s == "\x012020-01-15" })
+	check("f", PropTemporal, func(v PropertyValue) bool { return dateText(v) == "2020-01-15" })
 
 	// The block holds one column per (key, kind): v as int64, string, float64,
 	// bool, and date (5 distinct columns), and no boxed-overflow spill structure.

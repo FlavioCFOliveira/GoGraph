@@ -648,6 +648,10 @@ type Op struct {
 	TxnSeq  uint64
 	Kind    txn.OpKind
 	Version uint8
+	// LegacyTags reports that the op came from a WAL frame older than
+	// wal.CurrentVersion, whose property strings may be tagged temporals
+	// (rmp #3186). [Decode] leaves it false; the replay sets it from the frame.
+	LegacyTags bool
 }
 
 // CommitTS returns the MVCC commit timestamp carried by a [txn.OpCommit] marker,
@@ -2155,7 +2159,7 @@ func ReplayWAL[N comparable, W any](
 // snapshot reconciliation and ReplayWAL snapshots the fresh ones it owns. The
 // returned error is non-nil only for a ctx cancellation observed mid-replay.
 //
-// redo is the snapshot's redo position R, or -1 for none. A [wal.CurrentVersion]
+// redo is the snapshot's redo position R, or -1 for none. A [wal.PositionedVersion]-or-later
 // frame below R is validated but not applied: its sequence and commit timestamp
 // still count, but no graph op below R is applied, because the snapshot already
 // holds its effect. When schemaBelowRedo is set the schema DDL of a transaction
@@ -2220,7 +2224,7 @@ func replayWALInto[N comparable, W any](
 				return res, err
 			}
 		}
-		if !crossed && f.Version == wal.CurrentVersion && int64(f.Pos) >= redo { //nolint:gosec // G115: positions are bounded by int64 file arithmetic
+		if !crossed && f.Version >= wal.PositionedVersion && int64(f.Pos) >= redo { //nolint:gosec // G115: positions are bounded by int64 file arithmetic
 			if int64(f.Pos) > redo { //nolint:gosec // G115: as above
 				res.TailErr = fmt.Errorf("%w: redo position %d, next frame at %d", ErrRedoPointNotFrameBoundary, redo, f.Pos)
 				break
@@ -2232,6 +2236,7 @@ func replayWALInto[N comparable, W any](
 			res.TailErr = derr
 			break
 		}
+		op.LegacyTags = f.Version < wal.CurrentVersion
 		if op.Version == wal.ControlRecordTag {
 			switch byte(op.Kind) {
 			case wal.CtlReserveIDs:
@@ -2534,7 +2539,7 @@ func applyOpCodec[N comparable, W any](
 	}
 	c := legacy.compatState()
 	if c != nil {
-		if done, ok := compatBefore(c, g, op.Kind, src, dst, rest); done {
+		if done, ok := compatBefore(c, g, op.Kind, src, dst, rest, op.LegacyTags); done {
 			return ok
 		}
 	}
@@ -2684,7 +2689,7 @@ func applyDecodedOp[N comparable, W any](
 		return applySetEdgeLabelByHandle(g, src, dst, rest)
 
 	case txn.OpSetEdgePropertyByHandle:
-		return applySetEdgePropertyByHandle(g, src, dst, rest)
+		return applySetEdgePropertyByHandle(g, src, dst, rest, op.LegacyTags)
 
 	case txn.OpDelEdgePropertyByHandle:
 		return applyDelEdgePropertyByHandle(g, src, dst, rest)
@@ -2710,7 +2715,7 @@ func applyDecodedOp[N comparable, W any](
 		rest = rest[kLen:]
 		switch op.Kind {
 		case txn.OpSetNodeProperty:
-			val, _, verr := decodeRecoveryPropertyValue(rest)
+			val, _, verr := decodeReplayPropertyValue(rest, op.LegacyTags)
 			if verr != nil {
 				return false
 			}
@@ -2726,7 +2731,7 @@ func applyDecodedOp[N comparable, W any](
 				return false
 			}
 		case txn.OpSetEdgeProperty:
-			val, _, verr := decodeRecoveryPropertyValue(rest)
+			val, _, verr := decodeReplayPropertyValue(rest, op.LegacyTags)
 			if verr != nil {
 				return false
 			}
@@ -2881,7 +2886,7 @@ func replayRemoveEdgeInstanceByHandle[N comparable, W any](g *lpg.Graph[N, W], s
 // uint16-length-prefixed key, the encoded property value, then the 8-byte
 // stable handle. It rebuilds one parallel edge's per-CREATE property keyed
 // to its handle.
-func applySetEdgePropertyByHandle[N comparable, W any](g *lpg.Graph[N, W], src, dst N, rest []byte) bool {
+func applySetEdgePropertyByHandle[N comparable, W any](g *lpg.Graph[N, W], src, dst N, rest []byte, legacyTags bool) bool {
 	if len(rest) < 2 {
 		return false
 	}
@@ -2892,7 +2897,7 @@ func applySetEdgePropertyByHandle[N comparable, W any](g *lpg.Graph[N, W], src, 
 	}
 	key := string(rest[:kLen])
 	rest = rest[kLen:]
-	val, rest, verr := decodeRecoveryPropertyValue(rest)
+	val, rest, verr := decodeReplayPropertyValue(rest, legacyTags)
 	if verr != nil {
 		return false
 	}
@@ -3051,6 +3056,23 @@ func applyRemoveEdgeByHandle[N comparable, W any](g *lpg.Graph[N, W], src, dst N
 // decodeRecoveryPropertyValue parses a [lpg.PropertyValue] from the head of
 // buf using the same encoding written by txn.encodePropertyValue.
 func decodeRecoveryPropertyValue(buf []byte) (lpg.PropertyValue, []byte, error) {
+	return decodeRecoveryPropertyValueImpl(buf)
+}
+
+// decodeReplayPropertyValue is [decodeRecoveryPropertyValue] for a value read
+// from a WAL frame. legacyTags is the frame's [Op.LegacyTags]: a frame older than
+// wal.CurrentVersion may carry a temporal as a tagged string, which is converted
+// to the PropTemporal it encodes (rmp #3186); a current frame's strings are
+// strings.
+func decodeReplayPropertyValue(buf []byte, legacyTags bool) (lpg.PropertyValue, []byte, error) {
+	v, rest, err := decodeRecoveryPropertyValueImpl(buf)
+	if err == nil && legacyTags {
+		v = lpg.UpgradeLegacyTagged(v)
+	}
+	return v, rest, err
+}
+
+func decodeRecoveryPropertyValueImpl(buf []byte) (lpg.PropertyValue, []byte, error) {
 	if len(buf) < 1 {
 		return lpg.PropertyValue{}, buf, errors.New("recovery: short property value (missing kind)")
 	}
@@ -3069,6 +3091,16 @@ func decodeRecoveryPropertyValue(buf []byte) (lpg.PropertyValue, []byte, error) 
 		return decodeRecoveryTimeProp(buf)
 	case lpg.PropBytes:
 		return decodeRecoveryBytesProp(buf)
+	case lpg.PropTemporal:
+		body, rest, err := decodeRecoveryLengthPrefixed(buf, "temporal")
+		if err != nil {
+			return lpg.PropertyValue{}, rest, err
+		}
+		var t lpg.Temporal
+		if err := t.UnmarshalBinary(body); err != nil {
+			return lpg.PropertyValue{}, rest, fmt.Errorf("recovery: %w", err)
+		}
+		return lpg.TemporalValue(t), rest, nil
 	case lpg.PropList:
 		return decodeRecoveryListProp(buf)
 	default:
@@ -3188,6 +3220,12 @@ func decodeRecoveryListElement(kind lpg.PropertyKind, payload []byte) (lpg.Prope
 		cp := make([]byte, len(payload))
 		copy(cp, payload)
 		return lpg.BytesValue(cp), nil
+	case lpg.PropTemporal:
+		var t lpg.Temporal
+		if err := t.UnmarshalBinary(payload); err != nil {
+			return lpg.PropertyValue{}, fmt.Errorf("recovery: PropList element: %w", err)
+		}
+		return lpg.TemporalValue(t), nil
 	default:
 		return lpg.PropertyValue{}, fmt.Errorf("recovery: PropList element: unknown kind %d", kind)
 	}

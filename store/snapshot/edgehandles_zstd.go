@@ -130,6 +130,9 @@ func putEdgeHandlesDecoder(d *edgeHandlesDecoder) {
 type edgeHandlesPayload struct {
 	r   *bufio.Reader
 	dec *edgeHandlesDecoder // nil for version 1
+	// legacyTags reports a file older than [edgeHandlesFormatVersion], whose
+	// tagged temporal strings are converted on decode (rmp #3186).
+	legacyTags bool
 }
 
 // finish verifies, after the last record, that the version-2 payload held

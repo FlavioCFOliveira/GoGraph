@@ -6,16 +6,10 @@
 // `date('2020-01-01')` therefore arrive as their source-text representation
 // rather than as evaluated expressions.
 //
-// To minimise the surface area of the persistence-layer change, temporal
-// values are encoded as [lpg.PropString] with a single SOH (0x01..0x06)
-// prefix byte that identifies the originating temporal kind. The body is the
-// canonical openCypher textual form (the value returned by
-// [expr.Value.String]). The bridge in cypher/api.go decodes the prefix back
-// into the matching [expr.Value] when properties are read.
-//
-// This file is the *write* half of the bridge. The corresponding read half
-// lives in [cypher.lpgPropToExpr]. The prefix bytes must stay aligned
-// between both halves.
+// A recognised temporal is stored as an [lpg.PropTemporal] (rmp #3186; before
+// it, a PropString tagged by its first byte, which made a user string with
+// such a byte ambiguous). The conversion is [temporalprop.Property]; the read
+// half is cypher.lpgPropToExpr.
 
 package exec
 
@@ -25,19 +19,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
-)
-
-// Magic prefix bytes used by [parseTemporalLiteral] and the reverse decoder
-// in cypher/api.go. They occupy the SOH..ACK range (0x01..0x06) so that any
-// pre-existing PropString that starts with a printable character is safely
-// distinguished.
-const (
-	tempPrefixDate          = "\x01"
-	tempPrefixLocalDateTime = "\x02"
-	tempPrefixDateTime      = "\x03"
-	tempPrefixLocalTime     = "\x04"
-	tempPrefixTime          = "\x05"
-	tempPrefixDuration      = "\x06"
+	"github.com/FlavioCFOliveira/GoGraph/internal/temporalprop"
 )
 
 // parseTemporalLiteral attempts to recognise s as a temporal function-call
@@ -56,37 +38,37 @@ func parseTemporalLiteral(s string) (lpg.PropertyValue, bool, error) {
 		if err != nil {
 			return lpg.PropertyValue{}, true, err
 		}
-		return encodeTemporalProp(tempPrefixDate, v.String()), true, nil
+		return temporalProp(v), true, nil
 	case "localdatetime":
 		v, err := evalTemporalArg(body, parseLocalDateTimeArg)
 		if err != nil {
 			return lpg.PropertyValue{}, true, err
 		}
-		return encodeTemporalProp(tempPrefixLocalDateTime, v.String()), true, nil
+		return temporalProp(v), true, nil
 	case "datetime":
 		v, err := evalTemporalArg(body, parseDateTimeArg)
 		if err != nil {
 			return lpg.PropertyValue{}, true, err
 		}
-		return encodeTemporalProp(tempPrefixDateTime, v.String()), true, nil
+		return temporalProp(v), true, nil
 	case "localtime":
 		v, err := evalTemporalArg(body, parseLocalTimeArg)
 		if err != nil {
 			return lpg.PropertyValue{}, true, err
 		}
-		return encodeTemporalProp(tempPrefixLocalTime, v.String()), true, nil
+		return temporalProp(v), true, nil
 	case "time":
 		v, err := evalTemporalArg(body, parseTimeArg)
 		if err != nil {
 			return lpg.PropertyValue{}, true, err
 		}
-		return encodeTemporalProp(tempPrefixTime, v.String()), true, nil
+		return temporalProp(v), true, nil
 	case "duration":
 		v, err := evalTemporalArg(body, parseDurationArg)
 		if err != nil {
 			return lpg.PropertyValue{}, true, err
 		}
-		return encodeTemporalProp(tempPrefixDuration, v.String()), true, nil
+		return temporalProp(v), true, nil
 	}
 	return lpg.PropertyValue{}, false, nil
 }
@@ -116,11 +98,10 @@ func splitFunctionCall(s string) (name, body string, ok bool) {
 	return name, body, true
 }
 
-// encodeTemporalProp builds an [lpg.PropertyValue] (kind PropString) carrying
-// a temporal kind tag in its first byte followed by the canonical textual
-// form.
-func encodeTemporalProp(tag, body string) lpg.PropertyValue {
-	return lpg.StringValue(tag + body)
+// temporalProp is the stored form of a temporal value: an [lpg.PropTemporal].
+func temporalProp(v expr.Value) lpg.PropertyValue {
+	pv, _ := temporalprop.Property(v)
+	return pv
 }
 
 // evalTemporalArg parses the argument of a temporal constructor. The accepted

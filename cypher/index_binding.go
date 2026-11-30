@@ -47,11 +47,8 @@ import (
 
 // projectStringPropValue projects an index.Change value payload (an
 // lpg.PropertyValue on the engine's write path) to a hash-index string key.
-// ok is false for absent payloads, non-string property kinds, and the
-// SOH-tagged temporal encodings (see decodeTemporalString): a temporal value
-// is not equal to any plain Cypher string, so indexing its raw encoded form
-// would let a pathological string literal seek match a node the scan+filter
-// path would reject.
+// ok is false for absent payloads and non-string property kinds. A temporal
+// is a PropTemporal (rmp #3186), so a string payload is always a string.
 func projectStringPropValue(v any) (string, bool) {
 	pv, ok := propValueOf(v)
 	if !ok || pv.Kind() != lpg.PropString {
@@ -59,9 +56,6 @@ func projectStringPropValue(v any) (string, bool) {
 	}
 	s, ok := pv.String()
 	if !ok {
-		return "", false
-	}
-	if _, isTemporal := decodeTemporalString(s); isTemporal {
 		return "", false
 	}
 	return s, true

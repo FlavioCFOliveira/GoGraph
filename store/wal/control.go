@@ -354,7 +354,7 @@ func sealFrameBytes(s LegacySeal) []byte {
 	payload := EncodeLegacySeal(s)
 	buf.Grow(HeaderSizeV2 + len(payload))
 	// encodeV2 to a strings.Builder never fails.
-	_, _ = encodeV2(&buf, payload, 0, 0, s.StoreID)
+	_, _ = encodeV2(&buf, CurrentVersion, payload, 0, 0, s.StoreID)
 	return []byte(buf.String())
 }
 

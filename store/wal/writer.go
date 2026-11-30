@@ -955,7 +955,7 @@ func (w *Writer) appendLocked(payload []byte) error {
 	// The header is built in the writer's own buffer, guarded by w.mu, so a
 	// frame costs no allocation; bufio copies it before writeFrame returns.
 	//nolint:gosec // G115: bounded by the maxFrameSize check above; positions are non-negative
-	putHeaderV2(&w.hdr, uint32(len(payload)), uint64(pos), prevLen, w.storeID, crc32.Update(0, castagnoli, payload))
+	putHeaderV2(&w.hdr, CurrentVersion, uint32(len(payload)), uint64(pos), prevLen, w.storeID, crc32.Update(0, castagnoli, payload))
 	n, err := writeFrame(w.bw, w.hdr[:], payload)
 	if err != nil {
 		// A partial frame may now sit in the buffer; bufio's sticky error

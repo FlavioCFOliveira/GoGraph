@@ -70,10 +70,10 @@ func validateXMLText(s string) error {
 
 // graphMLAttrType maps a [lpg.PropertyKind] to the GraphML attr.type
 // string used in a <key> declaration. The standard GraphML types are
-// used for Int64, Float64, Bool, and String. For Time, Bytes, and List
-// we use non-standard but self-describing type tags ("time", "bytes",
-// "list") so that the round-trip restores the original PropertyKind
-// rather than silently degrading to PropString.
+// used for Int64, Float64, Bool, and String. For Time, Bytes, List and
+// Temporal we use non-standard but self-describing type tags ("time",
+// "bytes", "list", "temporal") so that the round-trip restores the original
+// PropertyKind rather than silently degrading to PropString.
 func graphMLAttrType(k lpg.PropertyKind) string {
 	switch k {
 	case lpg.PropInt64:
@@ -90,6 +90,8 @@ func graphMLAttrType(k lpg.PropertyKind) string {
 		return "bytes"
 	case lpg.PropList:
 		return "list"
+	case lpg.PropTemporal:
+		return "temporal"
 	default:
 		return "string"
 	}
@@ -163,6 +165,14 @@ func serialisePropertyValueDepth(v lpg.PropertyValue, depth int) (string, error)
 	case lpg.PropBytes:
 		b, _ := v.Bytes()
 		return base64.StdEncoding.EncodeToString(b), nil
+	case lpg.PropTemporal:
+		// "<kind>:<canonical text>", e.g. "date:2024-02-29" (rmp #3186).
+		t, _ := v.Temporal()
+		text, err := t.MarshalText()
+		if err != nil {
+			return "", err
+		}
+		return string(text), nil
 	case lpg.PropList:
 		elems, _ := v.List()
 		// Encode as a JSON array of [kindString, encodedValueString] pairs.
@@ -230,6 +240,12 @@ func deserialisePropertyValue(attrType, s string) (lpg.PropertyValue, error) {
 			return lpg.PropertyValue{}, fmt.Errorf("graphml: parse bytes %q: %w", s, err)
 		}
 		return lpg.BytesValue(b), nil
+	case "temporal":
+		var t lpg.Temporal
+		if err := t.UnmarshalText([]byte(s)); err != nil {
+			return lpg.PropertyValue{}, fmt.Errorf("graphml: parse temporal %q: %w", s, err)
+		}
+		return lpg.TemporalValue(t), nil
 	case "list":
 		// The value is a JSON array of [attrTypeString, encodedValueString] pairs.
 		var pairs [][2]string

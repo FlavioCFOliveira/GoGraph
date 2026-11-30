@@ -229,12 +229,6 @@ func (p *mergeIndexProbe) Candidates(v lpg.PropertyValue, dst []uint64) ([]uint6
 			mergeIndexProbeDeclineCount.Add(1)
 			return dst, false
 		}
-		// A temporal value travels as an SOH-tagged string that no string index
-		// holds ([projectStringPropValue]), so the index cannot answer for it.
-		if _, isTemporal := decodeTemporalString(s); isTemporal {
-			mergeIndexProbeDeclineCount.Add(1)
-			return dst, false
-		}
 		out = p.str.LookupAppend(s, dst)
 	case lpg.PropInt64, lpg.PropFloat64:
 		if p.num == nil {
