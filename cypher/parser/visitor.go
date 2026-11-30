@@ -1960,6 +1960,15 @@ func (v *visitor) VisitAtom(ctx *gen.AtomContext) interface{} {
 	}
 	if sym := ctx.Symbol(); sym != nil {
 		name := symbolText(sym)
+		// A backtick-quoted symbol is always a variable: openCypher's
+		// EscapedSymbolicName admits any character, a leading digit included
+		// (openCypher 9, tag 1.0.0-M23, grammar/basic-grammar.xml lines
+		// 730-733 and 773-780). The numeric-literal reinterpretations below
+		// apply only to the unquoted ID token the lexer hands over for a
+		// digit-led word (rmp #3182).
+		if isEscapedSymbol(sym.GetText()) {
+			return &ast.Variable{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Name: name}
+		}
 		// Detect hex (0x…/0X…) and octal (0o…/0O…) integer literals that overflow
 		// int64. The ANTLR lexer tokenises these as ID rather than DIGIT, so they
 		// reach VisitAtom as symbol tokens. When the literal is valid and fits in
@@ -2750,10 +2759,14 @@ type mapPair struct {
 // ID-shaped token, which includes digit-prefixed forms like `1B2c3e67`
 // (because ID is defined as `LetterOrDigit+`). This visitor enforces the
 // SymbolicName constraint and reports `InvalidSyntax` for digit-prefixed
-// or purely-numeric keys, matching the openCypher 9 specification.
+// or purely-numeric keys, matching the openCypher 9 specification. The
+// constraint is that of UnescapedSymbolicName only: a backtick-quoted key
+// (EscapedSymbolicName) admits any character, a leading digit included
+// (openCypher 9, tag 1.0.0-M23, grammar/basic-grammar.xml lines 773-780;
+// rmp #3182).
 func (v *visitor) VisitMapPair(ctx *gen.MapPairContext) interface{} {
 	key := nameText(ctx.Name())
-	if key != "" {
+	if key != "" && (ctx.Name() == nil || !isEscapedSymbol(ctx.Name().GetText())) {
 		first := key[0]
 		if first >= '0' && first <= '9' {
 			return &SemaError{
@@ -2985,6 +2998,13 @@ func unescapeSymbolicName(t string) string {
 		return inner
 	}
 	return strings.ReplaceAll(inner, "``", "`")
+}
+
+// isEscapedSymbol reports whether t, the source text of a symbol or name, is a
+// backtick-quoted ESC_LITERAL token (openCypher EscapedSymbolicName) rather
+// than an unquoted identifier.
+func isEscapedSymbol(t string) bool {
+	return t != "" && t[0] == '`'
 }
 
 // nameText returns the text of a name context (symbol or reserved word).
