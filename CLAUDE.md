@@ -99,21 +99,24 @@ Development proceeds as **repeated iterations** of three steps, and the cycle
 repeats until the objectives are met:
 
 ```
-1. Analyse  →  2. Write all the code, in bulk  →  3. Test the changes made in step 2
+1. PLANNING  →  2. IMPLEMENTATION  →  3. TESTS
 ```
 
-- **1. Analyse.** Establish what is required — the task and the sprint objective it
-  serves, the code involved, the evidence — and decide what must change, before
-  writing anything. Then identify the **shortest path** to the objectives and
-  requirements, without loss of quality in the deliverable, taking the available
-  synergy and convergence into account (see
+- **1. PLANNING — establish the scope of the work.** Analyse what must be
+  delivered — the task and the sprint objective it serves, the code involved, the
+  evidence — and identify the operations and pieces of work that are technically or
+  functionally close, so that they are joined into a **single work effort**. Decide
+  what must change before writing anything, and identify the **shortest path** to
+  the objectives and requirements, without loss of quality in the deliverable (see
   [Work synergy policy](#work-synergy-policy)); only then proceed.
-- **2. Write all the code, in bulk.** Produce in one pass the **complete** set of
-  changes the analysis calls for. Wherever possible, write all the code of a task —
-  or of several tasks together — in bulk, rather than a trickle of small edits each
-  followed by its own test run.
-- **3. Test the changes made in step 2.** Exercise what was just written, and only
-  that; see [What to test, and when](#what-to-test-and-when).
+- **2. IMPLEMENTATION — produce the code that reaches the objective.** Write all
+  the code needed to deliver what was asked, based on the planning, in **one single
+  code-writing pass**: the complete set of changes, for one task or several tasks
+  together, never a trickle of small edits each followed by its own test run.
+- **3. TESTS — confirm the quality of the delivery.** Verify that what is being
+  delivered matches what was asked, running only the tests chosen for that
+  validation — never the whole codebase; see
+  [What to test, and when](#what-to-test-and-when).
 
 Then iterate: when step 3 shows the objectives are not yet met, return to step 1
 carrying the evidence the tests produced. The cycle closes only once the objectives
@@ -659,7 +662,7 @@ Task execution is the natural continuation of planning. A **unit of work** is a 
 2. Identify the next task to start, and the open tasks whose functional or technical proximity to it is substantial, and batch them into the same iteration (see [Work synergy policy](#work-synergy-policy)).
 3. Read and fully understand every task in the unit — its objective, functional and technical requirements, and acceptance criteria — consulting the **Knowledge Graph** to gauge its scope and impact.
 4. Determine the single most appropriate sub-agent for the whole unit of work and delegate its execution to that specialist, under the rule in [Every task is developed under a specialist sub-agent](#every-task-is-developed-under-a-specialist-sub-agent).
-5. Implement the unit of work through the [Development workflow](#development-workflow) loop — analyse, write all its code in bulk, test those changes — then verify that **all** acceptance criteria of **every** task in it are satisfied before considering it done.
+5. Implement the unit of work through the [Development workflow](#development-workflow) loop — PLANNING, IMPLEMENTATION in one code-writing pass, TESTS of those changes — then verify that **all** acceptance criteria of **every** task in it are satisfied before considering it done.
 6. Close each task in the unit with a concise summary of what was done.
 7. Create the **git commit(s)** for the unit of work through the `gitflow` skill, in conventional-commit format, before moving to the next unit. One commit per task when the changes separate cleanly by file; when the tasks' changes interleave inside the same file, one commit for the batch whose footer names every task it closes (`Refs #<id>, #<id>`), and that single hash is the one recorded at the close of each of those tasks. Never split a hunk merely to manufacture per-task commits, and never write down a hash you have not read with `git rev-parse HEAD`.
 8. Update the **Knowledge Graph** through the `knowledge-authority` skill to reflect the change (see [Knowledge Graph](#knowledge-graph)), stamping the affected nodes and edges with the commit hash and date.
@@ -984,8 +987,8 @@ splitting the delegation.
 several tasks of similar scope are batched into one iteration (see
 [Development workflow](#development-workflow)), they are delegated **together, to a
 single sub-agent** — the one whose expertise best matches the objectives and
-requirements of the tasks in the batch — and that agent runs the analyse → bulk
-code → test loop over the batch as though it were one task.
+requirements of the tasks in the batch — and that agent runs the PLANNING →
+IMPLEMENTATION → TESTS loop over the batch as though it were one task.
 
 **Boundaries.** One unit of work at a time, as [Execution](#execution) requires:
 two sub-agents never work two different tasks concurrently. Specialists run
