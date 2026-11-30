@@ -15,7 +15,7 @@ These four properties are non-negotiable invariants of the module. Every change 
 The module is **100% compliant with the openCypher TCK** (Technology Compatibility Kit) at the execution level, as published at <https://opencypher.org/>. Every development must guarantee that the module remains 100% compatible with the openCypher specification.
 
 - The full openCypher TCK execution suite is fully green: every scenario in `cypher/tck/features/` passes, with no `failed`, no `undefined`, and no `pending` steps.
-- The regression gate in `cypher/tck/runner_test.go` (`const tckExecutionBaseline`) is set to the full scenario count. Any change that lowers the passing count fails `go test ./cypher/tck/...` — run locally as part of `make ci` before every push that is not documentation-only — and must not be merged.
+- The regression gate in `cypher/tck/runner_test.go` (`const tckExecutionBaseline`) is set to the full scenario count. Any change that lowers the passing count fails `go test ./cypher/tck/...` — run locally, as part of `make ci` or on its own, when the user requests it — and must not be merged.
 - Conformance is evidence-based: do not claim openCypher behaviour from memory. When a question arises, consult the openCypher 9 specification, the relevant TCK feature file, or the upstream openCypher reference implementation before changing behaviour.
 - New features that the openCypher TCK does not cover are allowed only when they do not conflict with any TCK-covered semantics.
 
@@ -165,6 +165,17 @@ is skipped or reordered.
 
 #### What to test, and when
 
+- **Never run the whole test suite as a matter of course.** `make ci`,
+  `go test ./...`, the full openCypher TCK, and the crash/recovery battery run
+  **only when the user explicitly asks for them** — never automatically, never at
+  the end of a task or a development cycle, never before a push, at sprint close,
+  or at release preparation unless the user has asked.
+- **At the end of each development cycle, test only the code that was changed.**
+  Run the tests that exercise the code the cycle touched — its own tests and the
+  new tests that prove it — and nothing else.
+- **Vacuous runs are forbidden.** A test that cannot fail because of the change in
+  hand does not confirm that the change succeeded, so it is not run. Every test
+  executed must be able to reveal a defect in the code just written.
 - **Every delivered development carries the tests that prove it conforms to its
   requirements** — unit, integration, or whatever kind each situation calls for.
 - **Tests run only within the blast radius of the change.** A run that does not
@@ -185,22 +196,22 @@ is skipped or reordered.
   stability is affected** — direct dependents, and any component the change can
   reach. Decide this from the change itself: a package the change cannot reach does
   not warrant a run.
-- **The full `make ci` gate is reserved for key moments**, and there are exactly
-  four: release preparation, the close of a sprint, any push that is not
-  documentation-only, and a specific request from the user. Close to development,
-  test only the developed code; at release, test with wider reach. At any other moment the full battery runs only when the change is
-  large or has wide impact, and that judgement is stated explicitly. For a push,
-  only its correctness stages decide; measurement stages are
-  reported, never gating (see [Tests and validation](#concrete-applications)). The full gate is never a per-task step and never a reflex at
-  the end of an iteration.
+- **The full `make ci` gate runs only at the user's explicit request.** No other
+  moment triggers it: not a push, not the close of a sprint, not release
+  preparation, not a large change. When a wider run seems warranted, ask the user;
+  never start it unilaterally. When it does run, only its correctness stages
+  decide; measurement stages are reported, never gating (see
+  [Tests and validation](#concrete-applications)).
 - **Every new test is effective at minimum cost.** When writing a test, size its
   workload, iterations, goroutine counts, data and duration to the smallest that
   still proves its claim, so that it can still fail on the defect it guards. Never
   spend CPU, memory, disk or wall-clock time beyond what the test's evidence needs,
   and never cut effectiveness to save cost.
-- The enforceable detail — what the targeted validation must cover, which
-  compliance gates a change drags in, what `make ci` still guarantees, and how to
-  read its exit status — is in [Tests and validation](#concrete-applications).
+- **When in doubt about which tests to run, or when, ask the user** before
+  running anything wider than the tests of the changed code.
+- The enforceable detail — what the targeted validation must cover, what `make ci`
+  guarantees when the user requests it, and how to read its exit status — is in
+  [Tests and validation](#concrete-applications).
 
 ### Volunteering and proactivity
 
@@ -474,18 +485,18 @@ If the answer to any of these is "no" or "I do not know", the cheap alternative 
 
 **Tests and validation.**
 
-- **`make ci` runs at the key moments only — release preparation, sprint close, a push, or the user's request — never per task.** The full gate takes
-  roughly fifteen minutes and re-runs the entire module, so running it after every
-  task spends hours re-proving what has not changed. Outside those moments it runs
-  only when a change is large or has wide impact, as
-  [What to test, and when](#what-to-test-and-when) states.
+- **`make ci` runs only when the user requests it — never per task, per push,
+  at sprint close, or at release.** The full gate takes roughly fifteen minutes and
+  re-runs the entire module, re-proving what has not changed.
+- **The compliance batteries also run only on the user's request:** the full
+  openCypher TCK (`go test ./cypher/tck/...`) and the crash/recovery battery
+  (`make test-crashinject`, `internal/crashinject/`). A change to `cypher/` or
+  `store/` does not trigger them by itself.
 - **Per task, run the targeted validation instead** — this is step 3 of the
-  [Development workflow](#development-workflow) loop: the package under change, its
-  direct dependents, and any gate the change can plausibly move — plus the
-  compliance gates the change touches (the openCypher TCK when `cypher/` changed,
-  the crash/recovery battery when `store/` changed). Name in the task's closing
-  record exactly what was run **and what was left unverified until sprint close**;
-  never imply the full gate passed when it was not run.
+  [Development workflow](#development-workflow) loop: the tests of the code the
+  change touched, plus the tests of a direct dependent only when the change can
+  foreseeably break it. Name in the task's closing record exactly what was run
+  **and what was left unverified**; never imply a gate passed when it was not run.
 - When an iteration re-tests one failing behaviour, narrow further still: run that
   single test, not its whole package. This narrows a run's **extent**; it never
   licenses a trickle of small edits each followed by its own run (see
@@ -583,21 +594,14 @@ If the answer to any of these is "no" or "I do not know", the cheap alternative 
     real-device fsync latency or throughput stay on disk.
   - This relaxes no gate and changes no test: it changes only the medium the run
     uses.
-- **This relaxes no gate, it relocates one.** `make ci` — `go test -race ./...`,
-  the TCK regression gate, `goleak`, and the lint pass — still runs in full, and
-  every [Compliance Mandate](#compliance-mandates) and
-  [Reliability and Concurrency Mandate](#reliability-and-concurrency-mandates)
-  still has to be green before the sprint closes and before anything is pushed,
-  except a documentation-only push (see
-  [What to test, and when](#what-to-test-and-when)). What changes is the frequency,
-  not the standard.
-- **A push is validated by correctness alone — never by a benchmark or a
-  measurement.** The gate before a push is the correctness evidence: build, vet, lint,
-  the race-enabled tests, `goleak`, the TCK regression gate, the crash/recovery
-  battery, and the knowledge-graph fidelity check. A benchmark, a wall-clock or
-  throughput gate, or a per-package test-time budget **never blocks a push**: its
-  result is reported, and a regression it shows is recorded as a task, not used to
-  hold the push.
+- **The standard is unchanged; only the trigger is.** When the user requests
+  `make ci` — `go test -race ./...`, the TCK regression gate, `goleak`, and the lint
+  pass — every stage must be green; a failure is fixed like any other defect. What
+  changes is who decides when it runs: the user, never the agent.
+- **A push needs no full gate.** Commits are pushed after their targeted
+  validation. A benchmark, a wall-clock or throughput gate, or a per-package
+  test-time budget **never blocks a push**: its result is reported, and a
+  regression it shows is recorded as a task.
 - **Read the exit status from inside the log, never from the wrapper.** A
   `make ci | tail` pipeline reports the exit code of `tail`: a real
   `make: *** [test-short] Error 1` has been masked as success this way. Redirect the
@@ -856,7 +860,7 @@ Before writing a single line of code for any non-trivial component, conduct a **
 - **Package naming** — single-word, lowercase, no underscores; package names must not stutter with their exported identifiers (`graph.Graph` is acceptable; `graph.GraphGraph` is not).
 - **Tests** — table-driven tests with `t.Run`; property-based tests with `testing/quick` or `pgregory.net/rapid` for algorithms where invariants can be expressed generically.
 - **Test layers** — every test belongs to one of three layers:
-  - `short` — the default; runs on `go test ./...` with no tags. Run the packages a change touches on every change; the whole layer runs via `make ci` at sprint close and before every push that is not documentation-only (see [Tests and validation](#concrete-applications)). The per-package cost budget, the ceilings that are enforced, and the measured exceptions are specified in [`docs/test-layers.md`](docs/test-layers.md) and are deliberately **not** restated here: this file carried its own copy of the number and the two drifted apart.
+  - `short` — the default; runs on `go test ./...` with no tags. Run the tests of the code a change touches on every change; the whole layer runs via `make ci` only when the user requests it (see [Tests and validation](#concrete-applications)). The per-package cost budget, the ceilings that are enforced, and the measured exceptions are specified in [`docs/test-layers.md`](docs/test-layers.md) and are deliberately **not** restated here: this file carried its own copy of the number and the two drifted apart.
   - `soak` — minutes-long workloads. Activated by the `soak` build tag or by setting `SOAK_FULL=1`. The pre-existing `stress` and `soakfull` build tags are considered part of the soak family.
   - `nightly` — hours-long workloads. Activated by the `nightly` build tag or by setting `GOGRAPH_NIGHTLY=1`; implies soak.
 
@@ -872,7 +876,7 @@ This module must operate **without failure under sustained high load and high co
 
 ### Correctness under concurrency
 
-- **Zero data races.** `go test -race ./...` must pass on every change. No exceptions. Run it locally via `make ci` before every push that is not documentation-only; a change with a reported race must not be merged.
+- **Zero data races.** The tests of the changed code run with `-race` on every change; `go test -race ./...` runs via `make ci` when the user requests it. A change with a reported race must not be merged.
 - **Explicit concurrency contract.** Every exported type carries a godoc clause stating whether it is safe for concurrent use, and if so under which operations. Ambiguity is a defect.
 - **No hidden global state.** Package-level mutable variables are forbidden outside of carefully reviewed registries; every shared resource is passed explicitly.
 - **Context-aware blocking.** Every public API that may block on I/O, a channel, a lock, or a long computation accepts a `context.Context` and honours cancellation and deadlines.
@@ -903,12 +907,12 @@ This module must operate **without failure under sustained high load and high co
 - **Every long-lived goroutine is observable.** Name (via `pprof.SetGoroutineLabels`), lifecycle metrics (started, running, exited), and recent activity timestamp.
 - **Every cache, pool, and bounded queue exports utilisation metrics.** Size, capacity, hit ratio, eviction count, blocked-acquire count.
 - **Latency histograms on every public blocking API.** Prometheus exposition format, with consistent label names across the module.
-- **Race-detector and `goleak` integration in the local gate.** Both run under `make ci` (`go test -race ./...`); both must be green before a change is merged, and before it is pushed unless the push is documentation-only.
+- **Race-detector and `goleak` integration in the local gate.** Both run with the targeted tests of a change and under `make ci` (`go test -race ./...`) when the user requests it; a reported race or leak must not be merged.
 
 ### Acceptance gates
 
 - **Soak test (periodic reliability exercise; not a release gate).** A multi-hour mixed-workload run under `GODEBUG=gctrace=1` should show zero growth in heap, file descriptors, and goroutine count after warm-up. Run it periodically — and ideally before a major release — but it does **not** block a release.
-- **Concurrency stress test in the local gate.** A short variant of the soak workload runs as part of the race-enabled short test layer (`make ci`) before every push that is not documentation-only. It gates on correctness (no race, no deadlock, no lost or phantom write), never on its timing.
+- **Concurrency stress test in the local gate.** A short variant of the soak workload runs as part of the race-enabled short test layer (`make ci`) when the user requests it, and when a change touches the code it exercises. It gates on correctness (no race, no deadlock, no lost or phantom write), never on its timing.
 - **Load-test report alongside benchmarks.** Each release ships latency and throughput numbers at multiple concurrency levels (1, 8, 64, 256, 1024 goroutines), recorded in `docs/benchmarks/`.
 
 ---
