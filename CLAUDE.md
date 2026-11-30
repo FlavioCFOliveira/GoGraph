@@ -105,8 +105,11 @@ repeats until the objectives are met:
 - **1. PLANNING — establish the scope of the work.** Analyse what must be
   delivered — the task and the sprint objective it serves, the code involved, the
   evidence — and identify the operations and pieces of work that are technically or
-  functionally close, so that they are joined into a **single work effort**. Decide
-  what must change before writing anything, and identify the **shortest path** to
+  functionally close, so that they are joined into a **single work effort**.
+  **Prepare everything the next phase needs so that IMPLEMENTATION runs in exactly
+  one pass**: the files and symbols to change, the design decisions taken, the
+  questions put to the user and answered, and the tests that will prove the
+  delivery. Decide what must change before writing anything, and identify the **shortest path** to
   the objectives and requirements, without loss of quality in the deliverable (see
   [Work synergy policy](#work-synergy-policy)); only then proceed.
 - **2. IMPLEMENTATION — produce the code that reaches the objective.** Write all
