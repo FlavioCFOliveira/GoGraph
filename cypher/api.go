@@ -5315,7 +5315,7 @@ func (e *Engine) RunInTxAny(ctx context.Context, query string, params map[string
 
 // ErrUnsupportedParamType is the sentinel wrapped by [BindParams] when a
 // parameter value's Go type cannot be converted to an [expr.Value] (for
-// example, a Bolt Point or temporal Struct sent as a raw parameter). It is a
+// example, a Bolt Point Struct sent as a raw parameter). It is a
 // CLIENT fault — the request carried a value the engine cannot bind — so a
 // front-end can classify it via [errors.Is] and map it to the appropriate
 // client-error status (the Bolt server maps it to
@@ -5341,18 +5341,31 @@ var ErrParamNestedTooDeep = errors.New("nested deeper than the supported limit")
 // BindParams converts a map[string]any to map[string]expr.Value using the
 // following type mapping:
 //
-//   - nil                       → expr.Null
-//   - bool                      → expr.BoolValue
+//   - nil, and a nil pointer     → expr.Null
+//   - bool                       → expr.BoolValue
 //   - int, int8, int16, int32, int64 → expr.IntegerValue
-//   - uint, uint8, uint16, uint32, uint64 → expr.IntegerValue (truncated to int64)
-//   - float32, float64          → expr.FloatValue
-//   - string                    → expr.StringValue
-//   - []any                     → expr.ListValue (recursively converted)
-//   - map[string]any            → expr.MapValue (recursively converted)
-//   - expr.Value                → passed through unchanged
+//   - uint, uint8, uint16, uint32, uint64 → expr.IntegerValue (a uint or uint64 above
+//     math.MaxInt64 wraps to a negative int64)
+//   - float32, float64           → expr.FloatValue
+//   - string                     → expr.StringValue
+//   - a named type whose underlying type is one of the scalars above (for
+//     example `type Label string`) → the same value as its underlying type
+//   - time.Time                  → expr.DateTimeValue, keeping the instant and
+//     the location (the monotonic clock reading is dropped)
+//   - time.Duration              → expr.DurationValue of seconds and nanoseconds
+//   - expr.Value (including the expr temporal values the engine returns) →
+//     passed through unchanged
+//   - any slice or array, []any included → expr.ListValue (recursively converted)
+//   - any map with string keys, map[string]any included → expr.MapValue
+//     (recursively converted)
+//   - a non-nil pointer          → the value it points to
 //
-// Returns an error wrapping [ErrUnsupportedParamType] for any value whose Go
-// type is not in the list above.
+// Returns an error wrapping [ErrUnsupportedParamType] for any other value: a
+// slice or array of a uint8-kind element, []byte and [N]byte included (Cypher
+// has no bytes value), a map whose key type is not a
+// string kind, and a channel, function, struct (other than time.Time),
+// complex number, uintptr or unsafe pointer. Returns an error wrapping
+// [ErrParamNestedTooDeep] when containers or pointers nest more than 32 levels.
 func BindParams(params map[string]any) (map[string]expr.Value, error) {
 	if len(params) == 0 {
 		return nil, nil
@@ -5409,6 +5422,15 @@ func bindAnyDepth(v any, depth int) (expr.Value, error) {
 		return expr.BoolValue(t), nil
 	case string:
 		return expr.StringValue(t), nil
+	case time.Time:
+		// A Go time.Time is a zoned instant: DateTime, as the official drivers map
+		// it (rmp #2200). Round(0) drops the monotonic reading, which is process
+		// local and would make two equal instants compare unequal.
+		return expr.DateTimeValue{T: t.Round(0)}, nil
+	case time.Duration:
+		// Matched before the reflection fallback, which would otherwise bind this
+		// named int64 as an INTEGER of nanoseconds.
+		return expr.NewDuration(0, 0, int64(t/time.Second), int32(t%time.Second)), nil
 	case []any:
 		list := make(expr.ListValue, len(t))
 		for i, elem := range t {
@@ -5504,6 +5526,19 @@ func bindReflect(v any, depth int) (expr.Value, error) {
 			return expr.Null, nil
 		}
 		return bindReflectElem(rv.Elem(), depth+1)
+	// A named scalar type (`type Label string`, `type Score float32`) binds as its
+	// underlying type (rmp #2200). The concrete type switch in [bindAnyDepth] only
+	// matches the unnamed types, so these arrive here.
+	case reflect.Bool:
+		return expr.BoolValue(rv.Bool()), nil
+	case reflect.String:
+		return expr.StringValue(rv.String()), nil
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return expr.IntegerValue(rv.Int()), nil
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return expr.IntegerValue(int64(rv.Uint())), nil // documented wrap, as for the unnamed uint64
+	case reflect.Float32, reflect.Float64:
+		return expr.FloatValue(rv.Float()), nil
 	default:
 		return nil, fmt.Errorf("%w %T", ErrUnsupportedParamType, v)
 	}
@@ -15440,9 +15475,19 @@ func decodeTemporalString(s string) (expr.Value, bool) {
 		if v, err := expr.ParseLocalDateTime(body); err == nil {
 			return v, true
 		}
+		if b, ok := legacyExpandedYearBody(body); ok {
+			if v, err := expr.ParseLocalDateTime(b); err == nil {
+				return v, true
+			}
+		}
 	case 0x03:
 		if v, err := expr.ParseDateTime(body); err == nil {
 			return v, true
+		}
+		if b, ok := legacyExpandedYearBody(body); ok {
+			if v, err := expr.ParseDateTime(b); err == nil {
+				return v, true
+			}
 		}
 	case 0x04:
 		if v, err := expr.ParseLocalTime(body); err == nil {
@@ -15458,6 +15503,22 @@ func decodeTemporalString(s string) (expr.Value, bool) {
 		}
 	}
 	return nil, false
+}
+
+// legacyExpandedYearBody returns body with an ISO-8601 expanded-year sign prepended when it starts
+// with five or more digits followed by '-'. Before rmp #3185 a LocalDateTime or
+// DateTime with a year above 9999 was stored without that sign, which the
+// parsers reject; this lets such previously stored values read back as the
+// temporal they are.
+func legacyExpandedYearBody(body string) (string, bool) {
+	n := 0
+	for n < len(body) && body[n] >= '0' && body[n] <= '9' {
+		n++
+	}
+	if n < 5 || n >= len(body) || body[n] != '-' {
+		return "", false
+	}
+	return "+" + body, true
 }
 
 // buildUnwindOperator builds the physical Unwind operator from the IR node.

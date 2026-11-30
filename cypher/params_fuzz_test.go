@@ -65,13 +65,16 @@ func fzLeaf(v any) fzNode { return fzNode{typed: v, boxed: v} }
 // fzGen draws one parameter tree from c. depth is the generator's own recursion
 // depth, used only to bound it.
 func fzGen(c *fuzzconsume.Consumer, depth int) fzNode {
-	const kinds = 23
+	const kinds = 26
 	k := c.Intn(kinds)
-	if depth >= fzMaxGenDepth && k >= 11 && k != 22 {
+	if depth >= fzMaxGenDepth && k >= 11 && k <= 21 {
 		k %= 11 // scalars only below the generator bound
 	}
 	if k < 11 {
 		return fzLeafOf(c, k)
+	}
+	if k >= 23 {
+		return fzGoLeaf(c, k)
 	}
 	switch k {
 	case 11: // []any
@@ -277,6 +280,48 @@ func fzLeafOf(c *fuzzconsume.Consumer, k int) fzNode {
 		default:
 			// An expr container passes through BindParams unchanged and untraversed.
 			return fzLeaf(expr.ListValue{expr.IntegerValue(c.Int64()), expr.Null})
+		}
+	}
+}
+
+// Named scalar types: each must bind exactly as its underlying type.
+type (
+	fzLabel string
+	fzScore float32
+	fzFlag  bool
+	fzLevel int16
+)
+
+// fzGoLeaf draws a Go-native leaf the binder maps by type (rmp #2200): a
+// time.Time (DateTime), a time.Duration (Duration), or a named scalar. Its boxed
+// twin is the value the binder must treat it as.
+func fzGoLeaf(c *fuzzconsume.Consumer, k int) fzNode {
+	switch k {
+	case 23:
+		off := (c.Intn(145) - 72) * 15 * 60
+		loc := time.UTC
+		if off != 0 {
+			loc = time.FixedZone("", off)
+		}
+		tm := time.Unix(int64(int32(c.Uint32()))*int64(c.Intn(64)+1), int64(c.Uint32()%1_000_000_000)).In(loc)
+		return fzNode{typed: tm, boxed: expr.DateTimeValue{T: tm}}
+	case 24:
+		d := time.Duration(c.Int64())
+		return fzNode{typed: d, boxed: expr.NewDuration(0, 0, int64(d/time.Second), int32(d%time.Second))}
+	default:
+		switch c.Intn(4) {
+		case 0:
+			s := c.String(8)
+			return fzNode{typed: fzLabel(s), boxed: s}
+		case 1:
+			f := math.Float32frombits(c.Uint32())
+			return fzNode{typed: fzScore(f), boxed: f}
+		case 2:
+			b := c.Bool()
+			return fzNode{typed: fzFlag(b), boxed: b}
+		default:
+			n := int16(c.Uint16())
+			return fzNode{typed: fzLevel(n), boxed: n}
 		}
 	}
 }
@@ -588,40 +633,31 @@ func FuzzParams(f *testing.F) {
 		// A refused property value is legitimate (maps and heterogeneous lists are
 		// not storable); an ACCEPTED one must read back unchanged.
 		got, ok = fzScalar(t, res, err, qStore)
-		if ok && !fzIdentical(got, typedBound) && !fzKnownTaggedStringDefect(typedBound) {
+		if ok && !fzIdentical(got, typedBound) && !fzKnownTagCollision(typedBound) {
 			t.Fatalf("stored %v (%T), read back %v (%T)", typedBound, typedBound, got, got)
 		}
 	})
 }
 
-// fzKnownTaggedStringDefect reports whether v holds a value that the property
-// store is KNOWN to corrupt, as found by this target (rmp #3041 comment log).
-// The store keeps temporals as strings tagged with a leading 0x01..0x06 byte, so
-//
-//   - a LocalDateTime or DateTime whose year is above 9999 reads back as the
-//     tagged string, because the decoder cannot parse a five-digit year; and
-//   - a string whose first byte is 0x01..0x06 reads back as a temporal (or as
-//     itself when its body does not parse), because it collides with the tags.
-//
-// The store invariant excludes exactly these cases so the target keeps exploring
-// past them; delete this exclusion together with the defects' fix.
-func fzKnownTaggedStringDefect(v expr.Value) bool {
+// fzKnownTagCollision reports whether v holds a string whose first byte is
+// 0x01..0x06. The property store keeps temporals as strings tagged with such a
+// byte, so a user string with that prefix reads back as a temporal (or as itself
+// when its body does not parse) — the KNOWN defect rmp #3186, found by this
+// target. The store invariant excludes exactly that case so the target keeps
+// exploring past it; delete this exclusion together with the fix.
+func fzKnownTagCollision(v expr.Value) bool {
 	switch x := v.(type) {
-	case expr.LocalDateTimeValue:
-		return x.T.Year() > 9999
-	case expr.DateTimeValue:
-		return x.T.Year() > 9999
 	case expr.StringValue:
 		return len(x) > 0 && x[0] >= 0x01 && x[0] <= 0x06
 	case expr.ListValue:
 		for _, e := range x {
-			if fzKnownTaggedStringDefect(e) {
+			if fzKnownTagCollision(e) {
 				return true
 			}
 		}
 	case expr.MapValue:
 		for _, e := range x {
-			if fzKnownTaggedStringDefect(e) {
+			if fzKnownTagCollision(e) {
 				return true
 			}
 		}

@@ -385,9 +385,19 @@ func decodeTemporalBinding(s string) (expr.Value, bool) {
 		if v, err := expr.ParseLocalDateTime(body); err == nil {
 			return v, true
 		}
+		if b, ok := legacyExpandedYearBody(body); ok {
+			if v, err := expr.ParseLocalDateTime(b); err == nil {
+				return v, true
+			}
+		}
 	case 0x03:
 		if v, err := expr.ParseDateTime(body); err == nil {
 			return v, true
+		}
+		if b, ok := legacyExpandedYearBody(body); ok {
+			if v, err := expr.ParseDateTime(b); err == nil {
+				return v, true
+			}
 		}
 	case 0x04:
 		if v, err := expr.ParseLocalTime(body); err == nil {
@@ -403,4 +413,20 @@ func decodeTemporalBinding(s string) (expr.Value, bool) {
 		}
 	}
 	return nil, false
+}
+
+// legacyExpandedYearBody returns body with an ISO-8601 expanded-year sign prepended when it starts
+// with five or more digits followed by '-'. Before rmp #3185 a LocalDateTime or
+// DateTime with a year above 9999 was stored without that sign, which the
+// parsers reject; this lets such previously stored values read back as the
+// temporal they are.
+func legacyExpandedYearBody(body string) (string, bool) {
+	n := 0
+	for n < len(body) && body[n] >= '0' && body[n] <= '9' {
+		n++
+	}
+	if n < 5 || n >= len(body) || body[n] != '-' {
+		return "", false
+	}
+	return "+" + body, true
 }

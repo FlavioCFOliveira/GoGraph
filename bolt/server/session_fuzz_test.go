@@ -46,7 +46,6 @@ import (
 	"errors"
 	"log/slog"
 	"math"
-	"strings"
 	"testing"
 	"time"
 
@@ -156,10 +155,34 @@ func fzParam(c *fuzzconsume.Consumer, depth int) packstream.Value {
 			m[c.String(4)] = fzParam(c, depth+1)
 		}
 		return m
-	case 8: // a temporal or spatial Struct as a driver would send it
-		return packstream.Struct{Tag: "DTtEXYfi"[c.Intn(8)], Fields: []packstream.Value{c.Int64()}}
+	case 8: // a temporal or spatial Struct as a driver would send it, or a malformed one
+		if c.Bool() {
+			return exprValueToPackstream(fzTemporalValue(c), uint8(4+c.Intn(2)))
+		}
+		return packstream.Struct{Tag: "DTtEXYfidIF"[c.Intn(11)], Fields: []packstream.Value{c.Int64()}}
 	default:
 		return expr.IntegerValue(c.Int64()) // not a decoder type; must still be handled
+	}
+}
+
+// fzTemporalValue draws a well-formed expr temporal through its constructor.
+func fzTemporalValue(c *fuzzconsume.Consumer) expr.Value {
+	year := int(int16(c.Uint16()))
+	h, mi, s, ns := c.Intn(24), c.Intn(60), c.Intn(60), int(c.Uint32()%1_000_000_000)
+	off := (c.Intn(145) - 72) * 15 * 60
+	switch c.Intn(6) {
+	case 0:
+		return expr.NewDate(year, c.Intn(12)+1, c.Intn(28)+1)
+	case 1:
+		return expr.NewLocalTime(h, mi, s, ns)
+	case 2:
+		return expr.NewTime(h, mi, s, ns, off)
+	case 3:
+		return expr.NewLocalDateTime(year, c.Intn(12)+1, c.Intn(28)+1, h, mi, s, ns)
+	case 4:
+		return expr.NewDateTime(year, c.Intn(12)+1, c.Intn(28)+1, h, mi, s, ns, time.FixedZone("", off))
+	default:
+		return expr.NewDuration(int64(int32(c.Uint32())), int64(int32(c.Uint32())), int64(int32(c.Uint32())), int32(c.Uint32()%1_000_000_000))
 	}
 }
 
@@ -265,17 +288,6 @@ func fzMessage(c *fuzzconsume.Consumer) (any, int) {
 	}
 }
 
-// fzKnownBeginModeDefect reports whether f is the FAILURE of a BEGIN refused for
-// an unsupported access mode, which is KNOWN to leave the session in READY
-// instead of FAILED, as found by this target (rmp #3041 comment log): a pipelined
-// RUN then executes in autocommit. Invariant 4 excludes exactly that case so the
-// target keeps exploring past it; delete this exclusion together with the fix.
-func fzKnownBeginModeDefect(msg any, f *proto.Failure, prev, next State) bool {
-	_, begin := msg.(*proto.Begin)
-	return begin && prev == StateReady && next == StateReady &&
-		f.Code == "Neo.ClientError.Request.Invalid" && strings.HasPrefix(f.Message, "unsupported access mode")
-}
-
 // fzStreaming reports whether st holds an open cursor.
 func fzStreaming(st State) bool { return st == StateStreaming || st == StateTxStreaming }
 
@@ -378,7 +390,7 @@ func fzCheckResponse(t *testing.T, sess *Session, msg any, prev State, prevAuth,
 		if len(resp) > 1 {
 			t.Fatalf("%T in %s: RECORDs before a FAILURE", msg, prev)
 		}
-		if next != StateFailed && next != StateDefunct && !fzKnownBeginModeDefect(msg, r, prev, next) {
+		if next != StateFailed && next != StateDefunct {
 			t.Fatalf("%T in %s: FAILURE %s left the session in %s, want FAILED or DEFUNCT", msg, prev, r.Code, next)
 		}
 	case *proto.Ignored:

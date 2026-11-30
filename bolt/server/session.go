@@ -1234,6 +1234,10 @@ func (s *Session) handleRun(ctx context.Context, m *proto.Run) ([]any, error) {
 	// conversion fails to compile (flagging the maintainer) if Value ever stops
 	// being an alias.
 	params := map[string]any(m.Parameters)
+	// Temporal parameters arrive as PackStream Structs, which BindParams does not
+	// know; convert them to expr temporals first (rmp #2200). In place, for the
+	// same ownership reasons as above.
+	decodeTemporalParams(m.Parameters)
 
 	var (
 		result *cypher.Result
@@ -1640,11 +1644,14 @@ func (s *Session) handleBegin(ctx context.Context, m *proto.Begin) ([]any, error
 		return s.failTransition(m)
 	}
 	// Nested BEGIN (txActive already true) must be rejected.
+	// Every refusal below enters FAILED through failWith (rmp #3187): a driver
+	// pipelines BEGIN, RUN and PULL, and a refused BEGIN that left the session in
+	// READY let the RUN execute and commit in autocommit, outside the transaction
+	// the client asked for. FAILED makes that RUN IGNORED until RESET. The
+	// transaction-quota refusal further down does the same.
 	if s.txActive {
-		return []any{&proto.Failure{
-			Code:    "Neo.ClientError.Statement.SemanticError",
-			Message: "nested transactions are not supported",
-		}}, nil
+		return s.failWith("Neo.ClientError.Statement.SemanticError",
+			"nested transactions are not supported"), nil
 	}
 
 	// Log incoming bookmarks for observability.
@@ -1714,10 +1721,7 @@ func (s *Session) handleBegin(ctx context.Context, m *proto.Begin) ([]any, error
 		case isStr && modeStr == boltAccessModeWrite:
 			mode = boltAccessModeWrite
 		default:
-			return []any{&proto.Failure{
-				Code:    "Neo.ClientError.Request.Invalid",
-				Message: unsupportedAccessModeMessage(v),
-			}}, nil
+			return s.failWith("Neo.ClientError.Request.Invalid", unsupportedAccessModeMessage(v)), nil
 		}
 	}
 
@@ -1762,36 +1766,22 @@ func (s *Session) handleBegin(ctx context.Context, m *proto.Begin) ([]any, error
 		incCounter(metricTxQuotaRejected)
 		s.log.Warn("bolt: BEGIN refused; principal is at its open-transaction cap",
 			slog.String("session", s.id), slog.String("err", qerr.Error()))
-		// THE SESSION DELIBERATELY STAYS IN READY, and the code is deliberately
-		// TRANSIENT (rmp #2561).
+		// The refusal ENTERS FAILED, like every other BEGIN refusal (rmp #3187,
+		// superseding rmp #2561's READY). A driver pipelines BEGIN, RUN and PULL; a
+		// refusal that left the session in READY let the RUN execute and commit in
+		// autocommit, outside the transaction the client asked for. In FAILED that
+		// RUN is IGNORED, and the retry costs the client one RESET.
 		//
-		// A cap is back-pressure, not a protocol error: the slot frees when some
-		// other transaction of this principal closes, so retrying the same BEGIN is
-		// exactly the right response and a RESET round trip to earn the right to
-		// retry would be pure cost. That is why this path returns before the
-		// [Transition] call below and does NOT go through [Session.enterFailed],
-		// unlike the newTx failure a few lines above — that one is a genuine
-		// failure to open a transaction and FAILED is right for it.
-		//
-		// The two adjacent paths therefore differ ON PURPOSE. Until rmp #2561 they
-		// differed by accident: this branch simply returned early, nothing said so,
-		// and no test asserted the resulting state at any level.
-		//
-		// The code is Neo4j's own, and the previous one was not:
-		// Neo.ClientError.General.LimitExceeded does not exist in Neo4j's status
-		// codes at all, and its ClientError class tells a driver the request is
-		// wrong and must not be retried — the opposite of what a cap wants.
-		// Neo.TransientError.Transaction.MaximumTransactionLimitReached is real and
-		// means exactly this ("unable to start new transaction since the maximum
-		// number of concurrently executing transactions is reached"), and its
-		// Transient class is what makes a driver retry.
-		//
-		// The in-flight CURSOR cap keeps LimitExceeded: it is a different limit,
-		// reached inside one transaction, and it is not this ticket's subject.
-		return []any{&proto.Failure{
-			Code:    txQuotaRefusalCode,
-			Message: qerr.Error(),
-		}}, nil
+		// The code stays TRANSIENT (rmp #2561): a cap is back-pressure that frees
+		// itself when another of the principal's transactions closes, so a driver
+		// must retry. Neo.TransientError.Transaction.MaximumTransactionLimitReached is
+		// Neo4j's own code for exactly this ("unable to start new transaction since
+		// the maximum number of concurrently executing transactions is reached");
+		// Neo.ClientError.General.LimitExceeded, used before, does not exist in Neo4j
+		// and its ClientError class tells a driver NOT to retry. The in-flight CURSOR
+		// cap keeps LimitExceeded: it is a different limit, reached inside one
+		// transaction.
+		return s.failWith(txQuotaRefusalCode, qerr.Error()), nil
 	}
 
 	next, transErr := Transition(s.state, m, true)
