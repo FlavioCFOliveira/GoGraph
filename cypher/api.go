@@ -2562,7 +2562,9 @@ type pinnedView struct{ snap *lpg.Snapshot }
 // observe its own writes runs its statements through a [Session]
 // ([Engine.NewSession]), which waits for the frontier to reach its latest commit
 // before taking the next snapshot.
-func (e *Engine) Run(ctx context.Context, query string, params map[string]expr.Value) (*Result, error) {
+func (e *Engine) Run(ctx context.Context, query string, params map[string]expr.Value) (res *Result, err error) {
+	q := beginQuery(queryAPIRun)
+	defer func() { q.end(res, err) }()
 	return e.runRead(ctx, query, params, nil)
 }
 
@@ -20909,6 +20911,8 @@ func (e *Engine) RunInTx(ctx context.Context, query string, params map[string]ex
 // commit's instant onto it, which is what makes the caller's NEXT operation wait for
 // the frontier to reach it (rmp #2329). See [Session].
 func (e *Engine) runInTxSession(ctx context.Context, sess *lpg.Session[string, float64], query string, params map[string]expr.Value) (res *Result, err error) {
+	q := beginQuery(queryAPIRunInTx)
+	defer func() { q.end(res, err) }()
 	return e.runInTxSessionProfiled(ctx, sess, query, params, false)
 }
 

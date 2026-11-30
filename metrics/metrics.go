@@ -34,6 +34,14 @@
 //
 //	metrics.SetBackend(&myBackend{})
 //
+// # Labels
+//
+// A backend that also implements [LabelledBackend] receives labelled series
+// (for example cypher.query.completed{api="run"}); [Registry] does. A backend
+// that implements only [Backend] receives the same emissions under the bare
+// family name, with counter deltas and latency samples aggregated across label
+// values. Build a [Labels] value with [NewLabels].
+//
 // [SetBackend](nil) restores the no-op default. Backend swaps are
 // lock-free (atomic.Pointer), so a single global swap is safe even
 // under concurrent load.
@@ -56,6 +64,24 @@ import (
 // It is identical to internal/metrics.Backend; the type alias ensures
 // that values of either type are interchangeable without conversion.
 type Backend = internalmetrics.Backend
+
+// LabelledBackend is the optional extension a [Backend] implements to record
+// labelled series. It is identical to internal/metrics.LabelledBackend.
+type LabelledBackend = internalmetrics.LabelledBackend
+
+// Label is one name/value dimension of a labelled series. It is identical to
+// internal/metrics.Label.
+type Label = internalmetrics.Label
+
+// Labels is an immutable, ordered label set identifying one series of a
+// family; safe for concurrent use. It is identical to internal/metrics.Labels.
+type Labels = internalmetrics.Labels
+
+// NewLabels returns the label set holding pairs, sorted by name; when a name
+// repeats, the last occurrence wins. See internal/metrics.NewLabels.
+func NewLabels(pairs ...Label) Labels {
+	return internalmetrics.NewLabels(pairs...)
+}
 
 // SetBackend swaps the global metrics sink used by all GoGraph
 // blocking APIs. Pass nil to restore the no-op default.

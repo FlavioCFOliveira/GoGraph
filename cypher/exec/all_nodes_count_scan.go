@@ -49,6 +49,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
+	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
 // liveNodeCounter is the fast path a [nodeWalker] may implement to report the exact
@@ -98,6 +99,7 @@ func (op *AllNodesCountScan) Init(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	metrics.IncCounter(metricAllNodesCountEngage, 1)
 	if lc, ok := op.g.(liveNodeCounter); ok {
 		if n, ok := lc.LiveNodeCount(); ok {
 			op.count = n
@@ -105,6 +107,7 @@ func (op *AllNodesCountScan) Init(ctx context.Context) error {
 		}
 	}
 	// Fallback: count live node IDs by a single walk. Identical result, O(N) once.
+	metrics.IncCounter(metricAllNodesCountFallback, 1)
 	// The walk honours ctx cancellation every 4096 nodes, matching AllNodesScan.
 	var n int64
 	var cancelled bool

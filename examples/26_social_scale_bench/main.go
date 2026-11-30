@@ -1571,21 +1571,55 @@ type colProfile struct {
 	bytes   uint64
 	rows    int
 	batches uint64
+	// engage holds the persistent engagement counters (rmp #2123) the execution
+	// moved: one per columnar operator that took its column-major path.
+	aggEngage, expandEngage, joinEngage uint64
 }
 
 // colBackend is the metrics sink the columnar exercise installs for the duration
-// of its measurements. It records only the columnar-filter batch counter the exec
-// package increments once per columnar FillChunk batch, so the exercise can prove
-// the columnar Expand+Filter chain actually engaged (batch counter > 0) rather
-// than silently falling back to the boxed row path. The name mirrors the exec
-// package's unexported constant; a rename there would make this read zero, which
-// the "engaged" assertion in the regression test would catch.
-type colBackend struct{ filterBatches atomic.Uint64 }
+// of its measurements. It records the columnar-filter batch counter the exec
+// package increments once per columnar FillChunk batch, and the persistent
+// engagement counters of the columnar aggregation, Expand and hash join
+// (cypher.exec.<op>.engage, rmp #2123), so the exercise proves each columnar
+// operator actually engaged — and that its row-path baseline did not — from the
+// module's own telemetry rather than from the allocation delta alone. The names
+// mirror the exec package's unexported constants; a rename there would make these
+// read zero, which the "engaged" assertions in the regression test would catch.
+type colBackend struct {
+	filterBatches atomic.Uint64
+	aggEngage     atomic.Uint64
+	expandEngage  atomic.Uint64
+	joinEngage    atomic.Uint64
+}
 
 func (c *colBackend) IncCounter(name string, delta uint64) {
-	if name == "cypher.exec.columnar_filter.batch" {
+	switch name {
+	case "cypher.exec.columnar_filter.batch":
 		c.filterBatches.Add(delta)
+	case "cypher.exec.columnar_agg.engage":
+		c.aggEngage.Add(delta)
+	case "cypher.exec.columnar_expand.engage":
+		c.expandEngage.Add(delta)
+	case "cypher.exec.columnar_hashjoin.engage":
+		c.joinEngage.Add(delta)
 	}
+}
+
+// reset zeroes every recorded counter before a measured execution.
+func (c *colBackend) reset() {
+	c.filterBatches.Store(0)
+	c.aggEngage.Store(0)
+	c.expandEngage.Store(0)
+	c.joinEngage.Store(0)
+}
+
+// profile fills p's counter fields from what the measured execution recorded.
+func (c *colBackend) profile(p colProfile) colProfile {
+	p.batches = c.filterBatches.Load()
+	p.aggEngage = c.aggEngage.Load()
+	p.expandEngage = c.expandEngage.Load()
+	p.joinEngage = c.joinEngage.Load()
+	return p
 }
 func (c *colBackend) ObserveLatency(string, time.Duration) {}
 
@@ -1698,6 +1732,8 @@ func columnarAggExercise(ctx context.Context, eng *cypher.Engine, be *colBackend
 
 	fmt.Fprintf(w, "# columnar.agg.groups=%d\n", len(colGroups))
 	fmt.Fprintf(w, "# columnar.agg.members_total=%d\n", total)
+	fmt.Fprintf(w, "# columnar.agg.col_engage=%d\n", colP.aggEngage)
+	fmt.Fprintf(w, "# columnar.agg.row_engage=%d\n", rowP.aggEngage)
 	fmt.Fprintf(w, "# columnar.agg.col_mallocs=%d\n", colP.mallocs)
 	fmt.Fprintf(w, "# columnar.agg.row_mallocs=%d\n", rowP.mallocs)
 	fmt.Fprintf(w, "# columnar.agg.col_bytes=%d\n", colP.bytes)
@@ -1739,6 +1775,8 @@ func columnarFilterExercise(ctx context.Context, eng *cypher.Engine, be *colBack
 	fmt.Fprintf(w, "# columnar.filter.rows=%d\n", colP.rows)
 	fmt.Fprintf(w, "# columnar.filter.col_batches=%d\n", colP.batches)
 	fmt.Fprintf(w, "# columnar.filter.row_batches=%d\n", rowP.batches)
+	fmt.Fprintf(w, "# columnar.expand.col_engage=%d\n", colP.expandEngage)
+	fmt.Fprintf(w, "# columnar.expand.row_engage=%d\n", rowP.expandEngage)
 	fmt.Fprintf(w, "# columnar.filter.col_mallocs=%d\n", colP.mallocs)
 	fmt.Fprintf(w, "# columnar.filter.row_mallocs=%d\n", rowP.mallocs)
 	fmt.Fprintf(w, "# columnar.filter.col_bytes=%d\n", colP.bytes)
@@ -1772,6 +1810,8 @@ func columnarJoinExercise(ctx context.Context, eng, engNL *cypher.Engine, be *co
 	}
 
 	fmt.Fprintf(w, "# columnar.hashjoin.pairs=%d\n", colPairs)
+	fmt.Fprintf(w, "# columnar.hashjoin.col_engage=%d\n", colP.joinEngage)
+	fmt.Fprintf(w, "# columnar.hashjoin.nested_engage=%d\n", nlP.joinEngage)
 	fmt.Fprintf(w, "# columnar.hashjoin.col_mallocs=%d\n", colP.mallocs)
 	fmt.Fprintf(w, "# columnar.hashjoin.nested_mallocs=%d\n", nlP.mallocs)
 	fmt.Fprintf(w, "# columnar.hashjoin.col_bytes=%d\n", colP.bytes)
@@ -1791,7 +1831,7 @@ func colCountMeasure(ctx context.Context, eng *cypher.Engine, be *colBackend, qu
 			return 0, colProfile{}, err
 		}
 	}
-	be.filterBatches.Store(0)
+	be.reset()
 	var m0, m1 runtime.MemStats
 	runtime.ReadMemStats(&m0)
 	val, _, err := scalarCount(ctx, eng, query, nil)
@@ -1799,12 +1839,11 @@ func colCountMeasure(ctx context.Context, eng *cypher.Engine, be *colBackend, qu
 	if err != nil {
 		return 0, colProfile{}, err
 	}
-	return val, colProfile{
+	return val, be.profile(colProfile{
 		mallocs: m1.Mallocs - m0.Mallocs,
 		bytes:   m1.TotalAlloc - m0.TotalAlloc,
 		rows:    1,
-		batches: be.filterBatches.Load(),
-	}, nil
+	}), nil
 }
 
 // colMeasure warms query on eng (populating the plan cache so the measured run
@@ -1818,7 +1857,7 @@ func colMeasure(ctx context.Context, eng *cypher.Engine, be *colBackend, query s
 	if _, err := colDrainCount(ctx, eng, query, params); err != nil { // warm the plan cache
 		return colProfile{}, err
 	}
-	be.filterBatches.Store(0)
+	be.reset()
 	var m0, m1 runtime.MemStats
 	runtime.ReadMemStats(&m0)
 	rows, err := colDrainCount(ctx, eng, query, params)
@@ -1826,12 +1865,11 @@ func colMeasure(ctx context.Context, eng *cypher.Engine, be *colBackend, query s
 	if err != nil {
 		return colProfile{}, err
 	}
-	return colProfile{
+	return be.profile(colProfile{
 		mallocs: m1.Mallocs - m0.Mallocs,
 		bytes:   m1.TotalAlloc - m0.TotalAlloc,
 		rows:    rows,
-		batches: be.filterBatches.Load(),
-	}, nil
+	}), nil
 }
 
 // colDrainCount runs query and drains it to completion via Next, returning the row

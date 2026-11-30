@@ -134,6 +134,15 @@ type planCacheShard struct {
 //   - cypher.plan_cache.evictions
 //   - cypher.plan_cache.invalidations
 //
+// Utilisation is published as two gauges (rmp #2201): cypher.plan_cache.size,
+// the number of cached plans, and cypher.plan_cache.capacity, the configured
+// total bound. Both are published on every change of size — an install, a
+// clear — never on a hit, so the warm lookup path pays nothing for them. size is
+// an exact atomic count maintained beside the shard mutations; a gauge write
+// that loses a race with a concurrent one may briefly show the neighbouring
+// value until the next change. The gauges are process-wide: with several
+// engines in one process they show the most recent writer's cache.
+//
 // On the default no-op metrics backend the cost is two atomic loads
 // per event. The events are emitted OUTSIDE the shard mutex: the counter
 // is still incremented exactly once per lookup, but the work no longer
@@ -159,6 +168,13 @@ type planCache struct {
 	mask   uint64
 	cap    int
 	gen    atomic.Uint64 // advanced by every clear; see the section above
+	size   atomic.Int64  // cached entries across every shard; see Metrics above
+}
+
+// publishSize records the cache's utilisation gauges after a change of size.
+func (c *planCache) publishSize(n int64) {
+	metrics.SetGauge("cypher.plan_cache.size", float64(n))
+	metrics.SetGauge("cypher.plan_cache.capacity", float64(c.cap))
 }
 
 // newPlanCache constructs a planCache with the given capacity and the
@@ -287,10 +303,17 @@ func (c *planCache) loadOrStoreAt(key string, entry *planCacheEntry, gen uint64)
 	}
 	n := &planCacheNode{key: key, value: entry}
 	s.by[key] = s.ll.PushFront(n)
+	var size int64
+	if evicted {
+		size = c.size.Load() // one out, one in
+	} else {
+		size = c.size.Add(1)
+	}
 	s.mu.Unlock()
 	if evicted {
 		metrics.IncCounter("cypher.plan_cache.evictions", 1)
 	}
+	c.publishSize(size)
 	return entry, false
 }
 
@@ -332,11 +355,14 @@ func (c *planCache) clear() {
 	for i := range c.shards {
 		c.shards[i].mu.Lock()
 	}
+	removed := 0
 	for i := range c.shards {
 		s := &c.shards[i]
+		removed += s.ll.Len()
 		s.ll.Init()
 		clear(s.by)
 	}
+	size := c.size.Add(-int64(removed))
 	// Advanced while every shard mutex is still held, so no loadOrStoreAt can
 	// install an entry compiled under the old generation after this clear.
 	c.gen.Add(1)
@@ -344,6 +370,7 @@ func (c *planCache) clear() {
 		c.shards[i].mu.Unlock()
 	}
 	metrics.IncCounter("cypher.plan_cache.invalidations", 1)
+	c.publishSize(size)
 }
 
 // Len returns the current number of cached entries across every shard.

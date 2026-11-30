@@ -101,6 +101,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
+	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
 // AggReducerKind identifies the deterministic, byte-identical-to-serial combine a
@@ -295,6 +296,10 @@ func (op *ParallelAggregateScan) Init(ctx context.Context) error {
 
 	nWorkers := op.gov.Enter(len(morsels))
 	op.entered = true
+	metrics.IncCounter(metricParallelAggregateEngage, 1)
+	if nWorkers == 1 {
+		metrics.IncCounter(metricParallelAggregateSerial, 1)
+	}
 
 	// Budget==1 inline-serial short-circuit (#2115): run the lone governed worker
 	// synchronously on the calling goroutine — no goroutine, no work channel, no

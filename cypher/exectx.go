@@ -618,6 +618,10 @@ func (e *Engine) beginReadTxSession(ctx context.Context, sess *lpg.Session[strin
 // rolled back, or if ctx (the BeginTx context) is already done.
 func (tx *ExplicitTx) Exec(query string, params map[string]expr.Value) (res *Result, err error) {
 	defer cmetrics.Time("cypher.ExplicitTx.Exec").Stop()
+	// Registered before the panic boundary below, so it runs after it on unwind
+	// and observes the error a recovered panic sets.
+	q := beginQuery(queryAPIExplicitTx)
+	defer func() { q.end(res, err) }()
 	if tx.finished {
 		return nil, ErrTxFinished
 	}
@@ -664,7 +668,9 @@ func (tx *ExplicitTx) Exec(query string, params map[string]expr.Value) (res *Res
 	// engine's concurrent read path (its own snapshot); they touch neither this
 	// transaction's writer lock, WAL, nor undo log.
 	if ir.IsShow(query) {
-		return tx.eng.Run(tx.ctx, query, params)
+		// runRead with a nil view IS Engine.Run; calling it directly keeps the
+		// statement counted once, as this Exec, in the query-level series.
+		return tx.eng.runRead(tx.ctx, query, params, nil)
 	}
 	// Other DDL is not transactional: reject it inside an explicit transaction
 	// rather than silently autocommitting a schema change in the middle of a tx.

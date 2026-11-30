@@ -543,6 +543,7 @@ func (c *Checkpointer[N, W]) TriggerCtx(ctx context.Context) error {
 	select {
 	case c.triggerCh <- done:
 		// Submitted; now wait for the result.
+		publishTriggerQueue(c.triggerCh)
 	case <-c.stoppedCh:
 		metrics.IncCounter("store.checkpoint.TriggerCtx.errors", 1)
 		return ErrCheckpointerStopped
@@ -623,6 +624,7 @@ func (c *Checkpointer[N, W]) loop(ctx context.Context) {
 		case <-c.stopCh:
 			return
 		case done := <-c.triggerCh:
+			publishTriggerQueue(c.triggerCh)
 			err := c.runCheckpoint()
 			lastFire = c.clk.Now()
 			done <- err
@@ -1269,4 +1271,19 @@ func (c *Checkpointer[N, W]) snapshotIsSelfSufficient(dir string, needConstraint
 		return false, fmt.Errorf("checkpoint: read snapshot manifest: %w", err)
 	}
 	return snapshot.SelfSufficient(m.Files, needConstraints, needIndexes), nil
+}
+
+// Utilisation gauges of the manual-trigger queue (rmp #2201): depth is the
+// number of Trigger requests buffered and not yet taken by the loop, capacity
+// its bound. Published on every submission and every take; process-wide, so
+// several checkpointers in one process show the most recent writer's queue.
+const (
+	metricTriggerQueueDepth    = "store.checkpoint.trigger_queue.depth"
+	metricTriggerQueueCapacity = "store.checkpoint.trigger_queue.capacity"
+)
+
+// publishTriggerQueue records the trigger queue's occupancy.
+func publishTriggerQueue(ch chan chan error) {
+	metrics.SetGauge(metricTriggerQueueDepth, float64(len(ch)))
+	metrics.SetGauge(metricTriggerQueueCapacity, float64(cap(ch)))
 }

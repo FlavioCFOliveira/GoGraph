@@ -79,6 +79,27 @@ their request span, and it carries any added overhead unique to
 that wrapper. The two latency series remain comparable because the
 underlying work is the same.
 
+### Labelled series
+
+A bounded dimension of one event is carried as a **label**, not in the name
+(rmp #2201): `cypher.query.completed{api="run"}`, not
+`cypher.query.completed.run`. Label sets are built once at package
+initialisation from closed value sets fixed in code, so a labelled emission
+allocates nothing and the number of series a family can produce is bounded by
+construction; no label value is ever taken from request data.
+
+A backend opts into labelled series by implementing `metrics.LabelledBackend`
+(`IncCounterLabelled`, `ObserveLatencyLabelled`, `SetGaugeLabelled`); the
+bundled Prometheus registry does. A backend that implements only `Backend`
+receives every labelled emission under the bare family name: counter deltas and
+latency samples aggregate across label values, and a labelled gauge is
+last-writer-wins.
+
+Series published before labels existed keep their name-encoded dimensions
+(`bolt.server.HandleMessage.message.<type>`, `lpg.mvcc.conflicts.store.<store>`,
+`lpg.mvcc.chain_depth.bucket.<n>`): renaming a published series is an observable
+change and has not been made.
+
 ## Latency overhead
 
 Every wired call site pays a constant per-call cost determined by
@@ -309,6 +330,27 @@ a call records a single sample regardless of entry point (rmp #1524).
 | `store.wal.Encode`                  | Encode one frame to a writer.                                      |
 | `store.wal.Decode`                  | Decode one frame from a reader.                                    |
 
+### `store/csrfile`
+
+Source: `store/csrfile/metrics.go` (rmp #2532). `WriteToFileWith` records under
+`WriteToFile`, and `OpenWith` under `Open`: each is the same operation over a
+different filesystem seam. Nothing is counted on the read accessors (`Read`,
+`Vertices`, `Edges`, `WeightsRaw`, the `Weights*` views), which run inside a
+consumer's traversal loop.
+
+| Metric | Kind | Description |
+| --- | --- | --- |
+| `store.csrfile.WriteToFile` | histogram | One publish, entry to return. |
+| `store.csrfile.WriteToFile.errors` | counter | Publishes that returned an error. |
+| `store.csrfile.WriteToFile.failures{step}` | counter | The step a failed publish stopped at: `weight_kind`, `layout`, `create`, `truncate`, `write`, `sync`, `close`, `rename`, `parent_fsync`. Only `parent_fsync` is after the rename (`ErrPublishedNotDurable`: the new generation is visible). |
+| `store.csrfile.Open` | histogram | One open, entry to return. |
+| `store.csrfile.Open.errors` | counter | Opens that returned an error. |
+| `store.csrfile.Open.rejected{class}` | counter | Images refused by validation, by sentinel class: `header_too_short`, `bad_magic`, `unsupported_version`, `unsupported_byte_order`, `unknown_weight_kind`, `header_inconsistent`, `checksum`, `semantic`. |
+| `store.csrfile.Open.mmap_refused` | counter | Files the OS refused to map. |
+| `store.csrfile.SetHint{pattern}` | counter | Access hints requested: `default`, `sequential`, `random`, `will_need`, `dont_need`, `other`. |
+| `store.csrfile.SetHint.skipped` | counter | Hints on a byte-backed reader (the in-memory simulation backend), which has no mapping to advise. |
+| `store.csrfile.SetHint.errors` | counter | Hints that returned an error (a closed reader). |
+
 ### `store/snapshot`
 
 | Metric                                  | Description                                                    |
@@ -394,6 +436,41 @@ read a reopen's index work as one group. See "Recovery semantics" in
 | `cypher.Run`              | Full latency of `Engine.Run` (parse + plan + materialise) per query.            |
 | `cypher.RunInTx`          | Full latency of `Engine.RunInTx` (parse + plan + write-tx materialise).         |
 | `cypher.result.leaked`    | Count of `*Result` values collected by the GC without an explicit `Close` call. |
+
+Query-level series (`cypher/query_metrics.go`, rmp #2201), each labelled
+`api="run" | "run_in_tx" | "explicit_tx"` by the entry point the statement
+entered through. A statement is counted once: `Engine.Run`, `Session.Run` and
+the read route of `RunAny` count as `run`; `Engine.RunInTx`, `Session.RunInTx`
+and the write routes of `RunAny` / `RunInTxAny` as `run_in_tx`;
+`ExplicitTx.Exec` / `ExecAny` as `explicit_tx`. `Explain` and `Profile` are not
+queries. A parameter that `BindParams` refuses never reaches an entry point and
+is not counted.
+
+| Metric | Kind | Description |
+| --- | --- | --- |
+| `cypher.query.started{api}` | counter | Statements entered. |
+| `cypher.query.completed{api}` | counter | Statements that returned a `Result` whose `Err()` is nil. |
+| `cypher.query.failed{api}` | counter | Statements that returned an error, or a `Result` whose `Err()` is non-nil. `started = completed + failed` once nothing is in flight. |
+| `cypher.query.latency{api}` | histogram | Entry to return: parse, plan, execute and materialise. |
+| `cypher.query.rows{api}` | counter | Rows materialised by completed statements. |
+
+Operator engagement counters (`cypher/exec/engage_metrics.go`, rmp #2123). Each
+moves once per operator execution that took the path it names — never per row
+or batch — mirroring `cypher.exec.columnar_filter.batch`. A parallel operator
+over an empty input dispatches nothing and is not counted; each `.serial`
+counter is a subset of its `.engage` counter.
+
+| Counter | Description |
+| --- | --- |
+| `cypher.exec.columnar_agg.engage` | `EagerAggregation` drained its child column-major. |
+| `cypher.exec.columnar_expand.engage` | `Expand` ran its column-major (`FillChunk`) path. |
+| `cypher.exec.columnar_hashjoin.engage` | `ColumnarHashJoin` built its table column-major. |
+| `cypher.exec.columnar_project.engage` | `ColumnarProject` filled its first chunk (column-major output). |
+| `cypher.exec.columnar_limit.engage` | `ColumnarLimit` filled its first chunk (the LIMIT kept the chunk chain unbroken). |
+| `cypher.exec.parallel_aggregate.engage` / `.serial` | `ParallelAggregateScan` dispatched its morsels / with a budget of one worker, run inline. |
+| `cypher.exec.parallel_count.engage` / `.serial` | `ParallelCountScan` dispatched its morsels / with a budget of one worker. |
+| `cypher.exec.parallel_scan_project.engage` / `.serial` | `ParallelScanProject` dispatched its morsels / with a budget of one worker. |
+| `cypher.exec.allnodes_count.engage` / `.fallback` | `AllNodesCountScan` answered a count / by walking every live node because the O(1) live count declined. |
 
 Plan-cache event counters (no latency dimension; incremented as raw counters):
 
@@ -529,11 +606,46 @@ as accessors instead: `Engine.CountStoreCells` (live count-store cells),
 `Engine.StatsMisestimatedPairs` (tracked pairs a PROFILE has caught predicting
 badly by ≥ 3×; cleared by a successful `RefreshStatistics`).
 
+### `bolt/server`
+
+Source: `bolt/server/failure_metrics.go` (rmp #2201), in addition to the
+connection and transaction counters in `bolt/server/metrics.go` and the
+per-message latencies in `bolt/server/msgmetrics.go`.
+
+| Metric | Kind | Description |
+| --- | --- | --- |
+| `bolt.server.failures{classification}` | counter | FAILURE messages written, by the Neo4j status-code classification: `ClientError`, `ClientNotification`, `TransientError`, `DatabaseError`, or `other` for a code outside the `Neo.<Classification>.<Category>.<Title>` grammar. |
+| `bolt.server.conn.slots.capacity` | gauge | `Options.MaxConnections`, published when `Serve` starts. |
+| `bolt.server.conn.slots.in_use` | gauge | Occupied connection slots, published on every admission and release. Process-wide: with several servers in one process the most recent writer's value is shown. |
+
+### Bounded-resource utilisation gauges
+
+Every bounded cache, queue and budget outside `graph/lpg` (whose MVCC gauges are
+listed in their own section) publishes its occupancy and its bound as gauges
+(rmp #2201). Each is published when the occupancy changes — never on a cache
+hit — and is process-wide: with several engines, servers or budgets in one
+process, a gauge shows the most recent writer's instance.
+
+| Gauge | Description |
+| --- | --- |
+| `cypher.plan_cache.size` / `.capacity` | Cached plans across every shard / the configured total bound. Published on install and on clear. |
+| `cypher.expr.regex_cache.size` / `.capacity` | Compiled `=~` patterns in the process-wide cache / its bound (1024). Published when a miss stores a pattern. |
+| `cypher.csr_pair_cache.entries` / `.capacity` / `.bytes` | The single-entry CSR pair cache: occupancy (0 or 1), bound (1), and the resident bytes of the cached pair's arrays. Published when a pair is installed. |
+| `bolt.server.tx.quota.in_use` / `.principals` / `.limit` | Explicit-transaction slots held across all principals / principals holding at least one / the per-principal bound (`Options.MaxOpenTxPerPrincipal`). Published on every acquire and release of an enabled quota. |
+| `bolt.packstream.inbound_budget.in_use` / `.capacity` | Bytes reserved from the engine-wide inbound-decode budget / its ceiling. `in_use` is published on every reservation and release of an enabled budget; `capacity` once, when the budget is constructed (`NewServer`), so install the backend before constructing the server. |
+| `bolt.server.conn.slots.in_use` / `.capacity` | See [`bolt/server`](#boltserver). |
+| `store.checkpoint.trigger_queue.depth` / `.capacity` | Manual `Trigger` requests buffered and not yet taken by the checkpoint loop / the queue bound (4). Published on every submission and take. |
+| `search.centrality.pagerank_budget.in_use` / `.capacity` | Worker slots held by running PageRank calls / the budget's capacity. Published on every acquire and release. |
+
 ### Pool utilisation counters
 
-Every named `sync.Pool` emits a `get` and `put` counter so operators can observe
-pool activity rate and detect pressure (high get/put ratio indicates pool is not
-retaining objects between calls):
+The `sync.Pool`s listed below emit a `get` and `put` counter so operators can
+observe pool activity rate and detect pressure (high get/put ratio indicates pool
+is not retaining objects between calls). **This is not every pool in the module:**
+about twenty production `sync.Pool`s (in `cypher`, `cypher/exec`, `graph/lpg`,
+`graph/index/count`, `graph/io/graphml`, `search`, `search/community`,
+`search/centrality`, `store/snapshot` and `store/txn`) emit no counter today;
+instrumenting them is tracked as rmp #3183.
 
 | Counter | Description |
 | --- | --- |
@@ -569,8 +681,9 @@ Two naming shapes appear here, and the difference is deliberate:
   not pay for them.
 
 Bucketed series carry the bucket in the NAME (`…store.node_labels`,
-`…bucket.4_7`) rather than in a Prometheus label: `metrics.Backend` takes a name
-and a value and has no label dimension. Every such name is drawn from a closed set
+`…bucket.4_7`) rather than in a Prometheus label: they were published before
+`metrics.LabelledBackend` existed and keep their names (see
+[Labelled series](#labelled-series)). Every such name is drawn from a closed set
 and built once at init, so cardinality is bounded by construction and publication
 allocates nothing.
 
@@ -702,10 +815,12 @@ http.Handle("/metrics", reg.Handler())
 http.ListenAndServe(":9090", nil)
 ```
 
-`reg.WriteText(w)` outputs all counters and latency histograms in
+`reg.WriteText(w)` outputs all counters, gauges and latency histograms in
 Prometheus text format (standard latency buckets: 100 µs to 5 s).
 Metric names follow the convention `<package>_<symbol>` with dots
-and slashes converted to underscores.
+and slashes converted to underscores. A labelled family shares one
+`# TYPE` line with the unlabelled series of the same name; label names are
+sanitized and label values escaped.
 
 To integrate with `prometheus/client_golang` or OpenTelemetry instead,
 implement the `Backend` interface directly and install it via
@@ -721,6 +836,7 @@ type myBackend struct{}
 
 func (b *myBackend) IncCounter(name string, delta uint64)        { /* ... */ }
 func (b *myBackend) ObserveLatency(name string, d time.Duration) { /* ... */ }
+func (b *myBackend) SetGauge(name string, v float64)             { /* ... */ }
 
 metrics.SetBackend(&myBackend{})
 ```

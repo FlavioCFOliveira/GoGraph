@@ -78,6 +78,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
+	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
 // ParallelCountScan is a Volcano leaf operator that computes a group-by-less
@@ -165,6 +166,10 @@ func (op *ParallelCountScan) Init(ctx context.Context) error {
 	// exists) and deregister in Close, guarded by op.entered.
 	nWorkers := op.gov.Enter(len(morsels))
 	op.entered = true
+	metrics.IncCounter(metricParallelCountEngage, 1)
+	if nWorkers == 1 {
+		metrics.IncCounter(metricParallelCountSerial, 1)
+	}
 
 	// Bounded work channel pre-filled with every morsel (cap == morsel count),
 	// so no send blocks and the channel is closed before any worker starts.

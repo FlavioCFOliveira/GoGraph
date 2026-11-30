@@ -121,3 +121,12 @@ func TestPrometheusRegistryWriteTextFormat(t *testing.T) {
 		t.Errorf("expected sanitised histogram name in output; got:\n%s", out)
 	}
 }
+
+// TestRegistryIsLabelledBackend pins that the public registry records labelled
+// series: a consumer relying on metrics.LabelledBackend gets them from it.
+func TestRegistryIsLabelledBackend(t *testing.T) {
+	var b metrics.Backend = metrics.NewPrometheusRegistry()
+	if _, ok := b.(metrics.LabelledBackend); !ok {
+		t.Fatal("NewPrometheusRegistry does not implement LabelledBackend")
+	}
+}

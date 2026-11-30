@@ -15,8 +15,12 @@ package server
 //
 // # Why the message type is in the NAME and not in a label
 //
-// [github.com/FlavioCFOliveira/GoGraph/internal/metrics.Backend] takes a name
-// and a value; it has no label dimension. docs/metrics.md settles what a
+// When these series were added, [github.com/FlavioCFOliveira/GoGraph/internal/metrics.Backend]
+// took a name and a value and had no label dimension. Labels now exist as the
+// optional [github.com/FlavioCFOliveira/GoGraph/internal/metrics.LabelledBackend]
+// extension (rmp #2201), but these names are already published and renaming a
+// live series is an observable change, so they keep the name-encoded form.
+// docs/metrics.md settled at the time what a
 // dimensioned series looks like in this module: the dimension goes in the name
 // as "<base>.<dimension>.<value>", drawn from a closed set and built once at
 // init, exactly as graph/lpg/mvcc_metricnames.go builds

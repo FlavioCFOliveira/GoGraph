@@ -135,6 +135,7 @@ func (b *PageRankBudget) acquire(want int) int {
 		}
 		take := min(int64(want), free)
 		if b.inUse.CompareAndSwap(used, used+take) {
+			b.publish(used + take)
 			return int(take)
 		}
 	}
@@ -143,8 +144,22 @@ func (b *PageRankBudget) acquire(want int) int {
 // release returns n slots taken by acquire.
 func (b *PageRankBudget) release(n int) {
 	if n > 0 {
-		b.inUse.Add(-int64(n))
+		b.publish(b.inUse.Add(-int64(n)))
 	}
+}
+
+// Utilisation gauges of a PageRankBudget (rmp #2201), in worker slots:
+// in_use after the acquire or release that published it, and capacity.
+// Process-wide: with several budgets the most recent writer's values are shown.
+const (
+	metricPageRankBudgetInUse    = "search.centrality.pagerank_budget.in_use"
+	metricPageRankBudgetCapacity = "search.centrality.pagerank_budget.capacity"
+)
+
+// publish records the budget's utilisation from the level an operation produced.
+func (b *PageRankBudget) publish(inUse int64) {
+	metrics.SetGauge(metricPageRankBudgetInUse, float64(inUse))
+	metrics.SetGauge(metricPageRankBudgetCapacity, float64(b.capacity))
 }
 
 // pageRankPullWorkers selects the SpMV regime of one run. It returns

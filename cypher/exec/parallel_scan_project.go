@@ -96,6 +96,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
+	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
 // errBudgetReached is an INTERNAL sentinel a worker returns from runMorsel once
@@ -487,6 +488,10 @@ func (op *ParallelScanProject) Init(ctx context.Context) error {
 	// know there is work) and deregister in Close, guarded by op.entered.
 	nWorkers := op.gov.Enter(len(morsels))
 	op.entered = true
+	metrics.IncCounter(metricParallelScanProjectEngage, 1)
+	if nWorkers == 1 {
+		metrics.IncCounter(metricParallelScanProjectSerial, 1)
+	}
 
 	// Size the per-worker budget batches now that W is known, and before the
 	// first worker starts — the `go` statement below is the happens-before edge

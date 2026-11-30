@@ -112,17 +112,16 @@ func TestMetricsRequiredCounters_ShapeGateHoldsForEveryDeclaration(t *testing.T)
 	}
 }
 
-// TestMetricsRequiredCounters_CSRFilePublishFaultIsMetricsBlind adjudicates the
-// ST4 declaration. It is the one arm that declares BLINDNESS rather than
-// counters, and the assertion is that the blindness still holds: no name under
-// "store." may be emitted while the atomic-publish faults fire. See
-// [csrFilePublishFaultDecl] for why that is the honest declaration.
-func TestMetricsRequiredCounters_CSRFilePublishFaultIsMetricsBlind(t *testing.T) {
+// TestMetricsRequiredCounters_CSRFilePublishFault adjudicates the ST4
+// declaration: the ENOSPC bound, the armed Sync fault, the truncation battery and
+// the byte-backed hint must each move the csrfile counter that names it. Before
+// rmp #2532 this arm could only declare metrics-blindness; see
+// [csrFilePublishFaultDecl].
+func TestMetricsRequiredCounters_CSRFilePublishFault(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	sc := csrfilePublishFaultScenario()
 	obs := observeScenarioRun(t, &sc)
 	adjudicateCounterDecl(t, declFor(t, ScenarioCSRFilePublishFault), obs)
-	t.Logf("witness: the arm emitted %d metric name(s) in total", len(obs.Names()))
 }
 
 // TestMetricsRequiredCounters_WALCorruption adjudicates the ST5 declaration: the

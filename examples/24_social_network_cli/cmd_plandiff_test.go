@@ -266,3 +266,48 @@ func TestPlandiff_TraversalScenarios(t *testing.T) {
 		}
 	}
 }
+
+// TestPlandiff_EngagementCountersReported pins that every scenario reports, for
+// both arms, which columnar and parallel operators its measured run engaged, as
+// read from the persistent engagement counters (rmp #2123), and that the
+// report is not vacuous: at least one arm of the run engaged something.
+func TestPlandiff_EngagementCountersReported(t *testing.T) {
+	out, _ := plandiffOutputs(t)
+	scenarios := []string{"anchor-swap", "disjoint-reorder", "expand-into-mutual", "expand-into-triangle", "symmetric-anchor-swap"}
+	engaged := 0
+	for _, s := range scenarios {
+		for _, arm := range []string{".disabled", ".enabled"} {
+			key := "# " + s + arm + ".engage.total="
+			i := strings.Index(out, key)
+			if i < 0 {
+				t.Fatalf("scenario %s arm %s reports no engagement total in:\n%s", s, arm, out)
+			}
+			rest := out[i+len(key):]
+			if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
+				rest = rest[:nl]
+			}
+			if rest != "0" {
+				engaged++
+			}
+		}
+	}
+	for _, line := range strings.Split(out, "\n") {
+		if strings.Contains(line, ".engage.") && !strings.HasSuffix(line, ".engage.total=0") {
+			t.Logf("witness: %s", line)
+		}
+	}
+	// The anchor swap is visible in the counters themselves: the written plan
+	// expands column-major from the post side, the swapped one does not.
+	for _, want := range []string{
+		"# anchor-swap.disabled.engage.columnar_expand.engage=1",
+		"# anchor-swap.disabled.engage.columnar_project.engage=1",
+		"# anchor-swap.enabled.engage.columnar_project.engage=1",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing engagement evidence %q", want)
+		}
+	}
+	if engaged == 0 {
+		t.Fatalf("no scenario arm engaged any columnar or parallel operator; the engagement report is vacuous:\n%s", out)
+	}
+}
