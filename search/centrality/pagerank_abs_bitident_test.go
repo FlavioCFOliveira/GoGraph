@@ -216,7 +216,9 @@ const (
 // Precomputing damping/float64(outdeg[u]) per node is the larger prize on
 // the same line and is NOT bit-identical; this digest fails on it, so the
 // decision to make that change stays a decision rather than a silent
-// drift.
+// drift. Storing the whole addend damping*cur[u]/float64(outdeg[u]) per
+// source (rmp #2880) computes the same value by the same operations, and
+// this digest is what proves it stayed bit-identical.
 func TestPageRankScores_BitPin_PullPath(t *testing.T) {
 	if runtime.GOMAXPROCS(0) < 2 {
 		t.Skip("the parallel pull path needs GOMAXPROCS > 1")

@@ -339,7 +339,15 @@ func PageRankCtx[W any](ctx context.Context, c *csr.CSR[W], opts PageRankOptions
 		// iteration count is small. The lean structure-only transpose
 		// keeps the one-time O(V+E) cost minimal.
 		revVerts, revEdges := pageRankReverseStructure(c, verts, edges, n)
-		engine = newPageRankEngine(ctx, workers, revVerts, revEdges, n)
+		// The two per-source contribution vectors of the pull SpMV (rmp
+		// #2880) are pure scratch: borrowed from the pool and returned when
+		// the run ends, on every exit path.
+		contribA := acquirePageRankScratch(n)
+		contribB := acquirePageRankScratch(n)
+		defer releasePageRankScratch(contribA)
+		defer releasePageRankScratch(contribB)
+		engine = newPageRankEngine(ctx, workers, revVerts, revEdges, n, *contribA, *contribB)
+		engine.seedContrib(cur, outdeg, opts.Damping)
 		defer engine.close()
 	}
 
@@ -497,9 +505,14 @@ type pageRankState[W any] struct {
 	next     []float64
 	revVerts []uint64 // reverse-CSR offsets (lazy, cached on a PageRanker)
 	revEdges []graph.NodeID
+	// contribA/contribB are the pull SpMV's per-source contribution
+	// vectors (rmp #2880), allocated with the reverse structure on the
+	// first parallel run and cached with it.
+	contribA []float64
+	contribB []float64
 	n        int
 	live     int
-	revInit  bool // whether revVerts/revEdges have been built
+	revInit  bool // whether revVerts/revEdges/contribA/contribB have been built
 }
 
 // newPageRankState builds the CSR-derived topology (isLive, outdeg, live
@@ -549,12 +562,14 @@ func newPageRankState[W any](c *csr.CSR[W]) *pageRankState[W] {
 	}
 }
 
-// run executes the power iteration over the prepared state. The cur/next
-// vectors are re-seeded each call so a reused state yields a result
-// identical to a one-shot call. opts must already be validated/defaulted.
+// run executes the power iteration over the prepared state. With a nil
+// prior the cur vector is re-seeded uniformly each call, so a reused state
+// yields a result identical to a one-shot call; a non-nil prior seeds it
+// from that vector instead (see [PageRanker.RunFrom]). opts must already
+// be validated/defaulted.
 //
 // canonical power-iteration: live re-seed + parallel/serial dispatch + iteration loop
-func (st *pageRankState[W]) run(ctx context.Context, c *csr.CSR[W], opts PageRankOptions) (ranks []float64, iterations int, err error) {
+func (st *pageRankState[W]) run(ctx context.Context, c *csr.CSR[W], opts PageRankOptions, prior []float64) (ranks []float64, iterations int, err error) {
 	// Hoist every field the hot loop touches into locals so the loop body
 	// reads stack/registers rather than chasing the *pageRankState pointer
 	// each iteration — matching the locals-only form of the original
@@ -573,12 +588,18 @@ func (st *pageRankState[W]) run(ctx context.Context, c *csr.CSR[W], opts PageRan
 	// any read, so a stale next from a previous run is never observed.
 	cur := st.cur
 	next := st.next
-	initRank := 1.0 / float64(live)
-	for i := 0; i < n; i++ {
-		if isLive[i] {
-			cur[i] = initRank
-		} else {
-			cur[i] = 0
+	warm, err := st.seedFrom(prior)
+	if err != nil {
+		return nil, 0, err
+	}
+	if !warm {
+		initRank := 1.0 / float64(live)
+		for i := 0; i < n; i++ {
+			if isLive[i] {
+				cur[i] = initRank
+			} else {
+				cur[i] = 0
+			}
 		}
 	}
 	teleport := (1 - opts.Damping) / float64(live)
@@ -604,9 +625,12 @@ func (st *pageRankState[W]) run(ctx context.Context, c *csr.CSR[W], opts PageRan
 		// and a reused state pays it only on the first parallel run.
 		if !st.revInit {
 			st.revVerts, st.revEdges = pageRankReverseStructure(c, verts, edges, n)
+			st.contribA = make([]float64, n)
+			st.contribB = make([]float64, n)
 			st.revInit = true
 		}
-		engine = newPageRankEngine(ctx, workers, st.revVerts, st.revEdges, n)
+		engine = newPageRankEngine(ctx, workers, st.revVerts, st.revEdges, n, st.contribA, st.contribB)
+		engine.seedContrib(cur, outdeg, opts.Damping)
 		defer engine.close()
 	}
 
@@ -681,6 +705,48 @@ func (st *pageRankState[W]) run(ctx context.Context, c *csr.CSR[W], opts PageRan
 	return cur, opts.MaxIterations, nil
 }
 
+// seedFrom seeds st.cur from prior for a warm start (rmp #2198) and reports
+// whether it did. It returns false, leaving st.cur untouched, when prior is
+// nil or carries no mass on any live node; the caller then seeds the cold
+// uniform vector. prior is validated in full before st.cur is written, so
+// prior may alias st.cur (the slice a previous Run returned) and a rejected
+// prior leaves the state unchanged.
+//
+// prior[i] seeds live node i; entries of non-live nodes and indices at or
+// beyond len(prior) seed 0. The live entries are normalised to sum 1, so a
+// prior from a graph with a different live set is still a probability
+// vector over this one.
+func (st *pageRankState[W]) seedFrom(prior []float64) (bool, error) {
+	if prior == nil {
+		return false, nil
+	}
+	isLive, cur := st.isLive, st.cur
+	m := min(len(prior), st.n)
+	var sum float64
+	for i, v := range prior {
+		if v < 0 || hasInvalidFloat(v) {
+			return false, ErrInvalidInput
+		}
+		if i < m && isLive[i] {
+			sum += v
+		}
+	}
+	if hasInvalidFloat(sum) {
+		return false, ErrInvalidInput
+	}
+	if sum == 0 {
+		return false, nil
+	}
+	for i := 0; i < st.n; i++ {
+		if i < m && isLive[i] {
+			cur[i] = prior[i] / sum
+		} else {
+			cur[i] = 0
+		}
+	}
+	return true, nil
+}
+
 // PageRanker is a stateful, reusable PageRank computer bound to one
 // immutable CSR snapshot. It caches the CSR-derived working storage —
 // the live/out-degree topology and, on the parallel path, the reverse-CSR
@@ -691,7 +757,15 @@ func (st *pageRankState[W]) run(ctx context.Context, c *csr.CSR[W], opts PageRan
 //
 // Use it for repeated-query workloads (parameter sweeps over Damping or
 // MaxIterations, convergence studies, A/B comparisons) on a single graph.
-// For a single computation, prefer the one-shot [PageRank].
+// For a single computation, prefer the one-shot [PageRank]. After the
+// graph changes, [PageRanker.RunFrom] on a PageRanker over the new
+// snapshot warm-starts from the previous result and converges in fewer
+// iterations.
+//
+// The cached state is the live/out-degree topology (5 bytes per NodeID
+// slot), two rank vectors (16 bytes per slot) and, once a run has taken
+// the parallel path, the reverse-CSR structure plus two contribution
+// vectors (16 bytes per slot).
 //
 // # Concurrency
 //
@@ -743,7 +817,51 @@ func (p *PageRanker[W]) Run(ctx context.Context, opts PageRankOptions) (ranks []
 	if p.state.live == 0 {
 		return make([]float64, p.state.n), 0, nil
 	}
-	return p.state.run(ctx, p.c, opts)
+	return p.state.run(ctx, p.c, opts, nil)
+}
+
+// RunFrom is [PageRanker.Run] warm-started from prior, a previous rank
+// vector — typically the result of a run over an earlier snapshot of the
+// same graph (rmp #2198). It converges to the same stationary distribution
+// as a cold Run, within the same tolerance: the power iteration contracts
+// the L1 distance to the fixed point by the damping factor at every step
+// from any non-negative start, so the start changes only how many
+// iterations the run takes, never what it converges to. When prior is close
+// to the answer — the graph changed little — that is far fewer iterations.
+// The result is exact to opts.Tolerance, not an approximation, but it is not
+// bit-identical to a cold Run: the iterates differ, so the last digits of
+// the converged vector may differ.
+//
+// prior is indexed by NodeID. Entries of nodes that are not live in the
+// bound snapshot, and NodeIDs at or beyond len(prior) (nodes added since),
+// seed 0; the live entries are normalised to sum 1. A prior with no mass on
+// any live node (including an empty one) falls back to the cold uniform
+// seed, so the result is then bit-identical to Run. A nil prior is exactly
+// Run. A negative, NaN or infinite entry returns [ErrInvalidInput] without
+// changing any state.
+//
+// prior is only read; it may alias the slice a previous Run or RunFrom on
+// this PageRanker returned, which RunFrom then overwrites as that slice's
+// documented invalidation. The returned slice follows the type's Result
+// aliasing note. Concurrency: as for Run, one goroutine at a time.
+func (p *PageRanker[W]) RunFrom(ctx context.Context, opts PageRankOptions, prior []float64) (ranks []float64, iterations int, err error) {
+	defer metrics.Time("search.centrality.PageRanker.RunFrom").Stop()
+	opts, err = validatePageRankOptions(opts)
+	if err != nil {
+		metrics.IncCounter("search.centrality.PageRanker.RunFrom.errors", 1)
+		return nil, 0, err
+	}
+	if p.state == nil {
+		return nil, 0, nil
+	}
+	if p.state.live == 0 {
+		return make([]float64, p.state.n), 0, nil
+	}
+	ranks, iterations, err = p.state.run(ctx, p.c, opts, prior)
+	if err != nil {
+		metrics.IncCounter("search.centrality.PageRanker.RunFrom.errors", 1)
+	}
+	return ranks, iterations, err
 }
 
 // pageRankReverseStructure returns the structure-only reverse-CSR of c
@@ -854,7 +972,18 @@ func pageRankBuildReverseStructure(verts []uint64, edges []graph.NodeID, n int) 
 // per-worker work even while preserving the increasing-v order that the
 // determinism argument relies on.
 //
-// Complexity: O(V + E) work per iterate call, O(workers) extra space.
+// One gather per in-edge (rmp #2880). The pull sum's addend for source u
+// is damping*cur[u]/float64(outdeg[u]). Rather than gather cur[u] and
+// outdeg[u] per in-edge, the worker that writes next[v] also writes
+// contribNext[v] = damping*next[v]/float64(outdeg[v]) — a sequential
+// store — and the next iteration gathers that one value per in-edge. The
+// stored addend is computed by the same multiply-then-divide on the same
+// operands as the per-edge form, and the Go compiler fuses only a
+// multiply into an add, never into a divide, so every addend and the
+// summation order are unchanged and the scores stay bit-identical.
+//
+// Complexity: O(V + E) work per iterate call, O(workers) extra space plus
+// the two caller-supplied n-length contribution vectors.
 type pageRankEngine struct {
 	ctx      context.Context //nolint:containedctx // per-run cancellation scope for the worker fan-out; pageRankEngine is constructed inside a single PageRank call and discarded with it, so the context never outlives the call
 	done     chan int        // fan-in: each worker reports its index on completion
@@ -870,6 +999,11 @@ type pageRankEngine struct {
 	isLive    []bool
 	outdeg    []uint32
 
+	// contribCur[u] is the pull addend damping*cur[u]/outdeg[u] of the
+	// current iterate (0 when outdeg[u] == 0); runRange writes the next
+	// iterate's addends into contribNext, and iterate swaps the two.
+	contribCur, contribNext []float64
+
 	workers   int
 	baseShare float64
 	damping   float64
@@ -878,17 +1012,22 @@ type pageRankEngine struct {
 // newPageRankEngine builds the edge-balanced partition and launches the
 // persistent worker goroutines. close must be called to terminate them.
 // With workers == 1 no goroutine is started: iterate runs the single range
-// inline on the caller.
-func newPageRankEngine(ctx context.Context, workers int, revVerts []uint64, revEdges []graph.NodeID, n int) *pageRankEngine {
+// inline on the caller. contribA and contribB are two distinct n-length
+// vectors the engine uses as its contribution buffers for the run; their
+// contents on entry are irrelevant, and [pageRankEngine.seedContrib] must
+// be called before the first iterate.
+func newPageRankEngine(ctx context.Context, workers int, revVerts []uint64, revEdges []graph.NodeID, n int, contribA, contribB []float64) *pageRankEngine {
 	e := &pageRankEngine{
-		ctx:      ctx,
-		workers:  workers,
-		revVerts: revVerts,
-		revEdges: revEdges,
-		deltas:   make([]float64, workers),
-		start:    make([]chan struct{}, workers),
-		done:     make(chan int, workers),
-		quit:     make(chan struct{}),
+		ctx:         ctx,
+		workers:     workers,
+		revVerts:    revVerts,
+		revEdges:    revEdges,
+		contribCur:  contribA[:n],
+		contribNext: contribB[:n],
+		deltas:      make([]float64, workers),
+		start:       make([]chan struct{}, workers),
+		done:        make(chan int, workers),
+		quit:        make(chan struct{}),
 	}
 	e.bounds = edgeBalancedBounds(revVerts, n, workers)
 	if workers == 1 {
@@ -932,6 +1071,19 @@ func edgeBalancedBounds(revVerts []uint64, n, workers int) []int {
 	return bounds
 }
 
+// seedContrib fills contribCur with the addends of the initial iterate
+// cur. It runs once per run, before the first iterate, on the caller.
+func (e *pageRankEngine) seedContrib(cur []float64, outdeg []uint32, damping float64) {
+	contrib := e.contribCur
+	for u := range contrib {
+		if outdeg[u] == 0 {
+			contrib[u] = 0
+			continue
+		}
+		contrib[u] = damping * cur[u] / float64(outdeg[u])
+	}
+}
+
 // worker is the persistent loop: park on start, run the assigned range,
 // report on done; exit on quit.
 func (e *pageRankEngine) worker(w int) {
@@ -954,6 +1106,7 @@ func (e *pageRankEngine) runRange(w int) {
 	lo, hi := e.bounds[w], e.bounds[w+1]
 	next, cur := e.next, e.cur
 	isLive, outdeg := e.isLive, e.outdeg
+	contribCur, contribNext := e.contribCur, e.contribNext
 	revVerts, revEdges := e.revVerts, e.revEdges
 	baseShare, damping := e.baseShare, e.damping
 	var localDelta float64
@@ -968,14 +1121,21 @@ func (e *pageRankEngine) runRange(w int) {
 			// next[v] becomes 0; its delta contribution is |0 - cur[v]|.
 			localDelta += math.Abs(cur[v])
 			next[v] = 0
+			contribNext[v] = 0
 			continue
 		}
 		sum := baseShare
 		for k := revVerts[v]; k < revVerts[v+1]; k++ {
-			u := int(revEdges[k])
-			sum += damping * cur[u] / float64(outdeg[u])
+			sum += contribCur[revEdges[k]]
 		}
 		next[v] = sum
+		// The addend v contributes to the next iteration, computed exactly
+		// as the per-edge form would compute it from cur (rmp #2880).
+		if d := outdeg[v]; d != 0 {
+			contribNext[v] = damping * sum / float64(d)
+		} else {
+			contribNext[v] = 0
+		}
 		localDelta += math.Abs(sum - cur[v])
 	}
 	e.deltas[w] = localDelta
@@ -991,6 +1151,7 @@ func (e *pageRankEngine) iterate(next, cur []float64, isLive []bool, outdeg []ui
 		// Inline single worker: one partial, so the delta is the sequential
 		// sum the serial push path computes.
 		e.runRange(0)
+		e.contribCur, e.contribNext = e.contribNext, e.contribCur
 		return e.deltas[0]
 	}
 	// Release every worker on its private channel, then wait for all to
@@ -1003,6 +1164,7 @@ func (e *pageRankEngine) iterate(next, cur []float64, isLive []bool, outdeg []ui
 	for w := 0; w < e.workers; w++ {
 		<-e.done
 	}
+	e.contribCur, e.contribNext = e.contribNext, e.contribCur
 	// Reduction of the partial deltas in fixed worker-id order. That makes the
 	// result deterministic for a GIVEN worker count; it is not identical across
 	// counts, because the number of addends changes with the count and
