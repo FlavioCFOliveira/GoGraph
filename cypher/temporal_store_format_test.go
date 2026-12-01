@@ -236,8 +236,9 @@ func TestTemporalStore_LegacySnapshotRecovers(t *testing.T) {
 	s.close(t)
 	setFileVersion(t, dir, snapshot.PropertiesFile, 1)
 	// The relationship's property is per-handle, so it lives in edgehandles.bin:
-	// that component's legacy reader is exercised too.
-	setFileVersion(t, dir, snapshot.EdgeHandlesFile, 2)
+	// that component's legacy reader is exercised too. Version 2 has the row
+	// layout, so the file is rewritten in it, not merely re-stamped (rmp #3153).
+	rewriteEdgeHandlesAsV2(t, dir)
 
 	s = tsfOpen(t, dir)
 	if ops := s.o.Recovery().WALOps; ops != 0 {

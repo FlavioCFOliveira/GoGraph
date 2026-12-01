@@ -287,17 +287,36 @@ separately from value) rather than a version negotiation. Neither
 | `OpDropIndex`                  | 0x15  | **schema record** — DROP INDEX                        |
 | `OpDelEdgePropertyByHandle`    | 0x16  | `DelEdgePropertyByHandle(src, dst, handle, key)`      |
 | `OpRemoveEdgeByHandle`         | 0x17  | `RemoveEdgeByHandle(src, dst, handle)`                |
+| `OpSetEdgePropertiesByHandle`  | 0x18  | **WAL record only** — n × `SetEdgePropertyByHandle` on one `(src, dst, handle)` |
 
 Three groups sit after `OpCommit` because each was appended at the end of the
 enum so no pre-existing value moved: the **stable-edge-handle** kinds
-(0x0E–0x11, 0x16–0x17), which append an 8-byte little-endian handle after the
-body a handle-less op of the same shape carries; and the **schema-DDL** kinds
+(0x0E–0x11, 0x16–0x18), which append an 8-byte little-endian handle after the
+body a handle-less op of the same shape carries (0x18 excepted, see below); and
+the **schema-DDL** kinds
 (0x12–0x15), which carry no node endpoints at all — their body is a
 `ConstraintKind`/`IndexKind` tag followed by length-prefixed strings, encoded
 independently of the node `Codec`. Recovery surfaces the schema records through
 `recovery.Result.Constraints` / `recovery.Result.Indexes` rather than applying
 them to the graph, because a constraint or index definition is engine schema,
 not graph topology.
+
+`OpSetEdgePropertiesByHandle` (rmp #3154) is never buffered by a transaction.
+The commit encoder writes a run of two or more consecutive
+`OpSetEdgePropertyByHandle` ops of one transaction that name the same
+`(src, dst, handle)` as one frame of this kind, so a relationship created with
+n properties costs one frame instead of n. Its body is the two codec-encoded
+endpoints, the 8-byte handle, a `uint16` entry count (at least 2), and per
+entry a `uint16`-length-prefixed key and the encoded property value. A run is
+split so no frame payload exceeds 64 KiB, and an entry larger than that alone is
+written as its own `OpSetEdgePropertyByHandle` frame. Recovery decodes the
+whole body, then applies the entries in order, exactly as it applies n single
+frames; replaying it twice sets the same values. The commit marker's id annex
+names ops by their frame index in the transaction, so the encoder rebases each
+annex reference past the coalesced runs. The kind is written only in WAL frame
+version 3, which every earlier release refuses. Measured on 20,000
+relationships of 9 properties each: WAL bytes −52.5% (1,858 → 883 B per
+relationship), replay −26%.
 
 `OpAddEdgeWeighted` is the only kind whose v2 layout differs from the
 plain `OpAddEdge` shape (see below). A pre-T8 reader that only knows
@@ -631,8 +650,9 @@ history was written under (`store/wal/FORMAT.md`):
 
 - **Control version 2** is written for every new store. A Cypher relationship
   write logs one by-handle frame (`OpSetEdgePropertyByHandle`,
-  `OpDelEdgePropertyByHandle`); a Go-API per-pair write logs `OpSetEdgeProperty`
-  / `OpDelEdgeProperty` and writes every slot of the pair.
+  `OpDelEdgePropertyByHandle`), or one `OpSetEdgePropertiesByHandle` frame for
+  a run of property sets on one relationship; a Go-API per-pair write logs
+  `OpSetEdgeProperty` / `OpDelEdgeProperty` and writes every slot of the pair.
 - **Control version 1** marks a history written by an earlier build, which
   logged a per-pair frame beside the by-handle frame of a Cypher write. A
   control file created while converting a legacy single-file log is written at
@@ -1290,11 +1310,55 @@ bytes as written, that is the compressed form.
 | Offset | Field         | Type                                                   |
 |--------|---------------|--------------------------------------------------------|
 | 0      | magic         | uint32 LE = `0x44484553` (`'SEHD'`)                    |
-| 4      | formatVersion | uint32 LE (currently 2)                                |
+| 4      | formatVersion | uint32 LE (currently 3)                                |
 | 8      | payloadLen    | uint64 LE, the decompressed payload length in bytes    |
 | 16     | payload       | one zstd frame (RFC 8878) holding payloadLen bytes     |
 
-The decompressed payload is:
+The decompressed version-3 payload (rmp #3153) is a `uint64` LE record count
+followed by **row groups**. Integers inside a group are uvarints; a string is a
+uvarint length and its bytes.
+
+| Group field | Content |
+|-------------|---------|
+| n           | records in the group, 1 to 65,536 |
+| groupLen    | byte length of the rest of the group |
+| label sets  | count, then per set: label count, labels |
+| key names   | count, then the property key names |
+| key sets    | count, then per set: key count, key-name indexes (in restore order) |
+| columns     | each a uvarint block length and the block |
+
+The columns are, in order: `src` (zigzag delta from the previous record, 0
+first), `dst`, `handle` (zigzag delta), the label-set index and the key-set
+index of each record, then one column per key name holding that key's values
+for the records whose key set names it, in record order. A key column's block is
+an encoding byte and a body; a cell is a property kind byte, a uvarint value
+length, and the value bytes of the shared value codec:
+
+| Encoding | Body |
+|----------|------|
+| 1 CONST   | one cell, the value of every record of the column |
+| 2 DICT    | dictionary size d, d cells, one dictionary index per value |
+| 3 DICTRLE | dictionary size d, d cells, runs of (run length ≥ 1, index) |
+| 4 DELTA   | every value an `Int64`: zigzag delta from the previous, 0 first |
+| 5 PLAIN   | one cell per value |
+
+The writer encodes each key column with the smallest encoding that applies
+(CONST whenever every value is equal) and closes a group at 65,536 records, at
+16 Mi property values, or before a record that would take its raw size past
+4 MiB. Groups are encoded as the walk reaches their records, so the writer
+holds no global tables and no second copy of the body.
+
+The readers bound every group before producing a record from it: `n` at most
+the records left; `groupLen` at most 64 MiB unless the group holds one record;
+at most 16 Mi property values; every table index, set length (≤ 1 Mi), string
+length (≤ 1 MiB), value length (≤ 1 GiB), dictionary index and run checked
+against its table or block; every block consumed exactly; and a `recordCount`
+that the payload cannot hold at 5 bytes per record refused. A CONST or
+dictionary scalar is decoded once and shared by the relationships that hold it;
+a `Bytes` or `List` value is decoded per relationship. A group's bytes are read
+as they arrive, so a declared length allocates no more than the data present.
+
+The row payload of format versions 1 and 2 is:
 
 | Field         | Type                                                   |
 |---------------|--------------------------------------------------------|
@@ -1305,7 +1369,7 @@ The decompressed payload is:
 | recordCount   | uint64 LE                                              |
 | records       | see below                                              |
 
-Each record is:
+Each record of the row payload is:
 
 ```
 uint64 src
@@ -1327,7 +1391,8 @@ Both readers (the materialising `LoadSnapshotFull` and the streamed restore)
 decode the frame as a stream and bound it:
 
 - `payloadLen` above 1 TiB, or a `recordCount` that `payloadLen` cannot hold at
-  32 bytes per record, is refused before any record is read.
+  5 bytes per record (version 3) or 32 bytes per record (version 2), is refused
+  before any record is read.
 - The decoder refuses a frame whose window, or single-segment content size,
   exceeds 4 MiB, so decoding memory stays at the window plus the per-value
   caps whatever the file declares.
@@ -1340,13 +1405,14 @@ Every one of these failures, like a truncated or damaged frame, is
 `snapshot.ErrEdgeHandlesCorrupted`, wrapped in `snapshot.ErrCorrupted` by the
 loaders.
 
-**Format version 3** (rmp #3186) is the version-2 layout with `PropTemporal`
-values; the writer emits only version 3. **Format version 2** is the same
-layout written before rmp #3186, and **format version 1** is the same payload
-stored uncompressed directly after the `formatVersion` field, with no
-`payloadLen`. Both readers still accept versions 1 and 2, and convert their
-tagged temporal strings to `PropTemporal` exactly as `properties.bin` version 1
-is converted. None of these versions changes the manifest version.
+**Format version 3** (rmp #3153, #3186) is the column-encoded payload above,
+with `PropTemporal` values; the writer emits only version 3. **Format version
+2** is the row payload in the same zstd frame, written before rmp #3186, and
+**format version 1** is the row payload stored uncompressed directly after the
+`formatVersion` field, with no `payloadLen`. Both readers still accept versions
+1 and 2, and convert their tagged temporal strings to `PropTemporal` exactly as
+`properties.bin` version 1 is converted. None of these versions changes the
+manifest version.
 
 The per-kind value bytes are identical to `properties.bin`, so the two
 components share one value codec.

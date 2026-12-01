@@ -209,9 +209,10 @@ func compatPrunePair[N comparable, W any](c *compatReplay, g *lpg.Graph[N, W], s
 //
 //   - A per-pair OpSetEdgeProperty or OpDelEdgeProperty writes only the slots
 //     of the pair whose record bit is clear (done).
-//   - An OpSetEdgeLabelByHandle or OpSetEdgePropertyByHandle for a slot whose
-//     bit is clear first clears the slot's cells and sets the bit; the frame is
-//     then applied as usual (not done).
+//   - An OpSetEdgeLabelByHandle, OpSetEdgePropertyByHandle or
+//     OpSetEdgePropertiesByHandle for a slot whose bit is clear first clears the
+//     slot's cells and sets the bit; the frame is then applied as usual (not
+//     done).
 func compatBefore[N comparable, W any](c *compatReplay, g *lpg.Graph[N, W], kind txn.OpKind, src, dst N, rest []byte, legacyTags bool) (done, ok bool) {
 	m := g.AdjList().Mapper()
 	switch kind {
@@ -246,7 +247,7 @@ func compatBefore[N comparable, W any](c *compatReplay, g *lpg.Graph[N, W], kind
 			c.observePairProperty(srcID, dstID, key, val)
 		}
 		return true, true
-	case txn.OpSetEdgeLabelByHandle, txn.OpSetEdgePropertyByHandle:
+	case txn.OpSetEdgeLabelByHandle, txn.OpSetEdgePropertyByHandle, txn.OpSetEdgePropertiesByHandle:
 		handle, okH := compatByHandleHandle(kind, rest)
 		if !okH {
 			return false, false // the usual apply refuses the body
@@ -308,10 +309,15 @@ func compatKey(rest []byte) (key string, body []byte, ok bool) {
 	return string(rest[:n]), rest[n:], true
 }
 
-// compatByHandleHandle returns the stable handle an OpSetEdgeLabelByHandle or
-// OpSetEdgePropertyByHandle body names, decoding it exactly as
-// [applySetEdgeLabelByHandle] and [applySetEdgePropertyByHandle] do.
+// compatByHandleHandle returns the stable handle an OpSetEdgeLabelByHandle,
+// OpSetEdgePropertyByHandle or OpSetEdgePropertiesByHandle body names, decoding
+// it exactly as [applySetEdgeLabelByHandle], [applySetEdgePropertyByHandle] and
+// [applySetEdgePropertiesByHandle] do.
 func compatByHandleHandle(kind txn.OpKind, rest []byte) (uint64, bool) {
+	if kind == txn.OpSetEdgePropertiesByHandle {
+		handle, _, ok := decodeEdgePropertiesByHandle(rest, false, nil)
+		return handle, ok
+	}
 	_, body, ok := compatKey(rest)
 	if !ok {
 		return 0, false

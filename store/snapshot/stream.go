@@ -285,15 +285,14 @@ func restoreEdgeHandles(ls *LoadedSnapshot, sink snaprestore.EdgeHandleSink) err
 	}
 	defer metrics.Time("store.snapshot.RestoreEdgeHandles").Stop()
 	err := c.stream(func(br *bufio.Reader) (error, error) {
-		payload, labels, keys, count, err := readEdgeHandlesHeader(br)
+		payload, count, err := readEdgeHandlesHeader(br)
 		if err != nil {
 			return fmt.Errorf("%w: %w", ErrEdgeHandlesCorrupted, err), nil
 		}
 		defer payload.release()
 		var row edgeHandleRow
-		var scratch []byte
 		for i := uint64(0); i < count; i++ {
-			if err := readEdgeHandleRow(payload.r, labels, keys, payload.legacyTags, &row, &scratch); err != nil {
+			if err := payload.next(&row); err != nil {
 				return fmt.Errorf("%w: record %d: %w", ErrEdgeHandlesCorrupted, i, err), nil
 			}
 			if sink == nil {

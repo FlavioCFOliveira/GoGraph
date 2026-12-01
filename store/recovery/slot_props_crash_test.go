@@ -175,12 +175,12 @@ func lastSegmentFrames(t *testing.T, dir string) ([]segmentFrame, string) {
 
 // TestTornNinePropertyCreate_LeavesNothing is crash test 4: a Cypher CREATE of
 // one relationship carrying nine properties logs one transaction (the
-// relationship, then nine by-handle property frames, then its OpCommit). A
-// crash after k of the nine property frames are durable, k = 0..9, and before
-// the commit marker, leaves a log whose last transaction has no marker:
-// recovery must discard it whole, so neither the relationship nor any of its
-// properties survives, and every earlier transaction does. A tail torn in the
-// middle of a property frame is covered too.
+// relationship, then ONE OpSetEdgePropertiesByHandle frame carrying the nine
+// properties since rmp #3154, then its OpCommit). A crash before that frame, a
+// tail torn inside its header or its body, and a crash after the frame is
+// durable but before the commit marker each leave a log whose last transaction
+// has no marker: recovery must discard it whole, so neither the relationship nor
+// any of its properties survives, and every earlier transaction does.
 func TestTornNinePropertyCreate_LeavesNothing(t *testing.T) {
 	t.Parallel()
 	src := t.TempDir()
@@ -205,16 +205,19 @@ func TestTornNinePropertyCreate_LeavesNothing(t *testing.T) {
 	first++
 	var props []segmentFrame
 	for _, f := range frames[first:last] {
-		if f.op.Kind == txn.OpSetEdgePropertyByHandle {
+		switch f.op.Kind {
+		case txn.OpSetEdgePropertiesByHandle:
 			props = append(props, f)
-		}
-		if f.op.Kind == txn.OpSetEdgeProperty {
-			t.Fatal("the CREATE logged a per-pair property frame; this build logs one by-handle frame per property")
+		case txn.OpSetEdgePropertyByHandle:
+			t.Fatal("the CREATE logged a single by-handle property frame; this build logs its nine properties in one frame")
+		case txn.OpSetEdgeProperty:
+			t.Fatal("the CREATE logged a per-pair property frame; this build logs by-handle frames only")
 		}
 	}
-	if len(props) != 9 {
-		t.Fatalf("the CREATE transaction holds %d by-handle property frames, want 9", len(props))
+	if len(props) != 1 {
+		t.Fatalf("the CREATE transaction holds %d coalesced property frames, want 1", len(props))
 	}
+	pf := props[0]
 
 	check := func(t *testing.T, cut int64, what string) {
 		t.Helper()
@@ -243,11 +246,11 @@ func TestTornNinePropertyCreate_LeavesNothing(t *testing.T) {
 			t.Fatalf("%s: the committed relationship before the CREATE = %v, want [{rid: 1}]", what, got)
 		}
 	}
-	check(t, props[0].start, "0 of 9 property frames")
-	for k := 1; k <= 9; k++ {
-		check(t, props[k-1].end, fmt.Sprintf("%d of 9 property frames", k))
-	}
-	check(t, props[4].start+int64(wal.HeaderSizeV2)/2, "tail torn inside property frame 5")
+	check(t, pf.start, "before the property frame")
+	check(t, pf.start+int64(wal.HeaderSizeV2)/2, "tail torn inside the property frame's header")
+	check(t, pf.start+(pf.end-pf.start)/2, "tail torn inside the property frame's body")
+	check(t, pf.end-1, "property frame one byte short")
+	check(t, pf.end, "property frame durable, commit marker lost")
 
 	// The complete log recovers the relationship and its nine properties.
 	res, err := recovery.Open[string, float64](src, preaOpts())

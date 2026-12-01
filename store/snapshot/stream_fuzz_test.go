@@ -8,6 +8,7 @@ package snapshot
 // the fuzzer).
 
 import (
+	"bytes"
 	"errors"
 	"hash/crc32"
 	"os"
@@ -130,12 +131,17 @@ func TestRestoreStreamed_DecodeErrorBehindValidChecksum(t *testing.T) {
 				t.Fatal(err)
 			}
 			if file == EdgeHandlesFile {
-				// The index lies inside the zstd payload: patch the payload
-				// (laid out as version 1 for the offset walk) and recompress it.
-				v1 := ehV1(ehPayload(t, data))
+				// The index lies inside a zstd payload: patch the row payload of
+				// the same records (laid out as version 1 for the offset walk)
+				// and recompress it as version 2.
+				rb, err := ReadEdgeHandles(bytes.NewReader(data))
+				if err != nil {
+					t.Fatal(err)
+				}
+				v1 := ehRowFileV1(t, rb)
 				off := firstRecordIndexOffset(t, file, v1)
 				v1[off], v1[off+1], v1[off+2], v1[off+3] = 0xff, 0xff, 0xff, 0x7f
-				data = ehV2(uint64(len(v1)-8), zstdStream(t, v1[8:]))
+				data = ehZstdFile(edgeHandlesFormatVersionZstd, uint64(len(v1)-8), zstdStream(t, v1[8:]))
 			} else {
 				off := firstRecordIndexOffset(t, file, data)
 				data[off], data[off+1], data[off+2], data[off+3] = 0xff, 0xff, 0xff, 0x7f

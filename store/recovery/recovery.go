@@ -2691,6 +2691,9 @@ func applyDecodedOp[N comparable, W any](
 	case txn.OpSetEdgePropertyByHandle:
 		return applySetEdgePropertyByHandle(g, src, dst, rest, op.LegacyTags)
 
+	case txn.OpSetEdgePropertiesByHandle:
+		return applySetEdgePropertiesByHandle(g, src, dst, rest, op.LegacyTags)
+
 	case txn.OpDelEdgePropertyByHandle:
 		return applyDelEdgePropertyByHandle(g, src, dst, rest)
 
@@ -2910,6 +2913,79 @@ func applySetEdgePropertyByHandle[N comparable, W any](g *lpg.Graph[N, W], src, 
 	}
 	if err := g.SetEdgePropertyByHandle(src, dst, handle, key, val); err != nil {
 		return false
+	}
+	g.SeedEdgeHandle(handle + 1)
+	return true
+}
+
+// edgePropertiesEntry is one decoded entry of an
+// [txn.OpSetEdgePropertiesByHandle] frame.
+type edgePropertiesEntry struct {
+	key string
+	val lpg.PropertyValue
+}
+
+// decodeEdgePropertiesByHandle decodes the body of an
+// [txn.OpSetEdgePropertiesByHandle] frame after its two endpoints: the 8-byte
+// handle, a uint16 entry count, then count × (uint16-length-prefixed key,
+// encoded property value). The whole body must be consumed and the count must be
+// at least 2, the smallest run the encoder coalesces; any other body is refused
+// before an entry is applied. entries is reused as storage.
+func decodeEdgePropertiesByHandle(rest []byte, legacyTags bool, entries []edgePropertiesEntry) (uint64, []edgePropertiesEntry, bool) {
+	if len(rest) < 10 {
+		return 0, entries, false
+	}
+	handle := binary.LittleEndian.Uint64(rest)
+	count := int(binary.LittleEndian.Uint16(rest[8:]))
+	rest = rest[10:]
+	// An entry is at least a 2-byte key length and a 1-byte value kind, so a
+	// count the body cannot hold is refused before any entry is decoded.
+	if count < 2 || count > len(rest)/3 {
+		return 0, entries, false
+	}
+	entries = entries[:0]
+	for range count {
+		if len(rest) < 2 {
+			return 0, entries, false
+		}
+		kLen := binary.LittleEndian.Uint16(rest)
+		rest = rest[2:]
+		if uint64(len(rest)) < uint64(kLen) {
+			return 0, entries, false
+		}
+		key := string(rest[:kLen])
+		val, after, err := decodeReplayPropertyValue(rest[kLen:], legacyTags)
+		if err != nil {
+			return 0, entries, false
+		}
+		rest = after
+		entries = append(entries, edgePropertiesEntry{key: key, val: val})
+	}
+	if len(rest) != 0 {
+		return 0, entries, false
+	}
+	return handle, entries, true
+}
+
+// applySetEdgePropertiesByHandle applies an [txn.OpSetEdgePropertiesByHandle]
+// frame (rmp #3154): the same effect, in the same order, as one
+// [txn.OpSetEdgePropertyByHandle] frame per entry. The body is decoded whole
+// before anything is applied, and a frame naming no slot is the counted no-op of
+// [byHandleSlotPresent]. Replaying it twice sets the same values, so the replay
+// is idempotent.
+func applySetEdgePropertiesByHandle[N comparable, W any](g *lpg.Graph[N, W], src, dst N, rest []byte, legacyTags bool) bool {
+	var stack [16]edgePropertiesEntry
+	handle, entries, ok := decodeEdgePropertiesByHandle(rest, legacyTags, stack[:0])
+	if !ok {
+		return false
+	}
+	if !byHandleSlotPresent(g, src, dst, handle) {
+		return true
+	}
+	for i := range entries {
+		if err := g.SetEdgePropertyByHandle(src, dst, handle, entries[i].key, entries[i].val); err != nil {
+			return false
+		}
 	}
 	g.SeedEdgeHandle(handle + 1)
 	return true

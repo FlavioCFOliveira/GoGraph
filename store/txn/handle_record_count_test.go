@@ -173,7 +173,7 @@ func TestCheckSnapshotFoldableCount_Boundary_2784(t *testing.T) {
 	err := checkSnapshotFoldableCount("probe", maxSnapshotPerRecordCount+1, limit)
 	if err == nil {
 		t.Fatalf("checkSnapshotFoldableCount(%d) = nil; store/snapshot's "+
-			"writeEdgeHandleRecord refuses that count, so the record could never be "+
+			"edge handle writer refuses that count, so the record could never be "+
 			"captured", maxSnapshotPerRecordCount+1)
 	}
 	if !errors.Is(err, ErrFieldTooLong) {

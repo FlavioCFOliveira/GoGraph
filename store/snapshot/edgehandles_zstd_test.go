@@ -1,10 +1,11 @@
 package snapshot
 
-// edgehandles_zstd_test.go — edgehandles.bin format version 2, the record
-// payload in one zstd frame (rmp #3138): both loaders restore it to the graph
-// the uncompressed version-1 file restores, version 1 stays readable, and a
-// truncated, damaged or bomb-shaped frame yields a typed error with bounded
-// memory, never a panic.
+// edgehandles_zstd_test.go — the zstd frame of edgehandles.bin (rmp #3138),
+// which holds the row payload in format version 2 and the column-encoded payload
+// in version 3 (rmp #3153): both loaders restore a version-3 file to the graph
+// the version-1 and version-2 files of the same records restore, versions 1 and
+// 2 stay readable, and a truncated, damaged or bomb-shaped frame yields a typed
+// error with bounded memory, never a panic.
 //
 // Layer: short.
 
@@ -39,8 +40,8 @@ func ehFixture(t *testing.T, nodes int) (data []byte, base LoadedSnapshot, dir s
 	return data, base, dir
 }
 
-// ehPayload decompresses a version-2 edgehandles.bin and returns its payload,
-// checking the header's declared length against it.
+// ehPayload decompresses a current-version edgehandles.bin and returns its
+// payload, checking the header's declared length against it.
 func ehPayload(t *testing.T, file []byte) []byte {
 	t.Helper()
 	if len(file) < 16 || binary.LittleEndian.Uint32(file[4:8]) != edgeHandlesFormatVersion {
@@ -61,7 +62,7 @@ func ehPayload(t *testing.T, file []byte) []byte {
 	return payload
 }
 
-// ehV1 returns payload as a version-1 file: the bytes the writer produced
+// ehV1 returns a row payload as a version-1 file: the bytes the writer produced
 // before rmp #3138.
 func ehV1(payload []byte) []byte {
 	out := binary.LittleEndian.AppendUint32(nil, edgeHandlesMagic)
@@ -69,18 +70,24 @@ func ehV1(payload []byte) []byte {
 	return append(out, payload...)
 }
 
-// ehV2 returns a version-2 file declaring declared bytes whose zstd stream
-// holds frame (already compressed).
-func ehV2(declared uint64, frame []byte) []byte {
+// ehV3 returns a current-version file declaring declared bytes whose zstd
+// stream holds frame (already compressed).
+func ehV3(declared uint64, frame []byte) []byte {
+	return ehZstdFile(edgeHandlesFormatVersion, declared, frame)
+}
+
+// ehZstdFile returns a file of the given zstd-framed version declaring declared
+// bytes whose zstd stream holds frame (already compressed).
+func ehZstdFile(version uint32, declared uint64, frame []byte) []byte {
 	out := binary.LittleEndian.AppendUint32(nil, edgeHandlesMagic)
-	out = binary.LittleEndian.AppendUint32(out, edgeHandlesFormatVersion)
+	out = binary.LittleEndian.AppendUint32(out, version)
 	out = binary.LittleEndian.AppendUint64(out, declared)
 	return append(out, frame...)
 }
 
 // zstdStream compresses data as a streamed frame with no content size, so the
 // header's declared length is the only length a reader is told.
-func zstdStream(t *testing.T, data []byte) []byte {
+func zstdStream(t testing.TB, data []byte) []byte {
 	t.Helper()
 	var buf bytes.Buffer
 	enc, err := zstd.NewWriter(&buf, zstd.WithEncoderLevel(zstd.SpeedFastest), zstd.WithEncoderConcurrency(1))
@@ -110,13 +117,12 @@ func restoreBytes(t *testing.T, base *LoadedSnapshot, data []byte) ([3][]byte, e
 	return serialised(t, g), nil
 }
 
-// TestEdgeHandles_V2FormatAndPreChangeEquivalence pins the version-2 layout and
-// its equivalence to the version-1 file it replaced: the header declares the
-// decompressed payload length, the file is smaller than the payload, the
-// payload is byte for byte the version-1 body, and both loaders rebuild from
-// the version-2 file the graph the version-1 file (the pre-change bytes)
-// rebuilds, byte-identical when re-serialised.
-func TestEdgeHandles_V2FormatAndPreChangeEquivalence(t *testing.T) {
+// TestEdgeHandles_V3FormatAndLegacyEquivalence pins the version-3 layout and
+// its equivalence to the row files it replaced: the header declares the
+// decompressed payload length, the file is smaller than the payload, and both
+// loaders rebuild from the version-3 file the graph the version-1 and version-2
+// files of the same records rebuild, byte-identical when re-serialised.
+func TestEdgeHandles_V3FormatAndLegacyEquivalence(t *testing.T) {
 	t.Parallel()
 	data, base, dir := ehFixture(t, 300)
 	if got := binary.LittleEndian.Uint32(data[0:4]); got != edgeHandlesMagic {
@@ -124,44 +130,47 @@ func TestEdgeHandles_V2FormatAndPreChangeEquivalence(t *testing.T) {
 	}
 	payload := ehPayload(t, data)
 	if len(data) >= len(payload) {
-		t.Fatalf("version-2 file %d B is not smaller than its %d B payload", len(data), len(payload))
+		t.Fatalf("version-3 file %d B is not smaller than its %d B payload", len(data), len(payload))
 	}
-	v1 := ehV1(payload)
-
-	// Materialising reader: identical records from both versions.
-	rb2, err := ReadEdgeHandles(bytes.NewReader(data))
+	rb3, err := ReadEdgeHandles(bytes.NewReader(data))
 	if err != nil {
-		t.Fatalf("ReadEdgeHandles(v2): %v", err)
+		t.Fatalf("ReadEdgeHandles(v3): %v", err)
 	}
-	rb1, err := ReadEdgeHandles(bytes.NewReader(v1))
-	if err != nil {
-		t.Fatalf("ReadEdgeHandles(v1): %v", err)
-	}
-	if len(rb2.Records) == 0 || len(rb1.Records) != len(rb2.Records) {
-		t.Fatalf("records v1=%d v2=%d", len(rb1.Records), len(rb2.Records))
-	}
-	for i := range rb2.Records {
-		a, b := rb1.Records[i], rb2.Records[i]
-		if a.Src != b.Src || a.Dst != b.Dst || a.Handle != b.Handle || strings.Join(a.Labels, ",") != strings.Join(b.Labels, ",") || len(a.Properties) != len(b.Properties) {
-			t.Fatalf("record %d differs: v1 %+v, v2 %+v", i, a, b)
-		}
-		for k, v := range a.Properties {
-			ea, erra := encodePropertyValue(v)
-			eb, errb := encodePropertyValue(b.Properties[k])
-			if erra != nil || errb != nil || v.Kind() != b.Properties[k].Kind() || !bytes.Equal(ea, eb) {
-				t.Fatalf("record %d property %s differs: v1 %v, v2 %v", i, k, v, b.Properties[k])
-			}
-		}
+	v1 := ehRowFileV1(t, rb3)
+	v2 := ehRowFileV2(t, rb3)
+	if len(data) >= len(v2) {
+		t.Errorf("version-3 file %d B is not smaller than the version-2 file of the same records, %d B", len(data), len(v2))
 	}
 
-	// Streamed loader: the graph from v2 equals the graph from v1.
+	// Materialising reader: identical records from every version.
+	for name, file := range map[string][]byte{"v1": v1, "v2": v2} {
+		rb, err := ReadEdgeHandles(bytes.NewReader(file))
+		if err != nil {
+			t.Fatalf("ReadEdgeHandles(%s): %v", name, err)
+		}
+		if len(rb3.Records) == 0 {
+			t.Fatal("the fixture wrote no edge handle record")
+		}
+		ehSameRecords(t, name, rb.Records, rb3.Records)
+	}
+
+	// Streamed loader: the graph from v3 equals the graph from v1 and v2.
 	want, err := restoreBytes(t, &base, v1)
 	if err != nil {
 		t.Fatalf("streamed restore of v1: %v", err)
 	}
-	got, err := restoreBytes(t, &base, data)
+	got2, err := restoreBytes(t, &base, v2)
 	if err != nil {
 		t.Fatalf("streamed restore of v2: %v", err)
+	}
+	for i := range want {
+		if !bytes.Equal(got2[i], want[i]) {
+			t.Fatalf("streamed restore of v2 differs from v1 in component %d", i)
+		}
+	}
+	got, err := restoreBytes(t, &base, data)
+	if err != nil {
+		t.Fatalf("streamed restore of v3: %v", err)
 	}
 	// Materialising loader, through the manifest: the graph equals both.
 	full, err := LoadSnapshotFull(dir)
@@ -175,10 +184,10 @@ func TestEdgeHandles_V2FormatAndPreChangeEquivalence(t *testing.T) {
 	fromFull := serialised(t, gFull)
 	for i, name := range []string{"labels", "properties", "edgehandles"} {
 		if !bytes.Equal(got[i], want[i]) {
-			t.Errorf("streamed %s from v2 differs from v1 (%d vs %d bytes)", name, len(got[i]), len(want[i]))
+			t.Errorf("streamed %s from v3 differs from v1 (%d vs %d bytes)", name, len(got[i]), len(want[i]))
 		}
 		if !bytes.Equal(fromFull[i], want[i]) {
-			t.Errorf("materialised %s from v2 differs from v1 (%d vs %d bytes)", name, len(fromFull[i]), len(want[i]))
+			t.Errorf("materialised %s from v3 differs from v1 (%d vs %d bytes)", name, len(fromFull[i]), len(want[i]))
 		}
 	}
 }
@@ -202,11 +211,11 @@ func ehCorrupt(t *testing.T, base *LoadedSnapshot, data []byte, wantMsg string) 
 	}
 }
 
-// TestEdgeHandles_V2TruncatedOrDamaged cuts and damages a version-2 file at
+// TestEdgeHandles_V3TruncatedOrDamaged cuts and damages a version-3 file at
 // several places — the header, the declared length, the frame header, the
 // middle of the frame, and its content checksum — and requires a typed error
 // from both readers every time.
-func TestEdgeHandles_V2TruncatedOrDamaged(t *testing.T) {
+func TestEdgeHandles_V3TruncatedOrDamaged(t *testing.T) {
 	t.Parallel()
 	data, base, _ := ehFixture(t, 120)
 	for _, cut := range []int{6, 12, 16, 20, len(data) / 2, len(data) - 4, len(data) - 1} {
@@ -221,42 +230,46 @@ func TestEdgeHandles_V2TruncatedOrDamaged(t *testing.T) {
 	ehCorrupt(t, &base, append(bytes.Clone(data), 0xde, 0xad, 0xbe, 0xef), "zstd stream end")
 }
 
-// TestEdgeHandles_V2DeclaredLengthEnforced pins the declared payload length: a
+// TestEdgeHandles_V3DeclaredLengthEnforced pins the declared payload length: a
 // length above the 1 TiB ceiling, a length longer than the payload, a length
 // shorter than it, and a record count the declared length cannot hold are all
 // refused with ErrEdgeHandlesCorrupted.
-func TestEdgeHandles_V2DeclaredLengthEnforced(t *testing.T) {
+func TestEdgeHandles_V3DeclaredLengthEnforced(t *testing.T) {
 	t.Parallel()
 	data, base, _ := ehFixture(t, 60)
 	payload := ehPayload(t, data)
 	frame := zstdStream(t, payload)
 	n := uint64(len(payload))
 
-	ehCorrupt(t, &base, ehV2(edgeHandlesMaxPayload+1, frame), "implausible payload length")
-	ehCorrupt(t, &base, ehV2(n+64, frame), "")
-	ehCorrupt(t, &base, ehV2(n-1, frame), "")
-	// A payload of empty tables declaring one record in 24 bytes.
-	tiny := make([]byte, 24)
+	ehCorrupt(t, &base, ehV3(edgeHandlesMaxPayload+1, frame), "implausible payload length")
+	ehCorrupt(t, &base, ehV3(n+64, frame), "")
+	ehCorrupt(t, &base, ehV3(n-1, frame), "")
+	// A payload declaring two records in 8 bytes, which hold one at most.
+	tiny := binary.LittleEndian.AppendUint64(nil, 2)
+	ehCorrupt(t, &base, ehV3(8, zstdStream(t, tiny)), "exceeds what the")
+	// The same bound on the row payload of version 2: empty tables declaring
+	// one record in 24 bytes.
+	tiny = make([]byte, 24)
 	binary.LittleEndian.PutUint64(tiny[16:], 1)
-	ehCorrupt(t, &base, ehV2(24, zstdStream(t, tiny)), "exceeds what the")
+	ehCorrupt(t, &base, ehZstdFile(edgeHandlesFormatVersionZstd, 24, zstdStream(t, tiny)), "exceeds what the")
 	// The exact length is accepted.
-	if _, err := ReadEdgeHandles(bytes.NewReader(ehV2(n, frame))); err != nil {
+	if _, err := ReadEdgeHandles(bytes.NewReader(ehV3(n, frame))); err != nil {
 		t.Fatalf("exact declared length refused: %v", err)
 	}
 }
 
-// TestEdgeHandles_V2DecompressionBombRejected compresses a valid payload
+// TestEdgeHandles_V3DecompressionBombRejected compresses a valid payload
 // followed by 64 MiB of zeros, declaring only the valid payload's length, and
 // requires both readers to refuse it as exceeding its declared length while
 // allocating far less than the decompressed size. A single-segment frame whose
 // content size exceeds the 4 MiB decoder bound is refused the same way.
 // Not parallel: it measures the allocation of the read.
-func TestEdgeHandles_V2DecompressionBombRejected(t *testing.T) {
+func TestEdgeHandles_V3DecompressionBombRejected(t *testing.T) {
 	data, base, _ := ehFixture(t, 60)
 	payload := ehPayload(t, data)
 	const zeros = 64 << 20
 	bombPayload := append(bytes.Clone(payload), make([]byte, zeros)...)
-	bomb := ehV2(uint64(len(payload)), zstdStream(t, bombPayload))
+	bomb := ehV3(uint64(len(payload)), zstdStream(t, bombPayload))
 	if len(bomb) > zeros/100 {
 		t.Fatalf("bomb file is %d B; the fixture must be highly compressible", len(bomb))
 	}
@@ -281,7 +294,7 @@ func TestEdgeHandles_V2DecompressionBombRejected(t *testing.T) {
 		t.Fatal(err)
 	}
 	big := append(bytes.Clone(payload), make([]byte, 8<<20)...)
-	single := ehV2(uint64(len(big)), enc.EncodeAll(big, nil))
+	single := ehV3(uint64(len(big)), enc.EncodeAll(big, nil))
 	if err := enc.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -289,17 +302,24 @@ func TestEdgeHandles_V2DecompressionBombRejected(t *testing.T) {
 }
 
 // TestEdgeHandles_V1StillReadable pins the decision of rmp #3138 to keep
-// reading version 1: a version-1 file restores through both readers, and its
-// trailing bytes are left to the manifest checksum as before.
+// reading version 1, and of rmp #3153 to keep reading version 2: a file of
+// either version restores through both readers, and a version-1 file's trailing
+// bytes are left to the manifest checksum as before.
 func TestEdgeHandles_V1StillReadable(t *testing.T) {
 	t.Parallel()
 	data, base, _ := ehFixture(t, 60)
-	v1 := ehV1(ehPayload(t, data))
-	if _, err := ReadEdgeHandles(bytes.NewReader(v1)); err != nil {
-		t.Fatalf("ReadEdgeHandles(v1): %v", err)
+	rb, err := ReadEdgeHandles(bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, err := restoreBytes(t, &base, v1); err != nil {
-		t.Fatalf("streamed restore of v1: %v", err)
+	v1 := ehRowFileV1(t, rb)
+	for name, file := range map[string][]byte{"v1": v1, "v2": ehRowFileV2(t, rb)} {
+		if _, err := ReadEdgeHandles(bytes.NewReader(file)); err != nil {
+			t.Fatalf("ReadEdgeHandles(%s): %v", name, err)
+		}
+		if _, err := restoreBytes(t, &base, file); err != nil {
+			t.Fatalf("streamed restore of %s: %v", name, err)
+		}
 	}
 	// An unknown version is still refused.
 	v4 := bytes.Clone(v1)
@@ -309,23 +329,19 @@ func TestEdgeHandles_V1StillReadable(t *testing.T) {
 
 // FuzzReadEdgeHandles feeds arbitrary bytes to the materialising reader. It
 // must never panic and must return nil or ErrEdgeHandlesCorrupted. The seeds
-// are a valid version-2 file, its version-1 form, and truncations of both.
+// are a valid version-3 file, the version-1 form of its records, and
+// truncations of both.
 func FuzzReadEdgeHandles(f *testing.F) {
 	_, dir := streamFixture(f, 8)
 	data, err := os.ReadFile(filepath.Join(dir, EdgeHandlesFile)) //nolint:gosec // G304: path under the fixture's temp dir
 	if err != nil {
 		f.Fatal(err)
 	}
-	dec, err := zstd.NewReader(nil)
+	rb, err := ReadEdgeHandles(bytes.NewReader(data))
 	if err != nil {
 		f.Fatal(err)
 	}
-	payload, err := dec.DecodeAll(data[16:], nil)
-	dec.Close()
-	if err != nil {
-		f.Fatal(err)
-	}
-	v1 := ehV1(payload)
+	v1 := ehRowFileV1(f, rb)
 	f.Add(data)
 	f.Add(data[:len(data)/2])
 	f.Add(data[:16])
@@ -336,4 +352,28 @@ func FuzzReadEdgeHandles(f *testing.F) {
 			t.Fatalf("error %v, want nil or ErrEdgeHandlesCorrupted", err)
 		}
 	})
+}
+
+// ehSameRecords fails t unless got and want hold the same records in the same
+// order: endpoints, handle, labels, and every property with its kind and its
+// encoded bytes.
+func ehSameRecords(t testing.TB, what string, got, want []EdgeHandleRecord) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("%s: %d records, want %d", what, len(got), len(want))
+	}
+	for i := range want {
+		a, b := got[i], want[i]
+		if a.Src != b.Src || a.Dst != b.Dst || a.Handle != b.Handle || strings.Join(a.Labels, "\x00") != strings.Join(b.Labels, "\x00") || len(a.Properties) != len(b.Properties) {
+			t.Fatalf("%s: record %d differs: %+v, want %+v", what, i, a, b)
+		}
+		for k, v := range b.Properties {
+			w, ok := a.Properties[k]
+			ea, erra := encodePropertyValue(w)
+			eb, errb := encodePropertyValue(v)
+			if !ok || erra != nil || errb != nil || v.Kind() != w.Kind() || !bytes.Equal(ea, eb) {
+				t.Fatalf("%s: record %d property %s = %v, want %v", what, i, k, w, v)
+			}
+		}
+	}
 }

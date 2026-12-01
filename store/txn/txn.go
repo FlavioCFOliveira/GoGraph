@@ -352,6 +352,19 @@ const (
 	// after every pre-existing OpKind so a WAL written by an older binary never
 	// carries it, and a reader that predates it surfaces it as an unknown kind.
 	OpRemoveEdgeByHandle
+
+	// OpSetEdgePropertiesByHandle is a WAL record kind, never a buffered op: the
+	// commit encoder writes a run of two or more consecutive
+	// [OpSetEdgePropertyByHandle] ops of one transaction that name the same
+	// (src, dst, handle) as one frame of this kind, so a relationship created
+	// with n properties costs one frame instead of n (rmp #3154). Recovery
+	// applies its entries in order, exactly as it would apply the n frames. The
+	// body is the two codec-encoded endpoints, the 8-byte little-endian handle, a
+	// uint16 entry count (at least 2), then per entry a uint16-length-prefixed
+	// key and the encoded property value (see [encodeEdgePropertiesByHandleInto]).
+	// It is written only in WAL frame version 3, which every build that predates
+	// it refuses.
+	OpSetEdgePropertiesByHandle
 )
 
 // ConstraintKind is the wire tag distinguishing UNIQUE from NOT NULL in an
@@ -2394,14 +2407,23 @@ func (t *Tx[N, W]) appendChecked(commitTS uint64) (hasSeq bool, watermark int64,
 	// The id annex (WAL v2 step 3) is resolved and encoded BEFORE the run, so the
 	// WAL writer's critical section does no mapper lookups. A failure here writes
 	// nothing and mints nothing.
-	annexBuf := getEncodeScratch()
-	defer putEncodeScratch(annexBuf)
-	annex, anErr := t.buildAnnex((*annexBuf)[:0])
+	annex, anErr := t.resolveAnnex()
+	var annexBytes []byte
+	if anErr == nil {
+		annexBuf := getEncodeScratch()
+		defer putEncodeScratch(annexBuf)
+		// Encoded here with refs by op index, so a key the codec refuses fails
+		// the commit before a sequence is minted; the run re-encodes it with
+		// frame indices only when it coalesced a run of ops (rmp #3154).
+		annexBytes, anErr = t.appendAnnex((*annexBuf)[:0], annex, nil)
+		*annexBuf = annexBytes
+	}
 	if anErr != nil {
 		t.markFinished()
 		return false, 0, anErr
 	}
-	*annexBuf = annex
+	frames := getOpFrames()
+	defer putOpFrames(frames)
 	// ONE contiguous run, not a loop of independent appends (rmp #2302, audit
 	// finding E5). Recovery commits the ops carrying a marker's own TxnSeq and
 	// discards the buffered prefix as orphaned, which is correct only while a
@@ -2434,18 +2456,40 @@ func (t *Tx[N, W]) appendChecked(commitTS uint64) (hasSeq bool, watermark int64,
 		// the mint and the apply-gate turn survivable (rmp #2727).
 		seq := t.store.txnSeq.Add(1)
 		t.applyGateSeq, t.applyGateMinted = seq, true
-		for _, op := range t.ops {
-			payload, enErr := encodeOpTypedV3Into((*scratch)[:0], op, seq, t.store.codec, t.store.wcodec, valueLimit)
+		for i := 0; i < len(t.ops); {
+			// A run of by-handle property sets on one relationship is written as
+			// one OpSetEdgePropertiesByHandle frame (rmp #3154); n reports how
+			// many ops it carries, 0 when the run is a single op or its first two
+			// entries do not fit one frame, which are then written one per frame.
+			payload, n, enErr := encodeEdgePropertiesRunV3Into((*scratch)[:0], t.ops[i:], seq, t.store.codec, valueLimit)
 			if enErr != nil {
 				return enErr
+			}
+			if n == 0 {
+				payload, enErr = encodeOpTypedV3Into((*scratch)[:0], t.ops[i], seq, t.store.codec, t.store.wcodec, valueLimit)
+				if enErr != nil {
+					return enErr
+				}
+				n = 1
 			}
 			*scratch = payload // retain the (possibly grown) backing array for reuse
 			if err := emit(payload); err != nil {
 				return err
 			}
+			if n > 1 {
+				frames.add(uint64(i), n)
+			}
+			i += n
 		}
 		marker := encodeCommitV3Into((*scratch)[:0], seq, commitTS)
-		marker = append(marker, annex...)
+		if len(frames.starts) == 0 {
+			marker = append(marker, annexBytes...)
+		} else {
+			var err error
+			if marker, err = t.appendAnnex(marker, annex, frames); err != nil {
+				return err
+			}
+		}
 		*scratch = marker
 		return emit(marker)
 	})

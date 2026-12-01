@@ -37,7 +37,8 @@ import "github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 // as that record lived. The at-cap control committed, checkpointed, and
 // truncated the WAL to 0. At the REAL cap the same writer refuses at exactly
 // 1_048_577 and accepts at 1_048_576, for the property count and the label
-// count alike (measured directly against writeEdgeHandleRecord).
+// count alike (measured directly against the snapshot record writer; since rmp
+// #3153 the row-group writer of edgehandles.bin enforces the same ceiling).
 //
 // Accepting a write that can never be folded is a bounded-resources defect
 // under the module's concurrency mandate and a durability trap under its ACID

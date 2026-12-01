@@ -57,8 +57,15 @@ import (
 // which is exactly the class the manifest-name gate could not see.
 var gateCastagnoli = crc32.MakeTable(crc32.Castagnoli)
 
+// poisonVersion is the properties.bin format version the fixture stamps: one no
+// build writes. It was 2 until rmp #3186 made version 2 the current format, at
+// which point the "poisoned" image became readable and this gate test failed
+// for a reason that had nothing to do with the gate.
+const poisonVersion uint32 = 0xFFFF_FFFF
+
 // poisonPropertiesVersion rewrites the format-version field in the snapshot's
-// properties.bin from 1 to 2 and then re-stamps the manifest entry with the new
+// properties.bin to [poisonVersion], a version no build writes, and then
+// re-stamps the manifest entry with the new
 // CRC32C and size, so the published snapshot is internally consistent and
 // passes every integrity check the reader performs BEFORE parsing.
 //
@@ -98,7 +105,7 @@ func poisonPropertiesVersion(dir string) error {
 	// Layout: [0:4] magic 'SPRP', [4:8] format version. Leave the magic alone so
 	// the reader gets past it and refuses on the VERSION — a snapshot written by
 	// a future GoGraph, not a random corruption.
-	binary.LittleEndian.PutUint32(b[4:8], 2)
+	binary.LittleEndian.PutUint32(b[4:8], poisonVersion)
 	if err := os.WriteFile(pPath, b, 0o600); err != nil { //nolint:gosec // G703: test-owned path built from the t.TempDir() the fixture just wrote
 		return err
 	}
