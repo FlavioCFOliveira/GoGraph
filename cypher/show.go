@@ -185,12 +185,14 @@ func (e *Engine) applyShowProjection(cols []string, rows []exec.Row, proj *ir.Sh
 
 	outCols := showOutputColumns(proj)
 	out := make([]exec.Row, 0, len(rows))
-	// A per-row scope map reused across rows: it is fully overwritten each
-	// iteration and only read (never retained) by expr.Eval.
-	scope := make(expr.RowContext, len(proj.Project))
+	// A per-row scope reused across rows: it is fully overwritten each
+	// iteration and only read (never retained) by expr.Eval. The names are
+	// projection outputs no plan layout describes, so they live in the
+	// context's overflow map.
+	scope := expr.RowContextOf(make(map[string]expr.Value, len(proj.Project)))
 	for _, row := range rows {
 		for i, p := range proj.Project {
-			scope[p.Output] = row[srcIdx[i]]
+			scope.Set(p.Output, row[srcIdx[i]])
 		}
 		if proj.Where != nil {
 			v, err := expr.Eval(proj.Where, scope, params, e.reg)

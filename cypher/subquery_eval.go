@@ -525,7 +525,8 @@ func (e *subqueryEvaluator) prepareDrive(ctx context.Context, cs *compiledSubque
 	for i, v := range cs.outerVars {
 		// Downgrade NodeValue / RelValue back to IntegerValue(ID) so the inner
 		// plan's scan/expand operators see the same NodeID layout they expect.
-		seedRow[i] = downgradeForRow(row[v])
+		bound, _ := row.Get(v)
+		seedRow[i] = downgradeForRow(bound)
 	}
 	if cs.arg != nil {
 		cs.arg.SetOuterRow(seedRow)
@@ -551,8 +552,8 @@ func (e *subqueryEvaluator) prepareDrive(ctx context.Context, cs *compiledSubque
 // and the filter — along with the duplicated copy of the sentinel constant that
 // this file had to keep in step with cypher/expr — is gone.
 func outerVarsFromRow(row expr.RowContext) []string {
-	out := make([]string, 0, len(row))
-	for k := range row {
+	out := make([]string, 0, row.Len())
+	for k := range row.All() {
 		out = append(out, k)
 	}
 	// Sort for deterministic seed-row layout. The compiled schema map mirrors

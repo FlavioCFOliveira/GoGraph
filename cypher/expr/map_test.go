@@ -41,12 +41,12 @@ func varEntry(name string) *ast.MapProjectionItem {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestMapProj_PropSelector_Node(t *testing.T) {
-	row := expr.RowContext{
+	row := expr.RowContextOf(map[string]expr.Value{
 		"n": expr.NodeValue{
 			ID:         1,
 			Properties: expr.MapValue{"name": expr.StringValue("Alice"), "age": expr.IntegerValue(30)},
 		},
-	}
+	})
 	e := mapProj(varExpr("n"), propSelector("name"), propSelector("age"))
 	v := eval(t, e, row, nil)
 	mv, ok := v.(expr.MapValue)
@@ -62,12 +62,12 @@ func TestMapProj_PropSelector_Node(t *testing.T) {
 }
 
 func TestMapProj_PropSelector_MissingKey(t *testing.T) {
-	row := expr.RowContext{
+	row := expr.RowContextOf(map[string]expr.Value{
 		"n": expr.NodeValue{
 			ID:         1,
 			Properties: expr.MapValue{"name": expr.StringValue("Alice")},
 		},
-	}
+	})
 	e := mapProj(varExpr("n"), propSelector("missing"))
 	v := eval(t, e, row, nil)
 	mv, ok := v.(expr.MapValue)
@@ -80,9 +80,9 @@ func TestMapProj_PropSelector_MissingKey(t *testing.T) {
 }
 
 func TestMapProj_PropSelector_MapSubject(t *testing.T) {
-	row := expr.RowContext{
+	row := expr.RowContextOf(map[string]expr.Value{
 		"m": expr.MapValue{"x": expr.IntegerValue(10), "y": expr.IntegerValue(20)},
-	}
+	})
 	e := mapProj(varExpr("m"), propSelector("x"))
 	v := eval(t, e, row, nil)
 	mv, ok := v.(expr.MapValue)
@@ -99,7 +99,7 @@ func TestMapProj_PropSelector_MapSubject(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestMapProj_StarSelector_ClonesAll(t *testing.T) {
-	row := expr.RowContext{
+	row := expr.RowContextOf(map[string]expr.Value{
 		"n": expr.NodeValue{
 			ID: 1,
 			Properties: expr.MapValue{
@@ -107,7 +107,7 @@ func TestMapProj_StarSelector_ClonesAll(t *testing.T) {
 				"b": expr.IntegerValue(2),
 			},
 		},
-	}
+	})
 	e := mapProj(varExpr("n"), allSelector())
 	v := eval(t, e, row, nil)
 	mv, ok := v.(expr.MapValue)
@@ -123,13 +123,13 @@ func TestMapProj_StarSelector_ClonesAll(t *testing.T) {
 }
 
 func TestMapProj_StarSelector_RelSubject(t *testing.T) {
-	row := expr.RowContext{
+	row := expr.RowContextOf(map[string]expr.Value{
 		"r": expr.RelationshipValue{
 			ID:         1,
 			Type:       "KNOWS",
 			Properties: expr.MapValue{"since": expr.IntegerValue(2020)},
 		},
-	}
+	})
 	e := mapProj(varExpr("r"), allSelector())
 	v := eval(t, e, row, nil)
 	mv, ok := v.(expr.MapValue)
@@ -146,7 +146,7 @@ func TestMapProj_StarSelector_RelSubject(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestMapProj_ComputedEntry(t *testing.T) {
-	row := expr.RowContext{"n": expr.NodeValue{ID: 1, Properties: expr.MapValue{"name": expr.StringValue("Bob")}}}
+	row := expr.RowContextOf(map[string]expr.Value{"n": expr.NodeValue{ID: 1, Properties: expr.MapValue{"name": expr.StringValue("Bob")}}})
 	e := mapProj(varExpr("n"),
 		propSelector("name"),
 		computedEntry("extra", intLit(99)),
@@ -166,10 +166,10 @@ func TestMapProj_ComputedEntry(t *testing.T) {
 
 func TestMapProj_VarEntry(t *testing.T) {
 	// n{age} where age is a bound variable → {age: <value>}
-	row := expr.RowContext{
+	row := expr.RowContextOf(map[string]expr.Value{
 		"n":   expr.NodeValue{ID: 1},
 		"age": expr.IntegerValue(42),
-	}
+	})
 	e := mapProj(varExpr("n"), varEntry("age"))
 	v := eval(t, e, row, nil)
 	mv, ok := v.(expr.MapValue)
@@ -187,7 +187,7 @@ func TestMapProj_VarEntry(t *testing.T) {
 
 func TestMapProj_NullSubject(t *testing.T) {
 	e := mapProj(nullLit(), propSelector("x"))
-	v := eval(t, e, nil, nil)
+	v := eval(t, e, expr.RowContext{}, nil)
 	if !expr.IsNull(v) {
 		t.Errorf("null subject should return null, got %v", v)
 	}

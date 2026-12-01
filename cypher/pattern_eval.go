@@ -286,7 +286,7 @@ func (pe *patternEvaluator) enumeratePatternMatches(ctx context.Context, pp *ast
 	var startIDs []graph.NodeID
 	if startNode != nil && startNode.Variable != nil {
 		varName := *startNode.Variable
-		if v, ok := row[varName]; ok {
+		if v, ok := row.Get(varName); ok {
 			id, resolved := nodeIDFromValue(v, mapper)
 			if !resolved {
 				return nil
@@ -323,7 +323,7 @@ func (pe *patternEvaluator) enumeratePatternMatches(ctx context.Context, pp *ast
 			// The start node's map reads the start node itself: bind it first
 			// (rmp #2916).
 			base := cloneRow(row)
-			base[*startNode.Variable] = nodeValueForID(pe.g, sid)
+			base.Set(*startNode.Variable, nodeValueForID(pe.g, sid))
 			props, ok, err := pe.resolveNodeProps(ctx, startNode, base)
 			if err != nil {
 				return err
@@ -341,7 +341,7 @@ func (pe *patternEvaluator) enumeratePatternMatches(ctx context.Context, pp *ast
 		}
 		base := cloneRow(row)
 		if startNode != nil && startNode.Variable != nil {
-			base[*startNode.Variable] = nodeValueForID(pe.g, sid)
+			base.Set(*startNode.Variable, nodeValueForID(pe.g, sid))
 		}
 		if err := pe.enumerateSteps(ctx, sid, steps, late, base, used, cb); err != nil {
 			return err
@@ -396,7 +396,7 @@ func (pe *patternEvaluator) enumerateSteps(ctx context.Context, srcID graph.Node
 			}
 			next := cloneRow(row)
 			if s.node != nil && s.node.Variable != nil {
-				next[*s.node.Variable] = nodeValueForID(pe.g, dstID)
+				next.Set(*s.node.Variable, nodeValueForID(pe.g, dstID))
 			}
 			if isLate {
 				if ok, err := pe.lateHopQualifies(ctx, s, c, dstID, next); err != nil || !ok {
@@ -457,10 +457,10 @@ func (pe *patternEvaluator) enumerateSteps(ctx context.Context, srcID graph.Node
 		}
 		next := cloneRow(row)
 		if s.node != nil && s.node.Variable != nil {
-			next[*s.node.Variable] = nodeValueForID(pe.g, dstID)
+			next.Set(*s.node.Variable, nodeValueForID(pe.g, dstID))
 		}
 		if s.rel != nil && s.rel.Variable != nil {
-			next[*s.rel.Variable] = relValueFromHop(pe.g, c, s.rel)
+			next.Set(*s.rel.Variable, relValueFromHop(pe.g, c, s.rel))
 		}
 		if isLate {
 			ok, err := pe.lateHopQualifies(ctx, s, c, dstID, next)
@@ -790,13 +790,11 @@ func pushRel(used relPath, r relInstance) relPath {
 }
 
 // cloneRow returns a shallow copy of row so the callback never mutates
-// the caller's map.
+// the caller's bindings. The copy owns its slots and overflow map, so the names
+// the walk binds on it — none of which the plan layout need hold — never reach
+// row (rmp #2876).
 func cloneRow(row expr.RowContext) expr.RowContext {
-	out := make(expr.RowContext, len(row)+2)
-	for k, v := range row {
-		out[k] = v
-	}
-	return out
+	return row.Clone()
 }
 
 // nodeValueForID materialises an expr.NodeValue for nodeID using the
@@ -913,7 +911,7 @@ func (pe *patternEvaluator) matchPattern(ctx context.Context, pp *ast.PathPatter
 	if startNode != nil && startNode.Variable != nil {
 		// Bound variable: look it up in the row.
 		varName := *startNode.Variable
-		if v, ok := row[varName]; ok {
+		if v, ok := row.Get(varName); ok {
 			id, resolved := nodeIDFromValue(v, mapper)
 			if !resolved {
 				// Variable is NULL or not a node — no match.
@@ -1114,7 +1112,7 @@ func (pe *patternEvaluator) boundEndID(np *ast.NodePattern, row expr.RowContext)
 	if np == nil || np.Variable == nil {
 		return 0, false, false
 	}
-	v, present := row[*np.Variable]
+	v, present := row.Get(*np.Variable)
 	if !present {
 		return 0, false, false
 	}
@@ -1510,7 +1508,7 @@ func (pe *patternEvaluator) boundRelHop(cur graph.NodeID, s step, row expr.RowCo
 	if s.rel == nil || !ir.UserNamed(s.rel.Variable) {
 		return c, false, false
 	}
-	v, present := row[*s.rel.Variable]
+	v, present := row.Get(*s.rel.Variable)
 	if !present {
 		return c, false, false
 	}
@@ -1573,7 +1571,7 @@ func (pe *patternEvaluator) checkStartNode(np *ast.NodePattern, props *nodePropV
 	// If variable is bound, it must equal srcID.
 	if np.Variable != nil {
 		varName := *np.Variable
-		if v, ok := row[varName]; ok {
+		if v, ok := row.Get(varName); ok {
 			mapper := pe.g.AdjList().Mapper()
 			boundID, resolved := nodeIDFromValue(v, mapper)
 			if !resolved || boundID != srcID {
@@ -1595,7 +1593,7 @@ func (pe *patternEvaluator) checkEndNode(s step, dstID graph.NodeID, row expr.Ro
 	}
 	if np.Variable != nil {
 		varName := *np.Variable
-		if v, ok := row[varName]; ok {
+		if v, ok := row.Get(varName); ok {
 			mapper := pe.g.AdjList().Mapper()
 			boundID, resolved := nodeIDFromValue(v, mapper)
 			if !resolved || boundID != dstID {

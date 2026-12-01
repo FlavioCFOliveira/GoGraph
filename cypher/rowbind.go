@@ -2,7 +2,9 @@ package cypher
 
 import (
 	"sync"
+	"sync/atomic"
 
+	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
@@ -151,8 +153,9 @@ type bindMeta struct {
 // already answered: its column, the set of maps that hold its name, the metadata
 // those maps carried, and its entry in the closure's scalar-use analysis.
 //
-// name survives because the RowContext is still a map keyed by name — binding it
-// positionally is rmp #2876, and is deliberately not attempted here.
+// The variable's position in the walk is also its slot in the [expr.RowContext]
+// the plan builds: [rowBindPlan.layout] names slot i after vars[i].name, so the
+// per-row path stores by index and never by name (rmp #2876).
 type boundVar struct {
 	name string
 	// meta is nil unless kind&bindEntityKinds != 0.
@@ -172,15 +175,24 @@ type boundVar struct {
 // # Concurrency
 //
 // Safe for concurrent use by any number of goroutines once constructed. Every
-// field but vars is written only by [newRowBindPlan]; vars is written once inside
-// the [sync.Once] and read-only afterwards, so the Once's happens-before edge
-// covers every reader.
+// field but vars and layout is written only by [newRowBindPlan]; vars is written
+// once inside the [sync.Once] and read-only afterwards, so the Once's
+// happens-before edge covers every reader; layout is published through an
+// atomic pointer by [rowBindPlan.rowLayout].
 type rowBindPlan struct {
 	rs        rowSchema
 	bopts     *buildOpts
 	g         *lpg.ReadView[string, float64]
 	scalarUse map[string]*nodeScalarUse
 	vars      []boundVar
+	// layout names the slots of every [expr.RowContext] this plan builds: slot
+	// i is walk[i]. It is built by the first ROW that needs it, through
+	// [rowBindPlan.rowLayout], never at a scope boundary: a boundary resolves
+	// every plan of its scope, including the many a columnar or pushed-down
+	// shape never runs a row through, and building a layout for each of those
+	// cost two allocations per plan per execution (measured on
+	// bench/cypher_scale BenchmarkFilterProject: +9 allocs/op).
+	layout atomic.Pointer[expr.RowLayout]
 	// resolveOnce is the bound method value handed to once.Do, bound ONCE at
 	// construction. `once.Do(p.resolve)` would build a fresh method value on
 	// every call, and because sync.Once.Do passes it to the non-inlinable
@@ -207,6 +219,17 @@ func newRowBindPlan(rs rowSchema, bopts *buildOpts, g *lpg.ReadView[string, floa
 		bopts.pendingBindPlans = append(bopts.pendingBindPlans, p)
 	}
 	return p
+}
+
+// newWalkLayout returns the [expr.RowLayout] whose slot i is named after walk[i].
+// The walk is flattened from a map, so its names are distinct, as the layout
+// requires.
+func newWalkLayout(walk schemaWalk) *expr.RowLayout {
+	names := make([]string, len(walk))
+	for i, w := range walk {
+		names[i] = w.name
+	}
+	return expr.NewRowLayout(names)
 }
 
 // flushBindPlans resolves every [rowBindPlan] made since the last flush and
@@ -453,4 +476,19 @@ func (p *rowBindPlan) resolve() {
 		vars[i] = v
 	}
 	p.vars = vars
+}
+
+// rowLayout returns the plan's [expr.RowLayout], building it on first use. Two
+// goroutines racing on the first row may both build one; the CompareAndSwap
+// keeps exactly one, and the two are identical anyway, since both derive from
+// the same immutable walk. Afterwards the cost is one atomic load.
+func (p *rowBindPlan) rowLayout() *expr.RowLayout {
+	if l := p.layout.Load(); l != nil {
+		return l
+	}
+	l := newWalkLayout(p.rs.walk)
+	if !p.layout.CompareAndSwap(nil, l) {
+		return p.layout.Load()
+	}
+	return l
 }

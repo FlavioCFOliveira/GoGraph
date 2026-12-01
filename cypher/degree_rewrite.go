@@ -141,14 +141,14 @@ func recogniseDegreePattern(pat *ast.Pattern, where *ast.Where, row expr.RowCont
 	}
 	// ANCHOR must be BOUND: the degree is taken of the node the outer row
 	// supplies. An unbound anchor has no node to take a degree of.
-	if _, bound := row[shape.AnchorVar]; !bound {
+	if _, bound := row.Get(shape.AnchorVar); !bound {
 		return nil, false
 	}
 	// FAR NODE must NOT be bound. Its variable may be introduced here — it is
 	// scoped to the subquery — but naming a variable the outer row already binds
 	// makes this an expand-into between two fixed endpoints rather than a degree.
 	if shape.FarVar != "" {
-		if _, bound := row[shape.FarVar]; bound {
+		if _, bound := row.Get(shape.FarVar); bound {
 			return nil, false
 		}
 	}
@@ -172,7 +172,7 @@ func (s *degreeShape) count(g *lpg.ReadView[string, float64], row expr.RowContex
 	if g == nil {
 		return 0, false
 	}
-	v, present := row[s.anchorVar]
+	v, present := row.Get(s.anchorVar)
 	if !present {
 		return 0, false
 	}

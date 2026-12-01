@@ -97,7 +97,7 @@ func boundAnchorRow(tb testing.TB, g *lpg.Graph[string, float64], anchorVar stri
 	if !ok {
 		tb.Fatal("centre node 'c' has no interned NodeID")
 	}
-	return expr.RowContext{anchorVar: expr.NodeValue{ID: uint64(id)}}
+	return expr.RowContextOf(map[string]expr.Value{anchorVar: expr.NodeValue{ID: uint64(id)}})
 }
 
 // TestResolvePatternCompBudget_Policy pins the zero/sentinel/positive mapping

@@ -82,7 +82,7 @@ func anchorRow(t *testing.T, g *lpg.Graph[string, float64], anchorVar, key strin
 	if !ok {
 		t.Fatalf("node %q has no interned NodeID", key)
 	}
-	return expr.RowContext{anchorVar: expr.NodeValue{ID: uint64(id)}}
+	return expr.RowContextOf(map[string]expr.Value{anchorVar: expr.NodeValue{ID: uint64(id)}})
 }
 
 // evalPredicateAt evaluates `(x)-->(y)` as an existential predicate over the

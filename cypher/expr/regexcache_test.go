@@ -254,7 +254,7 @@ func TestEval_RegexMatch_EndToEnd(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := Eval(mkRegex(tc.subject, tc.pattern), nil, nil, nullRegStub{})
+			got, err := Eval(mkRegex(tc.subject, tc.pattern), RowContext{}, nil, nullRegStub{})
 			if err != nil {
 				t.Fatalf("Eval error: %v", err)
 			}

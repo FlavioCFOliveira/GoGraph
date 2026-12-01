@@ -71,7 +71,7 @@ func call(name string, args ...ast.Expression) *ast.FunctionInvocation {
 func evalN(t *testing.T, e ast.Expression, host *countingHost, params map[string]expr.Value, n int) {
 	t.Helper()
 	for range n {
-		if _, err := expr.Eval(e, expr.RowContext{"x": expr.IntegerValue(1)}, params, host); err != nil {
+		if _, err := expr.Eval(e, expr.RowContextOf(map[string]expr.Value{"x": expr.IntegerValue(1)}), params, host); err != nil {
 			t.Fatalf("Eval: %v", err)
 		}
 	}
@@ -153,7 +153,7 @@ func TestCallSite_FoldIsLazyAndKeepsErrors(t *testing.T) {
 	}
 	e := call("date", &ast.StringLiteral{Value: "2025-01-01"})
 	for i := range 5 {
-		if _, err := expr.Eval(e, nil, nil, host); !errors.Is(err, errDateProbe) {
+		if _, err := expr.Eval(e, expr.RowContext{}, nil, host); !errors.Is(err, errDateProbe) {
 			t.Fatalf("evaluation %d: err = %v, want %v", i, err, errDateProbe)
 		}
 	}
@@ -175,12 +175,12 @@ func TestCallSite_ConcurrentEvaluationIsSafe(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for range 200 {
-				v, err := expr.Eval(folded, nil, params, host)
+				v, err := expr.Eval(folded, expr.RowContext{}, params, host)
 				if err != nil || v != (expr.DateValue{Year: 2025, Month: 1, Day: 1}) {
 					t.Errorf("date($ref) = %v, %v", v, err)
 					return
 				}
-				if _, err := expr.Eval(unfolded, nil, params, host); err != nil {
+				if _, err := expr.Eval(unfolded, expr.RowContext{}, params, host); err != nil {
 					t.Errorf("rand(): %v", err)
 					return
 				}

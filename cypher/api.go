@@ -9400,9 +9400,9 @@ type schemaBinding struct {
 // Bindings are ordered by COLUMN, not by name, so the walk reads the row left to
 // right instead of jumping around it.
 //
-// This does not remove the per-row map WRITES into the RowContext, nor the
-// name-keyed lookups the evaluator then performs; those need the row context
-// itself to become slot-addressed (rmp #2411).
+// The walk's order is also the slot order of the [expr.RowContext] a plan builds
+// ([newWalkLayout]): variable i of the walk is stored in slot i, so the per-row
+// path writes no map at all (rmp #2876).
 type schemaWalk []schemaBinding
 
 // newSchemaWalk flattens schema into a column-ordered walk.
@@ -9457,7 +9457,7 @@ type rowSchema struct {
 	// walk is cols flattened into column order — the traversal [populateRowCtx]
 	// runs per row.
 	walk schemaWalk
-	// width sizes the RowContext map and selects pooled-vs-fresh in
+	// width sizes the RowContext slots and selects pooled-vs-fresh in
 	// [acquireRowCtx]. It is len(cols), deliberately NOT [schemaWidth]: the two
 	// differ whenever buildIRProjection has registered secondary
 	// expression-string keys, and swapping one for the other would change which
@@ -9628,10 +9628,11 @@ func buildPropsEvalFn(
 
 	schemaCopy = writeEvalRowSchema(schemaCopy, vals...)
 	relSnap := edgeVarSnapshot(bopts, schemaCopy)
+	mrs := newMutatorRowSchema(schemaCopy)
 	return func(row exec.Row) ([]exec.PropEntry, error) {
 		// Build a RowContext that can resolve variable bindings and node
 		// property accesses from the current row.
-		rowCtx := buildRowCtxFromMutator(row, schemaCopy, mutator, scalarSnap, relSnap)
+		rowCtx := buildRowCtxFromMutator(row, mrs, mutator, scalarSnap, relSnap)
 
 		var out []exec.PropEntry
 		for i, k := range keys {
@@ -9801,9 +9802,10 @@ func buildMapEvalFn(
 	scalarSnap := scalarColSnapshot(bopts)
 	schemaCopy = writeEvalRowSchema(schemaCopy, vals...)
 	relSnap := edgeVarSnapshot(bopts, schemaCopy)
+	mrs := newMutatorRowSchema(schemaCopy)
 
 	return func(row exec.Row) ([]exec.PropEntry, []string, error) {
-		rowCtx := buildRowCtxFromMutator(row, schemaCopy, mutator, scalarSnap, relSnap)
+		rowCtx := buildRowCtxFromMutator(row, mrs, mutator, scalarSnap, relSnap)
 		var entries []exec.PropEntry
 		var nullKeys []string
 		for i, k := range keys {
@@ -9867,11 +9869,12 @@ func buildExprMapEvalFn(
 	scalarSnap := scalarColSnapshot(bopts)
 	schemaCopy = writeEvalRowSchema(schemaCopy, exprAST)
 	relSnap := edgeVarSnapshot(bopts, schemaCopy)
+	mrs := newMutatorRowSchema(schemaCopy)
 	return func(row exec.Row) (expr.Value, error) {
 		if exprAST == nil {
 			return expr.Null, nil
 		}
-		rowCtx := buildRowCtxFromMutator(row, schemaCopy, mutator, scalarSnap, relSnap)
+		rowCtx := buildRowCtxFromMutator(row, mrs, mutator, scalarSnap, relSnap)
 		// evalRow, not expr.Eval — same reason as [buildPropsEvalFn]. The RHS
 		// here is a whole map-valued expression (a CASE, a coalesce, a map
 		// projection), any sub-expression of which may be a subquery or a
@@ -10217,8 +10220,9 @@ func buildMergeActionEvals(
 		propKey := e.Key
 		itemSchema := writeEvalRowSchema(schemaCopy, valAST)
 		relSnap := edgeVarSnapshot(bopts, itemSchema)
+		mrs := newMutatorRowSchema(itemSchema)
 		out[exec.MergeActionEvalKey(e.Ord, e.TargetVar, e.Key)] = func(row exec.Row) (lpg.PropertyValue, bool, bool, error) {
-			rowCtx := buildRowCtxFromMutator(row, itemSchema, mutator, scalarSnap, relSnap)
+			rowCtx := buildRowCtxFromMutator(row, mrs, mutator, scalarSnap, relSnap)
 			// evalRow, not expr.Eval — same reason as [buildPropsEvalFn]: a
 			// MERGE ON CREATE / ON MATCH SET right-hand side is an ordinary
 			// expression and may carry a subquery or a pattern predicate
@@ -10269,9 +10273,10 @@ func buildMergeActionEvals(
 // When no mutator is available, or when the integer cannot be resolved to a
 // node, the raw IntegerValue is kept.
 //
-// schema is the row layout restricted to the variables the evaluated
-// expressions reference ([writeEvalRowSchema]), so a bound entity no expression
-// reads is never materialised.
+// ms is the row layout restricted to the variables the evaluated expressions
+// reference ([writeEvalRowSchema]), so a bound entity no expression reads is
+// never materialised. It is frozen at plan time by [newMutatorRowSchema]; the
+// context it builds holds variable i of its walk in slot i (rmp #2876).
 //
 // rels, when non-nil, maps each relationship variable bound by an Expand to
 // its column triplet ([edgeVarInfo], snapshot by [edgeVarSnapshot]). Such a
@@ -10286,8 +10291,8 @@ func buildMergeActionEvals(
 // are scalar by construction and may numerically coincide with internal node
 // ids — upgrading them would silently corrupt downstream CREATE/SET property
 // writes.
-func buildRowCtxFromMutator(row exec.Row, schema map[string]int, mutator exec.GraphMutator, scalarCols map[string]struct{}, rels map[string]edgeVarInfo) expr.RowContext {
-	ctx := make(expr.RowContext, len(schema))
+func buildRowCtxFromMutator(row exec.Row, ms mutatorRowSchema, mutator exec.GraphMutator, scalarCols map[string]struct{}, rels map[string]edgeVarInfo) expr.RowContext {
+	slots := make([]expr.Value, len(ms.rs.walk))
 	// A bound node's labels and properties are read through the writing
 	// transaction's view when the mutator carries one, exactly as a RETURN or a
 	// SET right-hand side in the same statement reads them (rmp #2974). The
@@ -10300,14 +10305,15 @@ func buildRowCtxFromMutator(row exec.Row, schema map[string]int, mutator exec.Gr
 	if tv, ok := mutator.(txReadViewer); ok {
 		view = tv.txReadView()
 	}
-	for varName, colIdx := range schema {
+	for i, w := range ms.rs.walk {
+		varName, colIdx := w.name, w.col
 		if colIdx >= len(row) || row[colIdx] == nil {
 			continue
 		}
 		v := row[colIdx]
 		if scalarCols != nil {
 			if _, isScalar := scalarCols[varName]; isScalar {
-				ctx[varName] = v
+				slots[i] = v
 				continue
 			}
 		}
@@ -10321,7 +10327,7 @@ func buildRowCtxFromMutator(row exec.Row, schema map[string]int, mutator exec.Gr
 					if view != nil {
 						relMut = txViewRelMutator{GraphMutator: mutator, view: view}
 					}
-					ctx[varName] = relValueFromMutator(row, &info, relMut, iv)
+					slots[i] = relValueFromMutator(row, &info, relMut, iv)
 					continue
 				}
 				nodeID := graph.NodeID(iv)
@@ -10337,7 +10343,7 @@ func buildRowCtxFromMutator(row exec.Row, schema map[string]int, mutator exec.Gr
 					for k, pv := range rawProps {
 						props[k] = lpgPropToExpr(pv)
 					}
-					ctx[varName] = expr.NodeValue{
+					slots[i] = expr.NodeValue{
 						ID:         uint64(nodeID),
 						Labels:     labels,
 						Properties: props,
@@ -10346,9 +10352,25 @@ func buildRowCtxFromMutator(row exec.Row, schema map[string]int, mutator exec.Gr
 				}
 			}
 		}
-		ctx[varName] = v
+		slots[i] = v
 	}
-	return ctx
+	return expr.NewRowContext(ms.layout, slots)
+}
+
+// mutatorRowSchema is the plan-time form of the schema a write-side evaluation
+// closure binds per row through [buildRowCtxFromMutator]: the column-ordered walk
+// and the [expr.RowLayout] that names its slots, both frozen once when the
+// closure is built instead of re-derived from the map on every row.
+type mutatorRowSchema struct {
+	rs     rowSchema
+	layout *expr.RowLayout
+}
+
+// newMutatorRowSchema freezes schema, which the caller must not mutate
+// afterwards, into a [mutatorRowSchema].
+func newMutatorRowSchema(schema map[string]int) mutatorRowSchema {
+	rs := newRowSchema(schema)
+	return mutatorRowSchema{rs: rs, layout: newWalkLayout(rs.walk)}
 }
 
 // txReadViewer is the optional mutator capability [buildRowCtxFromMutator] uses
@@ -13793,7 +13815,7 @@ func aggArgItem(
 // the plain-node branch. The returned plan answers, after its first row, which
 // of the two v resolved to; see [planBindsPlainNode].
 //
-// The evaluator recycles the binding map exactly as the gated arm of
+// The evaluator recycles the binding slots exactly as the gated arm of
 // [newAggregationEval] does: the plan is gated, the arena is nil, and the only
 // value that escapes is the row cell itself.
 func newAggregationNodeRefEval(
@@ -14160,18 +14182,19 @@ func newAggregationEval(
 		}
 		bp := newRowBindPlan(rs, bopts, g, scalarUse)
 		if bp.gated {
-			// RECYCLE THE MAP CONTAINER (rmp #2890). A heap profile of
+			// RECYCLE THE BINDING CONTAINER (rmp #2890). A heap profile of
 			// examples/26_social_scale_bench at 127c012b attributed 22.2 GiB (44.4%
 			// of the run) to this closure, ~14 GiB of it the per-row RowContext map:
-			// its make, and the group Go allocates on the first insert.
+			// its make, and the group Go allocates on the first insert. The
+			// container is positional slots since rmp #2876.
 			//
-			// evalRowPooledOwned draws the map from rowCtxPool but passes a NIL lazy
-			// arena to populateRowCtx, so every VALUE placed in the map is allocated
+			// evalRowPooledOwned draws the slots from rowCtxPool but passes a NIL lazy
+			// arena to populateRowCtx, so every VALUE placed in the slots is allocated
 			// exactly as before — independently owned. That split is what makes the
 			// recycling sound on a path whose result flows into a group key or a
 			// collect() buffer: what escapes is the evaluator's result, and the
-			// result can be a value the map holds (a pass-through column, a lazy
-			// node) but never the map itself — expr.RowContext is not an
+			// result can be a value the slots hold (a pass-through column, a lazy
+			// node) but never the slots themselves — expr.RowContext is not an
 			// expr.Value. A gated plan exists only when analyseNodeScalarUse did
 			// not bail, i.e. the expression has no subquery, comprehension,
 			// pattern, reduce or map projection, the only kinds whose evaluator
@@ -16416,16 +16439,16 @@ func buildRowCtx(row exec.Row, bp *rowBindPlan) expr.RowContext {
 // merely serialise a truncated property map: it also carries a reference to the
 // pinned ReadView past the query's visibility barrier.
 func buildRowCtxWithUse(row exec.Row, bp *rowBindPlan) expr.RowContext {
-	ctx := make(expr.RowContext, bp.rs.width)
-	// arena nil: this path allocates a fresh map (escaping/eager callers) and so
+	slots := make([]expr.Value, bp.rs.width)
+	// arena nil: this path allocates fresh slots (escaping/eager callers) and so
 	// must allocate fresh lazy nodes too — no reuse, no pooled lifecycle.
-	populateRowCtx(ctx, row, bp, nil)
-	return ctx
+	populateRowCtx(slots, row, bp, nil)
+	return expr.NewRowContext(bp.rowLayout(), slots)
 }
 
-// pooledRowCtx bundles a recyclable per-row RowContext map with a co-located
+// pooledRowCtx bundles recyclable per-row RowContext slots with a co-located
 // arena of reusable [expr.LazyNodeValue] structs (#1697). Both are recycled
-// together as one unit so the lazy structs share the map's single-goroutine
+// together as one unit so the lazy structs share the slots' single-goroutine
 // ownership: each pooledRowCtx is held by exactly one goroutine for the span of
 // one row's evaluation, so a struct handed out of its arena is never read or
 // written by a second goroutine. Tying the arena to the map (rather than a
@@ -16439,9 +16462,14 @@ func buildRowCtxWithUse(row exec.Row, bp *rowBindPlan) expr.RowContext {
 // relationship arena (rmp #3104) fits beside the node arena without growing the
 // unit. An earlier relationship-arena variant with int cursors grew the unit past
 // one line and cost a reproducible ~1.7% on an aggregation that binds no
-// relationship at all (#2388 measurement record).
+// relationship at all (#2388 measurement record). The slots are held behind a
+// pointer to a fixed array for the same reason: a slice header would add 16
+// bytes and push the unit past the line.
 type pooledRowCtx struct {
-	ctx     expr.RowContext              // the per-row variable bindings map
+	// buf backs the row's slots for a schema of up to rowCtxPoolMaxSchema
+	// variables. It is nil on a unit made for a wider schema, which is never
+	// pooled and whose slots [pooledRowCtx.slotsFor] allocates instead.
+	buf     *[rowCtxPoolMaxSchema]expr.Value
 	lazy    []expr.LazyNodeValue         // arena of reusable lazy node structs
 	rels    []expr.LazyRelationshipValue // arena of reusable lazy relationship structs (rmp #3104)
 	used    int32                        // cursor into lazy; reset to 0 on each acquire
@@ -16450,17 +16478,18 @@ type pooledRowCtx struct {
 
 // rowCtxPool recycles per-row [pooledRowCtx] units for the non-escaping
 // evaluation sites (the WHERE-predicate and scalar-projection closures), where
-// the map is built, passed to one [evalRow], and discarded. The aggregation
-// pre-projection recycles the map alone, without the arena
-// ([evalRowPooledOwned], rmp #2890), because its result may escape. Reusing the outer
-// map container removes the per-row map allocation that a heap profile of
-// `RETURN count(r)` flagged as a top allocator (#1575); reusing the co-located
-// lazy-node arena removes the per-row [expr.LazyNodeValue] allocation that a
-// later profile flagged as ~50% of the filter path's objects (#1697). Only the
-// map container and the arena structs are recycled — the scalar Values the
-// evaluator returns are independently owned (a scalar projection returns a
-// fresh property value, not the map nor a lazy node), so clearing and returning
-// the unit cannot recycle a value that escaped into a result row.
+// the slots are filled, passed to one [evalRow], and discarded. The aggregation
+// pre-projection recycles the slots alone, without the arena
+// ([evalRowPooledOwned], rmp #2890), because its result may escape. Reusing the
+// slots removes the per-row binding allocation that a heap profile of
+// `RETURN count(r)` flagged as a top allocator when the bindings were a map
+// (#1575); reusing the co-located lazy-node arena removes the per-row
+// [expr.LazyNodeValue] allocation that a later profile flagged as ~50% of the
+// filter path's objects (#1697). Only the slots and the arena structs are
+// recycled — the scalar Values the evaluator returns are independently owned (a
+// scalar projection returns a fresh property value, not the slots nor a lazy
+// node), so clearing and returning the unit cannot recycle a value that escaped
+// into a result row.
 //
 // Safety rests on the same gate that drives partial materialisation: a pooled
 // unit is used ONLY when scalarUse != nil, which [analyseNodeScalarUse] sets
@@ -16468,52 +16497,46 @@ type pooledRowCtx struct {
 // nil otherwise). Those bailed-out kinds are exactly the ones whose evaluator
 // could retain the RowContext (or a lazy node) beyond the call, so the gate
 // guarantees no evaluator keeps a reference to anything we are about to recycle.
-// The pooled map is sized to [rowCtxPoolCap], NOT to [rowCtxPoolMaxSchema]. That
-// distinction matters and has already misled one audit: Go sizes a map's backing for
-// the requested hint, and a hint of 8 or below occupies a single group, so a
-// one-variable query and an eight-variable query clear exactly the same physical
-// capacity. The round-3 audit read the unreachable fallback in [acquireRowCtx] as the
-// live path, concluded the pool handed out cap-16 maps, and predicted ~28 ns/row of
-// recoverable over-clearing (docs/audit-2026-07-26-streams/s05-runtime.md F3, Tier A).
-// Measured per-width in an isolated process, bucketing this pool by schema width
-// changed nothing (+0.35 % geomean, every width inside noise) — because the live
-// capacity was already the single-group size. See
-// docs/benchmarks/rowctx-pool-2026-07-26.md and task #2188.
 //
-// The remaining per-row binding cost is the map machinery itself, which only
-// plan-time positional binding removes (task #2210).
-var rowCtxPool = sync.Pool{New: func() any { return &pooledRowCtx{ctx: make(expr.RowContext, rowCtxPoolCap)} }}
-
-// rowCtxPoolCap is the capacity hint for a pooled binding map: the largest hint Go
-// still serves from a single map group, so clearing it costs the same as clearing a
-// one-entry map. Widening it would make every narrow query pay to clear the extra
-// groups on every row.
-const rowCtxPoolCap = 8
+// The bindings were a map until rmp #2876; they are now positional slots named
+// by the plan's [expr.RowLayout], so filling a row stores by index and clearing
+// it zeroes exactly the row's width. The history of the map's sizing is in
+// docs/benchmarks/rowctx-pool-2026-07-26.md and task #2188.
+var rowCtxPool = sync.Pool{New: func() any { return &pooledRowCtx{buf: new([rowCtxPoolMaxSchema]expr.Value)} }}
 
 // rowCtxPoolMaxSchema bounds which schemas use the pool: a very wide row would
-// retain an oversized map in the pool forever. Schemas wider than this allocate
-// a fresh map (the common case is 1–8 variables).
+// retain an oversized slot array in the pool forever. Schemas wider than this
+// allocate fresh slots (the common case is 1–8 variables).
 const rowCtxPoolMaxSchema = 16
 
-// acquireRowCtx returns a cleared [pooledRowCtx] sized for schemaLen, drawn from
-// rowCtxPool for small schemas and freshly allocated for wide ones. Its lazy
-// arena cursor is reset, so the first [pooledRowCtx.borrowLazy] call reuses the
-// arena's first slot. The companion [releaseRowCtx] returns it to the pool.
+// acquireRowCtx returns a [pooledRowCtx] for a schema of schemaLen variables,
+// drawn from rowCtxPool for small schemas and freshly allocated for wide ones.
+// Its lazy arena cursors are reset, so the first [pooledRowCtx.borrowLazy] call
+// reuses the arena's first slot. The companion [releaseRowCtx] returns it to the
+// pool. The slots come from [pooledRowCtx.slotsFor].
 func acquireRowCtx(schemaLen int) *pooledRowCtx {
 	if schemaLen > rowCtxPoolMaxSchema {
-		return &pooledRowCtx{ctx: make(expr.RowContext, schemaLen)}
+		return &pooledRowCtx{}
 	}
 	p, _ := rowCtxPool.Get().(*pooledRowCtx)
 	if p == nil {
 		// Unreachable while rowCtxPool.New is set — sync.Pool.Get never returns nil
-		// then — but kept so the function stays correct if New is ever removed. Note
-		// it deliberately mirrors rowCtxPoolCap, not rowCtxPoolMaxSchema: reading this
-		// branch as the live path is exactly the misreading recorded on rowCtxPool.
-		p = &pooledRowCtx{ctx: make(expr.RowContext, rowCtxPoolCap)}
+		// then — but kept so the function stays correct if New is ever removed.
+		p = &pooledRowCtx{buf: new([rowCtxPoolMaxSchema]expr.Value)}
 	}
-	clear(p.ctx)
 	p.used, p.relUsed = 0, 0
 	return p
+}
+
+// slotsFor returns width cleared slots owned by the unit: a prefix of its pooled
+// array, or a fresh slice on a unit made for a wider schema.
+func (p *pooledRowCtx) slotsFor(width int) []expr.Value {
+	if p.buf == nil {
+		return make([]expr.Value, width)
+	}
+	s := p.buf[:width]
+	clear(s)
+	return s
 }
 
 // borrowLazy returns a reusable [*expr.LazyNodeValue] from the unit's arena,
@@ -16561,11 +16584,11 @@ func (p *pooledRowCtx) borrowLazyRel(id, startID, endID uint64, relType string, 
 }
 
 // releaseRowCtx returns a [pooledRowCtx] acquired from [acquireRowCtx] to the
-// pool. The caller must not retain the unit, its ctx map, or any lazy node
-// borrowed from it after this call. Units whose map bypassed the pool on
-// acquire (wide schemas) are simply dropped.
+// pool. The caller must not retain the unit, its slots, or any lazy node
+// borrowed from it after this call. Units made for a wide schema bypassed the
+// pool on acquire and are simply dropped.
 func releaseRowCtx(p *pooledRowCtx) {
-	if p == nil || len(p.ctx) > rowCtxPoolMaxSchema {
+	if p == nil || p.buf == nil {
 		return
 	}
 	rowCtxPool.Put(p)
@@ -16580,35 +16603,37 @@ func releaseRowCtx(p *pooledRowCtx) {
 // the non-escaping Filter-predicate and scalar-projection evaluation closures.
 func evalRowPooled(e ast.Expression, row exec.Row, bp *rowBindPlan, params map[string]expr.Value, reg expr.FunctionRegistry) (expr.Value, error) {
 	if !bp.gated {
-		ctx := make(expr.RowContext, bp.rs.width)
-		populateRowCtx(ctx, row, bp, nil)
-		return evalRow(bp.bopts, e, ctx, params, reg)
+		return evalRow(bp.bopts, e, buildRowCtxWithUse(row, bp), params, reg)
 	}
 	p := acquireRowCtx(bp.rs.width)
 	defer releaseRowCtx(p)
-	populateRowCtx(p.ctx, row, bp, p)
-	return evalRow(bp.bopts, e, p.ctx, params, reg)
+	slots := p.slotsFor(bp.rs.width)
+	populateRowCtx(slots, row, bp, p)
+	return evalRow(bp.bopts, e, expr.NewRowContext(bp.rowLayout(), slots), params, reg)
 }
 
 // evalRowPooledOwned is [evalRowPooled] for a GATED plan whose result may
 // escape into a result row — the aggregation pre-projection (rmp #2890). It
-// recycles only the map container: populateRowCtx receives a nil arena, so no
-// lazy node is borrowed and every value the map holds is independently
-// allocated, exactly as [buildRowCtxWithUse] allocates it. The map itself never
-// escapes (see [newAggregationEval] for the argument), so returning it to the
+// recycles only the slots: populateRowCtx receives a nil arena, so no lazy node
+// is borrowed and every value the slots hold is independently allocated,
+// exactly as [buildRowCtxWithUse] allocates it. The slots themselves never
+// escape (see [newAggregationEval] for the argument), so returning them to the
 // pool after the evaluation cannot recycle anything the result references.
 //
 // bp must be gated; an ungated plan has no non-escape guarantee for the map.
 func evalRowPooledOwned(e ast.Expression, row exec.Row, bp *rowBindPlan, params map[string]expr.Value, reg expr.FunctionRegistry) (expr.Value, error) {
 	p := acquireRowCtx(bp.rs.width)
-	populateRowCtx(p.ctx, row, bp, nil)
-	v, err := evalRow(bp.bopts, e, p.ctx, params, reg)
+	slots := p.slotsFor(bp.rs.width)
+	populateRowCtx(slots, row, bp, nil)
+	v, err := evalRow(bp.bopts, e, expr.NewRowContext(bp.rowLayout(), slots), params, reg)
 	releaseRowCtx(p)
 	return v, err
 }
 
-// populateRowCtx fills ctx (which the caller sized/cleared) with the row's
-// variable bindings. It is the shared core of [buildRowCtxWithUse] and the
+// populateRowCtx fills slots (which the caller sized to bp.rs.width and cleared)
+// with the row's variable bindings: slots[i] receives the value of the walk's
+// i-th variable, the slot [rowBindPlan.layout] names after it, and stays nil when
+// the variable is unbound. It is the shared core of [buildRowCtxWithUse] and the
 // pooled non-escaping evaluation sites.
 //
 // bp is the caller's resolved binding ladder. It carries the walk, the graph
@@ -16616,9 +16641,8 @@ func evalRowPooledOwned(e ast.Expression, row exec.Row, bp *rowBindPlan, params 
 // four separate parameters, and it answers per VARIABLE what those four were
 // asked per NAME per ROW — see cypher/rowbind.go for the resolution, why it is
 // deferred to the first row, and why that is sound. The loop below performs no
-// name lookup: every `b.kind` test is a bit test on a value the plan resolved,
-// and the only string-keyed operation left is the WRITE into ctx, which is
-// rmp #2876 and out of scope here.
+// string-keyed operation at all: every `b.kind` test is a bit test on a value
+// the plan resolved, and every write is a store by slot index (rmp #2876).
 //
 // arena, when non-nil, supplies reusable [expr.LazyNodeValue] structs from a
 // pooled-RowContext lifecycle so a node referenced only through scalar reads
@@ -16627,7 +16651,7 @@ func evalRowPooledOwned(e ast.Expression, row exec.Row, bp *rowBindPlan, params 
 // caller passes nil and gets a freshly allocated lazy node per row, preserving
 // the exact prior behaviour and escape safety. A borrowed lazy node is valid
 // only until the arena's pooledRowCtx is released and must never escape the row.
-func populateRowCtx(ctx expr.RowContext, row exec.Row, bp *rowBindPlan, arena *pooledRowCtx) {
+func populateRowCtx(slots []expr.Value, row exec.Row, bp *rowBindPlan, arena *pooledRowCtx) {
 	vars := bp.resolved()
 	bopts, g, gated := bp.bopts, bp.g, bp.gated
 	for i := range vars {
@@ -16644,19 +16668,19 @@ func populateRowCtx(ctx expr.RowContext, row exec.Row, bp *rowBindPlan, arena *p
 			// are a mask and not a single kind.
 			if k&bindPathChain != 0 {
 				if pv, ok := buildPathValueFromChainInfo(row, b.meta.chain, g, bopts); ok {
-					ctx[b.name] = pv
+					slots[i] = pv
 					continue
 				}
 			}
 			if k&bindPathVLE != 0 {
 				if pv, ok := buildPathValueFromVLEMeta(row, b.meta.path, g, bopts); ok {
-					ctx[b.name] = pv
+					slots[i] = pv
 					continue
 				}
 			}
 			if k&bindVLERel != 0 {
 				if rl, ok := buildVLERelListFromRow(row, b.meta.vleRel, g, bopts); ok {
-					ctx[b.name] = rl
+					slots[i] = rl
 					continue
 				}
 			}
@@ -16682,7 +16706,7 @@ func populateRowCtx(ctx expr.RowContext, row exec.Row, bp *rowBindPlan, arena *p
 				// `WITH a` followed by a plain Apply, edgeVarMeta[a]'s triplet
 				// positions point at the Apply-side inner columns).
 				if rv, isRel := row[colIdx].(expr.RelationshipValue); isRel {
-					ctx[b.name] = rv
+					slots[i] = rv
 					continue
 				}
 				// Presence-only relationship keys (#1638): when the analysis
@@ -16692,7 +16716,7 @@ func populateRowCtx(ctx expr.RowContext, row exec.Row, bp *rowBindPlan, arena *p
 				// check. It is nil on every ungated plan, which keeps that build
 				// byte-identical (C5).
 				if rv, ok := buildRelationshipValueFromRow(row, &b.meta.edge, g, bopts, b.use, arena); ok {
-					ctx[b.name] = rv
+					slots[i] = rv
 					continue
 				}
 			}
@@ -16707,7 +16731,7 @@ func populateRowCtx(ctx expr.RowContext, row exec.Row, bp *rowBindPlan, arena *p
 		// writes, range() arguments, list indexing, and more (Match4
 		// [4] / Aggregation6 [5] setup queries / WithSkipLimit3 [3]).
 		if b.kind&bindScalarPassThrough != 0 {
-			ctx[b.name] = row[colIdx]
+			slots[i] = row[colIdx]
 			continue
 		}
 		if gated {
@@ -16724,7 +16748,7 @@ func populateRowCtx(ctx expr.RowContext, row exec.Row, bp *rowBindPlan, arena *p
 			// through to here — so the raw cell differs from the eager upgrade
 			// only by the property and label copy the consumer does not want.
 			if use.nodeRefOnly && b.kind&bindEntityKinds == 0 {
-				ctx[b.name] = row[colIdx]
+				slots[i] = row[colIdx]
 				continue
 			}
 			// Node field-extractor (#1659: labels(n)/keys(n)/id(n)): the lazy
@@ -16734,14 +16758,14 @@ func populateRowCtx(ctx expr.RowContext, row exec.Row, bp *rowBindPlan, arena *p
 			// NodeValue carrying exactly the requested fields instead.
 			if !use.needsWholeNode && use.hasScalarFnNeed() {
 				if pv, ok := buildPartialNodeValueForFn(row[colIdx], g, use); ok {
-					ctx[b.name] = pv
+					slots[i] = pv
 					continue
 				}
 			}
-			ctx[b.name] = upgradeNodeIDToValuePartial(row[colIdx], g, use, bopts, arena)
+			slots[i] = upgradeNodeIDToValuePartial(row[colIdx], g, use, bopts, arena)
 			continue
 		}
-		ctx[b.name] = upgradeNodeIDToValue(row[colIdx], g)
+		slots[i] = upgradeNodeIDToValue(row[colIdx], g)
 	}
 }
 

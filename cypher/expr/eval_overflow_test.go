@@ -25,7 +25,7 @@ func evalBinaryInt(t *testing.T, op string, a, b int64) (expr.Value, error) {
 		Left:     &ast.IntLiteral{Value: a},
 		Right:    &ast.IntLiteral{Value: b},
 	}
-	return expr.Eval(node, nil, nil, nil)
+	return expr.Eval(node, expr.RowContext{}, nil, nil)
 }
 
 // evalUnaryMinus evaluates unary negation of an integer literal.
@@ -35,7 +35,7 @@ func evalUnaryMinus(t *testing.T, v int64) (expr.Value, error) {
 		Operator: "-",
 		Operand:  &ast.IntLiteral{Value: v},
 	}
-	return expr.Eval(node, nil, nil, nil)
+	return expr.Eval(node, expr.RowContext{}, nil, nil)
 }
 
 func isArithmeticOverflow(err error) bool {

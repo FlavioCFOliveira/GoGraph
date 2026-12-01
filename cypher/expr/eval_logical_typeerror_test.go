@@ -37,7 +37,7 @@ func TestEval_Logical_NonBooleanRuntimeOperand_TypeError(t *testing.T) {
 	strParams := map[string]expr.Value{"x": expr.StringValue("hello")}
 	// mapRow models `WHERE m.active <op> ...` where m.active was stored as a
 	// non-boolean under schema drift.
-	mapRow := expr.RowContext{"m": expr.MapValue{"active": expr.IntegerValue(1)}}
+	mapRow := expr.RowContextOf(map[string]expr.Value{"m": expr.MapValue{"active": expr.IntegerValue(1)}})
 
 	cases := []struct {
 		name   string
@@ -46,18 +46,18 @@ func TestEval_Logical_NonBooleanRuntimeOperand_TypeError(t *testing.T) {
 		params map[string]expr.Value
 	}{
 		// Parameter $x = 5 (Integer) as a logical operand, left and right.
-		{"and_param_int_left", binary(paramExpr("x"), "AND", boolLit(true)), nil, intParams},
-		{"and_param_int_right", binary(boolLit(true), "AND", paramExpr("x")), nil, intParams},
-		{"or_param_int_left", binary(paramExpr("x"), "OR", boolLit(false)), nil, intParams},
-		{"or_param_int_right", binary(boolLit(false), "OR", paramExpr("x")), nil, intParams},
-		{"xor_param_int_left", binary(paramExpr("x"), "XOR", boolLit(true)), nil, intParams},
-		{"xor_param_int_right", binary(boolLit(true), "XOR", paramExpr("x")), nil, intParams},
-		{"not_param_int", unary("NOT", paramExpr("x")), nil, intParams},
+		{"and_param_int_left", binary(paramExpr("x"), "AND", boolLit(true)), expr.RowContext{}, intParams},
+		{"and_param_int_right", binary(boolLit(true), "AND", paramExpr("x")), expr.RowContext{}, intParams},
+		{"or_param_int_left", binary(paramExpr("x"), "OR", boolLit(false)), expr.RowContext{}, intParams},
+		{"or_param_int_right", binary(boolLit(false), "OR", paramExpr("x")), expr.RowContext{}, intParams},
+		{"xor_param_int_left", binary(paramExpr("x"), "XOR", boolLit(true)), expr.RowContext{}, intParams},
+		{"xor_param_int_right", binary(boolLit(true), "XOR", paramExpr("x")), expr.RowContext{}, intParams},
+		{"not_param_int", unary("NOT", paramExpr("x")), expr.RowContext{}, intParams},
 		// Parameter $x = "hello" (String).
-		{"and_param_str", binary(paramExpr("x"), "AND", boolLit(true)), nil, strParams},
-		{"or_param_str", binary(boolLit(false), "OR", paramExpr("x")), nil, strParams},
-		{"xor_param_str", binary(paramExpr("x"), "XOR", boolLit(true)), nil, strParams},
-		{"not_param_str", unary("NOT", paramExpr("x")), nil, strParams},
+		{"and_param_str", binary(paramExpr("x"), "AND", boolLit(true)), expr.RowContext{}, strParams},
+		{"or_param_str", binary(boolLit(false), "OR", paramExpr("x")), expr.RowContext{}, strParams},
+		{"xor_param_str", binary(paramExpr("x"), "XOR", boolLit(true)), expr.RowContext{}, strParams},
+		{"not_param_str", unary("NOT", paramExpr("x")), expr.RowContext{}, strParams},
 		// Property operand (int) as in `WHERE m.active AND true`.
 		{"and_prop_int", binary(prop(varExpr("m"), "active"), "AND", boolLit(true)), mapRow, nil},
 		{"or_prop_int", binary(prop(varExpr("m"), "active"), "OR", boolLit(false)), mapRow, nil},
@@ -120,7 +120,7 @@ func TestEval_Logical_NullAndShortCircuit_Preserved(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			v, err := expr.Eval(tc.e, nil, intParams, noReg)
+			v, err := expr.Eval(tc.e, expr.RowContext{}, intParams, noReg)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}

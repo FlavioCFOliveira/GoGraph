@@ -100,7 +100,7 @@ func TestEvalWith_NestedSubqueryDoesNotLeakContext(t *testing.T) {
 	}}
 
 	outerCtx := context.WithValue(context.Background(), reentrantMark, "outer")
-	row := RowContext{"x": IntegerValue(1)}
+	row := RowContextOf(map[string]Value{"x": IntegerValue(1)})
 	got, err := EvalWith(outerCtx, e, row, nil, reg, outer, nil)
 	if err != nil {
 		t.Fatalf("EvalWith: %v", err)
@@ -135,7 +135,7 @@ func TestEvalWith_NestedSubqueryDoesNotLeakContext(t *testing.T) {
 	// (3) The caller's row is unchanged: nothing was written into it and left
 	// behind. Before #2653 the state rode in this very map, and the restore that
 	// kept this true was hand-written.
-	if len(row) != 1 || row["x"] != IntegerValue(1) {
+	if x, _ := row.Get("x"); row.Len() != 1 || x != IntegerValue(1) {
 		t.Errorf("caller's row was mutated: %v; want exactly {x:1}", row)
 	}
 }

@@ -23,11 +23,6 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 )
 
-// RowContext maps variable names to their current runtime values.
-// It is typically derived from the current operator row plus the schema
-// mapping maintained by the executor.
-type RowContext map[string]Value
-
 // FunctionRegistry resolves built-in and user-defined functions by name.
 // Implementations must be safe for concurrent use (read-only after init).
 type FunctionRegistry interface {
@@ -442,7 +437,7 @@ func evalExpr(e ast.Expression, row RowContext, st *evalCallState, params map[st
 
 	// ── Variable and parameter ─────────────────────────────────────────────────
 	case *ast.Variable:
-		if v, ok := row[n.Name]; ok {
+		if v, ok := row.Get(n.Name); ok {
 			return v, nil
 		}
 		return Null, nil // unbound variable → NULL per openCypher semantics
@@ -1851,11 +1846,7 @@ func countQuantifierMatches(lc *ast.ListComprehension, list ListValue, row RowCo
 		if err := checkIterCtx(ctx, i); err != nil {
 			return quantifierCounts{}, err
 		}
-		innerRow := make(RowContext, len(row)+1)
-		for k, v := range row {
-			innerRow[k] = v
-		}
-		innerRow[lc.Variable] = elem
+		innerRow := row.With(lc.Variable, elem)
 
 		var predVal Value
 		var err error
@@ -1959,12 +1950,7 @@ func evalReduceExpr(n *ast.ReduceExpr, row RowContext, st *evalCallState, params
 		if err := checkIterCtx(ctx, i); err != nil {
 			return nil, err
 		}
-		innerRow := make(RowContext, len(row)+2)
-		for k, v := range row {
-			innerRow[k] = v
-		}
-		innerRow[n.AccVar] = acc
-		innerRow[n.ElemVar] = elem
+		innerRow := row.With2(n.AccVar, acc, n.ElemVar, elem)
 		acc, err = evalExpr(n.Projection, innerRow, st, params, reg)
 		if err != nil {
 			return nil, err
@@ -2036,12 +2022,7 @@ func evalReduce(initExpr ast.Expression, lc *ast.ListComprehension, row RowConte
 		if err := checkIterCtx(ctx, i); err != nil {
 			return nil, err
 		}
-		innerRow := make(RowContext, len(row)+2)
-		for k, v := range row {
-			innerRow[k] = v
-		}
-		innerRow[accVarName] = acc
-		innerRow[lc.Variable] = elem
+		innerRow := row.With2(accVarName, acc, lc.Variable, elem)
 
 		acc, err = evalExpr(lc.Projection, innerRow, st, params, reg)
 		if err != nil {
