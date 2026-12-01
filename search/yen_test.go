@@ -30,7 +30,7 @@ func TestYen_KShortest(t *testing.T) {
 }
 
 // TestYenKShortest_WeightedMultigraph_MinParallelEdge is the regression
-// gate for #1884. On a weighted multigraph, buildEdgeIndex must record the
+// gate for #1884. On a weighted multigraph, minHopWeight must charge the
 // MINIMUM-weight parallel edge per (from,to) pair — the one both Yen
 // Dijkstra passes actually traverse — not the first CSR occurrence. With
 // the pre-fix first-occurrence indexing the 0->1 hop's root cost was
@@ -74,7 +74,7 @@ func TestYenKShortest_WeightedMultigraph_MinParallelEdge(t *testing.T) {
 
 // TestYenKShortest_WeightedMultigraph_DeepRootHop is the companion gate for
 // #1884 (recommended by the fix certification). It places the min-weight
-// parallel hop deep enough that pathCostFast re-charges it as a *candidate's
+// parallel hop deep enough that minHopWeight re-charges it as a *candidate's
 // root prefix* (the spur deviation at node 3 gives rootPath [0 1 2 3]), which
 // is a distinct code path from the first-hop case: a spur that merely deviates
 // before the hop would never re-charge it. Pre-fix the 1->2 hop's root cost was
