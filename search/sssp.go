@@ -63,5 +63,5 @@ func (s *SSSP[W]) FromCtx(ctx context.Context, src graph.NodeID) (*Distances[W],
 		metrics.IncCounter("search.SSSP.From.errors", 1)
 		return nil, err
 	}
-	return newDistancesCopy(st, src, maxID), nil
+	return takeDistances(st, src, maxID), nil
 }
