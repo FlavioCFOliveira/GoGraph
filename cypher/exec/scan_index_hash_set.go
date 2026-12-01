@@ -109,6 +109,7 @@ type NodeByIndexSeekSet struct {
 	ctx      context.Context //nolint:containedctx // stored for per-Next ctx check
 	keys     []expr.Value
 	buf      [1]expr.Value // fixed backing buffer — zero-alloc per Next
+	box      idBoxer       // batch-boxes the emitted NodeIDs (rmp #2211)
 	ids      []uint64      // merged NodeIDs, drained once at Init
 	idbuf    [16]uint64    // inline backing for ids — small key sets stay zero-alloc
 	pos      int           // cursor into ids
@@ -250,7 +251,7 @@ func (op *NodeByIndexSeekSet) Next(out *Row) (bool, error) {
 	if op.pos >= len(op.ids) {
 		return false, nil
 	}
-	op.buf[0] = expr.IntegerValue(int64(op.ids[op.pos])) // NodeID fits int64
+	op.buf[0] = op.box.box(int64(op.ids[op.pos])) // NodeID fits int64
 	op.pos++
 	*out = op.buf[:]
 	return true, nil
