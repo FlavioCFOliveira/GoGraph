@@ -31,16 +31,16 @@ package sim
 // the wrong principal, or refused the right one at the wrong count, or refused
 // for an entirely different limit that happens to share the code.
 //
-// # rmp #2561: a quota-refused BEGIN leaves the session READY
+// # rmp #3187: a quota-refused BEGIN moves the session to FAILED
 //
-// handleBegin's quota branch returns BEFORE Transition and never calls
-// enterFailed (bolt/server/session.go:1597-1606), unlike the adjacent newTx
-// failure path immediately above it, which does call enterFailed (:1583). The
-// session therefore stays in whatever state it was — READY — and its next
-// message is served normally rather than IGNORED. That is observable from the
-// client, and this arm PINS it: an autocommit statement sent down the refused
-// connection must SUCCEED. If #2561 is closed by making the refusal enter FAILED,
-// this clause fails on purpose and is updated with the ticket.
+// handleBegin's quota branch refuses through failWith, like every other refused
+// BEGIN, so the session enters FAILED while the refusal keeps its retryable
+// TRANSIENT code (user decision on rmp #3187, superseding the READY that rmp
+// #2561 pinned). A statement pipelined behind the refusal must therefore be
+// IGNORED — never auto-committed — and the client recovers with ONE RESET, after
+// which the same connection is served again. This arm pins both halves: an
+// autocommit statement sent down the refused connection is IGNORED, and after a
+// RESET the same statement SUCCEEDS.
 //
 // # The three ways a slot comes back
 //
@@ -305,13 +305,15 @@ type BoltTxQuotaEvidence struct {
 	// Limit; the refusal's own text is on its ledger row.
 	WantRefusalMessage string
 
-	// PostRefusalAccepted records that an autocommit statement sent down the
-	// REFUSED connection was served. It pins rmp #2561: the quota branch returns
-	// before Transition and never enters FAILED, so the session is still READY.
-	// PostRefusalCode and PostRefusalMessage carry what it was answered instead.
-	PostRefusalAccepted bool
-	PostRefusalCode     string
-	PostRefusalMessage  string
+	// PostRefusalIgnored records that an autocommit statement sent down the
+	// REFUSED connection was IGNORED, and PostResetServed that the same statement
+	// was served once the client sent RESET. Together they pin rmp #3187: the
+	// quota refusal enters FAILED, and one RESET recovers the connection.
+	// PostRefusalCode and PostRefusalMessage carry any FAILURE answered instead.
+	PostRefusalIgnored bool
+	PostResetServed    bool
+	PostRefusalCode    string
+	PostRefusalMessage string
 
 	// PredictedReapOrdinals is [idleReapModel.reapOrdinalsWithin] computed BEFORE
 	// the advances ran, over the three transactions open at that point;
@@ -718,9 +720,9 @@ func (r *boltTxQuotaRunner) fillCap(ctx context.Context) error {
 }
 
 // refuse drives one BEGIN that must be refused by the cap, and — for the FIRST
-// refusal — then sends an autocommit statement down the same connection to pin
-// rmp #2561: the quota branch never enters FAILED, so the session is still READY
-// and the next message is served.
+// refusal — then sends an autocommit statement down the same connection, which
+// must be IGNORED because the refusal entered FAILED (rmp #3187), then RESET, and
+// the same statement again, which must now be served.
 func (r *boltTxQuotaRunner) refuse(ctx context.Context, phase string) error {
 	if berr := r.begin(ctx, phase, txQuotaPrincipalA, "r"); berr != nil {
 		return berr
@@ -732,24 +734,58 @@ func (r *boltTxQuotaRunner) refuse(ctx context.Context, phase string) error {
 	if derr := armTxReadDeadline(c); derr != nil {
 		return derr
 	}
-	resp, err := c.Run("RETURN 1", nil)
+	// On FAILED the RUN is IGNORED; the PULL behind it is IGNORED too, and is
+	// drained so the connection is in step for the RESET.
+	served, ignored, err := r.postRefusalStatement(c)
 	if err != nil {
-		return fmt.Errorf("sim: bolt-tx-quota post-refusal RUN: %w", err)
+		return fmt.Errorf("sim: bolt-tx-quota post-refusal statement: %w", err)
+	}
+	r.ev.PostRefusalIgnored = ignored && !served
+	if served {
+		// Served without a RESET: the session was left READY, the pre-#3187 shape.
+		return clearTxReadDeadline(c)
+	}
+	resp, err := c.Reset()
+	if err != nil {
+		return fmt.Errorf("sim: bolt-tx-quota post-refusal RESET: %w", err)
 	}
 	if !isSuccess(resp) {
 		r.ev.PostRefusalCode, r.ev.PostRefusalMessage = failureCode(resp), failureMessage(resp)
 		return clearTxReadDeadline(c)
 	}
+	served, _, err = r.postRefusalStatement(c)
+	if err != nil {
+		return fmt.Errorf("sim: bolt-tx-quota post-RESET statement: %w", err)
+	}
+	r.ev.PostResetServed = served
+	return clearTxReadDeadline(c)
+}
+
+// postRefusalStatement sends `RETURN 1` and PULL down c and reports whether it
+// was served (both SUCCESS) or IGNORED. A FAILURE is recorded on the evidence.
+func (r *boltTxQuotaRunner) postRefusalStatement(c *WireClient) (served, ignored bool, err error) {
+	resp, err := c.Run("RETURN 1", nil)
+	if err != nil {
+		return false, false, err
+	}
 	_, terminal, err := c.PullAll()
 	if err != nil {
-		return fmt.Errorf("sim: bolt-tx-quota post-refusal PULL: %w", err)
+		return false, false, err
 	}
-	if isSuccess(terminal) {
-		r.ev.PostRefusalAccepted = true
-	} else {
-		r.ev.PostRefusalCode, r.ev.PostRefusalMessage = failureCode(terminal), failureMessage(terminal)
+	switch {
+	case isSuccess(resp) && isSuccess(terminal):
+		return true, false, nil
+	case isIgnored(resp) && isIgnored(terminal):
+		return false, true, nil
+	default:
+		for _, m := range []any{resp, terminal} {
+			if !isSuccess(m) && !isIgnored(m) {
+				r.ev.PostRefusalCode, r.ev.PostRefusalMessage = failureCode(m), failureMessage(m)
+				break
+			}
+		}
+		return false, false, nil
 	}
-	return clearTxReadDeadline(c)
 }
 
 // otherPrincipal is the per-principal control: a SECOND identity must still be
@@ -1083,7 +1119,7 @@ func checkBoltTxQuotaRoster(e *BoltTxQuotaEvidence) []Violation {
 
 // checkBoltTxQuotaRefusal adjudicates the refusal itself: the code, the
 // recomputed message, that it cost nothing, that it was an answer rather than a
-// stall, and the session state it left behind (rmp #2561).
+// stall, and the session state it left behind (rmp #3187).
 func checkBoltTxQuotaRefusal(e *BoltTxQuotaEvidence) []Violation {
 	var v []Violation
 	over := e.beginFor(txQuotaPhaseOverCap)
@@ -1154,17 +1190,23 @@ func checkBoltTxQuotaRefusal(e *BoltTxQuotaEvidence) []Violation {
 			})
 		}
 	}
-	if !e.PostRefusalAccepted {
-		// rmp #2561 pinned as OBSERVED: handleBegin's quota branch returns before
-		// Transition and never calls enterFailed (bolt/server/session.go:1597-1606),
-		// unlike the newTx failure path directly above it, so the session is left
-		// READY and its next message is served. If that is corrected, this clause
-		// fires on purpose and the arm is updated with the ticket.
+	// rmp #3187: the quota refusal enters FAILED (retryable code kept), so the
+	// next statement is IGNORED — a pipelined RUN must never auto-commit — and one
+	// RESET makes the connection serve again.
+	if !e.PostRefusalIgnored {
 		v = append(v, Violation{
 			Kind: ViolationOracleDeviation, Op: txOp(e.Arm, "refusal-session-state"),
-			Message: fmt.Sprintf("the connection whose BEGIN the cap refused was answered %q (%q) to the next "+
-				"statement instead of serving it: rmp #2561 pins the OBSERVED behaviour, which is that the quota "+
-				"branch returns before Transition and leaves the session READY", e.PostRefusalCode, e.PostRefusalMessage),
+			Message: fmt.Sprintf("the connection whose BEGIN the cap refused did not IGNORE its next statement "+
+				"(failure %q %q): rmp #3187 requires the quota refusal to enter FAILED, so a statement behind it is "+
+				"never executed", e.PostRefusalCode, e.PostRefusalMessage),
+		})
+	}
+	if !e.PostResetServed {
+		v = append(v, Violation{
+			Kind: ViolationOracleDeviation, Op: txOp(e.Arm, "refusal-reset-recovers"),
+			Message: fmt.Sprintf("after the quota refusal and one RESET the connection was not served "+
+				"(failure %q %q): rmp #3187 keeps the refusal retryable, and RESET is the client's recovery",
+				e.PostRefusalCode, e.PostRefusalMessage),
 		})
 	}
 	return v
@@ -1437,7 +1479,8 @@ func (e *BoltTxQuotaEvidence) String() string {
 	fmt.Fprintf(&b, "\n  refusal message as recomputed: %t (want %q)",
 		e.beginFor(txQuotaPhaseOverCap) != nil && e.beginFor(txQuotaPhaseOverCap).Message == e.WantRefusalMessage,
 		e.WantRefusalMessage)
-	fmt.Fprintf(&b, "\n  post-refusal session: served=%t code=%q", e.PostRefusalAccepted, e.PostRefusalCode)
+	fmt.Fprintf(&b, "\n  post-refusal session: ignored=%t served-after-reset=%t code=%q",
+		e.PostRefusalIgnored, e.PostResetServed, e.PostRefusalCode)
 	fmt.Fprintf(&b, "\n  reap: predicted=%v observed=%v probe-fires=%v code=%s message-as-pinned=%t",
 		e.PredictedReapOrdinals, e.ObservedReapOrdinals, e.ReapProbeFires,
 		e.ReapCode, e.ReapMessage == txReapFailureMessage)

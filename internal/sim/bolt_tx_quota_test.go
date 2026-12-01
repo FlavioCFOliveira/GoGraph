@@ -102,12 +102,15 @@ func TestBoltTxQuota_RefusalNamesWhoAndHowMany(t *testing.T) {
 		t.Errorf("the second principal was not served while the first was at its cap (%+v): the cap would then be a "+
 			"server-wide limit", other)
 	}
-	// rmp #2561, pinned as OBSERVED: the quota branch returns before Transition
-	// and never enters FAILED, so the refused connection is still READY.
-	if !ev.PostRefusalAccepted {
-		t.Errorf("the refused connection was answered %q (%q) to its next statement instead of serving it; if the "+
-			"quota branch now enters FAILED, rmp #2561 has been closed and this arm must be updated with the ticket",
-			ev.PostRefusalCode, ev.PostRefusalMessage)
+	// rmp #3187: the quota refusal enters FAILED, so the next statement on the
+	// refused connection is IGNORED, and one RESET makes it serve again.
+	if !ev.PostRefusalIgnored {
+		t.Errorf("the refused connection did not IGNORE its next statement (failure %q %q): the quota refusal "+
+			"must enter FAILED (rmp #3187)", ev.PostRefusalCode, ev.PostRefusalMessage)
+	}
+	if !ev.PostResetServed {
+		t.Errorf("after one RESET the refused connection was not served (failure %q %q): RESET is the recovery "+
+			"rmp #3187 prescribes", ev.PostRefusalCode, ev.PostRefusalMessage)
 	}
 }
 
@@ -236,7 +239,8 @@ func cleanTxQuotaEvidence() BoltTxQuotaEvidence {
 		TimersTotal: 8, WantTimers: 8, Untils: 8, Tickers: 0, Nows: 137,
 		CapModes: []string{"r", "w"}, RegistryAtCap: txQuotaLimit,
 		WantRefusalMessage:    refusal,
-		PostRefusalAccepted:   true,
+		PostRefusalIgnored:    true,
+		PostResetServed:       true,
 		PredictedReapOrdinals: []int{txQuotaAdvances, reapNever, reapNever},
 		ObservedReapOrdinals:  []int{txQuotaAdvances, reapNever, reapNever},
 		ReapProbeFires:        []int{1, 2},
@@ -414,9 +418,14 @@ func TestBoltTxQuota_OracleCanFail(t *testing.T) {
 			wantSub: "want ZERO",
 		},
 		{
-			name:    "the refused session was left unable to speak",
-			mutate:  func(e *BoltTxQuotaEvidence) { e.PostRefusalAccepted = false },
-			wantSub: "rmp #2561",
+			name:    "the refused session served a statement behind the refusal",
+			mutate:  func(e *BoltTxQuotaEvidence) { e.PostRefusalIgnored = false },
+			wantSub: "did not IGNORE",
+		},
+		{
+			name:    "the refused session did not recover after RESET",
+			mutate:  func(e *BoltTxQuotaEvidence) { e.PostResetServed = false },
+			wantSub: "after the quota refusal and one RESET",
 		},
 		// ── the three reclamation routes ─────────────────────────────────────
 		{
