@@ -264,11 +264,13 @@ func matchFwdByOrdinal(fwdEdges []graph.NodeID, fStart, fEnd, revUID, ordinal ui
 //
 // # Why the key is the arrays and not a once-only flag
 //
-// [ShortestPath] guards the same build with a once-only flag (revPrepared). That
-// relies on the operator seeing one CSR pair for its whole life, which
-// [AdjacencySource] does not promise: the pair is resolved at every Init (rmp
-// #2317), so a statement that writes edges between two Inits may hand the
-// operator a different pair. Keying on the arrays makes reuse exact by
+// [ShortestPath] once guarded the same build with a once-only flag. That relied
+// on the operator seeing one CSR pair for its whole life, which [AdjacencySource]
+// does not promise: the pair is resolved at every Init (rmp #2317), so a
+// statement that writes edges between two Inits may hand the operator a
+// different pair, and the flag then served the old pair's table (rmp #3190,
+// TestShortestPath_ReInitOverADifferentPairMatchesAFreshOperator). All three
+// operators now use this memo. Keying on the arrays makes reuse exact by
 // construction. A CSR snapshot is immutable once built, so two calls naming the
 // same arrays at the same lengths name the same contents; and because the memo
 // holds pointers into the arrays it was built from, those arrays cannot be freed
