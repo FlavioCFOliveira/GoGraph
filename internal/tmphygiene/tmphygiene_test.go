@@ -394,8 +394,12 @@ type staleDir struct {
 
 // familyCount is one family's contribution to a scan.
 type familyCount struct {
-	name     string
-	owned    bool
+	name  string
+	owned bool
+	// sized reports whether bytes was measured. A foreign family is counted but
+	// not sized in the short layer (rmp #2550), and its bytes stay 0 there; see
+	// [sizeForeignInShortLayer].
+	sized    bool
 	dirs     int
 	bytes    int64
 	byPrefix map[string]int
@@ -420,9 +424,36 @@ type tempScan struct {
 // not worth an unbounded walk inside every `go test ./...`.
 const sizeBudget = 50_000
 
+// sizeForeignInShortLayer is false: the short-layer gates COUNT the families
+// this module does not own but do not SIZE them (rmp #2550).
+//
+// # What this gives up, stated so the guard does not read as stronger than it is
+//
+// No verdict ever depended on a foreign byte total: the accumulation and
+// staleness gates judge owned directories by count and age, and the free-space
+// gate reads statfs. But the foreign total was the evidence that corrected the
+// #2527 diagnosis — this module stranded 533 MB while the go tool stranded
+// 10.0 GB — and sizing the go tool's tree was nearly all of the guard's cost:
+// measured at #2550, about 11.7 s per suite pass on that 10.0 GB tree, twice per
+// `make ci`. So the short layer now reports each foreign family's DIRECTORY
+// COUNT and prefix breakdown (which still shows a stranded go-build tree
+// growing) but no foreign byte figure, and cannot by itself say that the temp
+// area is full of someone else's bytes. That byte comparison moved to the soak
+// layer, [TestTempArea_ForeignFootprintReport], where a full walk is
+// irrelevant. The misattribution warning a full volume needs does NOT depend on
+// it and stays in the short layer: [TestTempArea_VolumeHasRoomForTheGate] fails
+// below the floor and names the WAL ENOSPC misreading in its message.
+//
+// A side effect in the other direction: the sizing budget is now spent only on
+// owned directories. Before, entries were sized in directory-listing order and
+// "go-build*" sorts before "gograph-*", so a large go-build tree could exhaust
+// the budget before a single owned directory was sized.
+const sizeForeignInShortLayer = false
+
 // scanTempArea classifies the immediate children of root. It never recurses for
 // classification — only for the diagnostic byte total of entries that already
-// matched a family — so an unrelated deep tree in the temp area costs nothing.
+// matched an OWNED family — so an unrelated deep tree in the temp area costs
+// one directory-entry read, whoever owns it.
 func scanTempArea(root string) (tempScan, error) {
 	return scanTempAreaAt(root, time.Now())
 }
@@ -431,6 +462,13 @@ func scanTempArea(root string) (tempScan, error) {
 // staleness verdict can be exercised against directories planted with a known
 // mtime instead of waiting a day for one to age.
 func scanTempAreaAt(root string, now time.Time) (tempScan, error) {
+	return scanTempAreaWith(root, now, sizeForeignInShortLayer)
+}
+
+// scanTempAreaWith is the scan itself. sizeForeign selects whether the families
+// this module does not own are sized as well as counted: false for the
+// short-layer gates, true only for the soak-layer footprint report.
+func scanTempAreaWith(root string, now time.Time, sizeForeign bool) (tempScan, error) {
 	dirEntries, err := os.ReadDir(root)
 	if err != nil {
 		return tempScan{}, fmt.Errorf("read temp root %q: %w", root, err)
@@ -439,7 +477,7 @@ func scanTempAreaAt(root string, now time.Time) (tempScan, error) {
 	fams := tempFamilies()
 	counts := make([]familyCount, len(fams))
 	for i, f := range fams {
-		counts[i] = familyCount{name: f.name, owned: f.owned, byPrefix: map[string]int{}}
+		counts[i] = familyCount{name: f.name, owned: f.owned, sized: f.owned || sizeForeign, byPrefix: map[string]int{}}
 	}
 
 	scan := tempScan{root: root, entries: len(dirEntries)}
@@ -455,11 +493,13 @@ func scanTempAreaAt(root string, now time.Time) (tempScan, error) {
 			}
 			counts[i].dirs++
 			counts[i].byPrefix[prefix]++
-			n, spent, full := dirBytes(filepath.Join(root, e.Name()), budget)
-			counts[i].bytes += n
-			budget -= spent
-			if full {
-				scan.truncated = true
+			if counts[i].sized {
+				n, spent, full := dirBytes(filepath.Join(root, e.Name()), budget)
+				counts[i].bytes += n
+				budget -= spent
+				if full {
+					scan.truncated = true
+				}
 			}
 			if f.owned {
 				// A vanished entry (a concurrent run finishing mid-scan) is not
@@ -531,7 +571,11 @@ func (s *tempScan) report() string {
 		if f.owned {
 			tag = "OWNED by this module"
 		}
-		fmt.Fprintf(&b, "  %-40s %4d dirs %9.1f MB  (%s)\n", f.name, f.dirs, float64(f.bytes)/1e6, tag)
+		if f.sized {
+			fmt.Fprintf(&b, "  %-40s %4d dirs %9.1f MB  (%s)\n", f.name, f.dirs, float64(f.bytes)/1e6, tag)
+		} else {
+			fmt.Fprintf(&b, "  %-40s %4d dirs  not sized  (%s; bytes only in the soak layer)\n", f.name, f.dirs, tag)
+		}
 		prefixes := make([]string, 0, len(f.byPrefix))
 		for p := range f.byPrefix {
 			prefixes = append(prefixes, p)
@@ -858,6 +902,63 @@ func TestScanTempArea_DetectsStaleOwnedDirectory(t *testing.T) {
 			}
 			if !slices.Equal(got, tc.wantStale) {
 				t.Errorf("stale = %v, want %v\n%s", got, tc.wantStale, scan.report())
+			}
+		})
+	}
+}
+
+// TestScanTempArea_ForeignFamiliesAreCountedNotSized pins the rmp #2550 cost
+// cut: the short-layer scan still COUNTS every foreign family, so a stranded
+// go-build tree stays visible, but walks only owned directories for bytes; and
+// the soak-layer scan still sizes everything. On the pre-#2550 scan the first
+// half fails: every foreign family came back sized.
+func TestScanTempArea_ForeignFamiliesAreCountedNotSized(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	for _, name := range []string{"go-build999", "TestOther123", "gograph-crashinject-1"} {
+		dir := filepath.Join(root, name)
+		if err := os.Mkdir(dir, 0o750); err != nil {
+			t.Fatalf("plant %q: %v", name, err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "payload"), []byte("0123456789"), 0o600); err != nil {
+			t.Fatalf("plant payload in %q: %v", name, err)
+		}
+	}
+	now := time.Now()
+
+	for _, tc := range []struct {
+		name         string
+		sizeForeign  bool
+		foreignBytes int64
+	}{
+		{"short layer counts foreign families without sizing them", sizeForeignInShortLayer, 0},
+		{"soak layer sizes foreign families too", true, 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			scan, err := scanTempAreaWith(root, now, tc.sizeForeign)
+			if err != nil {
+				t.Fatalf("scan: %v", err)
+			}
+			if scan.ownedDirs != 1 || scan.ownedBytes != 10 {
+				t.Errorf("owned = %d dirs / %d B, want 1 / 10: owned directories must always be sized\n%s",
+					scan.ownedDirs, scan.ownedBytes, scan.report())
+			}
+			for _, f := range scan.families {
+				if f.owned {
+					continue
+				}
+				if f.dirs != 1 {
+					t.Errorf("family %q: %d dirs, want 1 — foreign families must still be counted\n%s",
+						f.name, f.dirs, scan.report())
+				}
+				if f.sized != tc.sizeForeign || f.bytes != tc.foreignBytes {
+					t.Errorf("family %q: sized=%v bytes=%d, want sized=%v bytes=%d\n%s",
+						f.name, f.sized, f.bytes, tc.sizeForeign, tc.foreignBytes, scan.report())
+				}
+			}
+			if notSized := strings.Contains(scan.report(), "not sized"); notSized == tc.sizeForeign {
+				t.Errorf("report says not-sized=%v with sizeForeign=%v; it must state which figures were not measured\n%s",
+					notSized, tc.sizeForeign, scan.report())
 			}
 		})
 	}
