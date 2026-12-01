@@ -1267,12 +1267,13 @@ func (pe *patternEvaluator) matchOutgoingUnique(ctx context.Context, srcID graph
 //
 // The scan used to be a [graph.Mapper.Walk] whose callback tested the edge type
 // by key and recursed, re-entering the Mapper on the shard it held — the
-// deadlock [patternEvaluator.scanIncoming] documents. It now iterates NodeIDs
-// below [graph.Mapper.MaxNodeID] with no Mapper lock held, reading each entry
-// through the same snapshot-bound [lpg.ReadView.EntryView], and resolves a key
-// only for a slot that points at dstID. Unlike collecting the slots first, this
-// keeps the early exit on the first match. Without tracked relationships the
-// first slot of each source decides, exactly as for the bound end node.
+// deadlock [patternEvaluator.scanIncoming] documents. It now copies the interned
+// ids out in batches with [graph.Mapper.AppendIDs] (rmp #2901), so no Mapper lock
+// is held while a candidate is examined, reads each entry through the same
+// snapshot-bound [lpg.ReadView.EntryView], and resolves a key only for a slot
+// that points at dstID. Unlike collecting the slots first, this keeps the early
+// exit on the first match. Without tracked relationships the first slot of each
+// source decides, exactly as for the bound end node.
 func (pe *patternEvaluator) matchIncoming(ctx context.Context, dstID graph.NodeID, dstKey string, s step, remaining []step, row expr.RowContext, used relPath) (bool, error) {
 	mapper := pe.g.AdjList().Mapper()
 	if endID, endBound, endOK := pe.boundEndID(s.node, row); endBound {
@@ -1307,32 +1308,47 @@ func (pe *patternEvaluator) matchIncoming(ctx context.Context, dstID graph.NodeI
 		}
 		return false, nil
 	}
-	// Every interned NodeID is below MaxNodeID, and an id that does not resolve
-	// is skipped, so the loop reads the same entries a Walk would — in NodeID
-	// order instead of shard order, which an existential verdict does not depend
-	// on. A node interned after MaxNodeID was read is not visited; its arcs
-	// would belong to a write concurrent with this read, which no ordering
-	// guarantee covers.
-	for id, maxID := graph.NodeID(0), mapper.MaxNodeID(); id < maxID; id++ {
-		if err := ctx.Err(); err != nil {
-			return false, err
-		}
-		view := pe.g.EntryView(id)
-		for i, nb := range view.Neighbours {
-			if nb != dstID {
-				continue
+	// The candidates are the interned ids, copied out of the Mapper a batch at a
+	// time by [graph.Mapper.AppendIDs] in [graph.Mapper.Walk] order (rmp #2901).
+	// Each shard's read lock is held only while its ids are copied, so no Mapper
+	// lock is held while a candidate is examined, resolved, or recursed from —
+	// the re-entry #2896 removed cannot come back. Unlike the NodeID loop it
+	// replaces, it visits exactly the interned ids rather than every id below
+	// [graph.Mapper.MaxNodeID]: with 256 shards that bound is about 256 times
+	// the fullest shard's size, several times the node count on a small or
+	// unevenly spread graph, and each surplus id cost an entry read.
+	//
+	// An id interned behind the cursor while the scan runs is not visited, and an
+	// id released after it was copied fails to resolve and is skipped; both
+	// belong to writes concurrent with this read, which no ordering guarantee
+	// covers. The buffer lives in this frame because the recursion below re-enters
+	// matchIncoming.
+	var buf [64]graph.NodeID
+	var cur graph.MapperCursor
+	for !cur.Done() {
+		var ids []graph.NodeID
+		ids, cur = mapper.AppendIDs(buf[:0], cur, len(buf))
+		for _, id := range ids {
+			if err := ctx.Err(); err != nil {
+				return false, err
 			}
-			key, resolved := mapper.Resolve(id)
-			if !resolved {
-				break
-			}
-			hit := incomingSlot{key: key, id: id, handle: handleAt(view.Handles, i), slot: i}
-			found, err := pe.incomingSlotMatches(ctx, hit, dstID, dstKey, s, remaining, row, used)
-			if err != nil || found {
-				return found, err
-			}
-			if used == nil && s.props == nil {
-				break // the first slot id → dstID decides: every verdict is the pair's
+			view := pe.g.EntryView(id)
+			for i, nb := range view.Neighbours {
+				if nb != dstID {
+					continue
+				}
+				key, resolved := mapper.Resolve(id)
+				if !resolved {
+					break
+				}
+				hit := incomingSlot{key: key, id: id, handle: handleAt(view.Handles, i), slot: i}
+				found, err := pe.incomingSlotMatches(ctx, hit, dstID, dstKey, s, remaining, row, used)
+				if err != nil || found {
+					return found, err
+				}
+				if used == nil && s.props == nil {
+					break // the first slot id → dstID decides: every verdict is the pair's
+				}
 			}
 		}
 	}
