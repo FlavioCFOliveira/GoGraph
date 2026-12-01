@@ -14,8 +14,10 @@ package cypher
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"testing"
 
+	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
@@ -86,8 +88,15 @@ func TestAllNodesCountPushdown_ParallelDisabled(t *testing.T) {
 // TestAllNodesCountPushdown_AboveThresholdDefersToParallel proves that above the
 // threshold with the parallel path enabled, the parallel reduce (not the O(1)
 // serial pushdown) serves the bare count — preserving the shipped behaviour.
+//
+// The reduce must be granted at least two workers for that to be observable: at a
+// budget of one it runs the serial plan it replaces (rmp #2209, #2125), and that
+// plan IS the O(1) pushdown, so the pushdown's build counter would move at
+// execution time. Hence a graph of three morsels and GOMAXPROCS forced to 2.
 func TestAllNodesCountPushdown_AboveThresholdDefersToParallel(t *testing.T) {
-	g := buildPSTestGraph(t, 200)
+	prev := runtime.GOMAXPROCS(2)
+	defer runtime.GOMAXPROCS(prev)
+	g := buildPSTestGraph(t, 2*exec.DefaultMorselSize+1)
 	e := NewEngineWithOptions(g, EngineOptions{ParallelScanThreshold: psTestThreshold})
 
 	abefore := allNodesCountScanBuildCount.Load()
@@ -99,8 +108,8 @@ func TestAllNodesCountPushdown_AboveThresholdDefersToParallel(t *testing.T) {
 	if allNodesCountScanBuildCount.Load() != abefore {
 		t.Error("serial O(1) pushdown engaged above threshold (should defer to the parallel reduce)")
 	}
-	if len(got) != 1 || got[0] != "c=200" {
-		t.Errorf("count = %v, want [c=200]", got)
+	if want := fmt.Sprintf("c=%d", 2*exec.DefaultMorselSize+1); len(got) != 1 || got[0] != want {
+		t.Errorf("count = %v, want [%s]", got, want)
 	}
 }
 

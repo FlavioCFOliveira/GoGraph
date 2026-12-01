@@ -34,8 +34,9 @@ package exec
 // with the same builder the factory wraps, over an empty morsel — and closes it.
 // That probe is what populates the caller's output schema and surfaces a build
 // error while everything is still single-threaded. Every subsequent build is a
-// factory call made by a WORKER, once per morsel, on the goroutine that will
-// drive the returned operator (see runMorsel). The factory is therefore called
+// factory call made by a WORKER, on the goroutine that will drive the returned
+// operator — once per worker when that operator implements [morselRebinder], once
+// per morsel otherwise (see runWorker). The factory is therefore called
 // concurrently by design, and every build-time write it performs must land in
 // PER-WORKER state — which is exactly what cypher's buildOpts.forWorker exists to
 // provide.
@@ -67,6 +68,14 @@ package exec
 // downstream Sort / Distinct / aggregation operator above this leaf still
 // receives the full multiset and produces its ordered/deduplicated/aggregated
 // result correctly.
+//
+// # Budget of one worker
+//
+// At a governor budget of one worker the leaf spawns no worker. When its node
+// source offers the serial plan it replaces ([serialPlanner]) it runs that plan
+// and, if the budget was known before the walk, collects nothing; otherwise it
+// drives its one sub-plan over the morsels from Next and streams the rows without
+// materialising them (rmp #2209).
 //
 // # Bounded resources
 //
@@ -124,9 +133,10 @@ var errBudgetReached = errors.New("exec: parallel scan result budget reached")
 // The returned operator is driven Init → Next* → Close by exactly one worker
 // goroutine. It must honour the standard [Operator] lifecycle.
 //
-// The factory is called ONCE PER MORSEL, on the worker goroutine that will drive
-// the operator it returns, so an implementation must be safe to call concurrently
-// and must not write to any state shared with another call.
+// The factory is called on the worker goroutine that will drive the operator it
+// returns — once per morsel, or once per worker when that operator implements
+// [morselRebinder] (rmp #2209) — so an implementation must be safe to call
+// concurrently and must not write to any state shared with another call.
 type SubplanFactory func(morsel []graph.NodeID) (Operator, error)
 
 // ParallelScanProject is a Volcano leaf operator that partitions a full-node
@@ -147,8 +157,33 @@ type ParallelScanProject struct {
 	workErr     chan error
 	estimateRow func(Row) int64
 
-	results [][]Row // one private result buffer per worker; read only after wg.Wait
-	combo   []Row   // concatenated worker results, streamed by Next
+	// results holds one private result buffer per worker, each a list of packed
+	// row batches; read only after wg.Wait. batches is their concatenation in
+	// worker order, streamed by Next through (bi, pos).
+	results [][]rowBatch
+	batches []rowBatch
+
+	// Inline streaming state (budget == 1; rmp #2209). When the governor grants a
+	// single worker the leaf spawns none: Next drives the worker's sub-plan over
+	// the morsels in order and returns its rows directly, as the serial pipeline
+	// does, so nothing is materialised. morsels/mi are the morsel list and the
+	// next one to start; sub/rb are the sub-plan and its rebinder; live is set
+	// while sub is initialised over a morsel it has not yet exhausted; tally and
+	// stopped carry the result budget; hint is the row bound for rowCountHint.
+	inline    bool
+	morsels   [][]graph.NodeID
+	mi        int
+	sub       Operator
+	rb        morselRebinder
+	live      bool
+	tally     budgetTally
+	stopped   bool
+	hint      int
+	inlineErr error // a sub-plan build error on the inline path, surfaced by Next
+
+	// serial is the source's serial plan, run instead of any morsel machinery
+	// when the budget is one worker and the source offers one ([serialPlanner]).
+	serial Operator
 
 	// storageReads accumulates the node references the workers consumed, for
 	// [ParallelScanProject.storageAccesses] (rmp #2762). It is folded once per
@@ -159,7 +194,8 @@ type ParallelScanProject struct {
 
 	wg         sync.WaitGroup
 	morselSize int
-	pos        int // cursor into combo
+	bi         int // cursor: index into batches
+	pos        int // cursor: row within batches[bi]
 	// Result-memory budget (#1830). maxRows/maxBytes mirror the engine's
 	// per-query MaxResultRows / MaxResultBytes (0 = unbounded). Without them the
 	// morsel workers would materialise the ENTIRE projected result set before
@@ -187,7 +223,7 @@ type ParallelScanProject struct {
 	sharedRows  atomic.Int64
 	sharedBytes atomic.Int64
 
-	entered bool // true once gov.Enter ran, so Close calls gov.Leave exactly once
+	entered bool // true once Init registered with the governor, so Close calls gov.Leave exactly once
 	joined  bool // true once the workers have been joined
 }
 
@@ -426,9 +462,9 @@ func NewParallelScanProject(g nodeWalker, factory SubplanFactory, morselSize int
 }
 
 // Init collects all node IDs on the calling goroutine, partitions them into
-// morsels, and launches the workers. Each worker then BUILDS its own sub-plan per
-// morsel — on its own goroutine, by calling the [SubplanFactory] — drives it over
-// the morsels it dequeues, and accumulates deep-copied result rows into its
+// morsels, and launches the workers. Each worker then BUILDS its own sub-plan —
+// on its own goroutine, by calling the [SubplanFactory], once per worker or once
+// per morsel (see runWorker) — drives it over the morsels it dequeues, and accumulates deep-copied result rows into its
 // private buffer. Init builds no sub-plan itself; the single-threaded probe build
 // that populates the caller's schema happens earlier still, in the caller (see
 // the file header). The join and combine are deferred to the first Next call so
@@ -438,11 +474,38 @@ func NewParallelScanProject(g nodeWalker, factory SubplanFactory, morselSize int
 func (op *ParallelScanProject) Init(ctx context.Context) error {
 	op.ctx = ctx
 	op.joined = false
-	op.pos = 0
-	op.combo = nil
+	op.bi, op.pos = 0, 0
+	op.batches = nil
+	op.results = nil
+	op.inline = false
+	op.morsels, op.mi = nil, 0
+	op.live, op.stopped = false, false
+	op.hint = 0
+	op.inlineErr = nil
+	if op.serial != nil {
+		_ = op.serial.Close()
+		op.serial = nil
+	}
 	op.cancel = func() {}
 	op.sharedRows.Store(0)
 	op.sharedBytes.Store(0)
+
+	// Register with the governor BEFORE collecting the input (rmp #2125), so a
+	// concurrent leaf computing its budget during this walk already counts this
+	// one. Guarded by op.entered so a re-Init does not register twice; Close
+	// deregisters.
+	if !op.entered {
+		op.gov.register()
+		op.entered = true
+	}
+
+	// A budget of one worker, known before the walk, runs the source's serial
+	// plan and collects nothing (rmp #2209, #2125); see [serialPlanner].
+	if op.gov.budget(0) == 1 {
+		if done, err := op.runSerialPlan(ctx, true); done {
+			return err
+		}
+	}
 
 	// Collect all NodeIDs on the calling goroutine (same pattern as
 	// AllNodesScan.Init). This is the ONLY phase that touches graph state before
@@ -484,10 +547,10 @@ func (op *ParallelScanProject) Init(ctx context.Context) error {
 
 	// Adaptive worker budget: divide the GOMAXPROCS pool by the number of
 	// parallel leaves in flight across all concurrent queries, so N concurrent
-	// scans don't each spawn GOMAXPROCS workers (#1705). Register here (after we
-	// know there is work) and deregister in Close, guarded by op.entered.
-	nWorkers := op.gov.Enter(len(morsels))
-	op.entered = true
+	// scans don't each spawn GOMAXPROCS workers (#1705). The leaf registered at
+	// the top of Init (#2125); the budget reads the in-flight count as it stands
+	// now, after the walk.
+	nWorkers := op.gov.budget(len(morsels))
 	metrics.IncCounter(metricParallelScanProjectEngage, 1)
 	if nWorkers == 1 {
 		metrics.IncCounter(metricParallelScanProjectSerial, 1)
@@ -497,6 +560,30 @@ func (op *ParallelScanProject) Init(ctx context.Context) error {
 	// first worker starts — the `go` statement below is the happens-before edge
 	// that publishes them, so no worker can observe a stale threshold (#2649).
 	op.setBudgetThresholds(nWorkers)
+
+	// Budget==1 inline streaming (rmp #2209): one worker over every morsel gains
+	// nothing from a goroutine, and materialising its whole result before the
+	// first Next costs a row copy and its garbage collection that the serial
+	// pipeline never pays. Next drives the sub-plan directly instead, so the
+	// leaf streams exactly as the serial pipeline does. The rows, their order
+	// and the result budget's bounded prefix are those of the one-worker path.
+	//
+	// The sub-plan is built here, over the first morsel, so rowCountHint can ask
+	// it whether it emits one row per node before the drain begins. A build error
+	// is surfaced by Next, as a worker's would be.
+	if nWorkers == 1 {
+		// Concurrent leaves registered during the walk: the serial plan still
+		// beats the morsel path, the walk notwithstanding.
+		if done, err := op.runSerialPlan(ctx, false); done {
+			return err
+		}
+		op.inline = true
+		op.morsels = morsels
+		op.hint = len(nodeIDs)
+		op.tally = op.newBudgetTally()
+		op.sub, op.rb, op.inlineErr = op.subFor(op.sub, op.rb, morsels[0])
+		return nil
+	}
 
 	// Bounded work channel pre-filled with every morsel (cap == morsel count),
 	// so no send blocks and the channel is closed before any worker starts.
@@ -508,7 +595,7 @@ func (op *ParallelScanProject) Init(ctx context.Context) error {
 
 	wCtx, cancel := context.WithCancel(ctx)
 	op.cancel = cancel
-	op.results = make([][]Row, nWorkers)
+	op.results = make([][]rowBatch, nWorkers)
 	op.workErr = make(chan error, nWorkers)
 	op.wg.Add(nWorkers)
 
@@ -531,36 +618,61 @@ func (op *ParallelScanProject) Init(ctx context.Context) error {
 	return nil
 }
 
-// runWorker dequeues morsels and, for each, builds a fresh fused sub-plan via the
-// factory, drains it to completion, and deep-copies every result row into the
-// worker's private buffer. It returns the accumulated rows or the first error
-// (sub-plan build/exec error or ctx cancellation). The morsel sub-slices it reads
-// are immutable; the buffer it returns is owned solely by this worker until the
-// caller joins via wg.Wait.
-func (op *ParallelScanProject) runWorker(ctx context.Context, workCh <-chan []graph.NodeID) ([]Row, error) {
-	var out []Row
+// runWorker dequeues morsels and drives the fused sub-plan over each, appending
+// deep-copied result rows to the worker's private buffer. It returns the
+// accumulated rows or the first error (sub-plan build/exec error or ctx
+// cancellation). The morsel sub-slices it reads are immutable; the buffer it
+// returns is owned solely by this worker until the caller joins via wg.Wait.
+//
+// The sub-plan is built ONCE per worker when the factory's operator implements
+// [morselRebinder] — re-pointed at each further morsel and initialised again — and
+// once per morsel otherwise (rmp #2209). A GOMAXPROCS=1 profile of the 200 000-row
+// labelled projection put the parallel leaf's single-core loss in exactly this
+// per-morsel cycle — a fresh scan id buffer, id boxer and operator chain, a
+// per-morsel row slice copied a second time into the worker buffer — and in the
+// garbage collection its 6.9x byte volume drove, not in the factory's own CPU.
+func (op *ParallelScanProject) runWorker(ctx context.Context, workCh <-chan []graph.NodeID) ([]rowBatch, error) {
+	// out is a list of packed batches rather than one growing []Row: a contiguous
+	// buffer re-grows by ~1.25x per step once large, which allocated about five
+	// times the final row-header size and copied every header several times, and
+	// the multi-worker join then copied every header once more into a
+	// concatenation. A batch stores its rows' values flat, so no row header is
+	// stored at all; Next slices each row out of the batch on demand.
+	var out []rowBatch
+	// slab is the worker's value arena, shared by every batch it fills; see
+	// [ParallelScanProject.runMorsel].
+	var slab []expr.Value
 	// One private budget tally per worker, in THIS goroutine's frame. Every
 	// budget parameter the row loop needs is read out of op here, once, and the
 	// row loop then touches nothing shared until a batch fills (#2649).
 	tally := op.newBudgetTally()
+	var sub Operator
+	var rb morselRebinder
+	defer func() {
+		if sub != nil {
+			_ = sub.Close()
+		}
+	}()
 	for morsel := range workCh {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		rows, err := op.runMorsel(ctx, morsel, &tally)
+		var err error
+		if sub, rb, err = op.subFor(sub, rb, morsel); err != nil {
+			return nil, err
+		}
+		out, err = op.runMorsel(ctx, sub, morsel, &tally, out, &slab)
 		if err != nil {
 			if errors.Is(err, errBudgetReached) {
-				// Fleet-wide result budget exceeded: keep the rows this morsel
-				// produced and stop dequeuing further work. The emitted prefix
-				// already exceeds the budget, so the drain layer trips the
-				// canonical cap error; peak memory is bounded to what is gathered
-				// here rather than the whole result set.
-				out = append(out, rows...)
+				// Fleet-wide result budget exceeded: keep the rows produced so far
+				// and stop dequeuing further work. The emitted prefix already
+				// exceeds the budget, so the drain layer trips the canonical cap
+				// error; peak memory is bounded to what is gathered here rather
+				// than the whole result set.
 				return out, nil
 			}
 			return nil, err
 		}
-		out = append(out, rows...)
 	}
 	// The work channel drained without the budget tripping, so this worker's last
 	// batch is still unpublished. Flush it — one Add per active dimension for the
@@ -571,93 +683,206 @@ func (op *ParallelScanProject) runWorker(ctx context.Context, workCh <-chan []gr
 	return out, nil
 }
 
-// runMorsel builds and drains one fused sub-plan over morsel, returning the
-// deep-copied result rows. The sub-plan is Closed before return (including on the
-// error path) so a worker never leaks an operator's resources.
-func (op *ParallelScanProject) runMorsel(ctx context.Context, morsel []graph.NodeID, tally *budgetTally) ([]Row, error) {
-	sub, err := op.factory(morsel)
+// subFor returns a sub-plan pointed at morsel: sub re-pointed when rb is non-nil,
+// otherwise a fresh one from the factory, closing sub first. It also returns the
+// new sub-plan's rebinder (nil when it has none).
+func (op *ParallelScanProject) subFor(sub Operator, rb morselRebinder, morsel []graph.NodeID) (Operator, morselRebinder, error) {
+	if rb != nil {
+		rb.RebindMorsel(morsel)
+		return sub, rb, nil
+	}
+	if sub != nil {
+		_ = sub.Close()
+	}
+	built, err := op.factory(morsel)
 	if err != nil {
-		return nil, fmt.Errorf("exec: ParallelScanProject subplan build: %w", err)
+		return nil, nil, fmt.Errorf("exec: ParallelScanProject subplan build: %w", err)
 	}
-	defer func() { _ = sub.Close() }()
+	rb, _ = built.(morselRebinder)
+	return built, rb, nil
+}
 
-	if err := sub.Init(ctx); err != nil {
-		return nil, err
+// rowBatch is a run of result rows of one width w packed flat: row i is
+// vals[i*w : (i+1)*w]. A zero-width batch holds n empty rows and no values.
+type rowBatch struct {
+	vals []expr.Value
+	w    int
+	n    int
+}
+
+// row returns row i of b, capacity-clipped so an append by a consumer can never
+// write into the next row.
+func (b *rowBatch) row(i int) Row {
+	if b.w == 0 {
+		return Row{}
 	}
+	lo := i * b.w
+	return b.vals[lo : lo+b.w : lo+b.w]
+}
+
+// chargeMorsel charges one morsel's node references to storageReads, once the
+// sub-plan's Init has read them.
+func (op *ParallelScanProject) chargeMorsel(morsel []graph.NodeID) {
 	// The morsel's node references have now been read: the fused sub-plan's scan
 	// leaf collects every id it will emit inside its own Init (AllNodesScan.Init),
 	// in one pass over the morsel walker, so the count is known here in O(1) and
-	// the row loop below needs no per-record increment. One atomic add per MORSEL —
-	// with [DefaultMorselSize] at 1024, one per 1024 node references — is what keeps
-	// it off the row path. That granularity is not a preference: this very operator
-	// measured a pair of per-row shared atomics at 18.9% of flat CPU and a hard stop
-	// in scaling past four workers (rmp #2649, see [budgetTally]).
+	// the row loop needs no per-record increment. One atomic add per MORSEL — with
+	// [DefaultMorselSize] at 1024, one per 1024 node references — is what keeps it
+	// off the row path. That granularity is not a preference: this very operator
+	// measured a pair of per-row shared atomics at 18.9% of flat CPU and a hard
+	// stop in scaling past four workers (rmp #2649, see [budgetTally]).
 	//
-	// Charging HERE rather than after the drain is also what makes the figure exact
-	// when the loop below exits early on the result budget: the records were read
-	// either way, and a figure that omitted them would under-report the storage cost
-	// of a capped query.
+	// Charging right after Init rather than after the drain is also what makes the
+	// figure exact when the drain exits early on the result budget: the records
+	// were read either way, and a figure that omitted them would under-report the
+	// storage cost of a capped query.
 	op.storageReads.Add(int64(len(morsel)))
-	// Per-worker row arena: instead of allocating a fresh backing slice per
-	// result row (the old append(Row(nil), row...)), pack every row's values into
-	// a pre-sized flat slab and hand out three-index sub-slices into it. A morsel
-	// scan→filter→project yields at most one row per morsel node, so one slab of
-	// len(morsel)*width holds the whole morsel in a single allocation. The
-	// overflow guard re-chunks if a future fused shape ever exceeds that bound;
-	// older sub-slices stay valid because they alias the prior, still-referenced
-	// slab. The slab is owned solely by this worker until wg.Wait, so it needs no
-	// synchronisation. Row headers are independent (Project reuses one outBuf
-	// across Next calls); the element Values are escaping-safe (fully-materialised,
-	// never a reused lazy node), so copying the values into the slab and sharing
-	// them is sufficient and correct.
-	rows := make([]Row, 0, len(morsel))
-	var slab []expr.Value
+}
+
+// runMorsel initialises sub over morsel, drains it, and appends the deep-copied
+// result rows to out as packed batches, returning the extended list. The caller
+// owns sub's lifecycle and Closes it.
+//
+// The values are copied into slab, the worker's arena: a morsel
+// scan→filter→project yields at most one row per morsel node, so a slab of
+// len(morsel)*width holds the whole morsel, and the slab persists across the
+// worker's morsels, so a filtered morsel leaves its unused tail to the next. When
+// the remaining capacity cannot hold a row a fresh slab — and so a fresh batch —
+// is started; earlier batches stay valid because they alias the prior,
+// still-referenced slab. The slab is owned solely by this worker until wg.Wait,
+// so it needs no synchronisation. The element Values are escaping-safe
+// (fully-materialised, never a reused lazy node), so copying them into the slab
+// and sharing them is sufficient and correct.
+func (op *ParallelScanProject) runMorsel(ctx context.Context, sub Operator, morsel []graph.NodeID, tally *budgetTally, out []rowBatch, slab *[]expr.Value) ([]rowBatch, error) {
+	if err := sub.Init(ctx); err != nil {
+		return out, err
+	}
+	op.chargeMorsel(morsel)
+	cur := -1 // index in out of the batch being filled by this morsel
 	var row Row
 	for {
 		ok, err := sub.Next(&row)
 		if err != nil {
-			return nil, err
+			return out, err
 		}
 		if !ok {
 			break
 		}
 		w := len(row)
-		if w == 0 {
-			rows = append(rows, Row{})
-			if tally.chargeBudget(nil) && op.flushBudget(tally) {
-				return rows, errBudgetReached
-			}
-			continue
-		}
-		if cap(slab)-len(slab) < w {
+		if w > 0 && cap(*slab)-len(*slab) < w {
 			n := len(morsel) * w
 			if n < w {
 				n = w
 			}
-			slab = make([]expr.Value, 0, n)
+			*slab = make([]expr.Value, 0, n)
+			cur = -1
 		}
-		start := len(slab)
-		slab = append(slab, row...)
-		rows = append(rows, slab[start:start+w:start+w])
+		if cur < 0 || out[cur].w != w {
+			out = append(out, rowBatch{vals: (*slab)[len(*slab):len(*slab)], w: w})
+			cur = len(out) - 1
+		}
+		*slab = append(*slab, row...)
+		b := &out[cur]
+		b.vals = b.vals[:len(b.vals)+w]
+		b.n++
 		// Charge the row into this worker's private tally; only when the batch
 		// fills does the shared total get touched at all.
 		if tally.chargeBudget(row) && op.flushBudget(tally) {
-			return rows, errBudgetReached
+			return out, errBudgetReached
 		}
 	}
-	return rows, nil
+	return out, nil
 }
 
-// Next streams the concatenated per-worker result rows. The first call joins
-// every worker synchronously (wg.Wait) on the calling goroutine, surfaces the
-// first worker error if any, then concatenates the per-worker buffers.
-// Subsequent calls advance the cursor through the concatenation.
+// runSerialPlan switches the leaf to its source's serial plan when the source
+// offers one ([serialPlanner]), reporting whether it did. count records the
+// engagement metrics, which the post-walk caller has already recorded. A build or
+// Init error is the leaf's Init error.
+func (op *ParallelScanProject) runSerialPlan(ctx context.Context, count bool) (bool, error) {
+	plan, ok, err := startSerialPlan(ctx, op.g)
+	if !ok {
+		return false, nil
+	}
+	op.serial = plan
+	if count {
+		metrics.IncCounter(metricParallelScanProjectEngage, 1)
+		metrics.IncCounter(metricParallelScanProjectSerial, 1)
+	}
+	if err != nil {
+		op.initErr = err
+	}
+	return true, err
+}
+
+// nextInline is Next on the budget==1 inline path: it drives the one sub-plan
+// over the morsels in order on the calling goroutine and returns its rows
+// directly. The row is the sub-plan's own buffer, valid until the next call —
+// the Volcano contract every serial operator gives. The result budget charges
+// the same private tally the one worker would, and stops the stream after the
+// row that trips it, so the emitted prefix is the one-worker path's.
+func (op *ParallelScanProject) nextInline(out *Row) (bool, error) {
+	if op.stopped {
+		return false, nil
+	}
+	if op.inlineErr != nil {
+		return false, op.inlineErr
+	}
+	for {
+		if !op.live {
+			if op.mi >= len(op.morsels) {
+				op.flushBudget(&op.tally)
+				return false, nil
+			}
+			if err := op.ctx.Err(); err != nil {
+				return false, err
+			}
+			morsel := op.morsels[op.mi]
+			// Init built the sub-plan over the first morsel already.
+			if op.mi > 0 {
+				var err error
+				if op.sub, op.rb, err = op.subFor(op.sub, op.rb, morsel); err != nil {
+					op.inlineErr = err
+					return false, err
+				}
+			}
+			op.mi++
+			if err := op.sub.Init(op.ctx); err != nil {
+				return false, err
+			}
+			op.chargeMorsel(morsel)
+			op.live = true
+		}
+		ok, err := op.sub.Next(out)
+		if err != nil {
+			return false, err
+		}
+		if !ok {
+			op.live = false
+			continue
+		}
+		if op.tally.chargeBudget(*out) && op.flushBudget(&op.tally) {
+			op.stopped = true
+		}
+		return true, nil
+	}
+}
+
+// Next streams the per-worker result rows. The first call joins every worker
+// synchronously (wg.Wait) on the calling goroutine, surfaces the first worker
+// error if any, then gathers the per-worker batch lists in worker order without
+// copying a row. Subsequent calls advance the (batch, row) cursor.
 func (op *ParallelScanProject) Next(out *Row) (bool, error) {
 	if err := op.ctx.Err(); err != nil {
 		return false, err
 	}
 	if op.initErr != nil {
 		return false, op.initErr
+	}
+	if op.serial != nil {
+		return op.serial.Next(out)
+	}
+	if op.inline {
+		return op.nextInline(out)
 	}
 
 	if !op.joined {
@@ -668,30 +893,69 @@ func (op *ParallelScanProject) Next(out *Row) (bool, error) {
 			return false, err
 		default:
 		}
-		// Concatenate per-worker buffers in worker index order. The order is
+		// Stream the per-worker batch lists in worker index order. The order is
 		// irrelevant to correctness (a full scan is unordered), but a fixed order
-		// keeps the stream deterministic for a given partition.
-		if len(op.results) == 1 {
-			// Single worker: stream its buffer directly, eliding the concat copy.
-			op.combo = op.results[0]
-		} else {
-			total := 0
-			for _, r := range op.results {
-				total += len(r)
-			}
-			op.combo = make([]Row, 0, total)
-			for _, r := range op.results {
-				op.combo = append(op.combo, r...)
-			}
+		// keeps the stream deterministic for a given partition. Only the batch
+		// headers are gathered; no row is copied.
+		n := 0
+		for _, r := range op.results {
+			n += len(r)
+		}
+		op.batches = make([]rowBatch, 0, n)
+		for _, r := range op.results {
+			op.batches = append(op.batches, r...)
 		}
 	}
 
-	if op.pos >= len(op.combo) {
+	for op.bi < len(op.batches) && op.pos >= op.batches[op.bi].n {
+		op.bi++
+		op.pos = 0
+	}
+	if op.bi >= len(op.batches) {
 		return false, nil
 	}
-	*out = op.combo[op.pos]
+	*out = op.batches[op.bi].row(op.pos)
 	op.pos++
 	return true, nil
+}
+
+// rowCountHint reports the EXACT number of rows the leaf will emit, so the
+// materialise drain can presize its backing slice once (#1720) instead of
+// re-growing it across the whole result — a regrowth the serial pipeline never
+// pays, because its scan leaf already forwards a hint through its Project (rmp
+// #2209). Every row is produced before the first Next, so the count is known once
+// the workers have finished: the call joins them (wg.Wait) and sums the batch
+// lengths. It neither surfaces a worker error nor marks the leaf joined; Next
+// still does both. On an Init error it reports no hint. It satisfies
+// [rowCountHinter].
+func (op *ParallelScanProject) rowCountHint() (int, bool) {
+	if op.initErr != nil {
+		return 0, false
+	}
+	if op.serial != nil {
+		if h, ok := op.serial.(rowCountHinter); ok {
+			return h.rowCountHint()
+		}
+		return 0, false
+	}
+	if op.inline {
+		// Nothing is produced before the drain, so only a bound is available, and
+		// it is reported only when the sub-plan emits one row per scanned node —
+		// the case in which the serial pipeline's scan forwards a hint as well. A
+		// filtered sub-plan reports none, as a serial Filter does.
+		if b, ok := op.sub.(oneRowPerNoder); ok && b.EmitsOneRowPerNode() {
+			return op.hint, true
+		}
+		return 0, false
+	}
+	op.wg.Wait() // happens-before: every worker has returned and written its buffer
+	n := 0
+	for _, w := range op.results {
+		for _, b := range w {
+			n += b.n
+		}
+	}
+	return n, true
 }
 
 // storageAccesses reports the node references this leaf's workers consumed. It
@@ -741,6 +1005,14 @@ func (op *ParallelScanProject) Close() error {
 		op.cancel()
 	}
 	op.wg.Wait()
+	if op.sub != nil {
+		_ = op.sub.Close()
+		op.sub, op.rb, op.live = nil, nil, false
+	}
+	if op.serial != nil {
+		_ = op.serial.Close()
+		op.serial = nil
+	}
 	if op.entered {
 		op.gov.Leave()
 		op.entered = false

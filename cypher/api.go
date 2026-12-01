@@ -11956,7 +11956,7 @@ func buildOperatorRec(
 		// non-trivial count argument, or a graph at or below the threshold — falls
 		// through to the label-scan pushdown and then to the serial build below. A
 		// count over a bare NodeByLabelScan is served by tryBuildLabelCountScan.
-		if op, ok := tryBuildParallelCountScan(p, walker, schema, bopts); ok {
+		if op, ok := tryBuildParallelCountScan(p, walker, labelSrc, reg, params, schema, idxMgr, procReg, bopts); ok {
 			return op, nil
 		}
 		// Label-scan count pushdown (#2004): a group-by-less count(*) /
@@ -11981,7 +11981,7 @@ func buildOperatorRec(
 		// position-carrying; count int64 add; group-by merge under the exact grouping
 		// comparator). Only count / min / max are admitted; every other aggregate
 		// stays serial by construction.
-		if op, ok, perr := tryBuildParallelAggregateScan(p, walker, reg, params, schema, bopts); perr != nil {
+		if op, ok, perr := tryBuildParallelAggregateScan(p, walker, labelSrc, reg, params, schema, idxMgr, procReg, bopts); perr != nil {
 			return nil, perr
 		} else if ok {
 			return op, nil
@@ -12726,8 +12726,7 @@ func tryBuildParallelScanProject(
 	// contains only that label's members — so the sub-plan is an AllNodesScan over the
 	// morsel in both cases, and re-checking the label per worker would be redundant
 	// work over an already-filtered set (#2187).
-	buildSubtree := func(morsel []graph.NodeID, sc map[string]int, bo *buildOpts) (exec.Operator, error) {
-		wWalker := &lpgNodeWalker{g: g, morsel: morsel}
+	buildSubtreeOver := func(wWalker *lpgNodeWalker, sc map[string]int, bo *buildOpts) (exec.Operator, error) {
 		var subChild ir.LogicalPlan = ir.NewAllNodesScan(scanVar)
 		if captSel != nil {
 			subChild = &ir.Selection{Predicate: captSel.Predicate, PredicateExpr: captSel.PredicateExpr, Child: subChild}
@@ -12742,14 +12741,23 @@ func tryBuildParallelScanProject(
 	// projection's output layout exactly as the serial path would, and surfaces any
 	// genuine build error before workers launch. The probe is discarded (Closed);
 	// the executed trees are built per-worker by the factory.
-	probe, err := buildSubtree([]graph.NodeID{}, schema, bopts.forWorker())
+	probe, err := buildSubtreeOver(&lpgNodeWalker{g: g, morsel: []graph.NodeID{}}, schema, bopts.forWorker())
 	if err != nil {
 		return nil, false, err
 	}
 	_ = probe.Close()
 
+	// One sub-plan per WORKER (rmp #2209): the factory builds the subtree over a
+	// walker it keeps, and the returned morselSubplan re-points that walker at each
+	// further morsel the worker drives, so the subtree is built once per worker
+	// rather than once per morsel.
 	factory := func(morsel []graph.NodeID) (exec.Operator, error) {
-		return buildSubtree(morsel, make(map[string]int), bopts.forWorker())
+		wWalker := &lpgNodeWalker{g: g, morsel: morsel}
+		op, err := buildSubtreeOver(wWalker, make(map[string]int), bopts.forWorker())
+		if err != nil {
+			return nil, err
+		}
+		return &morselSubplan{Operator: op, w: wWalker, oneRowPerNode: captSel == nil}, nil
 	}
 
 	parallelScanProjectBuildCount.Add(1)
@@ -12758,7 +12766,8 @@ func tryBuildParallelScanProject(
 	// exceeds the cap, bounding peak memory on the parallel path; the drain layer
 	// then produces the canonical ErrResultRowsExceeded / ErrResultBytesExceeded
 	// from the bounded prefix, exactly as on the serial path (#1830).
-	op := exec.NewParallelScanProject(srcWalker, factory, 0, bopts.parallelGov).
+	src := withSerialPlan(srcWalker, proj, walker, labelSrc, reg, params, idxMgr, procReg, bopts)
+	op := exec.NewParallelScanProject(src, factory, 0, bopts.parallelGov).
 		WithResultBudget(bopts.maxResultRows, bopts.maxResultBytes, func(r exec.Row) int64 { return estimateRowSize(r) })
 	return op, true, nil
 }
@@ -13093,7 +13102,12 @@ func (b *buildOpts) forSubquery() *buildOpts {
 func tryBuildParallelCountScan(
 	p *ir.EagerAggregation,
 	walker nodeWalkerIface,
+	labelSrc labelResolverIface,
+	reg expr.FunctionRegistry,
+	params map[string]expr.Value,
 	schema map[string]int,
+	idxMgr *index.Manager,
+	procReg *procs.Registry,
 	bopts *buildOpts,
 ) (exec.Operator, bool) {
 	if len(p.GroupBy) != 0 || len(p.Aggregates) != 1 {
@@ -13123,7 +13137,8 @@ func tryBuildParallelCountScan(
 		gov = bopts.parallelGov
 	}
 	parallelCountScanBuildCount.Add(1)
-	return exec.NewParallelCountScan(walker, 0, gov), true
+	src := withSerialPlan(walker, p, walker, labelSrc, reg, params, idxMgr, procReg, bopts)
+	return exec.NewParallelCountScan(src, 0, gov), true
 }
 
 // tryBuildCountRows returns a [exec.CountRows] over child and true when p is a
@@ -13225,17 +13240,17 @@ var allNodesCountScanBuildCount atomic.Uint64
 // tryBuildParallelAggregateScan returns a [exec.ParallelAggregateScan] and true
 // when p is an aggregation whose every aggregate admits a deterministic,
 // byte-identical-to-serial parallel combine — count(*), count(v), min, max — over a
-// bare full-node scan, and false otherwise (the caller then builds the serial
+// bare node scan, and false otherwise (the caller then builds the serial
 // pipeline). It serves both the global (group-by-less) and GROUP BY forms; the
 // pure single global count(*) / count(v) shape is served earlier by
 // [tryBuildParallelCountScan], so this handles min/max, multi-aggregate, count over
 // an arbitrary argument, and every grouped form. The recognised shape is:
 //
-//   - the parallel scan is enabled and the live node count exceeds the threshold
-//     (delegated to [useParallelScan]) on the live whole-graph LPG walker;
-//   - the child is a bare [ir.AllNodesScan] (no Selection/Expand between the
-//     aggregate and the scan — a filtered count is served by the ParallelScanProject
-//     path, not here);
+//   - the parallel scan is enabled on the live whole-graph LPG walker;
+//   - the child is a bare [ir.AllNodesScan] gated on the live node count
+//     ([useParallelScan]), or a bare single-label [ir.NodeByLabelScan] gated on that
+//     label's cardinality ([useParallelScanForRows], #2208) — no Selection/Expand
+//     between the aggregate and the scan;
 //   - at least one aggregate, and EVERY aggregate is a non-DISTINCT count / min /
 //     max. A DISTINCT, a float sum/avg, an int sum, collect, percentile, or stdev
 //     makes the whole aggregation decline — those have no byte-identical combine and
@@ -13244,9 +13259,12 @@ var allNodesCountScanBuildCount atomic.Uint64
 // When it fires it builds the pre-projection items and the post-aggregation schema
 // through the SAME shared helpers the serial [buildEagerAggregation] uses, so the
 // per-node key/argument values and the downstream projection are byte-identical;
-// the per-worker sub-plan factory rebuilds the pre-projection over a per-worker
-// walker and a per-worker buildOpts copy so two workers never race. Every declined
-// shape leaves schema untouched and returns (nil, false, nil).
+// the per-worker sub-plan factory builds the pre-projection — the unboxed columnar
+// one wherever the serial path builds it (#2208) — once per worker over a
+// per-worker walker and a per-worker buildOpts copy so two workers never race. At a
+// governor budget of one worker the leaf runs the serial plan instead
+// ([withSerialPlan]). Every declined shape leaves schema untouched and returns
+// (nil, false, nil).
 //
 // Each per-worker pre-projection carries the same per-row byte ceiling both serial
 // arms carry, applied PER WORKER and undivided, for a bound of
@@ -13256,9 +13274,12 @@ var allNodesCountScanBuildCount atomic.Uint64
 func tryBuildParallelAggregateScan(
 	p *ir.EagerAggregation,
 	walker nodeWalkerIface,
+	labelSrc labelResolverIface,
 	reg expr.FunctionRegistry,
 	params map[string]expr.Value,
 	schema map[string]int,
+	idxMgr *index.Manager,
+	procReg *procs.Registry,
 	bopts *buildOpts,
 ) (exec.Operator, bool, error) {
 	if bopts == nil || !bopts.parallelScanEnabled {
@@ -13272,27 +13293,6 @@ func tryBuildParallelAggregateScan(
 	if !isLeaf {
 		return nil, false, nil
 	}
-	// A LABELLED leaf is deliberately NOT admitted here, unlike in
-	// [tryBuildParallelScanProject]. #2187 measured both and they disagree: the
-	// partitioned label scan is a 2.1x win for the projection leaf but a 1.6x LOSS for
-	// the aggregate leaf, because #2185 gave the SERIAL aggregate an unboxed columnar
-	// pre-projection while this path's per-worker factory still builds the boxed
-	// row-at-a-time exec.NewProject. At 200 000 rows and 10 cores, `MATCH (n:P) RETURN
-	// min(n.v)` costs 21.3 ms / 199 868 allocations serial against 33.9 ms / 1 603 900
-	// parallel (docs/benchmarks/parallel-label-scan-2026-07-26.md). Admitting the label
-	// here would move real queries onto the slower path.
-	//
-	// The same measurement shows the ALREADY-admitted unlabelled shape has become a
-	// pessimisation too — 26.4 ms serial against 33.1 ms parallel — which is tracked
-	// separately: the fix is to give the workers the unboxed pre-projection, not to
-	// widen the leaf.
-	if leafLabel != "" {
-		return nil, false, nil
-	}
-	if !useParallelScan(walker, bopts) {
-		return nil, false, nil
-	}
-	var srcWalker nodeWalkerIface = lw
 	if len(p.Aggregates) == 0 {
 		return nil, false, nil
 	}
@@ -13319,6 +13319,37 @@ func tryBuildParallelAggregateScan(
 		}
 	}
 
+	// The row source, resolved only now that the aggregate shape is admitted: a
+	// labelled leaf's bitmap is CLONED when it is obtained, so a shape that declines
+	// on its aggregates must not pay for it (the gate-cost rule of rmp #2380).
+	//
+	// A LABELLED leaf walks that label's bitmap and is gated on the label's own
+	// cardinality, exactly as in [tryBuildParallelScanProject] (#2187): a small label
+	// inside a large graph stays serial. #2187 declined it here because the workers'
+	// boxed row-at-a-time pre-projection made this path 1.6x SLOWER than the serial
+	// columnar aggregate; #2208 gave the workers the same unboxed columnar
+	// pre-projection and re-measured, and the labelled leaf now wins (see
+	// docs/benchmarks/parallel-label-scan-2026-07-26.md §3).
+	var srcWalker nodeWalkerIface = lw
+	if leafLabel != "" {
+		// Screen on the CHEAP upper bound before materialising the bitmap, for the
+		// reason [tryBuildParallelScanProject] gives (rmp #2380, #2392).
+		if lc, ok := labelSrc.(labelBounder); ok {
+			if n, _ := lc.ResolveLabelCountBound(leafLabel); n >= 0 &&
+				!useParallelScanForRows(uint64(n), bopts) {
+				parallelScanCheapDeclineCount.Add(1)
+				return nil, false, nil
+			}
+		}
+		lblWalker, card, resolved := newLabelWalker(leafLabel, labelSrc)
+		if !resolved || !useParallelScanForRows(card, bopts) {
+			return nil, false, nil
+		}
+		srcWalker = lblWalker
+	} else if !useParallelScan(walker, bopts) {
+		return nil, false, nil
+	}
+
 	// The PRE-aggregation schema for a bare full-node scan: the child AllNodesScan
 	// binds its NodeVar at column 0 (schema[NodeVar] = schemaWidth(∅) = 0). This
 	// recognizer runs BEFORE the child is built, so the caller's schema is not yet
@@ -13328,25 +13359,39 @@ func tryBuildParallelAggregateScan(
 	g := lw.g
 	nKeys := len(p.GroupBy)
 
-	// Per-worker sub-plan factory: AllNodesScan(morsel) → Project(pre-projection
-	// items), rebuilt per morsel over a per-worker walker restricted to the morsel
-	// and a per-worker buildOpts copy whose lazily-written fields are zeroed, so no
-	// two workers race on bopts.nodeResolver or a build-written map. The rebuilt
-	// items come from the SAME buildAggPreProjItems the serial path uses, so each
-	// worker's per-node key/argument values are byte-identical to serial, and each
-	// carries the SAME per-row byte ceiling both serial arms carry — see
-	// [applyWorkerAggRowBudget] for the per-worker-versus-shared decision and the
-	// resulting numeric bound (rmp #2668).
+	// Per-worker sub-plan factory: AllNodesScan(morsel) → pre-projection, built once
+	// per WORKER over a per-worker walker that the returned sub-plan re-points at
+	// each further morsel (rmp #2209), with a per-worker buildOpts copy whose
+	// lazily-written fields are zeroed, so no two workers race on
+	// bopts.nodeResolver or a build-written map. The items come from the SAME
+	// buildAggPreProjItems the serial path uses, so each worker's per-node
+	// key/argument values are byte-identical to serial.
+	//
+	// The pre-projection is the SAME one the serial build chooses (rmp #2208): the
+	// unboxed columnar [exec.ColumnarProject] from [tryBuildColumnarAggInput] when the
+	// shape qualifies — the per-worker morsel scan is a NodeIDColumnProducer, the
+	// precondition its unboxed property fillers need — and the boxed row-at-a-time
+	// exec.Project otherwise. The operator consumes the columnar one column-major.
+	// Either carries the SAME per-row byte ceiling the serial arm of the same kind
+	// carries — see [applyWorkerAggRowBudget] for the per-worker-versus-shared
+	// decision and the resulting numeric bound (rmp #2668).
 	factory := func(ids []graph.NodeID) (exec.Operator, error) {
 		wWalker := &lpgNodeWalker{g: g, morsel: ids}
 		scan := exec.NewAllNodesScan(wWalker)
 		wBopts := bopts.forWorker()
 		wItems, _ := buildAggPreProjItems(p, schemaSnap, g, params, reg, wBopts, false)
+		cp, colOK, cerr := tryBuildColumnarAggInput(p, wItems, scan, schemaSnap, g, wBopts)
+		if cerr != nil {
+			return nil, cerr
+		}
+		if colOK {
+			return &morselChunkSubplan{ColumnarProject: applyColumnarAggRowBudget(cp, wBopts), w: wWalker}, nil
+		}
 		wProj, perr := exec.NewProject(scan, wItems)
 		if perr != nil {
 			return nil, perr
 		}
-		return applyWorkerAggRowBudget(wProj, wBopts), nil
+		return &morselSubplan{Operator: applyWorkerAggRowBudget(wProj, wBopts), w: wWalker}, nil
 	}
 
 	// Validate the pre-projection builds cleanly before launching workers (surfaces
@@ -13367,11 +13412,104 @@ func tryBuildParallelAggregateScan(
 		gov = bopts.parallelGov
 	}
 	aggMB, aggEst := resultByteBudget(bopts)
-	op := exec.NewParallelAggregateScan(srcWalker, factory, nKeys, reducers, 0, gov).
+	src := withSerialPlan(srcWalker, p, walker, labelSrc, reg, params, idxMgr, procReg, bopts)
+	op := exec.NewParallelAggregateScan(src, factory, nKeys, reducers, 0, gov).
 		WithByteBudget(aggMB, aggEst)
 	parallelAggregateScanBuildCount.Add(1)
 	return op, true, nil
 }
+
+// serialPlanSource is a morsel-parallel leaf's node source together with the
+// builder of the serial plan that leaf replaces. Its SerialPlan method satisfies
+// exec's serialPlanner: at a governor budget of one worker the leaf runs that plan
+// instead of its morsel machinery, so under saturation, or on a single core, it
+// costs exactly what the serial pipeline costs (rmp #2209, #2125). Every
+// nodeWalker method the leaves use is forwarded.
+type serialPlanSource struct {
+	nodeWalkerIface
+	serial func() (exec.Operator, error)
+}
+
+// SerialPlan builds the serial plan the leaf replaces.
+func (s *serialPlanSource) SerialPlan() (exec.Operator, error) { return s.serial() }
+
+// LiveOrderHint forwards the wrapped source's collection-size hint, 0 when it has
+// none.
+func (s *serialPlanSource) LiveOrderHint() int {
+	if h, ok := s.nodeWalkerIface.(interface{ LiveOrderHint() int }); ok {
+		return h.LiveOrderHint()
+	}
+	return 0
+}
+
+// withSerialPlan wraps src, the row source of a morsel-parallel leaf built for
+// node, so the leaf can run node's serial plan at a budget of one worker. The
+// serial plan is built on demand, at the leaf's Init, exactly as an engine with
+// the parallel scan disabled would build node: same walker, same label source,
+// same indexes, over a buildOpts copy that keeps no build-written state of the
+// statement's and refuses every parallel leaf, so the build cannot recurse. It
+// therefore emits node's rows in node's column layout, which is the leaf's.
+//
+// Under PROFILE the source is returned unwrapped: the parallel leaf is rendered
+// as one node whose storage accesses it counts itself (rmp #2762), and a serial
+// plan run inside it would read storage that figure does not count.
+func withSerialPlan(
+	src nodeWalkerIface,
+	node ir.LogicalPlan,
+	walker nodeWalkerIface,
+	labelSrc labelResolverIface,
+	reg expr.FunctionRegistry,
+	params map[string]expr.Value,
+	idxMgr *index.Manager,
+	procReg *procs.Registry,
+	bopts *buildOpts,
+) nodeWalkerIface {
+	if bopts == nil || bopts.profiler != nil {
+		return src
+	}
+	return &serialPlanSource{nodeWalkerIface: src, serial: func() (exec.Operator, error) {
+		sb := bopts.forWorker()
+		sb.parallelScanEnabled = false
+		return buildOperator(node, walker, labelSrc, reg, params, make(map[string]int), idxMgr, procReg, nil, sb)
+	}}
+}
+
+// morselSubplan is a morsel-parallel worker's sub-plan together with the walker its
+// scan leaf reads (rmp #2209). RebindMorsel re-points that walker, so the morsel
+// leaves (ParallelScanProject, ParallelAggregateScan) build the sub-plan once per
+// worker and only re-initialise it per morsel. The tree is owned by one worker
+// goroutine; it is not safe for concurrent use.
+//
+// oneRowPerNode records that the tree is an unfiltered 1:1 projection of its scan,
+// so it emits exactly one row per live morsel node; the parallel scan-project
+// leaf's inline path reports a row-count hint only then, as the serial pipeline
+// does.
+type morselSubplan struct {
+	exec.Operator
+	w             *lpgNodeWalker
+	oneRowPerNode bool
+}
+
+// EmitsOneRowPerNode reports whether the sub-plan emits exactly one row per live
+// node of its morsel.
+func (s *morselSubplan) EmitsOneRowPerNode() bool { return s.oneRowPerNode }
+
+// RebindMorsel makes the sub-plan's next Init scan ids. ids is never nil — a nil
+// morsel would mean "walk the whole graph" to lpgNodeWalker — because the morsel
+// splitter emits only non-empty slices.
+func (s *morselSubplan) RebindMorsel(ids []graph.NodeID) { s.w.morsel = ids }
+
+// morselChunkSubplan is [morselSubplan] for a columnar pre-projection: embedding
+// the *exec.ColumnarProject keeps it an exec.ChunkProducer, so the parallel
+// aggregate scan consumes it column-major (rmp #2208).
+type morselChunkSubplan struct {
+	*exec.ColumnarProject
+	w *lpgNodeWalker
+}
+
+// RebindMorsel makes the sub-plan's next Init scan ids; see
+// [morselSubplan.RebindMorsel].
+func (s *morselChunkSubplan) RebindMorsel(ids []graph.NodeID) { s.w.morsel = ids }
 
 // tryBuildAllNodesCountScan returns a [exec.AllNodesCountScan] and true when p is a
 // group-by-less count(*) / count(<scan-var>) over a bare full-node scan on the live
