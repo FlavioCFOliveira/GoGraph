@@ -468,6 +468,7 @@ func (m *Manager) FinishBuild(l *BuildLog, fn func(reg RegisterFunc) error) erro
 		m.indexes[name] = sub
 		m.noteRegistration()
 		m.publishActiveLocked()
+		m.catalogEpoch.Add(1)
 		return nil
 	})
 }

@@ -652,6 +652,13 @@ type buildOpts struct {
 	// fired; nil means no memo. See [layoutMemo] for why it is exact and safe for
 	// concurrent use.
 	layoutMemo *layoutMemo
+	// accessMemo is the plan-cache entry's cross-execution memo of Selections no
+	// index can serve (rmp #3099); minLabelMemo holds the min-label re-anchor's
+	// stable residual predicates (rmp #2390). Both are pointers INTO the shared
+	// entry, set with scalarUseMemo and nil on every other build path, which then
+	// runs without them.
+	accessMemo   *accessPathMemo
+	minLabelMemo *minLabelResidualMemo
 }
 
 // evalRow is the canonical bridge from a per-row closure to [expr.Eval] /
@@ -2878,6 +2885,8 @@ func (e *Engine) buildReadPhysical(
 	if entry != nil {
 		bopts.scalarUseMemo = &entry.scalarUse
 		bopts.countVarMemo = &entry.countVarRewrite
+		bopts.accessMemo = &entry.accessPaths
+		bopts.minLabelMemo = &entry.minLabelResiduals
 	}
 	// Adjacency cache sharing (#2143, #2251): the SAME cache instance serves every
 	// concurrent Run call, so a traversing pattern amortises its O(V+E) CSR pair
@@ -5715,6 +5724,13 @@ type planCacheEntry struct {
 	// plan (rmp #3097). Filled lazily from the build's own call sites, like
 	// scalarUse; see [layoutMemo] for the concurrency contract.
 	layouts layoutMemo
+	// accessPaths memoises, per Selection, that no registered index can serve it,
+	// keyed on the index catalog's epoch (rmp #3099). See [accessPathMemo].
+	accessPaths accessPathMemo
+	// minLabelResiduals holds the min-label re-anchor's residual label predicates
+	// per Selection, so the predicate is one stable pointer across executions
+	// (rmp #2390). See [minLabelResidualMemo].
+	minLabelResiduals minLabelResidualMemo
 }
 
 // nodeScalarUseMemo memoises [analyseNodeScalarUse] per AST expression for the
@@ -5757,15 +5773,13 @@ type planCacheEntry struct {
 // The obvious argument is that the table is bounded by the number of distinct
 // expressions in one query, since every execution of one cached plan runs the same
 // build over the same plan. **That argument is false, and assuming it would make
-// this an unbounded cache.** Two build paths synthesise a FRESH ast node on every
-// execution and hand it straight to the analyser:
+// this an unbounded cache.** A build path that synthesises a FRESH ast node on
+// every execution hands it straight to the analyser: the single-edge anchor swap
+// builds one in anchor_swap_plan.go and wraps it in a fresh ir.Selection reached
+// through the ordinary Selection build. (The min-label re-anchor did the same until
+// rmp #2390 made its residual one pointer per plan; see [minLabelResidualMemo].)
 //
-//   - the min-label re-anchor — ENABLED BY DEFAULT, and firing on any multi-label
-//     pattern — builds a residual predicate at min_label_scan_plan.go:251;
-//   - the single-edge anchor swap builds one at anchor_swap_plan.go:300 and wraps
-//     it in a fresh ir.Selection reached through the ordinary Selection build.
-//
-// For those shapes a pointer key can never hit, so each execution would add an
+// For such a shape a pointer key can never hit, so each execution would add an
 // entry for as long as the plan stayed cached. [scalarUseMemoMaxEntries] is the
 // ceiling that makes that impossible: past it the memo stops storing and simply
 // answers from the live analysis, which is exactly today's behaviour. Bounded also
@@ -5793,7 +5807,7 @@ type nodeScalarUseMemo struct {
 
 // scalarUseMemoMaxEntries is the ceiling on entries in one [nodeScalarUseMemo].
 //
-// It exists because two build paths synthesise a fresh predicate per execution
+// It exists because a build path synthesises a fresh predicate per execution
 // (see [nodeScalarUseMemo]), so the table would otherwise grow with the execution
 // count. 256 is chosen to sit far above the number of distinct expressions any
 // realistic single query analyses — the shapes measured for rmp #2383 store
@@ -14738,7 +14752,7 @@ func buildIndexSeekOperator(
 		if err != nil || sub.Kind() != "hash" || !indexCoversNode(sub, p.Label, p.Property) {
 			continue
 		}
-		if op, ok := tryNewHashSeekGuarded(sub, seekVal, guard); ok {
+		if op, ok := tryNewHashSeekGuarded(sub, seekVal, &guard); ok {
 			schema[p.NodeVar] = schemaWidth(schema)
 			return op, nil
 		}
@@ -14774,7 +14788,10 @@ func tryBuildIndexSeekFromSelection(
 	if bopts == nil || !bopts.indexSeekEnabled {
 		return nil, false, nil
 	}
-	nodeVar, label, ok := scanLeafNodeVar(sel.Child)
+	// The leaf is a bare scan, or a multi-label conjunction over one (rmp #2207):
+	// the seek then probes the first label that has a covering index and requires
+	// every label of the conjunction of each posting.
+	nodeVar, scanLabel, extra, ok := seekLeaf(sel.Child)
 	if !ok {
 		return nil, false, nil
 	}
@@ -14782,28 +14799,43 @@ func tryBuildIndexSeekFromSelection(
 	if err != nil || seekVal == nil {
 		return nil, false, err
 	}
-	// The seek subsumes the Selection, so it has no residual value check: what it
-	// returns must be its reader's snapshot, which the guard proves after every
-	// lookup and falls back to when it cannot (rmp #2937). A guarded seek's label
-	// check is the guard's; only an unguarded build allocates the closure.
-	guard := hashSeekGuard{snap: bopts.idxSnap, label: label, key: propKey}
-	if !guard.snapshotBound() {
-		admit, canVerify := labelAdmitFn(labelSrc, label)
-		if !canVerify {
-			return nil, false, nil
-		}
-		guard.admit = admit
+	// No registered index covers this Selection at the current catalog epoch: no
+	// lookup below can succeed (rmp #3099).
+	if bopts.selectionUncovered(sel, idxMgr) {
+		return nil, false, nil
+	}
+	var leaf leafLabels
+	if len(extra) > 0 {
+		leaf = leafLabels{scan: scanLabel, extra: extra}
 	}
 	// The statement's sole seek leaf is judged against the earlier statements'
 	// unflushed changes only; see [soleSeekLeaf] (rmp #3056).
 	pending := bopts.pendingIdx.forSeekFrom(sel)
-	if op, ok := tryNamedHashSeek(idxMgr, label, propKey, seekVal, guard, pending); ok {
-		schema[nodeVar] = schemaWidth(schema)
-		return op, true, nil
-	}
-	if op, ok := tryAnyHashSeek(idxMgr, label, propKey, seekVal, guard, pending); ok {
-		schema[nodeVar] = schemaWidth(schema)
-		return op, true, nil
+	for i := 0; i <= len(extra); i++ {
+		label := scanLabel
+		if i > 0 {
+			label = extra[i-1]
+		}
+		// The seek subsumes the Selection, so it has no residual value check: what it
+		// returns must be its reader's snapshot, which the guard proves after every
+		// lookup and falls back to when it cannot (rmp #2937). A guarded seek's label
+		// check is the guard's; only an unguarded build allocates the closure.
+		guard := hashSeekGuard{snap: bopts.idxSnap, label: label, key: propKey, leaf: leaf}
+		if !guard.snapshotBound() {
+			admit, canVerify := labelsAdmitFn(labelSrc, label, leaf)
+			if !canVerify {
+				return nil, false, nil
+			}
+			guard.admit = admit
+		}
+		if op, ok := tryNamedHashSeek(idxMgr, label, propKey, seekVal, &guard, pending); ok {
+			schema[nodeVar] = schemaWidth(schema)
+			return op, true, nil
+		}
+		if op, ok := tryAnyHashSeek(idxMgr, label, propKey, seekVal, &guard, pending); ok {
+			schema[nodeVar] = schemaWidth(schema)
+			return op, true, nil
+		}
 	}
 	return nil, false, nil
 }
@@ -14901,7 +14933,7 @@ func indexDeclaresNodeKey(sub index.Subscriber, label, propKey string) bool {
 // tryNamedHashSeek looks up the auto-named hash index for a (label,
 // propKey) pair and returns the seek operator + true when present
 // and applicable to seekVal.
-func tryNamedHashSeek(idxMgr *index.Manager, label, propKey string, seekVal expr.Value, guard hashSeekGuard, pending *pendingIndexDelta) (exec.Operator, bool) {
+func tryNamedHashSeek(idxMgr *index.Manager, label, propKey string, seekVal expr.Value, guard *hashSeekGuard, pending *pendingIndexDelta) (exec.Operator, bool) {
 	if label == "" || propKey == "" {
 		return nil, false
 	}
@@ -14924,7 +14956,7 @@ func tryNamedHashSeek(idxMgr *index.Manager, label, propKey string, seekVal expr
 // tryAnyHashSeek iterates every registered index and returns the
 // first hash index that both covers the (label, propKey) predicate and can
 // serve seekVal. It is the fallback when the named-index lookup misses.
-func tryAnyHashSeek(idxMgr *index.Manager, label, propKey string, seekVal expr.Value, guard hashSeekGuard, pending *pendingIndexDelta) (exec.Operator, bool) {
+func tryAnyHashSeek(idxMgr *index.Manager, label, propKey string, seekVal expr.Value, guard *hashSeekGuard, pending *pendingIndexDelta) (exec.Operator, bool) {
 	// See [tryNamedHashSeek]: the same decline, applied before the listing walk so
 	// a blocked coordinate costs no GetIndex calls (rmp #2814).
 	if pending.blocksNodeIndex(label, propKey) {
@@ -15144,21 +15176,24 @@ type hashSeekGuard struct {
 	admit      func(uint64) bool
 	snap       seekSnapshot
 	label, key string
+	// leaf names every label of a multi-label seek leaf (rmp #2207); the zero
+	// value means the leaf required label alone.
+	leaf leafLabels
 }
 
 // snapshotBound reports whether the seek is built for a reader at a snapshot and
 // can fall back to that snapshot's label scan.
-func (g hashSeekGuard) snapshotBound() bool {
+func (g *hashSeekGuard) snapshotBound() bool {
 	return g.snap.guarded() && g.label != "" && g.key != ""
 }
 
 // newHashSeekOp builds the seek operator with or without a residual predicate, so
 // the forms are chosen in ONE place and a future seek site cannot silently pick an
 // unguarded one (rmp #2423, rmp #2937).
-func newHashSeekOp(idx exec.HashLookup, seekVal expr.Value, guard hashSeekGuard) *exec.NodeByIndexSeek {
+func newHashSeekOp(idx exec.HashLookup, seekVal expr.Value, guard *hashSeekGuard) *exec.NodeByIndexSeek {
 	if guard.snapshotBound() {
 		return exec.NewNodeByIndexSeekAtSnapshot(idx, seekVal,
-			guard.snap.residualFor(guard.label, guard.key), guard.snap.proof, guard.snap.startTS)
+			guard.snap.residualFor(guard.label, guard.key, guard.leaf), guard.snap.proof, guard.snap.startTS)
 	}
 	if guard.admit == nil {
 		return exec.NewNodeByIndexSeek(idx, seekVal)
@@ -15169,7 +15204,7 @@ func newHashSeekOp(idx exec.HashLookup, seekVal expr.Value, guard hashSeekGuard)
 // tryNewHashSeek is [tryNewHashSeekGuarded] with a label check and no snapshot
 // proof.
 func tryNewHashSeek(sub index.Subscriber, seekVal expr.Value, admit func(uint64) bool) (*exec.NodeByIndexSeek, bool) {
-	return tryNewHashSeekGuarded(sub, seekVal, hashSeekGuard{admit: admit})
+	return tryNewHashSeekGuarded(sub, seekVal, &hashSeekGuard{admit: admit})
 }
 
 // tryNewHashSeekGuarded attempts to build a NodeByIndexSeek operator using sub as the
@@ -15182,7 +15217,7 @@ func tryNewHashSeek(sub index.Subscriber, seekVal expr.Value, admit func(uint64)
 // back to the scan+filter, which yields the same zero-row result a non-indexed
 // graph would — rather than building a seek that fails at Init with
 // [exec.ErrIndexTypeMismatch].
-func tryNewHashSeekGuarded(sub index.Subscriber, seekVal expr.Value, guard hashSeekGuard) (*exec.NodeByIndexSeek, bool) {
+func tryNewHashSeekGuarded(sub index.Subscriber, seekVal expr.Value, guard *hashSeekGuard) (*exec.NodeByIndexSeek, bool) {
 	if sl, ok := sub.(hashStringLookup); ok {
 		if seekVal.Kind() != expr.KindString {
 			return nil, false
@@ -19843,7 +19878,8 @@ func buildColumnarPredicateAt(
 type typedPredKind uint8
 
 const (
-	// typedPredCompare is `node.prop op const`, op one of <, <=, >, >=, =, <>.
+	// typedPredCompare is `node.prop op const`, op one of <, <=, >, >=, =, <>, or
+	// `node.prop STARTS WITH 'const'` (rmp #2246).
 	typedPredCompare typedPredKind = iota
 	// typedPredLabel is the conjunctive label test `node:A:B`.
 	typedPredLabel
@@ -19967,6 +20003,24 @@ func parseTypedPredicate(
 				}
 			}
 			return typedPred{}, false
+		case startsWithOp:
+			// `node.prop STARTS WITH 'p'` (rmp #2246): only the property on the left,
+			// because the operator is not symmetric, and only a string constant, the
+			// one kind for which the boxed evalStringOp can return TRUE. The leaf
+			// decides only a stored string ([compareStoredScalar]); any other stored
+			// kind is undecided and the boxed predicate answers it (NULL).
+			propName, varName, nodeCol, isProp := resolve(e.Left)
+			if !isProp {
+				return typedPred{}, false
+			}
+			cv, isConst := columnarConstValue(e.Right, params, reg)
+			if !isConst {
+				return typedPred{}, false
+			}
+			if _, isStr := cv.(expr.StringValue); !isStr {
+				return typedPred{}, false
+			}
+			return typedPred{kind: typedPredCompare, varName: varName, col: nodeCol, op: startsWithOp, prop: propName, cv: cv}, true
 		default:
 			return typedPred{}, false
 		}
@@ -20523,6 +20577,11 @@ func compareStoredScalar[P storedScalar](op string, pv P, cv expr.Value) (keep, 
 		s, sok := pv.String()
 		if !sok {
 			return false, false
+		}
+		if op == startsWithOp {
+			// openCypher STARTS WITH over two strings is strings.HasPrefix, the
+			// byte test evalStringOp applies (rmp #2246).
+			return strings.HasPrefix(s, string(c)), true
 		}
 		return cmpKeepOrdered(op, s, string(c)), true
 	case expr.BoolValue:

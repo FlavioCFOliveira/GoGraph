@@ -552,6 +552,17 @@ not — so the narrowest sound interval for them is the whole index, which carri
 no selectivity and is never worth seeking. Serving those would need a different
 structure (a suffix or n-gram index), which GoGraph does not have.
 
+A prefix the cost gate declines — a broad prefix, or the empty one — is answered by
+the label scan with the column-wise `ColumnarFilter`, which decides `STARTS WITH`
+on the stored string without materialising a value per row (rmp #2246).
+
+**A range keeps the index whatever its number of conditions.** The planner reads
+every comparison on the property in the `AND` chain and seeks the tightest
+interval they state: `n.p >= 'a' AND n.p < 'b' AND n.p <> 'ax'` seeks `['a', 'b']`
+and applies the whole predicate to the rows it returns (rmp #2245). It does not
+seek when the chain contains a `NOT`, `OR` or `XOR`, or range comparisons on two
+different properties (served by the conjunction composition below instead).
+
 The rewrite applies to `n.p STARTS WITH <literal>` only. A negated prefix
 (`NOT n.p STARTS WITH 'abc'`) selects the *complement* of the interval and is
 answered by a scan, as is a disjunction of prefixes, a prefix operand supplied as
@@ -585,6 +596,14 @@ the same whatever the label's size. The **index nested-loop join**, which seeks
 once per outer row, has a floor of its own — `indexNestedLoopMinPopulation`, 64,
 in `cypher/index_nested_loop_plan.go`. Use `Engine.Explain` to see which access
 path a query gets, rather than deriving it from the gates.
+
+A cached query plan remembers, per filter, that **no** index covers the label and
+properties it reads, so later executions skip the index lookups (rmp #3099). The
+memory is tied to the index catalog's epoch (`index.Manager.CatalogEpoch`), which
+advances on every `CREATE INDEX`, `DROP INDEX` and completed index build, so an
+index created or dropped between executions is seen by the next one. Only the
+negative verdict is remembered: a filter an index covers runs the full index choice
+on every execution.
 
 **Which key forms reach the index.** The key may be written inline or bound by a
 preceding `WITH`, provided its value is the same on every row:
@@ -655,10 +674,13 @@ There are four reasons it does:
   outside the package; turning it on changes the **access path** and never the
   answer, which `TestPendingIndexDelta_DisableIndexSeekOption` asserts.
 
-A multi-label pattern combined with a property equality — `MATCH (a:A:B {p: v})` —
-does not reach the **property** index, for any key form. The labels are still
-served set-at-a-time (see below) and the property equality remains a filter over
-the rows the label conjunction admits.
+A multi-label pattern combined with a property equality — `MATCH (a:A:B {p: v})`,
+its `WHERE` form, or an `UNWIND` key set — reaches the **property** index (rmp
+#2207). The seek probes a label of the pattern that has an index on `p` — the
+scanned label first, then the others in written order — and keeps a posting only when the node carries **every** label of
+the pattern, so the seek alone answers the pattern. When no pattern label has an
+index on `p`, the labels are served set-at-a-time (see below) and the property
+equality remains a filter.
 
 **Conjunctions of indexed properties compose.** `WHERE n.a > 1 AND n.b < 9` uses
 **both** indexes: each conjunct's index yields a bitmap and the planner intersects

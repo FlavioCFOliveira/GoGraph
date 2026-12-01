@@ -460,61 +460,75 @@ func TestSeekSet_DeclinedGateIsResultIdentical(t *testing.T) {
 	}
 }
 
-// TestSeekSet_MultiLabelPatternIsNotServed records a PRE-EXISTING gap this task
-// measured rather than introduced, and pins the current behaviour so the gap's
-// eventual closure is a deliberate change to this test.
+// TestSeekSet_MultiLabelPatternIsServed pins the closure of the gap this test used
+// to record (rmp #2207): a multi-label pattern with a property equality reaches the
+// index, for a literal key and for a key set, and returns exactly the rows the
+// unindexed plan returns.
 //
-// Task #2183's acceptance criterion (4) asked that MATCH (a:A:B {k: nm}) plan one
-// bitmap intersection rather than a seek feeding a filter. That criterion's
-// premise does not hold: the planner has NO multi-label bitmap-intersection access
-// path. label.Index.Intersect is variadic but the Cypher layer calls it with a
-// single label (see lpgLabelResolver.ResolveLabelBitmap), and the implemented
-// multi-label strategy is the min-cardinality anchor scan of #2077 — scan the
-// smallest label, re-check the rest as a filter.
-//
-// The consequence is broader than the key set: for a multi-label pattern, NEITHER
-// the key-set seek NOR the ordinary single-key literal seek fires, because the
-// Selection's child is another Selection (the second label's predicate) rather
-// than a scan leaf. So there is nothing here for a key-set seek to compose with,
-// and the composition cannot be built until the intersection access path is.
-func TestSeekSet_MultiLabelPatternIsNotServed(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
-	eng := cypher.NewEngine(g)
-	for _, q := range []string{
-		`UNWIND range(1, 4000) AS i CREATE (:A:B {name: 'ab-' + toString(i)})`,
-		`CREATE INDEX ab_name FOR (n:A) ON (n.name)`,
-	} {
-		res, err := eng.RunAny(context.Background(), q, nil)
-		if err != nil {
-			t.Fatalf("setup: %v", err)
-		}
-		for res.Next() {
-		}
-		_ = res.Close()
+// The fixture makes the label conjunction matter: every key exists on :A:B nodes,
+// on :A-only nodes and on :B-only nodes, so a seek that dropped the second label
+// would return the :A-only rows, and one seeking the wrong label the :B-only rows.
+// The index covers :A for one property and :B for another, so both the scanned
+// label and a re-checked label serve as the seek label.
+func TestSeekSet_MultiLabelPatternIsServed(t *testing.T) {
+	const pop = 2000
+	setup := []string{
+		fmt.Sprintf(`UNWIND range(1, %d) AS i CREATE (:A:B {name: 'k-' + toString(i), code: 'c-' + toString(i)})`, pop),
+		fmt.Sprintf(`UNWIND range(1, %d) AS i CREATE (:A {name: 'k-' + toString(i), code: 'c-' + toString(i)})`, pop),
+		fmt.Sprintf(`UNWIND range(1, %d) AS i CREATE (:B {name: 'k-' + toString(i), code: 'c-' + toString(i)})`, pop),
 	}
+	newEng := func(indexed bool) *cypher.Engine {
+		g := lpg.New[string, float64](adjlist.Config{})
+		eng := cypher.NewEngine(g)
+		qs := setup
+		if indexed {
+			qs = append(append([]string{}, setup...),
+				`CREATE INDEX a_name FOR (n:A) ON (n.name)`,
+				`CREATE INDEX b_code FOR (n:B) ON (n.code)`)
+		}
+		for _, q := range qs {
+			res, err := eng.RunAny(context.Background(), q, nil)
+			if err != nil {
+				t.Fatalf("setup %q: %v", q, err)
+			}
+			for res.Next() {
+			}
+			_ = res.Close()
+		}
+		return eng
+	}
+	indexed, plain := newEng(true), newEng(false)
 
-	for _, tc := range []struct{ name, query string }{
-		{"key set", `UNWIND ['ab-7','ab-9'] AS k MATCH (a:A:B {name: k}) RETURN a`},
-		{"single literal key", `MATCH (a:A:B {name: 'ab-7'}) RETURN a`},
+	for _, tc := range []struct {
+		name, query, wantOp string
+		want                []string
+	}{
+		{"single literal key, scanned label indexed", `MATCH (a:A:B {name: 'k-7'}) RETURN a.name AS nm`,
+			"NodeByIndexSeek", []string{"k-7"}},
+		{"single literal key, re-checked label indexed", `MATCH (a:A:B {code: 'c-7'}) RETURN a.code AS nm`,
+			"NodeByIndexSeek", []string{"c-7"}},
+		{"labels written in the other order", `MATCH (a:B:A {name: 'k-9'}) RETURN a.name AS nm`,
+			"NodeByIndexSeek", []string{"k-9"}},
+		{"WHERE form", `MATCH (a:A:B) WHERE a.name = 'k-11' RETURN a.name AS nm`,
+			"NodeByIndexSeek", []string{"k-11"}},
+		{"key set", `UNWIND ['k-7','k-9','absent'] AS k MATCH (a:A:B {name: k}) RETURN a.name AS nm`,
+			"NodeByIndexSeekSet", []string{"k-7", "k-9"}},
+		{"absent key", `MATCH (a:A:B {name: 'absent'}) RETURN a.name AS nm`,
+			"NodeByIndexSeek", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			plan, err := eng.ExplainLogical(tc.query, nil)
+			plan, err := indexed.ExplainLogical(tc.query, nil)
 			if err != nil {
 				t.Fatalf("Explain: %v", err)
 			}
-			if strings.Contains(plan, "NodeByIndexSeek") {
-				t.Fatalf("a multi-label pattern unexpectedly reached the index — the gap "+
-					"this test pins may have been closed; update it deliberately\n%s", plan)
+			if !strings.Contains(plan, tc.wantOp) {
+				t.Fatalf("a multi-label pattern did not reach the index; want %s\n%s", tc.wantOp, plan)
 			}
-			if !strings.Contains(plan, "NodeByLabelScan") {
-				t.Errorf("want the min-label scan path\n%s", plan)
+			got := namesOf(t, indexed, tc.query, nil)
+			ref := namesOf(t, plain, tc.query, nil)
+			if !equalStrings(got, ref) || !equalStrings(got, tc.want) {
+				t.Fatalf("indexed %v, unindexed %v, want %v", got, ref, tc.want)
 			}
 		})
-	}
-
-	// Whatever the access path, the rows must be right.
-	got := namesOf(t, eng, `UNWIND ['ab-7','ab-9'] AS k MATCH (a:A:B {name: k}) RETURN a.name AS nm`, nil)
-	if !equalStrings(got, []string{"ab-7", "ab-9"}) {
-		t.Errorf("got %v, want [ab-7 ab-9]", got)
 	}
 }

@@ -288,6 +288,9 @@ type Manager struct {
 	decisions mvcc.Gate
 	// undefined holds the cause recorded by [Manager.MarkUndefined], or nil.
 	undefined atomic.Pointer[error]
+	// catalogEpoch counts the changes to the set of registered indexes; see
+	// [Manager.CatalogEpoch] (rmp #3099).
+	catalogEpoch atomic.Uint64
 }
 
 // MarkUndefined records that the indexes' state is undefined because a
@@ -451,6 +454,21 @@ func (m *Manager) Active() bool {
 	return m.active.Load() > 0
 }
 
+// CatalogEpoch returns a counter that changes whenever the set of registered
+// indexes changes: [Manager.CreateIndex], [Manager.DropIndex] and a registration
+// through [Manager.FinishBuild] each advance it, after the change and under the
+// same exclusive hold. A decision derived from the catalog may therefore be
+// reused for as long as the epoch read BEFORE deriving it is still current
+// (rmp #3099). It does not advance on index contents changing.
+//
+// One atomic load; safe for concurrent use. A nil Manager reports 0.
+func (m *Manager) CatalogEpoch() uint64 {
+	if m == nil {
+		return 0
+	}
+	return m.catalogEpoch.Load()
+}
+
 // NewManager returns an empty Manager.
 func NewManager() *Manager {
 	return &Manager{indexes: make(map[string]Subscriber)}
@@ -467,6 +485,7 @@ func (m *Manager) CreateIndex(name string, sub Subscriber) error {
 	m.indexes[name] = sub
 	m.noteRegistration()
 	m.publishActiveLocked()
+	m.catalogEpoch.Add(1)
 	return nil
 }
 
@@ -479,6 +498,7 @@ func (m *Manager) DropIndex(name string) error {
 	}
 	delete(m.indexes, name)
 	m.publishActiveLocked()
+	m.catalogEpoch.Add(1)
 	return nil
 }
 

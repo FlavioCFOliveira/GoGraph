@@ -181,6 +181,11 @@ func buildRangeSeekIfEnabled(
 	if bopts == nil || !bopts.rangeSeekEnabled {
 		return nil, false
 	}
+	// No registered index covers this Selection at the current catalog epoch, so
+	// no range, prefix or intersection probe below can succeed (rmp #3099).
+	if bopts.selectionUncovered(sel, idxMgr) {
+		return nil, false
+	}
 	return tryBuildRangeSeekChild(sel, schema, idxMgr, g, params,
 		bopts.prefixSeekEnabled, bopts.bitmapIntersectEnabled, bopts.pendingIdx, bopts.idxSnap)
 }
@@ -484,30 +489,104 @@ func asBoundStringRange(sub index.Subscriber, label, propKey string) (boundStrin
 }
 
 // extractStringRangePred extracts a single-property string range predicate from
-// an AST expression: either one comparison (n.prop <op> "lit") or a two-sided
-// AND of two comparisons on the SAME property. Returns ok == false for any
-// other shape, a non-string literal, a mixed-property AND, or a bound operand
-// that is not a plain string literal.
+// an AST expression: the comparisons (n.prop <op> "lit") found on its top-level AND
+// spine, of any arity, that bear on ONE property, merged into the tightest bounds
+// they state (rmp #2245). Every other conjunct is residual: the caller retains the
+// whole predicate as the Filter above the seek, so a conjunct left out of the
+// bounds is still applied. Returns ok == false when no conjunct yields a bound,
+// when range comparisons bear on more than one property (the multi-property
+// intersection of index_intersect_plan.go serves that shape), or when the spine
+// carries a NOT, OR or XOR.
+//
 // The descent structure is load-bearing for SOUNDNESS, not just for tidiness:
-// the ONLY shapes reachable are a direct comparison and a top-level AND of two
-// direct comparisons. That is what excludes a NEGATED predicate, which selects
-// the COMPLEMENT of the range and would make the seek a non-superset:
-// `NOT (n.p STARTS WITH 'ab')` presents an *ast.UnaryOp, which
-// [extractSingleStringCmp] declines, and `NOT x AND y` declines for the same
-// reason on its left arm. An OR arrives as a *ast.BinaryOp whose operator is not
-// in the accepted set and is declined too. Widening this descent — pushing
-// through NOT, or accepting OR — would break the superset invariant that every
-// caller of this file relies on. See docs/design-prefix-range-seek.md §5.1.
+// every retained bound must be a NECESSARY condition of the whole predicate, and a
+// comparison on the AND spine is exactly that. The descent never enters a NOT,
+// which selects the COMPLEMENT of the range and would make the seek a
+// non-superset, nor an OR, whose arms are not each necessary — and a spine that
+// carries either declines outright rather than treating it as residual, so
+// `NOT x AND y` keeps the scan (docs/design-prefix-range-seek.md §5.1, §5.2).
 func extractStringRangePred(e ast.Expression, nodeVar string, params map[string]expr.Value, prefixSeek bool) (stringRangePred, bool) {
-	if bo, ok := e.(*ast.BinaryOp); ok && strings.EqualFold(bo.Operator, "AND") {
-		left, lok := extractSingleStringCmp(bo.Left, nodeVar, params, prefixSeek)
-		right, rok := extractSingleStringCmp(bo.Right, nodeVar, params, prefixSeek)
-		if lok && rok && left.propKey == right.propKey {
-			return mergeRangeBounds(left, right)
-		}
+	var acc stringRangePred
+	if !collectStringRange(e, nodeVar, params, prefixSeek, &acc) || (acc.lo == nil && acc.hi == nil) {
 		return stringRangePred{}, false
 	}
-	return extractSingleStringCmp(e, nodeVar, params, prefixSeek)
+	return acc, true
+}
+
+// collectStringRange walks e's AND spine into acc; see [extractStringRangePred].
+// It returns false when the predicate must decline.
+func collectStringRange(e ast.Expression, nodeVar string, params map[string]expr.Value, prefixSeek bool, acc *stringRangePred) bool {
+	if bo, ok := e.(*ast.BinaryOp); ok && strings.EqualFold(bo.Operator, "AND") {
+		return collectStringRange(bo.Left, nodeVar, params, prefixSeek, acc) &&
+			collectStringRange(bo.Right, nodeVar, params, prefixSeek, acc)
+	}
+	if isLogicalConnective(e) {
+		return false
+	}
+	key, isCmp := rangeCmpPropKey(e, nodeVar)
+	if !isCmp {
+		return true // residual
+	}
+	if acc.propKey != "" && acc.propKey != key {
+		return false // mixed-property conjunction
+	}
+	acc.propKey = key
+	c, ok := extractSingleStringCmp(e, nodeVar, params, prefixSeek)
+	if !ok {
+		return true // a comparison this extractor cannot bound is residual
+	}
+	if c.lo != nil && (acc.lo == nil || tighterStringLo(c.lo, acc.lo)) {
+		acc.lo = c.lo
+	}
+	if c.hi != nil && (acc.hi == nil || tighterStringHi(c.hi, acc.hi)) {
+		acc.hi = c.hi
+	}
+	return true
+}
+
+// tighterStringLo reports whether lower bound a admits strictly fewer keys than b.
+func tighterStringLo(a, b *exec.RangeBound) bool {
+	av, _ := a.Value.(expr.StringValue)
+	bv, _ := b.Value.(expr.StringValue)
+	return av > bv || (av == bv && !a.Include && b.Include)
+}
+
+// tighterStringHi reports whether upper bound a admits strictly fewer keys than b.
+func tighterStringHi(a, b *exec.RangeBound) bool {
+	av, _ := a.Value.(expr.StringValue)
+	bv, _ := b.Value.(expr.StringValue)
+	return av < bv || (av == bv && !a.Include && b.Include)
+}
+
+// isLogicalConnective reports whether e is a NOT, OR or XOR — the connectives a
+// range extraction must never descend through or treat as residual.
+func isLogicalConnective(e ast.Expression) bool {
+	switch x := e.(type) {
+	case *ast.UnaryOp:
+		return strings.EqualFold(x.Operator, "NOT")
+	case *ast.BinaryOp:
+		return strings.EqualFold(x.Operator, "OR") || strings.EqualFold(x.Operator, "XOR")
+	}
+	return false
+}
+
+// rangeCmpPropKey reports the property of nodeVar a range-bearing comparison
+// (=, <, <=, >, >=, STARTS WITH) constrains, on either side, whatever the other
+// operand is.
+func rangeCmpPropKey(e ast.Expression, nodeVar string) (string, bool) {
+	bo, ok := e.(*ast.BinaryOp)
+	if !ok {
+		return "", false
+	}
+	switch bo.Operator {
+	case "=", "<", "<=", ">", ">=", startsWithOp:
+	default:
+		return "", false
+	}
+	if k, isProp := nodePropKey(bo.Left, nodeVar); isProp {
+		return k, true
+	}
+	return nodePropKey(bo.Right, nodeVar)
 }
 
 // startsWithOp is the AST operator string the parser emits for a prefix
@@ -669,7 +748,7 @@ func boundFor(propKey, op string, value expr.StringValue, mirrored bool) stringR
 	}
 	if op == "=" {
 		// Equality is symmetric, so the mirror needs no flip. Two SEPARATE bounds
-		// are built rather than one shared pointer: mergeRangeBounds and the
+		// are built rather than one shared pointer: collectStringRange and the
 		// consumers treat lo and hi as independently owned.
 		lo := exec.RangeBound{Value: value, Include: true}
 		hi := exec.RangeBound{Value: value, Include: true}
@@ -694,22 +773,6 @@ func boundFor(propKey, op string, value expr.StringValue, mirrored bool) stringR
 	default: // "<", "<="
 		return stringRangePred{propKey: propKey, hi: &rb}
 	}
-}
-
-// mergeRangeBounds combines two one-sided predicates on the same property into
-// a two-sided range. ok is false when both bounds are on the same side (e.g.
-// n.p > 1 AND n.p > 2 is not a closed range; let the scan+filter handle it).
-func mergeRangeBounds(a, b stringRangePred) (stringRangePred, bool) {
-	out := stringRangePred{propKey: a.propKey}
-	switch {
-	case a.lo != nil && b.hi != nil:
-		out.lo, out.hi = a.lo, b.hi
-	case a.hi != nil && b.lo != nil:
-		out.lo, out.hi = b.lo, a.hi
-	default:
-		return stringRangePred{}, false
-	}
-	return out, true
 }
 
 // nodePropKey returns (propKey, true) when e is nodeVar.<key>.
@@ -905,15 +968,45 @@ func rangeBoundFloats(pred numericRangePred) (lo, hi float64) {
 // numeric value. Returns ok == false for any other shape, a non-numeric
 // operand, a mixed-property AND, or a parameter that is absent / non-numeric.
 func extractNumericRangePred(e ast.Expression, nodeVar string, params map[string]expr.Value) (numericRangePred, bool) {
-	if bo, ok := e.(*ast.BinaryOp); ok && strings.EqualFold(bo.Operator, "AND") {
-		left, lok := extractSingleNumericCmp(bo.Left, nodeVar, params)
-		right, rok := extractSingleNumericCmp(bo.Right, nodeVar, params)
-		if lok && rok && left.propKey == right.propKey {
-			return mergeNumericRangeBounds(left, right)
-		}
+	var acc numericRangePred
+	if !collectNumericRange(e, nodeVar, params, &acc) || (acc.lo == nil && acc.hi == nil) {
 		return numericRangePred{}, false
 	}
-	return extractSingleNumericCmp(e, nodeVar, params)
+	return acc, true
+}
+
+// collectNumericRange walks e's AND spine into acc under exactly the rules of
+// [collectStringRange] (rmp #2245). It returns false when the predicate must
+// decline.
+func collectNumericRange(e ast.Expression, nodeVar string, params map[string]expr.Value, acc *numericRangePred) bool {
+	if bo, ok := e.(*ast.BinaryOp); ok && strings.EqualFold(bo.Operator, "AND") {
+		return collectNumericRange(bo.Left, nodeVar, params, acc) &&
+			collectNumericRange(bo.Right, nodeVar, params, acc)
+	}
+	if isLogicalConnective(e) {
+		return false
+	}
+	key, isCmp := rangeCmpPropKey(e, nodeVar)
+	if !isCmp {
+		return true // residual
+	}
+	if acc.propKey != "" && acc.propKey != key {
+		return false // mixed-property conjunction
+	}
+	acc.propKey = key
+	c, ok := extractSingleNumericCmp(e, nodeVar, params)
+	if !ok {
+		return true // a comparison this extractor cannot bound is residual
+	}
+	if c.lo != nil && (acc.lo == nil || c.lo.value > acc.lo.value ||
+		(c.lo.value == acc.lo.value && !c.lo.include && acc.lo.include)) {
+		acc.lo = c.lo
+	}
+	if c.hi != nil && (acc.hi == nil || c.hi.value < acc.hi.value ||
+		(c.hi.value == acc.hi.value && !c.hi.include && acc.hi.include)) {
+		acc.hi = c.hi
+	}
+	return true
 }
 
 // extractSingleNumericCmp extracts one comparison "nodeVar.prop <op> numeric"
@@ -1002,23 +1095,6 @@ func numericBoundFor(propKey, op string, value float64, mirrored bool) numericRa
 	default: // "<", "<="
 		return numericRangePred{propKey: propKey, hi: &nb}
 	}
-}
-
-// mergeNumericRangeBounds combines two one-sided predicates on the same
-// property into a two-sided range. ok is false when both bounds are on the
-// same side (e.g. n.p > 1 AND n.p > 2 is not a closed range; let the
-// scan+filter handle it).
-func mergeNumericRangeBounds(a, b numericRangePred) (numericRangePred, bool) {
-	out := numericRangePred{propKey: a.propKey}
-	switch {
-	case a.lo != nil && b.hi != nil:
-		out.lo, out.hi = a.lo, b.hi
-	case a.hi != nil && b.lo != nil:
-		out.lo, out.hi = b.lo, a.hi
-	default:
-		return numericRangePred{}, false
-	}
-	return out, true
 }
 
 // numericOperand returns (float64, true) when e is an integer literal, a float
