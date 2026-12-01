@@ -1373,6 +1373,10 @@ type AllShortestPaths struct {
 	revEdges   []graph.NodeID
 	revHandles []uint64
 	revToFwd   []uint64
+	// revMemo keeps revToFwd across re-Inits that resolve the same CSR pair, so a
+	// CorrelatedApply re-Initing this operator once per outer row builds the table
+	// once rather than once per row (rmp #2243). See [revToFwdMemo].
+	revMemo revToFwdMemo
 	// per-input-row state
 	inputRow Row
 	pending  []expr.ListValue // collected paths from last BFS
@@ -1492,7 +1496,9 @@ func (op *AllShortestPaths) Init(ctx context.Context) error {
 		op.revVerts = op.rev.VerticesSlice()
 		op.revEdges = op.rev.EdgesSlice()
 		op.revHandles = op.rev.HandlesSlice()
-		op.revToFwd = buildRevToFwd(
+		// Rebuilt only when this Init resolved a different CSR pair from the last;
+		// see [revToFwdMemo] for why Init runs once per outer row.
+		op.revToFwd = op.revMemo.get(
 			op.fwdVerts, op.fwdEdges, op.fwdHandles,
 			op.revVerts, op.revEdges, op.revHandles,
 		)
@@ -2507,7 +2513,8 @@ func (op *AllShortestPaths) resolveFwdPosKnown(revPos uint64) (uint64, bool) {
 //
 // Outside the figure, as for [ShortestPath.storageAccesses]:
 // [AllShortestPaths.hopForTraversal]'s reconstruction-time position recovery, and
-// buildRevToFwd's index build in Init.
+// buildRevToFwd's index build in Init (memoised across re-Inits; see
+// [revToFwdMemo]).
 func (op *AllShortestPaths) storageAccesses() int64 { return op.slotsRead }
 
 // Close closes the input operator.

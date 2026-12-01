@@ -242,6 +242,11 @@ type VarLengthExpand struct {
 	// (the single-hop #1634 fix); the ordinal fallback mirrors its pre-#1634
 	// behaviour for handle-less snapshots.
 	revToFwd []uint64
+	// revMemo keeps revToFwd across re-Inits that resolve the same CSR pair, so a
+	// CorrelatedApply re-Initing this operator once per outer row builds the table
+	// once rather than once per row (rmp #2244). It guards ONLY the table: Init's
+	// per-run counters still reset on every Init (#1478). See [revToFwdMemo].
+	revMemo revToFwdMemo
 
 	// BFS state for the current input row. Two slices are kept and ping-ponged
 	// per BFS level: `queue` is read by runBFS while extensions are appended to
@@ -287,6 +292,16 @@ type VarLengthExpand struct {
 	// pull receives every child Next call of this operator (see nextRow), so the
 	// per-row pull does not heap-allocate its receiver.
 	pull Row
+
+	// prune selects the endpoint-pruning traversal (rmp #2164): for each source
+	// row, emit each qualifying destination ONCE instead of once per path. Set
+	// only by a planner that has proven neither the path, nor the relationship
+	// list, nor the multiplicity of rows is observable; see
+	// [VarLengthConfig.PruneToEndpoints] and varlen_prune.go.
+	prune bool
+	// pr is the pruning traversal's reusable per-source state; nil until the
+	// first pruned source.
+	pr *vlePrune
 }
 
 // vleLive is a [VarLengthExpand]'s state for serving forward runs from a
@@ -348,6 +363,15 @@ type VarLengthConfig struct {
 	MaxTotalEdgesTraversed int
 	// Direction to follow. Defaults to DirOut when zero.
 	Direction Direction
+	// PruneToEndpoints selects the endpoint-pruning traversal (rmp #2164): each
+	// input row emits every destination reachable within the hop window ONCE,
+	// with a Null path column, instead of one row per path. It is exact only
+	// when the consumer observes neither the path, nor the relationship list,
+	// nor how many rows share a destination — a DISTINCT projection of the
+	// endpoints, say — and the caller owns proving that. The operator applies it
+	// only where its own exactness argument holds (MinHops <= 1 and no
+	// ExcludedRelCols) and enumerates paths otherwise; see varlen_prune.go.
+	PruneToEndpoints bool
 }
 
 // NewVarLengthExpand creates a VarLengthExpand operator. cfg is read-only and
@@ -384,6 +408,7 @@ func NewVarLengthExpand(input Operator, src AdjacencySource, cfg *VarLengthConfi
 		maxEdgesTraversed:      capVal,
 		maxTotalEdgesTraversed: totalCap,
 		excludedRelCols:        append([]int(nil), cfg.ExcludedRelCols...),
+		prune:                  cfg.PruneToEndpoints && cfg.MinHops <= 1 && len(cfg.ExcludedRelCols) == 0,
 	}
 }
 
@@ -405,6 +430,9 @@ func (op *VarLengthExpand) Init(ctx context.Context) error {
 	op.nextQueue = op.nextQueue[:0]
 	op.results = op.results[:0]
 	op.resultIdx = 0
+	if op.pr != nil {
+		op.pr.reset()
+	}
 	op.inputRow = nil
 	op.inputEOS = false
 	op.edgesVisited = 0
@@ -450,9 +478,11 @@ func (op *VarLengthExpand) Init(ctx context.Context) error {
 // fallback for simple/legacy graphs) lives in the package-level [buildRevToFwd]
 // free function, which [ShortestPath] and [AllShortestPaths] share so the
 // per-instance mapping is computed identically across all three operators
-// (rmp #1692). This method is a thin adapter over the operator's CSR snapshots.
+// (rmp #1692). This method is a thin adapter over the operator's CSR snapshots,
+// and goes through [revToFwdMemo] so a re-Init over the same CSR pair reuses the
+// table it built before (rmp #2244).
 func (op *VarLengthExpand) buildRevToFwd() {
-	op.revToFwd = buildRevToFwd(
+	op.revToFwd = op.revMemo.get(
 		op.fwdVerts, op.fwdEdges, op.fwdHandles,
 		op.revVerts, op.revEdges, op.revHandles,
 	)
@@ -465,6 +495,14 @@ func (op *VarLengthExpand) Next(out *Row) (bool, error) {
 	for {
 		if err := op.ctx.Err(); err != nil {
 			return false, err
+		}
+
+		// Pending endpoints of a pruned source (rmp #2164).
+		if op.pr != nil && op.pr.idx < len(op.pr.out) {
+			v := op.pr.out[op.pr.idx]
+			op.pr.idx++
+			op.buildPrunedRow(out, op.inputRow, v)
+			return true, nil
 		}
 
 		// If we have pending results from the current BFS, emit the next one.
@@ -526,6 +564,13 @@ func (op *VarLengthExpand) Next(out *Row) (bool, error) {
 			srcID = v.ID
 		default:
 			continue // unsupported source-column type
+		}
+
+		if op.prune {
+			if err := op.pruneSource(srcID, cp[op.inputCol]); err != nil {
+				return false, err
+			}
+			continue
 		}
 
 		// Reset per-source state.
@@ -931,6 +976,7 @@ func (op *VarLengthExpand) Close() error {
 	op.outBuf = nil
 	op.inputRow = nil
 	op.live = nil
+	op.pr = nil
 	return op.input.Close()
 }
 

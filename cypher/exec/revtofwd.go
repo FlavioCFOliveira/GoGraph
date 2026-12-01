@@ -250,3 +250,71 @@ func matchFwdByOrdinal(fwdEdges []graph.NodeID, fStart, fEnd, revUID, ordinal ui
 	}
 	return unresolvedFwdPos
 }
+
+// revToFwdMemo holds one [buildRevToFwd] result together with the identity of the
+// six CSR arrays it was built from, so an operator re-Init'd with the SAME CSR
+// pair reuses the table instead of rebuilding it (rmp #2243, #2244).
+//
+// # Why Init is the wrong place for an unguarded build
+//
+// Init is not called once per query. A traversal whose source comes from an outer
+// pattern sits under a CorrelatedApply, which re-Inits its inner plan for every
+// outer row, so an unguarded O(V+E) build runs once per outer ROW. On the r4audit
+// harness that is 200 identical builds per query.
+//
+// # Why the key is the arrays and not a once-only flag
+//
+// [ShortestPath] guards the same build with a once-only flag (revPrepared). That
+// relies on the operator seeing one CSR pair for its whole life, which
+// [AdjacencySource] does not promise: the pair is resolved at every Init (rmp
+// #2317), so a statement that writes edges between two Inits may hand the
+// operator a different pair. Keying on the arrays makes reuse exact by
+// construction. A CSR snapshot is immutable once built, so two calls naming the
+// same arrays at the same lengths name the same contents; and because the memo
+// holds pointers into the arrays it was built from, those arrays cannot be freed
+// and their addresses reused while it holds them, so a stale table can never be
+// mistaken for a current one.
+//
+// The memo is deliberately NOT cleared by an operator's Close: CorrelatedApply
+// Closes and re-Inits the same instance, and keeping the table across that is
+// the point. It retains at most one CSR pair beyond the operator's current one.
+//
+// A revToFwdMemo is not safe for concurrent use; it belongs to one operator.
+type revToFwdMemo struct {
+	fwdVerts, fwdHandles, revVerts, revHandles *uint64
+	fwdEdges, revEdges                         *graph.NodeID
+	lens                                       [6]int
+	table                                      []uint64
+	built                                      bool
+}
+
+// get returns the reverse→forward position table for the given CSR arrays,
+// building it only when they differ from the arrays of the previous call.
+func (m *revToFwdMemo) get(
+	fwdVerts []uint64, fwdEdges []graph.NodeID, fwdHandles []uint64,
+	revVerts []uint64, revEdges []graph.NodeID, revHandles []uint64,
+) []uint64 {
+	lens := [6]int{len(fwdVerts), len(fwdEdges), len(fwdHandles), len(revVerts), len(revEdges), len(revHandles)}
+	fv, fe, fh := firstElem(fwdVerts), firstElem(fwdEdges), firstElem(fwdHandles)
+	rv, re, rh := firstElem(revVerts), firstElem(revEdges), firstElem(revHandles)
+	if m.built && m.lens == lens &&
+		m.fwdVerts == fv && m.fwdEdges == fe && m.fwdHandles == fh &&
+		m.revVerts == rv && m.revEdges == re && m.revHandles == rh {
+		return m.table
+	}
+	m.table = buildRevToFwd(fwdVerts, fwdEdges, fwdHandles, revVerts, revEdges, revHandles)
+	m.fwdVerts, m.fwdEdges, m.fwdHandles = fv, fe, fh
+	m.revVerts, m.revEdges, m.revHandles = rv, re, rh
+	m.lens = lens
+	m.built = true
+	return m.table
+}
+
+// firstElem returns a pointer to s[0], or nil for an empty slice. Two slices
+// with the same first element and the same length view the same array range.
+func firstElem[T any](s []T) *T {
+	if len(s) == 0 {
+		return nil
+	}
+	return &s[0]
+}

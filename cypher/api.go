@@ -579,6 +579,11 @@ type buildOpts struct {
 	// built. A swapped pattern is re-rooted onto its other endpoint with an
 	// identical result multiset — see anchor_swap_plan.go.
 	anchorSwap map[*ir.Expand]bool
+	// pruneVLE is the set of variable-length expands the read-path build plans
+	// with the endpoint-pruning traversal (rmp #2164): entry.pruneVLE when the
+	// Engine permits it, nil on every other build path, which therefore keeps the
+	// path-enumerating plan.
+	pruneVLE map[*ir.VarLengthExpand]bool
 	// expandIntoSeekDisabled turns OFF the bound-destination seek (#2149) for THIS
 	// build. The polarity is deliberately negative so the zero value ENABLES the
 	// seek: a build path that never sets it still gets the optimisation, which is
@@ -1058,6 +1063,21 @@ type EngineOptions struct {
 	// test that proves both plans return an identical result multiset, and as an
 	// operational escape hatch.
 	DisableAnchorSwap bool
+
+	// DisableVarLengthPruning turns OFF the endpoint-pruning variable-length
+	// expand (rmp #2164). When false (the default) a variable-length pattern whose
+	// paths, relationship list and row multiplicity are all unobservable — `MATCH
+	// (a)-[*1..3]->(b) RETURN DISTINCT b`, or an aggregation using only
+	// count(DISTINCT …), min and max — with a lower bound of at most 1 visits each
+	// reachable node once instead of enumerating every path, so its cost follows
+	// the number of reachable nodes rather than the number of paths. The result
+	// multiset is identical; only the emission order below the DISTINCT or
+	// aggregation changes, and the rewrite fires only where no operator above
+	// observes that order (see cypher/vle_prune_plan.go). Setting it true forces
+	// the path-enumerating plan; it exists for the differential test that proves
+	// both plans return an identical result multiset, and as an operational
+	// escape hatch.
+	DisableVarLengthPruning bool
 
 	// DisableParallelScan turns OFF the morsel-parallel count fast path (#1672).
 	// When false (the default) the planner serves a group-by-less count(*) /
@@ -1567,6 +1587,10 @@ type Engine struct {
 	// When false the planner always builds the written-order single-edge plan.
 	anchorSwapEnabled bool
 
+	// vlePruneEnabled gates the endpoint-pruning variable-length expand (rmp
+	// #2164). True by default; set false by EngineOptions.DisableVarLengthPruning.
+	vlePruneEnabled bool
+
 	// parallelScanEnabled gates the morsel-parallel count fast path (#1672). True
 	// by default; set false by EngineOptions.DisableParallelScan. When false the
 	// planner always builds the serial EagerAggregation pipeline.
@@ -1872,6 +1896,7 @@ func NewEngineWithOptions(g *lpg.Graph[string, float64], opts EngineOptions) *En
 		cyclicIntersectEnabled: opts.EnableCyclicIntersect,
 		joinReorderEnabled:     !opts.DisableJoinReorder,
 		anchorSwapEnabled:      !opts.DisableAnchorSwap,
+		vlePruneEnabled:        !opts.DisableVarLengthPruning,
 
 		parallelScanEnabled:     !opts.DisableParallelScan,
 		parallelBackfillEnabled: !opts.DisableParallelBackfill,
@@ -2977,6 +3002,9 @@ func (e *Engine) buildReadPhysical(
 	// operator observes the emission-order change.
 	if e.anchorSwapEnabled && len(entry.anchorSwapCandidates) > 0 {
 		bopts.anchorSwap = computeAnchorSwaps(entry.anchorSwapCandidates, labelSrc)
+	}
+	if e.vlePruneEnabled {
+		bopts.pruneVLE = entry.pruneVLE
 	}
 	// Parallel-count gating (#1672): the parallel count reduce replaces the
 	// serial EagerAggregation pipeline only when the Engine permits it AND the
@@ -5681,6 +5709,10 @@ type planCacheEntry struct {
 	// query with no single-edge pattern pays nothing at build time. nil when the
 	// query has no candidate.
 	anchorSwapCandidates []anchorSite
+	// pruneVLE memoises the variable-length expands that may use the
+	// endpoint-pruning traversal (rmp #2164) — a pure function of the immutable
+	// plan, computed once at entry creation. nil when none qualifies.
+	pruneVLE map[*ir.VarLengthExpand]bool
 	// containsWrite memoises [ir.ContainsWrite] on this plan — whether the query
 	// mutates the graph, which is what decides whether [Engine.Run] rejects it. It
 	// is the same class as the fields above (a pure function of the immutable plan,
@@ -5983,6 +6015,7 @@ func (e *Engine) compilePlanCacheEntry(query string) (*planCacheEntry, error) {
 	// made it unnecessary).
 	var reorderCandidates []*ir.Apply
 	var anchorSwapCandidates []anchorSite
+	var pruneVLE map[*ir.VarLengthExpand]bool
 	var paramTypes map[string]expr.Kind
 	if semaErr == nil {
 		// Disjoint-component reorder candidates (#2091): the structurally-
@@ -5993,6 +6026,9 @@ func (e *Engine) compilePlanCacheEntry(query string) (*planCacheEntry, error) {
 		// order-safe single-edge sites. Pure function of the plan, so memoised
 		// here; the live count-store cost gate runs per query at build time.
 		anchorSwapCandidates = collectAnchorSwapCandidates(plan)
+		// Endpoint-pruning variable-length expands (#2164): structural and
+		// order-safe, with no per-query gate, so the memo is the decision.
+		pruneVLE = collectPruneVLE(plan)
 		if len(paramRefs) > 0 {
 			idxMgr := e.g.IndexManager()
 			resolve := func(label, property string) (expr.Kind, bool) {
@@ -6006,6 +6042,7 @@ func (e *Engine) compilePlanCacheEntry(query string) (*planCacheEntry, error) {
 		planMode:             planMode,
 		reorderCandidates:    reorderCandidates,
 		anchorSwapCandidates: anchorSwapCandidates, paramTypes: paramTypes,
+		pruneVLE:        pruneVLE,
 		pushedSeekHints: pushedSeekHints,
 		// Computed OUTSIDE the semaErr == nil guard above, unlike its neighbours: a
 		// semantically-invalid entry never reaches execution today, but a memo whose
@@ -12352,6 +12389,8 @@ func buildOperatorRec(
 			MinHops:         minHops,
 			MaxHops:         maxHops,
 			ExcludedRelCols: excludedCols,
+			// Decided per plan by collectPruneVLE (#2164); see vle_prune_plan.go.
+			PruneToEndpoints: bopts != nil && bopts.pruneVLE[p],
 		}
 		// The filter travels with the adjacency, both resolved at execution time; see
 		// [expandAdjacencySource].

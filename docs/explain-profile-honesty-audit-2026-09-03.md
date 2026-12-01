@@ -948,6 +948,11 @@ after the same rebuild was measured as turning a large win into a 75% regression
 rebuilds the O(E) position table on every `Init`, and `Init` runs once per outer row
 under a `CorrelatedApply`. Out of scope for #2763 and reported rather than fixed.
 
+> **Update, 2026-12-01 (rmp #2243, #2244):** fixed. `AllShortestPaths` and
+> `VarLengthExpand` now build the table through `revToFwdMemo`
+> (`cypher/exec/revtofwd.go`), which rebuilds only when an `Init` resolves a
+> different CSR pair. Measurements: `docs/benchmarks/traversal-reinit-and-pruning-2026-12-01.md`.
+
 ### Still open after #2763
 
 * The count-store leaves (`AllNodesCountScan`, `LabelCountScan`) remain UNCOUNTED.

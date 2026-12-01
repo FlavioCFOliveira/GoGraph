@@ -296,7 +296,7 @@ evaluation.
 | Anchor choice on skewed data with no index | Cost-driven, reverses freely | Cost-driven | Partly closed by P3's count-store-gated swap; still OUT-only until §2.4 lands. |
 | Query hints | `USING INDEX` / `INDEX SEEK` / `SCAN` / `JOIN ON` | `USING INDEX` | Not implemented — no grammar rule for `USING`. Tracked as a known divergence. Low value while plans are stable and peepholes are exact, but it is the standard operator escape hatch. |
 | `ORDER BY` served from index order | Yes | Yes | Not available: `RangeBitmap` returns a NodeID-ordered bitmap, which discards index order by construction. A consequence of the bitmap design, not an oversight — recovering it needs a cursor-style covering scan, so it trades against §2.2's set-at-a-time win. Worth an explicit decision, not a silent one. |
-| Variable-length `DISTINCT` pruning | `PruningVarLengthExpand` | — | Absent. `MATCH (a)-[*1..3]->(b) RETURN DISTINCT b` enumerates all paths, then deduplicates. |
+| Variable-length `DISTINCT` pruning | `PruningVarLengthExpand` | — | Absent at the time of this audit. `MATCH (a)-[*1..3]->(b) RETURN DISTINCT b` enumerated all paths, then deduplicated. **Implemented 2026-12-01 (rmp #2164)** for a lower bound of at most 1: `cypher/vle_prune_plan.go`, `cypher/exec/varlen_prune.go`. |
 | Relationship-property / edge-type index | Yes | `CREATE EDGE INDEX` | Absent. |
 | Triadic selection | Yes | — | Absent; largely subsumed by §2.3 + §4. |
 
