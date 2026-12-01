@@ -194,9 +194,9 @@ func compatPrunePair[N comparable, W any](c *compatReplay, g *lpg.Graph[N, W], s
 		return
 	}
 	m := g.AdjList().Mapper()
-	s, okS := m.Resolve(src)
-	d, okD := m.Resolve(dst)
-	if !okS || !okD || !g.AdjList().HasEdge(s, d) {
+	_, okS := m.Resolve(src)
+	_, okD := m.Resolve(dst)
+	if !okS || !okD || !g.AdjList().HasEdgeByID(src, dst) {
 		delete(c.pairProps, [2]graph.NodeID{src, dst})
 	}
 }
@@ -243,7 +243,7 @@ func compatBefore[N comparable, W any](c *compatReplay, g *lpg.Graph[N, W], kind
 		metrics.IncCounter("store.recovery.preAMigration.perPairFrames", 1)
 		if del {
 			c.forgetPairProperty(srcID, dstID, key)
-		} else if g.AdjList().HasEdge(src, dst) {
+		} else if g.AdjList().HasEdgeByID(srcID, dstID) {
 			c.observePairProperty(srcID, dstID, key, val)
 		}
 		return true, true

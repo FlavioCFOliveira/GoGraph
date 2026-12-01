@@ -641,6 +641,33 @@ func (a *AdjList[N, W]) HasEdge(src, dst N) bool {
 	if !ok {
 		return false
 	}
+	// The scan is HasEdgeByID's, written out rather than called so this path
+	// costs exactly what it did before HasEdgeByID existed.
+	e := a.committedEntry(srcID)
+	if e == nil {
+		return false
+	}
+	for _, n := range e.neighbours {
+		if n == dstID {
+			return true
+		}
+	}
+	return false
+}
+
+// HasEdgeByID is [AdjList.HasEdge] keyed by NodeIDs: it reports whether an edge
+// from srcID to dstID is present, without resolving either endpoint through the
+// [graph.Mapper]. HasEdge spends two Mapper lookups — each a shard read lock and
+// a map probe, about 18 ns together — before its scan begins; a caller that
+// already holds the ids skips that preamble at every degree
+// (docs/design-degree-adaptive-adjacency.md §5.4). An id that names no node
+// reports false.
+//
+// It reads the same newest COMMITTED state as HasEdge (see committedEntry), so
+// the two agree for every pair of ids the Mapper resolves.
+//
+// HasEdgeByID is lock-free, allocation-free and safe for concurrent use.
+func (a *AdjList[N, W]) HasEdgeByID(srcID, dstID graph.NodeID) bool {
 	e := a.committedEntry(srcID)
 	if e == nil {
 		return false

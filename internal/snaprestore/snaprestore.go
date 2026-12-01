@@ -309,7 +309,7 @@ func (a *PropertyApplier[N, W]) EdgeProperty(src, dst graph.NodeID, key string, 
 		metrics.IncCounter("store.snapshot.ApplyProperties.unresolved", 1)
 		return
 	}
-	if !adj.HasEdge(srcN, dstN) {
+	if !adj.HasEdgeByID(src, dst) {
 		metrics.IncCounter("store.snapshot.ApplyProperties.edgeMissing", 1)
 		return
 	}
