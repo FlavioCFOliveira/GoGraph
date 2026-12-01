@@ -370,28 +370,16 @@ func (op *ParallelAggregateScan) Init(ctx context.Context) error {
 		}
 	}
 
-	var nodeIDs []graph.NodeID
-	if h, ok := op.g.(interface{ LiveOrderHint() int }); ok {
-		if n := h.LiveOrderHint(); n > 0 {
-			nodeIDs = make([]graph.NodeID, 0, n)
-		}
-	}
-	var cancelled bool
-	var count int
-	op.g.WalkNodeIDs(func(id graph.NodeID) bool {
-		if count%4096 == 0 {
-			if ctx.Err() != nil {
-				cancelled = true
-				return false
-			}
-		}
-		nodeIDs = append(nodeIDs, id)
-		count++
-		return true
-	})
-	if cancelled {
-		op.initErr = fmt.Errorf("exec: ParallelAggregateScan init cancelled: %w", ctx.Err())
+	nodeIDs, abandoned, cerr := collectNodeIDs(ctx, op.g, op.gov, true)
+	if cerr != nil {
+		op.initErr = fmt.Errorf("exec: ParallelAggregateScan init cancelled: %w", cerr)
 		return op.initErr
+	}
+	if abandoned {
+		// Peers registered during the walk and the budget fell to one: run the
+		// serial plan rather than finish collecting (rmp #2125).
+		_, err := op.runSerialPlan(ctx, true)
+		return err
 	}
 	if len(nodeIDs) == 0 {
 		// Nothing to scan: a global aggregate still emits one neutral row; a

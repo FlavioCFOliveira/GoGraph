@@ -25,9 +25,10 @@ import (
 // leafWalker yields ids [0,n). onWalk, when set, runs once at the first id, while
 // the leaf is collecting its input. serial, when set, makes it a [serialPlanner].
 type leafWalker struct {
-	n      int
-	walks  int
-	onWalk func()
+	n       int
+	walks   int
+	visited int // ids handed to the walk callback, summed over walks
+	onWalk  func()
 }
 
 func (w *leafWalker) WalkNodeIDs(fn func(graph.NodeID) bool) {
@@ -36,6 +37,7 @@ func (w *leafWalker) WalkNodeIDs(fn func(graph.NodeID) bool) {
 		if i == 0 && w.onWalk != nil {
 			w.onWalk()
 		}
+		w.visited++
 		if !fn(graph.NodeID(i)) {
 			return
 		}
@@ -140,8 +142,9 @@ func TestParallelLeaves_RegisterBeforeWalk(t *testing.T) {
 
 // TestParallelLeaves_SerialPlanAtBudgetOne proves each leaf runs its source's serial
 // plan when the governor grants one worker (rmp #2209, #2125): before the walk, when
-// the budget is already one (no input is collected at all), and after it, when other
-// leaves registered while this one was walking.
+// the budget is already one (no input is collected at all); during it, when other
+// leaves register while it walks (the walk is abandoned at its first budget check);
+// and after a walk too short to reach that check.
 func TestParallelLeaves_SerialPlanAtBudgetOne(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	prev := runtime.GOMAXPROCS(4)
@@ -158,6 +161,22 @@ func TestParallelLeaves_SerialPlanAtBudgetOne(t *testing.T) {
 			}
 			if got := gov.inflight.Load(); got != 4 {
 				t.Fatalf("in-flight count after Close = %d, want 4", got)
+			}
+		})
+		t.Run(lc.name+"/mid-walk", func(t *testing.T) {
+			// Peers register as the walk starts; the leaf must abandon the walk at its
+			// first budget check rather than collect all 3*collectCheckEvery ids.
+			gov := &ParallelGovernor{}
+			w := &serialLeafWalker{leafWalker: &leafWalker{n: 3 * collectCheckEvery}}
+			w.onWalk = func() { gov.inflight.Add(4) }
+			assertSerialMarker(t, lc.build(w, gov))
+			if w.visited != collectCheckEvery+1 {
+				t.Fatalf("the walk visited %d ids; it must stop at the first budget check (%d)",
+					w.visited, collectCheckEvery+1)
+			}
+			gov.inflight.Add(-4)
+			if got := gov.inflight.Load(); got != 0 {
+				t.Fatalf("in-flight count after Close = %d, want 0", got)
 			}
 		})
 		t.Run(lc.name+"/after-walk", func(t *testing.T) {

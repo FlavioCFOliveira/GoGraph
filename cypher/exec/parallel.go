@@ -97,3 +97,61 @@ func startSerialPlan(ctx context.Context, g nodeWalker) (plan Operator, ok bool,
 	}
 	return plan, true, plan.Init(ctx)
 }
+
+// collectCheckEvery is how many ids [collectNodeIDs] collects between two checks
+// of the context and of the governor budget.
+const collectCheckEvery = 4096
+
+// collectNodeIDs collects every id g yields, on the calling goroutine, for a
+// morsel leaf's Init. It checks ctx every [collectCheckEvery] ids and returns its
+// error on cancellation.
+//
+// When g offers a serial plan ([serialPlanner]) it also re-reads gov's budget at
+// those points and abandons the walk — abandoned true, ids nil — as soon as the
+// budget is one (rmp #2125). A leaf computes its budget before the walk from the
+// leaves then in flight; when it started alone and peers registered a moment
+// later, the budget it walks for is already stale. The profile of 8 concurrent
+// queries on 10 cores attributed the parallel arm's loss against serial to such
+// walks: their CPU, and the garbage collection their id slices, sized to the whole
+// input, drove. Abandoning bounds that waste to collectCheckEvery ids.
+//
+// presize sizes the slice from g's LiveOrderHint, but only once the walk has
+// passed its first check, so an abandoned walk never allocates the full slice.
+func collectNodeIDs(ctx context.Context, g nodeWalker, gov *ParallelGovernor, presize bool) (ids []graph.NodeID, abandoned bool, err error) {
+	_, canSerial := g.(serialPlanner)
+	hint := 0
+	if presize {
+		if h, ok := g.(interface{ LiveOrderHint() int }); ok {
+			hint = h.LiveOrderHint()
+		}
+	}
+	if hint > 0 {
+		ids = make([]graph.NodeID, 0, min(hint, collectCheckEvery))
+	}
+	var count int
+	g.WalkNodeIDs(func(id graph.NodeID) bool {
+		if count%collectCheckEvery == 0 {
+			if err = ctx.Err(); err != nil {
+				return false
+			}
+			if count > 0 {
+				if canSerial && gov.budget(0) == 1 {
+					abandoned = true
+					return false
+				}
+				if hint > cap(ids) {
+					grown := make([]graph.NodeID, len(ids), hint)
+					copy(grown, ids)
+					ids = grown
+				}
+			}
+		}
+		ids = append(ids, id)
+		count++
+		return true
+	})
+	if err != nil || abandoned {
+		return nil, abandoned, err
+	}
+	return ids, false, nil
+}

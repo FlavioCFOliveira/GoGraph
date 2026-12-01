@@ -208,3 +208,27 @@ have registered still walks its input before learning its budget is one. The cou
 loses to the O(1) pushdown at every concurrency level, including conc 1, because above
 the threshold the planner tries the parallel reduce before the pushdown.
 
+### Iteration 2 (2026-12-01)
+
+A leaf now re-reads its governor budget every 4096 ids while collecting its input and
+abandons the walk for the serial plan as soon as the budget is one; the full-size id
+slice is allocated only after that first check. A profile of the conc-8 arms had
+attributed the remaining gap to leaves that started alone, collected their whole input,
+and only then learned their budget was one.
+
+Interleaved A/B against the iteration-1 commit, `-count=5`, conc 8 on 10 cores:
+
+| Leaf | Before (parallel) | Now (parallel) | Now (serial) |
+|---|---|---|---|
+| project | 19.60 ms | 19.16 ms (~) | 18.14 ms |
+| aggregate | 9.13 ms | 8.46 ms (−7.3 %) | 8.03 ms |
+
+The parallel arm is still about 5.5 % slower than serial at conc 8; conc 1 and conc 64
+are unchanged. Some leaves still complete a full collection, because their peers had not
+all registered by the first check.
+
+At GOMAXPROCS=1 the unlabelled projection's +8.9 % was profiled and not changed: the
+leaf's own call sites cost nothing measurable, and the whole difference is a store into
+the result drain's slab (`Result.materialize`), which both arms execute identically,
+with equal allocation and the same number of GC cycles.
+

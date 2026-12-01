@@ -164,23 +164,16 @@ func (op *ParallelCountScan) Init(ctx context.Context) error {
 
 	// Collect all NodeIDs on the calling goroutine (same pattern as
 	// AllNodesScan.Init). This is the ONLY phase that touches graph state.
-	var nodeIDs []graph.NodeID
-	var cancelled bool
-	var count int
-	op.g.WalkNodeIDs(func(id graph.NodeID) bool {
-		if count%4096 == 0 {
-			if ctx.Err() != nil {
-				cancelled = true
-				return false
-			}
-		}
-		nodeIDs = append(nodeIDs, id)
-		count++
-		return true
-	})
-	if cancelled {
-		op.initErr = fmt.Errorf("exec: ParallelCountScan init cancelled: %w", ctx.Err())
+	nodeIDs, abandoned, cerr := collectNodeIDs(ctx, op.g, op.gov, false)
+	if cerr != nil {
+		op.initErr = fmt.Errorf("exec: ParallelCountScan init cancelled: %w", cerr)
 		return op.initErr
+	}
+	if abandoned {
+		// Peers registered during the walk and the budget fell to one: run the
+		// serial plan rather than finish collecting (rmp #2125).
+		_, err := op.runSerialPlan(ctx, true)
+		return err
 	}
 	if len(nodeIDs) == 0 {
 		// Nothing to scan: the single row carries a count of zero. No workers.
