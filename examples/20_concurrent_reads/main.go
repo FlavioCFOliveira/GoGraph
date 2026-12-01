@@ -268,7 +268,7 @@ func run(ctx context.Context, w io.Writer, cfg config) error {
 	// Single-threaded reference: the source of truth every concurrent read
 	// must reproduce. Computing it once, sequentially, anchors the
 	// correctness claim.
-	ref, err := readOnce(c, src, dst, cfg.topK, prOpts)
+	ref, err := readOnce(c, centrality.NewPageRanker(c), src, dst, cfg.topK, prOpts)
 	if err != nil {
 		return fmt.Errorf("reference read: %w", err)
 	}
@@ -416,7 +416,16 @@ type readResult struct {
 // It is the unit of work every reader repeats and the function that
 // computes the single-threaded reference. It takes no lock on c. prOpts
 // carries the run's shared PageRank worker budget.
-func readOnce(c *csr.CSR[int64], src, dst graph.NodeID, topK int, prOpts centrality.PageRankOptions) (readResult, error) {
+//
+// pr is the calling goroutine's own PageRanker over c. A reader repeats
+// PageRank over one immutable snapshot, so the stateful PageRanker is the
+// right API: it derives the snapshot's PageRank topology and working
+// buffers once and reuses them on every read, where the one-shot
+// centrality.PageRank would rebuild them per call. Its result is
+// bit-identical to the one-shot. A PageRanker is not safe for concurrent
+// use, so each goroutine owns one; the slice Run returns is consumed by
+// topKByRank before the next Run invalidates it.
+func readOnce(c *csr.CSR[int64], pr *centrality.PageRanker[int64], src, dst graph.NodeID, topK int, prOpts centrality.PageRankOptions) (readResult, error) {
 	d, err := search.Dijkstra(c, src)
 	if err != nil {
 		return readResult{}, fmt.Errorf("dijkstra: %w", err)
@@ -432,7 +441,7 @@ func readOnce(c *csr.CSR[int64], src, dst graph.NodeID, topK int, prOpts central
 		return true
 	})
 
-	ranks, _, err := centrality.PageRank(c, prOpts)
+	ranks, _, err := pr.Run(context.Background(), prOpts)
 	if err != nil {
 		return readResult{}, fmt.Errorf("pagerank: %w", err)
 	}
@@ -555,13 +564,15 @@ func runLevel(ctx context.Context, c *csr.CSR[int64], cfg config, workers int, s
 	for range workers {
 		go func() {
 			defer wg.Done()
+			// One PageRanker per reader, built once outside the read loop.
+			pr := centrality.NewPageRanker(c)
 			for i := 0; i < cfg.iterations; i++ {
 				// Poll ctx coarsely so a cancelled run stops promptly
 				// without making the check measurable against the read.
 				if i%ctxCheckEvery == 0 && ctx.Err() != nil {
 					return
 				}
-				got, err := readOnce(c, src, dst, cfg.topK, prOpts)
+				got, err := readOnce(c, pr, src, dst, cfg.topK, prOpts)
 				if err != nil {
 					e := fmt.Errorf("worker read: %w", err)
 					firstErr.CompareAndSwap(nil, &e)
