@@ -160,3 +160,70 @@ func TestAllNodesCountPushdown_Tombstones(t *testing.T) {
 		t.Errorf("O(1) count over tombstoned graph = %v, want [c=%d] (full-scan count)", got, want)
 	}
 }
+
+// TestAllNodesCountPushdown_InexactCounterWalksInParallel is rmp #3195's gate.
+// While another transaction holds an uncommitted CREATE, the count store cannot
+// answer the reader's snapshot and AllNodesCountScan walks every node; above the
+// parallel threshold that walk must run through the parallel count reduce, and
+// below it, or on a drained substrate, it must not. Every count must equal the
+// serial full scan of the same snapshot, which excludes the uncommitted node.
+//
+// Not parallel: it reads process-global build seams.
+func TestAllNodesCountPushdown_InexactCounterWalksInParallel(t *testing.T) {
+	const q = `MATCH (n) RETURN count(*) AS c`
+	cases := []struct {
+		name     string
+		n        int
+		parallel bool
+	}{
+		{"aboveThreshold", 4 * psTestThreshold, true},
+		{"belowThreshold", psTestThreshold - 10, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := buildPSTestGraph(t, tc.n)
+			g.ReclaimNow()
+			e := NewEngineWithOptions(g, EngineOptions{ParallelScanThreshold: psTestThreshold})
+			want := []string{fmt.Sprintf("c=%d", tc.n)}
+
+			// Control: a drained substrate answers from the counter and walks nothing.
+			before := allNodesCountParallelWalkCount.Load()
+			if got := drainSortedPS(t, e, q); fmt.Sprint(got) != fmt.Sprint(want) {
+				t.Fatalf("control count = %v, want %v", got, want)
+			}
+			if allNodesCountParallelWalkCount.Load() != before {
+				t.Fatal("control: the exact counter still ran the parallel walk")
+			}
+
+			tx, err := e.BeginTx(context.Background())
+			if err != nil {
+				t.Fatalf("BeginTx: %v", err)
+			}
+			defer func() { _ = tx.Rollback() }()
+			r, err := tx.Exec(`CREATE (x:Item {v: -1})`, nil)
+			if err != nil {
+				t.Fatalf("uncommitted CREATE: %v", err)
+			}
+			for r.Next() {
+			}
+			if err := r.Err(); err != nil {
+				t.Fatalf("uncommitted CREATE drain: %v", err)
+			}
+			_ = r.Close()
+
+			before = allNodesCountParallelWalkCount.Load()
+			got := drainSortedPS(t, e, q)
+			walked := allNodesCountParallelWalkCount.Load() != before
+			if walked != tc.parallel {
+				t.Fatalf("inexact counter on %d nodes: parallel walk ran=%v, want %v",
+					tc.n, walked, tc.parallel)
+			}
+			if fmt.Sprint(got) != fmt.Sprint(want) {
+				t.Fatalf("inexact-counter count = %v, want %v", got, want)
+			}
+			if serial := countViaScan(t, e); serial != int64(tc.n) {
+				t.Fatalf("serial scan of the same snapshot = %d, want %d", serial, tc.n)
+			}
+		})
+	}
+}

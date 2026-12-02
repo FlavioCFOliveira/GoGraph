@@ -11962,7 +11962,11 @@ func buildOperatorRec(
 		// graphs where that costs most. A cardinality-free answer beats any number of
 		// workers — the same argument that orders tryBuildLabelCountScan ahead of the
 		// parallel aggregate scan below.
-		if op, ok := tryBuildAllNodesCountScan(p, walker, schema, bopts); ok {
+		//
+		// When the counter declines at run time (an uncommitted create or delete in
+		// another transaction), the leaf's fallback walk runs through the parallel
+		// count reduce above the threshold (rmp #3195).
+		if op, ok := tryBuildAllNodesCountScan(p, walker, labelSrc, reg, params, schema, idxMgr, procReg, bopts); ok {
 			return op, nil
 		}
 		// Parallel-reduce fast path (#1672): a group-by-less count(*) /
@@ -13246,6 +13250,12 @@ var parallelAggregateScanBuildCount atomic.Uint64
 // process-global, monotonic diagnostic seam read only by the in-package tests.
 var allNodesCountScanBuildCount atomic.Uint64
 
+// allNodesCountParallelWalkCount counts how many times an [exec.AllNodesCountScan]
+// whose counter declined built the [exec.ParallelCountScan] its fallback walk
+// delegates to (rmp #3195). Like [allNodesCountScanBuildCount] it is a
+// process-global, monotonic diagnostic seam read only by the in-package tests.
+var allNodesCountParallelWalkCount atomic.Uint64
+
 // tryBuildParallelAggregateScan returns a [exec.ParallelAggregateScan] and true
 // when p is an aggregation whose every aggregate admits a deterministic,
 // byte-identical-to-serial parallel combine — count(*), count(v), min, max — over a
@@ -13537,13 +13547,24 @@ func (s *morselChunkSubplan) RebindMorsel(ids []graph.NodeID) { s.w.morsel = ids
 // [tryBuildParallelCountScan] and [tryBuildParallelAggregateScan], which build
 // genuinely parallel operators.
 //
+// When the counter declines at run time — another transaction holds an
+// uncommitted create or delete — the leaf walks every live node. Above the
+// parallel threshold ([useParallelScan]) that walk is delegated to the same
+// [exec.ParallelCountScan] [tryBuildParallelCountScan] builds — same governor,
+// same serial-plan source — built lazily, only when the walk happens (rmp #3195).
+//
 // When it fires it installs the same single-column post-aggregation schema as
 // [tryBuildParallelCountScan] via [installCountAggSchema]. Every declined shape
 // leaves schema untouched.
 func tryBuildAllNodesCountScan(
 	p *ir.EagerAggregation,
 	walker nodeWalkerIface,
+	labelSrc labelResolverIface,
+	reg expr.FunctionRegistry,
+	params map[string]expr.Value,
 	schema map[string]int,
+	idxMgr *index.Manager,
+	procReg *procs.Registry,
 	bopts *buildOpts,
 ) (exec.Operator, bool) {
 	if len(p.GroupBy) != 0 || len(p.Aggregates) != 1 {
@@ -13573,6 +13594,14 @@ func tryBuildAllNodesCountScan(
 	installCountAggSchema(schema, agg.OutputName, bopts)
 	allNodesCountScanBuildCount.Add(1)
 	op := exec.NewAllNodesCountScan(lw)
+	if useParallelScan(walker, bopts) {
+		gov := bopts.parallelGov
+		op.SetParallelWalk(func() *exec.ParallelCountScan {
+			allNodesCountParallelWalkCount.Add(1)
+			src := withSerialPlan(walker, p, walker, labelSrc, reg, params, idxMgr, procReg, bopts)
+			return exec.NewParallelCountScan(src, 0, gov)
+		})
+	}
 	claimCountStoreLeaf(bopts, op)
 	return op, true
 }

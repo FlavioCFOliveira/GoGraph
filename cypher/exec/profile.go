@@ -670,8 +670,10 @@ func (*NodeByIndexRangeScan) storageRecordPerRow() {}
 //     its budget maintains, so it costs a non-PROFILE run nothing at all.
 //     [AllNodesCountScan] is the extreme case: on its fallback the number of node
 //     ids the walk consumed IS the count it was asked for, so the charge is one
-//     integer add per Init and nothing per record (rmp #2777). The count-store
-//     reads of both count leaves are one add per Init (rmp #2789).
+//     integer add per Init and nothing per record (rmp #2777); when that walk
+//     runs in parallel, it reads [ParallelCountScan]'s per-morsel counter once
+//     (rmp #3195). The count-store reads of both count leaves are one add per
+//     Init (rmp #2789).
 //   - The count is RECOVERED from state that already advances with the work.
 //     [Expand] reads it off its adjacency cursors, which already move one position
 //     per slot consumed, so [Expand.closeSlotWindow] recovers it in O(1) per INPUT

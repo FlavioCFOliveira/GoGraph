@@ -9,6 +9,8 @@ package exec_test
 
 import (
 	"context"
+	"errors"
+	"runtime"
 	"testing"
 
 	"go.uber.org/goleak"
@@ -269,5 +271,75 @@ func TestAllNodesCountScan_DbHitsAccumulateAcrossInit(t *testing.T) {
 	if got := exec.PlanTree(mixed); !got.DbHitsKnown || got.DbHits != 3 {
 		t.Errorf("three O(1) counter reads reported dbhits=%d (known=%v), want a known 3",
 			got.DbHits, got.DbHitsKnown)
+	}
+}
+
+// TestAllNodesCountScan_ParallelWalk pins rmp #3195 at the operator: with a
+// parallel walk attached, a declined counter is answered by the attached
+// ParallelCountScan — built once per fallback walk, never on the O(1) path — and
+// the count, the db-hits figure (accumulated across Inits) and the cancellation
+// error are the serial walk's. goleak proves the workers are joined inside Init.
+func TestAllNodesCountScan_ParallelWalk(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	const n = 1000 // 16 morsels of 64: several workers wherever GOMAXPROCS > 1
+
+	ids := makeIDs(n)
+
+	// The O(1) path never builds the parallel walk.
+	builds := 0
+	fast := exec.NewAllNodesCountScan(&countingWalker{ids: ids})
+	fast.SetParallelWalk(func() *exec.ParallelCountScan {
+		builds++
+		return exec.NewParallelCountScan(&countingWalker{ids: ids}, 64, nil)
+	})
+	if got := drainCountScan(t, fast); got != n || builds != 0 {
+		t.Fatalf("O(1) path: count=%d builds=%d, want %d and 0", got, builds, n)
+	}
+
+	// The declined counter delegates to the parallel walk, once per Init.
+	decliner := &decliningWalker{ids: ids}
+	gov := &exec.ParallelGovernor{}
+	op := exec.NewAllNodesCountScan(decliner)
+	op.SetParallelWalk(func() *exec.ParallelCountScan {
+		builds++
+		return exec.NewParallelCountScan(decliner, 64, gov)
+	})
+	wrapped := exec.NewProfiler().Wrap(op)
+	for i := 1; i <= 2; i++ {
+		rows, err := exec.Drain(context.Background(), wrapped)
+		if err != nil {
+			t.Fatalf("drain %d: %v", i, err)
+		}
+		if got := int64(rows[0][0].(expr.IntegerValue)); got != n {
+			t.Fatalf("drain %d: parallel walk counted %d, want %d", i, got, n)
+		}
+		if builds != i {
+			t.Fatalf("drain %d: the parallel walk was built %d times, want %d — the "+
+				"declined counter did not delegate", i, builds, i)
+		}
+		if node := exec.PlanTree(wrapped); !node.DbHitsKnown || node.DbHits != int64(i*n) {
+			t.Fatalf("drain %d: dbhits=%d (known=%v), want a known %d — one per node "+
+				"reference, accumulated across Inits", i, node.DbHits, node.DbHitsKnown, i*n)
+		}
+	}
+	// The walk left the governor inside Init: a fresh leaf is alone again and gets
+	// the full budget, which a leaked registration would halve.
+	if gmp := runtime.GOMAXPROCS(0); gmp > 1 {
+		if b := gov.Enter(1 << 20); b != gmp {
+			t.Errorf("after the walks a fresh leaf got budget %d, want %d — the parallel "+
+				"walk did not leave the governor", b, gmp)
+		}
+		gov.Leave()
+	}
+
+	// Cancellation surfaces the context error, as on the serial walk.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	cancelled := exec.NewAllNodesCountScan(decliner)
+	cancelled.SetParallelWalk(func() *exec.ParallelCountScan {
+		return exec.NewParallelCountScan(decliner, 64, nil)
+	})
+	if err := cancelled.Init(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled Init = %v, want context.Canceled", err)
 	}
 }

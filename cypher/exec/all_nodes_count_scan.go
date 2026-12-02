@@ -18,9 +18,17 @@ package exec
 // both equal that same live count. AllNodesCountScan reads LiveOrder() directly, so
 // its single output row is bit-identical to what the serial aggregation computes.
 //
-// It is both the serial count pushdown BELOW the parallel-scan threshold (where the
-// morsel-parallel [ParallelCountScan] declines) and the count pushdown when the
-// parallel path is disabled — a full O(N) scan just to count is never necessary.
+// The planner tries it before the morsel-parallel [ParallelCountScan] at every
+// graph size (rmp #3192), so the O(1) read answers whenever the counter is exact.
+//
+// # Parallel fallback walk
+//
+// When the counter declines, Init walks every live node. Above the parallel-scan
+// threshold the planner attaches a [ParallelCountScan] builder through
+// [AllNodesCountScan.SetParallelWalk], and the walk is delegated to it: the same
+// [ParallelGovernor], the same morsel source, and the same [collectNodeIDs]
+// budget logic as the standalone parallel count (rmp #3195). Without a builder —
+// below the threshold, or with the parallel path disabled — the walk stays serial.
 //
 // # Db-hits
 //
@@ -32,19 +40,25 @@ package exec
 //
 // # Bounded resources
 //
-// No goroutines, no channels, no per-node allocation. The count is read once in
-// Init; Next emits a single row from a fixed backing buffer. Since rmp #2777 the
-// struct also carries one int64 of db-hits accounting, written once per Init.
+// The O(1) path and the serial walk spawn no goroutines and allocate nothing per
+// node. The count is read once in Init; Next emits a single row from a fixed
+// backing buffer. Since rmp #2777 the struct also carries one int64 of db-hits
+// accounting, written once per Init. The parallel walk builds one
+// [ParallelCountScan] per walk and drives it to completion and Close inside Init,
+// so its workers and its governor registration never outlive Init.
 //
 // # Concurrency contract
 //
 // AllNodesCountScan is NOT safe for concurrent use (the caller drives
-// Init/Next/Close from a single goroutine). Init reads the live-order counter,
+// Init/Next/Close from a single goroutine). The parallel walk's workers are
+// private to one Init and joined before it returns. Init reads the live-order counter,
 // which the read-path driver observes under the graph's visibility barrier, so the
 // count reflects a consistent snapshot.
 
 import (
 	"context"
+	"errors"
+	"fmt"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
@@ -77,11 +91,23 @@ type AllNodesCountScan struct {
 	// FALLBACK walk consumed — see [AllNodesCountScan.storageAccesses].
 	hits    int64
 	emitted bool
+	// parallel builds the [ParallelCountScan] the fallback walk delegates to;
+	// nil keeps the walk serial. See [AllNodesCountScan.SetParallelWalk].
+	parallel func() *ParallelCountScan
 }
 
 // NewAllNodesCountScan creates an AllNodesCountScan over g.
 func NewAllNodesCountScan(g nodeWalker) *AllNodesCountScan {
 	return &AllNodesCountScan{g: g}
+}
+
+// SetParallelWalk makes the fallback walk run through the [ParallelCountScan]
+// that build returns, instead of serially (rmp #3195). Init calls build only when
+// the counter declines, once per fallback walk, so the O(1) path never pays for
+// it. The returned scan must count the same node source as this operator. A nil
+// build restores the serial walk. Call it before Init.
+func (op *AllNodesCountScan) SetParallelWalk(build func() *ParallelCountScan) {
+	op.parallel = build
 }
 
 // Init reads the live-node count once. It prefers the O(1) direct counter when g
@@ -106,6 +132,9 @@ func (op *AllNodesCountScan) Init(ctx context.Context) error {
 	}
 	// Fallback: count live node IDs by a single walk. Identical result, O(N) once.
 	metrics.IncCounter(metricAllNodesCountFallback, 1)
+	if op.parallel != nil {
+		return op.parallelWalk(ctx)
+	}
 	// The walk honours ctx cancellation every 4096 nodes, matching AllNodesScan.
 	var n int64
 	var cancelled bool
@@ -130,6 +159,57 @@ func (op *AllNodesCountScan) Init(ctx context.Context) error {
 	return nil
 }
 
+// parallelWalk counts the live nodes through a fresh [ParallelCountScan], driven
+// to its single row and closed before it returns, so no worker and no governor
+// registration outlives Init. A fresh scan per walk keeps no state, an Init
+// error included, across re-Inits.
+//
+// The db-hits charge is the node references the scan's workers consumed, which is
+// the figure the serial walk charges for the same nodes. The scan's own serial
+// plan, taken at a one-worker budget, is never built under PROFILE (cypher's
+// withSerialPlan), so on the only runs that read the figure it is always the
+// workers that walked.
+func (op *AllNodesCountScan) parallelWalk(ctx context.Context) error {
+	par := op.parallel()
+	var (
+		row Row
+		n   int64
+	)
+	err := par.Init(ctx)
+	if err == nil {
+		var ok bool
+		ok, err = par.Next(&row)
+		switch {
+		case err != nil:
+		case !ok || len(row) != 1:
+			err = errors.New("exec: AllNodesCountScan parallel walk emitted no count row")
+		default:
+			iv, isInt := row[0].(expr.IntegerValue)
+			if !isInt {
+				err = fmt.Errorf("exec: AllNodesCountScan parallel walk emitted %T, want IntegerValue", row[0])
+			}
+			n = int64(iv)
+		}
+	}
+	cerr := par.Close()
+	// Charged before any error check, as the serial walk charges a cancelled walk:
+	// the references were read whether or not the walk completed. ACCUMULATED, as
+	// [storageAccessCounter] specifies a whole-lifetime figure.
+	op.hits += par.storageAccesses()
+	if cxErr := ctx.Err(); cxErr != nil {
+		// The serial walk's cancellation error, unwrapped, whichever arm ran.
+		return cxErr
+	}
+	if err != nil {
+		return err
+	}
+	if cerr != nil {
+		return cerr
+	}
+	op.count = n
+	return nil
+}
+
 // storageAccesses reports the node references this leaf actually read. It
 // implements the storageAccessCounter marker in profile.go, so PROFILE renders a
 // MEASURED figure here instead of the "?" this operator printed until rmp #2777.
@@ -147,7 +227,8 @@ func (op *AllNodesCountScan) Init(ctx context.Context) error {
 //     reported a measured 0; user decision D4 adopted the per-read charge once the
 //     source confirmed it.
 //   - On the FALLBACK — the counter declines and Init walks WalkNodeIDs — it is
-//     one per node id the walk consumed. That is the same figure the equivalent
+//     one per node id the walk consumed, serially or by the parallel walk's
+//     workers ([AllNodesCountScan.parallelWalk]). That is the same figure the equivalent
 //     [AllNodesScan] reports for the same work, since that leaf's [StorageRecordScan]
 //     contract charges one node reference per emitted row and a bare scan emits one
 //     row per live node. The two are asserted EQUAL on the same graph by
@@ -179,7 +260,8 @@ func (op *AllNodesCountScan) Init(ctx context.Context) error {
 // maintains in order to produce the count itself, so this is the first shape
 // [storageAccessCounter]'s admission rule allows — the counter ALREADY EXISTS for
 // the operator's own reasons — and there is no per-record increment anywhere. The
-// fast path adds one increment per Init, never per record.
+// fast path adds one increment per Init, never per record. The parallel walk
+// reads [ParallelCountScan]'s own per-morsel counter once, after its workers join.
 //
 // Init does NOT reset it, which is [storageAccessCounter]'s documented contract.
 func (op *AllNodesCountScan) storageAccesses() int64 { return op.hits }
