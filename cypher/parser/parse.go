@@ -387,8 +387,8 @@ var errParserBailed = errors.New("parser: first stage did not accept")
 // [bailErrorStrategy].
 //
 // It returns the parse tree when the statement parsed with no diagnostic at all
-// — the fast path, which never constructs the default strategy, never re-lexes
-// and never runs the second stage. Otherwise it returns either a lexical
+// — the fast path, which never constructs the default strategy and never runs
+// the second stage. Otherwise it returns either a lexical
 // diagnostic, which the bail cannot affect because the whole input is lexed
 // before the parser is created, or [errParserBailed], which says only that the
 // caller must ask [parseDiagnostic] what went wrong.
@@ -396,9 +396,18 @@ var errParserBailed = errors.New("parser: first stage did not accept")
 // A parse that did not accept returns no tree. It leaves one, with exceptions
 // stamped on its contexts, and it is never walked.
 func parseAccepting(normalized string) (gen.IScriptContext, error) {
+	tree, _, err := parseAcceptingStream(normalized)
+	return tree, err
+}
+
+// parseAcceptingStream is [parseAccepting] that also returns the filled token
+// stream, so that [ParseStatement] can hand it to [parseDiagnostic] when the
+// first stage bails. The stream is non-nil exactly when err is
+// [errParserBailed].
+func parseAcceptingStream(normalized string) (gen.IScriptContext, *antlr.CommonTokenStream, error) {
 	stream, lexErrListener := lexNormalized(normalized)
 	if len(lexErrListener.errs) > 0 {
-		return nil, lexErrListener.errs[0]
+		return nil, nil, lexErrListener.errs[0]
 	}
 
 	p := gen.NewCypherParser(stream)
@@ -415,38 +424,45 @@ func parseAccepting(normalized string) (gen.IScriptContext, error) {
 	// an antlr abort from a genuine antlr4-go v4.13.1 panic (see
 	// [bailErrorStrategy]), and the first stage does not need to know. Both mean
 	// the same thing and take the same action — [parseDiagnostic] reproduces
-	// whichever it was, because it is the unchanged pre-change code running over
-	// the same text.
+	// whichever it was, because it is the unchanged pre-change parse running over
+	// the same tokens.
 	tree, panicErr := recoverParseScript(p)
 	if panicErr != nil || handler.bailed {
-		return nil, errParserBailed
+		return nil, stream, errParserBailed
 	}
-	return tree, nil
+	return tree, nil, nil
 }
 
-// parseDiagnostic is the SECOND stage: the front end exactly as it stood before
-// two-stage parsing, from a FRESH input stream, lexer and token stream.
+// parseDiagnostic is the SECOND stage: the parse exactly as it stood before
+// two-stage parsing, over the token stream the first stage filled.
 //
-// The stream is rebuilt rather than rewound. The first stage's parser consumed
-// from it, so it cannot simply be handed over; antlr4-go's
-// CommonTokenStream.Seek(0) would rewind it exactly — lazyInit is a no-op once
-// the stream is initialised, and adjustSeekIndex(0) reproduces what Fill's setup
-// left — so this is a CHOICE, not a necessity. It is made because a fresh stream
-// makes this function literally the pre-change code, which is what the
-// byte-identical-diagnostics obligation rests on. Reusing the filled stream
-// would delete one input stream, one lexer, one lex and one ERRCHAR pass per
-// failing statement, and is recorded as a follow-up rather than folded in here.
+// The stream is REWOUND, not rebuilt (rmp #2853). The first stage's parser
+// consumed from it, and Seek(0) undoes exactly that, as read in antlr4-go
+// v4.13.1 (common_token_stream.go):
 //
-// It runs only when [parseAccepting] did not accept, so every diagnostic
-// [ParseStatement] returns — its type, Message, Line, Column, OffendingToken
-// and Expected set, and the order the three sources are checked in — is
-// produced by this function, which is the unchanged code. The error path costs
-// one extra lex and one extra parse; the accepting path costs neither.
-func parseDiagnostic(normalized string) (gen.IScriptContext, error) {
-	stream, lexErrListener := lexNormalized(normalized)
-	if len(lexErrListener.errs) > 0 {
-		return nil, lexErrListener.errs[0]
-	}
+//   - Fill ran lazyInit, whose setup is Sync(0) followed by
+//     index = adjustSeekIndex(0), and then fetched every token up to EOF.
+//   - Seek(0) runs lazyInit, a no-op because index is no longer -1, then sets
+//     index = adjustSeekIndex(0) = NextTokenOnChannel(0, channel). Sync is a
+//     no-op over a filled stream, so that is the index setup left.
+//   - The stream holds no other cursor state: channel, tokenSource, tokens and
+//     fetchedEOF are not written by a parse. The parser writes no token either —
+//     the only Token mutator in the runtime, SetTokenIndex, runs in fetch, and
+//     an error strategy's conjured token is a new object, never a stream token.
+//   - NewCypherParser does NOT rewind: SetTokenStream calls reset while the
+//     parser's input is still nil, so the Seek below is required.
+//
+// The lexer is not re-run, so the first stage's lexical outcome stands: it was
+// empty, because a lexical diagnostic returns before the parser is created.
+// Every diagnostic [ParseStatement] returns from here — its type, Message,
+// Line, Column, OffendingToken and Expected set — is therefore produced by the
+// same default-strategy parse over the same token sequence as before, which is
+// what TestParseErrorsUnchanged and TestBailStageAgreesWithFullPass pin.
+//
+// Rewinding saves, per failing statement, one input stream (a []rune copy of
+// the whole query), one lexer, one lex pass and one ERRCHAR pass.
+func parseDiagnostic(stream *antlr.CommonTokenStream) (gen.IScriptContext, error) {
+	stream.Seek(0)
 
 	parseErrListener := &errorListener{}
 	p := gen.NewCypherParser(stream)
@@ -457,11 +473,6 @@ func parseDiagnostic(normalized string) (gen.IScriptContext, error) {
 	tree, panicErr := recoverParseScript(p)
 	if panicErr != nil {
 		return nil, panicErr
-	}
-
-	// Report lex errors first.
-	if len(lexErrListener.errs) > 0 {
-		return nil, lexErrListener.errs[0]
 	}
 	if len(parseErrListener.errs) > 0 {
 		return nil, parseErrListener.errs[0]
@@ -528,16 +539,16 @@ func ParseStatement(query string) (ast.Query, PlanMode, error) {
 
 	// Two-stage parse. The first stage bails at the first sign of trouble and
 	// so pays nothing for the recovery machinery a statement that parses never
-	// needs; the second reproduces every diagnostic by re-parsing under the
-	// default strategy. See [bailErrorStrategy], [parseAccepting] and
+	// needs; the second reproduces every diagnostic by re-parsing the same,
+	// rewound token stream under the default strategy. See [bailErrorStrategy], [parseAccepting] and
 	// [parseDiagnostic].
-	tree, err := parseAccepting(query)
+	tree, stream, err := parseAcceptingStream(query)
 	if errors.Is(err, errParserBailed) {
 		// The first stage rejected the statement but says nothing about why.
 		// Everything the caller sees from here — including the case where the
 		// full pass finds no diagnostic at all and its tree is walked, exactly
 		// as the pre-change code walked it — comes from the second stage.
-		tree, err = parseDiagnostic(query)
+		tree, err = parseDiagnostic(stream)
 	}
 	if err != nil {
 		return nil, PlanModeNone, err
