@@ -8,7 +8,7 @@ package cypher_test
 // auto-parameterisation anywhere in cypher/. So two statements differing only in
 // an inlined literal are two distinct entries: a workload that inlines literals
 // instead of binding parameters misses on EVERY statement and additionally churns
-// the 1024-entry LRU. Both Memgraph and Neo4j strip literals before keying.
+// the 1024-entry cache. Both Memgraph and Neo4j strip literals before keying.
 //
 // #2393 is explicitly measurement-first: the size of the win is unquantified and
 // must not be assumed, so this benchmark measures the miss/hit ratio BEFORE any
@@ -21,7 +21,7 @@ package cypher_test
 // are interleaved by `go test -bench` rather than compared across sessions.
 //
 // The miss arm cycles through planCacheLiteralVariants distinct texts, which must
-// EXCEED DefaultPlanCacheCapacity (1024): with more distinct texts than the LRU
+// EXCEED DefaultPlanCacheCapacity (1024): with more distinct texts than the cache
 // holds, a text is always evicted before it comes round again, so every lookup is
 // a genuine miss. With fewer, the arm would silently become a hit arm — the kind
 // of harness bug that makes a measurement meaningless.

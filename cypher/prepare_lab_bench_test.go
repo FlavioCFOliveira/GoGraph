@@ -30,7 +30,7 @@ package cypher
 //     parser's output, completing the front-end stage ladder that
 //     cypher/parser/stage_bench_test.go starts.
 //
-// compilePlanCacheEntry publishes into the LRU on every iteration, which after
+// compilePlanCacheEntry publishes into the cache on every iteration, which after
 // the first is a hitting loadOrStore that returns the existing entry and drops
 // the one just built. The build itself is done in full every time, so the
 // number is a genuine cold compile, not an amortised one.

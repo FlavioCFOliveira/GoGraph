@@ -478,7 +478,7 @@ Plan-cache event counters (no latency dimension; incremented as raw counters):
 | ----------------------------------- | ----------------------------------------------- |
 | `cypher.plan_cache.hits`            | Cached plan returned without re-planning.        |
 | `cypher.plan_cache.misses`          | Cache miss — plan compiled from scratch.         |
-| `cypher.plan_cache.evictions`       | Entry evicted from the bounded LRU plan cache.   |
+| `cypher.plan_cache.evictions`       | Entry evicted from the bounded plan cache (S3-FIFO per shard; one per install at capacity). |
 | `cypher.plan_cache.invalidations`   | Entry invalidated by a schema change (DDL).      |
 
 CSR pair-cache events (`cypher/csr_pair_cache.go`). The cache holds derived

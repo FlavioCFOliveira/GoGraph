@@ -32,7 +32,7 @@
 // # Plan cache
 //
 // Engine caches parsed and translated logical plans together with the
-// semantic-analysis verdict in a bounded LRU keyed by the query string. The
+// semantic-analysis verdict in a bounded cache keyed by the query string. The
 // cached entry is a *planCacheEntry; the physical build step runs per
 // Engine.Run call so that per-call executor state is fresh. Semantically
 // invalid queries are also cached (with the typed error) so that repeated
@@ -40,11 +40,12 @@
 //
 // The default capacity is [DefaultPlanCacheCapacity] (1024 entries). Configure
 // a different bound via [EngineOptions.PlanCacheCapacity] and the [NewEngineWithOptions]
-// constructor. Eviction is least-recently-used WITHIN EACH SHARD of the
-// sharded cache — there is no single global recency order, so the entry
-// dropped at capacity is the least-recently-used one of the shard the new key
-// hashes to, which may be more recently used than an entry in another shard.
-// The declared capacity remains an exact bound on the TOTAL number of entries.
+// constructor. Eviction is S3-FIFO WITHIN EACH SHARD of the sharded cache: a
+// new query text enters a small FIFO and is dropped from it unless it is reused,
+// so texts executed once do not displace the plans a workload repeats. The
+// entry dropped at capacity is chosen by the queues of the shard the new key
+// hashes to alone, never by another shard's. The declared capacity remains an
+// exact bound on the TOTAL number of entries.
 // Eviction emits the cypher.plan_cache.evictions counter on the global metrics
 // surface; hits and misses are reported under cypher.plan_cache.hits and
 // cypher.plan_cache.misses.
@@ -53,7 +54,7 @@
 //
 // Engine is safe for concurrent use. Each Run call creates an independent
 // physical operator tree. The plan cache is SHARDED: each shard owns its own
-// mutex, LRU list and map, so lookups of query texts that hash to different
+// mutex, S3-FIFO queues and map, so lookups of query texts that hash to different
 // shards proceed concurrently and only same-shard lookups serialise. Every
 // field of the cached *planCacheEntry that the cache itself publishes is
 // written before it is installed and never again, so callers operate on the

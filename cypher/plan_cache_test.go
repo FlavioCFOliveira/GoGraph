@@ -12,13 +12,11 @@ func newTestEntry(tag string) *planCacheEntry { return &planCacheEntry{plan: nil
 // TestPlanCache_HitMissEviction pins the hit / miss / eviction contract of ONE
 // shard.
 //
-// DELIBERATE CHANGE (rmp #2852): the cache is sharded, so there is no longer a
-// single global LRU order and "the least recently used entry" is only defined
-// WITHIN a shard. The three-key eviction order this test asserts is therefore
-// driven through an explicitly single-shard cache, which is exactly the scope
-// the contract now has. The cross-shard invariants that replaced the global
-// ones — an exact total bound, a clamped shard count, per-shard recency — are
-// asserted in plan_cache_shard_test.go.
+// The cache is sharded (rmp #2852) and evicts by S3-FIFO per shard (rmp #3047),
+// so an eviction order is only defined WITHIN a shard. The three-key eviction
+// order this test asserts is therefore driven through an explicitly single-shard
+// cache. The cross-shard invariants — an exact total bound, a clamped shard
+// count, per-shard eviction order — are asserted in plan_cache_shard_test.go.
 func TestPlanCache_HitMissEviction(t *testing.T) {
 	t.Parallel()
 	c := newPlanCacheWithShards(3, 1)
@@ -45,15 +43,16 @@ func TestPlanCache_HitMissEviction(t *testing.T) {
 		t.Fatalf("Len = %d; want 3", c.Len())
 	}
 
-	// Insert one more — must evict the LRU. Touch "a" first so the
-	// expected victim is "b" (least recently used).
+	// Insert one more — must evict one entry. "a" is hit a second time, so the
+	// eviction promotes it to the main queue and the victim is "b", the oldest
+	// key not reused.
 	c.get("a")
 	c.loadOrStore("d", newTestEntry("d"))
 	if c.Len() != 3 {
 		t.Fatalf("Len after eviction = %d; want 3", c.Len())
 	}
 	if _, ok := c.get("b"); ok {
-		t.Fatalf("LRU eviction did not drop 'b'")
+		t.Fatalf("eviction did not drop 'b'")
 	}
 	for _, k := range []string{"a", "c", "d"} {
 		if _, ok := c.get(k); !ok {

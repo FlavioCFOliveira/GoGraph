@@ -5,12 +5,12 @@ import (
 	"testing"
 )
 
-// TestPlanCache_LargeChurn_LRUEviction drives 1 000 000 distinct
+// TestPlanCache_LargeChurn_Eviction drives 1 000 000 distinct
 // query strings through a small cache and verifies the cache never
-// exceeds its configured capacity. This exercises the LRU eviction
+// exceeds its configured capacity. This exercises the eviction
 // path at scale, confirming the data structure does not leak entries
 // or grow unboundedly under continuous churn.
-func TestPlanCache_LargeChurn_LRUEviction(t *testing.T) {
+func TestPlanCache_LargeChurn_Eviction(t *testing.T) {
 	t.Parallel()
 	const (
 		capacity = 10
