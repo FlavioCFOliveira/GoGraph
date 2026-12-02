@@ -66,7 +66,7 @@ package lpg
 // A released id is then exactly what recovery makes of an aborted transaction's
 // ids: a hole below the shard's high-water mark, which is never lowered, so no
 // id is issued twice and every WAL id reservation stays valid. Unplace frees the
-// reverse-table page a release empties and shrinks the forward map once enough
+// reverse-table page a release empties and shrinks the key index once enough
 // keys are gone ([graph.Mapper.Unplace]).
 //
 // The node counts read the mapper and the tombstone bitmap at different moments

@@ -83,7 +83,7 @@ func (m *Mapper[N]) LoadFrom(entries []MapperEntry[N], next *[MapperShards]uint6
 	for i := range m.shards {
 		s := &m.shards[i]
 		s.mu.RLock()
-		empty := len(s.forward) == 0 && len(s.reverse) == 0 && s.tailLen == 0 && s.next == 0
+		empty := s.indexedLocked() == 0 && len(s.reverse) == 0 && s.tailLen == 0 && s.next == 0
 		s.mu.RUnlock()
 		if !empty {
 			return ErrMapperNotEmpty
@@ -125,7 +125,7 @@ func (m *Mapper[N]) LoadFrom(entries []MapperEntry[N], next *[MapperShards]uint6
 	}
 
 	// For every shard, sort by intra-index, assert uniqueness, then commit
-	// forward/reverse in one shot, materialising reverse only to the highest
+	// the key index and reverse in one shot, materialising reverse only to the highest
 	// restored index + 1 with holes for the gaps.
 	for shardIdx := range buckets {
 		bucket := buckets[shardIdx]
@@ -149,19 +149,19 @@ func (m *Mapper[N]) LoadFrom(entries []MapperEntry[N], next *[MapperShards]uint6
 		s.mu.Lock()
 		top := bucket[len(bucket)-1].intra + 1
 		s.reverse = make([]N, 0, top)
-		s.forward = make(map[N]NodeID, len(bucket))
+		m.rebuildIndexLocked(s, keyIndexGroupsFor(len(bucket)))
 		for i, ie := range bucket {
 			if i > 0 && ie.intra == bucket[i-1].intra {
 				s.mu.Unlock()
 				return fmt.Errorf("%w: shard %d duplicate intra index %d", ErrMapperEntryCorrupted, shardIdx, ie.intra)
 			}
-			if _, dup := s.forward[ie.key]; dup {
+			if _, dup := m.lookupLocked(s, uint64(shardIdx), ie.key); dup {
 				s.mu.Unlock()
 				return fmt.Errorf("%w: shard %d duplicate key", ErrMapperEntryCorrupted, shardIdx)
 			}
 			s.growToLocked(ie.intra)
 			s.reverse = append(s.reverse, ie.key)
-			s.forward[ie.key] = packNodeID(uint64(shardIdx), ie.intra)
+			m.indexKeyLocked(s, uint64(shardIdx), ie.key, ie.intra)
 		}
 		s.next = max(hw, top)
 		s.mu.Unlock()
@@ -254,7 +254,7 @@ func (m *Mapper[N]) PlaceUnborn(k N, id NodeID) (placed bool, err error) {
 	s := &m.shards[shardIdx]
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if cur, ok := s.forward[k]; ok {
+	if cur, ok := m.lookupLocked(s, shardIdx, k); ok {
 		if cur == id {
 			return false, nil
 		}
@@ -276,7 +276,7 @@ func (m *Mapper[N]) PlaceUnborn(k N, id NodeID) (placed bool, err error) {
 	} else {
 		s.bindAtLocked(idx, k)
 	}
-	s.bindForwardLocked(k, id)
+	m.indexKeyLocked(s, shardIdx, k, idx)
 	s.next = max(s.next, idx+1)
 	return true, nil
 }
@@ -291,9 +291,8 @@ func (m *Mapper[N]) PlaceUnborn(k N, id NodeID) (placed bool, err error) {
 // returned: holes at the end of the shard's reverse table are cut and the
 // capacity they leave is given back, a page of the shard's tail that binds
 // nothing any more is freed (keys interned after such a cut start the tail, so
-// the cut indices never take memory again; rmp #3121), and the forward map is
-// rebuilt once the keys deleted from it since it was built outnumber the keys it
-// holds, because a Go map never shrinks on delete. These costs are amortised
+// the cut indices never take memory again; rmp #3121), and the key index is
+// rebuilt smaller once it is less than an eighth full. These costs are amortised
 // over the deletions that cause them.
 //
 // Safe for concurrent use.
@@ -302,9 +301,12 @@ func (m *Mapper[N]) Unplace(k N, id NodeID) bool {
 	s := &m.shards[shardIdx]
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if cur, ok := s.forward[k]; !ok || cur != id {
+	if cur, ok := m.lookupLocked(s, shardIdx, k); !ok || cur != id {
 		return false
 	}
+	// The index entry goes first: removing it rehashes the keys it shifts,
+	// which reads them from the slots, k's own included until it is cleared.
+	m.unindexKeyLocked(s, k, idx)
 	if idx >= uint64(len(s.reverse)) {
 		if !s.unplaceTailLocked(idx) {
 			return false
@@ -316,16 +318,6 @@ func (m *Mapper[N]) Unplace(k N, id NodeID) bool {
 		if idx == uint64(len(s.reverse))-1 {
 			s.trimTrailingHolesLocked()
 		}
-	}
-	delete(s.forward, k)
-	s.forwardDeletes++
-	if s.forwardDeletes >= 64 && s.forwardDeletes >= len(s.forward) {
-		rebuilt := make(map[N]NodeID, len(s.forward))
-		for k, v := range s.forward {
-			rebuilt[k] = v
-		}
-		s.forward = rebuilt
-		s.forwardDeletes = 0
 	}
 	return true
 }

@@ -3,6 +3,7 @@ package graph
 import (
 	"fmt"
 	"hash/fnv"
+	"hash/maphash"
 	"sync"
 	"sync/atomic"
 	"unsafe"
@@ -94,6 +95,10 @@ type Mapper[N comparable] struct {
 	// dominated per-row cost. kind is set once in NewMapper and never mutated,
 	// so concurrent reads in shardFor are race-free.
 	kind keyKind
+	// seed keys the hash of every shard's [keyIndex]. Drawn once in NewMapper
+	// and never written again, so concurrent readers race on nothing. It does
+	// not affect any NodeID, shard choice or walk order.
+	seed maphash.Seed
 	// reserver is the installed id reserver ([Mapper.SetIDReserver]), nil when
 	// none is installed: a WAL-less mapper interns without limit (WAL v2 step 4).
 	reserver atomic.Pointer[idReserverRef]
@@ -212,13 +217,21 @@ func (m *Mapper[N]) shardFor(k N) uint64 {
 }
 
 // mapperShard is one of the independently locked stripes of a Mapper.
-// The forward map answers Intern; the reverse slice answers Resolve.
+// The reverse slots (reverse and the tail) hold each key once and answer
+// Resolve; the index answers Intern and Lookup by pointing into them.
 type mapperShard[N comparable] struct {
-	forward map[N]NodeID
-	// forwardDeletes counts keys deleted from forward since it was last built,
-	// so [Mapper.Unplace] can rebuild it once the deletions outnumber its
-	// entries: a Go map never shrinks on delete (rmp #3119).
-	forwardDeletes int
+	// index maps a key to the intra index of the slot that holds it, without a
+	// second copy of the key (rmp #2404; see [keyGroup]). Its length is a power
+	// of two. Nil while the shard indexes no key, so an empty shard allocates
+	// nothing (rmp #3168).
+	index []keyGroup
+	// indexed is the number of keys in index, and dead the number of its
+	// tombstones. Both fit 32 bits: a key whose intra index does not goes to
+	// overflow instead.
+	indexed, dead uint32
+	// overflow holds the keys whose intra index does not fit an index slot
+	// (above math.MaxUint32). Nil in every shard that has not issued 2^32 ids.
+	overflow map[N]NodeID
 	// reverse is indexed by intra-shard index. A HOLE — an index below next
 	// that names no key (an id never born, restored by [Mapper.LoadFrom]) —
 	// holds the zero value and has its bit set in holes.
@@ -493,11 +506,11 @@ func (s *mapperShard[N]) trimTrailingHolesLocked() {
 
 // NewMapper returns a fresh, empty Mapper ready for concurrent use.
 func NewMapper[N comparable]() *Mapper[N] {
-	// Each shard's forward map stays nil until the shard interns its first key,
-	// under the shard's write lock (see [mapperShard.bindForwardLocked]); a nil
-	// map reads as empty. Allocating all of them here cost every Mapper about
-	// 12 KB before it held a single key (rmp #3168).
-	return &Mapper[N]{kind: detectKeyKind[N]()}
+	// Each shard's key index stays nil until the shard interns its first key,
+	// under the shard's write lock (see [Mapper.indexKeyLocked]); a nil index
+	// reads as empty. Allocating all of them here cost every Mapper about 12 KB
+	// before it held a single key (rmp #3168).
+	return &Mapper[N]{kind: detectKeyKind[N](), seed: maphash.MakeSeed()}
 }
 
 // Reserve pre-allocates interning capacity for an expected total of n
@@ -523,15 +536,12 @@ func (m *Mapper[N]) Reserve(n int) {
 	for i := range m.shards {
 		s := &m.shards[i]
 		s.mu.Lock()
-		// Only grow: never discard already-interned state. A map cannot be
-		// shrunk in place, and the reverse slice is grown via a capacity-
-		// preserving reallocation when it is still smaller than the hint.
-		if len(s.forward) < perShard {
-			grown := make(map[N]NodeID, perShard)
-			for k, v := range s.forward {
-				grown[k] = v
-			}
-			s.forward = grown
+		// Only grow: never discard already-interned state. The key index is
+		// rebuilt at the hinted size when it is smaller, and the reverse slice
+		// is grown via a capacity-preserving reallocation when it is still
+		// smaller than the hint.
+		if want := keyIndexGroupsFor(perShard); len(s.index) < want {
+			m.rebuildIndexLocked(s, want)
 		}
 		if cap(s.reverse) < perShard {
 			grown := make([]N, len(s.reverse), perShard)
@@ -589,7 +599,7 @@ func (m *Mapper[N]) InternNewHook(k N, onCreate func(NodeID)) (id NodeID, create
 	s := &m.shards[shardIdx]
 
 	s.mu.RLock()
-	id, ok := s.forward[k]
+	id, ok := m.lookupLocked(s, shardIdx, k)
 	s.mu.RUnlock()
 	if ok {
 		return id, false
@@ -616,7 +626,7 @@ func (m *Mapper[N]) internSlowNew(s *mapperShard[N], shardIdx uint64, k N) (Node
 func (m *Mapper[N]) internSlowHook(s *mapperShard[N], shardIdx uint64, k N, onCreate func(NodeID)) (NodeID, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if id, ok := s.forward[k]; ok {
+	if id, ok := m.lookupLocked(s, shardIdx, k); ok {
 		return id, false
 	}
 	// The new key takes the shard's high-water mark. It equals len(reverse)
@@ -637,7 +647,7 @@ func (m *Mapper[N]) internSlowHook(s *mapperShard[N], shardIdx uint64, k N, onCr
 		s.bindAtLocked(idx, k)
 	}
 	s.next = idx + 1
-	s.bindForwardLocked(k, id)
+	m.indexKeyLocked(s, shardIdx, k, idx)
 	if onCreate != nil {
 		onCreate(id)
 	}
@@ -654,7 +664,7 @@ func (m *Mapper[N]) Lookup(k N) (NodeID, bool) {
 	shardIdx := m.shardFor(k)
 	s := &m.shards[shardIdx]
 	s.mu.RLock()
-	id, ok := s.forward[k]
+	id, ok := m.lookupLocked(s, shardIdx, k)
 	s.mu.RUnlock()
 	return id, ok
 }
