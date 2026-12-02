@@ -12,8 +12,8 @@ package sim
 //
 // # The inventory, and why it is not a name pattern
 //
-// There are 58 such entry points, not the "about 35" the gap was filed as and
-// not the 53 a `...Ctx` name search finds. Enumerating on the NAME misses five,
+// There are 59 such entry points, not the "about 35" the gap was filed as and
+// not the 53 a `...Ctx` name search finds. Enumerating on the NAME misses six,
 // and they are not marginal:
 //
 //   - [search.KShortestPathsLooplessCtxWithOpts] is THE implementation. Both
@@ -22,6 +22,8 @@ package sim
 //     three that can return a partial result beside its error.
 //   - [centrality.PageRanker.Run] is a METHOD, and one of only two genuinely
 //     independent implementations in the whole surface (see below).
+//     [centrality.PageRanker.RunFrom], its warm-started form, is a second
+//     method with no counterpart (rmp #3064).
 //   - [search.AStarInto], [search.BellmanFordInto] and [search.DijkstraInto] are
 //     the zero-allocation primitives, each taking a context as its first
 //     parameter and each with no non-Ctx sibling.
@@ -34,7 +36,7 @@ package sim
 //
 // One more name-shaped assumption fails for a different reason:
 // [search.DiameterCtx] spawns worker goroutines without carrying "Parallel" in
-// its name, so scoping the teardown arm by name would have missed it. Nine rows
+// its name, so scoping the teardown arm by name would have missed it. Ten rows
 // spawn goroutines and the table marks each of them explicitly rather than
 // inferring it.
 //
@@ -71,8 +73,8 @@ package sim
 //
 //   - `errors.Is`, NEVER `==`. Four centrality entry points wrap the context
 //     error ([centrality.ClosenessCtx], [centrality.HarmonicCtx],
-//     [centrality.EigenvectorCtx], [centrality.KatzCtx]); the other 54 return it
-//     raw. An identity comparison would pass 54 rows and fail exactly those four.
+//     [centrality.EigenvectorCtx], [centrality.KatzCtx]); the other 55 return it
+//     raw. An identity comparison would pass 55 rows and fail exactly those four.
 //     Note also that roughly forty godoc clauses across these packages claim
 //     "wrapped ctx.Err()" and do NOT wrap: build assertions from the poll site,
 //     never from the doc.
@@ -115,8 +117,9 @@ package sim
 //
 // The task this file implements was written on the premise that the `Ctx` form
 // might be "a divergent code path". Reading the five packages inverts that. Of
-// the 58 rows, 54 have a counterpart to compare against at all (the three
-// `*Into` primitives and [search.KShortestPathsLooplessCtxWithOpts] have none),
+// the 59 rows, 54 have a counterpart to compare against at all (the three
+// `*Into` primitives, [search.KShortestPathsLooplessCtxWithOpts] and
+// [centrality.PageRanker.RunFrom] have none),
 // and for 52 of those 54 it is the NON-Ctx form that is the wrapper — its whole
 // body is a tail-call to the context-aware form with [context.Background] — so a
 // bitwise difference is impossible by construction and the arm is a structural
@@ -225,7 +228,7 @@ package sim
 //     nil error under that fake. A counted mid-run arm built on it would assert
 //     Canceled and receive nil, and would have been a clause that cannot fail.
 //
-//   - THE TEARDOWN ARM PROVES NO LEAK, NOT PROMPT JOINING. Nine rows start
+//   - THE TEARDOWN ARM PROVES NO LEAK, NOT PROMPT JOINING. Ten rows start
 //     goroutines. [TestSearchCtxCancel_NoGoroutineLeak] drives them all under
 //     both regimes inside [goleak], which proves the pools do not leak
 //     indefinitely. It does NOT prove they are joined before the call returns:
@@ -259,10 +262,10 @@ package sim
 //     indistinguishable to this family.
 //
 //   - THE FIXTURES ARE SMALL BY DESIGN, WHICH BOUNDS WHAT THE ARMS SEE. Each is a
-//     few tens of nodes, so the whole 58-way sweep costs ~10-25 ms and runs on the
+//     few tens of nodes, so the whole 59-way sweep costs ~10-25 ms and runs on the
 //     search battery's cadence. That is enough for the pre-cancelled regime
 //     wherever the entry point polls before doing work, which after rmp #2593 is
-//     all 58. A poll that exists only behind a 4096-unit stride is still not
+//     all 59. A poll that exists only behind a 4096-unit stride is still not
 //     reached, and reaching it is a mid-run question, not a pre-cancelled one.
 //     Sizing up is not free either:
 //     [search.FloydWarshallCtx] alone costs ~9.6 s at MaxNodeID 4352.
@@ -602,7 +605,7 @@ func ctxSample(s string) string {
 // ---------------------------------------------------------------------------
 
 // Fixture size bounds. Every one is small and fixed: the digests of the
-// all-pairs entry points are quadratic in the node count, and the whole 58-way
+// all-pairs entry points are quadratic in the node count, and the whole 59-way
 // sweep runs on the search battery's cadence, so the fixtures are sized for
 // cheapness and for guaranteeing a NON-DEGENERATE answer (see [ctxFixtures]),
 // not for reaching size-gated inner poll strides.
@@ -617,7 +620,7 @@ const (
 	ctxFixWeightMax = 9
 )
 
-// ctxFixtures is the complete, deterministic input set the 58 entry points are
+// ctxFixtures is the complete, deterministic input set the 59 entry points are
 // driven over. It is built once per family invocation by [newCtxFixtures].
 //
 // Every graph fixture is chosen so that the entry points reading it return a
@@ -1525,6 +1528,25 @@ func ctxEntries() []ctxEntry {
 			},
 			twin: func(f *ctxFixtures) (string, error) {
 				v, it, err := centrality.PageRankCtx(context.Background(), f.dir, centrality.DefaultPageRankOptions())
+				return ctxFloats(v) + "/" + strconv.Itoa(it), err
+			},
+		},
+		{
+			// PageRanker.RunFrom is Run warm-started from a prior rank vector
+			// (a734de53). The prior here is non-uniform and has mass on live
+			// nodes, so the row drives the WARM path rather than the nil/no-mass
+			// fallback that is bit-identical to Run. It is therefore not
+			// bit-identical to any other entry point, so the identity arm is
+			// skipped (twin == nil) rather than invented. The iteration loop
+			// polls ctx at its top, so the pre-cancelled call must return
+			// context.Canceled and no ranks.
+			Name: "PageRanker.RunFrom", Family: famCentrality, spawns: true,
+			run: func(ctx context.Context, f *ctxFixtures) (string, error) {
+				prior := make([]float64, f.dir.Order())
+				for i := range prior {
+					prior[i] = float64(i%3 + 1)
+				}
+				v, it, err := centrality.NewPageRanker(f.dir).RunFrom(ctx, centrality.DefaultPageRankOptions(), prior)
 				return ctxFloats(v) + "/" + strconv.Itoa(it), err
 			},
 		},
