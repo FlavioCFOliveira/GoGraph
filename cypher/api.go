@@ -369,9 +369,11 @@ type buildOpts struct {
 	scalarCols map[string]struct{}
 	// pendingBindPlans logs every [rowBindPlan] made since the last scope
 	// boundary, so [buildOpts.flushBindPlans] can resolve them before the
-	// boundary rewrites the maps they resolve from (see rowbind.go). Build-time
-	// state of one goroutine; forWorker clears it.
-	pendingBindPlans []*rowBindPlan
+	// boundary rewrites the maps they resolve from (see rowbind.go). It is the
+	// head of a list linked through [rowBindPlan.nextPending], newest first, so
+	// logging costs no allocation. Build-time state of one goroutine; forWorker
+	// clears it.
+	pendingBindPlans *rowBindPlan
 	// seekProbe is the access path [indexSeekWouldFire] built for a Selection,
 	// pending adoption by that Selection's build (rmp #3096). Build-time state of
 	// one goroutine; forWorker clears it and forSubquery does not carry it.
@@ -18529,7 +18531,9 @@ func buildIRProjection(
 				// closure hands populateRowCtx — which is what the fusion union
 				// must be built from (#2658).
 				fusable = append(fusable, fusableProjItem{idx: i, expr: capturedExpr, use: scalarUse})
-				itemPlan := newRowBindPlan(schemaSnap, capturedBopts, capturedG, scalarUse)
+				// Keyed on the item, so an execution of a cached plan reuses the
+				// binding program an earlier one resolved (rmp #3098).
+				itemPlan := newKeyedRowBindPlan(&items[i], schemaSnap, capturedBopts, capturedG, scalarUse)
 				evalFn = func(row exec.Row) (expr.Value, error) {
 					countProjRowCtxBuild()
 					return evalRowPooled(capturedExpr, row, itemPlan, capturedParams, capturedReg)
@@ -20012,7 +20016,9 @@ func newRowPredicate(predExpr ast.Expression, schema map[string]int, g *lpg.Read
 	if bail {
 		scalarUse = nil
 	}
-	bp := newRowBindPlan(rs, bopts, g, scalarUse)
+	// Keyed on the predicate, like the layout above, so an execution of a cached
+	// plan reuses the binding program an earlier one resolved (rmp #3098).
+	bp := newKeyedRowBindPlan(predExpr, rs, bopts, g, scalarUse)
 	// Typed fast path (rmp #2892): a predicate in the columnar grammar — a node
 	// property compared with a constant, a label test, an IN over constants, or
 	// a conjunction of those — is decided per row without a RowContext, a lazy
