@@ -11345,8 +11345,11 @@ func buildOperatorRec(
 			rangeG = lw.g
 		}
 		if probed && probe.kind == seekProbeRange {
-			child = profileIntermediate(bopts, probe.adopt(schema))
+			rangeChild := probe.adopt(schema)
+			claimRangeSeekLeaf(bopts, p, rangeChild, idxMgr, params)
+			child = profileIntermediate(bopts, rangeChild)
 		} else if rangeChild, ok := buildRangeSeekIfEnabled(bopts, p, schema, idxMgr, rangeG, params); ok {
+			claimRangeSeekLeaf(bopts, p, rangeChild, idxMgr, params)
 			// profileIntermediate, because the seek is built HERE rather than by the
 			// recursion, so buildOperator's single wrap point never sees it and a
 			// profiled plan rendered the access path as "(not measured)" — the one
@@ -11946,16 +11949,31 @@ func buildOperatorRec(
 		// plan whose answer cannot change. See [rewriteCountVarToCountStarFor], which
 		// falls back to the direct call on any build with no entry behind it.
 		p = rewriteCountVarToCountStarFor(bopts, p)
+		// Full-node count pushdown (#2113 / #2066): a group-by-less count(*) /
+		// count(<scan-var>) over a bare full-node scan reads the maintained live-node
+		// count in O(1) via an AllNodesCountScan instead of an O(N) scan. Bit-identical
+		// because WalkNodeIDs skips tombstones, so a bare scan emits exactly
+		// LiveOrder() rows.
+		//
+		// Tried BEFORE the parallel count reduce (rmp #3192). Both recognisers admit the
+		// same shape, and the reduce walks every node with N workers where this reads
+		// one counter: tried first, the reduce claimed every bare count above the
+		// parallel threshold and turned an O(1) read into an O(N) walk on exactly the
+		// graphs where that costs most. A cardinality-free answer beats any number of
+		// workers — the same argument that orders tryBuildLabelCountScan ahead of the
+		// parallel aggregate scan below.
+		if op, ok := tryBuildAllNodesCountScan(p, walker, schema, bopts); ok {
+			return op, nil
+		}
 		// Parallel-reduce fast path (#1672): a group-by-less count(*) /
 		// count(<scan-var>) over a bare full-node scan is served by a
-		// ParallelCountScan that sums per-worker partial counters, avoiding both
-		// the serial single-core scan and the per-row channel funnel. The result
-		// is bit-identical to the serial EagerAggregation (int64 count addition is
-		// associative and partition-invariant). Any other shape — a second
-		// aggregate, sum/avg/min/max/collect, a grouping key, a DISTINCT, a
-		// non-trivial count argument, or a graph at or below the threshold — falls
-		// through to the label-scan pushdown and then to the serial build below. A
-		// count over a bare NodeByLabelScan is served by tryBuildLabelCountScan.
+		// ParallelCountScan that sums per-worker partial counters. It is reached only
+		// when the O(1) pushdown above declined for the walker, since the two admit the
+		// same shape (rmp #3192). The result is bit-identical to the serial
+		// EagerAggregation (int64 count addition is associative and
+		// partition-invariant). Any other shape — a second aggregate,
+		// sum/avg/min/max/collect, a grouping key, a DISTINCT, a non-trivial count
+		// argument, or a graph at or below the threshold — falls through.
 		if op, ok := tryBuildParallelCountScan(p, walker, labelSrc, reg, params, schema, idxMgr, procReg, bopts); ok {
 			return op, nil
 		}
@@ -11984,15 +12002,6 @@ func buildOperatorRec(
 		if op, ok, perr := tryBuildParallelAggregateScan(p, walker, labelSrc, reg, params, schema, idxMgr, procReg, bopts); perr != nil {
 			return nil, perr
 		} else if ok {
-			return op, nil
-		}
-		// Serial full-node count pushdown (#2113 / #2066): a group-by-less count(*) /
-		// count(<scan-var>) over a bare full-node scan BELOW the parallel threshold
-		// (or with the parallel path disabled) reads the maintained live-node count
-		// in O(1) via an AllNodesCountScan instead of a full O(N) scan. Bit-identical
-		// because WalkNodeIDs skips tombstones, so a bare scan emits exactly
-		// LiveOrder() rows.
-		if op, ok := tryBuildAllNodesCountScan(p, walker, schema, bopts); ok {
 			return op, nil
 		}
 		// Columnar read source (#2655 F1): a WHERE under an aggregate built a row
@@ -13516,9 +13525,9 @@ func (s *morselChunkSubplan) RebindMorsel(ids []graph.NodeID) { s.w.morsel = ids
 // whole-graph LPG walker, and false otherwise. It is the full-node-scan counterpart
 // of [tryBuildLabelCountScan] (#2113 / #2066): it reads the maintained live-node
 // count in O(1) instead of walking every node. Unlike [tryBuildParallelCountScan]
-// it is NOT gated on the parallel threshold — it is the SERIAL count pushdown that
-// serves the bare shape below the threshold (and whenever the parallel path is
-// disabled), where the parallel reduce declines. It is bit-identical to the serial
+// it is NOT gated on the parallel threshold, and it is tried BEFORE that reduce
+// (rmp #3192): it serves the bare shape at every graph size, and the reduce is
+// reached only when this declines for the walker. It is bit-identical to the serial
 // scan because WalkNodeIDs skips tombstones, so a bare AllNodesScan emits exactly
 // LiveOrder() rows.
 //
@@ -13563,7 +13572,9 @@ func tryBuildAllNodesCountScan(
 
 	installCountAggSchema(schema, agg.OutputName, bopts)
 	allNodesCountScanBuildCount.Add(1)
-	return exec.NewAllNodesCountScan(lw), true
+	op := exec.NewAllNodesCountScan(lw)
+	claimCountStoreLeaf(bopts, op)
+	return op, true
 }
 
 // labelCountScanBuildCount counts how many times the planner has emitted the
@@ -13695,7 +13706,9 @@ func tryBuildLabelCountScan(
 
 	installCountAggSchema(schema, agg.OutputName, bopts)
 	labelCountScanBuildCount.Add(1)
-	return exec.NewLabelCountScan(scan.Label, &execLabelAdapter{labelSrc: labelSrc}), true
+	op := exec.NewLabelCountScan(scan.Label, &execLabelAdapter{labelSrc: labelSrc})
+	claimCountStoreLeaf(bopts, op)
+	return op, true
 }
 
 // buildEagerAggregation builds the physical EagerAggregation operator from the
@@ -18977,6 +18990,7 @@ func tryBuildColumnarFilterChain(
 	predFn := newRowPredicate(sel.PredicateExpr, schema, g, params, reg, bopts)
 	cpred, _ := buildColumnarPredicate(sel.PredicateExpr, schema, g, params, reg, bopts)
 	filter := exec.NewColumnarFilter(scanCP, predFn, cpred)
+	claimFused(bopts, sel, filter, walker, params)
 	projOp, err := buildIRProjection(proj.Items, profileIntermediate(bopts, filter), schema, g, params, reg, bopts)
 	if err != nil {
 		return nil, false, err
@@ -19143,8 +19157,10 @@ func tryBuildColumnarExpandFilterChain(
 	// without this the traversal node would render "(not measured)" under PROFILE.
 	// profileIntermediateChunk hands back a ChunkProducer, so the substitution needs
 	// no type assertion and grows no branch that cannot be exercised.
+	claimFused(bopts, exp, colExp, walker, params)
 	filter := exec.NewColumnarFilter(profileIntermediateChunk(bopts, colExp),
 		chainRowPredicates(rowPreds), makeColumnarConjunctionPredicate(cpreds))
+	claimFused(bopts, sel, filter, walker, params)
 	projOp, err := buildIRProjection(proj.Items, profileIntermediate(bopts, filter), schema, g, params, reg, bopts)
 	if err != nil {
 		return nil, false, err
@@ -19362,6 +19378,9 @@ func tryBuildColumnarAggSource(
 				if admit := makeExpandDstLabelAdmit(labels, g); admit != nil {
 					expandExec.WithDstAdmit(admit)
 					expandDstLabelPushCount.Add(1)
+					// The expansion now applies the Selection's whole predicate, so it
+					// emits that Selection's rows and is claimed by it (rmp #2774).
+					claimFused(bopts, plan, colExp, walker, params)
 					// Nothing is left to filter: the expansion IS the source. It is
 					// returned as the subtree's operator (a [exec.ChunkOperator]), so
 					// the aggregate above still drains it column-major.
@@ -19369,6 +19388,7 @@ func tryBuildColumnarAggSource(
 				}
 			}
 		}
+		claimFused(bopts, expandArm, colExp, walker, params)
 		// Re-instrument the columnar presentation: the wrapper discarded above was
 		// measuring the row-mode Expand this chain does not run.
 		source = profileIntermediateChunk(bopts, colExp)
@@ -19397,6 +19417,8 @@ func tryBuildColumnarAggSource(
 		cpred = makeColumnarConjunctionPredicate(cpreds)
 	}
 	filter := exec.NewColumnarFilter(source, chainRowPredicates(rowPreds), cpred)
+	// The OUTERMOST fused Selection's output is this filter's output (rmp #2788).
+	claimFused(bopts, plan, filter, walker, params)
 	// The filter is an INTERMEDIATE: buildOperator's single wrap point returns the
 	// aggregation above it, never this, so it instruments itself or renders as
 	// "(not measured)" under PROFILE. Wrap preserves NodeIDColumnProducer, which

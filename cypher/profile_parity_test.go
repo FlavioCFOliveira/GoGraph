@@ -328,6 +328,11 @@ func TestProfile_DerivedCorpusShapeCardinalityAndCompleteness(t *testing.T) {
 // asserted to be exact and disjoint against what the corpus renders, so this list
 // cannot rot silently in either direction.
 var profileCorpusExcluded = map[string]string{
+	// Since rmp #3192 the O(1) AllNodesCountScan is tried first for the one shape the
+	// parallel count reduce admits, so no engine-planned read reaches it. Its
+	// PROFILE accounting is gated at the operator level in cypher/exec
+	// (parallel_storage_accesses_test.go, parallel_aggregate_test.go).
+	"ParallelCountScan": "not plannable: the count store answers its only shape first (rmp #3192); gated in cypher/exec",
 	// The corpus is a READ corpus: its parity check compares PROFILE against
 	// Engine.Run, which refuses a writing statement. A profiled write is measured
 	// on the write path since rmp #2790 and is gated separately, in

@@ -6,18 +6,18 @@ package cypher
 // count in O(1) instead of scanning every node. Bit-identical because WalkNodeIDs
 // skips tombstones, so a bare scan emits exactly LiveOrder() rows.
 //
-// The tests assert the pushdown ENGAGES below the parallel threshold (and when the
-// parallel path is disabled), that it does NOT engage above the threshold with the
-// parallel path enabled (the ParallelCountScan owns that), and that the count is
-// bit-identical to a full serial scan even after deletions leave tombstones.
+// The tests assert the pushdown ENGAGES below the parallel threshold, when the
+// parallel path is disabled, and — since rmp #3192 — ABOVE the threshold with the
+// parallel path enabled, where the parallel count reduce used to claim the shape
+// first and walk every node; and that the count is bit-identical to a full serial
+// scan even after deletions leave tombstones.
 
 import (
 	"context"
 	"fmt"
-	"runtime"
+	"strings"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
@@ -85,31 +85,42 @@ func TestAllNodesCountPushdown_ParallelDisabled(t *testing.T) {
 	}
 }
 
-// TestAllNodesCountPushdown_AboveThresholdDefersToParallel proves that above the
-// threshold with the parallel path enabled, the parallel reduce (not the O(1)
-// serial pushdown) serves the bare count — preserving the shipped behaviour.
+// TestAllNodesCountPushdown_AboveThresholdUsesTheCountStore is rmp #3192's plan
+// gate: above the parallel threshold, with the parallel path enabled, a bare
+// count is planned as the O(1) AllNodesCountScan and NOT as the ParallelCountScan
+// that walks every node. Both recognisers admit the shape, so only their order
+// decides; at 5febaa9b the reduce was tried first and this test fails there.
 //
-// The reduce must be granted at least two workers for that to be observable: at a
-// budget of one it runs the serial plan it replaces (rmp #2209, #2125), and that
-// plan IS the O(1) pushdown, so the pushdown's build counter would move at
-// execution time. Hence a graph of three morsels and GOMAXPROCS forced to 2.
-func TestAllNodesCountPushdown_AboveThresholdDefersToParallel(t *testing.T) {
-	prev := runtime.GOMAXPROCS(2)
-	defer runtime.GOMAXPROCS(prev)
-	g := buildPSTestGraph(t, 2*exec.DefaultMorselSize+1)
+// The plan is read through EXPLAIN, which shows the tree that runs, and the
+// build counters confirm it independently of the rendering.
+func TestAllNodesCountPushdown_AboveThresholdUsesTheCountStore(t *testing.T) {
+	const n = 4 * psTestThreshold
+	g := buildPSTestGraph(t, n)
 	e := NewEngineWithOptions(g, EngineOptions{ParallelScanThreshold: psTestThreshold})
 
-	abefore := allNodesCountScanBuildCount.Load()
-	pbefore := parallelCountScanBuildCount.Load()
-	got := drainSortedPS(t, e, `MATCH (n) RETURN count(*) AS c`)
-	if parallelCountScanBuildCount.Load() == pbefore {
-		t.Error("parallel count reduce did not engage above threshold")
-	}
-	if allNodesCountScanBuildCount.Load() != abefore {
-		t.Error("serial O(1) pushdown engaged above threshold (should defer to the parallel reduce)")
-	}
-	if want := fmt.Sprintf("c=%d", 2*exec.DefaultMorselSize+1); len(got) != 1 || got[0] != want {
-		t.Errorf("count = %v, want [%s]", got, want)
+	for _, q := range []string{
+		`MATCH (n) RETURN count(*) AS c`,
+		`MATCH (n) RETURN count(n) AS c`,
+	} {
+		plan, err := e.Explain(q, nil)
+		if err != nil {
+			t.Fatalf("Explain(%q): %v", q, err)
+		}
+		if !strings.Contains(plan, "AllNodesCountScan") || strings.Contains(plan, "ParallelCountScan") {
+			t.Errorf("%q above the parallel threshold planned:\n%s\nwant AllNodesCountScan, the "+
+				"O(1) count store, and no ParallelCountScan (rmp #3192)", q, plan)
+		}
+		abefore := allNodesCountScanBuildCount.Load()
+		pbefore := parallelCountScanBuildCount.Load()
+		got := drainSortedPS(t, e, q)
+		if allNodesCountScanBuildCount.Load() == abefore || parallelCountScanBuildCount.Load() != pbefore {
+			t.Errorf("%q: the run built the count store %v and the parallel reduce %v; want the "+
+				"count store only", q, allNodesCountScanBuildCount.Load() != abefore,
+				parallelCountScanBuildCount.Load() != pbefore)
+		}
+		if want := fmt.Sprintf("c=%d", n); len(got) != 1 || got[0] != want {
+			t.Errorf("%q = %v, want [%s]", q, got, want)
+		}
 	}
 }
 

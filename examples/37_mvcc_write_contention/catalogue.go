@@ -71,8 +71,8 @@ type world struct {
 	// client-side retry loop (catalogue_ddhz.go).
 	eng *cypher.Engine
 	// parallelScanThreshold, when non-zero, is the engine's
-	// cypher.EngineOptions.ParallelScanThreshold: RO03 lowers it so a small
-	// fixture takes the morsel-parallel count path.
+	// cypher.EngineOptions.ParallelScanThreshold: RO03 lowers it below its
+	// fixture's size.
 	parallelScanThreshold int
 	// held is the statement a cancelMidStatement step has in flight, parked in
 	// the cat.hold procedure; nil when there is none.

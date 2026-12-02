@@ -244,6 +244,7 @@ func buildMinLabelScanIfEnabled(
 	// leaves — BEFORE newRowPredicate snapshots the schema.
 	schema[nodeVar] = schemaWidth(schema)
 	scanOp := exec.NewNodeByLabelScan(chosen, &execLabelAdapter{labelSrc: labelSrc})
+	claimMinLabelLeaf(bopts, scanOp, chosen)
 
 	// Residual LabelPredicate covers exactly the labels NOT scanned, so the row
 	// multiset equals the Labels[0] plan (the conjunction is commutative). It is

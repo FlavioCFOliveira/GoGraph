@@ -43,33 +43,49 @@ package cypher
 // special cases, which is what stops a fourth such lowering from silently
 // producing a wrong number.
 //
-// # Shapes that CANNOT be mapped, and are left empty on purpose
+// # Operators built OUTSIDE the funnel, and how each is claimed
 //
-// These render "-" in the table and print nothing in the tree. Each is a deliberate
-// absence, not an oversight — a wrong correspondence between an estimate and an
-// operator would read as a planner error that never happened, which is worse than
-// no correspondence at all.
+// Several lowerings build an operator themselves instead of returning it from a
+// recursive [buildOperator] call, so the funnel never sees it. Each such site
+// records its own claim, through the same first-claim-wins map and with an
+// estimate read through the SAME helper the logical renderer calls for the same
+// line (rmp #2774, #2788, #2789):
 //
-//  1. The two BUILD-SYNTHESISED leaves. The range-seek leaf
+//  1. The COLUMNAR fusion chains. A recognised scan→filter→project chain builds
+//     [exec.ColumnarFilter] itself from the fused [ir.Selection] stack, and
+//     [exec.NewColumnarExpand] re-presents the [exec.Expand] the funnel claimed under
+//     a new identity. The filter is claimed by the OUTERMOST fused Selection, whose
+//     output is exactly the filter's output — the claim the row plan's outer Filter
+//     carries. The columnar expand is claimed by its [ir.Expand]; when the
+//     far-endpoint label push makes the expansion apply the Selection's predicate
+//     itself, it emits that Selection's rows and is claimed by the Selection
+//     instead. The [exec.ColumnarProject] needs nothing: it is returned through the
+//     funnel and claimed by its [ir.Projection], exactly as the row Project is.
+//  2. The two BUILD-SYNTHESISED leaves. The range-seek leaf
 //     ([exec.NodeByIndexRangeScan] substituted for a Selection's scan child, #1505)
-//     and the min-label re-anchored scan (#2077) are created inside a composite
-//     lowering and have NO logical node at all: the [ir.NodeByLabelScan] they
-//     replace is never built, and the label the min-label rewrite scans is picked at
-//     BUILD time. The logical table does show an estimate on both — it synthesises
-//     the line and calls [rangeSeekLeafEstimate] / [labelScanEstimate] for it — but
-//     that is the logical renderer inventing a line, and there is no operator-side
-//     equivalent to invent it from. Reaching them would need a second
-//     estimate-computation site inside each rewrite; that is not done here.
-//  2. The MORSEL-PARALLEL leaves. Their fused sub-plan is rebuilt per morsel from
-//     FRESH IR on a worker goroutine, and the per-worker build options clear this
-//     map for the same reason they clear the profiler — a shared map written from N
-//     goroutines is `fatal error: concurrent map writes`, which is rmp #2664's
-//     defect with a different field. The leaf itself is not built from any of the
-//     four estimated node types.
-//  3. The COLUMNAR fusion chains. A recognised scan→filter→project chain builds
-//     [exec.ColumnarFilter] / [exec.ColumnarProject] directly, and the operators
-//     [buildOperator] produced for the underlying logical nodes are discarded, so
-//     their claims are never looked up.
+//     and the min-label re-anchored scan (#2077) replace an [ir.NodeByLabelScan] that
+//     is never built. Each is claimed at its substitution site with the estimate the
+//     logical tree prints for its synthesised line — [rangeSeekLeafEstimate] and
+//     [labelScanEstimate] of the label actually chosen.
+//  3. The two COUNT-STORE leaves. [exec.LabelCountScan] and [exec.AllNodesCountScan]
+//     replace a whole [ir.EagerAggregation] and emit exactly one row by
+//     construction, so they are claimed with an exact estimate of 1 at their build
+//     sites. The label count is deliberately NOT propagated: it is the cardinality
+//     of the scan the leaf replaced, not of the leaf's output.
+//
+// # Shapes that are claimed and still render "-", on purpose
+//
+// The MORSEL-PARALLEL leaves ([exec.ParallelScanProject], [exec.ParallelAggregateScan],
+// [exec.ParallelCountScan]) are returned through the funnel and claimed by the
+// [ir.Projection] or [ir.EagerAggregation] they replace. Neither node type carries an
+// estimate, so the claim is empty, and the logical table renders "-" on the same
+// node. Attributing the scan's or the Selection's figure to the leaf would print a
+// number its own logical node never produced. The serial plan such a leaf wraps
+// (rmp #2125) is built lazily, at run time, by per-worker build options that clear
+// this collector, and is never rendered.
+//
+// A wrong correspondence between an estimate and an operator would read as a
+// planner error that never happened, which is worse than no correspondence at all.
 //
 // # Which resolver the estimate is read through, and why it is NOT the build's
 //
@@ -115,6 +131,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
+	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 )
 
 // planEstimateCollector is the state a plan-RENDERING build carries so
@@ -202,6 +219,64 @@ func recordPlanEstimate(
 		if p, okPair := statsPairForSelection(sel, params); okPair {
 			c.into.recordPair(op, p)
 		}
+	}
+}
+
+// claimSynthesised records est for op unless op is already claimed. It is the
+// first-claim-wins write of [recordPlanEstimate] for an operator built OUTSIDE the
+// [buildOperator] funnel, whose estimate the caller has read from the helper the
+// logical renderer uses for the same line. It is a no-op without a collector, so
+// an ordinary [Engine.Run] reaches it only behind a nil test.
+func claimSynthesised(c *planEstimateCollector, op exec.Operator, est exec.PlanEstimate) {
+	if c == nil || c.into == nil || c.into.est == nil || op == nil {
+		return
+	}
+	if _, claimed := c.into.est[op]; claimed {
+		return
+	}
+	c.into.est[op] = est
+}
+
+// countStoreLeafEstimate is the estimate of a count-store leaf: exactly one row,
+// by construction, whatever the count it reports (rmp #2789).
+var countStoreLeafEstimate = exec.PlanEstimate{Rows: 1, Source: exec.EstimateExact}
+
+// claimCountStoreLeaf claims a count-store leaf with [countStoreLeafEstimate].
+func claimCountStoreLeaf(bopts *buildOpts, op exec.Operator) {
+	if bopts != nil && bopts.estimates != nil {
+		claimSynthesised(bopts.estimates, op, countStoreLeafEstimate)
+	}
+}
+
+// claimRangeSeekLeaf claims the range-seek leaf substituted for sel's scan child
+// with the in-range count [rangeSeekLeafEstimate] derives — the figure the logical
+// tree prints on its synthesised NodeByIndexRangeScan line, read through the same
+// live graph (rmp #2774).
+func claimRangeSeekLeaf(bopts *buildOpts, sel *ir.Selection, op exec.Operator, idxMgr *index.Manager, params map[string]expr.Value) {
+	if bopts == nil || bopts.estimates == nil || bopts.estimates.src == nil {
+		return
+	}
+	c := bopts.estimates
+	claimSynthesised(c, op, toPlanEstimate(rangeSeekLeafEstimate(sel, idxMgr, c.src.g, params, bopts.prefixSeekEnabled)))
+}
+
+// claimMinLabelLeaf claims the re-anchored scan of the min-label rewrite with the
+// exact live count of the label it actually scans, through [labelScanEstimate] —
+// the figure the logical tree prints on its synthesised line (rmp #2774).
+func claimMinLabelLeaf(bopts *buildOpts, op exec.Operator, label string) {
+	if bopts == nil || bopts.estimates == nil || bopts.estimates.src == nil {
+		return
+	}
+	c := bopts.estimates
+	claimSynthesised(c, op, toPlanEstimate(labelScanEstimate(c.src, label)))
+}
+
+// claimFused claims op, built by a columnar chain outside the funnel, for the
+// logical node plan whose output it emits, through [recordPlanEstimate] and
+// therefore [physicalPlanEstimate] — no second model (rmp #2788).
+func claimFused(bopts *buildOpts, plan ir.LogicalPlan, op exec.Operator, walker nodeWalkerIface, params map[string]expr.Value) {
+	if bopts != nil && bopts.estimates != nil {
+		recordPlanEstimate(bopts.estimates, plan, op, walker, params)
 	}
 }
 

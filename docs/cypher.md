@@ -1432,12 +1432,15 @@ operator a logical node's lowering produced (see `Engine.Explain` above and
 `Engine.Profile` below); what they cannot show is an estimate for a node that has
 no operator of its own, and what they do not print is the provenance in words.
 
-Two shapes have an estimate here and none on the physical plan, because the
-operator they describe is **synthesised during the build and has no logical node
-at all**: the `NodeByIndexRangeScan` a range seek substitutes for a scan child, and
-the re-anchored scan the minimum-cardinality multi-label rewrite chooses. This
-surface synthesises a line for both; a physical plan has nothing to attach an
-estimate to, and renders `-`.
+Two operators are **synthesised during the build**: the `NodeByIndexRangeScan` a
+range seek substitutes for a scan child, and the re-anchored scan the
+minimum-cardinality multi-label rewrite chooses. This surface synthesises a line
+for both, and the physical plans carry the same figure on the operator, computed
+by the same estimate helper. The count-store leaves (`LabelCountScan`,
+`AllNodesCountScan`) carry `est. rows=1 exact` on the physical plans — they emit
+one row by construction — while the logical aggregation they replace carries no
+estimate. The morsel-parallel leaves render `-`: they replace a projection or an
+aggregation, and neither carries an estimate on this surface either.
 
 Reach for this when a plan looks wrong and you suspect the estimate that drove it,
 or when the provenance or the error term is what you need.
@@ -1533,15 +1536,16 @@ build in which profiling does not exist.
 >   slot the relationship-type filter rejects is counted: it had to be read before it
 >   could be judged. The charge is one add per adjacency **run**, never per slot;
 >   the loop's own bound is the charge.
->   The **unlabelled count pushdown** measures too, and its figure depends on the
->   path it took. `MATCH (n) RETURN count(*)` normally answers from a maintained
->   live-node counter and reports a real **`0`** — it walked nothing. When that
->   counter cannot vouch for the count at your snapshot's instant, which is the case
->   while any other transaction holds an uncommitted create or delete, the leaf
->   walks every live node id instead and reports one db-hit per node — the same
->   figure a plain `MATCH (n) RETURN n` reports over the same graph. So the same
->   count query can honestly report `0` or a full walk, and the cell tells you
->   which happened.
+>   The **count-store leaves** measure too. A count-store read is charged **one
+>   db-hit**, the charge Neo4j makes for `NodeCountFromCountStore`.
+>   `MATCH (n:Person) RETURN count(n)` reports `1` whichever internal arm answered
+>   the label count. `MATCH (n) RETURN count(*)` normally answers from a maintained
+>   live-node counter and reports `1` — it walked nothing. When that counter cannot
+>   vouch for the count at your snapshot's instant, which is the case while any
+>   other transaction holds an uncommitted create or delete, the leaf walks every
+>   live node id instead and reports one db-hit per node — the same figure a plain
+>   `MATCH (n) RETURN n` reports over the same graph. So the same count query can
+>   honestly report `1` or a full walk, and the cell tells you which happened.
 > - **A known `0`** — an operator that opens no access path at all: `Limit`, `Skip`,
 >   `Distinct`, `Eager`, `Union`, `UnionAll`, `CountRows`, the aggregations, the
 >   row sources (`Argument`, `SingleRow`, `StaticRows`), and the `Apply` family,
@@ -1552,8 +1556,8 @@ build in which profiling does not exist.
 >   above a pattern the count store cannot answer.
 > - **`?` — not counted.** Nothing observed this operator's storage accesses, so
 >   the engine reports no figure rather than a `0` that would read as "touched
->   nothing". It covers the labelled count-store leaf (`LabelCountScan`), the two
->   row-at-a-time operators that seek or intersect per outer row
+>   nothing". It covers the two row-at-a-time operators that seek or intersect per
+>   outer row
 >   (`IndexNestedLoopJoin` and `ExpandIntersect`), and **every
 >   operator that evaluates one of your expressions** — `Filter`, `Project`, `Sort`,
 >   `Top`, `UNWIND`, `RollUpApply`, the hash joins and procedure calls. The write
@@ -1752,9 +1756,10 @@ Two things the table shows that the tree does not, and two it does not show:
   immediately to its right.
 - The two tables' `Est.Rows` columns describe **different plans** — `ExplainTable`
   the logical one, `ProfileTable` the physical one — and agree, node for node,
-  wherever a logical node has an operator of its own. They diverge in one
-  direction only: the two build-synthesised leaves named under `ExplainLogical`
-  above have an estimate in the logical table and `-` in the physical one.
+  wherever a logical node has an operator of its own, the build-synthesised
+  leaves named under `ExplainLogical` above included. They diverge in one
+  direction only: a count-store leaf shows `1` in the physical table, while the
+  aggregation it replaces has no estimate in the logical one.
 
 `ProfileTable`'s `Total` line needs reading with care, because two of its three
 cells are easy to mistake:

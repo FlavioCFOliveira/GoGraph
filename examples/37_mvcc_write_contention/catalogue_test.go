@@ -245,10 +245,11 @@ func TestIXAccessPaths(t *testing.T) {
 	}
 }
 
-// TestRO03TakesTheParallelPath proves RO03 compares what it claims to compare:
+// TestRO03TakesTheCountStorePath proves RO03 compares what it claims to compare:
 // with its fixture built and its threshold set, the bare count is planned as the
-// morsel-parallel count and the filtered count is not.
-func TestRO03TakesTheParallelPath(t *testing.T) {
+// O(1) count store and not as the morsel-parallel count (rmp #3192), and the
+// filtered count is planned as neither.
+func TestRO03TakesTheCountStorePath(t *testing.T) {
 	t.Parallel()
 	w := &world{}
 	spec := ro03(w)
@@ -269,8 +270,8 @@ func TestRO03TakesTheParallelPath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(fast, "ParallelCountScan") {
-		t.Errorf("the fast arm %q is not planned as the parallel count:\n%s", steps[0].Query, fast)
+	if !strings.Contains(fast, "AllNodesCountScan") || strings.Contains(fast, "Parallel") {
+		t.Errorf("the fast arm %q is not planned as the count store:\n%s", steps[0].Query, fast)
 	}
 	scan, err := env.Eng.Explain(steps[1].Query, nil)
 	if err != nil {

@@ -42,6 +42,11 @@ package exec
 // No goroutines, no channels, no per-node allocation. The count is read once in
 // Init; Next emits a single row from a fixed backing buffer.
 //
+// # Db-hits
+//
+// Every Init makes ONE count read and is charged one db-hit for it, whichever of
+// the three arms below answers — see [LabelCountScan.storageAccesses] (rmp #2789).
+//
 // # Concurrency contract
 //
 // LabelCountScan is NOT safe for concurrent use (the caller drives
@@ -120,9 +125,12 @@ type LabelCountScan struct {
 	// interface conversion, which boxes 8 bytes once per query for a count
 	// >= 256 — see scan_label.go's "Per-row allocation" section for the same
 	// mechanism paid per ROW there. Once per query is the point of this operator.
-	buf     [1]expr.Value
-	label   string
-	count   int64
+	buf   [1]expr.Value
+	label string
+	count int64
+	// reads is the db-hits figure: the count reads Init has made over this
+	// operator's whole lifetime, one per Init.
+	reads   int64
 	emitted bool
 }
 
@@ -143,6 +151,8 @@ func (op *LabelCountScan) Init(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	// One count read, whichever arm below answers it (rmp #2789).
+	op.reads++
 	if lc, ok := op.src.(labelCounter); ok {
 		if n, ok := lc.ResolveLabelCount(op.label); ok {
 			op.count = n
@@ -173,6 +183,31 @@ func (op *LabelCountScan) Init(ctx context.Context) error {
 	op.count = int64(op.src.ResolveLabelBitmap(op.label).GetCardinality())
 	return nil
 }
+
+// storageAccesses reports one db-hit per count read Init has made. It implements
+// the storageAccessCounter marker in profile.go, so PROFILE renders a MEASURED
+// figure here instead of the "?" this operator printed until rmp #2789.
+//
+// # The unit is the count READ, not the arm that answered it
+//
+// rmp #2777 left this cell "?" because the resolver reports only (count, ok): the
+// operator cannot tell whether the maintained counter answered or the resolver
+// resolved a filtered bitmap behind it. That matters only if the charge depends on
+// the arm. It does not, by user decision D4, adopted once the incumbent's source
+// confirmed the same unit: Neo4j 5.26.0 charges ONE db-hit per
+// nodeCountByCountStore call
+// (community/cypher/interpreted-runtime/…/interpreted/DelegatingQueryContext.scala:596
+// wraps it in singleDbHit; …/interpreted/profiler/Profiler.scala:208-215 counts
+// that once), whatever the kernel does to answer it under transaction state.
+// NodeCountFromCountStorePipe.scala:50 makes one such call per label. This leaf
+// counts one label, so it makes one read per Init.
+//
+// # Cost when PROFILE is off
+//
+// One integer add per Init, never per record.
+//
+// Init does NOT reset it, which is [storageAccessCounter]'s documented contract.
+func (op *LabelCountScan) storageAccesses() int64 { return op.reads }
 
 // Next emits the single count row on its first call and reports end-of-stream
 // thereafter.

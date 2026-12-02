@@ -152,11 +152,11 @@ func profileCountScan(t *testing.T, op exec.Operator) exec.PlanNode {
 // acceptance gate, in both directions.
 //
 // The operator answers the same question two ways, and the db-hits column has to
-// say which one happened: the O(1) counter read is a genuine ZERO, and the
-// fallback walk reads one node reference per live node. A single type-level
-// [noStorageAccess] marker could state only the first, which is why the operator
-// implements storageAccessCounter instead — and why a test that checked only the
-// zero would have licensed exactly the under-report rmp #2760 removed.
+// say which one happened: the O(1) counter read is ONE count-store read — the
+// charge Neo4j 5.26.0 makes for NodeCountFromCountStore, adopted by rmp #2789 (it
+// was a measured zero before) — and the fallback walk reads one node reference per
+// live node. No type-level marker can state a per-path figure, which is why the
+// operator implements storageAccessCounter.
 //
 // The fallback figure is checked against an INDEPENDENT oracle rather than
 // against itself: AllNodesScan over the same walker is DERIVED (one node
@@ -167,20 +167,19 @@ func TestAllNodesCountScan_DbHitsZeroOnTheCounterAndCountedOnTheWalk(t *testing.
 	for _, n := range []int{1, 50, 4096, 12_345} {
 		ids := makeIDs(n)
 
-		// ── The fast path: a real, measured zero ──────────────────────────────
+		// ── The fast path: one count-store read ───────────────────────────────
 		fast := profileCountScan(t, exec.NewAllNodesCountScan(&countingWalker{ids: ids}))
 		if !fast.DbHitsKnown {
-			t.Fatalf("n=%d: the O(1) path rendered db-hits UNKNOWN. The zero is the whole "+
-				"point of the counter: an operator that read one maintained counter and no "+
-				"records has a figure, and it is 0", n)
+			t.Fatalf("n=%d: the O(1) path rendered db-hits UNKNOWN. An operator that made one "+
+				"count-store read has a figure, and it is 1", n)
 		}
-		if fast.DbHits != 0 {
-			t.Errorf("n=%d: the O(1) path reported dbhits=%d, want 0 — it reads one "+
-				"maintained counter and walks nothing", n, fast.DbHits)
+		if fast.DbHits != 1 {
+			t.Errorf("n=%d: the O(1) path reported dbhits=%d, want 1 — one count-store read, "+
+				"no node walked (rmp #2789)", n, fast.DbHits)
 		}
-		// Non-vacuity: the zero must come from an operator that actually answered.
+		// Non-vacuity: the figure must come from an operator that actually answered.
 		if fast.Rows != 1 {
-			t.Fatalf("n=%d: the O(1) path emitted %d rows, want 1; a zero measured over an "+
+			t.Fatalf("n=%d: the O(1) path emitted %d rows, want 1; a figure measured over an "+
 				"operator that produced nothing proves nothing", n, fast.Rows)
 		}
 
@@ -225,7 +224,9 @@ func TestAllNodesCountScan_DbHitsZeroOnTheCounterAndCountedOnTheWalk(t *testing.
 		}
 
 		// ── The two directions must actually DIFFER ───────────────────────────
-		if fast.DbHits == absent.DbHits {
+		// At n=1 a walk of one node and one count-store read are both 1, so the
+		// distinction is asserted only where the two can differ.
+		if n > 1 && fast.DbHits == absent.DbHits {
 			t.Errorf("n=%d: the O(1) path and the fallback both reported dbhits=%d, so this "+
 				"test no longer distinguishes them and a flat figure would pass it",
 				n, fast.DbHits)
@@ -258,16 +259,15 @@ func TestAllNodesCountScan_DbHitsAccumulateAcrossInit(t *testing.T) {
 		}
 	}
 
-	// And the fast path adds nothing, so a mixed lifetime keeps the walks it made
-	// and gains nothing from the reads it did not.
+	// And the fast path charges one per count-store read, accumulated the same way.
 	mixed := exec.NewProfiler().Wrap(exec.NewAllNodesCountScan(&countingWalker{ids: makeIDs(n)}))
 	for i := 0; i < 3; i++ {
 		if _, err := exec.Drain(context.Background(), mixed); err != nil {
 			t.Fatalf("counter drain %d: %v", i, err)
 		}
 	}
-	if got := exec.PlanTree(mixed); !got.DbHitsKnown || got.DbHits != 0 {
-		t.Errorf("three O(1) counter reads reported dbhits=%d (known=%v), want a known 0",
+	if got := exec.PlanTree(mixed); !got.DbHitsKnown || got.DbHits != 3 {
+		t.Errorf("three O(1) counter reads reported dbhits=%d (known=%v), want a known 3",
 			got.DbHits, got.DbHitsKnown)
 	}
 }

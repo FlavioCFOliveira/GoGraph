@@ -498,7 +498,9 @@ func parallelHonestyEngine(t *testing.T, threshold int) *cypher.Engine {
 //   - the fused scan carries a WHERE admitting 1 in parallelHonestyGroups nodes,
 //     so rows=20 against dbhits=2000;
 //   - the aggregate groups 2000 nodes into 100, so rows=100;
-//   - the count emits one row for the whole graph, so rows=1.
+//   - the bare count is no longer a parallel arm: since rmp #3192 it plans the
+//     O(1) count store on both sides of the threshold, which is what its arm
+//     asserts instead.
 //
 // Each arm asserts the inequality explicitly, so an accidental fixture change that
 // made rows equal the node count would fail here rather than quietly making the
@@ -610,60 +612,33 @@ func TestProfileDbHits_ParallelLeavesCountTheirWorkersNodeWalk(t *testing.T) {
 		}
 	})
 
-	t.Run("ParallelCountScan", func(t *testing.T) {
+	t.Run("BareCountAboveThresholdIsTheCountStore", func(t *testing.T) {
 		t.Parallel()
 		const q = "MATCH (n) RETURN count(*)"
 
-		// This leaf has no scanning serial twin, and the gate says so rather than
-		// papering over it. Below the threshold the SAME query plans an
-		// AllNodesCountScan, which answers from the maintained live-node counter in
-		// O(1): it walks nothing, and since rmp #2777 it says so with a MEASURED
-		// ZERO instead of the "?" it used to render. Asserting that here is what
-		// stops this explanation going stale — the substitute control below exists
-		// because this leaf does not walk, and a non-zero figure would mean it did.
-		//
-		// It is a ZERO and not an absent cell: the two were the same rendering
-		// before rmp #2760 and the whole column exists to distinguish them.
-		countControl := profile(t, serialThreshold, q)
-		ccRows, ccHits, ccKnown, ccFound := profiledCells(countControl, "AllNodesCountScan")
-		if !ccFound || !ccKnown || ccHits != 0 {
-			t.Fatalf("the sub-threshold plan for %q is no longer an AllNodesCountScan "+
-				"reporting a MEASURED zero (found=%v, known=%v, dbhits=%d). The comment "+
-				"above and the substitute control below both depend on that being so; the "+
-				"leaf's fallback walk, which reports a real count, is gated by "+
-				"TestProfileDbHits_CountStoreLeaves:\n%s",
-				q, ccFound, ccKnown, ccHits, countControl)
-		}
-		if ccRows != 1 {
-			t.Fatalf("the sub-threshold AllNodesCountScan emitted %d rows, want 1 — a zero "+
-				"measured over an operator that produced nothing proves nothing:\n%s",
-				ccRows, countControl)
-		}
-
-		// The substitute control: the same whole-graph node walk, done serially, by the
-		// query whose sub-threshold plan IS a scan.
-		serial := profile(t, serialThreshold, "MATCH (n) RETURN n.k")
-		_, serialHits := cells(t, serial, "AllNodesScan", "serial control")
-		if serialHits != parallelHonestyNodes {
-			t.Fatalf("control: AllNodesScan reported dbhits=%d, want %d:\n%s",
-				serialHits, parallelHonestyNodes, serial)
-		}
-
-		parallel := profile(t, parallelThreshold, q)
-		parRows, parHits := cells(t, parallel, "ParallelCountScan", "parallel subject")
-		if parRows != 1 {
-			t.Fatalf("the count leaf emitted %d rows, want exactly 1:\n%s", parRows, parallel)
-		}
-		if parHits != serialHits {
-			t.Errorf("ParallelCountScan reported dbhits=%d where a serial walk of the same "+
-				"%d-node graph reported %d. The count leaf reads every node reference its "+
-				"workers consume, so the two must agree (rmp #2762).\nparallel:\n%s\n"+
-				"serial control:\n%s", parHits, parallelHonestyNodes, serialHits, parallel, serial)
-		}
-		if parHits == parRows {
-			t.Errorf("ParallelCountScan reported dbhits=%d equal to its single emitted row. "+
-				"This is the extreme case of a derived figure being unrelated to the work: "+
-				"rows=1 for a walk of %d nodes:\n%s", parHits, parallelHonestyNodes, parallel)
+		// Since rmp #3192 the O(1) count pushdown is tried before the parallel count
+		// reduce, so this query plans an AllNodesCountScan on BOTH sides of the
+		// threshold and no engine-planned query reaches ParallelCountScan. Its
+		// per-morsel db-hits accounting is gated at the operator level by
+		// cypher/exec's parallel_storage_accesses_test.go. What this arm holds is
+		// the property the threshold must not change: the same bare count reports
+		// the same figure — one count-store read (rmp #2789) — whichever side of the
+		// threshold the graph is on, and never a walk of every node.
+		for _, threshold := range []int{serialThreshold, parallelThreshold} {
+			plan := profile(t, threshold, q)
+			rows, hits, known, found := profiledCells(plan, "AllNodesCountScan")
+			if !found {
+				t.Fatalf("threshold %d: %q no longer plans an AllNodesCountScan:\n%s",
+					threshold, q, plan)
+			}
+			if strings.Contains(plan, "ParallelCountScan") {
+				t.Fatalf("threshold %d: %q planned the parallel count reduce, which walks every "+
+					"node, ahead of the O(1) count store (rmp #3192):\n%s", threshold, q, plan)
+			}
+			if !known || hits != 1 || rows != 1 {
+				t.Errorf("threshold %d: AllNodesCountScan reported rows=%d dbhits=%d (known=%v), "+
+					"want one row and one count-store read:\n%s", threshold, rows, hits, known, plan)
+			}
 		}
 	})
 }

@@ -125,8 +125,10 @@ const columnarScanQuery = `MATCH (p:` + pushdownLabel + `) WHERE p.v >= 0 RETURN
 // The two physical plans this file asserts. Pinning the exact text means an
 // unexpected third plan fails loudly instead of being measured under the wrong
 // label. Kept in step with the same constants in
-// cypher/label_count_pushdown_gate_test.go.
-const planPushdown = "Project\n└─ LabelCountScan"
+// cypher/label_count_pushdown_gate_test.go. The leaf's `(est. rows=1 exact)` arrived
+// with rmp #2789: a count-store leaf emits one row by construction, so the estimate
+// is the constant 1 at every n and can be pinned with the shape.
+const planPushdown = "Project\n└─ LabelCountScan (est. rows=1 exact)"
 
 // scanPlanFor renders the scanning plan for one label. The boxing differential
 // below measures two labels of the SAME shape, so the expected plan has to be
