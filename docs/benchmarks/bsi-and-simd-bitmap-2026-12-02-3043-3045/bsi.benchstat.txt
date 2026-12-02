@@ -1,0 +1,39 @@
+goos: darwin
+goarch: arm64
+pkg: github.com/FlavioCFOliveira/GoGraph/graph/index/btree
+cpu: Apple M4
+                                       │     btree      │                 bsi                 │
+                                       │     sec/op     │    sec/op     vs base               │
+BSIEval/op=range_1pct-10                   474.9µ ± ∞ ¹   420.2µ ± ∞ ¹  -11.52% (p=0.008 n=5)
+BSIEval/op=range_10pct-10                 6522.8µ ± ∞ ¹   677.0µ ± ∞ ¹  -89.62% (p=0.008 n=5)
+BSIEval/op=range_label_10pct-10           6672.7µ ± ∞ ¹   589.1µ ± ∞ ¹  -91.17% (p=0.008 n=5)
+BSIEval/op=sum_range_label_10pct-10       6907.2µ ± ∞ ¹   731.1µ ± ∞ ¹  -89.42% (p=0.008 n=5)
+BSIEval/op=minmax_range_label_10pct-10     6.924m ± ∞ ¹   1.100m ± ∞ ¹  -84.12% (p=0.008 n=5)
+BSIEval/op=sum_label-10                  2755.09µ ± ∞ ¹   34.29µ ± ∞ ¹  -98.76% (p=0.008 n=5)
+BSIEval/op=minmax_label-10                2756.4µ ± ∞ ¹   385.2µ ± ∞ ¹  -86.02% (p=0.008 n=5)
+geomean                                    3.578m         404.8µ        -88.69%
+¹ need >= 6 samples for confidence interval at level 0.95
+
+                                       │     btree     │                     bsi                     │
+                                       │     B/op      │      B/op        vs base                    │
+BSIEval/op=range_1pct-10                 60.99Ki ± ∞ ¹    947.63Ki ± ∞ ¹     +1453.70% (p=0.008 n=5)
+BSIEval/op=range_10pct-10                519.5Ki ± ∞ ¹    1366.7Ki ± ∞ ¹      +163.08% (p=0.008 n=5)
+BSIEval/op=range_label_10pct-10          624.4Ki ± ∞ ¹    1317.9Ki ± ∞ ¹      +111.08% (p=0.008 n=5)
+BSIEval/op=sum_range_label_10pct-10      624.5Ki ± ∞ ¹    1319.7Ki ± ∞ ¹      +111.32% (p=0.008 n=5)
+BSIEval/op=minmax_range_label_10pct-10   624.5Ki ± ∞ ¹    3047.3Ki ± ∞ ¹      +387.94% (p=0.008 n=5)
+BSIEval/op=sum_label-10                    160.0 ± ∞ ¹      1840.0 ± ∞ ¹     +1050.00% (p=0.008 n=5)
+BSIEval/op=minmax_label-10                 160.0 ± ∞ ¹   1694440.0 ± ∞ ¹  +1058925.00% (p=0.008 n=5)
+geomean                                  40.81Ki           573.5Ki           +1305.50%
+¹ need >= 6 samples for confidence interval at level 0.95
+
+                                       │    btree    │                    bsi                    │
+                                       │  allocs/op  │   allocs/op     vs base                   │
+BSIEval/op=range_1pct-10                 175.0 ± ∞ ¹      721.0 ± ∞ ¹     +312.00% (p=0.008 n=5)
+BSIEval/op=range_10pct-10                271.0 ± ∞ ¹      766.0 ± ∞ ¹     +182.66% (p=0.008 n=5)
+BSIEval/op=range_label_10pct-10          303.0 ± ∞ ¹      721.0 ± ∞ ¹     +137.95% (p=0.008 n=5)
+BSIEval/op=sum_range_label_10pct-10      304.0 ± ∞ ¹      767.0 ± ∞ ¹     +152.30% (p=0.008 n=5)
+BSIEval/op=minmax_range_label_10pct-10   304.0 ± ∞ ¹     2760.0 ± ∞ ¹     +807.89% (p=0.008 n=5)
+BSIEval/op=sum_label-10                  1.000 ± ∞ ¹     46.000 ± ∞ ¹    +4500.00% (p=0.008 n=5)
+BSIEval/op=minmax_label-10               1.000 ± ∞ ¹   1793.000 ± ∞ ¹  +179200.00% (p=0.008 n=5)
+geomean                                  53.94            683.3          +1166.80%
+¹ need >= 6 samples for confidence interval at level 0.95
