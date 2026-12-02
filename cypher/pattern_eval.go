@@ -1893,6 +1893,12 @@ func nodeIDFromValue(v expr.Value, mapper *graph.Mapper[string]) (graph.NodeID, 
 		id := graph.NodeID(t)
 		_, ok := mapper.Resolve(id)
 		return id, ok
+	case *expr.LazyNodeValue:
+		// A subquery's correlated node may be bound lazily since rmp #3198,
+		// when the same expression also reads one of its properties.
+		id := graph.NodeID(t.ID())
+		_, ok := mapper.Resolve(id)
+		return id, ok
 	}
 	return 0, false
 }

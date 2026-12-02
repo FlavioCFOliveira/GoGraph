@@ -454,8 +454,14 @@ func (e *subqueryEvaluator) compileSubAST(innerAST ast.Query, row expr.RowContex
 	// Collect the outer-scope variables in deterministic order. Stable order
 	// matters: column i in the seed Row must map to the same variable on every
 	// drive call.
-	outerVars := outerVarsFromRow(row)
+	return e.compileSubASTVars(innerAST, outerVarsFromRow(row), combine)
+}
 
+// compileSubASTVars is [subqueryEvaluator.compileSubAST] for a caller that has
+// already enumerated the correlation variables, in sorted order: the
+// projection-position Apply lift (rmp #3197), which seeds the pipeline from an
+// outer row rather than from a [expr.RowContext].
+func (e *subqueryEvaluator) compileSubASTVars(innerAST ast.Query, outerVars []string, combine bool) (*compiledSubquery, error) {
 	// Build the inner plan with an Argument leaf carrying the correlation
 	// vars. The Argument's Tag is shared with the seed exec.Argument we
 	// register under argByTag below so the physical builder routes the seed
@@ -685,9 +691,9 @@ func outerVarsFromRow(row expr.RowContext) []string {
 	return out
 }
 
-// downgradeForRow converts a NodeValue or RelValue back to the IntegerValue
-// representation expected by inner scans and expands. Other values pass
-// through unchanged.
+// downgradeForRow converts a node or relationship value, eager or lazy, back to
+// the IntegerValue representation expected by inner scans and expands. Other
+// values pass through unchanged.
 func downgradeForRow(v expr.Value) expr.Value {
 	if v == nil {
 		return expr.Null
@@ -697,6 +703,13 @@ func downgradeForRow(v expr.Value) expr.Value {
 		return expr.IntegerValue(int64(t.ID))
 	case expr.RelationshipValue:
 		return expr.IntegerValue(int64(t.ID))
+	case *expr.LazyNodeValue:
+		// A lazy binding reaches a subquery since rmp #3198. It may be drawn from
+		// a pooled arena that is recycled after the row, so only its id may be
+		// kept in the seed.
+		return expr.IntegerValue(int64(t.ID()))
+	case *expr.LazyRelationshipValue:
+		return expr.IntegerValue(int64(t.ID()))
 	default:
 		return v
 	}

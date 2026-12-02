@@ -11425,7 +11425,9 @@ func buildOperatorRec(
 		if lw, ok := walker.(*lpgNodeWalker); ok {
 			projG = lw.g
 		}
-		return buildIRProjection(p.Items, child, schema, projG, params, reg, bopts)
+		// Projection-position COUNT { } / EXISTS { } lift (rmp #3197).
+		child, lifted := liftProjectionSubqueries(p.Items, child, schema, projG, bopts)
+		return buildIRProjection(p.Items, child, schema, projG, params, reg, bopts, lifted)
 
 	case *ir.Expand:
 		child, err := buildOperator(p.Child, walker, labelSrc, reg, params, schema, idxMgr, procReg, argByTag, bopts)
@@ -14430,9 +14432,12 @@ func newAggregationEval(
 			// result can be a value the slots hold (a pass-through column, a lazy
 			// node) but never the slots themselves — expr.RowContext is not an
 			// expr.Value. A gated plan exists only when analyseNodeScalarUse did
-			// not bail, i.e. the expression has no subquery, comprehension,
-			// pattern, reduce or map projection, the only kinds whose evaluator
-			// could keep a reference to the RowContext past the call.
+			// not bail, i.e. the expression has no comprehension, pattern, reduce
+			// or map projection, the only kinds whose evaluator could keep a
+			// reference to the RowContext past the call. A subquery does not bail
+			// (rmp #3198): its evaluator copies the bindings it needs into a seed
+			// row, as ids ([downgradeForRow]), and keeps no reference to the
+			// RowContext or to any value in it.
 			return func(row exec.Row) (expr.Value, error) {
 				return evalRowPooledOwned(astExpr, row, bp, params, reg)
 			}
@@ -15920,8 +15925,10 @@ type nodeScalarUse struct {
 	needsLabelList bool
 	needsKeyNames  bool
 	needsWholeNode bool
-	// nodeRefOnly is never set by [analyseNodeScalarUse]. The aggregation builder
-	// sets it, together with needsWholeNode, on a use it constructs for a bare
+	// nodeRefOnly is set by [analyseNodeScalarUse] for a variable read only for
+	// its identity by a subquery body (rmp #3198), whose seed row carries the id.
+	// The aggregation builder also sets it, together with needsWholeNode, on a
+	// use it constructs for a bare
 	// variable whose consumer needs a plain node binding only as a REFERENCE —
 	// the argument of count(DISTINCT x), which reads identity alone, and a
 	// grouping key that [newAggregationNodeKeyEval] materialises itself (rmp
@@ -15950,11 +15957,15 @@ func (u *nodeScalarUse) hasScalarFnNeed() bool {
 //
 // Robustness is the priority over coverage: the walk recurses only through an
 // explicit allowlist of composite expression kinds. Any kind outside that set
-// — subqueries, comprehensions, pattern expressions, reduce, map projection —
-// sets a bailout flag, which forces the caller to fall back to full eager
+// — comprehensions, pattern expressions, reduce, map projection — sets a
+// bailout flag, which forces the caller to fall back to full eager
 // materialisation for every variable. This guarantees the analysis can never
 // silently miss a non-scalar use of a node variable (which would be a
 // correctness bug); a new AST node type added later defaults to the safe path.
+//
+// An EXISTS / COUNT / COLLECT subquery is on the allowlist since rmp #3198; its
+// body is classified by [analyseSubqueryBodyUse], which still bails on the body
+// shapes that can name an outer variable without spelling it.
 //
 // The analysis must only be applied to a single read-only expression evaluated
 // inside the query's pinned visibility barrier (the WHERE predicate and the
@@ -15973,6 +15984,9 @@ func (u *nodeScalarUse) hasScalarFnNeed() bool {
 // the derived boolean ever escapes into a row, never the placeholder itself.
 func analyseNodeScalarUse(e ast.Expression) (uses map[string]*nodeScalarUse, bailout bool) {
 	uses = map[string]*nodeScalarUse{}
+	// subqIdentity collects the names a subquery body reads only for their
+	// identity (rmp #3198); nil until the walk meets a subquery.
+	var subqIdentity map[string]struct{}
 	get := func(name string) *nodeScalarUse {
 		u, ok := uses[name]
 		if !ok {
@@ -16078,14 +16092,38 @@ func analyseNodeScalarUse(e ast.Expression) (uses map[string]*nodeScalarUse, bai
 				walk(alt.Consequent)
 			}
 			walk(v.ElseExpr)
+		case *ast.ExistsSubquery, *ast.CountSubquery, *ast.CollectSubquery:
+			// rmp #3198: a subquery body is analysed rather than bailed on. See
+			// [analyseSubqueryBodyUse] for the classification.
+			if subqIdentity == nil {
+				subqIdentity = map[string]struct{}{}
+			}
+			if !analyseSubqueryBodyUse(v, subqIdentity, get) {
+				bailout = true
+			}
 		default:
-			// Unknown / complex kind (subquery, comprehension, pattern,
-			// reduce, map projection, or a future node type): bail to the
-			// safe eager path rather than risk missing a non-scalar use.
+			// Unknown / complex kind (comprehension, pattern, reduce, map
+			// projection, or a future node type): bail to the safe eager path
+			// rather than risk missing a non-scalar use.
 			bailout = true
 		}
 	}
 	walk(e)
+	// rmp #3198: a variable a subquery body reads only for its identity, and that
+	// nothing else in the expression needs, binds its raw node id. The seed of the
+	// subquery's inner pipeline is the id ([downgradeForRow]), so materialising the
+	// node would be pure waste. needsWholeNode stays set alongside nodeRefOnly, as
+	// the aggregation builder sets it (rmp #2732): every non-plain-node binding of
+	// the name — a relationship, a path — is still built in full, and only the
+	// plain-node branch of [populateRowCtx] honours nodeRefOnly.
+	for name := range subqIdentity {
+		u := get(name)
+		if !u.needsWholeNode && len(u.keys) == 0 && len(u.presenceKeys) == 0 &&
+			!u.needsLabels && !u.hasScalarFnNeed() {
+			u.needsWholeNode = true
+			u.nodeRefOnly = true
+		}
+	}
 	// C1 reconciliation (#1638): a key recorded BOTH as a value use (keys) and a
 	// presence use (presenceKeys) is value-needed — e.g. `r.k IS NOT NULL AND
 	// r.k > x` reads k as both. Drop every such key from presenceKeys so the two
@@ -16748,10 +16786,12 @@ type pooledRowCtx struct {
 //
 // Safety rests on the same gate that drives partial materialisation: a pooled
 // unit is used ONLY when scalarUse != nil, which [analyseNodeScalarUse] sets
-// only for expressions with no subquery / comprehension / pattern (it bails to
-// nil otherwise). Those bailed-out kinds are exactly the ones whose evaluator
-// could retain the RowContext (or a lazy node) beyond the call, so the gate
-// guarantees no evaluator keeps a reference to anything we are about to recycle.
+// only for expressions with no comprehension / pattern (it bails to nil
+// otherwise). Those bailed-out kinds are exactly the ones whose evaluator could
+// retain the RowContext (or a lazy node) beyond the call, so the gate guarantees
+// no evaluator keeps a reference to anything we are about to recycle. A subquery
+// is admitted (rmp #3198) because its evaluator retains neither: it copies each
+// binding into its seed row as an id ([downgradeForRow]).
 //
 // The bindings were a map until rmp #2876; they are now positional slots named
 // by the plan's [expr.RowLayout], so filling a row stores by index and clearing
@@ -17951,6 +17991,7 @@ func buildIRProjection(
 	params map[string]expr.Value,
 	reg expr.FunctionRegistry,
 	bopts *buildOpts,
+	lifted map[ast.Expression]int,
 ) (exec.Operator, error) {
 	projItems := make([]exec.ProjectionItem, len(items))
 	// Snapshot the INPUT schema before the loop mutates it. Each projection
@@ -17989,7 +18030,12 @@ func buildIRProjection(
 		exprStr := item.Expression
 
 		var evalFn func(exec.Row) (expr.Value, error)
-		if item.Expr != nil {
+		if back, isLifted := lifted[item.Expr]; isLifted {
+			// A COUNT { } / EXISTS { } item lifted into a [subqueryApply] below
+			// this projection (rmp #3197): its value is already in the input row,
+			// back columns from the end — see [liftProjectionSubqueries].
+			evalFn = liftedSubqueryRead(back)
+		} else if item.Expr != nil {
 			if v, ok := item.Expr.(*ast.Variable); ok {
 				// VLE relationship-list fast path: reconstruct a list of
 				// RelationshipValues from the flat alternating ListValue
@@ -18534,7 +18580,10 @@ func buildIRProjection(
 				scalarUse, bail := analyseNodeScalarUseFor(bopts, capturedExpr)
 				projectsWholeNode := bail
 				for _, u := range scalarUse {
-					if u.needsWholeNode {
+					// A nodeRefOnly use is a subquery's correlation read (rmp
+					// #3198): the subquery returns its own value, never the outer
+					// binding, so the raw id it binds cannot escape into the row.
+					if u.needsWholeNode && !u.nodeRefOnly {
 						projectsWholeNode = true
 						break
 					}
@@ -19027,7 +19076,7 @@ func tryBuildColumnarFilterChain(
 	cpred, _ := buildColumnarPredicate(sel.PredicateExpr, schema, g, params, reg, bopts)
 	filter := exec.NewColumnarFilter(scanCP, predFn, cpred)
 	claimFused(bopts, sel, filter, walker, params)
-	projOp, err := buildIRProjection(proj.Items, profileIntermediate(bopts, filter), schema, g, params, reg, bopts)
+	projOp, err := buildIRProjection(proj.Items, profileIntermediate(bopts, filter), schema, g, params, reg, bopts, nil)
 	if err != nil {
 		return nil, false, err
 	}
@@ -19197,7 +19246,7 @@ func tryBuildColumnarExpandFilterChain(
 	filter := exec.NewColumnarFilter(profileIntermediateChunk(bopts, colExp),
 		chainRowPredicates(rowPreds), makeColumnarConjunctionPredicate(cpreds))
 	claimFused(bopts, sel, filter, walker, params)
-	projOp, err := buildIRProjection(proj.Items, profileIntermediate(bopts, filter), schema, g, params, reg, bopts)
+	projOp, err := buildIRProjection(proj.Items, profileIntermediate(bopts, filter), schema, g, params, reg, bopts, nil)
 	if err != nil {
 		return nil, false, err
 	}

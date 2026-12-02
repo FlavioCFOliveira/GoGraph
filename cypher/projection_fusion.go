@@ -330,8 +330,14 @@ func unionNodeScalarUses(items []fusableProjItem) (map[string]*nodeScalarUse, bo
 				m = &nodeScalarUse{
 					keys:         make(map[string]struct{}, len(u.keys)),
 					presenceKeys: make(map[string]struct{}, len(u.presenceKeys)),
+					// nodeRefOnly is AND-ed, not OR-ed (rmp #3198): the shared
+					// context may bind the raw id only when EVERY item that names
+					// the variable reads it as a reference.
+					nodeRefOnly: u.nodeRefOnly,
 				}
 				out[name] = m
+			} else {
+				m.nodeRefOnly = m.nodeRefOnly && u.nodeRefOnly
 			}
 			for k := range u.keys {
 				m.keys[k] = struct{}{}
