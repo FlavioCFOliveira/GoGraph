@@ -42,6 +42,7 @@ package cypher
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
@@ -160,6 +161,12 @@ type compiledSubquery struct {
 	// de-duplicating UNION), op is the [exec.Union] fold over the branches' ops,
 	// arg is nil, and a drive seeds every branch's Argument before Init.
 	branches []*compiledSubquery
+
+	// keepValue[i] reports that outerVars[i] is named by an expression of the
+	// body, so a relationship bound to it seeds as its value rather than its id
+	// (rmp #3202); see [seedValue]. It is set on every pipeline a drive seeds:
+	// the top-level one and each UNION branch.
+	keepValue []bool
 
 	// seed is the seed Row every drive of this pipeline rewrites in place
 	// (rmp #2616), so a drive allocates no row of its own. Reuse is sound
@@ -471,11 +478,60 @@ func (e *subqueryEvaluator) compileSubASTVars(innerAST ast.Query, outerVars []st
 	if err != nil {
 		return nil, fmt.Errorf("translate inner: %w", err)
 	}
+	var cs *compiledSubquery
 	switch innerPlan.(type) {
 	case *ir.Union, *ir.UnionAll:
-		return e.compileUnion(innerPlan, outerVars, tag, combine)
+		cs, err = e.compileUnion(innerPlan, outerVars, tag, combine)
+	default:
+		cs, err = e.compileBranch(innerPlan, outerVars, tag)
 	}
-	return e.compileBranch(innerPlan, outerVars, tag)
+	if err != nil {
+		return nil, err
+	}
+	// Every pipeline a drive may seed carries the flags: the top-level one, and
+	// each UNION branch, which an EXISTS drives on its own.
+	cs.keepValue = bodyExpressionVars(innerAST, outerVars)
+	for _, b := range cs.branches {
+		b.keepValue = cs.keepValue
+	}
+	return cs, nil
+}
+
+// bodyExpressionVars reports, for each of outerVars, whether an expression of
+// the body names it — any [ast.Variable] occurrence, which is how a body reads
+// a variable other than as a pattern element (rmp #3202).
+func bodyExpressionVars(body ast.Query, outerVars []string) []bool {
+	keep := make([]bool, len(outerVars))
+	for n := range ast.Walk(body) {
+		if v, ok := n.(*ast.Variable); ok {
+			if i, found := slices.BinarySearch(outerVars, v.Name); found {
+				keep[i] = true
+			}
+		}
+	}
+	return keep
+}
+
+// seedValue is the value a drive seeds for one correlation variable.
+//
+// A node always seeds as its id ([downgradeForRow]): the inner pipeline
+// materialises a node it reads from the id itself. A relationship cannot be
+// rebuilt from its edge id inside the body, whose scope carries none of the
+// outer pattern's relationship metadata, so a body EXPRESSION that reads one —
+// `type(r)`, `properties(r)`, `s = r`, `r.w` — needs the value (rmp #3202).
+// keep says the body names the variable in an expression; a relationship it
+// names only as a pattern element still seeds as its id.
+//
+// A lazy relationship is never kept: it may be drawn from a pooled arena that
+// is recycled after the row. The scalar-use analysis loads in full every
+// relationship a body expression reads, so a kept one is never lazy.
+func seedValue(v expr.Value, keep bool) expr.Value {
+	if keep {
+		if rv, ok := v.(expr.RelationshipValue); ok {
+			return rv
+		}
+	}
+	return downgradeForRow(v)
 }
 
 // compileBranch physically builds one translated subquery pipeline rooted at an
@@ -655,7 +711,7 @@ func (e *subqueryEvaluator) prepareDrive(ctx context.Context, cs *compiledSubque
 		// Downgrade NodeValue / RelValue back to IntegerValue(ID) so the inner
 		// plan's scan/expand operators see the same NodeID layout they expect.
 		bound, _ := row.Get(v)
-		seedRow[i] = downgradeForRow(bound)
+		seedRow[i] = seedValue(bound, cs.keepValue[i])
 	}
 	if cs.arg != nil {
 		cs.arg.SetOuterRow(seedRow)

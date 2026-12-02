@@ -29,7 +29,7 @@ package cypher
 // same correlation set, and the same seed. The correlation set is the names the
 // evaluator would have found bound in the first row's context (the bound slots of
 // an ungated context: every schema name whose cell is present). The seed of each
-// name is [downgradeForRow] of its binding, and the binding is produced by
+// name is [seedValue] of its binding, and the binding is produced by
 // [populateRowCtx] under a use that is nodeRefOnly and needsWholeNode for every
 // name: a plain node binds its raw id, which downgrades to the same id the eager
 // upgrade-then-downgrade yields, and every other kind (relationship, path,
@@ -286,7 +286,7 @@ func (op *subqueryApply) Next(out *exec.Row) (bool, error) {
 	}
 	seed := cs.seed[:n]
 	for i, s := range op.slotOf {
-		seed[i] = downgradeForRow(slots[s])
+		seed[i] = seedValue(slots[s], cs.keepValue[i])
 	}
 	cs.arg.SetOuterRow(seed)
 	if err := cs.op.Init(op.ctx); err != nil {
@@ -393,13 +393,18 @@ func (op *subqueryApply) Close() error {
 // variable the subquery correlates on: the walk over-approximates, since a name
 // the body binds afresh is indistinguishable here from an outer one.
 //
-// The classification follows what the subquery's seed row carries, which is the
-// id of a correlated node or relationship ([downgradeForRow]):
+// The classification follows what the subquery's seed row carries: the id of a
+// correlated node, and the id of a correlated relationship unless a body
+// expression reads it, in which case the relationship value itself
+// ([seedValue]):
 //
 //   - IDENTITY — a pattern element or path variable, the receiver of a property
 //     access or label test, or a name the body binds (alias, UNWIND, FOREACH,
-//     comprehension or reduce variable). The name goes into identity; the caller
-//     makes it nodeRefOnly when nothing else in the expression needs it.
+//     comprehension or reduce variable). The name goes into identity, marked
+//     true when a body expression reads it (a receiver); the caller makes it
+//     nodeRefOnly when nothing else in the expression needs it, and loads it in
+//     full when the outer expression needs it too and a body expression reads
+//     it (rmp #3202).
 //   - ENTITY — any other occurrence of a bare variable, such as `RETURN n`,
 //     `m = n` or a function argument. It sets needsWholeNode, so the node is
 //     fully loaded.
@@ -407,10 +412,12 @@ func (op *subqueryApply) Close() error {
 // It bails on `RETURN *` / `WITH *`, which project every variable in scope
 // without naming one, and on a procedure CALL, whose YIELD binds names the
 // walk does not see.
-func analyseSubqueryBodyUse(sub ast.Expression, identity map[string]struct{}, get func(string) *nodeScalarUse) bool {
+func analyseSubqueryBodyUse(sub ast.Expression, identity map[string]bool, get func(string) *nodeScalarUse) bool {
 	ident := func(name string) {
 		get(name)
-		identity[name] = struct{}{}
+		if _, seen := identity[name]; !seen {
+			identity[name] = false
+		}
 	}
 	identPtr := func(name *string) {
 		if name != nil {
@@ -477,7 +484,8 @@ func analyseSubqueryBodyUse(sub ast.Expression, identity map[string]struct{}, ge
 			receiver(x.Receiver)
 		case *ast.Variable:
 			if _, ok := receivers[x]; ok {
-				ident(x.Name)
+				get(x.Name)
+				identity[x.Name] = true
 			} else {
 				get(x.Name).needsWholeNode = true
 			}

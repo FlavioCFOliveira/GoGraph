@@ -82,8 +82,9 @@ func anchorScalar(t *testing.T, e *Engine, q string) string {
 // the fixture was too balanced for the cost gate to admit anything, which is exactly
 // how the openCypher TCK scenario for this spelling stays green over a broken build.
 //
-// On the pre-fix build every anonymous-source row asserts twice over: the scalar is
-// 0 instead of 1, and the swap fires where it must now decline.
+// On the pre-#2603 build every anonymous-source row failed on its scalar (0 instead
+// of 1). Since rmp #2604 the swap fires again for these spellings, under a minted
+// mirror name, and the scalar must still be right.
 func TestAnchorSwapAnonymous_SourceAnonymousKeepsTheRows(t *testing.T) {
 	for _, fx := range []struct {
 		name  string
@@ -151,10 +152,11 @@ func TestAnchorSwapAnonymous_SourceAnonymousKeepsTheRows(t *testing.T) {
 							"rows (rmp #2603: the mirror re-checks the from-label through a "+
 							"variable name the anonymous head does not have)", tc.anon, got, tc.want)
 					}
-					if firedAnon != 0 {
-						t.Fatalf("the anchor swap fired %d time(s) for %q; an anonymous source must "+
-							"decline the site, because the mirror cannot re-check its label",
-							firedAnon, tc.anon)
+					// Firing assertion, flipped by rmp #2604: the mirror now re-checks
+					// the source label through a minted name, so the swap fires.
+					if firedAnon == 0 {
+						t.Fatalf("the anchor swap did not fire for %q; since rmp #2604 an anonymous "+
+							"source is mirrored under a minted name", tc.anon)
 					}
 
 					// Non-vacuity: the fixture must actually reach the peephole, so
@@ -226,10 +228,12 @@ func TestAnchorSwapAnonymous_TCKMatch2Shape(t *testing.T) {
 			q:    "MATCH (:A)-[r:T1]->(:B) RETURN count(r)",
 		},
 		{
-			// Typed AND skewed: the peephole engages. Pre-#2603 this returned 0.
-			name:  "typed_skewed_anonymous_source",
-			extra: "UNWIND range(1,40) AS i CREATE (:A {i:i})",
-			q:     "MATCH (:A)-[r:T1]->(:B) RETURN count(r)",
+			// Typed AND skewed: the peephole engages. Pre-#2603 this returned 0;
+			// #2603 declined the swap; since #2604 it fires again, correctly.
+			name:     "typed_skewed_anonymous_source",
+			extra:    "UNWIND range(1,40) AS i CREATE (:A {i:i})",
+			q:        "MATCH (:A)-[r:T1]->(:B) RETURN count(r)",
+			wantFire: true,
 		},
 		{
 			// The same skew with the source NAMED: this is the spelling that always
@@ -276,9 +280,9 @@ func TestAnchorSwapAnonymous_TCKMatch2Shape(t *testing.T) {
 // the synthesised key `__anon_to_N`, never under "". So the predicate resolves to no
 // column, evaluates to NULL, and drops every row.
 //
-// If a future change makes the mirror bind that endpoint to a readable name (the
-// alternative fix, which would recover the optimisation for these patterns), this test
-// fails — and the guard should then be revisited rather than left in place by inertia.
+// Since rmp #2604 the collector mints that readable name, so the swap fires for an
+// anonymous head; the first half of this test pins that, and the second half keeps
+// the empty-name mirror visible as the failure the minted name prevents.
 func TestAnchorSwapAnonymous_MirrorCannotReCheckAnEmptyName(t *testing.T) {
 	// The site the translator would produce for `MATCH (:A)-[:R]->(b:B)`, built by
 	// hand because matchAnchorSite now (correctly) refuses to return it.
@@ -291,13 +295,35 @@ func TestAnchorSwapAnonymous_MirrorCannotReCheckAnEmptyName(t *testing.T) {
 		fromVar: "", fromLabel: "A", toVar: "b", toLabel: "B", relType: "R",
 	}
 
-	// Precondition: this really is the shape the translator emits, so the hand-built
-	// site is not a strawman.
-	real, ok := firstAnchorSite(t, translateForTest(t, "MATCH (:A)-[r:R]->(b:B) RETURN b"))
-	if ok {
-		t.Fatalf("matchAnchorSite accepted an anonymous-source site (%s); the #2603 guard is gone",
-			siteFingerprint(&real))
+	// The translator's own site for this shape. Firing assertion, flipped by rmp
+	// #2604: the matcher accepts it, with NO name to mirror under, and only the
+	// collector — which sees the plan namespace — mints one.
+	plan := translateForTest(t, "MATCH (:A)-[r:R]->(b:B) RETURN b")
+	real, ok := firstAnchorSite(t, plan)
+	if !ok {
+		t.Fatalf("matchAnchorSite declined the anonymous-source site; rmp #2604 mirrors it")
 	}
+	if real.fromVar != "" || real.mirrorFrom != "" {
+		t.Fatalf("matched site has fromVar=%q mirrorFrom=%q, want both empty before collection",
+			real.fromVar, real.mirrorFrom)
+	}
+	collected := collectAnchorSwapCandidates(plan)
+	if len(collected) != 1 || collected[0].mirrorFrom == "" {
+		t.Fatalf("the collector did not mint a mirror name for the anonymous head: %+v", collected)
+	}
+	minted, ok := mirrorAnchorSite(&collected[0]).(*ir.Selection)
+	if !ok {
+		t.Fatalf("mirror root is %T, want *ir.Selection", mirrorAnchorSite(&collected[0]))
+	}
+	if recv := minted.PredicateExpr.(*ast.LabelPredicate).Receiver.(*ast.Variable).Name; recv != collected[0].mirrorFrom {
+		t.Fatalf("collected mirror re-checks the label through %q, want the minted %q", recv, collected[0].mirrorFrom)
+	}
+	if to := minted.Child.(*ir.Expand).ToVar; to != collected[0].mirrorFrom {
+		t.Fatalf("collected mirror binds the endpoint under %q, want the minted %q", to, collected[0].mirrorFrom)
+	}
+
+	// The hand-built site below carries no minted name — the shape #2603 fixed —
+	// and its mirror must still show why the name is required.
 
 	mirror := mirrorAnchorSite(&site)
 	top, ok := mirror.(*ir.Selection)
@@ -313,10 +339,8 @@ func TestAnchorSwapAnonymous_MirrorCannotReCheckAnEmptyName(t *testing.T) {
 		t.Fatalf("mirror predicate receiver is %T, want *ast.Variable", pred.Receiver)
 	}
 	if recv.Name != "" {
-		t.Fatalf("the mirror now re-checks the from-label through the readable name %q instead of "+
-			"the empty name: the anonymous-source guard in matchAnchorSite may no longer be "+
-			"necessary, and #2603's cost (the swap declines for every anonymous-head pattern) "+
-			"can be recovered — re-derive the guard rather than leaving it in place", recv.Name)
+		t.Fatalf("a site with no minted name mirrored under %q; the empty-name mirror is the "+
+			"#2603 failure and must stay visible here", recv.Name)
 	}
 	mirrorExp, ok := top.Child.(*ir.Expand)
 	if !ok {

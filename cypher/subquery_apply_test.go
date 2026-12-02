@@ -116,6 +116,9 @@ func TestSubqueryApply_DifferentialAgainstTheEvaluator(t *testing.T) {
 		{name: "edge", match: "MATCH (n:A)-[r:K]->(o)", keys: "n.id, o.id, r.w", bodies: append(slices.Clone(common),
 			"MATCH (o)-[:L]->(m) WHERE m <> n",
 			"MATCH (n)-[s:K]->(m) WHERE s.w > r.w",
+			// rmp #3202: the body reads the outer relationship as an entity.
+			"MATCH (o)-[s]->(m) WHERE type(s) = type(r)",
+			"MATCH (x)-[s]->(m) WHERE s = r",
 		)},
 		{name: "optional", match: "MATCH (n) OPTIONAL MATCH (n)-[:L]->(o:B)", keys: "n.id, o.id", bodies: append(slices.Clone(common),
 			"MATCH (o)-[:K]->(m) WHERE m.v >= 0",

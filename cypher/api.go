@@ -580,8 +580,9 @@ type buildOpts struct {
 	// count-store cost gate; every other build path leaves it nil, so
 	// tryBuildAnchorSwap is an always-false lookup there and the written order is
 	// built. A swapped pattern is re-rooted onto its other endpoint with an
-	// identical result multiset — see anchor_swap_plan.go.
-	anchorSwap map[*ir.Expand]bool
+	// identical result multiset — see anchor_swap_plan.go. The value is the name
+	// the mirror binds the from-endpoint under, never empty (rmp #2604).
+	anchorSwap map[*ir.Expand]string
 	// pruneVLE is the set of variable-length expands the read-path build plans
 	// with the endpoint-pruning traversal (rmp #2164): entry.pruneVLE when the
 	// Engine permits it, nil on every other build path, which therefore keeps the
@@ -3357,7 +3358,7 @@ func (e *Engine) explainInputsFor(entry *planCacheEntry, params map[string]expr.
 	// diagnostic, so a consistent snapshot is not required for its rendering.
 	labelSrc := &lpgLabelResolver{g: e.g.ReadAt(nil), eng: e}
 	var reorderSwaps map[*ir.Apply]bool
-	var anchorSwaps map[*ir.Expand]bool
+	var anchorSwaps map[*ir.Expand]string
 	if e.joinReorderEnabled {
 		if cands := collectReorderCandidates(plan); len(cands) > 0 {
 			// This rendering API takes no context, so the gate cannot be
@@ -3397,7 +3398,7 @@ func (e *Engine) explainInputsFor(entry *planCacheEntry, params map[string]expr.
 // prefixSeek carries the Engine's STARTS WITH prefix-rewrite gate (#2127) so a
 // prefix-DISABLED engine does not render a range seek its physical plan would
 // not build.
-func explainWithIndexes(plan ir.LogicalPlan, idxMgr *index.Manager, params map[string]expr.Value, g *lpg.ReadView[string, float64], labelSrc *lpgLabelResolver, reorderSwaps map[*ir.Apply]bool, anchorSwaps map[*ir.Expand]bool, seekHints map[*ir.Selection]bool, prefixSeek bool) string {
+func explainWithIndexes(plan ir.LogicalPlan, idxMgr *index.Manager, params map[string]expr.Value, g *lpg.ReadView[string, float64], labelSrc *lpgLabelResolver, reorderSwaps map[*ir.Apply]bool, anchorSwaps map[*ir.Expand]string, seekHints map[*ir.Selection]bool, prefixSeek bool) string {
 	var b strings.Builder
 	in := explainInputs{
 		plan:         plan,
@@ -3458,7 +3459,7 @@ func explainWithIndexesNode(
 	explainGraph *lpg.ReadView[string, float64],
 	labelSrc *lpgLabelResolver,
 	reorderSwaps map[*ir.Apply]bool,
-	anchorSwaps map[*ir.Expand]bool,
+	anchorSwaps map[*ir.Expand]string,
 	seekHints map[*ir.Selection]bool,
 	prefixSeek bool,
 	prefix string,
@@ -3482,7 +3483,8 @@ func explainWithIndexesNode(
 	// direction) — the physical shape the read path builds. The mirror allocates a
 	// fresh Expand not present in anchorSwaps, so the recursion never re-fires.
 	if sel, ok := plan.(*ir.Selection); ok && len(anchorSwaps) > 0 {
-		if site, ok := matchAnchorSite(sel); ok && anchorSwaps[site.exp] {
+		if site, ok := matchAnchorSite(sel); ok && anchorSwaps[site.exp] != "" {
+			site.mirrorFrom = anchorSwaps[site.exp]
 			explainWithIndexesNode(emit, mirrorAnchorSite(&site), idxMgr, params, explainGraph,
 				labelSrc, reorderSwaps, anchorSwaps, seekHints, prefixSeek, prefix, isRoot, isLast)
 			return
@@ -9255,8 +9257,9 @@ func buildOperatorWriteRec(
 		// CALL { … } in a writing statement (rmp #2046). Both sides are built by
 		// this builder, which hands every read node to [buildOperator], so a body
 		// that writes gets its write operators and a read-only body is unchanged.
-		return buildCallSubquery(p, schema, argByTag, bopts, func(plan ir.LogicalPlan, sch map[string]int, tags map[uint32]*exec.Argument) (exec.Operator, error) {
-			return buildOperatorWrite(plan, walker, labelSrc, reg, params, sch, mutator, constraintReg, idxMgr, tags, bopts)
+		return buildCallSubquery(p, schema, argByTag, bopts, &callSubqueryChildBuilder{
+			walker: walker, labelSrc: labelSrc, reg: reg, params: params, idxMgr: idxMgr, bopts: bopts,
+			write: true, mutator: mutator, constraintReg: constraintReg,
 		})
 
 	case *ir.Foreach:
@@ -11858,8 +11861,9 @@ func buildOperatorRec(
 	case *ir.CallSubquery:
 		// CALL { … } with a read-only body (rmp #2046); a body that writes
 		// reaches the write builder's case instead.
-		return buildCallSubquery(p, schema, argByTag, bopts, func(plan ir.LogicalPlan, sch map[string]int, tags map[uint32]*exec.Argument) (exec.Operator, error) {
-			return buildOperator(plan, walker, labelSrc, reg, params, sch, idxMgr, procReg, tags, bopts)
+		return buildCallSubquery(p, schema, argByTag, bopts, &callSubqueryChildBuilder{
+			walker: walker, labelSrc: labelSrc, reg: reg, params: params, idxMgr: idxMgr, bopts: bopts,
+			procReg: procReg,
 		})
 
 	case *ir.RollUpApply:
@@ -15985,8 +15989,9 @@ func (u *nodeScalarUse) hasScalarFnNeed() bool {
 func analyseNodeScalarUse(e ast.Expression) (uses map[string]*nodeScalarUse, bailout bool) {
 	uses = map[string]*nodeScalarUse{}
 	// subqIdentity collects the names a subquery body reads only for their
-	// identity (rmp #3198); nil until the walk meets a subquery.
-	var subqIdentity map[string]struct{}
+	// identity (rmp #3198), true for a name a body EXPRESSION reads (a property
+	// receiver); nil until the walk meets a subquery.
+	var subqIdentity map[string]bool
 	get := func(name string) *nodeScalarUse {
 		u, ok := uses[name]
 		if !ok {
@@ -16096,7 +16101,7 @@ func analyseNodeScalarUse(e ast.Expression) (uses map[string]*nodeScalarUse, bai
 			// rmp #3198: a subquery body is analysed rather than bailed on. See
 			// [analyseSubqueryBodyUse] for the classification.
 			if subqIdentity == nil {
-				subqIdentity = map[string]struct{}{}
+				subqIdentity = map[string]bool{}
 			}
 			if !analyseSubqueryBodyUse(v, subqIdentity, get) {
 				bailout = true
@@ -16116,12 +16121,20 @@ func analyseNodeScalarUse(e ast.Expression) (uses map[string]*nodeScalarUse, bai
 	// the aggregation builder sets it (rmp #2732): every non-plain-node binding of
 	// the name — a relationship, a path — is still built in full, and only the
 	// plain-node branch of [populateRowCtx] honours nodeRefOnly.
-	for name := range subqIdentity {
+	//
+	// A name a body expression reads (`r.w`) that the outer expression ALSO
+	// needs is loaded in full rather than lazily (rmp #3202): the seed keeps a
+	// relationship such a body reads as its value, and a lazy relationship may
+	// be drawn from a pooled arena that is recycled after the row.
+	for name, inExpr := range subqIdentity {
 		u := get(name)
-		if !u.needsWholeNode && len(u.keys) == 0 && len(u.presenceKeys) == 0 &&
-			!u.needsLabels && !u.hasScalarFnNeed() {
+		switch {
+		case !u.needsWholeNode && len(u.keys) == 0 && len(u.presenceKeys) == 0 &&
+			!u.needsLabels && !u.hasScalarFnNeed():
 			u.needsWholeNode = true
 			u.nodeRefOnly = true
+		case inExpr:
+			u.needsWholeNode = true
 		}
 	}
 	// C1 reconciliation (#1638): a key recorded BOTH as a value use (keys) and a
@@ -19158,7 +19171,7 @@ func tryBuildColumnarExpandFilterChain(
 		// never pre-empt the swap (see [tryBuildAnchorSwap], which buildOperator would
 		// reach first were this recogniser not sitting above it).
 		if len(bopts.anchorSwap) > 0 {
-			if site, isSite := matchAnchorSite(cur); isSite && bopts.anchorSwap[site.exp] {
+			if site, isSite := matchAnchorSite(cur); isSite && bopts.anchorSwap[site.exp] != "" {
 				return nil, false, nil
 			}
 		}
@@ -19360,7 +19373,7 @@ func tryBuildColumnarAggSource(
 		// CARDINALITY (#2090). Columnar execution only removes a constant factor, so it
 		// must never pre-empt the swap.
 		if len(bopts.anchorSwap) > 0 {
-			if site, isSite := matchAnchorSite(cur); isSite && bopts.anchorSwap[site.exp] {
+			if site, isSite := matchAnchorSite(cur); isSite && bopts.anchorSwap[site.exp] != "" {
 				return nil, false, nil
 			}
 		}

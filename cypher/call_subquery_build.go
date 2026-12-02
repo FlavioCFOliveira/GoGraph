@@ -2,19 +2,53 @@ package cypher
 
 // call_subquery_build.go — physical build of the CALL { … } inline subquery
 // (rmp #2046). The read builder and the write builder share it; each passes the
-// recursion it builds children with, so a body that writes is built by the
+// builder it builds children with, so a body that writes is built by the
 // write builder and a read-only body by the read builder.
 
 import (
 	"fmt"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
+	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
+	"github.com/FlavioCFOliveira/GoGraph/cypher/procs"
+	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 )
 
-// callSubqueryChildBuilder builds one child plan against schema, resolving every
-// Argument leaf through argByTag.
-type callSubqueryChildBuilder func(plan ir.LogicalPlan, schema map[string]int, argByTag map[uint32]*exec.Argument) (exec.Operator, error)
+// callSubqueryChildBuilder builds the child plans of a CALL subquery with the
+// read builder, or with the write builder when write is set.
+//
+// It is a struct with a method, not a func value, for an allocation reason. A
+// call through a func value is opaque to escape analysis, so every map handed
+// to it leaks — and the schema and Argument maps reach it from
+// [buildOperatorRec] and [buildOperatorWriteRec], whose parameters they are.
+// When this builder was a closure, that one leak moved the per-execution schema
+// and Argument maps of EVERY read to the heap, CALL or not: three objects on a
+// cache-hit `MATCH (n:N) RETURN count(n)` (TestReadPathAllocationCeiling). A
+// direct call keeps both maps on the stack of [buildPlanEngine].
+type callSubqueryChildBuilder struct {
+	walker   nodeWalkerIface
+	labelSrc labelResolverIface
+	reg      expr.FunctionRegistry
+	params   map[string]expr.Value
+	idxMgr   *index.Manager
+	bopts    *buildOpts
+	// Read builder only.
+	procReg *procs.Registry
+	// Write builder only.
+	write         bool
+	mutator       exec.GraphMutator
+	constraintReg *exec.ConstraintRegistry
+}
+
+// build builds plan against schema, resolving every Argument leaf through
+// argByTag.
+func (b *callSubqueryChildBuilder) build(plan ir.LogicalPlan, schema map[string]int, argByTag map[uint32]*exec.Argument) (exec.Operator, error) {
+	if b.write {
+		return buildOperatorWrite(plan, b.walker, b.labelSrc, b.reg, b.params, schema, b.mutator, b.constraintReg, b.idxMgr, argByTag, b.bopts)
+	}
+	return buildOperator(plan, b.walker, b.labelSrc, b.reg, b.params, schema, b.idxMgr, b.procReg, argByTag, b.bopts)
+}
 
 // buildCallSubquery builds p into an [exec.CallSubquery].
 //
@@ -40,7 +74,7 @@ type callSubqueryChildBuilder func(plan ir.LogicalPlan, schema map[string]int, a
 // dropped by every projection, so the returned columns carry none. A column is
 // recorded as scalar only when every branch says so, because a UNION may combine
 // a scalar in one branch with an entity in another.
-func buildCallSubquery(p *ir.CallSubquery, schema map[string]int, argByTag map[uint32]*exec.Argument, bopts *buildOpts, build callSubqueryChildBuilder) (exec.Operator, error) {
+func buildCallSubquery(p *ir.CallSubquery, schema map[string]int, argByTag map[uint32]*exec.Argument, bopts *buildOpts, b *callSubqueryChildBuilder) (exec.Operator, error) {
 	if argByTag == nil {
 		argByTag = make(map[uint32]*exec.Argument, len(p.ArgTags))
 	}
@@ -49,7 +83,7 @@ func buildCallSubquery(p *ir.CallSubquery, schema map[string]int, argByTag map[u
 		outer = exec.NewSingleRowOperator()
 	} else {
 		var err error
-		if outer, err = build(p.Outer, schema, argByTag); err != nil {
+		if outer, err = b.build(p.Outer, schema, argByTag); err != nil {
 			return nil, err
 		}
 	}
@@ -74,7 +108,7 @@ func buildCallSubquery(p *ir.CallSubquery, schema map[string]int, argByTag map[u
 		}
 		args[i] = exec.NewArgument()
 		argByTag[p.ArgTags[i]] = args[i]
-		op, err := build(bp, schema, argByTag)
+		op, err := b.build(bp, schema, argByTag)
 		delete(argByTag, p.ArgTags[i])
 		if err != nil {
 			return nil, err

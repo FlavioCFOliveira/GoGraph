@@ -248,6 +248,7 @@ var profileCorpus = []string{
 	"MATCH (a:P) WHERE (a)-[:K]->(:P) RETURN a.age",
 	"MATCH (a:P) RETURN a.age, count { MATCH (a)-[:K]->(b:P) } AS c",
 	"MATCH (a:P) RETURN [(a)-[:K]->(b:P) | b.age] AS l",
+	"MATCH (a:P) CALL { WITH a MATCH (a)-[:K]->(b:P) RETURN b.age AS x } RETURN a.age, x",
 
 	// Shortest path.
 	"MATCH (a:P {name:'nm0'}), (b:P {name:'nm7'}), p = shortestPath((a)-[:K*1..5]->(b)) RETURN length(p)",

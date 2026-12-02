@@ -131,7 +131,7 @@ type explainInputs struct {
 	graph        *lpg.ReadView[string, float64]
 	labelSrc     *lpgLabelResolver
 	reorderSwaps map[*ir.Apply]bool
-	anchorSwaps  map[*ir.Expand]bool
+	anchorSwaps  map[*ir.Expand]string
 	seekHints    map[*ir.Selection]bool
 	prefixSeek   bool
 }
