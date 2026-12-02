@@ -1563,14 +1563,17 @@ func (pe *patternEvaluator) boundRelHop(cur graph.NodeID, s step, row expr.RowCo
 }
 
 // relIdentity extracts the identity of a relationship value — its stable handle
-// and its stored start and end nodes — from either representation a row may
-// carry. ok is false for every other value, NULL included.
+// and its stored start and end nodes. ok is false for every other value, NULL
+// included.
+//
+// A [*expr.LazyRelationshipValue] never reaches here, so it has no case (rmp
+// #2674). The lazy form is built only for a variable whose every use in the
+// evaluated expression is a scalar property access or a type predicate, and the
+// use analysis ([analyseNodeScalarUse]) bails out to the eager form on any
+// expression that holds a pattern — the only route into this function.
 func relIdentity(v expr.Value) (id uint64, start, end graph.NodeID, ok bool) {
-	switch r := v.(type) {
-	case expr.RelationshipValue:
+	if r, isRel := v.(expr.RelationshipValue); isRel {
 		return r.ID, graph.NodeID(r.StartID), graph.NodeID(r.EndID), true
-	case *expr.LazyRelationshipValue:
-		return r.ID(), graph.NodeID(r.StartID()), graph.NodeID(r.EndID()), true
 	}
 	return 0, 0, 0, false
 }

@@ -2856,41 +2856,23 @@ func (e *Engine) buildReadPhysical(
 	// ONE instant (rmp #2289). A nil snapshot yields a view of the current
 	// value, which is what the rendering paths pass and what a writer needs.
 	rv := e.g.ReadAt(snap)
-	// ONE heap object for the five per-execution build objects, not five (rmp
-	// #2693). The walker, the label resolver, the per-run subquery evaluator (so
-	// EXISTS { … } / COUNT { … } inside Filter/Project closures can drive their
-	// inner pipelines against the current outer row, task-396), the per-run
-	// pattern evaluator (so WHERE (a)-[:T]->(b) existential predicates can be
-	// evaluated against the live graph, task-961, carrying the Engine's per-query
-	// element budget so a pattern comprehension over a supernode anchor cannot
-	// build an unbounded result list — the same bound collect() enforces, #1294,
-	// #1298) and the build options all have exactly the same lifetime and are all
-	// mutually reachable, so they are allocated together. See [readBuildScaffold]
-	// for why that is safe and why it is not pooled.
+	// ONE heap object for the per-execution build objects (rmp #2693): the
+	// walker, the label resolver and the build options, which have exactly the
+	// same lifetime and are mutually reachable. The subquery evaluator (EXISTS { … }
+	// / COUNT { … } inside Filter/Project closures, task-396) and the pattern
+	// evaluator (WHERE (a)-[:T]->(b) predicates and pattern comprehensions,
+	// task-961, carrying the Engine's per-query element budget, #1294, #1298) are
+	// built on first use, so a statement that holds neither does not pay for them
+	// (rmp #3100). See [readBuildScaffold] for why that is safe and why it is not
+	// pooled.
 	var sc readBuildScaffold
-	walker, labelSrc, subEval, patEval, bopts := (&sc).init(ctx, e, rv, queryReg)
-	// Adjacency-answered count gating (#2232 / #2235, knob added by rmp #2647). The
-	// polarity flips here on purpose: the Engine field is positive to match its
-	// siblings, the evaluator field is NEGATIVE so that the zero value keeps both
-	// rewrites live. That matters because [newPatternEvaluator] has test call sites
-	// that construct an evaluator without an Engine, and an evaluator built outside
-	// this function must behave as it always has rather than silently lose the
-	// optimisation. Set before either evaluator is handed to a build.
-	subEval.adjacencyCountsDisabled = !e.adjacencyCountRewritesEnabled
-	patEval.adjacencyCountsDisabled = !e.adjacencyCountRewritesEnabled
-	// Hand the subquery evaluator this query's parameters and build options so an
-	// inner plan is compiled in a scope that can resolve them (rmp #2507). It has
-	// to happen HERE rather than at construction because bopts holds subEval, so
-	// neither can be built with the other already in hand. Every field the child
-	// reads is set above this line; nothing assigned below it is carried (see
-	// [buildOpts.forSubquery]).
-	subEval.bind(params, bopts)
-	// The pattern evaluator needs the same parameters, for the same reason: it
-	// matches an inline property map itself instead of through a planned Filter,
-	// and a string literal inside a WHERE arrives there as a hoisted parameter. It
-	// also needs the subquery evaluator, so an EXISTS { … } inside a pattern
-	// comprehension is evaluated rather than answered false (rmp #2507).
-	patEval.bind(params, subEval)
+	walker, labelSrc, bopts := (&sc).init(ctx, e, rv, queryReg)
+	// Hand the evaluators this query's parameters, so an inner plan is compiled
+	// in a scope that can resolve them and an inline property map can match a
+	// hoisted string literal (rmp #2507). The evaluators themselves are built on
+	// first use (rmp #3100); see [readBuildScaffold.evaluators], which also sets
+	// their adjacency-count gating (#2232 / #2235, rmp #2647).
+	sc.bind(params)
 	bopts.profiler = prof
 	if estimates != nil {
 		// The collector, with the LIVE resolver built exactly as
@@ -6146,7 +6128,6 @@ type Result struct {
 	matRecords int // number of materialised rows
 	recScratch exec.Record
 	matIdx     int
-	matOn      bool
 
 	// matChunk holds the materialised rows column-major and UNBOXED when the plan
 	// exposes a columnar producer (a terminal [exec.ColumnarProject] over a
@@ -6161,6 +6142,9 @@ type Result struct {
 	matChunk   *exec.Chunk
 	rowScratch []expr.Value
 
+	// matOn distinguishes a materialised Result from a streaming one; see matRows.
+	// It is declared beside the other flags so they share one word.
+	matOn bool
 	// bufHandled is set once the secondary-index buffer has been committed (or
 	// rolled back) inside the write query's ApplyAtomically window (F3.4), so
 	// closeLocked does not act on it again. Committing the index buffer under
@@ -6179,6 +6163,8 @@ type Result struct {
 	// read query, or a write whose WAL commit is still deferred to Close (none,
 	// post-#1281), it stays false and closeLocked owns the commit/rollback.
 	walHandled bool
+	// commitFail names which commit-time failure commitErr holds; see commitErr.
+	commitFail commitFailureKind
 
 	// undo holds the inverse of every in-memory mutation this write query
 	// applied eagerly. On a failed drain it is replayed in reverse inside the
@@ -6225,30 +6211,34 @@ type Result struct {
 	// NOT NULL existence check (#1754). It is nil unless the engine has at least
 	// one existence constraint active. See constraint_check.go.
 	touched *touchedNodes
-	// notNullErr is set non-nil by commitUnderBarrier when the commit-time NOT
-	// NULL existence check found a touched node that, in its final committed
-	// state, carries a constrained label but lacks the required property (#1754).
-	// The write was rolled back inside the barrier (eager mutations undone, index
-	// and WAL rolled back), so it is neither visible nor durable. RunInTx surfaces
-	// it to the caller; Err also reports it. It wraps [exec.ErrConstraintViolation].
-	notNullErr error
-	// conflictErr is set non-nil by commitUnderBarrier when the transaction was
-	// doomed by a write-write serialization conflict that no statement reported —
-	// one recorded by a primitive that cannot return an error (a label removal, a
-	// property delete, any of the five per-edge side stores). Without reading it the
-	// statement committed having silently dropped that write, which is a lost update
-	// (rmp #2354); see [lpg.WriteTx.Err]. The write was rolled back inside the
-	// barrier, so it is neither visible nor durable. It wraps
-	// [mvcc.ErrSerializationConflict] and is RETRIABLE.
-	conflictErr error
-	// walErr is set non-nil when the in-barrier WAL fsync (CommitWALOnly)
-	// failed for an otherwise-successful write (#1281, durable-then-visible).
-	// The eager in-memory mutations have ALREADY been rolled back (undo
-	// replayed) and the WAL transaction rolled back, both under the barrier, so
-	// the failed write is neither visible nor durable. RunInTx surfaces walErr
-	// to the caller instead of returning the Result; Err also reports it so a
-	// caller that somehow holds the Result still learns the write did not land.
-	walErr error
+	// commitErr is the commit-time failure commitUnderBarrier recorded, and
+	// commitFail names which of the three it is (rmp #2364). The three are
+	// mutually exclusive — each branch of commitUnderBarrier records one and
+	// returns — so one field holds the outcome; it used to be three interface
+	// fields, which pushed Result across a size class. Every outcome was rolled
+	// back inside the barrier, so the write is neither visible nor durable.
+	//
+	//   - commitFailConflict: the transaction was doomed by a write-write
+	//     serialization conflict that no statement reported — one recorded by a
+	//     primitive that cannot return an error (a label removal, a property
+	//     delete, any of the five per-edge side stores). Without reading it the
+	//     statement committed having silently dropped that write, which is a lost
+	//     update (rmp #2354); see [lpg.WriteTx.Err]. It wraps
+	//     [mvcc.ErrSerializationConflict] and is RETRIABLE.
+	//   - commitFailNotNull: the commit-time NOT NULL existence check found a
+	//     touched node that, in its final committed state, carries a constrained
+	//     label but lacks the required property (#1754). It wraps
+	//     [exec.ErrConstraintViolation].
+	//   - commitFailWAL: the in-barrier WAL fsync (CommitWALOnly) failed for an
+	//     otherwise-successful write (#1281, durable-then-visible).
+	//
+	// RunInTx surfaces commitErr instead of returning the Result; Err also reports
+	// it, so a caller that somehow holds the Result still learns the write did not
+	// land. The kind is stored rather than inferred with errors.Is, because the
+	// three are reported in a FIXED precedence (see [commitFailureKind]) and a type
+	// switch would silently reorder them if a future error satisfied two
+	// predicates. Set it only through [Result.recordCommitFailure].
+	commitErr error
 
 	// maxRows, when positive, caps the total number of rows Next() may return.
 	// Set from EngineOptions.MaxResultRows at result construction time.
@@ -6988,8 +6978,9 @@ func estimateRelSize(r expr.RelationshipValue) int64 {
 //     log dropped — the transaction is now durable AND visible as one step. If
 //     the fsync FAILS, the in-memory writes are NOT durable, so they must not
 //     stay visible: the undo log is replayed (rolling the graph back), the index
-//     buffer is rolled back, the WAL transaction is rolled back, and walErr is
-//     recorded. RunInTx then surfaces walErr instead of the Result, so a write
+//     buffer is rolled back, the WAL transaction is rolled back, and the fsync
+//     error is recorded on commitErr. RunInTx then surfaces it instead of the
+//     Result, so a write
 //     whose durability could not be guaranteed is reported as a failure rather
 //     than acknowledged as a non-durable success.
 //
@@ -7069,7 +7060,7 @@ func (r *Result) commitUnderBarrier() {
 	// (cypher/exectx.go); both are needed because both drive the bracket themselves.
 	if cerr := r.wtx.Err(); cerr != nil {
 		cmetrics.IncCounter("cypher.RunInTx.serializationConflicts", 1)
-		r.conflictErr = cerr
+		r.recordCommitFailure(commitFailConflict, cerr)
 		r.rollbackUnderBarrier()
 		return
 	}
@@ -7085,7 +7076,7 @@ func (r *Result) commitUnderBarrier() {
 	// whose versioning substrate is disarmed, which has no concurrent writer to hide.
 	if nnErr := r.touched.checkNotNullConstraints(r.constraintReg, r.g.WriterViewOf(r.wtx)); nnErr != nil {
 		cmetrics.IncCounter("cypher.RunInTx.constraint.notNullViolations", 1)
-		r.notNullErr = nnErr
+		r.recordCommitFailure(commitFailNotNull, nnErr)
 		r.rollbackUnderBarrier()
 		return
 	}
@@ -7100,7 +7091,7 @@ func (r *Result) commitUnderBarrier() {
 			cmetrics.IncCounter("cypher.RunInTx.wal.commitErrors", 1)
 			// The fsync failed: roll the not-durable write back so it never
 			// stays visible, then surface the error from RunInTx.
-			r.walErr = werr
+			r.recordCommitFailure(commitFailWAL, werr)
 			r.rollbackUnderBarrier()
 			return
 		}
@@ -7264,18 +7255,10 @@ func (r *Result) Err() error {
 	if r.rowsErr != nil {
 		return r.rowsErr
 	}
-	// Before the NOT NULL verdict: a doomed transaction's own view is a state that
-	// will never commit, so a constraint conclusion drawn from it rests on an invalid
-	// premise. The conflict is also the RETRIABLE answer and the one the caller can
-	// act on (rmp #2354).
-	if r.conflictErr != nil {
-		return r.conflictErr
-	}
-	if r.notNullErr != nil {
-		return r.notNullErr
-	}
-	if r.walErr != nil {
-		return r.walErr
+	// The commit-time failure, if any; its precedence among the three is fixed
+	// where it is recorded ([commitFailureKind]).
+	if r.commitErr != nil {
+		return r.commitErr
 	}
 	pipeErr := r.rs.Err()
 	if pipeErr == nil {
@@ -16827,13 +16810,13 @@ func (p *pooledRowCtx) borrowLazy(id uint64, res expr.NodeResolver) *expr.LazyNo
 // assignment is a stack-to-arena copy with no heap allocation, and the rebound
 // slot is field-for-field the value the constructor returns — no second
 // construction path exists to drift from it.
-func (p *pooledRowCtx) borrowLazyRel(id, startID, endID uint64, relType string, src expr.RelSource, res expr.RelationshipResolver) *expr.LazyRelationshipValue {
+func (p *pooledRowCtx) borrowLazyRel(id uint64, relType string, src expr.RelSource, res expr.RelationshipResolver) *expr.LazyRelationshipValue {
 	if int(p.relUsed) >= len(p.rels) {
 		p.rels = append(p.rels, expr.LazyRelationshipValue{})
 	}
 	v := &p.rels[p.relUsed]
 	p.relUsed++
-	*v = *expr.NewLazyRelationshipValue(id, startID, endID, relType, src, res)
+	*v = *expr.NewLazyRelationshipValue(id, relType, src, res)
 	return v
 }
 
@@ -17337,10 +17320,10 @@ func buildRelationshipValueFromRow(row exec.Row, meta *edgeVarInfo, g *lpg.ReadV
 			// Falls through to the eager map on every shape the gate rejects.
 			if relSrc, lazyOK := relLazyRoute(g, stKey, enKey, fwdHandle, hasByHandleEntry, relUse); lazyOK {
 				if arena != nil {
-					return arena.borrowLazyRel(uint64(edgeIDVal), storageStart, storageEnd,
+					return arena.borrowLazyRel(uint64(edgeIDVal),
 						edgeType, relSrc, lazyRelResolverFor(bopts, g)), true
 				}
-				return expr.NewLazyRelationshipValue(uint64(edgeIDVal), storageStart, storageEnd,
+				return expr.NewLazyRelationshipValue(uint64(edgeIDVal),
 					edgeType, relSrc, lazyRelResolverFor(bopts, g)), true
 			}
 			edgeProps = buildEdgeProps(g, stKey, enKey, fwdHandle, hasByHandleEntry, relUse)
@@ -21463,31 +21446,19 @@ func (e *Engine) runInTxAttempt(ctx context.Context, sess *lpg.Session[string, f
 	r.applyOwedReleases()
 	// An in-barrier WAL fsync failure rolls the write back (in-memory undo
 	// replayed, index buffer and WAL transaction rolled back, all under the
-	// barrier) and records walErr: report it as a failed statement rather than
+	// barrier) and records it on commitErr: report it as a failed statement rather than
 	// hand back a Result for a write that is neither visible nor durable
 	// (#1281, Durability). The Result is discarded; its ResultSet/finalizer are
 	// harmless on the now-empty graph, but close it eagerly to release promptly.
-	if r != nil && r.walErr != nil {
-		werr := r.walErr
-		_ = r.Close()
-		return nil, fmt.Errorf("cypher: commit WAL: %w", werr)
-	}
-	// A serialization conflict recorded by a primitive that could not report one
-	// (rmp #2354) rolled the write back inside the barrier; surface it rather than a
-	// Result for a write that is neither visible nor durable. Checked before the NOT
-	// NULL verdict, for the reason given on [Result.Err].
-	if r != nil && r.conflictErr != nil {
-		cErr := r.conflictErr
+	//
+	// The same holds for a serialization conflict recorded by a primitive that
+	// could not report one (rmp #2354) and for a commit-time NOT NULL existence
+	// violation (#1754): each rolled the write back inside the barrier, so the
+	// statement fails instead of returning a Result.
+	if r != nil && r.commitErr != nil {
+		cErr := r.commitFailureError()
 		_ = r.Close()
 		return nil, cErr
-	}
-	// A commit-time NOT NULL existence violation (#1754) rolled the write back
-	// inside the barrier; surface the typed violation instead of a Result for a
-	// write that is neither visible nor durable, mirroring the walErr handling.
-	if r != nil && r.notNullErr != nil {
-		nnErr := r.notNullErr
-		_ = r.Close()
-		return nil, nnErr
 	}
 	if r != nil && entry.planMode == parser.PlanModeProfile {
 		// The plan-time advisories every prefixed statement carries; see
@@ -21582,7 +21553,7 @@ func (e *Engine) runInTxAttempt(ctx context.Context, sess *lpg.Session[string, f
 //     end of the barrier so the WAL is fsynced FIRST and the index buffer
 //     committed (durable-then-visible, #1281), or — on a drain error or fsync
 //     failure — the undo log is replayed and the index/WAL rolled back, all
-//     inside the barrier (#1282). The caller inspects r.walErr.
+//     inside the barrier (#1282). The caller inspects r.commitErr.
 //
 //   - commit == false (explicit-tx Exec): the statement is one of several in a
 //     larger transaction owned by an [ExplicitTx]. The eager mutations are

@@ -692,15 +692,15 @@ func TestLazyRelationshipReversedHopReadsTheStorageEndpoints(t *testing.T) {
 func TestLazyRelationshipEachBindingIsItsOwnInstance(t *testing.T) {
 	src1 := expr.RelSource{StartKey: "a", EndKey: "b"}
 	src2 := expr.RelSource{StartKey: "b", EndKey: "c"}
-	v1 := expr.NewLazyRelationshipValue(1, 10, 11, "R1", src1, nil)
-	v2 := expr.NewLazyRelationshipValue(2, 20, 21, "R2", src2, nil)
+	v1 := expr.NewLazyRelationshipValue(1, "R1", src1, nil)
+	v2 := expr.NewLazyRelationshipValue(2, "R2", src2, nil)
 	if v1 == v2 {
 		t.Fatal("two bindings share one instance")
 	}
-	if v1.ID() != 1 || v1.RelType() != "R1" || v1.StartID() != 10 || v1.EndID() != 11 {
+	if v1.ID() != 1 || v1.RelType() != "R1" {
 		t.Fatalf("the first binding is wrong: %+v", v1)
 	}
-	if v2.ID() != 2 || v2.RelType() != "R2" || v2.StartID() != 20 || v2.EndID() != 21 {
+	if v2.ID() != 2 || v2.RelType() != "R2" {
 		t.Fatalf("the second binding is wrong: %+v", v2)
 	}
 	// A nil resolver must read as null rather than panic: it is the state a
