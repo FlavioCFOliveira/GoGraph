@@ -280,7 +280,10 @@ type ParallelAggregateScan struct {
 	maxBytes   int64
 	pos        int // cursor into out
 
-	entered   bool // Init registered with the governor → Close calls gov.Leave exactly once
+	entered bool // Init registered with the governor → Close calls gov.Leave exactly once
+	// idBuf holds the collected input that the morsels slice, taken from the
+	// governor's pool; Close returns it once the workers have finished (rmp #3193).
+	idBuf     *idBuf
 	joined    bool // workers joined and result combined
 	emptyIn   bool // Init found zero live nodes (no workers spawned)
 	globalIn  bool // nKeys == 0 (a single global aggregate)
@@ -341,6 +344,9 @@ func (op *ParallelAggregateScan) WithByteBudget(maxBytes int64, estimateRow func
 // inside the engine's visibility barrier.
 func (op *ParallelAggregateScan) Init(ctx context.Context) error {
 	op.ctx = ctx
+	// A re-Init drops the previous buffer rather than pooling it: workers of
+	// the previous run may not have been joined yet.
+	op.idBuf = nil
 	op.joined = false
 	op.emptyIn = false
 	op.ranInline = false
@@ -370,7 +376,7 @@ func (op *ParallelAggregateScan) Init(ctx context.Context) error {
 		}
 	}
 
-	nodeIDs, abandoned, cerr := collectNodeIDs(ctx, op.g, op.gov, true)
+	buf, abandoned, cerr := collectNodeIDs(ctx, op.g, op.gov, true)
 	if cerr != nil {
 		op.initErr = fmt.Errorf("exec: ParallelAggregateScan init cancelled: %w", cerr)
 		return op.initErr
@@ -381,6 +387,8 @@ func (op *ParallelAggregateScan) Init(ctx context.Context) error {
 		_, err := op.runSerialPlan(ctx, true)
 		return err
 	}
+	op.idBuf = buf
+	nodeIDs := buf.ids
 	if len(nodeIDs) == 0 {
 		// Nothing to scan: a global aggregate still emits one neutral row; a
 		// group-by aggregate emits zero rows. Handled in Next; spawn no workers.
@@ -1012,6 +1020,9 @@ func (op *ParallelAggregateScan) Close() error {
 		op.cancel()
 	}
 	op.wg.Wait()
+	// Every worker has returned, so nothing reads the input any more.
+	op.gov.putIDBuf(op.idBuf)
+	op.idBuf = nil
 	if op.serial != nil {
 		_ = op.serial.Close()
 		op.serial = nil

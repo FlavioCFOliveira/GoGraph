@@ -165,14 +165,15 @@ func TestParallelLeaves_SerialPlanAtBudgetOne(t *testing.T) {
 		})
 		t.Run(lc.name+"/mid-walk", func(t *testing.T) {
 			// Peers register as the walk starts; the leaf must abandon the walk at its
-			// first budget check rather than collect all 3*collectCheckEvery ids.
+			// first budget check, collectFirstCheck ids in (rmp #3193), rather than
+			// collect all 3*collectCheckEvery ids.
 			gov := &ParallelGovernor{}
 			w := &serialLeafWalker{leafWalker: &leafWalker{n: 3 * collectCheckEvery}}
 			w.onWalk = func() { gov.inflight.Add(4) }
 			assertSerialMarker(t, lc.build(w, gov))
-			if w.visited != collectCheckEvery+1 {
+			if w.visited != collectFirstCheck+1 {
 				t.Fatalf("the walk visited %d ids; it must stop at the first budget check (%d)",
-					w.visited, collectCheckEvery+1)
+					w.visited, collectFirstCheck+1)
 			}
 			gov.inflight.Add(-4)
 			if got := gov.inflight.Load(); got != 0 {
@@ -368,4 +369,109 @@ func (s *fourColChunkSub) FillChunk(dst *Chunk, maxRows int) (int, error) {
 		n++
 	}
 	return n, nil
+}
+
+// TestCollectNodeIDs_CheckSchedule pins where the input walk re-reads its budget
+// (rmp #3193): densely at the start, where a leaf that started alone sees its
+// peers register, then every collectCheckEvery ids.
+func TestCollectNodeIDs_CheckSchedule(t *testing.T) {
+	want := []int{collectFirstCheck, 512, 1024, 2048, collectCheckEvery, 2 * collectCheckEvery, 3 * collectCheckEvery}
+	next := 0
+	for i, w := range want {
+		next = nextCollectCheck(next)
+		if next != w {
+			t.Fatalf("check %d at %d ids, want %d", i+1, next, w)
+		}
+	}
+}
+
+// TestParallelLeaves_PoolInputBuffer proves each leaf returns its input buffer to
+// the governor's pool when it closes, and that a walk abandoned for the serial
+// plan returns it at once (rmp #3193), so neither leaves a whole-input id slice to
+// the garbage collector.
+func TestParallelLeaves_PoolInputBuffer(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	prev := runtime.GOMAXPROCS(4)
+	defer runtime.GOMAXPROCS(prev)
+
+	// The race detector makes sync.Pool drop a quarter of its Puts at random, so
+	// each case retries; twenty consecutive drops have probability 4^-20.
+	const n, tries = 3 * collectCheckEvery, 20
+	for _, lc := range leafCases() {
+		t.Run(lc.name+"/completed", func(t *testing.T) {
+			for range tries {
+				gov := &ParallelGovernor{}
+				if _, err := Drain(context.Background(), lc.build(&leafWalker{n: n}, gov)); err != nil {
+					t.Fatalf("drain: %v", err)
+				}
+				if b, ok := gov.idBufs.Get().(*idBuf); ok {
+					if cap(b.ids) < n {
+						t.Fatalf("pooled buffer holds %d ids, want the %d collected", cap(b.ids), n)
+					}
+					return
+				}
+			}
+			t.Fatal("Close must return the input buffer to the pool")
+		})
+		t.Run(lc.name+"/abandoned", func(t *testing.T) {
+			for range tries {
+				gov := &ParallelGovernor{}
+				w := &serialLeafWalker{leafWalker: &leafWalker{n: n}}
+				w.onWalk = func() { gov.inflight.Add(4) }
+				assertSerialMarker(t, lc.build(w, gov))
+				if _, ok := gov.idBufs.Get().(*idBuf); ok {
+					return
+				}
+			}
+			t.Fatal("an abandoned walk must return its buffer to the pool")
+		})
+	}
+}
+
+// TestResultSet_DrivesSerialDelegate proves a ResultSet whose root leaf runs its
+// serial plan pulls rows from that plan directly (rmp #3194), while Close still
+// reaches the leaf, which deregisters from the governor.
+func TestResultSet_DrivesSerialDelegate(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	prev := runtime.GOMAXPROCS(4)
+	defer runtime.GOMAXPROCS(prev)
+
+	var b, c atomic.Int64
+	gov := &ParallelGovernor{}
+	gov.inflight.Store(4) // budget 4/5 → 1: the leaf runs its serial plan
+	w := &serialLeafWalker{leafWalker: &leafWalker{n: 64}}
+	leaf := NewParallelScanProject(w, idRowFactory(true, &b, &c), 2, gov)
+	rs := Run(context.Background(), leaf, []string{"v"})
+	if rs.drive == Operator(leaf) || rs.drive != leaf.serial {
+		t.Fatalf("drive = %T, want the leaf's serial plan", rs.drive)
+	}
+	var rows int
+	for rs.Next() {
+		if got := rs.Row()[0]; got != expr.Value(expr.IntegerValue(-1)) {
+			t.Fatalf("row = %v, want the serial marker", got)
+		}
+		rows++
+	}
+	if err := rs.Err(); err != nil || rows != 1 {
+		t.Fatalf("rows = %d, err = %v; want 1 marker row", rows, err)
+	}
+	if err := rs.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	if got := gov.inflight.Load(); got != 4 {
+		t.Fatalf("in-flight count after Close = %d, want 4: Close must reach the leaf", got)
+	}
+
+	// On the morsel path the leaf itself is driven.
+	gov2 := &ParallelGovernor{}
+	leaf2 := NewParallelScanProject(&leafWalker{n: 64}, idRowFactory(true, &b, &c), 2, gov2)
+	rs2 := Run(context.Background(), leaf2, []string{"v"})
+	if rs2.drive != Operator(leaf2) {
+		t.Fatalf("drive = %T, want the leaf on its morsel path", rs2.drive)
+	}
+	for rs2.Next() {
+	}
+	if err := rs2.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
 }

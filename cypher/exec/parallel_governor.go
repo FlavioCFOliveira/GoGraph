@@ -13,7 +13,10 @@ package exec
 
 import (
 	"runtime"
+	"sync"
 	"sync/atomic"
+
+	"github.com/FlavioCFOliveira/GoGraph/graph"
 )
 
 // ParallelGovernor bounds intra-query parallelism across the concurrently
@@ -55,9 +58,49 @@ import (
 // behaviour for any caller that constructs an operator without a governor (the
 // public BuildPlan path and the operator unit tests).
 //
-// ParallelGovernor is safe for concurrent use by any number of goroutines.
+// # Input buffers
+//
+// The governor also pools the node-id buffers the leaves collect their input into
+// (rmp #3193). Near the core count most leaves start a walk, see their peers
+// register and abandon it for the serial plan; each abandoned walk used to leave
+// behind an id slice already grown to the whole input, and the garbage collection
+// that drove cost the parallel arm more than the walks themselves. A leaf returns
+// its buffer when it closes, after its workers have finished reading it, and an
+// abandoned walk returns it at once. The pool is a [sync.Pool], so a buffer no
+// query reuses is released by the garbage collector.
+//
+// ParallelGovernor is safe for concurrent use by any number of goroutines. It
+// must not be copied after first use.
 type ParallelGovernor struct {
 	inflight atomic.Int64
+	idBufs   sync.Pool // of *idBuf
+}
+
+// idBuf is a pooled node-id buffer. The pointer is what the pool holds, so
+// returning a buffer allocates nothing.
+type idBuf struct {
+	ids []graph.NodeID
+}
+
+// getIDBuf returns an empty id buffer, reusing a pooled one when available. A nil
+// governor pools nothing and returns a fresh buffer.
+func (g *ParallelGovernor) getIDBuf() *idBuf {
+	if g != nil {
+		if b, ok := g.idBufs.Get().(*idBuf); ok {
+			b.ids = b.ids[:0]
+			return b
+		}
+	}
+	return &idBuf{}
+}
+
+// putIDBuf returns b to the pool. The caller must not read b, or any slice of
+// b.ids, afterwards. It is nil-safe in both the governor and b.
+func (g *ParallelGovernor) putIDBuf(b *idBuf) {
+	if g == nil || b == nil || cap(b.ids) == 0 {
+		return
+	}
+	g.idBufs.Put(b)
 }
 
 // Enter registers one parallel leaf and returns its worker budget, an integer
@@ -87,7 +130,13 @@ func (g *ParallelGovernor) register() {
 // the call, the caller included. On a nil governor it is GOMAXPROCS clamped to
 // morsels.
 func (g *ParallelGovernor) budget(morsels int) int {
-	gomax := runtime.GOMAXPROCS(0)
+	return g.budgetFor(runtime.GOMAXPROCS(0), morsels)
+}
+
+// budgetFor is [ParallelGovernor.budget] for a GOMAXPROCS value the caller has
+// already read. runtime.GOMAXPROCS takes the scheduler's global lock, so a walk
+// that re-reads its budget at every check reads GOMAXPROCS once, before it starts.
+func (g *ParallelGovernor) budgetFor(gomax, morsels int) int {
 	inflight := int64(1)
 	if g != nil {
 		inflight = max(g.inflight.Load(), 1)

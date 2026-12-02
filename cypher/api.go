@@ -12786,7 +12786,7 @@ func tryBuildParallelScanProject(
 	// exceeds the cap, bounding peak memory on the parallel path; the drain layer
 	// then produces the canonical ErrResultRowsExceeded / ErrResultBytesExceeded
 	// from the bounded prefix, exactly as on the serial path (#1830).
-	src := withSerialPlan(srcWalker, proj, walker, labelSrc, reg, params, idxMgr, procReg, bopts)
+	src := withLeafColumns(withSerialPlan(srcWalker, proj, walker, labelSrc, reg, params, idxMgr, procReg, bopts), probe)
 	op := exec.NewParallelScanProject(src, factory, 0, bopts.parallelGov).
 		WithResultBudget(bopts.maxResultRows, bopts.maxResultBytes, func(r exec.Row) int64 { return estimateRowSize(r) })
 	return op, true, nil
@@ -13454,6 +13454,15 @@ func tryBuildParallelAggregateScan(
 type serialPlanSource struct {
 	nodeWalkerIface
 	serial func() (exec.Operator, error)
+	// probe is the leaf's validating sub-plan build when the leaf is a
+	// ParallelScanProject, nil otherwise; see [withLeafColumns].
+	probe exec.Operator
+}
+
+// LeafColumnsAre reports whether the leaf emits exactly cols, in order; see
+// [withLeafColumns]. Without a probe it reports false.
+func (s *serialPlanSource) LeafColumnsAre(cols []string) bool {
+	return s.probe != nil && exec.EmitsExactly(s.probe, cols)
 }
 
 // SerialPlan builds the serial plan the leaf replaces.
@@ -13498,6 +13507,47 @@ func withSerialPlan(
 		sb.parallelScanEnabled = false
 		return buildOperator(node, walker, labelSrc, reg, params, make(map[string]int), idxMgr, procReg, nil, sb)
 	}}
+}
+
+// leafColumnsSource is a ParallelScanProject's node source, under PROFILE, together
+// with the leaf's validating sub-plan build; see [withLeafColumns].
+type leafColumnsSource struct {
+	nodeWalkerIface
+	probe exec.Operator
+}
+
+// LeafColumnsAre reports whether the leaf emits exactly cols, in order.
+func (s *leafColumnsSource) LeafColumnsAre(cols []string) bool {
+	return exec.EmitsExactly(s.probe, cols)
+}
+
+// LiveOrderHint forwards the wrapped source's collection-size hint, 0 when it has
+// none.
+func (s *leafColumnsSource) LiveOrderHint() int {
+	if h, ok := s.nodeWalkerIface.(interface{ LiveOrderHint() int }); ok {
+		return h.LiveOrderHint()
+	}
+	return 0
+}
+
+// withLeafColumns lets a ParallelScanProject over src declare its output columns
+// (rmp #3194). The leaf emits exactly the rows of the projection it replaces, in
+// that projection's column layout, and probe is that projection built once at plan
+// time; so the leaf emits cols exactly when probe does. Declaring them lets the
+// final column passthrough over the leaf be elided as it is over the serial
+// projection: without it a query whose RETURN is the leaf's own projection paid a
+// second, identity Project per row — measured at about 4% more instructions than
+// the serial pipeline at GOMAXPROCS=1.
+//
+// src is either the [serialPlanSource] that [withSerialPlan] returned, which
+// takes the probe, or, under PROFILE, the bare walker, which is wrapped. Both
+// declare the same columns, so EXPLAIN and PROFILE render the same plan.
+func withLeafColumns(src nodeWalkerIface, probe exec.Operator) nodeWalkerIface {
+	if s, ok := src.(*serialPlanSource); ok {
+		s.probe = probe
+		return s
+	}
+	return &leafColumnsSource{nodeWalkerIface: src, probe: probe}
 }
 
 // morselSubplan is a morsel-parallel worker's sub-plan together with the walker its

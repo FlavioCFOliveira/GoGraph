@@ -224,7 +224,10 @@ type ParallelScanProject struct {
 	sharedBytes atomic.Int64
 
 	entered bool // true once Init registered with the governor, so Close calls gov.Leave exactly once
-	joined  bool // true once the workers have been joined
+	// idBuf holds the collected input that the morsels slice, taken from the
+	// governor's pool; Close returns it once the workers have finished (rmp #3193).
+	idBuf  *idBuf
+	joined bool // true once the workers have been joined
 }
 
 // WithResultBudget threads the engine's per-query result-memory budget into the
@@ -473,6 +476,9 @@ func NewParallelScanProject(g nodeWalker, factory SubplanFactory, morselSize int
 // workers' lifetime.
 func (op *ParallelScanProject) Init(ctx context.Context) error {
 	op.ctx = ctx
+	// A re-Init drops the previous buffer rather than pooling it: workers of
+	// the previous run may not have been joined yet.
+	op.idBuf = nil
 	op.joined = false
 	op.bi, op.pos = 0, 0
 	op.batches = nil
@@ -511,7 +517,7 @@ func (op *ParallelScanProject) Init(ctx context.Context) error {
 	// AllNodesScan.Init). This is the ONLY phase that touches graph state before
 	// the workers run; each worker's morsel scan reads only its immutable
 	// sub-slice of this owned slice.
-	nodeIDs, abandoned, cerr := collectNodeIDs(ctx, op.g, op.gov, true)
+	buf, abandoned, cerr := collectNodeIDs(ctx, op.g, op.gov, true)
 	if cerr != nil {
 		op.initErr = fmt.Errorf("exec: ParallelScanProject init cancelled: %w", cerr)
 		return op.initErr
@@ -522,6 +528,8 @@ func (op *ParallelScanProject) Init(ctx context.Context) error {
 		_, err := op.runSerialPlan(ctx, true)
 		return err
 	}
+	op.idBuf = buf
+	nodeIDs := buf.ids
 	if len(nodeIDs) == 0 {
 		// Nothing to scan: zero result rows, no workers.
 		return nil
@@ -856,14 +864,17 @@ func (op *ParallelScanProject) nextInline(out *Row) (bool, error) {
 // error if any, then gathers the per-worker batch lists in worker order without
 // copying a row. Subsequent calls advance the (batch, row) cursor.
 func (op *ParallelScanProject) Next(out *Row) (bool, error) {
+	// The serial plan forwards first and alone (rmp #3194): it is the serial
+	// pipeline, which checks no context per row of its own, and on a budget of one
+	// worker this call runs once per result row.
+	if op.serial != nil && op.initErr == nil {
+		return op.serial.Next(out)
+	}
 	if err := op.ctx.Err(); err != nil {
 		return false, err
 	}
 	if op.initErr != nil {
 		return false, op.initErr
-	}
-	if op.serial != nil {
-		return op.serial.Next(out)
 	}
 	if op.inline {
 		return op.nextInline(out)
@@ -901,6 +912,33 @@ func (op *ParallelScanProject) Next(out *Row) (bool, error) {
 	*out = op.batches[op.bi].row(op.pos)
 	op.pos++
 	return true, nil
+}
+
+// leafColumnsDeclarer is implemented by a [ParallelScanProject]'s node source
+// when the planner knows the leaf's output columns (rmp #3194). Like
+// [serialPlanner] it is unexported with an exported method, so the planner's
+// source type can satisfy it.
+type leafColumnsDeclarer interface {
+	LeafColumnsAre(cols []string) bool
+}
+
+// columnsAre reports whether the leaf emits exactly cols, in order, as its node
+// source declares; a source that declares nothing makes it false. It satisfies
+// [columnDeclarer], so [EmitsExactly] can elide a final column passthrough over
+// the leaf exactly as it does over the serial projection the leaf replaces.
+func (op *ParallelScanProject) columnsAre(cols []string) bool {
+	d, ok := op.g.(leafColumnsDeclarer)
+	return ok && d.LeafColumnsAre(cols)
+}
+
+// serialDelegate returns the serial plan the leaf runs at a budget of one worker,
+// or nil when it runs its morsel path or its Init failed. It satisfies
+// [serialDelegator].
+func (op *ParallelScanProject) serialDelegate() Operator {
+	if op.initErr != nil {
+		return nil
+	}
+	return op.serial
 }
 
 // rowCountHint reports the EXACT number of rows the leaf will emit, so the
@@ -989,6 +1027,10 @@ func (op *ParallelScanProject) Close() error {
 		op.cancel()
 	}
 	op.wg.Wait()
+	// Every worker has returned, so nothing reads the input any more.
+	op.gov.putIDBuf(op.idBuf)
+	op.idBuf = nil
+	op.morsels = nil
 	if op.sub != nil {
 		_ = op.sub.Close()
 		op.sub, op.rb, op.live = nil, nil, false

@@ -11,6 +11,7 @@ package exec
 
 import (
 	"context"
+	"runtime"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 )
@@ -83,6 +84,16 @@ type serialPlanner interface {
 	SerialPlan() (Operator, error)
 }
 
+// serialDelegator is implemented by a morsel leaf that, once initialised, may be
+// running a serial plan in its place ([serialPlanner]). serialDelegate returns
+// that plan, or nil when the leaf runs its own path. A [ResultSet] whose root is
+// such a leaf drives the returned plan's Next directly, so at a budget of one
+// worker the per-row path is the serial pipeline's, with no forwarding call
+// (rmp #3194). The leaf stays the root for Close and for the row-count hint.
+type serialDelegator interface {
+	serialDelegate() Operator
+}
+
 // startSerialPlan builds and initialises g's serial plan when g offers one. ok
 // reports whether it did; plan is non-nil whenever it must be Closed, including
 // when Init failed.
@@ -99,25 +110,50 @@ func startSerialPlan(ctx context.Context, g nodeWalker) (plan Operator, ok bool,
 }
 
 // collectCheckEvery is how many ids [collectNodeIDs] collects between two checks
-// of the context and of the governor budget.
-const collectCheckEvery = 4096
+// of the context and of the governor budget once the walk has passed its first
+// collectCheckEvery ids. Before that the checks run at collectFirstCheck ids and
+// then at every doubling of the count (rmp #3193): a leaf that started alone sees
+// its peers register within the first few thousand ids, and every id it walks
+// before it notices is wasted.
+const (
+	collectFirstCheck = 256
+	collectCheckEvery = 4096
+)
+
+// nextCollectCheck returns the id count at which [collectNodeIDs] runs its next
+// check, after the one at count.
+func nextCollectCheck(count int) int {
+	switch {
+	case count == 0:
+		return collectFirstCheck
+	case count < collectCheckEvery:
+		return count * 2
+	default:
+		return count + collectCheckEvery
+	}
+}
 
 // collectNodeIDs collects every id g yields, on the calling goroutine, for a
-// morsel leaf's Init. It checks ctx every [collectCheckEvery] ids and returns its
-// error on cancellation.
+// morsel leaf's Init, into a buffer taken from gov's pool. The caller owns the
+// returned buffer and hands it back with [ParallelGovernor.putIDBuf] once nothing
+// reads the ids any more — after its workers have finished. It checks ctx at the
+// points [nextCollectCheck] names and returns its error on cancellation.
 //
 // When g offers a serial plan ([serialPlanner]) it also re-reads gov's budget at
-// those points and abandons the walk — abandoned true, ids nil — as soon as the
+// those points and abandons the walk — abandoned true, buf nil — as soon as the
 // budget is one (rmp #2125). A leaf computes its budget before the walk from the
 // leaves then in flight; when it started alone and peers registered a moment
 // later, the budget it walks for is already stale. The profile of 8 concurrent
 // queries on 10 cores attributed the parallel arm's loss against serial to such
 // walks: their CPU, and the garbage collection their id slices, sized to the whole
-// input, drove. Abandoning bounds that waste to collectCheckEvery ids.
+// input, drove. Checking early bounds the walk, and an abandoned walk returns its
+// buffer to the pool instead of leaving it to the collector (rmp #3193).
 //
-// presize sizes the slice from g's LiveOrderHint, but only once the walk has
-// passed its first check, so an abandoned walk never allocates the full slice.
-func collectNodeIDs(ctx context.Context, g nodeWalker, gov *ParallelGovernor, presize bool) (ids []graph.NodeID, abandoned bool, err error) {
+// presize grows the buffer towards g's LiveOrderHint once the walk has passed
+// collectCheckEvery ids, by a factor of four at a time, so a walk abandoned part
+// way never grows the buffer to the whole input. A pooled buffer that already
+// holds the hint is never grown.
+func collectNodeIDs(ctx context.Context, g nodeWalker, gov *ParallelGovernor, presize bool) (buf *idBuf, abandoned bool, err error) {
 	_, canSerial := g.(serialPlanner)
 	hint := 0
 	if presize {
@@ -125,33 +161,39 @@ func collectNodeIDs(ctx context.Context, g nodeWalker, gov *ParallelGovernor, pr
 			hint = h.LiveOrderHint()
 		}
 	}
-	if hint > 0 {
-		ids = make([]graph.NodeID, 0, min(hint, collectCheckEvery))
+	gomax := runtime.GOMAXPROCS(0)
+	buf = gov.getIDBuf()
+	ids := buf.ids
+	if first := min(hint, collectCheckEvery); first > cap(ids) {
+		ids = make([]graph.NodeID, 0, first)
 	}
-	var count int
+	var count, next int
 	g.WalkNodeIDs(func(id graph.NodeID) bool {
-		if count%collectCheckEvery == 0 {
+		if count == next {
 			if err = ctx.Err(); err != nil {
 				return false
 			}
 			if count > 0 {
-				if canSerial && gov.budget(0) == 1 {
+				if canSerial && gov.budgetFor(gomax, 0) == 1 {
 					abandoned = true
 					return false
 				}
-				if hint > cap(ids) {
-					grown := make([]graph.NodeID, len(ids), hint)
+				if count >= collectCheckEvery && hint > cap(ids) {
+					grown := make([]graph.NodeID, len(ids), min(hint, 4*cap(ids)))
 					copy(grown, ids)
 					ids = grown
 				}
 			}
+			next = nextCollectCheck(count)
 		}
 		ids = append(ids, id)
 		count++
 		return true
 	})
+	buf.ids = ids
 	if err != nil || abandoned {
+		gov.putIDBuf(buf)
 		return nil, abandoned, err
 	}
-	return ids, false, nil
+	return buf, false, nil
 }

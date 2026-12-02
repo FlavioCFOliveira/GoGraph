@@ -112,8 +112,11 @@ type ParallelCountScan struct {
 	total      int64
 
 	entered bool // true once Init registered with the governor, so Close calls gov.Leave exactly once
-	joined  bool // true once the workers have been joined and the total combined
-	done    bool // true after the single result row has been emitted
+	// idBuf holds the collected input that the morsels slice, taken from the
+	// governor's pool; Close returns it once the workers have finished (rmp #3193).
+	idBuf  *idBuf
+	joined bool // true once the workers have been joined and the total combined
+	done   bool // true after the single result row has been emitted
 
 	// serial is the source's serial plan, run instead of the workers when the
 	// budget is one worker and the source offers one ([serialPlanner]).
@@ -136,6 +139,9 @@ func NewParallelCountScan(g nodeWalker, morselSize int, gov *ParallelGovernor) *
 // the engine's visibility barrier.
 func (op *ParallelCountScan) Init(ctx context.Context) error {
 	op.ctx = ctx
+	// A re-Init drops the previous buffer rather than pooling it: workers of
+	// the previous run may not have been joined yet.
+	op.idBuf = nil
 	op.joined = false
 	op.done = false
 	op.total = 0
@@ -164,7 +170,7 @@ func (op *ParallelCountScan) Init(ctx context.Context) error {
 
 	// Collect all NodeIDs on the calling goroutine (same pattern as
 	// AllNodesScan.Init). This is the ONLY phase that touches graph state.
-	nodeIDs, abandoned, cerr := collectNodeIDs(ctx, op.g, op.gov, false)
+	buf, abandoned, cerr := collectNodeIDs(ctx, op.g, op.gov, false)
 	if cerr != nil {
 		op.initErr = fmt.Errorf("exec: ParallelCountScan init cancelled: %w", cerr)
 		return op.initErr
@@ -175,6 +181,8 @@ func (op *ParallelCountScan) Init(ctx context.Context) error {
 		_, err := op.runSerialPlan(ctx, true)
 		return err
 	}
+	op.idBuf = buf
+	nodeIDs := buf.ids
 	if len(nodeIDs) == 0 {
 		// Nothing to scan: the single row carries a count of zero. No workers.
 		return nil
@@ -349,6 +357,9 @@ func (op *ParallelCountScan) Close() error {
 		op.cancel()
 	}
 	op.wg.Wait()
+	// Every worker has returned, so nothing reads the input any more.
+	op.gov.putIDBuf(op.idBuf)
+	op.idBuf = nil
 	if op.serial != nil {
 		_ = op.serial.Close()
 		op.serial = nil
