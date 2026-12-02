@@ -2246,7 +2246,7 @@ func runBoltStreamSemanticsScenario(ctx context.Context, seed uint64) (*SimRepor
 	if len(v) == 0 {
 		return nil, nil
 	}
-	return boltStreamReport(ScenarioBoltStreaming, ModeDeterministic, seed, v), nil
+	return boltStreamReport(ScenarioBoltStreaming, ModeDeterministic, seed, ev.String(), v), nil
 }
 
 // runBoltStreamStallScenario drives the concurrent fault arm.
@@ -2259,16 +2259,18 @@ func runBoltStreamStallScenario(ctx context.Context, seed uint64) (*SimReport, e
 	if len(v) == 0 {
 		return nil, nil
 	}
-	return boltStreamReport(ScenarioBoltStreamingStall, ModeConcurrent, seed, v), nil
+	return boltStreamReport(ScenarioBoltStreamingStall, ModeConcurrent, seed, ev.String(), v), nil
 }
 
-// boltStreamReport wraps violations in a scenario report.
-func boltStreamReport(name string, mode ExecMode, seed uint64, v []Violation) *SimReport {
+// boltStreamReport wraps violations in a scenario report. evidence is the run's
+// evidence rendering, carried in FailedOp so the report an operator reads names
+// what the run observed (rmp #2578).
+func boltStreamReport(name string, mode ExecMode, seed uint64, evidence string, v []Violation) *SimReport {
 	return &SimReport{
 		Scenario:   name,
 		Mode:       mode,
 		Seed:       seed,
-		FailedOp:   Op{Kind: OpMatch, Cypher: "<bolt streaming semantics>"},
+		FailedOp:   Op{Kind: OpMatch, Cypher: "<bolt streaming semantics: " + evidence + ">"},
 		Violations: v,
 	}
 }

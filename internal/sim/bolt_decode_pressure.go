@@ -3592,7 +3592,7 @@ func runBoltDecodePressureScenario(ctx context.Context, seed uint64) (*SimReport
 	if len(v) == 0 {
 		return nil, nil
 	}
-	return boltDecodeReport(ScenarioBoltDecodePressure, ModeDeterministic, seed, v), nil
+	return boltDecodeReport(ScenarioBoltDecodePressure, ModeDeterministic, seed, ev.String(), v), nil
 }
 
 // runBoltDecodeSwarmScenario drives the concurrent arm.
@@ -3605,16 +3605,18 @@ func runBoltDecodeSwarmScenario(ctx context.Context, seed uint64) (*SimReport, e
 	if len(v) == 0 {
 		return nil, nil
 	}
-	return boltDecodeReport(ScenarioBoltDecodeSwarm, ModeConcurrent, seed, v), nil
+	return boltDecodeReport(ScenarioBoltDecodeSwarm, ModeConcurrent, seed, ev.String(), v), nil
 }
 
-// boltDecodeReport wraps violations in a scenario report.
-func boltDecodeReport(name string, mode ExecMode, seed uint64, v []Violation) *SimReport {
+// boltDecodeReport wraps violations in a scenario report. evidence is the run's
+// evidence rendering, carried in FailedOp so the report an operator reads names
+// what the run observed (rmp #2578).
+func boltDecodeReport(name string, mode ExecMode, seed uint64, evidence string, v []Violation) *SimReport {
 	return &SimReport{
 		Scenario:   name,
 		Mode:       mode,
 		Seed:       seed,
-		FailedOp:   Op{Kind: OpMatch, Cypher: "<bolt inbound-decode pressure>"},
+		FailedOp:   Op{Kind: OpMatch, Cypher: "<bolt inbound-decode pressure: " + evidence + ">"},
 		Violations: v,
 	}
 }

@@ -2740,7 +2740,7 @@ func runBoltBeginExtrasScenario(ctx context.Context, seed uint64) (*SimReport, e
 		Scenario:   ScenarioBoltBeginExtras,
 		Mode:       ModeDeterministic,
 		Seed:       seed,
-		FailedOp:   Op{Kind: OpMatch, Cypher: "<bolt BEGIN extras>"},
+		FailedOp:   Op{Kind: OpMatch, Cypher: "<bolt BEGIN extras: " + ev.String() + ">"},
 		Violations: v,
 	}, nil
 }

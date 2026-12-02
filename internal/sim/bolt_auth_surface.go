@@ -1323,16 +1323,18 @@ func runBoltAuthSurfaceScenario(ctx context.Context, seed uint64) (*SimReport, e
 	if len(v) == 0 {
 		return nil, nil
 	}
-	return boltAuthReport(ScenarioBoltAuth, seed, v), nil
+	return boltAuthReport(ScenarioBoltAuth, seed, ev.String(), v), nil
 }
 
-// boltAuthReport wraps violations in a scenario report.
-func boltAuthReport(name string, seed uint64, v []Violation) *SimReport {
+// boltAuthReport wraps violations in a scenario report. evidence is the run's
+// evidence rendering, carried in FailedOp so the report an operator reads names
+// what the run observed (rmp #2578).
+func boltAuthReport(name string, seed uint64, evidence string, v []Violation) *SimReport {
 	return &SimReport{
 		Scenario:   name,
 		Mode:       ModeDeterministic,
 		Seed:       seed,
-		FailedOp:   Op{Kind: OpMatch, Cypher: "<bolt auth surface>"},
+		FailedOp:   Op{Kind: OpMatch, Cypher: "<bolt auth surface: " + evidence + ">"},
 		Violations: v,
 	}
 }
