@@ -187,6 +187,11 @@ func (s *scaffoldSubEval) EvalCountBounded(ctx context.Context, sub *ast.CountSu
 	return (*readBuildScaffold)(s).evaluators().subEval.EvalCountBounded(ctx, sub, row, params, limit)
 }
 
+// EvalCollect implements [expr.CollectEvaluator].
+func (s *scaffoldSubEval) EvalCollect(ctx context.Context, sub *ast.CollectSubquery, row expr.RowContext, params map[string]expr.Value) (expr.Value, error) {
+	return (*readBuildScaffold)(s).evaluators().subEval.EvalCollect(ctx, sub, row, params)
+}
+
 // scaffoldPatEval is the [expr.PatternEvaluator] counterpart of
 // [scaffoldSubEval].
 type scaffoldPatEval readBuildScaffold

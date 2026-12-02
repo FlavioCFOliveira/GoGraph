@@ -374,6 +374,30 @@ func (c *CountSubquery) String() string {
 	return "COUNT { " + c.Query.String() + " }"
 }
 
+// CollectSubquery is a COLLECT { … } subquery expression (rmp #2047). It
+// evaluates to a list holding the single column its body returns, one element
+// per row the body produces, in the body's row order. Unlike the collect()
+// aggregate it keeps null elements, and an empty body yields an empty list.
+//
+// The body always has the block form: Neo4j makes the trailing RETURN of a
+// COLLECT subquery mandatory and requires it to return exactly one column, so
+// there is no pattern form.
+type CollectSubquery struct {
+	// Query is the body: a *SingleQuery for a one-branch body and a *MultiQuery
+	// for a UNION body. [QueryBranches] enumerates the branches of either shape.
+	Query  Query
+	Pos    Position
+	EndPos Position
+}
+
+func (*CollectSubquery) astNode()  {}
+func (*CollectSubquery) exprNode() {}
+
+// String returns the Cypher COLLECT subquery.
+func (c *CollectSubquery) String() string {
+	return "COLLECT { " + c.Query.String() + " }"
+}
+
 // SubscriptExpr is a subscript access: expr[index].
 type SubscriptExpr struct {
 	Expr   Expression

@@ -129,6 +129,10 @@ readingStatement
     : matchSt
     | unwindSt
     | queryCallSt
+    // CALL { … } inline subquery (rmp #2046). Spelt inline rather than as a rule
+    // of its own so no rule index moves (see the note on `script`). It is told
+    // apart from queryCallSt by the LBRACE after CALL.
+    | CALL LBRACE regularQuery RBRACE
     ;
 
 updatingStatement
@@ -341,6 +345,13 @@ atom
     // REDUCE is a `symbol`; the two are told apart by full look-ahead, because
     // only reduceExpression admits the `|` before the closing parenthesis.
     | reduceExpression
+    // COLLECT { … } subquery expression (rmp #2047). Listed last, and spelt
+    // inline rather than as a rule of its own, for the reasons mapProjection and
+    // reduceExpression are listed last: no earlier alternative and no rule index
+    // moves. `collect {` also begins a mapProjection, since COLLECT is a
+    // `symbol`; full look-ahead tells them apart, because a map projection item
+    // cannot begin a query.
+    | COLLECT LBRACE regularQuery RBRACE
     ;
 
 // mapProjection is the map-projection expression (openCypher CIP2014-12-12).
@@ -512,6 +523,7 @@ symbol
     | EXPLAIN
     | PROFILE
     | REDUCE
+    | COLLECT
     ;
 
 reservedWord

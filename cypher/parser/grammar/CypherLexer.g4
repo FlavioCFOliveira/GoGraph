@@ -163,6 +163,14 @@ PROFILE: 'PROFILE';
 // it: `x[reduce(a = 0, y IN l | a)]` failed to parse.
 REDUCE: 'REDUCE';
 
+// COLLECT (rmp #2047) opens the COLLECT { … } subquery expression, the last
+// alternative of the parser's `atom` rule. It sits after REDUCE and before ID for
+// the reason FOREACH, EXPLAIN, PROFILE and REDUCE do, and is listed in the
+// parser's `symbol` rule for the reason they are: `collect` lexed as ID before
+// this token existed, so the collect() aggregate and every variable, label,
+// property key and map key spelt `collect` must keep parsing.
+COLLECT: 'COLLECT';
+
 ID: LetterOrDigit+;
 
 // ESC_LITERAL is openCypher's EscapedSymbolicName (rmp #3150): one or more

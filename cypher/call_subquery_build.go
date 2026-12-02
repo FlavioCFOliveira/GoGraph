@@ -1,0 +1,202 @@
+package cypher
+
+// call_subquery_build.go — physical build of the CALL { … } inline subquery
+// (rmp #2046). The read builder and the write builder share it; each passes the
+// recursion it builds children with, so a body that writes is built by the
+// write builder and a read-only body by the read builder.
+
+import (
+	"fmt"
+
+	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
+	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
+)
+
+// callSubqueryChildBuilder builds one child plan against schema, resolving every
+// Argument leaf through argByTag.
+type callSubqueryChildBuilder func(plan ir.LogicalPlan, schema map[string]int, argByTag map[uint32]*exec.Argument) (exec.Operator, error)
+
+// buildCallSubquery builds p into an [exec.CallSubquery].
+//
+// # Row layout
+//
+// The output row is the outer row followed, for a returning subquery, by the
+// returned columns in p.Columns order. Each branch of the body is built against
+// the OUTER schema, because its Argument leaf re-emits the whole outer row; the
+// branch's importing WITH (or the item-less Projection the translator places
+// over the Argument when there is none) is a Projection, which re-lays the row
+// and ends the outer scope exactly as a WITH does. A returning branch is then
+// projected onto exactly its declared columns, so every branch emits rows of the
+// same shape and order, which a de-duplicating UNION compares.
+//
+// # Scope facts
+//
+// After the body is built the outer schema and the outer scope facts are put
+// back verbatim, as for every Apply-family operator whose inner bindings are
+// private. A returned column then needs the one kind of fact that survives a
+// projection: whether it holds a scalar, which tells the row binder not to read
+// an integer in it as a node id. The entity facts (relationship, path and
+// variable-length metadata) are column coordinates below a projection and are
+// dropped by every projection, so the returned columns carry none. A column is
+// recorded as scalar only when every branch says so, because a UNION may combine
+// a scalar in one branch with an entity in another.
+func buildCallSubquery(p *ir.CallSubquery, schema map[string]int, argByTag map[uint32]*exec.Argument, bopts *buildOpts, build callSubqueryChildBuilder) (exec.Operator, error) {
+	if argByTag == nil {
+		argByTag = make(map[uint32]*exec.Argument, len(p.ArgTags))
+	}
+	var outer exec.Operator
+	if p.Outer == nil {
+		outer = exec.NewSingleRowOperator()
+	} else {
+		var err error
+		if outer, err = build(p.Outer, schema, argByTag); err != nil {
+			return nil, err
+		}
+	}
+	outerSchema := copySchema(schema)
+	outerFacts := bopts.snapshotScopeFacts()
+	outerWidth := schemaWidth(schema)
+
+	branchPlans, distinct := unfoldCallSubqueryBranches(p.Inner)
+	if len(branchPlans) != len(p.ArgTags) {
+		return nil, fmt.Errorf("cypher: CALL subquery has %d branches but %d argument tags", len(branchPlans), len(p.ArgTags))
+	}
+	args := make([]*exec.Argument, len(branchPlans))
+	ops := make([]exec.Operator, len(branchPlans))
+	scalar := newReturnedScalarFacts(p.Columns)
+	for i, bp := range branchPlans {
+		restoreSchema(schema, outerSchema)
+		bopts.restoreScopeFacts(outerFacts)
+		var cols []string
+		if pr, ok := bp.(*ir.ProduceResults); ok {
+			cols = pr.Columns
+			bp = pr.Child
+		}
+		args[i] = exec.NewArgument()
+		argByTag[p.ArgTags[i]] = args[i]
+		op, err := build(bp, schema, argByTag)
+		delete(argByTag, p.ArgTags[i])
+		if err != nil {
+			return nil, err
+		}
+		if !p.Unit {
+			if op, _, err = wrapWithColumnPassthrough(op, cols, schema, bopts); err != nil {
+				return nil, err
+			}
+			scalar.intersect(bopts)
+		}
+		ops[i] = op
+	}
+	inner := ops[0]
+	for _, op := range ops[1:] {
+		if distinct {
+			inner = exec.NewUnion(inner, op, 0)
+		} else {
+			inner = exec.NewUnionAll(inner, op)
+		}
+	}
+
+	restoreSchema(schema, outerSchema)
+	bopts.restoreScopeFacts(outerFacts)
+	if !p.Unit {
+		for i, c := range p.Columns {
+			schema[c] = outerWidth + i
+		}
+		scalar.apply(bopts)
+	}
+	return exec.NewCallSubquery(outer, inner, args, p.Unit), nil
+}
+
+// unfoldCallSubqueryBranches returns the branches of a CALL body in document
+// order and whether they are combined by a de-duplicating UNION. A one-branch
+// body is returned as itself.
+func unfoldCallSubqueryBranches(plan ir.LogicalPlan) ([]ir.LogicalPlan, bool) {
+	var (
+		rev      []ir.LogicalPlan
+		distinct bool
+	)
+	for {
+		switch u := plan.(type) {
+		case *ir.Union:
+			distinct = true
+			rev = append(rev, u.Right)
+			plan = u.Left
+			continue
+		case *ir.UnionAll:
+			rev = append(rev, u.Right)
+			plan = u.Left
+			continue
+		}
+		break
+	}
+	rev = append(rev, plan)
+	out := make([]ir.LogicalPlan, len(rev))
+	for i, bp := range rev {
+		out[len(rev)-1-i] = bp
+	}
+	return out, distinct
+}
+
+// returnedScalarFacts accumulates, for each returned column, whether every
+// branch built so far recorded it in each of the three scalar-column sets.
+type returnedScalarFacts struct {
+	cols                  []string
+	scalar, alias, aggKey []bool
+	seeded                bool
+}
+
+func newReturnedScalarFacts(cols []string) *returnedScalarFacts {
+	return &returnedScalarFacts{
+		cols:   cols,
+		scalar: make([]bool, len(cols)),
+		alias:  make([]bool, len(cols)),
+		aggKey: make([]bool, len(cols)),
+	}
+}
+
+// intersect folds the facts the branch just built left on bopts.
+func (f *returnedScalarFacts) intersect(bopts *buildOpts) {
+	if bopts == nil {
+		return
+	}
+	for i, c := range f.cols {
+		_, s := bopts.scalarCols[c]
+		_, a := bopts.projAliasScalarCols[c]
+		_, k := bopts.aggKeyScalarCols[c]
+		if !f.seeded {
+			f.scalar[i], f.alias[i], f.aggKey[i] = s, a, k
+			continue
+		}
+		f.scalar[i] = f.scalar[i] && s
+		f.alias[i] = f.alias[i] && a
+		f.aggKey[i] = f.aggKey[i] && k
+	}
+	f.seeded = true
+}
+
+// apply records the accumulated facts on bopts, under the returned names.
+func (f *returnedScalarFacts) apply(bopts *buildOpts) {
+	if bopts == nil {
+		return
+	}
+	for i, c := range f.cols {
+		if f.scalar[i] {
+			bopts.scalarCols = addFact(bopts.scalarCols, c)
+		}
+		if f.alias[i] {
+			bopts.projAliasScalarCols = addFact(bopts.projAliasScalarCols, c)
+		}
+		if f.aggKey[i] {
+			bopts.aggKeyScalarCols = addFact(bopts.aggKeyScalarCols, c)
+		}
+	}
+}
+
+// addFact adds name to the fact set m, creating it when nil.
+func addFact(m map[string]struct{}, name string) map[string]struct{} {
+	if m == nil {
+		m = make(map[string]struct{})
+	}
+	m[name] = struct{}{}
+	return m
+}

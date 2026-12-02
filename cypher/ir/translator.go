@@ -349,7 +349,13 @@ func (t *translator) multiQuery(mq *ast.MultiQuery) (LogicalPlan, error) {
 //  4. RETURN wraps in Projection + ProduceResults.
 func (t *translator) singleQuery(q *ast.SingleQuery) (LogicalPlan, error) {
 	// Start with a nil base; the first scan clause sets it.
-	var plan LogicalPlan
+	return t.singleQueryFrom(q, nil)
+}
+
+// singleQueryFrom is [translator.singleQuery] over an existing base plan: the
+// first clause reads from plan rather than from nothing. A CALL { … } body is
+// translated this way, over the Argument leaf that carries the outer row.
+func (t *translator) singleQueryFrom(q *ast.SingleQuery, plan LogicalPlan) (LogicalPlan, error) {
 
 	// For parser-generated MultiPartQ queries, q.LeadingCountSet is true and
 	// q.ReadingClauses already contains both the reading clauses and the WITH
@@ -439,6 +445,8 @@ func positionFromNode(n ast.Node) ast.Position {
 		return v.Pos
 	case *ast.Call:
 		return v.Pos
+	case *ast.CallSubquery:
+		return v.Pos
 	case *ast.Create:
 		return v.Pos
 	case *ast.Merge:
@@ -490,6 +498,8 @@ func (t *translator) readingClause(rc ast.ReadingClause, child LogicalPlan) (Log
 		return t.withClause(v, child)
 	case *ast.Call:
 		return t.callClause(v, child)
+	case *ast.CallSubquery:
+		return t.callSubqueryClause(v, child)
 	case *ast.Return:
 		return t.returnClause(v, child)
 	default:
@@ -556,6 +566,57 @@ func (t *translator) callClause(c *ast.Call, child LogicalPlan) (LogicalPlan, er
 		return NewSelectionExpr(c.Where.Predicate.String(), c.Where.Predicate, pc), nil
 	}
 	return pc, nil
+}
+
+// callSubqueryClause translates a CALL { … } inline subquery (rmp #2046) into a
+// [CallSubquery] over child.
+//
+// Every branch of the body is translated over its own [Argument] leaf carrying
+// the variables live at the call site, so the branch's importing WITH — a plain
+// WITH over that Argument — projects exactly the imported variables and drops
+// the rest. A branch with no importing WITH sees no outer variable at all (Neo4j
+// Cypher 5 manual: outer variables "must be imported explicitly"), so an
+// item-less [Projection] is placed over its Argument: it ends the outer scope
+// before the branch's first clause, which then binds every name afresh.
+func (t *translator) callSubqueryClause(c *ast.CallSubquery, child LogicalPlan) (LogicalPlan, error) {
+	outerVars := liveOutputVarSlice(child)
+	branches := ast.QueryBranches(c.Query)
+	if len(branches) == 0 {
+		return nil, &TranslateError{UnsupportedClause: "empty CALL subquery", Pos: c.Pos}
+	}
+	all := true
+	if mq, ok := c.Query.(*ast.MultiQuery); ok {
+		all = mq.All
+	}
+	tags := make([]uint32, 0, len(branches))
+	var (
+		inner   LogicalPlan
+		columns []string
+	)
+	for i, b := range branches {
+		tag := nextArgTag()
+		tags = append(tags, tag)
+		var base LogicalPlan = NewArgumentWithTag(outerVars, tag)
+		if w, _ := ast.ImportingWith(b); w == nil {
+			base = NewProjection(nil, base)
+		}
+		bp, err := t.singleQueryFrom(b, base)
+		if err != nil {
+			return nil, err
+		}
+		if pr, ok := bp.(*ProduceResults); ok && i == 0 {
+			columns = pr.Columns
+		}
+		switch {
+		case i == 0:
+			inner = bp
+		case all:
+			inner = NewUnionAll(inner, bp)
+		default:
+			inner = NewUnion(inner, bp)
+		}
+	}
+	return NewCallSubquery(child, inner, tags, columns, branches[0].Return == nil), nil
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

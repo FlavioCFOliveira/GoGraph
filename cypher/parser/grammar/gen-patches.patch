@@ -249,7 +249,7 @@ index e6eb90d..41dedfd 100644
  	if p.HasError() {
 @@ -11683,11 +11787,21 @@ func (p *CypherParser) Atom() (localctx IAtomContext) {
  	p.EnterRule(localctx, 116, CypherParserRULE_atom)
- 	p.SetState(644)
+ 	p.SetState(654)
  	p.GetErrorHandler().Sync(p)
 +
 +	var atomAlt int
@@ -273,7 +273,7 @@ index e6eb90d..41dedfd 100644
 @@ -16173,9 +16287,16 @@ func (p *CypherParser) Literal() (localctx ILiteralContext) {
  	localctx = NewLiteralContext(p, p.GetParserRuleContext(), p.GetState())
  	p.EnterRule(localctx, 160, CypherParserRULE_literal)
- 	p.SetState(855)
+ 	p.SetState(865)
 -	p.GetErrorHandler().Sync(p)
 -	if p.HasError() {
 -		goto errorExit
@@ -301,7 +301,7 @@ index e6eb90d..41dedfd 100644
 +		if isNumericIDToken(p.GetTokenStream().LT(1)) {
 +			p.EnterOuterAlt(localctx, 2)
 +			{
-+				p.SetState(849)
++				p.SetState(859)
 +				p.NumLit()
 +			}
 +		} else {
@@ -324,7 +324,7 @@ index e6eb90d..41dedfd 100644
  			goto errorExit
  		}
  	}
--	p.SetState(859)
+-	p.SetState(869)
 -	p.GetErrorHandler().Sync(p)
 -	if p.HasError() {
 -		goto errorExit
@@ -333,7 +333,7 @@ index e6eb90d..41dedfd 100644
 -
 -	if _la == CypherParserDIGIT {
 -		{
--			p.SetState(858)
+-			p.SetState(868)
 -			p.NumLit()
 -		}
 -
@@ -344,7 +344,7 @@ index e6eb90d..41dedfd 100644
 +	// visitor extracts the bounds via ctx.GetText(), so consuming the token
 +	// here is sufficient.
 +	p.rangeNumBound()
- 	p.SetState(865)
+ 	p.SetState(875)
  	p.GetErrorHandler().Sync(p)
  	if p.HasError() {
  		goto errorExit
@@ -354,7 +354,7 @@ index e6eb90d..41dedfd 100644
 -	if _la == CypherParserRANGE {
 +	if p.GetTokenStream().LA(1) == CypherParserRANGE {
  		{
- 			p.SetState(861)
+ 			p.SetState(871)
  			p.Match(CypherParserRANGE)
 @@ -16421,20 +16547,13 @@ func (p *CypherParser) RangeLit() (localctx IRangeLitContext) {
  				goto errorExit
@@ -362,7 +362,7 @@ index e6eb90d..41dedfd 100644
  		}
 +		// Consume an optional upper bound with the same ID-aware helper.
 +		p.rangeNumBound()
- 		p.SetState(863)
+ 		p.SetState(873)
  		p.GetErrorHandler().Sync(p)
  		if p.HasError() {
  			goto errorExit
@@ -371,7 +371,7 @@ index e6eb90d..41dedfd 100644
 -
 -		if _la == CypherParserDIGIT {
 -			{
--				p.SetState(862)
+-				p.SetState(872)
 -				p.NumLit()
 -			}
 -
@@ -396,7 +396,7 @@ index e6eb90d..41dedfd 100644
 +		p.GetTokenStream().Consume()
 +		localctx.AddTokenNode(tok) //nolint:staticcheck // generated-parser pattern
 +	} else {
- 		p.SetState(869)
+ 		p.SetState(879)
  		p.Match(CypherParserDIGIT)
  		if p.HasError() {
 @@ -18070,6 +18200,70 @@ func (p *CypherParser) ReservedWord() (localctx IReservedWordContext) {

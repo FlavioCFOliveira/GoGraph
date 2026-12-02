@@ -3,6 +3,7 @@ package parser
 import (
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/antlr4-go/antlr/v4"
 
@@ -60,6 +61,15 @@ func (l *errorListener) SyntaxError(
 	// Extract the expected-token set. This is only meaningful for parser
 	// errors; the Recognizer must implement antlr.Parser.
 	if p, ok := recognizer.(antlr.Parser); ok {
+		if tok, isTok := offendingSymbol.(antlr.Token); isTok && isCallInTransactions(p.GetTokenStream(), tok) {
+			// A dedicated message instead of the generic expected-token list,
+			// which never names the construct the user wrote (rmp #2046).
+			pe.Message = errCallInTransactionsUnsupported
+			if len(l.errs) < maxParseErrors {
+				l.errs = append(l.errs, pe)
+			}
+			return
+		}
 		expected := p.GetExpectedTokens()
 		if expected != nil {
 			litNames := p.GetLiteralNames()
@@ -75,6 +85,45 @@ func (l *errorListener) SyntaxError(
 		return
 	}
 	l.errs = append(l.errs, pe)
+}
+
+// errCallInTransactionsUnsupported is the message of the syntax error a
+// `CALL { … } IN TRANSACTIONS` clause raises: the construct is recognised and
+// refused, because each batch would commit in a transaction of its own inside a
+// statement that GoGraph runs as one transaction.
+const errCallInTransactionsUnsupported = "CALL { … } IN TRANSACTIONS is not supported; run the subquery without IN TRANSACTIONS"
+
+// isCallInTransactions reports whether tok, the token a syntax error was raised
+// at, is the IN of a `CALL { … } IN [n] [CONCURRENT] TRANSACTIONS` clause: an IN
+// that directly follows a closing brace and is followed, within three tokens,
+// by the word TRANSACTIONS.
+func isCallInTransactions(stream antlr.TokenStream, tok antlr.Token) bool {
+	if stream == nil || tok == nil || tok.GetTokenType() != gen.CypherParserIN {
+		return false
+	}
+	idx := tok.GetTokenIndex()
+	prev := idx - 1
+	for prev >= 0 && stream.Get(prev).GetChannel() != antlr.TokenDefaultChannel {
+		prev--
+	}
+	if prev < 0 || stream.Get(prev).GetTokenType() != gen.CypherParserRBRACE {
+		return false
+	}
+	seen := 0
+	for i := idx + 1; i < stream.Size() && seen < 3; i++ {
+		t := stream.Get(i)
+		if t.GetChannel() != antlr.TokenDefaultChannel {
+			continue
+		}
+		if t.GetTokenType() == antlr.TokenEOF {
+			return false
+		}
+		if strings.EqualFold(t.GetText(), "TRANSACTIONS") {
+			return true
+		}
+		seen++
+	}
+	return false
 }
 
 // tokenSetNames converts an ANTLR IntervalSet of token types into a

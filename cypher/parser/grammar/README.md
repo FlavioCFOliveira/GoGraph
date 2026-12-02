@@ -101,6 +101,25 @@ re-applied after any upstream refresh:
   `gen-patches.patch` lost its reduce hunks and was regenerated with those
   offsets applied.
 
+- **CALL { … } and COLLECT { … } subqueries** (rmp #2046, rmp #2047) — the
+  `COLLECT` lexer token, placed immediately after `REDUCE` and before `ID` for
+  the reason FOREACH is there; `COLLECT` listed in the `symbol` parser rule for
+  the reason EXPLAIN, PROFILE and REDUCE are, so the `collect()` aggregate and
+  every identifier spelt `collect` keep parsing; the inline alternative
+  `CALL LBRACE regularQuery RBRACE` as the last alternative of
+  `readingStatement`; and the inline alternative
+  `COLLECT LBRACE regularQuery RBRACE` as the last alternative of `atom`.
+
+  No rule was added, so rule indices and the listener/visitor files are
+  unchanged. `COLLECT` is token 93; `ID` and the literal/whitespace tokens below
+  it moved by +1. ATN state numbers moved by **+5** in every rule from
+  `updatingStatement` to `nodePattern` and by **+10** from `mapProjection`
+  onward (`atom` itself starts 10 states later). `readingStatement` gained an
+  `AdaptivePredict` decision, because `CALL` no longer decides the alternative
+  alone, but no existing decision number moved. `gen-patches.patch` was
+  regenerated with every pinned state of 600 or above moved by +10; its
+  `MultiPartQ` states, which precede `readingStatement`, did not move.
+
 ## How to update
 
 1. Identify the new commit hash:

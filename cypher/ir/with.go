@@ -215,7 +215,7 @@ func patternReadsAlias(pred ast.Expression, aliases map[string]ast.Expression) b
 	}
 	for n := range ast.Walk(pred) {
 		switch n.(type) {
-		case *ast.PathPattern, *ast.PatternComprehension, *ast.ExistsSubquery, *ast.CountSubquery:
+		case *ast.PathPattern, *ast.PatternComprehension, *ast.ExistsSubquery, *ast.CountSubquery, *ast.CollectSubquery:
 		default:
 			continue
 		}

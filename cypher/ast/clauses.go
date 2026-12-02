@@ -282,3 +282,120 @@ func (c *Call) String() string {
 	}
 	return out
 }
+
+// CallSubquery is a CALL { … } inline subquery clause (rmp #2046).
+//
+// The body runs once per incoming row. A body ending in RETURN is a returning
+// subquery: each row it produces is appended to the incoming row, so an
+// incoming row for which the body produces no row is dropped. A body with no
+// RETURN is a unit subquery: it runs for its side effects and the incoming row
+// passes through unchanged.
+//
+// Outer variables are visible inside the body only when the body imports them
+// through an importing WITH, the leading `WITH a, b` that [ImportingWith]
+// recognises. Each UNION branch imports for itself.
+type CallSubquery struct {
+	// Query is the body: a *SingleQuery for a one-branch body and a *MultiQuery
+	// for a UNION body. [QueryBranches] enumerates the branches of either shape.
+	Query  Query
+	Pos    Position
+	EndPos Position
+}
+
+func (*CallSubquery) astNode()       {}
+func (*CallSubquery) clauseNode()    {}
+func (*CallSubquery) readingClause() {}
+
+// String returns the CALL subquery clause.
+func (c *CallSubquery) String() string {
+	return "CALL { " + c.Query.String() + " }"
+}
+
+// ImportingWith returns the importing WITH of one branch of a CALL { … } body,
+// together with the outer variables it imports, or (nil, nil) when the branch
+// has none.
+//
+// A WITH is importing when it is the branch's first clause and every one of its
+// items is a bare variable reference projected under its own name (`WITH a, b`,
+// or the equivalent `WITH a AS a`). This is the shape the Neo4j Cypher 5 manual
+// gives the importing WITH ("must be the first clause of a subquery"; "should
+// consist only of simple references to outside variables"). A leading WITH of
+// any other shape is an ordinary WITH evaluated in the body's own, initially
+// empty, scope. The clauses the manual forbids after an importing WITH
+// (DISTINCT, ORDER BY, WHERE, SKIP, LIMIT) do not change the classification;
+// the semantic analyser rejects them.
+func ImportingWith(q *SingleQuery) (*With, []string) {
+	if q == nil {
+		return nil, nil
+	}
+	var (
+		first     Node
+		firstAt   uint32
+		haveFirst bool
+	)
+	consider := func(n Node, at uint32) {
+		if !haveFirst || at < firstAt {
+			first, firstAt, haveFirst = n, at, true
+		}
+	}
+	for _, rc := range q.ReadingClauses {
+		consider(rc, clauseOffset(rc))
+	}
+	if !q.LeadingCountSet {
+		for _, w := range q.With {
+			consider(w, w.Pos.Offset)
+		}
+	}
+	for _, uc := range q.UpdatingClauses {
+		consider(uc, clauseOffset(uc))
+	}
+	w, ok := first.(*With)
+	if !ok || w.Projection == nil || w.Projection.All || len(w.Projection.Items) == 0 {
+		return nil, nil
+	}
+	names := make([]string, 0, len(w.Projection.Items))
+	for _, item := range w.Projection.Items {
+		v, isVar := item.Expr.(*Variable)
+		if !isVar || (item.Alias != nil && *item.Alias != v.Name) {
+			return nil, nil
+		}
+		names = append(names, v.Name)
+	}
+	return w, names
+}
+
+// clauseOffset returns the source offset of a clause node, or 0 for a node
+// that carries no position.
+func clauseOffset(n Node) uint32 {
+	switch v := n.(type) {
+	case *Match:
+		return v.Pos.Offset
+	case *OptionalMatch:
+		return v.Pos.Offset
+	case *Unwind:
+		return v.Pos.Offset
+	case *With:
+		return v.Pos.Offset
+	case *Return:
+		return v.Pos.Offset
+	case *Call:
+		return v.Pos.Offset
+	case *CallSubquery:
+		return v.Pos.Offset
+	case *Create:
+		return v.Pos.Offset
+	case *Merge:
+		return v.Pos.Offset
+	case *Set:
+		return v.Pos.Offset
+	case *Remove:
+		return v.Pos.Offset
+	case *Delete:
+		return v.Pos.Offset
+	case *DetachDelete:
+		return v.Pos.Offset
+	case *Foreach:
+		return v.Pos.Offset
+	}
+	return 0
+}

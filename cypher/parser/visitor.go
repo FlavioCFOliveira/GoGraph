@@ -498,7 +498,84 @@ func (v *visitor) VisitReadingStatement(ctx *gen.ReadingStatementContext) interf
 	if c := ctx.QueryCallSt(); c != nil {
 		return v.visit(c)
 	}
+	if ctx.CALL() != nil && ctx.LBRACE() != nil {
+		return v.visitCallSubquery(ctx)
+	}
 	return unsupported(ctx, "readingStatement", "unknown reading statement variant")
+}
+
+// visitCallSubquery handles the CALL { … } inline subquery clause (rmp #2046).
+//
+// A UNION body must end every branch with RETURN: the branches of a UNION are
+// combined row by row, and a unit branch has no row to combine. Scope rules —
+// the importing WITH, and the names a returning body may bind — are enforced by
+// the semantic analyser, which sees the enclosing scope.
+func (v *visitor) visitCallSubquery(ctx *gen.ReadingStatementContext) interface{} {
+	rq := ctx.RegularQuery()
+	if rq == nil {
+		return unsupported(ctx, "readingStatement", "CALL subquery without a body")
+	}
+	qr := v.visit(rq)
+	if err := firstError(qr); err != nil {
+		return err
+	}
+	var body ast.Query
+	switch q := qr.(type) {
+	case *ast.SingleQuery:
+		body = q
+	case *ast.MultiQuery:
+		if len(q.Parts) == 0 {
+			return unsupported(ctx, "readingStatement", "empty CALL subquery body")
+		}
+		body = subqueryBody(q)
+	default:
+		return unsupported(ctx, "readingStatement", "unrecognised CALL subquery body")
+	}
+	branches := ast.QueryBranches(body)
+	for _, b := range branches {
+		if len(branches) > 1 && b.Return == nil {
+			return &SemaError{
+				Rule:    "callSubquery",
+				Pos:     positionOf(ctx),
+				Message: "InvalidClauseComposition: every UNION branch of a CALL subquery must end with RETURN",
+			}
+		}
+		if err := checkCallSubqueryBranch(b); err != "" {
+			return &SemaError{Rule: "callSubquery", Pos: positionOf(ctx), Message: err}
+		}
+	}
+	return &ast.CallSubquery{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Query: body}
+}
+
+// checkCallSubqueryBranch enforces the two shape rules of a CALL { … } branch
+// that need no scope information, returning the error message or "" when the
+// branch is well formed:
+//
+//   - an importing WITH takes no DISTINCT, ORDER BY, WHERE, SKIP or LIMIT. The
+//     Neo4j Cypher 5 manual: "It is not possible to follow an importing WITH
+//     clause with any of the following clauses: DISTINCT, ORDER BY, WHERE,
+//     SKIP, and LIMIT.";
+//   - every expression the branch returns is aliased, because a returned column
+//     becomes a variable of the enclosing query and needs a name to be one.
+func checkCallSubqueryBranch(b *ast.SingleQuery) string {
+	if w, _ := ast.ImportingWith(b); w != nil {
+		p := w.Projection
+		if p.Distinct || w.Where != nil || len(p.OrderBy) > 0 || p.Skip != nil || p.Limit != nil {
+			return "InvalidClauseComposition: an importing WITH can consist only of direct references to outside variables; DISTINCT, ORDER BY, WHERE, SKIP and LIMIT are not allowed in it"
+		}
+	}
+	if b.Return == nil || b.Return.Projection == nil {
+		return ""
+	}
+	for _, item := range b.Return.Projection.Items {
+		if item.Alias != nil {
+			continue
+		}
+		if _, isVar := item.Expr.(*ast.Variable); !isVar {
+			return "NoExpressionAlias: an expression returned from a CALL subquery must be aliased with AS"
+		}
+	}
+	return ""
 }
 
 // VisitMatchSt handles MATCH and OPTIONAL MATCH.
@@ -2024,7 +2101,63 @@ func (v *visitor) VisitAtom(ctx *gen.AtomContext) interface{} {
 	if sc := ctx.SubqueryCount(); sc != nil {
 		return v.visit(sc)
 	}
+	if ctx.COLLECT() != nil && ctx.LBRACE() != nil {
+		return v.visitCollectSubquery(ctx)
+	}
 	return unsupported(ctx, "atom", "unknown atom variant")
+}
+
+// visitCollectSubquery handles the COLLECT { … } subquery expression (rmp
+// #2047). Every branch of the body must be a read-only query ending in a RETURN
+// of exactly one column; the Neo4j Cypher manual makes that RETURN mandatory
+// ("The RETURN clause must return exactly one column") and admits any
+// non-writing query. `RETURN *` is refused because its width is not known here.
+func (v *visitor) visitCollectSubquery(ctx *gen.AtomContext) interface{} {
+	rq := ctx.RegularQuery()
+	if rq == nil {
+		return unsupported(ctx, "atom", "COLLECT subquery without a body")
+	}
+	qr := v.visit(rq)
+	if err := firstError(qr); err != nil {
+		return err
+	}
+	var body ast.Query
+	switch q := qr.(type) {
+	case *ast.SingleQuery:
+		body = q
+	case *ast.MultiQuery:
+		if len(q.Parts) == 0 {
+			return unsupported(ctx, "atom", "empty COLLECT subquery body")
+		}
+		body = subqueryBody(q)
+	default:
+		return unsupported(ctx, "atom", "unrecognised COLLECT subquery body")
+	}
+	for _, b := range ast.QueryBranches(body) {
+		if err := subqueryUpdateError("COLLECT", b); err != nil {
+			return &SemaError{Rule: "collectSubquery", Pos: positionOf(ctx), Message: err.Error()}
+		}
+		if b.Return == nil || b.Return.Projection == nil || b.Return.Projection.All || len(b.Return.Projection.Items) != 1 {
+			return &SemaError{
+				Rule:    "collectSubquery",
+				Pos:     positionOf(ctx),
+				Message: "InvalidClauseComposition: COLLECT subquery must end with a RETURN clause returning exactly one column",
+			}
+		}
+	}
+	return &ast.CollectSubquery{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Query: body}
+}
+
+// queryHasWriteClause reports whether q writes to the graph anywhere, including
+// inside a nested CALL { … } body or a nested subquery expression.
+func queryHasWriteClause(q ast.Query) bool {
+	for n := range ast.Walk(q) {
+		switch n.(type) {
+		case *ast.Create, *ast.Merge, *ast.Set, *ast.Remove, *ast.Delete, *ast.DetachDelete, *ast.Foreach:
+			return true
+		}
+	}
+	return false
 }
 
 // VisitLhs handles the left-hand side of a pattern comprehension.
@@ -2240,21 +2373,25 @@ func (v *visitor) visitSubqueryReadingBlock(ctx antlr.ParserRuleContext, rss []g
 	return q, nil
 }
 
-// existsSubqueryHasUpdateClause reports whether sq contains an updating
-// clause (CREATE, MERGE, SET, REMOVE, DELETE/DETACH DELETE). EXISTS { … }
-// is a read-only existence check, so any embedded update is rejected at
-// compile time per openCypher 9 §3.4.7 (InvalidClauseComposition).
+// existsSubqueryHasUpdateClause reports whether sq writes to the graph.
+// EXISTS { … } is a read-only existence check, so any embedded update is
+// rejected at compile time per openCypher 9 §3.4.7 (InvalidClauseComposition).
 func existsSubqueryHasUpdateClause(sq *ast.SingleQuery) error {
-	if sq == nil {
+	return subqueryUpdateError("EXISTS", sq)
+}
+
+// subqueryUpdateError returns the InvalidClauseComposition error for a
+// subquery expression of the given kind whose body sq writes to the graph, or
+// nil when it does not. The search covers every updating clause (CREATE, MERGE,
+// SET, REMOVE, DELETE, DETACH DELETE, FOREACH) anywhere in the body, including
+// inside a nested CALL { … } body: an expression subquery is read-only, and a
+// write nested in a CALL inside it was otherwise executed by the planner's
+// SemiApply lowering of a WHERE EXISTS (rmp #2046).
+func subqueryUpdateError(kind string, sq *ast.SingleQuery) error {
+	if sq == nil || !queryHasWriteClause(sq) {
 		return nil
 	}
-	for _, c := range sq.UpdatingClauses {
-		switch c.(type) {
-		case *ast.Create, *ast.Merge, *ast.Set, *ast.Remove, *ast.Delete:
-			return fmt.Errorf("InvalidClauseComposition: EXISTS subquery cannot contain update clauses")
-		}
-	}
-	return nil
+	return fmt.Errorf("InvalidClauseComposition: %s subquery cannot contain update clauses", kind)
 }
 
 // VisitSubqueryCount handles COUNT { … }. The shape mirrors EXISTS { … }
@@ -2270,11 +2407,19 @@ func (v *visitor) VisitSubqueryCount(ctx *gen.SubqueryCountContext) interface{} 
 		}
 		switch q := qr.(type) {
 		case *ast.SingleQuery:
+			if err := subqueryUpdateError("COUNT", q); err != nil {
+				return &SemaError{Rule: "subqueryCount", Pos: positionOf(ctx), Message: err.Error()}
+			}
 			return &ast.CountSubquery{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Query: q}
 		case *ast.MultiQuery:
 			// A UNION body, held whole through the same helper as the EXISTS
 			// sibling so the two cannot drift (rmp #2627). See [subqueryBody].
 			if len(q.Parts) > 0 {
+				for _, part := range q.Parts {
+					if err := subqueryUpdateError("COUNT", part); err != nil {
+						return &SemaError{Rule: "subqueryCount", Pos: positionOf(ctx), Message: err.Error()}
+					}
+				}
 				return &ast.CountSubquery{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Query: subqueryBody(q)}
 			}
 		}
@@ -2298,6 +2443,9 @@ func (v *visitor) VisitSubqueryCount(ctx *gen.SubqueryCountContext) interface{} 
 		q, serr := v.visitSubqueryReadingBlock(ctx, rss)
 		if serr != nil {
 			return serr
+		}
+		if err := subqueryUpdateError("COUNT", q); err != nil {
+			return &SemaError{Rule: "subqueryCount", Pos: positionOf(ctx), Message: err.Error()}
 		}
 		return &ast.CountSubquery{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Query: q}
 	}
@@ -3429,7 +3577,7 @@ func containsBareRelChainPattern(expr ast.Expression) bool {
 			}
 		}
 		return false
-	case *ast.ExistsSubquery, *ast.CountSubquery:
+	case *ast.ExistsSubquery, *ast.CountSubquery, *ast.CollectSubquery:
 		// Subqueries are opaque pattern-bearing contexts.
 		return false
 	case *ast.SubscriptExpr:

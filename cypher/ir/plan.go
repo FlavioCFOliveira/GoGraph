@@ -1435,6 +1435,81 @@ func (r *RollUpApply) Vars() []string {
 	return out
 }
 
+// CallSubquery is the CALL { … } inline subquery clause (rmp #2046): for each
+// outer row it runs Inner seeded with that row.
+//
+// A returning subquery (Unit false) emits outer || inner for every row Inner
+// produces, so an outer row for which Inner produces nothing is dropped; the
+// columns it appends are Columns, in order. A unit subquery (Unit true) drains
+// Inner for its side effects and emits the outer row unchanged, so it never
+// changes the row count.
+//
+// Inner is one branch, or the left-associative [Union] / [UnionAll] fold of
+// the branches of a UNION body. Every branch is rooted at its own [Argument]
+// leaf, whose tag is the branch's entry in ArgTags (document order), and a
+// returning branch ends in a [ProduceResults] naming its columns. A branch
+// sees an outer variable only through its importing WITH: a branch without
+// one starts with an item-less [Projection] over its Argument, which hides the
+// whole outer row from it.
+type CallSubquery struct {
+	// Outer is the driving subplan. It is nil when CALL is the leading clause
+	// of a query; the physical builder then drives Inner from a single empty
+	// row.
+	Outer LogicalPlan
+	// Inner is the body; see the type comment for its shape.
+	Inner LogicalPlan
+	// ArgTags holds the Argument tag of every branch of Inner, in document
+	// order.
+	ArgTags []uint32
+	// Columns names the columns a returning subquery appends to the outer row.
+	// It is nil for a unit subquery.
+	Columns []string
+	// Unit reports that the body has no RETURN.
+	Unit bool
+}
+
+// NewCallSubquery creates a CallSubquery operator.
+func NewCallSubquery(outer, inner LogicalPlan, argTags []uint32, columns []string, unit bool) *CallSubquery {
+	return &CallSubquery{
+		Outer:   outer,
+		Inner:   inner,
+		ArgTags: append([]uint32(nil), argTags...),
+		Columns: append([]string(nil), columns...),
+		Unit:    unit,
+	}
+}
+
+// Children implements LogicalPlan. It returns [Outer, Inner], or [Inner] alone
+// when CALL is the leading clause.
+func (c *CallSubquery) Children() []LogicalPlan {
+	if c.Outer == nil {
+		return []LogicalPlan{c.Inner}
+	}
+	return []LogicalPlan{c.Outer, c.Inner}
+}
+
+// Vars implements LogicalPlan. The outer variables come first, followed by the
+// returned Columns; the body's own bindings are private to it.
+func (c *CallSubquery) Vars() []string {
+	var out []string
+	seen := make(map[string]struct{})
+	if c.Outer != nil {
+		for _, v := range c.Outer.Vars() {
+			if _, ok := seen[v]; !ok {
+				seen[v] = struct{}{}
+				out = append(out, v)
+			}
+		}
+	}
+	for _, v := range c.Columns {
+		if _, ok := seen[v]; !ok {
+			seen[v] = struct{}{}
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Pipeline operators
 // ─────────────────────────────────────────────────────────────────────────────

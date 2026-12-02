@@ -9251,6 +9251,14 @@ func buildOperatorWriteRec(
 		)
 		return m, nil
 
+	case *ir.CallSubquery:
+		// CALL { … } in a writing statement (rmp #2046). Both sides are built by
+		// this builder, which hands every read node to [buildOperator], so a body
+		// that writes gets its write operators and a read-only body is unchanged.
+		return buildCallSubquery(p, schema, argByTag, bopts, func(plan ir.LogicalPlan, sch map[string]int, tags map[uint32]*exec.Argument) (exec.Operator, error) {
+			return buildOperatorWrite(plan, walker, labelSrc, reg, params, sch, mutator, constraintReg, idxMgr, tags, bopts)
+		})
+
 	case *ir.Foreach:
 		// Build the outer (driving) plan first; its vars enter the schema.
 		outer, err := buildOperatorWrite(p.Outer, walker, labelSrc, reg, params, schema, mutator, constraintReg, idxMgr, argByTag, bopts)
@@ -11845,6 +11853,13 @@ func buildOperatorRec(
 		bopts.restoreScopeFacts(outerFacts)
 		return exec.NewAntiSemiApply(outer, inner, arg), nil
 
+	case *ir.CallSubquery:
+		// CALL { … } with a read-only body (rmp #2046); a body that writes
+		// reaches the write builder's case instead.
+		return buildCallSubquery(p, schema, argByTag, bopts, func(plan ir.LogicalPlan, sch map[string]int, tags map[uint32]*exec.Argument) (exec.Operator, error) {
+			return buildOperator(plan, walker, labelSrc, reg, params, sch, idxMgr, procReg, tags, bopts)
+		})
+
 	case *ir.RollUpApply:
 		// Pattern-comprehension execution. Build outer first; its
 		// columns enter the schema and define the outer width that
@@ -12807,7 +12822,7 @@ func exprHasNonScalar(e ast.Expression) bool { // per-AST-node dispatch; no hidd
 	switch n := e.(type) {
 	case nil:
 		return false
-	case *ast.ExistsSubquery, *ast.CountSubquery, *ast.PatternComprehension,
+	case *ast.ExistsSubquery, *ast.CountSubquery, *ast.CollectSubquery, *ast.PatternComprehension,
 		*ast.ListComprehension, *ast.ReduceExpr:
 		return true
 	case *ast.FunctionInvocation:

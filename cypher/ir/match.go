@@ -1239,6 +1239,17 @@ func liveOutputVars(plan LogicalPlan) map[string]struct{} { // case-per-operator
 		// the body's bindings are scoped to the body and are not visible
 		// after the FOREACH.
 		return liveOutputVars(p.Outer)
+	case *CallSubquery:
+		// The outer side's live outputs and the returned columns. The body's
+		// own bindings are private to it (rmp #2046).
+		out = liveOutputVars(p.Outer)
+		if out == nil {
+			out = map[string]struct{}{}
+		}
+		for _, c := range p.Columns {
+			out[c] = struct{}{}
+		}
+		return out
 	case *Selection, *Sort, *Top, *Limit, *Distinct, *Skip, *NamedPath, *Eager, *ProduceResults:
 		for _, c := range plan.Children() {
 			for k := range liveOutputVars(c) {

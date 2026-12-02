@@ -136,6 +136,10 @@ func (op *CorrelatedApply) PlanChildren() []Operator { return []Operator{op.oute
 func (op *Foreach) PlanChildren() []Operator { return []Operator{op.outer, op.inner} }
 
 // PlanChildren reports the outer input that drives this operator, then the
+// CALL { … } body it re-drives for each outer row.
+func (op *CallSubquery) PlanChildren() []Operator { return []Operator{op.outer, op.inner} }
+
+// PlanChildren reports the outer input that drives this operator, then the
 // inner sub-plan it re-drives for each outer row.
 func (op *OptionalApply) PlanChildren() []Operator { return []Operator{op.outer, op.inner} }
 

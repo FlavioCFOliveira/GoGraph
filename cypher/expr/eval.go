@@ -88,6 +88,21 @@ type BoundedCountEvaluator interface {
 	EvalCountBounded(ctx context.Context, sub *ast.CountSubquery, row RowContext, params map[string]Value, limit int64) (Value, error)
 }
 
+// CollectEvaluator is an OPTIONAL capability a [SubqueryEvaluator] may also
+// implement: evaluating a COLLECT { … } subquery expression (rmp #2047). It is a
+// separate interface, as [BoundedCountEvaluator] is, so that adding COLLECT does
+// not change the method set an existing SubqueryEvaluator implementation must
+// provide. A COLLECT evaluated with an evaluator that lacks it is an
+// [EvalError], exactly as an EXISTS evaluated with no evaluator at all is.
+//
+// Implementations must return a [ListValue] holding the single column the body
+// returns, one element per body row in the body's row order, keeping null
+// elements; an empty body yields an empty list.
+type CollectEvaluator interface {
+	// EvalCollect evaluates a COLLECT { … } subquery against row.
+	EvalCollect(ctx context.Context, sub *ast.CollectSubquery, row RowContext, params map[string]Value) (Value, error)
+}
+
 // PatternCountEvaluator is an OPTIONAL capability a [PatternEvaluator] may also
 // implement, letting `size([ (a)-[:R]->(b) | … ])` be answered without building
 // the list. Neo4j's getDegreeRewriter treats Size(ListIRExpression) as
@@ -505,6 +520,15 @@ func evalExpr(e ast.Expression, row RowContext, st *evalCallState, params map[st
 			return nil, &EvalError{Msg: "COUNT { … } subquery is not supported in this evaluation context (no SubqueryEvaluator wired)"}
 		}
 		return subEval.EvalCount(ctx, n, row, params)
+
+	// ── COLLECT { … } subquery ─────────────────────────────────────────────────
+	case *ast.CollectSubquery:
+		ctx, subEval := st.subquery()
+		collector, ok := subEval.(CollectEvaluator)
+		if !ok {
+			return nil, &EvalError{Msg: "COLLECT { … } subquery is not supported in this evaluation context (no CollectEvaluator wired)"}
+		}
+		return collector.EvalCollect(ctx, n, row, params)
 
 	// ── Pattern predicate (existential check) ─────────────────────────────────
 	// WHERE (a)-[:T]->(b) is an existential check: true iff at least one path

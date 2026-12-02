@@ -54,6 +54,8 @@ func (w walker) node(node Node) bool {
 		return w.projection(n.Projection) && w.node(n.Where)
 	case *Call:
 		return walkNodes(w, n.Args) && w.node(n.Where)
+	case *CallSubquery:
+		return w.node(n.Query)
 	case *Create:
 		return w.node(n.Pattern)
 	case *Merge:
@@ -168,6 +170,8 @@ func (w walker) expression(expr Expression) bool {
 		return w.node(n.Pattern) && w.node(n.Where) && w.node(n.Query)
 	case *CountSubquery:
 		return w.node(n.Pattern) && w.node(n.Where) && w.node(n.Query)
+	case *CollectSubquery:
+		return w.node(n.Query)
 	case *SubscriptExpr:
 		return w.node(n.Expr) && w.node(n.Index)
 	case *SliceExpr:

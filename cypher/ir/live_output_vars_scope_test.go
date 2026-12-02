@@ -231,6 +231,7 @@ var operatorClassification = map[string]varsClass{
 	"AntiSemiApply": hasArm,
 	"RollUpApply":   hasArm,
 	"Foreach":       hasArm,
+	"CallSubquery":  hasArm,
 
 	// ── Multi-child, Vars() drops a child, no arm ─────────────────────────
 	// Union/UnionAll expose Left.Vars() only. The leak cannot occur because

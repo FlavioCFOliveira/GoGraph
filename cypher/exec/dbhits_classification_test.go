@@ -141,6 +141,7 @@ var dbHitsCensus = map[string]struct {
 	"SemiApply":              {classZero, "drives an inner plan that is measured in its own right"},
 	"AntiSemiApply":          {classZero, "drives an inner plan that is measured in its own right"},
 	"Foreach":                {classZero, "drives an inner plan that is measured in its own right"},
+	"CallSubquery":           {classZero, "drives an inner plan that is measured in its own right"},
 
 	// ── UNKNOWN: reads storage, counts nothing ─────────────────────────────────
 	"ExpandIntersect":     {classUnknown, "walks two CSR ranges and intersects them"},

@@ -111,6 +111,8 @@ func (p printer) readingClause(rc ReadingClause) string {
 		return p.withClause(v)
 	case *Call:
 		return p.callClause(v)
+	case *CallSubquery:
+		return "CALL { " + p.query(v.Query) + " }"
 	case *Where:
 		return p.whereClause(v)
 	default:
@@ -495,6 +497,8 @@ func (p printer) expr(e Expression) string {
 		return p.existsSubquery(v)
 	case *CountSubquery:
 		return p.countSubquery(v)
+	case *CollectSubquery:
+		return "COLLECT { " + p.query(v.Query) + " }"
 	case *SubscriptExpr:
 		return p.subscriptExpr(v)
 	case *SliceExpr:

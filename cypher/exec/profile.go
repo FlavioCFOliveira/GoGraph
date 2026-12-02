@@ -890,6 +890,9 @@ func (*AntiSemiApply) readsNoStorage() {}
 // Foreach drives its inner plan once per outer row and emits the outer row.
 func (*Foreach) readsNoStorage() {}
 
+// CallSubquery drives a CALL { … } body once per outer row.
+func (*CallSubquery) readsNoStorage() {}
+
 // Every marker method above must be reachable through the interface, or the claim
 // would be silently inert: the wrapper's type assertion would simply not match and
 // the operator would report UNKNOWN while its documentation said otherwise.
@@ -914,4 +917,5 @@ var (
 	_ noStorageAccess = (*SemiApply)(nil)
 	_ noStorageAccess = (*AntiSemiApply)(nil)
 	_ noStorageAccess = (*Foreach)(nil)
+	_ noStorageAccess = (*CallSubquery)(nil)
 )

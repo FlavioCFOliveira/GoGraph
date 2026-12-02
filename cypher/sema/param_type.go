@@ -293,6 +293,10 @@ func collectParamNamesReadingClause(c ast.ReadingClause, seen map[string]struct{
 		if v.Where != nil {
 			collectParamNamesExpr(v.Where.Predicate, seen)
 		}
+	case *ast.CallSubquery:
+		for _, branch := range ast.QueryBranches(v.Query) {
+			collectParamNamesSingle(branch, seen)
+		}
 	}
 }
 
@@ -463,6 +467,11 @@ func collectParamNamesExpr(e ast.Expression, seen map[string]struct{}) {
 
 	case *ast.CountSubquery:
 		collectParamNamesPattern(v.Pattern, seen)
+		for _, branch := range ast.QueryBranches(v.Query) {
+			collectParamNamesSingle(branch, seen)
+		}
+
+	case *ast.CollectSubquery:
 		for _, branch := range ast.QueryBranches(v.Query) {
 			collectParamNamesSingle(branch, seen)
 		}

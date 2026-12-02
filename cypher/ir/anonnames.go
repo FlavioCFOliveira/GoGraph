@@ -90,6 +90,8 @@ func NameSubqueryAnonymousEntities(q ast.Query) {
 			n.nameSubqueryBody(s.Pattern, s.Where, s.Query)
 		case *ast.CountSubquery:
 			n.nameSubqueryBody(s.Pattern, s.Where, s.Query)
+		case *ast.CollectSubquery:
+			n.nameSubqueryBody(nil, nil, s.Query)
 		}
 	})
 }
@@ -229,6 +231,10 @@ func (a *anonSubqueryNamer) nameReadingClause(rc ast.ReadingClause) {
 			a.nameExpr(arg)
 		}
 		a.nameWhere(c.Where)
+	case *ast.CallSubquery:
+		for _, b := range ast.QueryBranches(c.Query) {
+			a.nameSingleQuery(b)
+		}
 	}
 }
 
@@ -331,6 +337,8 @@ func (a *anonSubqueryNamer) nameExpr(e ast.Expression) {
 		a.nameSubqueryBody(v.Pattern, v.Where, v.Query)
 	case *ast.CountSubquery:
 		a.nameSubqueryBody(v.Pattern, v.Where, v.Query)
+	case *ast.CollectSubquery:
+		a.nameSubqueryBody(nil, nil, v.Query)
 
 	// Composite expressions.
 	case *ast.BinaryOp:
@@ -445,6 +453,13 @@ func (w *topLevelExprWalker) readingClause(rc ast.ReadingClause) {
 			w.expr(arg)
 		}
 		w.where(c.Where)
+	case *ast.CallSubquery:
+		// A CALL { … } body is translated with its enclosing query, so its
+		// clauses are top-level here: the expression subqueries inside them are
+		// re-translated per execution and must be named now (rmp #2046).
+		for _, b := range ast.QueryBranches(c.Query) {
+			w.singleQuery(b)
+		}
 	}
 }
 
@@ -555,7 +570,7 @@ func (w *topLevelExprWalker) expr(e ast.Expression) {
 	}
 	w.fn(e)
 	switch v := e.(type) {
-	case *ast.ExistsSubquery, *ast.CountSubquery:
+	case *ast.ExistsSubquery, *ast.CountSubquery, *ast.CollectSubquery:
 		// Reported, not descended into: nameSubqueryBody recurses on its own.
 		return
 	case *ast.PathPattern:

@@ -228,6 +228,7 @@ Supported predicates:
 | A label predicate | `n:Person` |
 | `EXISTS { MATCH … }` | `WHERE EXISTS { MATCH (n)-[:KNOWS]->(m) }` |
 | `COUNT { … }` | `WHERE COUNT { (n)-[:KNOWS]->() } > 2` |
+| `COLLECT { … }` | `WHERE size(COLLECT { MATCH (n)-[:KNOWS]->(m) RETURN m }) > 2` |
 
 The engine pushes predicates through the plan tree; a filter on a labelled
 property that has an index is converted automatically into an index access path
@@ -264,8 +265,30 @@ MATCH (n:Person)
 RETURN n.name, COUNT { (n)-[:KNOWS]->(m) WHERE m.age > 30 } AS olderFriends
 ```
 
-`EXISTS { … }` is a read-only existence check: an updating clause in the body
-is rejected at compile time with `InvalidClauseComposition`.
+`EXISTS { … }` and `COUNT { … }` are read-only: an updating clause anywhere in
+the body, including inside a nested `CALL { … }`, is rejected at compile time
+with `InvalidClauseComposition`.
+
+#### COLLECT { … }
+
+`COLLECT { … }` evaluates to a list: one element per row its body returns, in
+the body's row order.
+
+```cypher
+MATCH (p:Person)
+RETURN p.name, COLLECT { MATCH (p)-[:KNOWS]->(f) RETURN f.name ORDER BY f.name } AS friends
+```
+
+- The body must end with a `RETURN` of exactly one column; `RETURN *` is
+  refused. It may use `WITH`, `WHERE`, `ORDER BY`, `UNION` and `UNION ALL`, and
+  nested subqueries.
+- Outer variables are visible in the body without an import; the body's own
+  variables are not visible outside it.
+- `null` elements are kept, unlike the `collect()` aggregate. A body that
+  returns no row gives `[]`.
+- An updating clause anywhere in the body, including inside a nested
+  `CALL { … }`, is rejected at compile time with `InvalidClauseComposition`.
+- The list is bounded by `EngineOptions.MaxCollectItems`, as `collect()` is.
 
 ### RETURN
 
@@ -338,6 +361,48 @@ RETURN   n.name, c.name
 the optional segment is planned as an `OptionalApply` operator that drives the
 inner pattern per outer row and NULL-extends the unbound variables when no match
 is found.
+
+### CALL { … } subqueries
+
+`CALL { … }` runs its body once for every incoming row.
+
+```cypher
+MATCH (p:Person)
+CALL {
+  WITH p
+  MATCH (p)-[:KNOWS]->(f)
+  RETURN count(f) AS friends
+}
+RETURN p.name, friends
+```
+
+- **Importing.** The body sees an outer variable only when its first clause is
+  an importing `WITH` that names it: `WITH a, b`, bare variables only. An
+  importing `WITH` takes no `DISTINCT`, `ORDER BY`, `WHERE`, `SKIP` or `LIMIT`;
+  filter in a second `WITH`. A body without an importing `WITH` sees no outer
+  variable, and may bind an outer variable's name afresh.
+- **Returning subquery.** A body ending in `RETURN` appends its columns to the
+  incoming row, one output row per body row. An incoming row for which the body
+  returns no row is dropped. An aggregation in the body runs per incoming row.
+  Every returned expression must be aliased, and a returned name must not
+  already exist in the outer scope.
+- **Unit subquery.** A body without `RETURN` runs for its writes, and every
+  incoming row passes through unchanged.
+- **UNION.** The body may be a `UNION` or `UNION ALL` of returning branches;
+  each branch imports for itself.
+- **Writes.** A body may write. The writes belong to the statement's own
+  transaction, so they commit or roll back with it, and each run of the body
+  sees the writes of the runs before it. `Engine.Run` refuses a statement whose
+  body writes; use `RunInTx`.
+- `CALL { … }` is a reading clause: like `MATCH`, it cannot directly follow an
+  updating clause without a `WITH`, and a query cannot end with it.
+
+`CALL { … } IN TRANSACTIONS` (batching the body into transactions of its own)
+is not supported. GoGraph runs a statement as one transaction, all or nothing,
+and committing batches separately would break that. The clause is refused at
+parse time with `CALL { … } IN TRANSACTIONS is not supported`; run the
+subquery without `IN TRANSACTIONS`, or split the work into several `RunInTx`
+calls.
 
 ### Aggregation
 
@@ -1959,23 +2024,12 @@ The following constructs are not yet supported:
 
 | Feature | Status |
 |---|---|
-| `CALL { … }` standalone subquery clause | Not parsed; rejected at parse time |
-| `CALL { … } IN TRANSACTIONS` | Not supported |
-| `COLLECT { … }` subquery expression | Not parsed; rejected at parse time |
+| `CALL { … } IN TRANSACTIONS` | Not supported: GoGraph runs a statement as one transaction. Rejected at parse time with `CALL { … } IN TRANSACTIONS is not supported` |
+| `CALL (a, b) { … }` variable scope clause, `OPTIONAL CALL { … }` | Not supported; rejected at parse time |
 
-`EXISTS { … }` and `COUNT { … }` subquery *expressions* are supported (see
-[WHERE](#where) and [Aggregation](#aggregation)). `COLLECT { … }` is **not**:
-`COLLECT` has no subquery token, so the parser reads it as a variable followed by
-a map literal and the query is rejected — `RETURN COLLECT { MATCH (n) RETURN n }`
-fails with a syntax error, and `RETURN COLLECT { k: 1 }` with an
-undefined-variable error. To build a list, use the `collect()` aggregate or a
-pattern comprehension:
-
-```cypher
-MATCH (a:Person) RETURN collect(a.name) AS names
-
-MATCH (a:Person) RETURN [(a)-[:KNOWS]->(b) | b.name] AS friends
-```
+`EXISTS { … }`, `COUNT { … }` and `COLLECT { … }` subquery expressions and the
+`CALL { … }` subquery clause are supported (see [WHERE](#where) and
+[CALL { … } subqueries](#call----subqueries)).
 
 The openCypher TCK execution suite is fully green: all 3897 scenarios pass
 (100%), enforced by `tckExecutionBaseline` in `cypher/tck/runner_test.go`. For

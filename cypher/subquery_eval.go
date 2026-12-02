@@ -46,6 +46,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
+	"github.com/FlavioCFOliveira/GoGraph/cypher/funcs"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	lpg "github.com/FlavioCFOliveira/GoGraph/graph/lpg"
@@ -306,6 +307,101 @@ func (e *subqueryEvaluator) EvalCount(ctx context.Context, sub *ast.CountSubquer
 		return nil, err
 	}
 	return expr.IntegerValue(count), nil
+}
+
+// EvalCollect implements [expr.CollectEvaluator] (rmp #2047). It drives the
+// compiled inner plan to completion and collects the single column the body
+// returns into a list, keeping nulls; an empty body yields an empty list.
+//
+// The list is bounded by the buffering-aggregator element budget
+// (EngineOptions.MaxCollectItems), as the collect() aggregate and a pattern
+// comprehension are, so a COLLECT over a supernode cannot build an unbounded
+// list; exceeding it fails the statement with [funcs.ErrCollectItemsExceeded].
+func (e *subqueryEvaluator) EvalCollect(ctx context.Context, sub *ast.CollectSubquery, row expr.RowContext, _ map[string]expr.Value) (expr.Value, error) {
+	cs, err := e.compileCollect(sub, row)
+	if err != nil {
+		return nil, err
+	}
+	limit := collectItemLimit(rollUpItemsFromBopts(e.outer))
+	out := expr.ListValue{}
+	if cs.op == nil && cs.branches != nil {
+		// A UNION ALL body: the branches' rows in document order (rmp #2627).
+		for _, b := range cs.branches {
+			if out, err = e.collectAll(ctx, b, row, out, limit); err != nil {
+				return nil, err
+			}
+		}
+		return out, nil
+	}
+	return e.collectAll(ctx, cs, row, out, limit)
+}
+
+// collectItemLimit resolves the EngineOptions.MaxCollectItems encoding: 0
+// selects [funcs.DefaultMaxCollectItems], a negative value disables the bound
+// (returned as 0), and a positive value is used verbatim.
+func collectItemLimit(maxItems int) int {
+	switch {
+	case maxItems < 0:
+		return 0
+	case maxItems > 0:
+		return maxItems
+	default:
+		return funcs.DefaultMaxCollectItems
+	}
+}
+
+// collectAll drives cs to completion and appends the first column of every row
+// it emits to out. A compiled COLLECT body always ends in a projection onto its
+// one declared column, so that column is the row's first.
+func (e *subqueryEvaluator) collectAll(ctx context.Context, cs *compiledSubquery, row expr.RowContext, out expr.ListValue, limit int) (expr.ListValue, error) {
+	if err := e.prepareDrive(ctx, cs, row); err != nil {
+		return nil, err
+	}
+	for {
+		var r exec.Row
+		ok, err := cs.op.Next(&r)
+		if err != nil {
+			_ = cs.op.Close() // the drive's own error is the one reported
+			return nil, fmt.Errorf("COLLECT inner drive: %w", err)
+		}
+		if !ok {
+			return out, nil
+		}
+		if limit > 0 && len(out) >= limit {
+			_ = cs.op.Close() // the budget error is the one reported
+			return nil, funcs.ErrCollectItemsExceeded
+		}
+		v := expr.Null
+		if len(r) > 0 && r[0] != nil {
+			v = r[0]
+		}
+		out = append(out, v)
+	}
+}
+
+// compileCollect returns the compiled pipeline for sub, building it on first
+// use. A one-branch body is compiled as a one-part UNION ALL, which makes
+// [ir.TranslateSubquery] keep its [ir.ProduceResults]; [compileBranch] then
+// projects the pipeline onto exactly the declared column, which is what
+// [subqueryEvaluator.collectAll] reads. A de-duplicating UNION body is combined
+// across branches, as COUNT's is.
+func (e *subqueryEvaluator) compileCollect(sub *ast.CollectSubquery, row expr.RowContext) (*compiledSubquery, error) {
+	if cs, ok := e.compiled[sub]; ok {
+		return cs, nil
+	}
+	body := sub.Query
+	if single, ok := body.(*ast.SingleQuery); ok {
+		body = &ast.MultiQuery{Parts: []*ast.SingleQuery{single}, All: true, Pos: single.Pos, EndPos: single.EndPos}
+	}
+	cs, err := e.compileSubAST(body, row, true)
+	if err != nil {
+		return nil, fmt.Errorf("compile COLLECT subquery: %w", err)
+	}
+	if e.compiled == nil {
+		e.compiled = make(map[ast.Expression]*compiledSubquery)
+	}
+	e.compiled[sub] = cs
+	return cs, nil
 }
 
 // compileExists returns the compiled pipeline for sub, building it on first

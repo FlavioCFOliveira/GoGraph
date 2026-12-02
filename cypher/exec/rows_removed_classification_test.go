@@ -117,6 +117,7 @@ var rowsRemovedCensus = map[string]struct {
 	"CorrelatedApply": {classSilentRemoved, "as Apply"},
 	"OptionalApply":   {classSilentRemoved, "as Apply, padding when the inner plan is empty — it removes no outer row at all"},
 	"Foreach":         {classSilentRemoved, "drives an inner plan and emits the outer row unchanged"},
+	"CallSubquery":    {classSilentRemoved, "drives a CALL body per outer row; an outer row the body answers with no row is a subquery result, not a rejection"},
 	"RollUpApply":     {classSilentRemoved, "collects an inner plan's rows into a list; the inner plan is measured in its own right and this operator rejects nothing"},
 
 	// ── SILENT: morsel-parallel leaves ─────────────────────────────────────────
