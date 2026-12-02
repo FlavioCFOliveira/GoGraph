@@ -515,6 +515,36 @@ Left as they are, each for a stated reason:
   published concurrency levels, already sized by rmp #3159 and #3162. It leaves
   the per-push gate with the other examples.
 
+#### Quiet-host re-measurement of the three reported breaches (rmp #3067)
+
+The sprint-365, -367 and -371 closing runs reported `internal/sim`, `cypher` and
+`bench/csrorder` over their hard ceilings **in-suite**, at load averages of 5-7.
+Each was re-measured **standalone** on 2026-12-02 (M4, 10 cores, `-race`,
+`-count=1`, graph data on the RAM drive, test binary prebuilt so no compile ran
+inside the window). Load is the 1-minute average; the figure after a run is the
+run's own load.
+
+| Package | Wall | Ceiling | loadavg before / after | Tree |
+|---|---:|---:|---|---|
+| `internal/sim` | **510.9 s** | 780 s | 2.02 / 4.46 | `fc7763b9` + rmp #3064, #2578, #2598 test changes |
+| `cypher` | **238 s** (235 s at 2.75) | 420 s | 1.78 / 7.14 | `fc7763b9` |
+| `bench/csrorder` | **4 s** | 240 s | 6.77 / 6.95 | `fc7763b9` |
+
+**No ceiling changes and no test moves.** Every package is under its ceiling
+standalone: `bench/csrorder` structurally, since `ac8ec00d` moved its
+benchmark-sized fixture guards to `csrorder_soak_test.go` (60x headroom, so the
+load at its window cannot change the verdict); `cypher` by 43 %, after the
+rmp #3152 cuts; `internal/sim` by 34 %, after the rmp #3165 cuts. `cypher` and
+`bench/csrorder` ran with `GOGRAPH_PARALLEL_SUITE=1`, `internal/sim` without it.
+The `internal/sim` window opened at 2.02, marginally above the 2.0 quiet-host
+mark.
+
+**What this does not establish.** A standalone figure is a lower bound on the
+in-suite one. The reported breaches were in-suite at load 5-7, where
+`internal/sim` measured 1636.9-1762.6 s, 3.2-3.4x its standalone cost; whether
+the in-suite figures now clear their ceilings needs an in-suite `make ci` run,
+which was not run here.
+
 #### Where `internal/sim` spends its time
 
 Recorded so the next person does not re-derive it. Whole package,
