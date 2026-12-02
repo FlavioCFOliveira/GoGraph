@@ -29,7 +29,8 @@ package cypher
 // Outer-scope variables visible to the subquery are projected from the outer
 // RowContext into a synthetic Row laid out per the subquery's compiled
 // schema. The inner plan's leading [exec.Argument] receives this Row on every
-// evaluation (one re-init per outer row), preserving correlation semantics
+// evaluation (one re-init per outer row, and no Close; see
+// [subqueryEvaluator.driveOne]), preserving correlation semantics
 // without leaking inner-scope variables back to the outer plan.
 //
 // # Concurrency
@@ -158,6 +159,13 @@ type compiledSubquery struct {
 	// de-duplicating UNION), op is the [exec.Union] fold over the branches' ops,
 	// arg is nil, and a drive seeds every branch's Argument before Init.
 	branches []*compiledSubquery
+
+	// seed is the seed Row every drive of this pipeline rewrites in place
+	// (rmp #2616), so a drive allocates no row of its own. Reuse is sound
+	// because no inner operator reads the previous outer row after the next
+	// [subqueryEvaluator.prepareDrive]: the row is overwritten only before the
+	// pipeline's Init, and Init resets every operator's reference to its input.
+	seed exec.Row
 }
 
 // newSubqueryEvaluator constructs the evaluator for one query run. The caller
@@ -473,10 +481,31 @@ func (e *subqueryEvaluator) compileUnion(plan ir.LogicalPlan, outerVars []string
 	return out, nil
 }
 
+// # Why a drive re-initialises and does not close (rmp #2616)
+//
+// A compiled pipeline is driven once per OUTER ROW, exactly as the inner side of
+// an [exec.CorrelatedApply] or [exec.OptionalApply] is: re-seeded, then
+// re-initialised. Init is the reset — every operator's Init starts it over, which
+// the Apply family already relies on for every operator an inner side holds — so
+// a drive never Closes its pipeline on success.
+//
+// Closing per row was not a reset, it was a teardown: Close drops each
+// operator's reusable buffers (an Expand's output row and its live-adjacency run
+// state, a CorrelatedApply's row buffer), and the next Init grew all of them
+// again. That churn was most of the inner drive's per-row allocation.
+//
+// No resource is held open by skipping the Close. The operators whose Close
+// releases anything beyond memory — the morsel-parallel leaves, which own worker
+// goroutines — are never built inside a subquery: [buildOpts.forSubquery] leaves
+// every parallel field at zero, as a safety requirement of its own. Every other
+// operator's Close only drops references, and the pipeline becomes garbage with
+// the per-execution evaluator. A drive that fails still Closes its pipeline, as
+// before, because the statement is abandoned.
+
 // driveOne seeds the inner argument and pulls at most one row, returning
 // (true, nil) when one was produced and (false, nil) when the inner plan was
-// empty. The inner plan is closed (or short-circuit-finalised) before
-// returning so resources do not leak across outer rows.
+// empty. A short-circuited drive leaves operator state behind, which the next
+// drive's Init resets.
 func (e *subqueryEvaluator) driveOne(ctx context.Context, cs *compiledSubquery, row expr.RowContext) (bool, error) {
 	if err := e.prepareDrive(ctx, cs, row); err != nil {
 		return false, err
@@ -484,17 +513,14 @@ func (e *subqueryEvaluator) driveOne(ctx context.Context, cs *compiledSubquery, 
 	var dummy exec.Row
 	ok, err := cs.op.Next(&dummy)
 	if err != nil {
-		_ = cs.op.Close()
+		_ = cs.op.Close() // the drive's own error is the one reported
 		return false, fmt.Errorf("EXISTS inner drive: %w", err)
-	}
-	if closeErr := cs.op.Close(); closeErr != nil {
-		return false, fmt.Errorf("EXISTS inner close: %w", closeErr)
 	}
 	return ok, nil
 }
 
 // driveAll drives the inner plan to completion and counts the rows it
-// emitted. The inner plan is closed before returning.
+// emitted.
 func (e *subqueryEvaluator) driveAll(ctx context.Context, cs *compiledSubquery, row expr.RowContext) (int64, error) {
 	if err := e.prepareDrive(ctx, cs, row); err != nil {
 		return 0, err
@@ -504,7 +530,7 @@ func (e *subqueryEvaluator) driveAll(ctx context.Context, cs *compiledSubquery, 
 		var r exec.Row
 		ok, err := cs.op.Next(&r)
 		if err != nil {
-			_ = cs.op.Close()
+			_ = cs.op.Close() // the drive's own error is the one reported
 			return 0, fmt.Errorf("COUNT inner drive: %w", err)
 		}
 		if !ok {
@@ -512,16 +538,17 @@ func (e *subqueryEvaluator) driveAll(ctx context.Context, cs *compiledSubquery, 
 		}
 		count++
 	}
-	if err := cs.op.Close(); err != nil {
-		return 0, fmt.Errorf("COUNT inner close: %w", err)
-	}
 	return count, nil
 }
 
 // prepareDrive projects the outer RowContext onto the seed Row, re-seeds the
-// inner Argument, and (re)initialises the inner operator pipeline.
+// inner Argument, and re-initialises the inner operator pipeline.
 func (e *subqueryEvaluator) prepareDrive(ctx context.Context, cs *compiledSubquery, row expr.RowContext) error {
-	seedRow := make(exec.Row, len(cs.outerVars))
+	n := len(cs.outerVars)
+	if cap(cs.seed) < n {
+		cs.seed = make(exec.Row, n)
+	}
+	seedRow := cs.seed[:n]
 	for i, v := range cs.outerVars {
 		// Downgrade NodeValue / RelValue back to IntegerValue(ID) so the inner
 		// plan's scan/expand operators see the same NodeID layout they expect.
