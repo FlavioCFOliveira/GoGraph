@@ -639,13 +639,18 @@ process, a gauge shows the most recent writer's instance.
 
 ### Pool utilisation counters
 
-The `sync.Pool`s listed below emit a `get` and `put` counter so operators can
-observe pool activity rate and detect pressure (high get/put ratio indicates pool
-is not retaining objects between calls). **This is not every pool in the module:**
-about twenty production `sync.Pool`s (in `cypher`, `cypher/exec`, `graph/lpg`,
-`graph/index/count`, `graph/io/graphml`, `search`, `search/community`,
-`search/centrality`, `store/snapshot` and `store/txn`) emit no counter today;
-instrumenting them is tracked as rmp #3183.
+The `sync.Pool`s listed below emit utilisation counters so operators can
+observe pool activity rate and detect pressure. **This is not every pool in the
+module:** only the pools in the two tables below are instrumented.
+
+Every pool counter is named `<area>.pool.<name>.<event>`: `<area>` is the
+area prefix the owning package's other metrics use (`search`, `bolt`,
+`cypher`, `lpg`, `graph`, `store`), `<name>` is the pool's name in snake_case,
+and `<event>` is `get`, `put` or `new`.
+
+The first table holds the original pools, which emit a `get` and a `put`
+counter (a high get/put ratio indicates the pool is not retaining objects
+between calls).
 
 | Counter | Description |
 | --- | --- |
@@ -663,6 +668,56 @@ The two `bolt.pool.*` pairs are emitted only by callers of the exported
 and dropped with it, so it emits no `bolt.pool.*` counter. These per-connection
 buffers have no metric of their own; their bound is one of each per live
 connection, at most `Options.MaxConnections`.
+
+The second table holds the pools instrumented by rmp #3183. Each emits three
+counters:
+
+* `.get` — the pool was consulted. An acquire that bypasses the pool (a
+  node-id chunk of non-default capacity) counts nothing.
+* `.put` — an object was handed back to the pool. An object dropped instead
+  (it outgrew the pool's size bound, or has the wrong shape) counts nothing.
+* `.new` — the pool supplied nothing usable, so a fresh object was built: the
+  pool's `New` function ran, or the pool returned nothing or a buffer too
+  small for the request.
+
+`new / get` is the miss ratio; `get - put` over an interval counts objects that
+left the pool and were not returned.
+
+| Counter prefix | Pool | Acquire site |
+| --- | --- | --- |
+| `cypher.pool.stats_node_ref` | `cypher` `statsNodeRefPool` | `(key, id)` pair buffer of a statistics scan (`RefreshStatistics`). |
+| `cypher.pool.commit_node_states` | `cypher` `commitNodeStates` | Per-commit resolution state of an index-maintaining commit. |
+| `cypher.pool.node_id_chunk` | `cypher/exec` `nodeIDChunkPool` | Default-capacity node-id chunk handed out by the node scans. |
+| `cypher.pool.transpose_cursor` | `cypher/exec` `transposeCursorPool` | Per-vertex cursor of the transpose replay in a CSR pair build. |
+| `lpg.pool.commit_apply_snaps` | `graph/lpg` `Graph.commitApplySnaps` | Snapshot of a commit whose `CommitApplier` holds no shard lock. |
+| `graph.pool.node_ref` | `graph/io/graphml` `nodeRefPool` | `(name, id)` pair buffer of a GraphML export. |
+| `search.pool.graph_buf_free_list` | `search/community` `graphBufFreeListPool` | Cross-call free list of Leiden's level graph buffers. |
+| `search.pool.agg_scratch` | `search/community` `aggScratchPool` | Leiden aggregation scratch. |
+| `search.pool.pagerank_scratch` | `search/centrality` `pageRankScratchPools` | One-shot PageRank scratch rank vector; one counter set across every capacity class. |
+| `store.pool.edge_handles_encoders` | `store/snapshot` `edgeHandlesEncoders` | zstd encoder of an edge-handles snapshot file. |
+| `store.pool.edge_handles_decoders` | `store/snapshot` `edgeHandlesDecoders` | zstd decoder of an edge-handles snapshot file. |
+| `store.pool.encode_scratch` | `store/txn` `encodeScratchPool` | WAL frame encode scratch of a commit. |
+| `store.pool.op_frames` | `store/txn` `opFramesPool` | Run list of a commit that coalesces ops into frames. |
+| `store.pool.annex_id` | `store/txn` `annexIDPool` | Created-node id buffer of a commit's id annex. |
+| `store.pool.apply_slot` | `store/txn` `applySlotPool` | Apply-gate parking slot of a committer that waits its turn. |
+
+`search.JohnsonAPSP` has no pool of its own: it borrows from the Dijkstra pool
+and is counted by `search.pool.dijkstra.*`.
+
+Four pools on per-row or per-write paths deliberately emit **no** counter,
+because the counters regressed their benchmark on the no-op backend
+(measurements in
+[`docs/benchmarks/sync-pool-counters-2026-12-02-3183/`](benchmarks/sync-pool-counters-2026-12-02-3183/README.md)):
+
+| Pool | Benchmark | ns/op without → with counters |
+| --- | --- | --- |
+| `cypher` `rowCtxPool` (per-row evaluation context) | `BenchmarkRowCtxPool_Width4` | 43.8 → 48.4 (+10.4 %) |
+| `cypher` `walkIDPool` (mutator node-id walk buffer) | `BenchmarkPoolSite_WalkMutatorNodeIDs` | 1089 → 1112 (+2.1 %) |
+| `graph/lpg` `Graph.implicitCtx` (implicit-transaction state of a direct write) | `BenchmarkDirectWriteUncontended/set-property` | 162.2 → 166.1 (+2.4 %) |
+| `graph/index/count` `Store.tokens` (reader-lock slot token, every applied delta) | `BenchmarkApply_HotSerial` | 12.3 → 15.8 (+28.4 %) |
+
+`graph/lpg`'s per-transaction write state (`Graph.writeCtxFree`) is a one-slot
+atomic cache, not a `sync.Pool`, and has no counter.
 
 ### `graph/lpg` — the MVCC substrate
 

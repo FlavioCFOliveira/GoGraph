@@ -1,0 +1,30 @@
+goos: darwin
+goarch: arm64
+pkg: github.com/FlavioCFOliveira/GoGraph/cypher
+cpu: Apple M4
+                               │ old2.txt │ new2.txt │
+                               │               sec/op                │    sec/op     vs base               │
+PoolSite_WalkMutatorNodeIDs-10                           1.089µ ± 1%    1.112µ ± 1%  +2.11% (p=0.000 n=10)
+
+                               │ old2.txt │ new2.txt │
+                               │                B/op                 │      B/op        vs base            │
+PoolSite_WalkMutatorNodeIDs-10                            0.000 ± 0%        0.000 ± 0%  ~ (p=1.000 n=10) ¹
+¹ all samples are equal
+
+                               │ old2.txt │ new2.txt │
+                               │              allocs/op              │    allocs/op     vs base            │
+PoolSite_WalkMutatorNodeIDs-10                            0.000 ± 0%        0.000 ± 0%  ~ (p=1.000 n=10) ¹
+¹ all samples are equal
+
+pkg: github.com/FlavioCFOliveira/GoGraph/store/snapshot
+                                      │ old2.txt │ new2.txt │
+                                      │               sec/op                │      sec/op        vs base          │
+CaptureAndWriteSnapshot/accounts3k-10                           4.304m ± 6%         4.325m ± 4%  ~ (p=1.000 n=10)
+
+                                      │ old2.txt │ new2.txt │
+                                      │                B/op                 │       B/op         vs base          │
+CaptureAndWriteSnapshot/accounts3k-10                          1.446Mi ± 0%        1.446Mi ± 0%  ~ (p=0.631 n=10)
+
+                                      │ old2.txt │ new2.txt │
+                                      │              allocs/op              │     allocs/op      vs base          │
+CaptureAndWriteSnapshot/accounts3k-10                           9.003k ± 0%         9.003k ± 0%  ~ (p=0.628 n=10)

@@ -1,6 +1,10 @@
 package exec
 
-import "sync"
+import (
+	"sync"
+
+	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
+)
 
 // transpose_cursor.go — reuse of the transpose replay's per-vertex cursor
 // (rmp #3167).
@@ -24,15 +28,20 @@ var transposeCursorPool sync.Pool
 // element it increments; a stale count from a previous replay would misplace
 // arcs and make the replay decline (or, worse, pair them wrongly).
 func acquireTransposeCursor(n int) *[]uint64 {
+	metrics.IncCounter("cypher.pool.transpose_cursor.get", 1)
 	if p, ok := transposeCursorPool.Get().(*[]uint64); ok && cap(*p) >= n {
 		*p = (*p)[:n]
 		clear(*p)
 		return p
 	}
+	metrics.IncCounter("cypher.pool.transpose_cursor.new", 1)
 	s := make([]uint64, n)
 	return &s
 }
 
 // releaseTransposeCursor returns a scratch slice obtained from
 // [acquireTransposeCursor] to the pool. The caller must not use it afterwards.
-func releaseTransposeCursor(p *[]uint64) { transposeCursorPool.Put(p) }
+func releaseTransposeCursor(p *[]uint64) {
+	metrics.IncCounter("cypher.pool.transpose_cursor.put", 1)
+	transposeCursorPool.Put(p)
+}

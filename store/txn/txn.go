@@ -2285,13 +2285,22 @@ func (t *Tx[N, W]) advanceApply(seq uint64) {
 // after its single value has been received, so a pooled channel is always
 // empty.
 var applySlotPool = sync.Pool{
-	New: func() any { return make(chan struct{}, 1) },
+	New: func() any {
+		metrics.IncCounter("store.pool.apply_slot.new", 1)
+		return make(chan struct{}, 1)
+	},
 }
 
-//nolint:forcetypeassert // applySlotPool is an unexported package-level sync.Pool whose New returns chan struct{}, and every Put in this package passes chan struct{}
-func acquireApplySlot() chan struct{} { return applySlotPool.Get().(chan struct{}) }
+func acquireApplySlot() chan struct{} {
+	metrics.IncCounter("store.pool.apply_slot.get", 1)
+	//nolint:forcetypeassert // applySlotPool is an unexported package-level sync.Pool whose New returns chan struct{}, and every Put in this package passes chan struct{}
+	return applySlotPool.Get().(chan struct{})
+}
 
-func releaseApplySlot(ch chan struct{}) { applySlotPool.Put(ch) }
+func releaseApplySlot(ch chan struct{}) {
+	metrics.IncCounter("store.pool.apply_slot.put", 1)
+	applySlotPool.Put(ch)
+}
 
 // appendOnly performs group-commit phase 1: it encodes and appends every
 // buffered op to the WAL (without fsyncing), leaving the fsync to a separate,
@@ -2605,6 +2614,7 @@ var encodeScratchPool = sync.Pool{
 		// matching the historical `headroom + len(label) + 32` sizing. Larger
 		// payloads grow the buffer once and that larger capacity is retained
 		// in the pool, so the steady state is allocation-free.
+		metrics.IncCounter("store.pool.encode_scratch.new", 1)
 		b := make([]byte, 0, 256)
 		return &b
 	},
@@ -2612,6 +2622,7 @@ var encodeScratchPool = sync.Pool{
 
 // getEncodeScratch borrows a zero-length, capacity-retaining scratch buffer.
 func getEncodeScratch() *[]byte {
+	metrics.IncCounter("store.pool.encode_scratch.get", 1)
 	//nolint:forcetypeassert // encodeScratchPool is an unexported package-level sync.Pool whose New returns *[]byte, and every Put in this package passes *[]byte
 	return encodeScratchPool.Get().(*[]byte)
 }
@@ -2622,6 +2633,7 @@ func getEncodeScratch() *[]byte {
 // has already copied the payload synchronously before this is called.
 func putEncodeScratch(b *[]byte) {
 	*b = (*b)[:0]
+	metrics.IncCounter("store.pool.encode_scratch.put", 1)
 	encodeScratchPool.Put(b)
 }
 

@@ -12,6 +12,8 @@ import (
 	"sync"
 
 	"github.com/klauspost/compress/zstd"
+
+	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
 // edgeHandlesZstdWindow is the zstd window of the version-2 stream: the
@@ -41,10 +43,12 @@ var edgeHandlesEncoders sync.Pool
 // getEdgeHandlesEncoder returns a pooled encoder reset to write to w with the
 // given frame content size, or a new one.
 func getEdgeHandlesEncoder(w io.Writer, contentSize int64) (*zstd.Encoder, error) {
+	metrics.IncCounter("store.pool.edge_handles_encoders.get", 1)
 	if enc, ok := edgeHandlesEncoders.Get().(*zstd.Encoder); ok {
 		enc.ResetContentSize(w, contentSize)
 		return enc, nil
 	}
+	metrics.IncCounter("store.pool.edge_handles_encoders.new", 1)
 	enc, err := zstd.NewWriter(nil,
 		zstd.WithEncoderLevel(zstd.SpeedFastest),
 		zstd.WithEncoderConcurrency(1),
@@ -61,6 +65,7 @@ func getEdgeHandlesEncoder(w io.Writer, contentSize int64) (*zstd.Encoder, error
 // the pool.
 func putEdgeHandlesEncoder(enc *zstd.Encoder) {
 	enc.Reset(nil)
+	metrics.IncCounter("store.pool.edge_handles_encoders.put", 1)
 	edgeHandlesEncoders.Put(enc)
 }
 
@@ -83,8 +88,10 @@ var edgeHandlesDecoders sync.Pool
 // getEdgeHandlesDecoder returns a pooled decoder reset to decode src, its
 // output limited to payloadLen bytes, or a new one.
 func getEdgeHandlesDecoder(src io.Reader, payloadLen uint64) (*edgeHandlesDecoder, error) {
+	metrics.IncCounter("store.pool.edge_handles_decoders.get", 1)
 	d, ok := edgeHandlesDecoders.Get().(*edgeHandlesDecoder)
 	if !ok {
+		metrics.IncCounter("store.pool.edge_handles_decoders.new", 1)
 		dec, err := zstd.NewReader(nil,
 			zstd.WithDecoderConcurrency(1),
 			zstd.WithDecoderMaxWindow(edgeHandlesZstdWindow),
@@ -122,6 +129,7 @@ func putEdgeHandlesDecoder(d *edgeHandlesDecoder) {
 	d.lim = io.LimitedReader{}
 	d.br.Reset(nil)
 	d.groups.release()
+	metrics.IncCounter("store.pool.edge_handles_decoders.put", 1)
 	edgeHandlesDecoders.Put(d)
 }
 

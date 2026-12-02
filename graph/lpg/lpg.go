@@ -972,7 +972,9 @@ type Graph[N comparable, W any] struct {
 	// transactions direct writes run as ([Graph.direct], rmp #2947). A
 	// sync.Pool rather than the one-slot cache above: direct writers run
 	// concurrently by design, and a single slot would make every contended
-	// direct write allocate its state.
+	// direct write allocate its state. It emits no utilisation counter:
+	// get/put counters cost +2.4 % on BenchmarkDirectWriteUncontended
+	// (rmp #3183).
 	implicitCtx sync.Pool
 	// txWait holds every in-flight bounded transaction and the FIFO queue of
 	// writers waiting for it to end (rmp #2965, round 5); see txwait.go.

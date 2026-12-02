@@ -5,6 +5,7 @@ import (
 	"sync"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
 // Chunk is a column-major (struct-of-arrays) execution batch, the foundation
@@ -203,9 +204,11 @@ var nodeIDChunkPool sync.Pool
 // otherwise. It is what the node scans hand out from NewOutputChunk.
 func newNodeIDChunk(capacity int) *Chunk {
 	if capacity < 1 || capacity == DefaultChunkCapacity {
+		metrics.IncCounter("cypher.pool.node_id_chunk.get", 1)
 		if c, ok := nodeIDChunkPool.Get().(*Chunk); ok {
 			return c
 		}
+		metrics.IncCounter("cypher.pool.node_id_chunk.new", 1)
 	}
 	return NewChunk(capacity, expr.KindInteger)
 }
@@ -225,6 +228,7 @@ func releaseChunk(c *Chunk) {
 		return
 	}
 	c.Reset()
+	metrics.IncCounter("cypher.pool.node_id_chunk.put", 1)
 	nodeIDChunkPool.Put(c)
 }
 

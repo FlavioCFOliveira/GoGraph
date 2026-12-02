@@ -572,12 +572,17 @@ const nodeRefPoolMaxCap = 1 << 20
 
 // nodeRefPool recycles [walkNodeRefs] buffers. It holds *[]nodeRef so a Put
 // does not allocate.
-var nodeRefPool = sync.Pool{New: func() any { return new([]nodeRef) }}
+var nodeRefPool = sync.Pool{New: func() any {
+	metrics.IncCounter("graph.pool.node_ref.new", 1)
+	return new([]nodeRef)
+}}
 
 // getNodeRefs returns a pooled pair buffer for [walkNodeRefs].
 func getNodeRefs() *[]nodeRef {
+	metrics.IncCounter("graph.pool.node_ref.get", 1)
 	bp, _ := nodeRefPool.Get().(*[]nodeRef)
 	if bp == nil {
+		metrics.IncCounter("graph.pool.node_ref.new", 1)
 		bp = new([]nodeRef)
 	}
 	return bp
@@ -591,6 +596,7 @@ func putNodeRefs(bp *[]nodeRef) {
 	}
 	clear(*bp)
 	*bp = (*bp)[:0]
+	metrics.IncCounter("graph.pool.node_ref.put", 1)
 	nodeRefPool.Put(bp)
 }
 

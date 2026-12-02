@@ -437,10 +437,12 @@ var pageRankScratchPools [bits.UintSize + 1]sync.Pool
 // acquirePageRankScratch borrows a scratch vector of length n. Its contents
 // are unspecified: the caller must write every element before reading it.
 func acquirePageRankScratch(n int) *[]float64 {
+	metrics.IncCounter("search.pool.pagerank_scratch.get", 1)
 	if p, ok := pageRankScratchPools[bits.Len(uint(n))].Get().(*[]float64); ok && cap(*p) >= n {
 		*p = (*p)[:n]
 		return p
 	}
+	metrics.IncCounter("search.pool.pagerank_scratch.new", 1)
 	// Pool miss, or a pooled buffer of this class too small for n: the
 	// smaller buffer is left to the collector rather than re-pooled.
 	buf := make([]float64, n)
@@ -449,6 +451,7 @@ func acquirePageRankScratch(n int) *[]float64 {
 
 // releasePageRankScratch returns a scratch vector to its capacity class.
 func releasePageRankScratch(p *[]float64) {
+	metrics.IncCounter("search.pool.pagerank_scratch.put", 1)
 	pageRankScratchPools[bits.Len(uint(cap(*p)))].Put(p)
 }
 

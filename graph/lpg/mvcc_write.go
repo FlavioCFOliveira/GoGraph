@@ -7,6 +7,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
 // mvcc_write.go — MVCC P4a (rmp #2288): one shared commit record per write, and
@@ -1112,12 +1113,14 @@ func (g *Graph[N, W]) commitAndApply(info *mvcc.CommitInfo, w *writeCtx, applier
 		snap = &sh.snap
 		snap.memo = &sh.memo
 	} else {
+		metrics.IncCounter("lpg.pool.commit_apply_snaps.get", 1)
 		if s, ok := g.commitApplySnaps.Get().(*Snapshot); ok {
 			snap = s
 		} else {
+			metrics.IncCounter("lpg.pool.commit_apply_snaps.new", 1)
 			snap = newSharedSnapshot(0, 0, 0)
 		}
-		defer g.commitApplySnaps.Put(snap)
+		defer g.putCommitApplySnap(snap)
 	}
 	snap.startTS, snap.txID = mvcc.TxIDBase-1, w.txID
 	// Cleared rather than dropped, so the pinned-verdict map the apply's reads
@@ -1175,4 +1178,11 @@ func (g *Graph[N, W]) allocateReady(info *mvcc.CommitInfo, w *writeCtx) uint64 {
 		return ts
 	}
 	return g.allocateReadyNoted(info, w)
+}
+
+// putCommitApplySnap returns a snapshot borrowed by [Graph.commitAndApply] to
+// [Graph.commitApplySnaps], counting the return.
+func (g *Graph[N, W]) putCommitApplySnap(snap *Snapshot) {
+	metrics.IncCounter("lpg.pool.commit_apply_snaps.put", 1)
+	g.commitApplySnaps.Put(snap)
 }

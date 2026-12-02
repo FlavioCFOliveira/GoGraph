@@ -28,6 +28,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
 // ErrAnnexUnresolvable is returned by a commit whose id annex cannot be built:
@@ -70,7 +71,11 @@ type annexEntry[N comparable] struct {
 }
 
 // annexIDPool recycles the created-id buffers, so a commit allocates no id slice.
-var annexIDPool = sync.Pool{New: func() any { b := make([]graph.NodeID, 0, 16); return &b }}
+var annexIDPool = sync.Pool{New: func() any {
+	metrics.IncCounter("store.pool.annex_id.new", 1)
+	b := make([]graph.NodeID, 0, 16)
+	return &b
+}}
 
 // resolveAnnex resolves the id annex for t's ops: every created node with its
 // key, its id and its ref, which names an op by its index in t.ops. It runs
@@ -81,6 +86,7 @@ func (t *Tx[N, W]) resolveAnnex() ([]annexEntry[N], error) {
 	m := t.store.g.AdjList().Mapper()
 	var entries []annexEntry[N]
 	if t.wtxAttached {
+		metrics.IncCounter("store.pool.annex_id.get", 1)
 		idsp, _ := annexIDPool.Get().(*[]graph.NodeID)
 		ids := t.wtx.CreatedNodes((*idsp)[:0])
 		slices.Sort(ids)
@@ -90,12 +96,14 @@ func (t *Tx[N, W]) resolveAnnex() ([]annexEntry[N], error) {
 			k, ok := m.Resolve(id)
 			if !ok {
 				*idsp = ids[:0]
+				metrics.IncCounter("store.pool.annex_id.put", 1)
 				annexIDPool.Put(idsp)
 				return nil, fmt.Errorf("%w: created node %d resolves to no key", ErrAnnexUnresolvable, uint64(id))
 			}
 			entries = append(entries, annexEntry[N]{key: k, id: id})
 		}
 		*idsp = ids[:0]
+		metrics.IncCounter("store.pool.annex_id.put", 1)
 		annexIDPool.Put(idsp)
 		t.setRefs(entries)
 	} else {
@@ -245,12 +253,17 @@ func (f *opFrames) frameOf(op uint64) uint64 {
 
 // opFramesPool recycles [opFrames] values, so a commit that coalesces runs
 // allocates no run list in the steady state.
-var opFramesPool = sync.Pool{New: func() any { return new(opFrames) }}
+var opFramesPool = sync.Pool{New: func() any {
+	metrics.IncCounter("store.pool.op_frames.new", 1)
+	return new(opFrames)
+}}
 
 // getOpFrames returns an empty [opFrames] from the pool.
 func getOpFrames() *opFrames {
+	metrics.IncCounter("store.pool.op_frames.get", 1)
 	f, _ := opFramesPool.Get().(*opFrames)
 	if f == nil {
+		metrics.IncCounter("store.pool.op_frames.new", 1)
 		f = new(opFrames)
 	}
 	return f
@@ -259,5 +272,6 @@ func getOpFrames() *opFrames {
 // putOpFrames empties f, keeping its storage, and returns it to the pool.
 func putOpFrames(f *opFrames) {
 	f.starts, f.folded = f.starts[:0], f.folded[:0]
+	metrics.IncCounter("store.pool.op_frames.put", 1)
 	opFramesPool.Put(f)
 }

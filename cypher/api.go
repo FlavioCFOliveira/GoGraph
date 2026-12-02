@@ -16740,6 +16740,10 @@ type pooledRowCtx struct {
 // by the plan's [expr.RowLayout], so filling a row stores by index and clearing
 // it zeroes exactly the row's width. The history of the map's sizing is in
 // docs/benchmarks/rowctx-pool-2026-07-26.md and task #2188.
+//
+// It emits no utilisation counter: get/put counters cost +10.4 % on
+// BenchmarkRowCtxPool_Width4 (43.8 → 48.4 ns/op), a per-row cycle (rmp #3183,
+// docs/benchmarks/sync-pool-counters-2026-12-02-3183).
 var rowCtxPool = sync.Pool{New: func() any { return &pooledRowCtx{buf: new([rowCtxPoolMaxSchema]expr.Value)} }}
 
 // rowCtxPoolMaxSchema bounds which schemas use the pool: a very wide row would
@@ -23191,6 +23195,9 @@ const walkPoolMaxCap = 1 << 20
 
 // walkIDPool recycles the NodeID buffers [walkMutatorNodeIDs] collects a Mapper
 // walk into. It holds *[]graph.NodeID so a Put does not allocate.
+//
+// It emits no utilisation counter: get/put counters cost +2.1 % on
+// BenchmarkPoolSite_WalkMutatorNodeIDs (1.089 → 1.112 µs/op, n=10) (rmp #3183).
 var walkIDPool = sync.Pool{New: func() any { return new([]graph.NodeID) }}
 
 // getWalkIDs returns an empty pooled id buffer with capacity for at least n ids.
