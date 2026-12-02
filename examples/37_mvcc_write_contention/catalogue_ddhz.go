@@ -1243,7 +1243,7 @@ func ro03(w *world) *isolationtest.Spec {
 	fast := "MATCH (n) RETURN count(n) AS c"
 	scan := "MATCH (n) WHERE n.name IS NOT NULL RETURN count(n) AS c"
 	return &isolationtest.Spec{
-		Name: "ro03-read-only-tx-parallel-count",
+		Name: "ro03-read-only-tx-count-store",
 		Doc: "RO03. 3 000 nodes, and the engine's parallel threshold lowered to 2 048. A bare\n" +
 			"count(n) is answered by the O(1) count store (AllNodesCountScan) on either side of\n" +
 			"the threshold (rmp #3192). s1 is a read-only transaction that counts through that\n" +
