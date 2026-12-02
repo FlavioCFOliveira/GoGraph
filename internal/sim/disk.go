@@ -411,6 +411,15 @@ type SimDisk struct {
 	// [SimDisk.ArmSyncFaultAt].
 	syncGate   *SyncGate
 	syncGateAt int64
+	// dirSyncGate, when non-nil, is a ONE-SHOT rendezvous armed by
+	// [SimDisk.ArmDirSyncGateForPath] on the next SUCCESSFUL [SimDisk.DirSync]
+	// of dirSyncGatePath. It parks the caller AFTER the directory fsync has made
+	// its dirents durable, with d.mu released, so a scenario can crash the host
+	// in the window between the snapshot publish's staging fsync and its renames
+	// — a window no [SimDisk.ArmSyncGateAt] ordinal reaches, because the renames
+	// and the directory fsyncs issue no file Sync (rmp #3064).
+	dirSyncGate     *SyncGate
+	dirSyncGatePath string
 	// hostCrashGen counts [SimDisk.CrashHost] calls. A Sync captures it when the
 	// fsync is ISSUED and re-checks it when the fsync COMPLETES: a host crash
 	// landing in that window — which is exactly what [SimDisk.ArmSyncGateAt]
@@ -2629,10 +2638,56 @@ func (d *SimDisk) DirSyncFaultCount() int64 {
 //
 // When a one-shot fault is armed for dir ([SimDisk.ArmDirSyncFaultForPath]) it
 // returns [ErrSimFault] and durabilises NOTHING.
+//
+// When a gate is armed for dir ([SimDisk.ArmDirSyncGateForPath]) and the fsync
+// succeeds, the call parks after the dirents are durable — outside the disk
+// lock — until the gate is released, and then returns nil.
 func (d *SimDisk) DirSync(dir string) error {
 	d.mu.Lock()
+	err := d.dirSyncLocked(dir, "")
+	var gate *SyncGate
+	if err == nil && d.dirSyncGate != nil && d.dirSyncGatePath == dir {
+		gate = d.dirSyncGate
+		d.dirSyncGate = nil
+		d.dirSyncGatePath = ""
+	}
+	d.mu.Unlock()
+	if gate != nil {
+		gate.reach()
+		<-gate.release
+	}
+	return err
+}
+
+// ArmDirSyncGateForPath arms a ONE-SHOT rendezvous on the next SUCCESSFUL
+// [SimDisk.DirSync] of dir and returns the gate. That call completes its
+// durability work first — every dirent in dir is durable — and then blocks,
+// with the disk lock released, until [SyncGate.Release]. An empty dir disarms
+// and returns nil; a DirSync that fails through an armed fault does not consume
+// the gate. [SimDisk.ParentDirSync] never fires it.
+//
+// It is the timing counterpart of [SimDisk.ArmDirSyncFaultForPath]: it lets a
+// scenario crash the host AFTER the snapshot publish's staging fsync and BEFORE
+// its archive and publish renames, which is the one window in which
+// [SimDisk.CrashHost]'s directory-revocation pass alone decides the outcome —
+// the staged files' dirents and data are durable, so only the never-fsync'd
+// staging directory's own dirent is left to revoke (rmp #3064).
+//
+// It draws nothing from the [Seed], so arming never perturbs the reproducible
+// fault stream, and must be called from the controlling goroutine before the
+// operation that will trigger it.
+func (d *SimDisk) ArmDirSyncGateForPath(dir string) *SyncGate {
+	d.mu.Lock()
 	defer d.mu.Unlock()
-	return d.dirSyncLocked(dir, "")
+	if dir == "" {
+		d.dirSyncGate = nil
+		d.dirSyncGatePath = ""
+		return nil
+	}
+	g := &SyncGate{reached: make(chan struct{}), release: make(chan struct{})}
+	d.dirSyncGate = g
+	d.dirSyncGatePath = dir
+	return g
 }
 
 // ParentDirSync makes the dirent of childPath durable by fsyncing its parent
