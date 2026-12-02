@@ -35,6 +35,7 @@ package cypher
 
 import (
 	"context"
+	"slices"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
@@ -1331,6 +1332,16 @@ func (pe *patternEvaluator) matchIncoming(ctx context.Context, dstID graph.NodeI
 		for _, id := range ids {
 			if err := ctx.Err(); err != nil {
 				return false, err
+			}
+			// Almost every candidate holds no slot into dstID, so the scan first asks
+			// only that of the entry's neighbour column, and copies the whole view
+			// into this large frame only for a candidate that does. Holding the
+			// full view across the scan cost about 15% of a miss on 513 nodes
+			// (rmp #3191). The second read is the one every slot below is taken
+			// from, so handle and slot index always come from one entry; a slot a
+			// concurrent write removed between the two reads is simply not found.
+			if !slices.Contains(pe.g.EntryView(id).Neighbours, dstID) {
+				continue
 			}
 			view := pe.g.EntryView(id)
 			for i, nb := range view.Neighbours {
