@@ -23,8 +23,8 @@ import (
 // [csr.CSR.BuildSymmetric], which holds every edge and its reverse; the
 // v1 algorithm does not maintain a separate in-edge CSR.
 //
-// Memory: visited and frontier bitmaps and the cur/next list slices
-// are acquired from a pool; in the steady state BFSDirectionOpt is
+// Memory: the visited, frontier and next-frontier bitmaps and the
+// cur/next list slices are acquired from a pool; in the steady state BFSDirectionOpt is
 // zero-allocation per call.
 func BFSDirectionOpt[W any](c *csr.CSR[W], src graph.NodeID, visit func(node graph.NodeID, depth int) bool) {
 	defer metrics.Time("search.BFSDirectionOpt").Stop()
@@ -72,6 +72,7 @@ func bfsDoCore[W any](ctx context.Context, c *csr.CSR[W], src graph.NodeID, visi
 
 	visited := scr.visited
 	frontier := scr.frontier
+	nextBits := scr.nextBits
 	cur := scr.curList[:0]
 	next := scr.nextList[:0]
 
@@ -88,6 +89,11 @@ func bfsDoCore[W any](ctx context.Context, c *csr.CSR[W], src graph.NodeID, visi
 	const alpha uint64 = 14
 	const beta uint64 = 24
 	inBottomUp := false
+	// frontierFresh reports that the frontier bitmap already encodes cur:
+	// it holds after a bottom-up step, whose next-frontier bitmap is
+	// swapped in as the following step's frontier, and is cleared by a
+	// top-down step, which produces cur as a list only.
+	frontierFresh := false
 	for len(cur) > 0 {
 		if err := ctx.Err(); err != nil {
 			metrics.IncCounter("search.BFSDirectionOptCtx.errors", 1)
@@ -111,12 +117,15 @@ func bfsDoCore[W any](ctx context.Context, c *csr.CSR[W], src graph.NodeID, visi
 			if obs != nil {
 				obs(depth, true)
 			}
-			cur, next, stopped, stepErr = bottomUpStep(ctx, verts, edges, visited, frontier, maxID, cur, next, &depth, visit)
+			cur, next, stopped, stepErr = bottomUpStep(ctx, verts, edges, visited, frontier, nextBits, frontierFresh, maxID, cur, next, &depth, visit)
+			frontier, nextBits = nextBits, frontier
+			frontierFresh = true
 		} else {
 			if obs != nil {
 				obs(depth, false)
 			}
 			cur, next, stopped = topDownStep(verts, edges, visited, cur, next, &depth, visit)
+			frontierFresh = false
 		}
 		if stepErr != nil {
 			scr.curList = cur
@@ -180,16 +189,30 @@ func topDownStep(
 
 // bottomUpStep scans every unvisited node, checking whether any of
 // its neighbours is in the current frontier. The frontier is encoded
-// as a bitmap (built from cur on entry) so the inner membership test
-// is a single inlined bit-test rather than a map lookup. The returned
-// cur is the next frontier (list) and the returned next is the old
-// cur truncated to zero — same swap convention as topDownStep.
+// as a bitmap so the inner membership test is a single inlined
+// bit-test rather than a map lookup. When frontierFresh is true the
+// frontier bitmap already encodes cur (the previous step was bottom-up
+// and the caller swapped its nextBits in); otherwise it is rebuilt
+// from cur on entry.
+//
+// Nodes discovered by the scan are marked in nextBits, not in visited,
+// and nextBits is merged into visited by one word-wise OR after the
+// scan (GAP-style bitmap frontier, #3045/#3199). Deferring the merge is
+// correct because the scan tests each node's own visited bit exactly
+// once and tests neighbours against frontier only. On return nextBits
+// encodes the returned cur, so the caller swaps it in as the next
+// step's frontier.
+//
+// The returned cur is the next frontier (list) and the returned next is
+// the old cur truncated to zero — same swap convention as topDownStep.
 func bottomUpStep(
 	ctx context.Context,
 	verts []uint64,
 	edges []graph.NodeID,
 	visited []uint64,
 	frontier []uint64,
+	nextBits []uint64,
+	frontierFresh bool,
 	maxID uint64,
 	cur, next []graph.NodeID,
 	depth *int,
@@ -200,15 +223,20 @@ func bottomUpStep(
 			return cur, next, true, nil
 		}
 	}
-	// Build the frontier bitmap from cur. The bitmap is reused from
-	// the scratch pool; clear only the words covering maxID before
-	// setting cur's bits.
+	// The bitmaps are reused from the scratch pool; only the words
+	// covering maxID are cleared or merged.
 	clearWords := (maxID + 63) / 64
-	for i := uint64(0); i < clearWords; i++ {
-		frontier[i] = 0
+	if !frontierFresh {
+		// Rebuild the frontier bitmap from cur.
+		for i := uint64(0); i < clearWords; i++ {
+			frontier[i] = 0
+		}
+		for _, n := range cur {
+			frontier[uint64(n)>>6] |= 1 << (uint64(n) & 63)
+		}
 	}
-	for _, n := range cur {
-		frontier[uint64(n)>>6] |= 1 << (uint64(n) & 63)
+	for i := uint64(0); i < clearWords; i++ {
+		nextBits[i] = 0
 	}
 	next = next[:0]
 	// The unvisited-node scan is O(V) per bottom-up step; poll ctx.Err()
@@ -231,11 +259,15 @@ func bottomUpStep(
 		for k := start; k < end; k++ {
 			nb := uint64(edges[k])
 			if frontier[nb>>6]&(1<<(nb&63)) != 0 {
-				visited[word] |= bit
+				nextBits[word] |= bit
 				next = append(next, graph.NodeID(id))
 				break
 			}
 		}
+	}
+	// Merge the discovered nodes into visited in one word-wise pass.
+	for i := uint64(0); i < clearWords; i++ {
+		visited[i] |= nextBits[i]
 	}
 	*depth++
 	return next, cur[:0], false, nil
@@ -247,6 +279,7 @@ func bottomUpStep(
 type bfsDoScratch struct {
 	visited  []uint64
 	frontier []uint64
+	nextBits []uint64
 	curList  []graph.NodeID
 	nextList []graph.NodeID
 }
@@ -264,7 +297,14 @@ func (s *bfsDoScratch) resize(words int) {
 		s.frontier = make([]uint64, words)
 	} else {
 		s.frontier = s.frontier[:words]
-		// frontier is rebuilt per bottomUpStep, no need to clear here.
+		// frontier is rebuilt from cur by the first bottomUpStep of a
+		// bottom-up run, so it needs no clearing here.
+	}
+	if cap(s.nextBits) < words {
+		s.nextBits = make([]uint64, words)
+	} else {
+		s.nextBits = s.nextBits[:words]
+		// nextBits is cleared per bottomUpStep, no need to clear here.
 	}
 }
 
