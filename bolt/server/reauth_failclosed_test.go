@@ -29,6 +29,16 @@ func newAuthenticatedSession(t *testing.T) *Session {
 	return s
 }
 
+// logoff sends LOGOFF and fails the test unless it succeeds. Since rmp #3188 LOGON
+// is legal only in AUTHENTICATION, so every re-authentication is LOGOFF, LOGON.
+func logoff(t *testing.T, s *Session) {
+	t.Helper()
+	msgs, err := s.HandleMessage(context.Background(), &proto.Logoff{})
+	if err != nil || !isSuccess(msgs) {
+		t.Fatalf("LOGOFF: msgs=%v err=%v", msgs, err)
+	}
+}
+
 // logonAs sends a LOGON with the given credentials and returns the reply.
 func logonAs(t *testing.T, s *Session, principal, credentials string) []any {
 	t.Helper()
@@ -45,7 +55,9 @@ func logonAs(t *testing.T, s *Session, principal, credentials string) []any {
 
 // TestReauth_FailedLogonTerminatesTheConnection guards rmp #2556.
 //
-// The non-firstAuth failure branch was the only exit from handleLogon that set
+// (Rewritten for rmp #3188: LOGON is legal only in AUTHENTICATION, so a
+// re-authentication is LOGOFF then LOGON.) The non-firstAuth failure branch was
+// the only exit from handleLogon that set
 // neither s.identity nor s.authenticated — the assignments sit after the error
 // return — so a REFUSED identity switch changed nothing and the connection went
 // on as the PREVIOUS principal. handleReset then took the authenticated path
@@ -74,10 +86,24 @@ func TestReauth_FailedLogonTerminatesTheConnection(t *testing.T) {
 	}
 	before := s.identity
 
-	// A REFUSED re-authentication. No LOGOFF first — that is the whole point: the
-	// official driver always sends one, so the branch where authenticated is TRUE
-	// on entry was reachable only by a non-conforming client, which is exactly an
-	// attacker's shape.
+	// A LOGON without LOGOFF — the non-conforming client's shape rmp #2556 was
+	// about — is now an illegal message (rmp #3188): refused before any
+	// credential is checked, so it is no oracle for guessing, and the identity is
+	// unchanged.
+	if f := failureOf(logonAs(t, s, "nobody", "wrong-password")); f == nil {
+		t.Fatal("LOGON in READY was not refused")
+	}
+	if s.state != StateFailed || !s.authenticated || s.identity != before {
+		t.Fatalf("after LOGON in READY: state=%v authenticated=%v identity=%+v, want FAILED and unchanged",
+			s.state, s.authenticated, s.identity)
+	}
+	if _, err := s.HandleMessage(context.Background(), &proto.Reset{}); err != nil || s.state != StateReady {
+		t.Fatalf("RESET after the refused LOGON: state=%v err=%v, want READY", s.state, err)
+	}
+
+	// A REFUSED re-authentication through the legal route: LOGOFF, then LOGON
+	// with wrong credentials.
+	logoff(t, s)
 	msgs := logonAs(t, s, "nobody", "wrong-password")
 	if f := failureOf(msgs); f == nil {
 		t.Fatalf("a wrong-credential LOGON returned %#v, want a FAILURE", msgs)
@@ -107,6 +133,7 @@ func TestReauth_ResetCannotRecoverAWriteAfterAFailedLogon(t *testing.T) {
 	ctx := context.Background()
 	s := newAuthenticatedSession(t)
 
+	logoff(t, s)
 	if f := failureOf(logonAs(t, s, "nobody", "wrong-password")); f == nil {
 		t.Fatalf("a wrong-credential LOGON was accepted")
 	}
@@ -141,7 +168,9 @@ func TestReauth_SuccessfulReauthenticationStillWorks(t *testing.T) {
 	t.Parallel()
 	s := newAuthenticatedSession(t)
 
-	// The same credentials newReadySession used must be accepted again.
+	// The same credentials newAuthenticatedSession used must be accepted again,
+	// through LOGOFF then LOGON (rmp #3188).
+	logoff(t, s)
 	msgs := logonAs(t, s, "admin", "secret")
 	if f := failureOf(msgs); f != nil {
 		t.Fatalf("a CORRECT re-authentication was refused (%s: %s); re-authentication must "+

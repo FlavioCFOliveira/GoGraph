@@ -10,8 +10,9 @@ package server
 // temporal kinds: the same tags, the same field layouts, and both DateTime
 // conventions (Bolt v5 UTC and v4.4 legacy), which are distinguishable by tag.
 //
-// A Struct that is not a temporal (a Point, tag X or Y), or a temporal whose
-// fields are malformed, is LEFT AS IS: BindParams then refuses it with
+// A spatial Struct (Point2D tag X 0x58, Point3D tag Y 0x59) is converted to an
+// expr.PointValue the same way (rmp #2048). A Struct of any other tag, or one
+// whose fields are malformed, is LEFT AS IS: BindParams then refuses it with
 // ErrUnsupportedParamType, which the session reports as
 // Neo.ClientError.Statement.TypeError. No new failure path is introduced.
 
@@ -35,7 +36,59 @@ const (
 	tagDateTimeLegacy    = 0x46 // 'F' [localEpochSec, nano, tzOffsetSec]     Bolt v4.4
 	tagDateTimeZoneIDLeg = 0x66 // 'f' [localEpochSec, nano, tzId]            Bolt v4.4
 	tagDuration          = 0x45 // 'E' [months, days, seconds, nanos]
+	tagPoint2D           = 0x58 // 'X' [srid, x, y]
+	tagPoint3D           = 0x59 // 'Y' [srid, x, y, z]
 )
+
+// The SRIDs of the supported coordinate reference systems.
+const (
+	sridWGS84       = 4326
+	sridWGS843D     = 4979
+	sridCartesian   = 7203
+	sridCartesian3D = 9157
+)
+
+// pointIs3D reports whether srid names a 3D coordinate reference system.
+func pointIs3D(srid int64) bool { return srid == sridCartesian3D || srid == sridWGS843D }
+
+// pointFromStruct converts a Point2D or Point3D Struct: an int64 SRID of a
+// supported CRS whose dimension matches the tag, then float64 coordinates. It
+// returns false for any other shape.
+func pointFromStruct(s packstream.Struct) (expr.Value, bool) {
+	f := s.Fields
+	want := 3
+	if s.Tag == tagPoint3D {
+		want = 4
+	}
+	if len(f) != want {
+		return nil, false
+	}
+	srid, ok := f[0].(int64)
+	if !ok {
+		return nil, false
+	}
+	switch srid {
+	case sridCartesian, sridWGS84:
+		if s.Tag != tagPoint2D {
+			return nil, false
+		}
+	case sridCartesian3D, sridWGS843D:
+		if s.Tag != tagPoint3D {
+			return nil, false
+		}
+	default:
+		return nil, false
+	}
+	var c [3]float64
+	for i, v := range f[1:] {
+		x, isFloat := v.(float64)
+		if !isFloat {
+			return nil, false
+		}
+		c[i] = x
+	}
+	return expr.PointValue{SRID: srid, X: c[0], Y: c[1], Z: c[2]}, true
+}
 
 const (
 	nanosPerDay = int64(24 * time.Hour)
@@ -88,12 +141,14 @@ func decodeTemporalValue(v packstream.Value, depth int) (packstream.Value, bool)
 	return nil, false
 }
 
-// temporalFromStruct converts one temporal Struct. It returns false for a
+// temporalFromStruct converts one temporal or spatial Struct. It returns false for a
 // non-temporal tag and for any field that is missing, of the wrong type, or out
 // of range.
 func temporalFromStruct(s packstream.Struct) (expr.Value, bool) {
 	f := s.Fields
 	switch s.Tag {
+	case tagPoint2D, tagPoint3D:
+		return pointFromStruct(s)
 	case tagDate:
 		day, ok := int64Fields(f, 1)
 		if !ok || day[0] > math.MaxInt64/86400 || day[0] < math.MinInt64/86400 {

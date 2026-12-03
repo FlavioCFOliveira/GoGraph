@@ -356,6 +356,8 @@ func tsKindName(k lpg.PropertyKind) string {
 		return "LIST"
 	case lpg.PropTemporal:
 		return "TEMPORAL"
+	case lpg.PropPoint:
+		return "POINT"
 	default:
 		return fmt.Sprintf("PropertyKind(%d)", int(k))
 	}

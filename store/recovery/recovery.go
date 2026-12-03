@@ -649,7 +649,7 @@ type Op struct {
 	Kind    txn.OpKind
 	Version uint8
 	// LegacyTags reports that the op came from a WAL frame older than
-	// wal.CurrentVersion, whose property strings may be tagged temporals
+	// [walTemporalKindVersion], whose property strings may be tagged temporals
 	// (rmp #3186). [Decode] leaves it false; the replay sets it from the frame.
 	LegacyTags bool
 }
@@ -2236,7 +2236,7 @@ func replayWALInto[N comparable, W any](
 			res.TailErr = derr
 			break
 		}
-		op.LegacyTags = f.Version < wal.CurrentVersion
+		op.LegacyTags = f.Version < walTemporalKindVersion
 		if op.Version == wal.ControlRecordTag {
 			switch byte(op.Kind) {
 			case wal.CtlReserveIDs:
@@ -3129,6 +3129,13 @@ func applyRemoveEdgeByHandle[N comparable, W any](g *lpg.Graph[N, W], src, dst N
 	return true
 }
 
+// walTemporalKindVersion is the first WAL frame version (rmp #3186) whose
+// property strings are always strings; an older frame may carry a temporal as a
+// tagged string. It is fixed at 3: later versions (4, rmp #2048, which adds
+// lpg.PropPoint) keep that meaning, so the comparison is not against
+// wal.CurrentVersion.
+const walTemporalKindVersion uint16 = 3
+
 // decodeRecoveryPropertyValue parses a [lpg.PropertyValue] from the head of
 // buf using the same encoding written by txn.encodePropertyValue.
 func decodeRecoveryPropertyValue(buf []byte) (lpg.PropertyValue, []byte, error) {
@@ -3137,7 +3144,7 @@ func decodeRecoveryPropertyValue(buf []byte) (lpg.PropertyValue, []byte, error) 
 
 // decodeReplayPropertyValue is [decodeRecoveryPropertyValue] for a value read
 // from a WAL frame. legacyTags is the frame's [Op.LegacyTags]: a frame older than
-// wal.CurrentVersion may carry a temporal as a tagged string, which is converted
+// walTemporalKindVersion may carry a temporal as a tagged string, which is converted
 // to the PropTemporal it encodes (rmp #3186); a current frame's strings are
 // strings.
 func decodeReplayPropertyValue(buf []byte, legacyTags bool) (lpg.PropertyValue, []byte, error) {
@@ -3177,6 +3184,16 @@ func decodeRecoveryPropertyValueImpl(buf []byte) (lpg.PropertyValue, []byte, err
 			return lpg.PropertyValue{}, rest, fmt.Errorf("recovery: %w", err)
 		}
 		return lpg.TemporalValue(t), rest, nil
+	case lpg.PropPoint:
+		body, rest, err := decodeRecoveryLengthPrefixed(buf, "point")
+		if err != nil {
+			return lpg.PropertyValue{}, rest, err
+		}
+		var p lpg.Point
+		if err := p.UnmarshalBinary(body); err != nil {
+			return lpg.PropertyValue{}, rest, fmt.Errorf("recovery: %w", err)
+		}
+		return lpg.PointValue(p), rest, nil
 	case lpg.PropList:
 		return decodeRecoveryListProp(buf)
 	default:
@@ -3302,6 +3319,12 @@ func decodeRecoveryListElement(kind lpg.PropertyKind, payload []byte) (lpg.Prope
 			return lpg.PropertyValue{}, fmt.Errorf("recovery: PropList element: %w", err)
 		}
 		return lpg.TemporalValue(t), nil
+	case lpg.PropPoint:
+		var p lpg.Point
+		if err := p.UnmarshalBinary(payload); err != nil {
+			return lpg.PropertyValue{}, fmt.Errorf("recovery: PropList element: %w", err)
+		}
+		return lpg.PointValue(p), nil
 	default:
 		return lpg.PropertyValue{}, fmt.Errorf("recovery: PropList element: unknown kind %d", kind)
 	}

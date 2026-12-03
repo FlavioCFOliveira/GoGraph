@@ -3086,21 +3086,21 @@ with 5.6 — the server correctly picks the highest version it is offered — so
 inline path was unreachable until `HandshakeOffering` was added to withhold the
 newer versions. The wrong-password arm therefore runs twice, at 5.6 and at 4.4.
 
-**A first authentication failure and a re-authentication failure are different
-branches.** A failed first `LOGON` (or a failed inline `HELLO`) sets
-`StateDefunct` and the connection closes; a failed `LOGON` from `READY`/`TX_READY`
-calls `enterFailed`, which reclaims any open transaction and leaves the session
-recoverable through `RESET`. Both are driven, and the second is the one that can
-leave an explicit transaction open, so it is also where a reclaim defect would
-show.
+**`LOGON` and `LOGOFF` follow the Bolt 5.1 state machine (rmp #3188).** `LOGON`
+is legal only in `AUTHENTICATION` (after a credential-less `HELLO` or a `LOGOFF`),
+and a failed `LOGON` sets `StateDefunct` and the connection closes. A `LOGON` in
+any other state is an illegal message, refused before any credential is checked.
+`LOGOFF` is legal only in `READY`, where it enters `AUTHENTICATION`; in any other
+state it answers FAILURE, rolls back any open transaction through `enterFailed`,
+and closes the connection.
 
-**`LOGOFF` from `TX_READY` leaves the session in `TX_READY`.** The state machine
-does not close the transaction; only `s.authenticated` changes. That is precisely
-why `handleCommit` and `handleRollback` carry their own authentication gate
-(CWE-306, audit 2026-07-13 security F5) rather than relying on the state machine
-— and it is what makes the `commit-after-logoff` arm the sharpest one in the set:
-the write is already staged in the engine, and one boolean stands between it and
-the durable log.
+**`LOGOFF` from `TX_READY` closes the connection.** Before rmp #3188 it left the
+session in `TX_READY`, unauthenticated, with the transaction open, which is why
+`handleCommit` and `handleRollback` carry their own authentication gate (CWE-306,
+audit 2026-07-13 security F5). The gate stays as defence in depth. The
+`commit-after-logoff` and `rollback-after-logoff` arms still stage a write first;
+they now assert that the LOGOFF itself is refused naming `TX_READY`, that the
+connection is closed, and that the staged write never reaches the durable log.
 
 **A FAILURE reply proves the server SAID no, not that nothing happened.** This is
 the reason the scenario is backed by a real WAL (`SimStore` over `SimDisk`) rather
@@ -3113,8 +3113,7 @@ not yet visible would hide from the live census alone.
 
 The exact failure **code** is pinned per arm rather than "some failure", since
 mapping one onto another changes what a driver is told. Measured:
-`Neo.ClientError.Security.Unauthorized` for a bad credential (both entry points,
-and both branches),
+`Neo.ClientError.Security.Unauthorized` for a bad credential (both entry points),
 `Neo.ClientError.Security.AuthProviderFailed` for an unknown scheme, and
 `Neo.ClientError.Request.Invalid` for every de-authorised transition — the
 illegal-transition code, not a security code, because the session reaches those
@@ -3131,7 +3130,7 @@ names the state the session was in, which is exactly the discriminator — a ref
 by the auth gate names a LEGAL state, one by the state machine names `FAILED` —
 so every gate arm pins it. Measured: `... in state AUTHENTICATION`,
 `... in state READY`, `... in state TX_READY`, `... in state TX_STREAMING`,
-`... in state NEGOTIATION`, `... in state FAILED`.
+`... in state FAILED` (rmp #3188 retired `... in state NEGOTIATION`).
 
 **Four arms exist because a security review asked what the roster still could not
 see.** `route-after-logoff` completes the five auth-gated verbs and is the only
@@ -3143,9 +3142,12 @@ cleared by `LOGOFF`, and `LOGOFF` is illegal in the streaming states, so a sessi
 cannot become de-authorised mid-stream. That edge — load-bearing for two ungated
 handlers — was driven by no test at any level. `reset-after-logoff-open-tx`
 reaches the reclamation limb of `handleReset`, which every existing RESET test
-misses because they all run with no transaction open; it asserts that RESET
-discards the staged write and returns an unauthenticated connection to
-NEGOTIATION, where a bare `LOGON` is illegal. And
+misses because they all run with no transaction open; since rmp #3188 it sends the
+RESET with the transaction open and no LOGOFF (a LOGOFF there would close the
+connection), and asserts that RESET discards the staged write and returns the
+authenticated connection to READY, where a bare `LOGON` is illegal.
+`reauth-wrong-password-no-logoff` asserts that a `LOGON` without `LOGOFF` is
+refused in `READY` before any credential is checked. And
 `second-message-after-refusal` pins the scoping of the soft-IGNORE: `dispatch`
 softens a request in FAILED to `IGNORED` only when the session is still
 authenticated, so a de-authorised client must get a hard FAILURE — dropping the
@@ -3172,7 +3174,8 @@ produce a violation naming its own defect.
 
 The three new abuse families are classified by what they need, not by what they
 are. `AbuseLogoffThenRun` and `AbuseCommitAfterLogoff` are refused by ANY server,
-because the gate they reach is the session's own `authenticated` flag, so they
+because the gates they reach are the session's own `authenticated` flag and the
+state machine (LOGOFF is legal only in `READY`), so they
 join the randomly-drawn set that runs against the NoAuth `bad-actors` server.
 `AbuseBadCredentials` is admitted by `NoAuthHandler` — correctly — so
 `BoltAbuser.PickFamily` must never draw it there, and a test drives it against

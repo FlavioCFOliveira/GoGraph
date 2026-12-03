@@ -322,6 +322,10 @@ func lpgPropToExprBinding(pv lpg.PropertyValue) (expr.Value, bool) {
 		if t, ok := pv.Temporal(); ok {
 			return temporalprop.ToExpr(t), true
 		}
+	case lpg.PropPoint:
+		if p, ok := pv.Point(); ok {
+			return expr.PointValue{SRID: p.SRID, X: p.X, Y: p.Y, Z: p.Z}, true
+		}
 	case lpg.PropInt64:
 		if i, ok := pv.Int64(); ok {
 			return expr.IntegerValue(i), true

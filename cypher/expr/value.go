@@ -90,6 +90,8 @@ func (k Kind) String() string {
 		return "Path"
 	case KindDate, KindLocalDateTime, KindDateTime, KindLocalTime, KindTime, KindDuration:
 		return temporalKindLabel(k)
+	case KindPoint:
+		return "Point"
 	default:
 		return fmt.Sprintf("Kind(%d)", uint8(k))
 	}
@@ -1044,24 +1046,28 @@ func kindOrder(k Kind) int {
 		return 3
 	case KindPath:
 		return 4
-	case KindDateTime:
+	case KindPoint:
+		// After PATH and before the temporal types (Neo4j Cypher 5 manual,
+		// "Equality, ordering, and comparison of value types"; rmp #2048).
 		return 5
-	case KindLocalDateTime:
+	case KindDateTime:
 		return 6
-	case KindDate:
+	case KindLocalDateTime:
 		return 7
-	case KindTime:
+	case KindDate:
 		return 8
-	case KindLocalTime:
+	case KindTime:
 		return 9
-	case KindDuration:
+	case KindLocalTime:
 		return 10
-	case KindString:
+	case KindDuration:
 		return 11
-	case KindBool:
+	case KindString:
 		return 12
-	case KindFloat, KindInteger:
+	case KindBool:
 		return 13
+	case KindFloat, KindInteger:
+		return 14
 	case KindNull:
 		return 99
 	default:
@@ -1313,6 +1319,8 @@ func compareSameKind(k Kind, a, b Value) int {
 			return c
 		}
 		return cmpInt64(int64(ta.OffsetSec), int64(tb.OffsetSec))
+	case KindPoint:
+		return comparePoint(a.(PointValue), b.(PointValue)) //nolint:forcetypeassert // kind pre-checked
 	case KindDuration:
 		// Durations have no natural total ordering; use component-wise lex.
 		da, db := a.(DurationValue), b.(DurationValue) //nolint:forcetypeassert // kind pre-checked

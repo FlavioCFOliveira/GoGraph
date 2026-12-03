@@ -404,9 +404,9 @@ func fzCheckResponse(t *testing.T, sess *Session, msg any, prev State, prevAuth,
 	if sess.authenticated && sess.identity.Principal != fzPrincipal {
 		t.Fatalf("%T: authenticated as %q, want %q", msg, sess.identity.Principal, fzPrincipal)
 	}
-	// LOGOFF de-authorises a session in READY / TX_READY without leaving that
-	// state; every statement is then gated on Session.authenticated (handleLogoff,
-	// rmp #1345). A stream, however, is never open on an unauthenticated session.
+	// LOGOFF de-authorises a session in READY and moves it to AUTHENTICATION; in any
+	// other state it fails and closes the connection (handleLogoff, rmp #1345,
+	// #3188). A stream is never open on an unauthenticated session.
 	if fzStreaming(next) && !sess.authenticated {
 		t.Fatalf("%T: %s reached unauthenticated from %s", msg, next, prev)
 	}

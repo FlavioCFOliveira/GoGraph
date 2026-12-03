@@ -494,9 +494,15 @@ func TestSession_Discard(t *testing.T) {
 // handleLogon / handleLogoff
 // ─────────────────────────────────────────────────────────────────────────────
 
+// TestSession_Logon_Success: LOGON is legal only in AUTHENTICATION (Bolt 5.1
+// server-state specification, rmp #3188), which LOGOFF reaches from READY. A
+// successful LOGON there authenticates and returns to READY.
 func TestSession_Logon_Success(t *testing.T) {
 	t.Parallel()
 	sess := newReadySession(t)
+	if msgs, err := sess.HandleMessage(context.Background(), &proto.Logoff{}); err != nil || !isSuccess(msgs) {
+		t.Fatalf("LOGOFF: msgs=%v err=%v", msgs, err)
+	}
 
 	logon := &proto.Logon{
 		Auth: map[string]packstream.Value{
@@ -515,31 +521,54 @@ func TestSession_Logon_Success(t *testing.T) {
 	if _, ok := msgs[0].(*proto.Success); !ok {
 		t.Fatalf("Logon response: %T, want *proto.Success", msgs[0])
 	}
-	if sess.state != StateReady {
-		t.Fatalf("state after Logon: %v, want READY", sess.state)
+	if sess.state != StateReady || !sess.authenticated {
+		t.Fatalf("after Logon: state=%v authenticated=%v, want READY and true", sess.state, sess.authenticated)
 	}
 }
 
+// TestSession_Logon_WrongState: LOGON outside AUTHENTICATION is an illegal
+// message: FAILURE and FAILED, with no authentication attempted, so the session's
+// identity is unchanged (rmp #3188).
 func TestSession_Logon_WrongState(t *testing.T) {
 	t.Parallel()
-	eng := newTestEngine(t)
-	sess := newSession(eng, NoAuthHandler{}, "")
-	// NEGOTIATION state — LOGON is illegal here.
 	logon := &proto.Logon{
-		Auth: map[string]packstream.Value{"scheme": "none"},
+		Auth: map[string]packstream.Value{"scheme": "none", "principal": "other"},
 	}
-	msgs, err := sess.HandleMessage(context.Background(), logon)
-	if err != nil {
-		t.Fatalf("HandleMessage: %v", err)
-	}
-	if _, ok := msgs[0].(*proto.Failure); !ok {
-		t.Fatalf("expected FAILURE, got %T", msgs[0])
-	}
-	if sess.state != StateFailed {
-		t.Fatalf("state: got %v, want FAILED", sess.state)
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T) *Session
+	}{
+		{"NEGOTIATION", func(t *testing.T) *Session { return newSession(newTestEngine(t), NoAuthHandler{}, "") }},
+		{"READY", newReadySession},
+		{"TX_READY", func(t *testing.T) *Session {
+			sess := newReadySession(t)
+			mustSucceed(t, sess, &proto.Begin{Extra: map[string]any{}})
+			return sess
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sess := tc.setup(t)
+			wasAuth, wasID := sess.authenticated, sess.identity
+			msgs, err := sess.HandleMessage(context.Background(), logon)
+			if err != nil {
+				t.Fatalf("HandleMessage: %v", err)
+			}
+			if _, ok := msgs[0].(*proto.Failure); !ok {
+				t.Fatalf("expected FAILURE, got %T", msgs[0])
+			}
+			if sess.state != StateFailed {
+				t.Fatalf("state: got %v, want FAILED", sess.state)
+			}
+			if sess.authenticated != wasAuth || sess.identity != wasID {
+				t.Fatalf("an illegal LOGON changed the identity: authenticated %v→%v, identity %+v→%+v",
+					wasAuth, sess.authenticated, wasID, sess.identity)
+			}
+		})
 	}
 }
 
+// TestSession_Logoff_Success: LOGOFF in READY logs the user off and enters
+// AUTHENTICATION (Bolt 5.1 message specification, §"Request message LOGOFF").
 func TestSession_Logoff_Success(t *testing.T) {
 	t.Parallel()
 	sess := newReadySession(t)
@@ -554,25 +583,92 @@ func TestSession_Logoff_Success(t *testing.T) {
 	if _, ok := msgs[0].(*proto.Success); !ok {
 		t.Fatalf("Logoff response: %T, want *proto.Success", msgs[0])
 	}
-	if sess.state != StateReady {
-		t.Fatalf("state after Logoff: %v, want READY", sess.state)
+	if sess.state != StateAuthentication {
+		t.Fatalf("state after Logoff: %v, want AUTHENTICATION", sess.state)
+	}
+	if sess.authenticated || sess.identity != (Identity{}) {
+		t.Fatalf("after Logoff: authenticated=%v identity=%+v, want logged off", sess.authenticated, sess.identity)
 	}
 }
 
+// TestSession_Logoff_WrongState covers every state other than READY: the Bolt
+// 5.1 message specification requires "a FAILURE followed by immediate closure
+// of the connection". The session answers FAILURE, rolls back any open
+// transaction, de-authorises, and goes DEFUNCT, which makes the serve loop close
+// the connection (rmp #3188).
 func TestSession_Logoff_WrongState(t *testing.T) {
 	t.Parallel()
-	eng := newTestEngine(t)
-	sess := newSession(eng, NoAuthHandler{}, "")
-	// NEGOTIATION — LOGOFF is illegal.
-	msgs, err := sess.HandleMessage(context.Background(), &proto.Logoff{})
-	if err != nil {
-		t.Fatalf("HandleMessage: %v", err)
+	for _, tc := range []struct {
+		name  string
+		want  State // the state the setup must reach
+		setup func(t *testing.T) *Session
+	}{
+		{"NEGOTIATION", StateNegotiation, func(t *testing.T) *Session { return newSession(newTestEngine(t), NoAuthHandler{}, "") }},
+		{"AUTHENTICATION", StateAuthentication, func(t *testing.T) *Session {
+			sess := newReadySession(t)
+			mustSucceed(t, sess, &proto.Logoff{})
+			return sess
+		}},
+		{"STREAMING", StateStreaming, func(t *testing.T) *Session {
+			sess := newReadySession(t)
+			mustSucceed(t, sess, &proto.Run{Query: "UNWIND [1, 2] AS x RETURN x", Parameters: map[string]any{}, Extra: map[string]any{}})
+			return sess
+		}},
+		{"TX_READY", StateTxReady, func(t *testing.T) *Session {
+			sess := newReadySession(t)
+			mustSucceed(t, sess, &proto.Begin{Extra: map[string]any{}})
+			return sess
+		}},
+		{"TX_STREAMING", StateTxStreaming, func(t *testing.T) *Session {
+			sess := newReadySession(t)
+			mustSucceed(t, sess, &proto.Begin{Extra: map[string]any{}})
+			mustSucceed(t, sess, &proto.Run{Query: "RETURN 1", Parameters: map[string]any{}, Extra: map[string]any{}})
+			return sess
+		}},
+		{"FAILED", StateFailed, func(t *testing.T) *Session {
+			sess := newReadySession(t)
+			// PULL is illegal in READY: FAILURE, FAILED.
+			if _, err := sess.HandleMessage(context.Background(), &proto.Pull{N: -1, QID: -1}); err != nil {
+				t.Fatal(err)
+			}
+			return sess
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sess := tc.setup(t)
+			if sess.state != tc.want {
+				t.Fatalf("pre-condition: state %v, want %v", sess.state, tc.want)
+			}
+			msgs, err := sess.HandleMessage(context.Background(), &proto.Logoff{})
+			if err != nil {
+				t.Fatalf("HandleMessage: %v", err)
+			}
+			if len(msgs) != 1 {
+				t.Fatalf("response count %d, want 1", len(msgs))
+			}
+			if _, ok := msgs[0].(*proto.Failure); !ok {
+				t.Fatalf("expected FAILURE, got %T", msgs[0])
+			}
+			if sess.state != StateDefunct {
+				t.Fatalf("state: got %v, want DEFUNCT (connection closed)", sess.state)
+			}
+			if sess.authenticated || sess.tx != nil || sess.txActive {
+				t.Fatalf("after an illegal LOGOFF: authenticated=%v tx=%v txActive=%v, want all cleared",
+					sess.authenticated, sess.tx != nil, sess.txActive)
+			}
+		})
 	}
-	if _, ok := msgs[0].(*proto.Failure); !ok {
-		t.Fatalf("expected FAILURE, got %T", msgs[0])
+}
+
+// mustSucceed sends msg and fails the test unless the reply ends in SUCCESS.
+func mustSucceed(t *testing.T, sess *Session, msg any) {
+	t.Helper()
+	msgs, err := sess.HandleMessage(context.Background(), msg)
+	if err != nil || len(msgs) == 0 {
+		t.Fatalf("%T: msgs=%v err=%v", msg, msgs, err)
 	}
-	if sess.state != StateFailed {
-		t.Fatalf("state: got %v, want FAILED", sess.state)
+	if _, ok := msgs[len(msgs)-1].(*proto.Success); !ok {
+		t.Fatalf("%T: last reply %T, want *proto.Success (%v)", msg, msgs[len(msgs)-1], msgs)
 	}
 }
 

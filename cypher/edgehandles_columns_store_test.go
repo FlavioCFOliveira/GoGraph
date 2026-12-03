@@ -1,8 +1,9 @@
 package cypher_test
 
-// edgehandles_columns_store_test.go — edgehandles.bin format version 3, the
-// column-encoded relationship records (rmp #3153), end to end through
-// store.Open and Cypher: a store restored from a version-3 snapshot, and from
+// edgehandles_columns_store_test.go — edgehandles.bin format versions 3 and 4,
+// the column-encoded relationship records (rmp #3153; version 4, rmp #2048, adds
+// PropPoint), end to end through store.Open and Cypher: a store restored from a
+// version-4 snapshot, from the same snapshot re-stamped as version 3, and from
 // the same snapshot rewritten in the row layout of version 2 (the layout every
 // earlier release wrote), reads back through Cypher exactly what the live store
 // held before the checkpoint, for three relationship shapes.
@@ -135,12 +136,16 @@ func TestEdgeHandlesV3_CypherRestoreEquivalence(t *testing.T) {
 			}
 			s.checkpoint(t, dir)
 			s.close(t)
-			if v := fileVersion(t, dir, snapshot.EdgeHandlesFile); v != 3 {
-				t.Fatalf("edgehandles.bin is version %d, want 3", v)
+			// Version 4 (rmp #2048) is the version-3 column layout plus PropPoint.
+			if v := fileVersion(t, dir, snapshot.EdgeHandlesFile); v != 4 {
+				t.Fatalf("edgehandles.bin is version %d, want 4", v)
 			}
 
-			for _, layout := range []string{"v3", "v2"} {
-				if layout == "v2" {
+			for _, layout := range []string{"v4", "v3", "v2"} {
+				switch layout {
+				case "v3":
+					setFileVersion(t, dir, snapshot.EdgeHandlesFile, 3)
+				case "v2":
 					rewriteEdgeHandlesAsV2(t, dir)
 				}
 				s = tsfOpen(t, dir)

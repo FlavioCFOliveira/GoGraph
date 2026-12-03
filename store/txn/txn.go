@@ -3145,9 +3145,24 @@ func snapshotEncodedScalarLen(v lpg.PropertyValue) int64 {
 		return 1
 	case lpg.PropTemporal:
 		return temporalEncodedLen(v)
+	case lpg.PropPoint:
+		return pointEncodedLen(v)
 	default:
 		return 0
 	}
+}
+
+// pointEncodedLen is the length of a PropPoint's binary encoding (24 or 32
+// bytes; rmp #2048). An invalid value measures 0; [appendPropertyValue] refuses
+// it.
+func pointEncodedLen(v lpg.PropertyValue) int64 {
+	p, _ := v.Point()
+	var scratch [32]byte
+	b, err := p.AppendBinary(scratch[:0])
+	if err != nil {
+		return 0
+	}
+	return int64(len(b))
 }
 
 // temporalEncodedLen is the length of a PropTemporal's binary encoding, the
@@ -3504,9 +3519,10 @@ func encodeOpEdgeWithLabel[N comparable, W any](buf []byte, op Op[N, W], codec C
 //
 // Kind tags map 1:1 to [lpg.PropString], [lpg.PropInt64], [lpg.PropFloat64],
 // [lpg.PropBool], [lpg.PropTime], [lpg.PropBytes], [lpg.PropList],
-// [lpg.PropTemporal]. For [lpg.PropString], [lpg.PropBytes] and
-// [lpg.PropTemporal] the value is prefixed with a uint32 LE length; a
-// PropTemporal's value is its [lpg.Temporal.AppendBinary] encoding. For [lpg.PropInt64] the value is a signed varint. For [lpg.PropFloat64]
+// [lpg.PropTemporal], [lpg.PropPoint]. For [lpg.PropString], [lpg.PropBytes],
+// [lpg.PropTemporal] and [lpg.PropPoint] the value is prefixed with a uint32 LE
+// length; a PropTemporal's value is its [lpg.Temporal.AppendBinary] encoding and
+// a PropPoint's its [lpg.Point.AppendBinary] encoding. For [lpg.PropInt64] the value is a signed varint. For [lpg.PropFloat64]
 // the value is a uint64 LE IEEE-754 bit pattern. For [lpg.PropBool] the value is
 // a single byte (0 or 1). For [lpg.PropTime] the value is the UTC Unix nanoseconds
 // as a signed varint. For [lpg.PropList] the value is a uint32 LE element-count
@@ -3518,7 +3534,7 @@ func encodeOpEdgeWithLabel[N comparable, W any](buf []byte, op Op[N, W], codec C
 //
 // A list element is a scalar. A PropList element is refused with
 // [ErrNestedPropertyList] before any byte is written, and no element kind other
-// than the eight above can occur, so every payload this format emits is one a
+// than the nine above can occur, so every payload this format emits is one a
 // decoder can read back.
 func encodePropertyValue(buf []byte, v lpg.PropertyValue) ([]byte, error) {
 	if err := checkFoldablePropertyValue(v, maxSnapshotValueLen); err != nil {
@@ -3631,6 +3647,18 @@ func appendPropertyValue(buf []byte, v lpg.PropertyValue) ([]byte, error) {
 		}
 		//nolint:gosec // G115: an encoded temporal is at most a few hundred bytes
 		binary.LittleEndian.PutUint32(buf[at:], uint32(len(buf)-at-4))
+	case lpg.PropPoint:
+		// uint32 length, then the lpg.Point binary encoding (rmp #2048), patched
+		// in place exactly as the temporal arm does.
+		p, _ := v.Point()
+		at := len(buf)
+		buf = append(buf, 0, 0, 0, 0)
+		var err error
+		if buf, err = p.AppendBinary(buf); err != nil {
+			return nil, err
+		}
+		//nolint:gosec // G115: an encoded point is 24 or 32 bytes
+		binary.LittleEndian.PutUint32(buf[at:], uint32(len(buf)-at-4))
 	case lpg.PropList:
 		return encodeTxnListProp(buf, v)
 	}
@@ -3690,6 +3718,12 @@ func encodeTxnListProp(buf []byte, v lpg.PropertyValue) ([]byte, error) {
 			if payload, err = t.AppendBinary(payload); err != nil {
 				return nil, err
 			}
+		case lpg.PropPoint:
+			p, _ := elem.Point()
+			var err error
+			if payload, err = p.AppendBinary(payload); err != nil {
+				return nil, err
+			}
 		}
 		if err := checkWALValueLen("property list element payload", len(payload)); err != nil {
 			return nil, err
@@ -3733,6 +3767,16 @@ func decodePropertyValue(buf []byte) (lpg.PropertyValue, []byte, error) {
 			return lpg.PropertyValue{}, rest, fmt.Errorf("txn: %w", err)
 		}
 		return lpg.TemporalValue(t), rest, nil
+	case lpg.PropPoint:
+		body, rest, err := decodeTxnLengthPrefixed(buf, "point")
+		if err != nil {
+			return lpg.PropertyValue{}, rest, err
+		}
+		var p lpg.Point
+		if err := p.UnmarshalBinary(body); err != nil {
+			return lpg.PropertyValue{}, rest, fmt.Errorf("txn: %w", err)
+		}
+		return lpg.PointValue(p), rest, nil
 	case lpg.PropList:
 		return decodeTxnListProp(buf)
 	default:
@@ -3846,6 +3890,12 @@ func decodeTxnListElement(kind lpg.PropertyKind, payload []byte) (lpg.PropertyVa
 			return lpg.PropertyValue{}, fmt.Errorf("txn: PropList element: %w", err)
 		}
 		return lpg.TemporalValue(t), nil
+	case lpg.PropPoint:
+		var p lpg.Point
+		if err := p.UnmarshalBinary(payload); err != nil {
+			return lpg.PropertyValue{}, fmt.Errorf("txn: PropList element: %w", err)
+		}
+		return lpg.PointValue(p), nil
 	default:
 		return lpg.PropertyValue{}, fmt.Errorf("txn: PropList element: unknown kind %d", kind)
 	}

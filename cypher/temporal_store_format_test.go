@@ -5,7 +5,8 @@ package cypher_test
 // Before rmp #3186 a temporal property was a PropString tagged by its first
 // byte, so a string with such a byte read back as a temporal. Since then a
 // temporal is a PropTemporal, and the WAL (frame version 3), properties.bin
-// (version 2) and edgehandles.bin (version 3) say so. These tests prove the two
+// (version 2) and edgehandles.bin (version 3) say so; rmp #2048 bumped them to 4,
+// 3 and 4 for the PropPoint kind, with the same meaning for temporals. These tests prove the two
 // directions of the compatibility rule end to end, through store.Open:
 //
 //   - a store written by an earlier release — WAL frames of version 2, or a
@@ -216,8 +217,8 @@ func TestTemporalStore_LegacyWALRecovers(t *testing.T) {
 	// The next checkpoint rewrites the converted values in the new format.
 	s.checkpoint(t, dir)
 	s.close(t)
-	if v := fileVersion(t, dir, snapshot.PropertiesFile); v != 2 {
-		t.Fatalf("properties.bin after the checkpoint is version %d, want 2", v)
+	if v := fileVersion(t, dir, snapshot.PropertiesFile); v != 3 {
+		t.Fatalf("properties.bin after the checkpoint is version %d, want 3", v)
 	}
 	s = tsfOpen(t, dir)
 	defer s.close(t)
@@ -247,11 +248,11 @@ func TestTemporalStore_LegacySnapshotRecovers(t *testing.T) {
 	assertConverted(t, s, "legacy snapshot")
 	s.checkpoint(t, dir)
 	s.close(t)
-	if v := fileVersion(t, dir, snapshot.PropertiesFile); v != 2 {
-		t.Fatalf("properties.bin after the checkpoint is version %d, want 2", v)
+	if v := fileVersion(t, dir, snapshot.PropertiesFile); v != 3 {
+		t.Fatalf("properties.bin after the checkpoint is version %d, want 3", v)
 	}
-	if v := fileVersion(t, dir, snapshot.EdgeHandlesFile); v != 3 {
-		t.Fatalf("edgehandles.bin after the checkpoint is version %d, want 3", v)
+	if v := fileVersion(t, dir, snapshot.EdgeHandlesFile); v != 4 {
+		t.Fatalf("edgehandles.bin after the checkpoint is version %d, want 4", v)
 	}
 	s = tsfOpen(t, dir)
 	defer s.close(t)
@@ -282,8 +283,8 @@ func TestTemporalStore_CurrentFormatKeepsStrings(t *testing.T) {
 
 // TestTemporalStore_NativeTemporalsSurvive writes every temporal kind, a list of
 // them and a relationship temporal through Cypher, and proves the new kind
-// round-trips through the WAL (frame version 3) and through the snapshot
-// (properties.bin version 2, edgehandles.bin version 3).
+// round-trips through the WAL (frame version 4 since rmp #2048) and through the
+// snapshot (properties.bin version 3, edgehandles.bin version 4).
 func TestTemporalStore_NativeTemporalsSurvive(t *testing.T) {
 	t.Parallel()
 	const q = `RETURN n.d AS d, n.lt AS lt, n.t AS t, n.ldt AS ldt, n.dt AS dt, n.dur AS dur, n.l AS l, r.w AS w`
@@ -329,8 +330,8 @@ func TestTemporalStore_NativeTemporalsSurvive(t *testing.T) {
 			}
 		}
 		if viaSnapshot {
-			if v := fileVersion(t, dir, snapshot.PropertiesFile); v != 2 {
-				t.Errorf("properties.bin version %d, want 2", v)
+			if v := fileVersion(t, dir, snapshot.PropertiesFile); v != 3 {
+				t.Errorf("properties.bin version %d, want 3", v)
 			}
 		}
 	}

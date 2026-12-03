@@ -924,7 +924,7 @@ func (s *Session) handleHello(m *proto.Hello) ([]any, error) {
 	// correctly-configured client before its LOGON is ever read. So on >= 5.1 the
 	// server does NOT authenticate at HELLO and does NOT set authenticated;
 	// HELLO(success) advances to the pre-LOGON StateAuthentication, from which only
-	// LOGON/LOGOFF/RESET/GOODBYE are legal and a successful LOGON reaches READY.
+	// LOGON/RESET/GOODBYE are legal and a successful LOGON reaches READY.
 	// (task #1470)
 	if authDeferredToLogon(s.boltVersion) {
 		next, transErr := HelloTransition(s.state, s.boltVersion, true)
@@ -980,22 +980,13 @@ func (s *Session) helloSuccessMetadata() map[string]packstream.Value {
 }
 
 func (s *Session) handleLogon(m *proto.Logon) ([]any, error) {
-	// LOGON is legal as the first authentication from the pre-LOGON
-	// StateAuthentication (Bolt >= 5.1, after a credential-less HELLO) and as a
-	// re-authentication from READY/TX_READY. (tasks #1345, #1470)
-	if s.state != StateAuthentication && s.state != StateReady && s.state != StateTxReady {
+	// LOGON is legal only in the pre-LOGON StateAuthentication: after a
+	// credential-less HELLO (Bolt >= 5.1) or after a LOGOFF. The Bolt 5.1
+	// server-state specification admits LOGON in no other state, so a
+	// re-authentication is LOGOFF then LOGON (tasks #1345, #1470, #3188).
+	if s.state != StateAuthentication {
 		return s.failTransition(m)
 	}
-
-	// firstAuth is true when this LOGON is the connection's first authentication
-	// (Bolt >= 5.1 deferred-auth flow). A FIRST authentication that fails must
-	// terminate the connection per the Bolt 5.1 spec: respond FAILURE then close,
-	// exactly like a failed <= 5.0 HELLO — the client never reached an
-	// authenticated state, so there is nothing to recover. Since rmp #2556 a
-	// RE-authentication failure terminates the connection as well, for the reason
-	// recorded at that branch; firstAuth now only selects WHICH reclaim path runs
-	// on the way to DEFUNCT, not whether the connection survives. (tasks #1470, #2556)
-	firstAuth := s.state == StateAuthentication
 
 	scheme, _ := extractString(m.Auth, "scheme")
 	principal, _ := extractString(m.Auth, "principal")
@@ -1003,44 +994,17 @@ func (s *Session) handleLogon(m *proto.Logon) ([]any, error) {
 
 	id, err := s.auth.Authenticate(scheme, principal, credentials)
 	if err != nil {
-		if firstAuth {
-			// First authentication failed: terminate the connection (DEFUNCT). No
-			// transaction or cursor can be open in StateAuthentication, so a raw
-			// state set is correct (no enterFailed reclaim is needed). The FAILURE
-			// is written by the serve loop before it observes DEFUNCT and closes,
-			// so the client still learns why it was rejected. (task #1470)
-			s.state = StateDefunct
-			s.log.Error("bolt: authentication failed", slog.String("session", s.id), slog.String("err", err.Error()))
-			return []any{&proto.Failure{Code: authErrorCode(err), Message: s.sanitiseErr(err)}}, nil
-		}
-		// A FAILED RE-AUTHENTICATION TERMINATES THE CONNECTION TOO (rmp #2556).
-		//
-		// It used to leave the session recoverable, and that left the connection
-		// operating as the PREVIOUS principal: this branch is the only exit that
-		// set neither s.identity nor s.authenticated — the assignments sit after
-		// the error return — so a refused identity switch changed nothing, and
-		// RESET took the authenticated path back to READY with full write
-		// capability. Measured end to end over a real socket: LOGON(alice, ok),
-		// LOGON(bob, WRONG) -> FAILURE, RESET, CREATE -> SUCCESS as alice.
-		//
-		// The Bolt specification's LOGON section says a failed authentication
-		// closes the connection and carves out no exception for re-authentication,
-		// which is the same sentence the firstAuth branch above already cites. It
-		// also removes the surviving-identity question rather than managing it, and
-		// it makes a failed guess COST the connection — the threat shape here is a
-		// non-conforming client that skips LOGOFF, because the official driver
-		// always sends it, so skipping it was how a failed guess cost nothing.
-		//
-		// enterFailed first, then DEFUNCT: LOGON is legal in TX_READY, so this path
-		// can have an explicit transaction open, and enterFailed is the audited
-		// reclaim (drains the cursor, rolls the transaction back, releases what it
-		// holds) rather than a duplicate of it here (#1312).
-		s.enterFailed()
+		// A failed authentication terminates the connection: the Bolt
+		// specification's LOGON section says the server "responds with a FAILURE
+		// message and immediately closes the connection". No transaction or cursor
+		// can be open in StateAuthentication (LOGOFF reaches it only from READY),
+		// so a raw state set is correct. The FAILURE is written by the serve loop
+		// before it observes DEFUNCT and closes, so the client still learns why it
+		// was rejected. (tasks #1470, #2556)
 		s.identity = Identity{}
 		s.authenticated = false
 		s.state = StateDefunct
-		s.log.Error("bolt: re-authentication failed, terminating connection",
-			slog.String("session", s.id), slog.String("err", err.Error()))
+		s.log.Error("bolt: authentication failed", slog.String("session", s.id), slog.String("err", err.Error()))
 		return []any{&proto.Failure{Code: authErrorCode(err), Message: s.sanitiseErr(err)}}, nil
 	}
 	s.identity = id
@@ -1057,12 +1021,23 @@ func (s *Session) handleLogon(m *proto.Logon) ([]any, error) {
 
 func (s *Session) handleLogoff() ([]any, error) {
 	m := &proto.Logoff{}
-	// LOGOFF is legal from READY/TX_READY (de-authorising an authenticated
-	// connection) and from the pre-LOGON StateAuthentication (Bolt >= 5.1), where
-	// it is a no-op de-authorisation that leaves the connection awaiting a fresh
-	// LOGON. (tasks #1345, #1470)
-	if s.state != StateAuthentication && s.state != StateReady && s.state != StateTxReady {
-		return s.failTransition(m)
+	// LOGOFF is legal only in READY, where it logs the user off and enters
+	// StateAuthentication to await a new LOGON. In any other state the Bolt 5.1
+	// message specification (§"Request message LOGOFF") requires "a FAILURE
+	// followed by immediate closure of the connection": enterFailed rolls back
+	// any open transaction and drains any cursor (#1312), the session is
+	// de-authorised, and DEFUNCT makes the serve loop write the FAILURE and
+	// close. (tasks #1345, #1470, #3188)
+	if s.state != StateReady {
+		origin := s.state
+		s.enterFailed()
+		s.identity = Identity{}
+		s.authenticated = false
+		s.state = StateDefunct
+		return []any{&proto.Failure{
+			Code:    "Neo.ClientError.Request.Invalid",
+			Message: fmt.Sprintf("illegal message %T in state %s", m, origin),
+		}}, nil
 	}
 	next, err := Transition(s.state, m, true)
 	if err != nil {
@@ -1829,11 +1804,11 @@ func (s *Session) handleCommit() ([]any, error) {
 	if s.state != StateTxReady {
 		return s.failTransition(m)
 	}
-	// Defence in depth (CWE-306): a client that sent LOGOFF while a transaction
-	// was open (which leaves the session in TX_READY but unauthenticated) must
-	// not be able to finalise it. RUN/BEGIN/ROUTE are already auth-gated; gate
-	// the transaction-finalising transitions the same way (audit 2026-07-13
-	// security F5).
+	// Defence in depth (CWE-306): an unauthenticated session must not finalise a
+	// transaction. RUN/BEGIN/ROUTE are already auth-gated; gate the
+	// transaction-finalising transitions the same way (audit 2026-07-13 security
+	// F5). Since rmp #3188 a LOGOFF with a transaction open closes the
+	// connection, so LOGOFF no longer reaches this gate; it stays.
 	if !s.authenticated {
 		return s.failTransition(m)
 	}
@@ -2434,6 +2409,16 @@ func exprValueToPackstream(v expr.Value, boltMajor uint8) packstream.Value {
 			x.Seconds,
 			int64(x.Nanos),
 		}}
+
+	// ── Spatial (rmp #2048) ──────────────────────────────────────────────────
+	// Bolt structure semantics (neo4j.com/docs/bolt/current/bolt/structure-semantics/):
+	//   Point2D → 'X' 0x58  [srid Integer, x Float, y Float]
+	//   Point3D → 'Y' 0x59  [srid Integer, x Float, y Float, z Float]
+	case expr.PointValue:
+		if pointIs3D(x.SRID) {
+			return packstream.Struct{Tag: tagPoint3D, Fields: []packstream.Value{x.SRID, x.X, x.Y, x.Z}}
+		}
+		return packstream.Struct{Tag: tagPoint2D, Fields: []packstream.Value{x.SRID, x.X, x.Y}}
 
 	default:
 		// expr.Null, expr.nullValue, or any unknown value kind.

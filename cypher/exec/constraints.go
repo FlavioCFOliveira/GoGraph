@@ -1640,6 +1640,10 @@ func humanConstraintValue(v lpg.PropertyValue) string {
 	case lpg.PropTemporal:
 		t, _ := v.Temporal()
 		return t.String()
+	case lpg.PropPoint:
+		p, _ := v.Point()
+		text, _ := p.MarshalText() // diagnostic rendering: an invalid point renders empty
+		return "point(" + string(text) + ")"
 	case lpg.PropList:
 		return "<list>"
 	}
@@ -1701,6 +1705,16 @@ func propertyValueToString(value lpg.PropertyValue) (string, bool) {
 			return "", false
 		}
 		return "\x00d\x00" + string(text), true
+	case lpg.PropPoint:
+		// Equal points (same SRID, coordinates equal under ==) share a key: -0.0
+		// is folded onto +0.0, which == treats as equal.
+		p, _ := value.Point()
+		p.X, p.Y, p.Z = p.X+0, p.Y+0, p.Z+0
+		text, err := p.MarshalText()
+		if err != nil {
+			return "", false
+		}
+		return "\x00p\x00" + string(text), true
 	case lpg.PropList:
 		elems, _ := value.List()
 		return encodeListKey(elems), true

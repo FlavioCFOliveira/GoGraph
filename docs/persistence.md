@@ -192,17 +192,17 @@ high-water marks, in manifest version 4.
 ## WAL payload schema
 
 A WAL frame written by this release is a 36-byte header (`wal.HeaderSizeV2`,
-`wal.CurrentVersion` = `3`) carrying the magic, version, length, the frame's
+`wal.CurrentVersion` = `4`) carrying the magic, version, length, the frame's
 logical position, the distance back to its predecessor, the store id and a
 CRC32C, followed by the payload. The 14-byte version-1 header
 (`wal.HeaderSize`, `wal.LegacyVersion`) is still read, never written, and so is
-version `2` (`wal.PositionedVersion`, the same 36-byte header). Versions 2 and 3
-differ in the payload only: since version 3 (rmp #3186) a temporal property is a
-`PropTemporal` and a string is always a string, while a version-1 or version-2
-frame may carry a temporal as a string whose first byte tags its kind
-(`0x01` Date … `0x06` Duration), which recovery converts to the `PropTemporal` it
-encodes. A build that predates version 3 refuses a version-3 frame
-(`wal.ErrUnsupportedVersion`). The frame layer is documented in
+versions `2` (`wal.PositionedVersion`, the same 36-byte header) and `3`. Versions
+2, 3 and 4 differ in the payload only: since version 3 (rmp #3186) a temporal
+property is a `PropTemporal` and a string is always a string, while a version-1
+or version-2 frame may carry a temporal as a string whose first byte tags its
+kind (`0x01` Date … `0x06` Duration), which recovery converts to the
+`PropTemporal` it encodes; version 4 (rmp #2048) adds the `PropPoint` kind. A
+build that predates a version refuses its frames (`wal.ErrUnsupportedVersion`). The frame layer is documented in
 [`store/wal/FORMAT.md`](../store/wal/FORMAT.md); this section covers the
 payload the transaction layer puts inside it. A single frame payload is capped
 at 1 GiB, so a corrupt or crafted length field cannot force an unbounded
@@ -1205,14 +1205,16 @@ inspect with `xxd`:
 | 6        | `PropBytes`        | variable           | raw opaque bytes                                                       |
 | 7        | `PropList`         | variable           | uint32 LE element count, then per element: uint8 kind, uint32 LE payload length, payload |
 | 8        | `PropTemporal`     | variable           | the `lpg.Temporal` binary encoding: uint8 temporal kind, then fixed-width little-endian fields (and, for a DateTime, a uint8-length-prefixed IANA zone name); see `lpg.Temporal.AppendBinary` |
+| 9        | `PropPoint`        | 24 or 32           | the `lpg.Point` binary encoding: int64 LE SRID, then X and Y, and Z for a 3D SRID (9157, 4979), each as `math.Float64bits` little-endian; see `lpg.Point.AppendBinary` |
 
 `PropTemporal` (rmp #3186) is written from format version 2. In a version-1
 file a temporal is a `PropString` whose first byte tags its kind (`0x01` Date,
 `0x02` LocalDateTime, `0x03` DateTime, `0x04` LocalTime, `0x05` Time, `0x06`
 Duration) followed by its canonical text; the reader converts such a string to
 the `PropTemporal` it encodes, and the next checkpoint writes it as one. A
-string in a version-2 file is always a string. A build that predates version 2
-refuses the file (`snapshot.ErrPropertiesCorrupted`).
+string in a version-2 file is always a string. `PropPoint` (rmp #2048) is written
+from format version 3; a version-2 file never holds one and is read unchanged. A
+build that predates a version refuses the file (`snapshot.ErrPropertiesCorrupted`).
 
 A `PropList` element's payload is encoded by the same table, one level down. A
 **nested** list is refused with an error rather than encoded: openCypher
@@ -1405,9 +1407,11 @@ Every one of these failures, like a truncated or damaged frame, is
 `snapshot.ErrEdgeHandlesCorrupted`, wrapped in `snapshot.ErrCorrupted` by the
 loaders.
 
-**Format version 3** (rmp #3153, #3186) is the column-encoded payload above,
-with `PropTemporal` values; the writer emits only version 3. **Format version
-2** is the row payload in the same zstd frame, written before rmp #3186, and
+**Format version 4** (rmp #2048) is the column-encoded payload above, with
+`PropTemporal` and `PropPoint` values; the writer emits only version 4. **Format
+version 3** (rmp #3153, #3186) is the same layout without `PropPoint`, still read.
+**Format version 2** is the row payload in the same zstd frame, written before
+rmp #3186, and
 **format version 1** is the row payload stored uncompressed directly after the
 `formatVersion` field, with no `payloadLen`. Both readers still accept versions
 1 and 2, and convert their tagged temporal strings to `PropTemporal` exactly as

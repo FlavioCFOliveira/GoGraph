@@ -31,20 +31,41 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/bolt/server"
 )
 
-// pingLogon sends a single LOGON (a legal no-op in TX_READY under NoAuthHandler)
-// and reads its response, returning the decoded response and the first error
-// encountered. It is used by the keep-alive goroutine and never calls t.Fatal
-// (it runs off the test goroutine). After the transaction is reaped the session
-// is FAILED, so the LOGON response becomes a *proto.Failure (the gentle reap) or
-// the connection errors (a hard reap) — either signals the reap.
-func (c *boltTestClient) pingLogon() (any, error) {
+// pingTx sends a no-op statement inside the open transaction — RUN "RETURN 1"
+// then, if the RUN succeeded, PULL — and returns the first response that is not
+// a SUCCESS of the RUN or a RECORD: the PULL's SUCCESS while the transaction is
+// alive, or the FAILURE/IGNORED of a reaped session. It never calls t.Fatal (it
+// runs off the test goroutine). Since rmp #3188 LOGON is illegal in TX_READY
+// (Bolt 5.1 admits it only in AUTHENTICATION), so the ping is a statement; a
+// statement does not extend the transaction's deadline, which bounds its total
+// life from BEGIN.
+func (c *boltTestClient) pingTx() (any, error) {
+	resp, err := c.roundTrip(&proto.Run{
+		Query:      "RETURN 1",
+		Parameters: map[string]packstream.Value{},
+		Extra:      map[string]packstream.Value{},
+	})
+	if err != nil {
+		return nil, err
+	}
+	if _, ok := resp.(*proto.Success); !ok {
+		return resp, nil
+	}
+	resp, err = c.roundTrip(&proto.Pull{N: -1, QID: -1})
+	for err == nil {
+		if _, isRecord := resp.(*proto.Record); !isRecord {
+			return resp, nil
+		}
+		resp, err = c.readResponse()
+	}
+	return nil, err
+}
+
+// roundTrip encodes and sends one request and reads one response, without t.
+func (c *boltTestClient) roundTrip(msg any) (any, error) {
 	var buf bytes.Buffer
 	enc := packstream.NewEncoder(&buf)
-	if err := proto.EncodeRequest(enc, &proto.Logon{Auth: map[string]packstream.Value{
-		"scheme":      "none",
-		"principal":   "test",
-		"credentials": "",
-	}}); err != nil {
+	if err := proto.EncodeRequest(enc, msg); err != nil {
 		return nil, err
 	}
 	if err := enc.Flush(); err != nil {
@@ -53,6 +74,11 @@ func (c *boltTestClient) pingLogon() (any, error) {
 	if err := c.cw.WriteMessage(buf.Bytes()); err != nil {
 		return nil, err
 	}
+	return c.readResponse()
+}
+
+// readResponse reads and decodes one response, without t.
+func (c *boltTestClient) readResponse() (any, error) {
 	raw, err := c.cr.ReadMessage()
 	if err != nil {
 		return nil, err
@@ -79,7 +105,7 @@ func TestTxTimeout_IdleOpenTransactionIsReaped(t *testing.T) {
 	})
 
 	// Connection A: open an explicit transaction (acquires the engine's writer
-	// lock) and keep the connection alive with LOGON pings.
+	// lock) and keep the connection alive with statement pings.
 	a := newBoltTestClient(t, addr)
 	defer a.close(t)
 	a.negotiate(t)
@@ -99,7 +125,7 @@ func TestTxTimeout_IdleOpenTransactionIsReaped(t *testing.T) {
 				return
 			default:
 			}
-			resp, err := a.pingLogon()
+			resp, err := a.pingTx()
 			if err != nil {
 				// Hard reap: the server closed the connection.
 				select {
@@ -110,7 +136,7 @@ func TestTxTimeout_IdleOpenTransactionIsReaped(t *testing.T) {
 			}
 			// Gentle reap: the transaction was rolled back and the session moved
 			// to FAILED. In FAILED, a non-RESET/GOODBYE message (here the no-op
-			// LOGON ping) is answered with IGNORED per the Bolt v5 spec (#1781);
+			// statement ping) is answered with IGNORED per the Bolt v5 spec (#1781);
 			// older builds replied FAILURE. Either response signals the reap.
 			switch resp.(type) {
 			case *proto.Failure, *proto.Ignored:

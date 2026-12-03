@@ -28,6 +28,8 @@ const (
 	// LocalDateTime, DateTime or Duration); v is a [Temporal]. Added by
 	// rmp #3186: before it, temporals were tagged PropStrings.
 	PropTemporal
+	// PropPoint is a spatial point; v is a [Point]. Added by rmp #2048.
+	PropPoint
 )
 
 // PropertyValue is a tagged union of typed property values. It is

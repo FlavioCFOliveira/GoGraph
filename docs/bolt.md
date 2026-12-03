@@ -340,8 +340,8 @@ expired bound are different operational events.
 | Message    | Direction       | Notes                                   |
 |------------|-----------------|-----------------------------------------|
 | HELLO      | Client → Server | Authenticates the session               |
-| LOGON      | Client → Server | Re-authenticates on an established conn |
-| LOGOFF     | Client → Server | Clears session identity                 |
+| LOGON      | Client → Server | Authenticates (Bolt 5.1+); AUTHENTICATION only |
+| LOGOFF     | Client → Server | Logs off; READY only                    |
 | GOODBYE    | Client → Server | Orderly teardown                        |
 | RESET      | Client → Server | Returns connection to READY state       |
 | RUN        | Client → Server | Executes a Cypher query                 |
@@ -359,6 +359,20 @@ expired bound are different operational events.
 `IGNORED` is emitted for a request-phase message (RUN/PULL/DISCARD/BEGIN/
 COMMIT/ROLLBACK/ROUTE) received on an authenticated connection that is in the
 FAILED state, until the client sends `RESET` (per the Bolt v5 spec).
+
+`LOGON` and `LOGOFF` follow the Bolt 5.1 specification (rmp #3188):
+
+* `LOGON` is accepted only in `AUTHENTICATION`: after a credential-less `HELLO`,
+  or after a `LOGOFF`. In any other state it is an illegal message: `FAILURE`
+  (`Neo.ClientError.Request.Invalid`) and `FAILED`, with no credential checked. A
+  failed authentication answers `FAILURE` and closes the connection.
+* `LOGOFF` is accepted only in `READY`: it logs the user off and moves the
+  connection to `AUTHENTICATION`, where only `LOGON`, `RESET` and `GOODBYE` are
+  legal. In any other state it answers `FAILURE`
+  (`Neo.ClientError.Request.Invalid`), rolls back any open transaction, and
+  closes the connection.
+* Re-authentication is therefore `LOGOFF` then `LOGON`, the sequence the official
+  drivers send on an idle pooled connection.
 
 ### Protocol conformance notes
 
@@ -851,12 +865,13 @@ behind a build tag:
 go test -tags=drivercompat -run TestDriverCompatibility -v ./bolt/server/
 ```
 
-The position at the time of this review is **PASS=30, FAIL=6, DEGRADED=1**
-against a floor of 30. Each remaining failure is a known gap with a cause:
+The position at the time of this review (2026-12-03, rmp #2048) is **PASS=32,
+FAIL=4, DEGRADED=1** against a floor of 32. Temporal (rmp #2200) and `Point2D`
+(rmp #2048) parameters round-trip. Each remaining failure is a known gap with a
+cause:
 
-- temporal, `Point2D` and `[]byte` **parameter** round-trips — `cypher.BindParams`
-  rejects `packstream.Struct` and `[]uint8`, so inbound temporal and spatial
-  parameters are not implemented. Outbound temporal values already work.
+- `[]byte` **parameter** round-trip — `cypher.BindParams` rejects `[]uint8`: Bolt
+  Bytes has no Cypher value kind.
 - `ResultSummary.StatementType` — the server does not send the `type` field.
 - `SHOW TRANSACTIONS` — the DDL parser has no such form; the operator API above
   is the reachable equivalent.

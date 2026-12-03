@@ -1986,6 +1986,80 @@ MATCH (explain:Explain) RETURN explain.profile AS profile
 
 ---
 
+## Spatial values: POINT
+
+openCypher 9 defines no spatial type. GoGraph implements the `POINT` type and its
+functions following the Neo4j Cypher 5 manual ("Values and types → Spatial
+values", "Functions → Spatial functions", "Equality, ordering, and comparison of
+value types"), rmp #2048.
+
+A point lives in one of four coordinate reference systems (CRS), named by SRID:
+
+| CRS            | SRID | Coordinates                                   |
+|----------------|------|-----------------------------------------------|
+| `cartesian`    | 7203 | `x`, `y`                                      |
+| `cartesian-3d` | 9157 | `x`, `y`, `z`                                 |
+| `wgs-84`       | 4326 | `longitude` (`x`), `latitude` (`y`), degrees  |
+| `wgs-84-3d`    | 4979 | as `wgs-84`, plus `height` (`z`) in metres    |
+
+```cypher
+RETURN point({x: 2.3, y: 4.5}) AS p
+
+RETURN point({longitude: 12.994341, latitude: 55.611784}) AS malmo
+
+RETURN point({x: 3, y: 4}).srid AS srid, point({x: 3, y: 4}).crs AS crs
+```
+
+* **`point(map)`** builds a point from `x`/`y`[/`z`] or
+  `longitude`/`latitude`[/`height`], with an optional `crs` (case-insensitive) or
+  `srid`. Without either, latitude/longitude give `wgs-84` (or `wgs-84-3d` with a
+  height) and x/y give `cartesian` (or `cartesian-3d` with a z). A null argument,
+  coordinate, `crs` or `srid` returns null. A missing coordinate, a non-numeric
+  coordinate, an unknown CRS, a `crs` and `srid` that disagree, or a coordinate
+  count that does not match the CRS raises `ArgumentError`.
+* **Components**: `p.x`, `p.y`, `p.crs` and `p.srid` on every point; `p.z` on a
+  3D point; `p.longitude` and `p.latitude` on a WGS-84 point; `p.height` on a
+  WGS-84 3D point. A component the point does not have returns null.
+* **`point.distance(a, b)`** returns a float: Pythagoras for Cartesian points, in
+  the points' units; for `wgs-84`, the haversine great-circle distance in metres
+  over a sphere of radius 6 378 140 m; for `wgs-84-3d`, the haversine distance at
+  the average height of the two points, combined with the height difference by
+  Pythagoras. The manual does not print the radius: 6 378 140 m is the value that
+  reproduces its examples (1269.9148706779097 m for its 3D example, matched to
+  14 significant digits — Go's `math.Cos` differs from the C library's in the
+  last bits — and 27842.0 after `round()` for Copenhagen–Malmö).
+  `distance(a, b)`, the name used before Cypher 5, is an alias.
+* **`point.withinBBox(p, lowerLeft, upperRight)`** returns whether `p` lies in the
+  box, bounds included. For WGS-84, a `lowerLeft` longitude east of the
+  `upperRight` one describes a box crossing the 180th meridian, and a `lowerLeft`
+  latitude north of the `upperRight` one an empty box.
+* A null argument to `point.distance` or `point.withinBBox` returns null, and so
+  do points in different CRSs.
+
+```cypher
+RETURN point.distance(point({x: 2.3, y: 4.5}), point({x: 1.1, y: 5.4})) AS d
+
+RETURN round(point.distance(point({longitude: 12.564590, latitude: 55.672874}), point({longitude: 12.994341, latitude: 55.611784}))) AS metres
+
+RETURN point.withinBBox(point({longitude: 180, latitude: 55.66}), point({longitude: 179, latitude: 55.66}), point({longitude: -179, latitude: 55.70})) AS crossesAntimeridian
+```
+
+**Equality and ordering.** Two points are equal when they have the same SRID and
+the same coordinates; points of different SRIDs are never equal. `<`, `<=`, `>`
+and `>=` on points return null. `ORDER BY` places points after paths and before
+the temporal types, orders points of different CRSs by SRID, and points of one
+CRS by `x`, then `y`, then `z`. (The manual lists the SRID order as
+"4326, 4979, 7302, 9157"; 7302 is a typo for 7203, and ascending SRID is the
+rule it states.)
+
+**Storage and Bolt.** A point is a property value (`lpg.PropPoint`), alone or in a
+list, and survives the WAL, snapshots and recovery (see
+[persistence.md](persistence.md)). Over Bolt a point is the `Point2D` structure
+(tag `0x58`, fields `srid`, `x`, `y`) or the `Point3D` structure (tag `0x59`,
+fields `srid`, `x`, `y`, `z`), both in results and as a `RUN` parameter.
+Property indexes do not index points; an equality filter on a point property
+returns the same rows with or without an index on that property.
+
 ## Declared divergence: string ordering is by code point
 
 `ORDER BY` on a string, and every string comparison with `<`, `<=`, `>`, `>=`,

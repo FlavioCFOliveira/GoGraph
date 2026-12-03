@@ -96,10 +96,15 @@ const edgeHandlesMagic uint32 = 0x44484553
 // edgeHandlesFormatVersion is the edgehandles.bin internal format version the
 // writer emits, independent of [ManifestVersion] (the same discipline the
 // sibling components follow): version 3, the records as column-encoded row
-// groups in one zstd frame (rmp #3153), with PropTemporal values (rmp #3186). A
-// build that predates version 3 refuses the file as [ErrEdgeHandlesCorrupted]
-// ("unsupported version").
-const edgeHandlesFormatVersion uint32 = 3
+// groups in one zstd frame (rmp #3153), with PropTemporal values (rmp #3186), as
+// version 3, plus PropPoint values (rmp #2048), as version 4. A build that
+// predates a version refuses the file as [ErrEdgeHandlesCorrupted] ("unsupported
+// version").
+const edgeHandlesFormatVersion uint32 = 4
+
+// edgeHandlesFormatVersionTemporal is version 3, written from rmp #3186 until rmp
+// #2048: the layout of the current version, never holding a PropPoint.
+const edgeHandlesFormatVersionTemporal uint32 = 3
 
 // edgeHandlesFormatVersionZstd is version 2: the row payload in one zstd frame,
 // written before rmp #3186, so a temporal in it is a tagged PropString the
@@ -354,7 +359,7 @@ func readEdgeHandlesHeader(br *bufio.Reader) (payload *edgeHandlesPayload, count
 	switch version {
 	case edgeHandlesFormatVersionPlain:
 		payload = &edgeHandlesPayload{r: br, legacyTags: true}
-	case edgeHandlesFormatVersionZstd, edgeHandlesFormatVersion:
+	case edgeHandlesFormatVersionZstd, edgeHandlesFormatVersionTemporal, edgeHandlesFormatVersion:
 		if payloadLen, err = readUint64LE(br); err != nil {
 			return nil, 0, err
 		}
@@ -366,7 +371,7 @@ func readEdgeHandlesHeader(br *bufio.Reader) (payload *edgeHandlesPayload, count
 			return nil, 0, derr
 		}
 		payload = &edgeHandlesPayload{r: dec.br, dec: dec, legacyTags: version == edgeHandlesFormatVersionZstd}
-		if version == edgeHandlesFormatVersion {
+		if version >= edgeHandlesFormatVersionTemporal {
 			payload.groups = &dec.groups
 		}
 	default:

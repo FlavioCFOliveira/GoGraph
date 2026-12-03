@@ -145,7 +145,7 @@ type edgeHandlesPayload struct {
 	groups       *ehGroupReader
 	labels, keys []string
 	scratch      []byte
-	// legacyTags reports a file older than [edgeHandlesFormatVersion], whose
+	// legacyTags reports a file older than [edgeHandlesFormatVersionTemporal], whose
 	// tagged temporal strings are converted on decode (rmp #3186).
 	legacyTags bool
 }

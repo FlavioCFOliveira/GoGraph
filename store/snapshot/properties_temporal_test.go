@@ -61,13 +61,14 @@ const placeholderID = 0xEEEEEEEEEEEEEEEE
 //     version-1 string that does not parse stays a string;
 //   - a version-2 file holds PropTemporal values, and a string in it is a
 //     string whatever its first byte;
-//   - the writer emits version 2;
+//   - the writer emits version 3 since rmp #2048, which adds PropPoint; a
+//     version-2 file is still read with the same meaning;
 //   - a version newer than this build knows is refused as corrupted, which is
-//     how a build that predates version 2 refuses a version-2 file.
+//     how a build that predates a version refuses its files.
 func TestProperties_TemporalFormatVersions(t *testing.T) {
 	t.Parallel()
-	if propertiesFormatVersion != 2 || propertiesFormatVersionTagged != 1 {
-		t.Fatalf("properties format versions %d/%d, want 2/1", propertiesFormatVersion, propertiesFormatVersionTagged)
+	if propertiesFormatVersion != 3 || propertiesFormatVersionTemporal != 2 || propertiesFormatVersionTagged != 1 {
+		t.Fatalf("properties format versions %d/%d/%d, want 3/2/1", propertiesFormatVersion, propertiesFormatVersionTemporal, propertiesFormatVersionTagged)
 	}
 	date := lpg.Temporal{Kind: lpg.TemporalDate, Days: 18263} // 2020-01-02
 	enc, err := date.AppendBinary(nil)
@@ -91,8 +92,25 @@ func TestProperties_TemporalFormatVersions(t *testing.T) {
 	if got, ok := v.Temporal(); err != nil || !ok || got != date {
 		t.Fatalf("v2 PropTemporal restores as %v (err %v), want the Date", v, err)
 	}
-	if _, err := restoreV(t, propertiesFile(3, placeholderID, lpg.PropString, []byte("x"))); !errors.Is(err, ErrPropertiesCorrupted) {
-		t.Fatalf("a version-3 properties.bin = %v, want ErrPropertiesCorrupted", err)
+	// Version 3 (rmp #2048) reads a temporal the same way and adds PropPoint.
+	v, err = restoreV(t, propertiesFile(3, placeholderID, lpg.PropTemporal, enc))
+	if got, ok := v.Temporal(); err != nil || !ok || got != date {
+		t.Fatalf("v3 PropTemporal restores as %v (err %v), want the Date", v, err)
+	}
+	pt := lpg.Point{SRID: 4979, X: 4, Y: 3, Z: 4321}
+	ptEnc, err := pt.AppendBinary(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, err = restoreV(t, propertiesFile(3, placeholderID, lpg.PropPoint, ptEnc))
+	if got, ok := v.Point(); err != nil || !ok || got != pt {
+		t.Fatalf("v3 PropPoint restores as %v (err %v), want %+v", v, err, pt)
+	}
+	if got, err := encodePropertyValue(lpg.PointValue(pt)); err != nil || !bytes.Equal(got, ptEnc) {
+		t.Fatalf("encodePropertyValue(Point) = %x, %v; want %x", got, err, ptEnc)
+	}
+	if _, err := restoreV(t, propertiesFile(4, placeholderID, lpg.PropString, []byte("x"))); !errors.Is(err, ErrPropertiesCorrupted) {
+		t.Fatalf("a version-4 properties.bin = %v, want ErrPropertiesCorrupted", err)
 	}
 	if _, err := restoreV(t, propertiesFile(2, placeholderID, lpg.PropTemporal, enc[:4])); err != nil {
 		// A malformed value is skipped and counted at apply time, not fatal.

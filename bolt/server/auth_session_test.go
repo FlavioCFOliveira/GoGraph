@@ -157,6 +157,10 @@ func TestAuth_SchemeUnknown_FailureCode(t *testing.T) {
 		if sess.state != StateReady {
 			t.Fatalf("pre-condition: want READY, got %v", sess.state)
 		}
+		// LOGON is legal only in AUTHENTICATION (rmp #3188): LOGOFF first.
+		if msgs, err := sess.HandleMessage(context.Background(), &proto.Logoff{}); err != nil || !isSuccess(msgs) {
+			t.Fatalf("LOGOFF: msgs=%v err=%v", msgs, err)
+		}
 
 		// LOGON with unknown scheme.
 		msgs, err := sess.HandleMessage(context.Background(), &proto.Logon{
@@ -179,10 +183,8 @@ func TestAuth_SchemeUnknown_FailureCode(t *testing.T) {
 		if f.Code != "Neo.ClientError.Security.AuthProviderFailed" {
 			t.Errorf("failure code: got %q, want Neo.ClientError.Security.AuthProviderFailed", f.Code)
 		}
-		// DEFUNCT since rmp #2556: this LOGON arrives from READY, so it takes the
-		// re-authentication branch, and a failed LOGON now terminates the
-		// connection whichever branch it took. The subject of this test is the
-		// failure CODE for an unknown scheme, which is unchanged.
+		// A failed LOGON terminates the connection (rmp #2556). The subject of
+		// this test is the failure CODE for an unknown scheme, which is unchanged.
 		if sess.state != StateDefunct {
 			t.Fatalf("state: got %v, want DEFUNCT (rmp #2556)", sess.state)
 		}

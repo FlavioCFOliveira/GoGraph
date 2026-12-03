@@ -202,6 +202,10 @@ func equalValue(a, b lpg.PropertyValue) bool {
 		x, _ := a.Temporal()
 		y, _ := b.Temporal()
 		return x == y
+	case lpg.PropPoint:
+		x, _ := a.Point()
+		y, _ := b.Point()
+		return x == y
 	case lpg.PropBytes:
 		x, _ := a.Bytes()
 		y, _ := b.Bytes()

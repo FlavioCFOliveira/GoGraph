@@ -72,7 +72,7 @@ func validateXMLText(s string) error {
 // string used in a <key> declaration. The standard GraphML types are
 // used for Int64, Float64, Bool, and String. For Time, Bytes, List and
 // Temporal we use non-standard but self-describing type tags ("time",
-// "bytes", "list", "temporal") so that the round-trip restores the original
+// "bytes", "list", "temporal", "point") so that the round-trip restores the original
 // PropertyKind rather than silently degrading to PropString.
 func graphMLAttrType(k lpg.PropertyKind) string {
 	switch k {
@@ -92,6 +92,8 @@ func graphMLAttrType(k lpg.PropertyKind) string {
 		return "list"
 	case lpg.PropTemporal:
 		return "temporal"
+	case lpg.PropPoint:
+		return "point"
 	default:
 		return "string"
 	}
@@ -173,6 +175,14 @@ func serialisePropertyValueDepth(v lpg.PropertyValue, depth int) (string, error)
 			return "", err
 		}
 		return string(text), nil
+	case lpg.PropPoint:
+		// "<srid>;<x>;<y>[;<z>]" (rmp #2048).
+		p, _ := v.Point()
+		text, err := p.MarshalText()
+		if err != nil {
+			return "", err
+		}
+		return string(text), nil
 	case lpg.PropList:
 		elems, _ := v.List()
 		// Encode as a JSON array of [kindString, encodedValueString] pairs.
@@ -246,6 +256,12 @@ func deserialisePropertyValue(attrType, s string) (lpg.PropertyValue, error) {
 			return lpg.PropertyValue{}, fmt.Errorf("graphml: parse temporal %q: %w", s, err)
 		}
 		return lpg.TemporalValue(t), nil
+	case "point":
+		var p lpg.Point
+		if err := p.UnmarshalText([]byte(s)); err != nil {
+			return lpg.PropertyValue{}, fmt.Errorf("graphml: parse point %q: %w", s, err)
+		}
+		return lpg.PointValue(p), nil
 	case "list":
 		// The value is a JSON array of [attrTypeString, encodedValueString] pairs.
 		var pairs [][2]string

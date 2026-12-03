@@ -30,11 +30,13 @@ const (
 	// credential-less HELLO on Bolt >= 5.1. Bolt 5.1 split authentication out of
 	// HELLO into a dedicated LOGON message, so a 5.1+ client sends a HELLO
 	// carrying only driver metadata and then a LOGON carrying the credentials.
-	// In this state the connection is not yet authenticated; only LOGON, LOGOFF,
-	// RESET, and GOODBYE are legal, and a successful LOGON transitions to
-	// StateReady. On Bolt <= 5.0 (and the white-box tests, which run at the
-	// zero-value version) HELLO authenticates inline and goes straight to
-	// StateReady, so this state is never entered. (task #1470)
+	// In this state the connection is not yet authenticated; only LOGON, RESET,
+	// and GOODBYE are legal, and a successful LOGON transitions to StateReady.
+	// A successful LOGOFF from StateReady also enters it (Bolt 5.1 server-state
+	// specification, §"Server state AUTHENTICATION", rmp #3188). On Bolt <= 5.0
+	// (and the white-box tests, which run at the zero-value version) HELLO
+	// authenticates inline and goes straight to StateReady, so only LOGOFF
+	// enters this state there. (task #1470)
 	StateAuthentication
 
 	// StateReady is the idle state after a successful HELLO or after a result
@@ -164,23 +166,18 @@ func Transition(current State, msg any, success bool) (State, error) {
 		}
 
 	case StateAuthentication:
-		// Pre-LOGON state on Bolt >= 5.1: only LOGON, LOGOFF, RESET, and GOODBYE
-		// are legal (RESET and GOODBYE are handled at the top of this function).
-		// A successful LOGON authenticates and advances to READY; LOGOFF in this
-		// state is a no-op de-authorisation that leaves the connection awaiting a
-		// fresh LOGON. RUN/BEGIN/ROUTE/PULL are rejected as illegal transitions,
-		// reinforcing the session-layer [Session.authenticated] gates. (task #1470)
+		// Pre-LOGON state: only LOGON, RESET, and GOODBYE are legal (RESET and
+		// GOODBYE are handled at the top of this function). A successful LOGON
+		// authenticates and advances to READY. LOGOFF is legal only in READY
+		// (Bolt 5.1 message specification, §"Request message LOGOFF"), so it is an
+		// illegal transition here, as are RUN/BEGIN/ROUTE/PULL, reinforcing the
+		// session-layer [Session.authenticated] gates. (tasks #1470, #3188)
 		switch msg.(type) {
 		case *proto.Logon:
 			if !success {
 				return StateFailed, nil
 			}
 			return StateReady, nil
-		case *proto.Logoff:
-			if !success {
-				return StateFailed, nil
-			}
-			return StateAuthentication, nil
 		default:
 			return StateFailed, ErrInvalidTransition
 		}
@@ -197,17 +194,15 @@ func Transition(current State, msg any, success bool) (State, error) {
 				return StateFailed, nil
 			}
 			return StateTxReady, nil
-		// LOGON / LOGOFF are allowed in READY for re-authentication.
-		case *proto.Logon:
-			if !success {
-				return StateFailed, nil
-			}
-			return StateReady, nil
+		// LOGOFF logs the user off and awaits a new LOGON: READY → AUTHENTICATION
+		// (Bolt 5.1 server-state specification, §"Server state READY", rmp #3188).
+		// LOGON is legal only in AUTHENTICATION, so re-authentication is
+		// LOGOFF followed by LOGON.
 		case *proto.Logoff:
 			if !success {
 				return StateFailed, nil
 			}
-			return StateReady, nil
+			return StateAuthentication, nil
 		default:
 			return StateFailed, ErrInvalidTransition
 		}
@@ -251,17 +246,6 @@ func Transition(current State, msg any, success bool) (State, error) {
 				return StateFailed, nil
 			}
 			return StateReady, nil
-		// LOGON / LOGOFF also allowed in TX_READY.
-		case *proto.Logon:
-			if !success {
-				return StateFailed, nil
-			}
-			return StateTxReady, nil
-		case *proto.Logoff:
-			if !success {
-				return StateFailed, nil
-			}
-			return StateTxReady, nil
 		default:
 			return StateFailed, ErrInvalidTransition
 		}

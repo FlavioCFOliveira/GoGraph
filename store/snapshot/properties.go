@@ -47,6 +47,10 @@ package snapshot
 //                     Format version 2 and later (rmp #3186). In a version-1
 //                     file a temporal is a PropString whose first byte tags
 //                     its kind; the reader converts it.
+//   PropPoint   (9) → the lpg.Point binary encoding: int64 SRID LE, then X, Y
+//                     and, for a 3D SRID, Z as float64 LE bits (24 or 32
+//                     bytes; see [lpg.Point.AppendBinary]). Format version 3
+//                     and later (rmp #2048).
 //
 // The whole file is covered by a single CRC32C (Castagnoli) recorded
 // in the surrounding manifest's FileEntry, including the magic
@@ -100,9 +104,15 @@ const propertiesMagic uint32 = 0x50525053
 // schema bump.
 //
 // Version 2 (rmp #3186) added PropTemporal (kind 8): a string in it is always a
-// string. A build that predates version 2 refuses the file as
-// [ErrPropertiesCorrupted] ("unsupported properties format version").
-const propertiesFormatVersion uint32 = 2
+// string. Version 3 (rmp #2048) added PropPoint (kind 9); a version-2 file never
+// holds one and is read unchanged. A build that predates a version refuses the
+// file as [ErrPropertiesCorrupted] ("unsupported properties format version").
+const propertiesFormatVersion uint32 = 3
+
+// propertiesFormatVersionTemporal is the version written from rmp #3186 until rmp
+// #2048, still read. It differs from the current version only in never holding a
+// PropPoint.
+const propertiesFormatVersionTemporal uint32 = 2
 
 // propertiesFormatVersionTagged is the version written before rmp #3186, still
 // read. A temporal in it is a PropString whose first byte tags its kind, which
@@ -834,6 +844,9 @@ func encodePropertyValue(v lpg.PropertyValue) ([]byte, error) {
 	case lpg.PropTemporal:
 		t, _ := v.Temporal()
 		return t.AppendBinary(nil)
+	case lpg.PropPoint:
+		p, _ := v.Point()
+		return p.AppendBinary(nil)
 	default:
 		return nil, fmt.Errorf("snapshot: unknown property kind %d", v.Kind())
 	}
@@ -996,6 +1009,16 @@ func encodePropertyValueInto(a *propValueArena, v lpg.PropertyValue) ([]byte, er
 		b := a.reserve(len(enc))
 		copy(b, enc)
 		return b, nil
+	case lpg.PropPoint:
+		p, _ := v.Point()
+		var scratch [32]byte
+		enc, err := p.AppendBinary(scratch[:0])
+		if err != nil {
+			return nil, err
+		}
+		b := a.reserve(len(enc))
+		copy(b, enc)
+		return b, nil
 	default:
 		return nil, fmt.Errorf("snapshot: unknown property kind %d", v.Kind())
 	}
@@ -1087,7 +1110,7 @@ func readPropertiesKeys(br *bufio.Reader) (keys []string, legacyTags bool, err e
 	if err := binary.Read(br, binary.LittleEndian, &version); err != nil {
 		return nil, false, fmt.Errorf("%w: %w", ErrPropertiesCorrupted, err)
 	}
-	if version != propertiesFormatVersion && version != propertiesFormatVersionTagged {
+	if version != propertiesFormatVersion && version != propertiesFormatVersionTemporal && version != propertiesFormatVersionTagged {
 		return nil, false, fmt.Errorf("%w: unsupported properties format version %d",
 			ErrPropertiesCorrupted, version)
 	}
@@ -1331,7 +1354,7 @@ func readEdgePropRecord(br *bufio.Reader, out *EdgePropertyEntry, keyCount uint6
 func validKind(k lpg.PropertyKind) bool {
 	switch k {
 	case lpg.PropString, lpg.PropInt64, lpg.PropFloat64,
-		lpg.PropBool, lpg.PropTime, lpg.PropBytes, lpg.PropList, lpg.PropTemporal:
+		lpg.PropBool, lpg.PropTime, lpg.PropBytes, lpg.PropList, lpg.PropTemporal, lpg.PropPoint:
 		return true
 	}
 	return false
@@ -1409,6 +1432,12 @@ func decodePropertyValue(kind lpg.PropertyKind, raw []byte) (lpg.PropertyValue, 
 			return lpg.PropertyValue{}, fmt.Errorf("%w: %w", ErrPropertiesCorrupted, err)
 		}
 		return lpg.TemporalValue(t), nil
+	case lpg.PropPoint:
+		var p lpg.Point
+		if err := p.UnmarshalBinary(raw); err != nil {
+			return lpg.PropertyValue{}, fmt.Errorf("%w: %w", ErrPropertiesCorrupted, err)
+		}
+		return lpg.PointValue(p), nil
 	}
 	return lpg.PropertyValue{}, fmt.Errorf("%w: decode unknown kind %d", ErrPropertiesCorrupted, kind)
 }

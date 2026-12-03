@@ -24,19 +24,20 @@ frames, and the first writable open migrates it.
 
 Each frame is a header followed by `length` payload bytes. Three versions exist.
 
-### Versions 3 (written) and 2 (read only)
+### Versions 4 (written), 3 and 2 (read only)
 
-Both use the same 36-byte header; they differ only in what the payload means.
-In a version-3 frame a property string is always a string and a temporal is a
-`PropTemporal` value (rmp #3186). In a version-2 frame a temporal may be stored
-as a string whose first byte tags its kind (`0x01` Date … `0x06` Duration);
-recovery converts such a string to the temporal it encodes. A build that
-predates version 3 refuses a version-3 frame with `ErrUnsupportedVersion`.
+All three use the same 36-byte header; they differ only in what the payload
+means. A version-4 frame may carry a `PropPoint` value (rmp #2048). In a
+version-3 or version-4 frame a property string is always a string and a temporal
+is a `PropTemporal` value (rmp #3186). In a version-2 frame a temporal may be
+stored as a string whose first byte tags its kind (`0x01` Date … `0x06`
+Duration); recovery converts such a string to the temporal it encodes. A build
+that predates a version refuses its frames with `ErrUnsupportedVersion`.
 
 | Offset | Field | Size | Meaning |
 |---|---|---|---|
 | 0 | magic | 4 | ASCII `GGWA`. |
-| 4 | version | 2 | `3`, or `2` in logs written before rmp #3186. |
+| 4 | version | 2 | `4`; `3` in logs written from rmp #3186 until rmp #2048; `2` in logs written before rmp #3186. |
 | 6 | flags | 2 | Reserved, `0`. |
 | 8 | length | 4 | Payload length; at most 1 GiB. |
 | 12 | pos | 8 | Logical position: the number of frame bytes the log held before this frame. Never reset, independent of segments. |

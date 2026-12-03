@@ -83,7 +83,13 @@ func TestTemporalFromStruct_RefusesMalformed(t *testing.T) {
 		name string
 		s    packstream.Struct
 	}{
-		{"point 2D", packstream.Struct{Tag: 0x58, Fields: []packstream.Value{int64(7203), 1.0, 2.0}}},
+		{"point 2D: 3D SRID", packstream.Struct{Tag: tagPoint2D, Fields: []packstream.Value{int64(9157), 1.0, 2.0}}},
+		{"point 3D: 2D SRID", packstream.Struct{Tag: tagPoint3D, Fields: []packstream.Value{int64(4326), 1.0, 2.0, 3.0}}},
+		{"point: unknown SRID", packstream.Struct{Tag: tagPoint2D, Fields: []packstream.Value{int64(1234), 1.0, 2.0}}},
+		{"point: integer coordinate", packstream.Struct{Tag: tagPoint2D, Fields: []packstream.Value{int64(7203), int64(1), 2.0}}},
+		{"point: float SRID", packstream.Struct{Tag: tagPoint2D, Fields: []packstream.Value{7203.0, 1.0, 2.0}}},
+		{"point 3D: three fields", packstream.Struct{Tag: tagPoint3D, Fields: []packstream.Value{int64(9157), 1.0, 2.0}}},
+		{"unknown tag", packstream.Struct{Tag: 0x01, Fields: []packstream.Value{int64(1)}}},
 		{"date: no field", packstream.Struct{Tag: tagDate}},
 		{"date: string field", packstream.Struct{Tag: tagDate, Fields: []packstream.Value{"1"}}},
 		{"date: epoch day overflows seconds", packstream.Struct{Tag: tagDate, Fields: []packstream.Value{int64(1) << 62}}},
@@ -102,17 +108,20 @@ func TestTemporalFromStruct_RefusesMalformed(t *testing.T) {
 	}
 }
 
-// TestDecodeTemporalParams_Nested pins the in-place rewrite at every depth and
-// that a non-temporal Struct is left untouched.
+// TestDecodeTemporalParams_Nested pins the in-place rewrite at every depth, that
+// a Point Struct becomes an expr.PointValue (rmp #2048), and that a Struct of an
+// unknown tag is left untouched.
 func TestDecodeTemporalParams_Nested(t *testing.T) {
 	t.Parallel()
 	date := packstream.Struct{Tag: tagDate, Fields: []packstream.Value{int64(18428)}} // 2020-06-15
 	point := packstream.Struct{Tag: 0x58, Fields: []packstream.Value{int64(7203), 1.0, 2.0}}
+	other := packstream.Struct{Tag: 0x01, Fields: []packstream.Value{int64(1)}}
 	params := map[string]packstream.Value{
 		"top":   date,
 		"list":  []packstream.Value{int64(1), date},
 		"map":   map[string]packstream.Value{"d": date, "l": []packstream.Value{date}},
 		"point": point,
+		"other": other,
 	}
 	decodeTemporalParams(params)
 	want := expr.NewDate(2020, 6, 15)
@@ -127,8 +136,11 @@ func TestDecodeTemporalParams_Nested(t *testing.T) {
 			t.Errorf("position %d: %v (%T), want %v", i, g, g, want)
 		}
 	}
-	if !reflect.DeepEqual(params["point"], point) {
-		t.Errorf("point Struct was changed to %v", params["point"])
+	if params["point"] != (expr.PointValue{SRID: 7203, X: 1, Y: 2}) {
+		t.Errorf("point Struct decoded to %v (%T), want point({srid:7203, x:1.0, y:2.0})", params["point"], params["point"])
+	}
+	if !reflect.DeepEqual(params["other"], other) {
+		t.Errorf("a Struct of an unknown tag was changed to %v", params["other"])
 	}
 }
 
@@ -167,21 +179,31 @@ func TestHandleRun_TemporalParameterRoundTrip(t *testing.T) {
 	}
 }
 
-// TestHandleRun_PointParameterStillTypeError pins AC3 on the wire: a spatial
-// Struct is not a temporal, so it is still refused as a client type error.
-func TestHandleRun_PointParameterStillTypeError(t *testing.T) {
+// TestHandleRun_PointParameterRoundTrip: since rmp #2048 a Point2D or Point3D
+// parameter binds as a point and is returned as the same structure. (Before, a
+// spatial Struct was refused as a client type error.)
+func TestHandleRun_PointParameterRoundTrip(t *testing.T) {
 	t.Parallel()
-	sess := newReadySession(t)
-	msgs, err := sess.HandleMessage(context.Background(), &proto.Run{
-		Query:      "RETURN $p AS p",
-		Parameters: map[string]packstream.Value{"p": packstream.Struct{Tag: 0x58, Fields: []packstream.Value{int64(7203), 1.0, 2.0}}},
-		Extra:      map[string]packstream.Value{},
-	})
-	if err != nil {
-		t.Fatalf("RUN: %v", err)
-	}
-	f, ok := msgs[0].(*proto.Failure)
-	if !ok || f.Code != "Neo.ClientError.Statement.TypeError" {
-		t.Fatalf("RUN with a Point parameter: %#v, want Neo.ClientError.Statement.TypeError", msgs[0])
+	for _, sent := range []packstream.Struct{
+		{Tag: tagPoint2D, Fields: []packstream.Value{int64(4326), 12.5, 55.25}},
+		{Tag: tagPoint3D, Fields: []packstream.Value{int64(4979), 12.5, 55.25, 100.0}},
+	} {
+		sess := newReadySession(t)
+		msgs, err := sess.HandleMessage(context.Background(), &proto.Run{
+			Query:      "RETURN $p AS p",
+			Parameters: map[string]packstream.Value{"p": sent},
+			Extra:      map[string]packstream.Value{},
+		})
+		if err != nil || !isSuccess(msgs) {
+			t.Fatalf("RUN with %v: msgs=%#v err=%v", sent, msgs, err)
+		}
+		msgs, err = sess.HandleMessage(context.Background(), &proto.Pull{N: -1, QID: -1})
+		if err != nil {
+			t.Fatalf("PULL: %v", err)
+		}
+		rec, ok := msgs[0].(*proto.Record)
+		if !ok || len(rec.Data) != 1 || !reflect.DeepEqual(rec.Data[0], sent) {
+			t.Fatalf("PULL: %#v, want one RECORD holding %#v", msgs[0], sent)
+		}
 	}
 }

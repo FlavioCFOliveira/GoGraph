@@ -30,13 +30,15 @@ var Magic = [4]byte{'G', 'G', 'W', 'A'}
 // version differs in what the PAYLOAD means: from version 3 (rmp #3186) a
 // property string in a frame is always a string, and a temporal is a
 // lpg.PropTemporal. A frame of an earlier version may carry a temporal as a
-// tagged string, which recovery converts (lpg.UpgradeLegacyTagged).
+// tagged string, which recovery converts (lpg.UpgradeLegacyTagged). Version 4
+// (rmp #2048) adds the lpg.PropPoint property kind; a version-3 frame never
+// carries one, and is read unchanged.
 //
 // Readers accept every version <= CurrentVersion, so a fresh build replays the
 // logs of previous releases. A build that predates a version refuses its frames
 // with [ErrUnsupportedVersion]: an older binary does not open a log a newer one
 // has written to.
-const CurrentVersion uint16 = 3
+const CurrentVersion uint16 = 4
 
 // PositionedVersion is the first frame version with the 36-byte header of
 // [HeaderSizeV2] (position, predecessor distance and store id). Every version
@@ -65,9 +67,10 @@ func headerSizeFor(v uint16) int {
 	switch v {
 	case LegacyVersion:
 		return HeaderSize
-	case PositionedVersion, CurrentVersion:
-		return HeaderSizeV2
 	default:
+		if v >= PositionedVersion && v <= CurrentVersion {
+			return HeaderSizeV2
+		}
 		return 0
 	}
 }
@@ -188,7 +191,7 @@ type Frame struct {
 // number of bytes written and any underlying writer error.
 //
 // A Frame whose Version is 0 or [LegacyVersion] is written in the legacy
-// 14-byte layout; a Frame whose Version is [PositionedVersion] or [CurrentVersion] is written in the
+// 14-byte layout; a Frame whose Version is from [PositionedVersion] to [CurrentVersion] is written in the
 // 36-byte layout with its Pos, PrevLen and StoreID. Any other version is
 // refused with [ErrUnsupportedVersion]. The [Writer] always writes
 // [CurrentVersion] frames; the legacy layout exists so fixtures of logs
@@ -220,9 +223,10 @@ func encodeBounded(w io.Writer, f Frame, limit int) (int, error) {
 	switch f.Version {
 	case 0, LegacyVersion:
 		return encodeLegacy(w, f.Payload)
-	case PositionedVersion, CurrentVersion:
-		return encodeV2(w, f.Version, f.Payload, f.Pos, f.PrevLen, f.StoreID)
 	default:
+		if f.Version >= PositionedVersion && f.Version <= CurrentVersion {
+			return encodeV2(w, f.Version, f.Payload, f.Pos, f.PrevLen, f.StoreID)
+		}
 		metrics.IncCounter("store.wal.Encode.errors", 1)
 		return 0, ErrUnsupportedVersion
 	}

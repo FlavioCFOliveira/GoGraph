@@ -720,6 +720,11 @@ func evalProperty(n *ast.Property, row RowContext, st *evalCallState, params map
 			return v, nil
 		}
 		return Null, nil
+	case PointValue:
+		if v, ok := pointAccessor(r, n.Key); ok {
+			return v, nil
+		}
+		return Null, nil
 	case IntegerValue, FloatValue:
 		// The parser reconstructs float literals like `1.0` from an
 		// IntLiteral atom followed by a numeric Name accessor; very

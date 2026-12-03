@@ -10840,6 +10840,8 @@ func exprValueToLPGProp(v expr.Value) (lpg.PropertyValue, bool) {
 	case expr.DateValue, expr.LocalDateTimeValue, expr.DateTimeValue,
 		expr.LocalTimeValue, expr.TimeValue, expr.DurationValue:
 		return temporalprop.Property(val)
+	case expr.PointValue:
+		return lpg.PointValue(lpg.Point{SRID: val.SRID, X: val.X, Y: val.Y, Z: val.Z}), true
 	case expr.ListValue:
 		elems := make([]lpg.PropertyValue, 0, len(val))
 		for _, el := range val {
@@ -16168,6 +16170,10 @@ func lpgPropToExpr(pv lpg.PropertyValue) expr.Value {
 	case lpg.PropTemporal:
 		if t, ok := pv.Temporal(); ok {
 			return temporalprop.ToExpr(t)
+		}
+	case lpg.PropPoint:
+		if p, ok := pv.Point(); ok {
+			return expr.PointValue{SRID: p.SRID, X: p.X, Y: p.Y, Z: p.Z}
 		}
 	case lpg.PropInt64:
 		if i, ok := pv.Int64(); ok {

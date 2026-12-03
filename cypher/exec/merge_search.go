@@ -497,6 +497,10 @@ func mergePropValueEquals(a, b lpg.PropertyValue) bool {
 			av, _ := a.Temporal()
 			bv, _ := b.Temporal()
 			return av == bv
+		case lpg.PropPoint:
+			av, _ := a.Point()
+			bv, _ := b.Point()
+			return av == bv
 		case lpg.PropList:
 			ae, _ := a.List()
 			be, _ := b.List()

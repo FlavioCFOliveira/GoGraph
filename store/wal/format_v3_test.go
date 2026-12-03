@@ -8,18 +8,18 @@ import (
 	"testing"
 )
 
-// TestFrameVersions_3186 pins the frame versions after rmp #3186: the writer
-// emits version 3; versions 2 and 3 share the 36-byte header and both decode
-// with their version reported, so recovery can tell a pre-#3186 frame (whose
-// tagged strings it converts) from a current one; a version newer than this
-// build knows is refused with ErrUnsupportedVersion — which is exactly how a
-// build that predates version 3 refuses a version-3 frame.
+// TestFrameVersions_3186 pins the frame versions after rmp #3186 and rmp #2048:
+// the writer emits version 4; versions 2, 3 and 4 share the 36-byte header and
+// all decode with their version reported, so recovery can tell a pre-#3186
+// frame (whose tagged strings it converts) from a later one; a version newer
+// than this build knows is refused with ErrUnsupportedVersion — which is
+// exactly how a build that predates a version refuses its frames.
 func TestFrameVersions_3186(t *testing.T) {
 	t.Parallel()
-	if CurrentVersion != 3 || PositionedVersion != 2 {
-		t.Fatalf("CurrentVersion %d, PositionedVersion %d; want 3 and 2", CurrentVersion, PositionedVersion)
+	if CurrentVersion != 4 || PositionedVersion != 2 {
+		t.Fatalf("CurrentVersion %d, PositionedVersion %d; want 4 and 2", CurrentVersion, PositionedVersion)
 	}
-	for _, v := range []uint16{PositionedVersion, CurrentVersion} {
+	for _, v := range []uint16{PositionedVersion, 3, CurrentVersion} {
 		var buf bytes.Buffer
 		f := Frame{Version: v, Payload: []byte("payload"), Pos: 40, PrevLen: 4, StoreID: 7}
 		n, err := Encode(&buf, f)
@@ -35,7 +35,7 @@ func TestFrameVersions_3186(t *testing.T) {
 		}
 	}
 
-	// A version-4 frame with a valid CRC: refused before the payload is read.
+	// A version-5 frame with a valid CRC: refused before the payload is read.
 	var hdr [HeaderSizeV2]byte
 	payload := []byte("x")
 	putHeaderV2(&hdr, CurrentVersion+1, uint32(len(payload)), 0, 0, 1, crc32.Update(0, castagnoli, payload))

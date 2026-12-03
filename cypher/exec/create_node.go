@@ -135,6 +135,8 @@ func exprScalarToProperty(v expr.Value) (lpg.PropertyValue, error) {
 	case expr.DateValue, expr.LocalDateTimeValue, expr.DateTimeValue,
 		expr.LocalTimeValue, expr.TimeValue, expr.DurationValue:
 		return temporalProp(x), nil
+	case expr.PointValue:
+		return lpg.PointValue(lpg.Point{SRID: x.SRID, X: x.X, Y: x.Y, Z: x.Z}), nil
 	case expr.ListValue, expr.MapValue:
 		return lpg.PropertyValue{}, ErrNestedPropertyValue
 	case expr.NodeValue, *expr.LazyNodeValue, expr.RelationshipValue, *expr.LazyRelationshipValue, expr.PathValue:

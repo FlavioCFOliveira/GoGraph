@@ -156,6 +156,14 @@ meaning: a `string` value with such a first byte whose text parses as the tagged
 kind is imported as the temporal. The writer therefore exports a genuine string
 with such a first byte as kind `rawstring`, which is always imported as a string.
 
+## Point property values
+
+A point property (`PropPoint`) is exported as `<srid>;<x>;<y>` or
+`<srid>;<x>;<y>;<z>`, each coordinate in Go's shortest round-tripping float form,
+for example `4326;12.994341;55.611784`: JSON Lines writes it with kind `point`,
+GraphML with `attr.type="point"`. Both readers parse it back to the same value
+(rmp #2048).
+
 ## List property value limits
 
 Both encoders serialise a list (`PropList`) property as a JSON array of

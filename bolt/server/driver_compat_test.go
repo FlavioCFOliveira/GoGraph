@@ -84,12 +84,13 @@ type checkResult struct {
 //     so ResultSummary.Plan() and Profile() are populated.
 //   - 31/37 — after #2200 decoded inbound temporal Structs into expr temporals before
 //     binding, so a temporal PARAMETER round-trips.
+//   - 32/37 — after #2048 added the POINT type and decoded inbound Point2D/Point3D
+//     Structs into expr.PointValue, so a Point2D PARAMETER round-trips.
 //
-// The 5 remaining failures and 1 degraded result, each a known gap with a cause:
+// The 4 remaining failures and 1 degraded result, each a known gap with a cause:
 //
-//   - Point2D / []byte PARAMETER round-trips — cypher.BindParams rejects a spatial
-//     packstream.Struct and []uint8: inbound spatial values and Bolt Bytes have no
-//     expr value kind.
+//   - []byte PARAMETER round-trip — cypher.BindParams rejects []uint8: Bolt Bytes
+//     has no expr value kind.
 //   - ResultSummary.StatementType — the server never sends the `type` metadata field.
 //   - SHOW TRANSACTIONS — the DDL parser has no SHOW TRANSACTIONS form (the operator
 //     API added in #2176 is reachable another way).
@@ -108,7 +109,7 @@ type checkResult struct {
 //     nothing, which is the property that matters.
 //
 // Raise this whenever a check is fixed. Never lower it.
-const compatPassFloor = 31
+const compatPassFloor = 32
 
 // runCheck evaluates one check, converting a panic into a FAIL so a driver-side panic
 // (which the audit hit on ResultSummary.Database().Name()) is a recorded incompatibility

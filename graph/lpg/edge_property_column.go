@@ -904,7 +904,8 @@ func (c *edgePropCols) slotKind(keyID PropertyKeyID, slot int) (PropertyKind, bo
 // columnar storage kind reads back, through the Cypher property-materialisation
 // path, as a NON-NULL value. It is the single congruence table behind
 // [Graph.EdgeHasProperty]: it must agree exactly with cypher.lpgPropToExpr,
-// which maps {PropString, PropInt64, PropFloat64, PropBool, PropList} — and the
+// which maps {PropString, PropInt64, PropFloat64, PropBool, PropList,
+// PropTemporal, PropPoint} — and the
 // internal dateKind column, whose tagged string round-trips to a native Cypher
 // Date — to non-null values, and every other kind (PropTime, PropBytes) to Null.
 //
@@ -914,7 +915,7 @@ func (c *edgePropCols) slotKind(keyID PropertyKeyID, slot int) (PropertyKind, bo
 // through Cypher and so must report ABSENT here, exactly as the value path would.
 func kindMapsToNonNullCypher(kind PropertyKind) bool {
 	switch kind {
-	case PropString, PropInt64, PropFloat64, PropBool, PropList, PropTemporal, dateKind:
+	case PropString, PropInt64, PropFloat64, PropBool, PropList, PropTemporal, PropPoint, dateKind:
 		return true
 	default: // PropTime, PropBytes, and any future null-mapping kind.
 		return false

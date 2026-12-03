@@ -358,6 +358,14 @@ func encodePropertyValueDepth(pv lpg.PropertyValue, depth int) (kind, value stri
 			return "", "", terr
 		}
 		return "temporal", string(text), nil
+	case lpg.PropPoint:
+		// "<srid>;<x>;<y>[;<z>]" (rmp #2048).
+		p, _ := pv.Point()
+		text, perr := p.MarshalText()
+		if perr != nil {
+			return "", "", perr
+		}
+		return "point", string(text), nil
 	case lpg.PropInt64:
 		i, _ := pv.Int64()
 		return "int64", strconv.FormatInt(i, 10), nil
