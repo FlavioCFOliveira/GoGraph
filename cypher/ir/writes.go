@@ -717,6 +717,15 @@ func (t *translator) setClause(s *ast.Set, child LogicalPlan) (LogicalPlan, erro
 			plan = NewSetPropertyExpr(entityVar, prop.Key, item.Value.String(), item.Value, plan)
 			continue
 		}
+		if sub, ok := item.Target.(*ast.SubscriptExpr); ok {
+			// SET e[key] = value (rmp #3223): merge the one-entry map
+			// {key: value}, a null value removing the property as SET e.k =
+			// null does.
+			var entityVar string
+			entityVar, plan = t.bindWriteReceiver(sub.Expr, plan)
+			plan = NewSetAllPropertiesFromExpr(entityVar, dynamicPropertyEntry(sub.Index, item.Value), false, plan)
+			continue
+		}
 		// Whole-entity assignment: `SET n = …` (replace) or `SET n += …` (merge).
 		entityVar := item.Target.String()
 		isReplace := item.Operator == "="
@@ -748,6 +757,24 @@ func (t *translator) bindWriteReceiver(receiver ast.Expression, plan LogicalPlan
 	name := t.freshAnonVar()
 	list := &ast.ListLiteral{Elements: []ast.Expression{receiver}}
 	return name, NewUnwindExpr(list.String(), list, name, plan)
+}
+
+// dynamicPropertyEntryFunction is the name of the internal function call the
+// translator emits for a dynamic-key SET or REMOVE target, `SET n[key] = value`
+// / `REMOVE n[key]` (rmp #3223, the Neo4j 5.24 extension: "the dynamically
+// calculated key must evaluate to a STRING value", Neo4j Cypher Manual 5, SET
+// and REMOVE). The call's two arguments are the key and the value; the physical
+// builder evaluates it per row to the one-entry map {key: value}, raising
+// InvalidArgumentType for a key that is not a STRING, and the map is merged
+// into the target as `SET n += {…}` merges, a null value removing the key. It
+// is not a registered function: the scope analyser rejects it in a query, so
+// only the translator can produce it.
+const dynamicPropertyEntryFunction = "__dynamic_property_entry"
+
+// dynamicPropertyEntry builds the [dynamicPropertyEntryFunction] call for key
+// and value.
+func dynamicPropertyEntry(key, value ast.Expression) ast.Expression {
+	return &ast.FunctionInvocation{Name: dynamicPropertyEntryFunction, Args: []ast.Expression{key, value}}
 }
 
 // newSetAllForValue produces the correct SetAllProperties shape for the given
@@ -799,11 +826,18 @@ func (t *translator) removeClause(r *ast.Remove, child LogicalPlan) (LogicalPlan
 			plan = NewRemoveLabels(entityVar, labels, plan)
 			continue
 		}
-		if prop, ok := item.Target.(*ast.Property); ok {
+		switch tgt := item.Target.(type) {
+		case *ast.Property:
 			var entityVar string
-			entityVar, plan = t.bindWriteReceiver(prop.Receiver, plan)
-			plan = NewRemoveProperty(entityVar, prop.Key, plan)
-		} else {
+			entityVar, plan = t.bindWriteReceiver(tgt.Receiver, plan)
+			plan = NewRemoveProperty(entityVar, tgt.Key, plan)
+		case *ast.SubscriptExpr:
+			// REMOVE e[key] (rmp #3223): merging {key: null} removes the
+			// property, as REMOVE e.k does.
+			var entityVar string
+			entityVar, plan = t.bindWriteReceiver(tgt.Expr, plan)
+			plan = NewSetAllPropertiesFromExpr(entityVar, dynamicPropertyEntry(tgt.Index, &ast.NullLiteral{}), false, plan)
+		default:
 			plan = NewRemoveProperty(item.Target.String(), "", plan)
 		}
 	}

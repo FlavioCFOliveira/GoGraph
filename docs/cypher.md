@@ -489,6 +489,29 @@ MATCH (n {name: 'Alice'})
 SET   n:Employee
 ```
 
+The target of a property `SET` is any expression that evaluates to a node or
+a relationship, followed by a property lookup, as openCypher's
+`<set property item>` allows — for example `SET l[0].age = 31` or
+`SET m.person.age = 31`. A target that evaluates to `null` makes the item a
+no-op; any other non-entity value raises `InvalidArgumentType`.
+
+**Dynamic property keys** (a Neo4j 5.24 extension, not openCypher): a target
+ending in a subscript sets the property whose name the subscript computes per
+row. The key must evaluate to a `STRING`; any other value, `null` included,
+raises `InvalidArgumentType`. Setting a dynamic key to `null` removes that
+property.
+
+```cypher
+MATCH (n:Person {name: 'Alice'})
+SET   n['nick' + 'name'] = 'Al'
+
+WITH  'age' AS key
+MATCH (n:Person {name: 'Alice'})
+SET   n[key] = 32
+```
+
+The key may be any expression, a parameter included: `SET n[$key] = $value`.
+
 ### REMOVE
 
 Removes a property or a label from a node.
@@ -502,6 +525,16 @@ REMOVE n.age
 MATCH (n:Employee {name: 'Alice'})
 REMOVE n:Employee
 ```
+
+As with `SET`, the target of a property `REMOVE` may be any expression that
+evaluates to a node or a relationship, followed by a property lookup
+(`REMOVE l[0].age`), and a dynamic key removes the property it names
+(`REMOVE n['age']`, Neo4j 5.24 extension). The key must evaluate to a
+`STRING`; a `null` target makes the item a no-op.
+
+Within one statement, a read after a write sees the write, including through
+a node value held in a list or a map: after `SET l[0].age = 32`, `l[0].age`
+and `[x IN l | x.age]` return the new value.
 
 ### DELETE / DETACH DELETE
 

@@ -158,6 +158,19 @@ re-applied after any upstream refresh:
   those offsets (`Atom`'s decision 70 → 74, every pinned state +15).
   `removeItem` is unchanged.
 
+- **REMOVE property target and dynamic keys** (rmp #3221, rmp #3223) —
+  `removeItem`'s second alternative is
+  `atom (DOT name | LBRACK (expression? RANGE expression? | expression) RBRACK)*`,
+  openCypher's <remove property item> (a <postfix expression>, `677cbafa`), so
+  `REMOVE l[0].q` parses; it was `propertyExpression`. `setItem`'s first
+  alternative takes one or more postfix operators instead of ending in
+  `DOT name`, so a target may also end in a single-index subscript: the Neo4j
+  5.24 dynamic-key form `SET n['k'] = v` / `REMOVE n['k']`. The visitor rejects a
+  target ending in a slice. ATN state numbers moved by **+16** and
+  `AdaptivePredict` decision numbers by **+5** in every rule after
+  `removeItem`; `gen-patches.patch` was regenerated with those offsets
+  (`Atom`'s decision 74 → 79).
+
 ## How to update
 
 1. Identify the new commit hash:

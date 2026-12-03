@@ -783,60 +783,18 @@ func (v *visitor) VisitSetItem(ctx *gen.SetItemContext) interface{} {
 	item := &ast.SetItem{Pos: positionOf(ctx), EndPos: endPositionOf(ctx)}
 
 	// Form 1: property = expr. The target is the atom followed by property
-	// lookups, subscripts and slices, ending in a property lookup — openCypher
-	// 677cbafa <set property item> `<postfix expression> = <value expression>`
-	// (rmp #3220). The children are folded in source order exactly as
-	// [visitor.applyPostfixOperators] folds them; the expression after ASSIGN is
-	// the right-hand side.
+	// lookups, subscripts and slices — openCypher 677cbafa <set property item>
+	// `<postfix expression> = <value expression>` (rmp #3220) — ending in a
+	// property lookup, or in a single-index subscript for the dynamic-key form
+	// `SET n['k'] = 1` (rmp #3223). The expression after ASSIGN is the
+	// right-hand side.
 	if at := ctx.Atom(); at != nil {
-		r := v.visit(at)
-		if err := firstError(r); err != nil {
-			return err
+		tgt, rhs, serr := v.foldWriteTarget(ctx, at, ctx.GetChildren(), "setItem")
+		if serr != nil {
+			return serr
 		}
-		tgt, err := asExpr(r)
-		if err != nil {
-			return &SemaError{Rule: "setItem", Pos: positionOf(ctx), Message: err.Error()}
-		}
-		var (
-			inBracket, isSlice, afterAssign bool
-			first, second, rhs              ast.Expression
-		)
-		pos := positionOf(ctx)
-		for _, child := range ctx.GetChildren() {
-			switch c := child.(type) {
-			case antlr.TerminalNode:
-				switch c.GetSymbol().GetTokenType() {
-				case gen.CypherParserLBRACK:
-					inBracket, isSlice, first, second = true, false, nil, nil
-				case gen.CypherParserRANGE:
-					isSlice = true
-				case gen.CypherParserRBRACK:
-					end := endPositionOfToken(c.GetSymbol())
-					if isSlice {
-						tgt = &ast.SliceExpr{Pos: pos, EndPos: end, Expr: tgt, From: first, To: second}
-					} else {
-						tgt = &ast.SubscriptExpr{Pos: pos, EndPos: end, Expr: tgt, Index: first}
-					}
-					inBracket = false
-				case gen.CypherParserASSIGN:
-					afterAssign = true
-				}
-			case gen.IExpressionContext:
-				e, eerr := asExpr(v.visit(c))
-				if eerr != nil {
-					return &SemaError{Rule: "setItem", Pos: positionOf(ctx), Message: eerr.Error()}
-				}
-				switch {
-				case afterAssign:
-					rhs = e
-				case isSlice:
-					second = e
-				case inBracket:
-					first = e
-				}
-			case gen.INameContext:
-				tgt = &ast.Property{Pos: pos, EndPos: endPositionOf(ctx), Receiver: tgt, Key: nameText(c)}
-			}
+		if err := checkWriteTargetShape(tgt, false); err != "" {
+			return &SemaError{Rule: "setItem", Pos: positionOf(ctx), Message: err}
 		}
 		if rhs == nil {
 			return unsupported(ctx, "setItem", "missing right-hand side")
@@ -921,11 +879,17 @@ func (v *visitor) VisitRemoveSt(ctx *gen.RemoveStContext) interface{} {
 func (v *visitor) VisitRemoveItem(ctx *gen.RemoveItemContext) interface{} {
 	item := &ast.RemoveItem{Pos: positionOf(ctx), EndPos: endPositionOf(ctx)}
 
-	// Property removal: propertyExpression
-	if pe := ctx.PropertyExpression(); pe != nil {
-		tgt, err := v.visitPropertyExpression(pe)
-		if err != nil {
-			return err
+	// Property removal: openCypher 677cbafa <remove property item>, a postfix
+	// expression (rmp #3221), ending in a property lookup or, for the dynamic-key
+	// form `REMOVE n['k']`, a single-index subscript (rmp #3223). A bare atom
+	// keeps its earlier meaning.
+	if at := ctx.Atom(); at != nil {
+		tgt, _, serr := v.foldWriteTarget(ctx, at, ctx.GetChildren(), "removeItem")
+		if serr != nil {
+			return serr
+		}
+		if err := checkWriteTargetShape(tgt, true); err != "" {
+			return &SemaError{Rule: "removeItem", Pos: positionOf(ctx), Message: err}
 		}
 		item.Target = tgt
 		return item
@@ -941,6 +905,83 @@ func (v *visitor) VisitRemoveItem(ctx *gen.RemoveItemContext) interface{} {
 		return item
 	}
 	return unsupported(ctx, "removeItem", "unrecognised remove-item form")
+}
+
+// foldWriteTarget builds the target of a SET or REMOVE property item: the atom
+// at, followed by the property lookups, subscripts and slices among children,
+// folded in source order exactly as [visitor.applyPostfixOperators] folds a
+// postfix expression. rhs is the expression after an ASSIGN token, when the
+// item has one.
+func (v *visitor) foldWriteTarget(ctx antlr.ParserRuleContext, at gen.IAtomContext, children []antlr.Tree, rule string) (tgt, rhs ast.Expression, serr *SemaError) {
+	r := v.visit(at)
+	if se := firstError(r); se != nil {
+		return nil, nil, se
+	}
+	tgt, err := asExpr(r)
+	if err != nil {
+		return nil, nil, &SemaError{Rule: rule, Pos: positionOf(ctx), Message: err.Error()}
+	}
+	var (
+		inBracket, isSlice, afterAssign bool
+		first, second                   ast.Expression
+	)
+	pos := positionOf(ctx)
+	for _, child := range children {
+		switch c := child.(type) {
+		case antlr.TerminalNode:
+			switch c.GetSymbol().GetTokenType() {
+			case gen.CypherParserLBRACK:
+				inBracket, isSlice, first, second = true, false, nil, nil
+			case gen.CypherParserRANGE:
+				isSlice = true
+			case gen.CypherParserRBRACK:
+				end := endPositionOfToken(c.GetSymbol())
+				if isSlice {
+					tgt = &ast.SliceExpr{Pos: pos, EndPos: end, Expr: tgt, From: first, To: second}
+				} else {
+					tgt = &ast.SubscriptExpr{Pos: pos, EndPos: end, Expr: tgt, Index: first}
+				}
+				inBracket = false
+			case gen.CypherParserASSIGN:
+				afterAssign = true
+			}
+		case gen.IExpressionContext:
+			e, eerr := asExpr(v.visit(c))
+			if eerr != nil {
+				return nil, nil, &SemaError{Rule: rule, Pos: positionOf(ctx), Message: eerr.Error()}
+			}
+			switch {
+			case afterAssign:
+				rhs = e
+			case isSlice:
+				second = e
+			case inBracket:
+				first = e
+			}
+		case gen.INameContext:
+			tgt = &ast.Property{Pos: pos, EndPos: endPositionOf(ctx), Receiver: tgt, Key: nameText(c)}
+		}
+	}
+	return tgt, rhs, nil
+}
+
+// checkWriteTargetShape returns "" when tgt may be the target of a SET (or,
+// with allowBare, a REMOVE) property item, and the reason otherwise. A target
+// ends in a property lookup or a single-index subscript — the dynamic-key form,
+// whose key is checked to be a STRING per row (rmp #3223). A slice selects a
+// list, not a property. allowBare admits the bare atom REMOVE has always
+// accepted.
+func checkWriteTargetShape(tgt ast.Expression, allowBare bool) string {
+	switch tgt.(type) {
+	case *ast.Property, *ast.SubscriptExpr:
+		return ""
+	case *ast.SliceExpr:
+		return "a SET or REMOVE target must name a property, not a list slice"
+	}
+	if allowBare {
+		return ""
+	}
+	return "a SET target must name a property"
 }
 
 // VisitDeleteSt handles [DETACH] DELETE expr, expr, ….

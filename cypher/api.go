@@ -344,6 +344,9 @@ type buildOpts struct {
 	// that same node back: a node neither builder handles used to bounce
 	// between the two until the goroutine stack overflowed (rmp #3207).
 	writeDeferred ir.LogicalPlan
+	// fresh serves reads of node values nested in lists and maps after this
+	// statement has written them (rmp #3222); nil on the read path.
+	fresh *freshNodeReader
 	// edgeVarMeta maps a relationship variable name (e.g. "r" from
 	// `MATCH (a)-[r:R]->(b)`) to the triplet of schema columns that the Expand
 	// operator places in each output row. Used by buildIRProjection to
@@ -681,6 +684,9 @@ type buildOpts struct {
 // and pattern predicate dispatch are enabled; otherwise the call degrades to
 // [expr.Eval], preserving exact backward compatibility.
 func evalRow(bopts *buildOpts, e ast.Expression, row expr.RowContext, params map[string]expr.Value, reg expr.FunctionRegistry) (expr.Value, error) {
+	if bopts != nil && bopts.fresh != nil {
+		e, reg = bopts.fresh.prepare(e, reg)
+	}
 	if bopts == nil || (bopts.subEval == nil && bopts.patEval == nil) {
 		return expr.Eval(e, row, params, reg)
 	}
@@ -8417,6 +8423,7 @@ func buildPlanWithMutatorFull(
 	// journaled for live forward traversal (rmp #2883), so only they arm it. The
 	// journal belongs to the ADAPTER, not to this bopts: every plan built against
 	// one statement's adapter must share the one journal its writes feed.
+	bopts.fresh = newFreshNodeReader(mutator)
 	switch m := mutator.(type) {
 	case *walMutatorAdapter:
 		if m.eng == nil || !m.eng.disableLiveTraversalForTest {
@@ -10114,6 +10121,12 @@ func buildExprMapEvalFn(
 	schemaCopy = writeEvalRowSchema(schemaCopy, exprAST)
 	relSnap := edgeVarSnapshot(bopts, schemaCopy)
 	mrs := newMutatorRowSchema(schemaCopy)
+	if key, value, ok := dynamicPropertyEntryArgs(exprAST); ok {
+		return func(row exec.Row) (expr.Value, error) {
+			rowCtx := buildRowCtxFromMutator(row, mrs, mutator, scalarSnap, relSnap)
+			return evalDynamicPropertyEntry(bopts, key, value, rowCtx, params, reg)
+		}
+	}
 	return func(row exec.Row) (expr.Value, error) {
 		if exprAST == nil {
 			return expr.Null, nil
@@ -10125,6 +10138,52 @@ func buildExprMapEvalFn(
 		// pattern predicate (rmp #2781).
 		return evalRow(bopts, exprAST, rowCtx, params, reg)
 	}
+}
+
+// dynamicPropertyEntryFunctionName mirrors the cypher/ir translator's internal
+// function name for a dynamic-key SET or REMOVE target (rmp #3223); the two
+// are pinned together by TestDynamicPropertyKeys_3223, which fails when they
+// diverge.
+const dynamicPropertyEntryFunctionName = "__dynamic_property_entry"
+
+// dynamicPropertyEntryArgs reports whether e is the translator's dynamic-key
+// entry call, and returns its key and value expressions.
+func dynamicPropertyEntryArgs(e ast.Expression) (key, value ast.Expression, ok bool) {
+	fi, isCall := e.(*ast.FunctionInvocation)
+	if !isCall || fi.Name != dynamicPropertyEntryFunctionName || len(fi.Namespace) != 0 || len(fi.Args) != 2 {
+		return nil, nil, false
+	}
+	return fi.Args[0], fi.Args[1], true
+}
+
+// evalDynamicPropertyEntry evaluates a dynamic-key SET or REMOVE target's key
+// and value to the one-entry map {key: value} the SetAllProperties operator
+// merges (rmp #3223). The key must be a STRING — "the dynamically calculated
+// key must evaluate to a STRING value" (Neo4j Cypher Manual 5, SET and REMOVE,
+// introduced in 5.24) — so any other kind, null included, is an
+// InvalidArgumentType. A null value removes the property, as `SET n.k = null`
+// does.
+func evalDynamicPropertyEntry(bopts *buildOpts, key, value ast.Expression, rowCtx expr.RowContext, params map[string]expr.Value, reg expr.FunctionRegistry) (expr.Value, error) {
+	k, err := evalRow(bopts, key, rowCtx, params, reg)
+	if err != nil {
+		return nil, err
+	}
+	ks, isString := k.(expr.StringValue)
+	if !isString {
+		kind := "Null"
+		if k != nil && !expr.IsNull(k) {
+			kind = k.Kind().String()
+		}
+		return nil, &expr.EvalError{Msg: "InvalidArgumentType: a dynamic property key must be a String, got " + kind}
+	}
+	v, err := evalRow(bopts, value, rowCtx, params, reg)
+	if err != nil {
+		return nil, err
+	}
+	if v == nil {
+		v = expr.Null
+	}
+	return expr.MapValue{string(ks): v}, nil
 }
 
 // buildMergeSetAllActions builds the per-row whole-entity ON CREATE / ON MATCH
@@ -22486,6 +22545,9 @@ type lpgMutatorAdapter struct {
 	// forward traversals it plans (rmp #2883). Held inline, so a statement pays
 	// nothing for it until a live traversal begins; see [liveTopoLog].
 	liveTopo liveTopoLog
+	// written records that this statement has written a node, so a later read
+	// of a node value nested in a list or map reads its current state (rmp #3222).
+	written writtenNodes
 }
 
 // cs returns the engine's relationship count-store, or nil when the adapter has
@@ -22896,6 +22958,7 @@ func (a *lpgMutatorAdapter) RemoveEdgeByHandle(src, dst string, handle uint64) {
 
 // SetNodeLabel attaches label to n.
 func (a *lpgMutatorAdapter) SetNodeLabel(n, label string) error {
+	a.markNodeWritten(n) // rmp #3222: later reads of nested values see this write
 	if err := lpg.CheckToken("node label", label); err != nil {
 		return err
 	}
@@ -22948,6 +23011,7 @@ func (a *lpgMutatorAdapter) SetNodeLabel(n, label string) error {
 
 // RemoveNodeLabel detaches label from n.
 func (a *lpgMutatorAdapter) RemoveNodeLabel(n, label string) error {
+	a.markNodeWritten(n) // rmp #3222: later reads of nested values see this write
 	if err := lpg.CheckToken("node label", label); err != nil {
 		return err
 	}
@@ -23032,6 +23096,7 @@ func (a *lpgMutatorAdapter) IsTombstoned(id graph.NodeID) bool {
 
 // SetNodeProperty sets the named property on n.
 func (a *lpgMutatorAdapter) SetNodeProperty(n, key string, value lpg.PropertyValue) error {
+	a.markNodeWritten(n) // rmp #3222: later reads of nested values see this write
 	if err := lpg.CheckToken("node property key", key); err != nil {
 		return err
 	}
@@ -23089,6 +23154,7 @@ func (a *lpgMutatorAdapter) SetNodeProperty(n, key string, value lpg.PropertyVal
 
 // DelNodeProperty removes the named property from n.
 func (a *lpgMutatorAdapter) DelNodeProperty(n, key string) error {
+	a.markNodeWritten(n) // rmp #3222: later reads of nested values see this write
 	if err := lpg.CheckToken("node property key", key); err != nil {
 		return err
 	}
@@ -23829,6 +23895,25 @@ type walMutatorAdapter struct {
 	// forward traversals it plans (rmp #2883). Held inline, so a statement pays
 	// nothing for it until a live traversal begins; see [liveTopoLog].
 	liveTopo liveTopoLog
+	// written records that this statement has written a node, so a later read
+	// of a node value nested in a list or map reads its current state (rmp #3222).
+	written writtenNodes
+}
+
+// writtenNodeSet implements writtenNodeSource.
+func (a *lpgMutatorAdapter) writtenNodeSet() *writtenNodes { return &a.written }
+
+// writtenNodeSet implements writtenNodeSource.
+func (a *walMutatorAdapter) writtenNodeSet() *writtenNodes { return &a.written }
+
+// markNodeWritten records that this statement wrote a node.
+func (a *lpgMutatorAdapter) markNodeWritten(string) {
+	a.written.mark()
+}
+
+// markNodeWritten records that this statement wrote a node.
+func (a *walMutatorAdapter) markNodeWritten(string) {
+	a.written.mark()
 }
 
 // constraintReg mirrors [lpgMutatorAdapter.constraintReg].
@@ -24280,6 +24365,7 @@ func (a *walMutatorAdapter) RemoveEdgeByHandle(src, dst string, handle uint64) {
 
 // SetNodeLabel attaches label to n.
 func (a *walMutatorAdapter) SetNodeLabel(n, label string) error {
+	a.markNodeWritten(n) // rmp #3222: later reads of nested values see this write
 	// REJECT AT THE API, BACKSTOP AT THE ENCODER (rmp #2747). A label too long
 	// for the uint16 length prefix its WAL frame reserves is refused HERE, before
 	// the in-memory write, against [txn]'s single definition of the bound.
@@ -24358,6 +24444,7 @@ func (a *walMutatorAdapter) SetNodeLabel(n, label string) error {
 
 // RemoveNodeLabel detaches label from n.
 func (a *walMutatorAdapter) RemoveNodeLabel(n, label string) error {
+	a.markNodeWritten(n) // rmp #3222: later reads of nested values see this write
 	if err := txn.CheckSchemaField("node label", label); err != nil {
 		return err
 	}
@@ -24454,6 +24541,7 @@ func (a *walMutatorAdapter) IsTombstoned(id graph.NodeID) bool {
 
 // SetNodeProperty sets the named property on n.
 func (a *walMutatorAdapter) SetNodeProperty(n, key string, value lpg.PropertyValue) error {
+	a.markNodeWritten(n) // rmp #3222: later reads of nested values see this write
 	// Reject at the API, backstop at the encoder — see
 	// [walMutatorAdapter.SetNodeLabel] (rmp #2747). The uint16-prefixed field
 	// here is the property KEY; the value is uint32-prefixed and bounded at the
@@ -24519,6 +24607,7 @@ func (a *walMutatorAdapter) SetNodeProperty(n, key string, value lpg.PropertyVal
 
 // DelNodeProperty removes the named property from n.
 func (a *walMutatorAdapter) DelNodeProperty(n, key string) error {
+	a.markNodeWritten(n) // rmp #3222: later reads of nested values see this write
 	if err := txn.CheckSchemaField("node property key", key); err != nil {
 		return err
 	}

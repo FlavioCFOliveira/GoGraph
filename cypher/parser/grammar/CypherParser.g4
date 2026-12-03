@@ -163,9 +163,16 @@ removeSt
     : REMOVE removeItem (COMMA removeItem)*
     ;
 
+// The second alternative is openCypher's <remove property item>, a <postfix
+// expression> (opencypher/openCypher 677cbafa, grammar/openCypher.bnf): any
+// sequence of property lookups, subscripts and slices after the atom, so
+// `REMOVE l[0].q` parses (rmp #3221), and `REMOVE n['k']` removes a property
+// named by a key computed per row (rmp #3223, the Neo4j 5.24 dynamic-key form).
+// It used to be `propertyExpression`, property lookups only. The visitor
+// accepts a target ending in a property lookup or a single-index subscript.
 removeItem
     : symbol nodeLabels
-    | propertyExpression
+    | atom (DOT name | LBRACK (expression? RANGE expression? | expression) RBRACK)*
     ;
 
 queryCallSt
@@ -198,13 +205,15 @@ setSt
 
 // The first alternative is openCypher's <set property item>,
 // `<postfix expression> <equals operator> <value expression>` (opencypher/
-// openCypher 677cbafa, grammar/openCypher.bnf): any sequence of property
-// lookups, subscripts and slices after the atom, ending in a property lookup,
-// so `SET l[0].q = 1` parses (rmp #3220). It used to admit property lookups
-// only. The final `DOT name` keeps a bare symbol out of this alternative, so the
-// whole-entity forms below stay unambiguous.
+// openCypher 677cbafa, grammar/openCypher.bnf): one or more property lookups,
+// subscripts and slices after the atom, so `SET l[0].q = 1` parses (rmp #3220).
+// A target ending in a single-index subscript sets a property named by a key
+// computed per row, `SET n['k'] = 1` (rmp #3223, the Neo4j 5.24 dynamic-key
+// form); the visitor rejects a target ending in a slice. Requiring at least one
+// postfix keeps a bare symbol out of this alternative, so the whole-entity forms
+// below stay unambiguous.
 setItem
-    : atom (DOT name | LBRACK (expression? RANGE expression? | expression) RBRACK)* DOT name ASSIGN expression
+    : atom (DOT name | LBRACK (expression? RANGE expression? | expression) RBRACK)+ ASSIGN expression
     | symbol (ASSIGN | ADD_ASSIGN) expression
     | symbol nodeLabels
     ;
