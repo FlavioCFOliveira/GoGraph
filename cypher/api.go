@@ -20045,12 +20045,13 @@ func tryBuildColumnarExpandFilterChain(
 	// carried — collapse the whole chunk chain to row mode, measured at 4.4x the time
 	// and 1640x the allocations of the identical unlabelled query.
 	//
-	// Fusing is exactly equivalent here because a Selection whose child is an
-	// *ir.Expand has no rewrite available to it: every Selection-level rewrite in
-	// buildOperator (hash join, hash/range/key-set index seek, min-label re-anchor)
-	// requires the child to be a scan or an *ir.Apply, so the build would produce
-	// nothing but exec.NewFilter over the Expand — which is precisely what the fused
-	// ColumnarFilter replaces. predsInner holds the peeled predicates in the order
+	// Fusing is exactly equivalent here because, once the relationship index
+	// access path (rmp #2166) is ruled out below, a Selection whose child is an
+	// *ir.Expand has no rewrite available to it: every other Selection-level
+	// rewrite in buildOperator (hash join, hash/range/key-set index seek,
+	// min-label re-anchor) requires the child to be a scan or an *ir.Apply, so the
+	// build would produce nothing but exec.NewFilter over the Expand — which is
+	// precisely what the fused ColumnarFilter replaces. predsInner holds the peeled predicates in the order
 	// the stacked Filters would evaluate them: innermost first.
 	var predsInner []ast.Expression
 	var base ir.LogicalPlan = sel
@@ -20096,6 +20097,12 @@ func tryBuildColumnarExpandFilterChain(
 		if h, _ := bopts.hints.leafHint(v); h != nil {
 			return nil, false, nil
 		}
+	}
+	// A relationship index access path (rmp #2166) outranks the chain, as an
+	// index seek outranks the columnar node chain: it cuts cardinality where the
+	// chain removes a constant factor. The Selection build serves it (rmp #3227).
+	if relIndexPathApplies(sel, idxMgr, params, bopts) {
+		return nil, false, nil
 	}
 	// Pre-check against a hypothetical post-Expand schema that binds ONLY the two
 	// NODE variables — the scan source at column 0 and the far endpoint at column 3
@@ -20305,6 +20312,11 @@ func tryBuildColumnarAggSource(
 			return nil, false, nil
 		}
 		expandArm = exp
+		// The relationship index access path (rmp #2166) outranks the columnar
+		// arm; the Selection build serves it (rmp #3227).
+		if top, ok := plan.(*ir.Selection); ok && relIndexPathApplies(top, idxMgr, params, bopts) {
+			return nil, false, nil
+		}
 	}
 
 	// Pre-check against a hypothetical schema so a non-match never mutates the real

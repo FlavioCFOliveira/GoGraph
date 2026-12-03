@@ -29,6 +29,7 @@ import (
 	"math"
 	"sync/atomic"
 
+	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
@@ -56,8 +57,106 @@ const (
 	relScanType
 )
 
+// relIndexSite is the shape a relationship index access path replaces: sel
+// over zero or more stacked Selections over one Expand over the plan's first
+// leaf. pred is the conjunction of every stacked predicate, sel's included,
+// which is what the index may serve; inner are the stacked Selections below
+// sel, top first, whose filters the seek must re-apply (rmp #3227: a label or
+// property Selection of the far endpoint sits between a WHERE and its Expand,
+// and hid the relationship predicate from the index).
+type relIndexSite struct {
+	ex        *ir.Expand
+	pred      *ir.Selection
+	inner     []*ir.Selection
+	leafLabel string
+}
+
+// matchRelIndexSite recognises a [relIndexSite] under sel, or reports false.
+func matchRelIndexSite(sel *ir.Selection, bopts *buildOpts) (relIndexSite, bool) {
+	if sel.PredicateExpr == nil {
+		return relIndexSite{}, false
+	}
+	var inner []*ir.Selection
+	preds := []ast.Expression{sel.PredicateExpr}
+	cur := sel.Child
+	for {
+		s, ok := cur.(*ir.Selection)
+		if !ok {
+			break
+		}
+		if s.PredicateExpr == nil || (bopts != nil && bopts.seekHint[s]) {
+			return relIndexSite{}, false
+		}
+		inner = append(inner, s)
+		preds = append(preds, s.PredicateExpr)
+		cur = s.Child
+	}
+	ex, ok := cur.(*ir.Expand)
+	if !ok || ex.IntoVar != "" || ex.RelVar == "" || ex.PathVar != "" || len(ex.RelTypes) != 1 ||
+		len(ex.SiblingRelVars) != 0 || ex.Direction == ir.DirectionBoth {
+		return relIndexSite{}, false
+	}
+	leafLabel := ""
+	switch l := ex.Child.(type) {
+	case *ir.AllNodesScan:
+		if l.NodeVar != ex.FromVar {
+			return relIndexSite{}, false
+		}
+	case *ir.NodeByLabelScan:
+		if l.NodeVar != ex.FromVar {
+			return relIndexSite{}, false
+		}
+		leafLabel = l.Label
+	default:
+		return relIndexSite{}, false
+	}
+	pred := sel
+	if len(inner) > 0 {
+		pred = newSel(preds, ex)
+	}
+	return relIndexSite{ex: ex, pred: pred, inner: inner, leafLabel: leafLabel}, true
+}
+
+// planRelIndexSite chooses the access path for site under the #2166 guards (the
+// read-path switch, the planner hints, unresolved instances, the selectivity
+// gate), or reports false.
+func planRelIndexSite(site relIndexSite, idxMgr *index.Manager, params map[string]expr.Value, bopts *buildOpts) (relSeekPlan, int, bool) {
+	if bopts == nil || !bopts.relIndexSeekEnabled || idxMgr == nil {
+		return relSeekPlan{}, -1, false
+	}
+	ex := site.ex
+	// Planner hints (rmp #2165): a hint on the leaf node keeps the leaf; a hint
+	// on the relationship chooses its path (USING INDEX r:T(p) a property seek on
+	// p without the selectivity gate, USING SCAN r:T the LOOKUP type scan, even
+	// under a labelled leaf).
+	if h, _ := bopts.hints.leafHint(ex.FromVar); h != nil {
+		return relSeekPlan{}, -1, false
+	}
+	relHint, relHintIdx := bopts.hints.leafHint(ex.RelVar)
+	if relHint != nil && relHint.label != ex.RelTypes[0] {
+		return relSeekPlan{}, -1, false
+	}
+	plan, ok := chooseRelSeek(idxMgr, ex.RelVar, ex.RelTypes[0], site.leafLabel, site.pred, params, relHint)
+	return plan, relHintIdx, ok
+}
+
+// relIndexPathApplies reports whether a relationship index access path would
+// replace the Expand under sel. The columnar expand chain asks it first and
+// leaves the shape to the Selection build when it does (rmp #3227): the chain
+// is a constant-factor win, the index a cardinality one.
+func relIndexPathApplies(sel *ir.Selection, idxMgr *index.Manager, params map[string]expr.Value, bopts *buildOpts) bool {
+	site, ok := matchRelIndexSite(sel, bopts)
+	if !ok {
+		return false
+	}
+	_, _, ok = planRelIndexSite(site, idxMgr, params, bopts)
+	return ok
+}
+
 // tryBuildRelIndexChild builds the relationship index access path for sel's
-// child, or reports ok=false and builds nothing.
+// child, or reports ok=false and builds nothing. The stacked Selections between
+// sel and the Expand are re-applied above the access path; sel's own filter is
+// the caller's.
 func tryBuildRelIndexChild(
 	sel *ir.Selection,
 	walker nodeWalkerIface,
@@ -70,50 +169,19 @@ func tryBuildRelIndexChild(
 	argByTag map[uint32]*exec.Argument,
 	bopts *buildOpts,
 ) (exec.Operator, bool, error) {
-	if bopts == nil || !bopts.relIndexSeekEnabled || idxMgr == nil || sel.PredicateExpr == nil {
-		return nil, false, nil
-	}
-	ex, ok := sel.Child.(*ir.Expand)
-	if !ok || ex.IntoVar != "" || ex.RelVar == "" || ex.PathVar != "" || len(ex.RelTypes) != 1 ||
-		len(ex.SiblingRelVars) != 0 || ex.Direction == ir.DirectionBoth {
-		return nil, false, nil
-	}
-	leafLabel := ""
-	switch l := ex.Child.(type) {
-	case *ir.AllNodesScan:
-		if l.NodeVar != ex.FromVar {
-			return nil, false, nil
-		}
-	case *ir.NodeByLabelScan:
-		if l.NodeVar != ex.FromVar {
-			return nil, false, nil
-		}
-		leafLabel = l.Label
-	default:
-		return nil, false, nil
-	}
-	if schemaWidth(schema) != 0 {
+	site, ok := matchRelIndexSite(sel, bopts)
+	if !ok || schemaWidth(schema) != 0 {
 		return nil, false, nil
 	}
 	lw, ok := walker.(*lpgNodeWalker)
 	if !ok || lw.g == nil {
 		return nil, false, nil
 	}
-	// Planner hints (rmp #2165): a hint on the leaf node keeps the leaf; a hint
-	// on the relationship chooses its path (USING INDEX r:T(p) a property seek on
-	// p without the selectivity gate, USING SCAN r:T the LOOKUP type scan, even
-	// under a labelled leaf).
-	if h, _ := bopts.hints.leafHint(ex.FromVar); h != nil {
-		return nil, false, nil
-	}
-	relHint, relHintIdx := bopts.hints.leafHint(ex.RelVar)
-	if relHint != nil && relHint.label != ex.RelTypes[0] {
-		return nil, false, nil
-	}
-	plan, ok := chooseRelSeek(idxMgr, ex.RelVar, ex.RelTypes[0], leafLabel, sel, params, relHint)
+	plan, relHintIdx, ok := planRelIndexSite(site, idxMgr, params, bopts)
 	if !ok {
 		return nil, false, nil
 	}
+	ex := site.ex
 	fallback, err := buildOperator(ex, walker, labelSrc, reg, params, schema, idxMgr, procReg, argByTag, bopts)
 	if err != nil {
 		return nil, false, err
@@ -121,7 +189,7 @@ func tryBuildRelIndexChild(
 	if schemaWidth(schema) != 4 {
 		// Not the [a, a, r, b] row the seek emits (an Expand that grew a
 		// stored-direction column): the fallback IS the plain plan.
-		return fallback, true, nil
+		return withInnerFilters(fallback, site.inner, schema, lw, params, reg, bopts), true, nil
 	}
 	cfg := exec.RelIndexScanConfig{
 		Fallback: fallback,
@@ -131,8 +199,8 @@ func tryBuildRelIndexChild(
 		Detail:   plan.detail,
 		Incoming: ex.Direction == ir.DirectionIncoming,
 	}
-	if leafLabel != "" {
-		bitmap := labelBitmapOf(lw.g, leafLabel)
+	if site.leafLabel != "" {
+		bitmap := labelBitmapOf(lw.g, site.leafLabel)
 		var admit func(graph.NodeID) bool
 		cfg.Admit = func(a graph.NodeID) bool {
 			if admit == nil {
@@ -144,14 +212,28 @@ func tryBuildRelIndexChild(
 	}
 	relIndexSeekBuildCount.Add(1)
 	bopts.hints.claim(relHintIdx)
+	var op exec.Operator
 	switch plan.shape {
 	case relSeekEq:
-		return exec.NewDirectedRelationshipIndexSeek(&cfg), true, nil
+		op = exec.NewDirectedRelationshipIndexSeek(&cfg)
 	case relSeekRange:
-		return exec.NewDirectedRelationshipIndexSeekByRange(&cfg), true, nil
+		op = exec.NewDirectedRelationshipIndexSeekByRange(&cfg)
 	default:
-		return exec.NewDirectedRelationshipTypeScan(&cfg), true, nil
+		op = exec.NewDirectedRelationshipTypeScan(&cfg)
 	}
+	return withInnerFilters(op, site.inner, schema, lw, params, reg, bopts), true, nil
+}
+
+// withInnerFilters re-applies the stacked Selections of a relationship index
+// site above op, innermost first, as the plain build would have; each operator
+// built here is profiled, since buildOperator's wrap point sees only the result.
+func withInnerFilters(op exec.Operator, inner []*ir.Selection, schema map[string]int, lw *lpgNodeWalker,
+	params map[string]expr.Value, reg expr.FunctionRegistry, bopts *buildOpts,
+) exec.Operator {
+	for i := len(inner) - 1; i >= 0; i-- {
+		op = exec.NewFilter(profileIntermediate(bopts, op), newRowPredicate(inner[i].PredicateExpr, schema, lw.g, params, reg, bopts))
+	}
+	return op
 }
 
 // chooseRelSeek picks the access path for a hop of type relType bound to
