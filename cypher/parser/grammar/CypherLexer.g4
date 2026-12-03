@@ -184,8 +184,24 @@ ESC_LITERAL    : ('`' ~'`'* '`')+;
 CHAR_LITERAL   : '\'' (~['\\\r\n] | EscapeSequence)? '\'';
 STRING_LITERAL : '"' (~["\\\r\n] | EscapeSequence)* '"';
 
-DIGIT : SUB? (HexDigit | OctalDigit | Digits | FLOAT);
-FLOAT : (Digits '.' Digits | '.' Digits) ExponentPart? [fd]? | Digits (ExponentPart [fd]? | [fd]);
+// DIGIT's hexadecimal alternative is HexDigits, the `0x`-prefixed integer
+// (rmp #3206). It used to be the single-character HexDigit, so `-` followed by
+// any of a-f lexed as one negative "number": `a-c` became `a` and DIGIT `-c`,
+// and failed to parse. openCypher's <unsigned hexadecimal integer> is
+// `{ 0x | 0X } { [ <underscore> ] <hex digit> }...` (opencypher/openCypher
+// 677cbafa, grammar/openCypher.bnf). The `'0'` alternative keeps the one
+// HexDigit case the parser relies on: normalizeVarlenBounds writes a lower
+// bound of zero as `-0` (cypher/parser/normalize.go), which must stay one DIGIT
+// token. A bare `0` still lexes as ID, which precedes DIGIT.
+DIGIT : SUB? (HexDigits | OctalDigit | Digits | '0' | FLOAT);
+// Both parts of a decimal and the exponent are DecDigits, which may begin with 0
+// (rmp #3204): openCypher's <unsigned decimal in common notation> is
+// `<unsigned decimal integer> <period> <unsigned decimal integer>` and its
+// <exponent> is a <signed decimal integer>, where <unsigned decimal integer> is
+// `<digit> [ { [ <underscore> ] <digit> }... ]` (677cbafa,
+// grammar/openCypher.bnf). With Digits, which must begin with 1-9, `1.0e-3`
+// lexed as `1`, `.`, `0e`, `-3` and failed to parse.
+FLOAT : (DecDigits '.' DecDigits | '.' DecDigits) ExponentPart? [fd]? | Digits (ExponentPart [fd]? | [fd]);
 
 WS           : [ \t\r\n\u000C]+ -> channel(HIDDEN);
 COMMENT      : '/*' .*? '*/'    -> channel(COMMENTS);
@@ -205,12 +221,13 @@ fragment EscapeSequence:
     | '\\' 'u'+ HexDigit HexDigit HexDigit HexDigit
 ;
 
-fragment ExponentPart: [e] [+-]? Digits;
+fragment ExponentPart: [e] [+-]? DecDigits;
 
 fragment HexDigits  : '0x' HexDigit ((HexDigit | '_')* HexDigit)?;
 fragment HexDigit   : [0-9a-f];
 fragment OctalDigit : '0' Digits;
 fragment Digits     : [1-9] ([0-9_]* [0-9])?;
+fragment DecDigits  : [0-9] ([0-9_]* [0-9])?;
 
 fragment LetterOrDigit: Letter | [0-9];
 

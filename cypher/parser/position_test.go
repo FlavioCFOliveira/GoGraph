@@ -421,11 +421,11 @@ func errorCases() []errorCase {
 		{`MATCH (n) RETURN n LIMIT`, 1, 19},       // LIMIT without expr
 		{`MATCH (n) RETURN n ORDER BY`, 1, 24},    // ORDER BY without expr
 		// ---- RETURN / projection errors ----
-		{`RETURN`, 1, 6},           // bare RETURN
-		{`RETURN ,`, 1, 7},         // comma without item
-		{`RETURN 1 AS`, 1, 9},      // AS without alias
-		{`RETURN 1,,2`, 1, 8},      // double comma
-		{`RETURN DISTINCT`, 1, 15}, // DISTINCT with nothing
+		{`RETURN`, 1, 6},            // bare RETURN
+		{`RETURN ,`, 1, 7},          // comma without item
+		{`RETURN 1 AS`, 1, 9},       // AS without alias
+		{`RETURN 1,,2`, 1, 8},       // double comma
+		{`RETURN DISTINCT,`, 1, 16}, // DISTINCT with nothing; `RETURN DISTINCT` alone returns a variable since rmp #3210
 		// ---- Expression errors ----
 		{`RETURN 1 +`, 1, 10},                  // dangling +
 		{`RETURN 1 *`, 1, 10},                  // dangling *
@@ -442,7 +442,7 @@ func errorCases() []errorCase {
 		{`MATCH (n) WHERE n.x = RETURN n`, 1, 22},       // incomplete comparison
 		{`MATCH (n) WHERE AND n.x = 1 RETURN n`, 1, 16}, // AND without left side
 		{`MATCH (n) WHERE n.x = 1 AND RETURN n`, 1, 28}, // AND without right side
-		{`MATCH (n) WHERE NOT RETURN n`, 1, 20},         // NOT without operand
+		{`MATCH (n) WHERE NOT RETURN`, 1, 26},           // NOT without operand; `... RETURN n` is valid since rmp #3210
 		// ---- CREATE / MERGE errors ----
 		{`CREATE n`, 1, 7},                    // CREATE without parens
 		{`MERGE n`, 1, 6},                     // MERGE without parens

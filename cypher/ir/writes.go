@@ -46,6 +46,13 @@ func (t *translator) createClause(c *ast.Create, child LogicalPlan) (LogicalPlan
 		if err != nil {
 			return nil, err
 		}
+		// `CREATE p = (...)` binds p to the created path (openCypher 9,
+		// CREATE; TCK Return7 [1] header `a | b | p`). createPathPattern has
+		// named every element of a named path, so the NamedPath chain is
+		// complete (rmp #3212).
+		if pp.Variable != nil {
+			plan = applyPathVar(pp, plan)
+		}
 	}
 	return plan, nil
 }
@@ -73,6 +80,13 @@ func (t *translator) createPathPattern(pp *ast.PathPattern, child LogicalPlan, b
 	el = el.Next
 	for el != nil {
 		if el.Relationship != nil && el.Node != nil {
+			// A named path needs a column for every relationship it
+			// traverses, so an anonymous relationship of a named path gets a
+			// synthetic name, exactly as ensureNodeVar names an anonymous node.
+			if pp.Variable != nil && el.Relationship.Variable == nil {
+				name := t.freshAnonVar()
+				el.Relationship.Variable = &name
+			}
 			endVar := t.ensureNodeVar(el.Node)
 			plan = t.createRelationship(el.Relationship, el.Node, plan, bound, startVar)
 			// Subsequent hops chain from the destination of this step.
@@ -608,15 +622,12 @@ func mergeSingleHopRel(pp *ast.PathPattern) (singleHopRel, bool) {
 // properties on an already-bound MERGE variable.
 //
 // A cyclic pattern that reuses the SAME freshly-introduced variable at a
-// later chain position — e.g. `MERGE (a)-[:R1]->(b)-[:R2]->(a)` — is
-// rejected outright rather than silently mishandled: the left-to-right
-// search/create algorithm treats each chain position independently, so it
-// has no way to enforce "this position must resolve to the same node as
-// that earlier one" without a materially different (constraint-solving)
-// algorithm. Detected here, before a MergePattern is ever built, so the
-// failure is a clear compile-time-style error instead of a confusing
-// runtime "bound variable is null" from the physical operator failing to
-// resolve a same-pattern forward reference.
+// later chain position — e.g. `MERGE (a)-[:R1]->(b)-[:R2]->(a)` — is a fresh
+// endpoint again, carrying the same Var. The physical operator recognises the
+// repeat (exec.MergePattern.AddFreshNode) and requires that position to be
+// the node bound at the first occurrence when searching, and reuses that node
+// when creating, so the whole pattern is matched or created as one unit, as
+// openCypher MERGE requires (rmp #3209; it used to be refused here).
 //
 // Every relationship in the chain is guaranteed by sema to have exactly one
 // type, fixed length (never variable-length), and — when a property map is
@@ -628,22 +639,13 @@ func buildMergePatternChain(pp *ast.PathPattern, outer map[string]struct{}, onCr
 		return nil, fmt.Errorf("cypher: ir: MERGE pattern has no leading node")
 	}
 
-	seen := map[string]struct{}{}
-	var buildErr error
 	toEndpoint := func(np *ast.NodePattern) MergePatternEndpoint {
 		v := ""
 		if np.Variable != nil {
 			v = *np.Variable
 		}
 		_, boundOuter := outer[v]
-		_, boundInPattern := seen[v]
-		if v != "" && boundInPattern && !boundOuter && buildErr == nil {
-			buildErr = fmt.Errorf("cypher: ir: MERGE pattern re-references fresh variable %q at a later position in the same pattern (a cyclic pattern) — not supported; split into separate MERGE clauses, e.g. MERGE (%s) ... MERGE (%s)-[...]->(...)", v, v, v)
-		}
 		bound := v != "" && boundOuter
-		if v != "" {
-			seen[v] = struct{}{}
-		}
 		ep := MergePatternEndpoint{Var: v, Bound: bound}
 		if !bound {
 			ep.Labels = append([]string(nil), np.Labels...)
@@ -658,9 +660,6 @@ func buildMergePatternChain(pp *ast.PathPattern, outer map[string]struct{}, onCr
 	}
 
 	nodes := []MergePatternEndpoint{toEndpoint(pp.Head.Node)}
-	if buildErr != nil {
-		return nil, buildErr
-	}
 	var hops []MergePatternHop
 	for el := pp.Head.Next; el != nil; el = el.Next {
 		if el.Relationship == nil || el.Node == nil {
@@ -690,9 +689,6 @@ func buildMergePatternChain(pp *ast.PathPattern, outer map[string]struct{}, onCr
 			}
 		}
 		nodes = append(nodes, toEndpoint(el.Node))
-		if buildErr != nil {
-			return nil, buildErr
-		}
 		hops = append(hops, hop)
 	}
 
@@ -716,7 +712,9 @@ func (t *translator) setClause(s *ast.Set, child LogicalPlan) (LogicalPlan, erro
 			continue
 		}
 		if prop, ok := item.Target.(*ast.Property); ok {
-			plan = NewSetPropertyExpr(prop.Receiver.String(), prop.Key, item.Value.String(), item.Value, plan)
+			var entityVar string
+			entityVar, plan = t.bindWriteReceiver(prop.Receiver, plan)
+			plan = NewSetPropertyExpr(entityVar, prop.Key, item.Value.String(), item.Value, plan)
 			continue
 		}
 		// Whole-entity assignment: `SET n = …` (replace) or `SET n += …` (merge).
@@ -725,6 +723,31 @@ func (t *translator) setClause(s *ast.Set, child LogicalPlan) (LogicalPlan, erro
 		plan = newSetAllForValue(entityVar, item.Value, isReplace, plan)
 	}
 	return plan, nil
+}
+
+// bindWriteReceiver returns the variable a SET or REMOVE property item writes
+// through, and the plan that binds it.
+//
+// openCypher admits any expression before the property key of a SET or REMOVE
+// item: <set property item> is `<postfix expression> = <value expression>` and
+// <remove property item> is `<postfix expression>` (opencypher/openCypher
+// 677cbafa, grammar/openCypher.bnf; oC_PropertyExpression in openCypher 9).
+// The write operators address their target by variable, so a receiver that is
+// not a bare variable — `null`, `(CASE … END)`, `m.k`, a function call — is
+// bound first to a synthetic variable with `UNWIND [receiver] AS __anon_N`,
+// which yields exactly one row per input row and appends one column. Before rmp
+// #3208 the receiver's source text was looked up as a variable name and the
+// statement failed with `variable "null" not in schema`. A null receiver makes
+// the write a no-op, as it is for a null variable (TCK Set1 [8], Remove1 [5]);
+// a non-entity one raises InvalidArgumentType at run time (guardWriteTarget in
+// cypher/api.go, the UNWIND element being a scalar column).
+func (t *translator) bindWriteReceiver(receiver ast.Expression, plan LogicalPlan) (string, LogicalPlan) {
+	if v, ok := receiver.(*ast.Variable); ok {
+		return v.Name, plan
+	}
+	name := t.freshAnonVar()
+	list := &ast.ListLiteral{Elements: []ast.Expression{receiver}}
+	return name, NewUnwindExpr(list.String(), list, name, plan)
 }
 
 // newSetAllForValue produces the correct SetAllProperties shape for the given
@@ -777,7 +800,9 @@ func (t *translator) removeClause(r *ast.Remove, child LogicalPlan) (LogicalPlan
 			continue
 		}
 		if prop, ok := item.Target.(*ast.Property); ok {
-			plan = NewRemoveProperty(prop.Receiver.String(), prop.Key, plan)
+			var entityVar string
+			entityVar, plan = t.bindWriteReceiver(prop.Receiver, plan)
+			plan = NewRemoveProperty(entityVar, prop.Key, plan)
 		} else {
 			plan = NewRemoveProperty(item.Target.String(), "", plan)
 		}

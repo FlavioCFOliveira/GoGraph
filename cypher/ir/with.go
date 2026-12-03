@@ -93,7 +93,7 @@ func (t *translator) translateWith(w *ast.With, child LogicalPlan) (LogicalPlan,
 		if len(regularItems) > 0 {
 			items = regularItems
 		} else {
-			items = projectionItems(w.Projection, collectAllVars(planAfterComp))
+			items = projectionItems(w.Projection, starProjectionVars(planAfterComp))
 		}
 		// When the projection contains aggregates nested inside larger
 		// expressions, rewrite the items so they reference the synthetic
@@ -117,7 +117,7 @@ func (t *translator) translateWith(w *ast.With, child LogicalPlan) (LogicalPlan,
 		if len(regularItems) > 0 {
 			items = regularItems
 		} else {
-			items = projectionItems(w.Projection, collectAllVars(planAfterComp))
+			items = projectionItems(w.Projection, starProjectionVars(planAfterComp))
 		}
 		// openCypher allows ORDER BY (and SKIP/LIMIT) on a WITH to
 		// reference variables that exist BEFORE this projection but

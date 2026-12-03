@@ -27,7 +27,6 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
@@ -386,29 +385,31 @@ func TestMergePattern_WALDurability(t *testing.T) {
 	assertCount(ctx, t, eng3, `MATCH (:WD1 {k: 'a'})-[:R]->(:WD2 {k: 'b'}) RETURN count(*) AS n`, 1)
 }
 
-// TestMergePattern_RejectsCyclicSameVariableReuse verifies a pattern that
-// reuses the SAME freshly-introduced variable at a later chain position
-// (a cycle back to the anchor) is rejected with a clear, specific error at
-// plan-build time — not silently mishandled, and not left to fail deep
-// inside the physical operator with a confusing "bound variable is null"
-// message. Genuinely bound-by-an-earlier-clause re-use (the ordinary
-// asymmetric attach-to-existing-parent form, see
-// TestMergePattern_AttachToExistingParent_DoesNotDecompose) is unaffected.
-func TestMergePattern_RejectsCyclicSameVariableReuse(t *testing.T) {
+// TestMergePattern_CyclicSameVariableReuse verifies a pattern that reuses the
+// SAME freshly-introduced variable at a later chain position (a cycle back to
+// the anchor) is matched or created as one unit: the repeated position is the
+// anchor node itself (rmp #3209, which replaced the plan-time refusal this test
+// used to pin). Running it twice creates the cycle once.
+func TestMergePattern_CyclicSameVariableReuse(t *testing.T) {
 	t.Parallel()
 	eng := newMergePatternEngine(t)
 	ctx := context.Background()
 
-	_, err := eng.RunInTx(ctx, `MERGE (a:CY {k: 1})-[:R1]->(b:CY2 {k: 2})-[:R2]->(a)`, nil)
-	if err == nil {
-		t.Fatal("expected an error for a cyclic same-pattern variable reuse, got nil")
+	for run := 0; run < 2; run++ {
+		res, err := eng.RunInTx(ctx, `MERGE (a:CY {k: 1})-[:R1]->(b:CY2 {k: 2})-[:R2]->(a)`, nil)
+		if err != nil {
+			t.Fatalf("run %d: %v", run, err)
+		}
+		for res.Next() {
+		}
+		if err := res.Err(); err != nil {
+			t.Fatalf("run %d: %v", run, err)
+		}
+		_ = res.Close() // the write is committed by RunInTx; Close only releases
 	}
-	const wantSubstr = "re-references fresh variable"
-	if !strings.Contains(err.Error(), wantSubstr) {
-		t.Fatalf("error = %q, want it to contain %q", err.Error(), wantSubstr)
-	}
-	assertCount(ctx, t, eng, `MATCH (n:CY) RETURN count(n) AS n`, 0)
-	assertCount(ctx, t, eng, `MATCH (n:CY2) RETURN count(n) AS n`, 0)
+	assertCount(ctx, t, eng, `MATCH (n:CY) RETURN count(n) AS n`, 1)
+	assertCount(ctx, t, eng, `MATCH (n:CY2) RETURN count(n) AS n`, 1)
+	assertCount(ctx, t, eng, `MATCH (a:CY {k: 1})-[:R1]->(:CY2 {k: 2})-[:R2]->(a) RETURN count(*) AS n`, 1)
 }
 
 // execExpectConstraintViolation runs query, DRAINING the result to

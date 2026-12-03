@@ -106,8 +106,12 @@ type mergePatternNode struct {
 	props       []propLiteral // static (literal) props, resolved once from propsMap
 	col         int           // valid when bound: input-row column holding the NodeID
 	outCol      int           // output-row column for this position's binding; -1 if none
-	bound       bool
-	parsed      bool
+	// aliasOf is 1 + the index of the earlier fresh position this one repeats,
+	// in a cyclic pattern such as `MERGE (a)-[:R]->(b)-[:R]->(a)`; 0 when the
+	// position introduces its own node (rmp #3209).
+	aliasOf int
+	bound   bool
+	parsed  bool
 }
 
 // mergePatternHop describes one relationship hop connecting chain positions
@@ -263,8 +267,25 @@ func (op *MergePattern) AddBoundNode(varName string, col int) *MergePattern {
 // referenced downstream (still searched/created, just not projected). props is
 // the node's parsed inline property map (a *ast.MapLiteral), nil when absent;
 // its keys are used verbatim.
+//
+// A non-empty varName that an earlier fresh position already carries names
+// the SAME node: the pattern is cyclic (`(a)-[:R]->(b)-[:R]->(a)`). The search
+// then requires that position to be the node bound at the earlier one, and the
+// create step reuses that node instead of creating another, so the whole
+// pattern is matched or created as one unit, as openCypher MERGE requires
+// (rmp #3209). Its labels and properties, when given, constrain and are
+// written to that one node.
 func (op *MergePattern) AddFreshNode(varName string, labels []string, props ast.Expression, outCol int) *MergePattern {
-	op.nodes = append(op.nodes, mergePatternNode{varName: varName, bound: false, labels: labels, propsMap: props, outCol: outCol})
+	n := mergePatternNode{varName: varName, bound: false, labels: labels, propsMap: props, outCol: outCol}
+	if varName != "" {
+		for i := range op.nodes {
+			if !op.nodes[i].bound && op.nodes[i].aliasOf == 0 && op.nodes[i].varName == varName {
+				n.aliasOf = i + 1
+				break
+			}
+		}
+	}
+	op.nodes = append(op.nodes, n)
 	return op
 }
 
@@ -764,6 +785,34 @@ func (b binding) hopStorageOrder(i int) (srcIdx, dstIdx int) {
 	return i + 1, i
 }
 
+// reusesRelationship reports whether candidate c, extending b from the node
+// fromID, binds a relationship instance an earlier hop of b already bound.
+// A MERGE pattern matches as MATCH does, so its relationships are pairwise
+// distinct (openCypher 9, relationship isomorphism). A cyclic pattern makes
+// the reuse reachable: `(a)-[:R]->(b)-[:R]->(a)` against one self-loop on a
+// node carrying both labels would otherwise match the loop twice (rmp #3209).
+// An instance is identified by its stored endpoints and its handle; a handle
+// of 0 carries no identity and is never treated as a reuse.
+func (b binding) reusesRelationship(fromID graph.NodeID, c hopCandidate) bool {
+	if c.handle == 0 {
+		return false
+	}
+	src, dst := fromID, c.node
+	if !c.fwd {
+		src, dst = dst, src
+	}
+	for i := 0; i+1 < len(b); i++ {
+		if b[i+1].handle != c.handle {
+			continue
+		}
+		s, d := b.hopStorageOrder(i)
+		if b[s].node == src && b[d].node == dst {
+			return true
+		}
+	}
+	return false
+}
+
 // hopHandle returns the stable handle of the relationship instance bound for
 // hop i — the single identity every write and every emitted value for that hop
 // uses, because the read path routes a bound relationship's properties by
@@ -845,11 +894,22 @@ func (op *MergePattern) search(childRow Row) ([]binding, error) {
 				}
 				hopProps = hp
 			}
-			cands, err := op.expandCandidates(fromKey, hop, target, evalRow, hopProps)
+			var cands []hopCandidate
+			var err error
+			if target.aliasOf > 0 {
+				// The target repeats an earlier position of this binding: the
+				// only admissible node is the one bound there (rmp #3209).
+				cands, err = op.aliasCandidates(b[target.aliasOf-1].node, fromKey, hop, target, evalRow, hopProps)
+			} else {
+				cands, err = op.expandCandidates(fromKey, hop, target, evalRow, hopProps)
+			}
 			if err != nil {
 				return nil, err
 			}
 			for _, c := range cands {
+				if b.reusesRelationship(fromID, c) {
+					continue
+				}
 				extended := make(binding, len(b), len(b)+1)
 				copy(extended, b)
 				next = append(next, append(extended, bindingSlot(c)))
@@ -858,6 +918,28 @@ func (op *MergePattern) search(childRow Row) ([]binding, error) {
 		frontier = next
 	}
 	return frontier, nil
+}
+
+// aliasCandidates is [MergePattern.expandCandidates] for a target position that
+// repeats an earlier position of the binding: it yields the hop's instances
+// from fromKey to that already-bound node, provided the node also satisfies
+// the repeated position's own labels and properties.
+func (op *MergePattern) aliasCandidates(id graph.NodeID, fromKey string, hop *mergePatternHop, target *mergePatternNode, evalRow Row, hopProps []propLiteral) ([]hopCandidate, error) {
+	key, ok := op.mutator.ResolveNodeLabel(id)
+	if !ok {
+		return nil, nil
+	}
+	if !nodeMatchesAllLabels(target.labels, labelsInTx(op.mutator, key)) {
+		return nil, nil
+	}
+	props, err := op.effectiveNodeProps(target, evalRow)
+	if err != nil {
+		return nil, err
+	}
+	if !nodeMatchesAllPropertiesInTx(op.mutator, key, props) {
+		return nil, nil
+	}
+	return op.appendHopInstances(nil, fromKey, key, id, hop, hopProps), nil
 }
 
 // expandCandidates returns one candidate per relationship instance that
@@ -999,9 +1081,16 @@ func (op *MergePattern) createChain(childRow Row) (binding, error) {
 			b[i].node, keys[i] = id, key
 			continue
 		}
-		key := op.freshNodeKey()
-		if _, err := op.mutator.AddNode(key); err != nil {
-			return nil, fmt.Errorf("AddNode %q: %w", n.varName, err)
+		var key string
+		if n.aliasOf > 0 {
+			// A repeated position reuses the node created at its first
+			// occurrence; only its own labels and properties are added below.
+			key = keys[n.aliasOf-1]
+		} else {
+			key = op.freshNodeKey()
+			if _, err := op.mutator.AddNode(key); err != nil {
+				return nil, fmt.Errorf("AddNode %q: %w", n.varName, err)
+			}
 		}
 		for _, lbl := range n.labels {
 			if err := op.mutator.SetNodeLabel(key, lbl); err != nil {

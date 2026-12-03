@@ -339,6 +339,11 @@ type buildOpts struct {
 	// "unsupported IR node *ir.CreateNode". Leaving the field nil
 	// preserves the original error for read-only call sites.
 	writeFallback func(ir.LogicalPlan) (exec.Operator, error)
+	// writeDeferred is the plan node [buildOperatorWriteRec]'s default branch
+	// is currently handing to [buildOperator]. writeFallback refuses to take
+	// that same node back: a node neither builder handles used to bounce
+	// between the two until the goroutine stack overflowed (rmp #3207).
+	writeDeferred ir.LogicalPlan
 	// edgeVarMeta maps a relationship variable name (e.g. "r" from
 	// `MATCH (a)-[r:R]->(b)`) to the triplet of schema columns that the Expand
 	// operator places in each output row. Used by buildIRProjection to
@@ -2644,7 +2649,7 @@ func (e *Engine) runRead(ctx context.Context, query string, params map[string]ex
 	}
 
 	// ── 1. Parse, analyse, and retrieve from plan cache ──────────────────────
-	entry, autoParams, err := e.parseAndAnalyse(query)
+	entry, autoParams, err := e.parseAndAnalyseContext(ctx, query)
 	params = mergeAutoParams(params, autoParams)
 	if err != nil {
 		return nil, err
@@ -3151,7 +3156,7 @@ func (e *Engine) profilePlanTree(ctx context.Context, query string, params map[s
 	if queryHasWritingClause(query) {
 		return e.profileWritePlanTree(ctx, query, params)
 	}
-	entry, autoParams, err := e.parseAndAnalyse(query)
+	entry, autoParams, err := e.parseAndAnalyseContext(ctx, query)
 	params = mergeAutoParams(params, autoParams)
 	if err != nil {
 		return exec.PlanNode{}, err
@@ -5901,6 +5906,15 @@ func analyseNodeScalarUseFor(bopts *buildOpts, x ast.Expression) (map[string]*no
 // invalid (but parseable) query yields a cache entry whose semaErr field is set,
 // and parseAndAnalyse returns (entry, nil).
 func (e *Engine) parseAndAnalyse(query string) (*planCacheEntry, map[string]string, error) {
+	return e.parseAndAnalyseContext(context.Background(), query)
+}
+
+// parseAndAnalyseContext is [Engine.parseAndAnalyse] whose parse stops when ctx
+// is done (rmp #3205): a cache miss is parsed with [parser.ParseStatementContext],
+// and the error then wraps ctx.Err(). A cache hit does not parse and ignores
+// ctx. The callers that hold a statement context use this form; Explain and its
+// siblings, which take none, use [Engine.parseAndAnalyse].
+func (e *Engine) parseAndAnalyseContext(ctx context.Context, query string) (*planCacheEntry, map[string]string, error) {
 	if err := e.failStopped(); err != nil {
 		return nil, nil, err
 	}
@@ -5924,12 +5938,13 @@ func (e *Engine) parseAndAnalyse(query string) (*planCacheEntry, map[string]stri
 	if v, ok := e.cache.get(key); ok {
 		return v, auto, nil
 	}
-	entry, err := e.buildPlanCacheEntry(key)
-	if err != nil && key != query {
+	entry, err := e.buildPlanCacheEntryContext(ctx, key)
+	if err != nil && key != query && ctx.Err() == nil {
 		// The rewrite does not parse. Abandon it and use the original: the
 		// scanner may forgo an optimisation, never turn a working query into a
-		// failing one.
-		entry, err = e.buildPlanCacheEntry(query)
+		// failing one. A done context is not a parse failure, so it is not
+		// retried.
+		entry, err = e.buildPlanCacheEntryContext(ctx, query)
 		auto = nil
 	}
 	return entry, auto, err
@@ -5954,16 +5969,32 @@ func (e *Engine) parseAndAnalyse(query string) (*planCacheEntry, map[string]stri
 // median 762.68 s of mutex delay at concurrency 1024 on cypher-read-scan-large,
 // out of 762.90 s process-wide; with this collapse it is 0.
 func (e *Engine) buildPlanCacheEntry(query string) (*planCacheEntry, error) {
-	return e.planBuilds.do(query, e.cache.generation(), e.compilePlanCacheEntry)
+	return e.buildPlanCacheEntryContext(context.Background(), query)
+}
+
+// buildPlanCacheEntryContext is [Engine.buildPlanCacheEntry] whose compilation
+// parses under ctx. A waiter that shares the compilation does not inherit the
+// leader's cancellation: [planBuildGroup.do] makes it compile again under its
+// own context.
+func (e *Engine) buildPlanCacheEntryContext(ctx context.Context, query string) (*planCacheEntry, error) {
+	return e.planBuilds.do(query, e.cache.generation(), func(q string) (*planCacheEntry, error) {
+		return e.compilePlanCacheEntryContext(ctx, q)
+	})
 }
 
 // compilePlanCacheEntry is the body of [Engine.buildPlanCacheEntry], run by
 // exactly one goroutine per query text at a time.
 func (e *Engine) compilePlanCacheEntry(query string) (*planCacheEntry, error) {
+	return e.compilePlanCacheEntryContext(context.Background(), query)
+}
+
+// compilePlanCacheEntryContext is [Engine.compilePlanCacheEntry] whose parse
+// stops when ctx is done.
+func (e *Engine) compilePlanCacheEntryContext(ctx context.Context, query string) (*planCacheEntry, error) {
 	// Read before anything below reads the index catalog: the entry is
 	// published only if no DDL has cleared the cache since (rmp #2854).
 	gen := e.cache.generation()
-	astNode, planMode, err := parser.ParseStatement(query)
+	astNode, planMode, err := parser.ParseStatementContext(ctx, query)
 	if err != nil {
 		return nil, fmt.Errorf("cypher: parse: %w", err)
 	}
@@ -8377,6 +8408,9 @@ func buildPlanWithMutatorFull(
 	// nonetheless visible to it, since what it stores is the pointer.
 	evals.bindInto(bopts, params)
 	bopts.writeFallback = func(child ir.LogicalPlan) (exec.Operator, error) {
+		if child == bopts.writeDeferred {
+			return nil, fmt.Errorf("cypher: unsupported IR node %T", child)
+		}
 		return buildOperatorWrite(child, walker, labelSrc, reg, params, schema, mutator, constraintReg, idxMgr, argByTag, bopts)
 	}
 	// The two concrete write adapters are the only mutators whose writes are
@@ -8394,43 +8428,68 @@ func buildPlanWithMutatorFull(
 		}
 	}
 
-	// When the IR root is a ProduceResults, use its declared columns; otherwise
-	// treat the plan as a write-only query with no output columns. A CREATE
-	// without RETURN has a write operator as root.
+	// buildWriteRoot builds a plan root that produces result columns: a
+	// ProduceResults, or a UNION / UNION ALL of such roots. Each UNION branch
+	// gets a fresh schema and Argument table — writeFallback reads the two
+	// variables, not their values, so it follows the reassignment — and starts
+	// from the scope facts the statement started with, as on the read path.
+	var buildWriteRoot func(plan ir.LogicalPlan) (exec.Operator, []string, error)
+	buildWriteRoot = func(plan ir.LogicalPlan) (exec.Operator, []string, error) {
+		var left, right ir.LogicalPlan
+		distinct := false
+		switch u := plan.(type) {
+		case *ir.UnionAll:
+			left, right = u.Left, u.Right
+		case *ir.Union:
+			left, right, distinct = u.Left, u.Right, true
+		case *ir.ProduceResults:
+			return buildWriteProduceResults(u, walker, labelSrc, reg, params, schema, mutator, constraintReg, idxMgr, argByTag, bopts)
+		default:
+			return nil, nil, fmt.Errorf("cypher: UNION branch root must be ProduceResults, got %T", plan)
+		}
+		preFacts := bopts.snapshotScopeFacts()
+		schema, argByTag = make(map[string]int), make(map[uint32]*exec.Argument)
+		leftOp, leftCols, err := buildWriteRoot(left)
+		if err != nil {
+			return nil, nil, err
+		}
+		bopts.restoreScopeFacts(preFacts)
+		schema, argByTag = make(map[string]int), make(map[uint32]*exec.Argument)
+		rightOp, _, err := buildWriteRoot(right)
+		if err != nil {
+			return nil, nil, err
+		}
+		var op exec.Operator = &sequentialUnionAll{left: leftOp, right: rightOp}
+		if distinct {
+			op = profileIntermediate(bopts, op)
+			op = exec.NewDistinct(op, 0)
+		}
+		return profileIntermediate(bopts, op), leftCols, nil
+	}
+
+	// A top-level UNION used to reach buildOperatorWrite, which has no case for
+	// it, and bounce between the two builders until the goroutine stack
+	// overflowed (rmp #3207). Each branch is now a top-level plan of its own,
+	// built by buildWriteRoot below against a fresh schema, and the branches are
+	// concatenated exactly as the read path concatenates them (buildPlanEngine).
+	//
+	// A branch may write: the openCypher grammar admits an updating clause in a
+	// UNION operand (677cbafa grammar/openCypher.bnf, <composite statement> over
+	// <linear statement>, which includes <primitive data update statement>).
+	// Neither the specification nor the TCK states how the branches interleave,
+	// and the user decided the semantics GoGraph already gives a UNION inside
+	// CALL { … }: the branches run left to right — sequentialUnionAll does not
+	// even initialise its right operand before the left one is exhausted — so a
+	// branch reads every write an earlier branch made, and the statement is one transaction, so an error in
+	// any branch rolls every branch back.
+	if _, isUnion := plan.(*ir.Union); isUnion {
+		return buildWriteRoot(plan)
+	}
+	if _, isUnion := plan.(*ir.UnionAll); isUnion {
+		return buildWriteRoot(plan)
+	}
 	if pr, ok := plan.(*ir.ProduceResults); ok {
-		cols = pr.Columns
-		child, buildErr := buildOperatorWrite(pr.Child, walker, labelSrc, reg, params, schema, mutator, constraintReg, idxMgr, argByTag, bopts)
-		if buildErr != nil {
-			return nil, nil, buildErr
-		}
-		items := make([]exec.ProjectionItem, len(cols))
-		for i, col := range cols {
-			if colIdx, exists := schema[col]; exists {
-				idx := colIdx
-				items[i] = exec.ProjectionItem{
-					Alias: col,
-					Eval: func(row exec.Row) (expr.Value, error) {
-						if idx < len(row) {
-							return row[idx], nil
-						}
-						return expr.Null, nil
-					},
-				}
-			} else {
-				items[i] = exec.ProjectionItem{
-					Alias: col,
-					Eval:  func(_ exec.Row) (expr.Value, error) { return expr.Null, nil },
-				}
-			}
-		}
-		proj, projErr := exec.NewProject(child, items)
-		if projErr != nil {
-			return nil, nil, fmt.Errorf("cypher: build final projection: %w", projErr)
-		}
-		// The final projection is built ABOVE buildOperatorWrite's recursion, so
-		// the wrap point there never sees it; without this a profiled write
-		// rendered its root as "(not measured)". A no-op when unprofiled.
-		return profileIntermediate(bopts, proj), cols, nil
+		return buildWriteRoot(pr)
 	}
 
 	// Write-only query (no RETURN clause): build the write operator tree
@@ -8445,6 +8504,115 @@ func buildPlanWithMutatorFull(
 	// the column.
 	cols = nil // no output columns for write-only queries
 	return child, cols, nil
+}
+
+// sequentialUnionAll concatenates two UNION branches on the write path, running
+// the right branch only after the left one is exhausted (rmp #3207).
+//
+// [exec.UnionAll] initialises both children in Init, before any row is pulled,
+// and a leading scan fixes the node set it will walk when it is initialised, so
+// a right branch such as `MATCH (w:W) RETURN w` did not see the node a left
+// branch `CREATE (:W)` wrote. Deferring the right child's Init to the moment
+// the left child is exhausted gives each branch every write of the branches to
+// its left, which is the semantics decided for a writing UNION. Rows of the
+// two branches have the same width: both are projected onto the same columns.
+//
+// sequentialUnionAll is NOT safe for concurrent use, like every operator.
+type sequentialUnionAll struct {
+	left, right exec.Operator
+	//nolint:containedctx // stored by Init for the deferred right-hand Init, as exec operators store theirs
+	ctx       context.Context
+	leftDone  bool
+	rightInit bool
+}
+
+// Init initialises the left branch only; see [sequentialUnionAll].
+func (u *sequentialUnionAll) Init(ctx context.Context) error {
+	u.ctx = ctx
+	u.leftDone, u.rightInit = false, false
+	if err := u.left.Init(ctx); err != nil {
+		return fmt.Errorf("cypher: UNION left init: %w", err)
+	}
+	return nil
+}
+
+// Next emits the left branch's rows, then initialises the right branch and
+// emits its rows.
+func (u *sequentialUnionAll) Next(out *exec.Row) (bool, error) {
+	if err := u.ctx.Err(); err != nil {
+		return false, err
+	}
+	if !u.leftDone {
+		ok, err := u.left.Next(out)
+		if err != nil || ok {
+			return ok, err
+		}
+		u.leftDone = true
+	}
+	if !u.rightInit {
+		u.rightInit = true
+		if err := u.right.Init(u.ctx); err != nil {
+			return false, fmt.Errorf("cypher: UNION right init: %w", err)
+		}
+	}
+	return u.right.Next(out)
+}
+
+// Close closes both branches, the right one even when it was never
+// initialised, and joins their errors.
+func (u *sequentialUnionAll) Close() error {
+	return errors.Join(u.left.Close(), u.right.Close())
+}
+
+// buildWriteProduceResults builds a ProduceResults root on the write path: the
+// write operator tree beneath it, topped by the projection onto its declared
+// columns.
+func buildWriteProduceResults(
+	pr *ir.ProduceResults,
+	walker nodeWalkerIface,
+	labelSrc labelResolverIface,
+	reg expr.FunctionRegistry,
+	params map[string]expr.Value,
+	schema map[string]int,
+	mutator exec.GraphMutator,
+	constraintReg *exec.ConstraintRegistry,
+	idxMgr *index.Manager,
+	argByTag map[uint32]*exec.Argument,
+	bopts *buildOpts,
+) (exec.Operator, []string, error) {
+	cols := pr.Columns
+	child, buildErr := buildOperatorWrite(pr.Child, walker, labelSrc, reg, params, schema, mutator, constraintReg, idxMgr, argByTag, bopts)
+	if buildErr != nil {
+		return nil, nil, buildErr
+	}
+	items := make([]exec.ProjectionItem, len(cols))
+	for i, col := range cols {
+		if colIdx, exists := schema[col]; exists {
+			idx := colIdx
+			items[i] = exec.ProjectionItem{
+				Alias: col,
+				Eval: func(row exec.Row) (expr.Value, error) {
+					if idx < len(row) {
+						return row[idx], nil
+					}
+					return expr.Null, nil
+				},
+			}
+		} else {
+			items[i] = exec.ProjectionItem{
+				Alias: col,
+				Eval:  func(_ exec.Row) (expr.Value, error) { return expr.Null, nil },
+			}
+		}
+	}
+	proj, projErr := exec.NewProject(child, items)
+	if projErr != nil {
+		return nil, nil, fmt.Errorf("cypher: build final projection: %w", projErr)
+	}
+	// The final projection is built ABOVE buildOperatorWrite's recursion, so
+	// the wrap point there never sees it; without this a profiled write
+	// rendered its root as "(not measured)". A no-op when unprofiled.
+	return profileIntermediate(bopts, proj), cols, nil
 }
 
 // buildOperatorWrite extends buildOperator with handling for write IR nodes.
@@ -8581,6 +8749,7 @@ func buildOperatorWriteRec(
 		if err != nil {
 			return nil, err
 		}
+		child = guardWriteTarget(child, p.EntityVar, schema, bopts)
 		schemaCopy := copySchema(schema)
 		sp, buildErr := exec.NewSetProperty(p.EntityVar, p.PropertyKey, p.Value, schemaCopy, child, mutator)
 		if buildErr != nil {
@@ -8675,6 +8844,7 @@ func buildOperatorWriteRec(
 		if err != nil {
 			return nil, err
 		}
+		child = guardWriteTarget(child, p.EntityVar, schema, bopts)
 		schemaCopy := copySchema(schema)
 		var sap *exec.SetAllProperties
 		switch {
@@ -8732,6 +8902,7 @@ func buildOperatorWriteRec(
 		if err != nil {
 			return nil, err
 		}
+		child = guardWriteTarget(child, p.NodeVar, schema, bopts)
 		schemaCopy := copySchema(schema)
 		sl := exec.NewSetLabels(p.NodeVar, p.Labels, schemaCopy, child, mutator)
 		if constraintReg != nil {
@@ -8747,6 +8918,7 @@ func buildOperatorWriteRec(
 		if err != nil {
 			return nil, err
 		}
+		child = guardWriteTarget(child, p.EntityVar, schema, bopts)
 		schemaCopy := copySchema(schema)
 		rp := exec.NewRemoveProperty(p.EntityVar, p.PropertyKey, schemaCopy, child, mutator)
 		if constraintReg != nil {
@@ -8764,6 +8936,7 @@ func buildOperatorWriteRec(
 		if err != nil {
 			return nil, err
 		}
+		child = guardWriteTarget(child, p.NodeVar, schema, bopts)
 		schemaCopy := copySchema(schema)
 		rl := exec.NewRemoveLabels(p.NodeVar, p.Labels, schemaCopy, child, mutator)
 		if constraintReg != nil {
@@ -9037,6 +9210,7 @@ func buildOperatorWriteRec(
 			WithLabelSource(mergeLabelSource(labelSrc)).
 			WithLeadingClause(p.Child == nil)
 		nodeCols := make([]int, len(p.Nodes))
+		patternCols := make(map[string]int, len(p.Nodes))
 		for i, n := range p.Nodes {
 			if exec.PropMapHasNullLiteral(n.Props) {
 				return nil, fmt.Errorf("cypher: SemanticError.MergeReadOwnWrites: MERGE pattern contains a null property literal")
@@ -9055,12 +9229,22 @@ func buildOperatorWriteRec(
 			// a column to read — mirrors how CREATE's ensureNodeVar gives
 			// every anonymous node a synthetic name and MergeRelationship
 			// gives an anonymous relationship a synthetic schema key.
+			//
+			// A fresh variable repeated later in the same pattern (a cyclic
+			// MERGE, rmp #3209) names one node, so the repeat shares the first
+			// occurrence's column; the operator recognises the repeat by name.
 			outCol := schemaWidth(schema)
-			nodeKey := n.Var
-			if nodeKey == "" {
-				nodeKey = fmt.Sprintf("__anon_merge_pattern_node_%d_%d", i, outCol)
+			if prev, repeated := patternCols[n.Var]; repeated && n.Var != "" {
+				outCol = prev
+			} else {
+				nodeKey := n.Var
+				if nodeKey == "" {
+					nodeKey = fmt.Sprintf("__anon_merge_pattern_node_%d_%d", i, outCol)
+				} else {
+					patternCols[n.Var] = outCol
+				}
+				schema[nodeKey] = outCol
 			}
-			schema[nodeKey] = outCol
 			nodeCols[i] = outCol
 			mp.AddFreshNode(n.Var, n.Labels, n.Props, outCol)
 			// Evaluate against a schema that includes the pattern's own node
@@ -9304,7 +9488,13 @@ func buildOperatorWriteRec(
 		// registry the write path now carries on bopts (rmp #2229). Passing nil
 		// here made a `CALL db.*` unresolvable in any statement the classifier
 		// deemed a write, including a read-only one misclassified by a comment.
-		return buildOperator(plan, walker, labelSrc, reg, params, schema, idxMgr, bopts.procReg, argByTag, bopts)
+		// writeDeferred stops the read builder handing this same node straight
+		// back through writeFallback (rmp #3207).
+		prev := bopts.writeDeferred
+		bopts.writeDeferred = plan
+		op, err := buildOperator(plan, walker, labelSrc, reg, params, schema, idxMgr, bopts.procReg, argByTag, bopts)
+		bopts.writeDeferred = prev
+		return op, err
 	}
 }
 
@@ -12450,6 +12640,22 @@ func buildOperatorRec(
 				info.leadingCol = col
 			}
 		}
+		// A path bound by CREATE (`CREATE p = (a)-[:T]->(b)`, rmp #3212) has
+		// no Expand triplets: every element of its chain is a variable the
+		// CREATE operators wrote into the schema (the IR names anonymous
+		// elements of a named CREATE path), so the steps are read from the
+		// chain directly, in document order.
+		if steps, ok := createPathChainSteps(p, schema); ok {
+			info.steps = steps
+			if bopts.pathVarChain == nil {
+				bopts.pathVarChain = make(map[string]pathChainInfo)
+			}
+			bopts.pathVarChain[p.PathName] = info
+			if _, exists := schema[p.PathName]; !exists {
+				schema[p.PathName] = info.leadingCol
+			}
+			return child, nil
+		}
 		// Collect the triplets registered during the child build.
 		added := bopts.expandTripletSeq[startIdx:]
 		// Count non-leading IR chain elements to bound the iteration.
@@ -12513,6 +12719,88 @@ func buildOperatorRec(
 		}
 		return nil, fmt.Errorf("cypher: unsupported IR node %T", plan)
 	}
+}
+
+// guardWriteTarget makes a SET or REMOVE whose target variable holds a scalar
+// raise openCypher's InvalidArgumentType instead of writing to a node (rmp
+// #3214).
+//
+// A row carries a node as the IntegerValue of its NodeID, so an integer the
+// query produced — `CALL { RETURN 1 AS x } WITH * SET x.v = 1`, `UNWIND [1] AS
+// x SET x.v = 1` — is indistinguishable from a node at the write operator, which
+// looked NodeID 1 up instead. The planner knows which variables are scalars
+// ([scalarColSnapshot]: UNWIND elements, computed projection aliases, aggregate
+// outputs, and the columns a CALL subquery returns as such), so the guard is
+// installed for exactly those, and costs nothing on any other SET.
+//
+// Per row: null passes (SET and REMOVE on null are no-ops, TCK Set1 [8],
+// Remove1 [5]); a node or relationship value passes; any other value — the
+// integer included — fails with InvalidArgumentType, the kind the compile-time
+// check raises for a literal target and the TCK uses for a non-entity write
+// target (Delete5 [x] `InvalidArgumentType`).
+func guardWriteTarget(child exec.Operator, varName string, schema map[string]int, bopts *buildOpts) exec.Operator {
+	if bopts == nil {
+		return child
+	}
+	_, scalar := bopts.scalarCols[varName]
+	if !scalar {
+		_, scalar = bopts.projAliasScalarCols[varName]
+	}
+	col, inSchema := schema[varName]
+	if !scalar || !inSchema {
+		return child
+	}
+	return exec.NewFilter(child, func(row exec.Row) (expr.Value, error) {
+		if col >= len(row) || row[col] == nil {
+			return expr.BoolValue(true), nil
+		}
+		switch v := row[col].(type) {
+		case expr.NodeValue, expr.RelationshipValue:
+			return expr.BoolValue(true), nil
+		default:
+			if expr.IsNull(v) {
+				return expr.BoolValue(true), nil
+			}
+			return nil, &expr.EvalError{Msg: fmt.Sprintf(
+				"InvalidArgumentType: SET and REMOVE require a Node or Relationship, got %s", v.Kind())}
+		}
+	})
+}
+
+// createPathChainSteps returns the steps of a named path whose pattern was
+// created by the CREATE directly beneath it, read from the chain's variables in
+// document order: each step runs from the preceding node's column, through the
+// relationship's column, to the next node's column. ok is false when p does not
+// sit directly on a CREATE operator or when any chain variable has no column,
+// so the caller falls back to the Expand-triplet mapping.
+func createPathChainSteps(p *ir.NamedPath, schema map[string]int) (steps []pathChainStep, ok bool) {
+	switch p.Child.(type) {
+	case *ir.CreateRelationship, *ir.CreateNode:
+	default:
+		return nil, false
+	}
+	if len(p.Chain) == 0 || !p.Chain[0].IsLeading {
+		return nil, false
+	}
+	prev, found := schema[p.Chain[0].NodeVar]
+	if !found {
+		return nil, false
+	}
+	steps = make([]pathChainStep, 0, len(p.Chain)-1)
+	for _, el := range p.Chain[1:] {
+		edgeCol, okRel := schema[el.RelVar]
+		dstCol, okDst := schema[el.NodeVar]
+		if el.RelVar == "" || el.NodeVar == "" || !okRel || !okDst {
+			return nil, false
+		}
+		step := pathChainStep{srcCol: prev, edgeCol: edgeCol, dstCol: dstCol}
+		if len(el.RelTypes) > 0 {
+			step.edgeType = el.RelTypes[0]
+		}
+		steps = append(steps, step)
+		prev = dstCol
+	}
+	return steps, true
 }
 
 // parallelScanProjectBuildCount counts how many times the planner has emitted
@@ -21401,7 +21689,7 @@ func (e *Engine) runInTxAttempt(ctx context.Context, sess *lpg.Session[string, f
 	// this point and there consults the registry.
 	stmtNow := time.Now()
 
-	entry, autoParams, err := e.parseAndAnalyse(query)
+	entry, autoParams, err := e.parseAndAnalyseContext(ctx, query)
 	params = mergeAutoParams(params, autoParams)
 	if err != nil {
 		return nil, err

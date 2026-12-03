@@ -649,7 +649,7 @@ func (t *translator) returnClause(r *ast.Return, child LogicalPlan) (LogicalPlan
 	if len(regularItems) > 0 {
 		items = regularItems
 	} else {
-		items = projectionItems(proj, collectAllVars(planAfterComp))
+		items = projectionItems(proj, starProjectionVars(planAfterComp))
 	}
 
 	// Detect aggregate functions among non-comprehension items. When present,
@@ -741,11 +741,11 @@ func (t *translator) updatingClause(uc ast.UpdatingClause, child LogicalPlan) (L
 // ─────────────────────────────────────────────────────────────────────────────
 
 // projectionItems converts ast.Projection items into ir.ProjectionItem values.
-// When proj.All is true (the openCypher `*` projection), every variable
-// introduced by the child subtree is added to the projection before any
-// explicit items, so `RETURN *` and `WITH *` forward all in-scope
-// bindings. childVars supplies the in-scope variable list; pass nil when
-// the caller does not have a child plan available.
+// When proj.All is true (the openCypher `*` projection), every variable in
+// childVars is added to the projection before any explicit items, so
+// `RETURN *` and `WITH *` forward all in-scope bindings. childVars supplies
+// the user-visible in-scope variables in column order ([starProjectionVars]);
+// pass nil when the caller does not have a child plan available.
 func projectionItems(proj *ast.Projection, childVars []string) []ProjectionItem {
 	if proj == nil {
 		return nil
@@ -778,7 +778,9 @@ func projectionItems(proj *ast.Projection, childVars []string) []ProjectionItem 
 //
 //  1. Explicit AS alias.
 //  2. Bare variable name (preserves source spelling, e.g. `n`).
-//  3. Otherwise the precedence-aware textual form via exprToColumnName,
+//  3. The expression's source text as written ([ast.ProjectionItem.Text]),
+//     which the parser records for every unaliased item.
+//  4. For an AST without source text, the precedence-aware textual form via exprToColumnName,
 //     which avoids the over-parenthesised output of
 //     [*ast.BinaryOp.String]. The TCK column-header convention is the
 //     unparenthesised source form whenever the AST shape is
@@ -789,6 +791,11 @@ func projectionColumnName(it *ast.ProjectionItem) string {
 	}
 	if v, ok := it.Expr.(*ast.Variable); ok {
 		return v.Name
+	}
+	// An unaliased expression is named by its source text as written
+	// (openCypher TCK Return4 [4]–[6], Return6 [6], Graph5 [5]; rmp #3213).
+	if it.Text != "" {
+		return it.Text
 	}
 	return exprToColumnName(it.Expr)
 }
@@ -803,13 +810,11 @@ func projectionColumnName(it *ast.ProjectionItem) string {
 // canonical form `(list[1]).existing`).
 //
 // This always re-serialises from the AST node (n.Operator, precedence
-// tables below) — it never reads any source-text span. So an implicit
-// (un-aliased) header such as `RETURN age-1` producing the column name
-// "age - 1" is this function choosing canonical TCK spacing, not a leak
-// from [cypher/parser.normalizeArithmeticMinus]'s lexer-disambiguation
-// rewrite (which happens earlier, before parsing, and whose own spacing
-// this function would reproduce identically even if normalize.go inserted
-// none at all). An explicit `AS` alias always overrides this rendering.
+// tables below) — it never reads any source-text span. Since rmp #3213 it
+// names a column only for an AST that carries no source text
+// ([ast.ProjectionItem.Text] empty, i.e. one not built by the parser): a
+// parsed unaliased item is named by its text as written, so `RETURN age-1`
+// yields the column "age-1". An explicit `AS` alias always overrides both.
 func exprToColumnName(e ast.Expression) string {
 	switch n := e.(type) {
 	case *ast.BinaryOp:

@@ -3,6 +3,7 @@ package parser
 import (
 	"errors"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -27,6 +28,11 @@ type visitor struct {
 	// node below is identical whether the prefix was written or not, which is
 	// exactly what makes the prefix free of semantic side effects.
 	planMode PlanMode
+	// src maps the parsed (normalised) text back to the query as written, so an
+	// unaliased projection item can carry its source text
+	// ([ast.ProjectionItem.Text]). nil when the caller has no original text;
+	// the item's Text is then left empty.
+	src *sourceMap
 }
 
 // newVisitor allocates a zero-value visitor ready to use.
@@ -1038,6 +1044,10 @@ func (v *visitor) VisitProjectionItem(ctx *gen.ProjectionItemContext) interface{
 	if symCtx := ctx.Symbol(); symCtx != nil {
 		s := symbolText(symCtx)
 		item.Alias = &s
+	} else if v.src != nil {
+		if e := ctx.Expression(); e != nil && e.GetStart() != nil && e.GetStop() != nil {
+			item.Text = v.src.text(e.GetStart().GetStart(), e.GetStop().GetStop())
+		}
 	}
 	return item
 }
@@ -2046,6 +2056,15 @@ func (v *visitor) VisitAtom(ctx *gen.AtomContext) interface{} {
 		if isEscapedSymbol(sym.GetText()) {
 			return &ast.Variable{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Name: name}
 		}
+		// A digit-led word that carries an openCypher digit separator or an
+		// approximate-number suffix (`1_000`, `0x1_F`, `1e3d`) is a numeric
+		// literal; the lexer hands it over as ID (rmp #3204).
+		if lit, ok, err := separatedNumericLiteral(name); ok {
+			if err != nil {
+				return &SemaError{Rule: "atom", Pos: positionOf(ctx), Message: err.Error()}
+			}
+			return literalWithPos(lit, positionOf(ctx), endPositionOf(ctx))
+		}
 		// Detect hex (0x…/0X…) and octal (0o…/0O…) integer literals that overflow
 		// int64. The ANTLR lexer tokenises these as ID rather than DIGIT, so they
 		// reach VisitAtom as symbol tokens. When the literal is valid and fits in
@@ -2810,9 +2829,12 @@ func (v *visitor) VisitNumLit(ctx *gen.NumLitContext) interface{} {
 	if text == "" {
 		return &SemaError{Rule: "numLit", Pos: positionOf(ctx), Message: "empty number literal"}
 	}
+	// openCypher digit separators (`1_000.000_1`) are dropped before parsing;
+	// the lexer admits `_` only between two digits (rmp #3204).
+	text = strings.ReplaceAll(text, "_", "")
 	// Try float first (handles scientific notation / decimals in the DIGIT token).
-	if strings.ContainsAny(text, ".eEfFdD") {
-		f, err := strconv.ParseFloat(text, 64)
+	if !isHexOrOctalText(text) && strings.ContainsAny(text, ".eEfFdD") {
+		f, err := strconv.ParseFloat(trimApproximateSuffix(text), 64)
 		if err != nil {
 			// Distinguish overflow (FloatingPointOverflow per openCypher TCK
 			// Literals5 [27]) from a malformed literal (generic SemaError).
@@ -2820,6 +2842,12 @@ func (v *visitor) VisitNumLit(ctx *gen.NumLitContext) interface{} {
 				return &SemaError{Rule: "numLit", Pos: positionOf(ctx), Message: "floating-point literal out of range: " + text}
 			}
 			return &SemaError{Rule: "numLit", Pos: positionOf(ctx), Message: "invalid number: " + text}
+		}
+		// A float literal has no signed zero: `-0.0` and `-.0` are 0.0 (TCK
+		// Literals5 [9], [10]). f == 0 holds for -0, and the assignment drops
+		// the sign.
+		if f == 0 {
+			f = 0
 		}
 		return &ast.FloatLiteral{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Value: f}
 	}
@@ -3322,6 +3350,23 @@ func multDivOperators(ctx *gen.MultDivExpressionContext) []string {
 // represented as a signed positive hex literal but is valid when negated.
 func parseInt(s string) (int64, error) {
 	s = strings.TrimSpace(s)
+	// A negative hexadecimal or octal literal reaches here whole since rmp
+	// #3206 made DIGIT accept `-0x…`: parse the magnitude and negate it, so
+	// -0x8000000000000000 is INT64_MIN.
+	if rest, neg := strings.CutPrefix(s, "-"); neg && isHexOrOctalText(rest) {
+		base := 16
+		if rest[1] == 'o' || rest[1] == 'O' {
+			base = 8
+		}
+		u, err := strconv.ParseUint(rest[2:], base, 64)
+		if err != nil {
+			return 0, err
+		}
+		if u > 1<<63 {
+			return 0, &strconv.NumError{Func: "ParseInt", Num: s, Err: strconv.ErrRange}
+		}
+		return int64(-u), nil // u <= 1<<63, so -u is exact in two's complement
+	}
 	switch {
 	case strings.HasPrefix(s, "0x") || strings.HasPrefix(s, "0X"):
 		return strconv.ParseInt(s[2:], 16, 64)
@@ -3330,6 +3375,80 @@ func parseInt(s string) (int64, error) {
 	default:
 		return strconv.ParseInt(s, 10, 64)
 	}
+}
+
+// isHexOrOctalText reports whether s, without a sign, is a hexadecimal (0x…)
+// or octal (0o…) integer literal.
+func isHexOrOctalText(s string) bool {
+	return len(s) > 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X' || s[1] == 'o' || s[1] == 'O')
+}
+
+// trimApproximateSuffix removes openCypher's <approximate number suffix> (F, D,
+// f or d) from a decimal float literal; strconv.ParseFloat does not accept it.
+func trimApproximateSuffix(s string) string {
+	if n := len(s); n > 1 {
+		switch s[n-1] {
+		case 'f', 'F', 'd', 'D':
+			return s[:n-1]
+		}
+	}
+	return s
+}
+
+// separatedLiteralRE matches the openCypher numeric literals that carry a digit
+// separator or an approximate-number suffix, which the lexer tokenises as ID:
+// <unsigned decimal integer>, <unsigned hexadecimal integer> and <unsigned
+// octal integer> with `_` between digits, and a decimal in scientific notation
+// with an optional F/D suffix (opencypher/openCypher 677cbafa,
+// grammar/openCypher.bnf, <unsigned numeric literal>).
+var separatedLiteralRE = regexp.MustCompile(`(?i)^(?:` +
+	`0x(?:_?[0-9a-f])+|0o(?:_?[0-7])+|` +
+	`[0-9](?:_?[0-9])*(?:e[+-]?[0-9](?:_?[0-9])*)?[fd]?` +
+	`)$`)
+
+// separatedNumericLiteral parses name as an openCypher numeric literal when it
+// carries a digit separator or an approximate-number suffix. ok is false for
+// any other word, which the caller then treats as before. An integer suffixed
+// with F or D is not an openCypher literal (a suffix needs a mantissa with a
+// fraction or an exponent), so it is left to the caller.
+func separatedNumericLiteral(name string) (lit ast.Expression, ok bool, err error) {
+	if name == "" || name[0] < '0' || name[0] > '9' || !separatedLiteralRE.MatchString(name) {
+		return nil, false, nil
+	}
+	hasSep := strings.Contains(name, "_")
+	suffix := trimApproximateSuffix(name) != name && !isHexOrOctalText(name)
+	if !hasSep && !suffix {
+		return nil, false, nil
+	}
+	text := strings.ReplaceAll(name, "_", "")
+	isFloat := !isHexOrOctalText(text) && strings.ContainsAny(text, "eE")
+	if suffix && !isFloat {
+		return nil, false, nil
+	}
+	if isFloat {
+		f, perr := strconv.ParseFloat(trimApproximateSuffix(text), 64)
+		if perr != nil {
+			return nil, true, fmt.Errorf("floating-point literal out of range: %s", name)
+		}
+		return &ast.FloatLiteral{Value: f}, true, nil
+	}
+	n, perr := parseInt(text)
+	if perr != nil {
+		return nil, true, fmt.Errorf("integer literal out of range: %s", name)
+	}
+	return &ast.IntLiteral{Value: n}, true, nil
+}
+
+// literalWithPos stamps a literal built by [separatedNumericLiteral] with its
+// source span.
+func literalWithPos(lit ast.Expression, pos, end ast.Position) ast.Expression {
+	switch l := lit.(type) {
+	case *ast.FloatLiteral:
+		l.Pos, l.EndPos = pos, end
+	case *ast.IntLiteral:
+		l.Pos, l.EndPos = pos, end
+	}
+	return lit
 }
 
 // looksLikeExponentFloat reports whether s has the textual shape of a

@@ -1977,7 +1977,16 @@ func NewDeleteNode(nodeVar string, child LogicalPlan) *DeleteNode {
 func (d *DeleteNode) Children() []LogicalPlan { return []LogicalPlan{d.Child} }
 
 // Vars implements LogicalPlan.
-func (d *DeleteNode) Vars() []string { return []string{d.NodeVar} }
+//
+// A target that is not a bare variable (`DELETE null`, `DELETE l[0]`) binds
+// nothing, so it reports no variable: NodeVar then holds the expression's text,
+// which is not a name in scope and must not reach `RETURN *` (rmp #3208).
+func (d *DeleteNode) Vars() []string {
+	if _, isVar := d.TargetExpr.(*ast.Variable); d.TargetExpr != nil && !isVar {
+		return nil
+	}
+	return []string{d.NodeVar}
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -2029,7 +2038,14 @@ func NewDetachDeleteExpr(nodeVar string, targetExpr ast.Expression, child Logica
 func (d *DetachDelete) Children() []LogicalPlan { return []LogicalPlan{d.Child} }
 
 // Vars implements LogicalPlan.
-func (d *DetachDelete) Vars() []string { return []string{d.NodeVar} }
+//
+// A target that is not a bare variable binds nothing; see [DeleteNode.Vars].
+func (d *DetachDelete) Vars() []string {
+	if _, isVar := d.TargetExpr.(*ast.Variable); d.TargetExpr != nil && !isVar {
+		return nil
+	}
+	return []string{d.NodeVar}
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 

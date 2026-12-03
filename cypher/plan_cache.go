@@ -1,6 +1,8 @@
 package cypher
 
 import (
+	"context"
+	"errors"
 	"hash/maphash"
 	"sync"
 	"sync/atomic"
@@ -738,6 +740,11 @@ func (g *planBuildGroup) do(key string, gen uint64, build func(string) (*planCac
 		<-b.done
 		if b.entry == nil && b.err == nil {
 			return build(key) // leader panicked; do not inherit its silence
+		}
+		if errors.Is(b.err, context.Canceled) || errors.Is(b.err, context.DeadlineExceeded) {
+			// The leader's statement was cancelled; that says nothing about this
+			// one, so it compiles under its own context (rmp #3205).
+			return build(key)
 		}
 		return b.entry, b.err
 	}

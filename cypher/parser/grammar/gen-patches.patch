@@ -1,253 +1,7 @@
 diff --git a/cypher/parser/gen/cypher_parser.go b/cypher/parser/gen/cypher_parser.go
-index e6eb90d..41dedfd 100644
 --- a/cypher/parser/gen/cypher_parser.go
 +++ b/cypher/parser/gen/cypher_parser.go
-@@ -3622,84 +3622,188 @@ func (s *MultiPartQContext) Accept(visitor antlr.ParseTreeVisitor) interface{} {
- 	}
- }
- 
-+// peekHasWithBeforeReturn looks ahead in the token stream to determine
-+// whether another top-level WITH clause appears before the next RETURN or
-+// end-of-input. It is used by [MultiPartQ] to decide whether to loop for
-+// another (updatingStatement* withSt) iteration after the current WITH.
-+//
-+// Top-level means: not nested inside parentheses or brackets — so EXISTS{},
-+// COUNT{}, and CALL { … } subqueries that happen to contain a WITH do not
-+// trigger a false positive.
-+//
-+// A WITH token that is the second word of the STARTS WITH or ENDS WITH string
-+// operator is not a clause and is skipped (rmp #2981); see
-+// [isStringOperatorWith]. The scan reads default-channel tokens, so string
-+// literals, comments, escaped identifiers, letter case and the whitespace
-+// between the two words are already resolved by the lexer.
-+func (p *CypherParser) peekHasWithBeforeReturn() bool {
-+	const maxLook = 4096
-+	stream := p.GetTokenStream()
-+	// prev1 and prev2 are the types of the one and two default-channel tokens
-+	// before LT(i); they start at the tokens the current WITH clause consumed.
-+	prev1, prev2 := tokenTypeOrInvalid(stream.LT(-1)), tokenTypeOrInvalid(stream.LT(-2))
-+	depth := 0
-+	for i := 1; i <= maxLook; i++ {
-+		tok := stream.LT(i).GetTokenType()
-+		switch tok {
-+		case antlr.TokenEOF, CypherParserRETURN:
-+			return false
-+		case CypherParserWITH:
-+			if depth == 0 && !isStringOperatorWith(prev1, prev2) {
-+				return true
-+			}
-+		case CypherParserLPAREN, CypherParserLBRACK, CypherParserLBRACE:
-+			depth++
-+		case CypherParserRPAREN, CypherParserRBRACK, CypherParserRBRACE:
-+			if depth > 0 {
-+				depth--
-+			}
-+		}
-+		prev1, prev2 = tok, prev1
-+	}
-+	return false
-+}
-+
-+// tokenTypeOrInvalid returns tok's type, or antlr.TokenInvalidType when tok is
-+// nil (a look-behind past the start of the stream).
-+func tokenTypeOrInvalid(tok antlr.Token) int {
-+	if tok == nil {
-+		return antlr.TokenInvalidType
-+	}
-+	return tok.GetTokenType()
-+}
-+
-+// isStringOperatorWith reports whether a WITH token preceded by tokens of types
-+// prev1 (immediately before) and prev2 (before prev1) is the second word of the
-+// STARTS WITH or ENDS WITH operator rather than a WITH clause.
-+//
-+// STARTS and ENDS are reserved words, so outside the operator they occur only
-+// where the grammar accepts a name: a property key after DOT, a label or
-+// relationship type after COLON or STICK, or a map key, which COLON always
-+// follows. A STARTS or ENDS directly after DOT, COLON or STICK is therefore a
-+// name, and a WITH following it opens a clause (`ORDER BY n.ends WITH n`,
-+// `WHERE n:STARTS WITH n`). Any other STARTS or ENDS before WITH follows an
-+// operand and is the operator.
-+func isStringOperatorWith(prev1, prev2 int) bool {
-+	if prev1 != CypherParserSTARTS && prev1 != CypherParserENDS {
-+		return false
-+	}
-+	switch prev2 {
-+	case CypherParserDOT, CypherParserCOLON, CypherParserSTICK:
-+		return false
-+	}
-+	return true
-+}
-+
-+// MultiPartQ is patched to handle chained WITH clauses (e.g.
-+// `WITH x AS y UNWIND … WITH z AS w RETURN w`). The ANTLR-generated body
-+// uses AdaptivePredict to decide whether to loop, which the regenerated ATN
-+// fails on certain valid multi-WITH shapes; the hand-written loop below
-+// inspects the token stream directly via [peekHasWithBeforeReturn] and is
-+// robust against grammar regeneration.
- func (p *CypherParser) MultiPartQ() (localctx IMultiPartQContext) {
- 	localctx = NewMultiPartQContext(p, p.GetParserRuleContext(), p.GetState())
- 	p.EnterRule(localctx, 30, CypherParserRULE_multiPartQ)
- 	var _la int
- 
--	var _alt int
--
- 	p.EnterOuterAlt(localctx, 1)
--	p.SetState(301)
--	p.GetErrorHandler().Sync(p)
--	if p.HasError() {
--		goto errorExit
--	}
--	_la = p.GetTokenStream().LA(1)
--
--	for (int64(_la) & ^0x3f) == 0 && ((int64(1)<<_la)&577727389967056896) != 0 {
--		{
--			p.SetState(298)
--			p.ReadingStatement()
--		}
- 
--		p.SetState(303)
--		p.GetErrorHandler().Sync(p)
-+	// multiPartQInvokingStates (rmp #2899): every rule call below is preceded
-+	// by p.SetState(N), where N is the ATN state at which the generated
-+	// multiPartQ body invokes that rule. The callee's context records the
-+	// current state as its invoking state, and full-context (LL) prediction
-+	// and error recovery follow it through the context chain, asserting that
-+	// the state's first transition is a RuleTransition (antlr4-go v4.13.1
-+	// predictionContextFromRuleContext, DefaultErrorStrategy
-+	// getErrorRecoverySet). Without it the callee inherited the rule's start
-+	// state, and any LL fallback below a WITH panicked. The states are
-+	// checked by TestHandWrittenRuleInvokingStates in cypher/parser.
-+
-+	// readingStatementMask is the set of token types that can start a
-+	// readingStatement: MATCH, OPTIONAL MATCH, UNWIND, and in-query CALL.
-+	const readingStatementMask = (int64(1) << CypherParserMATCH) |
-+		(int64(1) << CypherParserOPTIONAL) |
-+		(int64(1) << CypherParserUNWIND) |
-+		(int64(1) << CypherParserCALL)
-+
-+	// isReadingStart reports whether token type _la can start a readingStatement.
-+	isReadingStart := func(la int) bool {
-+		return (int64(la) & ^0x3f) == 0 && (int64(1)<<la)&readingStatementMask != 0
-+	}
-+
-+	// updatingStatementMask: CREATE, DELETE, DETACH, MERGE, REMOVE, SET.
-+	const updatingStatementMask = (int64(1) << CypherParserCREATE) |
-+		(int64(1) << CypherParserDELETE) |
-+		(int64(1) << CypherParserDETACH) |
-+		(int64(1) << CypherParserMERGE) |
-+		(int64(1) << CypherParserREMOVE) |
-+		(int64(1) << CypherParserSET)
-+
-+	isUpdatingStart := func(la int) bool {
-+		// FOREACH's token id exceeds 63, so it cannot live in the int64 mask;
-+		// check it explicitly (it is an updating statement, per the grammar).
-+		if la == CypherParserFOREACH {
-+			return true
-+		}
-+		return (int64(la) & ^0x3f) == 0 && (int64(1)<<la)&updatingStatementMask != 0
-+	}
-+
-+	// Consume the initial readingStatement* before the first WITH.
-+	_la = p.GetTokenStream().LA(1)
-+	for isReadingStart(_la) {
-+		p.SetState(298)
-+		p.ReadingStatement()
- 		if p.HasError() {
- 			goto errorExit
- 		}
- 		_la = p.GetTokenStream().LA(1)
- 	}
--	p.SetState(311)
--	p.GetErrorHandler().Sync(p)
--	if p.HasError() {
--		goto errorExit
--	}
--	_alt = 1
--	for ok := true; ok; ok = _alt != 2 && _alt != antlr.ATNInvalidAltNumber {
--		switch _alt {
--		case 1:
--			p.SetState(307)
--			p.GetErrorHandler().Sync(p)
-+
-+	// Main loop: (readingStatement* updatingStatement* withSt)+
-+	// The first iteration is always taken (the grammar guarantees at least one
-+	// WITH in a multiPartQ).
-+	for {
-+		// updatingStatement*
-+		_la = p.GetTokenStream().LA(1)
-+		for isUpdatingStart(_la) {
-+			p.SetState(304)
-+			p.UpdatingStatement()
- 			if p.HasError() {
- 				goto errorExit
- 			}
- 			_la = p.GetTokenStream().LA(1)
--
--			for (int64((_la-40)) & ^0x3f) == 0 && ((int64(1)<<(_la-40))&562949953442067) != 0 {
--				{
--					p.SetState(304)
--					p.UpdatingStatement()
--				}
--
--				p.SetState(309)
--				p.GetErrorHandler().Sync(p)
--				if p.HasError() {
--					goto errorExit
--				}
--				_la = p.GetTokenStream().LA(1)
--			}
--			{
--				p.SetState(310)
--				p.WithSt()
--			}
--
--		default:
--			p.SetError(antlr.NewNoViableAltException(p, nil, nil, nil, nil, nil))
--			goto errorExit
- 		}
- 
--		p.SetState(313)
--		p.GetErrorHandler().Sync(p)
--		_alt = p.GetInterpreter().AdaptivePredict(p.BaseParser, p.GetTokenStream(), 24, p.GetParserRuleContext())
-+		// withSt (required)
-+		p.SetState(310)
-+		p.WithSt()
- 		if p.HasError() {
- 			goto errorExit
- 		}
-+
-+		// After the WITH, decide whether to loop: loop only if there is another
-+		// WITH before the next RETURN/EOF.
-+		if !p.peekHasWithBeforeReturn() {
-+			break
-+		}
-+
-+		// More WITH clauses ahead — consume the readingStatement* segment that
-+		// precedes the next updatingStatement*/withSt group.
-+		_la = p.GetTokenStream().LA(1)
-+		for isReadingStart(_la) {
-+			p.SetState(298)
-+			p.ReadingStatement()
-+			if p.HasError() {
-+				goto errorExit
-+			}
-+			_la = p.GetTokenStream().LA(1)
-+		}
- 	}
--	{
--		p.SetState(315)
--		p.SinglePartQ()
--	}
-+
-+	// Terminal singlePartQ handles the final RETURN and any reading/updating
-+	// clauses that follow the last WITH.
-+	p.SetState(315)
-+	p.SinglePartQ()
- 
- errorExit:
- 	if p.HasError() {
-@@ -11683,11 +11787,21 @@ func (p *CypherParser) Atom() (localctx IAtomContext) {
+@@ -11778,11 +11778,21 @@
  	p.EnterRule(localctx, 116, CypherParserRULE_atom)
  	p.SetState(654)
  	p.GetErrorHandler().Sync(p)
@@ -255,7 +9,7 @@ index e6eb90d..41dedfd 100644
 +	var atomAlt int
  	if p.HasError() {
  		goto errorExit
- 	}
++	}
 +	atomAlt = p.GetInterpreter().AdaptivePredict(p.BaseParser, p.GetTokenStream(), 70, p.GetParserRuleContext())
 +	// atomNumericIDFix: a purely-numeric token (e.g. "3", "42") was lexed as ID
 +	// instead of DIGIT due to lexer-rule ordering. AdaptivePredict picks the
@@ -263,14 +17,14 @@ index e6eb90d..41dedfd 100644
 +	// integer flows through NumLit and becomes an IntLiteral in the AST.
 +	if atomAlt == 11 && isNumericIDToken(p.GetTokenStream().LT(1)) {
 +		atomAlt = 1
-+	}
+ 	}
  
 -	switch p.GetInterpreter().AdaptivePredict(p.BaseParser, p.GetTokenStream(), 70, p.GetParserRuleContext()) {
 +	switch atomAlt {
  	case 1:
  		p.EnterOuterAlt(localctx, 1)
  		{
-@@ -16173,9 +16287,16 @@ func (p *CypherParser) Literal() (localctx ILiteralContext) {
+@@ -16295,9 +16305,16 @@
  	localctx = NewLiteralContext(p, p.GetParserRuleContext(), p.GetState())
  	p.EnterRule(localctx, 160, CypherParserRULE_literal)
  	p.SetState(865)
@@ -290,10 +44,12 @@ index e6eb90d..41dedfd 100644
  	}
  
  	switch p.GetTokenStream().LA(1) {
-@@ -16193,6 +16314,21 @@ func (p *CypherParser) Literal() (localctx ILiteralContext) {
+@@ -16313,6 +16330,21 @@
+ 		{
+ 			p.SetState(859)
  			p.NumLit()
- 		}
- 
++		}
++
 +	case CypherParserID:
 +		// literalNumericIDFix: a purely-numeric token was lexed as ID instead of
 +		// DIGIT due to lexer-rule ordering. Treat it as a NumLit so that integer
@@ -307,12 +63,10 @@ index e6eb90d..41dedfd 100644
 +		} else {
 +			p.SetError(antlr.NewNoViableAltException(p, nil, nil, nil, nil, nil))
 +			goto errorExit
-+		}
-+
+ 		}
+ 
  	case CypherParserNULL_W:
- 		p.EnterOuterAlt(localctx, 3)
- 		{
-@@ -16380,7 +16516,6 @@ func (s *RangeLitContext) Accept(visitor antlr.ParseTreeVisitor) interface{} {
+@@ -16502,7 +16534,6 @@
  func (p *CypherParser) RangeLit() (localctx IRangeLitContext) {
  	localctx = NewRangeLitContext(p, p.GetParserRuleContext(), p.GetState())
  	p.EnterRule(localctx, 162, CypherParserRULE_rangeLit)
@@ -320,7 +74,7 @@ index e6eb90d..41dedfd 100644
  
  	p.EnterOuterAlt(localctx, 1)
  	{
-@@ -16391,28 +16526,19 @@ func (p *CypherParser) RangeLit() (localctx IRangeLitContext) {
+@@ -16513,28 +16544,19 @@
  			goto errorExit
  		}
  	}
@@ -356,7 +110,7 @@ index e6eb90d..41dedfd 100644
  		{
  			p.SetState(871)
  			p.Match(CypherParserRANGE)
-@@ -16421,20 +16547,13 @@ func (p *CypherParser) RangeLit() (localctx IRangeLitContext) {
+@@ -16543,21 +16565,14 @@
  				goto errorExit
  			}
  		}
@@ -368,7 +122,7 @@ index e6eb90d..41dedfd 100644
  			goto errorExit
  		}
 -		_la = p.GetTokenStream().LA(1)
--
+ 
 -		if _la == CypherParserDIGIT {
 -			{
 -				p.SetState(872)
@@ -376,10 +130,11 @@ index e6eb90d..41dedfd 100644
 -			}
 -
 -		}
- 
+-
  	}
  
-@@ -16648,7 +16767,18 @@ func (p *CypherParser) NumLit() (localctx INumLitContext) {
+ errorExit:
+@@ -16770,7 +16785,18 @@
  	localctx = NewNumLitContext(p, p.GetParserRuleContext(), p.GetState())
  	p.EnterRule(localctx, 166, CypherParserRULE_numLit)
  	p.EnterOuterAlt(localctx, 1)
@@ -399,7 +154,7 @@ index e6eb90d..41dedfd 100644
  		p.SetState(879)
  		p.Match(CypherParserDIGIT)
  		if p.HasError() {
-@@ -18070,6 +18200,70 @@ func (p *CypherParser) ReservedWord() (localctx IReservedWordContext) {
+@@ -18207,6 +18233,70 @@
  	return localctx
  }
  

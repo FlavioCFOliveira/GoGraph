@@ -120,6 +120,34 @@ re-applied after any upstream refresh:
   regenerated with every pinned state of 600 or above moved by +10; its
   `MultiPartQ` states, which precede `readingStatement`, did not move.
 
+- **Numeric literals** (rmp #3204, rmp #3206) — lexer only. `FLOAT` reads both
+  parts of a decimal and the exponent with the new `DecDigits` fragment
+  (`[0-9] ([0-9_]* [0-9])?`), so a part may begin with 0: `1.0e-3` and `0.0`
+  are one token. `DIGIT`'s hexadecimal alternative is `HexDigits` (the
+  `0x`-prefixed integer) instead of the single-character `HexDigit`, so `a-c`
+  is no longer `a` followed by the "number" `-c`; a literal `'0'` alternative
+  keeps `-0`, which `normalizeVarlenBounds` writes for a zero lower bound, one
+  token. Source: openCypher `677cbafa` `grammar/openCypher.bnf`, <unsigned
+  numeric literal>. No token was added, so token ids are unchanged.
+
+- **Keywords as names** (rmp #3210) — every openCypher keyword GoGraph
+  tokenises is listed in `symbol`, and `reservedWord` keeps only the words that
+  are not openCypher keywords (CONSTRAINT, DO, FOR, REQUIRE, UNIQUE, MANDATORY,
+  SCALAR, OF, ADD, DROP). openCypher `677cbafa` reserves no word: <keyword> is
+  <non-reserved word>, which <identifier> admits. Where a keyword reading and a
+  name reading are both viable, prediction takes the keyword's: `RETURN null`
+  is the null literal.
+
+- **Multi-part query** (rmp #3211, rmp #3205) — `multiPartQ` is
+  `(readingStatement* updatingStatement* withSt)+ singlePartQ`, openCypher's
+  oC_MultiPartQuery. Upstream had `readingStatement*` outside the group, which is
+  why `gen-patches.patch` used to replace the generated `MultiPartQ()` with a
+  hand-written body. That body decided by scanning tokens, so it misread a WITH
+  after `CALL { … RETURN … }` and a keyword used as a name, and it looped
+  forever when a WITH clause failed to parse. The patch no longer touches
+  `MultiPartQ()`. The rule's ATN state count is unchanged, so no pinned state
+  moved; `symbol` and `reservedWord` follow every patched rule.
+
 ## How to update
 
 1. Identify the new commit hash:
@@ -150,8 +178,8 @@ re-applied after any upstream refresh:
    The target runs ANTLR, then `scripts/fix-antlr-gen.py` (`go vet` clean-up
    plus checkout-independent header normalisation), then `goimports`, then
    re-applies the hand-written parser patches captured in `gen-patches.patch`
-   (see `docs/tck/parser-report.md` — numeric-ID workarounds, chained-WITH,
-   and optional CALL parentheses). For an unchanged grammar this
+   (see `docs/tck/parser-report.md` — the numeric-ID workarounds in `Atom`,
+   `Literal`, `RangeLit` and `NumLit`). For an unchanged grammar this
    reproduces `cypher/parser/gen/` byte-for-byte.
 
    If a grammar change shifts the code the patches target, the `git apply`
@@ -185,8 +213,8 @@ re-applied after any upstream refresh:
      result, which a compile check cannot do.
    - **Run `TestHandWrittenRuleInvokingStates`**
      (`cypher/parser/invoking_state_2899_test.go`) after every regeneration.
-     The hand-written rule body in the patch (`MultiPartQ`) calls
-     `p.SetState(N)` before each sub-rule call, with `N` taken from the
+     A hand-written sub-rule call in the patch (`Literal`'s numeric-ID branch
+     calls `NumLit()`) is preceded by `p.SetState(N)`, with `N` taken from the
      generated code, because antlr4-go requires every context's invoking
      state to be a rule-invocation state (rmp #2899). These are absolute
      state numbers: if a grammar change shifts them, the test fails. Re-read

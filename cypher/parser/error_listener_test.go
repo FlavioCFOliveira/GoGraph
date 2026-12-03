@@ -45,8 +45,11 @@ func invalidQueryCases() []errorCase30 {
 			wantInMsg: "parse error",
 		},
 		{
+			// `RETURN DISTINCT` alone is valid syntax since rmp #3210: openCypher
+			// 677cbafa reserves no keyword, so it returns a variable named
+			// DISTINCT. A trailing comma keeps the case a syntax error.
 			name:      "return_distinct_only",
-			query:     "RETURN DISTINCT",
+			query:     "RETURN DISTINCT,",
 			wantLine:  1,
 			wantInMsg: "parse error",
 		},
@@ -81,7 +84,7 @@ func invalidQueryCases() []errorCase30 {
 			name:      "unclosed_call_args",
 			query:     "CALL db.labels( RETURN n",
 			wantLine:  1,
-			wantToken: "RETURN",
+			wantToken: "n", // RETURN is first read as a name (rmp #3210)
 			wantInMsg: "unexpected",
 		},
 
@@ -102,7 +105,7 @@ func invalidQueryCases() []errorCase30 {
 			name:      "dangling_comparison",
 			query:     "MATCH (n) WHERE n.x = RETURN n",
 			wantLine:  1,
-			wantToken: "RETURN",
+			wantToken: "n", // RETURN is first read as a name (rmp #3210)
 			wantInMsg: "unexpected",
 		},
 		{
@@ -223,7 +226,7 @@ func invalidQueryCases() []errorCase30 {
 			name:      "unwind_no_expr",
 			query:     "UNWIND AS x RETURN x",
 			wantLine:  1,
-			wantToken: "AS",
+			wantToken: "x", // the first AS is first read as a name (rmp #3210)
 			wantInMsg: "unexpected",
 		},
 
@@ -232,29 +235,31 @@ func invalidQueryCases() []errorCase30 {
 			name:      "where_no_predicate",
 			query:     "MATCH (n) WHERE RETURN n",
 			wantLine:  1,
-			wantToken: "RETURN",
+			wantToken: "n", // RETURN is first read as a name (rmp #3210)
 			wantInMsg: "unexpected",
 		},
 		{
 			name:      "and_no_left_side",
 			query:     "MATCH (n) WHERE AND n.x = 1 RETURN n",
 			wantLine:  1,
-			wantToken: "AND",
+			wantToken: "n", // AND is first read as a name (rmp #3210)
 			wantInMsg: "unexpected",
 		},
 		{
 			name:      "and_no_right_side",
 			query:     "MATCH (n) WHERE n.x = 1 AND RETURN n",
 			wantLine:  1,
-			wantToken: "RETURN",
+			wantToken: "n", // RETURN is first read as a name (rmp #3210)
 			wantInMsg: "unexpected",
 		},
 		{
-			name:      "not_no_operand",
-			query:     "MATCH (n) WHERE NOT RETURN n",
+			name: "not_no_operand",
+			// `WHERE NOT RETURN n` is valid syntax since rmp #3210 (NOT is a
+			// variable there); without the trailing `n` it stays an error.
+			query:     "MATCH (n) WHERE NOT RETURN",
 			wantLine:  1,
-			wantToken: "RETURN",
-			wantInMsg: "unexpected",
+			wantToken: "",
+			wantInMsg: "parse error",
 		},
 
 		// ---- DELETE / REMOVE / SET errors -----------------------------------
@@ -329,14 +334,14 @@ func invalidQueryCases() []errorCase30 {
 			name:      "when_no_condition",
 			query:     "RETURN CASE WHEN THEN 1 END",
 			wantLine:  1,
-			wantToken: "THEN",
+			wantToken: "WHEN", // CASE is first read as a name (rmp #3210)
 			wantInMsg: "unexpected",
 		},
 		{
 			name:      "when_no_then",
 			query:     "RETURN CASE WHEN 1 = 1 END",
 			wantLine:  1,
-			wantToken: "END",
+			wantToken: "WHEN", // CASE is first read as a name (rmp #3210)
 			wantInMsg: "unexpected",
 		},
 

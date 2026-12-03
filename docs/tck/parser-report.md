@@ -171,14 +171,15 @@ into the generated visitor interface — no manual fix-up is required for
 COUNT{} itself; only the **numeric-ID workarounds above** must be
 re-applied after regeneration.
 
-### C. Chained-WITH rewrite (task #376)
+### C. Chained-WITH rewrite (task #376) — retired by rmp #3211
 
-`MultiPartQ()` in the generated parser was patched to consume
+`MultiPartQ()` in the generated parser was once patched to consume
 `readingStatement*` segments interleaved with each `WITH` clause,
-enabling `MATCH … WITH … MATCH … WITH … RETURN …` chains. The edit lives
-inside `MultiPartQ()`; the helper logic is in-line so no end-of-file
-helper needs to be restored. Re-apply this patch after each
-regeneration.
+enabling `MATCH … WITH … MATCH … WITH … RETURN …` chains. rmp #3211 fixed
+the grammar instead: `multiPartQ` is now
+`(readingStatement* updatingStatement* withSt)+ singlePartQ`, openCypher's
+oC_MultiPartQuery, so the generated `MultiPartQ()` is used unchanged and
+`gen-patches.patch` no longer touches it.
 
 ### D. In-query CALL parentheses (task #43bdb24)
 

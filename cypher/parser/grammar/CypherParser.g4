@@ -113,8 +113,19 @@ singlePartQ
     : readingStatement* (returnSt | updatingStatement+ returnSt?)
     ;
 
+// multiPartQ follows openCypher's oC_MultiPartQuery, where the reading clauses
+// are INSIDE the repeated group: `( oC_ReadingClause* oC_UpdatingClause*
+// oC_With )+ oC_SinglePartQuery` (opencypher/openCypher 1.0.0-M23 (007895af)
+// grammar/cypher.xml; likewise 677cbafa grammar/openCypher.bnf, where a query is
+// a sequence of clauses). Upstream had `readingStatement*` outside the group,
+// so `WITH … MATCH … WITH … RETURN` did not parse and a hand-written
+// MultiPartQ() in gen-patches.patch replaced the generated body. That body
+// decided by scanning tokens for WITH and RETURN, so it misread a WITH after a
+// CALL { … RETURN … } subquery (rmp #3211) and a keyword used as a name
+// (rmp #3210), and it looped forever when a WITH clause failed to parse
+// (rmp #3205). With the group corrected the generated body is used unchanged.
 multiPartQ
-    : readingStatement* (updatingStatement* withSt)+ singlePartQ
+    : (readingStatement* updatingStatement* withSt)+ singlePartQ
     ;
 
 matchSt
@@ -511,6 +522,16 @@ name
 // language. Listing them in `symbol` also covers `name` (name : symbol |
 // reservedWord), so they remain legal wherever a name is; listing them in BOTH
 // would make `name` ambiguous.
+//
+// Every openCypher keyword GoGraph tokenises is listed here too (rmp #3210).
+// openCypher 677cbafa (grammar/openCypher.bnf) reserves no word: <keyword> is
+// <non-reserved word>, and <identifier> admits a <non-reserved word>, so each of
+// them is a legal variable, alias, label and property key, as `WITH 1 AS on
+// RETURN on` requires. They moved here from reservedWord rather than being
+// listed in both, for the reason given above. Where a keyword reading and a
+// name reading are both viable, adaptive prediction takes the lowest
+// alternative, which in every rule that offers both is the keyword's:
+// `RETURN null` is the null literal.
 symbol
     : ESC_LITERAL
     | ID
@@ -524,63 +545,69 @@ symbol
     | PROFILE
     | REDUCE
     | COLLECT
-    ;
-
-reservedWord
-    : ALL
+    | ALL
+    | AND
+    | AS
     | ASC
     | ASCENDING
     | BY
+    | CALL
+    | CASE
+    | CONTAINS
     | CREATE
     | DELETE
     | DESC
     | DESCENDING
     | DETACH
+    | DISTINCT
+    | ELSE
+    | END
+    | ENDS
     | EXISTS
+    | FALSE
+    | IN
+    | IS
     | LIMIT
     | MATCH
     | MERGE
+    | NOT
+    | NULL_W
     | ON
     | OPTIONAL
+    | OR
     | ORDER
     | REMOVE
     | RETURN
     | SET
     | SKIP_W
-    | WHERE
-    | WITH
+    | STARTS
+    | THEN
+    | TRUE
     | UNION
     | UNWIND
-    | AND
-    | AS
-    | CONTAINS
-    | DISTINCT
-    | ENDS
-    | IN
-    | IS
-    | NOT
-    | OR
-    | STARTS
+    | WHEN
+    | WHERE
+    | WITH
     | XOR
-    | FALSE
-    | TRUE
-    | NULL_W
-    | CONSTRAINT
+    | YIELD
+    ;
+
+// reservedWord holds the words GoGraph tokenises that are not openCypher
+// keywords (constraint DDL words). They stay legal wherever a `name` is
+// (property keys, labels, relationship types, map keys) but not as variables.
+reservedWord
+    : CONSTRAINT
     | DO
     | FOR
     | REQUIRE
     | UNIQUE
-    | CASE
-    | WHEN
-    | THEN
-    | ELSE
-    | END
     | MANDATORY
     | SCALAR
     | OF
     | ADD
     | DROP
     ;
+
 foreachSt
     : FOREACH LPAREN symbol IN expression STICK updatingStatement+ RPAREN
     ;
