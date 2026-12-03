@@ -328,6 +328,12 @@ func (m mutationUndo) recordSetNodeProperty(n, key string, prev lpg.PropertyValu
 	// (rmp #3008).
 	if took {
 		m.noteConProp(n, key)
+		// A non-null SET can introduce a property-type violation (rmp #2202),
+		// which it cannot for an existence constraint; the touch is recorded
+		// only while a property-type constraint is active (touched.sets).
+		if m.touched != nil && m.touched.sets {
+			m.touched.touch(n)
+		}
 	}
 	if !m.active() {
 		return

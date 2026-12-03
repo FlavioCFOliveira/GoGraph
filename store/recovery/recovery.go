@@ -770,6 +770,9 @@ var ErrMissingSnapshot = errors.New("recovery: WAL prefix was truncated by a che
 //   - 0xFD ([txn.OpRecordV3]) introduces a v3 (tagged, transaction-
 //     grouped) record; the body after the txnSeq word is copied into
 //     [Op.Body] verbatim for the typed open path.
+//   - 0xFB ([txn.OpRecordV4]) is a v3 record under a marker older builds
+//     refuse (rmp #2202); it is decoded exactly as v3 and reported with
+//     [Op.Version] = [txn.OpRecordV3].
 //   - 0xFE ([txn.OpRecordV2]) introduces a v2 (tagged) record; the
 //     remainder up to the uint16-length-prefixed trailing label is
 //     copied into [Op.Body] verbatim for the typed open path.
@@ -782,6 +785,25 @@ func Decode(payload []byte) (Op, error) {
 	if len(payload) < 1 {
 		metrics.IncCounter("store.recovery.Decode.errors", 1)
 		return Op{}, errors.New("recovery: short payload")
+	}
+	return decodeWith(payload, true)
+}
+
+// decodeWith is [Decode] with the [txn.OpRecordV4] marker optionally refused.
+// acceptV4=false reproduces the dispatch of every build that predates the
+// marker (rmp #2202), which refuses it through the default branch below; the
+// tests use it to prove such a build refuses a store holding a v4 frame
+// rather than misreading it (see [replayAcceptsV4]).
+func decodeWith(payload []byte, acceptV4 bool) (Op, error) {
+	if len(payload) < 1 {
+		metrics.IncCounter("store.recovery.Decode.errors", 1)
+		return Op{}, errors.New("recovery: short payload")
+	}
+	if payload[0] == txn.OpRecordV4 && acceptV4 {
+		// Byte-identical to v3 apart from the marker, so it is decoded AS v3:
+		// every consumer downstream sees an ordinary v3 op. The marker exists
+		// only to make older builds refuse the frame.
+		return decodeV3(payload)
 	}
 	switch payload[0] {
 	case txn.OpRecordV3:
@@ -888,7 +910,10 @@ type ConstraintRecord struct {
 	Property string
 	// Name is the user-defined constraint name.
 	Name string
-	// Kind selects UNIQUE vs NOT NULL.
+	// PropertyType is the canonical type text of a property-type constraint
+	// (rmp #2202), and the empty string for every other kind.
+	PropertyType string
+	// Kind selects UNIQUE, NOT NULL or PROPERTY TYPE.
 	Kind txn.ConstraintKind
 }
 
@@ -918,12 +943,19 @@ func decodeConstraintBody(kind txn.OpKind, body []byte) (ConstraintRecord, bool)
 	if !ok {
 		return ConstraintRecord{}, false
 	}
-	name, _, ok := readU16String(rest)
+	name, rest, ok := readU16String(rest)
 	if !ok {
 		return ConstraintRecord{}, false
 	}
+	var ptype string
+	if ck == txn.ConstraintPropertyType {
+		// The canonical type text follows the name for this kind (rmp #2202).
+		if ptype, _, ok = readU16String(rest); !ok {
+			return ConstraintRecord{}, false
+		}
+	}
 	_ = kind // kind is implied by the caller; the body tag is authoritative.
-	return ConstraintRecord{Kind: ck, Label: label, Property: prop, Name: name}, true
+	return ConstraintRecord{Kind: ck, Label: label, Property: prop, Name: name, PropertyType: ptype}, true
 }
 
 // readU16String reads a uint16 little-endian length prefix followed by that
@@ -1555,10 +1587,11 @@ func openCodec[N comparable, W any](
 		// not lose constraints; WAL ops replayed below layer on top.
 		for _, c := range loaded.Constraints.Specs {
 			cAcc.applyCreate(ConstraintRecord{
-				Kind:     txn.ConstraintKind(c.Kind),
-				Label:    c.Label,
-				Property: c.Property,
-				Name:     c.Name,
+				Kind:         txn.ConstraintKind(c.Kind),
+				Label:        c.Label,
+				Property:     c.Property,
+				Name:         c.Name,
+				PropertyType: c.PropertyType,
 			})
 		}
 		// Seed the index accumulator with the snapshot's durable index-definition
@@ -1751,7 +1784,7 @@ func openCodec[N comparable, W any](
 	// counters are independent, so this is safe whether or not an engine is
 	// later wired in.
 	for i := range res.Constraints {
-		g.AddStoreConstraint(uint8(res.Constraints[i].Kind), res.Constraints[i].Label, res.Constraints[i].Property)
+		g.AddStoreConstraintTyped(uint8(res.Constraints[i].Kind), res.Constraints[i].Label, res.Constraints[i].Property, res.Constraints[i].PropertyType)
 	}
 
 	// Finalise the recovered index definitions: the snapshot's durable index
@@ -2183,6 +2216,7 @@ func replayWALInto[N comparable, W any](
 	idBase *[graph.MapperShards]uint64,
 	legacy *legacyReplay,
 ) (ReplayResult, error) {
+	acceptV4 := replayAcceptsV4(ctx)
 	var res ReplayResult
 	// WAL v2 step 4: the node id marks the log's reservations and clean-close
 	// records name, applied to the mapper once the replay ends, whatever ends it.
@@ -2231,7 +2265,7 @@ func replayWALInto[N comparable, W any](
 			}
 			crossed, belowPending = true, len(pending)
 		}
-		op, derr := Decode(f.Payload)
+		op, derr := decodeWith(f.Payload, acceptV4)
 		if derr != nil {
 			res.TailErr = derr
 			break
@@ -3415,4 +3449,15 @@ func replayRemoveEdge[N comparable, W any](g *lpg.Graph[N, W], src, dst N) bool 
 // the id annex of step 3, which revisits it.
 func mapperPresent(rb snapshot.MapperReadback) bool {
 	return len(rb.Pairs) > 0 || len(rb.RawPairs) > 0
+}
+
+// rejectOpRecordV4Key is the context key under which an in-package test asks a
+// replay to decode as a build that predates [txn.OpRecordV4] (rmp #2202). It is
+// unexported, so no caller outside this package can set it.
+type rejectOpRecordV4Key struct{}
+
+// replayAcceptsV4 reports whether a replay under ctx decodes the
+// [txn.OpRecordV4] marker. It is read once per replay, never per frame.
+func replayAcceptsV4(ctx context.Context) bool {
+	return ctx.Value(rejectOpRecordV4Key{}) == nil
 }

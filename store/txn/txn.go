@@ -379,6 +379,13 @@ const (
 	ConstraintUnique ConstraintKind = iota
 	// ConstraintNotNull tags a NOT NULL constraint.
 	ConstraintNotNull
+	// ConstraintPropertyType tags a property-type constraint (rmp #2202). Its
+	// [OpCreateConstraint] / [OpDropConstraint] body carries a fourth,
+	// uint16-length-prefixed string after the name: the canonical type text
+	// ([Op.PropertyType]). A frame carrying it is written with the
+	// [OpRecordV4] marker so a build that predates it refuses the log instead
+	// of misreading the kind as NOT NULL.
+	ConstraintPropertyType
 )
 
 // IndexKind is the wire tag distinguishing hash from btree in an
@@ -440,6 +447,18 @@ const (
 	// disambiguation scheme documented above; a v1/v2/v3 reader peeks the
 	// first byte to select the decoder.
 	OpRecordV3 uint8 = 0xFD
+	// OpRecordV4 is the marker of a v4-tagged op record (rmp #2202, design
+	// docs/design-schema-indexes-376.md §2.1). Its layout is byte-identical to
+	// a v3 record; only the marker differs. It is written for exactly the
+	// frames that carry a schema record an older build would misread — today a
+	// property-type constraint — and for nothing else, so a store that holds no
+	// such record stays readable by every older build. A build that predates
+	// it rejects the frame with recovery.ErrUnsupportedRecordVersion, which is
+	// fail-stop on open: it refuses the store instead of replaying the record
+	// as something else. 0xFB is the next value of the disambiguation scheme
+	// documented above that no payload uses: 0xFC is taken by the WAL's
+	// control records (store/wal.ControlRecordTag).
+	OpRecordV4 uint8 = 0xFB
 )
 
 // codecHolder is the type-erased view of [Codec] used by Store so the
@@ -1143,6 +1162,10 @@ type Op[N comparable, W any] struct {
 	// ([OpCreateIndex], [OpDropIndex]). It is the zero value ([IndexKindHash])
 	// and ignored for every other op kind.
 	IndexKind IndexKind
+	// PropertyType is the canonical type text of a [ConstraintPropertyType]
+	// schema-DDL op (rmp #2202), e.g. "INTEGER | FLOAT". It is the empty
+	// string for every other op.
+	PropertyType string
 	// noEffect marks an op the latest in-memory apply of [Tx.Commit] found to
 	// change nothing, so the durable step leaves it out of the WAL (rmp #2965,
 	// round 5). It occupies the struct's existing tail padding, so an op costs
@@ -1733,6 +1756,23 @@ func (t *Tx[N, W]) CreateConstraint(kind ConstraintKind, label, property, name s
 	return nil
 }
 
+// CreatePropertyTypeConstraint buffers an [OpCreateConstraint] of kind
+// [ConstraintPropertyType] (rmp #2202): a property-type constraint named name
+// on (label).property requiring the canonical type propertyType. Like
+// [Tx.CreateConstraint] it mutates no graph state; its effect is the durable
+// record recovery replays. propertyType is stored verbatim; validating and
+// normalising it is the caller's job (the Cypher engine does).
+func (t *Tx[N, W]) CreatePropertyTypeConstraint(label, property, name, propertyType string) error {
+	if t.finished {
+		return ErrTxFinished
+	}
+	if err := checkWALSchemaString("constraint property type", propertyType); err != nil {
+		return err
+	}
+	t.ops = append(t.ops, Op[N, W]{Kind: OpCreateConstraint, ConstraintKind: ConstraintPropertyType, Label: label, Key: property, ConstraintName: name, PropertyType: propertyType})
+	return nil
+}
+
 // DropConstraint buffers an [OpDropConstraint] schema change recording that the
 // constraint of the given kind, named name, on (label).property is removed. On
 // recovery the record suppresses an earlier [OpCreateConstraint] for the same
@@ -2126,7 +2166,7 @@ func applySchemaCountOp[N comparable, W any](g *lpg.Graph[N, W], op Op[N, W]) {
 		// never goes through the engine's SetActiveConstraintCount, so a
 		// WAL-truncating checkpoint correctly judges its snapshot NOT
 		// self-sufficient and retains the OpCreateConstraint frame (#1756).
-		g.AddStoreConstraint(uint8(op.ConstraintKind), op.Label, op.Key)
+		g.AddStoreConstraintTyped(uint8(op.ConstraintKind), op.Label, op.Key, op.PropertyType)
 	case OpDropConstraint:
 		// Mirror the create: drop the store-direct constraint slot so the count
 		// falls back to zero once the last constraint is removed.
@@ -2644,7 +2684,7 @@ func putEncodeScratch(b *[]byte) {
 // the on-disk frame is byte-for-byte the same regardless of which encoder built
 // the payload.
 func encodeOpTypedV3Into[N comparable, W any](buf []byte, op Op[N, W], seq uint64, codec Codec[N], wcodec WeightCodec[W], valueLimit int64) ([]byte, error) {
-	buf = append(buf, OpRecordV3, byte(op.Kind))
+	buf = append(buf, opRecordMarker(&op), byte(op.Kind))
 	buf = binary.LittleEndian.AppendUint64(buf, seq)
 	return appendOpBodyTyped(buf, op, codec, wcodec, valueLimit)
 }
@@ -2815,7 +2855,27 @@ func appendOpConstraintBody[N comparable, W any](buf []byte, op Op[N, W]) ([]byt
 	//nolint:gosec // G115: bounded by checkWALSchemaString("constraint name") at txn.go:2170, which fail-stops any identifier over maxWALSchemaStringLen (65535)
 	buf = binary.LittleEndian.AppendUint16(buf, uint16(len(op.ConstraintName)))
 	buf = append(buf, op.ConstraintName...)
+	if op.ConstraintKind == ConstraintPropertyType {
+		// The canonical type text (rmp #2202), present only for this kind; the
+		// frame carries the OpRecordV4 marker, so no older build reads it.
+		if err := checkWALSchemaString("constraint property type", op.PropertyType); err != nil {
+			return nil, err
+		}
+		//nolint:gosec // G115: bounded by checkWALSchemaString("constraint property type") on the line above
+		buf = binary.LittleEndian.AppendUint16(buf, uint16(len(op.PropertyType)))
+		buf = append(buf, op.PropertyType...)
+	}
 	return buf, nil
+}
+
+// opRecordMarker returns the op-record marker a frame of op carries:
+// [OpRecordV4] for a schema record an older build would misread (rmp #2202),
+// [OpRecordV3] for everything else. See [OpRecordV4].
+func opRecordMarker[N comparable, W any](op *Op[N, W]) uint8 {
+	if (op.Kind == OpCreateConstraint || op.Kind == OpDropConstraint) && op.ConstraintKind == ConstraintPropertyType {
+		return OpRecordV4
+	}
+	return OpRecordV3
 }
 
 // maxWALSchemaStringLen is the largest byte length a uint16 length prefix in

@@ -87,21 +87,22 @@ func (e *Engine) runShowConstraints(ctx context.Context, proj *ir.ShowProjection
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	src := e.constraintReg.ListConstraintRows() // [name, type, label, property]
+	src := e.constraintReg.ListConstraintRows() // [name, type, label, property, propertyType]
 	rows := make([]exec.Row, 0, len(src))
 	for _, r := range src {
-		// ListConstraintRows guarantees a four-element [name, type, label,
-		// property] row; guard defensively so a future shape change fails a test
-		// rather than panicking a live query.
-		if len(r) != 4 {
+		// ListConstraintRows guarantees a five-element [name, type, label,
+		// property, propertyType] row; guard defensively so a future shape
+		// change fails a test rather than panicking a live query.
+		if len(r) != 5 {
 			continue
 		}
 		rows = append(rows, exec.Row{
 			r[0], // name
-			r[1], // type: "UNIQUE" | "NOT_NULL"
+			r[1], // type: "UNIQUE" | "NOT_NULL" | "PROPERTY_TYPE"
 			expr.StringValue(showEntityTypeNode),
 			expr.ListValue{r[2]}, // labelsOrTypes
 			expr.ListValue{r[3]}, // properties
+			r[4],                 // propertyType: the declared type, or null (rmp #2202)
 		})
 	}
 	return e.newShowResult(ctx, ir.ShowConstraintColumns, rows, proj, params)

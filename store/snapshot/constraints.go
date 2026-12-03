@@ -39,6 +39,19 @@ const constraintsMagic uint32 = 0x534E4353
 // tombstones.bin / labels.bin follow).
 const constraintsFormatVersion uint32 = 1
 
+// constraintsFormatVersionTyped is the constraints.bin format that carries a
+// property-type constraint (rmp #2202): every record gains a fifth field, the
+// uint32-length-prefixed canonical type text (empty for UNIQUE and NOT NULL).
+// The writer emits it ONLY when at least one spec carries a type, so a schema
+// without one stays byte-identical to format 1. A build that predates it
+// rejects the word as corrupted, which fails the snapshot load: it refuses the
+// store instead of reading a type constraint as NOT NULL.
+const constraintsFormatVersionTyped uint32 = 2
+
+// constraintKindPropertyType is the property-type kind tag, matching
+// store/txn.ConstraintPropertyType.
+const constraintKindPropertyType uint8 = 2
+
 // constraintsMaxCount bounds the declared record count read from a hostile or
 // corrupted file. It mirrors the implausibility ceiling the tombstones reader
 // applies; a real schema has at most a handful of constraints.
@@ -55,18 +68,22 @@ const constraintsMaxStringLen = 1 << 16
 var ErrConstraintsCorrupted = errors.New("snapshot: constraints.bin corrupted")
 
 // ConstraintSpec is one durable constraint definition: its kind tag (0 =
-// UNIQUE, 1 = NOT NULL, matching store/txn.ConstraintKind), the constrained
-// node label, the constrained property key, and the user-defined name. The
+// UNIQUE, 1 = NOT NULL, 2 = PROPERTY TYPE, matching store/txn.ConstraintKind),
+// the constrained node label, the constrained property key, the user-defined
+// name and, for a property-type constraint, its canonical type text. The
 // snapshot layer keeps its own constraint type so it does not import the txn
 // or recovery packages.
 type ConstraintSpec struct {
+	// PropertyType is the canonical type text of a property-type constraint
+	// (rmp #2202), and the empty string for every other kind.
+	PropertyType string
 	// Label is the constrained node label.
 	Label string
 	// Property is the constrained property key.
 	Property string
 	// Name is the user-defined constraint name.
 	Name string
-	// Kind is the constraint-kind tag: 0 = UNIQUE, 1 = NOT NULL.
+	// Kind is the constraint-kind tag: 0 = UNIQUE, 1 = NOT NULL, 2 = PROPERTY TYPE.
 	Kind uint8
 }
 
@@ -113,7 +130,14 @@ func WriteConstraints(w io.Writer, specs []ConstraintSpec) (size int64, crc uint
 		metrics.IncCounter("store.snapshot.WriteConstraints.errors", 1)
 		return 0, 0, err
 	}
-	if err := binary.Write(tee, binary.LittleEndian, constraintsFormatVersion); err != nil {
+	version := constraintsFormatVersion
+	for i := range ordered {
+		if ordered[i].Kind == constraintKindPropertyType || ordered[i].PropertyType != "" {
+			version = constraintsFormatVersionTyped
+			break
+		}
+	}
+	if err := binary.Write(tee, binary.LittleEndian, version); err != nil {
 		metrics.IncCounter("store.snapshot.WriteConstraints.errors", 1)
 		return 0, 0, err
 	}
@@ -125,7 +149,7 @@ func WriteConstraints(w io.Writer, specs []ConstraintSpec) (size int64, crc uint
 
 	total := int64(4 + 4 + 4) // magic + formatVersion + count
 	for i := range ordered {
-		n, werr := writeConstraintRecord(tee, ordered[i])
+		n, werr := writeConstraintRecord(tee, ordered[i], version == constraintsFormatVersionTyped)
 		if werr != nil {
 			metrics.IncCounter("store.snapshot.WriteConstraints.errors", 1)
 			return 0, 0, werr
@@ -149,12 +173,16 @@ func WriteConstraints(w io.Writer, specs []ConstraintSpec) (size int64, crc uint
 // are capped far below this at the DDL boundary; this guard fails stop on a
 // value that reached the snapshot layer by some other path, turning a
 // would-be poison-pill snapshot into a clean checkpoint error.
-func writeConstraintRecord(w io.Writer, c ConstraintSpec) (int64, error) {
+func writeConstraintRecord(w io.Writer, c ConstraintSpec, typed bool) (int64, error) {
 	if _, err := w.Write([]byte{c.Kind}); err != nil {
 		return 0, err
 	}
 	total := int64(1)
-	for _, s := range [...]string{c.Label, c.Property, c.Name} {
+	fields := []string{c.Label, c.Property, c.Name}
+	if typed {
+		fields = append(fields, c.PropertyType)
+	}
+	for _, s := range fields {
 		if len(s) > constraintsMaxStringLen {
 			return 0, fmt.Errorf("%w: field too long to encode (%d bytes; maximum %d)",
 				ErrConstraintsCorrupted, len(s), constraintsMaxStringLen)
@@ -198,7 +226,7 @@ func ReadConstraints(r io.Reader) (ConstraintsReadback, error) {
 		metrics.IncCounter("store.snapshot.ReadConstraints.errors", 1)
 		return ConstraintsReadback{}, fmt.Errorf("%w: %w", ErrConstraintsCorrupted, err)
 	}
-	if version != constraintsFormatVersion {
+	if version != constraintsFormatVersion && version != constraintsFormatVersionTyped {
 		metrics.IncCounter("store.snapshot.ReadConstraints.errors", 1)
 		return ConstraintsReadback{}, fmt.Errorf("%w: unsupported constraints format version %d",
 			ErrConstraintsCorrupted, version)
@@ -223,7 +251,7 @@ func ReadConstraints(r io.Reader) (ConstraintsReadback, error) {
 	// truncated file fails on the first missing record having allocated little.
 	var specs []ConstraintSpec
 	for i := uint32(0); i < count; i++ {
-		c, err := readConstraintRecord(br)
+		c, err := readConstraintRecord(br, version == constraintsFormatVersionTyped)
 		if err != nil {
 			metrics.IncCounter("store.snapshot.ReadConstraints.errors", 1)
 			return ConstraintsReadback{}, err
@@ -234,7 +262,7 @@ func ReadConstraints(r io.Reader) (ConstraintsReadback, error) {
 }
 
 // readConstraintRecord reads one record written by [writeConstraintRecord].
-func readConstraintRecord(br io.Reader) (ConstraintSpec, error) {
+func readConstraintRecord(br io.Reader, typed bool) (ConstraintSpec, error) {
 	var kindByte [1]byte
 	if _, err := io.ReadFull(br, kindByte[:]); err != nil {
 		return ConstraintSpec{}, fmt.Errorf("%w: %w", ErrConstraintsCorrupted, err)
@@ -251,7 +279,13 @@ func readConstraintRecord(br io.Reader) (ConstraintSpec, error) {
 	if err != nil {
 		return ConstraintSpec{}, err
 	}
-	return ConstraintSpec{Kind: kindByte[0], Label: label, Property: prop, Name: name}, nil
+	spec := ConstraintSpec{Kind: kindByte[0], Label: label, Property: prop, Name: name}
+	if typed {
+		if spec.PropertyType, err = readConstraintString(br); err != nil {
+			return ConstraintSpec{}, err
+		}
+	}
+	return spec, nil
 }
 
 // readConstraintString reads a uint32-length-prefixed string, bounding the

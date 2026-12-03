@@ -810,7 +810,7 @@ type Graph[N comparable, W any] struct {
 	// source from constraintActive so an embedder that mixes the engine and the
 	// store on one graph cannot corrupt either counter.
 	storeConstraintMu     sync.Mutex
-	storeConstraints      map[storeConstraintKey]struct{}
+	storeConstraints      map[storeConstraintKey]string
 	storeConstraintActive atomic.Int64
 
 	// storeIndexes tracks the secondary indexes declared through the
@@ -5016,15 +5016,26 @@ type storeConstraintKey struct {
 //
 // AddStoreConstraint is safe for concurrent use.
 func (g *Graph[N, W]) AddStoreConstraint(kind uint8, labelName, property string) {
+	g.AddStoreConstraintTyped(kind, labelName, property, "")
+}
+
+// AddStoreConstraintTyped is [Graph.AddStoreConstraint] for a constraint that
+// carries a type (rmp #2202): propertyType is the canonical type text of a
+// property-type constraint, kept so [Graph.StoreConstraints] can hand it back,
+// and the empty string for every other kind. Re-declaring the same (kind,
+// label, property) replaces the stored type.
+//
+// AddStoreConstraintTyped is safe for concurrent use.
+func (g *Graph[N, W]) AddStoreConstraintTyped(kind uint8, labelName, property, propertyType string) {
 	key := storeConstraintKey{kind: kind, label: labelName, property: property}
 	g.storeConstraintMu.Lock()
 	if g.storeConstraints == nil {
-		g.storeConstraints = make(map[storeConstraintKey]struct{}, 1)
+		g.storeConstraints = make(map[storeConstraintKey]string, 1)
 	}
 	if _, dup := g.storeConstraints[key]; !dup {
-		g.storeConstraints[key] = struct{}{}
 		g.storeConstraintActive.Add(1)
 	}
+	g.storeConstraints[key] = propertyType
 	g.storeConstraintMu.Unlock()
 }
 
@@ -5054,8 +5065,11 @@ type StoreConstraint struct {
 	Label string
 	// Property is the constrained property key.
 	Property string
-	// Kind is the constraint kind (0 = UNIQUE, 1 = NOT NULL), matching the
-	// txn package's ConstraintKind ordinals.
+	// PropertyType is the canonical type text of a property-type constraint
+	// (rmp #2202), and the empty string for every other kind.
+	PropertyType string
+	// Kind is the constraint kind (0 = UNIQUE, 1 = NOT NULL, 2 = PROPERTY
+	// TYPE), matching the txn package's ConstraintKind ordinals.
 	Kind uint8
 }
 
@@ -5074,8 +5088,8 @@ func (g *Graph[N, W]) StoreConstraints() []StoreConstraint {
 		return nil
 	}
 	out := make([]StoreConstraint, 0, len(g.storeConstraints))
-	for k := range g.storeConstraints {
-		out = append(out, StoreConstraint{Kind: k.kind, Label: k.label, Property: k.property})
+	for k, pt := range g.storeConstraints {
+		out = append(out, StoreConstraint{Kind: k.kind, Label: k.label, Property: k.property, PropertyType: pt})
 	}
 	return out
 }

@@ -54,6 +54,11 @@ func collectShow(t *testing.T, res *cypher.Result) (cols []string, rows []showRo
 				}
 				row.lists[c] = elems
 			default:
+				if rec[c] == expr.Null {
+					// A null cell — SHOW CONSTRAINTS' propertyType for every kind
+					// but PROPERTY_TYPE (rmp #2202) — is recorded as absent.
+					continue
+				}
 				t.Fatalf("column %q has unexpected value %v (%T)", c, rec[c], rec[c])
 			}
 		}
@@ -81,7 +86,7 @@ func TestShowConstraints_EmptySchema(t *testing.T) {
 	eng := cypher.NewEngine(lpg.New[string, float64](adjlist.Config{}))
 
 	cols, rows := mustShow(t, eng, `SHOW CONSTRAINTS`)
-	want := []string{"name", "type", "entityType", "labelsOrTypes", "properties"}
+	want := []string{"name", "type", "entityType", "labelsOrTypes", "properties", "propertyType"}
 	if !reflect.DeepEqual(cols, want) {
 		t.Errorf("columns = %v, want %v", cols, want)
 	}
@@ -296,7 +301,7 @@ func TestShow_YieldWhere(t *testing.T) {
 
 	// WHERE without YIELD: scope is every default column, output is every column.
 	cols, allRows := mustShow(t, eng, `SHOW CONSTRAINTS WHERE type = 'NOT_NULL'`)
-	if want := []string{"name", "type", "entityType", "labelsOrTypes", "properties"}; !reflect.DeepEqual(cols, want) {
+	if want := []string{"name", "type", "entityType", "labelsOrTypes", "properties", "propertyType"}; !reflect.DeepEqual(cols, want) {
 		t.Errorf("columns = %v, want the full default set %v", cols, want)
 	}
 	if len(allRows) != 1 || allRows[0].scalars["name"] != "nn" {

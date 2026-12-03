@@ -24,6 +24,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/parser"
+	"github.com/FlavioCFOliveira/GoGraph/internal/proptype"
 )
 
 // reservedNumericCompanionSuffix is the lowercase name suffix reserved for the
@@ -636,7 +637,10 @@ func parseCreateIndex(query string) (*CreateIndex, error) {
 
 	name := ""
 	if kw := r.peekUpper(); kw != "FOR" && kw != "IF" {
-		name = r.consume()
+		var err error
+		if name, err = unquoteIdent(r.consume()); err != nil {
+			return nil, err
+		}
 		// A user index name may not carry a reserved internal namespace: the
 		// numeric-companion suffix (#F-CY5) — a btree CREATE INDEX registers an
 		// internal "<label>_<prop>_btree_num" companion that db.indexes() hides
@@ -772,9 +776,13 @@ func parseNodePattern(tokens []string, pos *int) (string, error) {
 	}
 	(*pos)++
 	// Label
-	label, ok := tokAt(tokens, *pos)
+	rawLabel, ok := tokAt(tokens, *pos)
 	if !ok {
 		return "", fmt.Errorf("expected label in node pattern, got end of input")
+	}
+	label, err := unquoteIdent(rawLabel)
+	if err != nil {
+		return "", err
 	}
 	(*pos)++
 	// )
@@ -800,7 +808,7 @@ func parseNodePatternCompact(tokens []string, pos *int) (string, error) {
 		return "", fmt.Errorf("expected node pattern (n:Label), got %q", tok)
 	}
 	(*pos)++
-	return trimmed[colonIdx+1:], nil
+	return unquoteIdent(trimmed[colonIdx+1:])
 }
 
 // parsePropAccess parses "(n.prop)" and returns the property key. Truncated
@@ -830,12 +838,7 @@ func parsePropAccess(tokens []string, pos *int) (string, error) {
 		return "", fmt.Errorf("expected ')' in property access, got %q", tokDisplay(tokens, *pos))
 	}
 	(*pos)++
-	// Extract property key from "n.prop".
-	dotIdx := strings.LastIndex(access, ".")
-	if dotIdx < 0 {
-		return "", fmt.Errorf("expected n.prop form, got %q", access)
-	}
-	return access[dotIdx+1:], nil
+	return propKeyFromAccess(access)
 }
 
 func parsePropAccessCompact(tokens []string, pos *int) (string, error) {
@@ -844,12 +847,8 @@ func parsePropAccessCompact(tokens []string, pos *int) (string, error) {
 		return "", fmt.Errorf("expected n.prop form, got end of input")
 	}
 	trimmed := strings.TrimSuffix(strings.TrimPrefix(tok, "("), ")")
-	dotIdx := strings.LastIndex(trimmed, ".")
-	if dotIdx < 0 {
-		return "", fmt.Errorf("expected n.prop form, got %q", tok)
-	}
 	(*pos)++
-	return trimmed[dotIdx+1:], nil
+	return propKeyFromAccess(trimmed)
 }
 
 // parseIndexOptions parses "{indexType: 'hash'|'btree'}" and returns the
@@ -926,7 +925,10 @@ func parseDropIndex(query string) (*DropIndex, error) {
 	if err := expectU("INDEX"); err != nil {
 		return nil, err
 	}
-	name := consume()
+	name, err := unquoteIdent(consume())
+	if err != nil {
+		return nil, fmt.Errorf("ir: DROP INDEX: %w", err)
+	}
 	if name == "" {
 		return nil, fmt.Errorf("ir: DROP INDEX: missing index name")
 	}
@@ -961,6 +963,11 @@ func parseDropIndex(query string) (*DropIndex, error) {
 //	CREATE CONSTRAINT [name] [IF NOT EXISTS] FOR (n:Label) REQUIRE n.prop IS NOT NULL
 //	CREATE CONSTRAINT [name] ON (n:Label) ASSERT n.prop IS UNIQUE [IF NOT EXISTS]
 //	CREATE CONSTRAINT [name] ON (n:Label) ASSERT n.prop IS NOT NULL [IF NOT EXISTS]
+//	CREATE CONSTRAINT [name] [IF NOT EXISTS] FOR (n:Label) REQUIRE n.prop {IS :: | :: | IS TYPED} <TYPE>
+//	CREATE CONSTRAINT [name] ON (n:Label) ASSERT n.prop IS TYPED <TYPE> [IF NOT EXISTS]
+//
+// <TYPE> is a property type of the Neo4j 5 set, parsed and normalised by
+// internal/proptype (rmp #2202).
 //
 // FOR … REQUIRE is the current Neo4j form (the ON … ASSERT form was removed in
 // Neo4j 5 and is kept here as a legacy alias). Out-of-scope forms — relationship
@@ -1008,7 +1015,10 @@ func parseCreateConstraint(query string) (*CreateConstraint, error) {
 	// (#1906).
 	name := ""
 	if u := peekUpper(); u != "ON" && u != "FOR" && u != "IF" {
-		name = consume()
+		var err error
+		if name, err = unquoteIdent(consume()); err != nil {
+			return nil, fmt.Errorf("ir: CREATE CONSTRAINT: %w", err)
+		}
 	}
 
 	// Optional IF NOT EXISTS (before ON in some dialects, but we accept it here
@@ -1043,7 +1053,7 @@ func parseCreateConstraint(query string) (*CreateConstraint, error) {
 	// assert keyword for a relationship bracket so the error is specific rather
 	// than a misleading node-pattern parse failure.
 	for i := pos; i < len(tokens) && !strings.EqualFold(tokens[i], assertKW); i++ {
-		if strings.ContainsAny(tokens[i], "[]") {
+		if strings.ContainsAny(tokens[i], "[]") && !strings.ContainsRune(tokens[i], '`') {
 			return nil, fmt.Errorf("ir: CREATE CONSTRAINT %q: relationship constraints are not supported; only node property UNIQUE and NOT NULL constraints are supported", name)
 		}
 	}
@@ -1065,14 +1075,19 @@ func parseCreateConstraint(query string) (*CreateConstraint, error) {
 		return nil, fmt.Errorf("ir: CREATE CONSTRAINT %q: %w", name, err)
 	}
 
-	if err := expectU("IS"); err != nil {
-		return nil, err
+	// `REQUIRE n.p :: <TYPE>` omits IS (rmp #2202); every other form has it.
+	if peek() != ":" {
+		if err := expectU("IS"); err != nil {
+			return nil, err
+		}
 	}
 
-	// UNIQUE and NOT NULL are supported. NODE KEY, relationship-key, and
-	// property type constraints (IS :: <TYPE> / IS TYPED <TYPE>) are recognised
-	// and rejected with a specific error rather than a misleading parse failure.
+	// UNIQUE, NOT NULL and property type (IS :: <TYPE>, :: <TYPE>, IS TYPED
+	// <TYPE>) are supported. NODE KEY and relationship-key constraints are
+	// recognised and rejected with a specific error rather than a misleading
+	// parse failure.
 	var kind ConstraintKind
+	var propertyType string
 	switch nextKw := strings.ToUpper(consume()); nextKw {
 	case "UNIQUE":
 		kind = ConstraintUnique
@@ -1086,9 +1101,34 @@ func parseCreateConstraint(query string) (*CreateConstraint, error) {
 	case "RELATIONSHIP", "REL", "KEY":
 		return nil, fmt.Errorf("ir: CREATE CONSTRAINT %q: key constraints are not supported; only node property UNIQUE and NOT NULL are supported", name)
 	case ":", "TYPED":
-		return nil, fmt.Errorf("ir: CREATE CONSTRAINT %q: property type constraints (IS :: <TYPE>) are not supported", name)
+		if nextKw == ":" {
+			if tok := consume(); tok != ":" {
+				return nil, fmt.Errorf("ir: CREATE CONSTRAINT %q: expected '::', got ':%s'", name, tok)
+			}
+		}
+		// The type runs to the end of the statement, less a trailing IF NOT
+		// EXISTS (the legacy ON … ASSERT order) and a terminating ';'. The
+		// DDL tokenizer does not split '<', '>' or '|', so the tokens are
+		// re-joined and the type grammar lexes them itself.
+		rest := tokens[pos:]
+		if n := len(rest); n > 0 && rest[n-1] == ";" {
+			rest = rest[:n-1]
+		}
+		if n := len(rest); n >= 3 && strings.EqualFold(rest[n-3], "IF") &&
+			strings.EqualFold(rest[n-2], "NOT") && strings.EqualFold(rest[n-1], "EXISTS") {
+			if ifNotExists {
+				return nil, fmt.Errorf("ir: CREATE CONSTRAINT %q: IF NOT EXISTS given twice", name)
+			}
+			rest, ifNotExists = rest[:n-3], true
+		}
+		pos = len(tokens)
+		t, terr := proptype.Parse(strings.Join(rest, " "))
+		if terr != nil {
+			return nil, fmt.Errorf("ir: CREATE CONSTRAINT %q: %w", name, terr)
+		}
+		kind, propertyType = ConstraintPropertyType, t.String()
 	default:
-		return nil, fmt.Errorf("ir: CREATE CONSTRAINT %q: expected UNIQUE or NOT NULL after IS, got %q", name, nextKw)
+		return nil, fmt.Errorf("ir: CREATE CONSTRAINT %q: expected UNIQUE, NOT NULL or :: <TYPE> after IS, got %q", name, nextKw)
 	}
 
 	// Optional IF NOT EXISTS (after assertion)
@@ -1106,8 +1146,11 @@ func parseCreateConstraint(query string) (*CreateConstraint, error) {
 	// Auto-name when not provided.
 	if name == "" {
 		suffix := "unique"
-		if kind == ConstraintNotNull {
+		switch kind {
+		case ConstraintNotNull:
 			suffix = "not_null"
+		case ConstraintPropertyType:
+			suffix = "type"
 		}
 		name = strings.ToLower(label) + "_" + strings.ToLower(propKey) + "_" + suffix
 	}
@@ -1120,7 +1163,9 @@ func parseCreateConstraint(query string) (*CreateConstraint, error) {
 		}
 	}
 
-	return NewCreateConstraint(name, label, propKey, kind, ifNotExists), nil
+	cc := NewCreateConstraint(name, label, propKey, kind, ifNotExists)
+	cc.PropertyType = propertyType
+	return cc, nil
 }
 
 // parseConstraintProp parses the property target of a REQUIRE/ASSERT clause and
@@ -1155,12 +1200,16 @@ func parseConstraintProp(tokens []string, pos *int) (string, error) {
 }
 
 // propKeyFromAccess extracts the property key from an "n.prop" access token.
+//
+// The key may be backtick-quoted (n.`my prop`, n.`a.b`): the dot that separates
+// the variable from the key is the LAST one outside a quoted run, and the key is
+// unquoted per openCypher's EscapedSymbolicName (a doubled backtick is one).
 func propKeyFromAccess(tok string) (string, error) {
-	dotIdx := strings.LastIndex(tok, ".")
+	dotIdx := lastUnquotedDot(tok)
 	if dotIdx < 0 {
 		return "", fmt.Errorf("expected n.prop form, got %q", tok)
 	}
-	return tok[dotIdx+1:], nil
+	return unquoteIdent(tok[dotIdx+1:])
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1193,7 +1242,10 @@ func parseDropConstraint(query string) (*DropConstraint, error) {
 	if err := expectU("CONSTRAINT"); err != nil {
 		return nil, err
 	}
-	name := consume()
+	name, err := unquoteIdent(consume())
+	if err != nil {
+		return nil, fmt.Errorf("ir: DROP CONSTRAINT: %w", err)
+	}
 	if name == "" {
 		return nil, fmt.Errorf("ir: DROP CONSTRAINT: missing constraint name")
 	}
@@ -1219,6 +1271,15 @@ func parseDropConstraint(query string) (*DropConstraint, error) {
 
 // tokenise splits a Cypher DDL string into tokens, treating whitespace as a
 // separator and punctuation characters as individual tokens.
+//
+// A backtick-quoted run (openCypher EscapedSymbolicName, a doubled backtick
+// inside it being one literal backtick) is kept INSIDE the current token with
+// its backticks, so whitespace and punctuation in a quoted name neither split
+// the token nor become punctuation: `My Label` stays one token. Keeping the
+// quotes lets a quoted keyword (`FOR`) stay a name and lets [propKeyFromAccess]
+// find the separating dot outside the quotes; [unquoteIdent] removes them where
+// an identifier is read. An unterminated quote runs to the end of the input and
+// is reported by unquoteIdent.
 func tokenise(s string) []string {
 	var tokens []string
 	var cur strings.Builder
@@ -1228,8 +1289,26 @@ func tokenise(s string) []string {
 			cur.Reset()
 		}
 	}
-	for _, r := range s {
+	rs := []rune(s)
+	inQuote := false
+	for i := 0; i < len(rs); i++ {
+		r := rs[i]
+		if inQuote {
+			cur.WriteRune(r)
+			if r == '`' {
+				if i+1 < len(rs) && rs[i+1] == '`' {
+					cur.WriteRune('`')
+					i++
+					continue
+				}
+				inQuote = false
+			}
+			continue
+		}
 		switch r {
+		case '`':
+			inQuote = true
+			cur.WriteRune(r)
 		case ' ', '\t', '\n', '\r':
 			flush()
 		case '(', ')', '{', '}', ':', ',', ';':
@@ -1241,4 +1320,60 @@ func tokenise(s string) []string {
 	}
 	flush()
 	return tokens
+}
+
+// unquoteIdent returns raw with every backtick-quoted run unquoted (a doubled
+// backtick inside a run is one literal backtick). A raw token without a
+// backtick is returned unchanged. An unterminated run is an error: the DDL
+// parser is a public boundary and must not guess where a name ends.
+func unquoteIdent(raw string) (string, error) {
+	if !strings.ContainsRune(raw, '`') {
+		return raw, nil
+	}
+	var b strings.Builder
+	inQuote := false
+	rs := []rune(raw)
+	for i := 0; i < len(rs); i++ {
+		r := rs[i]
+		if r != '`' {
+			b.WriteRune(r)
+			continue
+		}
+		if !inQuote {
+			inQuote = true
+			continue
+		}
+		if i+1 < len(rs) && rs[i+1] == '`' {
+			b.WriteRune('`')
+			i++
+			continue
+		}
+		inQuote = false
+	}
+	if inQuote {
+		return "", fmt.Errorf("unterminated backtick-quoted name %q", raw)
+	}
+	return b.String(), nil
+}
+
+// lastUnquotedDot returns the byte index of the last '.' in s that lies outside
+// every backtick-quoted run, or -1.
+func lastUnquotedDot(s string) int {
+	last := -1
+	inQuote := false
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '`':
+			if inQuote && i+1 < len(s) && s[i+1] == '`' {
+				i++
+				continue
+			}
+			inQuote = !inQuote
+		case '.':
+			if !inQuote {
+				last = i
+			}
+		}
+	}
+	return last
 }

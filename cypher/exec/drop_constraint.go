@@ -120,6 +120,15 @@ func (op *DropConstraintOp) Next(_ *Row) (bool, error) {
 		}
 		op.reg.UnregisterNotNull(op.label, op.prop)
 
+	case ConstraintPropertyType:
+		if _, ok := op.reg.PropertyTypeOf(op.label, op.prop); !ok {
+			if op.ifExists {
+				return false, nil // IF EXISTS — clean no-op; no schema change
+			}
+			return false, fmt.Errorf("exec: DropConstraint %q: %w", op.name, ErrConstraintNotFound)
+		}
+		op.reg.UnregisterPropertyType(op.label, op.prop)
+
 	default:
 		return false, fmt.Errorf("exec: DropConstraint: unknown constraint kind %d", op.kind)
 	}

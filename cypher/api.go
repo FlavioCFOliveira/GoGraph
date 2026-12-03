@@ -1241,8 +1241,43 @@ type ConstraintDef struct {
 	Property string
 	// Name is the user-defined constraint name.
 	Name string
-	// Unique is true for a UNIQUE constraint, false for a NOT NULL constraint.
+	// PropertyType is the canonical type text of a property-type constraint
+	// (rmp #2202), and the empty string for every other kind.
+	PropertyType string
+	// Unique is true for a UNIQUE constraint. It is the whole kind when Kind is
+	// zero, which is how every ConstraintDef written before Kind existed
+	// selects UNIQUE (true) or NOT NULL (false).
 	Unique bool
+	// Kind names the constraint kind. The zero value defers to Unique.
+	Kind ConstraintKind
+}
+
+// ConstraintKind names the kind of a [ConstraintDef] (rmp #2202). The zero value
+// means "not set": the kind is then UNIQUE or NOT NULL according to
+// [ConstraintDef.Unique], which keeps every literal written before this type
+// existed meaning what it meant.
+type ConstraintKind uint8
+
+const (
+	// ConstraintKindUnique is a UNIQUE constraint.
+	ConstraintKindUnique ConstraintKind = iota + 1
+	// ConstraintKindNotNull is a NOT NULL (property-existence) constraint.
+	ConstraintKindNotNull
+	// ConstraintKindPropertyType is a property-type constraint; its type is
+	// [ConstraintDef.PropertyType].
+	ConstraintKindPropertyType
+)
+
+// kind resolves d's constraint kind, deferring to Unique when Kind is zero.
+func (d ConstraintDef) kind() ConstraintKind {
+	switch {
+	case d.Kind != 0:
+		return d.Kind
+	case d.Unique:
+		return ConstraintKindUnique
+	default:
+		return ConstraintKindNotNull
+	}
 }
 
 // Engine is the public query engine. It binds a graph, a function registry,
@@ -1965,10 +2000,12 @@ func NewEngineWithOptions(g *lpg.Graph[string, float64], opts EngineOptions) *En
 			auto := make([]ConstraintDef, 0, len(sc))
 			for _, c := range sc {
 				auto = append(auto, ConstraintDef{
-					Unique:   c.Kind == uint8(txn.ConstraintUnique),
-					Label:    c.Label,
-					Property: c.Property,
-					Name:     synthRecoveredConstraintName(c),
+					Unique:       c.Kind == uint8(txn.ConstraintUnique),
+					Kind:         constraintKindFromWire(txn.ConstraintKind(c.Kind)),
+					Label:        c.Label,
+					Property:     c.Property,
+					Name:         synthRecoveredConstraintName(c),
+					PropertyType: c.PropertyType,
 				})
 			}
 			opts.RecoveredConstraints = auto
@@ -2034,7 +2071,7 @@ func (e *Engine) registerRecoveredConstraints(defs []ConstraintDef) {
 	e.g.ClearStoreConstraints()
 	for i := range defs {
 		d := defs[i]
-		if d.Unique {
+		if d.kind() == ConstraintKindUnique {
 			idxName := exec.UniqueIndexName(d.Label, d.Property)
 			// Build a bound index so it self-maintains from commit-time change
 			// events, and POPULATE it before registering: from the snapshot
@@ -2080,6 +2117,18 @@ func (e *Engine) registerRecoveredConstraints(defs []ConstraintDef) {
 			var values []lpg.PropertyValue
 			_, _ = e.scanLabelProperty(context.Background(), e.g.ReadAt(nil), d.Label, d.Property, &values)
 			e.constraintReg.SeedUniqueValuesIgnoringDuplicates(d.Label, d.Property, values)
+		} else if d.kind() == ConstraintKindPropertyType {
+			// A property-type constraint is a stateless commit-time check, like
+			// NOT NULL, so recovery only re-registers it. A malformed persisted
+			// type is not silently dropped: recovery must complete, so the
+			// constraint is skipped with a structured warning naming it.
+			if err := e.constraintReg.RegisterPropertyType(d.Label, d.Property, d.PropertyType); err != nil {
+				slog.Default().Warn("cypher: recovered property-type constraint has an unreadable type and is not enforced",
+					slog.String("name", d.Name), slog.String("label", d.Label),
+					slog.String("property", d.Property), slog.String("type", d.PropertyType), slog.Any("error", err))
+				continue
+			}
+			e.constraintReg.SetConstraintNameOfKind(exec.ConstraintPropertyType, d.Label, d.Property, d.Name)
 		} else {
 			e.constraintReg.RegisterNotNull(d.Label, d.Property)
 			e.constraintReg.SetConstraintName(false, d.Label, d.Property, d.Name)
@@ -2095,8 +2144,9 @@ func (e *Engine) registerRecoveredConstraints(defs []ConstraintDef) {
 // [store/recovery.Open] into the [ConstraintDef] slice the engine constructor
 // accepts via [EngineOptions.RecoveredConstraints]. Pass it the
 // store/recovery.Result.Constraints field. The recovery package's wire kind
-// (txn.ConstraintKind: 0 = UNIQUE, 1 = NOT NULL) is mapped to the boolean
-// [ConstraintDef.Unique].
+// (txn.ConstraintKind: 0 = UNIQUE, 1 = NOT NULL, 2 = PROPERTY TYPE) is mapped to
+// [ConstraintDef.Kind], and to the boolean [ConstraintDef.Unique] for callers
+// that predate Kind.
 func ConstraintDefsFromRecovery(recovered []recovery.ConstraintRecord) []ConstraintDef {
 	if len(recovered) == 0 {
 		return nil
@@ -2105,13 +2155,27 @@ func ConstraintDefsFromRecovery(recovered []recovery.ConstraintRecord) []Constra
 	for i := range recovered {
 		r := recovered[i]
 		out = append(out, ConstraintDef{
-			Unique:   r.Kind == txn.ConstraintUnique,
-			Label:    r.Label,
-			Property: r.Property,
-			Name:     r.Name,
+			Unique:       r.Kind == txn.ConstraintUnique,
+			Kind:         constraintKindFromWire(r.Kind),
+			Label:        r.Label,
+			Property:     r.Property,
+			Name:         r.Name,
+			PropertyType: r.PropertyType,
 		})
 	}
 	return out
+}
+
+// constraintKindFromWire maps the durable wire kind to [ConstraintKind].
+func constraintKindFromWire(k txn.ConstraintKind) ConstraintKind {
+	switch k {
+	case txn.ConstraintUnique:
+		return ConstraintKindUnique
+	case txn.ConstraintPropertyType:
+		return ConstraintKindPropertyType
+	default:
+		return ConstraintKindNotNull
+	}
 }
 
 // synthRecoveredConstraintName produces a deterministic, collision-resistant
@@ -2123,7 +2187,11 @@ func ConstraintDefsFromRecovery(recovered []recovery.ConstraintRecord) []Constra
 // constructors carry the original names.
 func synthRecoveredConstraintName(c lpg.StoreConstraint) string {
 	kind := "unique"
-	if c.Kind != uint8(txn.ConstraintUnique) {
+	switch c.Kind {
+	case uint8(txn.ConstraintUnique):
+	case uint8(txn.ConstraintPropertyType):
+		kind = "type"
+	default:
 		kind = "notnull"
 	}
 	return fmt.Sprintf("recovered_%s_%s_%s", kind, c.Label, c.Property)
@@ -2186,11 +2254,20 @@ func (e *Engine) Constraints() []ConstraintDef {
 	}
 	out := make([]ConstraintDef, 0, len(infos))
 	for i := range infos {
+		kind := ConstraintKindNotNull
+		switch infos[i].Kind {
+		case exec.ConstraintUnique:
+			kind = ConstraintKindUnique
+		case exec.ConstraintPropertyType:
+			kind = ConstraintKindPropertyType
+		}
 		out = append(out, ConstraintDef{
-			Unique:   infos[i].KindUnique,
-			Label:    infos[i].Label,
-			Property: infos[i].Property,
-			Name:     infos[i].Name,
+			Unique:       infos[i].KindUnique,
+			Kind:         kind,
+			Label:        infos[i].Label,
+			Property:     infos[i].Property,
+			Name:         infos[i].Name,
+			PropertyType: infos[i].PropertyType,
 		})
 	}
 	return out
@@ -2210,14 +2287,18 @@ func (e *Engine) ConstraintSpecsForSnapshot() []snapshot.ConstraintSpec {
 	out := make([]snapshot.ConstraintSpec, 0, len(defs))
 	for i := range defs {
 		kind := uint8(txn.ConstraintUnique)
-		if !defs[i].Unique {
+		switch defs[i].kind() {
+		case ConstraintKindNotNull:
 			kind = uint8(txn.ConstraintNotNull)
+		case ConstraintKindPropertyType:
+			kind = uint8(txn.ConstraintPropertyType)
 		}
 		out = append(out, snapshot.ConstraintSpec{
-			Kind:     kind,
-			Label:    defs[i].Label,
-			Property: defs[i].Property,
-			Name:     defs[i].Name,
+			Kind:         kind,
+			Label:        defs[i].Label,
+			Property:     defs[i].Property,
+			Name:         defs[i].Name,
+			PropertyType: defs[i].PropertyType,
 		})
 	}
 	return out
@@ -4409,7 +4490,7 @@ func (e *Engine) createConstraintLocked(ctx context.Context, p *ir.CreateConstra
 
 	var values []lpg.PropertyValue
 	var vals *[]lpg.PropertyValue
-	if kind == exec.ConstraintUnique {
+	if kind == exec.ConstraintUnique || kind == exec.ConstraintPropertyType {
 		vals = &values
 	}
 	// The horizon slot is returned as soon as the scan ends, panic included,
@@ -4422,7 +4503,7 @@ func (e *Engine) createConstraintLocked(ctx context.Context, p *ir.CreateConstra
 	if serr != nil {
 		return nil, serr
 	}
-	if err := validatePreExisting(kind, p.Label, p.Property, values, anyNull); err != nil {
+	if err := validatePreExisting(kind, p.Label, p.Property, p.PropertyType, values, anyNull); err != nil {
 		return nil, err
 	}
 	if h := e.constraintValidatedHookForTest; h != nil {
@@ -4474,7 +4555,8 @@ func (e *Engine) createConstraintLocked(ctx context.Context, p *ir.CreateConstra
 		// unbound fallback below, where there is no backing index for it to agree
 		// with; on every real path the backfill's own reads replace it (rmp #2792).
 		seedValues := values
-		op := exec.NewCreateConstraintOp(p.Name, p.Label, p.Property, kind, p.IfNotExists, idxMgr, e.constraintReg, e.ClearPlanCache)
+		op := exec.NewCreateConstraintOp(p.Name, p.Label, p.Property, kind, p.IfNotExists, idxMgr, e.constraintReg, e.ClearPlanCache).
+			WithPropertyType(p.PropertyType)
 		if kind == exec.ConstraintUnique {
 			boundIdx, bidxErr := newBoundNodeHashIndex(e.g.ReadAt(nil), p.Label, p.Property)
 			if bidxErr == nil {
@@ -4576,7 +4658,7 @@ func (e *Engine) createConstraintLocked(ctx context.Context, p *ir.CreateConstra
 	// constraint would otherwise stay enforced in this session while silently
 	// vanishing on the next reopen (task #1341 (b) — registered ⇔ durable).
 	if tx != nil {
-		if err := commitConstraintTx(tx, txn.OpCreateConstraint, kind, p.Label, p.Property, p.Name); err != nil {
+		if err := commitConstraintTx(tx, txn.OpCreateConstraint, kind, p.Label, p.Property, p.Name, p.PropertyType); err != nil {
 			return nil, e.unwindConstraintRegistration(err, p.Name, p.Label, p.Property, kind, idxMgr)
 		}
 	}
@@ -4670,6 +4752,12 @@ func (e *Engine) dropConstraintLocked(ctx context.Context, p *ir.DropConstraint,
 		}
 		return nil, fmt.Errorf("cypher: DROP CONSTRAINT %q: %w", p.Name, exec.ErrConstraintNotFound)
 	}
+	// The dropped type, kept so a failed durable drop restores the constraint
+	// exactly (rmp #2202); empty for every other kind.
+	ptype, _ := e.constraintReg.PropertyTypeOf(label, prop)
+	if kind != exec.ConstraintPropertyType {
+		ptype = ""
+	}
 
 	// IF EXISTS is satisfied (the constraint exists), so the operator drops it
 	// unconditionally; pass ifExists=false so any unexpected internal mismatch
@@ -4701,12 +4789,12 @@ func (e *Engine) dropConstraintLocked(ctx context.Context, p *ir.DropConstraint,
 	}
 	if h := e.dropCommitErrForTest; h != nil {
 		if err := h(); err != nil {
-			return nil, e.rewindConstraintDrop(err, p.Name, label, prop, kind, idxMgr)
+			return nil, e.rewindConstraintDrop(err, p.Name, label, prop, ptype, kind, idxMgr)
 		}
 	}
 	if tx != nil {
-		if err := commitConstraintTx(tx, txn.OpDropConstraint, kind, label, prop, p.Name); err != nil {
-			return nil, e.rewindConstraintDrop(err, p.Name, label, prop, kind, idxMgr)
+		if err := commitConstraintTx(tx, txn.OpDropConstraint, kind, label, prop, p.Name, ptype); err != nil {
+			return nil, e.rewindConstraintDrop(err, p.Name, label, prop, ptype, kind, idxMgr)
 		}
 	}
 	return countedDDLResult(func(c *exec.QueryCounters) { c.ConstraintsRemoved++ }), nil
@@ -4791,8 +4879,8 @@ func (e *Engine) dropConstraintLocked(ctx context.Context, p *ir.DropConstraint,
 // transaction is already finished (CommitWALOnly clears the writer registration
 // on failure as well as on success), so taking visMu here is strictly inside the
 // documented order.
-func (e *Engine) rewindConstraintDrop(cause error, name, label, prop string, kind exec.ConstraintKind, idxMgr *index.Manager) error {
-	op := exec.NewCreateConstraintOp(name, label, prop, kind, false, idxMgr, e.constraintReg, e.ClearPlanCache)
+func (e *Engine) rewindConstraintDrop(cause error, name, label, prop, ptype string, kind exec.ConstraintKind, idxMgr *index.Manager) error {
+	op := exec.NewCreateConstraintOp(name, label, prop, kind, false, idxMgr, e.constraintReg, e.ClearPlanCache).WithPropertyType(ptype)
 	// The schema barrier is not re-entrant, so nothing inside the closure may call
 	// Graph.ApplyAtomically again (Graph.View, its former read side, was removed by
 	// rmp #2344). newBoundNodeHashIndex touches only
@@ -4861,8 +4949,11 @@ func (e *Engine) rewindConstraintDrop(cause error, name, label, prop string, kin
 
 // execConstraintKind maps the IR constraint kind to the exec kind.
 func execConstraintKind(k ir.ConstraintKind) exec.ConstraintKind {
-	if k == ir.ConstraintNotNull {
+	switch k {
+	case ir.ConstraintNotNull:
 		return exec.ConstraintNotNull
+	case ir.ConstraintPropertyType:
+		return exec.ConstraintPropertyType
 	}
 	return exec.ConstraintUnique
 }
@@ -4870,8 +4961,11 @@ func execConstraintKind(k ir.ConstraintKind) exec.ConstraintKind {
 // constraintKindString renders a constraint kind for a client-facing message
 // ("UNIQUE" / "NOT NULL"), without leaking any internal identifier.
 func constraintKindString(k exec.ConstraintKind) string {
-	if k == exec.ConstraintNotNull {
+	switch k {
+	case exec.ConstraintNotNull:
 		return "NOT NULL"
+	case exec.ConstraintPropertyType:
+		return "PROPERTY TYPE"
 	}
 	return "UNIQUE"
 }
@@ -4879,8 +4973,14 @@ func constraintKindString(k exec.ConstraintKind) string {
 // constraintAlreadyRegistered reports whether a constraint of the given kind is
 // already registered for (label, prop).
 func (e *Engine) constraintAlreadyRegistered(kind exec.ConstraintKind, label, prop string) bool {
-	if kind == exec.ConstraintNotNull {
+	switch kind {
+	case exec.ConstraintNotNull:
 		return e.constraintReg.HasNotNull(label, prop)
+	case exec.ConstraintPropertyType:
+		// One property-type constraint per (label, property), whatever its type
+		// (design D18): a second one is "already exists", not a replacement.
+		_, ok := e.constraintReg.PropertyTypeOf(label, prop)
+		return ok
 	}
 	return e.constraintReg.HasUnique(label, prop)
 }
@@ -4894,14 +4994,24 @@ func (e *Engine) constraintAlreadyRegistered(kind exec.ConstraintKind, label, pr
 // carries no node endpoints and applies nothing to the graph: the in-memory
 // registry was already updated by the operator, mirroring the eager-apply +
 // CommitWALOnly pattern the write path uses.
-func commitConstraintTx(tx *txn.Tx[string, float64], opKind txn.OpKind, kind exec.ConstraintKind, label, prop, name string) error {
+//
+// ptype is the canonical type of a property-type constraint (rmp #2202) and is
+// ignored for every other kind.
+func commitConstraintTx(tx *txn.Tx[string, float64], opKind txn.OpKind, kind exec.ConstraintKind, label, prop, name, ptype string) error {
 	ck := txn.ConstraintUnique
-	if kind == exec.ConstraintNotNull {
+	switch kind {
+	case exec.ConstraintNotNull:
 		ck = txn.ConstraintNotNull
+	case exec.ConstraintPropertyType:
+		ck = txn.ConstraintPropertyType
 	}
 	var err error
 	switch opKind {
 	case txn.OpCreateConstraint:
+		if ck == txn.ConstraintPropertyType {
+			err = tx.CreatePropertyTypeConstraint(label, prop, name, ptype)
+			break
+		}
 		err = tx.CreateConstraint(ck, label, prop, name)
 	case txn.OpDropConstraint:
 		err = tx.DropConstraint(ck, label, prop, name)
@@ -5062,8 +5172,22 @@ func (e *Engine) scanLabelProperty(
 // when two existing nodes share a value; a NOT NULL constraint is rejected when
 // any node with the label lacks the property. On violation it returns an error
 // wrapping [exec.ErrConstraintViolation]; otherwise nil.
-func validatePreExisting(kind exec.ConstraintKind, label, prop string, values []lpg.PropertyValue, anyNull bool) error {
+func validatePreExisting(kind exec.ConstraintKind, label, prop, ptype string, values []lpg.PropertyValue, anyNull bool) error {
 	switch kind {
+	case exec.ConstraintPropertyType:
+		// Every pre-existing value must conform; absent values were not
+		// collected and conform by definition (rmp #2202). Checked on a
+		// throwaway registry so the rejection is the live check's own.
+		probe := exec.NewConstraintRegistry()
+		if err := probe.RegisterPropertyType(label, prop, ptype); err != nil {
+			return err
+		}
+		for i := range values {
+			if err := probe.CheckPropertyType(label, prop, values[i]); err != nil {
+				return fmt.Errorf("cypher: cannot create PROPERTY TYPE constraint on (:%s).%s: %w: pre-existing node",
+					label, prop, err)
+			}
+		}
 	case exec.ConstraintNotNull:
 		if anyNull {
 			return fmt.Errorf("cypher: cannot create NOT NULL constraint on (:%s).%s: %w: pre-existing node has a null value",
@@ -21973,8 +22097,8 @@ func (e *Engine) runInTxAttempt(ctx context.Context, sess *lpg.Session[string, f
 	// existence constraint active, so a workload with none records nothing and
 	// pays only this single HasAnyNotNull gate. nil ⇒ no commit-time check.
 	var touched *touchedNodes
-	if e.constraintReg != nil && e.constraintReg.HasAnyNotNull() {
-		touched = &touchedNodes{}
+	if e.constraintReg != nil && (e.constraintReg.HasAnyNotNull() || e.constraintReg.HasAnyPropertyType()) {
+		touched = &touchedNodes{sets: e.constraintReg.HasAnyPropertyType()}
 	}
 	// The per-node CONSTRAINT stamp is gated SEPARATELY and more widely: a UNIQUE
 	// constraint binds a label to a property just as an existence constraint does, so
@@ -21982,7 +22106,7 @@ func (e *Engine) runInTxAttempt(ctx context.Context, sess *lpg.Session[string, f
 	// NOT gated on `touched`, because allocating that set for a UNIQUE-only schema
 	// would put the commit-time existence scan on every commit for nothing.
 	stampCon := e.constraintReg != nil &&
-		(e.constraintReg.HasAnyNotNull() || e.constraintReg.HasAnyUnique())
+		(e.constraintReg.HasAnyNotNull() || e.constraintReg.HasAnyUnique() || e.constraintReg.HasAnyPropertyType())
 
 	// The WAL transaction is opened OUTSIDE the visibility barrier: BeginCtx
 	// takes the store's writer admission and must not nest under visMu. The

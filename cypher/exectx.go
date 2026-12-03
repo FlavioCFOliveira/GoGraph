@@ -467,13 +467,13 @@ func (e *Engine) beginTxSession(ctx context.Context, sess *lpg.Session[string, f
 	}
 	// Allocate the touched-node set only when an existence constraint is active,
 	// so a transaction with none records nothing (#1754).
-	if e.constraintReg != nil && e.constraintReg.HasAnyNotNull() {
-		tx.touched = &touchedNodes{}
+	if e.constraintReg != nil && (e.constraintReg.HasAnyNotNull() || e.constraintReg.HasAnyPropertyType()) {
+		tx.touched = &touchedNodes{sets: e.constraintReg.HasAnyPropertyType()}
 	}
 	// The per-node CONSTRAINT stamp is gated separately and more widely; see the
 	// matching comment on the autocommit path (rmp #2353, widened by rmp #2355).
 	tx.stampCon = e.constraintReg != nil &&
-		(e.constraintReg.HasAnyNotNull() || e.constraintReg.HasAnyUnique())
+		(e.constraintReg.HasAnyNotNull() || e.constraintReg.HasAnyUnique() || e.constraintReg.HasAnyPropertyType())
 	// A write refused under a constraint registered after this point, of a value
 	// this transaction released before that constraint existed, is deferred to
 	// the commit-time validation; the registry reads this transaction's touched
