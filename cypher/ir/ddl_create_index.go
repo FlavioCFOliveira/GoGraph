@@ -13,6 +13,10 @@ const (
 	// IndexTypeLookup is the relationship-type (LOOKUP) index over every
 	// relationship type (rmp #2166): CREATE LOOKUP INDEX … ON EACH type(r).
 	IndexTypeLookup
+	// IndexTypeBSI is a bit-sliced index over an INTEGER node property (rmp
+	// #3200): OPTIONS {indexType: 'bsi'}. It serves ranges and the sum, min,
+	// max, avg and count aggregates; node scope only.
+	IndexTypeBSI
 )
 
 // EntityType names what an index covers (rmp #2166).
@@ -39,7 +43,7 @@ type CreateIndex struct {
 	// Entity is what the index covers. For EntityRelationship, Label holds the
 	// relationship type, and Property is empty for an IndexTypeLookup index.
 	Entity EntityType
-	// Type is the backing index kind (hash, btree or lookup).
+	// Type is the backing index kind (hash, btree, lookup or bsi).
 	Type IndexType
 	// IfNotExists suppresses ErrIndexExists when the index already exists.
 	IfNotExists bool

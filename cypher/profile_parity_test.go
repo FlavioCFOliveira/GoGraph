@@ -156,9 +156,40 @@ func profileCorpusArms(t *testing.T, g *lpg.Graph[string, float64]) []profileCor
 	return []profileCorpusArm{
 		{"plain", NewEngine(g)},
 		{"indexed+parallel", indexed},
+		{"schema-indexes", profileSchemaIndexArm(t)},
 		{"cyclic-intersect", NewEngineWithOptions(g, EngineOptions{EnableCyclicIntersect: true})},
 		{"parallel", NewEngineWithOptions(g, EngineOptions{ParallelScanThreshold: 10})},
 	}
+}
+
+// profileSchemaIndexArm is an engine over its own graph, written through Cypher
+// so its relationships carry the handles a relationship index needs, with a
+// relationship-property index and a LOOKUP index (rmp #2166) and a bit-sliced
+// node index (rmp #3200). The corpus graph's raw-API edges carry no handles, so
+// a relationship index over them always declines.
+func profileSchemaIndexArm(t *testing.T) *Engine {
+	t.Helper()
+	eng := NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	for _, q := range []string{
+		"UNWIND range(0, 199) AS i CREATE (:P {name: 'nm' + toString(i), age: i % 40, bt: i, big: 100000 + i})-[:K {w: i % 50}]->(:P {age: i % 7})",
+		"CREATE INDEX FOR ()-[r:K]-() ON (r.w) OPTIONS {indexType: 'btree'}",
+		"CREATE LOOKUP INDEX FOR ()-[r]-() ON EACH type(r)",
+		"CREATE INDEX FOR (p:P) ON (p.big) OPTIONS {indexType: 'bsi'}",
+	} {
+		res, err := eng.RunInTxAny(context.Background(), q, nil)
+		if err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+		for res.Next() {
+		}
+		if rerr := res.Err(); rerr != nil {
+			t.Fatalf("%s: %v", q, rerr)
+		}
+		if cerr := res.Close(); cerr != nil {
+			t.Fatalf("%s close: %v", q, cerr)
+		}
+	}
+	return eng
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -241,6 +272,16 @@ var profileCorpus = []string{
 	"MATCH (n:P) WHERE n.bt > 100 AND n.bt < 200 RETURN n.age",
 	"MATCH (n:P) WHERE n.bt >= 100 RETURN n.age",
 	"UNWIND ['nm7','nm8'] AS k MATCH (n:P) WHERE n.name = k RETURN n.age",
+
+	// Schema indexes (the schema-indexes arm): relationship-property seek and
+	// range (rmp #2166), the LOOKUP type scan, and the bit-sliced aggregation and
+	// range (rmp #3200).
+	"MATCH (a)-[r:K]->(b) WHERE r.w = 5 RETURN b.age",
+	"MATCH (a)-[r:K]->(b) WHERE r.w > 3 AND r.w < 6 RETURN b.age",
+	"MATCH (a)-[r:K]->(b) WHERE b.name IS NULL RETURN a.age",
+	"MATCH (n:P) RETURN sum(n.big), max(n.big), count(n.big)",
+	"MATCH (n:P) WHERE n.big >= 100010 AND n.big < 100020 RETURN avg(n.big)",
+	"MATCH (n:P) WHERE n.big >= 100010 AND n.big < 100012 RETURN n.age",
 
 	// Subqueries and pattern predicates — the apply family.
 	"MATCH (a:P) WHERE exists { MATCH (a)-[:K]->(b:P) } RETURN a.age",

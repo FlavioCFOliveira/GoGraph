@@ -23,7 +23,8 @@ func TestIndexDefs_FormatFollowsKinds(t *testing.T) {
 	}
 	rel := append(append([]IndexDefSpec(nil), node...),
 		IndexDefSpec{Kind: 3, Name: "c", Label: "T", Property: "w"},
-		IndexDefSpec{Kind: 4, Name: "d"})
+		IndexDefSpec{Kind: 4, Name: "d"},
+		IndexDefSpec{Kind: 5, Name: "e", Label: "L", Property: "r"}) // BSI, rmp #3200
 	var b2 bytes.Buffer
 	if _, _, err := WriteIndexDefs(&b2, rel); err != nil {
 		t.Fatal(err)
@@ -46,13 +47,14 @@ func TestIndexDefs_FormatFollowsKinds(t *testing.T) {
 }
 
 // TestIndexDefs_UnknownKindRejected (audit F6 of rmp #2166): a kind this build
-// does not know, or a relationship kind in a format-1 file, fails the read.
+// does not know (above the BSI kind 5 of rmp #3200), or a kind above btree in a
+// format-1 file, fails the read.
 func TestIndexDefs_UnknownKindRejected(t *testing.T) {
 	t.Parallel()
 	for _, c := range []struct {
 		kind    uint8
 		version uint32
-	}{{5, 2}, {255, 2}, {2, 1}, {4, 1}} {
+	}{{6, 2}, {255, 2}, {2, 1}, {4, 1}, {5, 1}} {
 		var b bytes.Buffer
 		if _, _, err := WriteIndexDefs(&b, []IndexDefSpec{{Kind: 0, Name: "a", Label: "L", Property: "p"}}); err != nil {
 			t.Fatal(err)

@@ -796,7 +796,7 @@ func checkIndexKind(op Op, err error) (Op, error) {
 	if err != nil || op.Kind != txn.OpCreateIndex || len(op.Body) == 0 {
 		return op, err
 	}
-	if k := txn.IndexKind(op.Body[0]); k > txn.IndexKindRelLookup {
+	if k := txn.IndexKind(op.Body[0]); k > txn.IndexKindBSI {
 		metrics.IncCounter("store.recovery.Decode.errors", 1)
 		return Op{}, fmt.Errorf("%w: unknown index kind %d", ErrUnsupportedRecordVersion, k)
 	}

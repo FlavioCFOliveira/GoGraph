@@ -409,6 +409,10 @@ const (
 	// IndexKindRelLookup is the relationship-type (LOOKUP) index over every
 	// relationship type (rmp #2166); Label and property are empty.
 	IndexKindRelLookup
+	// IndexKindBSI is a bit-sliced index over an INTEGER node property (rmp
+	// #3200). Only its definition is durable; the structure is rebuilt from
+	// the graph on open.
+	IndexKindBSI
 )
 
 // Op-record version markers. The marker is a single byte written at

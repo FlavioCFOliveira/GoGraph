@@ -1,0 +1,22 @@
+Third-party notices
+===================
+
+This file records open-source code that GoGraph copies or ports, with its
+source and licence.
+
+graph/index/bsi
+---------------
+
+The bit-sliced index in graph/index/bsi (rmp #3200) ports the algorithms of
+RoaringBitmap/roaring's 64-bit bit-sliced index:
+
+  Repository: https://github.com/RoaringBitmap/roaring
+  Version:    v2.26.0
+  Path:       roaring64/bsi64.go
+  Licence:    Apache License, Version 2.0
+  Copyright:  Copyright 2016 by the authors (see the repository's AUTHORS file)
+
+The port is a reimplementation, not a verbatim copy: the comparison, sum and
+min/max algorithms follow the upstream two's-complement design, and the
+upstream defects listed in the package documentation are fixed. The Apache
+License, Version 2.0 is available at https://www.apache.org/licenses/LICENSE-2.0.

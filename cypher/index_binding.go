@@ -951,6 +951,8 @@ type indexDefEntry struct {
 	label    string
 	property string
 	hash     bool // true: hash index; false: btree index (node indexes)
+	// bsi marks a bit-sliced node index (rmp #3200); hash is then false.
+	bsi bool
 	// rel is the flavour of a relationship index (rmp #2166), zero for a node
 	// index; label then holds the relationship type.
 	rel relprop.Kind
@@ -1043,6 +1045,8 @@ func (r *indexDefRegistry) specs() []snapshot.IndexDefSpec {
 		switch {
 		case e.rel != 0:
 			kind = uint8(txnRelKind(e.rel))
+		case e.bsi:
+			kind = uint8(txn.IndexKindBSI)
 		case e.hash:
 			kind = uint8(txn.IndexKindHash)
 		}
@@ -1107,6 +1111,10 @@ func (e *Engine) registerRecoveredIndexes(defs []IndexDef) {
 		d := defs[i]
 		if rk, isRel := relKindFromTxn(d.wireKind()); isRel {
 			e.registerRecoveredRelIndex(d, rk)
+			continue
+		}
+		if d.wireKind() == txn.IndexKindBSI {
+			e.registerRecoveredBSIIndex(d)
 			continue
 		}
 		// Seed the engine index-def registry from the recovered def. This is the

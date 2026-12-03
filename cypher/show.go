@@ -35,8 +35,9 @@ package cypher
 // db.constraints()/db.indexes() and more faithful to what GoGraph actually is:
 //   - constraint type is "UNIQUE" / "NOT_NULL" (GoGraph), not Neo4j's
 //     "UNIQUENESS" / "NODE_PROPERTY_EXISTENCE".
-//   - index type is "hash" / "btree" (GoGraph's real index kinds), not Neo4j's
-//     "RANGE" — reporting a hash (equality-only) index as RANGE would be wrong.
+//   - index type is "hash" / "btree" / "lookup" / "bsi" (GoGraph's real index
+//     kinds), not Neo4j's "RANGE" — reporting a hash (equality-only) index as
+//     RANGE would be wrong.
 //   - state is always "ONLINE": GoGraph builds every index synchronously (fully
 //     backfilled before CREATE INDEX returns), so an index is never POPULATING
 //     or FAILED.
@@ -155,7 +156,7 @@ func (e *Engine) runShowIndexes(ctx context.Context, proj *ir.ShowProjection, pa
 		rows = append(rows, exec.Row{
 			nameVal, // name
 			expr.StringValue(showIndexStateOnline),
-			typeVal, // type: "hash" | "btree" | "lookup"
+			typeVal, // type: "hash" | "btree" | "lookup" | "bsi"
 			expr.StringValue(entity),
 			labels,
 			props,

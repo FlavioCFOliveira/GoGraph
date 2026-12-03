@@ -567,10 +567,12 @@ func TestRelIndex_WritersRunDuringBackfill(t *testing.T) {
 func TestIndexDefsFromRecovery_UnknownKind(t *testing.T) {
 	t.Parallel()
 	defs := IndexDefsFromRecovery([]recovery.IndexRecord{
-		{Kind: txn.IndexKindRelLookup + 1, Name: "x"},
+		{Kind: txn.IndexKindBSI + 1, Name: "x"},
 		{Kind: txn.IndexKindRelBTree, Name: "r", Label: "T", Property: "w"},
+		{Kind: txn.IndexKindBSI, Name: "b", Label: "L", Property: "p"},
 	})
-	if len(defs) != 1 || defs[0].Name != "r" || defs[0].Kind != IndexKindRelationshipBTree {
+	if len(defs) != 2 || defs[0].Name != "r" || defs[0].Kind != IndexKindRelationshipBTree ||
+		defs[1].Name != "b" || defs[1].Kind != IndexKindBSI || defs[1].wireKind() != txn.IndexKindBSI {
 		t.Fatalf("defs %+v", defs)
 	}
 }

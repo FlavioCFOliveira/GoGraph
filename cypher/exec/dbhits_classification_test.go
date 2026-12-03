@@ -152,6 +152,7 @@ var dbHitsCensus = map[string]struct {
 	"DirectedRelationshipIndexSeek":        {classUnknown, "index postings, or the fallback scan-plus-expand on a failed snapshot proof"},
 	"DirectedRelationshipIndexSeekByRange": {classUnknown, "as DirectedRelationshipIndexSeek"},
 	"DirectedRelationshipTypeScan":         {classUnknown, "as DirectedRelationshipIndexSeek"},
+	"NodeIndexAggregation":                 {classUnknown, "one bit-sliced index read per Init, or the fallback pipeline on a failed identity condition or snapshot proof; no per-read unit has been decided for the index (rmp #3200)"},
 
 	// ── UNKNOWN: holds a caller-supplied expression closure ────────────────────
 	"Filter":           {classUnknown, "predFn may be a pattern predicate, which walks adjacency"},

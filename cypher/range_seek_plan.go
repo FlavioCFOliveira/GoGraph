@@ -869,7 +869,7 @@ func tryNumericRangeSeek(
 		return nil, false
 	}
 
-	sub, ok := findBoundNumericBTree(idxMgr, lblScan.Label, pred.propKey, pending)
+	sub, ok := findBoundNumericRange(idxMgr, lblScan.Label, pred.propKey, pending)
 	if !ok {
 		return nil, false
 	}

@@ -24,6 +24,7 @@ func TestOpRecordMarker(t *testing.T) {
 		{Op[string, float64]{Kind: OpCreateIndex, IndexKind: IndexKindRelHash, Label: "T", Key: "w", ConstraintName: "i"}, OpRecordV4},
 		{Op[string, float64]{Kind: OpCreateIndex, IndexKind: IndexKindRelBTree, Label: "T", Key: "w", ConstraintName: "i"}, OpRecordV4},
 		{Op[string, float64]{Kind: OpCreateIndex, IndexKind: IndexKindRelLookup, ConstraintName: "i"}, OpRecordV4},
+		{Op[string, float64]{Kind: OpCreateIndex, IndexKind: IndexKindBSI, Label: "L", Key: "p", ConstraintName: "i"}, OpRecordV4},
 		{Op[string, float64]{Kind: OpCreateIndex, IndexKind: IndexKindBTree, Label: "L", Key: "p", ConstraintName: "i"}, OpRecordV3},
 		{Op[string, float64]{Kind: OpDropIndex, ConstraintName: "i"}, OpRecordV3},
 	}

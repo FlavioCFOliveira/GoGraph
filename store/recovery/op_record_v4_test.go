@@ -198,7 +198,7 @@ func TestOpRecordV4_RelationshipIndexRefusedByPredatingReader(t *testing.T) {
 // some other index.
 func TestDecode_UnknownIndexKindRefused(t *testing.T) {
 	t.Parallel()
-	body := []byte{byte(txn.IndexKindRelLookup) + 1, 1, 0, 'i', 0, 0, 0, 0}
+	body := []byte{byte(txn.IndexKindBSI) + 1, 1, 0, 'i', 0, 0, 0, 0}
 	for _, marker := range []byte{txn.OpRecordV3, txn.OpRecordV4} {
 		payload := append([]byte{marker, byte(txn.OpCreateIndex), 1, 0, 0, 0, 0, 0, 0, 0}, body...)
 		_, err := Decode(payload)
@@ -206,8 +206,10 @@ func TestDecode_UnknownIndexKindRefused(t *testing.T) {
 			t.Errorf("marker %#x: got %v, want a fail-stop ErrUnsupportedRecordVersion", marker, err)
 		}
 	}
-	ok := append([]byte{txn.OpRecordV4, byte(txn.OpCreateIndex), 1, 0, 0, 0, 0, 0, 0, 0}, byte(txn.IndexKindRelLookup), 1, 0, 'i', 0, 0, 0, 0)
-	if _, err := Decode(ok); err != nil {
-		t.Fatalf("a known kind was refused: %v", err)
+	for _, k := range []txn.IndexKind{txn.IndexKindRelLookup, txn.IndexKindBSI} {
+		ok := append([]byte{txn.OpRecordV4, byte(txn.OpCreateIndex), 1, 0, 0, 0, 0, 0, 0, 0}, byte(k), 1, 0, 'i', 0, 0, 0, 0)
+		if _, err := Decode(ok); err != nil {
+			t.Fatalf("known kind %d was refused: %v", k, err)
+		}
 	}
 }

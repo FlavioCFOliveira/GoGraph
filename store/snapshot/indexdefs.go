@@ -54,9 +54,9 @@ const indexDefsFormatVersion uint32 = 1
 // node btree.
 const indexDefsFormatVersionKinds uint32 = 2
 
-// indexDefsMaxKind is the highest index-kind tag this build reads: 4, the
-// relationship LOOKUP index (store/txn.IndexKindRelLookup).
-const indexDefsMaxKind uint8 = 4
+// indexDefsMaxKind is the highest index-kind tag this build reads: 5, the
+// bit-sliced node index (store/txn.IndexKindBSI, rmp #3200).
+const indexDefsMaxKind uint8 = 5
 
 // indexDefsMaxCount bounds the declared record count read from a hostile or
 // corrupted file. It mirrors the implausibility ceiling the constraints reader

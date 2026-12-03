@@ -83,6 +83,7 @@ var rowsRemovedCensus = map[string]struct {
 	"DirectedRelationshipTypeScan":         {classSilentRemoved, "GAP: as DirectedRelationshipIndexSeek"},
 	"AllNodesCountScan":                    {classSilentRemoved, "emits one row holding a count"},
 	"LabelCountScan":                       {classSilentRemoved, "emits one row holding a count"},
+	"NodeIndexAggregation":                 {classSilentRemoved, "emits one row of aggregates, or forwards its fallback's rows"},
 	"Argument":                             {classSilentRemoved, "re-emits the outer row its Apply driver set"},
 	"SingleRow":                            {classSilentRemoved, "emits one empty row"},
 	"singleRow":                            {classSilentRemoved, "emits one caller-supplied row"},

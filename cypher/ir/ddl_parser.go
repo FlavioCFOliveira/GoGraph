@@ -694,10 +694,17 @@ func parseCreateIndex(query string) (*CreateIndex, error) {
 		return nil, err
 	}
 
+	if idxType == IndexTypeBSI && entity == EntityRelationship {
+		return nil, fmt.Errorf("ir: CREATE INDEX %q: indexType 'bsi' is supported for node indexes only", name)
+	}
+
 	if name == "" {
 		suffix := "hash"
-		if idxType == IndexTypeBTree {
+		switch idxType {
+		case IndexTypeBTree:
 			suffix = "btree"
+		case IndexTypeBSI:
+			suffix = "bsi"
 		}
 		if entity == EntityRelationship {
 			suffix = "rel_" + suffix
@@ -1024,7 +1031,7 @@ func parsePropAccessCompact(tokens []string, pos *int) (string, error) {
 	return propKeyFromAccess(trimmed)
 }
 
-// parseIndexOptions parses "{indexType: 'hash'|'btree'}" and returns the
+// parseIndexOptions parses "{indexType: 'hash'|'btree'|'bsi'}" and returns the
 // chosen IndexType.
 func parseIndexOptions(tokens []string, pos *int) (IndexType, error) {
 	// Consume tokens until we find indexType value.
@@ -1053,8 +1060,10 @@ func parseIndexOptions(tokens []string, pos *int) (IndexType, error) {
 				idxType = IndexTypeHash
 			case "btree":
 				idxType = IndexTypeBTree
+			case "bsi":
+				idxType = IndexTypeBSI
 			default:
-				return 0, fmt.Errorf("unknown indexType %q (want 'hash' or 'btree')", val)
+				return 0, fmt.Errorf("unknown indexType %q (want 'hash', 'btree' or 'bsi')", val)
 			}
 		}
 		// Skip trailing commas.

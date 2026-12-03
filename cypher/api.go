@@ -642,6 +642,10 @@ type buildOpts struct {
 	// pushdown with itself. The polarity is negative so every build path that
 	// never sets it keeps the pushdown.
 	labelCountPushdownDisabled bool
+	// bsiAggSkip is the aggregation whose NodeIndexAggregation fallback is being
+	// built (rmp #3200): [tryBuildBSIAggregation] builds the ordinary pipeline for
+	// the same plan node and must not recognise it a second time.
+	bsiAggSkip *ir.EagerAggregation
 	// pinnedRead is true when the statement is read-only and reads a pinned
 	// snapshot, so every read of a node id within the statement observes the same
 	// state. It is set by [readBuildScaffold.init] and carried into subqueries by
@@ -1262,6 +1266,9 @@ const (
 	IndexKindRelationshipBTree
 	// IndexKindRelationshipLookup is the relationship-type (LOOKUP) index.
 	IndexKindRelationshipLookup
+	// IndexKindBSI is a bit-sliced index over an INTEGER node property (rmp
+	// #3200).
+	IndexKindBSI
 )
 
 // wireKind resolves d's durable wire kind, deferring to Hash when Kind is zero.
@@ -1277,6 +1284,8 @@ func (d IndexDef) wireKind() txn.IndexKind {
 		return txn.IndexKindRelBTree
 	case IndexKindRelationshipLookup:
 		return txn.IndexKindRelLookup
+	case IndexKindBSI:
+		return txn.IndexKindBSI
 	}
 	if d.Hash {
 		return txn.IndexKindHash
@@ -1298,6 +1307,8 @@ func indexKindFromWire(k txn.IndexKind) (kind IndexKind, ok bool) {
 		return IndexKindRelationshipBTree, true
 	case txn.IndexKindRelLookup:
 		return IndexKindRelationshipLookup, true
+	case txn.IndexKindBSI:
+		return IndexKindBSI, true
 	}
 	return 0, false
 }
@@ -3819,6 +3830,9 @@ func explainWithIndexesNode(
 	// NodeByLabelScan child is replaced by a NodeByIndexRangeScan leaf.
 	if rangeSeek {
 		leaf := planLine{prefix: nextPrefix, connector: "└─ ", text: "NodeByIndexRangeScan"}
+		if sel, ok := plan.(*ir.Selection); ok {
+			leaf.text += bsiRangeDetail(sel, idxMgr, params)
+		}
 		// The range scan produces exactly the in-range index rows (an exact
 		// count the seek already established is selective) — an estExact estimate.
 		if sel, ok := plan.(*ir.Selection); ok {
@@ -3908,6 +3922,9 @@ func (e *Engine) runDDL(ctx context.Context, query string, params map[string]exp
 		}
 		if p.Type == ir.IndexTypeBTree {
 			return e.runCreateBTreeIndex(ctx, p, idxMgr)
+		}
+		if p.Type == ir.IndexTypeBSI {
+			return e.runCreateBSIIndex(ctx, p, idxMgr)
 		}
 		// Hash indexes take the engine-level path: a bound index backfilled
 		// from the pre-existing data under the writer serialisation, so the
@@ -12511,6 +12528,14 @@ func buildOperatorRec(
 		// plan whose answer cannot change. See [rewriteCountVarToCountStarFor], which
 		// falls back to the direct call on any build with no entry behind it.
 		p = rewriteCountVarToCountStarFor(bopts, p)
+		// Bit-sliced index aggregation (rmp #3200): sum/avg/min/max/count of one
+		// indexed integer property over a label, optionally under an integer range,
+		// answered from the index with the ordinary pipeline as its fallback.
+		if op, ok, berr := tryBuildBSIAggregation(p, walker, labelSrc, reg, params, schema, idxMgr, procReg, argByTag, bopts); berr != nil {
+			return nil, berr
+		} else if ok {
+			return op, nil
+		}
 		// Full-node count pushdown (#2113 / #2066): a group-by-less count(*) /
 		// count(<scan-var>) over a bare full-node scan reads the maintained live-node
 		// count in O(1) via an AllNodesCountScan instead of an O(N) scan. Bit-identical
