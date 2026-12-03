@@ -213,7 +213,8 @@ func TestParallelAggregateScan_ScalarMatchesSerial(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 // TestParallelAggregateScan_TieRepresentative proves the position-carrying combine
-// reproduces the serial first-seen representative EXACTLY for the tie cases a
+// reproduces the serial canonical representative (rmp #2124) EXACTLY for the tie
+// cases a
 // value-only combine would get wrong: a mixed int/float tie whose two members
 // render DIFFERENTLY (int 2^53 = "9007199254740992" vs float 2^53 =
 // "9.007199254740992e+15", Compare == 0), ±0.0 ("-0" vs "0"), and NaN — with the
@@ -221,10 +222,11 @@ func TestParallelAggregateScan_ScalarMatchesSerial(t *testing.T) {
 //
 // Each case fixes the tie at the extremum, embeds fillers on the far side, and
 // asserts (a) the two tied members render DIFFERENTLY (so the choice is observable
-// and the test cannot pass by luck), (b) the serial oracle keeps the first-seen
-// member, and (c) the parallel path reproduces the serial representative
-// byte-for-byte across the whole sweep. A value-only combine would fail (b)/(c)
-// the moment the non-first member won a partition.
+// and the test cannot pass by luck), (b) the serial oracle keeps the canonical
+// member whichever scan order the tie arrives in, and (c) the parallel path
+// reproduces the serial representative byte-for-byte across the whole sweep. A
+// value-only combine would fail (c) the moment the non-canonical member won a
+// partition.
 func TestParallelAggregateScan_TieRepresentative(t *testing.T) {
 	defer goleak.VerifyNone(t)
 
@@ -240,6 +242,7 @@ func TestParallelAggregateScan_TieRepresentative(t *testing.T) {
 		reducer           exec.AggReducerKind
 		firstSeen         expr.Value // the tied member at the lowest scan index
 		secondSeen        expr.Value // the other tied member
+		canonical         expr.Value // the member min/max must keep (rmp #2124)
 		distinguavailable bool       // whether firstSeen/secondSeen render differently
 	}{
 		{
@@ -249,6 +252,7 @@ func TestParallelAggregateScan_TieRepresentative(t *testing.T) {
 			reducer:           exec.ReduceMin,
 			firstSeen:         bigF,
 			secondSeen:        bigI,
+			canonical:         bigI,
 			distinguavailable: true,
 		},
 		{
@@ -258,6 +262,7 @@ func TestParallelAggregateScan_TieRepresentative(t *testing.T) {
 			reducer:           exec.ReduceMin,
 			firstSeen:         bigI,
 			secondSeen:        bigF,
+			canonical:         bigI,
 			distinguavailable: true,
 		},
 		{
@@ -267,6 +272,7 @@ func TestParallelAggregateScan_TieRepresentative(t *testing.T) {
 			reducer:           exec.ReduceMax,
 			firstSeen:         bigI,
 			secondSeen:        bigF,
+			canonical:         bigI,
 			distinguavailable: true,
 		},
 		{
@@ -276,6 +282,7 @@ func TestParallelAggregateScan_TieRepresentative(t *testing.T) {
 			reducer:           exec.ReduceMax,
 			firstSeen:         bigF,
 			secondSeen:        bigI,
+			canonical:         bigI,
 			distinguavailable: true,
 		},
 		{
@@ -285,6 +292,7 @@ func TestParallelAggregateScan_TieRepresentative(t *testing.T) {
 			reducer:           exec.ReduceMin,
 			firstSeen:         negZero,
 			secondSeen:        posZero,
+			canonical:         posZero,
 			distinguavailable: true,
 		},
 		{
@@ -294,16 +302,18 @@ func TestParallelAggregateScan_TieRepresentative(t *testing.T) {
 			reducer:           exec.ReduceMin,
 			firstSeen:         posZero,
 			secondSeen:        negZero,
+			canonical:         posZero,
 			distinguavailable: true,
 		},
 		{
-			// NaN is the maximum (sorts last); the first NaN payload seen is kept.
+			// NaN is the maximum (sorts last); the lower NaN bit pattern is kept.
 			// Both payloads render "NaN", so this proves PLACEMENT, not byte choice.
 			name:              "max-nan-placement",
 			vals:              []expr.Value{iv(5), nan1, iv(3), nan2, iv(9)},
 			reducer:           exec.ReduceMax,
 			firstSeen:         nan1,
 			secondSeen:        nan2,
+			canonical:         nan1,
 			distinguavailable: false,
 		},
 	}
@@ -319,11 +329,11 @@ func TestParallelAggregateScan_TieRepresentative(t *testing.T) {
 			}
 			reducers := []exec.AggReducerKind{tc.reducer}
 
-			// The serial oracle must itself keep the first-seen member — this pins
+			// The serial oracle must itself keep the canonical member — this pins
 			// the expectation to real serial behaviour, not the test's belief.
 			want := serialOracleRows(t, rows, 0, reducers)
-			if len(want) != 1 || want[0] != tc.firstSeen.String() {
-				t.Fatalf("serial oracle representative = %q, want first-seen %q", want, tc.firstSeen.String())
+			if len(want) != 1 || want[0] != tc.canonical.String() {
+				t.Fatalf("serial oracle representative = %q, want canonical %q", want, tc.canonical.String())
 			}
 			// And the parallel path reproduces it byte-for-byte across every sweep.
 			assertMatchesSerialAcrossSweeps(t, rows, 0, reducers)

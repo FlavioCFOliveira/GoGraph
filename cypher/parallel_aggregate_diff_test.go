@@ -74,7 +74,7 @@ func assertAggParallelDiff(t *testing.T, on, off *Engine, q string) []string {
 // vs "9.007199254740992e+15") is byte-identical to serial. The parallel path
 // collects node IDs in the SAME WalkNodeIDs order the serial scan uses and carries
 // each extremum's scan position, so it keeps EXACTLY the representative serial
-// keeps — whichever of the two tied members the scan sees first. This test asserts
+// keeps — the canonical one (rmp #2124), whichever member the scan sees first. This test asserts
 // that byte-identity (on == off) plus that the extremum really is the distinguishable
 // tie; the exact position-carrying representative under partition/worker variation
 // is pinned by the exec-level TestParallelAggregateScan_TieRepresentative, which
@@ -117,7 +117,7 @@ func TestParallelAggregate_ScalarTie_Differential(t *testing.T) {
 }
 
 // TestParallelAggregate_SignedZeroTie_Differential proves a ±0.0 minimum tie keeps
-// the first-seen signed zero byte-identically to serial.
+// the canonical signed zero (rmp #2124) byte-identically to serial.
 func TestParallelAggregate_SignedZeroTie_Differential(t *testing.T) {
 	g := lpg.New[string, float64](adjlist.Config{})
 	addAggNode(t, g, "neg_zero", lpg.Float64Value(math.Copysign(0, -1)), 0) // first-seen -0.0

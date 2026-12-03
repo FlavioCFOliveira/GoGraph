@@ -15,23 +15,25 @@ package exec
 //
 // # Why min/max are byte-identical to serial (position-carrying combine)
 //
-// Serial [funcs.MinAgg]/[funcs.MaxAgg] keep the FIRST-SEEN value among
-// [expr.Compare]-ties (the update is strict </>), and that retained value is a
-// COMPARED value: Compare(int 1, float 1.0) == 0 yet they stringify differently
-// ("1" vs "1.0"); -0.0 and +0.0 tie yet stringify differently; distinct NaN
-// payloads tie. A value-only parallel combine would therefore be a FALSE GREEN —
-// it agrees with serial only until the data places such a tie at the extremum.
+// Serial [funcs.MinAgg]/[funcs.MaxAgg] keep the CANONICAL representative among
+// [expr.Compare]-ties (rmp #2124; see minmax_canonical.go), and that retained value
+// is a COMPARED value: Compare(int 1, float 1.0) == 0 yet they stringify
+// differently ("1" vs "1.0"); -0.0 and +0.0 tie yet stringify differently; distinct
+// NaN payloads tie. A combine that ignored the representation would therefore be a
+// FALSE GREEN — it agrees with serial only until the data places such a tie at the
+// extremum.
 //
 // Each per-worker partial for a min/max reducer carries (extremum value, global
 // scan index of that value). Morsels are CONTIGUOUS slices of the deterministically
 // collected node-ID list (the [nodeWalker].WalkNodeIDs order, stable under the
 // graph's visibility barrier), and each morsel carries its base offset, so the
 // global scan index of a row is base+localOffset — exactly the serial scan order.
-// The per-worker update, and the cross-worker combine, both break a Compare-tie by
-// the LOWEST global scan index. The result is the lowest-global-index Compare-
-// extremal value: precisely the representative serial keeps (first-seen in scan
-// order). It is a pure function of the set {(value, index)}, independent of worker
-// count, morsel size, and scheduling — byte-identical to serial for ALL tie cases.
+// The per-worker update, and the cross-worker combine, both break a Compare-tie
+// first by the canonical representation and then, between identical
+// representations, by the LOWEST global scan index. The result is the canonical
+// Compare-extremal value: precisely the representative serial keeps. It is a pure
+// function of the set {(value, index)}, independent of worker count, morsel size,
+// and scheduling — byte-identical to serial for ALL tie cases.
 //
 // # Group-by determinism
 //
@@ -795,19 +797,32 @@ func (op *ParallelAggregateScan) stepGroup(st *workerState, byteB *byteBudget, r
 
 // betterMin reports whether value v at global scan index idx should replace the
 // current minimum cur held at index curPos: a strictly smaller value, or an equal
-// value (Compare == 0) seen at a lower scan index. The idx < curPos tie-break pins
-// the retained representative to the lowest-scan-index Compare-minimal value —
-// exactly what the serial first-seen [funcs.MinAgg] keeps.
+// value (Compare == 0) that wins [betterTie]. The serial [funcs.MinAgg] keeps the
+// same canonical representative, so the combine is byte-identical to serial.
 func betterMin(v expr.Value, idx int64, cur expr.Value, curPos int64) bool {
 	c := expr.Compare(v, cur)
-	return c < 0 || (c == 0 && idx < curPos)
+	return c < 0 || (c == 0 && betterTie(v, idx, cur, curPos))
 }
 
 // betterMax is the symmetric rule for the maximum: a strictly greater value, or an
-// equal value seen at a lower scan index.
+// equal value that wins [betterTie].
 func betterMax(v expr.Value, idx int64, cur expr.Value, curPos int64) bool {
 	c := expr.Compare(v, cur)
-	return c > 0 || (c == 0 && idx < curPos)
+	return c > 0 || (c == 0 && betterTie(v, idx, cur, curPos))
+}
+
+// betterTie breaks a Compare-tie between v (at idx) and cur (at curPos): the
+// canonical representative wins ([canonicalBefore], rmp #2124); between two
+// identical representations the lower scan index wins, which keeps the combine
+// associative and commutative without changing the value it returns.
+func betterTie(v expr.Value, idx int64, cur expr.Value, curPos int64) bool {
+	if canonicalBefore(v, cur) {
+		return true
+	}
+	if canonicalBefore(cur, v) {
+		return false
+	}
+	return idx < curPos
 }
 
 // combineAcc folds a source partial src into the destination dst for reducer kind.
