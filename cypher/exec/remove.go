@@ -132,12 +132,14 @@ func (op *RemoveProperty) Next(out *Row) (bool, error) {
 			if err := delRelPropByHandleOrPair(op.mutator, ent.relSrcKey, ent.relDstKey, ent.relHandle, op.propertyKey); err != nil {
 				return false, err
 			}
+			refreshRelCells(childRow, op.mutator, ent.relSrcKey, ent.relDstKey, ent.relHandle)
 		} else {
 			// DelNodeProperty frees the constrained slot, at the mutator choke
 			// point and before the removal it guards (rmp #2358).
 			if err := op.mutator.DelNodeProperty(ent.nodeKey, op.propertyKey); err != nil {
 				return false, err
 			}
+			refreshNodeCells(childRow, op.mutator, ent.nodeKey)
 		}
 	}
 	// Empty propertyKey is treated as a no-op (whole-entity remove is not a
@@ -254,6 +256,7 @@ func (op *RemoveLabels) Next(out *Row) (bool, error) {
 			return false, err
 		}
 	}
+	refreshNodeCells(childRow, op.mutator, nodeKey)
 
 	*out = childRow
 	return true, nil

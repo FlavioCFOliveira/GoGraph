@@ -1,16 +1,16 @@
 diff --git a/cypher/parser/gen/cypher_parser.go b/cypher/parser/gen/cypher_parser.go
 --- a/cypher/parser/gen/cypher_parser.go
 +++ b/cypher/parser/gen/cypher_parser.go
-@@ -11778,11 +11778,21 @@
+@@ -11947,11 +11947,21 @@
  	p.EnterRule(localctx, 116, CypherParserRULE_atom)
- 	p.SetState(654)
+ 	p.SetState(669)
  	p.GetErrorHandler().Sync(p)
 +
 +	var atomAlt int
  	if p.HasError() {
  		goto errorExit
 +	}
-+	atomAlt = p.GetInterpreter().AdaptivePredict(p.BaseParser, p.GetTokenStream(), 70, p.GetParserRuleContext())
++	atomAlt = p.GetInterpreter().AdaptivePredict(p.BaseParser, p.GetTokenStream(), 74, p.GetParserRuleContext())
 +	// atomNumericIDFix: a purely-numeric token (e.g. "3", "42") was lexed as ID
 +	// instead of DIGIT due to lexer-rule ordering. AdaptivePredict picks the
 +	// Symbol alternative (11) for it; force the Literal alternative (1) so the
@@ -19,15 +19,15 @@ diff --git a/cypher/parser/gen/cypher_parser.go b/cypher/parser/gen/cypher_parse
 +		atomAlt = 1
  	}
  
--	switch p.GetInterpreter().AdaptivePredict(p.BaseParser, p.GetTokenStream(), 70, p.GetParserRuleContext()) {
+-	switch p.GetInterpreter().AdaptivePredict(p.BaseParser, p.GetTokenStream(), 74, p.GetParserRuleContext()) {
 +	switch atomAlt {
  	case 1:
  		p.EnterOuterAlt(localctx, 1)
  		{
-@@ -16295,9 +16305,16 @@
+@@ -16464,9 +16474,16 @@
  	localctx = NewLiteralContext(p, p.GetParserRuleContext(), p.GetState())
  	p.EnterRule(localctx, 160, CypherParserRULE_literal)
- 	p.SetState(865)
+ 	p.SetState(880)
 -	p.GetErrorHandler().Sync(p)
 -	if p.HasError() {
 -		goto errorExit
@@ -44,9 +44,9 @@ diff --git a/cypher/parser/gen/cypher_parser.go b/cypher/parser/gen/cypher_parse
  	}
  
  	switch p.GetTokenStream().LA(1) {
-@@ -16313,6 +16330,21 @@
+@@ -16482,6 +16499,21 @@
  		{
- 			p.SetState(859)
+ 			p.SetState(874)
  			p.NumLit()
 +		}
 +
@@ -57,7 +57,7 @@ diff --git a/cypher/parser/gen/cypher_parser.go b/cypher/parser/gen/cypher_parse
 +		if isNumericIDToken(p.GetTokenStream().LT(1)) {
 +			p.EnterOuterAlt(localctx, 2)
 +			{
-+				p.SetState(859)
++				p.SetState(874)
 +				p.NumLit()
 +			}
 +		} else {
@@ -66,7 +66,7 @@ diff --git a/cypher/parser/gen/cypher_parser.go b/cypher/parser/gen/cypher_parse
  		}
  
  	case CypherParserNULL_W:
-@@ -16502,7 +16534,6 @@
+@@ -16671,7 +16703,6 @@
  func (p *CypherParser) RangeLit() (localctx IRangeLitContext) {
  	localctx = NewRangeLitContext(p, p.GetParserRuleContext(), p.GetState())
  	p.EnterRule(localctx, 162, CypherParserRULE_rangeLit)
@@ -74,11 +74,11 @@ diff --git a/cypher/parser/gen/cypher_parser.go b/cypher/parser/gen/cypher_parse
  
  	p.EnterOuterAlt(localctx, 1)
  	{
-@@ -16513,28 +16544,19 @@
+@@ -16682,28 +16713,19 @@
  			goto errorExit
  		}
  	}
--	p.SetState(869)
+-	p.SetState(884)
 -	p.GetErrorHandler().Sync(p)
 -	if p.HasError() {
 -		goto errorExit
@@ -87,7 +87,7 @@ diff --git a/cypher/parser/gen/cypher_parser.go b/cypher/parser/gen/cypher_parse
 -
 -	if _la == CypherParserDIGIT {
 -		{
--			p.SetState(868)
+-			p.SetState(883)
 -			p.NumLit()
 -		}
 -
@@ -98,7 +98,7 @@ diff --git a/cypher/parser/gen/cypher_parser.go b/cypher/parser/gen/cypher_parse
 +	// visitor extracts the bounds via ctx.GetText(), so consuming the token
 +	// here is sufficient.
 +	p.rangeNumBound()
- 	p.SetState(875)
+ 	p.SetState(890)
  	p.GetErrorHandler().Sync(p)
  	if p.HasError() {
  		goto errorExit
@@ -108,15 +108,15 @@ diff --git a/cypher/parser/gen/cypher_parser.go b/cypher/parser/gen/cypher_parse
 -	if _la == CypherParserRANGE {
 +	if p.GetTokenStream().LA(1) == CypherParserRANGE {
  		{
- 			p.SetState(871)
+ 			p.SetState(886)
  			p.Match(CypherParserRANGE)
-@@ -16543,21 +16565,14 @@
+@@ -16712,21 +16734,14 @@
  				goto errorExit
  			}
  		}
 +		// Consume an optional upper bound with the same ID-aware helper.
 +		p.rangeNumBound()
- 		p.SetState(873)
+ 		p.SetState(888)
  		p.GetErrorHandler().Sync(p)
  		if p.HasError() {
  			goto errorExit
@@ -125,7 +125,7 @@ diff --git a/cypher/parser/gen/cypher_parser.go b/cypher/parser/gen/cypher_parse
  
 -		if _la == CypherParserDIGIT {
 -			{
--				p.SetState(872)
+-				p.SetState(887)
 -				p.NumLit()
 -			}
 -
@@ -134,7 +134,7 @@ diff --git a/cypher/parser/gen/cypher_parser.go b/cypher/parser/gen/cypher_parse
  	}
  
  errorExit:
-@@ -16770,7 +16785,18 @@
+@@ -16939,7 +16954,18 @@
  	localctx = NewNumLitContext(p, p.GetParserRuleContext(), p.GetState())
  	p.EnterRule(localctx, 166, CypherParserRULE_numLit)
  	p.EnterOuterAlt(localctx, 1)
@@ -151,10 +151,10 @@ diff --git a/cypher/parser/gen/cypher_parser.go b/cypher/parser/gen/cypher_parse
 +		p.GetTokenStream().Consume()
 +		localctx.AddTokenNode(tok) //nolint:staticcheck // generated-parser pattern
 +	} else {
- 		p.SetState(879)
+ 		p.SetState(894)
  		p.Match(CypherParserDIGIT)
  		if p.HasError() {
-@@ -18207,6 +18233,70 @@
+@@ -18376,6 +18402,70 @@
  	return localctx
  }
  

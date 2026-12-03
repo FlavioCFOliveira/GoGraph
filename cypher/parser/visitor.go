@@ -782,17 +782,12 @@ func (v *visitor) VisitSetSt(ctx *gen.SetStContext) interface{} {
 func (v *visitor) VisitSetItem(ctx *gen.SetItemContext) interface{} {
 	item := &ast.SetItem{Pos: positionOf(ctx), EndPos: endPositionOf(ctx)}
 
-	// Form 1: property = expr  (atom (DOT name)+ ASSIGN expression)
-	//
-	// The grammar requires at least one `.name` accessor in this alternative so
-	// that a bare `symbol` cannot match it; that keeps the setItem decision
-	// unambiguous (a bare variable is always the whole-entity form handled
-	// below) and avoids the ANTLR full-context prediction that otherwise
-	// panics on `WITH … SET var = …`. The property target is reconstructed
-	// from the atom base and the trailing `.name` chain, mirroring
-	// visitPropertyExpression. A SET left-hand side base is always a variable,
-	// so the numeric-literal special cases in visitPropertyExpression cannot
-	// arise and are intentionally omitted here.
+	// Form 1: property = expr. The target is the atom followed by property
+	// lookups, subscripts and slices, ending in a property lookup — openCypher
+	// 677cbafa <set property item> `<postfix expression> = <value expression>`
+	// (rmp #3220). The children are folded in source order exactly as
+	// [visitor.applyPostfixOperators] folds them; the expression after ASSIGN is
+	// the right-hand side.
 	if at := ctx.Atom(); at != nil {
 		r := v.visit(at)
 		if err := firstError(r); err != nil {
@@ -802,14 +797,51 @@ func (v *visitor) VisitSetItem(ctx *gen.SetItemContext) interface{} {
 		if err != nil {
 			return &SemaError{Rule: "setItem", Pos: positionOf(ctx), Message: err.Error()}
 		}
-		for _, n := range ctx.AllName() {
-			tgt = &ast.Property{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Receiver: tgt, Key: nameText(n)}
+		var (
+			inBracket, isSlice, afterAssign bool
+			first, second, rhs              ast.Expression
+		)
+		pos := positionOf(ctx)
+		for _, child := range ctx.GetChildren() {
+			switch c := child.(type) {
+			case antlr.TerminalNode:
+				switch c.GetSymbol().GetTokenType() {
+				case gen.CypherParserLBRACK:
+					inBracket, isSlice, first, second = true, false, nil, nil
+				case gen.CypherParserRANGE:
+					isSlice = true
+				case gen.CypherParserRBRACK:
+					end := endPositionOfToken(c.GetSymbol())
+					if isSlice {
+						tgt = &ast.SliceExpr{Pos: pos, EndPos: end, Expr: tgt, From: first, To: second}
+					} else {
+						tgt = &ast.SubscriptExpr{Pos: pos, EndPos: end, Expr: tgt, Index: first}
+					}
+					inBracket = false
+				case gen.CypherParserASSIGN:
+					afterAssign = true
+				}
+			case gen.IExpressionContext:
+				e, eerr := asExpr(v.visit(c))
+				if eerr != nil {
+					return &SemaError{Rule: "setItem", Pos: positionOf(ctx), Message: eerr.Error()}
+				}
+				switch {
+				case afterAssign:
+					rhs = e
+				case isSlice:
+					second = e
+				case inBracket:
+					first = e
+				}
+			case gen.INameContext:
+				tgt = &ast.Property{Pos: pos, EndPos: endPositionOf(ctx), Receiver: tgt, Key: nameText(c)}
+			}
 		}
-		expr, err := asExpr(v.visit(ctx.Expression()))
-		if err != nil {
-			return &SemaError{Rule: "setItem", Pos: positionOf(ctx), Message: err.Error()}
+		if rhs == nil {
+			return unsupported(ctx, "setItem", "missing right-hand side")
 		}
-		if containsBareRelChainPattern(expr) {
+		if containsBareRelChainPattern(rhs) {
 			return &SemaError{
 				Rule:    "setItem",
 				Pos:     positionOf(ctx),
@@ -817,7 +849,7 @@ func (v *visitor) VisitSetItem(ctx *gen.SetItemContext) interface{} {
 			}
 		}
 		item.Target = tgt
-		item.Value = expr
+		item.Value = rhs
 		item.Operator = "="
 		return item
 	}
@@ -830,7 +862,7 @@ func (v *visitor) VisitSetItem(ctx *gen.SetItemContext) interface{} {
 		// ASSIGN ('=') or ADD_ASSIGN ('+=') token?
 		if ctx.ASSIGN() != nil {
 			item.Operator = "="
-			expr, err := asExpr(v.visit(ctx.Expression()))
+			expr, err := asExpr(v.visit(ctx.Expression(0)))
 			if err != nil {
 				return &SemaError{Rule: "setItem", Pos: positionOf(ctx), Message: err.Error()}
 			}
@@ -846,7 +878,7 @@ func (v *visitor) VisitSetItem(ctx *gen.SetItemContext) interface{} {
 		}
 		if ctx.ADD_ASSIGN() != nil {
 			item.Operator = "+="
-			expr, err := asExpr(v.visit(ctx.Expression()))
+			expr, err := asExpr(v.visit(ctx.Expression(0)))
 			if err != nil {
 				return &SemaError{Rule: "setItem", Pos: positionOf(ctx), Message: err.Error()}
 			}
@@ -2110,6 +2142,16 @@ func (v *visitor) VisitAtom(ctx *gen.AtomContext) interface{} {
 		// not a valid numeric literal. The openCypher TCK expects such input
 		// to raise an InvalidNumberLiteral compile-time error.
 		if name != "" && name[0] >= '1' && name[0] <= '9' && hasInvalidNumericChar(name) {
+			return &SemaError{Rule: "atom", Pos: positionOf(ctx), Message: "invalid number literal: " + name}
+		}
+		// Every valid digit-led literal has been recognised above. What remains
+		// is a word such as `1f`, `1d` or `1e` that is neither a numeric literal
+		// — openCypher 677cbafa (grammar/openCypher.bnf) admits the F/D suffix
+		// only on a decimal with a fraction or an exponent (<approximate numeric
+		// literal>) — nor a name, because an unquoted identifier starts with an
+		// XID_START character (<identifier start>), never a digit. It used to
+		// become a variable and fail later as an undefined one (rmp #3219).
+		if name != "" && name[0] >= '0' && name[0] <= '9' {
 			return &SemaError{Rule: "atom", Pos: positionOf(ctx), Message: "invalid number literal: " + name}
 		}
 		return &ast.Variable{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Name: name}

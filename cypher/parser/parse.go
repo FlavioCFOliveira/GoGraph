@@ -71,7 +71,20 @@ func (l *errorListener) SyntaxError(
 			}
 			return
 		}
-		expected := p.GetExpectedTokens()
+		// A no-viable-alternative error is raised by adaptive prediction at the
+		// DECISION it could not resolve, which may start tokens before the
+		// offending one; both its exception's set and the parser's current set
+		// are the tokens that may start that decision, not the tokens that may
+		// follow at the error position (`MATCH (n RETURN n` reported the
+		// clause keywords, though only `)`, `:`, `{`, `$` or a WHERE can follow
+		// `(n`). No set is reported for it rather than a wrong one, and the
+		// error text carries ANTLR's own "no viable alternative at input …"
+		// instead (rmp #3218). A mismatched, missing or extraneous token is
+		// reported at the parser's state at that token, so its set is exact.
+		var expected *antlr.IntervalSet
+		if _, noViable := e.(*antlr.NoViableAltException); !noViable {
+			expected = p.GetExpectedTokens()
+		}
 		if expected != nil {
 			litNames := p.GetLiteralNames()
 			symNames := p.GetSymbolicNames()
@@ -142,14 +155,20 @@ func tokenSetNames(set *antlr.IntervalSet, litNames, symNames []string) []string
 
 	// Upper-bound capacity: sum of interval widths (may over-allocate for wide
 	// intervals, but is exact for single-token intervals which are the common case).
+	// An antlr4-go Interval is half-open: Stop is EXCLUSIVE (interval_set.go,
+	// Interval.Contains is `item >= Start && item < Stop`, and addOne(v) adds
+	// Interval{v, v+1}). The loop below read it as inclusive and so named one
+	// token too many after every interval: the token whose type follows each
+	// expected one in the vocabulary, which cannot follow at that position
+	// (rmp #3218).
 	hint := 0
 	for _, iv := range intervals {
-		hint += iv.Stop - iv.Start + 1
+		hint += iv.Stop - iv.Start
 	}
 	names := make([]string, 0, hint)
 
 	for _, iv := range intervals {
-		for t := iv.Start; t <= iv.Stop; t++ {
+		for t := iv.Start; t < iv.Stop; t++ {
 			name := tokenName(t, litNames, symNames)
 			if name != "" {
 				names = append(names, name)

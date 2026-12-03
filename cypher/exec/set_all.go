@@ -452,6 +452,11 @@ func (op *SetAllProperties) Next(out *Row) (bool, error) {
 	}
 
 	op.refreshRowEntity(childRow, target)
+	if target.isRel {
+		refreshRelCells(childRow, op.mutator, target.relSrcKey, target.relDstKey, target.relHandle)
+	} else {
+		refreshNodeCells(childRow, op.mutator, target.nodeKey)
+	}
 	*out = childRow
 	return true, nil
 }

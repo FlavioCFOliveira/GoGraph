@@ -148,6 +148,16 @@ re-applied after any upstream refresh:
   `MultiPartQ()`. The rule's ATN state count is unchanged, so no pinned state
   moved; `symbol` and `reservedWord` follow every patched rule.
 
+- **SET property target** (rmp #3220) — the first `setItem` alternative is
+  `atom (DOT name | LBRACK (expression? RANGE expression? | expression) RBRACK)* DOT name ASSIGN expression`,
+  openCypher's <set property item> (`<postfix expression> = <value
+  expression>`, `677cbafa` `grammar/openCypher.bnf`), so `SET l[0].q = 1`
+  parses; it admitted only `atom (DOT name)+`. No rule or token was added. ATN
+  state numbers moved by **+15** and `AdaptivePredict` decision numbers by
+  **+4** in every rule after `setItem`; `gen-patches.patch` was regenerated with
+  those offsets (`Atom`'s decision 70 → 74, every pinned state +15).
+  `removeItem` is unchanged.
+
 ## How to update
 
 1. Identify the new commit hash:

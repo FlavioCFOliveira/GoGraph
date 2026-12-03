@@ -157,14 +157,13 @@ var parseErrorGoldens = []parseErrorGolden{
 		want: ParseError{
 			OffendingToken: "`",
 			Message:        "no viable alternative at input 'MATCH (n:`'",
-			Expected: []string{"'CALL'", "'YIELD'", "'CREATE'", "'DELETE'", "'DESC'", "'DETACH'",
-				"'EXISTS'", "'MATCH'", "'MERGE'", "'ON'", "'OPTIONAL'", "'ORDER'", "'REMOVE'",
-				"'RETURN'", "'SET'", "'SKIP'", "'WITH'", "'UNION'", "'UNWIND'", "'AND'",
-				"'FOREACH'", "'EXPLAIN'"},
-			Line:   1,
-			Column: 9,
+			// rmp #3218: a no-viable-alternative error reports no set: the
+			// one it had belongs to the decision that failed, not to this position.
+			Expected: nil,
+			Line:     1,
+			Column:   9,
 		},
-		text: "unexpected \"`\" at 1:9, expected one of {'CALL', 'YIELD', 'CREATE', 'DELETE', 'DESC', 'DETACH', 'EXISTS', 'MATCH', 'MERGE', 'ON', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'SET', 'SKIP', 'WITH', 'UNION', 'UNWIND', 'AND', 'FOREACH', 'EXPLAIN'}",
+		text: "unexpected \"`\" at 1:9: no viable alternative at input 'MATCH (n:`'",
 	},
 	{
 		name:  "parse_missing_projection",
@@ -172,11 +171,13 @@ var parseErrorGoldens = []parseErrorGolden{
 		want: ParseError{
 			OffendingToken: "",
 			Message:        "no viable alternative at input '<EOF>'",
-			Expected:       []string{"'('", "')'", "'{'", "'}'", "'['", "']'", "'-'", "'+'", "'/'", "'*'", "'`'", "'$'", "'CALL'", "'YIELD'", "'FILTER'", "'EXTRACT'", "'COUNT'", "'ANY'", "'NONE'", "'SINGLE'", "'ALL'", "'ASC'", "'ASCENDING'", "'BY'", "'CREATE'", "'DELETE'", "'DESC'", "'DESCENDING'", "'DETACH'", "'EXISTS'", "'LIMIT'", "'MATCH'", "'MERGE'", "'ON'", "'OPTIONAL'", "'ORDER'", "'REMOVE'", "'RETURN'", "'SET'", "'SKIP'", "'WHERE'", "'WITH'", "'UNION'", "'UNWIND'", "'AND'", "'AS'", "'CONTAINS'", "'DISTINCT'", "'ENDS'", "'IN'", "'IS'", "'NOT'", "'OR'", "'STARTS'", "'XOR'", "'FALSE'", "'TRUE'", "'NULL'", "'CONSTRAINT'", "'CASE'", "'WHEN'", "'THEN'", "'ELSE'", "'END'", "'MANDATORY'", "'EXPLAIN'", "'PROFILE'", "'REDUCE'", "'COLLECT'", "ID", "ESC_LITERAL", "CHAR_LITERAL", "STRING_LITERAL", "DIGIT", "FLOAT"},
-			Line:           1,
-			Column:         16,
+			// rmp #3218: a no-viable-alternative error reports no set: the
+			// one it had belongs to the decision that failed, not to this position.
+			Expected: nil,
+			Line:     1,
+			Column:   16,
 		},
-		text: "parse error at 1:16, expected one of {'(', ')', '{', '}', '[', ']', '-', '+', '/', '*', '`', '$', 'CALL', 'YIELD', 'FILTER', 'EXTRACT', 'COUNT', 'ANY', 'NONE', 'SINGLE', 'ALL', 'ASC', 'ASCENDING', 'BY', 'CREATE', 'DELETE', 'DESC', 'DESCENDING', 'DETACH', 'EXISTS', 'LIMIT', 'MATCH', 'MERGE', 'ON', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'SET', 'SKIP', 'WHERE', 'WITH', 'UNION', 'UNWIND', 'AND', 'AS', 'CONTAINS', 'DISTINCT', 'ENDS', 'IN', 'IS', 'NOT', 'OR', 'STARTS', 'XOR', 'FALSE', 'TRUE', 'NULL', 'CONSTRAINT', 'CASE', 'WHEN', 'THEN', 'ELSE', 'END', 'MANDATORY', 'EXPLAIN', 'PROFILE', 'REDUCE', 'COLLECT', ID, ESC_LITERAL, CHAR_LITERAL, STRING_LITERAL, DIGIT, FLOAT}",
+		text: "parse error at 1:16: no viable alternative at input '<EOF>'",
 	},
 	{
 		name:  "parse_unclosed_paren",
@@ -184,14 +185,13 @@ var parseErrorGoldens = []parseErrorGolden{
 		want: ParseError{
 			OffendingToken: "RETURN",
 			Message:        "no viable alternative at input 'MATCH (n RETURN'",
-			Expected: []string{"'CALL'", "'YIELD'", "'CREATE'", "'DELETE'", "'DESC'", "'DETACH'",
-				"'EXISTS'", "'MATCH'", "'MERGE'", "'ON'", "'OPTIONAL'", "'ORDER'", "'REMOVE'",
-				"'RETURN'", "'SET'", "'SKIP'", "'WITH'", "'UNION'", "'UNWIND'", "'AND'",
-				"'FOREACH'", "'EXPLAIN'"},
-			Line:   1,
-			Column: 9,
+			// rmp #3218: a no-viable-alternative error reports no set: the
+			// one it had belongs to the decision that failed, not to this position.
+			Expected: nil,
+			Line:     1,
+			Column:   9,
 		},
-		text: "unexpected \"RETURN\" at 1:9, expected one of {'CALL', 'YIELD', 'CREATE', 'DELETE', 'DESC', 'DETACH', 'EXISTS', 'MATCH', 'MERGE', 'ON', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'SET', 'SKIP', 'WITH', 'UNION', 'UNWIND', 'AND', 'FOREACH', 'EXPLAIN'}",
+		text: "unexpected \"RETURN\" at 1:9: no viable alternative at input 'MATCH (n RETURN'",
 	},
 	{
 		name:  "parse_dangling_plus",
@@ -199,11 +199,13 @@ var parseErrorGoldens = []parseErrorGolden{
 		want: ParseError{
 			OffendingToken: "",
 			Message:        "mismatched input '<EOF>' expecting {'(', '{', '[', '-', '+', '$', 'CALL', 'YIELD', 'FILTER', 'EXTRACT', 'COUNT', 'ANY', 'NONE', 'SINGLE', 'ALL', 'ASC', 'ASCENDING', 'BY', 'CREATE', 'DELETE', 'DESC', 'DESCENDING', 'DETACH', 'EXISTS', 'LIMIT', 'MATCH', 'MERGE', 'ON', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'SET', 'SKIP', 'WHERE', 'WITH', 'UNION', 'UNWIND', 'AND', 'AS', 'CONTAINS', 'DISTINCT', 'ENDS', 'IN', 'IS', 'NOT', 'OR', 'STARTS', 'XOR', 'FALSE', 'TRUE', 'NULL', 'CASE', 'WHEN', 'THEN', 'ELSE', 'END', 'EXPLAIN', 'PROFILE', 'REDUCE', 'COLLECT', ID, ESC_LITERAL, CHAR_LITERAL, STRING_LITERAL, DIGIT}",
-			Expected:       []string{"'('", "')'", "'{'", "'}'", "'['", "']'", "'-'", "'+'", "'/'", "'$'", "'CALL'", "'YIELD'", "'FILTER'", "'EXTRACT'", "'COUNT'", "'ANY'", "'NONE'", "'SINGLE'", "'ALL'", "'ASC'", "'ASCENDING'", "'BY'", "'CREATE'", "'DELETE'", "'DESC'", "'DESCENDING'", "'DETACH'", "'EXISTS'", "'LIMIT'", "'MATCH'", "'MERGE'", "'ON'", "'OPTIONAL'", "'ORDER'", "'REMOVE'", "'RETURN'", "'SET'", "'SKIP'", "'WHERE'", "'WITH'", "'UNION'", "'UNWIND'", "'AND'", "'AS'", "'CONTAINS'", "'DISTINCT'", "'ENDS'", "'IN'", "'IS'", "'NOT'", "'OR'", "'STARTS'", "'XOR'", "'FALSE'", "'TRUE'", "'NULL'", "'CONSTRAINT'", "'CASE'", "'WHEN'", "'THEN'", "'ELSE'", "'END'", "'MANDATORY'", "'EXPLAIN'", "'PROFILE'", "'REDUCE'", "'COLLECT'", "ID", "ESC_LITERAL", "CHAR_LITERAL", "STRING_LITERAL", "DIGIT", "FLOAT"},
-			Line:           1,
-			Column:         10,
+			// rmp #3218: the set no longer names ')', '}', ']', '/', 'CONSTRAINT', 'MANDATORY', FLOAT, the token after each
+			// expected interval (an antlr4-go Interval's Stop is exclusive).
+			Expected: []string{"'('", "'{'", "'['", "'-'", "'+'", "'$'", "'CALL'", "'YIELD'", "'FILTER'", "'EXTRACT'", "'COUNT'", "'ANY'", "'NONE'", "'SINGLE'", "'ALL'", "'ASC'", "'ASCENDING'", "'BY'", "'CREATE'", "'DELETE'", "'DESC'", "'DESCENDING'", "'DETACH'", "'EXISTS'", "'LIMIT'", "'MATCH'", "'MERGE'", "'ON'", "'OPTIONAL'", "'ORDER'", "'REMOVE'", "'RETURN'", "'SET'", "'SKIP'", "'WHERE'", "'WITH'", "'UNION'", "'UNWIND'", "'AND'", "'AS'", "'CONTAINS'", "'DISTINCT'", "'ENDS'", "'IN'", "'IS'", "'NOT'", "'OR'", "'STARTS'", "'XOR'", "'FALSE'", "'TRUE'", "'NULL'", "'CASE'", "'WHEN'", "'THEN'", "'ELSE'", "'END'", "'EXPLAIN'", "'PROFILE'", "'REDUCE'", "'COLLECT'", "ID", "ESC_LITERAL", "CHAR_LITERAL", "STRING_LITERAL", "DIGIT"},
+			Line:     1,
+			Column:   10,
 		},
-		text: "parse error at 1:10, expected one of {'(', ')', '{', '}', '[', ']', '-', '+', '/', '$', 'CALL', 'YIELD', 'FILTER', 'EXTRACT', 'COUNT', 'ANY', 'NONE', 'SINGLE', 'ALL', 'ASC', 'ASCENDING', 'BY', 'CREATE', 'DELETE', 'DESC', 'DESCENDING', 'DETACH', 'EXISTS', 'LIMIT', 'MATCH', 'MERGE', 'ON', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'SET', 'SKIP', 'WHERE', 'WITH', 'UNION', 'UNWIND', 'AND', 'AS', 'CONTAINS', 'DISTINCT', 'ENDS', 'IN', 'IS', 'NOT', 'OR', 'STARTS', 'XOR', 'FALSE', 'TRUE', 'NULL', 'CONSTRAINT', 'CASE', 'WHEN', 'THEN', 'ELSE', 'END', 'MANDATORY', 'EXPLAIN', 'PROFILE', 'REDUCE', 'COLLECT', ID, ESC_LITERAL, CHAR_LITERAL, STRING_LITERAL, DIGIT, FLOAT}",
+		text: "parse error at 1:10, expected one of {'(', '{', '[', '-', '+', '$', 'CALL', 'YIELD', 'FILTER', 'EXTRACT', 'COUNT', 'ANY', 'NONE', 'SINGLE', 'ALL', 'ASC', 'ASCENDING', 'BY', 'CREATE', 'DELETE', 'DESC', 'DESCENDING', 'DETACH', 'EXISTS', 'LIMIT', 'MATCH', 'MERGE', 'ON', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'SET', 'SKIP', 'WHERE', 'WITH', 'UNION', 'UNWIND', 'AND', 'AS', 'CONTAINS', 'DISTINCT', 'ENDS', 'IN', 'IS', 'NOT', 'OR', 'STARTS', 'XOR', 'FALSE', 'TRUE', 'NULL', 'CASE', 'WHEN', 'THEN', 'ELSE', 'END', 'EXPLAIN', 'PROFILE', 'REDUCE', 'COLLECT', ID, ESC_LITERAL, CHAR_LITERAL, STRING_LITERAL, DIGIT}",
 	},
 	{
 		name:  "parse_set_no_target",
@@ -211,14 +213,13 @@ var parseErrorGoldens = []parseErrorGolden{
 		want: ParseError{
 			OffendingToken: "",
 			Message:        "no viable alternative at input 'CREATE (n) SET'",
-			Expected: []string{"'CALL'", "'YIELD'", "'CREATE'", "'DELETE'", "'DESC'", "'DETACH'",
-				"'EXISTS'", "'MATCH'", "'MERGE'", "'ON'", "'OPTIONAL'", "'ORDER'", "'REMOVE'",
-				"'RETURN'", "'SET'", "'SKIP'", "'WITH'", "'UNION'", "'UNWIND'", "'AND'",
-				"'FOREACH'", "'EXPLAIN'"},
-			Line:   1,
-			Column: 14,
+			// rmp #3218: a no-viable-alternative error reports no set: the
+			// one it had belongs to the decision that failed, not to this position.
+			Expected: nil,
+			Line:     1,
+			Column:   14,
 		},
-		text: "parse error at 1:14, expected one of {'CALL', 'YIELD', 'CREATE', 'DELETE', 'DESC', 'DETACH', 'EXISTS', 'MATCH', 'MERGE', 'ON', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'SET', 'SKIP', 'WITH', 'UNION', 'UNWIND', 'AND', 'FOREACH', 'EXPLAIN'}",
+		text: "parse error at 1:14: no viable alternative at input 'CREATE (n) SET'",
 	},
 	{
 		name:  "parse_not_cypher",
@@ -226,14 +227,13 @@ var parseErrorGoldens = []parseErrorGolden{
 		want: ParseError{
 			OffendingToken: "FOO",
 			Message:        "mismatched input 'FOO' expecting {'CALL', 'CREATE', 'DELETE', 'DETACH', 'MATCH', 'MERGE', 'OPTIONAL', 'REMOVE', 'RETURN', 'SET', 'WITH', 'UNWIND', 'FOREACH', 'EXPLAIN', 'PROFILE'}",
-			Expected: []string{"'CALL'", "'YIELD'", "'CREATE'", "'DELETE'", "'DESC'", "'DETACH'",
-				"'EXISTS'", "'MATCH'", "'MERGE'", "'ON'", "'OPTIONAL'", "'ORDER'", "'REMOVE'",
-				"'RETURN'", "'SET'", "'SKIP'", "'WITH'", "'UNION'", "'UNWIND'", "'AND'",
-				"'FOREACH'", "'EXPLAIN'", "'PROFILE'", "'REDUCE'"},
-			Line:   1,
-			Column: 0,
+			// rmp #3218: the set no longer names 'YIELD', 'DESC', 'EXISTS', 'ON', 'ORDER', 'SKIP', 'UNION', 'AND', 'REDUCE', the token after each
+			// expected interval (an antlr4-go Interval's Stop is exclusive).
+			Expected: []string{"'CALL'", "'CREATE'", "'DELETE'", "'DETACH'", "'MATCH'", "'MERGE'", "'OPTIONAL'", "'REMOVE'", "'RETURN'", "'SET'", "'WITH'", "'UNWIND'", "'FOREACH'", "'EXPLAIN'", "'PROFILE'"},
+			Line:     1,
+			Column:   0,
 		},
-		text: "unexpected \"FOO\" at 1:0, expected one of {'CALL', 'YIELD', 'CREATE', 'DELETE', 'DESC', 'DETACH', 'EXISTS', 'MATCH', 'MERGE', 'ON', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'SET', 'SKIP', 'WITH', 'UNION', 'UNWIND', 'AND', 'FOREACH', 'EXPLAIN', 'PROFILE', 'REDUCE'}",
+		text: "unexpected \"FOO\" at 1:0, expected one of {'CALL', 'CREATE', 'DELETE', 'DETACH', 'MATCH', 'MERGE', 'OPTIONAL', 'REMOVE', 'RETURN', 'SET', 'WITH', 'UNWIND', 'FOREACH', 'EXPLAIN', 'PROFILE'}",
 	},
 	{
 		name:  "parse_extra_paren",
@@ -241,14 +241,13 @@ var parseErrorGoldens = []parseErrorGolden{
 		want: ParseError{
 			OffendingToken: ")",
 			Message:        "no viable alternative at input 'MATCH (n))'",
-			Expected: []string{"'CALL'", "'YIELD'", "'CREATE'", "'DELETE'", "'DESC'", "'DETACH'",
-				"'EXISTS'", "'MATCH'", "'MERGE'", "'ON'", "'OPTIONAL'", "'ORDER'", "'REMOVE'",
-				"'RETURN'", "'SET'", "'SKIP'", "'WITH'", "'UNION'", "'UNWIND'", "'AND'",
-				"'FOREACH'", "'EXPLAIN'"},
-			Line:   1,
-			Column: 9,
+			// rmp #3218: a no-viable-alternative error reports no set: the
+			// one it had belongs to the decision that failed, not to this position.
+			Expected: nil,
+			Line:     1,
+			Column:   9,
 		},
-		text: "unexpected \")\" at 1:9, expected one of {'CALL', 'YIELD', 'CREATE', 'DELETE', 'DESC', 'DETACH', 'EXISTS', 'MATCH', 'MERGE', 'ON', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'SET', 'SKIP', 'WITH', 'UNION', 'UNWIND', 'AND', 'FOREACH', 'EXPLAIN'}",
+		text: "unexpected \")\" at 1:9: no viable alternative at input 'MATCH (n))'",
 	},
 	{
 		name:  "parse_order_without_by",
@@ -256,11 +255,13 @@ var parseErrorGoldens = []parseErrorGolden{
 		want: ParseError{
 			OffendingToken: "",
 			Message:        "mismatched input '<EOF>' expecting 'BY'",
-			Expected:       []string{"'BY'", "'CREATE'"},
-			Line:           1,
-			Column:         24,
+			// rmp #3218: the set no longer names 'CREATE', the token after each
+			// expected interval (an antlr4-go Interval's Stop is exclusive).
+			Expected: []string{"'BY'"},
+			Line:     1,
+			Column:   24,
 		},
-		text: "parse error at 1:24, expected one of {'BY', 'CREATE'}",
+		text: "parse error at 1:24, expected 'BY'",
 	},
 	{
 		name:  "parse_empty_projection",
@@ -268,11 +269,13 @@ var parseErrorGoldens = []parseErrorGolden{
 		want: ParseError{
 			OffendingToken: ",",
 			Message:        "no viable alternative at input ','",
-			Expected:       []string{"'('", "')'", "'{'", "'}'", "'['", "']'", "'-'", "'+'", "'/'", "'*'", "'`'", "'$'", "'CALL'", "'YIELD'", "'FILTER'", "'EXTRACT'", "'COUNT'", "'ANY'", "'NONE'", "'SINGLE'", "'ALL'", "'ASC'", "'ASCENDING'", "'BY'", "'CREATE'", "'DELETE'", "'DESC'", "'DESCENDING'", "'DETACH'", "'EXISTS'", "'LIMIT'", "'MATCH'", "'MERGE'", "'ON'", "'OPTIONAL'", "'ORDER'", "'REMOVE'", "'RETURN'", "'SET'", "'SKIP'", "'WHERE'", "'WITH'", "'UNION'", "'UNWIND'", "'AND'", "'AS'", "'CONTAINS'", "'DISTINCT'", "'ENDS'", "'IN'", "'IS'", "'NOT'", "'OR'", "'STARTS'", "'XOR'", "'FALSE'", "'TRUE'", "'NULL'", "'CONSTRAINT'", "'CASE'", "'WHEN'", "'THEN'", "'ELSE'", "'END'", "'MANDATORY'", "'EXPLAIN'", "'PROFILE'", "'REDUCE'", "'COLLECT'", "ID", "ESC_LITERAL", "CHAR_LITERAL", "STRING_LITERAL", "DIGIT", "FLOAT"},
-			Line:           1,
-			Column:         7,
+			// rmp #3218: a no-viable-alternative error reports no set: the
+			// one it had belongs to the decision that failed, not to this position.
+			Expected: nil,
+			Line:     1,
+			Column:   7,
 		},
-		text: "unexpected \",\" at 1:7, expected one of {'(', ')', '{', '}', '[', ']', '-', '+', '/', '*', '`', '$', 'CALL', 'YIELD', 'FILTER', 'EXTRACT', 'COUNT', 'ANY', 'NONE', 'SINGLE', 'ALL', 'ASC', 'ASCENDING', 'BY', 'CREATE', 'DELETE', 'DESC', 'DESCENDING', 'DETACH', 'EXISTS', 'LIMIT', 'MATCH', 'MERGE', 'ON', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'SET', 'SKIP', 'WHERE', 'WITH', 'UNION', 'UNWIND', 'AND', 'AS', 'CONTAINS', 'DISTINCT', 'ENDS', 'IN', 'IS', 'NOT', 'OR', 'STARTS', 'XOR', 'FALSE', 'TRUE', 'NULL', 'CONSTRAINT', 'CASE', 'WHEN', 'THEN', 'ELSE', 'END', 'MANDATORY', 'EXPLAIN', 'PROFILE', 'REDUCE', 'COLLECT', ID, ESC_LITERAL, CHAR_LITERAL, STRING_LITERAL, DIGIT, FLOAT}",
+		text: "unexpected \",\" at 1:7: no viable alternative at input ','",
 	},
 	{
 		// Until rmp #2899 this input drove antlr4-go v4.13.1's
@@ -287,11 +290,13 @@ var parseErrorGoldens = []parseErrorGolden{
 		want: ParseError{
 			OffendingToken: "n",
 			Message:        "extraneous input 'n' expecting {'CALL', 'CREATE', 'DELETE', 'DETACH', 'MATCH', 'MERGE', 'OPTIONAL', 'REMOVE', 'RETURN', 'SET', 'WITH', 'UNWIND', 'FOREACH'}",
-			Expected:       []string{"'CALL'", "'YIELD'", "'CREATE'", "'DELETE'", "'DESC'", "'DETACH'", "'EXISTS'", "'MATCH'", "'MERGE'", "'ON'", "'OPTIONAL'", "'ORDER'", "'REMOVE'", "'RETURN'", "'SET'", "'SKIP'", "'WITH'", "'UNION'", "'UNWIND'", "'AND'", "'FOREACH'", "'EXPLAIN'"},
-			Line:           1,
-			Column:         22,
+			// rmp #3218: the set no longer names 'YIELD', 'DESC', 'EXISTS', 'ON', 'ORDER', 'SKIP', 'UNION', 'AND', 'EXPLAIN', the token after each
+			// expected interval (an antlr4-go Interval's Stop is exclusive).
+			Expected: []string{"'CALL'", "'CREATE'", "'DELETE'", "'DETACH'", "'MATCH'", "'MERGE'", "'OPTIONAL'", "'REMOVE'", "'RETURN'", "'SET'", "'WITH'", "'UNWIND'", "'FOREACH'"},
+			Line:     1,
+			Column:   22,
 		},
-		text: "unexpected \"n\" at 1:22, expected one of {'CALL', 'YIELD', 'CREATE', 'DELETE', 'DESC', 'DETACH', 'EXISTS', 'MATCH', 'MERGE', 'ON', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'SET', 'SKIP', 'WITH', 'UNION', 'UNWIND', 'AND', 'FOREACH', 'EXPLAIN'}",
+		text: "unexpected \"n\" at 1:22, expected one of {'CALL', 'CREATE', 'DELETE', 'DETACH', 'MATCH', 'MERGE', 'OPTIONAL', 'REMOVE', 'RETURN', 'SET', 'WITH', 'UNWIND', 'FOREACH'}",
 	},
 	{
 		name:  "empty_input",
@@ -299,14 +304,13 @@ var parseErrorGoldens = []parseErrorGolden{
 		want: ParseError{
 			OffendingToken: "",
 			Message:        "mismatched input '<EOF>' expecting {'CALL', 'CREATE', 'DELETE', 'DETACH', 'MATCH', 'MERGE', 'OPTIONAL', 'REMOVE', 'RETURN', 'SET', 'WITH', 'UNWIND', 'FOREACH', 'EXPLAIN', 'PROFILE'}",
-			Expected: []string{"'CALL'", "'YIELD'", "'CREATE'", "'DELETE'", "'DESC'", "'DETACH'",
-				"'EXISTS'", "'MATCH'", "'MERGE'", "'ON'", "'OPTIONAL'", "'ORDER'", "'REMOVE'",
-				"'RETURN'", "'SET'", "'SKIP'", "'WITH'", "'UNION'", "'UNWIND'", "'AND'",
-				"'FOREACH'", "'EXPLAIN'", "'PROFILE'", "'REDUCE'"},
-			Line:   1,
-			Column: 0,
+			// rmp #3218: the set no longer names 'YIELD', 'DESC', 'EXISTS', 'ON', 'ORDER', 'SKIP', 'UNION', 'AND', 'REDUCE', the token after each
+			// expected interval (an antlr4-go Interval's Stop is exclusive).
+			Expected: []string{"'CALL'", "'CREATE'", "'DELETE'", "'DETACH'", "'MATCH'", "'MERGE'", "'OPTIONAL'", "'REMOVE'", "'RETURN'", "'SET'", "'WITH'", "'UNWIND'", "'FOREACH'", "'EXPLAIN'", "'PROFILE'"},
+			Line:     1,
+			Column:   0,
 		},
-		text: "parse error at 1:0, expected one of {'CALL', 'YIELD', 'CREATE', 'DELETE', 'DESC', 'DETACH', 'EXISTS', 'MATCH', 'MERGE', 'ON', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'SET', 'SKIP', 'WITH', 'UNION', 'UNWIND', 'AND', 'FOREACH', 'EXPLAIN', 'PROFILE', 'REDUCE'}",
+		text: "parse error at 1:0, expected one of {'CALL', 'CREATE', 'DELETE', 'DETACH', 'MATCH', 'MERGE', 'OPTIONAL', 'REMOVE', 'RETURN', 'SET', 'WITH', 'UNWIND', 'FOREACH', 'EXPLAIN', 'PROFILE'}",
 	},
 	{
 		name:  "parse_unclosed_list",
@@ -314,11 +318,13 @@ var parseErrorGoldens = []parseErrorGolden{
 		want: ParseError{
 			OffendingToken: "",
 			Message:        "missing ']' at '<EOF>'",
-			Expected:       []string{"']'", "'-'"},
-			Line:           1,
-			Column:         12,
+			// rmp #3218: the set no longer names '-', the token after each
+			// expected interval (an antlr4-go Interval's Stop is exclusive).
+			Expected: []string{"']'"},
+			Line:     1,
+			Column:   12,
 		},
-		text: "parse error at 1:12, expected one of {']', '-'}",
+		text: "parse error at 1:12, expected ']'",
 	},
 	{
 		name:  "parse_case_no_cond",
@@ -326,11 +332,13 @@ var parseErrorGoldens = []parseErrorGolden{
 		want: ParseError{
 			OffendingToken: "WHEN",
 			Message:        "mismatched input 'WHEN' expecting {<EOF>, ';'}",
-			Expected:       []string{"';'", "'.'"},
-			Line:           1,
-			Column:         12,
+			// rmp #3218: the set no longer names '.', the token after each
+			// expected interval (an antlr4-go Interval's Stop is exclusive).
+			Expected: []string{"';'"},
+			Line:     1,
+			Column:   12,
 		},
-		text: "unexpected \"WHEN\" at 1:12, expected one of {';', '.'}",
+		text: "unexpected \"WHEN\" at 1:12, expected ';'",
 	},
 	{
 		name:  "parse_nul_bytes",

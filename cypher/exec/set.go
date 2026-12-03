@@ -205,11 +205,13 @@ func (op *SetProperty) Next(out *Row) (bool, error) {
 			return false, err
 		}
 		op.refreshRelRowProperties(childRow, ent)
+		refreshRelCells(childRow, op.mutator, ent.relSrcKey, ent.relDstKey, ent.relHandle)
 	} else {
 		// Node target: dispatch to node property methods.
 		if err := op.applyToNode(ent.nodeKey, childRow); err != nil {
 			return false, err
 		}
+		refreshNodeCells(childRow, op.mutator, ent.nodeKey)
 	}
 
 	*out = childRow
@@ -773,6 +775,7 @@ func (op *SetLabels) Next(out *Row) (bool, error) {
 			return false, fmt.Errorf("exec: SetLabels SetNodeLabel: %w", err)
 		}
 	}
+	refreshNodeCells(childRow, op.mutator, nodeKey)
 
 	*out = childRow
 	return true, nil

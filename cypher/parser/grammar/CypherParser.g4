@@ -196,8 +196,15 @@ setSt
     : SET setItem (COMMA setItem)*
     ;
 
+// The first alternative is openCypher's <set property item>,
+// `<postfix expression> <equals operator> <value expression>` (opencypher/
+// openCypher 677cbafa, grammar/openCypher.bnf): any sequence of property
+// lookups, subscripts and slices after the atom, ending in a property lookup,
+// so `SET l[0].q = 1` parses (rmp #3220). It used to admit property lookups
+// only. The final `DOT name` keeps a bare symbol out of this alternative, so the
+// whole-entity forms below stay unambiguous.
 setItem
-    : atom (DOT name)+ ASSIGN expression
+    : atom (DOT name | LBRACK (expression? RANGE expression? | expression) RBRACK)* DOT name ASSIGN expression
     | symbol (ASSIGN | ADD_ASSIGN) expression
     | symbol nodeLabels
     ;

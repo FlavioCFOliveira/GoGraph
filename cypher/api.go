@@ -8951,6 +8951,7 @@ func buildOperatorWriteRec(
 		if err != nil {
 			return nil, err
 		}
+		child = guardEntityTarget(child, p.NodeVar, schema, bopts, true)
 		schemaCopy := copySchema(schema)
 		// Redirect: if the bare-variable target names a relationship variable
 		// emitted by an upstream Expand, install an edge-ID → endpoint
@@ -9010,10 +9011,10 @@ func buildOperatorWriteRec(
 					capturedG = lw.g
 				}
 				delTargetPlan := newRowBindPlan(schemaSnap, capturedBopts, capturedG, nil)
-				dn.WithTargetEvalFn(func(row exec.Row) (expr.Value, error) {
+				dn.WithTargetEvalFn(checkedDeleteTarget(func(row exec.Row) (expr.Value, error) {
 					rowCtx := buildRowCtx(row, delTargetPlan)
 					return evalRow(capturedBopts, capturedExpr, rowCtx, capturedParams, capturedReg)
-				})
+				}))
 			}
 		}
 		return dn, nil
@@ -9042,6 +9043,7 @@ func buildOperatorWriteRec(
 		if err != nil {
 			return nil, err
 		}
+		child = guardEntityTarget(child, p.NodeVar, schema, bopts, true)
 		schemaCopy := copySchema(schema)
 		dd := exec.NewDetachDelete(p.NodeVar, schemaCopy, child, mutator)
 		if constraintReg != nil {
@@ -9076,10 +9078,10 @@ func buildOperatorWriteRec(
 				capturedG = lw.g
 			}
 			ddTargetPlan := newRowBindPlan(schemaSnap, capturedBopts, capturedG, nil)
-			dd.WithTargetEvalFn(func(row exec.Row) (expr.Value, error) {
+			dd.WithTargetEvalFn(checkedDeleteTarget(func(row exec.Row) (expr.Value, error) {
 				rowCtx := buildRowCtx(row, ddTargetPlan)
 				return evalRow(capturedBopts, capturedExpr, rowCtx, capturedParams, capturedReg)
-			})
+			}))
 		}
 		return dd, nil
 
@@ -9294,10 +9296,14 @@ func buildOperatorWriteRec(
 				}
 			}
 			if bopts != nil {
+				// A path step runs in pattern order, from position i to position
+				// i+1, whatever the stored direction of the hop: the path's next
+				// node is position i+1, and the reconstruction resolves the stored
+				// orientation from the edge itself (pathHopStoredInverted). The
+				// step used to be swapped for an incoming hop, which made
+				// `MERGE p = (a)<-[:R]-(b) …` repeat a and drop b from nodes(p)
+				// (rmp #3217).
 				srcCol, dstCol := nodeCols[i], nodeCols[i+1]
-				if h.Reversed {
-					srcCol, dstCol = dstCol, srcCol
-				}
 				step := pathChainStep{srcCol: srcCol, edgeCol: relCol, dstCol: dstCol, edgeType: h.RelType}
 				bopts.expandTripletSeq = append(bopts.expandTripletSeq, step)
 			}
@@ -12670,12 +12676,24 @@ func buildOperatorRec(
 		}
 		info.steps = make([]pathChainStep, 0, nSteps)
 		chainIdx := 0
+		prevCol := info.leadingCol
 		for i := 0; i < nSteps && chainIdx < len(p.Chain); {
 			if p.Chain[chainIdx].IsLeading {
 				chainIdx++
 				continue
 			}
 			step := added[i]
+			// A step must run from the node the path has reached to the next
+			// one. A write operator may register its hop in stored order — a
+			// MergeRelationship over two bound endpoints of an incoming
+			// pattern `(a)<-[:R]-(b)` registers (b, r, a) — which made the
+			// path repeat a and drop b (rmp #3217). Orient it from the
+			// previous node; the stored direction of the relationship itself
+			// is resolved from the edge (pathHopStoredInverted).
+			if step.srcCol != prevCol && step.dstCol == prevCol {
+				step.srcCol, step.dstCol = step.dstCol, step.srcCol
+			}
+			prevCol = step.dstCol
 			// Prefer the AST-declared rel type when present; the live-graph
 			// lookup in buildIRProjection takes precedence at row time.
 			if len(p.Chain[chainIdx].RelTypes) > 0 && step.edgeType == "" {
@@ -12739,6 +12757,13 @@ func buildOperatorRec(
 // check raises for a literal target and the TCK uses for a non-entity write
 // target (Delete5 [x] `InvalidArgumentType`).
 func guardWriteTarget(child exec.Operator, varName string, schema map[string]int, bopts *buildOpts) exec.Operator {
+	return guardEntityTarget(child, varName, schema, bopts, false)
+}
+
+// guardEntityTarget is [guardWriteTarget] with the target kinds made explicit:
+// allowPath admits a path value too, which DELETE and DETACH DELETE accept
+// (they delete the path's relationships and nodes) and SET and REMOVE do not.
+func guardEntityTarget(child exec.Operator, varName string, schema map[string]int, bopts *buildOpts, allowPath bool) exec.Operator {
 	if bopts == nil {
 		return child
 	}
@@ -12754,17 +12779,50 @@ func guardWriteTarget(child exec.Operator, varName string, schema map[string]int
 		if col >= len(row) || row[col] == nil {
 			return expr.BoolValue(true), nil
 		}
-		switch v := row[col].(type) {
-		case expr.NodeValue, expr.RelationshipValue:
-			return expr.BoolValue(true), nil
-		default:
-			if expr.IsNull(v) {
-				return expr.BoolValue(true), nil
-			}
-			return nil, &expr.EvalError{Msg: fmt.Sprintf(
-				"InvalidArgumentType: SET and REMOVE require a Node or Relationship, got %s", v.Kind())}
-		}
+		return expr.BoolValue(true), checkEntityTarget(row[col], allowPath)
 	})
+}
+
+// checkEntityTarget returns nil when v may be the target of a write — null (a
+// no-op), a node or a relationship, and a path when allowPath — and an
+// InvalidArgumentType error otherwise (TCK Delete5 [9] for a non-node DELETE
+// target; rmp #3214, #3216).
+func checkEntityTarget(v expr.Value, allowPath bool) error {
+	if v == nil || expr.IsNull(v) {
+		return nil
+	}
+	switch v.(type) {
+	case expr.NodeValue, expr.RelationshipValue:
+		return nil
+	case expr.PathValue:
+		if allowPath {
+			return nil
+		}
+	}
+	if allowPath {
+		return &expr.EvalError{Msg: fmt.Sprintf(
+			"InvalidArgumentType: DELETE requires a Node, Relationship or Path, got %s", v.Kind())}
+	}
+	return &expr.EvalError{Msg: fmt.Sprintf(
+		"InvalidArgumentType: SET and REMOVE require a Node or Relationship, got %s", v.Kind())}
+}
+
+// checkedDeleteTarget wraps a DELETE / DETACH DELETE target evaluator so a
+// value that is not null, a node, a relationship or a path raises
+// InvalidArgumentType instead of reaching the operator, which read an integer
+// as a NodeID (rmp #3216). The evaluator materialises a bound node as a
+// NodeValue, so an IntegerValue here is a scalar the query computed.
+func checkedDeleteTarget(eval func(exec.Row) (expr.Value, error)) func(exec.Row) (expr.Value, error) {
+	return func(row exec.Row) (expr.Value, error) {
+		v, err := eval(row)
+		if err != nil {
+			return nil, err
+		}
+		if cerr := checkEntityTarget(v, true); cerr != nil {
+			return nil, cerr
+		}
+		return v, nil
+	}
 }
 
 // createPathChainSteps returns the steps of a named path whose pattern was
@@ -16925,12 +16983,32 @@ func buildPathValueFromChainInfo(row exec.Row, cinfo pathChainInfo, g *lpg.ReadV
 		if step.edgeCol >= len(row) || step.dstCol >= len(row) {
 			return expr.PathValue{}, false
 		}
-		edgeIDVal, ok1 := row[step.edgeCol].(expr.IntegerValue)
-		dstIDVal, ok2 := row[step.dstCol].(expr.IntegerValue)
-		if !ok1 || !ok2 {
+		// The edge column holds a raw edge id from an Expand, or a
+		// RelationshipValue from a write operator (MergePattern,
+		// MergeRelationship, CreateRelationship), whose ID is the handle; the
+		// node column holds a NodeID or a NodeValue. The projection fast path
+		// already accepts both shapes; this general-evaluation path accepted
+		// only the raw ids, so `MERGE p = (a)-[:R]->(b) RETURN length(p)`
+		// evaluated p to its leading node (rmp #3217).
+		var edgeIDVal expr.IntegerValue
+		switch ev := row[step.edgeCol].(type) {
+		case expr.IntegerValue:
+			edgeIDVal = ev
+		case expr.RelationshipValue:
+			edgeIDVal = expr.IntegerValue(ev.ID) // the handle, as the bit pattern the Expand path carries
+		default:
 			return expr.PathValue{}, false
 		}
-		dstNode := buildNodeValueFromID(graph.NodeID(dstIDVal), g)
+		var dstID graph.NodeID
+		switch dv := row[step.dstCol].(type) {
+		case expr.IntegerValue:
+			dstID = graph.NodeID(dv)
+		case expr.NodeValue:
+			dstID = graph.NodeID(dv.ID)
+		default:
+			return expr.PathValue{}, false
+		}
+		dstNode := buildNodeValueFromID(dstID, g)
 		pathStart := nodes[len(nodes)-1].ID
 		pathEnd := dstNode.ID
 		reversed := pathHopStoredInverted(g, pathStart, pathEnd, uint64(edgeIDVal))

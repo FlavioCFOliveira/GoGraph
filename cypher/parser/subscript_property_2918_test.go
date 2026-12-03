@@ -185,16 +185,19 @@ func TestSubscriptPropertyEveryClause2918(t *testing.T) {
 // 677cbafa, lines 741-748); IS NULL (<null predicate part 2>, lines 703-704)
 // and a label test (<is labeled predicate part 2>, lines 718-719) are
 // comparison-predicate suffixes (lines 690-694), and nothing postfix can
-// follow them. REMOVE and SET take a property chain on an atom, with no
-// subscript (openCypher 9 oC_PropertyExpression: oC_Atom ( oC_PropertyLookup )+).
+// follow them. REMOVE takes a property chain on an atom, with no subscript
+// (openCypher 9 oC_PropertyExpression: oC_Atom ( oC_PropertyLookup )+).
 // The first two were accepted before #2918 — `x IS NULL[0]` as `x[0] IS NULL`.
+//
+// `SET q[0].w = 1` left this list with rmp #3220: openCypher 677cbafa's <set
+// property item> is `<postfix expression> = <value expression>`, which admits
+// the subscript; TestSetSubscriptedPropertyTarget_3220 pins it.
 func TestSubscriptPostfixRejections2918(t *testing.T) {
 	t.Parallel()
 	queries := []string{
 		"RETURN x IS NULL[0]",
 		"MATCH (n) RETURN n:L[0]",
 		"WITH [{w:1}] AS q REMOVE q[0].w",
-		"WITH [{w:1}] AS q SET q[0].w = 1",
 	}
 	for _, q := range queries {
 		t.Run(q, func(t *testing.T) {
