@@ -1308,6 +1308,11 @@ type Engine struct {
 	// one parse between them rather than N. See [planBuildGroup]; it holds no
 	// state between builds and is not a second cache.
 	planBuilds *planBuildGroup
+	// literalExtractionOff disables plan-cache literal extraction (rmp #2399),
+	// so every statement is keyed on its raw text. It is a TEST seam only — the
+	// differential tests compare results with extraction on and off — and is
+	// written before the engine is used, never concurrently with a query.
+	literalExtractionOff bool
 	// csrPairCache amortises csrPairFromGraph's O(V+E) forward+reverse build
 	// across queries against an unchanged graph, invalidated by
 	// lpg.Graph.TopoGeneration exactly as edgeTypeFilterCache is (rmp #2143).
@@ -5662,6 +5667,20 @@ func bindNumeric(v any) (expr.Value, bool) {
 type planCacheEntry struct {
 	plan    ir.LogicalPlan
 	semaErr *sema.SemanticError
+	// literalSensitive is set when the entry's key is a [parser.StripLiterals]
+	// rewrite that may NOT be shared by the statements rewriting to it: the
+	// rewrite failed to compile (compileErr), or [parser.AutoParamsAdmitted]
+	// refused a placeholder position (rmp #2399; design
+	// docs/design-plan-cache-literal-extraction.md §1.1). A statement whose
+	// rewrite hits such an entry is keyed and compiled on its RAW text instead,
+	// so the decision is taken once per shape. The rest of the entry is still the
+	// compilation of its own key text, which is what a caller whose query IS that
+	// text gets. Written before publication and never again.
+	literalSensitive bool
+	// compileErr is the error compiling the key text produced, on a
+	// literalSensitive entry stored because the rewrite did not compile. plan is
+	// nil on such an entry, and it is never returned as an entry.
+	compileErr error
 	// planMode records the EXPLAIN / PROFILE prefix the statement was written
 	// with, as the GRAMMAR recognised it (rmp #2721). It is a property of the
 	// statement rather than of the plan, and it lives on the entry because the
@@ -5911,7 +5930,7 @@ func analyseNodeScalarUseFor(bopts *buildOpts, x ast.Expression) (map[string]*no
 // every query entry point planning through here refuses too; a semantically
 // invalid (but parseable) query yields a cache entry whose semaErr field is set,
 // and parseAndAnalyse returns (entry, nil).
-func (e *Engine) parseAndAnalyse(query string) (*planCacheEntry, map[string]string, error) {
+func (e *Engine) parseAndAnalyse(query string) (*planCacheEntry, []parser.AutoParam, error) {
 	return e.parseAndAnalyseContext(context.Background(), query)
 }
 
@@ -5920,40 +5939,77 @@ func (e *Engine) parseAndAnalyse(query string) (*planCacheEntry, map[string]stri
 // and the error then wraps ctx.Err(). A cache hit does not parse and ignores
 // ctx. The callers that hold a statement context use this form; Explain and its
 // siblings, which take none, use [Engine.parseAndAnalyse].
-func (e *Engine) parseAndAnalyseContext(ctx context.Context, query string) (*planCacheEntry, map[string]string, error) {
+//
+// # Literal extraction (rmp #2399)
+//
+// The cache is keyed on query text, so a query that inlines a rotating literal
+// would miss on every execution and pay a full parse — a miss measured 1.61× the
+// latency of a hit (docs/benchmarks/plan-cache-literal-miss-2026-08-10.md).
+// [parser.StripLiterals] rewrites the hoistable string and integer literals to
+// reserved parameters, collapsing every spelling onto one key, and the returned
+// values are bound by [mergeAutoParams] per execution.
+//
+// A rewrite is shared only when the compilation of its text proved it safe
+// ([parser.AutoParamsAdmitted]). Otherwise its entry is a literalSensitive
+// marker and the statement is keyed on its raw text, exactly as without
+// extraction. Design: docs/design-plan-cache-literal-extraction.md.
+//
+// Each call records exactly ONE plan-cache hit or miss: the outcome of the
+// lookup that finally serves the statement. A lookup that only finds a marker is
+// not counted, so the hit ratio describes statements, not probes.
+func (e *Engine) parseAndAnalyseContext(ctx context.Context, query string) (*planCacheEntry, []parser.AutoParam, error) {
 	if err := e.failStopped(); err != nil {
 		return nil, nil, err
 	}
-	// The cache is keyed on query text, so a query that inlines a rotating
-	// string literal would miss on every execution and pay a full parse —
-	// measured at 65% more CPU per query than the same query written with a
-	// parameter (docs/cpu-vs-neo4j-memgraph-2026-08-11.md §6). Hoisting the
-	// literal onto a parameter collapses every spelling onto one entry.
-	//
-	// The key is resolved BEFORE the cache is consulted, so each call performs
-	// exactly one counted lookup. Probing the raw text first and the rewritten
-	// text second would be cheaper by a hair and would report a permanent extra
-	// MISS for every hoisted query — a miss that can never become a hit, which
-	// makes the hit ratio lie. StripLiterals rejects a quote-free query in a
-	// single IndexByte pass, so a fully parameterised query pays almost nothing
-	// for the attempt.
-	key, auto := query, map[string]string(nil)
-	if stripped, hoisted, ok := parser.StripLiterals(query); ok {
-		key, auto = stripped, hoisted
+	if !e.literalExtractionOff {
+		if stripped, hoisted, ok := parser.StripLiterals(query); ok {
+			if v, hit := e.cache.lookup(stripped); hit {
+				if !v.literalSensitive {
+					e.cache.recordHit()
+					return v, hoisted, nil
+				}
+				return e.rawEntry(ctx, query)
+			}
+			gen := e.cache.generation()
+			entry, err := e.buildPlanCacheEntryContext(ctx, stripped)
+			if err != nil {
+				if ctx.Err() != nil {
+					e.cache.recordMiss()
+					return nil, nil, err
+				}
+				// The rewrite does not compile. Remember that for the shape, then
+				// key the statement on its raw text: the scanner may forgo an
+				// optimisation, never turn a working query into a failing one.
+				e.cache.loadOrStoreAt(stripped, &planCacheEntry{literalSensitive: true, compileErr: err}, gen)
+				return e.rawEntry(ctx, query)
+			}
+			if entry.literalSensitive {
+				return e.rawEntry(ctx, query)
+			}
+			e.cache.recordMiss()
+			return entry, hoisted, nil
+		}
 	}
-	if v, ok := e.cache.get(key); ok {
-		return v, auto, nil
+	return e.rawEntry(ctx, query)
+}
+
+// rawEntry returns the entry for query keyed on its own text, compiling it on a
+// miss. It records the one hit or miss of [Engine.parseAndAnalyseContext]. An
+// entry found under query is the compilation of query itself, so it serves the
+// caller even when it is marked literalSensitive — a flag that concerns only
+// statements whose REWRITE is that text; one stored because that text did not
+// compile returns the same error compiling it again would.
+func (e *Engine) rawEntry(ctx context.Context, query string) (*planCacheEntry, []parser.AutoParam, error) {
+	if v, hit := e.cache.lookup(query); hit {
+		e.cache.recordHit()
+		if v.compileErr != nil {
+			return nil, nil, v.compileErr
+		}
+		return v, nil, nil
 	}
-	entry, err := e.buildPlanCacheEntryContext(ctx, key)
-	if err != nil && key != query && ctx.Err() == nil {
-		// The rewrite does not parse. Abandon it and use the original: the
-		// scanner may forgo an optimisation, never turn a working query into a
-		// failing one. A done context is not a parse failure, so it is not
-		// retried.
-		entry, err = e.buildPlanCacheEntryContext(ctx, query)
-		auto = nil
-	}
-	return entry, auto, err
+	e.cache.recordMiss()
+	entry, err := e.buildPlanCacheEntryContext(ctx, query)
+	return entry, nil, err
 }
 
 // buildPlanCacheEntry parses, analyses and translates query, then publishes the
@@ -6005,6 +6061,10 @@ func (e *Engine) compilePlanCacheEntryContext(ctx context.Context, query string)
 		return nil, fmt.Errorf("cypher: parse: %w", err)
 	}
 	semaErr := sema.MapToBolt(sema.Analyse(astNode))
+	// A rewritten text is shared by every statement that rewrites to it only if
+	// each placeholder sits where the literal's value alone decides the meaning
+	// (rmp #2399). A text with no placeholder is admitted trivially.
+	literalSensitive := parser.HasAutoParams(query) && !parser.AutoParamsAdmitted(astNode, query)
 	paramRefs := sema.CollectParamNames(astNode)
 	plan, err := ir.FromAST(astNode)
 	if err != nil {
@@ -6072,7 +6132,8 @@ func (e *Engine) compilePlanCacheEntryContext(ctx context.Context, query string)
 		// semantically-invalid entry never reaches execution today, but a memo whose
 		// validity depends on a caller's check order is a trap, and this one costs a
 		// single plan walk on a cache miss. See [planCacheEntry.containsWrite].
-		containsWrite: ir.ContainsWrite(plan),
+		containsWrite:    ir.ContainsWrite(plan),
+		literalSensitive: literalSensitive,
 	}
 	actual, _ := e.cache.loadOrStoreAt(query, entry, gen)
 	return actual, nil

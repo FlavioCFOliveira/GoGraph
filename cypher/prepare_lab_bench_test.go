@@ -101,7 +101,7 @@ func newLabEngine() *Engine {
 var (
 	labSinkEntry *planCacheEntry
 	labSinkErr   error
-	labSinkMap   map[string]string
+	labSinkMap   []parser.AutoParam
 	labSinkSema  *sema.SemanticError
 	labSinkNames []string
 )

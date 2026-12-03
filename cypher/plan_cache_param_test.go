@@ -46,8 +46,10 @@ func TestPlanCache_ParameterOnlyChange_SharesPlan(t *testing.T) {
 }
 
 // TestPlanCache_DifferentQueryText_SeparateEntries confirms that two
-// structurally similar queries with different literal constants produce
-// distinct cache entries (two misses, zero hits).
+// structurally similar queries that differ in more than a hoistable literal —
+// here the property compared — produce distinct cache entries (two misses,
+// zero hits). Queries differing ONLY in a literal share one entry
+// (TestPlanCache_LiteralVariants_ShareOneEntry).
 //
 // NOT parallel: installs a global metrics backend.
 func TestPlanCache_DifferentQueryText_SeparateEntries(t *testing.T) {
@@ -57,7 +59,7 @@ func TestPlanCache_DifferentQueryText_SeparateEntries(t *testing.T) {
 	p := withCacheProbe(t, func() {
 		for _, q := range []string{
 			`MATCH (n) WHERE n.id = 1 RETURN n`,
-			`MATCH (n) WHERE n.id = 2 RETURN n`,
+			`MATCH (n) WHERE n.key = 1 RETURN n`,
 		} {
 			res, err := eng.RunAny(ctx, q, nil)
 			if err != nil {

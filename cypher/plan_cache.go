@@ -9,6 +9,7 @@ import (
 	"unsafe"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
+	"github.com/FlavioCFOliveira/GoGraph/cypher/parser"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
@@ -374,8 +375,23 @@ func (c *planCache) locate(key string) (*planCacheShard, uint64) {
 }
 
 // get returns the cached entry for key and records the access in the entry's
-// S3-FIFO frequency. It returns (nil, false) on a miss.
+// S3-FIFO frequency and the hit or miss counter. It returns (nil, false) on a
+// miss.
 func (c *planCache) get(key string) (*planCacheEntry, bool) {
+	v, ok := c.lookup(key)
+	if ok {
+		c.recordHit()
+	} else {
+		c.recordMiss()
+	}
+	return v, ok
+}
+
+// lookup is [planCache.get] without the hit and miss counters, for a caller that
+// counts the outcome of a statement rather than of each probe it makes
+// ([Engine.parseAndAnalyseContext]). It still records the access in the entry's
+// S3-FIFO frequency.
+func (c *planCache) lookup(key string) (*planCacheEntry, bool) {
 	s := c.shardFor(key)
 	s.mu.Lock()
 	i, ok := s.by[key]
@@ -384,13 +400,12 @@ func (c *planCache) get(key string) (*planCacheEntry, bool) {
 		v = s.touch(i)
 	}
 	s.mu.Unlock()
-	if ok {
-		metrics.IncCounter("cypher.plan_cache.hits", 1)
-		return v, true
-	}
-	metrics.IncCounter("cypher.plan_cache.misses", 1)
-	return nil, false
+	return v, ok
 }
+
+// recordHit and recordMiss count one plan-cache hit or miss.
+func (c *planCache) recordHit()  { metrics.IncCounter("cypher.plan_cache.hits", 1) }
+func (c *planCache) recordMiss() { metrics.IncCounter("cypher.plan_cache.misses", 1) }
 
 // touch raises slot i's frequency, saturating, and returns its entry.
 func (s *planCacheShard) touch(i int32) *planCacheEntry {
@@ -604,16 +619,19 @@ func (c *planCache) Capacity() int { return c.cap }
 func (c *planCache) Shards() int { return len(c.shards) }
 
 // mergeAutoParams returns params extended with the auto-parameters
-// [parser.StripLiterals] hoisted out of the query text.
+// [parser.StripLiterals] hoisted out of the query text, each bound to the value
+// of the literal it replaced: an [expr.StringValue] or an [expr.IntegerValue].
 //
 // The caller's map is never mutated: it belongs to the caller, may be reused
 // across executions, and may be read concurrently. When there is nothing to
 // merge the original map is returned unchanged, so the common path allocates
-// nothing.
+// nothing. The returned map is owned by this execution alone; nothing stores it
+// on the shared plan-cache entry.
 //
-// Auto-parameter names contain spaces and are backtick-quoted in the rewritten
-// text, so they cannot collide with a user parameter.
-func mergeAutoParams(params map[string]expr.Value, auto map[string]string) map[string]expr.Value {
+// Auto-parameter names carry a reserved prefix and are backtick-quoted in the
+// rewritten text, and StripLiterals refuses a query that already contains the
+// prefix, so they cannot collide with a user parameter.
+func mergeAutoParams(params map[string]expr.Value, auto []parser.AutoParam) map[string]expr.Value {
 	if len(auto) == 0 {
 		return params
 	}
@@ -621,8 +639,12 @@ func mergeAutoParams(params map[string]expr.Value, auto map[string]string) map[s
 	for k, v := range params {
 		out[k] = v
 	}
-	for k, v := range auto {
-		out[k] = expr.StringValue(v)
+	for _, a := range auto {
+		if a.Kind == parser.AutoInteger {
+			out[a.Name] = expr.IntegerValue(a.Int)
+		} else {
+			out[a.Name] = expr.StringValue(a.Str)
+		}
 	}
 	return out
 }
