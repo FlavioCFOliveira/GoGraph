@@ -128,8 +128,21 @@ multiPartQ
     : (readingStatement* updatingStatement* withSt)+ singlePartQ
     ;
 
+// matchSt carries the planner hints (rmp #2165) between the pattern and WHERE,
+// where Neo4j places them. The pattern and WHERE are spelt inline instead of
+// through patternWhere, which EXISTS { } and COUNT { } share and which must not
+// accept hints; the hint forms are inline alternatives so no rule index moves
+// (see the note on `script`). The optional symbol before INDEX admits the typed
+// forms (USING RANGE|TEXT|POINT INDEX) only so the visitor can reject them with
+// a message naming GoGraph's index kinds.
 matchSt
-    : OPTIONAL? MATCH patternWhere
+    : OPTIONAL? MATCH pattern (
+        USING (
+            symbol? INDEX SEEK? symbol COLON name LPAREN name RPAREN
+            | SCAN symbol COLON name
+            | JOIN ON symbol (COMMA symbol)*
+        )
+    )* where?
     ;
 
 unwindSt
@@ -561,6 +574,11 @@ symbol
     | PROFILE
     | REDUCE
     | COLLECT
+    | USING
+    | INDEX
+    | JOIN
+    | SCAN
+    | SEEK
     | ALL
     | AND
     | AS

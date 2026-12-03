@@ -163,6 +163,7 @@ var dbHitsCensus = map[string]struct {
 	"Top":              {classUnknown, "as Sort"},
 	"Unwind":           {classUnknown, "listFn is a list expression compiled through evalRow"},
 	"HashJoin":         {classUnknown, "buildFn/probeFn are join-key expressions"},
+	"NodeHashJoin":     {classUnknown, "a HashJoin keyed on a node id; its arms' operators carry the reads (rmp #2165)"},
 	"ColumnarHashJoin": {classUnknown, "as HashJoin"},
 	"RollUpApply":      {classUnknown, "listEval projects each inner row through an expression"},
 	"ProcedureCallOp":  {classUnknown, "argExprs are expressions, and a procedure may itself read the graph"},

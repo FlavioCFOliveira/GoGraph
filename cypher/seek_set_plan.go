@@ -1,6 +1,8 @@
 package cypher
 
 import (
+	"math"
+
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
@@ -109,6 +111,12 @@ func tryBuildIndexSeekSetFromSelection(
 	if !ok || scanLabel == "" {
 		return nil, false
 	}
+	// Planner hints (rmp #2165): USING SCAN forbids the seek; USING INDEX admits
+	// only its own label and property, and lifts the size gate.
+	if bopts.hints.forbidsIndex(nodeVar) {
+		return nil, false
+	}
+	hint, _ := bopts.hints.indexHint(nodeVar)
 	// No registered index covers this Selection at the current catalog epoch
 	// (rmp #3099).
 	if bopts.selectionUncovered(sel, idxMgr) {
@@ -149,7 +157,13 @@ func tryBuildIndexSeekSetFromSelection(
 		if i > 0 {
 			label = extra[i-1]
 		}
+		if hint != nil && hint.label != label {
+			continue
+		}
 		budget, ok := seekSetBudget(g, label)
+		if hint != nil {
+			budget, ok = math.MaxUint64/2, true
+		}
 		if !ok || uint64(n) > budget {
 			continue
 		}
@@ -159,6 +173,9 @@ func tryBuildIndexSeekSetFromSelection(
 			if !extracted || !stringOrNullKeys(keys) {
 				return nil, false
 			}
+		}
+		if hint != nil && hint.prop != propKey {
+			return nil, false
 		}
 		// The labels the subsumed leaf carried must still qualify every candidate
 		// (rmp #2423); a set seek that cannot verify them declines, exactly as the
@@ -176,6 +193,7 @@ func tryBuildIndexSeekSetFromSelection(
 			guard.admit = admit
 		}
 		if op, ok := buildSeekSetOperator(idxMgr, label, propKey, keys, budget, nodeVar, schema, &guard, bopts.pendingIdx); ok {
+			bopts.hints.claimIndex(nodeVar, label, propKey)
 			return op, true
 		}
 	}

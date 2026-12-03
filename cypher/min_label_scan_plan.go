@@ -228,7 +228,8 @@ func buildMinLabelScanIfEnabled(
 		return nil, false, nil
 	}
 	nodeVar, chosen, residual, ok := pickMinLabel(sel, labelSrc)
-	if !ok {
+	// USING SCAN v:L (rmp #2165) fixes the scanned label.
+	if !ok || bopts.hints.forbidsIndex(nodeVar) {
 		return nil, false, nil
 	}
 	// The residual label Filter's row predicate needs the graph to resolve node

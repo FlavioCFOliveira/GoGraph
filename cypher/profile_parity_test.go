@@ -282,6 +282,8 @@ var profileCorpus = []string{
 	"MATCH (n:P) RETURN sum(n.big), max(n.big), count(n.big)",
 	"MATCH (n:P) WHERE n.big >= 100010 AND n.big < 100020 RETURN avg(n.big)",
 	"MATCH (n:P) WHERE n.big >= 100010 AND n.big < 100012 RETURN n.age",
+	// A USING JOIN ON hint's NodeHashJoin (rmp #2165).
+	"MATCH (a:P)-[r1:K]->(v:P)-[r2:K]->(c:P) USING JOIN ON v RETURN a.age, c.age",
 
 	// Subqueries and pattern predicates — the apply family.
 	"MATCH (a:P) WHERE exists { MATCH (a)-[:K]->(b:P) } RETURN a.age",

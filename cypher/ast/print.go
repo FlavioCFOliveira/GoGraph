@@ -144,7 +144,7 @@ func (p printer) updatingClause(uc UpdatingClause) string {
 }
 
 func (p printer) matchClause(m *Match) string {
-	out := "MATCH " + p.pattern(m.Pattern)
+	out := "MATCH " + p.pattern(m.Pattern) + hintsString(m.Hints)
 	if m.Where != nil {
 		out += " " + p.whereClause(m.Where)
 	}
@@ -152,7 +152,7 @@ func (p printer) matchClause(m *Match) string {
 }
 
 func (p printer) optionalMatchClause(o *OptionalMatch) string {
-	out := "OPTIONAL MATCH " + p.pattern(o.Pattern)
+	out := "OPTIONAL MATCH " + p.pattern(o.Pattern) + hintsString(o.Hints)
 	if o.Where != nil {
 		out += " " + p.whereClause(o.Where)
 	}

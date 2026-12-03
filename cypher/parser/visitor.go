@@ -584,31 +584,111 @@ func checkCallSubqueryBranch(b *ast.SingleQuery) string {
 	return ""
 }
 
-// VisitMatchSt handles MATCH and OPTIONAL MATCH.
+// VisitMatchSt handles MATCH and OPTIONAL MATCH, with the planner hints written
+// between the pattern and WHERE (rmp #2165).
 func (v *visitor) VisitMatchSt(ctx *gen.MatchStContext) interface{} {
-	pw := ctx.PatternWhere()
-	if pw == nil {
-		return unsupported(ctx, "matchSt", "missing patternWhere")
-	}
-	pat, err := v.visitPatternWhere(pw)
+	pat, err := v.visitPattern(ctx.Pattern())
 	if err != nil {
 		return err
 	}
-
+	where, err := v.visitWhere(ctx.Where())
+	if err != nil {
+		return err
+	}
+	hints, herr := matchHints(ctx)
+	if herr != nil {
+		return herr
+	}
 	if ctx.OPTIONAL() != nil {
 		return &ast.OptionalMatch{
 			Pos:     positionOf(ctx),
 			EndPos:  endPositionOf(ctx),
-			Pattern: pat.Pattern,
-			Where:   pat.Where,
+			Pattern: pat,
+			Where:   where,
+			Hints:   hints,
 		}
 	}
 	return &ast.Match{
 		Pos:     positionOf(ctx),
 		EndPos:  endPositionOf(ctx),
-		Pattern: pat.Pattern,
-		Where:   pat.Where,
+		Pattern: pat,
+		Where:   where,
+		Hints:   hints,
 	}
+}
+
+// matchHints reads the USING hints of a matchSt from its children in source
+// order. The hint forms are inline in the rule (no sub-rule of their own), so
+// they are recovered from the child sequence: each USING starts one hint, and
+// the token after it (INDEX, SCAN, JOIN, or a symbol before INDEX) decides the
+// form. A typed index hint (USING RANGE|TEXT|POINT INDEX) is refused here: GoGraph
+// has no index kinds of those names (design D10).
+func matchHints(ctx *gen.MatchStContext) ([]ast.Hint, error) {
+	if len(ctx.AllUSING()) == 0 {
+		return nil, nil
+	}
+	kids := ctx.GetChildren()
+	var hints []ast.Hint
+	tokType := func(i int) int {
+		if i >= len(kids) {
+			return -1
+		}
+		if t, ok := kids[i].(antlr.TerminalNode); ok {
+			return t.GetSymbol().GetTokenType()
+		}
+		return -1
+	}
+	for i := 0; i < len(kids); i++ {
+		if tokType(i) != gen.CypherLexerUSING {
+			continue
+		}
+		usingTok, _ := kids[i].(antlr.TerminalNode)
+		pos := ast.Position{
+			Line:   uint32(usingTok.GetSymbol().GetLine()),
+			Column: uint32(usingTok.GetSymbol().GetColumn()),
+			Offset: uint32(usingTok.GetSymbol().GetStart()),
+		}
+		i++
+		switch tokType(i) {
+		case gen.CypherLexerSCAN:
+			sym, _ := kids[i+1].(gen.ISymbolContext)
+			name, _ := kids[i+3].(gen.INameContext)
+			hints = append(hints, &ast.ScanHint{Var: symbolText(sym), LabelOrType: nameText(name), Pos: pos})
+			i += 3
+		case gen.CypherLexerJOIN:
+			h := &ast.JoinHint{Pos: pos}
+			for i += 2; i < len(kids); i++ {
+				if sym, ok := kids[i].(gen.ISymbolContext); ok {
+					h.Vars = append(h.Vars, symbolText(sym))
+					continue
+				}
+				if tokType(i) != gen.CypherLexerCOMMA {
+					break
+				}
+			}
+			i--
+			hints = append(hints, h)
+		default:
+			if sym, ok := kids[i].(gen.ISymbolContext); ok {
+				return nil, &SemaError{Rule: "matchSt", Pos: pos, Message: fmt.Sprintf(
+					"cypher: SemanticError.InvalidHint: USING %s INDEX is not supported: GoGraph's index kinds are hash, btree, bsi, relationship and lookup indexes; write USING INDEX", strings.ToUpper(symbolText(sym)))}
+			}
+			// INDEX [SEEK] symbol COLON name LPAREN name RPAREN
+			i++ // INDEX
+			h := &ast.IndexHint{Pos: pos}
+			if tokType(i) == gen.CypherLexerSEEK {
+				h.Seek = true
+				i++
+			}
+			sym, _ := kids[i].(gen.ISymbolContext)
+			label, _ := kids[i+2].(gen.INameContext)
+			prop, _ := kids[i+4].(gen.INameContext)
+			h.Var, h.LabelOrType, h.Property = symbolText(sym), nameText(label), nameText(prop)
+			hints = append(hints, h)
+			i += 5
+		}
+	}
+	return hints, nil
 }
 
 // VisitUnwindSt handles UNWIND expr AS var.

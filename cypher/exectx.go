@@ -688,6 +688,9 @@ func (tx *ExplicitTx) Exec(query string, params map[string]expr.Value) (res *Res
 	if entry.semaErr != nil {
 		return nil, entry.semaErr
 	}
+	if entry.hintErr != nil {
+		return nil, entry.hintErr
+	}
 
 	// EXPLAIN / PROFILE prefix (rmp #2721). Diverted before the mutator is built
 	// and before the statement takes the schema barrier, so an EXPLAIN inside an
@@ -755,7 +758,8 @@ func (tx *ExplicitTx) Exec(query string, params map[string]expr.Value) (res *Res
 	applyFn := func(fn func(lpg.WriteTx) error) error {
 		return tx.eng.g.ApplyInVersionedTx(tx.ctx, tx.wtx, fn)
 	}
-	r, buildErr := tx.eng.execUnderBarrier(tx.ctx, plan, queryReg, params, mutator, tx.buf, tx.undo, tx.walTx, false, applyFn, tx.touched, prof)
+	r, buildErr := tx.eng.execUnderBarrier(tx.ctx, plan, queryReg, params, mutator, tx.buf, tx.undo, tx.walTx, false, applyFn, tx.touched, prof,
+		newHintState(entry.hints, entry.hintJoins))
 	if buildErr != nil {
 		return nil, fmt.Errorf("cypher: build plan: %w", buildErr)
 	}
@@ -782,7 +786,7 @@ func (tx *ExplicitTx) Exec(query string, params map[string]expr.Value) (res *Res
 	if prof != nil {
 		// The plan-time advisories every prefixed statement carries; see
 		// [Engine.runPlanPrefixed].
-		r.notifications = entry.notifications
+		r.notifications = withHintNotes(entry.notifications, r.notifications)
 	}
 	return r, nil
 }

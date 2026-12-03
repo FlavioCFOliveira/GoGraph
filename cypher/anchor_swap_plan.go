@@ -703,6 +703,13 @@ func tryBuildAnchorSwap(
 	if !ok {
 		return nil, false, nil
 	}
+	// A planner hint on either endpoint or the relationship (rmp #2165) fixes
+	// the written anchor.
+	for _, v := range [...]string{site.fromVar, site.toVar, site.exp.RelVar} {
+		if h, _ := bopts.hints.leafHint(v); h != nil {
+			return nil, false, nil
+		}
+	}
 	if site.mirrorFrom = bopts.anchorSwap[site.exp]; site.mirrorFrom == "" {
 		return nil, false, nil
 	}

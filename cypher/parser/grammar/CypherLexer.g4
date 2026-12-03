@@ -171,6 +171,18 @@ REDUCE: 'REDUCE';
 // property key and map key spelt `collect` must keep parsing.
 COLLECT: 'COLLECT';
 
+// USING, INDEX, JOIN, SCAN and SEEK (rmp #2165) spell the planner hints that may
+// follow a MATCH pattern: USING INDEX [SEEK] v:L(p), USING SCAN v:L and USING
+// JOIN ON v. They sit after COLLECT and before ID for the reason FOREACH,
+// EXPLAIN, PROFILE, REDUCE and COLLECT do, and are listed in the parser's
+// `symbol` rule for the reason those are: each lexed as ID before, so
+// `MATCH (index) RETURN index` must keep parsing.
+USING: 'USING';
+INDEX: 'INDEX';
+JOIN: 'JOIN';
+SCAN: 'SCAN';
+SEEK: 'SEEK';
+
 ID: LetterOrDigit+;
 
 // ESC_LITERAL is openCypher's EscapedSymbolicName (rmp #3150): one or more

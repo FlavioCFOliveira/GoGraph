@@ -108,6 +108,7 @@ var rowsRemovedCensus = map[string]struct {
 	"GlobalAggregateAdapter": {classSilentRemoved, "forwards rows, or emits neutral values for an empty child"},
 
 	// ── SILENT: rejects by a predicate and is NOT yet counted (a real gap) ──────
+	"NodeHashJoin":        {classSilentRemoved, "GAP: as HashJoin, whose unmatched probe rows it discards the same way (rmp #2165)"},
 	"HashJoin":            {classSilentRemoved, "GAP: a probe row that matches no build-side key is discarded by a join condition. PostgreSQL reports that under a DIFFERENT label (`Rows Removed by Join Filter`), which is the shape a follow-up should take rather than folding it in here"},
 	"ColumnarHashJoin":    {classSilentRemoved, "GAP: as HashJoin"},
 	"ExpandIntersect":     {classSilentRemoved, "GAP: discards candidate neighbours that are not in the intersection; uncounted, as its db-hits are"},

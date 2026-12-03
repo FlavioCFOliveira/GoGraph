@@ -171,6 +171,27 @@ re-applied after any upstream refresh:
   `removeItem`; `gen-patches.patch` was regenerated with those offsets
   (`Atom`'s decision 74 → 79).
 
+- **USING planner hints** (rmp #2165) — the `USING`, `INDEX`, `JOIN`, `SCAN`
+  and `SEEK` lexer tokens, placed after `COLLECT` and before `ID` for the
+  reason FOREACH is there (tokens 94–98; `ID` and the literal/whitespace tokens
+  below it moved by +5); all five listed in the `symbol` parser rule, so
+  `MATCH (index) RETURN index` keeps parsing
+  (`TestUsingHints_IdentifiersSurviveTokenisation`); and `matchSt` rewritten as
+  `OPTIONAL? MATCH pattern (USING (symbol? INDEX SEEK? symbol COLON name LPAREN name RPAREN | SCAN symbol COLON name | JOIN ON symbol (COMMA symbol)*))* where?`.
+  The pattern and WHERE are spelt inline rather than through `patternWhere`,
+  which `EXISTS { }` and `COUNT { }` share and which must not accept a hint;
+  the hint forms are inline alternatives, so no rule was added and rule
+  indices and the listener/visitor files are unchanged. The optional symbol
+  before INDEX admits `USING RANGE|TEXT|POINT INDEX` only so the visitor can
+  refuse it with a message naming GoGraph's index kinds.
+
+  ATN state numbers moved by **+39** and `AdaptivePredict` decision numbers by
+  **+6** in every rule after `matchSt`; `gen-patches.patch` was regenerated
+  from the raw generator output with those offsets (`Atom`'s state 685 → 724,
+  its decision 79 → 85; `Literal`'s states 896 → 935 and its `NumLit`
+  invoking state 890 → 929). The parse-error golden in
+  `cypher/parser/twostage_test.go` lists the five new symbols.
+
 ## How to update
 
 1. Identify the new commit hash:

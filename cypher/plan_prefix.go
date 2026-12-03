@@ -99,7 +99,9 @@ func (e *Engine) runPlanPrefixed(
 	// the things EXPLAIN is for. They are attached here, once, so neither branch
 	// can forget them — EXPLAIN did, and reported zero notifications for a query
 	// whose un-prefixed run reported one.
-	r.notifications = entry.notifications
+	// A build's hint notifications (rmp #2165), set below by the EXPLAIN branch,
+	// follow the entry's.
+	r.notifications = withHintNotes(entry.notifications, r.notifications)
 	return r, nil
 }
 
@@ -168,12 +170,15 @@ func (e *Engine) runExplainPrefixed(
 	// numbers the planner acted on (rmp #2765, closing divergence D9). An EXPLAIN
 	// measures nothing, so these are the only figures it has to publish.
 	est := planEstimatesFor(entry.plan)
-	op, cols, err := e.buildReadPhysical(ctx, entry, entry.plan, params, queryReg, nil, snap, est)
+	var hintNotes []Notification
+	op, cols, err := e.buildReadPhysicalNotes(ctx, entry, entry.plan, params, queryReg, nil, snap, est, &hintNotes)
 	if err != nil {
 		return nil, fmt.Errorf("cypher: build plan: %w", err)
 	}
 	node := exec.PlanTreeWithEstimates(op, est.est)
-	return newPlanResult(cols, &node, parser.PlanModeExplain), nil
+	r := newPlanResult(cols, &node, parser.PlanModeExplain)
+	r.notifications = hintNotes
+	return r, nil
 }
 
 // runProfilePrefixed executes the statement with the profiling instrumentation

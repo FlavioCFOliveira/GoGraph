@@ -187,7 +187,7 @@ func buildRangeSeekIfEnabled(
 		return nil, false
 	}
 	return tryBuildRangeSeekChild(sel, schema, idxMgr, g, params,
-		bopts.prefixSeekEnabled, bopts.bitmapIntersectEnabled, bopts.pendingIdx, bopts.idxSnap)
+		bopts.prefixSeekEnabled, bopts.bitmapIntersectEnabled, bopts.pendingIdx, bopts.idxSnap, bopts.hints)
 }
 
 // tryBuildRangeSeekChild attempts to build a NodeByIndexRangeScan to replace
@@ -244,6 +244,7 @@ func tryBuildRangeSeekChild(
 	intersectSeek bool,
 	pending *pendingIndexDelta,
 	snap seekSnapshot,
+	hints *hintState,
 ) (exec.Operator, bool) {
 	if idxMgr == nil || g == nil || sel.PredicateExpr == nil {
 		// No index, or no AST predicate to build the residual Filter from:
@@ -258,6 +259,16 @@ func tryBuildRangeSeekChild(
 		return nil, false
 	}
 	nodeVar := lblScan.NodeVar
+	// Planner hints (rmp #2165): USING SCAN forbids every range access; USING
+	// INDEX admits only its own label and property, lifts the selectivity gate,
+	// and is not composed into an intersection.
+	if hints.forbidsIndex(nodeVar) {
+		return nil, false
+	}
+	hint, hintIdx := hints.indexHint(nodeVar)
+	if hint != nil && hint.label != lblScan.Label {
+		return nil, false
+	}
 
 	// Conjunctive indexed properties FIRST (#2134): when two or more conjuncts
 	// constrain DIFFERENT indexed properties of this node, compose their bitmaps by
@@ -267,7 +278,7 @@ func tryBuildRangeSeekChild(
 	// leaving the other conjunct to the row filter. Every part passes the same
 	// shipped gate, and the residual Filter is retained as always, so a declined
 	// composition falls straight through to the single-property paths below.
-	if intersectSeek {
+	if intersectSeek && hint == nil {
 		if op, ok := tryIndexIntersectionSeek(sel, schema, idxMgr, g, lblScan, nodeVar, params, prefixSeek, pending); ok {
 			return rangeScanAtSnapshot(op, snap), true
 		}
@@ -275,13 +286,15 @@ func tryBuildRangeSeekChild(
 	// Try the string-btree path first (a string range over a string-typed
 	// index). When the predicate is not a string range — typically a numeric
 	// range n.age > 30 — fall through to the unified numeric companion.
-	if op, ok := tryStringRangeSeek(sel, schema, idxMgr, g, lblScan, nodeVar, params, prefixSeek, pending); ok {
+	if op, ok := tryStringRangeSeek(sel, schema, idxMgr, g, lblScan, nodeVar, params, prefixSeek, pending, hint); ok {
+		hints.claim(hintIdx)
 		return rangeScanAtSnapshot(op, snap), true
 	}
-	op, ok := tryNumericRangeSeek(sel, schema, idxMgr, g, lblScan, nodeVar, params, pending)
+	op, ok := tryNumericRangeSeek(sel, schema, idxMgr, g, lblScan, nodeVar, params, pending, hint)
 	if !ok {
 		return nil, false
 	}
+	hints.claim(hintIdx)
 	return rangeScanAtSnapshot(op, snap), true
 }
 
@@ -314,9 +327,10 @@ func tryStringRangeSeek(
 	params map[string]expr.Value,
 	prefixSeek bool,
 	pending *pendingIndexDelta,
+	hint *planHint,
 ) (exec.Operator, bool) {
 	pred, ok := extractStringRangePred(sel.PredicateExpr, nodeVar, params, prefixSeek)
-	if !ok {
+	if !ok || (hint != nil && hint.prop != pred.propKey) {
 		return nil, false
 	}
 
@@ -347,7 +361,7 @@ func tryStringRangeSeek(
 	} else {
 		countFn = func(b uint64) (uint64, bool) { return sub.RangeCountFrom(loKey, b) }
 	}
-	if !rangeCountWinsFn(g, lblScan.Label, countFn) {
+	if hint == nil && !rangeCountWinsFn(g, lblScan.Label, countFn) {
 		return nil, false
 	}
 
@@ -863,9 +877,10 @@ func tryNumericRangeSeek(
 	nodeVar string,
 	params map[string]expr.Value,
 	pending *pendingIndexDelta,
+	hint *planHint,
 ) (exec.Operator, bool) {
 	pred, ok := extractNumericRangePred(sel.PredicateExpr, nodeVar, params)
-	if !ok {
+	if !ok || (hint != nil && hint.prop != pred.propKey) {
 		return nil, false
 	}
 
@@ -875,7 +890,7 @@ func tryNumericRangeSeek(
 	}
 
 	lo, hi := rangeBoundFloats(pred)
-	if !rangeCountWins(g, lblScan.Label, sub.RangeCount, lo, hi) {
+	if hint == nil && !rangeCountWins(g, lblScan.Label, sub.RangeCount, lo, hi) {
 		return nil, false
 	}
 

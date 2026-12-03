@@ -26,8 +26,11 @@ func (w *Where) String() string { return "WHERE " + w.Predicate.String() }
 type Match struct {
 	Pattern *Pattern
 	Where   *Where // nil when no WHERE predicate
-	Pos     Position
-	EndPos  Position
+	// Hints are the planner hints written between the pattern and WHERE (rmp
+	// #2165), in source order; nil when none.
+	Hints  []Hint
+	Pos    Position
+	EndPos Position
 }
 
 func (*Match) astNode()       {}
@@ -36,7 +39,7 @@ func (*Match) readingClause() {}
 
 // String returns the MATCH clause.
 func (m *Match) String() string {
-	out := "MATCH " + m.Pattern.String()
+	out := "MATCH " + m.Pattern.String() + hintsString(m.Hints)
 	if m.Where != nil {
 		out += " " + m.Where.String()
 	}
@@ -47,8 +50,11 @@ func (m *Match) String() string {
 type OptionalMatch struct {
 	Pattern *Pattern
 	Where   *Where // nil when no WHERE predicate
-	Pos     Position
-	EndPos  Position
+	// Hints are the planner hints written between the pattern and WHERE (rmp
+	// #2165), in source order; nil when none.
+	Hints  []Hint
+	Pos    Position
+	EndPos Position
 }
 
 func (*OptionalMatch) astNode()       {}
@@ -57,7 +63,7 @@ func (*OptionalMatch) readingClause() {}
 
 // String returns the OPTIONAL MATCH clause.
 func (o *OptionalMatch) String() string {
-	out := "OPTIONAL MATCH " + o.Pattern.String()
+	out := "OPTIONAL MATCH " + o.Pattern.String() + hintsString(o.Hints)
 	if o.Where != nil {
 		out += " " + o.Where.String()
 	}

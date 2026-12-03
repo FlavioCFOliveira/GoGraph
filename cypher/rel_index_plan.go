@@ -99,7 +99,18 @@ func tryBuildRelIndexChild(
 	if !ok || lw.g == nil {
 		return nil, false, nil
 	}
-	plan, ok := chooseRelSeek(idxMgr, ex.RelVar, ex.RelTypes[0], leafLabel, sel, params)
+	// Planner hints (rmp #2165): a hint on the leaf node keeps the leaf; a hint
+	// on the relationship chooses its path (USING INDEX r:T(p) a property seek on
+	// p without the selectivity gate, USING SCAN r:T the LOOKUP type scan, even
+	// under a labelled leaf).
+	if h, _ := bopts.hints.leafHint(ex.FromVar); h != nil {
+		return nil, false, nil
+	}
+	relHint, relHintIdx := bopts.hints.leafHint(ex.RelVar)
+	if relHint != nil && relHint.label != ex.RelTypes[0] {
+		return nil, false, nil
+	}
+	plan, ok := chooseRelSeek(idxMgr, ex.RelVar, ex.RelTypes[0], leafLabel, sel, params, relHint)
 	if !ok {
 		return nil, false, nil
 	}
@@ -132,6 +143,7 @@ func tryBuildRelIndexChild(
 		}
 	}
 	relIndexSeekBuildCount.Add(1)
+	bopts.hints.claim(relHintIdx)
 	switch plan.shape {
 	case relSeekEq:
 		return exec.NewDirectedRelationshipIndexSeek(&cfg), true, nil
@@ -145,8 +157,10 @@ func tryBuildRelIndexChild(
 // chooseRelSeek picks the access path for a hop of type relType bound to
 // relVar: a property index covering a comparison of relVar in sel, else a
 // LOOKUP index for an unlabelled leaf.
-func chooseRelSeek(idxMgr *index.Manager, relVar, relType, leafLabel string, sel *ir.Selection, params map[string]expr.Value) (relSeekPlan, bool) {
+func chooseRelSeek(idxMgr *index.Manager, relVar, relType, leafLabel string, sel *ir.Selection, params map[string]expr.Value, hint *planHint) (relSeekPlan, bool) {
 	var lookup *relprop.Index
+	scanHint := hint != nil && hint.kind == hintScan
+	indexHint := hint != nil && hint.kind == hintIndex
 	for _, name := range idxMgr.ListIndexes() {
 		sub, err := idxMgr.GetIndex(name)
 		if err != nil {
@@ -161,14 +175,17 @@ func chooseRelSeek(idxMgr *index.Manager, relVar, relType, leafLabel string, sel
 			continue
 		}
 		t, prop := idx.BoundRelationship()
-		if t != relType {
+		if t != relType || scanHint || (indexHint && prop != hint.prop) {
 			continue
 		}
-		if p, ok := relPropertySeek(idx, name, relVar, prop, sel, params); ok {
+		if p, ok := relPropertySeek(idx, name, relVar, prop, sel, params, indexHint); ok {
 			return p, true
 		}
 	}
-	if lookup != nil && leafLabel == "" {
+	if indexHint {
+		return relSeekPlan{}, false
+	}
+	if lookup != nil && (leafLabel == "" || scanHint) {
 		return relSeekPlan{
 			idx:    lookup,
 			shape:  relScanType,
@@ -181,7 +198,7 @@ func chooseRelSeek(idxMgr *index.Manager, relVar, relType, leafLabel string, sel
 
 // relPropertySeek builds the seek of idx (named name, bound to prop) for the
 // comparisons of relVar.prop in sel, if any.
-func relPropertySeek(idx *relprop.Index, name, relVar, prop string, sel *ir.Selection, params map[string]expr.Value) (relSeekPlan, bool) {
+func relPropertySeek(idx *relprop.Index, name, relVar, prop string, sel *ir.Selection, params map[string]expr.Value, hinted bool) (relSeekPlan, bool) {
 	detail := fmt.Sprintf("%s(%s) %s", name, prop, relVar)
 	if np, ok := extractNumericRangePred(sel.PredicateExpr, relVar, params); ok && np.propKey == prop {
 		lo, hi := math.Inf(-1), math.Inf(1)
@@ -195,9 +212,9 @@ func relPropertySeek(idx *relprop.Index, name, relVar, prop string, sel *ir.Sele
 			return relSeekPlan{idx: idx, shape: relSeekEq, detail: detail,
 				fetch: func() []exec.RelIndexHit { return toRelHits(idx.SeekNumber(lo, nil)) }}, true
 		}
-		if idx.IndexKind() != relprop.KindBTree || !relRangeSelective(idx, func(budget uint64) (uint64, bool) {
+		if idx.IndexKind() != relprop.KindBTree || (!hinted && !relRangeSelective(idx, func(budget uint64) (uint64, bool) {
 			return idx.CountNumberRange(lo, hi, budget)
-		}) {
+		})) {
 			return relSeekPlan{}, false
 		}
 		return relSeekPlan{idx: idx, shape: relSeekRange, detail: detail,
@@ -220,7 +237,7 @@ func relPropertySeek(idx *relprop.Index, name, relVar, prop string, sel *ir.Sele
 		return relSeekPlan{}, false
 	}
 	open := !hasHi
-	if !relRangeSelective(idx, func(budget uint64) (uint64, bool) {
+	if !hinted && !relRangeSelective(idx, func(budget uint64) (uint64, bool) {
 		return idx.CountStringRange(lo, hi, open, budget)
 	}) {
 		return relSeekPlan{}, false

@@ -298,14 +298,15 @@ const (
 // nodeVar.prop of label, optionally restricted to the integer interval
 // [lo, hi] (ranged).
 type bsiAggShape struct {
-	idx    *bsi.Index
-	name   string
-	label  string
-	prop   string
-	kinds  []bsiAggKind
-	outs   []string
-	lo, hi int64
-	ranged bool
+	idx     *bsi.Index
+	name    string
+	label   string
+	prop    string
+	nodeVar string
+	kinds   []bsiAggKind
+	outs    []string
+	lo, hi  int64
+	ranged  bool
 }
 
 // matchBSIAggregation recognises the shape design §5.3 admits:
@@ -339,7 +340,7 @@ func matchBSIAggregation(p *ir.EagerAggregation, idxMgr *index.Manager, params m
 	if scan.Label == "" {
 		return bsiAggShape{}, false
 	}
-	shape := bsiAggShape{label: scan.Label, lo: math.MinInt64, hi: math.MaxInt64}
+	shape := bsiAggShape{label: scan.Label, nodeVar: scan.NodeVar, lo: math.MinInt64, hi: math.MaxInt64}
 	for _, a := range p.Aggregates {
 		if a.Distinct || a.SecondArgExpr != nil || a.ArgumentExpr == nil {
 			return bsiAggShape{}, false
@@ -597,7 +598,7 @@ func tryBuildBSIAggregation(
 		return nil, false, nil
 	}
 	shape, ok := matchBSIAggregation(p, idxMgr, params, bopts.pendingIdx)
-	if !ok {
+	if !ok || !bopts.hints.admitsIndex(shape.nodeVar, shape.label, shape.prop) {
 		return nil, false, nil
 	}
 	prev := bopts.bsiAggSkip
@@ -622,6 +623,7 @@ func tryBuildBSIAggregation(
 		width:   schemaWidth(schema),
 	}
 	bsiAggregationBuildCount.Add(1)
+	bopts.hints.claimIndex(shape.nodeVar, shape.label, shape.prop)
 	op := exec.NewNodeIndexAggregation(src, fallback, "index="+shape.name+" (bsi)").
 		AtSnapshot(bopts.idxSnap.proof, bopts.idxSnap.startTS)
 	return op, true, nil

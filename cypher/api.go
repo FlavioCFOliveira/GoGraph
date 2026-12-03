@@ -642,6 +642,10 @@ type buildOpts struct {
 	// pushdown with itself. The polarity is negative so every build path that
 	// never sets it keeps the pushdown.
 	labelCountPushdownDisabled bool
+	// hints is this build's planner-hint state (rmp #2165): which USING hints
+	// constrain the access paths, and which ones a path honoured. nil when the
+	// statement carries no hint, which every method accepts.
+	hints *hintState
 	// bsiAggSkip is the aggregation whose NodeIndexAggregation fallback is being
 	// built (rmp #3200): [tryBuildBSIAggregation] builds the ordinary pipeline for
 	// the same plan node and must not recognise it a second time.
@@ -968,6 +972,14 @@ type EngineOptions struct {
 	// (rmp #2166): the relationship-property seeks and the LOOKUP type scan. A
 	// relationship index is still maintained; only the planner stops using it.
 	DisableRelationshipIndexSeek bool
+
+	// HintsError turns an unfulfilled USING hint (rmp #2165) from a warning
+	// Notification into an error: an index hint no access path could honour
+	// fails with an error wrapping ErrHintedIndexNotFound, and a join hint the
+	// planner could not plan with one wrapping ErrJoinHintUnfulfillable. It is
+	// Neo4j's dbms.cypher.hints_error. A hint unusable by construction is an
+	// error wrapping ErrInvalidHint whatever this says.
+	HintsError bool
 
 	// DisablePrefixIndexSeek turns OFF the STARTS WITH prefix range seek (#2127)
 	// while leaving the rest of the range seek in place. When false (the default)
@@ -1687,6 +1699,8 @@ type Engine struct {
 	// relIndexSeekEnabled mirrors EngineOptions.DisableRelationshipIndexSeek,
 	// inverted (rmp #2166).
 	relIndexSeekEnabled bool
+	// hintsError mirrors EngineOptions.HintsError (rmp #2165).
+	hintsError bool
 	// relIndexBackfilledHookForTest is a TEST SEAM (rmp #2166, audit F5): when
 	// non-nil it runs after a relationship index's backfill and before its
 	// registration, with no schema gate held. Production never sets it.
@@ -2036,6 +2050,7 @@ func NewEngineWithOptions(g *lpg.Graph[string, float64], opts EngineOptions) *En
 		prefixSeekEnabled:      !opts.DisablePrefixIndexSeek,
 		indexSeekEnabled:       !opts.DisableIndexSeek,
 		relIndexSeekEnabled:    !opts.DisableRelationshipIndexSeek,
+		hintsError:             opts.HintsError,
 		bitmapIntersectEnabled: !opts.DisableBitmapIntersection,
 		minLabelScanEnabled:    !opts.DisableMinLabelScan,
 		expandIntoSeekEnabled:  !opts.DisableExpandIntoSeek,
@@ -2853,6 +2868,9 @@ func (e *Engine) runRead(ctx context.Context, query string, params map[string]ex
 	if entry.semaErr != nil {
 		return nil, entry.semaErr
 	}
+	if entry.hintErr != nil {
+		return nil, entry.hintErr
+	}
 
 	// ── 1a-1. EXPLAIN / PROFILE prefix (rmp #2721) ───────────────────────────
 	// Diverted HERE, before the write rejection below and before any build: an
@@ -2984,7 +3002,8 @@ func (e *Engine) runRead(ctx context.Context, query string, params map[string]ex
 	// wakes the vacuum when a departing reader lets the watermark advance. Same
 	// throttle, same convergence, none of it on the query.
 	func() {
-		op, cols, err := e.buildReadPhysical(ctx, entry, plan, params, queryReg, nil, snap, nil)
+		var hintNotes []Notification
+		op, cols, err := e.buildReadPhysicalNotes(ctx, entry, plan, params, queryReg, nil, snap, nil, &hintNotes)
 		if err != nil {
 			buildErr = err
 			return
@@ -2992,7 +3011,7 @@ func (e *Engine) runRead(ctx context.Context, query string, params map[string]ex
 		rs := exec.Run(ctx, op, cols)
 		r = newResultWithLimit(rs, cols, nil, nil, nil, e.maxResultRows, e.maxResultBytes)
 		r.globalMem = e.globalMem
-		r.notifications = entry.notifications
+		r.notifications = withHintNotes(entry.notifications, hintNotes)
 		r.materialize()
 	}()
 	if buildErr != nil {
@@ -3054,6 +3073,24 @@ func (e *Engine) buildReadPhysical(
 	prof *exec.Profiler,
 	snap *lpg.Snapshot,
 	estimates *planEstimateSink,
+) (exec.Operator, []string, error) {
+	return e.buildReadPhysicalNotes(ctx, entry, plan, params, queryReg, prof, snap, estimates, nil)
+}
+
+// buildReadPhysicalNotes is [Engine.buildReadPhysical] that also reports, into
+// notes when it is non-nil, the notifications of the statement's unfulfilled
+// USING hints (rmp #2165). Under EngineOptions.HintsError an unfulfilled hint
+// fails the build instead.
+func (e *Engine) buildReadPhysicalNotes(
+	ctx context.Context,
+	entry *planCacheEntry,
+	plan ir.LogicalPlan,
+	params map[string]expr.Value,
+	queryReg expr.FunctionRegistry,
+	prof *exec.Profiler,
+	snap *lpg.Snapshot,
+	estimates *planEstimateSink,
+	notes *[]Notification,
 ) (exec.Operator, []string, error) {
 	// EVERY read this build binds goes through rv, so the whole query observes
 	// ONE instant (rmp #2289). A nil snapshot yields a view of the current
@@ -3218,7 +3255,20 @@ func (e *Engine) buildReadPhysical(
 	if entry != nil && prof == nil && estimates == nil && len(bopts.reorderSwap) == 0 && len(bopts.anchorSwap) == 0 {
 		bopts.layoutMemo = &entry.layouts
 	}
+	if entry != nil {
+		bopts.hints = newHintState(entry.hints, entry.hintJoins)
+	}
 	op, cols, err := buildPlanEngine(plan, walker, labelSrc, queryReg, params, e.g.IndexManager(), e.procReg, bopts)
+	if err == nil && bopts.hints != nil {
+		hn, herr := bopts.hints.outcome(e.hintsError)
+		if herr != nil {
+			_ = op.Close()
+			return nil, nil, herr
+		}
+		if notes != nil {
+			*notes = hn
+		}
+	}
 	if err == nil && estimates != nil {
 		// A rendering build reads exact statistics populations through the
 		// collector's resolver, which DEMOTES an estimate rather than fail when the
@@ -3360,6 +3410,9 @@ func (e *Engine) profilePlanTree(ctx context.Context, query string, params map[s
 	}
 	if entry.semaErr != nil {
 		return exec.PlanNode{}, entry.semaErr
+	}
+	if entry.hintErr != nil {
+		return exec.PlanNode{}, entry.hintErr
 	}
 	if err := checkParamPresence(entry.paramRefs, params); err != nil {
 		return exec.PlanNode{}, err
@@ -3733,7 +3786,7 @@ func explainWithIndexesNode(
 			// seek does — both replace the Selection and its scan child — so it
 			// renders in the Selection's place (#2183).
 			opName = "NodeByIndexSeekSet"
-		} else if _, fired := tryBuildRangeSeekChild(sel, make(map[string]int), idxMgr, explainGraph, params, prefixSeek, true, nil, seekSnapshot{}); fired {
+		} else if _, fired := tryBuildRangeSeekChild(sel, make(map[string]int), idxMgr, explainGraph, params, prefixSeek, true, nil, seekSnapshot{}, nil); fired {
 			// A range seek REPLACES the scan child but the original Selection
 			// Filter is retained on top, so the node renders as Selection over
 			// NodeByIndexRangeScan (not subsumed like the equality seek).
@@ -5952,6 +6005,14 @@ type planCacheEntry struct {
 	// attached to every Result for this query (e.g. a Cartesian-product warning,
 	// #1483). nil when the query produces none.
 	notifications []Notification
+	// hints are the statement's validated USING hints (rmp #2165), and hintJoins
+	// the join Selections prepareHints built for its JOIN hints; nil when the
+	// statement carries none. Each build tracks which ones a path honoured.
+	hints     []planHint
+	hintJoins map[*ir.Selection]int
+	// hintErr is the statement's invalid-hint error (a *HintError wrapping
+	// ErrInvalidHint), returned when it runs, after any semantic error.
+	hintErr error
 	// reorderCandidates memoises the structurally-qualifying, ORDER-SAFE
 	// disjoint-component reorder points (#2091) — a pure function of the immutable
 	// plan, computed once at entry creation. The per-query read-path build applies
@@ -6318,6 +6379,18 @@ func (e *Engine) compilePlanCacheEntryContext(ctx context.Context, query string)
 	if err != nil {
 		return nil, fmt.Errorf("cypher: translate: %w", err)
 	}
+	// USING hints (rmp #2165): validated over the AST, then the plan is prepared
+	// so the hinted access paths can see their predicates. An invalid hint is the
+	// statement's error, surfaced when it runs, like a semantic error.
+	var hints []planHint
+	var hintJoins map[*ir.Selection]int
+	var hintErr error
+	if hs, herr := analyseHints(astNode); herr != nil {
+		hintErr = herr
+	} else if len(hs) > 0 && semaErr == nil {
+		hp := prepareHints(plan, hs)
+		plan, hints, hintJoins = hp.plan, hs, hp.joinSels
+	}
 	// Push a constant-bound key equality into the inner arm of an Apply so a key
 	// written as a bound variable — WITH 'x' AS k MATCH (n:L {p: k}) — reaches the
 	// index instead of a full label scan (#2182). Done here, once per cached plan,
@@ -6371,6 +6444,7 @@ func (e *Engine) compilePlanCacheEntryContext(ctx context.Context, query string)
 	}
 	entry := &planCacheEntry{
 		plan: plan, semaErr: semaErr, paramRefs: paramRefs, notifications: notifications,
+		hints: hints, hintJoins: hintJoins, hintErr: hintErr,
 		planMode:             planMode,
 		reorderCandidates:    reorderCandidates,
 		anchorSwapCandidates: anchorSwapCandidates, paramTypes: paramTypes,
@@ -8627,6 +8701,8 @@ type planGates struct {
 	// trustIndexSnapshot is the engine's rmp #2937 test seam
 	// ([Engine.trustIndexSnapshotForTest]) carried to the write-path build.
 	trustIndexSnapshot bool
+	// hints is the statement's planner-hint state (rmp #2165); nil when none.
+	hints *hintState
 }
 
 // buildPlanWithMutatorFull is the engine-internal variant of
@@ -8707,6 +8783,7 @@ func buildPlanWithMutatorFull(
 	// transaction started.
 	bopts.indexSeekEnabled = gates.indexSeek
 	bopts.pendingIdx = gates.pendingIdx
+	bopts.hints = gates.hints
 	// The snapshot proof (rmp #2937), from the view the label resolver reads
 	// through — the writing transaction's own view on the engine's write path. A
 	// caller-supplied resolver carries no view, and its build reads unguarded.
@@ -11760,6 +11837,13 @@ func buildOperatorRec(
 		return buildIndexSeekOperator(p, params, schema, idxMgr, labelSrc)
 
 	case *ir.Selection:
+		// A USING JOIN ON hint's join (rmp #2165): this Selection over a plain
+		// Apply was built by prepareHints to be joined on node identity.
+		if op, ok, err := tryBuildNodeHashJoin(p, walker, labelSrc, reg, params, schema, idxMgr, procReg, argByTag, bopts); err != nil {
+			return nil, err
+		} else if ok {
+			return op, nil
+		}
 		// Single-edge anchor swap (#2090): when this Selection is the top of a
 		// matched single-edge site (Selection[(to:L)] → Expand → NodeByLabelScan)
 		// whose Expand was chosen for an OUT-ward re-root by the count-store cost
@@ -15808,6 +15892,12 @@ func tryBuildIndexSeekFromSelection(
 	if err != nil || seekVal == nil {
 		return nil, false, err
 	}
+	// Planner hints (rmp #2165): USING SCAN forbids the seek; USING INDEX admits
+	// only its own label and property.
+	hint, _ := bopts.hints.indexHint(nodeVar)
+	if bopts.hints.forbidsIndex(nodeVar) || (hint != nil && hint.prop != propKey) {
+		return nil, false, nil
+	}
 	// No registered index covers this Selection at the current catalog epoch: no
 	// lookup below can succeed (rmp #3099).
 	if bopts.selectionUncovered(sel, idxMgr) {
@@ -15825,6 +15915,9 @@ func tryBuildIndexSeekFromSelection(
 		if i > 0 {
 			label = extra[i-1]
 		}
+		if hint != nil && hint.label != label {
+			continue
+		}
 		// The seek subsumes the Selection, so it has no residual value check: what it
 		// returns must be its reader's snapshot, which the guard proves after every
 		// lookup and falls back to when it cannot (rmp #2937). A guarded seek's label
@@ -15839,10 +15932,12 @@ func tryBuildIndexSeekFromSelection(
 		}
 		if op, ok := tryNamedHashSeek(idxMgr, label, propKey, seekVal, &guard, pending); ok {
 			schema[nodeVar] = schemaWidth(schema)
+			bopts.hints.claimIndex(nodeVar, label, propKey)
 			return op, true, nil
 		}
 		if op, ok := tryAnyHashSeek(idxMgr, label, propKey, seekVal, &guard, pending); ok {
 			schema[nodeVar] = schemaWidth(schema)
+			bopts.hints.claimIndex(nodeVar, label, propKey)
 			return op, true, nil
 		}
 	}
@@ -19994,6 +20089,14 @@ func tryBuildColumnarExpandFilterChain(
 	if !isScan {
 		return nil, false, nil
 	}
+	// A planner hint on the relationship or the leaf (rmp #2165) names an access
+	// path only the Selection build serves (the relationship index paths, the
+	// leaf's seeks); the columnar chain would bypass it.
+	for _, v := range [...]string{exp.RelVar, exp.FromVar} {
+		if h, _ := bopts.hints.leafHint(v); h != nil {
+			return nil, false, nil
+		}
+	}
 	// Pre-check against a hypothetical post-Expand schema that binds ONLY the two
 	// NODE variables — the scan source at column 0 and the far endpoint at column 3
 	// (Expand emits scanVar || __dup || rel || to). Omitting the relationship
@@ -22164,6 +22267,9 @@ func (e *Engine) runInTxAttempt(ctx context.Context, sess *lpg.Session[string, f
 	if entry.semaErr != nil {
 		return nil, entry.semaErr
 	}
+	if entry.hintErr != nil {
+		return nil, entry.hintErr
+	}
 
 	// EXPLAIN / PROFILE prefix (rmp #2721). Diverted here — before the schema
 	// hold, before txn.Store.Begin, and before any mutator exists — because an
@@ -22318,7 +22424,7 @@ func (e *Engine) runInTxAttempt(ctx context.Context, sess *lpg.Session[string, f
 				return sess.ApplyVersionedCtx(ctx, apply)
 			}
 			return e.g.ApplyVersionedCtx(ctx, apply)
-		}, touched, prof)
+		}, touched, prof, newHintState(entry.hints, entry.hintJoins))
 	if buildErr != nil {
 		if walTx != nil {
 			_ = walTx.Rollback()
@@ -22355,7 +22461,7 @@ func (e *Engine) runInTxAttempt(ctx context.Context, sess *lpg.Session[string, f
 	if r != nil && entry.planMode == parser.PlanModeProfile {
 		// The plan-time advisories every prefixed statement carries; see
 		// [Engine.runPlanPrefixed], which attaches them for every other prefix.
-		r.notifications = entry.notifications
+		r.notifications = withHintNotes(entry.notifications, r.notifications)
 	}
 	return r, nil
 }
@@ -22478,7 +22584,9 @@ func (e *Engine) execUnderBarrier(
 	applyFn func(func(lpg.WriteTx) error) error,
 	touched *touchedNodes,
 	prof *exec.Profiler,
+	hints *hintState,
 ) (r *Result, buildErr error) {
+	var hintNotes []Notification
 	// The bracket's own error is captured, not discarded (rmp #2306). It used to be
 	// `_ =` because the closure always returned nil and the bracket itself could not
 	// fail — every statement error travelled out through r or buildErr instead. That
@@ -22580,8 +22688,15 @@ func (e *Engine) execUnderBarrier(
 				minLabelScan: e.minLabelScanEnabled, bitmapIntersect: e.bitmapIntersectEnabled,
 				hashJoin: e.hashJoinEnabled, indexSeek: e.indexSeekEnabled,
 				pendingIdx:         mutatorIndexDelta(mutator, plan),
-				trustIndexSnapshot: e.trustIndexSnapshotForTest},
+				trustIndexSnapshot: e.trustIndexSnapshotForTest,
+				hints:              hints},
 			&evals, prof)
+		if berr == nil && hints != nil {
+			// The statement's unfulfilled USING hints (rmp #2165).
+			if hintNotes, berr = hints.outcome(e.hintsError); berr != nil {
+				_ = op.Close()
+			}
+		}
 		if berr != nil {
 			buildErr = berr
 			if commit {
@@ -22647,6 +22762,9 @@ func (e *Engine) execUnderBarrier(
 		// opened before calling us. Reported as the build error so the statement fails
 		// rather than returning a nil Result with a nil error.
 		return nil, bracketErr
+	}
+	if r != nil && len(hintNotes) > 0 {
+		r.notifications = hintNotes
 	}
 	return r, buildErr
 }
