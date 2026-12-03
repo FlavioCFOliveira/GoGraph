@@ -214,6 +214,11 @@ const (
 	OpRemoveEdgeLabel
 	OpSetEdgeProperty
 	OpDelEdgeProperty
+	// OpRemoveEdge reports that one or more relationship instances stored from
+	// Node to Dst were removed (rmp #2166). It carries no handle: a relationship
+	// index re-resolves every instance of the pair from the committed state,
+	// which is exact for parallel edges and idempotent on a replay.
+	OpRemoveEdge
 )
 
 // Change describes a single mutation observed by the [Manager].
@@ -249,7 +254,7 @@ type Change struct {
 // IsEdgeChange reports whether the change concerns an edge.
 func (c Change) IsEdgeChange() bool {
 	switch c.Op {
-	case OpAddEdgeLabel, OpRemoveEdgeLabel, OpSetEdgeProperty, OpDelEdgeProperty:
+	case OpAddEdgeLabel, OpRemoveEdgeLabel, OpSetEdgeProperty, OpDelEdgeProperty, OpRemoveEdge:
 		return true
 	}
 	return false
@@ -274,6 +279,10 @@ type Manager struct {
 	// answer without taking mu. It is read on the raw lpg write path, once per
 	// mutation, which is why it is an atomic and not a lock (rmp #2848).
 	active atomic.Int64
+	// edgeActive counts the registered subscribers that consume relationship
+	// changes ([EdgeConsumer]) plus the relationship-index builds in flight,
+	// republished with active; see [Manager.EdgeActive] (rmp #2166).
+	edgeActive atomic.Int64
 	// drainedThrough is the highest commit timestamp whose changes have been
 	// fanned out, or [DrainedUnknown] once a change has arrived with no
 	// timestamp; applying counts the state-resolved deliveries in progress. See
@@ -432,6 +441,37 @@ func (m *Manager) DescribesSnapshot(startTS uint64) bool {
 // exclusively.
 func (m *Manager) publishActiveLocked() {
 	m.active.Store(int64(len(m.indexes) + len(m.builds)))
+	var edges int64
+	for _, sub := range m.indexes {
+		if ec, ok := sub.(EdgeConsumer); ok && ec.ConsumesEdgeChanges() {
+			edges++
+		}
+	}
+	for _, b := range m.builds {
+		if b.edges {
+			edges++
+		}
+	}
+	m.edgeActive.Store(edges)
+}
+
+// EdgeConsumer is implemented by a subscriber that is maintained from
+// RELATIONSHIP changes (a relationship index, rmp #2166). While one is
+// registered, or one is being built, [Manager.EdgeActive] reports true and the
+// graph's raw edge mutators — which deliver no change — refuse to write.
+type EdgeConsumer interface {
+	ConsumesEdgeChanges() bool
+}
+
+// EdgeActive reports whether an index that consumes relationship changes is
+// registered or being built. Like [Manager.Active] it reads one atomic, is safe
+// for concurrent use, and is false on a nil Manager. The graph's raw edge
+// mutators ask it before they write (rmp #2166, audit F4).
+func (m *Manager) EdgeActive() bool {
+	if m == nil {
+		return false
+	}
+	return m.edgeActive.Load() > 0
 }
 
 // Active reports whether at least one index is registered or being built. It is
@@ -633,6 +673,13 @@ func (m *Manager) Concerns(changes []Change) bool {
 		c := changes[k]
 		if len(m.builds) > 0 && !c.IsEdgeChange() {
 			return true
+		}
+		if c.IsEdgeChange() && m.edgeActive.Load() > 0 {
+			for _, b := range m.builds {
+				if b.edges {
+					return true // a relationship-index build records every one
+				}
+			}
 		}
 		for _, sub := range m.indexes {
 			if f, ok := sub.(ChangeFilter); ok {

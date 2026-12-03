@@ -789,6 +789,20 @@ func Decode(payload []byte) (Op, error) {
 	return decodeWith(payload, true)
 }
 
+// checkIndexKind refuses a CREATE INDEX record whose kind this build does not
+// know (audit F6 of rmp #2166). The refusal is [ErrUnsupportedRecordVersion],
+// fail-stop on open: an unknown kind must never be read as some other index.
+func checkIndexKind(op Op, err error) (Op, error) {
+	if err != nil || op.Kind != txn.OpCreateIndex || len(op.Body) == 0 {
+		return op, err
+	}
+	if k := txn.IndexKind(op.Body[0]); k > txn.IndexKindRelLookup {
+		metrics.IncCounter("store.recovery.Decode.errors", 1)
+		return Op{}, fmt.Errorf("%w: unknown index kind %d", ErrUnsupportedRecordVersion, k)
+	}
+	return op, nil
+}
+
 // decodeWith is [Decode] with the [txn.OpRecordV4] marker optionally refused.
 // acceptV4=false reproduces the dispatch of every build that predates the
 // marker (rmp #2202), which refuses it through the default branch below; the
@@ -803,11 +817,11 @@ func decodeWith(payload []byte, acceptV4 bool) (Op, error) {
 		// Byte-identical to v3 apart from the marker, so it is decoded AS v3:
 		// every consumer downstream sees an ordinary v3 op. The marker exists
 		// only to make older builds refuse the frame.
-		return decodeV3(payload)
+		return checkIndexKind(decodeV3(payload))
 	}
 	switch payload[0] {
 	case txn.OpRecordV3:
-		return decodeV3(payload)
+		return checkIndexKind(decodeV3(payload))
 	case txn.OpRecordV2:
 		return decodeV2(payload)
 	case wal.ControlRecordTag:

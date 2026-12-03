@@ -123,9 +123,16 @@ package index
 import (
 	"fmt"
 	"sync"
+
+	"github.com/FlavioCFOliveira/GoGraph/graph"
 )
 
 // MaxBuildLogChanges bounds the number of changes one [BuildLog] retains.
+//
+// For a relationship-index build ([Manager.BeginEdgeBuild]) it bounds the
+// number of distinct relationship PAIRS recorded: the log keeps one record per
+// pair, the latest, so repeated writes to one pair cost one record however many
+// there are (re-audit R2 of rmp #2166).
 //
 // The bound is required rather than defensive: without it a sustained write
 // workload concurrent with a long build would grow the log without limit. A
@@ -208,8 +215,20 @@ type BuildLog struct {
 	bound   bool
 	labelID uint32
 	propID  uint32
-	changes []recordedChange
-	mu      sync.Mutex
+	// edges marks the log of a relationship-index build ([Manager.BeginEdgeBuild],
+	// rmp #2166): it records RELATIONSHIP changes only, each resolved by
+	// edgeResolve from the delivering commit's [NodeState] when it carries one.
+	edges       bool
+	edgeResolve func(c Change, st NodeState) any
+	// edgeSlot maps an unordered relationship pair to the position of its ONE
+	// record in changes (re-audit R2 of rmp #2166). A relationship index replays
+	// a pair by re-reconciling it, last writer wins, and the commit-apply shard
+	// locks order every commit on one pair (audit F1), so only the latest record
+	// of a pair matters: keeping one per pair bounds the log by the number of
+	// distinct pairs written during the build, whatever their write count.
+	edgeSlot map[[2]graph.NodeID]int
+	changes  []recordedChange
+	mu       sync.Mutex
 	// overflowed latches once more than MaxBuildLogChanges changes have been
 	// offered. Once set, the log is no longer a complete account of the window
 	// and FinishBuild refuses to register anything built against it.
@@ -243,12 +262,54 @@ func (b *BuildLog) recordBatchInState(changes []Change, st NodeState) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for k := range changes {
+		if b.edges {
+			b.appendEdgeInStateLocked(changes[k], st)
+			continue
+		}
 		if !b.bound || st == nil {
 			b.appendLocked(changes[k])
 			continue
 		}
 		b.appendInStateLocked(changes[k], st)
 	}
+}
+
+// appendEdgeInStateLocked records a relationship change for an edge build,
+// resolved by edgeResolve from st, the committed state of the delivering commit
+// (rmp #2931). A nil st records the change unresolved; its replay then reads
+// the present.
+func (b *BuildLog) appendEdgeInStateLocked(c Change, st NodeState) {
+	if !c.IsEdgeChange() || b.overflowed {
+		return
+	}
+	r := recordedChange{Change: c}
+	if st != nil && b.edgeResolve != nil {
+		r.current = b.edgeResolve(c, st)
+	}
+	b.putEdgeLocked(&r)
+}
+
+// putEdgeLocked stores r as the single record of its unordered pair, replacing
+// an earlier one (see [BuildLog.edgeSlot]); the cap then counts distinct pairs.
+func (b *BuildLog) putEdgeLocked(r *recordedChange) {
+	k := [2]graph.NodeID{r.Node, r.Dst}
+	if k[1] < k[0] {
+		k[0], k[1] = k[1], k[0]
+	}
+	if i, ok := b.edgeSlot[k]; ok {
+		b.changes[i] = *r
+		return
+	}
+	if len(b.changes) >= MaxBuildLogChanges {
+		b.overflowed = true
+		b.changes, b.edgeSlot = nil, nil
+		return
+	}
+	if b.edgeSlot == nil {
+		b.edgeSlot = make(map[[2]graph.NodeID]int)
+	}
+	b.edgeSlot[k] = len(b.changes)
+	b.changes = append(b.changes, *r)
 }
 
 // appendInStateLocked is [BuildLog.appendLocked] resolving from st. A change that
@@ -286,6 +347,14 @@ func (b *BuildLog) appendInStateLocked(c Change, st NodeState) {
 // resolver calls — to no end, which is why the resolver runs only after both
 // guards.
 func (b *BuildLog) appendLocked(c Change) {
+	if b.edges {
+		// A relationship index consumes relationship changes only, one record
+		// per pair (see [BuildLog.edgeSlot]).
+		if c.IsEdgeChange() && !b.overflowed {
+			b.putEdgeLocked(&recordedChange{Change: c})
+		}
+		return
+	}
 	if b.overflowed {
 		return
 	}
@@ -380,6 +449,23 @@ func (m *Manager) BeginBoundBuild(resolve BuildResolver, labelID, propID uint32)
 	return b
 }
 
+// BeginEdgeBuild is [Manager.BeginBuild] for a relationship index (rmp #2166).
+// The log records RELATIONSHIP changes only — and, while it is in flight,
+// [Manager.Concerns] keeps every batch that carries one — resolving each change
+// delivered through [Manager.ApplyBatchInState] with resolveInState, which
+// captures what the index needs from the committed state the delivery carries.
+// [Manager.FinishBuild] replays the captured value through
+// [ResolvedApplier.ApplyResolved]. While it is in flight [Manager.EdgeActive]
+// reports true.
+func (m *Manager) BeginEdgeBuild(resolveInState func(c Change, st NodeState) any) *BuildLog {
+	b := &BuildLog{edges: true, edgeResolve: resolveInState}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.builds = append(m.builds, b)
+	m.publishActiveLocked()
+	return b
+}
+
 // AbandonBuild retires l without registering anything, discarding the recording.
 // It is idempotent and safe on a log [Manager.FinishBuild] has already retired,
 // so it can be deferred unconditionally at the point the build starts.
@@ -433,7 +519,7 @@ func (m *Manager) FinishBuild(l *BuildLog, fn func(reg RegisterFunc) error) erro
 	// exclusive hold excludes, so no goroutine can be inside record while this
 	// runs and l.mu is uncontended.
 	l.mu.Lock()
-	overflowed, recorded, resolved := l.overflowed, l.changes, l.resolve != nil
+	overflowed, recorded, resolved := l.overflowed, l.changes, l.resolve != nil || l.edgeResolve != nil
 	l.changes = nil
 	l.mu.Unlock()
 

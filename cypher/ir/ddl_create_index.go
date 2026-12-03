@@ -10,6 +10,20 @@ const (
 	IndexTypeHash IndexType = iota
 	// IndexTypeBTree is a B-tree range-capable index.
 	IndexTypeBTree
+	// IndexTypeLookup is the relationship-type (LOOKUP) index over every
+	// relationship type (rmp #2166): CREATE LOOKUP INDEX … ON EACH type(r).
+	IndexTypeLookup
+)
+
+// EntityType names what an index covers (rmp #2166).
+type EntityType uint8
+
+const (
+	// EntityNode is a node-label index; the zero value, so every CreateIndex
+	// built before EntityType existed is a node index.
+	EntityNode EntityType = iota
+	// EntityRelationship is a relationship-type index.
+	EntityRelationship
 )
 
 // CreateIndex is a DDL plan node representing a Cypher CREATE INDEX statement.
@@ -22,7 +36,10 @@ type CreateIndex struct {
 	Label string
 	// Property is the node property key indexed.
 	Property string
-	// Type is the backing index kind (hash or btree).
+	// Entity is what the index covers. For EntityRelationship, Label holds the
+	// relationship type, and Property is empty for an IndexTypeLookup index.
+	Entity EntityType
+	// Type is the backing index kind (hash, btree or lookup).
 	Type IndexType
 	// IfNotExists suppresses ErrIndexExists when the index already exists.
 	IfNotExists bool

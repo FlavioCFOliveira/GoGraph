@@ -146,6 +146,12 @@ var dbHitsCensus = map[string]struct {
 	// ── UNKNOWN: reads storage, counts nothing ─────────────────────────────────
 	"ExpandIntersect":     {classUnknown, "walks two CSR ranges and intersects them"},
 	"IndexNestedLoopJoin": {classUnknown, "seeks the index once per outer row"},
+	// rmp #2166: an index posting per candidate, but on a failed snapshot proof
+	// the rows come from the unrendered scan-plus-expand fallback, whose reads
+	// the node does not see; no single figure is right for both arms.
+	"DirectedRelationshipIndexSeek":        {classUnknown, "index postings, or the fallback scan-plus-expand on a failed snapshot proof"},
+	"DirectedRelationshipIndexSeekByRange": {classUnknown, "as DirectedRelationshipIndexSeek"},
+	"DirectedRelationshipTypeScan":         {classUnknown, "as DirectedRelationshipIndexSeek"},
 
 	// ── UNKNOWN: holds a caller-supplied expression closure ────────────────────
 	"Filter":           {classUnknown, "predFn may be a pattern predicate, which walks adjacency"},

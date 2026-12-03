@@ -160,6 +160,14 @@ func commitApplyShards(buf *exec.IndexBuffer, nodes lpg.CommitNodes) uint64 {
 		if !lastPrivate {
 			shards |= 1 << lpg.CommitApplyShard(c.Node)
 		}
+		// A relationship change is reconciled by a relationship index over BOTH
+		// orientations of its (Node, Dst) pair (rmp #2166, relprop.Index), so the
+		// end node's shard is locked too: every commit that reconciles one
+		// unordered pair then holds both shards, they serialise, and the later
+		// one's snapshot contains the earlier one's stamped commit (audit F1).
+		if c.IsEdgeChange() && c.Dst != c.Node && !nodes.Private(c.Dst) {
+			shards |= 1 << lpg.CommitApplyShard(c.Dst)
+		}
 	}
 	return shards
 }

@@ -90,6 +90,7 @@ func checkSchemaIdentifier(kind, what, id string) error {
 func IsDDL(query string) bool {
 	stmt := trimLeadingComments(query)
 	return hasPrefixFold(stmt, "CREATE INDEX") ||
+		hasPrefixFold(stmt, "CREATE LOOKUP INDEX") ||
 		hasPrefixFold(stmt, "DROP INDEX") ||
 		hasPrefixFold(stmt, "CREATE CONSTRAINT") ||
 		hasPrefixFold(stmt, "DROP CONSTRAINT") ||
@@ -215,6 +216,8 @@ func ParseDDL(query string) (LogicalPlan, error) {
 	switch {
 	case strings.HasPrefix(upper, "CREATE INDEX"):
 		return parseCreateIndex(stmt)
+	case strings.HasPrefix(upper, "CREATE LOOKUP INDEX"):
+		return parseCreateLookupIndex(stmt)
 	case strings.HasPrefix(upper, "DROP INDEX"):
 		return parseDropIndex(stmt)
 	case strings.HasPrefix(upper, "CREATE CONSTRAINT"):
@@ -665,8 +668,15 @@ func parseCreateIndex(query string) (*CreateIndex, error) {
 		return nil, err
 	}
 
-	label, err := parseNodePattern(r.tokens, &r.pos)
-	if err != nil {
+	// FOR ()-[r:TYPE]-() (rmp #2166) or FOR (n:Label).
+	entity := EntityNode
+	var label string
+	if isRelPatternStart(r) {
+		entity = EntityRelationship
+		if label, err = parseRelPattern(r, true); err != nil {
+			return nil, fmt.Errorf("ir: CREATE INDEX %q: %w", name, err)
+		}
+	} else if label, err = parseNodePattern(r.tokens, &r.pos); err != nil {
 		return nil, fmt.Errorf("ir: CREATE INDEX %q: %w", name, err)
 	}
 
@@ -689,6 +699,9 @@ func parseCreateIndex(query string) (*CreateIndex, error) {
 		if idxType == IndexTypeBTree {
 			suffix = "btree"
 		}
+		if entity == EntityRelationship {
+			suffix = "rel_" + suffix
+		}
 		name = strings.ToLower(label) + "_" + strings.ToLower(propKey) + "_" + suffix
 	}
 
@@ -700,7 +713,167 @@ func parseCreateIndex(query string) (*CreateIndex, error) {
 		}
 	}
 
-	return NewCreateIndex(name, label, propKey, idxType, ifNotExists), nil
+	ci := NewCreateIndex(name, label, propKey, idxType, ifNotExists)
+	ci.Entity = entity
+	return ci, nil
+}
+
+// isRelPatternStart reports whether the reader is at "()" — the anonymous start
+// node of a relationship pattern ()-[r:T]-().
+func isRelPatternStart(r *tokenReader) bool {
+	t0, ok0 := tokAt(r.tokens, r.pos)
+	t1, ok1 := tokAt(r.tokens, r.pos+1)
+	return ok0 && ok1 && t0 == "(" && t1 == ")"
+}
+
+// parseRelPattern parses the relationship pattern of an index DDL:
+//
+//	()-[r:TYPE]-()   ()-[r:TYPE]->()   ()<-[r:TYPE]-()      (typed)
+//	()-[r]-()        ()-[r]->()        ()<-[r]-()           (untyped, lookup)
+//
+// up to (excluding) the ON keyword, and returns the type ("" when untyped).
+// Direction is accepted and ignored, as Neo4j does. The tokenizer does not
+// split '[', ']', '-', '<' or '>', so the pattern's tokens are re-joined and
+// walked here; a backtick-quoted type keeps its quotes until [unquoteIdent].
+func parseRelPattern(r *tokenReader, typed bool) (string, error) {
+	var b strings.Builder
+	for {
+		t, ok := tokAt(r.tokens, r.pos)
+		if !ok {
+			return "", fmt.Errorf("expected ON after the relationship pattern")
+		}
+		if strings.EqualFold(t, "ON") {
+			break
+		}
+		b.WriteString(t)
+		r.pos++
+	}
+	pat := b.String()
+	rest, ok := strings.CutPrefix(pat, "()")
+	if !ok {
+		return "", fmt.Errorf("expected relationship pattern ()-[r:TYPE]-(), got %q", pat)
+	}
+	switch {
+	case strings.HasPrefix(rest, "<-["):
+		rest = rest[3:]
+	case strings.HasPrefix(rest, "-["):
+		rest = rest[2:]
+	default:
+		return "", fmt.Errorf("expected relationship pattern ()-[r:TYPE]-(), got %q", pat)
+	}
+	var tail string
+	switch {
+	case strings.HasSuffix(rest, "]->()"):
+		rest, tail = rest[:len(rest)-5], "]->()"
+	case strings.HasSuffix(rest, "]-()"):
+		rest, tail = rest[:len(rest)-4], "]-()"
+	default:
+		return "", fmt.Errorf("expected relationship pattern ()-[r:TYPE]-(), got %q", pat)
+	}
+	if tail == "]->()" && strings.HasPrefix(pat, "()<-") {
+		return "", fmt.Errorf("a relationship pattern cannot point both ways: %q", pat)
+	}
+	variable, relType, hasType := cutUnquoted(rest, ':')
+	if variable == "" {
+		return "", fmt.Errorf("the relationship pattern needs a variable, got %q", pat)
+	}
+	if !typed {
+		if hasType {
+			return "", fmt.Errorf("a LOOKUP index covers every relationship type; write ()-[r]-(), got %q", pat)
+		}
+		return "", nil
+	}
+	if !hasType || relType == "" {
+		return "", fmt.Errorf("expected a relationship type in ()-[r:TYPE]-(), got %q", pat)
+	}
+	if strings.ContainsAny(relType, "|:&") && !strings.ContainsRune(relType, '`') {
+		return "", fmt.Errorf("an index covers one relationship type, got %q", relType)
+	}
+	return unquoteIdent(relType)
+}
+
+// cutUnquoted is strings.Cut on the first sep outside a backtick-quoted run.
+func cutUnquoted(s string, sep byte) (before, after string, found bool) {
+	inQuote := false
+	for i := 0; i < len(s); i++ {
+		switch {
+		case s[i] == '`':
+			inQuote = !inQuote
+		case s[i] == sep && !inQuote:
+			return s[:i], s[i+1:], true
+		}
+	}
+	return s, "", false
+}
+
+// parseCreateLookupIndex parses the relationship-type index (rmp #2166):
+//
+//	CREATE LOOKUP INDEX [name] [IF NOT EXISTS] FOR ()-[r]-() ON [EACH] type(r)
+//
+// (Neo4j Cypher Manual 5, indexes/syntax). The node form, FOR (n) ON EACH
+// labels(n), is rejected: GoGraph's node-label index is built in and always on.
+func parseCreateLookupIndex(query string) (*CreateIndex, error) {
+	r := newTokenReader(query)
+	for _, kw := range []string{"CREATE", "LOOKUP", "INDEX"} {
+		if err := r.expectU(kw); err != nil {
+			return nil, err
+		}
+	}
+	ifNotExists, err := parseIfNotExists(r)
+	if err != nil {
+		return nil, err
+	}
+	name := ""
+	if kw := r.peekUpper(); kw != "FOR" && kw != "IF" {
+		if name, err = unquoteIdent(r.consume()); err != nil {
+			return nil, err
+		}
+		if err := checkReservedIndexName("CREATE LOOKUP INDEX", name); err != nil {
+			return nil, err
+		}
+	}
+	if !ifNotExists {
+		if ifNotExists, err = parseIfNotExists(r); err != nil {
+			return nil, err
+		}
+	}
+	if err := r.expectU("FOR"); err != nil {
+		return nil, err
+	}
+	if !isRelPatternStart(r) {
+		return nil, fmt.Errorf("ir: CREATE LOOKUP INDEX: only the relationship form FOR ()-[r]-() ON EACH type(r) is supported; the node-label lookup index is built in")
+	}
+	if _, err := parseRelPattern(r, false); err != nil {
+		return nil, fmt.Errorf("ir: CREATE LOOKUP INDEX: %w", err)
+	}
+	if err := r.expectU("ON"); err != nil {
+		return nil, err
+	}
+	if r.peekUpper() == "EACH" {
+		r.consume()
+	}
+	fn := r.consume()
+	if !strings.EqualFold(fn, "type") {
+		return nil, fmt.Errorf("ir: CREATE LOOKUP INDEX: expected type(r), got %q", fn)
+	}
+	for _, want := range []string{"(", "", ")"} {
+		t := r.consume()
+		if want != "" && t != want {
+			return nil, fmt.Errorf("ir: CREATE LOOKUP INDEX: expected type(r), got %q", t)
+		}
+	}
+	if t := r.peek(); t != "" && t != ";" {
+		return nil, fmt.Errorf("ir: CREATE LOOKUP INDEX: unexpected %q", t)
+	}
+	if name == "" {
+		name = "rel_type_lookup"
+	}
+	if err := checkSchemaIdentifier("CREATE LOOKUP INDEX", "name", name); err != nil {
+		return nil, err
+	}
+	ci := NewCreateIndex(name, "", "", IndexTypeLookup, ifNotExists)
+	ci.Entity = EntityRelationship
+	return ci, nil
 }
 
 // parseIfNotExists consumes "IF NOT EXISTS" when present and returns true.

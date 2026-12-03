@@ -155,3 +155,59 @@ func TestDecodeConstraintBody_TypedTruncated(t *testing.T) {
 		t.Fatalf("got %+v %v", rec, ok)
 	}
 }
+
+// TestOpRecordV4_RelationshipIndexRefusedByPredatingReader: a relationship
+// index definition (rmp #2166) is replayed by this build and refused by one
+// that predates the marker, which would read it as a node btree.
+func TestOpRecordV4_RelationshipIndexRefusedByPredatingReader(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	w, err := wal.Open(filepath.Join(dir, "wal"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := lpg.New[string, float64](adjlist.Config{})
+	store := txn.NewStoreWithOptions[string, float64](g, w, txn.Options[string, float64]{
+		Codec: txn.NewStringCodec(), WeightCodec: txn.NewFloat64WeightCodec(),
+	})
+	tx := store.Begin()
+	if err := tx.CreateIndex(txn.IndexKindRelBTree, "T", "w", "tw"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	res, err := Open[string, float64](dir, v4Opts())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if len(res.Indexes) != 1 || res.Indexes[0].Kind != txn.IndexKindRelBTree || res.Indexes[0].Label != "T" {
+		t.Fatalf("recovered indexes %+v", res.Indexes)
+	}
+	ctx := context.WithValue(context.Background(), rejectOpRecordV4Key{}, true)
+	if _, err := OpenCtx[string, float64](ctx, dir, v4Opts()); !errors.Is(err, ErrUnsupportedRecordVersion) || !tailErrIsOpenFatal(err) {
+		t.Fatalf("predating reader: got %v, want a fail-stop ErrUnsupportedRecordVersion", err)
+	}
+}
+
+// TestDecode_UnknownIndexKindRefused (audit F6 of rmp #2166): a CREATE INDEX
+// record of a kind this build does not know is refused fail-stop, never read as
+// some other index.
+func TestDecode_UnknownIndexKindRefused(t *testing.T) {
+	t.Parallel()
+	body := []byte{byte(txn.IndexKindRelLookup) + 1, 1, 0, 'i', 0, 0, 0, 0}
+	for _, marker := range []byte{txn.OpRecordV3, txn.OpRecordV4} {
+		payload := append([]byte{marker, byte(txn.OpCreateIndex), 1, 0, 0, 0, 0, 0, 0, 0}, body...)
+		_, err := Decode(payload)
+		if !errors.Is(err, ErrUnsupportedRecordVersion) || !tailErrIsOpenFatal(err) {
+			t.Errorf("marker %#x: got %v, want a fail-stop ErrUnsupportedRecordVersion", marker, err)
+		}
+	}
+	ok := append([]byte{txn.OpRecordV4, byte(txn.OpCreateIndex), 1, 0, 0, 0, 0, 0, 0, 0}, byte(txn.IndexKindRelLookup), 1, 0, 'i', 0, 0, 0, 0)
+	if _, err := Decode(ok); err != nil {
+		t.Fatalf("a known kind was refused: %v", err)
+	}
+}

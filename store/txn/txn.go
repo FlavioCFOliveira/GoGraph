@@ -400,6 +400,15 @@ const (
 	IndexKindHash IndexKind = iota
 	// IndexKindBTree is a B-tree range index.
 	IndexKindBTree
+	// IndexKindRelHash is a relationship-property index served by equality
+	// (rmp #2166). For it Label holds the relationship type.
+	IndexKindRelHash
+	// IndexKindRelBTree is a relationship-property index served by equality
+	// and range (rmp #2166).
+	IndexKindRelBTree
+	// IndexKindRelLookup is the relationship-type (LOOKUP) index over every
+	// relationship type (rmp #2166); Label and property are empty.
+	IndexKindRelLookup
 )
 
 // Op-record version markers. The marker is a single byte written at
@@ -2869,10 +2878,17 @@ func appendOpConstraintBody[N comparable, W any](buf []byte, op Op[N, W]) ([]byt
 }
 
 // opRecordMarker returns the op-record marker a frame of op carries:
-// [OpRecordV4] for a schema record an older build would misread (rmp #2202),
+// [OpRecordV4] for a schema record an older build would misread (rmp #2202,
+// rmp #2166),
 // [OpRecordV3] for everything else. See [OpRecordV4].
 func opRecordMarker[N comparable, W any](op *Op[N, W]) uint8 {
 	if (op.Kind == OpCreateConstraint || op.Kind == OpDropConstraint) && op.ConstraintKind == ConstraintPropertyType {
+		return OpRecordV4
+	}
+	// An index kind above IndexKindBTree (rmp #2166) would read as a node btree
+	// in an older build, whose IndexDefsFromRecovery maps every non-hash kind to
+	// one.
+	if op.Kind == OpCreateIndex && op.IndexKind > IndexKindBTree {
 		return OpRecordV4
 	}
 	return OpRecordV3

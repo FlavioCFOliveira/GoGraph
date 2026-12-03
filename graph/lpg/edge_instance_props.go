@@ -42,6 +42,9 @@ type edgeInstancePropShard struct {
 // transaction holds an uncommitted write on the instance's per-ordinal properties. The refusal is retryable. See
 // [ErrDirectWriteConflict].
 func (g *Graph[N, W]) SetEdgePropertyAt(src, dst N, idx int64, key string, value PropertyValue) error {
+	if err := g.refuseIndexedRawEdgeWrite(); err != nil {
+		return err
+	}
 	if err := CheckToken("property key", key); err != nil {
 		return err
 	}

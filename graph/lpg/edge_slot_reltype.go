@@ -271,6 +271,9 @@ func (g *Graph[N, W]) ForEachPairOverflowRelTypeByID(srcID, dstID graph.NodeID, 
 // another transaction holds an uncommitted write on src's adjacency or the
 // pair's overflow relationship types. The refusal is retryable.
 func (g *Graph[N, W]) SetEdgeRelTypeAtSlotByID(srcID, dstID graph.NodeID, ordinal int, name string) (bool, error) {
+	if err := g.refuseIndexedRawEdgeWrite(); err != nil {
+		return false, err
+	}
 	if err := CheckToken("relationship type", name); err != nil {
 		return false, err
 	}
@@ -377,6 +380,9 @@ func (g *Graph[N, W]) setSlotRelTypeLocked(k edgeKey, ordinal int, lid LabelID, 
 // another transaction holds an uncommitted write on the pair's overflow
 // relationship types. The refusal is retryable.
 func (g *Graph[N, W]) AddEdgeRelTypeOverflowByID(srcID, dstID graph.NodeID, name string) (bool, error) {
+	if err := g.refuseIndexedRawEdgeWrite(); err != nil {
+		return false, err
+	}
 	if err := CheckToken("relationship type", name); err != nil {
 		return false, err
 	}

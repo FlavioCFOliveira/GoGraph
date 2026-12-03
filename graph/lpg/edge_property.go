@@ -62,6 +62,9 @@ import (
 // transaction holds an uncommitted write on src's adjacency entry. The refusal is retryable. See
 // [ErrDirectWriteConflict].
 func (g *Graph[N, W]) SetEdgeProperty(src, dst N, key string, value PropertyValue) error {
+	if err := g.refuseIndexedRawEdgeWrite(); err != nil {
+		return err
+	}
 	if err := CheckToken("property key", key); err != nil {
 		return err
 	}
@@ -420,6 +423,9 @@ func (g *Graph[N, W]) EdgeHasPropertyAsOf(src, dst N, key string, snap *Snapshot
 // transaction holds an uncommitted write on src's adjacency entry. The refusal is retryable. See
 // [ErrDirectWriteConflict].
 func (g *Graph[N, W]) DelEdgeProperty(src, dst N, key string) error {
+	if err := g.refuseIndexedRawEdgeWrite(); err != nil {
+		return err
+	}
 	if err := CheckToken("property key", key); err != nil {
 		return err
 	}

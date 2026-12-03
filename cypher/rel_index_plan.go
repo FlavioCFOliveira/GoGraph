@@ -1,0 +1,261 @@
+package cypher
+
+// rel_index_plan.go — the planner's relationship index access paths (rmp
+// #2166, docs/design-schema-indexes-376.md §6.4).
+//
+// The shape served is one directed hop whose start node is the plan's first
+// leaf:
+//
+//	Selection(pred)
+//	└─ Expand (a)-[r:T]->(b) | (a)<-[r:T]-(b)
+//	   └─ AllNodesScan(a) | NodeByLabelScan(a:L)
+//
+// When a relationship-property index on (T, p) covers a comparison of r.p in
+// pred, the leaf-plus-Expand is replaced by an index seek; when no property
+// index applies, a relationship LOOKUP index serves the unlabelled leaf with a
+// type scan. The Selection always stays on top as the residual, so the seek
+// only narrows the candidates and the rows are those of the scan it replaces.
+//
+// Declined (the plan is built exactly as before): an undirected hop, a
+// variable-length or Expand(Into) hop, a named path, sibling relationship
+// variables, more than one type, a leaf that is not the plan's first, an index
+// with unresolved instances (relprop.Index.Unresolved), a range wider than
+// [rangeSeekMaxSelectivity] of the indexed instances, and every write-path
+// build (only the read path sets buildOpts.relIndexSeekEnabled, so no pending
+// delta of an open transaction can make the index stale under a seek).
+
+import (
+	"fmt"
+	"math"
+	"sync/atomic"
+
+	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
+	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
+	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
+	"github.com/FlavioCFOliveira/GoGraph/cypher/procs"
+	"github.com/FlavioCFOliveira/GoGraph/graph"
+	"github.com/FlavioCFOliveira/GoGraph/graph/index"
+	"github.com/FlavioCFOliveira/GoGraph/graph/index/relprop"
+)
+
+// relSeekPlan is the access path chosen for one hop.
+type relSeekPlan struct {
+	idx    *relprop.Index
+	fetch  func() []exec.RelIndexHit
+	detail string
+	shape  int // relSeekEq, relSeekRange or relScanType
+}
+
+// relIndexSeekBuildCount counts the relationship index access paths built; a
+// process-global, monotonic diagnostic seam read by in-package tests.
+var relIndexSeekBuildCount atomic.Uint64
+
+const (
+	relSeekEq = iota + 1
+	relSeekRange
+	relScanType
+)
+
+// tryBuildRelIndexChild builds the relationship index access path for sel's
+// child, or reports ok=false and builds nothing.
+func tryBuildRelIndexChild(
+	sel *ir.Selection,
+	walker nodeWalkerIface,
+	labelSrc labelResolverIface,
+	reg expr.FunctionRegistry,
+	params map[string]expr.Value,
+	schema map[string]int,
+	idxMgr *index.Manager,
+	procReg *procs.Registry,
+	argByTag map[uint32]*exec.Argument,
+	bopts *buildOpts,
+) (exec.Operator, bool, error) {
+	if bopts == nil || !bopts.relIndexSeekEnabled || idxMgr == nil || sel.PredicateExpr == nil {
+		return nil, false, nil
+	}
+	ex, ok := sel.Child.(*ir.Expand)
+	if !ok || ex.IntoVar != "" || ex.RelVar == "" || ex.PathVar != "" || len(ex.RelTypes) != 1 ||
+		len(ex.SiblingRelVars) != 0 || ex.Direction == ir.DirectionBoth {
+		return nil, false, nil
+	}
+	leafLabel := ""
+	switch l := ex.Child.(type) {
+	case *ir.AllNodesScan:
+		if l.NodeVar != ex.FromVar {
+			return nil, false, nil
+		}
+	case *ir.NodeByLabelScan:
+		if l.NodeVar != ex.FromVar {
+			return nil, false, nil
+		}
+		leafLabel = l.Label
+	default:
+		return nil, false, nil
+	}
+	if schemaWidth(schema) != 0 {
+		return nil, false, nil
+	}
+	lw, ok := walker.(*lpgNodeWalker)
+	if !ok || lw.g == nil {
+		return nil, false, nil
+	}
+	plan, ok := chooseRelSeek(idxMgr, ex.RelVar, ex.RelTypes[0], leafLabel, sel, params)
+	if !ok {
+		return nil, false, nil
+	}
+	fallback, err := buildOperator(ex, walker, labelSrc, reg, params, schema, idxMgr, procReg, argByTag, bopts)
+	if err != nil {
+		return nil, false, err
+	}
+	if schemaWidth(schema) != 4 {
+		// Not the [a, a, r, b] row the seek emits (an Expand that grew a
+		// stored-direction column): the fallback IS the plain plan.
+		return fallback, true, nil
+	}
+	cfg := exec.RelIndexScanConfig{
+		Fallback: fallback,
+		Proof:    bopts.idxSnap.proof,
+		StartTS:  bopts.idxSnap.startTS,
+		Fetch:    plan.fetch,
+		Detail:   plan.detail,
+		Incoming: ex.Direction == ir.DirectionIncoming,
+	}
+	if leafLabel != "" {
+		bitmap := labelBitmapOf(lw.g, leafLabel)
+		var admit func(graph.NodeID) bool
+		cfg.Admit = func(a graph.NodeID) bool {
+			if admit == nil {
+				bm := bitmap()
+				admit = func(id graph.NodeID) bool { return bm != nil && bm.Contains(uint64(id)) }
+			}
+			return admit(a)
+		}
+	}
+	relIndexSeekBuildCount.Add(1)
+	switch plan.shape {
+	case relSeekEq:
+		return exec.NewDirectedRelationshipIndexSeek(&cfg), true, nil
+	case relSeekRange:
+		return exec.NewDirectedRelationshipIndexSeekByRange(&cfg), true, nil
+	default:
+		return exec.NewDirectedRelationshipTypeScan(&cfg), true, nil
+	}
+}
+
+// chooseRelSeek picks the access path for a hop of type relType bound to
+// relVar: a property index covering a comparison of relVar in sel, else a
+// LOOKUP index for an unlabelled leaf.
+func chooseRelSeek(idxMgr *index.Manager, relVar, relType, leafLabel string, sel *ir.Selection, params map[string]expr.Value) (relSeekPlan, bool) {
+	var lookup *relprop.Index
+	for _, name := range idxMgr.ListIndexes() {
+		sub, err := idxMgr.GetIndex(name)
+		if err != nil {
+			continue
+		}
+		idx, ok := sub.(*relprop.Index)
+		if !ok || idx.Unresolved() != 0 {
+			continue
+		}
+		if idx.IndexKind() == relprop.KindLookup {
+			lookup = idx
+			continue
+		}
+		t, prop := idx.BoundRelationship()
+		if t != relType {
+			continue
+		}
+		if p, ok := relPropertySeek(idx, name, relVar, prop, sel, params); ok {
+			return p, true
+		}
+	}
+	if lookup != nil && leafLabel == "" {
+		return relSeekPlan{
+			idx:    lookup,
+			shape:  relScanType,
+			detail: fmt.Sprintf("%s:%s", relVar, relType),
+			fetch:  func() []exec.RelIndexHit { return toRelHits(lookup.SeekType(relType, nil)) },
+		}, true
+	}
+	return relSeekPlan{}, false
+}
+
+// relPropertySeek builds the seek of idx (named name, bound to prop) for the
+// comparisons of relVar.prop in sel, if any.
+func relPropertySeek(idx *relprop.Index, name, relVar, prop string, sel *ir.Selection, params map[string]expr.Value) (relSeekPlan, bool) {
+	detail := fmt.Sprintf("%s(%s) %s", name, prop, relVar)
+	if np, ok := extractNumericRangePred(sel.PredicateExpr, relVar, params); ok && np.propKey == prop {
+		lo, hi := math.Inf(-1), math.Inf(1)
+		if np.lo != nil {
+			lo = np.lo.value
+		}
+		if np.hi != nil {
+			hi = np.hi.value
+		}
+		if lo == hi {
+			return relSeekPlan{idx: idx, shape: relSeekEq, detail: detail,
+				fetch: func() []exec.RelIndexHit { return toRelHits(idx.SeekNumber(lo, nil)) }}, true
+		}
+		if idx.IndexKind() != relprop.KindBTree || !relRangeSelective(idx, func(budget uint64) (uint64, bool) {
+			return idx.CountNumberRange(lo, hi, budget)
+		}) {
+			return relSeekPlan{}, false
+		}
+		return relSeekPlan{idx: idx, shape: relSeekRange, detail: detail,
+			fetch: func() []exec.RelIndexHit { return toRelHits(idx.SeekNumberRange(lo, hi, nil)) }}, true
+	}
+	sp, ok := extractStringRangePred(sel.PredicateExpr, relVar, params, false)
+	if !ok || sp.propKey != prop {
+		return relSeekPlan{}, false
+	}
+	lo, hasLo := relStringBound(sp.lo)
+	hi, hasHi := relStringBound(sp.hi)
+	if (sp.lo != nil && !hasLo) || (sp.hi != nil && !hasHi) {
+		return relSeekPlan{}, false
+	}
+	if hasLo && hasHi && lo == hi {
+		return relSeekPlan{idx: idx, shape: relSeekEq, detail: detail,
+			fetch: func() []exec.RelIndexHit { return toRelHits(idx.SeekString(lo, nil)) }}, true
+	}
+	if idx.IndexKind() != relprop.KindBTree {
+		return relSeekPlan{}, false
+	}
+	open := !hasHi
+	if !relRangeSelective(idx, func(budget uint64) (uint64, bool) {
+		return idx.CountStringRange(lo, hi, open, budget)
+	}) {
+		return relSeekPlan{}, false
+	}
+	return relSeekPlan{idx: idx, shape: relSeekRange, detail: detail,
+		fetch: func() []exec.RelIndexHit { return toRelHits(idx.SeekStringRange(lo, hi, open, nil)) }}, true
+}
+
+// relStringBound returns a string range bound's value; ok is false for a bound
+// that is not a string (the comparison is then left to the residual).
+func relStringBound(b *exec.RangeBound) (string, bool) {
+	if b == nil {
+		return "", false
+	}
+	s, ok := b.Value.(expr.StringValue)
+	return string(s), ok
+}
+
+// relRangeSelective applies the node range seek's gate to the indexed
+// instances: an exact in-range count within [rangeSeekMaxSelectivity] of the
+// index, over an index of at least [rangeSeekMinLabelPopulation] entries.
+func relRangeSelective(idx *relprop.Index, count func(budget uint64) (uint64, bool)) bool {
+	n := idx.Count()
+	if n < rangeSeekMinLabelPopulation {
+		return false
+	}
+	budget := uint64(float64(n) * rangeSeekMaxSelectivity)
+	_, exact := count(budget)
+	return exact
+}
+
+func toRelHits(hs []relprop.Hit) []exec.RelIndexHit {
+	out := make([]exec.RelIndexHit, len(hs))
+	for i, h := range hs {
+		out[i] = exec.RelIndexHit{Handle: h.Handle, Start: h.Start, End: h.End}
+	}
+	return out
+}

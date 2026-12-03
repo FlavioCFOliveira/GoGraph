@@ -242,6 +242,9 @@ func (g *Graph[N, W]) HasEdgeHandleLabelRecordByIDAsOf(srcID, dstID graph.NodeID
 // transaction holds an uncommitted write on the instance's per-handle types. The refusal is retryable. See
 // [ErrDirectWriteConflict].
 func (g *Graph[N, W]) SetEdgeLabelByHandle(src, dst N, handle uint64, name string) error {
+	if err := g.refuseIndexedRawEdgeWrite(); err != nil {
+		return err
+	}
 	if err := CheckToken("relationship type", name); err != nil {
 		return err
 	}
@@ -400,6 +403,9 @@ func (g *Graph[N, W]) EdgeLabelsByHandleAsOf(src, dst N, handle uint64, snap *Sn
 // rebuilds that entry, so its unit of conflict is the source node. The refusal
 // is retryable. See [ErrDirectWriteConflict].
 func (g *Graph[N, W]) SetEdgePropertyByHandle(src, dst N, handle uint64, key string, value PropertyValue) error {
+	if err := g.refuseIndexedRawEdgeWrite(); err != nil {
+		return err
+	}
 	if err := CheckToken("property key", key); err != nil {
 		return err
 	}
@@ -645,6 +651,9 @@ func (g *Graph[N, W]) AppendEdgeHandlesAsOf(src, dst N, buf []uint64, s *Snapsho
 // transaction holds an uncommitted write on src's adjacency entry. The refusal
 // is retryable. See [ErrDirectWriteConflict].
 func (g *Graph[N, W]) DelEdgePropertyByHandle(src, dst N, handle uint64, key string) error {
+	if err := g.refuseIndexedRawEdgeWrite(); err != nil {
+		return err
+	}
 	if err := CheckToken("property key", key); err != nil {
 		return err
 	}
@@ -688,6 +697,9 @@ func (g *Graph[N, W]) delEdgePropertyByHandleInfo(src, dst N, handle uint64, key
 // The error return is a breaking change: RemoveEdgeInstanceByHandle used to
 // return nothing.
 func (g *Graph[N, W]) RemoveEdgeInstanceByHandle(src, dst N, handle uint64) error {
+	if err := g.refuseIndexedRawEdgeWrite(); err != nil {
+		return err
+	}
 	return g.direct(func(tx *writeCtx) error {
 		return g.removeEdgeInstanceByHandleInfo(src, dst, handle, tx)
 	})

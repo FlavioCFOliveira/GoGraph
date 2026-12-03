@@ -40,8 +40,8 @@ package cypher
 //   - state is always "ONLINE": GoGraph builds every index synchronously (fully
 //     backfilled before CREATE INDEX returns), so an index is never POPULATING
 //     or FAILED.
-//   - entityType is always "NODE": GoGraph indexes and constraints are
-//     node-scoped only.
+//   - entityType is "NODE", except "RELATIONSHIP" for a relationship index
+//     (rmp #2166); constraints are node-scoped only.
 // Columns Neo4j reports for data GoGraph does not track (id, populationPercent,
 // indexProvider, owningConstraint, ownedIndex, lastRead, readCount,
 // propertyType) are omitted rather than filled with fabricated values.
@@ -66,11 +66,16 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/procs"
+	"github.com/FlavioCFOliveira/GoGraph/graph/index/relprop"
 )
 
 // showEntityTypeNode is the entityType column value for every SHOW row: GoGraph
 // constraints and indexes are node-scoped only.
 const showEntityTypeNode = "NODE"
+
+// showEntityTypeRelationship is the entityType of a relationship index
+// (rmp #2166).
+const showEntityTypeRelationship = "RELATIONSHIP"
 
 // showIndexStateOnline is the state column value for every SHOW INDEXES row:
 // GoGraph backfills every index synchronously before CREATE INDEX returns, so an
@@ -130,18 +135,28 @@ func (e *Engine) runShowIndexes(ctx context.Context, proj *ir.ShowProjection, pa
 		// index-def registry at CREATE INDEX). A UNIQUE-constraint backing index
 		// is listed (matching db.indexes()) but is not in that registry, so its
 		// label/property are reported as empty lists rather than fabricated.
-		labels, props := expr.ListValue{}, expr.ListValue{}
+		var labels, props expr.Value = expr.ListValue{}, expr.ListValue{}
+		entity := showEntityTypeNode
 		if name, ok := nameVal.(expr.StringValue); ok {
-			if label, prop, found := e.indexDefReg.labelProp(string(name)); found {
+			if label, prop, rel, found := e.indexDefReg.describe(string(name)); found {
 				labels = expr.ListValue{expr.StringValue(label)}
 				props = expr.ListValue{expr.StringValue(prop)}
+				if rel != 0 {
+					// A relationship index (rmp #2166): labelsOrTypes holds the
+					// relationship type; a LOOKUP index covers every type and every
+					// property, so both columns are null, as Neo4j reports them.
+					entity = showEntityTypeRelationship
+					if rel == relprop.KindLookup {
+						labels, props = expr.Null, expr.Null
+					}
+				}
 			}
 		}
 		rows = append(rows, exec.Row{
 			nameVal, // name
 			expr.StringValue(showIndexStateOnline),
-			typeVal, // type: "hash" | "btree"
-			expr.StringValue(showEntityTypeNode),
+			typeVal, // type: "hash" | "btree" | "lookup"
+			expr.StringValue(entity),
 			labels,
 			props,
 		})

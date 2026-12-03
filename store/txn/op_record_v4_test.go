@@ -19,6 +19,13 @@ func TestOpRecordMarker(t *testing.T) {
 		{Op[string, float64]{Kind: OpCreateConstraint, ConstraintKind: ConstraintNotNull, Label: "L", Key: "p", ConstraintName: "c"}, OpRecordV3},
 		{Op[string, float64]{Kind: OpCreateConstraint, ConstraintKind: ConstraintUnique, Label: "L", Key: "p", ConstraintName: "c"}, OpRecordV3},
 		{Op[string, float64]{Kind: OpAddNode, Src: "n"}, OpRecordV3},
+		// Relationship index kinds (rmp #2166) would read as a node btree in an
+		// older build; node kinds and every DROP INDEX (by name) stay v3.
+		{Op[string, float64]{Kind: OpCreateIndex, IndexKind: IndexKindRelHash, Label: "T", Key: "w", ConstraintName: "i"}, OpRecordV4},
+		{Op[string, float64]{Kind: OpCreateIndex, IndexKind: IndexKindRelBTree, Label: "T", Key: "w", ConstraintName: "i"}, OpRecordV4},
+		{Op[string, float64]{Kind: OpCreateIndex, IndexKind: IndexKindRelLookup, ConstraintName: "i"}, OpRecordV4},
+		{Op[string, float64]{Kind: OpCreateIndex, IndexKind: IndexKindBTree, Label: "L", Key: "p", ConstraintName: "i"}, OpRecordV3},
+		{Op[string, float64]{Kind: OpDropIndex, ConstraintName: "i"}, OpRecordV3},
 	}
 	for _, tc := range cases {
 		b, err := encodeOpTypedV3Into(nil, tc.op, 7, codec, wcodec, maxWALValueLen)

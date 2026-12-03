@@ -553,6 +553,9 @@ type buildOpts struct {
 	// that wants the seek must set it — including the public
 	// [BuildPlanWithMutator], which does.
 	indexSeekEnabled bool
+	// relIndexSeekEnabled gates the relationship index access paths (rmp #2166);
+	// set on the read path only, see rel_index_plan.go.
+	relIndexSeekEnabled bool
 	// pendingIdx names the (label, property) coordinates the enclosing WRITE
 	// transaction has already mutated in the graph without the property indexes
 	// having been told, so a property-index access path on those coordinates
@@ -957,6 +960,11 @@ type EngineOptions struct {
 	// and a caller disabling one does not mean to disable the others.
 	DisableIndexSeek bool
 
+	// DisableRelationshipIndexSeek turns OFF the relationship index access paths
+	// (rmp #2166): the relationship-property seeks and the LOOKUP type scan. A
+	// relationship index is still maintained; only the planner stops using it.
+	DisableRelationshipIndexSeek bool
+
 	// DisablePrefixIndexSeek turns OFF the STARTS WITH prefix range seek (#2127)
 	// while leaving the rest of the range seek in place. When false (the default)
 	// the planner rewrites `n.p STARTS WITH 'x'` on a property backed by a bound
@@ -1225,8 +1233,73 @@ type IndexDef struct {
 	Label string
 	// Property is the indexed property key.
 	Property string
-	// Hash is true for a hash index, false for a btree index.
+	// Hash is true for a hash index, false for a btree index. It is the whole
+	// kind when Kind is zero, which is how every IndexDef written before Kind
+	// existed selects a node hash (true) or node btree (false) index.
 	Hash bool
+	// Kind names the index kind (rmp #2166). The zero value defers to Hash. For
+	// a relationship kind, Label holds the relationship type, and Property is
+	// empty for [IndexKindRelationshipLookup].
+	Kind IndexKind
+}
+
+// IndexKind names the kind of an [IndexDef] (rmp #2166). The zero value means
+// "not set": the kind is then a node hash or node btree index according to
+// [IndexDef.Hash], which keeps every literal written before this type existed
+// meaning what it meant.
+type IndexKind uint8
+
+const (
+	// IndexKindHash is a node-property hash index.
+	IndexKindHash IndexKind = iota + 1
+	// IndexKindBTree is a node-property btree index.
+	IndexKindBTree
+	// IndexKindRelationshipHash is a relationship-property index served by
+	// equality.
+	IndexKindRelationshipHash
+	// IndexKindRelationshipBTree is a relationship-property index served by
+	// equality and range.
+	IndexKindRelationshipBTree
+	// IndexKindRelationshipLookup is the relationship-type (LOOKUP) index.
+	IndexKindRelationshipLookup
+)
+
+// wireKind resolves d's durable wire kind, deferring to Hash when Kind is zero.
+func (d IndexDef) wireKind() txn.IndexKind {
+	switch d.Kind {
+	case IndexKindBTree:
+		return txn.IndexKindBTree
+	case IndexKindHash:
+		return txn.IndexKindHash
+	case IndexKindRelationshipHash:
+		return txn.IndexKindRelHash
+	case IndexKindRelationshipBTree:
+		return txn.IndexKindRelBTree
+	case IndexKindRelationshipLookup:
+		return txn.IndexKindRelLookup
+	}
+	if d.Hash {
+		return txn.IndexKindHash
+	}
+	return txn.IndexKindBTree
+}
+
+// indexKindFromWire maps a durable wire kind to [IndexKind]; ok is false for a
+// kind this build does not know (audit F6 of rmp #2166).
+func indexKindFromWire(k txn.IndexKind) (kind IndexKind, ok bool) {
+	switch k {
+	case txn.IndexKindHash:
+		return IndexKindHash, true
+	case txn.IndexKindBTree:
+		return IndexKindBTree, true
+	case txn.IndexKindRelHash:
+		return IndexKindRelationshipHash, true
+	case txn.IndexKindRelBTree:
+		return IndexKindRelationshipBTree, true
+	case txn.IndexKindRelLookup:
+		return IndexKindRelationshipLookup, true
+	}
+	return 0, false
 }
 
 // ConstraintDef is a durable constraint definition handed to the engine on
@@ -1600,6 +1673,13 @@ type Engine struct {
 	// default; set false by EngineOptions.DisableIndexSeek (rmp #2814). When false
 	// an equality predicate on an indexed property keeps the scan+filter plan.
 	indexSeekEnabled bool
+	// relIndexSeekEnabled mirrors EngineOptions.DisableRelationshipIndexSeek,
+	// inverted (rmp #2166).
+	relIndexSeekEnabled bool
+	// relIndexBackfilledHookForTest is a TEST SEAM (rmp #2166, audit F5): when
+	// non-nil it runs after a relationship index's backfill and before its
+	// registration, with no schema gate held. Production never sets it.
+	relIndexBackfilledHookForTest func()
 
 	// minLabelScanEnabled gates the min-cardinality multi-label anchor scan
 	// (#2077). True by default; set false by EngineOptions.DisableMinLabelScan.
@@ -1944,6 +2024,7 @@ func NewEngineWithOptions(g *lpg.Graph[string, float64], opts EngineOptions) *En
 		rangeSeekEnabled:       !opts.DisableRangeIndexSeek,
 		prefixSeekEnabled:      !opts.DisablePrefixIndexSeek,
 		indexSeekEnabled:       !opts.DisableIndexSeek,
+		relIndexSeekEnabled:    !opts.DisableRelationshipIndexSeek,
 		bitmapIntersectEnabled: !opts.DisableBitmapIntersection,
 		minLabelScanEnabled:    !opts.DisableMinLabelScan,
 		expandIntoSeekEnabled:  !opts.DisableExpandIntoSeek,
@@ -2207,8 +2288,18 @@ func IndexDefsFromRecovery(recovered []recovery.IndexRecord) []IndexDef {
 	out := make([]IndexDef, 0, len(recovered))
 	for i := range recovered {
 		r := recovered[i]
+		kind, known := indexKindFromWire(r.Kind)
+		if !known {
+			// Unreachable from store/recovery, which refuses an unknown kind
+			// fail-stop (audit F6 of rmp #2166); a hand-built record is not
+			// read as a node btree.
+			slog.Default().Warn("cypher: recovered index definition has an unknown kind and is not registered",
+				slog.String("name", r.Name), slog.Int("kind", int(r.Kind)))
+			continue
+		}
 		out = append(out, IndexDef{
 			Hash:     r.Kind == txn.IndexKindHash,
+			Kind:     kind,
 			Name:     r.Name,
 			Label:    r.Label,
 			Property: r.Property,
@@ -3024,6 +3115,9 @@ func (e *Engine) buildReadPhysical(
 	// an unflushed delta of its own. A statement inside an OPEN write transaction
 	// does not come through here; it comes through [Engine.execUnderBarrier].
 	bopts.indexSeekEnabled = e.indexSeekEnabled
+	// Relationship index access paths (rmp #2166) are built on this read path
+	// only; see rel_index_plan.go.
+	bopts.relIndexSeekEnabled = e.relIndexSeekEnabled
 	// The snapshot proof every property-index access path asks for (rmp #2937),
 	// resolved from the ONE view this whole build reads through.
 	bopts.idxSnap = indexSeekSnapshotOf(rv, e.trustIndexSnapshotForTest)
@@ -3809,6 +3903,9 @@ func (e *Engine) runDDL(ctx context.Context, query string, params map[string]exp
 	idxMgr := e.g.IndexManager()
 	switch p := ddlPlan.(type) {
 	case *ir.CreateIndex:
+		if p.Entity == ir.EntityRelationship {
+			return e.runCreateRelIndex(ctx, p, idxMgr)
+		}
 		if p.Type == ir.IndexTypeBTree {
 			return e.runCreateBTreeIndex(ctx, p, idxMgr)
 		}
@@ -4242,42 +4339,52 @@ func (e *Engine) runDropIndex(ctx context.Context, p *ir.DropIndex, idxMgr *inde
 		return nil, err
 	}
 	res, rerr := func() (*Result, error) {
-		// Check existence under the writer lock (pre-op) to decide whether to
-		// append a WAL DROP record after the operator runs. IF EXISTS absorbs a
-		// missing index silently; there is nothing durable to remove in that case.
-		_, existsErr := idxMgr.GetIndex(p.Name)
-		indexExisted := existsErr == nil
+		// DURABLE, THEN PUBLISHED (rmp #3225). The WAL DROP record is committed
+		// BEFORE the index leaves the manager, so a failed WAL commit leaves the
+		// index registered, maintained and used — the statement errors and
+		// nothing changed — instead of dropped in memory while its CREATE is still
+		// the durable truth (an index that a restart resurrects).
+		//
+		// Existence is checked under the exclusive DDL lock, pre-op. IF EXISTS
+		// absorbs a missing index silently: nothing is durable to remove, and no
+		// indexes-removed counter is reported (rmp #2818).
+		if _, existsErr := idxMgr.GetIndex(p.Name); existsErr != nil {
+			return e.runDDLOpCounted(ctx, exec.NewDropIndexOp(p.Name, p.IfExists, idxMgr, e.ClearPlanCache),
+				dropIndexCounter(false))
+		}
 		// Capture (label, property) before the drop so the numeric companion can
 		// be cleaned up once the user index is gone.
 		lbl, prop, hadCoverage := indexCoverage(idxMgr, p.Name)
-
-		res, err := e.runDDLOpCounted(ctx, exec.NewDropIndexOp(p.Name, p.IfExists, idxMgr, e.ClearPlanCache),
-			dropIndexCounter(indexExisted))
-		if err != nil {
-			return nil, err
-		}
-		if !indexExisted {
-			// IF EXISTS no-op: nothing was dropped, nothing to record — neither a
-			// WAL record nor an indexes-removed counter (rmp #2818).
-			return res, nil
-		}
 		// Forget the def from the engine registry BEFORE the WAL commit, while
-		// this DDL still holds the exclusive DDL lock (#F-STORE1). The
-		// index is already gone from the index.Manager (the DropIndexOp above);
-		// aligning the def-registry removal into the same serialised window means
-		// a concurrent non-blocking checkpoint — which captures (WAL watermark,
-		// index defs) under the commit lock + inflight drain — can never observe
-		// a watermark past this durable DROP while the registry still lists the
-		// index. (Forgetting AFTER the commit left that window open: the stale
-		// def could be captured into indexdefs.bin and the WAL truncated past the
-		// DROP, resurrecting the dropped index on the next restart.) A crash in
-		// the pre-durable window is harmless: recovery replays the WAL, which
-		// still carries the index's CREATE and no DROP, so the index is correctly
-		// re-registered.
+		// this DDL still holds the exclusive DDL lock (#F-STORE1): a concurrent
+		// non-blocking checkpoint, which captures (WAL watermark, index defs)
+		// under the commit lock + inflight drain, then never observes a watermark
+		// past this durable DROP while the registry still lists the index. The
+		// def is metadata only — the index itself stays registered until the
+		// record is durable — so restoring it on a WAL failure is exact; and a
+		// checkpoint in that window refuses to capture anything, because the
+		// failed commit poisons the writer first (rmp #1919).
+		entry, hadDef := e.indexDefReg.get(p.Name)
 		e.forgetIndexDef(p.Name)
 		if err := commitIndexTx(tx, txn.OpDropIndex, 0, "", "", p.Name); err != nil {
+			if hadDef {
+				e.indexDefReg.record(p.Name, entry)
+				e.syncIndexCount()
+			}
 			return nil, err
 		}
+		// The DROP is DURABLE from here, so it must be published and reported as
+		// done whatever the caller's context now says (re-audit R1): a context
+		// that expired during the fsync must not leave the index registered in
+		// this session while a restart drops it. Hence the manager is told
+		// directly, with no cancellable operator in between. ErrIndexNotFound
+		// cannot occur — existence was checked under the same exclusive DDL lock
+		// — and is absorbed in any case, because the durable outcome is "dropped".
+		if derr := idxMgr.DropIndex(p.Name); derr != nil && !errors.Is(derr, index.ErrIndexNotFound) {
+			return nil, fmt.Errorf("exec: DropIndex %q: %w", p.Name, derr)
+		}
+		e.ClearPlanCache()
+		res := countedDDLResult(dropIndexCounter(true))
 		// The user index is now durably dropped; remove its numeric companion
 		// when no other user btree still covers the same (label, property). The
 		// companion is not separately persisted, so this in-memory cleanup keeps
@@ -11795,6 +11902,12 @@ func buildOperatorRec(
 			// node whose cost a reader of PROFILE most wants (rmp #2665, found by the
 			// derived-corpus completeness gate).
 			child = profileIntermediate(bopts, rangeChild)
+		} else if relChild, ok, rerr := tryBuildRelIndexChild(p, walker, labelSrc, reg, params, schema, idxMgr, procReg, argByTag, bopts); rerr != nil {
+			return nil, rerr
+		} else if ok {
+			// A relationship index access path (rmp #2166): it replaces the leaf and
+			// the Expand, and this Selection stays on top as the residual.
+			child = profileIntermediate(bopts, relChild)
 		} else {
 			child, err = buildOperator(p.Child, walker, labelSrc, reg, params, schema, idxMgr, procReg, argByTag, bopts)
 			if err != nil {
@@ -23053,7 +23166,8 @@ func (a *lpgMutatorAdapter) AddEdgeH(src, dst string, w float64) (graph.NodeID, 
 // the bulk path took at rmp #2694 — this was the loop they both missed, the one
 // DETACH DELETE uses for the victim's INBOUND arcs.
 func (a *lpgMutatorAdapter) RemoveEdge(src, dst string) {
-	a.liveTopo.beforeAdjWrite(src) // rmp #2883: journal the Init-instant run first
+	a.liveTopo.beforeAdjWrite(src)           // rmp #2883: journal the Init-instant run first
+	enqueueEdgeRemoval(a.g, a.buf, src, dst) // rmp #2166: relationship indexes
 	present := a.g.HasEdgeAsOf(src, dst, nil)
 	r := a.rec()
 	var pre removedEdgePreimage
@@ -23123,6 +23237,7 @@ func orientHandleEndpoints(g *lpg.Graph[string, float64], src, dst string, handl
 func (a *lpgMutatorAdapter) RemoveEdgeByHandle(src, dst string, handle uint64) {
 	a.liveTopo.beforeAdjWrite(src) // rmp #2883: journal the Init-instant run first
 	src, dst = orientHandleEndpoints(a.g, src, dst, handle)
+	enqueueEdgeRemoval(a.g, a.buf, src, dst) // rmp #2166: relationship indexes
 	r := a.rec()
 	var pre removedEdgePreimage
 	if r.active() {
@@ -23675,6 +23790,7 @@ func (a *lpgMutatorAdapter) EdgePropertiesAt(src, dst string, idx int64) map[str
 	return a.g.EdgePropertiesAtAsOf(src, dst, idx, nil)
 }
 func (a *lpgMutatorAdapter) RemoveEdgeInstance(src, dst string, idx int64) {
+	enqueueEdgeRemoval(a.g, a.buf, src, dst)    // rmp #2166: relationship indexes
 	a.liveTopo.beforeAdjWrite(src)              // rmp #2883: journal the Init-instant run first
 	_ = a.w().RemoveEdgeInstance(src, dst, idx) // rmp #2947: the adapter carries its statement's transaction, so the direct-write refusal, the only error, cannot occur; [exec.GraphMutator] returns nothing.
 }
@@ -23692,7 +23808,8 @@ func (a *lpgMutatorAdapter) SetEdgeLabelByHandle(src, dst string, handle uint64,
 	if err := lpg.CheckToken("relationship type", label); err != nil {
 		return err
 	}
-	a.liveTopo.beforeAdjWrite(src) // rmp #2883: journal the Init-instant run first
+	a.liveTopo.beforeAdjWrite(src)                // rmp #2883: journal the Init-instant run first
+	enqueueEdgeTyped(a.g, a.buf, src, dst, label) // rmp #2166: relationship indexes
 	if err := a.w().SetEdgeLabelByHandle(src, dst, handle, label); err != nil {
 		return err
 	}
@@ -23765,7 +23882,8 @@ func (a *lpgMutatorAdapter) EdgePropertiesByHandle(src, dst string, handle uint6
 	return a.g.EdgePropertiesByHandleAsOf(src, dst, handle, nil)
 }
 func (a *lpgMutatorAdapter) RemoveEdgeInstanceByHandle(src, dst string, handle uint64) error {
-	a.liveTopo.beforeAdjWrite(src) // rmp #2883: journal the Init-instant run first
+	a.liveTopo.beforeAdjWrite(src)           // rmp #2883: journal the Init-instant run first
+	enqueueEdgeRemoval(a.g, a.buf, src, dst) // rmp #2166: relationship indexes
 	// The adapter carries its statement's transaction, so the direct-write
 	// refusal cannot occur (rmp #2947); the error is lpg.ErrEdgeHandleNotFound
 	// for a handle no slot of the pair carries (rmp #3137).
@@ -23859,6 +23977,9 @@ func (a *lpgMutatorAdapter) RemoveAllEdgesFrom(n string) {
 	r := a.rec()
 	// Snapshot outgoing neighbours for undo recording and side-effect counting.
 	outgoing := a.OutNeighbours(n)
+	for _, dst := range outgoing {
+		enqueueEdgeRemoval(a.g, a.buf, n, dst) // rmp #2166: relationship indexes
+	}
 	// Pre-images are captured BEFORE the removal (it clears the per-pair
 	// surfaces they describe) but journalled only AFTER it, and only if it
 	// applied — see [lpg.WriteView.RemoveAllEdgesFrom] and
@@ -24448,7 +24569,8 @@ func (a *walMutatorAdapter) AddEdgeH(src, dst string, w float64) (graph.NodeID, 
 // disconnected, so re-creating an edge between the same endpoints does not
 // resurrect the deleted relationship's type or properties.
 func (a *walMutatorAdapter) RemoveEdge(src, dst string) {
-	a.liveTopo.beforeAdjWrite(src) // rmp #2883: journal the Init-instant run first
+	a.liveTopo.beforeAdjWrite(src)           // rmp #2883: journal the Init-instant run first
+	enqueueEdgeRemoval(a.g, a.buf, src, dst) // rmp #2166: relationship indexes
 	present := a.g.HasEdgeAsOf(src, dst, nil)
 	r := a.rec()
 	var pre removedEdgePreimage
@@ -24521,6 +24643,7 @@ func (a *walMutatorAdapter) RemoveEdge(src, dst string) {
 func (a *walMutatorAdapter) RemoveEdgeByHandle(src, dst string, handle uint64) {
 	a.liveTopo.beforeAdjWrite(src) // rmp #2883: journal the Init-instant run first
 	src, dst = orientHandleEndpoints(a.g, src, dst, handle)
+	enqueueEdgeRemoval(a.g, a.buf, src, dst) // rmp #2166: relationship indexes
 	r := a.rec()
 	var pre removedEdgePreimage
 	if r.active() {
@@ -25182,7 +25305,8 @@ func (a *walMutatorAdapter) SetEdgeLabelByHandle(src, dst string, handle uint64,
 	if err := txn.CheckSchemaField("relationship type", label); err != nil {
 		return err
 	}
-	a.liveTopo.beforeAdjWrite(src) // rmp #2883: journal the Init-instant run first
+	a.liveTopo.beforeAdjWrite(src)                // rmp #2883: journal the Init-instant run first
+	enqueueEdgeTyped(a.g, a.buf, src, dst, label) // rmp #2166: relationship indexes
 	mark, counted := a.effectMark()
 	if err := a.w().SetEdgeLabelByHandle(src, dst, handle, label); err != nil {
 		return err
@@ -25277,7 +25401,8 @@ func (a *walMutatorAdapter) EdgePropertiesByHandle(src, dst string, handle uint6
 	return a.g.EdgePropertiesByHandleAsOf(src, dst, handle, nil)
 }
 func (a *walMutatorAdapter) RemoveEdgeInstanceByHandle(src, dst string, handle uint64) error {
-	a.liveTopo.beforeAdjWrite(src) // rmp #2883: journal the Init-instant run first
+	a.liveTopo.beforeAdjWrite(src)           // rmp #2883: journal the Init-instant run first
+	enqueueEdgeRemoval(a.g, a.buf, src, dst) // rmp #2166: relationship indexes
 	mark, counted := a.effectMark()
 	// The adapter carries its statement's transaction, so the direct-write
 	// refusal cannot occur (rmp #2947); the error is lpg.ErrEdgeHandleNotFound
@@ -25361,6 +25486,9 @@ func (a *walMutatorAdapter) RemoveAllEdgesFrom(n string) {
 	// Snapshot outgoing neighbours for undo recording, WAL emission, and
 	// side-effect counting before the bulk removal clears the adjacency.
 	outgoing := a.OutNeighbours(n)
+	for _, dst := range outgoing {
+		enqueueEdgeRemoval(a.g, a.buf, n, dst) // rmp #2166: relationship indexes
+	}
 	// Pre-images are captured BEFORE the removal (it clears the per-pair
 	// surfaces they describe) but journalled only AFTER it, and only if it
 	// applied — see [lpg.WriteView.RemoveAllEdgesFrom] and

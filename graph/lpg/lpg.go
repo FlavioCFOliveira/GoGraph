@@ -76,8 +76,9 @@
 //     change what a node index holds — a node's labels, its properties, its
 //     existence — refuses with [ErrIndexedRawWrite] and changes nothing. Write an
 //     indexed graph through the engine.
-//   - The raw EDGE mutators are admitted: no index the module builds consumes an
-//     edge change (see [ErrIndexedRawWrite]).
+//   - The raw EDGE mutators are admitted while only node indexes exist, and
+//     refused with [ErrIndexedRawWrite] while a relationship index is registered
+//     or being built (see [ErrIndexedRawWrite]).
 //
 // An index registered through the Go API without a binding (for example
 // [index.Manager.CreateIndex] with an index from hash.New) is maintained by no
@@ -2389,20 +2390,17 @@ func (g *Graph[N, W]) SetIndexManager(m *index.Manager) {
 // a call that races the registration of the first index is ordered by that read
 // alone.
 //
-// # The edge mutators are not refused (rmp #2062)
+// # The edge mutators are refused while an edge-consuming index exists
 //
 // [Graph.AddEdge], [Graph.RemoveEdge], [Graph.SetEdgeLabel],
 // [Graph.SetEdgeProperty] and the other edge mutators change no node's labels,
-// properties or existence — AddEdge interns a missing endpoint as a new node
-// with no labels and never revives a removed one — so they cannot change what a
-// node index holds. And no index the module builds consumes an edge change:
-// the bound hash and btree indexes the engine registers decline every edge
-// change through [index.ChangeFilter], and [index.Manager.Concerns], which the
-// engine's commit asks before delivering, keeps a batch for an edge change only
-// when a registered filter claims it. A subscriber registered through the Go API
-// that consumes edge changes is outside this contract: the raw edge mutators do
-// not maintain it, and the engine's commit delivers edge changes to it only in a
-// batch delivered for another reason.
+// properties or existence, so they cannot change what a NODE index holds, and
+// they are admitted while only node indexes exist (rmp #2062). A relationship
+// index (graph/index/relprop, rmp #2166) is maintained from RELATIONSHIP
+// changes, which the raw edge mutators do not deliver either, so while one is
+// registered or being built ([index.Manager.EdgeActive]) every raw edge mutator
+// is refused with this error and changes nothing (audit F4 of rmp #2166). That
+// covers store/bulkimport, which writes edges through them.
 //
 // Callers should match it with [errors.Is].
 var ErrIndexedRawWrite = errors.New("lpg: raw write refused: a secondary index is registered, " +
@@ -2414,6 +2412,18 @@ var ErrIndexedRawWrite = errors.New("lpg: raw write refused: a secondary index i
 // [ErrIndexedRawWrite]. One atomic pointer load and one atomic counter load.
 func (g *Graph[N, W]) refuseIndexedRawWrite() error {
 	if g.idxMgr.load().Active() {
+		return ErrIndexedRawWrite
+	}
+	return nil
+}
+
+// refuseIndexedRawEdgeWrite returns [ErrIndexedRawWrite] while an index that
+// consumes relationship changes is registered on, or being built for, g's index
+// manager ([index.Manager.EdgeActive]), and nil otherwise. It is the decision
+// every raw edge mutator takes before it writes. One atomic pointer load and one
+// atomic counter load.
+func (g *Graph[N, W]) refuseIndexedRawEdgeWrite() error {
+	if g.idxMgr.load().EdgeActive() {
 		return ErrIndexedRawWrite
 	}
 	return nil
@@ -2846,6 +2856,9 @@ func (g *Graph[N, W]) reviveInfo(n N, tx *writeCtx) {
 // transaction holds an uncommitted write on either endpoint's existence or
 // adjacency. The refusal is retryable. See [ErrDirectWriteConflict].
 func (g *Graph[N, W]) AddEdge(src, dst N, w W) error {
+	if err := g.refuseIndexedRawEdgeWrite(); err != nil {
+		return err
+	}
 	var h uint64
 	return g.direct(func(tx *writeCtx) error {
 		_, err := g.appendEdgeInfo(src, dst, w, 0, nil, &h, tx)
@@ -3040,6 +3053,9 @@ func (g *Graph[N, W]) appendEdgeInfo(src, dst N, w W, relType uint32, payload *e
 // It refuses a relationship type longer than [MaxTokenLen] bytes with an error wrapping
 // [ErrTokenTooLong], before changing any state (rmp #2748).
 func (g *Graph[N, W]) AddEdgeLabeled(src, dst N, w W, relType string) error {
+	if err := g.refuseIndexedRawEdgeWrite(); err != nil {
+		return err
+	}
 	if err := CheckToken("relationship type", relType); err != nil {
 		return err
 	}
@@ -3087,6 +3103,9 @@ func (g *Graph[N, W]) AddEdgeLabeled(src, dst N, w W, relType string) error {
 //
 // AddEdgeLabeledWithProperty is safe for concurrent use.
 func (g *Graph[N, W]) AddEdgeLabeledWithProperty(src, dst N, w W, relType, key string, value PropertyValue) error {
+	if err := g.refuseIndexedRawEdgeWrite(); err != nil {
+		return err
+	}
 	enc, payload, err := g.labeledPropAppend(relType, key, value)
 	if err != nil {
 		return err
@@ -3130,6 +3149,9 @@ func (g *Graph[N, W]) labeledPropAppend(relType, key string, value PropertyValue
 // AddEdgeH honours the same error, revival and refusal contract as
 // [Graph.AddEdge].
 func (g *Graph[N, W]) AddEdgeH(src, dst N, w W) (handle uint64, err error) {
+	if err := g.refuseIndexedRawEdgeWrite(); err != nil {
+		return 0, err
+	}
 	var h uint64
 	err = g.direct(func(tx *writeCtx) error {
 		var e error
@@ -3194,6 +3216,9 @@ func (g *Graph[N, W]) NextEdgeHandle() uint64 { return g.nextEdgeHandle() }
 // entry the removal replaces, or any per-edge record of the pair. The refusal is
 // retryable. See [ErrDirectWriteConflict].
 func (g *Graph[N, W]) RemoveEdge(src, dst N) error {
+	if err := g.refuseIndexedRawEdgeWrite(); err != nil {
+		return err
+	}
 	return g.direct(func(tx *writeCtx) error {
 		g.removeEdgeInfo(src, dst, tx)
 		return nil
@@ -3446,6 +3471,9 @@ func (g *Graph[N, W]) overflowWritable(k edgeKey, tx *writeCtx) bool {
 // [Graph.RemoveEdge] (rmp #2947), reporting false together with the refusal;
 // a refused removal changed nothing.
 func (g *Graph[N, W]) RemoveEdgeByHandle(src, dst N, handle uint64) (bool, error) {
+	if err := g.refuseIndexedRawEdgeWrite(); err != nil {
+		return false, err
+	}
 	var removed bool
 	err := g.direct(func(tx *writeCtx) error {
 		removed = g.removeEdgeByHandleInfo(src, dst, handle, tx)
@@ -3562,6 +3590,9 @@ func (g *Graph[N, W]) repairEdgeLabelLocked(k edgeKey, lid LabelID, tx *writeCtx
 //
 // RemoveAllEdgesFrom is safe for concurrent use.
 func (g *Graph[N, W]) RemoveAllEdgesFrom(src N) error {
+	if err := g.refuseIndexedRawEdgeWrite(); err != nil {
+		return err
+	}
 	return g.direct(func(tx *writeCtx) error {
 		g.removeAllEdgesFromInfo(src, tx)
 		return nil
@@ -5777,6 +5808,9 @@ func (g *Graph[N, W]) HasNodeLabelByID(id graph.NodeID, name string) bool {
 // transaction holds an uncommitted write on src's adjacency or the pair's
 // overflow relationship types. The refusal is retryable.
 func (g *Graph[N, W]) SetEdgeLabel(src, dst N, name string) error {
+	if err := g.refuseIndexedRawEdgeWrite(); err != nil {
+		return err
+	}
 	if err := CheckToken("relationship type", name); err != nil {
 		return err
 	}
@@ -6030,6 +6064,9 @@ func (g *Graph[N, W]) HasEdgeLabelAsOf(src, dst N, name string, snap *Snapshot) 
 // It runs as a single-operation transaction and refuses on the same terms as
 // [Graph.SetEdgeLabel] (rmp #2947).
 func (g *Graph[N, W]) RemoveEdgeLabel(src, dst N, name string) error {
+	if err := g.refuseIndexedRawEdgeWrite(); err != nil {
+		return err
+	}
 	if err := CheckToken("relationship type", name); err != nil {
 		return err
 	}
