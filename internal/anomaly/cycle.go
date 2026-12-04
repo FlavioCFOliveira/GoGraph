@@ -22,6 +22,23 @@ package anomaly
 //
 // The common case is cheap. A correct system's DSG is acyclic, Tarjan settles
 // that in linear time, and the enumeration never runs at all.
+//
+// # Why the search is pruned by distance-to-start
+//
+// The cycle bound counts cycles EMITTED, not paths EXPLORED. Without pruning,
+// the walk from a start node explores every simple path of up to
+// [maxCycleLength] edges inside the component, and in a dense component almost
+// none of them can close back to the start within the length limit. Measured on
+// a 179-transaction, 1004-edge history from TestDefectiveBuildIsDetectedAndNamed,
+// that unpruned walk took 8.4 s (57.8 s under -race) — the cost of a CI package
+// that once ran for 1262 s.
+//
+// So, per start node, a reverse breadth-first search limited to
+// maxCycleLength-1 hops computes each member's distance back to the start, and
+// the walk never enters a node from which the start is unreachable in the
+// length that remains. The pruning is EXACT: a skipped subtree cannot contain a
+// cycle of at most maxCycleLength edges through the start, so the cycles found,
+// their order, and the truncation point are identical to the unpruned search.
 
 import "sort"
 
@@ -44,12 +61,14 @@ func findCycles(g *DSG) ([][]Edge, bool) {
 		for _, id := range comp {
 			in[id] = struct{}{}
 		}
+		rev := reverseEdges(g, in)
 		for _, start := range comp {
 			if len(out) >= maxCyclesExamined {
 				truncated = true
 				return out, truncated
 			}
-			enumerateFrom(g, in, start, &out, seen, &truncated)
+			dist := distancesTo(rev, start)
+			enumerateFrom(g, in, dist, start, &out, seen, &truncated)
 			if truncated {
 				return out, truncated
 			}
@@ -63,8 +82,10 @@ func findCycles(g *DSG) ([][]Edge, bool) {
 //
 // Only nodes greater than or equal to start are visited, which is the standard
 // device for emitting each cycle from exactly one starting node rather than once
-// per member.
-func enumerateFrom(g *DSG, in map[TxID]struct{}, start TxID, out *[][]Edge, seen map[string]struct{}, truncated *bool) {
+// per member. dist holds, for every node that can reach start within
+// maxCycleLength-1 edges through such nodes, that shortest distance; a node
+// absent from it, or too far for the length that remains, is never entered.
+func enumerateFrom(g *DSG, in map[TxID]struct{}, dist map[TxID]int, start TxID, out *[][]Edge, seen map[string]struct{}, truncated *bool) {
 	path := make([]Edge, 0, maxCycleLength)
 	onPath := map[TxID]bool{start: true}
 
@@ -101,6 +122,11 @@ func enumerateFrom(g *DSG, in map[TxID]struct{}, start TxID, out *[][]Edge, seen
 			if onPath[e.To] {
 				continue
 			}
+			// Taking e makes the path len(path)+1 edges long; closing the cycle
+			// from e.To needs at least d more. Prune when that cannot fit.
+			if d, ok := dist[e.To]; !ok || len(path)+1+d > maxCycleLength {
+				continue
+			}
 			onPath[e.To] = true
 			path = append(path, e)
 			walk(e.To)
@@ -112,6 +138,50 @@ func enumerateFrom(g *DSG, in map[TxID]struct{}, start TxID, out *[][]Edge, seen
 		}
 	}
 	walk(start)
+}
+
+// reverseEdges returns, for every member of the component `in`, the members
+// with an edge into it. A parallel edge repeats the predecessor, which the
+// distance search tolerates: it skips nodes it has already reached.
+func reverseEdges(g *DSG, in map[TxID]struct{}) map[TxID][]TxID {
+	rev := make(map[TxID][]TxID, len(in))
+	for from := range in {
+		for _, e := range g.Out[from] {
+			if _, ok := in[e.To]; ok {
+				rev[e.To] = append(rev[e.To], from)
+			}
+		}
+	}
+	return rev
+}
+
+// distancesTo returns the shortest distance from each node to start, following
+// edges forward, restricted to nodes not below start and to at most
+// maxCycleLength-1 edges. start itself is at distance 0.
+//
+// The depth limit keeps the cost local: the search touches only the
+// neighbourhood the cycle walk could reach anyway, so a component of tens of
+// thousands of transactions does not cost a full traversal per start node.
+func distancesTo(rev map[TxID][]TxID, start TxID) map[TxID]int {
+	dist := map[TxID]int{start: 0}
+	frontier := []TxID{start}
+	for depth := 1; depth < maxCycleLength && len(frontier) > 0; depth++ {
+		var next []TxID
+		for _, v := range frontier {
+			for _, u := range rev[v] {
+				if u < start {
+					continue
+				}
+				if _, done := dist[u]; done {
+					continue
+				}
+				dist[u] = depth
+				next = append(next, u)
+			}
+		}
+		frontier = next
+	}
+	return dist
 }
 
 // cycleKey canonicalises a cycle so the same edge set is emitted once. The
