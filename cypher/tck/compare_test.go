@@ -1,6 +1,8 @@
 package tck_test
 
 import (
+	"os"
+
 	"context"
 	"errors"
 	"fmt"
@@ -156,7 +158,17 @@ func (w *world) whenExecutingQuery(ctx context.Context, query *godog.DocString) 
 				done <- outcome{nil, fmt.Errorf("engine panic: %v", r)}
 			}
 		}()
-		res, err := w.eng.RunAny(qctx, query.Content, w.params)
+		var (
+			res *cypher.Result
+			err error
+		)
+		if tckStreamed {
+			// TCK_STREAMED=1 runs every read as a streamed Result, the path a Bolt
+			// autocommit RUN takes (rmp #1826), so the suite also proves that path.
+			res, err = w.eng.NewSession().RunAnyStreamed(qctx, query.Content, w.params)
+		} else {
+			res, err = w.eng.RunAny(qctx, query.Content, w.params)
+		}
 		done <- outcome{res, err}
 	}()
 
@@ -1185,3 +1197,7 @@ func formatPropertyMapTCK(m expr.MapValue) string {
 	}
 	return "{" + strings.Join(parts, ", ") + "}"
 }
+
+// tckStreamed routes the suite's reads through Session.RunAnyStreamed; set by
+// the environment variable TCK_STREAMED=1.
+var tckStreamed = os.Getenv("TCK_STREAMED") == "1"

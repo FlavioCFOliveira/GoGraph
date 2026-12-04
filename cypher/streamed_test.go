@@ -1,0 +1,362 @@
+package cypher
+
+// streamed_test.go — streamed read Results (rmp #3224 step 3): rows, release on
+// every path, the quota and its fallback, revocation, retention under an idle
+// stream, the caps mid-stream, and the finalizer.
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"runtime"
+	"slices"
+	"testing"
+
+	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
+	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+)
+
+// streamGraph returns a graph of n :N nodes k0..k(n-1) with v = their index,
+// a :M node linked from k0, and an engine over it.
+func streamGraph(t *testing.T, n int, opts *EngineOptions) (*Engine, *lpg.Graph[string, float64]) {
+	t.Helper()
+	g := lpg.New[string, float64](adjlist.Config{})
+	seed := NewEngine(g)
+	r, err := seed.RunInTx(context.Background(),
+		"UNWIND range(0, $n - 1) AS i CREATE (:N {v: i, k: 'k' + toString(i)})", map[string]expr.Value{"n": expr.IntegerValue(n)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Err(); err != nil {
+		t.Fatal(err)
+	}
+	_ = r.Close()
+	r, err = seed.RunInTx(context.Background(), "MATCH (a:N {v: 0}) CREATE (a)-[:T {w: 1}]->(:M {name: 'm'})", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = r.Close()
+	// The engine under test is built over the seeded graph, so its caps do not
+	// apply to the seeding statements.
+	return NewEngineWithOptions(g, *opts), g
+}
+
+// drainRows drains r into rendered rows and returns them with the iteration error.
+func streamDrain(r *Result) ([]string, error) {
+	var out []string
+	for r.Next() {
+		row := ""
+		for i := range r.Columns() {
+			row += fmt.Sprintf("%v|", r.ValueAt(i))
+		}
+		out = append(out, row)
+	}
+	return out, r.Err()
+}
+
+func TestStreamed_RowsMatchRun(t *testing.T) {
+	eng, _ := streamGraph(t, 50, &EngineOptions{})
+	ctx := context.Background()
+	for _, q := range []string{
+		"MATCH (n:N) RETURN n.v AS v, n.k AS k",
+		"MATCH (n:N) WHERE n.v % 7 = 0 RETURN n ORDER BY n.v",
+		"MATCH (a)-[r:T]->(b) RETURN a, r, b",
+		"MATCH p = (a)-[:T]->(b) RETURN p",
+		"MATCH (n:N) RETURN count(n) AS c, collect(n.v)[0..3] AS head",
+		"MATCH (n:N) RETURN n.v AS v ORDER BY v DESC LIMIT 5",
+		"UNWIND range(1, 4) AS x RETURN x, x * $m AS y",
+	} {
+		params := map[string]expr.Value{"m": expr.IntegerValue(3)}
+		want, err := eng.Run(ctx, q, params)
+		if err != nil {
+			t.Fatalf("%s: Run: %v", q, err)
+		}
+		wantRows, werr := streamDrain(want)
+		_ = want.Close()
+		got, err := eng.RunStreamed(ctx, q, params)
+		if err != nil {
+			t.Fatalf("%s: RunStreamed: %v", q, err)
+		}
+		if got.life == nil {
+			t.Fatalf("%s: RunStreamed returned a materialised Result", q)
+		}
+		gotRows, gerr := streamDrain(got)
+		_ = got.Close()
+		if werr != nil || gerr != nil {
+			t.Fatalf("%s: errors %v / %v", q, werr, gerr)
+		}
+		if !slices.Equal(wantRows, gotRows) {
+			t.Fatalf("%s:\n Run      %v\n streamed %v", q, wantRows, gotRows)
+		}
+	}
+	if got := eng.deferred.Load(); got != 0 {
+		t.Fatalf("%d quota units held after every stream ended", got)
+	}
+}
+
+// TestStreamed_ReleasedOnEveryPath: exhaustion, Close before the first row, Close
+// mid-stream, a cancelled context and an error each release the snapshot and the
+// quota unit.
+func TestStreamed_ReleasedOnEveryPath(t *testing.T) {
+	eng, g := streamGraph(t, 20, &EngineOptions{})
+	base := g.MVCCStats().ActiveSnapshots
+	check := func(name string) {
+		t.Helper()
+		if got := g.MVCCStats().ActiveSnapshots; got != base {
+			t.Fatalf("%s: %d active snapshots, want %d", name, got, base)
+		}
+		if got := eng.deferred.Load(); got != 0 {
+			t.Fatalf("%s: %d quota units held", name, got)
+		}
+	}
+	open := func(ctx context.Context, q string) *Result {
+		t.Helper()
+		r, err := eng.RunStreamed(ctx, q, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if g.MVCCStats().ActiveSnapshots != base+1 || eng.deferred.Load() != 1 {
+			t.Fatal("an open stream holds no snapshot or no quota unit")
+		}
+		return r
+	}
+
+	r := open(context.Background(), "MATCH (n:N) RETURN n.v")
+	if _, err := streamDrain(r); err != nil {
+		t.Fatal(err)
+	}
+	check("exhaustion") // released before Close
+	_ = r.Close()
+
+	_ = open(context.Background(), "MATCH (n:N) RETURN n.v").Close()
+	check("close before the first row")
+
+	r = open(context.Background(), "MATCH (n:N) RETURN n.v")
+	r.Next()
+	_ = r.Close()
+	check("close mid-stream")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	r = open(ctx, "MATCH (n:N) RETURN n.v")
+	r.Next()
+	cancel()
+	for r.Next() {
+	}
+	if !errors.Is(r.Err(), context.Canceled) {
+		t.Fatalf("cancelled stream: err = %v", r.Err())
+	}
+	check("cancelled context")
+	_ = r.Close()
+
+	r = open(context.Background(), "MATCH (n:N) RETURN 10 / (n.v - 5) AS x")
+	if _, err := streamDrain(r); err == nil {
+		t.Fatal("division by zero not reported")
+	}
+	check("statement error")
+	_ = r.Close()
+}
+
+// TestStreamed_QuotaFallsBackToMaterialise: past MaxDeferredResults a streamed
+// call materialises and still answers; a negative cap never streams.
+func TestStreamed_QuotaFallsBackToMaterialise(t *testing.T) {
+	eng, g := streamGraph(t, 10, &EngineOptions{MaxDeferredResults: 2})
+	ctx := context.Background()
+	a, _ := eng.RunStreamed(ctx, "MATCH (n:N) RETURN n.v", nil)
+	b, _ := eng.RunStreamed(ctx, "MATCH (n:N) RETURN n.v", nil)
+	c, err := eng.RunStreamed(ctx, "MATCH (n:N) RETURN n.v", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.life == nil || b.life == nil || c.life != nil {
+		t.Fatalf("streamed = %v %v %v, want true true false", a.life != nil, b.life != nil, c.life != nil)
+	}
+	if rows, err := streamDrain(c); err != nil || len(rows) != 10 {
+		t.Fatalf("the materialised fallback returned %d rows (err %v), want 10", len(rows), err)
+	}
+	if got := g.MVCCStats().ActiveSnapshots; got != 2 {
+		t.Fatalf("%d active snapshots with two open streams, want 2", got)
+	}
+	_ = a.Close()
+	d, _ := eng.RunStreamed(ctx, "MATCH (n:N) RETURN n.v", nil)
+	if d.life == nil {
+		t.Fatal("a freed quota unit was not reused")
+	}
+	for _, r := range []*Result{b, c, d} {
+		_ = r.Close()
+	}
+
+	off, _ := streamGraph(t, 3, &EngineOptions{MaxDeferredResults: -1})
+	r, _ := off.RunStreamed(ctx, "MATCH (n:N) RETURN n.v", nil)
+	if r.life != nil {
+		t.Fatal("MaxDeferredResults < 0 still streamed")
+	}
+	_ = r.Close()
+}
+
+// TestStreamed_RevocationEndsTheStreamWithExactRows: a stream whose snapshot the
+// retention budget revokes stops with ErrSnapshotTooOld, and every row it
+// delivered shows the state at its start, although every node was rewritten.
+func TestStreamed_RevocationEndsTheStreamWithExactRows(t *testing.T) {
+	eng, g := streamGraph(t, 200, &EngineOptions{})
+	r, err := eng.RunStreamed(context.Background(), "MATCH (n:N) RETURN n.k AS k, n.v AS v", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = r.Close() }()
+	if !r.Next() {
+		t.Fatal(r.Err())
+	}
+	g.SetMVCCRetentionBudget(1)
+	defer g.SetMVCCRetentionBudget(0)
+	for i := int64(0); g.MVCCStats().SnapshotsRevoked == 0; i++ {
+		if i > 2_000_000 {
+			t.Fatalf("no snapshot revoked: %+v", g.MVCCStats())
+		}
+		k := fmt.Sprintf("k%d", i%200)
+		if _, err := eng.RunInTx(context.Background(), "MATCH (n:N {k: $k}) SET n.v = -1", map[string]expr.Value{"k": expr.StringValue(k)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows := 1
+	for r.Next() {
+		if v := r.ValueAt(1).(expr.IntegerValue); v < 0 {
+			t.Fatalf("row %d of a revoked stream shows a write made after its start (v = %d)", rows, v)
+		}
+		rows++
+	}
+	if !errors.Is(r.Err(), lpg.ErrSnapshotTooOld) {
+		t.Fatalf("err = %v after %d rows, want ErrSnapshotTooOld", r.Err(), rows)
+	}
+	if eng.deferred.Load() != 0 {
+		t.Fatal("a revoked stream kept its quota unit")
+	}
+}
+
+// TestStreamed_IdleStreamDoesNotDefeatRetention: an open, idle stream does not
+// hold versions past the budget — the vacuum revokes it and frees them.
+func TestStreamed_IdleStreamDoesNotDefeatRetention(t *testing.T) {
+	eng, g := streamGraph(t, 1, &EngineOptions{})
+	r, err := eng.RunStreamed(context.Background(), "MATCH (n:N) RETURN n.v", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = r.Close() }()
+	const budget = 64 << 10
+	g.SetMVCCRetentionBudget(budget)
+	defer g.SetMVCCRetentionBudget(0)
+	revoked := false
+	for i := int64(0); i < 20_000; i++ {
+		if err := g.SetNodeProperty("a", "w", lpg.Int64Value(i)); err != nil {
+			// The graph's only node key is generated; write through Cypher instead.
+			if _, err := eng.RunInTx(context.Background(), "MATCH (n:N) SET n.w = $i", map[string]expr.Value{"i": expr.IntegerValue(i)}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if g.MVCCStats().SnapshotsRevoked > 0 {
+			revoked = true
+			break
+		}
+	}
+	if !revoked {
+		t.Fatalf("the idle stream was never revoked; retained %d bytes against a budget of %d", g.RetainedVersionBytes(), budget)
+	}
+	// With the stream revoked the watermark passes it: retention falls back
+	// under the budget within a bounded number of further writes.
+	for i := 0; g.RetainedVersionBytes() > budget; i++ {
+		if i > 20_000 {
+			t.Fatalf("retained %d bytes after the stream was revoked, budget %d", g.RetainedVersionBytes(), budget)
+		}
+		if _, err := eng.RunInTx(context.Background(), "MATCH (n:N) SET n.w = 0", nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if r.Next() || !errors.Is(r.Err(), lpg.ErrSnapshotTooOld) {
+		t.Fatalf("the revoked idle stream: err = %v, want ErrSnapshotTooOld", r.Err())
+	}
+}
+
+// TestStreamed_CapsEndTheStreamAfterTheRowsBelowThem is decision D5.
+func TestStreamed_CapsEndTheStreamAfterTheRowsBelowThem(t *testing.T) {
+	ctx := context.Background()
+	eng, _ := streamGraph(t, 10, &EngineOptions{MaxResultRows: 4})
+	r, _ := eng.RunStreamed(ctx, "MATCH (n:N) RETURN n.v", nil)
+	rows, err := streamDrain(r)
+	_ = r.Close()
+	if len(rows) != 4 || !errors.Is(err, ErrResultRowsExceeded) {
+		t.Fatalf("row cap: %d rows, err %v; want 4 rows then ErrResultRowsExceeded", len(rows), err)
+	}
+	eng, _ = streamGraph(t, 10, &EngineOptions{MaxResultBytes: 4*perValueOverhead + 1})
+	r, _ = eng.RunStreamed(ctx, "MATCH (n:N) RETURN n.v", nil)
+	rows, err = streamDrain(r)
+	_ = r.Close()
+	if len(rows) == 0 || len(rows) >= 10 || !errors.Is(err, ErrResultBytesExceeded) {
+		t.Fatalf("byte cap: %d rows, err %v; want some rows then ErrResultBytesExceeded", len(rows), err)
+	}
+	if eng.deferred.Load() != 0 {
+		t.Fatal("a capped stream kept its quota unit")
+	}
+}
+
+// TestStreamed_RowAtServesOnlyTheCurrentRow is decision D2.
+func TestStreamed_RowAtServesOnlyTheCurrentRow(t *testing.T) {
+	eng, _ := streamGraph(t, 5, &EngineOptions{})
+	r, _ := eng.RunStreamed(context.Background(), "MATCH (n:N) RETURN n.v ORDER BY n.v", nil)
+	defer func() { _ = r.Close() }()
+	r.Next()
+	r.Next()
+	if v := r.RowAt(1)[0]; v != expr.IntegerValue(1) {
+		t.Fatalf("RowAt(current) = %v, want 1", v)
+	}
+	defer func() {
+		if recover() == nil {
+			t.Fatal("RowAt of a past row did not panic")
+		}
+	}()
+	_ = r.RowAt(0)
+}
+
+// TestStreamed_WritesStayMaterialised: RunAnyStreamed materialises a writing
+// statement (decision D6) and streams a read after the session's own write.
+func TestStreamed_WritesStayMaterialised(t *testing.T) {
+	eng, _ := streamGraph(t, 3, &EngineOptions{})
+	sess := eng.NewSession()
+	ctx := context.Background()
+	w, err := sess.RunAnyStreamed(ctx, "CREATE (n:N {v: 99}) RETURN n.v AS v", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w.life != nil {
+		t.Fatal("a writing statement was streamed")
+	}
+	_ = w.Close()
+	r, err := sess.RunAnyStreamed(ctx, "MATCH (n:N) WHERE n.v = 99 RETURN count(n) AS c", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.life == nil || !r.Next() || r.ValueAt(0) != expr.IntegerValue(1) {
+		t.Fatalf("the streamed read after the session's write: %v (err %v)", r.ValueAt(0), r.Err())
+	}
+	_ = r.Close()
+}
+
+// TestStreamed_FinalizerReleasesADroppedStream: a stream dropped without Close is
+// released by the finalizer, which must not block.
+func TestStreamed_FinalizerReleasesADroppedStream(t *testing.T) {
+	eng, g := streamGraph(t, 20, &EngineOptions{})
+	base := g.MVCCStats().ActiveSnapshots
+	func() {
+		r, err := eng.RunStreamed(context.Background(), "MATCH (n:N) RETURN n.v", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Next()
+	}()
+	for i := 0; eng.deferred.Load() != 0 || g.MVCCStats().ActiveSnapshots != base; i++ {
+		if i > 200 {
+			t.Fatalf("a dropped stream was not released: %d quota units, %d snapshots", eng.deferred.Load(), g.MVCCStats().ActiveSnapshots)
+		}
+		runtime.GC()
+		runtime.Gosched()
+	}
+}

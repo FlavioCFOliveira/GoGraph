@@ -275,6 +275,9 @@ type vleRelInfo struct {
 }
 
 type buildOpts struct {
+	// streamed marks the build of a streamed read ([Engine.RunStreamed]); it
+	// declines the operators that would buffer the whole result.
+	streamed bool
 	// inTx carries the state of a `CALL { … } IN TRANSACTIONS` statement's
 	// builds between the engine and the CallSubquery cases of both builders
 	// (rmp #3201); nil on every other build. See [inTxBuild].
@@ -894,6 +897,21 @@ type EngineOptions struct {
 	//   - A positive value overrides the default (a byte count).
 	//   - [GlobalMaxResultBytesUnlimited] (-1) disables the ceiling entirely.
 	GlobalMaxResultBytes int64
+
+	// MaxDeferredResults caps how many streamed Results ([Engine.RunStreamed],
+	// [Session.RunAnyStreamed]) may hold a read snapshot open at once, engine-wide
+	// (docs/design-statement-lifecycle.md, decision D3). Each one occupies a
+	// reader slot of the MVCC horizon until it is exhausted or closed, and the
+	// horizon has [mvcc.HorizonCapacity] slots shared by every reader; past
+	// them reclamation suspends. When the cap is reached a streamed call
+	// degrades to the materialised path: it drains the statement and releases
+	// its snapshot before returning, exactly as [Engine.Run] does, so saturation
+	// costs memory and latency, never an error.
+	//
+	//   - Zero (the default) selects [DefaultMaxDeferredResults].
+	//   - A positive value overrides it.
+	//   - A negative value disables streaming: every streamed call materialises.
+	MaxDeferredResults int
 
 	// MaxCollectItems bounds the number of values a single buffering aggregator
 	// — collect(), collect(DISTINCT …), percentileCont(), percentileDisc() —
@@ -1632,6 +1650,11 @@ type Engine struct {
 	// test can CONSTRUCT the holder's outcome between two attempts. Production
 	// never sets it.
 	mergeRaceRetryHookForTest func(attempt int)
+	// maxDeferred is the resolved [EngineOptions.MaxDeferredResults]: the cap on
+	// streamed Results holding a snapshot, or a negative value when streaming is
+	// disabled. deferred counts the streamed Results holding one now.
+	maxDeferred int64
+	deferred    atomic.Int64
 	// inTxBatchCommittedHookForTest is a TEST SEAM for rmp #3201, set only by
 	// tests before the engine is shared: [Engine.runInTransactions] calls it, on
 	// the statement's goroutine, after batch k has committed and before batch k+1
@@ -2053,6 +2076,7 @@ func NewEngineWithOptions(g *lpg.Graph[string, float64], opts EngineOptions) *En
 		csrPairCache:           newCSRPairCacheIfEnabled(opts.DisableCSRPairCache),
 		maxResultRows:          resolveMaxResultRows(opts.MaxResultRows),
 		maxResultBytes:         resolveMaxResultBytes(opts.MaxResultBytes),
+		maxDeferred:            resolveMaxDeferredResults(opts.MaxDeferredResults),
 		maxCollectItems:        opts.MaxCollectItems,
 		hashJoinEnabled:        !opts.DisableHashJoin,
 		rangeSeekEnabled:       !opts.DisableRangeIndexSeek,
@@ -2841,6 +2865,16 @@ func errRunWrite() error {
 // transaction, which executes at the transaction's instant and leaves releasing
 // it to [ExplicitTx.Commit] / [ExplicitTx.Rollback].
 func (e *Engine) runRead(ctx context.Context, query string, params map[string]expr.Value, at *pinnedView) (res *Result, err error) {
+	return e.runReadMode(ctx, query, params, at, false)
+}
+
+// runReadMode is [Engine.runRead] with the result's lifetime made explicit:
+// streamed asks for a Result that reads as it is iterated, holding the
+// statement's snapshot until it is exhausted or closed ([Engine.RunStreamed]).
+// It is honoured only for an autocommit statement that builds a plan, and only
+// while the deferred-result quota has room; otherwise the statement is
+// materialised exactly as runRead does.
+func (e *Engine) runReadMode(ctx context.Context, query string, params map[string]expr.Value, at *pinnedView, streamed bool) (res *Result, err error) {
 	defer cmetrics.Time("cypher.Run").Stop()
 	defer func() {
 		if err != nil {
@@ -3002,6 +3036,11 @@ func (e *Engine) runRead(ctx context.Context, query string, params map[string]ex
 	// materialised below while the snapshot is held, and the snapshot is validated
 	// after the drain, so a statement whose snapshot the retention budget revoked
 	// returns ErrSnapshotTooOld and never a row read after its versions were freed.
+	// A streamed statement hands its snapshot, operator tree and quota unit to
+	// the Result it returns (docs/design-statement-lifecycle.md Part A).
+	if streamed && at == nil && e.acquireDeferred() {
+		return e.runReadStreamed(ctx, entry, plan, params, queryReg)
+	}
 	// The snapshot is held by the statement's lifecycle ([stmtLife]), which
 	// releases it exactly once when this call returns, and only when the
 	// statement opened it.
@@ -3022,7 +3061,7 @@ func (e *Engine) runRead(ctx context.Context, query string, params map[string]ex
 	// throttle, same convergence, none of it on the query.
 	func() {
 		var hintNotes []Notification
-		op, cols, err := e.buildReadPhysicalNotes(ctx, entry, plan, params, queryReg, nil, snap, nil, &hintNotes, nil)
+		op, cols, err := e.buildReadPhysicalNotes(ctx, entry, plan, params, queryReg, nil, snap, nil, &hintNotes, nil, false)
 		if err != nil {
 			buildErr = err
 			return
@@ -3093,7 +3132,7 @@ func (e *Engine) buildReadPhysical(
 	snap *lpg.Snapshot,
 	estimates *planEstimateSink,
 ) (exec.Operator, []string, error) {
-	return e.buildReadPhysicalNotes(ctx, entry, plan, params, queryReg, prof, snap, estimates, nil, nil)
+	return e.buildReadPhysicalNotes(ctx, entry, plan, params, queryReg, prof, snap, estimates, nil, nil, false)
 }
 
 // buildReadPhysicalNotes is [Engine.buildReadPhysical] that also reports, into
@@ -3119,6 +3158,7 @@ func (e *Engine) buildReadPhysicalNotes(
 	estimates *planEstimateSink,
 	notes *[]Notification,
 	inTx *inTxBuild,
+	streamed bool,
 ) (exec.Operator, []string, error) {
 	// EVERY read this build binds goes through rv, so the whole query observes
 	// ONE instant (rmp #2289). A nil snapshot yields a view of the current
@@ -3283,6 +3323,7 @@ func (e *Engine) buildReadPhysicalNotes(
 	if entry != nil && inTx == nil && prof == nil && estimates == nil && len(bopts.reorderSwap) == 0 && len(bopts.anchorSwap) == 0 {
 		bopts.layoutMemo = &entry.layouts
 	}
+	bopts.streamed = streamed
 	switch {
 	case inTx != nil:
 		bopts.inTx, bopts.hints = inTx, inTx.hints
@@ -6753,6 +6794,16 @@ type Result struct {
 	globalMem     *globalMemBudget
 	globalCharged int64
 
+	// life is the lifecycle of a STREAMED Result ([Engine.RunStreamed]): the
+	// snapshot, operator tree and quota unit the Result reads through while it
+	// is iterated, released on exhaustion, on Close or by the finalizer. nil for
+	// every materialised Result. streamRows counts the rows delivered, so RowAt
+	// can tell the current row; streamBytes accumulates their estimated size for
+	// the byte cap, which a streamed Result enforces row by row.
+	life        *stmtLife
+	streamRows  int64
+	streamBytes int64
+
 	// notifications holds the out-of-band plan-time advisories for this query
 	// (e.g. a Cartesian-product warning, #1483). They are exposed verbatim via
 	// [Result.Notifications] and never affect the rows iterated.
@@ -6827,15 +6878,20 @@ func (r *Result) Next() bool {
 		}
 		return false
 	}
-	if !r.rs.Next() {
+	if !r.rsNext() {
+		r.endStream()
 		return false
 	}
 	if r.maxRows > 0 {
 		r.rowCount++
 		if r.rowCount > r.maxRows {
 			r.rowsErr = ErrResultRowsExceeded
+			r.endStream()
 			return false
 		}
+	}
+	if r.life != nil {
+		return r.nextStreamed()
 	}
 	return true
 }
@@ -6880,6 +6936,13 @@ func (r *Result) Record() exec.Record {
 // it panics if i is out of range. This is the allocation-free row accessor: it
 // never builds the per-row map that [Result.Record] returns.
 func (r *Result) RowAt(i int) []expr.Value {
+	if r.life != nil {
+		// A streamed Result holds only its current row (design decision D2).
+		if i != int(r.streamRows)-1 || r.streamRows == 0 {
+			panic(fmt.Sprintf("cypher: Result.RowAt(%d) on a streamed result, whose only readable row is the current one", i))
+		}
+		return r.rs.Row()
+	}
 	return r.rowSlice(i)
 }
 
@@ -7798,6 +7861,11 @@ func (r *Result) closeLocked() error {
 		r.globalCharged = 0
 	}
 	err := r.rs.Close()
+	if r.life != nil {
+		// A streamed Result: its operator tree is closed above, so no read can
+		// follow the snapshot's release.
+		r.life.release()
+	}
 	if r.buf != nil && !r.bufHandled {
 		// Fallback path: the index buffer was not flipped under the barrier
 		// (e.g. a Result that was never materialised). Commit/roll back here as
@@ -7910,6 +7978,15 @@ func finalizeResult(r *Result) {
 		return
 	}
 	cmetrics.IncCounter("cypher.result.leaked", 1)
+	if r.life != nil {
+		// A streamed Result's close joins its operator workers, and the runtime
+		// runs finalizers on one goroutine that must not block, so the close runs
+		// on a goroutine of its own (docs/design-statement-lifecycle.md §A.2.2).
+		// Until it ends the snapshot stays registered — revocable, so bounded by
+		// the retention budget — and the quota unit stays held.
+		go func() { _ = r.closeLocked() }()
+		return
+	}
 	_ = r.closeLocked()
 }
 
@@ -13460,7 +13537,10 @@ func tryBuildParallelScanProject(
 	procReg *procs.Registry,
 	bopts *buildOpts,
 ) (exec.Operator, bool, error) {
-	if bopts == nil || !bopts.parallelScanEnabled {
+	// A streamed read declines the tier: ParallelScanProject buffers every row its
+	// workers produce before the first one is emitted, which is the whole result
+	// in memory — what streaming exists to avoid (rmp #1826).
+	if bopts == nil || !bopts.parallelScanEnabled || bopts.streamed {
 		return nil, false, nil
 	}
 	lw, ok := walker.(*lpgNodeWalker)

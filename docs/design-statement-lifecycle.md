@@ -737,3 +737,90 @@ code for this refusal was not located in source.
   applied and before `commitUnderBarrier` (B.3 row 3).
 * `cypher.intx.batch-committed` — `runInTransactions`, after a batch's commit
   and before the next batch fills (B.3 row 6).
+
+### D.4 Step 3 (#3224 deferral) and #1826: deviations
+
+Steps 3 and #1826 are implemented; #1825 is not (D.6).
+
+1. **Explicit-transaction statements stay materialised.** Only the autocommit
+   entry points stream (`Engine.RunStreamed`, `Session.RunAnyStreamed`, Bolt
+   autocommit `RUN`). `ExplicitTx` therefore never holds a deferred Result, and
+   A.2.6's closing of deferred results at `Commit`/`Rollback` is not needed.
+2. **A streamed read declines the parallel scan-project tier**
+   (`tryBuildParallelScanProject`, `buildOpts.streamed`). That operator buffers
+   every worker's output before emitting the first row, which is the whole
+   result in memory and contradicts #1826's bounded-memory criterion. The
+   parallel aggregation tiers, whose output is small, are unchanged. **This
+   costs single-query throughput and needs a decision (D.7).**
+3. **The finalizer closes a dropped stream on a goroutine of its own**, which
+   joins the operator tree and then ends the snapshot. A.2.2 proposed ending the
+   snapshot without joining the tree; joining first keeps the order "no read
+   after release" on this path too, and still never blocks the finalizer.
+4. **No memory charge in the lifecycle.** A streamed Result retains no rows, so
+   it charges nothing to `GlobalMaxResultBytes`; the row and byte caps are
+   enforced cumulatively as rows are produced (D5).
+5. **Panics during iteration.** A streamed Result runs its operator tree in
+   `Next`, outside `RunStreamed`'s recover boundary, so `Next` converts an
+   operator panic to an error wrapping `ErrInternalPanic`. Over Bolt such a
+   panic now ends the exchange with `RUN SUCCESS` then `PULL FAILURE
+   Neo.DatabaseError.General.UnknownError`, where it used to fail the `RUN`. It
+   is the one change in Bolt message order outside D5 and the revocation case
+   A.2.3 already names.
+6. **`RowAt` on a streamed Result panics for any row but the current one**,
+   as it already panics for an index out of range (D2).
+
+### D.5 Exported identifiers added in step 3
+
+| Package | Identifier |
+|---|---|
+| `cypher` | `func (e *Engine) RunStreamed(ctx context.Context, query string, params map[string]expr.Value) (*Result, error)` |
+| `cypher` | `func (s *Session) RunAnyStreamed(ctx context.Context, query string, params map[string]any) (*Result, error)` |
+| `cypher` | `EngineOptions.MaxDeferredResults int` |
+| `cypher` | `const DefaultMaxDeferredResults = 256` (not in A.5) |
+
+`bolt/server` adds no export. `MaxTxIdleTime` now also bounds an open
+autocommit result stream (D4); the reaped stream's next message receives
+`Neo.ClientError.Transaction.TransactionTimedOut`.
+
+### D.6 #1825 not implemented: its acceptance criterion needs a decision
+
+A.7 says #1825 keeps entity cells as ids and boxes them in `Next`. With
+streaming in place, `Next` is where the operator tree runs, so a streamed
+Result already boxes each entity when its row is produced, once, with the
+snapshot held and validated: moving the boxing inside `Next` changes nothing
+measurable. The task's criterion — "entity projections avoid per-row boxing" —
+cannot be met by boxing in `Next`; it needs one of: (a) a reused per-column
+node buffer whose values are valid until the next `Next`; (b) a Bolt path that
+encodes an entity straight from the snapshot, bypassing `expr.NodeValue`, with
+the validation placed before the record is sent; (c) closing #1825 as subsumed
+by streaming. This is put to the user rather than chosen here.
+
+### D.7 Measured: bounded memory against single-query throughput
+
+A/B against base `79722ef5`, both built outside the repository, interleaved,
+`-count=5`, `GOGRAPH_FSYNC_LATENCY=off`, Apple M4 (raw files in
+`/Volumes/DataAUX/cache/u29v/`). Both benchmarks drive a Bolt session: RUN,
+PULL all, every RECORD encoded.
+
+| Benchmark | sec/op | B/op | allocs/op |
+|---|---|---|---|
+| `BoltPullEntities` (RETURN n, 2,000 nodes, 8 properties) | 1.919 ms → 1.952 ms (+1.73 %, p=0.032) | 2.555 Mi → 2.524 Mi (−1.21 %) | 73.81 k → 73.81 k |
+| `BoltPullScalarsLarge` (2 scalar columns, 100,000 nodes) | 11.67 ms → 27.52 ms (**+135.84 %**, p=0.008) | 11.82 Mi → 5.45 Mi (−53.93 %) | 402.3 k → 401.1 k |
+
+Heap in use halfway through a 200,000-row PULL, after a GC
+(`TestBoltPullHeapHalfway`, `STREAM_HEAPPROF_DIR`): base +26.6 MB over the
+pre-PULL heap; streamed +2.9 MB; streamed with the parallel tier left on
++20.1 MB. In the halfway heap profile the base's query-side holders are
+`ParallelScanProject.runMorsel` (9.19 MB cum) and `Result.materialize`
+(6.11 MB); the streamed profile shows none, its residue being the benchmark
+sink's 1 MiB encode buffer.
+
+The regression is the parallel tier, not streaming: with the tier left on, the
+streamed `BoltPullScalarsLarge` runs at 11.0–11.8 ms, base parity, and holds
++20.1 MB. Options: (a) keep the tier off for streamed reads — bounded memory,
+slower single large queries (under concurrency the parallel governor grants
+one worker anyway); (b) keep it on — base speed, memory O(result) for every
+scan above the parallel threshold, so #1826's criterion fails exactly where it
+matters; (c) make the parallel scan-project stream: workers fill bounded morsel
+buffers consumed in order, bounding memory at W morsels while keeping the
+parallelism. Recommended: (c), with (a) until it lands.

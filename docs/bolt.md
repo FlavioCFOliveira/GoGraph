@@ -118,7 +118,7 @@ value.
 | `MaxInFlightPerConnection` | `DefaultMaxInFlightPerConnection` (1024) | Caps the number of `RUN` statements issued inside a single explicit transaction before `COMMIT`/`ROLLBACK`. Exceeding it returns a `Neo.ClientError.General.LimitExceeded` failure. Auto-commit cursors are not counted. |
 | `ConnTimeout` | `DefaultConnTimeout` (**0 — disabled**) | Per-connection read deadline, reset before each message read when set. **Disabled by default since rmp #2807**: it was 30 s, and it ran while the message loop executed the client's own statement, so it closed BUSY connections — measured at 110 ms against a 100 ms bound on a 900 ms statement. Liveness against a peer that has vanished comes from TCP keep-alive instead (see [Liveness: TCP keep-alive](#liveness-tcp-keep-alive)). Set it to reclaim a connection that is alive but silent; note that it also bounds a single long statement, so size it above the slowest statement expected, not merely above think-time. The unauthenticated version-negotiation handshake is bounded separately and unconditionally (`DefaultHandshakeTimeout`, 10 s); the window between that handshake and a successful `LOGON` is bounded by this field alone. |
 | `DatabaseName` | `DefaultDatabaseName` (`neo4j`) | The name reported in result metadata for a client that selects no database. A client that names one has its own name echoed back. See the `db` note under [Protocol conformance notes](#protocol-conformance-notes). |
-| `MaxTxIdleTime` | `DefaultMaxTxIdleTime` (**0 — disabled**) | How long an **open** explicit transaction may go without the client sending a message, after which it is rolled back. Distinct from `DefaultTxTimeout`, which caps total lifetime however busy the transaction is. **Disabled by default since rmp #2807** — 5 s until rmp #2806, then 30 minutes — matching PostgreSQL's `idle_in_transaction_session_timeout`. Set it to reclaim an abandoned transaction; see [Abandoned transactions](#abandoned-transactions) for what leaving it disabled costs. |
+| `MaxTxIdleTime` | `DefaultMaxTxIdleTime` (**0 — disabled**) | How long an **open** explicit transaction, or an open autocommit result stream (see [Streamed results](#streamed-results)), may go without the client sending a message, after which the transaction is rolled back or the stream closed. Distinct from `DefaultTxTimeout`, which caps total lifetime however busy the transaction is. **Disabled by default since rmp #2807** — 5 s until rmp #2806, then 30 minutes — matching PostgreSQL's `idle_in_transaction_session_timeout`. Set it to reclaim an abandoned transaction; see [Abandoned transactions](#abandoned-transactions) for what leaving it disabled costs. |
 | `MaxOpenTxPerPrincipal` | `DefaultMaxOpenTxPerPrincipal` (2048) | How many explicit transactions one authenticated principal may hold **open** at once, across all its connections. Exceeding it fails the `BEGIN` with `Neo.TransientError.Transaction.MaximumTransactionLimitReached` — Neo4j's own TRANSIENT code, so a driver retries — and the session enters **FAILED**, like every refused `BEGIN`, so a `RUN` pipelined behind it is `IGNORED`; the retry follows a `RESET` (rmp #3187, superseding the READY of rmp #2561). A negative value disables it. Under the default configuration the quota cannot bind: a connection holds at most one open transaction and `MaxConnections` defaults to 1024, so the connection ceiling is reached first. It binds again for an operator who raises `MaxConnections` above 2048, and it is what isolates one principal from another (rmp #2419). |
 | `MaxInboundDecodeBytes` | derived, or `DefaultMaxInboundDecodeBytes` (1 GiB) | Engine-wide ceiling on the decoded-collection memory in flight across **all** connections while messages are being decoded, so the per-message cap multiplied by `MaxConnections` is not the real bound. Zero derives one eighth of `GOMEMLIMIT` when the operator has set one, and falls back to 1 GiB when they have not; `MaxInboundDecodeBytesUnlimited` (-1) opts out. When the pool is drawn down, further inbound decodes fail fast with a retryable transient error rather than allocating. |
 | `DefaultTxTimeout` | `DefaultTxTimeout` (**0 — disabled**) | Total wall-clock lifetime of an explicit transaction when the client sends no `tx_timeout` of its own, however busy it is. A client-supplied `tx_timeout` takes precedence. **Disabled by default since rmp #2807** — 30 s until rmp #2806, then 30 minutes — matching PostgreSQL's `transaction_timeout` and Neo4j's `db.transaction.timeout`, both of which also ship at 0. The cost is that a transaction which keeps talking but never finishes holds its versions and its horizon slot for as long as its connection lives. |
@@ -373,6 +373,31 @@ FAILED state, until the client sends `RESET` (per the Bolt v5 spec).
   closes the connection.
 * Re-authentication is therefore `LOGOFF` then `LOGON`, the sequence the official
   drivers send on an idle pooled connection.
+
+### Streamed results
+
+An autocommit `RUN` of a reading statement is **streamed** (rmp #1826): the
+server keeps the statement's MVCC snapshot and its operator tree open across
+`PULL` round trips and produces each row when it is pulled, so a large result
+is never held in memory whole. A writing statement, and every statement of an
+explicit transaction, is executed in full at `RUN`, as before.
+
+- Every row is read at the statement's single instant and checked before it is
+  sent. If the MVCC retention budget revokes an open stream's snapshot, the
+  stream ends with `Neo.TransientError.Transaction.Outdated` after the rows
+  already sent.
+- `MaxResultRows` and `MaxResultBytes` are enforced as rows are produced: a
+  stream that reaches a cap sends the rows below it, then
+  `Neo.ClientError.General.LimitExceeded`.
+- An error raised while the rows are produced, including an internal fault,
+  arrives as the `PULL` `FAILURE`; the `RUN` has already succeeded.
+- `MaxTxIdleTime` also bounds an open stream: a client that stops pulling has
+  its stream closed and its snapshot released after that long, and its next
+  message receives `Neo.ClientError.Transaction.TransactionTimedOut`.
+- At most `cypher.EngineOptions.MaxDeferredResults` streams (default 256) hold
+  a snapshot at once; past that, a statement is executed in full at `RUN`.
+- A streamed read does not use the parallel scan-and-project operator, which
+  would buffer the whole result before sending its first row.
 
 ### Protocol conformance notes
 

@@ -1,0 +1,194 @@
+package cypher
+
+// streamed.go — streamed read Results (rmp #3224 step 3; docs/design-statement-lifecycle.md
+// Part A).
+//
+// A streamed Result does not drain its statement before it is returned. It keeps
+// the statement's revocable MVCC snapshot and its operator tree, and produces each
+// row when Next is called:
+//
+//   - every row is read at the statement's one instant, and is exposed only after
+//     [lpg.Graph.CheckSnapshot] has proved the reads behind it exact, so a
+//     revocation ends the iteration with ErrSnapshotTooOld and never delivers an
+//     inexact row;
+//   - the row and byte caps are enforced as rows are produced, so a cap trip ends
+//     the iteration after the rows below the cap (design decision D5);
+//   - the snapshot, the tree and the quota unit are released on exhaustion, on
+//     Close, or — for a Result its caller dropped — by the finalizer;
+//   - at most [EngineOptions.MaxDeferredResults] streamed Results hold a snapshot
+//     at once; past the cap a streamed call materialises, as Run does.
+
+import (
+	"context"
+	"fmt"
+
+	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
+	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
+	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
+)
+
+// DefaultMaxDeferredResults is the default of [EngineOptions.MaxDeferredResults]:
+// a quarter of the MVCC horizon's reader slots, leaving the rest to statements
+// in flight, explicit read transactions and checkpoint captures.
+const DefaultMaxDeferredResults = 256
+
+// resolveMaxDeferredResults applies [EngineOptions.MaxDeferredResults]' encoding.
+func resolveMaxDeferredResults(opt int) int64 {
+	switch {
+	case opt == 0:
+		return DefaultMaxDeferredResults
+	case opt < 0:
+		return -1
+	default:
+		return int64(opt)
+	}
+}
+
+// acquireDeferred takes one unit of the deferred-result quota and reports
+// whether it got one. A unit taken is returned by the Result's lifecycle.
+func (e *Engine) acquireDeferred() bool {
+	if e.maxDeferred < 0 {
+		return false
+	}
+	if e.deferred.Add(1) > e.maxDeferred {
+		e.deferred.Add(-1)
+		return false
+	}
+	return true
+}
+
+// RunStreamed is [Engine.Run] with a Result that reads as it is iterated
+// instead of being drained before the call returns. It accepts exactly the
+// statements Run accepts and refuses the same ones.
+//
+// # The contract that differs from Run
+//
+//   - Close is mandatory. Until the Result is exhausted or closed it holds a
+//     read snapshot, which retains every version written after the statement
+//     began, and an operator tree. A Result dropped without Close is released by
+//     a finalizer at an unpredictable time and counted in cypher.result.leaked.
+//   - Err may report an error after rows were returned: the statement's errors
+//     surface as they are met, a row or byte cap ends the iteration after the
+//     rows below it, and a snapshot revoked by the retention budget
+//     ([lpg.Graph.SetMVCCRetentionBudget]) ends it with an error matching
+//     [lpg.ErrSnapshotTooOld]. Every row returned before the error is exact.
+//   - RowAt accepts only the current row's index.
+//   - ctx governs the whole iteration, not only the call: cancelling it ends the
+//     iteration with ctx's error.
+//
+// When [EngineOptions.MaxDeferredResults] streamed Results already hold a
+// snapshot, or streaming is disabled, the statement is materialised and the
+// Result behaves exactly as Run's. EXPLAIN, PROFILE, DDL and SHOW statements
+// are always materialised.
+//
+// The returned Result is NOT safe for concurrent use.
+func (e *Engine) RunStreamed(ctx context.Context, query string, params map[string]expr.Value) (res *Result, err error) {
+	q := beginQuery(queryAPIRun)
+	defer func() { q.end(res, err) }()
+	return e.runReadMode(ctx, query, params, nil, true)
+}
+
+// RunAnyStreamed is [Session.RunAny] with a streamed Result for a reading
+// statement ([Engine.RunStreamed]): it binds `any`-typed parameters, routes a
+// writing statement to [Session.RunInTx], whose Result is materialised as
+// always, and streams a reading one after waiting for this session's own
+// commits to become visible.
+//
+// It is the autocommit entry point a server uses to stream a result across
+// client round trips.
+func (s *Session) RunAnyStreamed(ctx context.Context, query string, params map[string]any) (*Result, error) {
+	converted, err := BindParams(params)
+	if err != nil {
+		return nil, err
+	}
+	if queryHasWritingClause(query) {
+		return s.RunInTx(ctx, query, converted)
+	}
+	if err := s.awaitOwnWrites(ctx); err != nil {
+		return nil, err
+	}
+	return s.eng.RunStreamed(ctx, query, converted)
+}
+
+// runReadStreamed builds plan at a fresh revocable snapshot and returns a
+// streamed Result that owns the snapshot, the operator tree and the quota unit
+// the caller acquired. On any failure before the Result exists, every one of
+// them is released here.
+func (e *Engine) runReadStreamed(ctx context.Context, entry *planCacheEntry, plan ir.LogicalPlan, params map[string]expr.Value, queryReg expr.FunctionRegistry) (*Result, error) {
+	life := &stmtLife{g: e.g, quota: &e.deferred}
+	life.own(e.g.BeginReadRevocable())
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			life.release()
+		}
+	}()
+	var hintNotes []Notification
+	op, cols, err := e.buildReadPhysicalNotes(ctx, entry, plan, params, queryReg, nil, life.snap, nil, &hintNotes, nil, true)
+	if err != nil {
+		return nil, fmt.Errorf("cypher: build plan: %w", err)
+	}
+	// The tree runs under a context of its own, so releasing the Result cancels
+	// whatever work its operators have in flight.
+	opCtx, cancel := context.WithCancel(ctx)
+	life.cancel = cancel
+	rs := exec.Run(opCtx, op, cols)
+	life.rs = rs
+	r := newResultWithLimit(rs, cols, nil, nil, nil, e.maxResultRows, e.maxResultBytes)
+	r.life = life
+	r.notifications = withHintNotes(entry.notifications, hintNotes)
+	handedOff = true
+	return r, nil
+}
+
+// nextStreamed finishes [Result.Next] for a streamed Result, after the operator
+// tree produced a row and the row cap admitted it: the byte cap, then the
+// validation that makes the row exact.
+func (r *Result) nextStreamed() bool {
+	if r.maxBytes > 0 {
+		r.streamBytes += estimateRowSize(r.rs.Row())
+		if r.streamBytes > r.maxBytes {
+			r.rowsErr = ErrResultBytesExceeded
+			r.endStream()
+			return false
+		}
+	}
+	// Every read behind this row happened before this check: a nil result proves
+	// them exact (rmp #3141).
+	if err := r.life.check(); err != nil {
+		r.rowsErr = fmt.Errorf("cypher: %w", err)
+		r.endStream()
+		return false
+	}
+	r.streamRows++
+	return true
+}
+
+// endStream releases a streamed Result's lifecycle once its iteration has
+// ended; it does nothing for a materialised Result. The ResultSet keeps the
+// error that ended it, so Err still reports it.
+func (r *Result) endStream() {
+	if r.life != nil {
+		r.life.release()
+	}
+}
+
+// rsNext advances the ResultSet. For a streamed Result the operator tree runs
+// here, after the call that built it returned, so the panic boundary that call
+// installed ([recoverQueryPanic]) no longer covers it: a panic raised by an
+// operator is converted here instead, to an error wrapping [ErrInternalPanic]
+// that ends the iteration, exactly as it would have ended the call.
+func (r *Result) rsNext() (ok bool) {
+	if r.life == nil {
+		return r.rs.Next()
+	}
+	defer func() {
+		if p := recover(); p != nil {
+			var err error
+			convertQueryPanic(p, &err, "cypher.Result.Next", "cypher.Run.panics")
+			r.rowsErr = err
+			ok = false
+		}
+	}()
+	return r.rs.Next()
+}

@@ -1509,7 +1509,7 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 	syncTxTimer := func() {
 		at := effectiveTxDeadline()
 		switch {
-		case sess.txActive && !at.IsZero():
+		case sess.idleBounded() && !at.IsZero():
 			if txTimer != nil && at.Equal(txTimerAt) {
 				return // already armed for exactly this instant
 			}
@@ -1590,6 +1590,16 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 			txTimer = nil
 			txTimerC = nil
 			txTimerAt = time.Time{}
+			if !sess.txActive && sess.idleBounded() {
+				// An autocommit result stream left open and silent (design decision
+				// D4): closing it releases its read snapshot. The client's next
+				// message receives the TransactionTimedOut FAILURE.
+				s.log.Warn("bolt: autocommit result stream idle too long; closed",
+					slog.String("remote", remote),
+					slog.Duration("max_idle", s.opts.MaxTxIdleTime))
+				incCounter(metricTxIdleReaped)
+				sess.reapTimedOutTx()
+			}
 			if sess.txActive {
 				// Which bound fired decides the log line and the metric: a SILENT
 				// transaction and a merely long one are different operational
@@ -1733,6 +1743,9 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 				return
 			}
 
+			// A RUN that opened an autocommit result stream starts its idle bound
+			// now, and a PULL that ended one clears it (design decision D4).
+			sess.touchTx()
 			// Re-arm or stop the transaction-timeout reaper to match the new state.
 			syncTxTimer()
 

@@ -208,7 +208,7 @@ func (e *Engine) runInTransactions(ctx context.Context, sess *lpg.Session[string
 	var outer exec.Operator = exec.NewSingleRowOperator()
 	if cs.Outer != nil {
 		st.outerPhase = true
-		op, _, berr := e.buildReadPhysicalNotes(ctx, entry, cs.Outer, params, queryReg, nil, outerLife.snap, nil, nil, st)
+		op, _, berr := e.buildReadPhysicalNotes(ctx, entry, cs.Outer, params, queryReg, nil, outerLife.snap, nil, nil, st, false)
 		st.outerPhase = false
 		if berr != nil {
 			return nil, fmt.Errorf("cypher: build plan: %w", berr)
@@ -331,7 +331,7 @@ func (e *Engine) runInTransactions(ctx context.Context, sess *lpg.Session[string
 	endLife.own(beginReadFor(ctx, e, lsess))
 	defer endLife.release()
 	var hintNotes []Notification
-	op, cols, berr := e.buildReadPhysicalNotes(ctx, entry, entry.plan, params, queryReg, nil, endLife.snap, nil, &hintNotes, st)
+	op, cols, berr := e.buildReadPhysicalNotes(ctx, entry, entry.plan, params, queryReg, nil, endLife.snap, nil, &hintNotes, st, false)
 	if berr != nil {
 		return nil, fail(0, fmt.Errorf("cypher: build plan: %w", berr))
 	}

@@ -9,11 +9,19 @@ package cypher
 // one owner of such a snapshot: it opens or borrows it, validates the reads made
 // through it, and releases it exactly once.
 //
-// The design gives the lifecycle the operator tree, the memory charge and a
-// deferred-result quota unit as well; those belong to the deferral step (#3224
-// step 3), which has not landed, so the type holds only what is used today.
+// A STREAMED Result (rmp #3224 step 3, [Engine.RunStreamed]) owns its
+// lifecycle: besides the snapshot it holds the operator tree it reads through,
+// the context that cancels that tree's workers, and one unit of the engine's
+// deferred-result quota. release closes the tree before it ends the snapshot,
+// so no read can follow the snapshot's release. A streamed read charges no
+// engine-wide memory — its rows are not retained — so the lifecycle carries no
+// memory charge (docs/design-statement-lifecycle.md Part D).
 
 import (
+	"context"
+	"sync/atomic"
+
+	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
@@ -34,6 +42,16 @@ type stmtLife struct {
 	owns bool
 	// released makes release idempotent.
 	released bool
+
+	// The three fields below are set only for a streamed Result.
+	//
+	// rs is the result set over the operator tree; release closes it, which
+	// joins the tree's workers, before ending the snapshot.
+	rs *exec.ResultSet
+	// cancel cancels the context the operator tree runs under.
+	cancel context.CancelFunc
+	// quota is the engine's deferred-result counter, decremented on release.
+	quota *atomic.Int64
 }
 
 // own makes l the owner of snap, which l releases.
@@ -60,7 +78,25 @@ func (l *stmtLife) release() {
 		return
 	}
 	l.released = true
+	if l.cancel != nil {
+		l.cancel()
+	}
+	if l.rs != nil {
+		l.closeTree()
+	}
 	if l.owns {
 		l.g.EndRead(l.snap)
 	}
+	if l.quota != nil {
+		l.quota.Add(-1)
+	}
+}
+
+// closeTree closes the streamed operator tree. A tree whose iteration ended in
+// a panic may panic again as it closes; that second panic is dropped, because
+// the first one is already the iteration's error and the snapshot must still be
+// released.
+func (l *stmtLife) closeTree() {
+	defer func() { _ = recover() }()
+	_ = l.rs.Close() // the tree's error, if any, is already on the ResultSet
 }

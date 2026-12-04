@@ -795,12 +795,19 @@ func (s *Session) unregisterTx() {
 	}
 }
 
+// idleBounded reports whether the session holds something MaxTxIdleTime reclaims:
+// an open explicit transaction, or an open autocommit result stream, which holds
+// a read snapshot across PULL round trips (design decision D4).
+func (s *Session) idleBounded() bool {
+	return s.txActive || (s.state == StateStreaming && s.result != nil)
+}
+
 // touchTx pushes the idle deadline of an open explicit transaction forward by
 // maxTxIdle. It is called once per inbound message, BEFORE dispatch, so that any
 // message at all — not only one that succeeds — counts as the client still being
 // present. A session with no open transaction clears the deadline instead.
 func (s *Session) touchTx() {
-	if !s.txActive || s.maxTxIdle <= 0 {
+	if !s.idleBounded() || s.maxTxIdle <= 0 {
 		s.txIdleDeadline = time.Time{}
 		return
 	}
@@ -1232,7 +1239,11 @@ func (s *Session) handleRun(ctx context.Context, m *proto.Run) ([]any, error) {
 		// RunInTxAny would block a read-only session behind any open explicit
 		// write transaction, violating the 'readers do not block writers where
 		// avoidable' mandate (task #1432).
-		result, runErr = s.csess.RunAny(runCtx, m.Query, params)
+		// A reading statement is streamed (rmp #1826): the Result keeps the
+		// statement's snapshot and operator tree open across PULL round trips and
+		// produces rows as they are pulled, so a large result is never held in
+		// memory whole. A writing statement is materialised as before.
+		result, runErr = s.csess.RunAnyStreamed(runCtx, m.Query, params)
 	}
 
 	next, transErr := Transition(s.state, m, runErr == nil)

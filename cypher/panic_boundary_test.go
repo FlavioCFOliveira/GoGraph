@@ -212,3 +212,26 @@ func TestEngineRunInTx_RecoversExecutionPanicAndReleasesWriter(t *testing.T) {
 		t.Fatal("subsequent write deadlocked: the single-writer mutex was not released on the panic path (ACID atomicity/liveness regression)")
 	}
 }
+
+// TestRunStreamed_RecoversIterationPanic: a streamed Result runs its operator
+// tree in Next, after RunStreamed's own recover boundary has returned, so Next
+// converts an operator panic itself — to an error wrapping ErrInternalPanic that
+// ends the iteration — and releases the stream (rmp #3224 step 3).
+func TestRunStreamed_RecoversIterationPanic(t *testing.T) {
+	g := lpg.New[string, float64](adjlist.Config{})
+	eng := cypher.NewEngine(g)
+	r, err := eng.RunStreamed(context.Background(), "UNWIND [1, 2] AS x RETURN boom() AS b", nil)
+	if err != nil {
+		t.Fatalf("RunStreamed: %v (the panic must surface in Next)", err)
+	}
+	defer func() { _ = r.Close() }()
+	if r.Next() {
+		t.Fatal("a panicking row was delivered")
+	}
+	if !errors.Is(r.Err(), cypher.ErrInternalPanic) {
+		t.Fatalf("Err = %v, want ErrInternalPanic", r.Err())
+	}
+	if n := g.MVCCStats().ActiveSnapshots; n != 0 {
+		t.Fatalf("%d snapshots held after the panic", n)
+	}
+}
