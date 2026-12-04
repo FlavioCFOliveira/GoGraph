@@ -70,6 +70,14 @@ type Session struct {
 	// TX_STREAMING states.
 	result *cypher.Result
 
+	// resultStreamed reports that result is a STREAMED autocommit Result (rmp
+	// #1826): it holds a revocable read snapshot and its operator tree across
+	// PULL round trips. A materialised Result — a write, an explicit-transaction
+	// statement, or a read past cypher.EngineOptions.MaxDeferredResults — holds
+	// no snapshot, so MaxTxIdleTime does not bound it ([Session.idleBounded]).
+	// Set with result by handleRun and cleared with it by drainResult.
+	resultStreamed bool
+
 	// resultCancel cancels the autocommit statement's deadline context (#1828).
 	// The deadline (Options.DefaultStatementTimeout, or a client-supplied
 	// timeout, clamped by MaxStatementTimeout) must bound the WHOLE autocommit
@@ -796,10 +804,11 @@ func (s *Session) unregisterTx() {
 }
 
 // idleBounded reports whether the session holds something MaxTxIdleTime reclaims:
-// an open explicit transaction, or an open autocommit result stream, which holds
-// a read snapshot across PULL round trips (design decision D4).
+// an open explicit transaction, or an open STREAMED autocommit result, which
+// holds a read snapshot across PULL round trips (design decision D4). A
+// materialised autocommit result holds no snapshot, so it arms no reclaim timer.
 func (s *Session) idleBounded() bool {
-	return s.txActive || (s.state == StateStreaming && s.result != nil)
+	return s.txActive || (s.state == StateStreaming && s.result != nil && s.resultStreamed)
 }
 
 // touchTx pushes the idle deadline of an open explicit transaction forward by
@@ -1222,8 +1231,9 @@ func (s *Session) handleRun(ctx context.Context, m *proto.Run) ([]any, error) {
 	decodeTemporalParams(m.Parameters)
 
 	var (
-		result *cypher.Result
-		runErr error
+		result   *cypher.Result
+		runErr   error
+		streamed bool
 	)
 	if s.txActive && s.tx != nil {
 		// Run inside the explicit transaction so that index-buffer writes are
@@ -1248,7 +1258,9 @@ func (s *Session) handleRun(ctx context.Context, m *proto.Run) ([]any, error) {
 			// Encode nodes and relationships straight from the statement's
 			// snapshot instead of boxing them per row (rmp #1825); every row is
 			// then validated with CheckRow before it is sent.
-			result.ReadEntitiesDirectly()
+			// It reports whether the Result is streamed, which decides whether
+			// MaxTxIdleTime bounds it (design decision D4).
+			streamed = result.ReadEntitiesDirectly()
 		}
 	}
 
@@ -1280,6 +1292,7 @@ func (s *Session) handleRun(ctx context.Context, m *proto.Run) ([]any, error) {
 	}
 
 	s.result = result
+	s.resultStreamed = streamed
 	s.columns = result.Columns()
 	// Hand the deadline's cancel to the session so it stays armed across the
 	// PULL/DISCARD drain and is fired by drainResult when the cursor closes.
@@ -1967,6 +1980,7 @@ func (s *Session) drainResult() {
 	if s.result != nil {
 		_ = s.result.Close() // best-effort drain; error is not actionable here
 		s.result = nil
+		s.resultStreamed = false
 		s.columns = nil
 	}
 	// Fire the autocommit statement's deadline cancel now that the cursor is

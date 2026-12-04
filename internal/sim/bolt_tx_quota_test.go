@@ -118,8 +118,9 @@ func TestBoltTxQuota_RefusalNamesWhoAndHowMany(t *testing.T) {
 // the three reclamation routes genuinely returns a slot.
 //
 // bolt/server/abandoned_tx_test.go covers the fourth (a client ROLLBACK). None of
-// the other three was tested at all, and the third — a de-authorised session
-// whose COMMIT is refused — is the clause rmp #2482 carries over from the #2481
+// the other three was tested at all, and the third — a LOGOFF sent with the
+// transaction open, which Bolt 5.1 refuses by rolling the transaction back and
+// closing the connection (rmp #3188) — is the clause rmp #2482 carries over from the #2481
 // security review: the auth scenario's WAL-frame and ghost-node oracles are
 // satisfied whether or not the refusal RECLAIMED the transaction, because a
 // refusal that skipped enterFailed writes nothing either.
@@ -154,8 +155,11 @@ func TestBoltTxQuota_SlotsComeBackByThreeRoutes(t *testing.T) {
 	if ev.TerminateOutcome != txTermOutcomeOK || !ev.TerminatedGone {
 		t.Errorf("the operator termination returned %s and left the entry gone=%t", ev.TerminateOutcome, ev.TerminatedGone)
 	}
+	if !ev.LogoffClosed {
+		t.Errorf("the connection outlived the refused LOGOFF: the COMMIT sent after it was not met by a close")
+	}
 	if !ev.LogoffEntryGone {
-		t.Errorf("the de-authorised session's transaction was still listed after its COMMIT was refused: the refusal " +
+		t.Errorf("the logged-off session's transaction was still listed after its LOGOFF was refused: the refusal " +
 			"declined the message without reclaiming the transaction, which no WAL or census oracle can see")
 	}
 	if ev.GhostsLive != 0 || ev.GhostsRecovered != 0 {
@@ -235,8 +239,8 @@ func cleanTxQuotaEvidence() BoltTxQuotaEvidence {
 		Arm: boltTxArmQuota, Seed: 1,
 		Limit: txQuotaLimit, PrincipalA: txQuotaPrincipalA, PrincipalB: txQuotaPrincipalB,
 		IdleBound: txQuotaIdleBound, TotalBound: txQuotaTotalBound, Step: txQuotaStep,
-		Advances: txQuotaAdvances, Touches: 2,
-		TimersTotal: 8, WantTimers: 8, Untils: 8, Tickers: 0, Nows: 137,
+		Advances: txQuotaAdvances, Touches: 2, Streams: 1,
+		TimersTotal: 9, WantTimers: 9, Untils: 9, Tickers: 0, Nows: 137,
 		CapModes: []string{"r", "w"}, RegistryAtCap: txQuotaLimit,
 		WantRefusalMessage:    refusal,
 		PostRefusalIgnored:    true,
@@ -248,8 +252,9 @@ func cleanTxQuotaEvidence() BoltTxQuotaEvidence {
 		ReapMessage:           txReapFailureMessage,
 		TerminateOutcome:      txTermOutcomeOK,
 		TerminatedGone:        true,
-		LogoffCommitCode:      txQuotaLogoffRefusalCode,
-		LogoffCommitMessage:   "illegal message *proto.Commit in state " + txQuotaLogoffOriginState,
+		LogoffCode:            txQuotaLogoffRefusalCode,
+		LogoffMessage:         txQuotaLogoffRefusalMessage,
+		LogoffClosed:          true,
 		LogoffEntryGone:       true,
 		GhostsLive:            0,
 		GhostsRecovered:       0,
@@ -270,11 +275,13 @@ func cleanTxQuotaEvidence() BoltTxQuotaEvidence {
 		{txQuotaPhaseCap0, txQuotaPrincipalA, "r", true, 0, 0, 1},
 		{txQuotaPhaseCap1, txQuotaPrincipalA, "w", true, 1, 1, 2},
 		{txQuotaPhaseOverCap, txQuotaPrincipalA, "r", false, 2, 2, 2},
-		{txQuotaPhaseOther, txQuotaPrincipalB, "r", true, 2, 2, 1},
-		{txQuotaPhaseAfterReap, txQuotaPrincipalA, "w", true, 2, 5, 2},
-		{txQuotaPhaseOverCapAgain, txQuotaPrincipalA, "r", false, 3, 6, 2},
-		{txQuotaPhaseAfterTerminate, txQuotaPrincipalA, "w", true, 2, 6, 2},
-		{txQuotaPhaseAfterLogoff, txQuotaPrincipalA, "r", true, 2, 7, 2},
+		// other-principal starts at 3: the post-RESET `RETURN 1` after over-cap is a
+		// streamed autocommit read, which arms one idle-bound timer (decision D4).
+		{txQuotaPhaseOther, txQuotaPrincipalB, "r", true, 2, 3, 1},
+		{txQuotaPhaseAfterReap, txQuotaPrincipalA, "w", true, 2, 6, 2},
+		{txQuotaPhaseOverCapAgain, txQuotaPrincipalA, "r", false, 3, 7, 2},
+		{txQuotaPhaseAfterTerminate, txQuotaPrincipalA, "w", true, 2, 7, 2},
+		{txQuotaPhaseAfterLogoff, txQuotaPrincipalA, "r", true, 2, 8, 2},
 	}
 	accepted := 0
 	ev.Begins = make([]BoltTxQuotaBegin, 0, len(rows))
@@ -464,17 +471,32 @@ func TestBoltTxQuota_OracleCanFail(t *testing.T) {
 			wantSub: "still listed after the termination settled",
 		},
 		{
-			name:    "a de-authorised COMMIT was answered with the wrong code",
-			mutate:  func(e *BoltTxQuotaEvidence) { e.LogoffCommitCode = txQuotaRefusalCode },
-			wantSub: "de-authorised session was answered",
+			name:    "the LOGOFF with a transaction open was accepted",
+			mutate:  func(e *BoltTxQuotaEvidence) { e.LogoffCode, e.LogoffMessage = "", "" },
+			wantSub: "admits LOGOFF only in READY",
 		},
 		{
-			name:    "the de-authorised refusal did not name the origin state",
-			mutate:  func(e *BoltTxQuotaEvidence) { e.LogoffCommitMessage = "illegal message *proto.Commit in state FAILED" },
-			wantSub: "cannot be attributed to the de-authorisation",
+			name:    "a LOGOFF refusal was answered with the wrong code",
+			mutate:  func(e *BoltTxQuotaEvidence) { e.LogoffCode = txQuotaRefusalCode },
+			wantSub: "admits LOGOFF only in READY",
 		},
 		{
-			name:    "the de-authorised refusal declined the message without reclaiming the transaction",
+			name:    "the LOGOFF refusal did not name the origin state",
+			mutate:  func(e *BoltTxQuotaEvidence) { e.LogoffMessage = "illegal message *proto.Logoff in state FAILED" },
+			wantSub: "cannot be attributed to the LOGOFF",
+		},
+		{
+			name:    "the refusal named another message",
+			mutate:  func(e *BoltTxQuotaEvidence) { e.LogoffMessage = "illegal message *proto.Commit in state TX_READY" },
+			wantSub: "cannot be attributed to the LOGOFF",
+		},
+		{
+			name:    "the connection outlived the refused LOGOFF",
+			mutate:  func(e *BoltTxQuotaEvidence) { e.LogoffClosed = false },
+			wantSub: "outlived the refused LOGOFF",
+		},
+		{
+			name:    "the LOGOFF refusal declined the message without reclaiming the transaction",
 			mutate:  func(e *BoltTxQuotaEvidence) { e.LogoffEntryGone = false },
 			wantSub: "only declined the message",
 		},
@@ -482,7 +504,7 @@ func TestBoltTxQuota_OracleCanFail(t *testing.T) {
 		{
 			name:    "the write staged before the LOGOFF survived",
 			mutate:  func(e *BoltTxQuotaEvidence) { e.GhostsLive = 1 },
-			wantSub: "survived the refused COMMIT",
+			wantSub: "survived the refused LOGOFF",
 		},
 		{
 			name:    "the staged write reached the durable log",
@@ -514,9 +536,14 @@ func TestBoltTxQuota_OracleCanFail(t *testing.T) {
 		},
 		// ── the clock seam ───────────────────────────────────────────────────
 		{
-			name:    "the timer total drifted from one per accepted BEGIN plus one per touch",
+			name:    "the timer total drifted from one per accepted BEGIN, touch and streamed read",
 			mutate:  func(e *BoltTxQuotaEvidence) { e.TimersTotal++ },
-			wantSub: "one per ACCEPTED BEGIN plus",
+			wantSub: "one per ACCEPTED BEGIN, one per deliberate touch and one per streamed autocommit read",
+		},
+		{
+			name:    "a streamed autocommit read armed no timer",
+			mutate:  func(e *BoltTxQuotaEvidence) { e.WantTimers++ },
+			wantSub: "one per streamed autocommit read",
 		},
 		{
 			name:    "a timer was armed without measuring the deadline",

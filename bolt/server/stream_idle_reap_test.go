@@ -6,6 +6,7 @@ package server_test
 // why its stream ended.
 
 import (
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/clock"
 )
 
 func TestIdleAutocommitStream_IsReaped(t *testing.T) {
@@ -53,5 +55,55 @@ func TestIdleAutocommitStream_IsReaped(t *testing.T) {
 	c.sendRequest(t, &proto.Pull{N: -1, QID: -1})
 	if f := c.recvFailure(t); f.Code != "Neo.ClientError.Transaction.TransactionTimedOut" {
 		t.Fatalf("the next message after the reap: FAILURE %s, want TransactionTimedOut", f.Code)
+	}
+}
+
+// timerCountingClock is a clock.Clock that counts the timers armed on it. Safe
+// for concurrent use: the count is atomic and the embedded Fake is.
+type timerCountingClock struct {
+	clock.Clock
+	timers atomic.Int64
+}
+
+func (c *timerCountingClock) NewTimer(d time.Duration) clock.Timer {
+	c.timers.Add(1)
+	return c.Clock.NewTimer(d)
+}
+
+// TestIdleBound_ArmsOnlyForAStreamedAutocommitResult pins the scope of decision
+// D4: MaxTxIdleTime bounds an autocommit result that holds a read snapshot, which
+// only a STREAMED Result does. A write is executed and committed in full at RUN,
+// so its materialised Result holds no snapshot and must arm no reclaim timer.
+// Before the fix every autocommit RUN armed one, which the internal/sim
+// transaction-registry oracles caught as two timers per honest write window.
+func TestIdleBound_ArmsOnlyForAStreamedAutocommitResult(t *testing.T) {
+	t.Parallel()
+	clk := &timerCountingClock{Clock: clock.NewFake(time.Unix(0, 0))}
+	addr := startTestServerWithClock(t, server.Options{MaxTxIdleTime: time.Second}, clk)
+
+	c := newBoltTestClient(t, addr)
+	defer c.close(t)
+	c.negotiate(t)
+	c.hello(t)
+
+	// The timer is armed after RUN's response is written, on the connection's
+	// own goroutine, before it reads the PULL; so once the PULL is answered the
+	// RUN's arming, if any, has happened.
+	base := clk.timers.Load()
+	c.run(t, "CREATE (n:IdleBoundWrite) RETURN n", nil)
+	if recs, _ := c.pullAll(t); len(recs) != 1 {
+		t.Fatalf("write returned %d record(s), want 1", len(recs))
+	}
+	if got := clk.timers.Load() - base; got != 0 {
+		t.Fatalf("a materialised autocommit write armed %d reclaim timer(s), want 0: it holds no snapshot", got)
+	}
+
+	// Control: a streamed read must arm exactly one, or the check above is vacuous.
+	c.run(t, "UNWIND range(1, 3) AS x RETURN x", nil)
+	if recs, _ := c.pullAll(t); len(recs) != 3 {
+		t.Fatalf("read returned %d record(s), want 3", len(recs))
+	}
+	if got := clk.timers.Load() - base; got != 1 {
+		t.Fatalf("a streamed autocommit read armed %d reclaim timer(s), want 1", got)
 	}
 }
