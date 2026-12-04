@@ -147,7 +147,64 @@ func (v *visitor) VisitScript(ctx *gen.ScriptContext) interface{} {
 	case ctx.PROFILE() != nil:
 		v.planMode = PlanModeProfile
 	}
-	return v.visit(ctx.Query())
+	q := v.visit(ctx.Query())
+	if aq, ok := q.(ast.Query); ok {
+		if err := checkInTransactionsPlacement(aq); err != nil {
+			return &SemaError{Rule: "callSubquery", Pos: positionOf(ctx), Message: err.Error()}
+		}
+	}
+	return q
+}
+
+// checkInTransactionsPlacement enforces where a `CALL { … } IN TRANSACTIONS`
+// clause may stand (rmp #3201): at most once per statement, as a clause of the
+// statement itself (not inside another CALL body, a subquery expression or a
+// UNION), and in a statement that writes nothing outside the clause's body. The
+// outer query drives the batches, and each batch commits on its own, so a write
+// outside the body would belong to no batch. Neo4j asserts the same rule at run
+// time (TransactionPipeWrapper.assertTransactionStateIsEmpty).
+func checkInTransactionsPlacement(q ast.Query) error {
+	var found *ast.CallSubquery
+	count := 0
+	for n := range ast.Walk(q) {
+		if cs, ok := n.(*ast.CallSubquery); ok && cs.InTransactions {
+			found = cs
+			count++
+		}
+	}
+	if count == 0 {
+		return nil
+	}
+	if count > 1 {
+		return errors.New("InvalidClauseComposition: a statement may contain at most one CALL { … } IN TRANSACTIONS")
+	}
+	sq, ok := q.(*ast.SingleQuery)
+	if !ok {
+		return errors.New("InvalidClauseComposition: CALL { … } IN TRANSACTIONS is not allowed in a UNION")
+	}
+	top := false
+	for _, rc := range sq.ReadingClauses {
+		if rc == ast.ReadingClause(found) {
+			top = true
+			break
+		}
+	}
+	if !top {
+		return errors.New("InvalidClauseComposition: CALL { … } IN TRANSACTIONS must be a clause of the statement itself, not nested in another subquery")
+	}
+	inBody := make(map[ast.Node]struct{})
+	for n := range ast.Walk(found.Query) {
+		inBody[n] = struct{}{}
+	}
+	for n := range ast.Walk(q) {
+		switch n.(type) {
+		case *ast.Create, *ast.Merge, *ast.Set, *ast.Remove, *ast.Delete, *ast.DetachDelete, *ast.Foreach:
+			if _, ok := inBody[n]; !ok {
+				return errors.New("InvalidClauseComposition: a statement with CALL { … } IN TRANSACTIONS may write only inside the subquery body")
+			}
+		}
+	}
+	return nil
 }
 
 // VisitQuery dispatches to regularQuery or standaloneCall.
@@ -340,6 +397,27 @@ func (v *visitor) VisitSinglePartQ(ctx *gen.SinglePartQContext) interface{} {
 			q.Return = rv
 		}
 	}
+	if call := ctx.CALL(); call != nil {
+		// The query concludes with a CALL { … } subquery (rmp #3201). Neo4j admits
+		// a concluding subquery only when it is a unit subquery (Query.checkLastClause,
+		// neo4j/neo4j 2994b43b; insight only): a subquery that returns columns
+		// must be followed by RETURN. The statement then returns no rows.
+		tok := call.GetSymbol()
+		pos := ast.Position{Line: uint32(tok.GetLine()), Column: uint32(tok.GetColumn()), Offset: uint32(tok.GetStart())}
+		r := v.visitCallSubquery(ctx, pos)
+		if err := firstError(r); err != nil {
+			return err
+		}
+		cs, ok := r.(*ast.CallSubquery)
+		if !ok {
+			return unsupported(ctx, "singlePartQ", "unrecognised concluding CALL subquery")
+		}
+		if ast.QueryBranches(cs.Query)[0].Return != nil {
+			return &SemaError{Rule: "singlePartQ", Pos: pos,
+				Message: "InvalidClauseComposition: Query cannot conclude with a CALL subquery that returns columns; end the query with RETURN"}
+		}
+		q.ReadingClauses = append(q.ReadingClauses, cs)
+	}
 	return q
 }
 
@@ -505,9 +583,21 @@ func (v *visitor) VisitReadingStatement(ctx *gen.ReadingStatementContext) interf
 		return v.visit(c)
 	}
 	if ctx.CALL() != nil && ctx.LBRACE() != nil {
-		return v.visitCallSubquery(ctx)
+		return v.visitCallSubquery(ctx, positionOf(ctx))
 	}
 	return unsupported(ctx, "readingStatement", "unknown reading statement variant")
+}
+
+// callSubqueryContext is the parse-tree context of a CALL { … } clause: a
+// readingStatement, or a singlePartQ that ends with one (rmp #3201). Both
+// generated contexts carry these accessors.
+type callSubqueryContext interface {
+	antlr.ParserRuleContext
+	RegularQuery() gen.IRegularQueryContext
+	IN() antlr.TerminalNode
+	AllID() []antlr.TerminalNode
+	OF() antlr.TerminalNode
+	Expression() gen.IExpressionContext
 }
 
 // visitCallSubquery handles the CALL { … } inline subquery clause (rmp #2046).
@@ -516,10 +606,13 @@ func (v *visitor) VisitReadingStatement(ctx *gen.ReadingStatementContext) interf
 // combined row by row, and a unit branch has no row to combine. Scope rules —
 // the importing WITH, and the names a returning body may bind — are enforced by
 // the semantic analyser, which sees the enclosing scope.
-func (v *visitor) visitCallSubquery(ctx *gen.ReadingStatementContext) interface{} {
+//
+// ctx is the readingStatement holding the clause, or the singlePartQ whose last
+// clause it is; pos is the position of its CALL keyword.
+func (v *visitor) visitCallSubquery(ctx callSubqueryContext, pos ast.Position) interface{} {
 	rq := ctx.RegularQuery()
 	if rq == nil {
-		return unsupported(ctx, "readingStatement", "CALL subquery without a body")
+		return &SemaError{Rule: "readingStatement", Pos: pos, Message: "CALL subquery without a body"}
 	}
 	qr := v.visit(rq)
 	if err := firstError(qr); err != nil {
@@ -531,26 +624,69 @@ func (v *visitor) visitCallSubquery(ctx *gen.ReadingStatementContext) interface{
 		body = q
 	case *ast.MultiQuery:
 		if len(q.Parts) == 0 {
-			return unsupported(ctx, "readingStatement", "empty CALL subquery body")
+			return &SemaError{Rule: "readingStatement", Pos: pos, Message: "empty CALL subquery body"}
 		}
 		body = subqueryBody(q)
 	default:
-		return unsupported(ctx, "readingStatement", "unrecognised CALL subquery body")
+		return &SemaError{Rule: "readingStatement", Pos: pos, Message: "unrecognised CALL subquery body"}
 	}
 	branches := ast.QueryBranches(body)
 	for _, b := range branches {
 		if len(branches) > 1 && b.Return == nil {
 			return &SemaError{
 				Rule:    "callSubquery",
-				Pos:     positionOf(ctx),
+				Pos:     pos,
 				Message: "InvalidClauseComposition: every UNION branch of a CALL subquery must end with RETURN",
 			}
 		}
 		if err := checkCallSubqueryBranch(b); err != "" {
-			return &SemaError{Rule: "callSubquery", Pos: positionOf(ctx), Message: err}
+			return &SemaError{Rule: "callSubquery", Pos: pos, Message: err}
 		}
 	}
-	return &ast.CallSubquery{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Query: body}
+	cs := &ast.CallSubquery{Pos: pos, EndPos: endPositionOf(ctx), Query: body}
+	if ctx.IN() != nil {
+		if err := v.visitInTransactions(ctx, cs, pos); err != nil {
+			return err
+		}
+	}
+	return cs
+}
+
+// visitInTransactions reads the `IN TRANSACTIONS [OF n ROW|ROWS]` suffix of a
+// CALL { … } clause onto cs (rmp #3201). The grammar spells TRANSACTIONS, ROW
+// and ROWS as ID tokens, so the words are checked here, ignoring case. The batch
+// size must be an integer literal or a parameter: it is evaluated once, before
+// the first row, and may not depend on a row.
+func (v *visitor) visitInTransactions(ctx callSubqueryContext, cs *ast.CallSubquery, pos ast.Position) error {
+	ids := ctx.AllID()
+	if len(ids) == 0 || !strings.EqualFold(ids[0].GetText(), "TRANSACTIONS") {
+		return &SemaError{Rule: "callSubquery", Pos: pos, Message: errCallInTransactionsForm}
+	}
+	cs.InTransactions = true
+	if ctx.OF() == nil {
+		return nil
+	}
+	if len(ids) < 2 || (!strings.EqualFold(ids[1].GetText(), "ROWS") && !strings.EqualFold(ids[1].GetText(), "ROW")) {
+		return &SemaError{Rule: "callSubquery", Pos: pos, Message: errCallInTransactionsForm}
+	}
+	er := v.visit(ctx.Expression())
+	if err := firstError(er); err != nil {
+		return err
+	}
+	switch e := er.(type) {
+	case *ast.IntLiteral:
+		if e.Value < 1 {
+			return &SemaError{Rule: "callSubquery", Pos: pos,
+				Message: fmt.Sprintf("InvalidArgumentType: the batch size of CALL { … } IN TRANSACTIONS must be a positive integer, got %d", e.Value)}
+		}
+		cs.BatchSize = e
+	case *ast.Parameter:
+		cs.BatchSize = e
+	default:
+		return &SemaError{Rule: "callSubquery", Pos: pos,
+			Message: "InvalidArgumentType: the batch size of CALL { … } IN TRANSACTIONS must be an integer literal or a parameter"}
+	}
+	return nil
 }
 
 // checkCallSubqueryBranch enforces the two shape rules of a CALL { … } branch

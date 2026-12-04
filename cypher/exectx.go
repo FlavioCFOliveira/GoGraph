@@ -641,7 +641,13 @@ func (tx *ExplicitTx) Exec(query string, params map[string]expr.Value) (res *Res
 		// INDEX|CONSTRAINT) stays rejected, since it would run with no writer
 		// lock, no barrier, and no WAL. SHOW then routes through Run, which
 		// dispatches it to the read-only runShow* handler.
-		if queryHasWritingClause(query) || (ir.IsDDL(query) && !ir.IsShow(query)) {
+		if queryWritesGraph(query) || (ir.IsDDL(query) && !ir.IsShow(query)) {
+			// A writing CALL { … } IN TRANSACTIONS body is refused with the error
+			// its clause earns, not the read-only one (rmp #3201); a read-only
+			// body reaches runRead, which refuses it from the plan.
+			if queryHasInTransactions(query) && tx.eng.planHasInTransactions(query) {
+				return nil, ErrInTransactionsNotAutocommit
+			}
 			return nil, ErrWriteInReadOnlyTx
 		}
 		// At the TRANSACTION's instant, not a fresh one (rmp #2307). Passing
@@ -690,6 +696,11 @@ func (tx *ExplicitTx) Exec(query string, params map[string]expr.Value) (res *Res
 	}
 	if entry.hintErr != nil {
 		return nil, entry.hintErr
+	}
+	// Each batch of CALL { … } IN TRANSACTIONS commits on its own, which an
+	// explicit transaction, committed as a whole, cannot allow (rmp #3201).
+	if entry.inTx != nil {
+		return nil, ErrInTransactionsNotAutocommit
 	}
 
 	// EXPLAIN / PROFILE prefix (rmp #2721). Diverted before the mutator is built
@@ -759,7 +770,7 @@ func (tx *ExplicitTx) Exec(query string, params map[string]expr.Value) (res *Res
 		return tx.eng.g.ApplyInVersionedTx(tx.ctx, tx.wtx, fn)
 	}
 	r, buildErr := tx.eng.execUnderBarrier(tx.ctx, plan, queryReg, params, mutator, tx.buf, tx.undo, tx.walTx, false, applyFn, tx.touched, prof,
-		newHintState(entry.hints, entry.hintJoins))
+		newHintState(entry.hints, entry.hintJoins), nil)
 	if buildErr != nil {
 		return nil, fmt.Errorf("cypher: build plan: %w", buildErr)
 	}

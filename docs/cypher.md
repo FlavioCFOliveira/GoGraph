@@ -395,14 +395,66 @@ RETURN p.name, friends
   sees the writes of the runs before it. `Engine.Run` refuses a statement whose
   body writes; use `RunInTx`.
 - `CALL { … }` is a reading clause: like `MATCH`, it cannot directly follow an
-  updating clause without a `WITH`, and a query cannot end with it.
+  updating clause without a `WITH`.
+- **Concluding a statement.** A statement may end with a unit subquery; it then
+  returns no row and no column. A subquery that returns columns must be
+  followed by `RETURN`, as in Neo4j.
 
-`CALL { … } IN TRANSACTIONS` (batching the body into transactions of its own)
-is not supported. GoGraph runs a statement as one transaction, all or nothing,
-and committing batches separately would break that. The clause is refused at
-parse time with `CALL { … } IN TRANSACTIONS is not supported`; run the
-subquery without `IN TRANSACTIONS`, or split the work into several `RunInTx`
-calls.
+```cypher
+UNWIND [1, 2, 3] AS i
+CALL {
+  WITH i
+  CREATE (:Tag {n: i})
+}
+```
+
+
+#### CALL { … } IN TRANSACTIONS
+
+`CALL { … } IN TRANSACTIONS [OF n ROWS]` runs the body over batches of `n`
+incoming rows and commits each batch in a transaction of its own.
+
+```cypher
+UNWIND range(1, 10) AS i
+CALL {
+  WITH i
+  CREATE (:Item {n: i})
+} IN TRANSACTIONS OF 4 ROWS
+RETURN count(*) AS items
+```
+
+- **Batches.** `n` is a positive integer literal or a parameter (`OF $n ROWS`);
+  `ROW` is accepted for `ROWS`. Without `OF`, a batch holds 1000 rows.
+- **Each batch commits on its own.** Batch `k` is durable and visible to other
+  readers as soon as it commits, before batch `k + 1` starts, and every batch
+  sees the batches before it.
+- **The statement is not atomic.** A failure in batch `k` rolls batch `k` back
+  and stops the statement; batches `1` to `k - 1` stay committed. The error is
+  a `*cypher.InTransactionsError` whose `Batch` and `CommittedBatches` fields
+  say which batch failed and how many committed; `errors.Is` reaches the cause.
+  Over Bolt the failure is reported as
+  `Neo.DatabaseError.Statement.ExecutionFailed`, never as a transient error, so
+  a driver does not retry a statement whose earlier batches are committed.
+- **Autocommit only.** The statement runs through `RunInTx`, `RunAny`, the
+  `Session` forms of both, or a Bolt autocommit `RUN`. `Run` and every
+  statement of an explicit transaction (`BeginTx`, `BeginReadTx`, Bolt
+  `BEGIN`) refuse it with `cypher.ErrInTransactionsNotAutocommit` (over Bolt:
+  `Neo.ClientError.Transaction.ForbiddenDueToTransactionType`), and nothing is
+  executed.
+- **Placement.** At most one per statement, as a clause of the statement
+  itself: not inside another `CALL { … }`, a subquery expression or a `UNION`.
+  The statement may write only inside the body. It may end with the `CALL`
+  when the body has no `RETURN`; it then returns no row, and the batches' rows
+  are not kept.
+- **What each part reads.** The clauses before the `CALL` read one snapshot,
+  taken when the statement starts; a value they pass into the body is the
+  value at that instant. The body reads, in each batch, the graph as of that
+  batch, which includes the earlier batches. The clauses after the `CALL` read
+  the graph after the last batch, so a node the body created or a property it
+  set is visible there. The rows the batches return are kept until the
+  statement ends and count against `MaxResultRows` and `MaxResultBytes`.
+- **Not supported.** Neo4j's `CONCURRENT`, `ON ERROR` and `REPORT STATUS`
+  options, and `EXPLAIN` or `PROFILE` of the statement.
 
 ### Aggregation
 
@@ -2131,7 +2183,7 @@ The following constructs are not yet supported:
 
 | Feature | Status |
 |---|---|
-| `CALL { … } IN TRANSACTIONS` | Not supported: GoGraph runs a statement as one transaction. Rejected at parse time with `CALL { … } IN TRANSACTIONS is not supported` |
+| `CALL { … } IN TRANSACTIONS` options `CONCURRENT`, `ON ERROR`, `REPORT STATUS`; `EXPLAIN` or `PROFILE` of the statement | Not supported; the form `IN TRANSACTIONS [OF n ROWS]` is (see [CALL { … } IN TRANSACTIONS](#call----in-transactions)) |
 | `CALL (a, b) { … }` variable scope clause, `OPTIONAL CALL { … }` | Not supported; rejected at parse time |
 
 `EXISTS { … }`, `COUNT { … }` and `COLLECT { … }` subquery expressions and the

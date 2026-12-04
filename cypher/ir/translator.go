@@ -616,7 +616,18 @@ func (t *translator) callSubqueryClause(c *ast.CallSubquery, child LogicalPlan) 
 			inner = NewUnion(inner, bp)
 		}
 	}
-	return NewCallSubquery(child, inner, tags, columns, branches[0].Return == nil), nil
+	cs := NewCallSubquery(child, inner, tags, columns, branches[0].Return == nil)
+	if c.InTransactions {
+		cs.InTransactions = true
+		switch b := c.BatchSize.(type) {
+		case *ast.IntLiteral:
+			cs.BatchSize = b.Value
+		case nil:
+		default:
+			cs.BatchSizeExpr = b
+		}
+	}
+	return cs, nil
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

@@ -1466,6 +1466,31 @@ type CallSubquery struct {
 	Columns []string
 	// Unit reports that the body has no RETURN.
 	Unit bool
+	// InTransactions reports `CALL { … } IN TRANSACTIONS` (rmp #3201): the
+	// engine drives Inner over batches of outer rows, one transaction per batch.
+	InTransactions bool
+	// BatchSize is the literal `OF n ROWS` value, or zero when BatchSizeExpr is
+	// set or the clause has no OF part (the engine's default then applies).
+	BatchSize int64
+	// BatchSizeExpr is the `OF $n ROWS` parameter expression; nil otherwise.
+	BatchSizeExpr ast.Expression
+}
+
+// FindInTransactions returns the `CALL { … } IN TRANSACTIONS` node of plan, or
+// nil when plan has none. The parser admits at most one per statement.
+func FindInTransactions(plan LogicalPlan) *CallSubquery {
+	if plan == nil {
+		return nil
+	}
+	if c, ok := plan.(*CallSubquery); ok && c.InTransactions {
+		return c
+	}
+	for _, ch := range plan.Children() {
+		if c := FindInTransactions(ch); c != nil {
+			return c
+		}
+	}
+	return nil
 }
 
 // NewCallSubquery creates a CallSubquery operator.

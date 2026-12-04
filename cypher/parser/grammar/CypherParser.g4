@@ -109,8 +109,14 @@ orderSt
     : ORDER BY orderItem (COMMA orderItem)*
     ;
 
+// The second alternative lets a query end with a CALL { … } subquery, with or
+// without IN TRANSACTIONS (rmp #3201), as Neo4j allows for a unit subquery
+// (Query.checkLastClause, neo4j/neo4j 2994b43b). It is spelt inline, like the
+// CALL alternative of readingStatement, so no rule index moves; the visitor
+// refuses a concluding subquery that returns columns.
 singlePartQ
     : readingStatement* (returnSt | updatingStatement+ returnSt?)
+    | readingStatement* CALL LBRACE regularQuery RBRACE (IN ID (OF expression ID)?)?
     ;
 
 // multiPartQ follows openCypher's oC_MultiPartQuery, where the reading clauses
@@ -156,7 +162,12 @@ readingStatement
     // CALL { … } inline subquery (rmp #2046). Spelt inline rather than as a rule
     // of its own so no rule index moves (see the note on `script`). It is told
     // apart from queryCallSt by the LBRACE after CALL.
-    | CALL LBRACE regularQuery RBRACE
+    //
+    // The optional `IN TRANSACTIONS [OF n ROW|ROWS]` suffix (rmp #3201) spells
+    // TRANSACTIONS and ROW/ROWS as ID tokens rather than keywords, so no token
+    // id moves and `rows`, `row` and `transactions` stay ordinary identifiers;
+    // the visitor checks the two words.
+    | CALL LBRACE regularQuery RBRACE (IN ID (OF expression ID)?)?
     ;
 
 updatingStatement

@@ -65,7 +65,7 @@ func (l *errorListener) SyntaxError(
 		if tok, isTok := offendingSymbol.(antlr.Token); isTok && isCallInTransactions(p.GetTokenStream(), tok) {
 			// A dedicated message instead of the generic expected-token list,
 			// which never names the construct the user wrote (rmp #2046).
-			pe.Message = errCallInTransactionsUnsupported
+			pe.Message = errCallInTransactionsForm
 			if len(l.errs) < maxParseErrors {
 				l.errs = append(l.errs, pe)
 			}
@@ -101,41 +101,59 @@ func (l *errorListener) SyntaxError(
 	l.errs = append(l.errs, pe)
 }
 
-// errCallInTransactionsUnsupported is the message of the syntax error a
-// `CALL { … } IN TRANSACTIONS` clause raises: the construct is recognised and
-// refused, because each batch would commit in a transaction of its own inside a
-// statement that GoGraph runs as one transaction.
-const errCallInTransactionsUnsupported = "CALL { … } IN TRANSACTIONS is not supported; run the subquery without IN TRANSACTIONS"
+// errCallInTransactionsForm is the message of the error an `IN TRANSACTIONS`
+// suffix outside the supported form raises (rmp #3201): GoGraph supports
+// `CALL { … } IN TRANSACTIONS [OF n ROWS]` and none of Neo4j's CONCURRENT,
+// ON ERROR or REPORT STATUS options.
+const errCallInTransactionsForm = "CALL { … } IN TRANSACTIONS supports only the form IN TRANSACTIONS [OF n ROWS]; CONCURRENT, ON ERROR and REPORT STATUS are not supported"
 
 // isCallInTransactions reports whether tok, the token a syntax error was raised
-// at, is the IN of a `CALL { … } IN [n] [CONCURRENT] TRANSACTIONS` clause: an IN
-// that directly follows a closing brace and is followed, within three tokens,
-// by the word TRANSACTIONS.
+// at, lies inside a `CALL { … } IN … TRANSACTIONS …` suffix: an IN that directly
+// follows a closing brace and is followed within three tokens by the word
+// TRANSACTIONS, with tok either the token right after that IN or one of the
+// option words ON, REPORT and CONCURRENT at most six tokens after it. That is
+// the shape of every Neo4j option GoGraph does not support (`IN 2 CONCURRENT
+// TRANSACTIONS`, `IN TRANSACTIONS ON ERROR CONTINUE`, `… REPORT STATUS AS s`).
 func isCallInTransactions(stream antlr.TokenStream, tok antlr.Token) bool {
-	if stream == nil || tok == nil || tok.GetTokenType() != gen.CypherParserIN {
+	if stream == nil || tok == nil {
 		return false
 	}
 	idx := tok.GetTokenIndex()
-	prev := idx - 1
-	for prev >= 0 && stream.Get(prev).GetChannel() != antlr.TokenDefaultChannel {
-		prev--
-	}
-	if prev < 0 || stream.Get(prev).GetTokenType() != gen.CypherParserRBRACE {
-		return false
-	}
-	seen := 0
-	for i := idx + 1; i < stream.Size() && seen < 3; i++ {
-		t := stream.Get(i)
-		if t.GetChannel() != antlr.TokenDefaultChannel {
+	significant := func(i int) bool { return stream.Get(i).GetChannel() == antlr.TokenDefaultChannel }
+	// The error is inside the suffix when it is raised at the token right after
+	// the IN, or at an option keyword the supported form lacks.
+	text := tok.GetText()
+	option := strings.EqualFold(text, "ON") || strings.EqualFold(text, "REPORT") || strings.EqualFold(text, "CONCURRENT")
+	back := 0
+	for in := idx - 1; in >= 1 && back < 6; in-- {
+		if !significant(in) {
 			continue
 		}
-		if t.GetTokenType() == antlr.TokenEOF {
-			return false
+		back++
+		if stream.Get(in).GetTokenType() != gen.CypherParserIN || (back > 1 && !option) {
+			continue
 		}
-		if strings.EqualFold(t.GetText(), "TRANSACTIONS") {
-			return true
+		prev := in - 1
+		for prev >= 0 && !significant(prev) {
+			prev--
 		}
-		seen++
+		if prev < 0 || stream.Get(prev).GetTokenType() != gen.CypherParserRBRACE {
+			continue
+		}
+		seen := 0
+		for i := in + 1; i < stream.Size() && seen < 3; i++ {
+			t := stream.Get(i)
+			if t.GetChannel() != antlr.TokenDefaultChannel {
+				continue
+			}
+			if t.GetTokenType() == antlr.TokenEOF {
+				break
+			}
+			if strings.EqualFold(t.GetText(), "TRANSACTIONS") {
+				return true
+			}
+			seen++
+		}
 	}
 	return false
 }

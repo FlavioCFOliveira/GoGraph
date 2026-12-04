@@ -275,6 +275,10 @@ type vleRelInfo struct {
 }
 
 type buildOpts struct {
+	// inTx carries the state of a `CALL { … } IN TRANSACTIONS` statement's
+	// builds between the engine and the CallSubquery cases of both builders
+	// (rmp #3201); nil on every other build. See [inTxBuild].
+	inTx *inTxBuild
 	// profiler, when non-nil, instruments every operator the builder returns so a
 	// PROFILE run can report per-operator rows and time. It is nil for every
 	// ordinary query, and nil is the only state the normal path ever sees: no
@@ -1628,6 +1632,11 @@ type Engine struct {
 	// test can CONSTRUCT the holder's outcome between two attempts. Production
 	// never sets it.
 	mergeRaceRetryHookForTest func(attempt int)
+	// inTxBatchCommittedHookForTest is a TEST SEAM for rmp #3201, set only by
+	// tests before the engine is shared: [Engine.runInTransactions] calls it, on
+	// the statement's goroutine, after batch k has committed and before batch k+1
+	// opens, so a test can observe the committed batches from another reader.
+	inTxBatchCommittedHookForTest func(batch int64)
 	// commitDecidedHookForTest and indexDeliveredHookForTest are TEST SEAMS for
 	// the commit-decision bracket (rmp #2936), set only by in-package tests before
 	// the engine is shared. The first runs in [ExplicitTx.Commit] after the
@@ -2871,6 +2880,12 @@ func (e *Engine) runRead(ctx context.Context, query string, params map[string]ex
 	if entry.hintErr != nil {
 		return nil, entry.hintErr
 	}
+	// CALL { … } IN TRANSACTIONS commits batches of its own, which only an
+	// autocommit statement may do (rmp #3201). Refused before any snapshot or
+	// build, with or without a plan prefix.
+	if entry.inTx != nil {
+		return nil, ErrInTransactionsNotAutocommit
+	}
 
 	// ── 1a-1. EXPLAIN / PROFILE prefix (rmp #2721) ───────────────────────────
 	// Diverted HERE, before the write rejection below and before any build: an
@@ -2987,13 +3002,17 @@ func (e *Engine) runRead(ctx context.Context, query string, params map[string]ex
 	// materialised below while the snapshot is held, and the snapshot is validated
 	// after the drain, so a statement whose snapshot the retention budget revoked
 	// returns ErrSnapshotTooOld and never a row read after its versions were freed.
-	var snap *lpg.Snapshot
+	// The snapshot is held by the statement's lifecycle ([stmtLife]), which
+	// releases it exactly once when this call returns, and only when the
+	// statement opened it.
+	life := stmtLife{g: e.g}
 	if at != nil {
-		snap = at.snap
+		life.borrow(at.snap)
 	} else {
-		snap = e.g.BeginReadRevocable()
-		defer e.g.EndRead(snap)
+		life.own(e.g.BeginReadRevocable())
 	}
+	defer life.release()
+	snap := life.snap
 	// NO SWEEP HERE (rmp #2308). This used to call lpg.Graph.ReclaimIdle, which
 	// swept the version chains inline on the query's own goroutine — once per
 	// query, but still on the read path, and still O(objects carrying history).
@@ -3003,7 +3022,7 @@ func (e *Engine) runRead(ctx context.Context, query string, params map[string]ex
 	// throttle, same convergence, none of it on the query.
 	func() {
 		var hintNotes []Notification
-		op, cols, err := e.buildReadPhysicalNotes(ctx, entry, plan, params, queryReg, nil, snap, nil, &hintNotes)
+		op, cols, err := e.buildReadPhysicalNotes(ctx, entry, plan, params, queryReg, nil, snap, nil, &hintNotes, nil)
 		if err != nil {
 			buildErr = err
 			return
@@ -3019,7 +3038,7 @@ func (e *Engine) runRead(ctx context.Context, query string, params map[string]ex
 	}
 	// Validated AFTER the drain: a nil result proves every row was read before any
 	// version this snapshot needed could be freed (rmp #3141).
-	if serr := e.g.CheckSnapshot(snap); serr != nil {
+	if serr := life.check(); serr != nil {
 		_ = r.Close() // releases the engine-wide memory charge; the rows are discarded
 		cmetrics.IncCounter("cypher.snapshotTooOld", 1)
 		return nil, fmt.Errorf("cypher: %w", serr)
@@ -3074,13 +3093,21 @@ func (e *Engine) buildReadPhysical(
 	snap *lpg.Snapshot,
 	estimates *planEstimateSink,
 ) (exec.Operator, []string, error) {
-	return e.buildReadPhysicalNotes(ctx, entry, plan, params, queryReg, prof, snap, estimates, nil)
+	return e.buildReadPhysicalNotes(ctx, entry, plan, params, queryReg, prof, snap, estimates, nil, nil)
 }
 
 // buildReadPhysicalNotes is [Engine.buildReadPhysical] that also reports, into
 // notes when it is non-nil, the notifications of the statement's unfulfilled
 // USING hints (rmp #2165). Under EngineOptions.HintsError an unfulfilled hint
 // fails the build instead.
+//
+// inTx is nil except for the two read builds of a `CALL { … } IN TRANSACTIONS`
+// statement (rmp #3201). With inTx.outerPhase set, plan is the subtree that
+// drives the batches: it is built without a result root, and its row layout and
+// scope facts are recorded on inTx for the batch builds. Otherwise plan is the
+// whole statement, built after the last batch, and its IN TRANSACTIONS node
+// emits the batches' rows. Neither build uses the entry's memos, which are
+// keyed to whole-plan builds, and both share the statement's one hint state.
 func (e *Engine) buildReadPhysicalNotes(
 	ctx context.Context,
 	entry *planCacheEntry,
@@ -3091,6 +3118,7 @@ func (e *Engine) buildReadPhysicalNotes(
 	snap *lpg.Snapshot,
 	estimates *planEstimateSink,
 	notes *[]Notification,
+	inTx *inTxBuild,
 ) (exec.Operator, []string, error) {
 	// EVERY read this build binds goes through rv, so the whole query observes
 	// ONE instant (rmp #2289). A nil snapshot yields a view of the current
@@ -3129,7 +3157,7 @@ func (e *Engine) buildReadPhysicalNotes(
 	// entry is nil on no read path today, but the guard keeps the coupling
 	// one-directional: a future caller without an entry loses the memo, not the
 	// build.
-	if entry != nil {
+	if entry != nil && inTx == nil {
 		bopts.scalarUseMemo = &entry.scalarUse
 		bopts.countVarMemo = &entry.countVarRewrite
 		bopts.accessMemo = &entry.accessPaths
@@ -3252,11 +3280,18 @@ func (e *Engine) buildReadPhysicalNotes(
 	// rendering or profiled build — and only when no swap gate fired, so the
 	// executions sharing the memo share their layouts. Content equality inside
 	// the memo keeps it exact regardless (see [layoutMemo]).
-	if entry != nil && prof == nil && estimates == nil && len(bopts.reorderSwap) == 0 && len(bopts.anchorSwap) == 0 {
+	if entry != nil && inTx == nil && prof == nil && estimates == nil && len(bopts.reorderSwap) == 0 && len(bopts.anchorSwap) == 0 {
 		bopts.layoutMemo = &entry.layouts
 	}
-	if entry != nil {
+	switch {
+	case inTx != nil:
+		bopts.inTx, bopts.hints = inTx, inTx.hints
+	case entry != nil:
 		bopts.hints = newHintState(entry.hints, entry.hintJoins)
+	}
+	if inTx != nil && inTx.outerPhase {
+		op, err := buildInTxOuter(plan, walker, labelSrc, queryReg, params, e.g.IndexManager(), e.procReg, bopts)
+		return op, nil, err
 	}
 	op, cols, err := buildPlanEngine(plan, walker, labelSrc, queryReg, params, e.g.IndexManager(), e.procReg, bopts)
 	if err == nil && bopts.hints != nil {
@@ -5440,6 +5475,23 @@ func QueryHasWritingClause(query string) bool {
 	// mask cannot drift apart; on the common path the mask returns query
 	// unchanged, so both walks are over the original string and neither
 	// allocates.
+	//
+	// The word TRANSACTIONS also routes to the write path: a
+	// `CALL { … } IN TRANSACTIONS` statement commits batches of its own, which
+	// only the autocommit write path does, even when its body reads only
+	// (rmp #3201).
+	masked := maskNonClauseRegions(query)
+	return containsWritingKeyword(masked) || containsTransactionsWord(masked)
+}
+
+// queryWritesGraph reports whether query contains a writing-clause keyword
+// outside a DDL prefix, comments and quoted text. It is [QueryHasWritingClause]
+// without the TRANSACTIONS routing word, for the explicit read transaction,
+// which refuses a write rather than routing it.
+func queryWritesGraph(query string) bool {
+	if ir.IsDDL(query) {
+		return false
+	}
 	return containsWritingKeyword(maskNonClauseRegions(query))
 }
 
@@ -6056,6 +6108,10 @@ type planCacheEntry struct {
 	// A bool needs no lazy filling and no concurrency argument beyond the entry's
 	// own: it is written before loadOrStore publishes the entry, and never again.
 	containsWrite bool
+	// inTx is the statement's `CALL { … } IN TRANSACTIONS` node (rmp #3201), or
+	// nil when it has none. Computed once at entry creation, like containsWrite;
+	// every entry point but the autocommit write path refuses a non-nil one.
+	inTx *ir.CallSubquery
 	// scalarUse memoises [analyseNodeScalarUse] across executions of this plan
 	// (rmp #2383). It is the same class as the four fields above — a pure function
 	// of the immutable plan — but it is filled LAZILY rather than at entry
@@ -6455,6 +6511,7 @@ func (e *Engine) compilePlanCacheEntryContext(ctx context.Context, query string)
 		// validity depends on a caller's check order is a trap, and this one costs a
 		// single plan walk on a cache miss. See [planCacheEntry.containsWrite].
 		containsWrite:    ir.ContainsWrite(plan),
+		inTx:             ir.FindInTransactions(plan),
 		literalSensitive: literalSensitive,
 	}
 	actual, _ := e.cache.loadOrStoreAt(query, entry, gen)
@@ -8681,6 +8738,9 @@ func BuildPlanWithMutator(
 //     and, for the write case specifically, by [TestWritePathGates_HashJoinPreservesOrder].
 //     See also [hashJoinBuildOnLeft] for why no order guard accompanies it.
 type planGates struct {
+	// inTx is the batch build state of a `CALL { … } IN TRANSACTIONS` statement
+	// (rmp #3201), nil otherwise; it is copied onto the build options.
+	inTx            *inTxBuild
 	rangeSeek       bool
 	prefixSeek      bool
 	minLabelScan    bool
@@ -8784,6 +8844,11 @@ func buildPlanWithMutatorFull(
 	bopts.indexSeekEnabled = gates.indexSeek
 	bopts.pendingIdx = gates.pendingIdx
 	bopts.hints = gates.hints
+	if gates.inTx != nil {
+		// One hint state spans the statement's builds; its outcome is judged once,
+		// after the last of them (see [Engine.runInTransactions]).
+		bopts.inTx, bopts.hints = gates.inTx, gates.inTx.hints
+	}
 	// The snapshot proof (rmp #2937), from the view the label resolver reads
 	// through — the writing transaction's own view on the engine's write path. A
 	// caller-supplied resolver carries no view, and its build reads unguarded.
@@ -8896,6 +8961,11 @@ func buildPlanWithMutatorFull(
 	// and can be drained. Callers that only care about side effects can ignore
 	// the column.
 	cols = nil // no output columns for write-only queries
+	if gates.inTx != nil {
+		// A batch of `CALL { … } IN TRANSACTIONS`: the rows are positional, and
+		// the batch build named one column per position (see [buildInTxBatch]).
+		cols = gates.inTx.outCols
+	}
 	return child, cols, nil
 }
 
@@ -9840,10 +9910,15 @@ func buildOperatorWriteRec(
 		// CALL { … } in a writing statement (rmp #2046). Both sides are built by
 		// this builder, which hands every read node to [buildOperator], so a body
 		// that writes gets its write operators and a read-only body is unchanged.
-		return buildCallSubquery(p, schema, argByTag, bopts, &callSubqueryChildBuilder{
+		cb := &callSubqueryChildBuilder{
 			walker: walker, labelSrc: labelSrc, reg: reg, params: params, idxMgr: idxMgr, bopts: bopts,
 			write: true, mutator: mutator, constraintReg: constraintReg,
-		})
+		}
+		if p.InTransactions {
+			// One batch of CALL { … } IN TRANSACTIONS (rmp #3201).
+			return buildInTxBatch(p, schema, argByTag, bopts, cb)
+		}
+		return buildCallSubquery(p, schema, argByTag, bopts, cb)
 
 	case *ir.Foreach:
 		// Build the outer (driving) plan first; its vars enter the schema.
@@ -12517,6 +12592,11 @@ func buildOperatorRec(
 	case *ir.CallSubquery:
 		// CALL { … } with a read-only body (rmp #2046); a body that writes
 		// reaches the write builder's case instead.
+		if p.InTransactions {
+			// The read build that follows the last batch of CALL { … } IN
+			// TRANSACTIONS (rmp #3201): the node is the batches' output rows.
+			return buildInTxRows(schema, bopts)
+		}
 		return buildCallSubquery(p, schema, argByTag, bopts, &callSubqueryChildBuilder{
 			walker: walker, labelSrc: labelSrc, reg: reg, params: params, idxMgr: idxMgr, bopts: bopts,
 			procReg: procReg,
@@ -22282,6 +22362,12 @@ func (e *Engine) runInTxAttempt(ctx context.Context, sess *lpg.Session[string, f
 	if entry.hintErr != nil {
 		return nil, entry.hintErr
 	}
+	// CALL { … } IN TRANSACTIONS (rmp #3201) has its own driver, and neither
+	// EXPLAIN nor PROFILE of it is supported: its plan is built in three parts at
+	// three instants (see [Engine.runInTransactions]).
+	if entry.inTx != nil && (profile || entry.planMode != parser.PlanModeNone) {
+		return nil, errInTxPlanPrefix
+	}
 
 	// EXPLAIN / PROFILE prefix (rmp #2721). Diverted here — before the schema
 	// hold, before txn.Store.Begin, and before any mutator exists — because an
@@ -22311,6 +22397,9 @@ func (e *Engine) runInTxAttempt(ctx context.Context, sess *lpg.Session[string, f
 	if err := checkParamTypesCached(entry, params); err != nil {
 		return nil, err
 	}
+	if entry.inTx != nil {
+		return e.runInTransactions(ctx, sess, entry, params, stmtNow)
+	}
 
 	// buf and undo are not allocated here: they ride INSIDE the mutator adapter
 	// built below (rmp #2339), which is one heap object this statement was going
@@ -22319,10 +22408,6 @@ func (e *Engine) runInTxAttempt(ctx context.Context, sess *lpg.Session[string, f
 	// inside the barrier on a pipeline error or panic (task #1282, Atomicity);
 	// both start empty, so a write that mutates nothing (or a read misrouted
 	// here) still pays nothing.
-	var (
-		buf  *exec.IndexBuffer
-		undo *undoLog
-	)
 
 	// Historical note: store-less autocommit writes used to be serialised on the
 	// engine writer mutex so they
@@ -22347,22 +22432,7 @@ func (e *Engine) runInTxAttempt(ctx context.Context, sess *lpg.Session[string, f
 	}
 	defer e.schemaGate.WeakUnlock(schemaTok)
 
-	// touched tracks the node keys this statement creates, labels, or strips a
-	// property from, so the commit-time NOT NULL existence check (#1754) re-checks
-	// only those nodes. It is allocated ONLY when the engine has at least one
-	// existence constraint active, so a workload with none records nothing and
-	// pays only this single HasAnyNotNull gate. nil ⇒ no commit-time check.
-	var touched *touchedNodes
-	if e.constraintReg != nil && (e.constraintReg.HasAnyNotNull() || e.constraintReg.HasAnyPropertyType()) {
-		touched = &touchedNodes{sets: e.constraintReg.HasAnyPropertyType()}
-	}
-	// The per-node CONSTRAINT stamp is gated SEPARATELY and more widely: a UNIQUE
-	// constraint binds a label to a property just as an existence constraint does, so
-	// both need the two substores to collide (rmp #2353, widened by rmp #2355). It is
-	// NOT gated on `touched`, because allocating that set for a UNIQUE-only schema
-	// would put the commit-time existence scan on every commit for nothing.
-	stampCon := e.constraintReg != nil &&
-		(e.constraintReg.HasAnyNotNull() || e.constraintReg.HasAnyUnique() || e.constraintReg.HasAnyPropertyType())
+	touched, stampCon := e.autocommitConstraintState()
 
 	// The WAL transaction is opened OUTSIDE the visibility barrier: BeginCtx
 	// takes the store's writer admission and must not nest under visMu. The
@@ -22371,37 +22441,13 @@ func (e *Engine) runInTxAttempt(ctx context.Context, sess *lpg.Session[string, f
 	// expires, instead of blocking on the lock for the holder's full duration
 	// (backpressure honoured at the engine↔txn seam, task #1301). The mutator
 	// adapter only captures references; no graph reads happen yet.
-	var mutator exec.GraphMutator
-	// queryReg is bound to the adapter's inline wrapper in both branches below,
-	// so the statement-frozen "now" costs no allocation of its own (rmp #2339).
-	var queryReg expr.FunctionRegistry
 	if e.store != nil {
 		walTx, err = e.store.BeginCtx(ctx)
 		if err != nil {
 			return nil, err
 		}
-		// cbuf is left nil: it is allocated lazily on the first count delta, so a
-		// bare CREATE (:N) over an edgeless graph allocates none (#2082).
-		wa := &walMutatorAdapter{g: e.g, tx: walTx, touched: touched, stampCon: stampCon, eng: e}
-		// Aim the counters, the index buffer and the undo log at the adapter's own
-		// inline stores (#2212, rmp #2339): this statement's write effects, index
-		// write-back and rollback record are all held with no allocation beyond
-		// the adapter itself.
-		wa.counters = &wa.countersStore
-		wa.buf, wa.undo = &wa.bufStore, &wa.undoStore
-		wa.conTxn = &wa.conTxnStore
-		buf, undo = wa.buf, wa.undo
-		queryReg = wa.nowReg.bind(e.reg, stmtNow)
-		mutator = wa
-	} else {
-		la := &lpgMutatorAdapter{g: e.g, touched: touched, stampCon: stampCon, eng: e}
-		la.counters = &la.countersStore // see the walMutatorAdapter branch above
-		la.buf, la.undo = &la.bufStore, &la.undoStore
-		la.conTxn = &la.conTxnStore
-		buf, undo = la.buf, la.undo
-		queryReg = la.nowReg.bind(e.reg, stmtNow)
-		mutator = la
 	}
+	mutator, buf, undo, queryReg := e.newAutocommitMutator(walTx, touched, stampCon, stmtNow)
 
 	// THE SHARED BRACKET (rmp #2320): concurrent autocommit statements overlap and
 	// are serialised only by the per-object latches guarding each version-chain
@@ -22436,7 +22482,7 @@ func (e *Engine) runInTxAttempt(ctx context.Context, sess *lpg.Session[string, f
 				return sess.ApplyVersionedCtx(ctx, apply)
 			}
 			return e.g.ApplyVersionedCtx(ctx, apply)
-		}, touched, prof, newHintState(entry.hints, entry.hintJoins))
+		}, touched, prof, newHintState(entry.hints, entry.hintJoins), nil)
 	if buildErr != nil {
 		if walTx != nil {
 			_ = walTx.Rollback()
@@ -22476,6 +22522,48 @@ func (e *Engine) runInTxAttempt(ctx context.Context, sess *lpg.Session[string, f
 		r.notifications = withHintNotes(entry.notifications, r.notifications)
 	}
 	return r, nil
+}
+
+// autocommitConstraintState returns the commit-time constraint state an
+// autocommit write statement records: touched tracks the node keys the statement
+// creates, labels, or strips a property from, so the commit-time NOT NULL and
+// property-type checks (#1754) re-check only those nodes; it is nil when no
+// such constraint is active, so a workload with none records nothing. stampCon
+// is the per-node CONSTRAINT stamp, gated separately and more widely: a UNIQUE
+// constraint binds a label to a property just as an existence constraint does
+// (rmp #2353, #2355), but allocating touched for a UNIQUE-only schema would put
+// the commit-time existence scan on every commit for nothing.
+func (e *Engine) autocommitConstraintState() (*touchedNodes, bool) {
+	var touched *touchedNodes
+	if e.constraintReg != nil && (e.constraintReg.HasAnyNotNull() || e.constraintReg.HasAnyPropertyType()) {
+		touched = &touchedNodes{sets: e.constraintReg.HasAnyPropertyType()}
+	}
+	stampCon := e.constraintReg != nil &&
+		(e.constraintReg.HasAnyNotNull() || e.constraintReg.HasAnyUnique() || e.constraintReg.HasAnyPropertyType())
+	return touched, stampCon
+}
+
+// newAutocommitMutator builds the mutator adapter of one autocommit write
+// transaction: the WAL adapter over walTx when the engine is store-backed, the
+// in-memory adapter otherwise. The counters, the index buffer, the undo log and
+// the constraint transaction live inline in the adapter (#2212, rmp #2339), and
+// queryReg is the statement-frozen "now" bound to the adapter's inline wrapper,
+// so none of them costs an allocation of its own. The adapter only captures
+// references; no graph read happens here. cbuf is left nil: it is allocated
+// lazily on the first count delta (#2082).
+func (e *Engine) newAutocommitMutator(walTx *txn.Tx[string, float64], touched *touchedNodes, stampCon bool, stmtNow time.Time) (exec.GraphMutator, *exec.IndexBuffer, *undoLog, expr.FunctionRegistry) {
+	if e.store != nil {
+		wa := &walMutatorAdapter{g: e.g, tx: walTx, touched: touched, stampCon: stampCon, eng: e}
+		wa.counters = &wa.countersStore
+		wa.buf, wa.undo = &wa.bufStore, &wa.undoStore
+		wa.conTxn = &wa.conTxnStore
+		return wa, wa.buf, wa.undo, wa.nowReg.bind(e.reg, stmtNow)
+	}
+	la := &lpgMutatorAdapter{g: e.g, touched: touched, stampCon: stampCon, eng: e}
+	la.counters = &la.countersStore
+	la.buf, la.undo = &la.bufStore, &la.undoStore
+	la.conTxn = &la.conTxnStore
+	return la, la.buf, la.undo, la.nowReg.bind(e.reg, stmtNow)
 }
 
 // execUnderBarrier builds the physical operator tree for plan and runs the whole
@@ -22597,6 +22685,7 @@ func (e *Engine) execUnderBarrier(
 	touched *touchedNodes,
 	prof *exec.Profiler,
 	hints *hintState,
+	inTx *inTxBuild,
 ) (r *Result, buildErr error) {
 	var hintNotes []Notification
 	// The bracket's own error is captured, not discarded (rmp #2306). It used to be
@@ -22701,7 +22790,8 @@ func (e *Engine) execUnderBarrier(
 				hashJoin: e.hashJoinEnabled, indexSeek: e.indexSeekEnabled,
 				pendingIdx:         mutatorIndexDelta(mutator, plan),
 				trustIndexSnapshot: e.trustIndexSnapshotForTest,
-				hints:              hints},
+				hints:              hints,
+				inTx:               inTx},
 			&evals, prof)
 		if berr == nil && hints != nil {
 			// The statement's unfulfilled USING hints (rmp #2165).
@@ -22723,7 +22813,13 @@ func (e *Engine) execUnderBarrier(
 			// Autocommit: the Result owns the transaction and finalises it here.
 			// Use newWriteResult so that rollbackUnderBarrier can reseed the
 			// constraint registry's UNIQUE value-sets after an undo replay (#1342).
-			r = newWriteResult(rs, cols, buf, e.g.IndexManager(), walTx, e.maxResultRows, e.maxResultBytes, e.constraintReg, e.g)
+			maxRows, maxBytes := e.maxResultRows, e.maxResultBytes
+			if inTx != nil {
+				// A batch is bounded by what the statement's earlier batches left
+				// of the result caps (rmp #3201).
+				maxRows, maxBytes = inTx.maxRows, inTx.maxBytes
+			}
+			r = newWriteResult(rs, cols, buf, e.g.IndexManager(), walTx, maxRows, maxBytes, e.constraintReg, e.g)
 			// The transaction's deferred UNIQUE releases travel with the Result, which
 			// is what commits or drops them inside the barrier (rmp #2366).
 			if h, ok := mutator.(interface {
@@ -22747,7 +22843,19 @@ func (e *Engine) execUnderBarrier(
 			r.mvccG, r.wtx = e.g, wtx
 			r.materialize()
 			attachWriteProfile(r, op, prof)
-			r.commitUnderBarrier()
+			switch {
+			case inTx != nil && inTx.dry:
+				// The build-only batch of an IN TRANSACTIONS statement whose outer
+				// query produced no row: nothing was applied, nothing is committed.
+				r.rollbackUnderBarrier()
+			case inTx != nil:
+				// Batch applied, not yet committed: a crash here leaves the earlier
+				// batches and none of this one (rmp #3201, crash point 3).
+				crashpoint.Breakpoint("cypher.intx.batch-applied-pre-commit")
+				r.commitUnderBarrier()
+			default:
+				r.commitUnderBarrier()
+			}
 			// DROP THE HANDLE AT THE BRACKET BOUNDARY. Past this point the
 			// transaction's writeCtx is recycled, so keeping a reference would let a
 			// later path allocate through state another transaction now owns. See

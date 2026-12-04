@@ -5,7 +5,7 @@ package cypher_test
 // The engine handles CALL procedure(…) YIELD via *ir.ProcedureCall and the
 // CALL { … } inline subquery via *ir.CallSubquery (rmp #2046); the CALL { … }
 // and COLLECT { … } behaviour is covered in call_collect_subquery_test.go.
-// CALL { } IN TRANSACTIONS OF n ROWS is not supported.
+// CALL { } IN TRANSACTIONS OF n ROWS is covered in in_transactions_test.go (rmp #3201).
 //
 // Placeholder tests for the then-unsupported constructs used to live here and
 // in collect_subquery_test.go, call_in_transactions_test.go and

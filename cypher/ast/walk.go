@@ -55,7 +55,7 @@ func (w walker) node(node Node) bool {
 	case *Call:
 		return walkNodes(w, n.Args) && w.node(n.Where)
 	case *CallSubquery:
-		return w.node(n.Query)
+		return w.node(n.Query) && w.node(n.BatchSize)
 	case *Create:
 		return w.node(n.Pattern)
 	case *Merge:

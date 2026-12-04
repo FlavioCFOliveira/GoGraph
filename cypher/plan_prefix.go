@@ -171,7 +171,7 @@ func (e *Engine) runExplainPrefixed(
 	// measures nothing, so these are the only figures it has to publish.
 	est := planEstimatesFor(entry.plan)
 	var hintNotes []Notification
-	op, cols, err := e.buildReadPhysicalNotes(ctx, entry, entry.plan, params, queryReg, nil, snap, est, &hintNotes)
+	op, cols, err := e.buildReadPhysicalNotes(ctx, entry, entry.plan, params, queryReg, nil, snap, est, &hintNotes, nil)
 	if err != nil {
 		return nil, fmt.Errorf("cypher: build plan: %w", err)
 	}

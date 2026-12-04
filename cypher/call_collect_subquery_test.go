@@ -218,11 +218,12 @@ func TestCallSubquery_RejectsMalformedForms(t *testing.T) {
 		{`CALL { RETURN 1 + 1 } RETURN 1 AS x`, "aliased"},
 		// Every UNION branch must return.
 		{`CALL { CREATE (:X) UNION CREATE (:Y) } RETURN 1 AS x`, "UNION"},
-		// IN TRANSACTIONS, the variable scope clause and OPTIONAL CALL are not
-		// supported.
-		{`UNWIND [1] AS x CALL { WITH x CREATE (:X) } IN TRANSACTIONS RETURN x`, "IN TRANSACTIONS is not supported"},
-		{`UNWIND [1] AS x CALL { WITH x CREATE (:X) } IN TRANSACTIONS OF 10 ROWS RETURN x`, "IN TRANSACTIONS is not supported"},
-		{`UNWIND [1] AS x CALL { WITH x CREATE (:X) } in 2 concurrent transactions RETURN x`, "IN TRANSACTIONS is not supported"},
+		// IN TRANSACTIONS runs only as an autocommit statement, which Run is not
+		// (rmp #3201), and Neo4j's CONCURRENT option is not supported; the
+		// variable scope clause and OPTIONAL CALL are not supported.
+		{`UNWIND [1] AS x CALL { WITH x CREATE (:X) } IN TRANSACTIONS RETURN x`, "can only run as an autocommit statement"},
+		{`UNWIND [1] AS x CALL { WITH x CREATE (:X) } IN TRANSACTIONS OF 10 ROWS RETURN x`, "can only run as an autocommit statement"},
+		{`UNWIND [1] AS x CALL { WITH x CREATE (:X) } in 2 concurrent transactions RETURN x`, "supports only the form"},
 		{`MATCH (p:Person) CALL (p) { RETURN p.name AS n } RETURN n`, "parse"},
 		{`MATCH (p:Person) OPTIONAL CALL { WITH p RETURN p.name AS n } RETURN n`, "parse"},
 		// Inner variables do not leak.

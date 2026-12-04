@@ -6,7 +6,9 @@ package cypher
 // write builder and a read-only body by the read builder.
 
 import (
+	"errors"
 	"fmt"
+	"strconv"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
@@ -86,6 +88,18 @@ func buildCallSubquery(p *ir.CallSubquery, schema map[string]int, argByTag map[u
 		if outer, err = b.build(p.Outer, schema, argByTag); err != nil {
 			return nil, err
 		}
+	}
+	return buildCallSubqueryBody(p, outer, schema, argByTag, bopts, b)
+}
+
+// buildCallSubqueryBody builds the body of p over the already built outer
+// operator, whose row layout schema describes, and returns the
+// [exec.CallSubquery] that joins them. [buildCallSubquery] calls it after
+// building p.Outer; a batch of `CALL { … } IN TRANSACTIONS` calls it with the
+// batch's buffered outer rows instead (see [buildInTxBatch]).
+func buildCallSubqueryBody(p *ir.CallSubquery, outer exec.Operator, schema map[string]int, argByTag map[uint32]*exec.Argument, bopts *buildOpts, b *callSubqueryChildBuilder) (exec.Operator, error) {
+	if argByTag == nil {
+		argByTag = make(map[uint32]*exec.Argument, len(p.ArgTags))
 	}
 	outerSchema := copySchema(schema)
 	outerFacts := bopts.snapshotScopeFacts()
@@ -233,4 +247,58 @@ func addFact(m map[string]struct{}, name string) map[string]struct{} {
 	}
 	m[name] = struct{}{}
 	return m
+}
+
+// errInTxPath is returned when a `CALL { … } IN TRANSACTIONS` node reaches a
+// builder outside the statement driver that owns it ([Engine.runInTransactions]).
+// The entry points refuse such statements before any build, so it marks a
+// defect rather than a user error.
+var errInTxPath = errors.New("cypher: CALL { … } IN TRANSACTIONS can only be built by the autocommit statement driver")
+
+// buildInTxBatch builds one batch of a `CALL { … } IN TRANSACTIONS` statement
+// on the write path (rmp #3201): the body of p over the batch's buffered outer
+// rows, laid out as the outer query left them. It records the resulting row
+// layout and scope facts on bopts.inTx, which the read build of the rest of the
+// statement starts from ([buildInTxRows]).
+func buildInTxBatch(p *ir.CallSubquery, schema map[string]int, argByTag map[uint32]*exec.Argument, bopts *buildOpts, b *callSubqueryChildBuilder) (exec.Operator, error) {
+	st := bopts.inTx
+	if st == nil {
+		return nil, errInTxPath
+	}
+	restoreSchema(schema, st.outerSchema)
+	bopts.restoreScopeFacts(st.outerFacts)
+	op, err := buildCallSubqueryBody(p, exec.NewStaticRows(st.rows), schema, argByTag, bopts, b)
+	if err != nil {
+		return nil, err
+	}
+	st.outSchema = copySchema(schema)
+	st.outFacts = bopts.snapshotScopeFacts()
+	// At least one column, so a batch whose rows carry no variable — a leading
+	// CALL with a unit body — still counts its rows when it is materialised.
+	st.outCols = positionalColumns(max(schemaWidth(schema), 1))
+	return op, nil
+}
+
+// buildInTxRows builds the `CALL { … } IN TRANSACTIONS` node of the read build
+// that runs after the last batch (rmp #3201): a leaf that emits every row the
+// batches produced, with the row layout and scope facts the batch build
+// recorded.
+func buildInTxRows(schema map[string]int, bopts *buildOpts) (exec.Operator, error) {
+	st := bopts.inTx
+	if st == nil || st.outSchema == nil {
+		return nil, errInTxPath
+	}
+	restoreSchema(schema, st.outSchema)
+	bopts.restoreScopeFacts(st.outFacts)
+	return exec.NewStaticRows(st.rows), nil
+}
+
+// positionalColumns returns n placeholder column names, one per row position.
+// A batch's rows are read positionally, so the names only size the row.
+func positionalColumns(n int) []string {
+	cols := make([]string, n)
+	for i := range cols {
+		cols[i] = "#" + strconv.Itoa(i)
+	}
+	return cols
 }

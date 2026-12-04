@@ -112,7 +112,14 @@ func (p printer) readingClause(rc ReadingClause) string {
 	case *Call:
 		return p.callClause(v)
 	case *CallSubquery:
-		return "CALL { " + p.query(v.Query) + " }"
+		out := "CALL { " + p.query(v.Query) + " }"
+		if v.InTransactions {
+			out += " IN TRANSACTIONS"
+			if v.BatchSize != nil {
+				out += " OF " + p.expr(v.BatchSize) + " ROWS"
+			}
+		}
+		return out
 	case *Where:
 		return p.whereClause(v)
 	default:

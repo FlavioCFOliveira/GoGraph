@@ -1,6 +1,6 @@
 # Statement lifecycle: result-lifetime snapshots and batched transactions
 
-**rmp #3224 (spike) and #3201 · sprint 376 · 2026-12-03 · status: DESIGN, awaiting user approval**
+**rmp #3224 (spike) and #3201 · sprint 376 · 2026-12-03 · status: APPROVED (D1–D10 as recommended); steps 1 and 2 implemented, see Part D**
 
 Audited at HEAD `e18f4ecb`. Every `file:line` below was read at that commit.
 No production code is changed by this document.
@@ -649,3 +649,91 @@ Each is numbered for reference; one is to be answered at a time.
 * **D10 — Batch size bound.** a) `n ≥ 1`, buffer charged to `maxResultBytes`.
   b) Also cap `n` by `MaxResultRows`. **Recommended: a)** — memory is what needs
   bounding, and the byte cap already does it.
+
+---
+
+## Part D — Implementation record: steps 1 and 2 (#3201)
+
+The user approved D1–D10 as recommended. Steps 1 (`stmtLife`) and 2 (#3201) are
+implemented; step 3 and #1825/#1826 are not. This part records where the code
+differs from Parts A–C and every exported identifier it adds.
+
+### D.1 Deviations from the design
+
+1. **`stmtLife` holds only the snapshot** (`cypher/stmt_life.go`). C.1 also lists
+   the operator tree, its cancel, the memory charge and a quota unit; those serve
+   deferral (step 3) and are added with it. `runRead` routes its snapshot through
+   the type; `runInTxAttempt` holds no read snapshot, so nothing of it moved.
+2. **The clauses after the CALL read at an instant after the last batch, not at
+   S0.** B.2.1 left their instant implicit. At S0 a node the body created does
+   not exist and a property it set has its old value, so `RETURN n.x` after the
+   CALL would read the wrong state. The final read takes a snapshot through the
+   statement's session, which waits for the last batch's commit.
+3. **Three builds.** The outer query is built by the read builder at S0 without
+   a result root (`buildInTxOuter`); each batch is built by the write builder as
+   the body over the batch's buffered rows (`buildInTxBatch`); the whole plan is
+   then built by the read builder with the IN TRANSACTIONS node replaced by the
+   batches' rows (`buildInTxRows`). Layout and scope facts pass between builds
+   through `inTxBuild`. The entry's build memos are not used by these builds.
+4. **The batches' output rows are kept until the statement ends**, because the
+   clauses after the CALL run over all of them. Each batch is capped by what the
+   earlier batches left of `MaxResultRows` and `MaxResultBytes`, so a cap trip
+   rolls the batch that crossed it back. The kept rows are bounded by those
+   per-statement caps; they are not charged to the engine-wide memory ceiling,
+   which only the final `Result` is.
+5. **A build-only batch.** When the outer query produces no row, one batch over
+   zero rows is built and rolled back, never committed, to learn the output
+   layout. It is not counted as a batch.
+6. **`EXPLAIN` and `PROFILE` of the statement are refused** (unexported
+   `errInTxPlanPrefix`); `Engine.Explain` still renders its logical plan.
+7. **A statement may end with the CALL** (user decision, added in this unit). A
+   second inline alternative of `singlePartQ`,
+   `readingStatement* CALL LBRACE regularQuery RBRACE (IN ID (OF expression ID)?)?`,
+   lets any query, plain or IN TRANSACTIONS, conclude with a CALL subquery. As in
+   Neo4j (`Query.checkLastClause`, neo4j/neo4j 2994b43b, insight only) only a unit
+   subquery may conclude; one that returns columns is refused with
+   `InvalidClauseComposition`. Such a statement returns no row and no column; a
+   batched one keeps none of its batches' rows and skips the final read.
+8. **Grammar.** `TRANSACTIONS`, `ROW` and `ROWS` are matched as `ID` tokens and
+   checked in the visitor, so no token id moved and the words remain usable as
+   identifiers. ATN states moved by +9 from `readingStatement` onward and the
+   `atom` decision by +2, then by +22 and +4 from `singlePartQ` onward for the
+   concluding CALL (item 7); `gen-patches.patch` was shifted accordingly.
+9. **Routing.** `QueryHasWritingClause` also returns true for the word
+   `TRANSACTIONS`, so `RunAny` and `Session.RunAny` send a read-only body to the
+   autocommit write path. A false positive only routes a read to `RunInTx`. The
+   explicit read transaction uses an unexported variant without that word.
+10. **One hint state per statement**, shared by the three builds and judged once,
+    after the final build.
+11. **`InTransactionsError.Batch` is 0** for a failure after the last batch (the
+    final read). Every runtime failure of the statement, including one in batch
+    1, is an `*InTransactionsError`.
+12. **The session wait between batches** is pinned by
+    `TestInTransactions_BatchWaitsForThePreviousCommit`: a peer transaction
+    reserves a commit instant before the statement and publishes it 100 ms after
+    batch 1, holding the frontier below batch 1. With the wait removed, batch 2
+    misses batch 1 (verified by mutation).
+
+### D.2 Exported identifiers added
+
+| Package | Identifier |
+|---|---|
+| `cypher` | `var ErrInTransactionsNotAutocommit error` |
+| `cypher` | `type InTransactionsError struct { Err error; Batch, CommittedBatches int64 }`, `(*InTransactionsError).Error`, `(*InTransactionsError).Unwrap` |
+| `cypher` | `const DefaultInTransactionsBatchSize int64 = 1000` (not in B.5) |
+| `cypher/ast` | `CallSubquery.InTransactions bool`, `CallSubquery.BatchSize Expression` |
+| `cypher/ir` | `CallSubquery.InTransactions bool`, `CallSubquery.BatchSize int64`, `CallSubquery.BatchSizeExpr ast.Expression` (B.5 named one field; the literal and the parameter are split as in `ir.Limit`) |
+| `cypher/ir` | `func FindInTransactions(plan LogicalPlan) *CallSubquery` (not in B.5) |
+
+Bolt codes (D9), verified in `community/common/src/main/java/org/neo4j/kernel/api/exceptions/Status.java`
+at neo4j/neo4j commit `2994b43b44f35bf6520bd2667ab181bb76a45585`:
+`Statement.ExecutionFailed` (DatabaseError) and
+`Transaction.ForbiddenDueToTransactionType` (ClientError). Neo4j's own choice of
+code for this refusal was not located in source.
+
+### D.3 Crash points added
+
+* `cypher.intx.batch-applied-pre-commit` — `execUnderBarrier`, after a batch is
+  applied and before `commitUnderBarrier` (B.3 row 3).
+* `cypher.intx.batch-committed` — `runInTransactions`, after a batch's commit
+  and before the next batch fills (B.3 row 6).

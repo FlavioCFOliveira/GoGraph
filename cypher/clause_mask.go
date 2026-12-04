@@ -97,7 +97,37 @@ const (
 	kwREMOVE = "REMOVE"
 	kwDELETE = "DELETE"
 	kwDETACH = "DETACH"
+	// kwTRANSACTIONS is the word of `CALL { … } IN TRANSACTIONS` (rmp #3201).
+	kwTRANSACTIONS = "TRANSACTIONS"
 )
+
+// queryHasInTransactions reports whether query, outside comments and quoted
+// text, contains the word TRANSACTIONS, the textual mark of a
+// `CALL { … } IN TRANSACTIONS` statement (rmp #3201). Like the writing-clause
+// classifier it is permissive: a false positive only routes the statement to a
+// path that parses it and decides on the plan.
+func queryHasInTransactions(query string) bool {
+	return containsTransactionsWord(maskNonClauseRegions(query))
+}
+
+// containsTransactionsWord reports whether the standalone word TRANSACTIONS
+// occurs in text, ignoring ASCII case, without allocating.
+func containsTransactionsWord(text string) bool {
+	for i := 0; i < len(text); {
+		if !isWordByte(text[i]) {
+			i++
+			continue
+		}
+		start := i
+		for i < len(text) && isWordByte(text[i]) {
+			i++
+		}
+		if i-start == len(kwTRANSACTIONS) && equalFoldASCII(text[start:i], kwTRANSACTIONS) {
+			return true
+		}
+	}
+	return false
+}
 
 // containsWritingKeyword reports whether any standalone word in text is a
 // writing-clause keyword, comparing without regard to case and WITHOUT

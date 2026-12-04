@@ -192,6 +192,26 @@ re-applied after any upstream refresh:
   invoking state 890 → 929). The parse-error golden in
   `cypher/parser/twostage_test.go` lists the five new symbols.
 
+- **CALL { … } IN TRANSACTIONS** (rmp #3201) — the `CALL LBRACE regularQuery
+  RBRACE` alternative of `readingStatement` gained the optional suffix
+  `(IN ID (OF expression ID)?)?`. TRANSACTIONS, ROW and ROWS are `ID` tokens
+  checked by the visitor, so no token was added, no token id moved, and the
+  three words stay ordinary identifiers. No rule was added.
+
+  ATN state numbers moved by **+9** and `AdaptivePredict` decision numbers by
+  **+2** in every rule after `readingStatement`; `gen-patches.patch` was shifted
+  with those offsets (`Atom`'s state 724 → 733, its decision 85 → 87;
+  `Literal`'s states 935 → 944 and its `NumLit` invoking state 929 → 938). The
+  parse-error goldens are unchanged.
+
+  `singlePartQ` then gained a second inline alternative,
+  `readingStatement* CALL LBRACE regularQuery RBRACE (IN ID (OF expression ID)?)?`,
+  so a query may conclude with a CALL subquery; the visitor admits only a unit
+  subquery there, as Neo4j does. ATN state numbers moved by **+22** and
+  `AdaptivePredict` decision numbers by **+4** in every rule after `singlePartQ`
+  (`Atom`'s state 733 → 755, its decision 87 → 91; `Literal`'s state 944 → 966).
+  The parse errors of other inputs are unchanged.
+
 ## How to update
 
 1. Identify the new commit hash:

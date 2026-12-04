@@ -300,12 +300,21 @@ func (c *Call) String() string {
 // Outer variables are visible inside the body only when the body imports them
 // through an importing WITH, the leading `WITH a, b` that [ImportingWith]
 // recognises. Each UNION branch imports for itself.
+//
+// With InTransactions set, the clause is `CALL { … } IN TRANSACTIONS [OF n
+// ROWS]` (rmp #3201): the body runs over batches of incoming rows and each
+// batch commits in a transaction of its own.
 type CallSubquery struct {
 	// Query is the body: a *SingleQuery for a one-branch body and a *MultiQuery
 	// for a UNION body. [QueryBranches] enumerates the branches of either shape.
-	Query  Query
-	Pos    Position
-	EndPos Position
+	Query Query
+	// BatchSize is the `OF n ROWS` expression, an *IntLiteral or a *Parameter;
+	// nil when the clause has no OF part or is not IN TRANSACTIONS.
+	BatchSize Expression
+	Pos       Position
+	EndPos    Position
+	// InTransactions reports the `IN TRANSACTIONS` suffix.
+	InTransactions bool
 }
 
 func (*CallSubquery) astNode()       {}
@@ -314,7 +323,14 @@ func (*CallSubquery) readingClause() {}
 
 // String returns the CALL subquery clause.
 func (c *CallSubquery) String() string {
-	return "CALL { " + c.Query.String() + " }"
+	out := "CALL { " + c.Query.String() + " }"
+	if c.InTransactions {
+		out += " IN TRANSACTIONS"
+		if c.BatchSize != nil {
+			out += " OF " + c.BatchSize.String() + " ROWS"
+		}
+	}
+	return out
 }
 
 // ImportingWith returns the importing WITH of one branch of a CALL { … } body,

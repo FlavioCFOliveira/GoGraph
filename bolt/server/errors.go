@@ -27,6 +27,25 @@ func FailureCode(err error) string {
 		return "Neo.DatabaseError.General.UnknownError"
 	}
 
+	// CALL { … } IN TRANSACTIONS (rmp #3201) is classified before anything its
+	// cause could match. A failed batch is never reported as transient: earlier
+	// batches are committed, so a retry of the statement would apply them twice.
+	// The refusal outside an autocommit statement names the wrong transaction
+	// type. Both codes are taken from Neo4j's status list (neo4j/neo4j commit
+	// 2994b43b44f35bf6520bd2667ab181bb76a45585,
+	// community/common/src/main/java/org/neo4j/kernel/api/exceptions/Status.java:
+	// Statement.ExecutionFailed, DatabaseError, "The database was unable to
+	// execute the statement."; Transaction.ForbiddenDueToTransactionType,
+	// ClientError, "The transaction is of the wrong type to service the
+	// request."). Insight only: Neo4j is GPLv3 and no code is taken.
+	var ite *cypher.InTransactionsError
+	if errors.As(err, &ite) {
+		return "Neo.DatabaseError.Statement.ExecutionFailed"
+	}
+	if errors.Is(err, cypher.ErrInTransactionsNotAutocommit) {
+		return "Neo.ClientError.Transaction.ForbiddenDueToTransactionType"
+	}
+
 	// Context errors first — they wrap common sentinel values.
 	if errors.Is(err, context.DeadlineExceeded) {
 		return "Neo.ClientError.Transaction.TransactionTimedOut"
