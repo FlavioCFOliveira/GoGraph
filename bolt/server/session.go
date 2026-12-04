@@ -1244,6 +1244,12 @@ func (s *Session) handleRun(ctx context.Context, m *proto.Run) ([]any, error) {
 		// produces rows as they are pulled, so a large result is never held in
 		// memory whole. A writing statement is materialised as before.
 		result, runErr = s.csess.RunAnyStreamed(runCtx, m.Query, params)
+		if runErr == nil {
+			// Encode nodes and relationships straight from the statement's
+			// snapshot instead of boxing them per row (rmp #1825); every row is
+			// then validated with CheckRow before it is sent.
+			result.ReadEntitiesDirectly()
+		}
 	}
 
 	next, transErr := Transition(s.state, m, runErr == nil)
@@ -1391,9 +1397,13 @@ func (s *Session) handlePull(ctx context.Context, m *proto.Pull) ([]any, error) 
 			// skipping the per-cell any re-box (#1838; see fillRowRawScalar).
 			fillRowRawScalar(row, s.result, s.boltVersion.Major)
 		} else {
-			for i := range s.columns {
-				row[i] = exprToPackstream(s.result.ValueAt(i), s.boltVersion.Major)
-			}
+			fillPackRow(row, s.result, s.boltVersion.Major)
+		}
+		// The row's entities were read after Next validated the snapshot;
+		// validate again before the row leaves (rmp #1825). A failure ends the
+		// stream and is reported by the Err check below.
+		if s.result.CheckRow() != nil {
+			break
 		}
 		if err := emit(row); err != nil {
 			return s.abortStream(err)
@@ -1421,11 +1431,22 @@ func (s *Session) handlePull(ctx context.Context, m *proto.Pull) ([]any, error) 
 		// early-termination (fetched < n) are always exhausted.
 		if s.result.Next() {
 			row := make([]packstream.Value, len(s.columns))
-			for i := range s.columns {
-				row[i] = exprToPackstream(s.result.ValueAt(i), s.boltVersion.Major)
+			fillPackRow(row, s.result, s.boltVersion.Major)
+			if s.result.CheckRow() == nil {
+				s.peeked = &row
+				hasMore = true
 			}
-			s.peeked = &row
-			hasMore = true
+		}
+		// A streamed result can fail on the row after the page (rmp #1826): a
+		// runtime error, a cap or a revocation met by the peek must end the
+		// stream with FAILURE, not with a SUCCESS that says nothing remains.
+		if err := s.result.Err(); err != nil {
+			s.enterFailed()
+			s.log.Error("bolt: result stream error", slog.String("session", s.id), slog.String("err", err.Error()))
+			return []any{&proto.Failure{
+				Code:    FailureCode(err),
+				Message: s.sanitiseErr(err),
+			}}, nil
 		}
 	}
 
@@ -1565,13 +1586,24 @@ func (s *Session) handleDiscard(m *proto.Discard) ([]any, error) {
 	// (n <= 0 discarded everything). The peeked row is retained for the next
 	// PULL/DISCARD, exactly as handlePull does.
 	var hasMore bool
-	if n > 0 && discarded == n && s.result.Next() {
-		row := make([]packstream.Value, len(s.columns))
-		for i := range s.columns {
-			row[i] = exprToPackstream(s.result.ValueAt(i), s.boltVersion.Major)
+	if n > 0 && discarded == n {
+		if s.result.Next() {
+			row := make([]packstream.Value, len(s.columns))
+			fillPackRow(row, s.result, s.boltVersion.Major)
+			if s.result.CheckRow() == nil {
+				s.peeked = &row
+				hasMore = true
+			}
 		}
-		s.peeked = &row
-		hasMore = true
+		// As in handlePull: an error met by the peek ends the stream with FAILURE.
+		if err := s.result.Err(); err != nil {
+			s.enterFailed()
+			s.log.Error("bolt: result stream error", slog.String("session", s.id), slog.String("err", err.Error()))
+			return []any{&proto.Failure{
+				Code:    FailureCode(err),
+				Message: s.sanitiseErr(err),
+			}}, nil
+		}
 	}
 
 	next, transErr := StreamingTransition(s.state, hasMore)
@@ -2235,15 +2267,27 @@ func isFastScalar(v any) bool {
 // keep calling [exprToPackstream] and never use this helper.
 func fillRowRawScalar(dst []packstream.Value, r *cypher.Result, boltMajor uint8) {
 	for i := range dst {
-		if !isFastScalar(r.ValueAt(i)) {
-			for j := range dst {
-				dst[j] = exprToPackstream(r.ValueAt(j), boltMajor)
-			}
+		if _, entity := r.EntityAt(i); entity || !isFastScalar(r.ValueAt(i)) {
+			fillPackRow(dst, r, boltMajor)
 			return
 		}
 	}
 	for i := range dst {
 		dst[i] = r.ValueAt(i)
+	}
+}
+
+// fillPackRow fills dst with the current result row as self-contained
+// packstream values: an entity of a result switched to direct entity reads is
+// encoded straight from the statement's snapshot ([entityToStruct]), every other
+// cell through [exprToPackstream].
+func fillPackRow(dst []packstream.Value, r *cypher.Result, boltMajor uint8) {
+	for i := range dst {
+		if e, ok := r.EntityAt(i); ok {
+			dst[i] = entityToStruct(e, boltMajor)
+			continue
+		}
+		dst[i] = exprToPackstream(r.ValueAt(i), boltMajor)
 	}
 }
 

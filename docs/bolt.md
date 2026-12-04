@@ -396,8 +396,13 @@ explicit transaction, is executed in full at `RUN`, as before.
   message receives `Neo.ClientError.Transaction.TransactionTimedOut`.
 - At most `cypher.EngineOptions.MaxDeferredResults` streams (default 256) hold
   a snapshot at once; past that, a statement is executed in full at `RUN`.
-- A streamed read does not use the parallel scan-and-project operator, which
-  would buffer the whole result before sending its first row.
+- A streamed read that uses the parallel scan-and-project operator runs it
+  through a bounded, in-order window of morsels (rmp #3228): workers scan ahead
+  by at most two morsels each, and stop when the client stops pulling.
+- Nodes and relationships returned by the statement's `RETURN` are encoded
+  straight from the statement's snapshot, without building the intermediate
+  Cypher value (rmp #1825); every row is checked against the snapshot after its
+  entities are read and before it is sent. The RECORD bytes are unchanged.
 
 ### Protocol conformance notes
 

@@ -107,6 +107,14 @@ func TestStreamedPull_WireBytesIdentical(t *testing.T) {
 		"MATCH (q:Q) RETURN q.t AS t ORDER BY toString(q.t)",
 		"UNWIND range(1, 25) AS x RETURN x, [x, x * 2] AS l, {k: x} AS m, null AS z",
 		"MATCH (n:P) RETURN count(n) AS c, sum(n.i) AS s",
+		// Result root = RETURN projection: entities encoded straight from the
+		// snapshot (rmp #1825). A label scan's order is the same on both engines.
+		"MATCH (n:P) RETURN n",
+		"MATCH (n:P) RETURN n.i AS i, n, n AS again",
+		"MATCH (a:P)-[r:NEXT]->(b) RETURN a, r, b",
+		"MATCH (a:P)<-[r:NEXT]-(b) RETURN r, b.i AS bi",
+		"MATCH (a:P)-[r:NEXT]-(b) RETURN r",
+		"MATCH (q:Q) RETURN q",
 	} {
 		for _, n := range []int64{-1, 1, 7} {
 			wantRec, wantFlags, wantFail := pullTranscript(t, materialised, q, n)

@@ -824,3 +824,97 @@ scan above the parallel threshold, so #1826's criterion fails exactly where it
 matters; (c) make the parallel scan-project stream: workers fill bounded morsel
 buffers consumed in order, bounding memory at W morsels while keeping the
 parallelism. Recommended: (c), with (a) until it lands.
+
+### D.8 #1825 and #3228: implementation record
+
+The user chose D.6 (b) for #1825 and D.7 (c) for #3228 (2026-12-04); both are
+implemented.
+
+**#1825 — entities encoded from the snapshot.** When a streamed read's result
+root is its RETURN projection (`buildPlanEngine`, `buildOpts.lazyRoot`), that
+projection's node and relationship fast paths emit a reusable per-column cell
+(`cypher/entity_cell.go`) instead of `expr.NodeValue` / `expr.RelationshipValue`.
+By default `Result.Next` boxes the cells before it validates the snapshot, so a
+caller sees exactly the old values. The Bolt server switches its result to
+direct reads (`Result.ReadEntitiesDirectly`): it reads each cell through
+`Result.EntityAt` straight into the PackStream structure (`entityToStruct`), then
+calls `Result.CheckRow` — the byte cap over what it read, then the snapshot —
+before the row is sent. A row whose root is not the RETURN projection (ORDER BY,
+LIMIT, DISTINCT above it) and every row built by a parallel worker keep the eager
+values. The byte cap trips at the same row in both modes
+(`TestStreamed_DirectEntitiesRevocationAndCap`).
+
+**#3228 — the parallel scan streams.** A streamed read plans
+`ParallelScanProject` again, with `WithStreamWindow`
+(`cypher/exec/parallel_scan_window.go`). A feeder goroutine walks the node
+source and hands its ids over one morsel at a time through a channel of
+`window` morsels; workers take a token, then the next morsel, and post its rows
+to the slot `k mod window`; the consumer reads the slots in walk order and
+returns a token per morsel consumed. At most two morsels per worker are taken
+and not consumed, the feeder runs at most a window ahead, rows come out in the
+serial scan's order, a consumer that stops pulling stops the workers and the
+feeder, and `Close` cancels and joins them all.
+
+**Governor contract (user decision D.9 b, 2026-12-04).** A materialised leaf
+asks the governor for its budget after its walk, capped by the morsel count it
+then knows, and abandons the walk for the serial plan when peers push the budget
+to one during it (rmp #2125). A streamed leaf walks while it emits, so it
+decides at Init: it registers, takes the pre-walk serial plan when the budget is
+already one (unchanged), and otherwise asks for its budget against the leaves in
+flight at that moment, capped by the morsel count its source's size hint
+implies; a budget of one with a serial plan runs that plan, and without one runs
+the window with one worker. Once decided it keeps its workers, as a materialised
+leaf keeps them after its walk. The mid-walk abandonment has nothing to abandon
+in this mode: no id is collected up front. The leaf's fleet-wide result budget is not applied in this mode:
+consumed in order, a per-worker stop would end the stream short of the cap. The
+streamed Result enforces the caps row by row.
+
+Fixed on the way: a PULL n (or DISCARD n) whose peek at row n+1 met an error
+answered SUCCESS `has_more: false` and lost the error; a streamed result makes
+that error reachable, so the peek now ends the stream with FAILURE.
+
+Exported identifiers added:
+
+| Package | Identifier |
+|---|---|
+| `cypher` | `type Entity struct{…}` with `IsRelationship`, `ID`, `StartID`, `EndID`, `Type`, `Labels`, `Properties` |
+| `cypher` | `func (r *Result) ReadEntitiesDirectly() bool`, `func (r *Result) EntityAt(col int) (Entity, bool)`, `func (r *Result) CheckRow() error` |
+| `cypher` | `func PropertyToValue(v lpg.PropertyValue) expr.Value` |
+| `cypher/exec` | `func (op *ParallelScanProject) WithStreamWindow() *ParallelScanProject` |
+
+### D.9 Measured: #1825 and #3228
+
+A/B against base `b1f69ed2` (streamed, serial) and the materialised arm
+`79722ef5`, all built outside the repository, interleaved, `-count=5`,
+`GOGRAPH_FSYNC_LATENCY=off`, Apple M4; raw files in
+`/Volumes/DataAUX/cache/u29v/` (`ab2-*.txt`).
+
+| Benchmark | vs b1f69ed2 | vs 79722ef5 (materialised) |
+|---|---|---|
+| `BoltPullEntities` sec/op | 1.940 → 1.382 ms (**−28.75 %**, p=0.008) | 1.921 → 1.382 ms (−28.05 %) |
+| `BoltPullEntities` B/op | 2.524 → 1.637 Mi (−35.14 %) | |
+| `BoltPullEntities` allocs/op | 73.81 k → 55.81 k (−24.39 %) | |
+| `BoltPullScalarsLarge` sec/op | 27.513 → 7.887 ms (**−71.33 %**, p=0.008) | 11.336 → 7.887 ms (−30.42 %) |
+| `BoltPullScalarsLarge` B/op | 5.448 → 8.752 Mi (+60.66 %) | |
+
+Heap in use halfway through a streamed PULL, after a GC
+(`TestBoltPullHeapHalfway`): at 200,000 rows the windowed parallel scan holds
++7.75 MB over the pre-PULL heap (b1f69ed2 serial +3.04 MB; materialised
++26.6 MB). It grows only slowly with the result: +7.26 MB at 100,000 rows,
++7.75 MB at 200,000, +9.80 MB at 400,000. In the halfway profile the query's
+share is `ParallelScanProject.runMorsel` (3.04 MB cum, the window's rows) and
+`collectNodeIDs` (1.61 MB at 200,000 rows: the operator collects every candidate
+id, 8 bytes each, before it starts, as it always has); the rest of the delta is
+the benchmark sink's encode buffer and allocator noise. A window of one morsel
+per worker measured +7.0 to +7.2 MB and 8.4 ms, so the window is not what holds
+the difference from the serial arm. #3228's criterion "+2.9 MB order" is
+therefore not met as written: the bound is constant in the result size except
+for the id collection, at about 2.6 times the serial figure.
+
+**Re-measured after streaming the id collection (D.9 option b).** Heap in use
+halfway through a streamed PULL, after a GC, two runs each: 100,000 rows +6.45 /
++6.41 MB; 200,000 rows +6.58 / +6.55 MB; 400,000 rows +6.55 / +6.64 MB —
+constant in the result size. The halfway profile no longer shows
+`collectNodeIDs`; the feeder holds 1.01 MB (`feedMorsels`). `BoltPullScalarsLarge`
+vs b1f69ed2 (`-count=5`, interleaved): 27.583 → 7.415 ms (−73.12 %, p=0.008),
+B/op 5.448 → 9.493 Mi (+74.25 %), allocs/op +0.33 %.

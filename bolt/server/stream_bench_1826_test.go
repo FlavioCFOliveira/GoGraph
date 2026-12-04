@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/pprof"
+	"strconv"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/bolt/packstream"
@@ -118,13 +119,17 @@ func BenchmarkBoltPullScalarsLarge(b *testing.B) {
 
 // TestBoltPullHeapHalfway measures, for #1826, the heap in use halfway through a
 // 200,000-row PULL, after a GC, and writes a heap profile taken at that point.
-// It runs only when STREAM_HEAPPROF_DIR names the output directory.
+// It runs only when STREAM_HEAPPROF_DIR names the output directory;
+// STREAM_HEAPPROF_ROWS overrides the row count.
 func TestBoltPullHeapHalfway(t *testing.T) {
 	dir := os.Getenv("STREAM_HEAPPROF_DIR")
 	if dir == "" {
 		t.Skip("set STREAM_HEAPPROF_DIR to run the heap measurement")
 	}
-	const rows = 200_000
+	rows := 200_000
+	if v, err := strconv.Atoi(os.Getenv("STREAM_HEAPPROF_ROWS")); err == nil && v > 0 {
+		rows = v
+	}
 	eng := cypher.NewEngine(buildScalarGraph(t, rows))
 	runtime.GC()
 	var before runtime.MemStats

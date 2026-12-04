@@ -145,6 +145,12 @@ func (e *Engine) runReadStreamed(ctx context.Context, entry *planCacheEntry, pla
 // tree produced a row and the row cap admitted it: the byte cap, then the
 // validation that makes the row exact.
 func (r *Result) nextStreamed() bool {
+	r.entityBytes = 0
+	if !r.direct {
+		// Box the row's entity cells BEFORE the validation below, so the reads
+		// behind them are covered by it (rmp #1825).
+		boxEntityCells(r.rs.Row())
+	}
 	if r.maxBytes > 0 {
 		r.streamBytes += estimateRowSize(r.rs.Row())
 		if r.streamBytes > r.maxBytes {
@@ -191,4 +197,87 @@ func (r *Result) rsNext() (ok bool) {
 		}
 	}()
 	return r.rs.Next()
+}
+
+// boxEntityCells replaces every entity cell in row with the value it stands for.
+func boxEntityCells(row []expr.Value) {
+	for i, v := range row {
+		if c, ok := v.(*entityCell); ok {
+			row[i] = c.box()
+		}
+	}
+}
+
+// ReadEntitiesDirectly switches a streamed Result to direct entity reads (rmp
+// #1825) and reports whether it did; a materialised Result is left unchanged
+// and reports false. From then on Next leaves the nodes and relationships of
+// the current row unboxed: [Result.EntityAt] reads them from the statement's
+// snapshot, and the caller MUST call [Result.CheckRow] after reading a row and
+// before using anything read from it, since those reads come after the
+// validation Next performs. ValueAt, Record and RowAt still return boxed
+// values. Call it before the first Next.
+func (r *Result) ReadEntitiesDirectly() bool {
+	if r.life == nil {
+		return false
+	}
+	r.direct = true
+	return true
+}
+
+// EntityAt returns the node or relationship in column col of the current row
+// of a Result switched to direct entity reads, and false for any other column,
+// row or Result. The Entity is valid until the next Next.
+func (r *Result) EntityAt(col int) (Entity, bool) {
+	if !r.direct || r.life == nil {
+		return Entity{}, false
+	}
+	row := r.rs.Row()
+	if col < 0 || col >= len(row) {
+		return Entity{}, false
+	}
+	c, ok := row[col].(*entityCell)
+	if !ok {
+		return Entity{}, false
+	}
+	c.bytes = &r.entityBytes
+	return Entity{c}, true
+}
+
+// CheckRow validates the current row of a Result switched to direct entity
+// reads, after its entities were read: the byte cap over what was read, then
+// the snapshot. A nil result proves every read behind the row exact. On error
+// the iteration has ended, Err reports the error, and nothing read from the row
+// may be used. It returns nil for a Result not switched to direct reads.
+func (r *Result) CheckRow() error {
+	if !r.direct || r.life == nil {
+		return nil
+	}
+	if r.rowsErr != nil {
+		return r.rowsErr
+	}
+	if r.maxBytes > 0 {
+		// estimateRowSize counted each cell as one value; the boxed form also
+		// counts its property map and, for a relationship, its type.
+		for _, v := range r.rs.Row() {
+			if c, ok := v.(*entityCell); ok {
+				r.streamBytes += perValueOverhead
+				if c.rel {
+					r.streamBytes += int64(len(c.typ))
+				}
+			}
+		}
+		r.streamBytes += r.entityBytes
+		r.entityBytes = 0
+		if r.streamBytes > r.maxBytes {
+			r.rowsErr = ErrResultBytesExceeded
+			r.endStream()
+			return r.rowsErr
+		}
+	}
+	if err := r.life.check(); err != nil {
+		r.rowsErr = fmt.Errorf("cypher: %w", err)
+		r.endStream()
+		return r.rowsErr
+	}
+	return nil
 }

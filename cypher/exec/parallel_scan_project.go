@@ -192,6 +192,10 @@ type ParallelScanProject struct {
 	// same measured reason.
 	storageReads atomic.Int64
 
+	// Streaming window (rmp #3228): set by [ParallelScanProject.WithStreamWindow]
+	// for a streamed read; see parallel_scan_window.go.
+	win windowState
+
 	wg         sync.WaitGroup
 	morselSize int
 	bi         int // cursor: index into batches
@@ -488,6 +492,7 @@ func (op *ParallelScanProject) Init(ctx context.Context) error {
 	op.live, op.stopped = false, false
 	op.hint = 0
 	op.inlineErr = nil
+	op.win.reset()
 	if op.serial != nil {
 		_ = op.serial.Close()
 		op.serial = nil
@@ -511,6 +516,12 @@ func (op *ParallelScanProject) Init(ctx context.Context) error {
 		if done, err := op.runSerialPlan(ctx, true); done {
 			return err
 		}
+	}
+
+	// A streamed read collects no id up front: its walk feeds the workers one
+	// morsel at a time, through the bounded window (rmp #3228).
+	if op.win.enabled {
+		return op.startWindowed(ctx)
 	}
 
 	// Collect all NodeIDs on the calling goroutine (same pattern as
@@ -879,6 +890,9 @@ func (op *ParallelScanProject) Next(out *Row) (bool, error) {
 	if op.inline {
 		return op.nextInline(out)
 	}
+	if op.win.active {
+		return op.nextWindowed(out)
+	}
 
 	if !op.joined {
 		op.wg.Wait() // happens-before: every worker has returned and written its buffer
@@ -968,6 +982,10 @@ func (op *ParallelScanProject) rowCountHint() (int, bool) {
 		if b, ok := op.sub.(oneRowPerNoder); ok && b.EmitsOneRowPerNode() {
 			return op.hint, true
 		}
+		return 0, false
+	}
+	if op.win.active {
+		// Rows are produced as the consumer pulls them: no count is known.
 		return 0, false
 	}
 	op.wg.Wait() // happens-before: every worker has returned and written its buffer

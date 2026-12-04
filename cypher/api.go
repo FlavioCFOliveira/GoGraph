@@ -275,9 +275,14 @@ type vleRelInfo struct {
 }
 
 type buildOpts struct {
-	// streamed marks the build of a streamed read ([Engine.RunStreamed]); it
-	// declines the operators that would buffer the whole result.
+	// streamed marks the build of a streamed read ([Engine.RunStreamed]).
 	streamed bool
+	// lazyRoot is the RETURN projection of a streamed read — the projection the
+	// result root passes through — and lazyEntities is set while it is built: its
+	// node and relationship columns then emit reusable entity cells instead of
+	// boxed values (rmp #1825, entity_cell.go). Both are nil/false elsewhere.
+	lazyRoot     *ir.Projection
+	lazyEntities bool
 	// inTx carries the state of a `CALL { … } IN TRANSACTIONS` statement's
 	// builds between the engine and the CallSubquery cases of both builders
 	// (rmp #3201); nil on every other build. See [inTxBuild].
@@ -6803,6 +6808,11 @@ type Result struct {
 	life        *stmtLife
 	streamRows  int64
 	streamBytes int64
+	// direct is set by [Result.ReadEntitiesDirectly]: Next leaves the current
+	// row's entity cells unboxed and the reader validates with CheckRow.
+	// entityBytes accumulates what the reader read of them, for the byte cap.
+	direct      bool
+	entityBytes int64
 
 	// notifications holds the out-of-band plan-time advisories for this query
 	// (e.g. a Cartesian-product warning, #1483). They are exposed verbatim via
@@ -6925,6 +6935,9 @@ func (r *Result) Record() exec.Record {
 		}
 		return r.recScratch
 	}
+	if r.direct {
+		boxEntityCells(r.rs.Row())
+	}
 	return r.rs.Record()
 }
 
@@ -6940,6 +6953,9 @@ func (r *Result) RowAt(i int) []expr.Value {
 		// A streamed Result holds only its current row (design decision D2).
 		if i != int(r.streamRows)-1 || r.streamRows == 0 {
 			panic(fmt.Sprintf("cypher: Result.RowAt(%d) on a streamed result, whose only readable row is the current one", i))
+		}
+		if r.direct {
+			boxEntityCells(r.rs.Row())
 		}
 		return r.rs.Row()
 	}
@@ -6972,6 +6988,10 @@ func (r *Result) ValueAt(col int) expr.Value {
 		row := r.rs.Row()
 		if col < 0 || col >= len(row) {
 			return nil
+		}
+		if c, ok := row[col].(*entityCell); ok {
+			// A direct reader's unboxed entity cell, asked for as a value.
+			return c.box()
 		}
 		return row[col]
 	}
@@ -11670,6 +11690,14 @@ func buildPlanEngine(
 	schema := make(map[string]int)
 	argByTag := make(map[uint32]*exec.Argument)
 
+	// A streamed read whose result root is its RETURN projection lets that
+	// projection emit lazy entity cells (rmp #1825): nothing between the
+	// projection and the Result can observe them.
+	if bopts != nil && bopts.streamed {
+		if p, ok := pr.Child.(*ir.Projection); ok {
+			bopts.lazyRoot = p
+		}
+	}
 	child, err := buildOperator(pr.Child, walker, labelSrc, reg, params, schema, idxMgr, procReg, argByTag, bopts)
 	if err != nil {
 		return nil, nil, err
@@ -12238,6 +12266,10 @@ func buildOperatorRec(
 		}
 		// Projection-position COUNT { } / EXISTS { } lift (rmp #3197).
 		child, lifted := liftProjectionSubqueries(p.Items, child, schema, projG, bopts)
+		if bopts != nil && bopts.lazyRoot == p {
+			bopts.lazyEntities = true
+			defer func() { bopts.lazyEntities = false }()
+		}
 		return buildIRProjection(p.Items, child, schema, projG, params, reg, bopts, lifted)
 
 	case *ir.Expand:
@@ -13537,10 +13569,7 @@ func tryBuildParallelScanProject(
 	procReg *procs.Registry,
 	bopts *buildOpts,
 ) (exec.Operator, bool, error) {
-	// A streamed read declines the tier: ParallelScanProject buffers every row its
-	// workers produce before the first one is emitted, which is the whole result
-	// in memory — what streaming exists to avoid (rmp #1826).
-	if bopts == nil || !bopts.parallelScanEnabled || bopts.streamed {
+	if bopts == nil || !bopts.parallelScanEnabled {
 		return nil, false, nil
 	}
 	lw, ok := walker.(*lpgNodeWalker)
@@ -13763,6 +13792,11 @@ func tryBuildParallelScanProject(
 	src := withLeafColumns(withSerialPlan(srcWalker, proj, walker, labelSrc, reg, params, idxMgr, procReg, bopts), probe)
 	op := exec.NewParallelScanProject(src, factory, 0, bopts.parallelGov).
 		WithResultBudget(bopts.maxResultRows, bopts.maxResultBytes, func(r exec.Row) int64 { return estimateRowSize(r) })
+	if bopts.streamed {
+		// A streamed read must not hold its result whole: the workers hand rows
+		// over through a bounded, in-order window of morsels (rmp #3228).
+		op = op.WithStreamWindow()
+	}
 	return op, true, nil
 }
 
@@ -13901,6 +13935,9 @@ func exprHasNonScalar(e ast.Expression) bool { // per-AST-node dispatch; no hidd
 // maxCollectItems, the enablement flags) are genuinely read-only after the build.
 func (b *buildOpts) forWorker() *buildOpts {
 	cp := *b
+	// A worker's rows are buffered before they are emitted, so a reused entity
+	// cell would be overwritten under them (rmp #1825).
+	cp.lazyRoot, cp.lazyEntities = nil, false
 	// Lazily-written-at-eval fields.
 	cp.nodeResolver = nil
 	cp.relResolver = nil
@@ -19328,6 +19365,10 @@ func buildIRProjection(
 						capturedName := v.Name
 						capturedAlias := name
 						capturedSchema := inputSchema
+						var capturedCell *entityCell
+						if bopts.lazyEntities {
+							capturedCell = &entityCell{g: g}
+						}
 						evalFn = func(row exec.Row) (expr.Value, error) {
 							// Post-projection forward: if the input schema
 							// slot for this rel variable already carries a
@@ -19453,8 +19494,14 @@ func buildIRProjection(
 									// a slot carries its handle, the per-pair store otherwise. Reading the
 									// per-pair store unconditionally reported the coalesced
 									// value of a parallel sibling (rmp #2910).
+									if capturedCell != nil {
+										return capturedCell.setRel(edgeID, storageStart, storageEnd, edgeType, propSrc, propDst, true), nil
+									}
 									edgeProps = buildEdgeProps(capturedG, propSrc, propDst, edgeID, hasByHandleEntry, nil)
 								}
+							}
+							if capturedCell != nil {
+								return capturedCell.setRel(edgeID, storageStart, storageEnd, edgeType, "", "", false), nil
 							}
 							return expr.RelationshipValue{
 								ID:         edgeID,
@@ -19512,6 +19559,16 @@ func buildIRProjection(
 							evalFn = func(row exec.Row) (expr.Value, error) {
 								if idx < len(row) {
 									return row[idx], nil
+								}
+								return expr.Null, nil
+							}
+						} else if bopts != nil && bopts.lazyEntities && capturedG != nil {
+							// A lazy node cell (rmp #1825): the identity now, the
+							// labels and properties when the row is read.
+							cell := &entityCell{g: capturedG}
+							evalFn = func(row exec.Row) (expr.Value, error) {
+								if idx < len(row) {
+									return cell.setNode(row[idx]), nil
 								}
 								return expr.Null, nil
 							}

@@ -360,3 +360,164 @@ func TestStreamed_FinalizerReleasesADroppedStream(t *testing.T) {
 		runtime.Gosched()
 	}
 }
+
+// TestStreamed_DirectEntities: a Result switched to direct entity reads exposes
+// the RETURN projection's nodes and relationships as Entities whose identity,
+// labels, type and properties are those of the boxed values Run returns
+// (rmp #1825), and still boxes them for ValueAt.
+func TestStreamed_DirectEntities(t *testing.T) {
+	eng, _ := streamGraph(t, 6, &EngineOptions{})
+	ctx := context.Background()
+	for _, q := range []string{
+		"MATCH (n:N) RETURN n",
+		"MATCH (a)-[r:T]->(b) RETURN a, r, b",
+		"MATCH (b)<-[r:T]-(a) RETURN r",
+	} {
+		want, err := eng.Run(ctx, q, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, err := eng.RunStreamed(ctx, q, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !r.ReadEntitiesDirectly() {
+			t.Fatalf("%s: not a streamed result", q)
+		}
+		rows := 0
+		for r.Next() {
+			if !want.Next() {
+				t.Fatalf("%s: more streamed rows than Run's", q)
+			}
+			for i := range r.Columns() {
+				e, ok := r.EntityAt(i)
+				if !ok {
+					t.Fatalf("%s: column %d is not a direct entity", q, i)
+				}
+				got := entityAsValue(e)
+				if err := r.CheckRow(); err != nil {
+					t.Fatal(err)
+				}
+				if fmt.Sprintf("%#v", got) != fmt.Sprintf("%#v", want.ValueAt(i)) {
+					t.Fatalf("%s col %d:\n direct %#v\n Run    %#v", q, i, got, want.ValueAt(i))
+				}
+				if fmt.Sprintf("%#v", r.ValueAt(i)) != fmt.Sprintf("%#v", want.ValueAt(i)) {
+					t.Fatalf("%s col %d: ValueAt %#v, want %#v", q, i, r.ValueAt(i), want.ValueAt(i))
+				}
+			}
+			rows++
+		}
+		if err := r.Err(); err != nil || rows == 0 || want.Next() {
+			t.Fatalf("%s: %d rows, err %v", q, rows, err)
+		}
+		_ = r.Close()
+		_ = want.Close()
+	}
+}
+
+// entityAsValue rebuilds the boxed value an Entity stands for, from its accessors.
+func entityAsValue(e Entity) expr.Value {
+	var props expr.MapValue
+	e.Properties(func(k string, v lpg.PropertyValue) {
+		if props == nil {
+			props = expr.MapValue{}
+		}
+		props[k] = PropertyToValue(v)
+	})
+	if e.IsRelationship() {
+		return expr.RelationshipValue{ID: e.ID(), StartID: e.StartID(), EndID: e.EndID(), Type: e.Type(), Properties: props}
+	}
+	return expr.NodeValue{ID: e.ID(), Labels: e.Labels(), Properties: props}
+}
+
+// TestStreamed_DirectEntitiesRevocationAndCap: CheckRow fails a row whose
+// entities were read after a revocation, and the byte cap trips at the row it
+// trips at when the entities are boxed.
+func TestStreamed_DirectEntitiesRevocationAndCap(t *testing.T) {
+	ctx := context.Background()
+	eng, g := streamGraph(t, 50, &EngineOptions{})
+	r, _ := eng.RunStreamed(ctx, "MATCH (n:N) RETURN n", nil)
+	r.ReadEntitiesDirectly()
+	if !r.Next() {
+		t.Fatal(r.Err())
+	}
+	g.SetMVCCRetentionBudget(1)
+	for i := int64(0); g.MVCCStats().SnapshotsRevoked == 0; i++ {
+		if i > 2_000_000 {
+			t.Fatal("no revocation")
+		}
+		if _, err := eng.RunInTx(ctx, "MATCH (n:N {v: 1}) SET n.w = $i", map[string]expr.Value{"i": expr.IntegerValue(i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	g.SetMVCCRetentionBudget(0)
+	e, _ := r.EntityAt(0)
+	e.Labels()
+	if err := r.CheckRow(); !errors.Is(err, lpg.ErrSnapshotTooOld) {
+		t.Fatalf("CheckRow after revocation = %v, want ErrSnapshotTooOld", err)
+	}
+	if r.Next() || !errors.Is(r.Err(), lpg.ErrSnapshotTooOld) {
+		t.Fatalf("the revoked direct stream went on (err %v)", r.Err())
+	}
+	_ = r.Close()
+
+	capRows := func(direct bool) (int, error) {
+		eng, _ := streamGraph(t, 30, &EngineOptions{MaxResultBytes: 1000})
+		r, _ := eng.RunStreamed(ctx, "MATCH (n:N) RETURN n", nil)
+		defer func() { _ = r.Close() }()
+		if direct {
+			r.ReadEntitiesDirectly()
+		}
+		rows := 0
+		for r.Next() {
+			if direct {
+				e, _ := r.EntityAt(0)
+				_ = entityAsValue(e)
+				if r.CheckRow() != nil {
+					break
+				}
+			}
+			rows++
+		}
+		return rows, r.Err()
+	}
+	boxedRows, boxedErr := capRows(false)
+	directRows, directErr := capRows(true)
+	if !errors.Is(boxedErr, ErrResultBytesExceeded) || !errors.Is(directErr, ErrResultBytesExceeded) || boxedRows != directRows {
+		t.Fatalf("byte cap: boxed %d rows (%v), direct %d rows (%v)", boxedRows, boxedErr, directRows, directErr)
+	}
+}
+
+// TestStreamed_ParallelScanWindow (rmp #3228): a streamed read above the
+// parallel threshold runs the parallel scan through its streaming window; its
+// rows are the serial plan's rows in the serial plan's order, and closing it
+// mid-stream stops every worker (the package's goleak check).
+func TestStreamed_ParallelScanWindow(t *testing.T) {
+	eng, g := streamGraph(t, 3000, &EngineOptions{ParallelScanThreshold: 10})
+	serial := NewEngineWithOptions(g, EngineOptions{DisableParallelScan: true})
+	ctx := context.Background()
+	q := "MATCH (n:N) WHERE n.v % 3 = 0 RETURN n.v AS v"
+	want, _ := serial.RunStreamed(ctx, q, nil)
+	wantRows, _ := streamDrain(want)
+	_ = want.Close()
+	before := parallelScanProjectBuildCount.Load()
+	r, err := eng.RunStreamed(ctx, q, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parallelScanProjectBuildCount.Load() == before {
+		t.Fatal("the streamed read did not plan the parallel scan; this test proves nothing")
+	}
+	gotRows, err := streamDrain(r)
+	_ = r.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(wantRows) != 1000 || !slices.Equal(wantRows, gotRows) {
+		t.Fatalf("windowed %d rows, serial %d rows: not the same sequence", len(gotRows), len(wantRows))
+	}
+
+	r, _ = eng.RunStreamed(ctx, "MATCH (n:N) RETURN n.v AS v", nil)
+	r.Next()
+	_ = r.Close()
+}

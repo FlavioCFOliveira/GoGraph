@@ -58,7 +58,9 @@ import (
 	"strconv"
 
 	"github.com/FlavioCFOliveira/GoGraph/bolt/packstream"
+	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
 // Bolt structure tags for graph entities.
@@ -175,4 +177,71 @@ func pathToStruct(x expr.PathValue, boltMajor uint8) packstream.Struct {
 	}
 
 	return packstream.Struct{Tag: tagPath, Fields: []packstream.Value{nodes, rels, indices}}
+}
+
+// entityToStruct encodes a node or relationship of a streamed result straight
+// from the statement's snapshot (rmp #1825): the same 'N' or 'R' structure that
+// [nodeToStruct] or [relationshipToStruct] builds from the boxed value, field for
+// field, without building the boxed value and its property map first. The caller
+// validates the row with [cypher.Result.CheckRow] before sending it.
+func entityToStruct(e cypher.Entity, boltMajor uint8) packstream.Struct {
+	props := make(map[string]packstream.Value)
+	e.Properties(func(k string, v lpg.PropertyValue) {
+		props[k] = propertyToPackstream(v, boltMajor)
+	})
+	if e.IsRelationship() {
+		fields := []packstream.Value{
+			//nolint:gosec // G115: as in relationshipToStruct, a handle cannot reach 1<<63
+			int64(e.ID()),
+			//nolint:gosec // G115: as in relationshipToStruct, a NodeID cannot reach 1<<63
+			int64(e.StartID()),
+			//nolint:gosec // G115: as in relationshipToStruct, a NodeID cannot reach 1<<63
+			int64(e.EndID()),
+			e.Type(),
+			props,
+		}
+		if boltMajor >= 5 {
+			fields = append(fields, boltElementID(e.ID()), boltElementID(e.StartID()), boltElementID(e.EndID()))
+		}
+		return packstream.Struct{Tag: tagRelationship, Fields: fields}
+	}
+	names := e.Labels()
+	labels := make([]packstream.Value, len(names))
+	for i, l := range names {
+		labels[i] = l
+	}
+	fields := []packstream.Value{
+		//nolint:gosec // G115: as in nodeToStruct, a NodeID cannot reach 1<<63
+		int64(e.ID()),
+		labels,
+		props,
+	}
+	if boltMajor >= 5 {
+		fields = append(fields, boltElementID(e.ID()))
+	}
+	return packstream.Struct{Tag: tagNode, Fields: fields}
+}
+
+// propertyToPackstream is exprValueToPackstream(cypher.PropertyToValue(v)),
+// with the four scalar kinds converted directly so they are not boxed twice.
+func propertyToPackstream(v lpg.PropertyValue, boltMajor uint8) packstream.Value {
+	switch v.Kind() {
+	case lpg.PropString:
+		if s, ok := v.String(); ok {
+			return s
+		}
+	case lpg.PropInt64:
+		if i, ok := v.Int64(); ok {
+			return i
+		}
+	case lpg.PropFloat64:
+		if f, ok := v.Float64(); ok {
+			return f
+		}
+	case lpg.PropBool:
+		if b, ok := v.Bool(); ok {
+			return b
+		}
+	}
+	return exprValueToPackstream(cypher.PropertyToValue(v), boltMajor)
 }
