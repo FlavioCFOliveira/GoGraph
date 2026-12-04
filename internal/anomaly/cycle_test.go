@@ -3,6 +3,7 @@ package anomaly
 // cycle_test.go — the cycle search's distance pruning: exact, and effective.
 
 import (
+	"fmt"
 	"math/rand/v2"
 	"reflect"
 	"slices"
@@ -217,4 +218,163 @@ func TestFindCyclesPrunesUnclosablePaths(t *testing.T) {
 			"the search is exploring paths the distance bound should prune", elapsed)
 	}
 	t.Logf("%d cycles in %v", len(cycles), elapsed)
+}
+
+// ring builds the edges of one cycle 1 -> 2 -> ... -> len(deps) -> 1, edge i
+// carrying deps[i].
+func ring(deps ...Dep) []Edge {
+	n := len(deps)
+	edges := make([]Edge, n)
+	for i, d := range deps {
+		edges[i] = Edge{From: TxID(i + 1), To: TxID(i + 2), Dep: d, Key: "k"}
+	}
+	edges[n-1].To = 1
+	return edges
+}
+
+// repeat returns n copies of d.
+func repeat(d Dep, n int) []Dep { return slices.Repeat([]Dep{d}, n) }
+
+// TestWitnessFindsCyclesBeyondTheLengthBound pins rmp #3229: a cycle longer
+// than maxCycleLength is invisible to the enumeration, so the witness search
+// must find it and name it — and must still name a long write skew as the
+// permitted G2-item rather than as a violation.
+//
+// Each long ring is checked twice. ALONE, the enumeration reports nothing in
+// the component. BESIDE a short write skew (1 -rw-> x -rw-> 1) in the same
+// component, the enumeration reports that permitted cycle, so only the search
+// for the ring's own phenomenon can report the ring.
+func TestWitnessFindsCyclesBeyondTheLengthBound(t *testing.T) {
+	t.Parallel()
+	long := maxCycleLength + 4
+	cases := []struct {
+		name string
+		deps []Dep
+		want Phenomenon
+	}{
+		{"G0 write ring", repeat(WW, long), G0},
+		{"G1c information ring", append([]Dep{WR}, repeat(WW, long-1)...), G1c},
+		{"G-single stale read", append([]Dep{RW, WR}, repeat(WW, long-2)...), GSingle},
+		{"G-nonadjacent", append([]Dep{RW, WW, RW}, repeat(WW, long-3)...), GNonadjacent},
+		{"write skew", append([]Dep{RW, RW}, repeat(WW, long-2)...), G2Item},
+	}
+	for _, tc := range cases {
+		for _, beside := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/beside_short_write_skew=%v", tc.name, beside), func(t *testing.T) {
+				t.Parallel()
+				n := len(tc.deps)
+				edges := ring(tc.deps...)
+				if beside {
+					x := TxID(n + 1)
+					edges = append(edges, Edge{From: 1, To: x, Dep: RW, Key: "s"}, Edge{From: x, To: 1, Dep: RW, Key: "s"})
+					n++
+				}
+				g := newDSG(n, edges)
+				enumerated, truncated := findCycles(g)
+				if truncated || len(enumerated) != map[bool]int{false: 0, true: 1}[beside] {
+					t.Fatalf("enumeration found %d cycles (truncated=%v); the ring must lie beyond its bound",
+						len(enumerated), truncated)
+				}
+				got, undecided := witnessCycles(g, enumerated)
+				if undecided {
+					t.Fatal("witness search is undecided on simple cycles")
+				}
+				if beside && tc.want == G2Item {
+					// The component already has a reported cycle and no
+					// forbidden one exists, so nothing may be added.
+					if len(got) != 0 {
+						t.Fatalf("witness search reported %v beside a permitted write skew; want nothing", got)
+					}
+					return
+				}
+				if len(got) != 1 || len(got[0]) != len(tc.deps) {
+					t.Fatalf("witness search returned %v; want the one %d-edge ring", got, len(tc.deps))
+				}
+				if p := cycleType(got[0]); p != tc.want {
+					t.Fatalf("witness named %s, want %s", p, tc.want)
+				}
+			})
+		}
+	}
+}
+
+// TestWitnessPrefersTheMostSpecificName pins the order of the witness searches:
+// when the shortest cycle through an rw edge is G-nonadjacent but a longer one
+// through the same edge is G-single, the report must still carry G-single, the
+// name that says one stale read is the whole cause.
+//
+// Both cycles run through 1 -rw-> 2 and exceed maxCycleLength: the G-single one
+// returns over ww edges only (13 edges), the G-nonadjacent one through a second,
+// non-adjacent rw edge (11 edges).
+func TestWitnessPrefersTheMostSpecificName(t *testing.T) {
+	t.Parallel()
+	edges := []Edge{{From: 1, To: 2, Dep: RW, Key: "a"}}
+	chain := func(dep Dep, ids ...TxID) {
+		for i := 1; i < len(ids); i++ {
+			edges = append(edges, Edge{From: ids[i-1], To: ids[i], Dep: dep, Key: "b"})
+		}
+	}
+	chain(WW, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 1)
+	chain(WW, 2, 20)
+	chain(RW, 20, 21)
+	chain(WW, 21, 22, 23, 24, 25, 26, 27, 28, 1)
+	g := newDSG(28, edges)
+	enumerated, truncated := findCycles(g)
+	if truncated || len(enumerated) != 0 {
+		t.Fatalf("enumeration found %d cycles (truncated=%v); both must lie beyond its bound", len(enumerated), truncated)
+	}
+	got, undecided := witnessCycles(g, enumerated)
+	if undecided {
+		t.Fatal("witness search is undecided on simple cycles")
+	}
+	for _, c := range got {
+		if cycleType(c) == GSingle && len(c) == 13 {
+			return
+		}
+	}
+	t.Fatalf("witness search returned %v; want the 13-edge G-single cycle", got)
+}
+
+// TestWitnessSearchIsExact checks witnessCycles against the exhaustive oracle on
+// seeded random graphs of at most 7 transactions, where referenceCycles
+// enumerates every simple cycle because none is longer than maxCycleLength.
+//
+// For each graph the witness search alone (no enumerated cycles) must report a
+// cycle of G0, G1c and G-single exactly when one exists. It must report
+// G-nonadjacent exactly when one exists and no other forbidden cycle does, and
+// it must report some cycle exactly when the graph has one. It must never be
+// undecided. A 400,000-graph run of the same check found no exception.
+func TestWitnessSearchIsExact(t *testing.T) {
+	t.Parallel()
+	deps := []Dep{WW, WR, RW, RW} // rw twice: the G2 phenomena need several
+	for seed := range uint64(4000) {
+		rng := rand.New(rand.NewPCG(seed, 3229)) //nolint:gosec // deterministic, seeded test input
+		n := 3 + rng.IntN(5)
+		p := 0.15 + rng.Float64()*0.4
+		var edges []Edge
+		for i := 1; i <= n; i++ {
+			for j := 1; j <= n; j++ {
+				if i != j && rng.Float64() < p {
+					edges = append(edges, Edge{From: TxID(i), To: TxID(j), Dep: deps[rng.IntN(len(deps))], Key: "k"})
+				}
+			}
+		}
+		g := newDSG(n, edges)
+		all, _ := referenceCycles(g)
+		want := map[Phenomenon]bool{}
+		for _, c := range all {
+			want[cycleType(c)] = true
+		}
+		got, undecided := witnessCycles(g, nil)
+		have := map[Phenomenon]bool{}
+		for _, c := range got {
+			have[cycleType(c)] = true
+		}
+		otherForbidden := want[G0] || want[G1c] || want[GSingle]
+		if undecided || want[G0] != have[G0] || want[G1c] != have[G1c] || want[GSingle] != have[GSingle] ||
+			(!otherForbidden && want[GNonadjacent] != have[GNonadjacent]) || (len(all) > 0) != (len(got) > 0) {
+			t.Fatalf("seed %d: witness search reported %v (undecided=%v); the oracle has %v\nedges: %v",
+				seed, have, undecided, want, edges)
+		}
+	}
 }

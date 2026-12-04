@@ -177,6 +177,11 @@ type Report struct {
 	// what is reported and ignore this flag; a caller concluding cleanliness
 	// must not. [Report.Clean] encodes that asymmetry.
 	//
+	// It is also set when the exhaustive witness search behind the length bound
+	// (see [witnessCycles]) found a closed walk of the G-nonadjacent shape but
+	// could not reduce it to a simple cycle: the history may violate snapshot
+	// isolation, and the checker cannot say so with a cycle it can show.
+	//
 	// Never silently true: the rendered report leads with INCONCLUSIVE.
 	Truncated bool
 	// Txns is how many transactions were examined.
@@ -221,8 +226,14 @@ func (r *Report) String() string {
 // Hitting the bound sets [Report.Truncated] — the bound is never silent.
 const maxCyclesExamined = 20000
 
-// maxCycleLength bounds how long a reported cycle may be. A ten-transaction
+// maxCycleLength bounds how long an ENUMERATED cycle may be. A ten-transaction
 // cycle is not a diagnosis anyone can act on; the short ones are.
+//
+// The bound limits the enumeration only, never the verdict. A cycle longer than
+// it is still found, one shortest witness per phenomenon, by [witnessCycles]:
+// a reader that is many versions stale closes its G-single cycle only through a
+// long write chain (43 edges in the history rmp #3229 saved), and before that
+// search existed such a history came back CLEAN.
 const maxCycleLength = 8
 
 // Check classifies a history against an isolation level.
@@ -242,7 +253,9 @@ func Check(h *History, level Level) (*Report, error) {
 	}
 
 	cycles, truncated := findCycles(g)
-	rep.Truncated = truncated
+	witnesses, undecided := witnessCycles(g, cycles)
+	cycles = append(cycles, witnesses...)
+	rep.Truncated = truncated || undecided
 
 	all := make([]Anomaly, 0, len(direct)+len(cycles))
 	all = append(all, direct...)
@@ -293,43 +306,64 @@ func forbids(l Level, p Phenomenon) bool {
 // weakest name would tell a reader "there is a cycle somewhere" when the checker
 // knows precisely which one.
 func classifyCycle(c []Edge) Anomaly {
-	var ww, wr, rw int
-	for _, e := range c {
-		switch e.Dep {
-		case WW:
-			ww++
-		case WR:
-			wr++
-		default:
-			rw++
-		}
-	}
 	txns := make([]TxID, len(c))
 	for i, e := range c {
 		txns[i] = e.From
 	}
-	a := Anomaly{Cycle: c, Txns: txns}
-	switch {
-	case rw == 0 && wr == 0:
-		a.Type = G0
+	a := Anomaly{Cycle: c, Txns: txns, Type: cycleType(c)}
+	switch a.Type {
+	case G0:
 		a.Detail = fmt.Sprintf("%d transactions wrote overlapping keys in mutually inconsistent orders", len(c))
-	case rw == 0:
-		a.Type = G1c
+	case G1c:
 		a.Detail = fmt.Sprintf("%d transactions each read information the next one produced", len(c))
-	case rw == 1:
-		a.Type = GSingle
+	case GSingle:
 		a.Detail = fmt.Sprintf("one anti-dependency closes a cycle of %d transactions; "+
 			"this is the shape of a LOST UPDATE and snapshot isolation must prevent it", len(c))
-	case nonAdjacentRW(c):
-		a.Type = GNonadjacent
+	case GNonadjacent:
 		a.Detail = fmt.Sprintf("%d anti-dependencies in a cycle of %d, none adjacent to another; "+
-			"generalized snapshot isolation forbids this", rw, len(c))
+			"generalized snapshot isolation forbids this", countRW(c), len(c))
 	default:
-		a.Type = G2Item
 		a.Detail = fmt.Sprintf("%d anti-dependencies in a cycle of %d, at least two adjacent; "+
-			"this is the shape of WRITE SKEW, which snapshot isolation permits", rw, len(c))
+			"this is the shape of WRITE SKEW, which snapshot isolation permits", countRW(c), len(c))
 	}
 	return a
+}
+
+// cycleType names the most specific phenomenon a cycle satisfies; it is the
+// classification half of [classifyCycle], without the rendered detail.
+func cycleType(c []Edge) Phenomenon {
+	var wr, rw int
+	for _, e := range c {
+		switch e.Dep {
+		case WR:
+			wr++
+		case RW:
+			rw++
+		}
+	}
+	switch {
+	case rw == 0 && wr == 0:
+		return G0
+	case rw == 0:
+		return G1c
+	case rw == 1:
+		return GSingle
+	case nonAdjacentRW(c):
+		return GNonadjacent
+	default:
+		return G2Item
+	}
+}
+
+// countRW counts the anti-dependency edges of a cycle.
+func countRW(c []Edge) int {
+	n := 0
+	for _, e := range c {
+		if e.Dep == RW {
+			n++
+		}
+	}
+	return n
 }
 
 // nonAdjacentRW reports whether every anti-dependency edge in the cycle is
