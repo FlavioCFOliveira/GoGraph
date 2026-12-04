@@ -452,6 +452,7 @@ func TestExpandIntoSeek_ExplainRendersDistinctly(t *testing.T) {
 // — a destination whose run is empty, a self-loop that is also a parallel edge, a
 // node that is the only member of its run.
 func TestExpandIntoSeek_Rapid_AllFlagCombinations(t *testing.T) {
+	t.Parallel()
 	rapid.Check(t, func(rt *rapid.T) {
 		n := rapid.IntRange(2, 7).Draw(rt, "nodes")
 		arcCount := rapid.IntRange(0, 18).Draw(rt, "arcCount")

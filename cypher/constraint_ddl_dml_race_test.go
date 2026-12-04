@@ -38,6 +38,7 @@ const (
 )
 
 func TestConstraintDDLvsDML_NoViolationAdmitted(t *testing.T) {
+	t.Parallel()
 	straddleWirings(t, func(t *testing.T, walBacked bool) {
 		seeds, rounds := []uint64{1, 2, 3}, ddlDMLRounds
 		if walBacked {

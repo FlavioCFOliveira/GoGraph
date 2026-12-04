@@ -75,6 +75,12 @@ func diffObserve(e *Engine, q string) (string, bool) {
 	return fmt.Sprintf("cols=%q rows=%q err=%s", o.cols, rows, diffErrClass(o.err)), true
 }
 
+// diffWrites matches a statement that may change the graph. openCypher has no
+// write without one of these clauses (procedures are reached only through
+// CALL), so a statement it does not match leaves the graph as it found it.
+// Matching a keyword inside a string literal only costs a fresh engine pair.
+var diffWrites = regexp.MustCompile(`(?i)\b(CREATE|MERGE|SET|DELETE|REMOVE|DROP|CALL|FOREACH|LOAD)\b`)
+
 func diffEngine(t *testing.T, extraction bool) *Engine {
 	t.Helper()
 	e := NewEngine(lpg.New[string, float64](adjlist.Config{}))
@@ -86,21 +92,36 @@ func diffEngine(t *testing.T, extraction bool) *Engine {
 }
 
 // TestLiteralExtraction_DifferentialTCKCorpus runs every TCK corpus query
-// (Scenario Outlines expanded) on a fresh pair of engines and compares them. It
-// also reports how many statements were actually rewritten and shared, so a
-// regression that silently turns extraction off is visible.
+// (Scenario Outlines expanded) on a pair of engines over the seed graph, with
+// both plan caches empty, and compares them. It also reports how many
+// statements were actually rewritten and shared, so a regression that silently
+// turns extraction off is visible.
+//
+// A statement that may write (diffWrites) gets a freshly seeded pair. A
+// read-only one runs on one shared pair whose caches are cleared first: its
+// graph is still the seed and its plan is still compiled from nothing, as on a
+// fresh pair. Building and seeding a pair per statement was 74% of this test's
+// CPU under -race, and 3,423 of the 3,790 statements are read-only (rmp #3230).
 func TestLiteralExtraction_DifferentialTCKCorpus(t *testing.T) {
+	t.Parallel()
 	scenarios, err := tck.LoadScenarios()
 	if err != nil {
 		t.Fatal(err)
 	}
+	sharedOn, sharedOff := diffEngine(t, true), diffEngine(t, false)
 	var compared, rewritten, inconclusive int
 	for _, sc := range scenarios {
 		q := sc.Query
 		if sc.SkipReason == tck.SkipPlaceholder || diffNonDeterministic.MatchString(q) {
 			continue
 		}
-		on, off := diffEngine(t, true), diffEngine(t, false)
+		on, off := sharedOn, sharedOff
+		if diffWrites.MatchString(q) {
+			on, off = diffEngine(t, true), diffEngine(t, false)
+		} else {
+			on.cache.clear()
+			off.cache.clear()
+		}
 		got, okOn := diffObserve(on, q)
 		want, okOff := diffObserve(off, q)
 		if !okOn || !okOff {
