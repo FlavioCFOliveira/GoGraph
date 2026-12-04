@@ -22,7 +22,7 @@ frames, and the first writable open migrates it.
 
 ## Frames
 
-Each frame is a header followed by `length` payload bytes. Three versions exist.
+Each frame is a header followed by `length` payload bytes. Four versions exist.
 
 ### Versions 4 (written), 3 and 2 (read only)
 

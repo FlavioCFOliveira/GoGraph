@@ -1167,7 +1167,7 @@ stored in the manifest entry, including the magic header.
 | Offset  | Field             | Type                                                                |
 |---------|-------------------|---------------------------------------------------------------------|
 | 0       | magic             | uint32 LE = `0x50525053` (`'SPRP'`)                                 |
-| 4       | formatVersion     | uint32 LE (currently 2; version 1 is still read)                    |
+| 4       | formatVersion     | uint32 LE (currently 3; versions 1 and 2 are still read)            |
 | 8       | keyTableLen       | uint64 LE                                                           |
 | ...     | keys              | keyTableLen × (uint32 utf8Len, [utf8Len]byte)                       |
 | ...     | nodeEntries       | uint64 LE                                                           |
@@ -1312,7 +1312,7 @@ bytes as written, that is the compressed form.
 | Offset | Field         | Type                                                   |
 |--------|---------------|--------------------------------------------------------|
 | 0      | magic         | uint32 LE = `0x44484553` (`'SEHD'`)                    |
-| 4      | formatVersion | uint32 LE (currently 3)                                |
+| 4      | formatVersion | uint32 LE (currently 4)                                |
 | 8      | payloadLen    | uint64 LE, the decompressed payload length in bytes    |
 | 16     | payload       | one zstd frame (RFC 8878) holding payloadLen bytes     |
 
