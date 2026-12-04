@@ -459,6 +459,12 @@ func (m *Manager) publishActiveLocked() {
 // RELATIONSHIP changes (a relationship index, rmp #2166). While one is
 // registered, or one is being built, [Manager.EdgeActive] reports true and the
 // graph's raw edge mutators — which deliver no change — refuse to write.
+//
+// Implementations must be safe for concurrent use, as every [Subscriber] is.
+// The [Manager] calls ConsumesEdgeChanges with its own lock held exclusively,
+// from [Manager.CreateIndex] and [Manager.DropIndex]. The answer must be the
+// same for the subscriber's whole life, because the Manager reads it only at
+// those instants and publishes the count it derives from it.
 type EdgeConsumer interface {
 	ConsumesEdgeChanges() bool
 }

@@ -27,6 +27,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/FlavioCFOliveira/GoGraph/internal/modtree"
 )
 
 // excludedTopLevel lists repository top-level directories whose packages are
@@ -176,7 +178,9 @@ func RepoRoot(start string) (string, error) {
 // documented-for-concurrency or not. The universe is the whole repository
 // minus the excludedTopLevel directories (internal/examples/cmd/bench/…) and
 // the skipDirComponents (gen/testdata), so any public package — present or
-// future — is covered, not just the historical six trees.
+// future — is covered, not just the historical six trees. A nested module (a
+// directory below repoRoot holding its own go.mod, [modtree.IsNestedModule])
+// is not part of this module and is not scanned.
 //
 // The scan never panics: a directory whose Go files fail to parse is skipped
 // and recorded in ScanResult.SkippedDirs rather than aborting the whole scan.
@@ -204,6 +208,11 @@ func Scan(repoRoot string) (*ScanResult, error) {
 			return filepath.SkipDir
 		}
 		if strings.HasPrefix(base, ".") && path != repoRoot {
+			return filepath.SkipDir
+		}
+		// A directory holding its own go.mod is another module: `go list ./...`
+		// does not reach it, so neither does this scan.
+		if modtree.IsNestedModule(repoRoot, path) {
 			return filepath.SkipDir
 		}
 		scanPackageDir(repoRoot, path, seen, res)
