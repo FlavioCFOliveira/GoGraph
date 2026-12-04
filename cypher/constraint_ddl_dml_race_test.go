@@ -24,6 +24,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 const (
@@ -35,6 +36,12 @@ const (
 	// in memory.
 	ddlDMLRoundsWAL = 4
 	ddlDMLDomain    = 48 // s values: P(all 8 distinct) ≈ 0.55, so CREATE UNIQUE succeeds often
+	// ddlDMLLiveWait bounds how long a round keeps its constraint live while
+	// waiting for a writer to commit against it. Rounds normally see a commit
+	// within their 20 checks; the bound only matters when the writers were not
+	// yet scheduled, and exhausting it leaves the round unexercised, which the
+	// final checks report.
+	ddlDMLLiveWait = 10 * time.Second
 )
 
 func TestConstraintDDLvsDML_NoViolationAdmitted(t *testing.T) {
@@ -110,7 +117,7 @@ func runDDLvsDML(t *testing.T, walBacked bool, seed uint64, rounds int) {
 		}(w)
 	}
 
-	created := 0
+	created, liveRounds := 0, 0
 	for round := 0; round < rounds; round++ {
 		unique := round%2 == 0
 		ddl := `CREATE CONSTRAINT c FOR (n:P) REQUIRE n.s IS NOT NULL`
@@ -118,9 +125,14 @@ func runDDLvsDML(t *testing.T, walBacked bool, seed uint64, rounds int) {
 			ddl = `CREATE CONSTRAINT c FOR (n:P) REQUIRE n.s IS UNIQUE`
 		}
 		// The CREATE fails while the committed state already violates it;
-		// retry a bounded number of times while the writers move it on.
+		// retry a bounded number of times while the writers move it on. If no
+		// round has created a constraint by the last one, that round keeps
+		// retrying until ddlDMLLiveWait, so the run does not end unexercised
+		// merely because the writers got ahead of the DDL: at GOMAXPROCS=1 a
+		// run created as few as 1 of 12 (rmp #3230).
 		var err error
-		for attempt := 0; attempt < 200; attempt++ {
+		createDeadline := time.Now().Add(ddlDMLLiveWait)
+		for attempt := 0; attempt < 200 || (created == 0 && round == rounds-1 && time.Now().Before(createDeadline)); attempt++ {
 			if err = straddleRun(eng, ddl); err == nil {
 				break
 			}
@@ -130,8 +142,15 @@ func runDDLvsDML(t *testing.T, walBacked bool, seed uint64, rounds int) {
 		}
 		created++
 		// Let the writers run against the live constraint, checking the
-		// committed state repeatedly while they do.
-		for check := 0; check < 20; check++ {
+		// committed state repeatedly while they do. The constraint stays live,
+		// and the checks keep running, until at least one writer has committed
+		// since it was created, bounded by ddlDMLLiveWait. Without that wait a
+		// fast build could run every round before any writer goroutine was
+		// scheduled: make ci's uninstrumented phase saw "created 12 of 12
+		// rounds, writer commits 0" once the test ran in parallel (rmp #3230).
+		before := commits.Load()
+		deadline := time.Now().Add(ddlDMLLiveWait)
+		for check := 0; check < 20 || (commits.Load() == before && time.Now().Before(deadline)); check++ {
 			if unique {
 				if c := ddlDMLCount(t, eng, `MATCH (n:P) WHERE n.s IS NOT NULL WITH n.s AS s, count(*) AS k WHERE k > 1 RETURN count(*) AS c`); c != 0 {
 					stop.Store(true)
@@ -143,6 +162,9 @@ func runDDLvsDML(t *testing.T, walBacked bool, seed uint64, rounds int) {
 				wg.Wait()
 				t.Fatalf("round %d: %d :P nodes without s committed under a live NOT NULL constraint", round, c)
 			}
+		}
+		if commits.Load() > before {
+			liveRounds++
 		}
 		if err := straddleRun(eng, `DROP CONSTRAINT c`); err != nil {
 			stop.Store(true)
@@ -157,12 +179,16 @@ func runDDLvsDML(t *testing.T, walBacked bool, seed uint64, rounds int) {
 	stop.Store(true)
 	wg.Wait()
 	// The evidence was produced: constraints were live while writers committed.
-	t.Logf("constraints created %d of %d rounds, writer commits %d", created, rounds, commits.Load())
+	t.Logf("constraints created %d of %d rounds, %d with a writer commit while live; writer commits %d",
+		created, rounds, liveRounds, commits.Load())
 	if created == 0 {
 		t.Fatal("no CREATE CONSTRAINT succeeded: the race was never exercised")
 	}
 	if commits.Load() == 0 {
 		t.Fatal("no writer committed: the race was never exercised")
+	}
+	if liveRounds == 0 {
+		t.Fatal("no writer committed while a constraint was live: the race was never exercised")
 	}
 }
 
