@@ -1,0 +1,45 @@
+goos: darwin
+goarch: arm64
+pkg: github.com/FlavioCFOliveira/GoGraph/search
+cpu: Apple M4
+BenchmarkBFSDirectionOpt_RMAT/scale=14-10         	    5262	    223304 ns/op	      24 B/op	       0 allocs/op
+BenchmarkBFSDirectionOpt_RMAT/scale=16-10         	    1006	   1145682 ns/op	    1148 B/op	       0 allocs/op
+BenchmarkBFSDirectionOpt_RMAT/scale=18-10         	     226	   5278683 ns/op	   25373 B/op	       0 allocs/op
+BenchmarkBFSDirectionOpt_PowerLaw-10              	      39	  29278257 ns/op	       0 B/op	       0 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/FlavioCFOliveira/GoGraph/search
+cpu: Apple M4
+BenchmarkBFSDirectionOpt_RMAT/scale=14-10         	    5020	    224991 ns/op	      26 B/op	       0 allocs/op
+BenchmarkBFSDirectionOpt_RMAT/scale=16-10         	    1032	   1148382 ns/op	    1119 B/op	       0 allocs/op
+BenchmarkBFSDirectionOpt_RMAT/scale=18-10         	     224	   5294243 ns/op	   25600 B/op	       0 allocs/op
+BenchmarkBFSDirectionOpt_PowerLaw-10              	      40	  29026809 ns/op	       0 B/op	       0 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/FlavioCFOliveira/GoGraph/search
+cpu: Apple M4
+BenchmarkBFSDirectionOpt_RMAT/scale=14-10         	    5109	    224232 ns/op	      25 B/op	       0 allocs/op
+BenchmarkBFSDirectionOpt_RMAT/scale=16-10         	    1000	   1161915 ns/op	    1155 B/op	       0 allocs/op
+BenchmarkBFSDirectionOpt_RMAT/scale=18-10         	     225	   5291211 ns/op	   25486 B/op	       0 allocs/op
+BenchmarkBFSDirectionOpt_PowerLaw-10              	      40	  29589733 ns/op	       0 B/op	       0 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/FlavioCFOliveira/GoGraph/search
+cpu: Apple M4
+BenchmarkBFSDirectionOpt_RMAT/scale=14-10         	    5001	    228687 ns/op	      26 B/op	       0 allocs/op
+BenchmarkBFSDirectionOpt_RMAT/scale=16-10         	    1015	   1154985 ns/op	    1138 B/op	       0 allocs/op
+BenchmarkBFSDirectionOpt_RMAT/scale=18-10         	     226	   5265742 ns/op	   25373 B/op	       0 allocs/op
+BenchmarkBFSDirectionOpt_PowerLaw-10              	      40	  28998466 ns/op	       0 B/op	       0 allocs/op
+PASS
+goos: darwin
+goarch: arm64
+pkg: github.com/FlavioCFOliveira/GoGraph/search
+cpu: Apple M4
+BenchmarkBFSDirectionOpt_RMAT/scale=14-10         	    4935	    226032 ns/op	      26 B/op	       0 allocs/op
+BenchmarkBFSDirectionOpt_RMAT/scale=16-10         	    1016	   1151975 ns/op	    1136 B/op	       0 allocs/op
+BenchmarkBFSDirectionOpt_RMAT/scale=18-10         	     223	   5330279 ns/op	   25714 B/op	       0 allocs/op
+BenchmarkBFSDirectionOpt_PowerLaw-10              	      40	  29416992 ns/op	       0 B/op	       0 allocs/op
+PASS

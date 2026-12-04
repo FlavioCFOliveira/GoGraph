@@ -44,7 +44,7 @@ func TestCreateNode_MergeProps_DynamicOverridesStatic(t *testing.T) {
 	op, err := exec.NewCreateNode(
 		"n",
 		[]string{"Person"},
-		`{name: "Alice", age: 30}`,
+		exec.PropMapAST(t, `{name: "Alice", age: 30}`),
 		src,
 		mut,
 	)
@@ -105,7 +105,7 @@ func TestCreateNode_MergeProps_EmptyDynamic(t *testing.T) {
 	op, err := exec.NewCreateNode(
 		"n",
 		nil,
-		`{x: 99}`,
+		exec.PropMapAST(t, `{x: 99}`),
 		src,
 		mut,
 	)
@@ -160,7 +160,7 @@ func TestCreateRelationship_PropBinding_ScalarTypes(t *testing.T) {
 
 	// A PropsEvalFn that provides various scalar types so that
 	// lpgPropToExprBinding exercises all its switch arms.
-	op, err := exec.NewCreateRelationship("a", "b", "r", "KNOWS", "", schema,
+	op, err := exec.NewCreateRelationship("a", "b", "r", "KNOWS", nil, schema,
 		newSliceOperator(row), mut)
 	if err != nil {
 		t.Fatalf("NewCreateRelationship: %v", err)
@@ -212,7 +212,7 @@ func TestCreateRelationship_PropBinding_ListType(t *testing.T) {
 		expr.IntegerValue(int64(srcID)),
 		expr.IntegerValue(int64(dstID)),
 	}
-	op, err := exec.NewCreateRelationship("a", "b", "r", "T", "", schema,
+	op, err := exec.NewCreateRelationship("a", "b", "r", "T", nil, schema,
 		newSliceOperator(row), mut)
 	if err != nil {
 		t.Fatalf("NewCreateRelationship: %v", err)
@@ -254,7 +254,7 @@ func TestCreateRelationship_PropBinding_TemporalDate(t *testing.T) {
 		expr.IntegerValue(int64(srcID)),
 		expr.IntegerValue(int64(dstID)),
 	}
-	op, err := exec.NewCreateRelationship("a", "b", "r", "T", "", schema,
+	op, err := exec.NewCreateRelationship("a", "b", "r", "T", nil, schema,
 		newSliceOperator(row), mut)
 	if err != nil {
 		t.Fatalf("NewCreateRelationship: %v", err)
@@ -292,7 +292,7 @@ func TestCreateRelationship_PropBinding_TemporalDuration(t *testing.T) {
 		expr.IntegerValue(int64(srcID)),
 		expr.IntegerValue(int64(dstID)),
 	}
-	op, err := exec.NewCreateRelationship("a", "b", "r", "T", "", schema,
+	op, err := exec.NewCreateRelationship("a", "b", "r", "T", nil, schema,
 		newSliceOperator(row), mut)
 	if err != nil {
 		t.Fatalf("NewCreateRelationship: %v", err)
@@ -329,7 +329,7 @@ func TestCreateRelationship_PropBinding_TemporalLocalDateTime(t *testing.T) {
 		expr.IntegerValue(int64(srcID)),
 		expr.IntegerValue(int64(dstID)),
 	}
-	op, err := exec.NewCreateRelationship("a", "b", "r", "T", "", schema,
+	op, err := exec.NewCreateRelationship("a", "b", "r", "T", nil, schema,
 		newSliceOperator(row), mut)
 	if err != nil {
 		t.Fatalf("NewCreateRelationship: %v", err)
@@ -363,7 +363,7 @@ func TestCreateRelationship_PropBinding_TemporalDateTime(t *testing.T) {
 		expr.IntegerValue(int64(srcID)),
 		expr.IntegerValue(int64(dstID)),
 	}
-	op, err := exec.NewCreateRelationship("a", "b", "r", "T", "", schema,
+	op, err := exec.NewCreateRelationship("a", "b", "r", "T", nil, schema,
 		newSliceOperator(row), mut)
 	if err != nil {
 		t.Fatalf("NewCreateRelationship: %v", err)
@@ -397,7 +397,7 @@ func TestCreateRelationship_PropBinding_TemporalLocalTime(t *testing.T) {
 		expr.IntegerValue(int64(srcID)),
 		expr.IntegerValue(int64(dstID)),
 	}
-	op, err := exec.NewCreateRelationship("a", "b", "r", "T", "", schema,
+	op, err := exec.NewCreateRelationship("a", "b", "r", "T", nil, schema,
 		newSliceOperator(row), mut)
 	if err != nil {
 		t.Fatalf("NewCreateRelationship: %v", err)
@@ -431,7 +431,7 @@ func TestCreateRelationship_PropBinding_TemporalTime(t *testing.T) {
 		expr.IntegerValue(int64(srcID)),
 		expr.IntegerValue(int64(dstID)),
 	}
-	op, err := exec.NewCreateRelationship("a", "b", "r", "T", "", schema,
+	op, err := exec.NewCreateRelationship("a", "b", "r", "T", nil, schema,
 		newSliceOperator(row), mut)
 	if err != nil {
 		t.Fatalf("NewCreateRelationship: %v", err)
@@ -467,7 +467,7 @@ func TestCreateRelationship_NullEndpointWithVar(t *testing.T) {
 		expr.IntegerValue(int64(srcID)),
 		expr.Null,
 	}
-	op, err := exec.NewCreateRelationship("a", "b", "r", "T", "", schema,
+	op, err := exec.NewCreateRelationship("a", "b", "r", "T", nil, schema,
 		newSliceOperator(row), mut)
 	if err != nil {
 		t.Fatalf("NewCreateRelationship: %v", err)
@@ -499,7 +499,7 @@ func TestCreateRelationship_NullStartEndpoint(t *testing.T) {
 		expr.Null, // src is null
 		expr.IntegerValue(0),
 	}
-	op, err := exec.NewCreateRelationship("a", "b", "r", "T", "", schema,
+	op, err := exec.NewCreateRelationship("a", "b", "r", "T", nil, schema,
 		newSliceOperator(row), mut)
 	if err != nil {
 		t.Fatalf("NewCreateRelationship: %v", err)
@@ -530,7 +530,7 @@ func TestCreateRelationship_NoRelVar(t *testing.T) {
 		expr.IntegerValue(int64(srcID)),
 		expr.IntegerValue(int64(dstID)),
 	}
-	op, err := exec.NewCreateRelationship("a", "b", "", "T", "", schema,
+	op, err := exec.NewCreateRelationship("a", "b", "", "T", nil, schema,
 		newSliceOperator(row), mut)
 	if err != nil {
 		t.Fatalf("NewCreateRelationship: %v", err)
@@ -791,7 +791,7 @@ func TestCreateRelationship_WithParams(t *testing.T) {
 
 	schema := map[string]int{"a": 0, "b": 1}
 	row := exec.Row{expr.IntegerValue(int64(srcID)), expr.IntegerValue(int64(dstID))}
-	op, err := exec.NewCreateRelationship("a", "b", "r", "T", `{w: $weight}`, schema,
+	op, err := exec.NewCreateRelationship("a", "b", "r", "T", exec.PropMapAST(t, `{w: $weight}`), schema,
 		newSliceOperator(row), mut)
 	if err != nil {
 		t.Fatalf("NewCreateRelationship: %v", err)
@@ -817,7 +817,7 @@ func TestMerge_WithParams(t *testing.T) {
 	noMatchFn := func(_ context.Context) ([]exec.Row, error) { return nil, nil }
 	schema := map[string]int{}
 	src := newSliceOperator()
-	op, err := exec.NewMerge("n", []string{"T"}, `{k: $val}`, nil, nil, noMatchFn, schema, src, mut)
+	op, err := exec.NewMerge("n", []string{"T"}, exec.PropMapAST(t, `{k: $val}`), nil, nil, noMatchFn, schema, src, mut)
 	if err != nil {
 		t.Fatalf("NewMerge: %v", err)
 	}
@@ -1008,7 +1008,7 @@ func TestInt64HashIndex_LookupAppend(t *testing.T) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// CreateNode.WithParams — exercises parsePropLiteralWithParams
+// CreateNode.WithParams — exercises propMapWithParams
 // ─────────────────────────────────────────────────────────────────────────────
 
 // TestCreateNode_WithParams exercises the WithParams path of CreateNode:
@@ -1019,7 +1019,7 @@ func TestCreateNode_WithParams(t *testing.T) {
 	mut := newStubMutator()
 	src := newSliceOperator(exec.Row{expr.IntegerValue(0)})
 
-	op, err := exec.NewCreateNode("n", []string{"X"}, `{name: $nm, age: 25}`, src, mut)
+	op, err := exec.NewCreateNode("n", []string{"X"}, exec.PropMapAST(t, `{name: $nm, age: 25}`), src, mut)
 	if err != nil {
 		t.Fatalf("NewCreateNode: %v", err)
 	}
@@ -1060,7 +1060,7 @@ func TestMerge_WithPropsEvalFn(t *testing.T) {
 	noMatchFn := func(_ context.Context) ([]exec.Row, error) { return nil, nil }
 	schema := map[string]int{}
 	src := newSliceOperator()
-	op, err := exec.NewMerge("n", []string{"T"}, `{}`, nil, nil, noMatchFn, schema, src, mut)
+	op, err := exec.NewMerge("n", []string{"T"}, exec.PropMapAST(t, `{}`), nil, nil, noMatchFn, schema, src, mut)
 	if err != nil {
 		t.Fatalf("NewMerge: %v", err)
 	}

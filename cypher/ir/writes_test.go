@@ -42,8 +42,8 @@ func Test_Writes_CreateNode_LabelOnly(t *testing.T) {
 	if len(cn.Labels) != 1 || cn.Labels[0] != "Person" {
 		t.Errorf("Labels = %v, want [Person]", cn.Labels)
 	}
-	if cn.Properties != "" {
-		t.Errorf("Properties = %q, want empty", cn.Properties)
+	if cn.Properties != nil {
+		t.Errorf("Properties = %v, want nil", cn.Properties)
 	}
 }
 
@@ -73,8 +73,8 @@ func Test_Writes_CreateNode_WithProperties(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected *ir.CreateNode, got %T", plan)
 	}
-	if cn.Properties == "" {
-		t.Error("Properties must be non-empty")
+	if cn.Properties == nil {
+		t.Error("Properties must be non-nil")
 	}
 }
 

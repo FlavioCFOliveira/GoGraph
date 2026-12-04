@@ -36,6 +36,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/funcs"
+	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
 // DefaultMaxGroups is the default upper bound on distinct groups that
@@ -402,6 +403,7 @@ var nullEquivHash = expr.EquivalentHash(expr.Null)
 // mirrors its [funcs.Aggregator]'s accumulation on the unboxed column or delegates the
 // cells it cannot take unboxed to the same boxed [funcs.Aggregator.Step].
 func (op *EagerAggregation) consumeChunk() error {
+	metrics.IncCounter(metricColumnarAggEngage, 1)
 	op.chunkBuckets = make(map[uint64][]int)
 	op.chunkKeyVals = make([][]expr.Value, 0, 64)
 	op.kernels = buildAggKernels(op.aggFactories)

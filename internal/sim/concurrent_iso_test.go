@@ -18,6 +18,10 @@ import (
 // gate: 64 connections mixing contended transactional writers, atomic batch
 // writers, oracle readers, and RYOW probes — zero oracle violations, with the
 // oracles provably exercised (nonzero observation count) across seeds.
+//
+// The same run records the contended-counter history and checks it for
+// linearizability (rmp #3034), which finds any anomaly the register model can
+// express rather than only the ones the per-connection oracles name.
 func TestConcurrentIso_ZeroViolationsAt64Connections(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	for _, seed := range []uint64{0x150A, 0x150B} {
@@ -30,6 +34,7 @@ func TestConcurrentIso_ZeroViolationsAt64Connections(t *testing.T) {
 			Connections:       64,
 			OpsPerConn:        10,
 			ContendedCounters: 2,
+			RecordHistory:     true,
 			Mix: &ConcurrentMix{
 				TxContendedWeight: 0.25,
 				BatchWriterWeight: 0.25,
@@ -62,6 +67,7 @@ func TestConcurrentIso_ZeroViolationsAt64Connections(t *testing.T) {
 		if !res.Consistent() {
 			t.Fatalf("seed %#x: eventual oracle inconsistent: engine=%d acked=%d", seed, res.EngineNodeCount, res.AckedCreates)
 		}
+		checkCounterHistory(t, seed, &res)
 		t.Logf("seed %#x: isoReads=%d txCommitted=%d txConflicted=%d batchNodes(acked multiples of %d ok)",
 			seed, res.IsoReads, res.TxCommitted, res.TxConflicted, isoBatchSize)
 	}

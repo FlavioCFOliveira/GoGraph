@@ -72,10 +72,10 @@ columnar pre-projection (1.00 allocations per row), while the parallel aggregate
 per-worker factory still builds the boxed row-at-a-time `exec.NewProject` (8 per row).
 #2185's success inverted the ranking.
 
-So the labelled leaf is **not** admitted on the aggregate path.
-`TestParallelLabelAggregate_LabelledLeafStaysSerial` pins that decision with these
-numbers, so a future change that gives the workers the unboxed pre-projection has to
-re-measure before flipping it.
+So the labelled leaf was **not** admitted on the aggregate path at the time.
+**Superseded:** rmp #2208 gave the workers the unboxed pre-projection, re-measured, and
+admitted it; see §6. `TestParallelLabelAggregate_LabelledLeafEngages` replaces the test
+that pinned this decision.
 
 ## 4. Two findings this measurement surfaced
 
@@ -102,6 +102,8 @@ therefore **backed out** rather than merged on the strength of a plausible-sound
 rationale. The gap is real and worth closing, but the fix must be aimed at the per-morsel
 rebuild and validated under genuine concurrency, not at GOMAXPROCS=1.
 
+Both findings were addressed by rmp #2208 and #2209; see §6.
+
 ## 5. Correctness
 
 `cypher/parallel_label_scan_diff_test.go`:
@@ -115,9 +117,8 @@ rebuild and validated under genuine concurrency, not at GOMAXPROCS=1.
 - **Threshold.** A 10-member label in a 600-node graph must stay serial while the same
   graph's 600-member label engages, proving the gate reads the label's cardinality.
 - **Unknown label.** Resolves to an empty bitmap, stays serial, returns nothing.
-- **Aggregate decline.** The measured decision of §3, asserted directly, with the
-  unlabelled shape still engaging so the test distinguishes the label rule from a
-  wholesale disable.
+- **Labelled aggregate.** Originally the decline of §3; since #2208 the labelled leaf
+  must engage and return the serial result (§6).
 - **`goleak.VerifyNone`** over the projection and aggregate paths.
 
 The shared differential table in `parallel_scan_project_diff_test.go` also gained four
@@ -135,3 +136,99 @@ Test power was verified by mutation: leaking the label walker to the whole-graph
 and ignoring the label threshold, were each caught.
 
 `go test -race` green, TCK 3897/3897.
+
+## 6. Follow-up — rmp #2208, #2209, #2125 (2026-12-01)
+
+Apple M4, 10 cores. HEAD `c2b8775a` against the change, interleaved, `-count=5`,
+`GOGRAPH_FSYNC_LATENCY=off`; latency benchmarks at `-benchtime=10x -cpu=1,10`.
+
+What changed:
+
+- **#2208.** Each aggregate worker builds the serial path's unboxed columnar
+  pre-projection (`tryBuildColumnarAggInput`), and `ParallelAggregateScan` consumes it
+  column-major; min/max over an integer column compares unboxed values. The labelled
+  leaf is admitted on the aggregate path.
+- **#2209.** One GOMAXPROCS=1 CPU profile showed the per-morsel factory call itself was
+  below the profile's resolution; the loss was the per-morsel materialisation (fresh
+  scan buffer and operator chain, a per-morsel row slice copied again into a regrowing
+  worker buffer, an unhinted result drain) and the garbage collection of 6.9x the
+  serial byte volume. The sub-plan is now built once per worker and re-pointed per
+  morsel, results are stored as packed per-morsel batches, the leaf reports an exact
+  row-count hint, and **at a governor budget of one worker every morsel leaf runs the
+  serial plan it replaces** (decided before the id walk when possible).
+- **#2125.** A leaf registers with the `ParallelGovernor` at the start of `Init`, before
+  its id walk, and computes its budget after the walk.
+
+### Latency, parallel against serial
+
+| Benchmark | Cores | HEAD parallel | Now parallel | Now serial |
+|---|---|---|---|---|
+| `MATCH (n) RETURN min(n.v)` (`ParallelAggregate_MinBig`) | 1 | 34.44 ms | 15.62 ms | 14.55 ms |
+| | 10 | 9.84 ms | **6.05 ms** | 13.15 ms |
+| `MATCH (n) RETURN max(n.v)` (`ParallelAggregate_MaxBig`) | 1 | 34.77 ms | 14.67 ms | 14.57 ms |
+| | 10 | 9.59 ms | **6.00 ms** | 13.17 ms |
+| `MATCH (n:P) RETURN min(n.v)` (labelled) | 1 | serial ¹ | 21.80 ms | 21.28 ms |
+| | 10 | serial ¹ | **5.91 ms** | 19.68 ms |
+| `MATCH (n:P) RETURN n.v + 0` (labelled) | 1 | 75.97 ms | 46.55 ms | 43.51 ms |
+| | 10 | 17.74 ms | **13.73 ms** | 39.78 ms |
+| `MATCH (n) RETURN n.v + 0` (unlabelled) | 1 | 61.64 ms | 34.88 ms | 32.03 ms |
+| | 10 | 16.64 ms | **12.86 ms** | 28.92 ms |
+
+¹ The labelled aggregate leaf was not admitted at HEAD; the query ran serially.
+
+Allocations of the parallel aggregate: 874–890 per query at 10 cores (HEAD 609 035), i.e.
+0.0044 per input row. At one core the remaining differences against serial are +7.4 %
+for `MinBig` (p=0.032) and +8.9 % for the unlabelled projection (p=0.008); every other
+one-core pair is within noise.
+
+### Concurrency sweep (`BenchmarkParallelGovernor_ConcSweep`)
+
+60 000 nodes; one op is `conc` concurrent queries on one engine. `count`'s serial arm is
+the O(1) live-count pushdown.
+
+| Leaf | conc | HEAD parallel | Now parallel | Now serial |
+|---|---|---|---|---|
+| project | 1 | 4.64 ms | **3.38 ms** | 8.19 ms |
+| | 8 | 31.86 ms | 19.76 ms | 18.35 ms |
+| | 64 | 208.7 ms | 120.2 ms | 115.6 ms |
+| | 256 | 791.4 ms | 458.9 ms | 444.9 ms |
+| aggregate | 1 | 2.27 ms | **1.10 ms** | 3.71 ms |
+| | 8 | 18.93 ms | 8.89 ms | 8.01 ms |
+| | 64 | 116.07 ms | 49.06 ms | 47.65 ms |
+| | 256 | 447.1 ms | 185.4 ms | 187.8 ms |
+| count | 1 | 0.498 ms | 0.498 ms | 0.006 ms |
+| | 8 | 2.08 ms | 1.32 ms | 0.027 ms |
+| | 64 | 14.45 ms | 1.42 ms | 0.206 ms |
+| | 256 | 52.49 ms | 2.75 ms | 0.843 ms |
+
+At conc 64 and 256 the project and aggregate leaves are at parity with serial (benchstat
+reports no significant difference). At conc 8, near the core count, they remain 7.7 %
+and 11 % slower than serial: a leaf that samples the in-flight count before the others
+have registered still walks its input before learning its budget is one. The count leaf
+loses to the O(1) pushdown at every concurrency level, including conc 1, because above
+the threshold the planner tries the parallel reduce before the pushdown.
+
+### Iteration 2 (2026-12-01)
+
+A leaf now re-reads its governor budget every 4096 ids while collecting its input and
+abandons the walk for the serial plan as soon as the budget is one; the full-size id
+slice is allocated only after that first check. A profile of the conc-8 arms had
+attributed the remaining gap to leaves that started alone, collected their whole input,
+and only then learned their budget was one.
+
+Interleaved A/B against the iteration-1 commit, `-count=5`, conc 8 on 10 cores:
+
+| Leaf | Before (parallel) | Now (parallel) | Now (serial) |
+|---|---|---|---|
+| project | 19.60 ms | 19.16 ms (~) | 18.14 ms |
+| aggregate | 9.13 ms | 8.46 ms (−7.3 %) | 8.03 ms |
+
+The parallel arm is still about 5.5 % slower than serial at conc 8; conc 1 and conc 64
+are unchanged. Some leaves still complete a full collection, because their peers had not
+all registered by the first check.
+
+At GOMAXPROCS=1 the unlabelled projection's +8.9 % was profiled and not changed: the
+leaf's own call sites cost nothing measurable, and the whole difference is a store into
+the result drain's slab (`Result.materialize`), which both arms execute identically,
+with equal allocation and the same number of GC cycles.
+

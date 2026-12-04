@@ -47,7 +47,9 @@ package snapshot_test
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"sync/atomic"
 	"testing"
@@ -201,7 +203,11 @@ func TestEmptyRegistry_OutputIsUnchanged(t *testing.T) {
 
 	// Captured from the pre-fix code on the identical fixtures, so these are a
 	// genuine before/after comparison rather than a re-recording of whatever
-	// the current code happens to emit.
+	// the current code happens to emit. The properties.bin CRCs were re-captured
+	// for rmp #3186 and rmp #2048, whose only change to these images is the
+	// format-version field (1 -> 2 -> 3): the sizes are unchanged. propCRCv2 is
+	// the rmp #3186 capture, and the test proves the rmp #2048 image differs from
+	// it in that field alone, by patching the field back to 2.
 	cases := []struct {
 		name                 string
 		nodeAttrs, edgeAttrs bool
@@ -209,11 +215,12 @@ func TestEmptyRegistry_OutputIsUnchanged(t *testing.T) {
 		labelCRC             uint32
 		propSize             int64
 		propCRC              uint32
+		propCRCv2            uint32
 	}{
-		{"no attributes", false, false, 32, 0x67a372c0, 32, 0x58fe37c2},
-		{"node attributes only", true, false, 6037, 0x87b0a745, 12537, 0xa924fd4a},
-		{"node and edge attributes", true, true, 13242, 0x4e4ec8cf, 22442, 0x2fbe205d},
-		{"edge attributes only", false, true, 7237, 0xbe2c9127, 9937, 0xd6942f7a},
+		{"no attributes", false, false, 32, 0x67a372c0, 32, 0x1939575b, 0xbb2cdc6f},
+		{"node attributes only", true, false, 6037, 0x87b0a745, 12537, 0xe1cc30dc, 0xc5b85617},
+		{"node and edge attributes", true, true, 13242, 0x4e4ec8cf, 22442, 0x2aa89511, 0x2823cfb7},
+		{"edge attributes only", false, true, 7237, 0xbe2c9127, 9937, 0x9d31c89a, 0xb8e33b6a},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -234,6 +241,11 @@ func TestEmptyRegistry_OutputIsUnchanged(t *testing.T) {
 			if szP != c.propSize || crcP != c.propCRC {
 				t.Errorf("properties.bin changed: %d B crc %08x, want %d B crc %08x",
 					szP, crcP, c.propSize, c.propCRC)
+			}
+			v2 := bytes.Clone(bp.Bytes())
+			binary.LittleEndian.PutUint32(v2[4:8], 2)
+			if got := crc32.Checksum(v2, crc32.MakeTable(crc32.Castagnoli)); got != c.propCRCv2 {
+				t.Errorf("properties.bin with its version field set back to 2: crc %08x, want the rmp #3186 capture %08x", got, c.propCRCv2)
 			}
 		})
 	}

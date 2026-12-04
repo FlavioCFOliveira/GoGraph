@@ -10,29 +10,29 @@ import (
 // TestPlanCacheShard_IsCacheLineSized pins the padding planCacheShardPadBytes
 // exists for: that two adjacent shards in the shards slice are far enough
 // apart that locking one cannot dirty the other's cache line. The Go spec puts
-// slice element i at offset i*Sizeof(T), so the size IS the stride. If a field
-// is added to planCacheShard, or sync.Mutex changes size, this fails rather
-// than letting two shards silently share a line again.
+// slice element i at offset i*Sizeof(T), so the size IS the stride. The pad is
+// derived from the state's size, so this pins the derivation: the stride is the
+// state rounded up to a whole number of 128-byte lines, never more.
 //
 // The lower bound is the smaller of the two line sizes Go assumes for this
-// module's targets, so the property holds on any build. The exact 128-byte
-// stride the constant is tuned for is pinned only on a 64-bit build, where the
-// field block is 32 bytes; no shipped target is 32-bit (.goreleaser.yaml ships
-// amd64 and arm64 only) and the property assertion still covers one.
+// module's targets, so the property holds on any build. The exact rounding is
+// pinned only on a 64-bit build; no shipped target is 32-bit (.goreleaser.yaml
+// ships amd64 and arm64 only) and the property assertion still covers one.
 func TestPlanCacheShard_IsCacheLineSized(t *testing.T) {
 	t.Parallel()
 	const (
-		minStride  = 64
-		wantStride = 128
+		minStride = 64
+		line      = 128
 	)
 	stride := unsafe.Sizeof(planCacheShard{})
 	if stride < minStride {
 		t.Fatalf("stride between adjacent shards = %d bytes; want at least %d — two shards can share a cache line; adjust planCacheShardPadBytes",
 			stride, minStride)
 	}
-	if unsafe.Sizeof(uintptr(0)) == 8 && stride != wantStride {
-		t.Fatalf("stride between adjacent shards = %d bytes on a 64-bit build; want exactly %d — planCacheShardPadBytes is no longer tuned to the field block",
-			stride, wantStride)
+	state := unsafe.Sizeof(planCacheShardState{})
+	if want := (state + line - 1) / line * line; unsafe.Sizeof(uintptr(0)) == 8 && stride != want {
+		t.Fatalf("stride between adjacent shards = %d bytes on a 64-bit build; want exactly %d (a %d-byte state rounded up to %d-byte lines)",
+			stride, want, state, line)
 	}
 }
 
@@ -80,7 +80,7 @@ func TestPlanCache_ShardCount_ClampedToCapacity(t *testing.T) {
 				if c.shards[i].cap < 1 {
 					t.Fatalf("shard %d has cap %d; every shard must hold at least one entry", i, c.shards[i].cap)
 				}
-				sum += c.shards[i].cap
+				sum += int(c.shards[i].cap)
 			}
 			if sum != tc.capacity {
 				t.Fatalf("sum of shard bounds = %d; want exactly %d", sum, tc.capacity)
@@ -155,7 +155,7 @@ func TestPlanCache_TotalBoundIsExact_UnderConcurrentChurn(t *testing.T) {
 }
 
 // sameShardKeys returns n distinct keys that all hash to one shard of c, so a
-// test can exercise the per-shard LRU order inside a genuinely multi-shard
+// test can exercise the per-shard eviction order inside a genuinely multi-shard
 // cache. It fails the test rather than looping forever if the keys cannot be
 // found, which cannot happen for any sane hash but must not hang if it does.
 func sameShardKeys(t *testing.T, c *planCache, n int) []string {
@@ -178,13 +178,14 @@ func sameShardKeys(t *testing.T, c *planCache, n int) []string {
 	return nil
 }
 
-// TestPlanCache_PerShardLRUOrder asserts the eviction contract the sharded
-// cache actually offers: within one shard the victim is still that shard's
-// least-recently-used entry, and get still promotes.
+// TestPlanCache_PerShardS3FIFOOrder asserts the eviction contract the sharded
+// cache actually offers: within one shard the victim is chosen by that shard's
+// S3-FIFO queues alone. A key hit more than once is promoted to the main queue
+// when the small queue is evicted, and the oldest key not reused is the victim.
 //
-// It is the multi-shard companion to TestPlanCache_LRUEviction_AccessOrderMatters,
-// which now drives a single-shard cache.
-func TestPlanCache_PerShardLRUOrder(t *testing.T) {
+// It is the multi-shard companion to the single-shard tests in
+// plan_cache_eviction_order_test.go.
+func TestPlanCache_PerShardS3FIFOOrder(t *testing.T) {
 	t.Parallel()
 	// A capacity high enough that the shard count is not clamped, divided so
 	// each shard holds exactly 3 entries.
@@ -195,26 +196,29 @@ func TestPlanCache_PerShardLRUOrder(t *testing.T) {
 	for _, k := range []string{a, b, cc} {
 		c.loadOrStore(k, newTestEntry(k))
 	}
-	// Promote a, so b is that shard's least-recently-used entry.
-	if _, ok := c.get(a); !ok {
-		t.Fatalf("get(%q) missed immediately after store", a)
+	// Hit a twice, so the eviction promotes it and b, the oldest key not
+	// reused, is that shard's victim.
+	for range 2 {
+		if _, ok := c.get(a); !ok {
+			t.Fatalf("get(%q) missed immediately after store", a)
+		}
 	}
 	c.loadOrStore(d, newTestEntry(d))
 
 	if _, ok := c.get(b); ok {
-		t.Errorf("key %q survived; the shard's least-recently-used entry must be the victim", b)
+		t.Errorf("key %q survived; the shard's oldest key not reused must be the victim", b)
 	}
 	for _, k := range []string{a, cc, d} {
 		if _, ok := c.get(k); !ok {
-			t.Errorf("key %q was evicted; only the shard's LRU entry may be", k)
+			t.Errorf("key %q was evicted; only the shard's oldest key not reused may be", k)
 		}
 	}
 }
 
 // TestPlanCache_FreshInsertSurvives_AnyShard is the sharded form of
-// TestPlanCache_LRUEviction_FreshInsert_IsNotEvicted: whatever shard a key
-// lands in, installing it evicts that shard's back entry BEFORE pushing the new
-// one, so the newly installed entry is never the victim of its own insert.
+// TestPlanCache_FreshInsert_IsNotEvicted: whatever shard a key lands in,
+// installing it evicts from that shard BEFORE queueing the new one, so the newly
+// installed entry is never the victim of its own insert.
 func TestPlanCache_FreshInsertSurvives_AnyShard(t *testing.T) {
 	t.Parallel()
 	const capacity = 16
@@ -248,10 +252,10 @@ func TestPlanCache_Clear_EmptiesEveryShard(t *testing.T) {
 	for i := range c.shards {
 		s := &c.shards[i]
 		s.mu.Lock()
-		ln, mn := s.ll.Len(), len(s.by)
+		qn, mn, gn := s.small.n+s.main.n, len(s.by), len(s.ghost.by)
 		s.mu.Unlock()
-		if ln != 0 || mn != 0 {
-			t.Fatalf("shard %d after clear: list=%d map=%d; want 0/0", i, ln, mn)
+		if qn != 0 || mn != 0 || gn != 0 {
+			t.Fatalf("shard %d after clear: queues=%d map=%d ghost=%d; want 0/0/0", i, qn, mn, gn)
 		}
 	}
 }

@@ -216,6 +216,7 @@ func TestConstraintStraddle_AuditP8_ValidatedStraddlerSurvivesReopen(t *testing.
 // T's write, committing before or after T. Whatever commits, the constraint must
 // hold exactly afterwards.
 func TestConstraintStraddle_InterleavingFamily(t *testing.T) {
+	t.Parallel()
 	type order struct {
 		name string
 		// steps, in order: "T" = the straddler's write, "D" = the DDL, "P" = the

@@ -27,6 +27,25 @@ func FailureCode(err error) string {
 		return "Neo.DatabaseError.General.UnknownError"
 	}
 
+	// CALL { … } IN TRANSACTIONS (rmp #3201) is classified before anything its
+	// cause could match. A failed batch is never reported as transient: earlier
+	// batches are committed, so a retry of the statement would apply them twice.
+	// The refusal outside an autocommit statement names the wrong transaction
+	// type. Both codes are taken from Neo4j's status list (neo4j/neo4j commit
+	// 2994b43b44f35bf6520bd2667ab181bb76a45585,
+	// community/common/src/main/java/org/neo4j/kernel/api/exceptions/Status.java:
+	// Statement.ExecutionFailed, DatabaseError, "The database was unable to
+	// execute the statement."; Transaction.ForbiddenDueToTransactionType,
+	// ClientError, "The transaction is of the wrong type to service the
+	// request."). Insight only: Neo4j is GPLv3 and no code is taken.
+	var ite *cypher.InTransactionsError
+	if errors.As(err, &ite) {
+		return "Neo.DatabaseError.Statement.ExecutionFailed"
+	}
+	if errors.Is(err, cypher.ErrInTransactionsNotAutocommit) {
+		return "Neo.ClientError.Transaction.ForbiddenDueToTransactionType"
+	}
+
 	// Context errors first — they wrap common sentinel values.
 	if errors.Is(err, context.DeadlineExceeded) {
 		return "Neo.ClientError.Transaction.TransactionTimedOut"
@@ -235,6 +254,22 @@ func FailureCode(err error) string {
 	// asks the driver itself, both for this code and for the demoted one, so a
 	// future edit to a "nearby" code cannot pass unnoticed.
 	if errors.Is(err, mvcc.ErrSerializationConflict) {
+		return "Neo.TransientError.Transaction.Outdated"
+	}
+
+	// A snapshot revoked by the MVCC retention budget ([mvcc.ErrSnapshotTooOld],
+	// rmp #3141, #3156): concurrent writes retained more versions behind this
+	// transaction than the budget allows, so its snapshot was invalidated. A
+	// retry takes a fresh snapshot and can succeed, so the code must be transient.
+	//
+	// Source: neo4j/neo4j branch 2025.10, commit 343dcdae9c050c7019eb7afee403e6cdf73debf5,
+	// community/common/src/main/java/org/neo4j/kernel/api/exceptions/Status.java,
+	// enum Transaction: Outdated(TransientError, "Transaction has seen state which
+	// has been invalidated by applied updates while transaction was active.
+	// Transaction may succeed if retried."). Not on the driver's reclassify() list
+	// (see the conflict arm above). It arrives wrapped (cypher.ErrStatementPipeline,
+	// wrapUndoFailure), hence errors.Is.
+	if errors.Is(err, mvcc.ErrSnapshotTooOld) {
 		return "Neo.TransientError.Transaction.Outdated"
 	}
 

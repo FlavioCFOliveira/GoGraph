@@ -112,10 +112,58 @@ func buildRegistry(promoteAll bool) *Registry {
 	return r
 }
 
+// promotedSeries counts the series of r that hold a shard array.
+func promotedSeries(t *testing.T, r *Registry) int {
+	t.Helper()
+	n := 0
+	r.counters.Range(func(_, v any) bool {
+		c, ok := v.(*counter)
+		if !ok {
+			t.Fatalf("counters holds %T, want *counter", v)
+		}
+		if c.shards.Load() != nil {
+			n++
+		}
+		return true
+	})
+	r.hists.Range(func(_, v any) bool {
+		h, ok := v.(*histogram)
+		if !ok {
+			t.Fatalf("hists holds %T, want *histogram", v)
+		}
+		if h.shards.Load() != nil {
+			n++
+		}
+		return true
+	})
+	return n
+}
+
 // TestFootprint_UncontendedRegistryStaysSmall is the Mandate 4 claim, measured:
 // a registry at the module's full cardinality, driven from ONE goroutine, must
 // not allocate a single shard array.
+//
+// The claim is checked twice. Exactly: no series of the resting registry holds
+// a shard array, which catches even one eager promotion. And by heap: the
+// resting registry must be far smaller than the promoted one.
+//
+// The heap bound is minShards/4, re-derived in rmp #3177. It was minShards/10 =
+// 200,704 B, which measured only 1-6 % above the real resting heap (189,440 to
+// 198,152 B over 20 runs under 14 CPU burners with -covermode=atomic), so
+// ordinary HeapAlloc-delta noise crossed it (203,296 B in a loaded cover-gate
+// run). minShards/4 = 501,760 B is 2.5x the largest resting figure measured
+// and a quarter of the shard arrays the promoted arm must allocate. The looser
+// bound gives nothing away: the exact check above detects any promotion, and
+// TestFootprint_PerSeriesSizesAreWhatTheDesignSays pins the unconditional
+// per-series cost to the byte.
 func TestFootprint_UncontendedRegistryStaysSmall(t *testing.T) {
+	if n := promotedSeries(t, buildRegistry(false)); n != 0 {
+		t.Errorf("resting registry holds %d promoted series, want 0: something promotes without contention", n)
+	}
+	if n, want := promotedSeries(t, buildRegistry(true)), realCounters+realHistograms; n != want {
+		t.Errorf("promote-all registry holds %d promoted series, want %d: the exact check cannot see promotion", n, want)
+	}
+
 	resting := heapDelta(t, func() any { return buildRegistry(false) })
 	promoted := heapDelta(t, func() any { return buildRegistry(true) })
 
@@ -132,10 +180,8 @@ func TestFootprint_UncontendedRegistryStaysSmall(t *testing.T) {
 	if promoted < minShards {
 		t.Errorf("promoted registry = %d B, want at least %d B of shard arrays; the promoted arm did not allocate them", promoted, minShards)
 	}
-	// The resting registry must be far smaller than the promoted one. The bound
-	// is deliberately loose — this is a heap measurement, not an exact size —
-	// but a regression that promoted eagerly would blow through it by 50x.
-	if resting > minShards/10 {
+	// The resting registry must be far smaller than the promoted one.
+	if resting > minShards/4 {
 		t.Errorf("resting registry = %d B, which is not small against the %d B of shards it avoids; is something promoting without contention?", resting, minShards)
 	}
 }

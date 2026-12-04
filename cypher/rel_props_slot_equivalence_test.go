@@ -247,6 +247,7 @@ func slotEquivSortKeys(rows map[string][]string) {
 }
 
 func TestRelPropsSlotEquivalence_3137(t *testing.T) {
+	t.Parallel()
 	var dump *os.File
 	if p := os.Getenv("GG3137_DUMP"); p != "" {
 		f, err := os.Create(p) //nolint:gosec // G304: a path the developer passes for the differential.

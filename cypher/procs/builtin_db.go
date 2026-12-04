@@ -9,7 +9,7 @@ package procs
 // Registered procedures:
 //
 //   - db.indexes()           → name string, type string
-//   - db.constraints()       → name string, type string, label string, property string
+//   - db.constraints()       → name string, type string, label string, property string, propertyType string (null unless PROPERTY_TYPE)
 //   - db.labels()            → label string (labels in use on live nodes)
 //   - db.relationshipTypes() → relationshipType string
 //   - db.propertyKeys()      → propertyKey string
@@ -45,7 +45,7 @@ const numericCompanionSuffix = "_btree_num"
 // db.indexes().
 type BuiltinSources struct {
 	// ListConstraints is invoked by db.constraints() to obtain the current
-	// constraint rows (each row is [name, type, label, property]).
+	// constraint rows (each row is [name, type, label, property, propertyType]).
 	ListConstraints func() [][]expr.Value
 	// Labels is invoked by db.labels() to obtain the distinct node labels
 	// currently attached to live nodes, one per returned name.
@@ -274,6 +274,9 @@ func dbConstraints(listConstraints func() [][]expr.Value) ProcEntry {
 				{Name: "type", Kind: expr.KindString},
 				{Name: "label", Kind: expr.KindString},
 				{Name: "property", Kind: expr.KindString},
+				// propertyType is the declared type of a property-type
+				// constraint (rmp #2202) and null for every other kind.
+				{Name: "propertyType", Kind: expr.KindString},
 			},
 		},
 		Impl: func(_ context.Context, _ []expr.Value) ([][]expr.Value, error) {

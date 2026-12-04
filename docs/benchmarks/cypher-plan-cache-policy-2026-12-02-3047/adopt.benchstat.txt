@@ -1,0 +1,48 @@
+goos: darwin
+goarch: arm64
+pkg: github.com/FlavioCFOliveira/GoGraph/cypher
+cpu: Apple M4
+                                               │   lru.txt    │             s3fifo.txt              │
+                                               │    sec/op    │    sec/op     vs base               │
+PlanCacheHitRate/workload=zipf1.1-10             14.53m ± ∞ ¹   12.64m ± ∞ ¹  -12.96% (p=0.008 n=5)
+PlanCacheHitRate/workload=zipf1.1+oneshot25-10   19.57m ± ∞ ¹   19.01m ± ∞ ¹   -2.89% (p=0.008 n=5)
+PlanCacheMiss-10                                 134.4n ± ∞ ¹   166.3n ± ∞ ¹  +23.74% (p=0.008 n=5)
+PlanCacheContention/g=1-10                       54.16n ± ∞ ¹   42.43n ± ∞ ¹  -21.66% (p=0.008 n=5)
+PlanCacheContention/g=8-10                       52.04n ± ∞ ¹   40.29n ± ∞ ¹  -22.58% (p=0.008 n=5)
+PlanCacheContention/g=64-10                      72.77n ± ∞ ¹   54.23n ± ∞ ¹  -25.48% (p=0.008 n=5)
+geomean                                          4.457µ         3.934µ        -11.74%
+¹ need >= 6 samples for confidence interval at level 0.95
+
+                                               │   lru.txt   │             s3fifo.txt             │
+                                               │    hit%     │    hit%      vs base               │
+PlanCacheHitRate/workload=zipf1.1-10             69.61 ± ∞ ¹   75.40 ± ∞ ¹   +8.32% (p=0.008 n=5)
+PlanCacheHitRate/workload=zipf1.1+oneshot25-10   48.27 ± ∞ ¹   55.78 ± ∞ ¹  +15.56% (p=0.008 n=5)
+geomean                                          57.97         64.85        +11.88%
+¹ need >= 6 samples for confidence interval at level 0.95
+
+                                               │    lru.txt     │                s3fifo.txt                 │
+                                               │      B/op      │     B/op       vs base                    │
+PlanCacheHitRate/workload=zipf1.1-10             4332.4Ki ± ∞ ¹   159.1Ki ± ∞ ¹   -96.33% (p=0.008 n=5)
+PlanCacheHitRate/workload=zipf1.1+oneshot25-10   7332.8Ki ± ∞ ¹   159.1Ki ± ∞ ¹   -97.83% (p=0.008 n=5)
+PlanCacheMiss-10                                    72.00 ± ∞ ¹      0.00 ± ∞ ¹  -100.00% (p=0.008 n=5)
+PlanCacheContention/g=1-10                          10.00 ± ∞ ¹      0.00 ± ∞ ¹  -100.00% (p=0.008 n=5)
+PlanCacheContention/g=8-10                          10.00 ± ∞ ¹      0.00 ± ∞ ¹  -100.00% (p=0.008 n=5)
+PlanCacheContention/g=64-10                         10.00 ± ∞ ¹      0.00 ± ∞ ¹  -100.00% (p=0.008 n=5)
+geomean                                           1.130Ki                        ?                      ² ³
+¹ need >= 6 samples for confidence interval at level 0.95
+² summaries must be >0 to compute geomean
+³ ratios must be >0 to compute geomean
+
+                                               │    lru.txt     │               s3fifo.txt                │
+                                               │   allocs/op    │  allocs/op   vs base                    │
+PlanCacheHitRate/workload=zipf1.1-10             121652.0 ± ∞ ¹   210.0 ± ∞ ¹   -99.83% (p=0.008 n=5)
+PlanCacheHitRate/workload=zipf1.1+oneshot25-10   206996.0 ± ∞ ¹   210.0 ± ∞ ¹   -99.90% (p=0.008 n=5)
+PlanCacheMiss-10                                    2.000 ± ∞ ¹   0.000 ± ∞ ¹  -100.00% (p=0.008 n=5)
+PlanCacheContention/g=1-10                          0.000 ± ∞ ¹   0.000 ± ∞ ¹         ~ (p=1.000 n=5) ²
+PlanCacheContention/g=8-10                          0.000 ± ∞ ¹   0.000 ± ∞ ¹         ~ (p=1.000 n=5) ²
+PlanCacheContention/g=64-10                         0.000 ± ∞ ¹   0.000 ± ∞ ¹         ~ (p=1.000 n=5) ²
+geomean                                                       ³                ?                      ³ ⁴
+¹ need >= 6 samples for confidence interval at level 0.95
+² all samples are equal
+³ summaries must be >0 to compute geomean
+⁴ ratios must be >0 to compute geomean

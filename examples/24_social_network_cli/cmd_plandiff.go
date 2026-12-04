@@ -465,6 +465,10 @@ func runPlandiffScenario(ctx context.Context, out io.Writer, s *plandiffScenario
 	writeTelemetry(out, s.name+".allocs.enabled", strconv.FormatUint(onCost.mallocs, 10))
 	writeTelemetry(out, s.name+".bytes.disabled", strconv.FormatUint(offCost.bytes, 10))
 	writeTelemetry(out, s.name+".bytes.enabled", strconv.FormatUint(onCost.bytes, 10))
+	// Which columnar / parallel machinery each arm's plan engaged, read from the
+	// persistent engagement counters (rmp #2123) during the allocation-sampled run.
+	writeEngagement(out, s.name+".disabled", offCost.engage)
+	writeEngagement(out, s.name+".enabled", onCost.engage)
 	return nil
 }
 
@@ -475,6 +479,7 @@ type plandiffCost struct {
 	elapsed time.Duration
 	mallocs uint64
 	bytes   uint64
+	engage  *engageProbe // engagement counters moved by the allocation-sampled run
 }
 
 // measurePlandiffRun times q on eng and, separately, samples its allocation cost.
@@ -491,17 +496,23 @@ func measurePlandiffRun(ctx context.Context, eng *cypher.Engine, q string, runs 
 	}
 	runtime.GC()
 	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	rows, err := drainRowCount(ctx, eng, q)
+	var rows int64
+	probe, err := withEngageProbe(func() error {
+		runtime.ReadMemStats(&before)
+		var derr error
+		rows, derr = drainRowCount(ctx, eng, q)
+		runtime.ReadMemStats(&after)
+		return derr
+	})
 	if err != nil {
 		return plandiffCost{}, err
 	}
-	runtime.ReadMemStats(&after)
 	return plandiffCost{
 		rows:    rows,
 		elapsed: elapsed,
 		mallocs: after.Mallocs - before.Mallocs,
 		bytes:   after.TotalAlloc - before.TotalAlloc,
+		engage:  probe,
 	}, nil
 }
 

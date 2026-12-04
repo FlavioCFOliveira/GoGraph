@@ -11,6 +11,7 @@ import (
 	"github.com/edsrzf/mmap-go"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
+	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
 // AccessPattern is the advisory hint given to the OS about the
@@ -68,7 +69,13 @@ type Reader struct {
 
 // Open mmaps path read-only, verifies the header and the tail CRC,
 // and returns a Reader pointing into the mapped region.
-func Open(path string) (*Reader, error) {
+func Open(path string) (r *Reader, err error) {
+	defer metrics.Time(metricOpen).Stop()
+	defer func() {
+		if err != nil {
+			metrics.IncCounter(metricOpenErrors, 1)
+		}
+	}()
 	// csrNoFollow: a csrfile adopted from an untrusted source (a tampered backup,
 	// a shared directory) whose entry is a symlink pointing outside would
 	// otherwise be mmapped and read (CWE-59, rmp #2580).
@@ -78,16 +85,19 @@ func Open(path string) (*Reader, error) {
 	}
 	mm, err := mmap.Map(f, mmap.RDONLY, 0)
 	if err != nil {
+		metrics.IncCounter(metricMmapRefused, 1)
 		_ = f.Close() // best-effort: already on error path, mmap err preserved
 		return nil, fmt.Errorf("csrfile: mmap: %w", err)
 	}
 	if len(mm) < HeaderSize+4 {
+		noteRejected(rejectHeaderTooShort)
 		_ = mm.Unmap() // best-effort: already on error path, header-size err preserved
 		_ = f.Close()  // best-effort: already on error path, header-size err preserved
 		return nil, ErrHeaderTooShort
 	}
 	h, err := DecodeHeader(mm)
 	if err != nil {
+		noteRejected(headerRejectClass(err))
 		_ = mm.Unmap() // best-effort: already on error path, decode err preserved
 		_ = f.Close()  // best-effort: already on error path, decode err preserved
 		return nil, err
@@ -101,6 +111,7 @@ func Open(path string) (*Reader, error) {
 	// hostile count/offset (including the 8*NEdges integer-overflow
 	// wrap) would make bindSlices read past the mmap region.
 	if err := h.validate(len(mm)); err != nil {
+		noteRejected(rejectHeaderInconsistent)
 		_ = mm.Unmap() // best-effort: already on error path, validate err preserved
 		_ = f.Close()  // best-effort: already on error path, validate err preserved
 		return nil, err
@@ -108,14 +119,16 @@ func Open(path string) (*Reader, error) {
 	gotCRC := binary.LittleEndian.Uint32(mm[h.TailCRCOffset:])
 	wantCRC := crc32.Update(0, castagnoli, mm[:h.TailCRCOffset])
 	if gotCRC != wantCRC {
+		noteRejected(rejectChecksum)
 		_ = mm.Unmap() // best-effort: already on error path, CRC-mismatch err preserved
 		_ = f.Close()  // best-effort: already on error path, CRC-mismatch err preserved
 		return nil, fmt.Errorf("%w: crc32c", ErrFileCorrupted)
 	}
 
-	r := &Reader{f: f, mm: mm, buf: mm, header: h}
+	r = &Reader{f: f, mm: mm, buf: mm, header: h}
 	r.bindSlices()
 	if err := r.validateCSRSemantics(); err != nil {
+		noteRejected(rejectSemantic)
 		_ = mm.Unmap() // best-effort: already on error path, semantic err preserved
 		_ = f.Close()  // best-effort: already on error path, semantic err preserved
 		return nil, err
@@ -132,10 +145,16 @@ func Open(path string) (*Reader, error) {
 // unexported, mirroring
 // [github.com/FlavioCFOliveira/GoGraph/store/wal.OpenWith]; production code
 // calls [Open].
-func OpenWith(fsys fs, path string) (*Reader, error) {
+func OpenWith(fsys fs, path string) (r *Reader, err error) {
 	if isOS(fsys) {
 		return Open(path)
 	}
+	defer metrics.Time(metricOpen).Stop()
+	defer func() {
+		if err != nil {
+			metrics.IncCounter(metricOpenErrors, 1)
+		}
+	}()
 	raw, err := fsys.ReadFile(path)
 	if err != nil {
 		return nil, err
@@ -161,23 +180,28 @@ func OpenWith(fsys fs, path string) (*Reader, error) {
 // trip the alignment assertion the production layout already guarantees.
 func openBytes(buf []byte) (*Reader, error) {
 	if len(buf) < HeaderSize+4 {
+		noteRejected(rejectHeaderTooShort)
 		return nil, ErrHeaderTooShort
 	}
 	h, err := DecodeHeader(buf)
 	if err != nil {
+		noteRejected(headerRejectClass(err))
 		return nil, err
 	}
 	if err := h.validate(len(buf)); err != nil {
+		noteRejected(rejectHeaderInconsistent)
 		return nil, err
 	}
 	gotCRC := binary.LittleEndian.Uint32(buf[h.TailCRCOffset:])
 	wantCRC := crc32.Update(0, castagnoli, buf[:h.TailCRCOffset])
 	if gotCRC != wantCRC {
+		noteRejected(rejectChecksum)
 		return nil, fmt.Errorf("%w: crc32c", ErrFileCorrupted)
 	}
 	r := &Reader{buf: buf, header: h}
 	r.bindSlices()
 	if err := r.validateCSRSemantics(); err != nil {
+		noteRejected(rejectSemantic)
 		return nil, err
 	}
 	return r, nil
@@ -368,7 +392,13 @@ func (r *Reader) WeightsFloat64() ([]float64, bool) {
 // a concurrent [Reader.Close] (which would otherwise unmap the region
 // the madvise syscall is about to touch). It returns [ErrReaderClosed]
 // if the Reader is already closed. Safe for concurrent use.
-func (r *Reader) SetHint(pattern AccessPattern) error {
+func (r *Reader) SetHint(pattern AccessPattern) (err error) {
+	noteHint(pattern)
+	defer func() {
+		if err != nil {
+			metrics.IncCounter(metricHintErrors, 1)
+		}
+	}()
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	if r.buf == nil {
@@ -377,7 +407,10 @@ func (r *Reader) SetHint(pattern AccessPattern) error {
 	// A byte-backed Reader (the in-memory DST backend) has no mmap to
 	// advise: madvise is meaningless on a heap buffer, so the hint is a
 	// no-op there, exactly as it already is on platforms without madvise.
+	// It is counted, because a run on that backend otherwise looks exactly
+	// like one whose hints reached the kernel (rmp #2478).
 	if r.mm == nil {
+		metrics.IncCounter(metricHintSkipped, 1)
 		return nil
 	}
 	return r.setHint(pattern)

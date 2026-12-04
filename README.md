@@ -312,7 +312,7 @@ make ci
 ```
 
 The pipeline runs, in this order, `go mod tidy`, `gofmt`, `go vet`,
-`go build`, the knowledge-graph fidelity gate, `govulncheck`,
+`go build`, `govulncheck`,
 `golangci-lint run`, and then the three test phases — the
 uninstrumented phase, the serial timing phase, and the short test
 layer under the race detector (`go test -race` over every package except

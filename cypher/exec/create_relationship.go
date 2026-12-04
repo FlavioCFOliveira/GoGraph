@@ -23,9 +23,11 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/temporalprop"
 )
 
 // CreateRelationship creates a new directed edge per input row between two
@@ -42,7 +44,7 @@ type CreateRelationship struct {
 	endVar      string
 	relVar      string
 	relType     string
-	propsRaw    string
+	propsMap    ast.Expression
 	props       []propLiteral
 
 	// pull receives every child Next call of this operator (see nextRow), so the
@@ -55,24 +57,27 @@ type CreateRelationship struct {
 // startVar and endVar are the variable names (column indices are looked up in
 // schema) of the source and destination nodes. relVar is the variable name
 // bound to the new relationship (may be empty). relType is the relationship
-// type label. properties is the opaque literal property-map string. schema
-// maps currently bound variable names to their column indices.
+// type label. properties is the parsed property map: nil when absent, a
+// *ast.MapLiteral, or a *ast.Parameter for a whole-map parameter (resolved by
+// [CreateRelationship.WithParams]). schema maps currently bound variable names
+// to their column indices.
 func NewCreateRelationship(
-	startVar, endVar, relVar, relType, properties string,
+	startVar, endVar, relVar, relType string,
+	properties ast.Expression,
 	schema map[string]int,
 	child Operator,
 	mutator GraphMutator,
 ) (*CreateRelationship, error) {
-	props, err := parsePropLiteral(properties)
+	props, err := propMapDeferred(properties)
 	if err != nil {
-		return nil, fmt.Errorf("exec: CreateRelationship: parse properties %q: %w", properties, err)
+		return nil, fmt.Errorf("exec: CreateRelationship: parse properties %q: %w", propMapText(properties), err)
 	}
 	return &CreateRelationship{
 		startVar: startVar,
 		endVar:   endVar,
 		relVar:   relVar,
 		relType:  relType,
-		propsRaw: properties,
+		propsMap: properties,
 		props:    props,
 		schema:   schema,
 		child:    child,
@@ -86,15 +91,15 @@ func (op *CreateRelationship) WithPropsEvalFn(fn PropsEvalFn) *CreateRelationshi
 	return op
 }
 
-// WithParams re-parses the property map with the supplied query parameters for
-// $name substitution. Returns op for chaining.
+// WithParams re-resolves the property map with the supplied query parameters
+// for $name substitution. Returns op for chaining.
 func (op *CreateRelationship) WithParams(params map[string]expr.Value) (*CreateRelationship, error) {
 	if len(params) == 0 {
 		return op, nil
 	}
-	props, err := parsePropLiteralWithParams(op.propsRaw, params)
+	props, err := propMapWithParams(op.propsMap, params, false)
 	if err != nil {
-		return nil, fmt.Errorf("exec: CreateRelationship: parse properties %q: %w", op.propsRaw, err)
+		return nil, fmt.Errorf("exec: CreateRelationship: parse properties %q: %w", propMapText(op.propsMap), err)
 	}
 	op.props = props
 	return op, nil
@@ -302,9 +307,8 @@ func (op *CreateRelationship) Close() error {
 }
 
 // lpgPropToExprBinding converts an [lpg.PropertyValue] into the
-// corresponding [expr.Value] for a row-binding payload. It mirrors the
-// SOH-tagged temporal decoding handled by cypher/api.go's
-// lpgPropToExpr / decodeTemporalString — duplicated here so the
+// corresponding [expr.Value] for a row-binding payload. It mirrors
+// cypher/api.go's lpgPropToExpr — duplicated here so the
 // CreateRelationship operator can populate the RelationshipValue.
 // Properties map without importing the cypher package (which would
 // be a cycle).
@@ -312,10 +316,15 @@ func lpgPropToExprBinding(pv lpg.PropertyValue) (expr.Value, bool) {
 	switch pv.Kind() {
 	case lpg.PropString:
 		if s, ok := pv.String(); ok {
-			if v, decoded := decodeTemporalBinding(s); decoded {
-				return v, true
-			}
 			return expr.StringValue(s), true
+		}
+	case lpg.PropTemporal:
+		if t, ok := pv.Temporal(); ok {
+			return temporalprop.ToExpr(t), true
+		}
+	case lpg.PropPoint:
+		if p, ok := pv.Point(); ok {
+			return expr.PointValue{SRID: p.SRID, X: p.X, Y: p.Y, Z: p.Z}, true
 		}
 	case lpg.PropInt64:
 		if i, ok := pv.Int64(); ok {
@@ -360,43 +369,4 @@ func exprMapFromLPGProps(raw map[string]lpg.PropertyValue) expr.MapValue {
 		}
 	}
 	return out
-}
-
-// decodeTemporalBinding mirrors cypher/api.go's decodeTemporalString:
-// recognises the SOH-range tag introduced by
-// cypher/exec/temporal_literal.go and returns the matching temporal
-// Value. Returns (nil, false) when s does not start with a recognised
-// tag byte.
-func decodeTemporalBinding(s string) (expr.Value, bool) {
-	if len(s) < 2 {
-		return nil, false
-	}
-	body := s[1:]
-	switch s[0] {
-	case 0x01:
-		if v, err := expr.ParseDate(body); err == nil {
-			return v, true
-		}
-	case 0x02:
-		if v, err := expr.ParseLocalDateTime(body); err == nil {
-			return v, true
-		}
-	case 0x03:
-		if v, err := expr.ParseDateTime(body); err == nil {
-			return v, true
-		}
-	case 0x04:
-		if v, err := expr.ParseLocalTime(body); err == nil {
-			return v, true
-		}
-	case 0x05:
-		if v, err := expr.ParseTime(body); err == nil {
-			return v, true
-		}
-	case 0x06:
-		if v, err := expr.ParseDuration(body); err == nil {
-			return v, true
-		}
-	}
-	return nil, false
 }

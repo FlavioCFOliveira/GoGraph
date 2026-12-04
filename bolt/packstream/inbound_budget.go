@@ -3,6 +3,8 @@ package packstream
 import (
 	"errors"
 	"sync/atomic"
+
+	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
 // inboundReserveChunk is the granularity at which a [Decoder] draws from a
@@ -42,12 +44,31 @@ type InboundBudget struct {
 	remaining atomic.Int64 // bytes currently available in the shared pool
 }
 
+// Utilisation gauges of an enabled budget (rmp #2201), in bytes: in_use is
+// limit − remaining after the reservation or release that published it, and
+// capacity is the ceiling, published once when the budget is constructed (it
+// never changes, and publishing it per operation doubled the measured cost of a
+// reserve/release pair). A disabled budget publishes nothing. Process-wide: with
+// several Servers in one process the most recent writer's values are shown.
+const (
+	metricInboundInUse    = "bolt.packstream.inbound_budget.in_use"
+	metricInboundCapacity = "bolt.packstream.inbound_budget.capacity"
+)
+
+// publish records the budget's in-use bytes from the pool level an operation
+// just produced.
+func (b *InboundBudget) publish(remaining int64) {
+	metrics.SetGauge(metricInboundInUse, float64(b.limit-remaining))
+}
+
 // NewInboundBudget returns a budget with the given ceiling in bytes. A value
 // <= 0 disables the ceiling (the returned budget is a permanent no-op).
 func NewInboundBudget(limit int64) *InboundBudget {
 	b := &InboundBudget{limit: limit}
 	if limit > 0 {
 		b.remaining.Store(limit)
+		metrics.SetGauge(metricInboundCapacity, float64(limit))
+		b.publish(limit)
 	}
 	return b
 }
@@ -68,6 +89,7 @@ func (b *InboundBudget) tryReserve(n int64) bool {
 			return false
 		}
 		if b.remaining.CompareAndSwap(cur, cur-n) {
+			b.publish(cur - n)
 			return true
 		}
 	}
@@ -78,7 +100,7 @@ func (b *InboundBudget) release(n int64) {
 	if !b.enabled() || n <= 0 {
 		return
 	}
-	b.remaining.Add(n)
+	b.publish(b.remaining.Add(n))
 }
 
 // Enabled reports whether the budget imposes a ceiling. A nil *InboundBudget, or

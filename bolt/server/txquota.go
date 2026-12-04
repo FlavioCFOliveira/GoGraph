@@ -3,6 +3,8 @@ package server
 import (
 	"fmt"
 	"sync"
+
+	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
 // txQuota caps how many explicit transactions one authenticated principal may
@@ -47,6 +49,27 @@ type txQuota struct {
 	open  map[string]int
 	mu    sync.Mutex
 	limit int
+	total int // slots held across every principal; guarded by mu
+}
+
+// Utilisation gauges of the per-principal transaction quota (rmp #2201),
+// published after every acquire and release of an enabled quota:
+// in_use is the slots held across all principals, principals the number of
+// principals holding at least one, and limit the per-principal bound. They are
+// process-wide; with several Servers in one process the most recent writer's
+// values are shown.
+const (
+	metricTxQuotaInUse      = "bolt.server.tx.quota.in_use"
+	metricTxQuotaPrincipals = "bolt.server.tx.quota.principals"
+	metricTxQuotaLimit      = "bolt.server.tx.quota.limit"
+)
+
+// publish records the quota's utilisation gauges. It is called after mu is
+// released, with the values read under it.
+func (q *txQuota) publish(total, principals int) {
+	metrics.SetGauge(metricTxQuotaInUse, float64(total))
+	metrics.SetGauge(metricTxQuotaPrincipals, float64(principals))
+	metrics.SetGauge(metricTxQuotaLimit, float64(q.limit))
 }
 
 // newTxQuota returns a quota enforcing limit concurrently-open transactions per
@@ -81,11 +104,15 @@ func (q *txQuota) acquire(principal string) error {
 		return nil
 	}
 	q.mu.Lock()
-	defer q.mu.Unlock()
 	if q.open[principal] >= q.limit {
+		q.mu.Unlock()
 		return &errTxQuotaExceeded{principal: principal, limit: q.limit}
 	}
 	q.open[principal]++
+	q.total++
+	total, principals := q.total, len(q.open)
+	q.mu.Unlock()
+	q.publish(total, principals)
 	return nil
 }
 
@@ -98,13 +125,21 @@ func (q *txQuota) release(principal string) {
 		return
 	}
 	q.mu.Lock()
-	defer q.mu.Unlock()
 	n := q.open[principal]
-	if n <= 1 {
-		delete(q.open, principal)
+	switch n {
+	case 0:
+		// Idempotent teardown of a principal holding nothing: no slot returns.
+		q.mu.Unlock()
 		return
+	case 1:
+		delete(q.open, principal)
+	default:
+		q.open[principal] = n - 1
 	}
-	q.open[principal] = n - 1
+	q.total--
+	total, principals := q.total, len(q.open)
+	q.mu.Unlock()
+	q.publish(total, principals)
 }
 
 // openFor reports how many transactions principal currently holds. It exists for

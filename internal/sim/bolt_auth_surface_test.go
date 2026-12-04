@@ -112,18 +112,19 @@ func cleanAuthEvidence() BoltAuthEvidence {
 	// message must name (see [BoltAuthArm.WantStateInMessage]).
 	type refusal struct{ code, state string }
 	refusals := map[string]refusal{
-		"logon-wrong-password":         {authCodeUnauthorized, ""},
-		"hello-inline-wrong-password":  {authCodeUnauthorized, ""},
-		"logon-unknown-scheme":         {authCodeProviderFailed, ""},
-		"run-before-logon":             {authCodeRequestInvalid, "state AUTHENTICATION"},
-		"logoff-then-run":              {authCodeRequestInvalid, "state READY"},
-		"commit-after-logoff":          {authCodeRequestInvalid, "state TX_READY"},
-		"rollback-after-logoff":        {authCodeRequestInvalid, "state TX_READY"},
-		"reauth-wrong-password":        {authCodeUnauthorized, ""},
-		"route-after-logoff":           {authCodeRequestInvalid, "state READY"},
-		"logoff-in-tx-streaming":       {authCodeRequestInvalid, "state TX_STREAMING"},
-		"reset-after-logoff-open-tx":   {authCodeRequestInvalid, "state NEGOTIATION"},
-		"second-message-after-refusal": {authCodeRequestInvalid, "state FAILED"},
+		"logon-wrong-password":            {authCodeUnauthorized, ""},
+		"hello-inline-wrong-password":     {authCodeUnauthorized, ""},
+		"logon-unknown-scheme":            {authCodeProviderFailed, ""},
+		"run-before-logon":                {authCodeRequestInvalid, "state AUTHENTICATION"},
+		"logoff-then-run":                 {authCodeRequestInvalid, "state AUTHENTICATION"},
+		"commit-after-logoff":             {authCodeRequestInvalid, "state TX_READY"},
+		"rollback-after-logoff":           {authCodeRequestInvalid, "state TX_READY"},
+		"reauth-wrong-password":           {authCodeUnauthorized, ""},
+		"reauth-wrong-password-no-logoff": {authCodeRequestInvalid, "state READY"},
+		"route-after-logoff":              {authCodeRequestInvalid, "state AUTHENTICATION"},
+		"logoff-in-tx-streaming":          {authCodeRequestInvalid, "state TX_STREAMING"},
+		"reset-after-logoff-open-tx":      {authCodeRequestInvalid, "state READY"},
+		"second-message-after-refusal":    {authCodeRequestInvalid, "state FAILED"},
 	}
 	ev := BoltAuthEvidence{Seed: 1}
 	var frames, bytes uint64

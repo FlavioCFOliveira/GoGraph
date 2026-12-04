@@ -174,6 +174,7 @@ func TestIndexCommitState_PeerRollbackDoesNotPolluteIndex(t *testing.T) {
 // index converges to the committed state, which is what a rolled-back peer used
 // to break for good.
 func TestIndexCommitState_ConcurrentChurnNeverDiverges(t *testing.T) {
+	t.Parallel()
 	const (
 		nodes   = 64
 		keys    = 8
@@ -292,6 +293,7 @@ func TestIndexCommitState_ConcurrentChurnNeverDiverges(t *testing.T) {
 // created nodes of every writer, and asserts at every quiescent point that every
 // key's seek equals its scan (rmp #2931 audit, F3).
 func TestIndexCommitState_ConcurrentCreateChurnNeverDiverges(t *testing.T) {
+	t.Parallel()
 	const (
 		keys    = 8
 		writers = 6

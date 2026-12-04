@@ -82,12 +82,15 @@ type checkResult struct {
 //   - 30/37 — after #2721 accepted EXPLAIN and PROFILE as statement prefixes in the
 //     ANTLR grammar and published the captured plan in the terminal SUCCESS metadata,
 //     so ResultSummary.Plan() and Profile() are populated.
+//   - 31/37 — after #2200 decoded inbound temporal Structs into expr temporals before
+//     binding, so a temporal PARAMETER round-trips.
+//   - 32/37 — after #2048 added the POINT type and decoded inbound Point2D/Point3D
+//     Structs into expr.PointValue, so a Point2D PARAMETER round-trips.
 //
-// The 6 remaining failures and 1 degraded result, each a known gap with a cause:
+// The 4 remaining failures and 1 degraded result, each a known gap with a cause:
 //
-//   - temporal / Point2D / []byte PARAMETER round-trips — cypher.BindParams rejects
-//     packstream.Struct and []uint8. Inbound temporal and spatial parameters are simply
-//     not implemented; outbound temporals already work (#2189 left them untouched).
+//   - []byte PARAMETER round-trip — cypher.BindParams rejects []uint8: Bolt Bytes
+//     has no expr value kind.
 //   - ResultSummary.StatementType — the server never sends the `type` metadata field.
 //   - SHOW TRANSACTIONS — the DDL parser has no SHOW TRANSACTIONS form (the operator
 //     API added in #2176 is reachable another way).
@@ -106,7 +109,7 @@ type checkResult struct {
 //     nothing, which is the property that matters.
 //
 // Raise this whenever a check is fixed. Never lower it.
-const compatPassFloor = 30
+const compatPassFloor = 32
 
 // runCheck evaluates one check, converting a panic into a FAIL so a driver-side panic
 // (which the audit hit on ResultSummary.Database().Name()) is a recorded incompatibility
@@ -588,10 +591,25 @@ func TestDriverCompatibility(t *testing.T) {
 	})
 
 	add("temporal parameter round-trip", func() (checkStatus, string) {
-		if err := writeParams(`RETURN $d AS d`, map[string]any{
-			"d": neo4j.Date(time.Date(2026, 7, 26, 0, 0, 0, 0, time.UTC)),
-		}); err != nil {
+		var rec *neo4j.Record
+		err := withSession(neo4j.SessionConfig{}, func(s neo4j.SessionWithContext) error {
+			res, rerr := s.Run(ctx, `RETURN $d AS d, $d = date('2026-07-26') AS eq`, map[string]any{
+				"d": neo4j.Date(time.Date(2026, 7, 26, 0, 0, 0, 0, time.UTC)),
+			})
+			if rerr != nil {
+				return rerr
+			}
+			rec, rerr = res.Single(ctx)
+			return rerr
+		})
+		if err != nil {
 			return fail("%v", err)
+		}
+		if eq, _ := rec.Get("eq"); eq != true {
+			return fail("$d = date('2026-07-26') is %v", eq)
+		}
+		if d, _ := rec.Get("d"); !isDate(d, "2026-07-26") {
+			return fail("read back %T %v", d, d)
 		}
 		return pass("ok")
 	})
@@ -714,4 +732,10 @@ func TestDriverCompatibility(t *testing.T) {
 		t.Logf("NOTE: %d checks now pass, above the floor of %d — raise compatPassFloor to %d "+
 			"so the win is locked in", passed, compatPassFloor, passed)
 	}
+}
+
+// isDate reports whether v is a driver Date on the calendar day ymd.
+func isDate(v any, ymd string) bool {
+	d, ok := v.(neo4j.Date)
+	return ok && d.Time().Format("2006-01-02") == ymd
 }

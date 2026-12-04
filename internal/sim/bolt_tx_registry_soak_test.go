@@ -182,9 +182,11 @@ func TestBoltTxRegistry_QuotaChurn(t *testing.T) {
 		if err := clearTxReadDeadline(over); err != nil {
 			t.Fatalf("round %d: %v", round, err)
 		}
-		// A refused BEGIN leaves the session READY (rmp #2561), so `over` is reusable
-		// as-is next round; a session that had been moved to FAILED would need a RESET
-		// and this loop would fail on the round after.
+		// A refused BEGIN moves the session to FAILED (rmp #3187), so `over` sends the
+		// one RESET the protocol prescribes before it is reused next round.
+		if rerr := soakReset(over); rerr != nil {
+			t.Fatalf("round %d: the refused connection could not RESET: %v", round, rerr)
+		}
 
 		// Release every slot through the idle reaper, and require the registry to
 		// drain completely before the next round begins.

@@ -358,26 +358,67 @@ func ScenarioCounterDecls() []ScenarioCounterDecl {
 	}
 }
 
-// csrFilePublishFaultDecl declares the ST4 csrfile-publish arm METRICS-BLIND.
+// csrFilePublishFaultDecl declares the ST4 csrfile-publish arm.
 //
-// This is the honest reading of a measurement, not a gap in the sweep. store/
-// csrfile contains no reference to internal/metrics at all, and a full driven run
-// of the scenario across its six fixture seeds emitted ZERO metric names of any
-// kind — counters and latency observations alike. The atomic publish protocol
-// (tmp write -> fsync -> rename -> parent-dir fsync) is entirely unobserved, so
-// there is no counter that could prove the ENOSPC bound or the armed Sync fault
-// was reached, and inventing one from a neighbouring layer would be exactly the
-// non-unique declaration rmp #2471 warns against.
+// Until rmp #2532 this arm was declared METRICS-BLIND: store/csrfile emitted no
+// metric, and a driven run produced none. csrfile now names the publish step a
+// failed publish stopped at, the validation class an opened image was refused
+// under, and the access-hint path. Every name below was OBSERVED by driving the
+// scenario with the recording sink across seeds 0xC5F11E00 and 1..5; the counts
+// were identical on every seed (truncate=3, sync=1, header_too_short=5,
+// header_inconsistent=15, SetHint.skipped=27).
 //
-// What IS asserted is the blindness itself: no name under "store." may be emitted
-// during the arm. That turns "we declared nothing" from a vacuous pass into a
-// falsifiable claim — the day csrfile gains a counter, this declaration fails and
-// must be replaced by the real name.
+// All four are UNIQUE to the path: csrfile is the only emitter of the
+// store.csrfile namespace, and within it a failure step is counted only on that
+// step's error return, a rejection class only on that validation's refusal, and
+// SetHint.skipped only on a byte-backed reader. The floors are structural:
+//
+//   - truncate >= 3: three publishes run under an ENOSPC bound — the republish
+//     of part (a), the first publish of part 2, and the drawn-weight-kind arm of
+//     part 4 — and each grows its temp file with Truncate, which is where the
+//     bound bites;
+//   - sync >= 1: part (b) arms exactly one Sync fault on the temp file's fsync;
+//   - header_too_short >= 1 and header_inconsistent >= 1: the truncation battery
+//     cuts published images both below and above the header, and the reader must
+//     refuse each cut with its sentinel; one of each is the least the battery's
+//     two regimes produce;
+//   - SetHint.skipped >= 1: the access matrix hints a live byte-backed reader,
+//     which has no mapping to advise — the very skip rmp #2478 found invisible.
 func csrFilePublishFaultDecl() ScenarioCounterDecl {
 	return ScenarioCounterDecl{
-		Scenario:    ScenarioCSRFilePublishFault,
-		BlindReason: "store/csrfile emits no metric: the atomic publish protocol is unobserved, so no counter can witness the ENOSPC bound or the armed Sync fault",
-		BlindPrefix: "store.",
+		Scenario: ScenarioCSRFilePublishFault,
+		Required: []RequiredCounter{
+			{
+				Name:       `store.csrfile.WriteToFile.failures{step="truncate"}`,
+				Why:        "each ENOSPC-bounded publish failed growing its temp file, before the rename",
+				Min:        3,
+				Uniqueness: CounterUniqueToPath,
+			},
+			{
+				Name:       `store.csrfile.WriteToFile.failures{step="sync"}`,
+				Why:        "the armed one-shot Sync fault hit the temp file's fsync, before the rename",
+				Min:        1,
+				Uniqueness: CounterUniqueToPath,
+			},
+			{
+				Name:       `store.csrfile.Open.rejected{class="header_too_short"}`,
+				Why:        "the truncation battery cut an image below the header and the reader refused it",
+				Min:        1,
+				Uniqueness: CounterUniqueToPath,
+			},
+			{
+				Name:       `store.csrfile.Open.rejected{class="header_inconsistent"}`,
+				Why:        "the truncation battery cut an image past the header and the layout check refused it",
+				Min:        1,
+				Uniqueness: CounterUniqueToPath,
+			},
+			{
+				Name:       "store.csrfile.SetHint.skipped",
+				Why:        "the access matrix hinted a byte-backed reader, whose hint has no mapping to reach",
+				Min:        1,
+				Uniqueness: CounterUniqueToPath,
+			},
+		},
 	}
 }
 

@@ -29,6 +29,7 @@ package sim
 import (
 	"context"
 	"fmt"
+	"math"
 
 	"github.com/FlavioCFOliveira/GoGraph/bolt/proto"
 )
@@ -144,6 +145,19 @@ func txWriterOp(client *WireClient, seed *Seed, uniq uint64, op int, contended b
 		markers = append(markers, fmt.Sprintf("tx-c%d-o%d-m%d-%d", uniq, op, i, seed.Uint64N(1<<32)))
 	}
 
+	// History recording (rmp #3034): the read-modify-write's call instant and,
+	// once its read has returned, the value it read. Only a contended
+	// transaction touches a counter, so only it is recorded.
+	recording := contended && c.clock != nil
+	var (
+		call     int64
+		haveRead bool
+		readV    int64
+	)
+	if recording {
+		call = c.tick()
+	}
+
 	refuse := func(outcome txOutcome) {
 		switch outcome {
 		case txOutcomeConflicted:
@@ -154,6 +168,13 @@ func txWriterOp(client *WireClient, seed *Seed, uniq uint64, op int, contended b
 			wl.txFailed++
 		case txOutcomeAmbiguous:
 			wl.txAmbiguous++
+			// The connection died after the read: the write may or may not
+			// have committed, so the operation stays in the history with an
+			// open return and compare-and-set semantics.
+			if recording && haveRead {
+				wl.record(CounterOp{Counter: counter, RMW: true, Read: readV, Write: readV + 1,
+					Ambiguous: true, Call: call, Return: math.MaxInt64})
+			}
 		case txOutcomeCommitted:
 			// unreachable; committed transactions take the success path below.
 		}
@@ -182,6 +203,7 @@ func txWriterOp(client *WireClient, seed *Seed, uniq uint64, op int, contended b
 			}
 			return stop
 		}
+		haveRead, readV = true, v
 		if outcome, stop := txStatement(client, tmplWireCounterSet,
 			map[string]any{"name": space.name(counter), "v": v + 1}); outcome != txOutcomeCommitted {
 			refuse(outcome)
@@ -223,6 +245,10 @@ func txWriterOp(client *WireClient, seed *Seed, uniq uint64, op int, contended b
 		c.ackedCreates.Add(int64(len(markers)))
 		if contended && wl.contendedAcked != nil {
 			wl.contendedAcked[counter]++
+		}
+		if recording {
+			wl.record(CounterOp{Counter: counter, RMW: true, Read: readV, Write: readV + 1,
+				Call: call, Return: c.tick()})
 		}
 		return false
 	case txOutcomeConflicted, txOutcomeFailed:
@@ -373,20 +399,44 @@ func verifyTxQuiescence(srv *SimServer, acked, refused []string, space counterSp
 			phantom++
 		}
 	}
-	finals = make([]int64, space.n)
+	finals, err = readCounterValues(c, space)
+	if err != nil {
+		return 0, 0, nil, err
+	}
+	return missing, phantom, finals, nil
+}
+
+// readCounterValues reads every counter of space over c. A counter with no node
+// (or an unexpected result shape) reads 0.
+func readCounterValues(c *WireClient, space counterSpace) ([]int64, error) {
+	vals := make([]int64, space.n)
 	for k := 0; k < space.n; k++ {
 		if _, err := c.Run(tmplWireCounterRead, map[string]any{"name": space.name(k)}); err != nil {
-			return 0, 0, nil, err
+			return nil, err
 		}
 		records, _, err := c.PullAll()
 		if err != nil {
-			return 0, 0, nil, err
+			return nil, err
 		}
 		if len(records) == 1 && len(records[0].Data) == 1 {
 			if v, ok := records[0].Data[0].(int64); ok {
-				finals[k] = v
+				vals[k] = v
 			}
 		}
 	}
-	return missing, phantom, finals, nil
+	return vals, nil
+}
+
+// readContendedCounters reads every counter of space over a fresh connection:
+// the state a recorded history starts from (rmp #3034).
+func readContendedCounters(srv *SimServer, space counterSpace) ([]int64, error) {
+	c, err := srv.Dial()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = c.Close() }()
+	if err := c.Connect(context.Background()); err != nil {
+		return nil, err
+	}
+	return readCounterValues(c, space)
 }

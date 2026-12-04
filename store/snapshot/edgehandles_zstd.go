@@ -1,8 +1,8 @@
 package snapshot
 
-// edgehandles_zstd.go — the zstd stream of edgehandles.bin format version 2
-// (rmp #3138): the pooled encoder the writer compresses the record stream with,
-// and the bounded payload reader both loaders decode it through.
+// edgehandles_zstd.go — the zstd stream of edgehandles.bin format versions 2
+// and 3 (rmp #3138, #3153): the pooled encoder the writer compresses the payload
+// with, and the bounded payload reader both loaders decode it through.
 
 import (
 	"bufio"
@@ -12,6 +12,8 @@ import (
 	"sync"
 
 	"github.com/klauspost/compress/zstd"
+
+	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
 // edgeHandlesZstdWindow is the zstd window of the version-2 stream: the
@@ -41,10 +43,12 @@ var edgeHandlesEncoders sync.Pool
 // getEdgeHandlesEncoder returns a pooled encoder reset to write to w with the
 // given frame content size, or a new one.
 func getEdgeHandlesEncoder(w io.Writer, contentSize int64) (*zstd.Encoder, error) {
+	metrics.IncCounter("store.pool.edge_handles_encoders.get", 1)
 	if enc, ok := edgeHandlesEncoders.Get().(*zstd.Encoder); ok {
 		enc.ResetContentSize(w, contentSize)
 		return enc, nil
 	}
+	metrics.IncCounter("store.pool.edge_handles_encoders.new", 1)
 	enc, err := zstd.NewWriter(nil,
 		zstd.WithEncoderLevel(zstd.SpeedFastest),
 		zstd.WithEncoderConcurrency(1),
@@ -61,6 +65,7 @@ func getEdgeHandlesEncoder(w io.Writer, contentSize int64) (*zstd.Encoder, error
 // the pool.
 func putEdgeHandlesEncoder(enc *zstd.Encoder) {
 	enc.Reset(nil)
+	metrics.IncCounter("store.pool.edge_handles_encoders.put", 1)
 	edgeHandlesEncoders.Put(enc)
 }
 
@@ -69,9 +74,10 @@ func putEdgeHandlesEncoder(enc *zstd.Encoder) {
 // length, and the buffered reader the record reader consumes. It is used by one
 // goroutine between [getEdgeHandlesDecoder] and [edgeHandlesPayload.release].
 type edgeHandlesDecoder struct {
-	dec *zstd.Decoder
-	br  *bufio.Reader
-	lim io.LimitedReader
+	dec    *zstd.Decoder
+	br     *bufio.Reader
+	lim    io.LimitedReader
+	groups ehGroupReader // the row-group reader of a version-3 payload
 }
 
 // edgeHandlesDecoders pools [edgeHandlesDecoder] values. The pool is safe for
@@ -82,8 +88,10 @@ var edgeHandlesDecoders sync.Pool
 // getEdgeHandlesDecoder returns a pooled decoder reset to decode src, its
 // output limited to payloadLen bytes, or a new one.
 func getEdgeHandlesDecoder(src io.Reader, payloadLen uint64) (*edgeHandlesDecoder, error) {
+	metrics.IncCounter("store.pool.edge_handles_decoders.get", 1)
 	d, ok := edgeHandlesDecoders.Get().(*edgeHandlesDecoder)
 	if !ok {
+		metrics.IncCounter("store.pool.edge_handles_decoders.new", 1)
 		dec, err := zstd.NewReader(nil,
 			zstd.WithDecoderConcurrency(1),
 			zstd.WithDecoderMaxWindow(edgeHandlesZstdWindow),
@@ -120,19 +128,38 @@ func putEdgeHandlesDecoder(d *edgeHandlesDecoder) {
 	_ = d.dec.Reset(nil)
 	d.lim = io.LimitedReader{}
 	d.br.Reset(nil)
+	d.groups.release()
+	metrics.IncCounter("store.pool.edge_handles_decoders.put", 1)
 	edgeHandlesDecoders.Put(d)
 }
 
 // edgeHandlesPayload is the record stream of an edgehandles.bin file after its
 // header: the file reader itself for version 1, the bounded decoded stream for
-// version 2. Records are read from r; finish checks the end of the stream and
-// release returns pooled state. It is used by one goroutine.
+// versions 2 and 3. Records are read with next; finish checks the end of the
+// stream and release returns pooled state. It is used by one goroutine.
 type edgeHandlesPayload struct {
 	r   *bufio.Reader
 	dec *edgeHandlesDecoder // nil for version 1
+	// groups reads the row groups of a version-3 payload; nil for the row
+	// layout of versions 1 and 2, which labels and keys index.
+	groups       *ehGroupReader
+	labels, keys []string
+	scratch      []byte
+	// legacyTags reports a file older than [edgeHandlesFormatVersionTemporal], whose
+	// tagged temporal strings are converted on decode (rmp #3186).
+	legacyTags bool
 }
 
-// finish verifies, after the last record, that the version-2 payload held
+// next reads the next record into row, reusing its storage.
+func (p *edgeHandlesPayload) next(row *edgeHandleRow) error {
+	if p.groups != nil {
+		return p.groups.next(p.r, row)
+	}
+	return readEdgeHandleRow(p.r, p.labels, p.keys, p.legacyTags, row, &p.scratch)
+}
+
+// finish verifies, after the last record, that a version-3 payload's last row
+// group ended with it, and that a version-2 or version-3 payload held
 // exactly the declared bytes and that the zstd stream ends there: no payload
 // byte left unread, no decoded byte past the declared length (a decompression
 // bomb), and a frame that closes cleanly with a matching content checksum. It
@@ -140,6 +167,11 @@ type edgeHandlesPayload struct {
 func (p *edgeHandlesPayload) finish() error {
 	if p.dec == nil {
 		return nil
+	}
+	if p.groups != nil {
+		if err := p.groups.finish(); err != nil {
+			return err
+		}
 	}
 	if left := p.dec.lim.N + int64(p.r.Buffered()); left != 0 {
 		return fmt.Errorf("%d declared payload bytes past the last record", left)
@@ -165,7 +197,7 @@ func (p *edgeHandlesPayload) release() {
 		putEdgeHandlesDecoder(p.dec)
 		p.dec = nil
 	}
-	p.r = nil
+	p.r, p.groups, p.labels, p.keys, p.scratch = nil, nil, nil, nil, nil
 }
 
 // byteCountWriter counts the bytes written through it to w.

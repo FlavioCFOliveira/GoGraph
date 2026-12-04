@@ -349,7 +349,13 @@ func (t *translator) multiQuery(mq *ast.MultiQuery) (LogicalPlan, error) {
 //  4. RETURN wraps in Projection + ProduceResults.
 func (t *translator) singleQuery(q *ast.SingleQuery) (LogicalPlan, error) {
 	// Start with a nil base; the first scan clause sets it.
-	var plan LogicalPlan
+	return t.singleQueryFrom(q, nil)
+}
+
+// singleQueryFrom is [translator.singleQuery] over an existing base plan: the
+// first clause reads from plan rather than from nothing. A CALL { … } body is
+// translated this way, over the Argument leaf that carries the outer row.
+func (t *translator) singleQueryFrom(q *ast.SingleQuery, plan LogicalPlan) (LogicalPlan, error) {
 
 	// For parser-generated MultiPartQ queries, q.LeadingCountSet is true and
 	// q.ReadingClauses already contains both the reading clauses and the WITH
@@ -439,6 +445,8 @@ func positionFromNode(n ast.Node) ast.Position {
 		return v.Pos
 	case *ast.Call:
 		return v.Pos
+	case *ast.CallSubquery:
+		return v.Pos
 	case *ast.Create:
 		return v.Pos
 	case *ast.Merge:
@@ -490,6 +498,8 @@ func (t *translator) readingClause(rc ast.ReadingClause, child LogicalPlan) (Log
 		return t.withClause(v, child)
 	case *ast.Call:
 		return t.callClause(v, child)
+	case *ast.CallSubquery:
+		return t.callSubqueryClause(v, child)
 	case *ast.Return:
 		return t.returnClause(v, child)
 	default:
@@ -558,6 +568,68 @@ func (t *translator) callClause(c *ast.Call, child LogicalPlan) (LogicalPlan, er
 	return pc, nil
 }
 
+// callSubqueryClause translates a CALL { … } inline subquery (rmp #2046) into a
+// [CallSubquery] over child.
+//
+// Every branch of the body is translated over its own [Argument] leaf carrying
+// the variables live at the call site, so the branch's importing WITH — a plain
+// WITH over that Argument — projects exactly the imported variables and drops
+// the rest. A branch with no importing WITH sees no outer variable at all (Neo4j
+// Cypher 5 manual: outer variables "must be imported explicitly"), so an
+// item-less [Projection] is placed over its Argument: it ends the outer scope
+// before the branch's first clause, which then binds every name afresh.
+func (t *translator) callSubqueryClause(c *ast.CallSubquery, child LogicalPlan) (LogicalPlan, error) {
+	outerVars := liveOutputVarSlice(child)
+	branches := ast.QueryBranches(c.Query)
+	if len(branches) == 0 {
+		return nil, &TranslateError{UnsupportedClause: "empty CALL subquery", Pos: c.Pos}
+	}
+	all := true
+	if mq, ok := c.Query.(*ast.MultiQuery); ok {
+		all = mq.All
+	}
+	tags := make([]uint32, 0, len(branches))
+	var (
+		inner   LogicalPlan
+		columns []string
+	)
+	for i, b := range branches {
+		tag := nextArgTag()
+		tags = append(tags, tag)
+		var base LogicalPlan = NewArgumentWithTag(outerVars, tag)
+		if w, _ := ast.ImportingWith(b); w == nil {
+			base = NewProjection(nil, base)
+		}
+		bp, err := t.singleQueryFrom(b, base)
+		if err != nil {
+			return nil, err
+		}
+		if pr, ok := bp.(*ProduceResults); ok && i == 0 {
+			columns = pr.Columns
+		}
+		switch {
+		case i == 0:
+			inner = bp
+		case all:
+			inner = NewUnionAll(inner, bp)
+		default:
+			inner = NewUnion(inner, bp)
+		}
+	}
+	cs := NewCallSubquery(child, inner, tags, columns, branches[0].Return == nil)
+	if c.InTransactions {
+		cs.InTransactions = true
+		switch b := c.BatchSize.(type) {
+		case *ast.IntLiteral:
+			cs.BatchSize = b.Value
+		case nil:
+		default:
+			cs.BatchSizeExpr = b
+		}
+	}
+	return cs, nil
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // WITH and RETURN
 // ─────────────────────────────────────────────────────────────────────────────
@@ -588,7 +660,7 @@ func (t *translator) returnClause(r *ast.Return, child LogicalPlan) (LogicalPlan
 	if len(regularItems) > 0 {
 		items = regularItems
 	} else {
-		items = projectionItems(proj, collectAllVars(planAfterComp))
+		items = projectionItems(proj, starProjectionVars(planAfterComp))
 	}
 
 	// Detect aggregate functions among non-comprehension items. When present,
@@ -680,11 +752,11 @@ func (t *translator) updatingClause(uc ast.UpdatingClause, child LogicalPlan) (L
 // ─────────────────────────────────────────────────────────────────────────────
 
 // projectionItems converts ast.Projection items into ir.ProjectionItem values.
-// When proj.All is true (the openCypher `*` projection), every variable
-// introduced by the child subtree is added to the projection before any
-// explicit items, so `RETURN *` and `WITH *` forward all in-scope
-// bindings. childVars supplies the in-scope variable list; pass nil when
-// the caller does not have a child plan available.
+// When proj.All is true (the openCypher `*` projection), every variable in
+// childVars is added to the projection before any explicit items, so
+// `RETURN *` and `WITH *` forward all in-scope bindings. childVars supplies
+// the user-visible in-scope variables in column order ([starProjectionVars]);
+// pass nil when the caller does not have a child plan available.
 func projectionItems(proj *ast.Projection, childVars []string) []ProjectionItem {
 	if proj == nil {
 		return nil
@@ -717,7 +789,9 @@ func projectionItems(proj *ast.Projection, childVars []string) []ProjectionItem 
 //
 //  1. Explicit AS alias.
 //  2. Bare variable name (preserves source spelling, e.g. `n`).
-//  3. Otherwise the precedence-aware textual form via exprToColumnName,
+//  3. The expression's source text as written ([ast.ProjectionItem.Text]),
+//     which the parser records for every unaliased item.
+//  4. For an AST without source text, the precedence-aware textual form via exprToColumnName,
 //     which avoids the over-parenthesised output of
 //     [*ast.BinaryOp.String]. The TCK column-header convention is the
 //     unparenthesised source form whenever the AST shape is
@@ -728,6 +802,11 @@ func projectionColumnName(it *ast.ProjectionItem) string {
 	}
 	if v, ok := it.Expr.(*ast.Variable); ok {
 		return v.Name
+	}
+	// An unaliased expression is named by its source text as written
+	// (openCypher TCK Return4 [4]–[6], Return6 [6], Graph5 [5]; rmp #3213).
+	if it.Text != "" {
+		return it.Text
 	}
 	return exprToColumnName(it.Expr)
 }
@@ -742,13 +821,11 @@ func projectionColumnName(it *ast.ProjectionItem) string {
 // canonical form `(list[1]).existing`).
 //
 // This always re-serialises from the AST node (n.Operator, precedence
-// tables below) — it never reads any source-text span. So an implicit
-// (un-aliased) header such as `RETURN age-1` producing the column name
-// "age - 1" is this function choosing canonical TCK spacing, not a leak
-// from [cypher/parser.normalizeArithmeticMinus]'s lexer-disambiguation
-// rewrite (which happens earlier, before parsing, and whose own spacing
-// this function would reproduce identically even if normalize.go inserted
-// none at all). An explicit `AS` alias always overrides this rendering.
+// tables below) — it never reads any source-text span. Since rmp #3213 it
+// names a column only for an AST that carries no source text
+// ([ast.ProjectionItem.Text] empty, i.e. one not built by the parser): a
+// parsed unaliased item is named by its text as written, so `RETURN age-1`
+// yields the column "age-1". An explicit `AS` alias always overrides both.
 func exprToColumnName(e ast.Expression) string {
 	switch n := e.(type) {
 	case *ast.BinaryOp:

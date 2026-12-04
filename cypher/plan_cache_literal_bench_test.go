@@ -1,30 +1,27 @@
 package cypher_test
 
-// plan_cache_literal_bench_test.go — what a plan-cache MISS costs on this
-// project (rmp #2393).
+// plan_cache_literal_bench_test.go — what a plan-cache MISS costs, and what
+// literal extraction recovers (rmp #2393, #2399).
 //
-// The plan cache keys on the query text verbatim (Engine.parseAndAnalyse →
-// e.cache.get(query)), and there is no literal extraction, stripping or
-// auto-parameterisation anywhere in cypher/. So two statements differing only in
-// an inlined literal are two distinct entries: a workload that inlines literals
-// instead of binding parameters misses on EVERY statement and additionally churns
-// the 1024-entry LRU. Both Memgraph and Neo4j strip literals before keying.
+// The plan cache keys on query text. Since rmp #2399 the text is first rewritten
+// by parser.StripLiterals, so statements that differ only in a hoistable literal
+// share one key (docs/design-plan-cache-literal-extraction.md). These arms are
+// written against the PUBLIC API only, so the identical file can be compiled
+// into an older build and the two builds compared on the same workload
+// (docs/benchmarks/plan-cache-literal-extraction-2026-12-03.md).
 //
-// #2393 is explicitly measurement-first: the size of the win is unquantified and
-// must not be assumed, so this benchmark measures the miss/hit ratio BEFORE any
-// design work. If a miss is cheap the task closes on this evidence with no code
-// change.
+// Arms:
 //
-// Method. The two arms differ in exactly ONE respect — whether the varying value
-// arrives as a parameter (cache hit) or inlined in the text (cache miss). Both
-// vary the value, both do the same engine work, both run in one process so they
-// are interleaved by `go test -bench` rather than compared across sessions.
-//
-// The miss arm cycles through planCacheLiteralVariants distinct texts, which must
-// EXCEED DefaultPlanCacheCapacity (1024): with more distinct texts than the LRU
-// holds, a text is always evicted before it comes round again, so every lookup is
-// a genuine miss. With fewer, the arm would silently become a hit arm — the kind
-// of harness bug that makes a measurement meaningless.
+//   - Hit_Parameterised: one text, the value bound as a parameter: the hit
+//     reference.
+//   - Miss_InlinedLiteral: 2048 distinct texts that differ ONLY in hoistable
+//     integer literals — more than DefaultPlanCacheCapacity (1024), so keyed on
+//     raw text every lookup misses. With extraction they share one entry.
+//   - Miss_InlinedLiteralComment: the same values, made distinct by a trailing
+//     comment instead. A comment is part of the key with or without extraction,
+//     so this arm misses in every build: it is the cost of a genuine miss.
+//   - Miss_InlinedLiteralNoComment: 64 distinct literal texts (< 1024), which
+//     hit after the first pass in every build: the control.
 //
 // Run with:
 //
@@ -41,9 +38,10 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
-// planCacheLiteralVariants is the number of distinct query texts the miss arm
-// cycles through. It must exceed cypher.DefaultPlanCacheCapacity so every lookup
-// misses; the assertion below enforces that rather than trusting the constant.
+// planCacheLiteralVariants is the number of distinct query texts the miss arms
+// cycle through. It must exceed cypher.DefaultPlanCacheCapacity so that, keyed on
+// raw text, every lookup misses; the assertion below enforces that rather than
+// trusting the constant.
 const planCacheLiteralVariants = 2048
 
 // planCacheSeedNodes is deliberately small. The point of measurement is the FRONT
@@ -105,15 +103,36 @@ func BenchmarkPlanCacheHit_Parameterised(b *testing.B) {
 	}
 }
 
-// BenchmarkPlanCacheMiss_InlinedLiteral is the MISS arm: the same shape and the
-// same varying value, but inlined into the text, so each statement is a distinct
-// cache key and every lookup misses.
+// planCacheLiteralTexts renders the miss arm's texts: the id selects one of the
+// seeded nodes, and the second literal, 64 + i, is distinct per text and never
+// equal to a seeded id, so every text returns exactly the row its id selects.
+func planCacheLiteralTexts() []string {
+	texts := make([]string, planCacheLiteralVariants)
+	for i := range texts {
+		texts[i] = fmt.Sprintf("MATCH (n:Account {id: %d}) WHERE n.id <> %d RETURN n.id",
+			i%planCacheSeedNodes, planCacheSeedNodes+i)
+	}
+	return texts
+}
+
+// BenchmarkPlanCacheMiss_InlinedLiteral is the MISS arm of rmp #2393: the
+// varying values inlined into the text, 2048 distinct texts. Keyed on raw text
+// every lookup misses; with literal extraction (#2399) they share one entry.
 func BenchmarkPlanCacheMiss_InlinedLiteral(b *testing.B) {
 	eng := newPlanCacheEngine(b)
+	texts := planCacheLiteralTexts() // pre-rendered: formatting is not charged
 
-	// Pre-render the texts so string formatting is not charged to the engine.
-	// Values stay within the seeded range so both arms match the same rows; the
-	// variant index only makes the TEXT distinct.
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		runPlanCacheQuery(b, eng, texts[i%planCacheLiteralVariants], nil)
+	}
+}
+
+// BenchmarkPlanCacheMiss_InlinedLiteralComment is a genuine miss in every
+// build: the texts differ in a trailing comment, which is part of the key.
+func BenchmarkPlanCacheMiss_InlinedLiteralComment(b *testing.B) {
+	eng := newPlanCacheEngine(b)
 	texts := make([]string, planCacheLiteralVariants)
 	for i := range texts {
 		texts[i] = fmt.Sprintf("MATCH (n:Account {id: %d}) RETURN n.id /*%d*/",
@@ -152,19 +171,24 @@ func BenchmarkPlanCacheMiss_InlinedLiteralNoComment(b *testing.B) {
 	}
 }
 
-// TestPlanCacheLiteralArmsAreValid guards the two premises the benchmark's
-// conclusion rests on. Without it the miss arm could silently degrade into a hit
-// arm and still report a plausible number — the failure mode that makes a
-// measurement worse than none.
+// TestPlanCacheLiteralArmsAreValid guards the premises the arms rest on. Without
+// it the miss arm could silently stop measuring a raw-text miss and still report
+// a plausible number. Whether the arm SHARES one entry with extraction on is
+// asserted in package cypher (TestPlanCacheLiteralMissArmSharesOneEntry), which
+// can see the cache.
 func TestPlanCacheLiteralArmsAreValid(t *testing.T) {
-	// 1. The miss arm must cycle MORE distinct texts than the cache can hold,
-	//    or its lookups are hits.
-	if planCacheLiteralVariants <= cypher.DefaultPlanCacheCapacity {
-		t.Fatalf("miss arm cycles %d distinct texts against a %d-entry cache: every "+
-			"lookup would HIT after the first pass, so the arm would not measure a miss",
-			planCacheLiteralVariants, cypher.DefaultPlanCacheCapacity)
+	// 1. Keyed on raw text, the miss arm must cycle MORE distinct texts than the
+	//    cache can hold, or its lookups would hit.
+	texts := planCacheLiteralTexts()
+	distinct := map[string]bool{}
+	for _, q := range texts {
+		distinct[q] = true
 	}
-	// 2. Both arms must return the same rows, or they are not the same workload.
+	if len(distinct) <= cypher.DefaultPlanCacheCapacity {
+		t.Fatalf("miss arm cycles %d distinct texts against a %d-entry cache: keyed on raw "+
+			"text every lookup would HIT after the first pass", len(distinct), cypher.DefaultPlanCacheCapacity)
+	}
+	// 2. Every arm must return the same rows, or they are not the same workload.
 	eng := newPlanCacheEngine(t)
 	ctx := context.Background()
 	countRows := func(q string, params map[string]expr.Value) int {
@@ -184,14 +208,14 @@ func TestPlanCacheLiteralArmsAreValid(t *testing.T) {
 		}
 		return n
 	}
-	got := countRows("MATCH (n:Account {id: $id}) RETURN n.id", map[string]expr.Value{"id": expr.IntegerValue(7)})
-	want := countRows("MATCH (n:Account {id: 7}) RETURN n.id", nil)
-	if got != want {
-		t.Errorf("parameterised arm returned %d rows, inlined arm %d: the arms are not "+
-			"running the same workload, so their costs are not comparable", got, want)
+	want := countRows("MATCH (n:Account {id: $id}) RETURN n.id", map[string]expr.Value{"id": expr.IntegerValue(7)})
+	if want != 1 {
+		t.Fatalf("the parameterised arm returned %d rows, want 1", want)
 	}
-	if want == 0 {
-		t.Error("both arms returned 0 rows: the benchmark would measure a query that " +
-			"matches nothing, and a plan for no rows is not the plan being studied")
+	for _, q := range []string{texts[7], texts[7+planCacheSeedNodes*3], "MATCH (n:Account {id: 7}) RETURN n.id /*7*/"} {
+		if got := countRows(q, nil); got != want {
+			t.Errorf("%s returned %d rows, the parameterised arm %d: the arms are not "+
+				"running the same workload", q, got, want)
+		}
 	}
 }

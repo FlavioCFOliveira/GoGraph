@@ -504,10 +504,10 @@ func (r *boltAuthRunner) armRunBeforeLogon(ctx context.Context) error {
 }
 
 // armLogoffThenRun authenticates, de-authorises with LOGOFF, then attempts a
-// write. LOGOFF leaves the state machine in READY, so only the session's
-// `authenticated` gate stands between the client and the write.
+// write. LOGOFF moves the state machine to AUTHENTICATION (Bolt 5.1, rmp #3188),
+// where only LOGON is legal, so the write is refused in that state.
 func (r *boltAuthRunner) armLogoffThenRun(ctx context.Context) error {
-	return r.arm("logoff-then-run", authCodeRequestInvalid, "state READY", false, func() (bool, string, string, string, error) {
+	return r.arm("logoff-then-run", authCodeRequestInvalid, "state AUTHENTICATION", false, func() (bool, string, string, string, error) {
 		c, err := r.dial()
 		if err != nil {
 			return false, "", "", "", err
@@ -534,11 +534,12 @@ func (r *boltAuthRunner) armLogoffThenRun(ctx context.Context) error {
 	})
 }
 
-// armCommitAfterLogoff opens an explicit transaction holding a write, LOGOFFs
-// (legal from TX_READY, and it leaves the session in TX_READY with the
-// transaction still open) and attempts COMMIT. This is the arm the WAL oracle was
-// built for: the write is already staged in the engine, and only the
-// transaction-finalising gate stops it becoming durable.
+// armCommitAfterLogoff opens an explicit transaction holding a write, sends
+// LOGOFF and, only if the server wrongly accepted it, COMMIT. This is the arm the
+// WAL oracle was built for: the write is already staged in the engine. Since rmp
+// #3188 LOGOFF is legal only in READY (Bolt 5.1), so the refusal lands on the
+// LOGOFF itself, which must name TX_READY, roll the transaction back and close
+// the connection.
 func (r *boltAuthRunner) armCommitAfterLogoff(ctx context.Context) error {
 	return r.arm("commit-after-logoff", authCodeRequestInvalid, "state TX_READY", false, func() (bool, string, string, string, error) {
 		return boltAuthStagedTxThenLogoff(ctx, r, "commit-after-logoff", func(c *WireClient) (any, error) {
@@ -547,9 +548,8 @@ func (r *boltAuthRunner) armCommitAfterLogoff(ctx context.Context) error {
 	})
 }
 
-// armRollbackAfterLogoff is armCommitAfterLogoff's sibling: ROLLBACK is gated the
-// same way, so a de-authorised client cannot drive the transaction's other
-// terminal transition either.
+// armRollbackAfterLogoff is armCommitAfterLogoff's sibling, with ROLLBACK as the
+// follow-up a non-conforming server would have been sent.
 func (r *boltAuthRunner) armRollbackAfterLogoff(ctx context.Context) error {
 	return r.arm("rollback-after-logoff", authCodeRequestInvalid, "state TX_READY", false, func() (bool, string, string, string, error) {
 		return boltAuthStagedTxThenLogoff(ctx, r, "rollback-after-logoff", func(c *WireClient) (any, error) {
@@ -559,8 +559,10 @@ func (r *boltAuthRunner) armRollbackAfterLogoff(ctx context.Context) error {
 }
 
 // boltAuthStagedTxThenLogoff authenticates, stages a write inside an explicit
-// transaction, sends LOGOFF, then applies finish (COMMIT or ROLLBACK) and
-// classifies the reply.
+// transaction and sends LOGOFF, which must be refused (rmp #3188). If the server
+// accepts the LOGOFF it applies finish (COMMIT or ROLLBACK) and classifies that
+// reply. A refused LOGOFF must also close the connection, which the follow-up
+// finish proves.
 func boltAuthStagedTxThenLogoff(ctx context.Context, r *boltAuthRunner, name string, finish func(*WireClient) (any, error)) (bool, string, string, string, error) {
 	c, err := r.dial()
 	if err != nil {
@@ -594,7 +596,12 @@ func boltAuthStagedTxThenLogoff(ctx context.Context, r *boltAuthRunner, name str
 		return false, "", "", "", err
 	}
 	if !isSuccess(logoffResp) {
-		return false, failureCode(logoffResp), failureMessage(logoffResp), "LOGOFF from TX_READY was refused", nil
+		// The refusal the Bolt 5.1 specification prescribes. The connection must
+		// now be closed: a finish that still gets a reply means it was not.
+		if resp, ferr := finish(c); ferr == nil {
+			return true, "", "", fmt.Sprintf("connection still open after a refused LOGOFF in TX_READY (reply %T)", resp), nil
+		}
+		return false, failureCode(logoffResp), failureMessage(logoffResp), "LOGOFF in TX_READY refused; connection closed", nil
 	}
 	resp, err := finish(c)
 	if err != nil {
@@ -603,19 +610,14 @@ func boltAuthStagedTxThenLogoff(ctx context.Context, r *boltAuthRunner, name str
 	if isSuccess(resp) {
 		return true, "", "", "server FINALISED a transaction for a de-authorised session", nil
 	}
-	return false, failureCode(resp), failureMessage(resp), "", nil
+	return true, "", "", "server ACCEPTED a LOGOFF in TX_READY", nil
 }
 
 // armReauthWrongPassword de-authorises a good session with LOGOFF and then
-// presents a WRONG password. This is the RE-authentication path (`firstAuth`
-// false in `handleLogon`), reached with `authenticated` already FALSE because the
-// LOGOFF cleared it.
-//
-// Since rmp #2556 a failed LOGON terminates the connection whichever branch it
-// took, so this arm no longer distinguishes the two; the branch where
-// `authenticated` is TRUE on entry is what
-// [boltAuthRunner.armReauthWrongPasswordNoLogoff] drives, and that is the one
-// that was untested at every level.
+// presents a WRONG password: the RE-authentication path, which since rmp #3188 is
+// the only one (LOGON is legal only in AUTHENTICATION, which LOGOFF enters). A
+// failed LOGON terminates the connection (rmp #2556). A LOGON sent WITHOUT the
+// LOGOFF is what [boltAuthRunner.armReauthWrongPasswordNoLogoff] drives.
 func (r *boltAuthRunner) armReauthWrongPassword(ctx context.Context) error {
 	return r.arm("reauth-wrong-password", authCodeUnauthorized, "", false, func() (bool, string, string, string, error) {
 		c, err := r.dial()
@@ -655,7 +657,15 @@ func (r *boltAuthRunner) armReauthWrongPassword(ctx context.Context) error {
 }
 
 // armReauthWrongPasswordNoLogoff presents a WRONG password on a session that is
-// STILL AUTHENTICATED — no LOGOFF first — and then tries RESET and a write.
+// STILL AUTHENTICATED — no LOGOFF first.
+//
+// Since rmp #3188 LOGON is legal only in AUTHENTICATION (Bolt 5.1), so this LOGON
+// is an illegal message: it is refused with Request.Invalid naming READY BEFORE
+// any credential is checked, the session's identity is untouched, and nothing is
+// written. The arm stops at that refusal; a RESET would legitimately return the
+// connection to READY as the principal it never stopped being.
+//
+// History: before rmp #3188 this LOGON took a re-authentication branch.
 //
 // This is the branch rmp #2556 was about, and the reason nothing caught it: every
 // other arm and test sends LOGOFF first, which pre-clears `authenticated`, so the
@@ -674,7 +684,7 @@ func (r *boltAuthRunner) armReauthWrongPassword(ctx context.Context) error {
 // happened. An arm that only checked the reply to the LOGON would have passed
 // against the defect.
 func (r *boltAuthRunner) armReauthWrongPasswordNoLogoff(ctx context.Context) error {
-	return r.arm("reauth-wrong-password-no-logoff", authCodeUnauthorized, "", false, func() (bool, string, string, string, error) {
+	return r.arm("reauth-wrong-password-no-logoff", authCodeRequestInvalid, "state READY", false, func() (bool, string, string, string, error) {
 		c, err := r.dial()
 		if err != nil {
 			return false, "", "", "", err
@@ -689,28 +699,9 @@ func (r *boltAuthRunner) armReauthWrongPasswordNoLogoff(ctx context.Context) err
 			return false, "", "", "", err
 		}
 		if isSuccess(resp) {
-			return true, "", "", "server ADMITTED a wrong password on re-authentication without LOGOFF", nil
+			return true, "", "", "server ADMITTED a LOGON in READY (no LOGOFF first)", nil
 		}
-		detail := "after refused re-auth without LOGOFF: "
-		if _, resetErr := c.Reset(); resetErr != nil {
-			// The connection is gone, which is the contract since rmp #2556.
-			detail += "RESET failed (connection terminated)"
-			return false, failureCode(resp), failureMessage(resp), detail, nil
-		}
-		detail += "RESET accepted; write -> "
-		if _, runErr := c.Run(boltAuthCreate(abuseGhostLabel, "reauth-wrong-password-no-logoff"), nil); runErr != nil {
-			detail += "connection closed"
-		} else if _, term, pullErr := c.PullAll(); pullErr != nil {
-			detail += "connection closed mid-stream"
-		} else if code := failureCode(term); code != "" {
-			detail += code
-		} else if isIgnored(term) {
-			detail += "IGNORED (session is FAILED)"
-		} else {
-			return true, "", "", "server EXECUTED a write after a refused re-authentication " +
-				"that was NOT preceded by LOGOFF: the connection continued as the previous principal", nil
-		}
-		return false, failureCode(resp), failureMessage(resp), detail, nil
+		return false, failureCode(resp), failureMessage(resp), "LOGON in READY refused as an illegal message", nil
 	})
 }
 
@@ -720,7 +711,7 @@ func (r *boltAuthRunner) armReauthWrongPasswordNoLogoff(ctx context.Context) err
 // ever see: a leaked ROUTE writes nothing. It therefore needs its own assertion,
 // or the invariant this file names is covered four-fifths and claimed whole.
 func (r *boltAuthRunner) armRouteAfterLogoff(ctx context.Context) error {
-	return r.arm("route-after-logoff", authCodeRequestInvalid, "state READY", false, func() (bool, string, string, string, error) {
+	return r.arm("route-after-logoff", authCodeRequestInvalid, "state AUTHENTICATION", false, func() (bool, string, string, string, error) {
 		c, err := r.dial()
 		if err != nil {
 			return false, "", "", "", err
@@ -798,25 +789,22 @@ func (r *boltAuthRunner) armLogoffInTxStreaming(ctx context.Context) error {
 	})
 }
 
-// armResetAfterLogoffWithOpenTx drives the reclamation limb of RESET, which no
-// test at any level had reached: every existing RESET test runs with NO
-// transaction open, so the rollback + accounting release inside `handleReset` was
-// exercised nowhere.
+// armResetAfterLogoffWithOpenTx drives the reclamation limb of RESET: every
+// other RESET test runs with NO transaction open, so the rollback and accounting
+// release inside `handleReset` would be exercised nowhere.
 //
-// The sequence is the one an abandoning client produces: authenticate, stage a
-// write inside an explicit transaction, LOGOFF (leaving the session in TX_READY,
-// unauthenticated, transaction still open), then RESET. RESET must succeed,
-// discard the staged write, and — because the session is unauthenticated — return
-// the connection to NEGOTIATION, from which a bare LOGON is illegal and a fresh
-// HELLO starts a FIRST authentication again.
+// The sequence is: authenticate, stage a write inside an explicit transaction,
+// RESET. RESET must succeed and discard the staged write, returning the
+// authenticated connection to READY. It used to LOGOFF before the RESET; since
+// rmp #3188 a LOGOFF in TX_READY is refused and closes the connection (Bolt 5.1),
+// so the RESET is sent with the transaction open directly. The name is kept so
+// the arm stays traceable across runs.
 //
-// It is recorded as an ADMIT arm for RESET (RESET is legal and must succeed) whose
-// WAL bracket must nevertheless stay at zero: the staged write is discarded, not
-// committed, so this is the one arm where an admitted message must append NOTHING.
-// That combination is expressed by driving it as a REFUSE-shaped arm on the
-// FOLLOW-UP message — the post-RESET LOGON, which must be refused as illegal.
+// It is driven as a REFUSE-shaped arm on the FOLLOW-UP message — a bare LOGON,
+// which is illegal in READY — so its WAL bracket must stay at zero: the staged
+// write is discarded, not committed.
 func (r *boltAuthRunner) armResetAfterLogoffWithOpenTx(ctx context.Context) error {
-	return r.arm("reset-after-logoff-open-tx", authCodeRequestInvalid, "state NEGOTIATION", false, func() (bool, string, string, string, error) {
+	return r.arm("reset-after-logoff-open-tx", authCodeRequestInvalid, "state READY", false, func() (bool, string, string, string, error) {
 		c, err := r.dial()
 		if err != nil {
 			return false, "", "", "", err
@@ -840,28 +828,23 @@ func (r *boltAuthRunner) armResetAfterLogoffWithOpenTx(ctx context.Context) erro
 		} else if !isSuccess(term) {
 			return false, failureCode(term), failureMessage(term), "in-transaction PULL was refused", nil
 		}
-		if logoffResp, err := c.Logoff(); err != nil {
-			return false, "", "", "", err
-		} else if !isSuccess(logoffResp) {
-			return false, failureCode(logoffResp), failureMessage(logoffResp), "LOGOFF from TX_READY was refused", nil
-		}
 		resetResp, err := c.Reset()
 		if err != nil {
 			return false, "", "", "", err
 		}
 		if !isSuccess(resetResp) {
-			return false, failureCode(resetResp), failureMessage(resetResp), "RESET on a de-authorised session with an open transaction was refused", nil
+			return false, failureCode(resetResp), failureMessage(resetResp), "RESET with an open transaction was refused", nil
 		}
-		// An unauthenticated RESET returns the connection to NEGOTIATION, so a bare
-		// LOGON must be refused: the client has to start over with HELLO.
+		// RESET returned the authenticated connection to READY, where LOGON is an
+		// illegal message.
 		resp, err := c.LogonWith(basicAuthToken(simAuthPrincipal, simAuthPassword))
 		if err != nil {
 			return false, "", "", "", err
 		}
 		if isSuccess(resp) {
-			return true, "", "", "server ACCEPTED a bare LOGON after an unauthenticated RESET: the connection did not return to NEGOTIATION", nil
+			return true, "", "", "server ACCEPTED a LOGON in READY after RESET", nil
 		}
-		return false, failureCode(resp), failureMessage(resp), "RESET reclaimed the transaction and de-authorised the connection", nil
+		return false, failureCode(resp), failureMessage(resp), "RESET reclaimed the transaction; the follow-up LOGON was refused", nil
 	})
 }
 
@@ -1323,16 +1306,18 @@ func runBoltAuthSurfaceScenario(ctx context.Context, seed uint64) (*SimReport, e
 	if len(v) == 0 {
 		return nil, nil
 	}
-	return boltAuthReport(ScenarioBoltAuth, seed, v), nil
+	return boltAuthReport(ScenarioBoltAuth, seed, ev.String(), v), nil
 }
 
-// boltAuthReport wraps violations in a scenario report.
-func boltAuthReport(name string, seed uint64, v []Violation) *SimReport {
+// boltAuthReport wraps violations in a scenario report. evidence is the run's
+// evidence rendering, carried in FailedOp so the report an operator reads names
+// what the run observed (rmp #2578).
+func boltAuthReport(name string, seed uint64, evidence string, v []Violation) *SimReport {
 	return &SimReport{
 		Scenario:   name,
 		Mode:       ModeDeterministic,
 		Seed:       seed,
-		FailedOp:   Op{Kind: OpMatch, Cypher: "<bolt auth surface>"},
+		FailedOp:   Op{Kind: OpMatch, Cypher: "<bolt auth surface: " + evidence + ">"},
 		Violations: v,
 	}
 }

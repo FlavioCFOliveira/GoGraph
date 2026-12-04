@@ -348,7 +348,8 @@ func buildLabelIntersectionIfEnabled(
 		return nil, false, nil
 	}
 	nodeVar, ordered, ok := pickLabelIntersection(sel, labelSrc, counter)
-	if !ok {
+	// USING SCAN v:L (rmp #2165) fixes the scanned label.
+	if !ok || bopts.hints.forbidsIndex(nodeVar) {
 		return nil, false, nil
 	}
 	adapter := &execLabelAdapter{labelSrc: labelSrc}

@@ -1232,7 +1232,7 @@ func ro02LPG(w *world) *isolationtest.Spec {
 	}
 }
 
-// ro03Nodes is RO03's population, above the parallel-count threshold RO03 sets.
+// ro03Nodes is RO03's population, above the parallel threshold RO03 sets.
 const (
 	ro03Nodes     = 3000
 	ro03Threshold = 2048
@@ -1243,12 +1243,13 @@ func ro03(w *world) *isolationtest.Spec {
 	fast := "MATCH (n) RETURN count(n) AS c"
 	scan := "MATCH (n) WHERE n.name IS NOT NULL RETURN count(n) AS c"
 	return &isolationtest.Spec{
-		Name: "ro03-read-only-tx-parallel-count",
-		Doc: "RO03. 3 000 nodes, and the engine's parallel-count threshold lowered to 2 048 so a\n" +
-			"bare count(n) takes the morsel-parallel path (#1672). s1 is a read-only transaction\n" +
-			"that counts through that path and through a filtered serial scan, twice; s2 creates\n" +
-			"ten nodes and deletes five in one explicit transaction. Each parallel count equals\n" +
-			"the serial one, at s1's snapshot, in every interleaving.",
+		Name: "ro03-read-only-tx-count-store",
+		Doc: "RO03. 3 000 nodes, and the engine's parallel threshold lowered to 2 048. A bare\n" +
+			"count(n) is answered by the O(1) count store (AllNodesCountScan) on either side of\n" +
+			"the threshold (rmp #3192). s1 is a read-only transaction that counts through that\n" +
+			"path and through a filtered serial scan, twice; s2 creates ten nodes and deletes five\n" +
+			"in one explicit transaction. Each fast count equals the serial one, at s1's\n" +
+			"snapshot, in every interleaving.",
 		Setup: steps(q("mk", "UNWIND range(1, 3000) AS i CREATE (:N {name:'n' + toString(i)})")),
 		Sessions: []*isolationtest.Session{
 			{Name: "s1", Setup: steps(beginRead("s1b")), Steps: steps(

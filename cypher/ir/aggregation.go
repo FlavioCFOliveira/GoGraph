@@ -91,6 +91,11 @@ func detectAggregation(proj *ast.Projection) (
 			outName := fn.String()
 			if item.Alias != nil {
 				outName = *item.Alias
+			} else if item.Text != "" {
+				// The column the projection above reads is named by the item's
+				// source text (projectionColumnName); the aggregate's output
+				// slot carries the same name so the two meet (rmp #3213).
+				outName = item.Text
 			}
 			argStr := ""
 			var argExpr ast.Expression

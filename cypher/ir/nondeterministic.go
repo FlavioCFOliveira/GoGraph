@@ -133,7 +133,7 @@ func ExprIsDeterministic(e ast.Expression) bool {
 			}
 		}
 	case *ast.ListComprehension, *ast.PatternComprehension, *ast.ReduceExpr,
-		*ast.ExistsSubquery, *ast.CountSubquery:
+		*ast.ExistsSubquery, *ast.CountSubquery, *ast.CollectSubquery:
 		// These evaluate a sub-expression per element or run a sub-plan. A SKIP
 		// or LIMIT is never written this way in practice, and proving twice-safety
 		// for them is not worth the surface, so they refuse the fusion.

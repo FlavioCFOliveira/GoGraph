@@ -14,6 +14,13 @@ package cypher
 // The full-node scan itself is NOT parallelised in the planner — the
 // morsel-parallel full-scan funnel was benchmarked as a regression and only the
 // count reduce shipped — so there is no full-scan differential here.
+//
+// Since rmp #3192 the O(1) count pushdown (AllNodesCountScan) is tried BEFORE the
+// count reduce. The two admit the same bare shape, so an engine-planned bare count
+// is served by the count store at every graph size and the reduce is no longer
+// reached through the planner; the differential arms below therefore assert the
+// count store engaged and the reduce did not. The reduce itself is exercised at
+// the operator level in cypher/exec.
 
 import (
 	"context"
@@ -91,22 +98,26 @@ func engines(g *lpg.Graph[string, float64]) (on, off *Engine) {
 	return on, off
 }
 
-// TestParallelScan_Differential proves the parallel count reduce returns results
-// identical to the serial path, and that it actually engaged.
+// TestParallelScan_Differential proves a bare count above the parallel threshold
+// returns results identical to the parallel-disabled path, and that it is served by
+// the O(1) count store rather than the parallel count reduce (rmp #3192).
 func TestParallelScan_Differential(t *testing.T) {
-	// 200 nodes > psTestThreshold (50), so the parallel count path engages.
+	// 200 nodes > psTestThreshold (50): the reduce would be admitted.
 	g := buildPSTestGraph(t, 200)
 	on, off := engines(g)
 
 	t.Run("count-star", func(t *testing.T) {
 		const q = `MATCH (n) RETURN count(*) AS c`
 		before := parallelCountScanBuildCount.Load()
+		storeBefore := allNodesCountScanBuildCount.Load()
 		gotOn := drainSortedPS(t, on, q)
-		triggered := parallelCountScanBuildCount.Load() > before
+		reduced := parallelCountScanBuildCount.Load() != before
+		stored := allNodesCountScanBuildCount.Load() != storeBefore
 		gotOff := drainSortedPS(t, off, q)
 		assertEqualRows(t, q, gotOn, gotOff)
-		if !triggered {
-			t.Fatalf("expected parallel count scan to engage for %q, but it did not", q)
+		if reduced || !stored {
+			t.Fatalf("%q above the threshold: count store engaged=%v, parallel reduce engaged=%v; "+
+				"want the O(1) count store and not the O(N) reduce (rmp #3192)", q, stored, reduced)
 		}
 		if len(gotOn) != 1 || gotOn[0] != "c=200" {
 			t.Fatalf("count(*) = %v, want [c=200]", gotOn)
@@ -116,12 +127,15 @@ func TestParallelScan_Differential(t *testing.T) {
 	t.Run("count-var", func(t *testing.T) {
 		const q = `MATCH (n) RETURN count(n) AS c`
 		before := parallelCountScanBuildCount.Load()
+		storeBefore := allNodesCountScanBuildCount.Load()
 		gotOn := drainSortedPS(t, on, q)
-		triggered := parallelCountScanBuildCount.Load() > before
+		reduced := parallelCountScanBuildCount.Load() != before
+		stored := allNodesCountScanBuildCount.Load() != storeBefore
 		gotOff := drainSortedPS(t, off, q)
 		assertEqualRows(t, q, gotOn, gotOff)
-		if !triggered {
-			t.Fatalf("expected parallel count scan to engage for %q, but it did not", q)
+		if reduced || !stored {
+			t.Fatalf("%q above the threshold: count store engaged=%v, parallel reduce engaged=%v; "+
+				"want the O(1) count store and not the O(N) reduce (rmp #3192)", q, stored, reduced)
 		}
 		if len(gotOn) != 1 || gotOn[0] != "c=200" {
 			t.Fatalf("count(n) = %v, want [c=200]", gotOn)
@@ -200,22 +214,24 @@ func TestParallelScan_EmptyGraph(t *testing.T) {
 
 // TestParallelScan_NegativeThresholdAlwaysParallel proves a negative threshold
 // (clamped to 0) takes the parallel path for any non-empty graph, and results
-// still match serial.
+// still match serial. The subject is a grouped count, served by the parallel
+// aggregate scan: a bare count is answered by the O(1) count store at every
+// threshold since rmp #3192, so it can no longer show the gate.
 func TestParallelScan_NegativeThresholdAlwaysParallel(t *testing.T) {
 	g := buildPSTestGraph(t, 10) // tiny graph
 	on := NewEngineWithOptions(g, EngineOptions{ParallelScanThreshold: -1})
 	off := NewEngineWithOptions(g, EngineOptions{DisableParallelScan: true})
 
-	const q = `MATCH (n) RETURN count(*) AS c`
-	before := parallelCountScanBuildCount.Load()
+	const q = `MATCH (n) RETURN n.g AS g, count(*) AS c`
+	before := parallelAggregateScanBuildCount.Load()
 	gotOn := drainSortedPS(t, on, q)
-	if parallelCountScanBuildCount.Load() == before {
-		t.Fatalf("expected parallel count reduce to engage with negative (clamped-to-0) threshold")
+	if parallelAggregateScanBuildCount.Load() == before {
+		t.Fatalf("expected the parallel aggregate scan to engage with a negative (clamped-to-0) threshold")
 	}
 	gotOff := drainSortedPS(t, off, q)
 	assertEqualRows(t, q, gotOn, gotOff)
-	if gotOn[0] != "c=10" {
-		t.Fatalf("count = %v, want [c=10]", gotOn)
+	if len(gotOn) != 3 {
+		t.Fatalf("grouped count = %v, want 3 groups", gotOn)
 	}
 }
 

@@ -27,6 +27,14 @@
 // wired metric is in docs/metrics.md; the wireup smoke test in
 // internal/metrics/wireup_test.go fails loudly if a wired symbol
 // stops emitting its expected name.
+//
+// Labels. A bounded dimension of one event is carried as a [Labels] set on a
+// labelled emission ([IncCounterLabelled], [ObserveLatencyLabelled],
+// [SetGaugeLabelled], [TimeLabelled]). A backend opts into labelled series by
+// implementing [LabelledBackend]; any other backend receives the emission under
+// the bare family name. Label sets are built once at package initialisation
+// from closed value sets, so an emission allocates nothing and the number of
+// series stays bounded.
 package metrics
 
 import (
@@ -144,4 +152,26 @@ func Time(name string) Stopwatch {
 // of its operation on the current backend.
 func (s Stopwatch) Stop() {
 	current().ObserveLatency(s.name, time.Since(s.start))
+}
+
+// LabelledStopwatch is the labelled counterpart of [Stopwatch]: obtain it from
+// [TimeLabelled] and call [LabelledStopwatch.Stop] to record the elapsed time on
+// the series (name, labels). Like Stopwatch it is a value, so a deferred Stop
+// records no heap allocation.
+type LabelledStopwatch struct {
+	start  time.Time
+	name   string
+	labels Labels
+}
+
+// TimeLabelled starts a [LabelledStopwatch] for the labelled series
+// (name, labels).
+func TimeLabelled(name string, labels Labels) LabelledStopwatch {
+	return LabelledStopwatch{name: name, labels: labels, start: time.Now()}
+}
+
+// Stop records the time elapsed since the LabelledStopwatch was started on the
+// current backend; see [LabelledBackend] for a backend without label support.
+func (s LabelledStopwatch) Stop() {
+	ObserveLatencyLabelled(s.name, s.labels, time.Since(s.start))
 }

@@ -81,7 +81,7 @@ func TestTxTimeout_FakeClockDrivesReap(t *testing.T) {
 	// Phase 1: the fake clock has not advanced, so the reaper must NOT fire even
 	// after real time passes. A no-op ping must still succeed (session healthy).
 	time.Sleep(50 * time.Millisecond) // real time the reaper must ignore
-	resp, err := c.pingLogon()
+	resp, err := c.pingTx()
 	if err != nil {
 		t.Fatalf("session reaped before the virtual deadline (ping err: %v)", err)
 	}
@@ -97,13 +97,13 @@ func TestTxTimeout_FakeClockDrivesReap(t *testing.T) {
 	reaped := false
 	deadline := time.Now().Add(3 * time.Second) // real-time safety net only
 	for time.Now().Before(deadline) {
-		resp, err := c.pingLogon()
+		resp, err := c.pingTx()
 		if err != nil {
 			reaped = true // hard reap: connection closed
 			break
 		}
 		// Gentle reap: session moved to FAILED. In FAILED a non-RESET/GOODBYE
-		// message (the no-op LOGON ping) is answered with IGNORED per the Bolt
+		// message (the no-op statement ping) is answered with IGNORED per the Bolt
 		// v5 spec (#1781); older builds replied FAILURE. Either signals the reap.
 		switch resp.(type) {
 		case *proto.Failure, *proto.Ignored:
@@ -140,12 +140,12 @@ func TestTxTimeout_DefaultClockStillReaps(t *testing.T) {
 	reaped := false
 	deadline := time.Now().Add(4 * time.Second)
 	for time.Now().Before(deadline) {
-		resp, err := c.pingLogon()
+		resp, err := c.pingTx()
 		if err != nil {
 			reaped = true
 			break
 		}
-		// Gentle reap → FAILED → LOGON ping answered with IGNORED (or FAILURE on
+		// Gentle reap → FAILED → statement ping answered with IGNORED (or FAILURE on
 		// older builds) per the Bolt v5 spec (#1781). Either signals the reap.
 		switch resp.(type) {
 		case *proto.Failure, *proto.Ignored:

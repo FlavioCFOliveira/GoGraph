@@ -28,6 +28,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
 // ErrAnnexUnresolvable is returned by a commit whose id annex cannot be built:
@@ -70,15 +71,22 @@ type annexEntry[N comparable] struct {
 }
 
 // annexIDPool recycles the created-id buffers, so a commit allocates no id slice.
-var annexIDPool = sync.Pool{New: func() any { b := make([]graph.NodeID, 0, 16); return &b }}
+var annexIDPool = sync.Pool{New: func() any {
+	metrics.IncCounter("store.pool.annex_id.new", 1)
+	b := make([]graph.NodeID, 0, 16)
+	return &b
+}}
 
-// buildAnnex encodes the id annex for t's ops into buf (length 0) and returns it.
-// It runs BEFORE the WAL append run, so key resolution never extends the WAL
-// writer's critical section.
-func (t *Tx[N, W]) buildAnnex(buf []byte) ([]byte, error) {
+// resolveAnnex resolves the id annex for t's ops: every created node with its
+// key, its id and its ref, which names an op by its index in t.ops. It runs
+// BEFORE the WAL append run, so key resolution never extends the WAL writer's
+// critical section; [appendAnnex] encodes the result inside the run, once the
+// frame each op is written in is known.
+func (t *Tx[N, W]) resolveAnnex() ([]annexEntry[N], error) {
 	m := t.store.g.AdjList().Mapper()
 	var entries []annexEntry[N]
 	if t.wtxAttached {
+		metrics.IncCounter("store.pool.annex_id.get", 1)
 		idsp, _ := annexIDPool.Get().(*[]graph.NodeID)
 		ids := t.wtx.CreatedNodes((*idsp)[:0])
 		slices.Sort(ids)
@@ -88,21 +96,38 @@ func (t *Tx[N, W]) buildAnnex(buf []byte) ([]byte, error) {
 			k, ok := m.Resolve(id)
 			if !ok {
 				*idsp = ids[:0]
+				metrics.IncCounter("store.pool.annex_id.put", 1)
 				annexIDPool.Put(idsp)
 				return nil, fmt.Errorf("%w: created node %d resolves to no key", ErrAnnexUnresolvable, uint64(id))
 			}
 			entries = append(entries, annexEntry[N]{key: k, id: id})
 		}
 		*idsp = ids[:0]
+		metrics.IncCounter("store.pool.annex_id.put", 1)
 		annexIDPool.Put(idsp)
 		t.setRefs(entries)
 	} else {
 		entries = t.fallbackAnnex()
 	}
+	return entries, nil
+}
+
+// appendAnnex appends the encoding of entries to buf and returns it. A ref names
+// an op of t.ops; recovery reads it as the index of a FRAME of the transaction,
+// so each ref is rebased through frames, which knows the ops the encoder wrote
+// together as one [OpSetEdgePropertiesByHandle] frame (rmp #3154); a nil frames
+// leaves every ref as resolved. A ref names an op that can create a node, which
+// is never coalesced, so it always has a frame of its own.
+func (t *Tx[N, W]) appendAnnex(buf []byte, entries []annexEntry[N], frames *opFrames) ([]byte, error) {
 	buf = binary.AppendUvarint(buf, uint64(len(entries)))
 	for i := range entries {
 		e := &entries[i]
-		buf = binary.AppendUvarint(buf, e.ref)
+		ref := e.ref
+		if ref != 0 && frames != nil {
+			op, endpoint := (ref-1)/2, (ref-1)%2
+			ref = 1 + 2*frames.frameOf(op) + endpoint
+		}
+		buf = binary.AppendUvarint(buf, ref)
 		if e.ref == 0 {
 			var err error
 			if buf, err = t.store.codec.Encode(buf, e.key); err != nil {
@@ -192,4 +217,61 @@ func (t *Tx[N, W]) fallbackAnnex() []annexEntry[N] {
 		}
 	}
 	return entries
+}
+
+// opFrames records, for one commit, the runs of ops the encoder wrote as one
+// frame, so an op index can be turned into the index of the frame it was written
+// in. The zero value describes a commit that wrote one frame per op. It is used by
+// one goroutine; [opFramesPool] recycles its storage across commits.
+type opFrames struct {
+	// starts[i] is the op index a coalesced run begins at, in ascending order;
+	// folded[i] is the number of ops runs 0..i wrote without a frame of their own.
+	starts []uint64
+	folded []uint64
+}
+
+// add records that the n ops from op index start were written as one frame.
+func (f *opFrames) add(start uint64, n int) {
+	prev := uint64(0)
+	if k := len(f.folded); k > 0 {
+		prev = f.folded[k-1]
+	}
+	f.starts = append(f.starts, start)
+	f.folded = append(f.folded, prev+uint64(n-1)) //nolint:gosec // G115: n >= 2, a run length
+}
+
+// frameOf returns the index of the frame holding op, which is not the second or a
+// later op of a coalesced run.
+func (f *opFrames) frameOf(op uint64) uint64 {
+	// The runs that begin before op all end before it.
+	k, _ := slices.BinarySearch(f.starts, op)
+	if k == 0 {
+		return op
+	}
+	return op - f.folded[k-1]
+}
+
+// opFramesPool recycles [opFrames] values, so a commit that coalesces runs
+// allocates no run list in the steady state.
+var opFramesPool = sync.Pool{New: func() any {
+	metrics.IncCounter("store.pool.op_frames.new", 1)
+	return new(opFrames)
+}}
+
+// getOpFrames returns an empty [opFrames] from the pool.
+func getOpFrames() *opFrames {
+	metrics.IncCounter("store.pool.op_frames.get", 1)
+	f, _ := opFramesPool.Get().(*opFrames)
+	if f == nil {
+		metrics.IncCounter("store.pool.op_frames.new", 1)
+		f = new(opFrames)
+	}
+	return f
+}
+
+// putOpFrames empties f, keeping its storage, and returns it to the pool.
+func putOpFrames(f *opFrames) {
+	f.starts, f.folded = f.starts[:0], f.folded[:0]
+	metrics.IncCounter("store.pool.op_frames.put", 1)
+	opFramesPool.Put(f)
 }

@@ -156,9 +156,40 @@ func profileCorpusArms(t *testing.T, g *lpg.Graph[string, float64]) []profileCor
 	return []profileCorpusArm{
 		{"plain", NewEngine(g)},
 		{"indexed+parallel", indexed},
+		{"schema-indexes", profileSchemaIndexArm(t)},
 		{"cyclic-intersect", NewEngineWithOptions(g, EngineOptions{EnableCyclicIntersect: true})},
 		{"parallel", NewEngineWithOptions(g, EngineOptions{ParallelScanThreshold: 10})},
 	}
+}
+
+// profileSchemaIndexArm is an engine over its own graph, written through Cypher
+// so its relationships carry the handles a relationship index needs, with a
+// relationship-property index and a LOOKUP index (rmp #2166) and a bit-sliced
+// node index (rmp #3200). The corpus graph's raw-API edges carry no handles, so
+// a relationship index over them always declines.
+func profileSchemaIndexArm(t *testing.T) *Engine {
+	t.Helper()
+	eng := NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	for _, q := range []string{
+		"UNWIND range(0, 199) AS i CREATE (:P {name: 'nm' + toString(i), age: i % 40, bt: i, big: 100000 + i})-[:K {w: i % 50}]->(:P {age: i % 7})",
+		"CREATE INDEX FOR ()-[r:K]-() ON (r.w) OPTIONS {indexType: 'btree'}",
+		"CREATE LOOKUP INDEX FOR ()-[r]-() ON EACH type(r)",
+		"CREATE INDEX FOR (p:P) ON (p.big) OPTIONS {indexType: 'bsi'}",
+	} {
+		res, err := eng.RunInTxAny(context.Background(), q, nil)
+		if err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+		for res.Next() {
+		}
+		if rerr := res.Err(); rerr != nil {
+			t.Fatalf("%s: %v", q, rerr)
+		}
+		if cerr := res.Close(); cerr != nil {
+			t.Fatalf("%s close: %v", q, cerr)
+		}
+	}
+	return eng
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -242,12 +273,25 @@ var profileCorpus = []string{
 	"MATCH (n:P) WHERE n.bt >= 100 RETURN n.age",
 	"UNWIND ['nm7','nm8'] AS k MATCH (n:P) WHERE n.name = k RETURN n.age",
 
+	// Schema indexes (the schema-indexes arm): relationship-property seek and
+	// range (rmp #2166), the LOOKUP type scan, and the bit-sliced aggregation and
+	// range (rmp #3200).
+	"MATCH (a)-[r:K]->(b) WHERE r.w = 5 RETURN b.age",
+	"MATCH (a)-[r:K]->(b) WHERE r.w > 3 AND r.w < 6 RETURN b.age",
+	"MATCH (a)-[r:K]->(b) WHERE b.name IS NULL RETURN a.age",
+	"MATCH (n:P) RETURN sum(n.big), max(n.big), count(n.big)",
+	"MATCH (n:P) WHERE n.big >= 100010 AND n.big < 100020 RETURN avg(n.big)",
+	"MATCH (n:P) WHERE n.big >= 100010 AND n.big < 100012 RETURN n.age",
+	// A USING JOIN ON hint's NodeHashJoin (rmp #2165).
+	"MATCH (a:P)-[r1:K]->(v:P)-[r2:K]->(c:P) USING JOIN ON v RETURN a.age, c.age",
+
 	// Subqueries and pattern predicates — the apply family.
 	"MATCH (a:P) WHERE exists { MATCH (a)-[:K]->(b:P) } RETURN a.age",
 	"MATCH (a:P) WHERE NOT exists { MATCH (a)-[:K]->(b:P) } RETURN a.age",
 	"MATCH (a:P) WHERE (a)-[:K]->(:P) RETURN a.age",
 	"MATCH (a:P) RETURN a.age, count { MATCH (a)-[:K]->(b:P) } AS c",
 	"MATCH (a:P) RETURN [(a)-[:K]->(b:P) | b.age] AS l",
+	"MATCH (a:P) CALL { WITH a MATCH (a)-[:K]->(b:P) RETURN b.age AS x } RETURN a.age, x",
 
 	// Shortest path.
 	"MATCH (a:P {name:'nm0'}), (b:P {name:'nm7'}), p = shortestPath((a)-[:K*1..5]->(b)) RETURN length(p)",
@@ -328,6 +372,11 @@ func TestProfile_DerivedCorpusShapeCardinalityAndCompleteness(t *testing.T) {
 // asserted to be exact and disjoint against what the corpus renders, so this list
 // cannot rot silently in either direction.
 var profileCorpusExcluded = map[string]string{
+	// Since rmp #3192 the O(1) AllNodesCountScan is tried first for the one shape the
+	// parallel count reduce admits, so no engine-planned read reaches it. Its
+	// PROFILE accounting is gated at the operator level in cypher/exec
+	// (parallel_storage_accesses_test.go, parallel_aggregate_test.go).
+	"ParallelCountScan": "not plannable: the count store answers its only shape first (rmp #3192); gated in cypher/exec",
 	// The corpus is a READ corpus: its parity check compares PROFILE against
 	// Engine.Run, which refuses a writing statement. A profiled write is measured
 	// on the write path since rmp #2790 and is gated separately, in

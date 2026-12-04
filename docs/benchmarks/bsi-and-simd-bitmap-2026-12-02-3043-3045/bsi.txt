@@ -1,0 +1,76 @@
+goos: darwin
+goarch: arm64
+pkg: github.com/FlavioCFOliveira/GoGraph/graph/index/btree
+cpu: Apple M4
+BenchmarkBSIEval/op=range_1pct/impl=btree-10         	    2402	    493399 ns/op	   62458 B/op	     175 allocs/op
+BenchmarkBSIEval/op=range_1pct/impl=btree-10         	    2632	    474903 ns/op	   62456 B/op	     175 allocs/op
+BenchmarkBSIEval/op=range_1pct/impl=btree-10         	    2384	    477395 ns/op	   62456 B/op	     175 allocs/op
+BenchmarkBSIEval/op=range_1pct/impl=btree-10         	    2607	    464074 ns/op	   62456 B/op	     175 allocs/op
+BenchmarkBSIEval/op=range_1pct/impl=btree-10         	    2607	    455030 ns/op	   62456 B/op	     175 allocs/op
+BenchmarkBSIEval/op=range_1pct/impl=bsi-10           	    2745	    421936 ns/op	  970376 B/op	     721 allocs/op
+BenchmarkBSIEval/op=range_1pct/impl=bsi-10           	    2835	    421029 ns/op	  970376 B/op	     721 allocs/op
+BenchmarkBSIEval/op=range_1pct/impl=bsi-10           	    2880	    419275 ns/op	  970378 B/op	     721 allocs/op
+BenchmarkBSIEval/op=range_1pct/impl=bsi-10           	    2808	    419675 ns/op	  970376 B/op	     721 allocs/op
+BenchmarkBSIEval/op=range_1pct/impl=bsi-10           	    2776	    420197 ns/op	  970376 B/op	     721 allocs/op
+BenchmarkBSIEval/op=range_10pct/impl=btree-10        	     181	   6576225 ns/op	  531960 B/op	     271 allocs/op
+BenchmarkBSIEval/op=range_10pct/impl=btree-10        	     183	   6522772 ns/op	  531960 B/op	     271 allocs/op
+BenchmarkBSIEval/op=range_10pct/impl=btree-10        	     183	   6519189 ns/op	  531960 B/op	     271 allocs/op
+BenchmarkBSIEval/op=range_10pct/impl=btree-10        	     184	   6492907 ns/op	  531960 B/op	     271 allocs/op
+BenchmarkBSIEval/op=range_10pct/impl=btree-10        	     182	   6577918 ns/op	  531960 B/op	     271 allocs/op
+BenchmarkBSIEval/op=range_10pct/impl=bsi-10          	    1621	    686399 ns/op	 1399480 B/op	     766 allocs/op
+BenchmarkBSIEval/op=range_10pct/impl=bsi-10          	    1783	    668266 ns/op	 1399480 B/op	     766 allocs/op
+BenchmarkBSIEval/op=range_10pct/impl=bsi-10          	    1758	    677047 ns/op	 1399480 B/op	     766 allocs/op
+BenchmarkBSIEval/op=range_10pct/impl=bsi-10          	    1718	    678335 ns/op	 1399480 B/op	     766 allocs/op
+BenchmarkBSIEval/op=range_10pct/impl=bsi-10          	    1688	    673165 ns/op	 1399480 B/op	     766 allocs/op
+BenchmarkBSIEval/op=range_label_10pct/impl=btree-10  	     178	   6680953 ns/op	  639352 B/op	     303 allocs/op
+BenchmarkBSIEval/op=range_label_10pct/impl=btree-10  	     178	   6669894 ns/op	  639352 B/op	     303 allocs/op
+BenchmarkBSIEval/op=range_label_10pct/impl=btree-10  	     178	   6672711 ns/op	  639352 B/op	     303 allocs/op
+BenchmarkBSIEval/op=range_label_10pct/impl=btree-10  	     177	   6731388 ns/op	  639352 B/op	     303 allocs/op
+BenchmarkBSIEval/op=range_label_10pct/impl=btree-10  	     178	   6666296 ns/op	  639352 B/op	     303 allocs/op
+BenchmarkBSIEval/op=range_label_10pct/impl=bsi-10    	    1924	    587766 ns/op	 1349576 B/op	     721 allocs/op
+BenchmarkBSIEval/op=range_label_10pct/impl=bsi-10    	    2026	    587932 ns/op	 1349576 B/op	     721 allocs/op
+BenchmarkBSIEval/op=range_label_10pct/impl=bsi-10    	    1969	    592154 ns/op	 1349576 B/op	     721 allocs/op
+BenchmarkBSIEval/op=range_label_10pct/impl=bsi-10    	    1933	    590688 ns/op	 1349576 B/op	     721 allocs/op
+BenchmarkBSIEval/op=range_label_10pct/impl=bsi-10    	    1993	    589144 ns/op	 1349576 B/op	     721 allocs/op
+BenchmarkBSIEval/op=sum_range_label_10pct/impl=btree-10         	     172	   6907208 ns/op	  639512 B/op	     304 allocs/op
+BenchmarkBSIEval/op=sum_range_label_10pct/impl=btree-10         	     171	   6951965 ns/op	  639512 B/op	     304 allocs/op
+BenchmarkBSIEval/op=sum_range_label_10pct/impl=btree-10         	     170	   6979364 ns/op	  639512 B/op	     304 allocs/op
+BenchmarkBSIEval/op=sum_range_label_10pct/impl=btree-10         	     172	   6893481 ns/op	  639512 B/op	     304 allocs/op
+BenchmarkBSIEval/op=sum_range_label_10pct/impl=btree-10         	     174	   6865860 ns/op	  639512 B/op	     304 allocs/op
+BenchmarkBSIEval/op=sum_range_label_10pct/impl=bsi-10           	    1558	    723293 ns/op	 1351548 B/op	     767 allocs/op
+BenchmarkBSIEval/op=sum_range_label_10pct/impl=bsi-10           	    1650	    747764 ns/op	 1351422 B/op	     767 allocs/op
+BenchmarkBSIEval/op=sum_range_label_10pct/impl=bsi-10           	    1610	    729252 ns/op	 1351417 B/op	     767 allocs/op
+BenchmarkBSIEval/op=sum_range_label_10pct/impl=bsi-10           	    1579	    734256 ns/op	 1351417 B/op	     767 allocs/op
+BenchmarkBSIEval/op=sum_range_label_10pct/impl=bsi-10           	    1586	    731065 ns/op	 1351419 B/op	     767 allocs/op
+BenchmarkBSIEval/op=minmax_range_label_10pct/impl=btree-10      	     172	   6939625 ns/op	  639512 B/op	     304 allocs/op
+BenchmarkBSIEval/op=minmax_range_label_10pct/impl=btree-10      	     171	   6938353 ns/op	  639512 B/op	     304 allocs/op
+BenchmarkBSIEval/op=minmax_range_label_10pct/impl=btree-10      	     172	   6919734 ns/op	  639512 B/op	     304 allocs/op
+BenchmarkBSIEval/op=minmax_range_label_10pct/impl=btree-10      	     172	   6924030 ns/op	  639512 B/op	     304 allocs/op
+BenchmarkBSIEval/op=minmax_range_label_10pct/impl=btree-10      	     174	   6892113 ns/op	  639512 B/op	     304 allocs/op
+BenchmarkBSIEval/op=minmax_range_label_10pct/impl=bsi-10        	    1065	   1113859 ns/op	 3120456 B/op	    2760 allocs/op
+BenchmarkBSIEval/op=minmax_range_label_10pct/impl=bsi-10        	    1088	   1094606 ns/op	 3120456 B/op	    2760 allocs/op
+BenchmarkBSIEval/op=minmax_range_label_10pct/impl=bsi-10        	    1083	   1090251 ns/op	 3120456 B/op	    2760 allocs/op
+BenchmarkBSIEval/op=minmax_range_label_10pct/impl=bsi-10        	    1068	   1099546 ns/op	 3120456 B/op	    2760 allocs/op
+BenchmarkBSIEval/op=minmax_range_label_10pct/impl=bsi-10        	    1084	   1107579 ns/op	 3120456 B/op	    2760 allocs/op
+BenchmarkBSIEval/op=sum_label/impl=btree-10                     	     428	   2755092 ns/op	     160 B/op	       1 allocs/op
+BenchmarkBSIEval/op=sum_label/impl=btree-10                     	     435	   2751053 ns/op	     160 B/op	       1 allocs/op
+BenchmarkBSIEval/op=sum_label/impl=btree-10                     	     434	   2751741 ns/op	     160 B/op	       1 allocs/op
+BenchmarkBSIEval/op=sum_label/impl=btree-10                     	     435	   2767238 ns/op	     160 B/op	       1 allocs/op
+BenchmarkBSIEval/op=sum_label/impl=btree-10                     	     430	   2773838 ns/op	     160 B/op	       1 allocs/op
+BenchmarkBSIEval/op=sum_label/impl=bsi-10                       	   35468	     33920 ns/op	    1840 B/op	      46 allocs/op
+BenchmarkBSIEval/op=sum_label/impl=bsi-10                       	   35307	     34293 ns/op	    1840 B/op	      46 allocs/op
+BenchmarkBSIEval/op=sum_label/impl=bsi-10                       	   34939	     34092 ns/op	    1840 B/op	      46 allocs/op
+BenchmarkBSIEval/op=sum_label/impl=bsi-10                       	   34790	     34325 ns/op	    1840 B/op	      46 allocs/op
+BenchmarkBSIEval/op=sum_label/impl=bsi-10                       	   32384	     35996 ns/op	    1840 B/op	      46 allocs/op
+BenchmarkBSIEval/op=minmax_label/impl=btree-10                  	     432	   2762791 ns/op	     160 B/op	       1 allocs/op
+BenchmarkBSIEval/op=minmax_label/impl=btree-10                  	     434	   2751369 ns/op	     160 B/op	       1 allocs/op
+BenchmarkBSIEval/op=minmax_label/impl=btree-10                  	     429	   2786648 ns/op	     160 B/op	       1 allocs/op
+BenchmarkBSIEval/op=minmax_label/impl=btree-10                  	     435	   2756384 ns/op	     160 B/op	       1 allocs/op
+BenchmarkBSIEval/op=minmax_label/impl=btree-10                  	     435	   2753476 ns/op	     160 B/op	       1 allocs/op
+BenchmarkBSIEval/op=minmax_label/impl=bsi-10                    	    3086	    389688 ns/op	 1694440 B/op	    1793 allocs/op
+BenchmarkBSIEval/op=minmax_label/impl=bsi-10                    	    2924	    392075 ns/op	 1694440 B/op	    1793 allocs/op
+BenchmarkBSIEval/op=minmax_label/impl=bsi-10                    	    3068	    384055 ns/op	 1694440 B/op	    1793 allocs/op
+BenchmarkBSIEval/op=minmax_label/impl=bsi-10                    	    3006	    385207 ns/op	 1694440 B/op	    1793 allocs/op
+BenchmarkBSIEval/op=minmax_label/impl=bsi-10                    	    3127	    382120 ns/op	 1694440 B/op	    1793 allocs/op
+PASS
+exit 0

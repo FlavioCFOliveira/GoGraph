@@ -59,7 +59,7 @@ import (
 // can silently consume the other's result.
 var (
 	stripAttrString string
-	stripAttrMap    map[string]string
+	stripAttrMap    []AutoParam
 	stripAttrBool   bool
 )
 
@@ -85,7 +85,8 @@ func stripShapeIdents(k int) string {
 
 // stripShapeQuoteFree is stripShapeIdents with the literal written as a
 // parameter. It has the same identifier count and no quote byte anywhere, so
-// StripLiterals must reject it in the two IndexByte passes of the fast path
+// StripLiterals must hoist nothing from it (its digits are all glued to an
+// identifier), and it must do so
 // without allocating. It is the control: whatever this costs is what a fully
 // parameterised statement pays, and the difference against stripShapeIdents at
 // the same k is what ONE literal costs a statement of that size.

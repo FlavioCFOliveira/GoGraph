@@ -65,6 +65,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	cmetrics "github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
 // resultApplier and explicitTxApplier deliver one transaction's buffered index
@@ -159,25 +160,39 @@ func commitApplyShards(buf *exec.IndexBuffer, nodes lpg.CommitNodes) uint64 {
 		if !lastPrivate {
 			shards |= 1 << lpg.CommitApplyShard(c.Node)
 		}
+		// A relationship change is reconciled by a relationship index over BOTH
+		// orientations of its (Node, Dst) pair (rmp #2166, relprop.Index), so the
+		// end node's shard is locked too: every commit that reconciles one
+		// unordered pair then holds both shards, they serialise, and the later
+		// one's snapshot contains the earlier one's stamped commit (audit F1).
+		if c.IsEdgeChange() && c.Dst != c.Node && !nodes.Private(c.Dst) {
+			shards |= 1 << lpg.CommitApplyShard(c.Dst)
+		}
 	}
 	return shards
 }
 
 // commitNodeStates recycles the per-apply resolution state, so a commit that
 // delivers index changes allocates nothing for it in steady state.
-var commitNodeStates = sync.Pool{New: func() any { return new(commitNodeState) }}
+var commitNodeStates = sync.Pool{New: func() any {
+	cmetrics.IncCounter("cypher.pool.commit_node_states.new", 1)
+	return new(commitNodeState)
+}}
 
 // applyCommitted delivers buf's changes resolved against snap, the state the
 // commit produces; see [lpg.CommitApplier.ApplyCommitted].
 func applyCommitted(buf *exec.IndexBuffer, mgr *index.Manager, g *lpg.Graph[string, float64], snap *lpg.Snapshot) {
+	cmetrics.IncCounter("cypher.pool.commit_node_states.get", 1)
 	st, ok := commitNodeStates.Get().(*commitNodeState)
 	if !ok {
+		cmetrics.IncCounter("cypher.pool.commit_node_states.new", 1)
 		st = new(commitNodeState)
 	}
 	st.g = g
 	st.reset(snap)
 	buf.CommitInState(mgr, st)
 	st.g, st.snap = nil, nil
+	cmetrics.IncCounter("cypher.pool.commit_node_states.put", 1)
 	commitNodeStates.Put(st)
 }
 

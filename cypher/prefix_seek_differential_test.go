@@ -273,6 +273,14 @@ func TestPrefixSeekDifferential(t *testing.T) {
 			if tc.wantSeek && strings.Contains(planOff, "NodeByIndexRangeScan") {
 				t.Fatalf("disabled arm also seeks — the differential is degenerate\nplan:\n%s", planOff)
 			}
+			// Where no seek serves the prefix — the gate vetoed it, or the rewrite is
+			// off — the scan's filter is the unboxed ColumnarFilter (rmp #2246).
+			if !tc.wantSeek && !columnarFilterOverLabelScan(planOn) {
+				t.Fatalf("enabled arm: a vetoed prefix must plan ColumnarFilter over NodeByLabelScan\nplan:\n%s", planOn)
+			}
+			if !columnarFilterOverLabelScan(planOff) {
+				t.Fatalf("disabled arm: want ColumnarFilter over NodeByLabelScan\nplan:\n%s", planOff)
+			}
 
 			want := prefixOracle(truth, tc.prefix)
 			gotOn := runPrefixRows(t, engOn, query, nil)
@@ -285,6 +293,18 @@ func TestPrefixSeekDifferential(t *testing.T) {
 			assertSameStrings(t, "enabled vs disabled", gotOn, gotOff)
 		})
 	}
+}
+
+// columnarFilterOverLabelScan reports whether plan has a ColumnarFilter line whose
+// next line is a NodeByLabelScan — the filter's child.
+func columnarFilterOverLabelScan(plan string) bool {
+	lines := strings.Split(plan, "\n")
+	for i := 0; i+1 < len(lines); i++ {
+		if strings.Contains(lines[i], "ColumnarFilter") && strings.Contains(lines[i+1], "NodeByLabelScan") {
+			return true
+		}
+	}
+	return false
 }
 
 // TestPrefixSeekDifferentialNegatives pins the shapes that must NOT be
@@ -433,14 +453,13 @@ func TestPrefixSeekDifferentialNegatives(t *testing.T) {
 }
 
 // TestPrefixSeekConjunctions covers a prefix conjoined with another bound. A
-// prefix yields BOTH a lower and an upper bound, so mergeRangeBounds keeps one
-// bound from each side of the AND and DISCARDS the other two. That is sound only
-// because every bound it retains is a necessary condition of its own conjunct,
-// and therefore of the conjunction — which also means a merged interval with
-// lo > hi can only arise when the true match set is empty, since a witness would
-// have to satisfy both retained bounds. These cases pin that reasoning against
-// the absolute oracle, including the nested and the disjoint prefix pairs where
-// the merged interval is deliberately looser than optimal.
+// prefix yields BOTH a lower and an upper bound, and the extraction keeps the
+// tightest lower and the tightest upper bound across the conjuncts (rmp #2245).
+// That is sound because every bound it retains is a necessary condition of its own
+// conjunct, and therefore of the conjunction — which also means a merged interval
+// with lo > hi can only arise when the true match set is empty, since a witness
+// would have to satisfy both retained bounds. These cases pin that reasoning
+// against the absolute oracle, including the nested and the disjoint prefix pairs.
 func TestPrefixSeekConjunctions(t *testing.T) {
 	t.Parallel()
 
@@ -465,26 +484,25 @@ func TestPrefixSeekConjunctions(t *testing.T) {
 		query string
 		want  []string
 	}{{
-		// Nested prefixes: the merged interval is ["name00", "name001") — a proper
-		// SUPERSET of the true ["name000", "name001"), which the Filter narrows.
+		// Nested prefixes: the tightest bounds give ["name000", "name001"), which
+		// is exactly the true interval.
 		name:  "nested_prefixes",
 		query: `MATCH (p:` + pfxDiffLabel + `) WHERE p.name STARTS WITH "name00" AND p.name STARTS WITH "name000" RETURN p.name`,
 		want: twoPredOracle(func(v string) bool {
 			return strings.HasPrefix(v, "name00") && strings.HasPrefix(v, "name000")
 		}),
 	}, {
-		// Disjoint prefixes, low-then-high: mergeRangeBounds keeps the LEFT
-		// conjunct's lower bound and the RIGHT one's upper bound, so this order
-		// yields the very wide ["name000", "zz{"] — sound but unselective, which
-		// the gate then declines.
+		// Disjoint prefixes, low-then-high: the tightest bounds are lo "zzz" and
+		// hi "name001", an INVERTED interval, which is empty exactly as the true
+		// match set is.
 		name:  "disjoint_prefixes_widening",
 		query: `MATCH (p:` + pfxDiffLabel + `) WHERE p.name STARTS WITH "name000" AND p.name STARTS WITH "zzz" RETURN p.name`,
 		want:  []string{},
 	}, {
-		// The SAME predicate with the conjuncts swapped merges to an INVERTED
-		// interval (lo "zzz" > hi "name001"). That can only ever happen when the
-		// true match set is empty — a witness would have to satisfy both retained
-		// bounds — so an empty seek result is correct here rather than a miss.
+		// The SAME predicate with the conjuncts swapped merges to the same
+		// inverted interval. That can only ever happen when the true match set is
+		// empty — a witness would have to satisfy both retained bounds — so an
+		// empty seek result is correct here rather than a miss.
 		name:  "disjoint_prefixes_inverted",
 		query: `MATCH (p:` + pfxDiffLabel + `) WHERE p.name STARTS WITH "zzz" AND p.name STARTS WITH "name000" RETURN p.name`,
 		want:  []string{},

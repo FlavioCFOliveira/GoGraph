@@ -57,7 +57,9 @@ func TestParseCreateConstraint_RejectsUnsupportedForms(t *testing.T) {
 		{"relationship", `CREATE CONSTRAINT c FOR ()-[r:KNOWS]-() REQUIRE r.since IS NOT NULL`, "relationship"},
 		{"composite", `CREATE CONSTRAINT c FOR (n:User) REQUIRE (n.a, n.b) IS UNIQUE`, "composite"},
 		{"node key", `CREATE CONSTRAINT c FOR (n:User) REQUIRE n.a IS NODE KEY`, "NODE KEY"},
-		{"type", `CREATE CONSTRAINT c FOR (n:User) REQUIRE n.a IS :: STRING`, "type"},
+		// Property-type constraints are supported since rmp #2202; a type a
+		// constraint cannot require is still rejected, naming the type.
+		{"unsupported type", `CREATE CONSTRAINT c FOR (n:User) REQUIRE n.a IS :: MAP`, "MAP"},
 		{"mismatched connective", `CREATE CONSTRAINT c FOR (n:User) ASSERT n.a IS UNIQUE`, "REQUIRE"},
 	}
 	for _, tc := range cases {

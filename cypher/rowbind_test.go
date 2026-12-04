@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"os/exec"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -38,11 +39,9 @@ import (
 // ─────────────────────────────────────────────────────────────────────────────
 
 // mapLookupRuntimeCalls is every runtime entry point a Go map READ can compile
-// to. A map WRITE (mapassign*) is deliberately absent: the RowContext is still a
-// map keyed by variable name, and binding it positionally is rmp #2876, out of
-// scope here. Listing the read routines explicitly — rather than matching the
-// substring "map" — is what keeps the assertion from passing merely because a
-// symbol was renamed.
+// to. Listing the routines explicitly — rather than matching the substring "map"
+// — is what keeps the assertion from passing merely because a symbol was
+// renamed.
 var mapLookupRuntimeCalls = []string{
 	"runtime.mapaccess1(",
 	"runtime.mapaccess2(",
@@ -58,10 +57,32 @@ var mapLookupRuntimeCalls = []string{
 	"runtime.mapaccess2_fat(",
 }
 
+// mapWriteRuntimeCalls is every runtime entry point a Go map WRITE, delete or
+// clear can compile to. Since rmp #2876 the per-row path binds by slot index, so
+// none of these may appear on it either.
+var mapWriteRuntimeCalls = []string{
+	"runtime.mapassign(",
+	"runtime.mapassign_fast32(",
+	"runtime.mapassign_fast64(",
+	"runtime.mapassign_fast64ptr(",
+	"runtime.mapassign_faststr(",
+	"runtime.mapdelete(",
+	"runtime.mapdelete_faststr(",
+	"runtime.mapclear(",
+	"runtime.makemap(",
+	"runtime.makemap_small(",
+}
+
 // TestPopulateRowCtx_PerRowPathPerformsNoNameLookup compiles this package with
 // -gcflags=-S and asserts that the emitted body of [populateRowCtx] — the
 // function that runs once per ROW and, before rmp #2865, asked up to seven
-// name-keyed map questions per VARIABLE — calls no map-lookup routine at all.
+// name-keyed map questions per VARIABLE — calls no map routine at all: no
+// lookup since rmp #2865, and no write since rmp #2876, which binds the row's
+// variables into positional slots. It asserts the same of the two functions the
+// evaluator resolves a variable through on such a row, [expr.RowLayout.Index]
+// and the slot read behind [expr.RowContext.Get]: the context a plan builds
+// carries no overflow map (TestRowCtx_ResolvableShapesCarryNoOverflow), so
+// those two are the whole of a variable read.
 //
 // It is deliberately structural. A behavioural test cannot tell "resolved once"
 // from "probed per row", because the two produce the same rows; and a reading of
@@ -74,8 +95,9 @@ var mapLookupRuntimeCalls = []string{
 // symbol filter including none at all), so an objdump-based form of this test
 // would pass vacuously.
 //
-// At f62a3c83 — the commit this change is built on — the same body contained
-// nine runtime.mapaccess2_faststr calls and one runtime.mapaccess1_faststr call.
+// At f62a3c83 — the commit rmp #2865 was built on — the same body contained
+// nine runtime.mapaccess2_faststr calls and one runtime.mapaccess1_faststr call;
+// at 2c7865a2, before rmp #2876, it still contained runtime.mapassign_faststr.
 func TestPopulateRowCtx_PerRowPathPerformsNoNameLookup(t *testing.T) {
 	t.Parallel()
 	if _, err := exec.LookPath("go"); err != nil {
@@ -92,17 +114,41 @@ func TestPopulateRowCtx_PerRowPathPerformsNoNameLookup(t *testing.T) {
 		t.Fatalf("no STEXT block for populateRowCtx in the assembly listing (%d bytes): the "+
 			"extraction matched nothing, so this test proves nothing", len(listing))
 	}
-	for _, call := range mapLookupRuntimeCalls {
+	allMapCalls := append(slices.Clone(mapLookupRuntimeCalls), mapWriteRuntimeCalls...)
+	for _, call := range allMapCalls {
 		if strings.Contains(body, call) {
-			t.Errorf("populateRowCtx still calls %s: a name lookup survives on the per-row path", call)
+			t.Errorf("populateRowCtx still calls %s: a map operation survives on the per-row path", call)
 		}
 	}
-	// The counterweight: assert the write is STILL there. Without it a build that
-	// accidentally emptied the loop would pass the assertion above for the wrong
-	// reason.
-	if !strings.Contains(body, "runtime.mapassign_faststr(") {
-		t.Error("populateRowCtx calls no map assignment either: the loop is not binding anything, " +
-			"so the absence of lookups above proves nothing")
+	// The counterweight: assert the loop still BINDS — it still reaches the node
+	// upgrade that produces a slot's value. Without it a build that accidentally
+	// emptied the loop would pass the assertion above for the wrong reason.
+	if !strings.Contains(body, "cypher.upgradeNodeIDToValue") {
+		t.Error("populateRowCtx no longer reaches the node upgrade: the loop is not binding anything, " +
+			"so the absence of map calls above proves nothing")
+	}
+
+	_, exprListing, err := testbin.Go(context.Background(), ".", "build", "-gcflags=-S", "github.com/FlavioCFOliveira/GoGraph/cypher/expr")
+	if err != nil {
+		t.Skipf("go build -gcflags=-S failed (%v): %s", err, truncate(string(exprListing), 400))
+	}
+	for _, sym := range []string{
+		"github.com/FlavioCFOliveira/GoGraph/cypher/expr.(*RowLayout).Index",
+		"github.com/FlavioCFOliveira/GoGraph/cypher/expr.RowContext.slotValue",
+	} {
+		fb, ok := funcAssembly(string(exprListing), sym)
+		if !ok {
+			t.Fatalf("no STEXT block for %s in the assembly listing: the extraction matched nothing", sym)
+		}
+		for _, call := range allMapCalls {
+			if strings.Contains(fb, call) {
+				t.Errorf("%s calls %s: a variable read over plan-time slots performs a map operation", sym, call)
+			}
+		}
+		if !strings.Contains(fb, "runtime.memequal") && !strings.Contains(fb, "strings.Compare") &&
+			!strings.Contains(fb, "cmpstring") && !strings.Contains(fb, "RowLayout).Index") {
+			t.Errorf("%s compares no name: the extraction matched an unrelated body", sym)
+		}
 	}
 }
 

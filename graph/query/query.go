@@ -196,6 +196,16 @@ func equalValue(a, b lpg.PropertyValue) bool {
 		x, _ := a.Time()
 		y, _ := b.Time()
 		return x.Equal(y)
+	case lpg.PropTemporal:
+		// Same value in the same representation, as the tagged strings temporals
+		// were stored as before rmp #3186 compared.
+		x, _ := a.Temporal()
+		y, _ := b.Temporal()
+		return x == y
+	case lpg.PropPoint:
+		x, _ := a.Point()
+		y, _ := b.Point()
+		return x == y
 	case lpg.PropBytes:
 		x, _ := a.Bytes()
 		y, _ := b.Bytes()

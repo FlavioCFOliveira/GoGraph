@@ -15,7 +15,7 @@ These four properties are non-negotiable invariants of the module. Every change 
 The module is **100% compliant with the openCypher TCK** (Technology Compatibility Kit) at the execution level, as published at <https://opencypher.org/>. Every development must guarantee that the module remains 100% compatible with the openCypher specification.
 
 - The full openCypher TCK execution suite is fully green: every scenario in `cypher/tck/features/` passes, with no `failed`, no `undefined`, and no `pending` steps.
-- The regression gate in `cypher/tck/runner_test.go` (`const tckExecutionBaseline`) is set to the full scenario count. Any change that lowers the passing count fails `go test ./cypher/tck/...` — run locally as part of `make ci` before every push that is not documentation-only — and must not be merged.
+- The regression gate in `cypher/tck/runner_test.go` (`const tckExecutionBaseline`) is set to the full scenario count. Any change that lowers the passing count fails `go test ./cypher/tck/...` — run locally, as part of `make ci` or on its own, when the user requests it — and must not be merged.
 - Conformance is evidence-based: do not claim openCypher behaviour from memory. When a question arises, consult the openCypher 9 specification, the relevant TCK feature file, or the upstream openCypher reference implementation before changing behaviour.
 - New features that the openCypher TCK does not cover are allowed only when they do not conflict with any TCK-covered semantics.
 
@@ -99,21 +99,27 @@ Development proceeds as **repeated iterations** of three steps, and the cycle
 repeats until the objectives are met:
 
 ```
-1. Analyse  →  2. Write all the code, in bulk  →  3. Test the changes made in step 2
+1. PLANNING  →  2. IMPLEMENTATION  →  3. TESTS
 ```
 
-- **1. Analyse.** Establish what is required — the task and the sprint objective it
-  serves, the code involved, the evidence — and decide what must change, before
-  writing anything. Then identify the **shortest path** to the objectives and
-  requirements, without loss of quality in the deliverable, taking the available
-  synergy and convergence into account (see
+- **1. PLANNING — establish the scope of the work.** Analyse what must be
+  delivered — the task and the sprint objective it serves, the code involved, the
+  evidence — and identify the operations and pieces of work that are technically or
+  functionally close, so that they are joined into a **single work effort**.
+  **Prepare everything the next phase needs so that IMPLEMENTATION runs in exactly
+  one pass**: the files and symbols to change, the design decisions taken, the
+  questions put to the user and answered, and the tests that will prove the
+  delivery. Decide what must change before writing anything, and identify the **shortest path** to
+  the objectives and requirements, without loss of quality in the deliverable (see
   [Work synergy policy](#work-synergy-policy)); only then proceed.
-- **2. Write all the code, in bulk.** Produce in one pass the **complete** set of
-  changes the analysis calls for. Wherever possible, write all the code of a task —
-  or of several tasks together — in bulk, rather than a trickle of small edits each
-  followed by its own test run.
-- **3. Test the changes made in step 2.** Exercise what was just written, and only
-  that; see [What to test, and when](#what-to-test-and-when).
+- **2. IMPLEMENTATION — produce the code that reaches the objective.** Write all
+  the code needed to deliver what was asked, based on the planning, in **one single
+  code-writing pass**: the complete set of changes, for one task or several tasks
+  together, never a trickle of small edits each followed by its own test run.
+- **3. TESTS — confirm the quality of the delivery.** Verify that what is being
+  delivered matches what was asked, running only the tests chosen for that
+  validation — never the whole codebase; see
+  [What to test, and when](#what-to-test-and-when).
 
 Then iterate: when step 3 shows the objectives are not yet met, return to step 1
 carrying the evidence the tests produced. The cycle closes only once the objectives
@@ -165,6 +171,17 @@ is skipped or reordered.
 
 #### What to test, and when
 
+- **Never run the whole test suite as a matter of course.** `make ci`,
+  `go test ./...`, the full openCypher TCK, and the crash/recovery battery run
+  **only when the user explicitly asks for them** — never automatically, never at
+  the end of a task or a development cycle, never before a push, at sprint close,
+  or at release preparation unless the user has asked.
+- **At the end of each development cycle, test only the code that was changed.**
+  Run the tests that exercise the code the cycle touched — its own tests and the
+  new tests that prove it — and nothing else.
+- **Vacuous runs are forbidden.** A test that cannot fail because of the change in
+  hand does not confirm that the change succeeded, so it is not run. Every test
+  executed must be able to reveal a defect in the code just written.
 - **Every delivered development carries the tests that prove it conforms to its
   requirements** — unit, integration, or whatever kind each situation calls for.
 - **Tests run only within the blast radius of the change.** A run that does not
@@ -185,22 +202,22 @@ is skipped or reordered.
   stability is affected** — direct dependents, and any component the change can
   reach. Decide this from the change itself: a package the change cannot reach does
   not warrant a run.
-- **The full `make ci` gate is reserved for key moments**, and there are exactly
-  four: release preparation, the close of a sprint, any push that is not
-  documentation-only, and a specific request from the user. Close to development,
-  test only the developed code; at release, test with wider reach. At any other moment the full battery runs only when the change is
-  large or has wide impact, and that judgement is stated explicitly. For a push,
-  only its correctness stages decide; measurement stages are
-  reported, never gating (see [Tests and validation](#concrete-applications)). The full gate is never a per-task step and never a reflex at
-  the end of an iteration.
+- **The full `make ci` gate runs only at the user's explicit request.** No other
+  moment triggers it: not a push, not the close of a sprint, not release
+  preparation, not a large change. When a wider run seems warranted, ask the user;
+  never start it unilaterally. When it does run, only its correctness stages
+  decide; measurement stages are reported, never gating (see
+  [Tests and validation](#concrete-applications)).
 - **Every new test is effective at minimum cost.** When writing a test, size its
   workload, iterations, goroutine counts, data and duration to the smallest that
   still proves its claim, so that it can still fail on the defect it guards. Never
   spend CPU, memory, disk or wall-clock time beyond what the test's evidence needs,
   and never cut effectiveness to save cost.
-- The enforceable detail — what the targeted validation must cover, which
-  compliance gates a change drags in, what `make ci` still guarantees, and how to
-  read its exit status — is in [Tests and validation](#concrete-applications).
+- **When in doubt about which tests to run, or when, ask the user** before
+  running anything wider than the tests of the changed code.
+- The enforceable detail — what the targeted validation must cover, what `make ci`
+  guarantees when the user requests it, and how to read its exit status — is in
+  [Tests and validation](#concrete-applications).
 
 ### Volunteering and proactivity
 
@@ -219,16 +236,14 @@ every piece of work.
 
 ### Skills that own an operation
 
-Five skills own whole classes of operation in this project. When an operation
+Three skills own whole classes of operation in this project. When an operation
 falls to one of them, it is **executed through that skill** — never improvised, and
 never reproduced by hand because the direct command looked shorter.
 
 | Skill | Owns |
 |---|---|
 | `gitflow` | **Every git WRITE operation** — `add`, `commit`, `branch`, `checkout`/`switch`, `merge`, `tag`, `push`, and anything else that changes a ref, the index, or the working tree — executed following the gitflow branching-model best practice for this repository. See [Git command execution](#git-command-execution). |
-| `roadmap-manager` | **The coordination and management of tasks, sprints, and comments, and every `rmp` CLI operation with the sole exception of `rmp graph …`** — creating, editing, ordering, transitioning, closing, commenting, and every read. See [Single source of truth](#single-source-of-truth). |
-| `knowledge-authority` | **The project Knowledge Graph, exclusively** — what the project *is*: its structure, components, files, features, tests, and provenance — and therefore every `rmp graph …` invocation outside the `gg` namespace, read or write. See [Knowledge Graph](#knowledge-graph). |
-| `gg` | **Every `gg` invocation, and the gg graph exclusively** — nodes labelled `GG*` and relationships typed `GG_*` in the project's `rmp` roadmap. **The first stop for any question about the codebase, its architecture, file relationships, or project content, whenever the gg graph exists** (`~/.claude/skills/gg/bin/gg exists` exits 0). See [Knowledge Graph](#knowledge-graph). |
+| `roadmap-manager` | **The coordination and management of tasks, sprints, and comments, and every `rmp` CLI operation** — creating, editing, ordering, transitioning, closing, commenting, and every read. See [Single source of truth](#single-source-of-truth). |
 | `tpl` | **Every `tpl` CLI operation** — code generation that supports and accelerates development. Templates are created whenever they are needed and run against the structure of the application database. |
 
 - **The skill is the route, not a formality.** Each carries the model, the
@@ -236,13 +251,7 @@ never reproduced by hand because the direct command looked shorter.
   the knowledge it exists to apply.
 - **Only read-only git is unowned.** `git status`, `log`, `diff`, `show`, and
   `blame` need no skill. Every `rmp` invocation is executed through
-  `roadmap-manager`, every `rmp graph` invocation outside the `gg` namespace through
-  `knowledge-authority`, and every `gg` invocation through `gg` — reads exactly as
-  much as writes.
-- **Ownership does not transfer authority over the facts.** `gg` and
-  `knowledge-authority` answer where things are and how they relate; for what the code actually *does*,
-  the primary sources still govern (see [Knowledge Graph](#knowledge-graph) and the
-  [Compliance Mandates](#compliance-mandates)).
+  `roadmap-manager` — reads exactly as much as writes.
 - **A skill never suspends the rules around it.** Whatever `gitflow` prescribes is
   still issued one `git` invocation at a time, and whatever `roadmap-manager`
   records still needs a commit hash actually read with `git rev-parse HEAD`.
@@ -287,14 +296,14 @@ The standard each component and the architecture must meet is set out in [Compon
 
 Base every action **exclusively on verified knowledge**; never guess the intended answer.
 
-- When the answer may be in the project's graphs, consult them first, in this order: the **gg graph** when it exists, then the **Knowledge Graph** (see [Knowledge Graph](#knowledge-graph)).
+- When the answer is in the project itself, read the **source files** — the code is the ground truth for what is implemented.
 - When your knowledge is insufficient, research the answer in **official or authoritative sources** — specifications, peer-reviewed papers, books, or recognised authorities in the field — before deciding.
 - When an open-source project already implements or solves the same problem, **read its source code** — the code, not its documentation, is what actually runs. See [Reference Projects (Open-Source Prior Art)](#reference-projects-open-source-prior-art).
 - This generalises the openCypher conformance rule: never claim behaviour from memory.
 
 ### Measure to decide
 
-Whenever you must assess **performance**, **completeness**, or **correctness**, gather evidence from the project and decide **empirically** — never by intuition. Benchmarks, test results, profiles, and Knowledge Graph queries are the basis for every such decision. This is the umbrella principle; the benchmarking mandates in [Performance-First Engineering](#performance-first-engineering) are its concrete, authoritative application to performance work.
+Whenever you must assess **performance**, **completeness**, or **correctness**, gather evidence from the project and decide **empirically** — never by intuition. Benchmarks, test results, and profiles are the basis for every such decision. This is the umbrella principle; the benchmarking mandates in [Performance-First Engineering](#performance-first-engineering) are its concrete, authoritative application to performance work.
 
 ### Investigation and optimisation
 
@@ -441,7 +450,7 @@ If the answer to any of these is "no" or "I do not know", the cheap alternative 
 - Examples:
   - `git log`, `git show`, `git diff`, `git blame` locally, instead of consulting the repository's web interface.
   - `gh issue view`, `gh pr view`, `gh api` (the GitHub CLI), instead of opening the corresponding web pages.
-  - `rmp` through `roadmap-manager`, `rmp graph …` outside the `gg` namespace through `knowledge-authority`, and `gg` through the `gg` skill — for everything concerning tasks, sprints, and the project graphs, consulted in the order gg graph (when it exists), then Knowledge Graph, then source files (see [Planning and Task Execution](#planning-and-task-execution) and [Knowledge Graph](#knowledge-graph)), which is in any case the single source of truth.
+  - `rmp` through `roadmap-manager` for everything concerning tasks and sprints (see [Planning and Task Execution](#planning-and-task-execution)), which is the single source of truth for them.
   - `--help`, `man`, or the command's own documentation, instead of searching for the same documentation online.
   - Filtering and aggregating data locally (for example with `grep`, `jq`, `sort`, `wc`), instead of pulling the full set into context.
 - Reserve the more expensive routes — web, browser, remote services — for the cases where **no** local command can produce the same result.
@@ -455,7 +464,6 @@ If the answer to any of these is "no" or "I do not know", the cheap alternative 
 
 **Consulting this project.**
 
-- Consult the graphs first, in this order: the **gg graph** through the `gg` skill when it exists (`~/.claude/skills/gg/bin/gg exists` exits 0), then the **Knowledge Graph** through `knowledge-authority`, then source files (see [Knowledge Graph](#knowledge-graph)). Reading a graph is cheaper than reading files or walking the code for the same answer — this is precisely what the graph is for.
 - Use targeted searches (`grep`/`glob` with precise patterns) instead of reading whole files to find a reference.
 - When reading a large file, read only the range of lines needed rather than the whole file.
 - For wide sweeps — many files or directories — **delegate to a sub-agent** that returns only the conclusion, instead of pulling the content of every file into the main context.
@@ -474,18 +482,18 @@ If the answer to any of these is "no" or "I do not know", the cheap alternative 
 
 **Tests and validation.**
 
-- **`make ci` runs at the key moments only — release preparation, sprint close, a push, or the user's request — never per task.** The full gate takes
-  roughly fifteen minutes and re-runs the entire module, so running it after every
-  task spends hours re-proving what has not changed. Outside those moments it runs
-  only when a change is large or has wide impact, as
-  [What to test, and when](#what-to-test-and-when) states.
+- **`make ci` runs only when the user requests it — never per task, per push,
+  at sprint close, or at release.** The full gate takes roughly fifteen minutes and
+  re-runs the entire module, re-proving what has not changed.
+- **The compliance batteries also run only on the user's request:** the full
+  openCypher TCK (`go test ./cypher/tck/...`) and the crash/recovery battery
+  (`make test-crashinject`, `internal/crashinject/`). A change to `cypher/` or
+  `store/` does not trigger them by itself.
 - **Per task, run the targeted validation instead** — this is step 3 of the
-  [Development workflow](#development-workflow) loop: the package under change, its
-  direct dependents, and any gate the change can plausibly move — plus the
-  compliance gates the change touches (the openCypher TCK when `cypher/` changed,
-  the crash/recovery battery when `store/` changed). Name in the task's closing
-  record exactly what was run **and what was left unverified until sprint close**;
-  never imply the full gate passed when it was not run.
+  [Development workflow](#development-workflow) loop: the tests of the code the
+  change touched, plus the tests of a direct dependent only when the change can
+  foreseeably break it. Name in the task's closing record exactly what was run
+  **and what was left unverified**; never imply a gate passed when it was not run.
 - When an iteration re-tests one failing behaviour, narrow further still: run that
   single test, not its whole package. This narrows a run's **extent**; it never
   licenses a trickle of small edits each followed by its own run (see
@@ -583,21 +591,14 @@ If the answer to any of these is "no" or "I do not know", the cheap alternative 
     real-device fsync latency or throughput stay on disk.
   - This relaxes no gate and changes no test: it changes only the medium the run
     uses.
-- **This relaxes no gate, it relocates one.** `make ci` — `go test -race ./...`,
-  the TCK regression gate, `goleak`, and the lint pass — still runs in full, and
-  every [Compliance Mandate](#compliance-mandates) and
-  [Reliability and Concurrency Mandate](#reliability-and-concurrency-mandates)
-  still has to be green before the sprint closes and before anything is pushed,
-  except a documentation-only push (see
-  [What to test, and when](#what-to-test-and-when)). What changes is the frequency,
-  not the standard.
-- **A push is validated by correctness alone — never by a benchmark or a
-  measurement.** The gate before a push is the correctness evidence: build, vet, lint,
-  the race-enabled tests, `goleak`, the TCK regression gate, the crash/recovery
-  battery, and the knowledge-graph fidelity check. A benchmark, a wall-clock or
-  throughput gate, or a per-package test-time budget **never blocks a push**: its
-  result is reported, and a regression it shows is recorded as a task, not used to
-  hold the push.
+- **The standard is unchanged; only the trigger is.** When the user requests
+  `make ci` — `go test -race ./...`, the TCK regression gate, `goleak`, and the lint
+  pass — every stage must be green; a failure is fixed like any other defect. What
+  changes is who decides when it runs: the user, never the agent.
+- **A push needs no full gate.** Commits are pushed after their targeted
+  validation. A benchmark, a wall-clock or throughput gate, or a per-package
+  test-time budget **never blocks a push**: its result is reported, and a
+  regression it shows is recorded as a task.
 - **Read the exit status from inside the log, never from the wrapper.** A
   `make ci | tail` pipeline reports the exit code of `tail`: a real
   `make: *** [test-short] Error 1` has been masked as success this way. Redirect the
@@ -621,13 +622,12 @@ If, while executing, you find that the cheap route you chose is not producing th
 
 ### Single source of truth
 
-Use the `rmp` CLI (available system-wide) as the **sole source of truth** for all planning and task tracking in this project. No other tool or method should be used for this purpose. **The coordination and management of tasks, sprints, and comments is executed through the `roadmap-manager` skill**, the sole operator of the `rmp` CLI with the sole exception of `rmp graph …`: every creation, edit, reordering, status transition, closure, comment, and dependency change, and every read. `rmp graph …` belongs exclusively to `knowledge-authority`, with the sole exception of the `gg` namespace (nodes `GG*`, relationships `GG_*`), which belongs exclusively to the `gg` skill (see [Knowledge Graph](#knowledge-graph)).
+Use the `rmp` CLI (available system-wide) as the **sole source of truth** for all planning and task tracking in this project. No other tool or method should be used for this purpose. **The coordination and management of tasks, sprints, and comments is executed through the `roadmap-manager` skill**, the sole operator of the `rmp` CLI: every creation, edit, reordering, status transition, closure, comment, and dependency change, and every read.
 
-The same `rmp` instance also hosts the project **Knowledge Graph** (see [Knowledge Graph](#knowledge-graph)) — the authoritative model of what the project *is* (its components, features, and provenance), distinct from rmp's role as the source of truth for *planning and tasks*. Consult it throughout planning to understand the components involved, their relationships, and the scope and impact of the proposed work.
 
 ### Planning
 
-Before writing any code, analyse the proposed scope and determine whether multiple development phases are needed. Each phase must deliver a solid, standalone deliverable. Use the **Knowledge Graph** to map the affected components, their dependencies, and the blast radius of the change before committing to a plan.
+Before writing any code, analyse the proposed scope and determine whether multiple development phases are needed. Each phase must deliver a solid, standalone deliverable. Map the affected components, their dependencies, and the blast radius of the change from the source before committing to a plan.
 
 **Phase/sprint definition (first pass):**
 Define the phases (sprints in `rmp`) and the objective of each sprint before enumerating individual tasks.
@@ -641,7 +641,7 @@ For every task, document clearly:
 
 When the work spans multiple sprints, complete the full sprint list first, then populate tasks sprint by sprint.
 
-Use the **Knowledge Graph** to identify the **foundational and highest-leverage tasks** — those that unblock the most downstream work or carry the widest impact — and sequence the plan to tackle them first.
+Identify the **foundational and highest-leverage tasks** — those that unblock the most downstream work or carry the widest impact — and sequence the plan to tackle them first.
 
 **Prioritisation.** By default, always work from the highest-gain, highest-impact tasks down to the least essential. Foundational tasks, and tasks that unblock other tasks or features, are always tackled first.
 
@@ -653,12 +653,11 @@ Task execution is the natural continuation of planning. A **unit of work** is a 
 
 1. Check whether any open task is already in progress and, if so, continue it.
 2. Identify the next task to start, and the open tasks whose functional or technical proximity to it is substantial, and batch them into the same iteration (see [Work synergy policy](#work-synergy-policy)).
-3. Read and fully understand every task in the unit — its objective, functional and technical requirements, and acceptance criteria — consulting the **Knowledge Graph** to gauge its scope and impact.
+3. Read and fully understand every task in the unit — its objective, functional and technical requirements, and acceptance criteria — reading the code involved to gauge its scope and impact.
 4. Determine the single most appropriate sub-agent for the whole unit of work and delegate its execution to that specialist, under the rule in [Every task is developed under a specialist sub-agent](#every-task-is-developed-under-a-specialist-sub-agent).
-5. Implement the unit of work through the [Development workflow](#development-workflow) loop — analyse, write all its code in bulk, test those changes — then verify that **all** acceptance criteria of **every** task in it are satisfied before considering it done.
+5. Implement the unit of work through the [Development workflow](#development-workflow) loop — PLANNING, IMPLEMENTATION in one code-writing pass, TESTS of those changes — then verify that **all** acceptance criteria of **every** task in it are satisfied before considering it done.
 6. Close each task in the unit with a concise summary of what was done.
 7. Create the **git commit(s)** for the unit of work through the `gitflow` skill, in conventional-commit format, before moving to the next unit. One commit per task when the changes separate cleanly by file; when the tasks' changes interleave inside the same file, one commit for the batch whose footer names every task it closes (`Refs #<id>, #<id>`), and that single hash is the one recorded at the close of each of those tasks. Never split a hunk merely to manufacture per-task commits, and never write down a hash you have not read with `git rev-parse HEAD`.
-8. Update the **Knowledge Graph** through the `knowledge-authority` skill to reflect the change (see [Knowledge Graph](#knowledge-graph)), stamping the affected nodes and edges with the commit hash and date.
 
 **Sequencing rules:**
 - **Execution is strictly sequential: one unit of work at a time.** Sprints run one at a time, and within a sprint one unit of work at a time. Two units never overlap and two sub-agents never work different tasks concurrently, however independent they appear. **Batching is not overlapping:** a batch is *one* unit — analysed once, coded once, tested once, under one specialist — and that is the efficient route, not an exception to sequencing.
@@ -694,29 +693,6 @@ Task execution is the natural continuation of planning. A **unit of work** is a 
 
 ---
 
-## Knowledge Graph
-
-Maintain a project **Knowledge Graph (KG)** using the graph features of `rmp` (its built-in *Groadmap* graph). The graph is managed **exclusively** through the `knowledge-authority` skill, the sole operator of `rmp graph …` outside the `gg` namespace — reads exactly as much as writes — and the empirical single source of truth about the project's own contents, which queries the graph store first and reads source files only as a fallback. The `gg` graph (nodes `GG*`, relationships `GG_*`, in the same roadmap) is operated exclusively through the `gg` skill and is the **first stop** for any question about the codebase, its architecture, file relationships, or project content whenever it exists (`~/.claude/skills/gg/bin/gg exists` exits 0); `knowledge-authority` is the second stop and keeps the curated KG, the per-commit KG sync, and `knowledge-model.md`. The KG is the authoritative, queryable model of the project, and you must keep it as current as possible. **Every task that turns on knowing what the project *is* — its structure, components, files, features, tests, and provenance — reads that knowledge through the `gg` skill first (when the gg graph exists) and then through the `knowledge-authority` skill, and records it into the curated KG through `knowledge-authority` alone.** To **locate and understand project structure**, query the gg graph first (when it exists), then the KG, and fall back to reading source files only when neither graph can answer. This is a navigation shortcut, not authority over the code: for any question of *actual behaviour* — above all openCypher conformance — the primary sources still govern, so consult the specification, the relevant TCK feature files, and the source itself as the [Compliance Mandates](#compliance-mandates) require.
-
-### What the graph must capture
-
-The Knowledge Graph **must hold everything useful to know about the project**, including:
-
-- **Features** — what they are, where they are specified, and where they are implemented.
-- **Tests** — which tests exist and what each one verifies.
-- **Components** — the building blocks of the module, how they relate, and the dependencies between them.
-- **Provenance** — the git commit in which each feature was specified, the commit in which it was implemented, and the commit in which it was tested.
-- **Planning** — the `rmp` sprints and tasks, and how they map onto components and features.
-
-Create whatever node and edge types best serve the project and your work; use the graph together with sprints and tasks to coordinate development.
-
-### Keeping the graph current
-
-- **Update the graph at every git commit.** Record the change on the affected nodes and edges, and stamp each with the **commit hash and date**.
-- Treat the graph as the **authoritative model of the project**: when it contradicts your *assumptions*, trust the verified graph over memory. The code itself remains the ground truth for what is *actually implemented* — when the graph and the code disagree, the code wins and you reconcile the graph to it.
-- As you discover new relationships while working, store them in the graph so the project's knowledge compounds over time.
-
----
 
 ## Component and Architecture Excellence
 
@@ -724,7 +700,7 @@ Create whatever node and edge types best serve the project and your work; use th
 
 Every component of the project must be an **exemplary** piece of engineering for the purpose it serves. "It works" is not the standard; being an exemplary implementation of its kind is.
 
-- **Explicit responsibility.** Every component states its responsibility clearly and explicitly, so that its boundaries of action are unambiguous. What it owns, what it does not own, and where its responsibility ends must be written down — in its package documentation and in the [Knowledge Graph](#knowledge-graph) — never left to be inferred from the code.
+- **Explicit responsibility.** Every component states its responsibility clearly and explicitly, so that its boundaries of action are unambiguous. What it owns, what it does not own, and where its responsibility ends must be written down — in its package documentation — never left to be inferred from the code.
 - **Boundaries are enforced, not merely described.** A component does not reach across its boundary: it collaborates through the interfaces its neighbours expose. A responsibility that has leaked across a boundary is a defect, to be fixed like any other.
 - **Designed, implemented, and evaluated against prior art.** To **design**, **implement**, and **evaluate** each component, research which open-source projects implement that functionality in an exemplary way, and take those implementations as a source of inspiration by following [The inspiration protocol](#the-inspiration-protocol). More than one reference project may — and normally should — inform the same component.
 
@@ -735,7 +711,7 @@ The project's overall architecture, and the specific architecture of each of its
 - **Fit for purpose first.** A pattern is adopted because it serves GoGraph's purpose: a small, ergonomic API; fast search; ACID durability; and reliability under high load and high concurrency. A pattern that does not serve those ends is rejected, however well regarded it is elsewhere.
 - **Informed by prior art.** Seek inspiration in other open-source projects so that the intended results are reached deliberately and assertively, following [The inspiration protocol](#the-inspiration-protocol) and the references in [Reference Projects (Open-Source Prior Art)](#reference-projects-open-source-prior-art).
 - **Ranked by the decision framework.** Architectural choices are ranked by [correct → secure → fast](#decision-framework--correct--secure--fast) and, when they bear on performance, held to [Performance-First Engineering](#performance-first-engineering).
-- **Recorded.** The architecture in force is documented in [Intended Architecture](#intended-architecture) and modelled in the [Knowledge Graph](#knowledge-graph). Changing it is a change of architecture, and therefore requires the user's prior agreement under [Decision autonomy](#decision-autonomy).
+- **Recorded.** The architecture in force is documented in [Intended Architecture](#intended-architecture). Changing it is a change of architecture, and therefore requires the user's prior agreement under [Decision autonomy](#decision-autonomy).
 
 ---
 
@@ -782,7 +758,7 @@ Reach for whatever fits the problem at hand: for example RocksDB, LevelDB, or SQ
 - **It is evidence, not authority.** The [Decision framework — correct → secure → fast](#decision-framework--correct--secure--fast) still ranks the trade-offs, and [Measure to decide](#measure-to-decide) still requires that any claimed win be measured **in GoGraph itself**: a technique that is fast in C++ or on the JVM may lose in Go. Benchmark before adopting, and record the result.
 - **Copy where possible; otherwise extract the insight.** Copy or port the code, whole or in part, under the rules in [Copying open-source code](#copying-open-source-code). Where copying is not possible, take the structural idea — the algorithm, the memory layout, the ordering of operations — and implement it idiomatically in Go.
 - **Cite what you consulted.** When a reference project influences a non-obvious decision, record which project, which version or commit, and which file or component you read — in the task description, a code comment, or the audit document — exactly as [Sub-Agents (Specialists)](#sub-agents-specialists) requires of specialist findings.
-- **Store what outlives the task.** Comparisons and insights of lasting value belong in the [Knowledge Graph](#knowledge-graph), so the project's understanding of the prior art compounds instead of being re-derived each cycle.
+- **Store what outlives the task.** Comparisons and insights of lasting value belong in the project documentation (`docs/`), so the project's understanding of the prior art compounds instead of being re-derived each cycle.
 
 ### The inspiration protocol
 
@@ -794,7 +770,7 @@ Follow this sequence for each component:
 
 1. **Define the component's macro objective.** What problem it solves, what role it plays in the project, what guarantees it must offer, and under which constraints (correctness, security, performance, durability, concurrency). Written explicitly and without ambiguity.
 2. **Define the micro objectives.** The concrete features and behaviours: inputs and outputs, invariants, edge cases, quality and performance requirements, and acceptance criteria (see [Planning](#planning)).
-3. **Record the objectives and the decisions in the Knowledge Graph** (see [Knowledge Graph](#knowledge-graph)), so that they remain queryable and traceable.
+3. **Record the objectives and the decisions** in the task's `rmp` log or the project documentation, so that they remain traceable.
 4. **Identify the reference projects.** Select the open-source projects that solve the same class of problem with recognised success. Selection criteria: maturity and real adoption, active maintenance, demonstrable engineering quality, documented design, production use, and the utility and trustworthiness of the contribution sought — **not** popularity on its own. The identification must be verified, never presumed (see [Never guess — evidence over assumption](#never-guess--evidence-over-assumption)).
 5. **Study the approach in primary sources.** Source code at a concrete version or tag, official documentation, design documents, ADRs, papers, and issue or pull-request discussions — in preference to secondary sources. The aim is to understand **why** the decision was taken, not merely what it was. To study a repository, apply [Token Economy](#token-economy): clone it locally instead of issuing many remote requests.
 6. **Analyse the favourable AND the unfavourable aspects.** For each approach, enumerate explicitly:
@@ -817,7 +793,7 @@ Follow this sequence for each component:
 - **Incompatible licences stay forbidden.** Copyleft and source-available code is never copied: Neo4j is GPLv3, MariaDB and InnoDB (MySQL) GPLv2, Memgraph BSL 1.1. From these, only the insight is taken and re-implemented. When compatibility is in doubt, **ask the user** (see [Decision autonomy](#decision-autonomy)), identifying the licence.
 - **Licence obligations are honoured.** Keep the copyright and licence notice the source licence requires, in the copied file or in a `THIRD_PARTY_NOTICES` entry, and record the source repository, the commit, and the path.
 - **Copying a decision without understanding it is forbidden.** Adopting an approach merely because a reference project uses it is a form of guessing (see [Never guess — evidence over assumption](#never-guess--evidence-over-assumption)). If you cannot explain why it suits this component, do not adopt it — copied or not.
-- **Attribution.** Record in the [Knowledge Graph](#knowledge-graph) and in the documentation which source each copied block or inspired decision comes from, for traceability and credit.
+- **Attribution.** Record in the documentation which source each copied block or inspired decision comes from, for traceability and credit.
 
 ### Prior-art safeguards
 
@@ -856,7 +832,7 @@ Before writing a single line of code for any non-trivial component, conduct a **
 - **Package naming** — single-word, lowercase, no underscores; package names must not stutter with their exported identifiers (`graph.Graph` is acceptable; `graph.GraphGraph` is not).
 - **Tests** — table-driven tests with `t.Run`; property-based tests with `testing/quick` or `pgregory.net/rapid` for algorithms where invariants can be expressed generically.
 - **Test layers** — every test belongs to one of three layers:
-  - `short` — the default; runs on `go test ./...` with no tags. Run the packages a change touches on every change; the whole layer runs via `make ci` at sprint close and before every push that is not documentation-only (see [Tests and validation](#concrete-applications)). The per-package cost budget, the ceilings that are enforced, and the measured exceptions are specified in [`docs/test-layers.md`](docs/test-layers.md) and are deliberately **not** restated here: this file carried its own copy of the number and the two drifted apart.
+  - `short` — the default; runs on `go test ./...` with no tags. Run the tests of the code a change touches on every change; the whole layer runs via `make ci` only when the user requests it (see [Tests and validation](#concrete-applications)). The per-package cost budget, the ceilings that are enforced, and the measured exceptions are specified in [`docs/test-layers.md`](docs/test-layers.md) and are deliberately **not** restated here: this file carried its own copy of the number and the two drifted apart.
   - `soak` — minutes-long workloads. Activated by the `soak` build tag or by setting `SOAK_FULL=1`. The pre-existing `stress` and `soakfull` build tags are considered part of the soak family.
   - `nightly` — hours-long workloads. Activated by the `nightly` build tag or by setting `GOGRAPH_NIGHTLY=1`; implies soak.
 
@@ -872,7 +848,7 @@ This module must operate **without failure under sustained high load and high co
 
 ### Correctness under concurrency
 
-- **Zero data races.** `go test -race ./...` must pass on every change. No exceptions. Run it locally via `make ci` before every push that is not documentation-only; a change with a reported race must not be merged.
+- **Zero data races.** The tests of the changed code run with `-race` on every change; `go test -race ./...` runs via `make ci` when the user requests it. A change with a reported race must not be merged.
 - **Explicit concurrency contract.** Every exported type carries a godoc clause stating whether it is safe for concurrent use, and if so under which operations. Ambiguity is a defect.
 - **No hidden global state.** Package-level mutable variables are forbidden outside of carefully reviewed registries; every shared resource is passed explicitly.
 - **Context-aware blocking.** Every public API that may block on I/O, a channel, a lock, or a long computation accepts a `context.Context` and honours cancellation and deadlines.
@@ -903,12 +879,12 @@ This module must operate **without failure under sustained high load and high co
 - **Every long-lived goroutine is observable.** Name (via `pprof.SetGoroutineLabels`), lifecycle metrics (started, running, exited), and recent activity timestamp.
 - **Every cache, pool, and bounded queue exports utilisation metrics.** Size, capacity, hit ratio, eviction count, blocked-acquire count.
 - **Latency histograms on every public blocking API.** Prometheus exposition format, with consistent label names across the module.
-- **Race-detector and `goleak` integration in the local gate.** Both run under `make ci` (`go test -race ./...`); both must be green before a change is merged, and before it is pushed unless the push is documentation-only.
+- **Race-detector and `goleak` integration in the local gate.** Both run with the targeted tests of a change and under `make ci` (`go test -race ./...`) when the user requests it; a reported race or leak must not be merged.
 
 ### Acceptance gates
 
 - **Soak test (periodic reliability exercise; not a release gate).** A multi-hour mixed-workload run under `GODEBUG=gctrace=1` should show zero growth in heap, file descriptors, and goroutine count after warm-up. Run it periodically — and ideally before a major release — but it does **not** block a release.
-- **Concurrency stress test in the local gate.** A short variant of the soak workload runs as part of the race-enabled short test layer (`make ci`) before every push that is not documentation-only. It gates on correctness (no race, no deadlock, no lost or phantom write), never on its timing.
+- **Concurrency stress test in the local gate.** A short variant of the soak workload runs as part of the race-enabled short test layer (`make ci`) when the user requests it, and when a change touches the code it exercises. It gates on correctness (no race, no deadlock, no lost or phantom write), never on its timing.
 - **Load-test report alongside benchmarks.** Each release ships latency and throughput numbers at multiple concurrency levels (1, 8, 64, 256, 1024 goroutines), recorded in `docs/benchmarks/`.
 
 ---
@@ -980,8 +956,8 @@ splitting the delegation.
 several tasks of similar scope are batched into one iteration (see
 [Development workflow](#development-workflow)), they are delegated **together, to a
 single sub-agent** — the one whose expertise best matches the objectives and
-requirements of the tasks in the batch — and that agent runs the analyse → bulk
-code → test loop over the batch as though it were one task.
+requirements of the tasks in the batch — and that agent runs the PLANNING →
+IMPLEMENTATION → TESTS loop over the batch as though it were one task.
 
 **Boundaries.** One unit of work at a time, as [Execution](#execution) requires:
 two sub-agents never work two different tasks concurrently. Specialists run
@@ -1102,4 +1078,4 @@ Assess performance empirically, never by intuition: every claim about CPU, RAM, 
 
 Each example surfaces its measurements as explicit telemetry so the evidence can be inspected and compared run to run.
 
-Because the examples exercise the module under realistic conditions, treat them as a primary means to evaluate GoGraph and to identify **all** opportunities to improve its use of CPU, RAM, and storage. Feed every insight that emerges back into the project (Knowledge Graph, benchmarks under `docs/benchmarks/`, and the `rmp` backlog) so the examples continuously inform the module's evolution.
+Because the examples exercise the module under realistic conditions, treat them as a primary means to evaluate GoGraph and to identify **all** opportunities to improve its use of CPU, RAM, and storage. Feed every insight that emerges back into the project (benchmarks under `docs/benchmarks/` and the `rmp` backlog) so the examples continuously inform the module's evolution.

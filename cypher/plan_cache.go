@@ -1,12 +1,15 @@
 package cypher
 
 import (
-	"container/list"
+	"context"
+	"errors"
 	"hash/maphash"
 	"sync"
 	"sync/atomic"
+	"unsafe"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
+	"github.com/FlavioCFOliveira/GoGraph/cypher/parser"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
@@ -45,42 +48,135 @@ const DefaultPlanCacheCapacity = 1024
 // the decision.
 const planCacheShards = 16
 
-// planCacheShardPadBytes pads [planCacheShard] out to a whole cache line so
-// that two shards locked by two cores never write to the same line. The
-// fields occupy 32 bytes on a 64-bit build (three words plus an 8-byte
-// sync.Mutex), so 96 bytes of padding take the struct to 128 — the LARGER of
-// the two line sizes Go assumes for this module's shipped targets
-// (internal/cpu.CacheLinePadSize is 128 on arm64 and 64 on amd64), so one
-// constant is safe on both. TestPlanCacheShard_IsCacheLineSized pins the
-// arithmetic, which is what makes the hard-coded 96 safe: adding a field
-// fails that test instead of silently overflowing the struct to 192 bytes.
-const planCacheShardPadBytes = 96
-
-// planCacheNode pairs a cache key with its entry so the doubly-
-// linked list maintained by a [planCacheShard] can walk back from a list
-// element to the map key for eviction.
-type planCacheNode struct {
-	value *planCacheEntry
+// planCacheSlot is one cached entry of a [planCacheShard]. The slots of a shard
+// are allocated once, at construction, and reused for its whole life, so
+// installing an entry allocates nothing beyond what the key map itself needs.
+type planCacheSlot struct {
 	key   string
+	value *planCacheEntry
+	hash  uint64 // the key's shard hash, which the ghost queue remembers
+	freq  uint8  // S3-FIFO access frequency, saturating at planCacheMaxFreq
 }
 
-// planCacheShard is one independently-locked slice of a [planCache]: its
-// own mutex, its own LRU list, its own map and its own capacity bound.
-// Nothing is shared with any other shard, so two lookups whose keys hash
-// to different shards never touch the same memory.
+// planCacheMaxFreq is the S3-FIFO frequency ceiling: two bits, as in the paper.
+const planCacheMaxFreq = 3
+
+// planCacheRing is a fixed-capacity FIFO of slot indices: push appends at the
+// tail, pop removes the head. Its backing array is allocated once.
+type planCacheRing struct {
+	buf     []int32
+	head, n int32
+}
+
+func (r *planCacheRing) push(i int32) {
+	t := r.head + r.n
+	if t >= int32(len(r.buf)) {
+		t -= int32(len(r.buf))
+	}
+	r.buf[t] = i
+	r.n++
+}
+
+func (r *planCacheRing) pop() int32 {
+	i := r.buf[r.head]
+	r.head++
+	if r.head == int32(len(r.buf)) {
+		r.head = 0
+	}
+	r.n--
+	return i
+}
+
+// planCacheGhost is the S3-FIFO ghost queue: the hashes, and only the hashes, of
+// the most recent entries evicted from the small queue, in a fixed ring whose
+// oldest hash is overwritten when it is full. by maps a hash to its ring
+// position so membership is O(1); a hash reinserted into the cache is removed
+// from by and its ring position becomes dead, and an overwrite deletes a hash
+// from by only while by still points at the overwritten position.
+type planCacheGhost struct {
+	ring    []uint64
+	by      map[uint64]int32
+	head, n int32
+}
+
+// take reports whether h is in the ghost and, when it is, removes it.
+func (g *planCacheGhost) take(h uint64) bool {
+	if _, ok := g.by[h]; !ok {
+		return false
+	}
+	delete(g.by, h)
+	return true
+}
+
+// add records h as the newest ghost, overwriting the oldest when full. A
+// zero-capacity ghost (a one-entry shard) records nothing.
+func (g *planCacheGhost) add(h uint64) {
+	c := int32(len(g.ring))
+	if c == 0 {
+		return
+	}
+	var pos int32
+	if g.n < c {
+		pos = g.head + g.n
+		if pos >= c {
+			pos -= c
+		}
+		g.n++
+	} else {
+		pos = g.head
+		if old := g.ring[pos]; g.by[old] == pos {
+			delete(g.by, old)
+		}
+		g.head++
+		if g.head == c {
+			g.head = 0
+		}
+	}
+	g.ring[pos] = h
+	g.by[h] = pos
+}
+
+func (g *planCacheGhost) reset() {
+	g.head, g.n = 0, 0
+	clear(g.by)
+}
+
+// planCacheShardState is the state of one shard; [planCacheShard] pads it.
+type planCacheShardState struct {
+	mu    sync.Mutex // guards every other field; cap and sCap are written only at construction
+	by    map[string]int32
+	slots []planCacheSlot
+	free  []int32 // unused slot indices, a stack within a fixed backing array
+	small planCacheRing
+	main  planCacheRing
+	ghost planCacheGhost
+	cap   int32 // this shard's entry bound
+	sCap  int32 // small-queue target: cap/10, at least 1
+}
+
+// planCacheShardPadBytes pads [planCacheShard] out to a whole number of
+// 128-byte lines — the LARGER of the two line sizes Go assumes for this
+// module's shipped targets (internal/cpu.CacheLinePadSize is 128 on arm64 and 64
+// on amd64) — so that two shards locked by two cores never write to the same
+// line. It is derived from the state's size, so adding a field cannot silently
+// misalign the stride; TestPlanCacheShard_IsCacheLineSized pins the result.
+const planCacheShardPadBytes = (128 - unsafe.Sizeof(planCacheShardState{})%128) % 128
+
+// planCacheShard is one independently-locked slice of a [planCache]: its own
+// mutex, its own S3-FIFO queues, its own map and its own capacity bound. Nothing
+// is shared with any other shard, so two lookups whose keys hash to different
+// shards never touch the same memory.
 type planCacheShard struct {
-	ll  *list.List // *planCacheNode, front = most recently used
-	by  map[string]*list.Element
-	cap int
-	mu  sync.Mutex // guards ll and by; cap is written only at construction
-	_   [planCacheShardPadBytes]byte
+	planCacheShardState
+	_ [planCacheShardPadBytes]byte
 }
 
-// planCache is a bounded LRU keyed by query text, SHARDED by a hash of that
-// key. Each shard is the classic map + doubly-linked-list pair — O(1)
-// get/loadOrStore — behind its own mutex, so N shards admit N concurrent
-// lookups of keys that hash apart. The mutex is held only across the
-// map/list manipulation. Every field of the cached *planCacheEntry that the
+// planCache is a bounded cache keyed by query text, SHARDED by a hash of that
+// key, whose shards evict by S3-FIFO. Each shard holds a key map, a fixed array
+// of slots and three fixed rings behind its own mutex, so N shards admit N
+// concurrent lookups of keys that hash apart and no lookup, install or eviction
+// allocates beyond the key map's own needs. The mutex is held only across the
+// map and ring manipulation. Every field of the cached *planCacheEntry that the
 // cache itself publishes is written before [planCache.loadOrStore] installs it
 // and never again, so callers operate on the returned pointer without any
 // further synchronisation; the two memos filled lazily on it afterwards
@@ -98,20 +194,36 @@ type planCacheShard struct {
 // docs/benchmarks/cypher-parse-lab-2026-09-16-spike2846/ and
 // docs/benchmarks/cypher-plan-cache-shard-2026-09-16-2851-2852/.
 //
-// # Eviction is PER SHARD — the accepted consequence
+// # Eviction is S3-FIFO, per shard
 //
-// Sharding moves the LRU order from the cache to the shard. There is no
-// longer one global recency order and no single least-recently-used entry:
-// an insert that overflows a shard evicts THAT SHARD's least-recently-used
-// entry, which may be more recently used than an entry sitting in another
-// shard. A key that would have survived under one global list can therefore
-// be evicted, and vice versa.
+// Each shard runs S3-FIFO (J. Yang, Y. Zhang, Z. Qiu, Y. Yue, K. V. Rashmi,
+// "FIFO queues are all you need for cache eviction", SOSP 2023, Algorithm 1),
+// written from the paper with no code copied. A new key enters the SMALL FIFO,
+// sized to a tenth of the shard; a hit only raises the entry's two-bit
+// frequency, so a hit moves nothing. When the shard is full, the small queue's
+// oldest entry moves to the MAIN FIFO if it was hit more than once since it was
+// inserted, and is otherwise dropped with its hash remembered in the GHOST
+// queue; a key found in the ghost re-enters straight into the main queue. The
+// main queue drops its oldest entry whose frequency is zero, reinserting and
+// decrementing the others. Keys requested once — ad-hoc, literal-baked query
+// texts — therefore leave through the small queue without displacing the
+// plans a workload reuses. One deviation from Algorithm 1 is deliberate: an
+// install evicts exactly one entry, so a promotion that overfills the main queue
+// ends the eviction once the main queue has dropped one.
 //
-// This is a deliberate trade, taken with the hit/miss semantics unchanged:
-// a key that is present is still found, a key that is absent still misses,
-// and the plan built for a key is unchanged. Only WHICH entry is dropped at
-// capacity moves. The cache remains a cache — correctness never depends on
-// an entry surviving, because a miss simply recompiles.
+// Measured against the LRU it replaced (rmp #3047), at the default capacity:
+// the hit rate rose on both skewed workloads, a miss allocates no more, and
+// contention at 8 and 64 goroutines did not regress. The numbers are in
+// docs/benchmarks/cypher-plan-cache-policy-2026-12-02-3047/ and are deliberately
+// not restated here.
+//
+// Sharding makes the order per shard: an install that overflows a shard evicts
+// from THAT SHARD only. The hit/miss semantics are unchanged by either the
+// policy or the sharding: a key that is present is still found, a key that is
+// absent still misses, and the plan built for a key is unchanged. Only WHICH
+// entry is dropped at capacity depends on them. The cache remains a cache —
+// correctness never depends on an entry surviving, because a miss simply
+// recompiles.
 //
 // # The total bound is exact
 //
@@ -133,6 +245,15 @@ type planCacheShard struct {
 //   - cypher.plan_cache.misses
 //   - cypher.plan_cache.evictions
 //   - cypher.plan_cache.invalidations
+//
+// Utilisation is published as two gauges (rmp #2201): cypher.plan_cache.size,
+// the number of cached plans, and cypher.plan_cache.capacity, the configured
+// total bound. Both are published on every change of size — an install, a
+// clear — never on a hit, so the warm lookup path pays nothing for them. size is
+// an exact atomic count maintained beside the shard mutations; a gauge write
+// that loses a race with a concurrent one may briefly show the neighbouring
+// value until the next change. The gauges are process-wide: with several
+// engines in one process they show the most recent writer's cache.
 //
 // On the default no-op metrics backend the cost is two atomic loads
 // per event. The events are emitted OUTSIDE the shard mutex: the counter
@@ -159,6 +280,13 @@ type planCache struct {
 	mask   uint64
 	cap    int
 	gen    atomic.Uint64 // advanced by every clear; see the section above
+	size   atomic.Int64  // cached entries across every shard; see Metrics above
+}
+
+// publishSize records the cache's utilisation gauges after a change of size.
+func (c *planCache) publishSize(n int64) {
+	metrics.SetGauge("cypher.plan_cache.size", float64(n))
+	metrics.SetGauge("cypher.plan_cache.capacity", float64(c.cap))
 }
 
 // newPlanCache constructs a planCache with the given capacity and the
@@ -177,6 +305,11 @@ func newPlanCache(capacity int) *planCache {
 // both shards and capacity — a power of two so the shard index is a mask
 // rather than a division, and at most capacity so every shard is given a
 // bound of at least one entry.
+//
+// Every shard's slots, rings and ghost are allocated here, sized to its bound:
+// the small and main rings can each hold the whole shard, because an entry
+// re-admitted from the ghost enters the main queue directly, and the ghost holds
+// as many hashes as the main queue's target, cap − sCap.
 func newPlanCacheWithShards(capacity, shards int) *planCache {
 	if capacity <= 0 {
 		capacity = DefaultPlanCacheCapacity
@@ -199,54 +332,98 @@ func newPlanCacheWithShards(capacity, shards int) *planCache {
 	base, rem := capacity/n, capacity%n
 	for i := range c.shards {
 		s := &c.shards[i]
-		s.cap = base
+		sc := base
 		if i < rem {
-			s.cap++
+			sc++
 		}
-		s.ll = list.New()
-		s.by = make(map[string]*list.Element, s.cap)
+		s.cap = int32(sc)
+		s.sCap = max(1, s.cap/10)
+		s.by = make(map[string]int32, sc)
+		s.slots = make([]planCacheSlot, sc)
+		s.free = make([]int32, sc)
+		s.small.buf = make([]int32, sc)
+		s.main.buf = make([]int32, sc)
+		s.ghost.ring = make([]uint64, s.cap-s.sCap)
+		s.ghost.by = make(map[uint64]int32, s.cap-s.sCap)
+		s.resetFree()
 	}
 	return c
 }
 
-// shardFor returns the shard that owns key. The seed is per-cache and drawn
-// at construction, so the shard a given query text lands in is not
-// predictable from outside the process — an attacker cannot craft a set of
-// query texts that all collide on one shard and evict a hot plan from it.
-func (c *planCache) shardFor(key string) *planCacheShard {
-	return &c.shards[maphash.String(c.seed, key)&c.mask]
+// resetFree marks every slot unused.
+func (s *planCacheShard) resetFree() {
+	s.free = s.free[:cap(s.free)]
+	for i := range s.free {
+		s.free[i] = int32(len(s.free) - 1 - i)
+	}
 }
 
-// get returns the cached entry for key and promotes it to the front of its
-// SHARD's LRU list. It returns (nil, false) on a miss.
+// shardFor returns the shard that owns key. The seed is per-cache and drawn at
+// construction, so the shard a given query text lands in is not predictable
+// from outside the process — an attacker cannot craft a set of query texts that
+// all collide on one shard and evict a hot plan from it.
+func (c *planCache) shardFor(key string) *planCacheShard {
+	s, _ := c.locate(key)
+	return s
+}
+
+// locate returns the shard that owns key and the key's hash, which is also what
+// the ghost queue remembers.
+func (c *planCache) locate(key string) (*planCacheShard, uint64) {
+	h := maphash.String(c.seed, key)
+	return &c.shards[h&c.mask], h
+}
+
+// get returns the cached entry for key and records the access in the entry's
+// S3-FIFO frequency and the hit or miss counter. It returns (nil, false) on a
+// miss.
 func (c *planCache) get(key string) (*planCacheEntry, bool) {
+	v, ok := c.lookup(key)
+	if ok {
+		c.recordHit()
+	} else {
+		c.recordMiss()
+	}
+	return v, ok
+}
+
+// lookup is [planCache.get] without the hit and miss counters, for a caller that
+// counts the outcome of a statement rather than of each probe it makes
+// ([Engine.parseAndAnalyseContext]). It still records the access in the entry's
+// S3-FIFO frequency.
+func (c *planCache) lookup(key string) (*planCacheEntry, bool) {
 	s := c.shardFor(key)
 	s.mu.Lock()
-	e, ok := s.by[key]
+	i, ok := s.by[key]
 	var v *planCacheEntry
 	if ok {
-		s.ll.MoveToFront(e)
-		//nolint:forcetypeassert // cache invariant: list.Element.Value is always *planCacheNode
-		v = e.Value.(*planCacheNode).value
+		v = s.touch(i)
 	}
 	s.mu.Unlock()
-	if ok {
-		metrics.IncCounter("cypher.plan_cache.hits", 1)
-		return v, true
-	}
-	metrics.IncCounter("cypher.plan_cache.misses", 1)
-	return nil, false
+	return v, ok
 }
 
-// loadOrStore returns the cached entry for key when present, promoting it to
-// the front of its shard's LRU list, or installs entry as the new
-// most-recently-used value of key's shard. The bool result mirrors
-// sync.Map's LoadOrStore semantics: true when a previously-installed entry
-// was returned, false when the supplied entry was installed.
+// recordHit and recordMiss count one plan-cache hit or miss.
+func (c *planCache) recordHit()  { metrics.IncCounter("cypher.plan_cache.hits", 1) }
+func (c *planCache) recordMiss() { metrics.IncCounter("cypher.plan_cache.misses", 1) }
+
+// touch raises slot i's frequency, saturating, and returns its entry.
+func (s *planCacheShard) touch(i int32) *planCacheEntry {
+	sl := &s.slots[i]
+	if sl.freq < planCacheMaxFreq {
+		sl.freq++
+	}
+	return sl.value
+}
+
+// loadOrStore returns the cached entry for key when present, recording the
+// access, or installs entry. The bool result mirrors sync.Map's LoadOrStore
+// semantics: true when a previously-installed entry was returned, false when
+// the supplied entry was installed.
 //
-// When installing forces eviction, the least-recently-used entry OF THAT
-// SHARD is dropped and metrics.cypher.plan_cache.evictions is incremented.
-// See the eviction contract on [planCache].
+// When installing forces eviction, exactly one entry OF THAT SHARD is dropped by
+// the S3-FIFO rule and metrics.cypher.plan_cache.evictions is incremented. See
+// the eviction contract on [planCache].
 func (c *planCache) loadOrStore(key string, entry *planCacheEntry) (*planCacheEntry, bool) {
 	return c.loadOrStoreAt(key, entry, c.generation())
 }
@@ -263,12 +440,10 @@ func (c *planCache) generation() uint64 { return c.gen.Load() }
 // use entry for its own execution, which overlapped the schema change; no later
 // caller receives it from the cache.
 func (c *planCache) loadOrStoreAt(key string, entry *planCacheEntry, gen uint64) (*planCacheEntry, bool) {
-	s := c.shardFor(key)
+	s, h := c.locate(key)
 	s.mu.Lock()
-	if e, ok := s.by[key]; ok {
-		s.ll.MoveToFront(e)
-		//nolint:forcetypeassert // cache invariant
-		v := e.Value.(*planCacheNode).value
+	if i, ok := s.by[key]; ok {
+		v := s.touch(i)
 		s.mu.Unlock()
 		return v, true
 	}
@@ -277,27 +452,93 @@ func (c *planCache) loadOrStoreAt(key string, entry *planCacheEntry, gen uint64)
 		return entry, false
 	}
 	evicted := false
-	if s.ll.Len() >= s.cap {
-		if back := s.ll.Back(); back != nil {
-			s.ll.Remove(back)
-			//nolint:forcetypeassert // cache invariant
-			delete(s.by, back.Value.(*planCacheNode).key)
-			evicted = true
-		}
+	if int32(len(s.by)) >= s.cap {
+		s.evict()
+		evicted = true
 	}
-	n := &planCacheNode{key: key, value: entry}
-	s.by[key] = s.ll.PushFront(n)
+	i := s.free[len(s.free)-1]
+	s.free = s.free[:len(s.free)-1]
+	s.slots[i] = planCacheSlot{key: key, value: entry, hash: h}
+	s.by[key] = i
+	if s.ghost.take(h) {
+		s.main.push(i)
+	} else {
+		s.small.push(i)
+	}
+	var size int64
+	if evicted {
+		size = c.size.Load() // one out, one in
+	} else {
+		size = c.size.Add(1)
+	}
 	s.mu.Unlock()
 	if evicted {
 		metrics.IncCounter("cypher.plan_cache.evictions", 1)
 	}
+	c.publishSize(size)
 	return entry, false
 }
 
-// clear removes every cached entry and resets every shard's LRU list. It is
-// invoked by the DDL operators (CREATE/DROP INDEX, CREATE/DROP CONSTRAINT)
-// via [Engine.ClearPlanCache] whenever the schema mutates so that subsequent
-// queries re-plan against the new schema.
+// evict drops exactly one entry from a full shard: from the small queue while it
+// holds at least its target share, from the main queue otherwise. A full shard
+// with fewer than sCap small entries holds at least one main entry, so the
+// chosen queue is never empty.
+func (s *planCacheShard) evict() {
+	if s.small.n >= s.sCap {
+		s.evictSmall()
+		return
+	}
+	s.evictMain()
+}
+
+// evictSmall moves the small queue's oldest entries hit more than once into the
+// main queue, and drops the first one that was not, remembering its hash in the
+// ghost. A promotion that takes the main queue past its target ends the
+// eviction with one main-queue drop instead.
+func (s *planCacheShard) evictSmall() {
+	for s.small.n > 0 {
+		i := s.small.pop()
+		if s.slots[i].freq > 1 {
+			s.main.push(i)
+			if s.main.n > s.cap-s.sCap {
+				s.evictMain()
+				return
+			}
+			continue
+		}
+		s.ghost.add(s.slots[i].hash)
+		s.drop(i)
+		return
+	}
+}
+
+// evictMain drops the main queue's oldest entry with frequency zero, giving
+// each older entry with a non-zero frequency another pass at one less. It ends
+// within planCacheMaxFreq passes over the queue.
+func (s *planCacheShard) evictMain() {
+	for s.main.n > 0 {
+		i := s.main.pop()
+		if sl := &s.slots[i]; sl.freq > 0 {
+			sl.freq--
+			s.main.push(i)
+			continue
+		}
+		s.drop(i)
+		return
+	}
+}
+
+// drop removes slot i from the map and frees it, releasing its key and entry.
+func (s *planCacheShard) drop(i int32) {
+	delete(s.by, s.slots[i].key)
+	s.slots[i] = planCacheSlot{}
+	s.free = append(s.free, i)
+}
+
+// clear removes every cached entry and resets every shard's queues and ghost.
+// It is invoked by the DDL operators (CREATE/DROP INDEX, CREATE/DROP
+// CONSTRAINT) via [Engine.ClearPlanCache] whenever the schema mutates so that
+// subsequent queries re-plan against the new schema.
 //
 // clear emits cypher.plan_cache.invalidations exactly once per call —
 // even when the cache is already empty — so callers can drive the
@@ -321,22 +562,25 @@ func (c *planCache) loadOrStoreAt(key string, entry *planCacheEntry, gen uint64)
 // events are emitted outside. No other path holds two shard mutexes.
 //
 // The generation (see [planCache]) is advanced inside the same all-shards hold,
-// which is what turns the emptying into an invalidation.
-//
-// The list reset and the map clear must stay inside ONE lock hold per shard.
-// [list.List.Init] leaves every old element still pointing at this list, so an
-// element that outlived the reset would pass MoveToFront's ownership guard and
-// corrupt the length; deleting the map keys under the same hold is what makes
-// every such element unreachable.
+// which is what turns the emptying into an invalidation. The ghost is emptied
+// too: a hash remembered from before the schema change would admit its key
+// straight into the main queue of the new schema's cache.
 func (c *planCache) clear() {
 	for i := range c.shards {
 		c.shards[i].mu.Lock()
 	}
+	removed := 0
 	for i := range c.shards {
 		s := &c.shards[i]
-		s.ll.Init()
+		removed += len(s.by)
 		clear(s.by)
+		clear(s.slots)
+		s.resetFree()
+		s.small.head, s.small.n = 0, 0
+		s.main.head, s.main.n = 0, 0
+		s.ghost.reset()
 	}
+	size := c.size.Add(-int64(removed))
 	// Advanced while every shard mutex is still held, so no loadOrStoreAt can
 	// install an entry compiled under the old generation after this clear.
 	c.gen.Add(1)
@@ -344,6 +588,7 @@ func (c *planCache) clear() {
 		c.shards[i].mu.Unlock()
 	}
 	metrics.IncCounter("cypher.plan_cache.invalidations", 1)
+	c.publishSize(size)
 }
 
 // Len returns the current number of cached entries across every shard.
@@ -359,7 +604,7 @@ func (c *planCache) Len() int {
 	for i := range c.shards {
 		s := &c.shards[i]
 		s.mu.Lock()
-		n += s.ll.Len()
+		n += len(s.by)
 		s.mu.Unlock()
 	}
 	return n
@@ -374,16 +619,19 @@ func (c *planCache) Capacity() int { return c.cap }
 func (c *planCache) Shards() int { return len(c.shards) }
 
 // mergeAutoParams returns params extended with the auto-parameters
-// [parser.StripLiterals] hoisted out of the query text.
+// [parser.StripLiterals] hoisted out of the query text, each bound to the value
+// of the literal it replaced: an [expr.StringValue] or an [expr.IntegerValue].
 //
 // The caller's map is never mutated: it belongs to the caller, may be reused
 // across executions, and may be read concurrently. When there is nothing to
 // merge the original map is returned unchanged, so the common path allocates
-// nothing.
+// nothing. The returned map is owned by this execution alone; nothing stores it
+// on the shared plan-cache entry.
 //
-// Auto-parameter names contain spaces and are backtick-quoted in the rewritten
-// text, so they cannot collide with a user parameter.
-func mergeAutoParams(params map[string]expr.Value, auto map[string]string) map[string]expr.Value {
+// Auto-parameter names carry a reserved prefix and are backtick-quoted in the
+// rewritten text, and StripLiterals refuses a query that already contains the
+// prefix, so they cannot collide with a user parameter.
+func mergeAutoParams(params map[string]expr.Value, auto []parser.AutoParam) map[string]expr.Value {
 	if len(auto) == 0 {
 		return params
 	}
@@ -391,8 +639,12 @@ func mergeAutoParams(params map[string]expr.Value, auto map[string]string) map[s
 	for k, v := range params {
 		out[k] = v
 	}
-	for k, v := range auto {
-		out[k] = expr.StringValue(v)
+	for _, a := range auto {
+		if a.Kind == parser.AutoInteger {
+			out[a.Name] = expr.IntegerValue(a.Int)
+		} else {
+			out[a.Name] = expr.StringValue(a.Str)
+		}
 	}
 	return out
 }
@@ -510,6 +762,11 @@ func (g *planBuildGroup) do(key string, gen uint64, build func(string) (*planCac
 		<-b.done
 		if b.entry == nil && b.err == nil {
 			return build(key) // leader panicked; do not inherit its silence
+		}
+		if errors.Is(b.err, context.Canceled) || errors.Is(b.err, context.DeadlineExceeded) {
+			// The leader's statement was cancelled; that says nothing about this
+			// one, so it compiles under its own context (rmp #3205).
+			return build(key)
 		}
 		return b.entry, b.err
 	}

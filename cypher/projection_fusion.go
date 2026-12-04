@@ -212,6 +212,8 @@ type projRowBinder struct {
 	pooled *pooledRowCtx
 	ctx    expr.RowContext
 	bound  bool
+	// built reports that ctx holds the current row's context.
+	built bool
 }
 
 // BindRow opens the shared-context window for row. The context itself is built by
@@ -221,7 +223,7 @@ func (b *projRowBinder) BindRow(_ exec.Row) { b.bound = true }
 // ReleaseRow closes the window and returns the pooled unit, if one was drawn.
 func (b *projRowBinder) ReleaseRow() {
 	b.bound = false
-	b.ctx = nil
+	b.ctx, b.built = expr.RowContext{}, false
 	if b.pooled != nil {
 		releaseRowCtx(b.pooled)
 		b.pooled = nil
@@ -229,30 +231,31 @@ func (b *projRowBinder) ReleaseRow() {
 }
 
 // contextFor returns the shared context for the current row, building it on the
-// first call within one BindRow/ReleaseRow window and returning the same map on
-// every later call in that window. row is the row the driver bound, which is the
+// first call within one BindRow/ReleaseRow window and returning the same context
+// on every later call in that window. row is the row the driver bound, which is the
 // row every item of that bracket is handed.
 //
 // The pooled unit is drawn on exactly the condition evalRowPooled draws one: a
 // non-nil (gated) analysis, which [analyseNodeScalarUse] produces only for
 // expressions that cannot retain the context. A nil analysis takes the historical
-// fresh-map eager path, unpooled — and sharing an unpooled map is safe even for
-// the expression kinds whose evaluators may retain it, because nothing recycles
-// it and no evaluator writes into a [expr.RowContext] (rmp #2653 moved the last
+// fresh-slots eager path, unpooled — and sharing unpooled slots is safe even for
+// the expression kinds whose evaluators may retain them, because nothing recycles
+// them and no evaluator writes into a [expr.RowContext] (rmp #2653 moved the last
 // smuggled key out of it).
 func (b *projRowBinder) contextFor(row exec.Row) expr.RowContext {
-	if b.ctx != nil {
+	if b.built {
 		return b.ctx
 	}
 	countProjRowCtxBuild()
+	b.built = true
 	if !b.bp.gated {
-		b.ctx = make(expr.RowContext, b.bp.rs.width)
-		populateRowCtx(b.ctx, row, b.bp, nil)
+		b.ctx = buildRowCtxWithUse(row, b.bp)
 		return b.ctx
 	}
 	b.pooled = acquireRowCtx(b.bp.rs.width)
-	b.ctx = b.pooled.ctx
-	populateRowCtx(b.ctx, row, b.bp, b.pooled)
+	slots := b.pooled.slotsFor(b.bp.rs.width)
+	populateRowCtx(slots, row, b.bp, b.pooled)
+	b.ctx = expr.NewRowContext(b.bp.rowLayout(), slots)
 	return b.ctx
 }
 
@@ -327,8 +330,14 @@ func unionNodeScalarUses(items []fusableProjItem) (map[string]*nodeScalarUse, bo
 				m = &nodeScalarUse{
 					keys:         make(map[string]struct{}, len(u.keys)),
 					presenceKeys: make(map[string]struct{}, len(u.presenceKeys)),
+					// nodeRefOnly is AND-ed, not OR-ed (rmp #3198): the shared
+					// context may bind the raw id only when EVERY item that names
+					// the variable reads it as a reference.
+					nodeRefOnly: u.nodeRefOnly,
 				}
 				out[name] = m
+			} else {
+				m.nodeRefOnly = m.nodeRefOnly && u.nodeRefOnly
 			}
 			for k := range u.keys {
 				m.keys[k] = struct{}{}

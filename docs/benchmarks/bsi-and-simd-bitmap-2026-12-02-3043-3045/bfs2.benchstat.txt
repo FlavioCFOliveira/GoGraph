@@ -1,0 +1,12 @@
+goos: darwin
+goarch: arm64
+pkg: github.com/FlavioCFOliveira/GoGraph/search
+cpu: Apple M4
+                                 │ bfs2.scalar.txt │            bfs2.new.txt            │
+                                 │     sec/op      │    sec/op     vs base              │
+BFSDirectionOpt_RMAT/scale=14-10      210.8µ ± ∞ ¹   211.0µ ± ∞ ¹       ~ (p=0.841 n=5)
+BFSDirectionOpt_RMAT/scale=16-10      1.130m ± ∞ ¹   1.131m ± ∞ ¹       ~ (p=0.548 n=5)
+BFSDirectionOpt_RMAT/scale=18-10      5.182m ± ∞ ¹   5.186m ± ∞ ¹       ~ (p=0.548 n=5)
+BFSDirectionOpt_PowerLaw-10           28.25m ± ∞ ¹   29.50m ± ∞ ¹       ~ (p=0.095 n=5)
+geomean                               2.430m         2.458m        +1.16%
+¹ need >= 6 samples for confidence interval at level 0.95

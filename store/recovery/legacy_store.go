@@ -279,7 +279,7 @@ func checkpointLegacy[N comparable, W any](dir string, w *wal.Writer, c legacyCh
 func constraintSpecs(rs []ConstraintRecord) []snapshot.ConstraintSpec {
 	out := make([]snapshot.ConstraintSpec, len(rs))
 	for i, r := range rs {
-		out[i] = snapshot.ConstraintSpec{Label: r.Label, Property: r.Property, Name: r.Name, Kind: uint8(r.Kind)}
+		out[i] = snapshot.ConstraintSpec{Label: r.Label, Property: r.Property, Name: r.Name, Kind: uint8(r.Kind), PropertyType: r.PropertyType}
 	}
 	return out
 }

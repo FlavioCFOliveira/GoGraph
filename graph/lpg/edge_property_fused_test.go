@@ -73,7 +73,7 @@ func TestFused_EquivalenceSingleEdge(t *testing.T) {
 		{"float", Float64Value(3.14)},
 		{"bool", BoolValue(true)},
 		{"str", StringValue("hello")},
-		{"date", StringValue("\x012020-06-19")}, // SOH-tagged Date
+		{"date", dateOf("2020-06-19")}, // a Date, folded to epoch-day
 	}
 	for _, k := range kinds {
 		k := k
@@ -122,12 +122,12 @@ func TestFused_EquivalenceHighDegree(t *testing.T) {
 	for i := 0; i < degree; i++ {
 		dst := fmt.Sprintf("d%d", i)
 		// A mix of date strings (folded to epoch-day) and plain strings.
-		val := fmt.Sprintf("\x012020-01-%02d", (i%28)+1)
+		val := fmt.Sprintf("2020-01-%02d", (i%28)+1)
 		if err := ref.AddEdgeLabeled("hub", dst, 1, "FRIEND"); err != nil {
 			t.Fatalf("ref AddEdgeLabeled: %v", err)
 		}
-		ref.mustSet(t, "hub", dst, "since", StringValue(val))
-		if err := fused.AddEdgeLabeledWithProperty("hub", dst, 1, "FRIEND", "since", StringValue(val)); err != nil {
+		ref.mustSet(t, "hub", dst, "since", dateOf(val))
+		if err := fused.AddEdgeLabeledWithProperty("hub", dst, 1, "FRIEND", "since", dateOf(val)); err != nil {
 			t.Fatalf("fused AddEdgeLabeledWithProperty: %v", err)
 		}
 	}
@@ -152,12 +152,12 @@ func TestFused_EquivalenceMultigraphParallelEdges(t *testing.T) {
 	// Three parallel a->b edges, each fused with the SAME key but a per-edge value;
 	// the per-pair coalesce takes the latest dst-matching slot, so both paths must
 	// agree on the last value.
-	for i, val := range []string{"\x012021-03-01", "\x012021-03-02", "\x012021-03-03"} {
+	for i, val := range []string{"2021-03-01", "2021-03-02", "2021-03-03"} {
 		if err := ref.AddEdgeLabeled("a", "b", int64(i), "LIKE"); err != nil {
 			t.Fatalf("ref add: %v", err)
 		}
-		ref.mustSet(t, "a", "b", "when", StringValue(val)) // fans to all slots
-		if err := fused.AddEdgeLabeledWithProperty("a", "b", int64(i), "LIKE", "when", StringValue(val)); err != nil {
+		ref.mustSet(t, "a", "b", "when", dateOf(val)) // fans to all slots
+		if err := fused.AddEdgeLabeledWithProperty("a", "b", int64(i), "LIKE", "when", dateOf(val)); err != nil {
 			t.Fatalf("fused add: %v", err)
 		}
 	}
@@ -168,8 +168,8 @@ func TestFused_EquivalenceMultigraphParallelEdges(t *testing.T) {
 	}
 	// A subsequent SetEdgeProperty on the fused graph must fan out to every
 	// parallel slot exactly as on the reference graph.
-	ref.mustSet(t, "a", "b", "when", StringValue("\x012021-12-31"))
-	fused.mustSet(t, "a", "b", "when", StringValue("\x012021-12-31"))
+	ref.mustSet(t, "a", "b", "when", dateOf("2021-12-31"))
+	fused.mustSet(t, "a", "b", "when", dateOf("2021-12-31"))
 	if got := edgePropsString(fused.EdgeProperties("a", "b")); got != edgePropsString(ref.EdgeProperties("a", "b")) {
 		t.Fatalf("post-fan-out mismatch: fused %s ref %s", got, edgePropsString(ref.EdgeProperties("a", "b")))
 	}
@@ -260,12 +260,12 @@ func TestFused_RandomisedEquivalence(t *testing.T) {
 	for op := 0; op < 4000; op++ {
 		src := fmt.Sprintf("s%d", rng.Intn(sources))
 		dst := fmt.Sprintf("t%d", rng.Intn(sources*3))
-		val := fmt.Sprintf("\x012020-%02d-%02d", (rng.Intn(12))+1, (rng.Intn(28))+1)
+		val := fmt.Sprintf("2020-%02d-%02d", (rng.Intn(12))+1, (rng.Intn(28))+1)
 		if err := ref.AddEdgeLabeled(src, dst, 1, "E"); err != nil {
 			t.Fatalf("ref add: %v", err)
 		}
-		ref.mustSet(t, src, dst, "d", StringValue(val))
-		if err := fused.AddEdgeLabeledWithProperty(src, dst, 1, "E", "d", StringValue(val)); err != nil {
+		ref.mustSet(t, src, dst, "d", dateOf(val))
+		if err := fused.AddEdgeLabeledWithProperty(src, dst, 1, "E", "d", dateOf(val)); err != nil {
 			t.Fatalf("fused add: %v", err)
 		}
 		seen[pair{src, dst}] = struct{}{}

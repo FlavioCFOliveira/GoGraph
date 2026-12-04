@@ -16,6 +16,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
+
 	"github.com/FlavioCFOliveira/GoGraph/bolt/packstream"
 	"github.com/FlavioCFOliveira/GoGraph/bolt/proto"
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
@@ -979,6 +981,8 @@ func (s *Server) setClock(clk clock.Clock) {
 // must not be reused to serve writes again.
 func (s *Server) Serve(ctx context.Context, ln net.Listener) (err error) {
 	acceptCtx, cancel := context.WithCancel(ctx)
+	metrics.SetGauge(metricSlotsCapacity, float64(cap(s.sem)))
+	noteSlots(s.sem)
 
 	s.mu.Lock()
 	s.ln = ln
@@ -1081,6 +1085,7 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) (err error) {
 		// the goroutine's deferred cleanup balances the live-connection derivation
 		// (accepted − closed) back to zero on every exit path.
 		incCounter(metricConnAccepted)
+		noteSlots(s.sem)
 
 		// Liveness. Since rmp #2807 the per-message read deadline is disabled by
 		// default, so TCP keep-alive is what reclaims a connection whose peer has
@@ -1101,6 +1106,7 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) (err error) {
 				// derivation balanced and free of a phantom live connection.
 				incCounter(metricConnClosed)
 				<-s.sem
+				noteSlots(s.sem)
 				s.wg.Done()
 			}()
 			s.handleConn(acceptCtx, c)
@@ -1503,7 +1509,7 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 	syncTxTimer := func() {
 		at := effectiveTxDeadline()
 		switch {
-		case sess.txActive && !at.IsZero():
+		case sess.idleBounded() && !at.IsZero():
 			if txTimer != nil && at.Equal(txTimerAt) {
 				return // already armed for exactly this instant
 			}
@@ -1584,6 +1590,16 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 			txTimer = nil
 			txTimerC = nil
 			txTimerAt = time.Time{}
+			if !sess.txActive && sess.idleBounded() {
+				// An autocommit result stream left open and silent (design decision
+				// D4): closing it releases its read snapshot. The client's next
+				// message receives the TransactionTimedOut FAILURE.
+				s.log.Warn("bolt: autocommit result stream idle too long; closed",
+					slog.String("remote", remote),
+					slog.Duration("max_idle", s.opts.MaxTxIdleTime))
+				incCounter(metricTxIdleReaped)
+				sess.reapTimedOutTx()
+			}
 			if sess.txActive {
 				// Which bound fired decides the log line and the metric: a SILENT
 				// transaction and a merely long one are different operational
@@ -1727,6 +1743,9 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 				return
 			}
 
+			// A RUN that opened an autocommit result stream starts its idle bound
+			// now, and a PULL that ended one clears it (design decision D4).
+			sess.touchTx()
 			// Re-arm or stop the transaction-timeout reaper to match the new state.
 			syncTxTimer()
 
@@ -1841,6 +1860,9 @@ func (s *Server) writeResponse(cw *proto.ChunkedWriter, rb *respBuf, conn net.Co
 	// Zero ConnTimeout CLEARS the write deadline rather than arming an immediate
 	// one; see readDeadlineAt.
 	_ = conn.SetWriteDeadline(readDeadlineAt(s.opts.ConnTimeout)) // a write error below tears the conn down anyway
+	if f, ok := msg.(*proto.Failure); ok {
+		noteFailure(f.Code)
+	}
 	if err := sendResponse(cw, rb, msg); err != nil {
 		s.log.Warn("bolt: write error",
 			slog.String("remote", remote),

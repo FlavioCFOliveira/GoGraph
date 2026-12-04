@@ -1258,7 +1258,7 @@ func runBoltCertRotationScenario(ctx context.Context, seed uint64) (*SimReport, 
 		Scenario:   ScenarioBoltCertRotation,
 		Mode:       ModeDeterministic,
 		Seed:       seed,
-		FailedOp:   Op{Kind: OpMatch, Cypher: "<bolt cert rotation>"},
+		FailedOp:   Op{Kind: OpMatch, Cypher: "<bolt cert rotation: " + ev.String() + ">"},
 		Violations: v,
 	}, nil
 }

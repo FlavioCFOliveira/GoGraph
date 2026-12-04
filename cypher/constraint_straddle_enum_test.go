@@ -800,9 +800,15 @@ func straddleSeqCases(walBacked bool, keep func(i int) bool) []straddleCase {
 // the short layer, and straddleSeqShortStride one sequence case in its stride:
 // every kind, DDL shape, operation and end is still covered, over a rotating
 // subset of the orders. The soak and nightly layers run every case.
+//
+// 193 runs all 648 (kind, DDL shape, T operation, P operation) combinations,
+// as 97 did, at half the cases (rmp #3230). The sequence stride cannot grow the
+// same way: at 997 it reaches 486 of its 864 combinations. The WAL-backed slice
+// keeps its own stride, straddleWALShortStride.
 const (
-	straddleShortStride    = 97
+	straddleShortStride    = 193
 	straddleSeqShortStride = 499
+	straddleWALShortStride = 97 * 16
 )
 
 // straddleAll keeps every case.
@@ -820,7 +826,7 @@ const straddleShortWorkers = 2
 func TestConstraintStraddle_Enumeration(t *testing.T) {
 	mem := straddleCases(false, func(i int) bool { return i%straddleShortStride == 0 })
 	mem = append(mem, straddleSeqCases(false, func(i int) bool { return i%straddleSeqShortStride == 0 })...)
-	walCases := straddleCases(true, func(i int) bool { return i%(straddleShortStride*16) == 0 })
+	walCases := straddleCases(true, func(i int) bool { return i%straddleWALShortStride == 0 })
 	walCases = append(walCases, straddleSeqCases(true, func(i int) bool { return i%(straddleSeqShortStride*16) == 0 })...)
 	rep := runStraddleCases(t, append(mem, walCases...), straddleShortWorkers, false)
 	t.Logf("enumerated %d in-memory and %d WAL-backed of %d cases per wiring: %s; first reproduced-alone refusals: %q",
@@ -830,12 +836,16 @@ func TestConstraintStraddle_Enumeration(t *testing.T) {
 // TestConstraintStraddle_EnumerationDetectsSeededDefect restores the R5-1
 // defect — every reservation mark counted as an insertion — and requires the
 // enumeration to report it: over the sequence cases in which T releases node
-// 1's value and then takes it on a new node while P moves it away, on the
+// 1's value, takes it on a new node and commits while P moves it away, on the
 // in-memory wiring.
+//
+// Only cases where T commits run. A T that rolls back leaves nothing for the
+// restored defect to admit, and over all 1,120 cases every one of the 10
+// findings was a commit case (rmp #3230).
 func TestConstraintStraddle_EnumerationDetectsSeededDefect(t *testing.T) {
 	var cases []straddleCase
 	for _, c := range straddleSeqCases(false, straddleAll) {
-		if c.shape == "create" && c.pOp.name == "move1" && c.tOps[0].name == "loseL1" && strings.HasPrefix(c.tOps[1].name, "create") {
+		if !c.rollback && c.shape == "create" && c.pOp.name == "move1" && c.tOps[0].name == "loseL1" && strings.HasPrefix(c.tOps[1].name, "create") {
 			cases = append(cases, c)
 		}
 	}

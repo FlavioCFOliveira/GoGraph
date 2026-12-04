@@ -32,7 +32,7 @@
 // # Plan cache
 //
 // Engine caches parsed and translated logical plans together with the
-// semantic-analysis verdict in a bounded LRU keyed by the query string. The
+// semantic-analysis verdict in a bounded cache keyed by the query string. The
 // cached entry is a *planCacheEntry; the physical build step runs per
 // Engine.Run call so that per-call executor state is fresh. Semantically
 // invalid queries are also cached (with the typed error) so that repeated
@@ -40,11 +40,12 @@
 //
 // The default capacity is [DefaultPlanCacheCapacity] (1024 entries). Configure
 // a different bound via [EngineOptions.PlanCacheCapacity] and the [NewEngineWithOptions]
-// constructor. Eviction is least-recently-used WITHIN EACH SHARD of the
-// sharded cache — there is no single global recency order, so the entry
-// dropped at capacity is the least-recently-used one of the shard the new key
-// hashes to, which may be more recently used than an entry in another shard.
-// The declared capacity remains an exact bound on the TOTAL number of entries.
+// constructor. Eviction is S3-FIFO WITHIN EACH SHARD of the sharded cache: a
+// new query text enters a small FIFO and is dropped from it unless it is reused,
+// so texts executed once do not displace the plans a workload repeats. The
+// entry dropped at capacity is chosen by the queues of the shard the new key
+// hashes to alone, never by another shard's. The declared capacity remains an
+// exact bound on the TOTAL number of entries.
 // Eviction emits the cypher.plan_cache.evictions counter on the global metrics
 // surface; hits and misses are reported under cypher.plan_cache.hits and
 // cypher.plan_cache.misses.
@@ -53,7 +54,7 @@
 //
 // Engine is safe for concurrent use. Each Run call creates an independent
 // physical operator tree. The plan cache is SHARDED: each shard owns its own
-// mutex, LRU list and map, so lookups of query texts that hash to different
+// mutex, S3-FIFO queues and map, so lookups of query texts that hash to different
 // shards proceed concurrently and only same-shard lookups serialise. Every
 // field of the cached *planCacheEntry that the cache itself publishes is
 // written before it is installed and never again, so callers operate on the
@@ -132,6 +133,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/internal/memlimit"
 	cmetrics "github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	"github.com/FlavioCFOliveira/GoGraph/internal/planseam"
+	"github.com/FlavioCFOliveira/GoGraph/internal/temporalprop"
 	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
 	"github.com/FlavioCFOliveira/GoGraph/store/snapshot"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
@@ -273,6 +275,18 @@ type vleRelInfo struct {
 }
 
 type buildOpts struct {
+	// streamed marks the build of a streamed read ([Engine.RunStreamed]).
+	streamed bool
+	// lazyRoot is the RETURN projection of a streamed read — the projection the
+	// result root passes through — and lazyEntities is set while it is built: its
+	// node and relationship columns then emit reusable entity cells instead of
+	// boxed values (rmp #1825, entity_cell.go). Both are nil/false elsewhere.
+	lazyRoot     *ir.Projection
+	lazyEntities bool
+	// inTx carries the state of a `CALL { … } IN TRANSACTIONS` statement's
+	// builds between the engine and the CallSubquery cases of both builders
+	// (rmp #3201); nil on every other build. See [inTxBuild].
+	inTx *inTxBuild
 	// profiler, when non-nil, instruments every operator the builder returns so a
 	// PROFILE run can report per-operator rows and time. It is nil for every
 	// ordinary query, and nil is the only state the normal path ever sees: no
@@ -337,6 +351,14 @@ type buildOpts struct {
 	// "unsupported IR node *ir.CreateNode". Leaving the field nil
 	// preserves the original error for read-only call sites.
 	writeFallback func(ir.LogicalPlan) (exec.Operator, error)
+	// writeDeferred is the plan node [buildOperatorWriteRec]'s default branch
+	// is currently handing to [buildOperator]. writeFallback refuses to take
+	// that same node back: a node neither builder handles used to bounce
+	// between the two until the goroutine stack overflowed (rmp #3207).
+	writeDeferred ir.LogicalPlan
+	// fresh serves reads of node values nested in lists and maps after this
+	// statement has written them (rmp #3222); nil on the read path.
+	fresh *freshNodeReader
 	// edgeVarMeta maps a relationship variable name (e.g. "r" from
 	// `MATCH (a)-[r:R]->(b)`) to the triplet of schema columns that the Expand
 	// operator places in each output row. Used by buildIRProjection to
@@ -367,9 +389,11 @@ type buildOpts struct {
 	scalarCols map[string]struct{}
 	// pendingBindPlans logs every [rowBindPlan] made since the last scope
 	// boundary, so [buildOpts.flushBindPlans] can resolve them before the
-	// boundary rewrites the maps they resolve from (see rowbind.go). Build-time
-	// state of one goroutine; forWorker clears it.
-	pendingBindPlans []*rowBindPlan
+	// boundary rewrites the maps they resolve from (see rowbind.go). It is the
+	// head of a list linked through [rowBindPlan.nextPending], newest first, so
+	// logging costs no allocation. Build-time state of one goroutine; forWorker
+	// clears it.
+	pendingBindPlans *rowBindPlan
 	// seekProbe is the access path [indexSeekWouldFire] built for a Selection,
 	// pending adoption by that Selection's build (rmp #3096). Build-time state of
 	// one goroutine; forWorker clears it and forSubquery does not carry it.
@@ -541,6 +565,9 @@ type buildOpts struct {
 	// that wants the seek must set it — including the public
 	// [BuildPlanWithMutator], which does.
 	indexSeekEnabled bool
+	// relIndexSeekEnabled gates the relationship index access paths (rmp #2166);
+	// set on the read path only, see rel_index_plan.go.
+	relIndexSeekEnabled bool
 	// pendingIdx names the (label, property) coordinates the enclosing WRITE
 	// transaction has already mutated in the graph without the property indexes
 	// having been told, so a property-index access path on those coordinates
@@ -576,8 +603,14 @@ type buildOpts struct {
 	// count-store cost gate; every other build path leaves it nil, so
 	// tryBuildAnchorSwap is an always-false lookup there and the written order is
 	// built. A swapped pattern is re-rooted onto its other endpoint with an
-	// identical result multiset — see anchor_swap_plan.go.
-	anchorSwap map[*ir.Expand]bool
+	// identical result multiset — see anchor_swap_plan.go. The value is the name
+	// the mirror binds the from-endpoint under, never empty (rmp #2604).
+	anchorSwap map[*ir.Expand]string
+	// pruneVLE is the set of variable-length expands the read-path build plans
+	// with the endpoint-pruning traversal (rmp #2164): entry.pruneVLE when the
+	// Engine permits it, nil on every other build path, which therefore keeps the
+	// path-enumerating plan.
+	pruneVLE map[*ir.VarLengthExpand]bool
 	// expandIntoSeekDisabled turns OFF the bound-destination seek (#2149) for THIS
 	// build. The polarity is deliberately negative so the zero value ENABLES the
 	// seek: a build path that never sets it still gets the optimisation, which is
@@ -621,6 +654,14 @@ type buildOpts struct {
 	// pushdown with itself. The polarity is negative so every build path that
 	// never sets it keeps the pushdown.
 	labelCountPushdownDisabled bool
+	// hints is this build's planner-hint state (rmp #2165): which USING hints
+	// constrain the access paths, and which ones a path honoured. nil when the
+	// statement carries no hint, which every method accepts.
+	hints *hintState
+	// bsiAggSkip is the aggregation whose NodeIndexAggregation fallback is being
+	// built (rmp #3200): [tryBuildBSIAggregation] builds the ordinary pipeline for
+	// the same plan node and must not recognise it a second time.
+	bsiAggSkip *ir.EagerAggregation
 	// pinnedRead is true when the statement is read-only and reads a pinned
 	// snapshot, so every read of a node id within the statement observes the same
 	// state. It is set by [readBuildScaffold.init] and carried into subqueries by
@@ -651,6 +692,13 @@ type buildOpts struct {
 	// fired; nil means no memo. See [layoutMemo] for why it is exact and safe for
 	// concurrent use.
 	layoutMemo *layoutMemo
+	// accessMemo is the plan-cache entry's cross-execution memo of Selections no
+	// index can serve (rmp #3099); minLabelMemo holds the min-label re-anchor's
+	// stable residual predicates (rmp #2390). Both are pointers INTO the shared
+	// entry, set with scalarUseMemo and nil on every other build path, which then
+	// runs without them.
+	accessMemo   *accessPathMemo
+	minLabelMemo *minLabelResidualMemo
 }
 
 // evalRow is the canonical bridge from a per-row closure to [expr.Eval] /
@@ -659,6 +707,9 @@ type buildOpts struct {
 // and pattern predicate dispatch are enabled; otherwise the call degrades to
 // [expr.Eval], preserving exact backward compatibility.
 func evalRow(bopts *buildOpts, e ast.Expression, row expr.RowContext, params map[string]expr.Value, reg expr.FunctionRegistry) (expr.Value, error) {
+	if bopts != nil && bopts.fresh != nil {
+		e, reg = bopts.fresh.prepare(e, reg)
+	}
 	if bopts == nil || (bopts.subEval == nil && bopts.patEval == nil) {
 		return expr.Eval(e, row, params, reg)
 	}
@@ -852,6 +903,21 @@ type EngineOptions struct {
 	//   - [GlobalMaxResultBytesUnlimited] (-1) disables the ceiling entirely.
 	GlobalMaxResultBytes int64
 
+	// MaxDeferredResults caps how many streamed Results ([Engine.RunStreamed],
+	// [Session.RunAnyStreamed]) may hold a read snapshot open at once, engine-wide
+	// (docs/design-statement-lifecycle.md, decision D3). Each one occupies a
+	// reader slot of the MVCC horizon until it is exhausted or closed, and the
+	// horizon has [mvcc.HorizonCapacity] slots shared by every reader; past
+	// them reclamation suspends. When the cap is reached a streamed call
+	// degrades to the materialised path: it drains the statement and releases
+	// its snapshot before returning, exactly as [Engine.Run] does, so saturation
+	// costs memory and latency, never an error.
+	//
+	//   - Zero (the default) selects [DefaultMaxDeferredResults].
+	//   - A positive value overrides it.
+	//   - A negative value disables streaming: every streamed call materialises.
+	MaxDeferredResults int
+
 	// MaxCollectItems bounds the number of values a single buffering aggregator
 	// — collect(), collect(DISTINCT …), percentileCont(), percentileDisc() —
 	// retains in one group. A grouping-key-free aggregate such as
@@ -928,6 +994,19 @@ type EngineOptions struct {
 	// or the index nested-loop join (DisableHashJoin): those have their own knobs,
 	// and a caller disabling one does not mean to disable the others.
 	DisableIndexSeek bool
+
+	// DisableRelationshipIndexSeek turns OFF the relationship index access paths
+	// (rmp #2166): the relationship-property seeks and the LOOKUP type scan. A
+	// relationship index is still maintained; only the planner stops using it.
+	DisableRelationshipIndexSeek bool
+
+	// HintsError turns an unfulfilled USING hint (rmp #2165) from a warning
+	// Notification into an error: an index hint no access path could honour
+	// fails with an error wrapping ErrHintedIndexNotFound, and a join hint the
+	// planner could not plan with one wrapping ErrJoinHintUnfulfillable. It is
+	// Neo4j's dbms.cypher.hints_error. A hint unusable by construction is an
+	// error wrapping ErrInvalidHint whatever this says.
+	HintsError bool
 
 	// DisablePrefixIndexSeek turns OFF the STARTS WITH prefix range seek (#2127)
 	// while leaving the rest of the range seek in place. When false (the default)
@@ -1050,6 +1129,21 @@ type EngineOptions struct {
 	// test that proves both plans return an identical result multiset, and as an
 	// operational escape hatch.
 	DisableAnchorSwap bool
+
+	// DisableVarLengthPruning turns OFF the endpoint-pruning variable-length
+	// expand (rmp #2164). When false (the default) a variable-length pattern whose
+	// paths, relationship list and row multiplicity are all unobservable — `MATCH
+	// (a)-[*1..3]->(b) RETURN DISTINCT b`, or an aggregation using only
+	// count(DISTINCT …), min and max — with a lower bound of at most 1 visits each
+	// reachable node once instead of enumerating every path, so its cost follows
+	// the number of reachable nodes rather than the number of paths. The result
+	// multiset is identical; only the emission order below the DISTINCT or
+	// aggregation changes, and the rewrite fires only where no operator above
+	// observes that order (see cypher/vle_prune_plan.go). Setting it true forces
+	// the path-enumerating plan; it exists for the differential test that proves
+	// both plans return an identical result multiset, and as an operational
+	// escape hatch.
+	DisableVarLengthPruning bool
 
 	// DisableParallelScan turns OFF the morsel-parallel count fast path (#1672).
 	// When false (the default) the planner serves a group-by-less count(*) /
@@ -1182,8 +1276,80 @@ type IndexDef struct {
 	Label string
 	// Property is the indexed property key.
 	Property string
-	// Hash is true for a hash index, false for a btree index.
+	// Hash is true for a hash index, false for a btree index. It is the whole
+	// kind when Kind is zero, which is how every IndexDef written before Kind
+	// existed selects a node hash (true) or node btree (false) index.
 	Hash bool
+	// Kind names the index kind (rmp #2166). The zero value defers to Hash. For
+	// a relationship kind, Label holds the relationship type, and Property is
+	// empty for [IndexKindRelationshipLookup].
+	Kind IndexKind
+}
+
+// IndexKind names the kind of an [IndexDef] (rmp #2166). The zero value means
+// "not set": the kind is then a node hash or node btree index according to
+// [IndexDef.Hash], which keeps every literal written before this type existed
+// meaning what it meant.
+type IndexKind uint8
+
+const (
+	// IndexKindHash is a node-property hash index.
+	IndexKindHash IndexKind = iota + 1
+	// IndexKindBTree is a node-property btree index.
+	IndexKindBTree
+	// IndexKindRelationshipHash is a relationship-property index served by
+	// equality.
+	IndexKindRelationshipHash
+	// IndexKindRelationshipBTree is a relationship-property index served by
+	// equality and range.
+	IndexKindRelationshipBTree
+	// IndexKindRelationshipLookup is the relationship-type (LOOKUP) index.
+	IndexKindRelationshipLookup
+	// IndexKindBSI is a bit-sliced index over an INTEGER node property (rmp
+	// #3200).
+	IndexKindBSI
+)
+
+// wireKind resolves d's durable wire kind, deferring to Hash when Kind is zero.
+func (d IndexDef) wireKind() txn.IndexKind {
+	switch d.Kind {
+	case IndexKindBTree:
+		return txn.IndexKindBTree
+	case IndexKindHash:
+		return txn.IndexKindHash
+	case IndexKindRelationshipHash:
+		return txn.IndexKindRelHash
+	case IndexKindRelationshipBTree:
+		return txn.IndexKindRelBTree
+	case IndexKindRelationshipLookup:
+		return txn.IndexKindRelLookup
+	case IndexKindBSI:
+		return txn.IndexKindBSI
+	}
+	if d.Hash {
+		return txn.IndexKindHash
+	}
+	return txn.IndexKindBTree
+}
+
+// indexKindFromWire maps a durable wire kind to [IndexKind]; ok is false for a
+// kind this build does not know (audit F6 of rmp #2166).
+func indexKindFromWire(k txn.IndexKind) (kind IndexKind, ok bool) {
+	switch k {
+	case txn.IndexKindHash:
+		return IndexKindHash, true
+	case txn.IndexKindBTree:
+		return IndexKindBTree, true
+	case txn.IndexKindRelHash:
+		return IndexKindRelationshipHash, true
+	case txn.IndexKindRelBTree:
+		return IndexKindRelationshipBTree, true
+	case txn.IndexKindRelLookup:
+		return IndexKindRelationshipLookup, true
+	case txn.IndexKindBSI:
+		return IndexKindBSI, true
+	}
+	return 0, false
 }
 
 // ConstraintDef is a durable constraint definition handed to the engine on
@@ -1198,8 +1364,43 @@ type ConstraintDef struct {
 	Property string
 	// Name is the user-defined constraint name.
 	Name string
-	// Unique is true for a UNIQUE constraint, false for a NOT NULL constraint.
+	// PropertyType is the canonical type text of a property-type constraint
+	// (rmp #2202), and the empty string for every other kind.
+	PropertyType string
+	// Unique is true for a UNIQUE constraint. It is the whole kind when Kind is
+	// zero, which is how every ConstraintDef written before Kind existed
+	// selects UNIQUE (true) or NOT NULL (false).
 	Unique bool
+	// Kind names the constraint kind. The zero value defers to Unique.
+	Kind ConstraintKind
+}
+
+// ConstraintKind names the kind of a [ConstraintDef] (rmp #2202). The zero value
+// means "not set": the kind is then UNIQUE or NOT NULL according to
+// [ConstraintDef.Unique], which keeps every literal written before this type
+// existed meaning what it meant.
+type ConstraintKind uint8
+
+const (
+	// ConstraintKindUnique is a UNIQUE constraint.
+	ConstraintKindUnique ConstraintKind = iota + 1
+	// ConstraintKindNotNull is a NOT NULL (property-existence) constraint.
+	ConstraintKindNotNull
+	// ConstraintKindPropertyType is a property-type constraint; its type is
+	// [ConstraintDef.PropertyType].
+	ConstraintKindPropertyType
+)
+
+// kind resolves d's constraint kind, deferring to Unique when Kind is zero.
+func (d ConstraintDef) kind() ConstraintKind {
+	switch {
+	case d.Kind != 0:
+		return d.Kind
+	case d.Unique:
+		return ConstraintKindUnique
+	default:
+		return ConstraintKindNotNull
+	}
 }
 
 // Engine is the public query engine. It binds a graph, a function registry,
@@ -1265,6 +1466,11 @@ type Engine struct {
 	// one parse between them rather than N. See [planBuildGroup]; it holds no
 	// state between builds and is not a second cache.
 	planBuilds *planBuildGroup
+	// literalExtractionOff disables plan-cache literal extraction (rmp #2399),
+	// so every statement is keyed on its raw text. It is a TEST seam only — the
+	// differential tests compare results with extraction on and off — and is
+	// written before the engine is used, never concurrently with a query.
+	literalExtractionOff bool
 	// csrPairCache amortises csrPairFromGraph's O(V+E) forward+reverse build
 	// across queries against an unchanged graph, invalidated by
 	// lpg.Graph.TopoGeneration exactly as edgeTypeFilterCache is (rmp #2143).
@@ -1449,6 +1655,16 @@ type Engine struct {
 	// test can CONSTRUCT the holder's outcome between two attempts. Production
 	// never sets it.
 	mergeRaceRetryHookForTest func(attempt int)
+	// maxDeferred is the resolved [EngineOptions.MaxDeferredResults]: the cap on
+	// streamed Results holding a snapshot, or a negative value when streaming is
+	// disabled. deferred counts the streamed Results holding one now.
+	maxDeferred int64
+	deferred    atomic.Int64
+	// inTxBatchCommittedHookForTest is a TEST SEAM for rmp #3201, set only by
+	// tests before the engine is shared: [Engine.runInTransactions] calls it, on
+	// the statement's goroutine, after batch k has committed and before batch k+1
+	// opens, so a test can observe the committed batches from another reader.
+	inTxBatchCommittedHookForTest func(batch int64)
 	// commitDecidedHookForTest and indexDeliveredHookForTest are TEST SEAMS for
 	// the commit-decision bracket (rmp #2936), set only by in-package tests before
 	// the engine is shared. The first runs in [ExplicitTx.Commit] after the
@@ -1517,6 +1733,15 @@ type Engine struct {
 	// default; set false by EngineOptions.DisableIndexSeek (rmp #2814). When false
 	// an equality predicate on an indexed property keeps the scan+filter plan.
 	indexSeekEnabled bool
+	// relIndexSeekEnabled mirrors EngineOptions.DisableRelationshipIndexSeek,
+	// inverted (rmp #2166).
+	relIndexSeekEnabled bool
+	// hintsError mirrors EngineOptions.HintsError (rmp #2165).
+	hintsError bool
+	// relIndexBackfilledHookForTest is a TEST SEAM (rmp #2166, audit F5): when
+	// non-nil it runs after a relationship index's backfill and before its
+	// registration, with no schema gate held. Production never sets it.
+	relIndexBackfilledHookForTest func()
 
 	// minLabelScanEnabled gates the min-cardinality multi-label anchor scan
 	// (#2077). True by default; set false by EngineOptions.DisableMinLabelScan.
@@ -1558,6 +1783,10 @@ type Engine struct {
 	// peephole (#2090). True by default; set false by EngineOptions.DisableAnchorSwap.
 	// When false the planner always builds the written-order single-edge plan.
 	anchorSwapEnabled bool
+
+	// vlePruneEnabled gates the endpoint-pruning variable-length expand (rmp
+	// #2164). True by default; set false by EngineOptions.DisableVarLengthPruning.
+	vlePruneEnabled bool
 
 	// parallelScanEnabled gates the morsel-parallel count fast path (#1672). True
 	// by default; set false by EngineOptions.DisableParallelScan. When false the
@@ -1852,11 +2081,14 @@ func NewEngineWithOptions(g *lpg.Graph[string, float64], opts EngineOptions) *En
 		csrPairCache:           newCSRPairCacheIfEnabled(opts.DisableCSRPairCache),
 		maxResultRows:          resolveMaxResultRows(opts.MaxResultRows),
 		maxResultBytes:         resolveMaxResultBytes(opts.MaxResultBytes),
+		maxDeferred:            resolveMaxDeferredResults(opts.MaxDeferredResults),
 		maxCollectItems:        opts.MaxCollectItems,
 		hashJoinEnabled:        !opts.DisableHashJoin,
 		rangeSeekEnabled:       !opts.DisableRangeIndexSeek,
 		prefixSeekEnabled:      !opts.DisablePrefixIndexSeek,
 		indexSeekEnabled:       !opts.DisableIndexSeek,
+		relIndexSeekEnabled:    !opts.DisableRelationshipIndexSeek,
+		hintsError:             opts.HintsError,
 		bitmapIntersectEnabled: !opts.DisableBitmapIntersection,
 		minLabelScanEnabled:    !opts.DisableMinLabelScan,
 		expandIntoSeekEnabled:  !opts.DisableExpandIntoSeek,
@@ -1864,6 +2096,7 @@ func NewEngineWithOptions(g *lpg.Graph[string, float64], opts EngineOptions) *En
 		cyclicIntersectEnabled: opts.EnableCyclicIntersect,
 		joinReorderEnabled:     !opts.DisableJoinReorder,
 		anchorSwapEnabled:      !opts.DisableAnchorSwap,
+		vlePruneEnabled:        !opts.DisableVarLengthPruning,
 
 		parallelScanEnabled:     !opts.DisableParallelScan,
 		parallelBackfillEnabled: !opts.DisableParallelBackfill,
@@ -1912,10 +2145,12 @@ func NewEngineWithOptions(g *lpg.Graph[string, float64], opts EngineOptions) *En
 			auto := make([]ConstraintDef, 0, len(sc))
 			for _, c := range sc {
 				auto = append(auto, ConstraintDef{
-					Unique:   c.Kind == uint8(txn.ConstraintUnique),
-					Label:    c.Label,
-					Property: c.Property,
-					Name:     synthRecoveredConstraintName(c),
+					Unique:       c.Kind == uint8(txn.ConstraintUnique),
+					Kind:         constraintKindFromWire(txn.ConstraintKind(c.Kind)),
+					Label:        c.Label,
+					Property:     c.Property,
+					Name:         synthRecoveredConstraintName(c),
+					PropertyType: c.PropertyType,
 				})
 			}
 			opts.RecoveredConstraints = auto
@@ -1981,7 +2216,7 @@ func (e *Engine) registerRecoveredConstraints(defs []ConstraintDef) {
 	e.g.ClearStoreConstraints()
 	for i := range defs {
 		d := defs[i]
-		if d.Unique {
+		if d.kind() == ConstraintKindUnique {
 			idxName := exec.UniqueIndexName(d.Label, d.Property)
 			// Build a bound index so it self-maintains from commit-time change
 			// events, and POPULATE it before registering: from the snapshot
@@ -2027,6 +2262,18 @@ func (e *Engine) registerRecoveredConstraints(defs []ConstraintDef) {
 			var values []lpg.PropertyValue
 			_, _ = e.scanLabelProperty(context.Background(), e.g.ReadAt(nil), d.Label, d.Property, &values)
 			e.constraintReg.SeedUniqueValuesIgnoringDuplicates(d.Label, d.Property, values)
+		} else if d.kind() == ConstraintKindPropertyType {
+			// A property-type constraint is a stateless commit-time check, like
+			// NOT NULL, so recovery only re-registers it. A malformed persisted
+			// type is not silently dropped: recovery must complete, so the
+			// constraint is skipped with a structured warning naming it.
+			if err := e.constraintReg.RegisterPropertyType(d.Label, d.Property, d.PropertyType); err != nil {
+				slog.Default().Warn("cypher: recovered property-type constraint has an unreadable type and is not enforced",
+					slog.String("name", d.Name), slog.String("label", d.Label),
+					slog.String("property", d.Property), slog.String("type", d.PropertyType), slog.Any("error", err))
+				continue
+			}
+			e.constraintReg.SetConstraintNameOfKind(exec.ConstraintPropertyType, d.Label, d.Property, d.Name)
 		} else {
 			e.constraintReg.RegisterNotNull(d.Label, d.Property)
 			e.constraintReg.SetConstraintName(false, d.Label, d.Property, d.Name)
@@ -2042,8 +2289,9 @@ func (e *Engine) registerRecoveredConstraints(defs []ConstraintDef) {
 // [store/recovery.Open] into the [ConstraintDef] slice the engine constructor
 // accepts via [EngineOptions.RecoveredConstraints]. Pass it the
 // store/recovery.Result.Constraints field. The recovery package's wire kind
-// (txn.ConstraintKind: 0 = UNIQUE, 1 = NOT NULL) is mapped to the boolean
-// [ConstraintDef.Unique].
+// (txn.ConstraintKind: 0 = UNIQUE, 1 = NOT NULL, 2 = PROPERTY TYPE) is mapped to
+// [ConstraintDef.Kind], and to the boolean [ConstraintDef.Unique] for callers
+// that predate Kind.
 func ConstraintDefsFromRecovery(recovered []recovery.ConstraintRecord) []ConstraintDef {
 	if len(recovered) == 0 {
 		return nil
@@ -2052,13 +2300,27 @@ func ConstraintDefsFromRecovery(recovered []recovery.ConstraintRecord) []Constra
 	for i := range recovered {
 		r := recovered[i]
 		out = append(out, ConstraintDef{
-			Unique:   r.Kind == txn.ConstraintUnique,
-			Label:    r.Label,
-			Property: r.Property,
-			Name:     r.Name,
+			Unique:       r.Kind == txn.ConstraintUnique,
+			Kind:         constraintKindFromWire(r.Kind),
+			Label:        r.Label,
+			Property:     r.Property,
+			Name:         r.Name,
+			PropertyType: r.PropertyType,
 		})
 	}
 	return out
+}
+
+// constraintKindFromWire maps the durable wire kind to [ConstraintKind].
+func constraintKindFromWire(k txn.ConstraintKind) ConstraintKind {
+	switch k {
+	case txn.ConstraintUnique:
+		return ConstraintKindUnique
+	case txn.ConstraintPropertyType:
+		return ConstraintKindPropertyType
+	default:
+		return ConstraintKindNotNull
+	}
 }
 
 // synthRecoveredConstraintName produces a deterministic, collision-resistant
@@ -2070,7 +2332,11 @@ func ConstraintDefsFromRecovery(recovered []recovery.ConstraintRecord) []Constra
 // constructors carry the original names.
 func synthRecoveredConstraintName(c lpg.StoreConstraint) string {
 	kind := "unique"
-	if c.Kind != uint8(txn.ConstraintUnique) {
+	switch c.Kind {
+	case uint8(txn.ConstraintUnique):
+	case uint8(txn.ConstraintPropertyType):
+		kind = "type"
+	default:
 		kind = "notnull"
 	}
 	return fmt.Sprintf("recovered_%s_%s_%s", kind, c.Label, c.Property)
@@ -2086,8 +2352,18 @@ func IndexDefsFromRecovery(recovered []recovery.IndexRecord) []IndexDef {
 	out := make([]IndexDef, 0, len(recovered))
 	for i := range recovered {
 		r := recovered[i]
+		kind, known := indexKindFromWire(r.Kind)
+		if !known {
+			// Unreachable from store/recovery, which refuses an unknown kind
+			// fail-stop (audit F6 of rmp #2166); a hand-built record is not
+			// read as a node btree.
+			slog.Default().Warn("cypher: recovered index definition has an unknown kind and is not registered",
+				slog.String("name", r.Name), slog.Int("kind", int(r.Kind)))
+			continue
+		}
 		out = append(out, IndexDef{
 			Hash:     r.Kind == txn.IndexKindHash,
+			Kind:     kind,
 			Name:     r.Name,
 			Label:    r.Label,
 			Property: r.Property,
@@ -2133,11 +2409,20 @@ func (e *Engine) Constraints() []ConstraintDef {
 	}
 	out := make([]ConstraintDef, 0, len(infos))
 	for i := range infos {
+		kind := ConstraintKindNotNull
+		switch infos[i].Kind {
+		case exec.ConstraintUnique:
+			kind = ConstraintKindUnique
+		case exec.ConstraintPropertyType:
+			kind = ConstraintKindPropertyType
+		}
 		out = append(out, ConstraintDef{
-			Unique:   infos[i].KindUnique,
-			Label:    infos[i].Label,
-			Property: infos[i].Property,
-			Name:     infos[i].Name,
+			Unique:       infos[i].KindUnique,
+			Kind:         kind,
+			Label:        infos[i].Label,
+			Property:     infos[i].Property,
+			Name:         infos[i].Name,
+			PropertyType: infos[i].PropertyType,
 		})
 	}
 	return out
@@ -2157,14 +2442,18 @@ func (e *Engine) ConstraintSpecsForSnapshot() []snapshot.ConstraintSpec {
 	out := make([]snapshot.ConstraintSpec, 0, len(defs))
 	for i := range defs {
 		kind := uint8(txn.ConstraintUnique)
-		if !defs[i].Unique {
+		switch defs[i].kind() {
+		case ConstraintKindNotNull:
 			kind = uint8(txn.ConstraintNotNull)
+		case ConstraintKindPropertyType:
+			kind = uint8(txn.ConstraintPropertyType)
 		}
 		out = append(out, snapshot.ConstraintSpec{
-			Kind:     kind,
-			Label:    defs[i].Label,
-			Property: defs[i].Property,
-			Name:     defs[i].Name,
+			Kind:         kind,
+			Label:        defs[i].Label,
+			Property:     defs[i].Property,
+			Name:         defs[i].Name,
+			PropertyType: defs[i].PropertyType,
 		})
 	}
 	return out
@@ -2562,7 +2851,9 @@ type pinnedView struct{ snap *lpg.Snapshot }
 // observe its own writes runs its statements through a [Session]
 // ([Engine.NewSession]), which waits for the frontier to reach its latest commit
 // before taking the next snapshot.
-func (e *Engine) Run(ctx context.Context, query string, params map[string]expr.Value) (*Result, error) {
+func (e *Engine) Run(ctx context.Context, query string, params map[string]expr.Value) (res *Result, err error) {
+	q := beginQuery(queryAPIRun)
+	defer func() { q.end(res, err) }()
 	return e.runRead(ctx, query, params, nil)
 }
 
@@ -2579,6 +2870,16 @@ func errRunWrite() error {
 // transaction, which executes at the transaction's instant and leaves releasing
 // it to [ExplicitTx.Commit] / [ExplicitTx.Rollback].
 func (e *Engine) runRead(ctx context.Context, query string, params map[string]expr.Value, at *pinnedView) (res *Result, err error) {
+	return e.runReadMode(ctx, query, params, at, false)
+}
+
+// runReadMode is [Engine.runRead] with the result's lifetime made explicit:
+// streamed asks for a Result that reads as it is iterated, holding the
+// statement's snapshot until it is exhausted or closed ([Engine.RunStreamed]).
+// It is honoured only for an autocommit statement that builds a plan, and only
+// while the deferred-result quota has room; otherwise the statement is
+// materialised exactly as runRead does.
+func (e *Engine) runReadMode(ctx context.Context, query string, params map[string]expr.Value, at *pinnedView, streamed bool) (res *Result, err error) {
 	defer cmetrics.Time("cypher.Run").Stop()
 	defer func() {
 		if err != nil {
@@ -2605,7 +2906,7 @@ func (e *Engine) runRead(ctx context.Context, query string, params map[string]ex
 	}
 
 	// ── 1. Parse, analyse, and retrieve from plan cache ──────────────────────
-	entry, autoParams, err := e.parseAndAnalyse(query)
+	entry, autoParams, err := e.parseAndAnalyseContext(ctx, query)
 	params = mergeAutoParams(params, autoParams)
 	if err != nil {
 		return nil, err
@@ -2614,6 +2915,15 @@ func (e *Engine) runRead(ctx context.Context, query string, params map[string]ex
 	// ── 1a. Sema fast-path: skip planning when scope violations were found ───
 	if entry.semaErr != nil {
 		return nil, entry.semaErr
+	}
+	if entry.hintErr != nil {
+		return nil, entry.hintErr
+	}
+	// CALL { … } IN TRANSACTIONS commits batches of its own, which only an
+	// autocommit statement may do (rmp #3201). Refused before any snapshot or
+	// build, with or without a plan prefix.
+	if entry.inTx != nil {
+		return nil, ErrInTransactionsNotAutocommit
 	}
 
 	// ── 1a-1. EXPLAIN / PROFILE prefix (rmp #2721) ───────────────────────────
@@ -2731,13 +3041,22 @@ func (e *Engine) runRead(ctx context.Context, query string, params map[string]ex
 	// materialised below while the snapshot is held, and the snapshot is validated
 	// after the drain, so a statement whose snapshot the retention budget revoked
 	// returns ErrSnapshotTooOld and never a row read after its versions were freed.
-	var snap *lpg.Snapshot
-	if at != nil {
-		snap = at.snap
-	} else {
-		snap = e.g.BeginReadRevocable()
-		defer e.g.EndRead(snap)
+	// A streamed statement hands its snapshot, operator tree and quota unit to
+	// the Result it returns (docs/design-statement-lifecycle.md Part A).
+	if streamed && at == nil && e.acquireDeferred() {
+		return e.runReadStreamed(ctx, entry, plan, params, queryReg)
 	}
+	// The snapshot is held by the statement's lifecycle ([stmtLife]), which
+	// releases it exactly once when this call returns, and only when the
+	// statement opened it.
+	life := stmtLife{g: e.g}
+	if at != nil {
+		life.borrow(at.snap)
+	} else {
+		life.own(e.g.BeginReadRevocable())
+	}
+	defer life.release()
+	snap := life.snap
 	// NO SWEEP HERE (rmp #2308). This used to call lpg.Graph.ReclaimIdle, which
 	// swept the version chains inline on the query's own goroutine — once per
 	// query, but still on the read path, and still O(objects carrying history).
@@ -2746,7 +3065,8 @@ func (e *Engine) runRead(ctx context.Context, query string, params map[string]ex
 	// wakes the vacuum when a departing reader lets the watermark advance. Same
 	// throttle, same convergence, none of it on the query.
 	func() {
-		op, cols, err := e.buildReadPhysical(ctx, entry, plan, params, queryReg, nil, snap, nil)
+		var hintNotes []Notification
+		op, cols, err := e.buildReadPhysicalNotes(ctx, entry, plan, params, queryReg, nil, snap, nil, &hintNotes, nil, false)
 		if err != nil {
 			buildErr = err
 			return
@@ -2754,7 +3074,7 @@ func (e *Engine) runRead(ctx context.Context, query string, params map[string]ex
 		rs := exec.Run(ctx, op, cols)
 		r = newResultWithLimit(rs, cols, nil, nil, nil, e.maxResultRows, e.maxResultBytes)
 		r.globalMem = e.globalMem
-		r.notifications = entry.notifications
+		r.notifications = withHintNotes(entry.notifications, hintNotes)
 		r.materialize()
 	}()
 	if buildErr != nil {
@@ -2762,7 +3082,7 @@ func (e *Engine) runRead(ctx context.Context, query string, params map[string]ex
 	}
 	// Validated AFTER the drain: a nil result proves every row was read before any
 	// version this snapshot needed could be freed (rmp #3141).
-	if serr := e.g.CheckSnapshot(snap); serr != nil {
+	if serr := life.check(); serr != nil {
 		_ = r.Close() // releases the engine-wide memory charge; the rows are discarded
 		cmetrics.IncCounter("cypher.snapshotTooOld", 1)
 		return nil, fmt.Errorf("cypher: %w", serr)
@@ -2817,45 +3137,55 @@ func (e *Engine) buildReadPhysical(
 	snap *lpg.Snapshot,
 	estimates *planEstimateSink,
 ) (exec.Operator, []string, error) {
+	return e.buildReadPhysicalNotes(ctx, entry, plan, params, queryReg, prof, snap, estimates, nil, nil, false)
+}
+
+// buildReadPhysicalNotes is [Engine.buildReadPhysical] that also reports, into
+// notes when it is non-nil, the notifications of the statement's unfulfilled
+// USING hints (rmp #2165). Under EngineOptions.HintsError an unfulfilled hint
+// fails the build instead.
+//
+// inTx is nil except for the two read builds of a `CALL { … } IN TRANSACTIONS`
+// statement (rmp #3201). With inTx.outerPhase set, plan is the subtree that
+// drives the batches: it is built without a result root, and its row layout and
+// scope facts are recorded on inTx for the batch builds. Otherwise plan is the
+// whole statement, built after the last batch, and its IN TRANSACTIONS node
+// emits the batches' rows. Neither build uses the entry's memos, which are
+// keyed to whole-plan builds, and both share the statement's one hint state.
+func (e *Engine) buildReadPhysicalNotes(
+	ctx context.Context,
+	entry *planCacheEntry,
+	plan ir.LogicalPlan,
+	params map[string]expr.Value,
+	queryReg expr.FunctionRegistry,
+	prof *exec.Profiler,
+	snap *lpg.Snapshot,
+	estimates *planEstimateSink,
+	notes *[]Notification,
+	inTx *inTxBuild,
+	streamed bool,
+) (exec.Operator, []string, error) {
 	// EVERY read this build binds goes through rv, so the whole query observes
 	// ONE instant (rmp #2289). A nil snapshot yields a view of the current
 	// value, which is what the rendering paths pass and what a writer needs.
 	rv := e.g.ReadAt(snap)
-	// ONE heap object for the five per-execution build objects, not five (rmp
-	// #2693). The walker, the label resolver, the per-run subquery evaluator (so
-	// EXISTS { … } / COUNT { … } inside Filter/Project closures can drive their
-	// inner pipelines against the current outer row, task-396), the per-run
-	// pattern evaluator (so WHERE (a)-[:T]->(b) existential predicates can be
-	// evaluated against the live graph, task-961, carrying the Engine's per-query
-	// element budget so a pattern comprehension over a supernode anchor cannot
-	// build an unbounded result list — the same bound collect() enforces, #1294,
-	// #1298) and the build options all have exactly the same lifetime and are all
-	// mutually reachable, so they are allocated together. See [readBuildScaffold]
-	// for why that is safe and why it is not pooled.
+	// ONE heap object for the per-execution build objects (rmp #2693): the
+	// walker, the label resolver and the build options, which have exactly the
+	// same lifetime and are mutually reachable. The subquery evaluator (EXISTS { … }
+	// / COUNT { … } inside Filter/Project closures, task-396) and the pattern
+	// evaluator (WHERE (a)-[:T]->(b) predicates and pattern comprehensions,
+	// task-961, carrying the Engine's per-query element budget, #1294, #1298) are
+	// built on first use, so a statement that holds neither does not pay for them
+	// (rmp #3100). See [readBuildScaffold] for why that is safe and why it is not
+	// pooled.
 	var sc readBuildScaffold
-	walker, labelSrc, subEval, patEval, bopts := (&sc).init(ctx, e, rv, queryReg)
-	// Adjacency-answered count gating (#2232 / #2235, knob added by rmp #2647). The
-	// polarity flips here on purpose: the Engine field is positive to match its
-	// siblings, the evaluator field is NEGATIVE so that the zero value keeps both
-	// rewrites live. That matters because [newPatternEvaluator] has test call sites
-	// that construct an evaluator without an Engine, and an evaluator built outside
-	// this function must behave as it always has rather than silently lose the
-	// optimisation. Set before either evaluator is handed to a build.
-	subEval.adjacencyCountsDisabled = !e.adjacencyCountRewritesEnabled
-	patEval.adjacencyCountsDisabled = !e.adjacencyCountRewritesEnabled
-	// Hand the subquery evaluator this query's parameters and build options so an
-	// inner plan is compiled in a scope that can resolve them (rmp #2507). It has
-	// to happen HERE rather than at construction because bopts holds subEval, so
-	// neither can be built with the other already in hand. Every field the child
-	// reads is set above this line; nothing assigned below it is carried (see
-	// [buildOpts.forSubquery]).
-	subEval.bind(params, bopts)
-	// The pattern evaluator needs the same parameters, for the same reason: it
-	// matches an inline property map itself instead of through a planned Filter,
-	// and a string literal inside a WHERE arrives there as a hoisted parameter. It
-	// also needs the subquery evaluator, so an EXISTS { … } inside a pattern
-	// comprehension is evaluated rather than answered false (rmp #2507).
-	patEval.bind(params, subEval)
+	walker, labelSrc, bopts := (&sc).init(ctx, e, rv, queryReg)
+	// Hand the evaluators this query's parameters, so an inner plan is compiled
+	// in a scope that can resolve them and an inline property map can match a
+	// hoisted string literal (rmp #2507). The evaluators themselves are built on
+	// first use (rmp #3100); see [readBuildScaffold.evaluators], which also sets
+	// their adjacency-count gating (#2232 / #2235, rmp #2647).
+	sc.bind(params)
 	bopts.profiler = prof
 	if estimates != nil {
 		// The collector, with the LIVE resolver built exactly as
@@ -2872,9 +3202,11 @@ func (e *Engine) buildReadPhysical(
 	// entry is nil on no read path today, but the guard keeps the coupling
 	// one-directional: a future caller without an entry loses the memo, not the
 	// build.
-	if entry != nil {
+	if entry != nil && inTx == nil {
 		bopts.scalarUseMemo = &entry.scalarUse
 		bopts.countVarMemo = &entry.countVarRewrite
+		bopts.accessMemo = &entry.accessPaths
+		bopts.minLabelMemo = &entry.minLabelResiduals
 	}
 	// Adjacency cache sharing (#2143, #2251): the SAME cache instance serves every
 	// concurrent Run call, so a traversing pattern amortises its O(V+E) CSR pair
@@ -2904,6 +3236,9 @@ func (e *Engine) buildReadPhysical(
 	// an unflushed delta of its own. A statement inside an OPEN write transaction
 	// does not come through here; it comes through [Engine.execUnderBarrier].
 	bopts.indexSeekEnabled = e.indexSeekEnabled
+	// Relationship index access paths (rmp #2166) are built on this read path
+	// only; see rel_index_plan.go.
+	bopts.relIndexSeekEnabled = e.relIndexSeekEnabled
 	// The snapshot proof every property-index access path asks for (rmp #2937),
 	// resolved from the ONE view this whole build reads through.
 	bopts.idxSnap = indexSeekSnapshotOf(rv, e.trustIndexSnapshotForTest)
@@ -2966,6 +3301,9 @@ func (e *Engine) buildReadPhysical(
 	if e.anchorSwapEnabled && len(entry.anchorSwapCandidates) > 0 {
 		bopts.anchorSwap = computeAnchorSwaps(entry.anchorSwapCandidates, labelSrc)
 	}
+	if e.vlePruneEnabled {
+		bopts.pruneVLE = entry.pruneVLE
+	}
 	// Parallel-count gating (#1672): the parallel count reduce replaces the
 	// serial EagerAggregation pipeline only when the Engine permits it AND the
 	// live node count exceeds the threshold (checked at the build site against
@@ -2987,10 +3325,31 @@ func (e *Engine) buildReadPhysical(
 	// rendering or profiled build — and only when no swap gate fired, so the
 	// executions sharing the memo share their layouts. Content equality inside
 	// the memo keeps it exact regardless (see [layoutMemo]).
-	if entry != nil && prof == nil && estimates == nil && len(bopts.reorderSwap) == 0 && len(bopts.anchorSwap) == 0 {
+	if entry != nil && inTx == nil && prof == nil && estimates == nil && len(bopts.reorderSwap) == 0 && len(bopts.anchorSwap) == 0 {
 		bopts.layoutMemo = &entry.layouts
 	}
+	bopts.streamed = streamed
+	switch {
+	case inTx != nil:
+		bopts.inTx, bopts.hints = inTx, inTx.hints
+	case entry != nil:
+		bopts.hints = newHintState(entry.hints, entry.hintJoins)
+	}
+	if inTx != nil && inTx.outerPhase {
+		op, err := buildInTxOuter(plan, walker, labelSrc, queryReg, params, e.g.IndexManager(), e.procReg, bopts)
+		return op, nil, err
+	}
 	op, cols, err := buildPlanEngine(plan, walker, labelSrc, queryReg, params, e.g.IndexManager(), e.procReg, bopts)
+	if err == nil && bopts.hints != nil {
+		hn, herr := bopts.hints.outcome(e.hintsError)
+		if herr != nil {
+			_ = op.Close()
+			return nil, nil, herr
+		}
+		if notes != nil {
+			*notes = hn
+		}
+	}
 	if err == nil && estimates != nil {
 		// A rendering build reads exact statistics populations through the
 		// collector's resolver, which DEMOTES an estimate rather than fail when the
@@ -3125,13 +3484,16 @@ func (e *Engine) profilePlanTree(ctx context.Context, query string, params map[s
 	if queryHasWritingClause(query) {
 		return e.profileWritePlanTree(ctx, query, params)
 	}
-	entry, autoParams, err := e.parseAndAnalyse(query)
+	entry, autoParams, err := e.parseAndAnalyseContext(ctx, query)
 	params = mergeAutoParams(params, autoParams)
 	if err != nil {
 		return exec.PlanNode{}, err
 	}
 	if entry.semaErr != nil {
 		return exec.PlanNode{}, entry.semaErr
+	}
+	if entry.hintErr != nil {
+		return exec.PlanNode{}, entry.hintErr
 	}
 	if err := checkParamPresence(entry.paramRefs, params); err != nil {
 		return exec.PlanNode{}, err
@@ -3332,7 +3694,7 @@ func (e *Engine) explainInputsFor(entry *planCacheEntry, params map[string]expr.
 	// diagnostic, so a consistent snapshot is not required for its rendering.
 	labelSrc := &lpgLabelResolver{g: e.g.ReadAt(nil), eng: e}
 	var reorderSwaps map[*ir.Apply]bool
-	var anchorSwaps map[*ir.Expand]bool
+	var anchorSwaps map[*ir.Expand]string
 	if e.joinReorderEnabled {
 		if cands := collectReorderCandidates(plan); len(cands) > 0 {
 			// This rendering API takes no context, so the gate cannot be
@@ -3372,7 +3734,7 @@ func (e *Engine) explainInputsFor(entry *planCacheEntry, params map[string]expr.
 // prefixSeek carries the Engine's STARTS WITH prefix-rewrite gate (#2127) so a
 // prefix-DISABLED engine does not render a range seek its physical plan would
 // not build.
-func explainWithIndexes(plan ir.LogicalPlan, idxMgr *index.Manager, params map[string]expr.Value, g *lpg.ReadView[string, float64], labelSrc *lpgLabelResolver, reorderSwaps map[*ir.Apply]bool, anchorSwaps map[*ir.Expand]bool, seekHints map[*ir.Selection]bool, prefixSeek bool) string {
+func explainWithIndexes(plan ir.LogicalPlan, idxMgr *index.Manager, params map[string]expr.Value, g *lpg.ReadView[string, float64], labelSrc *lpgLabelResolver, reorderSwaps map[*ir.Apply]bool, anchorSwaps map[*ir.Expand]string, seekHints map[*ir.Selection]bool, prefixSeek bool) string {
 	var b strings.Builder
 	in := explainInputs{
 		plan:         plan,
@@ -3433,7 +3795,7 @@ func explainWithIndexesNode(
 	explainGraph *lpg.ReadView[string, float64],
 	labelSrc *lpgLabelResolver,
 	reorderSwaps map[*ir.Apply]bool,
-	anchorSwaps map[*ir.Expand]bool,
+	anchorSwaps map[*ir.Expand]string,
 	seekHints map[*ir.Selection]bool,
 	prefixSeek bool,
 	prefix string,
@@ -3457,7 +3819,8 @@ func explainWithIndexesNode(
 	// direction) — the physical shape the read path builds. The mirror allocates a
 	// fresh Expand not present in anchorSwaps, so the recursion never re-fires.
 	if sel, ok := plan.(*ir.Selection); ok && len(anchorSwaps) > 0 {
-		if site, ok := matchAnchorSite(sel); ok && anchorSwaps[site.exp] {
+		if site, ok := matchAnchorSite(sel); ok && anchorSwaps[site.exp] != "" {
+			site.mirrorFrom = anchorSwaps[site.exp]
 			explainWithIndexesNode(emit, mirrorAnchorSite(&site), idxMgr, params, explainGraph,
 				labelSrc, reorderSwaps, anchorSwaps, seekHints, prefixSeek, prefix, isRoot, isLast)
 			return
@@ -3504,7 +3867,7 @@ func explainWithIndexesNode(
 			// seek does — both replace the Selection and its scan child — so it
 			// renders in the Selection's place (#2183).
 			opName = "NodeByIndexSeekSet"
-		} else if _, fired := tryBuildRangeSeekChild(sel, make(map[string]int), idxMgr, explainGraph, params, prefixSeek, true, nil, seekSnapshot{}); fired {
+		} else if _, fired := tryBuildRangeSeekChild(sel, make(map[string]int), idxMgr, explainGraph, params, prefixSeek, true, nil, seekSnapshot{}, nil); fired {
 			// A range seek REPLACES the scan child but the original Selection
 			// Filter is retained on top, so the node renders as Selection over
 			// NodeByIndexRangeScan (not subsumed like the equality seek).
@@ -3601,6 +3964,9 @@ func explainWithIndexesNode(
 	// NodeByLabelScan child is replaced by a NodeByIndexRangeScan leaf.
 	if rangeSeek {
 		leaf := planLine{prefix: nextPrefix, connector: "└─ ", text: "NodeByIndexRangeScan"}
+		if sel, ok := plan.(*ir.Selection); ok {
+			leaf.text += bsiRangeDetail(sel, idxMgr, params)
+		}
 		// The range scan produces exactly the in-range index rows (an exact
 		// count the seek already established is selective) — an estExact estimate.
 		if sel, ok := plan.(*ir.Selection); ok {
@@ -3685,8 +4051,14 @@ func (e *Engine) runDDL(ctx context.Context, query string, params map[string]exp
 	idxMgr := e.g.IndexManager()
 	switch p := ddlPlan.(type) {
 	case *ir.CreateIndex:
+		if p.Entity == ir.EntityRelationship {
+			return e.runCreateRelIndex(ctx, p, idxMgr)
+		}
 		if p.Type == ir.IndexTypeBTree {
 			return e.runCreateBTreeIndex(ctx, p, idxMgr)
+		}
+		if p.Type == ir.IndexTypeBSI {
+			return e.runCreateBSIIndex(ctx, p, idxMgr)
 		}
 		// Hash indexes take the engine-level path: a bound index backfilled
 		// from the pre-existing data under the writer serialisation, so the
@@ -4118,42 +4490,52 @@ func (e *Engine) runDropIndex(ctx context.Context, p *ir.DropIndex, idxMgr *inde
 		return nil, err
 	}
 	res, rerr := func() (*Result, error) {
-		// Check existence under the writer lock (pre-op) to decide whether to
-		// append a WAL DROP record after the operator runs. IF EXISTS absorbs a
-		// missing index silently; there is nothing durable to remove in that case.
-		_, existsErr := idxMgr.GetIndex(p.Name)
-		indexExisted := existsErr == nil
+		// DURABLE, THEN PUBLISHED (rmp #3225). The WAL DROP record is committed
+		// BEFORE the index leaves the manager, so a failed WAL commit leaves the
+		// index registered, maintained and used — the statement errors and
+		// nothing changed — instead of dropped in memory while its CREATE is still
+		// the durable truth (an index that a restart resurrects).
+		//
+		// Existence is checked under the exclusive DDL lock, pre-op. IF EXISTS
+		// absorbs a missing index silently: nothing is durable to remove, and no
+		// indexes-removed counter is reported (rmp #2818).
+		if _, existsErr := idxMgr.GetIndex(p.Name); existsErr != nil {
+			return e.runDDLOpCounted(ctx, exec.NewDropIndexOp(p.Name, p.IfExists, idxMgr, e.ClearPlanCache),
+				dropIndexCounter(false))
+		}
 		// Capture (label, property) before the drop so the numeric companion can
 		// be cleaned up once the user index is gone.
 		lbl, prop, hadCoverage := indexCoverage(idxMgr, p.Name)
-
-		res, err := e.runDDLOpCounted(ctx, exec.NewDropIndexOp(p.Name, p.IfExists, idxMgr, e.ClearPlanCache),
-			dropIndexCounter(indexExisted))
-		if err != nil {
-			return nil, err
-		}
-		if !indexExisted {
-			// IF EXISTS no-op: nothing was dropped, nothing to record — neither a
-			// WAL record nor an indexes-removed counter (rmp #2818).
-			return res, nil
-		}
 		// Forget the def from the engine registry BEFORE the WAL commit, while
-		// this DDL still holds the exclusive DDL lock (#F-STORE1). The
-		// index is already gone from the index.Manager (the DropIndexOp above);
-		// aligning the def-registry removal into the same serialised window means
-		// a concurrent non-blocking checkpoint — which captures (WAL watermark,
-		// index defs) under the commit lock + inflight drain — can never observe
-		// a watermark past this durable DROP while the registry still lists the
-		// index. (Forgetting AFTER the commit left that window open: the stale
-		// def could be captured into indexdefs.bin and the WAL truncated past the
-		// DROP, resurrecting the dropped index on the next restart.) A crash in
-		// the pre-durable window is harmless: recovery replays the WAL, which
-		// still carries the index's CREATE and no DROP, so the index is correctly
-		// re-registered.
+		// this DDL still holds the exclusive DDL lock (#F-STORE1): a concurrent
+		// non-blocking checkpoint, which captures (WAL watermark, index defs)
+		// under the commit lock + inflight drain, then never observes a watermark
+		// past this durable DROP while the registry still lists the index. The
+		// def is metadata only — the index itself stays registered until the
+		// record is durable — so restoring it on a WAL failure is exact; and a
+		// checkpoint in that window refuses to capture anything, because the
+		// failed commit poisons the writer first (rmp #1919).
+		entry, hadDef := e.indexDefReg.get(p.Name)
 		e.forgetIndexDef(p.Name)
 		if err := commitIndexTx(tx, txn.OpDropIndex, 0, "", "", p.Name); err != nil {
+			if hadDef {
+				e.indexDefReg.record(p.Name, entry)
+				e.syncIndexCount()
+			}
 			return nil, err
 		}
+		// The DROP is DURABLE from here, so it must be published and reported as
+		// done whatever the caller's context now says (re-audit R1): a context
+		// that expired during the fsync must not leave the index registered in
+		// this session while a restart drops it. Hence the manager is told
+		// directly, with no cancellable operator in between. ErrIndexNotFound
+		// cannot occur — existence was checked under the same exclusive DDL lock
+		// — and is absorbed in any case, because the durable outcome is "dropped".
+		if derr := idxMgr.DropIndex(p.Name); derr != nil && !errors.Is(derr, index.ErrIndexNotFound) {
+			return nil, fmt.Errorf("exec: DropIndex %q: %w", p.Name, derr)
+		}
+		e.ClearPlanCache()
+		res := countedDDLResult(dropIndexCounter(true))
 		// The user index is now durably dropped; remove its numeric companion
 		// when no other user btree still covers the same (label, property). The
 		// companion is not separately persisted, so this in-memory cleanup keeps
@@ -4366,7 +4748,7 @@ func (e *Engine) createConstraintLocked(ctx context.Context, p *ir.CreateConstra
 
 	var values []lpg.PropertyValue
 	var vals *[]lpg.PropertyValue
-	if kind == exec.ConstraintUnique {
+	if kind == exec.ConstraintUnique || kind == exec.ConstraintPropertyType {
 		vals = &values
 	}
 	// The horizon slot is returned as soon as the scan ends, panic included,
@@ -4379,7 +4761,7 @@ func (e *Engine) createConstraintLocked(ctx context.Context, p *ir.CreateConstra
 	if serr != nil {
 		return nil, serr
 	}
-	if err := validatePreExisting(kind, p.Label, p.Property, values, anyNull); err != nil {
+	if err := validatePreExisting(kind, p.Label, p.Property, p.PropertyType, values, anyNull); err != nil {
 		return nil, err
 	}
 	if h := e.constraintValidatedHookForTest; h != nil {
@@ -4431,7 +4813,8 @@ func (e *Engine) createConstraintLocked(ctx context.Context, p *ir.CreateConstra
 		// unbound fallback below, where there is no backing index for it to agree
 		// with; on every real path the backfill's own reads replace it (rmp #2792).
 		seedValues := values
-		op := exec.NewCreateConstraintOp(p.Name, p.Label, p.Property, kind, p.IfNotExists, idxMgr, e.constraintReg, e.ClearPlanCache)
+		op := exec.NewCreateConstraintOp(p.Name, p.Label, p.Property, kind, p.IfNotExists, idxMgr, e.constraintReg, e.ClearPlanCache).
+			WithPropertyType(p.PropertyType)
 		if kind == exec.ConstraintUnique {
 			boundIdx, bidxErr := newBoundNodeHashIndex(e.g.ReadAt(nil), p.Label, p.Property)
 			if bidxErr == nil {
@@ -4533,7 +4916,7 @@ func (e *Engine) createConstraintLocked(ctx context.Context, p *ir.CreateConstra
 	// constraint would otherwise stay enforced in this session while silently
 	// vanishing on the next reopen (task #1341 (b) — registered ⇔ durable).
 	if tx != nil {
-		if err := commitConstraintTx(tx, txn.OpCreateConstraint, kind, p.Label, p.Property, p.Name); err != nil {
+		if err := commitConstraintTx(tx, txn.OpCreateConstraint, kind, p.Label, p.Property, p.Name, p.PropertyType); err != nil {
 			return nil, e.unwindConstraintRegistration(err, p.Name, p.Label, p.Property, kind, idxMgr)
 		}
 	}
@@ -4627,6 +5010,12 @@ func (e *Engine) dropConstraintLocked(ctx context.Context, p *ir.DropConstraint,
 		}
 		return nil, fmt.Errorf("cypher: DROP CONSTRAINT %q: %w", p.Name, exec.ErrConstraintNotFound)
 	}
+	// The dropped type, kept so a failed durable drop restores the constraint
+	// exactly (rmp #2202); empty for every other kind.
+	ptype, _ := e.constraintReg.PropertyTypeOf(label, prop)
+	if kind != exec.ConstraintPropertyType {
+		ptype = ""
+	}
 
 	// IF EXISTS is satisfied (the constraint exists), so the operator drops it
 	// unconditionally; pass ifExists=false so any unexpected internal mismatch
@@ -4658,12 +5047,12 @@ func (e *Engine) dropConstraintLocked(ctx context.Context, p *ir.DropConstraint,
 	}
 	if h := e.dropCommitErrForTest; h != nil {
 		if err := h(); err != nil {
-			return nil, e.rewindConstraintDrop(err, p.Name, label, prop, kind, idxMgr)
+			return nil, e.rewindConstraintDrop(err, p.Name, label, prop, ptype, kind, idxMgr)
 		}
 	}
 	if tx != nil {
-		if err := commitConstraintTx(tx, txn.OpDropConstraint, kind, label, prop, p.Name); err != nil {
-			return nil, e.rewindConstraintDrop(err, p.Name, label, prop, kind, idxMgr)
+		if err := commitConstraintTx(tx, txn.OpDropConstraint, kind, label, prop, p.Name, ptype); err != nil {
+			return nil, e.rewindConstraintDrop(err, p.Name, label, prop, ptype, kind, idxMgr)
 		}
 	}
 	return countedDDLResult(func(c *exec.QueryCounters) { c.ConstraintsRemoved++ }), nil
@@ -4748,8 +5137,8 @@ func (e *Engine) dropConstraintLocked(ctx context.Context, p *ir.DropConstraint,
 // transaction is already finished (CommitWALOnly clears the writer registration
 // on failure as well as on success), so taking visMu here is strictly inside the
 // documented order.
-func (e *Engine) rewindConstraintDrop(cause error, name, label, prop string, kind exec.ConstraintKind, idxMgr *index.Manager) error {
-	op := exec.NewCreateConstraintOp(name, label, prop, kind, false, idxMgr, e.constraintReg, e.ClearPlanCache)
+func (e *Engine) rewindConstraintDrop(cause error, name, label, prop, ptype string, kind exec.ConstraintKind, idxMgr *index.Manager) error {
+	op := exec.NewCreateConstraintOp(name, label, prop, kind, false, idxMgr, e.constraintReg, e.ClearPlanCache).WithPropertyType(ptype)
 	// The schema barrier is not re-entrant, so nothing inside the closure may call
 	// Graph.ApplyAtomically again (Graph.View, its former read side, was removed by
 	// rmp #2344). newBoundNodeHashIndex touches only
@@ -4818,8 +5207,11 @@ func (e *Engine) rewindConstraintDrop(cause error, name, label, prop string, kin
 
 // execConstraintKind maps the IR constraint kind to the exec kind.
 func execConstraintKind(k ir.ConstraintKind) exec.ConstraintKind {
-	if k == ir.ConstraintNotNull {
+	switch k {
+	case ir.ConstraintNotNull:
 		return exec.ConstraintNotNull
+	case ir.ConstraintPropertyType:
+		return exec.ConstraintPropertyType
 	}
 	return exec.ConstraintUnique
 }
@@ -4827,8 +5219,11 @@ func execConstraintKind(k ir.ConstraintKind) exec.ConstraintKind {
 // constraintKindString renders a constraint kind for a client-facing message
 // ("UNIQUE" / "NOT NULL"), without leaking any internal identifier.
 func constraintKindString(k exec.ConstraintKind) string {
-	if k == exec.ConstraintNotNull {
+	switch k {
+	case exec.ConstraintNotNull:
 		return "NOT NULL"
+	case exec.ConstraintPropertyType:
+		return "PROPERTY TYPE"
 	}
 	return "UNIQUE"
 }
@@ -4836,8 +5231,14 @@ func constraintKindString(k exec.ConstraintKind) string {
 // constraintAlreadyRegistered reports whether a constraint of the given kind is
 // already registered for (label, prop).
 func (e *Engine) constraintAlreadyRegistered(kind exec.ConstraintKind, label, prop string) bool {
-	if kind == exec.ConstraintNotNull {
+	switch kind {
+	case exec.ConstraintNotNull:
 		return e.constraintReg.HasNotNull(label, prop)
+	case exec.ConstraintPropertyType:
+		// One property-type constraint per (label, property), whatever its type
+		// (design D18): a second one is "already exists", not a replacement.
+		_, ok := e.constraintReg.PropertyTypeOf(label, prop)
+		return ok
 	}
 	return e.constraintReg.HasUnique(label, prop)
 }
@@ -4851,14 +5252,24 @@ func (e *Engine) constraintAlreadyRegistered(kind exec.ConstraintKind, label, pr
 // carries no node endpoints and applies nothing to the graph: the in-memory
 // registry was already updated by the operator, mirroring the eager-apply +
 // CommitWALOnly pattern the write path uses.
-func commitConstraintTx(tx *txn.Tx[string, float64], opKind txn.OpKind, kind exec.ConstraintKind, label, prop, name string) error {
+//
+// ptype is the canonical type of a property-type constraint (rmp #2202) and is
+// ignored for every other kind.
+func commitConstraintTx(tx *txn.Tx[string, float64], opKind txn.OpKind, kind exec.ConstraintKind, label, prop, name, ptype string) error {
 	ck := txn.ConstraintUnique
-	if kind == exec.ConstraintNotNull {
+	switch kind {
+	case exec.ConstraintNotNull:
 		ck = txn.ConstraintNotNull
+	case exec.ConstraintPropertyType:
+		ck = txn.ConstraintPropertyType
 	}
 	var err error
 	switch opKind {
 	case txn.OpCreateConstraint:
+		if ck == txn.ConstraintPropertyType {
+			err = tx.CreatePropertyTypeConstraint(label, prop, name, ptype)
+			break
+		}
 		err = tx.CreateConstraint(ck, label, prop, name)
 	case txn.OpDropConstraint:
 		err = tx.DropConstraint(ck, label, prop, name)
@@ -5019,8 +5430,22 @@ func (e *Engine) scanLabelProperty(
 // when two existing nodes share a value; a NOT NULL constraint is rejected when
 // any node with the label lacks the property. On violation it returns an error
 // wrapping [exec.ErrConstraintViolation]; otherwise nil.
-func validatePreExisting(kind exec.ConstraintKind, label, prop string, values []lpg.PropertyValue, anyNull bool) error {
+func validatePreExisting(kind exec.ConstraintKind, label, prop, ptype string, values []lpg.PropertyValue, anyNull bool) error {
 	switch kind {
+	case exec.ConstraintPropertyType:
+		// Every pre-existing value must conform; absent values were not
+		// collected and conform by definition (rmp #2202). Checked on a
+		// throwaway registry so the rejection is the live check's own.
+		probe := exec.NewConstraintRegistry()
+		if err := probe.RegisterPropertyType(label, prop, ptype); err != nil {
+			return err
+		}
+		for i := range values {
+			if err := probe.CheckPropertyType(label, prop, values[i]); err != nil {
+				return fmt.Errorf("cypher: cannot create PROPERTY TYPE constraint on (:%s).%s: %w: pre-existing node",
+					label, prop, err)
+			}
+		}
 	case exec.ConstraintNotNull:
 		if anyNull {
 			return fmt.Errorf("cypher: cannot create NOT NULL constraint on (:%s).%s: %w: pre-existing node has a null value",
@@ -5096,6 +5521,23 @@ func QueryHasWritingClause(query string) bool {
 	// mask cannot drift apart; on the common path the mask returns query
 	// unchanged, so both walks are over the original string and neither
 	// allocates.
+	//
+	// The word TRANSACTIONS also routes to the write path: a
+	// `CALL { … } IN TRANSACTIONS` statement commits batches of its own, which
+	// only the autocommit write path does, even when its body reads only
+	// (rmp #3201).
+	masked := maskNonClauseRegions(query)
+	return containsWritingKeyword(masked) || containsTransactionsWord(masked)
+}
+
+// queryWritesGraph reports whether query contains a writing-clause keyword
+// outside a DDL prefix, comments and quoted text. It is [QueryHasWritingClause]
+// without the TRANSACTIONS routing word, for the explicit read transaction,
+// which refuses a write rather than routing it.
+func queryWritesGraph(query string) bool {
+	if ir.IsDDL(query) {
+		return false
+	}
 	return containsWritingKeyword(maskNonClauseRegions(query))
 }
 
@@ -5313,7 +5755,7 @@ func (e *Engine) RunInTxAny(ctx context.Context, query string, params map[string
 
 // ErrUnsupportedParamType is the sentinel wrapped by [BindParams] when a
 // parameter value's Go type cannot be converted to an [expr.Value] (for
-// example, a Bolt Point or temporal Struct sent as a raw parameter). It is a
+// example, a Bolt Point Struct sent as a raw parameter). It is a
 // CLIENT fault — the request carried a value the engine cannot bind — so a
 // front-end can classify it via [errors.Is] and map it to the appropriate
 // client-error status (the Bolt server maps it to
@@ -5339,18 +5781,31 @@ var ErrParamNestedTooDeep = errors.New("nested deeper than the supported limit")
 // BindParams converts a map[string]any to map[string]expr.Value using the
 // following type mapping:
 //
-//   - nil                       → expr.Null
-//   - bool                      → expr.BoolValue
+//   - nil, and a nil pointer     → expr.Null
+//   - bool                       → expr.BoolValue
 //   - int, int8, int16, int32, int64 → expr.IntegerValue
-//   - uint, uint8, uint16, uint32, uint64 → expr.IntegerValue (truncated to int64)
-//   - float32, float64          → expr.FloatValue
-//   - string                    → expr.StringValue
-//   - []any                     → expr.ListValue (recursively converted)
-//   - map[string]any            → expr.MapValue (recursively converted)
-//   - expr.Value                → passed through unchanged
+//   - uint, uint8, uint16, uint32, uint64 → expr.IntegerValue (a uint or uint64 above
+//     math.MaxInt64 wraps to a negative int64)
+//   - float32, float64           → expr.FloatValue
+//   - string                     → expr.StringValue
+//   - a named type whose underlying type is one of the scalars above (for
+//     example `type Label string`) → the same value as its underlying type
+//   - time.Time                  → expr.DateTimeValue, keeping the instant and
+//     the location (the monotonic clock reading is dropped)
+//   - time.Duration              → expr.DurationValue of seconds and nanoseconds
+//   - expr.Value (including the expr temporal values the engine returns) →
+//     passed through unchanged
+//   - any slice or array, []any included → expr.ListValue (recursively converted)
+//   - any map with string keys, map[string]any included → expr.MapValue
+//     (recursively converted)
+//   - a non-nil pointer          → the value it points to
 //
-// Returns an error wrapping [ErrUnsupportedParamType] for any value whose Go
-// type is not in the list above.
+// Returns an error wrapping [ErrUnsupportedParamType] for any other value: a
+// slice or array of a uint8-kind element, []byte and [N]byte included (Cypher
+// has no bytes value), a map whose key type is not a
+// string kind, and a channel, function, struct (other than time.Time),
+// complex number, uintptr or unsafe pointer. Returns an error wrapping
+// [ErrParamNestedTooDeep] when containers or pointers nest more than 32 levels.
 func BindParams(params map[string]any) (map[string]expr.Value, error) {
 	if len(params) == 0 {
 		return nil, nil
@@ -5407,6 +5862,15 @@ func bindAnyDepth(v any, depth int) (expr.Value, error) {
 		return expr.BoolValue(t), nil
 	case string:
 		return expr.StringValue(t), nil
+	case time.Time:
+		// A Go time.Time is a zoned instant: DateTime, as the official drivers map
+		// it (rmp #2200). Round(0) drops the monotonic reading, which is process
+		// local and would make two equal instants compare unequal.
+		return expr.DateTimeValue{T: t.Round(0)}, nil
+	case time.Duration:
+		// Matched before the reflection fallback, which would otherwise bind this
+		// named int64 as an INTEGER of nanoseconds.
+		return expr.NewDuration(0, 0, int64(t/time.Second), int32(t%time.Second)), nil
 	case []any:
 		list := make(expr.ListValue, len(t))
 		for i, elem := range t {
@@ -5502,6 +5966,19 @@ func bindReflect(v any, depth int) (expr.Value, error) {
 			return expr.Null, nil
 		}
 		return bindReflectElem(rv.Elem(), depth+1)
+	// A named scalar type (`type Label string`, `type Score float32`) binds as its
+	// underlying type (rmp #2200). The concrete type switch in [bindAnyDepth] only
+	// matches the unnamed types, so these arrive here.
+	case reflect.Bool:
+		return expr.BoolValue(rv.Bool()), nil
+	case reflect.String:
+		return expr.StringValue(rv.String()), nil
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return expr.IntegerValue(rv.Int()), nil
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return expr.IntegerValue(int64(rv.Uint())), nil // documented wrap, as for the unnamed uint64
+	case reflect.Float32, reflect.Float64:
+		return expr.FloatValue(rv.Float()), nil
 	default:
 		return nil, fmt.Errorf("%w %T", ErrUnsupportedParamType, v)
 	}
@@ -5589,6 +6066,20 @@ func bindNumeric(v any) (expr.Value, bool) {
 type planCacheEntry struct {
 	plan    ir.LogicalPlan
 	semaErr *sema.SemanticError
+	// literalSensitive is set when the entry's key is a [parser.StripLiterals]
+	// rewrite that may NOT be shared by the statements rewriting to it: the
+	// rewrite failed to compile (compileErr), or [parser.AutoParamsAdmitted]
+	// refused a placeholder position (rmp #2399; design
+	// docs/design-plan-cache-literal-extraction.md §1.1). A statement whose
+	// rewrite hits such an entry is keyed and compiled on its RAW text instead,
+	// so the decision is taken once per shape. The rest of the entry is still the
+	// compilation of its own key text, which is what a caller whose query IS that
+	// text gets. Written before publication and never again.
+	literalSensitive bool
+	// compileErr is the error compiling the key text produced, on a
+	// literalSensitive entry stored because the rewrite did not compile. plan is
+	// nil on such an entry, and it is never returned as an entry.
+	compileErr error
 	// planMode records the EXPLAIN / PROFILE prefix the statement was written
 	// with, as the GRAMMAR recognised it (rmp #2721). It is a property of the
 	// statement rather than of the plan, and it lives on the entry because the
@@ -5612,6 +6103,14 @@ type planCacheEntry struct {
 	// attached to every Result for this query (e.g. a Cartesian-product warning,
 	// #1483). nil when the query produces none.
 	notifications []Notification
+	// hints are the statement's validated USING hints (rmp #2165), and hintJoins
+	// the join Selections prepareHints built for its JOIN hints; nil when the
+	// statement carries none. Each build tracks which ones a path honoured.
+	hints     []planHint
+	hintJoins map[*ir.Selection]int
+	// hintErr is the statement's invalid-hint error (a *HintError wrapping
+	// ErrInvalidHint), returned when it runs, after any semantic error.
+	hintErr error
 	// reorderCandidates memoises the structurally-qualifying, ORDER-SAFE
 	// disjoint-component reorder points (#2091) — a pure function of the immutable
 	// plan, computed once at entry creation. The per-query read-path build applies
@@ -5634,6 +6133,10 @@ type planCacheEntry struct {
 	// query with no single-edge pattern pays nothing at build time. nil when the
 	// query has no candidate.
 	anchorSwapCandidates []anchorSite
+	// pruneVLE memoises the variable-length expands that may use the
+	// endpoint-pruning traversal (rmp #2164) — a pure function of the immutable
+	// plan, computed once at entry creation. nil when none qualifies.
+	pruneVLE map[*ir.VarLengthExpand]bool
 	// containsWrite memoises [ir.ContainsWrite] on this plan — whether the query
 	// mutates the graph, which is what decides whether [Engine.Run] rejects it. It
 	// is the same class as the fields above (a pure function of the immutable plan,
@@ -5651,6 +6154,10 @@ type planCacheEntry struct {
 	// A bool needs no lazy filling and no concurrency argument beyond the entry's
 	// own: it is written before loadOrStore publishes the entry, and never again.
 	containsWrite bool
+	// inTx is the statement's `CALL { … } IN TRANSACTIONS` node (rmp #3201), or
+	// nil when it has none. Computed once at entry creation, like containsWrite;
+	// every entry point but the autocommit write path refuses a non-nil one.
+	inTx *ir.CallSubquery
 	// scalarUse memoises [analyseNodeScalarUse] across executions of this plan
 	// (rmp #2383). It is the same class as the four fields above — a pure function
 	// of the immutable plan — but it is filled LAZILY rather than at entry
@@ -5677,6 +6184,13 @@ type planCacheEntry struct {
 	// plan (rmp #3097). Filled lazily from the build's own call sites, like
 	// scalarUse; see [layoutMemo] for the concurrency contract.
 	layouts layoutMemo
+	// accessPaths memoises, per Selection, that no registered index can serve it,
+	// keyed on the index catalog's epoch (rmp #3099). See [accessPathMemo].
+	accessPaths accessPathMemo
+	// minLabelResiduals holds the min-label re-anchor's residual label predicates
+	// per Selection, so the predicate is one stable pointer across executions
+	// (rmp #2390). See [minLabelResidualMemo].
+	minLabelResiduals minLabelResidualMemo
 }
 
 // nodeScalarUseMemo memoises [analyseNodeScalarUse] per AST expression for the
@@ -5719,15 +6233,13 @@ type planCacheEntry struct {
 // The obvious argument is that the table is bounded by the number of distinct
 // expressions in one query, since every execution of one cached plan runs the same
 // build over the same plan. **That argument is false, and assuming it would make
-// this an unbounded cache.** Two build paths synthesise a FRESH ast node on every
-// execution and hand it straight to the analyser:
+// this an unbounded cache.** A build path that synthesises a FRESH ast node on
+// every execution hands it straight to the analyser: the single-edge anchor swap
+// builds one in anchor_swap_plan.go and wraps it in a fresh ir.Selection reached
+// through the ordinary Selection build. (The min-label re-anchor did the same until
+// rmp #2390 made its residual one pointer per plan; see [minLabelResidualMemo].)
 //
-//   - the min-label re-anchor — ENABLED BY DEFAULT, and firing on any multi-label
-//     pattern — builds a residual predicate at min_label_scan_plan.go:251;
-//   - the single-edge anchor swap builds one at anchor_swap_plan.go:300 and wraps
-//     it in a fresh ir.Selection reached through the ordinary Selection build.
-//
-// For those shapes a pointer key can never hit, so each execution would add an
+// For such a shape a pointer key can never hit, so each execution would add an
 // entry for as long as the plan stayed cached. [scalarUseMemoMaxEntries] is the
 // ceiling that makes that impossible: past it the memo stops storing and simply
 // answers from the live analysis, which is exactly today's behaviour. Bounded also
@@ -5755,7 +6267,7 @@ type nodeScalarUseMemo struct {
 
 // scalarUseMemoMaxEntries is the ceiling on entries in one [nodeScalarUseMemo].
 //
-// It exists because two build paths synthesise a fresh predicate per execution
+// It exists because a build path synthesises a fresh predicate per execution
 // (see [nodeScalarUseMemo]), so the table would otherwise grow with the execution
 // count. 256 is chosen to sit far above the number of distinct expressions any
 // realistic single query analyses — the shapes measured for rmp #2383 store
@@ -5829,39 +6341,86 @@ func analyseNodeScalarUseFor(bopts *buildOpts, x ast.Expression) (map[string]*no
 // every query entry point planning through here refuses too; a semantically
 // invalid (but parseable) query yields a cache entry whose semaErr field is set,
 // and parseAndAnalyse returns (entry, nil).
-func (e *Engine) parseAndAnalyse(query string) (*planCacheEntry, map[string]string, error) {
+func (e *Engine) parseAndAnalyse(query string) (*planCacheEntry, []parser.AutoParam, error) {
+	return e.parseAndAnalyseContext(context.Background(), query)
+}
+
+// parseAndAnalyseContext is [Engine.parseAndAnalyse] whose parse stops when ctx
+// is done (rmp #3205): a cache miss is parsed with [parser.ParseStatementContext],
+// and the error then wraps ctx.Err(). A cache hit does not parse and ignores
+// ctx. The callers that hold a statement context use this form; Explain and its
+// siblings, which take none, use [Engine.parseAndAnalyse].
+//
+// # Literal extraction (rmp #2399)
+//
+// The cache is keyed on query text, so a query that inlines a rotating literal
+// would miss on every execution and pay a full parse — a miss measured 1.61× the
+// latency of a hit (docs/benchmarks/plan-cache-literal-miss-2026-08-10.md).
+// [parser.StripLiterals] rewrites the hoistable string and integer literals to
+// reserved parameters, collapsing every spelling onto one key, and the returned
+// values are bound by [mergeAutoParams] per execution.
+//
+// A rewrite is shared only when the compilation of its text proved it safe
+// ([parser.AutoParamsAdmitted]). Otherwise its entry is a literalSensitive
+// marker and the statement is keyed on its raw text, exactly as without
+// extraction. Design: docs/design-plan-cache-literal-extraction.md.
+//
+// Each call records exactly ONE plan-cache hit or miss: the outcome of the
+// lookup that finally serves the statement. A lookup that only finds a marker is
+// not counted, so the hit ratio describes statements, not probes.
+func (e *Engine) parseAndAnalyseContext(ctx context.Context, query string) (*planCacheEntry, []parser.AutoParam, error) {
 	if err := e.failStopped(); err != nil {
 		return nil, nil, err
 	}
-	// The cache is keyed on query text, so a query that inlines a rotating
-	// string literal would miss on every execution and pay a full parse —
-	// measured at 65% more CPU per query than the same query written with a
-	// parameter (docs/cpu-vs-neo4j-memgraph-2026-08-11.md §6). Hoisting the
-	// literal onto a parameter collapses every spelling onto one entry.
-	//
-	// The key is resolved BEFORE the cache is consulted, so each call performs
-	// exactly one counted lookup. Probing the raw text first and the rewritten
-	// text second would be cheaper by a hair and would report a permanent extra
-	// MISS for every hoisted query — a miss that can never become a hit, which
-	// makes the hit ratio lie. StripLiterals rejects a quote-free query in a
-	// single IndexByte pass, so a fully parameterised query pays almost nothing
-	// for the attempt.
-	key, auto := query, map[string]string(nil)
-	if stripped, hoisted, ok := parser.StripLiterals(query); ok {
-		key, auto = stripped, hoisted
+	if !e.literalExtractionOff {
+		if stripped, hoisted, ok := parser.StripLiterals(query); ok {
+			if v, hit := e.cache.lookup(stripped); hit {
+				if !v.literalSensitive {
+					e.cache.recordHit()
+					return v, hoisted, nil
+				}
+				return e.rawEntry(ctx, query)
+			}
+			gen := e.cache.generation()
+			entry, err := e.buildPlanCacheEntryContext(ctx, stripped)
+			if err != nil {
+				if ctx.Err() != nil {
+					e.cache.recordMiss()
+					return nil, nil, err
+				}
+				// The rewrite does not compile. Remember that for the shape, then
+				// key the statement on its raw text: the scanner may forgo an
+				// optimisation, never turn a working query into a failing one.
+				e.cache.loadOrStoreAt(stripped, &planCacheEntry{literalSensitive: true, compileErr: err}, gen)
+				return e.rawEntry(ctx, query)
+			}
+			if entry.literalSensitive {
+				return e.rawEntry(ctx, query)
+			}
+			e.cache.recordMiss()
+			return entry, hoisted, nil
+		}
 	}
-	if v, ok := e.cache.get(key); ok {
-		return v, auto, nil
+	return e.rawEntry(ctx, query)
+}
+
+// rawEntry returns the entry for query keyed on its own text, compiling it on a
+// miss. It records the one hit or miss of [Engine.parseAndAnalyseContext]. An
+// entry found under query is the compilation of query itself, so it serves the
+// caller even when it is marked literalSensitive — a flag that concerns only
+// statements whose REWRITE is that text; one stored because that text did not
+// compile returns the same error compiling it again would.
+func (e *Engine) rawEntry(ctx context.Context, query string) (*planCacheEntry, []parser.AutoParam, error) {
+	if v, hit := e.cache.lookup(query); hit {
+		e.cache.recordHit()
+		if v.compileErr != nil {
+			return nil, nil, v.compileErr
+		}
+		return v, nil, nil
 	}
-	entry, err := e.buildPlanCacheEntry(key)
-	if err != nil && key != query {
-		// The rewrite does not parse. Abandon it and use the original: the
-		// scanner may forgo an optimisation, never turn a working query into a
-		// failing one.
-		entry, err = e.buildPlanCacheEntry(query)
-		auto = nil
-	}
-	return entry, auto, err
+	e.cache.recordMiss()
+	entry, err := e.buildPlanCacheEntryContext(ctx, query)
+	return entry, nil, err
 }
 
 // buildPlanCacheEntry parses, analyses and translates query, then publishes the
@@ -5883,24 +6442,56 @@ func (e *Engine) parseAndAnalyse(query string) (*planCacheEntry, map[string]stri
 // median 762.68 s of mutex delay at concurrency 1024 on cypher-read-scan-large,
 // out of 762.90 s process-wide; with this collapse it is 0.
 func (e *Engine) buildPlanCacheEntry(query string) (*planCacheEntry, error) {
-	return e.planBuilds.do(query, e.cache.generation(), e.compilePlanCacheEntry)
+	return e.buildPlanCacheEntryContext(context.Background(), query)
+}
+
+// buildPlanCacheEntryContext is [Engine.buildPlanCacheEntry] whose compilation
+// parses under ctx. A waiter that shares the compilation does not inherit the
+// leader's cancellation: [planBuildGroup.do] makes it compile again under its
+// own context.
+func (e *Engine) buildPlanCacheEntryContext(ctx context.Context, query string) (*planCacheEntry, error) {
+	return e.planBuilds.do(query, e.cache.generation(), func(q string) (*planCacheEntry, error) {
+		return e.compilePlanCacheEntryContext(ctx, q)
+	})
 }
 
 // compilePlanCacheEntry is the body of [Engine.buildPlanCacheEntry], run by
 // exactly one goroutine per query text at a time.
 func (e *Engine) compilePlanCacheEntry(query string) (*planCacheEntry, error) {
+	return e.compilePlanCacheEntryContext(context.Background(), query)
+}
+
+// compilePlanCacheEntryContext is [Engine.compilePlanCacheEntry] whose parse
+// stops when ctx is done.
+func (e *Engine) compilePlanCacheEntryContext(ctx context.Context, query string) (*planCacheEntry, error) {
 	// Read before anything below reads the index catalog: the entry is
 	// published only if no DDL has cleared the cache since (rmp #2854).
 	gen := e.cache.generation()
-	astNode, planMode, err := parser.ParseStatement(query)
+	astNode, planMode, err := parser.ParseStatementContext(ctx, query)
 	if err != nil {
 		return nil, fmt.Errorf("cypher: parse: %w", err)
 	}
 	semaErr := sema.MapToBolt(sema.Analyse(astNode))
+	// A rewritten text is shared by every statement that rewrites to it only if
+	// each placeholder sits where the literal's value alone decides the meaning
+	// (rmp #2399). A text with no placeholder is admitted trivially.
+	literalSensitive := parser.HasAutoParams(query) && !parser.AutoParamsAdmitted(astNode, query)
 	paramRefs := sema.CollectParamNames(astNode)
 	plan, err := ir.FromAST(astNode)
 	if err != nil {
 		return nil, fmt.Errorf("cypher: translate: %w", err)
+	}
+	// USING hints (rmp #2165): validated over the AST, then the plan is prepared
+	// so the hinted access paths can see their predicates. An invalid hint is the
+	// statement's error, surfaced when it runs, like a semantic error.
+	var hints []planHint
+	var hintJoins map[*ir.Selection]int
+	var hintErr error
+	if hs, herr := analyseHints(astNode); herr != nil {
+		hintErr = herr
+	} else if len(hs) > 0 && semaErr == nil {
+		hp := prepareHints(plan, hs)
+		plan, hints, hintJoins = hp.plan, hs, hp.joinSels
 	}
 	// Push a constant-bound key equality into the inner arm of an Apply so a key
 	// written as a bound variable — WITH 'x' AS k MATCH (n:L {p: k}) — reaches the
@@ -5931,6 +6522,7 @@ func (e *Engine) compilePlanCacheEntry(query string) (*planCacheEntry, error) {
 	// made it unnecessary).
 	var reorderCandidates []*ir.Apply
 	var anchorSwapCandidates []anchorSite
+	var pruneVLE map[*ir.VarLengthExpand]bool
 	var paramTypes map[string]expr.Kind
 	if semaErr == nil {
 		// Disjoint-component reorder candidates (#2091): the structurally-
@@ -5941,6 +6533,9 @@ func (e *Engine) compilePlanCacheEntry(query string) (*planCacheEntry, error) {
 		// order-safe single-edge sites. Pure function of the plan, so memoised
 		// here; the live count-store cost gate runs per query at build time.
 		anchorSwapCandidates = collectAnchorSwapCandidates(plan)
+		// Endpoint-pruning variable-length expands (#2164): structural and
+		// order-safe, with no per-query gate, so the memo is the decision.
+		pruneVLE = collectPruneVLE(plan)
 		if len(paramRefs) > 0 {
 			idxMgr := e.g.IndexManager()
 			resolve := func(label, property string) (expr.Kind, bool) {
@@ -5951,15 +6546,19 @@ func (e *Engine) compilePlanCacheEntry(query string) (*planCacheEntry, error) {
 	}
 	entry := &planCacheEntry{
 		plan: plan, semaErr: semaErr, paramRefs: paramRefs, notifications: notifications,
+		hints: hints, hintJoins: hintJoins, hintErr: hintErr,
 		planMode:             planMode,
 		reorderCandidates:    reorderCandidates,
 		anchorSwapCandidates: anchorSwapCandidates, paramTypes: paramTypes,
+		pruneVLE:        pruneVLE,
 		pushedSeekHints: pushedSeekHints,
 		// Computed OUTSIDE the semaErr == nil guard above, unlike its neighbours: a
 		// semantically-invalid entry never reaches execution today, but a memo whose
 		// validity depends on a caller's check order is a trap, and this one costs a
 		// single plan walk on a cache miss. See [planCacheEntry.containsWrite].
-		containsWrite: ir.ContainsWrite(plan),
+		containsWrite:    ir.ContainsWrite(plan),
+		inTx:             ir.FindInTransactions(plan),
+		literalSensitive: literalSensitive,
 	}
 	actual, _ := e.cache.loadOrStoreAt(query, entry, gen)
 	return actual, nil
@@ -6057,7 +6656,6 @@ type Result struct {
 	matRecords int // number of materialised rows
 	recScratch exec.Record
 	matIdx     int
-	matOn      bool
 
 	// matChunk holds the materialised rows column-major and UNBOXED when the plan
 	// exposes a columnar producer (a terminal [exec.ColumnarProject] over a
@@ -6072,6 +6670,9 @@ type Result struct {
 	matChunk   *exec.Chunk
 	rowScratch []expr.Value
 
+	// matOn distinguishes a materialised Result from a streaming one; see matRows.
+	// It is declared beside the other flags so they share one word.
+	matOn bool
 	// bufHandled is set once the secondary-index buffer has been committed (or
 	// rolled back) inside the write query's ApplyAtomically window (F3.4), so
 	// closeLocked does not act on it again. Committing the index buffer under
@@ -6090,6 +6691,8 @@ type Result struct {
 	// read query, or a write whose WAL commit is still deferred to Close (none,
 	// post-#1281), it stays false and closeLocked owns the commit/rollback.
 	walHandled bool
+	// commitFail names which commit-time failure commitErr holds; see commitErr.
+	commitFail commitFailureKind
 
 	// undo holds the inverse of every in-memory mutation this write query
 	// applied eagerly. On a failed drain it is replayed in reverse inside the
@@ -6136,30 +6739,34 @@ type Result struct {
 	// NOT NULL existence check (#1754). It is nil unless the engine has at least
 	// one existence constraint active. See constraint_check.go.
 	touched *touchedNodes
-	// notNullErr is set non-nil by commitUnderBarrier when the commit-time NOT
-	// NULL existence check found a touched node that, in its final committed
-	// state, carries a constrained label but lacks the required property (#1754).
-	// The write was rolled back inside the barrier (eager mutations undone, index
-	// and WAL rolled back), so it is neither visible nor durable. RunInTx surfaces
-	// it to the caller; Err also reports it. It wraps [exec.ErrConstraintViolation].
-	notNullErr error
-	// conflictErr is set non-nil by commitUnderBarrier when the transaction was
-	// doomed by a write-write serialization conflict that no statement reported —
-	// one recorded by a primitive that cannot return an error (a label removal, a
-	// property delete, any of the five per-edge side stores). Without reading it the
-	// statement committed having silently dropped that write, which is a lost update
-	// (rmp #2354); see [lpg.WriteTx.Err]. The write was rolled back inside the
-	// barrier, so it is neither visible nor durable. It wraps
-	// [mvcc.ErrSerializationConflict] and is RETRIABLE.
-	conflictErr error
-	// walErr is set non-nil when the in-barrier WAL fsync (CommitWALOnly)
-	// failed for an otherwise-successful write (#1281, durable-then-visible).
-	// The eager in-memory mutations have ALREADY been rolled back (undo
-	// replayed) and the WAL transaction rolled back, both under the barrier, so
-	// the failed write is neither visible nor durable. RunInTx surfaces walErr
-	// to the caller instead of returning the Result; Err also reports it so a
-	// caller that somehow holds the Result still learns the write did not land.
-	walErr error
+	// commitErr is the commit-time failure commitUnderBarrier recorded, and
+	// commitFail names which of the three it is (rmp #2364). The three are
+	// mutually exclusive — each branch of commitUnderBarrier records one and
+	// returns — so one field holds the outcome; it used to be three interface
+	// fields, which pushed Result across a size class. Every outcome was rolled
+	// back inside the barrier, so the write is neither visible nor durable.
+	//
+	//   - commitFailConflict: the transaction was doomed by a write-write
+	//     serialization conflict that no statement reported — one recorded by a
+	//     primitive that cannot return an error (a label removal, a property
+	//     delete, any of the five per-edge side stores). Without reading it the
+	//     statement committed having silently dropped that write, which is a lost
+	//     update (rmp #2354); see [lpg.WriteTx.Err]. It wraps
+	//     [mvcc.ErrSerializationConflict] and is RETRIABLE.
+	//   - commitFailNotNull: the commit-time NOT NULL existence check found a
+	//     touched node that, in its final committed state, carries a constrained
+	//     label but lacks the required property (#1754). It wraps
+	//     [exec.ErrConstraintViolation].
+	//   - commitFailWAL: the in-barrier WAL fsync (CommitWALOnly) failed for an
+	//     otherwise-successful write (#1281, durable-then-visible).
+	//
+	// RunInTx surfaces commitErr instead of returning the Result; Err also reports
+	// it, so a caller that somehow holds the Result still learns the write did not
+	// land. The kind is stored rather than inferred with errors.Is, because the
+	// three are reported in a FIXED precedence (see [commitFailureKind]) and a type
+	// switch would silently reorder them if a future error satisfied two
+	// predicates. Set it only through [Result.recordCommitFailure].
+	commitErr error
 
 	// maxRows, when positive, caps the total number of rows Next() may return.
 	// Set from EngineOptions.MaxResultRows at result construction time.
@@ -6191,6 +6798,21 @@ type Result struct {
 	// materialise, hold while the caller drains, release on Close).
 	globalMem     *globalMemBudget
 	globalCharged int64
+
+	// life is the lifecycle of a STREAMED Result ([Engine.RunStreamed]): the
+	// snapshot, operator tree and quota unit the Result reads through while it
+	// is iterated, released on exhaustion, on Close or by the finalizer. nil for
+	// every materialised Result. streamRows counts the rows delivered, so RowAt
+	// can tell the current row; streamBytes accumulates their estimated size for
+	// the byte cap, which a streamed Result enforces row by row.
+	life        *stmtLife
+	streamRows  int64
+	streamBytes int64
+	// direct is set by [Result.ReadEntitiesDirectly]: Next leaves the current
+	// row's entity cells unboxed and the reader validates with CheckRow.
+	// entityBytes accumulates what the reader read of them, for the byte cap.
+	direct      bool
+	entityBytes int64
 
 	// notifications holds the out-of-band plan-time advisories for this query
 	// (e.g. a Cartesian-product warning, #1483). They are exposed verbatim via
@@ -6266,15 +6888,20 @@ func (r *Result) Next() bool {
 		}
 		return false
 	}
-	if !r.rs.Next() {
+	if !r.rsNext() {
+		r.endStream()
 		return false
 	}
 	if r.maxRows > 0 {
 		r.rowCount++
 		if r.rowCount > r.maxRows {
 			r.rowsErr = ErrResultRowsExceeded
+			r.endStream()
 			return false
 		}
+	}
+	if r.life != nil {
+		return r.nextStreamed()
 	}
 	return true
 }
@@ -6308,6 +6935,9 @@ func (r *Result) Record() exec.Record {
 		}
 		return r.recScratch
 	}
+	if r.direct {
+		boxEntityCells(r.rs.Row())
+	}
 	return r.rs.Record()
 }
 
@@ -6319,6 +6949,16 @@ func (r *Result) Record() exec.Record {
 // it panics if i is out of range. This is the allocation-free row accessor: it
 // never builds the per-row map that [Result.Record] returns.
 func (r *Result) RowAt(i int) []expr.Value {
+	if r.life != nil {
+		// A streamed Result holds only its current row (design decision D2).
+		if i != int(r.streamRows)-1 || r.streamRows == 0 {
+			panic(fmt.Sprintf("cypher: Result.RowAt(%d) on a streamed result, whose only readable row is the current one", i))
+		}
+		if r.direct {
+			boxEntityCells(r.rs.Row())
+		}
+		return r.rs.Row()
+	}
 	return r.rowSlice(i)
 }
 
@@ -6348,6 +6988,10 @@ func (r *Result) ValueAt(col int) expr.Value {
 		row := r.rs.Row()
 		if col < 0 || col >= len(row) {
 			return nil
+		}
+		if c, ok := row[col].(*entityCell); ok {
+			// A direct reader's unboxed entity cell, asked for as a value.
+			return c.box()
 		}
 		return row[col]
 	}
@@ -6899,8 +7543,9 @@ func estimateRelSize(r expr.RelationshipValue) int64 {
 //     log dropped — the transaction is now durable AND visible as one step. If
 //     the fsync FAILS, the in-memory writes are NOT durable, so they must not
 //     stay visible: the undo log is replayed (rolling the graph back), the index
-//     buffer is rolled back, the WAL transaction is rolled back, and walErr is
-//     recorded. RunInTx then surfaces walErr instead of the Result, so a write
+//     buffer is rolled back, the WAL transaction is rolled back, and the fsync
+//     error is recorded on commitErr. RunInTx then surfaces it instead of the
+//     Result, so a write
 //     whose durability could not be guaranteed is reported as a failure rather
 //     than acknowledged as a non-durable success.
 //
@@ -6980,7 +7625,7 @@ func (r *Result) commitUnderBarrier() {
 	// (cypher/exectx.go); both are needed because both drive the bracket themselves.
 	if cerr := r.wtx.Err(); cerr != nil {
 		cmetrics.IncCounter("cypher.RunInTx.serializationConflicts", 1)
-		r.conflictErr = cerr
+		r.recordCommitFailure(commitFailConflict, cerr)
 		r.rollbackUnderBarrier()
 		return
 	}
@@ -6996,7 +7641,7 @@ func (r *Result) commitUnderBarrier() {
 	// whose versioning substrate is disarmed, which has no concurrent writer to hide.
 	if nnErr := r.touched.checkNotNullConstraints(r.constraintReg, r.g.WriterViewOf(r.wtx)); nnErr != nil {
 		cmetrics.IncCounter("cypher.RunInTx.constraint.notNullViolations", 1)
-		r.notNullErr = nnErr
+		r.recordCommitFailure(commitFailNotNull, nnErr)
 		r.rollbackUnderBarrier()
 		return
 	}
@@ -7011,7 +7656,7 @@ func (r *Result) commitUnderBarrier() {
 			cmetrics.IncCounter("cypher.RunInTx.wal.commitErrors", 1)
 			// The fsync failed: roll the not-durable write back so it never
 			// stays visible, then surface the error from RunInTx.
-			r.walErr = werr
+			r.recordCommitFailure(commitFailWAL, werr)
 			r.rollbackUnderBarrier()
 			return
 		}
@@ -7175,18 +7820,10 @@ func (r *Result) Err() error {
 	if r.rowsErr != nil {
 		return r.rowsErr
 	}
-	// Before the NOT NULL verdict: a doomed transaction's own view is a state that
-	// will never commit, so a constraint conclusion drawn from it rests on an invalid
-	// premise. The conflict is also the RETRIABLE answer and the one the caller can
-	// act on (rmp #2354).
-	if r.conflictErr != nil {
-		return r.conflictErr
-	}
-	if r.notNullErr != nil {
-		return r.notNullErr
-	}
-	if r.walErr != nil {
-		return r.walErr
+	// The commit-time failure, if any; its precedence among the three is fixed
+	// where it is recorded ([commitFailureKind]).
+	if r.commitErr != nil {
+		return r.commitErr
 	}
 	pipeErr := r.rs.Err()
 	if pipeErr == nil {
@@ -7244,6 +7881,11 @@ func (r *Result) closeLocked() error {
 		r.globalCharged = 0
 	}
 	err := r.rs.Close()
+	if r.life != nil {
+		// A streamed Result: its operator tree is closed above, so no read can
+		// follow the snapshot's release.
+		r.life.release()
+	}
 	if r.buf != nil && !r.bufHandled {
 		// Fallback path: the index buffer was not flipped under the barrier
 		// (e.g. a Result that was never materialised). Commit/roll back here as
@@ -7356,6 +7998,15 @@ func finalizeResult(r *Result) {
 		return
 	}
 	cmetrics.IncCounter("cypher.result.leaked", 1)
+	if r.life != nil {
+		// A streamed Result's close joins its operator workers, and the runtime
+		// runs finalizers on one goroutine that must not block, so the close runs
+		// on a goroutine of its own (docs/design-statement-lifecycle.md §A.2.2).
+		// Until it ends the snapshot stays registered — revocable, so bounded by
+		// the retention budget — and the quota unit stays held.
+		go func() { _ = r.closeLocked() }()
+		return
+	}
 	_ = r.closeLocked()
 }
 
@@ -8184,6 +8835,9 @@ func BuildPlanWithMutator(
 //     and, for the write case specifically, by [TestWritePathGates_HashJoinPreservesOrder].
 //     See also [hashJoinBuildOnLeft] for why no order guard accompanies it.
 type planGates struct {
+	// inTx is the batch build state of a `CALL { … } IN TRANSACTIONS` statement
+	// (rmp #3201), nil otherwise; it is copied onto the build options.
+	inTx            *inTxBuild
 	rangeSeek       bool
 	prefixSeek      bool
 	minLabelScan    bool
@@ -8204,6 +8858,8 @@ type planGates struct {
 	// trustIndexSnapshot is the engine's rmp #2937 test seam
 	// ([Engine.trustIndexSnapshotForTest]) carried to the write-path build.
 	trustIndexSnapshot bool
+	// hints is the statement's planner-hint state (rmp #2165); nil when none.
+	hints *hintState
 }
 
 // buildPlanWithMutatorFull is the engine-internal variant of
@@ -8284,6 +8940,12 @@ func buildPlanWithMutatorFull(
 	// transaction started.
 	bopts.indexSeekEnabled = gates.indexSeek
 	bopts.pendingIdx = gates.pendingIdx
+	bopts.hints = gates.hints
+	if gates.inTx != nil {
+		// One hint state spans the statement's builds; its outcome is judged once,
+		// after the last of them (see [Engine.runInTransactions]).
+		bopts.inTx, bopts.hints = gates.inTx, gates.inTx.hints
+	}
 	// The snapshot proof (rmp #2937), from the view the label resolver reads
 	// through — the writing transaction's own view on the engine's write path. A
 	// caller-supplied resolver carries no view, and its build reads unguarded.
@@ -8300,12 +8962,16 @@ func buildPlanWithMutatorFull(
 	// nonetheless visible to it, since what it stores is the pointer.
 	evals.bindInto(bopts, params)
 	bopts.writeFallback = func(child ir.LogicalPlan) (exec.Operator, error) {
+		if child == bopts.writeDeferred {
+			return nil, fmt.Errorf("cypher: unsupported IR node %T", child)
+		}
 		return buildOperatorWrite(child, walker, labelSrc, reg, params, schema, mutator, constraintReg, idxMgr, argByTag, bopts)
 	}
 	// The two concrete write adapters are the only mutators whose writes are
 	// journaled for live forward traversal (rmp #2883), so only they arm it. The
 	// journal belongs to the ADAPTER, not to this bopts: every plan built against
 	// one statement's adapter must share the one journal its writes feed.
+	bopts.fresh = newFreshNodeReader(mutator)
 	switch m := mutator.(type) {
 	case *walMutatorAdapter:
 		if m.eng == nil || !m.eng.disableLiveTraversalForTest {
@@ -8317,43 +8983,68 @@ func buildPlanWithMutatorFull(
 		}
 	}
 
-	// When the IR root is a ProduceResults, use its declared columns; otherwise
-	// treat the plan as a write-only query with no output columns. A CREATE
-	// without RETURN has a write operator as root.
+	// buildWriteRoot builds a plan root that produces result columns: a
+	// ProduceResults, or a UNION / UNION ALL of such roots. Each UNION branch
+	// gets a fresh schema and Argument table — writeFallback reads the two
+	// variables, not their values, so it follows the reassignment — and starts
+	// from the scope facts the statement started with, as on the read path.
+	var buildWriteRoot func(plan ir.LogicalPlan) (exec.Operator, []string, error)
+	buildWriteRoot = func(plan ir.LogicalPlan) (exec.Operator, []string, error) {
+		var left, right ir.LogicalPlan
+		distinct := false
+		switch u := plan.(type) {
+		case *ir.UnionAll:
+			left, right = u.Left, u.Right
+		case *ir.Union:
+			left, right, distinct = u.Left, u.Right, true
+		case *ir.ProduceResults:
+			return buildWriteProduceResults(u, walker, labelSrc, reg, params, schema, mutator, constraintReg, idxMgr, argByTag, bopts)
+		default:
+			return nil, nil, fmt.Errorf("cypher: UNION branch root must be ProduceResults, got %T", plan)
+		}
+		preFacts := bopts.snapshotScopeFacts()
+		schema, argByTag = make(map[string]int), make(map[uint32]*exec.Argument)
+		leftOp, leftCols, err := buildWriteRoot(left)
+		if err != nil {
+			return nil, nil, err
+		}
+		bopts.restoreScopeFacts(preFacts)
+		schema, argByTag = make(map[string]int), make(map[uint32]*exec.Argument)
+		rightOp, _, err := buildWriteRoot(right)
+		if err != nil {
+			return nil, nil, err
+		}
+		var op exec.Operator = &sequentialUnionAll{left: leftOp, right: rightOp}
+		if distinct {
+			op = profileIntermediate(bopts, op)
+			op = exec.NewDistinct(op, 0)
+		}
+		return profileIntermediate(bopts, op), leftCols, nil
+	}
+
+	// A top-level UNION used to reach buildOperatorWrite, which has no case for
+	// it, and bounce between the two builders until the goroutine stack
+	// overflowed (rmp #3207). Each branch is now a top-level plan of its own,
+	// built by buildWriteRoot below against a fresh schema, and the branches are
+	// concatenated exactly as the read path concatenates them (buildPlanEngine).
+	//
+	// A branch may write: the openCypher grammar admits an updating clause in a
+	// UNION operand (677cbafa grammar/openCypher.bnf, <composite statement> over
+	// <linear statement>, which includes <primitive data update statement>).
+	// Neither the specification nor the TCK states how the branches interleave,
+	// and the user decided the semantics GoGraph already gives a UNION inside
+	// CALL { … }: the branches run left to right — sequentialUnionAll does not
+	// even initialise its right operand before the left one is exhausted — so a
+	// branch reads every write an earlier branch made, and the statement is one transaction, so an error in
+	// any branch rolls every branch back.
+	if _, isUnion := plan.(*ir.Union); isUnion {
+		return buildWriteRoot(plan)
+	}
+	if _, isUnion := plan.(*ir.UnionAll); isUnion {
+		return buildWriteRoot(plan)
+	}
 	if pr, ok := plan.(*ir.ProduceResults); ok {
-		cols = pr.Columns
-		child, buildErr := buildOperatorWrite(pr.Child, walker, labelSrc, reg, params, schema, mutator, constraintReg, idxMgr, argByTag, bopts)
-		if buildErr != nil {
-			return nil, nil, buildErr
-		}
-		items := make([]exec.ProjectionItem, len(cols))
-		for i, col := range cols {
-			if colIdx, exists := schema[col]; exists {
-				idx := colIdx
-				items[i] = exec.ProjectionItem{
-					Alias: col,
-					Eval: func(row exec.Row) (expr.Value, error) {
-						if idx < len(row) {
-							return row[idx], nil
-						}
-						return expr.Null, nil
-					},
-				}
-			} else {
-				items[i] = exec.ProjectionItem{
-					Alias: col,
-					Eval:  func(_ exec.Row) (expr.Value, error) { return expr.Null, nil },
-				}
-			}
-		}
-		proj, projErr := exec.NewProject(child, items)
-		if projErr != nil {
-			return nil, nil, fmt.Errorf("cypher: build final projection: %w", projErr)
-		}
-		// The final projection is built ABOVE buildOperatorWrite's recursion, so
-		// the wrap point there never sees it; without this a profiled write
-		// rendered its root as "(not measured)". A no-op when unprofiled.
-		return profileIntermediate(bopts, proj), cols, nil
+		return buildWriteRoot(pr)
 	}
 
 	// Write-only query (no RETURN clause): build the write operator tree
@@ -8367,7 +9058,121 @@ func buildPlanWithMutatorFull(
 	// and can be drained. Callers that only care about side effects can ignore
 	// the column.
 	cols = nil // no output columns for write-only queries
+	if gates.inTx != nil {
+		// A batch of `CALL { … } IN TRANSACTIONS`: the rows are positional, and
+		// the batch build named one column per position (see [buildInTxBatch]).
+		cols = gates.inTx.outCols
+	}
 	return child, cols, nil
+}
+
+// sequentialUnionAll concatenates two UNION branches on the write path, running
+// the right branch only after the left one is exhausted (rmp #3207).
+//
+// [exec.UnionAll] initialises both children in Init, before any row is pulled,
+// and a leading scan fixes the node set it will walk when it is initialised, so
+// a right branch such as `MATCH (w:W) RETURN w` did not see the node a left
+// branch `CREATE (:W)` wrote. Deferring the right child's Init to the moment
+// the left child is exhausted gives each branch every write of the branches to
+// its left, which is the semantics decided for a writing UNION. Rows of the
+// two branches have the same width: both are projected onto the same columns.
+//
+// sequentialUnionAll is NOT safe for concurrent use, like every operator.
+type sequentialUnionAll struct {
+	left, right exec.Operator
+	//nolint:containedctx // stored by Init for the deferred right-hand Init, as exec operators store theirs
+	ctx       context.Context
+	leftDone  bool
+	rightInit bool
+}
+
+// Init initialises the left branch only; see [sequentialUnionAll].
+func (u *sequentialUnionAll) Init(ctx context.Context) error {
+	u.ctx = ctx
+	u.leftDone, u.rightInit = false, false
+	if err := u.left.Init(ctx); err != nil {
+		return fmt.Errorf("cypher: UNION left init: %w", err)
+	}
+	return nil
+}
+
+// Next emits the left branch's rows, then initialises the right branch and
+// emits its rows.
+func (u *sequentialUnionAll) Next(out *exec.Row) (bool, error) {
+	if err := u.ctx.Err(); err != nil {
+		return false, err
+	}
+	if !u.leftDone {
+		ok, err := u.left.Next(out)
+		if err != nil || ok {
+			return ok, err
+		}
+		u.leftDone = true
+	}
+	if !u.rightInit {
+		u.rightInit = true
+		if err := u.right.Init(u.ctx); err != nil {
+			return false, fmt.Errorf("cypher: UNION right init: %w", err)
+		}
+	}
+	return u.right.Next(out)
+}
+
+// Close closes both branches, the right one even when it was never
+// initialised, and joins their errors.
+func (u *sequentialUnionAll) Close() error {
+	return errors.Join(u.left.Close(), u.right.Close())
+}
+
+// buildWriteProduceResults builds a ProduceResults root on the write path: the
+// write operator tree beneath it, topped by the projection onto its declared
+// columns.
+func buildWriteProduceResults(
+	pr *ir.ProduceResults,
+	walker nodeWalkerIface,
+	labelSrc labelResolverIface,
+	reg expr.FunctionRegistry,
+	params map[string]expr.Value,
+	schema map[string]int,
+	mutator exec.GraphMutator,
+	constraintReg *exec.ConstraintRegistry,
+	idxMgr *index.Manager,
+	argByTag map[uint32]*exec.Argument,
+	bopts *buildOpts,
+) (exec.Operator, []string, error) {
+	cols := pr.Columns
+	child, buildErr := buildOperatorWrite(pr.Child, walker, labelSrc, reg, params, schema, mutator, constraintReg, idxMgr, argByTag, bopts)
+	if buildErr != nil {
+		return nil, nil, buildErr
+	}
+	items := make([]exec.ProjectionItem, len(cols))
+	for i, col := range cols {
+		if colIdx, exists := schema[col]; exists {
+			idx := colIdx
+			items[i] = exec.ProjectionItem{
+				Alias: col,
+				Eval: func(row exec.Row) (expr.Value, error) {
+					if idx < len(row) {
+						return row[idx], nil
+					}
+					return expr.Null, nil
+				},
+			}
+		} else {
+			items[i] = exec.ProjectionItem{
+				Alias: col,
+				Eval:  func(_ exec.Row) (expr.Value, error) { return expr.Null, nil },
+			}
+		}
+	}
+	proj, projErr := exec.NewProject(child, items)
+	if projErr != nil {
+		return nil, nil, fmt.Errorf("cypher: build final projection: %w", projErr)
+	}
+	// The final projection is built ABOVE buildOperatorWrite's recursion, so
+	// the wrap point there never sees it; without this a profiled write
+	// rendered its root as "(not measured)". A no-op when unprofiled.
+	return profileIntermediate(bopts, proj), cols, nil
 }
 
 // buildOperatorWrite extends buildOperator with handling for write IR nodes.
@@ -8504,6 +9309,7 @@ func buildOperatorWriteRec(
 		if err != nil {
 			return nil, err
 		}
+		child = guardWriteTarget(child, p.EntityVar, schema, bopts)
 		schemaCopy := copySchema(schema)
 		sp, buildErr := exec.NewSetProperty(p.EntityVar, p.PropertyKey, p.Value, schemaCopy, child, mutator)
 		if buildErr != nil {
@@ -8598,6 +9404,7 @@ func buildOperatorWriteRec(
 		if err != nil {
 			return nil, err
 		}
+		child = guardWriteTarget(child, p.EntityVar, schema, bopts)
 		schemaCopy := copySchema(schema)
 		var sap *exec.SetAllProperties
 		switch {
@@ -8655,6 +9462,7 @@ func buildOperatorWriteRec(
 		if err != nil {
 			return nil, err
 		}
+		child = guardWriteTarget(child, p.NodeVar, schema, bopts)
 		schemaCopy := copySchema(schema)
 		sl := exec.NewSetLabels(p.NodeVar, p.Labels, schemaCopy, child, mutator)
 		if constraintReg != nil {
@@ -8670,6 +9478,7 @@ func buildOperatorWriteRec(
 		if err != nil {
 			return nil, err
 		}
+		child = guardWriteTarget(child, p.EntityVar, schema, bopts)
 		schemaCopy := copySchema(schema)
 		rp := exec.NewRemoveProperty(p.EntityVar, p.PropertyKey, schemaCopy, child, mutator)
 		if constraintReg != nil {
@@ -8687,6 +9496,7 @@ func buildOperatorWriteRec(
 		if err != nil {
 			return nil, err
 		}
+		child = guardWriteTarget(child, p.NodeVar, schema, bopts)
 		schemaCopy := copySchema(schema)
 		rl := exec.NewRemoveLabels(p.NodeVar, p.Labels, schemaCopy, child, mutator)
 		if constraintReg != nil {
@@ -8701,6 +9511,7 @@ func buildOperatorWriteRec(
 		if err != nil {
 			return nil, err
 		}
+		child = guardEntityTarget(child, p.NodeVar, schema, bopts, true)
 		schemaCopy := copySchema(schema)
 		// Redirect: if the bare-variable target names a relationship variable
 		// emitted by an upstream Expand, install an edge-ID → endpoint
@@ -8760,10 +9571,10 @@ func buildOperatorWriteRec(
 					capturedG = lw.g
 				}
 				delTargetPlan := newRowBindPlan(schemaSnap, capturedBopts, capturedG, nil)
-				dn.WithTargetEvalFn(func(row exec.Row) (expr.Value, error) {
+				dn.WithTargetEvalFn(checkedDeleteTarget(func(row exec.Row) (expr.Value, error) {
 					rowCtx := buildRowCtx(row, delTargetPlan)
 					return evalRow(capturedBopts, capturedExpr, rowCtx, capturedParams, capturedReg)
-				})
+				}))
 			}
 		}
 		return dn, nil
@@ -8792,6 +9603,7 @@ func buildOperatorWriteRec(
 		if err != nil {
 			return nil, err
 		}
+		child = guardEntityTarget(child, p.NodeVar, schema, bopts, true)
 		schemaCopy := copySchema(schema)
 		dd := exec.NewDetachDelete(p.NodeVar, schemaCopy, child, mutator)
 		if constraintReg != nil {
@@ -8826,10 +9638,10 @@ func buildOperatorWriteRec(
 				capturedG = lw.g
 			}
 			ddTargetPlan := newRowBindPlan(schemaSnap, capturedBopts, capturedG, nil)
-			dd.WithTargetEvalFn(func(row exec.Row) (expr.Value, error) {
+			dd.WithTargetEvalFn(checkedDeleteTarget(func(row exec.Row) (expr.Value, error) {
 				rowCtx := buildRowCtx(row, ddTargetPlan)
 				return evalRow(capturedBopts, capturedExpr, rowCtx, capturedParams, capturedReg)
-			})
+			}))
 		}
 		return dd, nil
 
@@ -8852,7 +9664,7 @@ func buildOperatorWriteRec(
 		// the single-relationship MergeRelationship fast path does not
 		// silently accept `(a)-[r:X {num: null}]->(b)`. Closes
 		// Merge5 [29].
-		if p.RelProps != "" && exec.PropMapContainsNullLiteral(p.RelProps) {
+		if exec.PropMapHasNullLiteral(p.RelProps) {
 			return nil, fmt.Errorf("cypher: SemanticError.MergeReadOwnWrites: MERGE pattern contains a null property literal")
 		}
 		// Snapshot the driving-row schema BEFORE this operator's own relationship
@@ -8862,7 +9674,7 @@ func buildOperatorWriteRec(
 		// against the child row (which has no relationship column yet).
 		relPropsSchema := copySchema(schema)
 		op := exec.NewMergeRelationship(child, srcCol, dstCol, p.RelType, mutator)
-		if p.RelProps != "" {
+		if p.RelProps != nil {
 			op = op.WithRelProperties(p.RelProps)
 		}
 		// Resolve $param references in the inline relationship property map once,
@@ -8960,8 +9772,9 @@ func buildOperatorWriteRec(
 			WithLabelSource(mergeLabelSource(labelSrc)).
 			WithLeadingClause(p.Child == nil)
 		nodeCols := make([]int, len(p.Nodes))
+		patternCols := make(map[string]int, len(p.Nodes))
 		for i, n := range p.Nodes {
-			if exec.PropMapContainsNullLiteral(n.PropsRaw) {
+			if exec.PropMapHasNullLiteral(n.Props) {
 				return nil, fmt.Errorf("cypher: SemanticError.MergeReadOwnWrites: MERGE pattern contains a null property literal")
 			}
 			if n.Bound {
@@ -8978,14 +9791,24 @@ func buildOperatorWriteRec(
 			// a column to read — mirrors how CREATE's ensureNodeVar gives
 			// every anonymous node a synthetic name and MergeRelationship
 			// gives an anonymous relationship a synthetic schema key.
+			//
+			// A fresh variable repeated later in the same pattern (a cyclic
+			// MERGE, rmp #3209) names one node, so the repeat shares the first
+			// occurrence's column; the operator recognises the repeat by name.
 			outCol := schemaWidth(schema)
-			nodeKey := n.Var
-			if nodeKey == "" {
-				nodeKey = fmt.Sprintf("__anon_merge_pattern_node_%d_%d", i, outCol)
+			if prev, repeated := patternCols[n.Var]; repeated && n.Var != "" {
+				outCol = prev
+			} else {
+				nodeKey := n.Var
+				if nodeKey == "" {
+					nodeKey = fmt.Sprintf("__anon_merge_pattern_node_%d_%d", i, outCol)
+				} else {
+					patternCols[n.Var] = outCol
+				}
+				schema[nodeKey] = outCol
 			}
-			schema[nodeKey] = outCol
 			nodeCols[i] = outCol
-			mp.AddFreshNode(n.Var, n.Labels, n.PropsRaw, outCol)
+			mp.AddFreshNode(n.Var, n.Labels, n.Props, outCol)
 			// Evaluate against a schema that includes the pattern's own node
 			// columns assigned so far (this position and every earlier one), so
 			// an inline property can reference a fresh same-pattern node to its
@@ -8998,7 +9821,7 @@ func buildOperatorWriteRec(
 			}
 		}
 		for i, h := range p.Hops {
-			if exec.PropMapContainsNullLiteral(h.RelPropsRaw) {
+			if exec.PropMapHasNullLiteral(h.RelProps) {
 				return nil, fmt.Errorf("cypher: SemanticError.MergeReadOwnWrites: MERGE pattern contains a null property literal")
 			}
 			relCol := schemaWidth(schema)
@@ -9007,7 +9830,7 @@ func buildOperatorWriteRec(
 				relKey = fmt.Sprintf("__anon_merge_pattern_rel_%d_%d", i, relCol)
 			}
 			schema[relKey] = relCol
-			mp.AddHop(h.RelVar, relCol, h.RelType, h.RelPropsRaw, h.Undirected, h.Reversed)
+			mp.AddHop(h.RelVar, relCol, h.RelType, h.RelProps, h.Undirected, h.Reversed)
 			// Row-aware inline relationship property map on this hop: when it
 			// carries a non-literal value (a variable reference, property access,
 			// or arithmetic — e.g. `{kind: row.pk}`), install a per-row evaluator
@@ -9033,10 +9856,14 @@ func buildOperatorWriteRec(
 				}
 			}
 			if bopts != nil {
+				// A path step runs in pattern order, from position i to position
+				// i+1, whatever the stored direction of the hop: the path's next
+				// node is position i+1, and the reconstruction resolves the stored
+				// orientation from the edge itself (pathHopStoredInverted). The
+				// step used to be swapped for an incoming hop, which made
+				// `MERGE p = (a)<-[:R]-(b) …` repeat a and drop b from nodes(p)
+				// (rmp #3217).
 				srcCol, dstCol := nodeCols[i], nodeCols[i+1]
-				if h.Reversed {
-					srcCol, dstCol = dstCol, srcCol
-				}
 				step := pathChainStep{srcCol: srcCol, edgeCol: relCol, dstCol: dstCol, edgeType: h.RelType}
 				bopts.expandTripletSeq = append(bopts.expandTripletSeq, step)
 			}
@@ -9078,22 +9905,25 @@ func buildOperatorWriteRec(
 		if err != nil {
 			return nil, err
 		}
-		// Extract labels and properties from the pattern string. For the
-		// current IR the pattern is an opaque string; we surface the bound vars
-		// as the output schema columns.
+		// Extract the labels from the pattern string; the property map is the
+		// parsed head-node map (p.NodePropsAST), whose keys are never re-read
+		// from text (rmp #3180). The bound vars become the output schema
+		// columns.
 		for _, v := range p.BoundVars {
 			if v != "" {
 				schema[v] = schemaWidth(schema)
 			}
 		}
 		schemaCopy := copySchema(schema)
-		labels, props := parseNodePatternStr(p.Pattern)
+		labels := parseNodePatternLabels(p.Pattern)
+		props := p.NodePropsAST
 		// MERGE with a null property literal can never match its own write —
 		// null property comparisons are tri-valued false — so the spec
-		// rejects the pattern as MergeReadOwnWrites at runtime. The check
-		// scans the full pattern string so relationship-property maps in
-		// shapes like (a)-[r:T {k: null}]->(b) are also caught.
-		if exec.PropMapContainsNullLiteral(p.Pattern) {
+		// rejects the pattern as MergeReadOwnWrites at runtime. A pattern
+		// with a relationship never reaches this lone-node operator (the IR
+		// routes it to MergeRelationship or MergePattern, which run the same
+		// check), so the head node's map is the only one.
+		if exec.PropMapHasNullLiteral(props) {
 			return nil, fmt.Errorf("cypher: SemanticError.MergeReadOwnWrites: MERGE pattern contains a null property literal")
 		}
 		// Real MERGE search (T930): scan the live graph for a node whose
@@ -9173,6 +10003,20 @@ func buildOperatorWriteRec(
 		)
 		return m, nil
 
+	case *ir.CallSubquery:
+		// CALL { … } in a writing statement (rmp #2046). Both sides are built by
+		// this builder, which hands every read node to [buildOperator], so a body
+		// that writes gets its write operators and a read-only body is unchanged.
+		cb := &callSubqueryChildBuilder{
+			walker: walker, labelSrc: labelSrc, reg: reg, params: params, idxMgr: idxMgr, bopts: bopts,
+			write: true, mutator: mutator, constraintReg: constraintReg,
+		}
+		if p.InTransactions {
+			// One batch of CALL { … } IN TRANSACTIONS (rmp #3201).
+			return buildInTxBatch(p, schema, argByTag, bopts, cb)
+		}
+		return buildCallSubquery(p, schema, argByTag, bopts, cb)
+
 	case *ir.Foreach:
 		// Build the outer (driving) plan first; its vars enter the schema.
 		outer, err := buildOperatorWrite(p.Outer, walker, labelSrc, reg, params, schema, mutator, constraintReg, idxMgr, argByTag, bopts)
@@ -9215,7 +10059,13 @@ func buildOperatorWriteRec(
 		// registry the write path now carries on bopts (rmp #2229). Passing nil
 		// here made a `CALL db.*` unresolvable in any statement the classifier
 		// deemed a write, including a read-only one misclassified by a comment.
-		return buildOperator(plan, walker, labelSrc, reg, params, schema, idxMgr, bopts.procReg, argByTag, bopts)
+		// writeDeferred stops the read builder handing this same node straight
+		// back through writeFallback (rmp #3207).
+		prev := bopts.writeDeferred
+		bopts.writeDeferred = plan
+		op, err := buildOperator(plan, walker, labelSrc, reg, params, schema, idxMgr, bopts.procReg, argByTag, bopts)
+		bopts.writeDeferred = prev
+		return op, err
 	}
 }
 
@@ -9359,9 +10209,9 @@ type schemaBinding struct {
 // Bindings are ordered by COLUMN, not by name, so the walk reads the row left to
 // right instead of jumping around it.
 //
-// This does not remove the per-row map WRITES into the RowContext, nor the
-// name-keyed lookups the evaluator then performs; those need the row context
-// itself to become slot-addressed (rmp #2411).
+// The walk's order is also the slot order of the [expr.RowContext] a plan builds
+// ([newWalkLayout]): variable i of the walk is stored in slot i, so the per-row
+// path writes no map at all (rmp #2876).
 type schemaWalk []schemaBinding
 
 // newSchemaWalk flattens schema into a column-ordered walk.
@@ -9416,7 +10266,7 @@ type rowSchema struct {
 	// walk is cols flattened into column order — the traversal [populateRowCtx]
 	// runs per row.
 	walk schemaWalk
-	// width sizes the RowContext map and selects pooled-vs-fresh in
+	// width sizes the RowContext slots and selects pooled-vs-fresh in
 	// [acquireRowCtx]. It is len(cols), deliberately NOT [schemaWidth]: the two
 	// differ whenever buildIRProjection has registered secondary
 	// expression-string keys, and swapping one for the other would change which
@@ -9531,7 +10381,7 @@ func mapLiteralHasNonLiteralValue(ml *ast.MapLiteral) bool {
 // null-evaluated entry is omitted. On MERGE the property map is also the search
 // predicate, and openCypher forbids merging on a null property value (it can
 // never match its own write); the literal case is rejected at build time via
-// [exec.PropMapContainsNullLiteral], and this raises the same
+// [exec.PropMapHasNullLiteral], and this raises the same
 // MergeReadOwnWrites error for a value that only evaluates to null at runtime
 // (e.g. `MERGE (n:L {p: row.missing})`) rather than silently merging with the
 // key omitted (#2023).
@@ -9587,10 +10437,11 @@ func buildPropsEvalFn(
 
 	schemaCopy = writeEvalRowSchema(schemaCopy, vals...)
 	relSnap := edgeVarSnapshot(bopts, schemaCopy)
+	mrs := newMutatorRowSchema(schemaCopy)
 	return func(row exec.Row) ([]exec.PropEntry, error) {
 		// Build a RowContext that can resolve variable bindings and node
 		// property accesses from the current row.
-		rowCtx := buildRowCtxFromMutator(row, schemaCopy, mutator, scalarSnap, relSnap)
+		rowCtx := buildRowCtxFromMutator(row, mrs, mutator, scalarSnap, relSnap)
 
 		var out []exec.PropEntry
 		for i, k := range keys {
@@ -9760,9 +10611,10 @@ func buildMapEvalFn(
 	scalarSnap := scalarColSnapshot(bopts)
 	schemaCopy = writeEvalRowSchema(schemaCopy, vals...)
 	relSnap := edgeVarSnapshot(bopts, schemaCopy)
+	mrs := newMutatorRowSchema(schemaCopy)
 
 	return func(row exec.Row) ([]exec.PropEntry, []string, error) {
-		rowCtx := buildRowCtxFromMutator(row, schemaCopy, mutator, scalarSnap, relSnap)
+		rowCtx := buildRowCtxFromMutator(row, mrs, mutator, scalarSnap, relSnap)
 		var entries []exec.PropEntry
 		var nullKeys []string
 		for i, k := range keys {
@@ -9826,17 +10678,70 @@ func buildExprMapEvalFn(
 	scalarSnap := scalarColSnapshot(bopts)
 	schemaCopy = writeEvalRowSchema(schemaCopy, exprAST)
 	relSnap := edgeVarSnapshot(bopts, schemaCopy)
+	mrs := newMutatorRowSchema(schemaCopy)
+	if key, value, ok := dynamicPropertyEntryArgs(exprAST); ok {
+		return func(row exec.Row) (expr.Value, error) {
+			rowCtx := buildRowCtxFromMutator(row, mrs, mutator, scalarSnap, relSnap)
+			return evalDynamicPropertyEntry(bopts, key, value, rowCtx, params, reg)
+		}
+	}
 	return func(row exec.Row) (expr.Value, error) {
 		if exprAST == nil {
 			return expr.Null, nil
 		}
-		rowCtx := buildRowCtxFromMutator(row, schemaCopy, mutator, scalarSnap, relSnap)
+		rowCtx := buildRowCtxFromMutator(row, mrs, mutator, scalarSnap, relSnap)
 		// evalRow, not expr.Eval — same reason as [buildPropsEvalFn]. The RHS
 		// here is a whole map-valued expression (a CASE, a coalesce, a map
 		// projection), any sub-expression of which may be a subquery or a
 		// pattern predicate (rmp #2781).
 		return evalRow(bopts, exprAST, rowCtx, params, reg)
 	}
+}
+
+// dynamicPropertyEntryFunctionName mirrors the cypher/ir translator's internal
+// function name for a dynamic-key SET or REMOVE target (rmp #3223); the two
+// are pinned together by TestDynamicPropertyKeys_3223, which fails when they
+// diverge.
+const dynamicPropertyEntryFunctionName = "__dynamic_property_entry"
+
+// dynamicPropertyEntryArgs reports whether e is the translator's dynamic-key
+// entry call, and returns its key and value expressions.
+func dynamicPropertyEntryArgs(e ast.Expression) (key, value ast.Expression, ok bool) {
+	fi, isCall := e.(*ast.FunctionInvocation)
+	if !isCall || fi.Name != dynamicPropertyEntryFunctionName || len(fi.Namespace) != 0 || len(fi.Args) != 2 {
+		return nil, nil, false
+	}
+	return fi.Args[0], fi.Args[1], true
+}
+
+// evalDynamicPropertyEntry evaluates a dynamic-key SET or REMOVE target's key
+// and value to the one-entry map {key: value} the SetAllProperties operator
+// merges (rmp #3223). The key must be a STRING — "the dynamically calculated
+// key must evaluate to a STRING value" (Neo4j Cypher Manual 5, SET and REMOVE,
+// introduced in 5.24) — so any other kind, null included, is an
+// InvalidArgumentType. A null value removes the property, as `SET n.k = null`
+// does.
+func evalDynamicPropertyEntry(bopts *buildOpts, key, value ast.Expression, rowCtx expr.RowContext, params map[string]expr.Value, reg expr.FunctionRegistry) (expr.Value, error) {
+	k, err := evalRow(bopts, key, rowCtx, params, reg)
+	if err != nil {
+		return nil, err
+	}
+	ks, isString := k.(expr.StringValue)
+	if !isString {
+		kind := "Null"
+		if k != nil && !expr.IsNull(k) {
+			kind = k.Kind().String()
+		}
+		return nil, &expr.EvalError{Msg: "InvalidArgumentType: a dynamic property key must be a String, got " + kind}
+	}
+	v, err := evalRow(bopts, value, rowCtx, params, reg)
+	if err != nil {
+		return nil, err
+	}
+	if v == nil {
+		v = expr.Null
+	}
+	return expr.MapValue{string(ks): v}, nil
 }
 
 // buildMergeSetAllActions builds the per-row whole-entity ON CREATE / ON MATCH
@@ -10176,8 +11081,9 @@ func buildMergeActionEvals(
 		propKey := e.Key
 		itemSchema := writeEvalRowSchema(schemaCopy, valAST)
 		relSnap := edgeVarSnapshot(bopts, itemSchema)
+		mrs := newMutatorRowSchema(itemSchema)
 		out[exec.MergeActionEvalKey(e.Ord, e.TargetVar, e.Key)] = func(row exec.Row) (lpg.PropertyValue, bool, bool, error) {
-			rowCtx := buildRowCtxFromMutator(row, itemSchema, mutator, scalarSnap, relSnap)
+			rowCtx := buildRowCtxFromMutator(row, mrs, mutator, scalarSnap, relSnap)
 			// evalRow, not expr.Eval — same reason as [buildPropsEvalFn]: a
 			// MERGE ON CREATE / ON MATCH SET right-hand side is an ordinary
 			// expression and may carry a subquery or a pattern predicate
@@ -10228,9 +11134,10 @@ func buildMergeActionEvals(
 // When no mutator is available, or when the integer cannot be resolved to a
 // node, the raw IntegerValue is kept.
 //
-// schema is the row layout restricted to the variables the evaluated
-// expressions reference ([writeEvalRowSchema]), so a bound entity no expression
-// reads is never materialised.
+// ms is the row layout restricted to the variables the evaluated expressions
+// reference ([writeEvalRowSchema]), so a bound entity no expression reads is
+// never materialised. It is frozen at plan time by [newMutatorRowSchema]; the
+// context it builds holds variable i of its walk in slot i (rmp #2876).
 //
 // rels, when non-nil, maps each relationship variable bound by an Expand to
 // its column triplet ([edgeVarInfo], snapshot by [edgeVarSnapshot]). Such a
@@ -10245,8 +11152,8 @@ func buildMergeActionEvals(
 // are scalar by construction and may numerically coincide with internal node
 // ids — upgrading them would silently corrupt downstream CREATE/SET property
 // writes.
-func buildRowCtxFromMutator(row exec.Row, schema map[string]int, mutator exec.GraphMutator, scalarCols map[string]struct{}, rels map[string]edgeVarInfo) expr.RowContext {
-	ctx := make(expr.RowContext, len(schema))
+func buildRowCtxFromMutator(row exec.Row, ms mutatorRowSchema, mutator exec.GraphMutator, scalarCols map[string]struct{}, rels map[string]edgeVarInfo) expr.RowContext {
+	slots := make([]expr.Value, len(ms.rs.walk))
 	// A bound node's labels and properties are read through the writing
 	// transaction's view when the mutator carries one, exactly as a RETURN or a
 	// SET right-hand side in the same statement reads them (rmp #2974). The
@@ -10259,14 +11166,15 @@ func buildRowCtxFromMutator(row exec.Row, schema map[string]int, mutator exec.Gr
 	if tv, ok := mutator.(txReadViewer); ok {
 		view = tv.txReadView()
 	}
-	for varName, colIdx := range schema {
+	for i, w := range ms.rs.walk {
+		varName, colIdx := w.name, w.col
 		if colIdx >= len(row) || row[colIdx] == nil {
 			continue
 		}
 		v := row[colIdx]
 		if scalarCols != nil {
 			if _, isScalar := scalarCols[varName]; isScalar {
-				ctx[varName] = v
+				slots[i] = v
 				continue
 			}
 		}
@@ -10280,7 +11188,7 @@ func buildRowCtxFromMutator(row exec.Row, schema map[string]int, mutator exec.Gr
 					if view != nil {
 						relMut = txViewRelMutator{GraphMutator: mutator, view: view}
 					}
-					ctx[varName] = relValueFromMutator(row, &info, relMut, iv)
+					slots[i] = relValueFromMutator(row, &info, relMut, iv)
 					continue
 				}
 				nodeID := graph.NodeID(iv)
@@ -10296,7 +11204,7 @@ func buildRowCtxFromMutator(row exec.Row, schema map[string]int, mutator exec.Gr
 					for k, pv := range rawProps {
 						props[k] = lpgPropToExpr(pv)
 					}
-					ctx[varName] = expr.NodeValue{
+					slots[i] = expr.NodeValue{
 						ID:         uint64(nodeID),
 						Labels:     labels,
 						Properties: props,
@@ -10305,9 +11213,25 @@ func buildRowCtxFromMutator(row exec.Row, schema map[string]int, mutator exec.Gr
 				}
 			}
 		}
-		ctx[varName] = v
+		slots[i] = v
 	}
-	return ctx
+	return expr.NewRowContext(ms.layout, slots)
+}
+
+// mutatorRowSchema is the plan-time form of the schema a write-side evaluation
+// closure binds per row through [buildRowCtxFromMutator]: the column-ordered walk
+// and the [expr.RowLayout] that names its slots, both frozen once when the
+// closure is built instead of re-derived from the map on every row.
+type mutatorRowSchema struct {
+	rs     rowSchema
+	layout *expr.RowLayout
+}
+
+// newMutatorRowSchema freezes schema, which the caller must not mutate
+// afterwards, into a [mutatorRowSchema].
+func newMutatorRowSchema(schema map[string]int) mutatorRowSchema {
+	rs := newRowSchema(schema)
+	return mutatorRowSchema{rs: rs, layout: newWalkLayout(rs.walk)}
 }
 
 // txReadViewer is the optional mutator capability [buildRowCtxFromMutator] uses
@@ -10356,10 +11280,8 @@ func (m txViewRelMutator) EdgePropertiesByHandle(src, dst string, handle uint64)
 // (e.g. NodeValue, RelationshipValue, PathValue).
 //
 // Temporal values (Date, LocalDateTime, DateTime, LocalTime, Time,
-// Duration) are encoded as PropString with a SOH-range tag byte
-// (0x01..0x06) followed by the canonical openCypher textual form, the
-// same scheme used by [cypher.exec.parseTemporalLiteral] on the
-// literal-string write path. The decoder is [decodeTemporalString].
+// Duration) are stored as [lpg.PropTemporal] (rmp #3186); see
+// [temporalprop.Property].
 // isStorableProperty reports whether v can be stored as a node or
 // relationship property value. Maps and lists-containing-maps are
 // rejected; openCypher classifies an attempt to set such a value as
@@ -10473,18 +11395,11 @@ func exprValueToLPGProp(v expr.Value) (lpg.PropertyValue, bool) {
 		return lpg.Float64Value(float64(val)), true
 	case expr.BoolValue:
 		return lpg.BoolValue(bool(val)), true
-	case expr.DateValue:
-		return lpg.StringValue("\x01" + val.String()), true
-	case expr.LocalDateTimeValue:
-		return lpg.StringValue("\x02" + val.String()), true
-	case expr.DateTimeValue:
-		return lpg.StringValue("\x03" + val.String()), true
-	case expr.LocalTimeValue:
-		return lpg.StringValue("\x04" + val.String()), true
-	case expr.TimeValue:
-		return lpg.StringValue("\x05" + val.String()), true
-	case expr.DurationValue:
-		return lpg.StringValue("\x06" + val.String()), true
+	case expr.DateValue, expr.LocalDateTimeValue, expr.DateTimeValue,
+		expr.LocalTimeValue, expr.TimeValue, expr.DurationValue:
+		return temporalprop.Property(val)
+	case expr.PointValue:
+		return lpg.PointValue(lpg.Point{SRID: val.SRID, X: val.X, Y: val.Y, Z: val.Z}), true
 	case expr.ListValue:
 		elems := make([]lpg.PropertyValue, 0, len(val))
 		for _, el := range val {
@@ -10518,25 +11433,26 @@ func firstVar(vars []string) string {
 	return ""
 }
 
-// parseNodePatternStr extracts labels and property string from an opaque IR
-// node-pattern string of the form "(var:Label1:Label2 {key:'val',...})".
-// Both outputs may be empty when the pattern is absent or unparseable.
+// parseNodePatternLabels extracts the labels from an opaque IR node-pattern
+// string of the form "(var:Label1:Label2 {key:'val',...})". The output is
+// empty when the pattern is absent or unparseable. The property map is not
+// read from this text: the caller takes the parsed map from the IR (rmp #3180).
 //
 // When the source pattern is a relationship MERGE such as
 // "(a)-[r:T {k:'v'}]->(b)", the head-node prefix has no labels or
 // properties, the leading "(...)" closes before the relationship body,
 // and the embedded "{...}" belongs to the relationship — not to the
 // head node. Both cases are handled defensively: only the head "(...)"
-// segment is scanned, and the property map is extracted by a
+// segment is scanned, and the property map is cut off by a
 // brace-balanced cursor so trailing pattern syntax never bleeds into
-// the props string.
-func parseNodePatternStr(pattern string) (labels []string, props string) {
+// the labels.
+func parseNodePatternLabels(pattern string) (labels []string) {
 	s := strings.TrimSpace(pattern)
 	s = leadingParenSegment(s)
 	if len(s) >= 2 && s[0] == '(' && s[len(s)-1] == ')' {
 		s = s[1 : len(s)-1]
 	}
-	s, props = extractBracedSuffix(s)
+	s, _ = extractBracedSuffix(s)
 
 	// Remaining: "var:Label1:Label2" — split on ':' and discard first token (var).
 	parts := strings.Split(s, ":")
@@ -10774,6 +11690,14 @@ func buildPlanEngine(
 	schema := make(map[string]int)
 	argByTag := make(map[uint32]*exec.Argument)
 
+	// A streamed read whose result root is its RETURN projection lets that
+	// projection emit lazy entity cells (rmp #1825): nothing between the
+	// projection and the Result can observe them.
+	if bopts != nil && bopts.streamed {
+		if p, ok := pr.Child.(*ir.Projection); ok {
+			bopts.lazyRoot = p
+		}
+	}
 	child, err := buildOperator(pr.Child, walker, labelSrc, reg, params, schema, idxMgr, procReg, argByTag, bopts)
 	if err != nil {
 		return nil, nil, err
@@ -11093,6 +12017,13 @@ func buildOperatorRec(
 		return buildIndexSeekOperator(p, params, schema, idxMgr, labelSrc)
 
 	case *ir.Selection:
+		// A USING JOIN ON hint's join (rmp #2165): this Selection over a plain
+		// Apply was built by prepareHints to be joined on node identity.
+		if op, ok, err := tryBuildNodeHashJoin(p, walker, labelSrc, reg, params, schema, idxMgr, procReg, argByTag, bopts); err != nil {
+			return nil, err
+		} else if ok {
+			return op, nil
+		}
 		// Single-edge anchor swap (#2090): when this Selection is the top of a
 		// matched single-edge site (Selection[(to:L)] → Expand → NodeByLabelScan)
 		// whose Expand was chosen for an OUT-ward re-root by the count-store cost
@@ -11241,14 +12172,23 @@ func buildOperatorRec(
 			rangeG = lw.g
 		}
 		if probed && probe.kind == seekProbeRange {
-			child = profileIntermediate(bopts, probe.adopt(schema))
+			rangeChild := probe.adopt(schema)
+			claimRangeSeekLeaf(bopts, p, rangeChild, idxMgr, params)
+			child = profileIntermediate(bopts, rangeChild)
 		} else if rangeChild, ok := buildRangeSeekIfEnabled(bopts, p, schema, idxMgr, rangeG, params); ok {
+			claimRangeSeekLeaf(bopts, p, rangeChild, idxMgr, params)
 			// profileIntermediate, because the seek is built HERE rather than by the
 			// recursion, so buildOperator's single wrap point never sees it and a
 			// profiled plan rendered the access path as "(not measured)" — the one
 			// node whose cost a reader of PROFILE most wants (rmp #2665, found by the
 			// derived-corpus completeness gate).
 			child = profileIntermediate(bopts, rangeChild)
+		} else if relChild, ok, rerr := tryBuildRelIndexChild(p, walker, labelSrc, reg, params, schema, idxMgr, procReg, argByTag, bopts); rerr != nil {
+			return nil, rerr
+		} else if ok {
+			// A relationship index access path (rmp #2166): it replaces the leaf and
+			// the Expand, and this Selection stays on top as the residual.
+			child = profileIntermediate(bopts, relChild)
 		} else {
 			child, err = buildOperator(p.Child, walker, labelSrc, reg, params, schema, idxMgr, procReg, argByTag, bopts)
 			if err != nil {
@@ -11324,7 +12264,13 @@ func buildOperatorRec(
 		if lw, ok := walker.(*lpgNodeWalker); ok {
 			projG = lw.g
 		}
-		return buildIRProjection(p.Items, child, schema, projG, params, reg, bopts)
+		// Projection-position COUNT { } / EXISTS { } lift (rmp #3197).
+		child, lifted := liftProjectionSubqueries(p.Items, child, schema, projG, bopts)
+		if bopts != nil && bopts.lazyRoot == p {
+			bopts.lazyEntities = true
+			defer func() { bopts.lazyEntities = false }()
+		}
+		return buildIRProjection(p.Items, child, schema, projG, params, reg, bopts, lifted)
 
 	case *ir.Expand:
 		child, err := buildOperator(p.Child, walker, labelSrc, reg, params, schema, idxMgr, procReg, argByTag, bopts)
@@ -11752,6 +12698,19 @@ func buildOperatorRec(
 		bopts.restoreScopeFacts(outerFacts)
 		return exec.NewAntiSemiApply(outer, inner, arg), nil
 
+	case *ir.CallSubquery:
+		// CALL { … } with a read-only body (rmp #2046); a body that writes
+		// reaches the write builder's case instead.
+		if p.InTransactions {
+			// The read build that follows the last batch of CALL { … } IN
+			// TRANSACTIONS (rmp #3201): the node is the batches' output rows.
+			return buildInTxRows(schema, bopts)
+		}
+		return buildCallSubquery(p, schema, argByTag, bopts, &callSubqueryChildBuilder{
+			walker: walker, labelSrc: labelSrc, reg: reg, params: params, idxMgr: idxMgr, bopts: bopts,
+			procReg: procReg,
+		})
+
 	case *ir.RollUpApply:
 		// Pattern-comprehension execution. Build outer first; its
 		// columns enter the schema and define the outer width that
@@ -11842,17 +12801,44 @@ func buildOperatorRec(
 		// plan whose answer cannot change. See [rewriteCountVarToCountStarFor], which
 		// falls back to the direct call on any build with no entry behind it.
 		p = rewriteCountVarToCountStarFor(bopts, p)
+		// Bit-sliced index aggregation (rmp #3200): sum/avg/min/max/count of one
+		// indexed integer property over a label, optionally under an integer range,
+		// answered from the index with the ordinary pipeline as its fallback.
+		if op, ok, berr := tryBuildBSIAggregation(p, walker, labelSrc, reg, params, schema, idxMgr, procReg, argByTag, bopts); berr != nil {
+			return nil, berr
+		} else if ok {
+			return op, nil
+		}
+		// Full-node count pushdown (#2113 / #2066): a group-by-less count(*) /
+		// count(<scan-var>) over a bare full-node scan reads the maintained live-node
+		// count in O(1) via an AllNodesCountScan instead of an O(N) scan. Bit-identical
+		// because WalkNodeIDs skips tombstones, so a bare scan emits exactly
+		// LiveOrder() rows.
+		//
+		// Tried BEFORE the parallel count reduce (rmp #3192). Both recognisers admit the
+		// same shape, and the reduce walks every node with N workers where this reads
+		// one counter: tried first, the reduce claimed every bare count above the
+		// parallel threshold and turned an O(1) read into an O(N) walk on exactly the
+		// graphs where that costs most. A cardinality-free answer beats any number of
+		// workers — the same argument that orders tryBuildLabelCountScan ahead of the
+		// parallel aggregate scan below.
+		//
+		// When the counter declines at run time (an uncommitted create or delete in
+		// another transaction), the leaf's fallback walk runs through the parallel
+		// count reduce above the threshold (rmp #3195).
+		if op, ok := tryBuildAllNodesCountScan(p, walker, labelSrc, reg, params, schema, idxMgr, procReg, bopts); ok {
+			return op, nil
+		}
 		// Parallel-reduce fast path (#1672): a group-by-less count(*) /
 		// count(<scan-var>) over a bare full-node scan is served by a
-		// ParallelCountScan that sums per-worker partial counters, avoiding both
-		// the serial single-core scan and the per-row channel funnel. The result
-		// is bit-identical to the serial EagerAggregation (int64 count addition is
-		// associative and partition-invariant). Any other shape — a second
-		// aggregate, sum/avg/min/max/collect, a grouping key, a DISTINCT, a
-		// non-trivial count argument, or a graph at or below the threshold — falls
-		// through to the label-scan pushdown and then to the serial build below. A
-		// count over a bare NodeByLabelScan is served by tryBuildLabelCountScan.
-		if op, ok := tryBuildParallelCountScan(p, walker, schema, bopts); ok {
+		// ParallelCountScan that sums per-worker partial counters. It is reached only
+		// when the O(1) pushdown above declined for the walker, since the two admit the
+		// same shape (rmp #3192). The result is bit-identical to the serial
+		// EagerAggregation (int64 count addition is associative and
+		// partition-invariant). Any other shape — a second aggregate,
+		// sum/avg/min/max/collect, a grouping key, a DISTINCT, a non-trivial count
+		// argument, or a graph at or below the threshold — falls through.
+		if op, ok := tryBuildParallelCountScan(p, walker, labelSrc, reg, params, schema, idxMgr, procReg, bopts); ok {
 			return op, nil
 		}
 		// Label-scan count pushdown (#2004): a group-by-less count(*) /
@@ -11877,18 +12863,9 @@ func buildOperatorRec(
 		// position-carrying; count int64 add; group-by merge under the exact grouping
 		// comparator). Only count / min / max are admitted; every other aggregate
 		// stays serial by construction.
-		if op, ok, perr := tryBuildParallelAggregateScan(p, walker, reg, params, schema, bopts); perr != nil {
+		if op, ok, perr := tryBuildParallelAggregateScan(p, walker, labelSrc, reg, params, schema, idxMgr, procReg, bopts); perr != nil {
 			return nil, perr
 		} else if ok {
-			return op, nil
-		}
-		// Serial full-node count pushdown (#2113 / #2066): a group-by-less count(*) /
-		// count(<scan-var>) over a bare full-node scan BELOW the parallel threshold
-		// (or with the parallel path disabled) reads the maintained live-node count
-		// in O(1) via an AllNodesCountScan instead of a full O(N) scan. Bit-identical
-		// because WalkNodeIDs skips tombstones, so a bare scan emits exactly
-		// LiveOrder() rows.
-		if op, ok := tryBuildAllNodesCountScan(p, walker, schema, bopts); ok {
 			return op, nil
 		}
 		// Columnar read source (#2655 F1): a WHERE under an aggregate built a row
@@ -12285,6 +13262,8 @@ func buildOperatorRec(
 			MinHops:         minHops,
 			MaxHops:         maxHops,
 			ExcludedRelCols: excludedCols,
+			// Decided per plan by collectPruneVLE (#2164); see vle_prune_plan.go.
+			PruneToEndpoints: bopts != nil && bopts.pruneVLE[p],
 		}
 		// The filter travels with the adjacency, both resolved at execution time; see
 		// [expandAdjacencySource].
@@ -12324,6 +13303,22 @@ func buildOperatorRec(
 				info.leadingCol = col
 			}
 		}
+		// A path bound by CREATE (`CREATE p = (a)-[:T]->(b)`, rmp #3212) has
+		// no Expand triplets: every element of its chain is a variable the
+		// CREATE operators wrote into the schema (the IR names anonymous
+		// elements of a named CREATE path), so the steps are read from the
+		// chain directly, in document order.
+		if steps, ok := createPathChainSteps(p, schema); ok {
+			info.steps = steps
+			if bopts.pathVarChain == nil {
+				bopts.pathVarChain = make(map[string]pathChainInfo)
+			}
+			bopts.pathVarChain[p.PathName] = info
+			if _, exists := schema[p.PathName]; !exists {
+				schema[p.PathName] = info.leadingCol
+			}
+			return child, nil
+		}
 		// Collect the triplets registered during the child build.
 		added := bopts.expandTripletSeq[startIdx:]
 		// Count non-leading IR chain elements to bound the iteration.
@@ -12338,12 +13333,24 @@ func buildOperatorRec(
 		}
 		info.steps = make([]pathChainStep, 0, nSteps)
 		chainIdx := 0
+		prevCol := info.leadingCol
 		for i := 0; i < nSteps && chainIdx < len(p.Chain); {
 			if p.Chain[chainIdx].IsLeading {
 				chainIdx++
 				continue
 			}
 			step := added[i]
+			// A step must run from the node the path has reached to the next
+			// one. A write operator may register its hop in stored order — a
+			// MergeRelationship over two bound endpoints of an incoming
+			// pattern `(a)<-[:R]-(b)` registers (b, r, a) — which made the
+			// path repeat a and drop b (rmp #3217). Orient it from the
+			// previous node; the stored direction of the relationship itself
+			// is resolved from the edge (pathHopStoredInverted).
+			if step.srcCol != prevCol && step.dstCol == prevCol {
+				step.srcCol, step.dstCol = step.dstCol, step.srcCol
+			}
+			prevCol = step.dstCol
 			// Prefer the AST-declared rel type when present; the live-graph
 			// lookup in buildIRProjection takes precedence at row time.
 			if len(p.Chain[chainIdx].RelTypes) > 0 && step.edgeType == "" {
@@ -12387,6 +13394,128 @@ func buildOperatorRec(
 		}
 		return nil, fmt.Errorf("cypher: unsupported IR node %T", plan)
 	}
+}
+
+// guardWriteTarget makes a SET or REMOVE whose target variable holds a scalar
+// raise openCypher's InvalidArgumentType instead of writing to a node (rmp
+// #3214).
+//
+// A row carries a node as the IntegerValue of its NodeID, so an integer the
+// query produced — `CALL { RETURN 1 AS x } WITH * SET x.v = 1`, `UNWIND [1] AS
+// x SET x.v = 1` — is indistinguishable from a node at the write operator, which
+// looked NodeID 1 up instead. The planner knows which variables are scalars
+// ([scalarColSnapshot]: UNWIND elements, computed projection aliases, aggregate
+// outputs, and the columns a CALL subquery returns as such), so the guard is
+// installed for exactly those, and costs nothing on any other SET.
+//
+// Per row: null passes (SET and REMOVE on null are no-ops, TCK Set1 [8],
+// Remove1 [5]); a node or relationship value passes; any other value — the
+// integer included — fails with InvalidArgumentType, the kind the compile-time
+// check raises for a literal target and the TCK uses for a non-entity write
+// target (Delete5 [x] `InvalidArgumentType`).
+func guardWriteTarget(child exec.Operator, varName string, schema map[string]int, bopts *buildOpts) exec.Operator {
+	return guardEntityTarget(child, varName, schema, bopts, false)
+}
+
+// guardEntityTarget is [guardWriteTarget] with the target kinds made explicit:
+// allowPath admits a path value too, which DELETE and DETACH DELETE accept
+// (they delete the path's relationships and nodes) and SET and REMOVE do not.
+func guardEntityTarget(child exec.Operator, varName string, schema map[string]int, bopts *buildOpts, allowPath bool) exec.Operator {
+	if bopts == nil {
+		return child
+	}
+	_, scalar := bopts.scalarCols[varName]
+	if !scalar {
+		_, scalar = bopts.projAliasScalarCols[varName]
+	}
+	col, inSchema := schema[varName]
+	if !scalar || !inSchema {
+		return child
+	}
+	return exec.NewFilter(child, func(row exec.Row) (expr.Value, error) {
+		if col >= len(row) || row[col] == nil {
+			return expr.BoolValue(true), nil
+		}
+		return expr.BoolValue(true), checkEntityTarget(row[col], allowPath)
+	})
+}
+
+// checkEntityTarget returns nil when v may be the target of a write — null (a
+// no-op), a node or a relationship, and a path when allowPath — and an
+// InvalidArgumentType error otherwise (TCK Delete5 [9] for a non-node DELETE
+// target; rmp #3214, #3216).
+func checkEntityTarget(v expr.Value, allowPath bool) error {
+	if v == nil || expr.IsNull(v) {
+		return nil
+	}
+	switch v.(type) {
+	case expr.NodeValue, expr.RelationshipValue:
+		return nil
+	case expr.PathValue:
+		if allowPath {
+			return nil
+		}
+	}
+	if allowPath {
+		return &expr.EvalError{Msg: fmt.Sprintf(
+			"InvalidArgumentType: DELETE requires a Node, Relationship or Path, got %s", v.Kind())}
+	}
+	return &expr.EvalError{Msg: fmt.Sprintf(
+		"InvalidArgumentType: SET and REMOVE require a Node or Relationship, got %s", v.Kind())}
+}
+
+// checkedDeleteTarget wraps a DELETE / DETACH DELETE target evaluator so a
+// value that is not null, a node, a relationship or a path raises
+// InvalidArgumentType instead of reaching the operator, which read an integer
+// as a NodeID (rmp #3216). The evaluator materialises a bound node as a
+// NodeValue, so an IntegerValue here is a scalar the query computed.
+func checkedDeleteTarget(eval func(exec.Row) (expr.Value, error)) func(exec.Row) (expr.Value, error) {
+	return func(row exec.Row) (expr.Value, error) {
+		v, err := eval(row)
+		if err != nil {
+			return nil, err
+		}
+		if cerr := checkEntityTarget(v, true); cerr != nil {
+			return nil, cerr
+		}
+		return v, nil
+	}
+}
+
+// createPathChainSteps returns the steps of a named path whose pattern was
+// created by the CREATE directly beneath it, read from the chain's variables in
+// document order: each step runs from the preceding node's column, through the
+// relationship's column, to the next node's column. ok is false when p does not
+// sit directly on a CREATE operator or when any chain variable has no column,
+// so the caller falls back to the Expand-triplet mapping.
+func createPathChainSteps(p *ir.NamedPath, schema map[string]int) (steps []pathChainStep, ok bool) {
+	switch p.Child.(type) {
+	case *ir.CreateRelationship, *ir.CreateNode:
+	default:
+		return nil, false
+	}
+	if len(p.Chain) == 0 || !p.Chain[0].IsLeading {
+		return nil, false
+	}
+	prev, found := schema[p.Chain[0].NodeVar]
+	if !found {
+		return nil, false
+	}
+	steps = make([]pathChainStep, 0, len(p.Chain)-1)
+	for _, el := range p.Chain[1:] {
+		edgeCol, okRel := schema[el.RelVar]
+		dstCol, okDst := schema[el.NodeVar]
+		if el.RelVar == "" || el.NodeVar == "" || !okRel || !okDst {
+			return nil, false
+		}
+		step := pathChainStep{srcCol: prev, edgeCol: edgeCol, dstCol: dstCol}
+		if len(el.RelTypes) > 0 {
+			step.edgeType = el.RelTypes[0]
+		}
+		steps = append(steps, step)
+		prev = dstCol
+	}
+	return steps, true
 }
 
 // parallelScanProjectBuildCount counts how many times the planner has emitted
@@ -12620,8 +13749,7 @@ func tryBuildParallelScanProject(
 	// contains only that label's members — so the sub-plan is an AllNodesScan over the
 	// morsel in both cases, and re-checking the label per worker would be redundant
 	// work over an already-filtered set (#2187).
-	buildSubtree := func(morsel []graph.NodeID, sc map[string]int, bo *buildOpts) (exec.Operator, error) {
-		wWalker := &lpgNodeWalker{g: g, morsel: morsel}
+	buildSubtreeOver := func(wWalker *lpgNodeWalker, sc map[string]int, bo *buildOpts) (exec.Operator, error) {
 		var subChild ir.LogicalPlan = ir.NewAllNodesScan(scanVar)
 		if captSel != nil {
 			subChild = &ir.Selection{Predicate: captSel.Predicate, PredicateExpr: captSel.PredicateExpr, Child: subChild}
@@ -12636,14 +13764,23 @@ func tryBuildParallelScanProject(
 	// projection's output layout exactly as the serial path would, and surfaces any
 	// genuine build error before workers launch. The probe is discarded (Closed);
 	// the executed trees are built per-worker by the factory.
-	probe, err := buildSubtree([]graph.NodeID{}, schema, bopts.forWorker())
+	probe, err := buildSubtreeOver(&lpgNodeWalker{g: g, morsel: []graph.NodeID{}}, schema, bopts.forWorker())
 	if err != nil {
 		return nil, false, err
 	}
 	_ = probe.Close()
 
+	// One sub-plan per WORKER (rmp #2209): the factory builds the subtree over a
+	// walker it keeps, and the returned morselSubplan re-points that walker at each
+	// further morsel the worker drives, so the subtree is built once per worker
+	// rather than once per morsel.
 	factory := func(morsel []graph.NodeID) (exec.Operator, error) {
-		return buildSubtree(morsel, make(map[string]int), bopts.forWorker())
+		wWalker := &lpgNodeWalker{g: g, morsel: morsel}
+		op, err := buildSubtreeOver(wWalker, make(map[string]int), bopts.forWorker())
+		if err != nil {
+			return nil, err
+		}
+		return &morselSubplan{Operator: op, w: wWalker, oneRowPerNode: captSel == nil}, nil
 	}
 
 	parallelScanProjectBuildCount.Add(1)
@@ -12652,8 +13789,14 @@ func tryBuildParallelScanProject(
 	// exceeds the cap, bounding peak memory on the parallel path; the drain layer
 	// then produces the canonical ErrResultRowsExceeded / ErrResultBytesExceeded
 	// from the bounded prefix, exactly as on the serial path (#1830).
-	op := exec.NewParallelScanProject(srcWalker, factory, 0, bopts.parallelGov).
+	src := withLeafColumns(withSerialPlan(srcWalker, proj, walker, labelSrc, reg, params, idxMgr, procReg, bopts), probe)
+	op := exec.NewParallelScanProject(src, factory, 0, bopts.parallelGov).
 		WithResultBudget(bopts.maxResultRows, bopts.maxResultBytes, func(r exec.Row) int64 { return estimateRowSize(r) })
+	if bopts.streamed {
+		// A streamed read must not hold its result whole: the workers hand rows
+		// over through a bounded, in-order window of morsels (rmp #3228).
+		op = op.WithStreamWindow()
+	}
 	return op, true, nil
 }
 
@@ -12693,7 +13836,7 @@ func exprHasNonScalar(e ast.Expression) bool { // per-AST-node dispatch; no hidd
 	switch n := e.(type) {
 	case nil:
 		return false
-	case *ast.ExistsSubquery, *ast.CountSubquery, *ast.PatternComprehension,
+	case *ast.ExistsSubquery, *ast.CountSubquery, *ast.CollectSubquery, *ast.PatternComprehension,
 		*ast.ListComprehension, *ast.ReduceExpr:
 		return true
 	case *ast.FunctionInvocation:
@@ -12792,6 +13935,9 @@ func exprHasNonScalar(e ast.Expression) bool { // per-AST-node dispatch; no hidd
 // maxCollectItems, the enablement flags) are genuinely read-only after the build.
 func (b *buildOpts) forWorker() *buildOpts {
 	cp := *b
+	// A worker's rows are buffered before they are emitted, so a reused entity
+	// cell would be overwritten under them (rmp #1825).
+	cp.lazyRoot, cp.lazyEntities = nil, false
 	// Lazily-written-at-eval fields.
 	cp.nodeResolver = nil
 	cp.relResolver = nil
@@ -12987,7 +14133,12 @@ func (b *buildOpts) forSubquery() *buildOpts {
 func tryBuildParallelCountScan(
 	p *ir.EagerAggregation,
 	walker nodeWalkerIface,
+	labelSrc labelResolverIface,
+	reg expr.FunctionRegistry,
+	params map[string]expr.Value,
 	schema map[string]int,
+	idxMgr *index.Manager,
+	procReg *procs.Registry,
 	bopts *buildOpts,
 ) (exec.Operator, bool) {
 	if len(p.GroupBy) != 0 || len(p.Aggregates) != 1 {
@@ -13017,7 +14168,8 @@ func tryBuildParallelCountScan(
 		gov = bopts.parallelGov
 	}
 	parallelCountScanBuildCount.Add(1)
-	return exec.NewParallelCountScan(walker, 0, gov), true
+	src := withSerialPlan(walker, p, walker, labelSrc, reg, params, idxMgr, procReg, bopts)
+	return exec.NewParallelCountScan(src, 0, gov), true
 }
 
 // tryBuildCountRows returns a [exec.CountRows] over child and true when p is a
@@ -13116,20 +14268,26 @@ var parallelAggregateScanBuildCount atomic.Uint64
 // process-global, monotonic diagnostic seam read only by the in-package tests.
 var allNodesCountScanBuildCount atomic.Uint64
 
+// allNodesCountParallelWalkCount counts how many times an [exec.AllNodesCountScan]
+// whose counter declined built the [exec.ParallelCountScan] its fallback walk
+// delegates to (rmp #3195). Like [allNodesCountScanBuildCount] it is a
+// process-global, monotonic diagnostic seam read only by the in-package tests.
+var allNodesCountParallelWalkCount atomic.Uint64
+
 // tryBuildParallelAggregateScan returns a [exec.ParallelAggregateScan] and true
 // when p is an aggregation whose every aggregate admits a deterministic,
 // byte-identical-to-serial parallel combine — count(*), count(v), min, max — over a
-// bare full-node scan, and false otherwise (the caller then builds the serial
+// bare node scan, and false otherwise (the caller then builds the serial
 // pipeline). It serves both the global (group-by-less) and GROUP BY forms; the
 // pure single global count(*) / count(v) shape is served earlier by
 // [tryBuildParallelCountScan], so this handles min/max, multi-aggregate, count over
 // an arbitrary argument, and every grouped form. The recognised shape is:
 //
-//   - the parallel scan is enabled and the live node count exceeds the threshold
-//     (delegated to [useParallelScan]) on the live whole-graph LPG walker;
-//   - the child is a bare [ir.AllNodesScan] (no Selection/Expand between the
-//     aggregate and the scan — a filtered count is served by the ParallelScanProject
-//     path, not here);
+//   - the parallel scan is enabled on the live whole-graph LPG walker;
+//   - the child is a bare [ir.AllNodesScan] gated on the live node count
+//     ([useParallelScan]), or a bare single-label [ir.NodeByLabelScan] gated on that
+//     label's cardinality ([useParallelScanForRows], #2208) — no Selection/Expand
+//     between the aggregate and the scan;
 //   - at least one aggregate, and EVERY aggregate is a non-DISTINCT count / min /
 //     max. A DISTINCT, a float sum/avg, an int sum, collect, percentile, or stdev
 //     makes the whole aggregation decline — those have no byte-identical combine and
@@ -13138,9 +14296,12 @@ var allNodesCountScanBuildCount atomic.Uint64
 // When it fires it builds the pre-projection items and the post-aggregation schema
 // through the SAME shared helpers the serial [buildEagerAggregation] uses, so the
 // per-node key/argument values and the downstream projection are byte-identical;
-// the per-worker sub-plan factory rebuilds the pre-projection over a per-worker
-// walker and a per-worker buildOpts copy so two workers never race. Every declined
-// shape leaves schema untouched and returns (nil, false, nil).
+// the per-worker sub-plan factory builds the pre-projection — the unboxed columnar
+// one wherever the serial path builds it (#2208) — once per worker over a
+// per-worker walker and a per-worker buildOpts copy so two workers never race. At a
+// governor budget of one worker the leaf runs the serial plan instead
+// ([withSerialPlan]). Every declined shape leaves schema untouched and returns
+// (nil, false, nil).
 //
 // Each per-worker pre-projection carries the same per-row byte ceiling both serial
 // arms carry, applied PER WORKER and undivided, for a bound of
@@ -13150,9 +14311,12 @@ var allNodesCountScanBuildCount atomic.Uint64
 func tryBuildParallelAggregateScan(
 	p *ir.EagerAggregation,
 	walker nodeWalkerIface,
+	labelSrc labelResolverIface,
 	reg expr.FunctionRegistry,
 	params map[string]expr.Value,
 	schema map[string]int,
+	idxMgr *index.Manager,
+	procReg *procs.Registry,
 	bopts *buildOpts,
 ) (exec.Operator, bool, error) {
 	if bopts == nil || !bopts.parallelScanEnabled {
@@ -13166,27 +14330,6 @@ func tryBuildParallelAggregateScan(
 	if !isLeaf {
 		return nil, false, nil
 	}
-	// A LABELLED leaf is deliberately NOT admitted here, unlike in
-	// [tryBuildParallelScanProject]. #2187 measured both and they disagree: the
-	// partitioned label scan is a 2.1x win for the projection leaf but a 1.6x LOSS for
-	// the aggregate leaf, because #2185 gave the SERIAL aggregate an unboxed columnar
-	// pre-projection while this path's per-worker factory still builds the boxed
-	// row-at-a-time exec.NewProject. At 200 000 rows and 10 cores, `MATCH (n:P) RETURN
-	// min(n.v)` costs 21.3 ms / 199 868 allocations serial against 33.9 ms / 1 603 900
-	// parallel (docs/benchmarks/parallel-label-scan-2026-07-26.md). Admitting the label
-	// here would move real queries onto the slower path.
-	//
-	// The same measurement shows the ALREADY-admitted unlabelled shape has become a
-	// pessimisation too — 26.4 ms serial against 33.1 ms parallel — which is tracked
-	// separately: the fix is to give the workers the unboxed pre-projection, not to
-	// widen the leaf.
-	if leafLabel != "" {
-		return nil, false, nil
-	}
-	if !useParallelScan(walker, bopts) {
-		return nil, false, nil
-	}
-	var srcWalker nodeWalkerIface = lw
 	if len(p.Aggregates) == 0 {
 		return nil, false, nil
 	}
@@ -13213,6 +14356,37 @@ func tryBuildParallelAggregateScan(
 		}
 	}
 
+	// The row source, resolved only now that the aggregate shape is admitted: a
+	// labelled leaf's bitmap is CLONED when it is obtained, so a shape that declines
+	// on its aggregates must not pay for it (the gate-cost rule of rmp #2380).
+	//
+	// A LABELLED leaf walks that label's bitmap and is gated on the label's own
+	// cardinality, exactly as in [tryBuildParallelScanProject] (#2187): a small label
+	// inside a large graph stays serial. #2187 declined it here because the workers'
+	// boxed row-at-a-time pre-projection made this path 1.6x SLOWER than the serial
+	// columnar aggregate; #2208 gave the workers the same unboxed columnar
+	// pre-projection and re-measured, and the labelled leaf now wins (see
+	// docs/benchmarks/parallel-label-scan-2026-07-26.md §3).
+	var srcWalker nodeWalkerIface = lw
+	if leafLabel != "" {
+		// Screen on the CHEAP upper bound before materialising the bitmap, for the
+		// reason [tryBuildParallelScanProject] gives (rmp #2380, #2392).
+		if lc, ok := labelSrc.(labelBounder); ok {
+			if n, _ := lc.ResolveLabelCountBound(leafLabel); n >= 0 &&
+				!useParallelScanForRows(uint64(n), bopts) {
+				parallelScanCheapDeclineCount.Add(1)
+				return nil, false, nil
+			}
+		}
+		lblWalker, card, resolved := newLabelWalker(leafLabel, labelSrc)
+		if !resolved || !useParallelScanForRows(card, bopts) {
+			return nil, false, nil
+		}
+		srcWalker = lblWalker
+	} else if !useParallelScan(walker, bopts) {
+		return nil, false, nil
+	}
+
 	// The PRE-aggregation schema for a bare full-node scan: the child AllNodesScan
 	// binds its NodeVar at column 0 (schema[NodeVar] = schemaWidth(∅) = 0). This
 	// recognizer runs BEFORE the child is built, so the caller's schema is not yet
@@ -13222,25 +14396,39 @@ func tryBuildParallelAggregateScan(
 	g := lw.g
 	nKeys := len(p.GroupBy)
 
-	// Per-worker sub-plan factory: AllNodesScan(morsel) → Project(pre-projection
-	// items), rebuilt per morsel over a per-worker walker restricted to the morsel
-	// and a per-worker buildOpts copy whose lazily-written fields are zeroed, so no
-	// two workers race on bopts.nodeResolver or a build-written map. The rebuilt
-	// items come from the SAME buildAggPreProjItems the serial path uses, so each
-	// worker's per-node key/argument values are byte-identical to serial, and each
-	// carries the SAME per-row byte ceiling both serial arms carry — see
-	// [applyWorkerAggRowBudget] for the per-worker-versus-shared decision and the
-	// resulting numeric bound (rmp #2668).
+	// Per-worker sub-plan factory: AllNodesScan(morsel) → pre-projection, built once
+	// per WORKER over a per-worker walker that the returned sub-plan re-points at
+	// each further morsel (rmp #2209), with a per-worker buildOpts copy whose
+	// lazily-written fields are zeroed, so no two workers race on
+	// bopts.nodeResolver or a build-written map. The items come from the SAME
+	// buildAggPreProjItems the serial path uses, so each worker's per-node
+	// key/argument values are byte-identical to serial.
+	//
+	// The pre-projection is the SAME one the serial build chooses (rmp #2208): the
+	// unboxed columnar [exec.ColumnarProject] from [tryBuildColumnarAggInput] when the
+	// shape qualifies — the per-worker morsel scan is a NodeIDColumnProducer, the
+	// precondition its unboxed property fillers need — and the boxed row-at-a-time
+	// exec.Project otherwise. The operator consumes the columnar one column-major.
+	// Either carries the SAME per-row byte ceiling the serial arm of the same kind
+	// carries — see [applyWorkerAggRowBudget] for the per-worker-versus-shared
+	// decision and the resulting numeric bound (rmp #2668).
 	factory := func(ids []graph.NodeID) (exec.Operator, error) {
 		wWalker := &lpgNodeWalker{g: g, morsel: ids}
 		scan := exec.NewAllNodesScan(wWalker)
 		wBopts := bopts.forWorker()
 		wItems, _ := buildAggPreProjItems(p, schemaSnap, g, params, reg, wBopts, false)
+		cp, colOK, cerr := tryBuildColumnarAggInput(p, wItems, scan, schemaSnap, g, wBopts)
+		if cerr != nil {
+			return nil, cerr
+		}
+		if colOK {
+			return &morselChunkSubplan{ColumnarProject: applyColumnarAggRowBudget(cp, wBopts), w: wWalker}, nil
+		}
 		wProj, perr := exec.NewProject(scan, wItems)
 		if perr != nil {
 			return nil, perr
 		}
-		return applyWorkerAggRowBudget(wProj, wBopts), nil
+		return &morselSubplan{Operator: applyWorkerAggRowBudget(wProj, wBopts), w: wWalker}, nil
 	}
 
 	// Validate the pre-projection builds cleanly before launching workers (surfaces
@@ -13261,20 +14449,163 @@ func tryBuildParallelAggregateScan(
 		gov = bopts.parallelGov
 	}
 	aggMB, aggEst := resultByteBudget(bopts)
-	op := exec.NewParallelAggregateScan(srcWalker, factory, nKeys, reducers, 0, gov).
+	src := withSerialPlan(srcWalker, p, walker, labelSrc, reg, params, idxMgr, procReg, bopts)
+	op := exec.NewParallelAggregateScan(src, factory, nKeys, reducers, 0, gov).
 		WithByteBudget(aggMB, aggEst)
 	parallelAggregateScanBuildCount.Add(1)
 	return op, true, nil
 }
+
+// serialPlanSource is a morsel-parallel leaf's node source together with the
+// builder of the serial plan that leaf replaces. Its SerialPlan method satisfies
+// exec's serialPlanner: at a governor budget of one worker the leaf runs that plan
+// instead of its morsel machinery, so under saturation, or on a single core, it
+// costs exactly what the serial pipeline costs (rmp #2209, #2125). Every
+// nodeWalker method the leaves use is forwarded.
+type serialPlanSource struct {
+	nodeWalkerIface
+	serial func() (exec.Operator, error)
+	// probe is the leaf's validating sub-plan build when the leaf is a
+	// ParallelScanProject, nil otherwise; see [withLeafColumns].
+	probe exec.Operator
+}
+
+// LeafColumnsAre reports whether the leaf emits exactly cols, in order; see
+// [withLeafColumns]. Without a probe it reports false.
+func (s *serialPlanSource) LeafColumnsAre(cols []string) bool {
+	return s.probe != nil && exec.EmitsExactly(s.probe, cols)
+}
+
+// SerialPlan builds the serial plan the leaf replaces.
+func (s *serialPlanSource) SerialPlan() (exec.Operator, error) { return s.serial() }
+
+// LiveOrderHint forwards the wrapped source's collection-size hint, 0 when it has
+// none.
+func (s *serialPlanSource) LiveOrderHint() int {
+	if h, ok := s.nodeWalkerIface.(interface{ LiveOrderHint() int }); ok {
+		return h.LiveOrderHint()
+	}
+	return 0
+}
+
+// withSerialPlan wraps src, the row source of a morsel-parallel leaf built for
+// node, so the leaf can run node's serial plan at a budget of one worker. The
+// serial plan is built on demand, at the leaf's Init, exactly as an engine with
+// the parallel scan disabled would build node: same walker, same label source,
+// same indexes, over a buildOpts copy that keeps no build-written state of the
+// statement's and refuses every parallel leaf, so the build cannot recurse. It
+// therefore emits node's rows in node's column layout, which is the leaf's.
+//
+// Under PROFILE the source is returned unwrapped: the parallel leaf is rendered
+// as one node whose storage accesses it counts itself (rmp #2762), and a serial
+// plan run inside it would read storage that figure does not count.
+func withSerialPlan(
+	src nodeWalkerIface,
+	node ir.LogicalPlan,
+	walker nodeWalkerIface,
+	labelSrc labelResolverIface,
+	reg expr.FunctionRegistry,
+	params map[string]expr.Value,
+	idxMgr *index.Manager,
+	procReg *procs.Registry,
+	bopts *buildOpts,
+) nodeWalkerIface {
+	if bopts == nil || bopts.profiler != nil {
+		return src
+	}
+	return &serialPlanSource{nodeWalkerIface: src, serial: func() (exec.Operator, error) {
+		sb := bopts.forWorker()
+		sb.parallelScanEnabled = false
+		return buildOperator(node, walker, labelSrc, reg, params, make(map[string]int), idxMgr, procReg, nil, sb)
+	}}
+}
+
+// leafColumnsSource is a ParallelScanProject's node source, under PROFILE, together
+// with the leaf's validating sub-plan build; see [withLeafColumns].
+type leafColumnsSource struct {
+	nodeWalkerIface
+	probe exec.Operator
+}
+
+// LeafColumnsAre reports whether the leaf emits exactly cols, in order.
+func (s *leafColumnsSource) LeafColumnsAre(cols []string) bool {
+	return exec.EmitsExactly(s.probe, cols)
+}
+
+// LiveOrderHint forwards the wrapped source's collection-size hint, 0 when it has
+// none.
+func (s *leafColumnsSource) LiveOrderHint() int {
+	if h, ok := s.nodeWalkerIface.(interface{ LiveOrderHint() int }); ok {
+		return h.LiveOrderHint()
+	}
+	return 0
+}
+
+// withLeafColumns lets a ParallelScanProject over src declare its output columns
+// (rmp #3194). The leaf emits exactly the rows of the projection it replaces, in
+// that projection's column layout, and probe is that projection built once at plan
+// time; so the leaf emits cols exactly when probe does. Declaring them lets the
+// final column passthrough over the leaf be elided as it is over the serial
+// projection: without it a query whose RETURN is the leaf's own projection paid a
+// second, identity Project per row — measured at about 4% more instructions than
+// the serial pipeline at GOMAXPROCS=1.
+//
+// src is either the [serialPlanSource] that [withSerialPlan] returned, which
+// takes the probe, or, under PROFILE, the bare walker, which is wrapped. Both
+// declare the same columns, so EXPLAIN and PROFILE render the same plan.
+func withLeafColumns(src nodeWalkerIface, probe exec.Operator) nodeWalkerIface {
+	if s, ok := src.(*serialPlanSource); ok {
+		s.probe = probe
+		return s
+	}
+	return &leafColumnsSource{nodeWalkerIface: src, probe: probe}
+}
+
+// morselSubplan is a morsel-parallel worker's sub-plan together with the walker its
+// scan leaf reads (rmp #2209). RebindMorsel re-points that walker, so the morsel
+// leaves (ParallelScanProject, ParallelAggregateScan) build the sub-plan once per
+// worker and only re-initialise it per morsel. The tree is owned by one worker
+// goroutine; it is not safe for concurrent use.
+//
+// oneRowPerNode records that the tree is an unfiltered 1:1 projection of its scan,
+// so it emits exactly one row per live morsel node; the parallel scan-project
+// leaf's inline path reports a row-count hint only then, as the serial pipeline
+// does.
+type morselSubplan struct {
+	exec.Operator
+	w             *lpgNodeWalker
+	oneRowPerNode bool
+}
+
+// EmitsOneRowPerNode reports whether the sub-plan emits exactly one row per live
+// node of its morsel.
+func (s *morselSubplan) EmitsOneRowPerNode() bool { return s.oneRowPerNode }
+
+// RebindMorsel makes the sub-plan's next Init scan ids. ids is never nil — a nil
+// morsel would mean "walk the whole graph" to lpgNodeWalker — because the morsel
+// splitter emits only non-empty slices.
+func (s *morselSubplan) RebindMorsel(ids []graph.NodeID) { s.w.morsel = ids }
+
+// morselChunkSubplan is [morselSubplan] for a columnar pre-projection: embedding
+// the *exec.ColumnarProject keeps it an exec.ChunkProducer, so the parallel
+// aggregate scan consumes it column-major (rmp #2208).
+type morselChunkSubplan struct {
+	*exec.ColumnarProject
+	w *lpgNodeWalker
+}
+
+// RebindMorsel makes the sub-plan's next Init scan ids; see
+// [morselSubplan.RebindMorsel].
+func (s *morselChunkSubplan) RebindMorsel(ids []graph.NodeID) { s.w.morsel = ids }
 
 // tryBuildAllNodesCountScan returns a [exec.AllNodesCountScan] and true when p is a
 // group-by-less count(*) / count(<scan-var>) over a bare full-node scan on the live
 // whole-graph LPG walker, and false otherwise. It is the full-node-scan counterpart
 // of [tryBuildLabelCountScan] (#2113 / #2066): it reads the maintained live-node
 // count in O(1) instead of walking every node. Unlike [tryBuildParallelCountScan]
-// it is NOT gated on the parallel threshold — it is the SERIAL count pushdown that
-// serves the bare shape below the threshold (and whenever the parallel path is
-// disabled), where the parallel reduce declines. It is bit-identical to the serial
+// it is NOT gated on the parallel threshold, and it is tried BEFORE that reduce
+// (rmp #3192): it serves the bare shape at every graph size, and the reduce is
+// reached only when this declines for the walker. It is bit-identical to the serial
 // scan because WalkNodeIDs skips tombstones, so a bare AllNodesScan emits exactly
 // LiveOrder() rows.
 //
@@ -13284,13 +14615,24 @@ func tryBuildParallelAggregateScan(
 // [tryBuildParallelCountScan] and [tryBuildParallelAggregateScan], which build
 // genuinely parallel operators.
 //
+// When the counter declines at run time — another transaction holds an
+// uncommitted create or delete — the leaf walks every live node. Above the
+// parallel threshold ([useParallelScan]) that walk is delegated to the same
+// [exec.ParallelCountScan] [tryBuildParallelCountScan] builds — same governor,
+// same serial-plan source — built lazily, only when the walk happens (rmp #3195).
+//
 // When it fires it installs the same single-column post-aggregation schema as
 // [tryBuildParallelCountScan] via [installCountAggSchema]. Every declined shape
 // leaves schema untouched.
 func tryBuildAllNodesCountScan(
 	p *ir.EagerAggregation,
 	walker nodeWalkerIface,
+	labelSrc labelResolverIface,
+	reg expr.FunctionRegistry,
+	params map[string]expr.Value,
 	schema map[string]int,
+	idxMgr *index.Manager,
+	procReg *procs.Registry,
 	bopts *buildOpts,
 ) (exec.Operator, bool) {
 	if len(p.GroupBy) != 0 || len(p.Aggregates) != 1 {
@@ -13319,7 +14661,17 @@ func tryBuildAllNodesCountScan(
 
 	installCountAggSchema(schema, agg.OutputName, bopts)
 	allNodesCountScanBuildCount.Add(1)
-	return exec.NewAllNodesCountScan(lw), true
+	op := exec.NewAllNodesCountScan(lw)
+	if useParallelScan(walker, bopts) {
+		gov := bopts.parallelGov
+		op.SetParallelWalk(func() *exec.ParallelCountScan {
+			allNodesCountParallelWalkCount.Add(1)
+			src := withSerialPlan(walker, p, walker, labelSrc, reg, params, idxMgr, procReg, bopts)
+			return exec.NewParallelCountScan(src, 0, gov)
+		})
+	}
+	claimCountStoreLeaf(bopts, op)
+	return op, true
 }
 
 // labelCountScanBuildCount counts how many times the planner has emitted the
@@ -13451,7 +14803,9 @@ func tryBuildLabelCountScan(
 
 	installCountAggSchema(schema, agg.OutputName, bopts)
 	labelCountScanBuildCount.Add(1)
-	return exec.NewLabelCountScan(scan.Label, &execLabelAdapter{labelSrc: labelSrc}), true
+	op := exec.NewLabelCountScan(scan.Label, &execLabelAdapter{labelSrc: labelSrc})
+	claimCountStoreLeaf(bopts, op)
+	return op, true
 }
 
 // buildEagerAggregation builds the physical EagerAggregation operator from the
@@ -13762,7 +15116,7 @@ func aggArgItem(
 // the plain-node branch. The returned plan answers, after its first row, which
 // of the two v resolved to; see [planBindsPlainNode].
 //
-// The evaluator recycles the binding map exactly as the gated arm of
+// The evaluator recycles the binding slots exactly as the gated arm of
 // [newAggregationEval] does: the plan is gated, the arena is nil, and the only
 // value that escapes is the row cell itself.
 func newAggregationNodeRefEval(
@@ -14129,22 +15483,26 @@ func newAggregationEval(
 		}
 		bp := newRowBindPlan(rs, bopts, g, scalarUse)
 		if bp.gated {
-			// RECYCLE THE MAP CONTAINER (rmp #2890). A heap profile of
+			// RECYCLE THE BINDING CONTAINER (rmp #2890). A heap profile of
 			// examples/26_social_scale_bench at 127c012b attributed 22.2 GiB (44.4%
 			// of the run) to this closure, ~14 GiB of it the per-row RowContext map:
-			// its make, and the group Go allocates on the first insert.
+			// its make, and the group Go allocates on the first insert. The
+			// container is positional slots since rmp #2876.
 			//
-			// evalRowPooledOwned draws the map from rowCtxPool but passes a NIL lazy
-			// arena to populateRowCtx, so every VALUE placed in the map is allocated
+			// evalRowPooledOwned draws the slots from rowCtxPool but passes a NIL lazy
+			// arena to populateRowCtx, so every VALUE placed in the slots is allocated
 			// exactly as before — independently owned. That split is what makes the
 			// recycling sound on a path whose result flows into a group key or a
 			// collect() buffer: what escapes is the evaluator's result, and the
-			// result can be a value the map holds (a pass-through column, a lazy
-			// node) but never the map itself — expr.RowContext is not an
+			// result can be a value the slots hold (a pass-through column, a lazy
+			// node) but never the slots themselves — expr.RowContext is not an
 			// expr.Value. A gated plan exists only when analyseNodeScalarUse did
-			// not bail, i.e. the expression has no subquery, comprehension,
-			// pattern, reduce or map projection, the only kinds whose evaluator
-			// could keep a reference to the RowContext past the call.
+			// not bail, i.e. the expression has no comprehension, pattern, reduce
+			// or map projection, the only kinds whose evaluator could keep a
+			// reference to the RowContext past the call. A subquery does not bail
+			// (rmp #3198): its evaluator copies the bindings it needs into a seed
+			// row, as ids ([downgradeForRow]), and keeps no reference to the
+			// RowContext or to any value in it.
 			return func(row exec.Row) (expr.Value, error) {
 				return evalRowPooledOwned(astExpr, row, bp, params, reg)
 			}
@@ -14684,7 +16042,7 @@ func buildIndexSeekOperator(
 		if err != nil || sub.Kind() != "hash" || !indexCoversNode(sub, p.Label, p.Property) {
 			continue
 		}
-		if op, ok := tryNewHashSeekGuarded(sub, seekVal, guard); ok {
+		if op, ok := tryNewHashSeekGuarded(sub, seekVal, &guard); ok {
 			schema[p.NodeVar] = schemaWidth(schema)
 			return op, nil
 		}
@@ -14720,7 +16078,10 @@ func tryBuildIndexSeekFromSelection(
 	if bopts == nil || !bopts.indexSeekEnabled {
 		return nil, false, nil
 	}
-	nodeVar, label, ok := scanLeafNodeVar(sel.Child)
+	// The leaf is a bare scan, or a multi-label conjunction over one (rmp #2207):
+	// the seek then probes the first label that has a covering index and requires
+	// every label of the conjunction of each posting.
+	nodeVar, scanLabel, extra, ok := seekLeaf(sel.Child)
 	if !ok {
 		return nil, false, nil
 	}
@@ -14728,28 +16089,54 @@ func tryBuildIndexSeekFromSelection(
 	if err != nil || seekVal == nil {
 		return nil, false, err
 	}
-	// The seek subsumes the Selection, so it has no residual value check: what it
-	// returns must be its reader's snapshot, which the guard proves after every
-	// lookup and falls back to when it cannot (rmp #2937). A guarded seek's label
-	// check is the guard's; only an unguarded build allocates the closure.
-	guard := hashSeekGuard{snap: bopts.idxSnap, label: label, key: propKey}
-	if !guard.snapshotBound() {
-		admit, canVerify := labelAdmitFn(labelSrc, label)
-		if !canVerify {
-			return nil, false, nil
-		}
-		guard.admit = admit
+	// Planner hints (rmp #2165): USING SCAN forbids the seek; USING INDEX admits
+	// only its own label and property.
+	hint, _ := bopts.hints.indexHint(nodeVar)
+	if bopts.hints.forbidsIndex(nodeVar) || (hint != nil && hint.prop != propKey) {
+		return nil, false, nil
+	}
+	// No registered index covers this Selection at the current catalog epoch: no
+	// lookup below can succeed (rmp #3099).
+	if bopts.selectionUncovered(sel, idxMgr) {
+		return nil, false, nil
+	}
+	var leaf leafLabels
+	if len(extra) > 0 {
+		leaf = leafLabels{scan: scanLabel, extra: extra}
 	}
 	// The statement's sole seek leaf is judged against the earlier statements'
 	// unflushed changes only; see [soleSeekLeaf] (rmp #3056).
 	pending := bopts.pendingIdx.forSeekFrom(sel)
-	if op, ok := tryNamedHashSeek(idxMgr, label, propKey, seekVal, guard, pending); ok {
-		schema[nodeVar] = schemaWidth(schema)
-		return op, true, nil
-	}
-	if op, ok := tryAnyHashSeek(idxMgr, label, propKey, seekVal, guard, pending); ok {
-		schema[nodeVar] = schemaWidth(schema)
-		return op, true, nil
+	for i := 0; i <= len(extra); i++ {
+		label := scanLabel
+		if i > 0 {
+			label = extra[i-1]
+		}
+		if hint != nil && hint.label != label {
+			continue
+		}
+		// The seek subsumes the Selection, so it has no residual value check: what it
+		// returns must be its reader's snapshot, which the guard proves after every
+		// lookup and falls back to when it cannot (rmp #2937). A guarded seek's label
+		// check is the guard's; only an unguarded build allocates the closure.
+		guard := hashSeekGuard{snap: bopts.idxSnap, label: label, key: propKey, leaf: leaf}
+		if !guard.snapshotBound() {
+			admit, canVerify := labelsAdmitFn(labelSrc, label, leaf)
+			if !canVerify {
+				return nil, false, nil
+			}
+			guard.admit = admit
+		}
+		if op, ok := tryNamedHashSeek(idxMgr, label, propKey, seekVal, &guard, pending); ok {
+			schema[nodeVar] = schemaWidth(schema)
+			bopts.hints.claimIndex(nodeVar, label, propKey)
+			return op, true, nil
+		}
+		if op, ok := tryAnyHashSeek(idxMgr, label, propKey, seekVal, &guard, pending); ok {
+			schema[nodeVar] = schemaWidth(schema)
+			bopts.hints.claimIndex(nodeVar, label, propKey)
+			return op, true, nil
+		}
 	}
 	return nil, false, nil
 }
@@ -14847,7 +16234,7 @@ func indexDeclaresNodeKey(sub index.Subscriber, label, propKey string) bool {
 // tryNamedHashSeek looks up the auto-named hash index for a (label,
 // propKey) pair and returns the seek operator + true when present
 // and applicable to seekVal.
-func tryNamedHashSeek(idxMgr *index.Manager, label, propKey string, seekVal expr.Value, guard hashSeekGuard, pending *pendingIndexDelta) (exec.Operator, bool) {
+func tryNamedHashSeek(idxMgr *index.Manager, label, propKey string, seekVal expr.Value, guard *hashSeekGuard, pending *pendingIndexDelta) (exec.Operator, bool) {
 	if label == "" || propKey == "" {
 		return nil, false
 	}
@@ -14870,7 +16257,7 @@ func tryNamedHashSeek(idxMgr *index.Manager, label, propKey string, seekVal expr
 // tryAnyHashSeek iterates every registered index and returns the
 // first hash index that both covers the (label, propKey) predicate and can
 // serve seekVal. It is the fallback when the named-index lookup misses.
-func tryAnyHashSeek(idxMgr *index.Manager, label, propKey string, seekVal expr.Value, guard hashSeekGuard, pending *pendingIndexDelta) (exec.Operator, bool) {
+func tryAnyHashSeek(idxMgr *index.Manager, label, propKey string, seekVal expr.Value, guard *hashSeekGuard, pending *pendingIndexDelta) (exec.Operator, bool) {
 	// See [tryNamedHashSeek]: the same decline, applied before the listing walk so
 	// a blocked coordinate costs no GetIndex calls (rmp #2814).
 	if pending.blocksNodeIndex(label, propKey) {
@@ -15090,21 +16477,24 @@ type hashSeekGuard struct {
 	admit      func(uint64) bool
 	snap       seekSnapshot
 	label, key string
+	// leaf names every label of a multi-label seek leaf (rmp #2207); the zero
+	// value means the leaf required label alone.
+	leaf leafLabels
 }
 
 // snapshotBound reports whether the seek is built for a reader at a snapshot and
 // can fall back to that snapshot's label scan.
-func (g hashSeekGuard) snapshotBound() bool {
+func (g *hashSeekGuard) snapshotBound() bool {
 	return g.snap.guarded() && g.label != "" && g.key != ""
 }
 
 // newHashSeekOp builds the seek operator with or without a residual predicate, so
 // the forms are chosen in ONE place and a future seek site cannot silently pick an
 // unguarded one (rmp #2423, rmp #2937).
-func newHashSeekOp(idx exec.HashLookup, seekVal expr.Value, guard hashSeekGuard) *exec.NodeByIndexSeek {
+func newHashSeekOp(idx exec.HashLookup, seekVal expr.Value, guard *hashSeekGuard) *exec.NodeByIndexSeek {
 	if guard.snapshotBound() {
 		return exec.NewNodeByIndexSeekAtSnapshot(idx, seekVal,
-			guard.snap.residualFor(guard.label, guard.key), guard.snap.proof, guard.snap.startTS)
+			guard.snap.residualFor(guard.label, guard.key, guard.leaf), guard.snap.proof, guard.snap.startTS)
 	}
 	if guard.admit == nil {
 		return exec.NewNodeByIndexSeek(idx, seekVal)
@@ -15115,7 +16505,7 @@ func newHashSeekOp(idx exec.HashLookup, seekVal expr.Value, guard hashSeekGuard)
 // tryNewHashSeek is [tryNewHashSeekGuarded] with a label check and no snapshot
 // proof.
 func tryNewHashSeek(sub index.Subscriber, seekVal expr.Value, admit func(uint64) bool) (*exec.NodeByIndexSeek, bool) {
-	return tryNewHashSeekGuarded(sub, seekVal, hashSeekGuard{admit: admit})
+	return tryNewHashSeekGuarded(sub, seekVal, &hashSeekGuard{admit: admit})
 }
 
 // tryNewHashSeekGuarded attempts to build a NodeByIndexSeek operator using sub as the
@@ -15128,7 +16518,7 @@ func tryNewHashSeek(sub index.Subscriber, seekVal expr.Value, admit func(uint64)
 // back to the scan+filter, which yields the same zero-row result a non-indexed
 // graph would — rather than building a seek that fails at Init with
 // [exec.ErrIndexTypeMismatch].
-func tryNewHashSeekGuarded(sub index.Subscriber, seekVal expr.Value, guard hashSeekGuard) (*exec.NodeByIndexSeek, bool) {
+func tryNewHashSeekGuarded(sub index.Subscriber, seekVal expr.Value, guard *hashSeekGuard) (*exec.NodeByIndexSeek, bool) {
 	if sl, ok := sub.(hashStringLookup); ok {
 		if seekVal.Kind() != expr.KindString {
 			return nil, false
@@ -15387,11 +16777,18 @@ func relHasHandleSlot(g *lpg.ReadView[string, float64], srcKey, dstKey string, h
 func lpgPropToExpr(pv lpg.PropertyValue) expr.Value {
 	switch pv.Kind() {
 	case lpg.PropString:
+		// A string is a string, whatever its first byte: since rmp #3186 a
+		// temporal is a PropTemporal, never a tagged string.
 		if s, ok := pv.String(); ok {
-			if v, decoded := decodeTemporalString(s); decoded {
-				return v
-			}
 			return expr.StringValue(s)
+		}
+	case lpg.PropTemporal:
+		if t, ok := pv.Temporal(); ok {
+			return temporalprop.ToExpr(t)
+		}
+	case lpg.PropPoint:
+		if p, ok := pv.Point(); ok {
+			return expr.PointValue{SRID: p.SRID, X: p.X, Y: p.Y, Z: p.Z}
 		}
 	case lpg.PropInt64:
 		if i, ok := pv.Int64(); ok {
@@ -15415,43 +16812,6 @@ func lpgPropToExpr(pv lpg.PropertyValue) expr.Value {
 		}
 	}
 	return expr.Null
-}
-
-// decodeTemporalString recognises the SOH-range tag introduced by
-// cypher/exec/temporal_literal.go and returns the matching temporal Value.
-// Returns (nil, false) when s does not start with a recognised tag byte.
-func decodeTemporalString(s string) (expr.Value, bool) {
-	if len(s) < 2 {
-		return nil, false
-	}
-	body := s[1:]
-	switch s[0] {
-	case 0x01:
-		if v, err := expr.ParseDate(body); err == nil {
-			return v, true
-		}
-	case 0x02:
-		if v, err := expr.ParseLocalDateTime(body); err == nil {
-			return v, true
-		}
-	case 0x03:
-		if v, err := expr.ParseDateTime(body); err == nil {
-			return v, true
-		}
-	case 0x04:
-		if v, err := expr.ParseLocalTime(body); err == nil {
-			return v, true
-		}
-	case 0x05:
-		if v, err := expr.ParseTime(body); err == nil {
-			return v, true
-		}
-	case 0x06:
-		if v, err := expr.ParseDuration(body); err == nil {
-			return v, true
-		}
-	}
-	return nil, false
 }
 
 // buildUnwindOperator builds the physical Unwind operator from the IR node.
@@ -15645,8 +17005,10 @@ type nodeScalarUse struct {
 	needsLabelList bool
 	needsKeyNames  bool
 	needsWholeNode bool
-	// nodeRefOnly is never set by [analyseNodeScalarUse]. The aggregation builder
-	// sets it, together with needsWholeNode, on a use it constructs for a bare
+	// nodeRefOnly is set by [analyseNodeScalarUse] for a variable read only for
+	// its identity by a subquery body (rmp #3198), whose seed row carries the id.
+	// The aggregation builder also sets it, together with needsWholeNode, on a
+	// use it constructs for a bare
 	// variable whose consumer needs a plain node binding only as a REFERENCE —
 	// the argument of count(DISTINCT x), which reads identity alone, and a
 	// grouping key that [newAggregationNodeKeyEval] materialises itself (rmp
@@ -15675,11 +17037,15 @@ func (u *nodeScalarUse) hasScalarFnNeed() bool {
 //
 // Robustness is the priority over coverage: the walk recurses only through an
 // explicit allowlist of composite expression kinds. Any kind outside that set
-// — subqueries, comprehensions, pattern expressions, reduce, map projection —
-// sets a bailout flag, which forces the caller to fall back to full eager
+// — comprehensions, pattern expressions, reduce, map projection — sets a
+// bailout flag, which forces the caller to fall back to full eager
 // materialisation for every variable. This guarantees the analysis can never
 // silently miss a non-scalar use of a node variable (which would be a
 // correctness bug); a new AST node type added later defaults to the safe path.
+//
+// An EXISTS / COUNT / COLLECT subquery is on the allowlist since rmp #3198; its
+// body is classified by [analyseSubqueryBodyUse], which still bails on the body
+// shapes that can name an outer variable without spelling it.
 //
 // The analysis must only be applied to a single read-only expression evaluated
 // inside the query's pinned visibility barrier (the WHERE predicate and the
@@ -15698,6 +17064,10 @@ func (u *nodeScalarUse) hasScalarFnNeed() bool {
 // the derived boolean ever escapes into a row, never the placeholder itself.
 func analyseNodeScalarUse(e ast.Expression) (uses map[string]*nodeScalarUse, bailout bool) {
 	uses = map[string]*nodeScalarUse{}
+	// subqIdentity collects the names a subquery body reads only for their
+	// identity (rmp #3198), true for a name a body EXPRESSION reads (a property
+	// receiver); nil until the walk meets a subquery.
+	var subqIdentity map[string]bool
 	get := func(name string) *nodeScalarUse {
 		u, ok := uses[name]
 		if !ok {
@@ -15803,14 +17173,46 @@ func analyseNodeScalarUse(e ast.Expression) (uses map[string]*nodeScalarUse, bai
 				walk(alt.Consequent)
 			}
 			walk(v.ElseExpr)
+		case *ast.ExistsSubquery, *ast.CountSubquery, *ast.CollectSubquery:
+			// rmp #3198: a subquery body is analysed rather than bailed on. See
+			// [analyseSubqueryBodyUse] for the classification.
+			if subqIdentity == nil {
+				subqIdentity = map[string]bool{}
+			}
+			if !analyseSubqueryBodyUse(v, subqIdentity, get) {
+				bailout = true
+			}
 		default:
-			// Unknown / complex kind (subquery, comprehension, pattern,
-			// reduce, map projection, or a future node type): bail to the
-			// safe eager path rather than risk missing a non-scalar use.
+			// Unknown / complex kind (comprehension, pattern, reduce, map
+			// projection, or a future node type): bail to the safe eager path
+			// rather than risk missing a non-scalar use.
 			bailout = true
 		}
 	}
 	walk(e)
+	// rmp #3198: a variable a subquery body reads only for its identity, and that
+	// nothing else in the expression needs, binds its raw node id. The seed of the
+	// subquery's inner pipeline is the id ([downgradeForRow]), so materialising the
+	// node would be pure waste. needsWholeNode stays set alongside nodeRefOnly, as
+	// the aggregation builder sets it (rmp #2732): every non-plain-node binding of
+	// the name — a relationship, a path — is still built in full, and only the
+	// plain-node branch of [populateRowCtx] honours nodeRefOnly.
+	//
+	// A name a body expression reads (`r.w`) that the outer expression ALSO
+	// needs is loaded in full rather than lazily (rmp #3202): the seed keeps a
+	// relationship such a body reads as its value, and a lazy relationship may
+	// be drawn from a pooled arena that is recycled after the row.
+	for name, inExpr := range subqIdentity {
+		u := get(name)
+		switch {
+		case !u.needsWholeNode && len(u.keys) == 0 && len(u.presenceKeys) == 0 &&
+			!u.needsLabels && !u.hasScalarFnNeed():
+			u.needsWholeNode = true
+			u.nodeRefOnly = true
+		case inExpr:
+			u.needsWholeNode = true
+		}
+	}
 	// C1 reconciliation (#1638): a key recorded BOTH as a value use (keys) and a
 	// presence use (presenceKeys) is value-needed — e.g. `r.k IS NOT NULL AND
 	// r.k > x` reads k as both. Drop every such key from presenceKeys so the two
@@ -16261,12 +17663,32 @@ func buildPathValueFromChainInfo(row exec.Row, cinfo pathChainInfo, g *lpg.ReadV
 		if step.edgeCol >= len(row) || step.dstCol >= len(row) {
 			return expr.PathValue{}, false
 		}
-		edgeIDVal, ok1 := row[step.edgeCol].(expr.IntegerValue)
-		dstIDVal, ok2 := row[step.dstCol].(expr.IntegerValue)
-		if !ok1 || !ok2 {
+		// The edge column holds a raw edge id from an Expand, or a
+		// RelationshipValue from a write operator (MergePattern,
+		// MergeRelationship, CreateRelationship), whose ID is the handle; the
+		// node column holds a NodeID or a NodeValue. The projection fast path
+		// already accepts both shapes; this general-evaluation path accepted
+		// only the raw ids, so `MERGE p = (a)-[:R]->(b) RETURN length(p)`
+		// evaluated p to its leading node (rmp #3217).
+		var edgeIDVal expr.IntegerValue
+		switch ev := row[step.edgeCol].(type) {
+		case expr.IntegerValue:
+			edgeIDVal = ev
+		case expr.RelationshipValue:
+			edgeIDVal = expr.IntegerValue(ev.ID) // the handle, as the bit pattern the Expand path carries
+		default:
 			return expr.PathValue{}, false
 		}
-		dstNode := buildNodeValueFromID(graph.NodeID(dstIDVal), g)
+		var dstID graph.NodeID
+		switch dv := row[step.dstCol].(type) {
+		case expr.IntegerValue:
+			dstID = graph.NodeID(dv)
+		case expr.NodeValue:
+			dstID = graph.NodeID(dv.ID)
+		default:
+			return expr.PathValue{}, false
+		}
+		dstNode := buildNodeValueFromID(dstID, g)
 		pathStart := nodes[len(nodes)-1].ID
 		pathEnd := dstNode.ID
 		reversed := pathHopStoredInverted(g, pathStart, pathEnd, uint64(edgeIDVal))
@@ -16419,16 +17841,16 @@ func buildRowCtx(row exec.Row, bp *rowBindPlan) expr.RowContext {
 // merely serialise a truncated property map: it also carries a reference to the
 // pinned ReadView past the query's visibility barrier.
 func buildRowCtxWithUse(row exec.Row, bp *rowBindPlan) expr.RowContext {
-	ctx := make(expr.RowContext, bp.rs.width)
-	// arena nil: this path allocates a fresh map (escaping/eager callers) and so
+	slots := make([]expr.Value, bp.rs.width)
+	// arena nil: this path allocates fresh slots (escaping/eager callers) and so
 	// must allocate fresh lazy nodes too — no reuse, no pooled lifecycle.
-	populateRowCtx(ctx, row, bp, nil)
-	return ctx
+	populateRowCtx(slots, row, bp, nil)
+	return expr.NewRowContext(bp.rowLayout(), slots)
 }
 
-// pooledRowCtx bundles a recyclable per-row RowContext map with a co-located
+// pooledRowCtx bundles recyclable per-row RowContext slots with a co-located
 // arena of reusable [expr.LazyNodeValue] structs (#1697). Both are recycled
-// together as one unit so the lazy structs share the map's single-goroutine
+// together as one unit so the lazy structs share the slots' single-goroutine
 // ownership: each pooledRowCtx is held by exactly one goroutine for the span of
 // one row's evaluation, so a struct handed out of its arena is never read or
 // written by a second goroutine. Tying the arena to the map (rather than a
@@ -16442,9 +17864,14 @@ func buildRowCtxWithUse(row exec.Row, bp *rowBindPlan) expr.RowContext {
 // relationship arena (rmp #3104) fits beside the node arena without growing the
 // unit. An earlier relationship-arena variant with int cursors grew the unit past
 // one line and cost a reproducible ~1.7% on an aggregation that binds no
-// relationship at all (#2388 measurement record).
+// relationship at all (#2388 measurement record). The slots are held behind a
+// pointer to a fixed array for the same reason: a slice header would add 16
+// bytes and push the unit past the line.
 type pooledRowCtx struct {
-	ctx     expr.RowContext              // the per-row variable bindings map
+	// buf backs the row's slots for a schema of up to rowCtxPoolMaxSchema
+	// variables. It is nil on a unit made for a wider schema, which is never
+	// pooled and whose slots [pooledRowCtx.slotsFor] allocates instead.
+	buf     *[rowCtxPoolMaxSchema]expr.Value
 	lazy    []expr.LazyNodeValue         // arena of reusable lazy node structs
 	rels    []expr.LazyRelationshipValue // arena of reusable lazy relationship structs (rmp #3104)
 	used    int32                        // cursor into lazy; reset to 0 on each acquire
@@ -16453,70 +17880,71 @@ type pooledRowCtx struct {
 
 // rowCtxPool recycles per-row [pooledRowCtx] units for the non-escaping
 // evaluation sites (the WHERE-predicate and scalar-projection closures), where
-// the map is built, passed to one [evalRow], and discarded. The aggregation
-// pre-projection recycles the map alone, without the arena
-// ([evalRowPooledOwned], rmp #2890), because its result may escape. Reusing the outer
-// map container removes the per-row map allocation that a heap profile of
-// `RETURN count(r)` flagged as a top allocator (#1575); reusing the co-located
-// lazy-node arena removes the per-row [expr.LazyNodeValue] allocation that a
-// later profile flagged as ~50% of the filter path's objects (#1697). Only the
-// map container and the arena structs are recycled — the scalar Values the
-// evaluator returns are independently owned (a scalar projection returns a
-// fresh property value, not the map nor a lazy node), so clearing and returning
-// the unit cannot recycle a value that escaped into a result row.
+// the slots are filled, passed to one [evalRow], and discarded. The aggregation
+// pre-projection recycles the slots alone, without the arena
+// ([evalRowPooledOwned], rmp #2890), because its result may escape. Reusing the
+// slots removes the per-row binding allocation that a heap profile of
+// `RETURN count(r)` flagged as a top allocator when the bindings were a map
+// (#1575); reusing the co-located lazy-node arena removes the per-row
+// [expr.LazyNodeValue] allocation that a later profile flagged as ~50% of the
+// filter path's objects (#1697). Only the slots and the arena structs are
+// recycled — the scalar Values the evaluator returns are independently owned (a
+// scalar projection returns a fresh property value, not the slots nor a lazy
+// node), so clearing and returning the unit cannot recycle a value that escaped
+// into a result row.
 //
 // Safety rests on the same gate that drives partial materialisation: a pooled
 // unit is used ONLY when scalarUse != nil, which [analyseNodeScalarUse] sets
-// only for expressions with no subquery / comprehension / pattern (it bails to
-// nil otherwise). Those bailed-out kinds are exactly the ones whose evaluator
-// could retain the RowContext (or a lazy node) beyond the call, so the gate
-// guarantees no evaluator keeps a reference to anything we are about to recycle.
-// The pooled map is sized to [rowCtxPoolCap], NOT to [rowCtxPoolMaxSchema]. That
-// distinction matters and has already misled one audit: Go sizes a map's backing for
-// the requested hint, and a hint of 8 or below occupies a single group, so a
-// one-variable query and an eight-variable query clear exactly the same physical
-// capacity. The round-3 audit read the unreachable fallback in [acquireRowCtx] as the
-// live path, concluded the pool handed out cap-16 maps, and predicted ~28 ns/row of
-// recoverable over-clearing (docs/audit-2026-07-26-streams/s05-runtime.md F3, Tier A).
-// Measured per-width in an isolated process, bucketing this pool by schema width
-// changed nothing (+0.35 % geomean, every width inside noise) — because the live
-// capacity was already the single-group size. See
+// only for expressions with no comprehension / pattern (it bails to nil
+// otherwise). Those bailed-out kinds are exactly the ones whose evaluator could
+// retain the RowContext (or a lazy node) beyond the call, so the gate guarantees
+// no evaluator keeps a reference to anything we are about to recycle. A subquery
+// is admitted (rmp #3198) because its evaluator retains neither: it copies each
+// binding into its seed row as an id ([downgradeForRow]).
+//
+// The bindings were a map until rmp #2876; they are now positional slots named
+// by the plan's [expr.RowLayout], so filling a row stores by index and clearing
+// it zeroes exactly the row's width. The history of the map's sizing is in
 // docs/benchmarks/rowctx-pool-2026-07-26.md and task #2188.
 //
-// The remaining per-row binding cost is the map machinery itself, which only
-// plan-time positional binding removes (task #2210).
-var rowCtxPool = sync.Pool{New: func() any { return &pooledRowCtx{ctx: make(expr.RowContext, rowCtxPoolCap)} }}
-
-// rowCtxPoolCap is the capacity hint for a pooled binding map: the largest hint Go
-// still serves from a single map group, so clearing it costs the same as clearing a
-// one-entry map. Widening it would make every narrow query pay to clear the extra
-// groups on every row.
-const rowCtxPoolCap = 8
+// It emits no utilisation counter: get/put counters cost +10.4 % on
+// BenchmarkRowCtxPool_Width4 (43.8 → 48.4 ns/op), a per-row cycle (rmp #3183,
+// docs/benchmarks/sync-pool-counters-2026-12-02-3183).
+var rowCtxPool = sync.Pool{New: func() any { return &pooledRowCtx{buf: new([rowCtxPoolMaxSchema]expr.Value)} }}
 
 // rowCtxPoolMaxSchema bounds which schemas use the pool: a very wide row would
-// retain an oversized map in the pool forever. Schemas wider than this allocate
-// a fresh map (the common case is 1–8 variables).
+// retain an oversized slot array in the pool forever. Schemas wider than this
+// allocate fresh slots (the common case is 1–8 variables).
 const rowCtxPoolMaxSchema = 16
 
-// acquireRowCtx returns a cleared [pooledRowCtx] sized for schemaLen, drawn from
-// rowCtxPool for small schemas and freshly allocated for wide ones. Its lazy
-// arena cursor is reset, so the first [pooledRowCtx.borrowLazy] call reuses the
-// arena's first slot. The companion [releaseRowCtx] returns it to the pool.
+// acquireRowCtx returns a [pooledRowCtx] for a schema of schemaLen variables,
+// drawn from rowCtxPool for small schemas and freshly allocated for wide ones.
+// Its lazy arena cursors are reset, so the first [pooledRowCtx.borrowLazy] call
+// reuses the arena's first slot. The companion [releaseRowCtx] returns it to the
+// pool. The slots come from [pooledRowCtx.slotsFor].
 func acquireRowCtx(schemaLen int) *pooledRowCtx {
 	if schemaLen > rowCtxPoolMaxSchema {
-		return &pooledRowCtx{ctx: make(expr.RowContext, schemaLen)}
+		return &pooledRowCtx{}
 	}
 	p, _ := rowCtxPool.Get().(*pooledRowCtx)
 	if p == nil {
 		// Unreachable while rowCtxPool.New is set — sync.Pool.Get never returns nil
-		// then — but kept so the function stays correct if New is ever removed. Note
-		// it deliberately mirrors rowCtxPoolCap, not rowCtxPoolMaxSchema: reading this
-		// branch as the live path is exactly the misreading recorded on rowCtxPool.
-		p = &pooledRowCtx{ctx: make(expr.RowContext, rowCtxPoolCap)}
+		// then — but kept so the function stays correct if New is ever removed.
+		p = &pooledRowCtx{buf: new([rowCtxPoolMaxSchema]expr.Value)}
 	}
-	clear(p.ctx)
 	p.used, p.relUsed = 0, 0
 	return p
+}
+
+// slotsFor returns width cleared slots owned by the unit: a prefix of its pooled
+// array, or a fresh slice on a unit made for a wider schema.
+func (p *pooledRowCtx) slotsFor(width int) []expr.Value {
+	if p.buf == nil {
+		return make([]expr.Value, width)
+	}
+	s := p.buf[:width]
+	clear(s)
+	return s
 }
 
 // borrowLazy returns a reusable [*expr.LazyNodeValue] from the unit's arena,
@@ -16553,22 +17981,22 @@ func (p *pooledRowCtx) borrowLazy(id uint64, res expr.NodeResolver) *expr.LazyNo
 // assignment is a stack-to-arena copy with no heap allocation, and the rebound
 // slot is field-for-field the value the constructor returns — no second
 // construction path exists to drift from it.
-func (p *pooledRowCtx) borrowLazyRel(id, startID, endID uint64, relType string, src expr.RelSource, res expr.RelationshipResolver) *expr.LazyRelationshipValue {
+func (p *pooledRowCtx) borrowLazyRel(id uint64, relType string, src expr.RelSource, res expr.RelationshipResolver) *expr.LazyRelationshipValue {
 	if int(p.relUsed) >= len(p.rels) {
 		p.rels = append(p.rels, expr.LazyRelationshipValue{})
 	}
 	v := &p.rels[p.relUsed]
 	p.relUsed++
-	*v = *expr.NewLazyRelationshipValue(id, startID, endID, relType, src, res)
+	*v = *expr.NewLazyRelationshipValue(id, relType, src, res)
 	return v
 }
 
 // releaseRowCtx returns a [pooledRowCtx] acquired from [acquireRowCtx] to the
-// pool. The caller must not retain the unit, its ctx map, or any lazy node
-// borrowed from it after this call. Units whose map bypassed the pool on
-// acquire (wide schemas) are simply dropped.
+// pool. The caller must not retain the unit, its slots, or any lazy node
+// borrowed from it after this call. Units made for a wide schema bypassed the
+// pool on acquire and are simply dropped.
 func releaseRowCtx(p *pooledRowCtx) {
-	if p == nil || len(p.ctx) > rowCtxPoolMaxSchema {
+	if p == nil || p.buf == nil {
 		return
 	}
 	rowCtxPool.Put(p)
@@ -16583,35 +18011,37 @@ func releaseRowCtx(p *pooledRowCtx) {
 // the non-escaping Filter-predicate and scalar-projection evaluation closures.
 func evalRowPooled(e ast.Expression, row exec.Row, bp *rowBindPlan, params map[string]expr.Value, reg expr.FunctionRegistry) (expr.Value, error) {
 	if !bp.gated {
-		ctx := make(expr.RowContext, bp.rs.width)
-		populateRowCtx(ctx, row, bp, nil)
-		return evalRow(bp.bopts, e, ctx, params, reg)
+		return evalRow(bp.bopts, e, buildRowCtxWithUse(row, bp), params, reg)
 	}
 	p := acquireRowCtx(bp.rs.width)
 	defer releaseRowCtx(p)
-	populateRowCtx(p.ctx, row, bp, p)
-	return evalRow(bp.bopts, e, p.ctx, params, reg)
+	slots := p.slotsFor(bp.rs.width)
+	populateRowCtx(slots, row, bp, p)
+	return evalRow(bp.bopts, e, expr.NewRowContext(bp.rowLayout(), slots), params, reg)
 }
 
 // evalRowPooledOwned is [evalRowPooled] for a GATED plan whose result may
 // escape into a result row — the aggregation pre-projection (rmp #2890). It
-// recycles only the map container: populateRowCtx receives a nil arena, so no
-// lazy node is borrowed and every value the map holds is independently
-// allocated, exactly as [buildRowCtxWithUse] allocates it. The map itself never
-// escapes (see [newAggregationEval] for the argument), so returning it to the
+// recycles only the slots: populateRowCtx receives a nil arena, so no lazy node
+// is borrowed and every value the slots hold is independently allocated,
+// exactly as [buildRowCtxWithUse] allocates it. The slots themselves never
+// escape (see [newAggregationEval] for the argument), so returning them to the
 // pool after the evaluation cannot recycle anything the result references.
 //
 // bp must be gated; an ungated plan has no non-escape guarantee for the map.
 func evalRowPooledOwned(e ast.Expression, row exec.Row, bp *rowBindPlan, params map[string]expr.Value, reg expr.FunctionRegistry) (expr.Value, error) {
 	p := acquireRowCtx(bp.rs.width)
-	populateRowCtx(p.ctx, row, bp, nil)
-	v, err := evalRow(bp.bopts, e, p.ctx, params, reg)
+	slots := p.slotsFor(bp.rs.width)
+	populateRowCtx(slots, row, bp, nil)
+	v, err := evalRow(bp.bopts, e, expr.NewRowContext(bp.rowLayout(), slots), params, reg)
 	releaseRowCtx(p)
 	return v, err
 }
 
-// populateRowCtx fills ctx (which the caller sized/cleared) with the row's
-// variable bindings. It is the shared core of [buildRowCtxWithUse] and the
+// populateRowCtx fills slots (which the caller sized to bp.rs.width and cleared)
+// with the row's variable bindings: slots[i] receives the value of the walk's
+// i-th variable, the slot [rowBindPlan.layout] names after it, and stays nil when
+// the variable is unbound. It is the shared core of [buildRowCtxWithUse] and the
 // pooled non-escaping evaluation sites.
 //
 // bp is the caller's resolved binding ladder. It carries the walk, the graph
@@ -16619,9 +18049,8 @@ func evalRowPooledOwned(e ast.Expression, row exec.Row, bp *rowBindPlan, params 
 // four separate parameters, and it answers per VARIABLE what those four were
 // asked per NAME per ROW — see cypher/rowbind.go for the resolution, why it is
 // deferred to the first row, and why that is sound. The loop below performs no
-// name lookup: every `b.kind` test is a bit test on a value the plan resolved,
-// and the only string-keyed operation left is the WRITE into ctx, which is
-// rmp #2876 and out of scope here.
+// string-keyed operation at all: every `b.kind` test is a bit test on a value
+// the plan resolved, and every write is a store by slot index (rmp #2876).
 //
 // arena, when non-nil, supplies reusable [expr.LazyNodeValue] structs from a
 // pooled-RowContext lifecycle so a node referenced only through scalar reads
@@ -16630,7 +18059,7 @@ func evalRowPooledOwned(e ast.Expression, row exec.Row, bp *rowBindPlan, params 
 // caller passes nil and gets a freshly allocated lazy node per row, preserving
 // the exact prior behaviour and escape safety. A borrowed lazy node is valid
 // only until the arena's pooledRowCtx is released and must never escape the row.
-func populateRowCtx(ctx expr.RowContext, row exec.Row, bp *rowBindPlan, arena *pooledRowCtx) {
+func populateRowCtx(slots []expr.Value, row exec.Row, bp *rowBindPlan, arena *pooledRowCtx) {
 	vars := bp.resolved()
 	bopts, g, gated := bp.bopts, bp.g, bp.gated
 	for i := range vars {
@@ -16647,19 +18076,19 @@ func populateRowCtx(ctx expr.RowContext, row exec.Row, bp *rowBindPlan, arena *p
 			// are a mask and not a single kind.
 			if k&bindPathChain != 0 {
 				if pv, ok := buildPathValueFromChainInfo(row, b.meta.chain, g, bopts); ok {
-					ctx[b.name] = pv
+					slots[i] = pv
 					continue
 				}
 			}
 			if k&bindPathVLE != 0 {
 				if pv, ok := buildPathValueFromVLEMeta(row, b.meta.path, g, bopts); ok {
-					ctx[b.name] = pv
+					slots[i] = pv
 					continue
 				}
 			}
 			if k&bindVLERel != 0 {
 				if rl, ok := buildVLERelListFromRow(row, b.meta.vleRel, g, bopts); ok {
-					ctx[b.name] = rl
+					slots[i] = rl
 					continue
 				}
 			}
@@ -16685,7 +18114,7 @@ func populateRowCtx(ctx expr.RowContext, row exec.Row, bp *rowBindPlan, arena *p
 				// `WITH a` followed by a plain Apply, edgeVarMeta[a]'s triplet
 				// positions point at the Apply-side inner columns).
 				if rv, isRel := row[colIdx].(expr.RelationshipValue); isRel {
-					ctx[b.name] = rv
+					slots[i] = rv
 					continue
 				}
 				// Presence-only relationship keys (#1638): when the analysis
@@ -16695,7 +18124,7 @@ func populateRowCtx(ctx expr.RowContext, row exec.Row, bp *rowBindPlan, arena *p
 				// check. It is nil on every ungated plan, which keeps that build
 				// byte-identical (C5).
 				if rv, ok := buildRelationshipValueFromRow(row, &b.meta.edge, g, bopts, b.use, arena); ok {
-					ctx[b.name] = rv
+					slots[i] = rv
 					continue
 				}
 			}
@@ -16710,7 +18139,7 @@ func populateRowCtx(ctx expr.RowContext, row exec.Row, bp *rowBindPlan, arena *p
 		// writes, range() arguments, list indexing, and more (Match4
 		// [4] / Aggregation6 [5] setup queries / WithSkipLimit3 [3]).
 		if b.kind&bindScalarPassThrough != 0 {
-			ctx[b.name] = row[colIdx]
+			slots[i] = row[colIdx]
 			continue
 		}
 		if gated {
@@ -16727,7 +18156,7 @@ func populateRowCtx(ctx expr.RowContext, row exec.Row, bp *rowBindPlan, arena *p
 			// through to here — so the raw cell differs from the eager upgrade
 			// only by the property and label copy the consumer does not want.
 			if use.nodeRefOnly && b.kind&bindEntityKinds == 0 {
-				ctx[b.name] = row[colIdx]
+				slots[i] = row[colIdx]
 				continue
 			}
 			// Node field-extractor (#1659: labels(n)/keys(n)/id(n)): the lazy
@@ -16737,14 +18166,14 @@ func populateRowCtx(ctx expr.RowContext, row exec.Row, bp *rowBindPlan, arena *p
 			// NodeValue carrying exactly the requested fields instead.
 			if !use.needsWholeNode && use.hasScalarFnNeed() {
 				if pv, ok := buildPartialNodeValueForFn(row[colIdx], g, use); ok {
-					ctx[b.name] = pv
+					slots[i] = pv
 					continue
 				}
 			}
-			ctx[b.name] = upgradeNodeIDToValuePartial(row[colIdx], g, use, bopts, arena)
+			slots[i] = upgradeNodeIDToValuePartial(row[colIdx], g, use, bopts, arena)
 			continue
 		}
-		ctx[b.name] = upgradeNodeIDToValue(row[colIdx], g)
+		slots[i] = upgradeNodeIDToValue(row[colIdx], g)
 	}
 }
 
@@ -17062,10 +18491,10 @@ func buildRelationshipValueFromRow(row exec.Row, meta *edgeVarInfo, g *lpg.ReadV
 			// Falls through to the eager map on every shape the gate rejects.
 			if relSrc, lazyOK := relLazyRoute(g, stKey, enKey, fwdHandle, hasByHandleEntry, relUse); lazyOK {
 				if arena != nil {
-					return arena.borrowLazyRel(uint64(edgeIDVal), storageStart, storageEnd,
+					return arena.borrowLazyRel(uint64(edgeIDVal),
 						edgeType, relSrc, lazyRelResolverFor(bopts, g)), true
 				}
-				return expr.NewLazyRelationshipValue(uint64(edgeIDVal), storageStart, storageEnd,
+				return expr.NewLazyRelationshipValue(uint64(edgeIDVal),
 					edgeType, relSrc, lazyRelResolverFor(bopts, g)), true
 			}
 			edgeProps = buildEdgeProps(g, stKey, enKey, fwdHandle, hasByHandleEntry, relUse)
@@ -17671,6 +19100,7 @@ func buildIRProjection(
 	params map[string]expr.Value,
 	reg expr.FunctionRegistry,
 	bopts *buildOpts,
+	lifted map[ast.Expression]int,
 ) (exec.Operator, error) {
 	projItems := make([]exec.ProjectionItem, len(items))
 	// Snapshot the INPUT schema before the loop mutates it. Each projection
@@ -17709,7 +19139,12 @@ func buildIRProjection(
 		exprStr := item.Expression
 
 		var evalFn func(exec.Row) (expr.Value, error)
-		if item.Expr != nil {
+		if back, isLifted := lifted[item.Expr]; isLifted {
+			// A COUNT { } / EXISTS { } item lifted into a [subqueryApply] below
+			// this projection (rmp #3197): its value is already in the input row,
+			// back columns from the end — see [liftProjectionSubqueries].
+			evalFn = liftedSubqueryRead(back)
+		} else if item.Expr != nil {
 			if v, ok := item.Expr.(*ast.Variable); ok {
 				// VLE relationship-list fast path: reconstruct a list of
 				// RelationshipValues from the flat alternating ListValue
@@ -17930,6 +19365,10 @@ func buildIRProjection(
 						capturedName := v.Name
 						capturedAlias := name
 						capturedSchema := inputSchema
+						var capturedCell *entityCell
+						if bopts.lazyEntities {
+							capturedCell = &entityCell{g: g}
+						}
 						evalFn = func(row exec.Row) (expr.Value, error) {
 							// Post-projection forward: if the input schema
 							// slot for this rel variable already carries a
@@ -18055,8 +19494,14 @@ func buildIRProjection(
 									// a slot carries its handle, the per-pair store otherwise. Reading the
 									// per-pair store unconditionally reported the coalesced
 									// value of a parallel sibling (rmp #2910).
+									if capturedCell != nil {
+										return capturedCell.setRel(edgeID, storageStart, storageEnd, edgeType, propSrc, propDst, true), nil
+									}
 									edgeProps = buildEdgeProps(capturedG, propSrc, propDst, edgeID, hasByHandleEntry, nil)
 								}
+							}
+							if capturedCell != nil {
+								return capturedCell.setRel(edgeID, storageStart, storageEnd, edgeType, "", "", false), nil
 							}
 							return expr.RelationshipValue{
 								ID:         edgeID,
@@ -18114,6 +19559,16 @@ func buildIRProjection(
 							evalFn = func(row exec.Row) (expr.Value, error) {
 								if idx < len(row) {
 									return row[idx], nil
+								}
+								return expr.Null, nil
+							}
+						} else if bopts != nil && bopts.lazyEntities && capturedG != nil {
+							// A lazy node cell (rmp #1825): the identity now, the
+							// labels and properties when the row is read.
+							cell := &entityCell{g: capturedG}
+							evalFn = func(row exec.Row) (expr.Value, error) {
+								if idx < len(row) {
+									return cell.setNode(row[idx]), nil
 								}
 								return expr.Null, nil
 							}
@@ -18254,7 +19709,10 @@ func buildIRProjection(
 				scalarUse, bail := analyseNodeScalarUseFor(bopts, capturedExpr)
 				projectsWholeNode := bail
 				for _, u := range scalarUse {
-					if u.needsWholeNode {
+					// A nodeRefOnly use is a subquery's correlation read (rmp
+					// #3198): the subquery returns its own value, never the outer
+					// binding, so the raw id it binds cannot escape into the row.
+					if u.needsWholeNode && !u.nodeRefOnly {
 						projectsWholeNode = true
 						break
 					}
@@ -18266,7 +19724,9 @@ func buildIRProjection(
 				// closure hands populateRowCtx — which is what the fusion union
 				// must be built from (#2658).
 				fusable = append(fusable, fusableProjItem{idx: i, expr: capturedExpr, use: scalarUse})
-				itemPlan := newRowBindPlan(schemaSnap, capturedBopts, capturedG, scalarUse)
+				// Keyed on the item, so an execution of a cached plan reuses the
+				// binding program an earlier one resolved (rmp #3098).
+				itemPlan := newKeyedRowBindPlan(&items[i], schemaSnap, capturedBopts, capturedG, scalarUse)
 				evalFn = func(row exec.Row) (expr.Value, error) {
 					countProjRowCtxBuild()
 					return evalRowPooled(capturedExpr, row, itemPlan, capturedParams, capturedReg)
@@ -18744,7 +20204,8 @@ func tryBuildColumnarFilterChain(
 	predFn := newRowPredicate(sel.PredicateExpr, schema, g, params, reg, bopts)
 	cpred, _ := buildColumnarPredicate(sel.PredicateExpr, schema, g, params, reg, bopts)
 	filter := exec.NewColumnarFilter(scanCP, predFn, cpred)
-	projOp, err := buildIRProjection(proj.Items, profileIntermediate(bopts, filter), schema, g, params, reg, bopts)
+	claimFused(bopts, sel, filter, walker, params)
+	projOp, err := buildIRProjection(proj.Items, profileIntermediate(bopts, filter), schema, g, params, reg, bopts, nil)
 	if err != nil {
 		return nil, false, err
 	}
@@ -18801,12 +20262,13 @@ func tryBuildColumnarExpandFilterChain(
 	// carried — collapse the whole chunk chain to row mode, measured at 4.4x the time
 	// and 1640x the allocations of the identical unlabelled query.
 	//
-	// Fusing is exactly equivalent here because a Selection whose child is an
-	// *ir.Expand has no rewrite available to it: every Selection-level rewrite in
-	// buildOperator (hash join, hash/range/key-set index seek, min-label re-anchor)
-	// requires the child to be a scan or an *ir.Apply, so the build would produce
-	// nothing but exec.NewFilter over the Expand — which is precisely what the fused
-	// ColumnarFilter replaces. predsInner holds the peeled predicates in the order
+	// Fusing is exactly equivalent here because, once the relationship index
+	// access path (rmp #2166) is ruled out below, a Selection whose child is an
+	// *ir.Expand has no rewrite available to it: every other Selection-level
+	// rewrite in buildOperator (hash join, hash/range/key-set index seek,
+	// min-label re-anchor) requires the child to be a scan or an *ir.Apply, so the
+	// build would produce nothing but exec.NewFilter over the Expand — which is
+	// precisely what the fused ColumnarFilter replaces. predsInner holds the peeled predicates in the order
 	// the stacked Filters would evaluate them: innermost first.
 	var predsInner []ast.Expression
 	var base ir.LogicalPlan = sel
@@ -18826,7 +20288,7 @@ func tryBuildColumnarExpandFilterChain(
 		// never pre-empt the swap (see [tryBuildAnchorSwap], which buildOperator would
 		// reach first were this recogniser not sitting above it).
 		if len(bopts.anchorSwap) > 0 {
-			if site, isSite := matchAnchorSite(cur); isSite && bopts.anchorSwap[site.exp] {
+			if site, isSite := matchAnchorSite(cur); isSite && bopts.anchorSwap[site.exp] != "" {
 				return nil, false, nil
 			}
 		}
@@ -18843,6 +20305,20 @@ func tryBuildColumnarExpandFilterChain(
 	}
 	scanVar, isScan := columnarScanVar(exp.Child)
 	if !isScan {
+		return nil, false, nil
+	}
+	// A planner hint on the relationship or the leaf (rmp #2165) names an access
+	// path only the Selection build serves (the relationship index paths, the
+	// leaf's seeks); the columnar chain would bypass it.
+	for _, v := range [...]string{exp.RelVar, exp.FromVar} {
+		if h, _ := bopts.hints.leafHint(v); h != nil {
+			return nil, false, nil
+		}
+	}
+	// A relationship index access path (rmp #2166) outranks the chain, as an
+	// index seek outranks the columnar node chain: it cuts cardinality where the
+	// chain removes a constant factor. The Selection build serves it (rmp #3227).
+	if relIndexPathApplies(sel, idxMgr, params, bopts) {
 		return nil, false, nil
 	}
 	// Pre-check against a hypothetical post-Expand schema that binds ONLY the two
@@ -18910,9 +20386,11 @@ func tryBuildColumnarExpandFilterChain(
 	// without this the traversal node would render "(not measured)" under PROFILE.
 	// profileIntermediateChunk hands back a ChunkProducer, so the substitution needs
 	// no type assertion and grows no branch that cannot be exercised.
+	claimFused(bopts, exp, colExp, walker, params)
 	filter := exec.NewColumnarFilter(profileIntermediateChunk(bopts, colExp),
 		chainRowPredicates(rowPreds), makeColumnarConjunctionPredicate(cpreds))
-	projOp, err := buildIRProjection(proj.Items, profileIntermediate(bopts, filter), schema, g, params, reg, bopts)
+	claimFused(bopts, sel, filter, walker, params)
+	projOp, err := buildIRProjection(proj.Items, profileIntermediate(bopts, filter), schema, g, params, reg, bopts, nil)
 	if err != nil {
 		return nil, false, err
 	}
@@ -19026,7 +20504,7 @@ func tryBuildColumnarAggSource(
 		// CARDINALITY (#2090). Columnar execution only removes a constant factor, so it
 		// must never pre-empt the swap.
 		if len(bopts.anchorSwap) > 0 {
-			if site, isSite := matchAnchorSite(cur); isSite && bopts.anchorSwap[site.exp] {
+			if site, isSite := matchAnchorSite(cur); isSite && bopts.anchorSwap[site.exp] != "" {
 				return nil, false, nil
 			}
 		}
@@ -19051,6 +20529,11 @@ func tryBuildColumnarAggSource(
 			return nil, false, nil
 		}
 		expandArm = exp
+		// The relationship index access path (rmp #2166) outranks the columnar
+		// arm; the Selection build serves it (rmp #3227).
+		if top, ok := plan.(*ir.Selection); ok && relIndexPathApplies(top, idxMgr, params, bopts) {
+			return nil, false, nil
+		}
 	}
 
 	// Pre-check against a hypothetical schema so a non-match never mutates the real
@@ -19129,6 +20612,9 @@ func tryBuildColumnarAggSource(
 				if admit := makeExpandDstLabelAdmit(labels, g); admit != nil {
 					expandExec.WithDstAdmit(admit)
 					expandDstLabelPushCount.Add(1)
+					// The expansion now applies the Selection's whole predicate, so it
+					// emits that Selection's rows and is claimed by it (rmp #2774).
+					claimFused(bopts, plan, colExp, walker, params)
 					// Nothing is left to filter: the expansion IS the source. It is
 					// returned as the subtree's operator (a [exec.ChunkOperator]), so
 					// the aggregate above still drains it column-major.
@@ -19136,6 +20622,7 @@ func tryBuildColumnarAggSource(
 				}
 			}
 		}
+		claimFused(bopts, expandArm, colExp, walker, params)
 		// Re-instrument the columnar presentation: the wrapper discarded above was
 		// measuring the row-mode Expand this chain does not run.
 		source = profileIntermediateChunk(bopts, colExp)
@@ -19164,6 +20651,8 @@ func tryBuildColumnarAggSource(
 		cpred = makeColumnarConjunctionPredicate(cpreds)
 	}
 	filter := exec.NewColumnarFilter(source, chainRowPredicates(rowPreds), cpred)
+	// The OUTERMOST fused Selection's output is this filter's output (rmp #2788).
+	claimFused(bopts, plan, filter, walker, params)
 	// The filter is an INTERMEDIATE: buildOperator's single wrap point returns the
 	// aggregation above it, never this, so it instruments itself or renders as
 	// "(not measured)" under PROFILE. Wrap preserves NodeIDColumnProducer, which
@@ -19740,7 +21229,9 @@ func newRowPredicate(predExpr ast.Expression, schema map[string]int, g *lpg.Read
 	if bail {
 		scalarUse = nil
 	}
-	bp := newRowBindPlan(rs, bopts, g, scalarUse)
+	// Keyed on the predicate, like the layout above, so an execution of a cached
+	// plan reuses the binding program an earlier one resolved (rmp #3098).
+	bp := newKeyedRowBindPlan(predExpr, rs, bopts, g, scalarUse)
 	// Typed fast path (rmp #2892): a predicate in the columnar grammar — a node
 	// property compared with a constant, a label test, an IN over constants, or
 	// a conjunction of those — is decided per row without a RowContext, a lazy
@@ -19822,7 +21313,8 @@ func buildColumnarPredicateAt(
 type typedPredKind uint8
 
 const (
-	// typedPredCompare is `node.prop op const`, op one of <, <=, >, >=, =, <>.
+	// typedPredCompare is `node.prop op const`, op one of <, <=, >, >=, =, <>, or
+	// `node.prop STARTS WITH 'const'` (rmp #2246).
 	typedPredCompare typedPredKind = iota
 	// typedPredLabel is the conjunctive label test `node:A:B`.
 	typedPredLabel
@@ -19946,6 +21438,24 @@ func parseTypedPredicate(
 				}
 			}
 			return typedPred{}, false
+		case startsWithOp:
+			// `node.prop STARTS WITH 'p'` (rmp #2246): only the property on the left,
+			// because the operator is not symmetric, and only a string constant, the
+			// one kind for which the boxed evalStringOp can return TRUE. The leaf
+			// decides only a stored string ([compareStoredScalar]); any other stored
+			// kind is undecided and the boxed predicate answers it (NULL).
+			propName, varName, nodeCol, isProp := resolve(e.Left)
+			if !isProp {
+				return typedPred{}, false
+			}
+			cv, isConst := columnarConstValue(e.Right, params, reg)
+			if !isConst {
+				return typedPred{}, false
+			}
+			if _, isStr := cv.(expr.StringValue); !isStr {
+				return typedPred{}, false
+			}
+			return typedPred{kind: typedPredCompare, varName: varName, col: nodeCol, op: startsWithOp, prop: propName, cv: cv}, true
 		default:
 			return typedPred{}, false
 		}
@@ -20454,7 +21964,9 @@ func makeColumnarComparePredicate(op, propName string, cv expr.Value, nodeCol in
 		if !valid {
 			return false, false
 		}
-		pv, present := g.NodePropertyByID(graph.NodeID(id64), propName)
+		// The unboxed read (rmp #3149): a boxed PropertyValue heap-allocates every
+		// int64/float64 decoded from the node's property stream.
+		pv, present := g.NodePropertyScalarByID(graph.NodeID(id64), propName)
 		if !present {
 			// Absent property → NULL comparison → row dropped (three-valued logic),
 			// for every comparison operator.
@@ -20470,8 +21982,10 @@ func makeColumnarComparePredicate(op, propName string, cv expr.Value, nodeCol in
 // native operators; every other pairing — cross-type numeric included, which the
 // boxed path resolves with lossy promotion, and a temporal stored as a SOH-tagged
 // string — is reported undecided. It is the single comparison core of the chunk
-// ([makeColumnarComparePredicate]) and row ([typedPred.evalRow]) evaluators.
-func compareStoredScalar(op string, pv lpg.PropertyValue, cv expr.Value) (keep, decided bool) {
+// ([makeColumnarComparePredicate]) and row ([typedPred.evalRow]) evaluators; it
+// is generic so the chunk evaluator can pass the unboxed [lpg.PropertyScalar]
+// and the row evaluator its boxed [lpg.PropertyValue] through one body.
+func compareStoredScalar[P storedScalar](op string, pv P, cv expr.Value) (keep, decided bool) {
 	switch c := cv.(type) {
 	case expr.IntegerValue:
 		if pv.Kind() != lpg.PropInt64 {
@@ -20499,10 +22013,10 @@ func compareStoredScalar(op string, pv lpg.PropertyValue, cv expr.Value) (keep, 
 		if !sok {
 			return false, false
 		}
-		// A property physically stored as a SOH-tagged string is a temporal, not
-		// text: the boxed path compares it as a temporal, so fall back.
-		if _, isTemporal := decodeTemporalString(s); isTemporal {
-			return false, false
+		if op == startsWithOp {
+			// openCypher STARTS WITH over two strings is strings.HasPrefix, the
+			// byte test evalStringOp applies (rmp #2246).
+			return strings.HasPrefix(s, string(c)), true
 		}
 		return cmpKeepOrdered(op, s, string(c)), true
 	case expr.BoolValue:
@@ -20516,6 +22030,17 @@ func compareStoredScalar(op string, pv lpg.PropertyValue, cv expr.Value) (keep, 
 		return cmpKeepOrdered(op, boolToInt64(b), boolToInt64(bool(c))), true
 	}
 	return false, false
+}
+
+// storedScalar is the read surface [compareStoredScalar] needs, satisfied by
+// both [lpg.PropertyValue] and [lpg.PropertyScalar].
+type storedScalar interface {
+	lpg.PropertyValue | lpg.PropertyScalar
+	Kind() lpg.PropertyKind
+	Int64() (int64, bool)
+	Float64() (float64, bool)
+	String() (string, bool)
+	Bool() (val, ok bool)
 }
 
 // cmpKeepOrdered returns whether `a op b` holds for the openCypher comparison op,
@@ -20645,16 +22170,15 @@ func isNonNodeVar(name string, bopts *buildOpts) bool {
 // buildScalarPropertyFiller returns the columnar [exec.ColumnFiller] for a
 // scalar-property projection `var.propName` whose receiver occupies input-row
 // column nodeCol (#1704 P2). For a row whose cell is a resolvable bare NodeID it
-// reads the raw property and routes it: a plain int64/float64/bool/non-temporal
-// string goes into the Chunk's typed column UNBOXED; everything else (temporals,
-// lists, PropTime/PropBytes, an absent property) is classified by the SAME
-// converter the row path uses so the boxed result is byte-identical.
+// reads the raw property and routes it: a plain int64/float64/bool/string goes
+// into the Chunk's typed column UNBOXED; everything else (temporals, lists,
+// PropTime/PropBytes, an absent property) is classified by the SAME converter
+// the row path uses so the boxed result is byte-identical.
 //
-// The classification mirrors [lpgPropToExpr] exactly and reuses
-// [decodeTemporalString] as the single temporal classifier: a SOH-tagged
-// temporal string is boxed to its native temporal value, a plain string stays a
-// String, and any value [lpgPropToExpr] would map to [expr.Null] (an absent
-// property, PropTime, PropBytes, a failed typed read) maps to NULL. Any row whose
+// The classification mirrors [lpgPropToExpr] exactly: a PropTemporal is boxed to
+// its native temporal value, a string stays a String, and any value
+// [lpgPropToExpr] would map to [expr.Null] (an absent property, PropTime,
+// PropBytes, a failed typed read) maps to NULL. Any row whose
 // cell is not a resolvable bare NodeID (a LazyNodeValue, an eager/deleted
 // NodeValue, a non-node integer, a NULL) falls back to the item's row-at-a-time
 // eval, which is byte-identical to the pre-change path.
@@ -20683,7 +22207,9 @@ func buildScalarPropertyFiller(nodeCol int, propName string, g *lpg.ReadView[str
 // dst column col, unboxing a plain scalar and boxing everything else via the
 // canonical [lpgPropToExpr] converter (see [buildScalarPropertyFiller]).
 func fillScalarProperty(dst *exec.Chunk, col int, g *lpg.ReadView[string, float64], id graph.NodeID, propName string) {
-	pv, present := g.NodePropertyByID(id, propName)
+	// The unboxed read (rmp #3149): a boxed PropertyValue heap-allocates every
+	// int64/float64 decoded from the node's property stream.
+	pv, present := g.NodePropertyScalarByID(id, propName)
 	if !present {
 		dst.PutNull(col) // absent property → NULL (matches lpgPropToExpr's miss → expr.Null)
 		return
@@ -20706,17 +22232,20 @@ func fillScalarProperty(dst *exec.Chunk, col int, g *lpg.ReadView[string, float6
 		}
 	case lpg.PropString:
 		if s, ok := pv.String(); ok {
-			if tv, decoded := decodeTemporalString(s); decoded {
-				dst.PutValue(col, tv) // temporal → boxed native value
-			} else {
-				dst.PutString(col, s) // plain string → unboxed
-			}
+			dst.PutString(col, s) // a string is always a string (rmp #3186)
 			return
 		}
 	}
-	// PropTime / PropBytes / PropList / a failed typed read: box via the canonical
-	// converter so the sink value is byte-identical to lpgPropToExpr.
-	dst.PutValue(col, lpgPropToExpr(pv))
+	// PropTemporal / PropTime / PropBytes / PropList, which the unboxed read reports by kind only:
+	// read the boxed value and convert it via the canonical converter so the sink
+	// value is byte-identical to lpgPropToExpr. Under a snapshot the second read
+	// observes the same version; either way it is one atomic read of the value.
+	bv, ok := g.NodePropertyByID(id, propName)
+	if !ok {
+		dst.PutNull(col)
+		return
+	}
+	dst.PutValue(col, lpgPropToExpr(bv))
 }
 
 // execLabelAdapter bridges labelResolverIface to the exec.labelResolver
@@ -20881,6 +22410,8 @@ func (e *Engine) RunInTx(ctx context.Context, query string, params map[string]ex
 // commit's instant onto it, which is what makes the caller's NEXT operation wait for
 // the frontier to reach it (rmp #2329). See [Session].
 func (e *Engine) runInTxSession(ctx context.Context, sess *lpg.Session[string, float64], query string, params map[string]expr.Value) (res *Result, err error) {
+	q := beginQuery(queryAPIRunInTx)
+	defer func() { q.end(res, err) }()
 	return e.runInTxSessionProfiled(ctx, sess, query, params, false)
 }
 
@@ -20956,7 +22487,7 @@ func (e *Engine) runInTxAttempt(ctx context.Context, sess *lpg.Session[string, f
 	// this point and there consults the registry.
 	stmtNow := time.Now()
 
-	entry, autoParams, err := e.parseAndAnalyse(query)
+	entry, autoParams, err := e.parseAndAnalyseContext(ctx, query)
 	params = mergeAutoParams(params, autoParams)
 	if err != nil {
 		return nil, err
@@ -20964,6 +22495,15 @@ func (e *Engine) runInTxAttempt(ctx context.Context, sess *lpg.Session[string, f
 	// Sema fast-path: short-circuit scope violations before opening a tx.
 	if entry.semaErr != nil {
 		return nil, entry.semaErr
+	}
+	if entry.hintErr != nil {
+		return nil, entry.hintErr
+	}
+	// CALL { … } IN TRANSACTIONS (rmp #3201) has its own driver, and neither
+	// EXPLAIN nor PROFILE of it is supported: its plan is built in three parts at
+	// three instants (see [Engine.runInTransactions]).
+	if entry.inTx != nil && (profile || entry.planMode != parser.PlanModeNone) {
+		return nil, errInTxPlanPrefix
 	}
 
 	// EXPLAIN / PROFILE prefix (rmp #2721). Diverted here — before the schema
@@ -20994,6 +22534,9 @@ func (e *Engine) runInTxAttempt(ctx context.Context, sess *lpg.Session[string, f
 	if err := checkParamTypesCached(entry, params); err != nil {
 		return nil, err
 	}
+	if entry.inTx != nil {
+		return e.runInTransactions(ctx, sess, entry, params, stmtNow)
+	}
 
 	// buf and undo are not allocated here: they ride INSIDE the mutator adapter
 	// built below (rmp #2339), which is one heap object this statement was going
@@ -21002,10 +22545,6 @@ func (e *Engine) runInTxAttempt(ctx context.Context, sess *lpg.Session[string, f
 	// inside the barrier on a pipeline error or panic (task #1282, Atomicity);
 	// both start empty, so a write that mutates nothing (or a read misrouted
 	// here) still pays nothing.
-	var (
-		buf  *exec.IndexBuffer
-		undo *undoLog
-	)
 
 	// Historical note: store-less autocommit writes used to be serialised on the
 	// engine writer mutex so they
@@ -21030,22 +22569,7 @@ func (e *Engine) runInTxAttempt(ctx context.Context, sess *lpg.Session[string, f
 	}
 	defer e.schemaGate.WeakUnlock(schemaTok)
 
-	// touched tracks the node keys this statement creates, labels, or strips a
-	// property from, so the commit-time NOT NULL existence check (#1754) re-checks
-	// only those nodes. It is allocated ONLY when the engine has at least one
-	// existence constraint active, so a workload with none records nothing and
-	// pays only this single HasAnyNotNull gate. nil ⇒ no commit-time check.
-	var touched *touchedNodes
-	if e.constraintReg != nil && e.constraintReg.HasAnyNotNull() {
-		touched = &touchedNodes{}
-	}
-	// The per-node CONSTRAINT stamp is gated SEPARATELY and more widely: a UNIQUE
-	// constraint binds a label to a property just as an existence constraint does, so
-	// both need the two substores to collide (rmp #2353, widened by rmp #2355). It is
-	// NOT gated on `touched`, because allocating that set for a UNIQUE-only schema
-	// would put the commit-time existence scan on every commit for nothing.
-	stampCon := e.constraintReg != nil &&
-		(e.constraintReg.HasAnyNotNull() || e.constraintReg.HasAnyUnique())
+	touched, stampCon := e.autocommitConstraintState()
 
 	// The WAL transaction is opened OUTSIDE the visibility barrier: BeginCtx
 	// takes the store's writer admission and must not nest under visMu. The
@@ -21054,37 +22578,13 @@ func (e *Engine) runInTxAttempt(ctx context.Context, sess *lpg.Session[string, f
 	// expires, instead of blocking on the lock for the holder's full duration
 	// (backpressure honoured at the engine↔txn seam, task #1301). The mutator
 	// adapter only captures references; no graph reads happen yet.
-	var mutator exec.GraphMutator
-	// queryReg is bound to the adapter's inline wrapper in both branches below,
-	// so the statement-frozen "now" costs no allocation of its own (rmp #2339).
-	var queryReg expr.FunctionRegistry
 	if e.store != nil {
 		walTx, err = e.store.BeginCtx(ctx)
 		if err != nil {
 			return nil, err
 		}
-		// cbuf is left nil: it is allocated lazily on the first count delta, so a
-		// bare CREATE (:N) over an edgeless graph allocates none (#2082).
-		wa := &walMutatorAdapter{g: e.g, tx: walTx, touched: touched, stampCon: stampCon, eng: e}
-		// Aim the counters, the index buffer and the undo log at the adapter's own
-		// inline stores (#2212, rmp #2339): this statement's write effects, index
-		// write-back and rollback record are all held with no allocation beyond
-		// the adapter itself.
-		wa.counters = &wa.countersStore
-		wa.buf, wa.undo = &wa.bufStore, &wa.undoStore
-		wa.conTxn = &wa.conTxnStore
-		buf, undo = wa.buf, wa.undo
-		queryReg = wa.nowReg.bind(e.reg, stmtNow)
-		mutator = wa
-	} else {
-		la := &lpgMutatorAdapter{g: e.g, touched: touched, stampCon: stampCon, eng: e}
-		la.counters = &la.countersStore // see the walMutatorAdapter branch above
-		la.buf, la.undo = &la.bufStore, &la.undoStore
-		la.conTxn = &la.conTxnStore
-		buf, undo = la.buf, la.undo
-		queryReg = la.nowReg.bind(e.reg, stmtNow)
-		mutator = la
 	}
+	mutator, buf, undo, queryReg := e.newAutocommitMutator(walTx, touched, stampCon, stmtNow)
 
 	// THE SHARED BRACKET (rmp #2320): concurrent autocommit statements overlap and
 	// are serialised only by the per-object latches guarding each version-chain
@@ -21119,7 +22619,7 @@ func (e *Engine) runInTxAttempt(ctx context.Context, sess *lpg.Session[string, f
 				return sess.ApplyVersionedCtx(ctx, apply)
 			}
 			return e.g.ApplyVersionedCtx(ctx, apply)
-		}, touched, prof)
+		}, touched, prof, newHintState(entry.hints, entry.hintJoins), nil)
 	if buildErr != nil {
 		if walTx != nil {
 			_ = walTx.Rollback()
@@ -21139,38 +22639,68 @@ func (e *Engine) runInTxAttempt(ctx context.Context, sess *lpg.Session[string, f
 	r.applyOwedReleases()
 	// An in-barrier WAL fsync failure rolls the write back (in-memory undo
 	// replayed, index buffer and WAL transaction rolled back, all under the
-	// barrier) and records walErr: report it as a failed statement rather than
+	// barrier) and records it on commitErr: report it as a failed statement rather than
 	// hand back a Result for a write that is neither visible nor durable
 	// (#1281, Durability). The Result is discarded; its ResultSet/finalizer are
 	// harmless on the now-empty graph, but close it eagerly to release promptly.
-	if r != nil && r.walErr != nil {
-		werr := r.walErr
-		_ = r.Close()
-		return nil, fmt.Errorf("cypher: commit WAL: %w", werr)
-	}
-	// A serialization conflict recorded by a primitive that could not report one
-	// (rmp #2354) rolled the write back inside the barrier; surface it rather than a
-	// Result for a write that is neither visible nor durable. Checked before the NOT
-	// NULL verdict, for the reason given on [Result.Err].
-	if r != nil && r.conflictErr != nil {
-		cErr := r.conflictErr
+	//
+	// The same holds for a serialization conflict recorded by a primitive that
+	// could not report one (rmp #2354) and for a commit-time NOT NULL existence
+	// violation (#1754): each rolled the write back inside the barrier, so the
+	// statement fails instead of returning a Result.
+	if r != nil && r.commitErr != nil {
+		cErr := r.commitFailureError()
 		_ = r.Close()
 		return nil, cErr
-	}
-	// A commit-time NOT NULL existence violation (#1754) rolled the write back
-	// inside the barrier; surface the typed violation instead of a Result for a
-	// write that is neither visible nor durable, mirroring the walErr handling.
-	if r != nil && r.notNullErr != nil {
-		nnErr := r.notNullErr
-		_ = r.Close()
-		return nil, nnErr
 	}
 	if r != nil && entry.planMode == parser.PlanModeProfile {
 		// The plan-time advisories every prefixed statement carries; see
 		// [Engine.runPlanPrefixed], which attaches them for every other prefix.
-		r.notifications = entry.notifications
+		r.notifications = withHintNotes(entry.notifications, r.notifications)
 	}
 	return r, nil
+}
+
+// autocommitConstraintState returns the commit-time constraint state an
+// autocommit write statement records: touched tracks the node keys the statement
+// creates, labels, or strips a property from, so the commit-time NOT NULL and
+// property-type checks (#1754) re-check only those nodes; it is nil when no
+// such constraint is active, so a workload with none records nothing. stampCon
+// is the per-node CONSTRAINT stamp, gated separately and more widely: a UNIQUE
+// constraint binds a label to a property just as an existence constraint does
+// (rmp #2353, #2355), but allocating touched for a UNIQUE-only schema would put
+// the commit-time existence scan on every commit for nothing.
+func (e *Engine) autocommitConstraintState() (*touchedNodes, bool) {
+	var touched *touchedNodes
+	if e.constraintReg != nil && (e.constraintReg.HasAnyNotNull() || e.constraintReg.HasAnyPropertyType()) {
+		touched = &touchedNodes{sets: e.constraintReg.HasAnyPropertyType()}
+	}
+	stampCon := e.constraintReg != nil &&
+		(e.constraintReg.HasAnyNotNull() || e.constraintReg.HasAnyUnique() || e.constraintReg.HasAnyPropertyType())
+	return touched, stampCon
+}
+
+// newAutocommitMutator builds the mutator adapter of one autocommit write
+// transaction: the WAL adapter over walTx when the engine is store-backed, the
+// in-memory adapter otherwise. The counters, the index buffer, the undo log and
+// the constraint transaction live inline in the adapter (#2212, rmp #2339), and
+// queryReg is the statement-frozen "now" bound to the adapter's inline wrapper,
+// so none of them costs an allocation of its own. The adapter only captures
+// references; no graph read happens here. cbuf is left nil: it is allocated
+// lazily on the first count delta (#2082).
+func (e *Engine) newAutocommitMutator(walTx *txn.Tx[string, float64], touched *touchedNodes, stampCon bool, stmtNow time.Time) (exec.GraphMutator, *exec.IndexBuffer, *undoLog, expr.FunctionRegistry) {
+	if e.store != nil {
+		wa := &walMutatorAdapter{g: e.g, tx: walTx, touched: touched, stampCon: stampCon, eng: e}
+		wa.counters = &wa.countersStore
+		wa.buf, wa.undo = &wa.bufStore, &wa.undoStore
+		wa.conTxn = &wa.conTxnStore
+		return wa, wa.buf, wa.undo, wa.nowReg.bind(e.reg, stmtNow)
+	}
+	la := &lpgMutatorAdapter{g: e.g, touched: touched, stampCon: stampCon, eng: e}
+	la.counters = &la.countersStore
+	la.buf, la.undo = &la.bufStore, &la.undoStore
+	la.conTxn = &la.conTxnStore
+	return la, la.buf, la.undo, la.nowReg.bind(e.reg, stmtNow)
 }
 
 // execUnderBarrier builds the physical operator tree for plan and runs the whole
@@ -21258,7 +22788,7 @@ func (e *Engine) runInTxAttempt(ctx context.Context, sess *lpg.Session[string, f
 //     end of the barrier so the WAL is fsynced FIRST and the index buffer
 //     committed (durable-then-visible, #1281), or — on a drain error or fsync
 //     failure — the undo log is replayed and the index/WAL rolled back, all
-//     inside the barrier (#1282). The caller inspects r.walErr.
+//     inside the barrier (#1282). The caller inspects r.commitErr.
 //
 //   - commit == false (explicit-tx Exec): the statement is one of several in a
 //     larger transaction owned by an [ExplicitTx]. The eager mutations are
@@ -21291,7 +22821,10 @@ func (e *Engine) execUnderBarrier(
 	applyFn func(func(lpg.WriteTx) error) error,
 	touched *touchedNodes,
 	prof *exec.Profiler,
+	hints *hintState,
+	inTx *inTxBuild,
 ) (r *Result, buildErr error) {
+	var hintNotes []Notification
 	// The bracket's own error is captured, not discarded (rmp #2306). It used to be
 	// `_ =` because the closure always returned nil and the bracket itself could not
 	// fail — every statement error travelled out through r or buildErr instead. That
@@ -21393,8 +22926,16 @@ func (e *Engine) execUnderBarrier(
 				minLabelScan: e.minLabelScanEnabled, bitmapIntersect: e.bitmapIntersectEnabled,
 				hashJoin: e.hashJoinEnabled, indexSeek: e.indexSeekEnabled,
 				pendingIdx:         mutatorIndexDelta(mutator, plan),
-				trustIndexSnapshot: e.trustIndexSnapshotForTest},
+				trustIndexSnapshot: e.trustIndexSnapshotForTest,
+				hints:              hints,
+				inTx:               inTx},
 			&evals, prof)
+		if berr == nil && hints != nil {
+			// The statement's unfulfilled USING hints (rmp #2165).
+			if hintNotes, berr = hints.outcome(e.hintsError); berr != nil {
+				_ = op.Close()
+			}
+		}
 		if berr != nil {
 			buildErr = berr
 			if commit {
@@ -21409,7 +22950,13 @@ func (e *Engine) execUnderBarrier(
 			// Autocommit: the Result owns the transaction and finalises it here.
 			// Use newWriteResult so that rollbackUnderBarrier can reseed the
 			// constraint registry's UNIQUE value-sets after an undo replay (#1342).
-			r = newWriteResult(rs, cols, buf, e.g.IndexManager(), walTx, e.maxResultRows, e.maxResultBytes, e.constraintReg, e.g)
+			maxRows, maxBytes := e.maxResultRows, e.maxResultBytes
+			if inTx != nil {
+				// A batch is bounded by what the statement's earlier batches left
+				// of the result caps (rmp #3201).
+				maxRows, maxBytes = inTx.maxRows, inTx.maxBytes
+			}
+			r = newWriteResult(rs, cols, buf, e.g.IndexManager(), walTx, maxRows, maxBytes, e.constraintReg, e.g)
 			// The transaction's deferred UNIQUE releases travel with the Result, which
 			// is what commits or drops them inside the barrier (rmp #2366).
 			if h, ok := mutator.(interface {
@@ -21433,7 +22980,19 @@ func (e *Engine) execUnderBarrier(
 			r.mvccG, r.wtx = e.g, wtx
 			r.materialize()
 			attachWriteProfile(r, op, prof)
-			r.commitUnderBarrier()
+			switch {
+			case inTx != nil && inTx.dry:
+				// The build-only batch of an IN TRANSACTIONS statement whose outer
+				// query produced no row: nothing was applied, nothing is committed.
+				r.rollbackUnderBarrier()
+			case inTx != nil:
+				// Batch applied, not yet committed: a crash here leaves the earlier
+				// batches and none of this one (rmp #3201, crash point 3).
+				crashpoint.Breakpoint("cypher.intx.batch-applied-pre-commit")
+				r.commitUnderBarrier()
+			default:
+				r.commitUnderBarrier()
+			}
 			// DROP THE HANDLE AT THE BRACKET BOUNDARY. Past this point the
 			// transaction's writeCtx is recycled, so keeping a reference would let a
 			// later path allocate through state another transaction now owns. See
@@ -21460,6 +23019,9 @@ func (e *Engine) execUnderBarrier(
 		// opened before calling us. Reported as the build error so the statement fails
 		// rather than returning a nil Result with a nil error.
 		return nil, bracketErr
+	}
+	if r != nil && len(hintNotes) > 0 {
+		r.notifications = hintNotes
 	}
 	return r, buildErr
 }
@@ -21687,6 +23249,9 @@ type lpgMutatorAdapter struct {
 	// forward traversals it plans (rmp #2883). Held inline, so a statement pays
 	// nothing for it until a live traversal begins; see [liveTopoLog].
 	liveTopo liveTopoLog
+	// written records that this statement has written a node, so a later read
+	// of a node value nested in a list or map reads its current state (rmp #3222).
+	written writtenNodes
 }
 
 // cs returns the engine's relationship count-store, or nil when the adapter has
@@ -22001,7 +23566,8 @@ func (a *lpgMutatorAdapter) AddEdgeH(src, dst string, w float64) (graph.NodeID, 
 // the bulk path took at rmp #2694 — this was the loop they both missed, the one
 // DETACH DELETE uses for the victim's INBOUND arcs.
 func (a *lpgMutatorAdapter) RemoveEdge(src, dst string) {
-	a.liveTopo.beforeAdjWrite(src) // rmp #2883: journal the Init-instant run first
+	a.liveTopo.beforeAdjWrite(src)           // rmp #2883: journal the Init-instant run first
+	enqueueEdgeRemoval(a.g, a.buf, src, dst) // rmp #2166: relationship indexes
 	present := a.g.HasEdgeAsOf(src, dst, nil)
 	r := a.rec()
 	var pre removedEdgePreimage
@@ -22071,6 +23637,7 @@ func orientHandleEndpoints(g *lpg.Graph[string, float64], src, dst string, handl
 func (a *lpgMutatorAdapter) RemoveEdgeByHandle(src, dst string, handle uint64) {
 	a.liveTopo.beforeAdjWrite(src) // rmp #2883: journal the Init-instant run first
 	src, dst = orientHandleEndpoints(a.g, src, dst, handle)
+	enqueueEdgeRemoval(a.g, a.buf, src, dst) // rmp #2166: relationship indexes
 	r := a.rec()
 	var pre removedEdgePreimage
 	if r.active() {
@@ -22097,6 +23664,7 @@ func (a *lpgMutatorAdapter) RemoveEdgeByHandle(src, dst string, handle uint64) {
 
 // SetNodeLabel attaches label to n.
 func (a *lpgMutatorAdapter) SetNodeLabel(n, label string) error {
+	a.markNodeWritten(n) // rmp #3222: later reads of nested values see this write
 	if err := lpg.CheckToken("node label", label); err != nil {
 		return err
 	}
@@ -22149,6 +23717,7 @@ func (a *lpgMutatorAdapter) SetNodeLabel(n, label string) error {
 
 // RemoveNodeLabel detaches label from n.
 func (a *lpgMutatorAdapter) RemoveNodeLabel(n, label string) error {
+	a.markNodeWritten(n) // rmp #3222: later reads of nested values see this write
 	if err := lpg.CheckToken("node label", label); err != nil {
 		return err
 	}
@@ -22233,6 +23802,7 @@ func (a *lpgMutatorAdapter) IsTombstoned(id graph.NodeID) bool {
 
 // SetNodeProperty sets the named property on n.
 func (a *lpgMutatorAdapter) SetNodeProperty(n, key string, value lpg.PropertyValue) error {
+	a.markNodeWritten(n) // rmp #3222: later reads of nested values see this write
 	if err := lpg.CheckToken("node property key", key); err != nil {
 		return err
 	}
@@ -22290,6 +23860,7 @@ func (a *lpgMutatorAdapter) SetNodeProperty(n, key string, value lpg.PropertyVal
 
 // DelNodeProperty removes the named property from n.
 func (a *lpgMutatorAdapter) DelNodeProperty(n, key string) error {
+	a.markNodeWritten(n) // rmp #3222: later reads of nested values see this write
 	if err := lpg.CheckToken("node property key", key); err != nil {
 		return err
 	}
@@ -22619,6 +24190,7 @@ func (a *lpgMutatorAdapter) EdgePropertiesAt(src, dst string, idx int64) map[str
 	return a.g.EdgePropertiesAtAsOf(src, dst, idx, nil)
 }
 func (a *lpgMutatorAdapter) RemoveEdgeInstance(src, dst string, idx int64) {
+	enqueueEdgeRemoval(a.g, a.buf, src, dst)    // rmp #2166: relationship indexes
 	a.liveTopo.beforeAdjWrite(src)              // rmp #2883: journal the Init-instant run first
 	_ = a.w().RemoveEdgeInstance(src, dst, idx) // rmp #2947: the adapter carries its statement's transaction, so the direct-write refusal, the only error, cannot occur; [exec.GraphMutator] returns nothing.
 }
@@ -22636,7 +24208,8 @@ func (a *lpgMutatorAdapter) SetEdgeLabelByHandle(src, dst string, handle uint64,
 	if err := lpg.CheckToken("relationship type", label); err != nil {
 		return err
 	}
-	a.liveTopo.beforeAdjWrite(src) // rmp #2883: journal the Init-instant run first
+	a.liveTopo.beforeAdjWrite(src)                // rmp #2883: journal the Init-instant run first
+	enqueueEdgeTyped(a.g, a.buf, src, dst, label) // rmp #2166: relationship indexes
 	if err := a.w().SetEdgeLabelByHandle(src, dst, handle, label); err != nil {
 		return err
 	}
@@ -22709,7 +24282,8 @@ func (a *lpgMutatorAdapter) EdgePropertiesByHandle(src, dst string, handle uint6
 	return a.g.EdgePropertiesByHandleAsOf(src, dst, handle, nil)
 }
 func (a *lpgMutatorAdapter) RemoveEdgeInstanceByHandle(src, dst string, handle uint64) error {
-	a.liveTopo.beforeAdjWrite(src) // rmp #2883: journal the Init-instant run first
+	a.liveTopo.beforeAdjWrite(src)           // rmp #2883: journal the Init-instant run first
+	enqueueEdgeRemoval(a.g, a.buf, src, dst) // rmp #2166: relationship indexes
 	// The adapter carries its statement's transaction, so the direct-write
 	// refusal cannot occur (rmp #2947); the error is lpg.ErrEdgeHandleNotFound
 	// for a handle no slot of the pair carries (rmp #3137).
@@ -22803,6 +24377,9 @@ func (a *lpgMutatorAdapter) RemoveAllEdgesFrom(n string) {
 	r := a.rec()
 	// Snapshot outgoing neighbours for undo recording and side-effect counting.
 	outgoing := a.OutNeighbours(n)
+	for _, dst := range outgoing {
+		enqueueEdgeRemoval(a.g, a.buf, n, dst) // rmp #2166: relationship indexes
+	}
 	// Pre-images are captured BEFORE the removal (it clears the per-pair
 	// surfaces they describe) but journalled only AFTER it, and only if it
 	// applied — see [lpg.WriteView.RemoveAllEdgesFrom] and
@@ -22895,6 +24472,9 @@ const walkPoolMaxCap = 1 << 20
 
 // walkIDPool recycles the NodeID buffers [walkMutatorNodeIDs] collects a Mapper
 // walk into. It holds *[]graph.NodeID so a Put does not allocate.
+//
+// It emits no utilisation counter: get/put counters cost +2.1 % on
+// BenchmarkPoolSite_WalkMutatorNodeIDs (1.089 → 1.112 µs/op, n=10) (rmp #3183).
 var walkIDPool = sync.Pool{New: func() any { return new([]graph.NodeID) }}
 
 // getWalkIDs returns an empty pooled id buffer with capacity for at least n ids.
@@ -23027,6 +24607,25 @@ type walMutatorAdapter struct {
 	// forward traversals it plans (rmp #2883). Held inline, so a statement pays
 	// nothing for it until a live traversal begins; see [liveTopoLog].
 	liveTopo liveTopoLog
+	// written records that this statement has written a node, so a later read
+	// of a node value nested in a list or map reads its current state (rmp #3222).
+	written writtenNodes
+}
+
+// writtenNodeSet implements writtenNodeSource.
+func (a *lpgMutatorAdapter) writtenNodeSet() *writtenNodes { return &a.written }
+
+// writtenNodeSet implements writtenNodeSource.
+func (a *walMutatorAdapter) writtenNodeSet() *writtenNodes { return &a.written }
+
+// markNodeWritten records that this statement wrote a node.
+func (a *lpgMutatorAdapter) markNodeWritten(string) {
+	a.written.mark()
+}
+
+// markNodeWritten records that this statement wrote a node.
+func (a *walMutatorAdapter) markNodeWritten(string) {
+	a.written.mark()
 }
 
 // constraintReg mirrors [lpgMutatorAdapter.constraintReg].
@@ -23370,7 +24969,8 @@ func (a *walMutatorAdapter) AddEdgeH(src, dst string, w float64) (graph.NodeID, 
 // disconnected, so re-creating an edge between the same endpoints does not
 // resurrect the deleted relationship's type or properties.
 func (a *walMutatorAdapter) RemoveEdge(src, dst string) {
-	a.liveTopo.beforeAdjWrite(src) // rmp #2883: journal the Init-instant run first
+	a.liveTopo.beforeAdjWrite(src)           // rmp #2883: journal the Init-instant run first
+	enqueueEdgeRemoval(a.g, a.buf, src, dst) // rmp #2166: relationship indexes
 	present := a.g.HasEdgeAsOf(src, dst, nil)
 	r := a.rec()
 	var pre removedEdgePreimage
@@ -23443,6 +25043,7 @@ func (a *walMutatorAdapter) RemoveEdge(src, dst string) {
 func (a *walMutatorAdapter) RemoveEdgeByHandle(src, dst string, handle uint64) {
 	a.liveTopo.beforeAdjWrite(src) // rmp #2883: journal the Init-instant run first
 	src, dst = orientHandleEndpoints(a.g, src, dst, handle)
+	enqueueEdgeRemoval(a.g, a.buf, src, dst) // rmp #2166: relationship indexes
 	r := a.rec()
 	var pre removedEdgePreimage
 	if r.active() {
@@ -23478,6 +25079,7 @@ func (a *walMutatorAdapter) RemoveEdgeByHandle(src, dst string, handle uint64) {
 
 // SetNodeLabel attaches label to n.
 func (a *walMutatorAdapter) SetNodeLabel(n, label string) error {
+	a.markNodeWritten(n) // rmp #3222: later reads of nested values see this write
 	// REJECT AT THE API, BACKSTOP AT THE ENCODER (rmp #2747). A label too long
 	// for the uint16 length prefix its WAL frame reserves is refused HERE, before
 	// the in-memory write, against [txn]'s single definition of the bound.
@@ -23556,6 +25158,7 @@ func (a *walMutatorAdapter) SetNodeLabel(n, label string) error {
 
 // RemoveNodeLabel detaches label from n.
 func (a *walMutatorAdapter) RemoveNodeLabel(n, label string) error {
+	a.markNodeWritten(n) // rmp #3222: later reads of nested values see this write
 	if err := txn.CheckSchemaField("node label", label); err != nil {
 		return err
 	}
@@ -23652,6 +25255,7 @@ func (a *walMutatorAdapter) IsTombstoned(id graph.NodeID) bool {
 
 // SetNodeProperty sets the named property on n.
 func (a *walMutatorAdapter) SetNodeProperty(n, key string, value lpg.PropertyValue) error {
+	a.markNodeWritten(n) // rmp #3222: later reads of nested values see this write
 	// Reject at the API, backstop at the encoder — see
 	// [walMutatorAdapter.SetNodeLabel] (rmp #2747). The uint16-prefixed field
 	// here is the property KEY; the value is uint32-prefixed and bounded at the
@@ -23717,6 +25321,7 @@ func (a *walMutatorAdapter) SetNodeProperty(n, key string, value lpg.PropertyVal
 
 // DelNodeProperty removes the named property from n.
 func (a *walMutatorAdapter) DelNodeProperty(n, key string) error {
+	a.markNodeWritten(n) // rmp #3222: later reads of nested values see this write
 	if err := txn.CheckSchemaField("node property key", key); err != nil {
 		return err
 	}
@@ -24100,7 +25705,8 @@ func (a *walMutatorAdapter) SetEdgeLabelByHandle(src, dst string, handle uint64,
 	if err := txn.CheckSchemaField("relationship type", label); err != nil {
 		return err
 	}
-	a.liveTopo.beforeAdjWrite(src) // rmp #2883: journal the Init-instant run first
+	a.liveTopo.beforeAdjWrite(src)                // rmp #2883: journal the Init-instant run first
+	enqueueEdgeTyped(a.g, a.buf, src, dst, label) // rmp #2166: relationship indexes
 	mark, counted := a.effectMark()
 	if err := a.w().SetEdgeLabelByHandle(src, dst, handle, label); err != nil {
 		return err
@@ -24195,7 +25801,8 @@ func (a *walMutatorAdapter) EdgePropertiesByHandle(src, dst string, handle uint6
 	return a.g.EdgePropertiesByHandleAsOf(src, dst, handle, nil)
 }
 func (a *walMutatorAdapter) RemoveEdgeInstanceByHandle(src, dst string, handle uint64) error {
-	a.liveTopo.beforeAdjWrite(src) // rmp #2883: journal the Init-instant run first
+	a.liveTopo.beforeAdjWrite(src)           // rmp #2883: journal the Init-instant run first
+	enqueueEdgeRemoval(a.g, a.buf, src, dst) // rmp #2166: relationship indexes
 	mark, counted := a.effectMark()
 	// The adapter carries its statement's transaction, so the direct-write
 	// refusal cannot occur (rmp #2947); the error is lpg.ErrEdgeHandleNotFound
@@ -24279,6 +25886,9 @@ func (a *walMutatorAdapter) RemoveAllEdgesFrom(n string) {
 	// Snapshot outgoing neighbours for undo recording, WAL emission, and
 	// side-effect counting before the bulk removal clears the adjacency.
 	outgoing := a.OutNeighbours(n)
+	for _, dst := range outgoing {
+		enqueueEdgeRemoval(a.g, a.buf, n, dst) // rmp #2166: relationship indexes
+	}
 	// Pre-images are captured BEFORE the removal (it clears the per-pair
 	// surfaces they describe) but journalled only AFTER it, and only if it
 	// applied — see [lpg.WriteView.RemoveAllEdgesFrom] and

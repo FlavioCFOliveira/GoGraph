@@ -126,10 +126,11 @@ func buildStringKeyed(t *testing.T, label, propKey string) any {
 // GoGraph identifies a node by a caller-supplied key of type N, interned by
 // graph.Mapper into a dense NodeID. Cypher's CREATE has no caller-supplied
 // key, so cypher/exec.CreateNode synthesises one — `__cx_` followed by a hex
-// counter — and graph/mapper.go internSlowHook stores that string TWICE per
-// node: once as the key of the shard's forward map and once in its reverse
-// slice. The key is never visible to a Cypher caller; CreateNode's own
-// documentation says so.
+// counter — and graph.Mapper stores that string once per node, in its shard's
+// reverse slots, with a key index of intra indices pointing at it (rmp #2404:
+// until then a forward map held a second copy, and this probe read 93.13 bytes
+// per node against 47.84 after). The key is never visible to a Cypher caller;
+// CreateNode's own documentation says so.
 //
 // Neo4j and Memgraph both identify a node by a dense integer and have no
 // equivalent structure, so this is a cost GoGraph pays and they do not.

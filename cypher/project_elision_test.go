@@ -217,3 +217,65 @@ func keysOf(m map[string]any) []string {
 	sort.Strings(ks)
 	return ks
 }
+
+// TestProjectElision_OverParallelScanProject pins rmp #3194: a ParallelScanProject
+// declares the columns of the projection it replaces, so the final column
+// passthrough over it is elided exactly as it is over that serial projection —
+// under EXPLAIN and PROFILE alike — and the rows are those of the serial engine.
+// Before the fix the parallel plan carried a second, identity Project per row.
+func TestProjectElision_OverParallelScanProject(t *testing.T) {
+	t.Parallel()
+	const n = 300
+	par := seedPeopleWithOptions(t, n, 7, &EngineOptions{ParallelScanThreshold: 1})
+	ser := NewEngineWithOptions(par.g, EngineOptions{DisableParallelScan: true})
+
+	const q = "MATCH (n:P) RETURN n.age + 1 AS a"
+	explain := explainOK(t, par, q)
+	profile, err := par.Profile(context.Background(), q, nil)
+	if err != nil {
+		t.Fatalf("Profile(%q): %v", q, err)
+	}
+	for name, plan := range map[string]string{"EXPLAIN": explain, "PROFILE": profile} {
+		if got := countOperator(plan, "ParallelScanProject"); got != 1 {
+			t.Fatalf("%s: want the parallel leaf, got %d:\n%s", name, got, plan)
+		}
+		if got := countOperator(plan, "Project"); got != 0 {
+			t.Errorf("%s: want the passthrough over the leaf elided, got %d Project:\n%s", name, got, plan)
+		}
+	}
+
+	parCols, parRows := runCollect(t, par, q)
+	serCols, serRows := runCollect(t, ser, q)
+	if !slices.Equal(parCols, serCols) || !slices.Equal(parCols, []string{"a"}) {
+		t.Fatalf("columns = %v (serial %v), want [a]", parCols, serCols)
+	}
+	if len(parRows) != n {
+		t.Fatalf("got %d rows, want %d", len(parRows), n)
+	}
+	if got, want := sortedColumn(parRows, "a"), sortedColumn(serRows, "a"); !slices.Equal(got, want) {
+		t.Fatalf("parallel values differ from serial:\n%v\n%v", got, want)
+	}
+
+	// A RETURN that reorders the leaf's columns keeps its passthrough, and narrows
+	// the row to what it names.
+	const q2 = "MATCH (n:P) RETURN n.name AS nm, n.age AS a"
+	cols, rows := runCollect(t, par, q2)
+	if !slices.Equal(cols, []string{"nm", "a"}) || len(rows) != n {
+		t.Fatalf("%s: columns %v, %d rows; want [nm a], %d", q2, cols, len(rows), n)
+	}
+	for i, rec := range rows {
+		if len(rec) != 2 {
+			t.Fatalf("%s: row %d has %d columns %v", q2, i, len(rec), keysOf(rec))
+		}
+	}
+}
+
+// sortedColumn returns col's values across rows, rendered and sorted.
+func sortedColumn(rows []map[string]any, col string) []string {
+	out := make([]string, 0, len(rows))
+	for _, rec := range rows {
+		out = append(out, fmt.Sprint(rec[col]))
+	}
+	sort.Strings(out)
+	return out
+}

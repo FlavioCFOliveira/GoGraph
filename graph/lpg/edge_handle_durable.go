@@ -126,6 +126,9 @@ func (g *Graph[N, W]) HasEdgeHandleAsOf(src, dst N, handle uint64, s *Snapshot) 
 // uncommitted entry, refuse it with a [*mvcc.Conflict] that dooms that
 // transaction instead.
 func (g *Graph[N, W]) AddEdgeHIfAbsent(src, dst N, w W, handle uint64) (inserted bool, err error) {
+	if err := g.refuseIndexedRawEdgeWrite(); err != nil {
+		return false, err
+	}
 	err = g.direct(func(tx *writeCtx) error {
 		var e error
 		inserted, e = g.addEdgeHIfAbsentInfo(src, dst, w, handle, tx)
@@ -548,6 +551,9 @@ func (col *edgePropColumn) denseValid(slot int) bool {
 // transaction holds an uncommitted write on the instance's per-handle types. The refusal is retryable. See
 // [ErrDirectWriteConflict].
 func (g *Graph[N, W]) SetEdgeLabelByHandleID(srcID, dstID graph.NodeID, handle uint64, name string) error {
+	if err := g.refuseIndexedRawEdgeWrite(); err != nil {
+		return err
+	}
 	if err := CheckToken("relationship type", name); err != nil {
 		return err
 	}
@@ -631,6 +637,9 @@ func (g *Graph[N, W]) setEdgeLabelByHandleIDRaw(srcID, dstID graph.NodeID, handl
 // transaction holds an uncommitted write on srcID's adjacency entry. The
 // refusal is retryable. See [ErrDirectWriteConflict].
 func (g *Graph[N, W]) SetEdgePropertyByHandleID(srcID, dstID graph.NodeID, handle uint64, key string, value PropertyValue) error {
+	if err := g.refuseIndexedRawEdgeWrite(); err != nil {
+		return err
+	}
 	if err := CheckToken("property key", key); err != nil {
 		return err
 	}
@@ -671,6 +680,9 @@ func (g *Graph[N, W]) setEdgePropertyByHandleIDInfo(srcID, dstID graph.NodeID, h
 // transaction holds an uncommitted write on srcID's adjacency entry. The
 // refusal is retryable. See [ErrDirectWriteConflict].
 func (g *Graph[N, W]) DelEdgePropertyByHandleID(srcID, dstID graph.NodeID, handle uint64, key string) error {
+	if err := g.refuseIndexedRawEdgeWrite(); err != nil {
+		return err
+	}
 	if err := CheckToken("property key", key); err != nil {
 		return err
 	}

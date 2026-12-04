@@ -9,9 +9,12 @@ import "github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 // counter, a live-connection gauge, a live-transaction gauge, and an
 // abnormally-abandoned-transaction counter.
 //
-// Gauges as paired counters. The internal/metrics [metrics.Backend] interface
-// exposes only IncCounter (a monotonic, non-decrementing counter) and
-// ObserveLatency — it has no decrementable gauge primitive. The two quantities
+// Gauges as paired counters. When these series were added, the internal/metrics
+// [metrics.Backend] interface exposed only IncCounter (a monotonic,
+// non-decrementing counter) and ObserveLatency — it had no decrementable gauge
+// primitive. It has SetGauge now, and the connection-slot occupancy is published
+// as a real gauge (failure_metrics.go); these pairs are kept because they are
+// already published and remain the exact per-event record. The two quantities
 // that are conceptually gauges (the number of live connections and the number
 // of open transactions) are therefore each emitted as a pair of monotonic
 // counters, and the live value is the derivation

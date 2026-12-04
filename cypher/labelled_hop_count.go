@@ -126,7 +126,7 @@ func recogniseLabelledHopPattern(pat *ast.Pattern, where *ast.Where, row expr.Ro
 	if anchor.Variable == nil || len(anchor.Labels) != 0 || anchor.Properties != nil {
 		return nil, false
 	}
-	if _, bound := row[*anchor.Variable]; !bound {
+	if _, bound := row.Get(*anchor.Variable); !bound {
 		return nil, false
 	}
 
@@ -155,7 +155,7 @@ func recogniseLabelledHopPattern(pat *ast.Pattern, where *ast.Where, row expr.Ro
 		return nil, false
 	}
 	if far.Variable != nil {
-		if _, bound := row[*far.Variable]; bound {
+		if _, bound := row.Get(*far.Variable); bound {
 			return nil, false
 		}
 	}
@@ -183,7 +183,7 @@ func (s *labelledHopShape) count(g *lpg.ReadView[string, float64], row expr.RowC
 	if g == nil {
 		return 0, false
 	}
-	v, present := row[s.anchorVar]
+	v, present := row.Get(s.anchorVar)
 	if !present {
 		return 0, false
 	}

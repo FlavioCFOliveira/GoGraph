@@ -194,9 +194,9 @@ func compatPrunePair[N comparable, W any](c *compatReplay, g *lpg.Graph[N, W], s
 		return
 	}
 	m := g.AdjList().Mapper()
-	s, okS := m.Resolve(src)
-	d, okD := m.Resolve(dst)
-	if !okS || !okD || !g.AdjList().HasEdge(s, d) {
+	_, okS := m.Resolve(src)
+	_, okD := m.Resolve(dst)
+	if !okS || !okD || !g.AdjList().HasEdgeByID(src, dst) {
 		delete(c.pairProps, [2]graph.NodeID{src, dst})
 	}
 }
@@ -209,10 +209,11 @@ func compatPrunePair[N comparable, W any](c *compatReplay, g *lpg.Graph[N, W], s
 //
 //   - A per-pair OpSetEdgeProperty or OpDelEdgeProperty writes only the slots
 //     of the pair whose record bit is clear (done).
-//   - An OpSetEdgeLabelByHandle or OpSetEdgePropertyByHandle for a slot whose
-//     bit is clear first clears the slot's cells and sets the bit; the frame is
-//     then applied as usual (not done).
-func compatBefore[N comparable, W any](c *compatReplay, g *lpg.Graph[N, W], kind txn.OpKind, src, dst N, rest []byte) (done, ok bool) {
+//   - An OpSetEdgeLabelByHandle, OpSetEdgePropertyByHandle or
+//     OpSetEdgePropertiesByHandle for a slot whose bit is clear first clears the
+//     slot's cells and sets the bit; the frame is then applied as usual (not
+//     done).
+func compatBefore[N comparable, W any](c *compatReplay, g *lpg.Graph[N, W], kind txn.OpKind, src, dst N, rest []byte, legacyTags bool) (done, ok bool) {
 	m := g.AdjList().Mapper()
 	switch kind {
 	case txn.OpSetEdgeProperty, txn.OpDelEdgeProperty:
@@ -222,7 +223,7 @@ func compatBefore[N comparable, W any](c *compatReplay, g *lpg.Graph[N, W], kind
 		}
 		var val lpg.PropertyValue
 		if kind == txn.OpSetEdgeProperty {
-			v, _, err := decodeRecoveryPropertyValue(body)
+			v, _, err := decodeReplayPropertyValue(body, legacyTags)
 			if err != nil {
 				return true, false
 			}
@@ -242,11 +243,11 @@ func compatBefore[N comparable, W any](c *compatReplay, g *lpg.Graph[N, W], kind
 		metrics.IncCounter("store.recovery.preAMigration.perPairFrames", 1)
 		if del {
 			c.forgetPairProperty(srcID, dstID, key)
-		} else if g.AdjList().HasEdge(src, dst) {
+		} else if g.AdjList().HasEdgeByID(srcID, dstID) {
 			c.observePairProperty(srcID, dstID, key, val)
 		}
 		return true, true
-	case txn.OpSetEdgeLabelByHandle, txn.OpSetEdgePropertyByHandle:
+	case txn.OpSetEdgeLabelByHandle, txn.OpSetEdgePropertyByHandle, txn.OpSetEdgePropertiesByHandle:
 		handle, okH := compatByHandleHandle(kind, rest)
 		if !okH {
 			return false, false // the usual apply refuses the body
@@ -308,10 +309,15 @@ func compatKey(rest []byte) (key string, body []byte, ok bool) {
 	return string(rest[:n]), rest[n:], true
 }
 
-// compatByHandleHandle returns the stable handle an OpSetEdgeLabelByHandle or
-// OpSetEdgePropertyByHandle body names, decoding it exactly as
-// [applySetEdgeLabelByHandle] and [applySetEdgePropertyByHandle] do.
+// compatByHandleHandle returns the stable handle an OpSetEdgeLabelByHandle,
+// OpSetEdgePropertyByHandle or OpSetEdgePropertiesByHandle body names, decoding
+// it exactly as [applySetEdgeLabelByHandle], [applySetEdgePropertyByHandle] and
+// [applySetEdgePropertiesByHandle] do.
 func compatByHandleHandle(kind txn.OpKind, rest []byte) (uint64, bool) {
+	if kind == txn.OpSetEdgePropertiesByHandle {
+		handle, _, ok := decodeEdgePropertiesByHandle(rest, false, nil)
+		return handle, ok
+	}
 	_, body, ok := compatKey(rest)
 	if !ok {
 		return 0, false

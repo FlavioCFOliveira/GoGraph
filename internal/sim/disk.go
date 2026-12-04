@@ -145,6 +145,18 @@ var _ walFile = (*SimFileHandle)(nil)
 //	                worked, which would have made a "retry once before poisoning"
 //	                optimisation look safe under simulation.
 //
+//	OpenFile flags  MODELLED since rmp #2546. os.O_CREATE|os.O_EXCL on an
+//	                existing path fails with fs.ErrExist (open(2) EEXIST), and a
+//	                Write through a handle opened with neither os.O_WRONLY nor
+//	                os.O_RDWR fails with EBADF in an *fs.PathError, the error
+//	                os.File.Write returns for an O_RDONLY descriptor. Both used
+//	                to succeed, so a "did a previous crash leave this behind"
+//	                guard built on O_EXCL, or a write through a read-only
+//	                handle, would have passed under simulation and failed on a
+//	                real disk. NOT MODELLED: Read through a write-only handle and
+//	                Truncate through a read-only one, whose errno differs by
+//	                platform.
+//
 //	DirSync         FIXED (rmp #2537), and NARROWER THAN REALITY in the safe
 //	                direction. It could not FAIL: the body ended in an
 //	                unconditional return nil while its sibling ParentDirSync
@@ -399,6 +411,15 @@ type SimDisk struct {
 	// [SimDisk.ArmSyncFaultAt].
 	syncGate   *SyncGate
 	syncGateAt int64
+	// dirSyncGate, when non-nil, is a ONE-SHOT rendezvous armed by
+	// [SimDisk.ArmDirSyncGateForPath] on the next SUCCESSFUL [SimDisk.DirSync]
+	// of dirSyncGatePath. It parks the caller AFTER the directory fsync has made
+	// its dirents durable, with d.mu released, so a scenario can crash the host
+	// in the window between the snapshot publish's staging fsync and its renames
+	// — a window no [SimDisk.ArmSyncGateAt] ordinal reaches, because the renames
+	// and the directory fsyncs issue no file Sync (rmp #3064).
+	dirSyncGate     *SyncGate
+	dirSyncGatePath string
 	// hostCrashGen counts [SimDisk.CrashHost] calls. A Sync captures it when the
 	// fsync is ISSUED and re-checks it when the fsync COMPLETES: a host crash
 	// landing in that window — which is exactly what [SimDisk.ArmSyncGateAt]
@@ -1301,7 +1322,11 @@ func (d *SimDisk) wouldExceedLocked(oldLen, newLen int64) bool {
 // zero otherwise. When os.O_TRUNC is set the file's contents are discarded. It
 // returns an error wrapping fs.ErrNotExist when the file is absent and
 // os.O_CREATE is not set, and one wrapping fs.ErrExist when os.O_CREATE and
-// os.O_EXCL are both set and the file exists.
+// os.O_EXCL are both set and the file exists — the open(2) EEXIST case.
+//
+// The access mode is honoured for writes: a handle opened with neither
+// os.O_WRONLY nor os.O_RDWR (that is, os.O_RDONLY) rejects [SimFileHandle.Write]
+// with EBADF, as os.File.Write does on a real disk (rmp #2546).
 func (d *SimDisk) OpenFile(path string, flag int) (*SimFileHandle, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -1331,7 +1356,13 @@ func (d *SimDisk) OpenFile(path string, flag int) (*SimFileHandle, error) {
 		f.data = f.data[:0]
 		f.faulted = make(map[int]bool)
 	}
-	h := &SimFileHandle{disk: d, file: f, path: path, crashGen: d.crashGen}
+	h := &SimFileHandle{
+		disk:     d,
+		file:     f,
+		path:     path,
+		crashGen: d.crashGen,
+		readOnly: flag&(os.O_WRONLY|os.O_RDWR) == 0,
+	}
 	if flag&os.O_APPEND != 0 {
 		h.pos = int64(len(f.data))
 	}
@@ -2607,10 +2638,56 @@ func (d *SimDisk) DirSyncFaultCount() int64 {
 //
 // When a one-shot fault is armed for dir ([SimDisk.ArmDirSyncFaultForPath]) it
 // returns [ErrSimFault] and durabilises NOTHING.
+//
+// When a gate is armed for dir ([SimDisk.ArmDirSyncGateForPath]) and the fsync
+// succeeds, the call parks after the dirents are durable — outside the disk
+// lock — until the gate is released, and then returns nil.
 func (d *SimDisk) DirSync(dir string) error {
 	d.mu.Lock()
+	err := d.dirSyncLocked(dir, "")
+	var gate *SyncGate
+	if err == nil && d.dirSyncGate != nil && d.dirSyncGatePath == dir {
+		gate = d.dirSyncGate
+		d.dirSyncGate = nil
+		d.dirSyncGatePath = ""
+	}
+	d.mu.Unlock()
+	if gate != nil {
+		gate.reach()
+		<-gate.release
+	}
+	return err
+}
+
+// ArmDirSyncGateForPath arms a ONE-SHOT rendezvous on the next SUCCESSFUL
+// [SimDisk.DirSync] of dir and returns the gate. That call completes its
+// durability work first — every dirent in dir is durable — and then blocks,
+// with the disk lock released, until [SyncGate.Release]. An empty dir disarms
+// and returns nil; a DirSync that fails through an armed fault does not consume
+// the gate. [SimDisk.ParentDirSync] never fires it.
+//
+// It is the timing counterpart of [SimDisk.ArmDirSyncFaultForPath]: it lets a
+// scenario crash the host AFTER the snapshot publish's staging fsync and BEFORE
+// its archive and publish renames, which is the one window in which
+// [SimDisk.CrashHost]'s directory-revocation pass alone decides the outcome —
+// the staged files' dirents and data are durable, so only the never-fsync'd
+// staging directory's own dirent is left to revoke (rmp #3064).
+//
+// It draws nothing from the [Seed], so arming never perturbs the reproducible
+// fault stream, and must be called from the controlling goroutine before the
+// operation that will trigger it.
+func (d *SimDisk) ArmDirSyncGateForPath(dir string) *SyncGate {
+	d.mu.Lock()
 	defer d.mu.Unlock()
-	return d.dirSyncLocked(dir, "")
+	if dir == "" {
+		d.dirSyncGate = nil
+		d.dirSyncGatePath = ""
+		return nil
+	}
+	g := &SyncGate{reached: make(chan struct{}), release: make(chan struct{})}
+	d.dirSyncGate = g
+	d.dirSyncGatePath = dir
+	return g
 }
 
 // ParentDirSync makes the dirent of childPath durable by fsyncing its parent
@@ -3082,6 +3159,9 @@ type SimFileHandle struct {
 	// this handle outlived the process that opened it (rmp #2544).
 	crashGen uint64
 	closed   bool
+	// readOnly is true when the handle was opened with neither os.O_WRONLY nor
+	// os.O_RDWR; Write then fails with EBADF, as on a real descriptor (rmp #2546).
+	readOnly bool
 }
 
 // ErrCrashedDisk is returned by every [SimFileHandle] method whose handle was
@@ -3162,6 +3242,12 @@ func (h *SimFileHandle) Write(p []byte) (int, error) {
 	// no name reaches any more, and were discarded in silence.
 	if err := h.deadLocked(); err != nil {
 		return 0, err
+	}
+	if h.readOnly {
+		// write(2) on a descriptor not open for writing: EBADF, wrapped exactly
+		// as os.File.Write wraps it, so errors.Is(err, syscall.EBADF) holds here
+		// as it does on a real disk.
+		return 0, &fs.PathError{Op: "write", Path: h.path, Err: syscall.EBADF}
 	}
 
 	end := h.pos + int64(len(p))

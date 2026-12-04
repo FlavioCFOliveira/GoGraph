@@ -900,7 +900,7 @@ func ApplyLabelsToGraph[N comparable, W any](g *lpg.Graph[N, W], rb LabelsReadba
 			metrics.IncCounter("store.snapshot.ApplyLabels.unresolved", 1)
 			continue
 		}
-		if !adj.HasEdge(srcN, dstN) {
+		if !adj.HasEdgeByID(graph.NodeID(el.Src), graph.NodeID(el.Dst)) {
 			metrics.IncCounter("store.snapshot.ApplyLabels.edgeMissing", 1)
 			continue
 		}

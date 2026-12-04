@@ -163,14 +163,57 @@ PROFILE: 'PROFILE';
 // it: `x[reduce(a = 0, y IN l | a)]` failed to parse.
 REDUCE: 'REDUCE';
 
+// COLLECT (rmp #2047) opens the COLLECT { … } subquery expression, the last
+// alternative of the parser's `atom` rule. It sits after REDUCE and before ID for
+// the reason FOREACH, EXPLAIN, PROFILE and REDUCE do, and is listed in the
+// parser's `symbol` rule for the reason they are: `collect` lexed as ID before
+// this token existed, so the collect() aggregate and every variable, label,
+// property key and map key spelt `collect` must keep parsing.
+COLLECT: 'COLLECT';
+
+// USING, INDEX, JOIN, SCAN and SEEK (rmp #2165) spell the planner hints that may
+// follow a MATCH pattern: USING INDEX [SEEK] v:L(p), USING SCAN v:L and USING
+// JOIN ON v. They sit after COLLECT and before ID for the reason FOREACH,
+// EXPLAIN, PROFILE, REDUCE and COLLECT do, and are listed in the parser's
+// `symbol` rule for the reason those are: each lexed as ID before, so
+// `MATCH (index) RETURN index` must keep parsing.
+USING: 'USING';
+INDEX: 'INDEX';
+JOIN: 'JOIN';
+SCAN: 'SCAN';
+SEEK: 'SEEK';
+
 ID: LetterOrDigit+;
 
-ESC_LITERAL    : '`' .*? '`';
+// ESC_LITERAL is openCypher's EscapedSymbolicName (rmp #3150): one or more
+// back-to-back backtick-quoted runs, each holding any character but a backtick,
+// so a doubled backtick inside a quoted name is an escaped one — `a``b` is the
+// single name a`b. Source: opencypher/openCypher 1.0.0-M23 (007895af)
+// grammar/basic-grammar.xml, production EscapedSymbolicName ("Backticks are
+// escaped with double backticks"); likewise <double grave accent> in 2024.3
+// (677cbafa) grammar/openCypher.bnf. The visitor's symbolText unescapes it.
+ESC_LITERAL    : ('`' ~'`'* '`')+;
 CHAR_LITERAL   : '\'' (~['\\\r\n] | EscapeSequence)? '\'';
 STRING_LITERAL : '"' (~["\\\r\n] | EscapeSequence)* '"';
 
-DIGIT : SUB? (HexDigit | OctalDigit | Digits | FLOAT);
-FLOAT : (Digits '.' Digits | '.' Digits) ExponentPart? [fd]? | Digits (ExponentPart [fd]? | [fd]);
+// DIGIT's hexadecimal alternative is HexDigits, the `0x`-prefixed integer
+// (rmp #3206). It used to be the single-character HexDigit, so `-` followed by
+// any of a-f lexed as one negative "number": `a-c` became `a` and DIGIT `-c`,
+// and failed to parse. openCypher's <unsigned hexadecimal integer> is
+// `{ 0x | 0X } { [ <underscore> ] <hex digit> }...` (opencypher/openCypher
+// 677cbafa, grammar/openCypher.bnf). The `'0'` alternative keeps the one
+// HexDigit case the parser relies on: normalizeVarlenBounds writes a lower
+// bound of zero as `-0` (cypher/parser/normalize.go), which must stay one DIGIT
+// token. A bare `0` still lexes as ID, which precedes DIGIT.
+DIGIT : SUB? (HexDigits | OctalDigit | Digits | '0' | FLOAT);
+// Both parts of a decimal and the exponent are DecDigits, which may begin with 0
+// (rmp #3204): openCypher's <unsigned decimal in common notation> is
+// `<unsigned decimal integer> <period> <unsigned decimal integer>` and its
+// <exponent> is a <signed decimal integer>, where <unsigned decimal integer> is
+// `<digit> [ { [ <underscore> ] <digit> }... ]` (677cbafa,
+// grammar/openCypher.bnf). With Digits, which must begin with 1-9, `1.0e-3`
+// lexed as `1`, `.`, `0e`, `-3` and failed to parse.
+FLOAT : (DecDigits '.' DecDigits | '.' DecDigits) ExponentPart? [fd]? | Digits (ExponentPart [fd]? | [fd]);
 
 WS           : [ \t\r\n\u000C]+ -> channel(HIDDEN);
 COMMENT      : '/*' .*? '*/'    -> channel(COMMENTS);
@@ -190,12 +233,13 @@ fragment EscapeSequence:
     | '\\' 'u'+ HexDigit HexDigit HexDigit HexDigit
 ;
 
-fragment ExponentPart: [e] [+-]? Digits;
+fragment ExponentPart: [e] [+-]? DecDigits;
 
 fragment HexDigits  : '0x' HexDigit ((HexDigit | '_')* HexDigit)?;
 fragment HexDigit   : [0-9a-f];
 fragment OctalDigit : '0' Digits;
 fragment Digits     : [1-9] ([0-9_]* [0-9])?;
+fragment DecDigits  : [0-9] ([0-9_]* [0-9])?;
 
 fragment LetterOrDigit: Letter | [0-9];
 

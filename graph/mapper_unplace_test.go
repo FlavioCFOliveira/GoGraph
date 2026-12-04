@@ -12,7 +12,7 @@ import (
 )
 
 // TestMapperUnplace_ReleasesMemoryAndKeepsIDs releases every key, then interns
-// new ones: the reverse tables and forward maps give their memory back, the
+// new ones: the reverse tables and key indexes give their memory back, the
 // high-water marks do not move, and new keys take ids above every id issued
 // before.
 func TestMapperUnplace_ReleasesMemoryAndKeepsIDs(t *testing.T) {
@@ -34,8 +34,8 @@ func TestMapperUnplace_ReleasesMemoryAndKeepsIDs(t *testing.T) {
 		if len(s.reverse) != 0 || cap(s.reverse) > 64 || s.holes != nil || s.holeCount != 0 {
 			t.Fatalf("shard %d kept slots: len=%d cap=%d holes=%v holeCount=%d", i, len(s.reverse), cap(s.reverse), s.holes != nil, s.holeCount)
 		}
-		if len(s.forward) != 0 || s.forwardDeletes >= 64 {
-			t.Fatalf("shard %d: forward=%d forwardDeletes=%d, want the map rebuilt", i, len(s.forward), s.forwardDeletes)
+		if s.index != nil || s.overflow != nil {
+			t.Fatalf("shard %d: key index kept (index=%v overflow=%v), want it released", i, s.index != nil, s.overflow != nil)
 		}
 		if s.next != wm.n[i] {
 			t.Fatalf("shard %d next = %d, want the untouched high-water mark %d", i, s.next, wm.n[i])

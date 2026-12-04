@@ -147,7 +147,7 @@ type biMeet struct {
 //
 // Only ONE of those two objections survived measurement. The table was not
 // expensive — it was being rebuilt once per outer ROW (see
-// [ShortestPath.revPrepared]); built once it costs under a millisecond at
+// [ShortestPath.revMemo]); built once it costs under a millisecond at
 // E=200k. The permissiveness was the real obstacle, and it is not a cost problem
 // at all: an admission answer that may be wrong cannot be traded against speed.
 //

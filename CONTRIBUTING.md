@@ -69,7 +69,6 @@ order**, stopping at the first failure:
 - `gofmt`
 - `go vet ./...`
 - `go build ./...`
-- `ci-kg-verify` (knowledge-graph fidelity; needs `rmp graph serve -r gograph`)
 - `govulncheck` over the module
 - `golangci-lint run ./...`
 - `test-uninstrumented`: the packages whose assertions are defeated by

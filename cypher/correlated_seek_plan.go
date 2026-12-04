@@ -116,7 +116,9 @@ func foldBoundSeekKeys(plan ir.LogicalPlan) map[*ir.Selection]bool {
 		if !ok {
 			continue
 		}
-		nodeVar, _, ok := scanLeafNodeVar(apply.Inner)
+		// A multi-label inner arm is a seek leaf too (rmp #2207); the hint is placed
+		// above its label Selection, where the generalised seeks recognise it.
+		nodeVar, _, _, ok := seekLeaf(apply.Inner)
 		if !ok {
 			continue
 		}

@@ -76,19 +76,25 @@ var rowsRemovedCensus = map[string]struct {
 	"NodeByIndexSeek":      {classSilentRemoved, "emits every posting the seek returned; the index did the selection, which is exactly the contrast this figure exists to draw"},
 	"NodeByIndexSeekSet":   {classSilentRemoved, "as NodeByIndexSeek, over a set of keys"},
 	"NodeByIndexRangeScan": {classSilentRemoved, "emits every posting in the range"},
-	"AllNodesCountScan":    {classSilentRemoved, "emits one row holding a count"},
-	"LabelCountScan":       {classSilentRemoved, "emits one row holding a count"},
-	"Argument":             {classSilentRemoved, "re-emits the outer row its Apply driver set"},
-	"SingleRow":            {classSilentRemoved, "emits one empty row"},
-	"singleRow":            {classSilentRemoved, "emits one caller-supplied row"},
-	"StaticRows":           {classSilentRemoved, "emits rows built before execution"},
-	"Project":              {classSilentRemoved, "one row out per row in; it reshapes rows, never drops them"},
-	"ColumnarProject":      {classSilentRemoved, "as Project, column-major"},
-	"Sort":                 {classSilentRemoved, "reorders its input and emits all of it"},
-	"Unwind":               {classSilentRemoved, "expands a list into rows; it multiplies rather than removes"},
-	"Eager":                {classSilentRemoved, "buffers and re-emits its child's rows"},
-	"UnionAll":             {classSilentRemoved, "concatenates two inputs"},
-	"ProcedureCallOp":      {classSilentRemoved, "emits whatever the procedure yields; it applies no predicate of its own"},
+	// rmp #2166. GAP: the start-node label check discards postings uncounted;
+	// on a failed snapshot proof the rows come from the unrendered fallback.
+	"DirectedRelationshipIndexSeek":        {classSilentRemoved, "GAP: start-node label rejections are uncounted"},
+	"DirectedRelationshipIndexSeekByRange": {classSilentRemoved, "GAP: as DirectedRelationshipIndexSeek"},
+	"DirectedRelationshipTypeScan":         {classSilentRemoved, "GAP: as DirectedRelationshipIndexSeek"},
+	"AllNodesCountScan":                    {classSilentRemoved, "emits one row holding a count"},
+	"LabelCountScan":                       {classSilentRemoved, "emits one row holding a count"},
+	"NodeIndexAggregation":                 {classSilentRemoved, "emits one row of aggregates, or forwards its fallback's rows"},
+	"Argument":                             {classSilentRemoved, "re-emits the outer row its Apply driver set"},
+	"SingleRow":                            {classSilentRemoved, "emits one empty row"},
+	"singleRow":                            {classSilentRemoved, "emits one caller-supplied row"},
+	"StaticRows":                           {classSilentRemoved, "emits rows built before execution"},
+	"Project":                              {classSilentRemoved, "one row out per row in; it reshapes rows, never drops them"},
+	"ColumnarProject":                      {classSilentRemoved, "as Project, column-major"},
+	"Sort":                                 {classSilentRemoved, "reorders its input and emits all of it"},
+	"Unwind":                               {classSilentRemoved, "expands a list into rows; it multiplies rather than removes"},
+	"Eager":                                {classSilentRemoved, "buffers and re-emits its child's rows"},
+	"UnionAll":                             {classSilentRemoved, "concatenates two inputs"},
+	"ProcedureCallOp":                      {classSilentRemoved, "emits whatever the procedure yields; it applies no predicate of its own"},
 
 	// ── SILENT: discards, but not by a predicate ───────────────────────────────
 	"Limit":                  {classSilentRemoved, "stops at a build-time count; the rows it never pulled were removed by nothing, and reporting them as rejections would misdescribe the plan"},
@@ -102,6 +108,7 @@ var rowsRemovedCensus = map[string]struct {
 	"GlobalAggregateAdapter": {classSilentRemoved, "forwards rows, or emits neutral values for an empty child"},
 
 	// ── SILENT: rejects by a predicate and is NOT yet counted (a real gap) ──────
+	"NodeHashJoin":        {classSilentRemoved, "GAP: as HashJoin, whose unmatched probe rows it discards the same way (rmp #2165)"},
 	"HashJoin":            {classSilentRemoved, "GAP: a probe row that matches no build-side key is discarded by a join condition. PostgreSQL reports that under a DIFFERENT label (`Rows Removed by Join Filter`), which is the shape a follow-up should take rather than folding it in here"},
 	"ColumnarHashJoin":    {classSilentRemoved, "GAP: as HashJoin"},
 	"ExpandIntersect":     {classSilentRemoved, "GAP: discards candidate neighbours that are not in the intersection; uncounted, as its db-hits are"},
@@ -117,6 +124,7 @@ var rowsRemovedCensus = map[string]struct {
 	"CorrelatedApply": {classSilentRemoved, "as Apply"},
 	"OptionalApply":   {classSilentRemoved, "as Apply, padding when the inner plan is empty — it removes no outer row at all"},
 	"Foreach":         {classSilentRemoved, "drives an inner plan and emits the outer row unchanged"},
+	"CallSubquery":    {classSilentRemoved, "drives a CALL body per outer row; an outer row the body answers with no row is a subquery result, not a rejection"},
 	"RollUpApply":     {classSilentRemoved, "collects an inner plan's rows into a list; the inner plan is measured in its own right and this operator rejects nothing"},
 
 	// ── SILENT: morsel-parallel leaves ─────────────────────────────────────────

@@ -4,6 +4,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"path/filepath"
 	"sort"
 	"strings"
 	"testing"
@@ -319,7 +320,7 @@ func TestSimDisk_DirsDeletionIsCentralised(t *testing.T) {
 	}
 
 	fset := token.NewFileSet()
-	file, err := parser.ParseFile(fset, "disk.go", nil, 0)
+	file, err := parser.ParseFile(fset, filepath.Join(simPackageDir(), "disk.go"), nil, 0)
 	if err != nil {
 		t.Fatalf("parse disk.go: %v", err)
 	}

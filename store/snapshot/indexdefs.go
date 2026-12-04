@@ -45,6 +45,19 @@ const indexDefsMagic uint32 = 0x58444953
 // constraints.bin / tombstones.bin follow).
 const indexDefsFormatVersion uint32 = 1
 
+// indexDefsFormatVersionKinds is the indexdefs.bin format that may carry an
+// index kind above 1 — a relationship index (rmp #2166) or a later kind. The
+// record layout is unchanged; only the kind byte takes new values. The writer
+// emits it ONLY when such a kind is present, so a schema of node hash/btree
+// indexes stays byte-identical to format 1, and a build that predates it
+// rejects the word as corrupted instead of reading a relationship index as a
+// node btree.
+const indexDefsFormatVersionKinds uint32 = 2
+
+// indexDefsMaxKind is the highest index-kind tag this build reads: 5, the
+// bit-sliced node index (store/txn.IndexKindBSI, rmp #3200).
+const indexDefsMaxKind uint8 = 5
+
 // indexDefsMaxCount bounds the declared record count read from a hostile or
 // corrupted file. It mirrors the implausibility ceiling the constraints reader
 // applies; a real schema has at most a handful of indexes.
@@ -68,7 +81,8 @@ const indexDefsCapHint = 1024
 var ErrIndexDefsCorrupted = errors.New("snapshot: indexdefs.bin corrupted")
 
 // IndexDefSpec is one durable index definition: its kind tag (0 = hash, 1 =
-// btree, matching store/txn.IndexKind), the user-defined name, the indexed node
+// btree, 2 = relationship hash, 3 = relationship btree, 4 = relationship
+// lookup, matching store/txn.IndexKind), the user-defined name, the indexed node
 // label, and the indexed property key. The snapshot layer keeps its own index
 // type so it does not import the txn or recovery packages.
 type IndexDefSpec struct {
@@ -125,7 +139,14 @@ func WriteIndexDefs(w io.Writer, specs []IndexDefSpec) (size int64, crc uint32, 
 		metrics.IncCounter("store.snapshot.WriteIndexDefs.errors", 1)
 		return 0, 0, err
 	}
-	if err := binary.Write(tee, binary.LittleEndian, indexDefsFormatVersion); err != nil {
+	version := indexDefsFormatVersion
+	for i := range ordered {
+		if ordered[i].Kind > 1 {
+			version = indexDefsFormatVersionKinds
+			break
+		}
+	}
+	if err := binary.Write(tee, binary.LittleEndian, version); err != nil {
 		metrics.IncCounter("store.snapshot.WriteIndexDefs.errors", 1)
 		return 0, 0, err
 	}
@@ -209,7 +230,7 @@ func ReadIndexDefs(r io.Reader) (IndexDefsReadback, error) {
 		metrics.IncCounter("store.snapshot.ReadIndexDefs.errors", 1)
 		return IndexDefsReadback{}, fmt.Errorf("%w: %w", ErrIndexDefsCorrupted, err)
 	}
-	if version != indexDefsFormatVersion {
+	if version != indexDefsFormatVersion && version != indexDefsFormatVersionKinds {
 		metrics.IncCounter("store.snapshot.ReadIndexDefs.errors", 1)
 		return IndexDefsReadback{}, fmt.Errorf("%w: unsupported indexdefs format version %d",
 			ErrIndexDefsCorrupted, version)
@@ -237,7 +258,7 @@ func ReadIndexDefs(r io.Reader) (IndexDefsReadback, error) {
 	}
 	specs := make([]IndexDefSpec, 0, capHint)
 	for i := uint32(0); i < count; i++ {
-		d, err := readIndexDefRecord(br)
+		d, err := readIndexDefRecord(br, version)
 		if err != nil {
 			metrics.IncCounter("store.snapshot.ReadIndexDefs.errors", 1)
 			return IndexDefsReadback{}, err
@@ -248,10 +269,16 @@ func ReadIndexDefs(r io.Reader) (IndexDefsReadback, error) {
 }
 
 // readIndexDefRecord reads one record written by [writeIndexDefRecord].
-func readIndexDefRecord(br io.Reader) (IndexDefSpec, error) {
+func readIndexDefRecord(br io.Reader, version uint32) (IndexDefSpec, error) {
 	var kindByte [1]byte
 	if _, err := io.ReadFull(br, kindByte[:]); err != nil {
 		return IndexDefSpec{}, fmt.Errorf("%w: %w", ErrIndexDefsCorrupted, err)
+	}
+	// An unknown kind fails the load instead of reading as some other index
+	// (audit F6 of rmp #2166): format 1 knows only 0 and 1, format 2 adds the
+	// relationship kinds up to indexDefsMaxKind.
+	if k := kindByte[0]; k > indexDefsMaxKind || (version == indexDefsFormatVersion && k > 1) {
+		return IndexDefSpec{}, fmt.Errorf("%w: unknown index kind %d in format %d", ErrIndexDefsCorrupted, k, version)
 	}
 	name, err := readIndexDefString(br)
 	if err != nil {

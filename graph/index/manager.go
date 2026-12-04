@@ -214,6 +214,11 @@ const (
 	OpRemoveEdgeLabel
 	OpSetEdgeProperty
 	OpDelEdgeProperty
+	// OpRemoveEdge reports that one or more relationship instances stored from
+	// Node to Dst were removed (rmp #2166). It carries no handle: a relationship
+	// index re-resolves every instance of the pair from the committed state,
+	// which is exact for parallel edges and idempotent on a replay.
+	OpRemoveEdge
 )
 
 // Change describes a single mutation observed by the [Manager].
@@ -249,7 +254,7 @@ type Change struct {
 // IsEdgeChange reports whether the change concerns an edge.
 func (c Change) IsEdgeChange() bool {
 	switch c.Op {
-	case OpAddEdgeLabel, OpRemoveEdgeLabel, OpSetEdgeProperty, OpDelEdgeProperty:
+	case OpAddEdgeLabel, OpRemoveEdgeLabel, OpSetEdgeProperty, OpDelEdgeProperty, OpRemoveEdge:
 		return true
 	}
 	return false
@@ -274,6 +279,10 @@ type Manager struct {
 	// answer without taking mu. It is read on the raw lpg write path, once per
 	// mutation, which is why it is an atomic and not a lock (rmp #2848).
 	active atomic.Int64
+	// edgeActive counts the registered subscribers that consume relationship
+	// changes ([EdgeConsumer]) plus the relationship-index builds in flight,
+	// republished with active; see [Manager.EdgeActive] (rmp #2166).
+	edgeActive atomic.Int64
 	// drainedThrough is the highest commit timestamp whose changes have been
 	// fanned out, or [DrainedUnknown] once a change has arrived with no
 	// timestamp; applying counts the state-resolved deliveries in progress. See
@@ -288,6 +297,9 @@ type Manager struct {
 	decisions mvcc.Gate
 	// undefined holds the cause recorded by [Manager.MarkUndefined], or nil.
 	undefined atomic.Pointer[error]
+	// catalogEpoch counts the changes to the set of registered indexes; see
+	// [Manager.CatalogEpoch] (rmp #3099).
+	catalogEpoch atomic.Uint64
 }
 
 // MarkUndefined records that the indexes' state is undefined because a
@@ -429,6 +441,43 @@ func (m *Manager) DescribesSnapshot(startTS uint64) bool {
 // exclusively.
 func (m *Manager) publishActiveLocked() {
 	m.active.Store(int64(len(m.indexes) + len(m.builds)))
+	var edges int64
+	for _, sub := range m.indexes {
+		if ec, ok := sub.(EdgeConsumer); ok && ec.ConsumesEdgeChanges() {
+			edges++
+		}
+	}
+	for _, b := range m.builds {
+		if b.edges {
+			edges++
+		}
+	}
+	m.edgeActive.Store(edges)
+}
+
+// EdgeConsumer is implemented by a subscriber that is maintained from
+// RELATIONSHIP changes (a relationship index, rmp #2166). While one is
+// registered, or one is being built, [Manager.EdgeActive] reports true and the
+// graph's raw edge mutators — which deliver no change — refuse to write.
+//
+// Implementations must be safe for concurrent use, as every [Subscriber] is.
+// The [Manager] calls ConsumesEdgeChanges with its own lock held exclusively,
+// from [Manager.CreateIndex] and [Manager.DropIndex]. The answer must be the
+// same for the subscriber's whole life, because the Manager reads it only at
+// those instants and publishes the count it derives from it.
+type EdgeConsumer interface {
+	ConsumesEdgeChanges() bool
+}
+
+// EdgeActive reports whether an index that consumes relationship changes is
+// registered or being built. Like [Manager.Active] it reads one atomic, is safe
+// for concurrent use, and is false on a nil Manager. The graph's raw edge
+// mutators ask it before they write (rmp #2166, audit F4).
+func (m *Manager) EdgeActive() bool {
+	if m == nil {
+		return false
+	}
+	return m.edgeActive.Load() > 0
 }
 
 // Active reports whether at least one index is registered or being built. It is
@@ -451,6 +500,21 @@ func (m *Manager) Active() bool {
 	return m.active.Load() > 0
 }
 
+// CatalogEpoch returns a counter that changes whenever the set of registered
+// indexes changes: [Manager.CreateIndex], [Manager.DropIndex] and a registration
+// through [Manager.FinishBuild] each advance it, after the change and under the
+// same exclusive hold. A decision derived from the catalog may therefore be
+// reused for as long as the epoch read BEFORE deriving it is still current
+// (rmp #3099). It does not advance on index contents changing.
+//
+// One atomic load; safe for concurrent use. A nil Manager reports 0.
+func (m *Manager) CatalogEpoch() uint64 {
+	if m == nil {
+		return 0
+	}
+	return m.catalogEpoch.Load()
+}
+
 // NewManager returns an empty Manager.
 func NewManager() *Manager {
 	return &Manager{indexes: make(map[string]Subscriber)}
@@ -467,6 +531,7 @@ func (m *Manager) CreateIndex(name string, sub Subscriber) error {
 	m.indexes[name] = sub
 	m.noteRegistration()
 	m.publishActiveLocked()
+	m.catalogEpoch.Add(1)
 	return nil
 }
 
@@ -479,6 +544,7 @@ func (m *Manager) DropIndex(name string) error {
 	}
 	delete(m.indexes, name)
 	m.publishActiveLocked()
+	m.catalogEpoch.Add(1)
 	return nil
 }
 
@@ -613,6 +679,13 @@ func (m *Manager) Concerns(changes []Change) bool {
 		c := changes[k]
 		if len(m.builds) > 0 && !c.IsEdgeChange() {
 			return true
+		}
+		if c.IsEdgeChange() && m.edgeActive.Load() > 0 {
+			for _, b := range m.builds {
+				if b.edges {
+					return true // a relationship-index build records every one
+				}
+			}
 		}
 		for _, sub := range m.indexes {
 			if f, ok := sub.(ChangeFilter); ok {

@@ -316,15 +316,14 @@ func TestOrderByKeyHoistColumnsAreInvisible(t *testing.T) {
 		// RETURN * / WITH * after a hoisting WITH: the hidden key column must not
 		// be re-projected as a real output column by the wildcard.
 		//
-		// The `p` column is NOT the hidden item and NOT a consequence of #2662. It
-		// is a pre-existing defect: collectAllVars expands the wildcard by walking
-		// the WHOLE child subtree, so it reaches `p` at the scan that binds it even
-		// though the WITH dropped it from scope, and the same two columns come back
-		// on a WITH with no ORDER BY at all. It is asserted verbatim here so that
-		// this test measures what #2662 changed and nothing else;
-		// TestOrderByKeyHoistResultsIdentical proves the two arms agree on it.
-		{`MATCH (p:Person) WITH p.firstName AS fn ORDER BY p.salary RETURN *`, []string{"fn", "p"}},
-		{`MATCH (p:Person) WITH p.firstName AS fn ORDER BY p.salary WITH * RETURN *`, []string{"fn", "p"}},
+		// `p` is out of scope after the WITH, so the wildcard does not project it.
+		// This test used to pin `[fn p]`, a pre-existing defect: the wildcard was
+		// expanded by walking the whole child subtree (collectAllVars) and
+		// reached `p` at the scan that binds it. rmp #3212 expands it from the
+		// scope instead (starProjectionVars; TCK WithWhere7 [1]–[3] and
+		// WithOrderBy2 [24], which the exact-header TCK runner checks).
+		{`MATCH (p:Person) WITH p.firstName AS fn ORDER BY p.salary RETURN *`, []string{"fn"}},
+		{`MATCH (p:Person) WITH p.firstName AS fn ORDER BY p.salary WITH * RETURN *`, []string{"fn"}},
 		{`MATCH (a:Person)-[:KNOWS]->(b:Person) RETURN a.firstName ORDER BY b.salary`, []string{"a.firstName"}},
 	}
 

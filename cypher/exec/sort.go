@@ -203,6 +203,12 @@ func (op *Sort) Close() error {
 
 func (op *Sort) collectAndSort() error {
 	op.rows = op.rows[:0]
+	// The child's row-count hint is valid only after Init, which has run by the
+	// time the first Next reaches here. It is read once per blocking phase.
+	hint, hinted := 0, false
+	if h, ok := op.child.(rowCountHinter); ok {
+		hint, hinted = h.rowCountHint()
+	}
 
 	var row Row
 	iter := 0
@@ -228,6 +234,11 @@ func (op *Sort) collectAndSort() error {
 		if op.budget.charge(row) {
 			return ErrSortMemoryExceeded
 		}
+		if hinted && len(op.rows) == 0 {
+			// Presize once, on the first row, so the byte bound can use that
+			// row's estimate (rmp #2733).
+			op.presize(hint)
+		}
 
 		// The copy is REQUIRED and cannot be elided (rmp #2702): op.rows is
 		// sorted and replayed only after the child is exhausted, and [Row]'s
@@ -236,9 +247,8 @@ func (op *Sort) collectAndSort() error {
 		// Measured (rmp #2702, MemProfileRate=1, no -race): on
 		// `MATCH (p:Person) RETURN p.firstName ORDER BY p.salary` over 120 000
 		// rows it fires 120 000 times — 6.23% of the query's allocs/op and 2.35%
-		// of its B/op. The `append` on the next line costs FOUR TIMES the bytes
-		// (op.rows grows geometrically at 1.25x for a large slice, so the spine
-		// allocates ~5x its final size) for 29 allocations.
+		// of its B/op. The `append` on the next line no longer regrows the spine
+		// when the child reports a row-count hint: [Sort.presize] reserved it.
 		cp := make(Row, len(row))
 		copy(cp, row)
 		op.rows = append(op.rows, cp)
@@ -256,6 +266,48 @@ func (op *Sort) collectAndSort() error {
 	}
 	op.sortDecorated()
 	return nil
+}
+
+// presize reserves op.rows for the child's row-count hint (rmp #2733). Without
+// it the spine grows by repeated append, and at 1.25x geometric growth a large
+// sort allocates and abandons about four times the spine it keeps (measured
+// under #2702: 15.6 MB in 29 allocations for 120 000 rows whose copies total
+// 3.66 MB). The precedent is [Result.materialize], which presizes from the same
+// hint.
+//
+// The hint is an estimate, so the reservation is bounded by every cap the
+// operator already enforces, and never by the hint alone:
+//
+//   - maxRows: collecting one row past it fails, so more capacity is never used.
+//   - the byte budget, when configured: the budget admits at most
+//     maxBytes/estimate rows of the first row's estimated size, so an absurd
+//     hint reserves no more than the budget can fill. The bound is computed from
+//     the first row because a row's size is unknown before it arrives; a later,
+//     smaller row may let more rows fit, in which case append grows the spine as
+//     it did before. Rows larger than the first only make the reservation too
+//     big by the same ratio, and the budget trips no later than before.
+//
+// A hint lower than the real count is harmless: append grows past it.
+func (op *Sort) presize(hint int) {
+	want := hint
+	if want > op.maxRows {
+		want = op.maxRows
+	}
+	if op.budget.active() {
+		// After the first charge, used is exactly the first row's estimate. A
+		// zero estimate is clamped to one byte so the division is defined; the
+		// result then degrades to the maxBytes bound, which maxRows caps above.
+		per := op.budget.used
+		if per < 1 {
+			per = 1
+		}
+		if fit := op.budget.maxBytes/per + 1; fit < int64(want) {
+			want = int(fit)
+		}
+	}
+	if want > cap(op.rows) {
+		op.rows = make([]Row, 0, want)
+	}
 }
 
 // sortDecorated orders op.rows by decorate-sort-undecorate (#2652).

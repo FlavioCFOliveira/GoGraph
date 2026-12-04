@@ -301,7 +301,23 @@ const genSwapFullCheckProb = 0.25
 // Workload defaults. MaxOpsPerReader is a COST CEILING, not a target: a
 // reader normally stops as soon as the publisher is done (see
 // [genSwapReader.run]).
+//
+// genSwapPaceOpsPerSwap is the publisher's PACING floor (rmp #2598): before it
+// publishes sequence k it waits until every reader has completed
+// min(k*genSwapPaceOpsPerSwap, MaxOpsPerReader) middle-phase acquisitions. An
+// unpaced publisher finished its whole sequence while each reader of a wide
+// fleet had managed barely MinOpsPerReader acquisitions, so per-reader
+// interleaving depth FELL as the fleet widened. Pacing makes the depth a floor
+// that every reader reaches at every width. It shapes the workload only: no
+// clause reads a count, and the plan does not depend on it.
+//
+// genSwapPaceAbandonDiv bounds one pacing wait at JoinDeadline divided by it.
+// A reader that makes no progress for that long is wedged, and the publisher
+// stops pacing for the rest of the run so the reader-join guard, not the
+// publisher-wedge guard, reports it.
 const (
+	genSwapPaceOpsPerSwap   = 8
+	genSwapPaceAbandonDiv   = 4
 	genSwapDefaultReaders   = 8
 	genSwapDefaultMinOps    = 8
 	genSwapDefaultMaxOps    = 2048
@@ -867,10 +883,18 @@ type GenerationSwapEvidence struct {
 
 	// Interleaving-dependent counters (telemetry; the clauses that read them
 	// use structural minima only).
-	Acquires    int64
-	NilAcquires int64
-	FullChecks  int64
-	CheapChecks int64
+	//
+	// MinReaderAcquires / MaxReaderAcquires are the per-reader acquisition
+	// DEPTH extremes across the arm-1 fleet (rmp #2598). Telemetry only: no
+	// clause thresholds them. PaceAbandoned records that the publisher's
+	// pacing wait hit its bound and was switched off.
+	MinReaderAcquires int64
+	MaxReaderAcquires int64
+	PaceAbandoned     bool
+	Acquires          int64
+	NilAcquires       int64
+	FullChecks        int64
+	CheapChecks       int64
 
 	// Publisher-side counts. Each is bounded by the plan, so a mismatch
 	// against the plan is itself a finding.
@@ -915,13 +939,14 @@ type GenerationSwapEvidence struct {
 func (e *GenerationSwapEvidence) String() string {
 	return fmt.Sprintf(
 		"generation-swap[seed=%#x digest=%#x]: gens=%d nodes=%d readers=%d drainTimeout=%s ops=%v | "+
-			"acquires=%d(nil=%d) full=%d cheap=%d distinct=%d | "+
+			"acquires=%d(nil=%d) depth(min=%d mean=%d max=%d paceAbandoned=%t) full=%d cheap=%d distinct=%d | "+
 			"publish=%d drain=%d timeout=%d(at=%d hostage=%d) recycled=%d | "+
 			"pubDone=%t joined=%t close=%t(%s) afterClose(acqNil=%t curNil=%t pubClosed=%t drainClosed=%t) | "+
 			"arm2(ran=%t readers=%d pre=%d nil=%d pubOK=%d/%d pubClosed=%d joined=%t close=%t rcNZ=%d cap=%d) | "+
 			"findings=%d",
 		e.Seed, e.PlanDigest, e.Generations, e.Nodes, e.Readers, e.DrainTimeout, e.PublishOps,
-		e.Acquires, e.NilAcquires, e.FullChecks, e.CheapChecks, e.DistinctGenerations,
+		e.Acquires, e.NilAcquires, e.MinReaderAcquires, e.Acquires/int64(max(e.Readers, 1)), e.MaxReaderAcquires,
+		e.PaceAbandoned, e.FullChecks, e.CheapChecks, e.DistinctGenerations,
 		e.PlainPublishes, e.DrainsCompleted, e.DrainTimeouts, e.DrainTimeoutAt, e.HostageWasPrev, e.Recycled,
 		e.PublisherFinished, e.ReadersJoined, e.CloseReturned, e.CloseDuration.Round(time.Microsecond),
 		e.AcquireAfterCloseNil, e.CurrentAfterCloseNil, e.PublishAfterCloseErrClosed, e.DrainAfterCloseErrClosed,
@@ -951,6 +976,11 @@ type genSwapReader struct {
 	// stable pointer, which is the immutability contract broken.
 	seen  map[*generation.Generation[struct{}]]int
 	found []genSwapFinding
+
+	// progress counts this reader's MIDDLE-PHASE acquisitions. It is the one
+	// field another goroutine reads during the run — the publisher's pacing
+	// wait ([genSwapPublisher.pace]) — so it is atomic.
+	progress atomic.Int64
 
 	maxHolders  int64
 	id          int
@@ -1158,6 +1188,7 @@ func (rd *genSwapReader) run(ready *sync.WaitGroup, start, done, abort <-chan st
 			break
 		}
 		rd.probe(rd.rng.Bool(genSwapFullCheckProb))
+		rd.progress.Add(1)
 		runtime.Gosched()
 	}
 
@@ -1211,6 +1242,13 @@ type genSwapPublisher struct {
 	// generations records every generation that was ever current, seed first,
 	// in publish order.
 	generations []*generation.Generation[struct{}]
+
+	// readers is the arm-1 reader fleet, read only through each reader's
+	// atomic progress counter, for pacing. Nil disables pacing.
+	readers []*genSwapReader
+	// paceAbandoned records that a pacing wait hit its bound and pacing was
+	// switched off for the rest of the run.
+	paceAbandoned bool
 
 	plainPublishes  int
 	drainsCompleted int
@@ -1274,9 +1312,37 @@ func (pw *genSwapPublisher) record(g *generation.Generation[struct{}], seq int) 
 	pw.reg.slot(g).seq.Store(int64(seq))
 }
 
-// run publishes sequence 1..N, one per logical tick.
+// pace blocks until every reader has completed the pacing floor for publish
+// seq: min(seq*genSwapPaceOpsPerSwap, MaxOpsPerReader) middle-phase
+// acquisitions. The cap matters: a reader stops at MaxOpsPerReader, and a floor
+// above it would never be met. The wait yields rather than sleeps, gives up on
+// ctx, and abandons pacing for the rest of the run after
+// JoinDeadline/genSwapPaceAbandonDiv without progress to the floor.
+func (pw *genSwapPublisher) pace(ctx context.Context, seq int, cfg GenerationSwapConfig) {
+	if pw.paceAbandoned || len(pw.readers) == 0 {
+		return
+	}
+	floor := min(int64(seq)*genSwapPaceOpsPerSwap, int64(cfg.MaxOpsPerReader))
+	deadline := time.Now().Add(cfg.JoinDeadline / genSwapPaceAbandonDiv)
+	for _, rd := range pw.readers {
+		for rd.progress.Load() < floor {
+			if ctx.Err() != nil {
+				return
+			}
+			if time.Now().After(deadline) {
+				pw.paceAbandoned = true
+				return
+			}
+			runtime.Gosched()
+		}
+	}
+}
+
+// run publishes sequence 1..N, one per logical tick, each behind the pacing
+// floor ([genSwapPublisher.pace]).
 func (pw *genSwapPublisher) run(ctx context.Context, cfg GenerationSwapConfig) {
 	for seq := 1; seq <= pw.plan.generations(); seq++ {
+		pw.pace(ctx, seq, cfg)
 		if ctx.Err() != nil {
 			pw.cancelled = true
 			return
@@ -1455,6 +1521,7 @@ func runGenerationSwapArm(ctx context.Context, cfg GenerationSwapConfig, plan *g
 	for i := range readers {
 		readers[i] = newGenSwapReader(i, 0, pub, plan, reg, maxHolders)
 	}
+	pw.readers = readers
 
 	var (
 		ready sync.WaitGroup
@@ -1558,6 +1625,7 @@ func runGenerationSwapArm(ctx context.Context, cfg GenerationSwapConfig, plan *g
 	ev.HostageWasPrev = pw.hostageWasPrev
 	ev.Recycled = pw.recycled
 	ev.GenerationsSeen = len(pw.generations)
+	ev.PaceAbandoned = pw.paceAbandoned
 
 	rcs, rcFindings := auditGenSwapRefcountsAtRest(pw.generations)
 	ev.RefcountsAtRest = rcs
@@ -1612,6 +1680,12 @@ func runGenerationCloseArm(ctx context.Context, cfg GenerationSwapConfig, plan *
 	}
 	ev.Arm2Ran = true
 	ev.Arm2Readers = cfg.Readers
+	// published is every generation this arm installed, seed first. The
+	// quiescent audit ranges it as well as the reader registry, so a
+	// generation no reader ever acquired is audited too (rmp #2598). It is
+	// written only by publishOne — never on two goroutines at once — and read
+	// only after <-pubDone.
+	published := []*generation.Generation[struct{}]{pub.Current()}
 
 	maxHolders := int64(cfg.Readers) + 1
 	readers := make([]*genSwapReader, cfg.Readers)
@@ -1669,9 +1743,12 @@ func runGenerationCloseArm(ctx context.Context, cfg GenerationSwapConfig, plan *
 	// and is read only after <-pubDone.
 	var unexpectedErrs []error
 	publishOne := func(seq int) bool {
-		_, err := pub.Publish(plan.row(seq).snapshot)
+		g, err := pub.Publish(plan.row(seq).snapshot)
 		switch {
 		case err == nil:
+			if g != nil {
+				published = append(published, g)
+			}
 			okPublishes++
 			if sawClosed {
 				resurrections++
@@ -1782,22 +1859,12 @@ func runGenerationCloseArm(ctx context.Context, cfg GenerationSwapConfig, plan *
 		})
 	}
 
-	// The quiescent audit again: every generation the readers ever held must
-	// be back at zero now that they are all joined.
-	reg.m.Range(func(k, _ any) bool {
-		//nolint:forcetypeassert // every key in this Range is a *generation.Generation[struct{}], the only key type the harness stores in this map
-		g := k.(*generation.Generation[struct{}])
-		if rc := g.Refcount(); rc != 0 {
-			ev.Arm2RefcountNonZero++
-			ev.Findings = append(ev.Findings, genSwapFinding{
-				Clause: genSwapClauseRefAtRest,
-				Kind:   ViolationOracleDeviation,
-				Message: fmt.Sprintf("close arm: a generation has refcount %d after Close returned and "+
-					"every reader was joined", rc),
-			})
-		}
-		return true
-	})
+	// The quiescent audit again: every generation this arm published, and
+	// every generation a reader ever held, must be back at zero now that they
+	// are all joined.
+	nonZero, rcFindings := auditGenSwapCloseArmAtRest(published, reg)
+	ev.Arm2RefcountNonZero += nonZero
+	ev.Findings = append(ev.Findings, rcFindings...)
 
 	if g := pub.Acquire(); g != nil {
 		pub.Release(g)
@@ -1831,7 +1898,11 @@ func runGenerationCloseArm(ctx context.Context, cfg GenerationSwapConfig, plan *
 // race.
 func collectGenSwapReaders(readers []*genSwapReader, ev *GenerationSwapEvidence) int {
 	distinct := make(map[*generation.Generation[struct{}]]struct{}, len(readers))
-	for _, rd := range readers {
+	for i, rd := range readers {
+		if i == 0 || rd.acquires < ev.MinReaderAcquires {
+			ev.MinReaderAcquires = rd.acquires
+		}
+		ev.MaxReaderAcquires = max(ev.MaxReaderAcquires, rd.acquires)
 		ev.Findings = append(ev.Findings, rd.found...)
 		ev.ReaderSpans = append(ev.ReaderSpans, rd.span())
 		ev.Acquires += rd.acquires
@@ -1870,6 +1941,44 @@ func auditGenSwapRefcountsAtRest(gens []*generation.Generation[struct{}]) ([]int
 		}
 	}
 	return rcs, found
+}
+
+// auditGenSwapCloseArmAtRest is the close arm's quiescent refcount audit. It
+// ranges the UNION of the generations the arm published and those the reader
+// registry saw, each once, so a generation published in that arm that no
+// reader ever acquired is audited as well (rmp #2598) — exhaustive over the
+// publisher's own record, as arm 1's [auditGenSwapRefcountsAtRest] is. It must
+// be called only after every reader is joined and the publisher has stopped.
+// It returns how many generations are not at zero, with one finding each.
+func auditGenSwapCloseArmAtRest(published []*generation.Generation[struct{}],
+	reg *genSwapRegistry) (int, []genSwapFinding) {
+	all := make(map[*generation.Generation[struct{}]]struct{}, len(published))
+	for _, g := range published {
+		if g != nil {
+			all[g] = struct{}{}
+		}
+	}
+	reg.m.Range(func(k, _ any) bool {
+		//nolint:forcetypeassert // every key in this Range is a *generation.Generation[struct{}], the only key type the harness stores in this map
+		all[k.(*generation.Generation[struct{}])] = struct{}{}
+		return true
+	})
+	var (
+		nonZero int
+		found   []genSwapFinding
+	)
+	for g := range all {
+		if rc := g.Refcount(); rc != 0 {
+			nonZero++
+			found = append(found, genSwapFinding{
+				Clause: genSwapClauseRefAtRest,
+				Kind:   ViolationOracleDeviation,
+				Message: fmt.Sprintf("close arm: a generation has refcount %d after Close returned and "+
+					"every reader was joined", rc),
+			})
+		}
+	}
+	return nonZero, found
 }
 
 // auditGenSwapPointerSequences is the terminal pointer/sequence cross-check:

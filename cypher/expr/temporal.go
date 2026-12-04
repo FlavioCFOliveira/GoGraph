@@ -398,12 +398,24 @@ func (v DurationValue) Equal(other Value) Value {
 // Formatting helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
+// formatDateHeader renders the yyyy-mm-dd part of a date-time. A year above 9999
+// carries the ISO-8601 expanded-year sign (+yyyyy), exactly as [DateValue.String]
+// renders it, because [ParseDate] reads more than four year digits only after a
+// sign: without it a stored date-time with such a year did not parse back and
+// read as a string (rmp #3185). Other years keep the four-digit rendering.
+func formatDateHeader(t time.Time) string {
+	if t.Year() > 9999 {
+		return fmt.Sprintf("+%d-%02d-%02d", t.Year(), int(t.Month()), t.Day())
+	}
+	return fmt.Sprintf("%04d-%02d-%02d", t.Year(), int(t.Month()), t.Day())
+}
+
 // formatLocalDateTime renders t as ISO-8601 yyyy-mm-ddThh:mm[:ss[.frac]]
 // with no zone suffix. The seconds field is elided when seconds and
 // nanoseconds are both zero, matching the openCypher TCK canonical
 // shortest form.
 func formatLocalDateTime(t time.Time) string {
-	dateHeader := fmt.Sprintf("%04d-%02d-%02d", t.Year(), int(t.Month()), t.Day())
+	dateHeader := formatDateHeader(t)
 	timeTail := formatHMSNanos(t.Hour(), t.Minute(), t.Second(), t.Nanosecond())
 	return dateHeader + "T" + timeTail
 }
@@ -414,7 +426,7 @@ func formatLocalDateTime(t time.Time) string {
 func formatDateTime(t time.Time) string {
 	zoneName, offset := t.Zone()
 	zone := formatOffsetSec(offset)
-	dateHeader := fmt.Sprintf("%04d-%02d-%02d", t.Year(), int(t.Month()), t.Day())
+	dateHeader := formatDateHeader(t)
 	timeTail := formatHMSNanos(t.Hour(), t.Minute(), t.Second(), t.Nanosecond())
 	// Append the IANA timezone name in square brackets when the location is a
 	// named timezone (not a raw UTC-offset zone). Named timezones can be

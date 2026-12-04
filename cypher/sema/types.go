@@ -335,6 +335,8 @@ func InferType(expr ast.Expression) (CypherType, error) {
 		return TypeBoolean, nil
 	case *ast.CountSubquery:
 		return TypeInteger, nil
+	case *ast.CollectSubquery:
+		return TypeList, nil
 
 	// ── Path pattern in expression context ───────────────────────────────────
 	case *ast.PathPattern:

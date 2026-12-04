@@ -20,11 +20,6 @@ import (
 // gate (a stored time.Time reads back as Null through Cypher).
 func timeFixture() time.Time { return time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC) }
 
-// dateTagged builds the SOH-Date-tagged canonical-text string that the columnar
-// tier folds into the internal dateKind column (and that cypher.lpgPropToExpr
-// decodes back to a non-null Cypher Date on read).
-func dateTagged(body string) string { return string(rune(epochDayTag)) + body }
-
 func TestGraph_EdgeHasProperty_PresenceAndKindGate(t *testing.T) {
 	t.Parallel()
 
@@ -40,9 +35,10 @@ func TestGraph_EdgeHasProperty_PresenceAndKindGate(t *testing.T) {
 		{"bool_true", BoolValue(true), true},
 		{"int_zero", Int64Value(0), true}, // 0 is a legal value, not absence
 		{"list", ListValue([]PropertyValue{Int64Value(1)}), true},
-		{"date", StringValue(dateTagged("2020-01-01")), true}, // dateKind -> non-null Date
-		{"time", TimeValue(timeFixture()), false},             // PropTime -> Null
-		{"bytes", BytesValue([]byte{1, 2, 3}), false},         // PropBytes -> Null
+		{"date", dateVal(18262), true},                                                 // dateKind -> non-null Date
+		{"temporal", TemporalValue(Temporal{Kind: TemporalLocalTime, Nanos: 1}), true}, // boxed PropTemporal -> non-null
+		{"time", TimeValue(timeFixture()), false},                                      // PropTime -> Null
+		{"bytes", BytesValue([]byte{1, 2, 3}), false},                                  // PropBytes -> Null
 	}
 
 	for _, tc := range tests {
@@ -162,9 +158,9 @@ func TestGraph_EdgeHasProperty_ZeroAlloc(t *testing.T) {
 		t.Fatalf("AddEdge: %v", err)
 	}
 	// A date value is the worst case: its value path (GetEdgeProperty/
-	// slotValue) would build a tagged string, so a zero-alloc presence check
+	// slotValue) would box a PropTemporal, so a zero-alloc presence check
 	// proves the value cell is never read.
-	if err := g.SetEdgeProperty("a", "b", "k", StringValue(dateTagged("2020-01-01"))); err != nil {
+	if err := g.SetEdgeProperty("a", "b", "k", dateVal(18262)); err != nil {
 		t.Fatalf("SetEdgeProperty: %v", err)
 	}
 	if allocs := testing.AllocsPerRun(200, func() {

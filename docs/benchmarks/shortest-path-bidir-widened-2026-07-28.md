@@ -59,6 +59,11 @@ re-`Init`s its inner plan for every outer row. The 200-row benchmark was therefo
 table 200 times. Both reverse-side tables derive only from the CSR snapshots, which are fixed at
 construction, so the build is now once per operator (`ShortestPath.revPrepared`).
 
+> **Update, 2026-12-01 (rmp #3190):** the premise "fixed at construction" stopped holding with rmp
+> #2317, which resolves the pair at every `Init`; the once-only flag then served a stale table when
+> the pair changed. `ShortestPath` now uses the pair-keyed `revToFwdMemo` (`cypher/exec/revtofwd.go`),
+> which still builds once per operator while the pair is unchanged.
+
 **That retroactively explains #2220's headline measurement, and refutes its diagnosis.** #2220
 recorded "enabling the reverse CSR for `DirOut` was a 26% regression — 277.7 ms → 351.1 ms —
 because building `revToFwd` costs O(E·d)". The regression was real; the attribution was wrong. It

@@ -202,7 +202,7 @@ func probeSegment(fsys LogFS, path string, no, storeID uint64) (e segEntry, hdrO
 	f, derr := Decode(br)
 	switch {
 	case derr == nil:
-		if f.Version != CurrentVersion {
+		if f.Version < PositionedVersion {
 			return e, false, fmt.Errorf("%w: legacy frame in segment %s", ErrUnsupportedVersion, path)
 		}
 		if f.StoreID != storeID {
@@ -393,7 +393,7 @@ func (l *Log) streamSegment(s segEntry, isLast bool, or int64, expected *int64, 
 			l.tailErr = derr
 			return false
 		}
-		if f.Version != CurrentVersion {
+		if f.Version < PositionedVersion {
 			l.tailErr = fmt.Errorf("%w: legacy frame in segment %d", ErrUnsupportedVersion, s.no)
 			return false
 		}

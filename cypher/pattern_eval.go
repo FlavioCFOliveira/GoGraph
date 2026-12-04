@@ -35,6 +35,7 @@ package cypher
 
 import (
 	"context"
+	"slices"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
@@ -286,7 +287,7 @@ func (pe *patternEvaluator) enumeratePatternMatches(ctx context.Context, pp *ast
 	var startIDs []graph.NodeID
 	if startNode != nil && startNode.Variable != nil {
 		varName := *startNode.Variable
-		if v, ok := row[varName]; ok {
+		if v, ok := row.Get(varName); ok {
 			id, resolved := nodeIDFromValue(v, mapper)
 			if !resolved {
 				return nil
@@ -323,7 +324,7 @@ func (pe *patternEvaluator) enumeratePatternMatches(ctx context.Context, pp *ast
 			// The start node's map reads the start node itself: bind it first
 			// (rmp #2916).
 			base := cloneRow(row)
-			base[*startNode.Variable] = nodeValueForID(pe.g, sid)
+			base.Set(*startNode.Variable, nodeValueForID(pe.g, sid))
 			props, ok, err := pe.resolveNodeProps(ctx, startNode, base)
 			if err != nil {
 				return err
@@ -341,7 +342,7 @@ func (pe *patternEvaluator) enumeratePatternMatches(ctx context.Context, pp *ast
 		}
 		base := cloneRow(row)
 		if startNode != nil && startNode.Variable != nil {
-			base[*startNode.Variable] = nodeValueForID(pe.g, sid)
+			base.Set(*startNode.Variable, nodeValueForID(pe.g, sid))
 		}
 		if err := pe.enumerateSteps(ctx, sid, steps, late, base, used, cb); err != nil {
 			return err
@@ -396,7 +397,7 @@ func (pe *patternEvaluator) enumerateSteps(ctx context.Context, srcID graph.Node
 			}
 			next := cloneRow(row)
 			if s.node != nil && s.node.Variable != nil {
-				next[*s.node.Variable] = nodeValueForID(pe.g, dstID)
+				next.Set(*s.node.Variable, nodeValueForID(pe.g, dstID))
 			}
 			if isLate {
 				if ok, err := pe.lateHopQualifies(ctx, s, c, dstID, next); err != nil || !ok {
@@ -457,10 +458,10 @@ func (pe *patternEvaluator) enumerateSteps(ctx context.Context, srcID graph.Node
 		}
 		next := cloneRow(row)
 		if s.node != nil && s.node.Variable != nil {
-			next[*s.node.Variable] = nodeValueForID(pe.g, dstID)
+			next.Set(*s.node.Variable, nodeValueForID(pe.g, dstID))
 		}
 		if s.rel != nil && s.rel.Variable != nil {
-			next[*s.rel.Variable] = relValueFromHop(pe.g, c, s.rel)
+			next.Set(*s.rel.Variable, relValueFromHop(pe.g, c, s.rel))
 		}
 		if isLate {
 			ok, err := pe.lateHopQualifies(ctx, s, c, dstID, next)
@@ -790,13 +791,11 @@ func pushRel(used relPath, r relInstance) relPath {
 }
 
 // cloneRow returns a shallow copy of row so the callback never mutates
-// the caller's map.
+// the caller's bindings. The copy owns its slots and overflow map, so the names
+// the walk binds on it — none of which the plan layout need hold — never reach
+// row (rmp #2876).
 func cloneRow(row expr.RowContext) expr.RowContext {
-	out := make(expr.RowContext, len(row)+2)
-	for k, v := range row {
-		out[k] = v
-	}
-	return out
+	return row.Clone()
 }
 
 // nodeValueForID materialises an expr.NodeValue for nodeID using the
@@ -913,7 +912,7 @@ func (pe *patternEvaluator) matchPattern(ctx context.Context, pp *ast.PathPatter
 	if startNode != nil && startNode.Variable != nil {
 		// Bound variable: look it up in the row.
 		varName := *startNode.Variable
-		if v, ok := row[varName]; ok {
+		if v, ok := row.Get(varName); ok {
 			id, resolved := nodeIDFromValue(v, mapper)
 			if !resolved {
 				// Variable is NULL or not a node — no match.
@@ -1114,7 +1113,7 @@ func (pe *patternEvaluator) boundEndID(np *ast.NodePattern, row expr.RowContext)
 	if np == nil || np.Variable == nil {
 		return 0, false, false
 	}
-	v, present := row[*np.Variable]
+	v, present := row.Get(*np.Variable)
 	if !present {
 		return 0, false, false
 	}
@@ -1269,12 +1268,13 @@ func (pe *patternEvaluator) matchOutgoingUnique(ctx context.Context, srcID graph
 //
 // The scan used to be a [graph.Mapper.Walk] whose callback tested the edge type
 // by key and recursed, re-entering the Mapper on the shard it held — the
-// deadlock [patternEvaluator.scanIncoming] documents. It now iterates NodeIDs
-// below [graph.Mapper.MaxNodeID] with no Mapper lock held, reading each entry
-// through the same snapshot-bound [lpg.ReadView.EntryView], and resolves a key
-// only for a slot that points at dstID. Unlike collecting the slots first, this
-// keeps the early exit on the first match. Without tracked relationships the
-// first slot of each source decides, exactly as for the bound end node.
+// deadlock [patternEvaluator.scanIncoming] documents. It now copies the interned
+// ids out in batches with [graph.Mapper.AppendIDs] (rmp #2901), so no Mapper lock
+// is held while a candidate is examined, reads each entry through the same
+// snapshot-bound [lpg.ReadView.EntryView], and resolves a key only for a slot
+// that points at dstID. Unlike collecting the slots first, this keeps the early
+// exit on the first match. Without tracked relationships the first slot of each
+// source decides, exactly as for the bound end node.
 func (pe *patternEvaluator) matchIncoming(ctx context.Context, dstID graph.NodeID, dstKey string, s step, remaining []step, row expr.RowContext, used relPath) (bool, error) {
 	mapper := pe.g.AdjList().Mapper()
 	if endID, endBound, endOK := pe.boundEndID(s.node, row); endBound {
@@ -1309,32 +1309,57 @@ func (pe *patternEvaluator) matchIncoming(ctx context.Context, dstID graph.NodeI
 		}
 		return false, nil
 	}
-	// Every interned NodeID is below MaxNodeID, and an id that does not resolve
-	// is skipped, so the loop reads the same entries a Walk would — in NodeID
-	// order instead of shard order, which an existential verdict does not depend
-	// on. A node interned after MaxNodeID was read is not visited; its arcs
-	// would belong to a write concurrent with this read, which no ordering
-	// guarantee covers.
-	for id, maxID := graph.NodeID(0), mapper.MaxNodeID(); id < maxID; id++ {
-		if err := ctx.Err(); err != nil {
-			return false, err
-		}
-		view := pe.g.EntryView(id)
-		for i, nb := range view.Neighbours {
-			if nb != dstID {
+	// The candidates are the interned ids, copied out of the Mapper a batch at a
+	// time by [graph.Mapper.AppendIDs] in [graph.Mapper.Walk] order (rmp #2901).
+	// Each shard's read lock is held only while its ids are copied, so no Mapper
+	// lock is held while a candidate is examined, resolved, or recursed from —
+	// the re-entry #2896 removed cannot come back. Unlike the NodeID loop it
+	// replaces, it visits exactly the interned ids rather than every id below
+	// [graph.Mapper.MaxNodeID]: with 256 shards that bound is about 256 times
+	// the fullest shard's size, several times the node count on a small or
+	// unevenly spread graph, and each surplus id cost an entry read.
+	//
+	// An id interned behind the cursor while the scan runs is not visited, and an
+	// id released after it was copied fails to resolve and is skipped; both
+	// belong to writes concurrent with this read, which no ordering guarantee
+	// covers. The buffer lives in this frame because the recursion below re-enters
+	// matchIncoming.
+	var buf [64]graph.NodeID
+	var cur graph.MapperCursor
+	for !cur.Done() {
+		var ids []graph.NodeID
+		ids, cur = mapper.AppendIDs(buf[:0], cur, len(buf))
+		for _, id := range ids {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			// Almost every candidate holds no slot into dstID, so the scan first asks
+			// only that of the entry's neighbour column, and copies the whole view
+			// into this large frame only for a candidate that does. Holding the
+			// full view across the scan cost about 15% of a miss on 513 nodes
+			// (rmp #3191). The second read is the one every slot below is taken
+			// from, so handle and slot index always come from one entry; a slot a
+			// concurrent write removed between the two reads is simply not found.
+			if !slices.Contains(pe.g.EntryView(id).Neighbours, dstID) {
 				continue
 			}
-			key, resolved := mapper.Resolve(id)
-			if !resolved {
-				break
-			}
-			hit := incomingSlot{key: key, id: id, handle: handleAt(view.Handles, i), slot: i}
-			found, err := pe.incomingSlotMatches(ctx, hit, dstID, dstKey, s, remaining, row, used)
-			if err != nil || found {
-				return found, err
-			}
-			if used == nil && s.props == nil {
-				break // the first slot id → dstID decides: every verdict is the pair's
+			view := pe.g.EntryView(id)
+			for i, nb := range view.Neighbours {
+				if nb != dstID {
+					continue
+				}
+				key, resolved := mapper.Resolve(id)
+				if !resolved {
+					break
+				}
+				hit := incomingSlot{key: key, id: id, handle: handleAt(view.Handles, i), slot: i}
+				found, err := pe.incomingSlotMatches(ctx, hit, dstID, dstKey, s, remaining, row, used)
+				if err != nil || found {
+					return found, err
+				}
+				if used == nil && s.props == nil {
+					break // the first slot id → dstID decides: every verdict is the pair's
+				}
 			}
 		}
 	}
@@ -1510,7 +1535,7 @@ func (pe *patternEvaluator) boundRelHop(cur graph.NodeID, s step, row expr.RowCo
 	if s.rel == nil || !ir.UserNamed(s.rel.Variable) {
 		return c, false, false
 	}
-	v, present := row[*s.rel.Variable]
+	v, present := row.Get(*s.rel.Variable)
 	if !present {
 		return c, false, false
 	}
@@ -1549,14 +1574,17 @@ func (pe *patternEvaluator) boundRelHop(cur graph.NodeID, s step, row expr.RowCo
 }
 
 // relIdentity extracts the identity of a relationship value — its stable handle
-// and its stored start and end nodes — from either representation a row may
-// carry. ok is false for every other value, NULL included.
+// and its stored start and end nodes. ok is false for every other value, NULL
+// included.
+//
+// A [*expr.LazyRelationshipValue] never reaches here, so it has no case (rmp
+// #2674). The lazy form is built only for a variable whose every use in the
+// evaluated expression is a scalar property access or a type predicate, and the
+// use analysis ([analyseNodeScalarUse]) bails out to the eager form on any
+// expression that holds a pattern — the only route into this function.
 func relIdentity(v expr.Value) (id uint64, start, end graph.NodeID, ok bool) {
-	switch r := v.(type) {
-	case expr.RelationshipValue:
+	if r, isRel := v.(expr.RelationshipValue); isRel {
 		return r.ID, graph.NodeID(r.StartID), graph.NodeID(r.EndID), true
-	case *expr.LazyRelationshipValue:
-		return r.ID(), graph.NodeID(r.StartID()), graph.NodeID(r.EndID()), true
 	}
 	return 0, 0, 0, false
 }
@@ -1573,7 +1601,7 @@ func (pe *patternEvaluator) checkStartNode(np *ast.NodePattern, props *nodePropV
 	// If variable is bound, it must equal srcID.
 	if np.Variable != nil {
 		varName := *np.Variable
-		if v, ok := row[varName]; ok {
+		if v, ok := row.Get(varName); ok {
 			mapper := pe.g.AdjList().Mapper()
 			boundID, resolved := nodeIDFromValue(v, mapper)
 			if !resolved || boundID != srcID {
@@ -1595,7 +1623,7 @@ func (pe *patternEvaluator) checkEndNode(s step, dstID graph.NodeID, row expr.Ro
 	}
 	if np.Variable != nil {
 		varName := *np.Variable
-		if v, ok := row[varName]; ok {
+		if v, ok := row.Get(varName); ok {
 			mapper := pe.g.AdjList().Mapper()
 			boundID, resolved := nodeIDFromValue(v, mapper)
 			if !resolved || boundID != dstID {
@@ -1874,6 +1902,12 @@ func nodeIDFromValue(v expr.Value, mapper *graph.Mapper[string]) (graph.NodeID, 
 		return graph.NodeID(t.ID), true
 	case expr.IntegerValue:
 		id := graph.NodeID(t)
+		_, ok := mapper.Resolve(id)
+		return id, ok
+	case *expr.LazyNodeValue:
+		// A subquery's correlated node may be bound lazily since rmp #3198,
+		// when the same expression also reads one of its properties.
+		id := graph.NodeID(t.ID())
 		_, ok := mapper.Resolve(id)
 		return id, ok
 	}

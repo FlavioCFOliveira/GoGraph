@@ -183,16 +183,13 @@ func TestLabelIntersect_PlanShape(t *testing.T) {
 		query:    `MATCH (n:Big) RETURN n.sid AS s`,
 		wantFire: false,
 	}, {
-		// A multi-label pattern combined with a property equality does NOT reach the
-		// index today — a documented limitation (docs/cypher.md) — so the
-		// intersection legitimately serves the label part and the property predicate
-		// stays as the residual Filter. Precedence against a seek that DOES fire is
-		// asserted separately in TestLabelIntersect_SingleLabelSeekUnaffected.
-		name:       "multilabel_with_property_intersects_and_keeps_filter",
-		query:      `MATCH (n:Big:Small {sid: "s00100"}) RETURN n.sid AS s`,
-		wantFire:   true,
-		wantOrder:  "Small" + intersectMarker + "Big",
-		wantFilter: true,
+		// A multi-label pattern combined with a property equality reaches the index
+		// since rmp #2207: the seek on (Big, sid) requires every label of each
+		// posting, so it subsumes the label conjunction and the intersection, tried
+		// after the seeks, does not fire.
+		name:     "multilabel_with_property_is_served_by_the_seek",
+		query:    `MATCH (n:Big:Small {sid: "s00100"}) RETURN n.sid AS s`,
+		wantFire: false,
 	}}
 
 	// An index on (Big, sid) so the precedence case has a seek to prefer.
@@ -233,12 +230,11 @@ func TestLabelIntersect_PlanShape(t *testing.T) {
 	}
 }
 
-// TestLabelIntersect_SingleLabelSeekUnaffected is the precedence assertion that
-// can actually bite. A multi-label pattern combined with a property equality does
-// not reach the index today (a documented limitation), so "the seek wins over the
-// intersection" is untestable on an eligible shape — the real risk is that adding
-// a peephole to the Selection build perturbs the seek that DOES fire. This pins
-// that it does not: a single-label indexed equality still plans a seek, with the
+// TestLabelIntersect_SingleLabelSeekUnaffected is a precedence assertion: adding
+// a peephole to the Selection build must not perturb the seek that fires. (The
+// multi-label form of the same precedence — the seek winning over the
+// intersection — is the multilabel_with_property case of
+// TestLabelIntersect_PlanShape since rmp #2207.) This pins a single-label indexed equality still plans a seek, with the
 // intersection enabled and disabled alike.
 func TestLabelIntersect_SingleLabelSeekUnaffected(t *testing.T) {
 	t.Parallel()

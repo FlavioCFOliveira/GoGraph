@@ -238,6 +238,7 @@ func TestIndexBuild_ExplicitCommitRacingCreateIndex(t *testing.T) {
 // session contract"; TestMergeVisibility_SessionContract pins both halves).
 // An index build holds commits in flight long enough to open that window.
 func TestIndexBuild_CreateDropUnderCommittingWriters(t *testing.T) {
+	t.Parallel()
 	for _, arm := range []struct {
 		writers   int
 		walBacked bool

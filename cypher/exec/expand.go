@@ -58,6 +58,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
+	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
 // Direction controls which edges Expand follows.
@@ -1713,6 +1714,12 @@ func (op *Expand) columnarOutputChunk(capacity int) *Chunk {
 // scratchPos). A short return (n < maxRows) therefore means the CHILD is exhausted,
 // which the drain relies on for end-of-stream.
 func (op *Expand) fillChunk(dst *Chunk, maxRows int) (int, error) {
+	// cRow is -1 exactly from Init until the first child batch is pulled, so this
+	// counts one engagement per execution without a field of its own (the Expand
+	// layout is pinned by expand_layout_test.go).
+	if op.cRow == -1 && !op.cScanDone {
+		metrics.IncCounter(metricColumnarExpandEngage, 1)
+	}
 	op.chunkMode = true
 	n := 0
 	for n < maxRows {

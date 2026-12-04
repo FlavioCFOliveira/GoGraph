@@ -42,6 +42,15 @@ package snapshot
 //                         [elem-valueLen]byte elem-value
 //                     Nesting is not permitted: list elements must not be
 //                     PropList themselves.
+//   PropTemporal (8) → the lpg.Temporal binary encoding (a kind byte and
+//                     fixed-width fields; see [lpg.Temporal.AppendBinary]).
+//                     Format version 2 and later (rmp #3186). In a version-1
+//                     file a temporal is a PropString whose first byte tags
+//                     its kind; the reader converts it.
+//   PropPoint   (9) → the lpg.Point binary encoding: int64 SRID LE, then X, Y
+//                     and, for a 3D SRID, Z as float64 LE bits (24 or 32
+//                     bytes; see [lpg.Point.AppendBinary]). Format version 3
+//                     and later (rmp #2048).
 //
 // The whole file is covered by a single CRC32C (Castagnoli) recorded
 // in the surrounding manifest's FileEntry, including the magic
@@ -90,10 +99,25 @@ const MetricPropertiesSkippedEmptyRegistry = "store.snapshot.WriteProperties.ski
 const propertiesMagic uint32 = 0x50525053
 
 // propertiesFormatVersion is the properties.bin internal format
-// version. It is independent of [ManifestVersion]: a future
-// properties.bin layout change bumps this byte without forcing a
-// manifest schema bump.
-const propertiesFormatVersion uint32 = 1
+// version the writer emits. It is independent of [ManifestVersion]: a
+// properties.bin layout change bumps this without forcing a manifest
+// schema bump.
+//
+// Version 2 (rmp #3186) added PropTemporal (kind 8): a string in it is always a
+// string. Version 3 (rmp #2048) added PropPoint (kind 9); a version-2 file never
+// holds one and is read unchanged. A build that predates a version refuses the
+// file as [ErrPropertiesCorrupted] ("unsupported properties format version").
+const propertiesFormatVersion uint32 = 3
+
+// propertiesFormatVersionTemporal is the version written from rmp #3186 until rmp
+// #2048, still read. It differs from the current version only in never holding a
+// PropPoint.
+const propertiesFormatVersionTemporal uint32 = 2
+
+// propertiesFormatVersionTagged is the version written before rmp #3186, still
+// read. A temporal in it is a PropString whose first byte tags its kind, which
+// the reader converts with [lpg.UpgradeLegacyTagged].
+const propertiesFormatVersionTagged uint32 = 1
 
 // ErrPropertiesCorrupted is returned by [ReadProperties] when the
 // properties.bin file is structurally malformed (bad magic, truncated
@@ -138,6 +162,9 @@ type PropertiesReadback struct {
 	// [LoadSnapshotFull] sets it; a readback parsed by [ReadProperties] alone
 	// carries the v1 rule (nil). A pointer keeps the readback the size it was.
 	slotRule *slotPropsRule
+	// legacyTags reports a [propertiesFormatVersionTagged] file: its tagged
+	// temporal strings are converted when the values are decoded (rmp #3186).
+	legacyTags bool
 }
 
 // slotPropsRule is the edge-record rule of a version-6 snapshot: a record
@@ -814,6 +841,12 @@ func encodePropertyValue(v lpg.PropertyValue) ([]byte, error) {
 		return out, nil
 	case lpg.PropList:
 		return encodeListPropertyValue(v)
+	case lpg.PropTemporal:
+		t, _ := v.Temporal()
+		return t.AppendBinary(nil)
+	case lpg.PropPoint:
+		p, _ := v.Point()
+		return p.AppendBinary(nil)
 	default:
 		return nil, fmt.Errorf("snapshot: unknown property kind %d", v.Kind())
 	}
@@ -966,6 +999,26 @@ func encodePropertyValueInto(a *propValueArena, v lpg.PropertyValue) ([]byte, er
 		b := a.reserve(len(payload))
 		copy(b, payload)
 		return b, nil
+	case lpg.PropTemporal:
+		t, _ := v.Temporal()
+		var scratch [320]byte
+		enc, err := t.AppendBinary(scratch[:0])
+		if err != nil {
+			return nil, err
+		}
+		b := a.reserve(len(enc))
+		copy(b, enc)
+		return b, nil
+	case lpg.PropPoint:
+		p, _ := v.Point()
+		var scratch [32]byte
+		enc, err := p.AppendBinary(scratch[:0])
+		if err != nil {
+			return nil, err
+		}
+		b := a.reserve(len(enc))
+		copy(b, enc)
+		return b, nil
 	default:
 		return nil, fmt.Errorf("snapshot: unknown property kind %d", v.Kind())
 	}
@@ -987,7 +1040,7 @@ func ReadProperties(r io.Reader) (PropertiesReadback, error) {
 	defer metrics.Time("store.snapshot.ReadProperties").Stop()
 	br := bufio.NewReader(r)
 
-	keys, err := readPropertiesKeys(br)
+	keys, legacyTags, err := readPropertiesKeys(br)
 	if err != nil {
 		metrics.IncCounter("store.snapshot.ReadProperties.errors", 1)
 		return PropertiesReadback{}, err
@@ -1034,6 +1087,7 @@ func ReadProperties(r io.Reader) (PropertiesReadback, error) {
 		Keys:           keys,
 		NodeProperties: nodes,
 		EdgeProperties: edges,
+		legacyTags:     legacyTags,
 	}, nil
 }
 
@@ -1041,51 +1095,54 @@ func ReadProperties(r io.Reader) (PropertiesReadback, error) {
 // version) and the embedded key string table. Every failure wraps
 // [ErrPropertiesCorrupted]. It is shared by [ReadProperties] and the streamed
 // restore ([restoreProperties]), so both enforce one structural contract.
-func readPropertiesKeys(br *bufio.Reader) ([]string, error) {
+//
+// legacyTags reports a [propertiesFormatVersionTagged] file, whose temporal
+// values are tagged strings the caller converts with [lpg.UpgradeLegacyTagged].
+func readPropertiesKeys(br *bufio.Reader) (keys []string, legacyTags bool, err error) {
 	var magic uint32
 	if err := binary.Read(br, binary.LittleEndian, &magic); err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrPropertiesCorrupted, err)
+		return nil, false, fmt.Errorf("%w: %w", ErrPropertiesCorrupted, err)
 	}
 	if magic != propertiesMagic {
-		return nil, fmt.Errorf("%w: bad magic %#x", ErrPropertiesCorrupted, magic)
+		return nil, false, fmt.Errorf("%w: bad magic %#x", ErrPropertiesCorrupted, magic)
 	}
 	var version uint32
 	if err := binary.Read(br, binary.LittleEndian, &version); err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrPropertiesCorrupted, err)
+		return nil, false, fmt.Errorf("%w: %w", ErrPropertiesCorrupted, err)
 	}
-	if version != propertiesFormatVersion {
-		return nil, fmt.Errorf("%w: unsupported properties format version %d",
+	if version != propertiesFormatVersion && version != propertiesFormatVersionTemporal && version != propertiesFormatVersionTagged {
+		return nil, false, fmt.Errorf("%w: unsupported properties format version %d",
 			ErrPropertiesCorrupted, version)
 	}
 
 	var keyCount uint64
 	if err := binary.Read(br, binary.LittleEndian, &keyCount); err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrPropertiesCorrupted, err)
+		return nil, false, fmt.Errorf("%w: %w", ErrPropertiesCorrupted, err)
 	}
 	if keyCount > 1<<30 {
-		return nil, fmt.Errorf("%w: implausible key count %d",
+		return nil, false, fmt.Errorf("%w: implausible key count %d",
 			ErrPropertiesCorrupted, keyCount)
 	}
 	// Clamp the eager reservation: a hostile keyCount (up to 1<<30, a ~16 GiB
 	// string-header allocation) is bounded to propertiesCapHintMax; the
 	// per-key read loop grows via append and fails on the first truncated read.
-	keys := make([]string, 0, capHint(keyCount, propertiesCapHintMax))
+	keys = make([]string, 0, capHint(keyCount, propertiesCapHintMax))
 	for i := uint64(0); i < keyCount; i++ {
 		var n uint32
 		if err := binary.Read(br, binary.LittleEndian, &n); err != nil {
-			return nil, fmt.Errorf("%w: %w", ErrPropertiesCorrupted, err)
+			return nil, false, fmt.Errorf("%w: %w", ErrPropertiesCorrupted, err)
 		}
 		if n > maxStringTableLen {
-			return nil, fmt.Errorf("%w: implausible key len %d",
+			return nil, false, fmt.Errorf("%w: implausible key len %d",
 				ErrPropertiesCorrupted, n)
 		}
 		buf := make([]byte, n)
 		if _, err := io.ReadFull(br, buf); err != nil {
-			return nil, fmt.Errorf("%w: %w", ErrPropertiesCorrupted, err)
+			return nil, false, fmt.Errorf("%w: %w", ErrPropertiesCorrupted, err)
 		}
 		keys = append(keys, string(buf))
 	}
-	return keys, nil
+	return keys, version == propertiesFormatVersionTagged, nil
 }
 
 // readPropertiesSectionCount reads the record count that opens the node or the
@@ -1297,7 +1354,7 @@ func readEdgePropRecord(br *bufio.Reader, out *EdgePropertyEntry, keyCount uint6
 func validKind(k lpg.PropertyKind) bool {
 	switch k {
 	case lpg.PropString, lpg.PropInt64, lpg.PropFloat64,
-		lpg.PropBool, lpg.PropTime, lpg.PropBytes, lpg.PropList:
+		lpg.PropBool, lpg.PropTime, lpg.PropBytes, lpg.PropList, lpg.PropTemporal, lpg.PropPoint:
 		return true
 	}
 	return false
@@ -1369,8 +1426,31 @@ func decodePropertyValue(kind lpg.PropertyKind, raw []byte) (lpg.PropertyValue, 
 		return lpg.BytesValue(cp), nil
 	case lpg.PropList:
 		return decodeListPropertyValue(raw)
+	case lpg.PropTemporal:
+		var t lpg.Temporal
+		if err := t.UnmarshalBinary(raw); err != nil {
+			return lpg.PropertyValue{}, fmt.Errorf("%w: %w", ErrPropertiesCorrupted, err)
+		}
+		return lpg.TemporalValue(t), nil
+	case lpg.PropPoint:
+		var p lpg.Point
+		if err := p.UnmarshalBinary(raw); err != nil {
+			return lpg.PropertyValue{}, fmt.Errorf("%w: %w", ErrPropertiesCorrupted, err)
+		}
+		return lpg.PointValue(p), nil
 	}
 	return lpg.PropertyValue{}, fmt.Errorf("%w: decode unknown kind %d", ErrPropertiesCorrupted, kind)
+}
+
+// decodeVersionedPropertyValue is [decodePropertyValue] for a value read from a
+// file that may predate rmp #3186: with legacyTags set, a tagged temporal string
+// is converted to the PropTemporal it encodes ([lpg.UpgradeLegacyTagged]).
+func decodeVersionedPropertyValue(kind lpg.PropertyKind, raw []byte, legacyTags bool) (lpg.PropertyValue, error) {
+	v, err := decodePropertyValue(kind, raw)
+	if err == nil && legacyTags {
+		v = lpg.UpgradeLegacyTagged(v)
+	}
+	return v, err
 }
 
 // listElemMinBytes is the smallest number of bytes one PropList element
@@ -1484,12 +1564,12 @@ func ApplyPropertiesToGraph[N comparable, W any](g *lpg.Graph[N, W], rb Properti
 // flushes it.
 func feedPropertiesReadback(rb *PropertiesReadback, sink snaprestore.PropertySink) error {
 	for i := range rb.NodeProperties {
-		if err := feedNodeProperty(&rb.NodeProperties[i], rb.Keys, sink); err != nil {
+		if err := feedNodeProperty(&rb.NodeProperties[i], rb.Keys, rb.legacyTags, sink); err != nil {
 			return err
 		}
 	}
 	for i := range rb.EdgeProperties {
-		feedEdgeProperty(&rb.EdgeProperties[i], rb.Keys, sink)
+		feedEdgeProperty(&rb.EdgeProperties[i], rb.Keys, rb.legacyTags, sink)
 	}
 	sink.Flush()
 	return nil
@@ -1500,12 +1580,12 @@ func feedPropertiesReadback(rb *PropertiesReadback, sink snaprestore.PropertySin
 // restore ([restoreProperties]), so both make the same calls on the graph. A
 // record whose key index or value does not resolve is skipped and counted; the
 // error is the graph's refusal of the write.
-func feedNodeProperty(np *NodePropertyEntry, keys []string, sink snaprestore.PropertySink) error {
+func feedNodeProperty(np *NodePropertyEntry, keys []string, legacyTags bool, sink snaprestore.PropertySink) error {
 	if uint64(np.KeyIdx) >= uint64(len(keys)) {
 		metrics.IncCounter("store.snapshot.ApplyProperties.unresolved", 1)
 		return nil
 	}
-	v, err := decodePropertyValue(np.Kind, np.ValueBytes)
+	v, err := decodeVersionedPropertyValue(np.Kind, np.ValueBytes, legacyTags)
 	if err != nil {
 		metrics.IncCounter("store.snapshot.ApplyProperties.unresolved", 1)
 		return nil //nolint:nilerr // an undecodable value is skipped and counted, never fatal (see ApplyPropertiesToGraph)
@@ -1519,12 +1599,12 @@ func feedNodeProperty(np *NodePropertyEntry, keys []string, sink snaprestore.Pro
 // feedEdgeProperty decodes one edge property record and hands it to sink (see
 // [feedNodeProperty]). It decodes the value, so ep.ValueBytes may be reused
 // once it returns.
-func feedEdgeProperty(ep *EdgePropertyEntry, keys []string, sink snaprestore.PropertySink) {
+func feedEdgeProperty(ep *EdgePropertyEntry, keys []string, legacyTags bool, sink snaprestore.PropertySink) {
 	if uint64(ep.KeyIdx) >= uint64(len(keys)) {
 		metrics.IncCounter("store.snapshot.ApplyProperties.unresolved", 1)
 		return
 	}
-	v, err := decodePropertyValue(ep.Kind, ep.ValueBytes)
+	v, err := decodeVersionedPropertyValue(ep.Kind, ep.ValueBytes, legacyTags)
 	if err != nil {
 		metrics.IncCounter("store.snapshot.ApplyProperties.unresolved", 1)
 		return

@@ -40,6 +40,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	indexbtree "github.com/FlavioCFOliveira/GoGraph/graph/index/btree"
 	indexhash "github.com/FlavioCFOliveira/GoGraph/graph/index/hash"
+	"github.com/FlavioCFOliveira/GoGraph/graph/index/relprop"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/store/snapshot"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
@@ -47,11 +48,8 @@ import (
 
 // projectStringPropValue projects an index.Change value payload (an
 // lpg.PropertyValue on the engine's write path) to a hash-index string key.
-// ok is false for absent payloads, non-string property kinds, and the
-// SOH-tagged temporal encodings (see decodeTemporalString): a temporal value
-// is not equal to any plain Cypher string, so indexing its raw encoded form
-// would let a pathological string literal seek match a node the scan+filter
-// path would reject.
+// ok is false for absent payloads and non-string property kinds. A temporal
+// is a PropTemporal (rmp #3186), so a string payload is always a string.
 func projectStringPropValue(v any) (string, bool) {
 	pv, ok := propValueOf(v)
 	if !ok || pv.Kind() != lpg.PropString {
@@ -59,9 +57,6 @@ func projectStringPropValue(v any) (string, bool) {
 	}
 	s, ok := pv.String()
 	if !ok {
-		return "", false
-	}
-	if _, isTemporal := decodeTemporalString(s); isTemporal {
 		return "", false
 	}
 	return s, true
@@ -905,10 +900,15 @@ func (e *Engine) backfillNodeBTreeIndex(
 
 // indexFanoutActive reports whether the write path must capture old property
 // values and node-removal changes for the secondary-index fan-out: only when
-// a change buffer is wired AND at least one index is registered. Registration
-// happens under the writer serialisation the calling transaction already
-// holds, so the count cannot change mid-transaction. Keeping the capture
-// gated spares index-free workloads the extra pre-image reads.
+// a change buffer is wired AND at least one index is registered. Keeping the
+// capture gated spares index-free workloads the extra pre-image reads.
+//
+// The answer can change during a transaction: an AUTOCOMMIT statement holds
+// the schema gate for its whole bracket, so no index registers under it, but an
+// EXPLICIT transaction does not, and a CREATE INDEX waits for it only once it
+// decides its commit (rmp #2936, audit F3 of rmp #2166). A change that needs no
+// value capture — a relationship removal or typing — is therefore queued
+// whenever a buffer exists ([enqueueEdgeRemoval]), not behind this gate.
 func indexFanoutActive(g *lpg.Graph[string, float64], buf *exec.IndexBuffer) bool {
 	if buf == nil {
 		return false
@@ -950,7 +950,12 @@ func enqueueNodeRemovalChanges(g *lpg.Graph[string, float64], buf *exec.IndexBuf
 type indexDefEntry struct {
 	label    string
 	property string
-	hash     bool // true: hash index; false: btree index
+	hash     bool // true: hash index; false: btree index (node indexes)
+	// bsi marks a bit-sliced node index (rmp #3200); hash is then false.
+	bsi bool
+	// rel is the flavour of a relationship index (rmp #2166), zero for a node
+	// index; label then holds the relationship type.
+	rel relprop.Kind
 }
 
 // indexDefRegistry is the engine's live registry of USER secondary-index
@@ -984,6 +989,14 @@ func (r *indexDefRegistry) record(name string, e indexDefEntry) {
 	r.mu.Unlock()
 }
 
+// get returns the definition recorded for name.
+func (r *indexDefRegistry) get(name string) (indexDefEntry, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	e, ok := r.byName[name]
+	return e, ok
+}
+
 // forget removes the definition for name, the dual of record for DROP INDEX.
 // Dropping a name that was never recorded is a no-op.
 func (r *indexDefRegistry) forget(name string) {
@@ -1000,20 +1013,22 @@ func (r *indexDefRegistry) count() int {
 	return n
 }
 
-// labelProp returns the (label, property) recorded for the user index named
+// describe returns the (label, property) recorded for the user index named
 // name, and ok=true when name is a user index. It returns ("", "", false) for
 // any name the registry does not hold — a UNIQUE-constraint backing index or a
 // numeric companion, neither of which ever enters this registry. It is the
 // enrichment source SHOW INDEXES uses to populate its labelsOrTypes/properties
 // columns for user indexes (#1922).
-func (r *indexDefRegistry) labelProp(name string) (label, property string, ok bool) {
+//
+// describe also returns the relationship flavour (zero for a node index).
+func (r *indexDefRegistry) describe(name string) (label, property string, rel relprop.Kind, ok bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	e, found := r.byName[name]
 	if !found {
-		return "", "", false
+		return "", "", 0, false
 	}
-	return e.label, e.property, true
+	return e.label, e.property, e.rel, true
 }
 
 // specs returns the registered definitions as snapshot index-def specs in
@@ -1027,7 +1042,12 @@ func (r *indexDefRegistry) specs() []snapshot.IndexDefSpec {
 	out := make([]snapshot.IndexDefSpec, 0, len(r.byName))
 	for name, e := range r.byName {
 		kind := uint8(txn.IndexKindBTree)
-		if e.hash {
+		switch {
+		case e.rel != 0:
+			kind = uint8(txnRelKind(e.rel))
+		case e.bsi:
+			kind = uint8(txn.IndexKindBSI)
+		case e.hash:
 			kind = uint8(txn.IndexKindHash)
 		}
 		out = append(out, snapshot.IndexDefSpec{
@@ -1089,6 +1109,14 @@ func (e *Engine) registerRecoveredIndexes(defs []IndexDef) {
 	idxMgr := e.g.IndexManager()
 	for i := range defs {
 		d := defs[i]
+		if rk, isRel := relKindFromTxn(d.wireKind()); isRel {
+			e.registerRecoveredRelIndex(d, rk)
+			continue
+		}
+		if d.wireKind() == txn.IndexKindBSI {
+			e.registerRecoveredBSIIndex(d)
+			continue
+		}
 		// Seed the engine index-def registry from the recovered def. This is the
 		// gap-closing step of #1755 option (b): the def carries label/property
 		// even when the bound-index build below falls back to an unbound

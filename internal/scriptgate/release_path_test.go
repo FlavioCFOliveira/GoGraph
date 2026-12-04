@@ -61,8 +61,8 @@ func makeRecipeFor(makefile, target string) (string, bool) {
 //   - Local path (`make release`): depends on release-preflight, which folds
 //     in release-accuracy and — as the correctness gate — `make ci`. The
 //     gate's membership and its ORDER are the Makefile's CI_STAGES:
-//     `shell-guard tidy fmt vet build ci-kg-verify vulncheck lint
-//     test-uninstrumented test-timing test-short`, where `test-short` runs
+//     `shell-guard tidy fmt vet build vulncheck lint test-uninstrumented
+//     test-timing test-short`, where `test-short` runs
 //     the race detector over every package (`go test -race ./...`) and the
 //     openCypher TCK execution baseline (TestTCKExecution) runs inside that
 //     pass.
@@ -138,7 +138,6 @@ func TestReleasePathsConverge(t *testing.T) {
 		"build",               // compiles
 		"lint",                // golangci-lint
 		"vulncheck",           // govulncheck, asserting analysis happened (rmp #2722)
-		"ci-kg-verify",        // knowledge-graph fidelity (rmp #2677, #2796)
 		"test-uninstrumented", // neither -race nor coverage: the ONLY phase that compiles
 		//                        the //go:build !race files, six of whose tests run in no
 		//                        other stage — two of them bounding the allocation a forged

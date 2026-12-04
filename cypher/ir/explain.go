@@ -151,6 +151,8 @@ func operatorName(plan LogicalPlan) string {
 		return "SubqueryExists"
 	case *SubqueryCount:
 		return "SubqueryCount"
+	case *CallSubquery:
+		return "CallSubquery"
 
 	// Pipeline operators
 	case *Eager:

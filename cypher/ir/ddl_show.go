@@ -25,7 +25,7 @@ import "github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 // single source of truth shared by the executor (cypher.runShowConstraints, which
 // builds rows in this order) and the parser (parseShow, which validates YIELD
 // item names against it).
-var ShowConstraintColumns = []string{"name", "type", "entityType", "labelsOrTypes", "properties"}
+var ShowConstraintColumns = []string{"name", "type", "entityType", "labelsOrTypes", "properties", "propertyType"}
 
 // ShowIndexColumns is the ordered SHOW INDEXES output schema, shared by the
 // executor and the parser for the same reason as [ShowConstraintColumns].

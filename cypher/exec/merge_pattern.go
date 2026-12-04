@@ -90,6 +90,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index"
@@ -100,13 +101,17 @@ import (
 type mergePatternNode struct {
 	propsEvalFn PropsEvalFn // nil when every property is a literal
 	varName     string
-	propsRaw    string
+	propsMap    ast.Expression // inline property map (*ast.MapLiteral), nil when absent
 	labels      []string
-	props       []propLiteral // static (literal) props, parsed once from propsRaw
+	props       []propLiteral // static (literal) props, resolved once from propsMap
 	col         int           // valid when bound: input-row column holding the NodeID
 	outCol      int           // output-row column for this position's binding; -1 if none
-	bound       bool
-	parsed      bool
+	// aliasOf is 1 + the index of the earlier fresh position this one repeats,
+	// in a cyclic pattern such as `MERGE (a)-[:R]->(b)-[:R]->(a)`; 0 when the
+	// position introduces its own node (rmp #3209).
+	aliasOf int
+	bound   bool
+	parsed  bool
 }
 
 // mergePatternHop describes one relationship hop connecting chain positions
@@ -127,7 +132,7 @@ type mergePatternHop struct {
 	relPropsEvalFn PropsEvalFn
 	relVar         string
 	relType        string
-	relPropsRaw    string
+	relPropsMap    ast.Expression // inline property map (*ast.MapLiteral), nil when absent
 	relProps       []propLiteral
 	relCol         int // -1 if anonymous
 	parsed         bool
@@ -259,9 +264,28 @@ func (op *MergePattern) AddBoundNode(varName string, col int) *MergePattern {
 // AddFreshNode appends a chain position this MERGE clause introduces fresh.
 // outCol is the output-row column that receives the matched-or-created
 // NodeID as an expr.IntegerValue; pass -1 if the variable is never
-// referenced downstream (still searched/created, just not projected).
-func (op *MergePattern) AddFreshNode(varName string, labels []string, propsRaw string, outCol int) *MergePattern {
-	op.nodes = append(op.nodes, mergePatternNode{varName: varName, bound: false, labels: labels, propsRaw: propsRaw, outCol: outCol})
+// referenced downstream (still searched/created, just not projected). props is
+// the node's parsed inline property map (a *ast.MapLiteral), nil when absent;
+// its keys are used verbatim.
+//
+// A non-empty varName that an earlier fresh position already carries names
+// the SAME node: the pattern is cyclic (`(a)-[:R]->(b)-[:R]->(a)`). The search
+// then requires that position to be the node bound at the earlier one, and the
+// create step reuses that node instead of creating another, so the whole
+// pattern is matched or created as one unit, as openCypher MERGE requires
+// (rmp #3209). Its labels and properties, when given, constrain and are
+// written to that one node.
+func (op *MergePattern) AddFreshNode(varName string, labels []string, props ast.Expression, outCol int) *MergePattern {
+	n := mergePatternNode{varName: varName, bound: false, labels: labels, propsMap: props, outCol: outCol}
+	if varName != "" {
+		for i := range op.nodes {
+			if !op.nodes[i].bound && op.nodes[i].aliasOf == 0 && op.nodes[i].varName == varName {
+				n.aliasOf = i + 1
+				break
+			}
+		}
+	}
+	op.nodes = append(op.nodes, n)
 	return op
 }
 
@@ -278,7 +302,7 @@ func (op *MergePattern) WithLabelSource(src MergeLabelSource) *MergePattern {
 // most-recently-added fresh node (mirroring [CreateNode.WithPropsEvalFn|
 // CreateNode.WithPropsEvalFn]). Used when that node's property map contains
 // non-literal expressions (parameters, variable references) that
-// [parsePropLiteral] cannot resolve at plan-construction time; the dynamic
+// [propMapDeferred] cannot resolve at plan-construction time; the dynamic
 // entries are merged with the map's literal entries at both search and
 // create time (see [mergeProps]), taking precedence on key collision. Without
 // this, a node position's parameterised properties would be silently
@@ -304,7 +328,7 @@ func (op *MergePattern) effectiveNodeProps(n *mergePatternNode, childRow Row) ([
 // most-recently-added hop (mirroring [MergePattern.WithNodePropsEvalFn]). Used
 // when that hop's relationship property map contains a non-literal expression
 // (a variable reference, property access, or arithmetic — e.g.
-// `(a)-[:R {kind: row.pk}]->(b)`) that [parsePropLiteral] cannot resolve at
+// `(a)-[:R {kind: row.pk}]->(b)`) that [propMapDeferred] cannot resolve at
 // plan-construction time. The dynamic entries are merged with the map's literal
 // entries at both search and create time (see [MergePattern.effectiveHopProps]),
 // taking precedence on key collision. Without this, a hop's row-driven
@@ -342,15 +366,16 @@ func (op *MergePattern) effectiveHopProps(h *mergePatternHop, childRow Row) ([]p
 // chain positions. relCol is the output-row column for a named relationship
 // variable, or -1 for an anonymous one. reversed is true for an incoming
 // `<-` pattern, where the edge is stored from the next chain position back
-// to the current one.
-func (op *MergePattern) AddHop(relVar string, relCol int, relType, relPropsRaw string, undirected, reversed bool) *MergePattern {
-	op.hops = append(op.hops, mergePatternHop{relVar: relVar, relCol: relCol, relType: relType, relPropsRaw: relPropsRaw, undirected: undirected, reversed: reversed})
+// to the current one. relProps is the hop's parsed inline property map (a
+// *ast.MapLiteral), nil when absent; its keys are used verbatim.
+func (op *MergePattern) AddHop(relVar string, relCol int, relType string, relProps ast.Expression, undirected, reversed bool) *MergePattern {
+	op.hops = append(op.hops, mergePatternHop{relVar: relVar, relCol: relCol, relType: relType, relPropsMap: relProps, undirected: undirected, reversed: reversed})
 	return op
 }
 
 // WithParams attaches query parameters for $name substitution in every
-// node's and every hop's inline property map, re-parsing each non-empty raw
-// map with parameter references resolved to concrete literal values.
+// node's and every hop's inline property map, re-resolving each present map
+// with parameter references resolved to concrete literal values.
 // Mirrors [CreateNode.WithParams]: resolving parameters once here, at build
 // time, is cheaper than a per-row [PropsEvalFn] and is correct because
 // parameter values are constant for the whole query execution. Must be
@@ -361,24 +386,24 @@ func (op *MergePattern) WithParams(params map[string]expr.Value) (*MergePattern,
 	}
 	for i := range op.nodes {
 		n := &op.nodes[i]
-		if n.propsRaw == "" {
+		if isNilPropMap(n.propsMap) {
 			continue
 		}
-		props, err := parsePropLiteralWithParamsMerge(n.propsRaw, params)
+		props, err := propMapWithParams(n.propsMap, params, true)
 		if err != nil {
-			return nil, fmt.Errorf("exec: MergePattern: parse node %q properties %q: %w", n.varName, n.propsRaw, err)
+			return nil, fmt.Errorf("exec: MergePattern: parse node %q properties %q: %w", n.varName, propMapText(n.propsMap), err)
 		}
 		n.props = props
 		n.parsed = true
 	}
 	for i := range op.hops {
 		h := &op.hops[i]
-		if h.relPropsRaw == "" {
+		if isNilPropMap(h.relPropsMap) {
 			continue
 		}
-		props, err := parsePropLiteralWithParamsMerge(h.relPropsRaw, params)
+		props, err := propMapWithParams(h.relPropsMap, params, true)
 		if err != nil {
-			return nil, fmt.Errorf("exec: MergePattern: parse relationship properties %q: %w", h.relPropsRaw, err)
+			return nil, fmt.Errorf("exec: MergePattern: parse relationship properties %q: %w", propMapText(h.relPropsMap), err)
 		}
 		h.relProps = props
 		h.parsed = true
@@ -710,10 +735,10 @@ func (op *MergePattern) parseLazy() error {
 		if n.parsed {
 			continue
 		}
-		if n.propsRaw != "" {
-			props, err := parsePropLiteral(n.propsRaw)
+		if !isNilPropMap(n.propsMap) {
+			props, err := propMapDeferred(n.propsMap)
 			if err != nil {
-				return fmt.Errorf("parse node %q properties %q: %w", n.varName, n.propsRaw, err)
+				return fmt.Errorf("parse node %q properties %q: %w", n.varName, propMapText(n.propsMap), err)
 			}
 			n.props = props
 		}
@@ -724,10 +749,10 @@ func (op *MergePattern) parseLazy() error {
 		if h.parsed {
 			continue
 		}
-		if h.relPropsRaw != "" {
-			props, err := parsePropLiteral(h.relPropsRaw)
+		if !isNilPropMap(h.relPropsMap) {
+			props, err := propMapDeferred(h.relPropsMap)
 			if err != nil {
-				return fmt.Errorf("parse relationship properties %q: %w", h.relPropsRaw, err)
+				return fmt.Errorf("parse relationship properties %q: %w", propMapText(h.relPropsMap), err)
 			}
 			h.relProps = props
 		}
@@ -758,6 +783,34 @@ func (b binding) hopStorageOrder(i int) (srcIdx, dstIdx int) {
 		return i, i + 1
 	}
 	return i + 1, i
+}
+
+// reusesRelationship reports whether candidate c, extending b from the node
+// fromID, binds a relationship instance an earlier hop of b already bound.
+// A MERGE pattern matches as MATCH does, so its relationships are pairwise
+// distinct (openCypher 9, relationship isomorphism). A cyclic pattern makes
+// the reuse reachable: `(a)-[:R]->(b)-[:R]->(a)` against one self-loop on a
+// node carrying both labels would otherwise match the loop twice (rmp #3209).
+// An instance is identified by its stored endpoints and its handle; a handle
+// of 0 carries no identity and is never treated as a reuse.
+func (b binding) reusesRelationship(fromID graph.NodeID, c hopCandidate) bool {
+	if c.handle == 0 {
+		return false
+	}
+	src, dst := fromID, c.node
+	if !c.fwd {
+		src, dst = dst, src
+	}
+	for i := 0; i+1 < len(b); i++ {
+		if b[i+1].handle != c.handle {
+			continue
+		}
+		s, d := b.hopStorageOrder(i)
+		if b[s].node == src && b[d].node == dst {
+			return true
+		}
+	}
+	return false
 }
 
 // hopHandle returns the stable handle of the relationship instance bound for
@@ -841,11 +894,22 @@ func (op *MergePattern) search(childRow Row) ([]binding, error) {
 				}
 				hopProps = hp
 			}
-			cands, err := op.expandCandidates(fromKey, hop, target, evalRow, hopProps)
+			var cands []hopCandidate
+			var err error
+			if target.aliasOf > 0 {
+				// The target repeats an earlier position of this binding: the
+				// only admissible node is the one bound there (rmp #3209).
+				cands, err = op.aliasCandidates(b[target.aliasOf-1].node, fromKey, hop, target, evalRow, hopProps)
+			} else {
+				cands, err = op.expandCandidates(fromKey, hop, target, evalRow, hopProps)
+			}
 			if err != nil {
 				return nil, err
 			}
 			for _, c := range cands {
+				if b.reusesRelationship(fromID, c) {
+					continue
+				}
 				extended := make(binding, len(b), len(b)+1)
 				copy(extended, b)
 				next = append(next, append(extended, bindingSlot(c)))
@@ -854,6 +918,28 @@ func (op *MergePattern) search(childRow Row) ([]binding, error) {
 		frontier = next
 	}
 	return frontier, nil
+}
+
+// aliasCandidates is [MergePattern.expandCandidates] for a target position that
+// repeats an earlier position of the binding: it yields the hop's instances
+// from fromKey to that already-bound node, provided the node also satisfies
+// the repeated position's own labels and properties.
+func (op *MergePattern) aliasCandidates(id graph.NodeID, fromKey string, hop *mergePatternHop, target *mergePatternNode, evalRow Row, hopProps []propLiteral) ([]hopCandidate, error) {
+	key, ok := op.mutator.ResolveNodeLabel(id)
+	if !ok {
+		return nil, nil
+	}
+	if !nodeMatchesAllLabels(target.labels, labelsInTx(op.mutator, key)) {
+		return nil, nil
+	}
+	props, err := op.effectiveNodeProps(target, evalRow)
+	if err != nil {
+		return nil, err
+	}
+	if !nodeMatchesAllPropertiesInTx(op.mutator, key, props) {
+		return nil, nil
+	}
+	return op.appendHopInstances(nil, fromKey, key, id, hop, hopProps), nil
 }
 
 // expandCandidates returns one candidate per relationship instance that
@@ -995,9 +1081,16 @@ func (op *MergePattern) createChain(childRow Row) (binding, error) {
 			b[i].node, keys[i] = id, key
 			continue
 		}
-		key := op.freshNodeKey()
-		if _, err := op.mutator.AddNode(key); err != nil {
-			return nil, fmt.Errorf("AddNode %q: %w", n.varName, err)
+		var key string
+		if n.aliasOf > 0 {
+			// A repeated position reuses the node created at its first
+			// occurrence; only its own labels and properties are added below.
+			key = keys[n.aliasOf-1]
+		} else {
+			key = op.freshNodeKey()
+			if _, err := op.mutator.AddNode(key); err != nil {
+				return nil, fmt.Errorf("AddNode %q: %w", n.varName, err)
+			}
 		}
 		for _, lbl := range n.labels {
 			if err := op.mutator.SetNodeLabel(key, lbl); err != nil {

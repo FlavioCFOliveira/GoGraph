@@ -1,10 +1,13 @@
 package tck_test
 
 import (
+	"os"
+
 	"context"
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -155,7 +158,17 @@ func (w *world) whenExecutingQuery(ctx context.Context, query *godog.DocString) 
 				done <- outcome{nil, fmt.Errorf("engine panic: %v", r)}
 			}
 		}()
-		res, err := w.eng.RunAny(qctx, query.Content, w.params)
+		var (
+			res *cypher.Result
+			err error
+		)
+		if tckStreamed {
+			// TCK_STREAMED=1 runs every read as a streamed Result, the path a Bolt
+			// autocommit RUN takes (rmp #1826), so the suite also proves that path.
+			res, err = w.eng.NewSession().RunAnyStreamed(qctx, query.Content, w.params)
+		} else {
+			res, err = w.eng.RunAny(qctx, query.Content, w.params)
+		}
 		done <- outcome{res, err}
 	}()
 
@@ -604,62 +617,31 @@ func drainResult(r *cypher.Result) ([]exec.Record, error) {
 	return rows, r.Err()
 }
 
-// collapseWS returns s with all whitespace characters removed. Used to
-// normalise TCK column-header strings that preserve source whitespace inside
-// function arguments (e.g. "cOuNt( * )" → "cOuNt(*)") against record keys
-// produced by the engine which never include intra-argument whitespace.
-func collapseWS(s string) string {
-	b := make([]byte, 0, len(s))
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c != ' ' && c != '\t' && c != '\n' && c != '\r' {
-			b = append(b, c)
-		}
-	}
-	return string(b)
-}
-
 // collectActualRows iterates the result and returns string representations of
 // each row in the column order specified by cols.
+//
+// The result's header must equal the expected header: the same number of
+// columns, the same names, in the same order. The openCypher TCK reference
+// harness compares headers as ordered lists — CypherValueRecords.equalsUnordered
+// and the sorted case both evaluate `header == otherRecords.header` on a
+// List[String] (opencypher/openCypher c21d15eb,
+// tools/tck-api/src/main/scala/org/opencypher/tools/tck/api/Result.scala and
+// api/Scenario.scala; the module was removed by e3726caa, an ancestor of the
+// vendored 677cbafa). Before rmp #3213 this runner read only the expected
+// columns out of each record, matching their names case- and
+// whitespace-insensitively, so an extra, missing-but-null, renamed or
+// re-spelt column passed unnoticed.
 func collectActualRows(r *cypher.Result, cols []string) ([][]string, error) {
-	// Build whitespace-collapsed and (collapsed-and-lowered) reverse maps so
-	// that TCK column headers like "cOuNt( * )" resolve to the engine key
-	// "count(*)" — Cypher source spellings preserve case + whitespace
-	// (`cOuNt( * )`, `coUnt( dIstInct p )`) while our IR canonicalises
-	// function names and drops interior whitespace. The fallback chain is:
-	//   1. exact match on the source spelling
-	//   2. whitespace-insensitive (e.g. `cOuNt(*)` ↔ `cOuNt( * )`)
-	//   3. whitespace-and-case-insensitive (e.g. `count(*)` ↔ `cOuNt( * )`,
-	//      `coUnt(DISTINCT p)` ↔ `coUnt( dIstInct p )`).
-	// All three are scoped to this single result's row record map; no global
-	// state is touched.
-	var collapsedMap map[string]string // collapsed engine key → engine key
-	var lowerMap map[string]string     // lower(collapsed) engine key → engine key
+	keys, err := resolveColumns(r.Columns(), cols)
+	if err != nil {
+		return nil, err
+	}
 	var out [][]string
 	for r.Next() {
 		rec := r.Record()
-		if collapsedMap == nil {
-			collapsedMap = make(map[string]string, len(rec))
-			lowerMap = make(map[string]string, len(rec))
-			for k := range rec {
-				ck := collapseWS(k)
-				collapsedMap[ck] = k
-				lowerMap[strings.ToLower(ck)] = k
-			}
-		}
-		row := make([]string, len(cols))
-		for i, col := range cols {
-			v, ok := rec[col]
-			if !ok {
-				if engKey, found := collapsedMap[collapseWS(col)]; found {
-					v, ok = rec[engKey]
-				}
-			}
-			if !ok {
-				if engKey, found := lowerMap[strings.ToLower(collapseWS(col))]; found {
-					v, ok = rec[engKey]
-				}
-			}
+		row := make([]string, len(keys))
+		for i, k := range keys {
+			v, ok := rec[k]
 			if !ok {
 				row[i] = "null"
 			} else {
@@ -669,6 +651,19 @@ func collectActualRows(r *cypher.Result, cols []string) ([][]string, error) {
 		out = append(out, row)
 	}
 	return out, r.Err()
+}
+
+// resolveColumns checks the result header actual against the expected TCK
+// header and returns, for each expected column, the engine record key that
+// holds its value. The two must be equal, name for name and in order: since
+// rmp #3213 an unaliased projection is named by its source text as written,
+// so the TCK headers are matched exactly, with no case or whitespace folding
+// (Return4 [4]–[6] spell `cOuNt( * )` and `coUnt( dIstInct p )`).
+func resolveColumns(actual, expected []string) ([]string, error) {
+	if !slices.Equal(actual, expected) {
+		return nil, fmt.Errorf("column mismatch: expected header %q, got %q", expected, actual)
+	}
+	return actual, nil
 }
 
 // parseExpectedTable parses a Gherkin table into column names and expected rows.
@@ -1202,3 +1197,7 @@ func formatPropertyMapTCK(m expr.MapValue) string {
 	}
 	return "{" + strings.Join(parts, ", ") + "}"
 }
+
+// tckStreamed routes the suite's reads through Session.RunAnyStreamed; set by
+// the environment variable TCK_STREAMED=1.
+var tckStreamed = os.Getenv("TCK_STREAMED") == "1"

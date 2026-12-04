@@ -515,6 +515,36 @@ Left as they are, each for a stated reason:
   published concurrency levels, already sized by rmp #3159 and #3162. It leaves
   the per-push gate with the other examples.
 
+#### Quiet-host re-measurement of the three reported breaches (rmp #3067)
+
+The sprint-365, -367 and -371 closing runs reported `internal/sim`, `cypher` and
+`bench/csrorder` over their hard ceilings **in-suite**, at load averages of 5-7.
+Each was re-measured **standalone** on 2026-12-02 (M4, 10 cores, `-race`,
+`-count=1`, graph data on the RAM drive, test binary prebuilt so no compile ran
+inside the window). Load is the 1-minute average; the figure after a run is the
+run's own load.
+
+| Package | Wall | Ceiling | loadavg before / after | Tree |
+|---|---:|---:|---|---|
+| `internal/sim` | **510.9 s** | 780 s | 2.02 / 4.46 | `fc7763b9` + rmp #3064, #2578, #2598 test changes |
+| `cypher` | **238 s** (235 s at 2.75) | 420 s | 1.78 / 7.14 | `fc7763b9` |
+| `bench/csrorder` | **4 s** | 240 s | 6.77 / 6.95 | `fc7763b9` |
+
+**No ceiling changes and no test moves.** Every package is under its ceiling
+standalone: `bench/csrorder` structurally, since `ac8ec00d` moved its
+benchmark-sized fixture guards to `csrorder_soak_test.go` (60x headroom, so the
+load at its window cannot change the verdict); `cypher` by 43 %, after the
+rmp #3152 cuts; `internal/sim` by 34 %, after the rmp #3165 cuts. `cypher` and
+`bench/csrorder` ran with `GOGRAPH_PARALLEL_SUITE=1`, `internal/sim` without it.
+The `internal/sim` window opened at 2.02, marginally above the 2.0 quiet-host
+mark.
+
+**What this does not establish.** A standalone figure is a lower bound on the
+in-suite one. The reported breaches were in-suite at load 5-7, where
+`internal/sim` measured 1636.9-1762.6 s, 3.2-3.4x its standalone cost; whether
+the in-suite figures now clear their ceilings needs an in-suite `make ci` run,
+which was not run here.
+
 #### Where `internal/sim` spends its time
 
 Recorded so the next person does not re-derive it. Whole package,
@@ -812,26 +842,13 @@ Composite pipeline targets wrap these:
 
 | Target | Purpose |
 |---|---|
-| `make ci` | The local gate: the eight cheap checks, then test-uninstrumented + test-timing + **test-short**. See [The `ci` gate: order, and why](#the-ci-gate-order-and-why) |
+| `make ci` | The local gate: the seven cheap checks, then test-uninstrumented + test-timing + **test-short**. See [The `ci` gate: order, and why](#the-ci-gate-order-and-why) |
 | `make ci-resume` | `ci`, skipping only stages already green against **this exact tree** |
 | `make ci-from STAGE=<stage>` | `ci` from `<stage>` onwards — an **unverified** shortcut |
 | `make ci-stages` | Print the ordered stage list |
-| `make ci-soak` | The cheap checks, then test-uninstrumented + test-timing + **test-soak** + cover-gate — **still omits `ci-kg-verify`** |
-| `make ci-nightly` | The same with **test-nightly** — **still omits `ci-kg-verify`** |
-| `make kg-verify` | The knowledge-graph fidelity gate with **nothing** excluded (`cmd/kgverify`) |
+| `make ci-soak` | The cheap checks, then test-uninstrumented + test-timing + **test-soak** + cover-gate |
+| `make ci-nightly` | The same with **test-nightly** |
 | `make cover-gate` | The coverage gate (aggregate ≥ 85 %, per-package ≥ 75 %) — run **deliberately**; not a member of `make ci` since 2026-09-15 |
-
-**`ci-kg-verify` joined `make ci` in `v0.14.1`** (rmp #2677, #2796) and is the one
-member that needs something outside the repository: it reaches the knowledge graph
-through `rmp graph client`, and `rmp graph serve -r gograph` is the only process
-that opens the store. **With nothing listening, `make ci` fails for a reason
-unrelated to the change being gated.** It runs `cmd/kgverify` with two checks
-excluded — `task-status-disagrees-with-rmp`, whose count moves with `rmp` rather
-than with the code, and `provenance-no-node`, whose population grows with branch
-length — and both stay measured and printed. `make kg-verify` excludes neither.
-
-Note that `ci-soak` and `ci-nightly` do **not** carry `ci-kg-verify`, so "like `ci`
-but runs test-soak" is now true only of the test layer, not of the member list.
 
 ## The `ci` gate: order, and why
 
@@ -847,12 +864,11 @@ the three cannot drift apart. `make ci-stages` prints it.
 | 3 | `fmt` | 7.0 s | `go fmt` + `goimports -w` |
 | 4 | `vet` | 1.1 s | `go vet ./...` |
 | 5 | `build` | 8.2 s | `go build ./...` |
-| 6 | `ci-kg-verify` | 1.9 s | knowledge-graph fidelity (needs `rmp graph serve -r gograph`) |
-| 7 | `vulncheck` | 2.7 s | `govulncheck` over the module (needs the network) |
-| 8 | `lint` | 2.0 s warm / **252 s cold** | `golangci-lint run ./...` |
-| 9 | `test-uninstrumented` | 50 s | neither `-race` nor coverage — the only phase that compiles `//go:build !race` files |
-| 10 | `test-timing` | ~100 s | the wall-clock gates, serial, on a quiet machine |
-| 11 | `test-short` | ~25 min | `go test -race -count=1` over every package but `./examples/...` — the whole module suite, **once** (the examples run in `make test-examples`, rmp #2618) |
+| 6 | `vulncheck` | 2.7 s | `govulncheck` over the module (needs the network) |
+| 7 | `lint` | 2.0 s warm / **252 s cold** | `golangci-lint run ./...` |
+| 8 | `test-uninstrumented` | 50 s | neither `-race` nor coverage — the only phase that compiles `//go:build !race` files |
+| 9 | `test-timing` | ~100 s | the wall-clock gates, serial, on a quiet machine |
+| 10 | `test-short` | ~25 min | `go test -race -count=1` over every package but `./examples/...` — the whole module suite, **once** (the examples run in `make test-examples`, rmp #2618) |
 
 Costs measured 2026-09-15 on the reference host (Apple M4, 10 cores, 32 GB,
 `darwin/arm64`, go1.27.1, golangci-lint 2.13.2), each with the host's load
@@ -860,12 +876,12 @@ average recorded.
 
 **Why the order is what it is.** Until v0.14.2 the list read
 `shell-guard tidy fmt vet build vulncheck test-short test-timing
-test-uninstrumented lint cover-gate ci-kg-verify`, so `lint` ran **tenth** — after
-the ~25-minute race suite — and `ci-kg-verify`, whose commonest failure is "the
-graph server is not running", ran **last**. Publishing v0.14.2 paid for both: one
-`revive: context-as-argument` violation failed the gate *after* the suite had run,
-and the two stages behind it never executed. Everything that can conclude in
-seconds now concludes first; **~24 s of checks** stand between `make ci` and the
+test-uninstrumented lint cover-gate`, followed by a knowledge-graph stage that has
+since been removed, so `lint` ran **tenth** — after the ~25-minute race suite.
+Publishing v0.14.2 paid for it: one `revive: context-as-argument` violation failed
+the gate *after* the suite had run, and the two stages behind it never executed.
+Everything that can conclude in seconds now concludes first; **~22 s of checks**
+stand between `make ci` and the
 first full-suite run.
 
 `lint` is last of the cheap stages because it has the block's largest worst case:
@@ -912,20 +928,19 @@ that is where a stamp comes to wrongly survive — and a stamp that wrongly surv
 merely costs time. Every stage here reads Go sources, so no honest narrower rule
 exists: edit a `.go` file and the race suite genuinely has to run again.
 
-Two stages are **never** stamped and always re-run: `vulncheck`, because
-<https://vuln.go.dev> can publish an advisory without any file changing, and
-`ci-kg-verify`, because the knowledge graph and `rmp` move independently of the
-code. Together they cost 4.6 s.
+One stage is **never** stamped and always re-runs: `vulncheck`, because
+<https://vuln.go.dev> can publish an advisory without any file changing. It costs
+2.7 s.
 
 A stage is stamped with the key as it stands when **that stage finishes**, not
 when the gate started, because `tidy` and `fmt` rewrite the tree; stages that ran
 before such a rewrite are correctly invalidated rather than silently trusted.
 
 So what `ci-resume` buys is **not** "skip the suite after a code fix". It is the
-case where the tree did not change: the graph server was not running, the network
-was down, the gate was interrupted, the fix was outside the tree. For a fix that
-edits a file, everything re-runs — and the **ordering** is what makes that cheap,
-because the failure now happens in the first minutes instead of after the suite.
+case where the tree did not change: the network was down, the gate was
+interrupted, the fix was outside the tree. For a fix that edits a file, everything
+re-runs — and the **ordering** is what makes that cheap, because the failure now
+happens in the first minutes instead of after the suite.
 
 `make ci-from STAGE=<stage>` is the escape hatch for the case `ci-resume` cannot
 certify: it skips every earlier stage on **your** assertion that they are

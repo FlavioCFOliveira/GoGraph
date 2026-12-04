@@ -670,7 +670,10 @@ func (*NodeByIndexRangeScan) storageRecordPerRow() {}
 //     its budget maintains, so it costs a non-PROFILE run nothing at all.
 //     [AllNodesCountScan] is the extreme case: on its fallback the number of node
 //     ids the walk consumed IS the count it was asked for, so the charge is one
-//     integer add per Init and nothing per record (rmp #2777).
+//     integer add per Init and nothing per record (rmp #2777); when that walk
+//     runs in parallel, it reads [ParallelCountScan]'s per-morsel counter once
+//     (rmp #3195). The count-store reads of both count leaves are one add per
+//     Init (rmp #2789).
 //   - The count is RECOVERED from state that already advances with the work.
 //     [Expand] reads it off its adjacency cursors, which already move one position
 //     per slot consumed, so [Expand.closeSlotWindow] recovers it in O(1) per INPUT
@@ -722,13 +725,14 @@ var (
 	_ storageAccessCounter = (*ParallelCountScan)(nil)
 	_ storageAccessCounter = (*ShortestPath)(nil)
 	_ storageAccessCounter = (*AllShortestPaths)(nil)
-	// AllNodesCountScan is the only member whose figure is a genuine ZERO on its
-	// common path. It is here rather than in the [noStorageAccess] block below
-	// precisely because that marker is a type-level claim and this operator's
-	// answer depends on which path Init took — the O(1) counter reads nothing, the
-	// fallback walks every live node id (rmp #2777). See
-	// [AllNodesCountScan.storageAccesses].
+	// The two count-store leaves charge one db-hit per count-store read, the unit
+	// Neo4j 5.26.0 charges for NodeCountFromCountStore (rmp #2789, user decision
+	// D4). AllNodesCountScan's answer additionally depends on which path Init took
+	// — one read on the O(1) counter, a walk of every live node id on the fallback
+	// (rmp #2777) — which no type-level marker could state. See
+	// [AllNodesCountScan.storageAccesses] and [LabelCountScan.storageAccesses].
 	_ storageAccessCounter = (*AllNodesCountScan)(nil)
+	_ storageAccessCounter = (*LabelCountScan)(nil)
 )
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -763,7 +767,7 @@ var (
 //
 // The claim is attached to the TYPE, so an operator whose answer depends on which
 // branch it took may not make it, however common the reading-nothing branch is.
-// [AllNodesCountScan] is that case: its O(1) counter read is a real zero and its
+// [AllNodesCountScan] is that case: its O(1) counter read is one db-hit and its
 // fallback walks every live node id, and rmp #2777 measured the fallback being
 // taken by an ordinary `MATCH (n) RETURN count(*)` run against any uncommitted
 // write. An operator in that position reports the zero through
@@ -886,6 +890,9 @@ func (*AntiSemiApply) readsNoStorage() {}
 // Foreach drives its inner plan once per outer row and emits the outer row.
 func (*Foreach) readsNoStorage() {}
 
+// CallSubquery drives a CALL { … } body once per outer row.
+func (*CallSubquery) readsNoStorage() {}
+
 // Every marker method above must be reachable through the interface, or the claim
 // would be silently inert: the wrapper's type assertion would simply not match and
 // the operator would report UNKNOWN while its documentation said otherwise.
@@ -910,4 +917,5 @@ var (
 	_ noStorageAccess = (*SemiApply)(nil)
 	_ noStorageAccess = (*AntiSemiApply)(nil)
 	_ noStorageAccess = (*Foreach)(nil)
+	_ noStorageAccess = (*CallSubquery)(nil)
 )

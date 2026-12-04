@@ -635,7 +635,7 @@ func TestCreateNode_SingleRow(t *testing.T) {
 	op, err := exec.NewCreateNode(
 		"n",
 		[]string{"Person"},
-		`{name: "Alice"}`,
+		exec.PropMapAST(t, `{name: "Alice"}`),
 		src,
 		mut,
 	)
@@ -689,7 +689,7 @@ func TestCreateNode_NRows(t *testing.T) {
 		rows[i] = exec.Row{expr.IntegerValue(int64(i))}
 	}
 	src := newSliceOperator(rows...)
-	op, err := exec.NewCreateNode("n", []string{"X"}, "", src, mut)
+	op, err := exec.NewCreateNode("n", []string{"X"}, nil, src, mut)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -712,7 +712,7 @@ func TestCreateNode_NoVar(t *testing.T) {
 	t.Parallel()
 	mut := newStubMutator()
 	src := newSliceOperator(exec.Row{expr.StringValue("x")})
-	op, err := exec.NewCreateNode("", []string{"Label"}, "", src, mut)
+	op, err := exec.NewCreateNode("", []string{"Label"}, nil, src, mut)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -751,7 +751,7 @@ func TestCreateRelationship_Basic(t *testing.T) {
 		expr.IntegerValue(int64(dstID)),
 	}
 	src := newSliceOperator(row)
-	op, err := exec.NewCreateRelationship("a", "b", "r", "KNOWS", "", schema, src, mut)
+	op, err := exec.NewCreateRelationship("a", "b", "r", "KNOWS", nil, schema, src, mut)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -789,7 +789,7 @@ func TestCreateRelationship_MissingEndpoint(t *testing.T) {
 	schema := map[string]int{"a": 0}
 	row := exec.Row{expr.IntegerValue(int64(srcID))}
 	src := newSliceOperator(row)
-	op, err := exec.NewCreateRelationship("a", "b", "", "REL", "", schema, src, mut)
+	op, err := exec.NewCreateRelationship("a", "b", "", "REL", nil, schema, src, mut)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1151,7 +1151,7 @@ func TestMerge_NoMatch(t *testing.T) {
 	op, err := exec.NewMerge(
 		"n",
 		[]string{"Person"},
-		`{name: "Bob"}`,
+		exec.PropMapAST(t, `{name: "Bob"}`),
 		nil, nil,
 		noMatchFn,
 		schema,
@@ -1190,7 +1190,7 @@ func TestMerge_Match(t *testing.T) {
 	op, err := exec.NewMerge(
 		"n",
 		[]string{"Person"},
-		"",
+		nil,
 		nil, nil,
 		matchFn,
 		schema,
@@ -1234,7 +1234,7 @@ func TestMerge_NoMatchOnceUnderConcurrency(t *testing.T) {
 			results[i] = mut
 			noMatchFn := func(_ context.Context) ([]exec.Row, error) { return nil, nil }
 			src := newSliceOperator()
-			op, err := exec.NewMerge("n", []string{"X"}, "", nil, nil, noMatchFn,
+			op, err := exec.NewMerge("n", []string{"X"}, nil, nil, nil, noMatchFn,
 				map[string]int{}, src, mut)
 			if err != nil {
 				t.Errorf("goroutine %d: NewMerge: %v", i, err)
@@ -1282,7 +1282,7 @@ func TestMerge_NonLeadingWithEmptyChildWritesNothing(t *testing.T) {
 			t.Parallel()
 			mut := newStubMutator()
 			noMatchFn := func(_ context.Context) ([]exec.Row, error) { return nil, nil }
-			op, err := exec.NewMerge("n", []string{"Person"}, `{name: "Bob"}`, nil, nil,
+			op, err := exec.NewMerge("n", []string{"Person"}, exec.PropMapAST(t, `{name: "Bob"}`), nil, nil,
 				noMatchFn, map[string]int{}, newSliceOperator(), mut)
 			if err != nil {
 				t.Fatalf("NewMerge: %v", err)

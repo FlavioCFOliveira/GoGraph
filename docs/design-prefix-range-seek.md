@@ -139,7 +139,7 @@ distinct key value**. Consequences:
 
 | Case | Construction | Behaviour |
 |---|---|---|
-| **Empty prefix** `''` | no `i` exists → `hi` unbounded | `StringRangeIndex.RangeBitmap` sees `hi == nil` and routes to the index's open-ended `RangeFrom(lo)` (#F-CY1); the gate correspondingly uses `RangeCountFrom`. The range spans every indexed key, so the selectivity gate **vetoes** and the plan stays a label scan. Correct either way: `s STARTS WITH ''` is TRUE for every string (TCK `String8` scenario [3]). |
+| **Empty prefix** `''` | no `i` exists → `hi` unbounded | `StringRangeIndex.RangeBitmap` sees `hi == nil` and routes to the index's open-ended `RangeFrom(lo)` (#F-CY1); the gate correspondingly uses `RangeCountFrom`. The range spans every indexed key, so the selectivity gate **vetoes** and the plan stays a label scan, filtered by `ColumnarFilter` since rmp #2246. Correct either way: `s STARTS WITH ''` is TRUE for every string (TCK `String8` scenario [3]). |
 | **All bytes `0xFF`** | no `i` exists → `hi` unbounded | Open-ended `RangeFrom(p)`. Exact, in fact: any `k ≥ p` must begin with `p` when every byte of `p` is the maximum byte. `0xFF` never occurs in valid UTF-8, so this branch is unreachable for well-formed text — but Go strings admit arbitrary bytes and the engine must not be wrong on them. |
 | **Maximum code point** `…U+10FFFF` (bytes `F4 8F BF BF`) | last byte `BF < FF` → `succ = F4 8F BF C0` | A finite successor **does** exist. `succ` is not itself valid UTF-8, which is irrelevant: it is a comparison key, never stored, never returned, never decoded. |
 | **Prefix longer than every stored value** | ordinary `succ` | Empty range → the gate admits it and the plan seeks, returning zero rows. The gate's exact count has already paid the index descent; a label scan would read every node of the label to return the same zero rows (rmp #3061). |
@@ -202,30 +202,33 @@ must not weaken it:
 - `extractStringRangePred` accepts only an `*ast.BinaryOp`; `NOT` is an
   `*ast.UnaryOp` (`cypher/ast/expressions.go:119`), so `NOT (…)` at the top of
   the predicate is declined outright.
-- The only descent is through a top-level `AND` into two direct comparisons;
-  `NOT x AND y` presents an `*ast.UnaryOp` to `extractSingleStringCmp`, which
-  declines, and the whole predicate is declined with it.
-- `OR` reaches `extractSingleStringCmp` as a `*ast.BinaryOp` whose operator is
-  not in the accepted set, and is declined.
+- The only descent is through the `AND` chain, into direct comparisons (since
+  rmp #2245 of any length; it was a single two-way `AND` before). A `NOT`, `OR`
+  or `XOR` anywhere on the chain declines the whole predicate (`isLogicalConnective`
+  in `cypher/range_seek_plan.go`), so `NOT x AND y` keeps the scan.
+- Any other conjunct (for example `<>` or `IS NOT NULL`) contributes no bound and
+  is left to the residual Filter, which always applies the whole predicate.
 
 The implementation adds `"STARTS WITH"` to the **accepted-operator set of
-`extractSingleStringCmp` only**. It must not touch the descent structure. This
+`extractSingleStringCmp` only**. It must not weaken the refusal of `NOT` and `OR`. This
 is the single most dangerous failure mode of the change and #2128 must carry an
 explicit regression test for each of `NOT`, `OR`, and `NOT … AND …`.
 
 ### 5.2 Conjunction with another bound stays sound
 
 A prefix yields **both** a lower and an upper bound, like the degenerate `=`
-range (#2231). `mergeRangeBounds` keeps one bound from each side of an `AND`,
-which is sound in general: every bound it retains is a necessary condition of
-its own conjunct and therefore of the conjunction, so the merged interval is
-always a superset of the true match set. Examples:
+range (#2231). Since rmp #2245 the extraction keeps the **tightest** lower and
+upper bound over every comparison on the property in the `AND` chain (it formerly
+kept one bound from each side of a two-way `AND`). This is sound: every bound it
+retains is a necessary condition of its own conjunct and therefore of the
+conjunction, so the interval is always a superset of the true match set. Examples:
 
 - `p.name STARTS WITH 'ab' AND p.name >= 'aba'` → `['aba', 'ac']` ⊇ the true set.
-- `p.name STARTS WITH 'ab' AND p.name >= 'z'` → an empty interval; the true set
-  is empty too.
+- `p.name STARTS WITH 'ab' AND p.name >= 'z'` → an inverted, empty interval; the
+  true set is empty too.
 
-No change is needed here; the property is stated so the test plan can pin it.
+Range comparisons on two different properties decline here; the multi-property
+intersection serves them.
 
 ### 5.3 `ENDS WITH` and `CONTAINS` admit no range rewrite
 

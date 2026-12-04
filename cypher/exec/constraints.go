@@ -46,6 +46,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/proptype"
 )
 
 // ConstraintKind distinguishes UNIQUE from NOT_NULL constraints.
@@ -58,6 +59,10 @@ const (
 	// ConstraintNotNull requires that every node with a given label has a
 	// non-null value for the constrained property.
 	ConstraintNotNull
+	// ConstraintPropertyType requires that every node with a given label that
+	// HAS the constrained property holds a value of the declared type (rmp
+	// #2202). An absent property satisfies it.
+	ConstraintPropertyType
 )
 
 // ErrConstraintViolation is the sentinel returned (wrapped) by
@@ -504,6 +509,16 @@ type ConstraintRegistry struct {
 	// every property-set caller already knows both halves of the key (rmp #2352).
 	uniqueByLabel map[string][]string
 
+	// propType, propTypeNames, propTypeByLabel and propTypeSince are the
+	// property-type constraints (rmp #2202), kept exactly as the NOT NULL maps
+	// are: the parsed type per key, the declared name, the copy-on-write label
+	// index the commit-time check reads, and the registration generation the
+	// straddler validation reads.
+	propType        map[ckey]proptype.Type
+	propTypeNames   map[ckey]string
+	propTypeByLabel map[string][]string
+	propTypeSince   map[ckey]uint64
+
 	mu sync.RWMutex
 
 	// uniqueActive is how many UNIQUE constraints are registered, maintained
@@ -547,6 +562,9 @@ type ConstraintRegistry struct {
 	// [ConstraintRegistry.ReleasePropertyValue]) touch only the UNIQUE value sets and
 	// gate on uniqueActive alone.
 	notNullActive atomic.Int64
+	// propTypeActive is the same counter for property-type constraints; see
+	// [ConstraintRegistry.HasAnyPropertyType].
+	propTypeActive atomic.Int64
 
 	// gen is the constraint catalogue's generation: it advances once per UNIQUE
 	// or NOT NULL constraint registered, and uniqueSince / notNullSince record the
@@ -591,7 +609,7 @@ type constraintScope struct {
 // a catalogue holds a handful of constraints and changes only on DDL — so a
 // reader holding the previous scope is never affected.
 func (r *ConstraintRegistry) rebuildScopeLocked() {
-	n := len(r.unique) + len(r.notNull)
+	n := len(r.unique) + len(r.notNull) + len(r.propType)
 	sc := &constraintScope{
 		labels: make(map[string]struct{}, n),
 		props:  make(map[string]struct{}, n),
@@ -603,6 +621,15 @@ func (r *ConstraintRegistry) rebuildScopeLocked() {
 		sc.keys[key] = struct{}{}
 	}
 	for key := range r.notNull {
+		sc.labels[key.label] = struct{}{}
+		sc.props[key.prop] = struct{}{}
+		sc.keys[key] = struct{}{}
+	}
+	// A property-type constraint is in scope for the same reason NOT NULL is:
+	// two transactions that change one node's label and property through
+	// different substores must collide on the node's constraint stamp, or each
+	// passes its commit-time check alone and the merge violates the type.
+	for key := range r.propType {
 		sc.labels[key.label] = struct{}{}
 		sc.props[key.prop] = struct{}{}
 		sc.keys[key] = struct{}{}
@@ -690,13 +717,22 @@ func NewConstraintRegistry() *ConstraintRegistry {
 		uniqueByLabel:  make(map[string][]string),
 		uniqueSince:    make(map[ckey]uint64),
 		notNullSince:   make(map[ckey]uint64),
+
+		propType:        make(map[ckey]proptype.Type),
+		propTypeNames:   make(map[ckey]string),
+		propTypeByLabel: make(map[string][]string),
+		propTypeSince:   make(map[ckey]uint64),
 	}
 }
 
 // ConstraintInfo is a structured description of one registered constraint,
 // used to persist the constraint set durably and to re-register it on
-// recovery. KindUnique distinguishes UNIQUE (true) from NOT NULL (false).
+// recovery. Kind names the constraint kind; KindUnique is kept for callers
+// that predate the property-type kind and is true for UNIQUE only.
 type ConstraintInfo struct {
+	// PropertyType is the canonical type text of a property-type constraint
+	// (rmp #2202), and the empty string for every other kind.
+	PropertyType string
 	// Label is the constrained node label.
 	Label string
 	// Property is the constrained property key.
@@ -704,8 +740,10 @@ type ConstraintInfo struct {
 	// Name is the user-defined constraint name (may be empty for a constraint
 	// registered without one).
 	Name string
-	// KindUnique is true for a UNIQUE constraint, false for NOT NULL.
+	// KindUnique is true for a UNIQUE constraint, false for every other kind.
 	KindUnique bool
+	// Kind is the constraint kind.
+	Kind ConstraintKind
 }
 
 // ckey is the registry map key: the (label, property) pair kept as distinct
@@ -772,19 +810,22 @@ func (r *ConstraintRegistry) SetConstraintName(kindUnique bool, label, prop, nam
 // Constraints is safe for concurrent use.
 func (r *ConstraintRegistry) Constraints() []ConstraintInfo {
 	r.mu.RLock()
-	out := make([]ConstraintInfo, 0, len(r.unique)+len(r.notNull))
+	out := make([]ConstraintInfo, 0, len(r.unique)+len(r.notNull)+len(r.propType))
 	for key := range r.unique {
-		out = append(out, ConstraintInfo{KindUnique: true, Label: key.label, Property: key.prop, Name: r.uniqueNames[key]})
+		out = append(out, ConstraintInfo{Kind: ConstraintUnique, KindUnique: true, Label: key.label, Property: key.prop, Name: r.uniqueNames[key]})
 	}
 	for key := range r.notNull {
-		out = append(out, ConstraintInfo{KindUnique: false, Label: key.label, Property: key.prop, Name: r.notNullNames[key]})
+		out = append(out, ConstraintInfo{Kind: ConstraintNotNull, Label: key.label, Property: key.prop, Name: r.notNullNames[key]})
+	}
+	for key, t := range r.propType {
+		out = append(out, ConstraintInfo{Kind: ConstraintPropertyType, Label: key.label, Property: key.prop, Name: r.propTypeNames[key], PropertyType: t.String()})
 	}
 	r.mu.RUnlock()
 
 	sort.Slice(out, func(i, j int) bool {
 		a, b := out[i], out[j]
-		if a.KindUnique != b.KindUnique {
-			return a.KindUnique // UNIQUE (true) sorts first
+		if a.Kind != b.Kind {
+			return a.Kind < b.Kind // UNIQUE, then NOT NULL, then PROPERTY TYPE
 		}
 		if a.Label != b.Label {
 			return a.Label < b.Label
@@ -805,7 +846,7 @@ func (r *ConstraintRegistry) Constraints() []ConstraintInfo {
 func (r *ConstraintRegistry) Count() int {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return len(r.unique) + len(r.notNull)
+	return len(r.unique) + len(r.notNull) + len(r.propType)
 }
 
 // SeedUniqueValues populates the value-set of an already-registered UNIQUE
@@ -1026,6 +1067,9 @@ func (r *ConstraintRegistry) ResolveByName(name string) (kind ConstraintKind, la
 	}
 	if key, ok := firstKeyByName(r.notNullNames, name); ok {
 		return ConstraintNotNull, key.label, key.prop, true
+	}
+	if key, ok := firstKeyByName(r.propTypeNames, name); ok {
+		return ConstraintPropertyType, key.label, key.prop, true
 	}
 	return 0, "", "", false
 }
@@ -1637,6 +1681,13 @@ func humanConstraintValue(v lpg.PropertyValue) string {
 	case lpg.PropBytes:
 		raw, _ := v.Bytes()
 		return fmt.Sprintf("<%d bytes>", len(raw))
+	case lpg.PropTemporal:
+		t, _ := v.Temporal()
+		return t.String()
+	case lpg.PropPoint:
+		p, _ := v.Point()
+		text, _ := p.MarshalText() // diagnostic rendering: an invalid point renders empty
+		return "point(" + string(text) + ")"
 	case lpg.PropList:
 		return "<list>"
 	}
@@ -1687,6 +1738,27 @@ func propertyValueToString(value lpg.PropertyValue) (string, bool) {
 	case lpg.PropBytes:
 		raw, _ := value.Bytes()
 		return "\x00x\x00" + base64.StdEncoding.EncodeToString(raw), true
+	case lpg.PropTemporal:
+		// The typed canonical text: kind-prefixed and canonical, so injective,
+		// and two values share a key exactly when they are the same value in the
+		// same representation — the identity the tagged string carried before
+		// rmp #3186.
+		t, _ := value.Temporal()
+		text, err := t.MarshalText()
+		if err != nil {
+			return "", false
+		}
+		return "\x00d\x00" + string(text), true
+	case lpg.PropPoint:
+		// Equal points (same SRID, coordinates equal under ==) share a key: -0.0
+		// is folded onto +0.0, which == treats as equal.
+		p, _ := value.Point()
+		p.X, p.Y, p.Z = p.X+0, p.Y+0, p.Z+0
+		text, err := p.MarshalText()
+		if err != nil {
+			return "", false
+		}
+		return "\x00p\x00" + string(text), true
 	case lpg.PropList:
 		elems, _ := value.List()
 		return encodeListKey(elems), true
@@ -1742,13 +1814,14 @@ func encodeListKey(elems []lpg.PropertyValue) string {
 	return string(b)
 }
 
-// ListConstraintRows returns a [][]expr.Value where each inner slice has four
-// elements: [name, type, label, property]. The name column carries the
-// constraint's declared (or auto-generated) name — the same name DROP
-// CONSTRAINT resolves by — falling back to the canonical "label.prop" key only
-// for a constraint registered without a name (the legacy anonymous path). type
-// is "UNIQUE" or "NOT_NULL". Rows are returned in deterministic order (name,
-// type, label, property).
+// ListConstraintRows returns a [][]expr.Value where each inner slice has five
+// elements: [name, type, label, property, propertyType]. The name column
+// carries the constraint's declared (or auto-generated) name — the same name
+// DROP CONSTRAINT resolves by — falling back to the canonical "label.prop" key
+// only for a constraint registered without a name (the legacy anonymous path).
+// type is "UNIQUE", "NOT_NULL" or "PROPERTY_TYPE"; propertyType is the declared
+// canonical type of a PROPERTY_TYPE constraint and null otherwise. Rows are
+// returned in deterministic order (name, type, label, property).
 //
 // ListConstraintRows is safe for concurrent use.
 func (r *ConstraintRegistry) ListConstraintRows() [][]expr.Value {
@@ -1763,13 +1836,14 @@ func (r *ConstraintRegistry) ListConstraintRows() [][]expr.Value {
 	}
 
 	r.mu.RLock()
-	rows := make([][]expr.Value, 0, len(r.unique)+len(r.notNull))
+	rows := make([][]expr.Value, 0, len(r.unique)+len(r.notNull)+len(r.propType))
 	for key := range r.unique {
 		rows = append(rows, []expr.Value{
 			expr.StringValue(displayName(r.uniqueNames, key)),
 			expr.StringValue("UNIQUE"),
 			expr.StringValue(key.label),
 			expr.StringValue(key.prop),
+			expr.Null,
 		})
 	}
 	for key := range r.notNull {
@@ -1778,6 +1852,18 @@ func (r *ConstraintRegistry) ListConstraintRows() [][]expr.Value {
 			expr.StringValue("NOT_NULL"),
 			expr.StringValue(key.label),
 			expr.StringValue(key.prop),
+			expr.Null,
+		})
+	}
+	// The fifth column is the declared type of a property-type constraint
+	// (rmp #2202, design D4) and null for every other kind.
+	for key, t := range r.propType {
+		rows = append(rows, []expr.Value{
+			expr.StringValue(displayName(r.propTypeNames, key)),
+			expr.StringValue("PROPERTY_TYPE"),
+			expr.StringValue(key.label),
+			expr.StringValue(key.prop),
+			expr.StringValue(t.String()),
 		})
 	}
 	r.mu.RUnlock()

@@ -7,8 +7,11 @@ package server
 //
 //   - pre-LOGON DISCARD / COMMIT / ROLLBACK (the gate covers only RUN/BEGIN/ROUTE/PULL);
 //   - the LOGON → LOGOFF → RUN unauthenticated sequence (the prior RESET-bypass class);
-//   - LOGOFF disposition on Bolt 5.1 (state vs the authenticated flag), and that a
-//     failed RE-auth after LOGOFF stays recoverable (not DEFUNCT) yet still gates queries;
+//   - LOGOFF disposition on Bolt 5.1: READY → AUTHENTICATION with the authenticated
+//     flag cleared, and FAILURE plus connection close in every other state; LOGON
+//     accepted only in AUTHENTICATION; a failed RE-auth after LOGOFF is terminal
+//     (DEFUNCT) and gates queries (rmp #2556, rewritten to the Bolt 5.1
+//     specification by rmp #3188);
 //   - that a DEFUNCT connection after a failed FIRST LOGON is truly terminal for
 //     every verb (RUN/HELLO/LOGON), with no retry-with-different-creds;
 //   - constant-time credential comparison is still on the LOGON path (CWE-208);
@@ -117,6 +120,9 @@ func TestSec_Bolt51_LogonLogoffRunIsRejected(t *testing.T) {
 	if sess.authenticated {
 		t.Fatal("LOGOFF must de-authorise the session")
 	}
+	if sess.state != StateAuthentication {
+		t.Fatalf("LOGOFF in READY: state = %v, want AUTHENTICATION (Bolt 5.1, rmp #3188)", sess.state)
+	}
 
 	// RUN after LOGOFF must be rejected and must not execute / reach STREAMING.
 	got, err := sess.HandleMessage(ctx, &proto.Run{Query: "CREATE (:Pwned)", Extra: map[string]interface{}{}})
@@ -162,7 +168,8 @@ func TestSec_Bolt51_FreshLogonAfterLogoffRestoresAccess(t *testing.T) {
 		t.Fatal("LOGOFF must de-authorise")
 	}
 
-	// A fresh, valid LOGON re-authenticates (LOGON is legal in READY for re-auth).
+	// A fresh, valid LOGON re-authenticates (LOGON is legal in AUTHENTICATION,
+	// which LOGOFF entered).
 	if msgs, err := sess.HandleMessage(ctx, goodLogon()); err != nil || !isSuccess(msgs) {
 		t.Fatalf("re-LOGON: msgs=%#v err=%v", msgs, err)
 	}
@@ -189,11 +196,10 @@ func TestSec_Bolt51_FreshLogonAfterLogoffRestoresAccess(t *testing.T) {
 // making the rule uniform removes a branch in which a refused identity switch
 // could leave the connection running as the previous principal.
 //
-// What the test still pins, and why it is here: that the RUN is rejected, and
-// that firstAuth is computed from the STATE (StateAuthentication) rather than
-// from "is this the first LOGON" — the two branches now converge on DEFUNCT, so
-// only the reclaim path differs, and getting firstAuth wrong would take the
-// branch that assumes no transaction can be open.
+// What the test still pins, and why it is here: that the RUN is rejected after
+// the refused LOGON. Since rmp #3188 LOGON is legal only in AUTHENTICATION, which
+// no open transaction can reach (LOGOFF enters it only from READY), so a single
+// failure path serves the first authentication and a re-authentication alike.
 func TestSec_Bolt51_FailedReauthAfterLogoffIsTerminalAndGated(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -405,5 +411,52 @@ func TestSec_Bolt51_NoAuthenticatedFlagBeforeVerification(t *testing.T) {
 		if !s.authenticated {
 			t.Fatal("a verified LOGON must set authenticated")
 		}
+	}
+}
+
+// ── rmp #3188: LOGON without LOGOFF, and LOGOFF outside READY. The Bolt 5.1
+// server-state specification admits LOGON only in AUTHENTICATION and LOGOFF only
+// in READY; LOGOFF elsewhere is "a FAILURE followed by immediate closure of the
+// connection".
+func TestSec_Bolt51_LogonWithoutLogoffIsRefused(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	sess := auth51(t)
+	before := sess.identity
+
+	bad := &proto.Logon{Auth: map[string]packstream.Value{
+		"scheme": "basic", "principal": "admin", "credentials": "wrong",
+	}}
+	got, err := sess.HandleMessage(ctx, bad)
+	if err != nil {
+		t.Fatalf("LOGON in READY: %v", err)
+	}
+	f, ok := got[0].(*proto.Failure)
+	if !ok || f.Code != "Neo.ClientError.Request.Invalid" {
+		t.Fatalf("LOGON in READY: %#v, want FAILURE Neo.ClientError.Request.Invalid (refused before any credential check)", got)
+	}
+	if sess.identity != before || !sess.authenticated || sess.state != StateFailed {
+		t.Fatalf("LOGON in READY changed the session: identity=%+v auth=%v state=%v", sess.identity, sess.authenticated, sess.state)
+	}
+}
+
+func TestSec_Bolt51_LogoffInTxReadyClosesAndRollsBack(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	sess := auth51(t)
+	if msgs, err := sess.HandleMessage(ctx, &proto.Begin{Extra: map[string]interface{}{}}); err != nil || !isSuccess(msgs) {
+		t.Fatalf("BEGIN: msgs=%#v err=%v", msgs, err)
+	}
+
+	got, err := sess.HandleMessage(ctx, &proto.Logoff{})
+	if err != nil {
+		t.Fatalf("LOGOFF: %v", err)
+	}
+	if !isFailure(got) {
+		t.Fatalf("LOGOFF in TX_READY: %#v, want FAILURE", got)
+	}
+	if sess.state != StateDefunct || sess.tx != nil || sess.authenticated {
+		t.Fatalf("LOGOFF in TX_READY: state=%v tx open=%v auth=%v, want DEFUNCT, no transaction, unauthenticated",
+			sess.state, sess.tx != nil, sess.authenticated)
 	}
 }

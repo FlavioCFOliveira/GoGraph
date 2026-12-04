@@ -59,37 +59,37 @@ func eval(t *testing.T, e ast.Expression, row expr.RowContext, params map[string
 
 func TestEval_Literals(t *testing.T) {
 	t.Run("null", func(t *testing.T) {
-		v := eval(t, nullLit(), nil, nil)
+		v := eval(t, nullLit(), expr.RowContext{}, nil)
 		if !expr.IsNull(v) {
 			t.Errorf("got %v, want null", v)
 		}
 	})
 	t.Run("bool_true", func(t *testing.T) {
-		v := eval(t, boolLit(true), nil, nil)
+		v := eval(t, boolLit(true), expr.RowContext{}, nil)
 		if !expr.IsTruthy(v) {
 			t.Errorf("got %v, want true", v)
 		}
 	})
 	t.Run("bool_false", func(t *testing.T) {
-		v := eval(t, boolLit(false), nil, nil)
+		v := eval(t, boolLit(false), expr.RowContext{}, nil)
 		if expr.IsTruthy(v) || expr.IsNull(v) {
 			t.Errorf("got %v, want false", v)
 		}
 	})
 	t.Run("int", func(t *testing.T) {
-		v := eval(t, intLit(42), nil, nil)
+		v := eval(t, intLit(42), expr.RowContext{}, nil)
 		if v != expr.IntegerValue(42) {
 			t.Errorf("got %v, want 42", v)
 		}
 	})
 	t.Run("float", func(t *testing.T) {
-		v := eval(t, fltLit(3.14), nil, nil)
+		v := eval(t, fltLit(3.14), expr.RowContext{}, nil)
 		if v != expr.FloatValue(3.14) {
 			t.Errorf("got %v, want 3.14", v)
 		}
 	})
 	t.Run("string", func(t *testing.T) {
-		v := eval(t, strLit("hello"), nil, nil)
+		v := eval(t, strLit("hello"), expr.RowContext{}, nil)
 		if v != expr.StringValue("hello") {
 			t.Errorf("got %v, want hello", v)
 		}
@@ -101,7 +101,7 @@ func TestEval_Literals(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestEval_Variable(t *testing.T) {
-	row := expr.RowContext{"x": expr.IntegerValue(7)}
+	row := expr.RowContextOf(map[string]expr.Value{"x": expr.IntegerValue(7)})
 	t.Run("bound", func(t *testing.T) {
 		v := eval(t, varExpr("x"), row, nil)
 		if v != expr.IntegerValue(7) {
@@ -119,13 +119,13 @@ func TestEval_Variable(t *testing.T) {
 func TestEval_Parameter(t *testing.T) {
 	params := map[string]expr.Value{"p": expr.StringValue("world")}
 	t.Run("set", func(t *testing.T) {
-		v := eval(t, paramExpr("p"), nil, params)
+		v := eval(t, paramExpr("p"), expr.RowContext{}, params)
 		if v != expr.StringValue("world") {
 			t.Errorf("got %v, want world", v)
 		}
 	})
 	t.Run("unset_returns_null", func(t *testing.T) {
-		v := eval(t, paramExpr("q"), nil, params)
+		v := eval(t, paramExpr("q"), expr.RowContext{}, params)
 		if !expr.IsNull(v) {
 			t.Errorf("got %v, want null for unset param", v)
 		}
@@ -161,7 +161,7 @@ func TestEval_Equality_3VL(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			e := binary(tc.left, "=", tc.right)
-			v := eval(t, e, nil, nil)
+			v := eval(t, e, expr.RowContext{}, nil)
 			if v != tc.want {
 				t.Errorf("got %v, want %v", v, tc.want)
 			}
@@ -188,7 +188,7 @@ func TestEval_Inequality(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			e := binary(tc.left, "<>", tc.right)
-			v := eval(t, e, nil, nil)
+			v := eval(t, e, expr.RowContext{}, nil)
 			if v != tc.want {
 				t.Errorf("got %v, want %v", v, tc.want)
 			}
@@ -220,7 +220,7 @@ func TestEval_Ordering(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			e := binary(tc.left, tc.op, tc.right)
-			v := eval(t, e, nil, nil)
+			v := eval(t, e, expr.RowContext{}, nil)
 			if v != tc.want {
 				t.Errorf("got %v, want %v", v, tc.want)
 			}
@@ -262,7 +262,7 @@ func TestEval_Arithmetic(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			e := binary(tc.left, tc.op, tc.right)
-			v := eval(t, e, nil, nil)
+			v := eval(t, e, expr.RowContext{}, nil)
 			if v != tc.want {
 				t.Errorf("got %v, want %v", v, tc.want)
 			}
@@ -293,7 +293,7 @@ func TestEval_AND_3VL(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.left.String()+"_AND_"+tc.right.String(), func(t *testing.T) {
 			e := binary(tc.left, "AND", tc.right)
-			v := eval(t, e, nil, nil)
+			v := eval(t, e, expr.RowContext{}, nil)
 			if v != tc.want {
 				t.Errorf("got %v, want %v", v, tc.want)
 			}
@@ -324,7 +324,7 @@ func TestEval_OR_3VL(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.left.String()+"_OR_"+tc.right.String(), func(t *testing.T) {
 			e := binary(tc.left, "OR", tc.right)
-			v := eval(t, e, nil, nil)
+			v := eval(t, e, expr.RowContext{}, nil)
 			if v != tc.want {
 				t.Errorf("got %v, want %v", v, tc.want)
 			}
@@ -348,7 +348,7 @@ func TestEval_NOT_3VL(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.operand.String(), func(t *testing.T) {
 			e := unary("NOT", tc.operand)
-			v := eval(t, e, nil, nil)
+			v := eval(t, e, expr.RowContext{}, nil)
 			if v != tc.want {
 				t.Errorf("got %v, want %v", v, tc.want)
 			}
@@ -363,28 +363,28 @@ func TestEval_NOT_3VL(t *testing.T) {
 func TestEval_IsNull(t *testing.T) {
 	t.Run("null_is_null", func(t *testing.T) {
 		e := unary("IS NULL", nullLit())
-		v := eval(t, e, nil, nil)
+		v := eval(t, e, expr.RowContext{}, nil)
 		if v != expr.BoolValue(true) {
 			t.Errorf("got %v, want true", v)
 		}
 	})
 	t.Run("int_is_null_false", func(t *testing.T) {
 		e := unary("IS NULL", intLit(1))
-		v := eval(t, e, nil, nil)
+		v := eval(t, e, expr.RowContext{}, nil)
 		if v != expr.BoolValue(false) {
 			t.Errorf("got %v, want false", v)
 		}
 	})
 	t.Run("null_is_not_null", func(t *testing.T) {
 		e := unary("IS NOT NULL", nullLit())
-		v := eval(t, e, nil, nil)
+		v := eval(t, e, expr.RowContext{}, nil)
 		if v != expr.BoolValue(false) {
 			t.Errorf("got %v, want false", v)
 		}
 	})
 	t.Run("int_is_not_null_true", func(t *testing.T) {
 		e := unary("IS NOT NULL", intLit(1))
-		v := eval(t, e, nil, nil)
+		v := eval(t, e, expr.RowContext{}, nil)
 		if v != expr.BoolValue(true) {
 			t.Errorf("got %v, want true", v)
 		}
@@ -397,19 +397,19 @@ func TestEval_IsNull(t *testing.T) {
 
 func TestEval_UnaryMinus(t *testing.T) {
 	t.Run("int", func(t *testing.T) {
-		v := eval(t, unary("-", intLit(5)), nil, nil)
+		v := eval(t, unary("-", intLit(5)), expr.RowContext{}, nil)
 		if v != expr.IntegerValue(-5) {
 			t.Errorf("got %v, want -5", v)
 		}
 	})
 	t.Run("float", func(t *testing.T) {
-		v := eval(t, unary("-", fltLit(3.14)), nil, nil)
+		v := eval(t, unary("-", fltLit(3.14)), expr.RowContext{}, nil)
 		if v != expr.FloatValue(-3.14) {
 			t.Errorf("got %v, want -3.14", v)
 		}
 	})
 	t.Run("null", func(t *testing.T) {
-		v := eval(t, unary("-", nullLit()), nil, nil)
+		v := eval(t, unary("-", nullLit()), expr.RowContext{}, nil)
 		if !expr.IsNull(v) {
 			t.Errorf("got %v, want null", v)
 		}
@@ -422,7 +422,7 @@ func TestEval_UnaryMinus(t *testing.T) {
 
 func TestEval_Case(t *testing.T) {
 	t.Run("generic_match_first", func(t *testing.T) {
-		row := expr.RowContext{"x": expr.IntegerValue(2)}
+		row := expr.RowContextOf(map[string]expr.Value{"x": expr.IntegerValue(2)})
 		e := &ast.CaseExpression{
 			Alternatives: []*ast.CaseAlternative{
 				{Condition: binary(varExpr("x"), "=", intLit(1)), Consequent: strLit("one")},
@@ -437,7 +437,7 @@ func TestEval_Case(t *testing.T) {
 	})
 
 	t.Run("generic_else", func(t *testing.T) {
-		row := expr.RowContext{"x": expr.IntegerValue(99)}
+		row := expr.RowContextOf(map[string]expr.Value{"x": expr.IntegerValue(99)})
 		e := &ast.CaseExpression{
 			Alternatives: []*ast.CaseAlternative{
 				{Condition: binary(varExpr("x"), "=", intLit(1)), Consequent: strLit("one")},
@@ -456,14 +456,14 @@ func TestEval_Case(t *testing.T) {
 				{Condition: boolLit(false), Consequent: strLit("never")},
 			},
 		}
-		v := eval(t, e, nil, nil)
+		v := eval(t, e, expr.RowContext{}, nil)
 		if !expr.IsNull(v) {
 			t.Errorf("got %v, want null", v)
 		}
 	})
 
 	t.Run("value_form", func(t *testing.T) {
-		row := expr.RowContext{"s": expr.StringValue("b")}
+		row := expr.RowContextOf(map[string]expr.Value{"s": expr.StringValue("b")})
 		e := &ast.CaseExpression{
 			Subject: varExpr("s"),
 			Alternatives: []*ast.CaseAlternative{
@@ -485,7 +485,7 @@ func TestEval_Case(t *testing.T) {
 
 func TestEval_ListLiteral(t *testing.T) {
 	e := listLit(intLit(1), intLit(2), intLit(3))
-	v := eval(t, e, nil, nil)
+	v := eval(t, e, expr.RowContext{}, nil)
 	lv, ok := v.(expr.ListValue)
 	if !ok || len(lv) != 3 {
 		t.Fatalf("got %v (%T), want list of 3", v, v)
@@ -506,7 +506,7 @@ func TestEval_MapLiteral(t *testing.T) {
 		Keys:   []string{"a", "b"},
 		Values: []ast.Expression{intLit(1), strLit("x")},
 	}
-	v := eval(t, e, nil, nil)
+	v := eval(t, e, expr.RowContext{}, nil)
 	mv, ok := v.(expr.MapValue)
 	if !ok {
 		t.Fatalf("got %T, want MapValue", v)
@@ -525,12 +525,12 @@ func TestEval_MapLiteral(t *testing.T) {
 
 func TestEval_Property(t *testing.T) {
 	t.Run("node_property", func(t *testing.T) {
-		row := expr.RowContext{
+		row := expr.RowContextOf(map[string]expr.Value{
 			"n": expr.NodeValue{
 				ID:         1,
 				Properties: expr.MapValue{"name": expr.StringValue("Alice")},
 			},
-		}
+		})
 		e := &ast.Property{Receiver: varExpr("n"), Key: "name"}
 		v := eval(t, e, row, nil)
 		if v != expr.StringValue("Alice") {
@@ -539,9 +539,9 @@ func TestEval_Property(t *testing.T) {
 	})
 
 	t.Run("map_property", func(t *testing.T) {
-		row := expr.RowContext{
+		row := expr.RowContextOf(map[string]expr.Value{
 			"m": expr.MapValue{"x": expr.IntegerValue(42)},
-		}
+		})
 		e := &ast.Property{Receiver: varExpr("m"), Key: "x"}
 		v := eval(t, e, row, nil)
 		if v != expr.IntegerValue(42) {
@@ -550,9 +550,9 @@ func TestEval_Property(t *testing.T) {
 	})
 
 	t.Run("missing_key_null", func(t *testing.T) {
-		row := expr.RowContext{
+		row := expr.RowContextOf(map[string]expr.Value{
 			"n": expr.NodeValue{ID: 1},
-		}
+		})
 		e := &ast.Property{Receiver: varExpr("n"), Key: "missing"}
 		v := eval(t, e, row, nil)
 		if !expr.IsNull(v) {
@@ -562,7 +562,7 @@ func TestEval_Property(t *testing.T) {
 
 	t.Run("null_receiver", func(t *testing.T) {
 		e := &ast.Property{Receiver: nullLit(), Key: "x"}
-		v := eval(t, e, nil, nil)
+		v := eval(t, e, expr.RowContext{}, nil)
 		if !expr.IsNull(v) {
 			t.Errorf("got %v, want null", v)
 		}
@@ -614,7 +614,7 @@ func TestEval_IN(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			e := binary(tc.val, "IN", tc.list)
-			v := eval(t, e, nil, nil)
+			v := eval(t, e, expr.RowContext{}, nil)
 			if v != tc.want {
 				t.Errorf("got %v, want %v", v, tc.want)
 			}
@@ -645,7 +645,7 @@ func TestEval_StringOps(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			e := binary(tc.left, tc.op, tc.right)
-			v := eval(t, e, nil, nil)
+			v := eval(t, e, expr.RowContext{}, nil)
 			if v != tc.want {
 				t.Errorf("got %v, want %v", v, tc.want)
 			}
@@ -683,7 +683,7 @@ func TestEval_UnsupportedNode_Error(t *testing.T) {
 	e := &ast.PatternComprehension{
 		Projection: intLit(1),
 	}
-	_, err := expr.Eval(e, nil, nil, noReg)
+	_, err := expr.Eval(e, expr.RowContext{}, nil, noReg)
 	if err == nil {
 		t.Fatal("expected error for unsupported expression type, got nil")
 	}
@@ -718,7 +718,7 @@ func TestEval_FunctionInvocation(t *testing.T) {
 		Name: "double",
 		Args: []ast.Expression{intLit(21)},
 	}
-	v, err := expr.Eval(e, nil, nil, reg)
+	v, err := expr.Eval(e, expr.RowContext{}, nil, reg)
 	if err != nil {
 		t.Fatalf("Eval error: %v", err)
 	}
@@ -732,7 +732,7 @@ func TestEval_FunctionInvocation_NoRegistry(t *testing.T) {
 		Name: "something",
 		Args: []ast.Expression{intLit(1)},
 	}
-	_, err := expr.Eval(e, nil, nil, nil)
+	_, err := expr.Eval(e, expr.RowContext{}, nil, nil)
 	if err == nil {
 		t.Fatal("expected error when no registry provided")
 	}
@@ -744,9 +744,9 @@ func TestEval_FunctionInvocation_NoRegistry(t *testing.T) {
 
 func TestEval_Subscript(t *testing.T) {
 	t.Run("list_index", func(t *testing.T) {
-		row := expr.RowContext{
+		row := expr.RowContextOf(map[string]expr.Value{
 			"lst": expr.ListValue{expr.IntegerValue(10), expr.IntegerValue(20), expr.IntegerValue(30)},
-		}
+		})
 		e := &ast.SubscriptExpr{Expr: varExpr("lst"), Index: intLit(1)}
 		v := eval(t, e, row, nil)
 		if v != expr.IntegerValue(20) {
@@ -754,9 +754,9 @@ func TestEval_Subscript(t *testing.T) {
 		}
 	})
 	t.Run("list_out_of_bounds", func(t *testing.T) {
-		row := expr.RowContext{
+		row := expr.RowContextOf(map[string]expr.Value{
 			"lst": expr.ListValue{expr.IntegerValue(10)},
-		}
+		})
 		e := &ast.SubscriptExpr{Expr: varExpr("lst"), Index: intLit(5)}
 		v := eval(t, e, row, nil)
 		if !expr.IsNull(v) {
@@ -764,9 +764,9 @@ func TestEval_Subscript(t *testing.T) {
 		}
 	})
 	t.Run("map_key", func(t *testing.T) {
-		row := expr.RowContext{
+		row := expr.RowContextOf(map[string]expr.Value{
 			"m": expr.MapValue{"k": expr.StringValue("val")},
-		}
+		})
 		e := &ast.SubscriptExpr{Expr: varExpr("m"), Index: strLit("k")}
 		v := eval(t, e, row, nil)
 		if v != expr.StringValue("val") {
@@ -795,7 +795,7 @@ func TestEval_XOR(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.left.String()+"_XOR_"+tc.right.String(), func(t *testing.T) {
 			e := binary(tc.left, "XOR", tc.right)
-			v := eval(t, e, nil, nil)
+			v := eval(t, e, expr.RowContext{}, nil)
 			if v != tc.want {
 				t.Errorf("got %v, want %v", v, tc.want)
 			}
@@ -808,7 +808,7 @@ func TestEval_XOR(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestEval_Exponentiation(t *testing.T) {
-	v := eval(t, binary(intLit(2), "^", intLit(10)), nil, nil)
+	v := eval(t, binary(intLit(2), "^", intLit(10)), expr.RowContext{}, nil)
 	if v != expr.FloatValue(1024.0) {
 		t.Errorf("got %v, want 1024.0", v)
 	}
@@ -819,7 +819,7 @@ func TestEval_Exponentiation(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestEval_NullEqualNull_IsNull(t *testing.T) {
-	v := eval(t, binary(nullLit(), "=", nullLit()), nil, nil)
+	v := eval(t, binary(nullLit(), "=", nullLit()), expr.RowContext{}, nil)
 	if !expr.IsNull(v) {
 		t.Errorf("NULL = NULL should be NULL, got %v", v)
 	}
@@ -830,7 +830,7 @@ func TestEval_NullEqualNull_IsNull(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestEval_IsNull_OnNull_IsTrue(t *testing.T) {
-	v := eval(t, unary("IS NULL", nullLit()), nil, nil)
+	v := eval(t, unary("IS NULL", nullLit()), expr.RowContext{}, nil)
 	if v != expr.BoolValue(true) {
 		t.Errorf("IS NULL on NULL should be TRUE, got %v", v)
 	}

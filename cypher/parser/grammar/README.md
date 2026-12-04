@@ -101,6 +101,117 @@ re-applied after any upstream refresh:
   `gen-patches.patch` lost its reduce hunks and was regenerated with those
   offsets applied.
 
+- **CALL { … } and COLLECT { … } subqueries** (rmp #2046, rmp #2047) — the
+  `COLLECT` lexer token, placed immediately after `REDUCE` and before `ID` for
+  the reason FOREACH is there; `COLLECT` listed in the `symbol` parser rule for
+  the reason EXPLAIN, PROFILE and REDUCE are, so the `collect()` aggregate and
+  every identifier spelt `collect` keep parsing; the inline alternative
+  `CALL LBRACE regularQuery RBRACE` as the last alternative of
+  `readingStatement`; and the inline alternative
+  `COLLECT LBRACE regularQuery RBRACE` as the last alternative of `atom`.
+
+  No rule was added, so rule indices and the listener/visitor files are
+  unchanged. `COLLECT` is token 93; `ID` and the literal/whitespace tokens below
+  it moved by +1. ATN state numbers moved by **+5** in every rule from
+  `updatingStatement` to `nodePattern` and by **+10** from `mapProjection`
+  onward (`atom` itself starts 10 states later). `readingStatement` gained an
+  `AdaptivePredict` decision, because `CALL` no longer decides the alternative
+  alone, but no existing decision number moved. `gen-patches.patch` was
+  regenerated with every pinned state of 600 or above moved by +10; its
+  `MultiPartQ` states, which precede `readingStatement`, did not move.
+
+- **Numeric literals** (rmp #3204, rmp #3206) — lexer only. `FLOAT` reads both
+  parts of a decimal and the exponent with the new `DecDigits` fragment
+  (`[0-9] ([0-9_]* [0-9])?`), so a part may begin with 0: `1.0e-3` and `0.0`
+  are one token. `DIGIT`'s hexadecimal alternative is `HexDigits` (the
+  `0x`-prefixed integer) instead of the single-character `HexDigit`, so `a-c`
+  is no longer `a` followed by the "number" `-c`; a literal `'0'` alternative
+  keeps `-0`, which `normalizeVarlenBounds` writes for a zero lower bound, one
+  token. Source: openCypher `677cbafa` `grammar/openCypher.bnf`, <unsigned
+  numeric literal>. No token was added, so token ids are unchanged.
+
+- **Keywords as names** (rmp #3210) — every openCypher keyword GoGraph
+  tokenises is listed in `symbol`, and `reservedWord` keeps only the words that
+  are not openCypher keywords (CONSTRAINT, DO, FOR, REQUIRE, UNIQUE, MANDATORY,
+  SCALAR, OF, ADD, DROP). openCypher `677cbafa` reserves no word: <keyword> is
+  <non-reserved word>, which <identifier> admits. Where a keyword reading and a
+  name reading are both viable, prediction takes the keyword's: `RETURN null`
+  is the null literal.
+
+- **Multi-part query** (rmp #3211, rmp #3205) — `multiPartQ` is
+  `(readingStatement* updatingStatement* withSt)+ singlePartQ`, openCypher's
+  oC_MultiPartQuery. Upstream had `readingStatement*` outside the group, which is
+  why `gen-patches.patch` used to replace the generated `MultiPartQ()` with a
+  hand-written body. That body decided by scanning tokens, so it misread a WITH
+  after `CALL { … RETURN … }` and a keyword used as a name, and it looped
+  forever when a WITH clause failed to parse. The patch no longer touches
+  `MultiPartQ()`. The rule's ATN state count is unchanged, so no pinned state
+  moved; `symbol` and `reservedWord` follow every patched rule.
+
+- **SET property target** (rmp #3220) — the first `setItem` alternative is
+  `atom (DOT name | LBRACK (expression? RANGE expression? | expression) RBRACK)* DOT name ASSIGN expression`,
+  openCypher's <set property item> (`<postfix expression> = <value
+  expression>`, `677cbafa` `grammar/openCypher.bnf`), so `SET l[0].q = 1`
+  parses; it admitted only `atom (DOT name)+`. No rule or token was added. ATN
+  state numbers moved by **+15** and `AdaptivePredict` decision numbers by
+  **+4** in every rule after `setItem`; `gen-patches.patch` was regenerated with
+  those offsets (`Atom`'s decision 70 → 74, every pinned state +15).
+  `removeItem` is unchanged.
+
+- **REMOVE property target and dynamic keys** (rmp #3221, rmp #3223) —
+  `removeItem`'s second alternative is
+  `atom (DOT name | LBRACK (expression? RANGE expression? | expression) RBRACK)*`,
+  openCypher's <remove property item> (a <postfix expression>, `677cbafa`), so
+  `REMOVE l[0].q` parses; it was `propertyExpression`. `setItem`'s first
+  alternative takes one or more postfix operators instead of ending in
+  `DOT name`, so a target may also end in a single-index subscript: the Neo4j
+  5.24 dynamic-key form `SET n['k'] = v` / `REMOVE n['k']`. The visitor rejects a
+  target ending in a slice. ATN state numbers moved by **+16** and
+  `AdaptivePredict` decision numbers by **+5** in every rule after
+  `removeItem`; `gen-patches.patch` was regenerated with those offsets
+  (`Atom`'s decision 74 → 79).
+
+- **USING planner hints** (rmp #2165) — the `USING`, `INDEX`, `JOIN`, `SCAN`
+  and `SEEK` lexer tokens, placed after `COLLECT` and before `ID` for the
+  reason FOREACH is there (tokens 94–98; `ID` and the literal/whitespace tokens
+  below it moved by +5); all five listed in the `symbol` parser rule, so
+  `MATCH (index) RETURN index` keeps parsing
+  (`TestUsingHints_IdentifiersSurviveTokenisation`); and `matchSt` rewritten as
+  `OPTIONAL? MATCH pattern (USING (symbol? INDEX SEEK? symbol COLON name LPAREN name RPAREN | SCAN symbol COLON name | JOIN ON symbol (COMMA symbol)*))* where?`.
+  The pattern and WHERE are spelt inline rather than through `patternWhere`,
+  which `EXISTS { }` and `COUNT { }` share and which must not accept a hint;
+  the hint forms are inline alternatives, so no rule was added and rule
+  indices and the listener/visitor files are unchanged. The optional symbol
+  before INDEX admits `USING RANGE|TEXT|POINT INDEX` only so the visitor can
+  refuse it with a message naming GoGraph's index kinds.
+
+  ATN state numbers moved by **+39** and `AdaptivePredict` decision numbers by
+  **+6** in every rule after `matchSt`; `gen-patches.patch` was regenerated
+  from the raw generator output with those offsets (`Atom`'s state 685 → 724,
+  its decision 79 → 85; `Literal`'s states 896 → 935 and its `NumLit`
+  invoking state 890 → 929). The parse-error golden in
+  `cypher/parser/twostage_test.go` lists the five new symbols.
+
+- **CALL { … } IN TRANSACTIONS** (rmp #3201) — the `CALL LBRACE regularQuery
+  RBRACE` alternative of `readingStatement` gained the optional suffix
+  `(IN ID (OF expression ID)?)?`. TRANSACTIONS, ROW and ROWS are `ID` tokens
+  checked by the visitor, so no token was added, no token id moved, and the
+  three words stay ordinary identifiers. No rule was added.
+
+  ATN state numbers moved by **+9** and `AdaptivePredict` decision numbers by
+  **+2** in every rule after `readingStatement`; `gen-patches.patch` was shifted
+  with those offsets (`Atom`'s state 724 → 733, its decision 85 → 87;
+  `Literal`'s states 935 → 944 and its `NumLit` invoking state 929 → 938). The
+  parse-error goldens are unchanged.
+
+  `singlePartQ` then gained a second inline alternative,
+  `readingStatement* CALL LBRACE regularQuery RBRACE (IN ID (OF expression ID)?)?`,
+  so a query may conclude with a CALL subquery; the visitor admits only a unit
+  subquery there, as Neo4j does. ATN state numbers moved by **+22** and
+  `AdaptivePredict` decision numbers by **+4** in every rule after `singlePartQ`
+  (`Atom`'s state 733 → 755, its decision 87 → 91; `Literal`'s state 944 → 966).
+  The parse errors of other inputs are unchanged.
+
 ## How to update
 
 1. Identify the new commit hash:
@@ -131,8 +242,8 @@ re-applied after any upstream refresh:
    The target runs ANTLR, then `scripts/fix-antlr-gen.py` (`go vet` clean-up
    plus checkout-independent header normalisation), then `goimports`, then
    re-applies the hand-written parser patches captured in `gen-patches.patch`
-   (see `docs/tck/parser-report.md` — numeric-ID workarounds, chained-WITH,
-   and optional CALL parentheses). For an unchanged grammar this
+   (see `docs/tck/parser-report.md` — the numeric-ID workarounds in `Atom`,
+   `Literal`, `RangeLit` and `NumLit`). For an unchanged grammar this
    reproduces `cypher/parser/gen/` byte-for-byte.
 
    If a grammar change shifts the code the patches target, the `git apply`
@@ -166,8 +277,8 @@ re-applied after any upstream refresh:
      result, which a compile check cannot do.
    - **Run `TestHandWrittenRuleInvokingStates`**
      (`cypher/parser/invoking_state_2899_test.go`) after every regeneration.
-     The hand-written rule body in the patch (`MultiPartQ`) calls
-     `p.SetState(N)` before each sub-rule call, with `N` taken from the
+     A hand-written sub-rule call in the patch (`Literal`'s numeric-ID branch
+     calls `NumLit()`) is preceded by `p.SetState(N)`, with `N` taken from the
      generated code, because antlr4-go requires every context's invoking
      state to be a rule-invocation state (rmp #2899). These are absolute
      state numbers: if a grammar change shifts them, the test fails. Re-read

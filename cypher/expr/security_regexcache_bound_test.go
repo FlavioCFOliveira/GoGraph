@@ -47,7 +47,7 @@ func TestSec_Cypher_RegexCacheBoundedUnderHostilePatterns(t *testing.T) {
 		// key) and valid. The subject is irrelevant to the cache; only the
 		// pattern is keyed.
 		pattern := "hostile-" + strconv.Itoa(i) + "-[0-9]+"
-		if _, err := Eval(mkRegex("subject", pattern), nil, nil, nullRegStub{}); err != nil {
+		if _, err := Eval(mkRegex("subject", pattern), RowContext{}, nil, nullRegStub{}); err != nil {
 			t.Fatalf("Eval of =~ with pattern %q returned error: %v", pattern, err)
 		}
 		if sz := regexCacheShared.len(); sz > regexCacheCapacity {

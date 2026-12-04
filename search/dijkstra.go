@@ -37,7 +37,10 @@ var ErrBufferTooSmall = errors.New("search: caller-provided buffer is too small"
 // It exposes constant-time distance lookup and parent-chain path
 // reconstruction.
 //
-// Distances is safe for concurrent reads.
+// A Distances owns its arrays outright: no later query, and no pooled
+// working storage, ever writes them (rmp #2871). It is immutable once
+// returned and therefore safe for concurrent reads by any number of
+// goroutines.
 type Distances[W Weight] struct {
 	dist   []W
 	parent []graph.NodeID
@@ -142,11 +145,19 @@ func (h *dijkHeap[W]) len() int { return len(h.items) }
 // dijkstraState bundles the per-call working storage. A separate pool
 // is kept per (W) instantiation by the generics machinery, so the
 // pooled object is always of the correct concrete type.
+//
+// Ownership (rmp #2871). Between [acquireDijkstra] and [releaseDijkstra]
+// the state is owned by exactly one query. [takeDistances] may hand the
+// three arrays to the returned [Distances] and nil them here, so a released
+// state never shares memory with a result. pooled marks a state that is in
+// the pool; releasing a state twice panics instead of letting two later
+// queries share one working set.
 type dijkstraState[W Weight] struct {
 	dist   []W
 	parent []graph.NodeID
 	found  []bool
 	heap   dijkHeap[W]
+	pooled bool
 }
 
 // Dijkstra computes single-source shortest paths in c starting at src
@@ -199,7 +210,7 @@ func DijkstraCtx[W Weight](ctx context.Context, c *csr.CSR[W], src graph.NodeID)
 		metrics.IncCounter("search.DijkstraCtx.errors", 1)
 		return nil, err
 	}
-	return newDistancesCopy(st, src, maxID), nil
+	return takeDistances(st, src, maxID), nil
 }
 
 // DijkstraInto is the zero-allocation primitive behind [Dijkstra]. It
@@ -433,7 +444,7 @@ func dijkstraCoreWithWeights[W Weight](
 // a []bool costs one iteration in the common case where the highest
 // node id was reached, and at most len(found) byte comparisons when it
 // was not — orders of magnitude cheaper than the three maxID-sized
-// allocations it lets [newDistancesCopy] shrink.
+// allocations it lets [takeDistances] shrink.
 func reachedSpan(found []bool) uint64 {
 	for i := len(found) - 1; i >= 0; i-- {
 		if found[i] {
@@ -443,23 +454,50 @@ func reachedSpan(found []bool) uint64 {
 	return 0
 }
 
-// newDistancesCopy materialises a stable Distances value, copying the
-// pooled state so the caller is decoupled from the pool's lifecycle.
+// distancesHandoverTailDivisor bounds the unreached tail [takeDistances]
+// accepts when it hands a query's working arrays to the result instead of
+// copying them (rmp #2871): the handover happens when
+// (capacity - reachedSpan) * distancesHandoverTailDivisor <= capacity, i.e.
+// when at most 1/8 of the handed-over backing lies past the reached span.
+// The value is the user's decision; it caps the memory a returned
+// Distances may retain beyond what a copy would retain at 12.5%.
+const distancesHandoverTailDivisor = 8
+
+// takeDistances materialises a stable Distances value from the state of a
+// finished query, decoupling the caller from the pool's lifecycle.
 //
-// Only the span the traversal actually reached is copied: the arrays are
-// sized to [reachedSpan] rather than to maxID, so a query that touches a
-// small component of a large graph pays for its own reach instead of for
-// the whole node space (rmp #2862). This is not observable through
-// [Distances]: every accessor already treats an id at or beyond
-// len(found) as unreached and returns the same (zero, false) / nil it
-// returned for a false found[id], and a parent chain walked by
-// [Distances.Path] only ever visits reached nodes, all of which lie
-// inside the span.
-func newDistancesCopy[W Weight](st *dijkstraState[W], src graph.NodeID, maxID uint64) *Distances[W] {
+// The result covers only the span the traversal actually reached
+// ([reachedSpan]), so a query that touches a small component of a large
+// graph pays for its own reach instead of for the whole node space (rmp
+// #2862). This is not observable through [Distances]: every accessor
+// already treats an id at or beyond len(found) as unreached and returns the
+// same (zero, false) / nil it returned for a false found[id], and a parent
+// chain walked by [Distances.Path] only ever visits reached nodes, all of
+// which lie inside the span.
+//
+// When the unreached tail of the state's arrays — capacity minus span — is
+// at most 1/[distancesHandoverTailDivisor] of their capacity, the arrays
+// themselves are handed to the result, resliced to the span, and the
+// state's references are cleared (rmp #2871): one working set per query
+// instead of a pooled one plus its copy, and no copy. The result then
+// retains at most 1/8 more bytes than a copy would. The tolerance exists
+// because a Mapper-built CSR shards its NodeIDs, so MaxNodeID is padded
+// past the highest reachable id and an exact-fit rule would never hand
+// over. Otherwise the reached span is copied, because handing over a
+// mostly-unreached backing would retain far more memory than the result
+// needs. Either way the returned Distances shares no memory with the
+// state, which goes back to the pool.
+func takeDistances[W Weight](st *dijkstraState[W], src graph.NodeID, maxID uint64) *Distances[W] {
 	out := &Distances[W]{
 		src: src,
 	}
 	n := reachedSpan(st.found[:maxID])
+	if c := uint64(cap(st.found)); c == uint64(cap(st.dist)) && c == uint64(cap(st.parent)) &&
+		(c-n)*distancesHandoverTailDivisor <= c {
+		out.dist, out.parent, out.found = st.dist[:n], st.parent[:n], st.found[:n]
+		st.dist, st.parent, st.found = nil, nil, nil
+		return out
+	}
 	out.dist = make([]W, n)
 	copy(out.dist, st.dist[:n])
 	out.parent = make([]graph.NodeID, n)
@@ -475,6 +513,7 @@ func acquireDijkstra[W Weight](maxID uint64) *dijkstraState[W] {
 	if st == nil {
 		st = &dijkstraState[W]{}
 	}
+	st.pooled = false
 	if uint64(cap(st.dist)) < maxID {
 		st.dist = make([]W, maxID)
 		st.parent = make([]graph.NodeID, maxID)
@@ -508,7 +547,15 @@ func acquireDijkstra[W Weight](maxID uint64) *dijkstraState[W] {
 	return st
 }
 
+// releaseDijkstra returns st to its pool. Releasing a state that is
+// already in the pool is a programmer error that would let two later
+// queries share one working set and silently corrupt both; it panics
+// instead (rmp #2871).
 func releaseDijkstra[W Weight](st *dijkstraState[W]) {
+	if st.pooled {
+		panic("search: dijkstraState released twice")
+	}
+	st.pooled = true
 	metrics.IncCounter("search.pool.dijkstra.put", 1)
 	dijkstraPool[W]().Put(st)
 }

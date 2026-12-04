@@ -12,6 +12,10 @@ const (
 	// ConstraintNotNull requires that every node with a given label has a
 	// non-null value for the constrained property.
 	ConstraintNotNull
+	// ConstraintPropertyType requires that every node with a given label that
+	// has the property holds a value of [CreateConstraint.PropertyType]
+	// (rmp #2202).
+	ConstraintPropertyType
 )
 
 // CreateConstraint is a DDL plan node representing a Cypher CREATE CONSTRAINT
@@ -29,6 +33,9 @@ type CreateConstraint struct {
 	Kind ConstraintKind
 	// IfNotExists suppresses an error when the constraint already exists.
 	IfNotExists bool
+	// PropertyType is the canonical type text of a ConstraintPropertyType
+	// constraint (rmp #2202), and the empty string for every other kind.
+	PropertyType string
 }
 
 // NewCreateConstraint creates a CreateConstraint IR node.

@@ -7,7 +7,7 @@ package exec
 //   - Another bound entity (node or relationship): every property is copied
 //     from the source to the target.
 //   - A literal map: every key/value pair from the map is written to the
-//     target. The map is parsed by [parsePropLiteral].
+//     target. The map is resolved by [propMapWithNulls].
 //   - A query parameter: the parameter must resolve to a map; each key/value
 //     pair is written to the target.
 //
@@ -35,6 +35,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index"
@@ -77,9 +78,9 @@ type SetAllProperties struct {
 	exprEvalFn ExprValueEvalFn
 
 	entityVar  string
-	sourceVar  string // bound entity copy source; empty when not used
-	mapLiteral string // literal map text; empty when not used
-	paramName  string // parameter name (without `$`); empty when not used
+	sourceVar  string          // bound entity copy source; empty when not used
+	mapLiteral *ast.MapLiteral // parsed literal map; nil when not used
+	paramName  string          // parameter name (without `$`); empty when not used
 
 	// parsedMap caches the parse of mapLiteral or the param resolution at
 	// construction / WithParams.
@@ -131,10 +132,12 @@ func NewSetAllPropertiesFromEntity(
 }
 
 // NewSetAllPropertiesFromMap creates a SetAllProperties operator writing every
-// key/value pair from mapLiteral to entityVar. mapLiteral is the opaque
-// literal-map string (e.g. `{a: 1, b: "x"}`) produced by the AST printer.
+// key/value pair from mapLiteral to entityVar. mapLiteral is the parsed map
+// literal (e.g. `{a: 1, b: "x"}`); its keys are used verbatim. A nil or empty
+// map writes nothing (and, for `=`, clears the target).
 func NewSetAllPropertiesFromMap(
-	entityVar, mapLiteral string,
+	entityVar string,
+	mapLiteral *ast.MapLiteral,
 	isReplace bool,
 	schema map[string]int,
 	child Operator,
@@ -149,7 +152,7 @@ func NewSetAllPropertiesFromMap(
 		mutator:    mutator,
 	}
 	if err := op.parseMapNow(nil); err != nil {
-		return nil, fmt.Errorf("exec: SetAllProperties: parse map %q: %w", mapLiteral, err)
+		return nil, fmt.Errorf("exec: SetAllProperties: parse map %q: %w", propMapText(mapLiteral), err)
 	}
 	return op, nil
 }
@@ -210,9 +213,9 @@ func (op *SetAllProperties) WithConstraints(reg *ConstraintRegistry, mgr *index.
 // map and for parameter-sourced operators. Returns op for chaining.
 func (op *SetAllProperties) WithParams(params map[string]expr.Value) (*SetAllProperties, error) {
 	op.params = params
-	if op.mapLiteral != "" {
+	if op.mapLiteral != nil {
 		if err := op.parseMapNow(params); err != nil {
-			return nil, fmt.Errorf("exec: SetAllProperties: parse map %q with params: %w", op.mapLiteral, err)
+			return nil, fmt.Errorf("exec: SetAllProperties: parse map %q with params: %w", propMapText(op.mapLiteral), err)
 		}
 	}
 	if op.paramName != "" {
@@ -264,12 +267,12 @@ func (op *SetAllProperties) WithSourceRelCols(rc RelCols) *SetAllProperties {
 	return op
 }
 
-// parseMapNow parses op.mapLiteral with the supplied params and populates
+// parseMapNow resolves op.mapLiteral with the supplied params and populates
 // op.parsedMap together with op.nullKeys. Null values are recorded in
 // nullKeys so the executor can delete the corresponding properties from the
 // target while parsedMap holds only the non-null entries.
 func (op *SetAllProperties) parseMapNow(params map[string]expr.Value) error {
-	props, nulls, err := parseMapWithNulls(op.mapLiteral, params)
+	props, nulls, err := propMapWithNulls(op.mapLiteral, params)
 	if err != nil {
 		return err
 	}
@@ -449,6 +452,11 @@ func (op *SetAllProperties) Next(out *Row) (bool, error) {
 	}
 
 	op.refreshRowEntity(childRow, target)
+	if target.isRel {
+		refreshRelCells(childRow, op.mutator, target.relSrcKey, target.relDstKey, target.relHandle)
+	} else {
+		refreshNodeCells(childRow, op.mutator, target.nodeKey)
+	}
 	*out = childRow
 	return true, nil
 }
@@ -886,66 +894,6 @@ func resolveEntityBinding(
 	default:
 		return entityBinding{}, fmt.Errorf("variable %q is not IntegerValue/NodeValue/RelationshipValue (got %T)", varName, row[colIdx])
 	}
-}
-
-// parseMapWithNulls is like [parsePropLiteralWithParams] but reports the keys
-// whose values are explicit nulls separately, so the SetAllProperties operator
-// can implement openCypher's "null in SET map removes the property" semantics.
-//
-// The map source is the opaque literal-map string produced by the AST printer
-// (e.g. `{a: 1, b: null}`). Non-literal expressions are silently skipped, as
-// in [parsePropLiteralWithParams]. An empty map (`{}` or whitespace) yields
-// two empty slices and no error.
-func parseMapWithNulls(s string, params map[string]expr.Value) (props []propLiteral, nullKeys []string, err error) {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return nil, nil, nil
-	}
-	if !strings.HasPrefix(s, "{") || !strings.HasSuffix(s, "}") {
-		return nil, nil, fmt.Errorf("expected map literal enclosed in {}, got %q", s)
-	}
-	inner := strings.TrimSpace(s[1 : len(s)-1])
-	if inner == "" {
-		return nil, nil, nil
-	}
-	parts := splitMapItems(inner)
-	for _, part := range parts {
-		part = strings.TrimSpace(part)
-		colonIdx := strings.Index(part, ":")
-		if colonIdx < 0 {
-			return nil, nil, fmt.Errorf("missing ':' in map item %q", part)
-		}
-		key := strings.TrimSpace(part[:colonIdx])
-		key = strings.Trim(key, "`")
-		valStr := strings.TrimSpace(part[colonIdx+1:])
-
-		// A map, or a list that transitively contains a map, is not a storable
-		// property value (openCypher: property values are primitives or
-		// homogeneous lists of primitives). Reject with InvalidPropertyType
-		// rather than silently dropping the key — matching the single-property
-		// form `SET n.k = {…}` (Set1 [10]).
-		if valueStringIsNonStorable(valStr) {
-			return nil, nil, fmt.Errorf("value for key %q is a map or a list of maps, which cannot be stored as a property: %w", key, ErrNestedPropertyValue)
-		}
-
-		pv, perr := parsePropValueWithParams(valStr, params)
-		if perr != nil {
-			if errors.Is(perr, ErrPropertyValueIsNull) {
-				nullKeys = append(nullKeys, key)
-				continue
-			}
-			if isInvalidPropertyValueErr(perr) {
-				// A nested collection (e.g. a nested list that valueStringIsNonStorable
-				// does not catch) is a hard InvalidPropertyType error, not a
-				// deferrable non-literal: fail-stop rather than drop the key (F3).
-				return nil, nil, fmt.Errorf("InvalidPropertyType: value for key %q: %w", key, perr)
-			}
-			// Non-literal expression or unresolvable param: defer (skip).
-			continue
-		}
-		props = append(props, propLiteral{key: key, value: pv})
-	}
-	return props, nullKeys, nil
 }
 
 // valueStringIsNonStorable reports whether a SET-map value source string

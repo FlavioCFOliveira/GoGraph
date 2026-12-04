@@ -588,7 +588,7 @@ func TestPendingIndexDelta_EveryWriteIRNodeIsClassified(t *testing.T) {
 		wantLabels []string
 		note       string
 	}{
-		{name: "CreateNode", node: &ir.CreateNode{Labels: []string{"L"}, Properties: "{s: 'x'}"}, wantAll: true},
+		{name: "CreateNode", node: &ir.CreateNode{Labels: []string{"L"}, Properties: &ast.MapLiteral{Keys: []string{"s"}, Values: []ast.Expression{&ast.StringLiteral{Value: "x"}}}}, wantAll: true},
 		{name: "SetAllProperties", node: &ir.SetAllProperties{EntityVar: "n"}, wantAll: true},
 		{name: "DeleteNode", node: &ir.DeleteNode{}, wantAll: true},
 		{name: "DetachDelete", node: &ir.DetachDelete{NodeVar: "n"}, wantAll: true},

@@ -1,6 +1,7 @@
 package sema
 
 import (
+	"fmt"
 	"sort"
 	"strings"
 
@@ -234,6 +235,8 @@ func clausePos(n ast.Node) ast.Position {
 		return v.Pos
 	case *ast.Call:
 		return v.Pos
+	case *ast.CallSubquery:
+		return v.Pos
 	case *ast.Return:
 		return v.Pos
 	case *ast.Create:
@@ -268,6 +271,8 @@ func (a *analyser) dispatchClause(n ast.Node) {
 		a.withClause(v)
 	case *ast.Call:
 		a.callClause(v)
+	case *ast.CallSubquery:
+		a.callSubqueryClause(v)
 	case *ast.Create:
 		a.createClause(v)
 	case *ast.Merge:
@@ -666,6 +671,75 @@ func (a *analyser) callClause(c *ast.Call) {
 	if c.Where != nil {
 		a.whereClause(c.Where)
 	}
+}
+
+// callSubqueryClause analyses a CALL { … } inline subquery (rmp #2046).
+//
+// Each branch of the body is analysed in a scope of its own that starts EMPTY:
+// an outer variable is visible inside only when the branch imports it through
+// its importing WITH ([ast.ImportingWith]), which must name variables of the
+// enclosing scope. Every name a returning branch binds becomes a variable of
+// the enclosing scope after the clause, and must not already be one: "The
+// subquery cannot return a variable name which already exists in the outer
+// scope" (Neo4j Cypher 5 manual, CALL subqueries). The column names of the
+// branches agree by construction (the parser checks a UNION's columns), so the
+// first branch names them.
+func (a *analyser) callSubqueryClause(c *ast.CallSubquery) {
+	var returned []string
+	for i, branch := range ast.QueryBranches(c.Query) {
+		sub := &analyser{scope: newScope()}
+		if w, names := ast.ImportingWith(branch); w != nil {
+			for j, name := range names {
+				sym, ok := a.scope.Lookup(name)
+				if !ok {
+					a.error(undefinedVarError(name, w.Projection.Items[j].Pos))
+					continue
+				}
+				// A duplicate import (`WITH a, a`) is reported by the WITH itself.
+				_ = sub.scope.Define(name, sym.Pos, sym.Type)
+			}
+		}
+		sub.singleQuery(branch)
+		a.errs = append(a.errs, sub.errs...)
+		if i == 0 && branch.Return != nil {
+			returned = returnedNames(branch.Return.Projection, sub.scope)
+		}
+	}
+	for _, name := range returned {
+		if _, exists := a.scope.Lookup(name); exists {
+			a.error(&ScopeError{
+				Kind:    KindRedeclaration,
+				Pos:     c.Pos,
+				Message: fmt.Sprintf("variable %q already exists in the outer scope; a CALL subquery cannot return it", name),
+			})
+			continue
+		}
+		a.error(a.scope.Define(name, c.Pos, "any"))
+	}
+}
+
+// returnedNames lists the names a RETURN projection binds: each item's alias,
+// or the name of a bare variable item, and for `RETURN *` every name in scope.
+func returnedNames(p *ast.Projection, scope *Scope) []string {
+	if p == nil {
+		return nil
+	}
+	var out []string
+	if p.All {
+		out = scope.Names()
+		sort.Strings(out)
+	}
+	for _, item := range p.Items {
+		switch {
+		case item.Alias != nil:
+			out = append(out, *item.Alias)
+		default:
+			if v, ok := item.Expr.(*ast.Variable); ok {
+				out = append(out, v.Name)
+			}
+		}
+	}
+	return out
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1707,6 +1781,11 @@ func (a *analyser) checkExpr(e ast.Expression) {
 	case *ast.CountSubquery:
 		a.countSubquery(v)
 
+	case *ast.CollectSubquery:
+		// Analysed exactly as the block form of EXISTS and COUNT: outer
+		// variables are visible, inner ones do not leak (rmp #2047).
+		a.subqueryBranches(v.Query)
+
 	case *ast.PathPattern:
 		// A shortestPath()/allShortestPaths() wrapper in expression context
 		// (WHERE / RETURN / EXISTS{} / COUNT{}) is not supported: the parser
@@ -2243,6 +2322,8 @@ func positionOf(e ast.Expression) ast.Position {
 	case *ast.ExistsSubquery:
 		return v.Pos
 	case *ast.CountSubquery:
+		return v.Pos
+	case *ast.CollectSubquery:
 		return v.Pos
 	}
 	return ast.Position{}

@@ -64,11 +64,18 @@ func observeBatch(batchSize int, v int64) (torn bool) {
 func isoReaderOp(client *WireClient, seed *Seed, space counterSpace, c *counters, wl *writerLog) (stop bool) {
 	if space.n > 0 {
 		k := seed.IntN(space.n)
+		var call int64
+		if c.clock != nil {
+			call = c.tick()
+		}
 		v, ok, stop := wireScalar(client, tmplWireCounterRead, map[string]any{"name": space.name(k)}, c)
 		if stop {
 			return true
 		}
 		if ok {
+			if c.clock != nil {
+				wl.record(CounterOp{Counter: k, Read: v, Call: call, Return: c.tick()})
+			}
 			wl.isoReads++
 			if observeMonotonic(&wl.isoLastCounter[k], v) {
 				wl.isoMonotonicViolations++

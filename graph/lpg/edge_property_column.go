@@ -216,22 +216,14 @@ type edgePropColumn struct {
 }
 
 // dateKind is the internal PropertyKind sentinel for the int32 epoch-day date
-// column. A Cypher date is delivered to the property layer as a PropString
-// whose first byte is the SOH Date tag (see cypher/exec/temporal_literal.go and
-// the round-trip note in edge_property.go); the column recognises that shape and
-// stores the epoch-day in []int32, reconstituting the identical tagged string on
-// read so cypher/api.go's lpgPropToExpr round-trips it to a native Date. The
-// sentinel is internal to this file: it never appears in a PropertyValue.Kind()
-// nor on disk.
+// column. A [PropTemporal] of kind [TemporalDate] whose day count fits an int32
+// is stored as that int32 in []int32 and read back as the same Temporal (see
+// [classify] and [epochDayValue]). The sentinel is internal to this file: it
+// never appears in a PropertyValue.Kind() nor on disk.
 //
 // It is set well above the public PropertyKind enum so it can never collide
 // with a real kind value carried by a PropertyValue.
 const dateKind PropertyKind = 200
-
-// epochDayTag is the SOH Date tag byte (matches cypher/exec/temporal_literal.go
-// tempPrefixDate). A PropString value beginning with this byte is a Cypher Date
-// in canonical YYYY-MM-DD text after the tag.
-const epochDayTag = 0x01
 
 // edgePropCols is the immutable per-source-node columnar property block. It
 // implements [adjlist.AuxColumn]. The zero value is an empty block of length 0.
@@ -912,7 +904,8 @@ func (c *edgePropCols) slotKind(keyID PropertyKeyID, slot int) (PropertyKind, bo
 // columnar storage kind reads back, through the Cypher property-materialisation
 // path, as a NON-NULL value. It is the single congruence table behind
 // [Graph.EdgeHasProperty]: it must agree exactly with cypher.lpgPropToExpr,
-// which maps {PropString, PropInt64, PropFloat64, PropBool, PropList} — and the
+// which maps {PropString, PropInt64, PropFloat64, PropBool, PropList,
+// PropTemporal, PropPoint} — and the
 // internal dateKind column, whose tagged string round-trips to a native Cypher
 // Date — to non-null values, and every other kind (PropTime, PropBytes) to Null.
 //
@@ -922,7 +915,7 @@ func (c *edgePropCols) slotKind(keyID PropertyKeyID, slot int) (PropertyKind, bo
 // through Cypher and so must report ABSENT here, exactly as the value path would.
 func kindMapsToNonNullCypher(kind PropertyKind) bool {
 	switch kind {
-	case PropString, PropInt64, PropFloat64, PropBool, PropList, dateKind:
+	case PropString, PropInt64, PropFloat64, PropBool, PropList, PropTemporal, PropPoint, dateKind:
 		return true
 	default: // PropTime, PropBytes, and any future null-mapping kind.
 		return false
@@ -1282,19 +1275,23 @@ func (col *edgePropColumn) sparsePos(slot int) (int, bool) {
 
 // --- column-level helpers --------------------------------------------------
 
-// classify maps a PropertyValue to its storage kind. A date-shaped string (SOH
-// Date tag + canonical text) is folded into the epoch-day date column; its
-// int32 epoch-day is returned in days. For every other kind days is 0 and the
-// returned kind equals v.Kind().
+// classify maps a PropertyValue to its storage kind. A [PropTemporal] Date whose
+// day count fits an int32 is folded into the epoch-day date column; its
+// epoch-day is returned in days. For every other value days is 0 and the
+// returned kind equals v.Kind() — a string is a string, whatever its bytes
+// (rmp #3186).
 func classify(v PropertyValue) (kind PropertyKind, days int32, dateOK bool) {
-	if v.kind == PropString {
-		if s, ok := v.v.(string); ok {
-			if d, ok := stringToEpochDay(s); ok {
-				return dateKind, d, true
-			}
+	if v.kind == PropTemporal {
+		if t, ok := v.v.(Temporal); ok && t.Kind == TemporalDate && t.Days >= minEpochDay && t.Days <= maxEpochDay {
+			return dateKind, int32(t.Days), true
 		}
 	}
 	return v.kind, 0, false
+}
+
+// epochDayValue is the Date a date-column cell holds.
+func epochDayValue(ed int32) PropertyValue {
+	return TemporalValue(Temporal{Kind: TemporalDate, Days: int64(ed)})
 }
 
 // newColumn allocates a dense (validity-free) column of the given length for
@@ -1989,9 +1986,9 @@ func (col *edgePropColumn) slotValue(slot int) (PropertyValue, bool) {
 			if col.forWidth != 0 {
 				ed += int32(unpackResidualLSB(col.nums(), i, col.forWidth))
 			}
-			return StringValue(epochDayToString(ed)), true
+			return epochDayValue(ed), true
 		}
-		return StringValue(epochDayToString(cellAt[int32](col, i))), true
+		return epochDayValue(cellAt[int32](col, i)), true
 	case PropString:
 		return StringValue(cellAt[string](col, i)), true
 	default:
@@ -2562,58 +2559,17 @@ func unpackResidualLSB(packed []uint64, slot int, width uint8) uint64 {
 	return v & ((1 << w) - 1)
 }
 
-// --- date <-> epoch-day codec ----------------------------------------------
+// --- date bounds -------------------------------------------------------------
 //
-// The date column stores the canonical openCypher Date as an int32 count of
-// days since the Unix epoch (1970-01-01). The on-the-wire form a Cypher write
-// delivers is a PropString whose first byte is [epochDayTag] (SOH) followed by
-// the ISO-8601 YYYY-MM-DD text. stringToEpochDay parses that shape; an
-// arbitrary string (or a tagged non-date temporal) is rejected so only true
-// dates fold into the column. epochDayToString reconstitutes the identical
-// tagged string on read so the cypher read-back round-trips it to a native Date.
+// The date column stores a Date as an int32 count of days since the Unix epoch
+// (1970-01-01). A Date beyond the int32 range stays a boxed PropTemporal.
 
 const (
-	// minEpochDay / maxEpochDay bound the int32 epoch-day so a malformed or
-	// out-of-range date never folds into the column (it stays a boxed string).
+	// minEpochDay / maxEpochDay bound the int32 epoch-day a Date must fit to
+	// fold into the column.
 	minEpochDay = math.MinInt32
 	maxEpochDay = math.MaxInt32
 )
-
-// stringToEpochDay recognises an SOH-tagged canonical Date string and returns
-// its int32 epoch-day. Returns ok=false for any string that is not a tagged
-// date in canonical YYYY-MM-DD form, or whose epoch-day would overflow int32.
-func stringToEpochDay(s string) (int32, bool) {
-	if len(s) < 2 || s[0] != epochDayTag {
-		return 0, false
-	}
-	body := s[1:]
-	y, mo, d, ok := parseCanonicalDate(body)
-	if !ok {
-		return 0, false
-	}
-	ed := daysFromCivil(y, mo, d)
-	if ed < minEpochDay || ed > maxEpochDay {
-		return 0, false
-	}
-	// Round-trip guard: only fold dates whose canonical text reproduces exactly,
-	// so reconstitution is byte-identical to what was stored.
-	if epochDayToBody(int32(ed)) != body {
-		return 0, false
-	}
-	return int32(ed), true
-}
-
-// epochDayToString reconstitutes the SOH-tagged canonical Date string for an
-// int32 epoch-day, the exact inverse of [stringToEpochDay].
-func epochDayToString(ed int32) string {
-	return string(rune(epochDayTag)) + epochDayToBody(ed)
-}
-
-// epochDayToBody renders an epoch-day as canonical YYYY-MM-DD text (no tag).
-func epochDayToBody(ed int32) string {
-	y, m, d := civilFromDays(int64(ed))
-	return formatCivil(y, m, d)
-}
 
 // parseCanonicalDate parses strictly "YYYY-MM-DD" (year may be more than four
 // digits or negative-signed to match openCypher's extended-year dates). Returns
@@ -2754,44 +2710,4 @@ func civilFromDays(z int64) (year, month, day int) {
 		y++
 	}
 	return int(y), int(m), int(d)
-}
-
-// formatCivil renders a (year, month, day) as canonical YYYY-MM-DD, padding the
-// year to at least four digits and prefixing a '-' for negative years. This
-// reproduces [expr.DateValue.String] for the year range openCypher uses.
-func formatCivil(y, m, d int) string {
-	var buf [16]byte
-	i := len(buf)
-
-	// day, two digits
-	i -= 2
-	buf[i] = byte('0' + d/10)
-	buf[i+1] = byte('0' + d%10)
-	i--
-	buf[i] = '-'
-	// month, two digits
-	i -= 2
-	buf[i] = byte('0' + m/10)
-	buf[i+1] = byte('0' + m%10)
-	i--
-	buf[i] = '-'
-	// year, at least four digits, optional leading '-'
-	yy := y
-	neg := false
-	if yy < 0 {
-		neg = true
-		yy = -yy
-	}
-	digits := 0
-	for yy > 0 || digits < 4 {
-		i--
-		buf[i] = byte('0' + yy%10)
-		yy /= 10
-		digits++
-	}
-	if neg {
-		i--
-		buf[i] = '-'
-	}
-	return string(buf[i:])
 }

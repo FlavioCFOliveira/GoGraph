@@ -77,6 +77,7 @@ type AllNodesScan struct {
 	g       nodeWalker
 	ctx     context.Context //nolint:containedctx // stored for per-Next ctx check
 	buf     [1]expr.Value   // fixed backing buffer — zero-alloc per Next
+	box     idBoxer         // batch-boxes the emitted NodeIDs (rmp #2211)
 	nodeIDs []graph.NodeID  // collected during Init, or the current streamed batch
 	pos     int             // current iteration cursor
 
@@ -146,7 +147,7 @@ func (op *AllNodesScan) Next(out *Row) (bool, error) {
 	if op.pos >= len(op.nodeIDs) && !op.refill() {
 		return false, nil
 	}
-	op.buf[0] = expr.IntegerValue(op.nodeIDs[op.pos])
+	op.buf[0] = op.box.box(int64(op.nodeIDs[op.pos]))
 	*out = op.buf[:]
 	op.pos++
 	return true, nil

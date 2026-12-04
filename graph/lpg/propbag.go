@@ -406,6 +406,59 @@ func bagStringAt(buf []byte, off int) (string, bool) {
 	return unsafe.String(&buf[p], n), true
 }
 
+// getScalar is [propBag.get] without boxing: it returns the value as a
+// [PropertyScalar], so an int64 or float64 read allocates nothing where
+// [bagDecodeAt]'s Int64Value/Float64Value would heap-allocate the interface
+// payload (rmp #3149). ok is false when key is absent.
+func (b *propBag) getScalar(key PropertyKeyID) (PropertyScalar, bool) {
+	if b.m != nil {
+		v, found := b.m[key]
+		if !found {
+			return PropertyScalar{}, false
+		}
+		return scalarOf(v), true
+	}
+	// One snapshot of the buffer for the whole scan; see [propBag.get].
+	buf := b.buf
+	for off := 0; off < len(buf); {
+		k, next := bagKeyAt(buf, off)
+		if k == key {
+			return bagScalarAt(buf, off), true
+		}
+		off = next
+	}
+	return PropertyScalar{}, false
+}
+
+// bagScalarAt decodes the record at off into a [PropertyScalar] without
+// building a [PropertyValue]. A string aliases buf exactly as [bagDecodeAt]'s
+// does. It must stay in lockstep with bagDecodeAt's value arms; the two are
+// pinned against each other by TestBagScalarAtAgreesWithDecodeAt.
+func bagScalarAt(buf []byte, off int) PropertyScalar {
+	meta := buf[off]
+	kind := PropertyKind(meta & bagMaskType >> bagShiftType)
+	idN := bagSizeOf(meta & bagMaskIDSize >> bagShiftIDSize)
+	paySel := meta & bagMaskPaySize
+	p := off + 1 + idN
+
+	switch kind {
+	case PropBool:
+		var n uint64
+		if paySel == bagBoolTrue {
+			n = 1
+		}
+		return PropertyScalar{kind: PropBool, num: n}
+	case PropInt64:
+		v := bagUnZigZag(bagUint(buf, p, bagSizeOf(paySel)))
+		return PropertyScalar{kind: PropInt64, num: uint64(v)}
+	case PropFloat64:
+		return PropertyScalar{kind: PropFloat64, num: bagUint(buf, p, 8)}
+	default: // PropString
+		s, _ := bagStringAt(buf, off)
+		return PropertyScalar{kind: PropString, str: s}
+	}
+}
+
 // promote moves the stream's records into a map and switches tier. extra is a
 // capacity hint for the records the caller is about to add.
 func (b *propBag) promote(extra int) {

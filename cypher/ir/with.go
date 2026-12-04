@@ -44,8 +44,13 @@ import (
 // that case the Selection is wrapped on top of the projection instead.
 func (t *translator) translateWith(w *ast.With, child LogicalPlan) (LogicalPlan, error) {
 	_, _, _, hasAgg := detectAggregation(w.Projection)
+	// A WHERE whose pattern or subquery reads an alias cannot be pushed below
+	// the projection: substVarRefs leaves those expressions untouched, so the
+	// alias would be unbound there and the pattern would match nothing
+	// (rmp #3189). It filters the projected row instead.
+	whereAbove := w.Where != nil && !hasAgg && patternReadsAlias(w.Where.Predicate, projectionAliases(w.Projection))
 
-	if w.Where != nil && !hasAgg {
+	if w.Where != nil && !hasAgg && !whereAbove {
 		// When WITH is the first clause (no preceding reading clause) child is
 		// nil — there is no scan leaf yet. Seed a single-row Argument so the
 		// WHERE Selection has a valid, non-nil child. The Argument emits exactly
@@ -88,7 +93,7 @@ func (t *translator) translateWith(w *ast.With, child LogicalPlan) (LogicalPlan,
 		if len(regularItems) > 0 {
 			items = regularItems
 		} else {
-			items = projectionItems(w.Projection, collectAllVars(planAfterComp))
+			items = projectionItems(w.Projection, starProjectionVars(planAfterComp))
 		}
 		// When the projection contains aggregates nested inside larger
 		// expressions, rewrite the items so they reference the synthetic
@@ -112,7 +117,7 @@ func (t *translator) translateWith(w *ast.With, child LogicalPlan) (LogicalPlan,
 		if len(regularItems) > 0 {
 			items = regularItems
 		} else {
-			items = projectionItems(w.Projection, collectAllVars(planAfterComp))
+			items = projectionItems(w.Projection, starProjectionVars(planAfterComp))
 		}
 		// openCypher allows ORDER BY (and SKIP/LIMIT) on a WITH to
 		// reference variables that exist BEFORE this projection but
@@ -127,6 +132,15 @@ func (t *translator) translateWith(w *ast.With, child LogicalPlan) (LogicalPlan,
 		preVars := collectAllVars(planAfterComp)
 		items = appendOrderByPassthrough(items, w.Projection, preVars, false)
 		plan = NewProjection(items, planAfterComp)
+		if whereAbove {
+			// Same position relative to DISTINCT, ORDER BY, SKIP and LIMIT as the
+			// pushed-down form: before the projection tail.
+			var err error
+			plan, err = t.translateExistsPredicate(w.Where.Predicate, plan)
+			if err != nil {
+				return nil, err
+			}
+		}
 	}
 
 	// DISTINCT, SKIP, ORDER BY, LIMIT — mirror the RETURN translator at
@@ -162,7 +176,20 @@ func rewriteWithProjectionAliases(pred ast.Expression, proj *ast.Projection) ast
 	if pred == nil || proj == nil {
 		return pred
 	}
-	aliasMap := make(map[string]ast.Expression, len(proj.Items))
+	aliasMap := projectionAliases(proj)
+	if len(aliasMap) == 0 {
+		return pred
+	}
+	return substVarRefs(pred, aliasMap)
+}
+
+// projectionAliases maps every alias proj introduces to its source expression,
+// skipping self-aliases (`WITH x AS x`). It is nil when there is none.
+func projectionAliases(proj *ast.Projection) map[string]ast.Expression {
+	if proj == nil {
+		return nil
+	}
+	var aliasMap map[string]ast.Expression
 	for _, it := range proj.Items {
 		if it == nil || it.Alias == nil || it.Expr == nil {
 			continue
@@ -170,12 +197,46 @@ func rewriteWithProjectionAliases(pred ast.Expression, proj *ast.Projection) ast
 		if v, isVar := it.Expr.(*ast.Variable); isVar && v.Name == *it.Alias {
 			continue
 		}
+		if aliasMap == nil {
+			aliasMap = make(map[string]ast.Expression, len(proj.Items))
+		}
 		aliasMap[*it.Alias] = it.Expr
 	}
-	if len(aliasMap) == 0 {
-		return pred
+	return aliasMap
+}
+
+// patternReadsAlias reports whether a pattern, pattern comprehension or
+// subquery inside pred names any key of aliases — as a variable in an
+// expression (an inline property map, a WHERE, a subquery body) or as a pattern
+// element. Those are exactly the expressions [substVarRefs] does not rewrite.
+func patternReadsAlias(pred ast.Expression, aliases map[string]ast.Expression) bool {
+	if pred == nil || len(aliases) == 0 {
+		return false
 	}
-	return substVarRefs(pred, aliasMap)
+	for n := range ast.Walk(pred) {
+		switch n.(type) {
+		case *ast.PathPattern, *ast.PatternComprehension, *ast.ExistsSubquery, *ast.CountSubquery, *ast.CollectSubquery:
+		default:
+			continue
+		}
+		for m := range ast.Walk(n) {
+			var name *string
+			switch v := m.(type) {
+			case *ast.Variable:
+				name = &v.Name
+			case *ast.NodePattern:
+				name = v.Variable
+			case *ast.RelationshipPattern:
+				name = v.Variable
+			}
+			if name != nil {
+				if _, ok := aliases[*name]; ok {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // substVarRefs returns a copy of e in which any *ast.Variable whose name

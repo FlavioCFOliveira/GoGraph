@@ -40,6 +40,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index"
@@ -131,18 +132,11 @@ func exprScalarToProperty(v expr.Value) (lpg.PropertyValue, error) {
 		return lpg.Float64Value(float64(x)), nil
 	case expr.BoolValue:
 		return lpg.BoolValue(bool(x)), nil
-	case expr.DateValue:
-		return encodeTemporalProp(tempPrefixDate, x.String()), nil
-	case expr.LocalDateTimeValue:
-		return encodeTemporalProp(tempPrefixLocalDateTime, x.String()), nil
-	case expr.DateTimeValue:
-		return encodeTemporalProp(tempPrefixDateTime, x.String()), nil
-	case expr.LocalTimeValue:
-		return encodeTemporalProp(tempPrefixLocalTime, x.String()), nil
-	case expr.TimeValue:
-		return encodeTemporalProp(tempPrefixTime, x.String()), nil
-	case expr.DurationValue:
-		return encodeTemporalProp(tempPrefixDuration, x.String()), nil
+	case expr.DateValue, expr.LocalDateTimeValue, expr.DateTimeValue,
+		expr.LocalTimeValue, expr.TimeValue, expr.DurationValue:
+		return temporalProp(x), nil
+	case expr.PointValue:
+		return lpg.PointValue(lpg.Point{SRID: x.SRID, X: x.X, Y: x.Y, Z: x.Z}), nil
 	case expr.ListValue, expr.MapValue:
 		return lpg.PropertyValue{}, ErrNestedPropertyValue
 	case expr.NodeValue, *expr.LazyNodeValue, expr.RelationshipValue, *expr.LazyRelationshipValue, expr.PathValue:
@@ -179,7 +173,7 @@ type CreateNode struct {
 	reg         *ConstraintRegistry   // nil means no enforcement
 	mgr         *index.Manager        // nil when reg is nil
 	nodeVar     string
-	propsRaw    string // original properties string, retained for re-parse with params
+	propsMap    ast.Expression // parsed property map (nil, *ast.MapLiteral or *ast.Parameter), retained for WithParams
 	labels      []string
 	props       []propLiteral // parsed once from the properties string
 	// childRow is the scratch [Row] handed to the child on every [CreateNode.Next].
@@ -237,26 +231,28 @@ type PropsEvalFn func(row Row) ([]PropEntry, error)
 //
 // nodeVar is the variable name bound to the new node (may be empty if the node
 // is not referenced downstream). labels is the ordered list of labels to
-// attach. properties is the opaque literal property-map string (e.g.
-// `{name: "Alice"}`) produced by the IR translator; it is parsed once during
-// construction. mutator is the graph write surface.
+// attach. properties is the parsed property map: nil when absent, a
+// *ast.MapLiteral, or a *ast.Parameter for a whole-map parameter
+// (`CREATE (n $props)`, resolved by [CreateNode.WithParams]). Its literal
+// values are resolved once during construction; its keys are used verbatim.
+// mutator is the graph write surface.
 func NewCreateNode(
 	nodeVar string,
 	labels []string,
-	properties string,
+	properties ast.Expression,
 	child Operator,
 	mutator GraphMutator,
 ) (*CreateNode, error) {
 	lb := make([]string, len(labels))
 	copy(lb, labels)
-	props, err := parsePropLiteral(properties)
+	props, err := propMapDeferred(properties)
 	if err != nil {
-		return nil, fmt.Errorf("exec: CreateNode: parse properties %q: %w", properties, err)
+		return nil, fmt.Errorf("exec: CreateNode: parse properties %q: %w", propMapText(properties), err)
 	}
 	return &CreateNode{
 		nodeVar:  nodeVar,
 		labels:   lb,
-		propsRaw: properties,
+		propsMap: properties,
 		props:    props,
 		child:    child,
 		mutator:  mutator,
@@ -264,15 +260,15 @@ func NewCreateNode(
 }
 
 // WithParams attaches query parameters for $name substitution in property
-// expressions. Re-parses the property map with the supplied params.
+// expressions. Re-resolves the property map with the supplied params.
 // Returns op for chaining.
 func (op *CreateNode) WithParams(params map[string]expr.Value) (*CreateNode, error) {
 	if len(params) == 0 {
 		return op, nil
 	}
-	props, err := parsePropLiteralWithParams(op.propsRaw, params)
+	props, err := propMapWithParams(op.propsMap, params, false)
 	if err != nil {
-		return nil, fmt.Errorf("exec: CreateNode: parse properties %q: %w", op.propsRaw, err)
+		return nil, fmt.Errorf("exec: CreateNode: parse properties %q: %w", propMapText(op.propsMap), err)
 	}
 	op.params = params
 	op.props = props
@@ -528,32 +524,15 @@ func (op *CreateNode) Close() error {
 // parsePropLiteral — minimal literal-map parser
 // ─────────────────────────────────────────────────────────────────────────────
 
-// parsePropLiteral parses a Cypher literal property map string of the form
-// `{key: value, ...}` into a slice of propLiteral. Only the subset of literal
-// types produced by the IR translator is supported:
-//   - String literals: `"..."` or `'...'`
-//   - Integer literals: decimal digits, optionally negated
-//   - Float literals: decimal with `.`
-//   - Boolean literals: `true` / `false`
-//   - List literals: `[v1, v2, ...]` — stored as [lpg.PropList]
-//   - Temporal function calls: `date(...)`, `datetime(...)`, etc.
-//
-// Returns nil (no error) for empty or absent property maps.
+// parsePropLiteral parses a Cypher literal property-map TEXT of the form
+// `{key: value, ...}` into a slice of propLiteral. Its only caller is the
+// whole-entity text mode of [NewSetProperty]; the CREATE, MERGE and SET-map
+// operators receive the parsed map instead (see prop_map.go, rmp #3180).
+// Non-literal and $param values are skipped, a null value is omitted, and a
+// nested collection or a list with a null element is a hard
+// InvalidPropertyType error. Returns nil (no error) for an empty or absent
+// map, or a bare $param.
 func parsePropLiteral(s string) ([]propLiteral, error) {
-	return parsePropLiteralDeferred(s)
-}
-
-// parsePropLiteralDeferred is like parsePropLiteralWithParams but silently
-// skips non-literal values (variable references, property accesses, arithmetic
-// expressions) and $param references for which no binding is available. These
-// are deferred: when the physical builder detects non-literal property values
-// it installs a [PropsEvalFn] on the operator that evaluates them at runtime
-// against the current row.
-//
-// Used during plan construction when query parameters are not yet available;
-// callers that deal with expressions must invoke [WithPropsEvalFn] before
-// executing the operator.
-func parsePropLiteralDeferred(s string) ([]propLiteral, error) {
 	s = strings.TrimSpace(s)
 	if s == "" {
 		return nil, nil
@@ -582,7 +561,9 @@ func parsePropLiteralDeferred(s string) ([]propLiteral, error) {
 			return nil, fmt.Errorf("missing ':' in map item %q", part)
 		}
 		key := strings.TrimSpace(part[:colonIdx])
-		key = strings.Trim(key, "`")
+		// key is already the decoded name: the map string is MapLiteral.String(),
+		// whose keys the parser unescaped once (unescapeSymbolicName). Stripping
+		// backticks again removed ones that belong to the name (rmp #3179).
 		valStr := strings.TrimSpace(part[colonIdx+1:])
 
 		if strings.HasPrefix(valStr, "$") {
@@ -667,184 +648,6 @@ func splitMapItems(s string) []string {
 	return parts
 }
 
-// PropMapContainsNullLiteral reports whether the property-map source string
-// contains any value that is the literal `null`. It is used by MERGE to surface
-// the openCypher `MergeReadOwnWrites` error when a merge predicate contains a
-// null property value — such a merge can never match its own write because
-// null comparisons are always tri-valued false, so the engine rejects the
-// pattern outright. Used at MERGE plan-build time; CREATE silently drops
-// null-valued properties so it does NOT use this check.
-//
-// The argument may be either a single map literal "{k: v, …}" or a larger
-// surface form (e.g. a full pattern string "(a)-[r:T {k: null}]->(b)") in
-// which case every embedded balanced "{...}" segment is scanned. The check
-// splits each map at top-level commas, isolates each value substring, and
-// reports true if any value (case-insensitively) equals the bare token
-// `null`. Variable refs and expressions are ignored — they parse to
-// non-literal forms.
-func PropMapContainsNullLiteral(s string) bool {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return false
-	}
-	// Walk the string and check every balanced "{...}" segment.
-	for i := 0; i < len(s); i++ {
-		if s[i] != '{' {
-			continue
-		}
-		depth := 0
-		end := -1
-		inStr := false
-		var strChar byte
-		for j := i; j < len(s); j++ {
-			c := s[j]
-			if inStr {
-				if c == strChar && !quoteEscaped(s, j) {
-					inStr = false
-				}
-				continue
-			}
-			switch c {
-			case '"', '\'':
-				inStr = true
-				strChar = c
-			case '{':
-				depth++
-			case '}':
-				depth--
-				if depth == 0 {
-					end = j
-				}
-			}
-			if end >= 0 {
-				break
-			}
-		}
-		if end < 0 {
-			return false
-		}
-		if mapHasNullValue(s[i : end+1]) {
-			return true
-		}
-		i = end
-	}
-	return false
-}
-
-// mapHasNullValue reports whether a balanced "{k: v, …}" literal contains
-// any value that is the bare token `null`.
-func mapHasNullValue(s string) bool {
-	s = strings.TrimSpace(s)
-	if !strings.HasPrefix(s, "{") || !strings.HasSuffix(s, "}") {
-		return false
-	}
-	inner := strings.TrimSpace(s[1 : len(s)-1])
-	if inner == "" {
-		return false
-	}
-	parts := splitMapItems(inner)
-	for _, part := range parts {
-		colonIdx := strings.Index(part, ":")
-		if colonIdx < 0 {
-			continue
-		}
-		valStr := strings.TrimSpace(part[colonIdx+1:])
-		if strings.EqualFold(valStr, "null") {
-			return true
-		}
-	}
-	return false
-}
-
-// parsePropLiteralWithParams parses a Cypher property-map literal (e.g.
-// "{key: $param, key2: 'lit'}") into a slice of propLiterals, substituting
-// parameter references of the form "$name" from the supplied params map.
-// Unrecognised parameter names yield an error.
-//
-// When params is nil the function behaves identically to parsePropLiteral. This
-// is the CREATE-context entry point: a value resolving to null is omitted (a
-// null property assignment is a no-op on CREATE).
-func parsePropLiteralWithParams(s string, params map[string]expr.Value) ([]propLiteral, error) {
-	return parsePropLiteralWithParamsCtx(s, params, false)
-}
-
-// parsePropLiteralWithParamsMerge is the MERGE-context entry point: a property
-// whose value resolves to null (via a parameter) can never match its own write,
-// so openCypher raises SemanticError.MergeReadOwnWrites rather than merging with
-// the key omitted — completing the null coverage for the literal-null
-// (PropMapContainsNullLiteral) and runtime-expression-null (buildPropsEvalFn
-// mergeContext) paths across the third arrival route, a parameter (#2035).
-func parsePropLiteralWithParamsMerge(s string, params map[string]expr.Value) ([]propLiteral, error) {
-	return parsePropLiteralWithParamsCtx(s, params, true)
-}
-
-// parsePropLiteralWithParamsCtx parses a Cypher property-map literal with $name
-// substitution. mergeContext selects the null-value policy: false (CREATE) omits
-// a null-valued entry; true (MERGE) raises MergeReadOwnWrites.
-func parsePropLiteralWithParamsCtx(s string, params map[string]expr.Value, mergeContext bool) ([]propLiteral, error) {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return nil, nil
-	}
-	// A whole property map supplied as a bare parameter: CREATE (n $props) /
-	// CREATE (a)-[:R $props]->(b). openCypher's node/relationship Properties
-	// production permits a Parameter in place of a map literal. Expand the
-	// parameter's MapValue into property entries here (#2028). MERGE forbids a
-	// parameter as its whole property predicate (InvalidParameterUse) and is
-	// rejected at semantic analysis before reaching this parser, so this path
-	// is exercised only by CREATE.
-	if strings.HasPrefix(s, "$") {
-		return parseWholeMapParam(s, params)
-	}
-	if !strings.HasPrefix(s, "{") || !strings.HasSuffix(s, "}") {
-		return nil, fmt.Errorf("expected map literal enclosed in {}, got %q", s)
-	}
-	inner := strings.TrimSpace(s[1 : len(s)-1])
-	if inner == "" {
-		return nil, nil
-	}
-
-	var out []propLiteral
-	parts := splitMapItems(inner)
-	for _, part := range parts {
-		part = strings.TrimSpace(part)
-		colonIdx := strings.Index(part, ":")
-		if colonIdx < 0 {
-			return nil, fmt.Errorf("missing ':' in map item %q", part)
-		}
-		key := strings.TrimSpace(part[:colonIdx])
-		key = strings.Trim(key, "`")
-		valStr := strings.TrimSpace(part[colonIdx+1:])
-
-		pv, err := parsePropValueWithParams(valStr, params)
-		if err != nil {
-			if errors.Is(err, ErrPropertyValueIsNull) {
-				if mergeContext {
-					// A MERGE property resolving to null (here via a parameter)
-					// can never match its own write; openCypher raises
-					// MergeReadOwnWrites, matching the literal-null and
-					// runtime-expression-null guards rather than silently merging
-					// with the key omitted (#2035).
-					return nil, fmt.Errorf("cypher: SemanticError.MergeReadOwnWrites: MERGE property %q resolves to a null parameter", key)
-				}
-				continue // null value: openCypher says do not set the property
-			}
-			if isInvalidPropertyValueErr(err) {
-				// A nested collection or a list with a null element (incl. one
-				// reached through a resolved parameter) is a hard
-				// InvalidPropertyType error, not a deferrable non-literal:
-				// fail-stop rather than drop it (F3, rmp #2941).
-				return nil, err
-			}
-			// Non-literal expression or unresolvable param: silently defer.
-			// A PropsEvalFn is responsible for evaluating these at runtime.
-			continue // intentional: non-literal values are deferred
-		}
-		out = append(out, propLiteral{key: key, value: pv})
-	}
-	return out, nil
-}
-
 // parseWholeMapParam expands a bare `$name` whole property-map parameter into
 // property entries for the CREATE property-map paths (#2028). Semantics mirror
 // a `{…}` literal map on CREATE:
@@ -893,24 +696,30 @@ func parseWholeMapParam(s string, params map[string]expr.Value) ([]propLiteral, 
 func parsePropValueWithParams(s string, params map[string]expr.Value) (lpg.PropertyValue, error) {
 	s = strings.TrimSpace(s)
 	if strings.HasPrefix(s, "$") {
-		name := strings.TrimPrefix(s, "$")
-		v, ok := params[name]
-		if !ok {
-			return lpg.PropertyValue{}, fmt.Errorf("unbound parameter $%s", name)
-		}
-		// A parameter resolving to null: on CREATE assigning null is a no-op (the
-		// caller omits the key on ErrPropertyValueIsNull); on MERGE the caller
-		// raises MergeReadOwnWrites. Return the typed sentinel so both contexts
-		// are distinguished uniformly with the literal-null path.
-		if v == nil || expr.IsNull(v) {
-			return lpg.PropertyValue{}, ErrPropertyValueIsNull
-		}
-		// The shared converter stores a temporal value and refuses every kind
-		// that is not a property, so the literal builders fail-stop instead of
-		// deferring the key to an evaluator that may drop it (rmp #2958).
-		return exprValueToProperty(v)
+		return resolveParamPropValue(strings.TrimPrefix(s, "$"), params)
 	}
 	return parsePropValue(s)
+}
+
+// resolveParamPropValue resolves the property value of the query parameter
+// $name. An unbound name is an error, which the property-map resolvers treat
+// as a deferred value.
+func resolveParamPropValue(name string, params map[string]expr.Value) (lpg.PropertyValue, error) {
+	v, ok := params[name]
+	if !ok {
+		return lpg.PropertyValue{}, fmt.Errorf("unbound parameter $%s", name)
+	}
+	// A parameter resolving to null: on CREATE assigning null is a no-op (the
+	// caller omits the key on ErrPropertyValueIsNull); on MERGE the caller
+	// raises MergeReadOwnWrites. Return the typed sentinel so both contexts
+	// are distinguished uniformly with the literal-null path.
+	if v == nil || expr.IsNull(v) {
+		return lpg.PropertyValue{}, ErrPropertyValueIsNull
+	}
+	// The shared converter stores a temporal value and refuses every kind
+	// that is not a property, so the literal builders fail-stop instead of
+	// deferring the key to an evaluator that may drop it (rmp #2958).
+	return exprValueToProperty(v)
 }
 
 // parsePropValue parses a single Cypher literal value string into a

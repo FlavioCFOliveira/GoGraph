@@ -71,8 +71,17 @@ type UpdatingClause interface {
 // ProjectionItem represents a single item in a RETURN or WITH projection,
 // optionally aliased.
 type ProjectionItem struct {
-	Expr   Expression
-	Alias  *string // nil when no AS alias is present
+	Expr  Expression
+	Alias *string // nil when no AS alias is present
+	// Text is the expression's source text exactly as the query wrote it —
+	// letter case, spacing and quoting included — for an item without an alias,
+	// and "" otherwise. An unaliased projection item is named by its source
+	// text: the openCypher TCK expects `RETURN cOuNt( * )` to produce a column
+	// named `cOuNt( * )` (Return4 [4]–[6]) and `RETURN m:TYPE` one named
+	// `m:TYPE` (Graph5 [5]). The parser fills it; it is "" for an AST built by
+	// hand, and then the column is named by rendering Expr. Read-only after
+	// parsing, like every AST field.
+	Text   string
 	Pos    Position
 	EndPos Position
 }

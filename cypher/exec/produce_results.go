@@ -81,7 +81,11 @@ type Result interface {
 //
 // ResultSet is NOT safe for concurrent use.
 type ResultSet struct {
-	plan    Operator
+	plan Operator
+	// drive is the operator Next pulls rows from: plan, or the serial plan a root
+	// morsel leaf runs in its place at a budget of one worker ([serialDelegator]).
+	// plan stays the operator that is Closed and asked for a row-count hint.
+	drive   Operator
 	ctx     context.Context //nolint:containedctx // stored for streaming lifecycle
 	err     error
 	current Record
@@ -125,7 +129,7 @@ type NodeIDColumnProducer interface {
 // prefers the columnar drain when this returns true; otherwise it drains
 // row-at-a-time via [ResultSet.Next].
 func (rs *ResultSet) ColumnarProducer() (ChunkProducer, bool) {
-	cp, ok := rs.plan.(ChunkProducer)
+	cp, ok := rs.drive.(ChunkProducer)
 	return cp, ok
 }
 
@@ -141,9 +145,10 @@ func (rs *ResultSet) ColumnarProducer() (ChunkProducer, bool) {
 // triggers the allocation at all, which keeps small-result queries off the heap.
 func Run(ctx context.Context, plan Operator, cols []string) *ResultSet {
 	rs := &ResultSet{
-		plan: plan,
-		cols: cols,
-		ctx:  ctx,
+		plan:  plan,
+		drive: plan,
+		cols:  cols,
+		ctx:   ctx,
 	}
 	// A statement cancelled while it was being planned stops here, before Init
 	// (rmp #2996). Init is not free: a label scan's Init resolves its MVCC
@@ -161,7 +166,7 @@ func Run(ctx context.Context, plan Operator, cols []string) *ResultSet {
 	if err := plan.Init(ctx); err != nil {
 		// A partially-initialised plan may already hold resources: a child
 		// operator whose own Init succeeded (e.g. ParallelScanProject, which
-		// has called gov.Enter and spawned workers) must still receive Close,
+		// has registered with the governor and spawned workers) must still receive Close,
 		// per the Operator contract ("Close ... must be called exactly once
 		// ... even when Next returned an error"). Marking the ResultSet closed
 		// makes the caller's deferred Close a no-op, so we must release here
@@ -171,6 +176,12 @@ func Run(ctx context.Context, plan Operator, cols []string) *ResultSet {
 		_ = plan.Close()
 		rs.err = fmt.Errorf("exec: plan init: %w", err)
 		rs.closed = true
+		return rs
+	}
+	if d, ok := plan.(serialDelegator); ok {
+		if s := d.serialDelegate(); s != nil {
+			rs.drive = s
+		}
 	}
 	return rs
 }
@@ -188,13 +199,13 @@ func (rs *ResultSet) Next() bool {
 
 	// Receive the row directly into the reused rs.curRow field rather than a
 	// fresh local: a local `var row Row` whose address is passed to the
-	// interface method rs.plan.Next escapes to the heap, costing one slice-header
+	// interface method rs.drive.Next escapes to the heap, costing one slice-header
 	// allocation per row (measured at ~39% of serial scalar-projection allocs in
 	// the 2026-06-24 audit). rs.curRow is a field of the already-heap-allocated
 	// ResultSet, so taking its address allocates nothing per call. The operator
 	// overwrites *out wholesale (`*out = <its buffer>`; it never reads *out), so
 	// reusing the field as the receiver is safe.
-	ok, err := rs.plan.Next(&rs.curRow)
+	ok, err := rs.drive.Next(&rs.curRow)
 	if err != nil {
 		rs.err = err
 		return false

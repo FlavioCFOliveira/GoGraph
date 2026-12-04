@@ -98,11 +98,15 @@ func indexSeekSnapshotOf(g *lpg.ReadView[string, float64], trustIndex bool) seek
 // residualFor returns the equality or key-set seek residual for the (label, key)
 // pair on this build's view, or nil when the build carries no proof or the seek
 // replaces an unlabelled scan, which has no label scan to fall back to.
-func (s seekSnapshot) residualFor(label, key string) *snapshotSeekResidual {
+//
+// leaf names every label the replaced leaf required when it was a multi-label
+// conjunction (rmp #2207); the residual then admits only nodes carrying all of
+// them. Its zero value requires label alone.
+func (s seekSnapshot) residualFor(label, key string, leaf leafLabels) *snapshotSeekResidual {
 	if !s.guarded() || s.view == nil || label == "" || key == "" {
 		return nil
 	}
-	return &snapshotSeekResidual{view: s.view, label: label, key: key}
+	return &snapshotSeekResidual{view: s.view, label: label, key: key, leaf: leaf}
 }
 
 // snapshotSeekResidual implements [exec.SeekResidual] for an equality or key-set
@@ -112,12 +116,46 @@ type snapshotSeekResidual struct {
 	view  *lpg.ReadView[string, float64]
 	label string
 	key   string
+	leaf  leafLabels
 }
 
 // Admit implements [exec.SeekResidual]: the node carries the label at the
 // reader's snapshot (rmp #2423).
 func (r *snapshotSeekResidual) Admit(nodeID uint64) bool {
-	return r.view.HasNodeLabelByID(graph.NodeID(nodeID), r.label)
+	return r.view.HasNodeLabelByID(graph.NodeID(nodeID), r.label) && r.leafAdmits(nodeID)
+}
+
+// leafAdmits reports whether the node carries every label of a multi-label leaf
+// at the reader's snapshot; it is true when the leaf required one label only.
+func (r *snapshotSeekResidual) leafAdmits(nodeID uint64) bool {
+	if !r.leaf.multi() {
+		return true
+	}
+	id := graph.NodeID(nodeID)
+	if !r.view.HasNodeLabelByID(id, r.leaf.scan) {
+		return false
+	}
+	for _, l := range r.leaf.extra {
+		if !r.view.HasNodeLabelByID(id, l) {
+			return false
+		}
+	}
+	return true
+}
+
+// keepLeafMembers drops from dst[from:] every node that does not carry all the
+// leaf's labels, in place, preserving order.
+func (r *snapshotSeekResidual) keepLeafMembers(dst []uint64, from int) []uint64 {
+	if !r.leaf.multi() {
+		return dst
+	}
+	out := dst[:from]
+	for _, id := range dst[from:] {
+		if r.leafAdmits(id) {
+			out = append(out, id)
+		}
+	}
+	return out
 }
 
 // AppendMatching implements [exec.SeekResidual]: it walks the label's bitmap at
@@ -126,6 +164,13 @@ func (r *snapshotSeekResidual) Admit(nodeID uint64) bool {
 // seek subsumed. The bitmap iterates in ascending node-id order, the order the
 // index's posting lists have.
 func (r *snapshotSeekResidual) AppendMatching(keys []expr.Value, dst []uint64) []uint64 {
+	from := len(dst)
+	return r.keepLeafMembers(r.appendMatchingLabel(keys, dst), from)
+}
+
+// appendMatchingLabel is [snapshotSeekResidual.AppendMatching] over r.label's
+// bitmap alone, before the multi-label leaf's other labels are required.
+func (r *snapshotSeekResidual) appendMatchingLabel(keys []expr.Value, dst []uint64) []uint64 {
 	src := lpgLabelResolver{g: r.view}
 	if allStringKeys(keys) {
 		return r.appendMatchingStrings(src, keys, dst)
@@ -182,9 +227,7 @@ func (r *snapshotSeekResidual) appendMatchingStrings(src lpgLabelResolver, keys 
 		}
 		for _, k := range keys {
 			if ks, _ := k.(expr.StringValue); s == string(ks) {
-				if _, isTemporal := decodeTemporalString(s); !isTemporal {
-					dst = append(dst, id)
-				}
+				dst = append(dst, id)
 				break
 			}
 		}
@@ -194,7 +237,7 @@ func (r *snapshotSeekResidual) appendMatchingStrings(src lpgLabelResolver, keys 
 
 // snapshotSeekKeyEquals reports whether a stored property equals a seek key under
 // openCypher `=`: a NULL key equals nothing, and a string key is compared without
-// converting the stored value, since only a non-temporal string can equal it.
+// converting the stored value, since only a string can equal it.
 func snapshotSeekKeyEquals(pv lpg.PropertyValue, k expr.Value) bool {
 	if k == nil || k.Kind() == expr.KindNull {
 		return false
@@ -204,11 +247,7 @@ func snapshotSeekKeyEquals(pv lpg.PropertyValue, k expr.Value) bool {
 			return false
 		}
 		s, ok := pv.String()
-		if !ok || s != string(ks) {
-			return false
-		}
-		_, isTemporal := decodeTemporalString(s)
-		return !isTemporal
+		return ok && s == string(ks)
 	}
 	return expr.IsTruthy(lpgPropToExpr(pv).Equal(k))
 }

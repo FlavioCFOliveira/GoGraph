@@ -356,7 +356,24 @@ func decodePropertyValue(kind, value string) (lpg.PropertyValue, error) {
 func decodePropertyValueDepth(kind, value string, depth int) (lpg.PropertyValue, error) {
 	switch kind {
 	case "string":
+		// An export written before rmp #3186 carried a temporal as a string whose
+		// first byte tags its kind; it keeps that meaning. A literal string with
+		// such a first byte is exported as "rawstring" since.
+		return lpg.UpgradeLegacyTagged(lpg.StringValue(value)), nil
+	case "rawstring":
 		return lpg.StringValue(value), nil
+	case "temporal":
+		var t lpg.Temporal
+		if err := t.UnmarshalText([]byte(value)); err != nil {
+			return lpg.PropertyValue{}, fmt.Errorf("temporal: %w", err)
+		}
+		return lpg.TemporalValue(t), nil
+	case "point":
+		var p lpg.Point
+		if err := p.UnmarshalText([]byte(value)); err != nil {
+			return lpg.PropertyValue{}, fmt.Errorf("point: %w", err)
+		}
+		return lpg.PointValue(p), nil
 	case "int64":
 		i, err := strconv.ParseInt(value, 10, 64)
 		if err != nil {

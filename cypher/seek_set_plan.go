@@ -1,6 +1,8 @@
 package cypher
 
 import (
+	"math"
+
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
@@ -103,12 +105,21 @@ func tryBuildIndexSeekSetFromSelection(
 	if sel.PredicateExpr == nil || idxMgr == nil || g == nil {
 		return nil, false
 	}
-	nodeVar, label, ok := scanLeafNodeVar(sel.Child)
-	if !ok || label == "" {
+	// A bare scan leaf, or a multi-label conjunction over one (rmp #2207); see
+	// [tryBuildIndexSeekFromSelection].
+	nodeVar, scanLabel, extra, ok := seekLeaf(sel.Child)
+	if !ok || scanLabel == "" {
 		return nil, false
 	}
-	budget, ok := seekSetBudget(g, label)
-	if !ok {
+	// Planner hints (rmp #2165): USING SCAN forbids the seek; USING INDEX admits
+	// only its own label and property, and lifts the size gate.
+	if bopts.hints.forbidsIndex(nodeVar) {
+		return nil, false
+	}
+	hint, _ := bopts.hints.indexHint(nodeVar)
+	// No registered index covers this Selection at the current catalog epoch
+	// (rmp #3099).
+	if bopts.selectionUncovered(sel, idxMgr) {
 		return nil, false
 	}
 	// Size-gate BEFORE extracting the keys. Extraction boxes one expr.Value per
@@ -130,29 +141,63 @@ func tryBuildIndexSeekSetFromSelection(
 	n, ok := countOrDisjuncts(sel.PredicateExpr)
 	// A single key is the ordinary seek's business; routing it here would add the
 	// set operator's merge for no gain.
-	if !ok || n < 2 || uint64(n) > budget {
+	if !ok || n < 2 {
 		return nil, false
 	}
-	propKey, keys, ok := extractKeySetFromAST(sel.PredicateExpr, nodeVar, params)
-	if !ok || !stringOrNullKeys(keys) {
-		return nil, false
+	var leaf leafLabels
+	if len(extra) > 0 {
+		leaf = leafLabels{scan: scanLabel, extra: extra}
 	}
-	// The label the subsumed scan leaf carried must still qualify every candidate
-	// (rmp #2423); a set seek that cannot verify it declines, exactly as the
-	// single-key seek does.
-	//
-	// On a snapshot-bound build the guard checks the label, and also proves after
-	// the probes that the index described the reader's snapshot, answering from
-	// that snapshot when it cannot (rmp #2937).
-	guard := hashSeekGuard{snap: bopts.idxSnap, label: label, key: propKey}
-	if !guard.snapshotBound() {
-		admit, canVerify := labelAdmitFn(labelSrcFromView(g), label)
-		if !canVerify {
+	var (
+		propKey string
+		keys    []expr.Value
+	)
+	for i := 0; i <= len(extra); i++ {
+		label := scanLabel
+		if i > 0 {
+			label = extra[i-1]
+		}
+		if hint != nil && hint.label != label {
+			continue
+		}
+		budget, ok := seekSetBudget(g, label)
+		if hint != nil {
+			budget, ok = math.MaxUint64/2, true
+		}
+		if !ok || uint64(n) > budget {
+			continue
+		}
+		if keys == nil {
+			var extracted bool
+			propKey, keys, extracted = extractKeySetFromAST(sel.PredicateExpr, nodeVar, params)
+			if !extracted || !stringOrNullKeys(keys) {
+				return nil, false
+			}
+		}
+		if hint != nil && hint.prop != propKey {
 			return nil, false
 		}
-		guard.admit = admit
+		// The labels the subsumed leaf carried must still qualify every candidate
+		// (rmp #2423); a set seek that cannot verify them declines, exactly as the
+		// single-key seek does.
+		//
+		// On a snapshot-bound build the guard checks the labels, and also proves
+		// after the probes that the index described the reader's snapshot,
+		// answering from that snapshot when it cannot (rmp #2937).
+		guard := hashSeekGuard{snap: bopts.idxSnap, label: label, key: propKey, leaf: leaf}
+		if !guard.snapshotBound() {
+			admit, canVerify := labelsAdmitFn(labelSrcFromView(g), label, leaf)
+			if !canVerify {
+				return nil, false
+			}
+			guard.admit = admit
+		}
+		if op, ok := buildSeekSetOperator(idxMgr, label, propKey, keys, budget, nodeVar, schema, &guard, bopts.pendingIdx); ok {
+			bopts.hints.claimIndex(nodeVar, label, propKey)
+			return op, true
+		}
 	}
-	return buildSeekSetOperator(idxMgr, label, propKey, keys, budget, nodeVar, schema, guard, bopts.pendingIdx)
+	return nil, false
 }
 
 // stringOrNullKeys reports whether every key is a string or NULL — the only
@@ -232,7 +277,7 @@ func buildSeekSetOperator(
 	budget uint64,
 	nodeVar string,
 	schema map[string]int,
-	guard hashSeekGuard,
+	guard *hashSeekGuard,
 	pending *pendingIndexDelta,
 ) (exec.Operator, bool) {
 	// The transaction has already moved this coordinate in the graph without the
@@ -265,7 +310,7 @@ func buildSeekSetOperator(
 		}
 		op := exec.NewNodeByIndexSeekSet(exec.NewStringHashIndex(sl), keys, budget)
 		if guard.snapshotBound() {
-			op.AtSnapshot(guard.snap.residualFor(guard.label, guard.key), guard.snap.proof, guard.snap.startTS)
+			op.AtSnapshot(guard.snap.residualFor(guard.label, guard.key, guard.leaf), guard.snap.proof, guard.snap.startTS)
 		} else {
 			op.Admitting(guard.admit)
 		}

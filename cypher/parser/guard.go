@@ -172,8 +172,9 @@ const (
 //
 //   - '...'  single-quoted string; '\' escapes the next byte (CHAR_LITERAL).
 //   - "..."  double-quoted string; '\' escapes the next byte (STRING_LITERAL).
-//   - `...`  escaped identifier; no escapes — the next backtick closes it
-//     (ESC_LITERAL).
+//   - `...`  escaped identifier; the next backtick closes it (ESC_LITERAL).
+//     A doubled backtick, its one escape (rmp #3150), is two back-to-back
+//     runs, so scanning each run on its own covers the same bytes.
 //   - // ... line comment, terminated by a newline (LINE_COMMENT).
 //   - /* ... */ block comment (COMMENT).
 //
@@ -234,7 +235,8 @@ func maxBracketDepth(query string) int {
 				state = stateNormal
 			}
 		case stateBacktick:
-			// ESC_LITERAL has no escape sequence: the next backtick closes it.
+			// The next backtick closes the run; a doubled backtick reopens the
+			// next run at once, which spans the same bytes as ESC_LITERAL.
 			if c == '`' {
 				state = stateNormal
 			}

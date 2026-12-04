@@ -7,9 +7,12 @@ import (
 
 // AutoParamPrefix is the reserved name prefix [StripLiterals] gives the
 // parameters it extracts. It contains spaces, and the rewritten text always
-// quotes the name in backticks, so it cannot collide with a user parameter: an
-// unquoted openCypher parameter name is an identifier or a decimal index, and
-// neither can contain a space.
+// quotes the name in backticks. An unquoted openCypher parameter name cannot
+// contain a space, but a backtick-quoted one can (openCypher 677cbafa,
+// grammar/openCypher.bnf: <parameter name> ::= <separated identifier>, which
+// admits a <delimited identifier>). [StripLiterals] therefore refuses to rewrite
+// any query whose text already contains the prefix, so a name it produces can
+// never coincide with one the caller wrote.
 const AutoParamPrefix = "  auto_"
 
 // IsAutoParam reports whether name was produced by [StripLiterals].
@@ -22,182 +25,358 @@ const AutoParamPrefix = "  auto_"
 // behaviour into the first, so the parameter type check skips these names.
 func IsAutoParam(name string) bool { return strings.HasPrefix(name, AutoParamPrefix) }
 
-// StripLiterals rewrites query so that the string literals it can safely hoist
-// become parameter references, and returns the rewritten text together with the
-// values those parameters must be bound to. ok reports whether anything was
-// hoisted; when it is false the caller must use query unchanged.
+// AutoParamKind is the kind of literal an [AutoParam] replaced. It is also
+// written into the parameter's name (the letter after [AutoParamPrefix]), so
+// the rewritten text — the plan-cache key — carries every extracted literal's
+// kind: `{id: 1}` and `{id: '1'}` never share a key.
+type AutoParamKind uint8
+
+const (
+	// AutoString is a single- or double-quoted string literal; name letter `s`.
+	AutoString AutoParamKind = iota + 1
+	// AutoInteger is a plain decimal integer literal; name letter `i`.
+	AutoInteger
+)
+
+// AutoParam is one literal [StripLiterals] extracted: the parameter name the
+// rewritten text refers to and the value it must be bound to. Str holds the
+// value of an [AutoString], Int that of an [AutoInteger].
+type AutoParam struct {
+	Name string
+	Str  string
+	Int  int64
+	Kind AutoParamKind
+}
+
+// autoNameCache holds the names of the first autoNameCached parameters of each
+// kind, so the common statement names its parameters without allocating. It is
+// computed once and never written afterwards.
+const autoNameCached = 16
+
+var autoNameCache = func() (t [2][autoNameCached]string) {
+	for i := range autoNameCached {
+		t[0][i] = AutoParamPrefix + "s" + strconv.Itoa(i)
+		t[1][i] = AutoParamPrefix + "i" + strconv.Itoa(i)
+	}
+	return t
+}()
+
+// autoParamName returns the name of the n-th extracted literal of kind k.
+func autoParamName(k AutoParamKind, n int) string {
+	if n < autoNameCached {
+		return autoNameCache[k-1][n]
+	}
+	letter := "s"
+	if k == AutoInteger {
+		letter = "i"
+	}
+	return AutoParamPrefix + letter + strconv.Itoa(n)
+}
+
+// stripMaxDepth bounds the bracket stack [StripLiterals] keeps to recognise a
+// quantifier's `{m,n}`. A statement nested deeper is not rewritten at all.
+const stripMaxDepth = 64
+
+// braceWithColon marks, on the [StripLiterals] bracket stack, a brace in which a
+// colon was seen at its own level: a map, whose values may be hoisted.
+const braceWithColon = 'M'
+
+// StripLiterals rewrites query so that the literals it can safely hoist become
+// parameter references, and returns the rewritten text together with the
+// values those parameters must be bound to, in text order. ok reports whether
+// anything was hoisted; when it is false the caller must use query unchanged.
 //
 // # Why
 //
-// The plan cache is keyed on query text, so `{sk: 'a'}` and `{sk: 'b'}` are two
-// different queries: each distinct literal re-parses and re-plans. Measured
-// against the same query written with a parameter, that cost 65% more processor
-// time per query (docs/cpu-vs-neo4j-memgraph-2026-08-11.md §6). Hoisting the
-// literal collapses every spelling onto one cache entry.
-//
-// It pays only because scanning is far cheaper than parsing: on the audit's
-// point-lookup query, parsing costs 15.0 µs and analysing and translating a
-// further ~1 µs, so avoiding the parse is nearly the whole saving. This scanner
-// is a single pass over the bytes and costs ~330 ns.
+// The plan cache is keyed on query text, so `{id: 1}` and `{id: 2}` are two
+// different queries: each distinct literal re-parses and re-plans. A miss
+// measured 1.61× the latency and 4.53× the allocations of a hit
+// (docs/benchmarks/plan-cache-literal-miss-2026-08-10.md). Hoisting the literal
+// collapses every spelling onto one cache entry. It pays only because scanning
+// is far cheaper than parsing (~15 µs on the point lookup).
 //
 // # Why a hand-written scanner
 //
 // The generated ANTLR lexer cannot be used for this. Its tokenisation is
 // context-dependent in exactly the places that matter: `'p42'` arrives as
-// ERRCHAR, ID, ERRCHAR rather than as a string token, and a bare `40` is
-// sometimes ID and sometimes DIGIT, with the parser reinterpreting both later.
-// Reproducing that reinterpretation here would be a second implementation of a
-// subtle rule. Memgraph reached the same conclusion and hand-wrote its stripper
-// rather than reuse its ANTLR lexer.
+// ERRCHAR, ID, ERRCHAR rather than as a string token, a bare `40` is sometimes
+// ID and sometimes DIGIT, and DIGIT swallows a leading `-`. Memgraph reached
+// the same conclusion and hand-wrote its stripper.
 //
-// # What it hoists, and what it will not
+// # What it hoists
 //
-// Only STRING literals, and only inside a MATCH pattern or a WHERE predicate.
-// Both limits were set by measurement rather than caution:
+// Only inside a MATCH pattern or a WHERE predicate (a clause state machine; every
+// other clause keyword ends the region), and only:
 //
-//   - Numbers are left alone. A number can appear where a parameter is invalid
-//     or plan-changing — the bounds of a variable-length pattern (`[r*1..3]`),
-//     SKIP and LIMIT — and has forms (hexadecimal, octal, exponent) the parser
-//     reinterprets from ID tokens.
-//   - Every clause other than MATCH and WHERE is skipped. An earlier version
-//     hoisted everywhere except projections and regressed five TCK scenarios: a
-//     procedure argument (`CALL test.my.proc('Stefan', 1)`) and a map literal fed
-//     to `SET r += {...}` are both positions where a literal is not simply an
-//     expression whose value may arrive by parameter. RETURN and WITH are
-//     skipped too, because an unaliased projection is named after its own source
-//     text — `RETURN 'x'` yields a column called `'x'`.
+//   - string literals;
+//   - plain decimal integers — `0`, or a digit run starting 1-9 that fits int64
+//     — not adjacent to an identifier byte, `.`, `$` or a non-ASCII byte.
 //
-// Skipping a hoistable literal costs one cache entry. Hoisting one that should
-// not be hoisted changes what the query means, so every uncertainty here
-// resolves towards skipping.
-func StripLiterals(query string) (stripped string, params map[string]string, ok bool) {
-	type repl struct {
-		start, end int // byte offsets, end exclusive
-		name       string
+// A digit run is left in the text when it follows `-` (the sign belongs to the
+// literal in some lexer contexts and not in others), `*` or `..`
+// (variable-length bounds are <unsigned decimal integer> syntax, not value
+// expressions), `{` or a `,` inside a brace that has no `:` (quantifier
+// bounds), or `$` (a numeric parameter name). Hexadecimal, octal, exponent,
+// separated, suffixed, fractional and overflowing forms are never hoisted: the
+// parser reinterprets them and owns their errors.
+//
+// # What makes a rewrite safe
+//
+// The scanner is deliberately not the last word. The engine parses the
+// rewritten text once per distinct shape and admits it only when
+// [AutoParamsAdmitted] proves every placeholder landed in a position where the
+// value alone determines the meaning; any other shape is keyed on its raw text.
+// The scanner's own rules only keep the common shapes admissible.
+// docs/design-plan-cache-literal-extraction.md records every position and its
+// grounding.
+func StripLiterals(query string) (stripped string, params []AutoParam, ok bool) {
+	// Fast reject. Nothing can be hoisted from a query with no quote and no
+	// digit, so the scan below would walk the whole text to conclude that.
+	if !strings.ContainsAny(query, "'\"0123456789") {
+		return query, nil, false
 	}
-	// Fast reject. A query with no quote byte anywhere cannot contain a string
-	// literal, so there is nothing to hoist and the scan below would walk the
-	// whole text to conclude that. This matters because StripLiterals runs on
-	// every cache miss, including the fully parameterised queries that have
-	// nothing to gain from it: a quote-free query resolves in one IndexByte pass
-	// instead of a full scan.
-	if strings.IndexByte(query, '\'') < 0 && strings.IndexByte(query, '"') < 0 {
+	// A query that already names the reserved prefix could reference a
+	// parameter this rewrite would produce; it is keyed on its raw text.
+	if strings.Contains(query, AutoParamPrefix) {
+		return query, nil, false
+	}
+	s := stripScanner{q: query}
+	if !s.scan() || len(s.spans) == 0 {
 		return query, nil, false
 	}
 
-	var repls []repl
+	var b strings.Builder
+	b.Grow(len(query) + len(s.spans)*(len(AutoParamPrefix)+6))
+	prev := 0
+	for k, r := range s.spans {
+		b.WriteString(query[prev:r[0]])
+		b.WriteString("$`")
+		b.WriteString(s.params[k].Name)
+		b.WriteString("`")
+		prev = r[1]
+	}
+	b.WriteString(query[prev:])
+	return b.String(), s.params, true
+}
 
+// stripScanner is the state of one [StripLiterals] scan. It is created per
+// call and never shared.
+type stripScanner struct {
+	q      string
+	i      int
+	spans  [][2]int // replaced byte ranges, end exclusive
+	params []AutoParam
 	// hoistable is true only while the scan is inside a MATCH pattern or a
 	// WHERE predicate. It is a clause state machine over the byte stream, not a
 	// parse, so it can only make the scanner more conservative.
-	hoistable := false
+	hoistable bool
+	// stack holds the open brackets: '(' '[' '{', with a brace rewritten to
+	// braceWithColon once a ':' is seen at its own level (a map).
+	stack [stripMaxDepth]byte
+	depth int
+}
 
-	i, n := 0, len(query)
-	for i < n {
-		c := query[i]
+// scan walks the whole query, recording every hoistable literal. It reports
+// false when the query must not be rewritten at all.
+func (s *stripScanner) scan() bool {
+	q, n := s.q, len(s.q)
+	for s.i < n {
+		c := q[s.i]
 		switch {
-		case c == '/' && i+1 < n && query[i+1] == '/':
-			for i < n && query[i] != '\n' {
-				i++
-			}
-		case c == '/' && i+1 < n && query[i+1] == '*':
-			i += 2
-			for i+1 < n && (query[i] != '*' || query[i+1] != '/') {
-				i++
-			}
-			i = min(i+2, n)
+		case c == '/' && s.i+1 < n && (q[s.i+1] == '/' || q[s.i+1] == '*'):
+			s.skipComment()
 		case c == '`':
-			// A backtick-quoted identifier. Its contents are not Cypher, and a
-			// doubled backtick is an escaped one.
-			i++
-			for i < n {
-				if query[i] == '`' {
-					if i+1 < n && query[i+1] == '`' {
-						i += 2
-						continue
-					}
-					i++
-					break
-				}
-				i++
-			}
+			s.skipBacktick()
 		case c == '\'' || c == '"':
-			start := i
-			quote := c
-			i++
-			closed := false
-			for i < n {
-				if query[i] == '\\' {
-					i += 2
-					continue
-				}
-				if query[i] == quote {
-					i++
-					closed = true
-					break
-				}
-				i++
-			}
-			if !closed {
+			if !s.stringLiteral() {
 				// An unterminated string: the query will not parse anyway, and
 				// the scanner has no idea where the literal ends. Refuse.
-				return query, nil, false
+				return false
 			}
-			if !hoistable {
-				continue
+		case c >= '0' && c <= '9':
+			s.digits()
+		case isIdentStart(c) || c >= 0x80:
+			s.identifier()
+		case c == '(' || c == '[' || c == '{':
+			if s.depth == stripMaxDepth {
+				return false
 			}
-			repls = append(repls, repl{start: start, end: i, name: AutoParamPrefix + strconv.Itoa(len(repls))})
-		case isIdentStart(c):
-			start := i
-			for i < n && isIdentChar(query[i]) {
-				i++
+			s.stack[s.depth] = c
+			s.depth++
+			s.i++
+		case c == ')' || c == ']' || c == '}':
+			if s.depth > 0 {
+				s.depth--
 			}
-			// The keyword test folds case DURING the comparison instead of
-			// materialising an upper-cased copy of the token. The copy was the
-			// scanner's whole allocation cost: `strings.ToUpper` returns a new
-			// string for every identifier whose token is not already upper
-			// case, once per identifier in the statement, only to compare it
-			// against 23 ASCII literals and throw it away.
-			//
-			// The fold is EXACTLY equivalent, not nearly. `isIdentStart` and
-			// `isIdentChar` (shortestpath.go) accept ASCII bytes and nothing
-			// else, so any non-ASCII byte terminates the identifier scan above
-			// before this test is reached: every token that arrives here is
-			// pure ASCII, and on pure ASCII an ASCII fold and Unicode
-			// upper-casing agree by definition. `strings.ToUpper`'s Unicode
-			// branch — the special-casing that makes it more than an ASCII
-			// fold — is unreachable from this call site.
-			switch classifyClauseKeyword(query[start:i]) {
-			case clauseHoistOn:
-				hoistable = true
-			case clauseHoistOff:
-				hoistable = false
-			case clauseOther:
-				// Not a clause keyword: the region is unchanged.
+			s.i++
+		case c == ':':
+			if open := s.stack[:s.depth]; len(open) > 0 && open[len(open)-1] == '{' {
+				open[len(open)-1] = braceWithColon
 			}
+			s.i++
 		default:
-			i++
+			s.i++
 		}
 	}
+	return true
+}
 
-	if len(repls) == 0 {
-		return query, nil, false
+// skipComment skips a line or block comment starting at s.i.
+func (s *stripScanner) skipComment() {
+	q, n := s.q, len(s.q)
+	if q[s.i+1] == '/' {
+		for s.i < n && q[s.i] != '\n' {
+			s.i++
+		}
+		return
 	}
+	s.i += 2
+	for s.i+1 < n && (q[s.i] != '*' || q[s.i+1] != '/') {
+		s.i++
+	}
+	s.i = min(s.i+2, n)
+}
 
-	params = make(map[string]string, len(repls))
-	var b strings.Builder
-	b.Grow(len(query) + len(repls)*(len(AutoParamPrefix)+6))
-	prev := 0
-	for _, r := range repls {
-		params[r.name] = unquoteString(query[r.start:r.end])
-		b.WriteString(query[prev:r.start])
-		b.WriteString("$`")
-		b.WriteString(r.name)
-		b.WriteString("`")
-		prev = r.end
+// skipBacktick skips a backtick-quoted identifier. Its contents are not Cypher,
+// and a doubled backtick is an escaped one.
+func (s *stripScanner) skipBacktick() {
+	q, n := s.q, len(s.q)
+	s.i++
+	for s.i < n {
+		if q[s.i] == '`' {
+			if s.i+1 < n && q[s.i+1] == '`' {
+				s.i += 2
+				continue
+			}
+			s.i++
+			return
+		}
+		s.i++
 	}
-	b.WriteString(query[prev:])
-	return b.String(), params, true
+}
+
+// stringLiteral consumes the quoted string at s.i and records it when the
+// region is hoistable. It reports false for an unterminated string.
+func (s *stripScanner) stringLiteral() bool {
+	q, n := s.q, len(s.q)
+	start, quote := s.i, q[s.i]
+	s.i++
+	for s.i < n {
+		if q[s.i] == '\\' {
+			s.i += 2
+			continue
+		}
+		if q[s.i] == quote {
+			s.i++
+			if s.hoistable {
+				s.spans = append(s.spans, [2]int{start, s.i})
+				s.params = append(s.params, AutoParam{
+					Name: autoParamName(AutoString, len(s.params)),
+					Str:  unquoteString(q[start:s.i]),
+					Kind: AutoString,
+				})
+			}
+			return true
+		}
+		s.i++
+	}
+	return false
+}
+
+// digits consumes the digit run at s.i and records it when it is a hoistable
+// plain decimal integer.
+func (s *stripScanner) digits() {
+	q, n := s.q, len(s.q)
+	start := s.i
+	for s.i < n && q[s.i] >= '0' && q[s.i] <= '9' {
+		s.i++
+	}
+	end := s.i
+	// A digit run glued to an identifier byte is part of a token the parser
+	// reads differently (`1abc`, `1e3`, `1_000`, `0x1F`): consume the whole
+	// token and leave it alone.
+	if s.i < n && (isIdentChar(q[s.i]) || q[s.i] >= 0x80) {
+		for s.i < n && (isIdentChar(q[s.i]) || q[s.i] >= 0x80) {
+			s.i++
+		}
+		return
+	}
+	if !s.hoistable || !hoistableInteger(q, start, end, s.stack[:s.depth]) {
+		return
+	}
+	v, err := strconv.ParseInt(q[start:end], 10, 64)
+	if err != nil {
+		return // out of int64 range: the parser owns the IntegerOverflow error
+	}
+	s.spans = append(s.spans, [2]int{start, end})
+	s.params = append(s.params, AutoParam{
+		Name: autoParamName(AutoInteger, len(s.params)),
+		Int:  v,
+		Kind: AutoInteger,
+	})
+}
+
+// identifier consumes the identifier at s.i and updates the clause region.
+func (s *stripScanner) identifier() {
+	q, n := s.q, len(s.q)
+	start := s.i
+	for s.i < n && (isIdentChar(q[s.i]) || q[s.i] >= 0x80) {
+		s.i++
+	}
+	// The keyword test folds case DURING the comparison instead of
+	// materialising an upper-cased copy of the token. A token that contains a
+	// non-ASCII byte cannot equal any of the 23 ASCII keywords under the fold,
+	// because clearing the case bit of a byte >= 0x80 never yields an ASCII
+	// upper-case letter.
+	switch classifyClauseKeyword(q[start:s.i]) {
+	case clauseHoistOn:
+		s.hoistable = true
+	case clauseHoistOff:
+		s.hoistable = false
+	case clauseOther:
+		// Not a clause keyword: the region is unchanged.
+	}
+}
+
+// hoistableInteger reports whether the plain decimal digit run query[start:end],
+// which the caller has already found free of a glued identifier byte after it,
+// may be hoisted: it is `0` or starts with 1-9, and the text before it does not
+// make it part of a sign, a variable-length bound, a quantifier bound, a
+// numeric parameter name or a fractional or property token.
+func hoistableInteger(query string, start, end int, open []byte) bool {
+	if query[start] == '0' && end-start > 1 {
+		return false // a leading zero: the lexer may read an octal form
+	}
+	if end < len(query) && query[end] == '.' {
+		return false // `1.5`, `1..3`: a fraction or a range, never a plain integer
+	}
+	if start > 0 {
+		if p := query[start-1]; isIdentChar(p) || p == '.' || p == '$' || p >= 0x80 {
+			return false
+		}
+	}
+	// The nearest significant byte before the run, skipping white space.
+	j := start - 1
+	for j >= 0 && (query[j] == ' ' || query[j] == '\t' || query[j] == '\r' || query[j] == '\n') {
+		j--
+	}
+	if j < 0 {
+		return true
+	}
+	switch query[j] {
+	case '-', '+', '*', '.', '$':
+		return false
+	case '{':
+		return false // `{m}` / `{m,n}`: a quantifier bound, or an invalid map
+	case ':':
+		// A map value follows a colon inside a brace; anywhere else the colon
+		// introduces a label or relationship type, which a digit run can name.
+		return len(open) > 0 && open[len(open)-1] == braceWithColon
+	case ',':
+		// Inside a brace that has seen no ':' this is a quantifier's upper bound.
+		return len(open) == 0 || open[len(open)-1] != '{'
+	}
+	return true
 }
 
 // clauseKind classifies an identifier token the [StripLiterals] scanner found,

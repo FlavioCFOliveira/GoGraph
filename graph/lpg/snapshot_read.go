@@ -288,6 +288,68 @@ func propStringAsOfLockedSnap(sh *nodePropShard, id graph.NodeID, pid PropertyKe
 	return str, true, true
 }
 
+// NodePropertyScalarByIDAsOf is [Graph.NodePropertyByIDAsOf] without boxing: it
+// returns the value id carried under key at s as a [PropertyScalar], so an
+// int64, float64, bool or string read allocates nothing on the current-version
+// path. A PropTime, PropBytes or PropList value is reported by kind only; read
+// it with [Graph.NodePropertyByIDAsOf]. ok is false when the property is absent.
+//
+// Safe for concurrent use.
+func (g *Graph[N, W]) NodePropertyScalarByIDAsOf(id graph.NodeID, key string, s *Snapshot) (PropertyScalar, bool) {
+	pid, ok := g.pkeys.Lookup(key)
+	if !ok {
+		return PropertyScalar{}, false
+	}
+	// The same lock and snapshot visibility as [Graph.NodePropertyIDAsOf]; the
+	// version chain is walked for pid alone, as [Graph.NodePropertyStringIDAsOf]
+	// does, instead of rebuilding the whole bag.
+	sh := g.nodePropShardFor(id)
+	sh.mu.RLock()
+	var (
+		sv      PropertyScalar
+		present bool
+	)
+	if s != nil && sh.d != nil {
+		sv, present = propScalarAsOfLockedSnap(sh, id, pid, s)
+	} else {
+		bag := sh.m[id]
+		sv, present = bag.getScalar(pid)
+	}
+	sh.mu.RUnlock()
+	return sv, present
+}
+
+// propScalarAsOfLockedSnap is [propStringAsOfLockedSnap] for every scalar kind:
+// the same walk over id's undo records, applying only pid's, so it yields the
+// value the rebuilt bag would hold without rebuilding it. The caller holds the
+// shard's read lock.
+func propScalarAsOfLockedSnap(sh *nodePropShard, id graph.NodeID, pid PropertyKeyID, snap *Snapshot) (PropertyScalar, bool) {
+	cur := sh.m[id]
+	undone, present := false, false
+	var val PropertyValue
+	for d := sh.d[id]; d != nil; d = d.next {
+		if snap.visible(d.info, d.ts, snap.startTS, snap.txID) {
+			break
+		}
+		if d.key != pid {
+			continue
+		}
+		switch d.action {
+		case undoSetProp:
+			undone, present, val = true, true, d.prev
+		case undoDelProp:
+			undone, present, val = true, false, PropertyValue{}
+		}
+	}
+	if !undone {
+		return cur.getScalar(pid)
+	}
+	if !present {
+		return PropertyScalar{}, false
+	}
+	return scalarOf(val), true
+}
+
 // GetNodePropertyAsOf is [Graph.NodePropertyByIDAsOf] keyed by the external
 // node key.
 //

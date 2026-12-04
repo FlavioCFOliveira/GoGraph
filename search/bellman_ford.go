@@ -71,7 +71,7 @@ func BellmanFordCtx[W Weight](ctx context.Context, c *csr.CSR[W], src graph.Node
 		metrics.IncCounter("search.BellmanFordCtx.errors", 1)
 		return nil, err
 	}
-	return newDistancesCopy(st, src, maxID), nil
+	return takeDistances(st, src, maxID), nil
 }
 
 // BellmanFordInto is the zero-allocation primitive behind [BellmanFord].

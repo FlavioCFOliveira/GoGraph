@@ -96,6 +96,7 @@ type NodeByIndexRangeScan struct {
 	ctx  context.Context //nolint:containedctx // stored for per-Next ctx check
 	iter roaring64.IntPeekable64
 	buf  [1]expr.Value // fixed backing buffer — zero-alloc per Next
+	box  idBoxer       // batch-boxes the emitted NodeIDs (rmp #2211)
 	// extra holds the ADDITIONAL indexed conjuncts of a composed intersection
 	// (#2134). Empty for the ordinary single-index range scan.
 	extra []IndexRangePart
@@ -210,7 +211,7 @@ func (op *NodeByIndexRangeScan) Next(out *Row) (bool, error) {
 	if !op.iter.HasNext() {
 		return false, nil
 	}
-	op.buf[0] = expr.IntegerValue(int64(op.iter.Next()))
+	op.buf[0] = op.box.box(int64(op.iter.Next()))
 	*out = op.buf[:]
 	return true, nil
 }

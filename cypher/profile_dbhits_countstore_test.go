@@ -11,12 +11,14 @@ package cypher_test
 // DIFFERENTLY:
 //
 //   - AllNodesCountScan's fallback is INSIDE the operator — Init walks
-//     WalkNodeIDs itself — so the operator can count it, and does. Its cell is a
-//     measured 0 on the counter path and a real count on the walk.
+//     WalkNodeIDs itself — so the operator can count it, and does. Its cell is one
+//     count-store read on the counter path and a real count on the walk.
 //   - LabelCountScan's is BEHIND THE RESOLVER: lpg.Graph.LabelCountAsOf resolves
 //     the filtered bitmap when the churn concerns the counted label, and
 //     ResolveLabelCountAsOf reports only (count, ok), so the operator cannot tell
-//     which arm answered. Its cell stays "?".
+//     which arm answered. rmp #2777 left its cell "?"; rmp #2789 charges it one
+//     db-hit per count READ, the unit Neo4j 5.26.0 charges for
+//     NodeCountFromCountStore, which does not depend on the arm.
 //
 // What makes this a gate rather than a restatement is the FALLBACK ARM. The
 // reachability was measured, not assumed: ReadView.LiveNodeCountExact declines
@@ -118,27 +120,28 @@ func TestProfileDbHits_CountStoreLeaves(t *testing.T) {
 		labelled = "MATCH (n:N) RETURN count(n) AS c"
 	)
 
-	// ── AllNodesCountScan, counter path: a MEASURED ZERO ─────────────────────
-	t.Run("AllNodesCountScan_counterPathIsAMeasuredZero", func(t *testing.T) {
+	// ── AllNodesCountScan, counter path: ONE count-store read ────────────────
+	t.Run("AllNodesCountScan_counterPathIsOneRead", func(t *testing.T) {
 		t.Parallel()
 		eng := newCountStoreEngine(t)
 		rows, hits, known, plan := countStoreCell(t, eng, allNodes, "AllNodesCountScan")
 		if !known {
-			t.Fatalf("the O(1) count pushdown rendered db-hits %q. It reads one maintained "+
-				"counter and no records, which is a figure — and it is 0:\n%s",
+			t.Fatalf("the O(1) count pushdown rendered db-hits %q. It makes one count-store "+
+				"read, which is a figure — and it is 1:\n%s",
 				exec.DbHitsUnknown, plan)
 		}
-		if hits != 0 {
-			t.Errorf("the O(1) count pushdown reported dbhits=%d, want 0 — it walks nothing:\n%s",
+		if hits != 1 {
+			t.Errorf("the O(1) count pushdown reported dbhits=%d, want 1 — one count-store read, "+
+				"the charge Neo4j 5.26.0 makes for NodeCountFromCountStore (rmp #2789):\n%s",
 				hits, plan)
 		}
-		// Non-vacuity: a zero measured over an operator that answered nothing, or
+		// Non-vacuity: a figure measured over an operator that answered nothing, or
 		// answered wrongly, would prove nothing at all.
 		if rows != 1 {
 			t.Fatalf("the count leaf emitted %d rows, want 1:\n%s", rows, plan)
 		}
 		if got := countStoreScalar(t, eng, allNodes); got != countStoreNodes {
-			t.Fatalf("the query returned %d, want %d — the zero describes the wrong "+
+			t.Fatalf("the query returned %d, want %d — the figure describes the wrong "+
 				"answer", got, countStoreNodes)
 		}
 	})
@@ -154,9 +157,9 @@ func TestProfileDbHits_CountStoreLeaves(t *testing.T) {
 		// The control comes FIRST, on the same engine, so the difference below is
 		// attributable to the uncommitted transaction and to nothing else.
 		_, quiet, quietKnown, quietPlan := countStoreCell(t, eng, allNodes, "AllNodesCountScan")
-		if !quietKnown || quiet != 0 {
+		if !quietKnown || quiet != 1 {
 			t.Fatalf("control: the drained substrate reported dbhits=%d (known=%v), want a "+
-				"known 0; without that baseline the arm below compares against nothing:\n%s",
+				"known 1; without that baseline the arm below compares against nothing:\n%s",
 				quiet, quietKnown, quietPlan)
 		}
 
@@ -199,14 +202,14 @@ func TestProfileDbHits_CountStoreLeaves(t *testing.T) {
 		}
 	})
 
-	// ── LabelCountScan stays "?" ─────────────────────────────────────────────
+	// ── LabelCountScan: ONE count read, in every substrate state ─────────────
 	//
-	// Re-decided on the post-#2773 code and recorded here so the question is not
-	// reopened a third time. The cell is "?" in BOTH substrate states, which is the
-	// point: the two states differ in whether lpg.Graph.LabelCountAsOf materialises
-	// the filtered bitmap, and the operator cannot tell them apart — so no figure it
-	// could publish would be true in both.
-	t.Run("LabelCountScan_staysUnknown", func(t *testing.T) {
+	// The three states differ in whether lpg.Graph.LabelCountAsOf materialises the
+	// filtered bitmap, and the operator cannot tell them apart. The charge is per
+	// count READ (rmp #2789, user decision D4), so it must be the same 1 in all
+	// three; a figure that moved with the arm would be claiming knowledge the
+	// operator does not have.
+	t.Run("LabelCountScan_chargesOneReadInEveryState", func(t *testing.T) {
 		t.Parallel()
 		for _, arm := range []struct {
 			name  string
@@ -225,14 +228,10 @@ func TestProfileDbHits_CountStoreLeaves(t *testing.T) {
 				eng := newCountStoreEngine(t)
 				arm.setup(t, eng)
 				rows, hits, known, plan := countStoreCell(t, eng, labelled, "LabelCountScan")
-				if known {
-					t.Errorf("LabelCountScan reported dbhits=%d on a %s. It answers through "+
-						"ResolveLabelCountAsOf, which reports only (count, ok) — so the operator "+
-						"cannot know whether lpg.Graph.LabelCountAsOf read the raw counter or "+
-						"resolved the filtered bitmap, and any figure it published would be false "+
-						"in one of those states. Re-decided in rmp #2777; if this is being changed "+
-						"a third time, the resolver has to report the arm first:\n%s",
-						hits, arm.name, plan)
+				if !known || hits != 1 {
+					t.Errorf("LabelCountScan reported dbhits=%d (known=%v) on a %s, want a "+
+						"known 1: one count read per Init, whichever resolver arm answered "+
+						"(rmp #2789):\n%s", hits, known, arm.name, plan)
 				}
 				if rows != 1 {
 					t.Fatalf("LabelCountScan emitted %d rows, want 1 — the arm did not run the "+

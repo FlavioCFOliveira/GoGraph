@@ -1,6 +1,7 @@
 package lpg
 
 import (
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -23,6 +24,12 @@ const (
 	PropTime
 	PropBytes
 	PropList // ordered list of PropertyValue elements; v is []PropertyValue
+	// PropTemporal is an openCypher temporal (Date, LocalTime, Time,
+	// LocalDateTime, DateTime or Duration); v is a [Temporal]. Added by
+	// rmp #3186: before it, temporals were tagged PropStrings.
+	PropTemporal
+	// PropPoint is a spatial point; v is a [Point]. Added by rmp #2048.
+	PropPoint
 )
 
 // PropertyValue is a tagged union of typed property values. It is
@@ -112,6 +119,82 @@ func (p PropertyValue) List() ([]PropertyValue, bool) {
 	return elems, true
 }
 
+// PropertyScalar is an unboxed read of one stored property value, returned by
+// [Graph.NodePropertyScalarByIDAsOf] and [ReadView.NodePropertyScalarByID]. It
+// carries the four scalar kinds — PropString, PropInt64, PropFloat64 and
+// PropBool — without boxing them into an interface, so producing and reading it
+// allocates nothing. For PropTime, PropBytes and PropList it carries the kind
+// only: every typed accessor reports false, and the caller reads the value with
+// [Graph.NodePropertyByIDAsOf].
+//
+// A PropertyScalar is immutable and copied by value, so it is safe for
+// concurrent reads. A string it carries aliases the stored property buffer,
+// which is never written again.
+type PropertyScalar struct {
+	str  string
+	num  uint64 // int64 bits, float64 bits, or 1/0 for a bool
+	kind PropertyKind
+}
+
+// Kind returns the underlying type tag.
+func (p PropertyScalar) Kind() PropertyKind { return p.kind }
+
+// String returns the string value and true when p carries a string.
+func (p PropertyScalar) String() (string, bool) {
+	if p.kind != PropString {
+		return "", false
+	}
+	return p.str, true
+}
+
+// Int64 returns the int64 value and true when p carries an int64.
+func (p PropertyScalar) Int64() (int64, bool) {
+	if p.kind != PropInt64 {
+		return 0, false
+	}
+	return int64(p.num), true
+}
+
+// Float64 returns the float64 value and true when p carries a float64.
+func (p PropertyScalar) Float64() (float64, bool) {
+	if p.kind != PropFloat64 {
+		return 0, false
+	}
+	return math.Float64frombits(p.num), true
+}
+
+// Bool returns the bool value and true when p carries a bool.
+func (p PropertyScalar) Bool() (val, ok bool) {
+	if p.kind != PropBool {
+		return false, false
+	}
+	return p.num != 0, true
+}
+
+// scalarOf converts a boxed value into its unboxed form; reading the interface
+// allocates nothing. A non-scalar kind yields the kind alone.
+func scalarOf(v PropertyValue) PropertyScalar {
+	switch v.kind {
+	case PropString:
+		s, _ := v.v.(string)
+		return PropertyScalar{kind: PropString, str: s}
+	case PropInt64:
+		i, _ := v.v.(int64)
+		return PropertyScalar{kind: PropInt64, num: uint64(i)}
+	case PropFloat64:
+		f, _ := v.v.(float64)
+		return PropertyScalar{kind: PropFloat64, num: math.Float64bits(f)}
+	case PropBool:
+		b, _ := v.v.(bool)
+		var n uint64
+		if b {
+			n = 1
+		}
+		return PropertyScalar{kind: PropBool, num: n}
+	}
+	return PropertyScalar{kind: v.kind}
+}
+
 // String constructors.
 
 // StringValue builds a PropString.
@@ -131,29 +214,13 @@ func TimeValue(t time.Time) PropertyValue { return PropertyValue{kind: PropTime,
 
 // DateValue builds a Cypher-visible Date property from t's calendar date — its
 // year, month and day in t's location; any time-of-day and time zone are
-// ignored. The value is the canonical SOH-tagged date string that the columnar
-// storage tier folds into its compact int32 epoch-day column (~4 bytes/value)
-// and that the Cypher read path decodes back to a native Date.
-//
-// Prefer DateValue over a hand-formatted ISO string ([StringValue]) for date
-// properties written through the Go API: an untagged string stays in the
-// 16-byte-header string column and reads back as a String, whereas a DateValue
-// costs ~4 bytes/value and round-trips as a Date — the same on-disk and
-// in-memory form a date written through Cypher produces. (Contrast [TimeValue]/
+// ignored. It is a [PropTemporal] of kind [TemporalDate], the same value a date
+// written through Cypher produces; the columnar edge tier stores it in its
+// compact int32 epoch-day column (~4 bytes/value). (Contrast [TimeValue]/
 // PropTime, which is not Cypher-visible and reads back as Null.)
 func DateValue(t time.Time) PropertyValue {
 	y, m, d := t.Date()
-	ed := daysFromCivil(y, int(m), d)
-	if ed < minEpochDay || ed > maxEpochDay {
-		// Calendar dates beyond the int32 epoch-day range (~±5.8M years): emit
-		// the tagged canonical string directly — byte-identical to what the
-		// Cypher write path produces for the same date — rather than folding it
-		// into the compact int32 column. Such extreme dates are astronomically
-		// outside any realistic dataset; this branch only guards the int32 cast
-		// above from truncating.
-		return PropertyValue{kind: PropString, v: string(rune(epochDayTag)) + formatCivil(y, int(m), d)}
-	}
-	return PropertyValue{kind: PropString, v: epochDayToString(int32(ed))}
+	return TemporalValue(Temporal{Kind: TemporalDate, Days: daysFromCivil(y, int(m), d)})
 }
 
 // BytesValue builds a PropBytes wrapping b (no copy).

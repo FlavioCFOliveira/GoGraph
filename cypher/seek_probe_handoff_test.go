@@ -109,7 +109,7 @@ func TestSeekProbe_BuiltOncePerExecution(t *testing.T) {
 			defer e.g.EndRead(snap)
 			rv := e.g.ReadAt(snap)
 			var sc readBuildScaffold
-			walker, labelSrc, _, _, bopts := (&sc).init(ctx, e, rv, newNowAwareRegistry(e.reg, time.Now()))
+			walker, labelSrc, bopts := (&sc).init(ctx, e, rv, newNowAwareRegistry(e.reg, time.Now()))
 			bopts.indexSeekEnabled = e.indexSeekEnabled
 			bopts.rangeSeekEnabled = e.rangeSeekEnabled
 			bopts.prefixSeekEnabled = e.prefixSeekEnabled

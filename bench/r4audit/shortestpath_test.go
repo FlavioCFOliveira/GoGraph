@@ -79,6 +79,16 @@ func TestShortestPathBounded(t *testing.T) {
 		{"shortestPath DirIn untyped", `MATCH (b:P {id: 4321}) WITH b MATCH (a:P) WHERE a.id < 200 MATCH p = shortestPath((a)<-[*..6]-(b)) RETURN count(p)`},
 		{"shortestPath DirBoth typed", `MATCH (b:P {id: 4321}) WITH b MATCH (a:P) WHERE a.id < 200 MATCH p = shortestPath((a)-[:K*..6]-(b)) RETURN count(p)`},
 		{"allShortestPaths (control, untouched)", `MATCH (b:P {id: 4321}) WITH b MATCH (a:P) WHERE a.id < 200 MATCH p = allShortestPaths((a)-[:K*..6]->(b)) RETURN count(p)`},
+		// rmp #2243: the reverse and undirected allShortestPaths shapes. Both read
+		// reverse positions, so both need the reverse→forward table, which Init
+		// rebuilt once per outer row before the table was memoised.
+		{"allShortestPaths DirIn typed", `MATCH (b:P {id: 4321}) WITH b MATCH (a:P) WHERE a.id < 200 MATCH p = allShortestPaths((a)<-[:K*..6]-(b)) RETURN count(p)`},
+		{"allShortestPaths DirBoth typed", `MATCH (b:P {id: 4321}) WITH b MATCH (a:P) WHERE a.id < 200 MATCH p = allShortestPaths((a)-[:K*..6]-(b)) RETURN count(p)`},
+		// rmp #2244: a variable-length expand from 200 outer rows. The second MATCH
+		// shares a, so it is planned under a CorrelatedApply that re-Inits the
+		// expand for every outer row.
+		{"varLengthExpand DirIn correlated", `MATCH (a:P) WHERE a.id < 200 MATCH (a)<-[:K*1..2]-(c) RETURN count(c)`},
+		{"varLengthExpand DirBoth correlated", `MATCH (a:P) WHERE a.id < 200 MATCH (a)-[:K*1..2]-(c) RETURN count(c)`},
 		{"single pair (setup-dominated, kept as a caution)", `MATCH (a:P {id: 0}), (b:P {id: 4321}) MATCH p = shortestPath((a)-[:K*..6]->(b)) RETURN length(p)`},
 	}
 

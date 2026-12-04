@@ -28,7 +28,11 @@ func TestHandleDiscard_StatementError_RoutesFailure(t *testing.T) {
 	// Build an engine that caps results at 1 row; the query returns 3.
 	eng := cypher.NewEngineWithOptions(
 		lpg.New[string, float64](adjlist.Config{}),
-		cypher.EngineOptions{MaxResultRows: 1},
+		// Materialised (MaxDeferredResults < 0): the defensive branch under test
+		// needs a cursor that already carries its error after RUN, which only a
+		// materialised result does. A streamed result meets the cap during the
+		// DISCARD iteration and reports it through the post-loop check instead.
+		cypher.EngineOptions{MaxResultRows: 1, MaxDeferredResults: -1},
 	)
 	sess := newSession(eng, NoAuthHandler{}, "")
 

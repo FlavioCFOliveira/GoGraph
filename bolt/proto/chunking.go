@@ -256,6 +256,10 @@ func (cr *ChunkedReader) ReadMessage() ([]byte, error) {
 // ChunkedWriter is NOT safe for concurrent use.
 type ChunkedWriter struct {
 	w *bufio.Writer
+	// lenBuf holds the 2-byte chunk header WriteMessage writes. A local array
+	// would escape to the heap (bufio.Writer.Write can hand the slice to the
+	// underlying io.Writer), costing one allocation per message (rmp #3174).
+	lenBuf [2]byte
 	// autoFlush reports whether WriteMessage flushes on return. It defaults to
 	// true so that a caller which writes one message and then waits for the
 	// peer — the request side of the protocol, and any caller that has not
@@ -295,7 +299,7 @@ func (cw *ChunkedWriter) Flush() error { return cw.w.Flush() }
 // If msg is empty, WriteMessage writes only the sentinel (a valid, zero-length
 // Bolt message).
 func (cw *ChunkedWriter) WriteMessage(msg []byte) error {
-	var lenBuf [2]byte
+	lenBuf := cw.lenBuf[:]
 
 	// Write chunks of at most maxChunkSize bytes each.
 	remaining := msg
@@ -306,8 +310,8 @@ func (cw *ChunkedWriter) WriteMessage(msg []byte) error {
 		}
 		remaining = remaining[len(chunk):]
 
-		binary.BigEndian.PutUint16(lenBuf[:], uint16(len(chunk))) //nolint:gosec // G115: chunk is capped to maxChunkSize (65535) two lines above, so len(chunk) <= 65535 and uint16 truncation cannot occur
-		if _, err := cw.w.Write(lenBuf[:]); err != nil {
+		binary.BigEndian.PutUint16(lenBuf, uint16(len(chunk))) //nolint:gosec // G115: chunk is capped to maxChunkSize (65535) two lines above, so len(chunk) <= 65535 and uint16 truncation cannot occur
+		if _, err := cw.w.Write(lenBuf); err != nil {
 			return fmt.Errorf("bolt chunk: write length: %w", err)
 		}
 		if _, err := cw.w.Write(chunk); err != nil {
@@ -316,8 +320,8 @@ func (cw *ChunkedWriter) WriteMessage(msg []byte) error {
 	}
 
 	// Write the end-of-message sentinel.
-	binary.BigEndian.PutUint16(lenBuf[:], 0)
-	if _, err := cw.w.Write(lenBuf[:]); err != nil {
+	binary.BigEndian.PutUint16(lenBuf, 0)
+	if _, err := cw.w.Write(lenBuf); err != nil {
 		return fmt.Errorf("bolt chunk: write sentinel: %w", err)
 	}
 

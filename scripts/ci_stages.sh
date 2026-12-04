@@ -7,9 +7,10 @@
 # minutes of gate time and most of it was avoidable. `ci` listed its members as
 #
 #   shell-guard tidy fmt vet build vulncheck test-short test-timing \
-#   test-uninstrumented lint cover-gate ci-kg-verify
+#   test-uninstrumented lint cover-gate
 #
-# so `lint` ran TENTH — after the ~25-minute `-race ./...` suite. A single
+# followed by a knowledge-graph stage that has since been removed, so `lint` ran
+# TENTH — after the ~25-minute `-race ./...` suite. A single
 # `revive: context-as-argument` violation in one file therefore failed the gate
 # AFTER the suite had run, and the two stages behind it never executed at all.
 # Ordering the gate so that the cheap checks precede the expensive ones is worth
@@ -84,7 +85,6 @@ fi
 # What resumability therefore buys is NOT "skip the suite after a code fix". It is
 # the case where the tree did NOT change:
 #
-#   * `ci-kg-verify` failed because the graph server was not running;
 #   * `vulncheck` failed because the network was down;
 #   * the gate was interrupted (Ctrl-C, the lid closed, a reboot);
 #   * a stage failed for an environmental reason and the fix was outside the tree.

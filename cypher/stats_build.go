@@ -35,13 +35,18 @@ type statsNodeRef struct {
 
 // statsNodeRefPool recycles the pair buffers of [Engine.scanStatsLocked]. It holds
 // *[]statsNodeRef so a Put does not allocate.
-var statsNodeRefPool = sync.Pool{New: func() any { return new([]statsNodeRef) }}
+var statsNodeRefPool = sync.Pool{New: func() any {
+	cmetrics.IncCounter("cypher.pool.stats_node_ref.new", 1)
+	return new([]statsNodeRef)
+}}
 
 // getStatsNodeRefs returns an empty pooled pair buffer with capacity for at least n
 // pairs.
 func getStatsNodeRefs(n int) *[]statsNodeRef {
+	cmetrics.IncCounter("cypher.pool.stats_node_ref.get", 1)
 	bp, _ := statsNodeRefPool.Get().(*[]statsNodeRef)
 	if bp == nil {
+		cmetrics.IncCounter("cypher.pool.stats_node_ref.new", 1)
 		bp = new([]statsNodeRef)
 	}
 	if cap(*bp) < n {
@@ -59,6 +64,7 @@ func putStatsNodeRefs(bp *[]statsNodeRef) {
 	}
 	clear(*bp)
 	*bp = (*bp)[:0]
+	cmetrics.IncCounter("cypher.pool.stats_node_ref.put", 1)
 	statsNodeRefPool.Put(bp)
 }
 

@@ -324,6 +324,14 @@ func (c *csrPairCache) put(key csrPairKey, fwd, rev *csr.CSR[float64]) {
 		metrics.IncCounter("cypher.csr_pair_cache.stale_puts_dropped", 1)
 		return
 	}
+	// Utilisation (rmp #2201). The cache holds at most ONE pair, so its
+	// occupancy is 0 or 1 and its real cost is the pair's footprint: the resident
+	// bytes of both CSRs' vertex, edge and weight arrays. Published only when a
+	// pair is installed, which is the only moment either can change; process-wide,
+	// so several engines in one process show the most recent install.
+	metrics.SetGauge("cypher.csr_pair_cache.entries", 1)
+	metrics.SetGauge("cypher.csr_pair_cache.capacity", 1)
+	metrics.SetGauge("cypher.csr_pair_cache.bytes", float64(csrPairBytes(fwd)+csrPairBytes(rev)))
 	if c.valid {
 		// Replacing an entry at a superseded state: the equivalent of an eviction,
 		// and the signal that tells an operator the graph is being written often
@@ -333,6 +341,15 @@ func (c *csrPairCache) put(key csrPairKey, fwd, rev *csr.CSR[float64]) {
 	// The column describes the OUTGOING pair's arc positions, so it must not
 	// survive the pair it was built for.
 	c.fwd, c.rev, c.col, c.key, c.valid = fwd, rev, nil, key, true
+}
+
+// csrPairBytes is the resident size of one CSR's arrays: 8 bytes per vertex
+// offset, per edge target and per float64 weight. A nil CSR counts zero.
+func csrPairBytes(c *csr.CSR[float64]) uint64 {
+	if c == nil {
+		return 0
+	}
+	return 8 * uint64(len(c.VerticesSlice())+len(c.EdgesSlice())+len(c.WeightsSlice()))
 }
 
 // newerThan reports whether k describes a strictly later state than other.

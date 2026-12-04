@@ -258,12 +258,12 @@ func TestSubqueryForms_AcceptanceMatrix(t *testing.T) {
 		{"pattern-pred-neg", `MATCH (a:Person) WHERE NOT (a)-[:KNOWS]->(:Person) RETURN count(a) AS n`, true, ""},
 		{"pattern-pred-new-var", `MATCH (a:Person) WHERE (a)-[:KNOWS]->(b) RETURN count(a) AS n`, false, "a pattern predicate may not introduce a new variable; Neo4j 5.26 agrees"},
 
+		// ---- COLLECT { } and CALL { }: accepted, as by Neo4j 5.26. ----
+		{"collect-subquery", `MATCH (a:Person) RETURN COLLECT { MATCH (a)-[:KNOWS]->(b) RETURN b.name } AS names`, true, "supported by #2047"},
+		{"call-subquery-with", `MATCH (a:Person) CALL { WITH a MATCH (a)-[:KNOWS]->(b) RETURN b } RETURN count(b) AS n`, true, "supported by #2046"},
+		{"call-subquery-import", `CALL { MATCH (n:Person) RETURN n LIMIT 1 } RETURN n`, true, "supported by #2046"},
+
 		// ---- documented gaps: accepted by Neo4j 5.26, not by GoGraph. ----
-		// Each is tracked separately and is deliberately out of #2216's scope,
-		// which is the RETURN-less block body only.
-		{"collect-subquery", `MATCH (a:Person) RETURN COLLECT { MATCH (a)-[:KNOWS]->(b) RETURN b.name } AS names`, false, "COLLECT { } subquery not implemented"},
-		{"call-subquery-with", `MATCH (a:Person) CALL { WITH a MATCH (a)-[:KNOWS]->(b) RETURN b } RETURN count(b) AS n`, false, "CALL { } subquery not in the grammar"},
-		{"call-subquery-import", `CALL { MATCH (n:Person) RETURN n LIMIT 1 } RETURN n`, false, "CALL { } subquery not in the grammar"},
 		{"exists-legacy-func", `MATCH (a:Person) WHERE exists(a.name) RETURN count(a) AS n`, false, "legacy exists(prop) function not implemented; use IS NOT NULL"},
 	}
 

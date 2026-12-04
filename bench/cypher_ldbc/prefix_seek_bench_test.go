@@ -45,24 +45,18 @@ const (
 	// and the cost the prefix form is meant to reach.
 	pfxBenchRangeQuery = `MATCH (p:PfxBench) WHERE p.name >= "name002" AND p.name < "name003" RETURN p.name AS name`
 	// pfxBenchRangeQuery3 adds a third, non-narrowing conjunct to the range form.
-	// Same 100 rows — but NOT the same plan, which is the point it now records.
-	//
-	// It was introduced to isolate the cost of the residual predicate's ARITY
-	// (the hypothesis for why the one-conjunct prefix form beats the two-conjunct
-	// range form) by holding the access path fixed. Measurement refuted the
-	// premise: extractStringRangePred recognises only an exact TWO-way AND, so a
-	// third conjunct makes it decline and the index seek is LOST, whereupon the
-	// all-comparison predicate becomes ColumnarFilter-eligible. The arm therefore
-	// compares three different plans, not one plan with three residual sizes:
-	//
-	//   1 conjunct  STARTS WITH   Filter        → NodeByIndexRangeScan     30.67 µs / 368 allocs
-	//   2 conjuncts >= AND <      Filter        → NodeByIndexRangeScan     38.63 µs / 566 allocs
-	//   3 conjuncts >= AND < AND  ColumnarFilter → NodeByLabelScan       3566.12 µs / 104 allocs
-	//
-	// Keep it: it pins a real and costly planner cliff — one extra conjunct on a
-	// range predicate gives up the seek and runs 92× slower (rmp backlog #2245) —
-	// and it is the evidence for docs/benchmarks/prefix-range-seek-2026-07-28.md §3.
+	// Same 100 rows. It was introduced to isolate the cost of the residual
+	// predicate's arity by holding the access path fixed, and measurement showed it
+	// did not: extractStringRangePred then recognised only an exact TWO-way AND, so
+	// the third conjunct lost the index seek and the plan fell to ColumnarFilter →
+	// NodeByLabelScan, 92× slower (3566.12 µs against 38.63 µs). rmp #2245 made the
+	// extraction walk the whole AND spine, so this arm now pins that the third
+	// conjunct keeps NodeByIndexRangeScan; it is the regression witness for that
+	// cliff (docs/benchmarks/prefix-range-seek-2026-07-28.md §3).
 	pfxBenchRangeQuery3 = `MATCH (p:PfxBench) WHERE p.name >= "name002" AND p.name < "name003" AND p.name <> "zzz" RETURN p.name AS name`
+	// pfxBenchVetoedQuery is a prefix every name carries, so the selectivity gate
+	// vetoes the seek and the label scan answers it (rmp #2246).
+	pfxBenchVetoedQuery = `MATCH (p:PfxBench) WHERE p.name STARTS WITH "name" RETURN p.name AS name`
 	// pfxBenchExpectedRows is the row count every variant must return.
 	pfxBenchExpectedRows = 100
 )
@@ -174,6 +168,13 @@ func BenchmarkPrefixSeek_LabelScan(b *testing.B) {
 // seek should land on this number, not merely improve on the scan.
 func BenchmarkPrefixSeek_RangeEquivalent(b *testing.B) {
 	benchPrefixSeek(b, buildPrefixSeekBenchEngine(b, false), pfxBenchRangeQuery)
+}
+
+// BenchmarkPrefixSeek_VetoedPrefix measures a prefix the selectivity gate vetoes
+// (every one of the 50 000 names matches), which the label scan and its filter
+// answer (rmp #2246).
+func BenchmarkPrefixSeek_VetoedPrefix(b *testing.B) {
+	benchPrefixSeek(b, buildPrefixSeekBenchEngine(b, false), pfxBenchVetoedQuery)
 }
 
 // BenchmarkPrefixSeek_RangeEquivalent3 adds a third, non-narrowing conjunct to

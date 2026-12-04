@@ -373,7 +373,7 @@ func runSparseOracle(t *testing.T, seed int64) {
 		case 3:
 			return StringValue(fmt.Sprintf("s%d", rng.Intn(4)))
 		default:
-			return StringValue(epochDayToString(int32(18000 + rng.Intn(5))))
+			return dateVal((int32(18000 + rng.Intn(5))))
 		}
 	}
 

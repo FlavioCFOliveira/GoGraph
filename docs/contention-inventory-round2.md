@@ -130,7 +130,7 @@ curves in this round are all surfaces round 1 never reached.
 | `index-count-spread` | 1.000 | 2.470 | 2.633 | 2.652 | 2.713 | 118,285,913 |
 | `mvcc-explicit-tx` | 1.000 | 2.242 | 2.365 | 1.875 | 1.266 | 123,072 |
 | `centrality-pagerank` | 1.000 | 2.217 | 3.683 | 3.863 | 3.544 | 10,428 |
-| ~~`dst-concurrent-bolt`~~ † | ~~1.000~~ | ~~2.206~~ | ~~0.470~~ | ~~0.274~~ | ~~0.127~~ | ~~595~~ |
+| `dst-concurrent-bolt` † | 1.000 | 2.454 | 2.602 | 2.235 | 1.520 | 746 |
 | `mvcc-session-write` | 1.000 | 2.182 | 2.203 | 1.869 | 1.385 | 370,156 |
 | `dst-disk-wal` | 1.000 | 2.174 | 10.423 | 28.116 | 44.583 | 1,168 |
 | `cypher-write-mem` | 1.000 | 2.104 | 2.080 | 1.744 | 1.388 | 363,503 |
@@ -309,7 +309,7 @@ is affected — but any future arm that pre-dials is not comparable with them, a
 the effect is worth understanding on its own: connection pools warm up in exactly
 that burst pattern.
 
-### † dst-concurrent-bolt is SUPERSEDED: this row measured the HARNESS (rmp #2728)
+### † dst-concurrent-bolt: re-swept on HEAD (rmp #2730); the earlier row measured the HARNESS (rmp #2728)
 
 Every `RunConcurrent` call runs `probeWireParamTypes` before it spawns a
 connection, and that probe's fixture used a **fixed label and a fixed id
@@ -361,8 +361,37 @@ is precisely the blindness the arm-level gate closes. `dstConcurrentOp` now
 also asserts the parameter matrix, an oracle it had to discard while the
 fixture was shared.
 
-**No replacement figure is published here.** The cell must be re-swept on HEAD
-in a quiet window (rmp #2730) before any number is put back in the table.
+**Re-swept on HEAD (rmp #2730).** The row above replaces the struck-out
+`1.000 / 2.206 / 0.470 / 0.274 / 0.127 / 595`, which measured the shared-fixture
+fan-out. Provenance:
+
+| | |
+|---|---|
+| Instrument | `bench/contention` `TestCeilingProbe`, unchanged, pair `dst-concurrent-bolt:dst-concurrent-bolt-ceiling` |
+| HEAD | `fc7763b9`, branch `feature/376-bug-fixes-and-improvements`; workload and `internal/sim.RunConcurrent` unchanged |
+| Build | **no `-race`**; test binary prebuilt so no compile ran inside the window; graph data on the RAM drive |
+| Replicas | **10 interleaved rounds per level**, arm order flipped between rounds; one fresh child process per arm per round (100 windows) |
+| Statistic | **median** of the ten rounds per arm and level; spread = the largest deviation of one round from the median, as a fraction of the median |
+| Window | one window, 135 s, exit 0; loadavg **1.79 before / 11.22 after** (1-minute; the probe is its own load) |
+
+Scaling (`scaling_vs_1`, the row above) is the base arm's median at each level
+over its median at level 1 (745.5 ops/s). Ceiling, raw and **normalised by the
+arm's own level-1 cell** (1.062x, outside the ±2.40% tolerance, arm favoured, so
+these are **upper** bounds):
+
+| level | base ops/s (spread) | ceiling ops/s (spread) | raw | normalised |
+|---:|---:|---:|---:|---:|
+| 1 | 745.5 (0.87%) | 791.6 (0.30%) | 1.062x | 1.000x |
+| 8 | 1829.4 (2.93%) | 2694.1 (1.30%) | 1.473x | **1.387x** |
+| 64 | 1939.6 (1.64%) | 2939.8 (1.30%) | 1.516x | **1.427x** |
+| 256 | 1666.0 (1.56%) | 2611.6 (4.79%) | 1.568x | **1.476x** |
+| 1024 | 1133.0 (13.49%) | 2198.8 (4.67%) | 1.941x | **1.828x** |
+
+The base arm still falls from level 64 to 1024 (2.602 to 1.520), but no level
+anti-scales against level 1. The level-1024 base spread, 13.49%, is wide; the
+normalised ceiling at 1024 clears it. The ceilings for this arm in the ranked
+inventory (row 3, 16.307x raw) and in *Corrected ceilings* (15.127x normalised)
+were measured on the pre-#2728 shared fixture and are superseded by this table.
 
 **And judge it against the right floor when that happens.** The A-vs-A floor for
 this cell is **bimodal**: 43 of 46 interleaved runs sit within ±4% of the median

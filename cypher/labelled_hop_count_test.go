@@ -342,7 +342,7 @@ func TestLabelledHopCount_ShortCircuits(t *testing.T) {
 	if !ok {
 		t.Fatal("the hub node is not interned")
 	}
-	row := expr.RowContext{"a": expr.NodeValue{ID: uint64(hubID)}}
+	row := expr.RowContextOf(map[string]expr.Value{"a": expr.NodeValue{ID: uint64(hubID)}})
 
 	// Capped at 3: the walk must stop at the third match, not at edge 5000.
 	probes := countLabelProbes(t, g, sh, row, 3)
@@ -371,7 +371,8 @@ func countLabelProbes(t *testing.T, g *lpg.Graph[string, float64], sh *labelledH
 	if !sh.resolveRelType(g.ReadAt(nil)) || !sh.resolveFarLabels(g.ReadAt(nil)) {
 		t.Fatal("fixture did not intern the type or the label")
 	}
-	id, ok := nodeIDFromValue(row["a"], g.AdjList().Mapper())
+	anchor, _ := row.Get("a")
+	id, ok := nodeIDFromValue(anchor, g.AdjList().Mapper())
 	if !ok {
 		t.Fatal("anchor did not resolve to a node id")
 	}

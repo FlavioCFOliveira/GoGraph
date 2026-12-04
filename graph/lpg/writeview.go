@@ -323,14 +323,21 @@ func (wv WriteView[N, W]) AddEdge(src, dst N, w W) error {
 // AddEdgeLabeledWithProperty is [Graph.AddEdgeLabeledWithProperty] inside this
 // view's transaction.
 func (wv WriteView[N, W]) AddEdgeLabeledWithProperty(src, dst N, w W, relType, key string, value PropertyValue) error {
-	if wv.w == nil {
-		return wv.g.AddEdgeLabeledWithProperty(src, dst, w, relType, key, value)
-	}
 	enc, payload, err := wv.g.labeledPropAppend(relType, key, value)
 	if err != nil {
 		return err
 	}
 	var h uint64
+	if wv.w == nil {
+		// The zero-transaction form writes directly, exactly as its siblings do
+		// (re-audit R3 of rmp #2166): it no longer delegates to the raw
+		// Graph.AddEdgeLabeledWithProperty, which refuses while a relationship
+		// index exists.
+		return wv.g.direct(func(tx *writeCtx) error {
+			_, err := wv.g.appendEdgeInfo(src, dst, w, enc, payload, &h, tx)
+			return err
+		})
+	}
 	_, err = wv.g.appendEdgeInfo(src, dst, w, enc, payload, &h, wv.w)
 	return err
 }

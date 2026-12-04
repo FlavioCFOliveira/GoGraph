@@ -94,7 +94,7 @@ func driveInlineAgg(t *testing.T, rowsByID map[graph.NodeID]Row, n, nKeys int, r
 }
 
 // TestParallelAggregateScan_InlineShortCircuit_GlobalMin proves the short-circuit
-// is taken at budget 1 and reproduces the serial first-seen tie representative
+// is taken at budget 1 and reproduces the serial canonical tie representative
 // byte-for-byte, matching the multi-worker path. The extremum is a mixed int/float
 // tie (int 2^53 vs float 2^53: Compare == 0 yet different String()), so a path that
 // silently dropped the position-carrying combine would diverge the moment the two
@@ -103,8 +103,8 @@ func TestParallelAggregateScan_InlineShortCircuit_GlobalMin(t *testing.T) {
 	defer goleak.VerifyNone(t)
 
 	big := int64(1) << 53
-	bigF := expr.FloatValue(float64(big)) // first-seen at id 0 ⇒ the representative serial keeps
-	bigI := expr.IntegerValue(big)        // ties bigF under Compare but renders "9007199254740992"
+	bigF := expr.FloatValue(float64(big)) // first-seen at id 0, yet not the representative (rmp #2124)
+	bigI := expr.IntegerValue(big)        // ties bigF under Compare; the canonical representative
 	if bigF.String() == bigI.String() {
 		t.Fatalf("test not meaningful: tied members render identically (%q)", bigF.String())
 	}
@@ -127,8 +127,8 @@ func TestParallelAggregateScan_InlineShortCircuit_GlobalMin(t *testing.T) {
 	}
 
 	assertRowsEqual(t, "inline vs multi-worker", inlineRows, mwRows)
-	if len(inlineRows) != 1 || inlineRows[0] != bigF.String() {
-		t.Fatalf("inline min representative = %v, want the first-seen float %q", inlineRows, bigF.String())
+	if len(inlineRows) != 1 || inlineRows[0] != bigI.String() {
+		t.Fatalf("inline min representative = %v, want the canonical integer %q", inlineRows, bigI.String())
 	}
 }
 

@@ -23,11 +23,6 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 )
 
-// RowContext maps variable names to their current runtime values.
-// It is typically derived from the current operator row plus the schema
-// mapping maintained by the executor.
-type RowContext map[string]Value
-
 // FunctionRegistry resolves built-in and user-defined functions by name.
 // Implementations must be safe for concurrent use (read-only after init).
 type FunctionRegistry interface {
@@ -91,6 +86,21 @@ type BoundedCountEvaluator interface {
 	// EvalCountBounded is [SubqueryEvaluator.EvalCount] returning
 	// min(trueCount, limit) when limit >= 0, and the exact count when limit < 0.
 	EvalCountBounded(ctx context.Context, sub *ast.CountSubquery, row RowContext, params map[string]Value, limit int64) (Value, error)
+}
+
+// CollectEvaluator is an OPTIONAL capability a [SubqueryEvaluator] may also
+// implement: evaluating a COLLECT { … } subquery expression (rmp #2047). It is a
+// separate interface, as [BoundedCountEvaluator] is, so that adding COLLECT does
+// not change the method set an existing SubqueryEvaluator implementation must
+// provide. A COLLECT evaluated with an evaluator that lacks it is an
+// [EvalError], exactly as an EXISTS evaluated with no evaluator at all is.
+//
+// Implementations must return a [ListValue] holding the single column the body
+// returns, one element per body row in the body's row order, keeping null
+// elements; an empty body yields an empty list.
+type CollectEvaluator interface {
+	// EvalCollect evaluates a COLLECT { … } subquery against row.
+	EvalCollect(ctx context.Context, sub *ast.CollectSubquery, row RowContext, params map[string]Value) (Value, error)
 }
 
 // PatternCountEvaluator is an OPTIONAL capability a [PatternEvaluator] may also
@@ -442,7 +452,7 @@ func evalExpr(e ast.Expression, row RowContext, st *evalCallState, params map[st
 
 	// ── Variable and parameter ─────────────────────────────────────────────────
 	case *ast.Variable:
-		if v, ok := row[n.Name]; ok {
+		if v, ok := row.Get(n.Name); ok {
 			return v, nil
 		}
 		return Null, nil // unbound variable → NULL per openCypher semantics
@@ -510,6 +520,15 @@ func evalExpr(e ast.Expression, row RowContext, st *evalCallState, params map[st
 			return nil, &EvalError{Msg: "COUNT { … } subquery is not supported in this evaluation context (no SubqueryEvaluator wired)"}
 		}
 		return subEval.EvalCount(ctx, n, row, params)
+
+	// ── COLLECT { … } subquery ─────────────────────────────────────────────────
+	case *ast.CollectSubquery:
+		ctx, subEval := st.subquery()
+		collector, ok := subEval.(CollectEvaluator)
+		if !ok {
+			return nil, &EvalError{Msg: "COLLECT { … } subquery is not supported in this evaluation context (no CollectEvaluator wired)"}
+		}
+		return collector.EvalCollect(ctx, n, row, params)
 
 	// ── Pattern predicate (existential check) ─────────────────────────────────
 	// WHERE (a)-[:T]->(b) is an existential check: true iff at least one path
@@ -698,6 +717,11 @@ func evalProperty(n *ast.Property, row RowContext, st *evalCallState, params map
 		return Null, nil
 	case DateValue, LocalDateTimeValue, DateTimeValue, LocalTimeValue, TimeValue, DurationValue:
 		if v, ok := temporalAccessor(recv, n.Key); ok {
+			return v, nil
+		}
+		return Null, nil
+	case PointValue:
+		if v, ok := pointAccessor(r, n.Key); ok {
 			return v, nil
 		}
 		return Null, nil
@@ -1851,11 +1875,7 @@ func countQuantifierMatches(lc *ast.ListComprehension, list ListValue, row RowCo
 		if err := checkIterCtx(ctx, i); err != nil {
 			return quantifierCounts{}, err
 		}
-		innerRow := make(RowContext, len(row)+1)
-		for k, v := range row {
-			innerRow[k] = v
-		}
-		innerRow[lc.Variable] = elem
+		innerRow := row.With(lc.Variable, elem)
 
 		var predVal Value
 		var err error
@@ -1959,12 +1979,7 @@ func evalReduceExpr(n *ast.ReduceExpr, row RowContext, st *evalCallState, params
 		if err := checkIterCtx(ctx, i); err != nil {
 			return nil, err
 		}
-		innerRow := make(RowContext, len(row)+2)
-		for k, v := range row {
-			innerRow[k] = v
-		}
-		innerRow[n.AccVar] = acc
-		innerRow[n.ElemVar] = elem
+		innerRow := row.With2(n.AccVar, acc, n.ElemVar, elem)
 		acc, err = evalExpr(n.Projection, innerRow, st, params, reg)
 		if err != nil {
 			return nil, err
@@ -2036,12 +2051,7 @@ func evalReduce(initExpr ast.Expression, lc *ast.ListComprehension, row RowConte
 		if err := checkIterCtx(ctx, i); err != nil {
 			return nil, err
 		}
-		innerRow := make(RowContext, len(row)+2)
-		for k, v := range row {
-			innerRow[k] = v
-		}
-		innerRow[accVarName] = acc
-		innerRow[lc.Variable] = elem
+		innerRow := row.With2(accVarName, acc, lc.Variable, elem)
 
 		acc, err = evalExpr(lc.Projection, innerRow, st, params, reg)
 		if err != nil {

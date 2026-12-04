@@ -2048,7 +2048,7 @@ func runBoltTxRegistryScenario(ctx context.Context, seed uint64) (*SimReport, er
 	if len(v) == 0 {
 		return nil, nil
 	}
-	return boltTxReport(ScenarioBoltTxRegistry, seed, v), nil
+	return boltTxReport(ScenarioBoltTxRegistry, seed, abandoned.String()+"; "+terminate.String(), v), nil
 }
 
 // runBoltTxQuotaScenario is the quota scenario's entry point.
@@ -2061,16 +2061,18 @@ func runBoltTxQuotaScenario(ctx context.Context, seed uint64) (*SimReport, error
 	if len(v) == 0 {
 		return nil, nil
 	}
-	return boltTxReport(ScenarioBoltTxQuota, seed, v), nil
+	return boltTxReport(ScenarioBoltTxQuota, seed, ev.String(), v), nil
 }
 
-// boltTxReport wraps violations in a scenario report.
-func boltTxReport(name string, seed uint64, v []Violation) *SimReport {
+// boltTxReport wraps violations in a scenario report. evidence is the run's
+// evidence rendering, carried in FailedOp so the report an operator reads names
+// what the run observed (rmp #2578).
+func boltTxReport(name string, seed uint64, evidence string, v []Violation) *SimReport {
 	return &SimReport{
 		Scenario:   name,
 		Mode:       ModeDeterministic,
 		Seed:       seed,
-		FailedOp:   Op{Kind: OpMatch, Cypher: "<bolt transaction registry>"},
+		FailedOp:   Op{Kind: OpMatch, Cypher: "<bolt transaction registry: " + evidence + ">"},
 		Violations: v,
 	}
 }

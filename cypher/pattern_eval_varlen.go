@@ -432,7 +432,7 @@ func (pe *patternEvaluator) enumerateVarLen(ctx context.Context, srcID graph.Nod
 		}
 		out := cloneRow(row)
 		if s.node != nil && s.node.Variable != nil {
-			out[*s.node.Variable] = nodeValueForID(pe.g, end)
+			out.Set(*s.node.Variable, nodeValueForID(pe.g, end))
 		}
 		if late {
 			// The maps read the end node the walk has just found (the list itself
@@ -466,14 +466,14 @@ func (pe *patternEvaluator) varLenEnum(ctx context.Context, vs *varLenSearch, s 
 	if depth >= vs.minDepth && vs.accepts(pe, cur) {
 		next := cloneRow(vs.row)
 		if n := vs.s.node; n != nil && n.Variable != nil {
-			next[*n.Variable] = nodeValueForID(pe.g, cur)
+			next.Set(*n.Variable, nodeValueForID(pe.g, cur))
 		}
 		if r := vs.s.rel; r.Variable != nil {
 			rels := make(expr.ListValue, len(hops))
 			for i, h := range hops {
 				rels[i] = relValueFromHop(pe.g, h, r)
 			}
-			next[*r.Variable] = rels
+			next.Set(*r.Variable, rels)
 		}
 		ok := true
 		if vs.late {
@@ -535,7 +535,7 @@ func boundRelList(rel *ast.RelationshipPattern, row expr.RowContext) (expr.Value
 	if rel == nil || rel.Variable == nil {
 		return nil, false
 	}
-	v, ok := row[*rel.Variable]
+	v, ok := row.Get(*rel.Variable)
 	return v, ok
 }
 

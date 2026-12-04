@@ -2421,7 +2421,10 @@ func boltShutdownFleetScenario() Scenario {
 // selecting the scenario by name expects the whole of it. An arm that cannot be
 // DRIVEN is a harness error and aborts the scenario; a violation is a report.
 func runBoltShutdownDrainScenario(ctx context.Context, seed uint64) (*SimReport, error) {
-	var v []Violation
+	var (
+		v         []Violation
+		evidences []string
+	)
 	for _, arm := range boltDrainArms {
 		cfg, ok := boltDrainArmConfig(arm, seed)
 		if !ok {
@@ -2433,11 +2436,12 @@ func runBoltShutdownDrainScenario(ctx context.Context, seed uint64) (*SimReport,
 		}
 		v = append(v, checkBoltShutdownDrain(ev)...)
 		v = append(v, checkBoltShutdownDrainNonVacuity(ev)...)
+		evidences = append(evidences, ev.String())
 	}
 	if len(v) == 0 {
 		return nil, nil
 	}
-	return boltDrainReport(ScenarioBoltShutdownDrain, ModeDeterministic, seed, v), nil
+	return boltDrainReport(ScenarioBoltShutdownDrain, ModeDeterministic, seed, strings.Join(evidences, "; "), v), nil
 }
 
 // runBoltShutdownFleetScenario drives the concurrent arm.
@@ -2454,16 +2458,19 @@ func runBoltShutdownFleetScenario(ctx context.Context, seed uint64) (*SimReport,
 	if len(v) == 0 {
 		return nil, nil
 	}
-	return boltDrainReport(ScenarioBoltShutdownFleet, ModeConcurrent, seed, v), nil
+	return boltDrainReport(ScenarioBoltShutdownFleet, ModeConcurrent, seed, ev.String(), v), nil
 }
 
-// boltDrainReport wraps violations in a scenario report.
-func boltDrainReport(name string, mode ExecMode, seed uint64, v []Violation) *SimReport {
+// boltDrainReport wraps violations in a scenario report. evidence is the run's
+// evidence rendering — every arm's, for the deterministic scenario — carried in
+// FailedOp so the report an operator reads names what the run observed
+// (rmp #2578).
+func boltDrainReport(name string, mode ExecMode, seed uint64, evidence string, v []Violation) *SimReport {
 	return &SimReport{
 		Scenario:   name,
 		Mode:       mode,
 		Seed:       seed,
-		FailedOp:   Op{Kind: OpMatch, Cypher: "<bolt server shutdown drain>"},
+		FailedOp:   Op{Kind: OpMatch, Cypher: "<bolt server shutdown drain: " + evidence + ">"},
 		Violations: v,
 	}
 }

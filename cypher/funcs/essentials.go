@@ -182,6 +182,7 @@ func buildDefaultRegistry() *Registry {
 
 	// ── Temporal constructors (date, datetime, duration, ...) ──────────────────
 	registerTemporal(r)
+	registerSpatial(r)
 
 	return r
 }

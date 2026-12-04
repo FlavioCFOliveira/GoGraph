@@ -48,6 +48,15 @@ const (
 	concExportMinOverlaps = 2                // exports that must overlap node creation
 	concExportJoinWait    = 10 * time.Second
 	concExportPace        = 50 * time.Microsecond // minimum gap between writer interns
+	// concExportSlices splits the writer's budget into per-export slices: one
+	// export may intern at most concExportWriterKeys/concExportSlices keys. A
+	// loaded host stretches one export past the paced budget's whole span, and
+	// with no per-export bound the first export spent every key, the loop ended
+	// on an empty budget and the guard saw 1 of 1 exports overlap (rmp #3157).
+	// Slicing leaves budget for at least concExportSlices exports however slow
+	// each one is. The interns of an export start as it starts, so they still
+	// land between its table sizing and its Walk of the last shard.
+	concExportSlices = 8
 )
 
 // concExportShardOfKey reproduces the Mapper's string placement (unseeded
@@ -159,8 +168,11 @@ func TestExporters_ConcurrentNodeCreationDoesNotPanic(t *testing.T) {
 			var wg sync.WaitGroup
 			var interned atomic.Uint64
 			// inFlight gates the writer to the exports: a budget spent between
-			// exports overlaps nothing.
+			// exports overlaps nothing. export numbers them, so the writer can
+			// hold itself to one slice per export.
 			var inFlight atomic.Bool
+			var export atomic.Uint64
+			slice := len(keys) / concExportSlices
 			writerErr := make(chan error, 1)
 			wg.Add(1)
 			go pprof.Do(context.Background(), pprof.Labels("role", "test-2902-concurrent-node-writer"), func(context.Context) {
@@ -171,6 +183,8 @@ func TestExporters_ConcurrentNodeCreationDoesNotPanic(t *testing.T) {
 					return
 				}
 				var last time.Time
+				var cur uint64
+				spent := 0
 				for n := 0; n < len(keys); {
 					k := keys[n]
 					select {
@@ -184,6 +198,14 @@ func TestExporters_ConcurrentNodeCreationDoesNotPanic(t *testing.T) {
 						runtime.Gosched()
 						continue
 					}
+					if e := export.Load(); e != cur {
+						cur, spent = e, 0
+					}
+					if spent >= slice {
+						runtime.Gosched() // this export's slice is spent
+						continue
+					}
+					spent++
 					last = time.Now()
 					if err := g.AddNode(k); err != nil {
 						writerErr <- fmt.Errorf("writer AddNode %s: %w", k, err)
@@ -206,6 +228,7 @@ func TestExporters_ConcurrentNodeCreationDoesNotPanic(t *testing.T) {
 			for interned.Load() < uint64(len(keys)) && time.Since(start) < concExportDeadline &&
 				(time.Since(start) < concExportRun || overlaps < concExportMinOverlaps) {
 				before := a.MaxNodeID()
+				export.Add(1)
 				inFlight.Store(true)
 				err := exportNoPanic(e, g)
 				inFlight.Store(false)

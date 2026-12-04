@@ -16,8 +16,8 @@ package cypher
 //   - [planCacheEntry.containsWrite] — a new field on the entry that EVERY
 //     concurrent execution of the query text reads;
 //   - three lazily created memo maps on [subqueryEvaluator];
-//   - [readBuildScaffold] — the five per-execution build objects in one heap
-//     object.
+//   - [readBuildScaffold] — the per-execution build objects in one heap
+//     object, and its [readEvaluators], built on first use.
 //
 // So the risk this file has to close is not "does a reused tree leak state"
 // (nothing is reused) but "does making these objects cheaper leak state between
@@ -384,14 +384,16 @@ func TestSubqueryEvaluatorMemosAreLazy(t *testing.T) {
 }
 
 // TestReadBuildScaffoldWiring pins the wiring the merge could get wrong. A
-// scaffold that handed out a pointer to the wrong embedded field, or left an
-// evaluator off the buildOpts, would produce a build in which every subquery and
-// every pattern predicate answered from a zero value — which is a WRONG ANSWER,
-// not an error, and is exactly the class of defect rmp #2507 was.
+// scaffold that handed out a pointer to the wrong embedded field, or wired an
+// evaluator to the wrong walker, resolver, parameters or buildOpts, would produce
+// a build in which every subquery and every pattern predicate answered from a
+// zero value — which is a WRONG ANSWER, not an error, and is exactly the class of
+// defect rmp #2507 was.
 //
-// The identity assertions are what make this a wiring test rather than a
-// smoke test: they prove the five objects handed to the build are the five
-// EMBEDDED in the single allocation, not fresh ones beside it.
+// The identity assertions are what make this a wiring test rather than a smoke
+// test: they prove the objects handed to the build are the ones EMBEDDED in the
+// single allocation, and that the evaluators built on first use (rmp #3100) are
+// bound to them, built once, and reached through buildOpts.
 func TestReadBuildScaffoldWiring(t *testing.T) {
 	eng := newSharedEntryRig(t)
 	snap := eng.g.BeginRead()
@@ -400,42 +402,65 @@ func TestReadBuildScaffoldWiring(t *testing.T) {
 	ctx := context.Background()
 
 	var sc readBuildScaffold
-	walker, labelSrc, subEval, patEval, bopts := (&sc).init(
+	walker, labelSrc, bopts := (&sc).init(
 		ctx, eng, rv, newNowAwareRegistry(eng.reg, time.Now()))
+	params := map[string]expr.Value{"p": expr.IntegerValue(1)}
+	sc.bind(params)
 
-	if walker != &sc.walker || labelSrc != &sc.labelSrc ||
-		subEval != &sc.subEval || patEval != &sc.patEval || bopts != &sc.bopts {
+	if walker != &sc.walker || labelSrc != &sc.labelSrc || bopts != &sc.bopts {
 		t.Fatalf("init returned pointers that are not the scaffold's own embedded "+
-			"fields: walker=%p/%p labelSrc=%p/%p subEval=%p/%p patEval=%p/%p bopts=%p/%p",
-			walker, &sc.walker, labelSrc, &sc.labelSrc, subEval, &sc.subEval,
-			patEval, &sc.patEval, bopts, &sc.bopts)
+			"fields: walker=%p/%p labelSrc=%p/%p bopts=%p/%p",
+			walker, &sc.walker, labelSrc, &sc.labelSrc, bopts, &sc.bopts)
 	}
-	if bopts.subEval != subEval {
-		t.Errorf("buildOpts.subEval = %p, want the scaffold's own %p — a build with the "+
-			"wrong evaluator answers every EXISTS/COUNT from a zero value",
-			bopts.subEval, subEval)
+	if bopts.subEval != (*scaffoldSubEval)(&sc) || bopts.patEval != (*scaffoldPatEval)(&sc) {
+		t.Fatalf("buildOpts does not carry the scaffold's evaluator delegates: subEval=%v patEval=%v",
+			bopts.subEval, bopts.patEval)
 	}
-	if bopts.patEval != patEval {
-		t.Errorf("buildOpts.patEval = %p, want the scaffold's own %p", bopts.patEval, patEval)
+	if sc.evals != nil {
+		t.Fatal("the evaluators were built before any use")
 	}
 	if bopts.queryCtx != ctx {
 		t.Errorf("buildOpts.queryCtx was not threaded; a subquery drive would not observe " +
 			"cancellation")
 	}
-	if walker.g != rv || labelSrc.g != rv || subEval.g != rv || patEval.g != rv {
-		t.Errorf("not every scaffold member was bound to the execution's read view: "+
-			"walker=%p labelSrc=%p subEval=%p patEval=%p rv=%p",
-			walker.g, labelSrc.g, subEval.g, patEval.g, rv)
+	if walker.g != rv || labelSrc.g != rv {
+		t.Errorf("walker/resolver not bound to the execution's read view: walker=%p labelSrc=%p rv=%p",
+			walker.g, labelSrc.g, rv)
 	}
 	if labelSrc.eng != eng {
 		t.Errorf("labelResolver was not bound to the engine")
 	}
-	if subEval.walker != walker || subEval.labels != labelSrc {
-		t.Errorf("the subquery evaluator was not bound to the scaffold's walker/resolver")
-	}
 	if bopts.maxCollectItems != eng.maxCollectItems {
 		t.Errorf("buildOpts.maxCollectItems = %d, want the Engine's %d",
 			bopts.maxCollectItems, eng.maxCollectItems)
+	}
+
+	ev := sc.evaluators()
+	if ev != sc.evaluators() {
+		t.Fatal("evaluators built twice for one execution")
+	}
+	sub, pat := &ev.subEval, &ev.patEval
+	if sub.g != rv || pat.g != rv {
+		t.Errorf("evaluators not bound to the execution's read view: subEval=%p patEval=%p rv=%p",
+			sub.g, pat.g, rv)
+	}
+	if sub.walker != walker || sub.labels != labelSrc {
+		t.Errorf("the subquery evaluator was not bound to the scaffold's walker/resolver")
+	}
+	if sub.outer != bopts {
+		t.Errorf("the subquery evaluator compiles inner plans against %p, want the build's %p", sub.outer, bopts)
+	}
+	if pat.subEval != expr.SubqueryEvaluator(sub) {
+		t.Errorf("the pattern evaluator does not use the execution's subquery evaluator")
+	}
+	if sub.params["p"] != params["p"] || pat.params["p"] != params["p"] {
+		t.Errorf("the evaluators were not bound to the execution's parameters")
+	}
+	if pat.reg == nil || sub.reg == nil {
+		t.Errorf("the evaluators carry no function registry")
+	}
+	if want := !eng.adjacencyCountRewritesEnabled; sub.adjacencyCountsDisabled != want || pat.adjacencyCountsDisabled != want {
+		t.Errorf("adjacency-count gating = %v/%v, want %v", sub.adjacencyCountsDisabled, pat.adjacencyCountsDisabled, want)
 	}
 }
 

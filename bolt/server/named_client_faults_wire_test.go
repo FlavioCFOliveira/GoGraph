@@ -166,10 +166,16 @@ func TestNamedClientFault_ReachesTheClientNamed(t *testing.T) {
 			wantFragment: "composite indexes (multiple properties) are not supported",
 		},
 		{
-			name:         "index on a relationship property",
-			query:        "CREATE INDEX ri FOR ()-[r:R]-() ON (r.p)",
+			// This arm used to provoke the refusal with an index on a typed
+			// relationship property, `FOR ()-[r:R]-() ON (r.p)`. rmp #2166 (commit
+			// 349fa5ef) made that statement valid: the index is created, RUN and PULL
+			// succeed, and the helper's extra PULL then failed in READY with
+			// Request.Invalid. A relationship index without a type is still refused
+			// by the DDL parser, so it keeps this arm on a real client fault.
+			name:         "index on an untyped relationship pattern",
+			query:        "CREATE INDEX ri FOR ()-[r]-() ON (r.p)",
 			wantCode:     "Neo.ClientError.Statement.SyntaxError",
-			wantFragment: "expected ':' in node pattern",
+			wantFragment: "expected a relationship type",
 		},
 		{
 			name:         "IS NODE KEY constraint",

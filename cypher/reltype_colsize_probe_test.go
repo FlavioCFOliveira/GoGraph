@@ -22,6 +22,7 @@ import (
 // size it also ran added only cost. The 100 000 retained-memory reading lives in
 // the soak-layer TestRelTypeResidentMemory.
 func TestRelTypeColumnSize(t *testing.T) {
+	t.Parallel()
 	for _, n := range []int{25_000} {
 		g := lpg.New[string, float64](adjlist.Config{})
 		for i := 0; i < n; i++ {

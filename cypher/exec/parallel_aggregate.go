@@ -78,12 +78,17 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
+	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
 // ParallelCountScan is a Volcano leaf operator that computes a group-by-less
 // count over a full node scan using per-worker partial counters combined once
 // at the end. It emits exactly one row with a single [expr.IntegerValue]
 // column carrying the total live-node count.
+//
+// At a governor budget of one worker, when its node source offers the serial plan
+// it replaces ([serialPlanner]), it runs that plan and spawns no worker; if the
+// budget was known before the walk it collects nothing (rmp #2125).
 //
 // ParallelCountScan is NOT safe for concurrent use.
 type ParallelCountScan struct {
@@ -106,9 +111,16 @@ type ParallelCountScan struct {
 	morselSize int
 	total      int64
 
-	entered bool // true once gov.Enter ran, so Close calls gov.Leave exactly once
-	joined  bool // true once the workers have been joined and the total combined
-	done    bool // true after the single result row has been emitted
+	entered bool // true once Init registered with the governor, so Close calls gov.Leave exactly once
+	// idBuf holds the collected input that the morsels slice, taken from the
+	// governor's pool; Close returns it once the workers have finished (rmp #3193).
+	idBuf  *idBuf
+	joined bool // true once the workers have been joined and the total combined
+	done   bool // true after the single result row has been emitted
+
+	// serial is the source's serial plan, run instead of the workers when the
+	// budget is one worker and the source offers one ([serialPlanner]).
+	serial Operator
 }
 
 // NewParallelCountScan creates a ParallelCountScan over g. morselSize controls
@@ -127,31 +139,50 @@ func NewParallelCountScan(g nodeWalker, morselSize int, gov *ParallelGovernor) *
 // the engine's visibility barrier.
 func (op *ParallelCountScan) Init(ctx context.Context) error {
 	op.ctx = ctx
+	// A re-Init drops the previous buffer rather than pooling it: workers of
+	// the previous run may not have been joined yet.
+	op.idBuf = nil
 	op.joined = false
 	op.done = false
 	op.total = 0
+	if op.serial != nil {
+		_ = op.serial.Close()
+		op.serial = nil
+	}
 	op.cancel = func() {}
+
+	// Register with the governor BEFORE collecting the input (rmp #2125), so a
+	// concurrent leaf computing its budget during this walk already counts this
+	// one. Guarded by op.entered so a re-Init does not register twice; Close
+	// deregisters.
+	if !op.entered {
+		op.gov.register()
+		op.entered = true
+	}
+
+	// A budget of one worker, known before the walk, runs the source's serial
+	// plan and collects nothing (rmp #2125); see [serialPlanner].
+	if op.gov.budget(0) == 1 {
+		if done, err := op.runSerialPlan(ctx, true); done {
+			return err
+		}
+	}
 
 	// Collect all NodeIDs on the calling goroutine (same pattern as
 	// AllNodesScan.Init). This is the ONLY phase that touches graph state.
-	var nodeIDs []graph.NodeID
-	var cancelled bool
-	var count int
-	op.g.WalkNodeIDs(func(id graph.NodeID) bool {
-		if count%4096 == 0 {
-			if ctx.Err() != nil {
-				cancelled = true
-				return false
-			}
-		}
-		nodeIDs = append(nodeIDs, id)
-		count++
-		return true
-	})
-	if cancelled {
-		op.initErr = fmt.Errorf("exec: ParallelCountScan init cancelled: %w", ctx.Err())
+	buf, abandoned, cerr := collectNodeIDs(ctx, op.g, op.gov, false)
+	if cerr != nil {
+		op.initErr = fmt.Errorf("exec: ParallelCountScan init cancelled: %w", cerr)
 		return op.initErr
 	}
+	if abandoned {
+		// Peers registered during the walk and the budget fell to one: run the
+		// serial plan rather than finish collecting (rmp #2125).
+		_, err := op.runSerialPlan(ctx, true)
+		return err
+	}
+	op.idBuf = buf
+	nodeIDs := buf.ids
 	if len(nodeIDs) == 0 {
 		// Nothing to scan: the single row carries a count of zero. No workers.
 		return nil
@@ -161,10 +192,18 @@ func (op *ParallelCountScan) Init(ctx context.Context) error {
 
 	// Adaptive worker budget shared across concurrent queries (#1705): divide
 	// the GOMAXPROCS pool by the number of parallel leaves in flight so N
-	// concurrent scans don't each spawn GOMAXPROCS workers. Register here (work
-	// exists) and deregister in Close, guarded by op.entered.
-	nWorkers := op.gov.Enter(len(morsels))
-	op.entered = true
+	// concurrent scans don't each spawn GOMAXPROCS workers. The leaf registered at
+	// the top of Init; the budget reads the in-flight count as it stands now.
+	nWorkers := op.gov.budget(len(morsels))
+	metrics.IncCounter(metricParallelCountEngage, 1)
+	if nWorkers == 1 {
+		metrics.IncCounter(metricParallelCountSerial, 1)
+		// Concurrent leaves registered during the walk: the serial plan still
+		// beats a lone worker, the walk notwithstanding.
+		if done, err := op.runSerialPlan(ctx, false); done {
+			return err
+		}
+	}
 
 	// Bounded work channel pre-filled with every morsel (cap == morsel count),
 	// so no send blocks and the channel is closed before any worker starts.
@@ -258,6 +297,26 @@ func (op *ParallelCountScan) countWorker(ctx context.Context, workCh <-chan []gr
 // it has been restarted by.
 func (op *ParallelCountScan) storageAccesses() int64 { return op.storageReads.Load() }
 
+// runSerialPlan switches the leaf to its source's serial plan when the source
+// offers one ([serialPlanner]), reporting whether it did. count records the
+// engagement metrics, which the post-walk caller has already recorded. A build or
+// Init error is the leaf's Init error.
+func (op *ParallelCountScan) runSerialPlan(ctx context.Context, count bool) (bool, error) {
+	plan, ok, err := startSerialPlan(ctx, op.g)
+	if !ok {
+		return false, nil
+	}
+	op.serial = plan
+	if count {
+		metrics.IncCounter(metricParallelCountEngage, 1)
+		metrics.IncCounter(metricParallelCountSerial, 1)
+	}
+	if err != nil {
+		op.initErr = err
+	}
+	return true, err
+}
+
 // Next emits the single aggregated row on its first call. It joins every worker
 // synchronously (wg.Wait) on the calling goroutine, then sums the per-worker
 // partials. Subsequent calls report end-of-stream.
@@ -267,6 +326,9 @@ func (op *ParallelCountScan) Next(out *Row) (bool, error) {
 	}
 	if op.initErr != nil {
 		return false, op.initErr
+	}
+	if op.serial != nil {
+		return op.serial.Next(out)
 	}
 	if op.done {
 		return false, nil
@@ -295,6 +357,13 @@ func (op *ParallelCountScan) Close() error {
 		op.cancel()
 	}
 	op.wg.Wait()
+	// Every worker has returned, so nothing reads the input any more.
+	op.gov.putIDBuf(op.idBuf)
+	op.idBuf = nil
+	if op.serial != nil {
+		_ = op.serial.Close()
+		op.serial = nil
+	}
 	if op.entered {
 		op.gov.Leave()
 		op.entered = false

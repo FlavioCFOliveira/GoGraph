@@ -1,18 +1,19 @@
 package cypher
 
 // read_build_scaffold.go — rmp #2693: one heap object for the per-execution
-// physical-build scaffolding.
+// physical-build scaffolding; rmp #3100: its evaluators are built on first use.
 
 import (
 	"context"
 
+	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
 // readBuildScaffold is the set of per-execution objects [Engine.buildReadPhysical]
 // needs in order to assemble a physical operator tree, held in ONE heap
-// allocation instead of five.
+// allocation instead of one each.
 //
 // # Why this exists
 //
@@ -23,25 +24,25 @@ import (
 // whose versions the reclamation horizon has already released. What CAN change is
 // how much the rebuild allocates.
 //
-// Five of those allocations were five separate `&T{…}` expressions with
-// identical lifetimes — the node walker, the label resolver, the subquery
-// evaluator, the pattern evaluator and the build options. Every one of them is
-// created at the top of the build, every one is reachable from the finished tree,
-// and every one dies when the tree does, so splitting them across five objects
-// bought nothing and cost four allocations per read. Measured with
-// -memprofilerate=1 on bench/contention's cypher-read-label-small
-// ("MATCH (n:N) RETURN count(n)"): those five were 5 of the 33 allocations of the
-// whole read, on a plan of exactly two operators (rmp #2693).
+// The node walker, the label resolver, the build options and the label bitmap
+// memo have identical lifetimes: every one of them is created at the top of the
+// build, is reachable from the finished tree, and dies when the tree does, so
+// splitting them across separate objects buys nothing and costs one allocation
+// each (rmp #2693, measured with -memprofilerate=1 on bench/contention's
+// cypher-read-label-small, "MATCH (n:N) RETURN count(n)").
+//
+// The subquery and pattern evaluators share that lifetime too, but most
+// statements never call them, so they live in [readEvaluators] and are built on
+// first use (rmp #3100). Embedded, they made the scaffold 872 B, in the 896 B
+// size class; without them it is 632 B, in the 640 B class.
 //
 // # Why merging them is safe
 //
-// Merging changes lifetime for nobody. [buildOpts] already holds subEval and
-// patEval, [subqueryEvaluator.bind] already stores the buildOpts back on the
-// evaluator, and both evaluators already hold the same [lpg.ReadView] the walker
-// and resolver hold — so the five were mutually reachable before this type
-// existed and were collected as one group anyway. Their total is 528 bytes
-// against 536 across the five size classes they used to occupy, so this is not a
-// memory-for-CPU trade either.
+// Merging changes lifetime for nobody. [buildOpts] already holds the evaluators,
+// [subqueryEvaluator.bind] already stores the buildOpts back on the evaluator,
+// and both evaluators hold the same [lpg.ReadView] the walker and resolver hold
+// — so these objects were mutually reachable before this type existed and were
+// collected as one group anyway.
 //
 // # Concurrency
 //
@@ -60,26 +61,48 @@ import (
 type readBuildScaffold struct {
 	walker   lpgNodeWalker
 	labelSrc lpgLabelResolver
-	subEval  subqueryEvaluator
-	patEval  patternEvaluator
 	bopts    buildOpts
 	// memo is the label resolver's per-statement bitmap memo (rmp #3011), held
 	// here so it costs no allocation of its own. See [labelBitmapMemo].
 	memo labelBitmapMemo
+
+	// evals holds the subquery and pattern evaluators. It is nil until a row
+	// first evaluates an EXISTS/COUNT subquery, a pattern predicate or a pattern
+	// comprehension; see [readBuildScaffold.evaluators]. reg and params are what
+	// building them needs and are otherwise unread.
+	evals  *readEvaluators
+	reg    expr.FunctionRegistry
+	params map[string]expr.Value
+}
+
+// readEvaluators is the subquery and pattern evaluator pair of one read
+// execution, allocated together on first use (rmp #3100).
+//
+// # Why they are not embedded in the scaffold
+//
+// Together they are 264 of the scaffold's 872 bytes, and a statement that holds
+// no subquery, pattern predicate or pattern comprehension never calls either —
+// yet the scaffold is allocated on every execution, plan-cache hits included.
+// Embedded, they put the scaffold in the 896 B size class; held behind a pointer
+// that only such a statement fills, the scaffold fits the 640 B class and the
+// statements that need them pay one extra allocation of the size they used to
+// occupy inside it.
+type readEvaluators struct {
+	subEval subqueryEvaluator
+	patEval patternEvaluator
 }
 
 // init wires the scaffold for one execution against the read view rv, and
-// returns the pointers the build already expects. The order of assignment
-// matters and mirrors the order buildReadPhysical used when these were five
-// separate constructors: subEval must see walker/labelSrc, bopts must see both
-// evaluators, and [subqueryEvaluator.bind] / [patternEvaluator.bind] are still
-// the caller's to make once the parameters are known.
+// returns the pointers the build already expects. buildOpts carries the two
+// evaluators as [scaffoldSubEval] and [scaffoldPatEval], which build the real
+// ones on first use; [readBuildScaffold.bind] must be called with the
+// execution's parameters before the tree runs.
 func (sc *readBuildScaffold) init(
 	ctx context.Context,
 	e *Engine,
 	rv *lpg.ReadView[string, float64],
 	queryReg expr.FunctionRegistry,
-) (*lpgNodeWalker, *lpgLabelResolver, *subqueryEvaluator, *patternEvaluator, *buildOpts) {
+) (*lpgNodeWalker, *lpgLabelResolver, *buildOpts) {
 	sc.walker.g = rv
 	// A pinned snapshot makes every id's visibility fixed for the statement, so
 	// the whole-node scan may stream its ids (rmp #3081); see lpgNodeWalker.stream.
@@ -92,17 +115,108 @@ func (sc *readBuildScaffold) init(
 	if rv.Snapshot() != nil {
 		sc.labelSrc.memo = &sc.memo
 	}
-	sc.subEval.init(&sc.walker, &sc.labelSrc, queryReg, rv)
-	sc.patEval.init(rv, e.maxCollectItems)
-	// A bare pattern predicate reaches EvalPattern with no registry, so the
-	// property maps it evaluates use the query's (rmp #2913).
-	sc.patEval.reg = queryReg
-	sc.bopts.subEval = &sc.subEval
-	sc.bopts.patEval = &sc.patEval
+	sc.reg = queryReg
+	sc.bopts.subEval = (*scaffoldSubEval)(sc)
+	sc.bopts.patEval = (*scaffoldPatEval)(sc)
 	sc.bopts.queryCtx = ctx
 	sc.bopts.maxCollectItems = e.maxCollectItems
 	// A read-only statement at a pinned snapshot observes one state throughout
 	// (rmp #2732); a present-time view (a rendering build) does not.
 	sc.bopts.pinnedRead = rv.Snapshot() != nil
-	return &sc.walker, &sc.labelSrc, &sc.subEval, &sc.patEval, &sc.bopts
+	return &sc.walker, &sc.labelSrc, &sc.bopts
 }
+
+// bind records the execution's parameters for the evaluators (rmp #2507): an
+// inner plan is compiled in a scope that resolves them, and the pattern
+// evaluator matches inline property maps whose string literals arrive as
+// hoisted parameters.
+func (sc *readBuildScaffold) bind(params map[string]expr.Value) { sc.params = params }
+
+// evaluators returns the execution's evaluator pair, building it on the first
+// call. The wiring is the one the build used when both were embedded: the
+// subquery evaluator walks through the scaffold's walker and resolver and
+// compiles inner plans against its buildOpts (read when an inner plan is
+// compiled, so building it after the outer build returns changes nothing), and
+// the pattern evaluator uses the subquery evaluator so an EXISTS { … } inside a
+// pattern comprehension is evaluated.
+//
+// NOT safe for concurrent use, exactly as the evaluators are not: the
+// morsel-parallel operators decline any predicate that carries a subquery or a
+// pattern (rmp #2257), so only the statement's own goroutine reaches here.
+func (sc *readBuildScaffold) evaluators() *readEvaluators {
+	if sc.evals != nil {
+		return sc.evals
+	}
+	ev := &readEvaluators{}
+	rv := sc.walker.g
+	ev.subEval.init(&sc.walker, &sc.labelSrc, sc.reg, rv)
+	ev.patEval.init(rv, sc.bopts.maxCollectItems)
+	// A bare pattern predicate reaches EvalPattern with no registry, so the
+	// property maps it evaluates use the query's (rmp #2913).
+	ev.patEval.reg = sc.reg
+	// Adjacency-answered count gating (#2232 / #2235, knob added by rmp #2647):
+	// the evaluator field is NEGATIVE so that its zero value keeps both rewrites
+	// live for an evaluator built outside the engine.
+	disabled := !sc.labelSrc.eng.adjacencyCountRewritesEnabled
+	ev.subEval.adjacencyCountsDisabled = disabled
+	ev.patEval.adjacencyCountsDisabled = disabled
+	ev.subEval.bind(sc.params, &sc.bopts)
+	ev.patEval.bind(sc.params, &ev.subEval)
+	sc.evals = ev
+	return ev
+}
+
+// scaffoldSubEval is the [expr.SubqueryEvaluator] a read build hands its
+// operators: it builds the execution's evaluators on first use and delegates to
+// the real subquery evaluator. It is the scaffold itself under another method
+// set, so it costs no allocation.
+type scaffoldSubEval readBuildScaffold
+
+// EvalExists implements [expr.SubqueryEvaluator].
+func (s *scaffoldSubEval) EvalExists(ctx context.Context, sub *ast.ExistsSubquery, row expr.RowContext, params map[string]expr.Value) (expr.Value, error) {
+	return (*readBuildScaffold)(s).evaluators().subEval.EvalExists(ctx, sub, row, params)
+}
+
+// EvalCount implements [expr.SubqueryEvaluator].
+func (s *scaffoldSubEval) EvalCount(ctx context.Context, sub *ast.CountSubquery, row expr.RowContext, params map[string]expr.Value) (expr.Value, error) {
+	return (*readBuildScaffold)(s).evaluators().subEval.EvalCount(ctx, sub, row, params)
+}
+
+// EvalCountBounded implements [expr.BoundedCountEvaluator].
+func (s *scaffoldSubEval) EvalCountBounded(ctx context.Context, sub *ast.CountSubquery, row expr.RowContext, params map[string]expr.Value, limit int64) (expr.Value, error) {
+	return (*readBuildScaffold)(s).evaluators().subEval.EvalCountBounded(ctx, sub, row, params, limit)
+}
+
+// EvalCollect implements [expr.CollectEvaluator].
+func (s *scaffoldSubEval) EvalCollect(ctx context.Context, sub *ast.CollectSubquery, row expr.RowContext, params map[string]expr.Value) (expr.Value, error) {
+	return (*readBuildScaffold)(s).evaluators().subEval.EvalCollect(ctx, sub, row, params)
+}
+
+// scaffoldPatEval is the [expr.PatternEvaluator] counterpart of
+// [scaffoldSubEval].
+type scaffoldPatEval readBuildScaffold
+
+// EvalPattern implements [expr.PatternEvaluator].
+func (p *scaffoldPatEval) EvalPattern(ctx context.Context, pp *ast.PathPattern, row expr.RowContext, params map[string]expr.Value) (expr.Value, error) {
+	return (*readBuildScaffold)(p).evaluators().patEval.EvalPattern(ctx, pp, row, params)
+}
+
+// EvalPatternComp implements [expr.PatternEvaluator].
+func (p *scaffoldPatEval) EvalPatternComp(ctx context.Context, pc *ast.PatternComprehension, row expr.RowContext, params map[string]expr.Value, reg expr.FunctionRegistry) (expr.Value, error) {
+	return (*readBuildScaffold)(p).evaluators().patEval.EvalPatternComp(ctx, pc, row, params, reg)
+}
+
+// CountPatternComp implements [expr.PatternCountEvaluator].
+func (p *scaffoldPatEval) CountPatternComp(ctx context.Context, pc *ast.PatternComprehension, row expr.RowContext) (expr.Value, bool, error) {
+	return (*readBuildScaffold)(p).evaluators().patEval.CountPatternComp(ctx, pc, row)
+}
+
+// Compile-time proof that the delegates satisfy every interface the evaluator
+// dispatch asserts, the optional ones included: a missing optional method would
+// silently disable its fast path rather than fail.
+var (
+	_ expr.SubqueryEvaluator     = (*scaffoldSubEval)(nil)
+	_ expr.BoundedCountEvaluator = (*scaffoldSubEval)(nil)
+	_ expr.PatternEvaluator      = (*scaffoldPatEval)(nil)
+	_ expr.PatternCountEvaluator = (*scaffoldPatEval)(nil)
+)
