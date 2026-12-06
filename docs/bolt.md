@@ -807,6 +807,9 @@ The rules are tested in the order below; the first match wins.
 | `txn.ErrFieldTooLong` of any other kind: `txn.ErrValueTooLong` (a property value over a durable format's cap), or a per-edge-handle label or property count over the snapshot's per-record cap | `Neo.ClientError.Data.DataUnsupportedByStoreFormat` |
 | `wal.ErrDurabilityFailed` | `Neo.DatabaseError.General.UnknownError` |
 | `mvcc.ErrSerializationConflict` | `Neo.TransientError.Transaction.Outdated` |
+| `mvcc.ErrSnapshotTooOld` (a snapshot revoked by the MVCC retention budget) | `Neo.TransientError.Transaction.Outdated` |
+| `cypher.ErrInTransactionsNotAutocommit` (`CALL { … } IN TRANSACTIONS` outside an autocommit statement) | `Neo.ClientError.Transaction.ForbiddenDueToTransactionType` |
+| `*cypher.InTransactionsError` (a failed `IN TRANSACTIONS` batch) | `Neo.DatabaseError.Statement.ExecutionFailed` |
 | `cypher.ErrResultRowsExceeded`, `cypher.ErrResultBytesExceeded`, `funcs.ErrCollectItemsExceeded` | `Neo.ClientError.General.LimitExceeded` |
 | `*exec.ConstraintViolationError` | `Neo.ClientError.Schema.ConstraintValidationFailed` |
 | `exec.ErrConstraintViolation` (the sentinel alone, with no typed error to recover) | `Neo.ClientError.Schema.ConstraintValidationFailed` |

@@ -1231,12 +1231,13 @@ func parseCreateConstraint(query string) (*CreateConstraint, error) {
 	consume() // FOR | ON
 
 	// Reject relationship constraints (FOR ()-[r:T]-() REQUIRE …): only node
-	// property UNIQUE / NOT NULL is supported. Scan the pattern span up to the
+	// property UNIQUE, NOT NULL and property-type constraints are supported.
+	// Scan the pattern span up to the
 	// assert keyword for a relationship bracket so the error is specific rather
 	// than a misleading node-pattern parse failure.
 	for i := pos; i < len(tokens) && !strings.EqualFold(tokens[i], assertKW); i++ {
 		if strings.ContainsAny(tokens[i], "[]") && !strings.ContainsRune(tokens[i], '`') {
-			return nil, fmt.Errorf("ir: CREATE CONSTRAINT %q: relationship constraints are not supported; only node property UNIQUE and NOT NULL constraints are supported", name)
+			return nil, fmt.Errorf("ir: CREATE CONSTRAINT %q: relationship constraints are not supported; only node property UNIQUE, NOT NULL and property-type constraints are supported", name)
 		}
 	}
 
@@ -1281,7 +1282,7 @@ func parseCreateConstraint(query string) (*CreateConstraint, error) {
 	case "NODE":
 		return nil, fmt.Errorf("ir: CREATE CONSTRAINT %q: NODE KEY constraints are not supported; declare IS UNIQUE and IS NOT NULL separately", name)
 	case "RELATIONSHIP", "REL", "KEY":
-		return nil, fmt.Errorf("ir: CREATE CONSTRAINT %q: key constraints are not supported; only node property UNIQUE and NOT NULL are supported", name)
+		return nil, fmt.Errorf("ir: CREATE CONSTRAINT %q: key constraints are not supported; only node property UNIQUE, NOT NULL and property-type constraints are supported", name)
 	case ":", "TYPED":
 		if nextKw == ":" {
 			if tok := consume(); tok != ":" {

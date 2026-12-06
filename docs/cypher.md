@@ -875,12 +875,16 @@ exactly the same rows as the same query with no index (a residual filter refines
 any over-returned superset). An index never changes ordering — it is not used to
 satisfy `ORDER BY`, which is always evaluated by a separate sort operator.
 
-**Dialect and scope.** GoGraph's index kinds are `hash` (equality) and `btree`
-(range), selected via `OPTIONS {indexType: …}`; this differs from Neo4j, whose
-index types are `RANGE`/`TEXT`/`POINT`/`LOOKUP`/`FULLTEXT`/`VECTOR`. Indexes
-cover a single **node** property (`FOR (n:Label) ON (n.prop)`); composite
-(multi-property) and relationship-property indexes are not supported and are
-rejected with an error.
+**Dialect and scope.** GoGraph's node index kinds are `hash` (equality), `btree`
+(range) and `bsi` (a bit-sliced index over one integer property, which also
+answers `sum`, `avg`, `min`, `max` and `count` over a label), selected via
+`OPTIONS {indexType: …}`; this differs from Neo4j, whose index types are
+`RANGE`/`TEXT`/`POINT`/`LOOKUP`/`FULLTEXT`/`VECTOR`. A node index covers a single
+property (`FOR (n:Label) ON (n.prop)`). A relationship-property index covers a
+single property of one relationship type (`FOR ()-[r:T]-() ON (r.prop)`, `hash`
+or `btree`), and `CREATE LOOKUP INDEX … FOR ()-[r]-() ON EACH type(r)` indexes
+relationships by type. Composite (multi-property) indexes are not supported and
+are rejected with an error.
 
 **Composite indexes are deliberately absent, not missing.** A conjunction over two
 indexed properties is answered by intersecting the two single-property indexes'
@@ -954,10 +958,14 @@ an already-existing constraint without `IF NOT EXISTS`.
 > ever exposed to lower-trust clients, add a rate or size consideration around
 > schema mutation.
 
+Node property-type constraints are supported:
+`CREATE CONSTRAINT … FOR (n:Label) REQUIRE n.prop IS :: <TYPE>` (also spelled
+`IS TYPED <TYPE>`, or with the legacy `ON … ASSERT` form). They are enforced at
+commit, and `SHOW CONSTRAINTS` reports the type in its `propertyType` column.
+
 The following forms are **not supported** and are rejected with a specific
 error: relationship constraints (`FOR ()-[r:T]-() REQUIRE …`), composite
-(multi-property) constraints, `NODE KEY` / relationship key, and property type
-constraints (`IS :: <TYPE>`).
+(multi-property) constraints, and `NODE KEY` / relationship key.
 
 ### DROP CONSTRAINT
 
