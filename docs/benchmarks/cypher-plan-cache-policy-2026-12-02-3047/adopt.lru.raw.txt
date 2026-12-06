@@ -1,0 +1,37 @@
+goos: darwin
+goarch: arm64
+pkg: github.com/FlavioCFOliveira/GoGraph/cypher
+cpu: Apple M4
+BenchmarkPlanCacheHitRate/workload=zipf1.1-10         	      79	  14547415 ns/op	        69.61 hit%	 4435975 B/op	  121639 allocs/op
+BenchmarkPlanCacheHitRate/workload=zipf1.1-10         	      84	  14443076 ns/op	        69.61 hit%	 4436574 B/op	  121657 allocs/op
+BenchmarkPlanCacheHitRate/workload=zipf1.1-10         	      82	  14477135 ns/op	        69.61 hit%	 4436378 B/op	  121652 allocs/op
+BenchmarkPlanCacheHitRate/workload=zipf1.1-10         	      82	  14525131 ns/op	        69.61 hit%	 4436520 B/op	  121656 allocs/op
+BenchmarkPlanCacheHitRate/workload=zipf1.1-10         	      82	  14640689 ns/op	        69.61 hit%	 4435659 B/op	  121632 allocs/op
+BenchmarkPlanCacheHitRate/workload=zipf1.1+oneshot25-10         	      61	  19567906 ns/op	        48.27 hit%	 7509642 B/op	  207020 allocs/op
+BenchmarkPlanCacheHitRate/workload=zipf1.1+oneshot25-10         	      62	  19501679 ns/op	        48.27 hit%	 7508719 B/op	  206995 allocs/op
+BenchmarkPlanCacheHitRate/workload=zipf1.1+oneshot25-10         	      63	  19634126 ns/op	        48.27 hit%	 7508954 B/op	  207001 allocs/op
+BenchmarkPlanCacheHitRate/workload=zipf1.1+oneshot25-10         	      63	  19752259 ns/op	        48.28 hit%	 7507714 B/op	  206967 allocs/op
+BenchmarkPlanCacheHitRate/workload=zipf1.1+oneshot25-10         	      61	  19573753 ns/op	        48.27 hit%	 7508764 B/op	  206996 allocs/op
+BenchmarkPlanCacheMiss-10                                       	 8802436	       134.5 ns/op	      72 B/op	       2 allocs/op
+BenchmarkPlanCacheMiss-10                                       	 8902078	       134.4 ns/op	      72 B/op	       2 allocs/op
+BenchmarkPlanCacheMiss-10                                       	 8857938	       135.2 ns/op	      72 B/op	       2 allocs/op
+BenchmarkPlanCacheMiss-10                                       	 8818605	       133.8 ns/op	      72 B/op	       2 allocs/op
+BenchmarkPlanCacheMiss-10                                       	 8825646	       133.8 ns/op	      72 B/op	       2 allocs/op
+BenchmarkPlanCacheContention/g=1-10                             	21959336	        54.09 ns/op	      10 B/op	       0 allocs/op
+BenchmarkPlanCacheContention/g=1-10                             	21442802	        54.50 ns/op	      10 B/op	       0 allocs/op
+BenchmarkPlanCacheContention/g=1-10                             	21773924	        54.16 ns/op	      10 B/op	       0 allocs/op
+BenchmarkPlanCacheContention/g=1-10                             	22041670	        53.97 ns/op	      10 B/op	       0 allocs/op
+BenchmarkPlanCacheContention/g=1-10                             	22295732	        54.47 ns/op	      10 B/op	       0 allocs/op
+BenchmarkPlanCacheContention/g=8-10                             	23272538	        54.64 ns/op	      10 B/op	       0 allocs/op
+BenchmarkPlanCacheContention/g=8-10                             	21988794	        52.27 ns/op	      10 B/op	       0 allocs/op
+BenchmarkPlanCacheContention/g=8-10                             	22700312	        52.04 ns/op	      10 B/op	       0 allocs/op
+BenchmarkPlanCacheContention/g=8-10                             	23638798	        50.54 ns/op	      10 B/op	       0 allocs/op
+BenchmarkPlanCacheContention/g=8-10                             	23676325	        50.09 ns/op	      10 B/op	       0 allocs/op
+BenchmarkPlanCacheContention/g=64-10                            	15247897	        75.73 ns/op	      10 B/op	       0 allocs/op
+BenchmarkPlanCacheContention/g=64-10                            	16263063	        75.04 ns/op	      10 B/op	       0 allocs/op
+BenchmarkPlanCacheContention/g=64-10                            	15941290	        70.95 ns/op	      10 B/op	       0 allocs/op
+BenchmarkPlanCacheContention/g=64-10                            	15418762	        70.12 ns/op	      10 B/op	       0 allocs/op
+BenchmarkPlanCacheContention/g=64-10                            	16839859	        72.77 ns/op	      10 B/op	       0 allocs/op
+PASS
+ok  	github.com/FlavioCFOliveira/GoGraph/cypher	51.956s
+exit=0

@@ -77,14 +77,21 @@ func TestWriterRefusesOversizeStringTableEntry(t *testing.T) {
 			},
 		},
 		{
-			// edgehandles.bin string table -> readEdgeHandleStrTable "implausible
-			// string length". Driven through the unexported table writer, which is
-			// the same code WriteEdgeHandles runs for both of its tables.
+			// edgehandles.bin label and key tables -> ehString "implausible
+			// string length". Driven through the row-group writer
+			// WriteEdgeHandles adds every record with (rmp #3153).
 			name: "edgehandles.bin/strtable",
 			write: func(t *testing.T, w io.Writer) error {
 				t.Helper()
-				_, err := writeEdgeHandleStrTable(w, []string{oversize})
-				return err
+				return ehWriteOne(w, &edgeHandleRaw{src: 1, dst: 2, handle: 3, labels: []string{oversize}})
+			},
+		},
+		{
+			name: "edgehandles.bin/key",
+			write: func(t *testing.T, w io.Writer) error {
+				t.Helper()
+				return ehWriteOne(w, &edgeHandleRaw{src: 1, dst: 2, handle: 3,
+					propKeys: []string{oversize}, propVals: []lpg.PropertyValue{lpg.Int64Value(1)}})
 			},
 		},
 	}
@@ -205,12 +212,11 @@ func TestEdgeHandleWriterWiresTheValueGuard(t *testing.T) {
 		propVals: []lpg.PropertyValue{lpg.BytesValue([]byte("small"))},
 	}
 	var buf bytes.Buffer
-	n, err := writeEdgeHandleRecord(&buf, make([]byte, 32), raw, map[string]uint32{}, map[string]uint32{"k": 0})
-	if err != nil {
+	if err := ehWriteOne(&buf, raw); err != nil {
 		t.Fatalf("in-cap edge-handle record must still write: %v", err)
 	}
-	if n <= 0 || buf.Len() == 0 {
-		t.Fatalf("in-cap edge-handle record wrote nothing: n=%d buf=%d", n, buf.Len())
+	if buf.Len() == 0 {
+		t.Fatal("in-cap edge-handle record wrote nothing")
 	}
 }
 
@@ -342,7 +348,7 @@ func TestCapBoundaryStillWrites(t *testing.T) {
 func craftEdgeHandleRecordWithLabelCount(labelCount int) []byte {
 	var b bytes.Buffer
 	_ = binary.Write(&b, binary.LittleEndian, uint32(edgeHandlesMagic))
-	_ = binary.Write(&b, binary.LittleEndian, uint32(edgeHandlesFormatVersion))
+	_ = binary.Write(&b, binary.LittleEndian, uint32(edgeHandlesFormatVersionPlain))
 	// Two empty string tables (labels, keys).
 	_ = binary.Write(&b, binary.LittleEndian, uint64(0))
 	_ = binary.Write(&b, binary.LittleEndian, uint64(0))
@@ -534,4 +540,14 @@ func TestStringTableCapIsAboveTheTokenLimit(t *testing.T) {
 		t.Fatalf("lpg.MaxTokenLen (%d) exceeds the snapshot string-table cap (%d): a graph "+
 			"could hold a token its snapshot cannot carry", lpg.MaxTokenLen, maxStringTableLen)
 	}
+}
+
+// ehWriteOne adds raw to a fresh row-group writer and writes the group to w,
+// returning the first refusal.
+func ehWriteOne(w io.Writer, raw *edgeHandleRaw) error {
+	gw := newEhGroupWriter()
+	if err := gw.add(raw, w); err != nil {
+		return err
+	}
+	return gw.flush(w)
 }

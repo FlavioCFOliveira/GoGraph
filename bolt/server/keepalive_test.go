@@ -139,7 +139,10 @@ func TestKeepAlive_IsEnabledOnAcceptedConnections(t *testing.T) {
 		t.Cleanup(func() {
 			cancel()
 			select {
-			case <-serveErr:
+			case err := <-serveErr:
+				if err != nil {
+					t.Errorf("Serve returned %v at teardown, want nil", err)
+				}
 			case <-time.After(5 * time.Second):
 				t.Log("Serve did not exit within 5s")
 			}

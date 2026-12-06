@@ -27,7 +27,7 @@ func ExampleEval() {
 		Right:    &ast.Parameter{Name: "base"},
 	}
 
-	row := expr.RowContext{"n": expr.IntegerValue(40)}
+	row := expr.RowContextOf(map[string]expr.Value{"n": expr.IntegerValue(40)})
 	params := map[string]expr.Value{"base": expr.IntegerValue(2)}
 
 	v, err := expr.Eval(e, row, params, noRegistry{})
@@ -53,7 +53,7 @@ func ExampleEval_nullPropagation() {
 		Right:    &ast.IntLiteral{Value: 1},
 	}
 
-	row := expr.RowContext{"n": expr.Null}
+	row := expr.RowContextOf(map[string]expr.Value{"n": expr.Null})
 
 	v, err := expr.Eval(e, row, nil, noRegistry{})
 	if err != nil {

@@ -25,8 +25,8 @@ func TestDateValue_FoldsIntoEpochDayColumn(t *testing.T) {
 		// A DateValue built from a timestamp WITH a time-of-day component must
 		// ignore the clock and zone and fold on the calendar date alone.
 		pv := DateValue(time.Date(c.y, c.m, c.d, 13, 45, 30, 0, time.UTC))
-		if pv.Kind() != PropString {
-			t.Fatalf("%04d-%02d-%02d: DateValue kind = %v, want PropString", c.y, c.m, c.d, pv.Kind())
+		if pv.Kind() != PropTemporal {
+			t.Fatalf("%04d-%02d-%02d: DateValue kind = %v, want PropTemporal", c.y, c.m, c.d, pv.Kind())
 		}
 		kind, days, ok := classify(pv)
 		if !ok || kind != dateKind {
@@ -35,25 +35,20 @@ func TestDateValue_FoldsIntoEpochDayColumn(t *testing.T) {
 		if days != c.days {
 			t.Errorf("%04d-%02d-%02d: epoch-day = %d, want %d", c.y, c.m, c.d, days, c.days)
 		}
-		// The stored canonical string is byte-identical to the codec's
-		// reconstruction of the folded epoch-day, so the round-trip guard holds
-		// and the value reconstitutes exactly.
-		if got := epochDayToString(days); got != pv.v.(string) {
-			t.Errorf("%04d-%02d-%02d: stored %q, codec reconstructs %q", c.y, c.m, c.d, pv.v, got)
+		// The folded epoch-day reconstitutes exactly the value stored.
+		if got := dateVal(days); got != pv {
+			t.Errorf("%04d-%02d-%02d: stored %v, column reconstructs %v", c.y, c.m, c.d, pv, got)
 		}
 	}
 }
 
-// TestDateValue_MatchesCypherDateEncoding asserts that a Go-API DateValue is
-// byte-identical to the value the Cypher write path produces for the same date
-// (lpg.StringValue("\x01" + date.String()) in cypher/api.go). Equality here is
-// what makes a Go-API date read back as a native Cypher Date and share the
-// folded int32 column with Cypher-written dates.
+// TestDateValue_MatchesCypherDateEncoding asserts that a Go-API DateValue is the
+// value the Cypher write path produces for the same date: a PropTemporal Date
+// (rmp #3186), so it reads back as a native Cypher Date and shares the folded
+// int32 column with Cypher-written dates.
 func TestDateValue_MatchesCypherDateEncoding(t *testing.T) {
-	// Cypher encodes a Date as the SOH tag byte followed by canonical YYYY-MM-DD.
-	want := "\x01" + "2026-06-22"
-	got, ok := DateValue(time.Date(2026, time.June, 22, 0, 0, 0, 0, time.UTC)).String()
-	if !ok || got != want {
-		t.Fatalf("DateValue encoding = %q (ok=%v), want %q", got, ok, want)
+	got, ok := DateValue(time.Date(2026, time.June, 22, 0, 0, 0, 0, time.UTC)).Temporal()
+	if !ok || got.Kind != TemporalDate || got.String() != "2026-06-22" {
+		t.Fatalf("DateValue = %+v (ok=%v), want the Date 2026-06-22", got, ok)
 	}
 }

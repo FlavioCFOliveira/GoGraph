@@ -46,6 +46,13 @@ func (op *NodeByIndexRangeScan) PlanDetail() string {
 	for i := range op.extra {
 		d += " ∩ range=" + boundText(op.extra[i].Lo, "-inf") + ".." + boundText(op.extra[i].Hi, "+inf")
 	}
+	// A bit-sliced index (rmp #3200) names its kind, so the reader can tell it
+	// from the numeric btree companion serving the same predicate.
+	if f, ok := op.idx.(*Float64RangeIndex); ok {
+		if k, ok := f.idx.(interface{ Kind() string }); ok && k.Kind() == "bsi" {
+			d += " (bsi)"
+		}
+	}
 	return d
 }
 

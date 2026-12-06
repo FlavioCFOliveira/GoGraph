@@ -87,8 +87,9 @@ const runOrderInsertionCutoff = 32
 // Complexity is O(V + Σ d log d), which for a property graph's degree
 // distribution is dominated by the O(V + E) copy that produced the arrays.
 // Allocation is at most one scratch buffer per column, sized to the LONGEST run
-// and reused across every source; a CSR whose longest run is within
-// [runOrderInsertionCutoff] allocates nothing at all.
+// and reused across every source, plus two packed-key buffers of the same length
+// when the longest run exceeds [radixSortCutoff]; a CSR whose longest run is
+// within [runOrderInsertionCutoff] allocates nothing at all.
 func OrderRuns[W any](vertices []uint64, edges []graph.NodeID, weights []W, handles []uint64) {
 	if len(vertices) < 2 {
 		return
@@ -124,6 +125,13 @@ func OrderRuns[W any](vertices []uint64, edges []graph.NodeID, weights []W, hand
 		if handles != nil {
 			scratchH = make([]uint64, longest)
 		}
+	}
+	// The radix path needs two packed-key buffers, sized like the scratch above
+	// and only when some run is long enough to take it.
+	var radixKeys, radixBuf []uint64
+	if longest > radixSortCutoff {
+		radixKeys = make([]uint64, longest)
+		radixBuf = make([]uint64, longest)
 	}
 
 	for i := 0; i+1 < len(vertices); i++ {
@@ -165,6 +173,11 @@ func OrderRuns[W any](vertices []uint64, edges []graph.NodeID, weights []W, hand
 		// long run (common in a bulk load that streamed ascending destinations)
 		// from O(d log d) into one linear pass.
 		if runOrdered(e, h) {
+			continue
+		}
+		// Above radixSortCutoff a byte radix sort replaces the merge sort
+		// (rmp #3050); it declines only a run its packed key cannot represent.
+		if n > radixSortCutoff && radixSortRun(e, w, h, radixKeys, radixBuf, scratchD, scratchW, scratchH) {
 			continue
 		}
 		mergeSortRun(e, w, h, scratchD, scratchW, scratchH)

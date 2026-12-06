@@ -109,16 +109,46 @@ orderSt
     : ORDER BY orderItem (COMMA orderItem)*
     ;
 
+// The second alternative lets a query end with a CALL { … } subquery, with or
+// without IN TRANSACTIONS (rmp #3201), as Neo4j allows for a unit subquery
+// (Query.checkLastClause, neo4j/neo4j 2994b43b). It is spelt inline, like the
+// CALL alternative of readingStatement, so no rule index moves; the visitor
+// refuses a concluding subquery that returns columns.
 singlePartQ
     : readingStatement* (returnSt | updatingStatement+ returnSt?)
+    | readingStatement* CALL LBRACE regularQuery RBRACE (IN ID (OF expression ID)?)?
     ;
 
+// multiPartQ follows openCypher's oC_MultiPartQuery, where the reading clauses
+// are INSIDE the repeated group: `( oC_ReadingClause* oC_UpdatingClause*
+// oC_With )+ oC_SinglePartQuery` (opencypher/openCypher 1.0.0-M23 (007895af)
+// grammar/cypher.xml; likewise 677cbafa grammar/openCypher.bnf, where a query is
+// a sequence of clauses). Upstream had `readingStatement*` outside the group,
+// so `WITH … MATCH … WITH … RETURN` did not parse and a hand-written
+// MultiPartQ() in gen-patches.patch replaced the generated body. That body
+// decided by scanning tokens for WITH and RETURN, so it misread a WITH after a
+// CALL { … RETURN … } subquery (rmp #3211) and a keyword used as a name
+// (rmp #3210), and it looped forever when a WITH clause failed to parse
+// (rmp #3205). With the group corrected the generated body is used unchanged.
 multiPartQ
-    : readingStatement* (updatingStatement* withSt)+ singlePartQ
+    : (readingStatement* updatingStatement* withSt)+ singlePartQ
     ;
 
+// matchSt carries the planner hints (rmp #2165) between the pattern and WHERE,
+// where Neo4j places them. The pattern and WHERE are spelt inline instead of
+// through patternWhere, which EXISTS { } and COUNT { } share and which must not
+// accept hints; the hint forms are inline alternatives so no rule index moves
+// (see the note on `script`). The optional symbol before INDEX admits the typed
+// forms (USING RANGE|TEXT|POINT INDEX) only so the visitor can reject them with
+// a message naming GoGraph's index kinds.
 matchSt
-    : OPTIONAL? MATCH patternWhere
+    : OPTIONAL? MATCH pattern (
+        USING (
+            symbol? INDEX SEEK? symbol COLON name LPAREN name RPAREN
+            | SCAN symbol COLON name
+            | JOIN ON symbol (COMMA symbol)*
+        )
+    )* where?
     ;
 
 unwindSt
@@ -129,6 +159,15 @@ readingStatement
     : matchSt
     | unwindSt
     | queryCallSt
+    // CALL { … } inline subquery (rmp #2046). Spelt inline rather than as a rule
+    // of its own so no rule index moves (see the note on `script`). It is told
+    // apart from queryCallSt by the LBRACE after CALL.
+    //
+    // The optional `IN TRANSACTIONS [OF n ROW|ROWS]` suffix (rmp #3201) spells
+    // TRANSACTIONS and ROW/ROWS as ID tokens rather than keywords, so no token
+    // id moves and `rows`, `row` and `transactions` stay ordinary identifiers;
+    // the visitor checks the two words.
+    | CALL LBRACE regularQuery RBRACE (IN ID (OF expression ID)?)?
     ;
 
 updatingStatement
@@ -148,9 +187,16 @@ removeSt
     : REMOVE removeItem (COMMA removeItem)*
     ;
 
+// The second alternative is openCypher's <remove property item>, a <postfix
+// expression> (opencypher/openCypher 677cbafa, grammar/openCypher.bnf): any
+// sequence of property lookups, subscripts and slices after the atom, so
+// `REMOVE l[0].q` parses (rmp #3221), and `REMOVE n['k']` removes a property
+// named by a key computed per row (rmp #3223, the Neo4j 5.24 dynamic-key form).
+// It used to be `propertyExpression`, property lookups only. The visitor
+// accepts a target ending in a property lookup or a single-index subscript.
 removeItem
     : symbol nodeLabels
-    | propertyExpression
+    | atom (DOT name | LBRACK (expression? RANGE expression? | expression) RBRACK)*
     ;
 
 queryCallSt
@@ -181,8 +227,17 @@ setSt
     : SET setItem (COMMA setItem)*
     ;
 
+// The first alternative is openCypher's <set property item>,
+// `<postfix expression> <equals operator> <value expression>` (opencypher/
+// openCypher 677cbafa, grammar/openCypher.bnf): one or more property lookups,
+// subscripts and slices after the atom, so `SET l[0].q = 1` parses (rmp #3220).
+// A target ending in a single-index subscript sets a property named by a key
+// computed per row, `SET n['k'] = 1` (rmp #3223, the Neo4j 5.24 dynamic-key
+// form); the visitor rejects a target ending in a slice. Requiring at least one
+// postfix keeps a bare symbol out of this alternative, so the whole-entity forms
+// below stay unambiguous.
 setItem
-    : atom (DOT name)+ ASSIGN expression
+    : atom (DOT name | LBRACK (expression? RANGE expression? | expression) RBRACK)+ ASSIGN expression
     | symbol (ASSIGN | ADD_ASSIGN) expression
     | symbol nodeLabels
     ;
@@ -341,6 +396,13 @@ atom
     // REDUCE is a `symbol`; the two are told apart by full look-ahead, because
     // only reduceExpression admits the `|` before the closing parenthesis.
     | reduceExpression
+    // COLLECT { … } subquery expression (rmp #2047). Listed last, and spelt
+    // inline rather than as a rule of its own, for the reasons mapProjection and
+    // reduceExpression are listed last: no earlier alternative and no rule index
+    // moves. `collect {` also begins a mapProjection, since COLLECT is a
+    // `symbol`; full look-ahead tells them apart, because a map projection item
+    // cannot begin a query.
+    | COLLECT LBRACE regularQuery RBRACE
     ;
 
 // mapProjection is the map-projection expression (openCypher CIP2014-12-12).
@@ -500,6 +562,16 @@ name
 // language. Listing them in `symbol` also covers `name` (name : symbol |
 // reservedWord), so they remain legal wherever a name is; listing them in BOTH
 // would make `name` ambiguous.
+//
+// Every openCypher keyword GoGraph tokenises is listed here too (rmp #3210).
+// openCypher 677cbafa (grammar/openCypher.bnf) reserves no word: <keyword> is
+// <non-reserved word>, and <identifier> admits a <non-reserved word>, so each of
+// them is a legal variable, alias, label and property key, as `WITH 1 AS on
+// RETURN on` requires. They moved here from reservedWord rather than being
+// listed in both, for the reason given above. Where a keyword reading and a
+// name reading are both viable, adaptive prediction takes the lowest
+// alternative, which in every rule that offers both is the keyword's:
+// `RETURN null` is the null literal.
 symbol
     : ESC_LITERAL
     | ID
@@ -512,63 +584,75 @@ symbol
     | EXPLAIN
     | PROFILE
     | REDUCE
-    ;
-
-reservedWord
-    : ALL
+    | COLLECT
+    | USING
+    | INDEX
+    | JOIN
+    | SCAN
+    | SEEK
+    | ALL
+    | AND
+    | AS
     | ASC
     | ASCENDING
     | BY
+    | CALL
+    | CASE
+    | CONTAINS
     | CREATE
     | DELETE
     | DESC
     | DESCENDING
     | DETACH
+    | DISTINCT
+    | ELSE
+    | END
+    | ENDS
     | EXISTS
+    | FALSE
+    | IN
+    | IS
     | LIMIT
     | MATCH
     | MERGE
+    | NOT
+    | NULL_W
     | ON
     | OPTIONAL
+    | OR
     | ORDER
     | REMOVE
     | RETURN
     | SET
     | SKIP_W
-    | WHERE
-    | WITH
+    | STARTS
+    | THEN
+    | TRUE
     | UNION
     | UNWIND
-    | AND
-    | AS
-    | CONTAINS
-    | DISTINCT
-    | ENDS
-    | IN
-    | IS
-    | NOT
-    | OR
-    | STARTS
+    | WHEN
+    | WHERE
+    | WITH
     | XOR
-    | FALSE
-    | TRUE
-    | NULL_W
-    | CONSTRAINT
+    | YIELD
+    ;
+
+// reservedWord holds the words GoGraph tokenises that are not openCypher
+// keywords (constraint DDL words). They stay legal wherever a `name` is
+// (property keys, labels, relationship types, map keys) but not as variables.
+reservedWord
+    : CONSTRAINT
     | DO
     | FOR
     | REQUIRE
     | UNIQUE
-    | CASE
-    | WHEN
-    | THEN
-    | ELSE
-    | END
     | MANDATORY
     | SCALAR
     | OF
     | ADD
     | DROP
     ;
+
 foreachSt
     : FOREACH LPAREN symbol IN expression STICK updatingStatement+ RPAREN
     ;

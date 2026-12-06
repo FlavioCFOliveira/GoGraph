@@ -267,3 +267,36 @@ func TestWriteStamp_ConcurrentTransactionsUnderRace(t *testing.T) {
 		t.Fatalf("%d versions accounted for, want %d", total, want)
 	}
 }
+
+// TestWriteStamp_AmbientBitSetBeforeAdoption pins the order [WriteStamp.Stamp]
+// marks an adopted record in: [TouchedAmbient] is set BEFORE the record is
+// loaded, never after (rmp #3167 audit).
+//
+// The owner reads the bit only after [TxState.Retract]. Set after the adopting
+// load, the bit can land after the owner's read, and the owner publishes
+// without recording the adopted version as a topology commit. Set before it,
+// an adoption implies the bit precedes the owner's read. The concurrent window
+// is between two atomics on the write path and cannot be held open without a
+// hook there; the order itself is observable sequentially: a stamp that
+// reaches a retracted window — the owner between Retract and clearing the
+// slot, as in [WriteStamp.EndFor] — adopts nothing and must still have set
+// the bit, which only a Touch preceding the load can do.
+func TestWriteStamp_AmbientBitSetBeforeAdoption(t *testing.T) {
+	t.Parallel()
+	var ws WriteStamp
+	var clk Clock
+	ws.SetClock(&clk)
+
+	var st TxState
+	armAndPublish(&ws, &st, clk.NextTxID())
+	if info, _ := st.Retract(); info != nil {
+		t.Fatal("a window that versioned nothing returned a record")
+	}
+	info, ts := ws.Stamp()
+	if info != nil || ts == 0 {
+		t.Fatalf("Stamp on a retracted window = (%v, %d), want an untransacted instant", info, ts)
+	}
+	if st.Touched()&TouchedAmbient == 0 {
+		t.Error("Stamp loaded the record before marking the state TouchedAmbient")
+	}
+}

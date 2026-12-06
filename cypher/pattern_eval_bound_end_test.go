@@ -78,7 +78,7 @@ func bindRow(t *testing.T, g *lpg.Graph[string, float64], pairs ...string) expr.
 		if !ok {
 			t.Fatalf("node %q has no interned NodeID", pairs[i+1])
 		}
-		row[pairs[i]] = expr.NodeValue{ID: uint64(id)}
+		row.Set(pairs[i], expr.NodeValue{ID: uint64(id)})
 	}
 	return row
 }

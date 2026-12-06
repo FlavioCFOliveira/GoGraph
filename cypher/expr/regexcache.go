@@ -36,6 +36,16 @@ package expr
 import (
 	"regexp"
 	"sync"
+
+	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
+)
+
+// Utilisation gauges of the regex cache (rmp #2201): the number of cached
+// patterns and the bound. Published whenever a miss stores a pattern; the shared
+// cache is process-wide, so the gauges describe it exactly.
+const (
+	metricRegexCacheSize     = "cypher.expr.regex_cache.size"
+	metricRegexCacheCapacity = "cypher.expr.regex_cache.capacity"
 )
 
 // anchorRegexMatch wraps a user-supplied openCypher `=~` pattern so that, once
@@ -138,6 +148,11 @@ func (c *regexCache) compile(pattern string) (*regexp.Regexp, error) {
 		delete(c.entries, victim)
 	}
 	c.entries[pattern] = regexEntry{re: re, err: err}
+	// Utilisation (rmp #2201), published on the miss path only: a hit never
+	// changes the size. The gauge write runs under c.mu, which is a leaf: the
+	// metrics backend takes no lock of this package.
+	metrics.SetGauge(metricRegexCacheSize, float64(len(c.entries)))
+	metrics.SetGauge(metricRegexCacheCapacity, float64(c.capacity))
 	c.order = append(c.order, pattern)
 	return re, err
 }

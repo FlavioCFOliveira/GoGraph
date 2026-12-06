@@ -94,9 +94,9 @@ func TestSparse_StringColumnGoesSparseAtHalfFill(t *testing.T) {
 	if len(col.idx) != len(want) {
 		t.Fatalf("sparse idx length = %d, want %d present entries", len(col.idx), len(want))
 	}
-	if len(col.str) != len(want) {
+	if len(col.strs()) != len(want) {
 		t.Fatalf("sparse string backing holds %d headers, want only the %d present (no absent-slot headers)",
-			len(col.str), len(want))
+			len(col.strs()), len(want))
 	}
 	// idx must be strictly ascending and in range.
 	assertIdxInvariant(t, col)
@@ -183,7 +183,7 @@ func TestSparse_BoolNeverSparse(t *testing.T) {
 	if col.sparse {
 		t.Fatalf("bool column must never be sparse (break-even ~0.06)")
 	}
-	if col.nums == nil {
+	if col.nums() == nil {
 		t.Fatalf("bool column must keep its bit-packed backing")
 	}
 	if v, ok := block.get(key, 0); !ok {
@@ -373,7 +373,7 @@ func runSparseOracle(t *testing.T, seed int64) {
 		case 3:
 			return StringValue(fmt.Sprintf("s%d", rng.Intn(4)))
 		default:
-			return StringValue(epochDayToString(int32(18000 + rng.Intn(5))))
+			return dateVal((int32(18000 + rng.Intn(5))))
 		}
 	}
 
@@ -505,15 +505,15 @@ func assertIdxInvariant(t *testing.T, col *edgePropColumn) {
 func sparseBackingLen(col *edgePropColumn) int {
 	switch col.kind {
 	case PropInt64:
-		return len(col.nums)
+		return len(col.nums())
 	case PropFloat64:
-		return len(col.nums)
+		return len(col.nums())
 	case dateKind:
-		return len(col.days)
+		return len(col.days())
 	case PropString:
-		return len(col.str)
+		return len(col.strs())
 	default:
-		return len(col.boxed)
+		return len(col.boxed())
 	}
 }
 

@@ -204,7 +204,6 @@ const (
 	sideAdjClaim                        // A: node id
 	sideEdgeOverflow                    // A, B: pair
 	sideHandleLabels                    // A, B: pair; C: handle
-	sideHandleProps                     // A, B: pair; C: handle
 	sideInstanceLabels                  // A, B: pair; C: ordinal
 	sideInstanceProps                   // A, B: pair; C: ordinal
 )
@@ -230,7 +229,7 @@ func (g *Graph[N, W]) withdrawAbortedWrites(writes []mvcc.SideWrite) int {
 	}
 	var (
 		labels, props, life, overflow int
-		hLabels, hProps, iLabels      int
+		hLabels, iLabels              int
 		iProps                        int
 		lifeIDs, claimIDs             []graph.NodeID
 	)
@@ -274,11 +273,6 @@ func (g *Graph[N, W]) withdrawAbortedWrites(writes []mvcc.SideWrite) int {
 			sh.mu.Lock()
 			hLabels += g.withdrawAbortedHandleLabelLocked(sh, edgeHandleKey{pair: pair, handle: w.C})
 			sh.mu.Unlock()
-		case sideHandleProps:
-			sh := g.edgeHandlePropShardFor(pair)
-			sh.mu.Lock()
-			hProps += g.withdrawAbortedHandlePropLocked(sh, edgeHandleKey{pair: pair, handle: w.C})
-			sh.mu.Unlock()
 		case sideInstanceLabels:
 			sh := g.edgeInstanceLabelShardFor(pair)
 			sh.mu.Lock()
@@ -303,9 +297,6 @@ func (g *Graph[N, W]) withdrawAbortedWrites(writes []mvcc.SideWrite) int {
 	if hLabels > 0 {
 		g.edgeHandleLabelVersionActive.Add(-int64(hLabels))
 	}
-	if hProps > 0 {
-		g.edgeHandlePropVersionActive.Add(-int64(hProps))
-	}
 	if iLabels > 0 {
 		g.edgeInstanceLabelVersionActive.Add(-int64(iLabels))
 	}
@@ -318,7 +309,7 @@ func (g *Graph[N, W]) withdrawAbortedWrites(writes []mvcc.SideWrite) int {
 	if len(claimIDs) > 0 {
 		g.adjVer.clearAbortedOf(claimIDs)
 	}
-	return labels + props + life + overflow + hLabels + hProps + iLabels + iProps
+	return labels + props + life + overflow + hLabels + iLabels + iProps
 }
 
 // countSideStores counts the entries of writes in the node-life and the
@@ -505,44 +496,39 @@ func (g *Graph[N, W]) withdrawAbortedSides() int {
 	}
 	if g.edgeHandleLabelVersionActive.Load() != 0 {
 		n := 0
-		for i := range g.edgeHandleLabelShards {
-			sh := &g.edgeHandleLabelShards[i]
-			sh.mu.Lock()
-			n += g.withdrawAbortedHandleLabelsLocked(sh)
-			sh.mu.Unlock()
+		if st := g.edgeInst.Load(); st != nil {
+			for i := range st.handles {
+				sh := &st.handles[i]
+				sh.mu.Lock()
+				n += g.withdrawAbortedHandleLabelsLocked(sh)
+				sh.mu.Unlock()
+			}
 		}
 		g.edgeHandleLabelVersionActive.Add(-int64(n))
 		freed += n
 	}
-	if g.edgeHandlePropVersionActive.Load() != 0 {
-		n := 0
-		for i := range g.edgeHandlePropShards {
-			sh := &g.edgeHandlePropShards[i]
-			sh.mu.Lock()
-			n += g.withdrawAbortedHandlePropsLocked(sh)
-			sh.mu.Unlock()
-		}
-		g.edgeHandlePropVersionActive.Add(-int64(n))
-		freed += n
-	}
 	if g.edgeInstanceLabelVersionActive.Load() != 0 {
 		n := 0
-		for i := range g.edgeInstanceLabelShards {
-			sh := &g.edgeInstanceLabelShards[i]
-			sh.mu.Lock()
-			n += g.withdrawAbortedInstanceLabelsLocked(sh)
-			sh.mu.Unlock()
+		if st := g.edgeInst.Load(); st != nil {
+			for i := range st.labels {
+				sh := &st.labels[i]
+				sh.mu.Lock()
+				n += g.withdrawAbortedInstanceLabelsLocked(sh)
+				sh.mu.Unlock()
+			}
 		}
 		g.edgeInstanceLabelVersionActive.Add(-int64(n))
 		freed += n
 	}
 	if g.edgeInstancePropVersionActive.Load() != 0 {
 		n := 0
-		for i := range g.edgeInstancePropShards {
-			sh := &g.edgeInstancePropShards[i]
-			sh.mu.Lock()
-			n += g.withdrawAbortedInstancePropsLocked(sh)
-			sh.mu.Unlock()
+		if st := g.edgeInst.Load(); st != nil {
+			for i := range st.props {
+				sh := &st.props[i]
+				sh.mu.Lock()
+				n += g.withdrawAbortedInstancePropsLocked(sh)
+				sh.mu.Unlock()
+			}
 		}
 		g.edgeInstancePropVersionActive.Add(-int64(n))
 		freed += n
@@ -607,7 +593,7 @@ func (g *Graph[N, W]) reclaimAbortedLabelsLocked(sh *nodeLabelShard, id graph.No
 	if clean.len() == 0 {
 		delete(sh.m, id)
 	} else {
-		sh.m[id] = clean
+		sh.setBag(id, clean)
 	}
 	// THE LABEL INDEX. A label the aborted transaction ADDED went into the bitmap
 	// immediately — only REMOVALS are deferred — so withdrawing it from the bag
@@ -663,7 +649,7 @@ func (g *Graph[N, W]) reclaimAbortedPropsLocked(sh *nodePropShard, id graph.Node
 	if clean.len() == 0 {
 		delete(sh.m, id)
 	} else {
-		sh.m[id] = clean
+		sh.setBag(id, clean)
 	}
 	return freed
 }

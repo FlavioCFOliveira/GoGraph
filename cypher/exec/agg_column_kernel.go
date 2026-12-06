@@ -359,11 +359,16 @@ func (k *minMaxKernel) betterI(candidate, best int64) bool {
 }
 
 // betterV reports whether candidate improves on best under [expr.Compare] (the
-// openCypher total order, NaN last), mirroring MinAgg (Compare(v,min) < 0) / MaxAgg
-// (Compare(v,max) > 0). It is used whenever a float or non-numeric operand is
-// involved so float/NaN and cross-type ordering is never reimplemented.
+// openCypher total order, NaN last), mirroring MinAgg / MaxAgg: strictly better,
+// or Compare-equal and canonically first ([canonicalBefore], rmp #2124), so an
+// int/float tie keeps the integer whichever arrived first. It is used whenever a
+// float or non-numeric operand is involved so float/NaN and cross-type ordering
+// is never reimplemented.
 func (k *minMaxKernel) betterV(candidate, best expr.Value) bool {
 	c := expr.Compare(candidate, best)
+	if c == 0 {
+		return canonicalBefore(candidate, best)
+	}
 	if k.isMax {
 		return c > 0
 	}

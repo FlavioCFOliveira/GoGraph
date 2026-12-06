@@ -30,17 +30,18 @@ package lpg
 //
 // # Stores
 //
-// edgeHandleLabelShards / edgeHandlePropShards key per-CREATE label and
-// property sets by (edgeKey, handle). They mirror the (edgeKey, idx)
-// instance stores in edge_instance_labels.go / edge_instance_props.go; the
-// handle stores are the authoritative per-instance surface.
+// edgeHandleLabelShards key per-CREATE relationship-type sets by (edgeKey,
+// handle). A relationship's PROPERTIES have no per-handle store: they are the
+// cells of its slot in the source node's columnar block (rmp #3137), read and
+// written through edge_handle_slot.go.
 //
 // # Concurrency
 //
-// All stores are sharded by the src endpoint NodeID (mod propMapShards),
-// matching every other per-edge metadata map on [Graph]; each shard's
-// mutex serialises only writers landing in the same shard. All exported
-// methods here are safe for concurrent use.
+// The label store is sharded by the src endpoint NodeID (mod propMapShards),
+// matching every other per-edge metadata map on [Graph]; each shard's mutex
+// serialises only writers landing in the same shard. The property cells are
+// read lock-free from the immutable adjacency entry. All exported methods here
+// are safe for concurrent use.
 //
 // # Stage 2 (not in this stage)
 //
@@ -53,11 +54,33 @@ package lpg
 // one space; the per-edge metadata stores key by that Id unchanged.
 
 import (
+	"errors"
 	"sync"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 )
+
+// ErrEdgeHandleNotFound is returned by every live by-handle write of [Graph]
+// and [WriteView] — [Graph.SetEdgePropertyByHandle], [Graph.DelEdgePropertyByHandle],
+// [Graph.SetEdgeLabelByHandle], [Graph.RemoveEdgeInstanceByHandle], their
+// NodeID-keyed duals and their [WriteView] forms — when no adjacency slot of the
+// directed pair carries the handle: the handle is 0 (the no-handle sentinel),
+// an endpoint is unknown to the mapper, the handle was never minted, its
+// relationship was removed, or it belongs to another pair (rmp #3137). A
+// relationship's properties are the cells of its slot, so such a write has
+// nowhere to land; it is refused instead of being dropped in silence.
+//
+// The refused call changes nothing. The returned error wraps
+// ErrEdgeHandleNotFound and names the handle; match it with [errors.Is]. It is
+// NOT retryable: the same call fails again until a relationship with that handle
+// exists on the pair. Inside a transaction the caller decides the outcome, as
+// for any other error a write returns; store/txn refuses the whole commit.
+//
+// The WAL replay of store/recovery does not use the checked writes: a frame
+// naming a missing slot is skipped and counted there, so a store written by an
+// earlier build stays openable.
+var ErrEdgeHandleNotFound = errors.New("lpg: no relationship of the pair carries the edge handle")
 
 // edgeHandleLabelShard holds the per-(src, dst, handle) label sets. The
 // innermost per-handle set is the compact tiered [labelBag] (sprint 221,
@@ -74,33 +97,16 @@ type edgeHandleLabelShard struct {
 	mu sync.Mutex
 }
 
-// edgeHandlePropShard holds the per-(src, dst, handle) property bags. The
-// innermost per-handle bag is the compact tiered [propBag] (sprint 221,
-// #1633), stored by value, so a 1-2-property edge handle pays a small slice
-// instead of a ~300 B Go map.
-type edgeHandlePropShard struct {
-	m map[edgeKey]instMap[uint64, propBag]
-	// v indexes the pre-image chains of the instances a writer has touched.
-	// See [edgeHandleLabelShard].v for why it is keyed by (pair, handle).
-	v  sideVersions[edgeHandleKey, propBag]
-	mu sync.Mutex
-}
-
 // edgeHandleLabelShardFor selects the responsible label shard for k.
 func (g *Graph[N, W]) edgeHandleLabelShardFor(k edgeKey) *edgeHandleLabelShard {
-	return &g.edgeHandleLabelShards[uint64(k.src)&(propMapShards-1)]
+	return &g.edgeInstStores().handles[uint64(k.src)&(propMapShards-1)]
 }
 
-// edgeHandlePropShardFor selects the responsible property shard for k.
-func (g *Graph[N, W]) edgeHandlePropShardFor(k edgeKey) *edgeHandlePropShard {
-	return &g.edgeHandlePropShards[uint64(k.src)&(propMapShards-1)]
-}
-
-// AnyEdgeHandlePropertyEverWritten reports whether a by-handle edge property
-// has EVER been written to this graph. It is a one-way latch, not a live
-// count: it is set before the first such write becomes visible and is never
-// cleared, so a later delete, transaction abort or vacuum leaves it true even
-// though the store is empty again.
+// AnyEdgeHandlePropertyEverWritten reports whether an edge property has EVER
+// been written to this graph, through any surface. It is a one-way latch, not a
+// live count: it is set before the first such write becomes visible and is
+// never cleared, so a later delete, transaction abort or vacuum leaves it true
+// even though no property remains.
 //
 // It answers exactly one question — "can [Graph.EdgePropertiesByHandle] and
 // its variants possibly return anything?" — so a caller whose only use for the
@@ -109,10 +115,11 @@ func (g *Graph[N, W]) edgeHandlePropShardFor(k edgeKey) *edgeHandlePropShard {
 // presence, so it must never be used to report that a property EXISTS. Read it
 // with that asymmetry in mind: false is exact, true is conservative.
 //
-// The intended use is a probe skip on a graph populated through the Go API
-// ([Graph.AddEdgeH] plus [Graph.SetEdgeProperty]), which stamps a handle but
-// records properties in the per-pair store only, so the by-handle store stays
-// empty for the process lifetime (rmp #2387).
+// A relationship's properties are the cells of its adjacency slot (rmp #3137),
+// which the per-pair writers ([Graph.SetEdgeProperty], the fused append, the
+// snapshot restore) fill as well as the by-handle ones, so every edge-property
+// writer latches it. It stays false only on a graph that has never held an edge
+// property (rmp #2387).
 //
 // AnyEdgeHandlePropertyEverWritten is safe for concurrent use and takes no
 // lock.
@@ -220,8 +227,10 @@ func (g *Graph[N, W]) HasEdgeHandleLabelRecordByIDAsOf(srcID, dstID graph.NodeID
 }
 
 // SetEdgeLabelByHandle attaches name to the directed edge identified by
-// the stable handle on the (src, dst) pair. No-op when handle is 0 (the
-// no-handle sentinel) or when either endpoint is unknown to the mapper.
+// the stable handle on the (src, dst) pair. It refuses with an error wrapping
+// [ErrEdgeHandleNotFound], changing nothing, when no slot of src towards dst
+// carries handle: handle 0 (the no-handle sentinel), an endpoint unknown to the
+// mapper, or a handle of no relationship of the pair.
 //
 // SetEdgeLabelByHandle is safe for concurrent use.//
 // It refuses a relationship type longer than [MaxTokenLen] bytes with an error wrapping
@@ -233,6 +242,9 @@ func (g *Graph[N, W]) HasEdgeHandleLabelRecordByIDAsOf(srcID, dstID graph.NodeID
 // transaction holds an uncommitted write on the instance's per-handle types. The refusal is retryable. See
 // [ErrDirectWriteConflict].
 func (g *Graph[N, W]) SetEdgeLabelByHandle(src, dst N, handle uint64, name string) error {
+	if err := g.refuseIndexedRawEdgeWrite(); err != nil {
+		return err
+	}
 	if err := CheckToken("relationship type", name); err != nil {
 		return err
 	}
@@ -241,19 +253,31 @@ func (g *Graph[N, W]) SetEdgeLabelByHandle(src, dst N, handle uint64, name strin
 
 // setEdgeLabelByHandleInfo is [Graph.SetEdgeLabelByHandle] inside write transaction tx; tx is
 // nil only on a graph whose versioning substrate is disarmed. See [writeCtx].
+//
+// It refuses with an error wrapping [ErrEdgeHandleNotFound], changing nothing,
+// when no slot of src towards dst carries handle; see [Graph.requireEdgeSlot].
 func (g *Graph[N, W]) setEdgeLabelByHandleInfo(src, dst N, handle uint64, name string, tx *writeCtx) error {
 	if err := CheckToken("relationship type", name); err != nil {
 		return err
 	}
+	srcID, okS := g.adj.Mapper().Lookup(src)
+	dstID, okD := g.adj.Mapper().Lookup(dst)
+	if !okS || !okD {
+		return edgeHandleNotFound(handle)
+	}
+	if err := g.requireEdgeSlot(srcID, dstID, handle, tx); err != nil {
+		return err
+	}
+	return g.setEdgeLabelByHandleRaw(srcID, dstID, handle, name, tx)
+}
+
+// setEdgeLabelByHandleRaw records name for handle on the directed pair (srcID,
+// dstID) inside tx WITHOUT testing that a slot carries handle. It is the body of
+// [Graph.setEdgeLabelByHandleInfo] once the slot test has passed, and the WAL
+// replay primitive ([Graph.replayEdgeLabelByHandle]), which must keep accepting
+// a frame for a handle no slot carries, as the build that wrote the frame did.
+func (g *Graph[N, W]) setEdgeLabelByHandleRaw(srcID, dstID graph.NodeID, handle uint64, name string, tx *writeCtx) error {
 	if handle == 0 {
-		return nil
-	}
-	srcID, ok := g.adj.Mapper().Lookup(src)
-	if !ok {
-		return nil
-	}
-	dstID, ok := g.adj.Mapper().Lookup(dst)
-	if !ok {
 		return nil
 	}
 	lid := g.reg.intern(name)
@@ -361,8 +385,11 @@ func (g *Graph[N, W]) EdgeLabelsByHandleAsOf(src, dst N, handle uint64, snap *Sn
 }
 
 // SetEdgePropertyByHandle records key=value for the edge identified by
-// handle on the (src, dst) pair. No-op when handle is 0 or when either
-// endpoint is unknown to the mapper. Returns any error returned by the
+// handle on the (src, dst) pair: it writes the cell of that relationship's
+// adjacency slot and no other (rmp #3137). It refuses with an error wrapping
+// [ErrEdgeHandleNotFound], changing nothing, when no slot of src towards dst
+// carries handle: handle 0, an endpoint unknown to the mapper, or a handle of
+// no relationship of the pair. Returns any error returned by the
 // installed [SchemaValidator]; when the validator rejects the write the
 // graph state is left unchanged.
 //
@@ -372,9 +399,13 @@ func (g *Graph[N, W]) EdgeLabelsByHandleAsOf(src, dst N, handle uint64, snap *Sn
 //
 // It runs as a single-operation transaction (rmp #2947): it refuses with an
 // error wrapping [ErrDirectWriteConflict], and changes nothing, while another
-// transaction holds an uncommitted write on the instance's per-handle properties. The refusal is retryable. See
-// [ErrDirectWriteConflict].
+// transaction holds an uncommitted write on src's adjacency entry: the write
+// rebuilds that entry, so its unit of conflict is the source node. The refusal
+// is retryable. See [ErrDirectWriteConflict].
 func (g *Graph[N, W]) SetEdgePropertyByHandle(src, dst N, handle uint64, key string, value PropertyValue) error {
+	if err := g.refuseIndexedRawEdgeWrite(); err != nil {
+		return err
+	}
 	if err := CheckToken("property key", key); err != nil {
 		return err
 	}
@@ -394,53 +425,23 @@ func (g *Graph[N, W]) setEdgePropertyByHandleInfo(src, dst N, handle uint64, key
 			return err
 		}
 	}
-	if handle == 0 {
-		return nil
+	srcID, okS := g.adj.Mapper().Lookup(src)
+	dstID, okD := g.adj.Mapper().Lookup(dst)
+	if !okS || !okD {
+		return edgeHandleNotFound(handle)
 	}
-	srcID, ok := g.adj.Mapper().Lookup(src)
-	if !ok {
-		return nil
-	}
-	dstID, ok := g.adj.Mapper().Lookup(dst)
-	if !ok {
-		return nil
-	}
-	pid := g.pkeys.intern(key)
-	k := edgeKey{src: srcID, dst: dstID}
-	// Latch BEFORE the lock, so the store is ordered ahead of any state this
-	// write makes visible; see [Graph.anyHandleProp]. Latching here rather than
-	// after the write means a refused write (a validator rejection above, or a
-	// conflict below) can leave the latch conservatively true, which costs a
-	// probe and never a lost read.
-	g.anyHandleProp.Store(true)
-	sh := g.edgeHandlePropShardFor(k)
-	sh.mu.Lock()
-	defer sh.mu.Unlock()
-	if sh.m == nil {
-		sh.m = make(map[edgeKey]instMap[uint64, propBag])
-	}
-	// Both the instMap and the propBag inside it are stored BY VALUE: mutate
-	// local copies and write both back under the shard lock. Each write-back is
-	// load-bearing — set may grow or promote either tier.
-	im := sh.m[k]
-	bag, _ := im.get(handle)
-	if !g.pushHandlePropVersion(sh, k, handle, tx) {
-		return nil
-	}
-	bag.set(pid, value)
-	im.set(handle, bag)
-	sh.m[k] = im
-	return nil
+	return g.setEdgePropertyBySlot(srcID, dstID, handle, g.pkeys.intern(key), value, tx)
 }
 
-// EdgePropertiesByHandle returns the property map recorded for the edge
-// identified by handle on the (src, dst) pair. Returns nil when handle is
-// 0, the handle was never written, or either endpoint is unknown.
+// EdgePropertiesByHandle returns the property map of the edge identified by
+// handle on the (src, dst) pair: the cells of that relationship's adjacency
+// slot (rmp #3137). Returns nil when handle is 0, either endpoint is unknown,
+// no slot of src towards dst carries handle, or the relationship carries no
+// property. The map is freshly allocated and owned by the caller.
 //
-// Like the (src, dst, idx) instance stores, this handle store is guarded
-// by its own per-shard mutex and is only per-operation atomic: it is NOT
-// cross-store consistent with [Graph.EdgeCreateCount],
-// [Graph.EdgeLabelsByHandle], or the adjacency layer outside a
+// The cells are read from one immutable adjacency entry, so the map is
+// consistent with that entry's topology; it is NOT cross-store consistent
+// with [Graph.EdgeCreateCount] or [Graph.EdgeLabelsByHandle] outside a
 // transaction barrier. To read a consistent cross-store view, take a
 // snapshot with [Graph.BeginRead] and resolve every correlated read
 // through the [ReadView] that [Graph.ReadAt] returns, releasing it with
@@ -625,22 +626,19 @@ func (g *Graph[N, W]) AppendEdgeHandlesAsOf(src, dst N, buf []uint64, s *Snapsho
 	return buf
 }
 
-// DelEdgePropertyByHandle removes exactly key from the property bag of the
-// edge identified by handle on the (src, dst) pair, leaving every other
-// property of that handle — and every sibling handle on the same pair —
-// untouched. No-op when handle is 0 (the no-handle sentinel), when either
-// endpoint is unknown to the mapper, when no handle store exists for the
-// pair, or when the handle never carried key. When the removal empties the
-// handle's bag the inner byHandle[handle] entry is pruned, and when that
-// leaves the pair with no handles the outer sh.m[k] entry is pruned too,
-// mirroring the pruning [Graph.RemoveEdgeInstanceByHandle] performs.
+// DelEdgePropertyByHandle removes exactly key from the edge identified by
+// handle on the (src, dst) pair — the cell of that relationship's adjacency
+// slot — leaving every other property of that relationship, and every sibling
+// slot of the same pair, untouched. It is a no-op that takes no claim when the
+// relationship does not carry key. It refuses with an error wrapping
+// [ErrEdgeHandleNotFound], changing nothing, when no slot of src towards dst
+// carries handle: handle 0 (the no-handle sentinel), an endpoint unknown to
+// the mapper, or a handle of no relationship of the pair.
 //
 // It is the single-key analogue of [Graph.RemoveEdgeInstanceByHandle] (which
 // drops ALL of a handle's labels and properties): a Cypher REMOVE r.x or
 // SET r.x = null on one parallel edge must delete only x from that one
-// instance, not the whole instance. The per-pair coalesced store is mutated
-// separately by the caller (dual-write); this method only touches the
-// handle-keyed per-instance store.
+// instance, not the whole instance.
 //
 // DelEdgePropertyByHandle is safe for concurrent use.//
 // It refuses a property key longer than [MaxTokenLen] bytes with an error wrapping
@@ -650,167 +648,130 @@ func (g *Graph[N, W]) AppendEdgeHandlesAsOf(src, dst N, buf []uint64, s *Snapsho
 //
 // It runs as a single-operation transaction (rmp #2947): it refuses with an
 // error wrapping [ErrDirectWriteConflict], and changes nothing, while another
-// transaction holds an uncommitted write on the instance's per-handle properties. The refusal is retryable. See
-// [ErrDirectWriteConflict].
+// transaction holds an uncommitted write on src's adjacency entry. The refusal
+// is retryable. See [ErrDirectWriteConflict].
 func (g *Graph[N, W]) DelEdgePropertyByHandle(src, dst N, handle uint64, key string) error {
+	if err := g.refuseIndexedRawEdgeWrite(); err != nil {
+		return err
+	}
 	if err := CheckToken("property key", key); err != nil {
 		return err
 	}
 	return g.direct(func(tx *writeCtx) error {
-		g.delEdgePropertyByHandleInfo(src, dst, handle, key, tx)
-		return nil
+		return g.delEdgePropertyByHandleInfo(src, dst, handle, key, tx)
 	})
 }
 
 // delEdgePropertyByHandleInfo is [Graph.DelEdgePropertyByHandle] with an explicit write transaction; tx is
 // nil for a direct Go-API mutation, which is committed the instant it is made
 // and takes no conflict check. See [writeCtx].
-func (g *Graph[N, W]) delEdgePropertyByHandleInfo(src, dst N, handle uint64, key string, tx *writeCtx) {
-	if handle == 0 {
-		return
+//
+// It returns an error wrapping [ErrEdgeHandleNotFound] when no slot carries
+// handle, and nil otherwise: a conflict refusal is recorded on tx.
+func (g *Graph[N, W]) delEdgePropertyByHandleInfo(src, dst N, handle uint64, key string, tx *writeCtx) error {
+	srcID, okS := g.adj.Mapper().Lookup(src)
+	dstID, okD := g.adj.Mapper().Lookup(dst)
+	if !okS || !okD {
+		return edgeHandleNotFound(handle)
 	}
-	srcID, ok := g.adj.Mapper().Lookup(src)
-	if !ok {
-		return
-	}
-	dstID, ok := g.adj.Mapper().Lookup(dst)
-	if !ok {
-		return
-	}
-	pid, ok := g.pkeys.Lookup(key)
-	if !ok {
-		// The key was never interned, so no handle can carry it.
-		return
-	}
-	k := edgeKey{src: srcID, dst: dstID}
-	sh := g.edgeHandlePropShardFor(k)
-	sh.mu.Lock()
-	defer sh.mu.Unlock()
-	// A missing map entry reads as the zero instMap, whose get reports no record.
-	im := sh.m[k]
-	bag, ok := im.get(handle)
-	if !ok {
-		// No bag to change is still a write to conflict-test (rmp #2943).
-		g.checkHandlePropConflict(sh, k, handle, tx)
-		return
-	}
-	if !bag.has(pid) {
-		// A bag without the key is nothing to change either, so it takes the same
-		// test and pushes no version (rmp #3009): a version here is a write, which
-		// refused a peer writing another key of this instance and made the durable
-		// path log a removal of nothing. The stored bag may be showing a peer's
-		// uncommitted removal, or a commit tx cannot see; either pushed to this
-		// instance's version chain, whose head the test reads, so such a peer still
-		// refuses tx exactly as the version push would have.
-		g.checkHandlePropConflict(sh, k, handle, tx)
-		return
-	}
-	// Both tiers are stored by value: mutate local copies and either write them
-	// back or drop the entry when the removal emptied it.
-	if !g.pushHandlePropVersion(sh, k, handle, tx) {
-		return
-	}
-	if bag.del(pid) {
-		im.del(handle)
-		if im.len() == 0 {
-			delete(sh.m, k)
-		} else {
-			sh.m[k] = im
-		}
-		return
-	}
-	im.set(handle, bag)
-	sh.m[k] = im
+	return g.delEdgePropertyByHandleIDInfo(srcID, dstID, handle, key, tx)
 }
 
-// RemoveEdgeInstanceByHandle discards every per-handle label and property
-// for (src, dst) at handle so subsequent reads (EdgeLabelsByHandle /
-// EdgePropertiesByHandle) return empty. The handle-keyed analogue of
-// [Graph.RemoveEdgeInstance]; used by DELETE to drop one logical edge
-// while leaving sibling handles untouched. No-op when handle is 0.
+// RemoveEdgeInstanceByHandle discards every per-handle label and every
+// property of (src, dst) at handle, so subsequent reads (EdgeLabelsByHandle /
+// EdgePropertiesByHandle) return empty, while the relationship's adjacency slot
+// stays. The handle-keyed analogue of [Graph.RemoveEdgeInstance]; sibling
+// handles are untouched. It refuses with an error wrapping
+// [ErrEdgeHandleNotFound], changing nothing, when no slot of src towards dst
+// carries handle: handle 0 (the no-handle sentinel), an endpoint unknown to the
+// mapper, or a handle of no relationship of the pair.
 //
 // RemoveEdgeInstanceByHandle is safe for concurrent use.
 //
 // It runs as a single-operation transaction (rmp #2947): it refuses with an
 // error wrapping [ErrDirectWriteConflict], and changes nothing, while another
-// transaction holds an uncommitted write on the instance's per-handle records.
-// The refusal is retryable. See [ErrDirectWriteConflict].
+// transaction holds an uncommitted write on the instance's per-handle types or,
+// when the relationship carries a property, on src's adjacency entry. The
+// refusal is retryable. See [ErrDirectWriteConflict].
 //
 // The error return is a breaking change: RemoveEdgeInstanceByHandle used to
 // return nothing.
 func (g *Graph[N, W]) RemoveEdgeInstanceByHandle(src, dst N, handle uint64) error {
+	if err := g.refuseIndexedRawEdgeWrite(); err != nil {
+		return err
+	}
 	return g.direct(func(tx *writeCtx) error {
-		g.removeEdgeInstanceByHandleInfo(src, dst, handle, tx)
-		return nil
+		return g.removeEdgeInstanceByHandleInfo(src, dst, handle, tx)
 	})
 }
 
 // removeEdgeInstanceByHandleInfo is [Graph.RemoveEdgeInstanceByHandle] inside
 // write transaction tx; tx is nil only on a graph whose versioning substrate is disarmed. See [writeCtx].
-func (g *Graph[N, W]) removeEdgeInstanceByHandleInfo(src, dst N, handle uint64, tx *writeCtx) {
+//
+// It returns an error wrapping [ErrEdgeHandleNotFound], before any state
+// changes, when no slot carries handle, and nil otherwise: a conflict refusal
+// is recorded on tx.
+func (g *Graph[N, W]) removeEdgeInstanceByHandleInfo(src, dst N, handle uint64, tx *writeCtx) error {
+	srcID, okS := g.adj.Mapper().Lookup(src)
+	dstID, okD := g.adj.Mapper().Lookup(dst)
+	if !okS || !okD {
+		return edgeHandleNotFound(handle)
+	}
+	if err := g.requireEdgeSlot(srcID, dstID, handle, tx); err != nil {
+		return err
+	}
+	g.removeEdgeInstanceByHandleRaw(srcID, dstID, handle, tx)
+	return nil
+}
+
+// removeEdgeInstanceByHandleRaw drops handle's relationship types and clears
+// its slot's properties on the directed pair (srcID, dstID) inside tx, WITHOUT
+// testing that a slot carries handle: with none, the types are still dropped
+// and the property clear changes nothing. It serves the removal of a slot
+// ([Graph.removeArcInfo], which has located it) and the WAL replay
+// ([Graph.replayRemoveEdgeInstanceByHandle]), which must keep the behaviour of
+// the build that wrote the frame.
+func (g *Graph[N, W]) removeEdgeInstanceByHandleRaw(srcID, dstID graph.NodeID, handle uint64, tx *writeCtx) {
 	if handle == 0 {
 		return
 	}
-	srcID, ok := g.adj.Mapper().Lookup(src)
-	if !ok {
+	g.dropHandleLabelRecord(edgeKey{src: srcID, dst: dstID}, handle, tx)
+	if tx.doomed() {
 		return
 	}
-	dstID, ok := g.adj.Mapper().Lookup(dst)
-	if !ok {
-		return
-	}
-	g.dropHandleRecords(edgeKey{src: srcID, dst: dstID}, handle, tx)
+	g.clearEdgePropertiesBySlot(srcID, dstID, handle, tx)
 }
 
-// dropHandleRecords removes handle's labels and properties stored under the
-// directed pair k, recording a version on each store it changes so a concurrent
-// snapshot and a rollback both see the pre-image. A store holding any record for
-// the pair is versioned even when handle carries none.
-func (g *Graph[N, W]) dropHandleRecords(k edgeKey, handle uint64, tx *writeCtx) {
+// dropHandleLabelRecord removes handle's relationship types stored under the
+// directed pair k, recording a version so a concurrent snapshot and a rollback
+// both see the pre-image. A store holding any record for the pair is versioned
+// even when handle carries none.
+//
+// It does not touch the relationship's properties: they are the cells of its
+// slot, which a slot removal drops with the slot ([Graph.removeArcInfo]) and
+// [Graph.clearEdgePropertiesBySlot] clears while the slot stays.
+func (g *Graph[N, W]) dropHandleLabelRecord(k edgeKey, handle uint64, tx *writeCtx) {
 	key := edgeHandleKey{pair: k, handle: handle}
-	{
-		sh := g.edgeHandleLabelShardFor(k)
-		sh.mu.Lock()
-		// EVERY removal tests the record's head before deciding from the present
-		// map that there is nothing to drop: a peer's uncommitted removal makes
-		// the record look absent, and its rollback would restore it under this
-		// removal (rmp #2947; for every transaction since ACID audit round 6,
-		// finding C1).
-		if head := sh.v.headStamp(key); tx.conflicts(head) {
-			_ = tx.conflictErr(mvcc.StoreEdgeTypesHandle, head)
-			sh.mu.Unlock()
-			return
-		}
-		if im, ok := sh.m[k]; ok {
-			if g.pushHandleLabelVersion(sh, k, handle, tx) {
-				im.del(handle)
-				if im.len() == 0 {
-					delete(sh.m, k)
-				} else {
-					sh.m[k] = im
-				}
-			}
-		}
-		sh.mu.Unlock()
+	sh := g.edgeHandleLabelShardFor(k)
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	// EVERY removal tests the record's head before deciding from the present
+	// map that there is nothing to drop: a peer's uncommitted removal makes
+	// the record look absent, and its rollback would restore it under this
+	// removal (rmp #2947; for every transaction since ACID audit round 6,
+	// finding C1).
+	if head := sh.v.headStamp(key); tx.conflicts(head) {
+		_ = tx.conflictErr(mvcc.StoreEdgeTypesHandle, head)
+		return
 	}
-	{
-		sh := g.edgeHandlePropShardFor(k)
-		sh.mu.Lock()
-		if head := sh.v.headStamp(key); tx.conflicts(head) {
-			_ = tx.conflictErr(mvcc.StoreEdgePropsHandle, head)
-			sh.mu.Unlock()
-			return
-		}
-		if im, ok := sh.m[k]; ok {
-			if g.pushHandlePropVersion(sh, k, handle, tx) {
-				im.del(handle)
-				if im.len() == 0 {
-					delete(sh.m, k)
-				} else {
-					sh.m[k] = im
-				}
+	if im, ok := sh.m[k]; ok {
+		if g.pushHandleLabelVersion(sh, k, handle, tx) {
+			im.del(handle)
+			if im.len() == 0 {
+				delete(sh.m, k)
+			} else {
+				sh.m[k] = im
 			}
 		}
-		sh.mu.Unlock()
 	}
 }

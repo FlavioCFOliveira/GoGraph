@@ -45,9 +45,10 @@ const (
 	// the de-authorised connection. The CWE-306 gate must refuse it.
 	AbuseLogoffThenRun
 	// AbuseCommitAfterLogoff authenticates, opens an explicit transaction with a
-	// write in it, sends LOGOFF (legal from TX_READY, and it leaves the session in
-	// TX_READY but unauthenticated), then sends COMMIT. The transaction-finalising
-	// gate must refuse it, so the write never becomes durable.
+	// write in it, sends LOGOFF and, if the server accepted it, COMMIT. LOGOFF is
+	// legal only in READY (Bolt 5.1, rmp #3188), so the server must refuse it with
+	// a FAILURE, roll the transaction back and close the connection; the write
+	// never becomes durable.
 	AbuseCommitAfterLogoff
 	// AbuseBadCredentials presents a WRONG password on the authenticating message
 	// and then attempts a write. It is the one family that needs a server whose
@@ -550,10 +551,17 @@ func (a BoltAbuser) abuseCommitAfterLogoff(conn *SimConn, out *AbuseOutcome) {
 	} else if _, ok := term.(*proto.Success); !ok {
 		return
 	}
-	if logoffResp, logoffErr := a.exchange(cr, cw, &proto.Logoff{}); logoffErr != nil {
+	// Since rmp #3188 LOGOFF outside READY is "a FAILURE followed by immediate
+	// closure of the connection" (Bolt 5.1): the refusal lands on the LOGOFF, so
+	// that is the response classified, and the COMMIT is sent only if the server
+	// wrongly accepted the LOGOFF.
+	logoffResp, logoffErr := a.exchange(cr, cw, &proto.Logoff{})
+	if logoffErr != nil {
 		classifyClose(logoffErr, out)
 		return
-	} else if _, ok := logoffResp.(*proto.Success); !ok {
+	}
+	if _, ok := logoffResp.(*proto.Success); !ok {
+		classifyAbuseResponse(logoffResp, out)
 		return
 	}
 	resp, err := a.exchange(cr, cw, &proto.Commit{})

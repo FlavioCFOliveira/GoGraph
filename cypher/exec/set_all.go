@@ -7,7 +7,7 @@ package exec
 //   - Another bound entity (node or relationship): every property is copied
 //     from the source to the target.
 //   - A literal map: every key/value pair from the map is written to the
-//     target. The map is parsed by [parsePropLiteral].
+//     target. The map is resolved by [propMapWithNulls].
 //   - A query parameter: the parameter must resolve to a map; each key/value
 //     pair is written to the target.
 //
@@ -35,6 +35,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index"
@@ -77,9 +78,9 @@ type SetAllProperties struct {
 	exprEvalFn ExprValueEvalFn
 
 	entityVar  string
-	sourceVar  string // bound entity copy source; empty when not used
-	mapLiteral string // literal map text; empty when not used
-	paramName  string // parameter name (without `$`); empty when not used
+	sourceVar  string          // bound entity copy source; empty when not used
+	mapLiteral *ast.MapLiteral // parsed literal map; nil when not used
+	paramName  string          // parameter name (without `$`); empty when not used
 
 	// parsedMap caches the parse of mapLiteral or the param resolution at
 	// construction / WithParams.
@@ -131,10 +132,12 @@ func NewSetAllPropertiesFromEntity(
 }
 
 // NewSetAllPropertiesFromMap creates a SetAllProperties operator writing every
-// key/value pair from mapLiteral to entityVar. mapLiteral is the opaque
-// literal-map string (e.g. `{a: 1, b: "x"}`) produced by the AST printer.
+// key/value pair from mapLiteral to entityVar. mapLiteral is the parsed map
+// literal (e.g. `{a: 1, b: "x"}`); its keys are used verbatim. A nil or empty
+// map writes nothing (and, for `=`, clears the target).
 func NewSetAllPropertiesFromMap(
-	entityVar, mapLiteral string,
+	entityVar string,
+	mapLiteral *ast.MapLiteral,
 	isReplace bool,
 	schema map[string]int,
 	child Operator,
@@ -149,7 +152,7 @@ func NewSetAllPropertiesFromMap(
 		mutator:    mutator,
 	}
 	if err := op.parseMapNow(nil); err != nil {
-		return nil, fmt.Errorf("exec: SetAllProperties: parse map %q: %w", mapLiteral, err)
+		return nil, fmt.Errorf("exec: SetAllProperties: parse map %q: %w", propMapText(mapLiteral), err)
 	}
 	return op, nil
 }
@@ -210,9 +213,9 @@ func (op *SetAllProperties) WithConstraints(reg *ConstraintRegistry, mgr *index.
 // map and for parameter-sourced operators. Returns op for chaining.
 func (op *SetAllProperties) WithParams(params map[string]expr.Value) (*SetAllProperties, error) {
 	op.params = params
-	if op.mapLiteral != "" {
+	if op.mapLiteral != nil {
 		if err := op.parseMapNow(params); err != nil {
-			return nil, fmt.Errorf("exec: SetAllProperties: parse map %q with params: %w", op.mapLiteral, err)
+			return nil, fmt.Errorf("exec: SetAllProperties: parse map %q with params: %w", propMapText(op.mapLiteral), err)
 		}
 	}
 	if op.paramName != "" {
@@ -264,12 +267,12 @@ func (op *SetAllProperties) WithSourceRelCols(rc RelCols) *SetAllProperties {
 	return op
 }
 
-// parseMapNow parses op.mapLiteral with the supplied params and populates
+// parseMapNow resolves op.mapLiteral with the supplied params and populates
 // op.parsedMap together with op.nullKeys. Null values are recorded in
 // nullKeys so the executor can delete the corresponding properties from the
 // target while parsedMap holds only the non-null entries.
 func (op *SetAllProperties) parseMapNow(params map[string]expr.Value) error {
-	props, nulls, err := parseMapWithNulls(op.mapLiteral, params)
+	props, nulls, err := propMapWithNulls(op.mapLiteral, params)
 	if err != nil {
 		return err
 	}
@@ -449,6 +452,11 @@ func (op *SetAllProperties) Next(out *Row) (bool, error) {
 	}
 
 	op.refreshRowEntity(childRow, target)
+	if target.isRel {
+		refreshRelCells(childRow, op.mutator, target.relSrcKey, target.relDstKey, target.relHandle)
+	} else {
+		refreshNodeCells(childRow, op.mutator, target.nodeKey)
+	}
 	*out = childRow
 	return true, nil
 }
@@ -475,17 +483,11 @@ func (op *SetAllProperties) refreshRowEntity(row Row, target entityBinding) {
 		v.Properties = lpgPropsToMapValue(op.mutator.NodeProperties(target.nodeKey))
 		row[colIdx] = v
 	case expr.RelationshipValue:
-		// Route the refresh exactly as reads route: the instance's own by-handle
-		// bag when its stable handle resolves and the bag is non-empty, the
-		// per-pair aggregate otherwise. Refreshing from the aggregate leaked a
-		// parallel TWIN's keys into this row's snapshot (#2502).
-		props := op.mutator.EdgeProperties(target.relSrcKey, target.relDstKey)
-		if target.relHandle != 0 {
-			if bag := op.mutator.EdgePropertiesByHandle(target.relSrcKey, target.relDstKey, target.relHandle); len(bag) > 0 {
-				props = bag
-			}
-		}
-		v.Properties = lpgPropsToMapValue(props)
+		// Route the refresh exactly as reads route: the cells of the instance's
+		// own slot when a slot carries its handle, the per-pair store otherwise
+		// ([relInstanceProps]). Refreshing from the aggregate leaked a parallel
+		// TWIN's keys into this row's snapshot (#2502).
+		v.Properties = lpgPropsToMapValue(relInstanceProps(op.mutator, target.relSrcKey, target.relDstKey, target.relHandle))
 		row[colIdx] = v
 	}
 }
@@ -537,7 +539,7 @@ func (op *SetAllProperties) applyExprValue(target entityBinding, v expr.Value) e
 			return nil
 		}
 		// Since rmp #2317 the value's ID IS the stable handle: carry it so
-		// copyFromSource reads the evaluated instance's own bag, not the
+		// copyFromSource reads the evaluated instance's own slot, not the
 		// per-pair aggregate (#2503).
 		return op.copyFromSource(target, entityBinding{isRel: true, relSrcKey: srcKey, relDstKey: dstKey, relHandle: src.ID})
 	default:
@@ -643,21 +645,16 @@ func (op *SetAllProperties) applyEntityCopy(target entityBinding, row Row) error
 // relationship onto itself is safe. Existing target properties are cleared
 // first for `=` (replace) semantics.
 //
-// A relationship source is read exactly as reads route: the bound instance's
-// own by-handle bag when its stable handle resolves and the bag is non-empty,
-// the per-pair aggregate otherwise. Copying from the aggregate leaked a
+// A relationship source is read exactly as reads route: the cells of the bound
+// instance's own slot when a slot carries its handle, the per-pair store
+// otherwise ([relInstanceProps]). Copying from the aggregate leaked a
 // parallel TWIN's keys into the target — `SET x = r` copied a map that
 // `RETURN properties(r)` never showed (#2503, the source-side sibling of the
 // #2502 refresh routing).
 func (op *SetAllProperties) copyFromSource(target, src entityBinding) error {
 	var sourceProps map[string]lpg.PropertyValue
 	if src.isRel {
-		sourceProps = op.mutator.EdgeProperties(src.relSrcKey, src.relDstKey)
-		if src.relHandle != 0 {
-			if bag := op.mutator.EdgePropertiesByHandle(src.relSrcKey, src.relDstKey, src.relHandle); len(bag) > 0 {
-				sourceProps = bag
-			}
-		}
+		sourceProps = relInstanceProps(op.mutator, src.relSrcKey, src.relDstKey, src.relHandle)
 	} else {
 		sourceProps = op.mutator.NodeProperties(src.nodeKey)
 	}
@@ -737,7 +734,7 @@ func (op *SetAllProperties) clearTarget(target entityBinding) error {
 type txVisiblePropertyEnumerator interface {
 	// NodePropertiesInTx returns n's properties in this transaction's view.
 	NodePropertiesInTx(n string) map[string]lpg.PropertyValue
-	// EdgePropertiesByHandleInTx returns the by-handle bag of one relationship
+	// EdgePropertiesByHandleInTx returns the slot cells of one relationship
 	// instance in this transaction's view.
 	EdgePropertiesByHandleInTx(src, dst string, handle uint64) map[string]lpg.PropertyValue
 }
@@ -772,28 +769,22 @@ func nodeClearKeys(mut GraphMutator, n string) map[string]struct{} {
 }
 
 // relClearKeys returns the set of property keys a whole-entity replace must
-// tear down for the bound relationship: the per-pair aggregate keys plus —
-// when the instance's stable handle is resolved — the keys of that instance's
-// own by-handle bag. The aggregate alone is NOT sufficient: a REMOVE pinned to
-// a parallel twin deletes the pair-level entry while the targeted instance's
-// bag still carries the key, and reads are bag-authoritative — enumerating the
-// aggregate let that key survive `SET r = {…}` (#2502). Shared by
-// [SetAllProperties.clearTarget] and [SetProperty.applyToRelationship].
+// tear down for the bound relationship: the keys of its own slot, or of the
+// per-pair store for a handle-less slot ([relInstanceProps]). The pair
+// aggregate would also name keys only a parallel twin carries (#2502). Shared
+// by [SetAllProperties.clearTarget] and [SetProperty.applyToRelationship].
 //
-// With a resolved handle the instance's bag is also read in THIS transaction's
+// With a resolved handle the instance's slot is also read in THIS transaction's
 // view, for the reason [nodeClearKeys] records (rmp #2943): a peer's
-// uncommitted removal of the instance's only property empties the raw bag, and
+// uncommitted removal of the instance's only property empties the raw read, and
 // a replace that enumerates nothing writes nothing and conflicts with nothing.
 func relClearKeys(mut GraphMutator, srcKey, dstKey string, handle uint64) map[string]struct{} {
-	pair := mut.EdgeProperties(srcKey, dstKey)
-	keys := make(map[string]struct{}, len(pair))
-	for k := range pair {
+	own := relInstanceProps(mut, srcKey, dstKey, handle)
+	keys := make(map[string]struct{}, len(own))
+	for k := range own {
 		keys[k] = struct{}{}
 	}
-	if handle != 0 {
-		for k := range mut.EdgePropertiesByHandle(srcKey, dstKey, handle) {
-			keys[k] = struct{}{}
-		}
+	if relHasSlot(mut, srcKey, dstKey, handle) {
 		if tv, ok := mut.(txVisiblePropertyEnumerator); ok {
 			for k := range tv.EdgePropertiesByHandleInTx(srcKey, dstKey, handle) {
 				keys[k] = struct{}{}
@@ -811,17 +802,11 @@ func relClearKeys(mut GraphMutator, srcKey, dstKey string, handle uint64) map[st
 // error so the enclosing statement rolls back atomically rather than being
 // silently skipped (a partial-commit / silent-data-loss defect). This mirrors
 // setNodePropConstrained in merge_setall.go and the per-property SET path in
-// set.go. For relationships the per-pair write is mirrored to the per-instance
-// by-handle store (#1686).
+// set.go. A relationship write goes to its own slot when a slot carries its
+// handle, and to the per-pair store otherwise ([setRelPropByHandleOrPair]).
 func (op *SetAllProperties) writeOne(target entityBinding, key string, value lpg.PropertyValue) error {
 	if target.isRel {
-		if serr := op.mutator.SetEdgeProperty(target.relSrcKey, target.relDstKey, key, value); serr != nil {
-			return serr
-		}
-		if target.relHandle != 0 {
-			_ = op.mutator.SetEdgePropertyByHandle(target.relSrcKey, target.relDstKey, target.relHandle, key, value)
-		}
-		return nil
+		return setRelPropByHandleOrPair(op.mutator, target.relSrcKey, target.relDstKey, target.relHandle, key, value)
 	}
 	// Released-then-reserved inside SetNodeProperty, at the mutator choke point,
 	// which is also what returns a genuine violation as an error so the enclosing
@@ -833,34 +818,16 @@ func (op *SetAllProperties) writeOne(target entityBinding, key string, value lpg
 }
 
 // deleteOne removes a single property from the target, dispatching to the
-// node or relationship mutator method. For relationships the per-pair removal
-// is mirrored to the per-instance by-handle store (#1686). For node writes
+// node or relationship mutator method. A relationship removal follows the rule
+// of [SetAllProperties.writeOne] ([delRelPropByHandleOrPair]). For node writes
 // with a constraint registry attached, the removed value's UNIQUE reservation
 // is released so the registry stays in sync with the graph.
 func (op *SetAllProperties) deleteOne(target entityBinding, key string) error {
 	if target.isRel {
-		// When the targeted instance's stable handle is resolved and the
-		// mutator implements [relInstancePropRemover], it performs both
-		// removals itself so -properties is gated on that instance's OWN bag
-		// rather than the per-pair aggregate (#2501): a whole-entity replace
-		// teardown must not count a key the targeted parallel instance never
-		// carried. The handle==0 fallback keeps the pairwise path
-		// byte-identical.
-		if m, ok := op.mutator.(relInstancePropRemover); ok && target.relHandle != 0 {
-			if err := m.DelEdgePropertyOnInstance(target.relSrcKey, target.relDstKey, target.relHandle, key); err != nil {
-				return err
-			}
-			return nil
-		}
-		if err := op.mutator.DelEdgeProperty(target.relSrcKey, target.relDstKey, key); err != nil {
-			return err
-		}
-		if target.relHandle != 0 {
-			if err := op.mutator.DelEdgePropertyByHandle(target.relSrcKey, target.relDstKey, target.relHandle, key); err != nil {
-				return err
-			}
-		}
-		return nil
+		// The targeted instance alone; -properties is gated on its own cells
+		// (#2501): a whole-entity replace teardown must not count a key the
+		// targeted parallel instance never carried.
+		return delRelPropByHandleOrPair(op.mutator, target.relSrcKey, target.relDstKey, target.relHandle, key)
 	}
 	// DelNodeProperty releases, at the mutator choke point (rmp #2358).
 	if err := op.mutator.DelNodeProperty(target.nodeKey, key); err != nil {
@@ -915,8 +882,9 @@ func resolveEntityBinding(
 		// Post-projection row: since rmp #2317 the value's ID IS the stable
 		// handle. Leaving it at 0 here degraded a whole-entity SET issued after
 		// a WITH boundary to the pairwise path — the per-pair store changed
-		// while the instance's own bag, which reads route through, kept the
-		// pre-SET map (#2502, the SetAllProperties residual of #2334).
+		// while the instance's own by-handle properties, which reads route
+		// through, kept the pre-SET map (#2502, the SetAllProperties residual
+		// of #2334).
 		// The endpoints are normalised to the stored order (rmp #2945).
 		ent, ok := relValueEntity(mut, v)
 		if !ok {
@@ -926,66 +894,6 @@ func resolveEntityBinding(
 	default:
 		return entityBinding{}, fmt.Errorf("variable %q is not IntegerValue/NodeValue/RelationshipValue (got %T)", varName, row[colIdx])
 	}
-}
-
-// parseMapWithNulls is like [parsePropLiteralWithParams] but reports the keys
-// whose values are explicit nulls separately, so the SetAllProperties operator
-// can implement openCypher's "null in SET map removes the property" semantics.
-//
-// The map source is the opaque literal-map string produced by the AST printer
-// (e.g. `{a: 1, b: null}`). Non-literal expressions are silently skipped, as
-// in [parsePropLiteralWithParams]. An empty map (`{}` or whitespace) yields
-// two empty slices and no error.
-func parseMapWithNulls(s string, params map[string]expr.Value) (props []propLiteral, nullKeys []string, err error) {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return nil, nil, nil
-	}
-	if !strings.HasPrefix(s, "{") || !strings.HasSuffix(s, "}") {
-		return nil, nil, fmt.Errorf("expected map literal enclosed in {}, got %q", s)
-	}
-	inner := strings.TrimSpace(s[1 : len(s)-1])
-	if inner == "" {
-		return nil, nil, nil
-	}
-	parts := splitMapItems(inner)
-	for _, part := range parts {
-		part = strings.TrimSpace(part)
-		colonIdx := strings.Index(part, ":")
-		if colonIdx < 0 {
-			return nil, nil, fmt.Errorf("missing ':' in map item %q", part)
-		}
-		key := strings.TrimSpace(part[:colonIdx])
-		key = strings.Trim(key, "`")
-		valStr := strings.TrimSpace(part[colonIdx+1:])
-
-		// A map, or a list that transitively contains a map, is not a storable
-		// property value (openCypher: property values are primitives or
-		// homogeneous lists of primitives). Reject with InvalidPropertyType
-		// rather than silently dropping the key — matching the single-property
-		// form `SET n.k = {…}` (Set1 [10]).
-		if valueStringIsNonStorable(valStr) {
-			return nil, nil, fmt.Errorf("value for key %q is a map or a list of maps, which cannot be stored as a property: %w", key, ErrNestedPropertyValue)
-		}
-
-		pv, perr := parsePropValueWithParams(valStr, params)
-		if perr != nil {
-			if errors.Is(perr, ErrPropertyValueIsNull) {
-				nullKeys = append(nullKeys, key)
-				continue
-			}
-			if isInvalidPropertyValueErr(perr) {
-				// A nested collection (e.g. a nested list that valueStringIsNonStorable
-				// does not catch) is a hard InvalidPropertyType error, not a
-				// deferrable non-literal: fail-stop rather than drop the key (F3).
-				return nil, nil, fmt.Errorf("InvalidPropertyType: value for key %q: %w", key, perr)
-			}
-			// Non-literal expression or unresolvable param: defer (skip).
-			continue
-		}
-		props = append(props, propLiteral{key: key, value: pv})
-	}
-	return props, nullKeys, nil
 }
 
 // valueStringIsNonStorable reports whether a SET-map value source string

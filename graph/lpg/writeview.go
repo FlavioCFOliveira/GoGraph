@@ -323,14 +323,21 @@ func (wv WriteView[N, W]) AddEdge(src, dst N, w W) error {
 // AddEdgeLabeledWithProperty is [Graph.AddEdgeLabeledWithProperty] inside this
 // view's transaction.
 func (wv WriteView[N, W]) AddEdgeLabeledWithProperty(src, dst N, w W, relType, key string, value PropertyValue) error {
-	if wv.w == nil {
-		return wv.g.AddEdgeLabeledWithProperty(src, dst, w, relType, key, value)
-	}
 	enc, payload, err := wv.g.labeledPropAppend(relType, key, value)
 	if err != nil {
 		return err
 	}
 	var h uint64
+	if wv.w == nil {
+		// The zero-transaction form writes directly, exactly as its siblings do
+		// (re-audit R3 of rmp #2166): it no longer delegates to the raw
+		// Graph.AddEdgeLabeledWithProperty, which refuses while a relationship
+		// index exists.
+		return wv.g.direct(func(tx *writeCtx) error {
+			_, err := wv.g.appendEdgeInfo(src, dst, w, enc, payload, &h, tx)
+			return err
+		})
+	}
 	_, err = wv.g.appendEdgeInfo(src, dst, w, enc, payload, &h, wv.w)
 	return err
 }
@@ -560,34 +567,34 @@ func (wv WriteView[N, W]) SetEdgePropertyByHandle(src, dst N, handle uint64, key
 // DelEdgePropertyByHandle is [Graph.DelEdgePropertyByHandle] inside this view's
 // transaction. It refuses an over-long token
 // with [ErrTokenTooLong] and changes nothing (rmp #2748); the error return is a
-// breaking change.
+// breaking change. It refuses with an error wrapping [ErrEdgeHandleNotFound],
+// changing nothing, when no slot of src towards dst carries handle.
 func (wv WriteView[N, W]) DelEdgePropertyByHandle(src, dst N, handle uint64, key string) error {
 	if err := CheckToken("property key", key); err != nil {
 		return err
 	}
 	if wv.w == nil {
 		return wv.g.direct(func(tx *writeCtx) error {
-			wv.g.delEdgePropertyByHandleInfo(src, dst, handle, key, tx)
-			return nil
+			return wv.g.delEdgePropertyByHandleInfo(src, dst, handle, key, tx)
 		})
 	}
-	wv.g.delEdgePropertyByHandleInfo(src, dst, handle, key, wv.w)
-	return nil
+	return wv.g.delEdgePropertyByHandleInfo(src, dst, handle, key, wv.w)
 }
 
 // RemoveEdgeInstanceByHandle is [Graph.RemoveEdgeInstanceByHandle] inside this
 // view's transaction.
 //
-// It returns nil inside a transaction and the direct write's refusal over the
-// zero [WriteTx], as [WriteView.RemoveEdgeInstance] does. The error return is a
-// breaking change: RemoveEdgeInstanceByHandle used to return nothing.
+// Inside a transaction a conflict refusal is recorded on the transaction
+// ([WriteTx.Err]) and the call returns nil; over the zero [WriteTx] it returns
+// the direct write's refusal, as [WriteView.RemoveEdgeInstance] does. Either
+// way it refuses with an error wrapping [ErrEdgeHandleNotFound], changing
+// nothing, when no slot of src towards dst carries handle. The error return is
+// a breaking change: RemoveEdgeInstanceByHandle used to return nothing.
 func (wv WriteView[N, W]) RemoveEdgeInstanceByHandle(src, dst N, handle uint64) error {
 	if wv.w == nil {
 		return wv.g.direct(func(tx *writeCtx) error {
-			wv.g.removeEdgeInstanceByHandleInfo(src, dst, handle, tx)
-			return nil
+			return wv.g.removeEdgeInstanceByHandleInfo(src, dst, handle, tx)
 		})
 	}
-	wv.g.removeEdgeInstanceByHandleInfo(src, dst, handle, wv.w)
-	return nil
+	return wv.g.removeEdgeInstanceByHandleInfo(src, dst, handle, wv.w)
 }

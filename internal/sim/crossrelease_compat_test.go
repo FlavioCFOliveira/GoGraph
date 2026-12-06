@@ -52,7 +52,9 @@ var legacyFixtureFiles = map[string]string{
 
 // legacySnapshotSubdir is the snapshot directory inside the frozen fixture's
 // store root.
-func legacySnapshotSubdir() string { return filepath.Join(LegacyFullSnapshotDir, "snapshot") }
+func legacySnapshotSubdir() string {
+	return filepath.Join(simPackageDir(), LegacyFullSnapshotDir, "snapshot")
+}
 
 // TestCrossReleaseCompat_FixtureIsGenuinelyOldFormat is the gate every other
 // assertion in this file rests on: the frozen artefact really is in the
@@ -406,7 +408,7 @@ func TestCrossReleaseCompat_NewSentinelCSRRefusedByOldReader(t *testing.T) {
 	// internal/goldens here: it is meant to track the current writer, so a
 	// deliberate `-update` after a format change is the correct workflow. The OLD
 	// fixture above is pinned by source digest for the opposite reason.
-	goldens.Assert(t, filepath.Join(XReleaseFixtureDir, "sentinel_csr.golden"), newBytes)
+	goldens.Assert(t, filepath.Join(simPackageDir(), XReleaseFixtureDir, "sentinel_csr.golden"), newBytes)
 
 	newHdr, err := ReadCSRHeaderBytes(newBytes)
 	if err != nil {

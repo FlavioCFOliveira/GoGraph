@@ -367,7 +367,7 @@ func rangeSeekInRangeCount(sel *ir.Selection, idxMgr *index.Manager, g *lpg.Read
 
 	// Numeric range over the unified float64 btree companion.
 	if pred, okPred := extractNumericRangePred(sel.PredicateExpr, lblScan.NodeVar, params); okPred {
-		if sub, okSub := findBoundNumericBTree(idxMgr, lblScan.Label, pred.propKey, nil); okSub {
+		if sub, okSub := findBoundNumericRange(idxMgr, lblScan.Label, pred.propKey, nil); okSub {
 			lo, hi := rangeBoundFloats(pred)
 			if cnt, exact := sub.RangeCount(lo, hi, fullBudget); exact {
 				return int64(cnt), true

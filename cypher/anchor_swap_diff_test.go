@@ -267,9 +267,8 @@ func TestAnchorSwap_Differential_DirtyD_Vetoed(t *testing.T) {
 // The three spellings are NOT three failure modes. The IR translator names every
 // non-head node (ir.matchPathPattern assigns a synthetic `__anon_N`) but leaves the
 // pattern HEAD's variable empty (ir.matchNodeScan), so only an anonymous SOURCE
-// produces the empty name the mirror cannot re-check — which is why the
-// destination-anonymous spelling still swaps and still agrees. Keeping all three here
-// is what makes that asymmetry visible if either half ever changes.
+// needs a name minted for its mirror (rmp #2604). Every spelling now swaps, and
+// every one must agree with the written order.
 func TestAnchorSwap_Differential_AnonymousEndpoints(t *testing.T) {
 	for _, fx := range []struct {
 		name  string
@@ -287,20 +286,23 @@ func TestAnchorSwap_Differential_AnonymousEndpoints(t *testing.T) {
 				wantTrigger bool
 			}{
 				{
-					// An anonymous SOURCE: the swap must decline, because the mirror
-					// would re-check :Hub through a name the head does not have.
-					name: "source_anonymous_rows",
-					q:    "MATCH (:Hub)" + fx.arrow + "(b:Leaf) RETURN b.i AS bi",
+					// An anonymous SOURCE: the swap fires since rmp #2604, the mirror
+					// re-checking :Hub through the name the collector minted.
+					name:        "source_anonymous_rows",
+					q:           "MATCH (:Hub)" + fx.arrow + "(b:Leaf) RETURN b.i AS bi",
+					wantTrigger: true,
 				},
 				{
 					// The same, aggregated: the row COUNT is 1 either way, so only the
 					// VALUE can differ — the shape a row-counting oracle cannot see.
-					name: "source_anonymous_count",
-					q:    "MATCH (:Hub)" + fx.arrow + "(b:Leaf) RETURN count(*) AS n",
+					name:        "source_anonymous_count",
+					q:           "MATCH (:Hub)" + fx.arrow + "(b:Leaf) RETURN count(*) AS n",
+					wantTrigger: true,
 				},
 				{
-					name: "both_anonymous_count",
-					q:    "MATCH (:Hub)" + fx.arrow + "(:Leaf) RETURN count(*) AS n",
+					name:        "both_anonymous_count",
+					q:           "MATCH (:Hub)" + fx.arrow + "(:Leaf) RETURN count(*) AS n",
+					wantTrigger: true,
 				},
 				{
 					// An anonymous DESTINATION keeps its synthetic name, so the swap is

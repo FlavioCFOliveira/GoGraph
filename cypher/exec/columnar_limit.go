@@ -19,6 +19,12 @@ package exec
 //
 // ColumnarLimit is NOT safe for concurrent use, matching [Limit].
 
+import (
+	"context"
+
+	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
+)
+
 // ColumnarLimit is a [Limit] that additionally implements [ChunkProducer], keeping
 // the chunk chain unbroken through a LIMIT.
 //
@@ -30,8 +36,18 @@ package exec
 //
 // ColumnarLimit is NOT safe for concurrent use.
 type ColumnarLimit struct {
-	Limit                    // boxed fallback: promoted Next/Close/Init, n, emitted, ctx
+	Limit                    // boxed fallback: promoted Next/Close, n, emitted, ctx
 	chunkChild ChunkProducer // the columnar child (the SAME object as Limit.child)
+	// engaged records that FillChunk has run since the last Init, so the
+	// engagement counter moves once per execution, not once per batch.
+	engaged bool
+}
+
+// Init initialises the embedded [Limit] and re-arms the per-execution
+// engagement counter (rmp #2123).
+func (op *ColumnarLimit) Init(ctx context.Context) error {
+	op.engaged = false
+	return op.Limit.Init(ctx)
 }
 
 // NewColumnarLimit returns a [ColumnarLimit] over lim when lim's child is a
@@ -71,6 +87,10 @@ func (op *ColumnarLimit) NewOutputChunk(capacity int) *Chunk {
 // a plan that drains partly column-major and partly row-at-a-time still emits exactly
 // n rows in total.
 func (op *ColumnarLimit) FillChunk(dst *Chunk, maxRows int) (int, error) {
+	if !op.engaged {
+		op.engaged = true
+		metrics.IncCounter(metricColumnarLimitEngage, 1)
+	}
 	if err := op.ctx.Err(); err != nil {
 		return 0, err
 	}

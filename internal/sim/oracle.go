@@ -495,7 +495,7 @@ func (o *GraphOracle) ApplyMatch(cypher string, params map[string]any) OracleRes
 		return o.recordOp(cypher, params, o.replaceKnowsInst(params))
 	case tmplCopyKnowsInst:
 		// Copy-from-instance: the target's map becomes the SOURCE instance's
-		// own map (bag-authoritative, rmp #2503) with the target's eid
+		// own map (its own slot, rmp #2503) with the target's eid
 		// re-pinned.
 		return o.recordOp(cypher, params, o.copyKnowsInst(params))
 	case tmplForeachSetTag:

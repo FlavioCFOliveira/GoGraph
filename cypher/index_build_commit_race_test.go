@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
+	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/synclatency"
@@ -87,6 +88,37 @@ func buildRaceAssertOne(t *testing.T, eng *Engine, v string) {
 var buildRaceDDLs = []struct{ name, create, drop string }{
 	{"index", "CREATE INDEX ls FOR (n:L) ON (n.s)", "DROP INDEX ls"},
 	{"unique", "CREATE CONSTRAINT us FOR (n:L) REQUIRE n.s IS UNIQUE", "DROP CONSTRAINT us"},
+}
+
+// buildRaceScanCounts returns, by value of s, the number of :L nodes carrying
+// it, read in one label scan. Concatenating the empty string to n.s keeps
+// every index out of the plan, exactly as in the scan arm of
+// commitStateSeekVsScan.
+func buildRaceScanCounts(t *testing.T, eng *Engine) map[string]int64 {
+	t.Helper()
+	const q = `MATCH (n:L) RETURN n.s + '' AS s, count(n) AS c`
+	res, err := eng.Run(context.Background(), q, nil)
+	if err != nil {
+		t.Fatalf("%s: %v", q, err)
+	}
+	defer func() { _ = res.Close() }()
+	counts := make(map[string]int64)
+	for res.Next() {
+		rec := res.Record()
+		s, ok := rec["s"].(expr.StringValue)
+		if !ok {
+			t.Fatalf("%s: s has type %T", q, rec["s"])
+		}
+		c, ok := rec["c"].(expr.IntegerValue)
+		if !ok {
+			t.Fatalf("%s: c has type %T", q, rec["c"])
+		}
+		counts[string(s)] = int64(c)
+	}
+	if err := res.Err(); err != nil {
+		t.Fatalf("%s: %v", q, err)
+	}
+	return counts
 }
 
 // buildRaceAssertUnique asserts that the UNIQUE constraint on (:L).s refuses a
@@ -206,12 +238,18 @@ func TestIndexBuild_ExplicitCommitRacingCreateIndex(t *testing.T) {
 // session contract"; TestMergeVisibility_SessionContract pins both halves).
 // An index build holds commits in flight long enough to open that window.
 func TestIndexBuild_CreateDropUnderCommittingWriters(t *testing.T) {
+	t.Parallel()
 	for _, arm := range []struct {
 		writers   int
 		walBacked bool
 	}{{8, true}, {64, false}} {
 		t.Run(fmt.Sprintf("writers=%d/wal=%v", arm.writers, arm.walBacked), func(t *testing.T) {
-			const rounds, mergeKeys = 40, 8
+			// 30 rounds (rmp #3158, was 40): 15 builds of each DDL kind, each
+			// racing the same 3 ms of committing writers. The writers' MERGE
+			// scans grow with the nodes earlier rounds left, so the cost of a
+			// round rises with its index; 30 is the most rounds that halves the
+			// test's CPU together with the one-scan-per-round oracle.
+			const rounds, mergeKeys = 30, 8
 			ctx := context.Background()
 			eng := buildRaceEngine(t, arm.walBacked)
 			var mu sync.Mutex
@@ -303,12 +341,17 @@ func TestIndexBuild_CreateDropUnderCommittingWriters(t *testing.T) {
 				stop.Store(true)
 				wg.Wait()
 				mu.Lock()
+				// One scan per round counts every value; each touched key is then
+				// sought individually. Same comparison as commitStateSeekVsScan,
+				// without a full scan per key.
+				scans := buildRaceScanCounts(t, eng)
 				for key := range touched {
 					want := int64(created[key])
 					if key[0] == 'm' {
 						want = 1
 					}
-					seek, scan := commitStateSeekVsScan(t, eng, key)
+					seek := commitStateCount(t, eng, fmt.Sprintf(`MATCH (n:L {s: '%s'}) RETURN count(n) AS c`, key))
+					scan := scans[key]
 					if scan != want || seek != scan {
 						mu.Unlock()
 						t.Fatalf("round %d, s = %q: seek %d, scan %d, want %d (explicit %d, autocommit %d, rolled back %d)",

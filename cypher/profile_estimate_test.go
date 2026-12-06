@@ -358,18 +358,19 @@ func TestProfileEstimate_StaleStatisticRendersDashNotAFabricatedNumber(t *testin
 func TestProfileEstimate_ColumnIsAbsentWhenNothingWasEstimated(t *testing.T) {
 	e, _, _ := seedPersonGraph(t, 40, 0.0)
 
-	// A labelled count is answered by the count store: the aggregation subsumes the
-	// scan, so no operator in the physical plan is the lowering of a logical node the
-	// planner estimated.
-	countTable := estProfileTable(t, e, "MATCH (p:Person) RETURN count(p) AS c")
+	// A plan that reads no stored graph at all: no operator in it is the lowering of
+	// a logical node the planner estimates. (The labelled count served here until
+	// rmp #2789, which gave the count-store leaves their structural estimate of 1.)
+	const q = "UNWIND [1, 2, 3] AS x RETURN x"
+	countTable := estProfileTable(t, e, q)
 	if _, ok := estTableColumn(countTable, "Est.Rows"); ok {
 		t.Errorf("a plan in which nothing was estimated still rendered an Est.Rows "+
 			"column. It must be omitted entirely, so a reader of a plan with no estimates "+
 			"sees exactly the columns this table always had:\n%s", countTable)
 	}
-	if !strings.Contains(countTable, "LabelCountScan") {
-		t.Fatalf("the count query did not plan a LabelCountScan, so this gate is not "+
-			"testing the estimate-free plan it believes it is:\n%s", countTable)
+	if !strings.Contains(countTable, "Unwind") {
+		t.Fatalf("%q did not plan an Unwind, so this gate is not testing the "+
+			"estimate-free plan it believes it is:\n%s", q, countTable)
 	}
 
 	// The control: a plan that DOES estimate something renders the column. Without it

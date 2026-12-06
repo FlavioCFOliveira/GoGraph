@@ -61,9 +61,11 @@ const (
 //     AllShortestPaths. rmp #2777 then split the count-store leaves, which had been
 //     treated as one case because both answer from a maintained counter with a
 //     record-reading fallback behind it: AllNodesCountScan's fallback is INSIDE the
-//     operator and is now MEASURED, while LabelCountScan's is behind the resolver
-//     interface and stays here. What survives is that one leaf and the two
-//     row-at-a-time operators that seek or intersect per outer row.
+//     operator and became MEASURED, while LabelCountScan's is behind the resolver
+//     interface. rmp #2789 measured LabelCountScan too, in the per-READ unit Neo4j
+//     charges for a count-store read, which does not depend on the arm. What
+//     survives is the two row-at-a-time operators that seek or intersect per outer
+//     row.
 //   - HOLDS AN EXPRESSION CLOSURE — the operator evaluates a caller-supplied
 //     expression, and a GoGraph expression can WALK THE GRAPH: cypher's evalRow
 //     bridge passes expr.PatternEvaluator, whose EvalPattern /
@@ -91,12 +93,25 @@ var dbHitsCensus = map[string]struct {
 	"ParallelCountScan":     {classMeasured, "as ParallelScanProject; its worker already accumulates the morsel lengths for the count itself, and publishes the same figure once per morsel (rmp #2762)"},
 	"ShortestPath":          {classMeasured, "reports the adjacency slots every one of its five searches read — the two-sided BFS above all, which is the common path and was uncounted; charged one add per adjacency RUN, whose length is the scan loop's own bound, never per slot (rmp #2763)"},
 	"AllShortestPaths":      {classMeasured, "as ShortestPath, over its four searches; its BFS is level-synchronous rather than two-sided, and its rows mis-estimate the walk in both directions (rmp #2763)"},
-	"AllNodesCountScan": {classMeasured, "PATH-AWARE, and the only entry whose figure is a genuine 0 on its common path: " +
-		"0 when the O(1) live-node counter answers, and one per node id consumed when it declines and Init walks " +
-		"WalkNodeIDs. noStorageAccess could not state that — it is a claim about the TYPE, and rmp #2777 MEASURED the " +
-		"walk being taken by a plain `MATCH (n) RETURN count(*)` run against one uncommitted CREATE in another " +
-		"transaction (64 of 64 node ids consumed, against 0 on a drained substrate), so a flat 0 would have been " +
-		"false there. The counter is the walk's own n, so the charge is one add per Init and none per record (rmp #2777)"},
+	"AllNodesCountScan": {classMeasured, "PATH-AWARE: one db-hit when the O(1) live-node counter answers — the per-read " +
+		"charge Neo4j 5.26.0 makes for NodeCountFromCountStore (DelegatingQueryContext.scala:596 singleDbHit), adopted " +
+		"as user decision D4 (rmp #2789; it was a measured 0 before) — and one per node id consumed when the counter " +
+		"declines and Init walks WalkNodeIDs. rmp #2777 MEASURED that walk being taken by a plain " +
+		"`MATCH (n) RETURN count(*)` against one uncommitted CREATE in another transaction (64 of 64 node ids " +
+		"consumed). The charge is one add per Init and none per record"},
+	// rmp #2777 left this "?" because ResolveLabelCountAsOf reports only (count, ok):
+	// the operator cannot tell whether the raw counter answered or
+	// lpg.Graph.LabelCountAsOf resolved the filtered bitmap below the interface
+	// (measured 0.00 against 14.00 allocs/op), and the bitmap arm reads containers,
+	// not node references. rmp #2789 settles it by the UNIT rather than the arm: one
+	// db-hit per count read, which is what Neo4j 5.26.0 charges per
+	// nodeCountByCountStore call whatever the kernel does to answer it under
+	// transaction state. User decision D4 made the adoption conditional on that
+	// source, and the source confirmed it.
+	"LabelCountScan": {classMeasured, "one db-hit per count read, one read per Init, whichever resolver arm answered " +
+		"— the unit Neo4j 5.26.0 charges for NodeCountFromCountStore (DelegatingQueryContext.scala:596 wraps " +
+		"nodeCountByCountStore in singleDbHit; profiler/Profiler.scala:208-215 counts it once). Adopted as user " +
+		"decision D4 (rmp #2789); one add per Init, none per record"},
 
 	// ── DERIVED ────────────────────────────────────────────────────────────────
 	"AllNodesScan":         {classDerived, "one node reference per emitted row"},
@@ -126,46 +141,18 @@ var dbHitsCensus = map[string]struct {
 	"SemiApply":              {classZero, "drives an inner plan that is measured in its own right"},
 	"AntiSemiApply":          {classZero, "drives an inner plan that is measured in its own right"},
 	"Foreach":                {classZero, "drives an inner plan that is measured in its own right"},
+	"CallSubquery":           {classZero, "drives an inner plan that is measured in its own right"},
 
 	// ── UNKNOWN: reads storage, counts nothing ─────────────────────────────────
 	"ExpandIntersect":     {classUnknown, "walks two CSR ranges and intersects them"},
 	"IndexNestedLoopJoin": {classUnknown, "seeks the index once per outer row"},
-	// RE-DECIDED TWICE AND STILL UNKNOWN (rmp #2777). The 2026-09-03 audit called a
-	// flat 0 defensible; rmp #2760 refused it because of the bitmap fallback; rmp
-	// #2773 then narrowed that fallback and reopened the question. It was settled by
-	// MEASURING which arm answers, on the shapes a real query plans, and the reason
-	// it stays "?" is NOT the one #2760 gave — it is a seam, not a cost:
-	//
-	//   - The exec-level ResolveLabelBitmap arm is now UNREACHABLE through any
-	//     planned query. Every production build hands this operator an
-	//     execLabelAdapter over cypher's *lpgLabelResolver, whose
-	//     ResolveLabelCountAsOf never declines, so the arm answered 0 times across
-	//     seven measured states (quiet, churn elsewhere, churn on the counted label,
-	//     a delete, and an open uncommitted transaction each way). It stays because
-	//     NewLabelCountScan is exported and takes any labelResolver: an embedder's
-	//     resolver with neither fast path materialises a bitmap on every count.
-	//   - The record read did not disappear with it, it MOVED BELOW THE INTERFACE.
-	//     lpg.Graph.LabelCountAsOf answers from the raw counter only while the churn
-	//     concerns some OTHER label; when it concerns the counted one it resolves the
-	//     filtered bitmap itself. Measured: 0.00 allocs/op in the first state against
-	//     14.00 in the second, identical to the ResolveLabelBitmap route it replaced,
-	//     with the bitmap arm taken 201 of 201 times. So #2773 removed a VACUOUS
-	//     clone, not the fallback.
-	//   - ResolveLabelCountAsOf returns (int64, bool) and nothing else, so the
-	//     operator cannot tell which arm answered. Unlike AllNodesCountScan it has no
-	//     path to be aware OF.
-	//
-	// And a figure for the correction arm would have to be invented: it reads roaring
-	// containers and a suspect set, not node references, so neither the cardinality
-	// nor the suspect count is "records read" in this column's unit. Reporting one
-	// anyway is exactly the number nobody stands behind that rmp #2760 removed. "?"
-	// is the true cell; a 0 would be false whenever a writer touches the label.
-	"LabelCountScan": {classUnknown, "answers from a maintained counter, and when the churn is on the counted label " +
-		"lpg.Graph.LabelCountAsOf resolves the filtered bitmap BELOW the resolver interface — measured 14.00 allocs/op " +
-		"there against 0.00 when the churn is elsewhere. ResolveLabelCountAsOf reports only (count, ok), so the operator " +
-		"cannot know which arm answered, and the correction arm reads bitmap containers rather than node references, " +
-		"which this column has no unit for. Re-decided on the post-#2773 code and NOT reopened: \"?\" is true, a 0 would " +
-		"be false under any writer on the label (rmp #2777)"},
+	// rmp #2166: an index posting per candidate, but on a failed snapshot proof
+	// the rows come from the unrendered scan-plus-expand fallback, whose reads
+	// the node does not see; no single figure is right for both arms.
+	"DirectedRelationshipIndexSeek":        {classUnknown, "index postings, or the fallback scan-plus-expand on a failed snapshot proof"},
+	"DirectedRelationshipIndexSeekByRange": {classUnknown, "as DirectedRelationshipIndexSeek"},
+	"DirectedRelationshipTypeScan":         {classUnknown, "as DirectedRelationshipIndexSeek"},
+	"NodeIndexAggregation":                 {classUnknown, "one bit-sliced index read per Init, or the fallback pipeline on a failed identity condition or snapshot proof; no per-read unit has been decided for the index (rmp #3200)"},
 
 	// ── UNKNOWN: holds a caller-supplied expression closure ────────────────────
 	"Filter":           {classUnknown, "predFn may be a pattern predicate, which walks adjacency"},
@@ -176,6 +163,7 @@ var dbHitsCensus = map[string]struct {
 	"Top":              {classUnknown, "as Sort"},
 	"Unwind":           {classUnknown, "listFn is a list expression compiled through evalRow"},
 	"HashJoin":         {classUnknown, "buildFn/probeFn are join-key expressions"},
+	"NodeHashJoin":     {classUnknown, "a HashJoin keyed on a node id; its arms' operators carry the reads (rmp #2165)"},
 	"ColumnarHashJoin": {classUnknown, "as HashJoin"},
 	"RollUpApply":      {classUnknown, "listEval projects each inner row through an expression"},
 	"ProcedureCallOp":  {classUnknown, "argExprs are expressions, and a procedure may itself read the graph"},

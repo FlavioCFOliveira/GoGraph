@@ -3,6 +3,7 @@ package snapshot
 import (
 	"bytes"
 	"io"
+	"runtime"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
@@ -112,9 +113,9 @@ func BenchmarkReadCSR(b *testing.B) {
 }
 
 // TestCSRCodec_AllocBudget is the allocation-regression gate that runs under
-// the standard `go test ./...` layer (not only under -bench). It executes the
-// codec benchmarks in-process via testing.Benchmark and asserts that the
-// transient B/op of each direction stays within a small multiple of the live
+// the standard `go test ./...` layer (not only under -bench). It runs each
+// codec direction a fixed number of times through [bytesPerRun] and asserts
+// that the transient B/op of each stays within a small multiple of the live
 // payload. The multiplier admits the unavoidable working set (bufio buffer,
 // the single readback edge column for ReadCSR, header scratch) while rejecting
 // the previously-removed whole-slice widening copies (#1593 ReadCSR's `raw`
@@ -145,15 +146,11 @@ func TestCSRCodec_AllocBudget(t *testing.T) {
 	if _, _, err := WriteCSR(&image, c); err != nil {
 		t.Fatalf("WriteCSR: %v", err)
 	}
-	writeRes := testing.Benchmark(func(b *testing.B) {
-		b.ReportAllocs()
-		for range b.N {
-			if _, _, err := WriteCSR(io.Discard, c); err != nil {
-				b.Fatalf("WriteCSR: %v", err)
-			}
+	writeBytesPerOp := bytesPerRun(allocBudgetRuns, func() {
+		if _, _, err := WriteCSR(io.Discard, c); err != nil {
+			t.Fatalf("WriteCSR: %v", err)
 		}
 	})
-	writeBytesPerOp := writeRes.AllocedBytesPerOp()
 	if writeBytesPerOp > edgeBytes/2 {
 		t.Errorf("WriteCSR B/op = %d, want <= %d (half the %d-byte edge column); "+
 			"a whole-slice widening copy was likely re-introduced",
@@ -167,15 +164,11 @@ func TestCSRCodec_AllocBudget(t *testing.T) {
 	// (an extra 8 bytes/edge on top of the payload) is still caught when the
 	// edge column dominates.
 	imageBytes := image.Bytes()
-	readRes := testing.Benchmark(func(b *testing.B) {
-		b.ReportAllocs()
-		for range b.N {
-			if _, err := ReadCSR(bytes.NewReader(imageBytes)); err != nil {
-				b.Fatalf("ReadCSR: %v", err)
-			}
+	readBytesPerOp := bytesPerRun(allocBudgetRuns, func() {
+		if _, err := ReadCSR(bytes.NewReader(imageBytes)); err != nil {
+			t.Fatalf("ReadCSR: %v", err)
 		}
 	})
-	readBytesPerOp := readRes.AllocedBytesPerOp()
 	if readBytesPerOp > 2*payload {
 		t.Errorf("ReadCSR B/op = %d, want <= %d (2x the %d-byte payload); "+
 			"the `raw` widening copy was likely re-introduced",
@@ -184,4 +177,27 @@ func TestCSRCodec_AllocBudget(t *testing.T) {
 
 	t.Logf("payload=%d edgeBytes=%d WriteCSR B/op=%d ReadCSR B/op=%d",
 		payload, edgeBytes, writeBytesPerOp, readBytesPerOp)
+}
+
+// allocBudgetRuns is the number of measured calls per codec direction in
+// [TestCSRCodec_AllocBudget]. Each call's allocation is deterministic for the
+// fixed fixture, so a handful of runs gives the same B/op as a one-second
+// testing.Benchmark loop at a fraction of its cost (rmp #3165).
+const allocBudgetRuns = 5
+
+// bytesPerRun returns the average number of heap bytes allocated per call of
+// f. It is [testing.AllocsPerRun] measuring bytes (runtime.MemStats.TotalAlloc)
+// instead of allocation count, which the budget needs because it bounds B/op:
+// GOMAXPROCS is pinned to 1 for the measurement and one warm-up call is made
+// first, exactly as AllocsPerRun does.
+func bytesPerRun(runs int, f func()) int64 {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	f() // warm up
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for range runs {
+		f()
+	}
+	runtime.ReadMemStats(&after)
+	return int64(after.TotalAlloc-before.TotalAlloc) / int64(runs)
 }

@@ -58,6 +58,9 @@ type CreateConstraintOp struct {
 	kind           ConstraintKind
 	ifNotExists    bool
 	done           bool
+	// propertyType is the type a ConstraintPropertyType constraint requires
+	// (rmp #2202); see [CreateConstraintOp.WithPropertyType].
+	propertyType string
 }
 
 // NewCreateConstraintOp creates a CreateConstraintOp. onSchemaChange, when
@@ -93,6 +96,13 @@ func NewCreateConstraintOp(
 // op for chaining.
 func (op *CreateConstraintOp) WithBackingIndex(sub index.Subscriber) *CreateConstraintOp {
 	op.backingIndex = sub
+	return op
+}
+
+// WithPropertyType supplies the type text a [ConstraintPropertyType]
+// constraint requires (rmp #2202). Returns op for chaining.
+func (op *CreateConstraintOp) WithPropertyType(propertyType string) *CreateConstraintOp {
+	op.propertyType = propertyType
 	return op
 }
 
@@ -137,6 +147,15 @@ func (op *CreateConstraintOp) Next(_ *Row) (bool, error) {
 		}
 		op.reg.RegisterNotNull(op.label, op.prop)
 		op.reg.SetConstraintName(false, op.label, op.prop, op.name)
+
+	case ConstraintPropertyType:
+		if _, ok := op.reg.PropertyTypeOf(op.label, op.prop); ok && op.ifNotExists {
+			return false, nil // IF NOT EXISTS — silently succeed; no schema change
+		}
+		if err := op.reg.RegisterPropertyType(op.label, op.prop, op.propertyType); err != nil {
+			return false, fmt.Errorf("exec: CreateConstraint %q: %w", op.name, err)
+		}
+		op.reg.SetConstraintNameOfKind(ConstraintPropertyType, op.label, op.prop, op.name)
 
 	default:
 		return false, fmt.Errorf("exec: CreateConstraint: unknown constraint kind %d", op.kind)

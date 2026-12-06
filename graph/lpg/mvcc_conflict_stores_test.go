@@ -162,7 +162,10 @@ func TestConflict_EdgeRelTypeByHandle(t *testing.T) {
 	}
 }
 
-// TestConflict_EdgePropertyByHandle covers the per-handle property store.
+// TestConflict_EdgePropertyByHandle covers a relationship's properties. Since
+// rmp #3137 they are cells of its adjacency slot, so the second writer is refused
+// by the source node's adjacency claim, at the write, and the conflict names the
+// adjacency.
 func TestConflict_EdgePropertyByHandle(t *testing.T) {
 	g := New[string, int64](adjlist.Config{})
 	h, err := g.AddEdgeH("a", "b", 0)
@@ -176,10 +179,10 @@ func TestConflict_EdgePropertyByHandle(t *testing.T) {
 	}
 
 	txB := g.beginLabelTx()
-	if err := txB.setEdgePropertyByHandle("a", "b", h, "w", Int64Value(2)); err != nil {
-		t.Fatalf("B setEdgePropertyByHandle returned early: %v", err)
+	if err := txB.setEdgePropertyByHandle("a", "b", h, "w", Int64Value(2)); !errors.Is(err, mvcc.ErrSerializationConflict) {
+		t.Fatalf("B setEdgePropertyByHandle: %v, want the adjacency claim's refusal", err)
 	}
-	wantConflictAt(t, txB, "edge properties by handle")
+	wantConflictAt(t, txB, mvcc.StoreAdjacency)
 
 	if _, err := txA.commit(); err != nil {
 		t.Fatalf("A, the first writer, was refused: %v", err)
@@ -404,4 +407,90 @@ func TestConflict_EdgeOverflowRelTypeRemoval(t *testing.T) {
 	if !sawThird {
 		t.Fatalf("A's write did not survive despite B being refused: labels = %v", labels)
 	}
+}
+
+// TestConflict_EdgePropertyByHandle_SiblingsSerialVsOverlapping_3137 pins the
+// conflict unit of a by-handle property write since rmp #3137: the source
+// node, not the relationship. The cells of every relationship out of a node
+// live in that node's adjacency entry, so a write claims the node (condition
+// C5 of docs/design-edge-property-dedup-2026-11.md §5).
+//
+// Two schedules on the two parallel relationships of one pair:
+//
+//   - serial: B begins after A committed. B writes the sibling and then A's
+//     own relationship, and commits. A serial schedule never conflicts.
+//   - overlapping: B begins before A commits, and writes the sibling after A
+//     committed (the isolation catalogue's RI06 shape, `s1w s1c s2w s2c`). B
+//     is refused at the write by the adjacency claim, and applies nothing.
+func TestConflict_EdgePropertyByHandle_SiblingsSerialVsOverlapping_3137(t *testing.T) {
+	setup := func(t *testing.T) (*Graph[string, int64], uint64, uint64) {
+		t.Helper()
+		g := New[string, int64](adjlist.Config{})
+		h1, err := g.AddEdgeH("a", "b", 0)
+		if err != nil {
+			t.Fatalf("AddEdgeH 1: %v", err)
+		}
+		h2, err := g.AddEdgeH("a", "b", 0)
+		if err != nil {
+			t.Fatalf("AddEdgeH 2: %v", err)
+		}
+		return g, h1, h2
+	}
+	wantW := func(t *testing.T, g *Graph[string, int64], h uint64, want int64, present bool) {
+		t.Helper()
+		v, ok := g.EdgePropertyByHandle("a", "b", h, "w")
+		got, _ := v.Int64()
+		if ok != present || (present && got != want) {
+			t.Fatalf("handle %d: w = (%d, %t), want (%d, %t)", h, got, ok, want, present)
+		}
+	}
+
+	t.Run("serial", func(t *testing.T) {
+		g, h1, h2 := setup(t)
+		txA := g.beginLabelTx()
+		if err := txA.setEdgePropertyByHandle("a", "b", h1, "w", Int64Value(1)); err != nil {
+			t.Fatalf("A write: %v", err)
+		}
+		if _, err := txA.commit(); err != nil {
+			t.Fatalf("A commit: %v", err)
+		}
+		txB := g.beginLabelTx()
+		if err := txB.setEdgePropertyByHandle("a", "b", h2, "w", Int64Value(2)); err != nil {
+			t.Fatalf("B write on the sibling, after A committed and before B began: %v", err)
+		}
+		if err := txB.setEdgePropertyByHandle("a", "b", h1, "w", Int64Value(3)); err != nil {
+			t.Fatalf("B write on A's relationship, in a serial schedule: %v", err)
+		}
+		if _, err := txB.commit(); err != nil {
+			t.Fatalf("B commit in a serial schedule: %v", err)
+		}
+		wantW(t, g, h1, 3, true)
+		wantW(t, g, h2, 2, true)
+	})
+
+	t.Run("overlapping", func(t *testing.T) {
+		g, h1, h2 := setup(t)
+		txA := g.beginLabelTx()
+		txB := g.beginLabelTx()
+		if err := txA.setEdgePropertyByHandle("a", "b", h1, "w", Int64Value(1)); err != nil {
+			t.Fatalf("A write: %v", err)
+		}
+		if _, err := txA.commit(); err != nil {
+			t.Fatalf("A commit: %v", err)
+		}
+		err := txB.setEdgePropertyByHandle("a", "b", h2, "w", Int64Value(2))
+		var c *mvcc.Conflict
+		if !errors.As(err, &c) || c.Store != mvcc.StoreAdjacency {
+			t.Fatalf("B write on the sibling of a relationship committed after B's snapshot: "+
+				"err = %v, want the adjacency claim's *mvcc.Conflict", err)
+		}
+		if c.ConcurrentWriter() {
+			t.Fatal("the blocking claim is A's committed write, not an in-flight writer")
+		}
+		if _, err := txB.commit(); !errors.Is(err, mvcc.ErrSerializationConflict) {
+			t.Fatalf("B commit after a refused write: %v, want a serialization conflict", err)
+		}
+		wantW(t, g, h1, 1, true)
+		wantW(t, g, h2, 0, false)
+	})
 }

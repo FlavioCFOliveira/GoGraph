@@ -220,7 +220,7 @@ func TestPlanBuildGroupPanickingLeaderReleasesWaiters(t *testing.T) {
 // engine's cache-miss path actually goes through it.
 //
 // It is white-box on purpose. Nothing observable at the API distinguishes one
-// compilation from N — the LRU publishes exactly one entry either way and
+// compilation from N — the cache publishes exactly one entry either way and
 // hands the same pointer to every caller — so the only honest way to pin the
 // route is to plant a result on it and require that the miss path returns
 // that, rather than compiling. On the pre-fix code buildPlanCacheEntry parses

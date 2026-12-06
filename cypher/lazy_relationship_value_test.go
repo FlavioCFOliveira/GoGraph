@@ -51,11 +51,11 @@ import (
 // Fixtures
 // ─────────────────────────────────────────────────────────────────────────────
 
-// lazyRelTempProps are the SOH-tagged temporal encodings a Cypher write lays
-// down (cypher/exec/temporal_literal.go). They are written here through the raw
-// storage API so the PER-PAIR route carries them too — the Go public API has no
-// temporal property kind of its own, and a decode regression on this route would
-// otherwise be invisible.
+// lazyRelTempProps are one value of each temporal kind, in canonical text; they
+// are written as the PropTemporal a Cypher write lays down (rmp #3186), through
+// the raw storage API so the PER-PAIR route carries them too — a decode
+// regression on this route would otherwise be invisible. The key's leading tag
+// byte names the kind.
 var lazyRelTempProps = map[string]string{
 	"d_date":      "\x01" + "2020-01-02",
 	"d_localdt":   "\x02" + "2020-01-02T03:04:05",
@@ -108,7 +108,11 @@ func buildLazyRelPerPairGraph(t *testing.T) *lpg.Graph[string, float64] {
 	// map. Without these the null-mapping half of the conversion is untested.
 	set("p_bytes", lpg.BytesValue([]byte{1, 2, 3}))
 	for k, v := range lazyRelTempProps {
-		set(k, lpg.StringValue(v))
+		tv, ok := lpg.ParseTemporal(lpg.TemporalKind(v[0]), v[1:])
+		if !ok {
+			t.Fatalf("fixture %s: %q is not canonical temporal text", k, v)
+		}
+		set(k, lpg.TemporalValue(tv))
 	}
 	return g
 }
@@ -283,9 +287,10 @@ func TestLazyRelationshipIsProducedForScalarUse(t *testing.T) {
 			if route.name == "by_handle" && !c.hasByHandle {
 				t.Fatalf("the by-handle fixture produced no by-handle entry, so this route is untested")
 			}
-			if route.name == "per_pair" && c.view.AnyEdgeHandlePropertyEverWritten() {
-				t.Fatalf("the per-pair fixture wrote a by-handle property, so this route is untested")
-			}
+			// Since rmp #3137 a slot carrying a handle reads its own cells, so the
+			// per-pair fixture's relationship is materialised by handle as well; the
+			// per-pair arm itself is exercised with a handle-less coordinate in
+			// TestLazyRelationshipPropertyIsByteIdenticalToTheEagerMap.
 
 			for _, q := range lazyRelReachQueries {
 				t.Run("lazy/"+q, func(t *testing.T) {
@@ -512,6 +517,11 @@ func TestLazyRelationshipPropertyIsByteIdenticalToTheEagerMap(t *testing.T) {
 		t.Run(route.name, func(t *testing.T) {
 			g := route.build(t)
 			c := lazyRelEdgeCoords(t, g)
+			if route.name == "per_pair" {
+				// The per-pair arm serves a slot WITHOUT a handle (rmp #3137): read
+				// the per-pair fixture through a handle-less coordinate.
+				c.handle, c.hasByHandle = 0, false
+			}
 
 			eager := buildEdgeProps(c.view, c.srcKey, c.dstKey, c.handle, c.hasByHandle, nil)
 			if len(eager) == 0 {
@@ -682,15 +692,15 @@ func TestLazyRelationshipReversedHopReadsTheStorageEndpoints(t *testing.T) {
 func TestLazyRelationshipEachBindingIsItsOwnInstance(t *testing.T) {
 	src1 := expr.RelSource{StartKey: "a", EndKey: "b"}
 	src2 := expr.RelSource{StartKey: "b", EndKey: "c"}
-	v1 := expr.NewLazyRelationshipValue(1, 10, 11, "R1", src1, nil)
-	v2 := expr.NewLazyRelationshipValue(2, 20, 21, "R2", src2, nil)
+	v1 := expr.NewLazyRelationshipValue(1, "R1", src1, nil)
+	v2 := expr.NewLazyRelationshipValue(2, "R2", src2, nil)
 	if v1 == v2 {
 		t.Fatal("two bindings share one instance")
 	}
-	if v1.ID() != 1 || v1.RelType() != "R1" || v1.StartID() != 10 || v1.EndID() != 11 {
+	if v1.ID() != 1 || v1.RelType() != "R1" {
 		t.Fatalf("the first binding is wrong: %+v", v1)
 	}
-	if v2.ID() != 2 || v2.RelType() != "R2" || v2.StartID() != 20 || v2.EndID() != 21 {
+	if v2.ID() != 2 || v2.RelType() != "R2" {
 		t.Fatalf("the second binding is wrong: %+v", v2)
 	}
 	// A nil resolver must read as null rather than panic: it is the state a

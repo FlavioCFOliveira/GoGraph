@@ -146,7 +146,10 @@ func startNYBoltServer(t *testing.T) string {
 	t.Cleanup(func() {
 		cancel()
 		select {
-		case <-serveErr:
+		case err := <-serveErr:
+			if err != nil {
+				t.Errorf("Serve returned %v at teardown, want nil", err)
+			}
 		case <-time.After(5 * time.Second):
 			t.Log("startNYBoltServer: Serve goroutine did not exit in time")
 		}

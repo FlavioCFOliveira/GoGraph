@@ -76,7 +76,10 @@ func startCountingServer(t *testing.T) (string, *countingListener) {
 	t.Cleanup(func() {
 		cancel()
 		select {
-		case <-serveErr:
+		case err := <-serveErr:
+			if err != nil {
+				t.Errorf("Serve returned %v at teardown, want nil", err)
+			}
 		case <-time.After(5 * time.Second):
 			t.Log("startCountingServer: Serve goroutine did not exit in cleanup")
 		}

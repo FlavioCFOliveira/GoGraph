@@ -367,9 +367,7 @@ func TestWriteProperties_FlushFailure(t *testing.T) {
 func TestWriteProperties_RoundtripBytesAndStrings(t *testing.T) {
 	t.Parallel()
 	g := lpg.New[string, int64](adjlist.Config{})
-	if err := g.AddEdge("a", "b", 1); err != nil {
-		t.Fatalf("AddEdge: %v", err)
-	}
+	addHandlelessEdge(t, g, "a", "b", 1) // a properties.bin edge record since manifest v6
 	long := bytes.Repeat([]byte{0xAB}, 4096)
 	longStr := string(bytes.Repeat([]byte{'x'}, 4096))
 	if err := g.SetNodeProperty("a", "blob", lpg.BytesValue(long)); err != nil {
@@ -392,9 +390,7 @@ func TestWriteProperties_RoundtripBytesAndStrings(t *testing.T) {
 		t.Fatal(err)
 	}
 	restored := lpg.New[string, int64](adjlist.Config{})
-	if err := restored.AddEdge("a", "b", 0); err != nil {
-		t.Fatalf("AddEdge: %v", err)
-	}
+	addHandlelessEdge(t, restored, "a", "b", 0)
 	if err := ApplyPropertiesToGraph(restored, loaded.Properties); err != nil {
 		t.Fatal(err)
 	}

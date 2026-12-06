@@ -9,7 +9,7 @@ require (
 	github.com/antlr4-go/antlr/v4 v4.13.1
 	github.com/cucumber/godog v0.16.0
 	github.com/edsrzf/mmap-go v1.2.0
-	github.com/klauspost/compress v1.19.2
+	github.com/klauspost/compress v1.20.5
 	github.com/neo4j/neo4j-go-driver/v5 v5.28.4
 	go.uber.org/goleak v1.3.0
 	golang.org/x/sys v0.47.0

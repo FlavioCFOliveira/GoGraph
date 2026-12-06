@@ -37,6 +37,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 )
@@ -72,9 +73,9 @@ type MergeRelationship struct {
 	// builder did not thread one in.
 	schema map[string]int
 
-	relType     string // empty when the pattern declared no type (rejected upstream)
-	relVar      string // empty when the relationship is anonymous
-	relPropsRaw string // inline `{k: v, …}` source string, "" when absent
+	relType  string         // empty when the pattern declared no type (rejected upstream)
+	relVar   string         // empty when the relationship is anonymous
+	relProps ast.Expression // inline property map (*ast.MapLiteral), nil when absent
 
 	relPropPreds    []propLiteral // parsed predicate values (only literals)
 	onCreateActions []MergeRelAction
@@ -99,7 +100,7 @@ type MergeRelationship struct {
 	relCol     int // output-row column index for the bound relationship; -1 when anonymous
 	pendingIdx int
 
-	relPropPredsParsed bool // tracks one-time parse of relPropsRaw
+	relPropPredsParsed bool // tracks one-time resolution of relProps
 	// undirected reports whether the source pattern declared `(a)-[:T]-(b)`
 	// (no arrow head). When true, the match search probes both (src, dst)
 	// and (dst, src); the create path still uses the canonical (src, dst)
@@ -179,10 +180,11 @@ func (op *MergeRelationship) WithRelColumn(relCol int) *MergeRelationship {
 // WithRelProperties registers an inline relationship property predicate
 // (e.g. `{name: 'r2'}` from `MERGE (a)-[r:T {name: 'r2'}]->(b)`). When
 // set, the operator filters the existing-edge search by the predicate
-// AND writes the listed properties when a new edge is created. Pass an
-// empty string to clear.
-func (op *MergeRelationship) WithRelProperties(propsRaw string) *MergeRelationship {
-	op.relPropsRaw = propsRaw
+// AND writes the listed properties when a new edge is created. props is the
+// parsed map (a *ast.MapLiteral); its keys are used verbatim. Pass nil to
+// clear.
+func (op *MergeRelationship) WithRelProperties(props ast.Expression) *MergeRelationship {
+	op.relProps = props
 	op.relPropPredsParsed = false
 	op.relPropPreds = nil
 	return op
@@ -203,7 +205,7 @@ func (op *MergeRelationship) WithRelPropsEvalFn(fn PropsEvalFn) *MergeRelationsh
 }
 
 // WithParams attaches query parameters for $name substitution in the inline
-// relationship property map, re-parsing the raw map with parameter references
+// relationship property map, re-resolving the map with parameter references
 // resolved to concrete literal values. Mirrors [CreateNode.WithParams]:
 // resolving parameters once here, at build time, is cheaper than a per-row
 // evaluator and is correct because parameter values are constant for the whole
@@ -215,10 +217,10 @@ func (op *MergeRelationship) WithParams(params map[string]expr.Value) (*MergeRel
 	if len(params) == 0 {
 		return op, nil
 	}
-	if op.relPropsRaw != "" {
-		parsed, err := parsePropLiteralWithParamsMerge(op.relPropsRaw, params)
+	if !isNilPropMap(op.relProps) {
+		parsed, err := propMapWithParams(op.relProps, params, true)
 		if err != nil {
-			return nil, fmt.Errorf("exec: MergeRelationship: parse rel props %q: %w", op.relPropsRaw, err)
+			return nil, fmt.Errorf("exec: MergeRelationship: parse rel props %q: %w", propMapText(op.relProps), err)
 		}
 		op.relPropPreds = parsed
 		op.relPropPredsParsed = true
@@ -349,10 +351,10 @@ func (op *MergeRelationship) Next(out *Row) (bool, error) {
 	// is skipped. A non-literal value (e.g. `{kind: r.pk}`) is not captured here
 	// — it is deferred to relPropsEvalFn and merged per row below.
 	if !op.relPropPredsParsed {
-		if op.relPropsRaw != "" {
-			parsed, perr := parsePropLiteral(op.relPropsRaw)
+		if !isNilPropMap(op.relProps) {
+			parsed, perr := propMapDeferred(op.relProps)
 			if perr != nil {
-				return false, fmt.Errorf("exec: MergeRelationship: parse rel props %q: %w", op.relPropsRaw, perr)
+				return false, fmt.Errorf("exec: MergeRelationship: parse rel props %q: %w", propMapText(op.relProps), perr)
 			}
 			op.relPropPreds = parsed
 		}
@@ -439,10 +441,9 @@ func (op *MergeRelationship) Next(out *Row) (bool, error) {
 			return false, err
 		}
 	}
+	// Written to the new relationship's own slot only (rmp #3137): AddEdgeH
+	// returned a handle its slot carries.
 	for _, p := range effectiveProps {
-		if setErr := op.mutator.SetEdgeProperty(srcKey, dstKey, p.key, p.value); setErr != nil {
-			return false, fmt.Errorf("exec: MergeRelationship: SetEdgeProperty %q: %w", p.key, setErr)
-		}
 		if setErr := op.mutator.SetEdgePropertyByHandle(srcKey, dstKey, handle, p.key, p.value); setErr != nil {
 			return false, fmt.Errorf("exec: MergeRelationship: SetEdgePropertyByHandle %q: %w", p.key, setErr)
 		}
@@ -517,8 +518,8 @@ func (op *MergeRelationship) matchesRelProps(srcKey, dstKey string, handle uint6
 // post-projection relationship binding reads that field AS the handle
 // (set.go, set_all.go, remove.go, merge_outer_target.go) and `id(r)` returns
 // it verbatim. Emitting a synthetic `src<<32|dst` packing instead sent a
-// standalone `SET r.k` into an orphan by-handle bag that no read ever
-// consults — a silent lost write (rmp #2705) — and made `id(r)` disagree
+// standalone `SET r.k` to a by-handle entry keyed by the packing that no
+// read ever consults — a silent lost write (rmp #2705) — and made `id(r)` disagree
 // with the id the same relationship reports through MATCH. A zero handle
 // (an edge stamped by the Go API without one) keeps the pre-existing
 // per-pair-only behaviour on both the write and the read side.
@@ -626,17 +627,10 @@ func (op *MergeRelationship) applyRelActions(row Row, srcKey, dstKey string, han
 					return err
 				}
 			}
-			// Copy, mirrored key-by-key to the by-handle store so both
-			// stores stay in lock-step (by-handle == per-pair for the
-			// matched edge, #1684).
+			// Copy key by key onto the bound relationship alone (rmp #3137).
 			for k, v := range srcProps {
-				if setErr := op.mutator.SetEdgeProperty(srcKey, dstKey, k, v); setErr != nil {
+				if setErr := setRelPropByHandleOrPair(op.mutator, srcKey, dstKey, handle, k, v); setErr != nil {
 					return fmt.Errorf("exec: MergeRelationship: SetEdgeProperty(entity-copy) %q: %w", k, setErr)
-				}
-				if handle != 0 {
-					if setErr := op.mutator.SetEdgePropertyByHandle(srcKey, dstKey, handle, k, v); setErr != nil {
-						return fmt.Errorf("exec: MergeRelationship: SetEdgePropertyByHandle(entity-copy) %q: %w", k, setErr)
-					}
 				}
 			}
 			continue
@@ -679,46 +673,27 @@ func (op *MergeRelationship) applyRelActions(row Row, srcKey, dstKey string, han
 			}
 			v = val
 		}
-		if setErr := op.mutator.SetEdgeProperty(srcKey, dstKey, act.key, v); setErr != nil {
+		if setErr := setRelPropByHandleOrPair(op.mutator, srcKey, dstKey, handle, act.key, v); setErr != nil {
 			return fmt.Errorf("exec: MergeRelationship: SetEdgeProperty: %w", setErr)
-		}
-		if handle != 0 {
-			if setErr := op.mutator.SetEdgePropertyByHandle(srcKey, dstKey, handle, act.key, v); setErr != nil {
-				return fmt.Errorf("exec: MergeRelationship: SetEdgePropertyByHandle: %w", setErr)
-			}
 		}
 	}
 	return nil
 }
 
-// delEdgeProp removes key from the edge's per-pair store and, when handle is
-// non-zero, mirrors the removal to the by-handle store (#1684). Used when an
+// delEdgeProp removes key from the bound relationship: the cell of its own
+// slot when a slot carries handle, the per-pair store otherwise (rmp #3137). Used when an
 // ON CREATE / ON MATCH SET RHS evaluates to null (openCypher removes the
 // property). Previously a null literal on this fast path was a silent skip;
 // removal matches the regular SET operator and the node MERGE path.
 //
-// When handle is resolved and the mutator implements [relInstancePropRemover],
-// the mutator performs both removals itself so -properties is gated on the
-// merge-bound instance's OWN bag rather than the per-pair aggregate (#2501):
-// on parallel edges the aggregate can carry a key a SIBLING wrote, which the
-// bound instance never had — removing it must count 0. The handle==0 fallback
-// keeps the pairwise path byte-identical.
+// When a slot carries handle and the mutator implements [relInstancePropRemover],
+// the mutator removes the key from that slot alone, so -properties is gated on
+// the merge-bound instance's OWN cells rather than the per-pair aggregate
+// (#2501): on parallel edges the aggregate can carry a key a SIBLING wrote,
+// which the bound instance never had — removing it must count 0. A handle no
+// slot carries takes the pairwise path ([delRelPropByHandleOrPair]).
 func (op *MergeRelationship) delEdgeProp(srcKey, dstKey string, handle uint64, key string) error {
-	if m, ok := op.mutator.(relInstancePropRemover); ok && handle != 0 {
-		if err := m.DelEdgePropertyOnInstance(srcKey, dstKey, handle, key); err != nil {
-			return err
-		}
-		return nil
-	}
-	if err := op.mutator.DelEdgeProperty(srcKey, dstKey, key); err != nil {
-		return err
-	}
-	if handle != 0 {
-		if err := op.mutator.DelEdgePropertyByHandle(srcKey, dstKey, handle, key); err != nil {
-			return err
-		}
-	}
-	return nil
+	return delRelPropByHandleOrPair(op.mutator, srcKey, dstKey, handle, key)
 }
 
 // actionEvalRow returns a row for a per-row RHS evaluator: a copy of the
@@ -753,16 +728,16 @@ func (op *MergeRelationship) currentRelValue(srcKey, dstKey string, handle uint6
 }
 
 // clearRelPropsAbsent removes every property of the bound instance whose key
-// is NOT in retain, in lock-step on the per-pair store and (when handle != 0)
-// the by-handle store. It implements the clear half of true openCypher REPLACE
-// for `SET r = {…}` / `SET r = node` (#1687).
+// is NOT in retain: from its own slot when a slot carries handle, from the
+// per-pair store otherwise. It implements the clear half of true openCypher
+// REPLACE for `SET r = {…}` / `SET r = node` (#1687).
 //
-// The keys are the union of the per-pair aggregate and the instance's own bag
-// ([relClearKeys], as the SET clause uses), and each removal goes through
-// [MergeRelationship.delEdgeProp], which records its inverse on the transaction
-// undo log — so a rolled-back statement restores the cleared values exactly —
-// and counts -properties on the instance's OWN bag rather than on the pair
-// aggregate a parallel sibling also contributes to (#2501).
+// The keys are those of the instance's own slot ([relClearKeys], as the SET
+// clause uses), and each removal goes through [MergeRelationship.delEdgeProp],
+// which records its inverse on the transaction undo log — so a rolled-back
+// statement restores the cleared values exactly — and counts -properties on
+// the instance's OWN cells rather than on the pair aggregate a parallel
+// sibling also contributes to (#2501).
 func (op *MergeRelationship) clearRelPropsAbsent(srcKey, dstKey string, handle uint64, retain []string) error {
 	existing := relClearKeys(op.mutator, srcKey, dstKey, handle)
 	if len(existing) == 0 {

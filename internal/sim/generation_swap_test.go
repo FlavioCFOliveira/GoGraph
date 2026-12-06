@@ -847,3 +847,43 @@ func TestGenerationSwap_PlanGeometryIsAlwaysEncodable(t *testing.T) {
 		t.Fatalf("the default geometry was refused: %v", err)
 	}
 }
+
+// TestGenerationSwap_CloseArmAuditIsExhaustive pins that the close arm's
+// quiescent audit covers every generation the arm PUBLISHED, not only those a
+// reader acquired (rmp #2598): a generation with a leaked reference that never
+// entered the reader registry must still fire refcount-nonzero-at-rest.
+func TestGenerationSwap_CloseArmAuditIsExhaustive(t *testing.T) {
+	t.Parallel()
+
+	cfg := DefaultGenerationSwapConfig(generationSwapDefaultSeed)
+	cfg.Readers = 1
+	plan, err := buildGenerationSwapPlan(cfg)
+	if err != nil {
+		t.Fatalf("buildGenerationSwapPlan: %v", err)
+	}
+	pub := generation.New(plan.row(0).snapshot)
+	defer pub.Close()
+	seed := pub.Current()
+	next, err := pub.Publish(plan.row(1).snapshot)
+	if err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	reg := &genSwapRegistry{}
+	reg.slot(seed) // the readers saw the seed generation only
+
+	// CONTROL: nothing held, so the audit is silent.
+	if n, found := auditGenSwapCloseArmAtRest([]*generation.Generation[struct{}]{seed, next}, reg); n != 0 || len(found) != 0 {
+		t.Fatalf("the audit of untouched generations reported %d:\n%s", n, genSwapFindingsText(found))
+	}
+
+	// INJECTION: a leaked reference on the generation no reader acquired.
+	leaked := pub.Acquire()
+	if leaked != next {
+		t.Fatal("Acquire did not return the generation just published")
+	}
+	n, found := auditGenSwapCloseArmAtRest([]*generation.Generation[struct{}]{seed, next}, reg)
+	if got := genSwapClauses(found); n != 1 || !slices.Equal(got, []string{genSwapClauseRefAtRest}) {
+		t.Fatalf("nonZero=%d clauses=%v, want 1 [%s]\n%s", n, got, genSwapClauseRefAtRest, genSwapFindingsText(found))
+	}
+	pub.Release(leaked)
+}

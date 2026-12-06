@@ -7,6 +7,7 @@ package lpg
 // Layer: short. goleak-clean (graphs are local).
 
 import (
+	"errors"
 	"sort"
 	"testing"
 
@@ -239,8 +240,9 @@ func TestByHandleID_RoundTrip(t *testing.T) {
 	}
 }
 
-// TestByHandleID_ZeroHandleNoop confirms the NodeID-keyed setters/getters are
-// no-ops for the 0 sentinel.
+// TestByHandleID_ZeroHandleNoop confirms that the NodeID-keyed setters refuse
+// the 0 sentinel with ErrEdgeHandleNotFound and store nothing (rmp #3137), and
+// that the getters return nil for it.
 func TestByHandleID_ZeroHandleNoop(t *testing.T) {
 	t.Parallel()
 	g := newDurableGraph(t)
@@ -249,14 +251,14 @@ func TestByHandleID_ZeroHandleNoop(t *testing.T) {
 	}
 	srcID, _ := g.AdjList().Mapper().Lookup("a")
 	dstID, _ := g.AdjList().Mapper().Lookup("b")
-	if err := g.SetEdgeLabelByHandleID(srcID, dstID, 0, "X"); err != nil {
-		t.Fatal(err)
+	if err := g.SetEdgeLabelByHandleID(srcID, dstID, 0, "X"); !errors.Is(err, ErrEdgeHandleNotFound) {
+		t.Fatalf("SetEdgeLabelByHandleID(0) = %v, want ErrEdgeHandleNotFound", err)
 	}
 	if l := g.EdgeLabelsByHandleID(srcID, dstID, 0); l != nil {
 		t.Fatalf("EdgeLabelsByHandleID(0) = %v, want nil", l)
 	}
-	if err := g.SetEdgePropertyByHandleID(srcID, dstID, 0, "k", Int64Value(1)); err != nil {
-		t.Fatal(err)
+	if err := g.SetEdgePropertyByHandleID(srcID, dstID, 0, "k", Int64Value(1)); !errors.Is(err, ErrEdgeHandleNotFound) {
+		t.Fatalf("SetEdgePropertyByHandleID(0) = %v, want ErrEdgeHandleNotFound", err)
 	}
 	if p := g.EdgePropertiesByHandleID(srcID, dstID, 0); p != nil {
 		t.Fatalf("EdgePropertiesByHandleID(0) = %v, want nil", p)

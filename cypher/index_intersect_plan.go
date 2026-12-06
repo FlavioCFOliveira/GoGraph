@@ -278,7 +278,7 @@ func recogniseIndexedConjunct(
 	}
 	// Numeric conjunct over the unified float64 companion.
 	if pred, ok := extractSingleNumericCmp(e, nodeVar, params); ok {
-		if sub, found := findBoundNumericBTree(idxMgr, label, pred.propKey, pending); found {
+		if sub, found := findBoundNumericRange(idxMgr, label, pred.propKey, pending); found {
 			lo, hi := rangeBoundFloats(pred)
 			count, exact := sub.RangeCount(lo, hi, budget)
 			if rangeCountWithinBudget(count, exact, budget) {

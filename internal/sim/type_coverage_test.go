@@ -32,43 +32,64 @@ func typedSeedParams(id int64) map[string]any {
 	}
 }
 
-// TestTypeCoverage_Scenario_Passes runs the registered type-coverage scenario:
-// every property kind (string/int/float/bool/list/ISO-string + the six temporal
-// types + a NULL-reading absent key) must round-trip through commit WITH ITS
-// KIND INTACT and survive crash/recovery. A nil report means every kind
-// round-tripped on every check, including post-recovery.
-func TestTypeCoverage_Scenario_Passes(t *testing.T) {
-	reg, err := DefaultRegistry()
-	if err != nil {
-		t.Fatalf("DefaultRegistry: %v", err)
-	}
-	sc, ok := reg.Lookup(ScenarioTypeCoverage)
-	if !ok {
-		t.Fatalf("type-coverage scenario not registered")
-	}
-	report, err := sc.Run(context.Background(), sc.DefaultSeed)
-	if err != nil {
-		t.Fatalf("type-coverage run: %v", err)
-	}
-	if report != nil {
-		t.Fatalf("type-coverage reported a violation (a property kind did not round-trip/survive):\n%s", report)
-	}
-}
-
-// TestTypeCoverage_NonVacuous confirms the run created Typed nodes and genuinely
-// exercised BOTH durable recovery paths — it crashed at least once and published
-// at least one real checkpoint — so the round-trip, kind and survival checks were
-// not asserted against a graph that never left memory. It also pins that the
-// temporal ORDER differs from the id order, which is what makes
-// [CheckTypedTemporalOrder] a real oracle rather than a tautology.
-func TestTypeCoverage_NonVacuous(t *testing.T) {
-	sm, report, err := runTypeCoverageSim(context.Background(), 0x7A9E5)
+// TestTypeCoverage_DefaultSeed runs the type-coverage scenario ONCE at its
+// catalogue DefaultSeed and adjudicates the four claims the package makes about
+// that run (rmp #2559).
+//
+// The four used to be four tests, each repeating this identical, bit-reproducible
+// run (about 6.8 s under -race apiece). Each subtest asserts exactly what its
+// former test asserted, over the same simulator; the two that perturb the model
+// to prove a checker can fire restore it before returning, so no subtest sees
+// another's perturbation.
+func TestTypeCoverage_DefaultSeed(t *testing.T) {
+	sc := typeCoverageScenario()
+	sm, report, err := runTypeCoverageSim(context.Background(), sc.DefaultSeed)
 	if sm != nil {
 		t.Cleanup(func() { _ = sm.Close() })
 	}
 	if err != nil {
 		t.Fatalf("runTypeCoverageSim: %v", err)
 	}
+	t.Run("ScenarioPasses", func(t *testing.T) { assertTypeCoverageScenarioPasses(t, report) })
+	t.Run("NonVacuous", func(t *testing.T) { assertTypeCoverageNonVacuous(t, sm, report) })
+	t.Run("ListPredicatesNonVacuous", func(t *testing.T) { assertTypeCoverageListPredicatesNonVacuous(t, sm, report) })
+	t.Run("SnapshotSourcedRecoveryMeasured", func(t *testing.T) {
+		assertTypeCoverageSnapshotSourcedRecoveryMeasured(t, sm, report)
+	})
+}
+
+// assertTypeCoverageScenarioPasses is the catalogue gate: every property kind
+// (string/int/float/bool/list/ISO-string + the six temporal types + a
+// NULL-reading absent key) must round-trip through commit WITH ITS KIND INTACT
+// and survive crash/recovery. A nil report means every kind round-tripped on
+// every check, including post-recovery. The catalogue entry's run function is
+// runTypeCoverage, which is the shared run with the simulator closed.
+func assertTypeCoverageScenarioPasses(t *testing.T, report *SimReport) {
+	t.Helper()
+	reg, err := DefaultRegistry()
+	if err != nil {
+		t.Fatalf("DefaultRegistry: %v", err)
+	}
+	entry, ok := reg.Lookup(ScenarioTypeCoverage)
+	if !ok {
+		t.Fatalf("type-coverage scenario not registered")
+	}
+	if want := typeCoverageScenario().DefaultSeed; entry.DefaultSeed != want {
+		t.Fatalf("catalogue DefaultSeed=%#x, the gate ran %#x", entry.DefaultSeed, want)
+	}
+	if report != nil {
+		t.Fatalf("type-coverage reported a violation (a property kind did not round-trip/survive):\n%s", report)
+	}
+}
+
+// assertTypeCoverageNonVacuous confirms the run created Typed nodes and genuinely
+// exercised BOTH durable recovery paths — it crashed at least once and published
+// at least one real checkpoint — so the round-trip, kind and survival checks were
+// not asserted against a graph that never left memory. It also pins that the
+// temporal ORDER differs from the id order, which is what makes
+// [CheckTypedTemporalOrder] a real oracle rather than a tautology.
+func assertTypeCoverageNonVacuous(t *testing.T, sm *Simulator, report *SimReport) {
+	t.Helper()
 	if report != nil {
 		t.Fatalf("violation:\n%s", report)
 	}
@@ -614,19 +635,13 @@ func TestTypeCoverage_ListPredicatesDetectPerturbation(t *testing.T) {
 	})
 }
 
-// TestTypeCoverage_ListPredicatesNonVacuous confirms the registered scenario
+// assertTypeCoverageListPredicatesNonVacuous confirms the registered scenario
 // really drove the list arm: the run must model lists that are non-empty and
 // carry at least two distinct elements over the whole run — the condition
 // [CheckTypedListPredicates] enforces — and the checker must be clean on the
 // terminal graph.
-func TestTypeCoverage_ListPredicatesNonVacuous(t *testing.T) {
-	sm, report, err := runTypeCoverageSim(context.Background(), 0x7A9E5)
-	if sm != nil {
-		t.Cleanup(func() { _ = sm.Close() })
-	}
-	if err != nil {
-		t.Fatalf("runTypeCoverageSim: %v", err)
-	}
+func assertTypeCoverageListPredicatesNonVacuous(t *testing.T, sm *Simulator, report *SimReport) {
+	t.Helper()
 	if report != nil {
 		t.Fatalf("violation:\n%s", report)
 	}
@@ -653,7 +668,9 @@ func TestTypeCoverage_ListPredicatesNonVacuous(t *testing.T) {
 	// the list arm, else the checker above would be dead code inside the run.
 	perturbed := typedSeedParams(ids[0])
 	perturbed["lst"] = []any{int64(-1), int64(-2), int64(-3)}
+	orig := sm.oracle.typed[ids[0]]
 	sm.oracle.typed[ids[0]] = perturbed
+	defer func() { sm.oracle.typed[ids[0]] = orig }()
 	saw := false
 	for _, v := range checkTypedAll(0, sm.Oracle(), sm.engine) {
 		if strings.HasPrefix(v.Op, "typed list") {

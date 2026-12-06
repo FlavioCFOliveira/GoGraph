@@ -1160,6 +1160,13 @@ type expectedMetric struct {
 var expectedMetrics = []expectedMetric{
 	{"cypher.Run", "histogram", "Engine.Run"},
 	{"cypher.RunInTx", "histogram", "Engine.RunInTx"},
+	// The query-level series (rmp #2201). They are LABELLED families —
+	// api="run" | "run_in_tx" | "explicit_tx" — so their presence is the family's
+	// TYPE line and the value reported below is the sum across its series.
+	{"cypher.query.started", "counter", "every statement entry point"},
+	{"cypher.query.completed", "counter", "statements that returned without error"},
+	{"cypher.query.latency", "histogram", "statement entry to return"},
+	{"cypher.query.rows", "counter", "rows materialised by completed statements"},
 	{"cypher.plan_cache.misses", "counter", "Engine.Run (first compile)"},
 	{"cypher.plan_cache.hits", "counter", "Engine.Run (repeat query)"},
 	{"search.Dijkstra", "histogram", "search.Dijkstra"},
@@ -1302,24 +1309,33 @@ func parseSeries(text string) map[string]string {
 }
 
 // seriesValue returns the scalar behind a metric: a counter's value, or a
-// histogram's total observation count (the <name>_count line).
+// histogram's total observation count (the <name>_count line). For a labelled
+// family it is the sum over every series of the family — the unlabelled sample
+// and each <name>{...} sample alike.
 func seriesValue(text, name, kind string) (uint64, bool) {
 	target := name
 	if kind == "histogram" {
 		target = name + "_count"
 	}
+	var sum uint64
+	found := false
 	for _, line := range strings.Split(text, "\n") {
 		if strings.HasPrefix(line, "#") {
 			continue
 		}
 		fields := strings.Fields(line)
-		if len(fields) == 2 && fields[0] == target {
-			if v, err := strconv.ParseUint(fields[1], 10, 64); err == nil {
-				return v, true
-			}
+		if len(fields) != 2 {
+			continue
+		}
+		if fields[0] != target && !strings.HasPrefix(fields[0], target+"{") {
+			continue
+		}
+		if v, err := strconv.ParseUint(fields[1], 10, 64); err == nil {
+			sum += v
+			found = true
 		}
 	}
-	return 0, false
+	return sum, found
 }
 
 // promName mirrors the Prometheus backend's name sanitisation: every byte
@@ -1444,13 +1460,16 @@ func driveBoltServer(ctx context.Context, w io.Writer, eng *cypher.Engine) error
 	shutErr := srv.Shutdown(shutCtx)
 	shutCancel()
 	serveCancel()
-	<-serveErr
+	serveRet := <-serveErr
 
 	if driveErr != nil {
 		return driveErr
 	}
 	if shutErr != nil {
 		return fmt.Errorf("shutdown: %w", shutErr)
+	}
+	if serveRet != nil {
+		return fmt.Errorf("serve: %w", serveRet)
 	}
 	return nil
 }

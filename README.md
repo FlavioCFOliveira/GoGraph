@@ -5,34 +5,29 @@ designed to scale from in-memory graphs to graphs that exceed RAM.
 
 ## Status
 
-**Current release: `v0.17.2`.** This is the project's **twenty-fourth
+**Current release: `v0.18.0`.** This is the project's **twenty-fifth
 release**, published at a pre-1.0 baseline: under Semantic Versioning a
 `0.y.z` version signals that the public API is **not yet stable** and may
 change without a major bump while the module matures toward `1.0.0`.
-`v0.17.2` is a pre-1.0 **PATCH** release of **10 commits** — 8 changes and
-2 merges — from **one sprint**, 369 (*Bounded rollback latency and memory
-for cut write statements*), plus two stabilisation commits on the release
-branch. No exported identifier was added, removed or
-re-signed, no WAL or on-disk format changed, and `go.mod` and `go.sum` are
-unchanged from `v0.17.1`: the upgrade is a drop-in version bump.
+`v0.18.0` is a pre-1.0 **MINOR** release of **162 commits** — 156 changes
+and 6 merges — from **four sprints**: 371 (*Find and optimize excessive
+memory usage*), 372 (*Store each edge property once, in slot columns*), 375
+(*Test-suite efficiency campaign*) and 376 (*Bug fixes and improvements*).
 
-**Upgrade if you embed `v0.17.1` or earlier.** A write statement cut by its
-context deadline rolled back in quadratic time: the rollback deleted each
-node the statement had created through the ordinary delete path, copying
-the whole tombstone bitmap once per node. A `MATCH (a), (b), (c) CREATE ()`
-over 600 nodes cut at 1 s returned **8.6 to 9.2 s** after its deadline and
-peaked at about **1.7 GB** of heap; it now returns about **1.4 s** after the
-deadline with a peak of about **0.75 GB** (rmp #3122, #3123). The rollback
-is now linear, at about 1 µs per created node.
+**This release breaks the exported API and the on-disk format.** 34 exported
+changes in the Cypher pipeline packages (`cypher/exec`, `cypher/ir`,
+`cypher/expr`, `cypher/ast`, `cypher/parser`) are incompatible. A store is
+migrated in place on its first open and is then **refused by `v0.17.2` and
+earlier**: back up a store before its first open if a rollback must remain
+possible.
 
-**Constraints now hold under concurrent writes and constraint DDL.** A
-`REMOVE` racing a peer's rolled-back removal could commit a node missing a
-property its `NOT NULL` constraint requires (rmp #3127), and a transaction
-freeing a `UNIQUE` value released it before it was visible, so readers could
-briefly see two holders (rmp #3128). One behaviour change: a concurrent
-write of a just-freed `UNIQUE` value, between the freeing transaction's
-commit decision and its visibility, is now refused with a constraint
-violation; a retry succeeds.
+**What it adds:** `CALL { … }` subqueries and `CALL { … } IN TRANSACTIONS`,
+`COLLECT { … }`, the `POINT` type, relationship and bit-sliced indexes,
+`USING` query hints, property-type constraints, dynamic property keys, and
+Bolt `PULL` results streamed with bounded memory. Edge properties are stored
+once: on the 2.2 GB measurement store, open time fell from **47 s to
+15.0 s** and the live heap from **4 132 MiB to 1 701 MiB**. GO-2026-6865 is
+fixed by upgrading `klauspost/compress` to v1.20.5.
 
 The two compliance invariants remain in force: the module is **100 %
 openCypher TCK-compliant at the execution level** (**3 897/3 897
@@ -41,9 +36,9 @@ ACID-compliant**.
 
 The module uses the conventional Go path
 `github.com/FlavioCFOliveira/GoGraph` and is fetchable with
-`go get github.com/FlavioCFOliveira/GoGraph@v0.17.2`. See
+`go get github.com/FlavioCFOliveira/GoGraph@v0.18.0`. See
 [CHANGELOG.md](CHANGELOG.md) and
-[release-notes/v0.17.2.md](release-notes/v0.17.2.md) for the full release
+[release-notes/v0.18.0.md](release-notes/v0.18.0.md) for the full release
 narrative, the behaviour changes a caller must know about, and what the
 release does **not** establish.
 
@@ -69,7 +64,7 @@ release does **not** establish.
   rotation across readers/writers.
 - `github.com/FlavioCFOliveira/GoGraph/graph/lpg` — Labelled Property Graph model (vertex and
   edge labels, typed properties; `PropertyValue` covers string,
-  int64, float64, bool, time.Time, []byte, and list ([]PropertyValue)).
+  int64, float64, bool, time.Time, []byte, list ([]PropertyValue), temporal (`Temporal`) and point (`Point`)).
 - `github.com/FlavioCFOliveira/GoGraph/graph/lpg/schema` — optional type schema with `Validate`.
 - `github.com/FlavioCFOliveira/GoGraph/graph/index` — `Manager` coordinating named indexes and
   fanning out `Change` events to subscribers.
@@ -78,6 +73,11 @@ release does **not** establish.
   index.
 - `github.com/FlavioCFOliveira/GoGraph/graph/index/btree` — order-preserving B+ tree range
   property index (backs the Cypher range-predicate index seek).
+- `github.com/FlavioCFOliveira/GoGraph/graph/index/bsi` — bit-sliced index over one integer
+  node property: range predicates and `sum`, `min`, `max` and `count` answered by bitmap
+  arithmetic (backs `OPTIONS {indexType: 'bsi'}`).
+- `github.com/FlavioCFOliveira/GoGraph/graph/index/relprop` — relationship-property index over
+  one (relationship type, property) pair, and the relationship-type (LOOKUP) index.
 - `github.com/FlavioCFOliveira/GoGraph/graph/query` — fluent `MATCH`-style pattern engine.
 - `github.com/FlavioCFOliveira/GoGraph/graph/io/csv` · `graph/io/graphml` · `graph/io/dot` ·
   `graph/io/jsonl` — interchange formats for CSV, GraphML, DOT,
@@ -312,10 +312,11 @@ make ci
 ```
 
 The pipeline runs, in this order, `go mod tidy`, `gofmt`, `go vet`,
-`go build`, the knowledge-graph fidelity gate, `govulncheck`,
+`go build`, `govulncheck`,
 `golangci-lint run`, and then the three test phases — the
 uninstrumented phase, the serial timing phase, and the short test
-layer under the race detector (`go test -race ./...`). The order is
+layer under the race detector (`go test -race` over every package except
+`./examples/...`, which `make test-examples` runs deliberately). The order is
 deliberate: every check that concludes in seconds runs before any test
 phase, so a lint or vet failure costs seconds rather than the whole
 suite, and the module suite runs **exactly once**. It must be green
@@ -511,6 +512,8 @@ graph/index               — Manager fanning out Change events to subscribers
 graph/index/label         — Roaring-bitmap inverted label index
 graph/index/hash          — sharded hash exact-match property index
 graph/index/btree         — order-preserving range property index
+graph/index/bsi           — bit-sliced integer property index (ranges and aggregates)
+graph/index/relprop       — relationship-property and relationship-type (LOOKUP) indexes
 graph/query               — fluent MATCH-style pattern engine
 graph/io/csv              — edge-list CSV reader and writer
 graph/io/graphml          — GraphML XML reader and writer

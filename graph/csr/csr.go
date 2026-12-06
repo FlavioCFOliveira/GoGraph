@@ -159,6 +159,17 @@ func buildFromAdjList[N comparable, W any](
 			nb, _, h = adj.LoadEntryH(graph.NodeID(id))
 		}
 		vertices[id] = total
+		// An id with no adjacency entry contributes no arc and no handle
+		// whatever live answers, so the predicate is not asked. This keeps the
+		// build's predicate calls proportional to the POPULATED ids rather
+		// than to MaxNodeID: after crash restarts the id space of an 80-node
+		// graph spans 33,536 ids (unused reservation blocks become holes), and
+		// one predicate call per hole dominated the build (rmp #3151). The
+		// h == nil half keeps the handle-column decision below byte-identical
+		// for a live source whose entry holds an empty, non-nil handle slice.
+		if len(nb) == 0 && h == nil {
+			continue
+		}
 		if !live(graph.NodeID(id)) {
 			continue // tombstoned source contributes no arcs
 		}
@@ -186,6 +197,14 @@ func buildFromAdjList[N comparable, W any](
 	// Pass 2: write surviving out-edges element-by-element so the parallel
 	// weights/handles columns stay arc-aligned after filtering.
 	for id := uint64(0); id < maxID; id++ {
+		// A source pass one counted no surviving arc for writes nothing here,
+		// so neither its entry nor its liveness is read again (rmp #3151).
+		// For a snapshot build the entry is immutable, so this is exact; for a
+		// present build it also stops a source that GREW between the passes
+		// from writing into the next source's slots.
+		if vertices[id] == vertices[id+1] {
+			continue
+		}
 		if !live(graph.NodeID(id)) {
 			continue
 		}
@@ -322,6 +341,12 @@ func buildFromAdjListRaw[N comparable, W any](adj *adjlist.AdjList[N, W], at adj
 	// Pass 2: write out-edges. Two passes avoid the O(V) cost of a
 	// follow-up shift to compute offsets from edge writes.
 	for id := uint64(0); id < maxID; id++ {
+		// Skip, from the offsets pass one wrote, every id with no arc before
+		// loading its entry: on a sparse id space most ids are holes, and a
+		// second load per hole is pure waste (rmp #3151).
+		if vertices[id] == vertices[id+1] {
+			continue
+		}
 		var nb []graph.NodeID
 		var ws []W
 		var h []uint64
@@ -330,9 +355,6 @@ func buildFromAdjListRaw[N comparable, W any](adj *adjlist.AdjList[N, W], at adj
 			nb, ws, h = v.Neighbours, v.Weights, v.Handles
 		} else {
 			nb, ws, h = adj.LoadEntryH(graph.NodeID(id))
-		}
-		if len(nb) == 0 {
-			continue
 		}
 		start := vertices[id]
 		copy(edges[start:], nb)
@@ -638,19 +660,38 @@ func (c *CSR[W]) BuildReverse() *CSR[W] {
 	if maxID == 0 {
 		return &CSR[W]{vertices: []uint64{0}}
 	}
-	// Pass 1: count incoming edges per destination.
-	inDeg := make([]uint64, maxID+1)
+	// The offsets array is the ONLY NodeID-indexed allocation: the in-degree
+	// counts and the scatter cursors live in it too. A separate inDeg and
+	// cursor array each cost another MaxNodeID-sized large object, and on a
+	// sparse id space (33,536 ids for 80 nodes after crash restarts) those
+	// large allocations were the build's dominant cost, through the
+	// runtime's madvise on fresh spans (rmp #3151, CPU and heap profiles of
+	// internal/sim).
+	//
+	// Pass 1: count incoming edges per destination into revVerts[v].
+	revVerts := make([]uint64, maxID+1)
 	for u := uint64(0); u+1 < uint64(len(c.vertices)); u++ {
 		for k := c.vertices[u]; k < c.vertices[u+1]; k++ {
-			inDeg[uint64(c.edges[k])+1]++
+			revVerts[c.edges[k]]++
 		}
 	}
-	// Prefix sum -> reversed-vertices offsets.
-	revVerts := make([]uint64, maxID+1)
-	for i := uint64(1); i <= maxID; i++ {
-		revVerts[i] = revVerts[i-1] + inDeg[i]
+	// Fail-stop on a destination out of range, at O(1) cost. A destination
+	// above maxID already panics on the index bound above; one EQUAL to
+	// maxID lands in revVerts[maxID], which holds no count and is overwritten
+	// with the total below, so without this check the snapshot would come out
+	// silently wrong. Only a malformed [FromArrays] input can reach it
+	// (rmp #3151).
+	if revVerts[maxID] != 0 {
+		panic("csr: BuildReverse: edge destination out of range")
 	}
-	totalEdges := revVerts[maxID]
+	// Inclusive prefix sum: revVerts[v] becomes the END of v's run. Every
+	// destination is below maxID, so revVerts[maxID] holds no count and is
+	// set to the total.
+	for i := uint64(1); i < maxID; i++ {
+		revVerts[i] += revVerts[i-1]
+	}
+	totalEdges := revVerts[maxID-1]
+	revVerts[maxID] = totalEdges
 	revEdges := make([]graph.NodeID, totalEdges)
 	var revWeights []W
 	if c.weights != nil {
@@ -664,19 +705,26 @@ func (c *CSR[W]) BuildReverse() *CSR[W] {
 	// travels with its edge: the reverse slot for edge (u, v) carries the
 	// same handle as the forward slot, so a logical edge keeps one
 	// identity across both adjacency directions.
-	cursor := make([]uint64, maxID)
-	for u := uint64(0); u+1 < uint64(len(c.vertices)); u++ {
-		for k := c.vertices[u]; k < c.vertices[u+1]; k++ {
-			v := uint64(c.edges[k])
-			pos := revVerts[v] + cursor[v]
-			revEdges[pos] = graph.NodeID(u)
+	//
+	// The scatter runs BACKWARDS (sources descending, each run from its end)
+	// and decrements revVerts[v] before each write, so every run fills from
+	// its end towards its start: the result is the same layout a forward
+	// scatter produces (runs ordered by source, then by forward position),
+	// and each revVerts[v] finishes at the START of v's run, which is the
+	// offset the CSR needs — no cursor array and no shift pass (rmp #3151).
+	for u := uint64(len(c.vertices)) - 1; u > 0; u-- {
+		src := u - 1
+		for k := c.vertices[u]; k > c.vertices[src]; k-- {
+			v := c.edges[k-1]
+			revVerts[v]--
+			pos := revVerts[v]
+			revEdges[pos] = graph.NodeID(src)
 			if revWeights != nil {
-				revWeights[pos] = c.weights[k]
+				revWeights[pos] = c.weights[k-1]
 			}
 			if revHandles != nil {
-				revHandles[pos] = c.handles[k]
+				revHandles[pos] = c.handles[k-1]
 			}
-			cursor[v]++
 		}
 	}
 	return &CSR[W]{

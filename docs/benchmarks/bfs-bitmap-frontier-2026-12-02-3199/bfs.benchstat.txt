@@ -1,0 +1,34 @@
+goos: darwin
+goarch: arm64
+pkg: github.com/FlavioCFOliveira/GoGraph/search
+cpu: Apple M4
+                                 │   old.txt    │              new.txt               │
+                                 │    sec/op    │    sec/op     vs base              │
+BFSDirectionOpt_RMAT/scale=14-10   225.8µ ± ∞ ¹   207.8µ ± ∞ ¹  -7.94% (p=0.008 n=5)
+BFSDirectionOpt_RMAT/scale=16-10   1.157m ± ∞ ¹   1.117m ± ∞ ¹  -3.52% (p=0.008 n=5)
+BFSDirectionOpt_RMAT/scale=18-10   5.271m ± ∞ ¹   4.967m ± ∞ ¹  -5.78% (p=0.008 n=5)
+BFSDirectionOpt_PowerLaw-10        29.33m ± ∞ ¹   28.26m ± ∞ ¹  -3.63% (p=0.008 n=5)
+geomean                            2.521m         2.389m        -5.23%
+¹ need >= 6 samples for confidence interval at level 0.95
+
+                                 │    old.txt    │                new.txt                │
+                                 │     B/op      │     B/op       vs base                │
+BFSDirectionOpt_RMAT/scale=14-10     25.00 ± ∞ ¹     23.00 ± ∞ ¹  -8.00% (p=0.016 n=5)
+BFSDirectionOpt_RMAT/scale=16-10   1.107Ki ± ∞ ¹   1.062Ki ± ∞ ¹  -4.14% (p=0.008 n=5)
+BFSDirectionOpt_RMAT/scale=18-10   24.56Ki ± ∞ ¹   23.24Ki ± ∞ ¹  -5.39% (p=0.008 n=5)
+BFSDirectionOpt_PowerLaw-10          0.000 ± ∞ ¹     0.000 ± ∞ ¹       ~ (p=1.000 n=5) ²
+geomean                                        ³                  -4.43%               ³
+¹ need >= 6 samples for confidence interval at level 0.95
+² all samples are equal
+³ summaries must be >0 to compute geomean
+
+                                 │   old.txt   │               new.txt               │
+                                 │  allocs/op  │  allocs/op   vs base                │
+BFSDirectionOpt_RMAT/scale=14-10   0.000 ± ∞ ¹   0.000 ± ∞ ¹       ~ (p=1.000 n=5) ²
+BFSDirectionOpt_RMAT/scale=16-10   0.000 ± ∞ ¹   0.000 ± ∞ ¹       ~ (p=1.000 n=5) ²
+BFSDirectionOpt_RMAT/scale=18-10   0.000 ± ∞ ¹   0.000 ± ∞ ¹       ~ (p=1.000 n=5) ²
+BFSDirectionOpt_PowerLaw-10        0.000 ± ∞ ¹   0.000 ± ∞ ¹       ~ (p=1.000 n=5) ²
+geomean                                      ³                +0.00%               ³
+¹ need >= 6 samples for confidence interval at level 0.95
+² all samples are equal
+³ summaries must be >0 to compute geomean

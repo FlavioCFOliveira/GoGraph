@@ -15,7 +15,8 @@ const layoutMemoMaxEntries = 256
 // layoutMemo caches, for one [planCacheEntry], the row-layout snapshots the read
 // build takes of its schema (rmp #3097): the [rowSchema] a Filter predicate binds
 // against, and the input-schema copy and general-path [rowSchema] a Projection
-// binds against. Without it every execution of a cached plan copied the schema
+// binds against. It also caches the binding programs resolved against those
+// snapshots (rmp #3098, see [bindProgram]). Without it every execution of a cached plan copied the schema
 // map and rebuilt its column walk at each of those sites — 5.9 copies, 765 B per
 // execution of an indexed point read (docs/design-plan-pure-separation.md §1).
 //
@@ -37,18 +38,49 @@ const layoutMemoMaxEntries = 256
 //
 // Safe for concurrent use by every execution of the entry. Each key is stored
 // at most once (LoadOrStore) and never overwritten or deleted; a stored
-// [rowSchema] and its map are never written after publication — every consumer
-// of a snapshot only reads it (rowBindPlan, the typed predicate parser, the
-// projection fast paths). Executions therefore share only read-only state.
+// [rowSchema] and its map, and a stored [bindProgram], are never written after
+// publication — every consumer of a snapshot or a program only reads it
+// (rowBindPlan, the typed predicate parser, the projection fast paths, the
+// per-row binding ladder). Executions therefore share only read-only state.
 type layoutMemo struct {
 	filter    sync.Map // ast.Expression (pointer) -> *rowSchema
 	projInput sync.Map // *ir.ProjectionItem -> *rowSchema (cols only is read)
 	projGen   sync.Map // *ir.ProjectionItem -> *rowSchema
 
-	entries atomic.Int64
+	// programs holds the resolved binding programs of the entry's row-binding
+	// sites (rmp #3098): site key (a predicate or projection-item pointer) ->
+	// *bindProgram. A stored program is immutable and is reused only when
+	// [bindProgram.reusableFor] proves the execution would resolve the same one.
+	programs sync.Map
 
-	// hits and misses let a test prove the memo is consulted.
-	hits, misses atomic.Int64
+	entries     atomic.Int64
+	progEntries atomic.Int64
+
+	// hits and misses let a test prove the memo is consulted; progHits and
+	// progMisses do the same for programs.
+	hits, misses         atomic.Int64
+	progHits, progMisses atomic.Int64
+}
+
+// program returns the program stored for key, or nil.
+func (lm *layoutMemo) program(key any) *bindProgram {
+	v, ok := lm.programs.Load(key)
+	if !ok {
+		return nil
+	}
+	//nolint:forcetypeassert // the program map is unexported and only ever stores *bindProgram
+	return v.(*bindProgram)
+}
+
+// storeProgram stores prog for key when key holds none yet and the ceiling
+// allows. A stored program is never overwritten or deleted.
+func (lm *layoutMemo) storeProgram(key any, prog *bindProgram) {
+	if lm.progEntries.Load() >= layoutMemoMaxEntries {
+		return
+	}
+	if _, loaded := lm.programs.LoadOrStore(key, prog); !loaded {
+		lm.progEntries.Add(1)
+	}
 }
 
 // rowSchemaAt returns a snapshot of schema for the build site (m, key): the

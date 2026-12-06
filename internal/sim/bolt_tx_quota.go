@@ -31,16 +31,16 @@ package sim
 // the wrong principal, or refused the right one at the wrong count, or refused
 // for an entirely different limit that happens to share the code.
 //
-// # rmp #2561: a quota-refused BEGIN leaves the session READY
+// # rmp #3187: a quota-refused BEGIN moves the session to FAILED
 //
-// handleBegin's quota branch returns BEFORE Transition and never calls
-// enterFailed (bolt/server/session.go:1597-1606), unlike the adjacent newTx
-// failure path immediately above it, which does call enterFailed (:1583). The
-// session therefore stays in whatever state it was — READY — and its next
-// message is served normally rather than IGNORED. That is observable from the
-// client, and this arm PINS it: an autocommit statement sent down the refused
-// connection must SUCCEED. If #2561 is closed by making the refusal enter FAILED,
-// this clause fails on purpose and is updated with the ticket.
+// handleBegin's quota branch refuses through failWith, like every other refused
+// BEGIN, so the session enters FAILED while the refusal keeps its retryable
+// TRANSIENT code (user decision on rmp #3187, superseding the READY that rmp
+// #2561 pinned). A statement pipelined behind the refusal must therefore be
+// IGNORED — never auto-committed — and the client recovers with ONE RESET, after
+// which the same connection is served again. This arm pins both halves: an
+// autocommit statement sent down the refused connection is IGNORED, and after a
+// RESET the same statement SUCCEEDS.
 //
 // # The three ways a slot comes back
 //
@@ -52,17 +52,20 @@ package sim
 //   - the IDLE REAPER reclaims one, on virtual time, at the advance ordinal an
 //     independent [idleReapModel] predicts;
 //   - server.Server.TerminateTransaction reclaims one, by operator action;
-//   - a DE-AUTHORISED session's refused COMMIT reclaims one. That last is the
-//     clause rmp #2482 carries over from the #2481 security review: a COMMIT
-//     refused after LOGOFF satisfies the auth scenario's WAL-frame and
-//     ghost-node oracles even if the transaction were left OPEN with its quota
-//     slot held and its registry entry live, because a refusal that skipped
-//     enterFailed would write nothing either. Only the registry and the quota can
-//     tell the two apart.
+//   - a LOGOFF sent with the transaction open reclaims one. Since rmp #3188 the
+//     server follows Bolt 5.1: LOGOFF outside READY is answered with a FAILURE,
+//     the open transaction is rolled back and the connection is closed, so no
+//     COMMIT can follow it. That is the clause rmp #2482 carries over from the
+//     #2481 security review: a de-authorisation that left the transaction OPEN
+//     with its quota slot held and its registry entry live would satisfy the
+//     auth scenario's WAL-frame and ghost-node oracles, because it would write
+//     nothing either. Only the registry and the quota can tell the two apart.
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 	"time"
@@ -120,8 +123,8 @@ const txQuotaRefusalCeiling = 5 * time.Second
 
 // The labels the arm writes under.
 const (
-	// txQuotaGhostLabel is carried by the node staged inside the transaction whose
-	// de-authorised COMMIT is refused. It must be absent live and after recovery.
+	// txQuotaGhostLabel is carried by the node staged inside the transaction the
+	// refused LOGOFF rolls back. It must be absent live and after recovery.
 	txQuotaGhostLabel = "TxQuotaGhost"
 	// txQuotaHonestLabel is carried by the autocommit writes bracketing the run,
 	// which prove the WAL frame counter and the engine are live instruments.
@@ -133,16 +136,19 @@ const (
 	// txQuotaRefusalCode is what a BEGIN over the cap is answered with
 	// (bolt/server/session.go:1603).
 	txQuotaRefusalCode = "Neo.TransientError.Transaction.MaximumTransactionLimitReached"
-	// txQuotaLogoffRefusalCode is what a COMMIT from a de-authorised session is
-	// answered with: handleCommit's !s.authenticated gate routes to failTransition
-	// (bolt/server/session.go:1656-1657), which returns
-	// Neo.ClientError.Request.Invalid naming the ORIGIN state.
+	// txQuotaLogoffRefusalCode is what a LOGOFF sent with a transaction open is
+	// answered with (rmp #3188): handleLogoff refuses every state but READY with
+	// Neo.ClientError.Request.Invalid naming the ORIGIN state, rolls the
+	// transaction back and closes the connection, as Bolt 5.1 requires.
 	txQuotaLogoffRefusalCode = "Neo.ClientError.Request.Invalid"
-	// txQuotaLogoffOriginState is the state failTransition must name: the session
-	// is in TX_READY when the COMMIT arrives, because LOGOFF from TX_READY leaves
-	// it there. Pinning the origin state is what distinguishes a refusal by the
-	// AUTHENTICATION gate from one by the state machine, which share a code.
+	// txQuotaLogoffOriginState is the state the refusal must name: the session is
+	// in TX_READY when the LOGOFF arrives, because the transaction is open.
 	txQuotaLogoffOriginState = "TX_READY"
+	// txQuotaLogoffRefusalMessage is the refusal text in full. Pinning the message
+	// and its origin state is what attributes the refusal to the
+	// LOGOFF-with-a-transaction-open rule: the same code answers every illegal
+	// message, and a LOGOFF in READY is not refused at all.
+	txQuotaLogoffRefusalMessage = "illegal message *proto.Logoff in state " + txQuotaLogoffOriginState
 )
 
 // The BEGIN roster, in the order the arm drives it. Each name is a phase, and
@@ -284,13 +290,17 @@ type BoltTxQuotaEvidence struct {
 	// injected clock, WantTimers the harness's own prediction of the total, and
 	// Nows the read counter (not seed-pure; see the type comment). Touches is how
 	// many open transactions the arm deliberately re-armed by sending them a
-	// message after the clock had moved.
+	// message after the clock had moved. Streams is how many autocommit reads the
+	// server served as streamed Results: since rmp #1826 MaxTxIdleTime bounds an
+	// open autocommit stream too (design decision D4), so each one arms one timer
+	// for its RUN-to-PULL window, which its PULL stops before any advance.
 	TimersTotal int64
 	WantTimers  int64
 	Untils      int64
 	Tickers     int64
 	Nows        int64
 	Touches     int
+	Streams     int
 
 	// Begins is the BEGIN ledger, in the order the arm sent them.
 	Begins []BoltTxQuotaBegin
@@ -305,13 +315,15 @@ type BoltTxQuotaEvidence struct {
 	// Limit; the refusal's own text is on its ledger row.
 	WantRefusalMessage string
 
-	// PostRefusalAccepted records that an autocommit statement sent down the
-	// REFUSED connection was served. It pins rmp #2561: the quota branch returns
-	// before Transition and never enters FAILED, so the session is still READY.
-	// PostRefusalCode and PostRefusalMessage carry what it was answered instead.
-	PostRefusalAccepted bool
-	PostRefusalCode     string
-	PostRefusalMessage  string
+	// PostRefusalIgnored records that an autocommit statement sent down the
+	// REFUSED connection was IGNORED, and PostResetServed that the same statement
+	// was served once the client sent RESET. Together they pin rmp #3187: the
+	// quota refusal enters FAILED, and one RESET recovers the connection.
+	// PostRefusalCode and PostRefusalMessage carry any FAILURE answered instead.
+	PostRefusalIgnored bool
+	PostResetServed    bool
+	PostRefusalCode    string
+	PostRefusalMessage string
 
 	// PredictedReapOrdinals is [idleReapModel.reapOrdinalsWithin] computed BEFORE
 	// the advances ran, over the three transactions open at that point;
@@ -333,13 +345,16 @@ type BoltTxQuotaEvidence struct {
 	TerminateOutcome txTerminateOutcome
 	TerminatedGone   bool
 
-	// The de-authorised-refusal composition (the rmp #2482 carry-over clause).
-	// LogoffCommitCode and LogoffCommitMessage are what the refused COMMIT was
-	// answered with, and LogoffEntryGone that the registry entry was reclaimed
-	// rather than merely left behind by a refusal that wrote nothing.
-	LogoffCommitCode    string
-	LogoffCommitMessage string
-	LogoffEntryGone     bool
+	// The LOGOFF-with-a-transaction-open composition (the rmp #2482 carry-over
+	// clause, under the Bolt 5.1 rule of rmp #3188). LogoffCode and LogoffMessage
+	// are what the LOGOFF was answered with; LogoffClosed that the server closed
+	// the connection after it, so the COMMIT the harness sent next reached no
+	// session; LogoffEntryGone that the registry entry was reclaimed rather than
+	// merely left behind by a refusal that wrote nothing.
+	LogoffCode      string
+	LogoffMessage   string
+	LogoffClosed    bool
+	LogoffEntryGone bool
 
 	// Windows are the honest autocommit writes bracketing the run.
 	Windows []BoltTxWriteWindow
@@ -547,8 +562,9 @@ func (r *boltTxQuotaRunner) drive(ctx context.Context) error {
 	// The harness's own prediction of the total: one timer per ACCEPTED BEGIN
 	// (handleBegin arms exactly one, and a refused BEGIN never reaches the arming
 	// because it returns before txActive is set), plus one per deliberate touch,
-	// each of which re-arms because the clock has moved since its BEGIN.
-	r.ev.WantTimers = int64(r.ev.acceptedBegins() + r.ev.Touches)
+	// each of which re-arms because the clock has moved since its BEGIN, plus one
+	// per streamed autocommit read (decision D4).
+	r.ev.WantTimers = int64(r.ev.acceptedBegins() + r.ev.Touches + r.ev.Streams)
 
 	if r.ev.GhostsLive, err = countLabelOverWire(r.honest, txQuotaGhostLabel); err != nil {
 		return err
@@ -636,7 +652,7 @@ func (r *boltTxQuotaRunner) begin(ctx context.Context, phase, principal, mode st
 	}, fmt.Sprintf("the registry never listed the transaction opened in phase %s", phase)); werr != nil {
 		return werr
 	}
-	if werr := waitForTxRegistry(func() bool { return r.probe.Timers() >= int64(accepted+r.ev.Touches) },
+	if werr := waitForTxRegistry(func() bool { return r.probe.Timers() >= int64(accepted+r.ev.Touches+r.ev.Streams) },
 		fmt.Sprintf("the server never armed the timer for the BEGIN in phase %s", phase)); werr != nil {
 		return werr
 	}
@@ -718,9 +734,9 @@ func (r *boltTxQuotaRunner) fillCap(ctx context.Context) error {
 }
 
 // refuse drives one BEGIN that must be refused by the cap, and — for the FIRST
-// refusal — then sends an autocommit statement down the same connection to pin
-// rmp #2561: the quota branch never enters FAILED, so the session is still READY
-// and the next message is served.
+// refusal — then sends an autocommit statement down the same connection, which
+// must be IGNORED because the refusal entered FAILED (rmp #3187), then RESET, and
+// the same statement again, which must now be served.
 func (r *boltTxQuotaRunner) refuse(ctx context.Context, phase string) error {
 	if berr := r.begin(ctx, phase, txQuotaPrincipalA, "r"); berr != nil {
 		return berr
@@ -732,24 +748,74 @@ func (r *boltTxQuotaRunner) refuse(ctx context.Context, phase string) error {
 	if derr := armTxReadDeadline(c); derr != nil {
 		return derr
 	}
-	resp, err := c.Run("RETURN 1", nil)
+	// On FAILED the RUN is IGNORED; the PULL behind it is IGNORED too, and is
+	// drained so the connection is in step for the RESET.
+	served, ignored, err := r.postRefusalStatement(c)
 	if err != nil {
-		return fmt.Errorf("sim: bolt-tx-quota post-refusal RUN: %w", err)
+		return fmt.Errorf("sim: bolt-tx-quota post-refusal statement: %w", err)
+	}
+	r.ev.PostRefusalIgnored = ignored && !served
+	r.noteServed(phase, served)
+	if served {
+		// Served without a RESET: the session was left READY, the pre-#3187 shape.
+		return clearTxReadDeadline(c)
+	}
+	resp, err := c.Reset()
+	if err != nil {
+		return fmt.Errorf("sim: bolt-tx-quota post-refusal RESET: %w", err)
 	}
 	if !isSuccess(resp) {
 		r.ev.PostRefusalCode, r.ev.PostRefusalMessage = failureCode(resp), failureMessage(resp)
 		return clearTxReadDeadline(c)
 	}
+	served, _, err = r.postRefusalStatement(c)
+	if err != nil {
+		return fmt.Errorf("sim: bolt-tx-quota post-RESET statement: %w", err)
+	}
+	r.ev.PostResetServed = served
+	r.noteServed(phase, served)
+	return clearTxReadDeadline(c)
+}
+
+// noteServed counts a served post-refusal `RETURN 1` in Streams when the BEGIN of
+// phase was refused: the statement then ran in autocommit as a streamed read, and
+// the server armed one idle-bound timer between its RUN and its PULL (decision
+// D4, rmp #1826). When the BEGIN was accepted — the cap-disabled control — the
+// statement ran inside that transaction, whose timer is already armed for the
+// same instant, so it arms none.
+func (r *boltTxQuotaRunner) noteServed(phase string, served bool) {
+	if b := r.ev.beginFor(phase); served && b != nil && !b.Accepted {
+		r.ev.Streams++
+	}
+}
+
+// postRefusalStatement sends `RETURN 1` and PULL down c and reports whether it
+// was served (both SUCCESS) or IGNORED. A FAILURE is recorded on the evidence.
+// [boltTxQuotaRunner.noteServed] counts a served statement that ran outside a
+// transaction in Streams.
+func (r *boltTxQuotaRunner) postRefusalStatement(c *WireClient) (served, ignored bool, err error) {
+	resp, err := c.Run("RETURN 1", nil)
+	if err != nil {
+		return false, false, err
+	}
 	_, terminal, err := c.PullAll()
 	if err != nil {
-		return fmt.Errorf("sim: bolt-tx-quota post-refusal PULL: %w", err)
+		return false, false, err
 	}
-	if isSuccess(terminal) {
-		r.ev.PostRefusalAccepted = true
-	} else {
-		r.ev.PostRefusalCode, r.ev.PostRefusalMessage = failureCode(terminal), failureMessage(terminal)
+	switch {
+	case isSuccess(resp) && isSuccess(terminal):
+		return true, false, nil
+	case isIgnored(resp) && isIgnored(terminal):
+		return false, true, nil
+	default:
+		for _, m := range []any{resp, terminal} {
+			if !isSuccess(m) && !isIgnored(m) {
+				r.ev.PostRefusalCode, r.ev.PostRefusalMessage = failureCode(m), failureMessage(m)
+				break
+			}
+		}
+		return false, false, nil
 	}
-	return clearTxReadDeadline(c)
 }
 
 // otherPrincipal is the per-principal control: a SECOND identity must still be
@@ -905,17 +971,20 @@ func (r *boltTxQuotaRunner) terminateOneSlot(ctx context.Context) error {
 	return r.begin(ctx, txQuotaPhaseAfterTerminate, txQuotaPrincipalA, "w")
 }
 
-// logoffOneSlot frees a slot through the DE-AUTHORISED refusal path and shows the
-// principal can BEGIN again.
+// logoffOneSlot frees a slot through a LOGOFF sent with the transaction open and
+// shows the principal can BEGIN again.
 //
-// This is the clause rmp #2482 carries over from the #2481 security review. The
-// sequence is: stage a write inside the open transaction, LOGOFF (legal from
-// TX_READY, and it clears s.authenticated), then COMMIT — which handleCommit
-// refuses at its !s.authenticated gate via failTransition, and failTransition
-// enters FAILED, which reclaims the transaction. What has to be measured is the
-// RECLAMATION, because the WAL-frame and ghost-node oracles the auth scenario
-// uses are satisfied either way: a refusal that left the transaction open with
-// its slot held would also have written nothing.
+// This is the clause rmp #2482 carries over from the #2481 security review,
+// under the Bolt 5.1 rule rmp #3188 implements. The sequence is: stage a write
+// inside the open transaction, then LOGOFF. LOGOFF is legal only in READY, so
+// the server answers FAILURE naming TX_READY, rolls the transaction back
+// (enterFailed) and closes the connection. A COMMIT is then sent down the same
+// connection: it must reach no session, because a server that kept the
+// connection would leave a de-authorised session able to finalise the write.
+// What has to be measured is the RECLAMATION, because the WAL-frame and
+// ghost-node oracles the auth scenario uses are satisfied either way: a refusal
+// that left the transaction open with its slot held would also have written
+// nothing.
 func (r *boltTxQuotaRunner) logoffOneSlot(ctx context.Context) error {
 	phase := txQuotaPhaseAfterTerminate
 	c := r.byPhase[phase]
@@ -932,23 +1001,16 @@ func (r *boltTxQuotaRunner) logoffOneSlot(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("sim: bolt-tx-quota LOGOFF: %w", err)
 	}
-	if !isSuccess(logoffResp) {
-		return fmt.Errorf("sim: bolt-tx-quota LOGOFF refused: %s %s",
-			failureCode(logoffResp), failureMessage(logoffResp))
-	}
-	commitResp, err := c.Commit()
-	if err != nil {
-		return fmt.Errorf("sim: bolt-tx-quota COMMIT after LOGOFF: %w", err)
-	}
-	if derr := clearTxReadDeadline(c); derr != nil {
-		return derr
-	}
-	r.ev.LogoffCommitCode, r.ev.LogoffCommitMessage = failureCode(commitResp), failureMessage(commitResp)
+	r.ev.LogoffCode, r.ev.LogoffMessage = failureCode(logoffResp), failureMessage(logoffResp)
+	// The connection must be gone: the COMMIT is answered by a close, never by a
+	// message. A response of any kind means the session outlived the refusal.
+	_, commitErr := c.Commit()
+	r.ev.LogoffClosed = wireClosedByPeer(commitErr)
 
 	suffix := txIDSuffix(r.ids[phase])
 	if werr := waitForTxRegistry(func() bool {
 		return !slices.Contains(txSuffixes(r.srv.Server().Transactions()), suffix)
-	}, "the de-authorised session's transaction never left the registry"); werr != nil {
+	}, "the logged-off session's transaction never left the registry"); werr != nil {
 		// Not a harness failure: it IS the defect the clause hunts for, so it is
 		// recorded as evidence and adjudicated below.
 		r.ev.LogoffEntryGone = false
@@ -956,6 +1018,12 @@ func (r *boltTxQuotaRunner) logoffOneSlot(ctx context.Context) error {
 	}
 	r.ev.LogoffEntryGone = !slices.Contains(txSuffixes(settleTxRegistry(r.srv)), suffix)
 	return r.begin(ctx, txQuotaPhaseAfterLogoff, txQuotaPrincipalA, "r")
+}
+
+// wireClosedByPeer reports whether err is the transport reporting that the
+// server closed the connection, as opposed to a response, a timeout, or no error.
+func wireClosedByPeer(err error) bool {
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, ErrSimConnClosed)
 }
 
 // honestWindow drives one autocommit write on the honest connection, bracketed by
@@ -1083,7 +1151,7 @@ func checkBoltTxQuotaRoster(e *BoltTxQuotaEvidence) []Violation {
 
 // checkBoltTxQuotaRefusal adjudicates the refusal itself: the code, the
 // recomputed message, that it cost nothing, that it was an answer rather than a
-// stall, and the session state it left behind (rmp #2561).
+// stall, and the session state it left behind (rmp #3187).
 func checkBoltTxQuotaRefusal(e *BoltTxQuotaEvidence) []Violation {
 	var v []Violation
 	over := e.beginFor(txQuotaPhaseOverCap)
@@ -1154,17 +1222,23 @@ func checkBoltTxQuotaRefusal(e *BoltTxQuotaEvidence) []Violation {
 			})
 		}
 	}
-	if !e.PostRefusalAccepted {
-		// rmp #2561 pinned as OBSERVED: handleBegin's quota branch returns before
-		// Transition and never calls enterFailed (bolt/server/session.go:1597-1606),
-		// unlike the newTx failure path directly above it, so the session is left
-		// READY and its next message is served. If that is corrected, this clause
-		// fires on purpose and the arm is updated with the ticket.
+	// rmp #3187: the quota refusal enters FAILED (retryable code kept), so the
+	// next statement is IGNORED — a pipelined RUN must never auto-commit — and one
+	// RESET makes the connection serve again.
+	if !e.PostRefusalIgnored {
 		v = append(v, Violation{
 			Kind: ViolationOracleDeviation, Op: txOp(e.Arm, "refusal-session-state"),
-			Message: fmt.Sprintf("the connection whose BEGIN the cap refused was answered %q (%q) to the next "+
-				"statement instead of serving it: rmp #2561 pins the OBSERVED behaviour, which is that the quota "+
-				"branch returns before Transition and leaves the session READY", e.PostRefusalCode, e.PostRefusalMessage),
+			Message: fmt.Sprintf("the connection whose BEGIN the cap refused did not IGNORE its next statement "+
+				"(failure %q %q): rmp #3187 requires the quota refusal to enter FAILED, so a statement behind it is "+
+				"never executed", e.PostRefusalCode, e.PostRefusalMessage),
+		})
+	}
+	if !e.PostResetServed {
+		v = append(v, Violation{
+			Kind: ViolationOracleDeviation, Op: txOp(e.Arm, "refusal-reset-recovers"),
+			Message: fmt.Sprintf("after the quota refusal and one RESET the connection was not served "+
+				"(failure %q %q): rmp #3187 keeps the refusal retryable, and RESET is the client's recovery",
+				e.PostRefusalCode, e.PostRefusalMessage),
 		})
 	}
 	return v
@@ -1218,29 +1292,36 @@ func checkBoltTxQuotaReclamation(e *BoltTxQuotaEvidence) []Violation {
 			Message: "the terminated transaction was still listed after the termination settled",
 		})
 	}
-	if e.LogoffCommitCode != txQuotaLogoffRefusalCode {
+	if e.LogoffCode != txQuotaLogoffRefusalCode {
 		v = append(v, Violation{
-			Kind: ViolationOracleDeviation, Op: txOp(e.Arm, "logoff-commit-code"),
-			Message: fmt.Sprintf("the COMMIT from a de-authorised session was answered %q (%q), want %q",
-				e.LogoffCommitCode, e.LogoffCommitMessage, txQuotaLogoffRefusalCode),
+			Kind: ViolationOracleDeviation, Op: txOp(e.Arm, "logoff-code"),
+			Message: fmt.Sprintf("the LOGOFF sent with a transaction open was answered %q (%q), want %q: Bolt 5.1 "+
+				"admits LOGOFF only in READY", e.LogoffCode, e.LogoffMessage, txQuotaLogoffRefusalCode),
 		})
-	} else if !strings.Contains(e.LogoffCommitMessage, txQuotaLogoffOriginState) {
-		// The AUTHENTICATION gate and the STATE-MACHINE gate share one code, so the
-		// code alone cannot say which refused. failTransition names the ORIGIN state,
-		// and only the auth gate can be reached from TX_READY: a message illegal in
-		// TX_READY by the state machine would name FAILED instead.
+	} else if e.LogoffMessage != txQuotaLogoffRefusalMessage {
+		// Every illegal message shares the code, so the code alone cannot say what
+		// was refused. The message names the message and its ORIGIN state, which
+		// attributes the refusal to the LOGOFF-with-a-transaction-open rule.
 		v = append(v, Violation{
-			Kind: ViolationOracleDeviation, Op: txOp(e.Arm, "logoff-commit-origin"),
-			Message: fmt.Sprintf("the refused COMMIT read %q, which does not name the origin state %s: the "+
-				"authentication gate and the state machine share a code, so without the origin state the refusal "+
-				"cannot be attributed to the de-authorisation", e.LogoffCommitMessage, txQuotaLogoffOriginState),
+			Kind: ViolationOracleDeviation, Op: txOp(e.Arm, "logoff-origin"),
+			Message: fmt.Sprintf("the refused LOGOFF read %q, want %q: without the message and the origin state the "+
+				"refusal cannot be attributed to the LOGOFF sent with the transaction open",
+				e.LogoffMessage, txQuotaLogoffRefusalMessage),
+		})
+	}
+	if !e.LogoffClosed {
+		v = append(v, Violation{
+			Kind: ViolationOracleDeviation, Op: txOp(e.Arm, "logoff-close"),
+			Message: "the connection outlived the refused LOGOFF: the COMMIT sent after it was not met by a close. " +
+				"Bolt 5.1 requires a FAILURE followed by immediate closure, and a surviving connection leaves a " +
+				"logged-off session able to send COMMIT",
 		})
 	}
 	if !e.LogoffEntryGone {
 		// THE clause rmp #2482 carries over from the #2481 security review.
 		v = append(v, Violation{
 			Kind: ViolationOracleDeviation, Op: txOp(e.Arm, "logoff-reclaim"),
-			Message: "the de-authorised session's transaction was still listed after its COMMIT was refused: the " +
+			Message: "the logged-off session's transaction was still listed after its LOGOFF was refused: the " +
 				"refusal did not RECLAIM the transaction, only declined the message. The WAL-frame and ghost-node " +
 				"oracles cannot see this — a refusal that skipped enterFailed writes nothing either — so the registry " +
 				"and the quota are the only instruments that can",
@@ -1258,13 +1339,13 @@ func checkBoltTxQuotaResidue(e *BoltTxQuotaEvidence) []Violation {
 		v = append(v, Violation{
 			Kind: ViolationACIDAtomicity, Op: txOp(e.Arm, "ghost-live"),
 			Message: fmt.Sprintf("%d node(s) labelled %s exist in the live engine: the write staged by the "+
-				"de-authorised session survived the refused COMMIT", e.GhostsLive, txQuotaGhostLabel),
+				"logged-off session survived the refused LOGOFF", e.GhostsLive, txQuotaGhostLabel),
 		})
 	}
 	if e.GhostsRecovered != 0 {
 		v = append(v, Violation{
 			Kind: ViolationACIDDurability, Op: txOp(e.Arm, "ghost-recovered"),
-			Message: fmt.Sprintf("%d node(s) labelled %s survived WAL replay: a write a refused COMMIT should have "+
+			Message: fmt.Sprintf("%d node(s) labelled %s survived WAL replay: a write a refused LOGOFF should have "+
 				"discarded reached the durable log", e.GhostsRecovered, txQuotaGhostLabel),
 		})
 	}
@@ -1288,8 +1369,8 @@ func checkBoltTxQuotaResidue(e *BoltTxQuotaEvidence) []Violation {
 	if e.TimersTotal != e.WantTimers {
 		v = append(v, Violation{
 			Kind: ViolationOracleDeviation, Op: txOp(e.Arm, "arming"),
-			Message: fmt.Sprintf("%d timer(s) were armed on the injected clock, want %d (one per ACCEPTED BEGIN plus "+
-				"one per deliberate touch): a refused BEGIN returns before txActive is set, so it must arm none, and a "+
+			Message: fmt.Sprintf("%d timer(s) were armed on the injected clock, want %d (one per ACCEPTED BEGIN, one "+
+				"per deliberate touch and one per streamed autocommit read): a refused BEGIN returns before txActive is set, so it must arm none, and a "+
 				"count that drifted would move the reap ordinal", e.TimersTotal, e.WantTimers),
 		})
 	}
@@ -1419,8 +1500,8 @@ func (e *BoltTxQuotaEvidence) String() string {
 	fmt.Fprintf(&b, "bolt-tx-quota evidence (arm=%s seed=%d):", e.Arm, e.Seed)
 	fmt.Fprintf(&b, "\n  cap: limit=%d principals=%s/%s modes=%v registry-at-cap=%d",
 		e.Limit, e.PrincipalA, e.PrincipalB, e.CapModes, e.RegistryAtCap)
-	fmt.Fprintf(&b, "\n  geometry: idle=%s total=%s step=%s advances=%d touches=%d",
-		e.IdleBound, e.TotalBound, e.Step, e.Advances, e.Touches)
+	fmt.Fprintf(&b, "\n  geometry: idle=%s total=%s step=%s advances=%d touches=%d streams=%d",
+		e.IdleBound, e.TotalBound, e.Step, e.Advances, e.Touches, e.Streams)
 	fmt.Fprintf(&b, "\n  clock: timers=%d (want %d) untils=%d tickers=%d nows-observed=%t",
 		e.TimersTotal, e.WantTimers, e.Untils, e.Tickers, e.Nows > 0)
 	b.WriteString("\n  begins:")
@@ -1437,13 +1518,14 @@ func (e *BoltTxQuotaEvidence) String() string {
 	fmt.Fprintf(&b, "\n  refusal message as recomputed: %t (want %q)",
 		e.beginFor(txQuotaPhaseOverCap) != nil && e.beginFor(txQuotaPhaseOverCap).Message == e.WantRefusalMessage,
 		e.WantRefusalMessage)
-	fmt.Fprintf(&b, "\n  post-refusal session: served=%t code=%q", e.PostRefusalAccepted, e.PostRefusalCode)
+	fmt.Fprintf(&b, "\n  post-refusal session: ignored=%t served-after-reset=%t code=%q",
+		e.PostRefusalIgnored, e.PostResetServed, e.PostRefusalCode)
 	fmt.Fprintf(&b, "\n  reap: predicted=%v observed=%v probe-fires=%v code=%s message-as-pinned=%t",
 		e.PredictedReapOrdinals, e.ObservedReapOrdinals, e.ReapProbeFires,
 		e.ReapCode, e.ReapMessage == txReapFailureMessage)
 	fmt.Fprintf(&b, "\n  terminate: outcome=%s gone=%t", e.TerminateOutcome, e.TerminatedGone)
-	fmt.Fprintf(&b, "\n  logoff-refused commit: code=%s entry-reclaimed=%t names-origin=%t",
-		e.LogoffCommitCode, e.LogoffEntryGone, strings.Contains(e.LogoffCommitMessage, txQuotaLogoffOriginState))
+	fmt.Fprintf(&b, "\n  refused logoff: code=%s message-as-pinned=%t closed=%t entry-reclaimed=%t",
+		e.LogoffCode, e.LogoffMessage == txQuotaLogoffRefusalMessage, e.LogoffClosed, e.LogoffEntryGone)
 	b.WriteString("\n  honest windows:")
 	for i := range e.Windows {
 		w := &e.Windows[i]

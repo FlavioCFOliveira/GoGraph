@@ -54,10 +54,7 @@ package lpg
 // shared buffer. A rolled-back append therefore leaves no value: the restored
 // pre-image's np excludes the cell, and the next append on it reallocates.
 
-import (
-	"math"
-	"unsafe"
-)
+import "unsafe"
 
 // maxSharedCols is the number of columns a block can hold in shared mode. The
 // per-version present counts live inline in [edgePropCols.np] so a fused
@@ -79,19 +76,11 @@ type edgePropTail struct {
 	n   int32
 }
 
-// valBase returns the address and capacity of the sparse value backing in use
-// for col's kind.
+// valBase returns the address and capacity of the column's value backing. The
+// address identifies the backing for the write cursor and is only ever compared,
+// never dereferenced.
 func (col *edgePropColumn) valBase() (unsafe.Pointer, int) {
-	switch col.kind {
-	case PropInt64, PropFloat64:
-		return unsafe.Pointer(unsafe.SliceData(col.nums)), cap(col.nums) //nolint:gosec // G103: audited — the backing address is only compared for identity, never dereferenced.
-	case dateKind:
-		return unsafe.Pointer(unsafe.SliceData(col.days)), cap(col.days) //nolint:gosec // G103: audited — the backing address is only compared for identity, never dereferenced.
-	case PropString:
-		return unsafe.Pointer(unsafe.SliceData(col.str)), cap(col.str) //nolint:gosec // G103: audited — the backing address is only compared for identity, never dereferenced.
-	default:
-		return unsafe.Pointer(unsafe.SliceData(col.boxed)), cap(col.boxed) //nolint:gosec // G103: audited — the backing address is only compared for identity, never dereferenced.
-	}
+	return col.vptr, int(col.vcap)
 }
 
 // appendOwned pushes (slotIdx, value) onto the tail of a non-shared sparse
@@ -113,16 +102,7 @@ func (col *edgePropColumn) appendOwned(slotIdx int32, v PropertyValue, days int3
 		t.idx == unsafe.Pointer(unsafe.SliceData(col.idx)) && t.val == vb //nolint:gosec // G103: audited — the backing address is only compared for identity, never dereferenced.
 	if !owned {
 		col.idx = col.idx[:n:n]
-		switch col.kind {
-		case PropInt64, PropFloat64:
-			col.nums = col.nums[:n:n]
-		case dateKind:
-			col.days = col.days[:n:n]
-		case PropString:
-			col.str = col.str[:n:n]
-		default:
-			col.boxed = col.boxed[:n:n]
-		}
+		col.clipCells(n)
 	}
 	col.tailAppendSparse(slotIdx, v, days)
 	if owned {
@@ -153,16 +133,7 @@ func (col *edgePropColumn) sharedView(np, length int) edgePropColumn {
 	v.tail = nil
 	v.length = length
 	v.idx = col.idx[:np:np]
-	switch col.kind {
-	case PropInt64, PropFloat64:
-		v.nums = col.nums[:np:np]
-	case dateKind:
-		v.days = col.days[:np:np]
-	case PropString:
-		v.str = col.str[:np:np]
-	default:
-		v.boxed = col.boxed[:np:np]
-	}
+	v.clipCells(np)
 	return v
 }
 
@@ -206,16 +177,7 @@ func mintShared(col *edgePropColumn) (edgePropColumn, int32) {
 		s = *col
 		np := len(col.idx)
 		s.idx = col.idx[:np:np]
-		switch col.kind {
-		case PropInt64, PropFloat64:
-			s.nums = col.nums[:np:np]
-		case dateKind:
-			s.days = col.days[:np:np]
-		case PropString:
-			s.str = col.str[:np:np]
-		default:
-			s.boxed = col.boxed[:np:np]
-		}
+		s.clipCells(np)
 	} else {
 		s = col.toSparse()
 	}
@@ -239,15 +201,15 @@ func newSharedSingle(key PropertyKeyID, kind PropertyKind, slot int, v PropertyV
 // capacity) n.
 func allocSharedBuffer(col *edgePropColumn, n int) {
 	col.idx = make([]int32, n)
-	switch col.kind {
-	case PropInt64, PropFloat64:
-		col.nums = make([]uint64, n)
-	case dateKind:
-		col.days = make([]int32, n)
-	case PropString:
-		col.str = make([]string, n)
+	switch col.backing() {
+	case backingNums:
+		col.setNums(make([]uint64, n))
+	case backingDays:
+		col.setDays(make([]int32, n))
+	case backingStrs:
+		col.setStrs(make([]string, n))
 	default:
-		col.boxed = make([]PropertyValue, n)
+		col.setBoxed(make([]PropertyValue, n))
 	}
 }
 
@@ -257,15 +219,15 @@ func (col *edgePropColumn) reallocShared(np, newCap int) edgePropColumn {
 	out := edgePropColumn{key: col.key, kind: col.kind, sparse: true}
 	allocSharedBuffer(&out, newCap)
 	copy(out.idx, col.idx[:np])
-	switch col.kind {
-	case PropInt64, PropFloat64:
-		copy(out.nums, col.nums[:np])
-	case dateKind:
-		copy(out.days, col.days[:np])
-	case PropString:
-		copy(out.str, col.str[:np])
+	switch col.backing() {
+	case backingNums:
+		copy(out.nums(), col.nums()[:np])
+	case backingDays:
+		copy(out.days(), col.days()[:np])
+	case backingStrs:
+		copy(out.strs(), col.strs()[:np])
 	default:
-		copy(out.boxed, col.boxed[:np])
+		copy(out.boxed(), col.boxed()[:np])
 	}
 	out.tail = &edgePropTail{n: int32(np)}
 	return out
@@ -275,21 +237,7 @@ func (col *edgePropColumn) reallocShared(np, newCap int) edgePropColumn {
 // buffer. Only the cell is written; the header is not modified.
 func (col *edgePropColumn) writeSharedCell(k int, slotIdx int32, v PropertyValue, days int32) {
 	col.idx[k] = slotIdx
-	switch col.kind {
-	case PropInt64:
-		i, _ := v.Int64()
-		col.nums[k] = uint64(i)
-	case PropFloat64:
-		f, _ := v.Float64()
-		col.nums[k] = math.Float64bits(f)
-	case dateKind:
-		col.days[k] = days
-	case PropString:
-		s, _ := v.String()
-		col.str[k] = s
-	default:
-		col.boxed[k] = v
-	}
+	col.writeCell(k, v, days)
 }
 
 // growSharedAbsent is the shared-mode [edgePropCols.GrowSlot]: when every

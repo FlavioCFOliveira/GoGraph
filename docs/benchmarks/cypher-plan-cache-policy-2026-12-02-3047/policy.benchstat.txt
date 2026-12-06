@@ -1,0 +1,42 @@
+goos: darwin
+goarch: arm64
+pkg: github.com/FlavioCFOliveira/GoGraph/cypher
+cpu: Apple M4
+                                                     │     lru      │               s3fifo                │              wtinylfu               │
+                                                     │    sec/op    │    sec/op     vs base               │    sec/op     vs base               │
+PlanCachePolicyHitRate/workload=zipf1.1-10             14.37m ± ∞ ¹   18.12m ± ∞ ¹  +26.10% (p=0.008 n=5)   14.10m ± ∞ ¹   -1.86% (p=0.008 n=5)
+PlanCachePolicyHitRate/workload=zipf1.1+oneshot25-10   19.45m ± ∞ ¹   27.87m ± ∞ ¹  +43.29% (p=0.008 n=5)   17.70m ± ∞ ¹   -8.99% (p=0.008 n=5)
+PlanCachePolicyContention/g=1-10                       54.11n ± ∞ ¹   59.28n ± ∞ ¹   +9.55% (p=0.008 n=5)   58.91n ± ∞ ¹   +8.87% (p=0.008 n=5)
+PlanCachePolicyContention/g=8-10                       51.32n ± ∞ ¹   50.11n ± ∞ ¹        ~ (p=0.167 n=5)   65.34n ± ∞ ¹  +27.32% (p=0.008 n=5)
+PlanCachePolicyContention/g=64-10                      73.21n ± ∞ ¹   70.31n ± ∞ ¹        ~ (p=0.095 n=5)   88.15n ± ∞ ¹  +20.41% (p=0.008 n=5)
+geomean                                                8.931µ         10.11µ        +13.17%                 9.674µ         +8.31%
+¹ need >= 6 samples for confidence interval at level 0.95
+
+                                                     │     lru     │               s3fifo               │              wtinylfu              │
+                                                     │    hit%     │    hit%      vs base               │    hit%      vs base               │
+PlanCachePolicyHitRate/workload=zipf1.1-10             69.61 ± ∞ ¹   75.40 ± ∞ ¹   +8.32% (p=0.008 n=5)   74.78 ± ∞ ¹   +7.43% (p=0.008 n=5)
+PlanCachePolicyHitRate/workload=zipf1.1+oneshot25-10   48.27 ± ∞ ¹   55.79 ± ∞ ¹  +15.58% (p=0.008 n=5)   54.89 ± ∞ ¹  +13.71% (p=0.008 n=5)
+geomean                                                57.97         64.86        +11.89%                 64.07        +10.53%
+¹ need >= 6 samples for confidence interval at level 0.95
+
+                                                     │      lru      │                s3fifo                 │               wtinylfu               │
+                                                     │     B/op      │      B/op       vs base               │     B/op       vs base               │
+PlanCachePolicyHitRate/workload=zipf1.1-10             4.231Mi ± ∞ ¹    6.612Mi ± ∞ ¹  +56.29% (p=0.008 n=5)   5.087Mi ± ∞ ¹  +20.22% (p=0.008 n=5)
+PlanCachePolicyHitRate/workload=zipf1.1+oneshot25-10   7.161Mi ± ∞ ¹   12.142Mi ± ∞ ¹  +69.56% (p=0.008 n=5)   8.749Mi ± ∞ ¹  +22.18% (p=0.008 n=5)
+PlanCachePolicyContention/g=1-10                         10.00 ± ∞ ¹      15.00 ± ∞ ¹  +50.00% (p=0.008 n=5)     14.00 ± ∞ ¹  +40.00% (p=0.008 n=5)
+PlanCachePolicyContention/g=8-10                         10.00 ± ∞ ¹      15.00 ± ∞ ¹  +50.00% (p=0.008 n=5)     14.00 ± ∞ ¹  +40.00% (p=0.008 n=5)
+PlanCachePolicyContention/g=64-10                        10.00 ± ∞ ¹      15.00 ± ∞ ¹  +50.00% (p=0.008 n=5)     14.00 ± ∞ ¹  +40.00% (p=0.008 n=5)
+geomean                                                1.969Ki          3.052Ki        +54.99%                 2.602Ki        +32.15%
+¹ need >= 6 samples for confidence interval at level 0.95
+
+                                                     │     lru      │                s3fifo                 │               wtinylfu               │
+                                                     │  allocs/op   │  allocs/op    vs base                 │  allocs/op    vs base                │
+PlanCachePolicyHitRate/workload=zipf1.1-10             121.7k ± ∞ ¹   188.5k ± ∞ ¹  +54.91% (p=0.008 n=5)     109.9k ± ∞ ¹  -9.67% (p=0.008 n=5)
+PlanCachePolicyHitRate/workload=zipf1.1+oneshot25-10   207.0k ± ∞ ¹   350.1k ± ∞ ¹  +69.12% (p=0.008 n=5)     189.9k ± ∞ ¹  -8.26% (p=0.008 n=5)
+PlanCachePolicyContention/g=1-10                        0.000 ± ∞ ¹    0.000 ± ∞ ¹        ~ (p=1.000 n=5) ²    0.000 ± ∞ ¹       ~ (p=1.000 n=5) ²
+PlanCachePolicyContention/g=8-10                        0.000 ± ∞ ¹    0.000 ± ∞ ¹        ~ (p=1.000 n=5) ²    0.000 ± ∞ ¹       ~ (p=1.000 n=5) ²
+PlanCachePolicyContention/g=64-10                       0.000 ± ∞ ¹    0.000 ± ∞ ¹        ~ (p=1.000 n=5) ²    0.000 ± ∞ ¹       ~ (p=1.000 n=5) ²
+geomean                                                           ³                 +21.24%               ³                 -3.69%               ³
+¹ need >= 6 samples for confidence interval at level 0.95
+² all samples are equal
+³ summaries must be >0 to compute geomean

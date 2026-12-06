@@ -3204,7 +3204,7 @@ func runBoltVersionMatrixScenario(ctx context.Context, seed uint64) (*SimReport,
 		Scenario:   ScenarioBoltVersionMatrix,
 		Mode:       ModeDeterministic,
 		Seed:       seed,
-		FailedOp:   Op{Kind: OpMatch, Cypher: "<bolt protocol version matrix>"},
+		FailedOp:   Op{Kind: OpMatch, Cypher: "<bolt protocol version matrix: " + ev.String() + ">"},
 		Violations: v,
 	}, nil
 }

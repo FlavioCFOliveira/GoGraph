@@ -22,8 +22,10 @@ func logonMsg() *proto.Logon {
 // TestLogon_WrongStartingStates covers T668 AC2:
 // "Wrong starting state yields Defunct or a documented illegal-transition error."
 //
-// The spec allows Logon only from READY and TX_READY. Every other state
-// must produce a *proto.Failure and move the session to FAILED.
+// The Bolt 5.1 server-state specification admits LOGON only in AUTHENTICATION
+// (rmp #3188). Every other state must produce a *proto.Failure and move the
+// session to FAILED; READY and TX_READY are covered by
+// TestSession_Logon_WrongState.
 func TestLogon_WrongStartingStates(t *testing.T) {
 	t.Parallel()
 
@@ -112,12 +114,11 @@ func TestLogon_WrongStartingStates(t *testing.T) {
 	}
 }
 
-// TestLogon_SuccessFromTxReady covers the secondary happy path:
-// Logon is also legal from TX_READY and must keep the session in TX_READY.
-func TestLogon_SuccessFromTxReady(t *testing.T) {
+// TestLogon_RefusedInTxReady: LOGON is illegal in TX_READY (rmp #3188). The
+// FAILED entry reclaims the open transaction (#1312).
+func TestLogon_RefusedInTxReady(t *testing.T) {
 	t.Parallel()
 	sess := newReadySession(t)
-
 	if _, err := sess.HandleMessage(context.Background(), &proto.Begin{
 		Extra: map[string]interface{}{},
 	}); err != nil {
@@ -134,10 +135,10 @@ func TestLogon_SuccessFromTxReady(t *testing.T) {
 	if len(msgs) != 1 {
 		t.Fatalf("response count: got %d, want 1", len(msgs))
 	}
-	if _, ok := msgs[0].(*proto.Success); !ok {
-		t.Fatalf("expected *proto.Success, got %T", msgs[0])
+	if _, ok := msgs[0].(*proto.Failure); !ok {
+		t.Fatalf("expected *proto.Failure, got %T", msgs[0])
 	}
-	if sess.state != StateTxReady {
-		t.Fatalf("state after Logon in TX_READY: got %v, want TX_READY", sess.state)
+	if sess.state != StateFailed || sess.tx != nil {
+		t.Fatalf("after Logon in TX_READY: state=%v tx open=%v, want FAILED and no transaction", sess.state, sess.tx != nil)
 	}
 }

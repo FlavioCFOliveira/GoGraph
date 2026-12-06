@@ -62,6 +62,9 @@ type edgeInstanceLabelShard struct {
 // transaction holds an uncommitted write on the instance's per-ordinal types. The refusal is retryable. See
 // [ErrDirectWriteConflict].
 func (g *Graph[N, W]) SetEdgeLabelAt(src, dst N, idx int64, name string) error {
+	if err := g.refuseIndexedRawEdgeWrite(); err != nil {
+		return err
+	}
 	if err := CheckToken("relationship type", name); err != nil {
 		return err
 	}
@@ -203,6 +206,9 @@ func (g *Graph[N, W]) EdgeLabelsAtAsOf(src, dst N, idx int64, snap *Snapshot) []
 // The error return is a breaking change: RemoveEdgeInstance used to return
 // nothing.
 func (g *Graph[N, W]) RemoveEdgeInstance(src, dst N, idx int64) error {
+	if err := g.refuseIndexedRawEdgeWrite(); err != nil {
+		return err
+	}
 	return g.direct(func(tx *writeCtx) error {
 		g.removeEdgeInstanceInfo(src, dst, idx, tx)
 		return nil
@@ -265,5 +271,5 @@ func (g *Graph[N, W]) removeEdgeInstanceInfo(src, dst N, idx int64, tx *writeCtx
 
 // edgeInstanceLabelShardFor selects the responsible shard.
 func (g *Graph[N, W]) edgeInstanceLabelShardFor(k edgeKey) *edgeInstanceLabelShard {
-	return &g.edgeInstanceLabelShards[uint64(k.src)&(propMapShards-1)]
+	return &g.edgeInstStores().labels[uint64(k.src)&(propMapShards-1)]
 }

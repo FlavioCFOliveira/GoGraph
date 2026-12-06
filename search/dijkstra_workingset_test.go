@@ -43,7 +43,7 @@ func denseChainCSR(t testing.TB, chainNodes, spanNodes int) *csr.CSR[int64] {
 	return csr.FromArrays(vertices, edges, weights, uint64(chainNodes), uint64(len(edges)))
 }
 
-// TestNewDistancesCopy_SizedToReachedSpan pins the working-set change of
+// TestTakeDistances_SizedToReachedSpan pins the working-set change of
 // rmp #2862: the returned [Distances] carries only the span the traversal
 // reached, not the whole MaxNodeID span. It fails on the pre-fix
 // behaviour, which copied three arrays of length MaxNodeID regardless of
@@ -52,7 +52,7 @@ func denseChainCSR(t testing.TB, chainNodes, spanNodes int) *csr.CSR[int64] {
 // The observable surface is asserted separately, node by node, against
 // the full id space — the truncation must be invisible through every
 // accessor.
-func TestNewDistancesCopy_SizedToReachedSpan(t *testing.T) {
+func TestTakeDistances_SizedToReachedSpan(t *testing.T) {
 	t.Parallel()
 	const (
 		chain = 8
@@ -114,10 +114,10 @@ func TestNewDistancesCopy_SizedToReachedSpan(t *testing.T) {
 	}
 }
 
-// TestNewDistancesCopy_FullSpanWhenFullyReached is the complement: when
+// TestTakeDistances_FullSpanWhenFullyReached is the complement: when
 // the traversal reaches the highest id, nothing is truncated. It guards
 // against a truncation that clipped a reachable node.
-func TestNewDistancesCopy_FullSpanWhenFullyReached(t *testing.T) {
+func TestTakeDistances_FullSpanWhenFullyReached(t *testing.T) {
 	t.Parallel()
 	const span = 64
 	c := denseChainCSR(t, span, span)
@@ -137,10 +137,10 @@ func TestNewDistancesCopy_FullSpanWhenFullyReached(t *testing.T) {
 	}
 }
 
-// TestNewDistancesCopy_UnreachedSourceYieldsEmptySpan covers the
+// TestTakeDistances_UnreachedSourceYieldsEmptySpan covers the
 // degenerate reach: a source outside the vertex array reaches nothing, so
 // the span is zero and every lookup still answers "not found".
-func TestNewDistancesCopy_UnreachedSourceYieldsEmptySpan(t *testing.T) {
+func TestTakeDistances_UnreachedSourceYieldsEmptySpan(t *testing.T) {
 	t.Parallel()
 	const span = 32
 	c := denseChainCSR(t, 4, span)
@@ -288,6 +288,142 @@ func TestReachedSpan(t *testing.T) {
 			t.Parallel()
 			if got := reachedSpan(tc.found); got != tc.want {
 				t.Fatalf("reachedSpan(%v) = %d, want %d", tc.found, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestTakeDistances_ResultNeverSharesPooledState is the ownership gate of
+// rmp #2871. In both regimes — the full-span handover and the truncated
+// copy — a returned Distances must share no memory with the state that
+// goes back to the pool: later queries that reuse the pool, and direct
+// writes through a freshly acquired state, must leave it untouched. The
+// test is serial on purpose: a parallel test could take the state from the
+// pool between the query and the acquire below.
+func TestTakeDistances_ResultNeverSharesPooledState(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		chain, span int
+		handover    bool
+	}{
+		{"full span hands over", 64, 64, true},
+		{"truncated span copies", 8, 4096, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := denseChainCSR(t, tc.chain, tc.span)
+			maxID := uint64(c.MaxNodeID())
+
+			// White-box regime check: the handover clears the state's
+			// arrays, the copy leaves them in place. The state is built
+			// fresh, sized to maxID, so a pooled state of another capacity
+			// cannot change the regime.
+			st := newSizedDijkstraState(maxID)
+			if err := dijkstraCore[int64](context.Background(), c, 0, st.dist[:maxID], st.parent[:maxID], st.found[:maxID], &st.heap); err != nil {
+				t.Fatalf("dijkstraCore: %v", err)
+			}
+			d := takeDistances(st, 0, maxID)
+			if gotHandover := st.dist == nil; gotHandover != tc.handover {
+				t.Fatalf("handover = %t, want %t", gotHandover, tc.handover)
+			}
+			releaseDijkstra(st)
+
+			want := make([]int64, tc.chain)
+			for v := range want {
+				want[v] = int64(v)
+			}
+			check := func(stage string) {
+				t.Helper()
+				for v := 0; v < tc.span; v++ {
+					got, ok := d.Distance(graph.NodeID(v))
+					if wantOK := v < tc.chain; ok != wantOK || (ok && got != want[v]) {
+						t.Fatalf("%s: Distance(%d) = (%d, %t), want (%d, %t)", stage, v, got, ok, int64(v), wantOK)
+					}
+				}
+			}
+
+			// Queries from other sources reuse the pooled state.
+			for src := 1; src < tc.chain; src++ {
+				if _, err := Dijkstra(c, graph.NodeID(src)); err != nil {
+					t.Fatalf("Dijkstra(%d): %v", src, err)
+				}
+			}
+			check("after pooled reuse")
+
+			// Scribble over whatever state the pool hands out next.
+			st2 := acquireDijkstra[int64](maxID)
+			for i := range st2.dist {
+				st2.dist[i] = -1
+				st2.parent[i] = graph.NodeID(i)
+				st2.found[i] = false
+			}
+			releaseDijkstra(st2)
+			check("after scribbling a pooled state")
+		})
+	}
+}
+
+// TestReleaseDijkstra_DoubleReleasePanics proves a double release is
+// detected (rmp #2871): putting one state into the pool twice would let two
+// later queries share a working set, so it panics instead.
+func TestReleaseDijkstra_DoubleReleasePanics(t *testing.T) {
+	st := acquireDijkstra[int64](4)
+	releaseDijkstra(st)
+	defer func() {
+		if recover() == nil {
+			t.Fatal("second releaseDijkstra did not panic")
+		}
+	}()
+	releaseDijkstra(st)
+}
+
+// newSizedDijkstraState returns a fresh, unpooled state whose three arrays
+// have exactly capacity c, as acquireDijkstra would allocate them.
+func newSizedDijkstraState(c uint64) *dijkstraState[int64] {
+	return &dijkstraState[int64]{
+		dist:   make([]int64, c),
+		parent: make([]graph.NodeID, c),
+		found:  make([]bool, c),
+	}
+}
+
+// TestTakeDistances_HandoverBoundary pins distancesHandoverTailDivisor
+// (rmp #2871). With arrays of capacity 64 the unreached tail may be at most
+// 64/8 = 8 slots: a reached span of 56 is just inside the bound and is
+// handed over, a span of 55 is just outside it and is copied. Both results
+// must answer every lookup identically.
+func TestTakeDistances_HandoverBoundary(t *testing.T) {
+	const capacity = 64
+	if capacity%distancesHandoverTailDivisor != 0 {
+		t.Fatalf("capacity %d must be a multiple of the divisor %d", capacity, distancesHandoverTailDivisor)
+	}
+	inside := capacity - capacity/distancesHandoverTailDivisor // tail == cap/8
+	for _, tc := range []struct {
+		name     string
+		span     int
+		handover bool
+	}{
+		{"just inside the bound", inside, true},
+		{"just outside the bound", inside - 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := denseChainCSR(t, tc.span, capacity)
+			maxID := uint64(c.MaxNodeID())
+			st := newSizedDijkstraState(maxID)
+			if err := dijkstraCore[int64](context.Background(), c, 0, st.dist, st.parent, st.found, &st.heap); err != nil {
+				t.Fatalf("dijkstraCore: %v", err)
+			}
+			d := takeDistances(st, 0, maxID)
+			if got := st.dist == nil; got != tc.handover {
+				t.Fatalf("span %d of capacity %d: handover = %t, want %t", tc.span, capacity, got, tc.handover)
+			}
+			if got := len(d.found); got != tc.span {
+				t.Fatalf("len(found) = %d, want the reached span %d", got, tc.span)
+			}
+			for v := 0; v < capacity; v++ {
+				got, ok := d.Distance(graph.NodeID(v))
+				if wantOK := v < tc.span; ok != wantOK || (ok && got != int64(v)) {
+					t.Fatalf("Distance(%d) = (%d, %t), want (%d, %t)", v, got, ok, v, wantOK)
+				}
 			}
 		})
 	}

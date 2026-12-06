@@ -88,17 +88,18 @@ func refusedRemoveSetup3003(t *testing.T, eng *Engine) {
 // peer and records the inverses an effective removal owes.
 func TestRefusedRemove_NoInverse_3003(t *testing.T) {
 	t.Parallel()
-	// inverses is what an EFFECTIVE removal records: one for a node property;
-	// two for a relationship property, the per-pair store and the instance's
-	// by-handle bag.
+	// inverses is what an EFFECTIVE removal records: one for a node property,
+	// and one for a relationship property, whose only home is its slot.
 	removals := []struct {
 		name, match, peer, remove string
 		inverses                  int
 	}{
 		{"node_remove", "MATCH (n:Item {id:0})", "SET n.p = 2", "REMOVE n.p", 1},
 		{"node_set_null", "MATCH (n:Item {id:0})", "SET n.p = 2", "SET n.p = null", 1},
-		{"rel_remove", "MATCH ()-[n:R]->()", "SET n.p = 2", "REMOVE n.p", 2},
-		{"rel_set_null", "MATCH ()-[n:R]->()", "SET n.p = 2", "SET n.p = null", 2},
+		// One inverse: a relationship property is removed from its own slot
+		// only, by handle (rmp #3137); there is no per-pair removal beside it.
+		{"rel_remove", "MATCH ()-[n:R]->()", "SET n.p = 2", "REMOVE n.p", 1},
+		{"rel_set_null", "MATCH ()-[n:R]->()", "SET n.p = 2", "SET n.p = null", 1},
 	}
 	for engName, open := range refusedRemoveEngines3003() {
 		for _, rm := range removals {

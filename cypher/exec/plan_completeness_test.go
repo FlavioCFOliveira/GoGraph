@@ -10,6 +10,25 @@ import (
 	"testing"
 )
 
+// runtimeOnlyInputs lists operator fields that hold an Operator which is NOT a
+// plan input, keyed "Type.field", with the reason.
+//
+// Every entry belongs to a morsel-parallel leaf, which by contract implements no
+// [PlanChildren]: the whole parallel phase is rendered and measured as one node
+// (see the "parallel tier" section of [Profiler]). The fields below are private
+// execution state of that phase, built at Init and released at Close, never by
+// the planner. The serial plan in particular is built over the per-worker build
+// options, so it carries no profiler wrapper and no estimate, and it is never
+// built under PROFILE (cypher's withSerialPlan). Returning any of them as a child
+// would make the rendered shape depend on the worker budget the governor granted
+// at run time, and would render nodes nobody measured.
+var runtimeOnlyInputs = map[string]string{
+	"ParallelAggregateScan.serial": "serial plan run at a one-worker budget, built at Init (rmp #2209)",
+	"ParallelCountScan.serial":     "serial plan run at a one-worker budget, built at Init (rmp #2209)",
+	"ParallelScanProject.serial":   "serial plan run at a one-worker budget, built at Init (rmp #2209)",
+	"ParallelScanProject.sub":      "inline per-morsel sub-plan at a one-worker budget, built at Init (rmp #2209)",
+}
+
 // TestPlanChildren_EveryOperatorWithInputsImplementsIt is the drift gate on the
 // physical-plan surface.
 //
@@ -29,7 +48,8 @@ import (
 //  2. a field can carry an input if its type is Operator, any interface in this
 //     package that embeds Operator (ChunkProducer, NodeIDColumnProducer, …), or
 //     any operator struct — through any number of pointers or slices;
-//  3. an operator with such a field MUST implement PlanChildren.
+//  3. an operator with such a field MUST implement PlanChildren, unless the
+//     field is listed in [runtimeOnlyInputs].
 func TestPlanChildren_EveryOperatorWithInputsImplementsIt(t *testing.T) {
 	t.Parallel()
 
@@ -136,7 +156,36 @@ func TestPlanChildren_EveryOperatorWithInputsImplementsIt(t *testing.T) {
 		return operatorIfaces[typeName] || operators[typeName]
 	}
 
-	// (3) The obligation.
+	// (3) The exemptions must still describe the source: each names an existing
+	// operator field that carries an input, on an operator that implements NO
+	// PlanChildren. That last check enforces the one-node contract the exemption
+	// relies on, so the list cannot outlive the reason it exists.
+	for key := range runtimeOnlyInputs {
+		typeName, fieldName, _ := strings.Cut(key, ".")
+		if !operators[typeName] {
+			t.Errorf("runtimeOnlyInputs[%q]: %s is not an operator in this package", key, typeName)
+			continue
+		}
+		if effective[typeName]["PlanChildren"] {
+			t.Errorf("runtimeOnlyInputs[%q]: %s implements PlanChildren, which breaks the "+
+				"one-node contract of the morsel-parallel tier (see Profiler)", key, typeName)
+		}
+		found := false
+		for _, field := range structs[typeName].Fields.List {
+			if !carriesInput(baseTypeName(field.Type)) {
+				continue
+			}
+			for _, fn := range fieldNames(field) {
+				found = found || fn == fieldName
+			}
+		}
+		if !found {
+			t.Errorf("runtimeOnlyInputs[%q]: no input-carrying field %s on %s; remove the stale exemption",
+				key, fieldName, typeName)
+		}
+	}
+
+	// (4) The obligation.
 	var missing []string
 	for name := range operators {
 		if effective[name]["PlanChildren"] {
@@ -148,9 +197,11 @@ func TestPlanChildren_EveryOperatorWithInputsImplementsIt(t *testing.T) {
 				continue
 			}
 			for _, fn := range fieldNames(field) {
+				if _, exempt := runtimeOnlyInputs[name+"."+fn]; exempt {
+					continue
+				}
 				missing = append(missing, name+"."+fn+" ("+base+")")
 			}
-			break
 		}
 	}
 	sort.Strings(missing)

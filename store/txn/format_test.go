@@ -44,7 +44,7 @@ func TestEncodeOpTypedV3Into_ByteIdentical(t *testing.T) {
 				t.Fatalf("reference encode: %v", err)
 			}
 			// Fresh empty buffer.
-			gotFresh, err := encodeOpTypedV3Into(make([]byte, 0, 256), op, seq, codec, wcodec)
+			gotFresh, err := encodeOpTypedV3Into(make([]byte, 0, 256), op, seq, codec, wcodec, maxSnapshotValueLen)
 			if err != nil {
 				t.Fatalf("Into (fresh): %v", err)
 			}
@@ -55,7 +55,7 @@ func TestEncodeOpTypedV3Into_ByteIdentical(t *testing.T) {
 			// and encode into it — the leftover capacity/contents must not leak
 			// into the frame.
 			dirty := bytes.Repeat([]byte{0xff}, 512)
-			gotReused, err := encodeOpTypedV3Into(dirty[:0], op, seq, codec, wcodec)
+			gotReused, err := encodeOpTypedV3Into(dirty[:0], op, seq, codec, wcodec, maxSnapshotValueLen)
 			if err != nil {
 				t.Fatalf("Into (reused): %v", err)
 			}
@@ -96,7 +96,7 @@ func TestEncodeScratchPool_ReuseNoContamination(t *testing.T) {
 	defer putEncodeScratch(scratch)
 	got := make([][]byte, 0, len(ops)+1)
 	for _, op := range ops {
-		payload, err := encodeOpTypedV3Into((*scratch)[:0], op, seq, codec, wcodec)
+		payload, err := encodeOpTypedV3Into((*scratch)[:0], op, seq, codec, wcodec, maxSnapshotValueLen)
 		if err != nil {
 			t.Fatalf("Into: %v", err)
 		}

@@ -105,7 +105,7 @@ func YenKShortestCtx[W Weight](ctx context.Context, c *csr.CSR[W], src, dst grap
 		return result, nil
 	}
 
-	edgeIdx := buildEdgeIndex[W](c)
+	weights := c.WeightsSlice()
 
 	// Dedup paths by hashing the []NodeID directly instead of allocating a
 	// string per candidate. A hash-with-full-slice-fallback set has the
@@ -133,9 +133,18 @@ func YenKShortestCtx[W Weight](ctx context.Context, c *csr.CSR[W], src, dst grap
 			return nil, err
 		}
 		prevPath := result[i-1].Nodes
+		// rootCost is the cost of rootPath = prevPath[:spurIdx+1], extended
+		// by one hop per spur: the same hops summed in the same order as a
+		// from-scratch sum over rootPath, so the value is bit-identical,
+		// without the O(E) per-query (from, to) index it once needed
+		// (rmp #2067).
+		var rootCost W
 		for spurIdx := 0; spurIdx < len(prevPath)-1; spurIdx++ {
 			spurNode := prevPath[spurIdx]
 			rootPath := prevPath[:spurIdx+1]
+			if spurIdx > 0 {
+				rootCost += minHopWeight(c, weights, prevPath[spurIdx-1], spurNode)
+			}
 			clear(banned)
 			fillBannedEdges(banned, result, rootPath, spurIdx)
 			cand, ok, spurErr := dijkstraAvoidingInto(ctx, c, spurNode, dst, banned, rootPath[:len(rootPath)-1], scr)
@@ -146,7 +155,6 @@ func YenKShortestCtx[W Weight](ctx context.Context, c *csr.CSR[W], src, dst grap
 			if !ok {
 				continue
 			}
-			rootCost := pathCostFast[W](c.WeightsSlice(), edgeIdx, rootPath)
 			fullPath := make([]graph.NodeID, 0, len(rootPath)-1+len(cand.Nodes))
 			fullPath = append(fullPath, rootPath[:len(rootPath)-1]...)
 			fullPath = append(fullPath, cand.Nodes...)
@@ -445,51 +453,28 @@ func reconstructYenPath(parent []graph.NodeID, src, dst graph.NodeID) []graph.No
 	return out
 }
 
-// buildEdgeIndex constructs a (from, to) -> edge-index map covering
-// every directed edge in c. For a multigraph (parallel edges between the
-// same node pair) the MINIMUM-weight occurrence of each (from, to) pair
-// wins, so the recorded slot matches the edge a shortest-path search
-// actually traverses: both Yen Dijkstra passes (DijkstraInto and
-// dijkstraAvoidingInto) always relax through the cheapest parallel edge,
-// so pathCostFast must charge that same cheapest weight for the hop.
-// Recording the first CSR occurrence instead (as the pre-fix code did)
-// over-reported a root path's cost and could return an entirely wrong
-// k-set on weighted multigraphs. For a weightless CSR (weights == nil)
-// every parallel edge has weight 0, so first-occurrence is already the
-// minimum and the map is unchanged.
-func buildEdgeIndex[W Weight](c *csr.CSR[W]) map[edgeKey]uint64 {
+// minHopWeight returns the weight Yen charges for the hop from -> to of a
+// path it has already found: the MINIMUM weight over the parallel from -> to
+// edges, because both Yen Dijkstra passes (DijkstraInto and
+// dijkstraAvoidingInto) always relax through the cheapest parallel edge
+// (#1884: charging the first CSR occurrence instead over-reported a root
+// path's cost and could return a wrong k-set on weighted multigraphs). A
+// weightless CSR (weights == nil) charges 0, and a hop with no edge — which
+// a found path cannot contain — charges 0. Cost: one scan of from's
+// out-edges.
+func minHopWeight[W Weight](c *csr.CSR[W], weights []W, from, to graph.NodeID) W {
+	var best W
+	if weights == nil {
+		return best
+	}
 	verts := c.VerticesSlice()
 	edges := c.EdgesSlice()
-	weights := c.WeightsSlice()
-	maxID := uint64(c.MaxNodeID())
-	idx := make(map[edgeKey]uint64, len(edges))
-	for from := uint64(0); from < maxID; from++ {
-		start := verts[from]
-		end := verts[from+1]
-		for k := start; k < end; k++ {
-			key := edgeKey{from: graph.NodeID(from), to: edges[k]}
-			cur, exists := idx[key]
-			if !exists || (len(weights) != 0 && weights[k] < weights[cur]) {
-				idx[key] = k
-			}
+	seen := false
+	for k := verts[uint64(from)]; k < verts[uint64(from)+1]; k++ {
+		if edges[k] == to && (!seen || weights[k] < best) {
+			best = weights[k]
+			seen = true
 		}
 	}
-	return idx
-}
-
-// pathCostFast computes the total weight of path using a pre-built
-// edge index. Cost is O(len(path)) versus O(len(path) * avgDeg) for
-// the linear-scan equivalent.
-func pathCostFast[W Weight](weights []W, edgeIdx map[edgeKey]uint64, path []graph.NodeID) W {
-	var cost W
-	for i := 0; i < len(path)-1; i++ {
-		idx, ok := edgeIdx[edgeKey{from: path[i], to: path[i+1]}]
-		if !ok {
-			continue
-		}
-		if weights != nil {
-			cost += weights[idx]
-		}
-	}
-	return cost
+	return best
 }

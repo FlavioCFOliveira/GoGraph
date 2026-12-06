@@ -79,11 +79,11 @@ func TestLogoff_DeauthorizesUntilFreshLogon(t *testing.T) {
 		if msgs, err := sess.HandleMessage(ctx, &proto.Logoff{}); err != nil || !isSuccess(msgs) {
 			t.Fatalf("LOGOFF: msgs=%#v err=%v", msgs, err)
 		}
-		if sess.state != StateReady {
-			t.Fatalf("state after LOGOFF: got %v, want READY", sess.state)
+		if sess.state != StateAuthentication {
+			t.Fatalf("state after LOGOFF: got %v, want AUTHENTICATION (rmp #3188)", sess.state)
 		}
 
-		// A fresh LOGON (legal in READY) re-authenticates.
+		// A fresh LOGON (legal in AUTHENTICATION) re-authenticates.
 		msgs, err := sess.HandleMessage(ctx, goodLogon())
 		if err != nil || !isSuccess(msgs) {
 			t.Fatalf("LOGON after LOGOFF: msgs=%#v err=%v", msgs, err)

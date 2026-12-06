@@ -209,6 +209,10 @@ type Clock struct {
 	// See await.go.
 	waiters atomic.Int64
 	wait    atomic.Pointer[waitGate]
+
+	// topo is the newest commit timestamp recorded as a TOPOLOGY commit, raised
+	// before that commit can become visible (rmp #3167). See topo_commit.go.
+	topo atomic.Uint64
 }
 
 // OutOfOrderPublications reports how many commit timestamps have finished —

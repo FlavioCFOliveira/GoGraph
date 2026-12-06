@@ -52,6 +52,13 @@ type ConcurrentConfig struct {
 	// that asks for a namespace already held is refused with a typed error rather
 	// than left to corrupt both oracles.
 	ContendedNamespace string
+	// RecordHistory records every operation on the contended counters — each
+	// committed or ambiguous read-modify-write and each oracle read — with
+	// logical call and return timestamps, into
+	// [ConcurrentResult.CounterHistory] (rmp #3034), so a caller can check the
+	// history for linearizability. Off by default: a caller that does not check
+	// the history pays neither its memory nor the extra counter reads.
+	RecordHistory bool
 }
 
 // ConcurrentMix is the per-connection actor selection for a concurrent run. Each
@@ -171,6 +178,15 @@ type ConcurrentResult struct {
 	// of replicating the draw and hoping (rmp #2552).
 	ContendedConnections int
 
+	// CounterHistory is the recorded history of the contended counters, present
+	// only when [ConcurrentConfig.RecordHistory] was set (rmp #3034).
+	// CounterInitial is each counter's value read before any connection spawned,
+	// the state the history starts from; nil when no counter was seeded. The
+	// final value of each counter is part of the history, as one read per
+	// counter by connection -1 spanning the quiescence verification.
+	CounterHistory []CounterOp
+	CounterInitial []int64
+
 	Seed             uint64
 	Connections      int
 	AckedCreates     int64 // nodes connections committed (eventual oracle)
@@ -246,6 +262,31 @@ type ConcurrentResult struct {
 	// is sent over the real wire and verified by read-back before any connection
 	// spawns. Empty on a clean run; a non-empty slice breaks [Consistent].
 	WireParamFailures []string
+}
+
+// CounterOp is one recorded operation on a contended counter (rmp #3034).
+//
+// Call and Return are logical timestamps from one atomic counter shared by the
+// whole run, taken before the operation's first request and after its last
+// response, so their order is the real-time order of the events. Only
+// operations that can have had an effect or that observed a value are
+// recorded: a committed read-modify-write, a read-modify-write whose outcome is
+// ambiguous after its read (Return is then math.MaxInt64), and a successful
+// read. A refused transaction is not recorded, because the claim under test is
+// precisely that it had no effect.
+type CounterOp struct {
+	// Conn is the issuing connection's index; -1 for the harness's own reads.
+	Conn int
+	// Counter is the counter index within the run's key space.
+	Counter int
+	// RMW marks a read-modify-write transaction; false is a read.
+	RMW bool
+	// Read is the value observed; Write the value written (RMW only).
+	Read, Write int64
+	// Ambiguous marks an RMW whose commit outcome is unknown.
+	Ambiguous bool
+	// Call and Return order the operation's events in real time.
+	Call, Return int64
 }
 
 // TxConserved reports whether every issued transaction landed in exactly one
@@ -398,8 +439,21 @@ func RunConcurrent(ctx context.Context, srv *SimServer, cfg ConcurrentConfig) (C
 		panics          atomic.Int64
 		transportErrors atomic.Int64
 		boundedRejects  atomic.Int64
+		histClock       *atomic.Int64
 		wg              sync.WaitGroup
 	)
+	if cfg.RecordHistory {
+		histClock = new(atomic.Int64)
+		if haveContended {
+			// The state the history starts from: a counter a previous call of
+			// the same logical run already incremented does not start at 0.
+			initial, err := readContendedCounters(srv, space)
+			if err != nil {
+				return res, fmt.Errorf("sim: read initial contended counters: %w", err)
+			}
+			res.CounterInitial = initial
+		}
+	}
 
 	// Per-connection name logs: each goroutine writes ONLY to its own element,
 	// so there is no sharing and no lock on the hot path (the reliability
@@ -408,6 +462,9 @@ func RunConcurrent(ctx context.Context, srv *SimServer, cfg ConcurrentConfig) (C
 	// wait's happens-before edge. Model: store/txn group_commit_durability_test's
 	// ackedByWorker pattern.
 	writerLogs := make([]writerLog, cfg.Connections)
+	for i := range writerLogs {
+		writerLogs[i].conn = i
+	}
 
 	for i := 0; i < cfg.Connections; i++ {
 		wg.Add(1)
@@ -422,6 +479,7 @@ func RunConcurrent(ctx context.Context, srv *SimServer, cfg ConcurrentConfig) (C
 				ackedCreates:    &ackedCreates,
 				transportErrors: &transportErrors,
 				boundedRejects:  &boundedRejects,
+				clock:           histClock,
 			}, wl)
 		}(connSeeds[i], roles[i], &writerLogs[i])
 	}
@@ -460,6 +518,7 @@ func RunConcurrent(ctx context.Context, srv *SimServer, cfg ConcurrentConfig) (C
 		for k, v := range writerLogs[i].contendedAcked {
 			res.ContendedAcked[k] += v
 		}
+		res.CounterHistory = append(res.CounterHistory, writerLogs[i].history...)
 	}
 
 	// Transaction-granular quiescence verification (rmp #2439): every
@@ -480,10 +539,21 @@ func RunConcurrent(ctx context.Context, srv *SimServer, cfg ConcurrentConfig) (C
 	// vacuous: it has no node, so it reads 0, which is exactly its acknowledged
 	// total — and a counter that nonetheless holds a value nobody acknowledged is
 	// now caught instead of never being looked at.
+	var finalCall int64
+	if histClock != nil {
+		finalCall = histClock.Add(1)
+	}
 	missing, phantom, finals, err := verifyTxQuiescence(srv,
 		res.TxMarkersAcked, res.TxMarkersRefused, space)
 	if err != nil {
 		return res, fmt.Errorf("sim: concurrent tx quiescence verification: %w", err)
+	}
+	if histClock != nil && haveContended {
+		finalReturn := histClock.Add(1)
+		for k, v := range finals {
+			res.CounterHistory = append(res.CounterHistory,
+				CounterOp{Conn: -1, Counter: k, Read: v, Call: finalCall, Return: finalReturn})
+		}
 	}
 	res.TxMissingAcked = missing
 	res.TxPhantomRefused = phantom
@@ -557,7 +627,13 @@ type counters struct {
 	ackedCreates    *atomic.Int64
 	transportErrors *atomic.Int64
 	boundedRejects  *atomic.Int64
+	// clock is the run's logical history clock (rmp #3034); nil when the run
+	// records no history, which is what every recording site tests.
+	clock *atomic.Int64
 }
+
+// tick returns the next logical timestamp. Only called when clock is non-nil.
+func (c *counters) tick() int64 { return c.clock.Add(1) }
 
 // writerLog records the create names a single writer connection issued, had
 // acknowledged, and saw explicitly failed. It is owned by exactly one goroutine
@@ -605,6 +681,18 @@ type writerLog struct {
 	isoRYOWViolations      int64
 	isoBatchViolations     int64
 	isoReads               int64
+
+	// conn and history are the connection's index and its recorded counter
+	// operations (rmp #3034), goroutine-owned like the rest. history stays nil
+	// unless the run records one.
+	conn    int
+	history []CounterOp
+}
+
+// record appends a counter operation to the connection's history.
+func (wl *writerLog) record(op CounterOp) {
+	op.Conn = wl.conn
+	wl.history = append(wl.history, op)
 }
 
 // runConnection opens one client connection, plays its role for up to opsPerConn

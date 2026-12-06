@@ -12,6 +12,9 @@ package anomaly_test
 // the task calls the substance of the work, and it is asserted from both sides.
 
 import (
+	"encoding/json"
+	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -315,5 +318,44 @@ func TestValidateRejectsAmbiguousHistories(t *testing.T) {
 				t.Errorf("error does not explain the problem\n got: %v\nwant it to contain: %q", err, tc.want)
 			}
 		})
+	}
+}
+
+// TestStaleReaderBeyondCycleBoundIsDetected is the regression test for rmp
+// #3229, replayed from the history that failed.
+//
+// TestDefectiveBuildIsDetectedAndNamed recorded it at GOMAXPROCS=1: reader T12
+// read a1=345, written by T133, and a0=101, the initial version, missing T133's
+// write a0=346 and 59 others. Every dependency edge was recorded, but the
+// shortest G-single cycle through T12 has 43 edges, longer than the enumeration
+// bound, and the checker returned CLEAN on a history with a torn total.
+func TestStaleReaderBeyondCycleBoundIsDetected(t *testing.T) {
+	t.Parallel()
+	data, err := os.ReadFile("testdata/rmp3229-stale-reader.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var h anomaly.History
+	if err := json.Unmarshal(data, &h); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := anomaly.Check(&h, anomaly.SnapshotIsolation)
+	if err != nil {
+		t.Fatalf("Check: %v", err)
+	}
+	if rep.Truncated {
+		t.Fatalf("the verdict is inconclusive; want a named violation:\n%s", rep)
+	}
+	named := false
+	for _, v := range rep.Violations {
+		if v.Type != anomaly.GSingle && v.Type != anomaly.GNonadjacent {
+			t.Errorf("violation named %s; a fractured read is G-single or G-nonadjacent:\n%s", v.Type, v)
+		}
+		if v.Type == anomaly.GSingle && slices.Contains(v.Txns, 12) {
+			named = true
+		}
+	}
+	if !named {
+		t.Fatalf("THE CHECKER IS BLIND: the stale reader T12 is not named in a G-single violation:\n%s", rep)
 	}
 }

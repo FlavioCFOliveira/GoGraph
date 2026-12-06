@@ -360,7 +360,7 @@ func referencedVars(e ast.Expression, known map[string]struct{}) []string {
 			walk(n.Init)
 			walk(n.Source)
 			walk(n.Projection)
-		case *ast.ExistsSubquery, *ast.CountSubquery:
+		case *ast.ExistsSubquery, *ast.CountSubquery, *ast.CollectSubquery:
 			// A subquery introduces its own pattern scope; it does not connect
 			// outer pattern components for the purpose of the cross-product
 			// warning. Leaving it unwalked can only yield an extra advisory, not

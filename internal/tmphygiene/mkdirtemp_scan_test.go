@@ -19,6 +19,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/FlavioCFOliveira/GoGraph/internal/modtree"
 )
 
 // mkdirTempSite is one os.MkdirTemp call whose base directory is the empty
@@ -103,6 +105,9 @@ func tempRootedMkdirTempSites(root string) ([]mkdirTempSite, error) {
 			case p == root:
 				return nil
 			case strings.HasPrefix(base, "."), base == "dist", base == "soak-artefacts", base == "testdata":
+				return fs.SkipDir
+			case modtree.IsNestedModule(root, p):
+				// Another module's call sites are not this module's footprint.
 				return fs.SkipDir
 			}
 			return nil

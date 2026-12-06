@@ -142,6 +142,28 @@ The two encoders handle them as follows:
 
 Both encoders round-trip every non-finite value exactly within GoGraph.
 
+## Temporal property values
+
+A temporal property (`PropTemporal`: Date, LocalTime, Time, LocalDateTime,
+DateTime, Duration) is exported as `<kind>:<canonical text>`, for example
+`date:2024-02-29` or `datetime:2024-07-01T09:00+01:00[Europe/Lisbon]`: JSON Lines
+writes it with kind `temporal`, GraphML with `attr.type="temporal"`. Both readers
+parse it back to the same value (rmp #3186).
+
+A JSON Lines export written before rmp #3186 carried a temporal as kind `string`
+with a first byte that tagged its kind (`0x01` … `0x06`). The reader keeps that
+meaning: a `string` value with such a first byte whose text parses as the tagged
+kind is imported as the temporal. The writer therefore exports a genuine string
+with such a first byte as kind `rawstring`, which is always imported as a string.
+
+## Point property values
+
+A point property (`PropPoint`) is exported as `<srid>;<x>;<y>` or
+`<srid>;<x>;<y>;<z>`, each coordinate in Go's shortest round-tripping float form,
+for example `4326;12.994341;55.611784`: JSON Lines writes it with kind `point`,
+GraphML with `attr.type="point"`. Both readers parse it back to the same value
+(rmp #2048).
+
 ## List property value limits
 
 Both encoders serialise a list (`PropList`) property as a JSON array of

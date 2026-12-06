@@ -5,7 +5,7 @@
 Durable recovery of a typed `(int64, float64)` graph through the canonical
 `recovery.Open[N, W]` path. It builds a seeded, scale-parametrised weighted
 network with numeric node IDs and real-valued edge weights, persists it to a
-v5 snapshot, drops every in-memory reference, then rebuilds the graph from
+v6 snapshot, drops every in-memory reference, then rebuilds the graph from
 disk with the matching codec pair — confirming that edges (with **bit-exact**
 float64 weights), labels, and four kinds of typed property all survive the
 round-trip, and that `Result.SnapshotSchemaVersion` reports the on-disk schema
@@ -39,7 +39,7 @@ out-edges are committed in a single transaction through a typed `txn.Store`;
 the graph is then snapshotted and recovered into fresh process state.
 
 `WriteSnapshotFull` stamps every manifest it writes with
-`snapshot.ManifestVersion`, which is **5**, so `v5` is the expected on-disk
+`snapshot.ManifestVersion`, which is **6**, so `v6` is the expected on-disk
 version here. The version does not depend on the key type: which components a
 snapshot carries (for example a `mapper.bin` sidecar) is read from its file
 list, never from its version.
@@ -74,8 +74,8 @@ config.seed=1
 recovered.nodes=256
 recovered.edges=1139
 recovered.label_records=1395
-recovered.property_records=4185
-recovered.schema_version=v5
+recovered.property_records=768
+recovered.schema_version=v6
 weights.verified=1139
 weights.bit_exact=true
 sample.node_name=Northmoor
@@ -94,8 +94,10 @@ sample.edge_toll=false
 ```
 
 The bare lines are deterministic **facts** pinned by the regression test;
-`recovered.property_records` is `256*3` node properties plus `1139*3` edge
-properties. The lines prefixed with `# ` are volatile **telemetry** —
+`recovered.property_records` counts the records of `properties.bin`: the `256*3`
+node properties. Every edge here is a relationship with a handle, so since
+manifest version 6 its `1139*3` properties are stored once, in its
+`edgehandles.bin` record, and not in `properties.bin`. The lines prefixed with `# ` are volatile **telemetry** —
 durations, on-disk bytes, and heap — that vary per run and per machine and are
 never pinned. The example persists to an `os.MkdirTemp` directory removed on
 exit, and that absolute path is deliberately kept out of the report so the
@@ -122,7 +124,7 @@ bit-exact codec contract hold at any size.
 - `store/recovery.OpenCtx[N, W]` / `recovery.Options[N, W]` — recover a typed graph from a WAL + snapshot directory using a codec pair, honouring context cancellation.
 - `store/recovery.Result` — recovery report: `Graph`, `WALOps`, `SnapshotHit`, `SnapshotSchemaVersion`, `SnapshotLabels`, `SnapshotProperties`, and `IsClean()`.
 - `store/txn.NewStoreWithOptions` / `txn.NewInt64Codec` / `txn.NewFloat64WeightCodec` — the typed store and the codecs that make int64 keys and float64 weights round-trip bit-for-bit.
-- `store/snapshot.WriteSnapshotFullCtx` — write the full snapshot; stamps the manifest with `snapshot.ManifestVersion` (5).
+- `store/snapshot.WriteSnapshotFullCtx` — write the full snapshot; stamps the manifest with `snapshot.ManifestVersion` (6).
 - `graph/lpg.New` / `lpg.Float64Value` / `lpg.Int64Value` / `lpg.StringValue` / `lpg.BoolValue` — the in-memory labelled property graph and its typed property constructors.
 
 ## Further reading

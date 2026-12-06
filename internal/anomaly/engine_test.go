@@ -324,12 +324,18 @@ func TestDefectiveBuildIsDetectedAndNamed(t *testing.T) {
 	// control that silently ran without producing its defect would report
 	// "clean" and be indistinguishable from a blind checker — so the loop is
 	// bounded and its exhaustion is a LOUD failure, not a skip.
+	//
+	// The ladder ends in three 400-round attempts because one P rarely
+	// interleaves a reader between its per-account reads: at GOMAXPROCS=1 a
+	// ladder that stopped at 200 found no tear in about 1 run in 100 (rmp
+	// #3229), each step missing about 20 % of the time. Steps after the
+	// first tear never run, so the extra ones cost time only in those runs.
 	var (
 		rec *anomaly.Recorder
 		b   *bank
 		rep *anomaly.Report
 	)
-	for _, rounds := range []int{25, 50, 100, 200} {
+	for _, rounds := range []int{25, 50, 100, 200, 400, 400, 400} {
 		rec = &anomaly.Recorder{}
 		b = newBank(t, rec, false) // NON-atomic reader: the injected defect
 		b.run(t, 6, 6, rounds)

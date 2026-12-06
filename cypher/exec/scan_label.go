@@ -15,22 +15,17 @@ package exec
 //     on each HasNext/Next call.
 //   - The Row slice header is not allocated per row either: it is a fixed
 //     [1]expr.Value backing buffer, re-sliced into the caller's *Row.
-//   - The VALUE written into that buffer IS heap-allocated, once per row. This
-//     used to be documented here as a "zero-alloc contract", and that was wrong.
-//     [expr.Value] is an interface and [expr.IntegerValue] is an int64, so
-//     `op.buf[0] = expr.IntegerValue(...)` in [NodeByLabelScan.Next] is an
-//     interface conversion, which the compiler lowers to runtime.convT64. That
-//     boxes 8 bytes on the heap for every NodeID of 256 or more — ids below 256
-//     are served from the runtime's static small-integer table and are free,
-//     which is exactly why the claim survived review on small fixtures. A heap
-//     profile of a labelled scan attributed 83.2% of ALL bytes in the query to
-//     this one assignment (rmp sprint 352 audit).
+//   - The VALUE written into that buffer is an [expr.IntegerValue] behind an
+//     [expr.Value] interface. A plain conversion heap-allocates 8 bytes for every
+//     NodeID of 256 or more (runtime.convT64; a heap profile of a labelled scan
+//     once attributed 83.2% of all bytes in the query to it, rmp sprint 352
+//     audit). Since rmp #2211 the scan boxes its ids through an [idBoxer], which
+//     allocates the cells for a batch of up to 64 ids at once, so the per-row
+//     cost is about 1/64 of an allocation (see idbox.go for why a row retained
+//     past its batch stays valid).
 //
-// The way out is not a different buffer: it is not going through the interface
-// at all. [NodeByLabelScan.FillChunk] already does that — it appends the same
-// ids, in the same order, as unboxed int64 into a typed [Chunk] column — so a
-// columnar-aware parent pays none of this. Reshaping the row-at-a-time path is
-// tracked separately as the audit's per-node heap-shape item.
+// A columnar-aware parent pays none of this: [NodeByLabelScan.FillChunk] appends
+// the same ids, in the same order, as unboxed int64 into a typed [Chunk] column.
 //
 // # Cancellation
 //
@@ -121,6 +116,7 @@ type NodeByLabelScan struct {
 	ctx  context.Context //nolint:containedctx // stored for per-Next ctx check
 	iter roaring64.IntPeekable64
 	buf  [1]expr.Value // fixed backing buffer — no per-row slice allocation
+	box  idBoxer       // batch-boxes the emitted NodeIDs (rmp #2211)
 	// labels is non-nil only for the multi-label CONJUNCTION form (#2133), in
 	// which case isrc supplies the intersected bitmap and label is unused.
 	labels   []string
@@ -203,7 +199,7 @@ func (op *NodeByLabelScan) Next(out *Row) (bool, error) {
 			return false, err
 		}
 	}
-	op.buf[0] = expr.IntegerValue(int64(op.iter.Next()))
+	op.buf[0] = op.box.box(int64(op.iter.Next()))
 	*out = op.buf[:]
 	op.count++
 	return true, nil

@@ -35,7 +35,7 @@ func TestEdgePropCols_PerKindRoundTrip(t *testing.T) {
 			s, _ := l[1].String()
 			return i == 1 && s == "x"
 		}},
-		{"date", StringValue("\x012020-01-15"), func(v PropertyValue) bool { s, ok := v.String(); return ok && s == "\x012020-01-15" }},
+		{"date", dateOf("2020-01-15"), func(v PropertyValue) bool { return dateText(v) == "2020-01-15" }},
 	}
 	key := PropertyKeyID(7)
 	for _, tc := range cases {
@@ -57,14 +57,14 @@ func TestEdgePropCols_PerKindRoundTrip(t *testing.T) {
 	}
 }
 
-// TestEdgePropCols_DateFoldsToInt32 asserts that an SOH-tagged Date string is
-// folded into the de-boxed int32 epoch-day column (not the boxed/string column)
-// and reads back as the identical tagged string.
+// TestEdgePropCols_DateFoldsToInt32 asserts that a PropTemporal Date is folded
+// into the de-boxed int32 epoch-day column (not the boxed column) and reads back
+// as the identical Date.
 func TestEdgePropCols_DateFoldsToInt32(t *testing.T) {
 	t.Parallel()
 	key := PropertyKeyID(1)
 	var block *edgePropCols
-	block = block.set(key, 0, 1, StringValue("\x012020-01-15"))
+	block = block.set(key, 0, 1, dateOf("2020-01-15"))
 
 	if len(block.cols) != 1 {
 		t.Fatalf("expected exactly 1 column, got %d", len(block.cols))
@@ -73,22 +73,22 @@ func TestEdgePropCols_DateFoldsToInt32(t *testing.T) {
 	if col.kind != dateKind {
 		t.Fatalf("date value stored under kind %d, want dateKind(%d)", col.kind, dateKind)
 	}
-	if col.days == nil {
+	if col.backing() != backingDays {
+		t.Fatalf("date column backing = %d, want the int32 epoch-day backing (%d)", col.backing(), backingDays)
+	}
+	if col.days() == nil {
 		t.Fatalf("date column has no int32 epoch-day backing")
 	}
-	if col.nums != nil || col.str != nil || col.boxed != nil {
-		t.Fatalf("date column unexpectedly allocated a non-date backing")
-	}
 	// 2020-01-15 is 18276 days after the Unix epoch.
-	if got := col.days[0]; got != 18276 {
+	if got := col.days()[0]; got != 18276 {
 		t.Fatalf("epoch-day = %d, want 18276", got)
 	}
 	v, ok := block.get(key, 0)
 	if !ok {
 		t.Fatalf("date not present")
 	}
-	if s, _ := v.String(); s != "\x012020-01-15" {
-		t.Fatalf("date round-trip = %q, want SOH+2020-01-15", s)
+	if s := dateText(v); s != "2020-01-15" {
+		t.Fatalf("date round-trip = %q, want 2020-01-15", s)
 	}
 }
 
@@ -346,7 +346,7 @@ func runOracle(t *testing.T, seed int64) {
 			return StringValue(fmt.Sprintf("s%d", rng.Intn(4)))
 		default:
 			// Tagged date, small day range.
-			return StringValue(epochDayToString(int32(18000 + rng.Intn(5))))
+			return dateVal((int32(18000 + rng.Intn(5))))
 		}
 	}
 
@@ -469,6 +469,10 @@ func valuesEqual(a, b PropertyValue) bool {
 		as, _ := a.String()
 		bs, _ := b.String()
 		return as == bs
+	case PropTemporal:
+		at, _ := a.Temporal()
+		bt, _ := b.Temporal()
+		return at == bt
 	case PropBytes:
 		ab, _ := a.Bytes()
 		bb, _ := b.Bytes()
@@ -526,17 +530,17 @@ func poisonValues(col *edgePropColumn) {
 	for i := 0; i < n; i++ {
 		switch col.kind {
 		case PropInt64:
-			col.nums[i] = uint64(math.MaxInt64)
+			col.nums()[i] = uint64(math.MaxInt64)
 		case PropFloat64:
-			col.nums[i] = math.Float64bits(math.NaN())
+			col.nums()[i] = math.Float64bits(math.NaN())
 		case PropBool:
-			col.nums[i>>6] = ^uint64(0)
+			col.nums()[i>>6] = ^uint64(0)
 		case dateKind:
-			col.days[i] = math.MaxInt32
+			col.days()[i] = math.MaxInt32
 		case PropString:
-			col.str[i] = "POISON"
+			col.strs()[i] = "POISON"
 		default:
-			col.boxed[i] = StringValue("POISON")
+			col.boxed()[i] = StringValue("POISON")
 		}
 	}
 }
@@ -684,11 +688,10 @@ func TestEdgePropCols_PopcountValid(t *testing.T) {
 	})
 }
 
-// TestEpochDayCodec round-trips a span of dates through the epoch-day codec and
-// cross-checks against a slow reference using the proleptic-Gregorian formula.
+// TestEpochDayCodec round-trips a span of dates through the Date text codec
+// and cross-checks known anchors of the proleptic-Gregorian epoch-day.
 func TestEpochDayCodec(t *testing.T) {
 	t.Parallel()
-	// Known anchors.
 	anchors := map[string]int32{
 		"1970-01-01": 0,
 		"1970-01-02": 1,
@@ -697,36 +700,24 @@ func TestEpochDayCodec(t *testing.T) {
 		"2020-01-15": 18276,
 	}
 	for s, want := range anchors {
-		ed, ok := stringToEpochDay("\x01" + s)
-		if !ok {
-			t.Fatalf("stringToEpochDay(%q) failed", s)
+		d, ok := ParseTemporal(TemporalDate, s)
+		if !ok || d.Days != int64(want) {
+			t.Fatalf("ParseTemporal(date, %q) = %+v, %v; want day %d", s, d, ok, want)
 		}
-		if ed != want {
-			t.Fatalf("epoch-day(%s) = %d, want %d", s, ed, want)
-		}
-		if back := epochDayToString(ed); back != "\x01"+s {
-			t.Fatalf("epochDayToString(%d) = %q, want SOH+%s", ed, back, s)
+		if back := epochDayToString(want); back != s {
+			t.Fatalf("day %d renders %q, want %q", want, back, s)
 		}
 	}
-	// Round-trip a dense range of epoch-days.
 	for ed := int32(-50000); ed <= 50000; ed += 37 {
 		s := epochDayToString(ed)
-		back, ok := stringToEpochDay(s)
-		if !ok {
-			t.Fatalf("round-trip parse failed for epoch-day %d (%q)", ed, s)
-		}
-		if back != ed {
-			t.Fatalf("epoch-day round-trip %d -> %q -> %d", ed, s, back)
+		d, ok := ParseTemporal(TemporalDate, s)
+		if !ok || d.Days != int64(ed) {
+			t.Fatalf("epoch-day round-trip %d -> %q -> %+v", ed, s, d)
 		}
 	}
 }
 
 // --- frame-of-reference (FOR) bit-packed date column -----------------------
-
-// dateVal builds the SOH-tagged canonical-string PropertyValue for an epoch-day,
-// the exact shape a Cypher date write delivers to the property layer. The column
-// folds it into the int32 epoch-day backing (and, at Compact, the FOR form).
-func dateVal(ed int32) PropertyValue { return StringValue(epochDayToString(ed)) }
 
 // buildFullDenseDateColumn returns a block with a single date column of `length`
 // fully-present slots, slot i carrying epoch-day days[i]. The block is grown
@@ -772,21 +763,19 @@ func TestEdgePropCols_DatePacksAtCompact(t *testing.T) {
 	if !pc.packedDate {
 		t.Fatalf("dense narrow-range date column was not packed at Compact")
 	}
-	if pc.days != nil {
-		t.Fatalf("packed column still carries a days[] backing")
+	if pc.backing() != backingNums {
+		t.Fatalf("packed column backing = %d, want the packed residual words (%d)", pc.backing(), backingNums)
 	}
 	if pc.forWidth != 12 {
 		t.Fatalf("forWidth = %d, want 12 (bits.Len(2192))", pc.forWidth)
 	}
-	// Every slot reads back the identical tagged date string.
+	// Every slot reads back the identical Date.
 	for i := 0; i < n; i++ {
 		got, ok := pc.slotValue(i)
 		if !ok {
 			t.Fatalf("slot %d absent after pack", i)
 		}
-		want := dateVal(days[i])
-		gs, _ := got.String()
-		ws, _ := want.String()
+		gs, ws := dateText(got), epochDayToString(days[i])
 		if gs != ws {
 			t.Fatalf("slot %d round-trip mismatch: got %q want %q", i, gs, ws)
 		}
@@ -807,9 +796,9 @@ func TestEdgePropCols_DatePacksAtCompact(t *testing.T) {
 // int32 backing.
 func datesColBytes(col *edgePropColumn) int {
 	if col.packedDate {
-		return cap(col.nums)*8 + forHeaderBytes
+		return cap(col.nums())*8 + forHeaderBytes
 	}
-	return cap(col.days) * 4
+	return cap(col.days()) * 4
 }
 
 // TestEdgePropCols_DatePackRoundTripWithNulls asserts FOR packing preserves the
@@ -851,7 +840,7 @@ func TestEdgePropCols_DatePackRoundTripWithNulls(t *testing.T) {
 		if !ok {
 			continue
 		}
-		gs, _ := got.String()
+		gs := dateText(got)
 		if gs != epochDayToString(want) {
 			t.Fatalf("slot %d = %q, want %q", i, gs, epochDayToString(want))
 		}
@@ -879,15 +868,15 @@ func TestEdgePropCols_DateConstantColumnWidth0(t *testing.T) {
 	if pc.forWidth != 0 {
 		t.Fatalf("forWidth = %d, want 0 for a constant column", pc.forWidth)
 	}
-	if pc.nums != nil {
-		t.Fatalf("constant column allocated a packed slice (%d words), want nil", len(pc.nums))
+	if words := pc.nums(); words != nil {
+		t.Fatalf("constant column allocated a packed slice (%d words), want nil", len(words))
 	}
 	for i := 0; i < n; i++ {
 		got, ok := pc.slotValue(i)
 		if !ok {
 			t.Fatalf("slot %d absent", i)
 		}
-		gs, _ := got.String()
+		gs := dateText(got)
 		if gs != epochDayToString(ed) {
 			t.Fatalf("slot %d = %q, want %q", i, gs, epochDayToString(ed))
 		}
@@ -914,7 +903,7 @@ func TestEdgePropCols_WideRangeDateNotPacked(t *testing.T) {
 	if pc.packedDate {
 		t.Fatalf("a full int32-range date column was packed; the byte gate should reject it")
 	}
-	if pc.days == nil {
+	if pc.days() == nil {
 		t.Fatalf("rejected column lost its days[] backing")
 	}
 }
@@ -968,13 +957,13 @@ func TestEdgePropCols_MutateAfterPackUnpacks(t *testing.T) {
 		if !ok {
 			t.Fatalf("slot 10 absent after set")
 		}
-		gs, _ := got.String()
+		gs := dateText(got)
 		if gs != epochDayToString(newED) {
 			t.Fatalf("slot 10 = %q, want %q", gs, epochDayToString(newED))
 		}
 		// A neighbouring slot keeps its original value.
 		got2, _ := oc.slotValue(11)
-		gs2, _ := got2.String()
+		gs2 := dateText(got2)
 		if gs2 != epochDayToString(days[11]) {
 			t.Fatalf("slot 11 = %q, want %q (unchanged)", gs2, epochDayToString(days[11]))
 		}
@@ -997,7 +986,7 @@ func TestEdgePropCols_MutateAfterPackUnpacks(t *testing.T) {
 		// Untouched slots survive.
 		if got, ok := oc.slotValue(21); !ok {
 			t.Fatalf("slot 21 wrongly cleared")
-		} else if gs, _ := got.String(); gs != epochDayToString(days[21]) {
+		} else if gs := dateText(got); gs != epochDayToString(days[21]) {
 			t.Fatalf("slot 21 = %q, want %q", gs, epochDayToString(days[21]))
 		}
 	})
@@ -1016,7 +1005,7 @@ func TestEdgePropCols_MutateAfterPackUnpacks(t *testing.T) {
 		}
 		if got, ok := gc.slotValue(0); !ok {
 			t.Fatalf("slot 0 lost after grow")
-		} else if gs, _ := got.String(); gs != epochDayToString(days[0]) {
+		} else if gs := dateText(got); gs != epochDayToString(days[0]) {
 			t.Fatalf("slot 0 = %q, want %q", gs, epochDayToString(days[0]))
 		}
 
@@ -1029,7 +1018,7 @@ func TestEdgePropCols_MutateAfterPackUnpacks(t *testing.T) {
 		// After excising slot 0, the old slot 1 shifts down to index 0.
 		if got, ok := cc.slotValue(0); !ok {
 			t.Fatalf("slot 0 absent after compaction")
-		} else if gs, _ := got.String(); gs != epochDayToString(days[1]) {
+		} else if gs := dateText(got); gs != epochDayToString(days[1]) {
 			t.Fatalf("post-compaction slot 0 = %q, want old-slot-1 %q", gs, epochDayToString(days[1]))
 		}
 	})
@@ -1133,8 +1122,8 @@ func BenchmarkDateColumnPacking(b *testing.B) {
 		b.Fatalf("date column not packed; benchmark would be meaningless")
 	}
 
-	plainBytes := cap(plainCol.days) * 4
-	packedBytes := cap(packedCol.nums)*8 + forHeaderBytes
+	plainBytes := cap(plainCol.days()) * 4
+	packedBytes := cap(packedCol.nums())*8 + forHeaderBytes
 	// Log the headline before/after so the evidence is visible even when the
 	// benchmark formatter suppresses same-unit custom metric columns.
 	b.Logf("date column value backing: plain=%d B (%.3f B/slot) -> packed=%d B (%.3f B/slot), %.1f%% smaller",

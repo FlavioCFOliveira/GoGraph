@@ -15,23 +15,25 @@ package exec
 //
 // # Why min/max are byte-identical to serial (position-carrying combine)
 //
-// Serial [funcs.MinAgg]/[funcs.MaxAgg] keep the FIRST-SEEN value among
-// [expr.Compare]-ties (the update is strict </>), and that retained value is a
-// COMPARED value: Compare(int 1, float 1.0) == 0 yet they stringify differently
-// ("1" vs "1.0"); -0.0 and +0.0 tie yet stringify differently; distinct NaN
-// payloads tie. A value-only parallel combine would therefore be a FALSE GREEN —
-// it agrees with serial only until the data places such a tie at the extremum.
+// Serial [funcs.MinAgg]/[funcs.MaxAgg] keep the CANONICAL representative among
+// [expr.Compare]-ties (rmp #2124; see minmax_canonical.go), and that retained value
+// is a COMPARED value: Compare(int 1, float 1.0) == 0 yet they stringify
+// differently ("1" vs "1.0"); -0.0 and +0.0 tie yet stringify differently; distinct
+// NaN payloads tie. A combine that ignored the representation would therefore be a
+// FALSE GREEN — it agrees with serial only until the data places such a tie at the
+// extremum.
 //
 // Each per-worker partial for a min/max reducer carries (extremum value, global
 // scan index of that value). Morsels are CONTIGUOUS slices of the deterministically
 // collected node-ID list (the [nodeWalker].WalkNodeIDs order, stable under the
 // graph's visibility barrier), and each morsel carries its base offset, so the
 // global scan index of a row is base+localOffset — exactly the serial scan order.
-// The per-worker update, and the cross-worker combine, both break a Compare-tie by
-// the LOWEST global scan index. The result is the lowest-global-index Compare-
-// extremal value: precisely the representative serial keeps (first-seen in scan
-// order). It is a pure function of the set {(value, index)}, independent of worker
-// count, morsel size, and scheduling — byte-identical to serial for ALL tie cases.
+// The per-worker update, and the cross-worker combine, both break a Compare-tie
+// first by the canonical representation and then, between identical
+// representations, by the LOWEST global scan index. The result is the canonical
+// Compare-extremal value: precisely the representative serial keeps. It is a pure
+// function of the set {(value, index)}, independent of worker count, morsel size,
+// and scheduling — byte-identical to serial for ALL tie cases.
 //
 // # Group-by determinism
 //
@@ -60,6 +62,11 @@ package exec
 // result for any accepted input.
 //
 // # Inline-serial short-circuit (budget == 1)
+//
+// When the leaf's node source offers the serial plan it replaces
+// ([serialPlanner]), a budget of one worker runs that plan instead of anything
+// below, and, if the budget was known before the walk, collects nothing (rmp
+// #2209, #2125). The short-circuit below serves sources without one.
 //
 // The worker count is [ParallelGovernor.Enter]'s budget, and under high
 // concurrency the governor throttles every in-flight query toward budget 1. At
@@ -101,6 +108,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
+	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
 // AggReducerKind identifies the deterministic, byte-identical-to-serial combine a
@@ -131,17 +139,73 @@ const (
 // (the planner rebuilds the pre-projection over a per-worker walker and a
 // per-worker buildOpts copy). The ids slice is owned by the caller and is
 // read-only for the operator's lifetime. The returned operator is driven
-// Init → Next* → Close by exactly one worker goroutine.
+// Init → Next* → Close by exactly one worker goroutine — or, when it implements
+// [morselRebinder], built once per worker and re-pointed and re-initialised for
+// each further morsel (rmp #2209). When it is also a [ChunkProducer] the worker
+// consumes it column-major through FillChunk instead of Next (rmp #2208).
 type AggInputFactory func(ids []graph.NodeID) (Operator, error)
 
 // reducerAcc is one reducer's partial accumulation for one group (or the single
 // global group). count is used by the count reducers; val/pos carry the
 // position-tagged extremum for the min/max reducers (val == nil ⇒ no non-NULL
 // value seen yet).
+//
+// A min/max accumulator fed from an integer chunk column holds its best UNBOXED in
+// ival while ihas is set, and val stays nil; [reducerAcc.seal] boxes it into val
+// once, before the combine. A boxed candidate seals first, so val and ihas are
+// never both live (rmp #2208).
 type reducerAcc struct {
 	val   expr.Value
 	pos   int64
 	count int64
+	ival  int64
+	ihas  bool
+}
+
+// stepInt folds the integer candidate x at global scan index idx into a min
+// (isMax false) or max accumulator. While the best is an unboxed integer it
+// compares the primitives — integer order equals [expr.Compare] on two integers —
+// with the same lowest-index tie-break [betterMin]/[betterMax] apply; once the
+// best is boxed it falls back to [reducerAcc.stepValue].
+func (a *reducerAcc) stepInt(x, idx int64, isMax bool) {
+	switch {
+	case a.ihas:
+		if (isMax && x > a.ival) || (!isMax && x < a.ival) || (x == a.ival && idx < a.pos) {
+			a.ival, a.pos = x, idx
+		}
+	case a.val == nil:
+		a.ihas, a.ival, a.pos = true, x, idx
+	default:
+		a.stepValue(expr.IntegerValue(x), idx, isMax)
+	}
+}
+
+// stepValue folds the non-NULL boxed candidate v at global scan index idx into a
+// min (isMax false) or max accumulator under [betterMin]/[betterMax].
+func (a *reducerAcc) stepValue(v expr.Value, idx int64, isMax bool) {
+	a.seal()
+	if a.val == nil {
+		a.val, a.pos = v, idx
+		return
+	}
+	if isMax {
+		if betterMax(v, idx, a.val, a.pos) {
+			a.val, a.pos = v, idx
+		}
+		return
+	}
+	if betterMin(v, idx, a.val, a.pos) {
+		a.val, a.pos = v, idx
+	}
+}
+
+// seal boxes an unboxed integer best into val, leaving the accumulator in the
+// form [combineAcc] and [resultValue] read.
+func (a *reducerAcc) seal() {
+	if a.ihas {
+		a.val = expr.IntegerValue(a.ival)
+		a.ihas = false
+	}
 }
 
 // aggGroup is one group's partial state: the boxed grouping key (for collision
@@ -160,6 +224,28 @@ type workerState struct {
 	global []reducerAcc
 	table  map[uint64][]*aggGroup
 	groups int // distinct group count in table (for the per-worker cap)
+
+	// The worker's morsel sub-plan, owned by this worker alone (rmp #2208/#2209):
+	// sub is the operator, rb is non-nil when it can be re-pointed rather than
+	// rebuilt, cp is non-nil when it is consumed column-major into chunk, and row
+	// is the reusable boxed row of the grouped chunk path.
+	sub   Operator
+	rb    morselRebinder
+	cp    ChunkProducer
+	chunk *Chunk
+	row   Row
+}
+
+// finish closes the worker's sub-plan and seals its global accumulators, leaving
+// the state in the form [ParallelAggregateScan.combine] reads.
+func (st *workerState) finish() {
+	if st.sub != nil {
+		_ = st.sub.Close()
+		st.sub, st.rb, st.cp, st.chunk, st.row = nil, nil, nil, nil, nil
+	}
+	for i := range st.global {
+		st.global[i].seal()
+	}
 }
 
 // ParallelAggregateScan is a Volcano leaf operator that partitions a full-node
@@ -196,11 +282,18 @@ type ParallelAggregateScan struct {
 	maxBytes   int64
 	pos        int // cursor into out
 
-	entered   bool // gov.Enter ran → Close calls gov.Leave exactly once
+	entered bool // Init registered with the governor → Close calls gov.Leave exactly once
+	// idBuf holds the collected input that the morsels slice, taken from the
+	// governor's pool; Close returns it once the workers have finished (rmp #3193).
+	idBuf     *idBuf
 	joined    bool // workers joined and result combined
 	emptyIn   bool // Init found zero live nodes (no workers spawned)
 	globalIn  bool // nKeys == 0 (a single global aggregate)
 	ranInline bool // diagnostic seam: Init took the budget==1 inline-serial path
+
+	// serial is the source's serial plan, run instead of any morsel machinery
+	// when the budget is one worker and the source offers one ([serialPlanner]).
+	serial Operator
 }
 
 // NewParallelAggregateScan creates a ParallelAggregateScan over g. nKeys is the
@@ -253,37 +346,51 @@ func (op *ParallelAggregateScan) WithByteBudget(maxBytes int64, estimateRow func
 // inside the engine's visibility barrier.
 func (op *ParallelAggregateScan) Init(ctx context.Context) error {
 	op.ctx = ctx
+	// A re-Init drops the previous buffer rather than pooling it: workers of
+	// the previous run may not have been joined yet.
+	op.idBuf = nil
 	op.joined = false
 	op.emptyIn = false
 	op.ranInline = false
 	op.inlineErr = nil
 	op.pos = 0
 	op.out = nil
+	if op.serial != nil {
+		_ = op.serial.Close()
+		op.serial = nil
+	}
 	op.cancel = func() {}
 
-	var nodeIDs []graph.NodeID
-	if h, ok := op.g.(interface{ LiveOrderHint() int }); ok {
-		if n := h.LiveOrderHint(); n > 0 {
-			nodeIDs = make([]graph.NodeID, 0, n)
+	// Register with the governor BEFORE collecting the input (rmp #2125), so a
+	// concurrent leaf computing its budget during this walk already counts this
+	// one. Guarded by op.entered so a re-Init does not register twice; Close
+	// deregisters.
+	if !op.entered {
+		op.gov.register()
+		op.entered = true
+	}
+
+	// A budget of one worker, known before the walk, runs the source's serial
+	// plan and collects nothing (rmp #2209, #2125); see [serialPlanner].
+	if op.gov.budget(0) == 1 {
+		if done, err := op.runSerialPlan(ctx, true); done {
+			return err
 		}
 	}
-	var cancelled bool
-	var count int
-	op.g.WalkNodeIDs(func(id graph.NodeID) bool {
-		if count%4096 == 0 {
-			if ctx.Err() != nil {
-				cancelled = true
-				return false
-			}
-		}
-		nodeIDs = append(nodeIDs, id)
-		count++
-		return true
-	})
-	if cancelled {
-		op.initErr = fmt.Errorf("exec: ParallelAggregateScan init cancelled: %w", ctx.Err())
+
+	buf, abandoned, cerr := collectNodeIDs(ctx, op.g, op.gov, true)
+	if cerr != nil {
+		op.initErr = fmt.Errorf("exec: ParallelAggregateScan init cancelled: %w", cerr)
 		return op.initErr
 	}
+	if abandoned {
+		// Peers registered during the walk and the budget fell to one: run the
+		// serial plan rather than finish collecting (rmp #2125).
+		_, err := op.runSerialPlan(ctx, true)
+		return err
+	}
+	op.idBuf = buf
+	nodeIDs := buf.ids
 	if len(nodeIDs) == 0 {
 		// Nothing to scan: a global aggregate still emits one neutral row; a
 		// group-by aggregate emits zero rows. Handled in Next; spawn no workers.
@@ -293,8 +400,11 @@ func (op *ParallelAggregateScan) Init(ctx context.Context) error {
 
 	morsels := splitMorselsWithBase(nodeIDs, op.morselSize)
 
-	nWorkers := op.gov.Enter(len(morsels))
-	op.entered = true
+	nWorkers := op.gov.budget(len(morsels)) // registered at the top of Init (#2125)
+	metrics.IncCounter(metricParallelAggregateEngage, 1)
+	if nWorkers == 1 {
+		metrics.IncCounter(metricParallelAggregateSerial, 1)
+	}
 
 	// Budget==1 inline-serial short-circuit (#2115): run the lone governed worker
 	// synchronously on the calling goroutine — no goroutine, no work channel, no
@@ -304,6 +414,11 @@ func (op *ParallelAggregateScan) Init(ctx context.Context) error {
 	// wraps it identically ("operator next:"); Close still runs gov.Leave via
 	// op.entered. combine() folds the single state on the Next goroutine, unchanged.
 	if nWorkers == 1 {
+		// Concurrent leaves registered during the walk: the serial plan still
+		// beats the morsel path, the walk notwithstanding.
+		if done, err := op.runSerialPlan(ctx, false); done {
+			return err
+		}
 		op.ranInline = true
 		st, err := op.runMorselsInline(ctx, morsels)
 		if err != nil {
@@ -346,6 +461,26 @@ func (op *ParallelAggregateScan) Init(ctx context.Context) error {
 	return nil
 }
 
+// runSerialPlan switches the leaf to its source's serial plan when the source
+// offers one ([serialPlanner]), reporting whether it did. count records the
+// engagement metrics, which the post-walk caller has already recorded. A build or
+// Init error is the leaf's Init error.
+func (op *ParallelAggregateScan) runSerialPlan(ctx context.Context, count bool) (bool, error) {
+	plan, ok, err := startSerialPlan(ctx, op.g)
+	if !ok {
+		return false, nil
+	}
+	op.serial = plan
+	if count {
+		metrics.IncCounter(metricParallelAggregateEngage, 1)
+		metrics.IncCounter(metricParallelAggregateSerial, 1)
+	}
+	if err != nil {
+		op.initErr = err
+	}
+	return true, err
+}
+
 // aggMorsel is a contiguous slice of node IDs together with its base offset in the
 // full scan order, so a worker can tag each row with its global scan index.
 type aggMorsel struct {
@@ -373,13 +508,14 @@ func splitMorselsWithBase(ids []graph.NodeID, size int) []aggMorsel {
 	return morsels
 }
 
-// runWorker dequeues morsels, builds a fresh pre-aggregation sub-plan per morsel,
-// drains it, and accumulates the worker's private count/min/max partials, tagging
-// each row with its global scan index (morsel base + local offset). It returns the
-// accumulated state or the first error (sub-plan build/exec, a memory cap, or ctx
+// runWorker dequeues morsels, drives the pre-aggregation sub-plan over each, and
+// accumulates the worker's private count/min/max partials, tagging each row with
+// its global scan index (morsel base + local offset). It returns the accumulated
+// state or the first error (sub-plan build/exec, a memory cap, or ctx
 // cancellation).
 func (op *ParallelAggregateScan) runWorker(ctx context.Context, workCh <-chan aggMorsel) (*workerState, error) {
 	st := op.newWorkerState()
+	defer st.finish()
 	var byteB byteBudget
 	byteB.set(op.maxBytes, op.estimateRow)
 
@@ -403,6 +539,7 @@ func (op *ParallelAggregateScan) runWorker(ctx context.Context, workCh <-chan ag
 // per-morsel ctx check, so cancellation and the memory caps behave identically.
 func (op *ParallelAggregateScan) runMorselsInline(ctx context.Context, morsels []aggMorsel) (*workerState, error) {
 	st := op.newWorkerState()
+	defer st.finish()
 	var byteB byteBudget
 	byteB.set(op.maxBytes, op.estimateRow)
 
@@ -429,17 +566,40 @@ func (op *ParallelAggregateScan) newWorkerState() *workerState {
 	return st
 }
 
-// runMorsel builds and drains one pre-aggregation sub-plan over m.ids, folding each
-// row into the worker state. The sub-plan is Closed before return (including on the
-// error path). A bare full-node scan emits exactly one row per node in morsel order
-// under the visibility barrier, so the j-th row's global scan index is m.base+j.
-func (op *ParallelAggregateScan) runMorsel(ctx context.Context, st *workerState, byteB *byteBudget, m aggMorsel) error {
+// subFor returns the worker's sub-plan pointed at m.ids: the worker's existing one
+// re-pointed when it implements [morselRebinder], otherwise a fresh one from the
+// factory, closing the previous (rmp #2209).
+func (op *ParallelAggregateScan) subFor(st *workerState, m aggMorsel) error {
+	if st.rb != nil {
+		st.rb.RebindMorsel(m.ids)
+		return nil
+	}
+	if st.sub != nil {
+		_ = st.sub.Close()
+		st.sub, st.cp, st.chunk = nil, nil, nil
+	}
 	sub, err := op.factory(m.ids)
 	if err != nil {
 		return fmt.Errorf("exec: ParallelAggregateScan subplan build: %w", err)
 	}
-	defer func() { _ = sub.Close() }()
-	if err := sub.Init(ctx); err != nil {
+	st.sub = sub
+	st.rb, _ = sub.(morselRebinder)
+	if cp, ok := sub.(ChunkProducer); ok {
+		st.cp = cp
+		st.chunk = cp.NewOutputChunk(DefaultChunkCapacity)
+	}
+	return nil
+}
+
+// runMorsel drives the worker's pre-aggregation sub-plan over m.ids, folding each
+// row into the worker state. A bare full-node scan emits exactly one row per node
+// in morsel order, and so does its 1:1 pre-projection, so the j-th row's global
+// scan index is m.base+j on both the row and the chunk path.
+func (op *ParallelAggregateScan) runMorsel(ctx context.Context, st *workerState, byteB *byteBudget, m aggMorsel) error {
+	if err := op.subFor(st, m); err != nil {
+		return err
+	}
+	if err := st.sub.Init(ctx); err != nil {
 		return err
 	}
 	// The morsel's node references have now been read: the sub-plan's scan leaf
@@ -454,6 +614,10 @@ func (op *ParallelAggregateScan) runMorsel(ctx context.Context, st *workerState,
 	// for a morsel whose loop exits early: the records were read either way.
 	op.storageReads.Add(int64(len(m.ids)))
 
+	if st.cp != nil {
+		return op.runMorselChunks(ctx, st, byteB, m.base)
+	}
+
 	var row Row
 	var j int64
 	for {
@@ -462,7 +626,7 @@ func (op *ParallelAggregateScan) runMorsel(ctx context.Context, st *workerState,
 				return err
 			}
 		}
-		ok, err := sub.Next(&row)
+		ok, err := st.sub.Next(&row)
 		if err != nil {
 			return err
 		}
@@ -482,6 +646,93 @@ func (op *ParallelAggregateScan) runMorsel(ctx context.Context, st *workerState,
 	return nil
 }
 
+// runMorselChunks is the column-major twin of [runMorsel]'s row loop (rmp #2208):
+// it pulls the pre-projection chunk by chunk, exactly as the serial
+// [EagerAggregation.WithChunkInput] does, and folds every row at the same global
+// scan index the row loop would give it.
+//
+// A global aggregate folds each reducer over its column directly: count(*) adds the
+// row count, count(v) counts the validity bitmap, and min/max over an integer
+// column compares the unboxed int64 values, so a property minimum boxes nothing per
+// row. Any other column kind boxes each non-NULL cell through [Chunk.BoxCell] and
+// takes the same position-carrying step the row path takes. A grouped aggregate
+// boxes each row once into a reused buffer and takes the row path's
+// [ParallelAggregateScan.stepGroup] unchanged, so grouping identity, caps and
+// first-seen positions cannot diverge from it.
+//
+// Every value reaching a reducer is the one the row-at-a-time pre-projection would
+// have produced: the columnar fillers' byte-identity with the row evaluators is
+// what the serial columnar aggregation already rests on (see the planner's
+// tryBuildColumnarAggInput).
+func (op *ParallelAggregateScan) runMorselChunks(ctx context.Context, st *workerState, byteB *byteBudget, base int64) error {
+	c := st.chunk
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		c.Reset()
+		n, err := st.cp.FillChunk(c, c.Cap())
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return nil
+		}
+		if op.globalIn {
+			op.foldGlobalChunk(st.global, c, n, base)
+		} else {
+			for r := 0; r < n; r++ {
+				st.row = c.BoxRow(r, st.row)
+				if err := op.stepGroup(st, byteB, st.row, base+int64(r)); err != nil {
+					return err
+				}
+			}
+		}
+		base += int64(n)
+	}
+}
+
+// foldGlobalChunk folds the first n rows of c, whose first row sits at global scan
+// index base, into the global accumulators. The argument of reducer i is chunk
+// column nKeys+i; a column the chunk lacks reads as all-NULL, as on the row path.
+func (op *ParallelAggregateScan) foldGlobalChunk(accs []reducerAcc, c *Chunk, n int, base int64) {
+	for i, kind := range op.reducers {
+		col := op.nKeys + i
+		acc := &accs[i]
+		if kind == ReduceCountStar {
+			acc.count += int64(n)
+			continue
+		}
+		if col >= c.NumCols() {
+			continue
+		}
+		switch kind {
+		case ReduceCount:
+			for r := 0; r < n; r++ {
+				if c.IsValid(col, r) {
+					acc.count++
+				}
+			}
+		case ReduceMin, ReduceMax:
+			isMax := kind == ReduceMax
+			if c.IsInt64Column(col) {
+				data, valid, allValid := c.Int64Column(col)
+				for r := 0; r < n; r++ {
+					if allValid || BitSet(valid, r) {
+						acc.stepInt(data[r], base+int64(r), isMax)
+					}
+				}
+				continue
+			}
+			for r := 0; r < n; r++ {
+				if v := c.BoxCell(col, r); !expr.IsNull(v) {
+					acc.stepValue(v, base+int64(r), isMax)
+				}
+			}
+		}
+	}
+}
+
 // stepAccs folds one pre-aggregation row (at global scan index idx) into accs, one
 // reducer at a time. The argument for reducer i is at row column nKeys+i.
 func (op *ParallelAggregateScan) stepAccs(accs []reducerAcc, row Row, idx int64) {
@@ -498,13 +749,9 @@ func (op *ParallelAggregateScan) stepAccs(accs []reducerAcc, row Row, idx int64)
 			if !expr.IsNull(v) {
 				accs[i].count++
 			}
-		case ReduceMin:
-			if !expr.IsNull(v) && (accs[i].val == nil || betterMin(v, idx, accs[i].val, accs[i].pos)) {
-				accs[i].val, accs[i].pos = v, idx
-			}
-		case ReduceMax:
-			if !expr.IsNull(v) && (accs[i].val == nil || betterMax(v, idx, accs[i].val, accs[i].pos)) {
-				accs[i].val, accs[i].pos = v, idx
+		case ReduceMin, ReduceMax:
+			if !expr.IsNull(v) {
+				accs[i].stepValue(v, idx, kind == ReduceMax)
 			}
 		}
 	}
@@ -550,19 +797,32 @@ func (op *ParallelAggregateScan) stepGroup(st *workerState, byteB *byteBudget, r
 
 // betterMin reports whether value v at global scan index idx should replace the
 // current minimum cur held at index curPos: a strictly smaller value, or an equal
-// value (Compare == 0) seen at a lower scan index. The idx < curPos tie-break pins
-// the retained representative to the lowest-scan-index Compare-minimal value —
-// exactly what the serial first-seen [funcs.MinAgg] keeps.
+// value (Compare == 0) that wins [betterTie]. The serial [funcs.MinAgg] keeps the
+// same canonical representative, so the combine is byte-identical to serial.
 func betterMin(v expr.Value, idx int64, cur expr.Value, curPos int64) bool {
 	c := expr.Compare(v, cur)
-	return c < 0 || (c == 0 && idx < curPos)
+	return c < 0 || (c == 0 && betterTie(v, idx, cur, curPos))
 }
 
 // betterMax is the symmetric rule for the maximum: a strictly greater value, or an
-// equal value seen at a lower scan index.
+// equal value that wins [betterTie].
 func betterMax(v expr.Value, idx int64, cur expr.Value, curPos int64) bool {
 	c := expr.Compare(v, cur)
-	return c > 0 || (c == 0 && idx < curPos)
+	return c > 0 || (c == 0 && betterTie(v, idx, cur, curPos))
+}
+
+// betterTie breaks a Compare-tie between v (at idx) and cur (at curPos): the
+// canonical representative wins ([canonicalBefore], rmp #2124); between two
+// identical representations the lower scan index wins, which keeps the combine
+// associative and commutative without changing the value it returns.
+func betterTie(v expr.Value, idx int64, cur expr.Value, curPos int64) bool {
+	if canonicalBefore(v, cur) {
+		return true
+	}
+	if canonicalBefore(cur, v) {
+		return false
+	}
+	return idx < curPos
 }
 
 // combineAcc folds a source partial src into the destination dst for reducer kind.
@@ -609,6 +869,9 @@ func (op *ParallelAggregateScan) Next(out *Row) (bool, error) {
 	}
 	if op.initErr != nil {
 		return false, op.initErr
+	}
+	if op.serial != nil {
+		return op.serial.Next(out)
 	}
 
 	if !op.joined {
@@ -772,6 +1035,13 @@ func (op *ParallelAggregateScan) Close() error {
 		op.cancel()
 	}
 	op.wg.Wait()
+	// Every worker has returned, so nothing reads the input any more.
+	op.gov.putIDBuf(op.idBuf)
+	op.idBuf = nil
+	if op.serial != nil {
+		_ = op.serial.Close()
+		op.serial = nil
+	}
 	if op.entered {
 		op.gov.Leave()
 		op.entered = false

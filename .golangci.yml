@@ -61,6 +61,13 @@ linters:
       # otherwise descend into any local copy; exclude them so a developer's
       # in-progress agent worktree cannot pollute the lint result.
       - \.claude/
+      # tools/neo4jdiff/internal/dinkel is a verbatim copy of the MIT-licensed
+      # Dinkel query generator (rmp #3040; source, commit and the two local
+      # changes in its NOTICE.md). It is third-party code kept as upstream wrote
+      # it, so it is excluded wholesale; the harness's own packages in
+      # tools/neo4jdiff are still linted. The module is linted from its own
+      # directory, which resolves this file by walking up.
+      - ^tools/neo4jdiff/internal/dinkel/
     rules:
       # --- Narrowed by #2746 -------------------------------------------------
       # Nine rules were removed here, and every path below was anchored with ^.

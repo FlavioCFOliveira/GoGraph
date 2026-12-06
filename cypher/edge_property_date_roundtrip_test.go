@@ -79,24 +79,16 @@ func TestEdgeDate_StoredAsInt32EpochDay(t *testing.T) {
 		`MATCH (a:P {name:'a'}), (b:P {name:'b'})
 		 CREATE (a)-[r:KNOWS {since: date('2020-01-15')}]->(b)`)
 
-	// The lpg public surface returns the SOH-tagged Date string (the storage
-	// contract); the cypher bridge decodes it to a native Date. Assert the
-	// public surface yields a tagged Date string (kind PropString, first byte
-	// 0x01), which is what the int32 column reconstitutes.
+	// The lpg public surface returns a PropTemporal Date (rmp #3186), which is
+	// what the int32 column reconstitutes.
 	found := false
 	g.AdjList().Mapper().Walk(func(_ graph.NodeID, srcKey string) bool {
 		g.AdjList().Mapper().Walk(func(_ graph.NodeID, dstKey string) bool {
 			props := g.EdgeProperties(srcKey, dstKey)
 			if v, ok := props["since"]; ok {
-				if v.Kind() != lpg.PropString {
-					t.Fatalf("since kind = %d, want PropString (tagged date)", v.Kind())
-				}
-				s, _ := v.String()
-				if len(s) < 2 || s[0] != 0x01 {
-					t.Fatalf("since = %q, want SOH-tagged Date string", s)
-				}
-				if s != "\x012020-01-15" {
-					t.Fatalf("since = %q, want SOH+2020-01-15", s)
+				d, isTemporal := v.Temporal()
+				if !isTemporal || d.Kind != lpg.TemporalDate || d.String() != "2020-01-15" {
+					t.Fatalf("since = %v (kind %d), want the PropTemporal Date 2020-01-15", v, v.Kind())
 				}
 				found = true
 				return false

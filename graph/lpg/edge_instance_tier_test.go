@@ -22,7 +22,10 @@ func TestEdgeInstanceAndHandleTiering(t *testing.T) {
 	if err := g.AddNode("b"); err != nil {
 		t.Fatal(err)
 	}
-	if err := g.AddEdge("a", "b", 1.0); err != nil {
+	// The per-handle properties are cells of the relationship's slot (rmp
+	// #3137), so the handle must be one a slot carries.
+	h, err := g.AddEdgeH("a", "b", 1.0)
+	if err != nil {
 		t.Fatal(err)
 	}
 
@@ -42,10 +45,10 @@ func TestEdgeInstanceAndHandleTiering(t *testing.T) {
 			t.Fatal(err)
 		}
 		// per-handle
-		if err := g.SetEdgeLabelByHandle("a", "b", 7, lbl); err != nil {
+		if err := g.SetEdgeLabelByHandle("a", "b", h, lbl); err != nil {
 			t.Fatal(err)
 		}
-		if err := g.SetEdgePropertyByHandle("a", "b", 7, pk, Int64Value(int64(i))); err != nil {
+		if err := g.SetEdgePropertyByHandle("a", "b", h, pk, Int64Value(int64(i))); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -75,8 +78,8 @@ func TestEdgeInstanceAndHandleTiering(t *testing.T) {
 
 	checkLabels("EdgeLabelsAt", g.EdgeLabelsAt("a", "b", 1))
 	checkProps("EdgePropertiesAt", g.EdgePropertiesAt("a", "b", 1))
-	checkLabels("EdgeLabelsByHandle", g.EdgeLabelsByHandle("a", "b", 7))
-	checkProps("EdgePropertiesByHandle", g.EdgePropertiesByHandle("a", "b", 7))
+	checkLabels("EdgeLabelsByHandle", g.EdgeLabelsByHandle("a", "b", h))
+	checkProps("EdgePropertiesByHandle", g.EdgePropertiesByHandle("a", "b", h))
 
 	// RemoveEdgeInstance / RemoveEdgeInstanceByHandle clear the stores.
 	must(t).E(g.RemoveEdgeInstance("a", "b", 1))
@@ -86,11 +89,11 @@ func TestEdgeInstanceAndHandleTiering(t *testing.T) {
 	if got := g.EdgePropertiesAt("a", "b", 1); got != nil {
 		t.Fatalf("EdgePropertiesAt after RemoveEdgeInstance = %v, want nil", got)
 	}
-	must(t).E(g.RemoveEdgeInstanceByHandle("a", "b", 7))
-	if got := g.EdgeLabelsByHandle("a", "b", 7); got != nil {
+	must(t).E(g.RemoveEdgeInstanceByHandle("a", "b", h))
+	if got := g.EdgeLabelsByHandle("a", "b", h); got != nil {
 		t.Fatalf("EdgeLabelsByHandle after remove = %v, want nil", got)
 	}
-	if got := g.EdgePropertiesByHandle("a", "b", 7); got != nil {
+	if got := g.EdgePropertiesByHandle("a", "b", h); got != nil {
 		t.Fatalf("EdgePropertiesByHandle after remove = %v, want nil", got)
 	}
 }

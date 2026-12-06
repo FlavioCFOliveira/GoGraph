@@ -25,12 +25,25 @@ import (
 // "GGWA".
 var Magic = [4]byte{'G', 'G', 'W', 'A'}
 
-// CurrentVersion is the WAL frame version this package writes: the
-// 36-byte header of [HeaderSizeV2], which carries the frame's logical
-// position, the distance to its predecessor and the store id.
-// Readers accept every version <= CurrentVersion, so a fresh build
-// replays the single-file logs ([LegacyVersion]) of previous releases.
-const CurrentVersion uint16 = 2
+// CurrentVersion is the WAL frame version this package writes. Its header is
+// the 36-byte layout of [HeaderSizeV2], identical to [PositionedVersion]'s; the
+// version differs in what the PAYLOAD means: from version 3 (rmp #3186) a
+// property string in a frame is always a string, and a temporal is a
+// lpg.PropTemporal. A frame of an earlier version may carry a temporal as a
+// tagged string, which recovery converts (lpg.UpgradeLegacyTagged). Version 4
+// (rmp #2048) adds the lpg.PropPoint property kind; a version-3 frame never
+// carries one, and is read unchanged.
+//
+// Readers accept every version <= CurrentVersion, so a fresh build replays the
+// logs of previous releases. A build that predates a version refuses its frames
+// with [ErrUnsupportedVersion]: an older binary does not open a log a newer one
+// has written to.
+const CurrentVersion uint16 = 4
+
+// PositionedVersion is the first frame version with the 36-byte header of
+// [HeaderSizeV2] (position, predecessor distance and store id). Every version
+// from it up to [CurrentVersion] shares that header.
+const PositionedVersion uint16 = 2
 
 // LegacyVersion is the frame version of the single-file log written by
 // releases before WAL v2: the 14-byte header of [HeaderSize], with no
@@ -43,7 +56,7 @@ const LegacyVersion uint16 = 1
 // frame header (magic + version + length + crc32c).
 const HeaderSize = 4 + 2 + 4 + 4
 
-// HeaderSizeV2 is the fixed number of bytes occupying a [CurrentVersion]
+// HeaderSizeV2 is the fixed number of bytes occupying a [PositionedVersion] or later
 // frame header: magic (4), version (2), flags (2), length (4),
 // position (8), prevLen (4), store id (8) and crc32c (4).
 const HeaderSizeV2 = 36
@@ -54,9 +67,10 @@ func headerSizeFor(v uint16) int {
 	switch v {
 	case LegacyVersion:
 		return HeaderSize
-	case CurrentVersion:
-		return HeaderSizeV2
 	default:
+		if v >= PositionedVersion && v <= CurrentVersion {
+			return HeaderSizeV2
+		}
 		return 0
 	}
 }
@@ -159,7 +173,7 @@ var castagnoli = crc32.MakeTable(crc32.Castagnoli)
 // layer re-use one pooled scratch buffer for every op; such a Frame must not be
 // retained or shared past the call that consumed it.
 //
-// Pos, PrevLen and StoreID are meaningful only for a [CurrentVersion] frame:
+// Pos, PrevLen and StoreID are meaningful only for a [PositionedVersion] or later frame:
 // Pos is the frame's logical position (the count of frame bytes the store's
 // log held before it, independent of segments and never reset), PrevLen is
 // Pos minus the predecessor's Pos (0 only for the store's first frame), and
@@ -177,13 +191,22 @@ type Frame struct {
 // number of bytes written and any underlying writer error.
 //
 // A Frame whose Version is 0 or [LegacyVersion] is written in the legacy
-// 14-byte layout; a Frame whose Version is [CurrentVersion] is written in the
+// 14-byte layout; a Frame whose Version is from [PositionedVersion] to [CurrentVersion] is written in the
 // 36-byte layout with its Pos, PrevLen and StoreID. Any other version is
 // refused with [ErrUnsupportedVersion]. The [Writer] always writes
 // [CurrentVersion] frames; the legacy layout exists so fixtures of logs
 // written by earlier releases can still be built.
 func Encode(w io.Writer, f Frame) (int, error) {
 	defer metrics.Time("store.wal.Encode").Stop()
+	return encodeBounded(w, f, maxFrameSize)
+}
+
+// encodeBounded is [Encode] with the payload ceiling passed in. [Encode] always
+// passes maxFrameSize; only tests pass a smaller limit, so the boundary can be
+// exercised with a few bytes instead of a gigabyte (rmp #3169). The limit is an
+// argument rather than state, so no caller can change the bound another sees.
+// limit must not exceed maxFrameSize: the uint32 length casts below rely on it.
+func encodeBounded(w io.Writer, f Frame, limit int) (int, error) {
 	// AGGREGATE BOUND (rmp #2742). The per-field guards in store/txn bound each
 	// string a frame carries, but only the framer sees the assembled payload: a
 	// property list of many individually-legal elements still adds up. Refusing
@@ -193,16 +216,17 @@ func Encode(w io.Writer, f Frame) (int, error) {
 	// the whole record in XLogRecordAssemble against XLogRecordMaxSize, for the
 	// same reason. Above 4 GiB the uint32 cast below would silently wrap; the
 	// 1 GiB ceiling is reached first and rejects both cases.
-	if len(f.Payload) > maxFrameSize {
+	if len(f.Payload) > limit {
 		metrics.IncCounter("store.wal.Encode.errors", 1)
 		return 0, ErrFrameTooLarge
 	}
 	switch f.Version {
 	case 0, LegacyVersion:
 		return encodeLegacy(w, f.Payload)
-	case CurrentVersion:
-		return encodeV2(w, f.Payload, f.Pos, f.PrevLen, f.StoreID)
 	default:
+		if f.Version >= PositionedVersion && f.Version <= CurrentVersion {
+			return encodeV2(w, f.Version, f.Payload, f.Pos, f.PrevLen, f.StoreID)
+		}
 		metrics.IncCounter("store.wal.Encode.errors", 1)
 		return 0, ErrUnsupportedVersion
 	}
@@ -227,7 +251,7 @@ func encodeLegacy(w io.Writer, payload []byte) (int, error) {
 	return writeFrame(w, header[:], payload)
 }
 
-// encodeV2 writes one [CurrentVersion] frame with the given position, prevLen
+// encodeV2 writes one 36-byte-header frame of the given version with the given position, prevLen
 // and store id. The caller has bounded the payload by maxFrameSize.
 //
 // The CRC covers the payload FIRST and then the header bytes [0,32): the
@@ -237,19 +261,20 @@ func encodeLegacy(w io.Writer, payload []byte) (int, error) {
 // XLogInsertRecord completes it over the header once xl_prev is known inside
 // the insertion lock: src/backend/access/transam/xloginsert.c:979-1007 and
 // src/backend/access/transam/xlog.c:1001-1007 at commit 10cc5aa9).
-func encodeV2(w io.Writer, payload []byte, pos uint64, prevLen uint32, storeID uint64) (int, error) {
+func encodeV2(w io.Writer, version uint16, payload []byte, pos uint64, prevLen uint32, storeID uint64) (int, error) {
 	//nolint:gosec // G115: bounded by the len(payload)>maxFrameSize (1<<30) rejection in Encode and Writer.appendLocked
 	plen := uint32(len(payload))
 	var header [HeaderSizeV2]byte
-	putHeaderV2(&header, plen, pos, prevLen, storeID, crc32.Update(0, castagnoli, payload))
+	putHeaderV2(&header, version, plen, pos, prevLen, storeID, crc32.Update(0, castagnoli, payload))
 	return writeFrame(w, header[:], payload)
 }
 
-// putHeaderV2 fills a [CurrentVersion] header; payloadCRC is the CRC32C of the
-// payload alone, which the header CRC continues over header[0:32].
-func putHeaderV2(header *[HeaderSizeV2]byte, plen uint32, pos uint64, prevLen uint32, storeID uint64, payloadCRC uint32) {
+// putHeaderV2 fills a 36-byte header of the given version ([PositionedVersion]
+// or [CurrentVersion]); payloadCRC is the CRC32C of the payload alone, which the
+// header CRC continues over header[0:32].
+func putHeaderV2(header *[HeaderSizeV2]byte, version uint16, plen uint32, pos uint64, prevLen uint32, storeID uint64, payloadCRC uint32) {
 	copy(header[0:4], Magic[:])
-	binary.LittleEndian.PutUint16(header[4:6], CurrentVersion)
+	binary.LittleEndian.PutUint16(header[4:6], version)
 	binary.LittleEndian.PutUint16(header[6:8], 0) // flags: reserved
 	binary.LittleEndian.PutUint32(header[8:12], plen)
 	binary.LittleEndian.PutUint64(header[12:20], pos)
@@ -278,7 +303,7 @@ func writeFrame(w io.Writer, header, payload []byte) (int, error) {
 // FrameSize returns the number of bytes f occupies on disk: its header (by
 // version) plus its payload. A Version of 0 counts as [LegacyVersion].
 func FrameSize(f Frame) int {
-	if f.Version == CurrentVersion {
+	if f.Version >= PositionedVersion {
 		return HeaderSizeV2 + len(f.Payload)
 	}
 	return HeaderSize + len(f.Payload)
@@ -370,7 +395,7 @@ func decodeReadErr(err error) error {
 
 // frameCRC recomputes the CRC32C a frame of the given version carries, from its
 // full header bytes and its payload: magic+version+length then payload for
-// [LegacyVersion], payload then header[0:32] for [CurrentVersion].
+// [LegacyVersion], payload then header[0:32] for every later version.
 func frameCRC(version uint16, header, payload []byte) uint32 {
 	if version == LegacyVersion {
 		c := crc32.Update(0, castagnoli, header[0:10])

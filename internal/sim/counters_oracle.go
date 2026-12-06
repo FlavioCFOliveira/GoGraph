@@ -463,7 +463,7 @@ func expectedKnowsInstCounters(op Op, oracle *GraphOracle) (want exec.QueryCount
 	case tmplReplaceKnowsInst, tmplReplaceKnowsInstWith:
 		// Whole-entity replace on one instance: every property the INSTANCE
 		// carries is cleared (each one -properties, attributed per instance
-		// through the by-handle bag gate — rmp #2500/#2501/#2502) and the
+		// through the instance's own slot — rmp #2500/#2501/#2502) and the
 		// map's three entries are written (each one +properties), re-set keys
 		// included on both sides — mirroring [tmplReplaceProps] for nodes.
 		if found {
@@ -483,9 +483,9 @@ func expectedKnowsInstCounters(op Op, oracle *GraphOracle) (want exec.QueryCount
 // expectedCopyKnowsCounters is the exact counters expectation for
 // [tmplCopyKnowsInst] (rmp #2503): when both pinned instances exist, the
 // whole-entity replace clears every property the TARGET instance carries (one
-// -properties each, attributed per instance through the by-handle bag gate)
+// -properties each, attributed per instance through its own slot)
 // and writes one +properties per key of the SOURCE instance's OWN map — the
-// bag-authoritative map, never the per-pair aggregate, whose key set can
+// map of its own slot, never the per-pair aggregate, whose key set can
 // differ on a parallel pair — plus one +properties for the trailing eid
 // re-pin (SET counts a same-value assignment). A miss on either endpoint or
 // either instance is a committed zero-effect statement.

@@ -160,7 +160,7 @@ func TestSharedAppend_RolledBackAppendLeavesNoValue(t *testing.T) {
 	if err := g.AddEdgeLabeledWithProperty("h", "t2", 1, "R", "q", Int64Value(555)); err != nil {
 		t.Fatal(err)
 	}
-	if got := int64(pre.cols[0].nums[33]); got != 777 {
+	if got := int64(pre.cols[0].nums()[33]); got != 777 {
 		t.Fatalf("the aborted cell was rewritten (value %d): a reader of the aborted entry could observe it", got)
 	}
 	if v, ok := g.GetEdgeProperty("h", "t2", "q"); !ok {

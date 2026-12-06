@@ -5,19 +5,14 @@ import (
 	"testing"
 )
 
-// TestPlanCache_LiteralVsParam_SeparateCacheEntries documents and
-// verifies the Engine's current behaviour: a query that embeds a
-// literal integer and the equivalent query that uses a named parameter
-// are treated as distinct cache entries because the cache key is the
-// raw query string and the Engine does not normalise literals to
-// parameters.
+// TestPlanCache_LiteralVsParam_SeparateCacheEntries verifies that a
+// query embedding a literal and a query using a named USER parameter are
+// distinct cache entries: literal extraction (rmp #2399) rewrites a literal
+// to a reserved parameter name, never to the caller's.
 //
 // The parametric variant uses a String param to satisfy the sema
 // KindString inference pass (n.prop = $name is always inferred as
 // expecting a String value).
-//
-// If literal-to-parameter normalisation is added in a future sprint,
-// this test must be updated to expect a single miss and one hit.
 //
 // NOT parallel: installs a global metrics backend.
 func TestPlanCache_LiteralVsParam_SeparateCacheEntries(t *testing.T) {
@@ -46,9 +41,8 @@ func TestPlanCache_LiteralVsParam_SeparateCacheEntries(t *testing.T) {
 	})
 
 	// Both queries are cold on first access: two misses, zero hits.
-	// This documents the absence of literal normalisation.
 	if got := p.misses.Load(); got != 2 {
-		t.Errorf("cache misses = %d; want 2 (no literal normalisation — separate cache keys)",
+		t.Errorf("cache misses = %d; want 2 (different text — separate cache keys)",
 			got)
 	}
 	if got := p.hits.Load(); got != 0 {
@@ -56,13 +50,12 @@ func TestPlanCache_LiteralVsParam_SeparateCacheEntries(t *testing.T) {
 	}
 }
 
-// TestPlanCache_LiteralVariants_EachOccupiesOwnSlot confirms that
-// N queries differing only in a literal constant each produce exactly
-// one miss and no hits, demonstrating that literal values are not
-// stripped from the cache key.
+// TestPlanCache_LiteralVariants_ShareOneEntry confirms that N queries
+// differing only in a hoistable literal share ONE cache entry since literal
+// extraction (rmp #2399): the first is a miss and every other a hit.
 //
 // NOT parallel: installs a global metrics backend.
-func TestPlanCache_LiteralVariants_EachOccupiesOwnSlot(t *testing.T) {
+func TestPlanCache_LiteralVariants_ShareOneEntry(t *testing.T) {
 	const N = 4
 	eng := newEmptyEngine(t)
 	ctx := context.Background()
@@ -84,10 +77,10 @@ func TestPlanCache_LiteralVariants_EachOccupiesOwnSlot(t *testing.T) {
 		}
 	})
 
-	if got := p.misses.Load(); got != N {
-		t.Errorf("cache misses = %d; want %d (one per distinct literal)", got, N)
+	if got := p.misses.Load(); got != 1 {
+		t.Errorf("cache misses = %d; want 1 (the literals share one entry)", got)
 	}
-	if got := p.hits.Load(); got != 0 {
-		t.Errorf("cache hits = %d; want 0", got)
+	if got := p.hits.Load(); got != N-1 {
+		t.Errorf("cache hits = %d; want %d", got, N-1)
 	}
 }

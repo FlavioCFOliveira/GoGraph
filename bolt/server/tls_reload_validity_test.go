@@ -146,13 +146,20 @@ func handshakeServed(t testing.TB, r *CertReloader, at time.Time) (string, error
 		Time:       func() time.Time { return at },
 	})
 	if hsErr := tlsCli.Handshake(); hsErr != nil {
-		<-srvErr
+		// The client refused the exchange, so the server's result is only its
+		// view of that same refusal (the alert it received); the client's error
+		// is the cause, and the receive just joins the server goroutine.
+		sErr := <-srvErr
+		_ = sErr
 		return cn, fmt.Errorf("client handshake: %w", hsErr)
 	}
 	var b [1]byte
 	if _, rErr := io.ReadFull(tlsCli, b[:]); rErr != nil {
-		<-srvErr
-		return cn, fmt.Errorf("read after handshake: %w", rErr)
+		err := fmt.Errorf("read after handshake: %w", rErr)
+		if sErr := <-srvErr; sErr != nil {
+			err = errors.Join(err, fmt.Errorf("server handshake: %w", sErr))
+		}
+		return cn, err
 	}
 	if sErr := <-srvErr; sErr != nil {
 		return cn, fmt.Errorf("server handshake: %w", sErr)

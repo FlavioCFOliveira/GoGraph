@@ -1,7 +1,7 @@
 package cypher
 
 // plan_estimate_columnar_gap_test.go — the row-versus-columnar estimate asymmetry
-// (rmp #2787).
+// (rmp #2787), and its closure (rmp #2788).
 //
 // # What this file pins, and why it is not a duplicate of profile_estimate_test.go
 //
@@ -22,12 +22,15 @@ package cypher
 // profile_estimate_test.go holds what #2765 BUILT. This file holds what it did not
 // reach, so that the corrected wording cannot silently drift back.
 //
-// # This gate asserts a GAP, so it is expected to fail when the gap is fixed
+// # The gap is closed, and the gate now holds the closure
 //
-// That is deliberate and it is the point. The gap is real at this tree and the two
-// documents now describe it accurately; a change that closes it must therefore also
-// correct those documents, and this failing gate is what forces that to happen in
-// the same commit rather than two releases later.
+// rmp #2787 wrote this file to pin the gap and to fail when it closed. rmp #2788
+// closed it: each columnar chain claims its ColumnarFilter for the outermost fused
+// ir.Selection, through the same [recordPlanEstimate] / [physicalPlanEstimate]
+// route the row Filter takes. The two gates below are inverted accordingly, and
+// the audit document was corrected in the same change. They now fail if the
+// columnar chain LOSES the figure again, or if it starts carrying a figure the
+// row plan does not.
 
 import (
 	"context"
@@ -136,15 +139,15 @@ func TestPlanEstimateColumnarGap_TheLogicalNodeExistsAndCarriesTheEstimateInBoth
 	}
 }
 
-// TestPlanEstimateColumnarGap_ColumnarLosesTheEstimateTheRowPlanKeeps is the
+// TestPlanEstimateColumnarGap_ColumnarCarriesTheEstimateTheRowPlanCarries is the
 // second half: over the identical logical plan asserted above, the estimate
-// SURVIVES the row lowering and does NOT survive the columnar one.
+// survives the row lowering AND the columnar one, as the same figure (rmp #2788).
 //
 // The shared NodeByLabelScan is asserted to carry the same figure on both physical
 // plans. That is the control: it rules out the reading that the columnar arm was
 // simply planned against different statistics, which would make the asymmetry an
 // artefact of the fixture rather than a property of the lowering.
-func TestPlanEstimateColumnarGap_ColumnarLosesTheEstimateTheRowPlanKeeps(t *testing.T) {
+func TestPlanEstimateColumnarGap_ColumnarCarriesTheEstimateTheRowPlanCarries(t *testing.T) {
 	t.Parallel()
 	e := seedEstimateGapGraph(t)
 	wantScan := fmt.Sprintf("est. rows=%d exact", estGapScanRows)
@@ -183,27 +186,35 @@ func TestPlanEstimateColumnarGap_ColumnarLosesTheEstimateTheRowPlanKeeps(t *test
 		}
 	}
 
-	// The asymmetry itself.
+	// The symmetry itself: one logical node, one figure, on both lowerings.
 	wantSel := fmt.Sprintf("est. rows=%d exact", estGapSelectionRows)
 	if !strings.Contains(filterLine, wantSel) {
 		t.Errorf("the row plan's Filter line %q does not carry %q, so the estimate does not "+
 			"survive even the ROW lowering and this file's premise is gone:\n%s",
 			filterLine, wantSel, rowTree)
 	}
-	if strings.Contains(colFilterLine, "est. rows") {
-		t.Errorf("the ColumnarFilter line %q now carries an estimate.\n"+
-			"THE GAP THIS FILE PINS IS CLOSED — which is good news, and it means two "+
-			"documents are now wrong in the other direction. Update, in the same commit:\n"+
-			"  * docs/explain-profile-honesty-audit-2026-09-05.md (§1, §5 D3, §8 item 10, "+
-			"and the 2026-09-08 addendum)\n"+
-			"  * release-notes/v0.14.0.md (the Est.Rows section and its erratum)\n"+
-			"then delete or invert this gate.", colFilterLine)
+	if !strings.Contains(colFilterLine, wantSel) {
+		t.Errorf("the ColumnarFilter line %q does not carry %q, the figure the row Filter "+
+			"carries for the SAME ir.Selection. The columnar mapping gap of rmp #2787 has "+
+			"reopened (rmp #2788):\n%s", colFilterLine, wantSel, colTree)
+	}
+	// The projections agree too: neither the row Project nor the ColumnarProject is
+	// the lowering of an estimated node, so neither may carry a figure.
+	for name, pair := range map[string][2]string{"row": {rowTree, "Project"}, "columnar": {colTree, "ColumnarProject"}} {
+		line, ok := estGapLine(pair[0], pair[1])
+		if !ok {
+			t.Fatalf("the %s plan has no %s:\n%s", name, pair[1], pair[0])
+		}
+		if strings.Contains(line, "est. rows") {
+			t.Errorf("the %s plan's %s line %q carries an estimate its ir.Projection never "+
+				"derived:\n%s", name, pair[1], line, pair[0])
+		}
 	}
 }
 
-// TestPlanEstimateColumnarGap_TheColumnarFilterIsNeverCLAIMED pins the MECHANISM,
-// not just the symptom, because the symptom alone is consistent with the published
-// (false) explanation that the estimator simply had nothing for the node.
+// TestPlanEstimateColumnarGap_TheColumnarFilterIsClaimedLikeTheRowFilter pins the
+// MECHANISM of the closure, not just the symptom: the ColumnarFilter is a key in the
+// estimate sink, with the same claim the row Filter has (rmp #2788).
 //
 // [buildOperator] is the single funnel where a logical node and its operator are
 // both in hand, and it records a claim for EVERY operator it returns — including an
@@ -215,9 +226,9 @@ func TestPlanEstimateColumnarGap_ColumnarLosesTheEstimateTheRowPlanKeeps(t *test
 //   - an operator ABSENT from the sink was never claimed by any logical node, so no
 //     figure could have been looked up for it however good the estimator became.
 //
-// The row Filter is the first. The ColumnarFilter is the second, and that is what
-// makes the absence a mapping loss.
-func TestPlanEstimateColumnarGap_TheColumnarFilterIsNeverCLAIMED(t *testing.T) {
+// Until rmp #2788 the row Filter was the first and the ColumnarFilter the second,
+// which made its absence a mapping loss. Both are now claimed, with one estimate.
+func TestPlanEstimateColumnarGap_TheColumnarFilterIsClaimedLikeTheRowFilter(t *testing.T) {
 	t.Parallel()
 	e := seedEstimateGapGraph(t)
 
@@ -247,10 +258,11 @@ func TestPlanEstimateColumnarGap_TheColumnarFilterIsNeverCLAIMED(t *testing.T) {
 	}
 
 	rowClaims := claims(estGapRowQuery)
-	if est, ok := rowClaims["Filter"]; !ok {
+	rowFilter, rowOK := rowClaims["Filter"]
+	if !rowOK {
 		t.Errorf("the row build recorded no claim for Filter, so the sink is not the "+
 			"instrument this gate believes it is. Claims: %v", rowClaims)
-	} else if est.Source == exec.EstimateAbsent {
+	} else if rowFilter.Source == exec.EstimateAbsent {
 		t.Errorf("the row build claimed Filter with an EMPTY estimate; the row arm must " +
 			"carry the Selection's figure for the comparison below to mean anything")
 	}
@@ -269,10 +281,13 @@ func TestPlanEstimateColumnarGap_TheColumnarFilterIsNeverCLAIMED(t *testing.T) {
 	}
 
 	colClaims := claims(estGapColumnarQuery)
-	if _, claimed := colClaims["ColumnarFilter"]; claimed {
-		t.Errorf("the columnar build now records a claim for ColumnarFilter. The mapping "+
-			"gap this file pins has moved; re-read cypher/plan_estimate_physical.go and the "+
-			"two documents it is cited in before changing this gate. Claims: %v", colClaims)
+	if est, claimed := colClaims["ColumnarFilter"]; !claimed {
+		t.Errorf("the columnar build records no claim for ColumnarFilter, so the mapping gap "+
+			"of rmp #2787 has reopened (rmp #2788). Claims: %v", colClaims)
+	} else if est != rowFilter {
+		t.Errorf("the ColumnarFilter is claimed with %+v and the row Filter with %+v. They are "+
+			"lowerings of ONE ir.Selection; two different figures mean a second estimation "+
+			"model has appeared", est, rowFilter)
 	}
 	// The ColumnarProject IS claimed — by the ir.Projection, with an empty estimate,
 	// exactly as the row Project is. Asserting it here is what stops the file from

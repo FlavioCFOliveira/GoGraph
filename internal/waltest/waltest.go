@@ -162,8 +162,8 @@ func LocateFrames(walPath string) ([]FrameLoc, error) {
 }
 
 // RewriteFrames rewrites every segment of the WAL at walPath through fn, which
-// may change a frame's payload in place (fn's frame is a copy it owns) and
-// returns false to drop the frame. Every surviving frame is re-encoded with a
+// may change a frame's payload or set its Version to [wal.PositionedVersion] in
+// place (fn's frame is a copy it owns) and returns false to drop the frame. Every surviving frame is re-encoded with a
 // recomputed position, prev-link and CRC, starting from the first frame's
 // original position, so the result is a structurally valid segmented log whose
 // content differs only as fn decided. The control file is left as it is, so a
@@ -195,7 +195,13 @@ func RewriteFrames(walPath string, fn func(i int, f *wal.Frame) bool) error {
 		if !fn(i, &f) {
 			continue
 		}
-		f.Version, f.Pos, f.PrevLen = wal.CurrentVersion, pos, 0
+		// fn may set a positioned version older than the current one (for a
+		// fixture of a log an earlier release wrote); anything else is written
+		// at the current version.
+		if f.Version < wal.PositionedVersion || f.Version > wal.CurrentVersion {
+			f.Version = wal.CurrentVersion
+		}
+		f.Pos, f.PrevLen = pos, 0
 		if prev >= 0 {
 			f.PrevLen = uint32(int64(pos) - prev) //nolint:gosec // G115: one frame's distance
 		}

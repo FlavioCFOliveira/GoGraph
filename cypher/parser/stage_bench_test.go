@@ -71,7 +71,7 @@ var (
 	sinkString string
 	sinkBool   bool
 	sinkAny    any
-	sinkMap    map[string]string
+	sinkMap    []AutoParam
 	sinkTokens *antlr.CommonTokenStream
 	sinkTree   gen.IScriptContext
 )

@@ -1,0 +1,904 @@
+{
+  "report": {
+    "divergences": [
+      {
+        "kind": "gograph-error-only",
+        "statement": "WITH DISTINCT (null+[Oq5NDdVbEH IN (null.KuchB+null) WHERE (true) | (8811078344346965106)]) AS FvKh ORDER BY (8044951401883816811) ASC SKIP (9223372036854775807)  CREATE f5pbhqjb5K = (:utGtR3lL)\u003c-[:CFueN0zc{j1b:(0.0), j1b:(1.0542767931760677e+151)}]-(SraLXy:CFueN0zc)\u003c-[:CFueN0zc{j1b:(-4.9E-324)}]-(SraLXy)-[X:CFueN0zc]-\u003e(SraLXy) SET SraLXy:utGtR3lL ",
+        "prefix": [
+          "UNWIND [(1)] AS KHVL9WU3I CALL {  CREATE (:utGtR3lL:utGtR3lL{nE:(\"\")})  } OPTIONAL MATCH (KCR4Nx{nE:(4202346750294676586), nE:(null), W_2gv7Ve:(8045934562988645355)}) WHERE (true) UNWIND null AS eSGzSI6Qf UNWIND [muET IN [(2599891458099193632)] WHERE (false) | muET] AS zTA OPTIONAL MATCH (j{nE:(false)}) WHERE (true) MATCH (:utGtR3lL:utGtR3lL:eh3RM5:eh3RM5{nE:KHVL9WU3I})-[_4zMS{nE:(0.0), W_2gv7Ve:(null)}]-\u003e(:eh3RM5{nE:(startNode(_4zMS).rlgK6t/(4.9E-324))})  UNWIND [CASE eSGzSI6Qf WHEN (null) THEN null WHEN (null) THEN _4zMS WHEN (-1315113200834874787) THEN KCR4Nx  ELSE _4zMS END] AS CWH50 CREATE (OK6:utGtR3lL:eh3RM5{zcrPpjPe:(7391570112492508813), BQ5aN:(true)})\u003c-[:eh3RM5]-(OK6)\u003c-[:qR1DuL8YH]-(qmVvX:eh3RM5)\u003c-[BPSCKOoU:p8z25i7ee{zcrPpjPe:KHVL9WU3I, zcrPpjPe:toInteger((6.894535287983919e-129))}]-(NvHeu:utGtR3lL:utGtR3lL)-[:qR1DuL8YH]-\u003e(:eh3RM5:eh3RM5)-[:QBn1EBi{nE:((\"#Z?\")+(\"\")), zcrPpjPe:(null), nE:(\"k\"), nE:(5925056395067627674), nE:KHVL9WU3I, kW:(1.3223093881403975e-99)}]-\u003e(:utGtR3lL)\u003c-[:QBn1EBi]-(:utGtR3lL{nE:(7710513819887896281)})-[:QBn1EBi]-\u003e(IfYFe0PMk:utGtR3lL:utGtR3lL{nE:(9223372036854775807), nHaOlIWit:(9223372036854775807), nE:(false), nE:(true), XVRSUBGfX_:(6854763936678829122)})\u003c-[:QBn1EBi{zcrPpjPe:_4zMS.nE, nE:(-563512718006057129), _InE:KCR4Nx.BQ5aN}]-(:JBe3WKYRS{nE:(-5.264363620149799e+131)})\u003c-[:B]-(zgw8:eh3RM5:eh3RM5{Owde:(null)}), DJWk_ = (:JBe3WKYRS:utGtR3lL), (FeDh:utGtR3lL{C:(\"Z\")})-[:hr5txU9l]-\u003e(OK6)-[:hr5txU9l]-\u003e(:JBe3WKYRS)\u003c-[sYpP_c0:HOyUzwwocU{nE:(null), Gf:(9103186344288235412), nE:(\"t\"), omhGr9oVi7:(1)}]-(wTKix:JBe3WKYRS:eh3RM5{liUzAJEc:(0.0)})\u003c-[ap1A:HOyUzwwocU{soA9QNF:(false)}]-(R:JBe3WKYRS:eh3RM5:eh3RM5{BQ5aN:(true)}) RETURN  (CASE CASE (\")\") WHEN (\"`\") THEN (\"\")   END WHEN (\"s\") THEN (\"-TS\")   END+(\"GH=\")) AS WHxra4k4Y, (-563376651863646328) AS RBIKO5, (null) AS Rfb   "
+        ],
+        "reference": {},
+        "gograph": {
+          "error": "cypher: SyntaxError.InvalidArgumentType: scope error at 1:223 [INVALID_ARGUMENT_TYPE]: operator \".\" expects Boolean operands, got non-graph literal"
+        },
+        "sequence": 0,
+        "sequenceSeed": 3040,
+        "index": 1
+      },
+      {
+        "kind": "gograph-error-only",
+        "statement": "OPTIONAL MATCH (bOk341gtne{sC2IisX_T:(\"\")})-[O{sC2IisX_T:(-2.3320512738992843e-259), sC2IisX_T:(-6619064976868303448), sC2IisX_T:(null)}]-()\u003c-[:cC]-()  CALL {  OPTIONAL MATCH (:yAFOMceP:yAFOMceP:yAFOMceP{sC2IisX_T:EXISTS { () }, sC2IisX_T:(true)})  UNWIND [] AS Z_M8IVJ6m UNWIND null AS rxR12NkC MERGE bgS0z = (:yAFOMceP:yAFOMceP{sC2IisX_T:(\"U)%\")})\u003c-[v6OmzgdJb:cC]-(ttwK4Jd:yAFOMceP:yAFOMceP:yAFOMceP)-[Rt:cC{DKd:(-0.0), DKd:(0.0), sC2IisX_T:(-1.7882708673022487e-93)}]-\u003e(:yAFOMceP:yAFOMceP)\u003c-[:cC]-(:yAFOMceP:yAFOMceP:yAFOMceP)-[:Es_]-\u003e(jg8S:yAFOMceP{FRK9JI:(9223372036854775807), sC2IisX_T:((\"m\")+((\"\")+toString((false)))), DKd:(\"\u003e\")})-[:Es_{n1GRb3b:(-0.0), b4cA32NQj:(1)}]-\u003e(ttwK4Jd)  ON MATCH SET startNode(null).sC2IisX_T = (9223372036854775807), null.sC2IisX_T = (false), null.b4cA32NQj = startNode(null).h, endNode(null).DKd = (\"\"), null.sC2IisX_T = (-881512137119418068), endNode(null).sC2IisX_T = (0), null.sC2IisX_T = (false) DELETE null RETURN null AS z3K7m3T, CASE null WHEN Z_M8IVJ6m THEN null   END AS yy } WITH DISTINCT *  SKIP (9223372036854775807) LIMIT (0) OPTIONAL MATCH (:yAFOMceP{sC2IisX_T:((1)+(2004316758750834986))}), (Ry03SDDe2C{sC2IisX_T:head((null+null))}) WHERE (NOT toBoolean((\"H\"))) UNWIND [_ IN O.FIzE  | (true)] AS i6yOMEgd0 WITH DISTINCT (\"\") AS S5, [fRslHvHk IN [yy] WHERE (true) | yy] AS i4sb5EWX7a, [] AS F  SKIP (1) LIMIT (1540897370561734950) FOREACH ( IOvjvsGe IN relationships(null) | DELETE IOvjvsGe SET IOvjvsGe = {b4cA32NQj:(\"\")} SET IOvjvsGe = {sC2IisX_T:(4482429416109438284), FdazDU:toInteger((\"\")), sC2IisX_T:((1.7883962921256362e-09)/(-1.1568901153732258e+197))}  ) DETACH DELETE null RETURN null AS SypVo, null AS f5ci, CASE WHEN (true) THEN null   END AS VtgW UNION ALL DELETE null SET null.sC2IisX_T = (\"D\") RETURN null AS SypVo, null AS f5ci, null AS VtgW",
+        "reference": {
+          "columns": [
+            "SypVo",
+            "f5ci",
+            "VtgW"
+          ],
+          "rows": [
+            "null | null | null"
+          ]
+        },
+        "gograph": {
+          "error": "cypher: translate: cypher: ir: MERGE pattern re-references fresh variable \"ttwK4Jd\" at a later position in the same pattern (a cyclic pattern) — not supported; split into separate MERGE clauses, e.g. MERGE (ttwK4Jd) ... MERGE (ttwK4Jd)-[...]-\u003e(...)"
+        },
+        "sequence": 2,
+        "sequenceSeed": 3042,
+        "index": 0
+      },
+      {
+        "kind": "gograph-error-only",
+        "statement": "MATCH (ZzfcgkZD:BortlN) WHERE (null) UNWIND [(6225088638923145265)] AS q CREATE (jXhnxTWPU6:BortlN{GR:ZzfcgkZD.GR}) MERGE (dkFA0:BortlN)\u003c-[rn1Hw1b:B6uR6FQ{fCxFU4rD61:(2287372803092175017), KnS9N:(3.0130650139619744e+33), GR:(false)}]-(dkFA0)\u003c-[D3z2lnTT:B6uR6FQ{KnS9N:(1.7976931348623157E308)}]-(jXhnxTWPU6) ON CREATE SET jXhnxTWPU6 = {ZZ:((\"hy\")+(\"\")), fCxFU4rD61:(5743928276000113249), xiiwKCyNT:toString((\"QR\"))}, ZzfcgkZD:BortlN:BortlN:JndM:BortlN, ZzfcgkZD:B6uR6FQ:B6uR6FQ:BortlN:B6uR6FQ  SET jXhnxTWPU6:BortlN, ZzfcgkZD.xiiwKCyNT = (null), ZzfcgkZD = {xiiwKCyNT:(\"'\"), ZZ:null.fCxFU4rD61, xiiwKCyNT:toUpper((\"Gk\")), KG:(\"N\"), ZZ:(\"\")}, ZzfcgkZD:BortlN:BortlN, jXhnxTWPU6 += {Sji18y5C:(false)}, ZzfcgkZD:JndM:JndM:anC:JndM, jXhnxTWPU6 += {PiNDQ_c:right((\"My\u003eU0\"), (2314097212619532256)), tw:(1), KnS9N:head(null), Hve3:(8975091834291303668), Borcti_:toInteger((-1.0783740597098934e+182)), tw:(4608389076064060273), Ghu2AYAC:((1.6658910815376613e+189)^(6.403882155602389e-90))}, ZzfcgkZD:BortlN ",
+        "reference": {},
+        "gograph": {
+          "error": "cypher: translate: cypher: ir: MERGE pattern re-references fresh variable \"dkFA0\" at a later position in the same pattern (a cyclic pattern) — not supported; split into separate MERGE clauses, e.g. MERGE (dkFA0) ... MERGE (dkFA0)-[...]-\u003e(...)"
+        },
+        "sequence": 4,
+        "sequenceSeed": 3044,
+        "index": 0
+      },
+      {
+        "kind": "gograph-error-only",
+        "statement": "CALL {  MATCH (w0fDsVD9{vCKz5vw:(4.030541100595754e-291), vCKz5vw:(-1.7976931348623157E308)})-[:gOxdWK{vCKz5vw:(-1.0), vCKz5vw:(4.9E-324), vCKz5vw:(2926325316799982745), jI:(\"\")}]-\u003e(:tsifmkua9)-[nZ5uqkIL3G{vCKz5vw:(4683477659381731579)}]-(:tsifmkua9{vCKz5vw:(null), vCKz5vw:(2416645598368314949), vCKz5vw:(-3.888077206590489e-43)})  CALL { WITH w0fDsVD9 REMOVE w0fDsVD9:gOxdWK, w0fDsVD9:gOxdWK CREATE SiKkDlYap7 = (zohRCH2d9W:tsifmkua9:tsifmkua9)\u003c-[:gOxdWK]-(zohRCH2d9W)  } SET w0fDsVD9 = {vCKz5vw:(\"\"), K:w0fDsVD9.K}, w0fDsVD9 += {vCKz5vw:(\"m}C\")}, w0fDsVD9:tsifmkua9:gOxdWK:gOxdWK MERGE (HDUd:tsifmkua9{_u9ck:(true)})-[Rnal:gOxdWK]-\u003e(z7DQNUW:tsifmkua9:tsifmkua9:tsifmkua9)\u003c-[KND6tIuDHw:gOxdWK{K:(NOT (true)), jD:(-1)}]-(w0fDsVD9)\u003c-[:Fodr{K:(true), vCKz5vw:(1), vCKz5vw:(false)}]-(w0fDsVD9) ON CREATE SET w0fDsVD9:gOxdWK, w0fDsVD9 = {jq6W3:(-1.0), vCKz5vw:(4224009810471895875), vCKz5vw:sign((-5.9847737232541725e+07))} ON MATCH SET w0fDsVD9:Fodr DETACH DELETE nZ5uqkIL3G  } WITH DISTINCT null AS gy ORDER BY null DESC, (true) ASC, (false) DESC, null  SKIP (0) LIMIT (9223372036854775807) OPTIONAL MATCH ({vCKz5vw:(8857458985249924193)}) WHERE (false) MATCH (G906uCc7{vCKz5vw:(-216471444242791171)})-[{K:(3104127893971242102), vCKz5vw:(true)}]-\u003e({K:(-1723036275676888167), khNr7Uph:(9223372036854775807), K:(\"\")})\u003c-[:gJY|gJY]-(AHq9:Fodr:tsifmkua9:tsifmkua9)  UNWIND [(7973247125784537144)] AS DIWkhP3s CREATE hYbwgM = (:tsifmkua9{vCKz5vw:(\"\")})\u003c-[:Fodr]-(G906uCc7)\u003c-[:Fodr{K:((1396940214495715084)/null.khNr7Uph), vCKz5vw:(\"\u003ec\"), vCKz5vw:(false), Nba2r4Jp0L:(DIWkhP3s+(-3347872416695815868)), sNC0Oq6O8:(-1.7976931348623157E308), ID8edx8:(\"\")}]-(vqLyA0hIy:tsifmkua9) CREATE HlM13I59WM = (AHq9)\u003c-[oPlRgTWx:Fodr{vCKz5vw:(9223372036854775807)}]-(iTmZVMgQ9N:tsifmkua9)\u003c-[:NQUCW2ToL{jq6W3:(-1.7403276679221666e+105), K:(-1874358807762879146)}]-(OMQEiPy:Fodr{l:(false)})-[O:gJY]-\u003e(AHq9), esEXt7ZSV7 = (h:tsifmkua9)-[AIp6Rd8M:NQUCW2ToL]-\u003e(AHq9)-[:gJY{l:(true), _mWQ:(true)}]-\u003e(KHuHI:tsifmkua9{n8Ii6W6Ai:(-6084746928498174802), K:(7.616076513792197e-206)})\u003c-[N3:NQUCW2ToL]-(:gmncEv:tsifmkua9{vCKz5vw:(null)}) MERGE (:NQUCW2ToL:gmncEv{aYDLEG:(7250464678764262491), cgY2jiQ02R:(0)})-[:gJY{vCKz5vw:(2547084849627991107), K:(1), dxYKHmhs0:(9223372036854775807), hHBevq:(2192899645220172177)}]-\u003e(KHuHI)   ",
+        "reference": {},
+        "gograph": {
+          "error": "cypher: parse: unexpected \"-291\" at 1:51, expected one of {'CALL', 'YIELD', 'CREATE', 'DELETE', 'DESC', 'DETACH', 'EXISTS', 'MATCH', 'MERGE', 'ON', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'SET', 'SKIP', 'WITH', 'UNION', 'UNWIND', 'AND', 'FOREACH', 'EXPLAIN'}"
+        },
+        "sequence": 5,
+        "sequenceSeed": 3045,
+        "index": 0
+      },
+      {
+        "kind": "reference-error-only",
+        "statement": "MATCH (nEBp:NMYCd8Ch7u:NMYCd8Ch7u{u9A5Z:(5155323459640169961)})-[{u9A5Z:(-1.7976931348623157E308)}]-(qnKWkeYPZ:nytSVaH:NMYCd8Ch7u)\u003c-[S:R]-(k:i9k)-[p]-\u003e(NAgus6hQ:nytSVaH:nytSVaH:i9k:i9k:NMYCd8Ch7u:R:NMYCd8Ch7u:NMYCd8Ch7u:i9k)-[]-\u003e(HJpHuC:NMYCd8Ch7u{u9A5Z:(\"\"), u9A5Z:(1.0), u9A5Z:(-8.336141148733966e-283)}) WHERE ((\"\") IS NULL) RETURN  (false) AS B ORDER BY NAgus6hQ DESC, (4.5119851316749924e+28) DESC, (startNode(p).VhzRVJsW7U+(\"T~2\")) ASC SKIP (8761218687305903046) LIMIT (9223372036854775807)",
+        "reference": {
+          "error": "Neo4jError: Neo.ClientError.Statement.ArithmeticError (long overflow)"
+        },
+        "gograph": {
+          "columns": [
+            "B"
+          ]
+        },
+        "sequence": 7,
+        "sequenceSeed": 3047,
+        "index": 0
+      },
+      {
+        "kind": "gograph-error-only",
+        "statement": "UNWIND null AS z6vaLl MERGE I = (j7IGhhO6Sb:_JV1s_ExU{VyK:(4383646358803814412)})-[:QJ4]-\u003e(v6PRyMLm:THp0D0qFmp)\u003c-[iqB:QJ4{FNRl:(0)}]-(m:THp0D0qFmp:THp0D0qFmp:THp0D0qFmp:THp0D0qFmp)-[rWJ1q:QJ4{lY3O7uIOZ:(1), lY3O7uIOZ:(0)}]-\u003e(m)\u003c-[:QJ4]-(:THp0D0qFmp:THp0D0qFmp:THp0D0qFmp:THp0D0qFmp:THp0D0qFmp{nQBNRlrHr:(0)})\u003c-[:QJ4]-(TiLXmlzLO:THp0D0qFmp{nQBNRlrHr:(1), FNRl:(9223372036854775807), nQBNRlrHr:(4598015578512964751), qHDZDC:CASE WHEN (null) THEN (false) WHEN (true) THEN (false)  ELSE (true) END})\u003c-[:QJ4]-(v6PRyMLm) ON CREATE SET z6vaLl += {nQBNRlrHr:(6781156821158279896)}, z6vaLl:QJ4 ON MATCH SET z6vaLl.qHDZDC = ((-486846965843200262)%(null)) SET z6vaLl:THp0D0qFmp:QJ4 SET z6vaLl:_JV1s_ExU, z6vaLl = {qHDZDC:startNode(null).nQBNRlrHr} ",
+        "prefix": [
+          "UNWIND null AS oIybd RETURN DISTINCT *   "
+        ],
+        "reference": {},
+        "gograph": {
+          "error": "cypher: translate: cypher: ir: MERGE pattern re-references fresh variable \"m\" at a later position in the same pattern (a cyclic pattern) — not supported; split into separate MERGE clauses, e.g. MERGE (m) ... MERGE (m)-[...]-\u003e(...)"
+        },
+        "sequence": 8,
+        "sequenceSeed": 3048,
+        "index": 1
+      },
+      {
+        "kind": "reference-error-only",
+        "statement": "MATCH (z8YC) WHERE (false) MATCH (:u{g7R9U3Ll:false, g7R9U3Ll:false, K1:false, g7R9U3Ll:false, KEqTKQLFR:0, KEqTKQLFR:(true), KEqTKQLFR:0})  UNWIND null.H AS a8KJ8 WITH DISTINCT z8YC AS MG ORDER BY (1) ASC SKIP (9223372036854775807)  WITH DISTINCT (\"w!\") AS I7eoyWu4, (null+null) AS ByCPWZQ    WITH  (\"v\") AS pEMFficxr ORDER BY (-1717339728481977364) ASC, (false)   LIMIT (159018862423276402) UNWIND null AS MeJ MATCH (G:ENviZNk8LZ{KEqTKQLFR:(\"L\"), KEqTKQLFR:(-942798902762150363), KEqTKQLFR:0, g7R9U3Ll:false})  CALL {  WITH DISTINCT * REMOVE startNode(null).KEqTKQLFR, CASE WHEN endNode(null).g7R9U3Ll THEN null   END.KEqTKQLFR, null.KEqTKQLFR, null.KEqTKQLFR  } UNWIND null AS Pp_AH4kX2y CREATE (w:u:u{KEqTKQLFR:(-6.280633051704173e+78)})-[:ZgR]-\u003e(G)\u003c-[nJHM:ZgR]-(G), (BC:ENviZNk8LZ:ENviZNk8LZ:vsE) ",
+        "prefix": [
+          "OPTIONAL MATCH (:hII0OHQHC{xUsgj_s:(0), xUsgj_s:(8282569192214176263), xUsgj_s:(0)}), (meOL:hII0OHQHC{xUsgj_s:CASE (-4.9E-324) WHEN (false) THEN toBoolean(trim((\"X,J]*\")))   END, xUsgj_s:(\"F\u0026q\")}) WHERE (false) MATCH (:hII0OHQHC) WHERE all(uDhts IN [] WHERE toBoolean(null.yvXm)) WITH  null AS fjg6nk, (null) AS o   LIMIT (894024141003989120) WITH DISTINCT null AS rbgfcRJmE   LIMIT (8822729274059747156) FOREACH ( pZF023Jjlj IN ([laN IN [BLnzW IN keys(endNode(null)) WHERE (false) | (\"1\")] WHERE (null) | (\"k\")]+labels(startNode(null))) | FOREACH ( TwkH9V IN startNode(null).iI0dkRd6 | FOREACH ( QmUSTiijq IN null | CREATE Ntxf = (:hII0OHQHC{xUsgj_s:(1), GwOgiV:(null)})  ) MERGE (:hII0OHQHC:hII0OHQHC:hII0OHQHC:wFaIAdk5J9:wFaIAdk5J9)-[:wFaIAdk5J9]-\u003e(I1EuBZwS:wFaIAdk5J9)\u003c-[tuESIt3KA:X6qYEP5]-(:hII0OHQHC{Vp9n:(true), xUsgj_s:((\"\")+(\"\")), xUsgj_s:(true), z5IuCpOF:(\"*\"), Jx5IG:(9223372036854775807)}) ON CREATE SET null.GwOgiV = (true), startNode(null).GwOgiV = pZF023Jjlj ON MATCH SET null.xUsgj_s = (812508140676039428)  )  ) SET endNode(null).kq_V = (7418385257624821238), null.xUsgj_s = ((7211891293023729619)-(1113791699726741560)), startNode(null).kq_V = (0) ",
+          "OPTIONAL MATCH ({q:(-9090263937405030938)}) WHERE (null) UNWIND null AS b1NW76o WITH  null AS TAos_VS8k, null.L_Mn AS TK  SKIP (9223372036854775807)  WITH  [] AS ucM3, ((null.ZYCH0xmi9+[QDQlk7IIK IN null.LnGM7XJ4W WHERE (true) | (null)])+[anpCNvuiKj IN []  | (null)]) AS gVJzRvUAa8  SKIP (1925284927083642977) LIMIT (1) DELETE null ",
+          "CALL {  CREATE KLI_ = (VI4:u:u:u:u:u)-[:ZgR{fHCtqxb:(\"x\")}]-\u003e(VI4)-[:ZgR{fHCtqxb:(\"_\"), K1:(false), KEqTKQLFR:(-809103670612603479), KEqTKQLFR:(0)}]-\u003e(I03OHVwAr:u:u), Q = (ZsCP4u:ENviZNk8LZ:u{g7R9U3Ll:(false)}) RETURN CASE WHEN null.g7R9U3Ll THEN I03OHVwAr WHEN (true) THEN Q WHEN (false) THEN I03OHVwAr WHEN (true) THEN I03OHVwAr   END AS eD3y52omF } WITH DISTINCT [(-1)] AS KuTL ORDER BY (-1) ASC   WITH  [null] AS BLd ORDER BY last(null) DESC   UNWIND nodes(null) AS l9HpJEIR UNWIND null AS Vb99 WITH DISTINCT keys(null) AS pIDwL, null.LMdWUbI AS ZyFoEQu, l9HpJEIR.sgqi_IJ0 AS zd5ZlCJmZv, toBoolean((\"FTB\")) AS C, endNode(null).wJyY AS Q9C, (\"5a^R\") AS uw, null AS kuSq3CUEw  SKIP (1)  UNWIND ([Nsmwm IN null.i8cN0kpBm WHERE (true) | (0)]+null.an) AS MbhUDeg2UX MATCH (Vz9_{g7R9U3Ll:(false)})-[{g7R9U3Ll:(-5.735517499098651e-121), KEqTKQLFR:(9223372036854775807)}]-(ZXDg{g7R9U3Ll:(1575689553447824633)})  MERGE (:ENviZNk8LZ)-[thSgNn4R0:ZgR{f6DGDiM:((\"X2\")+(\"5\"))}]-\u003e(:u:u:ENviZNk8LZ:u:u{IIslCQO:(-0.0), g7R9U3Ll:(0), g7R9U3Ll:(-7.039577131256498e+89)})  ON MATCH SET ZXDg += {g7R9U3Ll:(4387743375343923896)}, CASE WHEN toBoolean((\"r\")) THEN null WHEN (null) THEN null   END.g7R9U3Ll = abs((2788428547232213849)) REMOVE Vz9_:ZgR, ZXDg:ENviZNk8LZ MERGE (MBDujh:ENviZNk8LZ) ON CREATE SET Vz9_:u:ENviZNk8LZ:u, null.g7R9U3Ll = (\"ABnm\")  "
+        ],
+        "reference": {
+          "error": "Neo4jError: Neo.ClientError.Statement.SyntaxError (Importing WITH should consist only of simple references to outside variables. DISTINCT is not allowed. (line 1, column 522 (offset: 521))\n\"MATCH (z8YC) WHERE (false) MATCH (:u{g7R9U3Ll:false, g7R9U3Ll:false, K1:false, g7R9U3Ll:false, KEqTKQLFR:0, KEqTKQLFR:(true), KEqTKQLFR:0})  UNWIND null.H AS a8KJ8 WITH DISTINCT z8YC AS MG ORDER BY (1) ASC SKIP (9223372036854775807)  WITH DISTINCT (\"w!\") AS I7eoyWu4, (null+null) AS ByCPWZQ    WITH  (\"v\") AS pEMFficxr ORDER BY (-1717339728481977364) ASC, (false)   LIMIT (159018862423276402) UNWIND null AS MeJ MATCH (G:ENviZNk8LZ{KEqTKQLFR:(\"L\"), KEqTKQLFR:(-942798902762150363), KEqTKQLFR:0, g7R9U3Ll:false})  CALL {  WITH DISTINCT * REMOVE startNode(null).KEqTKQLFR, CASE WHEN endNode(null).g7R9U3Ll THEN null   END.KEqTKQLFR, null.KEqTKQLFR, null.KEqTKQLFR  } UNWIND null AS Pp_AH4kX2y CREATE (w:u:u{KEqTKQLFR:(-6.280633051704173e+78)})-[:ZgR]-\u003e(G)\u003c-[nJHM:ZgR]-(G), (BC:ENviZNk8LZ:ENviZNk8LZ:vsE)\"\n                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          ^)"
+        },
+        "gograph": {},
+        "sequence": 9,
+        "sequenceSeed": 3049,
+        "index": 3
+      },
+      {
+        "kind": "gograph-error-only",
+        "statement": "CREATE (:vwGLHxvf{HHL_5EjZic:(\"C\"), C:(\"\")})-[B6_c:vwGLHxvf{C:(9223372036854775807), C:(5.010064265549641e-304), cC6fJGdfx:(null), SDae:(1)}]-\u003e(:vwGLHxvf:vwGLHxvf) ",
+        "reference": {},
+        "gograph": {
+          "error": "cypher: parse: unexpected \"-304\" at 1:106, expected one of {'CALL', 'YIELD', 'CREATE', 'DELETE', 'DESC', 'DETACH', 'EXISTS', 'MATCH', 'MERGE', 'ON', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'SET', 'SKIP', 'WITH', 'UNION', 'UNWIND', 'AND', 'FOREACH', 'EXPLAIN'}"
+        },
+        "sequence": 10,
+        "sequenceSeed": 3050,
+        "index": 0
+      },
+      {
+        "kind": "gograph-error-only",
+        "statement": "WITH DISTINCT * ORDER BY null  SKIP (0)  REMOVE null.q4sMEV, null.q4sMEV REMOVE CASE endNode(CASE null WHEN (0) THEN null  ELSE null END) WHEN last(labels(null)) THEN null   END.q4sMEV, null.q4sMEV, null.q4sMEV REMOVE null.q4sMEV ",
+        "prefix": [
+          "UNWIND [(1.7976931348623157E308), (-0.0), ((-3.674117334429093e-167)*null.c)] AS er CREATE (K0Kc5c8:S:S{PF:(2119817113314086546), PF:null.PF})-[:ifA6OMuE{PF:(null)}]-\u003e(K0Kc5c8) ",
+          "UNWIND [null] AS H8m WITH DISTINCT * ORDER BY head(tail(H8m.uE_Ihm)) , (4.21212153750741e+48) , (7237114217469397215) ASC SKIP (7207105369758686292) LIMIT (0) UNWIND [null, CASE null WHEN (true) THEN null WHEN (true) THEN null   END, null] AS CNl7nC0 OPTIONAL MATCH (O2IfNQx{ih:(false), ih:(true)})  WITH  * ORDER BY (\"\") DESC SKIP (3828987702511441104) LIMIT (0) FOREACH ( IJ7 IN [xI IN null  | xI] | SET O2IfNQx = {ih:(true), ih:(false), ih:(true), Ro:(null)}  ) "
+        ],
+        "reference": {},
+        "gograph": {
+          "error": "exec: RemoveProperty \"null\": variable \"null\" not in schema"
+        },
+        "sequence": 11,
+        "sequenceSeed": 3051,
+        "index": 2
+      },
+      {
+        "kind": "gograph-error-only",
+        "statement": "MATCH (:IPJoC3ayHo{er0Vyvnd:(\"\")}) WHERE (true) MATCH ()  MATCH (:IPJoC3ayHo) WHERE (toString((false)) STARTS WITH (\"})WS\")) WITH DISTINCT * ORDER BY (false) , (-3038785941789412128) ASC SKIP (4209407218881043667) LIMIT (1) CREATE (:IPJoC3ayHo{er0Vyvnd:(\"/6\")})-[:RD47uV011]-\u003e(:IPJoC3ayHo)\u003c-[:RD47uV011]-(:Iz3jes)-[G:RD47uV011{iWGT33G7t:(\"\")}]-\u003e(:IPJoC3ayHo{iWGT33G7t:(\")\")})\u003c-[hBIgCM7Ik0:RD47uV011]-(T8:IPJoC3ayHo{e42BWKf:(3877310932333896568)}) MERGE azBSy3y9 = (nkXxq:Iz3jes{AVr:(-1.5535656183173693e+36), zXrMpWz:(2133506599443579222)})-[dfjM4Y:RD47uV011{NQaa:((-1.7976931348623157E308)-(1.178122741882184e-08)), iWGT33G7t:(-1.0503032317815941e+167)}]-\u003e(T8)-[C3bn7waj:RD47uV011{iWGT33G7t:(\"\")}]-\u003e(T8)-[:RD47uV011]-\u003e(nkXxq)\u003c-[:RD47uV011{er0Vyvnd:(-7.775316654118045e-101)}]-(:RD47uV011{AVr:(-1), CAhtRB:(-7243020663643878006), NQaa:(5.170545065110509e+87), iWGT33G7t:(true)})   RETURN  G AS cYbvOY_dV ORDER BY (\"(N\") ASC  LIMIT (9223372036854775807)",
+        "reference": {
+          "columns": [
+            "cYbvOY_dV"
+          ]
+        },
+        "gograph": {
+          "error": "cypher: translate: cypher: ir: MERGE pattern re-references fresh variable \"nkXxq\" at a later position in the same pattern (a cyclic pattern) — not supported; split into separate MERGE clauses, e.g. MERGE (nkXxq) ... MERGE (nkXxq)-[...]-\u003e(...)"
+        },
+        "sequence": 12,
+        "sequenceSeed": 3052,
+        "index": 0
+      },
+      {
+        "kind": "gograph-crash",
+        "statement": "WITH  *    UNWIND null AS MEQ1Z DETACH DELETE null RETURN ((\"\")+(\"\")) AS ZB UNION ALL UNWIND null AS deAwhJ WITH DISTINCT *   LIMIT (4880641021600250087) UNWIND [] AS NKLBClZFU UNWIND (null.OON5Lp+null.PM9) AS vpN WITH  *  SKIP (3336447640645066708) LIMIT (1026737709788765742) RETURN null.aDyu4mR3WH AS ZB",
+        "reference": {
+          "columns": [
+            "ZB"
+          ]
+        },
+        "gograph": {
+          "error": "fatal error: stack overflow"
+        },
+        "sequence": 13,
+        "sequenceSeed": 3053,
+        "index": 0
+      },
+      {
+        "kind": "gograph-error-only",
+        "statement": "MATCH (:CmJxw{VWen3O:(\"\")})-[du]-(GyScKqCWH:CmJxw{VWen3O:(\"8G\")}) WHERE (true) WITH  * ORDER BY GyScKqCWH DESC, (1.447905384563784e+250)  SKIP (8072812615259137296)  UNWIND null AS LQxK10_ UNWIND relationships(null) AS O WITH DISTINCT null AS sHrrOCf  SKIP (0) LIMIT (6338703107509188649) OPTIONAL MATCH (d)  UNWIND [null, null] AS li6Hw9NEHy MATCH (:CmJxw:CmJxw:CmJxw:p:iY5Y:CmJxw:CmJxw:CmJxw:p)  WITH DISTINCT d.hMAqePs5 AS c9mbhs8I_B, (9223372036854775807) AS PMU ORDER BY null DESC   UNWIND ([(-1), (5372192723262390813), (null)]+[i8KAb8U IN null.M2OsMCTQJC  | sign((-3782312103899362209))]) AS B9tf MATCH ()  WITH DISTINCT *   LIMIT (4607838350528274199) OPTIONAL MATCH () WHERE (true) OPTIONAL MATCH ({VWen3O:null.VWen3O, VWen3O:(3270761155180676846), VWen3O:(4345401340251475053), VWen3O:((1.7976931348623157E308)^(8.115019060204822e-41)), VWen3O:startNode(null).VWen3O})  MATCH ({VWen3O:(\"\"), VWen3O:(-1)}) WHERE ((false) IS NULL) UNWIND [CASE null WHEN B9tf THEN null   END, null] AS E9 UNWIND E9.bFnf3Otpe AS hBc9U UNWIND null AS n0vh89b2Hu CALL { WITH hBc9U UNWIND null AS KPdO WITH  COUNT((-1.0)) AS gKk, [(null)] AS s6O   LIMIT (9223372036854775807) WITH  null AS YRkeJFVstV, CASE (1) WHEN (\"(\") THEN (9223372036854775807)   END AS fgxMbXdR, nodes(null) AS Z6C ORDER BY (1) DESC, (false) ASC, (\"\") ASC, (true) DESC, (-8561155171642069087) ASC, (\"o\") DESC  LIMIT (1) DETACH DELETE null RETURN (\"\") AS D, null AS K6he, null AS z } CALL {  SET null.VWen3O = ((-1)+(-1)), null.Qz = (null), null.VWen3O = (false) RETURN (3.3760510125699345e+53) AS Rsy43p, (2075079414985184380) AS ZeSn7 } WITH DISTINCT *   LIMIT (7858776083665170971) SET z:iY5Y:iY5Y:CmJxw, E9.VWen3O = (false) ",
+        "prefix": [
+          "UNWIND [null.ndL6, ((\"/x}\")+(\")\"))] AS EjYk FOREACH ( ma IN null | SET endNode(ma).a = (1.0), ma = {FcdhwaaG:(9223372036854775807)} CREATE DGG = (z:xU_CEeeQL{MP8kY4OQ:(3101611056170067279), pIh:((1.0)^(toFloat((\"\"))-null.pIh))})  ) "
+        ],
+        "reference": {},
+        "gograph": {
+          "error": "cypher: parse: unexpected \"WITH\" at 1:1597, expected one of {'CALL', 'YIELD', 'CREATE', 'DELETE', 'DESC', 'DETACH', 'EXISTS', 'MATCH', 'MERGE', 'ON', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'SET', 'SKIP', 'UNWIND', 'AND', 'FOREACH', 'EXPLAIN'}"
+        },
+        "sequence": 14,
+        "sequenceSeed": 3054,
+        "index": 1
+      },
+      {
+        "kind": "reference-error-only",
+        "statement": "RETURN DISTINCT (\"l3C\") AS we  SKIP (9223372036854775807) LIMIT (1765621052727183206)",
+        "prefix": [
+          "CREATE z2 = (m:w0VZkXnKs:w0VZkXnKs)\u003c-[v_LHE8r7:HL]-(m), (TmAYa:w0VZkXnKs) "
+        ],
+        "reference": {
+          "error": "Neo4jError: Neo.ClientError.Statement.ArithmeticError (long overflow)"
+        },
+        "gograph": {
+          "columns": [
+            "we"
+          ]
+        },
+        "sequence": 15,
+        "sequenceSeed": 3055,
+        "index": 1
+      },
+      {
+        "kind": "gograph-error-only",
+        "statement": "MERGE (:cSVB9Hu:t{IKhY8:(5029131398332510449), IKhY8:(0)})\u003c-[:Z]-(:w54hJP7y7U:t:t)\u003c-[Z:Z]-(Lk:t:Z:cSVB9Hu{MYwZd3:toBoolean((left((\"\"), (7413500917037295188))\u003c(\"\")))})\u003c-[:EZ5df]-(pDlJc7:NM3Yy)\u003c-[:EZ5df{IKhY8:(7445345631788341749)}]-(:w54hJP7y7U{MYwZd3:(true)})-[YuN70nyHS:Z]-\u003e(jKTcxISlo9:NM3Yy)\u003c-[:EZ5df{IKhY8:(-0.0), IKhY8:(9223372036854775807), Tcd6JOJ:(\"\")}]-(Lk)-[:EZ5df{IKhY8:(2164497744684179882)}]-\u003e(kaWOv:w54hJP7y7U)\u003c-[XhnY8zk0:Z]-(Lk)-[:EZ5df]-\u003e(kaWOv)\u003c-[O2XerOc0:Z]-(jKTcxISlo9) ON CREATE SET endNode(null).IKhY8 = (true) ON MATCH SET null.IKhY8 = (\"\") ",
+        "reference": {},
+        "gograph": {
+          "error": "cypher: translate: cypher: ir: MERGE pattern re-references fresh variable \"Lk\" at a later position in the same pattern (a cyclic pattern) — not supported; split into separate MERGE clauses, e.g. MERGE (Lk) ... MERGE (Lk)-[...]-\u003e(...)"
+        },
+        "sequence": 16,
+        "sequenceSeed": 3056,
+        "index": 0
+      },
+      {
+        "kind": "columns",
+        "statement": "OPTIONAL MATCH (L9LwVT9)  UNWIND null AS uT RETURN DISTINCT *   LIMIT (5064882520900291494)",
+        "reference": {
+          "columns": [
+            "L9LwVT9",
+            "uT"
+          ]
+        },
+        "gograph": {
+          "columns": [
+            "uT",
+            "L9LwVT9"
+          ]
+        },
+        "sequence": 17,
+        "sequenceSeed": 3057,
+        "index": 0
+      },
+      {
+        "kind": "gograph-error-only",
+        "statement": "OPTIONAL MATCH (:f0S) WHERE (null) UNWIND null AS Qn27fn57q UNWIND null AS FYfgcq SET null.LBs516f9 = (\"\") RETURN DISTINCT (2.04366680506433e-189) AS r, (1.897523888575306e-96) AS m, (0) AS s65Pkqn0G, (-4.0544335869720695e-120) AS OcuaeNtk, Qn27fn57q AS Snnu   ",
+        "reference": {
+          "columns": [
+            "r",
+            "m",
+            "s65Pkqn0G",
+            "OcuaeNtk",
+            "Snnu"
+          ]
+        },
+        "gograph": {
+          "error": "cypher: parse: unexpected \"-189\" at 1:141, expected one of {')', '{'}"
+        },
+        "sequence": 18,
+        "sequenceSeed": 3058,
+        "index": 0
+      },
+      {
+        "kind": "gograph-error-only",
+        "statement": "CALL {  UNWIND nodes(null) AS q MATCH ({iG:(3262132795801944162), iG:(9223372036854775807), iG:(0), iG:(\"\")})  UNWIND null AS YtPW_9hNIv UNWIND [] AS nVZbGhOp MATCH ({iG:(1), iG:(2452158740896382267)})-[GVskX4okAb{iG:(-1238028668059241656)}]-\u003e(oKjt)  UNWIND GVskX4okAb.FFmrub3kU AS taiNRcFL UNWIND [tKde3QChC2 IN [UlSvS1d1yv IN []  | (null)] WHERE (true) | (4.9E-324)] AS k1vth6Y_ MATCH (zM4YabspB:QHJNi6h) WHERE (true) UNWIND null AS s WITH DISTINCT oKjt AS rjkoxr2kfp   LIMIT (0) RETURN (\"i\") AS _, (5.068070910269809e+142) AS QwRQ, toBoolean((\";$\")) AS r, (null) AS HAce, (-8.374259309331099e+56) AS j UNION ALL MATCH (AKgteSkfG:QHJNi6h)  WITH  *  SKIP (8746063461063067166)  MATCH (:nP{iG:((-6782641030110966384)/((null)-CASE (0) WHEN (\"`\") THEN (-831051769482470656)  ELSE (-1) END)), iG:(7937012937570656657), iG:(-1871265227986200219), iG:(\"\"), xY8:(true), iG:(false), iG:(false)})  SET AKgteSkfG.iG = (\"7\") RETURN (\"\") AS _, percentileDisc(((-4.9E-324)^(3.135676585295396e-169)), (1.0)) AS QwRQ, (true) AS r, (1.2688115730684541e+101) AS HAce, null.bA8D AS j UNION ALL CREATE (:QHJNi6h:QHJNi6h), (:nP:QHJNi6h:nP{ToeLFg:(883287521136835537)})\u003c-[:wsg]-(:nP{iG:(true), nV:substring((\"\"), (2147483647)), m4Nz3yg:(null), kQCgaWOAl:(6394395131341589041), jmH:(null)})\u003c-[OgZ1UAW:wsg]-(:QHJNi6h{nV:(0), nV:((\"(\")+(\"Dd\")), iG:trim((\"^q3z\")), YyK0Ls:(null), Hz:(null), YyK0Ls:(3.657567271598263e-48), jJj:(8219987796275728237)})-[:wsg{p0s:(null)}]-\u003e(:R)-[rz3neZEJq:wsg]-\u003e(J:QHJNi6h)-[:wsg{iG:(2703929440715462289), NgNSnxa8j:startNode(null).YyK0Ls, isosOkqVAv:(true), isosOkqVAv:(-4472763855646238527), iG:(8697706627190183622)}]-\u003e(qiDgfxqi:R:QHJNi6h) DELETE CASE CASE WHEN (true) THEN rz3neZEJq  ELSE rz3neZEJq END WHEN (null) THEN rz3neZEJq  ELSE CASE WHEN (true) THEN rz3neZEJq   END END CREATE HuDt = (goTihXvTh:nP{isosOkqVAv:head([]), hmH9:(2563278574697372969)})-[A6W:wsg{twyFTHe:(\"='\"), LNXtH2IE:(round((4.6084586330298376e-10))/asin((-0.0)))}]-\u003e(J) RETURN (\"\") AS _, (1.0) AS QwRQ, any(G IN null WHERE (false)) AS r, (-4.9E-324) AS HAce, avg((1.0)) AS j } CALL { WITH HAce OPTIONAL MATCH ()\u003c-[Aq{iG:(\"|\"), iG:(true), iG:(false), iG:(-24.687218010836705), iG:(6846787263619357005), iG:(\"9,u\")}]-(YwU{iG:(\"\"), iG:(null)})-[{iG:HAce}]-\u003e({iG:(\"O\"), iG:(true)}) WHERE (false) WITH DISTINCT split((\"cBd\"), (\"7*\")) AS M  SKIP (1020710264280916902)  OPTIONAL MATCH (gGkd{iG:(null), exGnSElcjf:(\"\"), iG:(7067949708238751424)}) WHERE (null) WITH DISTINCT gGkd AS iF6T8l  SKIP (7287430102443540919) LIMIT (351262089051077868) FOREACH ( RAUnXM_dlo IN null.sWiP51n | CREATE C = (hAxX_BEqAv:WyXCbvNAKa:oa), OAJPI7tW1M = (hAxX_BEqAv)-[:BnVq7ygxKO{dR_Hpe:(6.767297293002439e-276)}]-\u003e(hAxX_BEqAv)\u003c-[:BnVq7ygxKO]-(oY0:WyXCbvNAKa:oa:WyXCbvNAKa:WyXCbvNAKa:WyXCbvNAKa:WyXCbvNAKa:WyXCbvNAKa:oa) FOREACH ( nMqqQ IN null | DETACH DELETE hAxX_BEqAv  )  ) RETURN (1) AS Nw3WdPBNXu, null AS XN3 } UNWIND null AS bqJwtunXF MATCH (gTejTWRK{iG:tan((-1.0)), iG:(false), RrK_j4krcN:(\"Rke\"), iG:((\"\") STARTS WITH (\"}ys\")), iG:bqJwtunXF.iG}) WHERE none(D IN [_P IN [(1)] WHERE (true) | Nw3WdPBNXu] WHERE (true)) UNWIND [((([PgWKSAL IN [ck IN ([k IN null  | toInteger(((-1.4096376665183043e-270)*j))]+bqJwtunXF.DWIAOLVh0) WHERE (null) | (8009930868107106724)]  | (-121818776341660471)]+[LyrPr1r IN ((([]+[(9223372036854775807), (-1), (1919459203153946417), toInteger((-2.7987481879065356e+284))])+[])+[(1)])  | (4788990342119389954)])+([tfL_1Pj IN [] WHERE (false) | (9223372036854775807)]+null))\u003c\u003e[M5 IN gTejTWRK.ZUm  | (1)]), (true)] AS SR6m UNWIND null AS AUp0lNI67 SET bqJwtunXF = {pAmNTVu:(7588103640026827847), iG:none(i3pK3kFhCy IN [NMht4cCOv IN null  | (true)] WHERE XN3.x69vAh), iG:(\"\")}, gTejTWRK:WyXCbvNAKa:oa, bqJwtunXF:WyXCbvNAKa:oa, XN3 += {iG:(\"w2\")}, gTejTWRK:BnVq7ygxKO ",
+        "prefix": [
+          "MATCH (:sNQv:sNQv) WHERE (null) WITH  * ORDER BY EXISTS {  MATCH (:sNQv)  RETURN single(SRdOT IN nodes(null) WHERE EXISTS { (oVqdcA6X5a:sNQv{EUy:(((null)%(2.9651092251691234e+150))^(-2.9642415881636735e+29))}) }) AS XyMOcUD1, null AS eK7hMTX, null AS KIXNkeWgEg UNION ALL  MATCH (:sNQv:sNQv:sNQv:sNQv:sNQv:sNQv:sNQv:sNQv:sNQv:NbVKCy:G54Zn:NbVKCy{EUy:(-2.4675997883371493e+144), EUy:(9223372036854775807), EUy:(3.390739458371961e-268)}) WHERE (false) RETURN (false) AS XyMOcUD1, null AS eK7hMTX, null AS KIXNkeWgEg }  SKIP (4069658839094113609)  RETURN  (\"\") AS Hm1HJ, (\"\") AS pk2, null AS rfrlSdtpNQ, (\"P\") AS c8Hco0C   "
+        ],
+        "reference": {},
+        "gograph": {
+          "error": "cypher: parse: unexpected \"-C\" at 1:724, expected one of {'CALL', 'YIELD', 'CREATE', 'DELETE', 'DESC', 'DETACH', 'EXISTS', 'MATCH', 'MERGE', 'ON', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'SET', 'SKIP', 'WITH', 'UNION', 'UNWIND', 'AND', 'FOREACH', 'EXPLAIN'}"
+        },
+        "sequence": 19,
+        "sequenceSeed": 3059,
+        "index": 1
+      },
+      {
+        "kind": "gograph-error-only",
+        "statement": "SET null._3IUdG1aLs = (9076572301987849045), null._3IUdG1aLs = (null) DETACH DELETE null ",
+        "reference": {},
+        "gograph": {
+          "error": "exec: SetProperty \"null\": variable \"null\" not in schema"
+        },
+        "sequence": 20,
+        "sequenceSeed": 3060,
+        "index": 0
+      },
+      {
+        "kind": "gograph-error-only",
+        "statement": "OPTIONAL MATCH (:BVaq{cv:(\"\")})  WITH  (-1471160574820905097) AS w2kZFr1, null AS wJB4m, endNode(null) AS YEc, [(\"\"), (\"\")] AS RRLjOS8nTn ORDER BY (0.0) , EXISTS { WITH  * MATCH (:zyC3oy3{cv:(\"!+(\")})-[*..16{cv:(\"\"), cv:(-7226941060438095433), cv:(-1.7976931348623157E308)}]-(tPv5KfAd7:BVaq:zyC3oy3:zyC3oy3{cv:(\"\"), cv:(-4218297938661400554), cv:(9223372036854775807)})  RETURN (false) AS QWiqFD9IL, null AS j1b8DCD  } , (-1.6827592127104745e+145)   LIMIT (4523039231386164628) CALL {  RETURN CASE null WHEN last(null) THEN null   END AS a, null AS UwLl0Zb } CREATE (:zyC3oy3{xVhXRq_:(true), yoF:(-0.0), m_bj2_s:(-1), J:abs((null))}), (q:zyC3oy3:zyC3oy3:zyC3oy3{HkJL4zVt:asin((-1.0311538463790904e-206))})-[:wfbiNgB]-\u003e(:zyC3oy3)-[pXyoWIj4_8:wfbiNgB]-\u003e(:zyC3oy3{LVat1k:(9223372036854775807), YGFXb:(0.0), cv:(null), cv:(0), Rk:(true), cv:(\"B\")})-[CGdLgKC_2S:wfbiNgB]-\u003e(mt6aBsBVP:zyC3oy3), (OKoOrZ54x:BVaq{mRbpR8:(1), yoF:(-4.9E-324)}), (pauENZ6314:BVaq:zyC3oy3)-[:wfbiNgB{FsXKJtn:(true), cv:null.m_bj2_s}]-\u003e(OKoOrZ54x)\u003c-[:wfbiNgB{Lvh9:single(x2a IN [_v IN [yG8o6 IN null WHERE endNode(yG8o6).xVhXRq_ | UwLl0Zb] WHERE (NOT (true)) | _v] WHERE (true))}]-(g_:Wbd)-[tn9U1:wfbiNgB{Ls:(null), s21:(6064666234503546404), qP:(true), YGFXb:(9.808286561389942e+111)}]-\u003e(r06b:GqcTjpb9R:Wbd)\u003c-[:wfbiNgB{cv:(9223372036854775807)}]-(g_)-[:wfbiNgB]-\u003e(g_)-[O:wfbiNgB{cv:((\"\")+((\"\")+(\"\"))), K1A:(4409533166587464460)}]-\u003e(chIAy7X:zyC3oy3:Wbd{Ls:CASE WHEN (null) THEN null WHEN (false) THEN endNode(UwLl0Zb)  ELSE null END.J})\u003c-[o:wfbiNgB]-(fa:zyC3oy3:BVaq:Wbd)\u003c-[i9GSC8dxK:wfbiNgB]-(q)\u003c-[:wfbiNgB]-(IkEVHdmUn:zyC3oy3) DETACH DELETE CGdLgKC_2S DELETE pXyoWIj4_8 ",
+        "prefix": [
+          "DETACH DELETE startNode(CASE CASE WHEN (false) THEN null WHEN CASE WHEN toBoolean(startNode(CASE null WHEN (true) THEN null WHEN (\"jh\") THEN null WHEN (4334080297857244822) THEN null  ELSE null END).MWXzfSLumS) THEN null.B   END THEN null  ELSE null END WHEN (null) THEN CASE WHEN (false) THEN null WHEN CASE WHEN (true) THEN (null) WHEN (false) THEN null.zzXS0Vjn  ELSE (true) END THEN null WHEN (false) THEN null  ELSE null END WHEN (967926274897670489) THEN null   END) "
+        ],
+        "reference": {},
+        "gograph": {
+          "error": "cypher: parse: unexpected \"-206\" at 1:698, expected one of {')', '{'}"
+        },
+        "sequence": 21,
+        "sequenceSeed": 3061,
+        "index": 1
+      },
+      {
+        "kind": "gograph-error-only",
+        "statement": "UNWIND [CASE null WHEN (true) THEN null  ELSE null END] AS HK1t MATCH (:G:gfN30lKE:gfN30lKE{hY3Pq45Pzq:(false)}) WHERE toBoolean((true)) MERGE (_tvPVHDLB:gfN30lKE:gfN30lKE) ON CREATE SET null.hY3Pq45Pzq = (-4.9E-324)  MERGE (_tvPVHDLB)\u003c-[RK:sjww{BOfR:(\"\")}]-(qbr_sS2O:gfN30lKE)\u003c-[nnfts:sjww]-(kPCzCkHFDJ:gfN30lKE:gfN30lKE{hY3Pq45Pzq:(5051795014631887473), hY3Pq45Pzq:((\",\")+(\"\")), yb:(\"eV\")})\u003c-[BgHWC1:sjww]-(kPCzCkHFDJ)\u003c-[g:sjww]-(_tvPVHDLB)-[ihTGg7qsP:sjww{hY3Pq45Pzq:(-1)}]-\u003e(:gfN30lKE) ON CREATE SET CASE WHEN (true) THEN null   END.hY3Pq45Pzq = last([])  SET CASE WHEN (null) THEN null WHEN toBoolean((false)) THEN startNode(null) WHEN (true) THEN startNode(null) WHEN null.sEk6 THEN null  ELSE startNode(null) END.hY3Pq45Pzq = (5475253424592101666) DETACH DELETE null CREATE (GpEyy:gfN30lKE{BOfR:startNode(CASE null WHEN (-1.0) THEN null WHEN (\"\") THEN null WHEN ((\"`\") STARTS WITH (\"8\")) THEN null WHEN (null) THEN null  ELSE null END).hY3Pq45Pzq})-[Fng18tm:sjww]-\u003e(slvrsdlr:gfN30lKE)\u003c-[:sjww]-(slvrsdlr)\u003c-[Z15:sjww]-(GpEyy)-[SP:sjww{bmr0AtH7dK:(false)}]-\u003e(GpEyy) RETURN DISTINCT (726248822060864452) AS i3Rwwp4Kt  SKIP (8169432188989407475) ",
+        "reference": {
+          "columns": [
+            "i3Rwwp4Kt"
+          ]
+        },
+        "gograph": {
+          "error": "cypher: translate: cypher: ir: MERGE pattern re-references fresh variable \"kPCzCkHFDJ\" at a later position in the same pattern (a cyclic pattern) — not supported; split into separate MERGE clauses, e.g. MERGE (kPCzCkHFDJ) ... MERGE (kPCzCkHFDJ)-[...]-\u003e(...)"
+        },
+        "sequence": 22,
+        "sequenceSeed": 3062,
+        "index": 0
+      },
+      {
+        "kind": "gograph-crash",
+        "statement": "WITH  [null, null, null] AS e ORDER BY (\")\") ASC SKIP (8874211790845076572) LIMIT (9223372036854775807) MATCH (qFgelcUPFI{hxO53g:(1), hxO53g:(8996723208368607927)}), ({q:(-1.554340679742966e+282)})  MATCH (:P_9wMon{q:(-476411477466512398)})  UNWIND null AS Km6wFhL UNWIND keys(Km6wFhL) AS Z DELETE Km6wFhL RETURN qFgelcUPFI.ibGURM AS iPot, (0) AS FUYCG, (9223372036854775807) AS cquPbr, (\"3\") AS N8K, ((\"T\")+(\"}I\")) AS I7BWDjULT, qFgelcUPFI AS ZJNUSiW UNION DELETE null RETURN (null.TaIvi2YJAE+(\"a\")) AS iPot, (0) AS FUYCG, percentileDisc((1), (3.501887701110553e-246)) AS cquPbr, null.URWZso AS N8K, (\"\") AS I7BWDjULT, endNode(null) AS ZJNUSiW",
+        "prefix": [
+          "MATCH (:OaL5J{lSigHo0gz:toBoolean(EXISTS { ({IRTpgi:(1.0)}) }), IRTpgi:(null)})  RETURN DISTINCT max((1)) AS Dtc7OjgRy, (6024590562193248115) AS s, (\"ON\") AS ND  SKIP (0) LIMIT (0)"
+        ],
+        "reference": {
+          "error": "Neo4jError: Neo.ClientError.Statement.ArithmeticError (long overflow)"
+        },
+        "gograph": {
+          "error": "fatal error: stack overflow"
+        },
+        "sequence": 23,
+        "sequenceSeed": 3063,
+        "index": 1
+      },
+      {
+        "kind": "gograph-hang",
+        "statement": "WITH  * ORDER BY (null) DESC, (127763824529524565)  SKIP (1928701015910026612) LIMIT (1005388203859166240) OPTIONAL MATCH (:ibPZY6:ibPZY6{ZMGnRD:(877510661716701359)}), (r:ibPZY6)-[:hEAFogeQ*3..{ZMGnRD:(1), ZMGnRD:(0), ZMGnRD:(1), ZMGnRD:(4.597580041869941e-103)}]-(E1:ibPZY6)  UNWIND [] AS LQ WITH DISTINCT [] AS nUkV, (8855417311987638552) AS pyiWzX, [((-7983276870581403719)+abs((null))), (0)] AS kJkttfq, CASE WHEN (null) THEN null WHEN (true) THEN null  ELSE null END AS emrh_Kaw0, null AS WUkwl9  SKIP (9223372036854775807)  MATCH ({ZMGnRD:(-1), ZMGnRD:(1), ZMGnRD:(\"\"), ZMGnRD:(-1.6846293960689607e+174), ZMGnRD:(1), ZMGnRD:(7.051484098670344e-20), ZMGnRD:(3.0285896580667076e+239), ZMGnRD:(null)})  WITH DISTINCT *  SKIP (6609527285643470412) LIMIT (9194223801631662853) UNWIND null AS N9 WITH  null AS HbmR24RR4  SKIP (7442518510405537095) LIMIT (9223372036854775807) MATCH (qr:ibPZY6:ibPZY6:ibPZY6), (q:ibPZY6:dWsvy7eN:ibPZY6:dWsvy7eN{ZMGnRD:(\"\")}) WHERE (null) UNWIND null AS iLnkLX UNWIND null AS tXboTKydP WITH DISTINCT (\"\") AS ADz8Id5KAk, ([(\"Q\")]+[Jb IN [MKuZjdXdgz IN [T2 IN [dC IN null WHERE (false) | ((\"'\")+(\"K\"))]  | (\"\")] WHERE (false) | (\"\u003e9j\")] WHERE (true) | (\"\")]) AS uRPgzu   LIMIT (0) CREATE cNKfsz2d7 = (:ibPZY6:ibPZY6:ibPZY6)-[os5xTpL1Ge:hEAFogeQ{QLOdch1M:(-4677112697988270594), ZMGnRD:EXISTS { (tWQ3c2Dhk)WHERE (true) }}]-\u003e(:ibPZY6:ibPZY6:dWsvy7eN:dWsvy7eN:dWsvy7eN) RETURN (1.7486400645193574e+194) AS yNSJVj UNION UNWIND relationships(null) AS OClt5GS8ce MATCH (:ibPZY6)  MATCH ({ZMGnRD:(5.258884973451088e+83)})  UNWIND null AS Lh9ZpUbeJO REMOVE OClt5GS8ce.ZMGnRD, OClt5GS8ce.v, OClt5GS8ce.ZMGnRD RETURN (-8.609719242961772e+148) AS yNSJVj",
+        "prefix": [
+          "MATCH (N2:q0QU:q0QU)  UNWIND null AS lk3 WITH DISTINCT * ORDER BY (\"\") ASC SKIP (0)  MATCH (CxR209VP{Cj31j:(5883501223546373054), Cj31j:(4720052285120858264)})  OPTIONAL MATCH ()\u003c-[:XdVvAy{Cj31j:(9223372036854775807)}]-({Cj31j:null.Cj31j}) WHERE toBoolean((\"\")) UNWIND keys(null) AS NO UNWIND [] AS B MERGE (NKc:eK:q0QU:q0QU:eK{Cj31j:(4097392343149853018), Cj31j:(1981938133519544280)})  ON MATCH SET N2:eK:hgEfzdJ, N2.Cj31j = (false) "
+        ],
+        "reference": {
+          "columns": [
+            "yNSJVj"
+          ]
+        },
+        "gograph": {
+          "error": "neo4jdiff: GoGraph statement ignored its 10s deadline for 20s"
+        },
+        "sequence": 24,
+        "sequenceSeed": 3064,
+        "index": 1
+      },
+      {
+        "kind": "reference-error-only",
+        "statement": "CALL {  MATCH (:R:R) WHERE null._yy OPTIONAL MATCH (qnRdCNu2)-[{KFemB5yPbq:(-3273341660464363730)}]-\u003e(eeyw{KFemB5yPbq:null.KFemB5yPbq, KFemB5yPbq:(\"\")}) WHERE (true) UNWIND null AS KEle4k WITH DISTINCT qnRdCNu2 AS g0LSDWb  SKIP (7376995724895250225) LIMIT (3825289155055898576) SET null.KFemB5yPbq = last([(2954901628140191020), (-2.3548483513455028e+104)]) REMOVE null.KFemB5yPbq, null.KFemB5yPbq, null.KFemB5yPbq MERGE (IyCjbH:R:R{qYV5RI:(\"a\"), AJw3S48:(-3504012844562454820)})-[:R]-\u003e(IRK:R:R:R:R{KFemB5yPbq:(false)}) ON CREATE SET null.KFemB5yPbq = (-2.1980716493591035e-238), null.KFemB5yPbq = (-3020212435533766543) ON MATCH SET null.KFemB5yPbq = head(null) RETURN DISTINCT (-4.7364105429682996e-307) AS nn3Xfls3 ORDER BY (0) , EXISTS { (:R:R:R{KFemB5yPbq:(4.9E-324)})-[KSU7sFV6F5:Djfw|Djfw|Djfw|Djfw]-(h:R:R:R{KFemB5yPbq:h.NPKuji, KFemB5yPbq:(false)}) } ASC, (0) DESC SKIP (9223372036854775807) LIMIT (1) } WITH DISTINCT * ORDER BY (9223372036854775807) , (1309562392037491420) ASC, null  SKIP (875291302652023717)  OPTIONAL MATCH ()  WITH  (null) AS _h9gY_Z_, [null] AS ng6WFIQO, null AS L1f93BbF    FOREACH ( noy_yUx IN null | CREATE (:R:R:R{wnWT:(3.098669038688427e+73)})-[owRDwVp:AFRms3{iaOC7R:(-3272258265473820234), KFemB5yPbq:(null)}]-\u003e(M2VMU1Ydv:R{KFemB5yPbq:(1), j3AID:(null), KFemB5yPbq:(null)})-[:Djfw{KFemB5yPbq:(7449156235773623363), ZhF:(null)}]-\u003e(M2VMU1Ydv)\u003c-[hGY4m:Djfw{KFemB5yPbq:(null)}]-(:wAi:R:AFRms3), jCCBUA2 = (M2VMU1Ydv)\u003c-[pgks:wAi{IE75e:(-2.1528753875231238e+77)}]-(AXarg4l:R:wAi:wAi:wAi:wAi:Vozzb{wjQOl9TN:(-1)})  ) ",
+        "prefix": [
+          "DELETE null "
+        ],
+        "reference": {
+          "error": "Neo4jError: Neo.ClientError.Statement.ArithmeticError (long overflow)"
+        },
+        "gograph": {},
+        "sequence": 25,
+        "sequenceSeed": 3065,
+        "index": 1
+      },
+      {
+        "kind": "gograph-error-only",
+        "statement": "SET null.Xl = (0), endNode(null).oes8Dts51c = (-1.0315317269344912e+101) SET null.oes8Dts51c = (true) ",
+        "prefix": [
+          "MERGE B30mB1I = (lWegjih_o5:FRJC8E_1f:FRJC8E_1f)\u003c-[:TaUr7qQqI7{Ac0Jn5BlN:(\"\"), Xl:(\"\")}]-(:FRJC8E_1f:FRJC8E_1f:FRJC8E_1f:FRJC8E_1f)   RETURN  (\"\") AS ijT, (true) AS ec ORDER BY (false)  SKIP (1) ",
+          "CREATE qdWvaHP = (bh_VPVXr:FRJC8E_1f)\u003c-[gtQo:TaUr7qQqI7{oes8Dts51c:(-1.0)}]-(dNgwPgve:FRJC8E_1f)-[gOIgvc:TaUr7qQqI7]-\u003e(:FRJC8E_1f{l99:null.Xl, CuyFUP3:(false)})-[xebundMFs:TaUr7qQqI7]-\u003e(:FRJC8E_1f) MERGE D0ir4Gp = (PO:FRJC8E_1f)\u003c-[:TaUr7qQqI7{g8MT:(\"$\")}]-(dNgwPgve)  ON MATCH SET gOIgvc += {bScW:(0), bScW:(5537761466354283613), jl:(-1), g8MT:(\"'\"), bScW:(false)} "
+        ],
+        "reference": {},
+        "gograph": {
+          "error": "cypher: SyntaxError.InvalidArgumentType: scope error at 1:47 [INVALID_ARGUMENT_TYPE]: operator \".\" expects Boolean operands, got non-graph literal"
+        },
+        "sequence": 26,
+        "sequenceSeed": 3066,
+        "index": 2
+      },
+      {
+        "kind": "gograph-error-only",
+        "statement": "SET null.mGWrwaJ1oW = substring((\"pd\"), (2147483647), (1)), null.mGWrwaJ1oW = CASE WHEN (false) THEN (4.243004503701047e-253)  ELSE (-6.927282593914335e+305) END, endNode(null).mGWrwaJ1oW = (1) RETURN  (true) AS rtnZjOdC   LIMIT (6802128799079997361)",
+        "reference": {
+          "columns": [
+            "rtnZjOdC"
+          ],
+          "rows": [
+            "true"
+          ]
+        },
+        "gograph": {
+          "error": "exec: plan init: exec: Eager: drain child: exec: SetProperty \"null\": variable \"null\" not in schema"
+        },
+        "sequence": 27,
+        "sequenceSeed": 3067,
+        "index": 0
+      },
+      {
+        "kind": "gograph-error-only",
+        "statement": "UNWIND null AS y FOREACH ( k211 IN relationships(CASE y WHEN (-1) THEN y   END) | MERGE Pt1c6I = (kZ9fyFco:eCTOgVJumh:eCTOgVJumh{Gk:(4317573695605747154), L0Z0iwyu7X:(-1.9962469002894758e+15), Gk:(7365288853845359225), l_w9:(true)})-[P1X:Tqhg9P2G4]-\u003e(Rx:eCTOgVJumh{JDlB:(\"k\")})\u003c-[bIGZ:Tqhg9P2G4{l:(true)}]-(Rx)\u003c-[:Tqhg9P2G4{Gk:(1), lGl3d:(\"?/Wp\"), BL45vCLSd_:(false), l:(1), fgMa6jAej:(true)}]-(:eCTOgVJumh{Z6QlZpu:(true), Z6QlZpu:(false)})\u003c-[:Tqhg9P2G4{Z6QlZpu:(0)}]-(:eCTOgVJumh:eCTOgVJumh:eCTOgVJumh:eCTOgVJumh)\u003c-[hPwt:DcD{BL45vCLSd_:(false)}]-(:eCTOgVJumh{w:(-5.402848926336468e-106), JDlB:(-2.3054373679517914e+225)})\u003c-[:DcD{BL45vCLSd_:(-1)}]-(lexlXsveQQ:eCTOgVJumh:LNkx4XBzQ:LNkx4XBzQ)-[:DcD]-\u003e(lexlXsveQQ) ON CREATE SET k211 += {BL45vCLSd_:(true), _c:(\"\")}, k211 += {BL45vCLSd_:(\"\")}, k211.JDlB = (1.6562389259181417e+44) ON MATCH SET k211 += {BL45vCLSd_:(true), Z6QlZpu:((\"Z(\") =~ (\"h\")), fYa:(391478846875835732), KFMfad4Fxf:(-1.761043500156956e+300), F9mP:(9223372036854775807)}, k211 += {BL45vCLSd_:(9223372036854775807)}, k211 += {L0Z0iwyu7X:(1), JDlB:(6879011851479441529), HqE:(0)}  ) SET endNode(null).fYa = null.JDlB, null.JDlB = (true), null.BL45vCLSd_ = null.BL45vCLSd_, startNode(null).l_w9 = (9223372036854775807) ",
+        "reference": {},
+        "gograph": {
+          "error": "cypher: translate: cypher: ir: MERGE pattern re-references fresh variable \"Rx\" at a later position in the same pattern (a cyclic pattern) — not supported; split into separate MERGE clauses, e.g. MERGE (Rx) ... MERGE (Rx)-[...]-\u003e(...)"
+        },
+        "sequence": 28,
+        "sequenceSeed": 3068,
+        "index": 0
+      },
+      {
+        "kind": "gograph-hang",
+        "statement": "MATCH (wwAPW:L) WHERE (true) WITH DISTINCT [] AS bQ3 ORDER BY ((false)\u003c[(\"-L\")]) DESC  LIMIT (5740868822830871007) WITH  *  SKIP (5082113194574580866) LIMIT (1) WITH  null AS ANZc ORDER BY (-7.0025277804355e-217) DESC  LIMIT (6705813768372447660) OPTIONAL MATCH (HVhq:L:HP68:L)  WITH  * ORDER BY (null) DESC, HVhq ASC SKIP (1) LIMIT (8268655902057776121) OPTIONAL MATCH (_5RsAMx)-[{aX:(null)}]-(:L:L:a9zvW0_Gg:L:HP68:L:L:L:L:L:HP68:HP68), (:a9zvW0_Gg:HP68{AMpYr2X:(\"\")})  MATCH (:HP68{aX:(9223372036854775807), AMpYr2X:right((\"\"), (1))})-[bF:Oz{aX:(null), aX:(null)}]-\u003e()  MATCH (m7z:L) WHERE (false) DETACH DELETE endNode(bF) ",
+        "reference": {},
+        "gograph": {
+          "error": "neo4jdiff: GoGraph statement ignored its 10s deadline for 20s"
+        },
+        "sequence": 29,
+        "sequenceSeed": 3069,
+        "index": 0
+      },
+      {
+        "kind": "gograph-error-only",
+        "statement": "REMOVE null.aqxCIpCL4V RETURN  (-0.0) AS ZcWItGiO, (-8744687851383614786) AS _uf_Q1tT_   ",
+        "reference": {
+          "columns": [
+            "ZcWItGiO",
+            "_uf_Q1tT_"
+          ],
+          "rows": [
+            "-0.0 | -8744687851383614786"
+          ]
+        },
+        "gograph": {
+          "error": "exec: RemoveProperty \"null\": variable \"null\" not in schema"
+        },
+        "sequence": 31,
+        "sequenceSeed": 3071,
+        "index": 0
+      },
+      {
+        "kind": "gograph-error-only",
+        "statement": "MATCH ({d2jA:toUpper((\"P\")), d2jA:(\"i\"), d2jA:(-1), d2jA:(-7.31894319148569e+49)})  CREATE (:L)\u003c-[:P{d2jA:COUNT { (:L) }, d2jA:(3388701929952777613)}]-(:L{Le9:(((false) OR (null)) OR (null))}), (:L)\u003c-[_MaEccd:P]-(:L)\u003c-[:P{g5:toFloat(null.oPiyH2), ZJaEglOi:(4027807317821311704)}]-(A80sEXFYs:L:L) MERGE (A80sEXFYs)-[:P{ZJaEglOi:(\"\")}]-\u003e(q9:L:L{J5Gkp:(\"\"), pnDa:(222414476615324976), xLFAMox:(true)})\u003c-[lky:P{LEFPgn4:(8900405115330605663)}]-(q9)   ",
+        "prefix": [
+          "RETURN DISTINCT CASE WHEN (false) THEN null   END AS fQpcMZVU, null AS oXGhRKc ORDER BY null ASC, (\"\") DESC, (-2576793299548354922) DESC SKIP (0) "
+        ],
+        "reference": {},
+        "gograph": {
+          "error": "cypher: translate: cypher: ir: MERGE pattern re-references fresh variable \"q9\" at a later position in the same pattern (a cyclic pattern) — not supported; split into separate MERGE clauses, e.g. MERGE (q9) ... MERGE (q9)-[...]-\u003e(...)"
+        },
+        "sequence": 32,
+        "sequenceSeed": 3072,
+        "index": 1
+      },
+      {
+        "kind": "gograph-crash",
+        "statement": "MATCH (:ZAX_) WHERE ((false) AND (null)) OPTIONAL MATCH (:ZAX_:ZAX_:ZAX_:ZAX_:ZAX_:ZAX_:ZAX_)  UNWIND null AS BDlR9MeZr SET BDlR9MeZr:ZAX_:ZAX_:ZAX_:i_ RETURN ((\"\")+((\"F\")+(\"v\"))) AS fTgof6R UNION OPTIONAL MATCH ({hD:(0.0), hD:(1.0), hD:((3.6809980074831533e-94)^(-2.6017150930102393e+299)), hD:(4.9E-324)})\u003c-[b6l91eAlMo*0..]-(:ZAX_:ZAX_:ZAX_{hD:(-0.0), hD:(1)}) WHERE null.i5ePlGhJvm MERGE (:ZAX_:i_:ZAX_{hD:(-4.962664506822796e-91)})-[:f]-\u003e(:ZAX_:ZAX_)-[T:f{v:((-8201914931024210088)%(-1924098620665274516))}]-\u003e(:ZAX_) ON CREATE SET CASE WHEN (false) THEN null WHEN (true) THEN null   END.hD = (true)  RETURN (\"\") AS fTgof6R",
+        "prefix": [
+          "UNWIND null AS NEKxWTz UNWIND nodes(CASE WHEN (false) THEN null   END) AS S2bl DELETE NEKxWTz MERGE (DkTWi5oHcu:w_NIUNEhR:w_NIUNEhR:w_NIUNEhR{SsKUxn4kL:((\"'\")+(\"\"))})  ON MATCH SET S2bl:w_NIUNEhR, S2bl:w_NIUNEhR DELETE NEKxWTz ",
+          "UNWIND [] AS HRaujdS UNWIND [] AS aXhd MATCH (tCH)-[:jBXm|RSeE2V{F8w4:(true), F8w4:(true)}]-\u003e(tnQU:reUF:reUF{F8w4:(0.0)})-[{F8w4:(false)}]-(Vto)  WITH  *   LIMIT (9223372036854775807) WITH  [] AS f ORDER BY (\"o\") , (\"\")  SKIP (7760988890712882793)  SET null.F8w4 = (5727100004497319832) "
+        ],
+        "reference": {
+          "columns": [
+            "fTgof6R"
+          ],
+          "rows": [
+            "''"
+          ]
+        },
+        "gograph": {
+          "error": "fatal error: stack overflow"
+        },
+        "sequence": 33,
+        "sequenceSeed": 3073,
+        "index": 2
+      },
+      {
+        "kind": "gograph-error-only",
+        "statement": "CREATE xfO = (:VgRtO{fosMP0LBYO:0, JG2I8ay:(null), fosMP0LBYO:0}), I = (jZV8eCQNg:VgRtO:dCrs5Wk)-[:fE9u{LgSXOo:(-4.826238303453247e+57), LgSXOo:(-4.417901475717103e+203), VvLc:(9223372036854775807), mUS:(0), DICLuRZD:(\"\")}]-\u003e(jZV8eCQNg)\u003c-[:fE9u]-(:dCrs5Wk:dCrs5Wk:dCrs5Wk{fosMP0LBYO:(\"g\")})-[On:fE9u]-\u003e(jZV8eCQNg)\u003c-[:fE9u]-(iyMRVKfBli:dCrs5Wk)\u003c-[:fE9u]-(d:VgRtO:dCrs5Wk:VgRtO), (:Hbh1F3j17a) ",
+        "prefix": [
+          "CREATE W = (bWAeLoT:dCrs5Wk:dCrs5Wk{g91dHl:(2813244659443346318), cElt8NvaYi:(\"5!5\"), fosMP0LBYO:(9223372036854775807)})-[:fE9u]-\u003e(fDMRAY:dCrs5Wk:dCrs5Wk)\u003c-[:fE9u{g91dHl:(8414956978388167063), aYO1ePGvR:(0)}]-(Rk:VgRtO:dCrs5Wk)\u003c-[:fE9u{gykX:((\"\")+(\"=3\"))}]-(hY2u:dCrs5Wk{fosMP0LBYO:(0), jNw7jX:(3732484451573217771)}) "
+        ],
+        "reference": {},
+        "gograph": {
+          "error": "cypher: parse: unexpected \"On\" at 1:292, expected one of {'CALL', 'YIELD', 'CREATE', 'DELETE', 'DESC', 'DETACH', 'EXISTS', 'MATCH', 'MERGE', 'ON', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'SET', 'SKIP', 'WITH', 'UNION', 'UNWIND', 'AND', 'FOREACH', 'EXPLAIN'}"
+        },
+        "sequence": 34,
+        "sequenceSeed": 3074,
+        "index": 1
+      },
+      {
+        "kind": "columns",
+        "statement": "UNWIND null AS aqokEA5P REMOVE aqokEA5P:tUCYly MERGE (RCTc:io83ReN{WNRuqu6X:(9223372036854775807)})-[HRg8XP_:PZygbE{WNRuqu6X:(\"\")}]-\u003e(:io83ReN)  ON MATCH SET CASE CASE CASE endNode(CASE WHEN (null) THEN null WHEN (false) THEN null  ELSE null END) WHEN (false) THEN endNode(null)   END WHEN (null) THEN aqokEA5P   END WHEN (true) THEN aqokEA5P WHEN (null) THEN endNode(null) WHEN (\"\") THEN aqokEA5P WHEN (-1.4377348703469804e+275) THEN endNode(null) WHEN (811338697960964866) THEN CASE endNode(CASE null WHEN (-0.0) THEN CASE WHEN (true) THEN null WHEN (true) THEN null  ELSE null END   END) WHEN (1.3604336079376023e+241) THEN aqokEA5P   END  ELSE aqokEA5P END.WNRuqu6X = (6212931246006365750) RETURN  * ORDER BY (\"Y0\")  SKIP (0) ",
+        "reference": {
+          "columns": [
+            "HRg8XP_",
+            "RCTc",
+            "aqokEA5P"
+          ]
+        },
+        "gograph": {
+          "columns": [
+            "RCTc",
+            "HRg8XP_",
+            "aqokEA5P"
+          ]
+        },
+        "sequence": 35,
+        "sequenceSeed": 3075,
+        "index": 0
+      },
+      {
+        "kind": "gograph-error-only",
+        "statement": "REMOVE null.aaK ",
+        "reference": {},
+        "gograph": {
+          "error": "exec: RemoveProperty \"null\": variable \"null\" not in schema"
+        },
+        "sequence": 36,
+        "sequenceSeed": 3076,
+        "index": 0
+      },
+      {
+        "kind": "gograph-crash",
+        "statement": "MATCH (VXlMyWv{zhz:(\"\"), zhz:head(null.KfP)}) WHERE (false) MATCH (ow:NNEw{zhz:(3342788621120451644)}) WHERE (false) WITH  *  SKIP (3824073352879733175)  MATCH (:CX76J5{zhz:(false), zhz:(-5.127429969303893e-161), zhz:(null), zhz:(9223372036854775807)})  FOREACH ( Q4cL IN CASE WHEN (null) THEN null   END.S | CREATE ar7cVpkHp = (:NNEw)-[P4GVpQ:jnmqUxo]-\u003e(ru7Pm:CX76J5{Bww1oI8RM:(648507476388036209), zhz:(9223372036854775807)})-[:be0S]-\u003e(ru7Pm)-[:jnmqUxo]-\u003e(:CX76J5:CX76J5)\u003c-[VeLZ:jnmqUxo{zhz:head((([(null), (null), (false), (false)]+startNode(null).r36jXLt)+[CYvY07rL0L IN ([]+([]+VXlMyWv.Vz)) WHERE EXISTS { ({zhz:(-1), zhz:CYvY07rL0L, zhz:(\"\"), zhz:head(null), zhz:(true), zhz:(false)})-[KyzhEPT4h1:jnmqUxo|be0S|jnmqUxo]-\u003e(LBvx)WHERE (true) } | (true)]))}]-(mk8FSbaBo:CX76J5{zhz:(false)})\u003c-[:be0S]-(:CX76J5:NNEw:CX76J5)\u003c-[OQl:jnmqUxo]-(:NNEw{HXL8Tv:(0.0)})\u003c-[:jnmqUxo]-(:NNEw:NNEw:NNEw), Mjpkh96_ = (i6s0P_V:CX76J5) CREATE TL4OjL = (:NNEw), YrqxzegXE = (:CX76J5:CX76J5{eLlaQ2Z6ps:(1)})\u003c-[:jnmqUxo{JrvaYd:(\"\"), zhz:((null)^(null)), zhz:(-4.679563602045181e-51), KqRxFZMt0:(4.691239737264715e+129), zhz:((1.7976931348623157E308)*(1.7976931348623157E308)), zhz:(-1)}]-(:i_z:i_z:CX76J5)-[:oHRptG4RgU]-\u003e(oqdmsy:CX76J5)-[m8:be0S{zhz:(\"F\u003c\")}]-\u003e(hk:NNEw{zhz:(2111078655654253197)})-[BdWLWC:oHRptG4RgU{zhz:last([]), zhz:(true), zhz:P4GVpQ.zhz}]-\u003e(VXlMyWv)-[wp3_W0XBi:jnmqUxo]-\u003e(a:i_z), F0BIhA = (VXlMyWv)\u003c-[G4:jnmqUxo]-(Dy5n9niO:NNEw{NaIZ:(\"gj\")})-[:be0S]-\u003e(Dy5n9niO), (_Y2XMA:NNEw:i_z{NBI:(-0.0), zhz:VeLZ.zhz, TpV9emfC:replace(left((\"m8o|\"), (3636826481079647136)), substring((\"\"), (1186014515)), (\"(E:+eS\")), zhz:((-1.0)/(5.301066560132649e-39)), MD1i8h7:(\"lV\"), zhz:(-8680384025783184387), g:(-1.2974009352031183e+90), zhz:(1), LxyiC0lsd:(\"`\")})-[FNX:NNEw{zhz:(false), p1oPn8N:(\"\")}]-\u003e(pyh:NNEw)\u003c-[obsx6:jnmqUxo]-(VXlMyWv)-[okINMj7YzB:oHRptG4RgU]-\u003e(r2:CX76J5{c:(false), KgKRTs:P4GVpQ.g, Sxg:(49633216190884854)})\u003c-[:oHRptG4RgU]-(ow)\u003c-[:be0S]-(:NNEw:NNEw), (p8SJN23ojg:CX76J5:NNEw{m:(-5.272870324657308e-47), m05kr_:(null)}), (hEC:i_z)  ) SET ow:NNEw:be0S:NNEw CREATE Nzy = (gtyQc:CX76J5{zhz:(true)})\u003c-[:jnmqUxo{usi7hX8:CASE WHEN toBoolean((\"\")) THEN (0) WHEN (false) THEN (1)   END, zhz:(4.9E-324)}]-(PVP3e:CX76J5:NNEw:CX76J5)-[l8UTEX:be0S]-\u003e(:CX76J5{zhz:(8.169583674092781e-94), rL1knCUjv:(\"Wy\"), rL1knCUjv:(\"9% \"), ipCi1:(\"U5cGG\")})\u003c-[E2mMKbch2:be0S{zhz:(3.4563284595783304e+60), Mt1awY87:COUNT { () }}]-(ow)-[:be0S{zhz:(3514814615428341472)}]-\u003e(VXlMyWv) RETURN PVP3e.rL1knCUjv AS p0EuzREu9, (\"|gl\") AS lc5, (\"\") AS _rbKDtimMM, Nzy AS s3sGvn2_72 UNION OPTIONAL MATCH (j:jnmqUxo{zhz:(null), zhz:(null), zhz:j.zhz, zhz:(9223372036854775807)})  OPTIONAL MATCH (:CX76J5), (Ha:CX76J5{ipCi1:(3.0852404252828368e+208), zhz:(false)})-[:jnmqUxo]-\u003e(:CX76J5) WHERE (false) REMOVE Ha:jnmqUxo:NNEw RETURN (\"=\") AS p0EuzREu9, ((\"\")+(\",l\")) AS lc5, (\"\") AS _rbKDtimMM, null AS s3sGvn2_72",
+        "reference": {
+          "error": "Neo4jError: Neo.ClientError.Statement.SyntaxError (floating point number is too large (line 1, column 1131 (offset: 1130))\n\"MATCH (VXlMyWv{zhz:(\"\"), zhz:head(null.KfP)}) WHERE (false) MATCH (ow:NNEw{zhz:(3342788621120451644)}) WHERE (false) WITH  *  SKIP (3824073352879733175)  MATCH (:CX76J5{zhz:(false), zhz:(-5.127429969303893e-161), zhz:(null), zhz:(9223372036854775807)})  FOREACH ( Q4cL IN CASE WHEN (null) THEN null   END.S | CREATE ar7cVpkHp = (:NNEw)-[P4GVpQ:jnmqUxo]-\u003e(ru7Pm:CX76J5{Bww1oI8RM:(648507476388036209), zhz:(9223372036854775807)})-[:be0S]-\u003e(ru7Pm)-[:jnmqUxo]-\u003e(:CX76J5:CX76J5)\u003c-[VeLZ:jnmqUxo{zhz:head((([(null), (null), (false), (false)]+startNode(null).r36jXLt)+[CYvY07rL0L IN ([]+([]+VXlMyWv.Vz)) WHERE EXISTS { ({zhz:(-1), zhz:CYvY07rL0L, zhz:(\"\"), zhz:head(null), zhz:(true), zhz:(false)})-[KyzhEPT4h1:jnmqUxo|be0S|jnmqUxo]-\u003e(LBvx)WHERE (true) } | (true)]))}]-(mk8FSbaBo:CX76J5{zhz:(false)})\u003c-[:be0S]-(:CX76J5:NNEw:CX76J5)\u003c-[OQl:jnmqUxo]-(:NNEw{HXL8Tv:(0.0)})\u003c-[:jnmqUxo]-(:NNEw:NNEw:NNEw), Mjpkh96_ = (i6s0P_V:CX76J5) CREATE TL4OjL = (:NNEw), YrqxzegXE = (:CX76J5:CX76J5{eLlaQ2Z6ps:(1)})\u003c-[:jnmqUxo{JrvaYd:(\"\"), zhz:((null)^(null)), zhz:(-4.679563602045181e-51), KqRxFZMt0:(4.691239737264715e+129), zhz:((1.7976931348623157E308)*(1.7976931348623157E308)), zhz:(-1)}]-(:i_z:i_z:CX76J5)-[:oHRptG4RgU]-\u003e(oqdmsy:CX76J5)-[m8:be0S{zhz:(\"F\u003c\")}]-\u003e(hk:NNEw{zhz:(2111078655654253197)})-[BdWLWC:oHRptG4RgU{zhz:last([]), zhz:(true), zhz:P4GVpQ.zhz}]-\u003e(VXlMyWv)-[wp3_W0XBi:jnmqUxo]-\u003e(a:i_z), F0BIhA = (VXlMyWv)\u003c-[G4:jnmqUxo]-(Dy5n9niO:NNEw{NaIZ:(\"gj\")})-[:be0S]-\u003e(Dy5n9niO), (_Y2XMA:NNEw:i_z{NBI:(-0.0), zhz:VeLZ.zhz, TpV9emfC:replace(left((\"m8o|\"), (3636826481079647136)), substring((\"\"), (1186014515)), (\"(E:+eS\")), zhz:((-1.0)/(5.301066560132649e-39)), MD1i8h7:(\"lV\"), zhz:(-8680384025783184387), g:(-1.2974009352031183e+90), zhz:(1), LxyiC0lsd:(\"`\")})-[FNX:NNEw{zhz:(false), p1oPn8N:(\"\")}]-\u003e(pyh:NNEw)\u003c-[obsx6:jnmqUxo]-(VXlMyWv)-[okINMj7YzB:oHRptG4RgU]-\u003e(r2:CX76J5{c:(false), KgKRTs:P4GVpQ.g, Sxg:(49633216190884854)})\u003c-[:oHRptG4RgU]-(ow)\u003c-[:be0S]-(:NNEw:NNEw), (p8SJN23ojg:CX76J5:NNEw{m:(-5.272870324657308e-47), m05kr_:(null)}), (hEC:i_z)  ) SET ow:NNEw:be0S:NNEw CREATE Nzy = (gtyQc:CX76J5{zhz:(true)})\u003c-[:jnmqUxo{usi7hX8:CASE WHEN toBoolean((\"\")) THEN (0) WHEN (false) THEN (1)   END, zhz:(4.9E-324)}]-(PVP3e:CX76J5:NNEw:CX76J5)-[l8UTEX:be0S]-\u003e(:CX76J5{zhz:(8.169583674092781e-94), rL1knCUjv:(\"Wy\"), rL1knCUjv:(\"9% \"), ipCi1:(\"U5cGG\")})\u003c-[E2mMKbch2:be0S{zhz:(3.4563284595783304e+60), Mt1awY87:COUNT { () }}]-(ow)-[:be0S{zhz:(3514814615428341472)}]-\u003e(VXlMyWv) RETURN PVP3e.rL1knCUjv AS p0EuzREu9, (\"|gl\") AS lc5, (\"\") AS _rbKDtimMM, Nzy AS s3sGvn2_72 UNION OPTIONAL MATCH (j:jnmqUxo{zhz:(null), zhz:(null), zhz:j.zhz, zhz:(9223372036854775807)})  OPTIONAL MATCH (:CX76J5), (Ha:CX76J5{ipCi1:(3.0852404252828368e+208), zhz:(false)})-[:jnmqUxo]-\u003e(:CX76J5) WHERE (false) REMOVE Ha:jnmqUxo:NNEw RETURN (\"=\") AS p0EuzREu9, ((\"\")+(\",l\")) AS lc5, (\"\") AS _rbKDtimMM, null AS s3sGvn2_72\"\n                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           ^)"
+        },
+        "gograph": {
+          "error": "fatal error: stack overflow"
+        },
+        "sequence": 37,
+        "sequenceSeed": 3077,
+        "index": 0
+      },
+      {
+        "kind": "gograph-error-only",
+        "statement": "CREATE b87LYE0R = (:yJWjgErGJ)\u003c-[:jbS]-(Blp5vmPqVi:osSS4:dxe7vH91tC)\u003c-[:jbS{vkTPY:toLower((\"\")), N7M:(1.0)}]-(Blp5vmPqVi)-[TdXjbGThN:jbS]-\u003e(JGt3NZ9J:xJ)\u003c-[GODK:jbS]-(:Esgg2e:xJ)-[:jbS]-\u003e(Blp5vmPqVi) SET CASE WHEN CASE startNode(GODK) WHEN (true) THEN Blp5vmPqVi   END.v_xrftH THEN TdXjbGThN   END.vkTPY = (false) REMOVE Blp5vmPqVi:Esgg2e, Blp5vmPqVi:dxe7vH91tC, Blp5vmPqVi:yJWjgErGJ:osSS4:xJ ",
+        "prefix": [
+          "DETACH DELETE null RETURN DISTINCT (1537694884603112641) AS umXd7I578n  SKIP (6477774285740892449) LIMIT (1)"
+        ],
+        "reference": {},
+        "gograph": {
+          "error": "exec: SetProperty \"CASE WHEN CASE startNode(GODK) WHEN true THEN Blp5vmPqVi END.v_xrftH THEN TdXjbGThN END\": variable \"CASE WHEN CASE startNode(GODK) WHEN true THEN Blp5vmPqVi END.v_xrftH THEN TdXjbGThN END\" not in schema"
+        },
+        "sequence": 38,
+        "sequenceSeed": 3078,
+        "index": 1
+      },
+      {
+        "kind": "gograph-error-only",
+        "statement": "WITH DISTINCT null AS WAL  SKIP (8234631063933571505)  MATCH () WHERE (false) UNWIND [n IN [abs((-2314667943854728719)), null.YNh] WHERE any(WKN9U32y IN null WHERE ((false)\u003e=null)) | (0)] AS fgVNesGr OPTIONAL MATCH ({D3oJvsA:(true), D3oJvsA:(\",f\")}) WHERE (null) MERGE (qEy58:DEwobm3{Zz:(-1)})\u003c-[:zVE]-(Dx4E5En:DEwobm3:DEwobm3{rTlMu:(1), D3oJvsA:(false)})-[:zVE{i0PBh:asin((2.0289657496379308e+267)), tW2sb:(6772327090872417701)}]-\u003e(:DEwobm3:DEwobm3{D3oJvsA:(4900014257370944495), rTlMu:(5101606908479744697), Dxuxec:(-6591442556233346815)})\u003c-[:zVE{dCRTf:(1589083875918550685), i0PBh:(-4.9E-324)}]-(:DEwobm3:DEwobm3{ogO:(-3766632111294283577)})-[tbhhTZan:zVE]-\u003e(Dx4E5En)\u003c-[Yc:zVE]-(Dx4E5En)-[yi7Ot:zVE{Zz:(-4.9E-324)}]-\u003e(qEy58) ON CREATE SET startNode(CASE null WHEN (3.4312623870971483e+258) THEN null  ELSE null END).Zz = (1.0)  ",
+        "reference": {},
+        "gograph": {
+          "error": "cypher: translate: cypher: ir: MERGE pattern re-references fresh variable \"Dx4E5En\" at a later position in the same pattern (a cyclic pattern) — not supported; split into separate MERGE clauses, e.g. MERGE (Dx4E5En) ... MERGE (Dx4E5En)-[...]-\u003e(...)"
+        },
+        "sequence": 39,
+        "sequenceSeed": 3079,
+        "index": 0
+      },
+      {
+        "kind": "gograph-error-only",
+        "statement": "UNWIND null AS FzLsz UNWIND null AS PFDS06d OPTIONAL MATCH (:Yos:Yos), (:Yos{LFH:(\"\")})  MATCH ({LFH:(\"\"), LFH:(null), LFH:(1)}) WHERE (false) UNWIND null AS QQmqH1 CREATE (y4mnxFeJ:vZz7tMBKv:Yos:vZz7tMBKv:vZz7tMBKv{LFH:(\"\"), LFH:(\"\")})\u003c-[ankzoZt:tBAAhkic]-(y4mnxFeJ)-[:tBAAhkic]-\u003e(y4mnxFeJ)-[f7ksve:Yos]-\u003e(y4mnxFeJ), KAtk2tmhIg = (y4mnxFeJ)-[:tBAAhkic{u:(-1.0)}]-\u003e(:vZz7tMBKv{Oe46kzts:(null), zFAp:(\"\"), zcqcmm:sign((7280937291573677287)), LFH:(1.0884584547971266e+210), DT18gx:(9223372036854775807)})\u003c-[IpKQnzp:veTzpaMV0f]-(y4mnxFeJ) REMOVE PFDS06d.Oe46kzts DETACH DELETE y4mnxFeJ CREATE jC7gt = (y4mnxFeJ)\u003c-[:tBAAhkic{LFH:(\"\")}]-(y4mnxFeJ) ",
+        "reference": {},
+        "gograph": {
+          "error": "cypher: SyntaxError.InvalidArgumentType: scope error at 1:464 [INVALID_ARGUMENT_TYPE]: operator \".\" expects Boolean operands, got non-graph literal"
+        },
+        "sequence": 40,
+        "sequenceSeed": 3080,
+        "index": 0
+      },
+      {
+        "kind": "columns",
+        "statement": "WITH  *   LIMIT (3339792623095129810) DETACH DELETE null CREATE Br = (:gRojjqvz), (ATeIwjy:gRojjqvz:N7{YkuoorGB:(8885574439786863704), PRkUxUwPBi:(-8.62213399866779e+76), XLFrnHJAa:(startNode(null).XLFrnHJAa+(\"\")), YkuoorGB:(null), YkuoorGB:null.YkuoorGB})\u003c-[Z:teLEGw0jm{VcF:(null)}]-(ATeIwjy)-[C0y:teLEGw0jm]-\u003e(ATeIwjy), (WEZG2cRg:N7:N7{N0j5HI:(null), N0j5HI:(3.8416054351686455e-75), wq5f:(9223372036854775807)})\u003c-[VBBLHkT_B:teLEGw0jm]-(uHOheo4J_:N7:kPo:kPo:kPo{wq5f:(null), YkuoorGB:(1), IIdO493pxx:COUNT { ()WHERE (false) }, m7:abs((0)), _qVmFkt:(\"B5\"), eCyLA5dAfD:abs((-1577958891004434500)), _qVmFkt:((\" )\")+(\"?\")), N0j5HI:(2.620717123976468e-115), eWnS2Va6q9:(7217139194928875356), VcF:(4619478578737530377), YkuoorGB:(\"(K\"), y6y8D3KzJ:(6628933035032398654)}), (uHOheo4J_)\u003c-[ARSHV:teLEGw0jm{eWnS2Va6q9:(\"a\")}]-(ATeIwjy) CREATE WfH = (:gRojjqvz:N7:gRojjqvz:N7:kPo:gRojjqvz:kPo:xTonwrg02{BwPUdKGls:(1380739901648876827)})\u003c-[z8UfeY7UO:teLEGw0jm]-(:gRojjqvz:gRojjqvz{b51AWk3n:(2178682807792057960), Q:(false)}) MERGE n5tOCLHdDt = (uHOheo4J_)-[ReZhgrny4:teLEGw0jm{CS:(1.7976931348623157E308)}]-\u003e(WEZG2cRg) ON CREATE SET Z.m7 = (-1.7976931348623157E308)  RETURN  * ORDER BY (null) DESC SKIP (1) ",
+        "prefix": [
+          "RETURN  null AS rRxJvH, (false) AS AfR005, (true) AS iCkV33VOxs, (\"\") AS bjG_y, (\"9GQ\") AS t, (2286960301713378366) AS dO_n   "
+        ],
+        "reference": {
+          "columns": [
+            "  UNNAMED0",
+            "ARSHV",
+            "ATeIwjy",
+            "Br",
+            "C0y",
+            "ReZhgrny4",
+            "VBBLHkT_B",
+            "WEZG2cRg",
+            "WfH",
+            "Z",
+            "n5tOCLHdDt",
+            "uHOheo4J_",
+            "z8UfeY7UO"
+          ]
+        },
+        "gograph": {
+          "columns": [
+            "n5tOCLHdDt",
+            "ReZhgrny4",
+            "z8UfeY7UO",
+            "__anon_2",
+            "__anon_1",
+            "ARSHV",
+            "VBBLHkT_B",
+            "uHOheo4J_",
+            "WEZG2cRg",
+            "C0y",
+            "Z",
+            "ATeIwjy",
+            "__anon_0",
+            "null"
+          ]
+        },
+        "sequence": 41,
+        "sequenceSeed": 3081,
+        "index": 1
+      },
+      {
+        "kind": "gograph-error-only",
+        "statement": "SET null.rBmkXOuti = (\"z\") ",
+        "prefix": [
+          "UNWIND null AS H33t3p4Hd3 UNWIND null AS BBxQWKl37f OPTIONAL MATCH (:Isy8A1)\u003c-[q8oSDBh1]-(CYd8dHcX9t:ZJ{Xlc:(false), Xlc:(true)})  CREATE (N8cP3fJ3V:Isy8A1{Xlc:(true), E:(\"\")}) ",
+          "WITH  sin(null.EcN) AS OKXGL00 ORDER BY null ASC SKIP (9223372036854775807)  UNWIND null AS fYsLc4 OPTIONAL MATCH (lQB)-[GNKa{X41jES:(9223372036854775807)}]-\u003e(zdYNH9XklT)-[:t6MzXp89S]-(aMcH4ecT)\u003c-[]-(A7)-[zLVStFx3jN*..9{X41jES:(\"\")}]-(:JF1O:JF1O{X41jES:(\"T\u0026u9x\")})\u003c-[LTEqBu:t6MzXp89S|sZxfYinM]-({X41jES:fYsLc4, X41jES:(\"1$p\")})  MATCH (:JF1O:PAr7{X41jES:(-1)}) WHERE (true) UNWIND [] AS HnWFL UNWIND [(-1), (9223372036854775807)] AS iTVZ8E WITH DISTINCT startNode(LTEqBu) AS DBPE9VU3hX, null AS JEx2QKH  SKIP (6050540103098736423) LIMIT (1) OPTIONAL MATCH (:PAr7:PAr7), (WU5LiqsE_:PAr7:PAr7:JF1O:JF1O:JF1O:PAr7)  MATCH (fEB6RtSpo0)  FOREACH ( Z7GGWFQiV IN null | DETACH DELETE WU5LiqsE_ DETACH DELETE null DETACH DELETE fEB6RtSpo0  ) RETURN DISTINCT (null) AS kdMio83, ((false) XOR (false)) AS M8O91Ne, fEB6RtSpo0 AS Oa6AGpO ORDER BY fEB6RtSpo0 ASC, (-0.0) DESC SKIP (9223372036854775807) ",
+          "UNWIND null AS oqr_W CREATE (kWI:vWFaDP6:vWFaDP6:vWFaDP6:vWFaDP6:vWFaDP6:vWFaDP6:vWFaDP6:vWFaDP6:vWFaDP6{RD:(\"#\"), ygopmH:(9223372036854775807)})\u003c-[Kg:Y0fJAj_HS]-(kWI)-[nx8KG:Y0fJAj_HS]-\u003e(:vWFaDP6:vWFaDP6:vWFaDP6:vWFaDP6)-[:Y0fJAj_HS]-\u003e(kWI)-[:Y0fJAj_HS{zJ:null.zJ, qXFCbW:(1), zJ:(1), zJ:(0.0)}]-\u003e(kWI)-[iVxsB1qQZH:Y0fJAj_HS]-\u003e(ujyL:vWFaDP6:vWFaDP6{zJ:(-3566310731757772926)})-[:Y0fJAj_HS]-\u003e(:vWFaDP6:vWFaDP6:vWFaDP6{u1fq3:(null), zJ:(3.542538394438179e+84)}) "
+        ],
+        "reference": {},
+        "gograph": {
+          "error": "exec: SetProperty \"null\": variable \"null\" not in schema"
+        },
+        "sequence": 42,
+        "sequenceSeed": 3082,
+        "index": 3
+      },
+      {
+        "kind": "gograph-error-only",
+        "statement": "REMOVE CASE null WHEN (\"\") THEN null WHEN (536545969060622689) THEN null WHEN (-1.818918231209145e-184) THEN CASE null WHEN toLower((\"kz\")) THEN null  ELSE null END   END.DUshKuIH SET null.DUshKuIH = ((1)/(9223372036854775807)), startNode(null).DUshKuIH = (\"0j\"), null.DUshKuIH = COUNT { (Cf50h:m{DUshKuIH:(true)}) } RETURN  properties(endNode(null)) AS utLnu8, (-1) AS KODvC ORDER BY ((\"\")+(\"o\")) DESC  ",
+        "reference": {
+          "columns": [
+            "utLnu8",
+            "KODvC"
+          ],
+          "rows": [
+            "null | -1"
+          ]
+        },
+        "gograph": {
+          "error": "exec: RemoveProperty \"CASE null WHEN '' THEN null WHEN 536545969060622689 THEN null WHEN -0.0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001818918231209145 THEN CASE null WHEN toLower('kz') THEN null ELSE null END END\": variable \"CASE null WHEN '' THEN null WHEN 536545969060622689 THEN null WHEN -0.0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001818918231209145 THEN CASE null WHEN toLower('kz') THEN null ELSE null END END\" not in schema"
+        },
+        "sequence": 43,
+        "sequenceSeed": 3083,
+        "index": 0
+      },
+      {
+        "kind": "reference-error-only",
+        "statement": "MATCH (C:rciY2In:_bieR20mP:WbAiU8Lz:_bieR20mP:WbAiU8Lz:rciY2In:_bieR20mP:WbAiU8Lz)-[:q7T|T9|q7T{qJJqk388:\"^\"}]-(MtDk)\u003c-[S1lGpFv:q7T{qJJqk388:\"^\"}]-(Bqe) WHERE (false) UNWIND null AS Br6waUTTs WITH DISTINCT null AS xkXZR ORDER BY (2224388437106969946) DESC, null.qJJqk388  SKIP (9030017733646383436)  UNWIND null AS H6u0ea2 OPTIONAL MATCH (KP) WHERE (null) WITH  (6.151790635202011e-206) AS jEiE5Q3eHa, startNode(H6u0ea2) AS XIXc4  SKIP (5465777835613833047) LIMIT (4716839417055186265) REMOVE null.qJJqk388, CASE WHEN (null) THEN null  ELSE null END.qJJqk388, null.qJJqk388 ",
+        "prefix": [
+          "WITH  [biZd0N34zJ IN null WHERE (null) | (0)] AS O ORDER BY CASE WHEN null.Otdx5lSH THEN null WHEN toBoolean((\"\")) THEN null   END.RcsWJhP ASC, null ASC  LIMIT (1) CREATE (F4ndh:rciY2In:rciY2In:rciY2In{Mjb8:(1080340003750177883)})-[zbn:q7T{qJJqk388:(-1083125581580722995)}]-\u003e(F4ndh)-[:q7T]-\u003e(kA4:rciY2In{qJJqk388:(\"4\"), qJJqk388:(\"^\")}) DETACH DELETE zbn "
+        ],
+        "reference": {
+          "error": "Neo4jError: Neo.ClientError.Statement.ArithmeticError (long overflow)"
+        },
+        "gograph": {},
+        "sequence": 44,
+        "sequenceSeed": 3084,
+        "index": 1
+      },
+      {
+        "kind": "reference-error-only",
+        "statement": "WITH  null AS NM0xZ ORDER BY (false) DESC SKIP (8754987241392464331) LIMIT (7917852733329420708) MATCH (XWDCk:GU) WHERE (true) WITH DISTINCT *   LIMIT (9223372036854775807) UNWIND null AS zHqBGH4Epz WITH  *   LIMIT (9223372036854775807) UNWIND null AS sKH8SC WITH  * ORDER BY zHqBGH4Epz  SKIP (1327334716504323192) LIMIT (1) WITH DISTINCT [hlnQ IN [(\"z\u0026\")] WHERE (true) | (\"6\")] AS NT ORDER BY (1.0) ASC, ((-2.518051415785866e-73)/(-4.9E-324)) DESC   UNWIND ([ce7d0x IN null  | (true)]+endNode(null).YWHwV) AS iBdPgJs WITH DISTINCT * ORDER BY (\"\") DESC, (1) ASC SKIP (1)  WITH DISTINCT [] AS ZrL, [(false), ((\"\") =~ (((\"\")+(\"W\"))+(\"\")))] AS Z0pkXXCOZH, (-5574024278288486402) AS SbeXAj ORDER BY (9223372036854775807) ASC SKIP (5353669679578844035)  UNWIND [] AS JgS3 OPTIONAL MATCH (mt{mO2MbKrc:-1, FIhYVPkiIN:-0.0, SCMJe7I9F:-5e-324})  WITH DISTINCT (null) AS sQ9rGVjs, (0) AS HnST  SKIP (9223372036854775807)  WITH DISTINCT [null, null] AS CMo, null AS umiJC9fWA7  SKIP (3211816318354748883) LIMIT (202320223026553080) RETURN DISTINCT (8.826977398623189e+218) AS HKsd, (\"\") AS rwjsj6Ox, (8093835959568817724) AS BlB, (\"O\") AS JaUw6FbbF, (2363099947506516407) AS fko3YP, (4.9E-324) AS gpWCXK_IUp, (1.6580001587194847e-259) AS adWnhQ ORDER BY (-120.42630306317558) ASC SKIP (0) LIMIT (0)",
+        "prefix": [
+          "FOREACH ( qoaFHN4 IN [size([]), (null), (8602956186230631560), (1), (8923598760871280318)] | CREATE LdmBUBon2Z = (C9RJCE:GU:GU), (:GU)-[l2yeR8_GT:O]-\u003e(MRZhqPIZ:GU:GU{SCMJe7I9F:(-4.9E-324)})-[Lo:O{FIhYVPkiIN:(-0.0)}]-\u003e(MRZhqPIZ)\u003c-[:IxLD]-(C9RJCE)\u003c-[MXx49c:IxLD{mO2MbKrc:(-1)}]-(C9RJCE)  ) RETURN DISTINCT null AS OMtqC5  SKIP (1) LIMIT (1)"
+        ],
+        "reference": {
+          "error": "Neo4jError: Neo.ClientError.Statement.ArithmeticError (long overflow)"
+        },
+        "gograph": {
+          "columns": [
+            "HKsd",
+            "rwjsj6Ox",
+            "BlB",
+            "JaUw6FbbF",
+            "fko3YP",
+            "gpWCXK_IUp",
+            "adWnhQ"
+          ]
+        },
+        "sequence": 45,
+        "sequenceSeed": 3085,
+        "index": 1
+      },
+      {
+        "kind": "gograph-error-only",
+        "statement": "SET null.EZcUsFE7w = (-1.7976931348623157E308), CASE null WHEN (-1.0) THEN null WHEN ((\".J.\")+(\"\")) THEN null   END.Juf = (1.7158602677560358e-217), null.NQzXJMfHf1 = COUNT { WITH DISTINCT [null] AS gjBeX, null AS QiBDb92 MATCH () WHERE ((false) XOR (false)) RETURN null AS Gq  } ",
+        "prefix": [
+          "UNWIND null AS o OPTIONAL MATCH (:oOyAY046:oOyAY046:oOyAY046:oOyAY046:I2W64M:oOyAY046:I2W64M:I2W64M:I2W64M:oOyAY046:I2W64M:oOyAY046) WHERE (true) MATCH (McG5TqLGGo{pzuFwT:toFloat((null))})  OPTIONAL MATCH (RUDHbmFNo{pzuFwT:(null), pzuFwT:(null)}) WHERE (true) DELETE null REMOVE McG5TqLGGo:GQ1ZM1xW:I2W64M:oOyAY046, McG5TqLGGo:oOyAY046, RUDHbmFNo:I2W64M:oOyAY046:oOyAY046:GQ1ZM1xW:GQ1ZM1xW:I2W64M:I2W64M:Ra:oOyAY046:I2W64M:jFNgchMO3j:oOyAY046:I2W64M:jFNgchMO3j:oOyAY046 "
+        ],
+        "reference": {},
+        "gograph": {
+          "error": "exec: SetProperty \"null\": variable \"null\" not in schema"
+        },
+        "sequence": 46,
+        "sequenceSeed": 3086,
+        "index": 1
+      },
+      {
+        "kind": "gograph-error-only",
+        "statement": "UNWIND [(\"\u003e;,9b\")] AS IUBVZm CREATE (:W)\u003c-[:sEwTG25r{YSSmTAe:(0), YSSmTAe:(-1)}]-(:W{QhcrHEVC:(4270304996769077661)}), (DAPcSRXK:W)\u003c-[:W{QhcrHEVC:(9223372036854775807)}]-(DAPcSRXK)\u003c-[s3:W]-(C:W:W:W)-[Ytr:W]-\u003e(Q:W:W:W{QhcrHEVC:(1)})-[:sEwTG25r{u:(\"\")}]-\u003e(C)-[nX:sEwTG25r{cOiBE:(3111817082729482009), Ns:(0.0)}]-\u003e(:W:W:W{aKA:(\"CsR\")})\u003c-[Sy:sEwTG25r{_g:(\"M\"), WjEfSe:(4754381011234136951), V4x7dQVB:((\"\")+(\"QU\")), tqFn:(6134005048607114179)}]-(Q), (_zXc:W)\u003c-[:sEwTG25r]-(R5WQztF5:W:W{QhcrHEVC:(\"Pq\")})\u003c-[:sEwTG25r]-(C)-[aLuSthxu:sEwTG25r]-\u003e(C)-[:sEwTG25r]-\u003e(R5WQztF5), GE3h = (R5WQztF5)-[TDLWQ:sEwTG25r{PDvpMLxw6n:(0), dbyQu9qM6:(1)}]-\u003e(g6j2m:sEwTG25r:W:W{OxHMnZxl:(-8185624684907973949), tqFn:(4.9436616382179964e-45)})-[:sEwTG25r{cOiBE:(9223372036854775807)}]-\u003e(_zXc)\u003c-[:sEwTG25r]-(g6j2m)-[jdzAfh:Ym82o4{WjEfSe:(false)}]-\u003e(Whz:W:W{tqFn:(0)})-[b3r6nusV:c0jUSN2W{tqFn:(0)}]-\u003e(:W:W:W{QhcrHEVC:null._g})-[:sEwTG25r{QhcrHEVC:(9175738542677516083), den2ftN:(6072551003515479993)}]-\u003e(_zXc), kOhszq = (_:W{tqFn:(3.0830935917935526e-124)}), (geYi:W:c0jUSN2W:W:W), yP9X = (:W{IKByzELeD3:null.AnYC1gxC6})\u003c-[mtkUd4:c0jUSN2W{QhcrHEVC:((\"\")+(\"6p\"))}]-(M4GtaAW9:W{xhoIh8yW:(0)})\u003c-[JkF:c0jUSN2W]-(N:W{mSpUS4m:(null), AAzMox6Xuh:((9.31318224654937e+303)^(-1.0)), uY:(\"k\"), L6feB49Z:(\"i\")})\u003c-[mqaZfwbQ:rF5]-(zWGP:W{k4:toUpper((\"3\")), F2Mxl:(((0.0)/(2.373255836030988e+76))\u003c[(5549615606417932584), null.IKByzELeD3, (null)]), F2Mxl:(-5.975916458519269e-112)}), (_)-[b:Ym82o4]-\u003e(:r0gCTI{aKA:(6883943655954514315), pXeF:(9223372036854775807), tqFn:(6.585326346741459e+212)}), (:W:W:sEwTG25r{Ns:null.cOiBE, WjEfSe:(2.279689067136e-254)})-[:S4msigQDM{hW:(1.5903312694229022e+230), aKA:IUBVZm}]-\u003e(:r0gCTI)-[:sEwTG25r{QhcrHEVC:(\"\"), XpLz:(1.0)}]-\u003e(e5qhNL1hbQ:r0gCTI:r0gCTI:r0gCTI)-[IuJc:c0jUSN2W{cm:(\"y\"), den2ftN:(\"$\"), dbyQu9qM6:((\"T\") STARTS WITH (\"\")), dnubjPLf:(2.1677294276909108e-17), dbyQu9qM6:(-1.0), M1QZfwLXKz:toFloat(IUBVZm)}]-\u003e(_), (ViQEo_:W) ",
+        "reference": {},
+        "gograph": {
+          "error": "cypher: parse: unexpected \"-124\" at 1:1022, expected one of {'CALL', 'YIELD', 'CREATE', 'DELETE', 'DESC', 'DETACH', 'EXISTS', 'MATCH', 'MERGE', 'ON', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'SET', 'SKIP', 'WITH', 'UNION', 'UNWIND', 'AND', 'FOREACH', 'EXPLAIN'}"
+        },
+        "sequence": 47,
+        "sequenceSeed": 3087,
+        "index": 0
+      },
+      {
+        "kind": "gograph-crash",
+        "statement": "RETURN (-5051791364773750298) AS Vf1cQHwLej, (-5006704371431117856) AS Yr0gFbf0pa, ((\"\")+(\"\")) AS c, (false) AS YKkQnkiMH, null.hJs_9oFu AS e2lUA, null AS ntZ UNION REMOVE null.ruk8, null.dZ0cMYRq0, endNode(null).dZ0cMYRq0, null.dZ0cMYRq0, null.dZ0cMYRq0 RETURN (null) AS Vf1cQHwLej, (1) AS Yr0gFbf0pa, (\"%\") AS c, (true) AS YKkQnkiMH, (null) AS e2lUA, null AS ntZ",
+        "prefix": [
+          "UNWIND [Bhtzx IN null.PoItGvaF WHERE (true) | (-1.99329808221178e-273)] AS b7xxIyP WITH  * ORDER BY null.rF14AoJ_ , (false) ASC SKIP (8602800124306693624)  RETURN (1) AS foyls UNION ALL OPTIONAL MATCH ({j_9l:(620603005533263281)}) WHERE null.ZzZHoO_VGF OPTIONAL MATCH ({j_9l:(-7989786699026026790)})  RETURN (1) AS foyls",
+          "WITH  null AS RhunF   LIMIT (3836654826983959470) DELETE null "
+        ],
+        "reference": {
+          "columns": [
+            "Vf1cQHwLej",
+            "Yr0gFbf0pa",
+            "c",
+            "YKkQnkiMH",
+            "e2lUA",
+            "ntZ"
+          ],
+          "rows": [
+            "-5051791364773750298 | -5006704371431117856 | '' | false | null | null",
+            "null | 1 | '%' | true | null | null"
+          ]
+        },
+        "gograph": {
+          "error": "fatal error: stack overflow"
+        },
+        "sequence": 48,
+        "sequenceSeed": 3088,
+        "index": 2
+      },
+      {
+        "kind": "gograph-error-only",
+        "statement": "WITH  * ORDER BY null ASC, (1.0) , (\"0T+\") DESC  LIMIT (0) UNWIND [(6694562514263346275), (1)] AS _8TmZfl9A WITH DISTINCT null AS cXaBjEJWh, (4349382081748583727) AS Qweo8PU0f, [(1.3945045569720411e-152), (-1.1430361107374802e-234)] AS qitdQo, [(1), (null)] AS qO84JVc ORDER BY (false) ASC SKIP (0) LIMIT (0) OPTIONAL MATCH (zW0bC5hLNB), (sdDBoTD:pIgHfMyMM{RI:((null) XOR (true)), g8pB:false, g8pB:head(null), tax:(-1)})  OPTIONAL MATCH () WHERE (true) OPTIONAL MATCH ()  FOREACH ( w IN null | MERGE (:pIgHfMyMM:pIgHfMyMM{b:(\"\"), yKg4Jr:(-1)})\u003c-[h:JTt]-(e:pIgHfMyMM:pIgHfMyMM{mCKnLoM564:\"=j=+=\"})-[te7FJXXcI:l9yC{mCKnLoM564:\"=j=+=\"}]-\u003e(O:pIgHfMyMM)\u003c-[TfZUrJ:l9yC{HrI1Sw:\"\", UUeITZX:(0)}]-(:pIgHfMyMM:pIgHfMyMM:pIgHfMyMM:pIgHfMyMM:pIgHfMyMM:pIgHfMyMM:RAah1:h7NO)\u003c-[:JTt{g8pB:(-2.9574442475658154e+227), RQwlvXV:(\"\")}]-(O)-[:zZdH]-\u003e(:pIgHfMyMM:pIgHfMyMM{oC:(5.938019378563292e+276), g8pB:((-6.436066941358862e-251)%(-3.743154982610608e+89))}) ON CREATE SET sdDBoTD += {oC:(1.5639098082633847e+246), Leq2K:(-6.444226605681994e-16), mCKnLoM564:(2398479245631524085)}, sdDBoTD = {wjTa:-0.0}, null.RQwlvXV = (\"\"), null.mCKnLoM564 = ((null)*(null)) ON MATCH SET zW0bC5hLNB = {RQwlvXV:(1)}  ) ",
+        "prefix": [
+          "WITH  *    WITH DISTINCT * ORDER BY (0.0) DESC SKIP (0) LIMIT (7987625481444122798) CREATE (E:pIgHfMyMM:pIgHfMyMM{wjTa:(-0.0), tax:(\"9UA\"), mCKnLoM564:(\"\u0026o\"), RQwlvXV:(-2693966884839718675)})\u003c-[Mpl2:RAah1{HrI1Sw:(\"\"), B:startNode(null).B}]-(E)\u003c-[xuUE5xel:RAah1{tax:(null)}]-(Z2g:pIgHfMyMM:pIgHfMyMM:pIgHfMyMM:pIgHfMyMM:pIgHfMyMM)\u003c-[:RAah1{TjKuSrSI:(true), _REh:(false)}]-(Z2g), (QU8q1SBT:pIgHfMyMM:pIgHfMyMM:pIgHfMyMM)-[:pIgHfMyMM{kVewGvlCne:(-1), wjTa:(null), S3RaC:(null), g8pB:toBoolean((false)), RQwlvXV:(true)}]-\u003e(G9TDC0:pIgHfMyMM)-[jkjA6lRwC:RAah1{S3RaC:null.RQwlvXV}]-\u003e(iyRdq:pIgHfMyMM:pIgHfMyMM), U0BfhiT = (E)\u003c-[:pIgHfMyMM{tax:null.mCKnLoM564}]-(R7fkwwXPq:pIgHfMyMM{mCKnLoM564:replace((\"j+\"), (\"\"), (\"=\")), TDAgILJ:((\"\")+(\"\"))})-[lshyk:RAah1]-\u003e(E), fPJAb0 = (QU8q1SBT)-[DhYNzHiW:l9yC]-\u003e(QU8q1SBT)\u003c-[:RAah1{V5X:((\"\")+(\"\")), U:(NOT (null))}]-(ox7cupHK50:pIgHfMyMM{PkUIbS:(-1)}) "
+        ],
+        "reference": {},
+        "gograph": {
+          "error": "cypher: translate: cypher: ir: MERGE pattern re-references fresh variable \"O\" at a later position in the same pattern (a cyclic pattern) — not supported; split into separate MERGE clauses, e.g. MERGE (O) ... MERGE (O)-[...]-\u003e(...)"
+        },
+        "sequence": 49,
+        "sequenceSeed": 3089,
+        "index": 1
+      },
+      {
+        "kind": "gograph-error-only",
+        "statement": "SET null.yQd2Q5 = (\"hQ\") CREATE k78QM = (:_oZ{yFExeZ8AFm:(-1.5153667514773024e+165)}), (:_oZ:_oZ)\u003c-[ELliO6LDj:TdxN1pkNmI]-(Tr0GUWDR6:_oZ{EfWAYtuf:(0)})\u003c-[:cnGt1{yQd2Q5:(\"\")}]-(Tr0GUWDR6) MERGE (:_oZ{yQd2Q5:(\"`j]TugD\")}) ON CREATE SET Tr0GUWDR6 = {JM24:(\"NMA;m\")} ON MATCH SET Tr0GUWDR6:_oZ:TdxN1pkNmI:cnGt1:Jb:_oZ, Tr0GUWDR6.EfWAYtuf = (\"\"), Tr0GUWDR6:Jb, Tr0GUWDR6:Jb:LG_SG, Tr0GUWDR6:Kl8ZbOOJ, Tr0GUWDR6:Kl8ZbOOJ, endNode(ELliO6LDj).yQd2Q5 = ((\"b\")+(\"\")), Tr0GUWDR6:_oZ:_oZ:LG_SG:TdxN1pkNmI:Kl8ZbOOJ:_oZ, Tr0GUWDR6:LG_SG:Kl8ZbOOJ:_oZ:_oZ, Tr0GUWDR6.yQd2Q5 = (-4.9E-324), Tr0GUWDR6 += {yQd2Q5:(8737206681659095792)}, ELliO6LDj = {yQd2Q5:(1), yQd2Q5:(1.7976931348623157E308), yQd2Q5:(3799501434063217202)}, Tr0GUWDR6:Jb ",
+        "prefix": [
+          "UNWIND null AS jBhuJF RETURN DISTINCT (true) AS cpRuB2Le  SKIP (9223372036854775807) LIMIT (0)",
+          "UNWIND null AS xC6CHh_9O SET xC6CHh_9O:W4EHeNN:W4EHeNN "
+        ],
+        "reference": {},
+        "gograph": {
+          "error": "exec: SetProperty \"null\": variable \"null\" not in schema"
+        },
+        "sequence": 52,
+        "sequenceSeed": 3092,
+        "index": 2
+      },
+      {
+        "kind": "gograph-error-only",
+        "statement": "UNWIND [] AS NnDzWpAf8 FOREACH ( BU IN relationships(null) | SET NnDzWpAf8:Jd7Ts, BU = {QRq:(-0.0)}  ) MERGE vzz = (:hy{dHMbzRC_:(-7.149323690387111e+206), hL5h5L:(\"\"), QRq:(3598233078853934662)})  ON MATCH SET NnDzWpAf8.QRq = (1.7062894169569986e+99), NnDzWpAf8:hy CREATE (T:hy:hy)\u003c-[:Jd7Ts]-(:hy{QRq:(\"\"), dHMbzRC_:((1.0157562210324978e+224)^toFloat(null.hL5h5L))}) REMOVE NnDzWpAf8:Jd7Ts:hy:Jd7Ts:hy:Jd7Ts:Jd7Ts:Jd7Ts, NnDzWpAf8:hy:Jd7Ts:hy:hy:hy DELETE null ",
+        "reference": {},
+        "gograph": {
+          "error": "cypher: SyntaxError.InvalidArgumentType: scope error at 1:319 [INVALID_ARGUMENT_TYPE]: operator \".\" expects Boolean operands, got non-graph literal"
+        },
+        "sequence": 53,
+        "sequenceSeed": 3093,
+        "index": 0
+      },
+      {
+        "kind": "gograph-error-only",
+        "statement": "FOREACH ( BTF5MdkpK IN null | FOREACH ( WeG IN null | MERGE fMsKxoPWj = (:q{Ny74NsVp:-6.1012076970203414e-133, QIKzPYB38n:9223372036854775807, KtvIbz0:\"F\"})\u003c-[:NSQJGyJk]-(h91I0Bi5:wWWH3Kv{KtvIbz0:\"F\"})\u003c-[UZpocypuGM:NSQJGyJk]-(:kdAmIoxzZ5:DAey25:DAey25:v7YLQ:M_ZckH7dZ{mZAW0_:CASE (1) WHEN (1) THEN (7427882982538237914) WHEN (\"\") THEN (1)  ELSE CASE (1) WHEN (4524042450950149995) THEN (6280222237691887229)  ELSE (341802257821283769) END END})-[:MoLr6oaiPP]-\u003e(:CxRwTE0ERr{TqK5BNO0zO:(0)})-[Hzl:DAey25]-\u003e(:kdAmIoxzZ5:MoLr6oaiPP:CxRwTE0ERr{eeCUuz2o:-1.0})-[IQNFHkmP:MoLr6oaiPP]-\u003e(:ItZe)-[:NSQJGyJk{fdG:((\"Z|^y\") STARTS WITH (\"|\")), eeCUuz2o:(true)}]-\u003e(:MoLr6oaiPP{Ny74NsVp:(true), TqK5BNO0zO:(3261575419819692882)}) ON CREATE SET WeG:v7YLQ:CxRwTE0ERr:MoLr6oaiPP:v7YLQ:CxRwTE0ERr  CREATE Z4j7Qszj = (:v7YLQ:wWWH3Kv)\u003c-[x_kq9k4:NSQJGyJk]-(:K)\u003c-[ZDCvZ:NSQJGyJk{U6j:((1)/(-1)), z:(0), SYbI4:(null), QIKzPYB38n:((-149763340315688303)/(1))}]-(:wWWH3Kv:wWWH3Kv:K:MoLr6oaiPP:K{WlbXjx6u:(6640682557889806183), WjINSD:(-1), Cq5V:COUNT { WITH DISTINCT null.kkRo32gbv AS ydwkfCSS MATCH ({U6j:1.1390327368835716e254, eeCUuz2o:false})  RETURN null AS c  }}) DELETE x_kq9k4  ) MERGE BKtN = (tHAcsdl:v7YLQ:kdAmIoxzZ5:MoLr6oaiPP:kdAmIoxzZ5{dgc0JN:(\"k\")})-[HwU:NSQJGyJk]-\u003e(NG:M_ZckH7dZ{UMHgM:(1), Ny74NsVp:(1.371127743641802e+272), U6j:(-9.655754957930186e+272), VTRL:(-0.0)})\u003c-[W9xP:NSQJGyJk]-(AaRnr:kdAmIoxzZ5:q:wWWH3Kv{a3:(false)})\u003c-[:MoLr6oaiPP]-(tHAcsdl)-[Oj7Ab0:NSQJGyJk]-\u003e(:MjlRfZpkr:MoLr6oaiPP:v7YLQ:XJBNQ9:XJBNQ9:kdAmIoxzZ5:XJBNQ9) ON CREATE SET null.eeCUuz2o = (null) ON MATCH SET null.Ny74NsVp = (false)  ) RETURN null AS QTCowaEk, CASE WHEN (false) THEN null   END AS NM5x3qU8z, startNode(null) AS U0e, null AS ZZ267Js, endNode(null) AS N UNION ALL MATCH (KKroDb:M_ZckH7dZ{TqK5BNO0zO:null.WjINSD, U6j:(\"\")}), (), (hPl9oTG:ItZe) WHERE EXISTS { ({WjINSD:(-1805945677593122489)})WHERE (null) } UNWIND [(true)] AS AN6yPW6xYy MATCH (lD:MjlRfZpkr) WHERE toBoolean((true)) WITH DISTINCT null AS tSSjKQWj, null AS _yYZHdPX, toBoolean((\"F^\")) AS DEfAE, [] AS fD3j34  SKIP (8724160066603746318) LIMIT (0) DETACH DELETE null SET null.wzjgQOVK = (\"\"), null.KtvIbz0 = null.dgc0JN, startNode(null).a3 = (true) DETACH DELETE null RETURN CASE null WHEN (-1.0) THEN null WHEN (null) THEN null WHEN (false) THEN null   END AS QTCowaEk, null AS NM5x3qU8z, null AS U0e, null AS ZZ267Js, endNode(null) AS N",
+        "prefix": [
+          "WITH DISTINCT nodes(null) AS YW79, (\"\") AS r3q, null AS L1, null AS TB  SKIP (1) LIMIT (3454103466090910242) OPTIONAL MATCH (p:xOII5Oeu)-[R:KT|fZj9|fZj9{orb4Q2X0KO:(5.226582446726754e-248)}]-(h14xv8H8XJ:uKf:uKf:uKf:uKf:fZj9:uKf:uKf)  FOREACH ( dwiXh4C8w IN [startNode(CASE CASE R WHEN (5273743322311207647) THEN CASE R WHEN (2.595188916250986e-189) THEN R WHEN (4266156526117350165) THEN R WHEN (false) THEN R WHEN (9223372036854775807) THEN R WHEN (\")a'Q\") THEN R WHEN endNode(R).orb4Q2X0KO THEN R  ELSE R END   END WHEN (0) THEN R  ELSE R END).orb4Q2X0KO] | DELETE CASE R WHEN (-1790706761547223449) THEN R WHEN (3513744404205202067) THEN R  ELSE R END CREATE OlP9zyt = (:RNb_HMAzC), (IcZ9omgd_:uKf:uKf)-[:fZj9{eVbr:toBoolean((false)), orb4Q2X0KO:head(endNode(R).PB), RnDnYObE:R.JloBPDu9}]-\u003e(Q:RNb_HMAzC{yzU:(null)}), l = (:uKf:RNb_HMAzC:xOII5Oeu:RNb_HMAzC)-[tbFc44:uKf{yzU:(8399556774275149700), vlUMAG:(null)}]-\u003e(KShPyD:RNb_HMAzC:RNb_HMAzC:uKf:uKf:RNb_HMAzC{orb4Q2X0KO:(0), yzU:(0)}), Voblm1vyF = (IcZ9omgd_)-[:KT{orb4Q2X0KO:last([(6359716157237378436), (1.1133675411194542e+249)]), e:(-1.8525442406581882e+95), R8n9:((false) AND (false)), eVbr:(6724682893738556664), orb4Q2X0KO:head([(null)])}]-\u003e(hAfEAInU:uKf)-[:fZj9{e:(-1.5233382329772938e-106), u6rt8Fy:(-4.9E-324), eVbr:(\"\")}]-\u003e(:QpGW{q:(-1)}), px = (k7uXjZ1rs:RNb_HMAzC), _2 = (hAfEAInU)\u003c-[:QpGW{Z_j:(-4177330084545666569), eVbr:(-7197664412101593071)}]-(:fZj9{eVbr:((2008842526925462805)+(1))})-[LeECO1:uKf]-\u003e(PQmj2PY:uKf{SH2hIxnwXy:(9223372036854775807)})\u003c-[v3XXu:fZj9{RnDnYObE:(0.0)}]-(KShPyD)\u003c-[:KT]-(ziCDpUY3:QpGW:QpGW:xOII5Oeu:uKf:QpGW:RNb_HMAzC)-[:fZj9]-\u003e(k7uXjZ1rs)  ) DETACH DELETE R ",
+          "CREATE cXfla7B1LI = (:wWWH3Kv:CxRwTE0ERr:wWWH3Kv:MoLr6oaiPP:MoLr6oaiPP:CxRwTE0ERr{eeCUuz2o:(-1.0)})\u003c-[Tqi89f9:NSQJGyJk{eeCUuz2o:(-4.9E-324), QIKzPYB38n:(9223372036854775807), Ny74NsVp:(null), ptbHPz:(null)}]-(:wWWH3Kv)-[:NSQJGyJk{Ny74NsVp:(-6.1012076970203414e-133)}]-\u003e(:wWWH3Kv{gQLYvqRRo:(-1), gYfBOX:startNode(null).QIKzPYB38n})-[:NSQJGyJk]-\u003e(B1l:q), EvM5G_Gl8P = (:CxRwTE0ERr{cSRqincoC:null.gYfBOX})-[:MoLr6oaiPP{cSRqincoC:(null)}]-\u003e(:CxRwTE0ERr:v7YLQ:wWWH3Kv:MoLr6oaiPP:CxRwTE0ERr)-[:NSQJGyJk]-\u003e(tN:q:kdAmIoxzZ5:DAey25:DAey25{gYfBOX:(0), eeCUuz2o:EXISTS {  MATCH (OG0lZqRS:q{A4yR:(-4.9E-324), ptbHPz:(4918598154268428390)}) WHERE (false)   }})\u003c-[:NSQJGyJk{eeCUuz2o:(9223372036854775807)}]-(B1l)\u003c-[K:NSQJGyJk]-(WLeXWLD:MoLr6oaiPP)\u003c-[:NSQJGyJk{c:(true)}]-(B1l)\u003c-[:NSQJGyJk]-(NNH:wWWH3Kv{eeCUuz2o:(null), U6j:(1.1390327368835716e+254)}), (:wWWH3Kv:CxRwTE0ERr:DAey25:kdAmIoxzZ5:CxRwTE0ERr{U6j:(-4.9E-324)}) CREATE (NNH)\u003c-[B1MBz6:NSQJGyJk]-(tN)-[MNSYIKqUS:NSQJGyJk]-\u003e(B1l)-[:NSQJGyJk]-\u003e(:wWWH3Kv:DAey25:wWWH3Kv:MoLr6oaiPP:v7YLQ:M_ZckH7dZ:DAey25{sJxrorzmNi:(8418902218291848066), Y0qzopyKwh:((2.8844589797156724e+84)-(-0.0)), KtvIbz0:(\"F\"), eeCUuz2o:(\"o\"), dCbc6zok:NNH.KtvIbz0}) "
+        ],
+        "reference": {
+          "columns": [
+            "QTCowaEk",
+            "NM5x3qU8z",
+            "U0e",
+            "ZZ267Js",
+            "N"
+          ],
+          "rows": [
+            "null | null | null | null | null"
+          ]
+        },
+        "gograph": {
+          "error": "cypher: translate: cypher: ir: MERGE pattern re-references fresh variable \"tHAcsdl\" at a later position in the same pattern (a cyclic pattern) — not supported; split into separate MERGE clauses, e.g. MERGE (tHAcsdl) ... MERGE (tHAcsdl)-[...]-\u003e(...)"
+        },
+        "sequence": 54,
+        "sequenceSeed": 3094,
+        "index": 2
+      },
+      {
+        "kind": "gograph-error-only",
+        "statement": "REMOVE CASE WHEN (false) THEN null  ELSE null END.xMY0X5W, null.s, CASE WHEN (true) THEN null WHEN (true) THEN null   END.xMY0X5W, startNode(CASE null WHEN (-1) THEN null WHEN (-1.0) THEN null WHEN ((5.839672716162963e+106)*(1.963273688474473e+183)) THEN null  ELSE null END).s DELETE null RETURN  max(((-1286229729879295821)-(-3818698689610067501))) AS eIe, (-7.643149220852681e-184) AS N1PRpU_j1, (-1.7976931348623157E308) AS uf6, head([(-909850633457825564), ((1)/(1)), (-1.5803482062076978e+286), (-4.9E-324), (-6740984687704528266), (495107605828978852)]) AS mYJ, null AS BN8u, (-1.0) AS q8m   LIMIT (1063627925592063049)",
+        "prefix": [
+          "CALL {  RETURN DISTINCT last([]) AS LiM, (-3.7612684602470895e-229) AS wUNp, COUNT {  MATCH (_3mfLTn)-[UcdQgW{nbOhS:(true)}]-(:Ujgy8:Ujgy8:Ujgy8) WHERE toBoolean((\"\")) RETURN (0) AS g, null AS nwaEMW  } AS ibZ  SKIP (8440444407963056657)  } MATCH ({nbOhS:toBoolean((\"=\"))})-[d77ZkhqR{nbOhS:(true)}]-\u003e(qsf{nbOhS:(\"\")}) WHERE (null) MATCH (:Ujgy8{nbOhS:d77ZkhqR.nbOhS})  MATCH (bs{nbOhS:(-1.3267374871107806e+289), nbOhS:last([ZiDDR IN null  | (5798395870231378285)]), nbOhS:(false), nbOhS:(4554006493873319567), nbOhS:(0)})-[:U2VelM|Ujgy8|MwkGFOjJ7]-\u003e(s87EzAmpW)-[SP{nbOhS:(true), nbOhS:(6.418855602312262e+227)}]-\u003e(T3:Ujgy8{nbOhS:(-1.7976931348623157E308), nbOhS:(-4.9E-324)})\u003c-[{nbOhS:(-4.755732487265774e-160)}]-(:Ujgy8{nbOhS:head(([]+null)), nbOhS:bs.nbOhS})-[]-\u003e({nbOhS:(2.9696735266869133e+282), nbOhS:(\"\"), nbOhS:(1), nbOhS:(9223372036854775807)})-[ixpsm{nbOhS:((-7.215415327407191e+165)-(9.166826301582517e-21))}]-\u003e({yx06t1Z:(false)})-[y6jQpyVH]-\u003e(EKn_gWwUK)-[YoLJ6:MwkGFOjJ7|U2VelM|MwkGFOjJ7*..2]-\u003e(yTIBqle7Sd)\u003c-[:U2VelM{nbOhS:(null), nbOhS:(1.0), nbOhS:(3557317106721100703)}]-()-[CAX0:MwkGFOjJ7]-(AJrr{VTF:(6015117885695230871)})-[:U2VelM]-\u003e(:Ujgy8:Ujgy8:Ujgy8:Ujgy8:Ujgy8:Ujgy8{nbOhS:(2.128252478336094e+299), nbOhS:(-4429044037675131613), nbOhS:((8548549931152326491)+sign((null))), nbOhS:(\"b\"), nbOhS:(9223372036854775807), nbOhS:SP.VTF, nbOhS:(-1)})-[:MwkGFOjJ7{nbOhS:endNode(CASE WHEN ((\"\") =~ (\"/\")) THEN ixpsm WHEN (true) THEN CAX0 WHEN ((\"Y*`\") STARTS WITH CASE SP.JcyTP51 WHEN CASE WHEN (false) THEN CAX0 WHEN (true) THEN d77ZkhqR WHEN ([bHWvuHSf5 IN null  | bHWvuHSf5]\u003cnull) THEN d77ZkhqR WHEN (true) THEN SP WHEN (true) THEN d77ZkhqR WHEN (true) THEN CAX0 WHEN (true) THEN ixpsm   END.aCeSsF THEN ((\"\")+(\"\")) WHEN (true) THEN (\"c\")  ELSE (\"M\") END) THEN SP WHEN (true) THEN CASE CAX0 WHEN (-2377457175862672802) THEN CASE ixpsm WHEN (3.298455603998754e-144) THEN CASE ixpsm WHEN ((\"\")+(\"\")) THEN y6jQpyVH  ELSE SP END  ELSE CAX0 END WHEN (0) THEN y6jQpyVH   END   END).VTF}]-(I8N{nbOhS:(\"z\"), nbOhS:(true), nbOhS:(9223372036854775807)}) WHERE toBoolean((false)) UNWIND null AS q9i3nQ OPTIONAL MATCH (:Ujgy8{nbOhS:d77ZkhqR.nbOhS, nbOhS:(-1429368243572542872), nbOhS:(3293377884855839078), nbOhS:(1), nbOhS:(\"\")}) WHERE toBoolean((false)) MERGE (RS5tYLO:Ujgy8)-[oMDi8qIT:U2VelM]-\u003e(s87EzAmpW)-[c9_TyPpgl:U2VelM]-\u003e(bs)  ON MATCH SET endNode(y6jQpyVH).nbOhS = (null) CREATE O = (:Ujgy8:Ujgy8:Ujgy8)-[:Ujgy8{nbOhS:q9i3nQ}]-\u003e(T3)-[:MwkGFOjJ7]-\u003e(:Ujgy8{nbOhS:(-1.0), nbOhS:(1)})\u003c-[:MwkGFOjJ7]-(EXEcW:Ujgy8) ",
+          "MERGE _hZXCDFYxq = (:GEFEfzCm:GEFEfzCm:H88GwBt{xMY0X5W:(0), xMY0X5W:(8346792388150785126), xMY0X5W:(1)})\u003c-[T6Yckf:wezq{xMY0X5W:(1), xMY0X5W:(-5790441449211281740)}]-(AZ:GEFEfzCm{xMY0X5W:(0), s:(1673892258019362546), s:(true)})   RETURN  (-6283117474054471270) AS kFon_Ewtlp, null.xMY0X5W AS fpgYq6kJ, COUNT { WITH  * MATCH (mUVIyeDVml{xMY0X5W:(false), xMY0X5W:head([(right((\"\"), (0))+(\"\"))]), xMY0X5W:(-8634839296885036200), s:(9223372036854775807)})  RETURN (false) AS dpa1rS, (7.20105279098615) AS QQRwWDiGMH, (stdevp(mUVIyeDVml.JL9tBHDfI)^(-1.7976931348623157E308)) AS vRsWohcB  } AS ouapQQV, (3197352465230630658) AS GXEwl, (-3796547049221971033) AS hN ORDER BY (0) , (\"\") DESC, (\"\") DESC, (true) , (null) DESC  LIMIT (9223372036854775807)"
+        ],
+        "reference": {
+          "columns": [
+            "eIe",
+            "N1PRpU_j1",
+            "uf6",
+            "mYJ",
+            "BN8u",
+            "q8m"
+          ],
+          "rows": [
+            "2532468959730771680 | -7.64314922085268e-184 | -1.79769313486232e+308 | -909850633457825564 | null | -1.0"
+          ]
+        },
+        "gograph": {
+          "error": "exec: plan init: exec: Eager: drain child: exec: RemoveProperty \"CASE WHEN false THEN null ELSE null END\": variable \"CASE WHEN false THEN null ELSE null END\" not in schema"
+        },
+        "sequence": 55,
+        "sequenceSeed": 3095,
+        "index": 2
+      },
+      {
+        "kind": "gograph-error-only",
+        "statement": "WITH  (9223372036854775807) AS w ORDER BY properties(startNode(null)) ASC, null ASC, (8883463778311181141) DESC SKIP (2403329814301886284)  OPTIONAL MATCH (aTLIsv2Oe3{pmWrbvKwCj:(8898050422740880438)})-[hDia]-(EVSrwFg{pmWrbvKwCj:(0)})\u003c-[esoECAN]-(XyaV:C5d7V6:C5d7V6{pmWrbvKwCj:(true)})  UNWIND null AS q UNWIND relationships(q) AS lMC UNWIND [lmdn IN ([X IN null  | (-1.5024808958413495e-111)]+[cG IN [hU2W9bjX IN null  | (null)] WHERE (false) | (-0.0)]) WHERE (true) | (-4.903646999903356e+50)] AS mE CALL {  UNWIND [] AS vOhDi8DZvW WITH DISTINCT * ORDER BY ((0.0)+((-1.0)^(0.0))) ASC, (0) ASC, (1) DESC, (false) , null , (null) ASC, (null) DESC  LIMIT (1) UNWIND ([]+null) AS R1Cn9 WITH  null AS XFldfU0X, null AS T9hpUT  SKIP (7723834640624349901)  WITH  *    UNWIND null AS YYb7 WITH DISTINCT [] AS _HEVwzn_H   LIMIT (1010667130589917680) MATCH (Dl{pmWrbvKwCj:(-3.2014081546339963e+255)}) WHERE (false) CREATE (Ijzjai:C5d7V6:C5d7V6)\u003c-[:x2wihP2K{fYp:(3057364063844314007), pmWrbvKwCj:(\"\")}]-(:C5d7V6:C5d7V6)-[W:x2wihP2K]-\u003e(nGN9AzpT_:C5d7V6{fYp:(-4862842955438682926)})-[:x2wihP2K{FXD5vHA:(7.214692971066925e-261)}]-\u003e(nGN9AzpT_)-[L_tUMvvP:x2wihP2K{j:startNode(null).j, pmWrbvKwCj:(null)}]-\u003e(Dl)\u003c-[:x2wihP2K{eb0wY:(\"UL\"), pmWrbvKwCj:(\"\")}]-(Dl)-[:x2wihP2K]-\u003e(nGN9AzpT_) RETURN  nGN9AzpT_.fYp AS wxVEMg  SKIP (8615197765853861149)  } UNWIND null AS uWPhK OPTIONAL MATCH ({pmWrbvKwCj:(\"Mt\u0026Cd\"), pmWrbvKwCj:(19905232827422460)}) WHERE (false) SET XyaV:C5d7V6, XyaV = {pmWrbvKwCj:mE, pmWrbvKwCj:(false), wFGpvhMhU:(\"3E\")}, aTLIsv2Oe3:C5d7V6 SET XyaV:x2wihP2K, XyaV:x2wihP2K REMOVE EVSrwFg:xEU_:x2wihP2K:x2wihP2K RETURN q AS I0pl_, CASE WHEN toBoolean((\"\")) THEN q WHEN (true) THEN q  ELSE q END AS ymd0L6 UNION ALL CALL {  SET null.pmWrbvKwCj = toBoolean((null\u003e(-4.9E-324))), CASE CASE WHEN single(f IN keys(null) WHERE (false)) THEN null WHEN (null) THEN null   END WHEN last([(2033030539417797890), (true)]) THEN null WHEN (true) THEN null WHEN (2463109412370634600) THEN null  ELSE null END.pmWrbvKwCj = (3713159195243830022) RETURN null AS ho, null AS RVVDr, null AS dznmfw, CASE WHEN (true) THEN CASE null WHEN (9223372036854775807) THEN null WHEN (\"\") THEN null WHEN (true) THEN null  ELSE null END   END AS JD UNION CALL {  OPTIONAL MATCH (s:C5d7V6:C5d7V6{fYp:COUNT { (v:C5d7V6:C5d7V6:C5d7V6{j:(true), pmWrbvKwCj:(9223372036854775807), fYp:(\"i\"), pmWrbvKwCj:(\"|\")})-[yzxQ5]-({pmWrbvKwCj:(false)})WHERE (false) }, pmWrbvKwCj:head(CASE CASE null WHEN (\"c\") THEN null WHEN CASE WHEN (null) THEN (\"\") WHEN (null) THEN (false) WHEN (false) THEN (1)  ELSE (-1.7976931348623157E308) END THEN null   END WHEN (6791978674248419041) THEN null WHEN none(fWW IN null WHERE (true)) THEN CASE WHEN toBoolean((true)) THEN null WHEN (true) THEN null WHEN (true) THEN null   END  ELSE null END.nO9t1C), pmWrbvKwCj:(-1.7976931348623157E308), fYp:(4668775823726973127), pmWrbvKwCj:s.fYp}) WHERE s.RR16auuNC UNWIND null AS c REMOVE s:aDbbeY, s:C5d7V6:x2wihP2K:C5d7V6, startNode(null).pmWrbvKwCj CREATE (l8UqkPov:lgXJEHiLhO:C5d7V6:FF:C5d7V6) CREATE (l8UqkPov)\u003c-[:x2wihP2K]-(y_XXL_8o:C5d7V6), (y_XXL_8o)-[:x2wihP2K{j:(9223372036854775807)}]-\u003e(l8UqkPov)-[:x2wihP2K]-\u003e(E03Atq3kF:lgXJEHiLhO) REMOVE y_XXL_8o.pmWrbvKwCj, E03Atq3kF:FF:FF:C5d7V6:aDbbeY  } FOREACH ( RKFcD IN CASE WHEN (false) THEN null  ELSE null END.v | MERGE (:VKnSF)  ON MATCH SET null.pmWrbvKwCj = (1854932170705558329), null.FXD5vHA = (-5.644229029620107e+34) MERGE (:x2wihP2K)\u003c-[TQMEq:x2wihP2K{vKp_rqkfWZ:(9223372036854775807)}]-(UXJ:C5d7V6:Cc{m58hI:(true)})-[kOHGjdqb:x2wihP2K{FXD5vHA:(1)}]-\u003e(UXJ)   FOREACH ( PWd9k6 IN [(\"\")] | MERGE (:Cc{QGVZWq0Rv:(1)})-[:x2wihP2K{pmWrbvKwCj:(true), FXD5vHA:(9223372036854775807), UY:(2471743101039144908)}]-\u003e(:C5d7V6)  ON MATCH SET null.pmWrbvKwCj = (9223372036854775807) FOREACH ( cw_TmgEYKa IN [] | MERGE uWXLk = (:C5d7V6{HgJxDW:(6582648767474111042), pmWrbvKwCj:(true)})  ON MATCH SET null.j = (591249173101540152), null.pmWrbvKwCj = last(([(3397617387244038144)]+null))  )  )  ) MERGE (UmY:C5d7V6:VKnSF:VKnSF:VKnSF:oYngH:oYngH)-[:x2wihP2K{yjEVw9sB4:(744793408895376240), rCsQTwV:CASE (0) WHEN (\"\") THEN (7954767149730717111)  ELSE (9068370411223633763) END, mD8zwoEY:((\"ZB\") ENDS WITH (\"\")), pmWrbvKwCj:(false), eb0wY:(\"\"), pmWrbvKwCj:(4.9E-324)}]-\u003e(UmY)-[:x2wihP2K{hYFs7hw:(9223372036854775807)}]-\u003e(:C5d7V6:oYngH:oYngH{SkdL:(1), pmWrbvKwCj:(\":\")}) ON CREATE SET null.pmWrbvKwCj = (1.0), null.pmWrbvKwCj = last(null.wZhgA2Zmo) ON MATCH SET null.pmWrbvKwCj = (false) CREATE (:oYngH:C5d7V6:VKnSF{E1v1j:(false), j:(9223372036854775807)})\u003c-[:x2wihP2K]-(:VKnSF), JzgNfjOf = (m82n0Mo:Cc), (:xEU_)-[Xg7X:x2wihP2K]-\u003e(:Cc:VKnSF{WcjWX4dR:(true), j:(\"Ta\"), pmWrbvKwCj:(true)})-[i25ymG:x2wihP2K]-\u003e(:oYngH:Cc:Cc:VKnSF{HgJxDW:(1), m2_:(false)}) RETURN JzgNfjOf AS ho, JzgNfjOf AS RVVDr, Xg7X AS dznmfw, JzgNfjOf AS JD UNION UNWIND null.MJiCRqRM2 AS JY5WQXruH1 RETURN null AS ho, null AS RVVDr, null AS dznmfw, null AS JD } UNWIND ([]+null) AS nZPNlx MATCH (JmO1wBiq2)  WITH  * ORDER BY (9223372036854775807) DESC, properties(dznmfw) DESC, dznmfw ASC SKIP (4387471007144905304)  CALL { WITH JmO1wBiq2 WITH DISTINCT keys(null) AS UHXy65wh ORDER BY null.pmWrbvKwCj DESC, null , (7846815871043040778) DESC, (null) DESC SKIP (5198129896865391879)  UNWIND split(startNode(null).eb0wY, null.eb0wY) AS Aq4fONk MERGE d4lu1 = (lFL:C5d7V6{pmWrbvKwCj:(6409289562199015475)})  ON MATCH SET null.pmWrbvKwCj = Aq4fONk  } UNWIND [JD, JmO1wBiq2] AS oSNYM7WO UNWIND [(\"@o1/\")] AS dJeDmS FOREACH ( SXEsDRaEL4 IN keys(JmO1wBiq2) | CREATE hdrStn = (:C5d7V6:C5d7V6:C5d7V6)  ) RETURN ho AS I0pl_, ho AS ymd0L6 UNION ALL UNWIND null.JkpP AS VZE4yN98x FOREACH ( Ih2nH3 IN ([r_VnmdJ4X1 IN null.c WHERE (false) | (\"\")]+[K8MJwe15h IN null.FP039c WHERE (false) | (\"5\")]) | CREATE (:PnEFC2Ge)\u003c-[:x2wihP2K]-(bYEbeKz:PnEFC2Ge)  ) CREATE wo4aUvPaV = (:C5d7V6) RETURN wo4aUvPaV AS I0pl_, wo4aUvPaV AS ymd0L6",
+        "reference": {
+          "columns": [
+            "I0pl_",
+            "ymd0L6"
+          ]
+        },
+        "gograph": {
+          "error": "cypher: translate: cypher: ir: MERGE pattern re-references fresh variable \"UXJ\" at a later position in the same pattern (a cyclic pattern) — not supported; split into separate MERGE clauses, e.g. MERGE (UXJ) ... MERGE (UXJ)-[...]-\u003e(...)"
+        },
+        "sequence": 56,
+        "sequenceSeed": 3096,
+        "index": 0
+      },
+      {
+        "kind": "gograph-error-only",
+        "statement": "WITH  null AS svU9g0 ORDER BY (1.7976931348623157E308) ASC, (6243476980460718748) , startNode(null)  SKIP (0) LIMIT (1) FOREACH ( LV44 IN null | MERGE (BWhv8:b:b:b:b)-[:b{yAUrL:(-1), yAUrL:(4541284525014368390)}]-\u003e(BWhv8) ON CREATE SET null.yAUrL = (7609819190506954020) ON MATCH SET null.yAUrL = (8551773759437407482)  ) RETURN  (true) AS wnhcWxVA, (9223372036854775807) AS xZAw, (null) AS QFl2aG3c, (\":\") AS abyPFC, (4581861218807172979) AS JjRp   LIMIT (1)",
+        "prefix": [
+          "WITH  (true) AS XJToGV, null AS n4BFloxu  SKIP (5371672287695093464) LIMIT (1096366236509191521) MATCH (g:lF_YmqqaF6)  MERGE hp2OvWt = (:lF_YmqqaF6{P6bcLi:(0.0), P6bcLi:(\"\"), P6bcLi:(\"e:\"), rPVlF:abs((-9205588383118115927))}) ON CREATE SET null.P6bcLi = (\"\") ON MATCH SET g = {P6bcLi:(0)} DELETE null ",
+          "OPTIONAL MATCH (:Be:wq:wq:wq:wq{S:(-7.554062404034097e-153)})  RETURN  (-3.4668609841421784e-187) AS T2J6, (180638021388989119) AS QuNM  SKIP (4169098161745891835) "
+        ],
+        "reference": {
+          "columns": [
+            "wnhcWxVA",
+            "xZAw",
+            "QFl2aG3c",
+            "abyPFC",
+            "JjRp"
+          ],
+          "rows": [
+            "true | 9223372036854775807 | null | ':' | 4581861218807172979"
+          ]
+        },
+        "gograph": {
+          "error": "cypher: translate: cypher: ir: MERGE pattern re-references fresh variable \"BWhv8\" at a later position in the same pattern (a cyclic pattern) — not supported; split into separate MERGE clauses, e.g. MERGE (BWhv8) ... MERGE (BWhv8)-[...]-\u003e(...)"
+        },
+        "sequence": 57,
+        "sequenceSeed": 3097,
+        "index": 2
+      },
+      {
+        "kind": "reference-error-only",
+        "statement": "UNWIND null.wRdl AS K RETURN  *  SKIP (1) LIMIT (9223372036854775807)",
+        "reference": {
+          "error": "Neo4jError: Neo.ClientError.Statement.ArithmeticError (long overflow)"
+        },
+        "gograph": {
+          "columns": [
+            "K"
+          ]
+        },
+        "sequence": 58,
+        "sequenceSeed": 3098,
+        "index": 0
+      },
+      {
+        "kind": "gograph-error-only",
+        "statement": "SET null.zl = (\"\") MERGE Vx = (HJ:V3l:sNX)-[zhK:WOZUfvmT1j{hHNRQ9nA:(true)}]-\u003e(HJ)\u003c-[t:WOZUfvmT1j]-(HJ)-[UgYNTF:WOZUfvmT1j]-\u003e(HJ)\u003c-[JtDD:WOZUfvmT1j{q6SfaVLC:(1), zl:(true)}]-(HJ) ON CREATE SET null.zl = (0), null.IHMU = (true) ON MATCH SET CASE null WHEN (-2.0348625483213887e-60) THEN null WHEN (\"q\") THEN null   END.zl = (\"\"), null.zl = (-1), null.zl = (true), null.zl = (1), null.zl = (null) REMOVE null.zl, startNode(null).zl ",
+        "reference": {},
+        "gograph": {
+          "error": "cypher: parse: unexpected \"-60\" at 1:276, expected one of {'CALL', 'YIELD', 'CREATE', 'DELETE', 'DESC', 'DETACH', 'EXISTS', 'MATCH', 'MERGE', 'ON', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'SET', 'SKIP', 'WITH', 'UNION', 'UNWIND', 'AND', 'FOREACH', 'EXPLAIN'}"
+        },
+        "sequence": 59,
+        "sequenceSeed": 3099,
+        "index": 0
+      }
+    ],
+    "config": {
+      "Seed": 3040,
+      "Sequences": 60,
+      "StatementsPerSequence": 8,
+      "MaxASTNodes": 10000,
+      "Budget": 600000000000,
+      "StatementTimeout": 10000000000
+    },
+    "elapsed": 42411381416,
+    "sequences": 60,
+    "statements": 99,
+    "agreements": 39,
+    "bothErrors": 6,
+    "timeouts": 0,
+    "generationAborts": 0,
+    "budgetExhausted": false
+  },
+  "neo4jVersion": "Neo4j/5.26.34",
+  "gographRevision": "b80ca1ab469d0addf1065876015b2d8c71c0ddcc",
+  "startedAtUTC": "2026-12-02T22:06:37Z",
+  "referenceURI": "bolt://127.0.0.1:7687",
+  "generatorNote": "Dinkel fd247df4 openCypher model; temporal/spatial types off; openCypher 9 labels only"
+}

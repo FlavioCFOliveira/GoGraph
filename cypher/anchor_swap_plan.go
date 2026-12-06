@@ -106,6 +106,8 @@ package cypher
 
 import (
 	"math"
+	"reflect"
+	"strconv"
 	"sync/atomic"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
@@ -208,6 +210,11 @@ type anchorSite struct {
 	toVar     string
 	toLabel   string
 	relType   string
+	// mirrorFrom is the name the mirror binds the from-endpoint under: fromVar
+	// when the pattern names it, and otherwise a synthetic `__anon_N` that
+	// [collectAnchorSwapCandidates] mints from the plan's namespace (rmp #2604).
+	// Empty only on a site no collector has seen, which is never mirrored.
+	mirrorFrom string
 }
 
 // matchAnchorSite recognises the single-edge shape
@@ -225,9 +232,9 @@ type anchorSite struct {
 //   - the top must be a single-label LabelPredicate on the expand's ToVar (a
 //     property Selection or a multi-label predicate above the expand → decline,
 //     so the swap never has to relocate extra endpoint constraints);
-//   - BOTH endpoints must be NAMED: an anonymous pattern head has the empty
-//     variable name, which no relocated label predicate can read (rmp #2603 — see
-//     the guard's comment in the body);
+//   - the DESTINATION must be named. An anonymous pattern HEAD is matched since
+//     rmp #2604: its mirror needs a name for the relocated label predicate, which
+//     [collectAnchorSwapCandidates] mints (see [mintAnchorMirrorName]);
 //   - the expand must carry exactly one relationship type (D is per-type), have
 //     no named-path variable (reversing a path changes its node order → not
 //     result-identical), and no sibling relationship variables (it must be the
@@ -250,21 +257,19 @@ func matchAnchorSite(sel *ir.Selection) (anchorSite, bool) {
 	if exp.ToVar != toVarExpr.Name {
 		return anchorSite{}, false
 	}
-	// BOTH endpoints must be NAMED (rmp #2603). The reversal relocates the
-	// from-label from the access path onto a Selection predicate, and a predicate
-	// can only reach a node THROUGH ITS NAME — whereas a NodeByLabelScan enforces
-	// the same label structurally, with no name involved. An anonymous pattern HEAD
-	// has no name at all: ir.matchNodeScan leaves its NodeVar "" (only a non-head
-	// node gets a synthetic `__anon_N`), and the physical builder never registers ""
-	// for an Expand destination either — it substitutes the synthesised key
-	// `__anon_to_N`. So the mirror of `MATCH (:A)-[:R]->(b:B)` would carry
-	// Selection{LabelPredicate(Variable{""}, [A])} over a re-rooted Expand whose
-	// destination is bound under `__anon_to_N`: the receiver resolves to no column,
-	// evaluates to NULL, and the Filter drops EVERY row — a silent wrong answer with
-	// no error and no notification. Declining the site keeps the written order, which
-	// is correct for the shape; recovering the optimisation needs the mirror to bind
-	// that endpoint to a readable name, which is a separate change.
-	if exp.FromVar == "" || toVarExpr.Name == "" {
+	// The reversal relocates the from-label from the access path onto a Selection
+	// predicate, and a predicate can only reach a node THROUGH ITS NAME — whereas a
+	// NodeByLabelScan enforces the same label structurally, with no name involved.
+	// An anonymous pattern HEAD has no name: ir.matchNodeScan leaves its NodeVar ""
+	// (only a non-head node gets a synthetic `__anon_N`), and the physical builder
+	// never registers "" for an Expand destination either. A mirror that kept the
+	// empty name re-checked its label through a receiver that resolved to no
+	// column, evaluated to NULL, and dropped EVERY row (rmp #2603). The site is
+	// therefore matched with mirrorFrom left empty, and only a collector — which
+	// can see the whole plan namespace — gives it the name the mirror binds
+	// (rmp #2604). The destination check is defence in depth: the translator
+	// names every non-head node, so the receiver is never empty.
+	if toVarExpr.Name == "" {
 		return anchorSite{}, false
 	}
 	if len(exp.RelTypes) != 1 || exp.PathVar != "" || len(exp.SiblingRelVars) != 0 {
@@ -275,14 +280,15 @@ func matchAnchorSite(sel *ir.Selection) (anchorSite, bool) {
 		return anchorSite{}, false
 	}
 	return anchorSite{
-		topSel:    sel,
-		exp:       exp,
-		scan:      scan,
-		fromVar:   exp.FromVar,
-		fromLabel: scan.Label,
-		toVar:     toVarExpr.Name,
-		toLabel:   lp.Labels[0],
-		relType:   exp.RelTypes[0],
+		topSel:     sel,
+		exp:        exp,
+		scan:       scan,
+		fromVar:    exp.FromVar,
+		fromLabel:  scan.Label,
+		toVar:      toVarExpr.Name,
+		toLabel:    lp.Labels[0],
+		relType:    exp.RelTypes[0],
+		mirrorFrom: exp.FromVar,
 	}, true
 }
 
@@ -306,26 +312,44 @@ func reverseSingleEdgeDir(d ir.Direction) ir.Direction {
 // mirrorAnchorSite builds the result-identical reversal of a matched site: the
 // same single edge re-rooted onto the other endpoint (task #2089, §6). The
 // mirror scans the to-label, expands the same relationship in the flipped
-// direction back to the from-var, and re-checks the from-label as the top
+// direction back to the from-endpoint, and re-checks the from-label as the top
 // Selection — exactly the plan the translator emits for the openCypher-mirror
 // pattern. Relationship-uniqueness is trivially preserved (a single edge), all
 // variable bindings (fromVar, toVar, relVar) are preserved, and the semantic
 // edge direction is preserved by [reverseSingleEdgeDir].
+//
+// The from-endpoint is bound under s.mirrorFrom. For a named head that is the
+// head's own name. For an anonymous head (rmp #2604) it is the synthetic
+// `__anon_N` the collector minted, and the mirror is then exactly the plan the
+// translator emits for the mirror pattern when its anonymous-node counter stands
+// at N: the translator names a non-head anonymous node `__anon_N`, and in the
+// mirror pattern the anonymous node is no longer the head. Byte identity
+// therefore holds up to the index of that one synthetic name, which no operator
+// of the written query reads (it was anonymous) and the collector chose free of
+// the plan's namespace. TestReverseSingleEdge_Structural_AnonymousHead* pin it.
 func mirrorAnchorSite(s *anchorSite) ir.LogicalPlan {
+	from := s.mirrorFrom
+	if from == "" {
+		from = s.fromVar
+	}
 	newScan := ir.NewNodeByLabelScan(s.toVar, s.toLabel)
 	newExp := ir.NewExpand(
 		s.toVar,
 		s.exp.RelVar,
 		[]string{s.relType},
 		reverseSingleEdgeDir(s.exp.Direction),
-		s.fromVar,
+		from,
 		newScan,
 	)
 	lp := &ast.LabelPredicate{
-		Receiver: &ast.Variable{Name: s.fromVar},
+		Receiver: &ast.Variable{Name: from},
 		Labels:   []string{s.fromLabel},
 	}
-	return ir.NewSelectionExpr(lp.String(), lp, newExp)
+	// The rendering of a one-label predicate, in one concatenation: the builder
+	// LabelPredicate.String uses grows past its first buffer for a receiver as
+	// long as a minted `__anon_N`, which cost the anonymous spelling one more
+	// allocation per build than the named one (rmp #2604).
+	return ir.NewSelectionExpr("("+lp.Receiver.String()+":"+s.fromLabel+")", lp, newExp)
 }
 
 // collectAnchorSwapCandidates returns every structurally-qualifying,
@@ -372,7 +396,128 @@ func collectAnchorSwapCandidates(root ir.LogicalPlan) []anchorSite {
 		stack = stack[:len(stack)-1]
 	}
 	walk(root)
+	// An anonymous head needs a name for its mirror (rmp #2604). Minted here, once
+	// per plan, because only here is the whole namespace visible.
+	var names map[string]struct{}
+	for i := range out {
+		if out[i].mirrorFrom != "" {
+			continue
+		}
+		if names == nil {
+			names = planNamespace(root)
+		}
+		out[i].mirrorFrom = mintAnchorMirrorName(names)
+	}
 	return out
+}
+
+// mintAnchorMirrorName returns the first `__anon_N` that names nothing in names,
+// and adds it to names so a second anonymous head in the same plan gets a
+// different one. `__anon_N` is the spelling the translator gives every non-head
+// anonymous node, which is what keeps the mirror the translator's own plan for
+// the mirror pattern (see [mirrorAnchorSite]).
+func mintAnchorMirrorName(names map[string]struct{}) string {
+	for n := 0; ; n++ {
+		name := "__anon_" + strconv.Itoa(n)
+		if _, taken := names[name]; !taken {
+			names[name] = struct{}{}
+			return name
+		}
+	}
+}
+
+// planNamespace returns every name the plan can bind or read: the variables of
+// every operator ([ir.LogicalPlan.Vars]) and every name an expression held by an
+// operator mentions, subquery bodies included. A minted name absent from it can
+// neither clobber a column another operator registers nor be read by an
+// expression as a different variable (rmp #2604). The walk is by reflection so
+// that an expression field added to an operator later is covered without a
+// change here; it runs once per cached plan.
+func planNamespace(root ir.LogicalPlan) map[string]struct{} {
+	names := map[string]struct{}{}
+	add := func(s *string) {
+		if s != nil && *s != "" {
+			names[*s] = struct{}{}
+		}
+	}
+	addAST := func(n ast.Node) {
+		for x := range ast.Walk(n) {
+			switch v := x.(type) {
+			case *ast.Variable:
+				add(&v.Name)
+			case *ast.NodePattern:
+				add(v.Variable)
+			case *ast.RelationshipPattern:
+				add(v.Variable)
+			case *ast.PathPattern:
+				add(v.Variable)
+			case *ast.PatternComprehension:
+				add(v.Variable)
+			case *ast.ListComprehension:
+				add(&v.Variable)
+			case *ast.ReduceExpr:
+				add(&v.AccVar)
+				add(&v.ElemVar)
+			case *ast.Unwind:
+				add(&v.Variable)
+			case *ast.Foreach:
+				add(&v.Var)
+			case *ast.Return:
+				addProjectionAliases(v.Projection, add)
+			case *ast.With:
+				addProjectionAliases(v.Projection, add)
+			}
+		}
+	}
+	astNode := reflect.TypeFor[ast.Node]()
+	plan := reflect.TypeFor[ir.LogicalPlan]()
+	var visit func(v reflect.Value)
+	visit = func(v reflect.Value) {
+		switch v.Kind() {
+		case reflect.Interface, reflect.Pointer:
+			if v.IsNil() {
+				return
+			}
+			if n, ok := v.Interface().(ast.Node); ok && v.Type().Implements(astNode) {
+				addAST(n)
+				return
+			}
+			if p, ok := v.Interface().(ir.LogicalPlan); ok && v.Kind() == reflect.Pointer && v.Type().Implements(plan) {
+				for _, name := range p.Vars() {
+					add(&name)
+				}
+			}
+			visit(v.Elem())
+		case reflect.Struct:
+			for i := range v.NumField() {
+				if v.Type().Field(i).IsExported() {
+					visit(v.Field(i))
+				}
+			}
+		case reflect.Slice, reflect.Array:
+			for i := range v.Len() {
+				visit(v.Index(i))
+			}
+		case reflect.String:
+			// Operator fields that hold a variable name (FromVar, CollectVar, …).
+			s := v.String()
+			add(&s)
+		}
+	}
+	visit(reflect.ValueOf(root))
+	return names
+}
+
+// addProjectionAliases records the aliases of a RETURN / WITH projection.
+func addProjectionAliases(p *ast.Projection, add func(*string)) {
+	if p == nil {
+		return
+	}
+	for _, it := range p.Items {
+		if it != nil {
+			add(it.Alias)
+		}
+	}
 }
 
 // spineHasNamedPath reports whether any ancestor on the spine is a NamedPath, in
@@ -398,7 +543,7 @@ func spineHasNamedPath(spine []ir.LogicalPlan) bool {
 // dirty flags are read from the live count store with no barrier, so they need
 // not share that instant. A stale input can only change which result-identical
 // plan is chosen.
-func computeAnchorSwaps(sites []anchorSite, labelSrc labelResolverIface) map[*ir.Expand]bool {
+func computeAnchorSwaps(sites []anchorSite, labelSrc labelResolverIface) map[*ir.Expand]string {
 	if len(sites) == 0 {
 		return nil
 	}
@@ -407,8 +552,11 @@ func computeAnchorSwaps(sites []anchorSite, labelSrc labelResolverIface) map[*ir
 		// No count store on the resolver → every D estimate falls back → veto all.
 		return nil
 	}
-	var swaps map[*ir.Expand]bool
+	var swaps map[*ir.Expand]string
 	for _, s := range sites {
+		if s.mirrorFrom == "" {
+			continue // never collected, so there is no name to mirror under
+		}
 		nFrom := labelCardinalityEstimate(labelSrc, s.fromLabel)
 		nTo := labelCardinalityEstimate(labelSrc, s.toLabel)
 
@@ -463,9 +611,9 @@ func computeAnchorSwaps(sites []anchorSite, labelSrc labelResolverIface) map[*ir
 		// written order, so the swap never merely reshuffles a tie.
 		if candidate*anchorSwapMargin <= written && candidate < written {
 			if swaps == nil {
-				swaps = make(map[*ir.Expand]bool, len(sites))
+				swaps = make(map[*ir.Expand]string, len(sites))
 			}
-			swaps[s.exp] = true
+			swaps[s.exp] = s.mirrorFrom
 		}
 	}
 	return swaps
@@ -552,7 +700,17 @@ func tryBuildAnchorSwap(
 		return nil, false, nil
 	}
 	site, ok := matchAnchorSite(p)
-	if !ok || !bopts.anchorSwap[site.exp] {
+	if !ok {
+		return nil, false, nil
+	}
+	// A planner hint on either endpoint or the relationship (rmp #2165) fixes
+	// the written anchor.
+	for _, v := range [...]string{site.fromVar, site.toVar, site.exp.RelVar} {
+		if h, _ := bopts.hints.leafHint(v); h != nil {
+			return nil, false, nil
+		}
+	}
+	if site.mirrorFrom = bopts.anchorSwap[site.exp]; site.mirrorFrom == "" {
 		return nil, false, nil
 	}
 	mirror := mirrorAnchorSite(&site)

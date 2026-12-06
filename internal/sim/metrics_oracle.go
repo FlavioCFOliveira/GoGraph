@@ -82,6 +82,36 @@ func (b *recordingBackend) ObserveLatency(name string, d time.Duration) {
 	b.mu.Unlock()
 }
 
+// IncCounterLabelled implements [metrics.LabelledBackend]. A labelled increment
+// is tallied twice: under the bare family name, exactly as a plain backend would
+// receive it, and under the series name "<name>{label="value",...}" (the
+// [metrics.Labels.String] rendering), so a declaration can require one series of
+// a family — for example one publish step — rather than the family total.
+func (b *recordingBackend) IncCounterLabelled(name string, labels metrics.Labels, delta uint64) {
+	series := name + labels.String()
+	b.mu.Lock()
+	b.counters[name] += delta
+	b.counters[series] += delta
+	b.mu.Unlock()
+}
+
+// ObserveLatencyLabelled implements [metrics.LabelledBackend]; like
+// [recordingBackend.IncCounterLabelled] it records under the family name and the
+// series name.
+func (b *recordingBackend) ObserveLatencyLabelled(name string, labels metrics.Labels, d time.Duration) {
+	series := name + labels.String()
+	b.mu.Lock()
+	b.latencyN[name]++
+	b.latencSum[name] += d
+	b.latencyN[series]++
+	b.latencSum[series] += d
+	b.mu.Unlock()
+}
+
+// SetGaugeLabelled implements [metrics.LabelledBackend]; a gauge is a level, not
+// an event, so — as for [recordingBackend.SetGauge] — nothing is recorded.
+func (b *recordingBackend) SetGaugeLabelled(string, metrics.Labels, float64) {}
+
 // counter returns the current value of a counter (0 if never incremented).
 func (b *recordingBackend) counter(name string) uint64 {
 	b.mu.Lock()

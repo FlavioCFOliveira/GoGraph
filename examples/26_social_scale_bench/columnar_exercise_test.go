@@ -69,6 +69,24 @@ func TestColumnarExercise(t *testing.T) {
 	if got := telemetryInt(t, out, "columnar.agg.members_total"); got != wantUsers {
 		t.Errorf("columnar.agg.members_total = %d, want %d (every user counted once)", got, wantUsers)
 	}
+	// The engagement counters (rmp #2123) are the direct proof each columnar
+	// operator ran: exactly one engagement for the measured columnar execution,
+	// none for its row-path baseline.
+	for _, e := range []struct {
+		key  string
+		want int64
+	}{
+		{"columnar.agg.col_engage", 1},
+		{"columnar.agg.row_engage", 0},
+		{"columnar.expand.col_engage", 1},
+		{"columnar.expand.row_engage", 0},
+		{"columnar.hashjoin.col_engage", 1},
+		{"columnar.hashjoin.nested_engage", 0},
+	} {
+		if got := telemetryInt(t, out, e.key); got != e.want {
+			t.Errorf("%s = %d, want %d", e.key, got, e.want)
+		}
+	}
 	aggCol := telemetryInt(t, out, "columnar.agg.col_mallocs")
 	aggRow := telemetryInt(t, out, "columnar.agg.row_mallocs")
 	if aggCol <= 0 || aggCol >= aggRow {

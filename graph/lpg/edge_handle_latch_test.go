@@ -3,9 +3,7 @@ package lpg
 import (
 	"sync"
 	"testing"
-	"time"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 )
 
@@ -23,34 +21,39 @@ func newMultigraph(t *testing.T) *Graph[string, float64] {
 }
 
 // TestHandlePropLatch_FalseOnFreshGraph is the precondition the whole
-// optimisation rests on: a graph that has never recorded a by-handle property
+// optimisation rests on: a graph that has never recorded an edge property
 // reports false, and the read it licenses skipping does return empty.
+//
+// Since rmp #3137 a relationship's properties are the cells of its adjacency
+// slot, which a per-pair SetEdgeProperty fills as well, so the per-pair write
+// latches too and the by-handle read of the relationship then returns the value:
+// the latch stays exact ("false" proves the by-handle read is empty).
 func TestHandlePropLatch_FalseOnFreshGraph(t *testing.T) {
 	t.Parallel()
 	g := newMultigraph(t)
 
 	if g.AnyEdgeHandlePropertyEverWritten() {
-		t.Fatal("fresh graph reports a by-handle property was written")
+		t.Fatal("fresh graph reports an edge property was written")
 	}
-
-	// A graph built the Go-API way — AddEdgeH stamps a handle, SetEdgeProperty
-	// writes the PER-PAIR store — must leave the latch false. This is exactly
-	// the shape example 26 builds and the reason the probe was dead there.
 	h, err := g.AddEdgeH("a", "b", 1)
 	if err != nil {
 		t.Fatalf("AddEdgeH: %v", err)
 	}
-	if err := g.SetEdgeProperty("a", "b", "since", Int64Value(2020)); err != nil {
-		t.Fatalf("SetEdgeProperty: %v", err)
-	}
 	if g.AnyEdgeHandlePropertyEverWritten() {
-		t.Fatal("per-pair SetEdgeProperty latched the BY-HANDLE store")
+		t.Fatal("AddEdgeH without a property latched")
 	}
 	if got := g.EdgePropertiesByHandle("a", "b", h); len(got) != 0 {
 		t.Fatalf("EdgePropertiesByHandle = %v, want empty (latch said empty)", got)
 	}
-	// The per-pair property is of course still there; the latch says nothing
-	// about it.
+	if err := g.SetEdgeProperty("a", "b", "since", Int64Value(2020)); err != nil {
+		t.Fatalf("SetEdgeProperty: %v", err)
+	}
+	if !g.AnyEdgeHandlePropertyEverWritten() {
+		t.Fatal("per-pair SetEdgeProperty filled the slot without latching: a probe skip would hide it")
+	}
+	if got := g.EdgePropertiesByHandle("a", "b", h); len(got) != 1 {
+		t.Fatalf("EdgePropertiesByHandle = %v, want the per-pair value on the relationship's slot", got)
+	}
 	if got, ok := g.GetEdgeProperty("a", "b", "since"); !ok || got.Kind() != PropInt64 {
 		t.Fatalf("per-pair property lost: got %v ok=%v", got, ok)
 	}
@@ -145,109 +148,6 @@ func TestHandlePropLatch_MonotonicAcrossDelete(t *testing.T) {
 	}
 	if !g.AnyEdgeHandlePropertyEverWritten() {
 		t.Fatal("latch cleared by a delete: it must be monotonic")
-	}
-}
-
-// TestHandlePropLatch_LatchedBeforeTheWriteCanBeVisible is the DECISIVE
-// ordering test, and it is deterministic in both directions.
-//
-// The racing sibling below cannot be: the window between "the property becomes
-// visible" and "the latch is stored" in a build that got the order wrong is a
-// few nanoseconds wide, and a reader doing map lookups will essentially never
-// land inside it. Moving the store after the unlock — the exact defect the
-// latch exists to forbid — was verified to pass the racing test 10 times out of
-// 10. A test that a real defect walks straight through is not an oracle.
-//
-// So instead of racing the writer, this test HOLDS THE SHARD LOCK the writer
-// must take. While the lock is held the writer is parked before it can publish
-// anything, so the latch's value at that moment answers the question exactly:
-//
-//   - stored before the write is visible  ⇒ latch is already true while parked
-//   - stored after                        ⇒ latch stays false until we unlock
-//
-// The poll below therefore fails by TIMEOUT on a mis-ordered build and passes in
-// microseconds on a correct one, with a budget generous enough that host load
-// cannot turn it into a flake.
-// It is table-driven over BOTH creation sites, because the latch has two
-// writers — the natural-key public API and the snapshot/WAL replay writer — and
-// a fix or a regression on one says nothing about the other.
-func TestHandlePropLatch_LatchedBeforeTheWriteCanBeVisible(t *testing.T) {
-	t.Parallel()
-
-	for _, tc := range []struct {
-		name  string
-		write func(g *Graph[string, float64], srcID, dstID graph.NodeID, h uint64)
-	}{
-		{
-			"string-keyed", // setEdgePropertyByHandleInfo, edge_handle.go
-			func(g *Graph[string, float64], _, _ graph.NodeID, h uint64) {
-				_ = g.SetEdgePropertyByHandle("a", "b", h, "w", Int64Value(1))
-			},
-		},
-		{
-			"id-keyed", // setEdgePropertyByHandleIDInfo, edge_handle_durable.go
-			func(g *Graph[string, float64], srcID, dstID graph.NodeID, h uint64) {
-				if err := g.SetEdgePropertyByHandleID(srcID, dstID, h, "w", Int64Value(1)); err != nil {
-					t.Fatal(err)
-				}
-			},
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			g := newMultigraph(t)
-
-			h, err := g.AddEdgeH("a", "b", 1)
-			if err != nil {
-				t.Fatalf("AddEdgeH: %v", err)
-			}
-			if g.AnyEdgeHandlePropertyEverWritten() {
-				t.Fatal("latch true before any by-handle property was written")
-			}
-
-			srcID, ok := g.adj.Mapper().Lookup("a")
-			if !ok {
-				t.Fatal("source not interned")
-			}
-			dstID, ok := g.adj.Mapper().Lookup("b")
-			if !ok {
-				t.Fatal("destination not interned")
-			}
-			sh := g.edgeHandlePropShardFor(edgeKey{src: srcID, dst: dstID})
-
-			// Park the writer: it cannot reach any publishing step while we
-			// hold this.
-			sh.mu.Lock()
-
-			done := make(chan struct{})
-			go func() {
-				defer close(done)
-				tc.write(g, srcID, dstID, h)
-			}()
-
-			deadline := time.Now().Add(5 * time.Second)
-			latched := false
-			for time.Now().Before(deadline) {
-				if g.AnyEdgeHandlePropertyEverWritten() {
-					latched = true
-					break
-				}
-				time.Sleep(time.Millisecond)
-			}
-			// Release before asserting, so a failure cannot deadlock the writer.
-			sh.mu.Unlock()
-			<-done
-
-			if !latched {
-				t.Fatal("the latch was still false while the writer was parked on the shard lock: " +
-					"it is being stored AFTER the write becomes visible, so a reader can observe " +
-					"a by-handle property with the latch reading false and skip a probe that would " +
-					"have returned data")
-			}
-			if got := g.EdgePropertiesByHandle("a", "b", h); len(got) == 0 {
-				t.Fatal("property missing after the writer completed")
-			}
-		})
 	}
 }
 

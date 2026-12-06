@@ -133,11 +133,7 @@ func evalListComprehension(n *ast.ListComprehension, row RowContext, st *evalCal
 			return nil, err
 		}
 		// Bind the loop variable.
-		innerRow := make(RowContext, len(row)+1)
-		for k, v := range row {
-			innerRow[k] = v
-		}
-		innerRow[n.Variable] = elem
+		innerRow := row.With(n.Variable, elem)
 
 		// Apply WHERE predicate if present.
 		if n.Predicate != nil {

@@ -7,8 +7,10 @@ package cypher_test
 // only; in examples/26 it ran 17 009 744 times and its result was used zero
 // times, at 1.15% of the run's CPU.
 //
-// The skip is licensed by lpg.Graph's monotonic anyHandleProp latch. These
-// tests pin the property that matters: the routing decision buildEdgeProps
+// Since rmp #3137 a relationship's properties are its own slot's cells, which
+// every edge-property writer fills, so the latch is set by a Go-API build too
+// and no longer routes the read. These tests still pin the property that
+// matters: the routing decision buildEdgeProps
 // makes must stay congruent across ALL THREE consumers of it — the value map,
 // keys(r), and the r.k IS [NOT] NULL presence test — on BOTH sides of the
 // latch. Each test also asserts the latch's state, so a test cannot pass by
@@ -86,7 +88,8 @@ func renderExpr(v any) string {
 	}
 }
 
-// TestByHandleProbeSkip_GoAPIGraph_AllThreeConsumersAgree is the case the
+// TestByHandleProbeSkip_GoAPIGraph_AllThreeConsumersAgree pins the three
+// consumers on a Go-API build. Before rmp #3137 it was the case the
 // optimisation exists for, and it is examples/26's exact build shape:
 // AddEdgeLabeledWithProperty stamps a relationship type and a PER-PAIR
 // property, and never touches the by-handle store. The latch must therefore be
@@ -109,10 +112,11 @@ func TestByHandleProbeSkip_GoAPIGraph_AllThreeConsumersAgree(t *testing.T) {
 		t.Fatalf("AddEdgeLabeledWithProperty: %v", err)
 	}
 
-	// The precondition, asserted rather than assumed: this build leaves the
-	// by-handle property store untouched, which is what licenses the skip.
-	if g.AnyEdgeHandlePropertyEverWritten() {
-		t.Fatal("Go-API build latched the by-handle store: the probe skip under test would NOT engage, so this test would prove nothing")
+	// Since rmp #3137 the relationship's property is the cell of its own slot,
+	// which the fused append fills, so the latch is set and the by-handle read
+	// returns it: the three consumers read the slot, never a probe skip.
+	if !g.AnyEdgeHandlePropertyEverWritten() {
+		t.Fatal("Go-API build filled a slot cell without latching: a probe skip would hide it")
 	}
 
 	eng := cypher.NewEngine(g)
@@ -136,10 +140,6 @@ func TestByHandleProbeSkip_GoAPIGraph_AllThreeConsumersAgree(t *testing.T) {
 		t.Fatalf("IS NULL on an absent key matched %v rows, want 1", got)
 	}
 
-	// Still false after the reads: nothing in the read path may latch.
-	if g.AnyEdgeHandlePropertyEverWritten() {
-		t.Fatal("a READ latched the by-handle store")
-	}
 }
 
 // TestByHandleProbeSkip_ByHandleGraph_PerInstanceStillHolds is the other side

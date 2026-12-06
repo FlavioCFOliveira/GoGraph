@@ -123,6 +123,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/proptype"
 )
 
 // StraddleReader describes, for [ConstraintRegistry.ValidateStraddler], the
@@ -141,7 +142,7 @@ type StraddleReader interface {
 }
 
 // Generation returns the constraint catalogue's generation: it advances each
-// time a UNIQUE or NOT NULL constraint is registered. A nil registry reports 0.
+// time a UNIQUE, NOT NULL or property-type constraint is registered. A nil registry reports 0.
 //
 // Safe for concurrent use.
 func (r *ConstraintRegistry) Generation() uint64 {
@@ -169,6 +170,9 @@ type straddledConstraint struct {
 	key    ckey
 	name   string
 	unique bool
+	// ptype is set for a property-type constraint (rmp #2202); typed reports it.
+	ptype proptype.Type
+	typed bool
 }
 
 // straddled returns the constraints registered after generation since.
@@ -184,6 +188,11 @@ func (r *ConstraintRegistry) straddled(since uint64) []straddledConstraint {
 	for key, at := range r.notNullSince {
 		if at > since {
 			out = append(out, straddledConstraint{key: key, name: r.notNullNames[key]})
+		}
+	}
+	for key, at := range r.propTypeSince {
+		if at > since {
+			out = append(out, straddledConstraint{key: key, name: r.propTypeNames[key], ptype: r.propType[key], typed: true})
 		}
 	}
 	return out
@@ -221,6 +230,17 @@ func (r *ConstraintRegistry) ValidateStraddler(ct *ConstraintTxn, since uint64, 
 	nodes := rd.Touched()
 	for _, c := range cs {
 		if c.unique {
+			continue
+		}
+		if c.typed {
+			// A property-type constraint (rmp #2202): every node that carries the
+			// label after the commit and has the property must hold the type.
+			for _, id := range nodes {
+				if has, v := rd.After(id, c.key.label, c.key.prop); has && !c.ptype.Accepts(v) {
+					return straddleViolation(c, "PROPERTY TYPE",
+						fmt.Sprintf("value of type %s is not %s", proptype.ValueTypeName(v), c.ptype.String()))
+				}
+			}
 			continue
 		}
 		for _, id := range nodes {

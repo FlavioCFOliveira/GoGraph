@@ -48,6 +48,10 @@ func kindName(k lpg.PropertyKind) string {
 		return "Time"
 	case lpg.PropBytes:
 		return "Bytes"
+	case lpg.PropTemporal:
+		return "Temporal"
+	case lpg.PropPoint:
+		return "Point"
 	default:
 		return fmt.Sprintf("PropertyKind(%d)", uint8(k))
 	}
@@ -164,6 +168,10 @@ func (c *schemaChecker) readingClause(rc ast.ReadingClause) {
 		}
 	case *ast.Return:
 		c.projection(v.Projection)
+	case *ast.CallSubquery:
+		for _, branch := range ast.QueryBranches(v.Query) {
+			c.singleQuery(branch)
+		}
 	}
 }
 
@@ -321,6 +329,11 @@ func (c *schemaChecker) expr(e ast.Expression) {
 		}
 
 	case *ast.CountSubquery:
+		for _, branch := range ast.QueryBranches(v.Query) {
+			c.singleQuery(branch)
+		}
+
+	case *ast.CollectSubquery:
 		for _, branch := range ast.QueryBranches(v.Query) {
 			c.singleQuery(branch)
 		}

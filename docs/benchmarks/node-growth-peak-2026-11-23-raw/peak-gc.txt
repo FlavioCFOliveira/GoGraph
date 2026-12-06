@@ -1,0 +1,7 @@
+GOGC=50                real    n= 4000000 hint=     0 gcs= 59 peak= 1576.0 steady= 1408.9 live= 1240.0 maxrss= 1586.8 pk/st=1.119 pk/live=1.271 rss/st=1.126 t=5.103609291s
+GOGC=50                real    n= 4000000 hint=     0 gcs= 60 peak= 1591.1 steady= 1400.1 live= 1240.1 maxrss= 1601.6 pk/st=1.136 pk/live=1.283 rss/st=1.144 t=5.123482625s
+GOMEMLIMIT=1500MiB     real    n= 4000000 hint=     0 gcs= 32 peak= 1500.0 steady= 1438.9 live= 1240.2 maxrss= 1625.1 pk/st=1.042 pk/live=1.210 rss/st=1.129 t=5.056895833s
+GOMEMLIMIT=1500MiB     real    n= 4000000 hint=     0 gcs= 32 peak= 1506.5 steady= 1444.8 live= 1240.1 maxrss= 1651.9 pk/st=1.043 pk/live=1.215 rss/st=1.143 t=5.085908375s
+GOMEMLIMIT=1300MiB     real    n= 4000000 hint=     0 gcs= 69 peak= 1404.5 steady= 1400.1 live= 1240.0 maxrss= 1552.7 pk/st=1.003 pk/live=1.133 rss/st=1.109 t=6.279944625s
+GOMEMLIMIT=1300MiB     real    n= 4000000 hint=     0 gcs= 72 peak= 1390.0 steady= 1385.9 live= 1240.0 maxrss= 1530.3 pk/st=1.003 pk/live=1.121 rss/st=1.104 t=6.357181041s
+GOMEMLIMIT=1500MiB GOGC=off (single run, raw): PEAK kind=real n=4000000 every=5000 hint=0 samples=800 gcs=9 elapsed=5.0439565s peak_res=1587007672 peak_at=3790000 peak_obj=1445749768 res_end_preGC=1575702712 obj_end=1405347664 steady_res=1534415032 live=1300629544 alloc_during_load=4164349400 maxrss=1842380800 base_maxrss=16826368 RATIO peak_res/steady_res=1.034 peak_res/live=1.220 maxrss/steady_res=1.201 alloc/live=3.202

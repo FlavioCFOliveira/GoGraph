@@ -19,7 +19,7 @@ import (
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestCase_Generic_MatchFirst(t *testing.T) {
-	row := expr.RowContext{"x": expr.IntegerValue(1)}
+	row := expr.RowContextOf(map[string]expr.Value{"x": expr.IntegerValue(1)})
 	e := &ast.CaseExpression{
 		Alternatives: []*ast.CaseAlternative{
 			{Condition: binary(varExpr("x"), "=", intLit(1)), Consequent: strLit("one")},
@@ -34,7 +34,7 @@ func TestCase_Generic_MatchFirst(t *testing.T) {
 }
 
 func TestCase_Generic_MatchSecond(t *testing.T) {
-	row := expr.RowContext{"x": expr.IntegerValue(2)}
+	row := expr.RowContextOf(map[string]expr.Value{"x": expr.IntegerValue(2)})
 	e := &ast.CaseExpression{
 		Alternatives: []*ast.CaseAlternative{
 			{Condition: binary(varExpr("x"), "=", intLit(1)), Consequent: strLit("one")},
@@ -49,7 +49,7 @@ func TestCase_Generic_MatchSecond(t *testing.T) {
 }
 
 func TestCase_Generic_NoMatchWithElse(t *testing.T) {
-	row := expr.RowContext{"x": expr.IntegerValue(99)}
+	row := expr.RowContextOf(map[string]expr.Value{"x": expr.IntegerValue(99)})
 	e := &ast.CaseExpression{
 		Alternatives: []*ast.CaseAlternative{
 			{Condition: binary(varExpr("x"), "=", intLit(1)), Consequent: strLit("one")},
@@ -68,7 +68,7 @@ func TestCase_Generic_NoMatchNoElse_Null(t *testing.T) {
 			{Condition: boolLit(false), Consequent: strLit("never")},
 		},
 	}
-	v := eval(t, e, nil, nil)
+	v := eval(t, e, expr.RowContext{}, nil)
 	if !expr.IsNull(v) {
 		t.Errorf("got %v, want null", v)
 	}
@@ -79,7 +79,7 @@ func TestCase_Generic_NoMatchNoElse_Null(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestCase_Simple_MatchArm(t *testing.T) {
-	row := expr.RowContext{"s": expr.StringValue("b")}
+	row := expr.RowContextOf(map[string]expr.Value{"s": expr.StringValue("b")})
 	e := &ast.CaseExpression{
 		Subject: varExpr("s"),
 		Alternatives: []*ast.CaseAlternative{
@@ -96,7 +96,7 @@ func TestCase_Simple_MatchArm(t *testing.T) {
 }
 
 func TestCase_Simple_NoMatchWithElse(t *testing.T) {
-	row := expr.RowContext{"s": expr.StringValue("z")}
+	row := expr.RowContextOf(map[string]expr.Value{"s": expr.StringValue("z")})
 	e := &ast.CaseExpression{
 		Subject: varExpr("s"),
 		Alternatives: []*ast.CaseAlternative{
@@ -112,7 +112,7 @@ func TestCase_Simple_NoMatchWithElse(t *testing.T) {
 
 // TestCase_Simple_NullSelector: a NULL subject never matches any WHEN arm (3VL).
 func TestCase_Simple_NullSelector(t *testing.T) {
-	row := expr.RowContext{"s": expr.Null}
+	row := expr.RowContextOf(map[string]expr.Value{"s": expr.Null})
 	e := &ast.CaseExpression{
 		Subject: varExpr("s"),
 		Alternatives: []*ast.CaseAlternative{
@@ -130,7 +130,7 @@ func TestCase_Simple_NullSelector(t *testing.T) {
 
 // TestCase_Simple_NullArm: NULL in a WHEN value does not match a concrete subject.
 func TestCase_Simple_NullArm(t *testing.T) {
-	row := expr.RowContext{"s": expr.StringValue("x")}
+	row := expr.RowContextOf(map[string]expr.Value{"s": expr.StringValue("x")})
 	e := &ast.CaseExpression{
 		Subject: varExpr("s"),
 		Alternatives: []*ast.CaseAlternative{

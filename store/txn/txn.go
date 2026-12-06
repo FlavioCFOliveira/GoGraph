@@ -352,6 +352,19 @@ const (
 	// after every pre-existing OpKind so a WAL written by an older binary never
 	// carries it, and a reader that predates it surfaces it as an unknown kind.
 	OpRemoveEdgeByHandle
+
+	// OpSetEdgePropertiesByHandle is a WAL record kind, never a buffered op: the
+	// commit encoder writes a run of two or more consecutive
+	// [OpSetEdgePropertyByHandle] ops of one transaction that name the same
+	// (src, dst, handle) as one frame of this kind, so a relationship created
+	// with n properties costs one frame instead of n (rmp #3154). Recovery
+	// applies its entries in order, exactly as it would apply the n frames. The
+	// body is the two codec-encoded endpoints, the 8-byte little-endian handle, a
+	// uint16 entry count (at least 2), then per entry a uint16-length-prefixed
+	// key and the encoded property value (see [encodeEdgePropertiesByHandleInto]).
+	// It is written only in WAL frame version 3, which every build that predates
+	// it refuses.
+	OpSetEdgePropertiesByHandle
 )
 
 // ConstraintKind is the wire tag distinguishing UNIQUE from NOT NULL in an
@@ -366,6 +379,13 @@ const (
 	ConstraintUnique ConstraintKind = iota
 	// ConstraintNotNull tags a NOT NULL constraint.
 	ConstraintNotNull
+	// ConstraintPropertyType tags a property-type constraint (rmp #2202). Its
+	// [OpCreateConstraint] / [OpDropConstraint] body carries a fourth,
+	// uint16-length-prefixed string after the name: the canonical type text
+	// ([Op.PropertyType]). A frame carrying it is written with the
+	// [OpRecordV4] marker so a build that predates it refuses the log instead
+	// of misreading the kind as NOT NULL.
+	ConstraintPropertyType
 )
 
 // IndexKind is the wire tag distinguishing hash from btree in an
@@ -380,6 +400,19 @@ const (
 	IndexKindHash IndexKind = iota
 	// IndexKindBTree is a B-tree range index.
 	IndexKindBTree
+	// IndexKindRelHash is a relationship-property index served by equality
+	// (rmp #2166). For it Label holds the relationship type.
+	IndexKindRelHash
+	// IndexKindRelBTree is a relationship-property index served by equality
+	// and range (rmp #2166).
+	IndexKindRelBTree
+	// IndexKindRelLookup is the relationship-type (LOOKUP) index over every
+	// relationship type (rmp #2166); Label and property are empty.
+	IndexKindRelLookup
+	// IndexKindBSI is a bit-sliced index over an INTEGER node property (rmp
+	// #3200). Only its definition is durable; the structure is rebuilt from
+	// the graph on open.
+	IndexKindBSI
 )
 
 // Op-record version markers. The marker is a single byte written at
@@ -427,6 +460,18 @@ const (
 	// disambiguation scheme documented above; a v1/v2/v3 reader peeks the
 	// first byte to select the decoder.
 	OpRecordV3 uint8 = 0xFD
+	// OpRecordV4 is the marker of a v4-tagged op record (rmp #2202, design
+	// docs/design-schema-indexes-376.md §2.1). Its layout is byte-identical to
+	// a v3 record; only the marker differs. It is written for exactly the
+	// frames that carry a schema record an older build would misread — today a
+	// property-type constraint — and for nothing else, so a store that holds no
+	// such record stays readable by every older build. A build that predates
+	// it rejects the frame with recovery.ErrUnsupportedRecordVersion, which is
+	// fail-stop on open: it refuses the store instead of replaying the record
+	// as something else. 0xFB is the next value of the disambiguation scheme
+	// documented above that no payload uses: 0xFC is taken by the WAL's
+	// control records (store/wal.ControlRecordTag).
+	OpRecordV4 uint8 = 0xFB
 )
 
 // codecHolder is the type-erased view of [Codec] used by Store so the
@@ -550,6 +595,18 @@ type Store[N comparable, W any] struct {
 	// commit that buffered an op is refused with [ErrReadOnlyStore]. Fixed at
 	// construction, so it is read without synchronisation.
 	readOnly bool
+
+	// recordCountCap overrides [maxSnapshotPerRecordCount] for this store; 0,
+	// the value every constructor leaves, selects the constant. Only tests set
+	// it, once, before the store is shared, so the boundary tests can run at a
+	// small cap instead of staging a million ops (rmp #3169). Read without
+	// synchronisation, like readOnly.
+	recordCountCap int
+
+	// valueCap overrides [maxSnapshotValueLen] for this store on the same terms
+	// as recordCountCap: 0 selects the constant, and only tests set it, once,
+	// before the store is shared (rmp #3169).
+	valueCap int64
 
 	inflightCond *sync.Cond
 
@@ -1118,6 +1175,10 @@ type Op[N comparable, W any] struct {
 	// ([OpCreateIndex], [OpDropIndex]). It is the zero value ([IndexKindHash])
 	// and ignored for every other op kind.
 	IndexKind IndexKind
+	// PropertyType is the canonical type text of a [ConstraintPropertyType]
+	// schema-DDL op (rmp #2202), e.g. "INTEGER | FLOAT". It is the empty
+	// string for every other op.
+	PropertyType string
 	// noEffect marks an op the latest in-memory apply of [Tx.Commit] found to
 	// change nothing, so the durable step leaves it out of the WAL (rmp #2965,
 	// round 5). It occupies the struct's existing tail padding, so an op costs
@@ -1708,6 +1769,23 @@ func (t *Tx[N, W]) CreateConstraint(kind ConstraintKind, label, property, name s
 	return nil
 }
 
+// CreatePropertyTypeConstraint buffers an [OpCreateConstraint] of kind
+// [ConstraintPropertyType] (rmp #2202): a property-type constraint named name
+// on (label).property requiring the canonical type propertyType. Like
+// [Tx.CreateConstraint] it mutates no graph state; its effect is the durable
+// record recovery replays. propertyType is stored verbatim; validating and
+// normalising it is the caller's job (the Cypher engine does).
+func (t *Tx[N, W]) CreatePropertyTypeConstraint(label, property, name, propertyType string) error {
+	if t.finished {
+		return ErrTxFinished
+	}
+	if err := checkWALSchemaString("constraint property type", propertyType); err != nil {
+		return err
+	}
+	t.ops = append(t.ops, Op[N, W]{Kind: OpCreateConstraint, ConstraintKind: ConstraintPropertyType, Label: label, Key: property, ConstraintName: name, PropertyType: propertyType})
+	return nil
+}
+
 // DropConstraint buffers an [OpDropConstraint] schema change recording that the
 // constraint of the given kind, named name, on (label).property is removed. On
 // recovery the record suppresses an earlier [OpCreateConstraint] for the same
@@ -2101,7 +2179,7 @@ func applySchemaCountOp[N comparable, W any](g *lpg.Graph[N, W], op Op[N, W]) {
 		// never goes through the engine's SetActiveConstraintCount, so a
 		// WAL-truncating checkpoint correctly judges its snapshot NOT
 		// self-sufficient and retains the OpCreateConstraint frame (#1756).
-		g.AddStoreConstraint(uint8(op.ConstraintKind), op.Label, op.Key)
+		g.AddStoreConstraintTyped(uint8(op.ConstraintKind), op.Label, op.Key, op.PropertyType)
 	case OpDropConstraint:
 		// Mirror the create: drop the store-direct constraint slot so the count
 		// falls back to zero once the last constraint is removed.
@@ -2260,13 +2338,22 @@ func (t *Tx[N, W]) advanceApply(seq uint64) {
 // after its single value has been received, so a pooled channel is always
 // empty.
 var applySlotPool = sync.Pool{
-	New: func() any { return make(chan struct{}, 1) },
+	New: func() any {
+		metrics.IncCounter("store.pool.apply_slot.new", 1)
+		return make(chan struct{}, 1)
+	},
 }
 
-//nolint:forcetypeassert // applySlotPool is an unexported package-level sync.Pool whose New returns chan struct{}, and every Put in this package passes chan struct{}
-func acquireApplySlot() chan struct{} { return applySlotPool.Get().(chan struct{}) }
+func acquireApplySlot() chan struct{} {
+	metrics.IncCounter("store.pool.apply_slot.get", 1)
+	//nolint:forcetypeassert // applySlotPool is an unexported package-level sync.Pool whose New returns chan struct{}, and every Put in this package passes chan struct{}
+	return applySlotPool.Get().(chan struct{})
+}
 
-func releaseApplySlot(ch chan struct{}) { applySlotPool.Put(ch) }
+func releaseApplySlot(ch chan struct{}) {
+	metrics.IncCounter("store.pool.apply_slot.put", 1)
+	applySlotPool.Put(ch)
+}
 
 // appendOnly performs group-commit phase 1: it encodes and appends every
 // buffered op to the WAL (without fsyncing), leaving the fsync to a separate,
@@ -2382,14 +2469,23 @@ func (t *Tx[N, W]) appendChecked(commitTS uint64) (hasSeq bool, watermark int64,
 	// The id annex (WAL v2 step 3) is resolved and encoded BEFORE the run, so the
 	// WAL writer's critical section does no mapper lookups. A failure here writes
 	// nothing and mints nothing.
-	annexBuf := getEncodeScratch()
-	defer putEncodeScratch(annexBuf)
-	annex, anErr := t.buildAnnex((*annexBuf)[:0])
+	annex, anErr := t.resolveAnnex()
+	var annexBytes []byte
+	if anErr == nil {
+		annexBuf := getEncodeScratch()
+		defer putEncodeScratch(annexBuf)
+		// Encoded here with refs by op index, so a key the codec refuses fails
+		// the commit before a sequence is minted; the run re-encodes it with
+		// frame indices only when it coalesced a run of ops (rmp #3154).
+		annexBytes, anErr = t.appendAnnex((*annexBuf)[:0], annex, nil)
+		*annexBuf = annexBytes
+	}
 	if anErr != nil {
 		t.markFinished()
 		return false, 0, anErr
 	}
-	*annexBuf = annex
+	frames := getOpFrames()
+	defer putOpFrames(frames)
 	// ONE contiguous run, not a loop of independent appends (rmp #2302, audit
 	// finding E5). Recovery commits the ops carrying a marker's own TxnSeq and
 	// discards the buffered prefix as orphaned, which is correct only while a
@@ -2400,6 +2496,7 @@ func (t *Tx[N, W]) appendChecked(commitTS uint64) (hasSeq bool, watermark int64,
 	//
 	// The per-op encoding happens INSIDE the run, so the pooled scratch buffer is
 	// still reused for every frame and the commit allocates no more than before.
+	valueLimit := t.store.snapshotValueCap()
 	mark, aerr := t.store.wal.AppendRun(func(emit func([]byte) error) error {
 		// MINT THE SEQUENCE INSIDE THE APPEND CRITICAL SECTION (rmp #2965,
 		// round 5). The WAL writer holds its mutex for the whole run, so a
@@ -2421,18 +2518,40 @@ func (t *Tx[N, W]) appendChecked(commitTS uint64) (hasSeq bool, watermark int64,
 		// the mint and the apply-gate turn survivable (rmp #2727).
 		seq := t.store.txnSeq.Add(1)
 		t.applyGateSeq, t.applyGateMinted = seq, true
-		for _, op := range t.ops {
-			payload, enErr := encodeOpTypedV3Into((*scratch)[:0], op, seq, t.store.codec, t.store.wcodec)
+		for i := 0; i < len(t.ops); {
+			// A run of by-handle property sets on one relationship is written as
+			// one OpSetEdgePropertiesByHandle frame (rmp #3154); n reports how
+			// many ops it carries, 0 when the run is a single op or its first two
+			// entries do not fit one frame, which are then written one per frame.
+			payload, n, enErr := encodeEdgePropertiesRunV3Into((*scratch)[:0], t.ops[i:], seq, t.store.codec, valueLimit)
 			if enErr != nil {
 				return enErr
+			}
+			if n == 0 {
+				payload, enErr = encodeOpTypedV3Into((*scratch)[:0], t.ops[i], seq, t.store.codec, t.store.wcodec, valueLimit)
+				if enErr != nil {
+					return enErr
+				}
+				n = 1
 			}
 			*scratch = payload // retain the (possibly grown) backing array for reuse
 			if err := emit(payload); err != nil {
 				return err
 			}
+			if n > 1 {
+				frames.add(uint64(i), n)
+			}
+			i += n
 		}
 		marker := encodeCommitV3Into((*scratch)[:0], seq, commitTS)
-		marker = append(marker, annex...)
+		if len(frames.starts) == 0 {
+			marker = append(marker, annexBytes...)
+		} else {
+			var err error
+			if marker, err = t.appendAnnex(marker, annex, frames); err != nil {
+				return err
+			}
+		}
 		*scratch = marker
 		return emit(marker)
 	})
@@ -2521,7 +2640,7 @@ func encodeOpTyped[N comparable, W any](op Op[N, W], codec Codec[N], wcodec Weig
 	const headroom = 2 + 2 // version + kind + uint16 labelLen
 	buf := make([]byte, 0, headroom+len(op.Label)+32)
 	buf = append(buf, OpRecordV2, byte(op.Kind))
-	return appendOpBodyTyped(buf, op, codec, wcodec)
+	return appendOpBodyTyped(buf, op, codec, wcodec, maxSnapshotValueLen)
 }
 
 // encodeScratchPool recycles the byte buffers used to serialise WAL op
@@ -2548,6 +2667,7 @@ var encodeScratchPool = sync.Pool{
 		// matching the historical `headroom + len(label) + 32` sizing. Larger
 		// payloads grow the buffer once and that larger capacity is retained
 		// in the pool, so the steady state is allocation-free.
+		metrics.IncCounter("store.pool.encode_scratch.new", 1)
 		b := make([]byte, 0, 256)
 		return &b
 	},
@@ -2555,6 +2675,7 @@ var encodeScratchPool = sync.Pool{
 
 // getEncodeScratch borrows a zero-length, capacity-retaining scratch buffer.
 func getEncodeScratch() *[]byte {
+	metrics.IncCounter("store.pool.encode_scratch.get", 1)
 	//nolint:forcetypeassert // encodeScratchPool is an unexported package-level sync.Pool whose New returns *[]byte, and every Put in this package passes *[]byte
 	return encodeScratchPool.Get().(*[]byte)
 }
@@ -2565,6 +2686,7 @@ func getEncodeScratch() *[]byte {
 // has already copied the payload synchronously before this is called.
 func putEncodeScratch(b *[]byte) {
 	*b = (*b)[:0]
+	metrics.IncCounter("store.pool.encode_scratch.put", 1)
 	encodeScratchPool.Put(b)
 }
 
@@ -2574,10 +2696,10 @@ func putEncodeScratch(b *[]byte) {
 // layout produced is identical (version + kind + 8-byte txnSeq + v2 body), so
 // the on-disk frame is byte-for-byte the same regardless of which encoder built
 // the payload.
-func encodeOpTypedV3Into[N comparable, W any](buf []byte, op Op[N, W], seq uint64, codec Codec[N], wcodec WeightCodec[W]) ([]byte, error) {
-	buf = append(buf, OpRecordV3, byte(op.Kind))
+func encodeOpTypedV3Into[N comparable, W any](buf []byte, op Op[N, W], seq uint64, codec Codec[N], wcodec WeightCodec[W], valueLimit int64) ([]byte, error) {
+	buf = append(buf, opRecordMarker(&op), byte(op.Kind))
 	buf = binary.LittleEndian.AppendUint64(buf, seq)
-	return appendOpBodyTyped(buf, op, codec, wcodec)
+	return appendOpBodyTyped(buf, op, codec, wcodec, valueLimit)
 }
 
 // encodeCommitV3Into serialises the [OpCommit] marker into the supplied buffer
@@ -2631,7 +2753,7 @@ func encodeCommitV3Into(buf []byte, seq, commitTS uint64) []byte {
 func encodeOpTypedV3[N comparable, W any](op Op[N, W], seq uint64, codec Codec[N], wcodec WeightCodec[W]) ([]byte, error) {
 	const headroom = 2 + 8 + 2 // version + kind + txnSeq + uint16 labelLen
 	buf := make([]byte, 0, headroom+len(op.Label)+32)
-	return encodeOpTypedV3Into(buf, op, seq, codec, wcodec)
+	return encodeOpTypedV3Into(buf, op, seq, codec, wcodec, maxSnapshotValueLen)
 }
 
 // encodeCommitV3 serialises the [OpCommit] marker for a v3 transaction:
@@ -2648,16 +2770,19 @@ func encodeCommitV3(seq, commitTS uint64) []byte {
 // appendOpBodyTyped appends the codec-encoded body for op to buf (which
 // already holds the version + kind, and for v3 the txnSeq). The body
 // layout is shared verbatim by the v2 and v3 encoders.
-func appendOpBodyTyped[N comparable, W any](buf []byte, op Op[N, W], codec Codec[N], wcodec WeightCodec[W]) ([]byte, error) {
+//
+// valueLimit is the snapshot fold bound on a property value:
+// [maxSnapshotValueLen] in production (rmp #3169).
+func appendOpBodyTyped[N comparable, W any](buf []byte, op Op[N, W], codec Codec[N], wcodec WeightCodec[W], valueLimit int64) ([]byte, error) {
 	switch op.Kind {
 	case OpAddNode, OpRemoveNode, OpRemoveNodeLabel:
 		return encodeOpNodeOnly(buf, op, codec)
 	case OpSetNodeProperty, OpDelNodeProperty:
-		return encodeOpNodeProperty(buf, op, codec)
+		return encodeOpNodeProperty(buf, op, codec, valueLimit)
 	case OpRemoveEdge:
 		return encodeOpEdgeNoTail(buf, op, codec)
 	case OpSetEdgeProperty, OpDelEdgeProperty:
-		return encodeOpEdgeProperty(buf, op, codec)
+		return encodeOpEdgeProperty(buf, op, codec, valueLimit)
 	case OpAddEdgeWeighted:
 		return encodeOpEdgeWeighted(buf, op, codec, wcodec)
 	case OpAddEdgeH:
@@ -2680,7 +2805,7 @@ func appendOpBodyTyped[N comparable, W any](buf []byte, op Op[N, W], codec Codec
 		// omits it for OpDelEdgePropertyByHandle), so the Del frame is
 		// byte-symmetric to OpDelEdgeProperty plus the trailing handle.
 		var err error
-		if buf, err = encodeOpEdgeProperty(buf, op, codec); err != nil {
+		if buf, err = encodeOpEdgeProperty(buf, op, codec, valueLimit); err != nil {
 			return nil, err
 		}
 		return binary.LittleEndian.AppendUint64(buf, op.Handle), nil
@@ -2743,7 +2868,34 @@ func appendOpConstraintBody[N comparable, W any](buf []byte, op Op[N, W]) ([]byt
 	//nolint:gosec // G115: bounded by checkWALSchemaString("constraint name") at txn.go:2170, which fail-stops any identifier over maxWALSchemaStringLen (65535)
 	buf = binary.LittleEndian.AppendUint16(buf, uint16(len(op.ConstraintName)))
 	buf = append(buf, op.ConstraintName...)
+	if op.ConstraintKind == ConstraintPropertyType {
+		// The canonical type text (rmp #2202), present only for this kind; the
+		// frame carries the OpRecordV4 marker, so no older build reads it.
+		if err := checkWALSchemaString("constraint property type", op.PropertyType); err != nil {
+			return nil, err
+		}
+		//nolint:gosec // G115: bounded by checkWALSchemaString("constraint property type") on the line above
+		buf = binary.LittleEndian.AppendUint16(buf, uint16(len(op.PropertyType)))
+		buf = append(buf, op.PropertyType...)
+	}
 	return buf, nil
+}
+
+// opRecordMarker returns the op-record marker a frame of op carries:
+// [OpRecordV4] for a schema record an older build would misread (rmp #2202,
+// rmp #2166),
+// [OpRecordV3] for everything else. See [OpRecordV4].
+func opRecordMarker[N comparable, W any](op *Op[N, W]) uint8 {
+	if (op.Kind == OpCreateConstraint || op.Kind == OpDropConstraint) && op.ConstraintKind == ConstraintPropertyType {
+		return OpRecordV4
+	}
+	// An index kind above IndexKindBTree (rmp #2166) would read as a node btree
+	// in an older build, whose IndexDefsFromRecovery maps every non-hash kind to
+	// one.
+	if op.Kind == OpCreateIndex && op.IndexKind > IndexKindBTree {
+		return OpRecordV4
+	}
+	return OpRecordV3
 }
 
 // maxWALSchemaStringLen is the largest byte length a uint16 length prefix in
@@ -3071,9 +3223,39 @@ func snapshotEncodedScalarLen(v lpg.PropertyValue) int64 {
 		return 16
 	case lpg.PropBool:
 		return 1
+	case lpg.PropTemporal:
+		return temporalEncodedLen(v)
+	case lpg.PropPoint:
+		return pointEncodedLen(v)
 	default:
 		return 0
 	}
+}
+
+// pointEncodedLen is the length of a PropPoint's binary encoding (24 or 32
+// bytes; rmp #2048). An invalid value measures 0; [appendPropertyValue] refuses
+// it.
+func pointEncodedLen(v lpg.PropertyValue) int64 {
+	p, _ := v.Point()
+	var scratch [32]byte
+	b, err := p.AppendBinary(scratch[:0])
+	if err != nil {
+		return 0
+	}
+	return int64(len(b))
+}
+
+// temporalEncodedLen is the length of a PropTemporal's binary encoding, the
+// value bytes both this package and store/snapshot write for it (rmp #3186). An
+// invalid value measures 0; [appendPropertyValue] refuses it.
+func temporalEncodedLen(v lpg.PropertyValue) int64 {
+	t, _ := v.Temporal()
+	var scratch [320]byte
+	b, err := t.AppendBinary(scratch[:0])
+	if err != nil {
+		return 0
+	}
+	return int64(len(b))
 }
 
 // checkSnapshotFoldableLen rejects a property value whose snapshot encoding
@@ -3083,11 +3265,23 @@ func snapshotEncodedScalarLen(v lpg.PropertyValue) int64 {
 // It takes the length rather than the value so the bound can be pinned at its
 // exact boundary without materialising a gigabyte, the way store/snapshot's own
 // checkSnapshotValueLen is pinned.
-func checkSnapshotFoldableLen(what string, n int64) error {
-	if n > maxSnapshotValueLen {
-		return errFieldTooLongN(ErrValueTooLong, what, n, maxSnapshotValueLen)
+//
+// limit is [maxSnapshotValueLen] on every production path; only tests pass a
+// smaller one, through [Store.snapshotValueCap] (rmp #3169).
+func checkSnapshotFoldableLen(what string, n, limit int64) error {
+	if n > limit {
+		return errFieldTooLongN(ErrValueTooLong, what, n, uint64(limit)) //nolint:gosec // G115: limit is a positive cap (maxSnapshotValueLen or a smaller test cap)
 	}
 	return nil
+}
+
+// snapshotValueCap is the property-value fold bound this store enforces:
+// [maxSnapshotValueLen] unless a test lowered it through valueCap (rmp #3169).
+func (s *Store[N, W]) snapshotValueCap() int64 {
+	if s.valueCap > 0 {
+		return s.valueCap
+	}
+	return maxSnapshotValueLen
 }
 
 // checkFlatPropertyList refuses a [lpg.PropList] that contains a PropList
@@ -3256,9 +3450,14 @@ func encodeOpNodeOnly[N comparable, W any](buf []byte, op Op[N, W], codec Codec[
 // bounded inside [encodePropertyValue]. The two limits differ by design — a
 // 70000-byte property value is legitimate and must keep working, a 70000-byte
 // property key cannot be represented (rmp #2742).
-func encodeOpNodeProperty[N comparable, W any](buf []byte, op Op[N, W], codec Codec[N]) ([]byte, error) {
+func encodeOpNodeProperty[N comparable, W any](buf []byte, op Op[N, W], codec Codec[N], valueLimit int64) ([]byte, error) {
 	if err := checkWALSchemaString("node property key", op.Key); err != nil {
 		return nil, err
+	}
+	if op.Kind == OpSetNodeProperty {
+		if err := checkFoldablePropertyValue(op.Value, valueLimit); err != nil {
+			return nil, err
+		}
 	}
 	var zero N
 	var err error
@@ -3272,7 +3471,7 @@ func encodeOpNodeProperty[N comparable, W any](buf []byte, op Op[N, W], codec Co
 	buf = binary.LittleEndian.AppendUint16(buf, uint16(len(op.Key)))
 	buf = append(buf, op.Key...)
 	if op.Kind == OpSetNodeProperty {
-		if buf, err = encodePropertyValue(buf, op.Value); err != nil {
+		if buf, err = appendPropertyValue(buf, op.Value); err != nil {
 			return nil, err
 		}
 	}
@@ -3297,9 +3496,14 @@ func encodeOpEdgeNoTail[N comparable, W any](buf []byte, op Op[N, W], codec Code
 // OpSetEdgeProperty / OpDelEdgeProperty.
 //
 // Key and value are bounded exactly as in [encodeOpNodeProperty] (rmp #2742).
-func encodeOpEdgeProperty[N comparable, W any](buf []byte, op Op[N, W], codec Codec[N]) ([]byte, error) {
+func encodeOpEdgeProperty[N comparable, W any](buf []byte, op Op[N, W], codec Codec[N], valueLimit int64) ([]byte, error) {
 	if err := checkWALSchemaString("edge property key", op.Key); err != nil {
 		return nil, err
+	}
+	if op.Kind == OpSetEdgeProperty || op.Kind == OpSetEdgePropertyByHandle {
+		if err := checkFoldablePropertyValue(op.Value, valueLimit); err != nil {
+			return nil, err
+		}
 	}
 	var err error
 	if buf, err = codec.Encode(buf, op.Src); err != nil {
@@ -3312,7 +3516,7 @@ func encodeOpEdgeProperty[N comparable, W any](buf []byte, op Op[N, W], codec Co
 	buf = binary.LittleEndian.AppendUint16(buf, uint16(len(op.Key)))
 	buf = append(buf, op.Key...)
 	if op.Kind == OpSetEdgeProperty || op.Kind == OpSetEdgePropertyByHandle {
-		if buf, err = encodePropertyValue(buf, op.Value); err != nil {
+		if buf, err = appendPropertyValue(buf, op.Value); err != nil {
 			return nil, err
 		}
 	}
@@ -3394,9 +3598,11 @@ func encodeOpEdgeWithLabel[N comparable, W any](buf []byte, op Op[N, W], codec C
 //	...value bytes...
 //
 // Kind tags map 1:1 to [lpg.PropString], [lpg.PropInt64], [lpg.PropFloat64],
-// [lpg.PropBool], [lpg.PropTime], [lpg.PropBytes], [lpg.PropList]. For
-// [lpg.PropString] and [lpg.PropBytes] the value is prefixed with a uint32 LE
-// length. For [lpg.PropInt64] the value is a signed varint. For [lpg.PropFloat64]
+// [lpg.PropBool], [lpg.PropTime], [lpg.PropBytes], [lpg.PropList],
+// [lpg.PropTemporal], [lpg.PropPoint]. For [lpg.PropString], [lpg.PropBytes],
+// [lpg.PropTemporal] and [lpg.PropPoint] the value is prefixed with a uint32 LE
+// length; a PropTemporal's value is its [lpg.Temporal.AppendBinary] encoding and
+// a PropPoint's its [lpg.Point.AppendBinary] encoding. For [lpg.PropInt64] the value is a signed varint. For [lpg.PropFloat64]
 // the value is a uint64 LE IEEE-754 bit pattern. For [lpg.PropBool] the value is
 // a single byte (0 or 1). For [lpg.PropTime] the value is the UTC Unix nanoseconds
 // as a signed varint. For [lpg.PropList] the value is a uint32 LE element-count
@@ -3408,9 +3614,22 @@ func encodeOpEdgeWithLabel[N comparable, W any](buf []byte, op Op[N, W], codec C
 //
 // A list element is a scalar. A PropList element is refused with
 // [ErrNestedPropertyList] before any byte is written, and no element kind other
-// than the seven above can occur, so every payload this format emits is one a
+// than the nine above can occur, so every payload this format emits is one a
 // decoder can read back.
 func encodePropertyValue(buf []byte, v lpg.PropertyValue) ([]byte, error) {
+	if err := checkFoldablePropertyValue(v, maxSnapshotValueLen); err != nil {
+		return nil, err
+	}
+	return appendPropertyValue(buf, v)
+}
+
+// checkFoldablePropertyValue is the admission half of [encodePropertyValue]:
+// it refuses a value the checkpoint format could never fold, against
+// valueLimit ([maxSnapshotValueLen] in production, a smaller cap only from a
+// test store, rmp #3169). The op encoders call it BEFORE their codec calls, so
+// valueLimit is consumed while it is still in a register and is not spilled
+// across the codec's interface calls.
+func checkFoldablePropertyValue(v lpg.PropertyValue, valueLimit int64) error {
 	// Refuse a value the CHECKPOINT format could never fold, before a byte of it
 	// reaches the WAL (rmp #2750). This is the TIGHTER of the two bounds this
 	// function enforces, and is measured in the snapshot's encoding rather than
@@ -3439,10 +3658,10 @@ func encodePropertyValue(buf []byte, v lpg.PropertyValue) ([]byte, error) {
 		// the refusal message honest — it names the offending element rather
 		// than a length and a cap (rmp #2783).
 		if err := checkFlatPropertyList(v); err != nil {
-			return nil, err
+			return err
 		}
-		if err := checkSnapshotFoldableLen("property value", snapshotEncodedValueLen(v)); err != nil {
-			return nil, err
+		if err := checkSnapshotFoldableLen("property value", snapshotEncodedValueLen(v), valueLimit); err != nil {
+			return err
 		}
 	default:
 		// PropString, PropBytes, and any kind added later. None of them can
@@ -3451,10 +3670,16 @@ func encodePropertyValue(buf []byte, v lpg.PropertyValue) ([]byte, error) {
 		// through it cost 1.0ns/op for a call that could only ever return nil
 		// (5.319n -> 6.316n on a string value, p=0.002 n=6), and this package
 		// treats a check that cannot fail as waste rather than as defence.
-		if err := checkSnapshotFoldableLen("property value", snapshotEncodedValueLen(v)); err != nil {
-			return nil, err
+		if err := checkSnapshotFoldableLen("property value", snapshotEncodedValueLen(v), valueLimit); err != nil {
+			return err
 		}
 	}
+	return nil
+}
+
+// appendPropertyValue appends v's WAL encoding to buf. The caller has already
+// admitted v through [checkFoldablePropertyValue].
+func appendPropertyValue(buf []byte, v lpg.PropertyValue) ([]byte, error) {
 	buf = append(buf, byte(v.Kind()))
 	switch v.Kind() {
 	case lpg.PropString:
@@ -3489,6 +3714,31 @@ func encodePropertyValue(buf []byte, v lpg.PropertyValue) ([]byte, error) {
 		//nolint:gosec // G115: bounded by checkWALValueLen("property bytes value") at txn.go:2494, which fail-stops any value over maxWALValueLen (MaxUint32) before this prefix is written (rmp #2742)
 		buf = binary.LittleEndian.AppendUint32(buf, uint32(len(bs)))
 		buf = append(buf, bs...)
+	case lpg.PropTemporal:
+		// uint32 length, then the lpg.Temporal binary encoding (rmp #3186). The
+		// length is patched in after the encoding is appended, so the value is
+		// encoded once, in place.
+		t, _ := v.Temporal()
+		at := len(buf)
+		buf = append(buf, 0, 0, 0, 0)
+		var err error
+		if buf, err = t.AppendBinary(buf); err != nil {
+			return nil, err
+		}
+		//nolint:gosec // G115: an encoded temporal is at most a few hundred bytes
+		binary.LittleEndian.PutUint32(buf[at:], uint32(len(buf)-at-4))
+	case lpg.PropPoint:
+		// uint32 length, then the lpg.Point binary encoding (rmp #2048), patched
+		// in place exactly as the temporal arm does.
+		p, _ := v.Point()
+		at := len(buf)
+		buf = append(buf, 0, 0, 0, 0)
+		var err error
+		if buf, err = p.AppendBinary(buf); err != nil {
+			return nil, err
+		}
+		//nolint:gosec // G115: an encoded point is 24 or 32 bytes
+		binary.LittleEndian.PutUint32(buf[at:], uint32(len(buf)-at-4))
 	case lpg.PropList:
 		return encodeTxnListProp(buf, v)
 	}
@@ -3542,6 +3792,18 @@ func encodeTxnListProp(buf []byte, v lpg.PropertyValue) ([]byte, error) {
 		case lpg.PropBytes:
 			bs, _ := elem.Bytes()
 			payload = append(payload, bs...)
+		case lpg.PropTemporal:
+			t, _ := elem.Temporal()
+			var err error
+			if payload, err = t.AppendBinary(payload); err != nil {
+				return nil, err
+			}
+		case lpg.PropPoint:
+			p, _ := elem.Point()
+			var err error
+			if payload, err = p.AppendBinary(payload); err != nil {
+				return nil, err
+			}
 		}
 		if err := checkWALValueLen("property list element payload", len(payload)); err != nil {
 			return nil, err
@@ -3575,6 +3837,26 @@ func decodePropertyValue(buf []byte) (lpg.PropertyValue, []byte, error) {
 		return decodeTxnTimeProp(buf)
 	case lpg.PropBytes:
 		return decodeTxnBytesProp(buf)
+	case lpg.PropTemporal:
+		body, rest, err := decodeTxnLengthPrefixed(buf, "temporal")
+		if err != nil {
+			return lpg.PropertyValue{}, rest, err
+		}
+		var t lpg.Temporal
+		if err := t.UnmarshalBinary(body); err != nil {
+			return lpg.PropertyValue{}, rest, fmt.Errorf("txn: %w", err)
+		}
+		return lpg.TemporalValue(t), rest, nil
+	case lpg.PropPoint:
+		body, rest, err := decodeTxnLengthPrefixed(buf, "point")
+		if err != nil {
+			return lpg.PropertyValue{}, rest, err
+		}
+		var p lpg.Point
+		if err := p.UnmarshalBinary(body); err != nil {
+			return lpg.PropertyValue{}, rest, fmt.Errorf("txn: %w", err)
+		}
+		return lpg.PointValue(p), rest, nil
 	case lpg.PropList:
 		return decodeTxnListProp(buf)
 	default:
@@ -3682,6 +3964,18 @@ func decodeTxnListElement(kind lpg.PropertyKind, payload []byte) (lpg.PropertyVa
 		cp := make([]byte, len(payload))
 		copy(cp, payload)
 		return lpg.BytesValue(cp), nil
+	case lpg.PropTemporal:
+		var t lpg.Temporal
+		if err := t.UnmarshalBinary(payload); err != nil {
+			return lpg.PropertyValue{}, fmt.Errorf("txn: PropList element: %w", err)
+		}
+		return lpg.TemporalValue(t), nil
+	case lpg.PropPoint:
+		var p lpg.Point
+		if err := p.UnmarshalBinary(payload); err != nil {
+			return lpg.PropertyValue{}, fmt.Errorf("txn: PropList element: %w", err)
+		}
+		return lpg.PointValue(p), nil
 	default:
 		return lpg.PropertyValue{}, fmt.Errorf("txn: PropList element: unknown kind %d", kind)
 	}

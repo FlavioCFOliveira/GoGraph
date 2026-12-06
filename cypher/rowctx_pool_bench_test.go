@@ -19,8 +19,13 @@ package cypher
 // i.e. ~28 ns/row was the clear() of an over-sized map, and ~39 ns is the map
 // machinery itself, which only positional binding removes (task #2210).
 //
-// These benchmarks measure the real acquire → populate → release cycle at each schema
-// width, so the fix is measured on the actual code path rather than on a model of it.
+// Since #2876 the bindings are positional slots named by a plan-time
+// [expr.RowLayout], so the cycle below fills slots by index and clears exactly the
+// row's width; the map figures above are the history the change replaced.
+//
+// These benchmarks measure the real acquire → populate → read → release cycle at
+// each schema width, so the cost is measured on the actual code path rather than on
+// a model of it.
 //
 //	go test -run=^$ -bench='BenchmarkRowCtxPool' -benchmem -count=8 ./cypher/
 //
@@ -47,26 +52,30 @@ func rowCtxBenchSchema(width int) (map[string]int, exec.Row) {
 	return schema, row
 }
 
-// benchRowCtxCycle measures one acquire → populate → release cycle at the given schema
-// width — exactly what one row of a filtered scan pays for its variable bindings.
+// benchRowCtxCycle measures one acquire → populate → read → release cycle at the
+// given schema width — exactly what one row of a filtered scan pays for its variable
+// bindings.
 //
-// It populates through the same loop populateRowCtx runs for a plain scalar column (no
-// path/VLE/edge metadata and no graph), which is the common case and the one the audit
-// measured; the point of the benchmark is the map's acquire/clear/write cost, and that
-// is independent of which branch fills each entry.
+// It populates through the same store populateRowCtx performs for a plain scalar
+// column (no path/VLE/edge metadata and no graph), which is the common case and the
+// one the audit measured, and reads every binding back BY NAME through the layout, as
+// an expression's variable reads do.
 func benchRowCtxCycle(b *testing.B, width int) {
 	schema, row := rowCtxBenchSchema(width)
+	rs := newRowSchema(schema)
+	layout := newWalkLayout(rs.walk)
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		p := acquireRowCtx(len(schema))
-		for name, col := range schema {
-			p.ctx[name] = row[col]
+		p := acquireRowCtx(rs.width)
+		slots := p.slotsFor(rs.width)
+		for j, w := range rs.walk {
+			slots[j] = row[w.col]
 		}
-		// Read every binding back, as an expression over the row would.
-		for name := range schema {
-			if _, ok := p.ctx[name]; !ok {
-				b.Fatalf("binding %q missing", name)
+		ctx := expr.NewRowContext(layout, slots)
+		for _, w := range rs.walk {
+			if _, ok := ctx.Get(w.name); !ok {
+				b.Fatalf("binding %q missing", w.name)
 			}
 		}
 		releaseRowCtx(p)

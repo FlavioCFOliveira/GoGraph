@@ -18,7 +18,7 @@ import (
 //
 // The Mapper's read fast path takes only an RLock and reinterprets the
 // key via unsafe.Pointer in shardFor; the write path takes the Lock,
-// appends to the reverse slice and writes the forward map. The standing
+// appends to the reverse slice and writes the key index. The standing
 // concurrency gate for this package is `go test -race`. The existing
 // short tests either pre-populate before reading or read only keys the
 // same goroutine just interned; none drives Lookup/Resolve/Walk against a

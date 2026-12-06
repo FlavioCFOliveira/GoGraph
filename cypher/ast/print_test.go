@@ -16,8 +16,11 @@ import (
 // ASTEqual: structural equality ignoring Position fields.
 // ─────────────────────────────────────────────────────────────────────────────
 
-// zeroPositions returns a deep copy of v with all ast.Position fields zeroed.
-// It uses reflect to recurse through the value tree.
+// zeroPositions returns a deep copy of v with all ast.Position fields zeroed,
+// and every ast.ProjectionItem.Text emptied: like a position, the text is how
+// the source spelt the item (rmp #3213), which a printed-and-reparsed query
+// legitimately respells (n.`filter` prints as n.filter). It uses reflect
+// to recurse through the value tree.
 func zeroPositions(v reflect.Value) reflect.Value {
 	switch v.Kind() {
 	case reflect.Pointer:
@@ -37,6 +40,9 @@ func zeroPositions(v reflect.Value) reflect.Value {
 			if fieldType.Type == posType {
 				// Leave as zero value.
 				continue
+			}
+			if v.Type() == reflect.TypeOf(ast.ProjectionItem{}) && fieldType.Name == "Text" {
+				continue // source spelling, not structure
 			}
 			cp.Field(i).Set(zeroPositions(v.Field(i)))
 		}

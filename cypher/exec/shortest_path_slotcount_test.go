@@ -272,7 +272,7 @@ func TestAllShortestPathsSlotCount_ChargesASlotTheTypeFilterRejected(t *testing.
 //
 // Init is NOT called once per query. A shortestPath whose endpoints come from an
 // outer pattern is planned under a CorrelatedApply, which re-Inits its inner plan
-// for EVERY outer row (see [ShortestPath.revPrepared], which exists precisely
+// for EVERY outer row (see [ShortestPath.revMemo], which exists precisely
 // because of that). A counter reset in Init would report the last row's search
 // and call it the operator's cost.
 //

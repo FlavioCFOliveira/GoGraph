@@ -1,0 +1,519 @@
+package cypher
+
+// Eviction-policy comparison for the plan cache (rmp #3047). The production
+// 16-shard LRU ([planCache]) is measured against two prototypes written from
+// their papers, under the SAME layout: the same shard count, the same per-shard
+// capacity split, the same seeded maphash shard selection, the same per-shard
+// sync.Mutex and the same metrics events. Only the eviction policy differs.
+//
+//   - S3-FIFO: J. Yang, Y. Zhang, Z. Qiu, Y. Yue, K. V. Rashmi, "FIFO queues are
+//     all you need for cache eviction", SOSP 2023, Algorithm 1.
+//   - W-TinyLFU: G. Einziger, R. Friedman, B. Manes, "TinyLFU: A Highly Efficient
+//     Cache Admission Policy", ACM Transactions on Storage 13(4), 2017, §4
+//     (1% LRU window, segmented-LRU main 20/80, count-min frequency sketch with
+//     4-bit counters halved every 10×capacity additions).
+
+import (
+	"container/list"
+	"fmt"
+	"hash/maphash"
+	"math/rand/v2"
+	"sync"
+	"testing"
+
+	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
+)
+
+// planCachePolicy is the surface the comparison drives; [planCache] satisfies it.
+type planCachePolicy interface {
+	get(key string) (*planCacheEntry, bool)
+	loadOrStore(key string, entry *planCacheEntry) (*planCacheEntry, bool)
+}
+
+// policyShardCaps splits capacity over n shards exactly as
+// [newPlanCacheWithShards] does.
+func policyShardCaps(capacity, n int) []int {
+	caps := make([]int, n)
+	base, rem := capacity/n, capacity%n
+	for i := range caps {
+		caps[i] = base
+		if i < rem {
+			caps[i]++
+		}
+	}
+	return caps
+}
+
+// ---- S3-FIFO ----
+
+type s3Node struct {
+	key   string
+	value *planCacheEntry
+	freq  uint8 // 0..3
+	main  bool  // in M (true) or S (false)
+}
+
+type s3Shard struct {
+	mu        sync.Mutex
+	by        map[string]*list.Element
+	small     *list.List // *s3Node; front = newest
+	main      *list.List // *s3Node
+	ghost     *list.List // string keys; front = newest
+	ghostBy   map[string]*list.Element
+	cap, sCap int
+	_         [64]byte
+}
+
+type s3fifoCache struct {
+	shards []s3Shard
+	seed   maphash.Seed
+	mask   uint64
+}
+
+func newS3FIFOCache(capacity int) *s3fifoCache {
+	c := &s3fifoCache{shards: make([]s3Shard, planCacheShards), seed: maphash.MakeSeed(), mask: planCacheShards - 1}
+	for i, sc := range policyShardCaps(capacity, planCacheShards) {
+		s := &c.shards[i]
+		s.cap, s.sCap = sc, max(1, sc/10)
+		s.by = make(map[string]*list.Element, sc)
+		s.small, s.main, s.ghost = list.New(), list.New(), list.New()
+		s.ghostBy = make(map[string]*list.Element, sc)
+	}
+	return c
+}
+
+func (c *s3fifoCache) shardFor(key string) *s3Shard {
+	return &c.shards[maphash.String(c.seed, key)&c.mask]
+}
+
+func (c *s3fifoCache) get(key string) (*planCacheEntry, bool) {
+	s := c.shardFor(key)
+	s.mu.Lock()
+	e, ok := s.by[key]
+	var v *planCacheEntry
+	if ok {
+		n := e.Value.(*s3Node)
+		n.freq = min(n.freq+1, 3)
+		v = n.value
+	}
+	s.mu.Unlock()
+	if ok {
+		metrics.IncCounter("cypher.plan_cache.hits", 1)
+		return v, true
+	}
+	metrics.IncCounter("cypher.plan_cache.misses", 1)
+	return nil, false
+}
+
+func (c *s3fifoCache) loadOrStore(key string, entry *planCacheEntry) (*planCacheEntry, bool) {
+	s := c.shardFor(key)
+	s.mu.Lock()
+	if e, ok := s.by[key]; ok {
+		n := e.Value.(*s3Node)
+		n.freq = min(n.freq+1, 3)
+		s.mu.Unlock()
+		return n.value, true
+	}
+	evicted := false
+	for len(s.by) >= s.cap {
+		s.evict()
+		evicted = true
+	}
+	n := &s3Node{key: key, value: entry}
+	if g, ok := s.ghostBy[key]; ok {
+		s.ghost.Remove(g)
+		delete(s.ghostBy, key)
+		n.main = true
+		s.by[key] = s.main.PushFront(n)
+	} else {
+		s.by[key] = s.small.PushFront(n)
+	}
+	s.mu.Unlock()
+	if evicted {
+		metrics.IncCounter("cypher.plan_cache.evictions", 1)
+	}
+	return entry, false
+}
+
+func (s *s3Shard) evict() {
+	if s.small.Len() >= s.sCap {
+		s.evictSmall()
+	} else {
+		s.evictMain()
+	}
+}
+
+func (s *s3Shard) evictSmall() {
+	for s.small.Len() > 0 {
+		t := s.small.Back()
+		n := t.Value.(*s3Node)
+		s.small.Remove(t)
+		if n.freq > 1 {
+			n.main = true
+			s.by[n.key] = s.main.PushFront(n)
+			if s.main.Len() > s.cap-s.sCap {
+				s.evictMain()
+			}
+			continue
+		}
+		delete(s.by, n.key)
+		s.ghostBy[n.key] = s.ghost.PushFront(n.key)
+		if s.ghost.Len() > s.cap-s.sCap {
+			old := s.ghost.Back()
+			s.ghost.Remove(old)
+			delete(s.ghostBy, old.Value.(string))
+		}
+		return
+	}
+}
+
+func (s *s3Shard) evictMain() {
+	for s.main.Len() > 0 {
+		t := s.main.Back()
+		n := t.Value.(*s3Node)
+		if n.freq > 0 {
+			n.freq--
+			s.main.MoveToFront(t)
+			continue
+		}
+		s.main.Remove(t)
+		delete(s.by, n.key)
+		return
+	}
+}
+
+// ---- W-TinyLFU ----
+
+const (
+	wtWindow = iota
+	wtProbation
+	wtProtected
+)
+
+type wtNode struct {
+	key   string
+	value *planCacheEntry
+	hash  uint64
+	where uint8
+}
+
+// wtSketch is a 4-row count-min sketch of 4-bit (saturating at 15) counters.
+type wtSketch struct {
+	rows        [4][]uint8
+	mask        uint64
+	adds, reset int
+}
+
+func newWTSketch(capacity int) wtSketch {
+	w := 16
+	for w < capacity {
+		w *= 2
+	}
+	var s wtSketch
+	for i := range s.rows {
+		s.rows[i] = make([]uint8, w)
+	}
+	s.mask, s.reset = uint64(w-1), 10*max(capacity, 1)
+	return s
+}
+
+func wtIndex(h uint64, i int) uint64 {
+	x := h + uint64(i)*0x9e3779b97f4a7c15
+	x ^= x >> 31
+	x *= 0xbf58476d1ce4e5b9
+	return x ^ x>>29
+}
+
+func (s *wtSketch) increment(h uint64) {
+	for i := range s.rows {
+		if c := &s.rows[i][wtIndex(h, i)&s.mask]; *c < 15 {
+			*c++
+		}
+	}
+	s.adds++
+	if s.adds >= s.reset {
+		for i := range s.rows {
+			for j := range s.rows[i] {
+				s.rows[i][j] >>= 1
+			}
+		}
+		s.adds /= 2
+	}
+}
+
+func (s *wtSketch) estimate(h uint64) uint8 {
+	m := uint8(15)
+	for i := range s.rows {
+		m = min(m, s.rows[i][wtIndex(h, i)&s.mask])
+	}
+	return m
+}
+
+type wtShard struct {
+	mu                          sync.Mutex
+	by                          map[string]*list.Element
+	lists                       [3]*list.List // window, probation, protected; front = MRU
+	sketch                      wtSketch
+	windowCap, mainCap, protCap int
+	_                           [64]byte
+}
+
+type wtinylfuCache struct {
+	shards []wtShard
+	seed   maphash.Seed
+	mask   uint64
+}
+
+func newWTinyLFUCache(capacity int) *wtinylfuCache {
+	c := &wtinylfuCache{shards: make([]wtShard, planCacheShards), seed: maphash.MakeSeed(), mask: planCacheShards - 1}
+	for i, sc := range policyShardCaps(capacity, planCacheShards) {
+		s := &c.shards[i]
+		s.windowCap = max(1, sc/100)
+		s.mainCap = sc - s.windowCap
+		s.protCap = s.mainCap * 8 / 10
+		s.by = make(map[string]*list.Element, sc)
+		for j := range s.lists {
+			s.lists[j] = list.New()
+		}
+		s.sketch = newWTSketch(sc)
+	}
+	return c
+}
+
+func (c *wtinylfuCache) get(key string) (*planCacheEntry, bool) {
+	h := maphash.String(c.seed, key)
+	s := &c.shards[h&c.mask]
+	s.mu.Lock()
+	s.sketch.increment(h)
+	e, ok := s.by[key]
+	var v *planCacheEntry
+	if ok {
+		v = s.onHit(e)
+	}
+	s.mu.Unlock()
+	if ok {
+		metrics.IncCounter("cypher.plan_cache.hits", 1)
+		return v, true
+	}
+	metrics.IncCounter("cypher.plan_cache.misses", 1)
+	return nil, false
+}
+
+func (s *wtShard) onHit(e *list.Element) *planCacheEntry {
+	n := e.Value.(*wtNode)
+	switch n.where {
+	case wtWindow, wtProtected:
+		s.lists[n.where].MoveToFront(e)
+	case wtProbation:
+		s.lists[wtProbation].Remove(e)
+		n.where = wtProtected
+		s.by[n.key] = s.lists[wtProtected].PushFront(n)
+		if s.lists[wtProtected].Len() > s.protCap {
+			t := s.lists[wtProtected].Back()
+			d := t.Value.(*wtNode)
+			s.lists[wtProtected].Remove(t)
+			d.where = wtProbation
+			s.by[d.key] = s.lists[wtProbation].PushFront(d)
+		}
+	}
+	return n.value
+}
+
+func (c *wtinylfuCache) loadOrStore(key string, entry *planCacheEntry) (*planCacheEntry, bool) {
+	h := maphash.String(c.seed, key)
+	s := &c.shards[h&c.mask]
+	s.mu.Lock()
+	if e, ok := s.by[key]; ok {
+		v := s.onHit(e)
+		s.mu.Unlock()
+		return v, true
+	}
+	n := &wtNode{key: key, value: entry, hash: h, where: wtWindow}
+	s.by[key] = s.lists[wtWindow].PushFront(n)
+	evicted := false
+	if s.lists[wtWindow].Len() > s.windowCap {
+		t := s.lists[wtWindow].Back()
+		cand := t.Value.(*wtNode)
+		s.lists[wtWindow].Remove(t)
+		if s.lists[wtProbation].Len()+s.lists[wtProtected].Len() < s.mainCap {
+			cand.where = wtProbation
+			s.by[cand.key] = s.lists[wtProbation].PushFront(cand)
+		} else {
+			victimList := s.lists[wtProbation]
+			if victimList.Len() == 0 {
+				victimList = s.lists[wtProtected]
+			}
+			vt := victimList.Back()
+			victim := vt.Value.(*wtNode)
+			if s.sketch.estimate(cand.hash) > s.sketch.estimate(victim.hash) {
+				victimList.Remove(vt)
+				delete(s.by, victim.key)
+				cand.where = wtProbation
+				s.by[cand.key] = s.lists[wtProbation].PushFront(cand)
+			} else {
+				delete(s.by, cand.key)
+			}
+			evicted = true
+		}
+	}
+	s.mu.Unlock()
+	if evicted {
+		metrics.IncCounter("cypher.plan_cache.evictions", 1)
+	}
+	return entry, false
+}
+
+// ---- workloads ----
+
+var planCachePolicies = []struct {
+	name string
+	make func(capacity int) planCachePolicy
+}{
+	{"lru", func(c int) planCachePolicy { return newPlanCache(c) }},
+	{"s3fifo", func(c int) planCachePolicy { return newS3FIFOCache(c) }},
+	{"wtinylfu", func(c int) planCachePolicy { return newWTinyLFUCache(c) }},
+}
+
+// policyKeys returns n distinct query-text keys of realistic length.
+func policyKeys(prefix string, n int) []string {
+	keys := make([]string, n)
+	for i := range keys {
+		keys[i] = fmt.Sprintf("MATCH (n:Person)-[:KNOWS]->(m) WHERE n.id = $id RETURN m.name /* %s%d */", prefix, i)
+	}
+	return keys
+}
+
+// policyTrace returns length key references: a Zipf(s) stream over universe keys,
+// with a fraction oneShot of references replaced by keys seen exactly once
+// (ad-hoc, literal-baked query texts).
+func policyTrace(seed uint64, s float64, universe, length int, oneShot float64) []string {
+	r := rand.New(rand.NewPCG(seed, 3047)) //nolint:gosec // G404: a reproducible benchmark trace, not a security value
+	z := rand.NewZipf(r, s, 1, uint64(universe-1))
+	keys := policyKeys("q", universe)
+	once := policyKeys("once", length)
+	trace := make([]string, length)
+	for i := range trace {
+		if r.Float64() < oneShot {
+			trace[i] = once[i]
+		} else {
+			trace[i] = keys[z.Uint64()]
+		}
+	}
+	return trace
+}
+
+// BenchmarkPlanCachePolicyHitRate replays one skewed trace against a fresh cache
+// of the default capacity per iteration and reports the hit rate as hit%. A miss
+// installs the entry, as Engine does after compiling.
+func BenchmarkPlanCachePolicyHitRate(b *testing.B) {
+	workloads := []struct {
+		name  string
+		trace []string
+	}{
+		{"zipf1.1", policyTrace(1, 1.1, 50_000, 200_000, 0)},
+		{"zipf1.1+oneshot25", policyTrace(2, 1.1, 50_000, 200_000, 0.25)},
+	}
+	entry := &planCacheEntry{}
+	for _, w := range workloads {
+		for _, p := range planCachePolicies {
+			b.Run("workload="+w.name+"/policy="+p.name, func(b *testing.B) {
+				var hits, refs int
+				for b.Loop() {
+					c := p.make(DefaultPlanCacheCapacity)
+					for _, k := range w.trace {
+						if _, ok := c.get(k); ok {
+							hits++
+							continue
+						}
+						c.loadOrStore(k, entry)
+					}
+					refs += len(w.trace)
+				}
+				b.ReportMetric(100*float64(hits)/float64(refs), "hit%")
+			})
+		}
+	}
+}
+
+// BenchmarkPlanCachePolicyContention runs a warm skewed lookup loop (get, and
+// loadOrStore on a miss) at exactly 1, 8 and 64 goroutines; ns/op is wall time
+// over all operations of all goroutines.
+func BenchmarkPlanCachePolicyContention(b *testing.B) {
+	const traceLen = 1 << 16
+	entry := &planCacheEntry{}
+	for _, p := range planCachePolicies {
+		for _, g := range []int{1, 8, 64} {
+			b.Run(fmt.Sprintf("policy=%s/g=%d", p.name, g), func(b *testing.B) {
+				c := p.make(DefaultPlanCacheCapacity)
+				traces := make([][]string, g)
+				for i := range traces {
+					traces[i] = policyTrace(uint64(100+i), 1.1, 4096, traceLen, 0)
+				}
+				for _, k := range traces[0] {
+					if _, ok := c.get(k); !ok {
+						c.loadOrStore(k, entry)
+					}
+				}
+				b.ResetTimer()
+				var wg sync.WaitGroup
+				for i := range g {
+					ops := b.N / g
+					if i < b.N%g {
+						ops++
+					}
+					tr := traces[i]
+					wg.Go(func() {
+						for j := range ops {
+							k := tr[j&(traceLen-1)]
+							if _, ok := c.get(k); !ok {
+								c.loadOrStore(k, entry)
+							}
+						}
+					})
+				}
+				wg.Wait()
+			})
+		}
+	}
+}
+
+// TestPlanCachePolicy_PrototypesStayBounded checks the prototypes never hold more
+// than their capacity and still find every key they hold, so the hit rates above
+// are not bought by over-filling.
+func TestPlanCachePolicy_PrototypesStayBounded(t *testing.T) {
+	const capacity = 256
+	trace := policyTrace(7, 1.1, 5000, 20_000, 0.25)
+	entry := &planCacheEntry{}
+	s3 := newS3FIFOCache(capacity)
+	wt := newWTinyLFUCache(capacity)
+	for _, k := range trace {
+		for _, c := range []planCachePolicy{s3, wt} {
+			if _, ok := c.get(k); !ok {
+				c.loadOrStore(k, entry)
+			}
+		}
+	}
+	n := 0
+	for i := range s3.shards {
+		s := &s3.shards[i]
+		if len(s.by) > s.cap || s.small.Len()+s.main.Len() != len(s.by) {
+			t.Fatalf("s3fifo shard %d: map %d, queues %d+%d, cap %d", i, len(s.by), s.small.Len(), s.main.Len(), s.cap)
+		}
+		n += len(s.by)
+	}
+	if n > capacity {
+		t.Fatalf("s3fifo holds %d > %d", n, capacity)
+	}
+	n = 0
+	for i := range wt.shards {
+		s := &wt.shards[i]
+		held := s.lists[wtWindow].Len() + s.lists[wtProbation].Len() + s.lists[wtProtected].Len()
+		if held != len(s.by) || held > s.windowCap+s.mainCap {
+			t.Fatalf("wtinylfu shard %d: map %d, lists %d, cap %d", i, len(s.by), held, s.windowCap+s.mainCap)
+		}
+		n += held
+	}
+	if n > capacity {
+		t.Fatalf("wtinylfu holds %d > %d", n, capacity)
+	}
+}

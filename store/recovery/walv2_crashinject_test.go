@@ -88,6 +88,13 @@ func TestCheckpointCrash_SegmentReclaimInterleavings(t *testing.T) {
 // legacy store after it renamed the seal stub over the legacy file and before
 // the directory fsync. The snapshot records a redo position, so the legacy
 // history is folded into it whichever version of the file survives.
+//
+// A legacy single-file store predates the single edge-property format, so
+// since rmp #3138 the helper's first open runs the migration checkpoint, and
+// that checkpoint is the one that replaces the legacy file with its stub: the
+// crash lands inside the open, before the helper commits its post edge.
+// Recovery must therefore return the whole seed, clean and in the current
+// format, and must not contain the post edge, which no process ever committed.
 func TestCheckpointCrash_LegacyStubReplacement(t *testing.T) {
 	const scenario = "checkpoint.legacy-stub-renamed-pre-dirfsync"
 	dir := runKilled(t, scenario)
@@ -95,7 +102,19 @@ func TestCheckpointCrash_LegacyStubReplacement(t *testing.T) {
 	if !res.IsClean() {
 		t.Fatalf("recovery not clean at %s: %v", scenario, res.TailErr)
 	}
-	assertSeedPlusPost(t, res.Graph, scenario)
+	assertCrashStateFull(t, res.Graph)
+	if res.Graph.AdjList().HasEdge(crashPostEdge.src, crashPostEdge.dst) {
+		t.Errorf("post edge %d->%d recovered across %s, but the crash landed before it was committed",
+			crashPostEdge.src, crashPostEdge.dst, scenario)
+	}
+	l, err := wal.OpenLog(filepath.Join(dir, "wal"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ctl, ok := l.Control(); !ok || ctl.Version != wal.ControlVersion || ctl.Flags&wal.ControlLegacyV1Pending != 0 {
+		t.Fatalf("after recovery: control %+v (present %t), want a version-%d control file with the legacy log stubbed",
+			ctl, ok, wal.ControlVersion)
+	}
 }
 
 // TestWALCrash_StoreCreation crashes the first open of an empty directory while

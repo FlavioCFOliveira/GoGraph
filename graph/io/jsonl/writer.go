@@ -344,7 +344,28 @@ func encodePropertyValueDepth(pv lpg.PropertyValue, depth int) (kind, value stri
 	switch pv.Kind() {
 	case lpg.PropString:
 		s, _ := pv.String()
+		if lpg.IsLegacyTagged(s) {
+			// Kind "string" keeps its pre-rmp-#3186 meaning on import — a string
+			// starting with a temporal tag byte is the temporal it encodes — so a
+			// literal string with such a first byte is written as "rawstring".
+			return "rawstring", s, nil
+		}
 		return "string", s, nil
+	case lpg.PropTemporal:
+		t, _ := pv.Temporal()
+		text, terr := t.MarshalText()
+		if terr != nil {
+			return "", "", terr
+		}
+		return "temporal", string(text), nil
+	case lpg.PropPoint:
+		// "<srid>;<x>;<y>[;<z>]" (rmp #2048).
+		p, _ := pv.Point()
+		text, perr := p.MarshalText()
+		if perr != nil {
+			return "", "", perr
+		}
+		return "point", string(text), nil
 	case lpg.PropInt64:
 		i, _ := pv.Int64()
 		return "int64", strconv.FormatInt(i, 10), nil

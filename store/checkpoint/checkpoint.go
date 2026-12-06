@@ -52,6 +52,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/clock"
 	"github.com/FlavioCFOliveira/GoGraph/internal/crashpoint"
+	"github.com/FlavioCFOliveira/GoGraph/internal/gcgate"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	"github.com/FlavioCFOliveira/GoGraph/store/snapshot"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
@@ -542,6 +543,7 @@ func (c *Checkpointer[N, W]) TriggerCtx(ctx context.Context) error {
 	select {
 	case c.triggerCh <- done:
 		// Submitted; now wait for the result.
+		publishTriggerQueue(c.triggerCh)
 	case <-c.stoppedCh:
 		metrics.IncCounter("store.checkpoint.TriggerCtx.errors", 1)
 		return ErrCheckpointerStopped
@@ -622,6 +624,7 @@ func (c *Checkpointer[N, W]) loop(ctx context.Context) {
 		case <-c.stopCh:
 			return
 		case done := <-c.triggerCh:
+			publishTriggerQueue(c.triggerCh)
 			err := c.runCheckpoint()
 			lastFire = c.clk.Now()
 			done <- err
@@ -1081,6 +1084,20 @@ func (c *Checkpointer[N, W]) writeAndTruncate(seq uint64, capt *snapshot.Capture
 		c.setErr(seq, err)
 		return err
 	}
+	// RELEASE THE IMAGE BEFORE THE READBACK (rmp #3144). The capture is the whole
+	// serialised snapshot in memory (2.3 GiB on the audited store) and nothing
+	// after the write needs it, so the reference is dropped and one collection is
+	// forced: the verification below then streams the published files on the live
+	// graph's heap alone instead of on top of an uncollected image. The collection
+	// is the checkpoint's own (see snapshot.captureBoundary for the same rule
+	// inside the capture); GOGC and GOMEMLIMIT are never changed. Measured on the
+	// audited store: 210 ms for a 4.1 GiB live heap, against a 9.1-9.6 s
+	// checkpoint whose peak it keeps at the capture's (rmp #3144). Like the
+	// capture's, the collection is forced only on a live heap of at least
+	// gcgate.CheckpointThreshold: on a smaller one the image is small too, and
+	// the pacer bounds it (rmp #3175).
+	capt = nil //nolint:ineffassign,wastedassign // drops the last reference before the forced collection
+	gcgate.CollectIfLiveAtLeast(gcgate.CheckpointThreshold)
 	// READ THE PUBLISHED SNAPSHOT BACK BEFORE ANY WAL BYTE IS DISCARDED
 	// (rmp #2749, rmp #2780). The self-sufficiency test below matches manifest
 	// file NAMES; only this readback, by the reader and codec recovery uses,
@@ -1254,4 +1271,19 @@ func (c *Checkpointer[N, W]) snapshotIsSelfSufficient(dir string, needConstraint
 		return false, fmt.Errorf("checkpoint: read snapshot manifest: %w", err)
 	}
 	return snapshot.SelfSufficient(m.Files, needConstraints, needIndexes), nil
+}
+
+// Utilisation gauges of the manual-trigger queue (rmp #2201): depth is the
+// number of Trigger requests buffered and not yet taken by the loop, capacity
+// its bound. Published on every submission and every take; process-wide, so
+// several checkpointers in one process show the most recent writer's queue.
+const (
+	metricTriggerQueueDepth    = "store.checkpoint.trigger_queue.depth"
+	metricTriggerQueueCapacity = "store.checkpoint.trigger_queue.capacity"
+)
+
+// publishTriggerQueue records the trigger queue's occupancy.
+func publishTriggerQueue(ch chan chan error) {
+	metrics.SetGauge(metricTriggerQueueDepth, float64(len(ch)))
+	metrics.SetGauge(metricTriggerQueueCapacity, float64(cap(ch)))
 }

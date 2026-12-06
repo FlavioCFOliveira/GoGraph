@@ -12,8 +12,11 @@ package lpg
 //   - [edgeLabelShard].overflow — a pair's SECOND and later relationship types,
 //     and any type orphaned by RemoveEdgeLabel on an absent edge;
 //   - [edgeHandleLabelShard].m — the per-CREATE relationship type of one
-//     parallel edge instance, keyed by its stable handle;
-//   - [edgeHandlePropShard].m — that instance's properties.
+//     parallel edge instance, keyed by its stable handle.
+//
+// (A third store, the per-handle property bags, was removed by rmp #3137: a
+// relationship's properties are the cells of its adjacency slot, versioned with
+// the adjacency entry.)
 //
 // Their own documentation already admitted the gap: EdgeLabelsByHandle says it
 // is "only per-operation atomic" and "NOT cross-store consistent … outside a

@@ -62,8 +62,8 @@ func TestReserveSetProperty_UnconstrainedKeyTakesNoExclusiveLock(t *testing.T) {
 		}
 	case <-time.After(unconstrainedKeyDeadline):
 		r.mu.Unlock()
-		<-done
-		t.Fatal("a write of an unconstrained key waited on the registry's exclusive lock")
+		err := <-done
+		t.Fatalf("a write of an unconstrained key waited on the registry's exclusive lock (it returned %v once the lock was released)", err)
 	}
 }
 

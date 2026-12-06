@@ -1304,13 +1304,19 @@ func normalizeCallNoParen(q string) string {
 		nameStart := i
 		for i < n {
 			if q[i] == '`' {
-				// Backtick-quoted name component.
-				i++
-				for i < n && q[i] != '`' {
+				// Backtick-quoted name component: one or more back-to-back
+				// backtick runs, a doubled backtick being an escaped one
+				// (openCypher 9 EscapedSymbolicName, tag 1.0.0-M23,
+				// grammar/basic-grammar.xml lines 773-780; rmp #3181).
+				// Stopping at the first closing backtick split `a``b` in two.
+				for i < n && q[i] == '`' {
 					i++
-				}
-				if i < n {
-					i++ // closing backtick
+					for i < n && q[i] != '`' {
+						i++
+					}
+					if i < n {
+						i++ // closing backtick
+					}
 				}
 			} else if isIdentChar(q[i]) {
 				// Consume the full run of identifier characters.

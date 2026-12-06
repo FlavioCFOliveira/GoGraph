@@ -109,6 +109,10 @@ type touchedNodes struct {
 	// keys holds each touched node key once. A map dedups the common case of a
 	// node touched by several clauses in one transaction (CREATE then SET).
 	keys map[string]struct{}
+	// sets is true while a property-type constraint is active (rmp #2202): a
+	// non-null property SET is then recorded too, because it can introduce a
+	// type violation where it cannot introduce an existence violation.
+	sets bool
 }
 
 // touch records node key n as touched. It is a no-op when the receiver is nil,
@@ -175,6 +179,17 @@ func (t *touchedNodes) checkNotNullConstraints(reg *exec.ConstraintRegistry, v *
 		// lookup we already did above.
 		labels := v.NodeLabelsByID(id)
 		for _, label := range labels {
+			// Property-type constraints (rmp #2202): a present value must have the
+			// declared type; an absent one satisfies the constraint.
+			if t.sets {
+				for _, prop := range reg.PropertyTypeProperties(label) {
+					if pv, present := v.GetNodeProperty(key, prop); present {
+						if err := reg.CheckPropertyType(label, prop, pv); err != nil {
+							return err
+						}
+					}
+				}
+			}
 			props := reg.NotNullProperties(label)
 			for _, prop := range props {
 				pv, present := v.GetNodeProperty(key, prop)

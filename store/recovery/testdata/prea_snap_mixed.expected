@@ -1,0 +1,36 @@
+read=all
+0|1|"T"|{rid: 1, x: 1, z: 4}
+0|1|"T"|{rid: 3, x: 3}
+0|1|"U"|{}
+10|11|"T"|{rid: 9, y: 2}
+10|11|"T"|{y: 2}
+read=properties
+1|{rid: 1, x: 1, z: 4}
+3|{rid: 3, x: 3}
+9|{rid: 9, y: 2}
+null|{y: 2}
+read=keys
+1|["rid", "x", "z"]
+3|["rid", "x"]
+9|["rid", "y"]
+null|["y"]
+read=key_x
+1|1
+3|3
+9|null
+null|null
+read=presence_y
+1|false
+3|false
+9|true
+null|true
+read=with_rematerialised
+1|{rid: 1, x: 1, z: 4}
+3|{rid: 3, x: 3}
+9|{rid: 9, y: 2}
+null|{y: 2}
+read=with_key_z
+1|4
+3|null
+9|null
+null|null

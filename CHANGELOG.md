@@ -6,7 +6,310 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-[Unreleased]: https://github.com/FlavioCFOliveira/GoGraph/compare/v0.17.2...HEAD
+[Unreleased]: https://github.com/FlavioCFOliveira/GoGraph/compare/v0.18.0...HEAD
+
+## [0.18.0] — 2026-12-04
+
+**162 commits** — 156 non-merge commits and 6 merges — counted at `2ab1fd05`, the `develop` tip
+before release preparation. **Four sprints delivered this window:** 371, *Find and optimize
+excessive memory usage* (18 commits, merged at `f5bdcfc2`); 372, *Store each edge property once,
+in slot columns* (7 commits, merged at `db158c00`); 375, *Test-suite efficiency campaign* (33
+commits, merged at `412373f8`); and 376, *Bug fixes and improvements* (96 commits, merged at
+`2ab1fd05`). The window also holds pull request #30 (`97cee63d`, merged at `186c4c48`), one
+documentation commit made directly on `develop` (`645a7852`) and the back-merge of `v0.17.2`
+(`c78bab01`). 1 133 files changed, 101 396 insertions, 20 005 deletions
+(`git diff --shortstat v0.17.2..2ab1fd05`).
+
+**This release breaks the exported API and changes the on-disk format.** Measured with
+`golang.org/x/exp/cmd/apidiff` (revision `v0.0.0-20261014143641-f0251eb4aa3e`) in module mode
+between `v0.17.2` and `2ab1fd05`: inside the API surface [docs/semver.md](docs/semver.md)
+defines (which excludes `internal/`, `cypher/parser/gen`, `cmd/*`, `examples/*` and most of
+`bench/*`), **34 changes are incompatible**, all in `cypher/ast`, `cypher/exec`, `cypher/expr`,
+`cypher/ir`, `cypher/parser`, `store/snapshot` and `store/wal`. A store opened by this release
+is migrated in place and is then **refused by `v0.17.2` and earlier**. Under
+[docs/semver.md](docs/semver.md) a `0.y.z` release absorbs breaking changes in the MINOR digit.
+`go.mod` changes one dependency (`klauspost/compress` v1.19.2 → v1.20.5); the `go 1.26` and
+`toolchain go1.27.2` directives are unchanged.
+
+### Changed — BREAKING: exported API
+
+- **Write-operator constructors take parsed property maps (`1eb4e28b`, rmp #3180).** They read
+  their property map from its printed text and split it on `:` and `,`, which dropped keys
+  containing those characters or edge spaces.
+  - `cypher/exec`: `NewCreateNode`, `NewCreateRelationship`, `NewMerge`,
+    `NewMergeSearchFnFromPattern`, `NewMergeSearchFnWithProbe`, `(*MergePattern).AddFreshNode`,
+    `(*MergePattern).AddHop` and `(*MergeRelationship).WithRelProperties` take an
+    `ast.Expression` instead of a `string`; `NewSetAllPropertiesFromMap` takes an
+    `*ast.MapLiteral`. `PropMapContainsNullLiteral` is removed; `PropMapHasNullLiteral` replaces
+    it.
+  - `cypher/ir`: `CreateNode.Properties`, `CreateRelationship.Properties` and
+    `MergeRelationship.RelProps` are `ast.Expression`; `SetAllProperties.MapLiteral` is
+    `*ast.MapLiteral`; `NewCreateNode`, `NewCreateNodeExpr`, `NewCreateRelationship`,
+    `NewCreateRelationshipExpr` and `NewSetAllPropertiesFromMap` are re-signed to match.
+    `MergePatternEndpoint.PropsRaw` and `MergePatternHop.RelPropsRaw` are removed;
+    `MergePatternEndpoint.Props` and `MergePatternHop.RelProps` replace them.
+- **`cypher/expr.RowContext` is a struct, not a `map[string]Value` (`451cd6db`, rmp #2876,
+  #2210).** It holds positional slots behind a per-plan `RowLayout`. Construct it with
+  `NewRowContext` or `RowContextOf`; index expressions and `range` over the old map no longer
+  compile.
+- **`cypher/expr.LazyRelationshipValue` loses its endpoints (`568c8aee`, rmp #2674).**
+  `StartID` and `EndID` are removed, and `NewLazyRelationshipValue` drops its two endpoint
+  parameters.
+- **`cypher/parser.StripLiterals` returns `[]AutoParam`** instead of `map[string]string`
+  (`f5ccd096`, rmp #2399).
+- **`cypher/exec.GraphMutator.RemoveEdgeInstanceByHandle` returns `error`** (`428ba221`).
+  Implementations outside the module must add the result.
+- **No longer comparable with `==`:** `cypher/ast.Match` and `cypher/ast.OptionalMatch` (they
+  gain a `Hints` slice, `5a867164`), `cypher/exec.AllNodesCountScan` (`f472cfdd`, `64271d6d`) and
+  `cypher/exec.ParallelGovernor` (`cb7d040a`, `fc7763b9`).
+- **The value type `cypher/exec.ColumnarProject` no longer satisfies `exec.Operator`:** `Init`
+  (`1c1c6b6a`) and `Close` (`24f4ee68`) are declared on the pointer receiver.
+  `*exec.ColumnarProject` still satisfies it.
+- **Constant values:** `store/wal.CurrentVersion` is `4` (was `2`) and
+  `store/snapshot.ManifestVersion` is `6` (was `5`). See the format section below.
+- **Removed outside the API surface:** the `cmd/kgverify` command, `knowledge-model.md` and the
+  `kg-verify` and `ci-kg-verify` make targets (`9cfaabf9`, rmp #3184).
+
+### Changed — BREAKING: on-disk format
+
+A store written by this release is **refused by `v0.17.2` and earlier** with an
+unsupported-version error. Every older store is still read; no manual migration is needed.
+
+- **Snapshot manifest version 6: each edge property is stored once (`428ba221`, rmp #3137,
+  #3138).** Per-slot columns are the only in-memory and on-disk home of edge properties; the
+  per-handle property bags and their snapshot records are removed. A pre-v6 store **migrates on
+  its first open**: it is restored under the version-1 rule, the legacy WAL is replayed, a
+  checkpoint is written, and `wal.control` is rewritten at version 2. From that point older
+  builds refuse the store.
+- **WAL frame version 4** (`b00174e9`, `a2f5749c`, `77051b9e`). Version 3 stores temporal values
+  as their own property kind (rmp #3186) and adds `OpSetEdgePropertiesByHandle`, one frame per
+  relationship for consecutive by-handle property sets (rmp #3154). Version 4 adds the point
+  kind (rmp #2048). Frames of versions 1 to 3 are still replayed.
+- **`properties.bin` format 3** (was 1): format 2 adds the temporal kind, format 3 the point
+  kind. Format 1 is still read, and its tagged temporal strings are converted on load
+  (`b00174e9`, `77051b9e`).
+- **`edgehandles.bin` format 4** (was 1): format 2 wraps the body in one zstd frame
+  (`68455678`); format 3 stores records in groups of column-encoded properties under zstd and
+  adds the temporal kind (`a2f5749c`, `b00174e9`); format 4 adds the point kind (`77051b9e`).
+  Formats 1 to 3 are still read.
+- **`wal.control` version 2** (`428ba221`), written once the v6 migration completes.
+- **`constraints.bin` format 2** and **`indexdefs.bin` format 2**, written **only** when a
+  property-type constraint (`6d224385`) or a relationship or bit-sliced index (`349fa5ef`,
+  `ed41bc56`) exists. A store without them keeps format 1. The WAL records that create or drop
+  them carry the new op-record marker `0xFB` (`store/txn.OpRecordV4`).
+
+### Added
+
+- **`CALL { … }` inline subqueries and the `COLLECT { … }` expression** (`df6267a1`, rmp #2046,
+  #2047). A statement may end with a `CALL` subquery that returns no columns (`79722ef5`).
+- **`CALL { … } IN TRANSACTIONS [OF n ROWS]`** in autocommit statements: each batch commits as
+  its own transaction, and a failure rolls back only its batch and returns
+  `cypher.InTransactionsError` (`79722ef5`, rmp #3201). `Run` and explicit transactions refuse the
+  form with `cypher.ErrInTransactionsNotAutocommit`; without `OF n ROWS` a
+  batch is `cypher.DefaultInTransactionsBatchSize` (1 000) rows.
+- **The `POINT` type**: `point()`, `point.distance`, `point.withinBBox` and `distance()` over
+  cartesian and WGS-84 points in 2D and 3D, durable through the WAL and snapshots, carried by
+  Bolt as `Point2D` and `Point3D`, and round-tripped by JSON Lines and GraphML (`77051b9e`,
+  rmp #2048). New exported API: `lpg.Point`, `lpg.PointValue`, `lpg.PropPoint`,
+  `expr.PointValue`, `expr.KindPoint`.
+- **Relationship-property and relationship-type indexes:**
+  `CREATE INDEX … FOR ()-[r:T]-() ON (r.p)` (hash or btree) and
+  `CREATE LOOKUP INDEX … FOR ()-[r]-() ON EACH type(r)`, planned as
+  `DirectedRelationshipIndexSeek`, `DirectedRelationshipIndexSeekByRange` and
+  `DirectedRelationshipTypeScan` (`349fa5ef`, `0b43adda`, rmp #2166, #3227). New package
+  `graph/index/relprop`. While such an index exists, raw edge writes that bypass it are refused.
+- **Bit-sliced integer index**, `CREATE INDEX … OPTIONS {indexType: 'bsi'}`, answering `sum`,
+  `avg`, `min`, `max` and `count` over a label through `NodeIndexAggregation` and serving range
+  seeks (`ed41bc56`, rmp #3200). New package `graph/index/bsi`, ported from
+  RoaringBitmap/roaring v2.26.0 (Apache-2.0; see `THIRD_PARTY_NOTICES`). The index is rebuilt
+  on open; only its definition is durable.
+- **Query hints:** `USING INDEX`, `USING INDEX SEEK`, `USING SCAN` and `USING JOIN ON`
+  (`5a867164`, rmp #2165). An invalid hint is a semantic error; an unfulfillable one is a
+  notification, or an error when `EngineOptions.HintsError` is set.
+- **Property-type constraints:** `CREATE CONSTRAINT … REQUIRE n.p IS :: T` (also `IS TYPED T`
+  and the `ON … ASSERT` form) over node properties, enforced at commit; `SHOW CONSTRAINTS` and
+  `db.constraints()` gain a `propertyType` column (`6d224385`, rmp #2202).
+- **Dynamic property keys** in `SET n[key] = v` and `REMOVE n[key]`, and subscripted property
+  targets in `SET` and `REMOVE` (`0af9794b`, `a943439d`, rmp #3220, #3221, #3223).
+- **Streamed read results across Bolt `PULL` with bounded memory:** `Engine.RunStreamed`,
+  `Session.RunAnyStreamed`, `Result.CheckRow`, `Result.EntityAt`, and
+  `EngineOptions.MaxDeferredResults` (default `cypher.DefaultMaxDeferredResults`) (`b1f69ed2`,
+  `12d87c37`, rmp #3224, #1826, #1825).
+- **Bounded MVCC version retention:** a byte budget (default 256 MiB,
+  `lpg.DefaultMVCCRetentionBudget`, `Graph.SetMVCCRetentionBudget`) above which the oldest
+  revocable reader is revoked and receives `ErrSnapshotTooOld`; new `MVCCStats` fields and
+  `lpg.mvcc.retention` metrics (`9bb3f3ab`, rmp #3141).
+- **`BindParams` accepts `time.Time`, `time.Duration`, typed slices and maps** (`df812525`,
+  rmp #2200). Bolt converts incoming temporal structures before binding.
+- **Metrics:** labelled series (`metrics.Label`, `metrics.Labels`, `metrics.NewLabels`,
+  `metrics.LabelledBackend`); `cypher.query.*` series; utilisation gauges for the plan, regex and
+  CSR-pair caches, the Bolt transaction quota, the PackStream inbound budget, the checkpoint
+  trigger queue and the PageRank budget; `store/csrfile` failure counters; `.engage` counters for
+  the columnar and parallel operators (`1c1c6b6a`, rmp #2201, #2532, #2123); get/put/new counters
+  for 15 named `sync.Pool` sites (`ead19e53`, rmp #3183).
+- **`search/centrality.(*PageRanker).RunFrom`** warm-starts PageRank from a prior rank vector
+  (`a734de53`, rmp #2198).
+- **`graph/adjlist.(*AdjList).HasEdgeByID`**, an id-keyed edge-existence check (`5b911996`,
+  rmp #2140).
+- **`cypher/ast.Walk`**, a preorder node iterator (`97cee63d`, pull request #30).
+- **`cypher/parser.ParseStatementContext`**, a parse that a cancelled context stops (`0c77e936`).
+- **`EngineOptions.DisableVarLengthPruning`** and **`EngineOptions.DisableRelationshipIndexSeek`**
+  switch off the new variable-length pruning and relationship-index seeks (`b81669ac`,
+  `349fa5ef`).
+
+### Changed
+
+- **Bolt `LOGON` and `LOGOFF` follow Bolt 5.1** (`77051b9e`, rmp #3188): `LOGOFF` in `READY` moves
+  to `AUTHENTICATION`; anywhere else it fails, rolls back any open transaction and closes the
+  connection. `LOGON` is accepted only in `AUTHENTICATION`.
+- **A snapshot revoked by the retention budget reaches Bolt clients as
+  `Neo.TransientError.Transaction.Outdated`**, which drivers retry, instead of
+  `Neo.DatabaseError.General.UnknownError` (`fb0ed62a`, rmp #3156).
+- **Every refused `BEGIN` moves the Bolt session to `FAILED`**, so a pipelined `RUN` is ignored
+  instead of auto-committing (`df812525`, rmp #3187).
+- **`MaxTxIdleTime` arms its reclaim timer only for streamed autocommit reads** (`97e3ed8d`).
+- **A cap hit mid-stream** sends the rows already produced and then `LimitExceeded`; an operator
+  fault arrives as a `PULL` `FAILURE`; a look-ahead row error ends the `PULL` with `FAILURE`
+  instead of being dropped (`b1f69ed2`, `12d87c37`).
+- **`EXISTS`, `COUNT` and `COLLECT` reject write clauses at any depth of their body** (`df6267a1`).
+  Before, `EXISTS` in `WHERE` could run a nested `CREATE`, and `COUNT` silently skipped a write.
+- **`min` and `max` return one canonical representative among equal values**, independent of scan
+  order and of parallel or serial execution (`5e8011f6`, rmp #2124).
+- **The plan cache keys on literal-stripped text and evicts with S3-FIFO** instead of LRU
+  (`f5ccd096`, `2612bd74`, rmp #2399, #3047).
+- **`DROP INDEX` commits its WAL record before unregistering the index**, so a WAL failure keeps
+  the index (`349fa5ef`, rmp #3225).
+- **Unaliased result columns are named by their source text**, and `RETURN *` projects only
+  user-scope variables, including named paths (`0c77e936`, rmp #3212).
+- **`ast.Print` backtick-quotes names that need it**, so its output re-parses (`709ed38f`,
+  rmp #3178).
+- **The TCK runner compares result headers exactly** (`0c77e936`, rmp #3213).
+- **`golangci-lint` is pinned at v2.15.0** (`c48e3c45`, rmp #3148).
+
+### Fixed
+
+- **A user string whose first byte is `0x01` to `0x06` no longer reads back as a temporal**
+  (`b00174e9`, rmp #3186). Temporals were stored as tagged strings.
+- **A `LocalDateTime` or `DateTime` with a year above 9999 is no longer corrupted** when stored
+  (`df812525`, rmp #3185).
+- **openCypher conformance gaps found against Neo4j** (`0c77e936`, `a943439d`, `0af9794b`,
+  rmp #3204 to #3223): floats with a zero-led fraction and an exponent; `a-c` lexed as
+  subtraction, not a hex literal; non-reserved keywords such as `ON` refused as names; clauses after
+  `CALL { }`; parse recovery that slowed exponentially and ignored the deadline; a `UNION` with a
+  writing branch that crashed the process with a stack overflow; `SET`, `REMOVE` and
+  `DETACH DELETE` on non-variable targets and `null`; `MERGE` re-referencing a fresh variable;
+  an integer resolved as a node id by `SET`; a write through an alias invisible to the original
+  variable; `DETACH DELETE` of a scalar doing nothing; a multi-hop `MERGE` path bound to a node;
+  parse errors listing wrong expected tokens; `1f` parsed as a name; entities nested in lists or
+  maps keeping a stale snapshot after a write.
+- **Backtick-quoted names:** a doubled backtick inside a quoted name (`dcc30b11`, rmp #3150);
+  backticks stripped from decoded map keys (`2035438d`, rmp #3179); a doubled backtick in a
+  no-parenthesis `CALL` name (`382daf72`, rmp #3181); quoted names starting with a digit
+  (`cc8ee4c3`, rmp #3182).
+- **A pattern predicate reading a `WITH` alias in `WITH … WHERE`** matched nothing (`30836e3e`,
+  rmp #3189).
+- **A `COUNT`, `EXISTS` or `COLLECT` body reading an outer relationship** received its edge id
+  instead of the relationship (`1fabe81e`, rmp #3202).
+- **`ShortestPath` could return the wrong relationship id on parallel edges** when a later `Init`
+  saw a different CSR pair (`4b1dd31e`, rmp #3190).
+- **A bare `count(*)` above the parallel threshold** walked every node instead of reading the
+  count store (`f472cfdd`, rmp #3192).
+- **The relationship index never fired for `MATCH (a)-[r:T]->(b) WHERE r.p …`** (`0b43adda`,
+  rmp #3227).
+- **A failed statement's `Result` in `ExplicitTx.Exec`** was dropped unclosed and kept its
+  memory charge until GC (`c5707870`, rmp #3069).
+- **Edge-handle property keys are registered in a deterministic order** on restore (`7b2ebbf6`).
+- **The CSR build cost follows live nodes, not the highest node id** (`708995ff`, rmp #3151).
+  `BuildReverse` now panics on a destination equal to `maxID` instead of building a wrong
+  reverse.
+- **A test write context in `graph/lpg` holds a horizon slot**, closing an intermittent reclaim
+  race in tests (`3a19de53`, rmp #3176).
+- **The anomaly checker detects forbidden cycles longer than its enumeration bound** and reports
+  `INCONCLUSIVE` instead of `CLEAN` when it cannot decide (`43e77226`, rmp #3229).
+- **The simulator rejects writes through a read-only `SimDisk` handle** (`3cf11089`, rmp #2546).
+- **The relationship-constraint and key-constraint refusals of `CREATE CONSTRAINT` name every
+  supported constraint kind**, property-type constraints included; they listed only `UNIQUE`
+  and `NOT NULL` (release preparation, `cypher/ir/ddl_parser.go`).
+
+### Performance
+
+Development-time measurements recorded in the commit messages; they measure different workloads
+and are not additive.
+
+- **Open and checkpoint memory (sprint 371).** On the 2.2 GB `gograph` store: open 47 s → 15.0 s
+  and peak about 14 → 4.9 GB (`531297bd`, `1501f1ba`, `9fc3bea9`, rmp #3130, #3133 to #3136);
+  checkpoint capture peak `HeapInuse` 12 666 → 6 846 MiB (`9f20f98d`, rmp #3144); verification
+  peak 13 638 → 9 729 MiB (`e69e50e2`, rmp #3139); index hydration −62.7 % allocs (`c6b43fb3`,
+  rmp #2594).
+- **Edge properties stored once (sprint 372).** Live heap 4 132 → 1 701 MiB, store
+  2.24 → 1.12 GiB (`428ba221`); `edgehandles.bin` 975.5 → 54.9 MB under zstd (`68455678`);
+  column backings 38 → 28 B/edge at degree 8 (`0e565257`, rmp #3155); WAL bytes −52 % and replay
+  −26 % with one frame per relationship (`a2f5749c`).
+- **Bolt.** A 200k-row `PULL` peaks at +2.9 MB instead of +26.6 MB (`b1f69ed2`); entity encoding
+  from the snapshot −28.75 % sec/op (`12d87c37`); no allocation per `RECORD` or `SUCCESS`
+  (`e46ef916`); one response buffer and one request decoder per connection (`ecc9f71b`,
+  `70666112`).
+- **Cypher read path.** Numeric property reads without boxing, 3 529 → 42 allocs/op
+  (`e8fed7be`); slot-indexed row context (`451cd6db`); per-batch NodeID boxing (`bd22cf09`);
+  cached read bind program (`48afb5f4`); smaller `Result` and read build scaffold (`568c8aee`);
+  plan-cache miss on an inlined literal −49.97 % (`f5ccd096`); S3-FIFO plan cache, hit rate
+  69.61 % → 75.40 % on Zipf 1.1 (`2612bd74`); bare `count(*)` 1 657.968 µs → 1.532 µs at 200k
+  nodes (`f472cfdd`); whole-label aggregates 1.3–2.1 ms against 177–190 ms with a BSI index
+  (`ed41bc56`).
+- **Cypher planning and operators.** Wider index access paths (`f655c686`); anchor swap for
+  anonymous heads, −90.6 % to −99.6 % (`1fabe81e`); subquery pipeline kept open and
+  projection-position `COUNT`/`EXISTS` applied, −46.01 % sec/op (`95308279`, `e45a72fc`);
+  `revToFwd` memoised and `DISTINCT`-endpoint variable-length pruning, 574 → 26 ms (`b81669ac`);
+  parallel-leaf waste and over-subscription cut (`cb7d040a`, `5febaa9b`, `fc7763b9`,
+  `64271d6d`); parallel scan streams through a bounded morsel window (`12d87c37`); `Sort`
+  presizes (`48269aae`); incoming pattern-predicate scan halves (`d1889ae5`, `31d6c513`);
+  parser retry rewinds the token stream (`f681e315`); `ColumnarProject` returns its chunk to
+  the pool (`24f4ee68`).
+- **Graph and search.** `Mapper` stores each key once, string keys 93.22 → 47.84 B/node
+  (`b4c0d682`); `lpg.New` allocates lazily, 1 043 → 19 allocs (`6acd7463`); CSR projections
+  reused across topology-neutral commits (`6acd7463`); radix sort for long neighbour runs,
+  −65.47 % on hub-heavy bulk import (`d61be825`); bottom-up BFS frontier merge (`7afe2861`);
+  PageRank one gather per in-edge (`a734de53`); Dijkstra hands pooled arrays to the result,
+  −20.24 % B/op (`4620dfc5`); Yen root-path cost per hop (`c2b8775a`); `HasEdgeByID`
+  (`5b911996`).
+- **Checkpoint and restore.** Forced collections only above a 64 MiB live heap (`4fb71b10`);
+  restore buffers sized to the component (`4521e41c`).
+
+### Security
+
+- **GO-2026-6865 (CVE-2026-116591, GHSA-fpmh-frq8-7rj8)** fixed by upgrading
+  `github.com/klauspost/compress` from v1.19.2 to v1.20.5 (`7d09beec`, rmp #3146). The panic on
+  two-block zstd frames was reachable through `internal/shapegen`'s Graphalytics archive
+  extraction. `govulncheck` reported 0 vulnerabilities after the upgrade.
+
+### Removed
+
+- **The knowledge-graph verification tooling:** `cmd/kgverify`, `knowledge-model.md`, and the
+  `kg-verify` and `ci-kg-verify` targets with their `make ci` stage (`9cfaabf9`, `0d9c1660`,
+  rmp #3184).
+- **The per-handle edge-property bags** in `graph/lpg`, with their version chains and
+  abort/reclaim paths (`428ba221`).
+
+### Testing and tooling
+
+- **Test battery.** Deterministic I/O fault injection with a rule-driven `errorfs` (`fafc79cc`,
+  rmp #3035); Porcupine linearizability checks over recorded Bolt counter histories (`b77882dd`,
+  rmp #3034); structured fuzzing of Cypher parameters and Bolt message sequences (`453be8fd`,
+  rmp #3041); a differential Cypher harness against Neo4j in the nested module
+  `tools/neo4jdiff`, with its first run (`4e7c8cb4`, rmp #3040); injectable record, frame and
+  value caps for boundary tests (`8cfc7db1`, rmp #3169); node-index maintenance across a
+  straddling `CREATE INDEX` pinned by a test (`74e4483d`, rmp #3226).
+- **Test-suite efficiency (sprint 375).** Vacuous and busy-spin load cut, measurement harnesses
+  moved to the soak layer, nested `go test` invocations collapsed, time-sized loops bounded,
+  duplicate runs removed, and the `cypher`, `internal/sim` and `bench/csrorder` packages brought
+  back under their short-layer ceilings. The short layer of `make ci` now excludes
+  `./examples/...`, which `make test-examples` runs deliberately (`64c3ad63`).
+- **Lint.** `golangci-lint` v2.15.0 findings fixed without `nolint` directives; the internal
+  `synclatency.Min` is renamed `synclatency.Floor` (`c48e3c45`).
+- **Project instructions** (`CLAUDE.md`) adopt the efficiency, synergy, convergence and
+  delegation policies, and run only the tests of changed code by default.
+
+[0.18.0]: https://github.com/FlavioCFOliveira/GoGraph/releases/tag/v0.18.0
 
 ## [0.17.2] — 2026-10-13
 

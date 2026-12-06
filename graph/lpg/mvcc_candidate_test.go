@@ -202,7 +202,12 @@ func TestLabelIndex_DeferredRemovalIsCancelledByReAdd(t *testing.T) {
 //
 // The watchdog is what makes this a TEST rather than a hang: without it a
 // regression reports as a timeout twenty minutes later with no attribution.
+//
+// The readers run for candidateFilterRun. With the corrector's nested shard read
+// lock put back (rmp #3163, via -overlay), 100 ms deadlocked 10 of 10 runs with
+// and without -race, as did 250 ms, 500 ms and the former 2 s.
 func TestCandidateFilter_DoesNotDeadlockUnderConcurrentReaders(t *testing.T) {
+	const candidateFilterRun = 250 * time.Millisecond
 	g := New[string, float64](adjlist.Config{})
 	const n = 512
 	for i := 0; i < n; i++ {
@@ -260,7 +265,7 @@ func TestCandidateFilter_DoesNotDeadlockUnderConcurrentReaders(t *testing.T) {
 
 	finished := make(chan struct{})
 	go func() {
-		time.Sleep(2 * time.Second)
+		time.Sleep(candidateFilterRun)
 		close(done)
 		wg.Wait()
 		close(finished)

@@ -3,21 +3,37 @@ package snapshot
 // edgehandles.bin format (little-endian throughout).
 //
 //   ['SEHD' magic = 0x44484553]  uint32
-//   [format-version = 1]         uint32
-//   [labelTableLen]              uint64
-//   [labels: labelTableLen × (uint32 utf8Len, [utf8Len]byte)]
-//   [keyTableLen]                uint64
-//   [keys:   keyTableLen   × (uint32 utf8Len, [utf8Len]byte)]
-//   [recordCount]                uint64
-//   [records:
-//       uint64 src
-//       uint64 dst
-//       uint64 handle
-//       uint32 labelCount
-//       [labelCount × uint32 labelIdx]            (index into label table)
-//       uint32 propCount
-//       [propCount × (uint32 keyIdx, uint8 kind, uint32 valueLen, [valueLen]byte value)]
+//   [format-version = 3]         uint32
+//   [payloadLen]                 uint64   (decompressed payload length)
+//   [one zstd frame whose content is the payloadLen-byte payload:
+//     [recordCount]              uint64
+//     [row groups, the record columns and one column per property key;
+//      see edgehandles_columns.go]
 //   ]
+//
+// The zstd frame (RFC 8878) is written at level 1 (SpeedFastest) with a 4 MiB
+// window, the payload length as its frame content size, and a content
+// checksum. Format versions 1 and 2, written before rmp #3153, carry a row
+// payload instead:
+//
+//     [labelTableLen]              uint64
+//     [labels: labelTableLen × (uint32 utf8Len, [utf8Len]byte)]
+//     [keyTableLen]                uint64
+//     [keys:   keyTableLen   × (uint32 utf8Len, [utf8Len]byte)]
+//     [recordCount]                uint64
+//     [records:
+//         uint64 src
+//         uint64 dst
+//         uint64 handle
+//         uint32 labelCount
+//         [labelCount × uint32 labelIdx]            (index into label table)
+//         uint32 propCount
+//         [propCount × (uint32 keyIdx, uint8 kind, uint32 valueLen, [valueLen]byte value)]
+//     ]
+//
+// Version 2 holds that payload in the same zstd frame; version 1 stores it
+// uncompressed directly after the version field, with no payloadLen. The writer
+// emits only version 3 and the readers accept all three.
 //
 // The value bytes per kind are identical to properties.bin (see
 // [encodePropertyValue] / [decodePropertyValue]), so the two components share
@@ -54,11 +70,15 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"slices"
 	"sort"
+	"strings"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgrestore"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
+	"github.com/FlavioCFOliveira/GoGraph/internal/snaprestore"
 )
 
 // EdgeHandlesFile is the conventional file name carrying the durable
@@ -73,10 +93,29 @@ const EdgeHandlesFile = "edgehandles.bin"
 // as 'SEHD'.
 const edgeHandlesMagic uint32 = 0x44484553
 
-// edgeHandlesFormatVersion is the edgehandles.bin internal format version,
-// independent of [ManifestVersion] (the same discipline the sibling
-// components follow).
-const edgeHandlesFormatVersion uint32 = 1
+// edgeHandlesFormatVersion is the edgehandles.bin internal format version the
+// writer emits, independent of [ManifestVersion] (the same discipline the
+// sibling components follow): version 3, the records as column-encoded row
+// groups in one zstd frame (rmp #3153), with PropTemporal values (rmp #3186), as
+// version 3, plus PropPoint values (rmp #2048), as version 4. A build that
+// predates a version refuses the file as [ErrEdgeHandlesCorrupted] ("unsupported
+// version").
+const edgeHandlesFormatVersion uint32 = 4
+
+// edgeHandlesFormatVersionTemporal is version 3, written from rmp #3186 until rmp
+// #2048: the layout of the current version, never holding a PropPoint.
+const edgeHandlesFormatVersionTemporal uint32 = 3
+
+// edgeHandlesFormatVersionZstd is version 2: the row payload in one zstd frame,
+// written before rmp #3186, so a temporal in it is a tagged PropString the
+// reader converts with [lpg.UpgradeLegacyTagged].
+const edgeHandlesFormatVersionZstd uint32 = 2
+
+// edgeHandlesFormatVersionPlain is the earliest internal format version, the
+// row payload stored uncompressed. The readers still accept it, because
+// snapshots written before rmp #3138, released ones included, carry it. Like
+// version 2 it predates rmp #3186, so its tagged temporal strings are converted.
+const edgeHandlesFormatVersionPlain uint32 = 1
 
 // edgeHandlesMaxCount bounds a declared count read from a hostile or corrupt
 // file, mirroring the implausibility ceilings the sibling readers apply.
@@ -113,9 +152,9 @@ type EdgeHandlesReadback struct {
 	Records []EdgeHandleRecord
 }
 
-// edgeHandleRaw is one record collected from the live graph before the string
-// tables are built. Labels and property keys are kept as names so the two
-// embedded tables can be assembled deterministically.
+// edgeHandleRaw is one record collected from the live graph before it is added
+// to a row group: its endpoints, handle, label names, and property keys with
+// their values, keys sorted.
 type edgeHandleRaw struct {
 	labels           []string
 	propKeys         []string
@@ -132,253 +171,242 @@ type edgeHandleRaw struct {
 //
 // Records are emitted in the deterministic order [lpg.Graph.WalkEdgeHandles]
 // yields (the same source-node order csr.bin / labels.bin use), and within a
-// record the label names and property keys are sorted, so the component is
-// byte-stable across writes of the same logical state — the cross-process
-// byte-equality contract the snapshot relies on.
+// record the label names and property keys are sorted. Each row group is
+// encoded as the walk completes it, so the uncompressed body never holds more
+// than the encoded groups; the groups, their tables and their column encodings
+// are a pure function of the records, so the payload is byte-stable across
+// writes of the same logical state — the cross-process byte-equality contract
+// the snapshot relies on. The payload is compressed by a single-threaded zstd
+// encoder at a fixed level and window, which is deterministic, so the file
+// bytes are byte-stable too for a given build of the compression library.
 //
-// edgehandles write: collect + two string tables + per-record labels + per-record props, each guarded
+// WriteEdgeHandles is safe for concurrent use with distinct writers; each call
+// takes its own encoder from a pool.
+//
+// edgehandles write: walk + per-record guards + row groups + zstd, each guarded
 func WriteEdgeHandles[N comparable, W any](w io.Writer, g *lpg.Graph[N, W], at *lpg.Snapshot) (size int64, crc uint32, emitted bool, err error) {
 	defer metrics.Time("store.snapshot.WriteEdgeHandles").Stop()
 
-	raws, labelNames, keyNames := collectEdgeHandleRecords(g, at)
-	if len(raws) == 0 {
+	var body chunkSink
+	count, err := streamEdgeHandleGroups(g, at, &body)
+	if err != nil {
+		metrics.IncCounter("store.snapshot.WriteEdgeHandles.errors", 1)
+		return 0, 0, false, err
+	}
+	if count == 0 {
 		return 0, 0, false, nil
 	}
-	labelIdx := buildNameIndex(labelNames)
-	keyIdx := buildKeyIndex(keyNames)
+	size, crc, err = writeEdgeHandlesFile(w, count, &body)
+	if err != nil {
+		metrics.IncCounter("store.snapshot.WriteEdgeHandles.errors", 1)
+		return 0, 0, false, err
+	}
+	return size, crc, true, nil
+}
+
+// streamEdgeHandleGroups walks every live durable edge handle at `at` and
+// encodes each one that carries a label or a property into the row groups of
+// body, in the walk's deterministic order, with its label names and property
+// keys sorted. It returns the number of records.
+func streamEdgeHandleGroups[N comparable, W any](g *lpg.Graph[N, W], at *lpg.Snapshot, body io.Writer) (count uint64, err error) {
+	gw := newEhGroupWriter()
+	var raw edgeHandleRaw
+	g.WalkEdgeHandlesAsOf(at, func(t lpg.EdgeHandleTriple) bool {
+		lbls := g.EdgeLabelsByHandleIDAsOf(t.Src, t.Dst, t.Handle, at)
+		props := g.EdgePropertiesByHandleIDAsOf(t.Src, t.Dst, t.Handle, at)
+		if len(lbls) == 0 && len(props) == 0 {
+			return true
+		}
+		sort.Strings(lbls)
+		raw.propKeys = raw.propKeys[:0]
+		for k := range props {
+			raw.propKeys = append(raw.propKeys, k)
+		}
+		sort.Strings(raw.propKeys)
+		clear(raw.propVals)
+		raw.propVals = raw.propVals[:0]
+		for _, k := range raw.propKeys {
+			raw.propVals = append(raw.propVals, props[k])
+		}
+		raw.src, raw.dst, raw.handle, raw.labels = uint64(t.Src), uint64(t.Dst), t.Handle, lbls
+		if err = gw.add(&raw, body); err != nil {
+			return false
+		}
+		count++
+		return true
+	})
+	if err != nil {
+		return 0, err
+	}
+	if err := gw.flush(body); err != nil {
+		return 0, err
+	}
+	return count, nil
+}
+
+// writeEdgeHandlesFile writes a version-3 edgehandles.bin to w: the header,
+// then the payload (count and the encoded row groups in body) compressed as one
+// zstd frame. The compression is streamed: each body chunk is compressed as it
+// is reached and then dropped, so the uncompressed body shrinks while the
+// compressed file grows and no second full copy exists. It returns the bytes
+// written to w and their CRC32C, the file bytes as written, which the manifest
+// entry records.
+func writeEdgeHandlesFile(w io.Writer, count uint64, body *chunkSink) (size int64, crc uint32, err error) {
+	payloadLen := int64(8 + body.n)
 
 	bw := bufio.NewWriterSize(w, 1<<16)
 	hasher := crc32.New(castagnoli)
-	tee := io.MultiWriter(bw, hasher)
-	total := int64(0)
+	out := &byteCountWriter{w: io.MultiWriter(bw, hasher)}
 
-	writeU32 := func(v uint32) error { return binary.Write(tee, binary.LittleEndian, v) }
-	writeU64 := func(v uint64) error { return binary.Write(tee, binary.LittleEndian, v) }
-	writeStrTable := func(names []string) error {
-		n, err := writeEdgeHandleStrTable(tee, names)
-		total += n
-		return err
+	var hdr [16]byte
+	binary.LittleEndian.PutUint32(hdr[0:4], edgeHandlesMagic)
+	binary.LittleEndian.PutUint32(hdr[4:8], edgeHandlesFormatVersion)
+	binary.LittleEndian.PutUint64(hdr[8:16], uint64(payloadLen)) //nolint:gosec // G115: a byte count, never negative
+	if _, err := out.Write(hdr[:]); err != nil {
+		return 0, 0, err
 	}
 
-	if err := writeU32(edgeHandlesMagic); err != nil {
-		metrics.IncCounter("store.snapshot.WriteEdgeHandles.errors", 1)
-		return 0, 0, false, err
+	// The frame content size makes the encoder's Close fail if the payload
+	// written differs from the length the header declares.
+	enc, err := getEdgeHandlesEncoder(out, payloadLen)
+	if err != nil {
+		return 0, 0, err
 	}
-	if err := writeU32(edgeHandlesFormatVersion); err != nil {
-		metrics.IncCounter("store.snapshot.WriteEdgeHandles.errors", 1)
-		return 0, 0, false, err
+	defer putEdgeHandlesEncoder(enc)
+	binary.LittleEndian.PutUint64(hdr[0:8], count)
+	if _, err := enc.Write(hdr[:8]); err != nil {
+		return 0, 0, err
 	}
-	total += 8
-	if err := writeStrTable(labelNames); err != nil {
-		metrics.IncCounter("store.snapshot.WriteEdgeHandles.errors", 1)
-		return 0, 0, false, err
-	}
-	if err := writeStrTable(keyNames); err != nil {
-		metrics.IncCounter("store.snapshot.WriteEdgeHandles.errors", 1)
-		return 0, 0, false, err
-	}
-	if err := writeU64(uint64(len(raws))); err != nil {
-		metrics.IncCounter("store.snapshot.WriteEdgeHandles.errors", 1)
-		return 0, 0, false, err
-	}
-	total += 8
-
-	// scratch is the reusable per-record packing buffer (28 bytes covers the
-	// largest fixed group), allocated once so records cost no per-field allocs.
-	var scratch [28]byte
-	for i := range raws {
-		n, werr := writeEdgeHandleRecord(tee, scratch[:], &raws[i], labelIdx, keyIdx)
-		if werr != nil {
-			metrics.IncCounter("store.snapshot.WriteEdgeHandles.errors", 1)
-			return 0, 0, false, werr
+	chunks := body.take()
+	for i, c := range chunks {
+		if _, err := enc.Write(c); err != nil {
+			return 0, 0, err
 		}
-		total += n
+		chunks[i] = nil // compressed: let the collector reclaim it
 	}
-
+	if err := enc.Close(); err != nil {
+		return 0, 0, err
+	}
 	if err := bw.Flush(); err != nil {
-		metrics.IncCounter("store.snapshot.WriteEdgeHandles.errors", 1)
-		return 0, 0, false, err
+		return 0, 0, err
 	}
-	return total, hasher.Sum32(), true, nil
+	return out.n, hasher.Sum32(), nil
 }
 
-// writeEdgeHandleRecord serialises one record and returns the byte count.
-// scratch must be a caller-owned buffer of at least 28 bytes, reused across
-// records so each fixed-width field group is packed with PutUintNN and emitted
-// in one Write — byte-identical to the per-field binary.Write it replaces, but
-// without that path's per-field reflection/boxing and per-record allocation.
-func writeEdgeHandleRecord(w io.Writer, scratch []byte, r *edgeHandleRaw, labelIdx, keyIdx map[string]uint32) (int64, error) {
-	total := int64(0)
-	// Fixed prefix: src(8) | dst(8) | handle(8) | labelCount(4) = 28 bytes.
-	binary.LittleEndian.PutUint64(scratch[0:8], r.src)
-	binary.LittleEndian.PutUint64(scratch[8:16], r.dst)
-	binary.LittleEndian.PutUint64(scratch[16:24], r.handle)
-	if err := checkSnapshotPerRecordCount("edge handle label count", len(r.labels)); err != nil {
-		return 0, err
-	}
-	//nolint:gosec // G115: bounded by checkSnapshotPerRecordCount just above, which fail-stops at maxPerRecordCount (1 Mi) — the ceiling readEdgeHandleRecord now enforces, so writer and reader admit exactly the same records (rmp #2743)
-	binary.LittleEndian.PutUint32(scratch[24:28], uint32(len(r.labels)))
-	if _, err := w.Write(scratch[:28]); err != nil {
-		return 0, err
-	}
-	total += 28
-	for _, name := range r.labels {
-		si, ok := labelIdx[name]
-		if !ok {
-			return 0, fmt.Errorf("snapshot: edge handle label %q not in table", name)
-		}
-		binary.LittleEndian.PutUint32(scratch[0:4], si)
-		if _, err := w.Write(scratch[:4]); err != nil {
-			return 0, err
-		}
-		total += 4
-	}
-	if err := checkSnapshotPerRecordCount("edge handle property count", len(r.propKeys)); err != nil {
-		return 0, err
-	}
-	//nolint:gosec // G115: bounded by checkSnapshotPerRecordCount just above, which fail-stops at maxPerRecordCount (1 Mi) — the ceiling readEdgeHandleRecord now enforces (rmp #2743)
-	binary.LittleEndian.PutUint32(scratch[0:4], uint32(len(r.propKeys)))
-	if _, err := w.Write(scratch[:4]); err != nil {
-		return 0, err
-	}
-	total += 4
-	for j, key := range r.propKeys {
-		ki, ok := keyIdx[key]
-		if !ok {
-			return 0, fmt.Errorf("snapshot: edge handle property key %q not in table", key)
-		}
-		valBytes, verr := encodePropertyValue(r.propVals[j])
-		if verr != nil {
-			return 0, verr
-		}
-		// Per-property header: keyIdx(4) | kind(1) | valLen(4) = 9 bytes.
-		binary.LittleEndian.PutUint32(scratch[0:4], ki)
-		scratch[4] = byte(r.propVals[j].Kind())
-		if err := checkSnapshotValueLen("edge handle property value", len(valBytes)); err != nil {
-			return 0, err
-		}
-		//nolint:gosec // G115: bounded by checkSnapshotValueLen just above — the guard this site lacked entirely until rmp #2743, which is why a value >=4 GiB used to TRUNCATE its prefix here while its siblings properties.go/writeNodePropRecord and /writeEdgePropRecord fail-stopped. Now all three refuse at maxValueLen (1 GiB), the cap their readers enforce
-		binary.LittleEndian.PutUint32(scratch[5:9], uint32(len(valBytes)))
-		if _, err := w.Write(scratch[:9]); err != nil {
-			return 0, err
-		}
-		if _, err := w.Write(valBytes); err != nil {
-			return 0, err
-		}
-		total += 4 + 1 + 4 + int64(len(valBytes))
-	}
-	return total, nil
-}
-
-// collectEdgeHandleRecords walks every live durable edge handle and gathers
-// the per-handle labels and properties, returning the raw records plus the
-// de-duplicated, sorted label-name and property-key tables. A handle with no
-// label and no property is skipped (nothing to persist for it). Within each
-// record the label names and property keys are sorted for byte-stability.
-func collectEdgeHandleRecords[N comparable, W any](g *lpg.Graph[N, W], at *lpg.Snapshot) (raws []edgeHandleRaw, labelNames, keyNames []string) {
-	labelSet := make(map[string]struct{})
-	keySet := make(map[string]struct{})
-	g.WalkEdgeHandlesAsOf(at, func(t lpg.EdgeHandleTriple) bool {
-		labels := g.EdgeLabelsByHandleIDAsOf(t.Src, t.Dst, t.Handle, at)
-		props := g.EdgePropertiesByHandleIDAsOf(t.Src, t.Dst, t.Handle, at)
-		if len(labels) == 0 && len(props) == 0 {
-			return true
-		}
-		sort.Strings(labels)
-		propKeys := make([]string, 0, len(props))
-		for k := range props {
-			propKeys = append(propKeys, k)
-		}
-		sort.Strings(propKeys)
-		propVals := make([]lpg.PropertyValue, len(propKeys))
-		for i, k := range propKeys {
-			propVals[i] = props[k]
-		}
-		for _, l := range labels {
-			labelSet[l] = struct{}{}
-		}
-		for _, k := range propKeys {
-			keySet[k] = struct{}{}
-		}
-		raws = append(raws, edgeHandleRaw{
-			src:      uint64(t.Src),
-			dst:      uint64(t.Dst),
-			handle:   t.Handle,
-			labels:   labels,
-			propKeys: propKeys,
-			propVals: propVals,
-		})
-		return true
-	})
-	labelNames = sortedSetKeys(labelSet)
-	keyNames = sortedSetKeys(keySet)
-	return raws, labelNames, keyNames
-}
-
-// sortedSetKeys returns the keys of set in ascending order.
-func sortedSetKeys(set map[string]struct{}) []string {
-	out := make([]string, 0, len(set))
-	for k := range set {
-		out = append(out, k)
-	}
-	sort.Strings(out)
-	return out
-}
-
-// ReadEdgeHandles parses an edgehandles.bin payload produced by
-// [WriteEdgeHandles]. It performs strict structural validation: a missing or
-// wrong magic, an unsupported version, an implausible count, a label/key index
-// past its table, an unknown property kind, or a truncated record all surface
-// as [ErrEdgeHandlesCorrupted].
+// ReadEdgeHandles parses an edgehandles.bin file produced by
+// [WriteEdgeHandles], of format version 3, 2 or 1. It performs strict structural
+// validation: a missing or wrong magic, an unsupported version, an implausible
+// declared payload length or count, a label/key index past its table, an
+// unknown property kind, a truncated record, a row group or column that breaks
+// a bound of its layout, a damaged or truncated zstd frame, and a decompressed
+// payload longer or shorter than its declared length (a decompression bomb is
+// refused after at most one block past that length) all surface as
+// [ErrEdgeHandlesCorrupted]. Decoding memory is bounded by the 4 MiB zstd
+// window, one row group and the per-value caps, whatever the file declares.
 //
-// edgehandles read: header + two string tables + per-record labels + per-record props, each bounds-checked
+// ReadEdgeHandles is safe for concurrent use with distinct readers; each call
+// takes its own decoder from a pool.
+//
+// edgehandles read: header + per-record rows or row groups, each bounds-checked
 func ReadEdgeHandles(r io.Reader) (EdgeHandlesReadback, error) {
 	defer metrics.Time("store.snapshot.ReadEdgeHandles").Stop()
 	br := bufio.NewReader(r)
 
-	var magic, version uint32
-	if err := binary.Read(br, binary.LittleEndian, &magic); err != nil {
-		return failEdgeHandles(err)
-	}
-	if magic != edgeHandlesMagic {
-		return failEdgeHandles(fmt.Errorf("bad magic %#x", magic))
-	}
-	if err := binary.Read(br, binary.LittleEndian, &version); err != nil {
-		return failEdgeHandles(err)
-	}
-	if version != edgeHandlesFormatVersion {
-		return failEdgeHandles(fmt.Errorf("unsupported version %d", version))
-	}
-
-	labels, err := readEdgeHandleStrTable(br)
+	payload, count, err := readEdgeHandlesHeader(br)
 	if err != nil {
 		return failEdgeHandles(err)
 	}
-	keys, err := readEdgeHandleStrTable(br)
-	if err != nil {
-		return failEdgeHandles(err)
-	}
-
-	var count uint64
-	if err := binary.Read(br, binary.LittleEndian, &count); err != nil {
-		return failEdgeHandles(err)
-	}
-	if count > edgeHandlesMaxCount {
-		return failEdgeHandles(fmt.Errorf("implausible record count %d", count))
-	}
+	defer payload.release()
 	hint := count
 	if hint > edgeHandlesCapHintMax {
 		hint = edgeHandlesCapHintMax
 	}
 	records := make([]EdgeHandleRecord, 0, hint)
+	var row edgeHandleRow
 	for i := uint64(0); i < count; i++ {
-		rec, rerr := readEdgeHandleRecord(br, labels, keys)
-		if rerr != nil {
+		if rerr := payload.next(&row); rerr != nil {
 			return failEdgeHandles(fmt.Errorf("record %d: %w", i, rerr))
 		}
-		records = append(records, rec)
+		records = append(records, row.record())
+	}
+	if err := payload.finish(); err != nil {
+		return failEdgeHandles(err)
 	}
 	return EdgeHandlesReadback{Records: records}, nil
+}
+
+// readEdgeHandlesHeader reads the edgehandles.bin header (magic and format
+// version; for versions 2 and 3 also the declared payload length, after which
+// it opens the bounded zstd payload), then the record count and, for the row
+// layout of versions 1 and 2, the label and key string tables, rejecting an
+// implausible length or count. The records follow: the caller reads them with
+// payload.next, calls payload.finish, and releases payload in every case once
+// the header succeeded. It is shared by [ReadEdgeHandles] and the streamed
+// restore ([restoreEdgeHandles]). The caller wraps a failure under
+// [ErrEdgeHandlesCorrupted].
+func readEdgeHandlesHeader(br *bufio.Reader) (payload *edgeHandlesPayload, count uint64, err error) {
+	var magic, version uint32
+	if err := binary.Read(br, binary.LittleEndian, &magic); err != nil {
+		return nil, 0, err
+	}
+	if magic != edgeHandlesMagic {
+		return nil, 0, fmt.Errorf("bad magic %#x", magic)
+	}
+	if err := binary.Read(br, binary.LittleEndian, &version); err != nil {
+		return nil, 0, err
+	}
+	payloadLen := uint64(0)
+	switch version {
+	case edgeHandlesFormatVersionPlain:
+		payload = &edgeHandlesPayload{r: br, legacyTags: true}
+	case edgeHandlesFormatVersionZstd, edgeHandlesFormatVersionTemporal, edgeHandlesFormatVersion:
+		if payloadLen, err = readUint64LE(br); err != nil {
+			return nil, 0, err
+		}
+		if payloadLen > edgeHandlesMaxPayload {
+			return nil, 0, fmt.Errorf("implausible payload length %d (max %d)", payloadLen, edgeHandlesMaxPayload)
+		}
+		dec, derr := getEdgeHandlesDecoder(br, payloadLen)
+		if derr != nil {
+			return nil, 0, derr
+		}
+		payload = &edgeHandlesPayload{r: dec.br, dec: dec, legacyTags: version == edgeHandlesFormatVersionZstd}
+		if version >= edgeHandlesFormatVersionTemporal {
+			payload.groups = &dec.groups
+		}
+	default:
+		return nil, 0, fmt.Errorf("unsupported version %d", version)
+	}
+	fail := func(err error) (*edgeHandlesPayload, uint64, error) {
+		payload.release()
+		return nil, 0, err
+	}
+	if payload.groups == nil {
+		if payload.labels, err = readEdgeHandleStrTable(payload.r); err != nil {
+			return fail(err)
+		}
+		if payload.keys, err = readEdgeHandleStrTable(payload.r); err != nil {
+			return fail(err)
+		}
+	}
+	if count, err = readUint64LE(payload.r); err != nil {
+		return fail(err)
+	}
+	if count > edgeHandlesMaxCount {
+		return fail(fmt.Errorf("implausible record count %d", count))
+	}
+	// A compressed payload must hold count records of at least the minimum
+	// encoded size, so a count its declared length cannot carry is refused
+	// before a record is read.
+	minLen := uint64(edgeHandlesMinRecordLen)
+	if payload.groups != nil {
+		minLen = ehMinColumnarRecordLen
+		payload.groups.reset(count)
+	}
+	if payload.dec != nil && count > payloadLen/minLen {
+		return fail(fmt.Errorf("record count %d exceeds what the %d-byte payload can hold", count, payloadLen))
+	}
+	return payload, count, nil
 }
 
 // failEdgeHandles wraps err under [ErrEdgeHandlesCorrupted] and bumps the
@@ -386,32 +414,6 @@ func ReadEdgeHandles(r io.Reader) (EdgeHandlesReadback, error) {
 func failEdgeHandles(err error) (EdgeHandlesReadback, error) {
 	metrics.IncCounter("store.snapshot.ReadEdgeHandles.errors", 1)
 	return EdgeHandlesReadback{}, fmt.Errorf("%w: %w", ErrEdgeHandlesCorrupted, err)
-}
-
-// writeEdgeHandleStrTable emits a length-prefixed string table and returns the
-// byte count. It is the exact dual of [readEdgeHandleStrTable] and is a
-// package-level function, rather than the closure it was, so the guard it
-// applies is reachable from a test without reconstructing the format by hand
-// (rmp #2743).
-func writeEdgeHandleStrTable(w io.Writer, names []string) (int64, error) {
-	if err := binary.Write(w, binary.LittleEndian, uint64(len(names))); err != nil {
-		return 0, err
-	}
-	total := int64(8)
-	for _, n := range names {
-		if err := checkSnapshotStringLen("edge handle string-table entry", len(n)); err != nil {
-			return total, err
-		}
-		//nolint:gosec // G115: bounded by checkSnapshotStringLen just above, which fail-stops at maxStringTableLen (1 MiB) — the cap readEdgeHandleStrTable enforces (rmp #2743)
-		if err := binary.Write(w, binary.LittleEndian, uint32(len(n))); err != nil {
-			return total, err
-		}
-		if _, err := w.Write([]byte(n)); err != nil {
-			return total, err
-		}
-		total += 4 + int64(len(n))
-	}
-	return total, nil
 }
 
 // readEdgeHandleStrTable reads a length-prefixed string table. A hostile
@@ -446,21 +448,59 @@ func readEdgeHandleStrTable(br *bufio.Reader) ([]string, error) {
 	return out, nil
 }
 
-// readEdgeHandleRecord reads one (src, dst, handle, labels, props) record.
-func readEdgeHandleRecord(br *bufio.Reader, labels, keys []string) (EdgeHandleRecord, error) {
-	var rec EdgeHandleRecord
-	if err := binary.Read(br, binary.LittleEndian, &rec.Src); err != nil {
-		return rec, err
+// edgeHandleProp is one property of an edgehandles.bin record, decoded. It is
+// the internal/lpgrestore record, so a row's properties are handed to lpg's
+// bulk per-handle restore as they are (rmp #3135).
+type edgeHandleProp = lpgrestore.EdgeHandleProperty[lpg.PropertyValue]
+
+// edgeHandleRow is one edgehandles.bin record decoded into reusable storage:
+// [readEdgeHandleRow] overwrites it, keeping the capacity of labels and props,
+// so a stream of records allocates nothing for the record itself. Labels and
+// keys are strings of the file's tables; each value is decoded into storage of
+// its own, so a row's contents stay valid after the next read reuses it, but
+// the slices themselves do not.
+type edgeHandleRow struct {
+	labels           []string
+	props            []edgeHandleProp
+	src, dst, handle uint64
+}
+
+// record returns the row as an [EdgeHandleRecord] that owns its storage: nil
+// Labels and Properties when the row has none, exactly as the reader produced
+// before rows existed.
+func (r *edgeHandleRow) record() EdgeHandleRecord {
+	rec := EdgeHandleRecord{Src: r.src, Dst: r.dst, Handle: r.handle}
+	if len(r.labels) > 0 {
+		rec.Labels = slices.Clone(r.labels)
 	}
-	if err := binary.Read(br, binary.LittleEndian, &rec.Dst); err != nil {
-		return rec, err
+	if len(r.props) > 0 {
+		rec.Properties = make(map[string]lpg.PropertyValue, len(r.props))
+		for i := range r.props {
+			rec.Properties[r.props[i].Key] = r.props[i].Value
+		}
 	}
-	if err := binary.Read(br, binary.LittleEndian, &rec.Handle); err != nil {
-		return rec, err
+	return rec
+}
+
+// readEdgeHandleRow reads one (src, dst, handle, labels, props) record into
+// row, reusing its slices. scratch holds each value's raw bytes until the value
+// is decoded (see [readLenPrefixedValueInto]); decoded values never alias it.
+func readEdgeHandleRow(br *bufio.Reader, labels, keys []string, legacyTags bool, row *edgeHandleRow, scratch *[]byte) error {
+	clear(row.props) // drop the previous record's values before reuse
+	row.labels, row.props = row.labels[:0], row.props[:0]
+	var err error
+	if row.src, err = readUint64LE(br); err != nil {
+		return err
 	}
-	var labelCount uint32
-	if err := binary.Read(br, binary.LittleEndian, &labelCount); err != nil {
-		return rec, err
+	if row.dst, err = readUint64LE(br); err != nil {
+		return err
+	}
+	if row.handle, err = readUint64LE(br); err != nil {
+		return err
+	}
+	labelCount, err := readUint32LE(br)
+	if err != nil {
+		return err
 	}
 	// A per-record ceiling that CAN fail. This compared labelCount against
 	// edgeHandlesMaxCount (1<<40) until rmp #2743: labelCount is a uint32, so
@@ -469,60 +509,51 @@ func readEdgeHandleRecord(br *bufio.Reader, labels, keys []string) (EdgeHandleRe
 	// any count a large enough body could satisfy. maxPerRecordCount is
 	// reachable by a uint32, so a crafted header is now rejected here, on the
 	// count, before a single label index is read. The writer refuses the same
-	// ceiling (checkSnapshotPerRecordCount in writeEdgeHandleRecord), so the two
+	// ceiling (checkSnapshotPerRecordCount in ehGroupWriter.add), so the two
 	// halves admit exactly the same records.
 	if uint64(labelCount) > maxPerRecordCount {
-		return rec, fmt.Errorf("implausible label count %d (max %d)", labelCount, maxPerRecordCount)
+		return fmt.Errorf("implausible label count %d (max %d)", labelCount, maxPerRecordCount)
 	}
 	for j := uint32(0); j < labelCount; j++ {
-		var li uint32
-		if err := binary.Read(br, binary.LittleEndian, &li); err != nil {
-			return rec, err
+		li, err := readUint32LE(br)
+		if err != nil {
+			return err
 		}
 		if uint64(li) >= uint64(len(labels)) {
-			return rec, fmt.Errorf("label idx %d >= %d", li, len(labels))
+			return fmt.Errorf("label idx %d >= %d", li, len(labels))
 		}
-		rec.Labels = append(rec.Labels, labels[li])
+		row.labels = append(row.labels, labels[li])
 	}
-	var propCount uint32
-	if err := binary.Read(br, binary.LittleEndian, &propCount); err != nil {
-		return rec, err
+	propCount, err := readUint32LE(br)
+	if err != nil {
+		return err
 	}
 	// The sibling of the label ceiling above, and vacuous in exactly the same way
 	// before rmp #2743: a uint32 never exceeds 1<<40.
 	if uint64(propCount) > maxPerRecordCount {
-		return rec, fmt.Errorf("implausible prop count %d (max %d)", propCount, maxPerRecordCount)
+		return fmt.Errorf("implausible prop count %d (max %d)", propCount, maxPerRecordCount)
 	}
-	if propCount > 0 {
-		// Clamp the eager map reservation to edgeHandlesCapHintMax exactly as
-		// every sibling reader (and this file's own string-table reader at
-		// readEdgeHandleStrTable) does: propCount is a u32 read from a possibly
-		// hostile/corrupt file and is validated above against maxPerRecordCount
-		// (1 Mi) — a ceiling a uint32 CAN exceed, unlike the edgeHandlesMaxCount
-		// (1<<40) comparison it replaced, which could not fail. make(map, hint)
-		// eagerly pre-allocates hash buckets proportional to the hint, so an
-		// unclamped propCount near uint32-max would attempt a multi-gigabyte
-		// allocation and OOM the process at recovery before the per-property
-		// loop below ever reaches EOF on a truncated body. The loop still grows
-		// the map to the true count for a legitimate file (a few extra rehashes
-		// beyond the clamp), and a truncated hostile body now fails fast in
-		// readEdgeHandleProp (io.ReadFull EOF -> ErrEdgeHandlesCorrupted).
-		rec.Properties = make(map[string]lpg.PropertyValue, capHint(uint64(propCount), edgeHandlesCapHintMax))
-	}
+	// No eager reservation from propCount, a u32 read from a possibly hostile
+	// file (#1829): props grows by append as tuples actually arrive, so a
+	// truncated body fails in readEdgeHandleProp (io.ReadFull EOF ->
+	// ErrEdgeHandlesCorrupted) long before a forged count could drive a large
+	// allocation.
 	for j := uint32(0); j < propCount; j++ {
-		key, val, perr := readEdgeHandleProp(br, keys)
+		key, val, perr := readEdgeHandleProp(br, keys, legacyTags, scratch)
 		if perr != nil {
-			return rec, perr
+			return perr
 		}
-		rec.Properties[key] = val
+		row.props = append(row.props, edgeHandleProp{Key: key, Value: val})
 	}
-	return rec, nil
+	return nil
 }
 
 // readEdgeHandleProp reads one (keyIdx, kind, valueLen, value) property tuple.
-func readEdgeHandleProp(br *bufio.Reader, keys []string) (string, lpg.PropertyValue, error) {
-	var ki uint32
-	if err := binary.Read(br, binary.LittleEndian, &ki); err != nil {
+// scratch is used as in [readLenPrefixedValueInto]; the decoded value does not
+// alias it.
+func readEdgeHandleProp(br *bufio.Reader, keys []string, legacyTags bool, scratch *[]byte) (string, lpg.PropertyValue, error) {
+	ki, err := readUint32LE(br)
+	if err != nil {
 		return "", lpg.PropertyValue{}, err
 	}
 	if uint64(ki) >= uint64(len(keys)) {
@@ -536,18 +567,20 @@ func readEdgeHandleProp(br *bufio.Reader, keys []string) (string, lpg.PropertyVa
 	if !validKind(kind) {
 		return "", lpg.PropertyValue{}, fmt.Errorf("unknown property kind %d", kindByte)
 	}
-	var valueLen uint32
-	if err := binary.Read(br, binary.LittleEndian, &valueLen); err != nil {
+	valueLen, err := readUint32LE(br)
+	if err != nil {
 		return "", lpg.PropertyValue{}, err
 	}
 	if valueLen > 1<<30 {
 		return "", lpg.PropertyValue{}, fmt.Errorf("implausible value length %d", valueLen)
 	}
-	raw, err := readLenPrefixedValue(br, valueLen)
+	raw, err := readLenPrefixedValueInto(br, valueLen, scratch)
 	if err != nil {
 		return "", lpg.PropertyValue{}, err
 	}
-	val, derr := decodePropertyValue(kind, raw)
+	// decodePropertyValue copies every variable-width payload (string, bytes,
+	// list elements), so the value never aliases scratch.
+	val, derr := decodeVersionedPropertyValue(kind, raw, legacyTags)
 	if derr != nil {
 		return "", lpg.PropertyValue{}, derr
 	}
@@ -573,21 +606,53 @@ func readEdgeHandleProp(br *bufio.Reader, keys []string) (string, lpg.PropertyVa
 // nothing.
 func ApplyEdgeHandlesToGraph[N comparable, W any](g *lpg.Graph[N, W], rb EdgeHandlesReadback) error {
 	defer metrics.Time("store.snapshot.ApplyEdgeHandlesToGraph").Stop()
-	for i := range rb.Records {
-		rec := &rb.Records[i]
-		srcID := graph.NodeID(rec.Src)
-		dstID := graph.NodeID(rec.Dst)
-		for _, name := range rec.Labels {
-			if err := g.SetEdgeLabelByHandleID(srcID, dstID, rec.Handle, name); err != nil {
-				return fmt.Errorf("snapshot.ApplyEdgeHandlesToGraph: %w", err)
-			}
-		}
+	return feedEdgeHandleRecords(rb.Records, snaprestore.NewEdgeHandleApplier(g))
+}
+
+// feedEdgeHandleRecords hands every record to sink in order, each record's
+// properties in ascending key-name order: the order [streamEdgeHandleGroups]
+// writes them and the streamed restore reads them. The applier interns a key
+// on its first write, so ranging over the Properties map instead made the
+// restored key registry, and the key table of every later properties.bin,
+// follow Go's randomised map order (rmp #3137).
+func feedEdgeHandleRecords(records []EdgeHandleRecord, sink snaprestore.EdgeHandleSink) error {
+	var row edgeHandleRow
+	for i := range records {
+		rec := &records[i]
+		clear(row.props)
+		row.src, row.dst, row.handle = rec.Src, rec.Dst, rec.Handle
+		row.labels, row.props = rec.Labels, row.props[:0]
 		for key, val := range rec.Properties {
-			if err := g.SetEdgePropertyByHandleID(srcID, dstID, rec.Handle, key, val); err != nil {
-				return fmt.Errorf("snapshot.ApplyEdgeHandlesToGraph: %w", err)
-			}
+			row.props = append(row.props, edgeHandleProp{Key: key, Value: val})
 		}
-		g.SeedEdgeHandle(rec.Handle + 1)
+		slices.SortFunc(row.props, func(a, b edgeHandleProp) int { return strings.Compare(a.Key, b.Key) })
+		if err := feedEdgeHandleRow(&row, sink); err != nil {
+			return err
+		}
+	}
+	return flushEdgeHandleSink(sink)
+}
+
+// flushEdgeHandleSink applies what sink still buffers after the last record:
+// the property sets of the last source run (rmp #3137).
+func flushEdgeHandleSink(sink snaprestore.EdgeHandleSink) error {
+	if err := sink.Flush(); err != nil {
+		return fmt.Errorf("snapshot.ApplyEdgeHandlesToGraph: %w", err)
+	}
+	return nil
+}
+
+// feedEdgeHandleRow hands one decoded record to sink, the graph-side applier
+// shared by [ApplyEdgeHandlesToGraph] and the streamed restore
+// ([restoreEdgeHandles]). The applier restores the record's labels and
+// properties through lpg's per-source slot restore, which replaces the cells
+// of the relationship's own adjacency slot in one entry rebuild with no MVCC
+// pre-image copy, where one SetEdgePropertyByHandleID per property would copy
+// the whole block on every property (rmp #3135, #3137), then seeds the handle
+// high-water mark.
+func feedEdgeHandleRow(row *edgeHandleRow, sink snaprestore.EdgeHandleSink) error {
+	if err := sink.EdgeHandle(graph.NodeID(row.src), graph.NodeID(row.dst), row.handle, row.labels, row.props); err != nil {
+		return fmt.Errorf("snapshot.ApplyEdgeHandlesToGraph: %w", err)
 	}
 	return nil
 }

@@ -176,6 +176,12 @@ type vacuumState struct {
 	// signal is a level ("there may be work"), not a queue, so a second one
 	// while the first is unconsumed says nothing new and is dropped.
 	wake chan struct{}
+	// budget carries a RETENTION-BUDGET signal (rmp #3141): the retained version
+	// bytes have exceeded the budget, so a pass is due even while the vacuum is
+	// backing off after passes that freed nothing. Buffered at one, like wake.
+	// Unlike wake it may cut a backoff short, because it means the pass can now
+	// revoke a reader and free memory rather than re-sweep a pinned graph.
+	budget chan struct{}
 	// stop is closed by [Graph.Close] and is the only thing that ends a pass
 	// early.
 	stop chan struct{}
@@ -258,6 +264,7 @@ type vacuumState struct {
 // is not usable, and no other constructor exists.
 func (v *vacuumState) init() {
 	v.wake = make(chan struct{}, 1)
+	v.budget = make(chan struct{}, 1)
 	v.stop = make(chan struct{})
 }
 
@@ -651,6 +658,11 @@ func (g *Graph[N, W]) vacuumLoop() {
 		case <-v.wake:
 		default:
 		}
+		// The budget signal is answered by this pass too (rmp #3141).
+		select {
+		case <-v.budget:
+		default:
+		}
 		// Cleared BEFORE the pass, so versions created while it runs are charged
 		// to the next one rather than being swallowed by this one's reset.
 		g.reclaimDebt.Store(0)
@@ -687,6 +699,23 @@ func (g *Graph[N, W]) vacuumLoop() {
 		metrics.ObserveLatency("lpg.mvcc.vacuum.pass", d)
 		g.publishMVCCMetrics()
 		g.publishVacuumMetrics()
+
+		// THE RETENTION BUDGET (rmp #3141). Enforced only after a COMPLETE sweep —
+		// one that did not stop at the cap — so a reader is never revoked for
+		// versions that the current watermark could already free. A revocation
+		// advances the watermark, so the next pass runs at once and frees what the
+		// revoked reader alone was holding; one reader is revoked per pass until
+		// the estimate is back under the budget or no revocable reader is oldest.
+		if !capped && g.enforceRetentionBudget() {
+			idle = 0
+			backoff = vacuumMinBackoff
+			select {
+			case <-v.stop:
+				return
+			default:
+			}
+			continue
+		}
 
 		if freed > 0 {
 			idle = 0
@@ -751,10 +780,17 @@ func (g *Graph[N, W]) vacuumLoop() {
 		// wait exists because the last pass freed nothing, and a wake does not
 		// change the watermark; honouring it immediately is how a graph pinned by
 		// a long reader would spin.
+		//
+		// The BUDGET signal is the exception (rmp #3141): it is sent only when the
+		// retained bytes exceed the retention budget, which a pass can act on by
+		// revoking a reader, so waiting out the backoff would let the excess grow
+		// for up to [vacuumMaxBackoff].
 		timer.Reset(backoff)
 		select {
 		case <-v.stop:
 			return
+		case <-v.budget:
+			timer.Stop()
 		case <-timer.C:
 		}
 	}

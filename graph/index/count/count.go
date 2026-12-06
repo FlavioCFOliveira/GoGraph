@@ -477,7 +477,9 @@ type Store struct {
 	// tokens hands out the per-P slot hints every shard's shared hold uses. It
 	// is per-Store rather than package-level: a package-level pool would be
 	// hidden global mutable state, which this module forbids, and a Store-scoped
-	// one costs only the pool's own per-P array.
+	// one costs only the pool's own per-P array. It emits no utilisation
+	// counter: get/put counters cost +28.4 % on BenchmarkApply_HotSerial
+	// (12.3 → 15.8 ns/op), since every applied delta cycles it (rmp #3183).
 	tokens sync.Pool
 
 	// budget is the per-relabel out-degree fan-out ceiling (design §3.3.1,

@@ -66,6 +66,7 @@ import (
 	"context"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
 // ColumnarHashJoin is the [ChunkProducer] equi-join operator described in the
@@ -298,6 +299,7 @@ func (op *ColumnarHashJoin) Init(ctx context.Context) error {
 // bucketed; NULL/NaN keys are excluded exactly as [HashJoin] does, so neither the
 // buffer nor the byte budget accounts for a row that can never match.
 func (op *ColumnarHashJoin) buildTable() error {
+	metrics.IncCounter(metricColumnarHashJoinEngage, 1)
 	// Pre-size both buffers from the build child's row-count hint (valid now: the
 	// child was Init'd in op.Init, and a scan reports its candidate-set size after
 	// Init). buildBuf holds every joinable build row (sized to the hint, an upper

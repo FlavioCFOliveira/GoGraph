@@ -27,6 +27,8 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -175,11 +177,19 @@ var errWVInjected = errors.New("injected durable-step failure")
 
 func wvNew(t *testing.T, setup func(WriteView[string, float64]) error) *Graph[string, float64] {
 	t.Helper()
-	g := New[string, float64](adjlist.Config{})
-	if err := g.ApplyDurable(context.Background(), func(wtx WriteTx) error { return setup(g.Writer(wtx)) }, func() error { return nil }); err != nil {
+	g, err := wvNewErr(setup)
+	if err != nil {
 		t.Fatalf("setup: %v", err)
 	}
 	return g
+}
+
+// wvNewErr is [wvNew] returning the setup error, for a caller that runs off the
+// test goroutine and so must not call t.Fatalf.
+func wvNewErr(setup func(WriteView[string, float64]) error) (*Graph[string, float64], error) {
+	g := New[string, float64](adjlist.Config{})
+	err := g.ApplyDurable(context.Background(), func(wtx WriteTx) error { return setup(g.Writer(wtx)) }, func() error { return nil })
+	return g, err
 }
 
 func wvCommit(g *Graph[string, float64], op wvOp) error {
@@ -220,9 +230,14 @@ func wvRunA(g *Graph[string, float64], op wvOp, mode wvMode) (refused bool, err 
 
 // wvCell runs B pending then aborted under A, and returns a non-empty verdict
 // when the result differs from the serial history.
-func wvCell(t *testing.T, setup func(WriteView[string, float64]) error, b, a wvOp, mode wvMode, wantDump string, wantErr bool) string {
-	t.Helper()
-	g := wvNew(t, setup)
+//
+// It runs off the test goroutine, so it reports a setup failure as a verdict
+// rather than through t.
+func wvCell(setup func(WriteView[string, float64]) error, b, a wvOp, mode wvMode, wantDump string, wantErr bool) string {
+	g, err := wvNewErr(setup)
+	if err != nil {
+		return fmt.Sprintf("setup: %v", err)
+	}
 	setupDump := wvDump(g)
 	inB, releaseB, doneB := make(chan struct{}), make(chan struct{}), make(chan error, 1)
 	go func() {
@@ -231,14 +246,19 @@ func wvCell(t *testing.T, setup func(WriteView[string, float64]) error, b, a wvO
 	}()
 	select {
 	case <-inB:
-	case <-doneB:
-		return "" // B refused on its own: nothing is in flight
+	case errB := <-doneB:
+		// B's apply refused on its own (an op that errors over this setup):
+		// nothing is in flight, so the cell tests nothing.
+		_ = errB
+		return ""
 	}
 	go func() { time.Sleep(10 * time.Millisecond); close(releaseB) }()
 	refused, errA := wvRunA(g, a, mode)
-	<-doneB
+	errB := <-doneB
 	got := wvDump(g)
 	switch {
+	case !errors.Is(errB, errWVInjected):
+		return fmt.Sprintf("B returned %v, want its injected durable-step failure", errB)
 	case refused && mode != wvExplicit:
 		return fmt.Sprintf("A was refused (%v) instead of waiting for B", errA)
 	case refused:
@@ -255,8 +275,28 @@ func wvCell(t *testing.T, setup func(WriteView[string, float64]) error, b, a wvO
 	return ""
 }
 
+// wvMatrix runs every included (setup, B, A, mode) cell and reports each one
+// that diverges from the serial history.
+//
+// Each cell builds its own graph and the tables are only read, so the cells are
+// independent; what bounds a cell is the fixed window during which B is held
+// pending (see wvCell), not CPU. The cells therefore run on a bounded pool of
+// workers, which cuts the matrix's wall time by the pool's width without
+// changing what any cell asserts (rmp #3166). A pool of fixed width rather than
+// one parallel subtest per cell, as store/txn's ioMatrix does: peak RSS under
+// -race grows with the number of cells in flight, and a pool bounds it
+// independently of -parallel. The serial reference for a (setup, A) pair is
+// computed once, before its cells are queued.
 func wvMatrix(t *testing.T, include func(b, a wvOp) bool) {
-	bad := 0
+	type cell struct {
+		setup   func(WriteView[string, float64]) error
+		b, a    wvOp
+		mode    wvMode
+		want    string
+		wantErr bool
+		name    string
+	}
+	var cells []cell
 	for _, s := range wvSetups {
 		for _, a := range wvOps {
 			ref := wvNew(t, s.run)
@@ -267,18 +307,48 @@ func wvMatrix(t *testing.T, include func(b, a wvOp) bool) {
 					continue
 				}
 				for _, mode := range []wvMode{wvBounded, wvExplicit, wvDirect} {
-					if v := wvCell(t, s.run, b, a, mode, want, errRef != nil); v != "" {
-						bad++
-						t.Errorf("setup %q, B=%s pending then aborted, A=%s committed (%v): %s", s.name, b.name, a.name, mode, v)
-					}
+					cells = append(cells, cell{
+						setup: s.run, b: b, a: a, mode: mode, want: want, wantErr: errRef != nil,
+						name: fmt.Sprintf("setup %q, B=%s pending then aborted, A=%s committed (%v)", s.name, b.name, a.name, mode),
+					})
 				}
 			}
 		}
 	}
+	verdicts := make([]string, len(cells))
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	for range wvMatrixWorkers {
+		wg.Go(func() {
+			for {
+				i := int(next.Add(1) - 1)
+				if i >= len(cells) {
+					return
+				}
+				c := &cells[i]
+				verdicts[i] = wvCell(c.setup, c.b, c.a, c.mode, c.want, c.wantErr)
+			}
+		})
+	}
+	wg.Wait()
+	bad := 0
+	for i, v := range verdicts {
+		if v != "" {
+			bad++
+			t.Errorf("%s: %s", cells[i].name, v)
+		}
+	}
 	if bad > 0 {
-		t.Logf("%d diverging cells", bad)
+		t.Logf("%d diverging cells of %d", bad, len(cells))
 	}
 }
+
+// wvMatrixWorkers is the width of [wvMatrix]'s pool. A cell spends almost all
+// of its time asleep in B's pending window, so the width trades wall time
+// against peak memory, not against cores. Measured under -race on the
+// _Existence matrix: 4 workers 4.5 s / 122 MiB, 8 workers 2.9 s / 160 MiB,
+// 16 workers 1.8 s / 225 MiB, serial 13.4 s / 80 MiB.
+const wvMatrixWorkers = 8
 
 // TestWriteViewNoOpOverInFlight_SameOp is every primitive over a pending write
 // of the same primitive.

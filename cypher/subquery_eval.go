@@ -29,7 +29,8 @@ package cypher
 // Outer-scope variables visible to the subquery are projected from the outer
 // RowContext into a synthetic Row laid out per the subquery's compiled
 // schema. The inner plan's leading [exec.Argument] receives this Row on every
-// evaluation (one re-init per outer row), preserving correlation semantics
+// evaluation (one re-init per outer row, and no Close; see
+// [subqueryEvaluator.driveOne]), preserving correlation semantics
 // without leaking inner-scope variables back to the outer plan.
 //
 // # Concurrency
@@ -41,10 +42,12 @@ package cypher
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
+	"github.com/FlavioCFOliveira/GoGraph/cypher/funcs"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	lpg "github.com/FlavioCFOliveira/GoGraph/graph/lpg"
@@ -158,6 +161,19 @@ type compiledSubquery struct {
 	// de-duplicating UNION), op is the [exec.Union] fold over the branches' ops,
 	// arg is nil, and a drive seeds every branch's Argument before Init.
 	branches []*compiledSubquery
+
+	// keepValue[i] reports that outerVars[i] is named by an expression of the
+	// body, so a relationship bound to it seeds as its value rather than its id
+	// (rmp #3202); see [seedValue]. It is set on every pipeline a drive seeds:
+	// the top-level one and each UNION branch.
+	keepValue []bool
+
+	// seed is the seed Row every drive of this pipeline rewrites in place
+	// (rmp #2616), so a drive allocates no row of its own. Reuse is sound
+	// because no inner operator reads the previous outer row after the next
+	// [subqueryEvaluator.prepareDrive]: the row is overwritten only before the
+	// pipeline's Init, and Init resets every operator's reference to its input.
+	seed exec.Row
 }
 
 // newSubqueryEvaluator constructs the evaluator for one query run. The caller
@@ -300,6 +316,101 @@ func (e *subqueryEvaluator) EvalCount(ctx context.Context, sub *ast.CountSubquer
 	return expr.IntegerValue(count), nil
 }
 
+// EvalCollect implements [expr.CollectEvaluator] (rmp #2047). It drives the
+// compiled inner plan to completion and collects the single column the body
+// returns into a list, keeping nulls; an empty body yields an empty list.
+//
+// The list is bounded by the buffering-aggregator element budget
+// (EngineOptions.MaxCollectItems), as the collect() aggregate and a pattern
+// comprehension are, so a COLLECT over a supernode cannot build an unbounded
+// list; exceeding it fails the statement with [funcs.ErrCollectItemsExceeded].
+func (e *subqueryEvaluator) EvalCollect(ctx context.Context, sub *ast.CollectSubquery, row expr.RowContext, _ map[string]expr.Value) (expr.Value, error) {
+	cs, err := e.compileCollect(sub, row)
+	if err != nil {
+		return nil, err
+	}
+	limit := collectItemLimit(rollUpItemsFromBopts(e.outer))
+	out := expr.ListValue{}
+	if cs.op == nil && cs.branches != nil {
+		// A UNION ALL body: the branches' rows in document order (rmp #2627).
+		for _, b := range cs.branches {
+			if out, err = e.collectAll(ctx, b, row, out, limit); err != nil {
+				return nil, err
+			}
+		}
+		return out, nil
+	}
+	return e.collectAll(ctx, cs, row, out, limit)
+}
+
+// collectItemLimit resolves the EngineOptions.MaxCollectItems encoding: 0
+// selects [funcs.DefaultMaxCollectItems], a negative value disables the bound
+// (returned as 0), and a positive value is used verbatim.
+func collectItemLimit(maxItems int) int {
+	switch {
+	case maxItems < 0:
+		return 0
+	case maxItems > 0:
+		return maxItems
+	default:
+		return funcs.DefaultMaxCollectItems
+	}
+}
+
+// collectAll drives cs to completion and appends the first column of every row
+// it emits to out. A compiled COLLECT body always ends in a projection onto its
+// one declared column, so that column is the row's first.
+func (e *subqueryEvaluator) collectAll(ctx context.Context, cs *compiledSubquery, row expr.RowContext, out expr.ListValue, limit int) (expr.ListValue, error) {
+	if err := e.prepareDrive(ctx, cs, row); err != nil {
+		return nil, err
+	}
+	for {
+		var r exec.Row
+		ok, err := cs.op.Next(&r)
+		if err != nil {
+			_ = cs.op.Close() // the drive's own error is the one reported
+			return nil, fmt.Errorf("COLLECT inner drive: %w", err)
+		}
+		if !ok {
+			return out, nil
+		}
+		if limit > 0 && len(out) >= limit {
+			_ = cs.op.Close() // the budget error is the one reported
+			return nil, funcs.ErrCollectItemsExceeded
+		}
+		v := expr.Null
+		if len(r) > 0 && r[0] != nil {
+			v = r[0]
+		}
+		out = append(out, v)
+	}
+}
+
+// compileCollect returns the compiled pipeline for sub, building it on first
+// use. A one-branch body is compiled as a one-part UNION ALL, which makes
+// [ir.TranslateSubquery] keep its [ir.ProduceResults]; [compileBranch] then
+// projects the pipeline onto exactly the declared column, which is what
+// [subqueryEvaluator.collectAll] reads. A de-duplicating UNION body is combined
+// across branches, as COUNT's is.
+func (e *subqueryEvaluator) compileCollect(sub *ast.CollectSubquery, row expr.RowContext) (*compiledSubquery, error) {
+	if cs, ok := e.compiled[sub]; ok {
+		return cs, nil
+	}
+	body := sub.Query
+	if single, ok := body.(*ast.SingleQuery); ok {
+		body = &ast.MultiQuery{Parts: []*ast.SingleQuery{single}, All: true, Pos: single.Pos, EndPos: single.EndPos}
+	}
+	cs, err := e.compileSubAST(body, row, true)
+	if err != nil {
+		return nil, fmt.Errorf("compile COLLECT subquery: %w", err)
+	}
+	if e.compiled == nil {
+		e.compiled = make(map[ast.Expression]*compiledSubquery)
+	}
+	e.compiled[sub] = cs
+	return cs, nil
+}
+
 // compileExists returns the compiled pipeline for sub, building it on first
 // use. The current outer RowContext is used solely to enumerate the
 // correlation variable set the inner plan will see; subsequent evaluations
@@ -350,8 +461,14 @@ func (e *subqueryEvaluator) compileSubAST(innerAST ast.Query, row expr.RowContex
 	// Collect the outer-scope variables in deterministic order. Stable order
 	// matters: column i in the seed Row must map to the same variable on every
 	// drive call.
-	outerVars := outerVarsFromRow(row)
+	return e.compileSubASTVars(innerAST, outerVarsFromRow(row), combine)
+}
 
+// compileSubASTVars is [subqueryEvaluator.compileSubAST] for a caller that has
+// already enumerated the correlation variables, in sorted order: the
+// projection-position Apply lift (rmp #3197), which seeds the pipeline from an
+// outer row rather than from a [expr.RowContext].
+func (e *subqueryEvaluator) compileSubASTVars(innerAST ast.Query, outerVars []string, combine bool) (*compiledSubquery, error) {
 	// Build the inner plan with an Argument leaf carrying the correlation
 	// vars. The Argument's Tag is shared with the seed exec.Argument we
 	// register under argByTag below so the physical builder routes the seed
@@ -361,11 +478,60 @@ func (e *subqueryEvaluator) compileSubAST(innerAST ast.Query, row expr.RowContex
 	if err != nil {
 		return nil, fmt.Errorf("translate inner: %w", err)
 	}
+	var cs *compiledSubquery
 	switch innerPlan.(type) {
 	case *ir.Union, *ir.UnionAll:
-		return e.compileUnion(innerPlan, outerVars, tag, combine)
+		cs, err = e.compileUnion(innerPlan, outerVars, tag, combine)
+	default:
+		cs, err = e.compileBranch(innerPlan, outerVars, tag)
 	}
-	return e.compileBranch(innerPlan, outerVars, tag)
+	if err != nil {
+		return nil, err
+	}
+	// Every pipeline a drive may seed carries the flags: the top-level one, and
+	// each UNION branch, which an EXISTS drives on its own.
+	cs.keepValue = bodyExpressionVars(innerAST, outerVars)
+	for _, b := range cs.branches {
+		b.keepValue = cs.keepValue
+	}
+	return cs, nil
+}
+
+// bodyExpressionVars reports, for each of outerVars, whether an expression of
+// the body names it — any [ast.Variable] occurrence, which is how a body reads
+// a variable other than as a pattern element (rmp #3202).
+func bodyExpressionVars(body ast.Query, outerVars []string) []bool {
+	keep := make([]bool, len(outerVars))
+	for n := range ast.Walk(body) {
+		if v, ok := n.(*ast.Variable); ok {
+			if i, found := slices.BinarySearch(outerVars, v.Name); found {
+				keep[i] = true
+			}
+		}
+	}
+	return keep
+}
+
+// seedValue is the value a drive seeds for one correlation variable.
+//
+// A node always seeds as its id ([downgradeForRow]): the inner pipeline
+// materialises a node it reads from the id itself. A relationship cannot be
+// rebuilt from its edge id inside the body, whose scope carries none of the
+// outer pattern's relationship metadata, so a body EXPRESSION that reads one —
+// `type(r)`, `properties(r)`, `s = r`, `r.w` — needs the value (rmp #3202).
+// keep says the body names the variable in an expression; a relationship it
+// names only as a pattern element still seeds as its id.
+//
+// A lazy relationship is never kept: it may be drawn from a pooled arena that
+// is recycled after the row. The scalar-use analysis loads in full every
+// relationship a body expression reads, so a kept one is never lazy.
+func seedValue(v expr.Value, keep bool) expr.Value {
+	if keep {
+		if rv, ok := v.(expr.RelationshipValue); ok {
+			return rv
+		}
+	}
+	return downgradeForRow(v)
 }
 
 // compileBranch physically builds one translated subquery pipeline rooted at an
@@ -473,10 +639,31 @@ func (e *subqueryEvaluator) compileUnion(plan ir.LogicalPlan, outerVars []string
 	return out, nil
 }
 
+// # Why a drive re-initialises and does not close (rmp #2616)
+//
+// A compiled pipeline is driven once per OUTER ROW, exactly as the inner side of
+// an [exec.CorrelatedApply] or [exec.OptionalApply] is: re-seeded, then
+// re-initialised. Init is the reset — every operator's Init starts it over, which
+// the Apply family already relies on for every operator an inner side holds — so
+// a drive never Closes its pipeline on success.
+//
+// Closing per row was not a reset, it was a teardown: Close drops each
+// operator's reusable buffers (an Expand's output row and its live-adjacency run
+// state, a CorrelatedApply's row buffer), and the next Init grew all of them
+// again. That churn was most of the inner drive's per-row allocation.
+//
+// No resource is held open by skipping the Close. The operators whose Close
+// releases anything beyond memory — the morsel-parallel leaves, which own worker
+// goroutines — are never built inside a subquery: [buildOpts.forSubquery] leaves
+// every parallel field at zero, as a safety requirement of its own. Every other
+// operator's Close only drops references, and the pipeline becomes garbage with
+// the per-execution evaluator. A drive that fails still Closes its pipeline, as
+// before, because the statement is abandoned.
+
 // driveOne seeds the inner argument and pulls at most one row, returning
 // (true, nil) when one was produced and (false, nil) when the inner plan was
-// empty. The inner plan is closed (or short-circuit-finalised) before
-// returning so resources do not leak across outer rows.
+// empty. A short-circuited drive leaves operator state behind, which the next
+// drive's Init resets.
 func (e *subqueryEvaluator) driveOne(ctx context.Context, cs *compiledSubquery, row expr.RowContext) (bool, error) {
 	if err := e.prepareDrive(ctx, cs, row); err != nil {
 		return false, err
@@ -484,17 +671,14 @@ func (e *subqueryEvaluator) driveOne(ctx context.Context, cs *compiledSubquery, 
 	var dummy exec.Row
 	ok, err := cs.op.Next(&dummy)
 	if err != nil {
-		_ = cs.op.Close()
+		_ = cs.op.Close() // the drive's own error is the one reported
 		return false, fmt.Errorf("EXISTS inner drive: %w", err)
-	}
-	if closeErr := cs.op.Close(); closeErr != nil {
-		return false, fmt.Errorf("EXISTS inner close: %w", closeErr)
 	}
 	return ok, nil
 }
 
 // driveAll drives the inner plan to completion and counts the rows it
-// emitted. The inner plan is closed before returning.
+// emitted.
 func (e *subqueryEvaluator) driveAll(ctx context.Context, cs *compiledSubquery, row expr.RowContext) (int64, error) {
 	if err := e.prepareDrive(ctx, cs, row); err != nil {
 		return 0, err
@@ -504,7 +688,7 @@ func (e *subqueryEvaluator) driveAll(ctx context.Context, cs *compiledSubquery, 
 		var r exec.Row
 		ok, err := cs.op.Next(&r)
 		if err != nil {
-			_ = cs.op.Close()
+			_ = cs.op.Close() // the drive's own error is the one reported
 			return 0, fmt.Errorf("COUNT inner drive: %w", err)
 		}
 		if !ok {
@@ -512,20 +696,22 @@ func (e *subqueryEvaluator) driveAll(ctx context.Context, cs *compiledSubquery, 
 		}
 		count++
 	}
-	if err := cs.op.Close(); err != nil {
-		return 0, fmt.Errorf("COUNT inner close: %w", err)
-	}
 	return count, nil
 }
 
 // prepareDrive projects the outer RowContext onto the seed Row, re-seeds the
-// inner Argument, and (re)initialises the inner operator pipeline.
+// inner Argument, and re-initialises the inner operator pipeline.
 func (e *subqueryEvaluator) prepareDrive(ctx context.Context, cs *compiledSubquery, row expr.RowContext) error {
-	seedRow := make(exec.Row, len(cs.outerVars))
+	n := len(cs.outerVars)
+	if cap(cs.seed) < n {
+		cs.seed = make(exec.Row, n)
+	}
+	seedRow := cs.seed[:n]
 	for i, v := range cs.outerVars {
 		// Downgrade NodeValue / RelValue back to IntegerValue(ID) so the inner
 		// plan's scan/expand operators see the same NodeID layout they expect.
-		seedRow[i] = downgradeForRow(row[v])
+		bound, _ := row.Get(v)
+		seedRow[i] = seedValue(bound, cs.keepValue[i])
 	}
 	if cs.arg != nil {
 		cs.arg.SetOuterRow(seedRow)
@@ -551,8 +737,8 @@ func (e *subqueryEvaluator) prepareDrive(ctx context.Context, cs *compiledSubque
 // and the filter — along with the duplicated copy of the sentinel constant that
 // this file had to keep in step with cypher/expr — is gone.
 func outerVarsFromRow(row expr.RowContext) []string {
-	out := make([]string, 0, len(row))
-	for k := range row {
+	out := make([]string, 0, row.Len())
+	for k := range row.All() {
 		out = append(out, k)
 	}
 	// Sort for deterministic seed-row layout. The compiled schema map mirrors
@@ -561,9 +747,9 @@ func outerVarsFromRow(row expr.RowContext) []string {
 	return out
 }
 
-// downgradeForRow converts a NodeValue or RelValue back to the IntegerValue
-// representation expected by inner scans and expands. Other values pass
-// through unchanged.
+// downgradeForRow converts a node or relationship value, eager or lazy, back to
+// the IntegerValue representation expected by inner scans and expands. Other
+// values pass through unchanged.
 func downgradeForRow(v expr.Value) expr.Value {
 	if v == nil {
 		return expr.Null
@@ -573,6 +759,13 @@ func downgradeForRow(v expr.Value) expr.Value {
 		return expr.IntegerValue(int64(t.ID))
 	case expr.RelationshipValue:
 		return expr.IntegerValue(int64(t.ID))
+	case *expr.LazyNodeValue:
+		// A lazy binding reaches a subquery since rmp #3198. It may be drawn from
+		// a pooled arena that is recycled after the row, so only its id may be
+		// kept in the seed.
+		return expr.IntegerValue(int64(t.ID()))
+	case *expr.LazyRelationshipValue:
+		return expr.IntegerValue(int64(t.ID()))
 	default:
 		return v
 	}

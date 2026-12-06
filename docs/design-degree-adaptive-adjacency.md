@@ -381,8 +381,9 @@ is also capped independently: `AdjList.HasEdge` takes user-typed keys and calls
 `Mapper.Lookup` twice, each an `RWMutex.RLock` plus a map probe, measured at
 17.8–19.6 ns of fixed preamble before the scan begins. Sorting therefore buys
 ~4% at degree 8 and ~77% at degree 64. Adding a `HasEdgeByID` that skips the
-mapper — which does not exist today, though `OutDegreeByID` does — removes ~18 ns
-at *every* degree with no write-path change at all, and is the better first move.
+mapper — which did not exist when this was written, though `OutDegreeByID` did —
+removes ~18 ns at *every* degree with no write-path change at all, and is the
+better first move. It exists since rmp #2140 (`AdjList.HasEdgeByID`).
 
 ---
 
@@ -610,7 +611,7 @@ Recorded so they are not lost; each needs its own task.
    presence set over a dense integer key space. Measured 17–25× faster and
    ~215× smaller (0.13 vs 27.95 B/edge).
 3. **Add `AdjList.HasEdgeByID`** to skip the double `Mapper.Lookup`, worth ~18 ns
-   at every degree (§5.4).
+   at every degree (§5.4). *Done in rmp #2140.*
 4. **The §2.4 audit table should be corrected in place**, and its harness
    committed. It is cited as the basis for this sprint *and* for the OUT-only
    restriction on the anchor-swap peephole. A load-bearing measurement that was

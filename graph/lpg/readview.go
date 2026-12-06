@@ -40,12 +40,14 @@ package lpg
 // each is marked below so none is mistaken for a finished one.
 
 import (
+	"fmt"
 	"sync/atomic"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/label"
+	"github.com/FlavioCFOliveira/GoGraph/internal/edgepropseam"
 )
 
 // ReadView is a [Graph] bound to a [Snapshot]: the same read surface, with
@@ -145,6 +147,12 @@ func (v *ReadView[N, W]) GetNodeProperty(n N, key string) (PropertyValue, bool) 
 // NodePropertyByID is [ReadView.GetNodeProperty] keyed by NodeID.
 func (v *ReadView[N, W]) NodePropertyByID(id graph.NodeID, key string) (PropertyValue, bool) {
 	return v.g.NodePropertyByIDAsOf(id, key, v.snap)
+}
+
+// NodePropertyScalarByID is [Graph.NodePropertyScalarByIDAsOf] at this view's
+// instant: [ReadView.NodePropertyByID] without boxing a scalar value.
+func (v *ReadView[N, W]) NodePropertyScalarByID(id graph.NodeID, key string) (PropertyScalar, bool) {
+	return v.g.NodePropertyScalarByIDAsOf(id, key, v.snap)
 }
 
 // NodePropertyStringIDByID is [Graph.NodePropertyStringIDAsOf] at this view's
@@ -587,3 +595,56 @@ func (v *ReadView[N, W]) StoreConstraints() []StoreConstraint { return v.g.Store
 
 // TopoGeneration returns the topology epoch, which keys the derived caches.
 func (v *ReadView[N, W]) TopoGeneration() uint64 { return v.g.TopoGeneration() }
+
+// edgeHandlePropertyStreamer is satisfied by every instantiation of *ReadView
+// and by nothing outside this package, because its method is unexported.
+type edgeHandlePropertyStreamer interface {
+	forEachEdgePropertyByHandleID(srcID, dstID graph.NodeID, handle uint64, visit func(name string, v PropertyValue)) bool
+}
+
+// init registers the streaming by-handle read with internal/edgepropseam, the
+// module-private route by which the Cypher engine reaches
+// [ReadView.forEachEdgePropertyByHandleID] (rmp #2919).
+func init() { edgepropseam.Register(forEachEdgePropertyByHandleAny) }
+
+// forEachEdgePropertyByHandleAny is the registered form of
+// [ReadView.forEachEdgePropertyByHandleID]. view must be a *ReadView of any
+// instantiation; anything else is a programming error and panics.
+func forEachEdgePropertyByHandleAny(view any, srcID, dstID graph.NodeID, handle uint64, visit func(name string, v PropertyValue)) bool {
+	s, ok := view.(edgeHandlePropertyStreamer)
+	if !ok {
+		panic(fmt.Sprintf("lpg: forEachEdgePropertyByHandleID on %T, want *lpg.ReadView", view))
+	}
+	return s.forEachEdgePropertyByHandleID(srcID, dstID, handle, visit)
+}
+
+// forEachEdgePropertyByHandleID invokes visit once per property of the
+// relationship handle on (srcID, dstID) at this view's instant — the cells of
+// its adjacency slot, by name — without building the map
+// [ReadView.EdgePropertiesByHandleID] returns (rmp #2919). It reports whether a
+// slot of srcID towards dstID carries handle; a nil visit only probes. A cell
+// whose key id no longer resolves to a name is skipped, as the map form skips
+// it. No lock is held across visit.
+//
+// Safe for concurrent use.
+func (v *ReadView[N, W]) forEachEdgePropertyByHandleID(srcID, dstID graph.NodeID, handle uint64, visit func(name string, v PropertyValue)) bool {
+	ev := v.g.EntryViewAsOf(srcID, v.snap)
+	if handle == 0 || len(ev.Handles) != len(ev.Neighbours) {
+		return false
+	}
+	b := asEdgePropCols(ev.Aux)
+	slot := slotOfHandle(b, ev.Handles, handle)
+	if slot < 0 || ev.Neighbours[slot] != dstID {
+		return false
+	}
+	if visit == nil || b == nil || slot >= b.length {
+		return true // found; no cell to visit
+	}
+	pk := v.g.pkeys
+	b.forEachAt(slot, func(kid PropertyKeyID, pv PropertyValue) {
+		if name, ok := pk.Resolve(kid); ok {
+			visit(name, pv)
+		}
+	})
+	return true
+}

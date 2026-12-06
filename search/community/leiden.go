@@ -708,11 +708,15 @@ func (f *graphBufFreeList) reset(keep int) {
 // reproducibility contract (a second run on the same CSR yields an identical
 // Partition) is exercised by the determinism tests in this package and holds
 // because the recycled capacity changes nothing the algorithm reads.
-var graphBufFreeListPool = sync.Pool{New: func() any { return &graphBufFreeList{} }}
+var graphBufFreeListPool = sync.Pool{New: func() any {
+	metrics.IncCounter("search.pool.graph_buf_free_list.new", 1)
+	return &graphBufFreeList{}
+}}
 
 // acquireBufFreeList borrows a (possibly pre-populated) free list from the
 // cross-call pool.
 func acquireBufFreeList() *graphBufFreeList {
+	metrics.IncCounter("search.pool.graph_buf_free_list.get", 1)
 	//nolint:forcetypeassert // graphBufFreeListPool is an unexported package-level sync.Pool whose New returns *graphBufFreeList, and every Put in this package passes *graphBufFreeList
 	return graphBufFreeListPool.Get().(*graphBufFreeList)
 }
@@ -721,6 +725,7 @@ func acquireBufFreeList() *graphBufFreeList {
 // it to a bounded working set (see graphBufFreeList.reset).
 func releaseBufFreeList(f *graphBufFreeList) {
 	f.reset(2)
+	metrics.IncCounter("search.pool.graph_buf_free_list.put", 1)
 	graphBufFreeListPool.Put(f)
 }
 
@@ -821,12 +826,21 @@ type aggScratch struct {
 	touched  []int    // first-emission target order within a source
 }
 
-var aggScratchPool = sync.Pool{New: func() any { return &aggScratch{} }}
+var aggScratchPool = sync.Pool{New: func() any {
+	metrics.IncCounter("search.pool.agg_scratch.new", 1)
+	return &aggScratch{}
+}}
 
-//nolint:forcetypeassert // aggScratchPool is an unexported package-level sync.Pool whose New returns *aggScratch, and every Put in this package passes *aggScratch
-func acquireAggScratch() *aggScratch { return aggScratchPool.Get().(*aggScratch) }
+func acquireAggScratch() *aggScratch {
+	metrics.IncCounter("search.pool.agg_scratch.get", 1)
+	//nolint:forcetypeassert // aggScratchPool is an unexported package-level sync.Pool whose New returns *aggScratch, and every Put in this package passes *aggScratch
+	return aggScratchPool.Get().(*aggScratch)
+}
 
-func releaseAggScratch(sc *aggScratch) { aggScratchPool.Put(sc) }
+func releaseAggScratch(sc *aggScratch) {
+	metrics.IncCounter("search.pool.agg_scratch.put", 1)
+	aggScratchPool.Put(sc)
+}
 
 // aggregate builds a new aggGraph in which each refined community is
 // a single super-node. The returned comm slice projects the outer

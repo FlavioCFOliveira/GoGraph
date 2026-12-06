@@ -3,6 +3,7 @@ package parser
 import (
 	"errors"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -27,6 +28,11 @@ type visitor struct {
 	// node below is identical whether the prefix was written or not, which is
 	// exactly what makes the prefix free of semantic side effects.
 	planMode PlanMode
+	// src maps the parsed (normalised) text back to the query as written, so an
+	// unaliased projection item can carry its source text
+	// ([ast.ProjectionItem.Text]). nil when the caller has no original text;
+	// the item's Text is then left empty.
+	src *sourceMap
 }
 
 // newVisitor allocates a zero-value visitor ready to use.
@@ -141,7 +147,64 @@ func (v *visitor) VisitScript(ctx *gen.ScriptContext) interface{} {
 	case ctx.PROFILE() != nil:
 		v.planMode = PlanModeProfile
 	}
-	return v.visit(ctx.Query())
+	q := v.visit(ctx.Query())
+	if aq, ok := q.(ast.Query); ok {
+		if err := checkInTransactionsPlacement(aq); err != nil {
+			return &SemaError{Rule: "callSubquery", Pos: positionOf(ctx), Message: err.Error()}
+		}
+	}
+	return q
+}
+
+// checkInTransactionsPlacement enforces where a `CALL { … } IN TRANSACTIONS`
+// clause may stand (rmp #3201): at most once per statement, as a clause of the
+// statement itself (not inside another CALL body, a subquery expression or a
+// UNION), and in a statement that writes nothing outside the clause's body. The
+// outer query drives the batches, and each batch commits on its own, so a write
+// outside the body would belong to no batch. Neo4j asserts the same rule at run
+// time (TransactionPipeWrapper.assertTransactionStateIsEmpty).
+func checkInTransactionsPlacement(q ast.Query) error {
+	var found *ast.CallSubquery
+	count := 0
+	for n := range ast.Walk(q) {
+		if cs, ok := n.(*ast.CallSubquery); ok && cs.InTransactions {
+			found = cs
+			count++
+		}
+	}
+	if count == 0 {
+		return nil
+	}
+	if count > 1 {
+		return errors.New("InvalidClauseComposition: a statement may contain at most one CALL { … } IN TRANSACTIONS")
+	}
+	sq, ok := q.(*ast.SingleQuery)
+	if !ok {
+		return errors.New("InvalidClauseComposition: CALL { … } IN TRANSACTIONS is not allowed in a UNION")
+	}
+	top := false
+	for _, rc := range sq.ReadingClauses {
+		if rc == ast.ReadingClause(found) {
+			top = true
+			break
+		}
+	}
+	if !top {
+		return errors.New("InvalidClauseComposition: CALL { … } IN TRANSACTIONS must be a clause of the statement itself, not nested in another subquery")
+	}
+	inBody := make(map[ast.Node]struct{})
+	for n := range ast.Walk(found.Query) {
+		inBody[n] = struct{}{}
+	}
+	for n := range ast.Walk(q) {
+		switch n.(type) {
+		case *ast.Create, *ast.Merge, *ast.Set, *ast.Remove, *ast.Delete, *ast.DetachDelete, *ast.Foreach:
+			if _, ok := inBody[n]; !ok {
+				return errors.New("InvalidClauseComposition: a statement with CALL { … } IN TRANSACTIONS may write only inside the subquery body")
+			}
+		}
+	}
+	return nil
 }
 
 // VisitQuery dispatches to regularQuery or standaloneCall.
@@ -334,6 +397,27 @@ func (v *visitor) VisitSinglePartQ(ctx *gen.SinglePartQContext) interface{} {
 			q.Return = rv
 		}
 	}
+	if call := ctx.CALL(); call != nil {
+		// The query concludes with a CALL { … } subquery (rmp #3201). Neo4j admits
+		// a concluding subquery only when it is a unit subquery (Query.checkLastClause,
+		// neo4j/neo4j 2994b43b; insight only): a subquery that returns columns
+		// must be followed by RETURN. The statement then returns no rows.
+		tok := call.GetSymbol()
+		pos := ast.Position{Line: uint32(tok.GetLine()), Column: uint32(tok.GetColumn()), Offset: uint32(tok.GetStart())}
+		r := v.visitCallSubquery(ctx, pos)
+		if err := firstError(r); err != nil {
+			return err
+		}
+		cs, ok := r.(*ast.CallSubquery)
+		if !ok {
+			return unsupported(ctx, "singlePartQ", "unrecognised concluding CALL subquery")
+		}
+		if ast.QueryBranches(cs.Query)[0].Return != nil {
+			return &SemaError{Rule: "singlePartQ", Pos: pos,
+				Message: "InvalidClauseComposition: Query cannot conclude with a CALL subquery that returns columns; end the query with RETURN"}
+		}
+		q.ReadingClauses = append(q.ReadingClauses, cs)
+	}
 	return q
 }
 
@@ -498,34 +582,249 @@ func (v *visitor) VisitReadingStatement(ctx *gen.ReadingStatementContext) interf
 	if c := ctx.QueryCallSt(); c != nil {
 		return v.visit(c)
 	}
+	if ctx.CALL() != nil && ctx.LBRACE() != nil {
+		return v.visitCallSubquery(ctx, positionOf(ctx))
+	}
 	return unsupported(ctx, "readingStatement", "unknown reading statement variant")
 }
 
-// VisitMatchSt handles MATCH and OPTIONAL MATCH.
-func (v *visitor) VisitMatchSt(ctx *gen.MatchStContext) interface{} {
-	pw := ctx.PatternWhere()
-	if pw == nil {
-		return unsupported(ctx, "matchSt", "missing patternWhere")
+// callSubqueryContext is the parse-tree context of a CALL { … } clause: a
+// readingStatement, or a singlePartQ that ends with one (rmp #3201). Both
+// generated contexts carry these accessors.
+type callSubqueryContext interface {
+	antlr.ParserRuleContext
+	RegularQuery() gen.IRegularQueryContext
+	IN() antlr.TerminalNode
+	AllID() []antlr.TerminalNode
+	OF() antlr.TerminalNode
+	Expression() gen.IExpressionContext
+}
+
+// visitCallSubquery handles the CALL { … } inline subquery clause (rmp #2046).
+//
+// A UNION body must end every branch with RETURN: the branches of a UNION are
+// combined row by row, and a unit branch has no row to combine. Scope rules —
+// the importing WITH, and the names a returning body may bind — are enforced by
+// the semantic analyser, which sees the enclosing scope.
+//
+// ctx is the readingStatement holding the clause, or the singlePartQ whose last
+// clause it is; pos is the position of its CALL keyword.
+func (v *visitor) visitCallSubquery(ctx callSubqueryContext, pos ast.Position) interface{} {
+	rq := ctx.RegularQuery()
+	if rq == nil {
+		return &SemaError{Rule: "readingStatement", Pos: pos, Message: "CALL subquery without a body"}
 	}
-	pat, err := v.visitPatternWhere(pw)
+	qr := v.visit(rq)
+	if err := firstError(qr); err != nil {
+		return err
+	}
+	var body ast.Query
+	switch q := qr.(type) {
+	case *ast.SingleQuery:
+		body = q
+	case *ast.MultiQuery:
+		if len(q.Parts) == 0 {
+			return &SemaError{Rule: "readingStatement", Pos: pos, Message: "empty CALL subquery body"}
+		}
+		body = subqueryBody(q)
+	default:
+		return &SemaError{Rule: "readingStatement", Pos: pos, Message: "unrecognised CALL subquery body"}
+	}
+	branches := ast.QueryBranches(body)
+	for _, b := range branches {
+		if len(branches) > 1 && b.Return == nil {
+			return &SemaError{
+				Rule:    "callSubquery",
+				Pos:     pos,
+				Message: "InvalidClauseComposition: every UNION branch of a CALL subquery must end with RETURN",
+			}
+		}
+		if err := checkCallSubqueryBranch(b); err != "" {
+			return &SemaError{Rule: "callSubquery", Pos: pos, Message: err}
+		}
+	}
+	cs := &ast.CallSubquery{Pos: pos, EndPos: endPositionOf(ctx), Query: body}
+	if ctx.IN() != nil {
+		if err := v.visitInTransactions(ctx, cs, pos); err != nil {
+			return err
+		}
+	}
+	return cs
+}
+
+// visitInTransactions reads the `IN TRANSACTIONS [OF n ROW|ROWS]` suffix of a
+// CALL { … } clause onto cs (rmp #3201). The grammar spells TRANSACTIONS, ROW
+// and ROWS as ID tokens, so the words are checked here, ignoring case. The batch
+// size must be an integer literal or a parameter: it is evaluated once, before
+// the first row, and may not depend on a row.
+func (v *visitor) visitInTransactions(ctx callSubqueryContext, cs *ast.CallSubquery, pos ast.Position) error {
+	ids := ctx.AllID()
+	if len(ids) == 0 || !strings.EqualFold(ids[0].GetText(), "TRANSACTIONS") {
+		return &SemaError{Rule: "callSubquery", Pos: pos, Message: errCallInTransactionsForm}
+	}
+	cs.InTransactions = true
+	if ctx.OF() == nil {
+		return nil
+	}
+	if len(ids) < 2 || (!strings.EqualFold(ids[1].GetText(), "ROWS") && !strings.EqualFold(ids[1].GetText(), "ROW")) {
+		return &SemaError{Rule: "callSubquery", Pos: pos, Message: errCallInTransactionsForm}
+	}
+	er := v.visit(ctx.Expression())
+	if err := firstError(er); err != nil {
+		return err
+	}
+	switch e := er.(type) {
+	case *ast.IntLiteral:
+		if e.Value < 1 {
+			return &SemaError{Rule: "callSubquery", Pos: pos,
+				Message: fmt.Sprintf("InvalidArgumentType: the batch size of CALL { … } IN TRANSACTIONS must be a positive integer, got %d", e.Value)}
+		}
+		cs.BatchSize = e
+	case *ast.Parameter:
+		cs.BatchSize = e
+	default:
+		return &SemaError{Rule: "callSubquery", Pos: pos,
+			Message: "InvalidArgumentType: the batch size of CALL { … } IN TRANSACTIONS must be an integer literal or a parameter"}
+	}
+	return nil
+}
+
+// checkCallSubqueryBranch enforces the two shape rules of a CALL { … } branch
+// that need no scope information, returning the error message or "" when the
+// branch is well formed:
+//
+//   - an importing WITH takes no DISTINCT, ORDER BY, WHERE, SKIP or LIMIT. The
+//     Neo4j Cypher 5 manual: "It is not possible to follow an importing WITH
+//     clause with any of the following clauses: DISTINCT, ORDER BY, WHERE,
+//     SKIP, and LIMIT.";
+//   - every expression the branch returns is aliased, because a returned column
+//     becomes a variable of the enclosing query and needs a name to be one.
+func checkCallSubqueryBranch(b *ast.SingleQuery) string {
+	if w, _ := ast.ImportingWith(b); w != nil {
+		p := w.Projection
+		if p.Distinct || w.Where != nil || len(p.OrderBy) > 0 || p.Skip != nil || p.Limit != nil {
+			return "InvalidClauseComposition: an importing WITH can consist only of direct references to outside variables; DISTINCT, ORDER BY, WHERE, SKIP and LIMIT are not allowed in it"
+		}
+	}
+	if b.Return == nil || b.Return.Projection == nil {
+		return ""
+	}
+	for _, item := range b.Return.Projection.Items {
+		if item.Alias != nil {
+			continue
+		}
+		if _, isVar := item.Expr.(*ast.Variable); !isVar {
+			return "NoExpressionAlias: an expression returned from a CALL subquery must be aliased with AS"
+		}
+	}
+	return ""
+}
+
+// VisitMatchSt handles MATCH and OPTIONAL MATCH, with the planner hints written
+// between the pattern and WHERE (rmp #2165).
+func (v *visitor) VisitMatchSt(ctx *gen.MatchStContext) interface{} {
+	pat, err := v.visitPattern(ctx.Pattern())
 	if err != nil {
 		return err
 	}
-
+	where, err := v.visitWhere(ctx.Where())
+	if err != nil {
+		return err
+	}
+	hints, herr := matchHints(ctx)
+	if herr != nil {
+		return herr
+	}
 	if ctx.OPTIONAL() != nil {
 		return &ast.OptionalMatch{
 			Pos:     positionOf(ctx),
 			EndPos:  endPositionOf(ctx),
-			Pattern: pat.Pattern,
-			Where:   pat.Where,
+			Pattern: pat,
+			Where:   where,
+			Hints:   hints,
 		}
 	}
 	return &ast.Match{
 		Pos:     positionOf(ctx),
 		EndPos:  endPositionOf(ctx),
-		Pattern: pat.Pattern,
-		Where:   pat.Where,
+		Pattern: pat,
+		Where:   where,
+		Hints:   hints,
 	}
+}
+
+// matchHints reads the USING hints of a matchSt from its children in source
+// order. The hint forms are inline in the rule (no sub-rule of their own), so
+// they are recovered from the child sequence: each USING starts one hint, and
+// the token after it (INDEX, SCAN, JOIN, or a symbol before INDEX) decides the
+// form. A typed index hint (USING RANGE|TEXT|POINT INDEX) is refused here: GoGraph
+// has no index kinds of those names (design D10).
+func matchHints(ctx *gen.MatchStContext) ([]ast.Hint, error) {
+	if len(ctx.AllUSING()) == 0 {
+		return nil, nil
+	}
+	kids := ctx.GetChildren()
+	var hints []ast.Hint
+	tokType := func(i int) int {
+		if i >= len(kids) {
+			return -1
+		}
+		if t, ok := kids[i].(antlr.TerminalNode); ok {
+			return t.GetSymbol().GetTokenType()
+		}
+		return -1
+	}
+	for i := 0; i < len(kids); i++ {
+		if tokType(i) != gen.CypherLexerUSING {
+			continue
+		}
+		usingTok, _ := kids[i].(antlr.TerminalNode)
+		pos := ast.Position{
+			Line:   uint32(usingTok.GetSymbol().GetLine()),
+			Column: uint32(usingTok.GetSymbol().GetColumn()),
+			Offset: uint32(usingTok.GetSymbol().GetStart()),
+		}
+		i++
+		switch tokType(i) {
+		case gen.CypherLexerSCAN:
+			sym, _ := kids[i+1].(gen.ISymbolContext)
+			name, _ := kids[i+3].(gen.INameContext)
+			hints = append(hints, &ast.ScanHint{Var: symbolText(sym), LabelOrType: nameText(name), Pos: pos})
+			i += 3
+		case gen.CypherLexerJOIN:
+			h := &ast.JoinHint{Pos: pos}
+			for i += 2; i < len(kids); i++ {
+				if sym, ok := kids[i].(gen.ISymbolContext); ok {
+					h.Vars = append(h.Vars, symbolText(sym))
+					continue
+				}
+				if tokType(i) != gen.CypherLexerCOMMA {
+					break
+				}
+			}
+			i--
+			hints = append(hints, h)
+		default:
+			if sym, ok := kids[i].(gen.ISymbolContext); ok {
+				return nil, &SemaError{Rule: "matchSt", Pos: pos, Message: fmt.Sprintf(
+					"cypher: SemanticError.InvalidHint: USING %s INDEX is not supported: GoGraph's index kinds are hash, btree, bsi, relationship and lookup indexes; write USING INDEX", strings.ToUpper(symbolText(sym)))}
+			}
+			// INDEX [SEEK] symbol COLON name LPAREN name RPAREN
+			i++ // INDEX
+			h := &ast.IndexHint{Pos: pos}
+			if tokType(i) == gen.CypherLexerSEEK {
+				h.Seek = true
+				i++
+			}
+			sym, _ := kids[i].(gen.ISymbolContext)
+			label, _ := kids[i+2].(gen.INameContext)
+			prop, _ := kids[i+4].(gen.INameContext)
+			h.Var, h.LabelOrType, h.Property = symbolText(sym), nameText(label), nameText(prop)
+			hints = append(hints, h)
+			i += 5
+		}
+	}
+	return hints, nil
 }
 
 // VisitUnwindSt handles UNWIND expr AS var.
@@ -699,34 +998,24 @@ func (v *visitor) VisitSetSt(ctx *gen.SetStContext) interface{} {
 func (v *visitor) VisitSetItem(ctx *gen.SetItemContext) interface{} {
 	item := &ast.SetItem{Pos: positionOf(ctx), EndPos: endPositionOf(ctx)}
 
-	// Form 1: property = expr  (atom (DOT name)+ ASSIGN expression)
-	//
-	// The grammar requires at least one `.name` accessor in this alternative so
-	// that a bare `symbol` cannot match it; that keeps the setItem decision
-	// unambiguous (a bare variable is always the whole-entity form handled
-	// below) and avoids the ANTLR full-context prediction that otherwise
-	// panics on `WITH … SET var = …`. The property target is reconstructed
-	// from the atom base and the trailing `.name` chain, mirroring
-	// visitPropertyExpression. A SET left-hand side base is always a variable,
-	// so the numeric-literal special cases in visitPropertyExpression cannot
-	// arise and are intentionally omitted here.
+	// Form 1: property = expr. The target is the atom followed by property
+	// lookups, subscripts and slices — openCypher 677cbafa <set property item>
+	// `<postfix expression> = <value expression>` (rmp #3220) — ending in a
+	// property lookup, or in a single-index subscript for the dynamic-key form
+	// `SET n['k'] = 1` (rmp #3223). The expression after ASSIGN is the
+	// right-hand side.
 	if at := ctx.Atom(); at != nil {
-		r := v.visit(at)
-		if err := firstError(r); err != nil {
-			return err
+		tgt, rhs, serr := v.foldWriteTarget(ctx, at, ctx.GetChildren(), "setItem")
+		if serr != nil {
+			return serr
 		}
-		tgt, err := asExpr(r)
-		if err != nil {
-			return &SemaError{Rule: "setItem", Pos: positionOf(ctx), Message: err.Error()}
+		if err := checkWriteTargetShape(tgt, false); err != "" {
+			return &SemaError{Rule: "setItem", Pos: positionOf(ctx), Message: err}
 		}
-		for _, n := range ctx.AllName() {
-			tgt = &ast.Property{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Receiver: tgt, Key: nameText(n)}
+		if rhs == nil {
+			return unsupported(ctx, "setItem", "missing right-hand side")
 		}
-		expr, err := asExpr(v.visit(ctx.Expression()))
-		if err != nil {
-			return &SemaError{Rule: "setItem", Pos: positionOf(ctx), Message: err.Error()}
-		}
-		if containsBareRelChainPattern(expr) {
+		if containsBareRelChainPattern(rhs) {
 			return &SemaError{
 				Rule:    "setItem",
 				Pos:     positionOf(ctx),
@@ -734,7 +1023,7 @@ func (v *visitor) VisitSetItem(ctx *gen.SetItemContext) interface{} {
 			}
 		}
 		item.Target = tgt
-		item.Value = expr
+		item.Value = rhs
 		item.Operator = "="
 		return item
 	}
@@ -747,7 +1036,7 @@ func (v *visitor) VisitSetItem(ctx *gen.SetItemContext) interface{} {
 		// ASSIGN ('=') or ADD_ASSIGN ('+=') token?
 		if ctx.ASSIGN() != nil {
 			item.Operator = "="
-			expr, err := asExpr(v.visit(ctx.Expression()))
+			expr, err := asExpr(v.visit(ctx.Expression(0)))
 			if err != nil {
 				return &SemaError{Rule: "setItem", Pos: positionOf(ctx), Message: err.Error()}
 			}
@@ -763,7 +1052,7 @@ func (v *visitor) VisitSetItem(ctx *gen.SetItemContext) interface{} {
 		}
 		if ctx.ADD_ASSIGN() != nil {
 			item.Operator = "+="
-			expr, err := asExpr(v.visit(ctx.Expression()))
+			expr, err := asExpr(v.visit(ctx.Expression(0)))
 			if err != nil {
 				return &SemaError{Rule: "setItem", Pos: positionOf(ctx), Message: err.Error()}
 			}
@@ -806,11 +1095,17 @@ func (v *visitor) VisitRemoveSt(ctx *gen.RemoveStContext) interface{} {
 func (v *visitor) VisitRemoveItem(ctx *gen.RemoveItemContext) interface{} {
 	item := &ast.RemoveItem{Pos: positionOf(ctx), EndPos: endPositionOf(ctx)}
 
-	// Property removal: propertyExpression
-	if pe := ctx.PropertyExpression(); pe != nil {
-		tgt, err := v.visitPropertyExpression(pe)
-		if err != nil {
-			return err
+	// Property removal: openCypher 677cbafa <remove property item>, a postfix
+	// expression (rmp #3221), ending in a property lookup or, for the dynamic-key
+	// form `REMOVE n['k']`, a single-index subscript (rmp #3223). A bare atom
+	// keeps its earlier meaning.
+	if at := ctx.Atom(); at != nil {
+		tgt, _, serr := v.foldWriteTarget(ctx, at, ctx.GetChildren(), "removeItem")
+		if serr != nil {
+			return serr
+		}
+		if err := checkWriteTargetShape(tgt, true); err != "" {
+			return &SemaError{Rule: "removeItem", Pos: positionOf(ctx), Message: err}
 		}
 		item.Target = tgt
 		return item
@@ -826,6 +1121,83 @@ func (v *visitor) VisitRemoveItem(ctx *gen.RemoveItemContext) interface{} {
 		return item
 	}
 	return unsupported(ctx, "removeItem", "unrecognised remove-item form")
+}
+
+// foldWriteTarget builds the target of a SET or REMOVE property item: the atom
+// at, followed by the property lookups, subscripts and slices among children,
+// folded in source order exactly as [visitor.applyPostfixOperators] folds a
+// postfix expression. rhs is the expression after an ASSIGN token, when the
+// item has one.
+func (v *visitor) foldWriteTarget(ctx antlr.ParserRuleContext, at gen.IAtomContext, children []antlr.Tree, rule string) (tgt, rhs ast.Expression, serr *SemaError) {
+	r := v.visit(at)
+	if se := firstError(r); se != nil {
+		return nil, nil, se
+	}
+	tgt, err := asExpr(r)
+	if err != nil {
+		return nil, nil, &SemaError{Rule: rule, Pos: positionOf(ctx), Message: err.Error()}
+	}
+	var (
+		inBracket, isSlice, afterAssign bool
+		first, second                   ast.Expression
+	)
+	pos := positionOf(ctx)
+	for _, child := range children {
+		switch c := child.(type) {
+		case antlr.TerminalNode:
+			switch c.GetSymbol().GetTokenType() {
+			case gen.CypherParserLBRACK:
+				inBracket, isSlice, first, second = true, false, nil, nil
+			case gen.CypherParserRANGE:
+				isSlice = true
+			case gen.CypherParserRBRACK:
+				end := endPositionOfToken(c.GetSymbol())
+				if isSlice {
+					tgt = &ast.SliceExpr{Pos: pos, EndPos: end, Expr: tgt, From: first, To: second}
+				} else {
+					tgt = &ast.SubscriptExpr{Pos: pos, EndPos: end, Expr: tgt, Index: first}
+				}
+				inBracket = false
+			case gen.CypherParserASSIGN:
+				afterAssign = true
+			}
+		case gen.IExpressionContext:
+			e, eerr := asExpr(v.visit(c))
+			if eerr != nil {
+				return nil, nil, &SemaError{Rule: rule, Pos: positionOf(ctx), Message: eerr.Error()}
+			}
+			switch {
+			case afterAssign:
+				rhs = e
+			case isSlice:
+				second = e
+			case inBracket:
+				first = e
+			}
+		case gen.INameContext:
+			tgt = &ast.Property{Pos: pos, EndPos: endPositionOf(ctx), Receiver: tgt, Key: nameText(c)}
+		}
+	}
+	return tgt, rhs, nil
+}
+
+// checkWriteTargetShape returns "" when tgt may be the target of a SET (or,
+// with allowBare, a REMOVE) property item, and the reason otherwise. A target
+// ends in a property lookup or a single-index subscript — the dynamic-key form,
+// whose key is checked to be a STRING per row (rmp #3223). A slice selects a
+// list, not a property. allowBare admits the bare atom REMOVE has always
+// accepted.
+func checkWriteTargetShape(tgt ast.Expression, allowBare bool) string {
+	switch tgt.(type) {
+	case *ast.Property, *ast.SubscriptExpr:
+		return ""
+	case *ast.SliceExpr:
+		return "a SET or REMOVE target must name a property, not a list slice"
+	}
+	if allowBare {
+		return ""
+	}
+	return "a SET target must name a property"
 }
 
 // VisitDeleteSt handles [DETACH] DELETE expr, expr, ….
@@ -961,6 +1333,10 @@ func (v *visitor) VisitProjectionItem(ctx *gen.ProjectionItemContext) interface{
 	if symCtx := ctx.Symbol(); symCtx != nil {
 		s := symbolText(symCtx)
 		item.Alias = &s
+	} else if v.src != nil {
+		if e := ctx.Expression(); e != nil && e.GetStart() != nil && e.GetStop() != nil {
+			item.Text = v.src.text(e.GetStart().GetStart(), e.GetStop().GetStop())
+		}
 	}
 	return item
 }
@@ -1960,6 +2336,24 @@ func (v *visitor) VisitAtom(ctx *gen.AtomContext) interface{} {
 	}
 	if sym := ctx.Symbol(); sym != nil {
 		name := symbolText(sym)
+		// A backtick-quoted symbol is always a variable: openCypher's
+		// EscapedSymbolicName admits any character, a leading digit included
+		// (openCypher 9, tag 1.0.0-M23, grammar/basic-grammar.xml lines
+		// 730-733 and 773-780). The numeric-literal reinterpretations below
+		// apply only to the unquoted ID token the lexer hands over for a
+		// digit-led word (rmp #3182).
+		if isEscapedSymbol(sym.GetText()) {
+			return &ast.Variable{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Name: name}
+		}
+		// A digit-led word that carries an openCypher digit separator or an
+		// approximate-number suffix (`1_000`, `0x1_F`, `1e3d`) is a numeric
+		// literal; the lexer hands it over as ID (rmp #3204).
+		if lit, ok, err := separatedNumericLiteral(name); ok {
+			if err != nil {
+				return &SemaError{Rule: "atom", Pos: positionOf(ctx), Message: err.Error()}
+			}
+			return literalWithPos(lit, positionOf(ctx), endPositionOf(ctx))
+		}
 		// Detect hex (0x…/0X…) and octal (0o…/0O…) integer literals that overflow
 		// int64. The ANTLR lexer tokenises these as ID rather than DIGIT, so they
 		// reach VisitAtom as symbol tokens. When the literal is valid and fits in
@@ -2007,6 +2401,16 @@ func (v *visitor) VisitAtom(ctx *gen.AtomContext) interface{} {
 		if name != "" && name[0] >= '1' && name[0] <= '9' && hasInvalidNumericChar(name) {
 			return &SemaError{Rule: "atom", Pos: positionOf(ctx), Message: "invalid number literal: " + name}
 		}
+		// Every valid digit-led literal has been recognised above. What remains
+		// is a word such as `1f`, `1d` or `1e` that is neither a numeric literal
+		// — openCypher 677cbafa (grammar/openCypher.bnf) admits the F/D suffix
+		// only on a decimal with a fraction or an exponent (<approximate numeric
+		// literal>) — nor a name, because an unquoted identifier starts with an
+		// XID_START character (<identifier start>), never a digit. It used to
+		// become a variable and fail later as an undefined one (rmp #3219).
+		if name != "" && name[0] >= '0' && name[0] <= '9' {
+			return &SemaError{Rule: "atom", Pos: positionOf(ctx), Message: "invalid number literal: " + name}
+		}
 		return &ast.Variable{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Name: name}
 	}
 	if se := ctx.SubqueryExist(); se != nil {
@@ -2015,7 +2419,63 @@ func (v *visitor) VisitAtom(ctx *gen.AtomContext) interface{} {
 	if sc := ctx.SubqueryCount(); sc != nil {
 		return v.visit(sc)
 	}
+	if ctx.COLLECT() != nil && ctx.LBRACE() != nil {
+		return v.visitCollectSubquery(ctx)
+	}
 	return unsupported(ctx, "atom", "unknown atom variant")
+}
+
+// visitCollectSubquery handles the COLLECT { … } subquery expression (rmp
+// #2047). Every branch of the body must be a read-only query ending in a RETURN
+// of exactly one column; the Neo4j Cypher manual makes that RETURN mandatory
+// ("The RETURN clause must return exactly one column") and admits any
+// non-writing query. `RETURN *` is refused because its width is not known here.
+func (v *visitor) visitCollectSubquery(ctx *gen.AtomContext) interface{} {
+	rq := ctx.RegularQuery()
+	if rq == nil {
+		return unsupported(ctx, "atom", "COLLECT subquery without a body")
+	}
+	qr := v.visit(rq)
+	if err := firstError(qr); err != nil {
+		return err
+	}
+	var body ast.Query
+	switch q := qr.(type) {
+	case *ast.SingleQuery:
+		body = q
+	case *ast.MultiQuery:
+		if len(q.Parts) == 0 {
+			return unsupported(ctx, "atom", "empty COLLECT subquery body")
+		}
+		body = subqueryBody(q)
+	default:
+		return unsupported(ctx, "atom", "unrecognised COLLECT subquery body")
+	}
+	for _, b := range ast.QueryBranches(body) {
+		if err := subqueryUpdateError("COLLECT", b); err != nil {
+			return &SemaError{Rule: "collectSubquery", Pos: positionOf(ctx), Message: err.Error()}
+		}
+		if b.Return == nil || b.Return.Projection == nil || b.Return.Projection.All || len(b.Return.Projection.Items) != 1 {
+			return &SemaError{
+				Rule:    "collectSubquery",
+				Pos:     positionOf(ctx),
+				Message: "InvalidClauseComposition: COLLECT subquery must end with a RETURN clause returning exactly one column",
+			}
+		}
+	}
+	return &ast.CollectSubquery{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Query: body}
+}
+
+// queryHasWriteClause reports whether q writes to the graph anywhere, including
+// inside a nested CALL { … } body or a nested subquery expression.
+func queryHasWriteClause(q ast.Query) bool {
+	for n := range ast.Walk(q) {
+		switch n.(type) {
+		case *ast.Create, *ast.Merge, *ast.Set, *ast.Remove, *ast.Delete, *ast.DetachDelete, *ast.Foreach:
+			return true
+		}
+	}
+	return false
 }
 
 // VisitLhs handles the left-hand side of a pattern comprehension.
@@ -2231,21 +2691,25 @@ func (v *visitor) visitSubqueryReadingBlock(ctx antlr.ParserRuleContext, rss []g
 	return q, nil
 }
 
-// existsSubqueryHasUpdateClause reports whether sq contains an updating
-// clause (CREATE, MERGE, SET, REMOVE, DELETE/DETACH DELETE). EXISTS { … }
-// is a read-only existence check, so any embedded update is rejected at
-// compile time per openCypher 9 §3.4.7 (InvalidClauseComposition).
+// existsSubqueryHasUpdateClause reports whether sq writes to the graph.
+// EXISTS { … } is a read-only existence check, so any embedded update is
+// rejected at compile time per openCypher 9 §3.4.7 (InvalidClauseComposition).
 func existsSubqueryHasUpdateClause(sq *ast.SingleQuery) error {
-	if sq == nil {
+	return subqueryUpdateError("EXISTS", sq)
+}
+
+// subqueryUpdateError returns the InvalidClauseComposition error for a
+// subquery expression of the given kind whose body sq writes to the graph, or
+// nil when it does not. The search covers every updating clause (CREATE, MERGE,
+// SET, REMOVE, DELETE, DETACH DELETE, FOREACH) anywhere in the body, including
+// inside a nested CALL { … } body: an expression subquery is read-only, and a
+// write nested in a CALL inside it was otherwise executed by the planner's
+// SemiApply lowering of a WHERE EXISTS (rmp #2046).
+func subqueryUpdateError(kind string, sq *ast.SingleQuery) error {
+	if sq == nil || !queryHasWriteClause(sq) {
 		return nil
 	}
-	for _, c := range sq.UpdatingClauses {
-		switch c.(type) {
-		case *ast.Create, *ast.Merge, *ast.Set, *ast.Remove, *ast.Delete:
-			return fmt.Errorf("InvalidClauseComposition: EXISTS subquery cannot contain update clauses")
-		}
-	}
-	return nil
+	return fmt.Errorf("InvalidClauseComposition: %s subquery cannot contain update clauses", kind)
 }
 
 // VisitSubqueryCount handles COUNT { … }. The shape mirrors EXISTS { … }
@@ -2261,11 +2725,19 @@ func (v *visitor) VisitSubqueryCount(ctx *gen.SubqueryCountContext) interface{} 
 		}
 		switch q := qr.(type) {
 		case *ast.SingleQuery:
+			if err := subqueryUpdateError("COUNT", q); err != nil {
+				return &SemaError{Rule: "subqueryCount", Pos: positionOf(ctx), Message: err.Error()}
+			}
 			return &ast.CountSubquery{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Query: q}
 		case *ast.MultiQuery:
 			// A UNION body, held whole through the same helper as the EXISTS
 			// sibling so the two cannot drift (rmp #2627). See [subqueryBody].
 			if len(q.Parts) > 0 {
+				for _, part := range q.Parts {
+					if err := subqueryUpdateError("COUNT", part); err != nil {
+						return &SemaError{Rule: "subqueryCount", Pos: positionOf(ctx), Message: err.Error()}
+					}
+				}
 				return &ast.CountSubquery{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Query: subqueryBody(q)}
 			}
 		}
@@ -2289,6 +2761,9 @@ func (v *visitor) VisitSubqueryCount(ctx *gen.SubqueryCountContext) interface{} 
 		q, serr := v.visitSubqueryReadingBlock(ctx, rss)
 		if serr != nil {
 			return serr
+		}
+		if err := subqueryUpdateError("COUNT", q); err != nil {
+			return &SemaError{Rule: "subqueryCount", Pos: positionOf(ctx), Message: err.Error()}
 		}
 		return &ast.CountSubquery{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Query: q}
 	}
@@ -2653,9 +3128,12 @@ func (v *visitor) VisitNumLit(ctx *gen.NumLitContext) interface{} {
 	if text == "" {
 		return &SemaError{Rule: "numLit", Pos: positionOf(ctx), Message: "empty number literal"}
 	}
+	// openCypher digit separators (`1_000.000_1`) are dropped before parsing;
+	// the lexer admits `_` only between two digits (rmp #3204).
+	text = strings.ReplaceAll(text, "_", "")
 	// Try float first (handles scientific notation / decimals in the DIGIT token).
-	if strings.ContainsAny(text, ".eEfFdD") {
-		f, err := strconv.ParseFloat(text, 64)
+	if !isHexOrOctalText(text) && strings.ContainsAny(text, ".eEfFdD") {
+		f, err := strconv.ParseFloat(trimApproximateSuffix(text), 64)
 		if err != nil {
 			// Distinguish overflow (FloatingPointOverflow per openCypher TCK
 			// Literals5 [27]) from a malformed literal (generic SemaError).
@@ -2663,6 +3141,12 @@ func (v *visitor) VisitNumLit(ctx *gen.NumLitContext) interface{} {
 				return &SemaError{Rule: "numLit", Pos: positionOf(ctx), Message: "floating-point literal out of range: " + text}
 			}
 			return &SemaError{Rule: "numLit", Pos: positionOf(ctx), Message: "invalid number: " + text}
+		}
+		// A float literal has no signed zero: `-0.0` and `-.0` are 0.0 (TCK
+		// Literals5 [9], [10]). f == 0 holds for -0, and the assignment drops
+		// the sign.
+		if f == 0 {
+			f = 0
 		}
 		return &ast.FloatLiteral{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Value: f}
 	}
@@ -2750,10 +3234,14 @@ type mapPair struct {
 // ID-shaped token, which includes digit-prefixed forms like `1B2c3e67`
 // (because ID is defined as `LetterOrDigit+`). This visitor enforces the
 // SymbolicName constraint and reports `InvalidSyntax` for digit-prefixed
-// or purely-numeric keys, matching the openCypher 9 specification.
+// or purely-numeric keys, matching the openCypher 9 specification. The
+// constraint is that of UnescapedSymbolicName only: a backtick-quoted key
+// (EscapedSymbolicName) admits any character, a leading digit included
+// (openCypher 9, tag 1.0.0-M23, grammar/basic-grammar.xml lines 773-780;
+// rmp #3182).
 func (v *visitor) VisitMapPair(ctx *gen.MapPairContext) interface{} {
 	key := nameText(ctx.Name())
-	if key != "" {
+	if key != "" && (ctx.Name() == nil || !isEscapedSymbol(ctx.Name().GetText())) {
 		first := key[0]
 		if first >= '0' && first <= '9' {
 			return &SemaError{
@@ -2967,11 +3455,31 @@ func symbolText(ctx gen.ISymbolContext) string {
 	if ctx == nil {
 		return ""
 	}
-	t := ctx.GetText()
-	if strings.HasPrefix(t, "`") && strings.HasSuffix(t, "`") {
-		return t[1 : len(t)-1]
+	return unescapeSymbolicName(ctx.GetText())
+}
+
+// unescapeSymbolicName decodes an ESC_LITERAL token — openCypher's
+// EscapedSymbolicName, one or more back-to-back backtick-quoted runs — into the
+// name it denotes: the outer backticks are removed and every doubled backtick
+// inside becomes one (rmp #3150). Text that is not backtick-quoted is returned
+// unchanged. The lexer guarantees an even number of backticks in the token, so
+// inside the outer pair they occur only in adjacent pairs.
+func unescapeSymbolicName(t string) string {
+	if len(t) < 2 || t[0] != '`' || t[len(t)-1] != '`' {
+		return t
 	}
-	return t
+	inner := t[1 : len(t)-1]
+	if !strings.Contains(inner, "``") {
+		return inner
+	}
+	return strings.ReplaceAll(inner, "``", "`")
+}
+
+// isEscapedSymbol reports whether t, the source text of a symbol or name, is a
+// backtick-quoted ESC_LITERAL token (openCypher EscapedSymbolicName) rather
+// than an unquoted identifier.
+func isEscapedSymbol(t string) bool {
+	return t != "" && t[0] == '`'
 }
 
 // nameText returns the text of a name context (symbol or reserved word).
@@ -3141,6 +3649,23 @@ func multDivOperators(ctx *gen.MultDivExpressionContext) []string {
 // represented as a signed positive hex literal but is valid when negated.
 func parseInt(s string) (int64, error) {
 	s = strings.TrimSpace(s)
+	// A negative hexadecimal or octal literal reaches here whole since rmp
+	// #3206 made DIGIT accept `-0x…`: parse the magnitude and negate it, so
+	// -0x8000000000000000 is INT64_MIN.
+	if rest, neg := strings.CutPrefix(s, "-"); neg && isHexOrOctalText(rest) {
+		base := 16
+		if rest[1] == 'o' || rest[1] == 'O' {
+			base = 8
+		}
+		u, err := strconv.ParseUint(rest[2:], base, 64)
+		if err != nil {
+			return 0, err
+		}
+		if u > 1<<63 {
+			return 0, &strconv.NumError{Func: "ParseInt", Num: s, Err: strconv.ErrRange}
+		}
+		return int64(-u), nil // u <= 1<<63, so -u is exact in two's complement
+	}
 	switch {
 	case strings.HasPrefix(s, "0x") || strings.HasPrefix(s, "0X"):
 		return strconv.ParseInt(s[2:], 16, 64)
@@ -3149,6 +3674,80 @@ func parseInt(s string) (int64, error) {
 	default:
 		return strconv.ParseInt(s, 10, 64)
 	}
+}
+
+// isHexOrOctalText reports whether s, without a sign, is a hexadecimal (0x…)
+// or octal (0o…) integer literal.
+func isHexOrOctalText(s string) bool {
+	return len(s) > 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X' || s[1] == 'o' || s[1] == 'O')
+}
+
+// trimApproximateSuffix removes openCypher's <approximate number suffix> (F, D,
+// f or d) from a decimal float literal; strconv.ParseFloat does not accept it.
+func trimApproximateSuffix(s string) string {
+	if n := len(s); n > 1 {
+		switch s[n-1] {
+		case 'f', 'F', 'd', 'D':
+			return s[:n-1]
+		}
+	}
+	return s
+}
+
+// separatedLiteralRE matches the openCypher numeric literals that carry a digit
+// separator or an approximate-number suffix, which the lexer tokenises as ID:
+// <unsigned decimal integer>, <unsigned hexadecimal integer> and <unsigned
+// octal integer> with `_` between digits, and a decimal in scientific notation
+// with an optional F/D suffix (opencypher/openCypher 677cbafa,
+// grammar/openCypher.bnf, <unsigned numeric literal>).
+var separatedLiteralRE = regexp.MustCompile(`(?i)^(?:` +
+	`0x(?:_?[0-9a-f])+|0o(?:_?[0-7])+|` +
+	`[0-9](?:_?[0-9])*(?:e[+-]?[0-9](?:_?[0-9])*)?[fd]?` +
+	`)$`)
+
+// separatedNumericLiteral parses name as an openCypher numeric literal when it
+// carries a digit separator or an approximate-number suffix. ok is false for
+// any other word, which the caller then treats as before. An integer suffixed
+// with F or D is not an openCypher literal (a suffix needs a mantissa with a
+// fraction or an exponent), so it is left to the caller.
+func separatedNumericLiteral(name string) (lit ast.Expression, ok bool, err error) {
+	if name == "" || name[0] < '0' || name[0] > '9' || !separatedLiteralRE.MatchString(name) {
+		return nil, false, nil
+	}
+	hasSep := strings.Contains(name, "_")
+	suffix := trimApproximateSuffix(name) != name && !isHexOrOctalText(name)
+	if !hasSep && !suffix {
+		return nil, false, nil
+	}
+	text := strings.ReplaceAll(name, "_", "")
+	isFloat := !isHexOrOctalText(text) && strings.ContainsAny(text, "eE")
+	if suffix && !isFloat {
+		return nil, false, nil
+	}
+	if isFloat {
+		f, perr := strconv.ParseFloat(trimApproximateSuffix(text), 64)
+		if perr != nil {
+			return nil, true, fmt.Errorf("floating-point literal out of range: %s", name)
+		}
+		return &ast.FloatLiteral{Value: f}, true, nil
+	}
+	n, perr := parseInt(text)
+	if perr != nil {
+		return nil, true, fmt.Errorf("integer literal out of range: %s", name)
+	}
+	return &ast.IntLiteral{Value: n}, true, nil
+}
+
+// literalWithPos stamps a literal built by [separatedNumericLiteral] with its
+// source span.
+func literalWithPos(lit ast.Expression, pos, end ast.Position) ast.Expression {
+	switch l := lit.(type) {
+	case *ast.FloatLiteral:
+		l.Pos, l.EndPos = pos, end
+	case *ast.IntLiteral:
+		l.Pos, l.EndPos = pos, end
+	}
+	return lit
 }
 
 // looksLikeExponentFloat reports whether s has the textual shape of a
@@ -3396,7 +3995,7 @@ func containsBareRelChainPattern(expr ast.Expression) bool {
 			}
 		}
 		return false
-	case *ast.ExistsSubquery, *ast.CountSubquery:
+	case *ast.ExistsSubquery, *ast.CountSubquery, *ast.CollectSubquery:
 		// Subqueries are opaque pattern-bearing contexts.
 		return false
 	case *ast.SubscriptExpr:

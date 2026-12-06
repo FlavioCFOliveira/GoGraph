@@ -1,14 +1,17 @@
 // Package main_test contains the Bolt server soak test.
 //
-// TestBoltSoak_60s runs a 10-second mixed-workload test with 32 concurrent
-// connections in CI mode (or 8 with -short). It verifies:
+// runBoltSoak drives a fixed number of Bolt round-trips over concurrent
+// connections and verifies:
 //
 //  1. No goroutine leak after server shutdown (via goleak).
-//  2. Heap growth stays ≤ 5% after warm-up (measured via runtime.ReadMemStats).
+//  2. Heap growth after the run stays at or below 100 % (larger than 5 % is
+//     logged).
 //  3. No race conditions (run with go test -race).
+//  4. At least one round-trip succeeded, and Serve returns nil at shutdown.
 //
-// The full 256-connection, 60-second run is available when -short is NOT set.
-// A 1024-connection, 1-hour run is manual only.
+// TestBoltSoak_Smoke runs it in the short layer at 8 connections x 25
+// round-trips; TestBoltSoak_60s, in the soak layer, at 32 x 5 000 (8 x 2 500
+// with -short). A 1024-connection, 1-hour run is manual only.
 package main_test
 
 import (
@@ -32,21 +35,38 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/testlayers"
 )
 
-// TestBoltSoak_60s runs a load test with concurrent connections.
+// TestBoltSoak_60s runs the soak at load (rmp #3160: a fixed operation count,
+// formerly a 10 s window of about 166 000 round-trips):
 //
-//   - -short: 8 goroutines × 5s
-//   - default:  32 goroutines × 10s
+//   - -short: 8 connections x 2 500 round-trips
+//   - default: 32 connections x 5 000 round-trips
 //
-// The test verifies goroutine-leak freedom and heap stability after the soak.
+// Layer: soak. Its correctness checks run in the short layer at a small fixed
+// size in TestBoltSoak_Smoke.
 func TestBoltSoak_60s(t *testing.T) {
-	n := 32
-	dur := 10 * time.Second
+	testlayers.RequireSoak(t)
+	n, ops := 32, 5000
 	if testing.Short() {
-		n = 8
-		dur = 5 * time.Second
+		n, ops = 8, 2500
 	}
+	runBoltSoak(t, n, ops)
+}
+
+// TestBoltSoak_Smoke is the short-layer run of runBoltSoak: every check of
+// the soak, over 8 connections x 25 round-trips.
+func TestBoltSoak_Smoke(t *testing.T) {
+	runBoltSoak(t, 8, 25)
+}
+
+// runBoltSoak serves the engine over Bolt, has conns goroutines each make ops
+// round-trips, then checks round-trip success, heap growth, a clean shutdown
+// and goroutine-leak freedom.
+func runBoltSoak(t *testing.T, conns, ops int) {
+	t.Helper()
+	n := conns
 
 	// ── Build graph and engine ────────────────────────────────────────────────
 	g := lpg.New[string, float64](adjlist.Config{})
@@ -85,7 +105,7 @@ func TestBoltSoak_60s(t *testing.T) {
 	runtime.ReadMemStats(&baseline)
 
 	// ── Soak loop ─────────────────────────────────────────────────────────────
-	deadline := time.Now().Add(dur)
+	start := time.Now()
 	var (
 		successes atomic.Uint64
 		failures  atomic.Uint64
@@ -96,9 +116,9 @@ func TestBoltSoak_60s(t *testing.T) {
 	for i := range n {
 		go func(id int) {
 			defer wg.Done()
-			// Each goroutine loops until the deadline, making one Bolt
-			// round-trip per iteration: HELLO → RUN (MATCH) → PULL → GOODBYE.
-			for time.Now().Before(deadline) {
+			// Each goroutine makes ops Bolt round-trips:
+			// HELLO → RUN (MATCH) → PULL → GOODBYE.
+			for range ops {
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				err := boltDial(ctx, addr, "MATCH (n:Person) RETURN n")
 				cancel()
@@ -115,8 +135,8 @@ func TestBoltSoak_60s(t *testing.T) {
 	}
 
 	wg.Wait()
-	t.Logf("soak: successes=%d failures=%d dur=%v goroutines=%d",
-		successes.Load(), failures.Load(), dur, runtime.NumGoroutine())
+	t.Logf("soak: successes=%d failures=%d conns=%d ops=%d dur=%v goroutines=%d",
+		successes.Load(), failures.Load(), conns, ops, time.Since(start), runtime.NumGoroutine())
 
 	if successes.Load() == 0 {
 		t.Error("soak: zero successful round-trips — server may not be responding")
@@ -132,7 +152,7 @@ func TestBoltSoak_60s(t *testing.T) {
 			t.Logf("soak: heap growth %.1f%% (baseline=%d after=%d)",
 				(growth-1)*100, baseline.HeapAlloc, after.HeapAlloc)
 			// Small-to-moderate growth in a short soak is noisy and logged only,
-			// but a >100 % increase (a doubled heap) in a 5–10 second run is a
+			// but a >100 % increase (a doubled heap) over a bounded run is a
 			// real leak signal and must fail the test rather than be ignored.
 			if growth > 2.0 {
 				t.Errorf("soak: heap growth %.1f%% exceeds 100%% (baseline=%d after=%d) — leak signal",
@@ -149,7 +169,10 @@ func TestBoltSoak_60s(t *testing.T) {
 	}
 	srvCancel()
 	select {
-	case <-serveErr:
+	case err := <-serveErr:
+		if err != nil {
+			t.Errorf("Serve returned %v at teardown, want nil", err)
+		}
 	case <-time.After(5 * time.Second):
 		t.Error("soak: Serve goroutine did not exit after shutdown")
 	}

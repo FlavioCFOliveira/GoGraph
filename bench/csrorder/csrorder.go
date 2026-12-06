@@ -278,16 +278,26 @@ func itoa(i int) string { return strconv.Itoa(i) }
 // key stream is perfectly branch-predicted (so the probe would look free too).
 // Both were traps the #2139 calibration hit and had to correct for.
 func BuildHubGraph(degree int) (*lpg.Graph[string, float64], error) {
-	if degree < 1 || degree > TargetSpace {
-		return nil, fmt.Errorf("csrorder: degree must be in [1, %d], got %d", TargetSpace, degree)
+	return buildHubGraph(degree, HubFixtureArcs, TargetSpace)
+}
+
+// buildHubGraph is [BuildHubGraph] with the arc total and the target space as
+// parameters. BuildHubGraph is the only production caller and always passes
+// [HubFixtureArcs] and [TargetSpace]; the short-layer tests pass a small arc
+// total and space so they exercise this same construction code without paying
+// for a benchmark-sized fixture under -race. space must be a power of two, so
+// [destStride] stays coprime with it and every hub's destinations stay distinct.
+func buildHubGraph(degree, arcs, space int) (*lpg.Graph[string, float64], error) {
+	if degree < 1 || degree > space {
+		return nil, fmt.Errorf("csrorder: degree must be in [1, %d], got %d", space, degree)
 	}
-	hubs := HubFixtureArcs / degree
+	hubs := arcs / degree
 	if hubs < 1 {
 		hubs = 1
 	}
 
 	g := lpg.New[string, float64](adjlist.Config{})
-	for i := 0; i < TargetSpace; i++ {
+	for i := 0; i < space; i++ {
 		k := targetKey(i)
 		if err := g.AddNode(k); err != nil {
 			return nil, fmt.Errorf("csrorder: AddNode(%s): %w", k, err)
@@ -306,9 +316,9 @@ func BuildHubGraph(degree int) (*lpg.Graph[string, float64], error) {
 		}
 		// Each hub starts at a different base so the fixture does not degenerate
 		// into every hub pointing at the same destination sequence.
-		base := (i * 7919) % TargetSpace
+		base := (i * 7919) % space
 		for k := 0; k < degree; k++ {
-			dst := targetKey((base + k*destStride) % TargetSpace)
+			dst := targetKey((base + k*destStride) % space)
 			if err := g.AddEdgeLabeled(src, dst, 1, "LINK"); err != nil {
 				return nil, fmt.Errorf("csrorder: AddEdgeLabeled(%s,%s): %w", src, dst, err)
 			}

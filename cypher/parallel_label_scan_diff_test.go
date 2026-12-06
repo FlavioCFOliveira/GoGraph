@@ -13,17 +13,15 @@ package cypher
 // the serial label scan's, which holds because both iterate the same bitmap from the
 // same resolver, and the label index is already live-only.
 //
-// The label is admitted on the PROJECTION leaf only. Measuring both showed they
-// disagree: 2.1x faster for the projection, 1.6x SLOWER for the aggregate, because #2185
-// gave the serial aggregate an unboxed columnar pre-projection that the parallel workers
-// do not yet have. See docs/benchmarks/parallel-label-scan-2026-07-26.md.
+// The label is admitted on the projection leaf (#2187) and, since #2208 gave the
+// aggregate workers the serial path's unboxed columnar pre-projection, on the aggregate
+// leaf too. See docs/benchmarks/parallel-label-scan-2026-07-26.md.
 //
 // The tests here cover what the shared differential table in
 // parallel_scan_project_diff_test.go cannot: a graph where the label is a strict SUBSET
 // of the nodes (so a leak from the bitmap to the whole graph would be visible as extra
 // rows), the threshold behaviour that must be keyed on the LABEL's cardinality rather
-// than the graph's order, the measured decision NOT to admit a labelled leaf on the
-// aggregate path, and goroutine hygiene.
+// than the graph's order, the labelled aggregate leaf, and goroutine hygiene.
 //
 // Layer: short.
 
@@ -173,18 +171,20 @@ func TestParallelLabelScan_UnknownLabelIsEmptyAndSerial(t *testing.T) {
 	}
 }
 
-// TestParallelLabelAggregate_LabelledLeafStaysSerial pins the measured decision that
-// the AGGREGATE leaf does NOT admit a labelled scan (#2187). The partitioned label scan
-// is a 2.1x win for the projection leaf but a 1.6x loss here, because #2185 gave the
-// serial aggregate an unboxed columnar pre-projection while the parallel workers still
-// build the boxed row-at-a-time one: 21.3 ms / 199 868 allocations serial against
-// 33.9 ms / 1 603 900 parallel at 200 000 rows and 10 cores.
+// TestParallelLabelAggregate_LabelledLeafEngages pins the measured decision that the
+// AGGREGATE leaf admits a labelled scan (#2208). It replaces the #2187 test that pinned
+// the opposite: the workers then built the boxed row-at-a-time pre-projection, a 1.6x
+// loss against the serial columnar aggregate (33.9 ms / 1 603 900 allocations parallel
+// against 21.3 ms / 199 868 serial for `MATCH (n:P) RETURN min(n.v)` at 200 000 rows
+// and 10 cores). #2208 gave them the serial path's unboxed columnar pre-projection and
+// re-measured: 6.0 ms parallel against 18.4 ms serial at 10 cores, and parity at one
+// core, where the leaf runs the serial plan.
 //
-// So the assertion is the reverse of the projection case: the parallel aggregate scan
-// must DECLINE a labelled leaf, and the result must still match serial. If a future
-// change gives the workers the unboxed pre-projection and re-measures a win, this test
-// is the one to update — deliberately, with numbers.
-func TestParallelLabelAggregate_LabelledLeafStaysSerial(t *testing.T) {
+// The parallel aggregate scan must ENGAGE for a labelled leaf and return the serial
+// result; a `:Few` result equal to serial also proves the leaf partitioned the label,
+// not the graph (Few is a strict subset). The bare labelled count(*) keeps its O(1)
+// pushdown, pinned by TestParallelLabelAggregate_LabelCountStillO1.
+func TestParallelLabelAggregate_LabelledLeafEngages(t *testing.T) {
 	g := buildSubsetLabelGraph(t, 600)
 	on, off := engines(g)
 
@@ -197,23 +197,13 @@ func TestParallelLabelAggregate_LabelledLeafStaysSerial(t *testing.T) {
 		t.Run(q, func(t *testing.T) {
 			before := parallelAggregateScanBuildCount.Load()
 			gotOn := drainSortedPS(t, on, q)
-			if parallelAggregateScanBuildCount.Load() != before {
-				t.Fatalf("the parallel aggregate scan engaged for %q; #2187 measured that path "+
-					"1.6x SLOWER than the serial columnar aggregate, so a labelled leaf must "+
-					"stay serial until the workers get the unboxed pre-projection", q)
+			if parallelAggregateScanBuildCount.Load() == before {
+				t.Fatalf("the parallel aggregate scan declined the labelled leaf of %q; #2208 "+
+					"measured it 3.1x faster than serial at 10 cores", q)
 			}
 			gotOff := drainSortedPS(t, off, q)
 			assertEqualRows(t, q, gotOn, gotOff)
 		})
-	}
-
-	// The UNLABELLED shape is still admitted, so the assertion above is about the label
-	// and not about the aggregate path having been switched off wholesale.
-	before := parallelAggregateScanBuildCount.Load()
-	_ = drainSortedPS(t, on, `MATCH (n) RETURN min(n.v) AS m`)
-	if parallelAggregateScanBuildCount.Load() == before {
-		t.Fatal("the parallel aggregate scan declined the unlabelled shape too: this test can " +
-			"no longer distinguish the label rule from a wholesale disable")
 	}
 }
 

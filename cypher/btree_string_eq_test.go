@@ -3,6 +3,7 @@ package cypher_test
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 	"testing"
@@ -141,11 +142,19 @@ func TestBTreeStringEq_UsesTheIndex(t *testing.T) {
 	}
 }
 
+// absentSeekRe matches an index seek over the empty range "absent".."absent"
+// that produced zero rows, with or without the profile's estimate before them.
+var absentSeekRe = regexp.MustCompile(`NodeByIndexRangeScan \[range="absent"\.\."absent"\] \((?:est\. [^,]*, )?rows=0,`)
+
 // TestBTreeStringEq_AbsentValueSeeks pins rmp #3061: an equality whose value is
 // absent from a btree-only index seeks the index and returns zero rows, for a
 // parameter and for a literal alike. Before the fix the selectivity gate declined
 // an empty range and the plan scanned the whole label: 1.39 ms and 20 071
 // allocs/op at 20 000 nodes, against 3.6 us and 82 allocs/op for the seek.
+//
+// The match pins the seek operator, the absent range and the ACTUAL row count;
+// the optional `est. ...,` group skips the planner estimate the profile renders
+// before it, so the assertion does not depend on the estimate's text.
 func TestBTreeStringEq_AbsentValueSeeks(t *testing.T) {
 	t.Parallel()
 	eng := newBtreeStringEngine(t, 2000)
@@ -161,7 +170,7 @@ func TestBTreeStringEq_AbsentValueSeeks(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Profile %q: %v", q, err)
 		}
-		if !strings.Contains(prof, `NodeByIndexRangeScan [range="absent".."absent"] (rows=0,`) {
+		if !absentSeekRe.MatchString(prof) {
 			t.Errorf("%q: an absent value must seek the btree and return zero rows, "+
 				"not scan the label:\n%s", q, prof)
 		}

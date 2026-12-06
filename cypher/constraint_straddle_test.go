@@ -246,8 +246,8 @@ func TestConstraintStraddle_DropRewindKeepsNoDuplicate(t *testing.T) {
 		straddleExec(t, tx, fmt.Sprintf(`CREATE (:Person {name: '%s'})`, rewindReal))
 		go func() { committed <- tx.Commit() }()
 		select {
-		case <-committed:
-			committed <- nil // it committed inside the gap; re-publish for the reader below
+		case cerr := <-committed:
+			committed <- cerr // it returned inside the gap; re-publish for the reader below
 		case <-time.After(300 * time.Millisecond):
 		}
 		fs.failNextSync.Store(true) // the DROP's own durable commit fails next
@@ -257,7 +257,10 @@ func TestConstraintStraddle_DropRewindKeepsNoDuplicate(t *testing.T) {
 	if derr == nil {
 		t.Fatal("fixture: the DROP succeeded although its fsync was armed to fail")
 	}
-	<-committed
+	// Join the commit. Its outcome is asserted through the node count below:
+	// a commit that landed in the gap is exactly a second :Person node.
+	cerr := <-committed
+	_ = cerr
 	if !e.constraintAlreadyRegistered(exec.ConstraintUnique, "Person", "name") {
 		t.Fatal("fixture: the failed DROP did not restore the constraint")
 	}

@@ -76,8 +76,9 @@
 //     change what a node index holds — a node's labels, its properties, its
 //     existence — refuses with [ErrIndexedRawWrite] and changes nothing. Write an
 //     indexed graph through the engine.
-//   - The raw EDGE mutators are admitted: no index the module builds consumes an
-//     edge change (see [ErrIndexedRawWrite]).
+//   - The raw EDGE mutators are admitted while only node indexes exist, and
+//     refused with [ErrIndexedRawWrite] while a relationship index is registered
+//     or being built (see [ErrIndexedRawWrite]).
 //
 // An index registered through the Go API without a binding (for example
 // [index.Manager.CreateIndex] with an index from hash.New) is maintained by no
@@ -426,6 +427,18 @@ func (sh *edgeLabelShard) clearOverflow(k edgeKey) int {
 // N and edge weight type W. It composes an [adjlist.AdjList] with a
 // label registry and per-vertex / per-edge label storage backed by
 // [label.Index] bitmaps.
+//
+// Memory during growth: while nodes are being added, resident memory can peak
+// at up to about 1.35× the level it settles to once the load ends and the
+// garbage collector has run. A monotonic load of 250,000 to 6,000,000 nodes,
+// each with one label and one string property, measured a peak-over-steady
+// ratio of 1.19–1.33 on darwin/arm64 with go1.27 and default GOGC, and the
+// ratio did not grow with the node count; other platforms and Go releases
+// were not measured. A memory-capped deployment (for example a container)
+// should set GOMEMLIMIT with at least 1.2× headroom over the expected live
+// heap; at that headroom the measured peak fell by 13–17%. See
+// docs/benchmarks/node-growth-peak-2026-11-23.md and the bench/nodegrowth
+// benchmark.
 type Graph[N comparable, W any] struct {
 	adj     *adjlist.AdjList[N, W]
 	reg     *LabelRegistry
@@ -657,51 +670,45 @@ type Graph[N comparable, W any] struct {
 	// untouched while the per-instance surfaces unlock Match2 [6] /
 	// Match7 [29] / Merge5 [21] / Match6 [14]. See
 	// edge_instance_labels.go and edge_instance_props.go.
-	edgeInstanceLabelShards [propMapShards]edgeInstanceLabelShard
-	edgeInstancePropShards  [propMapShards]edgeInstancePropShard
-
-	// edgeHandleLabelShards / edgeHandlePropShards are the stable-handle
-	// keyed analogue of the *InstanceLabel/*InstanceProp stores above.
-	// Where the instance stores key per-CREATE metadata by the 1-based
-	// per-pair CREATE index — which the read path had to re-derive
-	// positionally from CSR slot order, breaking after a delete — these
-	// stores key by the immutable per-edge handle allocated by
-	// [Graph.AddEdgeH], so the read path resolves an edge's type and
-	// properties by an identity that survives sibling-edge deletion.
 	//
-	// cypher/exec.CreateRelationship calls [Graph.AddEdgeH] unconditionally
-	// and the adjacency stamps a handle on every new slot, so the read path
-	// resolves by handle (rmp #2402 measured these stores at ~45 % of a
-	// Cypher-built graph).
-	//
-	// See edge_handle.go.
-	edgeHandleLabelShards [propMapShards]edgeHandleLabelShard
-	edgeHandlePropShards  [propMapShards]edgeHandlePropShard
+	// They live, with edgeHandleLabelShards below, in the lazily allocated
+	// [edgeInstanceStores] behind edgeInst ([Graph.edgeInstStores]): a graph
+	// that never writes a relationship through those surfaces never pays their
+	// 26 KB (rmp #3168).
+	edgeInst atomic.Pointer[edgeInstanceStores]
 
-	// anyHandleProp latches true the first time a by-handle edge PROPERTY is
-	// written and is NEVER cleared. It exists so a reader that only needs to
-	// know whether the by-handle property store can hold anything at all can
-	// answer with one atomic load instead of two Mapper lookups, a shard
-	// mutex and a double map lookup — the shape rmp #2387 measured at 1.15%
-	// of example 26's CPU, where the probe ran 17 009 744 times and its
-	// result was used zero times because the graph is built through the Go
-	// API, which writes the per-pair store only.
+	// edgeHandleLabelShards is the stable-handle keyed analogue of the
+	// *InstanceLabel store above. Where the instance stores key per-CREATE
+	// metadata by the 1-based per-pair CREATE index — which the read path had
+	// to re-derive positionally from CSR slot order, breaking after a delete —
+	// this store keys by the immutable per-edge handle allocated by
+	// [Graph.AddEdgeH], so the read path resolves an edge's type by an identity
+	// that survives sibling-edge deletion. An edge's PROPERTIES are the cells of
+	// its adjacency slot and have no per-handle store (rmp #3137).
+	//
+	// See edge_handle.go and edge_handle_slot.go. It is a field of
+	// [edgeInstanceStores], reached through edgeInst above.
+
+	// anyHandleProp latches true the first time an edge PROPERTY is written,
+	// through any surface, and is NEVER cleared. It exists so a reader that
+	// only needs to know whether a relationship can carry any property at all
+	// can answer with one atomic load — the shape rmp #2387 measured at 1.15%
+	// of example 26's CPU, where the probe ran 17 009 744 times.
 	//
 	// Monotonicity is what makes it safe, and it is deliberately one-way:
-	//   - It is set BEFORE the write takes the shard lock, so any by-handle
+	//   - It is set BEFORE the write rebuilds the adjacency entry, so any
 	//     property that is visible to a reader was preceded, in the
 	//     sequentially-consistent order Go's memory model gives atomics, by
 	//     the latch store. A false observation of `false` therefore cannot
 	//     hide a visible property.
-	//   - It is never cleared, so a delete, an abort-withdraw or a vacuum
-	//     can only ever leave it conservatively true. Over-reporting costs a
-	//     probe that returns nothing; under-reporting would lose a stored
-	//     property, so the asymmetry is chosen on purpose.
-	// The two writers are setEdgePropertyByHandleInfo (edge_handle.go) and
-	// setEdgePropertyByHandleIDInfo (edge_handle_durable.go); every other
-	// shard site is a read, a delete, or the abort path's restore of a
-	// pre-image, which by definition needs a prior write that already
-	// latched. See [Graph.AnyEdgeHandlePropertyEverWritten].
+	//   - It is never cleared, so a delete, an abort or a vacuum can only ever
+	//     leave it conservatively true. Over-reporting costs a probe that
+	//     returns nothing; under-reporting would lose a stored property, so the
+	//     asymmetry is chosen on purpose.
+	// Every writer of the columnar block latches it: the per-pair write
+	// (edge_property.go), its bulk restore, the by-handle write and the
+	// per-source slot restore (edge_handle_slot.go), and the fused
+	// property-carrying append. See [Graph.AnyEdgeHandlePropertyEverWritten].
 	anyHandleProp atomic.Bool
 
 	// tombstones records NodeIDs that have been removed by RemoveNode.
@@ -804,7 +811,7 @@ type Graph[N comparable, W any] struct {
 	// source from constraintActive so an embedder that mixes the engine and the
 	// store on one graph cannot corrupt either counter.
 	storeConstraintMu     sync.Mutex
-	storeConstraints      map[storeConstraintKey]struct{}
+	storeConstraints      map[storeConstraintKey]string
 	storeConstraintActive atomic.Int64
 
 	// storeIndexes tracks the secondary indexes declared through the
@@ -950,8 +957,10 @@ type Graph[N comparable, W any] struct {
 	writeTx atomic.Pointer[writeCtx]
 	// commitApply serialises the stamp-and-apply step of transactions that
 	// registered a [CommitApplier] and touch a common node shard. See
-	// [CommitApplier] and [Graph.commitAndApply].
-	commitApply [commitApplyShards]commitApplyShard
+	// [CommitApplier] and [Graph.commitAndApply]. Allocated on the first such
+	// commit ([Graph.commitApplyTable]): a graph with no index never registers
+	// an applier, and the table is 13 KB of its fixed cost otherwise (rmp #3168).
+	commitApply atomic.Pointer[[commitApplyShards]commitApplyShard]
 	// commitApplySnaps recycles the snapshot of a [CommitApplier] that holds no
 	// shard lock, and so owns no shard's snapshot. See [Graph.commitAndApply].
 	commitApplySnaps sync.Pool
@@ -964,7 +973,9 @@ type Graph[N comparable, W any] struct {
 	// transactions direct writes run as ([Graph.direct], rmp #2947). A
 	// sync.Pool rather than the one-slot cache above: direct writers run
 	// concurrently by design, and a single slot would make every contended
-	// direct write allocate its state.
+	// direct write allocate its state. It emits no utilisation counter:
+	// get/put counters cost +2.4 % on BenchmarkDirectWriteUncontended
+	// (rmp #3183).
 	implicitCtx sync.Pool
 	// txWait holds every in-flight bounded transaction and the FIFO queue of
 	// writers waiting for it to end (rmp #2965, round 5); see txwait.go.
@@ -1019,7 +1030,6 @@ type Graph[N comparable, W any] struct {
 	// and node-property pairs have, for the same reason. See mvcc_edge_side.go.
 	edgeLabelVersionActive         atomic.Int64
 	edgeHandleLabelVersionActive   atomic.Int64
-	edgeHandlePropVersionActive    atomic.Int64
 	edgeInstanceLabelVersionActive atomic.Int64
 	edgeInstancePropVersionActive  atomic.Int64
 	// stamp NAMES the write transaction a write that carries none must resolve
@@ -1045,6 +1055,9 @@ type Graph[N comparable, W any] struct {
 	// self-terminating goroutine that owns reclamation (rmp #2308). See
 	// mvcc_vacuum.go.
 	vac vacuumState
+	// ret is the retention budget and its enforcement counters (rmp #3141). See
+	// mvcc_retention.go.
+	ret retentionState
 	// writeCounts is the write-side MVCC telemetry: writers in flight, commits,
 	// aborts and serialization conflicts by store (rmp #2312). Striped over
 	// cache-line-isolated banks keyed by transaction id, so observing the commit
@@ -2257,21 +2270,15 @@ func New[N comparable, W any](cfg adjlist.Config) *Graph[N, W] {
 		edgeIdx: label.NewIndex(),
 		horizon: &mvcc.Horizon{},
 	}
-	for i := range g.nodeLabelShards {
-		g.nodeLabelShards[i].m = make(map[graph.NodeID]labelBag)
-	}
-	// The edge-label overflow maps stay nil until the first label spills there
-	// (a multi-label or orphaned-label pair); a single-label graph keeps every
-	// relationship type inline in the adjacency slot column and never allocates
-	// these sixteen maps.
-	for i := range g.nodePropShards {
-		g.nodePropShards[i].m = make(map[graph.NodeID]propBag)
-	}
+	// Every per-shard map — node labels, node properties, the edge-label
+	// overflow, the CREATE-call counters — stays nil until its shard takes its
+	// first write, under the shard's write lock ([nodeLabelShard.setBag],
+	// [nodePropShard.setBag], [Graph.IncEdgeCreateCount]). A nil map reads as
+	// empty, so readers need no change. Eager, the three maps cost 256 headers
+	// each, about 36 KB of an empty graph's fixed cost (rmp #3168).
+	//
 	// Edge properties need no per-shard map: they are carried in the adjacency
 	// entries' columnar aux blocks, allocated lazily on the first SetEdgeProperty.
-	for i := range g.edgeCreateCountShards {
-		g.edgeCreateCountShards[i].m = make(map[edgeKey]int64)
-	}
 	// Register the aux-column factory the fused property-carrying append path
 	// (AddEdgeLabeledWithProperty) uses to build a node's FIRST edge-property
 	// block: adjlist cannot construct the opaque columnar block itself, so it
@@ -2383,20 +2390,17 @@ func (g *Graph[N, W]) SetIndexManager(m *index.Manager) {
 // a call that races the registration of the first index is ordered by that read
 // alone.
 //
-// # The edge mutators are not refused (rmp #2062)
+// # The edge mutators are refused while an edge-consuming index exists
 //
 // [Graph.AddEdge], [Graph.RemoveEdge], [Graph.SetEdgeLabel],
 // [Graph.SetEdgeProperty] and the other edge mutators change no node's labels,
-// properties or existence — AddEdge interns a missing endpoint as a new node
-// with no labels and never revives a removed one — so they cannot change what a
-// node index holds. And no index the module builds consumes an edge change:
-// the bound hash and btree indexes the engine registers decline every edge
-// change through [index.ChangeFilter], and [index.Manager.Concerns], which the
-// engine's commit asks before delivering, keeps a batch for an edge change only
-// when a registered filter claims it. A subscriber registered through the Go API
-// that consumes edge changes is outside this contract: the raw edge mutators do
-// not maintain it, and the engine's commit delivers edge changes to it only in a
-// batch delivered for another reason.
+// properties or existence, so they cannot change what a NODE index holds, and
+// they are admitted while only node indexes exist (rmp #2062). A relationship
+// index (graph/index/relprop, rmp #2166) is maintained from RELATIONSHIP
+// changes, which the raw edge mutators do not deliver either, so while one is
+// registered or being built ([index.Manager.EdgeActive]) every raw edge mutator
+// is refused with this error and changes nothing (audit F4 of rmp #2166). That
+// covers store/bulkimport, which writes edges through them.
 //
 // Callers should match it with [errors.Is].
 var ErrIndexedRawWrite = errors.New("lpg: raw write refused: a secondary index is registered, " +
@@ -2408,6 +2412,18 @@ var ErrIndexedRawWrite = errors.New("lpg: raw write refused: a secondary index i
 // [ErrIndexedRawWrite]. One atomic pointer load and one atomic counter load.
 func (g *Graph[N, W]) refuseIndexedRawWrite() error {
 	if g.idxMgr.load().Active() {
+		return ErrIndexedRawWrite
+	}
+	return nil
+}
+
+// refuseIndexedRawEdgeWrite returns [ErrIndexedRawWrite] while an index that
+// consumes relationship changes is registered on, or being built for, g's index
+// manager ([index.Manager.EdgeActive]), and nil otherwise. It is the decision
+// every raw edge mutator takes before it writes. One atomic pointer load and one
+// atomic counter load.
+func (g *Graph[N, W]) refuseIndexedRawEdgeWrite() error {
+	if g.idxMgr.load().EdgeActive() {
 		return ErrIndexedRawWrite
 	}
 	return nil
@@ -2840,6 +2856,9 @@ func (g *Graph[N, W]) reviveInfo(n N, tx *writeCtx) {
 // transaction holds an uncommitted write on either endpoint's existence or
 // adjacency. The refusal is retryable. See [ErrDirectWriteConflict].
 func (g *Graph[N, W]) AddEdge(src, dst N, w W) error {
+	if err := g.refuseIndexedRawEdgeWrite(); err != nil {
+		return err
+	}
 	var h uint64
 	return g.direct(func(tx *writeCtx) error {
 		_, err := g.appendEdgeInfo(src, dst, w, 0, nil, &h, tx)
@@ -3034,6 +3053,9 @@ func (g *Graph[N, W]) appendEdgeInfo(src, dst N, w W, relType uint32, payload *e
 // It refuses a relationship type longer than [MaxTokenLen] bytes with an error wrapping
 // [ErrTokenTooLong], before changing any state (rmp #2748).
 func (g *Graph[N, W]) AddEdgeLabeled(src, dst N, w W, relType string) error {
+	if err := g.refuseIndexedRawEdgeWrite(); err != nil {
+		return err
+	}
 	if err := CheckToken("relationship type", relType); err != nil {
 		return err
 	}
@@ -3081,6 +3103,9 @@ func (g *Graph[N, W]) AddEdgeLabeled(src, dst N, w W, relType string) error {
 //
 // AddEdgeLabeledWithProperty is safe for concurrent use.
 func (g *Graph[N, W]) AddEdgeLabeledWithProperty(src, dst N, w W, relType, key string, value PropertyValue) error {
+	if err := g.refuseIndexedRawEdgeWrite(); err != nil {
+		return err
+	}
 	enc, payload, err := g.labeledPropAppend(relType, key, value)
 	if err != nil {
 		return err
@@ -3104,6 +3129,9 @@ func (g *Graph[N, W]) labeledPropAppend(relType, key string, value PropertyValue
 			return 0, nil, err
 		}
 	}
+	// The payload becomes the new slot's property cell: latch before the append
+	// makes it visible; see [Graph.anyHandleProp].
+	g.anyHandleProp.Store(true)
 	return encodeSlotLabel(g.reg.intern(relType)), &edgePropPayload{keyID: g.pkeys.intern(key), value: value}, nil
 }
 
@@ -3121,6 +3149,9 @@ func (g *Graph[N, W]) labeledPropAppend(relType, key string, value PropertyValue
 // AddEdgeH honours the same error, revival and refusal contract as
 // [Graph.AddEdge].
 func (g *Graph[N, W]) AddEdgeH(src, dst N, w W) (handle uint64, err error) {
+	if err := g.refuseIndexedRawEdgeWrite(); err != nil {
+		return 0, err
+	}
 	var h uint64
 	err = g.direct(func(tx *writeCtx) error {
 		var e error
@@ -3185,6 +3216,9 @@ func (g *Graph[N, W]) NextEdgeHandle() uint64 { return g.nextEdgeHandle() }
 // entry the removal replaces, or any per-edge record of the pair. The refusal is
 // retryable. See [ErrDirectWriteConflict].
 func (g *Graph[N, W]) RemoveEdge(src, dst N) error {
+	if err := g.refuseIndexedRawEdgeWrite(); err != nil {
+		return err
+	}
 	return g.direct(func(tx *writeCtx) error {
 		g.removeEdgeInfo(src, dst, tx)
 		return nil
@@ -3279,16 +3313,20 @@ func (g *Graph[N, W]) removeArcInfo(src, dst N, handle uint64, tx *writeCtx) boo
 	}
 	last := count <= 1
 
-	// Capture the per-pair label set and property maps BEFORE the adjacency
-	// removal when a parallel edge will survive. The removed slot may be the
-	// very one carrying an inline relationship type or a property value the
-	// surviving edges still share, so the captured surfaces are re-asserted onto
-	// the survivors (the per-pair coalesced-union contract).
+	// Capture the per-pair label set BEFORE the adjacency removal when a
+	// parallel edge will survive. The removed slot may be the very one carrying
+	// an inline relationship type the surviving edges still share, so the
+	// captured set is re-asserted onto the survivors.
+	//
+	// Properties are NOT re-asserted (rmp #3137). Each slot's cells are the
+	// properties of its own relationship and the only copy of them: the removed
+	// slot's cells leave with it, and every survivor keeps its own. Writing the
+	// pair's coalesced map back onto the survivors, as this did when the slot
+	// cells were a per-pair mirror, overwrote each surviving relationship with
+	// the values of the highest slot.
 	var fwdLabels []LabelID
-	var fwdProps map[string]PropertyValue
 	if !last {
 		fwdLabels = g.pairLabelIDs(srcID, dstID)
-		fwdProps = g.EdgePropertiesAsOf(src, dst, nil) // stored: see own writes
 	}
 
 	// Step 2: the side stores, before the adjacency.
@@ -3296,7 +3334,7 @@ func (g *Graph[N, W]) removeArcInfo(src, dst N, handle uint64, tx *writeCtx) boo
 		// The removed instance's per-handle labels and properties. Sibling
 		// handles are untouched. Through the transaction-carrying form: the
 		// exported one would open a transaction of its own (rmp #2320).
-		g.removeEdgeInstanceByHandleInfo(src, dst, handle, tx)
+		g.removeEdgeInstanceByHandleRaw(srcID, dstID, handle, tx)
 	}
 	if last {
 		g.clearPairSides(k, tx)
@@ -3340,7 +3378,7 @@ func (g *Graph[N, W]) removeArcInfo(src, dst N, handle uint64, tx *writeCtx) boo
 		return false
 	}
 	// Deferred, not immediate: the bump must follow the LAST write to any
-	// epoch-keyed state, and the label/property re-assertion below is such a
+	// epoch-keyed state, and the label re-assertion below is such a
 	// write. A reader that samples the epoch between an immediate bump and that
 	// re-assertion would cache a filter missing a surviving parallel edge's
 	// re-asserted type, under the FINAL epoch.
@@ -3353,7 +3391,6 @@ func (g *Graph[N, W]) removeArcInfo(src, dst N, handle uint64, tx *writeCtx) boo
 		if h := g.edgeRemovalHookForTest; h != nil && tx.implicit() {
 			h(true)
 		}
-		g.reassertPairProps(src, dst, fwdProps, tx)
 		return true
 	}
 	if h := g.edgeRemovalHookForTest; h != nil && tx.implicit() {
@@ -3434,6 +3471,9 @@ func (g *Graph[N, W]) overflowWritable(k edgeKey, tx *writeCtx) bool {
 // [Graph.RemoveEdge] (rmp #2947), reporting false together with the refusal;
 // a refused removal changed nothing.
 func (g *Graph[N, W]) RemoveEdgeByHandle(src, dst N, handle uint64) (bool, error) {
+	if err := g.refuseIndexedRawEdgeWrite(); err != nil {
+		return false, err
+	}
 	var removed bool
 	err := g.direct(func(tx *writeCtx) error {
 		removed = g.removeEdgeByHandleInfo(src, dst, handle, tx)
@@ -3535,30 +3575,6 @@ func (g *Graph[N, W]) repairEdgeLabelLocked(k edgeKey, lid LabelID, tx *writeCtx
 	}
 }
 
-// reassertPairProps re-applies every property in props to the directed pair
-// (src, dst), fanning each back onto every surviving dst-matching adjacency
-// slot. It is the property analogue of [Graph.reassertPairLabelsLocked], called
-// after removing one of several parallel edges when the removed slot might have
-// carried a value the surviving edges still share (a newly-appended parallel
-// slot is absent until the next set, so the value may have lived only on the
-// removed slot). It is idempotent: writing the same value to a slot that already
-// carries it is a no-op. Called only when at least one parallel edge survives,
-// so the presence guard of [Graph.setEdgePropertyInfo] passes.
-//
-// tx is the removal's own transaction, and the re-assertion is stamped with it:
-// it is part of that removal. It used to go through the direct
-// [Graph.SetEdgeProperty], which resolved a transaction only through the ambient
-// slot — the one write path the rmp #2947 audit found that belonged to a
-// transaction and did not carry it. The validator already accepted these values
-// when they were first set, so a validator error is not expected and is ignored
-// to keep the removal total; an adjacency conflict is recorded on tx by the
-// write itself.
-func (g *Graph[N, W]) reassertPairProps(src, dst N, props map[string]PropertyValue, tx *writeCtx) {
-	for key, v := range props {
-		_ = g.setEdgePropertyInfo(src, dst, key, v, tx)
-	}
-}
-
 // RemoveAllEdgesFrom removes all edges incident from src in O(d) time for a
 // degree-d hub, rather than the O(d²) cost of d sequential [Graph.RemoveEdge]
 // calls. After clearing the adjacency layer it also clears the per-pair edge
@@ -3574,6 +3590,9 @@ func (g *Graph[N, W]) reassertPairProps(src, dst N, props map[string]PropertyVal
 //
 // RemoveAllEdgesFrom is safe for concurrent use.
 func (g *Graph[N, W]) RemoveAllEdgesFrom(src N) error {
+	if err := g.refuseIndexedRawEdgeWrite(); err != nil {
+		return err
+	}
 	return g.direct(func(tx *writeCtx) error {
 		g.removeAllEdgesFromInfo(src, tx)
 		return nil
@@ -3718,11 +3737,11 @@ func (g *Graph[N, W]) clearPairSides(k edgeKey, tx *writeCtx) bool {
 	if dropped > 0 {
 		g.edgeLabelOverflowActive.Add(int64(-dropped))
 	}
-	// Drop the stable-handle keyed per-instance metadata for the pair too,
+	// Drop the stable-handle keyed per-instance types for the pair too,
 	// matching the per-pair hygiene above: once the last edge between the
 	// endpoints is gone, no handle for the pair can be resolved again, so
 	// re-creating an edge between the same endpoints must not resurrect a
-	// removed edge's per-handle type or properties.
+	// removed edge's per-handle type. Its properties left with its slot.
 	hlsh := g.edgeHandleLabelShardFor(k)
 	hlsh.mu.Lock()
 	ok := g.pushHandleLabelVersionsForPair(hlsh, k, tx)
@@ -3730,16 +3749,6 @@ func (g *Graph[N, W]) clearPairSides(k edgeKey, tx *writeCtx) bool {
 		delete(hlsh.m, k)
 	}
 	hlsh.mu.Unlock()
-	if !ok {
-		return false
-	}
-	hpsh := g.edgeHandlePropShardFor(k)
-	hpsh.mu.Lock()
-	ok = g.pushHandlePropVersionsForPair(hpsh, k, tx)
-	if ok {
-		delete(hpsh.m, k)
-	}
-	hpsh.mu.Unlock()
 	if !ok {
 		return false
 	}
@@ -3948,7 +3957,7 @@ func (g *Graph[N, W]) setNodeLabelInfo(n N, name string, tx *writeCtx) error {
 		versioned = true
 	}
 	bag.add(lid)
-	sh.m[id] = bag
+	sh.setBag(id, bag)
 	// Withdraw any pending removal for this entry BEFORE adding it, not after.
 	// Re-attaching a label the same statement stripped is what a ROLLBACK does, and a
 	// surviving deferred removal would delete the restored entry at the next sweep.
@@ -5038,15 +5047,26 @@ type storeConstraintKey struct {
 //
 // AddStoreConstraint is safe for concurrent use.
 func (g *Graph[N, W]) AddStoreConstraint(kind uint8, labelName, property string) {
+	g.AddStoreConstraintTyped(kind, labelName, property, "")
+}
+
+// AddStoreConstraintTyped is [Graph.AddStoreConstraint] for a constraint that
+// carries a type (rmp #2202): propertyType is the canonical type text of a
+// property-type constraint, kept so [Graph.StoreConstraints] can hand it back,
+// and the empty string for every other kind. Re-declaring the same (kind,
+// label, property) replaces the stored type.
+//
+// AddStoreConstraintTyped is safe for concurrent use.
+func (g *Graph[N, W]) AddStoreConstraintTyped(kind uint8, labelName, property, propertyType string) {
 	key := storeConstraintKey{kind: kind, label: labelName, property: property}
 	g.storeConstraintMu.Lock()
 	if g.storeConstraints == nil {
-		g.storeConstraints = make(map[storeConstraintKey]struct{}, 1)
+		g.storeConstraints = make(map[storeConstraintKey]string, 1)
 	}
 	if _, dup := g.storeConstraints[key]; !dup {
-		g.storeConstraints[key] = struct{}{}
 		g.storeConstraintActive.Add(1)
 	}
+	g.storeConstraints[key] = propertyType
 	g.storeConstraintMu.Unlock()
 }
 
@@ -5076,8 +5096,11 @@ type StoreConstraint struct {
 	Label string
 	// Property is the constrained property key.
 	Property string
-	// Kind is the constraint kind (0 = UNIQUE, 1 = NOT NULL), matching the
-	// txn package's ConstraintKind ordinals.
+	// PropertyType is the canonical type text of a property-type constraint
+	// (rmp #2202), and the empty string for every other kind.
+	PropertyType string
+	// Kind is the constraint kind (0 = UNIQUE, 1 = NOT NULL, 2 = PROPERTY
+	// TYPE), matching the txn package's ConstraintKind ordinals.
 	Kind uint8
 }
 
@@ -5096,8 +5119,8 @@ func (g *Graph[N, W]) StoreConstraints() []StoreConstraint {
 		return nil
 	}
 	out := make([]StoreConstraint, 0, len(g.storeConstraints))
-	for k := range g.storeConstraints {
-		out = append(out, StoreConstraint{Kind: k.kind, Label: k.label, Property: k.property})
+	for k, pt := range g.storeConstraints {
+		out = append(out, StoreConstraint{Kind: k.kind, Label: k.label, Property: k.property, PropertyType: pt})
 	}
 	return out
 }
@@ -5651,7 +5674,7 @@ func (g *Graph[N, W]) removeNodeLabelInfo(n N, name string, tx *writeCtx) {
 			// no map slot (matches the prior map behaviour).
 			delete(sh.m, id)
 		} else {
-			sh.m[id] = bag
+			sh.setBag(id, bag)
 		}
 		// INDEX MAINTENANCE UNDER THE SAME LOCK AS THE BAG WRITE (rmp #2326).
 		//
@@ -5785,6 +5808,9 @@ func (g *Graph[N, W]) HasNodeLabelByID(id graph.NodeID, name string) bool {
 // transaction holds an uncommitted write on src's adjacency or the pair's
 // overflow relationship types. The refusal is retryable.
 func (g *Graph[N, W]) SetEdgeLabel(src, dst N, name string) error {
+	if err := g.refuseIndexedRawEdgeWrite(); err != nil {
+		return err
+	}
 	if err := CheckToken("relationship type", name); err != nil {
 		return err
 	}
@@ -6038,6 +6064,9 @@ func (g *Graph[N, W]) HasEdgeLabelAsOf(src, dst N, name string, snap *Snapshot) 
 // It runs as a single-operation transaction and refuses on the same terms as
 // [Graph.SetEdgeLabel] (rmp #2947).
 func (g *Graph[N, W]) RemoveEdgeLabel(src, dst N, name string) error {
+	if err := g.refuseIndexedRawEdgeWrite(); err != nil {
+		return err
+	}
 	if err := CheckToken("relationship type", name); err != nil {
 		return err
 	}

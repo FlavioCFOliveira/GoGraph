@@ -28,6 +28,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -296,13 +297,16 @@ func ioRunCase(t *testing.T, setup []ioOp, b, a *ioOp, want ioOracle) string {
 	errA := ioCommit(st, *a)
 	crash := t.TempDir()
 	ioCopyDir(t, dir, crash)
-	<-doneB
+	errB := <-doneB
 	<-released
 	mem := ioDump(g)
 	if err := w.Close(); err != nil {
 		t.Fatal(err)
 	}
 	var verdicts []string
+	if errB == nil {
+		verdicts = append(verdicts, "B returned nil although its durable step was failed")
+	}
 	if (errA != nil) != want.err {
 		verdicts = append(verdicts, fmt.Sprintf("A error %v, serial error %v", errA, want.err))
 	}
@@ -328,31 +332,46 @@ func ioRunCase(t *testing.T, setup []ioOp, b, a *ioOp, want ioOracle) string {
 	return strings.Join(verdicts, "; ") + detail
 }
 
+// ioMatrix runs every included (setup, B, A) cell as its own parallel subtest.
+//
+// Each cell owns its store, WAL directory and graph, and the matrix tables are
+// only read, so the cells are independent; what bounds a cell is the fixed
+// window during which B is held pending (see ioRunCase), not CPU, so running
+// the cells side by side cuts the matrix's wall time by the -parallel factor
+// without changing what any cell asserts (rmp #3166). The serial oracle for an
+// (setup, A) pair is computed once, before its cells start.
 func ioMatrix(t *testing.T, include func(setup int, b, a *ioOp) bool) {
-	bad := 0
-	for si := range ioSetups {
-		s := &ioSetups[si]
-		for ai := range ioOps {
-			a := &ioOps[ai]
-			var want *ioOracle
-			for bi := range ioOps {
-				b := &ioOps[bi]
-				if !include(si, b, a) {
-					continue
-				}
-				if want == nil {
-					o := ioSerial(t, s.ops, a)
-					want = &o
-				}
-				if v := ioRunCase(t, s.ops, b, a, *want); v != "" {
-					bad++
-					t.Errorf("setup %q, B=%s pending (then aborted), A=%s committed: %s", s.name, ioOpName(b), ioOpName(a), v)
+	var bad atomic.Int64
+	t.Run("cells", func(t *testing.T) {
+		for si := range ioSetups {
+			s := &ioSetups[si]
+			for ai := range ioOps {
+				a := &ioOps[ai]
+				var want *ioOracle
+				for bi := range ioOps {
+					b := &ioOps[bi]
+					if !include(si, b, a) {
+						continue
+					}
+					if want == nil {
+						o := ioSerial(t, s.ops, a)
+						want = &o
+					}
+					w := *want
+					name := fmt.Sprintf("setup=%s,B=%s,A=%s", s.name, ioOpName(b), ioOpName(a))
+					t.Run(name, func(t *testing.T) {
+						t.Parallel()
+						if v := ioRunCase(t, s.ops, b, a, w); v != "" {
+							bad.Add(1)
+							t.Errorf("setup %q, B=%s pending (then aborted), A=%s committed: %s", s.name, ioOpName(b), ioOpName(a), v)
+						}
+					})
 				}
 			}
 		}
-	}
-	if bad > 0 {
-		t.Logf("%d diverging cells", bad)
+	})
+	if n := bad.Load(); n > 0 {
+		t.Logf("%d diverging cells", n)
 	}
 }
 
@@ -420,8 +439,8 @@ func TestNoOpOverInFlight_AckedAddNodeSurvivesCrash(t *testing.T) {
 		time.Sleep(50 * time.Microsecond)
 	}
 	select {
-	case <-doneB:
-		t.Fatal("B finished before A began: the interleaving was not driven")
+	case errB := <-doneB:
+		t.Fatalf("B finished (err=%v) before A began: the interleaving was not driven", errB)
 	default:
 	}
 	errA := ioCommit(st, ioOp{Kind: txn.OpAddNode, Src: "x"})

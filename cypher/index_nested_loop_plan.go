@@ -117,6 +117,11 @@ func tryBuildIndexNestedLoopJoin(
 	// exactly "the nodes an index on (label, property) covers", and what lets the
 	// operator's fallback path BE the nested loop's inner arm.
 	innerVar, innerLabel, ok := scanLeafNodeVar(apply.Inner)
+	// A planner hint on the inner variable (rmp #2165) keeps its own access path:
+	// USING SCAN forbids the index, and USING INDEX is served by the seeks.
+	if h, _ := bopts.hints.leafHint(innerVar); h != nil {
+		return nil, false, nil
+	}
 	if !ok || innerLabel == "" {
 		return nil, false, nil
 	}

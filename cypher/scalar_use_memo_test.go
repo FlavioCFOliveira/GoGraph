@@ -217,24 +217,24 @@ func TestNodeScalarUseMemoObservesBothBailoutStates(t *testing.T) {
 // analyser:
 //
 //   - the min-label re-anchor, which is enabled by default and fires on any
-//     multi-label pattern, builds a residual *ast.LabelPredicate at
-//     min_label_scan_plan.go:251;
-//   - the single-edge anchor swap builds one at anchor_swap_plan.go:300 and wraps
-//     it in a fresh ir.Selection.
+//     multi-label pattern, built a residual *ast.LabelPredicate per build (it is
+//     memoised per plan since rmp #2390, so it no longer does);
+//   - the single-edge anchor swap builds one in anchor_swap_plan.go and wraps it
+//     in a fresh ir.Selection.
 //
 // A pointer-keyed memo takes a miss AND a store for those on every execution, so
 // without an explicit ceiling the table grows for as long as the plan stays
 // cached — an unbounded cache, which the project's bounded-resource rule forbids
 // outright and which no amount of throughput justifies.
 //
-// The query below is a multi-label match, so it drives the min-label path.
+// The query below re-roots a single-edge pattern, so it drives the anchor-swap
+// path, the one that still synthesises. It used to be a multi-label match; rmp
+// #2390 made that shape's residual stable, so it stopped exercising synthesis and
+// the test was retargeted rather than left to pass vacuously.
 func TestNodeScalarUseMemoIsBoundedForSynthesisedPredicates(t *testing.T) {
-	g := lpg.New[string, float64](adjlist.Config{})
-	seed := NewEngine(g)
-	runWrite(t, seed, `CREATE (:Person:Admin {name:'a', age: 30}), (:Person {name:'b', age: 31})`)
-
+	g := seedHubGraph(t)
 	e := NewEngine(g)
-	const q = `MATCH (n:Person:Admin) WHERE n.age > 1 RETURN n.name AS name`
+	const q = `MATCH (a:Hub)<-[:R]-(b:Leaf) RETURN a.tag AS at, b.i AS bi`
 
 	// Deliberately MORE executions than the ceiling allows entries. That is what
 	// makes the assertion non-vacuous: an unbounded memo ends with about one entry

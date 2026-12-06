@@ -35,13 +35,14 @@ package cypher
 // db.constraints()/db.indexes() and more faithful to what GoGraph actually is:
 //   - constraint type is "UNIQUE" / "NOT_NULL" (GoGraph), not Neo4j's
 //     "UNIQUENESS" / "NODE_PROPERTY_EXISTENCE".
-//   - index type is "hash" / "btree" (GoGraph's real index kinds), not Neo4j's
-//     "RANGE" — reporting a hash (equality-only) index as RANGE would be wrong.
+//   - index type is "hash" / "btree" / "lookup" / "bsi" (GoGraph's real index
+//     kinds), not Neo4j's "RANGE" — reporting a hash (equality-only) index as
+//     RANGE would be wrong.
 //   - state is always "ONLINE": GoGraph builds every index synchronously (fully
 //     backfilled before CREATE INDEX returns), so an index is never POPULATING
 //     or FAILED.
-//   - entityType is always "NODE": GoGraph indexes and constraints are
-//     node-scoped only.
+//   - entityType is "NODE", except "RELATIONSHIP" for a relationship index
+//     (rmp #2166); constraints are node-scoped only.
 // Columns Neo4j reports for data GoGraph does not track (id, populationPercent,
 // indexProvider, owningConstraint, ownedIndex, lastRead, readCount,
 // propertyType) are omitted rather than filled with fabricated values.
@@ -66,11 +67,16 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/procs"
+	"github.com/FlavioCFOliveira/GoGraph/graph/index/relprop"
 )
 
 // showEntityTypeNode is the entityType column value for every SHOW row: GoGraph
 // constraints and indexes are node-scoped only.
 const showEntityTypeNode = "NODE"
+
+// showEntityTypeRelationship is the entityType of a relationship index
+// (rmp #2166).
+const showEntityTypeRelationship = "RELATIONSHIP"
 
 // showIndexStateOnline is the state column value for every SHOW INDEXES row:
 // GoGraph backfills every index synchronously before CREATE INDEX returns, so an
@@ -87,21 +93,22 @@ func (e *Engine) runShowConstraints(ctx context.Context, proj *ir.ShowProjection
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	src := e.constraintReg.ListConstraintRows() // [name, type, label, property]
+	src := e.constraintReg.ListConstraintRows() // [name, type, label, property, propertyType]
 	rows := make([]exec.Row, 0, len(src))
 	for _, r := range src {
-		// ListConstraintRows guarantees a four-element [name, type, label,
-		// property] row; guard defensively so a future shape change fails a test
-		// rather than panicking a live query.
-		if len(r) != 4 {
+		// ListConstraintRows guarantees a five-element [name, type, label,
+		// property, propertyType] row; guard defensively so a future shape
+		// change fails a test rather than panicking a live query.
+		if len(r) != 5 {
 			continue
 		}
 		rows = append(rows, exec.Row{
 			r[0], // name
-			r[1], // type: "UNIQUE" | "NOT_NULL"
+			r[1], // type: "UNIQUE" | "NOT_NULL" | "PROPERTY_TYPE"
 			expr.StringValue(showEntityTypeNode),
 			expr.ListValue{r[2]}, // labelsOrTypes
 			expr.ListValue{r[3]}, // properties
+			r[4],                 // propertyType: the declared type, or null (rmp #2202)
 		})
 	}
 	return e.newShowResult(ctx, ir.ShowConstraintColumns, rows, proj, params)
@@ -129,18 +136,28 @@ func (e *Engine) runShowIndexes(ctx context.Context, proj *ir.ShowProjection, pa
 		// index-def registry at CREATE INDEX). A UNIQUE-constraint backing index
 		// is listed (matching db.indexes()) but is not in that registry, so its
 		// label/property are reported as empty lists rather than fabricated.
-		labels, props := expr.ListValue{}, expr.ListValue{}
+		var labels, props expr.Value = expr.ListValue{}, expr.ListValue{}
+		entity := showEntityTypeNode
 		if name, ok := nameVal.(expr.StringValue); ok {
-			if label, prop, found := e.indexDefReg.labelProp(string(name)); found {
+			if label, prop, rel, found := e.indexDefReg.describe(string(name)); found {
 				labels = expr.ListValue{expr.StringValue(label)}
 				props = expr.ListValue{expr.StringValue(prop)}
+				if rel != 0 {
+					// A relationship index (rmp #2166): labelsOrTypes holds the
+					// relationship type; a LOOKUP index covers every type and every
+					// property, so both columns are null, as Neo4j reports them.
+					entity = showEntityTypeRelationship
+					if rel == relprop.KindLookup {
+						labels, props = expr.Null, expr.Null
+					}
+				}
 			}
 		}
 		rows = append(rows, exec.Row{
 			nameVal, // name
 			expr.StringValue(showIndexStateOnline),
-			typeVal, // type: "hash" | "btree"
-			expr.StringValue(showEntityTypeNode),
+			typeVal, // type: "hash" | "btree" | "lookup" | "bsi"
+			expr.StringValue(entity),
 			labels,
 			props,
 		})
@@ -185,12 +202,14 @@ func (e *Engine) applyShowProjection(cols []string, rows []exec.Row, proj *ir.Sh
 
 	outCols := showOutputColumns(proj)
 	out := make([]exec.Row, 0, len(rows))
-	// A per-row scope map reused across rows: it is fully overwritten each
-	// iteration and only read (never retained) by expr.Eval.
-	scope := make(expr.RowContext, len(proj.Project))
+	// A per-row scope reused across rows: it is fully overwritten each
+	// iteration and only read (never retained) by expr.Eval. The names are
+	// projection outputs no plan layout describes, so they live in the
+	// context's overflow map.
+	scope := expr.RowContextOf(make(map[string]expr.Value, len(proj.Project)))
 	for _, row := range rows {
 		for i, p := range proj.Project {
-			scope[p.Output] = row[srcIdx[i]]
+			scope.Set(p.Output, row[srcIdx[i]])
 		}
 		if proj.Where != nil {
 			v, err := expr.Eval(proj.Where, scope, params, e.reg)

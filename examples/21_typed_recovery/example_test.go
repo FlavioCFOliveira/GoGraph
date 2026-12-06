@@ -28,8 +28,8 @@ func TestRun(t *testing.T) {
 		"recovered.nodes":            "256",
 		"recovered.edges":            "1139",
 		"recovered.label_records":    "1395",
-		"recovered.property_records": "4185", // 256*3 node props + 1139*3 edge props
-		"recovered.schema_version":   "v5",   // snapshot.ManifestVersion, stamped on every manifest
+		"recovered.property_records": "768",  // properties.bin: 256*3 node props; the 1139*3 edge props are in edgehandles.bin (v6)
+		"recovered.schema_version":   "v6",   // snapshot.ManifestVersion, stamped on every manifest
 		"weights.verified":           "1139", // every recovered edge checked
 		"weights.bit_exact":          "true", // float64 weights survived bit-for-bit
 	}
@@ -81,8 +81,8 @@ func TestRunBitExactScaled(t *testing.T) {
 		t.Errorf("weights.verified (%s) != recovered.edges (%s)",
 			facts["weights.verified"], facts["recovered.edges"])
 	}
-	if facts["recovered.schema_version"] != "v5" {
-		t.Errorf("recovered.schema_version = %q, want v5", facts["recovered.schema_version"])
+	if facts["recovered.schema_version"] != "v6" {
+		t.Errorf("recovered.schema_version = %q, want v6", facts["recovered.schema_version"])
 	}
 }
 

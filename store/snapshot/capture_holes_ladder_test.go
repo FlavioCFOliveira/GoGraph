@@ -73,11 +73,11 @@ func TestCapture_ConcurrentInternCommitAbort_Ladder(t *testing.T) {
 				if err != nil {
 					t.Fatalf("capture %d: %v", c, err)
 				}
-				rb, err := ReadMapperString(bytes.NewReader(capt.mapper.bytes))
+				rb, err := ReadMapperString(bytes.NewReader(capt.mapper.joined()))
 				if err != nil {
 					t.Fatalf("capture %d: ReadMapperString: %v", c, err)
 				}
-				next, err := ReadNodeIDs(bytes.NewReader(capt.nodeIDs.bytes))
+				next, err := ReadNodeIDs(bytes.NewReader(capt.nodeIDs.joined()))
 				if err != nil {
 					t.Fatalf("capture %d: ReadNodeIDs: %v", c, err)
 				}

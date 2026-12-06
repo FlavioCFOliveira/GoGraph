@@ -27,7 +27,7 @@ func BenchmarkEvalWithBindingFree(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if _, err := EvalWith(ctx, e, nil, nil, reg, nil, nil); err != nil {
+		if _, err := EvalWith(ctx, e, RowContext{}, nil, reg, nil, nil); err != nil {
 			b.Fatal(err)
 		}
 	}

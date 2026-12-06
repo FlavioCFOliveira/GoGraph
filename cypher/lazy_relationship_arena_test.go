@@ -42,29 +42,29 @@ func TestBorrowLazyRelDistinctSlotsAndFullRebind(t *testing.T) {
 	res := lazyRelResolver{}
 	srcA := expr.RelSource{StartKey: "a", EndKey: "b", Handle: 7, ByHandle: true}
 	srcB := expr.RelSource{StartKey: "b", EndKey: "c"}
-	v1 := p.borrowLazyRel(7, 10, 11, "R1", srcA, res)
-	v2 := p.borrowLazyRel(8, 20, 21, "R2", srcB, res)
+	v1 := p.borrowLazyRel(7, "R1", srcA, res)
+	v2 := p.borrowLazyRel(8, "R2", srcB, res)
 	if v1 == v2 {
 		t.Fatal("two bindings of one row share one arena slot")
 	}
-	if want := expr.NewLazyRelationshipValue(7, 10, 11, "R1", srcA, res); !reflect.DeepEqual(*v1, *want) {
+	if want := expr.NewLazyRelationshipValue(7, "R1", srcA, res); !reflect.DeepEqual(*v1, *want) {
 		t.Fatalf("first slot = %+v, want %+v", *v1, *want)
 	}
-	if want := expr.NewLazyRelationshipValue(8, 20, 21, "R2", srcB, res); !reflect.DeepEqual(*v2, *want) {
+	if want := expr.NewLazyRelationshipValue(8, "R2", srcB, res); !reflect.DeepEqual(*v2, *want) {
 		t.Fatalf("second slot = %+v, want %+v", *v2, *want)
 	}
 
 	// The next row: the cursor resets and the first slot is rebound with values
 	// that differ in every field, including a nil resolver and a zero source.
 	p.used, p.relUsed = 0, 0
-	v3 := p.borrowLazyRel(9, 30, 31, "R3", expr.RelSource{}, nil)
+	v3 := p.borrowLazyRel(9, "R3", expr.RelSource{}, nil)
 	// v1 may point into a backing array the second borrow's append outgrew; it
 	// stays a valid, unmodified value (checked above, after that append), but the
 	// slot reused from now on is the arena's current first element.
 	if v3 != &p.rels[0] {
 		t.Fatal("the cursor reset did not reuse the first slot; the arena is not being reused")
 	}
-	if want := expr.NewLazyRelationshipValue(9, 30, 31, "R3", expr.RelSource{}, nil); !reflect.DeepEqual(*v3, *want) {
+	if want := expr.NewLazyRelationshipValue(9, "R3", expr.RelSource{}, nil); !reflect.DeepEqual(*v3, *want) {
 		t.Fatalf("rebound slot = %+v, want %+v: a field of the previous row survived", *v3, *want)
 	}
 	if got := v3.Property("w"); !expr.IsNull(got) {
@@ -119,7 +119,7 @@ func TestBuildRelationshipValueFromRowUsesTheArena(t *testing.T) {
 						t.Fatalf("r.%s: arena value %v, fresh value %v", k, a, b)
 					}
 				}
-				if lazy.ID() != fl.ID() || lazy.StartID() != fl.StartID() || lazy.EndID() != fl.EndID() || lazy.RelType() != fl.RelType() {
+				if lazy.ID() != fl.ID() || lazy.RelType() != fl.RelType() {
 					t.Fatalf("identity differs: arena %+v, fresh %+v", *lazy, *fl)
 				}
 			}

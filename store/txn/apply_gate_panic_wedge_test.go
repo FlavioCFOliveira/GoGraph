@@ -279,8 +279,21 @@ func assertCommitCompletes(t *testing.T, s *txn.Store[string, int64], src, dst, 
 type recordingBackend struct{ events []string }
 
 func (b *recordingBackend) IncCounter(name string, _ uint64) {
+	if isPoolMissCounter(name) {
+		return
+	}
 	b.events = append(b.events, "counter:"+name)
 }
+
+// isPoolMissCounter reports whether name is a sync.Pool miss counter
+// (`<area>.pool.<name>.new`, rmp #3183). Both backends of the sweep ignore
+// it: a miss fires only when the pool holds nothing, which depends on garbage
+// collection and, under -race, on sync.Pool's random drops, so its position in
+// the event sequence cannot be enumerated deterministically. Leaving it out
+// loses no injection instant: each `.new` is emitted immediately after its
+// pool's `.get`, with no state change between them, so the `.get` injection
+// already covers that instant.
+func isPoolMissCounter(name string) bool { return strings.HasSuffix(name, ".new") }
 
 func (b *recordingBackend) ObserveLatency(name string, _ time.Duration) {
 	b.events = append(b.events, "latency:"+name)
@@ -310,7 +323,12 @@ func (b *panicAtNthBackend) hit(kind, name string) {
 	b.seen++
 }
 
-func (b *panicAtNthBackend) IncCounter(name string, _ uint64) { b.hit("counter", name) }
+func (b *panicAtNthBackend) IncCounter(name string, _ uint64) {
+	if isPoolMissCounter(name) {
+		return
+	}
+	b.hit("counter", name)
+}
 
 func (b *panicAtNthBackend) ObserveLatency(name string, _ time.Duration) { b.hit("latency", name) }
 
@@ -340,13 +358,13 @@ func (b *panicAtNthBackend) SetGauge(name string, _ float64) { b.hit("gauge", na
 // commit's writer release. The `finished` flag is observable from outside —
 // Rollback returns ErrTxFinished once it is set — and the sweep reads it at every
 // injection point. It flips at wal.SyncGroup.leader, which appendOnly does not
-// emit: it is emitted by the caller, after appendOnly has returned. So no metrics
-// site — the module's entire embedder-reachable injection surface — lands inside
-// that window. The only statement that executes there is appendOnly's own
-// `defer putEncodeScratch(scratch)`, which resets a slice header and calls
-// sync.Pool.Put, neither of which can panic. The window is unreachable; it is
-// nonetheless CLOSED structurally, because [Tx.finishCommit] is deferred before
-// the mint and therefore covers every instant inside appendOnly.
+// emit: it is emitted by the caller, after appendOnly has returned. Since rmp
+// #3183 one metrics site does land inside that window: appendOnly's own
+// `defer putEncodeScratch(scratch)` emits store.pool.encode_scratch.put before
+// its sync.Pool.Put. The sweep enumerates and injects at that site like any
+// other, and it reads finishedAtPanic=true there without wedging the store,
+// because the window is CLOSED structurally: [Tx.finishCommit] is deferred
+// before the mint and therefore covers every instant inside appendOnly.
 //
 // It installs the process-wide metrics backend, so it must NOT run in parallel.
 func TestApplyGate_NoCommitPathPanicSiteWedgesTheStore(t *testing.T) {

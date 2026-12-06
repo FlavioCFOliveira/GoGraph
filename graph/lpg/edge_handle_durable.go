@@ -42,7 +42,10 @@ package lpg
 // walk the whole adjacency without a global barrier).
 
 import (
+	"math"
+
 	"github.com/FlavioCFOliveira/GoGraph/graph"
+	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 )
 
@@ -123,6 +126,9 @@ func (g *Graph[N, W]) HasEdgeHandleAsOf(src, dst N, handle uint64, s *Snapshot) 
 // uncommitted entry, refuse it with a [*mvcc.Conflict] that dooms that
 // transaction instead.
 func (g *Graph[N, W]) AddEdgeHIfAbsent(src, dst N, w W, handle uint64) (inserted bool, err error) {
+	if err := g.refuseIndexedRawEdgeWrite(); err != nil {
+		return false, err
+	}
 	err = g.direct(func(tx *writeCtx) error {
 		var e error
 		inserted, e = g.addEdgeHIfAbsentInfo(src, dst, w, handle, tx)
@@ -397,11 +403,12 @@ func (g *Graph[N, W]) EdgeLabelsByHandleIDAsOf(srcID, dstID graph.NodeID, handle
 	return out
 }
 
-// EdgePropertiesByHandleID returns the property map recorded for the edge
-// identified by `handle` on the directed (srcID, dstID) NodeID pair. It is
-// the NodeID-keyed dual of [Graph.EdgePropertiesByHandle] used by the
-// snapshot writer. Returns nil when handle is 0, the handle was never
-// written, or no handle store exists for the pair.
+// EdgePropertiesByHandleID returns the property map of the edge identified by
+// `handle` on the directed (srcID, dstID) NodeID pair: the cells of its
+// adjacency slot (rmp #3137). It is the NodeID-keyed dual of
+// [Graph.EdgePropertiesByHandle] used by the snapshot writer. Returns nil when
+// handle is 0, no slot of srcID towards dstID carries handle, or the
+// relationship carries no property.
 //
 // EdgePropertiesByHandleID is safe for concurrent use.
 //
@@ -419,27 +426,16 @@ func (g *Graph[N, W]) EdgePropertiesByHandleID(srcID, dstID graph.NodeID, handle
 //
 // Safe for concurrent use.
 func (g *Graph[N, W]) EdgePropertiesByHandleIDAsOf(srcID, dstID graph.NodeID, handle uint64, snap *Snapshot) map[string]PropertyValue {
-	if handle == 0 {
-		return nil
-	}
-	k := edgeKey{src: srcID, dst: dstID}
-	sh := g.edgeHandlePropShardFor(k)
-	sh.mu.Lock()
-	defer sh.mu.Unlock()
-	// Inline for the reason given on [Graph.EdgeLabelsByHandleIDAsOf].
-	im := sh.m[k]
-	bag, ok := im.get(handle)
-	if snap != nil && !sh.v.empty() {
-		bag, ok = sh.v.asOfSnap(edgeHandleKey{pair: k, handle: handle}, bag, ok, snap, snap.startTS, snap.txID)
-	}
-	if !ok {
-		return nil
-	}
-	out := make(map[string]PropertyValue, bag.len())
-	bag.forEach(func(pid PropertyKeyID, v PropertyValue) {
-		if name, ok := g.pkeys.Resolve(pid); ok {
-			out[name] = v
+	var out map[string]PropertyValue
+	g.forEachEdgePropertyByHandleIDAsOf(srcID, dstID, handle, snap, func(pid PropertyKeyID, v PropertyValue) {
+		name, ok := g.pkeys.Resolve(pid)
+		if !ok {
+			return
 		}
+		if out == nil {
+			out = make(map[string]PropertyValue, 4)
+		}
+		out[name] = v
 	})
 	return out
 }
@@ -448,17 +444,16 @@ func (g *Graph[N, W]) EdgePropertiesByHandleIDAsOf(srcID, dstID graph.NodeID, ha
 // identified by handle on the directed (srcID, dstID) NodeID pair, as the
 // instance stood at snap. A nil snapshot reads the current value. The boolean
 // reports whether the instance carries that key at all; it is false when handle
-// is 0, the key name was never interned, the handle was never written, or the
-// instance's bag has no record for the key.
+// is 0, the key name was never interned, no slot carries handle, or the slot
+// carries no value for the key.
 //
 // It is the SINGLE-KEY dual of [Graph.EdgePropertiesByHandleIDAsOf] and returns
 // exactly the PropertyValue that map would hold under key: the two read the same
-// shard, resolve the same instance bag through the same snapshot reconstruction,
-// and differ only in that this one asks the bag for one record instead of
-// enumerating them all. The map builder drops a record whose PropertyKeyID does
-// not resolve to a name; this one starts from the name and fails when it is not
-// interned, which is the same set of keys viewed from the other side of the
-// registry. It exists so a caller that needs ONE property of a bound parallel
+// cell of the same slot of the same entry version, and differ only in that this
+// one reads one cell instead of enumerating the slot. The map builder drops a
+// cell whose PropertyKeyID does not resolve to a name; this one starts from the
+// name and fails when it is not interned, which is the same set of keys viewed
+// from the other side of the registry. It exists so a caller that needs ONE property of a bound parallel
 // instance does not allocate the whole map to read one cell (rmp #2388).
 //
 // EdgePropertyByHandleIDAsOf is safe for concurrent use.
@@ -470,20 +465,70 @@ func (g *Graph[N, W]) EdgePropertyByHandleIDAsOf(srcID, dstID graph.NodeID, hand
 	if !known {
 		return PropertyValue{}, false
 	}
-	k := edgeKey{src: srcID, dst: dstID}
-	sh := g.edgeHandlePropShardFor(k)
-	sh.mu.Lock()
-	defer sh.mu.Unlock()
-	// Inline for the reason given on [Graph.EdgeLabelsByHandleIDAsOf].
-	im := sh.m[k]
-	bag, ok := im.get(handle)
-	if snap != nil && !sh.v.empty() {
-		bag, ok = sh.v.asOfSnap(edgeHandleKey{pair: k, handle: handle}, bag, ok, snap, snap.startTS, snap.txID)
+	// The body of handleCellSlot and edgePropCols.get, written out: this is
+	// the per-relationship read of every Cypher `r.k`, and the two calls cost
+	// a fifth of it (rmp #3137, BenchmarkEdgePropertyByHandle).
+	var v adjlist.EntryView[W]
+	if snap == nil {
+		v = g.adj.LoadEntryView(srcID) // the stored entry; see [Graph.EntryViewAsOf]
+	} else {
+		v = g.EntryViewAsOf(srcID, snap)
 	}
-	if !ok {
+	b := asEdgePropCols(v.Aux)
+	hs := v.Handles
+	if b == nil || len(hs) != len(v.Neighbours) {
 		return PropertyValue{}, false
 	}
-	return bag.get(pid)
+	slot := -1
+	if len(hs) < handleIndexMinDegree {
+		for i, x := range hs {
+			if x == handle {
+				slot = i
+				break
+			}
+		}
+	} else {
+		slot = slotOfHandle(b, hs, handle)
+	}
+	if slot < 0 || v.Neighbours[slot] != dstID || slot >= b.length {
+		return PropertyValue{}, false
+	}
+	var tmp edgePropColumn
+	for i := range b.cols {
+		c := &b.cols[i]
+		if c.key != pid {
+			continue
+		}
+		// An unshared dense column of a scalar kind is read in place: the
+		// slotValue -> backingIndex -> slotValid chain is not inlined, and on a
+		// degree-16 read it cost a sixth of the read (rmp #3138). The test is
+		// slotValid's dense arm; every other shape takes the general path.
+		if (i >= maxSharedCols || b.shr&(1<<uint(i)) == 0) && !c.sparse && slot < c.length && c.denseValid(slot) {
+			switch c.kind {
+			case PropInt64:
+				return Int64Value(int64(cellAt[uint64](c, slot))), true
+			case PropFloat64:
+				return Float64Value(math.Float64frombits(cellAt[uint64](c, slot))), true
+			case PropString:
+				return StringValue(cellAt[string](c, slot)), true
+			}
+		}
+		if pv, ok := b.colAt(i, &tmp).slotValue(slot); ok {
+			return pv, true
+		}
+	}
+	return PropertyValue{}, false
+}
+
+// denseValid is the validity test of a DENSE column's in-range slot, the
+// dense arm of [edgePropColumn.slotValid], small enough to inline: an omitted
+// bitmap means every slot is present.
+func (col *edgePropColumn) denseValid(slot int) bool {
+	if col.valid == nil {
+		return true
+	}
+	w := slot >> 6
+	return w < len(col.valid) && col.valid[w]&(1<<(uint(slot)&63)) != 0
 }
 
 // SetEdgeLabelByHandleID attaches `name` to the edge identified by `handle`
@@ -491,7 +536,9 @@ func (g *Graph[N, W]) EdgePropertyByHandleIDAsOf(srcID, dstID graph.NodeID, hand
 // than natural key. It is the NodeID-keyed dual of
 // [Graph.SetEdgeLabelByHandle] used by the snapshot/WAL recovery path,
 // which has already restored the mapper by NodeID and must not pay a
-// Resolve→Lookup round trip. No-op when handle is 0.
+// Resolve→Lookup round trip. It refuses with an error wrapping
+// [ErrEdgeHandleNotFound], changing nothing, when no slot of srcID towards
+// dstID carries handle (handle 0 included).
 //
 // SetEdgeLabelByHandleID is safe for concurrent use.
 //
@@ -504,6 +551,9 @@ func (g *Graph[N, W]) EdgePropertyByHandleIDAsOf(srcID, dstID graph.NodeID, hand
 // transaction holds an uncommitted write on the instance's per-handle types. The refusal is retryable. See
 // [ErrDirectWriteConflict].
 func (g *Graph[N, W]) SetEdgeLabelByHandleID(srcID, dstID graph.NodeID, handle uint64, name string) error {
+	if err := g.refuseIndexedRawEdgeWrite(); err != nil {
+		return err
+	}
 	if err := CheckToken("relationship type", name); err != nil {
 		return err
 	}
@@ -518,6 +568,17 @@ func (g *Graph[N, W]) setEdgeLabelByHandleIDInfo(srcID, dstID graph.NodeID, hand
 	if err := CheckToken("relationship type", name); err != nil {
 		return err
 	}
+	if err := g.requireEdgeSlot(srcID, dstID, handle, tx); err != nil {
+		return err
+	}
+	return g.setEdgeLabelByHandleIDRaw(srcID, dstID, handle, name, tx)
+}
+
+// setEdgeLabelByHandleIDRaw is [Graph.setEdgeLabelByHandleIDInfo] without the
+// slot test. The snapshot restore ([Graph.restoreEdgeHandle]) applies its label
+// records through it, so a record whose handle names no slot loads as it did
+// before rmp #3137 refused such a live write.
+func (g *Graph[N, W]) setEdgeLabelByHandleIDRaw(srcID, dstID graph.NodeID, handle uint64, name string, tx *writeCtx) error {
 	if handle == 0 {
 		return nil
 	}
@@ -556,7 +617,9 @@ func (g *Graph[N, W]) setEdgeLabelByHandleIDInfo(srcID, dstID graph.NodeID, hand
 // SetEdgePropertyByHandleID records key=value on the edge identified by
 // `handle` on the directed (srcID, dstID) NodeID pair. It is the
 // NodeID-keyed dual of [Graph.SetEdgePropertyByHandle] used by the
-// snapshot/WAL recovery path. No-op when handle is 0.
+// snapshot/WAL recovery path. It refuses with an error wrapping
+// [ErrEdgeHandleNotFound], changing nothing, when no slot of srcID towards
+// dstID carries handle (handle 0 included).
 //
 // This method is intentionally called only by the snapshot/WAL recovery
 // path and bypasses the SchemaValidator: values replayed here were
@@ -571,9 +634,12 @@ func (g *Graph[N, W]) setEdgeLabelByHandleIDInfo(srcID, dstID graph.NodeID, hand
 //
 // It runs as a single-operation transaction (rmp #2947): it refuses with an
 // error wrapping [ErrDirectWriteConflict], and changes nothing, while another
-// transaction holds an uncommitted write on the instance's per-handle properties. The refusal is retryable. See
-// [ErrDirectWriteConflict].
+// transaction holds an uncommitted write on srcID's adjacency entry. The
+// refusal is retryable. See [ErrDirectWriteConflict].
 func (g *Graph[N, W]) SetEdgePropertyByHandleID(srcID, dstID graph.NodeID, handle uint64, key string, value PropertyValue) error {
+	if err := g.refuseIndexedRawEdgeWrite(); err != nil {
+		return err
+	}
 	if err := CheckToken("property key", key); err != nil {
 		return err
 	}
@@ -588,43 +654,19 @@ func (g *Graph[N, W]) setEdgePropertyByHandleIDInfo(srcID, dstID graph.NodeID, h
 	if err := CheckToken("property key", key); err != nil {
 		return err
 	}
-	if handle == 0 {
-		return nil
-	}
-	pid := g.pkeys.intern(key)
-	k := edgeKey{src: srcID, dst: dstID}
-	// Latch BEFORE the lock; see [Graph.anyHandleProp] and the sibling comment
-	// in setEdgePropertyByHandleInfo. This is the recovery/snapshot-replay
-	// writer, so it is also the path that must re-latch a graph rebuilt from
-	// durable state — a restored by-handle property is a written one.
-	g.anyHandleProp.Store(true)
-	sh := g.edgeHandlePropShardFor(k)
-	sh.mu.Lock()
-	defer sh.mu.Unlock()
-	if sh.m == nil {
-		sh.m = make(map[edgeKey]instMap[uint64, propBag])
-	}
-	// Both tiers are held BY VALUE; each write-back is load-bearing.
-	im := sh.m[k]
-	bag, _ := im.get(handle)
-	if !g.pushHandlePropVersion(sh, k, handle, tx) {
-		return nil
-	}
-	bag.set(pid, value)
-	im.set(handle, bag)
-	sh.m[k] = im
-	return nil
+	return g.setEdgePropertyBySlot(srcID, dstID, handle, g.pkeys.intern(key), value, tx)
 }
 
-// DelEdgePropertyByHandleID removes exactly key from the property bag of the
-// edge identified by `handle` on the directed (srcID, dstID) NodeID pair. It
+// DelEdgePropertyByHandleID removes exactly key from the edge identified by
+// `handle` on the directed (srcID, dstID) NodeID pair: the cell of its
+// adjacency slot. It
 // is the NodeID-keyed dual of [Graph.DelEdgePropertyByHandle], provided for
 // parity with the other durable NodeID-keyed setters; the WAL recovery path
 // itself uses the natural-key [Graph.DelEdgePropertyByHandle] because its
-// endpoints are codec-decoded natural keys at replay time. No-op when handle
-// is 0, when the key was never interned, when no handle store exists for the
-// pair, or when the handle never carried key. Empties are pruned exactly as
-// [Graph.DelEdgePropertyByHandle] prunes them.
+// endpoints are codec-decoded natural keys at replay time. It is a no-op when
+// the relationship does not carry key, and refuses with an error wrapping
+// [ErrEdgeHandleNotFound], changing nothing, when no slot of srcID towards
+// dstID carries handle (handle 0 included).
 //
 // DelEdgePropertyByHandleID is safe for concurrent use.
 //
@@ -635,54 +677,36 @@ func (g *Graph[N, W]) setEdgePropertyByHandleIDInfo(srcID, dstID graph.NodeID, h
 //
 // It runs as a single-operation transaction (rmp #2947): it refuses with an
 // error wrapping [ErrDirectWriteConflict], and changes nothing, while another
-// transaction holds an uncommitted write on the instance's per-handle properties. The refusal is retryable. See
-// [ErrDirectWriteConflict].
+// transaction holds an uncommitted write on srcID's adjacency entry. The
+// refusal is retryable. See [ErrDirectWriteConflict].
 func (g *Graph[N, W]) DelEdgePropertyByHandleID(srcID, dstID graph.NodeID, handle uint64, key string) error {
+	if err := g.refuseIndexedRawEdgeWrite(); err != nil {
+		return err
+	}
 	if err := CheckToken("property key", key); err != nil {
 		return err
 	}
 	return g.direct(func(tx *writeCtx) error {
-		g.delEdgePropertyByHandleIDInfo(srcID, dstID, handle, key, tx)
-		return nil
+		return g.delEdgePropertyByHandleIDInfo(srcID, dstID, handle, key, tx)
 	})
 }
 
 // delEdgePropertyByHandleIDInfo is [Graph.DelEdgePropertyByHandleID] inside write transaction tx; tx is
 // nil only on a graph whose versioning substrate is disarmed. See [writeCtx].
-func (g *Graph[N, W]) delEdgePropertyByHandleIDInfo(srcID, dstID graph.NodeID, handle uint64, key string, tx *writeCtx) {
-	if handle == 0 {
-		return
+//
+// It returns an error wrapping [ErrEdgeHandleNotFound], before any state
+// changes, when no slot carries handle, and nil otherwise: a conflict refusal
+// is recorded on tx.
+func (g *Graph[N, W]) delEdgePropertyByHandleIDInfo(srcID, dstID graph.NodeID, handle uint64, key string, tx *writeCtx) error {
+	if err := g.requireEdgeSlot(srcID, dstID, handle, tx); err != nil {
+		return err
 	}
 	pid, ok := g.pkeys.Lookup(key)
 	if !ok {
-		return
+		// The key was never interned, so the slot cannot carry it.
+		return nil
 	}
-	k := edgeKey{src: srcID, dst: dstID}
-	sh := g.edgeHandlePropShardFor(k)
-	sh.mu.Lock()
-	defer sh.mu.Unlock()
-	// A missing map entry reads as the zero instMap, whose get reports no record.
-	im := sh.m[k]
-	bag, ok := im.get(handle)
-	if !ok {
-		// No bag to change is still a write to conflict-test (rmp #2943).
-		g.checkHandlePropConflict(sh, k, handle, tx)
-		return
-	}
-	if !g.pushHandlePropVersion(sh, k, handle, tx) {
-		return
-	}
-	if bag.del(pid) {
-		im.del(handle)
-		if im.len() == 0 {
-			delete(sh.m, k)
-		} else {
-			sh.m[k] = im
-		}
-		return
-	}
-	im.set(handle, bag)
-	sh.m[k] = im
+	return g.delEdgePropertyBySlot(srcID, dstID, handle, pid, tx)
 }
 
 // WalkEdgeHandlesAsOf is [Graph.WalkEdgeHandles] resolving every node's adjacency AS

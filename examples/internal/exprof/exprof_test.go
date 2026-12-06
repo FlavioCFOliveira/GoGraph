@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // These tests must not run in parallel with one another: the CPU profiler and
@@ -412,8 +413,15 @@ func TestBind(t *testing.T) {
 // than a sustained load — because the oracle needs only that the profiles are
 // non-empty, and this package sits in the short layer where every second is
 // charged to the gate.
+//
+// The spinning goroutines alone only make contention LIKELY: when the OS starves
+// the process of threads (a full -p=N suite) or GOMAXPROCS is 1, they run back
+// to back, no waiter ever parks, and the mutex profile is legitimately empty
+// (rmp #3162: 10 of 10 runs at GOMAXPROCS=1). parkOneWaiter therefore adds one
+// contention event that does not depend on scheduling.
 func contendMutex(t *testing.T) {
 	t.Helper()
+	parkOneWaiter(t)
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	for range 4 {
@@ -434,6 +442,76 @@ func contendMutex(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+// parkOneWaiter produces exactly the event the mutex profile records — an
+// Unlock that wakes a goroutine parked in sync.Mutex.Lock — independently of
+// scheduling. It holds a mutex, starts a goroutine that locks it, waits until
+// the runtime reports that goroutine parked with the "sync.Mutex.Lock" wait
+// reason (so it has left the spin phase and entered semacquire), and only then
+// unlocks. With a mutex fraction of 1 the runtime records every such wake-up
+// (runtime.mutexevent), and the waiter's park is also a blocking event, so both
+// profiles gain a sample. With the rates off it records nothing, which is what
+// TestContentionInertByDefault and the post-Finish block check rely on.
+func parkOneWaiter(t *testing.T) {
+	t.Helper()
+	var mu sync.Mutex
+	mu.Lock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		mu.Lock()
+		defer mu.Unlock()
+	}()
+	buf := make([]byte, 64<<10)
+	for deadline := time.Now().Add(10 * time.Second); ; runtime.Gosched() {
+		n := runtime.Stack(buf, true)
+		if n == len(buf) {
+			buf = make([]byte, 2*len(buf))
+			continue
+		}
+		if bytes.Contains(buf[:n], []byte("[sync.Mutex.Lock")) {
+			break
+		}
+		if time.Now().After(deadline) {
+			mu.Unlock()
+			<-done
+			t.Fatal("the waiter never parked in sync.Mutex.Lock")
+		}
+	}
+	mu.Unlock()
+	<-done
+}
+
+// TestContendMutexContendsOnOneProc guards the helper the contention tests rest
+// on (rmp #3162): at GOMAXPROCS=1 the spinning goroutines run back to back and
+// never contend, which emptied mutex.pprof in a loaded full-suite run. The
+// helper must still add a mutex-profile event there. Without parkOneWaiter this
+// test fails 10 of 10 runs.
+func TestContendMutexContendsOnOneProc(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	defer runtime.SetMutexProfileFraction(runtime.SetMutexProfileFraction(1))
+	before := mutexEvents()
+	contendMutex(t)
+	if after := mutexEvents(); after <= before {
+		t.Fatalf("contendMutex added no mutex-profile event at GOMAXPROCS=1 (%d before, %d after)", before, after)
+	}
+}
+
+// mutexEvents is the total event count the mutex profile holds.
+func mutexEvents() int64 {
+	n, _ := runtime.MutexProfile(nil)
+	recs := make([]runtime.BlockProfileRecord, n+16)
+	n, ok := runtime.MutexProfile(recs)
+	for !ok {
+		recs = make([]runtime.BlockProfileRecord, 2*len(recs))
+		n, ok = runtime.MutexProfile(recs)
+	}
+	var total int64
+	for i := range recs[:n] {
+		total += recs[i].Count
+	}
+	return total
 }
 
 // sampleCount decodes a protobuf pprof artefact and returns the number of

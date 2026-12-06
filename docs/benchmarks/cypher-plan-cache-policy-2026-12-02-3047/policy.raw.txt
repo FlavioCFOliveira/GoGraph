@@ -1,0 +1,82 @@
+goos: darwin
+goarch: arm64
+pkg: github.com/FlavioCFOliveira/GoGraph/cypher
+cpu: Apple M4
+BenchmarkPlanCachePolicyHitRate/workload=zipf1.1/policy=lru-10         	      80	  14362048 ns/op	        69.61 hit%	 4436422 B/op	  121651 allocs/op
+BenchmarkPlanCachePolicyHitRate/workload=zipf1.1/policy=lru-10         	      81	  14381365 ns/op	        69.60 hit%	 4437468 B/op	  121682 allocs/op
+BenchmarkPlanCachePolicyHitRate/workload=zipf1.1/policy=lru-10         	      85	  14412865 ns/op	        69.61 hit%	 4436486 B/op	  121655 allocs/op
+BenchmarkPlanCachePolicyHitRate/workload=zipf1.1/policy=lru-10         	      84	  14371647 ns/op	        69.61 hit%	 4436359 B/op	  121651 allocs/op
+BenchmarkPlanCachePolicyHitRate/workload=zipf1.1/policy=lru-10         	      84	  14323486 ns/op	        69.60 hit%	 4436826 B/op	  121664 allocs/op
+BenchmarkPlanCachePolicyHitRate/workload=zipf1.1/policy=s3fifo-10      	      66	  18123309 ns/op	        75.40 hit%	 6932958 B/op	  188438 allocs/op
+BenchmarkPlanCachePolicyHitRate/workload=zipf1.1/policy=s3fifo-10      	      66	  18128330 ns/op	        75.39 hit%	 6934425 B/op	  188478 allocs/op
+BenchmarkPlanCachePolicyHitRate/workload=zipf1.1/policy=s3fifo-10      	      67	  18180568 ns/op	        75.39 hit%	 6935333 B/op	  188502 allocs/op
+BenchmarkPlanCachePolicyHitRate/workload=zipf1.1/policy=s3fifo-10      	      68	  18112009 ns/op	        75.40 hit%	 6933607 B/op	  188456 allocs/op
+BenchmarkPlanCachePolicyHitRate/workload=zipf1.1/policy=s3fifo-10      	      68	  18092629 ns/op	        75.40 hit%	 6933240 B/op	  188447 allocs/op
+BenchmarkPlanCachePolicyHitRate/workload=zipf1.1/policy=wtinylfu-10    	      86	  14138274 ns/op	        74.77 hit%	 5335244 B/op	  109927 allocs/op
+BenchmarkPlanCachePolicyHitRate/workload=zipf1.1/policy=wtinylfu-10    	      82	  14186515 ns/op	        74.78 hit%	 5333601 B/op	  109893 allocs/op
+BenchmarkPlanCachePolicyHitRate/workload=zipf1.1/policy=wtinylfu-10    	      86	  14103221 ns/op	        74.77 hit%	 5332386 B/op	  109868 allocs/op
+BenchmarkPlanCachePolicyHitRate/workload=zipf1.1/policy=wtinylfu-10    	      85	  14104494 ns/op	        74.78 hit%	 5334691 B/op	  109916 allocs/op
+BenchmarkPlanCachePolicyHitRate/workload=zipf1.1/policy=wtinylfu-10    	      85	  14041539 ns/op	        74.79 hit%	 5331904 B/op	  109858 allocs/op
+BenchmarkPlanCachePolicyHitRate/workload=zipf1.1+oneshot25/policy=lru-10         	      60	  19666232 ns/op	        48.27 hit%	 7508882 B/op	  206999 allocs/op
+BenchmarkPlanCachePolicyHitRate/workload=zipf1.1+oneshot25/policy=lru-10         	      61	  19452038 ns/op	        48.27 hit%	 7509493 B/op	  207016 allocs/op
+BenchmarkPlanCachePolicyHitRate/workload=zipf1.1+oneshot25/policy=lru-10         	      62	  19415116 ns/op	        48.27 hit%	 7508667 B/op	  206993 allocs/op
+BenchmarkPlanCachePolicyHitRate/workload=zipf1.1+oneshot25/policy=lru-10         	      62	  19357472 ns/op	        48.27 hit%	 7508568 B/op	  206991 allocs/op
+BenchmarkPlanCachePolicyHitRate/workload=zipf1.1+oneshot25/policy=lru-10         	      63	  19482517 ns/op	        48.27 hit%	 7508409 B/op	  206986 allocs/op
+BenchmarkPlanCachePolicyHitRate/workload=zipf1.1+oneshot25/policy=s3fifo-10      	      43	  27812589 ns/op	        55.80 hit%	12731363 B/op	  350073 allocs/op
+BenchmarkPlanCachePolicyHitRate/workload=zipf1.1+oneshot25/policy=s3fifo-10      	      43	  27872184 ns/op	        55.80 hit%	12730799 B/op	  350056 allocs/op
+BenchmarkPlanCachePolicyHitRate/workload=zipf1.1+oneshot25/policy=s3fifo-10      	      43	  27868928 ns/op	        55.79 hit%	12732553 B/op	  350101 allocs/op
+BenchmarkPlanCachePolicyHitRate/workload=zipf1.1+oneshot25/policy=s3fifo-10      	      44	  27933181 ns/op	        55.79 hit%	12733460 B/op	  350131 allocs/op
+BenchmarkPlanCachePolicyHitRate/workload=zipf1.1+oneshot25/policy=s3fifo-10      	      43	  27879322 ns/op	        55.79 hit%	12731482 B/op	  350075 allocs/op
+BenchmarkPlanCachePolicyHitRate/workload=zipf1.1+oneshot25/policy=wtinylfu-10    	      67	  17702928 ns/op	        54.89 hit%	 9173766 B/op	  189897 allocs/op
+BenchmarkPlanCachePolicyHitRate/workload=zipf1.1+oneshot25/policy=wtinylfu-10    	      67	  17613811 ns/op	        54.89 hit%	 9173938 B/op	  189900 allocs/op
+BenchmarkPlanCachePolicyHitRate/workload=zipf1.1+oneshot25/policy=wtinylfu-10    	      69	  17815757 ns/op	        54.89 hit%	 9172481 B/op	  189870 allocs/op
+BenchmarkPlanCachePolicyHitRate/workload=zipf1.1+oneshot25/policy=wtinylfu-10    	      68	  17736737 ns/op	        54.90 hit%	 9170331 B/op	  189825 allocs/op
+BenchmarkPlanCachePolicyHitRate/workload=zipf1.1+oneshot25/policy=wtinylfu-10    	      69	  17519394 ns/op	        54.89 hit%	 9174268 B/op	  189907 allocs/op
+BenchmarkPlanCachePolicyContention/policy=lru/g=1-10                             	21473098	        54.11 ns/op	      10 B/op	       0 allocs/op
+BenchmarkPlanCachePolicyContention/policy=lru/g=1-10                             	22365908	        54.21 ns/op	      10 B/op	       0 allocs/op
+BenchmarkPlanCachePolicyContention/policy=lru/g=1-10                             	22054312	        54.42 ns/op	      10 B/op	       0 allocs/op
+BenchmarkPlanCachePolicyContention/policy=lru/g=1-10                             	22138450	        53.88 ns/op	      10 B/op	       0 allocs/op
+BenchmarkPlanCachePolicyContention/policy=lru/g=1-10                             	22060191	        54.02 ns/op	      10 B/op	       0 allocs/op
+BenchmarkPlanCachePolicyContention/policy=lru/g=8-10                             	22473768	        51.21 ns/op	      10 B/op	       0 allocs/op
+BenchmarkPlanCachePolicyContention/policy=lru/g=8-10                             	22701672	        48.68 ns/op	      10 B/op	       0 allocs/op
+BenchmarkPlanCachePolicyContention/policy=lru/g=8-10                             	24112827	        51.67 ns/op	      10 B/op	       0 allocs/op
+BenchmarkPlanCachePolicyContention/policy=lru/g=8-10                             	24577257	        56.30 ns/op	      10 B/op	       0 allocs/op
+BenchmarkPlanCachePolicyContention/policy=lru/g=8-10                             	22691404	        51.32 ns/op	      10 B/op	       0 allocs/op
+BenchmarkPlanCachePolicyContention/policy=lru/g=64-10                            	16932171	        70.56 ns/op	      10 B/op	       0 allocs/op
+BenchmarkPlanCachePolicyContention/policy=lru/g=64-10                            	16380985	        73.21 ns/op	      10 B/op	       0 allocs/op
+BenchmarkPlanCachePolicyContention/policy=lru/g=64-10                            	15920036	        70.88 ns/op	      10 B/op	       0 allocs/op
+BenchmarkPlanCachePolicyContention/policy=lru/g=64-10                            	16216352	        79.85 ns/op	      10 B/op	       0 allocs/op
+BenchmarkPlanCachePolicyContention/policy=lru/g=64-10                            	16011109	        76.89 ns/op	      10 B/op	       0 allocs/op
+BenchmarkPlanCachePolicyContention/policy=s3fifo/g=1-10                          	20055862	        59.51 ns/op	      15 B/op	       0 allocs/op
+BenchmarkPlanCachePolicyContention/policy=s3fifo/g=1-10                          	19886947	        58.93 ns/op	      15 B/op	       0 allocs/op
+BenchmarkPlanCachePolicyContention/policy=s3fifo/g=1-10                          	19905187	        60.03 ns/op	      15 B/op	       0 allocs/op
+BenchmarkPlanCachePolicyContention/policy=s3fifo/g=1-10                          	20302449	        58.98 ns/op	      15 B/op	       0 allocs/op
+BenchmarkPlanCachePolicyContention/policy=s3fifo/g=1-10                          	20172855	        59.28 ns/op	      15 B/op	       0 allocs/op
+BenchmarkPlanCachePolicyContention/policy=s3fifo/g=8-10                          	22506118	        50.68 ns/op	      15 B/op	       0 allocs/op
+BenchmarkPlanCachePolicyContention/policy=s3fifo/g=8-10                          	24212565	        50.08 ns/op	      15 B/op	       0 allocs/op
+BenchmarkPlanCachePolicyContention/policy=s3fifo/g=8-10                          	21390548	        51.21 ns/op	      15 B/op	       0 allocs/op
+BenchmarkPlanCachePolicyContention/policy=s3fifo/g=8-10                          	24466353	        49.02 ns/op	      15 B/op	       0 allocs/op
+BenchmarkPlanCachePolicyContention/policy=s3fifo/g=8-10                          	22419272	        50.11 ns/op	      15 B/op	       0 allocs/op
+BenchmarkPlanCachePolicyContention/policy=s3fifo/g=64-10                         	17414007	        72.03 ns/op	      15 B/op	       0 allocs/op
+BenchmarkPlanCachePolicyContention/policy=s3fifo/g=64-10                         	17139582	        67.89 ns/op	      15 B/op	       0 allocs/op
+BenchmarkPlanCachePolicyContention/policy=s3fifo/g=64-10                         	16703242	        70.30 ns/op	      15 B/op	       0 allocs/op
+BenchmarkPlanCachePolicyContention/policy=s3fifo/g=64-10                         	17199584	        70.31 ns/op	      15 B/op	       0 allocs/op
+BenchmarkPlanCachePolicyContention/policy=s3fifo/g=64-10                         	16509879	        73.08 ns/op	      15 B/op	       0 allocs/op
+BenchmarkPlanCachePolicyContention/policy=wtinylfu/g=1-10                        	20507372	        58.24 ns/op	      14 B/op	       0 allocs/op
+BenchmarkPlanCachePolicyContention/policy=wtinylfu/g=1-10                        	20244237	        58.70 ns/op	      14 B/op	       0 allocs/op
+BenchmarkPlanCachePolicyContention/policy=wtinylfu/g=1-10                        	20702772	        59.20 ns/op	      14 B/op	       0 allocs/op
+BenchmarkPlanCachePolicyContention/policy=wtinylfu/g=1-10                        	20487880	        58.91 ns/op	      14 B/op	       0 allocs/op
+BenchmarkPlanCachePolicyContention/policy=wtinylfu/g=1-10                        	20397625	        59.31 ns/op	      14 B/op	       0 allocs/op
+BenchmarkPlanCachePolicyContention/policy=wtinylfu/g=8-10                        	19031607	        70.02 ns/op	      13 B/op	       0 allocs/op
+BenchmarkPlanCachePolicyContention/policy=wtinylfu/g=8-10                        	17878336	        68.69 ns/op	      14 B/op	       0 allocs/op
+BenchmarkPlanCachePolicyContention/policy=wtinylfu/g=8-10                        	20857110	        60.66 ns/op	      14 B/op	       0 allocs/op
+BenchmarkPlanCachePolicyContention/policy=wtinylfu/g=8-10                        	20582101	        57.86 ns/op	      14 B/op	       0 allocs/op
+BenchmarkPlanCachePolicyContention/policy=wtinylfu/g=8-10                        	20247625	        65.34 ns/op	      14 B/op	       0 allocs/op
+BenchmarkPlanCachePolicyContention/policy=wtinylfu/g=64-10                       	12288456	        84.90 ns/op	      14 B/op	       0 allocs/op
+BenchmarkPlanCachePolicyContention/policy=wtinylfu/g=64-10                       	15204307	        88.15 ns/op	      14 B/op	       0 allocs/op
+BenchmarkPlanCachePolicyContention/policy=wtinylfu/g=64-10                       	14161435	        81.36 ns/op	      14 B/op	       0 allocs/op
+BenchmarkPlanCachePolicyContention/policy=wtinylfu/g=64-10                       	14459006	        88.44 ns/op	      14 B/op	       0 allocs/op
+BenchmarkPlanCachePolicyContention/policy=wtinylfu/g=64-10                       	13292532	        89.49 ns/op	      14 B/op	       0 allocs/op
+PASS
+ok  	github.com/FlavioCFOliveira/GoGraph/cypher	138.628s
+exit=0

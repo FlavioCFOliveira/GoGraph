@@ -33,7 +33,7 @@ COVER_PROFILE   := coverage.out
 # slim or fat tzdata build. See cypher/tck/testdata/README.md.
 export ZONEINFO := $(CURDIR)/cypher/tck/testdata/zoneinfo-slim.zip
 
-GOLANGCI_LINT_VERSION ?= v2.13.1
+GOLANGCI_LINT_VERSION ?= v2.15.0
 
 .PHONY: help
 help: ## Show this help
@@ -199,6 +199,18 @@ export SOFT_BUDGET HARD_BUDGET PKG_HARD_BUDGET_OVERRIDES
 # same assertions run and ASSERT in `make test-timing`, which `ci` invokes.
 # The variable is exported by presence, not value, so an empty expansion cannot
 # silently re-enable a gate under load.
+# `test-short`, and therefore the per-push `make ci` gate, tests every package
+# except the examples. The examples are exercise harnesses
+# and usage simulators outside the module (CLAUDE.md, "Examples"); they cost about
+# a third of the gate's package time and add nothing to the module's own
+# correctness gates, so they run deliberately through `make test-examples`, with
+# the same flags and the same per-package budget (rmp #2618). The rationale and
+# measurements are in docs/test-layers.md. The filter is written inside the
+# test-short recipe, so `go list` runs only when that target runs and the recipe
+# still names $(PACKAGES), which internal/scriptgate requires of it.
+MODULE_PATH   := github.com/FlavioCFOliveira/GoGraph
+EXAMPLES_PKGS := ./examples/...
+
 .PHONY: test-short
 # The pipe carries the per-package cost budget. The script echoes the go test
 # output through VERBATIM, so what the developer sees is unchanged, and it reads
@@ -210,8 +222,15 @@ export SOFT_BUDGET HARD_BUDGET PKG_HARD_BUDGET_OVERRIDES
 # the 3.81 macOS ships it was inert, this pipeline reported the budget script's
 # status alone, and a real `FAIL` read as exit 0 (rmp #2672). `shell-guard` is a
 # prerequisite of this target so that regime cannot return unnoticed.
-test-short: shell-guard ## [layer: short]   local default — race detector, no build tags, per-package cost budget (SHORT_TIMEOUT/SOFT_BUDGET/HARD_BUDGET overridable)
-	GOGRAPH_PARALLEL_SUITE=1 $(GO) test $(RACE_FLAGS) -count=1 -timeout=$(SHORT_TIMEOUT) $(PACKAGES) | bash scripts/pkg_time_budget.sh
+test-short: shell-guard ## [layer: short]   local default — every package but ./examples/... (see test-examples), race detector, no build tags, per-package cost budget (SHORT_TIMEOUT/SOFT_BUDGET/HARD_BUDGET overridable)
+	GOGRAPH_PARALLEL_SUITE=1 $(GO) test $(RACE_FLAGS) -count=1 -timeout=$(SHORT_TIMEOUT) $(filter-out $(MODULE_PATH)/examples/%,$(shell $(GO) list $(PACKAGES))) | bash scripts/pkg_time_budget.sh
+
+# test-examples runs the examples' short layer exactly as test-short ran it before
+# they left the per-push gate (rmp #2618): race detector, GOGRAPH_PARALLEL_SUITE,
+# SHORT_TIMEOUT and the per-package cost budget. It is NOT a member of `ci`.
+.PHONY: test-examples
+test-examples: shell-guard ## [layer: short]   the examples (./examples/...), outside the per-push gate — race detector, per-package cost budget; run deliberately
+	GOGRAPH_PARALLEL_SUITE=1 $(GO) test $(RACE_FLAGS) -count=1 -timeout=$(SHORT_TIMEOUT) $(EXAMPLES_PKGS) | bash scripts/pkg_time_budget.sh
 
 # TIMING_PKGS are the packages holding short-layer assertions whose subject is a
 # duration, a throughput, or a ratio of them. The full inventory, with the
@@ -457,53 +476,6 @@ cover: ## Run tests with coverage (measured on demand — NOT part of `make ci`)
 cover-gate: ## Enforce aggregate (>=85%) and per-package (>=75%) coverage gates — run deliberately; NOT part of `make ci` since 2026-09-15
 	GOGRAPH_PARALLEL_SUITE=1 GO=$(GO) MIN_TOTAL=85.0 MIN_PER_PKG=75.0 bash scripts/cover_gate.sh
 
-.PHONY: kg-verify
-kg-verify: ## Verify knowledge-graph fidelity against the tree, rmp and knowledge-model.md (exit 1 on regression)
-	$(GO) run ./cmd/kgverify $(KGVERIFY_FLAGS)
-
-.PHONY: ci-kg-verify
-ci-kg-verify: ## kg-verify as `ci` runs it: every check gates except the two that vary without the code
-	$(GO) run ./cmd/kgverify -exclude task-status-disagrees-with-rmp,provenance-no-node
-
-# A MEMBER of `ci`, by the user's decisions on rmp #2677 and #2796, with exactly
-# TWO checks excluded. Both are excluded for the SAME reason: their count moves
-# without the code under test moving, so inside `ci` they would fail a push for a
-# reason unrelated to the change being pushed.
-#
-#   task-status-disagrees-with-rmp — TIME-varying. rmp is the authority, so a
-#   task closed without a graph sync raises it with no change to the tree at all.
-#
-#   provenance-no-node — BRANCH-LENGTH-varying. Its population is "declarations
-#   in files touched since the merge-base", so every commit widens it and pulls
-#   in declarations that already existed and were never part of any change. The
-#   baseline was recorded against 1837 declarations in 66 touched files; twenty-
-#   two commits into release/0.14.1 it was 2026 in 84, and the count had risen
-#   from 1082 to 1187 without anyone adding un-noded code. Measuring against the
-#   DIFF HUNKS rather than the touched files would make it branch-independent and
-#   able to gate; that repair was considered and not taken here.
-#
-# Both stay MEASURED and PRINTED on every run — the rows appear in the table and
-# are marked FAIL when they exceed their baseline — so neither number goes
-# unseen; they simply do not gate.
-#
-# THE PROVENANCE DEBT IS REAL AND IS NOT DECLARED PAID BY THIS EXCLUSION. At the
-# time of writing 1187 declarations in touched files carry no graph node, and
-# symbol-absent stands at 327 — of which 93 name a symbol in a file that EXISTS
-# and does not declare it, the same shape as the two fabrications that opened
-# #2677. Excluding a check that cannot converge is not the same as paying what
-# it measures.
-#
-# THOSE TWO FIGURES ARE HISTORICAL and were already superseded inside the same
-# release window: #2719 took symbol-absent to 0 and coverage to 95.7% at
-# 0e7e982d. Do not quote either number as current — run the gate. The measured
-# state, with the commit it was measured at, is in
-# docs/knowledge-graph-fidelity-2026-09-08.md.
-#
-# Every other check gates, including the twelve whose baseline is ZERO: a
-# fabricated node, a retired name-as-string task identity and a string task id
-# each turn `ci` red immediately, which is the recurrence #2677 exists to
-# prevent.
-
 .PHONY: bench
 bench: ## Run benchmarks ($(BENCH_PATTERN), count=$(BENCH_COUNT))
 	$(GO) test -bench=$(BENCH_PATTERN) -benchmem -count=$(BENCH_COUNT) -run=^$$ $(PACKAGES)
@@ -562,10 +534,9 @@ lint: ## Run golangci-lint (auto-install if missing)
 #     fmt                    7.0 s
 #     vet                    1.1 s
 #     build                  8.2 s
-#     ci-kg-verify           1.9 s
 #     vulncheck              2.7 s
 #     lint                   2.0 s warm  /  252.0 s cold (empty analysis cache)
-#     ----------------------------------- everything above: ~24 s warm
+#     ----------------------------------- everything above: ~22 s warm
 #     test-uninstrumented   50.0 s
 #     test-timing          ~100   s
 #     test-short           ~25    min
@@ -573,19 +544,18 @@ lint: ## Run golangci-lint (auto-install if missing)
 # WHY THE ORDER CHANGED. Until v0.14.2 the list read
 #
 #     shell-guard tidy fmt vet build vulncheck test-short test-timing \
-#     test-uninstrumented lint cover-gate ci-kg-verify
+#     test-uninstrumented lint cover-gate
 #
-# so `lint` ran TENTH — after the ~25-minute `-race ./...` suite — and
-# `ci-kg-verify`, whose commonest failure is "the graph server is not running",
-# ran LAST. Publishing v0.14.2 paid for both: one `revive: context-as-argument`
-# violation in one file failed the gate AFTER the suite had run, and the two
-# stages behind it never executed at all. A gate that can fail in 24 seconds has
-# no business spending 25 minutes first.
+# followed by a knowledge-graph stage that has since been removed, so `lint` ran
+# TENTH — after the ~25-minute `-race ./...` suite. Publishing v0.14.2 paid for
+# it: one `revive: context-as-argument` violation in one file failed the gate
+# AFTER the suite had run, and the two stages behind it never executed at all. A
+# gate that can fail in 22 seconds has no business spending 25 minutes first.
 #
 # WHY lint IS LAST OF THE CHEAP STAGES. Warm it is 2.0 s, but with an empty
 # golangci-lint analysis cache it is 252 s — two orders of magnitude, and the
-# largest worst case in the block. Placing it after the other seven costs
-# nothing in the common case and, in the cold case, lets ~24 s of checks
+# largest worst case in the block. Placing it after the other six costs
+# nothing in the common case and, in the cold case, lets ~22 s of checks
 # conclude first. `fmt` stays ahead of `vet`/`build`/`lint` because it REWRITES
 # sources and the analysers must see the final text.
 #
@@ -627,7 +597,7 @@ lint: ## Run golangci-lint (auto-install if missing)
 # those allocation assertions ran with coverage counters active, which allocate
 # on their own account; test-uninstrumented is the phase that applies neither
 # instrumentation.
-CI_STAGES ?= shell-guard tidy fmt vet build ci-kg-verify vulncheck lint test-uninstrumented test-timing test-short
+CI_STAGES ?= shell-guard tidy fmt vet build vulncheck lint test-uninstrumented test-timing test-short
 
 # Where per-stage logs and completion stamps live. Under build/, which .gitignore
 # already covers — that matters, because the stamp key is computed over exactly
@@ -635,13 +605,12 @@ CI_STAGES ?= shell-guard tidy fmt vet build ci-kg-verify vulncheck lint test-uni
 CI_STAMP_DIR ?= build/ci
 
 # Stages that are NEVER stamped, and therefore always re-run on `ci-resume`.
-# Both reach state OUTSIDE the working tree, so a stamp could wrongly survive a
+# Each reaches state OUTSIDE the working tree, so a stamp could wrongly survive a
 # change the key cannot see — and a stamp that wrongly survives silently skips a
 # gate. `vulncheck` consults https://vuln.go.dev, where a new advisory can land
-# without any file changing; `ci-kg-verify` reads the knowledge graph and rmp,
-# both of which move independently of the code. They cost 2.7 s and 1.9 s, so
-# always re-running them is close to free.
-CI_NEVER_STAMP ?= vulncheck ci-kg-verify
+# without any file changing. It costs 2.7 s, so always re-running it is close to
+# free.
+CI_NEVER_STAMP ?= vulncheck
 
 # Environment overrides that change what a stage DOES without changing a file,
 # folded into the stamp key so an override invalidates the stamps. Changes to the
@@ -653,11 +622,11 @@ CI_DRIVER = CI_STAGES='$(CI_STAGES)' CI_STAMP_DIR='$(CI_STAMP_DIR)' \
             MAKE='$(MAKE)' bash scripts/ci_stages.sh
 
 .PHONY: ci
-ci: ## Full CI gate, fail-cheap order, module suite ONCE: shell-guard, tidy, fmt, vet, build, ci-kg-verify, vulncheck, lint, test-uninstrumented, test-timing, test-short
+ci: ## Full CI gate, fail-cheap order, module suite ONCE: shell-guard, tidy, fmt, vet, build, vulncheck, lint, test-uninstrumented, test-timing, test-short
 	@CI_MODE=fresh $(CI_DRIVER)
 
 .PHONY: ci-resume
-ci-resume: ## Re-run `ci`, skipping only stages already green against THIS EXACT tree (any file edit invalidates every stamp; vulncheck/ci-kg-verify always re-run)
+ci-resume: ## Re-run `ci`, skipping only stages already green against THIS EXACT tree (any file edit invalidates every stamp; vulncheck always re-runs)
 	@CI_MODE=resume $(CI_DRIVER)
 
 .PHONY: ci-from
@@ -673,14 +642,14 @@ ci-stages: ## Print the ordered `ci` stage list (the names `ci-from STAGE=` acce
 # because their suite stage differs. ONLY their ORDER changed on 2026-09-15: the
 # same fail-cheap argument applies and the change is mechanical. Their MEMBERSHIP
 # is untouched — they keep cover-gate (the decision that day was about the release
-# path, and a 20-minute coverage run is noise beside a 4- to 12-hour soak) and they
-# still omit ci-kg-verify, exactly as before. Their help text no longer says
-# "like ci", which stopped being true when `ci` dropped cover-gate.
+# path, and a 20-minute coverage run is noise beside a 4- to 12-hour soak). Their
+# help text no longer says "like ci", which stopped being true when `ci` dropped
+# cover-gate.
 .PHONY: ci-soak
-ci-soak: shell-guard tidy fmt vet build vulncheck lint test-uninstrumented test-timing test-soak cover-gate ## Deferred-layer gate (soak): the cheap checks, then test-uninstrumented + test-timing + test-soak + cover-gate (no ci-kg-verify, as before)
+ci-soak: shell-guard tidy fmt vet build vulncheck lint test-uninstrumented test-timing test-soak cover-gate ## Deferred-layer gate (soak): the cheap checks, then test-uninstrumented + test-timing + test-soak + cover-gate
 
 .PHONY: ci-nightly
-ci-nightly: shell-guard tidy fmt vet build vulncheck lint test-uninstrumented test-timing test-nightly cover-gate ## Deferred-layer gate (nightly): the cheap checks, then test-uninstrumented + test-timing + test-nightly + cover-gate (no ci-kg-verify, as before)
+ci-nightly: shell-guard tidy fmt vet build vulncheck lint test-uninstrumented test-timing test-nightly cover-gate ## Deferred-layer gate (nightly): the cheap checks, then test-uninstrumented + test-timing + test-nightly + cover-gate
 
 .PHONY: smoke
 smoke: ## Quick PR pre-flight: tidy + fmt + vet + build + short unit tests (no race, no lint, no cover-gate)
@@ -745,7 +714,7 @@ release-accuracy: ## Release-accuracy checks only (Phase A): CHANGELOG/release-n
 .PHONY: release-preflight
 release-preflight: ## Canonical LOCAL release gate (`make release` calls this) — release-accuracy + `make ci`, correctness gates only. `make ci` runs the module suite ONCE (test-short, -race ./..., which carries the TCK =100% baseline in TestTCKExecution), so release-preflight SUBSUMES `make ci` — do not run both. No benchmark and no coverage gate run here. The release.yml CI job runs only `release-accuracy`.
 	@$(MAKE) release-accuracy
-	@echo "release-preflight: running the correctness gate (make ci, fail-cheap order: shell-guard/tidy/fmt/vet/build/ci-kg-verify/vulncheck/lint, then test-uninstrumented/test-timing/test-short[-race ./...]; the TCK =100% baseline is enforced inside test-short)…"
+	@echo "release-preflight: running the correctness gate (make ci, fail-cheap order: shell-guard/tidy/fmt/vet/build/vulncheck/lint, then test-uninstrumented/test-timing/test-short[-race ./...]; the TCK =100% baseline is enforced inside test-short)…"
 	@$(MAKE) ci
 	@echo "release-preflight: all checks passed"
 

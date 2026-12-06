@@ -65,9 +65,9 @@ func TestEdgeHandleRecord_PerRecordCountBoundary_2784(t *testing.T) {
 			raw.propKeys[i] = "k"
 			raw.propVals[i] = lpg.Int64Value(int64(i))
 		}
-		var scratch [28]byte
-		return writeEdgeHandleRecord(io.Discard, scratch[:], &raw,
-			map[string]uint32{"L": 0}, map[string]uint32{"k": 0})
+		out := &byteCountWriter{w: io.Discard}
+		err := ehWriteOne(out, &raw)
+		return out.n, err
 	}
 
 	for _, tc := range []struct {
@@ -84,7 +84,7 @@ func TestEdgeHandleRecord_PerRecordCountBoundary_2784(t *testing.T) {
 			n, err := write(tc.props, tc.labels)
 			switch {
 			case tc.wantRefused && err == nil:
-				t.Fatalf("writeEdgeHandleRecord ACCEPTED a record one over the cap "+
+				t.Fatalf("the edge handle writer ACCEPTED a record one over the cap "+
 					"(props=%d labels=%d, cap %d) and wrote %d bytes. store/txn's "+
 					"commit-time guard exists only because this refuses; if it stops "+
 					"refusing, that guard now over-restricts (rmp #2784)",
@@ -92,7 +92,7 @@ func TestEdgeHandleRecord_PerRecordCountBoundary_2784(t *testing.T) {
 			case tc.wantRefused && !errors.Is(err, ErrFieldTooLong):
 				t.Fatalf("refusal = %v; want one wrapping ErrFieldTooLong", err)
 			case !tc.wantRefused && err != nil:
-				t.Fatalf("writeEdgeHandleRecord REFUSED a record at exactly the cap "+
+				t.Fatalf("the edge handle writer REFUSED a record at exactly the cap "+
 					"(props=%d labels=%d, cap %d): %v. store/txn admits this record at "+
 					"commit, so refusing it here reopens rmp #2784 from the other side",
 					tc.props, tc.labels, maxPerRecordCount, err)

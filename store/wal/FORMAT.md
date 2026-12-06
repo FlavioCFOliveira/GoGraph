@@ -22,14 +22,22 @@ frames, and the first writable open migrates it.
 
 ## Frames
 
-Each frame is a header followed by `length` payload bytes. Two versions exist.
+Each frame is a header followed by `length` payload bytes. Four versions exist.
 
-### Version 2 (written)
+### Versions 4 (written), 3 and 2 (read only)
+
+All three use the same 36-byte header; they differ only in what the payload
+means. A version-4 frame may carry a `PropPoint` value (rmp #2048). In a
+version-3 or version-4 frame a property string is always a string and a temporal
+is a `PropTemporal` value (rmp #3186). In a version-2 frame a temporal may be
+stored as a string whose first byte tags its kind (`0x01` Date … `0x06`
+Duration); recovery converts such a string to the temporal it encodes. A build
+that predates a version refuses its frames with `ErrUnsupportedVersion`.
 
 | Offset | Field | Size | Meaning |
 |---|---|---|---|
 | 0 | magic | 4 | ASCII `GGWA`. |
-| 4 | version | 2 | `2`. |
+| 4 | version | 2 | `4`; `3` in logs written from rmp #3186 until rmp #2048; `2` in logs written before rmp #3186. |
 | 6 | flags | 2 | Reserved, `0`. |
 | 8 | length | 4 | Payload length; at most 1 GiB. |
 | 12 | pos | 8 | Logical position: the number of frame bytes the log held before this frame. Never reset, independent of segments. |
@@ -62,7 +70,7 @@ the old or the new file.
 | Offset | Field | Size | Meaning |
 |---|---|---|---|
 | 0 | magic | 4 | ASCII `GGCT`. |
-| 4 | version | 2 | `1`. |
+| 4 | version | 2 | `1` or `2`; see below. |
 | 6 | length | 2 | `64`. |
 | 8 | storeID | 8 | Random, non-zero, created once. |
 | 16 | flags | 4 | bit 0 `PrefixTruncated` (history requires a snapshot); bit 1 `LegacyV1Pending` (the legacy file still holds history). |
@@ -76,6 +84,19 @@ the old or the new file.
 
 A bad magic, version, length or checksum, or a zero store id, is
 `ErrControlCorrupt`.
+
+The version names the edge-property format of the history the file governs;
+the layout is the same for both:
+
+- `2` (written for a new store): a relationship's properties are the cells of
+  its adjacency slot, and a Cypher relationship write logs one by-handle frame.
+- `1`: the history was written by a build that predates that format, which
+  logged a per-pair frame beside the by-handle frame. A control file created
+  while converting a legacy single-file log is written at `1`, and every rewrite
+  of a version-1 file keeps `1`. Recovery replays such a history with its
+  compatibility rule, publishes a current-format snapshot, folds the log under
+  it, and then rewrites the file at `2` before it admits a write. A build that
+  reads only version `1` refuses a version-2 file.
 
 ## Segments
 
@@ -132,10 +153,10 @@ This build writes and reads three kinds:
 | 2 | NextIDsExact | `0xFC 0x02`, 256 × uvarint: the exact per-shard high-water marks, written at a clean close (`txn.Store.Close`). |
 | 3 | LegacySeal | `0xFC 0x03`, storeID (8), v2StartPos (8) |
 
-The seal is written, as a version-2 frame with position 0, at the end of a
-migrated legacy file, and is the single frame of the seal stub. Because its
-version is 2, a build that predates segments refuses the directory instead of
-ignoring the segments.
+The seal is written, as a current-version (3) frame with position 0, at the end
+of a migrated legacy file, and is the single frame of the seal stub. Because its
+version is at least 2, a build that predates segments refuses the directory
+instead of ignoring the segments.
 
 ## Concurrency
 

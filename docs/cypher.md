@@ -228,6 +228,7 @@ Supported predicates:
 | A label predicate | `n:Person` |
 | `EXISTS { MATCH … }` | `WHERE EXISTS { MATCH (n)-[:KNOWS]->(m) }` |
 | `COUNT { … }` | `WHERE COUNT { (n)-[:KNOWS]->() } > 2` |
+| `COLLECT { … }` | `WHERE size(COLLECT { MATCH (n)-[:KNOWS]->(m) RETURN m }) > 2` |
 
 The engine pushes predicates through the plan tree; a filter on a labelled
 property that has an index is converted automatically into an index access path
@@ -264,8 +265,30 @@ MATCH (n:Person)
 RETURN n.name, COUNT { (n)-[:KNOWS]->(m) WHERE m.age > 30 } AS olderFriends
 ```
 
-`EXISTS { … }` is a read-only existence check: an updating clause in the body
-is rejected at compile time with `InvalidClauseComposition`.
+`EXISTS { … }` and `COUNT { … }` are read-only: an updating clause anywhere in
+the body, including inside a nested `CALL { … }`, is rejected at compile time
+with `InvalidClauseComposition`.
+
+#### COLLECT { … }
+
+`COLLECT { … }` evaluates to a list: one element per row its body returns, in
+the body's row order.
+
+```cypher
+MATCH (p:Person)
+RETURN p.name, COLLECT { MATCH (p)-[:KNOWS]->(f) RETURN f.name ORDER BY f.name } AS friends
+```
+
+- The body must end with a `RETURN` of exactly one column; `RETURN *` is
+  refused. It may use `WITH`, `WHERE`, `ORDER BY`, `UNION` and `UNION ALL`, and
+  nested subqueries.
+- Outer variables are visible in the body without an import; the body's own
+  variables are not visible outside it.
+- `null` elements are kept, unlike the `collect()` aggregate. A body that
+  returns no row gives `[]`.
+- An updating clause anywhere in the body, including inside a nested
+  `CALL { … }`, is rejected at compile time with `InvalidClauseComposition`.
+- The list is bounded by `EngineOptions.MaxCollectItems`, as `collect()` is.
 
 ### RETURN
 
@@ -338,6 +361,100 @@ RETURN   n.name, c.name
 the optional segment is planned as an `OptionalApply` operator that drives the
 inner pattern per outer row and NULL-extends the unbound variables when no match
 is found.
+
+### CALL { … } subqueries
+
+`CALL { … }` runs its body once for every incoming row.
+
+```cypher
+MATCH (p:Person)
+CALL {
+  WITH p
+  MATCH (p)-[:KNOWS]->(f)
+  RETURN count(f) AS friends
+}
+RETURN p.name, friends
+```
+
+- **Importing.** The body sees an outer variable only when its first clause is
+  an importing `WITH` that names it: `WITH a, b`, bare variables only. An
+  importing `WITH` takes no `DISTINCT`, `ORDER BY`, `WHERE`, `SKIP` or `LIMIT`;
+  filter in a second `WITH`. A body without an importing `WITH` sees no outer
+  variable, and may bind an outer variable's name afresh.
+- **Returning subquery.** A body ending in `RETURN` appends its columns to the
+  incoming row, one output row per body row. An incoming row for which the body
+  returns no row is dropped. An aggregation in the body runs per incoming row.
+  Every returned expression must be aliased, and a returned name must not
+  already exist in the outer scope.
+- **Unit subquery.** A body without `RETURN` runs for its writes, and every
+  incoming row passes through unchanged.
+- **UNION.** The body may be a `UNION` or `UNION ALL` of returning branches;
+  each branch imports for itself.
+- **Writes.** A body may write. The writes belong to the statement's own
+  transaction, so they commit or roll back with it, and each run of the body
+  sees the writes of the runs before it. `Engine.Run` refuses a statement whose
+  body writes; use `RunInTx`.
+- `CALL { … }` is a reading clause: like `MATCH`, it cannot directly follow an
+  updating clause without a `WITH`.
+- **Concluding a statement.** A statement may end with a unit subquery; it then
+  returns no row and no column. A subquery that returns columns must be
+  followed by `RETURN`, as in Neo4j.
+
+```cypher
+UNWIND [1, 2, 3] AS i
+CALL {
+  WITH i
+  CREATE (:Tag {n: i})
+}
+```
+
+
+#### CALL { … } IN TRANSACTIONS
+
+`CALL { … } IN TRANSACTIONS [OF n ROWS]` runs the body over batches of `n`
+incoming rows and commits each batch in a transaction of its own.
+
+```cypher
+UNWIND range(1, 10) AS i
+CALL {
+  WITH i
+  CREATE (:Item {n: i})
+} IN TRANSACTIONS OF 4 ROWS
+RETURN count(*) AS items
+```
+
+- **Batches.** `n` is a positive integer literal or a parameter (`OF $n ROWS`);
+  `ROW` is accepted for `ROWS`. Without `OF`, a batch holds 1000 rows.
+- **Each batch commits on its own.** Batch `k` is durable and visible to other
+  readers as soon as it commits, before batch `k + 1` starts, and every batch
+  sees the batches before it.
+- **The statement is not atomic.** A failure in batch `k` rolls batch `k` back
+  and stops the statement; batches `1` to `k - 1` stay committed. The error is
+  a `*cypher.InTransactionsError` whose `Batch` and `CommittedBatches` fields
+  say which batch failed and how many committed; `errors.Is` reaches the cause.
+  Over Bolt the failure is reported as
+  `Neo.DatabaseError.Statement.ExecutionFailed`, never as a transient error, so
+  a driver does not retry a statement whose earlier batches are committed.
+- **Autocommit only.** The statement runs through `RunInTx`, `RunAny`, the
+  `Session` forms of both, or a Bolt autocommit `RUN`. `Run` and every
+  statement of an explicit transaction (`BeginTx`, `BeginReadTx`, Bolt
+  `BEGIN`) refuse it with `cypher.ErrInTransactionsNotAutocommit` (over Bolt:
+  `Neo.ClientError.Transaction.ForbiddenDueToTransactionType`), and nothing is
+  executed.
+- **Placement.** At most one per statement, as a clause of the statement
+  itself: not inside another `CALL { … }`, a subquery expression or a `UNION`.
+  The statement may write only inside the body. It may end with the `CALL`
+  when the body has no `RETURN`; it then returns no row, and the batches' rows
+  are not kept.
+- **What each part reads.** The clauses before the `CALL` read one snapshot,
+  taken when the statement starts; a value they pass into the body is the
+  value at that instant. The body reads, in each batch, the graph as of that
+  batch, which includes the earlier batches. The clauses after the `CALL` read
+  the graph after the last batch, so a node the body created or a property it
+  set is visible there. The rows the batches return are kept until the
+  statement ends and count against `MaxResultRows` and `MaxResultBytes`.
+- **Not supported.** Neo4j's `CONCURRENT`, `ON ERROR` and `REPORT STATUS`
+  options, and `EXPLAIN` or `PROFILE` of the statement.
 
 ### Aggregation
 
@@ -424,6 +541,29 @@ MATCH (n {name: 'Alice'})
 SET   n:Employee
 ```
 
+The target of a property `SET` is any expression that evaluates to a node or
+a relationship, followed by a property lookup, as openCypher's
+`<set property item>` allows — for example `SET l[0].age = 31` or
+`SET m.person.age = 31`. A target that evaluates to `null` makes the item a
+no-op; any other non-entity value raises `InvalidArgumentType`.
+
+**Dynamic property keys** (a Neo4j 5.24 extension, not openCypher): a target
+ending in a subscript sets the property whose name the subscript computes per
+row. The key must evaluate to a `STRING`; any other value, `null` included,
+raises `InvalidArgumentType`. Setting a dynamic key to `null` removes that
+property.
+
+```cypher
+MATCH (n:Person {name: 'Alice'})
+SET   n['nick' + 'name'] = 'Al'
+
+WITH  'age' AS key
+MATCH (n:Person {name: 'Alice'})
+SET   n[key] = 32
+```
+
+The key may be any expression, a parameter included: `SET n[$key] = $value`.
+
 ### REMOVE
 
 Removes a property or a label from a node.
@@ -437,6 +577,16 @@ REMOVE n.age
 MATCH (n:Employee {name: 'Alice'})
 REMOVE n:Employee
 ```
+
+As with `SET`, the target of a property `REMOVE` may be any expression that
+evaluates to a node or a relationship, followed by a property lookup
+(`REMOVE l[0].age`), and a dynamic key removes the property it names
+(`REMOVE n['age']`, Neo4j 5.24 extension). The key must evaluate to a
+`STRING`; a `null` target makes the item a no-op.
+
+Within one statement, a read after a write sees the write, including through
+a node value held in a list or a map: after `SET l[0].age = 32`, `l[0].age`
+and `[x IN l | x.age]` return the new value.
 
 ### DELETE / DETACH DELETE
 
@@ -552,6 +702,17 @@ not — so the narrowest sound interval for them is the whole index, which carri
 no selectivity and is never worth seeking. Serving those would need a different
 structure (a suffix or n-gram index), which GoGraph does not have.
 
+A prefix the cost gate declines — a broad prefix, or the empty one — is answered by
+the label scan with the column-wise `ColumnarFilter`, which decides `STARTS WITH`
+on the stored string without materialising a value per row (rmp #2246).
+
+**A range keeps the index whatever its number of conditions.** The planner reads
+every comparison on the property in the `AND` chain and seeks the tightest
+interval they state: `n.p >= 'a' AND n.p < 'b' AND n.p <> 'ax'` seeks `['a', 'b']`
+and applies the whole predicate to the rows it returns (rmp #2245). It does not
+seek when the chain contains a `NOT`, `OR` or `XOR`, or range comparisons on two
+different properties (served by the conjunction composition below instead).
+
 The rewrite applies to `n.p STARTS WITH <literal>` only. A negated prefix
 (`NOT n.p STARTS WITH 'abc'`) selects the *complement* of the interval and is
 answered by a scan, as is a disjunction of prefixes, a prefix operand supplied as
@@ -585,6 +746,14 @@ the same whatever the label's size. The **index nested-loop join**, which seeks
 once per outer row, has a floor of its own — `indexNestedLoopMinPopulation`, 64,
 in `cypher/index_nested_loop_plan.go`. Use `Engine.Explain` to see which access
 path a query gets, rather than deriving it from the gates.
+
+A cached query plan remembers, per filter, that **no** index covers the label and
+properties it reads, so later executions skip the index lookups (rmp #3099). The
+memory is tied to the index catalog's epoch (`index.Manager.CatalogEpoch`), which
+advances on every `CREATE INDEX`, `DROP INDEX` and completed index build, so an
+index created or dropped between executions is seen by the next one. Only the
+negative verdict is remembered: a filter an index covers runs the full index choice
+on every execution.
 
 **Which key forms reach the index.** The key may be written inline or bound by a
 preceding `WITH`, provided its value is the same on every row:
@@ -655,10 +824,13 @@ There are four reasons it does:
   outside the package; turning it on changes the **access path** and never the
   answer, which `TestPendingIndexDelta_DisableIndexSeekOption` asserts.
 
-A multi-label pattern combined with a property equality — `MATCH (a:A:B {p: v})` —
-does not reach the **property** index, for any key form. The labels are still
-served set-at-a-time (see below) and the property equality remains a filter over
-the rows the label conjunction admits.
+A multi-label pattern combined with a property equality — `MATCH (a:A:B {p: v})`,
+its `WHERE` form, or an `UNWIND` key set — reaches the **property** index (rmp
+#2207). The seek probes a label of the pattern that has an index on `p` — the
+scanned label first, then the others in written order — and keeps a posting only when the node carries **every** label of
+the pattern, so the seek alone answers the pattern. When no pattern label has an
+index on `p`, the labels are served set-at-a-time (see below) and the property
+equality remains a filter.
 
 **Conjunctions of indexed properties compose.** `WHERE n.a > 1 AND n.b < 9` uses
 **both** indexes: each conjunct's index yields a bitmap and the planner intersects
@@ -703,12 +875,16 @@ exactly the same rows as the same query with no index (a residual filter refines
 any over-returned superset). An index never changes ordering — it is not used to
 satisfy `ORDER BY`, which is always evaluated by a separate sort operator.
 
-**Dialect and scope.** GoGraph's index kinds are `hash` (equality) and `btree`
-(range), selected via `OPTIONS {indexType: …}`; this differs from Neo4j, whose
-index types are `RANGE`/`TEXT`/`POINT`/`LOOKUP`/`FULLTEXT`/`VECTOR`. Indexes
-cover a single **node** property (`FOR (n:Label) ON (n.prop)`); composite
-(multi-property) and relationship-property indexes are not supported and are
-rejected with an error.
+**Dialect and scope.** GoGraph's node index kinds are `hash` (equality), `btree`
+(range) and `bsi` (a bit-sliced index over one integer property, which also
+answers `sum`, `avg`, `min`, `max` and `count` over a label), selected via
+`OPTIONS {indexType: …}`; this differs from Neo4j, whose index types are
+`RANGE`/`TEXT`/`POINT`/`LOOKUP`/`FULLTEXT`/`VECTOR`. A node index covers a single
+property (`FOR (n:Label) ON (n.prop)`). A relationship-property index covers a
+single property of one relationship type (`FOR ()-[r:T]-() ON (r.prop)`, `hash`
+or `btree`), and `CREATE LOOKUP INDEX … FOR ()-[r]-() ON EACH type(r)` indexes
+relationships by type. Composite (multi-property) indexes are not supported and
+are rejected with an error.
 
 **Composite indexes are deliberately absent, not missing.** A conjunction over two
 indexed properties is answered by intersecting the two single-property indexes'
@@ -782,10 +958,14 @@ an already-existing constraint without `IF NOT EXISTS`.
 > ever exposed to lower-trust clients, add a rate or size consideration around
 > schema mutation.
 
+Node property-type constraints are supported:
+`CREATE CONSTRAINT … FOR (n:Label) REQUIRE n.prop IS :: <TYPE>` (also spelled
+`IS TYPED <TYPE>`, or with the legacy `ON … ASSERT` form). They are enforced at
+commit, and `SHOW CONSTRAINTS` reports the type in its `propertyType` column.
+
 The following forms are **not supported** and are rejected with a specific
 error: relationship constraints (`FOR ()-[r:T]-() REQUIRE …`), composite
-(multi-property) constraints, `NODE KEY` / relationship key, and property type
-constraints (`IS :: <TYPE>`).
+(multi-property) constraints, and `NODE KEY` / relationship key.
 
 ### DROP CONSTRAINT
 
@@ -1410,12 +1590,15 @@ operator a logical node's lowering produced (see `Engine.Explain` above and
 `Engine.Profile` below); what they cannot show is an estimate for a node that has
 no operator of its own, and what they do not print is the provenance in words.
 
-Two shapes have an estimate here and none on the physical plan, because the
-operator they describe is **synthesised during the build and has no logical node
-at all**: the `NodeByIndexRangeScan` a range seek substitutes for a scan child, and
-the re-anchored scan the minimum-cardinality multi-label rewrite chooses. This
-surface synthesises a line for both; a physical plan has nothing to attach an
-estimate to, and renders `-`.
+Two operators are **synthesised during the build**: the `NodeByIndexRangeScan` a
+range seek substitutes for a scan child, and the re-anchored scan the
+minimum-cardinality multi-label rewrite chooses. This surface synthesises a line
+for both, and the physical plans carry the same figure on the operator, computed
+by the same estimate helper. The count-store leaves (`LabelCountScan`,
+`AllNodesCountScan`) carry `est. rows=1 exact` on the physical plans — they emit
+one row by construction — while the logical aggregation they replace carries no
+estimate. The morsel-parallel leaves render `-`: they replace a projection or an
+aggregation, and neither carries an estimate on this surface either.
 
 Reach for this when a plan looks wrong and you suspect the estimate that drove it,
 or when the provenance or the error term is what you need.
@@ -1511,15 +1694,16 @@ build in which profiling does not exist.
 >   slot the relationship-type filter rejects is counted: it had to be read before it
 >   could be judged. The charge is one add per adjacency **run**, never per slot;
 >   the loop's own bound is the charge.
->   The **unlabelled count pushdown** measures too, and its figure depends on the
->   path it took. `MATCH (n) RETURN count(*)` normally answers from a maintained
->   live-node counter and reports a real **`0`** — it walked nothing. When that
->   counter cannot vouch for the count at your snapshot's instant, which is the case
->   while any other transaction holds an uncommitted create or delete, the leaf
->   walks every live node id instead and reports one db-hit per node — the same
->   figure a plain `MATCH (n) RETURN n` reports over the same graph. So the same
->   count query can honestly report `0` or a full walk, and the cell tells you
->   which happened.
+>   The **count-store leaves** measure too. A count-store read is charged **one
+>   db-hit**, the charge Neo4j makes for `NodeCountFromCountStore`.
+>   `MATCH (n:Person) RETURN count(n)` reports `1` whichever internal arm answered
+>   the label count. `MATCH (n) RETURN count(*)` normally answers from a maintained
+>   live-node counter and reports `1` — it walked nothing. When that counter cannot
+>   vouch for the count at your snapshot's instant, which is the case while any
+>   other transaction holds an uncommitted create or delete, the leaf walks every
+>   live node id instead and reports one db-hit per node — the same figure a plain
+>   `MATCH (n) RETURN n` reports over the same graph. So the same count query can
+>   honestly report `1` or a full walk, and the cell tells you which happened.
 > - **A known `0`** — an operator that opens no access path at all: `Limit`, `Skip`,
 >   `Distinct`, `Eager`, `Union`, `UnionAll`, `CountRows`, the aggregations, the
 >   row sources (`Argument`, `SingleRow`, `StaticRows`), and the `Apply` family,
@@ -1530,8 +1714,8 @@ build in which profiling does not exist.
 >   above a pattern the count store cannot answer.
 > - **`?` — not counted.** Nothing observed this operator's storage accesses, so
 >   the engine reports no figure rather than a `0` that would read as "touched
->   nothing". It covers the labelled count-store leaf (`LabelCountScan`), the two
->   row-at-a-time operators that seek or intersect per outer row
+>   nothing". It covers the two row-at-a-time operators that seek or intersect per
+>   outer row
 >   (`IndexNestedLoopJoin` and `ExpandIntersect`), and **every
 >   operator that evaluates one of your expressions** — `Filter`, `Project`, `Sort`,
 >   `Top`, `UNWIND`, `RollUpApply`, the hash joins and procedure calls. The write
@@ -1730,9 +1914,10 @@ Two things the table shows that the tree does not, and two it does not show:
   immediately to its right.
 - The two tables' `Est.Rows` columns describe **different plans** — `ExplainTable`
   the logical one, `ProfileTable` the physical one — and agree, node for node,
-  wherever a logical node has an operator of its own. They diverge in one
-  direction only: the two build-synthesised leaves named under `ExplainLogical`
-  above have an estimate in the logical table and `-` in the physical one.
+  wherever a logical node has an operator of its own, the build-synthesised
+  leaves named under `ExplainLogical` above included. They diverge in one
+  direction only: a count-store leaf shows `1` in the physical table, while the
+  aggregation it replaces has no estimate in the logical one.
 
 `ProfileTable`'s `Total` line needs reading with care, because two of its three
 cells are easy to mistake:
@@ -1861,6 +2046,80 @@ MATCH (explain:Explain) RETURN explain.profile AS profile
 
 ---
 
+## Spatial values: POINT
+
+openCypher 9 defines no spatial type. GoGraph implements the `POINT` type and its
+functions following the Neo4j Cypher 5 manual ("Values and types → Spatial
+values", "Functions → Spatial functions", "Equality, ordering, and comparison of
+value types"), rmp #2048.
+
+A point lives in one of four coordinate reference systems (CRS), named by SRID:
+
+| CRS            | SRID | Coordinates                                   |
+|----------------|------|-----------------------------------------------|
+| `cartesian`    | 7203 | `x`, `y`                                      |
+| `cartesian-3d` | 9157 | `x`, `y`, `z`                                 |
+| `wgs-84`       | 4326 | `longitude` (`x`), `latitude` (`y`), degrees  |
+| `wgs-84-3d`    | 4979 | as `wgs-84`, plus `height` (`z`) in metres    |
+
+```cypher
+RETURN point({x: 2.3, y: 4.5}) AS p
+
+RETURN point({longitude: 12.994341, latitude: 55.611784}) AS malmo
+
+RETURN point({x: 3, y: 4}).srid AS srid, point({x: 3, y: 4}).crs AS crs
+```
+
+* **`point(map)`** builds a point from `x`/`y`[/`z`] or
+  `longitude`/`latitude`[/`height`], with an optional `crs` (case-insensitive) or
+  `srid`. Without either, latitude/longitude give `wgs-84` (or `wgs-84-3d` with a
+  height) and x/y give `cartesian` (or `cartesian-3d` with a z). A null argument,
+  coordinate, `crs` or `srid` returns null. A missing coordinate, a non-numeric
+  coordinate, an unknown CRS, a `crs` and `srid` that disagree, or a coordinate
+  count that does not match the CRS raises `ArgumentError`.
+* **Components**: `p.x`, `p.y`, `p.crs` and `p.srid` on every point; `p.z` on a
+  3D point; `p.longitude` and `p.latitude` on a WGS-84 point; `p.height` on a
+  WGS-84 3D point. A component the point does not have returns null.
+* **`point.distance(a, b)`** returns a float: Pythagoras for Cartesian points, in
+  the points' units; for `wgs-84`, the haversine great-circle distance in metres
+  over a sphere of radius 6 378 140 m; for `wgs-84-3d`, the haversine distance at
+  the average height of the two points, combined with the height difference by
+  Pythagoras. The manual does not print the radius: 6 378 140 m is the value that
+  reproduces its examples (1269.9148706779097 m for its 3D example, matched to
+  14 significant digits — Go's `math.Cos` differs from the C library's in the
+  last bits — and 27842.0 after `round()` for Copenhagen–Malmö).
+  `distance(a, b)`, the name used before Cypher 5, is an alias.
+* **`point.withinBBox(p, lowerLeft, upperRight)`** returns whether `p` lies in the
+  box, bounds included. For WGS-84, a `lowerLeft` longitude east of the
+  `upperRight` one describes a box crossing the 180th meridian, and a `lowerLeft`
+  latitude north of the `upperRight` one an empty box.
+* A null argument to `point.distance` or `point.withinBBox` returns null, and so
+  do points in different CRSs.
+
+```cypher
+RETURN point.distance(point({x: 2.3, y: 4.5}), point({x: 1.1, y: 5.4})) AS d
+
+RETURN round(point.distance(point({longitude: 12.564590, latitude: 55.672874}), point({longitude: 12.994341, latitude: 55.611784}))) AS metres
+
+RETURN point.withinBBox(point({longitude: 180, latitude: 55.66}), point({longitude: 179, latitude: 55.66}), point({longitude: -179, latitude: 55.70})) AS crossesAntimeridian
+```
+
+**Equality and ordering.** Two points are equal when they have the same SRID and
+the same coordinates; points of different SRIDs are never equal. `<`, `<=`, `>`
+and `>=` on points return null. `ORDER BY` places points after paths and before
+the temporal types, orders points of different CRSs by SRID, and points of one
+CRS by `x`, then `y`, then `z`. (The manual lists the SRID order as
+"4326, 4979, 7302, 9157"; 7302 is a typo for 7203, and ascending SRID is the
+rule it states.)
+
+**Storage and Bolt.** A point is a property value (`lpg.PropPoint`), alone or in a
+list, and survives the WAL, snapshots and recovery (see
+[persistence.md](persistence.md)). Over Bolt a point is the `Point2D` structure
+(tag `0x58`, fields `srid`, `x`, `y`) or the `Point3D` structure (tag `0x59`,
+fields `srid`, `x`, `y`, `z`), both in results and as a `RUN` parameter.
+Property indexes do not index points; an equality filter on a point property
+returns the same rows with or without an index on that property.
+
 ## Declared divergence: string ordering is by code point
 
 `ORDER BY` on a string, and every string comparison with `<`, `<=`, `>`, `>=`,
@@ -1932,23 +2191,12 @@ The following constructs are not yet supported:
 
 | Feature | Status |
 |---|---|
-| `CALL { … }` standalone subquery clause | Not parsed; rejected at parse time |
-| `CALL { … } IN TRANSACTIONS` | Not supported |
-| `COLLECT { … }` subquery expression | Not parsed; rejected at parse time |
+| `CALL { … } IN TRANSACTIONS` options `CONCURRENT`, `ON ERROR`, `REPORT STATUS`; `EXPLAIN` or `PROFILE` of the statement | Not supported; the form `IN TRANSACTIONS [OF n ROWS]` is (see [CALL { … } IN TRANSACTIONS](#call----in-transactions)) |
+| `CALL (a, b) { … }` variable scope clause, `OPTIONAL CALL { … }` | Not supported; rejected at parse time |
 
-`EXISTS { … }` and `COUNT { … }` subquery *expressions* are supported (see
-[WHERE](#where) and [Aggregation](#aggregation)). `COLLECT { … }` is **not**:
-`COLLECT` has no subquery token, so the parser reads it as a variable followed by
-a map literal and the query is rejected — `RETURN COLLECT { MATCH (n) RETURN n }`
-fails with a syntax error, and `RETURN COLLECT { k: 1 }` with an
-undefined-variable error. To build a list, use the `collect()` aggregate or a
-pattern comprehension:
-
-```cypher
-MATCH (a:Person) RETURN collect(a.name) AS names
-
-MATCH (a:Person) RETURN [(a)-[:KNOWS]->(b) | b.name] AS friends
-```
+`EXISTS { … }`, `COUNT { … }` and `COLLECT { … }` subquery expressions and the
+`CALL { … }` subquery clause are supported (see [WHERE](#where) and
+[CALL { … } subqueries](#call----subqueries)).
 
 The openCypher TCK execution suite is fully green: all 3897 scenarios pass
 (100%), enforced by `tckExecutionBaseline` in `cypher/tck/runner_test.go`. For

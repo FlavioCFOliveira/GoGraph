@@ -38,6 +38,7 @@ import (
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
 
+	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
@@ -45,13 +46,13 @@ import (
 
 // NewMergeSearchFnFromPattern returns a [MergeSearchFn] that finds every
 // node in mutator whose label set contains every label in labels and whose
-// property bag is equal to every (key, value) parsed from propertiesRaw.
+// property bag is equal to every literal (key, value) entry of properties.
 //
 // labels is the slice of pattern labels (may be empty when the pattern is
-// e.g. `(n {key: v})`). propertiesRaw is the opaque literal-map string
-// surfaced by the IR (e.g. `{name: "Alice", age: 30}`); it may be empty.
-// params binds `$name` references in propertiesRaw to query parameters; when
-// empty the parser ignores parameter substitution.
+// e.g. `(n {key: v})`). properties is the parsed property map (a
+// *ast.MapLiteral, e.g. `{name: "Alice", age: 30}`), nil when absent; its keys
+// are used verbatim. params binds `$name` values in properties to query
+// parameters; when empty, parameter values are left to the per-row evaluator.
 //
 // The function returned by [NewMergeSearchFnFromPattern] enumerates candidate
 // nodes, resolves the label and property bag, and admits the node iff every
@@ -64,12 +65,12 @@ import (
 // labelSrc may be nil, in which case the search falls back to the full walk.
 func NewMergeSearchFnFromPattern(
 	labels []string,
-	propertiesRaw string,
+	properties ast.Expression,
 	params map[string]expr.Value,
 	mutator GraphMutator,
 	labelSrc MergeLabelSource,
 ) (MergeSearchFn, error) {
-	return NewMergeSearchFnWithProbe(labels, propertiesRaw, params, mutator, labelSrc, nil)
+	return NewMergeSearchFnWithProbe(labels, properties, params, mutator, labelSrc, nil)
 }
 
 // NewMergeSearchFnWithProbe is [NewMergeSearchFnFromPattern] with an optional
@@ -81,7 +82,7 @@ func NewMergeSearchFnFromPattern(
 // nodes examined changes. A nil prober is the walk.
 func NewMergeSearchFnWithProbe(
 	labels []string,
-	propertiesRaw string,
+	properties ast.Expression,
 	params map[string]expr.Value,
 	mutator GraphMutator,
 	labelSrc MergeLabelSource,
@@ -90,12 +91,12 @@ func NewMergeSearchFnWithProbe(
 	var props []propLiteral
 	var err error
 	if len(params) == 0 {
-		props, err = parsePropLiteral(propertiesRaw)
+		props, err = propMapDeferred(properties)
 	} else {
-		props, err = parsePropLiteralWithParamsMerge(propertiesRaw, params)
+		props, err = propMapWithParams(properties, params, true)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("exec: NewMergeSearchFnFromPattern: parse properties %q: %w", propertiesRaw, err)
+		return nil, fmt.Errorf("exec: NewMergeSearchFnFromPattern: parse properties %q: %w", propMapText(properties), err)
 	}
 
 	wantLabels := make([]string, len(labels))
@@ -490,6 +491,16 @@ func mergePropValueEquals(a, b lpg.PropertyValue) bool {
 			av, _ := a.Bytes()
 			bv, _ := b.Bytes()
 			return bytes.Equal(av, bv)
+		case lpg.PropTemporal:
+			// Same value in the same representation, as the tagged strings that
+			// stored temporals before rmp #3186 compared.
+			av, _ := a.Temporal()
+			bv, _ := b.Temporal()
+			return av == bv
+		case lpg.PropPoint:
+			av, _ := a.Point()
+			bv, _ := b.Point()
+			return av == bv
 		case lpg.PropList:
 			ae, _ := a.List()
 			be, _ := b.List()

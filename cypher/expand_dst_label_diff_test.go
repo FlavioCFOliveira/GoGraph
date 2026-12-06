@@ -189,6 +189,13 @@ func dstLabelRows(t *testing.T, eng *cypher.Engine, q string) []string {
 	return out
 }
 
+// Every engine in this file disables the anchor swap. Since rmp #2604 the swap
+// re-roots an anonymous-head pattern such as `(:USER)-[:FRIEND]->(:ARTICLE)`
+// whenever the count store models a win, which replaces the written expansion
+// this suite isolates; holding it off keeps each comparison a difference of
+// exactly the one option under test. The swap's own answer equivalence is gated
+// by the anchor_swap_*_test.go suites.
+//
 // TestExpandDstLabelPush_AnswerEquivalence is the correctness gate: the same graph
 // and the same queries under two engines differing in exactly one option must
 // return identical rows, in identical order.
@@ -198,8 +205,8 @@ func dstLabelRows(t *testing.T, eng *cypher.Engine, q string) []string {
 // sorted comparison would hide a reordering the rewrite must not cause.
 func TestExpandDstLabelPush_AnswerEquivalence(t *testing.T) {
 	g := dstLabelFixture(t)
-	push := cypher.NewEngineWithOptions(g, cypher.EngineOptions{})
-	nopush := cypher.NewEngineWithOptions(g, cypher.EngineOptions{DisableExpandLabelPush: true})
+	push := cypher.NewEngineWithOptions(g, cypher.EngineOptions{DisableAnchorSwap: true})
+	nopush := cypher.NewEngineWithOptions(g, cypher.EngineOptions{DisableExpandLabelPush: true, DisableAnchorSwap: true})
 
 	for _, q := range dstLabelQueries {
 		t.Run(q.name, func(t *testing.T) {
@@ -237,7 +244,7 @@ func TestExpandDstLabelPush_AnswerEquivalence(t *testing.T) {
 // above could be comparing two identical plans and calling it equivalence.
 func TestExpandDstLabelPush_NoPushWithoutTheGate(t *testing.T) {
 	g := dstLabelFixture(t)
-	nopush := cypher.NewEngineWithOptions(g, cypher.EngineOptions{DisableExpandLabelPush: true})
+	nopush := cypher.NewEngineWithOptions(g, cypher.EngineOptions{DisableExpandLabelPush: true, DisableAnchorSwap: true})
 	before := cypher.ExpandDstLabelPushCount()
 	for _, q := range dstLabelQueries {
 		dstLabelRows(t, nopush, q.query)
@@ -253,12 +260,12 @@ func TestExpandDstLabelPush_PlanDropsTheFilter(t *testing.T) {
 	g := dstLabelFixture(t)
 	const q = "MATCH (:USER)-[:FRIEND]->(:USER) RETURN count(*) AS c"
 
-	pushed, err := cypher.NewEngineWithOptions(g, cypher.EngineOptions{}).
+	pushed, err := cypher.NewEngineWithOptions(g, cypher.EngineOptions{DisableAnchorSwap: true}).
 		Profile(context.Background(), q, nil)
 	if err != nil {
 		t.Fatalf("Profile (push): %v", err)
 	}
-	legacy, err := cypher.NewEngineWithOptions(g, cypher.EngineOptions{DisableExpandLabelPush: true}).
+	legacy, err := cypher.NewEngineWithOptions(g, cypher.EngineOptions{DisableExpandLabelPush: true, DisableAnchorSwap: true}).
 		Profile(context.Background(), q, nil)
 	if err != nil {
 		t.Fatalf("Profile (no push): %v", err)
@@ -287,7 +294,7 @@ func TestExpandDstLabelPush_PlanDropsTheFilter(t *testing.T) {
 // rows and must account for EVERY slot it read.
 func TestExpandDstLabelPush_RejectedSlotsStayAccounted(t *testing.T) {
 	g := dstLabelFixture(t)
-	eng := cypher.NewEngineWithOptions(g, cypher.EngineOptions{})
+	eng := cypher.NewEngineWithOptions(g, cypher.EngineOptions{DisableAnchorSwap: true})
 	plan, err := eng.Profile(context.Background(),
 		"MATCH (:USER)-[:FRIEND]->(:ARTICLE) RETURN count(*) AS c", nil)
 	if err != nil {
@@ -350,8 +357,8 @@ func planField(t *testing.T, line, key string) int {
 // nothing and the case is vacuous.
 func TestExpandDstLabelPush_SnapshotAgreesAfterLabelRemoval(t *testing.T) {
 	g := dstLabelFixture(t)
-	push := cypher.NewEngineWithOptions(g, cypher.EngineOptions{})
-	nopush := cypher.NewEngineWithOptions(g, cypher.EngineOptions{DisableExpandLabelPush: true})
+	push := cypher.NewEngineWithOptions(g, cypher.EngineOptions{DisableAnchorSwap: true})
+	nopush := cypher.NewEngineWithOptions(g, cypher.EngineOptions{DisableExpandLabelPush: true, DisableAnchorSwap: true})
 	const q = "MATCH (:USER)-[:FRIEND]->(:VIP) RETURN count(*) AS c"
 
 	beforeRows := dstLabelRows(t, push, q)
@@ -404,7 +411,7 @@ func dstLabelRowsEqual(a, b []string) bool {
 // smaller than the count for :USER alone.
 func TestExpandDstLabelPush_MultiLabelDestinationIsAConjunction(t *testing.T) {
 	g := dstLabelFixture(t)
-	eng := cypher.NewEngineWithOptions(g, cypher.EngineOptions{})
+	eng := cypher.NewEngineWithOptions(g, cypher.EngineOptions{DisableAnchorSwap: true})
 	count := func(q string) string {
 		rows := dstLabelRows(t, eng, q)
 		if len(rows) != 1 {

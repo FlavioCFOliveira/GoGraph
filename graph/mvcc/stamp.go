@@ -553,12 +553,23 @@ func (w *WriteStamp) EndFor(st *TxState) (*CommitInfo, int64) {
 // Called once per version created, never on a read.
 func (w *WriteStamp) Stamp() (*CommitInfo, uint64) {
 	if st := w.cur.Load(); st != nil {
+		// The writer that adopts st's record carries no handle on st, so it
+		// cannot enter the version in st's write sets: st's abort must fall
+		// back to scanning every store, and st's commit must record itself as
+		// a topology commit (see [TouchedAmbient]).
+		//
+		// The bit is set BEFORE Ensure, never after (rmp #3167 audit). The
+		// owner reads it only after [TxState.Retract], and Retract's swap and
+		// Ensure's load of the record are sequentially consistent atomics on
+		// the same word: if Ensure adopts the record, its load precedes the
+		// swap, so this Touch precedes the owner's read and the owner sees the
+		// bit. Set after Ensure, the owner could retract, read no bit, and
+		// publish without recording the adopted version. When Ensure finds no
+		// window the bit is set needlessly, which only costs a conservative
+		// record or a wider abort scan; [TxState.Arm] clears it.
+		st.Touch(TouchedAmbient)
 		if info := st.Ensure(); info != nil {
 			w.ambient.Add(1)
-			// The writer that adopted st's record carries no handle on st, so
-			// it cannot enter the version in st's write sets: st's abort must
-			// fall back to scanning every store (see [TouchedAmbient]).
-			st.Touch(TouchedAmbient)
 			return info, 0
 		}
 	}
@@ -583,6 +594,12 @@ func (w *WriteStamp) UntransactedStamp() (*CommitInfo, uint64) {
 	}
 	w.untracked.Add(1)
 	ts := w.clock.NextCommitTS()
+	// Recorded as a topology commit BEFORE it is published, whichever store the
+	// version belongs to: an untransacted write is visible the instant it is
+	// published, and nothing here says whether it changed topology, so it is
+	// counted as one. Over-recording only costs a cache reuse; under-recording
+	// would let a cached projection omit a visible arc (rmp #3167).
+	w.clock.NoteTopologyCommit(ts)
 	w.clock.PublishCommitTS(ts)
 	return nil, ts
 }

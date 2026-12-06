@@ -20,7 +20,7 @@ func TestEdgePropTier_PerKindRoundTripPublic(t *testing.T) {
 	g.mustSet(t, "a", "b", "f", Float64Value(1.5))
 	g.mustSet(t, "a", "b", "flag", BoolValue(true))
 	g.mustSet(t, "a", "b", "name", StringValue("edge"))
-	g.mustSet(t, "a", "b", "since", StringValue("\x012020-01-15")) // tagged Date
+	g.mustSet(t, "a", "b", "since", dateOf("2020-01-15")) // a Date
 
 	props := g.EdgeProperties("a", "b")
 	if len(props) != 5 {
@@ -38,7 +38,7 @@ func TestEdgePropTier_PerKindRoundTripPublic(t *testing.T) {
 	if s, _ := props["name"].String(); s != "edge" {
 		t.Fatalf("name = %q", s)
 	}
-	if s, _ := props["since"].String(); s != "\x012020-01-15" {
+	if s := dateText(props["since"]); s != "2020-01-15" {
 		t.Fatalf("since = %q (date round-trip)", s)
 	}
 }
@@ -217,8 +217,8 @@ func TestEdgePropTier_DensePathNoValidityBitmap(t *testing.T) {
 
 // TestEdgePropTier_FullScanPropertyBased drives the public surface with random
 // add-edge / set / del / remove-edge operations against an oracle of the
-// per-pair coalesced property map, asserting EdgeProperties matches after every
-// step. This exercises the full lockstep write/read reconciliation (fan-out on
+// per-slot property maps coalesced per pair, asserting EdgeProperties matches
+// after every step. This exercises the full lockstep write/read reconciliation (fan-out on
 // write across parallel slots, coalesce on read) end-to-end.
 func TestEdgePropTier_FullScanPropertyBased(t *testing.T) {
 	t.Parallel()
@@ -237,10 +237,12 @@ func runPublicOracle(t *testing.T, seed int64) {
 	g := New[string, int64](adjlist.Config{})
 	nodes := []string{"a", "b", "c"}
 	keys := []string{"k1", "k2"}
-	// oracle[pair] = the coalesced per-pair property map; present iff >=1 edge.
+	// slots[pair] holds one property map per adjacency slot of the pair, in slot
+	// order: since rmp #3137 each slot's cells are its relationship's own, a
+	// per-pair write lands on every slot, and a removed slot takes its cells
+	// with it. The per-pair view is the slots coalesced, the highest winning.
 	type pair struct{ s, d string }
-	oracle := map[pair]map[string]int64{}
-	edges := map[pair]int{} // parallel-edge count per pair
+	slots := map[pair][]map[string]int64{}
 
 	val := func() int64 { return int64(rng.Intn(5)) }
 
@@ -249,41 +251,48 @@ func runPublicOracle(t *testing.T, seed int64) {
 		d := nodes[rng.Intn(len(nodes))]
 		p := pair{s, d}
 		switch rng.Intn(4) {
-		case 0: // add edge
+		case 0: // add edge: a new, empty slot
 			if err := g.AddEdge(s, d, 1); err != nil {
 				t.Fatalf("AddEdge: %v", err)
 			}
-			edges[p]++
-		case 1: // set property (only meaningful when the edge exists)
-			if edges[p] == 0 {
+			slots[p] = append(slots[p], map[string]int64{})
+		case 1: // set property on every slot (only meaningful when the edge exists)
+			if len(slots[p]) == 0 {
 				continue
 			}
 			k := keys[rng.Intn(len(keys))]
 			v := val()
 			g.mustSet(t, s, d, k, Int64Value(v))
-			if oracle[p] == nil {
-				oracle[p] = map[string]int64{}
+			for _, m := range slots[p] {
+				m[k] = v
 			}
-			oracle[p][k] = v
-		case 2: // del property
-			if edges[p] == 0 {
+		case 2: // del property on every slot
+			if len(slots[p]) == 0 {
 				continue
 			}
 			k := keys[rng.Intn(len(keys))]
 			if err := g.DelEdgeProperty(s, d, k); err != nil {
 				t.Fatal(err)
 			}
-			if oracle[p] != nil {
-				delete(oracle[p], k)
+			for _, m := range slots[p] {
+				delete(m, k)
 			}
-		case 3: // remove one edge
-			if edges[p] == 0 {
+		case 3: // remove one edge: the first slot, with its cells
+			if len(slots[p]) == 0 {
 				continue
 			}
 			must(t).E(g.RemoveEdge(s, d))
-			edges[p]--
-			if edges[p] == 0 {
-				delete(oracle, p) // last-edge removal drops the pair's properties
+			slots[p] = slots[p][1:]
+		}
+		oracle := map[pair]map[string]int64{}
+		for pp, ms := range slots {
+			for _, m := range ms {
+				for k, v := range m {
+					if oracle[pp] == nil {
+						oracle[pp] = map[string]int64{}
+					}
+					oracle[pp][k] = v
+				}
 			}
 		}
 		// Assert EdgeProperties matches the oracle for every node pair.
@@ -332,7 +341,7 @@ func TestEdgePropTier_HeterogeneousKindAcrossEdges(t *testing.T) {
 	g.mustSet(t, "a", "c", "v", StringValue("forty-two"))
 	g.mustSet(t, "a", "d", "v", Float64Value(4.2))
 	g.mustSet(t, "a", "e", "v", BoolValue(true))
-	g.mustSet(t, "a", "f", "v", StringValue("\x012020-01-15")) // tagged Date
+	g.mustSet(t, "a", "f", "v", dateOf("2020-01-15")) // a Date
 
 	// Each edge reads back exactly its own kind and value.
 	check := func(dst string, kind PropertyKind, verify func(PropertyValue) bool) {
@@ -351,7 +360,7 @@ func TestEdgePropTier_HeterogeneousKindAcrossEdges(t *testing.T) {
 	check("c", PropString, func(v PropertyValue) bool { s, _ := v.String(); return s == "forty-two" })
 	check("d", PropFloat64, func(v PropertyValue) bool { f, _ := v.Float64(); return f == 4.2 })
 	check("e", PropBool, func(v PropertyValue) bool { b, _ := v.Bool(); return b })
-	check("f", PropString, func(v PropertyValue) bool { s, _ := v.String(); return s == "\x012020-01-15" })
+	check("f", PropTemporal, func(v PropertyValue) bool { return dateText(v) == "2020-01-15" })
 
 	// The block holds one column per (key, kind): v as int64, string, float64,
 	// bool, and date (5 distinct columns), and no boxed-overflow spill structure.

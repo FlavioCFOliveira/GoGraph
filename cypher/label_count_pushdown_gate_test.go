@@ -181,7 +181,7 @@ func TestLabelCount_DisableParallelScanKeepsConstantTimeCount(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Explain: %v", err)
 	}
-	if got := strings.TrimSpace(plan); got != lcPlanPushdown {
+	if got := stripEstimates(strings.TrimSpace(plan)); got != lcPlanPushdown {
 		t.Fatalf("plan with DisableParallelScan:true is\n%s\nwant\n%s", got, lcPlanPushdown)
 	}
 }
@@ -228,7 +228,7 @@ func TestLabelCount_LabelCardinalityNotGraphOrder(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Explain rare: %v", err)
 	}
-	if got := strings.TrimSpace(rarePlan); got != lcPlanPushdown {
+	if got := stripEstimates(strings.TrimSpace(rarePlan)); got != lcPlanPushdown {
 		t.Errorf("count over %d :Rare nodes in a %d-node graph plans\n%s\nwant\n%s",
 			rareN, bigOrder, got, lcPlanPushdown)
 	}
@@ -237,7 +237,7 @@ func TestLabelCount_LabelCardinalityNotGraphOrder(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Explain dense: %v", err)
 	}
-	if got := strings.TrimSpace(densePlan); got != lcPlanPushdown {
+	if got := stripEstimates(strings.TrimSpace(densePlan)); got != lcPlanPushdown {
 		t.Errorf("count over %d :Item nodes in a %d-node graph plans\n%s\nwant\n%s: "+
 			"the %dx LARGER count is still the one denied the constant-time read",
 			denseN, denseN, got, lcPlanPushdown, denseN/rareN)

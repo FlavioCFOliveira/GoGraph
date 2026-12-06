@@ -3,44 +3,37 @@ package main
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"strings"
 	"sync"
 	"testing"
 )
 
-// seedForPlandiff initialises dir, applies the canonical fixture, and closes the
-// store so a subsequent openStore (inside runPlandiff) has exclusive WAL access.
-func seedForPlandiff(t *testing.T, dir string) {
-	t.Helper()
-	if err := initEmpty(dir); err != nil {
-		t.Fatalf("initEmpty: %v", err)
-	}
-	o, err := openStore(context.Background(), dir)
-	if err != nil {
-		t.Fatalf("openStore: %v", err)
-	}
-	if _, err := seedFixture(o.store); err != nil {
-		t.Fatalf("seedFixture: %v", err)
-	}
-	if err := o.Close(); err != nil {
-		t.Fatalf("close: %v", err)
-	}
-}
-
-// plandiffOnce runs the whole `plandiff` subcommand ONCE for the whole package and
-// caches its output, so the two acceptance tests below assert against the same run.
+// plandiffOnce runs the whole `plandiff` subcommand TWICE on one store for the
+// whole package and caches both outputs, so the acceptance tests below assert
+// against the same runs: the first seeds the content layer, the second must find
+// it already seeded.
 //
 // Sharing matters for cost, not convenience. The scenarios execute real traversals,
-// the short test layer runs under `-race`, and each test driving its own run doubled a
-// package that had already reached 548 s. One run, two sets of assertions.
+// the short test layer runs under `-race`, and each test driving its own runs
+// tripled the plandiff work of a package that had already reached 548 s. Two runs,
+// two sets of assertions. Each run takes ONE timed run per scenario arm
+// (plandiffConfig.timingRuns): the tests assert no timing.
 var (
-	plandiffOnceGuard sync.Once
-	plandiffOnceOut   string
-	plandiffOnceErr   error
+	plandiffOnceGuard  sync.Once
+	plandiffOnceFirst  string
+	plandiffOnceSecond string
+	plandiffOnceErr    error
 )
 
-func plandiffOutput(t *testing.T) string {
+// plandiffTestConfig is the configuration both shared runs use.
+func plandiffTestConfig(dir string) plandiffConfig {
+	return plandiffConfig{dir: dir, scale: 1, timingRuns: 1}
+}
+
+// plandiffOutputs returns the outputs of the first and the second shared run.
+func plandiffOutputs(t *testing.T) (first, second string) {
 	t.Helper()
 	plandiffOnceGuard.Do(func() {
 		dir, err := os.MkdirTemp("", "plandiff-shared-")
@@ -67,17 +60,21 @@ func plandiffOutput(t *testing.T) string {
 			plandiffOnceErr = err
 			return
 		}
-		var buf bytes.Buffer
-		if err := runPlandiff(context.Background(), plandiffConfig{dir: dir, scale: 1}, &buf); err != nil {
-			plandiffOnceErr = err
+		var a, b bytes.Buffer
+		if err := runPlandiff(context.Background(), plandiffTestConfig(dir), &a); err != nil {
+			plandiffOnceErr = fmt.Errorf("runPlandiff (1): %w", err)
 			return
 		}
-		plandiffOnceOut = buf.String()
+		if err := runPlandiff(context.Background(), plandiffTestConfig(dir), &b); err != nil {
+			plandiffOnceErr = fmt.Errorf("runPlandiff (2): %w", err)
+			return
+		}
+		plandiffOnceFirst, plandiffOnceSecond = a.String(), b.String()
 	})
 	if plandiffOnceErr != nil {
-		t.Fatalf("shared plandiff run: %v", plandiffOnceErr)
+		t.Fatalf("shared plandiff runs: %v", plandiffOnceErr)
 	}
-	return plandiffOnceOut
+	return plandiffOnceFirst, plandiffOnceSecond
 }
 
 // TestPlandiff_BothPeepholesFire is the T#2119 acceptance test: on a graph
@@ -86,7 +83,7 @@ func plandiffOutput(t *testing.T) string {
 // surface the exact count-store work contrast. It asserts only the deterministic
 // facts — never the volatile wall-clock — so it is stable across machines.
 func TestPlandiff_BothPeepholesFire(t *testing.T) {
-	out := plandiffOutput(t)
+	out, _ := plandiffOutputs(t)
 
 	// Deterministic cardinalities: base fixture (5 users / 3 posts / 5 comments)
 	// plus the synthetic layer (2000 / 1500 / 100).
@@ -147,27 +144,16 @@ func TestPlandiff_BothPeepholesFire(t *testing.T) {
 // the second invocation reports content.seeded_now=false and still fires both
 // peepholes (the persisted skew survives the reopen).
 func TestPlandiff_Idempotent(t *testing.T) {
-	dir := t.TempDir()
-	seedForPlandiff(t, dir)
-
-	var first bytes.Buffer
-	if err := runPlandiff(context.Background(), plandiffConfig{dir: dir, scale: 1}, &first); err != nil {
-		t.Fatalf("runPlandiff (1): %v", err)
+	first, second := plandiffOutputs(t)
+	if !strings.Contains(first, "# content.seeded_now=true") {
+		t.Fatalf("first run should seed the content layer:\n%s", first)
 	}
-	if !strings.Contains(first.String(), "# content.seeded_now=true") {
-		t.Fatalf("first run should seed the content layer:\n%s", first.String())
+	if !strings.Contains(second, "# content.seeded_now=false") {
+		t.Fatalf("second run should NOT re-seed:\n%s", second)
 	}
-
-	var second bytes.Buffer
-	if err := runPlandiff(context.Background(), plandiffConfig{dir: dir, scale: 1}, &second); err != nil {
-		t.Fatalf("runPlandiff (2): %v", err)
-	}
-	if !strings.Contains(second.String(), "# content.seeded_now=false") {
-		t.Fatalf("second run should NOT re-seed:\n%s", second.String())
-	}
-	if !strings.Contains(second.String(), "# anchor-swap.reordered=true") ||
-		!strings.Contains(second.String(), "# disjoint-reorder.reordered=true") {
-		t.Fatalf("second run should still fire both peepholes:\n%s", second.String())
+	if !strings.Contains(second, "# anchor-swap.reordered=true") ||
+		!strings.Contains(second, "# disjoint-reorder.reordered=true") {
+		t.Fatalf("second run should still fire both peepholes:\n%s", second)
 	}
 }
 
@@ -218,7 +204,7 @@ func lastPlanBlock(t *testing.T, out, start string) string {
 //     scenario measured 1.06x while looking perfectly healthy;
 //   - the swap's exact examined-edge contrast, read from the count-store.
 func TestPlandiff_TraversalScenarios(t *testing.T) {
-	out := plandiffOutput(t)
+	out, _ := plandiffOutputs(t)
 
 	// The seek must be VISIBLE in the plan and must differ between the arms. Both
 	// strings are physical plan details, so this fails if the operator stops seeking or
@@ -278,5 +264,50 @@ func TestPlandiff_TraversalScenarios(t *testing.T) {
 				t.Fatalf("scenario %s is missing telemetry %q in:\n%s", scenario, key, out)
 			}
 		}
+	}
+}
+
+// TestPlandiff_EngagementCountersReported pins that every scenario reports, for
+// both arms, which columnar and parallel operators its measured run engaged, as
+// read from the persistent engagement counters (rmp #2123), and that the
+// report is not vacuous: at least one arm of the run engaged something.
+func TestPlandiff_EngagementCountersReported(t *testing.T) {
+	out, _ := plandiffOutputs(t)
+	scenarios := []string{"anchor-swap", "disjoint-reorder", "expand-into-mutual", "expand-into-triangle", "symmetric-anchor-swap"}
+	engaged := 0
+	for _, s := range scenarios {
+		for _, arm := range []string{".disabled", ".enabled"} {
+			key := "# " + s + arm + ".engage.total="
+			i := strings.Index(out, key)
+			if i < 0 {
+				t.Fatalf("scenario %s arm %s reports no engagement total in:\n%s", s, arm, out)
+			}
+			rest := out[i+len(key):]
+			if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
+				rest = rest[:nl]
+			}
+			if rest != "0" {
+				engaged++
+			}
+		}
+	}
+	for _, line := range strings.Split(out, "\n") {
+		if strings.Contains(line, ".engage.") && !strings.HasSuffix(line, ".engage.total=0") {
+			t.Logf("witness: %s", line)
+		}
+	}
+	// The anchor swap is visible in the counters themselves: the written plan
+	// expands column-major from the post side, the swapped one does not.
+	for _, want := range []string{
+		"# anchor-swap.disabled.engage.columnar_expand.engage=1",
+		"# anchor-swap.disabled.engage.columnar_project.engage=1",
+		"# anchor-swap.enabled.engage.columnar_project.engage=1",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing engagement evidence %q", want)
+		}
+	}
+	if engaged == 0 {
+		t.Fatalf("no scenario arm engaged any columnar or parallel operator; the engagement report is vacuous:\n%s", out)
 	}
 }

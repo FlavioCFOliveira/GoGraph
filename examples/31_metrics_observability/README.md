@@ -123,6 +123,10 @@ stats.misestimated_pairs=1
 stats.misestimated_cleared_by_refresh=1
 metric.present.cypher.Run=true
 metric.present.cypher.RunInTx=true
+metric.present.cypher.query.started=true
+metric.present.cypher.query.completed=true
+metric.present.cypher.query.latency=true
+metric.present.cypher.query.rows=true
 metric.present.cypher.plan_cache.misses=true
 metric.present.cypher.plan_cache.hits=true
 metric.present.search.Dijkstra=true
@@ -166,8 +170,8 @@ metric.present.lpg.mvcc.oldest_snapshot_age=true
 metric.present.lpg.mvcc.snapshots.active=true
 metric.present.lpg.mvcc.vacuum.passes=true
 metric.present.lpg.mvcc.vacuum.pass=true
-metric.present.count=45
-metric.expected.count=45
+metric.present.count=49
+metric.expected.count=49
 ```
 
 Followed by `# `-prefixed telemetry that varies per run and per machine,

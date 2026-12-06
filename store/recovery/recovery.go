@@ -36,7 +36,9 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/crashpoint"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgrestore"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
+	"github.com/FlavioCFOliveira/GoGraph/internal/snaprestore"
 	"github.com/FlavioCFOliveira/GoGraph/store/snapshot"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
@@ -646,6 +648,10 @@ type Op struct {
 	TxnSeq  uint64
 	Kind    txn.OpKind
 	Version uint8
+	// LegacyTags reports that the op came from a WAL frame older than
+	// [walTemporalKindVersion], whose property strings may be tagged temporals
+	// (rmp #3186). [Decode] leaves it false; the replay sets it from the frame.
+	LegacyTags bool
 }
 
 // CommitTS returns the MVCC commit timestamp carried by a [txn.OpCommit] marker,
@@ -764,6 +770,9 @@ var ErrMissingSnapshot = errors.New("recovery: WAL prefix was truncated by a che
 //   - 0xFD ([txn.OpRecordV3]) introduces a v3 (tagged, transaction-
 //     grouped) record; the body after the txnSeq word is copied into
 //     [Op.Body] verbatim for the typed open path.
+//   - 0xFB ([txn.OpRecordV4]) is a v3 record under a marker older builds
+//     refuse (rmp #2202); it is decoded exactly as v3 and reported with
+//     [Op.Version] = [txn.OpRecordV3].
 //   - 0xFE ([txn.OpRecordV2]) introduces a v2 (tagged) record; the
 //     remainder up to the uint16-length-prefixed trailing label is
 //     copied into [Op.Body] verbatim for the typed open path.
@@ -777,9 +786,42 @@ func Decode(payload []byte) (Op, error) {
 		metrics.IncCounter("store.recovery.Decode.errors", 1)
 		return Op{}, errors.New("recovery: short payload")
 	}
+	return decodeWith(payload, true)
+}
+
+// checkIndexKind refuses a CREATE INDEX record whose kind this build does not
+// know (audit F6 of rmp #2166). The refusal is [ErrUnsupportedRecordVersion],
+// fail-stop on open: an unknown kind must never be read as some other index.
+func checkIndexKind(op Op, err error) (Op, error) {
+	if err != nil || op.Kind != txn.OpCreateIndex || len(op.Body) == 0 {
+		return op, err
+	}
+	if k := txn.IndexKind(op.Body[0]); k > txn.IndexKindBSI {
+		metrics.IncCounter("store.recovery.Decode.errors", 1)
+		return Op{}, fmt.Errorf("%w: unknown index kind %d", ErrUnsupportedRecordVersion, k)
+	}
+	return op, nil
+}
+
+// decodeWith is [Decode] with the [txn.OpRecordV4] marker optionally refused.
+// acceptV4=false reproduces the dispatch of every build that predates the
+// marker (rmp #2202), which refuses it through the default branch below; the
+// tests use it to prove such a build refuses a store holding a v4 frame
+// rather than misreading it (see [replayAcceptsV4]).
+func decodeWith(payload []byte, acceptV4 bool) (Op, error) {
+	if len(payload) < 1 {
+		metrics.IncCounter("store.recovery.Decode.errors", 1)
+		return Op{}, errors.New("recovery: short payload")
+	}
+	if payload[0] == txn.OpRecordV4 && acceptV4 {
+		// Byte-identical to v3 apart from the marker, so it is decoded AS v3:
+		// every consumer downstream sees an ordinary v3 op. The marker exists
+		// only to make older builds refuse the frame.
+		return checkIndexKind(decodeV3(payload))
+	}
 	switch payload[0] {
 	case txn.OpRecordV3:
-		return decodeV3(payload)
+		return checkIndexKind(decodeV3(payload))
 	case txn.OpRecordV2:
 		return decodeV2(payload)
 	case wal.ControlRecordTag:
@@ -882,7 +924,10 @@ type ConstraintRecord struct {
 	Property string
 	// Name is the user-defined constraint name.
 	Name string
-	// Kind selects UNIQUE vs NOT NULL.
+	// PropertyType is the canonical type text of a property-type constraint
+	// (rmp #2202), and the empty string for every other kind.
+	PropertyType string
+	// Kind selects UNIQUE, NOT NULL or PROPERTY TYPE.
 	Kind txn.ConstraintKind
 }
 
@@ -912,12 +957,19 @@ func decodeConstraintBody(kind txn.OpKind, body []byte) (ConstraintRecord, bool)
 	if !ok {
 		return ConstraintRecord{}, false
 	}
-	name, _, ok := readU16String(rest)
+	name, rest, ok := readU16String(rest)
 	if !ok {
 		return ConstraintRecord{}, false
 	}
+	var ptype string
+	if ck == txn.ConstraintPropertyType {
+		// The canonical type text follows the name for this kind (rmp #2202).
+		if ptype, _, ok = readU16String(rest); !ok {
+			return ConstraintRecord{}, false
+		}
+	}
 	_ = kind // kind is implied by the caller; the body tag is authoritative.
-	return ConstraintRecord{Kind: ck, Label: label, Property: prop, Name: name}, true
+	return ConstraintRecord{Kind: ck, Label: label, Property: prop, Name: name, PropertyType: ptype}, true
 }
 
 // readU16String reads a uint16 little-endian length prefix followed by that
@@ -1422,10 +1474,8 @@ func openCodec[N comparable, W any](
 	}
 
 	var snapLabels snapshot.LabelsReadback
-	var snapProps snapshot.PropertiesReadback
-	var snapEdgeHandles snapshot.EdgeHandlesReadback
 	var snapIndexes []snapshot.IndexReadback
-	var haveSnapLabels, haveSnapProps, haveSnapEdgeHandles bool
+	var haveSnapLabels bool
 	// snapshotSideAppliedEarly records that the snapshot's labels and
 	// properties were applied BEFORE WAL replay (the self-sufficient path);
 	// the deferred after-WAL apply below is then skipped for them.
@@ -1505,7 +1555,23 @@ func openCodec[N comparable, W any](
 		return res, lerr
 	}
 	defer func() { _ = wlog.Close() }()
-	_, segmented := wlog.Control()
+	ctl, segmented := wlog.Control()
+
+	// MIGRATE A STORE WRITTEN BEFORE rmp #3138 (see compat_replay.go). Its WAL
+	// is replayed with the compatibility rule, its snapshot restored with the v1
+	// rule, and the store is checkpointed and its control file rewritten before
+	// this function returns. A current manifest beside a version-1 control file
+	// is such a migration that died after publishing its snapshot: only the
+	// control file is left to rewrite.
+	preA := isPreAStore(fsys, walPath, haveManifest, loaded.Manifest.Version, ctl, segmented)
+	finishFormat := needsFormatFinish(haveManifest, loaded.Manifest.Version, ctl, segmented)
+	if preA {
+		if legacy == nil {
+			legacy = &legacyReplay{}
+		}
+		legacy.compat = newCompatReplay(legacy.undirected)
+		metrics.IncCounter("store.recovery.preAMigration.started", 1)
+	}
 
 	// Reconstruct the graph with the persisted shape (or the default when no
 	// manifest / no persisted config). The config is fixed for the lifetime
@@ -1529,18 +1595,17 @@ func openCodec[N comparable, W any](
 		// is zero and contributes nothing.
 		res.MaxCommitTS = loaded.Manifest.CommitTS
 		snapLabels = loaded.Labels
-		snapProps = loaded.Properties
-		snapEdgeHandles = loaded.EdgeHandles
 		snapIndexes = loaded.Indexes
 		// Seed the constraint accumulator with the snapshot's durable
 		// constraint set so a checkpoint that truncated the WAL prefix does
 		// not lose constraints; WAL ops replayed below layer on top.
 		for _, c := range loaded.Constraints.Specs {
 			cAcc.applyCreate(ConstraintRecord{
-				Kind:     txn.ConstraintKind(c.Kind),
-				Label:    c.Label,
-				Property: c.Property,
-				Name:     c.Name,
+				Kind:         txn.ConstraintKind(c.Kind),
+				Label:        c.Label,
+				Property:     c.Property,
+				Name:         c.Name,
+				PropertyType: c.PropertyType,
 			})
 		}
 		// Seed the index accumulator with the snapshot's durable index-definition
@@ -1558,8 +1623,6 @@ func openCodec[N comparable, W any](
 			})
 		}
 		haveSnapLabels = len(loaded.Labels.NodeLabels) > 0 || len(loaded.Labels.EdgeLabels) > 0
-		haveSnapProps = len(loaded.Properties.NodeProperties) > 0 || len(loaded.Properties.EdgeProperties) > 0
-		haveSnapEdgeHandles = len(loaded.EdgeHandles.Records) > 0
 
 		// v3 snapshot: the mapper.bin payload re-seeds the in-memory
 		// interning table BEFORE WAL replay so the rest of the load
@@ -1660,26 +1723,20 @@ func openCodec[N comparable, W any](
 				}
 				res.SnapshotLabels = len(loaded.Labels.NodeLabels) + len(loaded.Labels.EdgeLabels)
 			}
-			if haveSnapProps {
-				if err := snapshot.ApplyPropertiesToGraph(g, loaded.Properties); err != nil {
-					metrics.IncCounter("store.recovery.openCodec.errors", 1)
-					return res, fmt.Errorf("recovery: apply snapshot properties: %w", err)
-				}
-				res.SnapshotProperties = len(loaded.Properties.NodeProperties) + len(loaded.Properties.EdgeProperties)
-			}
-			// Per-handle edge metadata: re-attach each parallel edge's
-			// per-CREATE type and properties keyed to the stable handle the
-			// CSR component already re-stamped onto the adjacency slot. Applied
+			// Properties, then per-handle edge metadata: each parallel edge's
+			// per-CREATE type and properties keyed to the stable handle the CSR
+			// component already re-stamped onto the adjacency slot. Applied
 			// BEFORE WAL replay (self-sufficient path) so the WAL tail's
 			// per-handle mutations win chronologically, and seeded with the
 			// handle high-water counter so post-recovery edge creation never
-			// re-mints a live handle (invariant I5).
-			if haveSnapEdgeHandles {
-				if err := snapshot.ApplyEdgeHandlesToGraph(g, loaded.EdgeHandles); err != nil {
-					metrics.IncCounter("store.recovery.openCodec.errors", 1)
-					return res, fmt.Errorf("recovery: apply snapshot edge handles: %w", err)
-				}
+			// re-mints a live handle (invariant I5). Both are streamed from the
+			// snapshot directory; see restoreSnapshotStreams.
+			n, err := restoreSnapshotStreams(g, &loaded, legacy)
+			if err != nil {
+				metrics.IncCounter("store.recovery.openCodec.errors", 1)
+				return Result[N, W]{Graph: lpg.New[N, W](defaultRecoveryConfig())}, err
 			}
+			res.SnapshotProperties = n
 			snapshotSideAppliedEarly = true
 		}
 	}
@@ -1741,7 +1798,7 @@ func openCodec[N comparable, W any](
 	// counters are independent, so this is safe whether or not an engine is
 	// later wired in.
 	for i := range res.Constraints {
-		g.AddStoreConstraint(uint8(res.Constraints[i].Kind), res.Constraints[i].Label, res.Constraints[i].Property)
+		g.AddStoreConstraintTyped(uint8(res.Constraints[i].Kind), res.Constraints[i].Label, res.Constraints[i].Property, res.Constraints[i].PropertyType)
 	}
 
 	// Finalise the recovered index definitions: the snapshot's durable index
@@ -1804,24 +1861,20 @@ func openCodec[N comparable, W any](
 	// Apply snapshot-side properties after labels for symmetry with
 	// the write order. Resilient skip-on-unresolved semantics mirror
 	// the labels apply path.
-	if haveSnapProps && !snapshotSideAppliedEarly {
-		if err := snapshot.ApplyPropertiesToGraph(g, snapProps); err != nil {
-			metrics.IncCounter("store.recovery.openCodec.errors", 1)
-			return res, fmt.Errorf("recovery: apply snapshot properties: %w", err)
-		}
-		res.SnapshotProperties = len(snapProps.NodeProperties) + len(snapProps.EdgeProperties)
-	}
+	//
 	// Per-handle edge metadata on the mapper-less (v2) path: applied after the
 	// WAL replay so the mapper has interned every node the snapshot records.
 	// The handle-keyed stores are NodeID-keyed and do not require the edge to
 	// be present, so this is safe even when the v2 CSR carried no handle
-	// column. The self-sufficient path applied these before WAL replay
-	// (snapshotSideAppliedEarly), so it is skipped here.
-	if haveSnapEdgeHandles && !snapshotSideAppliedEarly {
-		if err := snapshot.ApplyEdgeHandlesToGraph(g, snapEdgeHandles); err != nil {
+	// column. The self-sufficient path applied both before WAL replay
+	// (snapshotSideAppliedEarly), so they are skipped here.
+	if haveManifest && !snapshotSideAppliedEarly {
+		n, err := restoreSnapshotStreams(g, &loaded, legacy)
+		if err != nil {
 			metrics.IncCounter("store.recovery.openCodec.errors", 1)
-			return res, fmt.Errorf("recovery: apply snapshot edge handles: %w", err)
+			return Result[N, W]{Graph: lpg.New[N, W](defaultRecoveryConfig())}, err
 		}
+		res.SnapshotProperties = n
 	}
 	// SECONDARY INDEXES ARE REPORTED, NEVER LOADED (rmp #2490).
 	//
@@ -1905,7 +1958,79 @@ func openCodec[N comparable, W any](
 		metrics.IncCounter("store.recovery.openCodec.errors", 1)
 		return res, err
 	}
+	// FINISH AN INTERRUPTED EDGE-PROPERTY FORMAT MIGRATION (rmp #3138): a
+	// current-format snapshot beside a version-1 control file.
+	if err := finishFormatMigration(fsys, dir, finishFormat, res.IsClean()); err != nil {
+		metrics.IncCounter("store.recovery.openCodec.errors", 1)
+		return res, err
+	}
 	return res, nil
+}
+
+// restoreSnapshotStreams applies the snapshot's properties and then its
+// per-handle edge metadata to g, streaming properties.bin and edgehandles.bin
+// from the snapshot directory when loaded came from the streamed loader
+// (internal/snaprestore, rmp #3134), and returns the number of property
+// records applied. A snapshot without either component applies nothing.
+//
+// A streamed component's CRC32C is known only after its last record has been
+// applied, so on ANY error g holds a partial, possibly corrupt restore: the
+// caller must discard g and return the empty diagnostic graph, never res.Graph,
+// so the open fails with nothing returned or published — the outcome
+// snapshot.LoadSnapshotFull gave by rejecting the file before any apply. A
+// corrupt component is reported as a snapshot-open failure wrapping
+// snapshot.ErrCorrupted, as that loader reported it; so is a listed component
+// that cannot be opened (snaprestore.ErrOpen).
+//
+// A version-6 snapshot restores its edge records onto the handle-less slots
+// only (rmp #3138). For a store written before that task (legacy.compat
+// non-nil) the restore seeds the compatibility replay's record bits from
+// edgehandles.bin, feeds the per-pair shadow of a legacy undirected store, and
+// counts and logs the pairs that mix slots with and without a record
+// (condition C4 of the design).
+func restoreSnapshotStreams[N comparable, W any](g *lpg.Graph[N, W], loaded *snapshot.LoadedSnapshot, legacy *legacyReplay) (int, error) {
+	popts := snaprestore.PropertyRestoreOptions{
+		HandlelessEdges: loaded.Manifest.Version >= snapshot.ManifestVersionSlotProps,
+		MintedAbove:     maxHandleOf(loaded.CSR.Handles),
+	}
+	var hopts snaprestore.EdgeHandleRestoreOptions
+	c := legacy.compatState()
+	if c != nil {
+		hopts.CountMixedPairs = true
+		hopts.ObserveHandle = func(src, _ graph.NodeID, handle uint64) { c.set(src, handle) }
+		if c.pairProps != nil {
+			popts.ObserveEdge = c.observePairProperty
+		}
+	}
+	n, err := snaprestore.RestoreProperties(g, loaded, popts)
+	if err != nil {
+		if snapshotOpenFailure(err) {
+			return 0, fmt.Errorf("recovery: snapshot open: %w", err)
+		}
+		return 0, fmt.Errorf("recovery: apply snapshot properties: %w", err)
+	}
+	stats, err := snaprestore.RestoreEdgeHandles(g, loaded, hopts)
+	if c != nil {
+		c.mixedPairs, c.slotMissing = stats.MixedPairs, stats.SlotMissing
+		if stats.MixedPairs > 0 {
+			metrics.IncCounter("store.recovery.preAMigration.mixedPairs", uint64(stats.MixedPairs))
+		}
+		logPreARestore(stats)
+	}
+	if err != nil {
+		if snapshotOpenFailure(err) {
+			return 0, fmt.Errorf("recovery: snapshot open: %w", err)
+		}
+		return 0, fmt.Errorf("recovery: apply snapshot edge handles: %w", err)
+	}
+	return n, nil
+}
+
+// snapshotOpenFailure reports whether err from a streamed restore is a failure
+// of the snapshot itself — a corrupt component, or one the manifest lists that
+// cannot be opened (rmp #3143 F5) — rather than the graph refusing a write.
+func snapshotOpenFailure(err error) bool {
+	return errors.Is(err, snapshot.ErrCorrupted) || errors.Is(err, snaprestore.ErrOpen)
 }
 
 // ensurePrefixMarker makes the WAL prefix marker for walPath durable when due
@@ -2081,7 +2206,7 @@ func ReplayWAL[N comparable, W any](
 // snapshot reconciliation and ReplayWAL snapshots the fresh ones it owns. The
 // returned error is non-nil only for a ctx cancellation observed mid-replay.
 //
-// redo is the snapshot's redo position R, or -1 for none. A [wal.CurrentVersion]
+// redo is the snapshot's redo position R, or -1 for none. A [wal.PositionedVersion]-or-later
 // frame below R is validated but not applied: its sequence and commit timestamp
 // still count, but no graph op below R is applied, because the snapshot already
 // holds its effect. When schemaBelowRedo is set the schema DDL of a transaction
@@ -2105,6 +2230,7 @@ func replayWALInto[N comparable, W any](
 	idBase *[graph.MapperShards]uint64,
 	legacy *legacyReplay,
 ) (ReplayResult, error) {
+	acceptV4 := replayAcceptsV4(ctx)
 	var res ReplayResult
 	// WAL v2 step 4: the node id marks the log's reservations and clean-close
 	// records name, applied to the mapper once the replay ends, whatever ends it.
@@ -2146,18 +2272,19 @@ func replayWALInto[N comparable, W any](
 				return res, err
 			}
 		}
-		if !crossed && f.Version == wal.CurrentVersion && int64(f.Pos) >= redo { //nolint:gosec // G115: positions are bounded by int64 file arithmetic
+		if !crossed && f.Version >= wal.PositionedVersion && int64(f.Pos) >= redo { //nolint:gosec // G115: positions are bounded by int64 file arithmetic
 			if int64(f.Pos) > redo { //nolint:gosec // G115: as above
 				res.TailErr = fmt.Errorf("%w: redo position %d, next frame at %d", ErrRedoPointNotFrameBoundary, redo, f.Pos)
 				break
 			}
 			crossed, belowPending = true, len(pending)
 		}
-		op, derr := Decode(f.Payload)
+		op, derr := decodeWith(f.Payload, acceptV4)
 		if derr != nil {
 			res.TailErr = derr
 			break
 		}
+		op.LegacyTags = f.Version < walTemporalKindVersion
 		if op.Version == wal.ControlRecordTag {
 			switch byte(op.Kind) {
 			case wal.CtlReserveIDs:
@@ -2458,13 +2585,23 @@ func applyOpCodec[N comparable, W any](
 	if mirror && op.Kind == txn.OpRemoveEdge {
 		removing = g.AppendEdgeHandles(src, dst, nil)
 	}
+	c := legacy.compatState()
+	if c != nil {
+		if done, ok := compatBefore(c, g, op.Kind, src, dst, rest, op.LegacyTags); done {
+			return ok
+		}
+	}
 	if !applyDecodedOp(g, op, src, dst, rest, wcodec, touched) {
 		return false
 	}
+	ok := true
 	if mirror {
-		return mirrorLegacyEdgeOp(g, op.Kind, src, dst, rest, removing)
+		ok = mirrorLegacyEdgeOp(g, op.Kind, src, dst, rest, removing)
 	}
-	return true
+	if c != nil && ok {
+		compatAfter(c, g, op.Kind, src, dst, rest)
+	}
+	return ok
 }
 
 // applyDecodedOp applies op, whose endpoints src and dst [applyOpCodec] has
@@ -2600,7 +2737,10 @@ func applyDecodedOp[N comparable, W any](
 		return applySetEdgeLabelByHandle(g, src, dst, rest)
 
 	case txn.OpSetEdgePropertyByHandle:
-		return applySetEdgePropertyByHandle(g, src, dst, rest)
+		return applySetEdgePropertyByHandle(g, src, dst, rest, op.LegacyTags)
+
+	case txn.OpSetEdgePropertiesByHandle:
+		return applySetEdgePropertiesByHandle(g, src, dst, rest, op.LegacyTags)
 
 	case txn.OpDelEdgePropertyByHandle:
 		return applyDelEdgePropertyByHandle(g, src, dst, rest)
@@ -2626,7 +2766,7 @@ func applyDecodedOp[N comparable, W any](
 		rest = rest[kLen:]
 		switch op.Kind {
 		case txn.OpSetNodeProperty:
-			val, _, verr := decodeRecoveryPropertyValue(rest)
+			val, _, verr := decodeReplayPropertyValue(rest, op.LegacyTags)
 			if verr != nil {
 				return false
 			}
@@ -2642,7 +2782,7 @@ func applyDecodedOp[N comparable, W any](
 				return false
 			}
 		case txn.OpSetEdgeProperty:
-			val, _, verr := decodeRecoveryPropertyValue(rest)
+			val, _, verr := decodeReplayPropertyValue(rest, op.LegacyTags)
 			if verr != nil {
 				return false
 			}
@@ -2755,7 +2895,7 @@ func applySetEdgeLabelByHandle[N comparable, W any](g *lpg.Graph[N, W], src, dst
 	if !ok {
 		return false
 	}
-	if err := g.SetEdgeLabelByHandle(src, dst, handle, label); err != nil {
+	if err := replayEdgeLabelByHandle(g, src, dst, handle, label); err != nil {
 		metrics.IncCounter("store.recovery.applyOp.setEdgeLabelErrors", 1)
 		return false
 	}
@@ -2763,12 +2903,41 @@ func applySetEdgeLabelByHandle[N comparable, W any](g *lpg.Graph[N, W], src, dst
 	return true
 }
 
+// replayEdgeLabelByHandle records label for handle on (src, dst) as the replay
+// of an OpSetEdgeLabelByHandle frame. Unlike the live
+// [lpg.Graph.SetEdgeLabelByHandle], it does not refuse a handle no slot carries
+// with [lpg.ErrEdgeHandleNotFound]: a build that predates that refusal accepted
+// such a write and logged it, and its replay must reproduce what that build
+// held. An endpoint the mapper does not know is a no-op, as it was there.
+func replayEdgeLabelByHandle[N comparable, W any](g *lpg.Graph[N, W], src, dst N, handle uint64, label string) error {
+	m := g.AdjList().Mapper()
+	srcID, okS := m.Lookup(src)
+	dstID, okD := m.Lookup(dst)
+	if !okS || !okD {
+		return nil
+	}
+	return lpgrestore.ReplayEdgeLabelByHandle(g, srcID, dstID, handle, label)
+}
+
+// replayRemoveEdgeInstanceByHandle drops handle's types and properties on (src,
+// dst) as the replay of an OpRemoveEdgeInstanceByHandle frame, without the live
+// refusal of a handle no slot carries; see [replayEdgeLabelByHandle].
+func replayRemoveEdgeInstanceByHandle[N comparable, W any](g *lpg.Graph[N, W], src, dst N, handle uint64) error {
+	m := g.AdjList().Mapper()
+	srcID, okS := m.Lookup(src)
+	dstID, okD := m.Lookup(dst)
+	if !okS || !okD {
+		return nil
+	}
+	return lpgrestore.ReplayRemoveEdgeInstanceByHandle(g, srcID, dstID, handle)
+}
+
 // applySetEdgePropertyByHandle applies an [txn.OpSetEdgePropertyByHandle]
 // frame. rest is the body after the two decoded endpoints: a
 // uint16-length-prefixed key, the encoded property value, then the 8-byte
 // stable handle. It rebuilds one parallel edge's per-CREATE property keyed
 // to its handle.
-func applySetEdgePropertyByHandle[N comparable, W any](g *lpg.Graph[N, W], src, dst N, rest []byte) bool {
+func applySetEdgePropertyByHandle[N comparable, W any](g *lpg.Graph[N, W], src, dst N, rest []byte, legacyTags bool) bool {
 	if len(rest) < 2 {
 		return false
 	}
@@ -2779,7 +2948,7 @@ func applySetEdgePropertyByHandle[N comparable, W any](g *lpg.Graph[N, W], src, 
 	}
 	key := string(rest[:kLen])
 	rest = rest[kLen:]
-	val, rest, verr := decodeRecoveryPropertyValue(rest)
+	val, rest, verr := decodeReplayPropertyValue(rest, legacyTags)
 	if verr != nil {
 		return false
 	}
@@ -2787,11 +2956,123 @@ func applySetEdgePropertyByHandle[N comparable, W any](g *lpg.Graph[N, W], src, 
 	if !ok {
 		return false
 	}
+	if !byHandleSlotPresent(g, src, dst, handle) {
+		return true
+	}
 	if err := g.SetEdgePropertyByHandle(src, dst, handle, key, val); err != nil {
 		return false
 	}
 	g.SeedEdgeHandle(handle + 1)
 	return true
+}
+
+// edgePropertiesEntry is one decoded entry of an
+// [txn.OpSetEdgePropertiesByHandle] frame.
+type edgePropertiesEntry struct {
+	key string
+	val lpg.PropertyValue
+}
+
+// decodeEdgePropertiesByHandle decodes the body of an
+// [txn.OpSetEdgePropertiesByHandle] frame after its two endpoints: the 8-byte
+// handle, a uint16 entry count, then count × (uint16-length-prefixed key,
+// encoded property value). The whole body must be consumed and the count must be
+// at least 2, the smallest run the encoder coalesces; any other body is refused
+// before an entry is applied. entries is reused as storage.
+func decodeEdgePropertiesByHandle(rest []byte, legacyTags bool, entries []edgePropertiesEntry) (uint64, []edgePropertiesEntry, bool) {
+	if len(rest) < 10 {
+		return 0, entries, false
+	}
+	handle := binary.LittleEndian.Uint64(rest)
+	count := int(binary.LittleEndian.Uint16(rest[8:]))
+	rest = rest[10:]
+	// An entry is at least a 2-byte key length and a 1-byte value kind, so a
+	// count the body cannot hold is refused before any entry is decoded.
+	if count < 2 || count > len(rest)/3 {
+		return 0, entries, false
+	}
+	entries = entries[:0]
+	for range count {
+		if len(rest) < 2 {
+			return 0, entries, false
+		}
+		kLen := binary.LittleEndian.Uint16(rest)
+		rest = rest[2:]
+		if uint64(len(rest)) < uint64(kLen) {
+			return 0, entries, false
+		}
+		key := string(rest[:kLen])
+		val, after, err := decodeReplayPropertyValue(rest[kLen:], legacyTags)
+		if err != nil {
+			return 0, entries, false
+		}
+		rest = after
+		entries = append(entries, edgePropertiesEntry{key: key, val: val})
+	}
+	if len(rest) != 0 {
+		return 0, entries, false
+	}
+	return handle, entries, true
+}
+
+// applySetEdgePropertiesByHandle applies an [txn.OpSetEdgePropertiesByHandle]
+// frame (rmp #3154): the same effect, in the same order, as one
+// [txn.OpSetEdgePropertyByHandle] frame per entry. The body is decoded whole
+// before anything is applied, and a frame naming no slot is the counted no-op of
+// [byHandleSlotPresent]. Replaying it twice sets the same values, so the replay
+// is idempotent.
+func applySetEdgePropertiesByHandle[N comparable, W any](g *lpg.Graph[N, W], src, dst N, rest []byte, legacyTags bool) bool {
+	var stack [16]edgePropertiesEntry
+	handle, entries, ok := decodeEdgePropertiesByHandle(rest, legacyTags, stack[:0])
+	if !ok {
+		return false
+	}
+	if !byHandleSlotPresent(g, src, dst, handle) {
+		return true
+	}
+	for i := range entries {
+		if err := g.SetEdgePropertyByHandle(src, dst, handle, entries[i].key, entries[i].val); err != nil {
+			return false
+		}
+	}
+	g.SeedEdgeHandle(handle + 1)
+	return true
+}
+
+// maxHandleOf returns the largest stable handle of a csr.bin handle column, 0
+// for none: the CSR apply mints every handle it gives a handle-less slot above
+// it, which is how a version-6 per-pair edge record finds the slots it
+// describes (rmp #3138).
+func maxHandleOf(hs []uint64) uint64 {
+	var m uint64
+	for _, h := range hs {
+		m = max(m, h)
+	}
+	return m
+}
+
+// byHandleSlotPresent reports whether a slot of src towards dst carries handle,
+// the precondition of a by-handle property frame (condition C8 of
+// docs/design-edge-property-dedup-2026-11.md, rmp #3138). A relationship's
+// properties are the cells of its slot, so a frame naming no slot has nothing to
+// write, and its replay is a COUNTED NO-OP: it is counted under
+// `store.recovery.applyOp.byHandleSlotMissing` and replay continues, with the
+// handle high-water counter still seeded past the handle the frame names.
+//
+// It is not a fail-stop because such a frame is a legitimate committed write: a
+// build that predates rmp #3137 kept a relationship's by-handle properties in a
+// bag keyed independently of the slot and accepted a by-handle write on a handle
+// with no slot, and this build's in-memory by-handle write on a missing slot is
+// itself a no-op, so replaying the frame as a no-op reproduces exactly what the
+// writing process held. Refusing the open instead would make such a store
+// unopenable for no repair.
+func byHandleSlotPresent[N comparable, W any](g *lpg.Graph[N, W], src, dst N, handle uint64) bool {
+	if g.HasEdgeHandle(src, dst, handle) {
+		return true
+	}
+	metrics.IncCounter("store.recovery.applyOp.byHandleSlotMissing", 1)
+	g.SeedEdgeHandle(handle + 1)
+	return false
 }
 
 // applyDelEdgePropertyByHandle applies an [txn.OpDelEdgePropertyByHandle]
@@ -2823,6 +3104,9 @@ func applyDelEdgePropertyByHandle[N comparable, W any](g *lpg.Graph[N, W], src, 
 	if !ok {
 		return false
 	}
+	if !byHandleSlotPresent(g, src, dst, handle) {
+		return true
+	}
 	if err := g.DelEdgePropertyByHandle(src, dst, handle, key); err != nil {
 		metrics.IncCounter("store.recovery.applyOp.delEdgePropertyErrors", 1)
 		return false
@@ -2849,7 +3133,7 @@ func applyRemoveEdgeInstanceByHandle[N comparable, W any](g *lpg.Graph[N, W], sr
 	if !ok {
 		return false
 	}
-	if err := g.RemoveEdgeInstanceByHandle(src, dst, handle); err != nil {
+	if err := replayRemoveEdgeInstanceByHandle(g, src, dst, handle); err != nil {
 		// Nothing can be pending during replay; a refusal is reported, never dropped.
 		metrics.IncCounter("store.recovery.applyOp.removeEdgeErrors", 1)
 		return false
@@ -2893,9 +3177,33 @@ func applyRemoveEdgeByHandle[N comparable, W any](g *lpg.Graph[N, W], src, dst N
 	return true
 }
 
+// walTemporalKindVersion is the first WAL frame version (rmp #3186) whose
+// property strings are always strings; an older frame may carry a temporal as a
+// tagged string. It is fixed at 3: later versions (4, rmp #2048, which adds
+// lpg.PropPoint) keep that meaning, so the comparison is not against
+// wal.CurrentVersion.
+const walTemporalKindVersion uint16 = 3
+
 // decodeRecoveryPropertyValue parses a [lpg.PropertyValue] from the head of
 // buf using the same encoding written by txn.encodePropertyValue.
 func decodeRecoveryPropertyValue(buf []byte) (lpg.PropertyValue, []byte, error) {
+	return decodeRecoveryPropertyValueImpl(buf)
+}
+
+// decodeReplayPropertyValue is [decodeRecoveryPropertyValue] for a value read
+// from a WAL frame. legacyTags is the frame's [Op.LegacyTags]: a frame older than
+// walTemporalKindVersion may carry a temporal as a tagged string, which is converted
+// to the PropTemporal it encodes (rmp #3186); a current frame's strings are
+// strings.
+func decodeReplayPropertyValue(buf []byte, legacyTags bool) (lpg.PropertyValue, []byte, error) {
+	v, rest, err := decodeRecoveryPropertyValueImpl(buf)
+	if err == nil && legacyTags {
+		v = lpg.UpgradeLegacyTagged(v)
+	}
+	return v, rest, err
+}
+
+func decodeRecoveryPropertyValueImpl(buf []byte) (lpg.PropertyValue, []byte, error) {
 	if len(buf) < 1 {
 		return lpg.PropertyValue{}, buf, errors.New("recovery: short property value (missing kind)")
 	}
@@ -2914,6 +3222,26 @@ func decodeRecoveryPropertyValue(buf []byte) (lpg.PropertyValue, []byte, error) 
 		return decodeRecoveryTimeProp(buf)
 	case lpg.PropBytes:
 		return decodeRecoveryBytesProp(buf)
+	case lpg.PropTemporal:
+		body, rest, err := decodeRecoveryLengthPrefixed(buf, "temporal")
+		if err != nil {
+			return lpg.PropertyValue{}, rest, err
+		}
+		var t lpg.Temporal
+		if err := t.UnmarshalBinary(body); err != nil {
+			return lpg.PropertyValue{}, rest, fmt.Errorf("recovery: %w", err)
+		}
+		return lpg.TemporalValue(t), rest, nil
+	case lpg.PropPoint:
+		body, rest, err := decodeRecoveryLengthPrefixed(buf, "point")
+		if err != nil {
+			return lpg.PropertyValue{}, rest, err
+		}
+		var p lpg.Point
+		if err := p.UnmarshalBinary(body); err != nil {
+			return lpg.PropertyValue{}, rest, fmt.Errorf("recovery: %w", err)
+		}
+		return lpg.PointValue(p), rest, nil
 	case lpg.PropList:
 		return decodeRecoveryListProp(buf)
 	default:
@@ -3033,6 +3361,18 @@ func decodeRecoveryListElement(kind lpg.PropertyKind, payload []byte) (lpg.Prope
 		cp := make([]byte, len(payload))
 		copy(cp, payload)
 		return lpg.BytesValue(cp), nil
+	case lpg.PropTemporal:
+		var t lpg.Temporal
+		if err := t.UnmarshalBinary(payload); err != nil {
+			return lpg.PropertyValue{}, fmt.Errorf("recovery: PropList element: %w", err)
+		}
+		return lpg.TemporalValue(t), nil
+	case lpg.PropPoint:
+		var p lpg.Point
+		if err := p.UnmarshalBinary(payload); err != nil {
+			return lpg.PropertyValue{}, fmt.Errorf("recovery: PropList element: %w", err)
+		}
+		return lpg.PointValue(p), nil
 	default:
 		return lpg.PropertyValue{}, fmt.Errorf("recovery: PropList element: unknown kind %d", kind)
 	}
@@ -3123,4 +3463,15 @@ func replayRemoveEdge[N comparable, W any](g *lpg.Graph[N, W], src, dst N) bool 
 // the id annex of step 3, which revisits it.
 func mapperPresent(rb snapshot.MapperReadback) bool {
 	return len(rb.Pairs) > 0 || len(rb.RawPairs) > 0
+}
+
+// rejectOpRecordV4Key is the context key under which an in-package test asks a
+// replay to decode as a build that predates [txn.OpRecordV4] (rmp #2202). It is
+// unexported, so no caller outside this package can set it.
+type rejectOpRecordV4Key struct{}
+
+// replayAcceptsV4 reports whether a replay under ctx decodes the
+// [txn.OpRecordV4] marker. It is read once per replay, never per frame.
+func replayAcceptsV4(ctx context.Context) bool {
+	return ctx.Value(rejectOpRecordV4Key{}) == nil
 }

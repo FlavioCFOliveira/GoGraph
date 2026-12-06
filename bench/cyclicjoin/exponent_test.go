@@ -3,7 +3,9 @@ package cyclicjoin_test
 // exponent_test.go — fits the scaling exponent of both arms from a measured series
 // (rmp #2159).
 //
-// Layer: short.
+// Layer: short. TestCyclicJoin_FusedArmAllocatesLess asserts in the parallel short
+// layer; TestCyclicJoin_FittedExponents requires a quiet machine and asserts in
+// `make test-timing`, the soak layer and any single-package run (rmp #2618).
 //
 // The task this belongs to asked for exponents fitted from a sweep, with the
 // disabled series expected to approach 2.0 and the enabled series 1.5. SPIKE #2155
@@ -23,8 +25,8 @@ package cyclicjoin_test
 // grows at fixed degree. An exponent quoted without its regime is meaningless — that
 // was one of the SPIKE's three premise refutations.
 //
-// This is a test rather than a benchmark so it runs in the normal gate and cannot
-// silently rot, and it asserts only what the measurement robustly supports: both
+// These are tests rather than benchmarks so they run in the per-push gate and cannot
+// silently rot, and they assert only what the measurement robustly supports: both
 // exponents positive and finite, and the fused arm's not worse than the other's.
 //
 // WHY THE PER-POINT WIN IS ASSERTED IN ALLOCATIONS AND NOT IN WALL CLOCK (rmp #2268).
@@ -136,75 +138,141 @@ func timeQuery(t *testing.T, eng *cypher.Engine, q string, runs int) float64 {
 	return samples[len(samples)/2]
 }
 
-// TestCyclicJoin_FittedExponents fits both arms over a degree sweep at fixed node
-// count — the DENSE regime, in which m = n·(d+1) grows with degree and the
-// binary-join plan's two-path term is Θ(m²/n).
-func TestCyclicJoin_FittedExponents(t *testing.T) {
-	const nodes = 2000
-	degrees := []int{4, 8, 16, 32}
+// cyclicSweepNodes and cyclicSweepDegrees are the sweep both tests below run:
+// fixed node count, growing degree — the DENSE regime, in which m = n·(d+1)
+// grows with degree and the binary-join plan's two-path term is Θ(m²/n).
+const cyclicSweepNodes = 2000
 
+var cyclicSweepDegrees = []int{4, 8, 16, 32}
+
+// cyclicSweep is one measured sweep: per degree, the edge count and each arm's
+// allocations, median wall time (zero when not timed) and engagement count.
+type cyclicSweep struct {
+	ms                       []int
+	twoCosts, fusedCosts     []float64
+	twoAllocs, fusedAllocs   []uint64
+	twoEngaged, fusedEngaged uint64
+}
+
+// runCyclicSweep runs the triangle query on both arms at every sweep degree.
+// Each arm first runs once untimed, to warm the CSR pair cache so no later run is
+// a build; when timedRuns > 0 it then takes the median of timedRuns timed runs.
+// Allocations and engagement are measured on a separate, unmetered run so the
+// metrics backend and the MemStats stop-the-world never perturb the timing
+// series.
+func runCyclicSweep(t *testing.T, timedRuns int) *cyclicSweep {
+	t.Helper()
+	n := len(cyclicSweepDegrees)
 	// Pre-sized: the upper bound is exactly len(degrees), per the project's
 	// pre-size-every-slice mandate.
-	ms := make([]int, 0, len(degrees))
-	twoCosts := make([]float64, 0, len(degrees))
-	fusedCosts := make([]float64, 0, len(degrees))
-	twoAllocs := make([]uint64, 0, len(degrees))
-	fusedAllocs := make([]uint64, 0, len(degrees))
-	var twoEngaged, fusedEngaged uint64
-	for _, d := range degrees {
-		g, err := cyclicjoin.SeedUniform(nodes, d)
+	sw := &cyclicSweep{
+		ms:          make([]int, 0, n),
+		twoCosts:    make([]float64, 0, n),
+		fusedCosts:  make([]float64, 0, n),
+		twoAllocs:   make([]uint64, 0, n),
+		fusedAllocs: make([]uint64, 0, n),
+	}
+	for _, d := range cyclicSweepDegrees {
+		g, err := cyclicjoin.SeedUniform(cyclicSweepNodes, d)
 		if err != nil {
-			t.Fatalf("SeedUniform(%d, %d): %v", nodes, d, err)
+			t.Fatalf("SeedUniform(%d, %d): %v", cyclicSweepNodes, d, err)
 		}
-		m := nodes * (d + 1) // each node contributes d forward edges plus one back-edge
-		ms = append(ms, m)
+		// Each node contributes d forward edges plus one back-edge.
+		sw.ms = append(sw.ms, cyclicSweepNodes*(d+1))
 
 		for _, fused := range []bool{false, true} {
 			eng := cypher.NewEngineWithOptions(g, cypher.EngineOptions{EnableCyclicIntersect: fused})
-			// Warm the CSR pair cache so the first timed run is not a build.
 			_ = timeQuery(t, eng, cyclicjoin.TriangleQuery, 1)
-			cost := timeQuery(t, eng, cyclicjoin.TriangleQuery, 5)
+			var cost float64
+			if timedRuns > 0 {
+				cost = timeQuery(t, eng, cyclicjoin.TriangleQuery, timedRuns)
+			}
 
-			// Allocations and engagement are measured on a separate, unmetered run so
-			// the metrics backend and the MemStats stop-the-world never perturb the
-			// timing series above.
 			probe := &engageCounter{}
 			cmetrics.SetBackend(probe)
 			allocs := mallocsFor(t, eng, cyclicjoin.TriangleQuery)
 			cmetrics.SetBackend(nil)
 
 			if fused {
-				fusedCosts = append(fusedCosts, cost)
-				fusedAllocs = append(fusedAllocs, allocs)
-				fusedEngaged += probe.n.Load()
+				sw.fusedCosts = append(sw.fusedCosts, cost)
+				sw.fusedAllocs = append(sw.fusedAllocs, allocs)
+				sw.fusedEngaged += probe.n.Load()
 			} else {
-				twoCosts = append(twoCosts, cost)
-				twoAllocs = append(twoAllocs, allocs)
-				twoEngaged += probe.n.Load()
+				sw.twoCosts = append(sw.twoCosts, cost)
+				sw.twoAllocs = append(sw.twoAllocs, allocs)
+				sw.twoEngaged += probe.n.Load()
 			}
 		}
 	}
+	t.Logf("regime: DENSE (fixed n=%d, degree %v, so m grows with degree)", cyclicSweepNodes, cyclicSweepDegrees)
+	t.Logf("m series: %v", sw.ms)
+	t.Logf("two-Expand mallocs:     %v", sw.twoAllocs)
+	t.Logf("fused mallocs:          %v", sw.fusedAllocs)
+	return sw
+}
 
-	twoExp := expandinto.FitExponent(ms, twoCosts)
-	fusedExp := expandinto.FitExponent(ms, fusedCosts)
-	t.Logf("regime: DENSE (fixed n=%d, degree %v, so m grows with degree)", nodes, degrees)
-	t.Logf("m series: %v", ms)
-	t.Logf("two-Expand costs (ns): %.0f", twoCosts)
-	t.Logf("fused costs (ns):      %.0f", fusedCosts)
-	t.Logf("two-Expand mallocs:     %v", twoAllocs)
-	t.Logf("fused mallocs:          %v", fusedAllocs)
-	t.Logf("FITTED EXPONENT IN m — two-Expand %.3f | fused %.3f", twoExp, fusedExp)
-
+// checkCyclicStructure holds a sweep to the load-independent claims: the fused
+// arm engaged and the control did not, and the fused arm allocates at least
+// minAllocWin times less at every point.
+func checkCyclicStructure(t *testing.T, sw *cyclicSweep) {
+	t.Helper()
 	// Engagement, first: everything below compares two plans, and that comparison is
 	// vacuous if the recogniser declined and both arms ran the same one.
-	if fusedEngaged == 0 {
+	if sw.fusedEngaged == 0 {
 		t.Fatalf("the fused arm never engaged (%s == 0), so both arms ran the same plan and "+
 			"every comparison below is vacuous", exec.MetricExpandIntersectEngaged)
 	}
-	if twoEngaged != 0 {
+	if sw.twoEngaged != 0 {
 		t.Fatalf("the two-Expand arm engaged the fused operator %d times; the control is "+
-			"contaminated and the comparison means nothing", twoEngaged)
+			"contaminated and the comparison means nothing", sw.twoEngaged)
 	}
+	// Every point must be a win, which is a stronger and more robust claim than the
+	// exponent and is what the default-enable recommendation rests on. The win is
+	// asserted in ALLOCATIONS rather than in wall clock — see the header for why.
+	for i := range sw.ms {
+		if sw.fusedAllocs[i] == 0 || sw.twoAllocs[i] == 0 {
+			t.Fatalf("at m=%d an arm allocated nothing (two=%d fused=%d); the measurement is "+
+				"degenerate, not a win", sw.ms[i], sw.twoAllocs[i], sw.fusedAllocs[i])
+		}
+		ratio := float64(sw.twoAllocs[i]) / float64(sw.fusedAllocs[i])
+		if ratio < minAllocWin {
+			t.Fatalf("at m=%d the fused arm allocated %d objects against two-Expand's %d "+
+				"(%.2f×, below the %.2f× floor) — the fusion has stopped eliminating the "+
+				"intermediate two-path rows, which is the whole reason it exists",
+				sw.ms[i], sw.fusedAllocs[i], sw.twoAllocs[i], ratio, minAllocWin)
+		}
+	}
+}
+
+// TestCyclicJoin_FusedArmAllocatesLess is the short-layer half of the sweep: the
+// engagement and per-point allocation claims, which are properties of the
+// executed plans and hold on a loaded machine. It runs the full sweep, untimed.
+// The timed half — the fitted exponents and the wall-clock guard — is
+// TestCyclicJoin_FittedExponents.
+func TestCyclicJoin_FusedArmAllocatesLess(t *testing.T) {
+	checkCyclicStructure(t, runCyclicSweep(t, 0))
+}
+
+// TestCyclicJoin_FittedExponents fits both arms over the sweep and asserts on
+// the fitted exponents and per-point wall time, then re-checks the structural
+// claims of TestCyclicJoin_FusedArmAllocatesLess on the same runs.
+//
+// Its subject is a measurement, so it requires a quiet machine
+// (testlayers.RequireQuietMachine): it skips in the parallel short-layer run and
+// asserts in `make test-timing`, which `make ci` runs serially, in the soak layer
+// and on any single-package run. Its structural half asserts in the short layer
+// as TestCyclicJoin_FusedArmAllocatesLess.
+func TestCyclicJoin_FittedExponents(t *testing.T) {
+	testlayers.RequireQuietMachine(t, "the fitted scaling exponents of both arms and the per-point wall-clock ratio")
+	sw := runCyclicSweep(t, 5)
+	ms, twoCosts, fusedCosts := sw.ms, sw.twoCosts, sw.fusedCosts
+	checkCyclicStructure(t, sw)
+
+	twoExp := expandinto.FitExponent(ms, twoCosts)
+	fusedExp := expandinto.FitExponent(ms, fusedCosts)
+	t.Logf("two-Expand costs (ns): %.0f", twoCosts)
+	t.Logf("fused costs (ns):      %.0f", fusedCosts)
+	t.Logf("FITTED EXPONENT IN m — two-Expand %.3f | fused %.3f", twoExp, fusedExp)
 
 	if math.IsNaN(twoExp) || math.IsNaN(fusedExp) {
 		t.Fatalf("a fit returned NaN (two=%v fused=%v); the series is degenerate", twoExp, fusedExp)
@@ -221,48 +289,17 @@ func TestCyclicJoin_FittedExponents(t *testing.T) {
 			"should never scale worse, since its work term is bounded by the plan it replaces "+
 			"(Sum min <= half Sum d^2 pointwise)", fusedExp, twoExp)
 	}
-	// Every point must be a win, which is a stronger and more robust claim than the
-	// exponent and is what the default-enable recommendation rests on. The win is
-	// asserted in ALLOCATIONS rather than in wall clock — see the header for why.
-	for i := range ms {
-		if fusedAllocs[i] == 0 || twoAllocs[i] == 0 {
-			t.Fatalf("at m=%d an arm allocated nothing (two=%d fused=%d); the measurement is "+
-				"degenerate, not a win", ms[i], twoAllocs[i], fusedAllocs[i])
-		}
-		ratio := float64(twoAllocs[i]) / float64(fusedAllocs[i])
-		if ratio < minAllocWin {
-			t.Fatalf("at m=%d the fused arm allocated %d objects against two-Expand's %d "+
-				"(%.2f×, below the %.2f× floor) — the fusion has stopped eliminating the "+
-				"intermediate two-path rows, which is the whole reason it exists",
-				ms[i], fusedAllocs[i], twoAllocs[i], ratio, minAllocWin)
-		}
-	}
 	// A coarse wall-clock guard. This is NOT the per-point win claim; it exists only
 	// so that a fusion which became dramatically slower while still allocating less
 	// cannot pass. The tolerance is far outside the scheduler noise that made the
 	// strict form flaky.
 	//
-	// ONLY THIS ARM is conditional (rmp #2506, #2517). The two arms above — the
-	// fitted exponents and the per-point ALLOCATION win — are load-independent and
-	// keep asserting in the short layer, which is why this test is guarded with
-	// [testlayers.InParallelSuite] rather than skipped wholesale by
-	// RequireQuietMachine: skipping the test would take the exponent and allocation
-	// claims down with it, and those are what the default-enable recommendation
-	// actually rests on.
-	//
-	// The tolerance being "far outside the scheduler noise" turned out not to be
-	// true under `make ci`: the guard tripped at its SMALLEST data point, where the
-	// per-point cost is smallest and the noise proportionally largest, while the
-	// allocation ratios were a healthy 2.7x to 27.4x against their 1.5x floor. The
-	// tolerance is deliberately UNCHANGED — the measurement was invalid, not the
-	// threshold.
-	if testlayers.InParallelSuite() {
-		t.Logf("wall-clock arm NOT asserted: %s is set, so packages are being tested in "+
-			"parallel and a per-point time comparison measures machine load. It asserts in "+
-			"`make test-timing`. Observed anyway, for the record: two=%v fused=%v ns",
-			"GOGRAPH_PARALLEL_SUITE", twoCosts, fusedCosts)
-		return
-	}
+	// It once asserted in the parallel short-layer run and tripped there at its
+	// SMALLEST data point, where the per-point cost is smallest and the noise
+	// proportionally largest, while the allocation ratios were a healthy 2.7x to
+	// 27.4x against their 1.5x floor. The tolerance is deliberately UNCHANGED — the
+	// measurement was invalid, not the threshold — and the whole test now requires a
+	// quiet machine (rmp #2506, #2517, #2618).
 	for i := range ms {
 		if fusedCosts[i] > twoCosts[i]*timeTolerance {
 			t.Fatalf("at m=%d the fused arm took %.0f ns against two-Expand's %.0f ns "+

@@ -69,13 +69,13 @@ order**, stopping at the first failure:
 - `gofmt`
 - `go vet ./...`
 - `go build ./...`
-- `ci-kg-verify` (knowledge-graph fidelity; needs `rmp graph serve -r gograph`)
 - `govulncheck` over the module
 - `golangci-lint run ./...`
 - `test-uninstrumented`: the packages whose assertions are defeated by
   either instrumentation, run with neither
 - `test-timing`: the wall-clock gates, serially, on a quiet machine
-- the short test layer under the race detector (`go test -race ./...`)
+- the short test layer under the race detector (`go test -race` over every
+  package except `./examples/...`, which `make test-examples` runs)
 
 The order is **fail cheap**: every check that concludes in seconds
 precedes every test phase, so a lint or vet failure costs seconds

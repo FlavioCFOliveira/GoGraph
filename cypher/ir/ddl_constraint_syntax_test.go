@@ -48,6 +48,34 @@ func TestParseCreateConstraint_ModernAndLegacyGrammars(t *testing.T) {
 	}
 }
 
+// TestParseCreateConstraint_RejectionNamesSupportedKinds pins that the
+// relationship-constraint and key-constraint refusals name every supported
+// constraint kind. Property-type constraints (rmp #2202) were once missing from
+// both messages.
+func TestParseCreateConstraint_RejectionNamesSupportedKinds(t *testing.T) {
+	cases := []struct {
+		name  string
+		query string
+	}{
+		{"relationship", `CREATE CONSTRAINT c FOR ()-[r:KNOWS]-() REQUIRE r.since IS :: INTEGER`},
+		{"key", `CREATE CONSTRAINT c FOR (n:User) REQUIRE n.a IS KEY`},
+		{"relationship key", `CREATE CONSTRAINT c FOR (n:User) REQUIRE n.a IS RELATIONSHIP KEY`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := ParseDDL(tc.query)
+			if err == nil {
+				t.Fatalf("expected %s to be rejected, got nil", tc.query)
+			}
+			for _, kind := range []string{"UNIQUE", "NOT NULL", "property-type"} {
+				if !strings.Contains(err.Error(), kind) {
+					t.Errorf("error %q does not name the supported %s constraint kind", err.Error(), kind)
+				}
+			}
+		})
+	}
+}
+
 func TestParseCreateConstraint_RejectsUnsupportedForms(t *testing.T) {
 	cases := []struct {
 		name       string
@@ -57,7 +85,9 @@ func TestParseCreateConstraint_RejectsUnsupportedForms(t *testing.T) {
 		{"relationship", `CREATE CONSTRAINT c FOR ()-[r:KNOWS]-() REQUIRE r.since IS NOT NULL`, "relationship"},
 		{"composite", `CREATE CONSTRAINT c FOR (n:User) REQUIRE (n.a, n.b) IS UNIQUE`, "composite"},
 		{"node key", `CREATE CONSTRAINT c FOR (n:User) REQUIRE n.a IS NODE KEY`, "NODE KEY"},
-		{"type", `CREATE CONSTRAINT c FOR (n:User) REQUIRE n.a IS :: STRING`, "type"},
+		// Property-type constraints are supported since rmp #2202; a type a
+		// constraint cannot require is still rejected, naming the type.
+		{"unsupported type", `CREATE CONSTRAINT c FOR (n:User) REQUIRE n.a IS :: MAP`, "MAP"},
 		{"mismatched connective", `CREATE CONSTRAINT c FOR (n:User) ASSERT n.a IS UNIQUE`, "REQUIRE"},
 	}
 	for _, tc := range cases {

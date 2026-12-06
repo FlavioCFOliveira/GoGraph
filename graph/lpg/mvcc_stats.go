@@ -195,6 +195,28 @@ type MVCCStats struct {
 	// it is read together with InFlightCommits: the frontier is held back by exactly
 	// those commits, so the two together say WHO is waiting and WHY.
 	SessionsWaiting int64
+	// RetainedBytes is the ESTIMATED memory held by the live version records
+	// counted in Total, and RetentionBudget the byte budget it is enforced against
+	// (rmp #3141); see [Graph.RetainedVersionBytes] and
+	// [Graph.SetMVCCRetentionBudget]. A budget of zero or less means enforcement
+	// is disabled.
+	RetainedBytes   int64
+	RetentionBudget int64
+	// SnapshotsRevoked is how many revocable snapshots the vacuum has revoked
+	// because RetainedBytes exceeded RetentionBudget. Each revoked reader fails
+	// its next validation with [ErrSnapshotTooOld].
+	SnapshotsRevoked int64
+	// RetentionHeldByPlainReader counts the enforcement attempts that found the
+	// budget exceeded while the oldest reader was a PLAIN snapshot — one taken with
+	// [Graph.BeginRead], a write bracket, or a checkpoint capture — which is never
+	// revoked. While that reader stays open the budget is not enforced past its
+	// instant. This is the documented limit of opt-in revocation.
+	RetentionHeldByPlainReader int64
+	// RetentionSuspended counts the enforcement attempts that found the budget
+	// exceeded while reclamation was suspended: more readers than
+	// SnapshotCapacity were active, so the oldest reader is unknown and none can
+	// be revoked. No budget can be enforced in that state.
+	RetentionSuspended int64
 }
 
 // OldestSnapshotAge returns how far behind the current instant the oldest active
@@ -286,6 +308,12 @@ func (g *Graph[N, W]) MVCCStats() MVCCStats {
 	s.Watermark = g.horizon.Oldest(s.Now)
 	s.Total = s.LabelDeltas + s.PropDeltas + s.AdjVersions +
 		s.EdgeSideVersions + s.NodeLifeRecords + s.IndexRemovalBacklog
+	s.RetainedBytes = retainedBytesOf(s.LabelDeltas, s.PropDeltas, s.AdjVersions,
+		s.EdgeSideVersions, s.NodeLifeRecords, s.IndexRemovalBacklog)
+	s.RetentionBudget = g.MVCCRetentionBudget()
+	s.SnapshotsRevoked = g.ret.revoked.Load()
+	s.RetentionHeldByPlainReader = g.ret.heldByPlain.Load()
+	s.RetentionSuspended = g.ret.suspended.Load()
 	return s
 }
 
@@ -324,6 +352,12 @@ func (g *Graph[N, W]) publishMVCCMetrics() {
 	metrics.SetGauge("lpg.mvcc.snapshots.unregistered", float64(s.UnregisteredSnapshots))
 	metrics.SetGauge("lpg.mvcc.snapshots.capacity", float64(s.SnapshotCapacity))
 	metrics.SetGauge("lpg.mvcc.readers.active", float64(s.ActiveReaders()))
+	// ── the retention budget (rmp #3141) ────────────────────────────────────────
+	metrics.SetGauge("lpg.mvcc.retention.bytes", float64(s.RetainedBytes))
+	metrics.SetGauge("lpg.mvcc.retention.budget", float64(s.RetentionBudget))
+	metrics.SetGauge("lpg.mvcc.retention.revoked", float64(s.SnapshotsRevoked))
+	metrics.SetGauge("lpg.mvcc.retention.held_by_plain_reader", float64(s.RetentionHeldByPlainReader))
+	metrics.SetGauge("lpg.mvcc.retention.suspended", float64(s.RetentionSuspended))
 	// ── the write side (rmp #2312) ──────────────────────────────────────────────
 	metrics.SetGauge("lpg.mvcc.writers.active", float64(s.Write.Writers))
 	metrics.SetGauge("lpg.mvcc.commits", float64(s.Write.Commits))

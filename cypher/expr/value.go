@@ -90,6 +90,8 @@ func (k Kind) String() string {
 		return "Path"
 	case KindDate, KindLocalDateTime, KindDateTime, KindLocalTime, KindTime, KindDuration:
 		return temporalKindLabel(k)
+	case KindPoint:
+		return "Point"
 	default:
 		return fmt.Sprintf("Kind(%d)", uint8(k))
 	}
@@ -766,7 +768,7 @@ type RelationshipResolver interface {
 // inside the query's pinned visibility barrier. Instead of copying the
 // relationship's properties into a [MapValue] and boxing a full
 // [RelationshipValue] per row, it carries the identity fields the engine has
-// already computed cheaply (ID, endpoints, type) plus a [RelSource] and a
+// already computed cheaply (ID, type) plus a [RelSource] and a
 // [RelationshipResolver], and reads each touched property (`r.prop`,
 // `r["lit"]`) directly from storage when the evaluator asks for it.
 //
@@ -798,25 +800,21 @@ type LazyRelationshipValue struct {
 	relType string
 	src     RelSource
 	id      uint64
-	startID uint64
-	endID   uint64
 }
 
 // NewLazyRelationshipValue constructs a [LazyRelationshipValue] for the
-// relationship id with endpoints (startID, endID) and type relType, whose
-// properties are resolved from src through res.
-func NewLazyRelationshipValue(id, startID, endID uint64, relType string, src RelSource, res RelationshipResolver) *LazyRelationshipValue {
-	return &LazyRelationshipValue{res: res, relType: relType, src: src, id: id, startID: startID, endID: endID}
+// relationship id of type relType, whose properties are resolved from src
+// through res.
+//
+// It carries no endpoint ids (rmp #2674): a lazy value is built only for a
+// variable used solely through scalar property accesses and type predicates,
+// so no consumer can ask for its endpoints.
+func NewLazyRelationshipValue(id uint64, relType string, src RelSource, res RelationshipResolver) *LazyRelationshipValue {
+	return &LazyRelationshipValue{res: res, relType: relType, src: src, id: id}
 }
 
 // ID returns the relationship's storage-layer identifier.
 func (v *LazyRelationshipValue) ID() uint64 { return v.id }
-
-// StartID returns the relationship's storage start endpoint.
-func (v *LazyRelationshipValue) StartID() uint64 { return v.startID }
-
-// EndID returns the relationship's storage end endpoint.
-func (v *LazyRelationshipValue) EndID() uint64 { return v.endID }
 
 // RelType returns the relationship's type, resolved eagerly by the engine
 // exactly as [RelationshipValue.Type] is.
@@ -1048,24 +1046,28 @@ func kindOrder(k Kind) int {
 		return 3
 	case KindPath:
 		return 4
-	case KindDateTime:
+	case KindPoint:
+		// After PATH and before the temporal types (Neo4j Cypher 5 manual,
+		// "Equality, ordering, and comparison of value types"; rmp #2048).
 		return 5
-	case KindLocalDateTime:
+	case KindDateTime:
 		return 6
-	case KindDate:
+	case KindLocalDateTime:
 		return 7
-	case KindTime:
+	case KindDate:
 		return 8
-	case KindLocalTime:
+	case KindTime:
 		return 9
-	case KindDuration:
+	case KindLocalTime:
 		return 10
-	case KindString:
+	case KindDuration:
 		return 11
-	case KindBool:
+	case KindString:
 		return 12
-	case KindFloat, KindInteger:
+	case KindBool:
 		return 13
+	case KindFloat, KindInteger:
+		return 14
 	case KindNull:
 		return 99
 	default:
@@ -1317,6 +1319,8 @@ func compareSameKind(k Kind, a, b Value) int {
 			return c
 		}
 		return cmpInt64(int64(ta.OffsetSec), int64(tb.OffsetSec))
+	case KindPoint:
+		return comparePoint(a.(PointValue), b.(PointValue)) //nolint:forcetypeassert // kind pre-checked
 	case KindDuration:
 		// Durations have no natural total ordering; use component-wise lex.
 		da, db := a.(DurationValue), b.(DurationValue) //nolint:forcetypeassert // kind pre-checked

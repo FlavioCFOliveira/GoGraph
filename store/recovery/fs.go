@@ -1,9 +1,11 @@
 package recovery
 
 import (
+	"fmt"
 	"io/fs"
 	"os"
 
+	"github.com/FlavioCFOliveira/GoGraph/internal/snaprestore"
 	"github.com/FlavioCFOliveira/GoGraph/store/snapshot"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
@@ -13,8 +15,10 @@ import (
 // rename + remove + parent-dir fsync), the WAL log open, and the snapshot
 // load. The default backend ([osBackend]) delegates verbatim to today's os.*
 // calls, the build-tagged parentDirFsync, wal.OpenLog, and
-// snapshot.LoadSnapshotFull, so the production recovery path is byte-identical
-// to the pre-seam code. The deterministic-simulation harness (internal/sim)
+// the streamed snapshot loader reached through internal/snaprestore. A backend
+// may return a snapshot loaded by either snapshot.LoadSnapshotFull or that
+// streamed loader: recovery applies both through snaprestore.RestoreProperties
+// and snaprestore.RestoreEdgeHandles, which produce the same graph from each. The deterministic-simulation harness (internal/sim)
 // supplies an in-memory backend so it can recover a snapshot + WAL image
 // entirely from its in-memory disk and crash across the snapshot-promote
 // boundary.
@@ -52,8 +56,8 @@ type recoveryFS interface {
 
 // osBackend is the production recovery filesystem backend: every method
 // delegates verbatim to the os.* call, the build-tagged parentDirFsync,
-// wal.OpenReader, or snapshot.LoadSnapshotFull that recovery used before the
-// seam was introduced.
+// or wal.OpenReader that recovery used before the seam was introduced, and the
+// snapshot load to the streamed loader of internal/snaprestore (rmp #3134).
 type osBackend struct{}
 
 var _ recoveryFS = osBackend{}
@@ -70,6 +74,19 @@ func (osBackend) OpenWALLog(walPath string) (*wal.Log, error) { return wal.OpenL
 
 func (osBackend) WritePrefixMarker(walPath string) error { return wal.WritePrefixMarker(walPath) }
 
+// LoadSnapshot leaves properties.bin and edgehandles.bin on disk, for
+// [openCodec] to stream into the graph with snaprestore.RestoreProperties and
+// snaprestore.RestoreEdgeHandles (rmp #3134).
 func (osBackend) LoadSnapshot(snapDir string) (snapshot.LoadedSnapshot, error) {
-	return snapshot.LoadSnapshotFull(snapDir)
+	v, err := snaprestore.Load(snapDir)
+	if err != nil {
+		return snapshot.LoadedSnapshot{}, err
+	}
+	ls, ok := v.(snapshot.LoadedSnapshot)
+	if !ok {
+		// store/snapshot registers a loader returning snapshot.LoadedSnapshot;
+		// anything else is a programming error.
+		panic(fmt.Sprintf("recovery: snaprestore.Load returned %T, want snapshot.LoadedSnapshot", v))
+	}
+	return ls, nil
 }

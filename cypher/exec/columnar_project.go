@@ -25,9 +25,11 @@ package exec
 // ColumnarProject is NOT safe for concurrent use.
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
 // ColumnFiller extracts one projected column value for the current input row and
@@ -81,6 +83,17 @@ type ColumnarProject struct {
 	estimateBoxedValue func(expr.Value) int64
 	chunkMaxRowBytes   int64
 	chunkValueOverhead int64
+
+	// engaged records that FillChunk has run since the last Init, so the
+	// engagement counter moves once per execution, not once per batch.
+	engaged bool
+}
+
+// Init initialises the embedded [Project] and re-arms the per-execution
+// engagement counter (rmp #2123).
+func (op *ColumnarProject) Init(ctx context.Context) error {
+	op.engaged = false
+	return op.Project.Init(ctx)
 }
 
 // WithChunkRowByteBudget bounds the estimated size of a single row appended by
@@ -222,6 +235,10 @@ func (op *ColumnarProject) NewOutputChunk(capacity int) *Chunk {
 // in the returned n; the caller (the result-materialisation drain) records the
 // error and serves no rows, so the ragged tail is never observed.
 func (op *ColumnarProject) FillChunk(dst *Chunk, maxRows int) (int, error) {
+	if !op.engaged {
+		op.engaged = true
+		metrics.IncCounter(metricColumnarProjectEngage, 1)
+	}
 	if op.chunkFillers != nil {
 		return op.fillChunkFromChunk(dst, maxRows)
 	}
@@ -290,4 +307,17 @@ func (op *ColumnarProject) fillChunkFromChunk(dst *Chunk, maxRows int) (int, err
 		}
 	}
 	return n, err
+}
+
+// Close returns the chunk-input source batch to the node-scan chunk pool and
+// closes the child (rmp #3175). The batch is owned by this operator alone: every
+// chunk filler copies the cells it reads into the caller's destination, so
+// nothing references the batch after Close. It is cleared so a later
+// Init/FillChunk cycle takes a fresh one and a repeated Close is a no-op for it.
+// [releaseChunk] pools only the node-ID shape, so a scalar-input batch is simply
+// dropped.
+func (op *ColumnarProject) Close() error {
+	releaseChunk(op.scratch)
+	op.scratch = nil
+	return op.Project.Close()
 }

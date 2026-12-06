@@ -66,9 +66,9 @@ func TestComponentWriters_ByteIdenticalAcrossBufferSizes(t *testing.T) {
 				t.Fatalf("CaptureGraph: %v", err)
 			}
 			captured := map[string][]byte{
-				"labels":        capt.labels.bytes,
-				"properties":    capt.properties.bytes,
-				"mapper-string": capt.mapper.bytes,
+				"labels":        capt.labels.joined(),
+				"properties":    capt.properties.joined(),
+				"mapper-string": capt.mapper.joined(),
 			}
 
 			writers := map[string]func(w io.Writer, bufSize int) (int64, uint32, error){

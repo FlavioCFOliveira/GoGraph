@@ -33,6 +33,15 @@
 // per-core accumulators the first time that contention is observed. See
 // striped.go. Nothing about the exposed metric changes: the shards are summed
 // on read, so names, labels, types and values are exactly what they were.
+//
+// # Labels
+//
+// [Registry] implements [metrics.LabelledBackend]. A labelled series is
+// rendered as name{label="value",...}; its family shares one "# TYPE" line with
+// the unlabelled series of the same name. Label names are sanitized onto the
+// label-name grammar (the reserved "__" prefix and, on a histogram, "le" are
+// renamed) and label values are escaped, so no caller-supplied label can break
+// or forge exposition lines. See labelled.go.
 package prometheus
 
 import (
@@ -242,6 +251,16 @@ type Registry struct {
 
 	gauges     sync.Map // string (sanitized) -> *gauge
 	gaugeByRaw sync.Map // string (raw)        -> *gauge
+
+	// Labelled series (labelled.go): canonical maps keyed by
+	// seriesKey{sanitized family, rendered labels}, and raw fast-path caches
+	// keyed by seriesKey{raw name, metrics.Labels.Key()}.
+	lcounters     sync.Map // seriesKey -> *labelledCounter
+	lcounterByRaw sync.Map // seriesKey -> *labelledCounter
+	lgauges       sync.Map // seriesKey -> *labelledGauge
+	lgaugeByRaw   sync.Map // seriesKey -> *labelledGauge
+	lhists        sync.Map // seriesKey -> *labelledHist
+	lhistByRaw    sync.Map // seriesKey -> *labelledHist
 }
 
 // New creates a new Registry ready for use as a metrics.Backend.
@@ -393,90 +412,137 @@ func bucketLabel(d time.Duration) string {
 	return fmt.Sprintf("%g", d.Seconds())
 }
 
+// sample is one series of a family as WriteText renders it: its rendered
+// label pairs ("" for the unlabelled series) and its value.
+type sample[V any] struct {
+	labels string
+	v      V
+}
+
+// histVal is a histogram series' totals.
+type histVal struct {
+	buckets [len(latencyBuckets)]uint64
+	inf     uint64
+	sumNs   int64
+}
+
+// families groups samples by family name and returns the family names sorted,
+// with each family's samples sorted by label text (the unlabelled series, whose
+// label text is empty, first).
+func families[V any](m map[string][]sample[V]) []string {
+	names := make([]string, 0, len(m))
+	for n, ss := range m {
+		names = append(names, n)
+		sort.Slice(ss, func(i, j int) bool { return ss[i].labels < ss[j].labels })
+	}
+	sort.Strings(names)
+	return names
+}
+
+// braced renders label text as a sample's label block: "" stays "", anything
+// else is wrapped in braces.
+func braced(labels string) string {
+	if labels == "" {
+		return ""
+	}
+	return "{" + labels + "}"
+}
+
 // WriteText writes all collected metrics to w in Prometheus text exposition
 // format (version 0.0.4).
 //
-// Metrics are emitted in two groups — counters first, then histograms —
-// each sorted alphabetically by name so the output is deterministic.
+// Metrics are emitted in three groups — counters, then gauges, then
+// histograms — each sorted alphabetically by family name so the output is
+// deterministic. A family's unlabelled series and every labelled series share
+// ONE "# TYPE" line, followed by the family's samples sorted by label text; a
+// labelled histogram carries its labels on every _bucket, _sum and _count line,
+// with le appended last on the buckets.
 // The first write error, if any, is returned; partial output may have been
 // written before the error occurred.
 func (r *Registry) WriteText(w io.Writer) error {
 	ew := &errWriter{w: w}
 
-	// Snapshot counters from the canonical sanitized-name map. sync.Map.Range
-	// is safe for concurrent use; a counter created mid-range may or may not be
-	// included, which is acceptable for a point-in-time metrics scrape.
-	var cNames []string
-	cSnap := make(map[string]uint64)
+	// sync.Map.Range is safe for concurrent use; a series created mid-range may
+	// or may not be included, which is acceptable for a point-in-time scrape.
+	counters := make(map[string][]sample[uint64])
 	r.counters.Range(func(k, v any) bool {
-		//nolint:forcetypeassert // the only write to r.counters is the LoadOrStore at prometheus.go:304, whose key is the sanitize(rawName) string
+		//nolint:forcetypeassert // r.counters is keyed by the sanitize(rawName) string and holds only *counter (getOrCreateCounter)
 		name := k.(string)
-		cNames = append(cNames, name)
-		//nolint:forcetypeassert // the only write to r.counters is the LoadOrStore at prometheus.go:304, whose value is a &counter{}
-		cSnap[name] = v.(*counter).load()
+		//nolint:forcetypeassert // see above
+		counters[name] = append(counters[name], sample[uint64]{v: v.(*counter).load()})
 		return true
 	})
-	sort.Strings(cNames)
-
-	for _, name := range cNames {
+	r.lcounters.Range(func(_, v any) bool {
+		//nolint:forcetypeassert // r.lcounters holds only *labelledCounter (getOrCreateLabelledCounter)
+		c := v.(*labelledCounter)
+		counters[c.family] = append(counters[c.family], sample[uint64]{labels: c.labels, v: c.c.load()})
+		return true
+	})
+	for _, name := range families(counters) {
 		ew.printf("# TYPE %s counter\n", name)
-		ew.printf("%s %d\n", name, cSnap[name])
-	}
-
-	// Gauges, between the counters and the histograms and sorted the same way,
-	// so the exposition stays deterministic.
-	var gNames []string
-	gSnap := make(map[string]float64)
-	r.gauges.Range(func(k, v any) bool {
-		//nolint:forcetypeassert // the only write to r.gauges is the LoadOrStore at prometheus.go:318, whose key is the sanitize(rawName) string
-		name := k.(string)
-		gNames = append(gNames, name)
-		//nolint:forcetypeassert // the only write to r.gauges is the LoadOrStore at prometheus.go:318, whose value is a &gauge{}
-		gSnap[name] = v.(*gauge).load()
-		return true
-	})
-	sort.Strings(gNames)
-	for _, name := range gNames {
-		ew.printf("# TYPE %s gauge\n", name)
-		ew.printf("%s %g\n", name, gSnap[name])
-	}
-
-	// Snapshot histograms from the canonical sanitized-name map.
-	var hNames []string
-	type histSnap struct {
-		buckets [len(latencyBuckets)]uint64
-		inf     uint64
-		sumNs   int64
-	}
-	hSnap := make(map[string]histSnap)
-	r.hists.Range(func(k, v any) bool {
-		//nolint:forcetypeassert // the only write to r.hists is the LoadOrStore at prometheus.go:332, whose key is the sanitize(rawName) string
-		name := k.(string)
-		//nolint:forcetypeassert // the only write to r.hists is the LoadOrStore at prometheus.go:332, whose value is a &histogram{}
-		h := v.(*histogram)
-		hNames = append(hNames, name)
-		var snap histSnap
-		snap.buckets, snap.inf, snap.sumNs = h.snapshot()
-		hSnap[name] = snap
-		return true
-	})
-	sort.Strings(hNames)
-
-	for _, name := range hNames {
-		snap := hSnap[name]
-		ew.printf("# TYPE %s histogram\n", name)
-
-		var cumulative uint64
-		for i, upper := range latencyBuckets {
-			cumulative += snap.buckets[i]
-			ew.printf("%s_bucket{le=%q} %d\n", name, bucketLabel(upper), cumulative)
+		for _, s := range counters[name] {
+			ew.printf("%s%s %d\n", name, braced(s.labels), s.v)
 		}
-		// +Inf bucket equals total observation count.
-		ew.printf("%s_bucket{le=\"+Inf\"} %d\n", name, snap.inf)
+	}
 
-		sumSec := float64(snap.sumNs) / float64(time.Second)
-		ew.printf("%s_sum %g\n", name, sumSec)
-		ew.printf("%s_count %d\n", name, snap.inf)
+	gauges := make(map[string][]sample[float64])
+	r.gauges.Range(func(k, v any) bool {
+		//nolint:forcetypeassert // r.gauges is keyed by the sanitize(rawName) string and holds only *gauge (getOrCreateGauge)
+		name := k.(string)
+		//nolint:forcetypeassert // see above
+		gauges[name] = append(gauges[name], sample[float64]{v: v.(*gauge).load()})
+		return true
+	})
+	r.lgauges.Range(func(_, v any) bool {
+		//nolint:forcetypeassert // r.lgauges holds only *labelledGauge (getOrCreateLabelledGauge)
+		g := v.(*labelledGauge)
+		gauges[g.family] = append(gauges[g.family], sample[float64]{labels: g.labels, v: g.g.load()})
+		return true
+	})
+	for _, name := range families(gauges) {
+		ew.printf("# TYPE %s gauge\n", name)
+		for _, s := range gauges[name] {
+			ew.printf("%s%s %g\n", name, braced(s.labels), s.v)
+		}
+	}
+
+	hists := make(map[string][]sample[histVal])
+	snap := func(h *histogram) histVal {
+		var hv histVal
+		hv.buckets, hv.inf, hv.sumNs = h.snapshot()
+		return hv
+	}
+	r.hists.Range(func(k, v any) bool {
+		//nolint:forcetypeassert // r.hists is keyed by the sanitize(rawName) string and holds only *histogram (getOrCreateHistogram)
+		name := k.(string)
+		//nolint:forcetypeassert // see above
+		hists[name] = append(hists[name], sample[histVal]{v: snap(v.(*histogram))})
+		return true
+	})
+	r.lhists.Range(func(_, v any) bool {
+		//nolint:forcetypeassert // r.lhists holds only *labelledHist (getOrCreateLabelledHist)
+		h := v.(*labelledHist)
+		hists[h.family] = append(hists[h.family], sample[histVal]{labels: h.labels, v: snap(&h.h)})
+		return true
+	})
+	for _, name := range families(hists) {
+		ew.printf("# TYPE %s histogram\n", name)
+		for _, s := range hists[name] {
+			prefix := ""
+			if s.labels != "" {
+				prefix = s.labels + ","
+			}
+			var cumulative uint64
+			for i, upper := range latencyBuckets {
+				cumulative += s.v.buckets[i]
+				ew.printf("%s_bucket{%sle=%q} %d\n", name, prefix, bucketLabel(upper), cumulative)
+			}
+			// +Inf bucket equals total observation count.
+			ew.printf("%s_bucket{%sle=\"+Inf\"} %d\n", name, prefix, s.v.inf)
+			sumSec := float64(s.v.sumNs) / float64(time.Second)
+			ew.printf("%s_sum%s %g\n", name, braced(s.labels), sumSec)
+			ew.printf("%s_count%s %d\n", name, braced(s.labels), s.v.inf)
+		}
 	}
 	return ew.err
 }

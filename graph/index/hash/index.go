@@ -2560,6 +2560,13 @@ func (i *Index[V]) Deserialize(r io.Reader) error {
 	// `any`, costing one allocation per scalar per key. io.ReadFull into a reused
 	// 8-byte buffer + binary.LittleEndian is byte-identical and allocation-free.
 	var scratch [8]byte
+	// kscratch, idScratch and rawScratch are this call's reusable key, id and
+	// raw-id buffers (rmp #2594): one allocation each, grown to the largest
+	// entry, instead of a key buffer, an id slice and binary.Read's transient
+	// buffer per entry. They are locals of this call, never shared, and die with
+	// it, so the concurrency contract above is unchanged.
+	var kscratch, rawScratch []byte
+	var idScratch []uint64
 	for e := uint64(0); e < entryCount; e++ {
 		if _, err := io.ReadFull(br, scratch[:4]); err != nil {
 			return fmt.Errorf("%w: keyLen: %w", index.ErrIndexCorrupted, err)
@@ -2569,7 +2576,13 @@ func (i *Index[V]) Deserialize(r io.Reader) error {
 			return fmt.Errorf("%w: implausible keyLen %d",
 				index.ErrIndexCorrupted, keyLen)
 		}
-		kbuf := make([]byte, keyLen)
+		// kbuf is reused across keys: the decoder copies the key bytes into
+		// the value it returns (string(b), a fresh []byte, or a fixed-width
+		// number), so nothing retains them (rmp #2594).
+		if cap(kscratch) < int(keyLen) {
+			kscratch = make([]byte, keyLen)
+		}
+		kbuf := kscratch[:keyLen]
 		if _, err := io.ReadFull(br, kbuf); err != nil {
 			return fmt.Errorf("%w: key bytes: %w", index.ErrIndexCorrupted, err)
 		}
@@ -2591,13 +2604,15 @@ func (i *Index[V]) Deserialize(r io.Reader) error {
 			return fmt.Errorf("%w: implausible idCount %d",
 				index.ErrIndexCorrupted, idCount)
 		}
-		ids := make([]uint64, idCount)
-		if err := binary.Read(br, binary.LittleEndian, ids); err != nil {
+		ids, err := readIDs(br, idCount, &idScratch, &rawScratch)
+		if err != nil {
 			return fmt.Errorf("%w: ids: %w", index.ErrIndexCorrupted, err)
 		}
 		// The writer emits ids in sorted-ascending ToArray order, so
 		// NodeSetFromSorted picks the cheapest representation for this
-		// cardinality without a re-sort. Ownership of ids transfers.
+		// cardinality without a re-sort. It copies the ids it keeps (a small
+		// set into its own backing array, a bitmap through AddMany) and keeps
+		// none for a singleton, so ids, a reused buffer, is not retained.
 		// Pick the shard the way the live Insert path would.
 		k := maphash.Comparable(seed, v) & shardMask
 		fresh[k][v] = newEntry(index.NodeSetFromSorted(ids))
@@ -2680,4 +2695,25 @@ func (i *Index[V]) Deserialize(r io.Reader) error {
 		s.w.Unlock()
 	}
 	return nil
+}
+
+// readIDs reads n little-endian uint64 node ids from br into *ids, reusing its
+// capacity and *raw as the byte buffer, and returns the filled slice. It is the
+// allocation-free replacement for binary.Read into a fresh []uint64, which
+// allocated the slice and a transient byte buffer per index entry (rmp #2594).
+// The caller bounds n by the payload size. Errors are io.ReadFull's.
+func readIDs(br *bufio.Reader, n uint64, ids *[]uint64, raw *[]byte) ([]uint64, error) {
+	if uint64(cap(*ids)) < n {
+		*ids = make([]uint64, n)
+		*raw = make([]byte, 8*n)
+	}
+	out := (*ids)[:n]
+	buf := (*raw)[:8*n]
+	if _, err := io.ReadFull(br, buf); err != nil {
+		return nil, err
+	}
+	for k := range out {
+		out[k] = binary.LittleEndian.Uint64(buf[8*k:])
+	}
+	return out, nil
 }

@@ -425,6 +425,16 @@ func dbTeardownCommit(ctx context.Context, env *dbTeardownEnv, key string) error
 	return tx.Commit()
 }
 
+// dbTeardownInFlightErr reports what the parked in-flight commit returned when
+// a run is abandoned before the closers start: nil when the commit succeeded,
+// otherwise its error, wrapped so it is not mistaken for the run's own failure.
+func dbTeardownInFlightErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("sim: db-teardown: the in-flight commit returned: %w", err)
+}
+
 // RunDBTeardown drives one teardown variant end to end: acknowledge a durable
 // prefix, optionally park a commit inside its fsync, run cfg.Closers concurrent
 // Close/CloseCtx callers plus two serial ones, probe what the teardown left
@@ -512,12 +522,12 @@ func RunDBTeardown(ctx context.Context, cfg DBTeardownConfig) (DBTeardownEvidenc
 		case <-gate.Reached():
 		case <-ctx.Done():
 			gate.Release()
-			<-inFlightDone
-			return ev, ctx.Err()
+			return ev, errors.Join(ctx.Err(), dbTeardownInFlightErr(<-inFlightDone))
 		case <-time.After(dbTeardownJoinTimeout):
 			gate.Release()
-			<-inFlightDone
-			return ev, fmt.Errorf("sim: db-teardown: the in-flight commit never reached its gated fsync")
+			return ev, errors.Join(
+				errors.New("sim: db-teardown: the in-flight commit never reached its gated fsync"),
+				dbTeardownInFlightErr(<-inFlightDone))
 		}
 	}
 

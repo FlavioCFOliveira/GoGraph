@@ -214,6 +214,15 @@ func TestWriteView_CoversEveryTransactionalMutator(t *testing.T) {
 	// Every entry drives its WriteView method once. A method that stops existing
 	// breaks the build here, which is the point; a store that gains a threaded form
 	// with no WriteView method must be added.
+	//
+	// The entries run in map order, so handle 99 may or may not have a slot when a
+	// by-handle write runs: such a write either applies or is refused with
+	// ErrEdgeHandleNotFound (rmp #3137), and any other error fails.
+	byHandle := func(err error) {
+		if err != nil && !errors.Is(err, ErrEdgeHandleNotFound) {
+			t.Fatal(err)
+		}
+	}
 	calls := map[string]func(){
 		"addNodeInfo":      func() { _ = wv.AddNode("n") },
 		"removeNodeInfo":   func() { _, _ = wv.RemoveNode("n") },
@@ -255,20 +264,12 @@ func TestWriteView_CoversEveryTransactionalMutator(t *testing.T) {
 				t.Fatal(err)
 			}
 		},
-		"setEdgePropertyAtInfo":  func() { _ = wv.SetEdgePropertyAt("n", "m", 0, "k", Int64Value(1)) },
-		"removeEdgeInstanceInfo": func() { must(t).E(wv.RemoveEdgeInstance("n", "m", 0)) },
-		"setEdgeLabelByHandleInfo": func() {
-			if err := wv.SetEdgeLabelByHandle("n", "m", 99, "R"); err != nil {
-				t.Fatal(err)
-			}
-		},
-		"setEdgePropertyByHandleInfo": func() { _ = wv.SetEdgePropertyByHandle("n", "m", 99, "k", Int64Value(1)) },
-		"delEdgePropertyByHandleInfo": func() {
-			if err := wv.DelEdgePropertyByHandle("n", "m", 99, "k"); err != nil {
-				t.Fatal(err)
-			}
-		},
-		"removeEdgeInstanceByHandleInfo": func() { must(t).E(wv.RemoveEdgeInstanceByHandle("n", "m", 99)) },
+		"setEdgePropertyAtInfo":          func() { _ = wv.SetEdgePropertyAt("n", "m", 0, "k", Int64Value(1)) },
+		"removeEdgeInstanceInfo":         func() { must(t).E(wv.RemoveEdgeInstance("n", "m", 0)) },
+		"setEdgeLabelByHandleInfo":       func() { byHandle(wv.SetEdgeLabelByHandle("n", "m", 99, "R")) },
+		"setEdgePropertyByHandleInfo":    func() { byHandle(wv.SetEdgePropertyByHandle("n", "m", 99, "k", Int64Value(1))) },
+		"delEdgePropertyByHandleInfo":    func() { byHandle(wv.DelEdgePropertyByHandle("n", "m", 99, "k")) },
+		"removeEdgeInstanceByHandleInfo": func() { byHandle(wv.RemoveEdgeInstanceByHandle("n", "m", 99)) },
 		"removeAllEdgesFromInfo":         func() { wv.RemoveAllEdgesFrom("n") },
 		"removeEdgeInfo(via RemoveEdge)": func() { wv.RemoveEdge("n", "m") },
 	}

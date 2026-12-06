@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/FlavioCFOliveira/GoGraph/internal/testbin"
 )
 
 // # The defect this file closes
@@ -212,17 +214,24 @@ func TestRunIsCacheableDecision(t *testing.T) {
 // TestMeasurementEntryPointsRefuseACacheableRun drives the REAL entry points
 // through `go test` and shows that the second invocation publishes nothing.
 //
-// Each entry point is run three times with one variable changed:
+// All four entry points run in each of three invocations, with one variable
+// changed between them:
 //
-//   - twice with no -count=1, where the gate must fire and neither run may be
-//     answered from the cache;
-//   - once with -count=1, where the gate must NOT fire — proved by the run
+//   - twice with no -count=1, where every entry's gate must fire and neither
+//     invocation may be answered from the cache;
+//   - once with -count=1, where no gate may fire — proved by every entry
 //     reaching the next check and failing with ITS message instead.
+//
+// The verdict is read per entry, from its own section of the -v output. The
+// package result alone cannot carry it: one invocation runs all four, and a
+// single entry that accepted a cacheable run would still leave the package
+// FAILED, hence uncached, as long as another entry failed.
 //
 // The directory handed to the entry points is deliberately relative, so the
 // -count=1 arm stops at the pre-existing "must be absolute" check. No workload
-// is set up and no child process is spawned in any arm, so the test costs a few
-// process launches and cannot perturb a campaign running on the same host.
+// is set up and no child process is spawned by any entry, so the test costs
+// three `go test` launches and cannot perturb a campaign running on the same
+// host.
 func TestMeasurementEntryPointsRefuseACacheableRun(t *testing.T) {
 	goBin := requireGoToolchain(t)
 
@@ -235,35 +244,68 @@ func TestMeasurementEntryPointsRefuseACacheableRun(t *testing.T) {
 		{"TestTransportNoiseFloor", envTransportFloorDir},
 		{"TestTransportAB", envTransportABDir},
 	}
-
+	set := make(map[string]string, len(entries))
+	names := make([]string, 0, len(entries))
 	for _, e := range entries {
-		t.Run(e.test, func(t *testing.T) {
-			env := contentionEnv(map[string]string{e.envVar: "deliberately-relative"})
-			args := []string{"test", "-run", "^" + e.test + "$", "-v", "./bench/contention/"}
-
-			for attempt := 1; attempt <= 2; attempt++ {
-				out := runGo(t, goBin, repoRoot(t), env, args...)
-				if !strings.Contains(out, cacheGateMarker) {
-					t.Fatalf("attempt %d: gate did not fire; output:\n%s", attempt, out)
-				}
-				if answeredFromCache(out) {
-					t.Fatalf("attempt %d: cmd/go answered from the cache:\n%s", attempt, out)
-				}
-				if !strings.Contains(out, "FAIL") {
-					t.Fatalf("attempt %d: expected a failing run; output:\n%s", attempt, out)
-				}
-			}
-
-			// Single variable changed: -count=1.
-			fresh := runGo(t, goBin, repoRoot(t), env, append([]string{"test", "-count=1"}, args[1:]...)...)
-			if strings.Contains(fresh, cacheGateMarker) {
-				t.Fatalf("-count=1 must clear the gate; output:\n%s", fresh)
-			}
-			if !strings.Contains(fresh, "must be absolute") {
-				t.Fatalf("-count=1 run did not reach the check after the gate; output:\n%s", fresh)
-			}
-		})
+		set[e.envVar] = "deliberately-relative"
+		names = append(names, e.test)
 	}
+	env := contentionEnv(set)
+	args := []string{"test", "-run", "^(" + strings.Join(names, "|") + ")$", "-v", "./bench/contention/"}
+
+	for attempt := 1; attempt <= 2; attempt++ {
+		out := runGo(t, goBin, repoRoot(t), env, args...)
+		if answeredFromCache(out) {
+			t.Fatalf("attempt %d: cmd/go answered from the cache:\n%s", attempt, out)
+		}
+		for _, name := range names {
+			sec, failed := entrySection(out, name)
+			if !strings.Contains(sec, cacheGateMarker) {
+				t.Fatalf("attempt %d: %s: gate did not fire; output:\n%s", attempt, name, out)
+			}
+			if !failed {
+				t.Fatalf("attempt %d: %s: expected a failing run; output:\n%s", attempt, name, out)
+			}
+		}
+	}
+
+	// Single variable changed: -count=1.
+	fresh := runGo(t, goBin, repoRoot(t), env, append([]string{"test", "-count=1"}, args[1:]...)...)
+	for _, name := range names {
+		sec, _ := entrySection(fresh, name)
+		if strings.Contains(sec, cacheGateMarker) {
+			t.Fatalf("%s: -count=1 must clear the gate; output:\n%s", name, fresh)
+		}
+		if !strings.Contains(sec, "must be absolute") {
+			t.Fatalf("%s: -count=1 run did not reach the check after the gate; output:\n%s", name, fresh)
+		}
+	}
+}
+
+// entrySection returns the lines `go test -v` printed for top-level test name,
+// from its "=== RUN" line to its "--- PASS/FAIL/SKIP" line, and whether that
+// line reports FAIL. It returns "" when name never ran. The entry points do
+// not call t.Parallel, so their output is not interleaved.
+func entrySection(out, name string) (section string, failed bool) {
+	var b strings.Builder
+	in := false
+	for _, line := range strings.Split(out, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if !in {
+			if trimmed == "=== RUN   "+name {
+				in = true
+				b.WriteString(line + "\n")
+			}
+			continue
+		}
+		b.WriteString(line + "\n")
+		for _, verdict := range []string{"--- PASS: ", "--- FAIL: ", "--- SKIP: "} {
+			if strings.HasPrefix(trimmed, verdict+name+" ") {
+				return b.String(), verdict == "--- FAIL: "
+			}
+		}
+	}
+	return b.String(), false
 }
 
 // TestGoTestCacheReplaysAnUngatedMeasurement is the control arm.
@@ -410,11 +452,25 @@ func contentionEnv(set map[string]string) []string {
 // runGo runs one child `go` invocation and returns its combined output. A
 // non-zero exit is expected in most arms, so the status is left to the caller
 // to read from the output it asserts on.
+//
+// The child's TMPDIR and GOTMPDIR are replaced by a fresh on-disk directory
+// under internal/testbin's root, removed when the test ends, so the child's
+// build temporaries never land in this test's TMPDIR (a RAM drive that holds
+// graph data files only).
 func runGo(t *testing.T, goBin, dir string, env []string, args ...string) string {
 	t.Helper()
+	tmp := testbin.TempDir(t)
+	childEnv := make([]string, 0, len(env)+2)
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "TMPDIR=") || strings.HasPrefix(kv, "GOTMPDIR=") {
+			continue
+		}
+		childEnv = append(childEnv, kv)
+	}
+	childEnv = append(childEnv, "TMPDIR="+tmp, "GOTMPDIR="+tmp)
 	cmd := exec.Command(goBin, args...) //nolint:gosec // G204: fixed argument list, go binary resolved from PATH
 	cmd.Dir = dir
-	cmd.Env = env
+	cmd.Env = childEnv
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		var ee *exec.ExitError
@@ -469,9 +525,12 @@ func probeNonce(t *testing.T, out string) string {
 // returns its directory. The two tests differ only by the gate, and the nonce
 // they print is unique per execution, so a repeated value is proof that no
 // execution happened.
+//
+// The module is source for a child build, not graph data, so it lives on disk
+// in a testbin directory (removed by t.Cleanup), never in this test's TMPDIR.
 func writeProbeModule(t *testing.T) string {
 	t.Helper()
-	dir := t.TempDir()
+	dir := testbin.TempDir(t)
 
 	gomod := "module cachegateprobe\n\ngo 1.26\n"
 	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte(gomod), 0o600); err != nil {

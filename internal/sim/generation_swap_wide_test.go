@@ -27,14 +27,38 @@ package sim
 //	both together                    : 0.46 s (two runs, before and after
 //	                                   the promotion)
 //
-// The reason the estimate was so far out is worth recording, because it is a
-// property of the scenario rather than of the machine: a reader performs
-// MinOpsPerReader acquisitions and then stops as soon as the publisher is
-// done, and the publisher does not pace itself. So MaxOpsPerReader (2048) is
-// never approached, and per-reader work FALLS as the fleet widens — about 199
-// acquisitions each at 8 readers, 13 at 256, 10 at 1024. Total work grows
-// sublinearly with the width. Making the publisher pace against the readers
-// would change that, and is tracked as separate work rather than done here.
+// The estimate was so far out because, at the time, the publisher did not
+// pace itself: a reader performed MinOpsPerReader acquisitions and stopped as
+// soon as the publisher was done, so per-reader depth FELL as the fleet
+// widened — about 199 acquisitions each at 8 readers, 13 at 256, 10 at 1024.
+//
+// # Per-reader depth, after pacing (rmp #2598)
+//
+// The publisher now waits, before publishing sequence k, until every reader
+// has completed min(k*genSwapPaceOpsPerSwap, MaxOpsPerReader) middle-phase
+// acquisitions (genSwapPaceOpsPerSwap = 8). Depth is TELEMETRY: it is reported
+// in the evidence (depth(min/mean/max)) and no clause thresholds it. Measured
+// on darwin/arm64, 10 logical cores, -race, the five genSwapTestSeeds, loadavg
+// 2.4-2.8; per-reader acquisitions, min / mean across the fleet:
+//
+//	readers   gens=36    gens=39    gens=35    gens=26    gens=27
+//	      2   485/494    435/437    487/498    421/426    457/467
+//	      8   295/326    315/338    284/320    212/237    218/240
+//	     32   292/308    315/326    282/309    211/227    219/233
+//	     64   290/307    314/337    282/299    215/225    218/229
+//	    256   292/305    314/326    283/300    210/224    218/232
+//	   1024   290/303    314/328    282/295    210/224    219/231
+//
+// From 8 readers up the minimum sits on the floor (8 x gens, plus the two
+// barriered acquisitions) at every width, and the mean moves by under 8 %;
+// it no longer falls with the width. Two readers run deeper than the floor
+// because the publisher's own per-publish work dominates there. A floor of 16
+// was measured too (2: 651, 8: 620, 1024: 598 mean at gens=36) and rejected:
+// it doubles the 1024-reader cost without changing the shape.
+//
+// Cost, same host and seeds, before -> after pacing: TestGenerationSwap_WideFleets
+// 0.31 s -> 2.72 s, TestGenerationSwap_SeedSweep 0.17 s -> 0.28 s,
+// TestGenerationSwap_ReaderCounts 0.08 s -> 0.25 s; +2.7 s for the three.
 //
 // So these arms are not here for cost reasons at all. They are here for
 // FLEET-WIDTH and GEOMETRY diversity, and the rationale is worth stating
@@ -53,8 +77,8 @@ package sim
 //     drawn from the master seed, so only a seed sweep varies it. Measured on
 //     the 64-seed sweep: 31 distinct positions.
 //
-// At 0.46 s combined they sit comfortably inside the short layer's per-package
-// budget (docs/test-layers.md).
+// At about 3 s combined they sit comfortably inside the short layer's
+// per-package budget (docs/test-layers.md).
 
 import (
 	"context"
@@ -69,7 +93,7 @@ import (
 // on the reader count, so each width evaluates it against a different bound
 // (see the file header for why that adds contention depth rather than a
 // tighter bound). The per-run context deadline is a HANG DETECTOR, not a
-// budget: the measured cost of the whole test is ~0.29 s.
+// budget: the measured cost of the whole test is ~2.7 s.
 func TestGenerationSwap_WideFleets(t *testing.T) {
 	defer goleak.VerifyNone(t)
 

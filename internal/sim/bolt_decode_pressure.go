@@ -73,10 +73,11 @@ package sim
 // # Why the aggregate arm needs concurrency, and the deterministic arm cannot fake it
 //
 // Every charge against the pool is released before the reply is written: the
-// reassembly reader releases on every return path from ReadMessage
-// (bolt/proto/chunking.go:160-165) and the decoder's hold is released by the
-// deferred ReleaseInboundBudget in decodeRequestBudgeted (serve.go:1419-1423). A
-// single-threaded lock-step script therefore can NEVER observe two charges
+// reassembly reader releases on every return path from
+// proto.ChunkedReader.ReadMessage (its deferred release), and the decoder's
+// hold is released by the deferred ReleaseInboundBudget in
+// reqDecoder.decodeRequestBudgeted (bolt/server/serve.go). A single-threaded
+// lock-step script therefore can NEVER observe two charges
 // outstanding at once, whatever it sends. The cross-connection vector is
 // inherently concurrent, so it lives in [RunBoltDecodeSwarm]; the deterministic
 // scenario pins the pool's CONTRACT — its arithmetic, its typed answer, its
@@ -3591,7 +3592,7 @@ func runBoltDecodePressureScenario(ctx context.Context, seed uint64) (*SimReport
 	if len(v) == 0 {
 		return nil, nil
 	}
-	return boltDecodeReport(ScenarioBoltDecodePressure, ModeDeterministic, seed, v), nil
+	return boltDecodeReport(ScenarioBoltDecodePressure, ModeDeterministic, seed, ev.String(), v), nil
 }
 
 // runBoltDecodeSwarmScenario drives the concurrent arm.
@@ -3604,16 +3605,18 @@ func runBoltDecodeSwarmScenario(ctx context.Context, seed uint64) (*SimReport, e
 	if len(v) == 0 {
 		return nil, nil
 	}
-	return boltDecodeReport(ScenarioBoltDecodeSwarm, ModeConcurrent, seed, v), nil
+	return boltDecodeReport(ScenarioBoltDecodeSwarm, ModeConcurrent, seed, ev.String(), v), nil
 }
 
-// boltDecodeReport wraps violations in a scenario report.
-func boltDecodeReport(name string, mode ExecMode, seed uint64, v []Violation) *SimReport {
+// boltDecodeReport wraps violations in a scenario report. evidence is the run's
+// evidence rendering, carried in FailedOp so the report an operator reads names
+// what the run observed (rmp #2578).
+func boltDecodeReport(name string, mode ExecMode, seed uint64, evidence string, v []Violation) *SimReport {
 	return &SimReport{
 		Scenario:   name,
 		Mode:       mode,
 		Seed:       seed,
-		FailedOp:   Op{Kind: OpMatch, Cypher: "<bolt inbound-decode pressure>"},
+		FailedOp:   Op{Kind: OpMatch, Cypher: "<bolt inbound-decode pressure: " + evidence + ">"},
 		Violations: v,
 	}
 }

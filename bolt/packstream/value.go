@@ -3,6 +3,7 @@ package packstream
 import (
 	"errors"
 	"fmt"
+	"reflect"
 )
 
 // maxValueDepth bounds how deeply ReadValue will recurse into nested
@@ -120,7 +121,10 @@ func (e *Encoder) writeValue(v Value, depth int) error {
 		}
 		return nil
 	default:
-		return fmt.Errorf("packstream: unsupported value type %T", v)
+		// reflect.TypeOf, not %T with v: passing v to fmt would leak it, and
+		// then every caller boxing a composite (a RECORD row) heap-allocates
+		// the box (rmp #3174). The message is identical; nil never gets here.
+		return fmt.Errorf("packstream: unsupported value type %s", reflect.TypeOf(v))
 	}
 }
 

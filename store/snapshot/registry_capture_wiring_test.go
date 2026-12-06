@@ -265,7 +265,7 @@ func TestWriteProperties_SelfHealRetriesAndSucceeds(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadProperties: %v", err)
 	}
-	got := nodePropertyKeyNameSet(t, rb)
+	got := nodePropertyKeyNameSet(t, &rb)
 	for _, w := range []string{"name", "fresh_0", "fresh_1", "fresh_2"} {
 		if !got[w] {
 			t.Fatalf("node property key %q missing from readback %v — the writer emitted a stale/partial capture", w, got)
@@ -280,9 +280,9 @@ func TestWriteProperties_SelfHealRetriesAndSucceeds(t *testing.T) {
 func TestWriteProperties_BreakRequiresBothCollectors(t *testing.T) {
 	t.Parallel()
 	g := lpg.New[string, int64](adjlist.Config{})
-	if err := g.AddEdge("a", "b", 1); err != nil {
-		t.Fatalf("AddEdge: %v", err)
-	}
+	// A handle-less slot: since manifest version 6 the edge collector emits
+	// records for such slots only (see addHandlelessEdge).
+	addHandlelessEdge(t, g, "a", "b", 1)
 	if err := g.SetNodeProperty("a", "name", lpg.StringValue("x")); err != nil {
 		t.Fatalf("SetNodeProperty: %v", err)
 	}
@@ -316,7 +316,7 @@ func TestWriteProperties_BreakRequiresBothCollectors(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadProperties: %v", err)
 	}
-	edges := edgePropertyKeyNameSet(t, rb)
+	edges := edgePropertyKeyNameSet(t, &rb)
 	for _, w := range []string{"since", "fresh_edge_key"} {
 		if !edges[w] {
 			t.Fatalf("edge property key %q missing from readback %v — the loop broke before the edge collector succeeded", w, edges)
@@ -410,7 +410,7 @@ func edgeLabelNameSet(t *testing.T, rb LabelsReadback) map[string]bool {
 
 // nodePropertyKeyNameSet resolves each node-property record's KeyIdx against the
 // embedded key table and returns the set of distinct node-property key names.
-func nodePropertyKeyNameSet(t *testing.T, rb PropertiesReadback) map[string]bool {
+func nodePropertyKeyNameSet(t *testing.T, rb *PropertiesReadback) map[string]bool {
 	t.Helper()
 	m := make(map[string]bool, len(rb.NodeProperties))
 	for _, e := range rb.NodeProperties {
@@ -423,7 +423,7 @@ func nodePropertyKeyNameSet(t *testing.T, rb PropertiesReadback) map[string]bool
 }
 
 // edgePropertyKeyNameSet is the edge-property counterpart of nodePropertyKeyNameSet.
-func edgePropertyKeyNameSet(t *testing.T, rb PropertiesReadback) map[string]bool {
+func edgePropertyKeyNameSet(t *testing.T, rb *PropertiesReadback) map[string]bool {
 	t.Helper()
 	m := make(map[string]bool, len(rb.EdgeProperties))
 	for _, e := range rb.EdgeProperties {

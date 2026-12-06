@@ -79,6 +79,8 @@ exactly as today. Exposing per-parallel-edge properties through `EdgeProperties`
 would be a TCK-affecting semantic change and is **out of scope**. The existing
 per-CREATE-instance / per-handle property stores (`edge_instance_props.go`,
 `edge_handle.go`) are unchanged and remain the authoritative multigraph surface.
+(Superseded by rmp #3137: the per-handle property store was removed, and a
+relationship's properties are now the cells of its slot in these columns.)
 
 This keeps the change behaviour-preserving for the openCypher TCK (3897) and the
 public Go API.

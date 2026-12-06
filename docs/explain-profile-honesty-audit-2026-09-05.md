@@ -262,7 +262,7 @@ is **unchanged**.
 |---|---|---|---|
 | **D1** | Db-hits derived from rows, not counted at the storage layer | **NARROWED** | Eight operator kinds now count for real (§1), each proved by an arm where dbhits ≠ rows. Derivation survives only on the access-path leaves, where the one-record-per-row identity is the marker's actual contract. The residue: the rendering does not distinguish a counted figure from an inferred one. The peer correction survives re-reading and is stronger than stated — Memgraph's `ACTUAL HITS` is `actual_hits++` in **both** `ScopedProfile` constructors (`scoped_profile.hpp:58`, `:89`), before `start_time_ = ReadTSC()` and touching no storage, so it counts `Pull()` invocations |
 | **D2** | No `Rows Removed by Filter` equivalent | **CLOSED** | A `Removed` column in `ProfileTable` and `removed=N` in the tree. Measured: `Filter` reports `removed=1990` above a 2000-row scan emitting 10; `Expand` reports `removed=99` for a type filter admitting 1 of 100. Reported by `Filter` in 11 of 11 instances and by `Expand` in 6 of 6. PostgreSQL's mechanism re-verified: exactly **19** `Rows Removed by Filter` print sites in `explain.c`, each guarded by `if (plan->qual)` |
-| **D3** | Estimated and actual never side by side | **CLOSED**, with a measured coverage limit | `Est.Rows` renders beside `Rows` in one table over one plan, and `est. rows=N exact` leads the parenthesis in the tree. The limit: 80 of 110 observed instances render `-`. **Corrected 2026-09-08 (#2787):** for most of them the estimator attributes cardinality only to access-path leaves, and the `-` is visible on the **logical** plan too — but **not for the columnar fusion chains**, whose `ir.Selection` carries `est. rows=1, exact` on the logical plan and whose `ColumnarFilter` renders nothing. That one IS a mapping loss; see the 2026-09-08 addendum. Recorded as an open item |
+| **D3** | Estimated and actual never side by side | **CLOSED**, with a measured coverage limit | `Est.Rows` renders beside `Rows` in one table over one plan, and `est. rows=N exact` leads the parenthesis in the tree. The limit: 80 of 110 observed instances render `-`. **Corrected 2026-09-08 (#2787):** for most of them the estimator attributes cardinality only to access-path leaves, and the `-` is visible on the **logical** plan too — but **not for the columnar fusion chains**, whose `ir.Selection` carries `est. rows=1, exact` on the logical plan and whose `ColumnarFilter` renders nothing. That one IS a mapping loss; see the 2026-09-08 addendum. Recorded as an open item. **Updated 2026-12-01:** the columnar mapping loss is closed and the build-synthesised and count-store leaves are attributed; see the 2026-12-01 addendum |
 | **D4** | A figure that was not counted prints `0` | **CLOSED** | `?` for an uncounted figure, `x + ?` for an incomplete total, `?` for a wholly unknown one, and the column dropped when no operator has the figure. Neo4j's three-level discipline re-verified: `NO_DATA = -1L` (`OperatorProfile.java:59`), argument dropped (`PlanDescriptionBuilder.scala:156-161`), cell blanked (`renderAsTreeTable.scala:415-431`), column removed (`:54`), `"?"` / `"$x + ?"` (`renderSummary.scala:37-44`) |
 | **D5** | No `loops` / per-invocation figure | **UNCHANGED** | The token `loops` appears nowhere in any rendered surface. Figures remain lifetime totals across re-`Init`, a self-consistent convention now documented on `RowsRemovedByFilter` as well. PostgreSQL still divides by `nloops` (`explain.c:1844-1847`) |
 | **D6** | Parallel tier collapsed to one node | **NARROWED** | The db-hits half is closed (D1). The collapse itself is unchanged: no per-worker rows, and the tokens `Worker`/`worker` appear nowhere in any rendered surface. PostgreSQL's per-worker actuals are computed at `execParallel.c:1039-1043` and printed at `explain.c:1893-1941` |
@@ -451,7 +451,7 @@ Every item below was **verified to still hold** at `83ba8d8b`.
 | 7 | A `LIMIT 0` `PROFILE` captures the tree with workers still in flight | Measured: `MATCH (n:B) WHERE n.v = 0 RETURN n.k + 1 LIMIT 0` at threshold 10 renders `ParallelScanProject` with `rows=0, dbhits=0` and `DbHitsKnown=true` — a **known zero that is not a fact about the workload** | #2762 finding, no task |
 | 8 | The `PlanNode` godoc contradicts its own package's census | §7.1. `cypher/exec/plan.go:71-72`, `:86-88` | **none — new** |
 | 9 | Three in-code assertions still say the statistics are inert | §7.5 | **none — new** |
-| 10 | Estimate coverage: 80 of 110 operator instances render `-` | §1, §5 D3. **Corrected 2026-09-08 (#2787):** predominantly a property of the estimator, but **not wholly** — the columnar fusion chains lose a figure their logical node does carry, which is a defect of #2765's mapping. Measured re-partition in the 2026-09-08 addendum | documents corrected under **#2787**; the code fix is a separate task |
+| 10 | Estimate coverage: 80 of 110 operator instances render `-` (**2026-12-01:** mapping half closed, census 157 → 141 of 228 `-`; see the 2026-12-01 addendum) | §1, §5 D3. **Corrected 2026-09-08 (#2787):** predominantly a property of the estimator, but **not wholly** — the columnar fusion chains lose a figure their logical node does carry, which is a defect of #2765's mapping. Measured re-partition in the 2026-09-08 addendum | documents corrected under **#2787**; the code fix is a separate task |
 | 11 | The count-store leaves render `?` rather than a known `0` | §1. **Settled 2026-09-08 (#2777):** measured per arm rather than argued. `AllNodesCountScan` reports a path-aware measured figure (a real `0` on its counter, a full walk when the counter declines — reached by an ordinary count query against one uncommitted `CREATE`); `LabelCountScan` stays `?` because its fallback sits below the resolver interface, which reports only `(count, ok)` | **#2777** |
 
 Items 8 to 10 had **no backlog task** when this audit closed; item 11 was filed as #2777
@@ -719,3 +719,77 @@ golangci-lint run ./...                                   # LINT_EXIT=0, 0 issue
 
 `make ci` was **not** run by this task, and neither the soak nor the nightly layer was; this
 addendum makes no claim about them.
+
+## Addendum — 2026-12-01, rmp #2774, #2788, #2789, #3192 (sprint 376)
+
+This addendum records code changes. The body and the 2026-09-08 addendum stand as measured
+on their own trees; where they describe a mapping gap, this section says what now holds.
+
+### What changed
+
+* **Columnar chains (rmp #2788, #2774).** Every `ColumnarFilter` is claimed by the
+  outermost `ir.Selection` it fused, through `recordPlanEstimate`, so it carries the figure
+  the row `Filter` carries for the same node. Every `columnarExpand` is claimed by its
+  `ir.Expand`; with the far-endpoint label push it applies the Selection's predicate itself
+  and is claimed by that Selection. `ColumnarProject` was already claimed by its
+  `ir.Projection`. The gate `cypher/plan_estimate_columnar_gap_test.go` is inverted: it now
+  fails if the loss reappears.
+* **Build-synthesised leaves (rmp #2774).** The range-seek `NodeByIndexRangeScan` and the
+  min-label re-anchored `NodeByLabelScan` are claimed at their substitution sites with
+  `rangeSeekLeafEstimate` and `labelScanEstimate` — the helpers the logical tree calls for
+  the same synthesised lines.
+* **Count-store leaves (rmp #2789).** `LabelCountScan` and `AllNodesCountScan` claim
+  `est. rows=1 exact`: they emit one row by construction. The label count is not
+  propagated. Their db-hits follow user decision D4: one per count-store read, the charge
+  Neo4j 5.26.0 makes (`DelegatingQueryContext.scala:596`, `singleDbHit` around
+  `nodeCountByCountStore`; `profiler/Profiler.scala:208-215`). `LabelCountScan` is now
+  MEASURED, not `?`; `AllNodesCountScan` reports 1 on its counter path, not 0.
+* **Bare count plan (rmp #3192).** `tryBuildAllNodesCountScan` is tried before
+  `tryBuildParallelCountScan`. `MATCH (n) RETURN count(*)` plans `AllNodesCountScan` on both
+  sides of the parallel threshold, so the §1 `ParallelCountScan` arm (`threshold 10`) no
+  longer plans that operator. Its per-morsel db-hits remain gated at the operator level.
+* **Morsel-parallel leaves: unchanged, `-` on purpose.** They are claimed by the
+  `ir.Projection` or `ir.EagerAggregation` they replace, which carry no estimate. Their
+  serial plan (rmp #2125) is built lazily at run time with the collector cleared, and is
+  never rendered.
+
+### The census, re-run
+
+The 2026-09-08 instrument is now a durable test, `cypher/plan_estimate_census_test.go`
+(`TestPlanEstimateCensus`), over the shape list and fixtures recorded above. Run on a
+`git archive 5febaa9b` export it reproduces the 2026-09-08 figures exactly, which is the
+check that it is the same instrument.
+
+| tree | instances | figure | `-` | … claimed, empty | … unmapped |
+|---|---:|---:|---:|---:|---:|
+| 5febaa9b | 228 | 71 | **157 (68.9%)** | 125 | 32 |
+| this change | 228 | 87 | **141 (61.8%)** | 133 | 8 |
+
+The 16 new figures are the 12 columnar losses measured on 2026-09-08 and four count-store
+leaves (`MATCH (a:A) RETURN count(a)` and `MATCH (n) RETURN count(*)`, two runs each). The
+census holds no index and no multi-label pattern, so the two synthesised leaves do not
+appear in it; `cypher/plan_estimate_synthesised_test.go` covers them.
+
+**Still unmapped (8):** `Project` 4, `ColumnarProject` 2, `SingleRow` 2 — intermediates
+built outside the `buildOperator` funnel (`profileIntermediate`), with no logical node of
+their own. Not addressed here.
+
+```bash
+go test -count=1 -run 'TestPlanEstimateCensus$' -v ./cypher/
+```
+
+
+### Gates run for this addendum
+
+```bash
+go test -race -count=1 -run '<the estimate, explain, profile, count and columnar suites>' ./cypher/   # EXIT=0
+go test -race -count=1 -run 'TestDbHits|TestAllNodesCountScan|TestLabelCountScan|TestProfile|TestPlan' ./cypher/exec/   # EXIT=0 except below
+go test -count=1 -v ./cypher/tck/...
+#   -> "TCK execution: 3897 scenarios, 3897 passed, 0 failed, 0 undefined, 0 inconclusive (baseline=3897)"
+golangci-lint run ./cypher/ ./cypher/exec/ ./bench/audit352/ ./examples/37_mvcc_write_contention/   # 0 issues
+```
+
+`cypher/exec` `TestPlanChildren_EveryOperatorWithInputsImplementsIt` fails at this change and
+equally at `5febaa9b` (the `serial` / `sub` inputs of the morsel-parallel leaves); it is not
+addressed here. `go test ./cypher/...`, `make ci` and the soak and nightly layers were **not**
+run.

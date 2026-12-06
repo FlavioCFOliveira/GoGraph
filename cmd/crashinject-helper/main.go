@@ -164,6 +164,12 @@ func run() int {
 		case workloadLegacyMigration:
 			runLegacyMigration(dir)
 			return 0
+		case workloadPreAMigration:
+			runPreAMigration(dir)
+			return 0
+		case workloadHubByHandle:
+			runHubByHandleWriters(dir, scenario)
+			return 0
 		default:
 			fmt.Fprintf(os.Stderr, "crashinject-helper: unknown workload %q\n", w)
 			return 1

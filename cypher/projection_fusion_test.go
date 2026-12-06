@@ -40,6 +40,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
@@ -936,40 +937,42 @@ func TestNewProjRowBinderDeclinesBelowTwoItems(t *testing.T) {
 // TestProjRowBinderContextDoesNotOutliveItsRow pins the lifetime contract directly.
 // Between BindRow and ReleaseRow the binder serves one context and serves the SAME
 // one to every item of that row; after ReleaseRow it serves none, so a stray
-// evaluation falls back to building its own instead of reading a map that may
+// evaluation falls back to building its own instead of reading slots that may
 // already have been recycled into another row.
 func TestProjRowBinderContextDoesNotOutliveItsRow(t *testing.T) {
-	b := &projRowBinder{bp: newRowBindPlan(newRowSchema(map[string]int{}), nil, nil, nil)}
+	b := &projRowBinder{bp: newRowBindPlan(newRowSchema(map[string]int{"v": 0}), nil, nil, nil)}
 	if b.bound {
 		t.Fatal("a fresh binder reports a bound row")
 	}
-	b.BindRow(nil)
+	row := exec.Row{expr.IntegerValue(7)}
+	b.BindRow(row)
 	if !b.bound {
 		t.Fatal("BindRow did not open the row window")
 	}
-	first := b.contextFor(nil)
-	if first == nil {
-		t.Fatal("contextFor returned no context inside the row window")
+	first := b.contextFor(row)
+	if v, ok := first.Get("v"); !ok || v != expr.IntegerValue(7) {
+		t.Fatalf("contextFor did not bind the row inside the row window: v=%v bound=%v", v, ok)
 	}
-	if second := b.contextFor(nil); !sameRowContext(first, second) {
+	if second := b.contextFor(row); !sameRowContext(first, second) {
 		t.Fatal("two items of one row were served DIFFERENT contexts: the context is being rebuilt " +
 			"per item, which is the cost this change removes")
 	}
 	b.ReleaseRow()
-	if b.bound || b.ctx != nil || b.pooled != nil {
-		t.Fatalf("ReleaseRow left state behind: bound=%v ctx=%v pooled=%v",
-			b.bound, b.ctx != nil, b.pooled != nil)
+	if b.bound || b.built || b.pooled != nil {
+		t.Fatalf("ReleaseRow left state behind: bound=%v built=%v pooled=%v",
+			b.bound, b.built, b.pooled != nil)
 	}
 }
 
-// sameRowContext reports whether two RowContext values are the SAME map, by
-// writing through one and reading it back through the other. Comparing maps with
-// == is illegal in Go, and reflect.DeepEqual would answer "equal" for two distinct
-// empty maps — exactly the case this must distinguish.
+// sameRowContext reports whether two RowContext values share ONE set of slots, by
+// writing slot "v" through one and reading it back through the other. Two
+// distinct contexts built from the same row hold equal values, so comparing
+// values would answer "same" for exactly the case this must distinguish.
 func sameRowContext(a, b expr.RowContext) bool {
-	const probe = "\x00fusion-identity-probe"
-	a[probe] = expr.Null
-	_, shared := b[probe]
-	delete(a, probe)
-	return shared
+	const probe = expr.StringValue("\x00fusion-identity-probe")
+	prev, _ := a.Get("v")
+	a.Set("v", probe)
+	got, _ := b.Get("v")
+	a.Set("v", prev)
+	return got == probe
 }

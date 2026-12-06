@@ -149,6 +149,9 @@ func (t *labelTx[N, W]) commit() (uint64, error) {
 		panic("lpg: labelTx committed or aborted twice")
 	}
 	t.done = true
+	// The slot is returned after the record is published or aborted, as
+	// [Graph.releaseWriterSnapshot] returns a bracket's (rmp #3176).
+	defer t.g.leaveWriteCtx(t.ctx)
 	// Retract closes the window and hands back the record together with the
 	// number of versions stamped on it. A nil record means the transaction
 	// versioned nothing, which is the lazy-allocation case: there is nothing to
@@ -177,7 +180,7 @@ func (t *labelTx[N, W]) commit() (uint64, error) {
 		return 0, nil
 	}
 	// Allocate, store, publish — in that order; see [mvcc.Clock.ReadTS].
-	ts := t.g.mvccClock.AllocateFor(info, true)
+	ts := t.g.allocateReadyNoted(info, t.ctx)
 	info.Commit(ts)
 	t.g.mvccClock.PublishCommit(info, ts)
 	// Counted on the same rule [Graph.endWrite] uses: a published instant is a
@@ -202,6 +205,7 @@ func (t *labelTx[N, W]) abort() {
 		panic("lpg: labelTx committed or aborted twice")
 	}
 	t.done = true
+	defer t.g.leaveWriteCtx(t.ctx)
 	info, versions := t.ctx.tx.Retract()
 	// An explicit abort is a refusal whether or not the transaction versioned
 	// anything; see [labelTx.commit] for why the count is outside the guard.
@@ -233,6 +237,10 @@ func (g *Graph[N, W]) deltaStamp(info *commitInfo) (*commitInfo, uint64) {
 		// Unversioned: nothing reads this timestamp back, but publish it anyway
 		// so the two counters cannot drift if the substrate is armed later.
 		ts := g.nextCommitTS()
+		// Recorded as a topology commit before it is published, exactly as
+		// [mvcc.WriteStamp.UntransactedStamp] records every untransacted write:
+		// nothing here says whether the write changed topology (rmp #3167).
+		g.mvccClock.NoteTopologyCommit(ts)
 		g.mvccClock.PublishCommitTS(ts)
 		return nil, ts
 	}

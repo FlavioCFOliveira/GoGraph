@@ -11,6 +11,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgrestore"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
@@ -795,8 +796,9 @@ func ReadLabels(r io.Reader) (LabelsReadback, error) {
 //
 // From labels.bin version 2 ([labelsFormatVersionPerSlot]) each edge record
 // names ONE place on the pair. A record carrying a canonical ordinal is replayed
-// through [lpg.Graph.SetEdgeRelTypeAtSlotByID], so a multigraph pair's parallel
-// slots keep the types they actually carried; a record marked
+// with the result of [lpg.Graph.SetEdgeRelTypeAtSlotByID] — through its bulk
+// per-source form, which copies a source's label column once (rmp #3133) — so a
+// multigraph pair's parallel slots keep the types they actually carried; a record marked
 // [EdgeLabelSlotOverflow] is replayed through
 // [lpg.Graph.AddEdgeRelTypeOverflowByID], restoring the pair-wide half of its
 // type state. A record whose ordinal the live adjacency cannot resolve — the
@@ -856,6 +858,33 @@ func ApplyLabelsToGraph[N comparable, W any](g *lpg.Graph[N, W], rb LabelsReadba
 		}
 	}
 	perSlot := rb.Version >= labelsFormatVersionPerSlot
+	// Per-slot records are applied one source node at a time (rmp #3133).
+	// Consecutive per-slot records with the same source form a run, handed whole
+	// to lpg's bulk restore through [lpgrestore.RestoreEdgeRelTypeSlots]
+	// (module-private, not public API): it copies the source's label column once
+	// instead of once per record, which copied it O(degree²) bytes per source.
+	// Every other record closes the run first, and a run keeps its records' file
+	// order, so the result equals one SetEdgeRelTypeAtSlotByID per record in file
+	// order — overflow lists included, whose order is the order of their adds.
+	var (
+		run    []lpgrestore.EdgeSlotRelType
+		runSrc graph.NodeID
+	)
+	flush := func() error {
+		if len(run) == 0 {
+			return nil
+		}
+		missing, err := lpgrestore.RestoreEdgeRelTypeSlots(g, runSrc, run)
+		clear(run) // drop the names' references before reuse
+		run = run[:0]
+		if err != nil {
+			return fmt.Errorf("snapshot.ApplyLabelsToGraph: SetEdgeRelTypeAtSlotByID: %w", err)
+		}
+		if missing > 0 {
+			metrics.IncCounter("store.snapshot.ApplyLabels.slotMissing", uint64(missing))
+		}
+		return nil
+	}
 	for _, el := range rb.EdgeLabels {
 		if uint64(el.StringIdx) >= uint64(len(rb.Strings)) {
 			metrics.IncCounter("store.snapshot.ApplyLabels.unresolved", 1)
@@ -871,7 +900,7 @@ func ApplyLabelsToGraph[N comparable, W any](g *lpg.Graph[N, W], rb LabelsReadba
 			metrics.IncCounter("store.snapshot.ApplyLabels.unresolved", 1)
 			continue
 		}
-		if !adj.HasEdge(srcN, dstN) {
+		if !adj.HasEdgeByID(graph.NodeID(el.Src), graph.NodeID(el.Dst)) {
 			metrics.IncCounter("store.snapshot.ApplyLabels.edgeMissing", 1)
 			continue
 		}
@@ -882,22 +911,26 @@ func ApplyLabelsToGraph[N comparable, W any](g *lpg.Graph[N, W], rb LabelsReadba
 			continue
 		}
 		if el.Slot == EdgeLabelSlotOverflow {
+			if err := flush(); err != nil {
+				return err
+			}
 			if _, err := g.AddEdgeRelTypeOverflowByID(
 				graph.NodeID(el.Src), graph.NodeID(el.Dst), rb.Strings[el.StringIdx]); err != nil {
 				return fmt.Errorf("snapshot.ApplyLabelsToGraph: AddEdgeRelTypeOverflowByID: %w", err)
 			}
 			continue
 		}
-		placed, err := g.SetEdgeRelTypeAtSlotByID(
-			graph.NodeID(el.Src), graph.NodeID(el.Dst),
-			int(el.Slot), rb.Strings[el.StringIdx],
-		)
-		if err != nil {
-			return fmt.Errorf("snapshot.ApplyLabelsToGraph: SetEdgeRelTypeAtSlotByID: %w", err)
+		if src := graph.NodeID(el.Src); src != runSrc {
+			if err := flush(); err != nil {
+				return err
+			}
+			runSrc = src
 		}
-		if !placed {
-			metrics.IncCounter("store.snapshot.ApplyLabels.slotMissing", 1)
-		}
+		run = append(run, lpgrestore.EdgeSlotRelType{
+			Dst:     graph.NodeID(el.Dst),
+			Ordinal: int(el.Slot),
+			Name:    rb.Strings[el.StringIdx],
+		})
 	}
-	return nil
+	return flush()
 }

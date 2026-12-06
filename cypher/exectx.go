@@ -467,13 +467,13 @@ func (e *Engine) beginTxSession(ctx context.Context, sess *lpg.Session[string, f
 	}
 	// Allocate the touched-node set only when an existence constraint is active,
 	// so a transaction with none records nothing (#1754).
-	if e.constraintReg != nil && e.constraintReg.HasAnyNotNull() {
-		tx.touched = &touchedNodes{}
+	if e.constraintReg != nil && (e.constraintReg.HasAnyNotNull() || e.constraintReg.HasAnyPropertyType()) {
+		tx.touched = &touchedNodes{sets: e.constraintReg.HasAnyPropertyType()}
 	}
 	// The per-node CONSTRAINT stamp is gated separately and more widely; see the
 	// matching comment on the autocommit path (rmp #2353, widened by rmp #2355).
 	tx.stampCon = e.constraintReg != nil &&
-		(e.constraintReg.HasAnyNotNull() || e.constraintReg.HasAnyUnique())
+		(e.constraintReg.HasAnyNotNull() || e.constraintReg.HasAnyUnique() || e.constraintReg.HasAnyPropertyType())
 	// A write refused under a constraint registered after this point, of a value
 	// this transaction released before that constraint existed, is deferred to
 	// the commit-time validation; the registry reads this transaction's touched
@@ -526,6 +526,12 @@ func (e *Engine) beginTxSession(ctx context.Context, sess *lpg.Session[string, f
 	} else {
 		tx.wtx = tx.eng.g.BeginVersionedTx()
 	}
+	// REVOCABLE (rmp #3141): an explicit transaction can stay open across client
+	// round-trips, so it is the retention budget's main subject. Every statement is
+	// validated after its rows are materialised (see [ExplicitTx.Exec]), and once
+	// revoked the transaction's WriteTx.Err reports ErrSnapshotTooOld, so COMMIT
+	// rolls it back like a serialization conflict.
+	tx.eng.g.MarkTxRevocable(tx.wtx)
 	cmetrics.IncCounter("cypher.BeginTx.opened", 1)
 	return tx, nil
 }
@@ -612,6 +618,10 @@ func (e *Engine) beginReadTxSession(ctx context.Context, sess *lpg.Session[strin
 // rolled back, or if ctx (the BeginTx context) is already done.
 func (tx *ExplicitTx) Exec(query string, params map[string]expr.Value) (res *Result, err error) {
 	defer cmetrics.Time("cypher.ExplicitTx.Exec").Stop()
+	// Registered before the panic boundary below, so it runs after it on unwind
+	// and observes the error a recovered panic sets.
+	q := beginQuery(queryAPIExplicitTx)
+	defer func() { q.end(res, err) }()
 	if tx.finished {
 		return nil, ErrTxFinished
 	}
@@ -631,7 +641,13 @@ func (tx *ExplicitTx) Exec(query string, params map[string]expr.Value) (res *Res
 		// INDEX|CONSTRAINT) stays rejected, since it would run with no writer
 		// lock, no barrier, and no WAL. SHOW then routes through Run, which
 		// dispatches it to the read-only runShow* handler.
-		if queryHasWritingClause(query) || (ir.IsDDL(query) && !ir.IsShow(query)) {
+		if queryWritesGraph(query) || (ir.IsDDL(query) && !ir.IsShow(query)) {
+			// A writing CALL { … } IN TRANSACTIONS body is refused with the error
+			// its clause earns, not the read-only one (rmp #3201); a read-only
+			// body reaches runRead, which refuses it from the plan.
+			if queryHasInTransactions(query) && tx.eng.planHasInTransactions(query) {
+				return nil, ErrInTransactionsNotAutocommit
+			}
 			return nil, ErrWriteInReadOnlyTx
 		}
 		// At the TRANSACTION's instant, not a fresh one (rmp #2307). Passing
@@ -658,7 +674,9 @@ func (tx *ExplicitTx) Exec(query string, params map[string]expr.Value) (res *Res
 	// engine's concurrent read path (its own snapshot); they touch neither this
 	// transaction's writer lock, WAL, nor undo log.
 	if ir.IsShow(query) {
-		return tx.eng.Run(tx.ctx, query, params)
+		// runRead with a nil view IS Engine.Run; calling it directly keeps the
+		// statement counted once, as this Exec, in the query-level series.
+		return tx.eng.runRead(tx.ctx, query, params, nil)
 	}
 	// Other DDL is not transactional: reject it inside an explicit transaction
 	// rather than silently autocommitting a schema change in the middle of a tx.
@@ -675,6 +693,14 @@ func (tx *ExplicitTx) Exec(query string, params map[string]expr.Value) (res *Res
 	}
 	if entry.semaErr != nil {
 		return nil, entry.semaErr
+	}
+	if entry.hintErr != nil {
+		return nil, entry.hintErr
+	}
+	// Each batch of CALL { … } IN TRANSACTIONS commits on its own, which an
+	// explicit transaction, committed as a whole, cannot allow (rmp #3201).
+	if entry.inTx != nil {
+		return nil, ErrInTransactionsNotAutocommit
 	}
 
 	// EXPLAIN / PROFILE prefix (rmp #2721). Diverted before the mutator is built
@@ -743,18 +769,35 @@ func (tx *ExplicitTx) Exec(query string, params map[string]expr.Value) (res *Res
 	applyFn := func(fn func(lpg.WriteTx) error) error {
 		return tx.eng.g.ApplyInVersionedTx(tx.ctx, tx.wtx, fn)
 	}
-	r, buildErr := tx.eng.execUnderBarrier(tx.ctx, plan, queryReg, params, mutator, tx.buf, tx.undo, tx.walTx, false, applyFn, tx.touched, prof)
+	r, buildErr := tx.eng.execUnderBarrier(tx.ctx, plan, queryReg, params, mutator, tx.buf, tx.undo, tx.walTx, false, applyFn, tx.touched, prof,
+		newHintState(entry.hints, entry.hintJoins), nil)
 	if buildErr != nil {
 		return nil, fmt.Errorf("cypher: build plan: %w", buildErr)
 	}
 	if stmtErr := r.Err(); stmtErr != nil {
+		// Close the Result the caller will never receive (rmp #3069): dropping it
+		// left its engine-wide memory charge held and counted it as leaked when a
+		// GC later ran its finalizer. An explicit-tx statement's Result carries no
+		// index buffer and no WAL transaction, so closing it neither commits nor
+		// rolls back anything; its Close error is the statement error already
+		// being returned.
+		_ = r.Close()
 		tx.failed = true
 		return nil, &ErrStatementPipeline{Err: stmtErr}
+	}
+	// Validated AFTER the rows were materialised (rmp #3141): a read-only statement
+	// writes nothing, so nothing else would notice that the transaction's snapshot
+	// was revoked and its rows may postdate it.
+	if serr := tx.wtx.Err(); errors.Is(serr, lpg.ErrSnapshotTooOld) {
+		_ = r.Close()
+		tx.failed = true
+		cmetrics.IncCounter("cypher.snapshotTooOld", 1)
+		return nil, &ErrStatementPipeline{Err: serr}
 	}
 	if prof != nil {
 		// The plan-time advisories every prefixed statement carries; see
 		// [Engine.runPlanPrefixed].
-		r.notifications = entry.notifications
+		r.notifications = withHintNotes(entry.notifications, r.notifications)
 	}
 	return r, nil
 }
@@ -869,7 +912,12 @@ func (tx *ExplicitTx) Commit() (err error) {
 		// NULL violation and the fsync failure below, so none of its eager writes
 		// survive the barrier.
 		if cerr := tx.wtx.Err(); cerr != nil {
-			cmetrics.IncCounter("cypher.ExplicitTx.serializationConflicts", 1)
+			if errors.Is(cerr, lpg.ErrSnapshotTooOld) {
+				// Revoked by the retention budget (rmp #3141), not a conflict.
+				cmetrics.IncCounter("cypher.snapshotTooOld", 1)
+			} else {
+				cmetrics.IncCounter("cypher.ExplicitTx.serializationConflicts", 1)
+			}
 			conflictErr = cerr
 			if undoOK := tx.rollbackInBarrierLocked(); !undoOK {
 				conflictErr = wrapUndoFailure(conflictErr)

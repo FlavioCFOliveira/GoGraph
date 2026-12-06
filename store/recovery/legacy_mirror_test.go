@@ -110,18 +110,32 @@ func TestRecovery_LegacyMirrorConflict_Refused(t *testing.T) {
 //	                      a no-op on that engine, so x=1 survives (F2a)
 //	v015_conf_resolved    x=1 / x=2 in the snapshot, the b -> a x deleted by
 //	                      the WAL, so only x=1 remains (F2c)
+//
+// Since rmp #3137 a relationship has ONE property map, the cells of its slot,
+// which the per-pair read (EdgeProperties) and the by-handle read
+// (EdgePropertiesByHandle) of a single-slot pair both return; the migration of
+// rmp #3138 sets that map to what the old engine's Cypher read for the
+// relationship. Relationship 101 of snapsame and walsame carries a by-handle
+// record (w=1), so that engine's Cypher read its bag, {w:1}, and never the
+// per-pair since/tail; the v1 restore rule (each edgehandles.bin record
+// replaces its slot's set), the compatibility replay (a per-pair frame skips a
+// slot with a record, and the first by-handle frame of a slot clears it) give
+// exactly {w:1}. Relationship 101 of delmirror and resolved carries no
+// by-handle record, so that engine's Cypher read the per-pair store, {x:1},
+// which is now also the by-handle read.
 func TestRecovery_LegacyMirrorAgreeing_Migrates(t *testing.T) {
 	t.Parallel()
 	w1 := map[string]lpg.PropertyValue{"w": lpg.Int64Value(1)}
+	x1 := map[string]lpg.PropertyValue{"x": lpg.Int64Value(1)}
 	for _, tc := range []struct {
 		props       map[string]lpg.PropertyValue
 		handleProps map[string]lpg.PropertyValue
 		fixture     string
 	}{
-		{map[string]lpg.PropertyValue{"since": lpg.Int64Value(2020), "tail": lpg.Int64Value(1)}, w1, "v015_mirror_snapsame"},
-		{map[string]lpg.PropertyValue{"since": lpg.Int64Value(2020)}, w1, "v015_mirror_walsame"},
-		{map[string]lpg.PropertyValue{"x": lpg.Int64Value(1)}, nil, "v015_conf_delmirror"},
-		{map[string]lpg.PropertyValue{"x": lpg.Int64Value(1)}, nil, "v015_conf_resolved"},
+		{w1, w1, "v015_mirror_snapsame"},
+		{w1, w1, "v015_mirror_walsame"},
+		{x1, x1, "v015_conf_delmirror"},
+		{x1, x1, "v015_conf_resolved"},
 	} {
 		t.Run(tc.fixture, func(t *testing.T) {
 			t.Parallel()
@@ -138,7 +152,7 @@ func TestRecovery_LegacyMirrorAgreeing_Migrates(t *testing.T) {
 			if got := g.EdgeProperties("a", "b"); !reflect.DeepEqual(got, tc.props) {
 				t.Errorf("a -> b properties = %v, want %v", got, tc.props)
 			}
-			if got := g.EdgePropertiesByHandle("a", "b", 101); len(got)+len(tc.handleProps) > 0 && !reflect.DeepEqual(got, tc.handleProps) {
+			if got := g.EdgePropertiesByHandle("a", "b", 101); !reflect.DeepEqual(got, tc.handleProps) {
 				t.Errorf("relationship 101 properties = %v, want %v", got, tc.handleProps)
 			}
 			requireMigratedOnDisk(t, dir)

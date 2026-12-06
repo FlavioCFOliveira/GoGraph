@@ -166,7 +166,7 @@ type ShortestPath struct {
 
 	// slotsRead is the operator's LIFETIME count of relationship slots read from
 	// the adjacency, across every search this operator runs and across every
-	// re-Init (see [ShortestPath.revPrepared] for why Init runs per outer row).
+	// re-Init (see [ShortestPath.revMemo] for why Init runs per outer row).
 	// It is what [ShortestPath.storageAccesses] reports, and it is charged one
 	// add per adjacency RUN by [ShortestPath.scanRun] — never one per slot.
 	slotsRead int64
@@ -199,16 +199,16 @@ type ShortestPath struct {
 	// row is dropped (no output for that input row). See the openCypher
 	// MATCH/OPTIONAL MATCH contract.
 	optional bool
-	// revPrepared marks revToFwd / revAdmit as built for this operator's CSR
-	// snapshots. Init is NOT called once per query: a shortestPath whose endpoints
-	// come from an outer pattern sits under a CorrelatedApply, which re-Inits its
-	// inner plan for EVERY outer row (profile: CorrelatedApply.Next →
-	// ShortestPath.Init). Both tables are derived purely from the fwd/rev
-	// snapshots, which are fixed at construction, so rebuilding them per row
-	// recomputes an identical answer — 200 times over on the #2236 benchmark,
-	// which is enough to turn a large win into a 75% regression. This flag makes
-	// the build once-per-operator; everything else in Init stays per-Init.
-	revPrepared bool
+	// revMemo keeps revToFwd across re-Inits that resolve the same CSR pair.
+	// Init is NOT called once per query: a shortestPath whose endpoints come from
+	// an outer pattern sits under a CorrelatedApply, which re-Inits its inner plan
+	// for EVERY outer row (profile: CorrelatedApply.Next → ShortestPath.Init), and
+	// rebuilding the table per row once turned a large win into a 75% regression
+	// on the #2236 benchmark. It is keyed on the CSR arrays rather than being a
+	// once-only flag because the pair is resolved at every Init (rmp #2317) and
+	// may differ between two of them; a once-only flag served a stale table then
+	// (rmp #3190). See [revToFwdMemo].
+	revMemo revToFwdMemo
 
 	// pull receives every child Next call of this operator (see nextRow), so the
 	// per-row pull does not heap-allocate its receiver.
@@ -264,12 +264,10 @@ func (op *ShortestPath) WithWorkBudget(maxPerRow, maxTotal int) *ShortestPath {
 // Callers configure the operator before Init, as the planner does. The reverse
 // admission answer is no longer derived from the gate — since rmp #2251 it is a
 // property of the type COLUMN, which is type-set independent — so nothing derived
-// from the old gate can survive this call. The once-only build flag is still
-// cleared, because the reverse→forward POSITION table's build is gated on the
-// direction and this keeps the two decisions in one place.
+// from the old gate can survive this call, and the reverse→forward POSITION table
+// depends on the CSR pair alone (see [ShortestPath.revMemo]).
 func (op *ShortestPath) WithTypeFilter(edgeType string) *ShortestPath {
 	op.edgeType = edgeType
-	op.revPrepared = false
 	return op
 }
 
@@ -319,41 +317,38 @@ func (op *ShortestPath) Init(ctx context.Context) error {
 		op.revEdges = op.rev.EdgesSlice()
 		op.revHandles = op.rev.HandlesSlice()
 	}
-	// Everything below is derived from the CSR snapshots alone and is therefore
-	// invariant across re-Inits — see [ShortestPath.revPrepared] for why Init runs
-	// per outer row rather than per query.
-	if !op.revPrepared {
-		op.revPrepared = true
-		// The reverse→forward POSITION table is built only where the ordinary path
-		// reads reverse positions all over — a DirIn / DirBoth traversal. A DirOut
-		// search does not need it: its one reverse-position consumer, path
-		// reconstruction, knows the edge's endpoints and resolves a single slot
-		// against the forward CSR in O(deg) for each of the path's ≤ d hops
-		// (resolveBackwardHop).
-		//
-		// rmp #2220 measured building this for DirOut as a 26% end-to-end regression
-		// and concluded the O(E·d) cost was to blame. The real cause was that this
-		// whole block ran once per outer ROW; the table's own cost is ~0.7 ms at
-		// E=200k (BenchmarkRevToFwd). The DirOut policy is unchanged anyway: a table
-		// this operator never reads is pure cost however cheap it is.
-		if op.rev != nil && op.dir != DirOut {
-			op.revToFwd = buildRevToFwd(
-				op.fwdVerts, op.fwdEdges, op.fwdHandles,
-				op.revVerts, op.revEdges, op.revHandles,
-			)
-		}
-		// The reverse-side TYPE test needs NO structure of its own since rmp #2251.
-		// It used to: a position-keyed filter map forced any search scanning reverse
-		// slots to resolve each one's forward position first, which is either slow
-		// (O(deg) per slot) or, where the mapping is unknown, permissive — and
-		// permissive is how a typed shortestPath came to route over an excluded edge
-		// (#2236, obstacle 2). [revTypeAdmitSet] answered that by building a
-		// reverse-position bitset per query, O(V+E) each time and once per type set.
-		//
-		// The type COLUMN carries the reverse answer already, built once per CSR pair
-		// and independent of which types a pattern accepts, so the per-query build is
-		// gone and the per-slot test is the same one word read.
+	// The reverse→forward position table is derived from the CSR pair alone, so
+	// it is rebuilt only when this Init resolved a different pair from the last
+	// one — see [ShortestPath.revMemo] for why Init runs per outer row.
+	// The reverse→forward POSITION table is built only where the ordinary path
+	// reads reverse positions all over — a DirIn / DirBoth traversal. A DirOut
+	// search does not need it: its one reverse-position consumer, path
+	// reconstruction, knows the edge's endpoints and resolves a single slot
+	// against the forward CSR in O(deg) for each of the path's ≤ d hops
+	// (resolveBackwardHop).
+	//
+	// rmp #2220 measured building this for DirOut as a 26% end-to-end regression
+	// and concluded the O(E·d) cost was to blame. The real cause was that this
+	// whole block ran once per outer ROW; the table's own cost is ~0.7 ms at
+	// E=200k (BenchmarkRevToFwd). The DirOut policy is unchanged anyway: a table
+	// this operator never reads is pure cost however cheap it is.
+	if op.rev != nil && op.dir != DirOut {
+		op.revToFwd = op.revMemo.get(
+			op.fwdVerts, op.fwdEdges, op.fwdHandles,
+			op.revVerts, op.revEdges, op.revHandles,
+		)
 	}
+	// The reverse-side TYPE test needs NO structure of its own since rmp #2251.
+	// It used to: a position-keyed filter map forced any search scanning reverse
+	// slots to resolve each one's forward position first, which is either slow
+	// (O(deg) per slot) or, where the mapping is unknown, permissive — and
+	// permissive is how a typed shortestPath came to route over an excluded edge
+	// (#2236, obstacle 2). [revTypeAdmitSet] answered that by building a
+	// reverse-position bitset per query, O(V+E) each time and once per type set.
+	//
+	// The type COLUMN carries the reverse answer already, built once per CSR pair
+	// and independent of which types a pattern accepts, so the per-query build is
+	// gone and the per-slot test is the same one word read.
 	return op.input.Init(ctx)
 }
 
@@ -1373,6 +1368,10 @@ type AllShortestPaths struct {
 	revEdges   []graph.NodeID
 	revHandles []uint64
 	revToFwd   []uint64
+	// revMemo keeps revToFwd across re-Inits that resolve the same CSR pair, so a
+	// CorrelatedApply re-Initing this operator once per outer row builds the table
+	// once rather than once per row (rmp #2243). See [revToFwdMemo].
+	revMemo revToFwdMemo
 	// per-input-row state
 	inputRow Row
 	pending  []expr.ListValue // collected paths from last BFS
@@ -1492,7 +1491,9 @@ func (op *AllShortestPaths) Init(ctx context.Context) error {
 		op.revVerts = op.rev.VerticesSlice()
 		op.revEdges = op.rev.EdgesSlice()
 		op.revHandles = op.rev.HandlesSlice()
-		op.revToFwd = buildRevToFwd(
+		// Rebuilt only when this Init resolved a different CSR pair from the last;
+		// see [revToFwdMemo] for why Init runs once per outer row.
+		op.revToFwd = op.revMemo.get(
 			op.fwdVerts, op.fwdEdges, op.fwdHandles,
 			op.revVerts, op.revEdges, op.revHandles,
 		)
@@ -2507,7 +2508,8 @@ func (op *AllShortestPaths) resolveFwdPosKnown(revPos uint64) (uint64, bool) {
 //
 // Outside the figure, as for [ShortestPath.storageAccesses]:
 // [AllShortestPaths.hopForTraversal]'s reconstruction-time position recovery, and
-// buildRevToFwd's index build in Init.
+// buildRevToFwd's index build in Init (memoised across re-Inits; see
+// [revToFwdMemo]).
 func (op *AllShortestPaths) storageAccesses() int64 { return op.slotsRead }
 
 // Close closes the input operator.

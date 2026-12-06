@@ -337,11 +337,18 @@ func NewMinAgg() AggregatorFactory {
 func (a *MinAgg) Init() { a.min = nil }
 
 // Step updates the minimum if v is non-NULL and less than the current minimum.
+// Among values [expr.Compare] orders equal it keeps the canonical
+// representative ([canonicalBefore]), so the result does not depend on the
+// order the values arrive in (rmp #2124).
 func (a *MinAgg) Step(v expr.Value) error {
 	if expr.IsNull(v) {
 		return nil
 	}
-	if a.min == nil || expr.Compare(v, a.min) < 0 {
+	if a.min == nil {
+		a.min = v
+		return nil
+	}
+	if c := expr.Compare(v, a.min); c < 0 || (c == 0 && canonicalBefore(v, a.min)) {
 		a.min = v
 	}
 	return nil
@@ -377,11 +384,17 @@ func NewMaxAgg() AggregatorFactory {
 func (a *MaxAgg) Init() { a.max = nil }
 
 // Step updates the maximum if v is non-NULL and greater than the current maximum.
+// Among values [expr.Compare] orders equal it keeps the canonical
+// representative ([canonicalBefore]), the same one [MinAgg] keeps (rmp #2124).
 func (a *MaxAgg) Step(v expr.Value) error {
 	if expr.IsNull(v) {
 		return nil
 	}
-	if a.max == nil || expr.Compare(v, a.max) > 0 {
+	if a.max == nil {
+		a.max = v
+		return nil
+	}
+	if c := expr.Compare(v, a.max); c > 0 || (c == 0 && canonicalBefore(v, a.max)) {
 		a.max = v
 	}
 	return nil
