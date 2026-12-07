@@ -1,7 +1,8 @@
 // Package execution is the Cypher execution task family of the benchmark
 // framework: read queries over LDBC-shaped fixtures (rmp #3240), and writes,
 // explicit transactions, EXPLAIN, PROFILE, built-in functions and procedures,
-// and the fluent graph/query API (rmp #3251).
+// and the fluent graph/query API (rmp #3251), and the mixed read-write load
+// test over a durable store (rmp #3256).
 //
 // Responsibility: drive cypher.Engine (and graph/query.Engine) through
 // perf.Task implementations whose every measured execution is verified: read
@@ -22,7 +23,9 @@
 // use; feeds are read by distinct workers; write tallies are atomics; the
 // fluent engine is built once under a sync.Once and read only while no write
 // runs (graph/query's quiescence contract), which the shipped scripts respect
-// by never mixing FluentQuery with writes.
+// by never mixing FluentQuery with writes. The mixed load test's state is
+// shared by every worker of its parallel block: its engine is safe for
+// concurrent use and its write ledger is atomic.
 package execution
 
 import (
@@ -39,6 +42,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf"
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf/feed"
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/tasks/durability"
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
@@ -224,17 +228,28 @@ func (s *engineState) Close() error {
 // Erase deletes the fixture's private copy (perf.Eraser).
 func (s *engineState) Erase() error { return s.fix.Erase() }
 
-// Register declares the execution properties and task types in reg.
-func Register(reg *perf.Registry) error {
+// Register declares the execution properties and task types in reg, with
+// fresh durability keys: the mixed load test then finds no StoreDB. A
+// registry that also holds the durability family uses RegisterWith.
+func Register(reg *perf.Registry) error { return RegisterWith(reg, durability.NewKeys()) }
+
+// RegisterWith declares the execution properties and task types in reg. The
+// mixed load test (CypherMixedEngine, CypherMixed) reads the StoreDB state
+// under store, which must be the keys the durability family was registered
+// with (durability.RegisterWith) in the same registry.
+func RegisterWith(reg *perf.Registry, store durability.Keys) error {
 	k := keys{
 		engine:  perf.NewStateKey[*engineState]("execution.engine"),
 		queries: perf.NewStateKey[*queryState]("execution.queries"),
+		mixed:   perf.NewStateKey[*mixedState]("execution.mixed"),
+		store:   store,
 	}
 	return errors.Join(
 		reg.RegisterProperty(perf.ParamSpec{Name: PropKeys, Kind: perf.KindString, Default: KeysDisjoint, Doc: "Cypher write keys: disjoint or hot"}),
 		registerRead(reg, k),
 		registerWrite(reg, k),
 		registerBuiltins(reg, k),
+		registerMixed(reg, k),
 	)
 }
 
@@ -259,6 +274,8 @@ func withCheck(tt *perf.TaskType) *perf.TaskType {
 type keys struct {
 	engine  perf.StateKey[*engineState]
 	queries perf.StateKey[*queryState]
+	mixed   perf.StateKey[*mixedState]
+	store   durability.Keys // shared with the durability family
 }
 
 func (k keys) state(rc *perf.RunContext) (*engineState, error) {

@@ -235,13 +235,31 @@ type generation struct {
 	cp     *checkpoint.Checkpointer[string, float64]
 }
 
+// External is a commit ledger kept by code outside this package that commits
+// through the store returned by [StoreDB.Opened] (for example Cypher writes in
+// the mixed load test). [StoreDB.Verify] adds Nodes to the node count it
+// expects after a reopen, then calls Verify on the reopened graph.
+//
+// Implementations must be safe for concurrent use: Nodes may be read while
+// the external writers still commit, although Verify only calls it once they
+// have stopped.
+type External interface {
+	// Nodes returns the number of live nodes the acknowledged external
+	// commits added to the graph.
+	Nodes() uint64
+	// Verify checks that the reopened graph holds exactly the acknowledged
+	// external commits. It must not close g.
+	Verify(g *lpg.Graph[string, float64]) error
+}
+
 // StoreDB is the state of a durable store opened from a store fixture copy,
 // with its commit ledger.
 //
 // Concurrency: Commit is safe from any number of goroutines (lock-free: an
-// atomic generation pointer and atomic counters). Checkpoint and
-// WriteSnapshot serialise themselves. Reopen, Close and Erase must not run
-// concurrently with any other method.
+// atomic generation pointer and atomic counters). Opened, Spec, Graph,
+// Acknowledged and AddExternal are safe from any number of goroutines.
+// Checkpoint and WriteSnapshot serialise themselves. Reopen, Verify, Close
+// and Erase must not run concurrently with any other method.
 type StoreDB struct {
 	fx       *fixture.Fixture
 	lat      *wal.SyncLatency
@@ -255,6 +273,8 @@ type StoreDB struct {
 	snapN    atomic.Uint64 // node count of the last written snapshot
 	snapE    atomic.Uint64 // edge count of the last written snapshot
 	preLog   uint64        // logical fingerprint before the last close
+	extMu    sync.Mutex
+	ext      []External // ledgers of commits made by other code
 }
 
 // OpenStoreDB opens the store fixture of spec for the run, with the run's
@@ -298,6 +318,34 @@ func (s *StoreDB) Graph() *lpg.Graph[string, float64] {
 		return g.opened.Graph()
 	}
 	return nil
+}
+
+// Opened returns the currently opened store, or nil while the store is
+// closed. StoreOpen replaces it with a new generation: a caller that keeps the
+// returned value must not use it after StoreOpen has run.
+func (s *StoreDB) Opened() *store.Opened[string, float64] {
+	if g := s.cur.Load(); g != nil {
+		return g.opened
+	}
+	return nil
+}
+
+// Spec returns the fixture specification the store was opened from; its Key
+// identifies the fixture content.
+func (s *StoreDB) Spec() fixture.Spec { return s.fx.Spec() }
+
+// AddExternal registers the ledger of commits that other code makes through
+// Opened, so that Verify accounts for them.
+func (s *StoreDB) AddExternal(e External) {
+	s.extMu.Lock()
+	s.ext = append(s.ext, e)
+	s.extMu.Unlock()
+}
+
+func (s *StoreDB) externals() []External {
+	s.extMu.Lock()
+	defer s.extMu.Unlock()
+	return append([]External(nil), s.ext...)
 }
 
 // Dir returns the store directory.
@@ -447,7 +495,9 @@ func (s *StoreDB) reopen(ctx context.Context) error {
 
 // Verify checks the reopened store against the ledger: every acknowledged
 // commit is present, the node count is the fixture's plus the acknowledged
-// commits, and the logical fingerprint equals the one taken before the close.
+// commits plus the nodes of every registered External ledger, the logical
+// fingerprint equals the one taken before the close, and every External
+// ledger verifies the reopened graph.
 func (s *StoreDB) Verify() error {
 	g, err := s.gen()
 	if err != nil {
@@ -463,8 +513,13 @@ func (s *StoreDB) Verify() error {
 			return fmt.Errorf("%w: acknowledged commit %s not recovered", ErrDurability, key)
 		}
 	}
-	if got, want := lg.LiveOrder(), s.base+acked; got != want {
-		return fmt.Errorf("%w: recovered %d nodes, want %d (fixture %d + %d commits)", ErrDurability, got, want, s.base, acked)
+	ext := s.externals()
+	var extNodes uint64
+	for _, e := range ext {
+		extNodes += e.Nodes()
+	}
+	if got, want := lg.LiveOrder(), s.base+acked+extNodes; got != want {
+		return fmt.Errorf("%w: recovered %d nodes, want %d (fixture %d + %d commits + %d external nodes)", ErrDurability, got, want, s.base, acked, extNodes)
 	}
 	logical, err := fixture.Logical(lg)
 	if err != nil {
@@ -472,6 +527,11 @@ func (s *StoreDB) Verify() error {
 	}
 	if logical != s.preLog {
 		return fmt.Errorf("%w: recovered logical %016x, in-memory %016x", ErrDurability, logical, s.preLog)
+	}
+	for _, e := range ext {
+		if err := e.Verify(lg); err != nil {
+			return fmt.Errorf("%w: external ledger: %w", ErrDurability, err)
+		}
 	}
 	return nil
 }
