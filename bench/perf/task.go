@@ -158,8 +158,17 @@ type Worker struct {
 // control — never timed, recorded or counted — and rejects it inside parallel
 // blocks and background items.
 //
-// A TaskType is plain data, safe for concurrent reads; New must be safe to
-// call from several goroutines at once, because every parallel worker
+// Serial marks a task that must not run inside a parallel block or a
+// background item, for example because its setup resets state shared by every
+// worker: Bind rejects it there, naming the task and the enclosing block.
+//
+// Check, when non-nil, validates a bound item's parameter values (for example
+// a name that must be one of a fixed set); Bind calls it once per item and
+// fails with its error, so an invalid value is a bind error, not a run
+// failure.
+//
+// A TaskType is plain data, safe for concurrent reads; New and Check must be
+// safe to call from several goroutines at once, because every parallel worker
 // instantiates its own tasks.
 type TaskType struct {
 	Name     string
@@ -168,6 +177,8 @@ type TaskType struct {
 	Params   []ParamSpec
 	Expected []error
 	Report   bool
+	Serial   bool
+	Check    func(Params) error
 	New      func(Params) (Task, error)
 }
 

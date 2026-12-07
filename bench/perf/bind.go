@@ -163,7 +163,7 @@ func Bind(s *script.Script, r *Registry) (*Plan, error) {
 	}
 
 	root := &node{kind: nodeSeq, name: "(root)", path: "(root)", repeat: script.RepeatOnce}
-	children, err := b.bindNodes(s.Body, "", false)
+	children, err := b.bindNodes(s.Body, "", "")
 	if err != nil {
 		return nil, err
 	}
@@ -180,6 +180,10 @@ func checkEngineProp(key string, v value) error {
 	case PropRecordsMax, PropLatencyEvery, PropParallelMax, PropWorkers:
 		if v.i < 1 {
 			return fmt.Errorf("must be at least 1, got %d", v.i)
+		}
+	case PropScale:
+		if v.s != ScaleTiny && v.s != ScaleSmall && v.s != ScaleLarge {
+			return fmt.Errorf("scale %q is not %s, %s or %s", v.s, ScaleTiny, ScaleSmall, ScaleLarge)
 		}
 	case PropSeed:
 		if _, err := strconv.ParseUint(v.s, 10, 64); err != nil {
@@ -208,9 +212,10 @@ func joinPath(parent, name string) string {
 	return parent + "/" + name
 }
 
-// bindNodes binds items; concurrent is set inside a parallel block or a
-// background item, where run-wide controls are forbidden.
-func (b *binder) bindNodes(items []script.Node, parent string, concurrent bool) ([]*node, error) {
+// bindNodes binds items; block is the path of the innermost enclosing
+// parallel block or background item ("" outside any), where run-wide controls,
+// report tasks and Serial tasks are forbidden.
+func (b *binder) bindNodes(items []script.Node, parent, block string) ([]*node, error) {
 	out := make([]*node, 0, len(items))
 	for _, it := range items {
 		var (
@@ -219,9 +224,9 @@ func (b *binder) bindNodes(items []script.Node, parent string, concurrent bool) 
 		)
 		switch it := it.(type) {
 		case *script.Task:
-			n, err = b.bindTask(it, parent, concurrent)
+			n, err = b.bindTask(it, parent, block)
 		case *script.Sequence:
-			n, err = b.bindSeq(it, parent, concurrent)
+			n, err = b.bindSeq(it, parent, block)
 		default:
 			err = fmt.Errorf("perf: bind %s: unknown node type %T", b.name, it)
 		}
@@ -233,11 +238,15 @@ func (b *binder) bindNodes(items []script.Node, parent string, concurrent bool) 
 	return out, nil
 }
 
-func (b *binder) bindTask(t *script.Task, parent string, concurrent bool) (*node, error) {
+func (b *binder) bindTask(t *script.Task, parent, block string) (*node, error) {
 	name := script.FormatTask(t)
 	n := &node{name: name, path: joinPath(parent, name), disabled: t.Disabled, bg: t.Background}
+	if t.Background && block == "" {
+		block = n.path
+	}
+	concurrent := block != ""
 	if isControl(t.Name) {
-		if concurrent || t.Background {
+		if concurrent {
 			return nil, b.errf(t.Pos, ErrInvalidValue, "control %s cannot run inside a parallel block or a background item: it changes run-wide state", t.Name)
 		}
 		n.kind, n.control = nodeControl, t.Name
@@ -257,8 +266,11 @@ func (b *binder) bindTask(t *script.Task, parent string, concurrent bool) (*node
 	if !ok {
 		return nil, b.errf(t.Pos, ErrUnknownTask, "unknown task %q; known: %s", t.Name, knownList(b.reg.TaskNames()))
 	}
-	if tt.Report && (concurrent || t.Background) {
+	if tt.Report && concurrent {
 		return nil, b.errf(t.Pos, ErrInvalidValue, "report task %s cannot run inside a parallel block or a background item", t.Name)
+	}
+	if tt.Serial && concurrent {
+		return nil, b.errf(t.Pos, ErrInvalidValue, "task %s is serial: it cannot run inside the parallel block or background item %q", t.Name, block)
 	}
 	specs := make(map[string]ParamSpec, len(tt.Params))
 	for _, s := range tt.Params {
@@ -291,6 +303,11 @@ func (b *binder) bindTask(t *script.Task, parent string, concurrent bool) (*node
 		vals[s.Name] = v
 	}
 	n.kind, n.tt, n.params, n.unit = nodeTask, &tt, Params{vals: vals}, tt.Unit
+	if tt.Check != nil {
+		if err := tt.Check(n.params); err != nil {
+			return nil, b.errf(t.Pos, ErrInvalidValue, "task %s: %v", name, err)
+		}
+	}
 	if tt.Report {
 		n.kind = nodeReport
 	}
@@ -347,7 +364,7 @@ func seqUnit(children []*node) string {
 	return unit
 }
 
-func (b *binder) bindSeq(s *script.Sequence, parent string, concurrent bool) (*node, error) {
+func (b *binder) bindSeq(s *script.Sequence, parent, block string) (*node, error) {
 	name := seqName(s)
 	n := &node{
 		kind:     nodeSeq,
@@ -397,7 +414,10 @@ func (b *binder) bindSeq(s *script.Sequence, parent string, concurrent bool) (*n
 		}
 		n.stepNs = float64(time.Second) / perSec
 	}
-	children, err := b.bindNodes(s.Children, n.path, concurrent || s.Parallel || s.Background)
+	if block == "" && (s.Parallel || s.Background) {
+		block = n.path
+	}
+	children, err := b.bindNodes(s.Children, n.path, block)
 	if err != nil {
 		return nil, err
 	}

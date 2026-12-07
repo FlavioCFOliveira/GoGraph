@@ -35,9 +35,20 @@ const (
 	// "[ … ] : ${workers}" (default 1); a sweep of it runs the published
 	// concurrency levels, for example sweep(w: 1, 8, 64, 256, 1024).
 	PropWorkers = "workers"
+	// PropScale is the conventional workload size shared by task families:
+	// tiny, small or large (default small). Each family maps it to its own
+	// sizes.
+	PropScale = "scale"
 	// PropSeed is the run's seed, a uint64 in decimal; RunContext.Seed reads
 	// it. It has no default value: a script that needs it must set it.
 	PropSeed = "seed"
+)
+
+// Values of PropScale.
+const (
+	ScaleTiny  = "tiny"
+	ScaleSmall = "small"
+	ScaleLarge = "large"
 )
 
 var (
@@ -67,6 +78,7 @@ func NewRegistry() *Registry {
 			PropParallelMax:  {Name: PropParallelMax, Kind: KindInt, Default: "4096", Doc: "maximum width of a parallel block"},
 			PropWorkers:      {Name: PropWorkers, Kind: KindInt, Default: "1", Doc: "width of parallel blocks written '[ … ] : ${workers}'"},
 			PropSeed:         {Name: PropSeed, Kind: KindString, Doc: "run seed, a decimal uint64"},
+			PropScale:        {Name: PropScale, Kind: KindString, Default: ScaleSmall, Doc: "workload size: tiny, small or large"},
 		},
 	}
 }
