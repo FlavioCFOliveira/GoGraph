@@ -11,6 +11,9 @@ import (
 )
 
 // LabelPropagationMode selects the update rule of [LabelPropagation].
+//
+// A LabelPropagationMode is an immutable value: it is safe for concurrent use
+// by any number of goroutines.
 type LabelPropagationMode uint8
 
 const (
