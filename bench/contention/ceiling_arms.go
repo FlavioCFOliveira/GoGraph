@@ -451,7 +451,7 @@ func metricsCeiling() Workload {
 func dstConcurrentCeiling() Workload {
 	return ceilingArm("dst-concurrent-bolt",
 		func(_ int, _ string) (*sim.SimServer, error) {
-			srv, err := sim.NewSimServer(sim.SimEngineForServer(), clock.Real())
+			srv, err := sim.NewSimServer(sim.SimEngineForServer(), clock.Real(), sim.WithLogger(sim.DiscardLogger()))
 			if err != nil {
 				return nil, fmt.Errorf("new sim server: %w", err)
 			}

@@ -69,9 +69,31 @@ const defaultSimResultRowCap = 100_000
 //
 // Authentication is [server.NoAuthHandler]; use [NewSimServerAuth] to drive a
 // server that validates credentials.
-func NewSimServer(eng *cypher.Engine, clk clock.Clock) (*SimServer, error) {
-	return newSimServer(eng, clk, &simServerOptions{})
+//
+// With no options the server logs to slog.Default, including the standing
+// NoAuth and no-TLS warnings printed on every start. Pass [WithLogger] (for
+// example with [DiscardLogger]) to route or silence them.
+func NewSimServer(eng *cypher.Engine, clk clock.Clock, opts ...ServerOption) (*SimServer, error) {
+	o := &simServerOptions{}
+	for _, opt := range opts {
+		opt(o)
+	}
+	return newSimServer(eng, clk, o)
 }
+
+// ServerOption customises a server built by [NewSimServer]. Options are
+// applied in order; a later option overrides an earlier one.
+type ServerOption func(*simServerOptions)
+
+// WithLogger routes the server's events, including the NoAuth and no-TLS
+// startup warnings, to log. A nil log keeps the default (slog.Default).
+func WithLogger(log *slog.Logger) ServerOption {
+	return func(o *simServerOptions) { o.log = log }
+}
+
+// DiscardLogger returns a logger that drops every record. Pass it to
+// [WithLogger] so benchmark runs print nothing.
+func DiscardLogger() *slog.Logger { return quietSimLogger() }
 
 // NewSimServerAuth builds a SimServer whose sessions authenticate through auth
 // instead of [server.NoAuthHandler], so a scenario can drive the credential

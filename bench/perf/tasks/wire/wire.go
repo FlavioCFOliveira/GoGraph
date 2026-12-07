@@ -614,7 +614,7 @@ func (s *BoltServer) start(ctx context.Context, rc *perf.RunContext, transport s
 		if s.sim != nil {
 			return nil
 		}
-		srv, err := sim.NewSimServer(s.eng, clock.Real())
+		srv, err := sim.NewSimServer(s.eng, clock.Real(), sim.WithLogger(sim.DiscardLogger()))
 		if err != nil {
 			return err
 		}
