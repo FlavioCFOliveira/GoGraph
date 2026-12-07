@@ -1,0 +1,28 @@
+# Graphalytics result checks on the specification's two example graphs
+# (rmp #3263): the same kernels and validation rules as graphalytics.bench,
+# on a directed and an undirected graph small enough to read by hand. LCC is
+# checked on the undirected graph only (see the package documentation). The
+# soak-layer test also runs it against corrupted reference files, each of
+# which must fail the run.
+seed = 20261207
+scale = tiny
+---
+GraphalyticsGraph(dataset: "example-directed")
+GraphalyticsGraph(dataset: "example-undirected")
+{ "Directed"
+  GraphalyticsCheck(algorithm: "BFS", graph: "example-directed")
+  GraphalyticsCheck(algorithm: "SSSP", graph: "example-directed")
+  GraphalyticsCheck(algorithm: "WCC", graph: "example-directed")
+  GraphalyticsCheck(algorithm: "PR", graph: "example-directed")
+  GraphalyticsCheck(algorithm: "CDLP", graph: "example-directed")
+}
+{ "Undirected"
+  GraphalyticsCheck(algorithm: "BFS", graph: "example-undirected")
+  GraphalyticsCheck(algorithm: "SSSP", graph: "example-undirected")
+  GraphalyticsCheck(algorithm: "WCC", graph: "example-undirected")
+  GraphalyticsCheck(algorithm: "PR", graph: "example-undirected")
+  GraphalyticsCheck(algorithm: "CDLP", graph: "example-undirected")
+  GraphalyticsCheck(algorithm: "LCC", graph: "example-undirected")
+}
+QualityReport
+RepSumByName

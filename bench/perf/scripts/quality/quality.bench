@@ -1,0 +1,27 @@
+# Result-quality measures (rmp #3257; Lucene §11 #20): community-detection
+# modularity and NMI against planted partitions (4 disjoint 16-cliques, a
+# planted-partition SBM, an LFR graph), PageRank L1 and maximum error against
+# a float64 power iteration, and the planner's per-operator q-error over the
+# LDBC read queries. The values are written by QualityReport to quality.tsv
+# and quality.txt, apart from every timing; two runs with one seed write
+# identical values.
+seed = 20261207
+scale = tiny
+---
+QualityGraph(gen: "cliques", k: 4, size: 16)
+QualityGraph(gen: "sbm", k: 4, size: 32, pin: 50, pout: 2)
+QualityGraph(gen: "lfr", n: 300, mu: 20)
+QualityGraph(gen: "rmat")
+{ "Quality"
+  Modularity(algorithm: "leiden", graph: "cliques")
+  Modularity(algorithm: "labelpropagation", graph: "cliques")
+  Modularity(algorithm: "leiden", graph: "sbm")
+  Modularity(algorithm: "labelpropagation", graph: "sbm")
+  Modularity(algorithm: "leiden", graph: "lfr")
+  Modularity(algorithm: "labelpropagation", graph: "lfr")
+  PageRankError(graph: "rmat", tolerance: 1e-6)
+  PlannerQError
+  NewRound
+} : 2
+QualityReport
+RepSumByName
