@@ -392,10 +392,13 @@ func TestBindFailsNamingTheKey(t *testing.T) {
 		{"missing required parameter", "Fail", ErrInvalidValue, []string{`"round"`}},
 		{"wrong property type", "docs.count = many\n---\nTick", ErrInvalidValue, []string{`"docs.count"`}},
 		{"invalid engine property", "records.max = 0\n---\nTick", ErrInvalidValue, []string{PropRecordsMax}},
-		{"parallel", "[ Tick ]", errors.ErrUnsupported, []string{"parallel"}},
-		{"timed", "{ Tick } : 5s", errors.ErrUnsupported, []string{"5s"}},
-		{"rate", "{ Tick } : 5 : 2/s", errors.ErrUnsupported, []string{"rate"}},
-		{"background", "Tick &", errors.ErrUnsupported, []string{"background"}},
+		{"parallel exhaust", "[ Tick ] : *", ErrInvalidValue, []string{"': *'"}},
+		{"parallel too wide", "parallel.max = 8\n---\n[ Tick Tick ] : 5", ErrInvalidValue, []string{PropParallelMax, "5×2"}},
+		{"sweep width too wide", "parallel.max = 8\nn = sweep(n: 1, 9)\n---\n[ Tick ] : ${n}", ErrInvalidValue, []string{PropParallelMax, "9×1"}},
+		{"control in parallel", "[ NewRound ]", ErrInvalidValue, []string{"NewRound", "parallel"}},
+		{"control in background", "{ ClearStats } &", ErrInvalidValue, []string{"ClearStats", "background"}},
+		{"bad seed", "seed = -1\n---\nTick", ErrInvalidValue, []string{PropSeed}},
+		{"exhaust without work", "{ NewRound } : *", ErrInvalidValue, []string{"': *'"}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -561,7 +564,7 @@ func TestRegistryRejectsInvalidTypes(t *testing.T) {
 // exported type's godoc states its concurrency contract.
 func TestExportedTypesStateConcurrency(t *testing.T) {
 	t.Parallel()
-	for _, dir := range []string{".", "script", "stats"} {
+	for _, dir := range []string{".", "script", "stats", "feed", "fixture", "report", "cli", "perftest", "tasks/selftest"} {
 		fset := token.NewFileSet()
 		matches, err := filepath.Glob(filepath.Join(dir, "*.go"))
 		if err != nil {

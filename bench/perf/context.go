@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -19,6 +20,7 @@ import (
 // once per execution, not in an inner loop.
 type RunContext struct {
 	plan  *Plan
+	sink  Sink
 	round atomic.Int64
 	props atomic.Pointer[map[string]value]
 
@@ -28,8 +30,8 @@ type RunContext struct {
 	inputs []Input
 }
 
-func newRunContext(p *Plan) *RunContext {
-	rc := &RunContext{plan: p, states: make(map[*stateID]io.Closer)}
+func newRunContext(p *Plan, sink Sink) *RunContext {
+	rc := &RunContext{plan: p, sink: sink, states: make(map[*stateID]io.Closer)}
 	rc.setRound(0)
 	return rc
 }
@@ -37,8 +39,9 @@ func newRunContext(p *Plan) *RunContext {
 // setRound publishes round r and its property snapshot.
 func (rc *RunContext) setRound(r int64) {
 	snap := make(map[string]value, len(rc.plan.props))
-	for name, bp := range rc.plan.props {
-		snap[name] = bp.vals[int(r%int64(len(bp.vals)))]
+	for name := range rc.plan.props {
+		vals := rc.plan.props[name].vals
+		snap[name] = vals[int(r%int64(len(vals)))]
 	}
 	rc.props.Store(&snap)
 	rc.round.Store(r)
@@ -86,6 +89,32 @@ func (rc *RunContext) PropStr(name string) (string, error) {
 func (rc *RunContext) PropBool(name string) (bool, error) {
 	v, err := rc.prop(name, KindBool)
 	return v.b, err
+}
+
+// Seed returns the run's seed, the uint64 value of the seed property in the
+// current round. It fails when the script does not set the property.
+func (rc *RunContext) Seed() (uint64, error) {
+	v, err := rc.PropStr(PropSeed)
+	if err != nil {
+		return 0, err
+	}
+	if v == "" {
+		return 0, fmt.Errorf("%w: property %q is not set", ErrInvalidValue, PropSeed)
+	}
+	return strconv.ParseUint(v, 10, 64)
+}
+
+// Sink returns the sink the run streams its records to, so that report tasks
+// can render views over the records it keeps.
+func (rc *RunContext) Sink() Sink { return rc.sink }
+
+// Annotate forwards a run fact to the sink when it implements Annotator, and
+// does nothing otherwise.
+func (rc *RunContext) Annotate(key string, value any) error {
+	if a, ok := rc.sink.(Annotator); ok {
+		return a.Annotate(key, value)
+	}
+	return nil
 }
 
 // RegisterInput adds an input that ResetInputs rewinds. Inputs are rewound in

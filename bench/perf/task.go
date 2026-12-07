@@ -5,7 +5,8 @@
 //
 // Responsibility: run a bound script exactly as written and fail loudly. It
 // does not parse text (bench/perf/script), compute statistics
-// (bench/perf/stats), provide inputs or fixtures, or format reports.
+// (bench/perf/stats), provide inputs (bench/perf/feed) or fixtures
+// (bench/perf/fixture), or format reports (bench/perf/report).
 //
 // The design follows the Lucene benchmark module (Lucene 10.6.0,
 // lucene/benchmark/src/java/org/apache/lucene/benchmark/byTask: tasks/PerfTask.java,
@@ -23,11 +24,30 @@
 //     every execution inside a sequence and attaches a latency histogram of its
 //     direct children to the sequence's record instead.
 //   - NewRound, ResetInputs, ResetSystem and ClearStats are engine controls:
-//     they are never recorded and never counted.
+//     they are never recorded and never counted. Report task types
+//     (TaskType.Report) run the same way.
 //
-// This package runs serial sequences only. Parallel blocks, ": 5s",
-// rate-paced and background items are rejected by Bind with
-// errors.ErrUnsupported.
+// Concurrency is static and explicit (Lucene TaskSequence.doParallelTasks):
+//
+//   - "[ c1 … ck ] : N" starts exactly N×k workers; worker i runs child i mod k
+//     once with Worker{Index: i, Width: N×k} and fresh task instances. ": ${p}"
+//     takes N from an integer property; "[ … ] : 5s" starts k workers that
+//     repeat their child until the deadline; "[ … ] : *" is rejected. The
+//     property parallel.max bounds every width at bind time.
+//   - All workers are started behind a barrier before the block's clock
+//     starts. The first worker error cancels the block, every worker is
+//     joined, and the run fails with that worker's TaskError.
+//   - A parallel block's digest folds its workers' digests in worker order, so
+//     it does not depend on scheduling.
+//   - ": 5s" holds for serial, parallel and paced sequences: no operation
+//     starts at or after the deadline. ": N : R/s" starts operation k at
+//     t0 + k/R on an absolute timeline, waited with a timer, never polled.
+//   - "item &" runs the item in the background under the enclosing sequence
+//     execution: it is stopped (its context cancelled with a stop cause) and
+//     joined when the sequence's own children finish, and its count is added.
+//     A stop is a normal end; any other background error fails the run.
+//   - Controls and report tasks are rejected inside parallel blocks and
+//     background items: they change run-wide state.
 package perf
 
 import (
@@ -97,8 +117,10 @@ type ParamSpec struct {
 // PerfTask.runAndMaybeStats). Long-lived objects are built by state tasks and
 // kept in the RunContext under a StateKey, never rebuilt in Setup.
 //
-// Concurrency: the serial engine calls a Task from one goroutine at a time. A
-// Task type meant for parallel blocks must state its own contract.
+// Concurrency: the engine calls one Task instance from one goroutine at a
+// time. Each parallel worker and each background item owns fresh instances of
+// its subtree's tasks, so instances are never shared between goroutines;
+// state shared through the RunContext must be safe for concurrent use.
 type Task interface {
 	Setup(ctx context.Context, rc *RunContext) error
 	Do(ctx context.Context, rc *RunContext, w Worker) (Result, error)
@@ -115,26 +137,37 @@ type Result struct {
 }
 
 // Worker identifies the worker running an execution: Index is stable for the
-// whole block, from 0 to Width-1. The serial engine always runs worker 0 of 1.
+// whole parallel block, from 0 to Width-1; serial code outside any block runs
+// as worker 0 of 1, and a background item keeps the index and width of the
+// worker that started it. Iter is the number of earlier executions of the same
+// task by the same worker, from 0, so inputs can be partitioned by (Index,
+// Iter) and never by scheduling order.
 //
 // A Worker is a plain value, safe to copy and read concurrently.
 type Worker struct {
 	Index int
 	Width int
+	Iter  int64
 }
 
 // TaskType declares a task: its name in scripts, its work unit, the GoGraph
 // packages it exercises, its parameters, the errors that count as expected
 // outcomes instead of failures (matched with errors.Is), and its constructor.
 //
+// Report marks a view task (bench/perf/report): the engine runs it like a
+// control — never timed, recorded or counted — and rejects it inside parallel
+// blocks and background items.
+//
 // A TaskType is plain data, safe for concurrent reads; New must be safe to
-// call from several runs at once.
+// call from several goroutines at once, because every parallel worker
+// instantiates its own tasks.
 type TaskType struct {
 	Name     string
 	Unit     string
 	Packages []string
 	Params   []ParamSpec
 	Expected []error
+	Report   bool
 	New      func(Params) (Task, error)
 }
 
@@ -201,6 +234,13 @@ func (p Params) Bool(name string) (bool, error) {
 // Close, never concurrently with another method of the state.
 type Eraser interface {
 	Erase() error
+}
+
+// Annotator is implemented by a Sink that records facts discovered during a
+// run, such as fixture fingerprints, in the run's description. Annotate must
+// be safe for concurrent use; value must be JSON-encodable.
+type Annotator interface {
+	Annotate(key string, value any) error
 }
 
 // Input is a workload input that ResetInputs rewinds to its first item, so

@@ -1,11 +1,12 @@
 package perf
 
 import (
-	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"strconv"
+	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf/script"
 )
@@ -17,37 +18,66 @@ type nodeKind uint8
 const (
 	nodeTask nodeKind = iota
 	nodeControl
+	nodeReport
 	nodeSeq
 )
+
+// unitMixed is the unit of a sequence whose counted tasks declare different
+// units: its count is a plain number of operations.
+const unitMixed = "op"
 
 // node is one bound item of a Plan.
 type node struct {
 	kind     nodeKind
 	name     string // record Task: canonical invocation or sequence name
 	path     string // record Path: ancestor names joined by "/"
+	unit     string // record Unit
 	disabled bool
+	bg       bool // started in the background ("&")
 
-	// nodeTask
+	// nodeTask, nodeReport
 	tt     *TaskType
 	params Params
+	slot   int // index of the task instance in a worker's slots
 
 	// nodeControl
 	control string
 	erase   bool
 
 	// nodeSeq
+	parallel bool
 	noChild  bool
+	hasBg    bool
 	repeat   script.RepeatKind
 	times    int64
 	prop     string
+	dur      time.Duration // RepeatFor
+	stepNs   float64       // pacing: nanoseconds between operation starts; 0 = unpaced
 	children []*node
 }
+
+// counted reports whether n is a measured item: a task or a sequence.
+func (n *node) counted() bool { return n.kind == nodeTask || n.kind == nodeSeq }
 
 // boundProp is a property's per-round values: round r uses vals[r % len].
 type boundProp struct {
 	spec   ParamSpec
 	column string
+	texts  []string
 	vals   []value
+	set    bool // set by the script, not a default
+}
+
+// Property is a resolved property of a Plan: its per-round values as written
+// (round r uses Values[r % len(Values)]), the report column of a sweep ("" for
+// a plain value), and whether the script set it (false: the default).
+//
+// A Property is plain data, safe for concurrent reads.
+type Property struct {
+	Name   string   `json:"name"`
+	Column string   `json:"column,omitempty"`
+	Values []string `json:"values"`
+	Set    bool     `json:"set"`
 }
 
 // Plan is a script bound to a registry: every task, parameter and property
@@ -56,20 +86,34 @@ type boundProp struct {
 // A Plan is immutable and safe for concurrent use: each Engine.Run creates its
 // own task instances and RunContext.
 type Plan struct {
-	name  string
-	props map[string]boundProp
-	root  *node
+	name   string
+	props  map[string]boundProp
+	order  []string // property names: script order, then the defaults sorted
+	root   *node
+	nslots int
 }
 
 // Name returns the script name the plan was bound from.
 func (p *Plan) Name() string { return p.name }
 
+// Properties returns every resolved property: those the script sets, in
+// declaration order, then the defaults, sorted by name.
+func (p *Plan) Properties() []Property {
+	out := make([]Property, 0, len(p.order))
+	for _, name := range p.order {
+		bp := p.props[name]
+		out = append(out, Property{Name: name, Column: bp.column, Values: slices.Clone(bp.texts), Set: bp.set})
+	}
+	return out
+}
+
 // Bind resolves s against r. It fails, naming the key and listing the known
 // names, for an unknown task, parameter or property; for a value of the wrong
-// type or out of range; for a missing required parameter; and, with
-// errors.ErrUnsupported, for constructs this engine does not run yet (parallel
-// blocks, ": 5s", rates, "&"). Every error is a *script.Error at the offending
-// position.
+// type or out of range; for a missing required parameter; for a parallel block
+// wider than parallel.max or repeated with ": *"; for a timed or paced
+// repetition with a non-positive duration or rate; and for a control or report
+// task inside a parallel block or a background item. Every error is a
+// *script.Error at the offending position.
 func Bind(s *script.Script, r *Registry) (*Plan, error) {
 	b := &binder{name: s.Name, reg: r}
 	plan := &Plan{name: s.Name, props: make(map[string]boundProp, len(r.props))}
@@ -79,10 +123,11 @@ func Bind(s *script.Script, r *Registry) (*Plan, error) {
 			return nil, b.errf(p.Pos, ErrUnknownProperty, "unknown property %q; known: %s", p.Key, knownList(r.PropertyNames()))
 		}
 		texts := []string{p.Value}
-		bp := boundProp{spec: spec}
+		bp := boundProp{spec: spec, set: true}
 		if p.Sweep != nil {
 			texts, bp.column = p.Sweep.Values, p.Sweep.Column
 		}
+		bp.texts = slices.Clone(texts)
 		for _, t := range texts {
 			v, err := parsePlain(spec.Kind, t)
 			if err == nil {
@@ -94,11 +139,13 @@ func Bind(s *script.Script, r *Registry) (*Plan, error) {
 			bp.vals = append(bp.vals, v)
 		}
 		plan.props[p.Key] = bp
+		plan.order = append(plan.order, p.Key)
 	}
-	for name, spec := range r.props {
+	for _, name := range r.PropertyNames() {
 		if _, set := plan.props[name]; set {
 			continue
 		}
+		spec := r.props[name]
 		v, err := parsePlain(spec.Kind, spec.Default)
 		if spec.Default == "" {
 			v, err = value{kind: spec.Kind}, nil
@@ -106,34 +153,48 @@ func Bind(s *script.Script, r *Registry) (*Plan, error) {
 		if err != nil {
 			return nil, fmt.Errorf("perf: bind %s: property %q default: %w", s.Name, name, err)
 		}
-		plan.props[name] = boundProp{spec: spec, vals: []value{v}}
+		plan.props[name] = boundProp{spec: spec, texts: []string{spec.Default}, vals: []value{v}}
+		plan.order = append(plan.order, name)
 	}
 	b.props = plan.props
+	b.maxWidth = math.MaxInt64
+	for _, v := range plan.props[PropParallelMax].vals {
+		b.maxWidth = min(b.maxWidth, v.i)
+	}
 
 	root := &node{kind: nodeSeq, name: "(root)", path: "(root)", repeat: script.RepeatOnce}
-	children, err := b.bindNodes(s.Body, "")
+	children, err := b.bindNodes(s.Body, "", false)
 	if err != nil {
 		return nil, err
 	}
 	root.children = children
+	root.hasBg = slices.ContainsFunc(children, func(c *node) bool { return c.bg })
+	root.unit = seqUnit(children)
 	plan.root = root
+	plan.nslots = b.slots
 	return plan, nil
 }
 
 func checkEngineProp(key string, v value) error {
 	switch key {
-	case PropRecordsMax, PropLatencyEvery:
+	case PropRecordsMax, PropLatencyEvery, PropParallelMax, PropWorkers:
 		if v.i < 1 {
 			return fmt.Errorf("must be at least 1, got %d", v.i)
+		}
+	case PropSeed:
+		if _, err := strconv.ParseUint(v.s, 10, 64); err != nil {
+			return fmt.Errorf("seed %q is not a decimal uint64", v.s)
 		}
 	}
 	return nil
 }
 
 type binder struct {
-	name  string
-	reg   *Registry
-	props map[string]boundProp
+	name     string
+	reg      *Registry
+	props    map[string]boundProp
+	maxWidth int64
+	slots    int
 }
 
 func (b *binder) errf(pos script.Pos, sentinel error, format string, args ...any) error {
@@ -147,7 +208,9 @@ func joinPath(parent, name string) string {
 	return parent + "/" + name
 }
 
-func (b *binder) bindNodes(items []script.Node, parent string) ([]*node, error) {
+// bindNodes binds items; concurrent is set inside a parallel block or a
+// background item, where run-wide controls are forbidden.
+func (b *binder) bindNodes(items []script.Node, parent string, concurrent bool) ([]*node, error) {
 	out := make([]*node, 0, len(items))
 	for _, it := range items {
 		var (
@@ -156,9 +219,9 @@ func (b *binder) bindNodes(items []script.Node, parent string) ([]*node, error) 
 		)
 		switch it := it.(type) {
 		case *script.Task:
-			n, err = b.bindTask(it, parent)
+			n, err = b.bindTask(it, parent, concurrent)
 		case *script.Sequence:
-			n, err = b.bindSeq(it, parent)
+			n, err = b.bindSeq(it, parent, concurrent)
 		default:
 			err = fmt.Errorf("perf: bind %s: unknown node type %T", b.name, it)
 		}
@@ -170,13 +233,13 @@ func (b *binder) bindNodes(items []script.Node, parent string) ([]*node, error) 
 	return out, nil
 }
 
-func (b *binder) bindTask(t *script.Task, parent string) (*node, error) {
-	if t.Background {
-		return nil, b.errf(t.Pos, errors.ErrUnsupported, "background task %q ('&') is not supported by the serial engine", t.Name)
-	}
+func (b *binder) bindTask(t *script.Task, parent string, concurrent bool) (*node, error) {
 	name := script.FormatTask(t)
-	n := &node{name: name, path: joinPath(parent, name), disabled: t.Disabled}
+	n := &node{name: name, path: joinPath(parent, name), disabled: t.Disabled, bg: t.Background}
 	if isControl(t.Name) {
+		if concurrent || t.Background {
+			return nil, b.errf(t.Pos, ErrInvalidValue, "control %s cannot run inside a parallel block or a background item: it changes run-wide state", t.Name)
+		}
 		n.kind, n.control = nodeControl, t.Name
 		for _, p := range t.Params {
 			if t.Name != ctlResetSystem || p.Key != "erase" {
@@ -193,6 +256,9 @@ func (b *binder) bindTask(t *script.Task, parent string) (*node, error) {
 	tt, ok := b.reg.Lookup(t.Name)
 	if !ok {
 		return nil, b.errf(t.Pos, ErrUnknownTask, "unknown task %q; known: %s", t.Name, knownList(b.reg.TaskNames()))
+	}
+	if tt.Report && (concurrent || t.Background) {
+		return nil, b.errf(t.Pos, ErrInvalidValue, "report task %s cannot run inside a parallel block or a background item", t.Name)
 	}
 	specs := make(map[string]ParamSpec, len(tt.Params))
 	for _, s := range tt.Params {
@@ -224,7 +290,12 @@ func (b *binder) bindTask(t *script.Task, parent string) (*node, error) {
 		}
 		vals[s.Name] = v
 	}
-	n.kind, n.tt, n.params = nodeTask, &tt, Params{vals: vals}
+	n.kind, n.tt, n.params, n.unit = nodeTask, &tt, Params{vals: vals}, tt.Unit
+	if tt.Report {
+		n.kind = nodeReport
+	}
+	n.slot = b.slots
+	b.slots++
 	return n, nil
 }
 
@@ -249,29 +320,49 @@ func seqName(s *script.Sequence) string {
 	return name
 }
 
-func (b *binder) bindSeq(s *script.Sequence, parent string) (*node, error) {
-	switch {
-	case s.Parallel:
-		return nil, b.errf(s.Pos, errors.ErrUnsupported, "parallel sequence '[ ]' is not supported by the serial engine")
-	case s.Background:
-		return nil, b.errf(s.Pos, errors.ErrUnsupported, "background sequence ('&') is not supported by the serial engine")
-	case s.Repeat.Kind == script.RepeatFor:
-		return nil, b.errf(s.Pos, errors.ErrUnsupported, "timed repetition ': %s' is not supported by the serial engine", s.Repeat.For.Text)
-	case s.Repeat.Rate != nil:
-		return nil, b.errf(s.Pos, errors.ErrUnsupported, "rate-paced repetition is not supported by the serial engine")
+// seqUnit is the unit shared by every counted task under children, or
+// unitMixed.
+func seqUnit(children []*node) string {
+	unit := ""
+	var walk func(ns []*node) bool
+	walk = func(ns []*node) bool {
+		for _, c := range ns {
+			switch c.kind {
+			case nodeTask:
+				if unit != "" && unit != c.unit {
+					return false
+				}
+				unit = c.unit
+			case nodeSeq:
+				if !walk(c.children) {
+					return false
+				}
+			}
+		}
+		return true
 	}
+	if !walk(children) || unit == "" {
+		return unitMixed
+	}
+	return unit
+}
+
+func (b *binder) bindSeq(s *script.Sequence, parent string, concurrent bool) (*node, error) {
 	name := seqName(s)
 	n := &node{
 		kind:     nodeSeq,
 		name:     name,
 		path:     joinPath(parent, name),
 		disabled: s.Disabled,
+		bg:       s.Background,
+		parallel: s.Parallel,
 		noChild:  s.NoChildRecords,
 		repeat:   s.Repeat.Kind,
 		times:    s.Repeat.Times,
 		prop:     s.Repeat.Prop,
 	}
-	if s.Repeat.Kind == script.RepeatProp {
+	switch s.Repeat.Kind {
+	case script.RepeatProp:
 		bp, ok := b.props[s.Repeat.Prop]
 		if !ok {
 			return nil, b.errf(s.Pos, ErrUnknownProperty, "unknown property %q in repetition; known: %s",
@@ -285,11 +376,66 @@ func (b *binder) bindSeq(s *script.Sequence, parent string) (*node, error) {
 				return nil, b.errf(s.Pos, ErrInvalidValue, "repetition property %q is negative (%d)", s.Repeat.Prop, v.i)
 			}
 		}
+	case script.RepeatFor:
+		d, err := s.Repeat.For.Duration()
+		if err != nil || d <= 0 {
+			return nil, b.errf(s.Pos, ErrInvalidValue, "timed repetition ': %s' must be a positive duration", s.Repeat.For.Text)
+		}
+		n.dur = d
+	case script.RepeatExhaust:
+		if s.Parallel {
+			return nil, b.errf(s.Pos, ErrInvalidValue, "a parallel block cannot repeat with ': *' (its width would be unbounded); nest '{ … } : *' inside it")
+		}
 	}
-	children, err := b.bindNodes(s.Children, n.path)
+	if r := s.Repeat.Rate; r != nil {
+		perSec, err := r.Value.Float()
+		if r.PerMinute {
+			perSec /= 60
+		}
+		if err != nil || perSec <= 0 || math.IsInf(perSec, 0) || math.IsNaN(perSec) {
+			return nil, b.errf(s.Pos, ErrInvalidValue, "rate %s must be a positive number", r.Value.Text)
+		}
+		n.stepNs = float64(time.Second) / perSec
+	}
+	children, err := b.bindNodes(s.Children, n.path, concurrent || s.Parallel || s.Background)
 	if err != nil {
 		return nil, err
 	}
 	n.children = children
+	n.hasBg = slices.ContainsFunc(children, func(c *node) bool { return c.bg })
+	n.unit = seqUnit(children)
+	if s.Repeat.Kind == script.RepeatExhaust && !slices.ContainsFunc(children, func(c *node) bool { return c.counted() && !c.bg }) {
+		return nil, b.errf(s.Pos, ErrInvalidValue, "': *' needs a foreground task or sequence to exhaust")
+	}
+	if s.Parallel {
+		if err := b.checkWidth(s, n); err != nil {
+			return nil, err
+		}
+	}
 	return n, nil
+}
+
+// checkWidth bounds every width a parallel block can take by parallel.max.
+func (b *binder) checkWidth(s *script.Sequence, n *node) error {
+	k := int64(len(n.children))
+	if k == 0 {
+		return nil
+	}
+	var reps []int64
+	switch n.repeat {
+	case script.RepeatTimes:
+		reps = []int64{n.times}
+	case script.RepeatProp:
+		for _, v := range b.props[n.prop].vals {
+			reps = append(reps, v.i)
+		}
+	default:
+		reps = []int64{1}
+	}
+	for _, r := range reps {
+		if r > b.maxWidth/k || r*k > b.maxWidth {
+			return b.errf(s.Pos, ErrInvalidValue, "parallel block width %d×%d exceeds %s = %d", r, k, PropParallelMax, b.maxWidth)
+		}
+	}
+	return nil
 }

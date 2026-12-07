@@ -2,6 +2,7 @@ package perf
 
 import (
 	"fmt"
+	"maps"
 	"regexp"
 	"slices"
 	"strconv"
@@ -26,6 +27,17 @@ const (
 	// PropLatencyEvery times one direct-child execution in N inside a ">"
 	// sequence (default 1: every one), with a per-worker phase.
 	PropLatencyEvery = "latency.every"
+	// PropParallelMax bounds the width of every parallel block at bind time
+	// (default 4 096), so a script cannot start an unbounded number of
+	// goroutines.
+	PropParallelMax = "parallel.max"
+	// PropWorkers is the conventional width of parallel blocks,
+	// "[ … ] : ${workers}" (default 1); a sweep of it runs the published
+	// concurrency levels, for example sweep(w: 1, 8, 64, 256, 1024).
+	PropWorkers = "workers"
+	// PropSeed is the run's seed, a uint64 in decimal; RunContext.Seed reads
+	// it. It has no default value: a script that needs it must set it.
+	PropSeed = "seed"
 )
 
 var (
@@ -52,6 +64,9 @@ func NewRegistry() *Registry {
 		props: map[string]ParamSpec{
 			PropRecordsMax:   {Name: PropRecordsMax, Kind: KindInt, Default: "1000000", Doc: "maximum records between ClearStats controls"},
 			PropLatencyEvery: {Name: PropLatencyEvery, Kind: KindInt, Default: "1", Doc: "time one direct-child execution in N inside a '>' sequence"},
+			PropParallelMax:  {Name: PropParallelMax, Kind: KindInt, Default: "4096", Doc: "maximum width of a parallel block"},
+			PropWorkers:      {Name: PropWorkers, Kind: KindInt, Default: "1", Doc: "width of parallel blocks written '[ … ] : ${workers}'"},
+			PropSeed:         {Name: PropSeed, Kind: KindString, Doc: "run seed, a decimal uint64"},
 		},
 	}
 }
@@ -131,6 +146,24 @@ func checkSpec(p ParamSpec) error {
 func (r *Registry) Lookup(name string) (TaskType, bool) {
 	tt, ok := r.types[name]
 	return tt, ok
+}
+
+// Types returns copies of the registered task types, sorted by name.
+func (r *Registry) Types() []TaskType {
+	out := make([]TaskType, 0, len(r.types))
+	for _, n := range slices.Sorted(maps.Keys(r.types)) {
+		out = append(out, r.types[n])
+	}
+	return out
+}
+
+// Properties returns the declared property specifications, sorted by name.
+func (r *Registry) Properties() []ParamSpec {
+	out := make([]ParamSpec, 0, len(r.props))
+	for _, n := range r.PropertyNames() {
+		out = append(out, r.props[n])
+	}
+	return out
 }
 
 // TaskNames returns the registered task names and the engine controls, sorted.
