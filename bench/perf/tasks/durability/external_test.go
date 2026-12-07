@@ -9,13 +9,16 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
-// fakeLedger is an External that claims nodes and checks one key.
+// fakeLedger is an External that claims nodes and edges and checks one key.
 type fakeLedger struct {
 	nodes uint64
+	edges uint64
 	key   string
 }
 
 func (l fakeLedger) Nodes() uint64 { return l.nodes }
+
+func (l fakeLedger) Edges() uint64 { return l.edges }
 
 func (l fakeLedger) Verify(g *lpg.Graph[string, float64]) error {
 	if !g.HasNodeLabel(l.key, "Ext") {
@@ -25,7 +28,9 @@ func (l fakeLedger) Verify(g *lpg.Graph[string, float64]) error {
 }
 
 // openTestStoreDB opens a small store fixture as a StoreDB without a run
-// context and commits one external node "x/0" through Opened.
+// context and commits one external node "x/0" and one weighted self-loop
+// edge on it through Opened (the fixture's weight codec persists a non-zero
+// weight).
 func openTestStoreDB(t *testing.T) *StoreDB {
 	t.Helper()
 	ctx := context.Background()
@@ -33,7 +38,7 @@ func openTestStoreDB(t *testing.T) *StoreDB {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &StoreDB{fx: fx, base: fx.Graph().LiveOrder()}
+	s := &StoreDB{fx: fx, base: fx.Graph().LiveOrder(), baseE: fx.Graph().AdjList().Size()}
 	s.cur.Store(&generation{opened: fx.Opened()})
 	t.Cleanup(func() {
 		if err := s.Close(); err != nil {
@@ -47,7 +52,7 @@ func openTestStoreDB(t *testing.T) *StoreDB {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := errors.Join(tx.AddNode("x/0"), tx.SetNodeLabel("x/0", "Ext")); err != nil {
+	if err := errors.Join(tx.AddNode("x/0"), tx.SetNodeLabel("x/0", "Ext"), tx.AddEdge("x/0", "x/0", 2.5)); err != nil {
 		t.Fatal(errors.Join(err, tx.Rollback()))
 	}
 	if err := tx.CommitCtx(ctx); err != nil {
@@ -71,10 +76,10 @@ func reopenVerify(t *testing.T, s *StoreDB) error {
 	return s.Verify()
 }
 
-// TestExternalLedger: Verify accounts for nodes committed through Opened by a
-// registered External ledger, fails when the ledger's count or its own check
-// disagrees with the reopened graph, and, without a ledger, still refuses
-// nodes it cannot account for (unchanged behaviour).
+// TestExternalLedger: Verify accounts for nodes and edges committed through
+// Opened by a registered External ledger, fails when the ledger's node or
+// edge count or its own check disagrees with the reopened graph, and, without
+// a ledger, still refuses nodes it cannot account for (unchanged behaviour).
 func TestExternalLedger(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -82,10 +87,12 @@ func TestExternalLedger(t *testing.T) {
 		ext  []External
 		ok   bool
 	}{
-		{"matching", []External{fakeLedger{nodes: 1, key: "x/0"}}, true},
+		{"matching", []External{fakeLedger{nodes: 1, edges: 1, key: "x/0"}}, true},
 		{"none", nil, false},
-		{"overcounted", []External{fakeLedger{nodes: 2, key: "x/0"}}, false},
-		{"lost", []External{fakeLedger{nodes: 1, key: "x/1"}}, false},
+		{"overcounted", []External{fakeLedger{nodes: 2, edges: 1, key: "x/0"}}, false},
+		{"edges undercounted", []External{fakeLedger{nodes: 1, key: "x/0"}}, false},
+		{"edges overcounted", []External{fakeLedger{nodes: 1, edges: 2, key: "x/0"}}, false},
+		{"lost", []External{fakeLedger{nodes: 1, edges: 1, key: "x/1"}}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

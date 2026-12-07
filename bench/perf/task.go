@@ -101,13 +101,30 @@ const (
 // form ("10", "0.5", "2ms", "text", "true"); an empty Default with Required
 // false means the kind's zero value.
 //
-// A ParamSpec is plain data, safe for concurrent reads.
+// Three fields apply to properties only; Register rejects a task parameter
+// that sets any of them:
+//
+//   - Check, when non-nil, validates every value of the property in plain
+//     form, the default included; Bind fails with its error, so an invalid
+//     value is a bind error, not a run failure.
+//   - NoSweep marks a property that holds one value for the whole run: Bind
+//     rejects a sweep of it (for example a process-global setting that a
+//     round must not switch).
+//   - RequiresTask names a task type that must appear in the script whenever
+//     the script, or a -set override, sets the property: Bind rejects a set
+//     property that no task would read.
+//
+// A ParamSpec is plain data, safe for concurrent reads; Check must be safe to
+// call from several goroutines at once.
 type ParamSpec struct {
-	Name     string
-	Kind     Kind
-	Required bool
-	Default  string
-	Doc      string
+	Name         string
+	Kind         Kind
+	Required     bool
+	Default      string
+	Doc          string
+	Check        func(text string) error
+	NoSweep      bool
+	RequiresTask string
 }
 
 // Task is one benchmark operation, created per run by its TaskType's New.

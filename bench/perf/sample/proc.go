@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/report"
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf/stats"
 )
 
@@ -76,11 +77,11 @@ func runProc(ctx context.Context, s *procSpec) (res procResult, err error) {
 	cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr = s.dir, s.env, out, errW
 	cmd.Cancel = func() error { return cmd.Process.Signal(os.Interrupt) }
 	cmd.WaitDelay = waitDelay
-	res.loadBefore = loadAvg()
+	res.loadBefore = report.LoadAvg()
 	start := time.Now()
 	runErr := cmd.Run()
 	res.wall = time.Since(start)
-	res.loadAfter = loadAvg()
+	res.loadAfter = report.LoadAvg()
 	if ps := cmd.ProcessState; ps != nil {
 		res.exit = ps.ExitCode()
 		res.peakRSS, _ = stats.PeakRSS(ps) // zero when the platform reports no usage

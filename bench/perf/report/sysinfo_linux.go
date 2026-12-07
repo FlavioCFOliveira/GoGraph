@@ -25,7 +25,9 @@ func statMount(m *Mount) {
 // coreClasses is unknown on Linux.
 func coreClasses() CoreClasses { return CoreClasses{} }
 
-func loadAvg() []float64 {
+// LoadAvg returns the 1-, 5- and 15-minute load averages from /proc/loadavg,
+// or nil when it cannot be read. It is safe for concurrent use.
+func LoadAvg() []float64 {
 	b, err := os.ReadFile("/proc/loadavg")
 	if err != nil {
 		return nil

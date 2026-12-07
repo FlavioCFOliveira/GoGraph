@@ -7,7 +7,9 @@
 //
 // Responsibility: spawn child processes strictly one after another, merge
 // their Go benchmark lines into one sample file (one line per key per
-// process), verify that every process did the same work, and hand the
+// process), verify that every process did the same work (except the
+// records the engine marks variable, which are reported but not compared),
+// and hand the
 // statistics to the external benchstat binary. Run drives gograph-bench run
 // children of one binary (the sample command), Compare drives two binaries or
 // two property variants in counterbalanced ABBA order (the compare command),
@@ -175,6 +177,9 @@ func Run(ctx context.Context, o *Options) (err error) {
 			}
 		}
 		outs = append(outs, po)
+	}
+	if note := variableNote(outs); note != "" {
+		o.progress("%s\n", note)
 	}
 	if err := writeSamples(filepath.Join(o.Out, "samples.txt"), commonConfig(outs), outs); err != nil {
 		return err

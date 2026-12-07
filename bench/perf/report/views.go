@@ -12,7 +12,7 @@
 // median of per-record rates, and the wall-clock rate divides the summed count
 // by the elapsed time of the enclosing sequence's own record, never by summed
 // elapsed times; and every run writes machine-readable outputs that benchstat
-// reads.
+// reads, result values that are not timings (AddMetric) included.
 package report
 
 import (

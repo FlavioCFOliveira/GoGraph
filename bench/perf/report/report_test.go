@@ -6,6 +6,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -114,6 +116,9 @@ func runSink(t *testing.T, dir, src string) *Sink {
 		t.Fatal(err)
 	}
 	if err := reg.Register(&perf.TaskType{Name: "Work", Unit: "item", New: func(perf.Params) (perf.Task, error) { return &work{}, nil }}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Register(&perf.TaskType{Name: "Score", Unit: "score", New: func(perf.Params) (perf.Task, error) { return &score{}, nil }}); err != nil {
 		t.Fatal(err)
 	}
 	sc, err := script.Parse("demo.bench", strings.NewReader(src))
@@ -271,3 +276,107 @@ func TestRecordStreamAndReport(t *testing.T) {
 		t.Fatal("NewSink reused a directory that holds a run")
 	}
 }
+
+// score adds one metric per round and checks AddMetric's refusals.
+type score struct{}
+
+func (*score) Setup(context.Context, *perf.RunContext) error { return nil }
+func (*score) Do(_ context.Context, rc *perf.RunContext, _ perf.Worker) (perf.Result, error) {
+	m := Metric{Name: "quality/cliques", Round: rc.Round(), Values: []MetricValue{{0.75, "modularity"}, {1e-7, "l1-error"}}}
+	if err := AddMetric(rc, m); err != nil {
+		return perf.Result{}, err
+	}
+	if err := AddMetric(rc, m); !errors.Is(err, ErrDuplicateMetric) {
+		return perf.Result{}, fmt.Errorf("duplicate metric: %w", err)
+	}
+	for _, bad := range []Metric{
+		{Name: "a b", Values: []MetricValue{{1, "u"}}},
+		{Name: "a", Values: []MetricValue{{math.NaN(), "u"}}},
+		{Name: "a", Values: []MetricValue{{1, "u v"}}},
+		{Name: "a"},
+	} {
+		if err := AddMetric(rc, bad); !errors.Is(err, ErrInvalidMetric) {
+			return perf.Result{}, fmt.Errorf("invalid metric %+v: %w", bad, err)
+		}
+	}
+	return perf.Result{Count: 1}, nil
+}
+func (*score) Teardown(context.Context, *perf.RunContext, perf.Result) error { return nil }
+
+// TestMetricsInBenchFile: metrics added through AddMetric survive ClearStats
+// and follow the record lines in bench.txt as benchmark lines with their own
+// units, which benchstat reads without a warning; records.jsonl carries one
+// metric line each.
+func TestMetricsInBenchFile(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	runSink(t, dir, "seed = 3\n---\n{ \"R\" Score Work NewRound } : 2\nClearStats\nWork\n")
+	b, err := os.ReadFile(filepath.Join(dir, BenchFile)) //nolint:gosec // G304: the test's own temporary directory
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lines []string
+	for l := range strings.SplitSeq(strings.TrimSpace(string(b)), "\n") {
+		if strings.HasPrefix(l, "Benchmark") {
+			if !benchLine.MatchString(l) {
+				t.Fatalf("not a benchmark line: %q", l)
+			}
+			lines = append(lines, l)
+		}
+	}
+	want := []string{
+		"BenchmarkPerf/demo/metric/quality/cliques/round=0\t1\t0.75 modularity\t1e-07 l1-error",
+		"BenchmarkPerf/demo/metric/quality/cliques/round=1\t1\t0.75 modularity\t1e-07 l1-error",
+	}
+	if len(lines) != 3 || !strings.HasPrefix(lines[0], "BenchmarkPerf/demo/Work/round=2\t") || lines[1] != want[0] || lines[2] != want[1] {
+		t.Fatalf("benchmark lines:\n%s", strings.Join(lines, "\n"))
+	}
+	rb, err := os.ReadFile(filepath.Join(dir, RecordsFile)) //nolint:gosec // G304: the test's own temporary directory
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(string(rb), `{"type":"metric","name":"quality/cliques","round":`); n != 2 {
+		t.Fatalf("%d metric lines in records.jsonl:\n%s", n, rb)
+	}
+	bin, err := exec.LookPath("benchstat")
+	if err != nil {
+		t.Skip("benchstat is not installed (sanctioned precondition skip)")
+	}
+	cmd := exec.Command(bin, filepath.Join(dir, BenchFile)) //nolint:gosec // G204: test runs the benchstat binary found in PATH
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil || stderr.Len() > 0 || bytes.Contains(bytes.ToLower(out), []byte("warning")) {
+		t.Fatalf("benchstat: %v\nstderr: %s\nstdout: %s", err, stderr.String(), out)
+	}
+	if !bytes.Contains(out, []byte("modularity")) || !bytes.Contains(out, []byte("l1-error")) {
+		t.Fatalf("benchstat output lacks the metric units:\n%s", out)
+	}
+}
+
+// TestAddMetricNeedsReportSink: AddMetric on a run without a report sink
+// fails with ErrNoReportSink.
+func TestAddMetricNeedsReportSink(t *testing.T) {
+	t.Parallel()
+	reg := perf.NewRegistry()
+	if err := reg.Register(&perf.TaskType{Name: "Score", Unit: "score", New: func(perf.Params) (perf.Task, error) { return &score{}, nil }}); err != nil {
+		t.Fatal(err)
+	}
+	sc, err := script.Parse("t.bench", strings.NewReader("Score\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := perf.Bind(sc, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var e perf.Engine
+	if err := e.Run(context.Background(), p, nopSink{}); !errors.Is(err, ErrNoReportSink) {
+		t.Fatalf("Run = %v, want ErrNoReportSink", err)
+	}
+}
+
+type nopSink struct{}
+
+func (nopSink) Emit(perf.Record) error { return nil }
+func (nopSink) ClearStats() error      { return nil }

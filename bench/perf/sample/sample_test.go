@@ -168,3 +168,41 @@ func TestParseStatCSV(t *testing.T) {
 		t.Errorf("row 2 %+v: a lower rate is worse", r)
 	}
 }
+
+// TestDiffProcsSkipsVariableKeys: a key marked variable in either process is
+// skipped (count, digest, presence) and still named in the note; a count
+// change on an unmarked key is still a difference.
+func TestDiffProcsSkipsVariableKeys(t *testing.T) {
+	t.Parallel()
+	mk := func(label string, w map[string]work, variable ...string) *procOut {
+		po := proc(label, nil, w, nil)
+		po.variable = map[string]bool{}
+		for _, k := range variable {
+			po.variable[k] = true
+		}
+		return po
+	}
+	a := mk("a", map[string]work{"K": {1, 2}, "V": {5, 7}, "W": {1, 1}}, "V", "W")
+	cases := []struct {
+		name string
+		b    *procOut
+		want string
+	}{
+		{"variable count and digest", mk("b", map[string]work{"K": {1, 2}, "V": {9, 3}, "W": {1, 1}}, "V", "W"), ""},
+		{"variable key absent", mk("b", map[string]work{"K": {1, 2}, "V": {9, 3}}, "V"), ""},
+		{"variable key extra", mk("b", map[string]work{"K": {1, 2}, "V": {5, 7}, "W": {1, 1}, "X": {4, 4}}, "V", "W", "X"), ""},
+		{"unmarked count", mk("b", map[string]work{"K": {2, 2}, "V": {5, 7}, "W": {1, 1}}, "V", "W"), "key K: count 1 in a, 2 in b"},
+		{"unmarked extra", mk("b", map[string]work{"K": {1, 2}, "V": {5, 7}, "W": {1, 1}, "Y": {1, 1}}, "V", "W"), "key Y ran in b but is absent from a"},
+	}
+	for _, c := range cases {
+		if got := diffProcs(a, c.b, true); got != c.want {
+			t.Errorf("%s: %q, want %q", c.name, got, c.want)
+		}
+	}
+	if note := variableNote([]*procOut{a, cases[2].b}); !strings.Contains(note, "3 variable-work key(s)") || !strings.Contains(note, "first V") {
+		t.Errorf("variableNote = %q", note)
+	}
+	if note := variableNote([]*procOut{proc("c", nil, map[string]work{"K": {1, 2}}, nil)}); note != "" {
+		t.Errorf("variableNote without variable keys = %q", note)
+	}
+}

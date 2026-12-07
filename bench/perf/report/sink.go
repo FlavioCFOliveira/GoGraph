@@ -64,10 +64,11 @@ type Options struct {
 }
 
 // Sink is the report sink of one run: it keeps the records emitted since the
-// last ClearStats (bounded by the engine's records.max), streams every record
-// to records.jsonl, renders views into report.txt, and at Close writes
-// bench.txt and the final header.json. Every write error is sticky and fails
-// the run.
+// last ClearStats (bounded by the engine's records.max) and the custom metrics
+// added with AddMetric, streams every record and metric to records.jsonl,
+// renders views into report.txt, and at Close writes bench.txt (one line per
+// kept record, in emission order, then one line per metric) and the final
+// header.json. Every write error is sticky and fails the run.
 //
 // A Sink is safe for concurrent use: every method takes its mutex.
 type Sink struct {
@@ -77,6 +78,7 @@ type Sink struct {
 	stdout  io.Writer
 	header  Header
 	recs    []perf.Record
+	metrics []Metric
 	recF    *os.File
 	recW    *bufio.Writer
 	repF    *os.File
@@ -271,6 +273,9 @@ func appendRecordJSON(b []byte, r *perf.Record) []byte {
 	b = strconv.AppendUint(b, r.GCCycles, 10)
 	b = append(b, `,"overlap":`...)
 	b = strconv.AppendInt(b, r.Overlap, 10)
+	if r.Variable {
+		b = append(b, `,"variable":true`...)
+	}
 	if h := r.Latency; h != nil && h.Count() > 0 {
 		b = append(b, `,"latency":{"n":`...)
 		b = strconv.AppendUint(b, h.Count(), 10)
@@ -288,20 +293,21 @@ func appendRecordJSON(b []byte, r *perf.Record) []byte {
 	return append(b, "}\n"...)
 }
 
-// benchName is the Go benchmark name of rec: whitespace is dropped from the
-// path so the name stays one field of the benchmark-line grammar.
-func (s *Sink) benchName(rec *perf.Record) string {
+// benchName is the Go benchmark name of a record or metric path in round:
+// whitespace is dropped from the path so the name stays one field of the
+// benchmark-line grammar.
+func (s *Sink) benchName(path string, round int) string {
 	var b strings.Builder
 	b.WriteString("BenchmarkPerf/")
 	b.WriteString(s.scriptN)
 	b.WriteByte('/')
-	for _, r := range rec.Path {
+	for _, r := range path {
 		if !unicode.IsSpace(r) {
 			b.WriteRune(r)
 		}
 	}
 	b.WriteString("/round=")
-	b.WriteString(strconv.Itoa(rec.Round))
+	b.WriteString(strconv.Itoa(round))
 	for _, p := range s.plan.Properties() {
 		if p.Column != "" {
 			b.WriteString("/" + p.Column + "=" + strings.Map(func(r rune) rune {
@@ -309,7 +315,7 @@ func (s *Sink) benchName(rec *perf.Record) string {
 					return -1
 				}
 				return r
-			}, p.Values[rec.Round%len(p.Values)]))
+			}, p.Values[round%len(p.Values)]))
 		}
 	}
 	return b.String()
@@ -344,12 +350,17 @@ func (s *Sink) writeBench() (err error) {
 			return r
 		}, rec.Unit)
 		line := fmt.Sprintf("%s\t%d\t%s ns/op\t%s %s/s\t%s B/op\t%s allocs/op",
-			s.benchName(rec), iters, ff(el/float64(iters)), ff(math.Round(rate*1000)/1000), unit,
+			s.benchName(rec.Path, rec.Round), iters, ff(el/float64(iters)), ff(math.Round(rate*1000)/1000), unit,
 			ff(float64(rec.AllocBytes)/float64(iters)), ff(float64(rec.AllocObjects)/float64(iters)))
 		if h := rec.Latency; h != nil && h.Count() > 0 {
 			line += fmt.Sprintf("\t%d p50-ns\t%d p99-ns\t%d p999-ns", h.Quantile(0.5), h.Quantile(0.99), h.Quantile(0.999))
 		}
 		if _, err := fmt.Fprintln(w, line); err != nil {
+			return err
+		}
+	}
+	for i := range s.metrics {
+		if _, err := fmt.Fprintln(w, s.metricLine(&s.metrics[i])); err != nil {
 			return err
 		}
 	}

@@ -11,7 +11,7 @@
 // changes no production package and never folds a quality value into a
 // timing: values go to the run's quality log, which QualityReport writes.
 //
-// Measures (units in quality.tsv and quality.txt):
+// Measures (units in quality.tsv and bench.txt):
 //
 //   - Modularity(algorithm): Newman modularity of the Leiden or label
 //     propagation partition of the fixture's undirected view ("modularity"),
@@ -24,7 +24,10 @@
 //   - PlannerQError: per query, the q-error max(e/a, a/e) of every operator of
 //     Engine.ProfileTable that carries an estimate, e the estimated and a the
 //     actual rows, both clamped to at least 1 ("q-error-median",
-//     "q-error-max").
+//     "q-error-max"). The engine's statistics are refreshed first, and the
+//     default queries (DefaultQErrorQueries) are shapes the planner
+//     estimates: labelled equality and range filters and single-type
+//     directed expands.
 //
 // GraphalyticsCheck compares a kernel's output with the dataset's reference
 // file using the specification's validation rules: exact match for BFS and
@@ -32,10 +35,11 @@
 // LCC and SSSP. A mismatch fails the run (gograph-bench exit 1).
 //
 // Output files: QualityReport writes quality.tsv (round, measure, subject,
-// unit, value) and quality.txt (the same values as Go benchmark lines, which
-// benchstat reads) into the run's out directory, and records the values in
-// the run header's annotations. bench.txt is written by the report sink from
-// timing records only, so the values are not in it.
+// unit, value) into the run's out directory, adds the same values to the
+// report sink as metrics (report.AddMetric), which bench.txt holds as Go
+// benchmark lines with the units above (BenchmarkPerf/<script>/metric/
+// <measure>/<subject>/round=<r>, read by benchstat), and records them in the
+// run header's annotations.
 //
 // Concurrency: task instances are per worker (perf.Task). The fixture set and
 // the quality log are run states guarded by mutexes; fixtures are immutable

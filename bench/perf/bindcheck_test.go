@@ -125,3 +125,50 @@ func TestScaleProperty(t *testing.T) {
 		}
 	}
 }
+
+// TestPropertyOptions: a property's Check, NoSweep and RequiresTask fail
+// Bind; Register rejects them on a task parameter and an invalid default.
+func TestPropertyOptions(t *testing.T) {
+	t.Parallel()
+	r := bindCheckRegistry(t)
+	check := func(s string) error {
+		if s != "x" && s != "y" {
+			return fmt.Errorf("%q is not x or y", s)
+		}
+		return nil
+	}
+	if err := r.RegisterProperty(ParamSpec{Name: "be", Kind: KindString, Default: "x", Check: check, NoSweep: true, RequiresTask: "Solo"}); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name, text, want string
+	}{
+		{"valid", "be = y\n---\nSolo\n", ""},
+		{"default unset", "---\nPick\n", ""},
+		{"check", "be = z\n---\nSolo\n", `"z" is not x or y`},
+		{"sweep", "be = sweep(b: x, y)\n---\nSolo\n", "cannot be swept"},
+		{"requires task", "be = x\n---\nPick\n", "runs no Solo task"},
+		{"disabled task counts", "be = x\n---\n-Solo\n", ""},
+	}
+	for _, c := range cases {
+		err := bindText(r, c.text)
+		switch {
+		case c.want == "" && err != nil:
+			t.Errorf("%s: Bind = %v, want nil", c.name, err)
+		case c.want != "" && (!errors.Is(err, ErrInvalidValue) || !strings.Contains(err.Error(), c.want)):
+			t.Errorf("%s: Bind = %v, want ErrInvalidValue with %q", c.name, err, c.want)
+		}
+	}
+	if err := r.RegisterProperty(ParamSpec{Name: "bad", Kind: KindString, Default: "z", Check: check}); err == nil {
+		t.Error("RegisterProperty accepted a default its Check rejects")
+	}
+	for _, p := range []ParamSpec{
+		{Name: "p", Kind: KindString, Check: check},
+		{Name: "p", Kind: KindString, NoSweep: true},
+		{Name: "p", Kind: KindString, RequiresTask: "Solo"},
+	} {
+		if err := r.Register(&TaskType{Name: "T", Unit: "op", Params: []ParamSpec{p}, New: func(Params) (Task, error) { return nopTask{}, nil }}); err == nil {
+			t.Errorf("Register accepted a task parameter with a property-only option: %+v", p)
+		}
+	}
+}

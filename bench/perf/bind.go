@@ -34,6 +34,7 @@ type node struct {
 	unit     string // record Unit
 	disabled bool
 	bg       bool // started in the background ("&")
+	variable bool // its work legitimately varies per process (Record.Variable)
 
 	// nodeTask, nodeReport
 	tt     *TaskType
@@ -109,7 +110,9 @@ func (p *Plan) Properties() []Property {
 
 // Bind resolves s against r. It fails, naming the key and listing the known
 // names, for an unknown task, parameter or property; for a value of the wrong
-// type or out of range; for a missing required parameter; for a parallel block
+// type or out of range, or rejected by the property's Check; for a sweep of a
+// NoSweep property; for a property set while the script runs no task of its
+// RequiresTask type; for a missing required parameter; for a parallel block
 // wider than parallel.max or repeated with ": *"; for a timed or paced
 // repetition with a non-positive duration or rate; and for a control or report
 // task inside a parallel block or a background item. Every error is a
@@ -125,6 +128,9 @@ func Bind(s *script.Script, r *Registry) (*Plan, error) {
 		texts := []string{p.Value}
 		bp := boundProp{spec: spec, set: true}
 		if p.Sweep != nil {
+			if spec.NoSweep {
+				return nil, b.errf(p.Pos, ErrInvalidValue, "property %q holds one value for the whole run; it cannot be swept (run each value as its own process)", p.Key)
+			}
 			texts, bp.column = p.Sweep.Values, p.Sweep.Column
 		}
 		bp.texts = slices.Clone(texts)
@@ -132,6 +138,9 @@ func Bind(s *script.Script, r *Registry) (*Plan, error) {
 			v, err := parsePlain(spec.Kind, t)
 			if err == nil {
 				err = checkEngineProp(p.Key, v)
+			}
+			if err == nil && spec.Check != nil {
+				err = spec.Check(t)
 			}
 			if err != nil {
 				return nil, b.errf(p.Pos, ErrInvalidValue, "property %q: %v", p.Key, err)
@@ -163,9 +172,15 @@ func Bind(s *script.Script, r *Registry) (*Plan, error) {
 	}
 
 	root := &node{kind: nodeSeq, name: "(root)", path: "(root)", repeat: script.RepeatOnce}
-	children, err := b.bindNodes(s.Body, "", "")
+	children, err := b.bindNodes(s.Body, "", "", false)
 	if err != nil {
 		return nil, err
+	}
+	for _, p := range s.Props {
+		spec := r.props[p.Key]
+		if spec.RequiresTask != "" && !b.used[spec.RequiresTask] {
+			return nil, b.errf(p.Pos, ErrInvalidValue, "property %q is set but the script runs no %s task, which is what applies it", p.Key, spec.RequiresTask)
+		}
 	}
 	root.children = children
 	root.hasBg = slices.ContainsFunc(children, func(c *node) bool { return c.bg })
@@ -199,6 +214,7 @@ type binder struct {
 	props    map[string]boundProp
 	maxWidth int64
 	slots    int
+	used     map[string]bool // task type names the script binds
 }
 
 func (b *binder) errf(pos script.Pos, sentinel error, format string, args ...any) error {
@@ -214,8 +230,9 @@ func joinPath(parent, name string) string {
 
 // bindNodes binds items; block is the path of the innermost enclosing
 // parallel block or background item ("" outside any), where run-wide controls,
-// report tasks and Serial tasks are forbidden.
-func (b *binder) bindNodes(items []script.Node, parent, block string) ([]*node, error) {
+// report tasks and Serial tasks are forbidden; inVar says whether the items
+// lie inside a variable-work item (a background item or a timed sequence).
+func (b *binder) bindNodes(items []script.Node, parent, block string, inVar bool) ([]*node, error) {
 	out := make([]*node, 0, len(items))
 	for _, it := range items {
 		var (
@@ -224,9 +241,9 @@ func (b *binder) bindNodes(items []script.Node, parent, block string) ([]*node, 
 		)
 		switch it := it.(type) {
 		case *script.Task:
-			n, err = b.bindTask(it, parent, block)
+			n, err = b.bindTask(it, parent, block, inVar)
 		case *script.Sequence:
-			n, err = b.bindSeq(it, parent, block)
+			n, err = b.bindSeq(it, parent, block, inVar)
 		default:
 			err = fmt.Errorf("perf: bind %s: unknown node type %T", b.name, it)
 		}
@@ -238,9 +255,9 @@ func (b *binder) bindNodes(items []script.Node, parent, block string) ([]*node, 
 	return out, nil
 }
 
-func (b *binder) bindTask(t *script.Task, parent, block string) (*node, error) {
+func (b *binder) bindTask(t *script.Task, parent, block string, inVar bool) (*node, error) {
 	name := script.FormatTask(t)
-	n := &node{name: name, path: joinPath(parent, name), disabled: t.Disabled, bg: t.Background}
+	n := &node{name: name, path: joinPath(parent, name), disabled: t.Disabled, bg: t.Background, variable: inVar || t.Background}
 	if t.Background && block == "" {
 		block = n.path
 	}
@@ -266,6 +283,10 @@ func (b *binder) bindTask(t *script.Task, parent, block string) (*node, error) {
 	if !ok {
 		return nil, b.errf(t.Pos, ErrUnknownTask, "unknown task %q; known: %s", t.Name, knownList(b.reg.TaskNames()))
 	}
+	if b.used == nil {
+		b.used = make(map[string]bool)
+	}
+	b.used[t.Name] = true
 	if tt.Report && concurrent {
 		return nil, b.errf(t.Pos, ErrInvalidValue, "report task %s cannot run inside a parallel block or a background item", t.Name)
 	}
@@ -364,7 +385,7 @@ func seqUnit(children []*node) string {
 	return unit
 }
 
-func (b *binder) bindSeq(s *script.Sequence, parent, block string) (*node, error) {
+func (b *binder) bindSeq(s *script.Sequence, parent, block string, inVar bool) (*node, error) {
 	name := seqName(s)
 	n := &node{
 		kind:     nodeSeq,
@@ -417,11 +438,16 @@ func (b *binder) bindSeq(s *script.Sequence, parent, block string) (*node, error
 	if block == "" && (s.Parallel || s.Background) {
 		block = n.path
 	}
-	children, err := b.bindNodes(s.Children, n.path, block)
+	// A background item or a timed sequence does work that depends on
+	// scheduling and the clock: it, everything beneath it, and every
+	// sequence whose outcome sums it are variable.
+	inVar = inVar || s.Background || s.Repeat.Kind == script.RepeatFor
+	children, err := b.bindNodes(s.Children, n.path, block, inVar)
 	if err != nil {
 		return nil, err
 	}
 	n.children = children
+	n.variable = inVar || slices.ContainsFunc(children, func(c *node) bool { return c.variable })
 	n.hasBg = slices.ContainsFunc(children, func(c *node) bool { return c.bg })
 	n.unit = seqUnit(children)
 	if s.Repeat.Kind == script.RepeatExhaust && !slices.ContainsFunc(children, func(c *node) bool { return c.counted() && !c.bg }) {

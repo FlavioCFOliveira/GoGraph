@@ -28,11 +28,11 @@ const (
 )
 
 // mixedWrite creates one node under a label no read query matches, keyed by
-// the block index $k. It creates no relationship: store fixtures are opened
-// without a txn.WeightCodec, and on such a store every edge insert through
-// the Cypher engine (AddEdgeH) fails with txn.ErrNoWeightCodec, whatever the
-// weight (rmp #3256 log).
-const mixedWrite = "CREATE (:BenchMix {k: $k, v: $k})"
+// the block index $k, and one relationship of a type no read query matches,
+// a self-loop on that node with the same key. Store fixtures are opened with
+// a float64 weight codec (fixture.StoreOptions), so the Cypher engine's edge
+// insert persists (rmp #3256 log).
+const mixedWrite = "CREATE (a:BenchMix {k: $k, v: $k})-[:BENCH_MIX {k: $k}]->(a)"
 
 // Packages exercised by the mixed load test.
 var mixedPackages = []string{"cypher", "cypher/exec", "graph/lpg", "graph/mvcc", "store/txn", "store/wal", "store/checkpoint"}
@@ -67,10 +67,15 @@ func (*mixedState) Close() error { return nil }
 // node.
 func (s *mixedState) Nodes() uint64 { return s.acked.Load() }
 
+// Edges implements durability.External: each acknowledged write adds one
+// relationship.
+func (s *mixedState) Edges() uint64 { return s.acked.Load() }
+
 // Verify implements durability.External: the reopened graph holds exactly one
-// BenchMix node per acknowledged write, with distinct keys summing to the
-// acknowledged keys' sum. It reads through a fresh engine over g and never
-// closes it (closing would close g).
+// BenchMix node and one BENCH_MIX self-loop with the node's key per
+// acknowledged write, with distinct keys summing to the acknowledged keys'
+// sum. It reads through a fresh engine over g and never closes it (closing
+// would close g).
 func (s *mixedState) Verify(g *lpg.Graph[string, float64]) error {
 	ctx := context.Background()
 	e := cypher.NewEngine(g)
@@ -82,6 +87,19 @@ func (s *mixedState) Verify(g *lpg.Graph[string, float64]) error {
 	if n[0] != acked || n[1] != acked || n[2] != sum {
 		return fmt.Errorf("%w: recovered %d BenchMix nodes (%d distinct keys, key sum %d); acknowledged %d writes, key sum %d",
 			ErrMismatch, n[0], n[1], n[2], acked, sum)
+	}
+	r, err := scalarInts(ctx, e, "MATCH ()-[r:BENCH_MIX]->() RETURN count(r)")
+	if err != nil {
+		return err
+	}
+	m, err := scalarInts(ctx, e, "MATCH (a:BenchMix)-[r:BENCH_MIX]->(b) WHERE b = a AND r.k = a.k "+
+		"RETURN count(r), count(DISTINCT r.k), coalesce(sum(r.k), 0)")
+	if err != nil {
+		return err
+	}
+	if r[0] != acked || m[0] != acked || m[1] != acked || m[2] != sum {
+		return fmt.Errorf("%w: recovered %d BENCH_MIX relationships, %d of them self-loops keyed as their node (%d distinct keys, key sum %d); acknowledged %d writes, key sum %d",
+			ErrMismatch, r[0], m[0], m[1], m[2], acked, sum)
 	}
 	return nil
 }
@@ -260,7 +278,7 @@ func registerMixed(reg *perf.Registry, k keys) error {
 		reg.Register(withCheck(&perf.TaskType{
 			Name: "CypherMixed", Unit: "op", Packages: mixedPackages,
 			Params: []perf.ParamSpec{
-				{Name: "op", Kind: perf.KindString, Required: true, Doc: "read (seeded query of the read set, checked against the golden file) or write (CREATE of a BenchMix node)"},
+				{Name: "op", Kind: perf.KindString, Required: true, Doc: "read (seeded query of the read set, checked against the golden file) or write (CREATE of a BenchMix node and its BENCH_MIX self-loop)"},
 				{Name: "reads", Kind: perf.KindInt, Default: "9", Doc: "reads per block; must equal the script's read repetition"},
 			},
 			New: newMixed,

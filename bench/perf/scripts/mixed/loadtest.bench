@@ -14,12 +14,13 @@
 # index, so the set of executed reads and writes is identical at every level.
 # Reads draw a seeded query of the read set (ic1 excluded: it matches every
 # node) and are checked against loadtest.golden; writes CREATE a BenchMix node
-# no read matches (no relationship: store fixtures carry no weight codec, so
-# Cypher edge inserts fail on them; rmp #3256 log). Read and write latencies are
-# separate records (Read/CypherMixed, Write/CypherMixed). A paced Checkpoint
-# runs in the background during each level; its count varies and is reported,
-# not asserted. Each level ends with StoreOpen, which reopens the store and
-# fails the run unless recovery returns exactly the acknowledged commits.
+# and a BENCH_MIX self-loop on it, which no read matches (store fixtures carry
+# a float64 weight codec, so Cypher edge inserts persist). Read and write
+# latencies are separate records (Read/CypherMixed, Write/CypherMixed). A paced
+# Checkpoint runs in the background during each level; its count varies and is
+# reported, not asserted. Each level ends with StoreOpen, which reopens the
+# store and fails the run unless recovery returns exactly the acknowledged
+# commits, nodes and relationships.
 seed = 20261207
 scale = tiny
 fsync.latency = true

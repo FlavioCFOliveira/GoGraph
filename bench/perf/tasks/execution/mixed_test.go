@@ -128,8 +128,10 @@ func TestLoadTestMixIdenticalAtEveryWidth(t *testing.T) {
 }
 
 // TestLoadTestLedgerVerify: the mixed ledger's reopen check accepts a graph
-// holding exactly the acknowledged writes and refuses a lost write, a
-// duplicated key and an unacknowledged node.
+// holding exactly the acknowledged writes (nodes and relationships) and
+// refuses a lost write, a duplicated key, an unacknowledged node, a lost
+// relationship, an unacknowledged relationship and a relationship whose key
+// is not its node's.
 func TestLoadTestLedgerVerify(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -142,6 +144,9 @@ func TestLoadTestLedgerVerify(t *testing.T) {
 		{"lost", []string{mixedWrite}, false},
 		{"duplicate key", []string{mixedWrite, "CREATE (:BenchMix {k: 0})"}, false},
 		{"extra node", []string{mixedWrite, mixedWrite, "CREATE (:BenchMix)"}, false},
+		{"lost relationship", []string{mixedWrite, "CREATE (:BenchMix {k: $k, v: $k})"}, false},
+		{"extra relationship", []string{mixedWrite, mixedWrite, "MATCH (a:BenchMix {k: 0}) CREATE (a)-[:BENCH_MIX {k: 0}]->(a)"}, false},
+		{"wrong relationship key", []string{mixedWrite, "CREATE (a:BenchMix {k: $k, v: $k})-[:BENCH_MIX {k: 0}]->(a)"}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -170,8 +175,8 @@ func TestLoadTestLedgerVerify(t *testing.T) {
 			if err := s.Verify(f.Graph()); tc.ok != (err == nil) {
 				t.Fatalf("Verify = %v, want ok %v", err, tc.ok)
 			}
-			if s.Nodes() != 2 {
-				t.Fatalf("Nodes = %d, want 2", s.Nodes())
+			if s.Nodes() != 2 || s.Edges() != 2 {
+				t.Fatalf("Nodes = %d, Edges = %d, want 2 and 2", s.Nodes(), s.Edges())
 			}
 		})
 	}

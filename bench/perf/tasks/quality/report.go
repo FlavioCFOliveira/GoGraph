@@ -19,11 +19,8 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf/report"
 )
 
-// Output file names inside the run's out directory.
-const (
-	TSVFile   = "quality.tsv"
-	BenchFile = "quality.txt"
-)
+// TSVFile is the output file name inside the run's out directory.
+const TSVFile = "quality.tsv"
 
 // Units of the quality values.
 const (
@@ -123,11 +120,10 @@ func (f *family) reportTask() *perf.TaskType {
 				if l, ok := f.log.Get(rc); ok {
 					vals = l.sorted()
 				}
-				script := strings.TrimSuffix(filepath.Base(h.Script), filepath.Ext(h.Script))
 				if err := writeTSV(filepath.Join(h.OutDir.Path, TSVFile), vals); err != nil {
 					return perf.Result{}, err
 				}
-				if err := writeBench(filepath.Join(h.OutDir.Path, BenchFile), &h, script, vals); err != nil {
+				if err := addMetrics(rc, vals); err != nil {
 					return perf.Result{}, err
 				}
 				ann := make(map[string]float64, len(vals))
@@ -168,29 +164,21 @@ func writeTSV(path string, vals []value) error {
 	})
 }
 
-// writeBench writes the values as Go benchmark lines, one per (round,
-// measure, subject) with every unit of the group, after the configuration
-// lines benchstat groups by.
-func writeBench(path string, h *report.Header, script string, vals []value) error {
-	return writeFile(path, func(w *bufio.Writer) error {
-		for _, kv := range [][2]string{{"goos", h.GOOS}, {"goarch", h.GOARCH}, {"pkg", "github.com/FlavioCFOliveira/GoGraph/bench/perf/tasks/quality"},
-			{"script", h.Script}, {"script-sha256", h.ScriptSHA256}, {"commit", h.Commit}, {"dirty", strconv.FormatBool(h.Dirty)}} {
-			if _, err := fmt.Fprintf(w, "%s: %s\n", kv[0], kv[1]); err != nil {
-				return err
-			}
+// addMetrics adds the values to the run's report sink as one metric per
+// (round, measure, subject) carrying every unit of the group, so bench.txt
+// holds them as benchmark lines benchstat reads:
+// BenchmarkPerf/<script>/metric/<measure>/<subject>/round=<r>.
+func addMetrics(rc *perf.RunContext, vals []value) error {
+	for i := 0; i < len(vals); {
+		m := report.Metric{Name: noSpace(vals[i].measure) + "/" + noSpace(vals[i].subject), Round: vals[i].round}
+		j := i
+		for ; j < len(vals) && vals[j].round == vals[i].round && vals[j].measure == vals[i].measure && vals[j].subject == vals[i].subject; j++ {
+			m.Values = append(m.Values, report.MetricValue{Value: vals[j].v, Unit: vals[j].unit})
 		}
-		for i := 0; i < len(vals); {
-			j := i
-			var b strings.Builder
-			fmt.Fprintf(&b, "BenchmarkQuality/%s/%s/%s/round=%d\t1", noSpace(script), noSpace(vals[i].measure), noSpace(vals[i].subject), vals[i].round)
-			for ; j < len(vals) && vals[j].round == vals[i].round && vals[j].measure == vals[i].measure && vals[j].subject == vals[i].subject; j++ {
-				fmt.Fprintf(&b, "\t%s %s", fmtFloat(vals[j].v), vals[j].unit)
-			}
-			if _, err := fmt.Fprintln(w, b.String()); err != nil {
-				return err
-			}
-			i = j
+		if err := report.AddMetric(rc, m); err != nil {
+			return err
 		}
-		return nil
-	})
+		i = j
+	}
+	return nil
 }

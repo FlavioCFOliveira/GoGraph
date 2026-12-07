@@ -98,19 +98,30 @@ func TestScripts(t *testing.T) {
 	}
 }
 
-// TestBackendInBodyFailsAtBind: the backend is set only in the header. A body
-// that tries to set it — as a task parameter or as a property line — exits
-// with the usage code before any task runs.
-func TestBackendInBodyFailsAtBind(t *testing.T) {
-	cases := map[string]string{
-		"task parameter": "seed = 1\n---\nMetricsBackend(backend: \"prometheus\")\n",
-		"property line":  "seed = 1\n---\nMetricsBackend\nmetrics.backend = prometheus\n",
+// TestBackendFailsAtBind: the backend is set only in the header, to one
+// known value, for a script that runs MetricsBackend. A body that tries to
+// set it (as a task parameter or a property line), a sweep, an unknown value
+// (in the header or through -set), and a set backend without MetricsBackend
+// exit with the usage code before any task runs.
+func TestBackendFailsAtBind(t *testing.T) {
+	cases := []struct {
+		name, src, want string
+		sets            []string
+	}{
+		{"task parameter", "seed = 1\n---\nMetricsBackend(backend: \"prometheus\")\n", "unknown parameter", nil},
+		{"property line", "seed = 1\n---\nMetricsBackend\nmetrics.backend = prometheus\n", "", nil},
+		{"sweep", "seed = 1\nmetrics.backend = sweep(b: noop, prometheus)\n---\nMetricsBackend\n", "cannot be swept", nil},
+		{"unknown", "seed = 1\nmetrics.backend = statsd\n---\nMetricsBackend\n", `"statsd" is not a backend`, nil},
+		{"unknown by -set", "seed = 1\n---\nMetricsBackend\n", `"statsd" is not a backend`, []string{"metrics.backend=statsd"}},
+		{"sweep by -set", "seed = 1\n---\nMetricsBackend\n", "cannot be swept", []string{"metrics.backend=sweep(b: noop, prometheus)"}},
+		{"no MetricsBackend", "seed = 1\nmetrics.backend = prometheus\n---\nMetricsScrape\n", "runs no MetricsBackend task", nil},
+		{"no MetricsBackend by -set", "seed = 1\n---\nMetricsScrape\n", "runs no MetricsBackend task", []string{"metrics.backend=noop"}},
 	}
-	for name, src := range cases {
-		t.Run(name, func(t *testing.T) {
-			code, stderr := run(t, writeScript(t, src))
-			if code != cli.ExitUsage {
-				t.Fatalf("exit %d, want %d:\n%s", code, cli.ExitUsage, stderr)
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			code, stderr := run(t, writeScript(t, c.src), c.sets...)
+			if code != cli.ExitUsage || !strings.Contains(stderr, c.want) {
+				t.Fatalf("exit %d, want %d with %q:\n%s", code, cli.ExitUsage, c.want, stderr)
 			}
 			if strings.Contains(stderr, "failed in") {
 				t.Fatalf("a task ran:\n%s", stderr)
@@ -119,15 +130,12 @@ func TestBackendInBodyFailsAtBind(t *testing.T) {
 	}
 }
 
-// TestBackendOnePerRun: a sweep of metrics.backend, a value no backend
-// answers to, and MetricsScrape under noop fail the run before any measured
-// task.
-func TestBackendOnePerRun(t *testing.T) {
+// TestBackendNeededAtRun: MetricsScrape under noop, and MetricsScrape with no
+// backend installed, fail the run before any measured task.
+func TestBackendNeededAtRun(t *testing.T) {
 	cases := []struct {
 		name, src, want string
 	}{
-		{"sweep", "seed = 1\nmetrics.backend = sweep(b: noop, prometheus)\n---\nMetricsBackend\n", "one value per run"},
-		{"unknown", "seed = 1\nmetrics.backend = statsd\n---\nMetricsBackend\n", `"statsd"`},
 		{"scrape under noop", "seed = 1\n---\nMetricsBackend\nMetricsScrape\n", "needs prometheus"},
 		{"no backend", "seed = 1\n---\nMetricsScrape\n", "run MetricsBackend first"},
 	}

@@ -15,7 +15,6 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf"
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf/feed"
 	benchfix "github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
-	"github.com/FlavioCFOliveira/GoGraph/bench/perf/tasks/execution"
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf/tasks/graphcore/csrfix"
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
@@ -319,6 +318,20 @@ func (f *family) pageRankErrorTask() *perf.TaskType {
 	}
 }
 
+// Defaults of PlannerQError: a query set whose operators the planner
+// estimates (rmp #3270): equality and range filters on a labelled scan
+// (MCV and histogram estimates over refreshed statistics) and single-type
+// directed expands from a labelled source (count-store degree estimates),
+// over the LDBC fixture's labels and relationship types. On this fixture the
+// integer and equality estimates are exact; the string range filters (qe9,
+// qe10) are interpolated within histogram buckets, so their q-error exceeds 1. The LDBC read
+// queries are not used: their filters (IS NOT NULL, an unlabelled scan) have
+// no estimator, so every reported q-error was 1.
+const (
+	DefaultQErrorDir     = "bench/perf/scripts/quality/qerror"
+	DefaultQErrorQueries = "qe1,qe2,qe3,qe4,qe5,qe6,qe7,qe8,qe9,qe10"
+)
+
 // qerrorScales maps the scale property to the ldbc fixture size, as the
 // execution family's CypherEngine does (Person count, KNOWS per Person).
 var qerrorScales = map[string][2]int{
@@ -455,8 +468,8 @@ func (f *family) plannerQErrorTask() *perf.TaskType {
 	return &perf.TaskType{
 		Name: "PlannerQError", Unit: "query", Packages: []string{"cypher"}, Serial: true,
 		Params: []perf.ParamSpec{
-			{Name: "dir", Kind: perf.KindString, Default: execution.DefaultQueryDir, Doc: "query directory (relative to the module root)"},
-			{Name: "queries", Kind: perf.KindString, Default: execution.DefaultReadQueries, Doc: "comma-separated read query names, without .cypher"},
+			{Name: "dir", Kind: perf.KindString, Default: DefaultQErrorDir, Doc: "query directory (relative to the module root)"},
+			{Name: "queries", Kind: perf.KindString, Default: DefaultQErrorQueries, Doc: "comma-separated read query names, without .cypher"},
 		},
 		New: func(p perf.Params) (perf.Task, error) {
 			dir, e1 := p.Str("dir")
@@ -504,6 +517,11 @@ func (f *family) plannerQErrorTask() *perf.TaskType {
 						return err
 					}
 					st.eng = cypher.NewEngineWithOptions(st.fix.Graph(), cypher.EngineOptions{})
+					// Filter estimates exist only over fresh statistics (rmp
+					// #3270 log): without them every Filter renders "-".
+					if err := st.eng.RefreshStatistics(ctx); err != nil {
+						return errors.Join(err, st.close())
+					}
 					return nil
 				},
 				do: func(ctx context.Context, _ *perf.RunContext, _ perf.Worker) (perf.Result, error) {

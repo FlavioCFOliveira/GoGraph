@@ -6,4 +6,5 @@ func statMount(*Mount) {}
 
 func coreClasses() CoreClasses { return CoreClasses{} }
 
-func loadAvg() []float64 { return nil }
+// LoadAvg returns nil: the load average is unknown on this platform.
+func LoadAvg() []float64 { return nil }

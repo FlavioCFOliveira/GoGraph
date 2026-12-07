@@ -189,6 +189,13 @@ type work struct {
 	digest uint64
 }
 
+// recWork is the work of one record line of records.jsonl and its
+// Record.Variable mark.
+type recWork struct {
+	work
+	variable bool
+}
+
 // procOut is one child's output, aggregated.
 type procOut struct {
 	label  string
@@ -197,24 +204,29 @@ type procOut struct {
 	keys   []string
 	lines  map[string]benchLine
 	work   map[string]work // perf children only
-	header *report.Header  // perf children only
+	// variable holds the keys with at least one record marked variable
+	// (perf.Record.Variable): their work legitimately differs per process,
+	// so the work check skips them (perf children only).
+	variable map[string]bool
+	header   *report.Header // perf children only
 }
 
 // readPerfOut reads a gograph-bench run out directory: bench.txt, the
 // records of records.jsonl after its last ClearStats (paired with bench.txt's
-// lines by position: the report sink writes both in emission order), and
+// first lines by position: the report sink writes both in emission order),
+// its metric lines (bench.txt's remaining lines, which carry no work), and
 // header.json.
 func readPerfOut(dir, label string) (*procOut, error) {
 	bf, err := readBenchFile(filepath.Join(dir, report.BenchFile))
 	if err != nil {
 		return nil, err
 	}
-	recs, err := readRecords(filepath.Join(dir, report.RecordsFile))
+	recs, metrics, err := readRecords(filepath.Join(dir, report.RecordsFile))
 	if err != nil {
 		return nil, err
 	}
-	if len(recs) != len(bf.lines) {
-		return nil, fmt.Errorf("sample: %s: %d records after the last ClearStats but %d benchmark lines", dir, len(recs), len(bf.lines))
+	if len(recs)+metrics != len(bf.lines) {
+		return nil, fmt.Errorf("sample: %s: %d records after the last ClearStats and %d metrics but %d benchmark lines", dir, len(recs), metrics, len(bf.lines))
 	}
 	hb, err := os.ReadFile(filepath.Join(dir, report.HeaderFile)) //nolint:gosec // G304: the child's out directory
 	if err != nil {
@@ -224,13 +236,17 @@ func readPerfOut(dir, label string) (*procOut, error) {
 	if err := json.Unmarshal(hb, &h); err != nil {
 		return nil, fmt.Errorf("sample: %s: %w", dir, err)
 	}
-	po := &procOut{label: label, config: bf.config, header: &h, work: make(map[string]work)}
+	po := &procOut{label: label, config: bf.config, header: &h, work: make(map[string]work), variable: make(map[string]bool)}
 	po.keys, po.lines = aggregate(bf.lines)
-	for i, bl := range bf.lines {
-		w := po.work[bl.name]
-		w.count += recs[i].count
-		w.digest += recs[i].digest
-		po.work[bl.name] = w
+	for i, r := range recs {
+		name := bf.lines[i].name
+		w := po.work[name]
+		w.count += r.count
+		w.digest += r.digest
+		po.work[name] = w
+		if r.variable {
+			po.variable[name] = true
+		}
 	}
 	return po, nil
 }
@@ -248,50 +264,59 @@ func readBenchFile(path string) (*benchFile, error) {
 	return bf, nil
 }
 
-// readRecords returns the count and digest of every record line after the
-// last "clear" line of a records.jsonl file.
-func readRecords(path string) ([]work, error) {
+// readRecords returns the count, digest and variable mark of every record
+// line after the last "clear" line of a records.jsonl file, and the number of
+// its metric lines (metrics survive ClearStats).
+func readRecords(path string) ([]recWork, int, error) {
 	f, err := os.Open(path) //nolint:gosec // G304: the child's out directory
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer f.Close() //nolint:errcheck // read-only file
-	var recs []work
+	var recs []recWork
+	metrics := 0
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 64<<10), maxLine)
 	for sc.Scan() {
 		var r struct {
-			Type   string `json:"type"`
-			Count  int64  `json:"count"`
-			Digest string `json:"digest"`
+			Type     string `json:"type"`
+			Count    int64  `json:"count"`
+			Digest   string `json:"digest"`
+			Variable bool   `json:"variable"`
 		}
 		if err := json.Unmarshal(sc.Bytes(), &r); err != nil {
-			return nil, fmt.Errorf("sample: %s: %w", path, err)
+			return nil, 0, fmt.Errorf("sample: %s: %w", path, err)
 		}
 		switch r.Type {
 		case "clear":
 			recs = recs[:0]
+		case "metric":
+			metrics++
 		case "record":
 			d, err := strconv.ParseUint(r.Digest, 16, 64)
 			if err != nil {
-				return nil, fmt.Errorf("sample: %s: digest %q: %w", path, r.Digest, err)
+				return nil, 0, fmt.Errorf("sample: %s: digest %q: %w", path, r.Digest, err)
 			}
-			recs = append(recs, work{count: r.Count, digest: d})
+			recs = append(recs, recWork{work: work{count: r.Count, digest: d}, variable: r.Variable})
 		}
 	}
-	return recs, sc.Err()
+	return recs, metrics, sc.Err()
 }
 
 // diffProcs names the first difference between the work of a and b, or
 // returns "", checking the script first, then every key, then the fixtures.
 // A key of a absent from b is always a difference; a key of b absent from a
-// only when extraFatal. For perf children the script and the fixtures'
-// logical fingerprints must match too.
+// only when extraFatal. A key marked variable in either process is skipped:
+// its count, digest and presence legitimately differ per process. For perf
+// children the script and the fixtures' logical fingerprints must match too.
 func diffProcs(a, b *procOut, extraFatal bool) string {
 	if a.header != nil && b.header != nil && a.header.ScriptSHA256 != b.header.ScriptSHA256 {
 		return fmt.Sprintf("script sha256 %s in %s, %s in %s", a.header.ScriptSHA256, a.label, b.header.ScriptSHA256, b.label)
 	}
 	for _, k := range a.keys {
+		if a.variable[k] || b.variable[k] {
+			continue
+		}
 		if _, ok := b.lines[k]; !ok {
 			return fmt.Sprintf("key %s ran in %s but is absent from %s", k, a.label, b.label)
 		}
@@ -307,8 +332,10 @@ func diffProcs(a, b *procOut, extraFatal bool) string {
 		}
 	}
 	if extraFatal {
-		if k := extraKeys(a, b); len(k) > 0 {
-			return fmt.Sprintf("key %s ran in %s but is absent from %s", k[0], b.label, a.label)
+		for _, k := range extraKeys(a, b) {
+			if !b.variable[k] {
+				return fmt.Sprintf("key %s ran in %s but is absent from %s", k, b.label, a.label)
+			}
 		}
 	}
 	if a.header != nil && b.header != nil {
@@ -316,6 +343,25 @@ func diffProcs(a, b *procOut, extraFatal bool) string {
 		return d
 	}
 	return ""
+}
+
+// variableKeys returns the keys marked variable in any of outs, sorted.
+func variableKeys(outs []*procOut) []string {
+	set := make(map[string]bool)
+	for _, o := range outs {
+		maps.Copy(set, o.variable)
+	}
+	return slices.Sorted(maps.Keys(set))
+}
+
+// variableNote describes the variable-work keys excluded from the work
+// check, or returns "" when there are none.
+func variableNote(outs []*procOut) string {
+	v := variableKeys(outs)
+	if len(v) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("%d variable-work key(s) (background or timed items, and the sequences that sum them) reported but excluded from the work check, first %s", len(v), v[0])
 }
 
 // extraKeys returns b's keys absent from a, in b's order.

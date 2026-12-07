@@ -600,3 +600,42 @@ func TestExportedTypesStateConcurrency(t *testing.T) {
 		}
 	}
 }
+
+// TestVariableRecords: background items, timed sequences, everything beneath
+// them and every sequence that sums them are marked variable; other records
+// are not.
+func TestVariableRecords(t *testing.T) {
+	t.Parallel()
+	sink := newFixture(t).mustRun(t, `Tick
+{ "Outer"
+  { "Fixed" Tick } : 2
+  { "Timed" Tick } : 2ms
+  { "Bg" Tick } : 3 &
+}
+{ "Plain" Tick }
+`)
+	want := map[string]bool{
+		"Tick": false, "Outer/Fixed": false, "Outer/Fixed/Tick": false, "Plain": false, "Plain/Tick": false,
+		"Outer": true, "Outer/Timed": true, "Outer/Timed/Tick": true, "Outer/Bg": true, "Outer/Bg/Tick": true,
+	}
+	seen := map[string]bool{}
+	for i := range sink.recs {
+		r := &sink.recs[i]
+		w, ok := want[r.Path]
+		if !ok {
+			t.Fatalf("unexpected record %s", r.Path)
+		}
+		if r.Variable != w {
+			t.Errorf("%s: Variable = %v, want %v", r.Path, r.Variable, w)
+		}
+		seen[r.Path] = true
+	}
+	for p := range want {
+		// How many executions a background or timed item starts depends on
+		// scheduling (that is why it is variable), so its children may have
+		// no record on a loaded host.
+		if !seen[p] && p != "Outer/Timed/Tick" && p != "Outer/Bg" && p != "Outer/Bg/Tick" {
+			t.Errorf("no record of %s", p)
+		}
+	}
+}

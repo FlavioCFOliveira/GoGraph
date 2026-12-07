@@ -30,7 +30,11 @@ import (
 // and GCCycles are the stats.RuntimeSample delta over the measured region
 // (process-wide). Overlap is the number of records started on other workers
 // while this one ran. Latency is set only on a ">" sequence: the distribution
-// of its direct children's executions, sampled per latency.every.
+// of its direct children's executions, sampled per latency.every. Variable
+// marks an execution whose work legitimately varies between processes: a
+// background item ("&"), a timed sequence (": 5s"), every item beneath one,
+// and every sequence whose count and digest sum one; tools that compare the
+// work of two processes exclude such records from that check.
 //
 // A Record is a value; the engine never touches it or its Latency after
 // handing it to the Sink, so the receiver owns it and is not subject to
@@ -53,6 +57,7 @@ type Record struct {
 	GCCycles     uint64
 	Overlap      int64
 	Latency      *stats.Histogram
+	Variable     bool
 }
 
 // Sink receives the records of a run as they are produced, and the
@@ -295,6 +300,7 @@ func (r *run) end(n *node, w *worker, m *mark, elapsed time.Duration, o outcome,
 		GCCycles:     d.GCCycles,
 		Overlap:      started - (w.taken - m.taken),
 		Latency:      lat,
+		Variable:     n.variable,
 	})
 }
 

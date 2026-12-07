@@ -335,6 +335,16 @@ type OpenOptions struct {
 	SyncLatency *wal.SyncLatency
 }
 
+// StoreOptions returns the options every store fixture copy is opened, and
+// reopened, with: the string node codec and the float64 weight codec, so
+// that edge inserts through the store (Cypher relationship CREATE included)
+// persist their weights, and the given fsync latency (nil: none). A float64
+// fixture is published byte-identical with or without a weight codec
+// (bulkimport.PublishWithWeightCodec), so the pristine builds are unchanged.
+func StoreOptions(lat *wal.SyncLatency) store.Options[string, float64] {
+	return store.Options[string, float64]{Codec: txn.NewStringCodec(), WeightCodec: txn.NewFloat64WeightCodec(), SyncLatency: lat}
+}
+
 // Fixture is an opened fixture: its graph, for a store fixture the opened
 // private copy, and its fingerprint. It is a perf state: Close closes the
 // store, Erase deletes the private copy (never the pristine build).
@@ -394,7 +404,7 @@ func Open(ctx context.Context, dataDir string, s Spec, opts OpenOptions) (*Fixtu
 	if !slices.Equal(files, fp.Files) {
 		return nil, fmt.Errorf("%w: %s: the private copy's files differ from the pristine build", ErrMismatch, s.Key())
 	}
-	f.opened, err = store.OpenCtx(ctx, dir, store.Options[string, float64]{Codec: txn.NewStringCodec(), SyncLatency: opts.SyncLatency})
+	f.opened, err = store.OpenCtx(ctx, dir, StoreOptions(opts.SyncLatency))
 	if err != nil {
 		return nil, fmt.Errorf("fixture: open %s: %w", s.Key(), err)
 	}

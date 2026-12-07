@@ -114,7 +114,10 @@ func (r *Registry) Register(tt *TaskType) error {
 			return fmt.Errorf("perf: register: task %q: invalid or duplicate parameter %q", tt.Name, p.Name)
 		}
 		seen[p.Name] = true
-		if err := checkSpec(p); err != nil {
+		if p.Check != nil || p.NoSweep || p.RequiresTask != "" {
+			return fmt.Errorf("perf: register: task %q: parameter %q sets a property-only option (Check, NoSweep or RequiresTask)", tt.Name, p.Name)
+		}
+		if err := checkSpec(&p); err != nil {
 			return fmt.Errorf("perf: register: task %q: %w", tt.Name, err)
 		}
 	}
@@ -128,21 +131,29 @@ func (r *Registry) Register(tt *TaskType) error {
 
 // RegisterProperty declares a property that scripts may set and tasks read
 // through the RunContext.
-func (r *Registry) RegisterProperty(spec ParamSpec) error {
+func (r *Registry) RegisterProperty(spec ParamSpec) error { //nolint:gocritic // hugeParam: a by-value spec is the registration API every task family calls; registration runs once per registry
 	if !propNameRe.MatchString(spec.Name) {
 		return fmt.Errorf("perf: register property: invalid name %q", spec.Name)
 	}
 	if _, dup := r.props[spec.Name]; dup {
 		return fmt.Errorf("perf: register property: %q already declared", spec.Name)
 	}
-	if err := checkSpec(spec); err != nil {
+	if err := checkSpec(&spec); err != nil {
 		return fmt.Errorf("perf: register property: %w", err)
+	}
+	if spec.Check != nil && spec.Default != "" {
+		if err := spec.Check(spec.Default); err != nil {
+			return fmt.Errorf("perf: register property: %q has an invalid default: %w", spec.Name, err)
+		}
+	}
+	if spec.RequiresTask != "" && !taskNameRe.MatchString(spec.RequiresTask) {
+		return fmt.Errorf("perf: register property: %q requires an invalid task name %q", spec.Name, spec.RequiresTask)
 	}
 	r.props[spec.Name] = spec
 	return nil
 }
 
-func checkSpec(p ParamSpec) error {
+func checkSpec(p *ParamSpec) error {
 	if p.Kind < KindInt || p.Kind > KindBool {
 		return fmt.Errorf("%q has an invalid kind %d", p.Name, p.Kind)
 	}

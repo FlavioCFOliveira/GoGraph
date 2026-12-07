@@ -39,9 +39,12 @@ func coreClasses() CoreClasses {
 	return CoreClasses{Performance: int(p), Efficiency: int(e)}
 }
 
-// loadAvg decodes vm.loadavg: struct loadavg { fixpt_t ldavg[3]; long fscale; }
-// (sys/sysctl.h), 32-bit fixed-point values then a 64-bit scale after padding.
-func loadAvg() []float64 {
+// LoadAvg returns the 1-, 5- and 15-minute load averages, or nil where the
+// platform does not report them. On darwin it decodes vm.loadavg: struct
+// loadavg { fixpt_t ldavg[3]; long fscale; } (sys/sysctl.h), 32-bit
+// fixed-point values then a 64-bit scale after padding. It is safe for
+// concurrent use.
+func LoadAvg() []float64 {
 	b, err := unix.SysctlRaw("vm.loadavg")
 	if err != nil || len(b) < 24 {
 		return nil

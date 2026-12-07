@@ -16,14 +16,16 @@
 // metrics.backend selects one backend for the whole run, and a variant is a
 // separate run (gograph-bench run -set metrics.backend=prometheus). No task
 // takes a backend parameter, so a script body cannot switch it: such a
-// parameter is an unknown parameter at bind time.
+// parameter is an unknown parameter at bind time. The property is checked at
+// bind time too (perf.ParamSpec Check, NoSweep, RequiresTask): a value other
+// than noop or prometheus, a sweep, or a script that sets it without running
+// MetricsBackend fails Bind (gograph-bench exit 2).
 //
 // Task types:
 //
 //   - MetricsBackend (Serial) installs the header's backend before any
 //     measured task, records it in the run header, and restores the no-op
-//     backend when the state closes. It fails when metrics.backend is a
-//     sweep or names no known backend.
+//     backend when the state closes.
 //   - MetricsScrape renders the Prometheus registry's HTTP handler exposition
 //     into a discarding writer; it needs metrics.backend = prometheus.
 //   - MetricsEmitFixture (Serial) and MetricsEmitOp run the bench/contention
@@ -47,7 +49,6 @@ import (
 	"sync"
 
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf"
-	"github.com/FlavioCFOliveira/GoGraph/bench/perf/report"
 	"github.com/FlavioCFOliveira/GoGraph/metrics"
 )
 
@@ -137,7 +138,8 @@ func Register(reg *perf.Registry) error {
 	}
 	return errors.Join(
 		reg.RegisterProperty(perf.ParamSpec{Name: PropBackend, Kind: perf.KindString, Default: BackendNoop,
-			Doc: "process metrics backend, header only, one per run: noop or prometheus"}),
+			Doc: "process metrics backend, header only, one per run: noop or prometheus", Check: checkBackend,
+			NoSweep: true, RequiresTask: "MetricsBackend"}),
 		reg.Register(&perf.TaskType{
 			Name: "MetricsBackend", Unit: "backend", Packages: packages, Serial: true,
 			New: func(perf.Params) (perf.Task, error) { return newBackendTask(k), nil },
@@ -186,29 +188,13 @@ func (t *task) Do(ctx context.Context, rc *perf.RunContext, w perf.Worker) (perf
 
 func (t *task) Teardown(context.Context, *perf.RunContext, perf.Result) error { return nil }
 
-// headed is implemented by the report sink: the run header lists every
-// property with all its per-round values.
-type headed interface {
-	Header() report.Header
-}
-
-// checkBackend validates the current round's backend name and, when the sink
-// exposes the run header, that metrics.backend holds one value for the whole
-// run: a sweep would switch a process-global backend between rounds.
-func checkBackend(rc *perf.RunContext, name string) error {
-	if h, ok := rc.Sink().(headed); ok {
-		for _, p := range h.Header().Properties {
-			if p.Name == PropBackend && len(p.Values) != 1 {
-				return fmt.Errorf("%w: %s is process-global: one value per run, not %d (run each variant as its own process)",
-					perf.ErrInvalidValue, PropBackend, len(p.Values))
-			}
-		}
-	}
+// checkBackend is the bind-time check of a metrics.backend value.
+func checkBackend(name string) error {
 	switch name {
 	case BackendNoop, BackendPrometheus:
 		return nil
 	}
-	return fmt.Errorf("%w: %s = %q; known: %s, %s", perf.ErrInvalidValue, PropBackend, name, BackendNoop, BackendPrometheus)
+	return fmt.Errorf("%s = %q is not a backend; known: %s, %s", PropBackend, name, BackendNoop, BackendPrometheus)
 }
 
 // newBackendTask builds MetricsBackend: it installs the header's backend once
@@ -217,9 +203,6 @@ func newBackendTask(k keys) perf.Task {
 	return &task{do: func(_ context.Context, rc *perf.RunContext, _ perf.Worker) (perf.Result, error) {
 		name, err := rc.PropStr(PropBackend)
 		if err != nil {
-			return perf.Result{}, err
-		}
-		if err := checkBackend(rc, name); err != nil {
 			return perf.Result{}, err
 		}
 		if s, ok := k.backend.Get(rc); ok {

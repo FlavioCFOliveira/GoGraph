@@ -93,7 +93,7 @@ func collectHeader(opts *Options, tree, sum string) Header {
 		FsyncLatency: "not declared",
 		Fixtures:     map[string]any{},
 		Annotations:  map[string]any{},
-		LoadAvg:      loadAvg(),
+		LoadAvg:      LoadAvg(),
 		Started:      time.Now().UTC(),
 		Status:       "running",
 	}

@@ -221,8 +221,10 @@ func walBytes(walPath string) (int64, error) {
 	return total, nil
 }
 
+// openOptions are the store fixture's own options (fixture.StoreOptions):
+// a reopen must decode the weighted edges the opened store wrote.
 func openOptions(lat *wal.SyncLatency) store.Options[string, float64] {
-	return store.Options[string, float64]{Codec: txn.NewStringCodec(), SyncLatency: lat}
+	return fixture.StoreOptions(lat)
 }
 
 // generation is one opened instance of the store and the checkpointer bound
@@ -237,8 +239,9 @@ type generation struct {
 
 // External is a commit ledger kept by code outside this package that commits
 // through the store returned by [StoreDB.Opened] (for example Cypher writes in
-// the mixed load test). [StoreDB.Verify] adds Nodes to the node count it
-// expects after a reopen, then calls Verify on the reopened graph.
+// the mixed load test). [StoreDB.Verify] adds Nodes and Edges to the node and
+// edge counts it expects after a reopen, then calls Verify on the reopened
+// graph.
 //
 // Implementations must be safe for concurrent use: Nodes may be read while
 // the external writers still commit, although Verify only calls it once they
@@ -247,6 +250,9 @@ type External interface {
 	// Nodes returns the number of live nodes the acknowledged external
 	// commits added to the graph.
 	Nodes() uint64
+	// Edges returns the number of edges (relationships) the acknowledged
+	// external commits added to the graph.
+	Edges() uint64
 	// Verify checks that the reopened graph holds exactly the acknowledged
 	// external commits. It must not close g.
 	Verify(g *lpg.Graph[string, float64]) error
@@ -265,6 +271,7 @@ type StoreDB struct {
 	lat      *wal.SyncLatency
 	drop     int64
 	base     uint64 // LiveOrder at open
+	baseE    uint64 // edge count at open
 	cur      atomic.Pointer[generation]
 	next     atomic.Uint64 // sequence numbers allocated
 	acked    atomic.Uint64 // commits acknowledged
@@ -296,7 +303,7 @@ func OpenStoreDB(ctx context.Context, rc *perf.RunContext, spec fixture.Spec) (*
 	if err != nil {
 		return nil, errors.Join(err, fx.Close(), fx.Erase())
 	}
-	s := &StoreDB{fx: fx, lat: lat, drop: drop, base: fx.Graph().LiveOrder(), snapRoot: snapRoot}
+	s := &StoreDB{fx: fx, lat: lat, drop: drop, base: fx.Graph().LiveOrder(), baseE: fx.Graph().AdjList().Size(), snapRoot: snapRoot}
 	s.cur.Store(&generation{opened: fx.Opened()})
 	if err := rc.Annotate("durability.notice", Notice); err != nil {
 		return nil, errors.Join(err, s.Close(), s.Erase())
@@ -405,7 +412,8 @@ func (s *StoreDB) Checkpoint() error {
 		var unused sync.Mutex // superseded by the commit serialiser
 		g.cp = checkpoint.New(checkpoint.Config{Dir: s.fx.Dir()}, g.opened.Graph(), g.opened.WAL(), &unused,
 			checkpoint.WithCommitSerialiser[string, float64](g.opened.Store().RunUnderCommitLock),
-			checkpoint.WithMapperCodec[string, float64](txn.NewStringCodec()))
+			checkpoint.WithMapperCodec[string, float64](txn.NewStringCodec()),
+			checkpoint.WithWeightCodec[string, float64](g.opened.Store().WeightCodec()))
 	}
 	return g.cp.RunCheckpoint()
 }
@@ -495,7 +503,8 @@ func (s *StoreDB) reopen(ctx context.Context) error {
 
 // Verify checks the reopened store against the ledger: every acknowledged
 // commit is present, the node count is the fixture's plus the acknowledged
-// commits plus the nodes of every registered External ledger, the logical
+// commits plus the nodes of every registered External ledger, the edge count
+// is the fixture's plus the edges of every External ledger, the logical
 // fingerprint equals the one taken before the close, and every External
 // ledger verifies the reopened graph.
 func (s *StoreDB) Verify() error {
@@ -514,12 +523,18 @@ func (s *StoreDB) Verify() error {
 		}
 	}
 	ext := s.externals()
-	var extNodes uint64
+	var extNodes, extEdges uint64
 	for _, e := range ext {
 		extNodes += e.Nodes()
+		extEdges += e.Edges()
 	}
 	if got, want := lg.LiveOrder(), s.base+acked+extNodes; got != want {
 		return fmt.Errorf("%w: recovered %d nodes, want %d (fixture %d + %d commits + %d external nodes)", ErrDurability, got, want, s.base, acked, extNodes)
+	}
+	// AdjList.Size reads the stored state, which is the committed state of a
+	// freshly recovered store with no writer.
+	if got, want := lg.AdjList().Size(), s.baseE+extEdges; got != want {
+		return fmt.Errorf("%w: recovered %d edges, want %d (fixture %d + %d external edges)", ErrDurability, got, want, s.baseE, extEdges)
 	}
 	logical, err := fixture.Logical(lg)
 	if err != nil {

@@ -185,6 +185,9 @@ func perfReport(o *CompareOptions, all []*procOut, results []procResult) *compar
 	}
 	_, notes := fixtureDiff(b, c)
 	rep.notes = append(rep.notes, notes...)
+	if note := variableNote(all); note != "" {
+		rep.notes = append(rep.notes, note)
+	}
 	if extra := extraKeys(b, c); len(extra) > 0 {
 		rep.notes = append(rep.notes, fmt.Sprintf("%d key(s) ran only in the candidate, first %#q", len(extra), extra[0]))
 	}
