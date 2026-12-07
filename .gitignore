@@ -29,6 +29,7 @@ mem.pprof
 # Benchmarks
 benchstat.txt
 *.bench
+!bench/perf/scripts/**/*.bench
 
 # Editor and OS detritus
 .DS_Store
