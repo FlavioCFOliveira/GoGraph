@@ -1,0 +1,32 @@
+# Index family (rmp #3244): build every index kind, run every seek against it
+# (each answer checked against a naive scan computed in setup), then the
+# IndexedWrite A/B: the same writes with and without index maintenance.
+seed = 20261207
+workers = sweep(w: 1, 8, 64, 256, 1024)
+scale = small
+---
+IndexOpen
+{ "Rounds"
+  IndexBuild(kind: "label")
+  IndexBuild(kind: "hash")
+  IndexBuild(kind: "btree")
+  IndexBuild(kind: "bsi")
+  IndexBuild(kind: "count")
+  IndexBuild(kind: "relprop")
+  IndexBuild(kind: "stats")
+  [ { "SeekEqHash" SeekEq(kind: "hash") > : 16 ] : ${workers}
+  [ { "SeekEqBTree" SeekEq(kind: "btree") > : 16 ] : ${workers}
+  [ { "SeekRangeBTree" SeekRange(kind: "btree") > : 16 ] : ${workers}
+  [ { "SeekRangeBSI" SeekRange(kind: "bsi") > : 16 ] : ${workers}
+  [ { "BSISum" BSISum > : 16 ] : ${workers}
+  [ { "LabelScan" LabelScan > : 2 ] : ${workers}
+  [ { "CountLookup" CountLookup > : 16 ] : ${workers}
+  [ { "RelPropSeek" RelPropSeek > : 16 ] : ${workers}
+  [ { "StatsEstimate" StatsEstimate > : 16 ] : ${workers}
+  [ { "IndexedWrite" IndexedWrite(indexes: true) > : 8 ] : ${workers}
+  IndexVerify
+  ResetInputs
+  [ { "UnindexedWrite" IndexedWrite(indexes: false) > : 8 ] : ${workers}
+  NewRound
+} : 5
+RepSumByName
