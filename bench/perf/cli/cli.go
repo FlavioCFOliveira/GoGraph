@@ -1,7 +1,9 @@
 // Package cli implements the gograph-bench command line: run, parse, list,
-// sample, compare and micro. cmd/gograph-bench is its thin main;
+// sample, compare, micro and publish. cmd/gograph-bench is its thin main;
 // bench/perf/perftest runs scripts through Main in-process. sample, compare
-// and micro drive child processes through bench/perf/sample.
+// and micro drive child processes through bench/perf/sample; publish turns a
+// sample directory of the mixed load-test script into a release section
+// through bench/perf/publish.
 //
 // Responsibility: load a script (with -set overrides), enforce the run rules
 // (a mandatory seed; graph data and artefacts in separate directories on
@@ -9,7 +11,8 @@
 // outcomes to exit codes. It measures nothing itself.
 //
 // Exit codes: 0 ok; 1 run failure (task error, verification mismatch, a
-// failed child process, processes of one side that did different work); 2
+// failed child process, processes of one side that did different work, a
+// sample directory publish cannot report, such as one missing a level); 2
 // usage, script or bind error; 3 base and candidate did different work
 // (compare, micro); 130 interrupted (the context was cancelled: records so
 // far are flushed and the stream ends with status "cancelled").
@@ -107,6 +110,7 @@ const usage = `usage:
                        [-base-set key=value]... [-cand-set key=value]... [-threshold P] <script.bench>
   gograph-bench micro -pkgs <patterns> [-bench re] [-n K] -data <dir> -out <dir> [-benchtime d]
                        [-base-src <dir> -cand-src <dir>] [-threshold P]
+  gograph-bench publish -samples <dir> -release vX.Y.Z -out <file.md> [-benchstat bin]
 `
 
 // Main runs the command line args (without the program name) and returns the
@@ -133,6 +137,8 @@ func Main(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		err = compareCmd(ctx, args[1:], stdout, stderr)
 	case "micro":
 		err = microCmd(ctx, args[1:], stdout, stderr)
+	case "publish":
+		err = publishCmd(ctx, args[1:], stdout, stderr)
 	default:
 		err = fmt.Errorf("%w: unknown command %q", ErrUsage, args[0])
 	}

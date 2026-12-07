@@ -1,0 +1,242 @@
+{
+  "script": "cmd/gograph-bench/testdata/publish/loadtest-mini.bench",
+  "script_sha256": "f3015081d8c46e8b038a87cb69b92c215bcb3bd6d9d460935a708595cc26e946",
+  "tree": "seed = 20261207\nscale = tiny\nfsync.latency = true\nfsync.seed = 3256\nworkers = sweep(w: 1, 8, 64, 256, 1024)\ndata.dir = /Volumes/GGRam/mini/p5\n---\n{ \"Level\"\n  ResetSystem(erase: false)\n  StoreDB\n  CypherMixedEngine(blocks: 2)\n  { \"Mixed\"\n    { \"Checkpoint\"\n      Checkpoint\n    > : 10m : 4/s &\n    [\n      {\n        { \"Read\"\n          CypherMixed(op: \"read\")\n        } : 9\n        { \"Write\"\n          CypherMixed(op: \"write\")\n        }\n      } : *\n    ] : ${workers}\n  }\n  StoreOpen\n  NewRound\n} : 5\nRepSumByNameRound\n",
+  "properties": [
+    {
+      "name": "seed",
+      "values": [
+        "20261207"
+      ],
+      "set": true
+    },
+    {
+      "name": "scale",
+      "values": [
+        "tiny"
+      ],
+      "set": true
+    },
+    {
+      "name": "fsync.latency",
+      "values": [
+        "true"
+      ],
+      "set": true
+    },
+    {
+      "name": "fsync.seed",
+      "values": [
+        "3256"
+      ],
+      "set": true
+    },
+    {
+      "name": "workers",
+      "column": "w",
+      "values": [
+        "1",
+        "8",
+        "64",
+        "256",
+        "1024"
+      ],
+      "set": true
+    },
+    {
+      "name": "data.dir",
+      "values": [
+        "/Volumes/GGRam/mini/p5"
+      ],
+      "set": true
+    },
+    {
+      "name": "analytics.iters",
+      "values": [
+        "1"
+      ],
+      "set": false
+    },
+    {
+      "name": "cypher.keys",
+      "values": [
+        "disjoint"
+      ],
+      "set": false
+    },
+    {
+      "name": "durability.fault.drop",
+      "values": [
+        "-1"
+      ],
+      "set": false
+    },
+    {
+      "name": "graphalytics.dir",
+      "values": [
+        ""
+      ],
+      "set": false
+    },
+    {
+      "name": "latency.every",
+      "values": [
+        "1"
+      ],
+      "set": false
+    },
+    {
+      "name": "lpgmvcc.fail.round",
+      "values": [
+        "-1"
+      ],
+      "set": false
+    },
+    {
+      "name": "metrics.backend",
+      "values": [
+        "noop"
+      ],
+      "set": false
+    },
+    {
+      "name": "parallel.max",
+      "values": [
+        "4096"
+      ],
+      "set": false
+    },
+    {
+      "name": "paths.iters",
+      "values": [
+        "1"
+      ],
+      "set": false
+    },
+    {
+      "name": "records.max",
+      "values": [
+        "1000000"
+      ],
+      "set": false
+    },
+    {
+      "name": "selftest.fail.round",
+      "values": [
+        "-1"
+      ],
+      "set": false
+    },
+    {
+      "name": "selftest.fail.worker",
+      "values": [
+        "-1"
+      ],
+      "set": false
+    },
+    {
+      "name": "structure.iters",
+      "values": [
+        "1"
+      ],
+      "set": false
+    },
+    {
+      "name": "tier2.iters",
+      "values": [
+        "1"
+      ],
+      "set": false
+    }
+  ],
+  "commit": "c871d08fde19a852306a151e56f5fa5358277e2b",
+  "dirty": true,
+  "go_version": "go1.27.4",
+  "goos": "darwin",
+  "goarch": "arm64",
+  "gomaxprocs": 10,
+  "num_cpu": 10,
+  "core_classes": {
+    "performance": 4,
+    "efficiency": 6
+  },
+  "gogc": "100",
+  "gomemlimit": 9223372036854775807,
+  "data_dir": {
+    "path": "/Volumes/GGRam/mini/p5",
+    "mount_point": "/Volumes/GGRam",
+    "fs_type": "apfs",
+    "fsid": "100001c:1a"
+  },
+  "out_dir": {
+    "path": "/Volumes/DataAUX/mini/p5",
+    "mount_point": "/Volumes/DataAUX",
+    "fs_type": "apfs",
+    "fsid": "100001b:1a"
+  },
+  "fsync_latency": "fsync.latency=true fsync.seed=3256",
+  "fixtures": {
+    "ldbc-n200-d4-s20261207": {
+      "key": "ldbc-n200-d4-s20261207",
+      "logical": "230085099660828744",
+      "files": [
+        {
+          "name": "snapshot/csr.bin",
+          "size": 37019,
+          "sha256": "a37c1c64ba4c29c24db60a8ba0595cf53d47cfb6d4e102aa0b65f8b561319f83"
+        },
+        {
+          "name": "snapshot/edgehandles.bin",
+          "size": 3438,
+          "sha256": "5516d17d451ddfb7a5013937295695715e504c98d5a37d7d61cc6630a4c4e06d"
+        },
+        {
+          "name": "snapshot/labels.bin",
+          "size": 2666,
+          "sha256": "c241e4899208c9c84364a75f4d2153c08532923589169e05cd3dc9e6bc9a28a9"
+        },
+        {
+          "name": "snapshot/manifest.json",
+          "size": 725,
+          "sha256": "b28cae7eedfab7d2322e8fc64f27aa6450cd8e9d2b16a052723ff46247ba0280"
+        },
+        {
+          "name": "snapshot/mapper.bin",
+          "size": 4586,
+          "sha256": "3f77019fab3d310c9168d26af19b2182a6b58bdaccfdeb10cec5479e063ce2b5"
+        },
+        {
+          "name": "snapshot/nodeids.bin",
+          "size": 2056,
+          "sha256": "a43759309c9423a63afe637961fbaf4a09659b1ba98c7925227b083b14c43818"
+        },
+        {
+          "name": "snapshot/properties.bin",
+          "size": 14320,
+          "sha256": "fb7f62c2b33c763a19c4da8fcbfe261e20f52dabdbb36a360b842fd57f88b4e4"
+        }
+      ],
+      "shards": 256
+    }
+  },
+  "annotations": {
+    "durability.notice": "RAM-drive medium: figures measure the code path; no production durability or fsync conclusion may be drawn",
+    "durability.r0.disk-bytes": 67810,
+    "durability.r0.wal-bytes": 1860,
+    "durability.r1.disk-bytes": 67810,
+    "durability.r1.wal-bytes": 1860,
+    "durability.r2.disk-bytes": 67810,
+    "durability.r2.wal-bytes": 1860,
+    "durability.r3.disk-bytes": 67810,
+    "durability.r3.wal-bytes": 1860,
+    "durability.r4.disk-bytes": 67810,
+    "durability.r4.wal-bytes": 1860
+  },
+  "load_avg": [
+    2.5146484375,
+    4.53515625,
+    5.33837890625
+  ],
+  "started": "2026-12-07T10:52:24.494228Z",
+  "status": "ok"
+}
