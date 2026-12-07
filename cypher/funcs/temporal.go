@@ -430,7 +430,15 @@ func localDateTimeFromMap(m expr.MapValue) (expr.Value, error) {
 // "timezone" override, the wall-clock is shifted so the instant is
 // preserved (timezone conversion). Explicit hour/minute keys on the
 // override map still win over the shift.
+//
+// A map carrying "epochSeconds" or "epochMillis" is built by
+// [dateTimeFromEpochMap].
 func dateTimeFromMap(m expr.MapValue) (expr.Value, error) {
+	_, hasEpochSec := m["epochSeconds"]
+	_, hasEpochMs := m["epochMillis"]
+	if hasEpochSec || hasEpochMs {
+		return dateTimeFromEpochMap(m)
+	}
 	dv, err := dateFromMap(m)
 	if err != nil {
 		return expr.Null, nil //nolint:nilerr
@@ -459,6 +467,72 @@ func dateTimeFromMap(m expr.MapValue) (expr.Value, error) {
 		}
 	}
 	return expr.NewDateTime(d.Year, d.Month, d.Day, h, mn, s, ns, loc), nil
+}
+
+// dateTimeFromEpochMap builds a DateTimeValue from a component map that
+// selects its instant with "epochSeconds" or "epochMillis", per the
+// openCypher temporal CIP (CIP2015-08-06-date-time, "Creating temporal
+// instant values from timestamps"): the epoch value is an Integer offset
+// from 1970-01-01T00:00:00Z, and the result carries the "timezone" key's
+// zone, or UTC when it is absent.
+//
+// The epoch key is a selector, as "datetime" is: the instant, rendered in
+// the target zone, becomes the {datetime: …} base, so every other
+// component key overrides the base's wall clock exactly as it does for a
+// datetime base, and millisecond / microsecond / nanosecond replace the
+// fraction of the second (so epochSeconds plus nanosecond is the epoch plus
+// that many nanoseconds). This, the conflicts and the Integer requirement
+// follow the Neo4j DateTimeValue builder, the CIP being silent on them.
+//
+// It returns ArgumentError when both epoch keys are present, when an epoch
+// key is combined with "datetime", "date" or "time", or when the epoch value
+// is neither an Integer nor null. A null epoch value yields NULL.
+func dateTimeFromEpochMap(m expr.MapValue) (expr.Value, error) {
+	secV, hasSec := m["epochSeconds"]
+	msV, hasMs := m["epochMillis"]
+	if hasSec && hasMs {
+		return nil, epochArgError("epochSeconds cannot be combined with epochMillis")
+	}
+	key, v := "epochMillis", msV
+	if hasSec {
+		key, v = "epochSeconds", secV
+	}
+	for _, sel := range [...]string{"datetime", "date", "time"} {
+		if _, ok := m[sel]; ok {
+			return nil, epochArgError("%s cannot be combined with %s", key, sel)
+		}
+	}
+	if expr.IsNull(v) {
+		return expr.Null, nil
+	}
+	n, ok := v.(expr.IntegerValue)
+	if !ok {
+		return nil, epochArgError("%s must be an Integer, got %s", key, v.Kind())
+	}
+	var instant time.Time
+	if hasSec {
+		instant = time.Unix(int64(n), 0)
+	} else {
+		instant = time.UnixMilli(int64(n))
+	}
+	// zoneFromMap yields UTC when "timezone" is absent: the map carries no
+	// time/datetime base, which the conflict check above guarantees.
+	based := make(expr.MapValue, len(m))
+	for k, cv := range m {
+		switch k {
+		case "epochSeconds", "epochMillis", "timezone":
+			continue
+		}
+		based[k] = cv
+	}
+	based["datetime"] = expr.DateTimeValue{T: instant.In(zoneFromMap(m))}
+	return dateTimeFromMap(based)
+}
+
+// epochArgError is the ArgumentError datetime() raises for an invalid
+// epoch component map.
+func epochArgError(format string, a ...any) error {
+	return &expr.EvalError{Msg: "ArgumentError: InvalidArgumentValue: datetime(): " + fmt.Sprintf(format, a...)}
 }
 
 // baseOffsetFromMap returns the offset (seconds east of UTC) of the
