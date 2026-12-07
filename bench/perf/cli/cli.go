@@ -1,15 +1,18 @@
-// Package cli implements the gograph-bench command line: run, parse and list.
-// cmd/gograph-bench is its thin main; bench/perf/perftest runs scripts
-// through Main in-process.
+// Package cli implements the gograph-bench command line: run, parse, list,
+// sample, compare and micro. cmd/gograph-bench is its thin main;
+// bench/perf/perftest runs scripts through Main in-process. sample, compare
+// and micro drive child processes through bench/perf/sample.
 //
 // Responsibility: load a script (with -set overrides), enforce the run rules
 // (a mandatory seed; graph data and artefacts in separate directories on
 // separate mounts), assemble the registry from every task family, and map
 // outcomes to exit codes. It measures nothing itself.
 //
-// Exit codes: 0 ok; 1 run failure (task error, verification mismatch); 2
-// usage, script or bind error; 130 interrupted (the context was cancelled:
-// records so far are flushed and the stream ends with status "cancelled").
+// Exit codes: 0 ok; 1 run failure (task error, verification mismatch, a
+// failed child process, processes of one side that did different work); 2
+// usage, script or bind error; 3 base and candidate did different work
+// (compare, micro); 130 interrupted (the context was cancelled: records so
+// far are flushed and the stream ends with status "cancelled").
 //
 // Concurrency: Main and every exported function are safe for concurrent use;
 // they share no state.
@@ -29,8 +32,24 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf"
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf/report"
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/sample"
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf/script"
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/tasks/analytics"
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/tasks/durability"
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/tasks/execution"
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/tasks/frontend"
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/tasks/graphcore"
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/tasks/indexes"
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/tasks/interchange"
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/tasks/lpgmvcc"
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/tasks/observability"
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/tasks/observatory"
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/tasks/paths"
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/tasks/quality"
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf/tasks/selftest"
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/tasks/structure"
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/tasks/tier2"
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/tasks/wire"
 )
 
 // Exit codes.
@@ -38,6 +57,7 @@ const (
 	ExitOK          = 0
 	ExitFailure     = 1
 	ExitUsage       = 2
+	ExitMismatch    = 3
 	ExitInterrupted = 130
 )
 
@@ -47,10 +67,28 @@ var ErrUsage = errors.New("usage")
 // NewRegistry assembles the registry from every task family's Register.
 func NewRegistry() (*perf.Registry, error) {
 	reg := perf.NewRegistry()
+	// One set of durability state keys: the execution family's mixed load
+	// test reuses the durability StoreDB, Checkpoint and StoreOpen state.
+	storeKeys := durability.NewKeys()
 	for _, register := range []func(*perf.Registry) error{
 		report.Register,
 		fixture.Register,
 		selftest.Register,
+		func(r *perf.Registry) error { return execution.RegisterWith(r, storeKeys) },
+		frontend.Register,
+		graphcore.Register,
+		paths.Register,
+		structure.Register,
+		analytics.Register,
+		tier2.Register,
+		lpgmvcc.Register,
+		indexes.Register,
+		interchange.Register,
+		func(r *perf.Registry) error { return durability.RegisterWith(r, storeKeys) },
+		observatory.Register,
+		observability.Register,
+		wire.Register,
+		quality.Register,
 	} {
 		if err := register(reg); err != nil {
 			return nil, err
@@ -63,6 +101,12 @@ const usage = `usage:
   gograph-bench run -data <dir> -out <dir> [-set key=value]... <script.bench>
   gograph-bench parse [-set key=value]... <script.bench>
   gograph-bench list [-markdown]
+  gograph-bench sample [-n K] -data <dir> -out <dir> [-set key=value]... [-proc-set i:key=value]...
+                       [-gomaxprocs N] [-gogc V] [-gomemlimit V] [-benchstat bin] <script.bench>
+  gograph-bench compare -base <bin> -cand <bin> [-n K] -data <dir> -out <dir> [-set key=value]...
+                       [-base-set key=value]... [-cand-set key=value]... [-threshold P] <script.bench>
+  gograph-bench micro -pkgs <patterns> [-bench re] [-n K] -data <dir> -out <dir> [-benchtime d]
+                       [-base-src <dir> -cand-src <dir>] [-threshold P]
 `
 
 // Main runs the command line args (without the program name) and returns the
@@ -83,6 +127,12 @@ func Main(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		err = parseCmd(args[1:], stdout, stderr)
 	case "list":
 		err = listCmd(args[1:], stdout, stderr)
+	case "sample":
+		err = sampleCmd(ctx, args[1:], stdout, stderr)
+	case "compare":
+		err = compareCmd(ctx, args[1:], stdout, stderr)
+	case "micro":
+		err = microCmd(ctx, args[1:], stdout, stderr)
 	default:
 		err = fmt.Errorf("%w: unknown command %q", ErrUsage, args[0])
 	}
@@ -98,6 +148,9 @@ func Main(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	case ctx.Err() != nil:
 		say("gograph-bench: interrupted: %v\n", err)
 		return ExitInterrupted
+	case errors.Is(err, sample.ErrNotComparable):
+		say("gograph-bench: %v\n", err)
+		return ExitMismatch
 	default:
 		say("gograph-bench: %v\n", err)
 		return ExitFailure
@@ -180,7 +233,7 @@ func within(dir, path string) bool {
 // is not inside -data, and they do not share a mount.
 func checkDirs(data, out string) (string, string, error) {
 	if data == "" || out == "" {
-		return "", "", fmt.Errorf("%w: run: -data and -out are mandatory; usage: see below", ErrUsage)
+		return "", "", fmt.Errorf("%w: -data and -out are mandatory; usage: see below", ErrUsage)
 	}
 	data, err := filepath.EvalSymlinks(data)
 	if err != nil {
@@ -321,9 +374,11 @@ func listCmd(args []string, stdout, stderr io.Writer) error {
 		}
 		return strings.Join(out, ", ")
 	}
+	types := reg.Types()
 	if *md {
 		b.WriteString("| Task | Unit | Parameters | Packages |\n|---|---|---|---|\n")
-		for _, t := range reg.Types() {
+		for i := range types {
+			t := &types[i]
 			fmt.Fprintf(&b, "| `%s` | %s | %s | %s |\n", t.Name, t.Unit, params(t.Params), strings.Join(t.Packages, ", "))
 		}
 		b.WriteString("\n| Property | Kind | Default | Description |\n|---|---|---|---|\n")
@@ -332,7 +387,8 @@ func listCmd(args []string, stdout, stderr io.Writer) error {
 		}
 	} else {
 		b.WriteString("Tasks:\n")
-		for _, t := range reg.Types() {
+		for i := range types {
+			t := &types[i]
 			fmt.Fprintf(&b, "  %-20s %-8s %s\n", t.Name, t.Unit, params(t.Params))
 		}
 		b.WriteString("Controls:\n  NewRound, ResetInputs, ResetSystem(erase: bool), ClearStats\nProperties:\n")
