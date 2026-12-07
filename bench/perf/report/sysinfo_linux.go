@@ -1,0 +1,44 @@
+//go:build linux
+
+package report
+
+import (
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+
+	"golang.org/x/sys/unix"
+)
+
+// statMount reports the filesystem type magic and id; Linux statfs(2) does
+// not report the mount point.
+func statMount(m *Mount) {
+	var st unix.Statfs_t
+	if err := unix.Statfs(m.Path, &st); err != nil {
+		return
+	}
+	m.FSType = fmt.Sprintf("0x%x", st.Type)
+	m.FSID = fmt.Sprintf("%x:%x", st.Fsid.Val[0], st.Fsid.Val[1])
+}
+
+// coreClasses is unknown on Linux.
+func coreClasses() CoreClasses { return CoreClasses{} }
+
+func loadAvg() []float64 {
+	b, err := os.ReadFile("/proc/loadavg")
+	if err != nil {
+		return nil
+	}
+	f := strings.Fields(string(b))
+	if len(f) < 3 {
+		return nil
+	}
+	out := make([]float64, 3)
+	for i := range out {
+		if out[i], err = strconv.ParseFloat(f[i], 64); err != nil {
+			return nil
+		}
+	}
+	return out
+}

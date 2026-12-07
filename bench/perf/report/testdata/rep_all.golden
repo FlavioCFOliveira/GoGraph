@@ -1,0 +1,16 @@
+------------> RepAll (12 rows from 12 records)
+     Operation  round  runs  count             rate        wall rate  mean   min   max  stddev      p50    p99   p999  max lat  B/op  allocs/op  overlap  w
+          Load      0     1   1000   100000.0 doc/s   100000.0 doc/s  10ms  10ms  10ms      0s  7.007µs  120µs  120µs    120µs   4.1        0.0      0.0  4
+         Par_4      0     1     40  10000.0 query/s  10000.0 query/s   4ms   4ms   4ms      0s      4ms    4ms    4ms      4ms   0.0        0.0      0.0  4
+  Par_4/Search      0     1     10  10000.0 query/s   2500.0 query/s   1ms   1ms   1ms      0s      1ms    1ms    1ms      1ms  51.2        0.4      3.0  4
+  Par_4/Search      0     1     10   5000.0 query/s   2500.0 query/s   2ms   2ms   2ms      0s      2ms    2ms    2ms      2ms  51.2        0.4      3.0  4
+  Par_4/Search      0     1     10   3333.3 query/s   2500.0 query/s   3ms   3ms   3ms      0s      3ms    3ms    3ms      3ms  51.2        0.4      3.0  4
+  Par_4/Search      0     1     10   2500.0 query/s   2500.0 query/s   4ms   4ms   4ms      0s      4ms    4ms    4ms      4ms  51.2        0.4      3.0  4
+          Load      1     1   1000    50000.0 doc/s    50000.0 doc/s  20ms  20ms  20ms      0s  7.007µs  120µs  120µs    120µs   8.2        0.0      0.0  8
+         Par_4      1     1     40   5000.0 query/s   5000.0 query/s   8ms   8ms   8ms      0s      8ms    8ms    8ms      8ms   0.0        0.0      0.0  8
+  Par_4/Search      1     1     10   5000.0 query/s   1250.0 query/s   2ms   2ms   2ms      0s      2ms    2ms    2ms      2ms  51.2        0.4      3.0  8
+  Par_4/Search      1     1     10   2500.0 query/s   1250.0 query/s   4ms   4ms   4ms      0s      4ms    4ms    4ms      4ms  51.2        0.4      3.0  8
+  Par_4/Search      1     1     10   1666.7 query/s   1250.0 query/s   6ms   6ms   6ms      0s      6ms    6ms    6ms      6ms  51.2        0.4      3.0  8
+  Par_4/Search      1     1     10   1250.0 query/s   1250.0 query/s   8ms   8ms   8ms      0s      8ms    8ms    8ms      8ms  51.2        0.4      3.0  8
+note: B/op and allocs/op are runtime/metrics /gc/heap/allocs deltas, which publish small allocations per cached span: exact over windows much larger than a span, near zero for a few small allocations (stats.RuntimeSample).
+
