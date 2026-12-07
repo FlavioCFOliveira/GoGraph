@@ -2,6 +2,7 @@ package contention
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/FlavioCFOliveira/GoGraph/bolt/proto"
@@ -353,7 +354,11 @@ func boltClient(
 			return nil, fmt.Errorf("dial: %w", err)
 		}
 		if err := c.Connect(ctx); err != nil {
-			return nil, fmt.Errorf("connect: %w", err)
+			// Close the failed client: the server may already hold a
+			// connection slot for it, and the next op dials afresh, so an
+			// unclosed client leaks one slot per failure until the harness,
+			// not the module, exhausts the server's connection cap.
+			return nil, fmt.Errorf("connect: %w", errors.Join(err, c.Close()))
 		}
 		*slot = c
 	}

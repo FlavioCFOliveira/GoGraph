@@ -508,21 +508,11 @@ func serviceWorkloads() []Workload {
 				}
 				clients := newPerWorker[*sim.WireClient]()
 				op := func(ctx context.Context, worker, _ int) (Out, error) {
-					slot, err := clients.get(worker)
+					c, err := boltClient(ctx, clients, srv, worker)
 					if err != nil {
 						return Out{}, err
 					}
-					if *slot == nil {
-						c, err := srv.Dial()
-						if err != nil {
-							return Out{}, fmt.Errorf("dial: %w", err)
-						}
-						if err := c.Connect(ctx); err != nil {
-							return Out{}, fmt.Errorf("connect: %w", err)
-						}
-						*slot = c
-					}
-					return boltRead(*slot, "MATCH (n) RETURN count(n)")
+					return boltRead(c, "MATCH (n) RETURN count(n)")
 				}
 				teardown := func() error {
 					clients.each(func(c **sim.WireClient) {
