@@ -1,0 +1,20 @@
+# Cypher EXPLAIN, PROFILE, built-in function and procedure, and graph/query
+# family (rmp #3251). Functions and procedures are checked against
+# builtins.golden; every FluentQuery result against its Cypher equivalent.
+seed = 20261207
+scale = tiny
+workers = sweep(w: 1, 8)
+---
+ResetSystem(erase: true)
+CypherEngine
+{ "Level"
+  CypherQueries(golden: "", reps: 2)
+  { "Explain" [ { CypherExplain } : * ] : ${workers} }
+  ResetInputs
+  { "Profile" [ { CypherProfile } : * ] : ${workers} }
+  { "Functions" [ CypherFunction(fn: "abs") CypherFunction(fn: "coalesce") CypherFunction(fn: "reverse") CypherFunction(fn: "round") CypherFunction(fn: "sign") CypherFunction(fn: "size") CypherFunction(fn: "sqrt") CypherFunction(fn: "substring") CypherFunction(fn: "toString") CypherFunction(fn: "toUpper") ] : ${workers} }
+  { "Procedures" [ CypherProcedure(proc: "db.labels") CypherProcedure(proc: "db.relationshipTypes") CypherProcedure(proc: "db.propertyKeys") CypherProcedure(proc: "db.indexes") CypherProcedure(proc: "db.constraints") CypherProcedure(proc: "db.schema.visualization") ] : ${workers} }
+  { "Fluent" [ FluentQuery(shape: "ic2") FluentQuery(shape: "ic7") FluentQuery(shape: "ic11") ] : ${workers} }
+  NewRound
+} : 2
+RepSumByNameRound

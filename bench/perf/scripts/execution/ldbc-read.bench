@@ -1,0 +1,19 @@
+# Cypher read family (rmp #3240): the LDBC-shaped read queries at the
+# published concurrency levels. Every level runs each query `reps` times in
+# total, once as warm-up ("Warm") and once measured ("Q"); every execution's
+# rows and digest are checked against ldbc-read.golden. The plan cache and the
+# CSR pair cache are on (production behaviour) and declared in the run header.
+seed = 20261207
+scale = tiny
+workers = sweep(w: 1, 8, 64, 256, 1024)
+---
+ResetSystem(erase: true)
+CypherEngine(plancache: "warm", csrpaircache: "on")
+{ "Level"
+  CypherQueries
+  { "Warm" [ { CypherQuery } : * ] : ${workers} }
+  ResetInputs
+  { "Q" [ { CypherQuery } : * ] : ${workers} }
+  NewRound
+} : 5
+RepSumByPrefRound(prefix: "Q")
