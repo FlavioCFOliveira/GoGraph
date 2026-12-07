@@ -1,0 +1,14 @@
+# Bolt family (rmp #3254): PackStream encode and decode of a seeded value mix
+# (scalars, bytes, lists, maps, nodes, relationships, paths, temporals), and
+# Bolt chunked framing. Every execution is verified outside the timed region.
+seed = 20261207
+scale = small
+---
+{ "Rounds"
+  { "Encode" PackStreamEncode } : 20
+  { "Decode" PackStreamDecode } : 20
+  { "Chunk" ProtoChunk } : 20
+  { "Dechunk" ProtoDechunk } : 20
+  NewRound
+} : 3
+RepSumByNameRound
