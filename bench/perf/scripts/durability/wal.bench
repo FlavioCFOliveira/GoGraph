@@ -1,0 +1,17 @@
+# Durability family (rmp #3252): raw WAL appends (store/wal). CPU and
+# allocation script: fsync latency off. RAM-drive medium: no production fsync
+# conclusion.
+seed = 20261207
+scale = small
+fsync.latency = false
+---
+{ "Rounds"
+  ResetSystem(erase: true)
+  WALOpen
+  { "AppendBuffered" WALAppend(bytes: 256, sync: false) } : 2000
+  { "AppendLarge" WALAppend(bytes: 65536, sync: false) } : 100
+  { "AppendSync" WALAppend(bytes: 256, sync: true) > : 200
+  DiskUsage
+  NewRound
+} : 3
+RepSumByNameRound

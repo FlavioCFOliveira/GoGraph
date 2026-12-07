@@ -1,0 +1,18 @@
+# Durability family (rmp #3252): recovery replay of a WAL of M committed
+# transactions (store/recovery), and store open. CPU and allocation script:
+# fsync latency off. RAM-drive medium: no production durability conclusion.
+seed = 20261207
+scale = small
+fsync.latency = false
+---
+{ "Rounds"
+  ResetSystem(erase: true)
+  RecoveryLog(ops: 4)
+  { "Replay" Recovery } : 5
+  StoreDB
+  { "Commit" TxCommit(ops: 4) } : 100
+  { "Open" StoreOpen } : 3
+  DiskUsage
+  NewRound
+} : 3
+RepSumByNameRound
