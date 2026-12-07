@@ -6,8 +6,12 @@ per-scanned-entity allocation cost, so no benchmark in the guard set operated
 above roughly 1 000 nodes — the 2026-07-02 production-readiness audit
 (finding P3) flagged this as a coverage gap, since the audit's own
 100 000-node ad hoc profiling harness (findings P1 and P2) had no permanent
-regression gate. `bench/cypher_scale` closes that gap: three benchmarks,
-each running against a shared 120 000-node graph.
+regression gate. `bench/cypher_scale` closes that gap: seven benchmarks, each
+running against a shared 120 000-node graph. This page reports the three
+read shapes of the original gate (`CountAllPersons`, `FilterProject`,
+`Expand1Hop`); the package also holds `ReturnWholeNode`,
+`ReturnWholeNodeLimited`, `Expand1HopSelective_Warm` and
+`Expand1HopSelective_Cold`, which are not baselined here.
 
 ## Environment
 
