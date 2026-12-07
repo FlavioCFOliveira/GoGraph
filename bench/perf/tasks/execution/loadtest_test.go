@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -15,12 +16,18 @@ import (
 
 const loadtestScript = "../../scripts/mixed/loadtest.bench"
 
-// Shape of the shipped load test: levels, blocks per level, reads per block.
+// Shape of the shipped load test: levels, and reads per block.
 const (
 	loadtestLevels = 5
-	loadtestBlocks = 1024
 	loadtestReads  = 9
 )
+
+// shortBlocks is the blocks per level of the short-layer load test. Every
+// published level keeps its width; 128 blocks still give each width-64 worker
+// two blocks (the Index+Width stride) and leave 128 writers concurrent with
+// the background checkpoint at widths 256 and 1024. The shipped 1024 blocks
+// run in the soak layer (TestLoadTestScriptFull).
+const shortBlocks = 128
 
 // mixedOps returns the Read/CypherMixed and Write/CypherMixed records of a
 // run, keyed by kind, in perftest work order (path, round, worker, then each
@@ -58,26 +65,43 @@ func perRound(recs []perftest.Record) map[int]int {
 	return n
 }
 
-// TestLoadTestScript runs the shipped load test twice at scale tiny with the
-// seeded fsync latency on. Every run verifies each read against
-// loadtest.golden and ends every level with StoreOpen's reopen check (a
-// failure exits non-zero, failing perftest.Run). Every level executes 9216
-// reads and 1024 writes, and the read and write records (counts and digests,
-// per worker) are identical across the two runs. The background checkpoint
-// count varies and is only reported.
+// TestLoadTestScript runs the shipped load test, with CypherMixedEngine cut
+// to shortBlocks blocks per level, twice at scale tiny with the seeded fsync
+// latency on; see checkLoadTest for what it proves.
 func TestLoadTestScript(t *testing.T) {
 	t.Parallel()
+	body := mustRead(t, loadtestScript)
+	edited := strings.Replace(body, "  CypherMixedEngine\n", "  CypherMixedEngine(blocks: "+strconv.Itoa(shortBlocks)+")\n", 1)
+	if edited == body {
+		t.Fatal("loadtest.bench has no bare CypherMixedEngine line to cut to shortBlocks")
+	}
+	script := filepath.Join(testbin.TempDir(t), "loadtest.bench")
+	if err := os.WriteFile(script, []byte(edited), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	checkLoadTest(t, script, shortBlocks)
+}
+
+// checkLoadTest runs script twice at scale tiny. Every run verifies each read
+// against loadtest.golden and ends every level with StoreOpen's reopen check
+// (a failure exits non-zero, failing perftest.Run). Every one of the
+// loadtestLevels levels executes blocks*loadtestReads reads and blocks writes,
+// and the read and write records (counts and digests, per worker) are
+// identical across the two runs. The background checkpoint count varies and
+// is only reported.
+func checkLoadTest(t *testing.T, script string, blocks int) {
+	t.Helper()
 	// The two runs execute concurrently: the width-1 level is serial, so
-	// overlapping the runs keeps the package inside its time budget. Each
-	// run's own work is unchanged (the records compared are per worker).
-	// Records are read inside each subtest: its output directory is removed
-	// when the subtest ends.
+	// overlapping the runs halves the wall time. Each run's own work is
+	// unchanged (the records compared are per worker). Records are read
+	// inside each subtest: its output directory is removed when the subtest
+	// ends.
 	var ops [2]map[string][]perftest.Record
 	t.Run("runs", func(t *testing.T) {
 		for i := range ops {
 			t.Run(string(rune('A'+i)), func(t *testing.T) {
 				t.Parallel()
-				ops[i] = mixedOps(t, perftest.Run(t, loadtestScript, "scale=tiny"))
+				ops[i] = mixedOps(t, perftest.Run(t, script, "scale=tiny"))
 			})
 		}
 	})
@@ -85,7 +109,7 @@ func TestLoadTestScript(t *testing.T) {
 		return
 	}
 	a, b := ops[0], ops[1]
-	want := map[string]int{"Read": loadtestBlocks * loadtestReads, "Write": loadtestBlocks, "StoreOpen": 1}
+	want := map[string]int{"Read": blocks * loadtestReads, "Write": blocks, "StoreOpen": 1}
 	for kind, n := range want {
 		for _, ops := range []map[string][]perftest.Record{a, b} {
 			got := perRound(ops[kind])
