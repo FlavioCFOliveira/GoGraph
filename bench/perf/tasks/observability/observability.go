@@ -1,0 +1,267 @@
+// Package observability is the observability task family of the benchmark
+// framework (rmp #3255): what metrics cost on hot paths, comparing the no-op
+// backend with the Prometheus backend, and what rendering the Prometheus
+// exposition costs.
+//
+// Responsibility: install the process metrics backend a run's header names,
+// measure the exposition render, run the bench/contention metrics-emit
+// workload under that backend, and verify the exported counters against the
+// work the run recorded. It does not run Cypher itself: the Cypher read tasks
+// of bench/perf/tasks/execution (rmp #3240) run unchanged under the installed
+// backend.
+//
+// The backend is process-global (internal/metrics holds exactly one), so the
+// variants are compared process against process (Lucene study §11 #10, #19:
+// /Volumes/DataAUX/refs/lucene-benchmark-study.md): the header property
+// metrics.backend selects one backend for the whole run, and a variant is a
+// separate run (gograph-bench run -set metrics.backend=prometheus). No task
+// takes a backend parameter, so a script body cannot switch it: such a
+// parameter is an unknown parameter at bind time.
+//
+// Task types:
+//
+//   - MetricsBackend (Serial) installs the header's backend before any
+//     measured task, records it in the run header, and restores the no-op
+//     backend when the state closes. It fails when metrics.backend is a
+//     sweep or names no known backend.
+//   - MetricsScrape renders the Prometheus registry's HTTP handler exposition
+//     into a discarding writer; it needs metrics.backend = prometheus.
+//   - MetricsEmitFixture (Serial) and MetricsEmitOp run the bench/contention
+//     metrics-emit workload (rmp #3253) under the header's backend.
+//   - MetricsMark and MetricsCheck (Serial) verify that the delta of named
+//     counters equals the number of records of a named task since the mark,
+//     for example cypher.plan_cache.hits + cypher.plan_cache.misses against
+//     executed CypherQuery statements. Under noop they verify nothing.
+//
+// Concurrency: task instances are per worker (perf.Task). The backend state
+// is safe for concurrent use: its registry is (internal/metrics/prometheus
+// Registry), and its marks are guarded by a mutex. MetricsScrape instances own
+// their writer and request.
+package observability
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf"
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/report"
+	"github.com/FlavioCFOliveira/GoGraph/metrics"
+)
+
+// PropBackend is the header property that selects the process metrics
+// backend: BackendNoop or BackendPrometheus.
+const PropBackend = "metrics.backend"
+
+// Backend names, the values of PropBackend.
+const (
+	BackendNoop       = "noop"
+	BackendPrometheus = "prometheus"
+)
+
+// Sentinel errors.
+var (
+	// ErrNoBackend is returned by a task run before MetricsBackend.
+	ErrNoBackend = errors.New("observability: no MetricsBackend state; run MetricsBackend first")
+	// ErrNoRegistry is returned by MetricsScrape under the no-op backend,
+	// which has no exposition to render.
+	ErrNoRegistry = errors.New("observability: metrics.backend is noop; this task needs prometheus")
+	// ErrMismatch wraps every verification failure.
+	ErrMismatch = errors.New("observability: verification failed")
+)
+
+// packages are the GoGraph packages the family exercises.
+var packages = []string{"metrics", "internal/metrics", "internal/metrics/prometheus"}
+
+// mark is a counter-sum snapshot and the number of records the sink held when
+// it was taken.
+type mark struct {
+	value   uint64
+	records int
+}
+
+// backendState is the MetricsBackend run state: the installed backend and the
+// verification marks.
+//
+// Concurrency: name and reg are immutable; marks is guarded by mu.
+type backendState struct {
+	name string
+	reg  *metrics.Registry // nil under the no-op backend
+
+	mu    sync.Mutex
+	marks map[string]mark
+}
+
+// install makes s's backend the process backend. A nil registry installs the
+// no-op default; it is never passed as a typed nil interface.
+func (s *backendState) install() {
+	if s.reg == nil {
+		metrics.SetBackend(nil)
+		return
+	}
+	metrics.SetBackend(s.reg)
+}
+
+// Close restores the no-op backend.
+func (s *backendState) Close() error {
+	metrics.SetBackend(nil)
+	return nil
+}
+
+// keys are the run-state keys of the family; Register creates them, so two
+// registries never share state.
+type keys struct {
+	backend perf.StateKey[*backendState]
+	emit    perf.StateKey[*emitState]
+}
+
+func (k keys) state(rc *perf.RunContext) (*backendState, error) {
+	s, ok := k.backend.Get(rc)
+	if !ok {
+		return nil, ErrNoBackend
+	}
+	return s, nil
+}
+
+// Register declares metrics.backend and the family's task types in reg.
+func Register(reg *perf.Registry) error {
+	k := keys{
+		backend: perf.NewStateKey[*backendState]("observability.backend"),
+		emit:    perf.NewStateKey[*emitState]("observability.emit"),
+	}
+	verifyParams := []perf.ParamSpec{
+		{Name: "counters", Kind: perf.KindString, Required: true, Doc: "comma-separated counter names, summed"},
+		{Name: "task", Kind: perf.KindString, Required: true, Doc: "task type whose records the counter delta must equal"},
+	}
+	return errors.Join(
+		reg.RegisterProperty(perf.ParamSpec{Name: PropBackend, Kind: perf.KindString, Default: BackendNoop,
+			Doc: "process metrics backend, header only, one per run: noop or prometheus"}),
+		reg.Register(&perf.TaskType{
+			Name: "MetricsBackend", Unit: "backend", Packages: packages, Serial: true,
+			New: func(perf.Params) (perf.Task, error) { return newBackendTask(k), nil },
+		}),
+		reg.Register(&perf.TaskType{
+			Name: "MetricsScrape", Unit: "scrape", Packages: packages,
+			New: func(perf.Params) (perf.Task, error) { return newScrapeTask(k), nil },
+		}),
+		reg.Register(&perf.TaskType{
+			Name: "MetricsEmitFixture", Unit: "fixture", Packages: append([]string{"bench/contention"}, packages...), Serial: true,
+			New: func(perf.Params) (perf.Task, error) { return newEmitFixtureTask(k), nil },
+		}),
+		reg.Register(&perf.TaskType{
+			Name: "MetricsEmitOp", Unit: "ops", Packages: append([]string{"bench/contention"}, packages...),
+			New: func(perf.Params) (perf.Task, error) { return newEmitOpTask(k), nil },
+		}),
+		reg.Register(&perf.TaskType{
+			Name: "MetricsMark", Unit: "mark", Packages: packages, Serial: true, Params: verifyParams,
+			Check: checkVerify,
+			New:   func(p perf.Params) (perf.Task, error) { return newVerifyTask(k, p, false) },
+		}),
+		reg.Register(&perf.TaskType{
+			Name: "MetricsCheck", Unit: "execution", Packages: packages, Serial: true, Params: verifyParams,
+			Check: checkVerify,
+			New:   func(p perf.Params) (perf.Task, error) { return newVerifyTask(k, p, true) },
+		}),
+	)
+}
+
+// task adapts closures to perf.Task; a nil setup does nothing.
+type task struct {
+	setup func(context.Context, *perf.RunContext) error
+	do    func(context.Context, *perf.RunContext, perf.Worker) (perf.Result, error)
+}
+
+func (t *task) Setup(ctx context.Context, rc *perf.RunContext) error {
+	if t.setup == nil {
+		return nil
+	}
+	return t.setup(ctx, rc)
+}
+
+func (t *task) Do(ctx context.Context, rc *perf.RunContext, w perf.Worker) (perf.Result, error) {
+	return t.do(ctx, rc, w)
+}
+
+func (t *task) Teardown(context.Context, *perf.RunContext, perf.Result) error { return nil }
+
+// headed is implemented by the report sink: the run header lists every
+// property with all its per-round values.
+type headed interface {
+	Header() report.Header
+}
+
+// checkBackend validates the current round's backend name and, when the sink
+// exposes the run header, that metrics.backend holds one value for the whole
+// run: a sweep would switch a process-global backend between rounds.
+func checkBackend(rc *perf.RunContext, name string) error {
+	if h, ok := rc.Sink().(headed); ok {
+		for _, p := range h.Header().Properties {
+			if p.Name == PropBackend && len(p.Values) != 1 {
+				return fmt.Errorf("%w: %s is process-global: one value per run, not %d (run each variant as its own process)",
+					perf.ErrInvalidValue, PropBackend, len(p.Values))
+			}
+		}
+	}
+	switch name {
+	case BackendNoop, BackendPrometheus:
+		return nil
+	}
+	return fmt.Errorf("%w: %s = %q; known: %s, %s", perf.ErrInvalidValue, PropBackend, name, BackendNoop, BackendPrometheus)
+}
+
+// newBackendTask builds MetricsBackend: it installs the header's backend once
+// per run state and re-installs it when run again under the same state.
+func newBackendTask(k keys) perf.Task {
+	return &task{do: func(_ context.Context, rc *perf.RunContext, _ perf.Worker) (perf.Result, error) {
+		name, err := rc.PropStr(PropBackend)
+		if err != nil {
+			return perf.Result{}, err
+		}
+		if err := checkBackend(rc, name); err != nil {
+			return perf.Result{}, err
+		}
+		if s, ok := k.backend.Get(rc); ok {
+			if s.name != name {
+				return perf.Result{}, fmt.Errorf("%w: %s changed from %q to %q inside one run", perf.ErrInvalidValue, PropBackend, s.name, name)
+			}
+			s.install()
+			return perf.Result{Count: 1}, nil
+		}
+		s := &backendState{name: name, marks: make(map[string]mark)}
+		if name == BackendPrometheus {
+			s.reg = metrics.NewPrometheusRegistry()
+		}
+		s.install()
+		if err := k.backend.Put(rc, s); err != nil {
+			return perf.Result{}, errors.Join(err, s.Close())
+		}
+		return perf.Result{Count: 1}, rc.Annotate("metrics/backend", name)
+	}}
+}
+
+// splitCounters returns the trimmed, non-empty names of a comma-separated
+// list.
+func splitCounters(list string) []string {
+	var out []string
+	for n := range strings.SplitSeq(list, ",") {
+		if n = strings.TrimSpace(n); n != "" {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// checkVerify validates MetricsMark and MetricsCheck parameters at bind time.
+func checkVerify(p perf.Params) error {
+	counters, err1 := p.Str("counters")
+	name, err2 := p.Str("task")
+	if err := errors.Join(err1, err2); err != nil {
+		return err
+	}
+	if len(splitCounters(counters)) == 0 || strings.TrimSpace(name) == "" {
+		return fmt.Errorf("%w: counters %q and task %q must both be named", perf.ErrInvalidValue, counters, name)
+	}
+	return nil
+}

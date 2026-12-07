@@ -1,0 +1,26 @@
+# Observability family (rmp #3255): the cost of rendering the Prometheus
+# exposition through the registry's HTTP handler into a discarding writer, at
+# the published concurrency levels (concurrent scrapers). The registry is first
+# populated by one pass of the #3240 Cypher read queries and by metrics-emit
+# operations, so the exposition carries the series a serving process exports.
+# Every scrape is verified to answer 200 with a non-empty exposition.
+# Needs metrics.backend = prometheus: the no-op backend has no exposition.
+seed = 20261207
+scale = tiny
+metrics.backend = prometheus
+workers = sweep(w: 1, 8, 64, 256, 1024)
+---
+ResetSystem(erase: true)
+MetricsBackend
+CypherEngine(plancache: "warm", csrpaircache: "on")
+MetricsEmitFixture
+{ "Populate"
+  CypherQueries(width: 1)
+  { CypherQuery } : *
+  { MetricsEmitOp } : 64
+}
+{ "Level"
+  { "Scrape" [ { MetricsScrape } : 4 ] : ${workers} }
+  NewRound
+} : 3
+RepSumByPrefRound(prefix: "Scrape")
