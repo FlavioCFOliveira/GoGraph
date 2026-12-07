@@ -34,10 +34,11 @@ import (
 // clustering coefficient), PR (PageRank), SSSP (single-source
 // shortest paths), and WCC (weakly connected components).
 //
-// The canonical mirror is the SURF Data Repository at
-// repository.surfsara.nl/datasets/cwi/graphalytics. The repository
-// keeps individual datasets in cold storage; the first HTTPS GET
-// against a not-yet-staged file responds with HTTP 409 and a JSON
+// The archives are fetched from the LDBC Council mirror
+// (datasets.ldbcouncil.org/graphalytics). The SURF Data Repository at
+// repository.surfsara.nl/datasets/cwi/graphalytics was the first mirror; it
+// kept individual datasets in cold storage, and the first HTTPS GET
+// against a not-yet-staged file responded with HTTP 409 and a JSON
 // envelope pointing at the asynchronous staging endpoint. The
 // loader surfaces this as the typed error [ErrGraphalyticsStaging]
 // so soak callers can call t.Skip cleanly until the file is online.
@@ -116,7 +117,8 @@ type GraphalyticsDataset struct {
 	SHA256 string
 
 	// MD5 is the hex MD5 published by the SURF repository's API.
-	// It is always set for registered datasets.
+	// For the examples, which SURF never published, it is the MD5 of
+	// the archive first fetched from the LDBC mirror.
 	MD5 string
 
 	// Nodes is the LDBC-published vertex count.
@@ -128,9 +130,9 @@ type GraphalyticsDataset struct {
 }
 
 // GraphalyticsDatasets is the registry of supported Graphalytics
-// datasets keyed by the canonical dataset name. The three entries
-// pinned here are the smallest reference graphs declared by AC #1
-// of task #524: cit-Patents, dota-league and kgs.
+// datasets keyed by the canonical dataset name: the smallest reference
+// graphs declared by AC #1 of task #524 (cit-Patents, dota-league and
+// kgs) and the specification's two example graphs (rmp #3263).
 //
 // TODO(#524): promote MD5 to SHA-256 once the SURF mirror has
 // re-staged the dataset entries. The MD5 values are taken from the
@@ -140,7 +142,7 @@ type GraphalyticsDataset struct {
 var GraphalyticsDatasets = map[string]GraphalyticsDataset{
 	"cit-Patents": {
 		Name:   "cit-Patents",
-		URL:    "https://repository.surfsara.nl/datasets/cwi/graphalytics/files/graphalytics-graph-data-sets/cit-Patents.tar.zst",
+		URL:    graphalyticsMirror + "cit-Patents.tar.zst",
 		MD5:    "3dc5bdb0e40f56ca7486140900fc1d0f",
 		SHA256: "",
 		Nodes:  3_774_768,
@@ -148,7 +150,7 @@ var GraphalyticsDatasets = map[string]GraphalyticsDataset{
 	},
 	"dota-league": {
 		Name:   "dota-league",
-		URL:    "https://repository.surfsara.nl/datasets/cwi/graphalytics/files/graphalytics-graph-data-sets/dota-league.tar.zst",
+		URL:    graphalyticsMirror + "dota-league.tar.zst",
 		MD5:    "bae15106fadb84d577b5824655fc27f0",
 		SHA256: "",
 		Nodes:  61_170,
@@ -156,13 +158,40 @@ var GraphalyticsDatasets = map[string]GraphalyticsDataset{
 	},
 	"kgs": {
 		Name:   "kgs",
-		URL:    "https://repository.surfsara.nl/datasets/cwi/graphalytics/files/graphalytics-graph-data-sets/kgs.tar.zst",
+		URL:    graphalyticsMirror + "kgs.tar.zst",
 		MD5:    "f6c52a1b68b836410a4c6a5df821e611",
 		SHA256: "",
 		Nodes:  832_247,
 		Edges:  17_891_698,
 	},
+	// The two example graphs of the Graphalytics specification (Appendix
+	// "Validation examples"): every algorithm's reference output on a graph
+	// small enough to read by hand. SURF published no MD5 for them; the
+	// MD5 is that of the archive fetched from the LDBC mirror on 2026-12-07
+	// (rmp #3263), kept until SHA-256 digests are promoted (TODO #524).
+	"example-directed": {
+		Name:   "example-directed",
+		URL:    graphalyticsMirror + "example-directed.tar.zst",
+		MD5:    "b9edf2f6258968a7b6bebeb12e4bfbdd",
+		SHA256: "",
+		Nodes:  10,
+		Edges:  17,
+	},
+	"example-undirected": {
+		Name:   "example-undirected",
+		URL:    graphalyticsMirror + "example-undirected.tar.zst",
+		MD5:    "4bfbb2aa591f437b810cab5beab71c0e",
+		SHA256: "",
+		Nodes:  9,
+		Edges:  12,
+	},
 }
+
+// graphalyticsMirror is the LDBC Council's public mirror of the Graphalytics
+// archives. The SURF repository URLs the registry first pinned now redirect
+// to the repository's home page (HTTP 301, checked 2026-12-07); the kgs
+// archive served here has the MD5 SURF published, so it is the same file.
+const graphalyticsMirror = "https://datasets.ldbcouncil.org/graphalytics/"
 
 // graphalyticsCacheDirEnv lets callers override the cache root.
 const graphalyticsCacheDirEnv = "GOGRAPH_GRAPHALYTICS_DIR"
