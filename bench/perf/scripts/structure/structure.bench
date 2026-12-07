@@ -1,0 +1,34 @@
+# Graph structure family (rmp #3246): connected components (serial and
+# parallel), strongly connected components, k-cores, triangle counting,
+# Prim's MST, topological sort (shapegen dependency DAG), Eulerian circuits
+# (directed and undirected), biconnected components and the Hungarian
+# assignment. Every result is verified in Teardown against union-find, a naive
+# count, Kruskal, a validity certificate, vertex/edge removal or brute force;
+# the cheap whole-graph kernels also run swept over the published concurrency
+# levels. Two runs do identical work (bench/perf/perftest).
+seed = 20261207
+scale = tiny
+workers = sweep(w: 1, 8, 64, 256, 1024)
+---
+StructureGraph(gen: "rmat")
+StructureGraph(gen: "simple")
+StructureGraph(gen: "dag")
+StructureGraph(gen: "euler")
+{ "Structure"
+  StructureSources(width: 1)
+  WCC
+  WCCParallel(workers: 4)
+  TarjanSCC
+  KCore
+  CountTriangles
+  CountTrianglesParallel(workers: 4)
+  { "Prim" PrimMST } : 4
+  TopologicalSort
+  Hierholzer
+  HierholzerUndirected
+  BCC
+  Hungarian
+  [ WCC KCore CountTriangles ] : ${workers}
+  NewRound
+} : 5
+RepSumByName
