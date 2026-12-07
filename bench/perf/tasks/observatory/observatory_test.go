@@ -39,15 +39,18 @@ var familyWorkloads = []string{
 const opsPerWorker = 10
 
 // TestFamiliesAtWidth8 runs every family workload through ContentionFixture
-// and ContentionOp at width 8: the run must exit 0 (any Op error fails it)
-// and every block must record width × ops operations.
+// and ContentionOp at width 8 over two rounds, each on a fresh fixture: the run
+// must exit 0 (any Op or Check error fails it), every block must record
+// width × ops operations, every block digest must be non-zero, and the two
+// rounds must give equal digests, since every Check digests only what equal
+// runs produce identically.
 func TestFamiliesAtWidth8(t *testing.T) {
 	var b strings.Builder
-	b.WriteString("seed = 20261207\nworkers = 8\n---\n")
+	b.WriteString("seed = 20261207\nworkers = 8\n---\n{ \"Rounds\"\n")
 	for _, w := range familyWorkloads {
 		fmt.Fprintf(&b, "ResetSystem(erase: true)\nContentionFixture(workload: %q)\n{ %q [ { ContentionOp } : %d ] : ${workers} }\n", w, w, opsPerWorker)
 	}
-	b.WriteString("ResetSystem(erase: true)\n")
+	b.WriteString("ResetSystem(erase: true)\nNewRound\n} : 2\n")
 	path := filepath.Join(testbin.TempDir(t), "families.bench")
 	if err := os.WriteFile(path, []byte(b.String()), 0o600); err != nil {
 		t.Fatal(err)
@@ -57,12 +60,24 @@ func TestFamiliesAtWidth8(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, w := range familyWorkloads {
-		i := slices.IndexFunc(recs, func(r perftest.Record) bool { return r.Path == w })
-		if i < 0 {
-			t.Fatalf("no record for %s", w)
+		digests := map[int]string{}
+		for _, r := range recs {
+			if r.Path != "Rounds/"+w {
+				continue
+			}
+			if r.Count != 8*opsPerWorker {
+				t.Fatalf("%s round %d: count %d, want %d", w, r.Round, r.Count, 8*opsPerWorker)
+			}
+			if r.Digest == "" || strings.Trim(r.Digest, "0x") == "" {
+				t.Fatalf("%s round %d: digest %q, want non-zero", w, r.Round, r.Digest)
+			}
+			digests[r.Round] = r.Digest
 		}
-		if got := recs[i].Count; got != 8*opsPerWorker {
-			t.Fatalf("%s: count %d, want %d", w, got, 8*opsPerWorker)
+		if len(digests) != 2 {
+			t.Fatalf("%s: records for rounds %v, want 2 rounds", w, digests)
+		}
+		if digests[0] != digests[1] {
+			t.Fatalf("%s: round digests differ: %s vs %s", w, digests[0], digests[1])
 		}
 	}
 }

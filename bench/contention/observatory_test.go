@@ -30,10 +30,10 @@ func trivialWorkload(ops int) contention.Workload {
 		Name:    "selftest-shared-mutex",
 		Surface: "none (instrument self-test)",
 		Ops:     ops,
-		Setup: func(_ string) (contention.Op, func() error, error) {
+		Setup: func(_ string) (contention.Fixture, error) {
 			var mu sync.Mutex
 			counter := 0
-			op := func(_ context.Context, _, _ int) error {
+			op := func(_ context.Context, _, _ int) (contention.Out, error) {
 				mu.Lock()
 				counter++
 				// A little work under the lock, so the critical section is
@@ -41,10 +41,11 @@ func trivialWorkload(ops int) contention.Workload {
 				for i := 0; i < 200; i++ {
 					counter ^= i
 				}
+				v := counter
 				mu.Unlock()
-				return nil
+				return contention.Out{Val: uint64(v)}, nil
 			}
-			return op, func() error { return nil }, nil
+			return contention.Fixture{Op: op, Check: checkSharedMutex, Teardown: func() error { return nil }}, nil
 		},
 	}
 }
@@ -56,20 +57,40 @@ func uncontendedWorkload(ops int) contention.Workload {
 		Name:    "selftest-no-shared-state",
 		Surface: "none (instrument self-test)",
 		Ops:     ops,
-		Setup: func(_ string) (contention.Op, func() error, error) {
-			op := func(_ context.Context, _, iter int) error {
+		Setup: func(_ string) (contention.Fixture, error) {
+			op := func(_ context.Context, _, iter int) (contention.Out, error) {
 				x := iter
 				for i := 0; i < 200; i++ {
 					x ^= i
 				}
 				if x == -1 {
-					return errNever
+					return contention.Out{}, errNever
 				}
-				return nil
+				return contention.Out{Val: uint64(x)}, nil
 			}
-			return op, func() error { return nil }, nil
+			return contention.Fixture{Op: op, Check: checkNoSharedState, Teardown: func() error { return nil }}, nil
 		},
 	}
+}
+
+// checkSharedMutex verifies a shared-mutex control operation. The XOR of
+// 0..199 is 0, so the counter after an operation is the number of operations
+// so far: at least 1, and scheduling-dependent beyond that, so only the
+// operation kind is digested.
+func checkSharedMutex(worker, iter int, out contention.Out) (uint64, error) {
+	if out.Val < 1 {
+		return 0, fmt.Errorf("%w (worker %d, iter %d): counter %d after an increment", contention.ErrOutput, worker, iter, out.Val)
+	}
+	return contention.Digest(1), nil
+}
+
+// checkNoSharedState verifies a no-shared-state control operation: the XOR of
+// 0..199 is 0, so the local value ends equal to iter.
+func checkNoSharedState(worker, iter int, out contention.Out) (uint64, error) {
+	if out.Val != uint64(iter) {
+		return 0, fmt.Errorf("%w (worker %d, iter %d): value %d, want %d", contention.ErrOutput, worker, iter, out.Val, iter)
+	}
+	return contention.Digest(out.Val), nil
 }
 
 // controlMode runs one control fixture's PROBE window in a fresh process, so

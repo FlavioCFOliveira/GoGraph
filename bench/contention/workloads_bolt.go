@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/FlavioCFOliveira/GoGraph/bolt/proto"
 	"github.com/FlavioCFOliveira/GoGraph/internal/clock"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics/prometheus"
@@ -108,59 +109,40 @@ func boltWorkloads() []Workload {
 }
 
 // boltConnectChurnQuietWorkload is bolt-connect-churn with the server's log
-// DISCARDED, and it exists to price a confound in the committed row rather than
-// to propose anything.
+// DISCARDED. It was added to price a confound in the committed row: the
+// bolt-connect-churn server once logged through slog.Default(), and every
+// connection rejected at the server's connection cap wrote a WARN line during
+// the measured window (docs/contention-inventory-round2.md recorded 1691 /
+// 30000 rejections at level 1024).
 //
-// bolt-connect-churn builds its server with [sim.NewSimServer], which passes a
-// nil logger, and [server.NewServer] then falls back to slog.Default()
-// (bolt/server/serve.go:616-618). docs/contention-inventory-round2.md records
-// that the committed workload reported 1691 / 30000 rejected connections at
-// level 1024, and every one of them writes a WARN line
-// ("bolt: max connections reached, rejecting", bolt/server/serve.go:776) through
-// that default handler DURING the measured window. slog's default handler
-// serialises on one mutex and writes to the process's stderr, which in a sweep
-// child is a pipe to the parent.
+// Its server is built by [newSharedSimServer], the helper every Bolt workload
+// whose subject is not the connection cap uses: a discarded log and a cap of
+// [maxWorkers]. It was built with [sim.NewSimServerTxRegistry], which offers
+// no connection cap and so kept the server default of 1024. At level 1024 a
+// connection closed and redialled can arrive before the server releases the
+// previous slot, so the run failed every time on a refused handshake (6 of 6
+// five-round runs, at HEAD 7bea0d32 as well), and the workload measured the
+// cap instead of the accept loop.
 //
-// So the published 1024 cell may be partly measuring the log. This arm changes
-// the logger and nothing else the workload drives, so the delta prices it.
-//
-// One difference is NOT under the harness's control and is recorded rather than
-// hidden: [sim.NewSimServerTxRegistry] also calls [server.Server.SetClock],
-// which REPLACES the server's transaction registry (internal/sim/simserver.go
-// comments the reason at length). With clock.Real() on both sides the
-// replacement is behaviourally equivalent, but the two arms are not
-// byte-identical and the ratio should be read as "logging plus a clock install"
-// rather than "logging alone".
+// Since bolt-connect-churn also moved onto [newSharedSimServer] (its log is
+// discarded too), the two workloads now build identical servers and drive
+// identical operations: the log confound this arm priced no longer exists in
+// the committed row.
 func boltConnectChurnQuietWorkload() Workload {
 	return Workload{
 		Name:    "bolt-connect-churn-quiet",
 		Surface: "bolt/server accept loop, session and tx registries [server log discarded]",
 		Ops:     30000,
-		Setup: func(_ string) (Op, func() error, error) {
-			srv, err := sim.NewSimServerTxRegistry(
-				sim.SimEngineForServer(),
-				clock.Real(), clock.Real(),
-				0, 0, 0,
-			)
+		// Output: [boltRead] of RETURN 1: one record holding 1.
+		Setup: func(_ string) (Fixture, error) {
+			srv, err := newSharedSimServer()
 			if err != nil {
-				return nil, nil, fmt.Errorf("new sim server: %w", err)
+				return Fixture{}, fmt.Errorf("new sim server: %w", err)
 			}
-			op := func(ctx context.Context, _, _ int) error {
-				c, err := srv.Dial()
-				if err != nil {
-					return fmt.Errorf("dial: %w", err)
-				}
-				defer func() { _ = c.Close() }()
-				if err := c.Connect(ctx); err != nil {
-					return fmt.Errorf("connect: %w", err)
-				}
-				if _, err := c.Run("RETURN 1", nil); err != nil {
-					return err
-				}
-				_, _, err = c.PullAll()
-				return err
+			op := func(ctx context.Context, _, _ int) (Out, error) {
+				return connectChurnOp(ctx, srv)
 			}
-			return op, srv.Close, nil
+			return Fixture{Op: op, Check: checkBolt(boltRunOK|boltPullOK, 1, 1), Teardown: srv.Close}, nil
 		},
 	}
 }
@@ -177,7 +159,10 @@ func boltTxReadWorkload(name string, quota int) Workload {
 		// Measured, not guessed: sized in a pilot run so the level-1 window
 		// clears one second. See the sizing note in All().
 		Ops: 60000,
-		Setup: func(_ string) (Op, func() error, error) {
+		// Output: [boltRead] of RETURN 1 inside the transaction, with the
+		// BEGIN and COMMIT replies' flags added: every message must be
+		// answered with SUCCESS and the one record must hold 1.
+		Setup: func(_ string) (Fixture, error) {
 			srv, err := sim.NewSimServerTxRegistry(
 				sim.SimEngineForServer(),
 				clock.Real(), // listener clock
@@ -187,32 +172,42 @@ func boltTxReadWorkload(name string, quota int) Workload {
 				quota,
 			)
 			if err != nil {
-				return nil, nil, fmt.Errorf("new sim server (quota=%d): %w", quota, err)
+				return Fixture{}, fmt.Errorf("new sim server (quota=%d): %w", quota, err)
 			}
 			clients := newPerWorker[*sim.WireClient]()
-			op := func(ctx context.Context, worker, _ int) error {
+			op := func(ctx context.Context, worker, _ int) (Out, error) {
 				c, err := boltClient(ctx, clients, srv, worker)
 				if err != nil {
-					return err
+					return Out{}, err
 				}
 				// A READ-ONLY transaction: the engine work inside it is as
 				// close to nothing as the wire allows, so what the ladder
 				// measures is the Bolt bookkeeping around it.
-				if _, err := c.BeginMode("r"); err != nil {
-					return fmt.Errorf("begin: %w", err)
+				begin, err := c.BeginMode("r")
+				if err != nil {
+					return Out{}, fmt.Errorf("begin: %w", err)
 				}
-				if _, err := c.Run("RETURN 1", nil); err != nil {
-					return fmt.Errorf("run: %w", err)
+				out, err := boltRead(c, "RETURN 1")
+				if err != nil {
+					return Out{}, fmt.Errorf("run: %w", err)
 				}
-				if _, _, err := c.PullAll(); err != nil {
-					return fmt.Errorf("pull: %w", err)
+				commit, err := c.Commit()
+				if err != nil {
+					return Out{}, fmt.Errorf("commit: %w", err)
 				}
-				if _, err := c.Commit(); err != nil {
-					return fmt.Errorf("commit: %w", err)
+				if _, ok := begin.(*proto.Success); ok {
+					out.Key |= boltBeginOK
 				}
-				return nil
+				if _, ok := commit.(*proto.Success); ok {
+					out.Key |= boltCommitOK
+				}
+				return out, nil
 			}
-			return op, boltTeardown(clients, srv), nil
+			return Fixture{
+				Op:       op,
+				Check:    checkBolt(boltBeginOK|boltRunOK|boltPullOK|boltCommitOK, 1, 1),
+				Teardown: boltTeardown(clients, srv),
+			}, nil
 		},
 	}
 }
@@ -224,10 +219,11 @@ func boltWireRowsWorkload() Workload {
 		Name:    "bolt-wire-rows",
 		Surface: "bolt/server streaming sink, bolt/proto chunking, bolt/packstream encode",
 		Ops:     20000,
-		Setup: func(_ string) (Op, func() error, error) {
+		// Output: [boltRead]: boltRowLimit records holding 1..boltRowLimit.
+		Setup: func(_ string) (Fixture, error) {
 			srv, err := newSharedSimServer()
 			if err != nil {
-				return nil, nil, fmt.Errorf("new sim server: %w", err)
+				return Fixture{}, fmt.Errorf("new sim server: %w", err)
 			}
 			// The engine behind a SimServer starts empty, so a MATCH would
 			// return nothing and the workload would measure an empty stream.
@@ -236,28 +232,29 @@ func boltWireRowsWorkload() Workload {
 			// another workload's graph shape would impose.
 			query := fmt.Sprintf("UNWIND range(1, %d) AS i RETURN i", boltRowLimit)
 			clients := newPerWorker[*sim.WireClient]()
-			op := func(ctx context.Context, worker, _ int) error {
+			op := func(ctx context.Context, worker, _ int) (Out, error) {
 				c, err := boltClient(ctx, clients, srv, worker)
 				if err != nil {
-					return err
+					return Out{}, err
 				}
-				if _, err := c.Run(query, nil); err != nil {
-					return err
-				}
-				recs, _, err := c.PullAll()
+				out, err := boltRead(c, query)
 				if err != nil {
-					return err
+					return Out{}, err
 				}
 				// Assert the stream was actually produced. Without this the
 				// workload would pass just as happily against a server that
 				// returned an empty result, and would then be measuring the
 				// message path it was written to bypass.
-				if len(recs) != boltRowLimit {
-					return fmt.Errorf("pull: got %d records, want %d", len(recs), boltRowLimit)
+				if n := out.Key & 0xFFFFFFFF; n != boltRowLimit {
+					return Out{}, fmt.Errorf("pull: got %d records, want %d", n, boltRowLimit)
 				}
-				return nil
+				return out, nil
 			}
-			return op, boltTeardown(clients, srv), nil
+			return Fixture{
+				Op:       op,
+				Check:    checkBolt(boltRunOK|boltPullOK, boltRowLimit, seedSum(boltRowLimit+1)),
+				Teardown: boltTeardown(clients, srv),
+			}, nil
 		},
 	}
 }
@@ -269,24 +266,21 @@ func boltWireReadMetricsWorkload() Workload {
 		Name:    "bolt-wire-read-metrics",
 		Surface: "bolt/server, bolt/proto, cypher read path [real metrics backend installed]",
 		Ops:     100000,
-		Setup: func(_ string) (Op, func() error, error) {
+		// Output: [boltRead]; as for bolt-wire-read, count(n) is 0.
+		Setup: func(_ string) (Fixture, error) {
 			metrics.SetBackend(prometheus.New())
 			srv, err := newSharedSimServer()
 			if err != nil {
 				metrics.SetBackend(nil)
-				return nil, nil, fmt.Errorf("new sim server: %w", err)
+				return Fixture{}, fmt.Errorf("new sim server: %w", err)
 			}
 			clients := newPerWorker[*sim.WireClient]()
-			op := func(ctx context.Context, worker, _ int) error {
+			op := func(ctx context.Context, worker, _ int) (Out, error) {
 				c, err := boltClient(ctx, clients, srv, worker)
 				if err != nil {
-					return err
+					return Out{}, err
 				}
-				if _, err := c.Run("MATCH (n) RETURN count(n)", nil); err != nil {
-					return err
-				}
-				_, _, err = c.PullAll()
-				return err
+				return boltRead(c, "MATCH (n) RETURN count(n)")
 			}
 			inner := boltTeardown(clients, srv)
 			teardown := func() error {
@@ -294,7 +288,7 @@ func boltWireReadMetricsWorkload() Workload {
 				metrics.SetBackend(nil)
 				return err
 			}
-			return op, teardown, nil
+			return Fixture{Op: op, Check: checkBolt(boltRunOK|boltPullOK, 1, 0), Teardown: teardown}, nil
 		},
 	}
 }
@@ -321,18 +315,20 @@ func boltWireRowsMetricsWorkload() Workload {
 	w.Surface = "bolt/server streaming sink, bolt/proto chunking, " +
 		"bolt/packstream encode [real metrics backend installed]"
 	inner := w.Setup
-	w.Setup = func(dir string) (Op, func() error, error) {
+	w.Setup = func(dir string) (Fixture, error) {
 		metrics.SetBackend(prometheus.New())
-		op, teardown, err := inner(dir)
+		fx, err := inner(dir)
 		if err != nil {
 			metrics.SetBackend(nil)
-			return nil, nil, err
+			return Fixture{}, err
 		}
-		return op, func() error {
+		teardown := fx.Teardown
+		fx.Teardown = func() error {
 			err := teardown()
 			metrics.SetBackend(nil)
 			return err
-		}, nil
+		}
+		return fx, nil
 	}
 	return w
 }
