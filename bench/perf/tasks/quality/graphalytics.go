@@ -13,10 +13,10 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf"
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf/tasks/graphcore/csrfix"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
 	"github.com/FlavioCFOliveira/GoGraph/internal/shapegen"
 	"github.com/FlavioCFOliveira/GoGraph/search"
 	"github.com/FlavioCFOliveira/GoGraph/search/centrality"
+	"github.com/FlavioCFOliveira/GoGraph/search/community"
 )
 
 // Graphalytics algorithms accepted by GraphalyticsCheck's algorithm: the
@@ -54,7 +54,9 @@ type dataset struct {
 	weighted bool
 	// simple reports no self-loop and no repeated edge.
 	simple bool
-	g      *csrfix.Graph
+	// selfLoop reports at least one self-loop.
+	selfLoop bool
+	g        *csrfix.Graph
 }
 
 // dense returns the dense id of vertex id v.
@@ -220,6 +222,11 @@ func loadDataset(name, fixtureName, root string) (*fixture, error) {
 	}
 	d.simple = true
 	for k := range d.g.Src {
+		if d.g.Src[k] == d.g.Dst[k] {
+			d.selfLoop = true
+		}
+	}
+	for k := range d.g.Src {
 		if d.g.Src[k] == d.g.Dst[k] || k > 0 && d.g.Src[k] == d.g.Src[k-1] && d.g.Dst[k] == d.g.Dst[k-1] {
 			d.simple = false
 			break
@@ -355,81 +362,33 @@ func runCheck(ctx context.Context, fx *fixture, alg string) (checkOut, error) {
 		if err != nil {
 			return checkOut{}, err
 		}
-		labels, err := cdlp(ctx, fx, int(it))
+		if d.directed && d.selfLoop {
+			return checkOut{}, fmt.Errorf("quality: directed dataset %s has a self-loop: the symmetric projection counts it once, CDLP twice", d.name)
+		}
+		// Graphalytics CDLP (spec §2.3.4) is GoGraph's synchronous label
+		// propagation over the symmetric projection of the stored graph:
+		// it holds every in- and out-neighbour once per arc, the
+		// multiplicity the specification counts. Dense ids keep the vertex
+		// ids' order, so the smallest-label rule agrees on both.
+		opts := community.LabelPropagationOptions{MaxIterations: int(it), Mode: community.LabelPropagationSynchronous}
+		labels, err := community.LabelPropagationLabelsCtx(ctx, fx.g.Sym(), opts)
 		if err != nil {
 			return checkOut{}, err
 		}
 		out := make([]int64, n)
-		for i, l := range labels {
-			out[i] = d.ids[l]
+		for i := range out {
+			// A vertex with no arc is not live (label -1, or beyond the
+			// CSR's last source); CDLP keeps its own identifier.
+			out[i] = d.ids[i]
+			if i < len(labels) && labels[i] >= 0 {
+				out[i] = d.ids[labels[i]]
+			}
 		}
 		return checkOut{ints: out}, nil
 	default:
 		lcc, err := localClustering(ctx, fx)
 		return checkOut{floats: lcc}, err
 	}
-}
-
-// cdlp is the Graphalytics community detection by label propagation (spec
-// §2.3.4): synchronous; every label starts as the vertex's own id; each
-// iteration a vertex takes the most frequent label over its in- and
-// out-neighbours (a neighbour on both sides counts twice), the smallest on a
-// tie, and keeps its label when it has no neighbour. It runs over the
-// fixture's CSR (and its reverse for a directed dataset) with dense ids,
-// whose order is the vertex ids' order. community.LabelPropagation is not
-// this algorithm: it updates labels in place (asynchronously), so it cannot
-// reproduce the reference output.
-func cdlp(ctx context.Context, fx *fixture, iters int) ([]int32, error) {
-	n := len(fx.ga.ids)
-	cur, next := make([]int32, n), make([]int32, n)
-	for i := range cur {
-		cur[i] = int32(i)
-	}
-	views := [][2][]graph.NodeID{}
-	views = append(views, viewOf(fx.view()))
-	if fx.directed {
-		views = append(views, viewOf(fx.g.Rev()))
-	}
-	count := make([]int32, n)
-	touched := make([]int32, 0, 64)
-	for range iters {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		for v := range n {
-			touched = touched[:0]
-			for _, vw := range views {
-				off := vw[0]
-				for _, u := range vw[1][off[v]:off[v+1]] {
-					l := cur[u]
-					if count[l] == 0 {
-						touched = append(touched, l)
-					}
-					count[l]++
-				}
-			}
-			best, bestN := cur[v], int32(0)
-			for _, l := range touched {
-				if c := count[l]; c > bestN || c == bestN && l < best {
-					best, bestN = l, c
-				}
-				count[l] = 0
-			}
-			next[v] = best
-		}
-		cur, next = next, cur
-	}
-	return cur, nil
-}
-
-// viewOf returns a CSR's offsets (as node ids) and targets.
-func viewOf(c *csr.CSR[float64]) [2][]graph.NodeID {
-	v := c.VerticesSlice()
-	off := make([]graph.NodeID, len(v))
-	for i, x := range v {
-		off[i] = graph.NodeID(x)
-	}
-	return [2][]graph.NodeID{off, c.EdgesSlice()}
 }
 
 // localClustering is the Graphalytics LCC (spec §2.3.5) of an undirected
@@ -534,7 +493,7 @@ func compare(d *dataset, alg string, out *checkOut) (map[string]any, error) {
 }
 
 func (f *family) graphalyticsCheckTask() *perf.TaskType {
-	pkgs := []string{"search", "search/centrality", "graph/csr"}
+	pkgs := []string{"search", "search/centrality", "search/community", "graph/csr"}
 	return &perf.TaskType{
 		Name: "GraphalyticsCheck", Unit: "node", Packages: pkgs,
 		Params: []perf.ParamSpec{
@@ -561,8 +520,8 @@ func (f *family) graphalyticsCheckTask() *perf.TaskType {
 						return fmt.Errorf("quality: fixture %q is not a Graphalytics dataset", name)
 					}
 					fx.view() // build the undirected view outside the measured region
-					if alg == AlgoCDLP && fx.directed {
-						fx.g.Rev()
+					if alg == AlgoCDLP {
+						fx.g.Sym()
 					}
 					return nil
 				},
