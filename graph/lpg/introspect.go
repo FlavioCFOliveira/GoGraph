@@ -13,7 +13,7 @@ import (
 // db.relationshipTypes(), and db.propertyKeys().
 //
 // All three are read-only snapshot enumerators. Each iterates the 16
-// label/property shards one at a time, acquiring a single shard RLock at
+// label/property shards one at a time, acquiring a single shard lock at
 // a time (never two simultaneously), deduplicating the interned ids into
 // a set before resolving them to strings via the lock-free registries.
 // They are safe for concurrent use with each other and with mutators;
@@ -83,12 +83,22 @@ func (g *Graph[N, W]) NodeLabelsInUse() []string {
 // carries a label it is empty (len 0). The caller owns the slice and may
 // mutate it.
 //
+// A relationship type is recorded in up to three stores, and all three are
+// read: the inline per-slot label column, the per-pair edge-label overflow,
+// and the handle-keyed per-relationship store. Cypher CREATE writes the
+// column (or the overflow) and the handle-keyed store;
+// [Graph.SetEdgeLabelByHandle] alone — the path of store/bulkimport and
+// of the WAL replay of a by-handle type — writes only the handle-keyed store,
+// so a graph built that way is listed only through it (rmp #3265). A
+// handle-keyed type counts only while a slot of its pair still carries the
+// handle, because the WAL replay accepts a type for a handle no slot carries.
+//
 // RelationshipTypesInUse is safe for concurrent use. It walks the inline
-// per-slot label column of every source's adjacency (the lock-free snapshot)
-// and each of the 16 edge-label overflow shards under that shard's RLock (one
-// at a time), and resolves ids through the lock-free [LabelRegistry]. The
-// result is a point-in-time view and is not guaranteed to be consistent across
-// shards.
+// per-slot label column of every source's adjacency (the lock-free snapshot),
+// each of the 16 edge-label overflow shards under that shard's RLock, and each
+// of the 16 handle-label shards under that shard's mutex (one shard at a
+// time), and resolves ids through the lock-free [LabelRegistry]. The result is
+// a point-in-time view and is not guaranteed to be consistent across shards.
 //
 // It is a STORED-state primitive: it reflects every uncommitted write, because
 // it is an eagerly maintained structure with no versioned form. It is not one
@@ -135,7 +145,54 @@ func (g *Graph[N, W]) RelationshipTypesInUse() []string {
 		}
 		sh.mu.RUnlock()
 	}
+	// Handle-keyed types (rmp #3265). A type already seen costs one set probe;
+	// an unseen one is admitted only once a slot of its pair carries the handle.
+	// The slot test reads the lock-free adjacency snapshot, so holding the shard
+	// mutex across it acquires no second lock.
+	if st := g.edgeInst.Load(); st != nil {
+		for i := range st.handles {
+			sh := &st.handles[i]
+			sh.mu.Lock()
+			for k, im := range sh.m {
+				if !g.edgeEndpointLive(k) {
+					continue
+				}
+				im.forEachKey(func(h uint64) bool {
+					bag, _ := im.get(h)
+					slotChecked, slotLive := false, false
+					bag.forEach(func(lid LabelID) {
+						if _, ok := seen[lid]; ok {
+							return
+						}
+						if !slotChecked {
+							slotChecked, slotLive = true, g.slotCarriesHandle(k, h)
+						}
+						if slotLive {
+							seen[lid] = struct{}{}
+						}
+					})
+					return true
+				})
+			}
+			sh.mu.Unlock()
+		}
+	}
 	return g.resolveLabelIDs(seen)
+}
+
+// slotCarriesHandle reports whether a slot of k.src's stored adjacency entry
+// points at k.dst and carries handle. It reads the lock-free entry snapshot.
+func (g *Graph[N, W]) slotCarriesHandle(k edgeKey, handle uint64) bool {
+	nbs, _, handles := g.adj.LoadEntryH(k.src)
+	if len(handles) < len(nbs) {
+		return false
+	}
+	for i, nb := range nbs {
+		if nb == k.dst && handles[i] == handle {
+			return true
+		}
+	}
+	return false
 }
 
 // PropertyKeysInUse returns the distinct names of every property key
