@@ -156,11 +156,14 @@ var GraphalyticsDatasets = map[string]GraphalyticsDataset{
 		Nodes:  61_170,
 		Edges:  50_870_313,
 	},
+	// kgs's SHA-256 is the realised digest of the LDBC-mirror archive whose
+	// MD5 equals the SURF-published one, computed with shasum -a 256 on
+	// 2026-12-07 (rmp #3263).
 	"kgs": {
 		Name:   "kgs",
 		URL:    graphalyticsMirror + "kgs.tar.zst",
 		MD5:    "f6c52a1b68b836410a4c6a5df821e611",
-		SHA256: "",
+		SHA256: "daa79fe54a6797ab7684b0953dc9bfbf765ecaa4694b62edb93f8e6a681143d6",
 		Nodes:  832_247,
 		Edges:  17_891_698,
 	},
