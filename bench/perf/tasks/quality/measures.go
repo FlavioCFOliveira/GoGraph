@@ -121,6 +121,15 @@ func nmi(a, b []int) float64 {
 	return 2 * mi / (ha + hb)
 }
 
+// labelPropagationOptions returns the default label-propagation options with
+// the run seed: asynchronous mode draws its update order and tie-breaks from
+// it, so quality values are deterministic per seed and vary with it.
+func labelPropagationOptions(seed uint64) community.LabelPropagationOptions {
+	opts := community.DefaultLabelPropagationOptions()
+	opts.Seed = seed
+	return opts
+}
+
 func (f *family) modularityTask() *perf.TaskType {
 	return &perf.TaskType{
 		Name: "Modularity", Unit: "node", Packages: []string{"search/community", "graph/csr"},
@@ -137,10 +146,16 @@ func (f *family) modularityTask() *perf.TaskType {
 			}
 			var fx *fixture
 			var part community.Partition
+			var lpa community.LabelPropagationOptions
 			ok := false
 			return &adapter{
 				setup: func(_ context.Context, rc *perf.RunContext) (err error) {
 					ok = false
+					seed, err := rc.Seed()
+					if err != nil {
+						return err
+					}
+					lpa = labelPropagationOptions(seed)
 					fx, err = f.get(rc, name)
 					if err == nil {
 						fx.g.Sym() // build the undirected view outside the measured region
@@ -152,7 +167,7 @@ func (f *family) modularityTask() *perf.TaskType {
 					if algo == AlgoLeiden {
 						part, err = community.LeidenCtx(ctx, fx.g.Sym(), community.DefaultLeidenOptions())
 					} else {
-						part, err = community.LabelPropagationCtx(ctx, fx.g.Sym(), community.DefaultLabelPropagationOptions())
+						part, err = community.LabelPropagationCtx(ctx, fx.g.Sym(), lpa)
 					}
 					ok = err == nil
 					return perf.Result{Count: int64(len(fx.g.Live)), Digest: labelsDigest(part.Community)}, err

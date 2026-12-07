@@ -2,9 +2,11 @@
 
 **Task rmp #3231** · sprint 377 "Lucene Inspired Benchmark Framework" · 2026-12-07
 
-Status: **design record.** Implemented so far: `bench/perf/stats` (#3232),
-`bench/perf/script` (#3233), `bench/perf` engine core (#3234). Every other row
-below names the sprint task that delivers it.
+Status: **design record, implemented.** Every row below names the sprint task
+that delivered it; the record was reconciled with the code by #3262. The user
+guide, with the generated task catalogue, is
+[`benchmark-framework.md`](benchmark-framework.md); sections 10 to 15 record
+what the sprint added after the first design.
 
 Sources:
 
@@ -60,7 +62,7 @@ Synergy decision in the same entry: backlog task #2069 (stale
 | #9 Rounds as repetition and sweep | `Config.newRound`, `Config.get*`, `ReportTask.tableTitle` | `NewRound` control; `key = sweep(col: v1, v2)` cycles by round; `Record.Round`; sweep columns in reports | #3233, #3234, #3238 |
 | #10 Interleaved in-process A/B | `conf/shingle.alg`, `conf/english-porter-comparison.alg` | variants alternate inside each round after `ResetInputs`; across processes, counterbalanced baseline/candidate order | #3234, #3258 |
 | #11 Scripted warm-up | `conf/highlighters-postings.alg`, `ClearStatsTask` | warm-up as named sequences or early rounds, excluded by `ClearStats` or report selection; the warm-up curve is measured | #3234, #3238, #3241 |
-| #12 Hidden caches off by default | `PerfRunData.setIndexReader` (`setQueryCache(null)`) | **declared and recorded, not disabled** (§6): the plan cache and the CSR pair cache are production behaviour; their state is part of the run header | #3238, #3240 |
+| #12 Hidden caches off by default | `PerfRunData.setIndexReader` (`setQueryCache(null)`) | **declared and recorded, not disabled** (§6): the plan cache and the CSR pair cache are production behaviour; `CypherEngine` records their state in the run header | #3238, #3240 |
 | #13 Static, explicit concurrency | `TaskSequence.doParallelTasks`, `Constants.PARALLEL_TASK_THREAD_NAME_PREFIX` | `[ … ] : N` starts exactly N × children workers; each gets `perf.Worker{Index, Width}`, stable for the block | #3235 |
 | #14 Input partitioned by worker index | `ReutersContentSource.getNextDocData` | feeds stride by `Worker.Index` and `Width`, never by scheduling order or goroutine identity | #3236 |
 | #15 Reports are views over raw records | `BT/tasks/Rep*Task.java` | the engine only streams `Record`s; views (all, by name, by name+round, by prefix, by prefix+round) are computed from them | #3238 |
@@ -112,9 +114,11 @@ Lucene disables its query cache to keep iterations equal (§11 #12). GoGraph's
 caches are production behaviour, so disabling them would measure a system
 nobody runs. The cypher plan cache (`cypher/plan_cache.go`) and the CSR pair
 cache (`cypher/api.go`, `csrPairCache`, switchable with `DisableCSRPairCache`)
-stay on by default. Each run **declares** them: the run header records whether
-each cache is enabled (#3238), and a family that measures cold behaviour sets
-the switch explicitly in its script (#3240).
+stay on by default. Each run **declares** them: `CypherEngine` annotates the
+run header with `cypher/plan_cache` (enabled, state, capacity) and
+`cypher/csr_pair_cache` (enabled), and a script that measures cold behaviour
+sets `CypherEngine(plancache: "cold")` or `csrpaircache: "off"` explicitly
+(#3240).
 
 ## 7. Empirical additions beyond Lucene
 
@@ -143,7 +147,7 @@ must close; none is a Lucene principle, all are measured facts.
 | `wal.SyncLatency` (`store/wal/sync_latency.go`) | seeded fsync latency in durability workloads on the RAM drive | #3252 |
 | `scripts/bench_gate.sh` | the existing `benchstat` regression gate, kept for the micro layer | #3259 |
 
-## 9. Engine semantics fixed by #3234
+## 9. Engine semantics (#3234, #3235)
 
 * A sequence adds no count of its own: count, expected-error count and digest
   are its children's sum (Lucene `testDisableCounting`, confirmed in §10.3).
@@ -153,10 +157,87 @@ must close; none is a Lucene principle, all are measured facts.
 * `records.max` (default 1 000 000) bounds the records between `ClearStats`
   controls (`ErrRecordLimit`); `latency.every` (default 1) samples one
   direct-child execution in N with phase `worker % N`.
-* Parallel blocks, `: 5s`, rates and `&` fail `Bind` with
-  `errors.ErrUnsupported` until #3235 delivers them; they never run serially by
-  accident.
+* Parallel blocks, timed repetition (`: 5s`), pacing (`: N : R/s`) and
+  background items (`&`) run as #3235 delivered them: `[ c1 … ck ] : N` starts
+  N×k workers behind a barrier, each with a stable `Worker{Index, Width,
+  Iter}`; `: 5s` holds for serial, parallel and paced sequences; pacing starts
+  operation k at t0 + k/R on a timer; a background item is stopped by context
+  cancellation and joined when its sequence's other children finish.
+  `[ … ] : *` is refused at bind time, and `parallel.max` bounds every
+  width.
 * Allocation deltas come from `runtime/metrics`, which publishes small
   allocations per cached span (`runtime/mcache.go`): a delta is exact over
   windows much larger than a span and can read near zero for a handful of small
   allocations.
+
+## 10. Core additions to the task contract
+
+* `TaskType.Serial` marks a task that must not run inside a parallel block or
+  a background item (for example `CypherQueryCold`, whose setup clears the
+  shared plan cache); `Bind` rejects it there, naming the enclosing block
+  (#3250).
+* `TaskType.Check` validates a bound item's parameters once per item, so an
+  invalid value is a bind error (exit 2), not a run failure (#3253).
+* Property-only options of `ParamSpec`: `Check` validates every value of the
+  property, default included; `NoSweep` rejects a sweep; `RequiresTask` rejects
+  a set property that no task of the script reads (`metrics.backend` uses all
+  three, #3255).
+* `scale` is an engine property (`tiny`, `small`, `large`; default `small`)
+  that every family maps to its own sizes, replacing per-family scale
+  properties.
+
+## 11. Variable-work records
+
+A background item, a timed sequence, everything beneath them, and every
+sequence whose outcome sums them do work that depends on scheduling and the
+clock. `Bind` marks them and the engine sets `Record.Variable`
+(`"variable": true` in `records.jsonl`). `sample` and `compare` report these
+records and exclude them from the identical-work check, as Lucene reports its
+checkpoint counts without asserting them.
+
+## 12. Metric lines
+
+`report.AddMetric` adds a named result value that is not a timing to the run.
+It goes to `records.jsonl` as a `metric` line and to `bench.txt` as a Go
+benchmark line named `BenchmarkPerf/<script>/metric/<name>/round=<r>`, so
+`benchstat` compares quality values across processes like timings. Metrics
+survive `ClearStats`; a second metric with the name and round of an existing
+one is refused.
+
+## 13. Multi-process commands
+
+* `sample` runs K `run` children of one binary strictly one after another,
+  checks identical work, and writes `samples.txt`, `summary.txt` (benchstat),
+  `warmup.tsv` and `processes.tsv` (#3241).
+* `compare` runs K processes per side in ABBA order, for two binaries, or one
+  binary given as both sides with `-base-set` and `-cand-set` variants, and
+  exits 3 when the sides did different work (#3258).
+* `micro` runs the `go test` benchmarks of chosen packages as separate
+  processes, for one source tree or two (#3259).
+* `publish` turns a `sample` directory of
+  `bench/perf/scripts/mixed/loadtest.bench` into the release load-test section
+  of `docs/benchmarks/<version>.md`: throughput and exact latency quantiles at
+  1, 8, 64, 256 and 1024 goroutines, medians and confidence intervals from
+  benchstat (#3261).
+
+## 14. Durability with external commits
+
+`StoreOpen` verifies every run that opens a durable store: it reopens the
+store and fails the run unless every acknowledged commit is recovered, no
+unacknowledged one is, and the logical fingerprint is unchanged. Code outside
+the durability family that commits through the same store registers its own
+ledger with `StoreDB.AddExternal` (`durability.External`: `Nodes`, `Edges`,
+`Verify`); `Verify` adds those counts to the expected ones and calls each
+ledger's `Verify` on the reopened graph. The mixed load test registers its
+Cypher writes this way (#3256).
+
+## 15. Result quality and Graphalytics checks
+
+The `quality` family (#3257, #3263) measures result quality apart from speed:
+modularity and NMI of Leiden and label propagation against planted partitions,
+PageRank L1 and maximum error against a float64 power iteration, and the
+planner's per-operator q-error. Label propagation runs with the run's seed
+(#3262). `GraphalyticsCheck` compares GoGraph's kernels with the LDBC
+Graphalytics reference outputs under the specification's validation rules
+(exact, equivalence or epsilon match); a mismatch fails the run. The large
+dataset checks run in the soak layer.

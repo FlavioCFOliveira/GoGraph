@@ -480,6 +480,28 @@ cover-gate: ## Enforce aggregate (>=85%) and per-package (>=75%) coverage gates 
 bench: ## Run benchmarks ($(BENCH_PATTERN), count=$(BENCH_COUNT))
 	$(GO) test -bench=$(BENCH_PATTERN) -benchmem -count=$(BENCH_COUNT) -run=^$$ $(PACKAGES)
 
+# ── Benchmark framework (bench/perf, docs/benchmark-framework.md) ──
+# Thin wrappers over `gograph-bench`. `go run` builds the binary under GOTMPDIR,
+# so no build artefact lands in the tree. DATA is the graph-data directory (the
+# RAM drive); OUT receives the outputs and must be on another mount. N is the
+# number of processes per side (the tool's default when empty).
+BENCH_TOOL ?= $(GO) run ./cmd/gograph-bench
+
+.PHONY: bench-perf
+bench-perf: ## Sample a workload script in N processes: make bench-perf SCRIPT=<file.bench> DATA=<ram dir> OUT=<dir> [N=K]
+	$(if $(and $(SCRIPT),$(DATA),$(OUT)),,$(error bench-perf needs SCRIPT, DATA and OUT))
+	$(BENCH_TOOL) sample $(if $(N),-n $(N)) -data $(DATA) -out $(OUT) $(SCRIPT)
+
+.PHONY: bench-perf-compare
+bench-perf-compare: ## Compare two gograph-bench binaries in ABBA order: make bench-perf-compare BASE=<bin> CAND=<bin> SCRIPT=<file.bench> DATA=<ram dir> OUT=<dir> [N=K]
+	$(if $(and $(BASE),$(CAND),$(SCRIPT),$(DATA),$(OUT)),,$(error bench-perf-compare needs BASE, CAND, SCRIPT, DATA and OUT))
+	$(BENCH_TOOL) compare -base $(BASE) -cand $(CAND) $(if $(N),-n $(N)) -data $(DATA) -out $(OUT) $(SCRIPT)
+
+.PHONY: bench-micro
+bench-micro: ## Run go test benchmarks in N separate processes: make bench-micro PKGS=<patterns> DATA=<ram dir> OUT=<dir> [MICRO_BENCH=<re>] [N=K]
+	$(if $(and $(PKGS),$(DATA),$(OUT)),,$(error bench-micro needs PKGS, DATA and OUT))
+	$(BENCH_TOOL) micro -pkgs "$(PKGS)" $(if $(MICRO_BENCH),-bench '$(MICRO_BENCH)') $(if $(N),-n $(N)) -data $(DATA) -out $(OUT)
+
 # ── Vulnerability gate ─────────────────────────────────────────────
 # Until rmp #2722 there was NO gate. `govulncheck` appeared in no Makefile
 # target, no `make ci` path and no `.sh`/`.yml`/`.yaml` file in the repository —

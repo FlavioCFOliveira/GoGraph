@@ -16,7 +16,9 @@
 //   - Modularity(algorithm): Newman modularity of the Leiden or label
 //     propagation partition of the fixture's undirected view ("modularity"),
 //     and, on a planted-partition fixture, the normalised mutual information
-//     with the planted partition ("nmi", arithmetic normalisation).
+//     with the planted partition ("nmi", arithmetic normalisation). Label
+//     propagation runs asynchronously with the run's seed as its Seed, so
+//     its partition is deterministic per seed.
 //   - PageRankError: L1 and maximum absolute error of centrality.PageRank
 //     ("l1-error", "max-error") against a float64 power iteration run to an
 //     L1 change below 1e-14, or, on a Graphalytics fixture, against its PR
