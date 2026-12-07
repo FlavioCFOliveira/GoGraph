@@ -81,9 +81,9 @@ func (v View) byRound() bool { return v.Kind == SumByNameRound || v.Kind == SumB
 
 func (v View) perRecord() bool { return v.Kind == All || v.Kind == SelectByPrefix }
 
-// AllocNote states what the allocation and latency columns hold: it is
-// printed under every table.
-const AllocNote = "note: elapsed columns are per-record ElapsedNs; p50/p99/p999/max lat are the latency histogram of '>' sequences (quantiles within 0.78125 %, '-' without one); B/op, allocs/op and gc/op are exact runtime.ReadMemStats deltas, shown only when every record of the row measured them (alloc.exact = true, main worker, no concurrent benchmark goroutine), '-' otherwise; bg is the part of count done by background items."
+// AllocNote states what the fixture, allocation and latency columns hold: it
+// is printed under every table.
+const AllocNote = "note: fixture 'yes' marks the build of a fixture or long-lived state (perf.TaskType.Fixture): real GoGraph work, but a one-off build rate, not benchmark throughput; elapsed columns are per-record ElapsedNs; p50/p99/p999/max lat are the latency histogram of '>' sequences (quantiles within 0.78125 %, '-' without one); B/op, allocs/op and gc/op are exact runtime.ReadMemStats deltas, shown only when every record of the row measured them (alloc.exact = true, main worker, no concurrent benchmark goroutine), '-' otherwise; bg is the part of count done by background items."
 
 // row is one line of a view.
 type row struct {
@@ -105,6 +105,7 @@ type row struct {
 	gop      float64
 	overlap  float64
 	sweeps   []string
+	fixture  string // "yes", "-", or "*" when the row's records disagree
 }
 
 // span is a measured interval on the run timeline.
@@ -199,6 +200,7 @@ func makeRow(g []perf.Record, v View, spanOfRun map[int64]span, sweeps []perf.Pr
 	if v.byRound() || v.perRecord() {
 		r.round = g[0].Round
 	}
+	r.fixture = fixtureCell(g)
 	rates := make([]float64, 0, len(g))
 	els := make([]float64, 0, len(g))
 	var allocB, allocO, gcs uint64
@@ -264,6 +266,24 @@ func makeRow(g []perf.Record, v View, spanOfRun map[int64]span, sweeps []perf.Pr
 	return r
 }
 
+// fixtureCell is the fixture column of a row: "yes" when every record is a
+// fixture build (perf.Record.Fixture), "-" when none is, "*" otherwise.
+func fixtureCell(g []perf.Record) string {
+	n := 0
+	for i := range g {
+		if g[i].Fixture {
+			n++
+		}
+	}
+	switch n {
+	case 0:
+		return "-"
+	case len(g):
+		return "yes"
+	}
+	return "*"
+}
+
 // dur writes a duration in nanoseconds exactly: a whole number of
 // nanoseconds as a time.Duration, anything else as its exact float64 in ns.
 func dur(ns float64) string {
@@ -285,7 +305,7 @@ func writeTable(w io.Writer, v View, rows []row, sweeps []perf.Property, nrec in
 		return err
 	}
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', tabwriter.AlignRight)
-	head := []string{"Operation", "round", "runs", "count", "bg", "expected", "rate", "wall rate", "mean", "min", "max", "stddev", "p50 lat", "p99 lat", "p999 lat", "max lat", "B/op", "allocs/op", "gc/op", "overlap"}
+	head := []string{"Operation", "fixture", "round", "runs", "count", "bg", "expected", "rate", "wall rate", "mean", "min", "max", "stddev", "p50 lat", "p99 lat", "p999 lat", "max lat", "B/op", "allocs/op", "gc/op", "overlap"}
 	for _, p := range sweeps {
 		head = append(head, p.Column)
 	}
@@ -311,7 +331,7 @@ func writeTable(w io.Writer, v View, rows []row, sweeps []perf.Property, nrec in
 			alloc = []string{num(r.bop), num(r.aop), num(r.gop)}
 		}
 		cells := []string{
-			r.name, round, strconv.Itoa(r.runs), strconv.FormatInt(r.count, 10), strconv.FormatInt(r.bg, 10), strconv.FormatInt(r.expected, 10),
+			r.name, r.fixture, round, strconv.Itoa(r.runs), strconv.FormatInt(r.count, 10), strconv.FormatInt(r.bg, 10), strconv.FormatInt(r.expected, 10),
 			num(r.rate) + " " + r.unit + "/s", wall,
 			dur(r.elapsed.Mean), dur(r.elapsed.Min), dur(r.elapsed.Max), dur(r.elapsed.StdDev),
 		}

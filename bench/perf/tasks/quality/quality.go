@@ -181,9 +181,22 @@ func (f *family) get(rc *perf.RunContext, name string) (*fixture, error) {
 
 // adapter turns closures into a perf.Task; nil members do nothing.
 type adapter struct {
-	setup    func(context.Context, *perf.RunContext) error
-	do       func(context.Context, *perf.RunContext, perf.Worker) (perf.Result, error)
+	setup func(context.Context, *perf.RunContext) error
+	do    func(context.Context, *perf.RunContext, perf.Worker) (perf.Result, error)
+	// verify, when non-nil, computes the digest after the clock stops
+	// (perf.Verifier); nil keeps Do's digest.
+	verify   func(context.Context, *perf.RunContext, perf.Worker, perf.Result) (uint64, error)
 	teardown func(context.Context, *perf.RunContext, perf.Result) error
+}
+
+var _ perf.Verifier = (*adapter)(nil)
+
+// Verify implements perf.Verifier.
+func (t *adapter) Verify(ctx context.Context, rc *perf.RunContext, w perf.Worker, res perf.Result) (uint64, error) {
+	if t.verify == nil {
+		return res.Digest, nil
+	}
+	return t.verify(ctx, rc, w, res)
 }
 
 func (t *adapter) Setup(ctx context.Context, rc *perf.RunContext) error {
@@ -220,7 +233,7 @@ func oneOf(name string, allowed ...string) func(perf.Params) error {
 func (f *family) qualityGraphTask() *perf.TaskType {
 	gens := []string{GenCliques, GenSBM, GenLFR, GenRMAT}
 	return &perf.TaskType{
-		Name: "QualityGraph", Unit: "arc", Packages: []string{"internal/shapegen", "graph/csr"},
+		Name: "QualityGraph", Unit: "arc", Fixture: true, Packages: []string{"internal/shapegen", "graph/csr"},
 		Params: []perf.ParamSpec{
 			{Name: "gen", Kind: perf.KindString, Default: GenCliques, Doc: "generator: cliques, sbm, lfr or rmat"},
 			{Name: "name", Kind: perf.KindString, Doc: "fixture name (default: the generator)"},

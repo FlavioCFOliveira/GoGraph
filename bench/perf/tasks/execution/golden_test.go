@@ -31,7 +31,7 @@ func computeGoldens(t *testing.T, scale string) (read, builtins map[string]golde
 	if err != nil {
 		t.Fatal(err)
 	}
-	f, err := fixture.Open(ctx, "", fixture.Spec{Generator: fixture.GenLDBC, Nodes: nodes, Degree: degree, Seed: scriptSeed, Target: fixture.Memory}, fixture.OpenOptions{})
+	f, err := fixture.Open(ctx, "", fixture.Spec{Generator: fixture.GenLDBCSNB, Nodes: nodes, Degree: degree, Seed: scriptSeed, Target: fixture.Memory}, fixture.OpenOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -22,6 +22,7 @@ func TestMain(m *testing.M) { goleak.VerifyTestMain(m) }
 
 var specs = []Spec{
 	{Generator: GenLDBC, Nodes: 300, Degree: 4, Seed: 11, Target: Store},
+	{Generator: GenLDBCSNB, Nodes: 300, Degree: 4, Seed: 11, Target: Store},
 	{Generator: GenRMAT, Nodes: 256, Degree: 4, Seed: 11, Target: Store},
 	{Generator: GenErdosRenyi, Nodes: 200, Degree: 3, Seed: 11, Target: Store},
 	{Generator: GenBarabasiAlbert, Nodes: 200, Degree: 3, Seed: 11, Target: Store},

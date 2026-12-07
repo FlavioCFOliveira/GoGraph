@@ -435,20 +435,45 @@ func (s *state) queries(r *rand.Rand) {
 
 // task adapts closures to perf.Task; nil setup and teardown do nothing.
 type task struct {
-	setup    func(context.Context, *perf.RunContext) error
-	do       func(context.Context, *perf.RunContext, perf.Worker) (perf.Result, error)
+	setup func(context.Context, *perf.RunContext) error
+	// setupWorker, when non-nil, replaces setup and receives the execution's
+	// Worker (perf.WorkerSetup).
+	setupWorker func(context.Context, *perf.RunContext, perf.Worker) error
+	do          func(context.Context, *perf.RunContext, perf.Worker) (perf.Result, error)
+	// verify, when non-nil, digests and checks the output after the clock
+	// stops (perf.Verifier); nil keeps Do's digest.
+	verify   func(context.Context, *perf.RunContext, perf.Worker, perf.Result) (uint64, error)
 	teardown func(context.Context, *perf.RunContext, perf.Result) error
 }
 
+var (
+	_ perf.WorkerSetup = (*task)(nil)
+	_ perf.Verifier    = (*task)(nil)
+)
+
 func (t *task) Setup(ctx context.Context, rc *perf.RunContext) error {
-	if t.setup == nil {
-		return nil
+	return t.SetupWorker(ctx, rc, perf.Worker{Width: 1})
+}
+
+func (t *task) SetupWorker(ctx context.Context, rc *perf.RunContext, w perf.Worker) error {
+	switch {
+	case t.setupWorker != nil:
+		return t.setupWorker(ctx, rc, w)
+	case t.setup != nil:
+		return t.setup(ctx, rc)
 	}
-	return t.setup(ctx, rc)
+	return nil
 }
 
 func (t *task) Do(ctx context.Context, rc *perf.RunContext, w perf.Worker) (perf.Result, error) {
 	return t.do(ctx, rc, w)
+}
+
+func (t *task) Verify(ctx context.Context, rc *perf.RunContext, w perf.Worker, res perf.Result) (uint64, error) {
+	if t.verify == nil {
+		return res.Digest, nil
+	}
+	return t.verify(ctx, rc, w, res)
 }
 
 func (t *task) Teardown(ctx context.Context, rc *perf.RunContext, res perf.Result) error {
@@ -484,7 +509,7 @@ func Register(reg *perf.Registry) error {
 	}
 	return errors.Join(
 		reg.Register(&perf.TaskType{
-			Name: "IndexOpen", Unit: "node", Packages: []string{"graph/lpg", "graph/index"},
+			Name: "IndexOpen", Unit: "node", Fixture: true, Packages: []string{"graph/lpg", "graph/index"},
 			Params: []perf.ParamSpec{{Name: "degree", Kind: perf.KindInt, Default: "4", Doc: "LINK relationships per node"}},
 			New:    f.newOpen,
 		}),
@@ -964,29 +989,62 @@ func countOf(c *count.Store, rt uint32, q countQuery) int64 {
 	}
 }
 
+// readOp is one index read: pick chooses the execution's query from its
+// Worker (nil: no query), run is the measured index call and keeps its output
+// in its closure, digest digests that output and checks it against the naive
+// tables.
+type readOp struct {
+	pick   func(s *state, w perf.Worker) int
+	run    func(s *state, x any, q int) (count int64, err error)
+	digest func(s *state, t *tables, q int) (uint64, error)
+}
+
 // reader is the common shape of a read task: Setup fetches the state, the
-// naive tables and the index under test (outside the timed region); Do runs
-// one query.
-func (f *family) reader(fetch func(*state) (any, error), do func(s *state, t *tables, x any, w perf.Worker) (perf.Result, error)) *task {
+// naive tables and the index under test and picks the query; Do runs the
+// index call alone; Verify digests its output and checks it against the
+// naive scan. Only Do is timed.
+func (f *family) reader(fetch func(*state) (any, error), op readOp) *task {
 	var s *state
 	var t *tables
 	var x any
+	var q int
+	ran := false
 	return &task{
-		setup: func(_ context.Context, rc *perf.RunContext) (err error) {
+		setupWorker: func(_ context.Context, rc *perf.RunContext, w perf.Worker) (err error) {
+			ran = false
 			if s, err = f.get(rc); err != nil {
 				return err
 			}
 			t = s.curTables()
 			s.mu.Lock()
-			defer s.mu.Unlock()
 			x, err = fetch(s)
+			s.mu.Unlock()
+			if err == nil && op.pick != nil {
+				q = op.pick(s, w)
+			}
 			return err
 		},
-		do: func(_ context.Context, _ *perf.RunContext, w perf.Worker) (perf.Result, error) {
-			return do(s, t, x, w)
+		do: func(context.Context, *perf.RunContext, perf.Worker) (perf.Result, error) {
+			n, err := op.run(s, x, q)
+			ran = err == nil
+			return perf.Result{Count: n}, err
+		},
+		verify: func(_ context.Context, _ *perf.RunContext, _ perf.Worker, res perf.Result) (uint64, error) {
+			if !ran {
+				return res.Digest, nil
+			}
+			return op.digest(s, t, q)
 		},
 	}
 }
+
+// pickSalt returns a readOp pick drawing s.pick(w, salt).
+func pickSalt(salt uint64) func(*state, perf.Worker) int {
+	return func(s *state, w perf.Worker) int { return s.pick(w, salt) }
+}
+
+// checked returns d with check's verdict.
+func checked(name string, q int, d, want uint64) (uint64, error) { return d, check(name, q, d, want) }
 
 func built[T any](x *T, kind string) (any, error) {
 	if x == nil {
@@ -1007,21 +1065,31 @@ func (f *family) newSeekEq(p perf.Params) (perf.Task, error) {
 	if err != nil {
 		return nil, err
 	}
+	var out *roaring64.Bitmap
+	digest := func(name string) func(*state, *tables, int) (uint64, error) {
+		return func(_ *state, t *tables, q int) (uint64, error) {
+			return checked(name, q, bitmapDigest(out), t.expEq[q])
+		}
+	}
 	switch kind {
 	case kindHash:
-		return f.reader(func(s *state) (any, error) { return built(s.hsh, kind) },
-			func(s *state, t *tables, x any, w perf.Worker) (perf.Result, error) {
-				q := s.pick(w, 1)
-				d := bitmapDigest(x.(*hash.Index[int64]).Lookup(s.eqVals[q])) //nolint:forcetypeassert // fetch returns this type
-				return perf.Result{Count: 1, Digest: d}, check("SeekEq(hash)", q, d, t.expEq[q])
-			}), nil
+		return f.reader(func(s *state) (any, error) { return built(s.hsh, kind) }, readOp{
+			pick: pickSalt(1),
+			run: func(s *state, x any, q int) (int64, error) {
+				out = x.(*hash.Index[int64]).Lookup(s.eqVals[q]) //nolint:forcetypeassert // fetch returns this type
+				return 1, nil
+			},
+			digest: digest("SeekEq(hash)"),
+		}), nil
 	case kindBTree:
-		return f.reader(func(s *state) (any, error) { return built(s.bt, kind) },
-			func(s *state, t *tables, x any, w perf.Worker) (perf.Result, error) {
-				q := s.pick(w, 1)
-				d := bitmapDigest(x.(*btree.Index[float64]).Lookup(float64(s.eqVals[q]))) //nolint:forcetypeassert // fetch returns this type
-				return perf.Result{Count: 1, Digest: d}, check("SeekEq(btree)", q, d, t.expEq[q])
-			}), nil
+		return f.reader(func(s *state) (any, error) { return built(s.bt, kind) }, readOp{
+			pick: pickSalt(1),
+			run: func(s *state, x any, q int) (int64, error) {
+				out = x.(*btree.Index[float64]).Lookup(float64(s.eqVals[q])) //nolint:forcetypeassert // fetch returns this type
+				return 1, nil
+			},
+			digest: digest("SeekEq(btree)"),
+		}), nil
 	}
 	return nil, fmt.Errorf("indexes: SeekEq kind %q is neither hash nor btree", kind)
 }
@@ -1031,23 +1099,33 @@ func (f *family) newSeekRange(p perf.Params) (perf.Task, error) {
 	if err != nil {
 		return nil, err
 	}
+	var out *roaring64.Bitmap
+	digest := func(name string) func(*state, *tables, int) (uint64, error) {
+		return func(_ *state, t *tables, q int) (uint64, error) {
+			return checked(name, q, bitmapDigest(out), t.expRange[q])
+		}
+	}
 	switch kind {
 	case kindBTree:
-		return f.reader(func(s *state) (any, error) { return built(s.bt, kind) },
-			func(s *state, t *tables, x any, w perf.Worker) (perf.Result, error) {
-				q := s.pick(w, 2)
+		return f.reader(func(s *state) (any, error) { return built(s.bt, kind) }, readOp{
+			pick: pickSalt(2),
+			run: func(s *state, x any, q int) (int64, error) {
 				r := s.ranges[q]
-				d := bitmapDigest(x.(*btree.Index[float64]).Range(float64(r.lo), float64(r.hi))) //nolint:forcetypeassert // fetch returns this type
-				return perf.Result{Count: 1, Digest: d}, check("SeekRange(btree)", q, d, t.expRange[q])
-			}), nil
+				out = x.(*btree.Index[float64]).Range(float64(r.lo), float64(r.hi)) //nolint:forcetypeassert // fetch returns this type
+				return 1, nil
+			},
+			digest: digest("SeekRange(btree)"),
+		}), nil
 	case kindBSI:
-		return f.reader(func(s *state) (any, error) { return built(s.bs, kind) },
-			func(s *state, t *tables, x any, w perf.Worker) (perf.Result, error) {
-				q := s.pick(w, 2)
+		return f.reader(func(s *state) (any, error) { return built(s.bs, kind) }, readOp{
+			pick: pickSalt(2),
+			run: func(s *state, x any, q int) (int64, error) {
 				r := s.ranges[q]
-				d := bitmapDigest(x.(*bsi.Index).Range(float64(r.lo), float64(r.hi))) //nolint:forcetypeassert // fetch returns this type
-				return perf.Result{Count: 1, Digest: d}, check("SeekRange(bsi)", q, d, t.expRange[q])
-			}), nil
+				out = x.(*bsi.Index).Range(float64(r.lo), float64(r.hi)) //nolint:forcetypeassert // fetch returns this type
+				return 1, nil
+			},
+			digest: digest("SeekRange(bsi)"),
+		}), nil
 	}
 	return nil, fmt.Errorf("indexes: SeekRange kind %q is neither btree nor bsi", kind)
 }
@@ -1055,56 +1133,70 @@ func (f *family) newSeekRange(p perf.Params) (perf.Task, error) {
 // newBSISum sums v over the Item nodes of a range: the range bitmap, then the
 // bit-sliced sum over it.
 func (f *family) newBSISum(perf.Params) (perf.Task, error) {
-	return f.reader(func(s *state) (any, error) { return built(s.bs, kindBSI) },
-		func(s *state, t *tables, x any, w perf.Worker) (perf.Result, error) {
+	var sum int64
+	return f.reader(func(s *state) (any, error) { return built(s.bs, kindBSI) }, readOp{
+		pick: pickSalt(3),
+		run: func(s *state, x any, q int) (int64, error) {
 			idx := x.(*bsi.Index) //nolint:forcetypeassert // fetch returns this type
-			q := s.pick(w, 3)
 			r := s.ranges[q]
-			sum, err := idx.View().Sum(idx.Range(float64(r.lo), float64(r.hi))).Int64()
-			if err != nil {
-				return perf.Result{}, err
-			}
-			d := mix(uint64(sum))                                                                    //nolint:gosec // G115: bit pattern
-			return perf.Result{Count: 1, Digest: d}, check("BSISum", q, d, mix(uint64(t.expSum[q]))) //nolint:gosec // G115: bit pattern
-		}), nil
+			var err error
+			sum, err = idx.View().Sum(idx.Range(float64(r.lo), float64(r.hi))).Int64()
+			return 1, err
+		},
+		digest: func(_ *state, t *tables, q int) (uint64, error) {
+			return checked("BSISum", q, mix(uint64(sum)), mix(uint64(t.expSum[q]))) //nolint:gosec // G115: bit patterns
+		},
+	}), nil
 }
 
 func (f *family) newLabelScan(perf.Params) (perf.Task, error) {
-	return f.reader(func(s *state) (any, error) { return built(s.lab, kindLabel) },
-		func(s *state, t *tables, x any, _ perf.Worker) (perf.Result, error) {
-			ids := x.(*label.Index).Scan(s.lItem) //nolint:forcetypeassert // fetch returns this type
+	var ids []graph.NodeID
+	return f.reader(func(s *state) (any, error) { return built(s.lab, kindLabel) }, readOp{
+		run: func(s *state, x any, _ int) (int64, error) {
+			ids = x.(*label.Index).Scan(s.lItem) //nolint:forcetypeassert // fetch returns this type
+			return int64(len(ids)), nil
+		},
+		digest: func(_ *state, t *tables, _ int) (uint64, error) {
 			var d uint64
 			for _, id := range ids {
 				d += mix(uint64(id))
 			}
-			return perf.Result{Count: int64(len(ids)), Digest: d}, check("LabelScan", 0, d, bitmapDigest(t.itemSet))
-		}), nil
+			return checked("LabelScan", 0, d, bitmapDigest(t.itemSet))
+		},
+	}), nil
 }
 
 func (f *family) newCountLookup(perf.Params) (perf.Task, error) {
-	return f.reader(func(s *state) (any, error) { return built(s.cnt, kindCount) },
-		func(s *state, _ *tables, x any, w perf.Worker) (perf.Result, error) {
-			q := s.pick(w, 4) % len(s.countQ)
-			cq := s.countQ[q]
-			got := countOf(x.(*count.Store), s.rLink, cq)                                                 //nolint:forcetypeassert // fetch returns this type
-			d := mix(uint64(got))                                                                         //nolint:gosec // G115: bit pattern
-			return perf.Result{Count: 1, Digest: d}, check("CountLookup", q, d, mix(uint64(cq.expected))) //nolint:gosec // G115: bit pattern
-		}), nil
+	var got int64
+	return f.reader(func(s *state) (any, error) { return built(s.cnt, kindCount) }, readOp{
+		pick: func(s *state, w perf.Worker) int { return s.pick(w, 4) % len(s.countQ) },
+		run: func(s *state, x any, q int) (int64, error) {
+			got = countOf(x.(*count.Store), s.rLink, s.countQ[q]) //nolint:forcetypeassert // fetch returns this type
+			return 1, nil
+		},
+		digest: func(s *state, _ *tables, q int) (uint64, error) {
+			return checked("CountLookup", q, mix(uint64(got)), mix(uint64(s.countQ[q].expected))) //nolint:gosec // G115: bit patterns
+		},
+	}), nil
 }
 
 func (f *family) newRelPropSeek(perf.Params) (perf.Task, error) {
 	var buf []relprop.Hit
-	return f.reader(func(s *state) (any, error) { return built(s.rel, kindRelProp) },
-		func(s *state, t *tables, x any, w perf.Worker) (perf.Result, error) {
-			q := s.pick(w, 5)
+	return f.reader(func(s *state) (any, error) { return built(s.rel, kindRelProp) }, readOp{
+		pick: pickSalt(5),
+		run: func(s *state, x any, q int) (int64, error) {
 			r := s.wRange[q]
 			buf = x.(*relprop.Index).SeekNumberRange(float64(r.lo), float64(r.hi), buf[:0]) //nolint:forcetypeassert // fetch returns this type
+			return 1, nil
+		},
+		digest: func(_ *state, t *tables, q int) (uint64, error) {
 			var d uint64
 			for _, h := range buf {
 				d += mix(h.Handle)
 			}
-			return perf.Result{Count: 1, Digest: d}, check("RelPropSeek", q, d, t.expRel[q])
-		}), nil
+			return checked("RelPropSeek", q, d, t.expRel[q])
+		},
+	}), nil
 }
 
 // newStatsEstimate answers a NDV and a "v <= bound" selectivity question from
@@ -1116,31 +1208,38 @@ func (f *family) newStatsEstimate(perf.Params) (perf.Task, error) {
 		c   *stats.Collector[int64]
 		hll *stats.HLL
 	}
+	var sel, ndv, bucketErr float64
 	return f.reader(func(s *state) (any, error) {
 		if s.st == nil {
 			return nil, fmt.Errorf("%w: run IndexBuild(kind: %q) first", ErrNotBuilt, kindStats)
 		}
 		return pub{s.st, s.hll}, nil
-	}, func(s *state, t *tables, x any, w perf.Worker) (perf.Result, error) {
-		ps := x.(pub) //nolint:forcetypeassert // fetch returns this type
-		q := s.pick(w, 6)
-		st, ok := ps.c.Lookup(s.lItem, s.pV)
-		if !ok {
-			return perf.Result{}, fmt.Errorf("%w: no statistics for (Item, v)", ErrVerify)
-		}
-		h, ok := st.Histogram(0)
-		if !ok {
-			return perf.Result{}, fmt.Errorf("%w: no histogram for (Item, v)", ErrVerify)
-		}
-		sel := h.Selectivity(s.ranges[q].hi, stats.OpLe, cmp.Compare[int64])
-		ndv := ps.hll.Estimate()
-		if diff := math.Abs(sel - t.expLE[q]); diff > h.BucketError()+1e-12 {
-			return perf.Result{}, fmt.Errorf("%w: selectivity %.6f, exact %.6f, beyond the bucket error %.6f", ErrVerify, sel, t.expLE[q], h.BucketError())
-		}
-		if exact := float64(t.ndv); math.Abs(ndv-exact) > math.Max(5*0.01625*exact, 2) {
-			return perf.Result{}, fmt.Errorf("%w: NDV estimate %.1f, exact %.0f", ErrVerify, ndv, exact)
-		}
-		return perf.Result{Count: 1, Digest: mix(math.Float64bits(sel) ^ math.Float64bits(ndv))}, nil
+	}, readOp{
+		pick: pickSalt(6),
+		run: func(s *state, x any, q int) (int64, error) {
+			ps := x.(pub) //nolint:forcetypeassert // fetch returns this type
+			st, ok := ps.c.Lookup(s.lItem, s.pV)
+			if !ok {
+				return 0, fmt.Errorf("%w: no statistics for (Item, v)", ErrVerify)
+			}
+			h, ok := st.Histogram(0)
+			if !ok {
+				return 0, fmt.Errorf("%w: no histogram for (Item, v)", ErrVerify)
+			}
+			sel = h.Selectivity(s.ranges[q].hi, stats.OpLe, cmp.Compare[int64])
+			ndv = ps.hll.Estimate()
+			bucketErr = h.BucketError()
+			return 1, nil
+		},
+		digest: func(_ *state, t *tables, q int) (uint64, error) {
+			if diff := math.Abs(sel - t.expLE[q]); diff > bucketErr+1e-12 {
+				return 0, fmt.Errorf("%w: selectivity %.6f, exact %.6f, beyond the bucket error %.6f", ErrVerify, sel, t.expLE[q], bucketErr)
+			}
+			if exact := float64(t.ndv); math.Abs(ndv-exact) > math.Max(5*0.01625*exact, 2) {
+				return 0, fmt.Errorf("%w: NDV estimate %.1f, exact %.0f", ErrVerify, ndv, exact)
+			}
+			return mix(math.Float64bits(sel) ^ math.Float64bits(ndv)), nil
+		},
 	}), nil
 }
 

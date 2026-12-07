@@ -41,7 +41,8 @@ func hist(vals ...int64) *stats.Histogram {
 }
 
 // fixedRecords is one deterministic record set over two rounds: a ">" load
-// sequence with a latency histogram, and a parallel block of four Search
+// sequence with a latency histogram, marked as a fixture build (fixture
+// column "yes"), and a parallel block of four Search
 // workers whose wall rate comes from the block's own record.
 func fixedRecords() []perf.Record {
 	ms := time.Millisecond.Nanoseconds()
@@ -51,7 +52,7 @@ func fixedRecords() []perf.Record {
 	for round := range 2 {
 		f := int64(round + 1)
 		recs = append(recs, perf.Record{Path: "Load", Task: "Load", Unit: "doc", Round: round, RunNum: run, Parent: -1,
-			StartNs: at, ElapsedNs: 10 * ms * f, Count: 1000, AllocMeasured: true, AllocBytes: 4096 * uint64(f), AllocObjects: 10, Latency: hist(5000, 7000, 9000, 120000)})
+			StartNs: at, ElapsedNs: 10 * ms * f, Count: 1000, Fixture: true, AllocMeasured: true, AllocBytes: 4096 * uint64(f), AllocObjects: 10, Latency: hist(5000, 7000, 9000, 120000)})
 		run++
 		at += 10 * ms * f
 		par := run
@@ -530,7 +531,7 @@ func TestRecordStreamRoundTrip(t *testing.T) {
 	recs := []perf.Record{
 		{Path: "A/B", Task: "B", Unit: "op", Round: 2, RunNum: 7, Parent: 3, Worker: 5, OriginNs: 11, StartNs: 13, WindowNs: 29,
 			ElapsedNs: 17, Count: 19, Background: 4, Expected: 23, Digest: 0xdeadbeefcafe, AllocMeasured: true, AllocBytes: 31,
-			AllocObjects: 37, GCCycles: 41, Overlap: 43, PaceStarts: 47, PaceLateNs: 53, PaceLateMaxNs: 59, Latency: h, Variable: true},
+			AllocObjects: 37, GCCycles: 41, Overlap: 43, PaceStarts: 47, PaceLateNs: 53, PaceLateMaxNs: 59, Latency: h, Variable: true, Fixture: true},
 		{Path: "C", Task: "C", Unit: "doc", Parent: -1, Count: 0, ElapsedNs: 0, Digest: 0},
 	}
 	var b []byte

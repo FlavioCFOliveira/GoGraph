@@ -215,6 +215,16 @@ must close; none is a Lucene principle, all are measured facts.
 * `perf.Verifier` (#3277): an optional `Verify(ctx, rc, w, res) (digest,
   error)` runs after Do's end readings and before `Teardown`, outside every
   measured region; its digest replaces `Result.Digest`.
+* `perf.WorkerSetup` (#3277): an optional `SetupWorker(ctx, rc, w)` replaces
+  `Setup` and receives the `Worker` of the execution it prepares, so inputs
+  partitioned by worker are drawn outside the timed region. It is an optional
+  interface rather than a new `Setup` signature so that task types written
+  against `Setup` keep working unchanged.
+* `TaskType.Fixture` (#3278): marks a task whose `Do` builds a fixture or a
+  long-lived state. The engine copies it to `Record.Fixture`; report views show
+  a `fixture` column ("yes"), `records.jsonl` carries `"fixture": true`, the
+  benchstat name carries `/fixture=yes`, and `gograph-bench list` shows the
+  unit as "(fixture build)", so a build rate is never read as throughput.
 
 ## 11. Variable-work records
 

@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf"
@@ -18,12 +16,23 @@ import (
 var writePackages = []string{"cypher", "cypher/exec", "graph/lpg", "graph/mvcc"}
 
 // writeStatement returns the text of a named write statement and how its
-// successful execution changes the graph's property count. The named
-// statements key a BenchW node by $k: create adds one node with two properties
-// and a self-loop, merge matches it, set rewrites one existing property, and
-// delete removes the node and its loop. ic5, ic6, ic8, ic12 and ic13 are the
-// writing query files of bench/cypher_ldbc/queries.
-func writeStatement(name, dir string) (text string, props func(*exec.QueryCounters) int64, err error) {
+// successful execution changes the graph's property count. Each name states
+// what its statement does. The keyed statements address a BenchW node by $k:
+// create adds one node with two properties and a self-loop, merge matches it,
+// set rewrites one existing property, and delete removes the node and its
+// loop. The unkeyed statements are fixed CREATE and MERGE statements
+// (formerly the query files ic5, ic6, ic8, ic12 and ic13 of
+// bench/cypher_ldbc/queries, which are not LDBC queries):
+//
+//   - create-person: CREATE (n:Person), a new unnamed Person every execution;
+//   - merge-city: MERGE (n:City), which matches an existing City (the fixture
+//     has some), so it creates nothing;
+//   - create-company: CREATE (n:Company);
+//   - create-person-alice: CREATE (n:Person {name: 'Alice'}), a new node every
+//     execution;
+//   - merge-person-bob: MERGE (n:Person {name: 'Bob'}), which creates the node
+//     on its first execution and matches it afterwards.
+func writeStatement(name string) (text string, props func(*exec.QueryCounters) int64, err error) {
 	added := func(c *exec.QueryCounters) int64 { return c.PropertiesSet }
 	switch name {
 	case "create":
@@ -34,19 +43,22 @@ func writeStatement(name, dir string) (text string, props func(*exec.QueryCounte
 		return "MATCH (a:BenchW {k: $k}) SET a.v = a.v + 1", func(*exec.QueryCounters) int64 { return 0 }, nil
 	case "delete":
 		return "MATCH (a:BenchW {k: $k}) DETACH DELETE a", func(c *exec.QueryCounters) int64 { return -2 * c.NodesDeleted }, nil
-	case "ic5", "ic6", "ic8", "ic12", "ic13":
-		root, err := resolve(dir)
-		if err != nil {
-			return "", nil, err
-		}
-		b, err := os.ReadFile(filepath.Join(root, name+".cypher")) //nolint:gosec // G304: a named query file
-		if err != nil {
-			return "", nil, err
-		}
-		return strings.TrimSpace(string(b)), added, nil
+	case "create-person":
+		return "CREATE (n:Person)", added, nil
+	case "merge-city":
+		return "MERGE (n:City)", added, nil
+	case "create-company":
+		return "CREATE (n:Company)", added, nil
+	case "create-person-alice":
+		return "CREATE (n:Person {name: 'Alice'})", added, nil
+	case "merge-person-bob":
+		return "MERGE (n:Person {name: 'Bob'})", added, nil
 	}
-	return "", nil, fmt.Errorf("%w: write statement %q; known: create, merge, set, delete, ic5, ic6, ic8, ic12, ic13", perf.ErrInvalidValue, name)
+	return "", nil, fmt.Errorf("%w: write statement %q; known: %s", perf.ErrInvalidValue, name, strings.Join(writeStatements, ", "))
 }
+
+// writeStatements are the names writeStatement knows.
+var writeStatements = []string{"create", "merge", "set", "delete", "create-person", "merge-city", "create-company", "create-person-alice", "merge-person-bob"}
 
 // countersDigest folds a statement's counters into a digest.
 func countersDigest(name string, c *exec.QueryCounters) uint64 {
@@ -125,16 +137,14 @@ func graphCounts(ctx context.Context, e *cypher.Engine) (counts, error) {
 
 func registerWrite(reg *perf.Registry, k keys) error {
 	stmtParams := []perf.ParamSpec{
-		{Name: "stmt", Kind: perf.KindString, Required: true, Doc: "create, merge, set, delete, ic5, ic6, ic8, ic12 or ic13"},
-		{Name: "dir", Kind: perf.KindString, Default: DefaultQueryDir, Doc: "query directory of the ic statements"},
+		{Name: "stmt", Kind: perf.KindString, Required: true, Doc: strings.Join(writeStatements, ", ")},
 	}
 	newStmt := func(p perf.Params) (string, string, func(*exec.QueryCounters) int64, error) {
-		name, err1 := p.Str("stmt")
-		dir, err2 := p.Str("dir")
-		if err := errors.Join(err1, err2); err != nil {
+		name, err := p.Str("stmt")
+		if err != nil {
 			return "", "", nil, err
 		}
-		text, props, err := writeStatement(name, dir)
+		text, props, err := writeStatement(name)
 		return name, text, props, err
 	}
 	setup := func(s **engineState, hot *bool) func(context.Context, *perf.RunContext) error {
@@ -184,7 +194,7 @@ func registerWrite(reg *perf.Registry, k keys) error {
 		})),
 		reg.Register(withCheck(&perf.TaskType{
 			Name: "CypherExplicitTx", Unit: "tx", Packages: writePackages,
-			Params:   append(stmtParams[:1:1], perf.ParamSpec{Name: "n", Kind: perf.KindInt, Default: "2", Doc: "statements per transaction"}, stmtParams[1]),
+			Params:   append(stmtParams[:1:1], perf.ParamSpec{Name: "n", Kind: perf.KindInt, Default: "2", Doc: "statements per transaction"}),
 			Expected: []error{cypher.ErrSerializationConflict},
 			New: func(p perf.Params) (perf.Task, error) {
 				name, text, props, err := newStmt(p)

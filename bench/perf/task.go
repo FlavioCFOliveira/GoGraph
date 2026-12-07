@@ -15,9 +15,9 @@
 //
 // Execution model, as in Lucene:
 //
-//   - Every task execution runs Setup, a measured Do, an optional unmeasured
-//     Verify (Verifier), and Teardown; only Do is timed. Do returns its own
-//     work count.
+//   - Every task execution runs Setup (or SetupWorker, WorkerSetup), a
+//     measured Do, an optional unmeasured Verify (Verifier), and Teardown;
+//     only Do is timed. Do returns its own work count.
 //   - A sequence adds no count of its own: its count, expected-error count and
 //     digest are its children's sum. A sequence's ": N" repeats its children
 //     inside one execution, so it yields one record.
@@ -166,6 +166,25 @@ type Verifier interface {
 	Verify(ctx context.Context, rc *RunContext, w Worker, res Result) (digest uint64, err error)
 }
 
+// WorkerSetup is implemented by a Task whose unmeasured preparation needs the
+// identity of the execution it prepares, for example to draw that execution's
+// input from a feed partitioned by worker index, so the draw stays out of the
+// timed Do. The engine calls SetupWorker in place of Setup, with exactly the
+// Worker (Index, Width and Iter) that the following Do receives.
+//
+// SetupWorker may return ErrExhausted: it then ends the nearest enclosing
+// ": *" sequence, as from Do, and aborts the run anywhere else. Teardown is not
+// called after a failed SetupWorker, as after a failed Setup. When the
+// execution then does not start (a timed sequence whose deadline passed),
+// Teardown runs and the next SetupWorker of that task receives the same
+// Worker again.
+//
+// Concurrency: as for Task, one instance is called from one goroutine at a
+// time.
+type WorkerSetup interface {
+	SetupWorker(ctx context.Context, rc *RunContext, w Worker) error
+}
+
 // Result is what one Do produced: Count work units of the task's Unit, and a
 // Digest of the produced data that lets a run verify its own output.
 //
@@ -197,6 +216,13 @@ type Worker struct {
 // control — never timed, recorded or counted — and rejects it inside parallel
 // blocks and background items.
 //
+// Fixture marks a task whose measured Do builds a fixture or a long-lived
+// state that later tasks read (a graph load, a store or engine open, a server
+// start). Its record times real GoGraph work and counts the units it built,
+// but its rate is a one-off build rate, not steady-state throughput: the
+// engine copies the mark to Record.Fixture, and the report views and outputs
+// label such rows so they are not read as benchmark throughput.
+//
 // Serial marks a task that must not run inside a parallel block or a
 // background item, for example because its setup resets state shared by every
 // worker: Bind rejects it there, naming the task and the enclosing block.
@@ -217,6 +243,7 @@ type TaskType struct {
 	Expected []error
 	Report   bool
 	Serial   bool
+	Fixture  bool
 	Check    func(Params) error
 	New      func(Params) (Task, error)
 }

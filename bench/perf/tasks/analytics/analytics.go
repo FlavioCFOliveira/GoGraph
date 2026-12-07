@@ -180,14 +180,17 @@ func pageRankKernel(p perf.Params) (csrfix.Kernel, error) {
 		return csrfix.Kernel{}, err
 	}
 	var ranks []float64
+	var it int
+	opts := centrality.DefaultPageRankOptions()
+	opts.Tolerance, opts.Damping = tol, damping
 	return csrfix.Kernel{
 		Run: func(ctx context.Context, g *csrfix.Graph, _ csrfix.Query) (perf.Result, error) {
-			opts := centrality.DefaultPageRankOptions()
-			opts.Tolerance, opts.Damping = tol, damping
-			var it int
 			var err error
 			ranks, it, err = centrality.PageRankCtx(ctx, g.C, opts)
-			return perf.Result{Count: int64(len(g.Live)), Digest: csrfix.Fold(floatsDigest(ranks), uint64(it))}, err //nolint:gosec // G115: it >= 0
+			return perf.Result{Count: int64(len(g.Live))}, err
+		},
+		Digest: func(*csrfix.Graph, csrfix.Query, perf.Result) uint64 {
+			return csrfix.Fold(floatsDigest(ranks), uint64(it)) //nolint:gosec // G115: it >= 0
 		},
 		Check: func(_ context.Context, g *csrfix.Graph, _ csrfix.Query, _ perf.Result) error {
 			g.SetResult("PageRank", ranks)
@@ -245,7 +248,10 @@ func pprKernel(p perf.Params) (csrfix.Kernel, error) {
 		Run: func(ctx context.Context, g *csrfix.Graph, q csrfix.Query) (perf.Result, error) {
 			var err error
 			ranks, err = centrality.PersonalisedPushPageRankCtx(ctx, g.C, q.Src, opts)
-			return perf.Result{Count: 1, Digest: csrfix.Fold(floatsDigest(ranks), uint64(q.Src))}, err
+			return perf.Result{Count: 1}, err
+		},
+		Digest: func(_ *csrfix.Graph, q csrfix.Query, _ perf.Result) uint64 {
+			return csrfix.Fold(floatsDigest(ranks), uint64(q.Src))
 		},
 		Check: func(_ context.Context, g *csrfix.Graph, q csrfix.Query, _ perf.Result) error {
 			g.SetResult("PersonalisedPushPageRank", ranks)
@@ -359,8 +365,9 @@ func betweennessKernel(form string) func(perf.Params) (csrfix.Kernel, error) {
 				default:
 					bc, err = centrality.WeightedBetweennessCtx(ctx, g.C)
 				}
-				return perf.Result{Count: int64(len(g.Live)), Digest: floatsDigest(bc)}, err
+				return perf.Result{Count: int64(len(g.Live))}, err
 			},
+			Digest: func(*csrfix.Graph, csrfix.Query, perf.Result) uint64 { return floatsDigest(bc) },
 			Check: func(_ context.Context, g *csrfix.Graph, _ csrfix.Query, _ perf.Result) error {
 				name := map[string]string{"serial": "Betweenness", "parallel": "BetweennessParallel", "weighted": "WeightedBetweenness"}[form]
 				g.SetResult(name, bc)
@@ -395,8 +402,9 @@ func distanceKernel(harmonic bool) func(perf.Params) (csrfix.Kernel, error) {
 				} else {
 					out, err = centrality.ClosenessCtx(ctx, g.C)
 				}
-				return perf.Result{Count: int64(len(g.Live)), Digest: floatsDigest(out)}, err
+				return perf.Result{Count: int64(len(g.Live))}, err
 			},
+			Digest: func(*csrfix.Graph, csrfix.Query, perf.Result) uint64 { return floatsDigest(out) },
 			Check: func(_ context.Context, g *csrfix.Graph, _ csrfix.Query, _ perf.Result) error {
 				g.SetResult(name, out)
 				if g.N > csrfix.QuadraticLimit {
@@ -518,10 +526,10 @@ func spectralKernel(katz bool) func(perf.Params) (csrfix.Kernel, error) {
 			name = "Katz"
 		}
 		var out []float64
+		var it int
 		return csrfix.Kernel{
 			Views: csrfix.ViewSym.If(!katz),
 			Run: func(ctx context.Context, g *csrfix.Graph, _ csrfix.Query) (perf.Result, error) {
-				var it int
 				var err error
 				var c = g.C
 				if katz {
@@ -533,7 +541,10 @@ func spectralKernel(katz bool) func(perf.Params) (csrfix.Kernel, error) {
 					o.Tolerance = tol
 					out, it, err = centrality.EigenvectorCtx(ctx, g.Sym(), o)
 				}
-				return perf.Result{Count: int64(len(g.Live)), Digest: csrfix.Fold(floatsDigest(out), uint64(it))}, err //nolint:gosec // G115: it >= 0
+				return perf.Result{Count: int64(len(g.Live))}, err
+			},
+			Digest: func(*csrfix.Graph, csrfix.Query, perf.Result) uint64 {
+				return csrfix.Fold(floatsDigest(out), uint64(it)) //nolint:gosec // G115: it >= 0
 			},
 			Check: func(_ context.Context, g *csrfix.Graph, _ csrfix.Query, _ perf.Result) error {
 				g.SetResult(name, out)
@@ -581,11 +592,14 @@ func communityKernel(leiden bool) func(perf.Params) (csrfix.Kernel, error) {
 				} else {
 					part, err = community.LabelPropagationCtx(ctx, g.Sym(), community.DefaultLabelPropagationOptions())
 				}
+				return perf.Result{Count: int64(len(g.Live))}, err
+			},
+			Digest: func(*csrfix.Graph, csrfix.Query, perf.Result) uint64 {
 				h := csrfix.Fold(0, uint64(part.NumCommunities)) //nolint:gosec // G115: count >= 0
 				for _, c := range part.Community {
 					h = csrfix.Fold(h, uint64(int64(c))) //nolint:gosec // G115: bit pattern
 				}
-				return perf.Result{Count: int64(len(g.Live)), Digest: h}, err
+				return h
 			},
 			Check: func(_ context.Context, g *csrfix.Graph, _ csrfix.Query, _ perf.Result) error {
 				g.SetResult(name, part)

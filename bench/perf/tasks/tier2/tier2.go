@@ -145,6 +145,19 @@ func (t *Tier) fileDigest(r *csrfile.Reader) (uint64, error) {
 }
 
 // rawDigest is an order-dependent digest of CSR arrays.
+// rawSum is CSRFileScan's measured consumer of the mapped arrays: one add per
+// element, the least work that still reads every vertex offset and edge.
+func rawSum(verts []uint64, edges []graph.NodeID) uint64 {
+	var s uint64
+	for _, v := range verts {
+		s += v
+	}
+	for _, e := range edges {
+		s += uint64(e)
+	}
+	return s
+}
+
 func rawDigest(verts []uint64, edges []graph.NodeID) uint64 {
 	h := csrfix.Fold(0, uint64(len(verts)))
 	for _, v := range verts {
@@ -173,7 +186,7 @@ func Register(reg *perf.Registry) error {
 		f.Register(reg, ""),
 		reg.Register(bulkLoadTask(key)),
 		reg.Register(&perf.TaskType{
-			Name: "DiskBytes", Unit: "byte", Packages: []string{"store/csrfile"},
+			Name: "DiskBytes", Unit: "byte",
 			New: func(perf.Params) (perf.Task, error) {
 				return &csrfix.Task{DoFn: func(_ context.Context, rc *perf.RunContext, _ perf.Worker) (perf.Result, error) {
 					t, err := get(rc)
@@ -200,7 +213,7 @@ func Register(reg *perf.Registry) error {
 
 func bulkLoadTask(key perf.StateKey[*Tier]) *perf.TaskType {
 	return &perf.TaskType{
-		Name: "BulkLoad", Unit: "edge", Packages: []string{"store/bulk", "store/csrfile", "bench/perf/feed"},
+		Name: "BulkLoad", Unit: "edge", Packages: []string{"store/bulk", "store/csrfile"},
 		Params: []perf.ParamSpec{{Name: "degree", Kind: perf.KindInt, Default: "8", Doc: "edges per node"}},
 		New: func(p perf.Params) (perf.Task, error) {
 			degree, err := p.Int("degree")
@@ -351,13 +364,26 @@ func scanTask(get func(*perf.RunContext) (*Tier, error)) *perf.TaskType {
 					}
 					return err
 				},
+				// Do reads every mapped element once (rawSum); Verify reads the
+				// immutable mapping again and digests it, after the clock stops.
 				DoFn: func(context.Context, *perf.RunContext, perf.Worker) (perf.Result, error) {
 					var res perf.Result
 					err := r.Read(func(verts []uint64, edges []graph.NodeID, _ []byte) error {
-						res = perf.Result{Count: int64(len(edges)), Digest: rawDigest(verts, edges)}
+						res = perf.Result{Count: int64(len(edges)), Digest: rawSum(verts, edges)}
 						return nil
 					})
 					return res, err
+				},
+				VerifyFn: func(_ context.Context, _ *perf.RunContext, _ perf.Worker, res perf.Result) (uint64, error) {
+					if want := rawSum(t.mem.VerticesSlice(), t.mem.EdgesSlice()); res.Count > 0 && res.Digest != want {
+						return 0, fmt.Errorf("%w: CSRFileScan: sum %#x, loader CSR %#x", csrfix.ErrMismatch, res.Digest, want)
+					}
+					var d uint64
+					err := r.Read(func(verts []uint64, edges []graph.NodeID, _ []byte) error {
+						d = rawDigest(verts, edges)
+						return nil
+					})
+					return d, err
 				},
 				TeardownFn: func(_ context.Context, _ *perf.RunContext, res perf.Result) error {
 					if want := rawDigest(t.mem.VerticesSlice(), t.mem.EdgesSlice()); res.Count > 0 && res.Digest != want {
@@ -378,12 +404,13 @@ func externBFSTask(f *csrfix.Family, get func(*perf.RunContext) (*Tier, error)) 
 		New: func(perf.Params) (perf.Task, error) {
 			var t *Tier
 			var r *csrfile.Reader
-			var feedOf func(int) ([]int64, error)
 			var depth []int32
 			var src graph.NodeID
 			ok := false
 			return &csrfix.Task{
-				SetupFn: func(_ context.Context, rc *perf.RunContext) (err error) {
+				// SetupWorkerFn draws the execution's source and resets the
+				// depth scratch before the clock starts.
+				SetupWorkerFn: func(_ context.Context, rc *perf.RunContext, w perf.Worker) (err error) {
 					ok = false
 					if t, err = get(rc); err != nil {
 						return err
@@ -396,13 +423,12 @@ func externBFSTask(f *csrfix.Family, get func(*perf.RunContext) (*Tier, error)) 
 						return errors.New("tier2: no source feed is open; run Tier2Sources first")
 					}
 					g, err := s.Stream("ExternBFS")
-					feedOf = func(w int) ([]int64, error) { return g.Next(w) }
-					return err
-				},
-				DoFn: func(ctx context.Context, _ *perf.RunContext, w perf.Worker) (perf.Result, error) {
-					item, err := feedOf(w.Index)
 					if err != nil {
-						return perf.Result{}, err
+						return err
+					}
+					item, err := g.Next(w.Index)
+					if err != nil {
+						return err
 					}
 					src = t.live[uint64(item[0])%uint64(len(t.live))] //nolint:gosec // G115: items >= 0
 					n := len(t.mem.VerticesSlice()) - 1
@@ -412,14 +438,23 @@ func externBFSTask(f *csrfix.Family, get func(*perf.RunContext) (*Tier, error)) 
 					for i := range depth {
 						depth[i] = -1
 					}
+					return nil
+				},
+				DoFn: func(ctx context.Context, _ *perf.RunContext, _ perf.Worker) (perf.Result, error) {
 					var count int64
-					err = extern.BFSCtx(ctx, r, src, func(v graph.NodeID, d int) bool {
+					err := extern.BFSCtx(ctx, r, src, func(v graph.NodeID, d int) bool {
 						depth[v] = int32(d) //nolint:gosec // G115: depth < n
 						count++
 						return true
 					})
 					ok = err == nil
-					return perf.Result{Count: count, Digest: depthDigest(src, depth)}, err
+					return perf.Result{Count: count}, err
+				},
+				VerifyFn: func(_ context.Context, _ *perf.RunContext, _ perf.Worker, res perf.Result) (uint64, error) {
+					if !ok {
+						return res.Digest, nil
+					}
+					return depthDigest(src, depth), nil
 				},
 				TeardownFn: func(ctx context.Context, _ *perf.RunContext, res perf.Result) error {
 					if !ok {
@@ -447,7 +482,7 @@ func externBFSTask(f *csrfix.Family, get func(*perf.RunContext) (*Tier, error)) 
 
 func externPageRankTask(get func(*perf.RunContext) (*Tier, error)) *perf.TaskType {
 	return &perf.TaskType{
-		Name: "ExternPageRank", Unit: "node", Packages: []string{"search/extern", "store/csrfile", "search/centrality"},
+		Name: "ExternPageRank", Unit: "node", Packages: []string{"search/extern", "store/csrfile"},
 		Params: []perf.ParamSpec{{Name: "tolerance", Kind: perf.KindFloat, Default: "1e-6", Doc: "convergence tolerance (L1)"}},
 		New: func(p perf.Params) (perf.Task, error) {
 			tol, err := p.Float("tolerance")
@@ -457,6 +492,7 @@ func externPageRankTask(get func(*perf.RunContext) (*Tier, error)) *perf.TaskTyp
 			var t *Tier
 			var r *csrfile.Reader
 			var ranks []float64
+			var it int
 			return &csrfix.Task{
 				SetupFn: func(_ context.Context, rc *perf.RunContext) (err error) {
 					ranks = nil
@@ -468,14 +504,16 @@ func externPageRankTask(get func(*perf.RunContext) (*Tier, error)) *perf.TaskTyp
 				DoFn: func(ctx context.Context, _ *perf.RunContext, _ perf.Worker) (perf.Result, error) {
 					opts := extern.DefaultPageRankOptions()
 					opts.Tolerance = tol
-					var it int
 					var err error
 					ranks, it, err = extern.PageRankCtx(ctx, r, opts)
+					return perf.Result{Count: int64(len(t.live))}, err
+				},
+				VerifyFn: func(context.Context, *perf.RunContext, perf.Worker, perf.Result) (uint64, error) {
 					h := csrfix.Fold(0, uint64(it)) //nolint:gosec // G115: it >= 0
 					for _, x := range ranks {
 						h = csrfix.Fold(h, math.Float64bits(x))
 					}
-					return perf.Result{Count: int64(len(t.live)), Digest: h}, err
+					return h, nil
 				},
 				TeardownFn: func(ctx context.Context, _ *perf.RunContext, _ perf.Result) error {
 					if ranks == nil {

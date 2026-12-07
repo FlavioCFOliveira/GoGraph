@@ -118,7 +118,7 @@ func TestReadGoldenMismatch(t *testing.T) {
 	lines := strings.Split(string(src), "\n")
 	edited := false
 	for i, l := range lines {
-		if f := strings.Fields(l); len(f) == 4 && f[0] == "ldbc-n300-d4-s20261207" && strings.HasPrefix(f[1], "ic13@") {
+		if f := strings.Fields(l); len(f) == 4 && f[0] == "ldbc-snb-n300-d4-s20261207" && strings.HasPrefix(f[1], "ic13@") {
 			f[3] = "0123456789abcdef"
 			lines[i], edited = strings.Join(f, " "), true
 		}
@@ -158,7 +158,7 @@ func TestPlanGoldenMismatch(t *testing.T) {
 			lines := strings.Split(string(src), "\n")
 			edited := false
 			for i, l := range lines {
-				if f := strings.Fields(l); len(f) == 4 && f[0] == "ldbc-n300-d4-s20261207" && strings.HasPrefix(f[1], stage.prefix+"ic1@") {
+				if f := strings.Fields(l); len(f) == 4 && f[0] == "ldbc-snb-n300-d4-s20261207" && strings.HasPrefix(f[1], stage.prefix+"ic1@") {
 					f[3] = "0123456789abcdef"
 					lines[i], edited = strings.Join(f, " "), true
 				}

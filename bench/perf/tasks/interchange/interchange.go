@@ -550,9 +550,21 @@ func (s *state) reference(ctx context.Context) (*lpg.Graph[string, float64], err
 
 // task adapts closures to perf.Task; nil setup and teardown do nothing.
 type task struct {
-	setup    func(context.Context, *perf.RunContext) error
-	do       func(context.Context, *perf.RunContext, perf.Worker) (perf.Result, error)
+	setup func(context.Context, *perf.RunContext) error
+	do    func(context.Context, *perf.RunContext, perf.Worker) (perf.Result, error)
+	// verify, when non-nil, digests the output after the clock stops
+	// (perf.Verifier); nil keeps Do's digest.
+	verify   func(context.Context, *perf.RunContext, perf.Worker, perf.Result) (uint64, error)
 	teardown func(context.Context, *perf.RunContext, perf.Result) error
+}
+
+var _ perf.Verifier = (*task)(nil)
+
+func (t *task) Verify(ctx context.Context, rc *perf.RunContext, w perf.Worker, res perf.Result) (uint64, error) {
+	if t.verify == nil {
+		return res.Digest, nil
+	}
+	return t.verify(ctx, rc, w, res)
 }
 
 func (t *task) Setup(ctx context.Context, rc *perf.RunContext) error {
@@ -597,7 +609,7 @@ func Register(reg *perf.Registry) error {
 	errs := make([]error, 0, 10)
 	errs = append(errs,
 		reg.Register(&perf.TaskType{
-			Name: "InterchangeOpen", Unit: "record", Packages: []string{"bench/perf/fixture", "graph/io/csv", "graph/io/graphml", "graph/io/jsonl"},
+			Name: "InterchangeOpen", Unit: "record", Fixture: true, Packages: []string{"bench/perf/fixture", "graph/io/csv", "graph/io/graphml", "graph/io/jsonl"},
 			Params: []perf.ParamSpec{{Name: "degree", Kind: perf.KindInt, Default: "4", Doc: "KNOWS per Person"}},
 			New:    f.newOpen,
 		}),
@@ -665,7 +677,10 @@ func (f *family) newWrite(name string, c codec) func(perf.Params) (perf.Task, er
 				if err := encode(&buf, c, s.src); err != nil {
 					return perf.Result{}, err
 				}
-				return perf.Result{Count: s.records(c), Digest: bufDigest(buf.Bytes())}, nil
+				return perf.Result{Count: s.records(c)}, nil
+			},
+			verify: func(context.Context, *perf.RunContext, perf.Worker, perf.Result) (uint64, error) {
+				return bufDigest(buf.Bytes()), nil
 			},
 			teardown: func(ctx context.Context, rc *perf.RunContext, res perf.Result) error {
 				first, err := s.once(name, res.Digest)
@@ -745,7 +760,10 @@ func (f *family) newDOTWrite(perf.Params) (perf.Task, error) {
 			if err := dot.Write(&buf, s.src.AdjList()); err != nil {
 				return perf.Result{}, err
 			}
-			return perf.Result{Count: s.edges, Digest: bufDigest(buf.Bytes())}, nil
+			return perf.Result{Count: s.edges}, nil
+		},
+		verify: func(context.Context, *perf.RunContext, perf.Worker, perf.Result) (uint64, error) {
+			return bufDigest(buf.Bytes()), nil
 		},
 		teardown: func(_ context.Context, rc *perf.RunContext, res perf.Result) error {
 			first, err := s.once("DOTWrite", res.Digest)

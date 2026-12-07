@@ -85,6 +85,9 @@ import (
 // tools that compare the work of two processes exclude such records from that
 // check.
 //
+// Fixture copies TaskType.Fixture of the record's task (false for sequences):
+// the record measures a fixture or state build, not steady-state throughput.
+//
 // A Record is a value. Its Latency histogram is owned by the engine and is
 // valid only during the Sink.Emit call that receives the record: the engine
 // reuses it afterwards, so a Sink that keeps the record must copy the
@@ -115,6 +118,7 @@ type Record struct {
 	PaceLateMaxNs int64
 	Latency       *stats.Histogram
 	Variable      bool
+	Fixture       bool
 }
 
 // Sink receives the records of a run as they are produced, and the
@@ -218,7 +222,8 @@ type run struct {
 // slot is one task instance of a worker and its execution count.
 type slot struct {
 	t    Task
-	v    Verifier // t as a Verifier, or nil: asserted once, outside every measured window
+	v    Verifier    // t as a Verifier, or nil: asserted once, outside every measured window
+	ws   WorkerSetup // t as a WorkerSetup, or nil: asserted once, likewise
 	iter int64
 }
 
@@ -338,7 +343,8 @@ func (r *run) instantiate(n *node, w *worker) error {
 			return &TaskError{Path: n.path, Round: r.rc.Round(), Worker: w.w.Index, Phase: "new", Err: err}
 		}
 		v, _ := t.(Verifier)
-		w.slots[n.slot] = slot{t: t, v: v}
+		ws, _ := t.(WorkerSetup)
+		w.slots[n.slot] = slot{t: t, v: v, ws: ws}
 	case nodeSeq:
 		if n.parallel {
 			return nil
@@ -497,7 +503,7 @@ func (r *run) handOver(w, from *worker) error {
 			Path: n.path, Task: n.name, Unit: n.unit, Round: int(p.round), RunNum: p.runNum, Parent: p.parent,
 			Worker: int(p.worker), OriginNs: p.origin, StartNs: p.start, WindowNs: p.window, ElapsedNs: p.elapsed,
 			Count: p.count, Background: p.background, Expected: p.expected, Digest: p.digest, Overlap: p.overlap,
-			PaceStarts: p.paceStarts, PaceLateNs: p.paceLateNs, PaceLateMaxNs: p.paceLateMaxNs, Latency: lat, Variable: n.variable,
+			PaceStarts: p.paceStarts, PaceLateNs: p.paceLateNs, PaceLateMaxNs: p.paceLateMaxNs, Latency: lat, Variable: n.variable, Fixture: n.fixture(),
 		}
 		if err := r.emit(&rec); err != nil {
 			return err
@@ -690,6 +696,7 @@ func (r *run) record(n *node, w *worker, m *mark, post *bracket, s1 stats.Runtim
 		Overlap:    started - (w.taken - m.taken),
 		Latency:    lat,
 		Variable:   n.variable,
+		Fixture:    n.fixture(),
 	}
 	if post.exact && w.taint == m.taint {
 		d := s1.Delta(m.s0).Delta(w.ovAlloc.Delta(m.oa0))
@@ -739,8 +746,16 @@ func (r *run) execTask(ctx context.Context, n *node, w *worker, record bool, not
 		return outcome{}, err
 	}
 	s := &w.slots[n.slot]
-	if err := s.t.Setup(ctx, r.rc); err != nil {
-		return outcome{}, r.taskErr(n, w, "setup", err)
+	id := w.w
+	id.Iter = s.iter
+	var setupErr error
+	if s.ws != nil {
+		setupErr = s.ws.SetupWorker(ctx, r.rc, id)
+	} else {
+		setupErr = s.t.Setup(ctx, r.rc)
+	}
+	if setupErr != nil {
+		return outcome{}, r.taskErr(n, w, "setup", setupErr)
 	}
 	m, ok := r.begin(w, record, notAfter, bracket{})
 	if !ok {
@@ -749,8 +764,6 @@ func (r *run) execTask(ctx context.Context, n *node, w *worker, record bool, not
 		}
 		return outcome{}, errPastDeadline
 	}
-	id := w.w
-	id.Iter = s.iter
 	s.iter++
 	res, doErr := s.t.Do(ctx, r.rc, id)
 	t1 := time.Now()

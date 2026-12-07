@@ -65,6 +65,9 @@ const (
 	GenBarabasiAlbert = "barabasi-albert"
 	GenRMAT           = "rmat"
 	GenLDBC           = "ldbc"
+	// GenLDBCSNB is GenLDBC extended with the LDBC SNB entities the
+	// Interactive complex reads traverse (snb.go).
+	GenLDBCSNB = "ldbc-snb"
 )
 
 // Target is where a fixture lives. It is a plain value, safe for concurrent
@@ -83,9 +86,9 @@ const (
 
 // Spec names a fixture: generator, size, seed and target.
 //
-// Nodes is the node count (Person count for ldbc; a power of two for rmat);
-// Degree is the average out-degree (edges per node for erdos-renyi and rmat,
-// m0 for barabasi-albert, KNOWS per Person for ldbc).
+// Nodes is the node count (Person count for ldbc and ldbc-snb; a power of two
+// for rmat); Degree is the average out-degree (edges per node for erdos-renyi
+// and rmat, m0 for barabasi-albert, KNOWS per Person for ldbc and ldbc-snb).
 //
 // A Spec is a plain value, safe for concurrent use.
 type Spec struct {
@@ -112,10 +115,10 @@ func (s Spec) validate() error {
 		return fmt.Errorf("%w: rmat needs a power-of-two node count, got %d", ErrSpec, s.Nodes)
 	}
 	switch s.Generator {
-	case GenErdosRenyi, GenBarabasiAlbert, GenRMAT, GenLDBC:
+	case GenErdosRenyi, GenBarabasiAlbert, GenRMAT, GenLDBC, GenLDBCSNB:
 		return nil
 	}
-	return fmt.Errorf("%w: unknown generator %q; known: %s, %s, %s, %s", ErrSpec, s.Generator, GenBarabasiAlbert, GenErdosRenyi, GenLDBC, GenRMAT)
+	return fmt.Errorf("%w: unknown generator %q; known: %s, %s, %s, %s, %s", ErrSpec, s.Generator, GenBarabasiAlbert, GenErdosRenyi, GenLDBC, GenLDBCSNB, GenRMAT)
 }
 
 // records generates the node and edge records of s, in a deterministic order.
@@ -127,6 +130,9 @@ func records(s Spec) ([]bulkimport.Node, []bulkimport.Edge[float64], error) {
 		return fromShape(shapegen.BarabasiAlbert(s.Nodes, s.Degree, s.Seed))
 	case GenRMAT:
 		nodes, edges := rmatRecords(s)
+		return nodes, edges, nil
+	case GenLDBCSNB:
+		nodes, edges := snbRecords(s)
 		return nodes, edges, nil
 	default:
 		nodes, edges := ldbcRecords(s)

@@ -1036,7 +1036,7 @@ func RegisterWith(reg *perf.Registry, k Keys) error {
 			},
 		}),
 		reg.Register(&perf.TaskType{
-			Name: "BoltServer", Unit: "node", Packages: []string{"bolt/server", "cypher", "graph/lpg"},
+			Name: "BoltServer", Unit: "node", Fixture: true, Packages: []string{"cypher", "graph/lpg"},
 			Params: []perf.ParamSpec{{Name: "nodes", Kind: perf.KindInt, Default: "0", Doc: "(:N {v, name}) nodes (0: by scale)"}},
 			New: func(p perf.Params) (perf.Task, error) {
 				v, err := intParams(p, "nodes")

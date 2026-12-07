@@ -9,8 +9,11 @@
 // measures nothing itself and never changes a production package.
 //
 // Measurement contract (Lucene §11 #2, #19; BT/tasks/PerfTask.java): a kernel's
-// Run is the measured Do; its Check runs in the unmeasured Teardown and fails
-// the run when the produced result differs from its reference. The CSR
+// Run is the measured Do and holds the algorithm call alone. Everything else
+// is unmeasured: the execution's source is drawn and its scratch is reset in
+// Setup (perf.WorkerSetup, Kernel.Prepare); the digest of the output is
+// computed in Verify (perf.Verifier, Kernel.Digest); Check runs in Teardown
+// and fails the run when the result differs from its reference. The CSR
 // projections a kernel reads (Kernel.Views) are built in Setup; a projection
 // built inside Run fails the run.
 //
@@ -695,22 +698,49 @@ func (f *Family) SpecFor(rc *perf.RunContext, name, gen string, nodes, degree in
 
 // Task adapts closures to perf.Task; nil members do nothing.
 type Task struct {
-	SetupFn    func(ctx context.Context, rc *perf.RunContext) error
-	DoFn       func(ctx context.Context, rc *perf.RunContext, w perf.Worker) (perf.Result, error)
+	SetupFn func(ctx context.Context, rc *perf.RunContext) error
+	// SetupWorkerFn, when non-nil, replaces SetupFn and receives the
+	// execution's Worker (perf.WorkerSetup).
+	SetupWorkerFn func(ctx context.Context, rc *perf.RunContext, w perf.Worker) error
+	DoFn          func(ctx context.Context, rc *perf.RunContext, w perf.Worker) (perf.Result, error)
+	// VerifyFn, when non-nil, computes the execution's digest after the clock
+	// stops (perf.Verifier); nil keeps Do's digest.
+	VerifyFn   func(ctx context.Context, rc *perf.RunContext, w perf.Worker, res perf.Result) (uint64, error)
 	TeardownFn func(ctx context.Context, rc *perf.RunContext, res perf.Result) error
 }
 
+var (
+	_ perf.WorkerSetup = (*Task)(nil)
+	_ perf.Verifier    = (*Task)(nil)
+)
+
 // Setup implements perf.Task.
 func (t *Task) Setup(ctx context.Context, rc *perf.RunContext) error {
-	if t.SetupFn == nil {
-		return nil
+	return t.SetupWorker(ctx, rc, perf.Worker{Width: 1})
+}
+
+// SetupWorker implements perf.WorkerSetup: SetupWorkerFn, else SetupFn.
+func (t *Task) SetupWorker(ctx context.Context, rc *perf.RunContext, w perf.Worker) error {
+	switch {
+	case t.SetupWorkerFn != nil:
+		return t.SetupWorkerFn(ctx, rc, w)
+	case t.SetupFn != nil:
+		return t.SetupFn(ctx, rc)
 	}
-	return t.SetupFn(ctx, rc)
+	return nil
 }
 
 // Do implements perf.Task.
 func (t *Task) Do(ctx context.Context, rc *perf.RunContext, w perf.Worker) (perf.Result, error) {
 	return t.DoFn(ctx, rc, w)
+}
+
+// Verify implements perf.Verifier: VerifyFn, else Do's digest unchanged.
+func (t *Task) Verify(ctx context.Context, rc *perf.RunContext, w perf.Worker, res perf.Result) (uint64, error) {
+	if t.VerifyFn == nil {
+		return res.Digest, nil
+	}
+	return t.VerifyFn(ctx, rc, w, res)
 }
 
 // Teardown implements perf.Task.
@@ -723,7 +753,7 @@ func (t *Task) Teardown(ctx context.Context, rc *perf.RunContext, res perf.Resul
 
 func (f *Family) graphTask(defaultGen string) *perf.TaskType {
 	return &perf.TaskType{
-		Name: f.Prefix + "Graph", Unit: "arc", Packages: []string{"graph/csr", "internal/shapegen"},
+		Name: f.Prefix + "Graph", Unit: "arc", Fixture: true, Packages: []string{"graph/csr", "internal/shapegen"},
 		Params: []perf.ParamSpec{
 			{Name: "gen", Kind: perf.KindString, Default: defaultGen, Doc: "generator: rmat, simple, grid, negdag, dag or euler"},
 			{Name: "name", Kind: perf.KindString, Doc: "fixture name kernels refer to (default: the generator)"},
@@ -777,7 +807,7 @@ func (f *Family) graphTask(defaultGen string) *perf.TaskType {
 
 func (f *Family) sourcesTask() *perf.TaskType {
 	return &perf.TaskType{
-		Name: f.Prefix + "Sources", Unit: "feed", Packages: []string{"bench/perf/feed"},
+		Name: f.Prefix + "Sources", Unit: "feed", Fixture: true,
 		Params: []perf.ParamSpec{{Name: "width", Kind: perf.KindInt, Default: "0", Doc: "width of the parallel blocks that draw (0: the workers property)"}},
 		New: func(p perf.Params) (perf.Task, error) {
 			width, err := p.Int("width")
@@ -820,19 +850,27 @@ type Query struct {
 	Src, Dst graph.NodeID
 }
 
-// Kernel is one measured algorithm. Run is the measured region; Check, when
-// non-nil, verifies res (and any output Run kept) against a reference in the
-// unmeasured Teardown. A Kernel is per task instance, so it may keep scratch
-// buffers and the last output in its closures.
+// Kernel is one measured algorithm. Run is the measured region: the
+// algorithm call and, for a work unit counted from its output, that count; it
+// keeps the output in its closures. Digest, when non-nil, computes the digest
+// of that output in the unmeasured Verify and replaces Run's digest: a digest
+// that reads more than O(1) of the output belongs there, never in Run. Check,
+// when non-nil, verifies res (whose digest is Digest's) and any output Run
+// kept against a reference in the unmeasured Teardown. A Kernel is per task
+// instance, so it may keep scratch buffers and the last output in its
+// closures.
 // Views declares the projections Run reads (Graph.Sym, Graph.Rev); the adapter
 // builds them in Setup, and fails the run in Teardown when Run built one
 // itself (Graph.LazyViews).
 // Prepare, when non-nil, runs in Setup before every execution (unmeasured),
-// for inputs a kernel consumes, such as a flow network's residual capacities.
+// for inputs a kernel consumes, such as a flow network's residual capacities,
+// and for scratch Run writes into: it is sized and reset there, so the first
+// execution allocates nothing more than the others.
 type Kernel struct {
 	Views   View
 	Prepare func(ctx context.Context, g *Graph) error
 	Run     func(ctx context.Context, g *Graph, q Query) (perf.Result, error)
+	Digest  func(g *Graph, q Query, res perf.Result) uint64
 	Check   func(ctx context.Context, g *Graph, q Query, res perf.Result) error
 }
 
@@ -866,12 +904,14 @@ func (f *Family) RegisterAlgo(reg *perf.Registry, a *Algo) error {
 			if err != nil {
 				return nil, err
 			}
-			t := &algoTask{f: f, task: a.Name, name: name, k: k, sources: a.Sources}
-			return &Task{SetupFn: t.setup, DoFn: t.do, TeardownFn: t.teardown}, nil
+			return &algoTask{f: f, task: a.Name, name: name, k: k, sources: a.Sources}, nil
 		},
 	})
 }
 
+// algoTask adapts a Kernel to perf.Task. It implements perf.WorkerSetup, so
+// the execution's source is drawn before the clock starts, and perf.Verifier,
+// so the output digest is computed after it stops.
 type algoTask struct {
 	f       *Family
 	task    string
@@ -884,7 +924,19 @@ type algoTask struct {
 	ok      bool
 }
 
-func (t *algoTask) setup(ctx context.Context, rc *perf.RunContext) error {
+var (
+	_ perf.WorkerSetup = (*algoTask)(nil)
+	_ perf.Verifier    = (*algoTask)(nil)
+)
+
+// Setup implements perf.Task; the engine calls SetupWorker instead.
+func (t *algoTask) Setup(ctx context.Context, rc *perf.RunContext) error {
+	return t.SetupWorker(ctx, rc, perf.Worker{Width: 1})
+}
+
+// SetupWorker resolves the fixture, builds the declared projections, draws
+// worker w's next query and runs Kernel.Prepare, all unmeasured.
+func (t *algoTask) SetupWorker(ctx context.Context, rc *perf.RunContext, w perf.Worker) error {
 	t.ok = false
 	g, err := t.f.Graph(rc, t.name)
 	if err != nil {
@@ -900,6 +952,11 @@ func (t *algoTask) setup(ctx context.Context, rc *perf.RunContext) error {
 		if t.src, err = s.Stream(t.task); err != nil {
 			return err
 		}
+		item, err := t.src.Next(w.Index)
+		if err != nil {
+			return err
+		}
+		t.q = Query{Src: g.Pick(item[0]), Dst: g.Pick(item[1])}
 	}
 	if t.k.Prepare != nil {
 		return t.k.Prepare(ctx, g)
@@ -907,20 +964,23 @@ func (t *algoTask) setup(ctx context.Context, rc *perf.RunContext) error {
 	return nil
 }
 
-func (t *algoTask) do(ctx context.Context, _ *perf.RunContext, w perf.Worker) (perf.Result, error) {
-	if t.sources {
-		item, err := t.src.Next(w.Index)
-		if err != nil {
-			return perf.Result{}, err
-		}
-		t.q = Query{Src: t.g.Pick(item[0]), Dst: t.g.Pick(item[1])}
-	}
+// Do implements perf.Task: the kernel's Run alone.
+func (t *algoTask) Do(ctx context.Context, _ *perf.RunContext, _ perf.Worker) (perf.Result, error) {
 	res, err := t.k.Run(ctx, t.g, t.q)
 	t.ok = err == nil
 	return res, err
 }
 
-func (t *algoTask) teardown(ctx context.Context, _ *perf.RunContext, res perf.Result) error {
+// Verify implements perf.Verifier: Kernel.Digest over the output Run kept.
+func (t *algoTask) Verify(_ context.Context, _ *perf.RunContext, _ perf.Worker, res perf.Result) (uint64, error) {
+	if t.k.Digest == nil || !t.ok {
+		return res.Digest, nil
+	}
+	return t.k.Digest(t.g, t.q, res), nil
+}
+
+// Teardown implements perf.Task: the projection check and Kernel.Check.
+func (t *algoTask) Teardown(ctx context.Context, _ *perf.RunContext, res perf.Result) error {
 	if n := t.g.LazyViews(); n != 0 {
 		return fmt.Errorf("csrfix: %s: %d CSR projection(s) of fixture %q were built inside a timed region; declare them in Kernel.Views", t.task, n, t.name)
 	}

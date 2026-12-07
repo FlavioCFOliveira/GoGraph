@@ -16,14 +16,18 @@ import (
 
 // Defaults of the mixed read-write load test (rmp #3256).
 //
-// The read set is the read family's (DefaultReadQueries): every read starts
-// from a Person and follows KNOWS, IS_LOCATED_IN or WORK_AT, none of which the
-// mixed writes (BenchMix nodes, BENCH_MIX relationships) create, so the writes
-// beside them leave their golden results valid. A read's parameters are one of
-// mixedParamPool tuples of the read parameter feed, chosen by its read index,
-// so the golden file holds every (query, tuple) a level can run.
+// The read set is the four read-family queries the durability StoreDB fixture
+// (bench/perf/fixture GenLDBC: Person, City, Company; KNOWS, IS_LOCATED_IN,
+// WORK_AT) can answer: IC1, IC11, IC13 and IC14. The other ten read Message,
+// Forum, Tag or Country, which that fixture does not hold, so over it they
+// would traverse nothing. Every read starts from a Person and follows KNOWS,
+// IS_LOCATED_IN or WORK_AT, none of which the mixed writes (BenchMix nodes,
+// BENCH_MIX relationships) create, so the writes beside them leave their
+// golden results valid. A read's parameters are one of mixedParamPool tuples
+// of the read parameter feed, chosen by its read index, so the golden file
+// holds every (query, tuple) a level can run.
 const (
-	DefaultMixedQueries = DefaultReadQueries
+	DefaultMixedQueries = "ic1,ic11,ic13,ic14"
 	DefaultMixedGolden  = "bench/perf/scripts/mixed/loadtest.golden"
 	DefaultMixedBlocks  = 1024
 	DefaultMixedReads   = 9
@@ -250,19 +254,40 @@ func registerMixed(reg *perf.Registry, k keys) error {
 			}
 			return t, nil
 		}
-		var got golden
-		t.do = func(ctx context.Context, _ *perf.RunContext, w perf.Worker) (perf.Result, error) {
+		var (
+			got   golden
+			rows  rowBuf
+			bound map[string]expr.Value
+		)
+		// The execution's block and query are chosen before the clock starts;
+		// Do runs and drains the query alone; Verify renders and digests the
+		// rows after it stops.
+		setup := t.setup
+		t.setup, t.setupWorker = nil, func(ctx context.Context, rc *perf.RunContext, w perf.Worker) error {
+			ran = false
+			if err := setup(ctx, rc); err != nil {
+				return err
+			}
 			b, i := readIndex(w, reads)
 			if b >= s.blocks {
-				return perf.Result{}, perf.ErrExhausted
+				return perf.ErrExhausted
 			}
-			q, tup = s.pickQuery(i), s.params[i%mixedParamPool]
-			var err error
-			if got, err = readRows(ctx, s.eng, &r, q.Text, s.bound[i%mixedParamPool]); err != nil {
+			q, tup, bound = s.pickQuery(i), s.params[i%mixedParamPool], s.bound[i%mixedParamPool]
+			return nil
+		}
+		t.do = func(ctx context.Context, _ *perf.RunContext, _ perf.Worker) (perf.Result, error) {
+			if err := rows.drain(ctx, s.eng, q.Text, bound); err != nil {
 				return perf.Result{}, fmt.Errorf("execution: %s.cypher: %w", q.Name, err)
 			}
 			ran = true
-			return perf.Result{Count: 1, Digest: mix(uint64(got.Rows)) ^ got.Digest}, nil //nolint:gosec // G115: row count
+			return perf.Result{Count: 1}, nil
+		}
+		t.verify = func(_ context.Context, _ *perf.RunContext, _ perf.Worker, res perf.Result) (uint64, error) {
+			if !ran {
+				return res.Digest, nil
+			}
+			got = rows.digest(&r)
+			return mix(uint64(got.Rows)) ^ got.Digest, nil //nolint:gosec // G115: row count
 		}
 		// The golden check runs in Teardown, outside the timed region, on the
 		// result of the execution just measured.
@@ -278,7 +303,7 @@ func registerMixed(reg *perf.Registry, k keys) error {
 	}
 	return errors.Join(
 		reg.Register(withCheck(&perf.TaskType{
-			Name: "CypherMixedEngine", Unit: "block", Packages: []string{"cypher", "store"},
+			Name: "CypherMixedEngine", Unit: "block", Fixture: true, Packages: []string{"cypher", "store"},
 			Params: []perf.ParamSpec{
 				{Name: "dir", Kind: perf.KindString, Default: DefaultReadQueryDir, Doc: "query directory (relative to the module root)"},
 				{Name: "files", Kind: perf.KindString, Default: DefaultMixedQueries, Doc: "comma-separated read query names, without .cypher (none may match what the writes create)"},

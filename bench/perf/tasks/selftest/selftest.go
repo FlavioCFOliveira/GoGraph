@@ -105,7 +105,7 @@ func Register(reg *perf.Registry) error {
 			},
 		}),
 		reg.Register(&perf.TaskType{
-			Name: "SelfOpenFeed", Unit: "feed", Packages: []string{"bench/perf/feed"},
+			Name: "SelfOpenFeed", Unit: "feed", Fixture: true, Packages: []string{"bench/perf/feed"},
 			Params: []perf.ParamSpec{
 				{Name: "width", Kind: perf.KindInt, Required: true, Doc: "width of the parallel block that draws"},
 				{Name: "count", Kind: perf.KindInt, Required: true, Doc: "items in the feed"},
@@ -153,7 +153,7 @@ func Register(reg *perf.Registry) error {
 			},
 		}),
 		reg.Register(&perf.TaskType{
-			Name: "SelfFixture", Unit: "node", Packages: []string{"bench/perf/fixture", "store", "store/bulkimport"},
+			Name: "SelfFixture", Unit: "node", Fixture: true, Packages: []string{"bench/perf/fixture", "store", "store/bulkimport"},
 			Params: []perf.ParamSpec{
 				{Name: "nodes", Kind: perf.KindInt, Default: "200", Doc: "Person count"},
 				{Name: "degree", Kind: perf.KindInt, Default: "4", Doc: "KNOWS per Person"},

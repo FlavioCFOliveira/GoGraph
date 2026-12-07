@@ -1,9 +1,9 @@
 // LDBC SNB Interactive IC1, "Transitive friends with certain name"
 // (ldbc_snb_interactive_v1_impls cypher/queries/interactive-complex-1.cypher,
-// commit 11db98cc). Adapted to the bench LDBC fixture: persons are found by
-// name (the fixture has no id), the friend attribute is age (the fixture has no
-// firstName), and the university and company-country hops are dropped (the
-// fixture has neither University nor Country).
+// commit 11db98cc), over the ldbc-snb fixture (bench/perf/fixture). Adapted
+// (the form written for the ldbc fixture, kept unchanged): the person is found
+// by name instead of id, the friend filter is age instead of firstName, and the
+// university and company-country hops are dropped.
 MATCH (p:Person {name: $person}), (friend:Person {age: $age})
 WHERE NOT p = friend
 WITH p, friend

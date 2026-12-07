@@ -177,7 +177,7 @@ func Register(reg *perf.Registry) error {
 	pkgs := func(p ...string) []string { return append([]string{"graph"}, p...) }
 	return errors.Join(
 		reg.Register(&perf.TaskType{
-			Name: "CoreEdges", Unit: "arc", Packages: pkgs("bench/perf/feed", "graph/adjlist"),
+			Name: "CoreEdges", Unit: "arc", Fixture: true, Packages: pkgs("bench/perf/feed", "graph/adjlist"),
 			Params: []perf.ParamSpec{
 				{Name: "degree", Kind: perf.KindInt, Default: "8", Doc: "arcs per node"},
 				{Name: "width", Kind: perf.KindInt, Default: "0", Doc: "width of the parallel block that loads (0: the workers property)"},
@@ -240,26 +240,44 @@ func Register(reg *perf.Registry) error {
 					return nil, errors.New("graphcore: AdjAddEdges needs batch >= 1")
 				}
 				var c *Core
+				arcs := make([]feed.Edge, 0, batch)
+				weights := make([]float64, 0, batch)
 				return &csrfix.Task{
-					SetupFn: func(_ context.Context, rc *perf.RunContext) (err error) { c, err = get(rc); return err },
-					DoFn: func(_ context.Context, _ *perf.RunContext, w perf.Worker) (perf.Result, error) {
-						var res perf.Result
+					// SetupWorkerFn draws the execution's batch and its
+					// weights before the clock starts; a partial batch at the
+					// end of the feed is added, and the next execution reports
+					// the exhaustion.
+					SetupWorkerFn: func(_ context.Context, rc *perf.RunContext, w perf.Worker) (err error) {
+						if c, err = get(rc); err != nil {
+							return err
+						}
+						arcs, weights = arcs[:0], weights[:0]
 						for range batch {
 							e, err := c.feed.Next(w.Index)
-							if errors.Is(err, perf.ErrExhausted) && res.Count > 0 {
-								break // the next execution reports the exhaustion
+							if errors.Is(err, perf.ErrExhausted) && len(arcs) > 0 {
+								break
 							}
 							if err != nil {
-								return perf.Result{}, err
+								return err
 							}
-							wt := weight(e.Src, e.Dst)
-							if err := c.adj.AddEdge(e.Src, e.Dst, wt); err != nil {
-								return perf.Result{}, err
-							}
-							res.Count++
-							res.Digest += arcHash(e.Src, e.Dst, wt)
+							arcs, weights = append(arcs, e), append(weights, weight(e.Src, e.Dst))
 						}
-						return res, nil
+						return nil
+					},
+					DoFn: func(context.Context, *perf.RunContext, perf.Worker) (perf.Result, error) {
+						for i, e := range arcs {
+							if err := c.adj.AddEdge(e.Src, e.Dst, weights[i]); err != nil {
+								return perf.Result{}, err
+							}
+						}
+						return perf.Result{Count: int64(len(arcs))}, nil
+					},
+					VerifyFn: func(context.Context, *perf.RunContext, perf.Worker, perf.Result) (uint64, error) {
+						var d uint64
+						for i, e := range arcs {
+							d += arcHash(e.Src, e.Dst, weights[i])
+						}
+						return d, nil
 					},
 				}, nil
 			},
@@ -459,7 +477,7 @@ func genDigest(c *csr.CSR[float64]) uint64 {
 
 func genOpenTask(get func(*perf.RunContext) (*Core, error)) *perf.TaskType {
 	return &perf.TaskType{
-		Name: "GenerationOpen", Unit: "csr", Packages: []string{"graph/csr", "graph/generation"},
+		Name: "GenerationOpen", Unit: "csr", Fixture: true, Packages: []string{"graph/csr", "graph/generation"},
 		New: func(perf.Params) (perf.Task, error) {
 			return &csrfix.Task{DoFn: func(_ context.Context, rc *perf.RunContext, _ perf.Worker) (perf.Result, error) {
 				c, err := get(rc)

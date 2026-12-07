@@ -58,6 +58,9 @@ type node struct {
 	children []*node
 }
 
+// fixture reports whether n is a task whose type is marked Fixture.
+func (n *node) fixture() bool { return n.tt != nil && n.tt.Fixture }
+
 // counted reports whether n is a measured item: a task or a sequence.
 func (n *node) counted() bool { return n.kind == nodeTask || n.kind == nodeSeq }
 

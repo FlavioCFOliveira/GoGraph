@@ -296,7 +296,7 @@ func Register(reg *perf.Registry) error {
 	errs = append(errs,
 		reg.RegisterProperty(perf.ParamSpec{Name: PropFailRound, Kind: perf.KindInt, Default: "-1", Doc: "round in which write tasks fail (-1: never)"}),
 		reg.Register(&perf.TaskType{
-			Name: "MVCCOpen", Unit: "node", Packages: []string{"graph/lpg", "graph/lpg/schema"},
+			Name: "MVCCOpen", Unit: "node", Fixture: true, Packages: []string{"graph/lpg", "graph/lpg/schema"},
 			Params: []perf.ParamSpec{
 				{Name: "hot", Kind: perf.KindInt, Default: "4", Doc: "nodes shared by every worker under hot keys"},
 				{Name: "schema", Kind: perf.KindBool, Default: "false", Doc: "install a schema validator (Item.v: int, required)"},

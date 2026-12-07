@@ -307,6 +307,9 @@ func appendRecordJSON(b []byte, r *perf.Record, clockRes int64) []byte {
 	if r.Variable {
 		b = append(b, `,"variable":true`...)
 	}
+	if r.Fixture {
+		b = append(b, `,"fixture":true`...)
+	}
 	if clockRes > 0 && r.ElapsedNs < TickLimit*clockRes {
 		b = append(b, `,"tick_limited":true`...)
 	}
@@ -340,8 +343,10 @@ func appendRecordJSON(b []byte, r *perf.Record, clockRes int64) []byte {
 
 // benchName is the Go benchmark name of a record or metric path in round:
 // whitespace is dropped from the path so the name stays one field of the
-// benchmark-line grammar.
-func (s *Sink) benchName(path string, round int) string {
+// benchmark-line grammar. A fixture build (perf.Record.Fixture) carries the
+// configuration "/fixture=yes" before the round, so benchstat never groups it
+// with benchmark throughput.
+func (s *Sink) benchName(path string, round int, fixture bool) string {
 	var b strings.Builder
 	b.WriteString("BenchmarkPerf/")
 	b.WriteString(s.scriptN)
@@ -350,6 +355,9 @@ func (s *Sink) benchName(path string, round int) string {
 		if !unicode.IsSpace(r) {
 			b.WriteRune(r)
 		}
+	}
+	if fixture {
+		b.WriteString("/fixture=yes")
 	}
 	b.WriteString("/round=")
 	b.WriteString(strconv.Itoa(round))
@@ -483,7 +491,7 @@ func (s *Sink) writeBench() (err error) {
 	}
 	for i := range s.recs {
 		rec := &s.recs[i]
-		if _, err := fmt.Fprintln(w, BenchLine(s.benchName(rec.Path, rec.Round), rec.Count, RecordMetrics(rec))); err != nil {
+		if _, err := fmt.Fprintln(w, BenchLine(s.benchName(rec.Path, rec.Round, rec.Fixture), rec.Count, RecordMetrics(rec))); err != nil {
 			return err
 		}
 	}

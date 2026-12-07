@@ -733,7 +733,7 @@ func commitType(name, doc string, k perf.StateKey[*StoreDB], defOps string) *per
 func taskTypes(k Keys) []*perf.TaskType {
 	return []*perf.TaskType{
 		{
-			Name: "StoreDB", Unit: "node", Packages: []string{"store", "bench/perf/fixture"},
+			Name: "StoreDB", Unit: "node", Fixture: true, Packages: []string{"store", "bench/perf/fixture"},
 			Params: []perf.ParamSpec{
 				{Name: "nodes", Kind: perf.KindInt, Default: "0", Doc: "fixture Person count (0: by scale)"},
 				{Name: "degree", Kind: perf.KindInt, Default: "0", Doc: "KNOWS per Person (0: by scale)"},
@@ -852,7 +852,7 @@ func taskTypes(k Keys) []*perf.TaskType {
 			},
 		},
 		{
-			Name: "DiskUsage", Unit: "probe", Packages: []string{"store"},
+			Name: "DiskUsage", Unit: "probe",
 			New: func(perf.Params) (perf.Task, error) {
 				return &task{do: func(_ context.Context, rc *perf.RunContext, _ perf.Worker) (perf.Result, error) {
 					var errs []error
@@ -868,7 +868,7 @@ func taskTypes(k Keys) []*perf.TaskType {
 			},
 		},
 		{
-			Name: "WALOpen", Unit: "log", Packages: []string{"store/wal"},
+			Name: "WALOpen", Unit: "log", Fixture: true, Packages: []string{"store/wal"},
 			New: func(perf.Params) (perf.Task, error) {
 				return &task{do: func(_ context.Context, rc *perf.RunContext, _ perf.Worker) (perf.Result, error) {
 					lat, err := syncLatency(rc)
@@ -980,7 +980,7 @@ func taskTypes(k Keys) []*perf.TaskType {
 			},
 		},
 		{
-			Name: "Recovery", Unit: "op", Packages: []string{"store/recovery", "store/wal", "store/snapshot"},
+			Name: "Recovery", Unit: "op", Packages: []string{"store/recovery", "store/wal"},
 			New: func(perf.Params) (perf.Task, error) {
 				var (
 					r   *RecoveryLog

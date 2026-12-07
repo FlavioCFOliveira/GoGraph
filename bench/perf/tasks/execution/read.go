@@ -16,33 +16,37 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 )
 
-// Defaults of the read and write families.
+// Defaults of the read family.
 //
-// The read queries are the LDBC SNB Interactive complex reads the bench LDBC
-// fixture (bench/perf/fixture: Person{name, age, active}, City, Company;
-// KNOWS, IS_LOCATED_IN, WORK_AT) can express: IC1, IC11, IC13 and IC14, each
-// adapted from ldbc_snb_interactive_v1_impls (commit 11db98cc) as its file's
-// header states. The other ten IC queries read Message, Post, Comment, Tag,
-// Forum, Country or University, which the fixture does not hold.
-//
-// DefaultQueryDir holds the write statements CypherWrite runs (ic5, ic6, ic8,
-// ic12, ic13: CREATE and MERGE).
+// The read queries are the fourteen LDBC SNB Interactive complex reads
+// IC1–IC14 over the ldbc-snb fixture (bench/perf/fixture, GenLDBCSNB), each
+// taken from ldbc_snb_interactive_v1_impls (commit 11db98cc,
+// cypher/queries/interactive-complex-<n>.cypher) and adapted only as its
+// file's header states.
 const (
-	DefaultQueryDir     = "bench/cypher_ldbc/queries"
 	DefaultReadQueryDir = "bench/perf/scripts/execution/ldbc"
-	DefaultReadQueries  = "ic1,ic11,ic13,ic14"
+	DefaultReadQueries  = "ic1,ic2,ic3,ic4,ic5,ic6,ic7,ic8,ic9,ic10,ic11,ic12,ic13,ic14"
 	DefaultReadGolden   = "bench/perf/scripts/execution/ldbc-read.golden"
 )
 
-// Parameters of the read queries, drawn per execution as one tuple of the
+// Parameters of the read queries, drawn per execution as one tuple t of the
 // parameter feed (paramBounds) and bound by readParams:
 //
-//   - $person: the name of person t[0], the start of every query;
-//   - $person2: the name of another person (t[1] picks among the others), the
-//     target of IC13 and IC14;
+//   - $person, $personId: the name and the id of person t[0], the start of
+//     every query;
+//   - $person2: the name of another person (t[1] picks among the others),
+//     the target of IC13 and IC14;
 //   - $age: 18 + t[2], an age the fixture draws (18..80), IC1's friend filter;
 //   - $year: 1990 + t[3], a WORK_AT.workFrom year the fixture draws
-//     (1990..2024), IC11's bound.
+//     (1990..2024), IC11's bound;
+//   - $maxDate, $minDate, $startDate: day t[4] of the fixture's message
+//     period, as epoch milliseconds (IC2, IC9; IC5; IC3, IC4);
+//   - $endDate: $startDate plus 1 + t[5] days, t[5] < fixture.SNBDays, so a
+//     period may reach the end of the message period (IC3, IC4);
+//   - $countryXName, $countryYName: two distinct countries, t[6] and t[7]
+//     (IC3);
+//   - $tagName: tag t[8] (IC6); $tagClassName: tag class t[9] (IC12);
+//   - $month: 1 + t[10] (IC10).
 //
 // The golden files key every result by query and tuple (goldenName).
 const (
@@ -51,33 +55,56 @@ const (
 	ldbcMinYear    = 1990
 	ldbcYears      = 35
 	maxGoldenReps  = 10 // golden entries cover the first maxGoldenReps passes of the feed
-	readParamCount = 4
+	readParamCount = 11
 )
 
-// paramBounds returns the parameter feed's bounds for a fixture of persons
-// Person nodes (persons >= 2).
+// dayMillis is one day in epoch milliseconds.
+const dayMillis = 86_400_000
+
+// paramBounds returns the parameter feed's bounds for an ldbc-snb fixture of
+// persons Person nodes (persons >= 2).
 func paramBounds(persons int64) []int64 {
-	return []int64{persons, persons - 1, ldbcAges, ldbcYears}
+	sh := fixture.SNBShapeOf(int(persons))
+	return []int64{persons, persons - 1, ldbcAges, ldbcYears, fixture.SNBDays, fixture.SNBDays,
+		int64(sh.Countries), int64(sh.Countries - 1), int64(sh.Tags), int64(sh.TagClasses), 12}
+}
+
+// other maps a draw t of [0, n-1) to [0, n) without first: t when below first,
+// t+1 otherwise, so the result is never first.
+func other(first, t int64) int64 {
+	if t >= first {
+		return t + 1
+	}
+	return t
 }
 
 // readParams binds a drawn tuple to the read queries' parameters. The second
-// person is t[1] when it is below t[0] and t[1]+1 otherwise, so it is never
-// the first: IC13's shortestPath needs two distinct endpoints.
+// person is never the first (IC13's shortestPath needs two distinct
+// endpoints), nor is the second country (IC3 reads two countries).
 func readParams(t []int64) map[string]expr.Value {
-	second := t[1]
-	if second >= t[0] {
-		second++
-	}
+	second := other(t[0], t[1])
+	day := int64(fixture.SNBStartMillis) + t[4]*dayMillis
+	name := func(prefix string, i int64) expr.Value { return expr.StringValue(prefix + strconv.FormatInt(i, 10)) }
 	return map[string]expr.Value{
-		"person":  expr.StringValue("person-" + strconv.FormatInt(t[0], 10)),
-		"person2": expr.StringValue("person-" + strconv.FormatInt(second, 10)),
-		"age":     expr.IntegerValue(ldbcMinAge + t[2]),
-		"year":    expr.IntegerValue(ldbcMinYear + t[3]),
+		"person":       name("person-", t[0]),
+		"personId":     expr.IntegerValue(t[0]),
+		"person2":      name("person-", second),
+		"age":          expr.IntegerValue(ldbcMinAge + t[2]),
+		"year":         expr.IntegerValue(ldbcMinYear + t[3]),
+		"maxDate":      expr.IntegerValue(day),
+		"minDate":      expr.IntegerValue(day),
+		"startDate":    expr.IntegerValue(day),
+		"endDate":      expr.IntegerValue(day + (1+t[5])*dayMillis),
+		"countryXName": name("country-", t[6]),
+		"countryYName": name("country-", other(t[6], t[7])),
+		"tagName":      name("tag-", t[8]),
+		"tagClassName": name("tagclass-", t[9]),
+		"month":        expr.IntegerValue(1 + t[10]),
 	}
 }
 
 // goldenName is the golden-file name of query name run with tuple t:
-// "<name>@<t0>.<t1>.<t2>.<t3>".
+// "<name>@<t0>.<t1>.…".
 func goldenName(name string, t []int64) string {
 	var b strings.Builder
 	b.WriteString(name)
@@ -160,20 +187,55 @@ func (s *queryState) next(w int) (feed.Query, map[string]expr.Value, []int64, er
 	return q, readParams(t), t, nil
 }
 
-// readRows runs a read query and consumes every row, returning the row count
-// and the order-insensitive digest of the rendered rows.
-func readRows(ctx context.Context, e *cypher.Engine, r *renderer, text string, params map[string]expr.Value) (golden, error) {
+// rowBuf holds the rows of one query execution as the engine returned them:
+// drain fills it inside the measured region, digest renders and hashes it
+// after the clock stops. One per task instance; its buffer is reused, so a
+// steady-state drain allocates nothing for it.
+type rowBuf struct {
+	vals []expr.Value // row-major, cols values per row
+	cols int
+	rows int64
+}
+
+// drain runs a read query and consumes every row: it reads every value of
+// every row (Result.ValueAt) and keeps it, and nothing else. This is the
+// measured body of a read.
+func (b *rowBuf) drain(ctx context.Context, e *cypher.Engine, text string, params map[string]expr.Value) error {
+	b.vals, b.cols, b.rows = b.vals[:0], 0, 0
 	res, err := e.Run(ctx, text, params)
 	if err != nil {
+		return err
+	}
+	b.cols = len(res.Columns())
+	for res.Next() {
+		b.rows++
+		for i := range b.cols {
+			b.vals = append(b.vals, res.ValueAt(i))
+		}
+	}
+	return errors.Join(res.Err(), res.Close())
+}
+
+// digest returns the row count and the order-insensitive digest of the
+// rendered rows drain kept: unmeasured verification work.
+func (b *rowBuf) digest(r *renderer) golden {
+	out := golden{Rows: b.rows}
+	for i := int64(0); i < b.rows; i++ {
+		row := b.vals[int(i)*b.cols : int(i+1)*b.cols]
+		out.Digest += mix(r.row(func(j int) expr.Value { return row[j] }, b.cols))
+	}
+	return out
+}
+
+// readRows runs a read query, consumes every row and returns the row count
+// and the order-insensitive digest of the rendered rows: drain then digest,
+// for the unmeasured callers (golden generation, expected results).
+func readRows(ctx context.Context, e *cypher.Engine, r *renderer, text string, params map[string]expr.Value) (golden, error) {
+	var b rowBuf
+	if err := b.drain(ctx, e, text, params); err != nil {
 		return golden{}, err
 	}
-	var out golden
-	n := len(res.Columns())
-	for res.Next() {
-		out.Rows++
-		out.Digest += mix(r.row(res.ValueAt, n))
-	}
-	return out, errors.Join(res.Err(), res.Close())
+	return b.digest(r), nil
 }
 
 // openEngine opens the fixture and engine of a CypherEngine execution.
@@ -186,7 +248,7 @@ func openEngine(ctx context.Context, rc *perf.RunContext, target string, cold, c
 	if err != nil {
 		return nil, err
 	}
-	spec := fixture.Spec{Generator: fixture.GenLDBC, Nodes: nodes, Degree: degree, Target: fixture.Store}
+	spec := fixture.Spec{Generator: fixture.GenLDBCSNB, Nodes: nodes, Degree: degree, Target: fixture.Store}
 	if target == "memory" {
 		spec.Target = fixture.Memory
 	}
@@ -273,7 +335,7 @@ func registerRead(reg *perf.Registry, k keys) error {
 	}
 	return errors.Join(
 		reg.Register(&perf.TaskType{
-			Name: "CypherEngine", Unit: "node", Packages: []string{"cypher", "bench/perf/fixture", "store"},
+			Name: "CypherEngine", Unit: "node", Fixture: true, Packages: []string{"cypher", "bench/perf/fixture", "store"},
 			Params: []perf.ParamSpec{
 				{Name: "plancache", Kind: perf.KindString, Default: "warm", Doc: "warm (read with CypherQuery) or cold (read with CypherQueryCold)"},
 				{Name: "csrpaircache", Kind: perf.KindString, Default: "on", Doc: "on or off (EngineOptions.DisableCSRPairCache)"},
@@ -282,7 +344,7 @@ func registerRead(reg *perf.Registry, k keys) error {
 			Check: checkVia(newEngine), New: newEngine,
 		}),
 		reg.Register(&perf.TaskType{
-			Name: "CypherQueries", Unit: "query", Packages: []string{"bench/perf/feed"},
+			Name: "CypherQueries", Unit: "query", Fixture: true, Packages: []string{"bench/perf/feed"},
 			Params: []perf.ParamSpec{
 				{Name: "dir", Kind: perf.KindString, Default: DefaultReadQueryDir, Doc: "query directory (relative to the module root)"},
 				{Name: "files", Kind: perf.KindString, Default: DefaultReadQueries, Doc: "comma-separated query names, without .cypher"},
@@ -310,15 +372,17 @@ func registerRead(reg *perf.Registry, k keys) error {
 // under the others. Each requires a CypherEngine whose plancache matches.
 func newQueryTask(k keys, cold bool) perf.Task {
 	var (
-		s   *engineState
-		qs  *queryState
-		r   renderer
-		q   feed.Query
-		t   []int64
-		ran bool
+		s      *engineState
+		qs     *queryState
+		r      renderer
+		q      feed.Query
+		t      []int64
+		params map[string]expr.Value
+		rows   rowBuf
+		ran    bool
 	)
 	return &task{
-		setup: func(_ context.Context, rc *perf.RunContext) error {
+		setupWorker: func(_ context.Context, rc *perf.RunContext, w perf.Worker) error {
 			var err error
 			if s, err = k.state(rc); err != nil {
 				return err
@@ -336,20 +400,21 @@ func newQueryTask(k keys, cold bool) perf.Task {
 			if cold {
 				s.eng.ClearPlanCache()
 			}
-			return nil
+			q, params, t, err = qs.next(w.Index)
+			return err
 		},
-		do: func(ctx context.Context, _ *perf.RunContext, w perf.Worker) (perf.Result, error) {
-			var params map[string]expr.Value
-			var err error
-			if q, params, t, err = qs.next(w.Index); err != nil {
-				return perf.Result{}, err
-			}
-			got, err := readRows(ctx, s.eng, &r, q.Text, params)
-			if err != nil {
+		do: func(ctx context.Context, _ *perf.RunContext, _ perf.Worker) (perf.Result, error) {
+			if err := rows.drain(ctx, s.eng, q.Text, params); err != nil {
 				return perf.Result{}, fmt.Errorf("execution: %s.cypher: %w", q.Name, err)
 			}
 			ran = true
-			return perf.Result{Count: got.Rows, Digest: got.Digest}, nil
+			return perf.Result{Count: rows.rows}, nil
+		},
+		verify: func(_ context.Context, _ *perf.RunContext, _ perf.Worker, res perf.Result) (uint64, error) {
+			if !ran {
+				return res.Digest, nil
+			}
+			return rows.digest(&r).Digest, nil
 		},
 		teardown: func(_ context.Context, _ *perf.RunContext, res perf.Result) error {
 			if !ran || qs.golden == nil {

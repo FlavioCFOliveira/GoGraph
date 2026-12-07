@@ -1,5 +1,5 @@
 {
-  "script": "/Users/flaviocfo/dev/xumiga/GoGraph-fix377/cmd/gograph-bench/testdata/publish/loadtest-mini.bench",
+  "script": "testdata/publish/loadtest-mini.bench",
   "script_sha256": "ed19725246c48b74686618aafc2dd79972d4981928c2f842f690adbbf16f1bca",
   "tree": "seed = 20261207\nscale = tiny\nfsync.latency = true\nfsync.seed = 3256\nworkers = sweep(w: 1, 8, 64, 256, 1024)\ndata.dir = /Volumes/GGRam/mini/p3\n---\n{ \"Level\"\n  ResetSystem(erase: false)\n  StoreDB\n  CypherMixedEngine(blocks: 2)\n  { \"Mixed\"\n    { \"Checkpoint\"\n      Checkpoint\n    \u003e : 10m : 4/s \u0026\n    [\n      {\n        { \"Read\"\n          CypherMixed(op: \"read\")\n        } : 9\n        { \"Write\"\n          CypherMixed(op: \"write\")\n        }\n      } : *\n    ] : ${workers}\n  }\n  StoreOpen\n  NewRound\n} : 5\nRepSumByNameRound\n",
   "properties": [

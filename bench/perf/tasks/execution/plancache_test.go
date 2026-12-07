@@ -3,11 +3,13 @@ package execution_test
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf/cli"
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/tasks/execution"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testbin"
 )
@@ -33,7 +35,7 @@ func (b *counterBackend) get(name string) uint64 {
 }
 
 // countersOf runs a script with body after a memory engine and a two-pass,
-// width-1 feed of the four read queries, and returns its metrics counters.
+// width-1 feed of the read queries, and returns its metrics counters.
 // Callers must not be parallel: the metrics backend is process-global, and
 // no parallel test of the package runs while a sequential one does.
 func countersOf(t *testing.T, body string) *counterBackend {
@@ -62,7 +64,8 @@ func countersOf(t *testing.T, body string) *counterBackend {
 func TestPlanTasksMeasureAWarmCache(t *testing.T) {
 	base := countersOf(t, "")
 	h0, m0 := base.get("cypher.plan_cache.hits"), base.get("cypher.plan_cache.misses")
-	const queries, executions = 4, 8
+	queries := uint64(len(strings.Split(execution.DefaultReadQueries, ",")))
+	executions := 2 * queries // reps: 2
 	for _, task := range []string{"CypherExplain", "CypherProfile"} {
 		b := countersOf(t, "{ "+task+" } : *\n")
 		if dh, dm := b.get("cypher.plan_cache.hits")-h0, b.get("cypher.plan_cache.misses")-m0; dh != executions || dm != queries {

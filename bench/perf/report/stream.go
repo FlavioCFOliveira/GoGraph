@@ -64,6 +64,7 @@ type jsonLine struct {
 	PaceLateNs    int64        `json:"pace_late_ns"`
 	PaceLateMaxNs int64        `json:"pace_late_max_ns"`
 	Variable      bool         `json:"variable"`
+	Fixture       bool         `json:"fixture"`
 	Latency       *jsonLatency `json:"latency"`
 	Name          string       `json:"name"`
 	Values        []struct {
@@ -123,6 +124,7 @@ func (j *jsonLine) record() (perf.Record, error) {
 		OriginNs: j.OriginNs, StartNs: j.StartNs, WindowNs: j.WindowNs, ElapsedNs: j.ElapsedNs,
 		Count: j.Count, Background: j.Background, Expected: j.Expected, Digest: d, Overlap: j.Overlap,
 		PaceStarts: j.PaceStarts, PaceLateNs: j.PaceLateNs, PaceLateMaxNs: j.PaceLateMaxNs, Variable: j.Variable,
+		Fixture: j.Fixture,
 	}
 	switch {
 	case j.AllocBytes != nil && j.AllocObjects != nil && j.GCCycles != nil:

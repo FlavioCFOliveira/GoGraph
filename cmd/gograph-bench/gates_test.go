@@ -5,6 +5,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf"
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf/cli"
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/script"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testbin"
 )
 
@@ -190,5 +192,74 @@ func TestEveryComponentCovered(t *testing.T) {
 	}
 	if got := uncovered(types, components); !slices.Equal(got, []string{drop}) {
 		t.Fatalf("after dropping %s, uncovered = %v", drop, got)
+	}
+}
+
+// scriptTasks returns the task names a parsed script body invokes.
+func scriptTasks(nodes []script.Node, into map[string]bool) {
+	for _, n := range nodes {
+		switch x := n.(type) {
+		case *script.Task:
+			into[x.Name] = true
+		case *script.Sequence:
+			scriptTasks(x.Children, into)
+		}
+	}
+}
+
+// unscripted returns the registered task types that no script in used
+// invokes, sorted.
+func unscripted(types []perf.TaskType, used map[string]bool) []string {
+	var out []string
+	for i := range types {
+		if !used[types[i].Name] {
+			out = append(out, types[i].Name)
+		}
+	}
+	return out
+}
+
+// TestEveryTaskTypeIsScripted (rmp #3279 R8) fails unless every task type of
+// the full gograph-bench registry, report views included, is invoked by at
+// least one shipped script under bench/perf/scripts: a registered type that
+// no script runs is never measured.
+func TestEveryTaskTypeIsScripted(t *testing.T) {
+	t.Parallel()
+	reg, err := cli.NewRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	used := map[string]bool{}
+	var scripts int
+	err = filepath.WalkDir("../../bench/perf/scripts", func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || filepath.Ext(p) != ".bench" {
+			return err
+		}
+		b, err := os.ReadFile(p) //nolint:gosec // G304: a shipped script
+		if err != nil {
+			return err
+		}
+		s, err := script.Parse(p, bytes.NewReader(b))
+		if err != nil {
+			return err
+		}
+		scripts++
+		scriptTasks(s.Body, used)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if scripts == 0 {
+		t.Fatal("no shipped script found")
+	}
+	types := reg.Types()
+	if missing := unscripted(types, used); len(missing) > 0 {
+		t.Fatalf("no shipped script invokes these task types: %s", strings.Join(missing, ", "))
+	}
+	// The check is not vacuous: forgetting one script's tasks names them.
+	delete(used, types[0].Name)
+	if got := unscripted(types, used); !slices.Equal(got, []string{types[0].Name}) {
+		t.Fatalf("after removing %s, unscripted = %v", types[0].Name, got)
 	}
 }

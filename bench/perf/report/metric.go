@@ -133,7 +133,7 @@ func (s *Sink) AddMetric(m Metric) error {
 // metricLine is the bench.txt line of m.
 func (s *Sink) metricLine(m *Metric) string {
 	var b strings.Builder
-	b.WriteString(s.benchName(MetricPrefix+"/"+m.Name, m.Round))
+	b.WriteString(s.benchName(MetricPrefix+"/"+m.Name, m.Round, false))
 	b.WriteString("\t1")
 	for _, v := range m.Values {
 		b.WriteByte('\t')

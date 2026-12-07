@@ -316,16 +316,28 @@ func writeGolden(path, header string, ds map[string]digests) error {
 
 // task adapts closures to perf.Task; nil setup and teardown do nothing.
 type task struct {
-	setup    func(context.Context, *perf.RunContext) error
-	do       func(context.Context, *perf.RunContext, perf.Worker) (perf.Result, error)
-	teardown func(context.Context, *perf.RunContext, perf.Result) error
+	setup func(context.Context, *perf.RunContext) error
+	// setupWorker, when non-nil, replaces setup and receives the execution's
+	// Worker (perf.WorkerSetup).
+	setupWorker func(context.Context, *perf.RunContext, perf.Worker) error
+	do          func(context.Context, *perf.RunContext, perf.Worker) (perf.Result, error)
+	teardown    func(context.Context, *perf.RunContext, perf.Result) error
 }
 
+var _ perf.WorkerSetup = (*task)(nil)
+
 func (t *task) Setup(ctx context.Context, rc *perf.RunContext) error {
-	if t.setup == nil {
-		return nil
+	return t.SetupWorker(ctx, rc, perf.Worker{Width: 1})
+}
+
+func (t *task) SetupWorker(ctx context.Context, rc *perf.RunContext, w perf.Worker) error {
+	switch {
+	case t.setupWorker != nil:
+		return t.setupWorker(ctx, rc, w)
+	case t.setup != nil:
+		return t.setup(ctx, rc)
 	}
-	return t.setup(ctx, rc)
+	return nil
 }
 
 func (t *task) Do(ctx context.Context, rc *perf.RunContext, w perf.Worker) (perf.Result, error) {
@@ -365,6 +377,9 @@ func Register(reg *perf.Registry) error {
 	}
 	renderPlanOut := func(_ *parsed, v any) string { o := v.(planOut); return renderPlan(o.s, o.err) } //nolint:forcetypeassert // set by plan
 	planPkgs := []string{"cypher", "cypher/parser", "cypher/sema", "cypher/ir"}
+	// A warm prepare is served from the plan cache: it runs no semantic
+	// analysis (TestDeclaredPackagesAreCalled).
+	warmPkgs := []string{"cypher", "cypher/parser", "cypher/ir"}
 	type parseOut struct {
 		node ast.Query
 		mode parser.PlanMode
@@ -382,7 +397,7 @@ func Register(reg *perf.Registry) error {
 				return parseOut{node, mode, err}
 			},
 			render: func(_ *parsed, v any) string { o := v.(parseOut); return renderParse(o.node, o.mode, o.err) }}, //nolint:forcetypeassert // set by measure
-		{name: "Sema", unit: "stmt", pkgs: []string{"cypher/sema", "cypher/ast"}, golden: stageSema,
+		{name: "Sema", unit: "stmt", pkgs: []string{"cypher/sema"}, golden: stageSema,
 			measure: func(_ *corpusState, p *parsed) any {
 				if p.err != nil {
 					return nil
@@ -397,7 +412,7 @@ func Register(reg *perf.Registry) error {
 				o := v.(semaOut) //nolint:forcetypeassert // set by measure
 				return renderSema(o.errs, o.bolt, o.names)
 			}},
-		{name: "PrepareWarm", unit: "stmt", pkgs: planPkgs, golden: stagePlan, measure: plan, render: renderPlanOut,
+		{name: "PrepareWarm", unit: "stmt", pkgs: warmPkgs, golden: stagePlan, measure: plan, render: renderPlanOut,
 			setup: (*corpusState).prime},
 		{name: "PrepareCold", unit: "stmt", pkgs: planPkgs, golden: stagePlan, measure: plan, render: renderPlanOut, serial: true,
 			setup: func(s *corpusState) {
@@ -461,12 +476,15 @@ func Register(reg *perf.Registry) error {
 // newStageTask builds one instance of a stage task.
 func newStageTask(key perf.StateKey[*corpusState], st *stage) perf.Task {
 	var (
-		s   *corpusState
-		p   *parsed
-		out any
+		s    *corpusState
+		p    *parsed
+		next *parsed
+		out  any
 	)
 	return &task{
-		setup: func(_ context.Context, rc *perf.RunContext) error {
+		// setupWorker draws the execution's statement before the clock
+		// starts; Do runs the stage on it alone.
+		setupWorker: func(_ context.Context, rc *perf.RunContext, w perf.Worker) error {
 			var ok bool
 			if s, ok = key.Get(rc); !ok {
 				return fmt.Errorf("frontend: %s before FrontendCorpus", st.name)
@@ -475,16 +493,17 @@ func newStageTask(key perf.StateKey[*corpusState], st *stage) perf.Task {
 			if st.setup != nil {
 				st.setup(s)
 			}
-			return nil
-		},
-		do: func(_ context.Context, _ *perf.RunContext, w perf.Worker) (perf.Result, error) {
 			q, err := s.feed.Next(w.Index)
 			if err != nil {
-				return perf.Result{}, err
+				return err
 			}
-			p = s.byName[q.Name]
+			next = s.byName[q.Name]
+			return nil
+		},
+		do: func(context.Context, *perf.RunContext, perf.Worker) (perf.Result, error) {
+			p = next
 			out = st.measure(s, p)
-			return perf.Result{Count: 1, Digest: hashString(q.Name)}, nil
+			return perf.Result{Count: 1, Digest: hashString(p.q.Name)}, nil
 		},
 		teardown: func(context.Context, *perf.RunContext, perf.Result) error {
 			if p == nil {
