@@ -85,7 +85,7 @@ func drain(res *cypher.Result) (*exec.QueryCounters, error) {
 	c := res.Counters()
 	err := errors.Join(res.Err(), res.Close())
 	if err == nil && c == nil {
-		err = errors.New("execution: the engine reported no write counters for a successful write (WAL-backed RunInTx returns nil Counters; use CypherEngine(target: \"memory\"))")
+		err = errors.New("execution: the engine reported no write counters for a successful write")
 	}
 	return c, err
 }

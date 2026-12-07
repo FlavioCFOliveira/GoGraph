@@ -4,15 +4,15 @@
 # do identical work; with -set cypher.keys=hot every execution writes key 0
 # and serialization conflicts are counted as expected outcomes.
 # CypherVerifyWrites checks the graph's node, relationship and property counts
-# against the effects of the successful writes. The fixture is in memory: the
-# WAL-backed engine reports no write counters (rmp #3251 log).
+# against the effects of the successful writes. The fixture is the WAL-backed
+# store (rmp #3264).
 seed = 20261207
 scale = tiny
 cypher.keys = disjoint
 workers = sweep(w: 1, 8)
 ---
 ResetSystem(erase: true)
-CypherEngine(target: "memory")
+CypherEngine(target: "store")
 { "Level"
   { "Create" [ { CypherWrite(stmt: "create") } : 20 ] : ${workers} }
   { "Merge" [ { CypherWrite(stmt: "merge") } : 20 ] : ${workers} }

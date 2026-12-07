@@ -227,9 +227,7 @@ func registerMixed(reg *perf.Registry, k keys) error {
 				}
 				for res.Next() {
 				}
-				// The WAL-backed engine reports nil Counters for a successful
-				// CREATE (rmp #3251 log): the ledger, not the counters, is
-				// what StoreOpen verifies.
+				// The ledger, not the counters, is what StoreOpen verifies.
 				if err := errors.Join(res.Err(), res.Close()); err != nil {
 					return perf.Result{}, err
 				}
