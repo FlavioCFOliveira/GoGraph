@@ -16,13 +16,21 @@ import (
 // emitWorkload is the bench/contention workload MetricsEmitFixture runs.
 const emitWorkload = "metrics-emit"
 
-// emitState is the MetricsEmitFixture run state: the workload's operation and
-// teardown, and the backend state to re-install after them.
+// emitState is the MetricsEmitFixture run state: the workload's operation,
+// checker and teardown, and the backend state to re-install after them.
 //
-// Concurrency: op is safe for concurrent use by every worker (contention.Op);
-// Close runs once and must not overlap MetricsEmitOp.
+// The workload's Final is not used: it verifies the registry the workload's
+// Setup installed, and the fixture replaces that registry with the header
+// backend at once, so the operations never reach it. The end state under the
+// header backend is what MetricsCheck verifies (bench.contention.ops against
+// the recorded MetricsEmitOp executions).
+//
+// Concurrency: op and check are safe for concurrent use by every worker
+// (contention.Op, contention.Check); Close runs once and must not overlap
+// MetricsEmitOp.
 type emitState struct {
 	op       contention.Op
+	check    contention.Check
 	teardown func() error
 	backend  *backendState
 	dir      string
@@ -72,12 +80,12 @@ func newEmitFixtureTask(k keys) perf.Task {
 		if err != nil {
 			return perf.Result{}, err
 		}
-		op, teardown, err := w.Setup(dir)
+		fx, err := w.Setup(dir)
 		b.install()
 		if err != nil {
 			return perf.Result{}, errors.Join(fmt.Errorf("observability: %s setup: %w", emitWorkload, err), os.RemoveAll(dir))
 		}
-		s := &emitState{op: op, teardown: teardown, backend: b, dir: dir}
+		s := &emitState{op: fx.Op, check: fx.Check, teardown: fx.Teardown, backend: b, dir: dir}
 		if err := k.emit.Put(rc, s); err != nil {
 			return perf.Result{}, errors.Join(err, s.Close(), s.Erase())
 		}
@@ -85,23 +93,48 @@ func newEmitFixtureTask(k keys) perf.Task {
 	}}
 }
 
-// newEmitOpTask builds MetricsEmitOp: one metrics-emit operation with the
-// framework's stable worker index and per-worker iteration.
-func newEmitOpTask(k keys) perf.Task {
-	var s *emitState
-	return &task{
-		setup: func(_ context.Context, rc *perf.RunContext) error {
-			var ok bool
-			if s, ok = k.emit.Get(rc); !ok {
-				return errors.New("observability: MetricsEmitOp before MetricsEmitFixture")
-			}
-			return nil
-		},
-		do: func(ctx context.Context, _ *perf.RunContext, w perf.Worker) (perf.Result, error) {
-			if err := s.op(ctx, w.Index, int(w.Iter)); err != nil {
-				return perf.Result{}, fmt.Errorf("observability: %s op (worker %d, iter %d): %w", emitWorkload, w.Index, w.Iter, err)
-			}
-			return perf.Result{Count: 1}, nil
-		},
-	}
+// emitOpTask is MetricsEmitOp: one metrics-emit operation with the
+// framework's stable worker index and per-worker iteration (Do, timed), its
+// output verified and digested by the workload's Check (Verify,
+// perf.Verifier, untimed). The facade returns nothing, so the output is the
+// set of emissions the operation made; Check requires exactly the emissions
+// (worker, iter) calls for and digests them.
+//
+// Concurrency: as for every perf.Task, one instance is called from one
+// goroutine at a time.
+type emitOpTask struct {
+	k   keys
+	s   *emitState
+	out contention.Out
 }
+
+func newEmitOpTask(k keys) perf.Task { return &emitOpTask{k: k} }
+
+func (t *emitOpTask) Setup(_ context.Context, rc *perf.RunContext) error {
+	var ok bool
+	if t.s, ok = t.k.emit.Get(rc); !ok {
+		return errors.New("observability: MetricsEmitOp before MetricsEmitFixture")
+	}
+	return nil
+}
+
+func (t *emitOpTask) Do(ctx context.Context, _ *perf.RunContext, w perf.Worker) (perf.Result, error) {
+	out, err := t.s.op(ctx, w.Index, int(w.Iter))
+	if err != nil {
+		return perf.Result{}, fmt.Errorf("observability: %s op (worker %d, iter %d): %w", emitWorkload, w.Index, w.Iter, err)
+	}
+	t.out = out
+	return perf.Result{Count: 1}, nil
+}
+
+func (t *emitOpTask) Verify(_ context.Context, _ *perf.RunContext, w perf.Worker, _ perf.Result) (uint64, error) {
+	out := t.out
+	t.out = contention.Out{}
+	d, err := t.s.check(w.Index, int(w.Iter), out)
+	if err != nil {
+		return 0, fmt.Errorf("%w: %s check: %w", ErrMismatch, emitWorkload, err)
+	}
+	return d, nil
+}
+
+func (t *emitOpTask) Teardown(context.Context, *perf.RunContext, perf.Result) error { return nil }

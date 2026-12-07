@@ -27,9 +27,12 @@
 //     measured task, records it in the run header, and restores the no-op
 //     backend when the state closes.
 //   - MetricsScrape renders the Prometheus registry's HTTP handler exposition
-//     into a discarding writer; it needs metrics.backend = prometheus.
+//     into a reused buffer; its untimed Verify checks the exposition's
+//     structure against an independent render and digests it. It needs
+//     metrics.backend = prometheus.
 //   - MetricsEmitFixture (Serial) and MetricsEmitOp run the bench/contention
-//     metrics-emit workload (rmp #3253) under the header's backend.
+//     metrics-emit workload (rmp #3253) under the header's backend;
+//     MetricsEmitOp's untimed Verify runs the workload's Check.
 //   - MetricsMark and MetricsCheck (Serial) verify that the delta of named
 //     counters equals the number of records of a named task since the mark,
 //     for example cypher.plan_cache.hits + cypher.plan_cache.misses against

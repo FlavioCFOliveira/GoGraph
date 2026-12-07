@@ -3,11 +3,14 @@
 // profiles, without copying them.
 //
 // Responsibility: the adapter only. ContentionFixture calls a workload's
-// Setup once under data.dir and keeps its Op and teardown as a run state;
-// ContentionOp calls that Op with the framework's stable worker index and
-// per-worker iteration. Every Op error fails the run: the observatory counts
-// errors, the framework does not tolerate them. The workloads, their
-// profiled windows and their sweep stay in bench/contention, unchanged.
+// Setup once under data.dir and keeps its contention.Fixture as a run state;
+// ContentionOp calls the fixture's Op with the framework's stable worker index
+// and per-worker iteration, and its untimed Verify (perf.Verifier) passes the
+// operation's contention.Out to the fixture's Check, whose digest becomes the
+// record's digest. Every Op error and every Check error fails the run: the
+// observatory counts errors, the framework does not tolerate them. Closing the
+// fixture runs its Final end-state check, if any, before its teardown. The
+// workloads, their profiled windows and their sweep stay in bench/contention.
 //
 // The two instrument self-test workloads (selftest-no-shared-state, the
 // negative control, and selftest-shared-mutex, the positive control) are
@@ -20,8 +23,9 @@
 // #2): unmeasured setup, a measured operation that reports its own count.
 //
 // Concurrency: the Fixture state is safe for concurrent use exactly as far as
-// its workload's Op is (contention.Op: safe for concurrent use by every
-// worker); Close runs the teardown once and must not overlap ContentionOp.
+// its workload's Op and Check are (both safe for concurrent use by every
+// worker); Close runs Final and the teardown once and must not overlap
+// ContentionOp.
 package observatory
 
 import (
@@ -54,40 +58,63 @@ func selftests() []contention.Workload {
 			Name:    "selftest-shared-mutex",
 			Surface: "none (instrument self-test)",
 			Ops:     100000,
-			Setup: func(string) (contention.Op, func() error, error) {
+			Setup: func(string) (contention.Fixture, error) {
 				var mu sync.Mutex
 				counter := 0
-				op := func(context.Context, int, int) error {
+				op := func(context.Context, int, int) (contention.Out, error) {
 					mu.Lock()
 					counter++
 					for i := range 200 {
 						counter ^= i
 					}
+					v := counter
 					mu.Unlock()
-					return nil
+					return contention.Out{Val: uint64(v)}, nil //nolint:gosec // G115: the counter is positive
 				}
-				return op, func() error { return nil }, nil
+				return contention.Fixture{Op: op, Check: checkSharedMutex, Teardown: noTeardown}, nil
 			},
 		},
 		{
 			Name:    "selftest-no-shared-state",
 			Surface: "none (instrument self-test)",
 			Ops:     100000,
-			Setup: func(string) (contention.Op, func() error, error) {
-				op := func(_ context.Context, _, iter int) error {
+			Setup: func(string) (contention.Fixture, error) {
+				op := func(_ context.Context, _, iter int) (contention.Out, error) {
 					x := iter
 					for i := range 200 {
 						x ^= i
 					}
 					if x == -1 {
-						return errNever
+						return contention.Out{}, errNever
 					}
-					return nil
+					return contention.Out{Val: uint64(x)}, nil //nolint:gosec // G115: x == iter >= 0
 				}
-				return op, func() error { return nil }, nil
+				return contention.Fixture{Op: op, Check: checkNoSharedState, Teardown: noTeardown}, nil
 			},
 		},
 	}
+}
+
+func noTeardown() error { return nil }
+
+// checkSharedMutex verifies a shared-mutex control operation. The XOR of
+// 0..199 is 0, so the counter after an operation is the number of operations
+// so far: at least 1, and scheduling-dependent beyond that, so only the
+// operation kind is digested.
+func checkSharedMutex(worker, iter int, out contention.Out) (uint64, error) {
+	if out.Val < 1 {
+		return 0, fmt.Errorf("%w (worker %d, iter %d): counter %d after an increment", contention.ErrOutput, worker, iter, out.Val)
+	}
+	return contention.Digest(1), nil
+}
+
+// checkNoSharedState verifies a no-shared-state control operation: the XOR of
+// 0..199 is 0, so the local value ends equal to iter.
+func checkNoSharedState(worker, iter int, out contention.Out) (uint64, error) {
+	if out.Val != uint64(iter) { //nolint:gosec // G115: iter >= 0
+		return 0, fmt.Errorf("%w (worker %d, iter %d): value %d, want %d", contention.ErrOutput, worker, iter, out.Val, iter)
+	}
+	return contention.Digest(out.Val), nil
 }
 
 // Lookup resolves a workload name: the self-tests first, then
@@ -154,20 +181,28 @@ func SurfacePackages(ws []contention.Workload) []string {
 //
 // Concurrency: see the package documentation.
 type Fixture struct {
-	name     string
-	op       contention.Op
-	teardown func() error
-	dir      string
-	once     sync.Once
-	err      error
+	name string
+	fx   contention.Fixture
+	dir  string
+	once sync.Once
+	err  error
 }
 
 // Name returns the workload's name.
 func (f *Fixture) Name() string { return f.name }
 
-// Close runs the workload's teardown once.
+// Close runs the workload's Final end-state check, when it has one, and then
+// its teardown, once; both errors are reported.
 func (f *Fixture) Close() error {
-	f.once.Do(func() { f.err = f.teardown() })
+	f.once.Do(func() {
+		var final error
+		if f.fx.Final != nil {
+			if err := f.fx.Final(); err != nil {
+				final = fmt.Errorf("observatory: %s final check: %w", f.name, err)
+			}
+		}
+		f.err = errors.Join(final, f.fx.Teardown())
+	})
 	return f.err
 }
 
@@ -192,6 +227,49 @@ func (t *task) Do(ctx context.Context, rc *perf.RunContext, w perf.Worker) (perf
 }
 
 func (t *task) Teardown(context.Context, *perf.RunContext, perf.Result) error { return nil }
+
+// opTask is ContentionOp: Do runs one operation and keeps its output, and
+// Verify (perf.Verifier, untimed) checks and digests it.
+//
+// Concurrency: as for every perf.Task, one instance is called from one
+// goroutine at a time, so out needs no synchronisation.
+type opTask struct {
+	key perf.StateKey[*Fixture]
+	f   *Fixture
+	out contention.Out
+}
+
+func (t *opTask) Setup(_ context.Context, rc *perf.RunContext) error {
+	var ok bool
+	if t.f, ok = t.key.Get(rc); !ok {
+		return errors.New("observatory: ContentionOp before ContentionFixture")
+	}
+	return nil
+}
+
+func (t *opTask) Do(ctx context.Context, _ *perf.RunContext, w perf.Worker) (perf.Result, error) {
+	out, err := t.f.fx.Op(ctx, w.Index, int(w.Iter))
+	if err != nil {
+		return perf.Result{}, fmt.Errorf("observatory: %s op (worker %d, iter %d): %w", t.f.name, w.Index, w.Iter, err)
+	}
+	t.out = out
+	return perf.Result{Count: 1}, nil
+}
+
+// Verify passes Do's output to the workload's Check; the returned digest is
+// the record's digest. It drops the output's reference afterwards, so a large
+// result (a distance table, a rank vector) is not kept alive past its record.
+func (t *opTask) Verify(_ context.Context, _ *perf.RunContext, w perf.Worker, _ perf.Result) (uint64, error) {
+	out := t.out
+	t.out = contention.Out{}
+	d, err := t.f.fx.Check(w.Index, int(w.Iter), out)
+	if err != nil {
+		return 0, fmt.Errorf("observatory: %s check: %w", t.f.name, err)
+	}
+	return d, nil
+}
+
+func (t *opTask) Teardown(context.Context, *perf.RunContext, perf.Result) error { return nil }
 
 // NewKey returns a fresh state key for the contention fixture.
 func NewKey() perf.StateKey[*Fixture] { return perf.NewStateKey[*Fixture]("observatory.fixture") }
@@ -241,11 +319,11 @@ func RegisterWith(reg *perf.Registry, key perf.StateKey[*Fixture]) error {
 					if err != nil {
 						return perf.Result{}, err
 					}
-					op, teardown, err := w.Setup(dir)
+					fx, err := w.Setup(dir)
 					if err != nil {
 						return perf.Result{}, errors.Join(fmt.Errorf("observatory: %s setup: %w", w.Name, err), os.RemoveAll(dir))
 					}
-					f := &Fixture{name: w.Name, op: op, teardown: teardown, dir: dir}
+					f := &Fixture{name: w.Name, fx: fx, dir: dir}
 					if err := key.Put(rc, f); err != nil {
 						return perf.Result{}, errors.Join(err, f.Close(), f.Erase())
 					}
@@ -255,24 +333,7 @@ func RegisterWith(reg *perf.Registry, key perf.StateKey[*Fixture]) error {
 		}),
 		reg.Register(&perf.TaskType{
 			Name: "ContentionOp", Unit: "ops", Packages: pkgs,
-			New: func(perf.Params) (perf.Task, error) {
-				var f *Fixture
-				return &task{
-					setup: func(_ context.Context, rc *perf.RunContext) error {
-						var ok bool
-						if f, ok = key.Get(rc); !ok {
-							return errors.New("observatory: ContentionOp before ContentionFixture")
-						}
-						return nil
-					},
-					do: func(ctx context.Context, _ *perf.RunContext, w perf.Worker) (perf.Result, error) {
-						if err := f.op(ctx, w.Index, int(w.Iter)); err != nil {
-							return perf.Result{}, fmt.Errorf("observatory: %s op (worker %d, iter %d): %w", f.name, w.Index, w.Iter, err)
-						}
-						return perf.Result{Count: 1}, nil
-					},
-				}, nil
-			},
+			New: func(perf.Params) (perf.Task, error) { return &opTask{key: key}, nil },
 		}),
 	)
 }

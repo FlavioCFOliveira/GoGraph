@@ -9,7 +9,6 @@ import (
 	"runtime"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/generation"
@@ -17,7 +16,6 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/btree"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/hash"
-	"github.com/FlavioCFOliveira/GoGraph/graph/index/label"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/clock"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
@@ -137,12 +135,14 @@ func buildReplicas[T any](build func(i int) (T, error), release func(T) error) (
 }
 
 // ceilingArm assembles a ceiling arm from a base workload's identity and a
-// per-replica fixture.
+// per-replica fixture. check builds the arm's [Check] from the replica router,
+// so a check that reads fixture state reads the replica the operation used.
 func ceilingArm[T any](
 	baseName string,
 	build func(i int, dir string) (T, error),
 	release func(T) error,
-	run func(ctx context.Context, t T, worker, iter int) error,
+	run func(ctx context.Context, t T, worker, iter int) (Out, error),
+	check func(pick func(worker int) T) Check,
 ) Workload {
 	base, ok := lookupBase(baseName)
 	if !ok {
@@ -156,17 +156,17 @@ func ceilingArm[T any](
 		Name:    base.Name + ceilingSuffix,
 		Surface: base.Surface + " [ceiling arm: fixture replicated per core]",
 		Ops:     base.Ops,
-		Setup: func(dir string) (Op, func() error, error) {
+		Setup: func(dir string) (Fixture, error) {
 			set, err := buildReplicas(
 				func(i int) (T, error) { return build(i, filepath.Join(dir, fmt.Sprintf("r%d", i))) },
 				release)
 			if err != nil {
-				return nil, nil, err
+				return Fixture{}, err
 			}
-			op := func(ctx context.Context, worker, iter int) error {
+			op := func(ctx context.Context, worker, iter int) (Out, error) {
 				return run(ctx, set.pick(worker), worker, iter)
 			}
-			return op, set.close, nil
+			return Fixture{Op: op, Check: check(set.pick), Teardown: set.close}, nil
 		},
 	}
 }
@@ -180,8 +180,8 @@ func unresolvedArm(baseName string) Workload {
 		Name:    baseName + ceilingSuffix,
 		Surface: "unresolved ceiling arm",
 		Ops:     1,
-		Setup: func(string) (Op, func() error, error) {
-			return nil, nil, fmt.Errorf("contention: ceiling arm names unknown base workload %q", baseName)
+		Setup: func(string) (Fixture, error) {
+			return Fixture{}, fmt.Errorf("contention: ceiling arm names unknown base workload %q", baseName)
 		},
 	}
 }
@@ -213,36 +213,30 @@ func cypherEngineReplica(nodes int) func(int, string) (*cypher.Engine, error) {
 
 func noRelease[T any](T) error { return nil }
 
+// fixedCheck adapts a [Check] that reads no fixture state to [ceilingArm].
+func fixedCheck[T any](c Check) func(func(int) T) Check {
+	return func(func(int) T) Check { return c }
+}
+
 func cypherWriteMemCeiling() Workload {
 	return ceilingArm("cypher-write-mem", cypherEngineReplica(0), noRelease[*cypher.Engine],
-		func(ctx context.Context, eng *cypher.Engine, worker, iter int) error {
-			id := int64(worker)<<40 + int64(iter)
-			_, err := eng.RunInTx(ctx, "CREATE (:Account {id: $id})",
-				map[string]expr.Value{"id": expr.IntegerValue(id)})
-			return err
-		})
+		func(ctx context.Context, eng *cypher.Engine, worker, iter int) (Out, error) {
+			return cypherCreate(ctx, eng, createID(worker, iter))
+		},
+		fixedCheck[*cypher.Engine](checkCreate))
 }
 
 func cypherReadLabelSmallCeiling() Workload {
 	return ceilingArm("cypher-read-label-small", cypherEngineReplica(2000), noRelease[*cypher.Engine],
-		func(ctx context.Context, eng *cypher.Engine, _, _ int) error {
-			_, err := eng.Run(ctx, "MATCH (n:N) RETURN count(n)", nil)
-			return err
-		})
+		func(ctx context.Context, eng *cypher.Engine, _, _ int) (Out, error) {
+			return cypherRows(ctx, eng, "MATCH (n:N) RETURN count(n)")
+		},
+		fixedCheck[*cypher.Engine](checkRows(1, 2000)))
 }
 
 func cypherMixedRWCeiling() Workload {
-	return ceilingArm("cypher-mixed-rw", cypherEngineReplica(2000), noRelease[*cypher.Engine],
-		func(ctx context.Context, eng *cypher.Engine, worker, iter int) error {
-			if mixedIsWrite(worker, iter) {
-				id := int64(worker)<<40 + int64(iter)
-				_, err := eng.RunInTx(ctx, "CREATE (:Account {id: $id})",
-					map[string]expr.Value{"id": expr.IntegerValue(id)})
-				return err
-			}
-			_, err := eng.Run(ctx, "MATCH (n:N) RETURN count(n)", nil)
-			return err
-		})
+	return ceilingArm("cypher-mixed-rw", cypherEngineReplica(mixedLabelNodes), noRelease[*cypher.Engine],
+		mixedOp, fixedCheck[*cypher.Engine](checkMixed))
 }
 
 func mvccSessionWriteCeiling() Workload {
@@ -261,40 +255,20 @@ func mvccSessionWriteCeiling() Workload {
 			return &replica{eng: cypher.NewEngine(g), sessions: newPerWorker[*cypher.Session]()}, nil
 		},
 		noRelease[*replica],
-		func(ctx context.Context, r *replica, worker, iter int) error {
-			slot, err := r.sessions.get(worker)
-			if err != nil {
-				return err
-			}
-			if *slot == nil {
-				*slot = r.eng.NewSession()
-			}
-			id := int64(worker)<<40 + int64(iter)
-			res, err := (*slot).RunInTx(ctx, "CREATE (:Account {id: $id})",
-				map[string]expr.Value{"id": expr.IntegerValue(id)})
-			if err != nil {
-				return err
-			}
-			return res.Close()
-		})
+		func(ctx context.Context, r *replica, worker, iter int) (Out, error) {
+			return sessionCreate(ctx, r.eng, r.sessions, worker, iter)
+		},
+		fixedCheck[*replica](checkCreate))
 }
 
 func lpgNeighboursReadCeiling() Workload {
-	const n = 20000
 	return ceilingArm("lpg-neighbours-read",
-		func(_ int, _ string) (*lpg.Graph[string, float64], error) { return seedGraph(n) },
+		func(_ int, _ string) (*lpg.Graph[string, float64], error) { return seedGraph(lpgNeighboursNodes) },
 		noRelease[*lpg.Graph[string, float64]],
-		func(_ context.Context, g *lpg.Graph[string, float64], worker, iter int) error {
-			id := fmt.Sprintf("n%d", (worker*7919+iter)%n)
-			if _, ok := g.OutDegree(id); !ok {
-				return fmt.Errorf("OutDegree(%s): node absent", id)
-			}
-			g.NodeLabels(id)
-			if _, ok := g.GetNodeProperty(id, "v"); !ok {
-				return fmt.Errorf("GetNodeProperty(%s): absent", id)
-			}
-			return nil
-		})
+		func(_ context.Context, g *lpg.Graph[string, float64], worker, iter int) (Out, error) {
+			return lpgNeighboursOp(g, worker, iter)
+		},
+		fixedCheck[*lpg.Graph[string, float64]](checkLPGNeighbours))
 }
 
 // --- Index arms ----------------------------------------------------------
@@ -314,16 +288,20 @@ func indexHashRWCeiling() Workload {
 			return idx, nil
 		},
 		noRelease[*hash.Index[int64]],
-		func(_ context.Context, idx *hash.Index[int64], worker, iter int) error {
+		func(_ context.Context, idx *hash.Index[int64], worker, iter int) (Out, error) {
 			k := int64((worker*7919 + iter) % ceilingIndexKeys)
 			if (worker+iter)%ceilingWriteEvery == 0 {
 				idx.Insert(k, graph.NodeID(uint64(ceilingIndexKeys+worker))) //nolint:gosec // G115: both terms are non-negative
-				return nil
+				return Out{Key: uint64(k)}, nil                              //nolint:gosec // G115: k is a non-negative key index
 			}
-			if got := idx.Cardinality(k); got == 0 {
-				return fmt.Errorf("hash.Cardinality(%d) == 0", k)
+			got := idx.Cardinality(k)
+			if got == 0 {
+				return Out{}, fmt.Errorf("hash.Cardinality(%d) == 0", k)
 			}
-			return nil
+			return Out{Key: uint64(k), Val: got}, nil //nolint:gosec // G115: k is a non-negative key index
+		},
+		func(pick func(int) *hash.Index[int64]) Check {
+			return replicaIndexCheck(func(worker int) func(int64) uint64 { return pick(worker).Cardinality })
 		})
 }
 
@@ -337,16 +315,20 @@ func indexBtreeRWCeiling() Workload {
 			return idx, nil
 		},
 		noRelease[*btree.Index[int64]],
-		func(_ context.Context, idx *btree.Index[int64], worker, iter int) error {
+		func(_ context.Context, idx *btree.Index[int64], worker, iter int) (Out, error) {
 			k := int64((worker*7919 + iter) % ceilingIndexKeys)
 			if (worker+iter)%ceilingWriteEvery == 0 {
 				idx.Insert(k, graph.NodeID(uint64(ceilingIndexKeys+worker))) //nolint:gosec // G115: both terms are non-negative
-				return nil
+				return Out{Key: uint64(k)}, nil                              //nolint:gosec // G115: k is a non-negative key index
 			}
-			if got := idx.Cardinality(k); got == 0 {
-				return fmt.Errorf("btree.Cardinality(%d) == 0", k)
+			got := idx.Cardinality(k)
+			if got == 0 {
+				return Out{}, fmt.Errorf("btree.Cardinality(%d) == 0", k)
 			}
-			return nil
+			return Out{Key: uint64(k), Val: got}, nil //nolint:gosec // G115: k is a non-negative key index
+		},
+		func(pick func(int) *btree.Index[int64]) Check {
+			return replicaIndexCheck(func(worker int) func(int64) uint64 { return pick(worker).Cardinality })
 		})
 }
 
@@ -358,32 +340,38 @@ func indexCountHotCeiling() Workload {
 			return cs, nil
 		},
 		noRelease[*count.Store],
-		func(_ context.Context, cs *count.Store, worker, iter int) error {
+		func(_ context.Context, cs *count.Store, worker, iter int) (Out, error) {
 			if (worker+iter)%ceilingWriteEvery == 0 {
 				cs.Apply(count.EDelta(1, 1))
-				return nil
+				return Out{Key: 1}, nil
 			}
-			if cs.CountE(1) <= 0 {
-				return errors.New("count.CountE(1) <= 0")
+			got := cs.CountE(1)
+			if got <= 0 {
+				return Out{}, errors.New("count.CountE(1) <= 0")
 			}
-			return nil
+			return Out{Key: 1, Val: uint64(got)}, nil
+		},
+		func(pick func(int) *count.Store) Check {
+			// One ledger across replicas is sound: a worker always meets the
+			// same replica, so its own writes all land on the store it reads.
+			ledger := checkCountRWLedger(hotRT, ceilingWriteEvery, newWriteLedger())
+			return func(worker, iter int, out Out) (uint64, error) {
+				return ledger(pick(worker).CountE, worker, iter, out)
+			}
 		})
 }
 
 func indexManagerFanoutCeiling() Workload {
 	return ceilingArm("index-manager-fanout",
-		func(_ int, _ string) (*index.Manager, error) {
-			m := index.NewManager()
-			for i := range indexManagerSubscribers {
-				if err := m.CreateIndex(fmt.Sprintf("label-%d", i), label.NewNodeIndex()); err != nil {
-					return nil, fmt.Errorf("CreateIndex: %w", err)
-				}
-			}
-			return m, nil
-		},
+		func(_ int, _ string) (*index.Manager, error) { return newIndexManager() },
 		noRelease[*index.Manager],
-		func(_ context.Context, m *index.Manager, worker, iter int) error {
+		func(_ context.Context, m *index.Manager, worker, iter int) (Out, error) {
 			return indexManagerOp(m, worker, iter)
+		},
+		func(pick func(int) *index.Manager) Check {
+			return func(worker, iter int, out Out) (uint64, error) {
+				return checkIndexManager(pick(worker))(worker, iter, out)
+			}
 		})
 }
 
@@ -400,9 +388,10 @@ func generationCeiling() Workload {
 			return &replica{p: generation.New(c), c: c}, nil
 		},
 		func(r *replica) error { r.p.Close(); return nil },
-		func(_ context.Context, r *replica, worker, iter int) error {
+		func(_ context.Context, r *replica, worker, iter int) (Out, error) {
 			return generationOp(r.p, r.c, worker, iter)
-		})
+		},
+		fixedCheck[*replica](checkGeneration(generationCSRNodes)))
 }
 
 func metricsCeiling() Workload {
@@ -433,17 +422,18 @@ func metricsCeiling() Workload {
 		Name:    base.Name + ceilingSuffix,
 		Surface: base.Surface + " [ceiling arm: metric names replicated per core]",
 		Ops:     base.Ops,
-		Setup: func(_ string) (Op, func() error, error) {
-			metrics.SetBackend(prometheus.New())
-			op := func(_ context.Context, worker, iter int) error {
-				metricsOp(suffixes[worker%len(suffixes)], worker, iter)
-				return nil
+		Setup: func(_ string) (Fixture, error) {
+			reg := prometheus.New()
+			metrics.SetBackend(reg)
+			op := func(_ context.Context, worker, iter int) (Out, error) {
+				return metricsOp(suffixes[worker%len(suffixes)], worker, iter), nil
 			}
 			teardown := func() error {
 				metrics.SetBackend(nil)
 				return nil
 			}
-			return op, teardown, nil
+			check, final := checkMetrics(reg, suffixes)
+			return Fixture{Op: op, Check: check, Final: final, Teardown: teardown}, nil
 		},
 	}
 }
@@ -458,7 +448,8 @@ func dstConcurrentCeiling() Workload {
 			return srv, nil
 		},
 		func(srv *sim.SimServer) error { return srv.Close() },
-		dstConcurrentOp)
+		dstConcurrentOp,
+		fixedCheck[*sim.SimServer](checkDstConcurrent))
 }
 
 func dstDiskCeiling() Workload {
@@ -491,13 +482,8 @@ func dstDiskCeiling() Workload {
 			}, nil
 		},
 		func(r *replica) error { return r.db.Close() },
-		func(ctx context.Context, r *replica, worker, iter int) error {
-			id := int64(worker)<<40 + int64(iter)
-			res, err := r.eng.RunInTx(ctx, "CREATE (:Account {id: $id})",
-				map[string]expr.Value{"id": expr.IntegerValue(id)})
-			if err != nil {
-				return err
-			}
-			return res.Close()
-		})
+		func(ctx context.Context, r *replica, worker, iter int) (Out, error) {
+			return cypherCreate(ctx, r.eng, createID(worker, iter))
+		},
+		fixedCheck[*replica](checkCreate))
 }

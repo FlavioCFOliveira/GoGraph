@@ -65,8 +65,10 @@ func checkCounts(t *testing.T, out string) []int64 {
 
 // TestScripts runs every shipped script at scale tiny under each backend it
 // supports, twice: both runs must succeed (every execution verified), do
-// identical work, and — under prometheus — every MetricsCheck must have
-// verified a non-zero number of executions; under noop it verifies none.
+// identical work with identical digests, every MetricsEmitOp and MetricsScrape
+// record must carry a non-zero digest, and — under prometheus — every
+// MetricsCheck must have verified a non-zero number of executions; under noop
+// it verifies none.
 func TestScripts(t *testing.T) {
 	cases := []struct {
 		script, backend string
@@ -85,6 +87,7 @@ func TestScripts(t *testing.T) {
 			a := perftest.Run(t, path, set...)
 			b := perftest.Run(t, path, set...)
 			perftest.RequireIdenticalWork(t, a, b)
+			requireOpDigests(t, a)
 			counts := checkCounts(t, a)
 			if c.checks && len(counts) == 0 {
 				t.Fatal("no MetricsCheck record")
@@ -164,5 +167,23 @@ MetricsCheck(counters: "bench.contention.ops", task: "MetricsEmitFixture")
 	code, stderr := run(t, writeScript(t, src))
 	if code != cli.ExitFailure || !strings.Contains(stderr, "grew by 3, but 0 MetricsEmitFixture executions") {
 		t.Fatalf("exit %d, want %d with a mismatch:\n%s", code, cli.ExitFailure, stderr)
+	}
+}
+
+// requireOpDigests fails unless every MetricsEmitOp and MetricsScrape record
+// of the run in out carries a non-zero digest.
+func requireOpDigests(t *testing.T, out string) {
+	t.Helper()
+	recs, err := perftest.ReadRecords(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range recs {
+		if !strings.HasSuffix(r.Path, "/MetricsEmitOp") && !strings.HasSuffix(r.Path, "/MetricsScrape") {
+			continue
+		}
+		if strings.Trim(r.Digest, "0x") == "" {
+			t.Fatalf("%s (round %d, worker %d): zero digest", r.Path, r.Round, r.Worker)
+		}
 	}
 }

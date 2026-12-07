@@ -1,0 +1,295 @@
+package contention
+
+import (
+	"context"
+	"errors"
+	"math"
+	"slices"
+	"sync"
+	"testing"
+
+	"github.com/FlavioCFOliveira/GoGraph/graph"
+	"github.com/FlavioCFOliveira/GoGraph/search"
+)
+
+// Output verification sizing. Worker 0 at iteration 0 meets every rare
+// operation kind (an index-manager DDL, a generation publish, a metrics gauge),
+// and outputWorkers*outputOps covers every one-in-ten write; the counts are
+// the smallest that do, so the slowest workload (dst-mvcc-sessions, about 5 ms
+// an operation) stays near a quarter of a second.
+const (
+	outputWorkers = 3
+	outputOps     = 12
+)
+
+// TestWorkloadOutputsVerified drives every registry workload and every ceiling
+// arm with outputWorkers concurrent workers on one fixture and requires that:
+//
+//   - every operation's output passes its Check and yields a non-zero digest;
+//   - the same output with its Key corrupted is rejected, so no Check accepts
+//     an output it does not compare;
+//   - Final, where present, accepts the end state.
+func TestWorkloadOutputsVerified(t *testing.T) {
+	ws := append(All(), ceilingArms()...)
+	for _, w := range ws {
+		t.Run(w.Name, func(t *testing.T) {
+			fx, err := w.Setup(t.TempDir())
+			if err != nil {
+				t.Fatalf("Setup: %v", err)
+			}
+			t.Cleanup(func() {
+				if err := fx.Teardown(); err != nil {
+					t.Errorf("teardown: %v", err)
+				}
+			})
+			ctx := context.Background()
+			errs := make([]error, outputWorkers)
+			var wg sync.WaitGroup
+			for worker := range outputWorkers {
+				wg.Go(func() {
+					for i := range outputOps {
+						out, err := fx.Op(ctx, worker, i)
+						if err != nil {
+							errs[worker] = err
+							return
+						}
+						bad := out
+						bad.Key ^= 1
+						if _, err := fx.Check(worker, i, bad); !errors.Is(err, ErrOutput) {
+							errs[worker] = errors.New("Check accepted an output with a corrupted Key")
+							return
+						}
+						d, err := fx.Check(worker, i, out)
+						if err != nil {
+							errs[worker] = err
+							return
+						}
+						if d == 0 {
+							errs[worker] = errors.New("zero digest")
+							return
+						}
+					}
+				})
+			}
+			wg.Wait()
+			if err := errors.Join(errs...); err != nil {
+				t.Fatal(err)
+			}
+			if fx.Final != nil {
+				if err := fx.Final(); err != nil {
+					t.Fatalf("Final: %v", err)
+				}
+			}
+		})
+	}
+}
+
+// TestWorkloadDigestsDeterministic runs worker 0's first operations on two
+// fresh fixtures of every registry workload and requires equal digest
+// sequences: a digest that varied between equal runs would make the
+// framework's run-to-run identity check meaningless.
+func TestWorkloadDigestsDeterministic(t *testing.T) {
+	const ops = 4
+	run := func(t *testing.T, w Workload) []uint64 {
+		fx, err := w.Setup(t.TempDir())
+		if err != nil {
+			t.Fatalf("Setup: %v", err)
+		}
+		defer func() {
+			if err := fx.Teardown(); err != nil {
+				t.Errorf("teardown: %v", err)
+			}
+		}()
+		ds := make([]uint64, 0, ops)
+		for i := range ops {
+			out, err := fx.Op(context.Background(), 0, i)
+			if err != nil {
+				t.Fatalf("op %d: %v", i, err)
+			}
+			d, err := fx.Check(0, i, out)
+			if err != nil {
+				t.Fatalf("check %d: %v", i, err)
+			}
+			ds = append(ds, d)
+		}
+		return ds
+	}
+	for _, w := range All() {
+		t.Run(w.Name, func(t *testing.T) {
+			a, b := run(t, w), run(t, w)
+			if !slices.Equal(a, b) {
+				t.Fatalf("digests differ between equal runs: %x vs %x", a, b)
+			}
+		})
+	}
+}
+
+// TestChecksRejectCorruptedValues corrupts the value half or the referenced
+// result of outputs whose Check compares them exactly, and requires every
+// corruption to be rejected.
+func TestChecksRejectCorruptedValues(t *testing.T) {
+	ctx := context.Background()
+	exact := []string{
+		"cypher-read-label-small", "cypher-read-project", "cypher-write-mem", "cypher-mixed-rw",
+		"lpg-neighbours-read", "search-bfs-csr", "mvcc-explicit-tx", "bolt-wire-read",
+		"bolt-wire-rows", "bolt-tx-read", "generation-publish-read", "metrics-emit", "dst-disk-wal",
+	}
+	for _, name := range exact {
+		t.Run(name, func(t *testing.T) {
+			w, ok := ByName(name)
+			if !ok {
+				t.Fatalf("no workload %q", name)
+			}
+			fx, err := w.Setup(t.TempDir())
+			if err != nil {
+				t.Fatalf("Setup: %v", err)
+			}
+			defer func() { _ = fx.Teardown() }()
+			// Iteration 1 of worker 0 is a read for every mixed workload
+			// above (cypher-mixed-rw writes at iteration 0), so the value
+			// half is the module's returned value.
+			out, err := fx.Op(ctx, 0, 1)
+			if err != nil {
+				t.Fatalf("op: %v", err)
+			}
+			out.Val ^= 1
+			if _, err := fx.Check(0, 1, out); !errors.Is(err, ErrOutput) {
+				t.Fatalf("Check accepted a corrupted value: %v", err)
+			}
+		})
+	}
+
+	t.Run("search-sssp-shared", func(t *testing.T) {
+		w, _ := ByName("search-sssp-shared")
+		fx, err := w.Setup(t.TempDir())
+		if err != nil {
+			t.Fatalf("Setup: %v", err)
+		}
+		defer func() { _ = fx.Teardown() }()
+		a, err := fx.Op(ctx, 0, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := fx.Op(ctx, 0, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Worker 0 iteration 0's source with iteration 1's distance table.
+		a.Ref = b.Ref
+		if _, err := fx.Check(0, 0, a); !errors.Is(err, ErrOutput) {
+			t.Fatalf("Check accepted another source's distances: %v", err)
+		}
+	})
+
+	t.Run("centrality-pagerank", func(t *testing.T) {
+		w, _ := ByName("centrality-pagerank")
+		fx, err := w.Setup(t.TempDir())
+		if err != nil {
+			t.Fatalf("Setup: %v", err)
+		}
+		defer func() { _ = fx.Teardown() }()
+		out, err := fx.Op(ctx, 0, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ranks := slices.Clone(out.Ref.([]float64))
+		ranks[7] = math.Nextafter(ranks[7], 1) + 1e-9
+		out.Ref = ranks
+		if _, err := fx.Check(0, 0, out); !errors.Is(err, ErrOutput) {
+			t.Fatalf("Check accepted a perturbed rank: %v", err)
+		}
+	})
+
+	t.Run("metrics-emit-final", func(t *testing.T) {
+		w, _ := ByName("metrics-emit")
+		fx, err := w.Setup(t.TempDir())
+		if err != nil {
+			t.Fatalf("Setup: %v", err)
+		}
+		defer func() { _ = fx.Teardown() }()
+		for i := range 4 {
+			out, err := fx.Op(ctx, 0, i)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := fx.Check(0, i, out); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// One emission the Checks never saw: the counter no longer matches.
+		metricsOp("", 0, 1)
+		if err := fx.Final(); !errors.Is(err, ErrOutput) {
+			t.Fatalf("Final accepted an unaccounted emission: %v", err)
+		}
+	})
+}
+
+// TestSSSPCertificateRejectsWrongDistances checks the certificate against
+// tables from an independent algorithm: Bellman-Ford's table for the source
+// passes, and its table for another source fails.
+func TestSSSPCertificateRejectsWrongDistances(t *testing.T) {
+	c := seedCSR(500)
+	tight := make([]bool, csrSlots(c))
+	d, err := search.BellmanFord(c, graph.NodeID(3))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := ssspCertificate(c, 3, d, tight); err != nil {
+		t.Fatalf("Bellman-Ford distances rejected: %v", err)
+	}
+	other, err := search.BellmanFord(c, graph.NodeID(4))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := ssspCertificate(c, 3, other, tight); err == nil {
+		t.Fatal("distances from node 4 accepted for source 3")
+	}
+}
+
+// TestSearchSourcesAreLive: every source the search workloads draw is a live
+// NodeID, so every operation traverses. seedCSR leaves ghost slots inside its
+// NodeID range (64 below 5000 for n=5000, 26 below 20000 for n=20000), and the
+// earlier modulo draw landed on them.
+func TestSearchSourcesAreLive(t *testing.T) {
+	for _, n := range []int{5000, 20000} {
+		c := seedCSR(n)
+		live, mask := c.LiveNodes(), c.LiveMask()
+		for worker := range 8 {
+			for iter := range n {
+				if src := liveSource(live, worker, iter); !mask[src] {
+					t.Fatalf("n=%d: source %d (worker %d, iter %d) is not live", n, src, worker, iter)
+				}
+			}
+		}
+	}
+}
+
+// TestPageRankIterates: centrality-pagerank runs PageRank to convergence over
+// many iterations, the count the independent reference reaches. The earlier
+// regular fixture converged after one.
+func TestPageRankIterates(t *testing.T) {
+	w, _ := ByName("centrality-pagerank")
+	fx, err := w.Setup(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = fx.Teardown() }()
+	out, err := fx.Op(context.Background(), 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Key != 36 {
+		t.Fatalf("PageRank took %d iterations, want the measured 36", out.Key)
+	}
+	if _, err := fx.Check(0, 0, out); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestConnectChurnQuietAtTopLevel drives bolt-connect-churn-quiet with the
+// ladder's top rung of workers, each closing and redialling. Its server once
+// kept the default cap of 1024 connections and refused a redial that arrived
+// before the previous slot was released.
+func TestConnectChurnQuietAtTopLevel(t *testing.T) {
+	driveSmokeConcurrent(t, boltConnectChurnQuietWorkload(), 1024, 4)
+}
