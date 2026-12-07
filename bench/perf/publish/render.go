@@ -32,9 +32,9 @@ func render(o *Options, sd *sampleDir, st summary) ([]byte, error) {
 
 	p("### Run environment\n\n| Property | Value |\n|----------|-------|\n")
 	p("| Date | %s (first process start) |\n", h.Started.UTC().Format("2006-01-02 15:04 UTC"))
-	dirty := ""
-	if h.Dirty {
-		dirty = " (dirty tree)"
+	dirty := " (dirty state unknown)"
+	if h.Dirty != nil {
+		dirty = map[bool]string{true: " (dirty tree)", false: ""}[*h.Dirty]
 	}
 	p("| Commit | `%s`%s |\n", h.Commit, dirty)
 	p("| Go toolchain | %s |\n", h.GoVersion)
@@ -75,29 +75,36 @@ func render(o *Options, sd *sampleDir, st summary) ([]byte, error) {
 			if c.class == classWrite {
 				n = len(first.levels[w].write)
 			}
-			p("| %d | %s | %s | ± %s | %s | %s | %s |\n", w, group(float64(n), 0), group(cells[0].center, 1), cells[0].ci,
+			p("| %d | %s | %s | ± %s | %s | %s | %s |\n", w, group(float64(n)), group(cells[0].center), cells[0].ci,
 				seconds(cells[1].center), seconds(cells[2].center), seconds(cells[3].center))
 		}
 		p("\n")
 	}
 
 	p("### Level totals\n\n")
-	p("Reads, writes and the background checkpoint of each level together (`%s`): the allocation counters are process-wide,", first.parPath)
-	p(" so B/op and allocs/op cannot be attributed to one class under concurrency. Medians over processes.\n\n")
+	p("Reads, writes and the background checkpoint of each level together (`%s`). Medians over processes.", first.parPath)
+	p(" B/op and allocs/op are shown only when every process measured the level's allocation exactly")
+	p(" (`alloc.exact = true` and no benchmark goroutine outside the level running beside it);")
+	p(" otherwise they are not measured, because process-wide counters would include work that is not the level's.\n\n")
 	p("| Goroutines | Operations | Throughput (op/s) | 95 %% CI | B/op | allocs/op |\n")
 	p("|-----------:|-----------:|------------------:|--------:|-----:|----------:|\n")
 	for _, w := range Levels {
 		name := statName(classLevel, w)
-		var cells [3]cell
-		for i, u := range []string{"op/s", "B/op", "allocs/op"} {
-			v, err := st.get(name, u)
-			if err != nil {
-				return nil, err
-			}
-			cells[i] = v
+		tput, err := st.get(name, "op/s")
+		if err != nil {
+			return nil, err
 		}
-		p("| %d | %s | %s | ± %s | %s | %s |\n", w, group(float64(first.levels[w].parOps), 0), group(cells[0].center, 1), cells[0].ci,
-			group(cells[1].center, 0), group(cells[2].center, 0))
+		bop, aop := "not measured", "not measured"
+		if sd.allocMeasured(w) {
+			var cells [2]cell
+			for i, u := range []string{"B/op", "allocs/op"} {
+				if cells[i], err = st.get(name, u); err != nil {
+					return nil, err
+				}
+			}
+			bop, aop = group(cells[0].center), group(cells[1].center)
+		}
+		p("| %d | %s | %s | ± %s | %s | %s |\n", w, group(float64(first.levels[w].parOps)), group(tput.center), tput.ci, bop, aop)
 	}
 	p("\n")
 
@@ -109,14 +116,14 @@ func render(o *Options, sd *sampleDir, st summary) ([]byte, error) {
 	for _, pr := range sd.procs {
 		mib := float64(pr.rss) / (1 << 20)
 		rss = append(rss, mib)
-		p("| %s | %s | %s | %s | %s |\n", pr.label, pr.wallS, group(mib, 1), pr.load1[0], pr.load1[1])
+		p("| %s | %s | %s | %s | %s |\n", pr.label, pr.wallS, group(mib), pr.load1[0], pr.load1[1])
 	}
-	p("\nMedian peak RSS: **%s MiB**.\n\n", group(median(rss), 1))
+	p("\nMedian peak RSS: **%s MiB**.\n\n", group(median(rss)))
 
 	p("### Fixtures\n\n| Fixture | Logical fingerprint | Files | Bytes | Shards |\n|---------|--------------------:|------:|------:|-------:|\n")
 	for _, k := range slices.Sorted(maps.Keys(h.Fixtures)) {
 		files, size, shards, logical := fixtureFacts(h.Fixtures[k])
-		p("| `%s` | `%s` | %d | %s | %s |\n", k, logical, files, group(float64(size), 0), shards)
+		p("| `%s` | `%s` | %d | %s | %s |\n", k, logical, files, group(float64(size)), shards)
 	}
 	p("%s\n", EndMarker)
 	return []byte(b.String()), nil
@@ -205,9 +212,40 @@ func fixtureFacts(v any) (files int, size int64, shards, logical string) {
 	return len(fs), size, shards, logical
 }
 
-// group formats v with dec decimals and thousands separators.
-func group(v float64, dec int) string {
-	s := strconv.FormatFloat(v, 'f', dec, 64)
+// scaled writes v·10^shift with its decimal point moved textually, so no
+// binary scaling error is introduced. v is written with 15 significant
+// digits, trailing zeros removed: every decimal of up to 15 significant
+// digits survives a float64 round trip (DBL_DIG), so this restores the value
+// a producer such as benchstat computed before its own binary unit scaling
+// (168958.5 ns printed as 1.6895849999999998e-4 s reads 168.9585 µs).
+func scaled(v float64, shift int) string {
+	if v == 0 {
+		return "0"
+	}
+	m, e, _ := strings.Cut(strconv.FormatFloat(v, 'e', 14, 64), "e")
+	if strings.Contains(m, ".") {
+		m = strings.TrimRight(strings.TrimRight(m, "0"), ".")
+	}
+	exp, _ := strconv.Atoi(e)
+	sign := ""
+	if strings.HasPrefix(m, "-") {
+		sign, m = "-", m[1:]
+	}
+	digits := strings.Replace(m, ".", "", 1)
+	pos := 1 + exp + shift // digits before the decimal point
+	switch {
+	case pos <= 0:
+		return sign + "0." + strings.Repeat("0", -pos) + digits
+	case pos >= len(digits):
+		return sign + digits + strings.Repeat("0", pos-len(digits))
+	default:
+		return sign + digits[:pos] + "." + digits[pos:]
+	}
+}
+
+// group writes v exactly (scaled) with thousands separators.
+func group(v float64) string {
+	s := scaled(v, 0)
 	sign := ""
 	if strings.HasPrefix(s, "-") {
 		sign, s = "-", s[1:]
@@ -226,18 +264,18 @@ func group(v float64, dec int) string {
 	return sign + b.String()
 }
 
-// seconds formats a duration in seconds with a unit that keeps three or
-// more significant digits readable.
+// seconds writes a duration in seconds exactly, in the unit that keeps its
+// integer part between 1 and 999.
 func seconds(s float64) string {
 	switch {
 	case s < 1e-6:
-		return strconv.FormatFloat(s*1e9, 'f', 0, 64) + " ns"
+		return scaled(s, 9) + " ns"
 	case s < 1e-3:
-		return strconv.FormatFloat(s*1e6, 'f', 1, 64) + " µs"
+		return scaled(s, 6) + " µs"
 	case s < 1:
-		return strconv.FormatFloat(s*1e3, 'f', 2, 64) + " ms"
+		return scaled(s, 3) + " ms"
 	default:
-		return strconv.FormatFloat(s, 'f', 3, 64) + " s"
+		return scaled(s, 0) + " s"
 	}
 }
 

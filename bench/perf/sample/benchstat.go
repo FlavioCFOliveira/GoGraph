@@ -132,6 +132,15 @@ func parseStatCSV(r io.Reader) ([]statRow, error) {
 	}
 }
 
+// MinCompareSamples is the smallest number of processes per side with which
+// benchstat's Mann-Whitney U test can reach significance at α = 0.05: with
+// n = 3 per side the smallest two-sided p is 2/C(6,3) = 0.1 (audit C16).
+const MinCompareSamples = 4
+
+// ciSamples is the smallest sample count for which benchstat prints a 95 %
+// confidence interval.
+const ciSamples = 6
+
 // compareReport is what compare.md states besides the rows.
 type compareReport struct {
 	title     string
@@ -203,16 +212,26 @@ func writeCompareMD(path string, rep *compareReport, rows []statRow) (err error)
 				mark = "**above threshold, worse**"
 			}
 		}
-		pf(w, "| `%s` | %s | %s | %s | %+.2f%% | %s | %s | %s |\n", r.name, r.unit,
-			strconv.FormatFloat(r.base, 'g', 6, 64), strconv.FormatFloat(r.cand, 'g', 6, 64), d, r.p,
+		delta := strconv.FormatFloat(d, 'g', -1, 64)
+		if d > 0 {
+			delta = "+" + delta
+		}
+		pf(w, "| `%s` | %s | %s | %s | %s%% | %s | %s | %s |\n", r.name, r.unit,
+			strconv.FormatFloat(r.base, 'g', -1, 64), strconv.FormatFloat(r.cand, 'g', -1, 64), delta, r.p,
 			map[bool]string{true: "yes", false: "no"}[r.sig], mark)
 	}
-	if changed == 0 {
+	switch {
+	case changed == 0 && rep.n < MinCompareSamples:
+		pf(w, "Insufficient samples to detect a difference: benchstat needs at least %d processes per side, this comparison has %d.\n", MinCompareSamples, rep.n)
+	case changed == 0:
 		pf(w, "%s", "No key changed significantly")
 		if rep.threshold > 0 {
 			pf(w, "%s", " or beyond the threshold")
 		}
 		pf(w, "%s", ".\n")
+	}
+	if rep.n < ciSamples {
+		pf(w, "\nWith %d processes per side benchstat reports no confidence interval (it needs %d).\n", rep.n, ciSamples)
 	}
 	pf(w, "%s", "\nThe full benchstat comparison is in `compare.txt`.\n")
 	return w.Flush()

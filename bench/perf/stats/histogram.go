@@ -1,6 +1,8 @@
 package stats
 
 import (
+	"errors"
+	"fmt"
 	"math"
 	"math/bits"
 )
@@ -14,22 +16,48 @@ const (
 
 	// maxExp is the exponent of the largest tracked power of two: values up to
 	// 2^(maxExp+1)-1 ns (about 36 minutes) fall in their own bucket; larger
-	// values are counted in the last bucket and reported through Max.
+	// values are counted in the overflow bucket and reported through Max.
 	maxExp = 40
 
-	// numBuckets is the fixed bucket count: subCount exact buckets for values
-	// below subCount, then subCount buckets per octave from 2^subBits to 2^maxExp.
-	numBuckets = subCount + (maxExp-subBits+1)*subCount
+	// trackedBuckets is the count of value buckets: subCount exact buckets
+	// for values below subCount, then subCount buckets per octave from
+	// 2^subBits to 2^maxExp.
+	trackedBuckets = subCount + (maxExp-subBits+1)*subCount
+
+	// overflow is the index of the bucket of values above MaxTrackable.
+	overflow = trackedBuckets
+
+	// NumBuckets is the bucket count of every Histogram: the tracked buckets
+	// and the overflow bucket, whose index is NumBuckets-1.
+	NumBuckets = trackedBuckets + 1
 )
 
 // MaxTrackable is the largest value, in nanoseconds, that the histogram
-// places in its own bucket. Larger values are kept in the last bucket; Max
-// still reports them exactly.
+// places in a value bucket. Larger values are kept in the overflow bucket;
+// Max still reports them exactly.
 const MaxTrackable = int64(1)<<(maxExp+1) - 1
+
+// QuantileRelError is the bound of the relative error of Quantile for a rank
+// whose value is at most MaxTrackable: a value bucket is at most 1/subCount of
+// its lower bound wide, and Quantile returns its midpoint, so the error is at
+// most 1/(2·subCount) = 1/128 = 0.78125 %.
+const QuantileRelError = 1.0 / (2 * subCount)
+
+// ErrInvalidHistogram reports bucket data that does not describe a histogram.
+var ErrInvalidHistogram = errors.New("stats: invalid histogram")
+
+// Bucket is one non-empty bucket of a histogram: its index in
+// [0, NumBuckets) and its count. It is a plain value, safe for concurrent use.
+type Bucket struct {
+	Index int
+	Count uint64
+}
 
 // Histogram is a fixed-size log-linear latency histogram over nanosecond
 // values from 0 to MaxTrackable with a relative quantile error of at most
-// 1 %. Count, Min and Max are exact.
+// QuantileRelError (0.78125 %). Count, Min, Max, Sum and Mean are exact;
+// values above MaxTrackable share the overflow bucket, so a quantile whose
+// rank falls there is reported as Max.
 //
 // The zero value is an empty histogram ready to use. Record never allocates.
 //
@@ -37,9 +65,9 @@ const MaxTrackable = int64(1)<<(maxExp+1) - 1
 // and merges them after the workers join, so measurement adds no shared state
 // to the workload it measures.
 type Histogram struct {
-	counts [numBuckets]uint64
+	counts [NumBuckets]uint64
 	count  uint64
-	sum    float64
+	sum    int64
 	min    int64
 	max    int64
 }
@@ -50,7 +78,7 @@ func bucketOf(v int64) int {
 		return int(v)
 	}
 	if v > MaxTrackable {
-		return numBuckets - 1
+		return overflow
 	}
 	e := bits.Len64(uint64(v)) - 1 // e >= subBits
 	shift := e - subBits
@@ -58,7 +86,7 @@ func bucketOf(v int64) int {
 	return subCount + shift*subCount + sub
 }
 
-// bucketBounds returns the inclusive bounds of bucket i.
+// bucketBounds returns the inclusive bounds of value bucket i (i < overflow).
 func bucketBounds(i int) (lo, hi int64) {
 	if i < subCount {
 		return int64(i), int64(i)
@@ -83,7 +111,7 @@ func (h *Histogram) Record(ns int64) {
 		h.max = ns
 	}
 	h.count++
-	h.sum += float64(ns)
+	h.sum += ns
 	h.counts[bucketOf(ns)]++
 }
 
@@ -118,18 +146,55 @@ func (h *Histogram) Min() int64 { return h.min }
 // Max returns the largest recorded value, or 0 when the histogram is empty.
 func (h *Histogram) Max() int64 { return h.max }
 
-// Mean returns the arithmetic mean of the recorded values, or 0 when the
-// histogram is empty.
+// Sum returns the exact sum of the recorded values in nanoseconds. It
+// overflows only after 2^63 ns (about 292 years) of recorded time.
+func (h *Histogram) Sum() int64 { return h.sum }
+
+// Mean returns the arithmetic mean of the recorded values, Sum/Count, or 0
+// when the histogram is empty.
 func (h *Histogram) Mean() float64 {
 	if h.count == 0 {
 		return 0
 	}
-	return h.sum / float64(h.count)
+	return float64(h.sum) / float64(h.count)
 }
 
-// Quantile returns the nearest-rank q-quantile (rank ceil(q·Count)) with a
-// relative error of at most 1 % for values up to MaxTrackable. q <= 0 returns
-// Min and q >= 1 returns Max; an empty histogram returns 0.
+// Buckets calls f for every non-empty bucket in index order. With Count, Min,
+// Max and Sum it is the complete state of h: FromBuckets rebuilds it.
+func (h *Histogram) Buckets(f func(Bucket)) {
+	for i, c := range &h.counts {
+		if c != 0 {
+			f(Bucket{Index: i, Count: c})
+		}
+	}
+}
+
+// FromBuckets rebuilds a histogram from the values Buckets, Min, Max and Sum
+// report. It fails with ErrInvalidHistogram when an index is out of range or
+// repeated, a count is zero, or min > max on a non-empty histogram.
+func FromBuckets(buckets []Bucket, minNs, maxNs, sum int64) (*Histogram, error) {
+	h := &Histogram{min: minNs, max: maxNs, sum: sum}
+	for _, b := range buckets {
+		if b.Index < 0 || b.Index >= NumBuckets || b.Count == 0 || h.counts[b.Index] != 0 {
+			return nil, fmt.Errorf("%w: bucket %d count %d", ErrInvalidHistogram, b.Index, b.Count)
+		}
+		h.counts[b.Index] = b.Count
+		h.count += b.Count
+	}
+	if h.count > 0 && (minNs < 0 || minNs > maxNs) {
+		return nil, fmt.Errorf("%w: min %d max %d", ErrInvalidHistogram, minNs, maxNs)
+	}
+	if h.count == 0 && (minNs != 0 || maxNs != 0 || sum != 0) {
+		return nil, fmt.Errorf("%w: empty histogram with min %d max %d sum %d", ErrInvalidHistogram, minNs, maxNs, sum)
+	}
+	return h, nil
+}
+
+// Quantile returns the nearest-rank q-quantile (rank ceil(q·Count)): the
+// midpoint of the rank's bucket clamped to [Min, Max], within QuantileRelError
+// of the exact value when that value is at most MaxTrackable, and Max when the
+// rank falls in the overflow bucket. q <= 0 returns Min and q >= 1 returns
+// Max; an empty histogram returns 0.
 func (h *Histogram) Quantile(q float64) int64 {
 	if h.count == 0 {
 		return 0
@@ -150,10 +215,10 @@ func (h *Histogram) Quantile(q float64) int64 {
 		if seen < rank {
 			continue
 		}
-		lo, hi := bucketBounds(i)
-		if i == numBuckets-1 {
-			hi = h.max
+		if i == overflow {
+			return h.max
 		}
+		lo, hi := bucketBounds(i)
 		v := lo + (hi-lo)/2
 		return min(max(v, h.min), h.max)
 	}

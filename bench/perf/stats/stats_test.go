@@ -1,12 +1,14 @@
 package stats
 
 import (
+	"errors"
 	"math"
 	"math/rand/v2"
 	"os/exec"
 	"runtime"
 	"slices"
 	"testing"
+	"unsafe"
 
 	"go.uber.org/goleak"
 	"pgregory.net/rapid"
@@ -121,9 +123,9 @@ func TestHistogramEdges(t *testing.T) {
 	}
 	big := MaxTrackable * 4
 	h.Record(big)
-	// Above MaxTrackable the bucket is unbounded: the quantile is only
-	// guaranteed to lie between the bucket's lower bound and Max.
-	if q := h.Quantile(0.99); h.Max() != big || h.Quantile(1) != big || q <= MaxTrackable/2 || q > big {
+	// Above MaxTrackable the value lands in the overflow bucket, whose
+	// quantile is Max.
+	if q := h.Quantile(0.99); h.Max() != big || h.Quantile(1) != big || q != big {
 		t.Fatalf("overflow value: max %d q1 %d q.99 %d, want max %d", h.Max(), h.Quantile(1), q, big)
 	}
 	h.Merge(nil)
@@ -133,7 +135,7 @@ func TestHistogramEdges(t *testing.T) {
 	}
 	// Every bucket's bounds must tile the range with no gap or overlap.
 	prevHi := int64(-1)
-	for i := range numBuckets {
+	for i := range trackedBuckets {
 		lo, hi := bucketBounds(i)
 		if lo != prevHi+1 || hi < lo || bucketOf(lo) != i || bucketOf(hi) != i {
 			t.Fatalf("bucket %d = [%d,%d], previous hi %d", i, lo, hi, prevHi)
@@ -239,6 +241,15 @@ func TestRuntimeSampleDeltaCountsAllocations(t *testing.T) {
 		t.Fatalf("delta = %d bytes / %d objects / %d GC cycles, want >= %d / >= %d / >= 1",
 			d.AllocBytes, d.AllocObjects, d.GCCycles, n*size, n)
 	}
+	// The reading is exact: one more 1 KiB allocation reads as exactly one
+	// more object and at least 1024 more bytes, with no GC needed.
+	b0 := s.Read()
+	allocSink = [][]byte{make([]byte, size)}
+	if d := s.Read().Delta(b0); d.AllocObjects != 2 || d.AllocBytes != 1024+uint64(unsafe.Sizeof([]byte(nil))) {
+		t.Fatalf("exact delta of one slice header and one 1 KiB array = %d bytes / %d objects, want %d / 2",
+			d.AllocBytes, d.AllocObjects, 1024+unsafe.Sizeof([]byte(nil)))
+	}
+	allocSink = nil
 	if allocs := testing.AllocsPerRun(100, func() { _ = s.Read() }); allocs != 0 {
 		t.Fatalf("RuntimeSampler.Read allocates %v per call, want 0", allocs)
 	}
@@ -271,5 +282,86 @@ func TestPeakRSS(t *testing.T) {
 	// below 64 KiB (bytes taken as KiB the other way) or above 1 GiB.
 	if rss < 64<<10 || rss > 1<<30 {
 		t.Fatalf("PeakRSS(true) = %d bytes, outside [64 KiB, 1 GiB]", rss)
+	}
+}
+
+// TestHistogramOverflowKeepsTrackedQuantiles is the regression test of audit
+// C19: a value above MaxTrackable must not widen the bucket of tracked values,
+// so the median of {MaxTrackable-10, MaxTrackable+1e12} stays within
+// QuantileRelError of MaxTrackable-10.
+func TestHistogramOverflowKeepsTrackedQuantiles(t *testing.T) {
+	t.Parallel()
+	var h Histogram
+	h.Record(MaxTrackable - 10)
+	h.Record(MaxTrackable + 1e12)
+	want := float64(MaxTrackable - 10)
+	if got := h.Quantile(0.5); math.Abs(float64(got)-want)/want > QuantileRelError {
+		t.Fatalf("p50 = %d, want within %v of %d", got, QuantileRelError, MaxTrackable-10)
+	}
+	if got := h.Quantile(0.99); got != MaxTrackable+1e12 {
+		t.Fatalf("p99 = %d, want Max %d", got, MaxTrackable+int64(1e12))
+	}
+}
+
+// TestQuantileRelErrorIsTheMidpointBound is the regression test of audit C20:
+// the published bound equals 1/(2·subCount) and holds for every bucket's
+// extreme values.
+func TestQuantileRelErrorIsTheMidpointBound(t *testing.T) {
+	t.Parallel()
+	if got := QuantileRelError; got != 0.0078125 {
+		t.Fatalf("QuantileRelError = %v, want 1/128", got)
+	}
+	for i := range trackedBuckets {
+		lo, hi := bucketBounds(i)
+		mid := lo + (hi-lo)/2
+		for _, v := range []int64{lo, hi} {
+			if v > 0 && math.Abs(float64(mid-v))/float64(v) > QuantileRelError {
+				t.Fatalf("bucket %d [%d,%d]: midpoint %d off %d by more than the bound", i, lo, hi, mid, v)
+			}
+		}
+	}
+}
+
+// TestHistogramBucketsRoundTrip pins that Buckets, Min, Max and Sum are the
+// complete state: FromBuckets rebuilds an identical histogram, and merging
+// rebuilt histograms equals recording every value into one (audit C6, C18).
+func TestHistogramBucketsRoundTrip(t *testing.T) {
+	t.Parallel()
+	var a, b, all Histogram
+	for i := int64(0); i < 5000; i++ {
+		v := i*i*37 + i%7
+		all.Record(v)
+		if i%3 == 0 {
+			a.Record(v)
+		} else {
+			b.Record(v)
+		}
+	}
+	all.Record(MaxTrackable + 5)
+	b.Record(MaxTrackable + 5)
+	rebuild := func(h *Histogram) *Histogram {
+		var bs []Bucket
+		h.Buckets(func(x Bucket) { bs = append(bs, x) })
+		r, err := FromBuckets(bs, h.Min(), h.Max(), h.Sum())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	ra, rb := rebuild(&a), rebuild(&b)
+	if *ra != a || *rb != b {
+		t.Fatal("FromBuckets did not rebuild the histogram exactly")
+	}
+	ra.Merge(rb)
+	if *ra != all {
+		t.Fatal("merge of rebuilt histograms differs from direct recording")
+	}
+	if all.Mean() != float64(all.Sum())/float64(all.Count()) {
+		t.Fatal("Mean is not Sum/Count")
+	}
+	for _, bad := range [][]Bucket{{{Index: NumBuckets, Count: 1}}, {{Index: 3, Count: 0}}, {{Index: 3, Count: 1}, {Index: 3, Count: 1}}} {
+		if _, err := FromBuckets(bad, 0, 10, 10); !errors.Is(err, ErrInvalidHistogram) {
+			t.Fatalf("FromBuckets(%v) = %v, want ErrInvalidHistogram", bad, err)
+		}
 	}
 }

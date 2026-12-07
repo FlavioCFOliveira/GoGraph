@@ -3,12 +3,17 @@ package sample
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"go.uber.org/goleak"
 
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf"
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf/report"
+	perfscript "github.com/FlavioCFOliveira/GoGraph/bench/perf/script"
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/stats"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testbin"
 )
 
@@ -16,7 +21,8 @@ func TestMain(m *testing.M) { goleak.VerifyTestMain(m) }
 
 // TestParseAndAggregate: configuration and benchmark lines parse; repeated
 // names fold into one line (iterations summed, per-op pooled, rates pooled
-// over total time, other units iteration-weighted); a single line is kept.
+// as total amount over total time); a unit that cannot be pooled exactly (a
+// percentile) is dropped, never averaged (audit C6); a single line is kept.
 func TestParseAndAggregate(t *testing.T) {
 	t.Parallel()
 	in := "goos: darwin\npkg: x\nnot config\nBenchmarkA\t10\t100 ns/op\t1000 it/s\t5 p50-ns\n" +
@@ -33,10 +39,10 @@ func TestParseAndAggregate(t *testing.T) {
 		t.Fatalf("keys %v", keys)
 	}
 	a := lines["BenchmarkA"]
-	// ns/op: (10*100 + 30*200)/40 = 175; it/s: 40 / (10/1000 + 30/3000) = 2000;
-	// p50-ns: (10*5 + 30*9)/40 = 8.
-	want := []metric{{175, "ns/op"}, {2000, "it/s"}, {8, "p50-ns"}}
-	if a.iters != 40 || len(a.metrics) != 3 {
+	// ns/op: (10*100 + 30*200)/40 = 175; the lines ran 10*100 = 1000 ns and
+	// 30*200 = 6000 ns, so it/s = (1000*1000 + 3000*6000) / 7000.
+	want := []metric{{175, "ns/op"}, {(1000*1000 + 3000*6000) / 7000.0, "it/s"}}
+	if a.iters != 40 || len(a.metrics) != 2 {
 		t.Fatalf("A = %+v", a)
 	}
 	for i, m := range want {
@@ -139,7 +145,7 @@ func TestWarmup(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := "task\tround\tprocesses\tmedian_ns_per_op\tchange_pct\n" +
-		"BenchmarkPerf/s/T\t0\t3\t200\t-\nBenchmarkPerf/s/T\t1\t3\t60\t-70.00\n"
+		"BenchmarkPerf/s/T\t0\t3\t200\t-\nBenchmarkPerf/s/T\t1\t3\t60\t-70\n"
 	if string(b) != want {
 		t.Errorf("warmup.tsv:\n%s\nwant:\n%s", b, want)
 	}
@@ -205,4 +211,124 @@ func TestDiffProcsSkipsVariableKeys(t *testing.T) {
 	if note := variableNote([]*procOut{proc("c", nil, map[string]work{"K": {1, 2}}, nil)}); note != "" {
 		t.Errorf("variableNote without variable keys = %q", note)
 	}
+}
+
+// TestProcessesTSVIsExact is the regression test of audit C22: wall_s is the
+// exact float64 of the nanosecond duration over 1e9, and the load average is
+// not rounded.
+func TestProcessesTSVIsExact(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(testbin.TempDir(t), "processes.tsv")
+	wall := 1234567891 * time.Nanosecond
+	res := []procResult{{label: "p1", binary: "b", wall: wall, peakRSS: 7, loadBefore: []float64{1.23456}, loadAfter: []float64{2.5}}}
+	if err := writeProcesses(path, &Config{GOMAXPROCS: 1, GOGC: "100", GOMEMLIMIT: "off"}, res); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(path) //nolint:gosec // G304: the test's own file
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(b)), "\n")
+	f := strings.Split(lines[2], "\t")
+	v, err := strconv.ParseFloat(f[3], 64)
+	if err != nil || v != float64(wall.Nanoseconds())/1e9 || f[5] != "1.23456" {
+		t.Fatalf("row %q: wall_s %v (want %v), load %q", lines[2], v, float64(wall.Nanoseconds())/1e9, f[5])
+	}
+}
+
+// TestCompareMDNeverClaimsNoChangeWithTooFewSamples is the regression test of
+// audit C16: with fewer than MinCompareSamples processes per side compare.md
+// states that no difference can be detected, never "No key changed".
+func TestCompareMDNeverClaimsNoChangeWithTooFewSamples(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(testbin.TempDir(t), "compare.md")
+	rows := []statRow{{unit: "sec/op", name: "A", base: 100, cand: 200, sig: false, p: "p=0.100 n=3"}}
+	if err := writeCompareMD(path, &compareReport{title: "t", n: 3, order: "ABBAAB"}, rows); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(path) //nolint:gosec // G304: the test's own file
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), "No key changed") || !strings.Contains(string(b), "Insufficient samples") {
+		t.Fatalf("compare.md with n=3:\n%s", b)
+	}
+}
+
+// TestReadPerfOutPoolsRecordsExactly is the regression test of audit C6 and
+// C7 at the sample level: a key with several records in one process is
+// pooled from its raw records (summed counts and times, merged histograms).
+func TestReadPerfOutPoolsRecordsExactly(t *testing.T) {
+	t.Parallel()
+	dir := filepath.Join(testbin.TempDir(t), "run")
+	s := newRunSink(t, dir)
+	fast, slow := new(stats.Histogram), new(stats.Histogram)
+	for i := range 40 {
+		fast.Record(126_000 + int64(i))
+		slow.Record(5_664_000 + int64(i))
+	}
+	for _, r := range []perf.Record{
+		{Path: "Mix", Task: "Mix", Unit: "hit", Parent: -1, Count: 0, ElapsedNs: 1_000_000},
+		{Path: "Mix", Task: "Mix", Unit: "hit", Parent: -1, Count: 10, ElapsedNs: 10_000_000},
+		{Path: "H", Task: "H", Unit: "op", Parent: -1, Count: 40, ElapsedNs: 5e6, Latency: fast},
+		{Path: "H", Task: "H", Unit: "op", Parent: -1, Count: 40, ElapsedNs: 2.3e8, Latency: slow},
+	} {
+		if err := s.Emit(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.Close(report.StatusOK, nil); err != nil {
+		t.Fatal(err)
+	}
+	po, err := readPerfOut(dir, "p1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	merged := new(stats.Histogram)
+	merged.Merge(fast)
+	merged.Merge(slow)
+	want := map[string]map[string]float64{
+		"Mix": {"ns/op": 11e6 / 10, "hit/s": 10 * 1e9 / 11e6, "expected/op": 0},
+		"H": {"ns/op": 2.35e8 / 80, "op/s": 80 * 1e9 / 2.35e8, "expected/op": 0, "p50-ns": float64(merged.Quantile(0.5)),
+			"p99-ns": float64(merged.Quantile(0.99)), "p999-ns": float64(merged.Quantile(0.999)), "max-ns": float64(merged.Max())},
+	}
+	if len(po.keys) != 2 {
+		t.Fatalf("keys %v", po.keys)
+	}
+	for _, k := range po.keys {
+		head, _, _ := strings.Cut(k, "/round=")
+		task := head[strings.LastIndexByte(head, '/')+1:]
+		bl, w := po.lines[k], want[task]
+		if len(bl.metrics) != len(w) {
+			t.Fatalf("%s: %v, want %v", task, bl.metrics, w)
+		}
+		for _, m := range bl.metrics {
+			if m.v != w[m.unit] {
+				t.Errorf("%s %s = %v, want %v", task, m.unit, m.v, w[m.unit])
+			}
+		}
+	}
+}
+
+// newRunSink opens a report sink in dir for a one-task plan.
+func newRunSink(t *testing.T, dir string) *report.Sink {
+	t.Helper()
+	reg := perf.NewRegistry()
+	if err := reg.Register(&perf.TaskType{Name: "X", Unit: "op", New: func(perf.Params) (perf.Task, error) { return nil, nil }}); err != nil {
+		t.Fatal(err)
+	}
+	src := "X\n"
+	sc, err := perfscript.Parse("pool.bench", strings.NewReader(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pl, err := perf.Bind(sc, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := report.NewSink(&report.Options{Dir: dir, Script: sc, Source: []byte(src), Plan: pl, DataDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
 }

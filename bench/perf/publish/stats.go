@@ -62,9 +62,11 @@ func benchLines(w io.Writer, sd *sampleDir) error {
 				fmt.Fprintf(&b, "Benchmark%s\t%d\t%s op/s\t%d p50-ns\t%d p99-ns\t%d p999-ns\n",
 					statName(c.class, lv), len(s), fv(float64(len(s))/wall), quantile(s, 0.5), quantile(s, 0.99), quantile(s, 0.999))
 			}
-			ops := max(l.parOps, 1)
-			fmt.Fprintf(&b, "Benchmark%s\t%d\t%s op/s\t%s B/op\t%s allocs/op\n", statName(classLevel, lv), ops,
-				fv(float64(l.parOps)/wall), fv(float64(l.parBytes)/float64(ops)), fv(float64(l.parObjects)/float64(ops)))
+			fmt.Fprintf(&b, "Benchmark%s\t%d\t%s op/s", statName(classLevel, lv), l.parOps, fv(float64(l.parOps)/wall))
+			if sd.allocMeasured(lv) && l.parOps > 0 {
+				fmt.Fprintf(&b, "\t%s B/op\t%s allocs/op", fv(float64(l.parBytes)/float64(l.parOps)), fv(float64(l.parObjects)/float64(l.parOps)))
+			}
+			b.WriteByte('\n')
 		}
 	}
 	_, err := io.WriteString(w, b.String())

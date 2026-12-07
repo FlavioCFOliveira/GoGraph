@@ -28,6 +28,7 @@ const unitMixed = "op"
 
 // node is one bound item of a Plan.
 type node struct {
+	id       int32 // index in Plan.nodes
 	kind     nodeKind
 	name     string // record Task: canonical invocation or sequence name
 	path     string // record Path: ancestor names joined by "/"
@@ -92,6 +93,7 @@ type Plan struct {
 	order  []string // property names: script order, then the defaults sorted
 	root   *node
 	nslots int
+	nodes  []*node // every node, indexed by node.id
 }
 
 // Name returns the script name the plan was bound from.
@@ -187,6 +189,15 @@ func Bind(s *script.Script, r *Registry) (*Plan, error) {
 	root.unit = seqUnit(children)
 	plan.root = root
 	plan.nslots = b.slots
+	var number func(n *node)
+	number = func(n *node) {
+		n.id = int32(len(plan.nodes)) //nolint:gosec // G115: a script has far fewer than 2^31 items
+		plan.nodes = append(plan.nodes, n)
+		for _, c := range n.children {
+			number(c)
+		}
+	}
+	number(root)
 	return plan, nil
 }
 

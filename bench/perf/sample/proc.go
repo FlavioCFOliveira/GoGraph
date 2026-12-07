@@ -49,7 +49,7 @@ type procResult struct {
 }
 
 func (r *procResult) line() string {
-	return fmt.Sprintf("%-24s exit %d  %8.2fs  peak RSS %d MiB", r.label, r.exit, r.wall.Seconds(), r.peakRSS>>20)
+	return fmt.Sprintf("%-24s exit %d  %s  peak RSS %d bytes", r.label, r.exit, r.wall, r.peakRSS)
 }
 
 // runProc runs s to completion. Cancelling ctx interrupts the child (SIGINT)
@@ -116,7 +116,8 @@ func tail(path string) string {
 }
 
 // writeProcesses writes processes.tsv: the runtime settings as a comment,
-// then one row per child.
+// then one row per child. wall_s is the child's wall time in seconds and the
+// load averages are written exactly (shortest decimal of the float64).
 func writeProcesses(path string, c *Config, results []procResult) (err error) {
 	f, err := os.Create(path) //nolint:gosec // G304: the caller's out directory
 	if err != nil {
@@ -129,11 +130,11 @@ func writeProcesses(path string, c *Config, results []procResult) (err error) {
 		if len(l) == 0 {
 			return "-"
 		}
-		return strconv.FormatFloat(l[0], 'f', 2, 64)
+		return strconv.FormatFloat(l[0], 'f', -1, 64)
 	}
 	for i := range results {
 		r := &results[i]
-		pf(w, "%s\t%s\t%d\t%.3f\t%d\t%s\t%s\n", r.label, r.binary, r.exit, r.wall.Seconds(), r.peakRSS, load1(r.loadBefore), load1(r.loadAfter))
+		pf(w, "%s\t%s\t%d\t%s\t%d\t%s\t%s\n", r.label, r.binary, r.exit, strconv.FormatFloat(r.wall.Seconds(), 'f', -1, 64), r.peakRSS, load1(r.loadBefore), load1(r.loadAfter))
 	}
 	return w.Flush()
 }

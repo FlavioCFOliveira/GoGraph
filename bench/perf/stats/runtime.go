@@ -1,103 +1,65 @@
 package stats
 
-import (
-	"math"
-	"runtime/metrics"
-)
+import "runtime"
 
-// Metric names read by RuntimeSampler, from runtime/metrics.
-const (
-	metricAllocBytes   = "/gc/heap/allocs:bytes"
-	metricAllocObjects = "/gc/heap/allocs:objects"
-	metricGCCycles     = "/gc/cycles/total:gc-cycles"
-	metricGCCPU        = "/cpu/classes/gc/total:cpu-seconds"
-	metricHeapObjects  = "/memory/classes/heap/objects:bytes"
-)
-
-// RuntimeSample is one reading of the process-wide allocation and GC counters.
+// RuntimeSample is one exact reading of the process-wide allocation and GC
+// counters.
 //
-// AllocBytes, AllocObjects and GCCycles are cumulative since process start;
-// GCCPUSeconds is the cumulative GC CPU time estimate; HeapObjectsBytes is the
-// heap occupied by objects at the time of the reading. The difference of two
-// readings (Delta) is the cost of what ran between them. Allocation volume is
-// used instead of a point sample of used memory because it does not depend on
-// when the GC last ran (docs/test-layers.md).
-//
-// Precision: the runtime publishes small allocations per cached span
-// (runtime/mcache.go, refill and releaseAll), so a reading can lag by up to one
-// partly used span per size class and P until that span is refilled or a GC
-// releases it. Over a window much larger than a span the relative error is
-// negligible; a window of a few small allocations can read as zero.
-//
-// The counters are process-wide: a delta taken on one worker also includes
-// allocations made concurrently by other goroutines.
+// AllocBytes, AllocObjects and GCCycles are cumulative since process start
+// (runtime.MemStats TotalAlloc, Mallocs and NumGC). The difference of two
+// readings (Delta) is the exact cost of what ran between them in the whole
+// process. Allocation volume is used instead of a point sample of used memory
+// because it does not depend on when the GC last ran (docs/test-layers.md).
 //
 // A RuntimeSample is a plain value and safe to copy and read concurrently.
 type RuntimeSample struct {
-	AllocBytes       uint64
-	AllocObjects     uint64
-	GCCycles         uint64
-	GCCPUSeconds     float64
-	HeapObjectsBytes uint64
+	AllocBytes   uint64
+	AllocObjects uint64
+	GCCycles     uint64
 }
 
-// Delta returns s minus earlier for the cumulative counters. HeapObjectsBytes
-// is a level, not a counter, so the result carries s's value.
+// Delta returns s minus earlier.
 func (s RuntimeSample) Delta(earlier RuntimeSample) RuntimeSample {
 	return RuntimeSample{
-		AllocBytes:       s.AllocBytes - earlier.AllocBytes,
-		AllocObjects:     s.AllocObjects - earlier.AllocObjects,
-		GCCycles:         s.GCCycles - earlier.GCCycles,
-		GCCPUSeconds:     s.GCCPUSeconds - earlier.GCCPUSeconds,
-		HeapObjectsBytes: s.HeapObjectsBytes,
+		AllocBytes:   s.AllocBytes - earlier.AllocBytes,
+		AllocObjects: s.AllocObjects - earlier.AllocObjects,
+		GCCycles:     s.GCCycles - earlier.GCCycles,
 	}
 }
 
-// RuntimeSampler reads RuntimeSample values without allocating after
-// construction. It owns its metric buffer, so there is no package-level state.
-//
-// A RuntimeSampler is not safe for concurrent use: keep one per worker.
-type RuntimeSampler struct {
-	buf [5]metrics.Sample
-}
-
-// NewRuntimeSampler returns a sampler for the five metrics of RuntimeSample.
-func NewRuntimeSampler() *RuntimeSampler {
-	s := &RuntimeSampler{}
-	s.buf[0].Name = metricAllocBytes
-	s.buf[1].Name = metricAllocObjects
-	s.buf[2].Name = metricGCCycles
-	s.buf[3].Name = metricGCCPU
-	s.buf[4].Name = metricHeapObjects
-	return s
-}
-
-// Read returns the current reading. A metric the running toolchain does not
-// provide reads as zero.
-func (s *RuntimeSampler) Read() RuntimeSample {
-	metrics.Read(s.buf[:])
+// Add returns s plus o, counter by counter.
+func (s RuntimeSample) Add(o RuntimeSample) RuntimeSample {
 	return RuntimeSample{
-		AllocBytes:       uint64Of(s.buf[0].Value),
-		AllocObjects:     uint64Of(s.buf[1].Value),
-		GCCycles:         uint64Of(s.buf[2].Value),
-		GCCPUSeconds:     float64Of(s.buf[3].Value),
-		HeapObjectsBytes: uint64Of(s.buf[4].Value),
+		AllocBytes:   s.AllocBytes + o.AllocBytes,
+		AllocObjects: s.AllocObjects + o.AllocObjects,
+		GCCycles:     s.GCCycles + o.GCCycles,
 	}
 }
 
-func uint64Of(v metrics.Value) uint64 {
-	if v.Kind() == metrics.KindUint64 {
-		return v.Uint64()
-	}
-	return 0
+// RuntimeSampler reads exact RuntimeSample values without allocating after
+// construction. It owns its MemStats buffer, so there is no package-level
+// state.
+//
+// Precision and cost: Read calls runtime.ReadMemStats, which stops the world
+// and flushes every P's allocation cache, so the reading is exact to the
+// byte and the object. A runtime/metrics reading would be cheaper but lags by
+// the used slots of every cached span (runtime/mcache.go, refill and
+// releaseAll). The cost is the price of exactness: about 19 µs on an Apple M4,
+// a pause of every goroutine, and empty allocation caches afterwards, so the
+// first allocations of each size class that follow are slower than usual.
+// The caller must therefore never read while a measured region of another
+// goroutine runs, and must account for the cold caches it leaves behind.
+//
+// A RuntimeSampler is not safe for concurrent use: keep one per goroutine.
+type RuntimeSampler struct {
+	ms runtime.MemStats
 }
 
-func float64Of(v metrics.Value) float64 {
-	if v.Kind() == metrics.KindFloat64 {
-		f := v.Float64()
-		if !math.IsNaN(f) {
-			return f
-		}
-	}
-	return 0
+// NewRuntimeSampler returns a sampler.
+func NewRuntimeSampler() *RuntimeSampler { return &RuntimeSampler{} }
+
+// Read returns the current exact reading.
+func (s *RuntimeSampler) Read() RuntimeSample {
+	runtime.ReadMemStats(&s.ms)
+	return RuntimeSample{AllocBytes: s.ms.TotalAlloc, AllocObjects: s.ms.Mallocs, GCCycles: uint64(s.ms.NumGC)}
 }
