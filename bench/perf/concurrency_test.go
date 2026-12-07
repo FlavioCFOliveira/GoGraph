@@ -194,8 +194,8 @@ func TestTimedParallelBlockStartsNothingAfterItsDeadline(t *testing.T) {
 			t.Fatalf("Nap on worker %d started %v after the block, at or past its 200ms deadline", r.Worker, time.Duration(r.StartNs-block.StartNs))
 		}
 	}
-	if block.ElapsedNs < d.Nanoseconds() {
-		t.Fatalf("block ran %v, want at least %v", time.Duration(block.ElapsedNs), d)
+	if block.WindowNs < d.Nanoseconds() {
+		t.Fatalf("block window %v, want at least %v", time.Duration(block.WindowNs), d)
 	}
 
 	sink = newConcFixture(t).mustRun(t, "{ \"T\" Nap } : 50ms\n")
@@ -239,7 +239,7 @@ func TestBackgroundItemIsStoppedJoinedAndCounted(t *testing.T) {
 	if spin.Count < 1 || s.Count != 5+spin.Count {
 		t.Fatalf("S count %d, Spin count %d: want S = 5 + Spin and Spin > 0", s.Count, spin.Count)
 	}
-	if spin.StartNs+spin.ElapsedNs > s.StartNs+s.ElapsedNs {
+	if spin.StartNs+spin.WindowNs > s.StartNs+s.WindowNs {
 		t.Fatalf("Spin ended after its sequence: not joined")
 	}
 

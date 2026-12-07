@@ -1,6 +1,6 @@
 ------------> RepSelectByPref("Par") (2 rows from 2 records)
-  Operation  round  runs  count             rate        wall rate  mean  min  max  stddev  p50  p99  p999  max lat  B/op  allocs/op  overlap  w
-      Par_4      0     1     40  10000.0 query/s  10000.0 query/s   4ms  4ms  4ms      0s  4ms  4ms   4ms      4ms   0.0        0.0      0.0  4
-      Par_4      1     1     40   5000.0 query/s   5000.0 query/s   8ms  8ms  8ms      0s  8ms  8ms   8ms      8ms   0.0        0.0      0.0  8
-note: B/op and allocs/op are runtime/metrics /gc/heap/allocs deltas, which publish small allocations per cached span: exact over windows much larger than a span, near zero for a few small allocations (stats.RuntimeSample).
+  Operation  round  runs  count  bg  expected           rate      wall rate  mean  min  max  stddev  p50 lat  p99 lat  p999 lat  max lat  B/op  allocs/op  gc/op  overlap  w
+      Par_4      0     1     40   0         0  10000 query/s  10000 query/s   4ms  4ms  4ms      0s        -        -         -        -     -          -      -        0  4
+      Par_4      1     1     40   0         0   5000 query/s   5000 query/s   8ms  8ms  8ms      0s        -        -         -        -     -          -      -        0  8
+note: elapsed columns are per-record ElapsedNs; p50/p99/p999/max lat are the latency histogram of '>' sequences (quantiles within 0.78125 %, '-' without one); B/op, allocs/op and gc/op are exact runtime.ReadMemStats deltas, shown only when every record of the row measured them (alloc.exact = true, main worker, no concurrent benchmark goroutine), '-' otherwise; bg is the part of count done by background items.
 

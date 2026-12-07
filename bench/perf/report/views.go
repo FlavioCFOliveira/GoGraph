@@ -10,8 +10,9 @@
 //
 // Two Lucene weaknesses are fixed here (study §12 #6, #12): a rate is the
 // median of per-record rates, and the wall-clock rate divides the summed count
-// by the elapsed time of the enclosing sequence's own record, never by summed
-// elapsed times; and every run writes machine-readable outputs that benchstat
+// by the length of the union of the enclosing records' measured intervals on
+// the run timeline, never by summed elapsed times, so concurrent parents are
+// counted once; and every run writes machine-readable outputs that benchstat
 // reads, result values that are not timings (AddMetric) included.
 package report
 
@@ -80,28 +81,61 @@ func (v View) byRound() bool { return v.Kind == SumByNameRound || v.Kind == SumB
 
 func (v View) perRecord() bool { return v.Kind == All || v.Kind == SelectByPrefix }
 
-// AllocNote states the limitation of the allocation columns (#3232): it is
-// printed under every table that shows them.
-const AllocNote = "note: B/op and allocs/op are runtime/metrics /gc/heap/allocs deltas, which publish small allocations per cached span: exact over windows much larger than a span, near zero for a few small allocations (stats.RuntimeSample)."
+// AllocNote states what the allocation and latency columns hold: it is
+// printed under every table.
+const AllocNote = "note: elapsed columns are per-record ElapsedNs; p50/p99/p999/max lat are the latency histogram of '>' sequences (quantiles within 0.78125 %, '-' without one); B/op, allocs/op and gc/op are exact runtime.ReadMemStats deltas, shown only when every record of the row measured them (alloc.exact = true, main worker, no concurrent benchmark goroutine), '-' otherwise; bg is the part of count done by background items."
 
 // row is one line of a view.
 type row struct {
-	name    string
-	round   int
-	runs    int
-	count   int64
-	unit    string
-	rate    float64 // median of per-record rates
-	wall    float64 // count / enclosing-sequence elapsed
-	elapsed stats.Summary
-	p50     int64
-	p99     int64
-	p999    int64
-	max     int64
-	bop     float64
-	aop     float64
-	overlap float64
-	sweeps  []string
+	name     string
+	round    int
+	runs     int
+	count    int64
+	bg       int64
+	expected int64
+	unit     string
+	rate     float64 // median of per-record rates
+	wall     float64 // count / union of the enclosing records' intervals
+	hasWall  bool
+	elapsed  stats.Summary
+	lat      *stats.Histogram
+	alloc    bool
+	bop      float64
+	aop      float64
+	gop      float64
+	overlap  float64
+	sweeps   []string
+}
+
+// span is a measured interval on the run timeline.
+type span struct{ start, end int64 }
+
+func spanOf(r *perf.Record) span {
+	s := r.OriginNs + r.StartNs
+	return span{s, s + r.ElapsedNs}
+}
+
+// unionLen returns the total length of the union of spans; spans is sorted
+// in place.
+func unionLen(spans []span) int64 {
+	slices.SortFunc(spans, func(a, b span) int { return cmp.Compare(a.start, b.start) })
+	var total int64
+	var cur span
+	for i, x := range spans {
+		switch {
+		case i == 0:
+			cur = x
+		case x.start <= cur.end:
+			cur.end = max(cur.end, x.end)
+		default:
+			total += cur.end - cur.start
+			cur = x
+		}
+	}
+	if len(spans) > 0 {
+		total += cur.end - cur.start
+	}
+	return total
 }
 
 // Render writes view v of recs to w. props are the plan's properties: their
@@ -114,9 +148,9 @@ func Render(w io.Writer, recs []perf.Record, v View, props []perf.Property) erro
 		}
 	}
 	slices.SortStableFunc(sel, func(a, b perf.Record) int { return cmp.Compare(a.RunNum, b.RunNum) })
-	elapsedOf := make(map[int64]int64, len(recs))
+	spanOfRun := make(map[int64]span, len(recs))
 	for i := range recs {
-		elapsedOf[recs[i].RunNum] = recs[i].ElapsedNs
+		spanOfRun[recs[i].RunNum] = spanOf(&recs[i])
 	}
 	var sweeps []perf.Property
 	for _, p := range props {
@@ -152,13 +186,13 @@ func Render(w io.Writer, recs []perf.Record, v View, props []perf.Property) erro
 	}
 	rows := make([]row, 0, len(groups))
 	for _, g := range groups {
-		rows = append(rows, makeRow(g, v, elapsedOf, sweeps))
+		rows = append(rows, makeRow(g, v, spanOfRun, sweeps))
 	}
 	return writeTable(w, v, rows, sweeps, len(sel))
 }
 
-func makeRow(g []perf.Record, v View, elapsedOf map[int64]int64, sweeps []perf.Property) row {
-	r := row{name: g[0].Task, round: -1, runs: len(g), unit: g[0].Unit}
+func makeRow(g []perf.Record, v View, spanOfRun map[int64]span, sweeps []perf.Property) row {
+	r := row{name: g[0].Task, round: -1, runs: len(g), unit: g[0].Unit, alloc: true}
 	if v.perRecord() {
 		r.name = g[0].Path
 	}
@@ -167,46 +201,53 @@ func makeRow(g []perf.Record, v View, elapsedOf map[int64]int64, sweeps []perf.P
 	}
 	rates := make([]float64, 0, len(g))
 	els := make([]float64, 0, len(g))
-	var lat stats.Histogram
-	var allocB, allocO uint64
+	var allocB, allocO, gcs uint64
 	var overlap int64
-	var wallNs int64
+	var walls []span
 	parents := map[int64]bool{}
 	for i := range g {
 		rec := &g[i]
 		r.count += rec.Count
+		r.bg += rec.Background
+		r.expected += rec.Expected
 		els = append(els, float64(rec.ElapsedNs))
 		if rec.ElapsedNs > 0 {
-			rates = append(rates, float64(rec.Count)/time.Duration(rec.ElapsedNs).Seconds())
+			rates = append(rates, float64(rec.Count)*1e9/float64(rec.ElapsedNs))
 		}
 		if rec.Latency != nil {
-			lat.Merge(rec.Latency)
+			if r.lat == nil {
+				r.lat = new(stats.Histogram)
+			}
+			r.lat.Merge(rec.Latency)
 		}
-		allocB += rec.AllocBytes
-		allocO += rec.AllocObjects
+		if rec.AllocMeasured {
+			allocB += rec.AllocBytes
+			allocO += rec.AllocObjects
+			gcs += rec.GCCycles
+		} else {
+			r.alloc = false
+		}
 		overlap += rec.Overlap
-		pe, ok := elapsedOf[rec.Parent]
+		ps, ok := spanOfRun[rec.Parent]
 		switch {
 		case rec.Parent < 0 || !ok:
-			wallNs += rec.ElapsedNs
+			walls = append(walls, spanOf(rec))
 		case !parents[rec.Parent]:
 			parents[rec.Parent] = true
-			wallNs += pe
+			walls = append(walls, ps)
 		}
 	}
 	r.rate = stats.Summarize(rates).Median
-	if wallNs > 0 {
-		r.wall = float64(r.count) / time.Duration(wallNs).Seconds()
+	if u := unionLen(walls); u > 0 {
+		r.wall, r.hasWall = float64(r.count)*1e9/float64(u), true
 	}
 	r.elapsed = stats.Summarize(els)
-	if lat.Count() > 0 {
-		r.p50, r.p99, r.p999, r.max = lat.Quantile(0.5), lat.Quantile(0.99), lat.Quantile(0.999), lat.Max()
+	if r.alloc && r.count > 0 {
+		c := float64(r.count)
+		r.bop, r.aop, r.gop = float64(allocB)/c, float64(allocO)/c, float64(gcs)/c
 	} else {
-		r.p50, r.p99, r.p999 = int64(r.elapsed.Quantile(0.5)), int64(r.elapsed.Quantile(0.99)), int64(r.elapsed.Quantile(0.999))
-		r.max = int64(r.elapsed.Max)
+		r.alloc = false
 	}
-	ops := float64(max(r.count, 1))
-	r.bop, r.aop = float64(allocB)/ops, float64(allocO)/ops
 	r.overlap = float64(overlap) / float64(len(g))
 	for _, p := range sweeps {
 		val := ""
@@ -223,21 +264,28 @@ func makeRow(g []perf.Record, v View, elapsedOf map[int64]int64, sweeps []perf.P
 	return r
 }
 
+// dur writes a duration in nanoseconds exactly: a whole number of
+// nanoseconds as a time.Duration, anything else as its exact float64 in ns.
 func dur(ns float64) string {
 	if math.IsNaN(ns) {
 		return "-"
 	}
-	return time.Duration(int64(math.Round(ns))).String()
+	if ns == math.Trunc(ns) && math.Abs(ns) < 1<<62 {
+		return time.Duration(int64(ns)).String()
+	}
+	return num(ns) + "ns"
 }
 
-func num(f float64) string { return strconv.FormatFloat(f, 'f', 1, 64) }
+// num writes f exactly: the shortest decimal that reads back as the same
+// float64.
+func num(f float64) string { return strconv.FormatFloat(f, 'g', -1, 64) }
 
 func writeTable(w io.Writer, v View, rows []row, sweeps []perf.Property, nrec int) error {
 	if _, err := fmt.Fprintf(w, "------------> %s (%d rows from %d records)\n", v.title(), len(rows), nrec); err != nil {
 		return err
 	}
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', tabwriter.AlignRight)
-	head := []string{"Operation", "round", "runs", "count", "rate", "wall rate", "mean", "min", "max", "stddev", "p50", "p99", "p999", "max lat", "B/op", "allocs/op", "overlap"}
+	head := []string{"Operation", "round", "runs", "count", "bg", "expected", "rate", "wall rate", "mean", "min", "max", "stddev", "p50 lat", "p99 lat", "p999 lat", "max lat", "B/op", "allocs/op", "gc/op", "overlap"}
 	for _, p := range sweeps {
 		head = append(head, p.Column)
 	}
@@ -250,13 +298,26 @@ func writeTable(w io.Writer, v View, rows []row, sweeps []perf.Property, nrec in
 		if r.round >= 0 {
 			round = strconv.Itoa(r.round)
 		}
-		cells := []string{
-			r.name, round, strconv.Itoa(r.runs), strconv.FormatInt(r.count, 10),
-			num(r.rate) + " " + r.unit + "/s", num(r.wall) + " " + r.unit + "/s",
-			dur(r.elapsed.Mean), dur(r.elapsed.Min), dur(r.elapsed.Max), dur(r.elapsed.StdDev),
-			dur(float64(r.p50)), dur(float64(r.p99)), dur(float64(r.p999)), dur(float64(r.max)),
-			num(r.bop), num(r.aop), num(r.overlap),
+		wall := "-"
+		if r.hasWall {
+			wall = num(r.wall) + " " + r.unit + "/s"
 		}
+		lat := []string{"-", "-", "-", "-"}
+		if h := r.lat; h != nil && h.Count() > 0 {
+			lat = []string{dur(float64(h.Quantile(0.5))), dur(float64(h.Quantile(0.99))), dur(float64(h.Quantile(0.999))), dur(float64(h.Max()))}
+		}
+		alloc := []string{"-", "-", "-"}
+		if r.alloc {
+			alloc = []string{num(r.bop), num(r.aop), num(r.gop)}
+		}
+		cells := []string{
+			r.name, round, strconv.Itoa(r.runs), strconv.FormatInt(r.count, 10), strconv.FormatInt(r.bg, 10), strconv.FormatInt(r.expected, 10),
+			num(r.rate) + " " + r.unit + "/s", wall,
+			dur(r.elapsed.Mean), dur(r.elapsed.Min), dur(r.elapsed.Max), dur(r.elapsed.StdDev),
+		}
+		cells = append(cells, lat...)
+		cells = append(cells, alloc...)
+		cells = append(cells, num(r.overlap))
 		cells = append(cells, r.sweeps...)
 		if _, err := fmt.Fprintln(tw, strings.Join(cells, "\t")+"\t"); err != nil {
 			return err

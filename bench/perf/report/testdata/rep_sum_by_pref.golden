@@ -1,5 +1,5 @@
 ------------> RepSumByPref("Sea") (1 rows from 8 records)
-  Operation  round  runs  count            rate       wall rate    mean  min  max     stddev    p50     p99     p999  max lat  B/op  allocs/op  overlap  w
-     Search      -     8     80  2916.7 query/s  6666.7 query/s  3.75ms  1ms  8ms  2.31455ms  3.5ms  7.86ms  7.986ms      8ms  51.2        0.4      3.0  *
-note: B/op and allocs/op are runtime/metrics /gc/heap/allocs deltas, which publish small allocations per cached span: exact over windows much larger than a span, near zero for a few small allocations (stats.RuntimeSample).
+  Operation  round  runs  count  bg  expected                       rate                  wall rate    mean  min  max                    stddev  p50 lat  p99 lat  p999 lat  max lat  B/op  allocs/op  gc/op  overlap  w
+     Search      -     8     80   0         0  2916.666666666667 query/s  6666.666666666667 query/s  3.75ms  1ms  8ms  2.3145502494313787e+06ns        -        -         -        -  51.2        0.4      0        3  *
+note: elapsed columns are per-record ElapsedNs; p50/p99/p999/max lat are the latency histogram of '>' sequences (quantiles within 0.78125 %, '-' without one); B/op, allocs/op and gc/op are exact runtime.ReadMemStats deltas, shown only when every record of the row measured them (alloc.exact = true, main worker, no concurrent benchmark goroutine), '-' otherwise; bg is the part of count done by background items.
 

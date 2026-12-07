@@ -38,6 +38,10 @@ func (s *memSink) Emit(r Record) error { //nolint:gocritic // hugeParam: Sink.Em
 	if s.failAt > 0 && s.emitted == s.failAt {
 		return errors.New("sink full")
 	}
+	if r.Latency != nil { // valid only during Emit: keep a copy
+		h := *r.Latency
+		r.Latency = &h
+	}
 	s.recs = append(s.recs, r)
 	return nil
 }

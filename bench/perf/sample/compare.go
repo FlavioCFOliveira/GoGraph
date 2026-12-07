@@ -160,7 +160,10 @@ func perfReport(o *CompareOptions, all []*procOut, results []procResult) *compar
 	b, c := all[0], all[len(all)-o.N]
 	desc := func(s Side, po *procOut) string {
 		d := fmt.Sprintf("%#q, commit %#q", s.Binary, po.header.Commit)
-		if po.header.Dirty {
+		switch dirty := po.header.Dirty; {
+		case dirty == nil:
+			d += " (dirty state unknown)"
+		case *dirty:
 			d += " (dirty)"
 		}
 		if sets := append(append([]string(nil), o.Sets...), s.Sets...); len(sets) > 0 {
@@ -204,7 +207,7 @@ func loadSpan(results []procResult) string {
 		if len(l) == 0 {
 			return "unknown"
 		}
-		return strconv.FormatFloat(l[0], 'f', 2, 64)
+		return strconv.FormatFloat(l[0], 'f', -1, 64)
 	}
 	return f(results[0].loadBefore) + " before the first process, " + f(results[len(results)-1].loadAfter) + " after the last (`processes.tsv`)"
 }

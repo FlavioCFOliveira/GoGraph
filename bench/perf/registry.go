@@ -27,6 +27,13 @@ const (
 	// PropLatencyEvery times one direct-child execution in N inside a ">"
 	// sequence (default 1: every one), with a per-worker phase.
 	PropLatencyEvery = "latency.every"
+	// PropAllocExact enables exact per-record allocation figures (default
+	// false): with true, every record of the run's main worker whose window
+	// no other benchmark goroutine overlaps carries AllocBytes, AllocObjects
+	// and GCCycles read with runtime.ReadMemStats. The reads stop the world
+	// and empty the allocation caches, so timings in this mode include the
+	// cache refills they cause (Record.AllocMeasured).
+	PropAllocExact = "alloc.exact"
 	// PropParallelMax bounds the width of every parallel block at bind time
 	// (default 4 096), so a script cannot start an unbounded number of
 	// goroutines.
@@ -75,6 +82,7 @@ func NewRegistry() *Registry {
 		props: map[string]ParamSpec{
 			PropRecordsMax:   {Name: PropRecordsMax, Kind: KindInt, Default: "1000000", Doc: "maximum records between ClearStats controls"},
 			PropLatencyEvery: {Name: PropLatencyEvery, Kind: KindInt, Default: "1", Doc: "time one direct-child execution in N inside a '>' sequence"},
+			PropAllocExact:   {Name: PropAllocExact, Kind: KindBool, Default: "false", Doc: "exact per-record allocation figures; perturbs timings"},
 			PropParallelMax:  {Name: PropParallelMax, Kind: KindInt, Default: "4096", Doc: "maximum width of a parallel block"},
 			PropWorkers:      {Name: PropWorkers, Kind: KindInt, Default: "1", Doc: "width of parallel blocks written '[ … ] : ${workers}'"},
 			PropSeed:         {Name: PropSeed, Kind: KindString, Doc: "run seed, a decimal uint64"},

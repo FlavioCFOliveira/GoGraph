@@ -63,11 +63,14 @@ func TestWriteSectionAppendsWithoutMarkers(t *testing.T) {
 	}
 }
 
+// TestGroupAndSeconds pins exact formatting (audit C22): values are written
+// with float64's 15 guaranteed significant digits, scaled textually.
 func TestGroupAndSeconds(t *testing.T) {
 	t.Parallel()
 	for _, c := range [][2]string{
-		{group(1234567.891, 1), "1,234,567.9"}, {group(999, 0), "999"}, {group(1000, 0), "1,000"},
-		{seconds(5.36e-8), "54 ns"}, {seconds(1.79e-4), "179.0 µs"}, {seconds(0.01027), "10.27 ms"}, {seconds(1.5), "1.500 s"},
+		{group(1234567.891), "1,234,567.891"}, {group(999), "999"}, {group(1000), "1,000"}, {group(0.0004), "0.0004"},
+		{seconds(5.36e-8), "53.6 ns"}, {seconds(1.79e-4), "179 µs"}, {seconds(0.01027), "10.27 ms"}, {seconds(1.5), "1.5 s"},
+		{seconds(1.2345678901e-5), "12.345678901 µs"}, {seconds(1.6895849999999998e-4), "168.9585 µs"},
 	} {
 		if c[0] != c[1] {
 			t.Errorf("got %q, want %q", c[0], c[1])

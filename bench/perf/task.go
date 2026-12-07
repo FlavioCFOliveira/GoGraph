@@ -15,8 +15,9 @@
 //
 // Execution model, as in Lucene:
 //
-//   - Every task execution runs Setup, a measured Do, and Teardown; only Do is
-//     timed. Do returns its own work count.
+//   - Every task execution runs Setup, a measured Do, an optional unmeasured
+//     Verify (Verifier), and Teardown; only Do is timed. Do returns its own
+//     work count.
 //   - A sequence adds no count of its own: its count, expected-error count and
 //     digest are its children's sum. A sequence's ": N" repeats its children
 //     inside one execution, so it yields one record.
@@ -41,7 +42,8 @@
 //     it does not depend on scheduling.
 //   - ": 5s" holds for serial, parallel and paced sequences: no operation
 //     starts at or after the deadline. ": N : R/s" starts operation k at
-//     t0 + k/R on an absolute timeline, waited with a timer, never polled.
+//     t0 + k/R on an absolute timeline: a timer sleeps until a tenth of the
+//     step (at most 5 ms) before the slot, then the clock is polled.
 //   - "item &" runs the item in the background under the enclosing sequence
 //     execution: it is stopped (its context cancelled with a stop cause) and
 //     joined when the sequence's own children finish, and its count is added.
@@ -142,6 +144,26 @@ type Task interface {
 	Setup(ctx context.Context, rc *RunContext) error
 	Do(ctx context.Context, rc *RunContext, w Worker) (Result, error)
 	Teardown(ctx context.Context, rc *RunContext, res Result) error
+}
+
+// Verifier is implemented by a Task that checks or digests its result outside
+// the measured region. The engine calls Verify after Do succeeded (or failed
+// with an expected error) and before Teardown, with Do's Result and the same
+// Worker. The returned digest replaces Result.Digest on the record and in
+// every enclosing digest; Result.Count is kept. An error fails the run in
+// phase "verify".
+//
+// Verify is never measured: it runs after the record's end readings, so it is
+// excluded from the record's ElapsedNs, latency sample and allocation figures,
+// and the engine subtracts its time (and, with alloc.exact, its allocation)
+// from every enclosing record, exactly like the framework's own bookkeeping.
+// A task that computes a digest or golden check inside Do should move that
+// work here. Tasks that do not implement Verifier are unaffected.
+//
+// Concurrency: as for Task, one instance is called from one goroutine at a
+// time.
+type Verifier interface {
+	Verify(ctx context.Context, rc *RunContext, w Worker, res Result) (digest uint64, err error)
 }
 
 // Result is what one Do produced: Count work units of the task's Unit, and a
