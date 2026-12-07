@@ -60,8 +60,8 @@ func TestVerifyGraphalyticsChecksum_SHA256Preferred(t *testing.T) {
 }
 
 // TestVerifyGraphalyticsChecksum_MD5Fallback proves that when the
-// registry entry has an empty SHA-256 (the current state of all three
-// pinned datasets), verification falls back to MD5 and accepts a
+// registry entry has an empty SHA-256 (every dataset without a verified
+// digest), verification falls back to MD5 and accepts a
 // matching MD5. This pins AC#3: existing MD5-only caches stay valid.
 func TestVerifyGraphalyticsChecksum_MD5Fallback(t *testing.T) {
 	path, _, md5 := writeSyntheticArchive(t, []byte("graphalytics synthetic payload — md5 fallback"))
@@ -129,19 +129,35 @@ func TestVerifyGraphalyticsChecksum_NoDigestRegistered(t *testing.T) {
 	}
 }
 
-// TestGraphalyticsDatasets_SHA256LeftEmpty documents the externally
-// blocked AC#1: the three pinned datasets must keep empty SHA-256
-// fields until a real soak fetch back-populates them. Fabricating a
-// digest here (or in the registry) would defeat integrity checking,
-// so this test fails loudly if a non-empty SHA-256 ever appears
-// without the accompanying real-fetch evidence.
-func TestGraphalyticsDatasets_SHA256LeftEmpty(t *testing.T) {
+// verifiedSHA256 is the evidence table of every pinned SHA-256: a digest
+// computed from the archive itself after its MD5 matched the published one,
+// with the date and task that verified it. A registry digest absent from this
+// table is a fabricated or unaudited pin.
+var verifiedSHA256 = map[string]string{
+	// kgs.tar.zst from the LDBC mirror, MD5 f6c52a1b… as published by SURF;
+	// shasum -a 256, 2026-12-07, rmp #3263.
+	"kgs": "daa79fe54a6797ab7684b0953dc9bfbf765ecaa4694b62edb93f8e6a681143d6",
+}
+
+// TestGraphalyticsDatasets_SHA256Verified guards against a fabricated
+// digest: a dataset's SHA-256 stays empty unless it equals the verified
+// digest recorded in verifiedSHA256, every entry of which is pinned in the
+// registry, and every dataset keeps its MD5 fallback. The archive itself is
+// checked against the pinned digest by verifyGraphalyticsChecksum on every
+// fetch (soak layer).
+func TestGraphalyticsDatasets_SHA256Verified(t *testing.T) {
 	for name, ds := range GraphalyticsDatasets {
-		if ds.SHA256 != "" {
-			t.Errorf("dataset %q has SHA256=%q; it must stay empty until a real soak fetch supplies the audited digest (AC#1 is externally blocked — never fabricate)", name, ds.SHA256)
+		if want, ok := verifiedSHA256[name]; ds.SHA256 != "" && (!ok || ds.SHA256 != want) {
+			t.Errorf("dataset %q has SHA256=%q with no matching verified digest; pin only a digest computed from the archive and recorded in verifiedSHA256 (never fabricate)", name, ds.SHA256)
 		}
 		if ds.MD5 == "" {
-			t.Errorf("dataset %q has empty MD5; the MD5 fallback is the only integrity check while SHA-256 is unpinned", name)
+			t.Errorf("dataset %q has empty MD5; the MD5 is the published digest every pin is verified against", name)
+		}
+	}
+	for name, want := range verifiedSHA256 {
+		ds, ok := GraphalyticsDatasets[name]
+		if !ok || ds.SHA256 != want {
+			t.Errorf("verified digest of %q is not pinned in the registry (got %q)", name, ds.SHA256)
 		}
 	}
 }

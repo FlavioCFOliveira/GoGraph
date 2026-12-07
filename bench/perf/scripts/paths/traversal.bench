@@ -1,0 +1,30 @@
+# Path search family, per-query kernels (rmp #3245): BFS, direction-optimising
+# BFS, bidirectional BFS, DFS, Dijkstra, bidirectional Dijkstra, A* (grid) and
+# Bellman-Ford (negative-weight DAG), with sources drawn from a feed
+# partitioned by worker index and swept over the published concurrency
+# levels. Every result is verified against a naive reference in Teardown;
+# two runs do identical work (bench/perf/perftest, RequireIdenticalWork).
+seed = 20261207
+scale = tiny
+paths.iters = 1
+workers = sweep(w: 1, 8, 64, 256, 1024)
+---
+PathsGraph(gen: "rmat")
+PathsGraph(gen: "grid")
+PathsGraph(gen: "negdag")
+{ "Paths"
+  PathsSources
+  [ { "Query"
+      BFS
+      BFSDirectionOpt
+      BiBFS
+      DFS
+      Dijkstra
+      BidirectionalDijkstra
+      AStar
+      BellmanFord
+    } : ${paths.iters}
+  ] : ${workers}
+  NewRound
+} : 5
+RepSumByName

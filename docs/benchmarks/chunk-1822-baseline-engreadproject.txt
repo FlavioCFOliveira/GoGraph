@@ -2,17 +2,15 @@ goos: darwin
 goarch: arm64
 pkg: github.com/FlavioCFOliveira/GoGraph/bench/mtaudit
 cpu: Apple M4
-BenchmarkEngReadProject-10         	    5191	    234040 ns/op	  207029 B/op	    5309 allocs/op
-BenchmarkEngReadProject-10         	    4879	    227366 ns/op	  206960 B/op	    5308 allocs/op
-BenchmarkEngReadProject-10         	    4860	    236886 ns/op	  207062 B/op	    5309 allocs/op
-BenchmarkEngReadProject-10         	    4798	    234857 ns/op	  207052 B/op	    5309 allocs/op
-BenchmarkEngReadProject-10         	    4870	    234668 ns/op	  207008 B/op	    5308 allocs/op
-BenchmarkEngReadProject-10         	    5086	    231762 ns/op	  206980 B/op	    5308 allocs/op
-BenchmarkEngReadProjectLarge-10    	     188	   6097053 ns/op	19800357 B/op	  182379 allocs/op
-BenchmarkEngReadProjectLarge-10    	     189	   6241103 ns/op	19799407 B/op	  182379 allocs/op
-BenchmarkEngReadProjectLarge-10    	     193	   6242146 ns/op	19796090 B/op	  182378 allocs/op
-BenchmarkEngReadProjectLarge-10    	     190	   6389089 ns/op	19799201 B/op	  182378 allocs/op
-BenchmarkEngReadProjectLarge-10    	     192	   6167351 ns/op	19811611 B/op	  182378 allocs/op
-BenchmarkEngReadProjectLarge-10    	     190	   6178542 ns/op	19801708 B/op	  182379 allocs/op
-PASS
-ok  	github.com/FlavioCFOliveira/GoGraph/bench/mtaudit	19.919s
+BenchmarkEngReadProject-10	29102	39235 ns/op	63668 B/op	38 allocs/op
+BenchmarkEngReadProjectLarge-10	872	1481735 ns/op	2115227 B/op	47 allocs/op
+BenchmarkEngReadProject-10	18714	59315 ns/op	58682 B/op	37 allocs/op
+BenchmarkEngReadProjectLarge-10	610	2319723 ns/op	2115482 B/op	48 allocs/op
+BenchmarkEngReadProject-10	20692	63732 ns/op	63198 B/op	38 allocs/op
+BenchmarkEngReadProjectLarge-10	788	2201337 ns/op	2113835 B/op	48 allocs/op
+BenchmarkEngReadProject-10	28730	40247 ns/op	59315 B/op	37 allocs/op
+BenchmarkEngReadProjectLarge-10	878	1458447 ns/op	2115836 B/op	48 allocs/op
+BenchmarkEngReadProject-10	29028	40070 ns/op	66613 B/op	38 allocs/op
+BenchmarkEngReadProjectLarge-10	906	1540321 ns/op	2116497 B/op	48 allocs/op
+BenchmarkEngReadProject-10	20437	67951 ns/op	61253 B/op	37 allocs/op
+BenchmarkEngReadProjectLarge-10	666	2769123 ns/op	2119704 B/op	48 allocs/op

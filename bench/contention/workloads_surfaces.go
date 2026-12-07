@@ -415,7 +415,7 @@ func serviceWorkloads() []Workload {
 			Surface: "bolt/server, bolt/proto, cypher read path",
 			Ops:     100000,
 			Setup: func(_ string) (Op, func() error, error) {
-				srv, err := sim.NewSimServer(sim.SimEngineForServer(), clock.Real())
+				srv, err := sim.NewSimServer(sim.SimEngineForServer(), clock.Real(), sim.WithLogger(sim.DiscardLogger()))
 				if err != nil {
 					return nil, nil, fmt.Errorf("new sim server: %w", err)
 				}
@@ -457,7 +457,7 @@ func serviceWorkloads() []Workload {
 			Surface: "bolt/server accept loop, session and tx registries",
 			Ops:     30000,
 			Setup: func(_ string) (Op, func() error, error) {
-				srv, err := sim.NewSimServer(sim.SimEngineForServer(), clock.Real())
+				srv, err := sim.NewSimServer(sim.SimEngineForServer(), clock.Real(), sim.WithLogger(sim.DiscardLogger()))
 				if err != nil {
 					return nil, nil, fmt.Errorf("new sim server: %w", err)
 				}

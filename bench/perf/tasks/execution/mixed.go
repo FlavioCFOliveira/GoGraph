@@ -1,0 +1,285 @@
+package execution
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync/atomic"
+
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf"
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/feed"
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/tasks/durability"
+	"github.com/FlavioCFOliveira/GoGraph/cypher"
+	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+)
+
+// Defaults of the mixed read-write load test (rmp #3256).
+//
+// The read set is the read family's without ic1: ic1 is MATCH (n) RETURN n,
+// which matches every node, so no node-creating write could run beside it and
+// leave its golden result valid. Every other read matches a label (Person,
+// City, Company) or active = true, which the mixed writes never set.
+const (
+	DefaultMixedQueries = "ic2,ic3,ic4,ic7,ic9,ic10,ic11,ic14"
+	DefaultMixedGolden  = "bench/perf/scripts/mixed/loadtest.golden"
+	DefaultMixedBlocks  = 1024
+	DefaultMixedReads   = 9
+)
+
+// mixedWrite creates one node under a label no read query matches, keyed by
+// the block index $k, and one relationship of a type no read query matches,
+// a self-loop on that node with the same key. Store fixtures are opened with
+// a float64 weight codec (fixture.StoreOptions), so the Cypher engine's edge
+// insert persists (rmp #3256 log).
+const mixedWrite = "CREATE (a:BenchMix {k: $k, v: $k})-[:BENCH_MIX {k: $k}]->(a)"
+
+// Packages exercised by the mixed load test.
+var mixedPackages = []string{"cypher", "cypher/exec", "graph/lpg", "graph/mvcc", "store/txn", "store/wal", "store/checkpoint"}
+
+// mixedState is the CypherMixedEngine run state: a WAL-backed Cypher engine
+// over the durability StoreDB's opened store, the read queries and their
+// golden results, and the ledger of acknowledged writes. It is registered with
+// the StoreDB as a durability.External, so StoreOpen's reopen check fails
+// unless the recovered graph holds exactly the acknowledged writes.
+//
+// Concurrency: the engine is safe for concurrent use; the ledger is atomic;
+// every other field is immutable after creation. Nodes and Verify are safe
+// from any goroutine.
+type mixedState struct {
+	eng     *cypher.Engine
+	g       *lpg.Graph[string, float64]
+	scope   string // fixture key: the golden scope
+	queries []feed.Query
+	golden  *goldenFile // nil: reads are not checked
+	seed    uint64
+	blocks  int64
+
+	acked atomic.Uint64 // writes acknowledged
+	sumK  atomic.Uint64 // sum of the acknowledged write keys
+}
+
+// Close does nothing: cypher.Engine.Close closes the graph, which belongs to
+// the StoreDB that opened the store, and the engine holds nothing else.
+func (*mixedState) Close() error { return nil }
+
+// Nodes implements durability.External: each acknowledged write adds one
+// node.
+func (s *mixedState) Nodes() uint64 { return s.acked.Load() }
+
+// Edges implements durability.External: each acknowledged write adds one
+// relationship.
+func (s *mixedState) Edges() uint64 { return s.acked.Load() }
+
+// Verify implements durability.External: the reopened graph holds exactly one
+// BenchMix node and one BENCH_MIX self-loop with the node's key per
+// acknowledged write, with distinct keys summing to the acknowledged keys'
+// sum. It reads through a fresh engine over g and never closes it (closing
+// would close g).
+func (s *mixedState) Verify(g *lpg.Graph[string, float64]) error {
+	ctx := context.Background()
+	e := cypher.NewEngine(g)
+	n, err := scalarInts(ctx, e, "MATCH (n:BenchMix) RETURN count(n), count(DISTINCT n.k), coalesce(sum(n.k), 0)")
+	if err != nil {
+		return err
+	}
+	acked, sum := int64(s.acked.Load()), int64(s.sumK.Load()) //nolint:gosec // G115: counts
+	if n[0] != acked || n[1] != acked || n[2] != sum {
+		return fmt.Errorf("%w: recovered %d BenchMix nodes (%d distinct keys, key sum %d); acknowledged %d writes, key sum %d",
+			ErrMismatch, n[0], n[1], n[2], acked, sum)
+	}
+	r, err := scalarInts(ctx, e, "MATCH ()-[r:BENCH_MIX]->() RETURN count(r)")
+	if err != nil {
+		return err
+	}
+	m, err := scalarInts(ctx, e, "MATCH (a:BenchMix)-[r:BENCH_MIX]->(b) WHERE b = a AND r.k = a.k "+
+		"RETURN count(r), count(DISTINCT r.k), coalesce(sum(r.k), 0)")
+	if err != nil {
+		return err
+	}
+	if r[0] != acked || m[0] != acked || m[1] != acked || m[2] != sum {
+		return fmt.Errorf("%w: recovered %d BENCH_MIX relationships, %d of them self-loops keyed as their node (%d distinct keys, key sum %d); acknowledged %d writes, key sum %d",
+			ErrMismatch, r[0], m[0], m[1], m[2], acked, sum)
+	}
+	return nil
+}
+
+// scalarInts runs a one-row read and returns its integer columns.
+func scalarInts(ctx context.Context, e *cypher.Engine, text string) ([]int64, error) {
+	res, err := e.Run(ctx, text, nil)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]int64, len(res.Columns()))
+	if res.Next() {
+		for i := range out {
+			v, ok := res.ValueAt(i).(expr.IntegerValue)
+			if !ok {
+				err = fmt.Errorf("execution: %s: column %d is %v", text, i, res.ValueAt(i))
+				break
+			}
+			out[i] = int64(v)
+		}
+	} else {
+		err = fmt.Errorf("execution: %s returned no row", text)
+	}
+	return out, errors.Join(err, res.Err(), res.Close())
+}
+
+// readIndex returns the global read index of a read execution and its
+// block: a worker runs blocks Index, Index+Width, …, and in each block reads
+// executions then one write, so the set of (block, slot) pairs, and with it
+// the work of a level, does not depend on the width.
+func readIndex(w perf.Worker, reads int64) (block, index int64) {
+	block = int64(w.Index) + (w.Iter/reads)*int64(w.Width)
+	return block, block*reads + w.Iter%reads
+}
+
+// writeBlock returns the block, and key, of a write execution.
+func writeBlock(w perf.Worker) int64 { return int64(w.Index) + w.Iter*int64(w.Width) }
+
+// pickQuery is the seeded choice of the query of global read index i.
+func (s *mixedState) pickQuery(i int64) feed.Query {
+	return s.queries[mix(s.seed^mix(uint64(i)))%uint64(len(s.queries))] //nolint:gosec // G115: bit pattern
+}
+
+func registerMixed(reg *perf.Registry, k keys) error {
+	newEngine := func(p perf.Params) (perf.Task, error) {
+		dir, err1 := p.Str("dir")
+		files, err2 := p.Str("files")
+		gpath, err3 := p.Str("golden")
+		blocks, err4 := p.Int("blocks")
+		if err := errors.Join(err1, err2, err3, err4); err != nil {
+			return nil, err
+		}
+		if blocks < 1 {
+			return nil, fmt.Errorf("%w: CypherMixedEngine blocks %d", perf.ErrInvalidValue, blocks)
+		}
+		return &task{do: func(_ context.Context, rc *perf.RunContext, _ perf.Worker) (perf.Result, error) {
+			db, ok := k.store.Store.Get(rc)
+			if !ok {
+				return perf.Result{}, fmt.Errorf("%w: CypherMixedEngine needs StoreDB first", durability.ErrNoState)
+			}
+			o := db.Opened()
+			if o == nil {
+				return perf.Result{}, fmt.Errorf("%w: the StoreDB store is closed", durability.ErrNoState)
+			}
+			seed, err := rc.Seed()
+			if err != nil {
+				return perf.Result{}, err
+			}
+			qs, err := loadQueries(dir, files)
+			if err != nil {
+				return perf.Result{}, err
+			}
+			s := &mixedState{
+				eng: cypher.NewEngineWithOptions(o.Graph(), cypher.EngineOptions{Store: o.Store()}),
+				g:   o.Graph(), scope: db.Spec().Key(), queries: qs, seed: seed, blocks: blocks,
+			}
+			if gpath != "" {
+				if s.golden, err = readGolden(gpath); err != nil {
+					return perf.Result{}, err
+				}
+			}
+			if err := k.mixed.Put(rc, s); err != nil {
+				return perf.Result{}, err
+			}
+			db.AddExternal(s)
+			return perf.Result{Count: blocks, Digest: hashBytes([]byte(s.scope))}, nil
+		}}, nil
+	}
+	newMixed := func(p perf.Params) (perf.Task, error) {
+		op, err1 := p.Str("op")
+		reads, err2 := p.Int("reads")
+		if err := errors.Join(err1, err2); err != nil {
+			return nil, err
+		}
+		if (op != "read" && op != "write") || reads < 1 {
+			return nil, fmt.Errorf("%w: CypherMixed(op: %q, reads: %d): want read|write, reads >= 1", perf.ErrInvalidValue, op, reads)
+		}
+		var (
+			s   *mixedState
+			r   renderer
+			q   feed.Query
+			ran bool
+		)
+		params := map[string]expr.Value{"k": expr.IntegerValue(0)}
+		t := &task{
+			setup: func(_ context.Context, rc *perf.RunContext) error {
+				var ok bool
+				if s, ok = k.mixed.Get(rc); !ok {
+					return fmt.Errorf("%w: CypherMixed needs CypherMixedEngine first", durability.ErrNoState)
+				}
+				r.g = s.g
+				return nil
+			},
+		}
+		if op == "write" {
+			t.do = func(ctx context.Context, _ *perf.RunContext, w perf.Worker) (perf.Result, error) {
+				b := writeBlock(w)
+				if b >= s.blocks {
+					return perf.Result{}, perf.ErrExhausted
+				}
+				params["k"] = expr.IntegerValue(b)
+				res, err := s.eng.RunInTx(ctx, mixedWrite, params)
+				if err != nil {
+					return perf.Result{}, err
+				}
+				for res.Next() {
+				}
+				// The ledger, not the counters, is what StoreOpen verifies.
+				if err := errors.Join(res.Err(), res.Close()); err != nil {
+					return perf.Result{}, err
+				}
+				s.acked.Add(1)
+				s.sumK.Add(uint64(b))                                     //nolint:gosec // G115: b is a block index, 0 <= b < blocks
+				return perf.Result{Count: 1, Digest: mix(uint64(b))}, nil //nolint:gosec // G115: as above
+			}
+			return t, nil
+		}
+		var got golden
+		t.do = func(ctx context.Context, _ *perf.RunContext, w perf.Worker) (perf.Result, error) {
+			b, i := readIndex(w, reads)
+			if b >= s.blocks {
+				return perf.Result{}, perf.ErrExhausted
+			}
+			q = s.pickQuery(i)
+			var err error
+			if got, err = readRows(ctx, s.eng, &r, q.Text, nil); err != nil {
+				return perf.Result{}, fmt.Errorf("execution: %s.cypher: %w", q.Name, err)
+			}
+			ran = true
+			return perf.Result{Count: 1, Digest: mix(uint64(got.Rows)) ^ got.Digest}, nil //nolint:gosec // G115: row count
+		}
+		// The golden check runs in Teardown, outside the timed region, on the
+		// result of the execution just measured.
+		t.teardown = func(context.Context, *perf.RunContext, perf.Result) error {
+			if !ran || s.golden == nil {
+				return nil
+			}
+			ran = false
+			return s.golden.check(s.scope, q.Name, q.Name+".cypher", got)
+		}
+		return t, nil
+	}
+	return errors.Join(
+		reg.Register(withCheck(&perf.TaskType{
+			Name: "CypherMixedEngine", Unit: "block", Packages: []string{"cypher", "store"},
+			Params: []perf.ParamSpec{
+				{Name: "dir", Kind: perf.KindString, Default: DefaultQueryDir, Doc: "query directory (relative to the module root)"},
+				{Name: "files", Kind: perf.KindString, Default: DefaultMixedQueries, Doc: "comma-separated read query names, without .cypher (no unlabelled full scan: writes add nodes)"},
+				{Name: "golden", Kind: perf.KindString, Default: DefaultMixedGolden, Doc: "golden read results; empty: unchecked"},
+				{Name: "blocks", Kind: perf.KindInt, Default: "1024", Doc: "blocks per level (each: reads, then one write); at least the widest level"},
+			},
+			New: newEngine,
+		})),
+		reg.Register(withCheck(&perf.TaskType{
+			Name: "CypherMixed", Unit: "op", Packages: mixedPackages,
+			Params: []perf.ParamSpec{
+				{Name: "op", Kind: perf.KindString, Required: true, Doc: "read (seeded query of the read set, checked against the golden file) or write (CREATE of a BenchMix node and its BENCH_MIX self-loop)"},
+				{Name: "reads", Kind: perf.KindInt, Default: "9", Doc: "reads per block; must equal the script's read repetition"},
+			},
+			New: newMixed,
+		})),
+	)
+}

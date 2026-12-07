@@ -1,0 +1,27 @@
+# Observability family (rmp #3255): the Cypher read queries of #3240 under the
+# process metrics backend the header names. The backend is process-global, so
+# each variant is its own process:
+#   gograph-bench run ... cypher.bench                            # noop
+#   gograph-bench run ... -set metrics.backend=prometheus cypher.bench
+# Under prometheus, MetricsCheck verifies at every level that
+# cypher.plan_cache.hits + cypher.plan_cache.misses grew by exactly the number
+# of CypherQuery executions recorded; every row is checked against
+# ldbc-read.golden under both backends.
+seed = 20261207
+scale = tiny
+metrics.backend = noop
+workers = sweep(w: 1, 8, 64, 256, 1024)
+---
+ResetSystem(erase: true)
+MetricsBackend
+CypherEngine(plancache: "warm", csrpaircache: "on")
+MetricsMark(counters: "cypher.plan_cache.hits, cypher.plan_cache.misses", task: "CypherQuery")
+{ "Level"
+  CypherQueries
+  { "Warm" [ { CypherQuery } : * ] : ${workers} }
+  ResetInputs
+  { "Q" [ { CypherQuery } : * ] : ${workers} }
+  MetricsCheck(counters: "cypher.plan_cache.hits, cypher.plan_cache.misses", task: "CypherQuery")
+  NewRound
+} : 5
+RepSumByPrefRound(prefix: "Q")

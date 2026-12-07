@@ -126,6 +126,10 @@ var ownedTempPrefixes = []string{
 	"ex37-store-",
 	"ex37-gg07-",
 	"plandiff-shared-",
+	// bench/perf/publish — summarise's benchstat input file, removed by its
+	// deferred os.RemoveAll; a directory strands only if the process dies
+	// while benchstat runs.
+	"gograph-publish-",
 	// store/... — godoc Example stores and cross-process test fixtures.
 	"bulk-example",
 	"checkpoint-example",

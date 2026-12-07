@@ -1,0 +1,24 @@
+# LPG and MVCC family (rmp #3243): snapshot reads and the vacuum. A pinned
+# snapshot must read the same digest in every execution while a background
+# writer commits (SnapshotCheck); SnapshotRelease restores the pinned values,
+# so the fresh-snapshot reads that follow are deterministic. The writer's count
+# is disabled ("-"): how far it gets depends on scheduling.
+seed = 20261207
+workers = sweep(w: 1, 8, 64, 256, 1024)
+scale = small
+---
+MVCCOpen
+{ "Rounds"
+  SnapshotPin(n: 128)
+  { "Pinned"
+    -{ "Churn" MVCCChurn(n: 128) > : 10m &
+    { "PinnedRead" SnapshotRead(pinned: true, n: 128) > : 20
+    SnapshotCheck
+  }
+  SnapshotRelease
+  [ { "SnapshotRead" SnapshotRead(n: 128) > : 8 ] : ${workers}
+  Vacuum
+  MVCCVerify
+  NewRound
+} : 5
+RepSumByName

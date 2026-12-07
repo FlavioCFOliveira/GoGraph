@@ -1,0 +1,7 @@
+------------> RepSumByName (3 rows from 12 records)
+  Operation  round  runs  count            rate       wall rate    mean   min   max      stddev      p50     p99     p999  max lat  B/op  allocs/op  overlap  w
+       Load      -     2   2000   75000.0 doc/s   66666.7 doc/s    15ms  10ms  20ms  7.071068ms  7.007µs   120µs    120µs    120µs   6.1        0.0      0.0  *
+      Par_4      -     2     80  7500.0 query/s  6666.7 query/s     6ms   4ms   8ms  2.828427ms      6ms  7.96ms  7.996ms      8ms   0.0        0.0      0.0  *
+     Search      -     8     80  2916.7 query/s  6666.7 query/s  3.75ms   1ms   8ms   2.31455ms    3.5ms  7.86ms  7.986ms      8ms  51.2        0.4      3.0  *
+note: B/op and allocs/op are runtime/metrics /gc/heap/allocs deltas, which publish small allocations per cached span: exact over windows much larger than a span, near zero for a few small allocations (stats.RuntimeSample).
+

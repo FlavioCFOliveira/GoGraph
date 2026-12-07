@@ -1,0 +1,5 @@
+------------> RepSumByPref("Sea") (1 rows from 8 records)
+  Operation  round  runs  count            rate       wall rate    mean  min  max     stddev    p50     p99     p999  max lat  B/op  allocs/op  overlap  w
+     Search      -     8     80  2916.7 query/s  6666.7 query/s  3.75ms  1ms  8ms  2.31455ms  3.5ms  7.86ms  7.986ms      8ms  51.2        0.4      3.0  *
+note: B/op and allocs/op are runtime/metrics /gc/heap/allocs deltas, which publish small allocations per cached span: exact over windows much larger than a span, near zero for a few small allocations (stats.RuntimeSample).
+

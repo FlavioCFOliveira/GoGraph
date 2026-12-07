@@ -98,7 +98,7 @@ func dstConcurrentWorkload() Workload {
 		// the whole ladder unaffordable.
 		Ops: 2000,
 		Setup: func(_ string) (Op, func() error, error) {
-			srv, err := sim.NewSimServer(sim.SimEngineForServer(), clock.Real())
+			srv, err := sim.NewSimServer(sim.SimEngineForServer(), clock.Real(), sim.WithLogger(sim.DiscardLogger()))
 			if err != nil {
 				return nil, nil, fmt.Errorf("new sim server: %w", err)
 			}

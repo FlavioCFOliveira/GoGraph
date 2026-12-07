@@ -1,0 +1,8 @@
+# GOMAXPROCS=10 GOGC=100 GOMEMLIMIT=off
+process	binary	exit	wall_s	peak_rss_bytes	load1_before	load1_after
+p1	gograph-bench	0	0.188	47628288	2.51	2.51
+p2	gograph-bench	0	0.184	45809664	2.51	2.51
+p3	gograph-bench	0	0.185	48562176	2.51	2.51
+p4	gograph-bench	0	0.184	48185344	2.51	2.51
+p5	gograph-bench	0	0.186	48676864	2.51	2.51
+p6	gograph-bench	0	0.193	47759360	2.51	2.51

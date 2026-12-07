@@ -1,0 +1,20 @@
+# LPG and MVCC family (rmp #3243), disjoint keys: every worker writes its own
+# nodes, so the run measures the mechanism, not contention. Any conflict fails
+# the run; MVCCVerify checks the engine's commit and abort counters.
+seed = 20261207
+workers = sweep(w: 1, 8, 64, 256, 1024)
+scale = small
+---
+MVCCOpen
+{ "Rounds"
+  [ { "NodeCreate" NodeCreate > : 8 ] : ${workers}
+  [ { "EdgeCreate" EdgeCreate > : 8 ] : ${workers}
+  [ { "PropSet" PropSet > : 8 ] : ${workers}
+  [ { "PropGet" PropGet > : 8 ] : ${workers}
+  [ { "LabelAddRemove" LabelAddRemove > : 8 ] : ${workers}
+  [ { "CommitAbortMix" CommitAbortMix > : 8 ] : ${workers}
+  Vacuum
+  MVCCVerify
+  NewRound
+} : 5
+RepSumByName

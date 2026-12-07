@@ -1,0 +1,25 @@
+# Observability family (rmp #3255): the bench/contention metrics-emit workload
+# of #3253 (a counter per operation, a latency every 4th, a gauge every 16th)
+# under the process metrics backend the header names, at the published
+# concurrency levels. The backend is process-global, so each variant is its own
+# process:
+#   gograph-bench run ... emit.bench                              # noop
+#   gograph-bench run ... -set metrics.backend=prometheus emit.bench
+# Under prometheus, MetricsCheck verifies at every level that
+# bench.contention.ops grew by exactly the number of MetricsEmitOp executions.
+# Ops per worker are fixed, so every level does the same work per worker.
+seed = 20261207
+scale = tiny
+metrics.backend = noop
+workers = sweep(w: 1, 8, 64, 256, 1024)
+---
+ResetSystem(erase: true)
+MetricsBackend
+MetricsEmitFixture
+MetricsMark(counters: "bench.contention.ops", task: "MetricsEmitOp")
+{ "Level"
+  { "Emit" [ { MetricsEmitOp } : 20 ] : ${workers} }
+  MetricsCheck(counters: "bench.contention.ops", task: "MetricsEmitOp")
+  NewRound
+} : 5
+RepSumByPrefRound(prefix: "Emit")

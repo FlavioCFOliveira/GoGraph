@@ -1,0 +1,28 @@
+# Graph core family (rmp #3242): adjacency-list load and scan, CSR builds,
+# union-find, and generation publish/acquire with readers racing a background
+# publisher, swept over the published concurrency levels. Every result is
+# verified against a reference built from the same edge feed; two runs do
+# identical work (bench/perf/perftest, RequireIdenticalWork).
+seed = 20261207
+scale = tiny
+workers = sweep(w: 1, 8, 64, 256, 1024)
+---
+{ "Core"
+  ResetSystem(erase: true)
+  CoreEdges(degree: 8)
+  [ { "Load" AdjAddEdges(batch: 16) } : * ] : ${workers}
+  [ AdjNeighbours ] : ${workers}
+  CSRBuild
+  CSRBuildSymmetric(onepass: true)
+  CSRBuildSymmetric(onepass: false)
+  UnionFind(impl: "slice")
+  UnionFind(impl: "map")
+  GenerationOpen
+  GenerationPublish(count: 64)
+  { "Readers"
+    -GenerationPublish(interval: 200us) &
+    [ { GenerationAcquire(wait: true) } : 32 ] : ${workers}
+  }
+  NewRound
+} : 5
+RepSumByName

@@ -1,0 +1,26 @@
+# Path search family, whole-graph kernels (rmp #3245): every all-pairs
+# shortest-path form (Dijkstra, Floyd-Warshall, Johnson, and the parallel
+# forms), k-shortest loopless paths (Yen and KShortestPathsLoopless) on an
+# 8×8 grid, and the exact diameter. Results are verified against a dense
+# Floyd-Warshall, a cross-check of the two enumerators, and per-vertex BFS
+# eccentricities; two runs do identical work.
+seed = 20261207
+scale = tiny
+---
+PathsGraph(gen: "rmat", name: "apsp", nodes: 128, degree: 4)
+PathsGraph(gen: "grid", name: "yen", nodes: 64)
+PathsGraph(gen: "rmat")
+PathsSources(width: 1)
+{ "AllPairs"
+  APSP(impl: "dijkstra")
+  APSP(impl: "floyd")
+  APSP(impl: "floyd-par", workers: 4)
+  APSP(impl: "johnson")
+  APSP(impl: "johnson-par", workers: 4)
+  { "Yen" YenK(impl: "yen", k: 4, graph: "yen") } : 4
+  { "Loopless" YenK(impl: "loopless", k: 4, graph: "yen") } : 4
+  Diameter
+  ResetInputs
+  NewRound
+} : 3
+RepSumByName

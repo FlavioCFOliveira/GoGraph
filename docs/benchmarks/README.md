@@ -30,6 +30,32 @@ contains:
   concurrency levels (1, 8, 64, 256, 1024 goroutines via
   `b.RunParallel` + GOMAXPROCS overrides).
 
+### Release load-test section (generated)
+
+The load-test section of `<version>.md` — latency and throughput at
+1, 8, 64, 256 and 1024 goroutines — is generated, never written by
+hand. Run the mixed read-write script from the repository root, then
+publish its sample directory into the release file:
+
+```
+gograph-bench sample -n 6 -data <ram drive>/mixed -out <dir> -set scale=small \
+  bench/perf/scripts/mixed/loadtest.bench
+gograph-bench publish -samples <dir> -release vX.Y.Z -out docs/benchmarks/vX.Y.Z.md
+```
+
+`publish` writes one section, `## Load test — mixed read/write sweep
+(vX.Y.Z)`, between the markers `<!-- gograph-bench publish begin -->`
+and `<!-- gograph-bench publish end -->`. It goes after the headline
+benchmarks and before `## Reproduce`: write the rest of the file first,
+then run `publish`, which replaces the marked region in place (or
+appends the section when the file has no markers, and creates the file
+when it does not exist). The section holds the run environment, both
+command lines, one table per operation class (reads, writes) with the
+throughput median and 95 % confidence interval, p50, p99 and p999, a
+level-totals table with B/op and allocs/op, peak RSS per process, the
+fixture fingerprint, and the storage-medium statement. A sample
+directory missing any of the five levels is refused (exit 1).
+
 ## Releases
 
 Each release ships its own `<version>.md` file with headline

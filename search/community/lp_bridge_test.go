@@ -12,8 +12,8 @@ import (
 // contains exactly 2 communities with NMI >= 0.95 against the
 // two-clique ground truth.
 //
-// Label propagation is deterministic in this implementation (tie-break
-// by smaller label, fixed iteration order). A single run suffices.
+// Label propagation is deterministic for a given Seed (the default
+// options use Seed 0), so a single run suffices.
 func TestLabelPropagation_Bridge(t *testing.T) {
 	t.Parallel()
 	const k = 30

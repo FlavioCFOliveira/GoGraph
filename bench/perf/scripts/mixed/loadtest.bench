@@ -1,0 +1,41 @@
+# Mixed read-write load test (rmp #3256): a WAL-backed store under concurrent
+# Cypher reads and writes with a background checkpoint, at the published
+# concurrency levels 1, 8, 64, 256 and 1024 goroutines (the GoGraph form of
+# Lucene's conf/basicNRT.alg and conf/indexing-multithreaded.alg).
+#
+# Full-scale command (graph data on the RAM drive, output on the external
+# disk; RAM-drive figures measure the code path only, never production
+# durability or fsync cost):
+#
+#   gograph-bench sample -n 6 -data /Volumes/GGRam/mixed -out /Volumes/DataAUX/bench/mixed -set scale=small bench/perf/scripts/mixed/loadtest.bench
+#
+# Every level does the same work: CypherMixedEngine's 1024 blocks, each nine
+# reads then one write (a 9:1 mix), partitioned over the workers by block
+# index, so the set of executed reads and writes is identical at every level.
+# Reads draw a seeded query of the read set (ic1 excluded: it matches every
+# node) and are checked against loadtest.golden; writes CREATE a BenchMix node
+# and a BENCH_MIX self-loop on it, which no read matches (store fixtures carry
+# a float64 weight codec, so Cypher edge inserts persist). Read and write
+# latencies are separate records (Read/CypherMixed, Write/CypherMixed). A paced
+# Checkpoint runs in the background during each level; its count varies and is
+# reported, not asserted. Each level ends with StoreOpen, which reopens the
+# store and fails the run unless recovery returns exactly the acknowledged
+# commits, nodes and relationships.
+seed = 20261207
+scale = tiny
+fsync.latency = true
+fsync.seed = 3256
+workers = sweep(w: 1, 8, 64, 256, 1024)
+---
+{ "Level"
+  ResetSystem(erase: false)
+  StoreDB
+  CypherMixedEngine
+  { "Mixed"
+    { "Checkpoint" Checkpoint > : 10m : 4/s &
+    [ { { "Read" CypherMixed(op: "read") } : 9 { "Write" CypherMixed(op: "write") } } : * ] : ${workers}
+  }
+  StoreOpen
+  NewRound
+} : 5
+RepSumByNameRound

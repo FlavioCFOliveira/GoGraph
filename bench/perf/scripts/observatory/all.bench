@@ -1,0 +1,116 @@
+# Observatory adapter (rmp #3253): every bench/contention workload as a
+# framework task, over the published concurrency levels. Each workload's
+# fixture is set up once per round under data.dir (ContentionFixture) and torn
+# down by ResetSystem; every Op error fails the run. The instrument controls
+# selftest-no-shared-state and selftest-shared-mutex are included. Ops per
+# worker are fixed, so every level does the same work per worker.
+seed = 20261207
+workers = sweep(w: 1, 8, 64, 256, 1024)
+---
+{ "Rounds"
+  ResetSystem(erase: true)
+  ContentionFixture(workload: "bolt-connect-churn")
+  { "bolt-connect-churn" [ { ContentionOp } : 20 ] : ${workers} }
+  ResetSystem(erase: true)
+  ContentionFixture(workload: "bolt-connect-churn-quiet")
+  { "bolt-connect-churn-quiet" [ { ContentionOp } : 20 ] : ${workers} }
+  ResetSystem(erase: true)
+  ContentionFixture(workload: "bolt-tx-read")
+  { "bolt-tx-read" [ { ContentionOp } : 20 ] : ${workers} }
+  ResetSystem(erase: true)
+  ContentionFixture(workload: "bolt-tx-read-noquota")
+  { "bolt-tx-read-noquota" [ { ContentionOp } : 20 ] : ${workers} }
+  ResetSystem(erase: true)
+  ContentionFixture(workload: "bolt-wire-read")
+  { "bolt-wire-read" [ { ContentionOp } : 20 ] : ${workers} }
+  ResetSystem(erase: true)
+  ContentionFixture(workload: "bolt-wire-read-metrics")
+  { "bolt-wire-read-metrics" [ { ContentionOp } : 20 ] : ${workers} }
+  ResetSystem(erase: true)
+  ContentionFixture(workload: "bolt-wire-rows")
+  { "bolt-wire-rows" [ { ContentionOp } : 20 ] : ${workers} }
+  ResetSystem(erase: true)
+  ContentionFixture(workload: "bolt-wire-rows-metrics")
+  { "bolt-wire-rows-metrics" [ { ContentionOp } : 20 ] : ${workers} }
+  ResetSystem(erase: true)
+  ContentionFixture(workload: "centrality-pagerank")
+  { "centrality-pagerank" [ { ContentionOp } : 20 ] : ${workers} }
+  ResetSystem(erase: true)
+  ContentionFixture(workload: "cypher-mixed-rw")
+  { "cypher-mixed-rw" [ { ContentionOp } : 20 ] : ${workers} }
+  ResetSystem(erase: true)
+  ContentionFixture(workload: "cypher-read-label-small")
+  { "cypher-read-label-small" [ { ContentionOp } : 20 ] : ${workers} }
+  ResetSystem(erase: true)
+  ContentionFixture(workload: "cypher-read-project")
+  { "cypher-read-project" [ { ContentionOp } : 20 ] : ${workers} }
+  ResetSystem(erase: true)
+  ContentionFixture(workload: "cypher-read-scan-large")
+  { "cypher-read-scan-large" [ { ContentionOp } : 20 ] : ${workers} }
+  ResetSystem(erase: true)
+  ContentionFixture(workload: "cypher-write-mem")
+  { "cypher-write-mem" [ { ContentionOp } : 20 ] : ${workers} }
+  ResetSystem(erase: true)
+  ContentionFixture(workload: "cypher-write-wal")
+  { "cypher-write-wal" [ { ContentionOp } : 20 ] : ${workers} }
+  ResetSystem(erase: true)
+  ContentionFixture(workload: "dst-concurrent-bolt")
+  { "dst-concurrent-bolt" [ { ContentionOp } : 20 ] : ${workers} }
+  ResetSystem(erase: true)
+  ContentionFixture(workload: "dst-disk-fault-wal")
+  { "dst-disk-fault-wal" [ { ContentionOp } : 20 ] : ${workers} }
+  ResetSystem(erase: true)
+  ContentionFixture(workload: "dst-disk-wal")
+  { "dst-disk-wal" [ { ContentionOp } : 20 ] : ${workers} }
+  ResetSystem(erase: true)
+  ContentionFixture(workload: "dst-mvcc-sessions")
+  { "dst-mvcc-sessions" [ { ContentionOp } : 20 ] : ${workers} }
+  ResetSystem(erase: true)
+  ContentionFixture(workload: "generation-publish-read")
+  { "generation-publish-read" [ { ContentionOp } : 20 ] : ${workers} }
+  ResetSystem(erase: true)
+  ContentionFixture(workload: "index-btree-rw")
+  { "index-btree-rw" [ { ContentionOp } : 20 ] : ${workers} }
+  ResetSystem(erase: true)
+  ContentionFixture(workload: "index-count-hot")
+  { "index-count-hot" [ { ContentionOp } : 20 ] : ${workers} }
+  ResetSystem(erase: true)
+  ContentionFixture(workload: "index-count-spread")
+  { "index-count-spread" [ { ContentionOp } : 20 ] : ${workers} }
+  ResetSystem(erase: true)
+  ContentionFixture(workload: "index-hash-rw")
+  { "index-hash-rw" [ { ContentionOp } : 20 ] : ${workers} }
+  ResetSystem(erase: true)
+  ContentionFixture(workload: "index-manager-fanout")
+  { "index-manager-fanout" [ { ContentionOp } : 20 ] : ${workers} }
+  ResetSystem(erase: true)
+  ContentionFixture(workload: "lpg-neighbours-read")
+  { "lpg-neighbours-read" [ { ContentionOp } : 20 ] : ${workers} }
+  ResetSystem(erase: true)
+  ContentionFixture(workload: "metrics-emit")
+  { "metrics-emit" [ { ContentionOp } : 20 ] : ${workers} }
+  ResetSystem(erase: true)
+  ContentionFixture(workload: "mvcc-explicit-tx")
+  { "mvcc-explicit-tx" [ { ContentionOp } : 20 ] : ${workers} }
+  ResetSystem(erase: true)
+  ContentionFixture(workload: "mvcc-session-write")
+  { "mvcc-session-write" [ { ContentionOp } : 20 ] : ${workers} }
+  ResetSystem(erase: true)
+  ContentionFixture(workload: "search-bfs-csr")
+  { "search-bfs-csr" [ { ContentionOp } : 20 ] : ${workers} }
+  ResetSystem(erase: true)
+  ContentionFixture(workload: "search-sssp-shared")
+  { "search-sssp-shared" [ { ContentionOp } : 20 ] : ${workers} }
+  ResetSystem(erase: true)
+  ContentionFixture(workload: "selftest-no-shared-state")
+  { "selftest-no-shared-state" [ { ContentionOp } : 20 ] : ${workers} }
+  ResetSystem(erase: true)
+  ContentionFixture(workload: "selftest-shared-mutex")
+  { "selftest-shared-mutex" [ { ContentionOp } : 20 ] : ${workers} }
+  ResetSystem(erase: true)
+  ContentionFixture(workload: "store-checkpoint-write")
+  { "store-checkpoint-write" [ { ContentionOp } : 20 ] : ${workers} }
+  ResetSystem(erase: true)
+  NewRound
+} : 5
+RepSumByNameRound

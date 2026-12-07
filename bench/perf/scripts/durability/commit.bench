@@ -1,0 +1,22 @@
+# Durability family (rmp #3252): commit latency and group commit.
+# The fsync window matters here, so the seeded fsync latency is on
+# (1 ms to internal/synclatency.Max per fsync) with a mandatory seed. Graph
+# data live on the RAM drive: no production durability or fsync conclusion.
+# Every round ends with StoreOpen, which reopens the store and fails the run
+# unless recovery returns exactly the acknowledged commits.
+seed = 20261207
+scale = small
+fsync.latency = true
+fsync.seed = 3252
+workers = sweep(w: 1, 8, 64, 256, 1024)
+---
+{ "Rounds"
+  ResetSystem(erase: true)
+  StoreDB
+  { "TxCommit" TxCommit(ops: 8) > : 20
+  { "GroupCommit" [ GroupCommit(ops: 2) > : ${workers} } : 4
+  StoreOpen
+  DiskUsage
+  NewRound
+} : 5
+RepSumByNameRound
