@@ -278,13 +278,36 @@ func NewKey() perf.StateKey[*Fixture] { return perf.NewStateKey[*Fixture]("obser
 // key.
 func Register(reg *perf.Registry) error { return RegisterWith(reg, NewKey()) }
 
+// opOnlyPackages are Surface packages that only a workload's Op runs, never
+// its Setup: every Bolt workload's Setup starts a server and dials nothing, so
+// no Bolt message is encoded or decoded before the first Op.
+var opOnlyPackages = []string{"bolt/proto"}
+
+// setupOnlyPackages are Surface packages that only a workload's Setup runs,
+// never its Op: store-checkpoint-write's Setup creates and starts the
+// checkpointer, which then runs on its own goroutine beside the operations;
+// the Op commits through store/txn and store/wal and never calls it.
+var setupOnlyPackages = []string{"store/checkpoint"}
+
+// without returns pkgs minus drop, as a new slice.
+func without(pkgs, drop []string) []string {
+	return slices.DeleteFunc(slices.Clone(pkgs), func(p string) bool { return slices.Contains(drop, p) })
+}
+
 // RegisterWith declares ContentionFixture(workload) and ContentionOp over
 // key, so that a family registered with the same key can reuse the fixture.
+//
+// Both declare the Surface packages of every workload (SurfacePackages),
+// each without the packages only the other one runs: ContentionFixture's Do
+// runs a workload's Setup, ContentionOp's Do its Op (opOnlyPackages,
+// setupOnlyPackages). The soak gate TestDeclaredPackagesAreCalled of
+// cmd/gograph-bench proves every declared package is run by that task type's
+// own Do.
 func RegisterWith(reg *perf.Registry, key perf.StateKey[*Fixture]) error {
-	pkgs := SurfacePackages(All())
+	surface := SurfacePackages(All())
 	return errors.Join(
 		reg.Register(&perf.TaskType{
-			Name: "ContentionFixture", Unit: "fixture", Packages: pkgs,
+			Name: "ContentionFixture", Unit: "fixture", Fixture: true, Packages: without(surface, opOnlyPackages),
 			Params: []perf.ParamSpec{{Name: "workload", Kind: perf.KindString, Required: true, Doc: "bench/contention workload name"}},
 			Check: func(p perf.Params) error {
 				name, err := p.Str("workload")
@@ -332,7 +355,7 @@ func RegisterWith(reg *perf.Registry, key perf.StateKey[*Fixture]) error {
 			},
 		}),
 		reg.Register(&perf.TaskType{
-			Name: "ContentionOp", Unit: "ops", Packages: pkgs,
+			Name: "ContentionOp", Unit: "ops", Packages: without(surface, setupOnlyPackages),
 			New: func(perf.Params) (perf.Task, error) { return &opTask{key: key}, nil },
 		}),
 	)

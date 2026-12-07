@@ -76,8 +76,23 @@ var (
 	ErrMismatch = errors.New("observability: verification failed")
 )
 
-// packages are the GoGraph packages the family exercises.
-var packages = []string{"metrics", "internal/metrics", "internal/metrics/prometheus"}
+// Packages each task type's Do runs (TaskType.Packages), proved by the soak
+// gate TestDeclaredPackagesAreCalled of cmd/gograph-bench:
+//
+//   - backendPackages: MetricsBackend creates the registry and installs it
+//     through the public facade, which delegates to internal/metrics;
+//     MetricsEmitFixture also runs the metrics-emit Setup (bench/contention).
+//   - emitPackages: MetricsEmitOp emits through internal/metrics, which
+//     dispatches to the installed backend (internal/metrics/prometheus under
+//     prometheus); it never calls the public facade.
+//   - registryPackages: MetricsScrape's Do serves the registry's handler, and
+//     MetricsMark and MetricsCheck render the registry (Registry.WriteText,
+//     under prometheus; under noop they return at once and run nothing).
+var (
+	backendPackages  = []string{"metrics", "internal/metrics", "internal/metrics/prometheus"}
+	emitPackages     = []string{"bench/contention", "internal/metrics", "internal/metrics/prometheus"}
+	registryPackages = []string{"internal/metrics/prometheus"}
+)
 
 // mark is a counter-sum snapshot and the number of records the sink held when
 // it was taken.
@@ -144,28 +159,28 @@ func Register(reg *perf.Registry) error {
 			Doc: "process metrics backend, header only, one per run: noop or prometheus", Check: checkBackend,
 			NoSweep: true, RequiresTask: "MetricsBackend"}),
 		reg.Register(&perf.TaskType{
-			Name: "MetricsBackend", Unit: "backend", Packages: packages, Serial: true,
+			Name: "MetricsBackend", Unit: "backend", Packages: backendPackages, Serial: true, Fixture: true,
 			New: func(perf.Params) (perf.Task, error) { return newBackendTask(k), nil },
 		}),
 		reg.Register(&perf.TaskType{
-			Name: "MetricsScrape", Unit: "scrape", Packages: packages,
+			Name: "MetricsScrape", Unit: "scrape", Packages: registryPackages,
 			New: func(perf.Params) (perf.Task, error) { return newScrapeTask(k), nil },
 		}),
 		reg.Register(&perf.TaskType{
-			Name: "MetricsEmitFixture", Unit: "fixture", Packages: append([]string{"bench/contention"}, packages...), Serial: true,
+			Name: "MetricsEmitFixture", Unit: "fixture", Packages: append([]string{"bench/contention"}, backendPackages...), Serial: true, Fixture: true,
 			New: func(perf.Params) (perf.Task, error) { return newEmitFixtureTask(k), nil },
 		}),
 		reg.Register(&perf.TaskType{
-			Name: "MetricsEmitOp", Unit: "ops", Packages: append([]string{"bench/contention"}, packages...),
+			Name: "MetricsEmitOp", Unit: "ops", Packages: emitPackages,
 			New: func(perf.Params) (perf.Task, error) { return newEmitOpTask(k), nil },
 		}),
 		reg.Register(&perf.TaskType{
-			Name: "MetricsMark", Unit: "mark", Packages: packages, Serial: true, Params: verifyParams,
+			Name: "MetricsMark", Unit: "mark", Packages: registryPackages, Serial: true, Params: verifyParams,
 			Check: checkVerify,
 			New:   func(p perf.Params) (perf.Task, error) { return newVerifyTask(k, p, false) },
 		}),
 		reg.Register(&perf.TaskType{
-			Name: "MetricsCheck", Unit: "execution", Packages: packages, Serial: true, Params: verifyParams,
+			Name: "MetricsCheck", Unit: "execution", Packages: registryPackages, Serial: true, Params: verifyParams,
 			Check: checkVerify,
 			New:   func(p perf.Params) (perf.Task, error) { return newVerifyTask(k, p, true) },
 		}),

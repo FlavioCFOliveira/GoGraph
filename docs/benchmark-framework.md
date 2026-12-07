@@ -446,8 +446,8 @@ go test ./cmd/gograph-bench -run TestCatalogueFresh -update
 | `Checkpoint` | fold |  | store/checkpoint, store/snapshot, store/wal |
 | `Closeness` | node | graph: string = rmat | search/centrality, graph/csr |
 | `CommitAbortMix` | tx | keys: string = disjoint | graph/lpg, graph/mvcc |
-| `ContentionFixture` | fixture | workload: string (required) | bolt/packstream, bolt/proto, bolt/server, cypher, cypher/exec, graph/adjlist, graph/csr, graph/generation, graph/index, graph/index/btree, graph/index/count, graph/index/hash, graph/index/label, graph/lpg, graph/mvcc, internal/metrics, internal/metrics/prometheus, internal/sim, search, search/centrality, store/checkpoint, store/txn, store/wal |
-| `ContentionOp` | ops |  | bolt/packstream, bolt/proto, bolt/server, cypher, cypher/exec, graph/adjlist, graph/csr, graph/generation, graph/index, graph/index/btree, graph/index/count, graph/index/hash, graph/index/label, graph/lpg, graph/mvcc, internal/metrics, internal/metrics/prometheus, internal/sim, search, search/centrality, store/checkpoint, store/txn, store/wal |
+| `ContentionFixture` | fixture (fixture build) | workload: string (required) | bolt/packstream, bolt/server, cypher, cypher/exec, graph/adjlist, graph/csr, graph/generation, graph/index, graph/index/btree, graph/index/count, graph/index/hash, graph/index/label, graph/lpg, graph/mvcc, internal/metrics, internal/metrics/prometheus, internal/sim, search, search/centrality, store/checkpoint, store/txn, store/wal |
+| `ContentionOp` | ops |  | bolt/packstream, bolt/proto, bolt/server, cypher, cypher/exec, graph/adjlist, graph/csr, graph/generation, graph/index, graph/index/btree, graph/index/count, graph/index/hash, graph/index/label, graph/lpg, graph/mvcc, internal/metrics, internal/metrics/prometheus, internal/sim, search, search/centrality, store/txn, store/wal |
 | `CoreEdges` | arc (fixture build) | degree: int = 8, width: int = 0 | graph, bench/perf/feed, graph/adjlist |
 | `CountLookup` | query |  | graph/index/count |
 | `CountTriangles` | triangle | graph: string = simple | search, graph/csr |
@@ -507,12 +507,12 @@ go test ./cmd/gograph-bench -run TestCatalogueFresh -update
 | `MVCCOpen` | node (fixture build) | hot: int = 4, schema: bool = false | graph/lpg, graph/lpg/schema |
 | `MVCCVerify` | check |  | graph/lpg, graph/mvcc |
 | `MaxFlow` | query | graph: string = flow | search/flow |
-| `MetricsBackend` | backend |  | metrics, internal/metrics, internal/metrics/prometheus |
-| `MetricsCheck` | execution | counters: string (required), task: string (required) | metrics, internal/metrics, internal/metrics/prometheus |
-| `MetricsEmitFixture` | fixture |  | bench/contention, metrics, internal/metrics, internal/metrics/prometheus |
-| `MetricsEmitOp` | ops |  | bench/contention, metrics, internal/metrics, internal/metrics/prometheus |
-| `MetricsMark` | mark | counters: string (required), task: string (required) | metrics, internal/metrics, internal/metrics/prometheus |
-| `MetricsScrape` | scrape |  | metrics, internal/metrics, internal/metrics/prometheus |
+| `MetricsBackend` | backend (fixture build) |  | metrics, internal/metrics, internal/metrics/prometheus |
+| `MetricsCheck` | execution | counters: string (required), task: string (required) | internal/metrics/prometheus |
+| `MetricsEmitFixture` | fixture (fixture build) |  | bench/contention, metrics, internal/metrics, internal/metrics/prometheus |
+| `MetricsEmitOp` | ops |  | bench/contention, internal/metrics, internal/metrics/prometheus |
+| `MetricsMark` | mark | counters: string (required), task: string (required) | internal/metrics/prometheus |
+| `MetricsScrape` | scrape |  | internal/metrics/prometheus |
 | `MinCostMaxFlow` | query | graph: string = flow | search/flow |
 | `Modularity` | node | algorithm: string = leiden, graph: string = cliques | search/community, graph/csr |
 | `NodeCreate` | node | keys: string = disjoint | graph/lpg, graph/mvcc |

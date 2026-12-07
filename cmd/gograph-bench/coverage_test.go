@@ -71,11 +71,22 @@ func uncalled(types []perf.TaskType, called map[string]map[string]bool) (missing
 	return missing, unrun
 }
 
+// headerVariants are the documented header variants of shipped scripts that
+// TestDeclaredPackagesAreCalled runs in addition to every script as shipped:
+// the observability scripts select metrics.backend = noop and document the
+// prometheus variant in their header comment, and MetricsMark and
+// MetricsCheck render the registry (internal/metrics/prometheus) only under
+// prometheus.
+var headerVariants = []struct{ script, set string }{
+	{"../../bench/perf/scripts/observability/emit.bench", "metrics.backend=prometheus"},
+}
+
 // TestDeclaredPackagesAreCalled (rmp #3279 R3) proves TaskType.Packages: it
 // builds cmd/gograph-bench/internal/covattr with coverage of every declared
 // package, runs every shipped script with it at scale tiny and one worker, and
-// fails unless every package a task type declares has non-zero coverage in
-// that task type's own attributed Do executions (see covattr). It is the soak
+// each headerVariants entry once more, and fails unless every package a task
+// type declares has non-zero coverage in that task type's own attributed Do
+// executions (see covattr). It is the soak
 // layer's companion of TestEveryComponentCovered, which checks the declared
 // names only: running every shipped script under coverage takes minutes.
 func TestDeclaredPackagesAreCalled(t *testing.T) {
@@ -131,6 +142,12 @@ func TestDeclaredPackagesAreCalled(t *testing.T) {
 	}
 	for i, s := range scripts {
 		runScript(i, s)
+	}
+	// Documented header variants: some task types run their declared
+	// packages only under a header value the shipped script leaves at its
+	// default (see headerVariants).
+	for j, v := range headerVariants {
+		runScript(2*len(scripts)+j, v.script, "-set", v.set)
 	}
 	// Second pass: a type whose every Do overlapped another type's window
 	// gets windows of its own, with every other type unattributed.
