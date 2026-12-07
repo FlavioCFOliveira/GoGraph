@@ -33,15 +33,22 @@ func computeMixedGoldens(t *testing.T, scale string) map[string]golden {
 	}
 	e := cypher.NewEngine(f.Graph())
 	t.Cleanup(func() { _ = e.Close() })
-	qs, err := loadQueries(DefaultQueryDir, DefaultMixedQueries)
+	qs, err := loadQueries(DefaultReadQueryDir, DefaultMixedQueries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tuples, err := paramTuples(scriptSeed, int64(sz[0]), mixedParamPool)
 	if err != nil {
 		t.Fatal(err)
 	}
 	r := renderer{g: f.Graph()}
-	out := make(map[string]golden, len(qs))
+	out := make(map[string]golden, len(qs)*len(tuples))
 	for _, q := range qs {
-		if out[goldenKey(f.Spec().Key(), q.Name)], err = readRows(ctx, e, &r, q.Text, nil); err != nil {
-			t.Fatalf("%s: %v", q.Name, err)
+		for _, tup := range tuples {
+			name := goldenName(q.Name, tup)
+			if out[goldenKey(f.Spec().Key(), name)], err = readRows(ctx, e, &r, q.Text, readParams(tup)); err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
 		}
 	}
 	return out
@@ -76,7 +83,7 @@ func TestLoadTestGoldenCurrent(t *testing.T) {
 
 // TestLoadTestMixIdenticalAtEveryWidth: the blocks, read indexes and write
 // keys a level executes do not depend on its width, each block holds the
-// configured reads and one write, and no read query matches every node.
+// configured reads and one write, and the read set loads.
 func TestLoadTestMixIdenticalAtEveryWidth(t *testing.T) {
 	t.Parallel()
 	const blocks, reads = 64, 9
@@ -116,14 +123,8 @@ func TestLoadTestMixIdenticalAtEveryWidth(t *testing.T) {
 			}
 		}
 	}
-	qs, err := loadQueries(DefaultQueryDir, DefaultMixedQueries)
-	if err != nil {
+	if _, err := loadQueries(DefaultReadQueryDir, DefaultMixedQueries); err != nil {
 		t.Fatal(err)
-	}
-	for _, q := range qs {
-		if q.Name == "ic1" {
-			t.Fatal("ic1 (MATCH (n) RETURN n) is in the mixed read set")
-		}
 	}
 }
 

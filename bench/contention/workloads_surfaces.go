@@ -33,6 +33,18 @@ import (
 // connection between two workers and quietly measuring the wrong thing.
 const maxWorkers = 4096
 
+// newSharedSimServer is the in-memory Bolt server every workload shares among
+// its workers: the module's sim engine, a discarded log, and a connection cap
+// of [maxWorkers]. The server default (1024) equals the ladder's top rung, so
+// at 1024 workers that close a connection and dial the next, a handshake that
+// arrives before the server has released the previous slot is refused (the
+// client reads EOF) and the run fails; maxWorkers leaves every rung at least a
+// fourfold margin for slots awaiting release.
+func newSharedSimServer() (*sim.SimServer, error) {
+	return sim.NewSimServer(sim.SimEngineForServer(), clock.Real(),
+		sim.WithLogger(sim.DiscardLogger()), sim.WithMaxConnections(maxWorkers))
+}
+
 // errTooManyWorkers is returned by an Op whose worker index exceeds
 // [maxWorkers].
 var errTooManyWorkers = errors.New("contention: worker index exceeds maxWorkers")
@@ -415,7 +427,7 @@ func serviceWorkloads() []Workload {
 			Surface: "bolt/server, bolt/proto, cypher read path",
 			Ops:     100000,
 			Setup: func(_ string) (Op, func() error, error) {
-				srv, err := sim.NewSimServer(sim.SimEngineForServer(), clock.Real(), sim.WithLogger(sim.DiscardLogger()))
+				srv, err := newSharedSimServer()
 				if err != nil {
 					return nil, nil, fmt.Errorf("new sim server: %w", err)
 				}
@@ -457,7 +469,7 @@ func serviceWorkloads() []Workload {
 			Surface: "bolt/server accept loop, session and tx registries",
 			Ops:     30000,
 			Setup: func(_ string) (Op, func() error, error) {
-				srv, err := sim.NewSimServer(sim.SimEngineForServer(), clock.Real(), sim.WithLogger(sim.DiscardLogger()))
+				srv, err := newSharedSimServer()
 				if err != nil {
 					return nil, nil, fmt.Errorf("new sim server: %w", err)
 				}

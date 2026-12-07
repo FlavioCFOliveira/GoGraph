@@ -8,7 +8,10 @@
 // and, outside any timed region, the naive scan-and-filter answer of every
 // query in a fixed table of queryTable queries; a seek picks its query from
 // (seed, Worker.Index, Worker.Iter) and fails the run unless its result digest
-// equals the naive one (Lucene §11 #19). IndexedWrite measures a property
+// equals the naive one (Lucene §11 #19). IndexBuild is a backfill: its timed
+// region scans the graph (node labels and property v, relationship handles,
+// types and property w, read through graph/lpg) and inserts every entry.
+// IndexedWrite measures a property
 // write with the indexes maintained through the index.Manager fan-out against
 // the same write without it, as an in-script A/B (Lucene §11 #10,
 // conf/english-porter-comparison.alg). The Cypher planner's use of the indexes
@@ -430,14 +433,6 @@ func (s *state) queries(r *rand.Rand) {
 	}
 }
 
-// labelOf returns the label id of a node, given whether it is an Item.
-func (s *state) labelOf(item bool) uint32 {
-	if item {
-		return s.lItem
-	}
-	return s.lOther
-}
-
 // task adapts closures to perf.Task; nil setup and teardown do nothing.
 type task struct {
 	setup    func(context.Context, *perf.RunContext) error
@@ -642,9 +637,12 @@ func projectRel(v any) (str string, f float64, isStr, ok bool) {
 	return "", float64(x), false, ok
 }
 
-// newBuild builds one index kind from the graph (timed), registers a bound
-// kind with the manager, and verifies the build against a full scan in
-// Teardown.
+// newBuild builds one index kind from the graph (timed): a backfill that
+// scans the graph's nodes (labels and property v, read through the graph) or
+// relationships (handles, types and property w) and inserts every entry, as
+// the Cypher index backfills do (cypher/index_binding.go, rel_index.go). It
+// registers a bound kind with the manager and verifies the build against the
+// naive tables in Teardown.
 func (f *family) newBuild(p perf.Params) (perf.Task, error) {
 	kind, err := p.Str("kind")
 	if err != nil {
@@ -656,17 +654,13 @@ func (f *family) newBuild(p perf.Params) (perf.Task, error) {
 		return nil, fmt.Errorf("indexes: kind %q is not one of label, hash, btree, bsi, count, relprop, stats", kind)
 	}
 	var s *state
-	var t *tables
 	return &task{
 		setup: func(_ context.Context, rc *perf.RunContext) (err error) {
-			if s, err = f.get(rc); err != nil {
-				return err
-			}
-			t = s.curTables()
-			return nil
+			s, err = f.get(rc)
+			return err
 		},
 		do: func(context.Context, *perf.RunContext, perf.Worker) (perf.Result, error) {
-			n, err := s.build(kind, t)
+			n, err := s.build(kind)
 			if err != nil {
 				return perf.Result{}, err
 			}
@@ -686,16 +680,46 @@ func (s *state) register(kind string, sub index.Subscriber) error {
 	return s.mgr.CreateIndex(kind, sub)
 }
 
-// build builds kind and returns its entry count.
-func (s *state) build(kind string, t *tables) (int64, error) {
+// nodeLabel returns the interned label of node id, read through the graph:
+// the graph's nodes carry exactly one of Item and Other.
+func (s *state) nodeLabel(id graph.NodeID) (lab uint32, item, ok bool) {
+	s.g.ForEachNodeLabelByIDAsOf(id, nil, func(name string) {
+		switch name {
+		case labelItem:
+			lab, item, ok = s.lItem, true, true
+		case labelOther:
+			lab, ok = s.lOther, true
+		}
+	})
+	return lab, item, ok
+}
+
+// scanItems walks the graph's nodes in mapper order and calls fn with the
+// property v of every Item node, read through the graph.
+func (s *state) scanItems(fn func(id graph.NodeID, v int64)) {
+	s.g.AdjList().Mapper().Walk(func(id graph.NodeID, _ string) bool {
+		if _, item, _ := s.nodeLabel(id); item {
+			if v, ok := s.value(id); ok {
+				fn(id, v)
+			}
+		}
+		return true
+	})
+}
+
+// build builds kind from a scan of the graph and returns its entry count.
+func (s *state) build(kind string) (int64, error) {
 	var n int64
 	switch kind {
 	case kindLabel:
 		x := label.NewIndex()
-		for i, id := range s.ids {
-			x.Add(s.labelOf(s.item[i]), id)
-			n++
-		}
+		s.g.AdjList().Mapper().Walk(func(id graph.NodeID, _ string) bool {
+			if lab, _, ok := s.nodeLabel(id); ok {
+				x.Add(lab, id)
+				n++
+			}
+			return true
+		})
 		s.mu.Lock()
 		s.lab = x
 		s.mu.Unlock()
@@ -705,12 +729,10 @@ func (s *state) build(kind string, t *tables) (int64, error) {
 		if err != nil {
 			return 0, err
 		}
-		for i, id := range s.ids {
-			if s.item[i] {
-				x.Insert(t.v[i], id)
-				n++
-			}
-		}
+		s.scanItems(func(id graph.NodeID, v int64) {
+			x.Insert(v, id)
+			n++
+		})
 		s.mu.Lock()
 		s.hsh = x
 		s.mu.Unlock()
@@ -722,12 +744,10 @@ func (s *state) build(kind string, t *tables) (int64, error) {
 		}
 		vals := make([]float64, 0, len(s.ids))
 		nodes := make([]graph.NodeID, 0, len(s.ids))
-		for i, id := range s.ids {
-			if s.item[i] {
-				vals = append(vals, float64(t.v[i]))
-				nodes = append(nodes, id)
-			}
-		}
+		s.scanItems(func(id graph.NodeID, v int64) {
+			vals = append(vals, float64(v))
+			nodes = append(nodes, id)
+		})
 		if err := x.BulkLoad(vals, nodes); err != nil {
 			return 0, err
 		}
@@ -742,62 +762,93 @@ func (s *state) build(kind string, t *tables) (int64, error) {
 		}
 		ids := make([]graph.NodeID, 0, len(s.ids))
 		sts := make([]bsi.State, 0, len(s.ids))
-		for i, id := range s.ids {
-			if s.item[i] {
-				ids = append(ids, id)
-				sts = append(sts, bsi.State{V: t.v[i], Kind: bsi.Int})
-			}
-		}
+		s.scanItems(func(id graph.NodeID, v int64) {
+			ids = append(ids, id)
+			sts = append(sts, bsi.State{V: v, Kind: bsi.Int})
+		})
 		x.Load(ids, sts)
 		s.mu.Lock()
 		s.bs = x
 		s.mu.Unlock()
 		return int64(len(ids)), s.register(kind, x)
 	case kindCount:
-		x := count.New(0)
-		for _, e := range s.edges {
-			a, b := s.labelOf(e.srcItem), s.labelOf(e.dstItem)
-			x.Apply(count.EDelta(s.rLink, 1))
-			x.Apply(count.DDelta(a, s.rLink, count.Out, 1))
-			x.Apply(count.DDelta(b, s.rLink, count.In, 1))
-			x.Apply(count.TDelta(a, s.rLink, b, 1))
-		}
-		s.mu.Lock()
-		s.cnt = x
-		s.mu.Unlock()
-		return int64(len(s.edges)), nil
+		return s.buildCount(), nil
 	case kindRelProp:
 		x := relprop.New(relprop.KindBTree, relprop.Binding{
 			Project: projectRel, Resolve: s.resolver(),
 			Type: relLink, Property: propW, TypeID: s.rLink, PropertyID: s.pW,
 		})
 		resolve := s.resolver()
-		for _, p := range s.pairs {
-			x.Reconcile(p.src, p.dst, resolve)
-		}
+		seen := make(map[graph.NodeID]struct{}, 8)
+		s.g.AdjList().Mapper().Walk(func(dst graph.NodeID, _ string) bool {
+			clear(seen)
+			for _, src := range s.g.InNeighbourIDsAsOf(dst, nil) {
+				if _, dup := seen[src]; !dup {
+					seen[src] = struct{}{}
+					x.Reconcile(src, dst, resolve)
+				}
+			}
+			// The in-neighbour list does not carry a self-loop; reconcile the
+			// node with itself as the Cypher backfill does (cypher/rel_index.go).
+			if _, dup := seen[dst]; !dup {
+				x.Reconcile(dst, dst, resolve)
+			}
+			return true
+		})
 		s.mu.Lock()
 		s.rel = x
 		s.mu.Unlock()
 		return x.Count(), s.register(kind, x)
 	default: // kindStats
-		return s.buildStats(t), nil
+		return s.buildStats(), nil
 	}
 }
 
-// buildStats builds the planner statistics of (Item, v): an HLL over the
-// values, the exact top-k most common values and an equi-depth histogram whose
-// heavy values are the MCV set, published in a fresh Collector.
-func (s *state) buildStats(t *tables) int64 {
+// buildCount builds the count store from the graph: one pass over the nodes
+// for their labels, then one over every relationship handle for its types.
+func (s *state) buildCount() int64 {
+	x := count.New(0)
+	labels := make(map[graph.NodeID]uint32, len(s.ids))
+	s.g.AdjList().Mapper().Walk(func(id graph.NodeID, _ string) bool {
+		if lab, _, ok := s.nodeLabel(id); ok {
+			labels[id] = lab
+		}
+		return true
+	})
+	var n int64
+	s.g.WalkEdgeHandlesAsOf(nil, func(e lpg.EdgeHandleTriple) bool {
+		a, b := labels[e.Src], labels[e.Dst]
+		for _, typ := range s.g.EdgeLabelsByHandleIDAsOf(e.Src, e.Dst, e.Handle, nil) {
+			if typ != relLink {
+				continue
+			}
+			x.Apply(count.EDelta(s.rLink, 1))
+			x.Apply(count.DDelta(a, s.rLink, count.Out, 1))
+			x.Apply(count.DDelta(b, s.rLink, count.In, 1))
+			x.Apply(count.TDelta(a, s.rLink, b, 1))
+			n++
+		}
+		return true
+	})
+	s.mu.Lock()
+	s.cnt = x
+	s.mu.Unlock()
+	return n
+}
+
+// buildStats builds the planner statistics of (Item, v) from a scan of the
+// graph: an HLL over the values, the exact top-k most common values and an
+// equi-depth histogram whose heavy values are the MCV set, published in a
+// fresh Collector.
+func (s *state) buildStats() int64 {
 	h := stats.NewHLL()
 	freq := make(map[int64]int64)
 	var n int64
-	for i := range s.ids {
-		if s.item[i] {
-			h.Insert(mix(uint64(t.v[i]))) //nolint:gosec // G115: bit pattern
-			freq[t.v[i]]++
-			n++
-		}
-	}
+	s.scanItems(func(_ graph.NodeID, v int64) {
+		h.Insert(mix(uint64(v))) //nolint:gosec // G115: bit pattern
+		freq[v]++
+		n++
+	})
 	vals := make([]int64, 0, len(freq))
 	for v := range freq {
 		vals = append(vals, v)

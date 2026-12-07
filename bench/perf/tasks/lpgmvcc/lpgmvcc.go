@@ -111,9 +111,11 @@ type state struct {
 	hot     int
 	schema  bool
 	base    mvcc.WriteCounts
+	nodes0  uint64 // live nodes after open
 	commits atomic.Int64
 	aborts  atomic.Int64
 	churn   atomic.Int64
+	created atomic.Int64 // nodes created by committed NodeCreate executions
 
 	mu        sync.Mutex
 	pin       *lpg.Snapshot
@@ -192,6 +194,15 @@ func (s *state) write(ctx context.Context, sess *lpg.Session[string, float64], k
 		return fmt.Errorf("lpgmvcc: conflict under disjoint keys: %v", err) //nolint:errorlint // deliberately not wrapped: a disjoint-key conflict must not match TaskType.Expected
 	}
 	return err
+}
+
+// verifyNodes checks that the graph gained exactly the nodes the committed
+// NodeCreate executions counted.
+func (s *state) verifyNodes() error {
+	if got, want := s.g.LiveOrder(), s.nodes0+uint64(s.created.Load()); got != want { //nolint:gosec // G115: counter >= 0
+		return fmt.Errorf("%w: the graph holds %d live nodes; open left %d and NodeCreate counted %d created", ErrVerify, got, s.nodes0, s.created.Load())
+	}
+	return nil
 }
 
 // scan returns the digest of property v over the first n base nodes, read as
@@ -296,22 +307,24 @@ func Register(reg *perf.Registry) error {
 	for _, w := range []struct {
 		name, unit string
 		pkgs       []string
+		nodes      int64
+		check      func(perf.Params) error
 		fn         func(*state, perf.Worker, int, string) (func(lpg.WriteView[string, float64]) error, uint64, bool, error)
 	}{
-		{"NodeCreate", "node", pkgs, f.nodeCreate},
-		{"EdgeCreate", "edge", pkgs, f.edgeCreate},
-		{"PropSet", "write", pkgs, f.propSet},
-		{"LabelAddRemove", "write", pkgs, f.labelAddRemove},
-		{"CommitAbortMix", "tx", pkgs, f.commitAbort},
-		{"SchemaValidatedWrite", "write", []string{"graph/lpg", "graph/lpg/schema", "graph/mvcc"}, f.schemaWrite},
+		{"NodeCreate", "node", pkgs, 1, checkNodeCreate, f.nodeCreate},
+		{"EdgeCreate", "edge", pkgs, 0, nil, f.edgeCreate},
+		{"PropSet", "write", pkgs, 0, nil, f.propSet},
+		{"LabelAddRemove", "write", pkgs, 0, nil, f.labelAddRemove},
+		{"CommitAbortMix", "tx", pkgs, 0, nil, f.commitAbort},
+		{"SchemaValidatedWrite", "write", []string{"graph/lpg", "graph/lpg/schema", "graph/mvcc"}, 0, nil, f.schemaWrite},
 	} {
 		errs = append(errs, reg.Register(&perf.TaskType{
 			Name: w.name, Unit: w.unit, Packages: w.pkgs, Expected: expected,
-			Params: []perf.ParamSpec{keysParam}, New: f.newWrite(w.fn),
+			Params: []perf.ParamSpec{keysParam}, Check: w.check, New: f.newWrite(w.nodes, w.fn),
 		}))
 	}
 	errs = append(errs,
-		reg.Register(&perf.TaskType{Name: "PropGet", Unit: "read", Packages: pkgs, Expected: expected, Params: []perf.ParamSpec{keysParam}, New: f.newPropGet}),
+		reg.Register(&perf.TaskType{Name: "PropGet", Unit: "read", Packages: pkgs, Params: []perf.ParamSpec{keysParam}, New: f.newPropGet}),
 		reg.Register(&perf.TaskType{Name: "MVCCChurn", Unit: "write", Packages: pkgs, Params: []perf.ParamSpec{nParam}, New: f.newChurn}),
 		reg.Register(&perf.TaskType{Name: "SnapshotPin", Unit: "node", Packages: pkgs, Params: []perf.ParamSpec{nParam}, New: f.newPin}),
 		reg.Register(&perf.TaskType{
@@ -397,7 +410,19 @@ func open(ctx context.Context, n, hot int, withSchema bool) (*state, error) {
 		g.SetValidator(sc)
 	}
 	s.base = g.MVCCStats().Write
+	s.nodes0 = g.LiveOrder()
 	return s, nil
+}
+
+// checkNodeCreate rejects NodeCreate(keys: "hot"): a creation targets a fresh
+// key, so under "hot" it could only rewrite the few shared nodes and would
+// count a node per execution that created none.
+func checkNodeCreate(p perf.Params) error {
+	keys, err := checkKeys(p)
+	if err == nil && keys == keysHot {
+		err = fmt.Errorf("%w: NodeCreate creates a fresh node per execution and has no hot-key form; use keys %q", perf.ErrInvalidValue, keysDisjoint)
+	}
+	return err
 }
 
 func checkKeys(p perf.Params) (string, error) {
@@ -413,7 +438,8 @@ func checkKeys(p perf.Params) (string, error) {
 
 // newWrite builds a write task from a planner that returns the transaction
 // body, the execution's digest and whether to abandon the transaction.
-func (f *family) newWrite(plan func(*state, perf.Worker, int, string) (func(lpg.WriteView[string, float64]) error, uint64, bool, error)) func(perf.Params) (perf.Task, error) {
+// nodes is the number of nodes one committed execution creates.
+func (f *family) newWrite(nodes int64, plan func(*state, perf.Worker, int, string) (func(lpg.WriteView[string, float64]) error, uint64, bool, error)) func(perf.Params) (perf.Task, error) {
 	return func(p perf.Params) (perf.Task, error) {
 		keys, err := checkKeys(p)
 		if err != nil {
@@ -437,19 +463,21 @@ func (f *family) newWrite(plan func(*state, perf.Worker, int, string) (func(lpg.
 				if err := s.write(ctx, sess, keys, abandon, body); err != nil {
 					return perf.Result{}, err
 				}
+				if nodes != 0 && !abandon {
+					s.created.Add(nodes)
+				}
 				return perf.Result{Count: 1, Digest: digest}, nil
 			},
 		}, nil
 	}
 }
 
-func (f *family) nodeCreate(s *state, w perf.Worker, round int, keys string) (func(lpg.WriteView[string, float64]) error, uint64, bool, error) {
-	var k string
-	if keys == keysHot {
-		k = "h" + strconv.FormatInt(w.Iter%int64(s.hot), 10)
-	} else {
-		k = fmt.Sprintf("c%d.%d/%d.%d", round, w.Index, w.Width, w.Iter)
-	}
+// nodeCreate creates a node whose key is unique to (round, worker, width,
+// iteration). A creation always targets a fresh key, so it has no hot-key
+// form: NodeCreate rejects keys "hot" at bind (checkNodeCreate), and creation
+// contention is what disjoint keys measure at high worker counts.
+func (f *family) nodeCreate(_ *state, w perf.Worker, round int, _ string) (func(lpg.WriteView[string, float64]) error, uint64, bool, error) {
+	k := fmt.Sprintf("c%d.%d/%d.%d", round, w.Index, w.Width, w.Iter)
 	v := value(round, w, 0)
 	return func(wv lpg.WriteView[string, float64]) error {
 		return errors.Join(wv.AddNode(k), wv.SetNodeLabel(k, labelCreated), wv.SetNodeProperty(k, propV, lpg.Int64Value(v)))
@@ -530,8 +558,9 @@ func (f *family) schemaWrite(s *state, w perf.Worker, round int, keys string) (f
 	}, mix(strHash(k) ^ uint64(v)), false, nil //nolint:gosec // G115: bit pattern
 }
 
-// newPropGet reads one node's v inside a versioned transaction, through the
-// transaction's own read view.
+// newPropGet reads one node's v through a snapshot read: Session.BeginReadCtx,
+// Graph.GetNodePropertyAsOf and Graph.EndRead. A read takes no write
+// transaction, so it never conflicts and never enters the commit path.
 func (f *family) newPropGet(p perf.Params) (perf.Task, error) {
 	keys, err := checkKeys(p)
 	if err != nil {
@@ -549,18 +578,14 @@ func (f *family) newPropGet(p perf.Params) (perf.Task, error) {
 			if err != nil {
 				return perf.Result{}, err
 			}
-			var x int64
-			var found bool
-			err = sess.ApplyVersionedCtx(ctx, func(tx lpg.WriteTx) error {
-				v, ok := s.g.Writer(tx).Read().GetNodeProperty(k, propV)
-				x, found = v.Int64()
-				found = found && ok
-				return nil
-			})
+			snap, err := sess.BeginReadCtx(ctx)
 			if err != nil {
 				return perf.Result{}, err
 			}
-			if !found {
+			v, ok := s.g.GetNodePropertyAsOf(k, propV, snap)
+			s.g.EndRead(snap)
+			x, isInt := v.Int64()
+			if !ok || !isInt {
 				return perf.Result{}, fmt.Errorf("%w: %s has no integer %s", ErrVerify, k, propV)
 			}
 			return perf.Result{Count: 1, Digest: mix(strHash(k) ^ uint64(x))}, nil //nolint:gosec // G115: bit pattern
@@ -806,6 +831,9 @@ func (f *family) newVerify(perf.Params) (perf.Task, error) {
 		}
 		if wc.Writers != 0 {
 			return perf.Result{}, fmt.Errorf("%w: %d write transactions still in flight", ErrVerify, wc.Writers)
+		}
+		if err := s.verifyNodes(); err != nil {
+			return perf.Result{}, err
 		}
 		return perf.Result{Count: 1}, nil
 	}}, nil

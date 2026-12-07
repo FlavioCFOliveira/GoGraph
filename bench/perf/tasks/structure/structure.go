@@ -249,9 +249,10 @@ func intsDigest(xs []int) uint64 {
 
 func kcoreKernel(perf.Params) (csrfix.Kernel, error) {
 	return csrfix.Kernel{
+		Views: csrfix.ViewSym,
 		Run: func(ctx context.Context, g *csrfix.Graph, _ csrfix.Query) (perf.Result, error) {
 			core, err := search.KCoreCtx(ctx, g.Sym())
-			return perf.Result{Count: int64(len(core)), Digest: intsDigest(core)}, err
+			return perf.Result{Count: int64(len(g.Live)), Digest: intsDigest(core)}, err
 		},
 		Check: func(_ context.Context, g *csrfix.Graph, _ csrfix.Query, res perf.Result) error {
 			if g.N > csrfix.QuadraticLimit {
@@ -317,6 +318,7 @@ func triKernel(parallel bool) func(perf.Params) (csrfix.Kernel, error) {
 			}
 		}
 		return csrfix.Kernel{
+			Views: csrfix.ViewSym,
 			Run: func(ctx context.Context, g *csrfix.Graph, _ csrfix.Query) (perf.Result, error) {
 				var total int64
 				var per []int64
@@ -382,6 +384,7 @@ func primKernel(perf.Params) (csrfix.Kernel, error) {
 		return csrfix.Fold(csrfix.Fold(csrfix.Fold(0, uint64(q.Src)), uint64(n)), math.Float64bits(w)) //nolint:gosec // G115: n >= 0
 	}
 	return csrfix.Kernel{
+		Views: csrfix.ViewSym,
 		Run: func(ctx context.Context, g *csrfix.Graph, q csrfix.Query) (perf.Result, error) {
 			_, found, total, err := search.PrimMSTCtx(ctx, g.Sym(), q.Src)
 			var n int64
@@ -449,6 +452,7 @@ func eulerKernel(undirected bool) func(perf.Params) (csrfix.Kernel, error) {
 	return func(perf.Params) (csrfix.Kernel, error) {
 		var trail []graph.NodeID
 		return csrfix.Kernel{
+			Views: csrfix.ViewSym.If(undirected),
 			Run: func(ctx context.Context, g *csrfix.Graph, _ csrfix.Query) (perf.Result, error) {
 				var err error
 				if undirected {
@@ -553,6 +557,7 @@ func cutRef(g *csrfix.Graph) (art []graph.NodeID, bridges [][2]graph.NodeID) {
 func bccKernel(perf.Params) (csrfix.Kernel, error) {
 	var out search.BCCResult
 	return csrfix.Kernel{
+		Views: csrfix.ViewSym,
 		Run: func(ctx context.Context, g *csrfix.Graph, _ csrfix.Query) (perf.Result, error) {
 			var err error
 			out, err = search.HopcroftTarjanBCCCtx(ctx, g.Sym())

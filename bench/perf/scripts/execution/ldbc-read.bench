@@ -1,12 +1,23 @@
-# Cypher read family (rmp #3240): the LDBC-shaped read queries at the
-# published concurrency levels. Every level runs each query `reps` times in
-# total, once as warm-up ("Warm") and once measured ("Q"); every execution's
-# rows and digest are checked against ldbc-read.golden. The plan cache and the
-# CSR pair cache are on (production behaviour) and declared in the run header.
+# Cypher read family (rmp #3240): the LDBC SNB Interactive complex reads the
+# bench LDBC fixture can express (IC1, IC11, IC13, IC14 in
+# bench/perf/scripts/execution/ldbc, each adapted as its header states), at
+# the published concurrency levels. Every execution draws its parameters
+# ($person, $person2, $age, $year) from the seeded parameter feed. Every level
+# runs each query `reps` times in total, once as warm-up ("Warm") and once
+# measured ("Q"); every execution's rows and digest are checked against
+# ldbc-read.golden under (query, parameter tuple). The plan cache and the CSR
+# pair cache are on (production behaviour) and declared in the run header.
+# "Cold" first runs every query once, serially, after clearing the plan cache
+# in each execution's unmeasured setup (CypherQueryCold): parse, plan and
+# execution together.
 seed = 20261207
 scale = tiny
 workers = sweep(w: 1, 8, 64, 256, 1024)
 ---
+ResetSystem(erase: true)
+CypherEngine(plancache: "cold", csrpaircache: "on")
+CypherQueries(width: 1, reps: 1)
+{ "Cold" { CypherQueryCold } : * }
 ResetSystem(erase: true)
 CypherEngine(plancache: "warm", csrpaircache: "on")
 { "Level"
@@ -16,4 +27,5 @@ CypherEngine(plancache: "warm", csrpaircache: "on")
   { "Q" [ { CypherQuery } : * ] : ${workers} }
   NewRound
 } : 5
+RepSumByPref(prefix: "Cold")
 RepSumByPrefRound(prefix: "Q")

@@ -67,7 +67,7 @@ func Register(reg *perf.Registry) error {
 		f.Register(reg, csrfix.GenRMAT),
 		algo(&csrfix.Algo{Name: "PageRank", Unit: "node", Packages: cpkgs, Graph: csrfix.GenRMAT, New: pageRankKernel,
 			Params: []perf.ParamSpec{tolParam, {Name: "damping", Kind: perf.KindFloat, Default: "0.85", Doc: "damping factor"}}}),
-		algo(&csrfix.Algo{Name: "PersonalisedPushPageRank", Unit: "node", Packages: cpkgs, Graph: csrfix.GenRMAT, Sources: true, New: pprKernel,
+		algo(&csrfix.Algo{Name: "PersonalisedPushPageRank", Unit: "query", Packages: cpkgs, Graph: csrfix.GenRMAT, Sources: true, New: pprKernel,
 			Params: []perf.ParamSpec{{Name: "epsilon", Kind: perf.KindFloat, Default: "1e-6", Doc: "push threshold"}}}),
 		algo(&csrfix.Algo{Name: "Betweenness", Unit: "node", Packages: cpkgs, Graph: csrfix.GenRMAT, New: betweennessKernel("serial")}),
 		algo(&csrfix.Algo{Name: "BetweennessParallel", Unit: "node", Packages: cpkgs, Graph: csrfix.GenRMAT, New: betweennessKernel("parallel"),
@@ -81,10 +81,10 @@ func Register(reg *perf.Registry) error {
 			Params: []perf.ParamSpec{tolParam}}),
 		algo(&csrfix.Algo{Name: "Leiden", Unit: "node", Packages: mpkgs, Graph: csrfix.GenSimple, New: communityKernel(true)}),
 		algo(&csrfix.Algo{Name: "LabelPropagation", Unit: "node", Packages: mpkgs, Graph: csrfix.GenSimple, New: communityKernel(false)}),
-		algo(&csrfix.Algo{Name: "MaxFlow", Unit: "flow", Packages: fpkgs, Graph: flowGraph, New: flowKernel("dinic")}),
-		algo(&csrfix.Algo{Name: "EdmondsKarp", Unit: "flow", Packages: fpkgs, Graph: flowGraph, New: flowKernel("edmonds-karp")}),
-		algo(&csrfix.Algo{Name: "PushRelabelMaxFlow", Unit: "flow", Packages: fpkgs, Graph: flowGraph, New: flowKernel("push-relabel")}),
-		algo(&csrfix.Algo{Name: "MinCostMaxFlow", Unit: "flow", Packages: fpkgs, Graph: flowGraph, New: flowKernel("min-cost")}),
+		algo(&csrfix.Algo{Name: "MaxFlow", Unit: "query", Packages: fpkgs, Graph: flowGraph, New: flowKernel("dinic")}),
+		algo(&csrfix.Algo{Name: "EdmondsKarp", Unit: "query", Packages: fpkgs, Graph: flowGraph, New: flowKernel("edmonds-karp")}),
+		algo(&csrfix.Algo{Name: "PushRelabelMaxFlow", Unit: "query", Packages: fpkgs, Graph: flowGraph, New: flowKernel("push-relabel")}),
+		algo(&csrfix.Algo{Name: "MinCostMaxFlow", Unit: "query", Packages: fpkgs, Graph: flowGraph, New: flowKernel("min-cost")}),
 	)
 }
 
@@ -245,7 +245,7 @@ func pprKernel(p perf.Params) (csrfix.Kernel, error) {
 		Run: func(ctx context.Context, g *csrfix.Graph, q csrfix.Query) (perf.Result, error) {
 			var err error
 			ranks, err = centrality.PersonalisedPushPageRankCtx(ctx, g.C, q.Src, opts)
-			return perf.Result{Count: int64(len(ranks)), Digest: csrfix.Fold(floatsDigest(ranks), uint64(q.Src))}, err
+			return perf.Result{Count: 1, Digest: csrfix.Fold(floatsDigest(ranks), uint64(q.Src))}, err
 		},
 		Check: func(_ context.Context, g *csrfix.Graph, q csrfix.Query, _ perf.Result) error {
 			g.SetResult("PersonalisedPushPageRank", ranks)
@@ -359,7 +359,7 @@ func betweennessKernel(form string) func(perf.Params) (csrfix.Kernel, error) {
 				default:
 					bc, err = centrality.WeightedBetweennessCtx(ctx, g.C)
 				}
-				return perf.Result{Count: int64(len(bc)), Digest: floatsDigest(bc)}, err
+				return perf.Result{Count: int64(len(g.Live)), Digest: floatsDigest(bc)}, err
 			},
 			Check: func(_ context.Context, g *csrfix.Graph, _ csrfix.Query, _ perf.Result) error {
 				name := map[string]string{"serial": "Betweenness", "parallel": "BetweennessParallel", "weighted": "WeightedBetweenness"}[form]
@@ -395,7 +395,7 @@ func distanceKernel(harmonic bool) func(perf.Params) (csrfix.Kernel, error) {
 				} else {
 					out, err = centrality.ClosenessCtx(ctx, g.C)
 				}
-				return perf.Result{Count: int64(len(out)), Digest: floatsDigest(out)}, err
+				return perf.Result{Count: int64(len(g.Live)), Digest: floatsDigest(out)}, err
 			},
 			Check: func(_ context.Context, g *csrfix.Graph, _ csrfix.Query, _ perf.Result) error {
 				g.SetResult(name, out)
@@ -519,6 +519,7 @@ func spectralKernel(katz bool) func(perf.Params) (csrfix.Kernel, error) {
 		}
 		var out []float64
 		return csrfix.Kernel{
+			Views: csrfix.ViewSym.If(!katz),
 			Run: func(ctx context.Context, g *csrfix.Graph, _ csrfix.Query) (perf.Result, error) {
 				var it int
 				var err error
@@ -532,7 +533,7 @@ func spectralKernel(katz bool) func(perf.Params) (csrfix.Kernel, error) {
 					o.Tolerance = tol
 					out, it, err = centrality.EigenvectorCtx(ctx, g.Sym(), o)
 				}
-				return perf.Result{Count: int64(len(out)), Digest: csrfix.Fold(floatsDigest(out), uint64(it))}, err //nolint:gosec // G115: it >= 0
+				return perf.Result{Count: int64(len(g.Live)), Digest: csrfix.Fold(floatsDigest(out), uint64(it))}, err //nolint:gosec // G115: it >= 0
 			},
 			Check: func(_ context.Context, g *csrfix.Graph, _ csrfix.Query, _ perf.Result) error {
 				g.SetResult(name, out)
@@ -572,6 +573,7 @@ func communityKernel(leiden bool) func(perf.Params) (csrfix.Kernel, error) {
 			name = "Leiden"
 		}
 		return csrfix.Kernel{
+			Views: csrfix.ViewSym,
 			Run: func(ctx context.Context, g *csrfix.Graph, _ csrfix.Query) (perf.Result, error) {
 				var err error
 				if leiden {

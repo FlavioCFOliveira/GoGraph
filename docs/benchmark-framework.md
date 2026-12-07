@@ -303,7 +303,7 @@ go test ./cmd/gograph-bench -run TestCatalogueFresh -update
 | Task | Unit | Parameters | Packages |
 |---|---|---|---|
 | `APSP` | pair | impl: string = dijkstra, workers: int = 4, graph: string = apsp | search, graph/csr |
-| `AStar` | hop | graph: string = grid | search, graph/csr |
+| `AStar` | query | graph: string = grid | search, graph/csr |
 | `AdjAddEdges` | arc | batch: int = 64 | graph, graph/adjlist |
 | `AdjNeighbours` | arc |  | graph, graph/adjlist |
 | `AnalyticsGraph` | arc | gen: string = rmat, name: string, nodes: int = 0, degree: int = 8 | graph/csr, internal/shapegen |
@@ -315,8 +315,8 @@ go test ./cmd/gograph-bench -run TestCatalogueFresh -update
 | `BellmanFord` | node | graph: string = negdag | search, graph/csr |
 | `Betweenness` | node | graph: string = rmat | search/centrality, graph/csr |
 | `BetweennessParallel` | node | workers: int = 4, graph: string = rmat | search/centrality, graph/csr |
-| `BiBFS` | hop | graph: string = rmat | search, graph/csr |
-| `BidirectionalDijkstra` | hop | graph: string = rmat | search, graph/csr |
+| `BiBFS` | query | graph: string = rmat | search, graph/csr |
+| `BidirectionalDijkstra` | query | graph: string = rmat | search, graph/csr |
 | `BoltRoundTrip` | row | transport: string = sim, query: string = MATCH (n:N) WHERE n.v < 64 RETURN n.v AS v, n.name AS name, n.v * 0.5 AS half | bolt/server, bolt/proto, bolt/packstream |
 | `BoltServer` | node | nodes: int = 0 | bolt/server, cypher, graph/lpg |
 | `BulkImport` | record |  | store/bulkimport |
@@ -337,14 +337,14 @@ go test ./cmd/gograph-bench -run TestCatalogueFresh -update
 | `CountTriangles` | triangle | graph: string = simple | search, graph/csr |
 | `CountTrianglesParallel` | triangle | workers: int = 4, graph: string = simple | search, graph/csr |
 | `CypherEngine` | node | plancache: string = warm, csrpaircache: string = on, target: string = store | cypher, bench/perf/fixture, store |
-| `CypherExplain` | plan |  | cypher, cypher/explain, cypher/ir |
+| `CypherExplain` | plan | golden: string = bench/perf/scripts/execution/builtins.golden | cypher, cypher/explain, cypher/ir |
 | `CypherExplicitTx` | tx | stmt: string (required), n: int = 2, dir: string = bench/cypher_ldbc/queries | cypher, cypher/exec, graph/lpg, graph/mvcc |
 | `CypherFunction` | rows | fn: string (required), n: int = 1000, golden: string = bench/perf/scripts/execution/builtins.golden | cypher, cypher/funcs |
 | `CypherMixed` | op | op: string (required), reads: int = 9 | cypher, cypher/exec, graph/lpg, graph/mvcc, store/txn, store/wal, store/checkpoint |
-| `CypherMixedEngine` | block | dir: string = bench/cypher_ldbc/queries, files: string = ic2,ic3,ic4,ic7,ic9,ic10,ic11,ic14, golden: string = bench/perf/scripts/mixed/loadtest.golden, blocks: int = 1024 | cypher, store |
+| `CypherMixedEngine` | block | dir: string = bench/perf/scripts/execution/ldbc, files: string = ic1,ic11,ic13,ic14, golden: string = bench/perf/scripts/mixed/loadtest.golden, blocks: int = 1024 | cypher, store |
 | `CypherProcedure` | rows | proc: string (required), golden: string = bench/perf/scripts/execution/builtins.golden | cypher, cypher/procs |
-| `CypherProfile` | plan |  | cypher, cypher/exec, cypher/explain |
-| `CypherQueries` | query | dir: string = bench/cypher_ldbc/queries, files: string = ic1,ic2,ic3,ic4,ic7,ic9,ic10,ic11,ic14, golden: string = bench/perf/scripts/execution/ldbc-read.golden, reps: int = 10, width: int = 0 | bench/perf/feed |
+| `CypherProfile` | plan | golden: string = bench/perf/scripts/execution/builtins.golden | cypher, cypher/exec, cypher/explain |
+| `CypherQueries` | query | dir: string = bench/perf/scripts/execution/ldbc, files: string = ic1,ic11,ic13,ic14, golden: string = bench/perf/scripts/execution/ldbc-read.golden, reps: int = 10, width: int = 0 | bench/perf/feed |
 | `CypherQuery` | rows |  | cypher, cypher/exec, cypher/expr, graph/lpg, graph/index |
 | `CypherQueryCold` | rows |  | cypher, cypher/exec, cypher/expr, graph/lpg, graph/index |
 | `CypherVerifyWrites` | check |  | cypher |
@@ -356,9 +356,8 @@ go test ./cmd/gograph-bench -run TestCatalogueFresh -update
 | `DiskBytes` | byte |  | store/csrfile |
 | `DiskUsage` | probe |  | store |
 | `EdgeCreate` | edge | keys: string = disjoint | graph/lpg, graph/mvcc |
-| `EdmondsKarp` | flow | graph: string = flow | search/flow |
+| `EdmondsKarp` | query | graph: string = flow | search/flow |
 | `Eigenvector` | node | tolerance: float = 1e-6, graph: string = simple | search/centrality, graph/csr |
-| `ExplainLogical` | stmt |  | cypher, cypher/parser, cypher/sema, cypher/ir |
 | `ExternBFS` | node |  | search/extern, store/csrfile |
 | `ExternPageRank` | node | tolerance: float = 1e-6 | search/extern, store/csrfile, search/centrality |
 | `FluentQuery` | rows | shape: string (required) | graph/query, graph/csr, graph/lpg |
@@ -391,14 +390,14 @@ go test ./cmd/gograph-bench -run TestCatalogueFresh -update
 | `MVCCChurn` | write | n: int = 256 | graph/lpg, graph/mvcc |
 | `MVCCOpen` | node | hot: int = 4, schema: bool = false | graph/lpg, graph/lpg/schema |
 | `MVCCVerify` | check |  | graph/lpg, graph/mvcc |
-| `MaxFlow` | flow | graph: string = flow | search/flow |
+| `MaxFlow` | query | graph: string = flow | search/flow |
 | `MetricsBackend` | backend |  | metrics, internal/metrics, internal/metrics/prometheus |
 | `MetricsCheck` | execution | counters: string (required), task: string (required) | metrics, internal/metrics, internal/metrics/prometheus |
 | `MetricsEmitFixture` | fixture |  | bench/contention, metrics, internal/metrics, internal/metrics/prometheus |
 | `MetricsEmitOp` | ops |  | bench/contention, metrics, internal/metrics, internal/metrics/prometheus |
 | `MetricsMark` | mark | counters: string (required), task: string (required) | metrics, internal/metrics, internal/metrics/prometheus |
 | `MetricsScrape` | scrape |  | metrics, internal/metrics, internal/metrics/prometheus |
-| `MinCostMaxFlow` | flow | graph: string = flow | search/flow |
+| `MinCostMaxFlow` | query | graph: string = flow | search/flow |
 | `Modularity` | node | algorithm: string = leiden, graph: string = cliques | search/community, graph/csr |
 | `NodeCreate` | node | keys: string = disjoint | graph/lpg, graph/mvcc |
 | `PackStreamDecode` | value | values: int = 0 | bolt/packstream |
@@ -408,7 +407,7 @@ go test ./cmd/gograph-bench -run TestCatalogueFresh -update
 | `Parse` | stmt |  | cypher/parser, cypher/parser/gen, cypher/ast |
 | `PathsGraph` | arc | gen: string = rmat, name: string, nodes: int = 0, degree: int = 8 | graph/csr, internal/shapegen |
 | `PathsSources` | feed | width: int = 0 | bench/perf/feed |
-| `PersonalisedPushPageRank` | node | epsilon: float = 1e-6, graph: string = rmat | search/centrality, graph/csr |
+| `PersonalisedPushPageRank` | query | epsilon: float = 1e-6, graph: string = rmat | search/centrality, graph/csr |
 | `PlannerQError` | query | dir: string = bench/perf/scripts/quality/qerror, queries: string = qe1,qe2,qe3,qe4,qe5,qe6,qe7,qe8,qe9,qe10 | cypher |
 | `PrepareCold` | stmt |  | cypher, cypher/parser, cypher/sema, cypher/ir |
 | `PrepareWarm` | stmt |  | cypher, cypher/parser, cypher/sema, cypher/ir |
@@ -417,7 +416,7 @@ go test ./cmd/gograph-bench -run TestCatalogueFresh -update
 | `PropSet` | write | keys: string = disjoint | graph/lpg, graph/mvcc |
 | `ProtoChunk` | message | values: int = 0, big: int = 1 | bolt/proto |
 | `ProtoDechunk` | message | values: int = 0, big: int = 1 | bolt/proto |
-| `PushRelabelMaxFlow` | flow | graph: string = flow | search/flow |
+| `PushRelabelMaxFlow` | query | graph: string = flow | search/flow |
 | `QualityGraph` | arc | gen: string = cliques, name: string, k: int = 4, size: int = 16, pin: int = 50, pout: int = 2, n: int = 300, mu: int = 20, nodes: int = 0, degree: int = 8 | internal/shapegen, graph/csr |
 | `QualityReport` | view |  | bench/perf/report |
 | `Recovery` | op |  | store/recovery, store/wal, store/snapshot |

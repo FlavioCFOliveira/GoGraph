@@ -13,9 +13,8 @@
 //     cypher/ast).
 //   - Sema — sema.Analyse, sema.MapToBolt and sema.CollectParamNames on an AST
 //     parsed once when the corpus state opens (cypher/sema).
-//   - ExplainLogical — Engine.ExplainLogical: parse, sema and the cypher/ir
-//     plan, rendered without execution, with the plan cache as it is.
-//   - PrepareWarm — the same call with the statement's plan guaranteed cached:
+//   - PrepareWarm — Engine.ExplainLogical (parse, sema and the cypher/ir plan,
+//     rendered without execution) with the statement's plan guaranteed cached:
 //     the corpus is compiled once, unmeasured, before the first warm execution
 //     after a cold one.
 //   - PrepareCold — the same call after Engine.ClearPlanCache in the
@@ -23,8 +22,13 @@
 //     (perf.TaskType): Bind rejects it inside a parallel block, where a worker
 //     would clear the cache under the others.
 //
+// Every planning stage fixes the plan-cache state it measures. An
+// ExplainLogical stage "with the plan cache as it is" was removed (rmp #3277,
+// R2): it ran the PrepareWarm/PrepareCold call cold in its first round and
+// mostly warm afterwards, so its number depended on what ran before it.
+//
 // The exported API reaches statement preparation only through
-// Engine.ExplainLogical, so the three planning stages include the rendering
+// Engine.ExplainLogical, so the two planning stages include the rendering
 // of the logical plan; the unexported compile path that
 // cypher/prepare_lab_bench_test.go measures is not reachable from here.
 //
@@ -348,7 +352,7 @@ type stage struct {
 }
 
 // Register declares the front-end task types in reg: FrontendCorpus, Parse,
-// Sema, ExplainLogical, PrepareWarm and PrepareCold.
+// Sema, PrepareWarm and PrepareCold.
 func Register(reg *perf.Registry) error {
 	key := perf.NewStateKey[*corpusState]("frontend.corpus")
 	type planOut struct {
@@ -393,7 +397,6 @@ func Register(reg *perf.Registry) error {
 				o := v.(semaOut) //nolint:forcetypeassert // set by measure
 				return renderSema(o.errs, o.bolt, o.names)
 			}},
-		{name: "ExplainLogical", unit: "stmt", pkgs: planPkgs, golden: stagePlan, measure: plan, render: renderPlanOut},
 		{name: "PrepareWarm", unit: "stmt", pkgs: planPkgs, golden: stagePlan, measure: plan, render: renderPlanOut,
 			setup: (*corpusState).prime},
 		{name: "PrepareCold", unit: "stmt", pkgs: planPkgs, golden: stagePlan, measure: plan, render: renderPlanOut, serial: true,

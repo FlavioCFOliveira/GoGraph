@@ -158,7 +158,7 @@ func (f *family) modularityTask() *perf.TaskType {
 					lpa = labelPropagationOptions(seed)
 					fx, err = f.get(rc, name)
 					if err == nil {
-						fx.g.Sym() // build the undirected view outside the measured region
+						fx.g.Prepare(csrfix.ViewSym) // build the undirected view outside the measured region
 					}
 					return err
 				},
@@ -294,7 +294,7 @@ func (f *family) pageRankErrorTask() *perf.TaskType {
 					if fx, err = f.get(rc, name); err != nil {
 						return err
 					}
-					fx.view()
+					fx.g.Prepare(csrfix.ViewSym.If(!fx.directed)) // build the undirected view outside the measured region
 					opts = centrality.PageRankOptions{Damping: damping, Tolerance: tol, MaxIterations: 100}
 					if fx.ga != nil {
 						opts, err = fx.ga.pageRankOptions()

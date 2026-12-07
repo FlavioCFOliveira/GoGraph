@@ -5,6 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
+	"strings"
+	"sync"
 
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf"
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf/feed"
@@ -13,14 +16,96 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 )
 
-// Defaults of the read family: the LDBC-shaped query directory, the read
-// queries (ic12 and ic13 are CREATE and MERGE: they belong to CypherWrite),
-// and the golden file of their results.
+// Defaults of the read and write families.
+//
+// The read queries are the LDBC SNB Interactive complex reads the bench LDBC
+// fixture (bench/perf/fixture: Person{name, age, active}, City, Company;
+// KNOWS, IS_LOCATED_IN, WORK_AT) can express: IC1, IC11, IC13 and IC14, each
+// adapted from ldbc_snb_interactive_v1_impls (commit 11db98cc) as its file's
+// header states. The other ten IC queries read Message, Post, Comment, Tag,
+// Forum, Country or University, which the fixture does not hold.
+//
+// DefaultQueryDir holds the write statements CypherWrite runs (ic5, ic6, ic8,
+// ic12, ic13: CREATE and MERGE).
 const (
-	DefaultQueryDir    = "bench/cypher_ldbc/queries"
-	DefaultReadQueries = "ic1,ic2,ic3,ic4,ic7,ic9,ic10,ic11,ic14"
-	DefaultReadGolden  = "bench/perf/scripts/execution/ldbc-read.golden"
+	DefaultQueryDir     = "bench/cypher_ldbc/queries"
+	DefaultReadQueryDir = "bench/perf/scripts/execution/ldbc"
+	DefaultReadQueries  = "ic1,ic11,ic13,ic14"
+	DefaultReadGolden   = "bench/perf/scripts/execution/ldbc-read.golden"
 )
+
+// Parameters of the read queries, drawn per execution as one tuple of the
+// parameter feed (paramBounds) and bound by readParams:
+//
+//   - $person: the name of person t[0], the start of every query;
+//   - $person2: the name of another person (t[1] picks among the others), the
+//     target of IC13 and IC14;
+//   - $age: 18 + t[2], an age the fixture draws (18..80), IC1's friend filter;
+//   - $year: 1990 + t[3], a WORK_AT.workFrom year the fixture draws
+//     (1990..2024), IC11's bound.
+//
+// The golden files key every result by query and tuple (goldenName).
+const (
+	ldbcMinAge     = 18
+	ldbcAges       = 63
+	ldbcMinYear    = 1990
+	ldbcYears      = 35
+	maxGoldenReps  = 10 // golden entries cover the first maxGoldenReps passes of the feed
+	readParamCount = 4
+)
+
+// paramBounds returns the parameter feed's bounds for a fixture of persons
+// Person nodes (persons >= 2).
+func paramBounds(persons int64) []int64 {
+	return []int64{persons, persons - 1, ldbcAges, ldbcYears}
+}
+
+// readParams binds a drawn tuple to the read queries' parameters. The second
+// person is t[1] when it is below t[0] and t[1]+1 otherwise, so it is never
+// the first: IC13's shortestPath needs two distinct endpoints.
+func readParams(t []int64) map[string]expr.Value {
+	second := t[1]
+	if second >= t[0] {
+		second++
+	}
+	return map[string]expr.Value{
+		"person":  expr.StringValue("person-" + strconv.FormatInt(t[0], 10)),
+		"person2": expr.StringValue("person-" + strconv.FormatInt(second, 10)),
+		"age":     expr.IntegerValue(ldbcMinAge + t[2]),
+		"year":    expr.IntegerValue(ldbcMinYear + t[3]),
+	}
+}
+
+// goldenName is the golden-file name of query name run with tuple t:
+// "<name>@<t0>.<t1>.<t2>.<t3>".
+func goldenName(name string, t []int64) string {
+	var b strings.Builder
+	b.WriteString(name)
+	sep := byte('@')
+	for _, v := range t {
+		b.WriteByte(sep)
+		b.WriteString(strconv.FormatInt(v, 10))
+		sep = '.'
+	}
+	return b.String()
+}
+
+// paramTuples returns the first n tuples of the parameter feed of a fixture of
+// persons Person nodes under seed: tuple i is the feed's item i whatever the
+// width that draws it, so this is what CypherQueries pairs with query item i.
+func paramTuples(seed uint64, persons int64, n int) ([][]int64, error) {
+	g, err := feed.NewParams(seed, paramBounds(persons), int64(n))
+	if err != nil {
+		return nil, err
+	}
+	out := make([][]int64, n)
+	for i := range out {
+		if out[i], err = g.Next(0); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
 
 // Packages exercised by the read family.
 var readPackages = []string{"cypher", "cypher/exec", "cypher/expr", "graph/lpg", "graph/index"}
@@ -33,23 +118,46 @@ var readPackages = []string{"cypher", "cypher/exec", "cypher/expr", "graph/lpg",
 type queryState struct {
 	q      *feed.List[feed.Query]
 	p      *feed.Gen[[]int64]
-	golden *goldenFile // nil: results are not checked
+	golden *goldenFile  // nil: results are not checked
+	base   []feed.Query // the distinct queries, in feed order
+	first  []int64      // the feed's first tuple, for priming
+
+	prime    sync.Once
+	primeErr error
+}
+
+// primePlans compiles every query into e's plan cache once per state
+// (Engine.ExplainLogical parses, analyses and plans through the cache), so
+// the plan tasks measure a warm cache from their first execution. It runs in
+// Setup, unmeasured; concurrent callers wait for the first.
+func (s *queryState) primePlans(_ context.Context, e *cypher.Engine) error {
+	s.prime.Do(func() {
+		params := readParams(s.first)
+		for _, q := range s.base {
+			if _, err := e.ExplainLogical(q.Text, params); err != nil {
+				s.primeErr = fmt.Errorf("execution: prime %s.cypher: %w", q.Name, err)
+				return
+			}
+		}
+	})
+	return s.primeErr
 }
 
 // Close implements io.Closer; the feeds hold no resource.
 func (*queryState) Close() error { return nil }
 
-// next returns worker w's next query and its parameters ($p0).
-func (s *queryState) next(w int) (feed.Query, map[string]expr.Value, error) {
+// next returns worker w's next query, its bound parameters and the drawn
+// tuple they were bound from (readParams).
+func (s *queryState) next(w int) (feed.Query, map[string]expr.Value, []int64, error) {
 	q, err := s.q.Next(w)
 	if err != nil {
-		return q, nil, err
+		return q, nil, nil, err
 	}
-	p, err := s.p.Next(w)
+	t, err := s.p.Next(w)
 	if err != nil {
-		return q, nil, err
+		return q, nil, nil, err
 	}
-	return q, map[string]expr.Value{"p0": expr.IntegerValue(p[0])}, nil
+	return q, readParams(t), t, nil
 }
 
 // readRows runs a read query and consumes every row, returning the row count
@@ -176,7 +284,7 @@ func registerRead(reg *perf.Registry, k keys) error {
 		reg.Register(&perf.TaskType{
 			Name: "CypherQueries", Unit: "query", Packages: []string{"bench/perf/feed"},
 			Params: []perf.ParamSpec{
-				{Name: "dir", Kind: perf.KindString, Default: DefaultQueryDir, Doc: "query directory (relative to the module root)"},
+				{Name: "dir", Kind: perf.KindString, Default: DefaultReadQueryDir, Doc: "query directory (relative to the module root)"},
 				{Name: "files", Kind: perf.KindString, Default: DefaultReadQueries, Doc: "comma-separated query names, without .cypher"},
 				{Name: "golden", Kind: perf.KindString, Default: DefaultReadGolden, Doc: "golden results; empty: unchecked"},
 				{Name: "reps", Kind: perf.KindInt, Default: "10", Doc: "executions of every query per pass"},
@@ -206,6 +314,7 @@ func newQueryTask(k keys, cold bool) perf.Task {
 		qs  *queryState
 		r   renderer
 		q   feed.Query
+		t   []int64
 		ran bool
 	)
 	return &task{
@@ -232,7 +341,7 @@ func newQueryTask(k keys, cold bool) perf.Task {
 		do: func(ctx context.Context, _ *perf.RunContext, w perf.Worker) (perf.Result, error) {
 			var params map[string]expr.Value
 			var err error
-			if q, params, err = qs.next(w.Index); err != nil {
+			if q, params, t, err = qs.next(w.Index); err != nil {
 				return perf.Result{}, err
 			}
 			got, err := readRows(ctx, s.eng, &r, q.Text, params)
@@ -247,7 +356,8 @@ func newQueryTask(k keys, cold bool) perf.Task {
 				return nil
 			}
 			ran = false
-			return qs.golden.check(s.fix.Spec().Key(), q.Name, q.Name+".cypher", golden{Rows: res.Count, Digest: res.Digest})
+			name := goldenName(q.Name, t)
+			return qs.golden.check(s.fix.Spec().Key(), name, q.Name+".cypher "+name, golden{Rows: res.Count, Digest: res.Digest})
 		},
 	}
 }
@@ -277,9 +387,15 @@ func openQueries(rc *perf.RunContext, k keys, dir, files, gpath string, reps int
 	if err != nil {
 		return nil, err
 	}
-	if qs.p, err = feed.NewParams(seed, []int64{int64(s.fix.Spec().Nodes)}, int64(len(all))); err != nil {
+	persons := int64(s.fix.Spec().Nodes)
+	if qs.p, err = feed.NewParams(seed, paramBounds(persons), int64(len(all))); err != nil {
 		return nil, err
 	}
+	first, err := paramTuples(seed, persons, 1)
+	if err != nil {
+		return nil, err
+	}
+	qs.base, qs.first = base, first[0]
 	if err := k.queries.Put(rc, qs); err != nil {
 		return nil, err
 	}

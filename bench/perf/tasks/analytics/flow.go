@@ -223,7 +223,7 @@ func flowKernel(algo string) func(perf.Params) (csrfix.Kernel, error) {
 				default:
 					got, gotCost, err = flow.MinCostMaxFlowCtx(ctx, cnet, fc.src, fc.sink)
 				}
-				return perf.Result{Count: int64(got), Digest: csrfix.Fold(csrfix.Fold(0, uint64(got)), uint64(gotCost))}, err //nolint:gosec // G115: flow, cost >= 0
+				return perf.Result{Count: 1, Digest: csrfix.Fold(csrfix.Fold(0, uint64(got)), uint64(gotCost))}, err //nolint:gosec // G115: flow, cost >= 0
 			},
 			Check: func(_ context.Context, g *csrfix.Graph, _ csrfix.Query, _ perf.Result) error {
 				type ref struct{ flow, cut, mcFlow, mcCost int }

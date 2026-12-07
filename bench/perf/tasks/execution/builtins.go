@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf"
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/feed"
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
@@ -65,18 +66,19 @@ func functionQuery(name string, n int64, seed uint64) (string, map[string]expr.V
 }
 
 // fluentShape returns a FluentQuery shape: its graph/query predicates and the
-// Cypher statement it is equivalent to.
+// Cypher statement it is equivalent to. The shapes are named for what they
+// read; none is an LDBC query.
 func fluentShape(name string) ([]query.Predicate[string, float64], string, error) {
 	switch name {
-	case "ic2":
+	case "person-label":
 		return []query.Predicate[string, float64]{query.WithLabel[string, float64]("Person")}, "MATCH (n:Person) RETURN n", nil
-	case "ic7":
+	case "city-label":
 		return []query.Predicate[string, float64]{query.WithLabel[string, float64]("City")}, "MATCH (n:City) RETURN n", nil
-	case "ic11":
+	case "active-property":
 		return []query.Predicate[string, float64]{query.WithProperty[string, float64]("active", lpg.BoolValue(true))},
 			"MATCH (n) WHERE n.active = true RETURN n", nil
 	}
-	return nil, "", fmt.Errorf("%w: fluent shape %q; known: ic2, ic7, ic11", perf.ErrInvalidValue, name)
+	return nil, "", fmt.Errorf("%w: fluent shape %q; known: person-label, city-label, active-property", perf.ErrInvalidValue, name)
 }
 
 // stripTimes removes the wall-clock fields ("time=…") of a PROFILE rendering,
@@ -134,14 +136,33 @@ func (s *engineState) fluentExpected(ctx context.Context, shape, text string) (g
 	return g, nil
 }
 
-// planTask builds CypherExplain and CypherProfile: the next query of the
-// CypherQueries feed, rendered by render; the digest is the rendering's.
-func planTask(k keys, render func(context.Context, *cypher.Engine, string, map[string]expr.Value) (string, error)) func(perf.Params) (perf.Task, error) {
-	return func(perf.Params) (perf.Task, error) {
-		var s *engineState
-		var qs *queryState
+// planTask builds CypherExplain and CypherProfile (stage "explain" or
+// "profile"): the next query of the CypherQueries feed, rendered by render;
+// the digest is the rendering's, checked in Teardown against the golden file
+// at gpath under "<stage>/<query>@<tuple>".
+//
+// The plan cache is warm by construction: Setup compiles every query of the
+// feed once per run state (unmeasured, primePlans) before the first measured
+// execution, so no execution pays a parse and plan that another is spared
+// (rmp #3277, R2). A cold compile is what CypherQueryCold and the front-end
+// family's PrepareCold measure.
+func planTask(k keys, stage string, render func(context.Context, *cypher.Engine, string, map[string]expr.Value) (string, error)) func(perf.Params) (perf.Task, error) {
+	return func(p perf.Params) (perf.Task, error) {
+		gpath, err := p.Str("golden")
+		if err != nil {
+			return nil, err
+		}
+		var (
+			s    *engineState
+			qs   *queryState
+			gf   *goldenFile
+			q    feed.Query
+			t    []int64
+			text string
+			ran  bool
+		)
 		return &task{
-			setup: func(_ context.Context, rc *perf.RunContext) error {
+			setup: func(ctx context.Context, rc *perf.RunContext) error {
 				var err error
 				if s, err = k.state(rc); err != nil {
 					return err
@@ -150,18 +171,31 @@ func planTask(k keys, render func(context.Context, *cypher.Engine, string, map[s
 				if qs, ok = k.queries.Get(rc); !ok {
 					return errors.New("execution: plan task before CypherQueries")
 				}
-				return nil
+				if gf, err = s.goldenFile(gpath); err != nil {
+					return err
+				}
+				ran = false
+				return qs.primePlans(ctx, s.eng)
 			},
 			do: func(ctx context.Context, _ *perf.RunContext, w perf.Worker) (perf.Result, error) {
-				q, params, err := qs.next(w.Index)
-				if err != nil {
+				var params map[string]expr.Value
+				var err error
+				if q, params, t, err = qs.next(w.Index); err != nil {
 					return perf.Result{}, err
 				}
-				text, err := render(ctx, s.eng, q.Text, params)
-				if err != nil {
+				if text, err = render(ctx, s.eng, q.Text, params); err != nil {
 					return perf.Result{}, fmt.Errorf("execution: %s.cypher: %w", q.Name, err)
 				}
+				ran = true
 				return perf.Result{Count: 1, Digest: hashBytes([]byte(text))}, nil
+			},
+			teardown: func(_ context.Context, _ *perf.RunContext, res perf.Result) error {
+				if !ran {
+					return nil
+				}
+				ran = false
+				name := stage + "/" + goldenName(q.Name, t)
+				return gf.check(s.fix.Spec().Key(), name, name, golden{Rows: int64(strings.Count(text, "\n") + 1), Digest: res.Digest})
 			},
 		}, nil
 	}
@@ -218,13 +252,15 @@ func registerBuiltins(reg *perf.Registry, k keys) error {
 	return errors.Join(
 		reg.Register(&perf.TaskType{
 			Name: "CypherExplain", Unit: "plan", Packages: []string{"cypher", "cypher/explain", "cypher/ir"},
-			New: planTask(k, func(_ context.Context, e *cypher.Engine, q string, p map[string]expr.Value) (string, error) {
+			Params: []perf.ParamSpec{goldenParam},
+			New: planTask(k, "explain", func(_ context.Context, e *cypher.Engine, q string, p map[string]expr.Value) (string, error) {
 				return e.ExplainLogical(q, p)
 			}),
 		}),
 		reg.Register(&perf.TaskType{
 			Name: "CypherProfile", Unit: "plan", Packages: []string{"cypher", "cypher/exec", "cypher/explain"},
-			New: planTask(k, func(ctx context.Context, e *cypher.Engine, q string, p map[string]expr.Value) (string, error) {
+			Params: []perf.ParamSpec{goldenParam},
+			New: planTask(k, "profile", func(ctx context.Context, e *cypher.Engine, q string, p map[string]expr.Value) (string, error) {
 				s, err := e.Profile(ctx, q, p)
 				return stripTimes(s), err
 			}),
@@ -282,7 +318,7 @@ func registerBuiltins(reg *perf.Registry, k keys) error {
 		})),
 		reg.Register(withCheck(&perf.TaskType{
 			Name: "FluentQuery", Unit: "rows", Packages: []string{"graph/query", "graph/csr", "graph/lpg"},
-			Params: []perf.ParamSpec{{Name: "shape", Kind: perf.KindString, Required: true, Doc: "ic2, ic7 or ic11: the graph/query equivalent of that query"}},
+			Params: []perf.ParamSpec{{Name: "shape", Kind: perf.KindString, Required: true, Doc: "person-label, city-label or active-property"}},
 			New: func(p perf.Params) (perf.Task, error) {
 				shape, err := p.Str("shape")
 				if err != nil {

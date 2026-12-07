@@ -519,10 +519,8 @@ func (f *family) graphalyticsCheckTask() *perf.TaskType {
 					if fx.ga == nil {
 						return fmt.Errorf("quality: fixture %q is not a Graphalytics dataset", name)
 					}
-					fx.view() // build the undirected view outside the measured region
-					if alg == AlgoCDLP {
-						fx.g.Sym()
-					}
+					// Build the undirected view outside the measured region.
+					fx.g.Prepare(csrfix.ViewSym.If(!fx.directed || alg == AlgoCDLP))
 					return nil
 				},
 				do: func(ctx context.Context, _ *perf.RunContext, _ perf.Worker) (perf.Result, error) {

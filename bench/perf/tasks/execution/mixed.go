@@ -16,15 +16,18 @@ import (
 
 // Defaults of the mixed read-write load test (rmp #3256).
 //
-// The read set is the read family's without ic1: ic1 is MATCH (n) RETURN n,
-// which matches every node, so no node-creating write could run beside it and
-// leave its golden result valid. Every other read matches a label (Person,
-// City, Company) or active = true, which the mixed writes never set.
+// The read set is the read family's (DefaultReadQueries): every read starts
+// from a Person and follows KNOWS, IS_LOCATED_IN or WORK_AT, none of which the
+// mixed writes (BenchMix nodes, BENCH_MIX relationships) create, so the writes
+// beside them leave their golden results valid. A read's parameters are one of
+// mixedParamPool tuples of the read parameter feed, chosen by its read index,
+// so the golden file holds every (query, tuple) a level can run.
 const (
-	DefaultMixedQueries = "ic2,ic3,ic4,ic7,ic9,ic10,ic11,ic14"
+	DefaultMixedQueries = DefaultReadQueries
 	DefaultMixedGolden  = "bench/perf/scripts/mixed/loadtest.golden"
 	DefaultMixedBlocks  = 1024
 	DefaultMixedReads   = 9
+	mixedParamPool      = 8
 )
 
 // mixedWrite creates one node under a label no read query matches, keyed by
@@ -51,7 +54,9 @@ type mixedState struct {
 	g       *lpg.Graph[string, float64]
 	scope   string // fixture key: the golden scope
 	queries []feed.Query
-	golden  *goldenFile // nil: reads are not checked
+	params  [][]int64               // the read parameter tuples, mixedParamPool of them
+	bound   []map[string]expr.Value // params bound once (readParams); read-only, shared by every worker
+	golden  *goldenFile             // nil: reads are not checked
 	seed    uint64
 	blocks  int64
 
@@ -172,9 +177,16 @@ func registerMixed(reg *perf.Registry, k keys) error {
 			if err != nil {
 				return perf.Result{}, err
 			}
+			params, err := paramTuples(seed, int64(db.Spec().Nodes), mixedParamPool)
+			if err != nil {
+				return perf.Result{}, err
+			}
 			s := &mixedState{
 				eng: cypher.NewEngineWithOptions(o.Graph(), cypher.EngineOptions{Store: o.Store()}),
-				g:   o.Graph(), scope: db.Spec().Key(), queries: qs, seed: seed, blocks: blocks,
+				g:   o.Graph(), scope: db.Spec().Key(), queries: qs, params: params, seed: seed, blocks: blocks,
+			}
+			for _, t := range params {
+				s.bound = append(s.bound, readParams(t))
 			}
 			if gpath != "" {
 				if s.golden, err = readGolden(gpath); err != nil {
@@ -201,6 +213,7 @@ func registerMixed(reg *perf.Registry, k keys) error {
 			s   *mixedState
 			r   renderer
 			q   feed.Query
+			tup []int64
 			ran bool
 		)
 		params := map[string]expr.Value{"k": expr.IntegerValue(0)}
@@ -243,9 +256,9 @@ func registerMixed(reg *perf.Registry, k keys) error {
 			if b >= s.blocks {
 				return perf.Result{}, perf.ErrExhausted
 			}
-			q = s.pickQuery(i)
+			q, tup = s.pickQuery(i), s.params[i%mixedParamPool]
 			var err error
-			if got, err = readRows(ctx, s.eng, &r, q.Text, nil); err != nil {
+			if got, err = readRows(ctx, s.eng, &r, q.Text, s.bound[i%mixedParamPool]); err != nil {
 				return perf.Result{}, fmt.Errorf("execution: %s.cypher: %w", q.Name, err)
 			}
 			ran = true
@@ -258,7 +271,8 @@ func registerMixed(reg *perf.Registry, k keys) error {
 				return nil
 			}
 			ran = false
-			return s.golden.check(s.scope, q.Name, q.Name+".cypher", got)
+			name := goldenName(q.Name, tup)
+			return s.golden.check(s.scope, name, q.Name+".cypher "+name, got)
 		}
 		return t, nil
 	}
@@ -266,8 +280,8 @@ func registerMixed(reg *perf.Registry, k keys) error {
 		reg.Register(withCheck(&perf.TaskType{
 			Name: "CypherMixedEngine", Unit: "block", Packages: []string{"cypher", "store"},
 			Params: []perf.ParamSpec{
-				{Name: "dir", Kind: perf.KindString, Default: DefaultQueryDir, Doc: "query directory (relative to the module root)"},
-				{Name: "files", Kind: perf.KindString, Default: DefaultMixedQueries, Doc: "comma-separated read query names, without .cypher (no unlabelled full scan: writes add nodes)"},
+				{Name: "dir", Kind: perf.KindString, Default: DefaultReadQueryDir, Doc: "query directory (relative to the module root)"},
+				{Name: "files", Kind: perf.KindString, Default: DefaultMixedQueries, Doc: "comma-separated read query names, without .cypher (none may match what the writes create)"},
 				{Name: "golden", Kind: perf.KindString, Default: DefaultMixedGolden, Doc: "golden read results; empty: unchecked"},
 				{Name: "blocks", Kind: perf.KindInt, Default: "1024", Doc: "blocks per level (each: reads, then one write); at least the widest level"},
 			},

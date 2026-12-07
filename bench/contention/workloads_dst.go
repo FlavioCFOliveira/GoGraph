@@ -9,7 +9,6 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/internal/clock"
 	"github.com/FlavioCFOliveira/GoGraph/internal/sim"
 	"github.com/FlavioCFOliveira/GoGraph/store"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
@@ -98,7 +97,7 @@ func dstConcurrentWorkload() Workload {
 		// the whole ladder unaffordable.
 		Ops: 2000,
 		Setup: func(_ string) (Op, func() error, error) {
-			srv, err := sim.NewSimServer(sim.SimEngineForServer(), clock.Real(), sim.WithLogger(sim.DiscardLogger()))
+			srv, err := newSharedSimServer()
 			if err != nil {
 				return nil, nil, fmt.Errorf("new sim server: %w", err)
 			}

@@ -20,7 +20,7 @@ func TestVerificationCatchesCorruption(t *testing.T) {
 	defer s.Close()
 	tab := s.curTables()
 	for _, k := range []string{kindLabel, kindHash, kindBTree, kindBSI, kindCount, kindRelProp, kindStats} {
-		if _, err := s.build(k, tab); err != nil {
+		if _, err := s.build(k); err != nil {
 			t.Fatalf("build %s: %v", k, err)
 		}
 		if err := s.verify(k, tab); err != nil {
@@ -48,5 +48,59 @@ func TestVerificationCatchesCorruption(t *testing.T) {
 	s.stale.Store(true)
 	if err := s.verify(kindBTree, s.curTables()); !errors.Is(err, ErrVerify) {
 		t.Fatalf("btree verify after an unmaintained write: %v, want ErrVerify", err)
+	}
+}
+
+// TestBuildScansTheGraph: IndexBuild reads the graph, not the generator's
+// arrays or tables computed in Setup. After a node and a relationship are
+// added to the graph behind the fixture's back, every kind's build counts
+// them, and the hash index holds a value written to the graph after open
+// (rmp #3278, F8).
+func TestBuildScansTheGraph(t *testing.T) {
+	ctx := context.Background()
+	s, err := open(ctx, 256, 2, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	k0, _ := s.g.AdjList().Mapper().Resolve(s.ids[0]) // node 0 is an Item
+	if err := apply(ctx, s.g, func(wv lpg.WriteView[string, float64]) error {
+		h, err := wv.AddEdgeH("n1", "n2", 1)
+		if err != nil {
+			return err
+		}
+		return errors.Join(
+			wv.AddNode("extra"), wv.SetNodeLabel("extra", labelItem), wv.SetNodeProperty("extra", propV, lpg.Int64Value(5)),
+			wv.SetNodeProperty(k0, propV, lpg.Int64Value(s.card+9)),
+			wv.SetEdgeLabelByHandle("n1", "n2", h, relLink), wv.SetEdgePropertyByHandle("n1", "n2", h, propW, lpg.Int64Value(3)),
+		)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	extra, ok := s.g.AdjList().Mapper().Lookup("extra")
+	if !ok {
+		t.Fatal("extra not interned")
+	}
+	items := int64(0)
+	for _, it := range s.item {
+		if it {
+			items++
+		}
+	}
+	nodes, edges := int64(len(s.ids)), int64(len(s.edges))
+	for kind, want := range map[string]int64{
+		kindLabel: nodes + 1, kindHash: items + 1, kindBTree: items + 1, kindBSI: items + 1,
+		kindStats: items + 1, kindCount: edges + 1, kindRelProp: edges + 1,
+	} {
+		got, err := s.build(kind)
+		if err != nil {
+			t.Fatalf("build %s: %v", kind, err)
+		}
+		if got != want {
+			t.Errorf("build %s counted %d entries, want %d (the graph's)", kind, got, want)
+		}
+	}
+	if !s.hsh.Contains(5, extra) || !s.hsh.Contains(s.card+9, s.ids[0]) {
+		t.Error("the hash index lacks values written to the graph after open")
 	}
 }

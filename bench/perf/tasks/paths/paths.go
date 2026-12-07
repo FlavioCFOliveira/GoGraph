@@ -44,12 +44,12 @@ func Register(reg *perf.Registry) error {
 		f.Register(reg, csrfix.GenRMAT),
 		f.RegisterAlgo(reg, &csrfix.Algo{Name: "BFS", Unit: "node", Packages: pkgs, Graph: csrfix.GenRMAT, Sources: true, New: bfsKernel(false)}),
 		f.RegisterAlgo(reg, &csrfix.Algo{Name: "BFSDirectionOpt", Unit: "node", Packages: pkgs, Graph: csrfix.GenRMAT, Sources: true, New: bfsKernel(true)}),
-		f.RegisterAlgo(reg, &csrfix.Algo{Name: "BiBFS", Unit: "hop", Packages: pkgs, Graph: csrfix.GenRMAT, Sources: true, New: biBFSKernel}),
+		f.RegisterAlgo(reg, &csrfix.Algo{Name: "BiBFS", Unit: "query", Packages: pkgs, Graph: csrfix.GenRMAT, Sources: true, New: biBFSKernel}),
 		f.RegisterAlgo(reg, &csrfix.Algo{Name: "DFS", Unit: "node", Packages: pkgs, Graph: csrfix.GenRMAT, Sources: true, New: dfsKernel}),
 		f.RegisterAlgo(reg, &csrfix.Algo{Name: "Dijkstra", Unit: "node", Packages: pkgs, Graph: csrfix.GenRMAT, Sources: true, New: sssKernel(false)}),
 		f.RegisterAlgo(reg, &csrfix.Algo{Name: "BellmanFord", Unit: "node", Packages: pkgs, Graph: csrfix.GenNegDAG, Sources: true, New: sssKernel(true)}),
-		f.RegisterAlgo(reg, &csrfix.Algo{Name: "BidirectionalDijkstra", Unit: "hop", Packages: pkgs, Graph: csrfix.GenRMAT, Sources: true, New: pairKernel(false)}),
-		f.RegisterAlgo(reg, &csrfix.Algo{Name: "AStar", Unit: "hop", Packages: pkgs, Graph: csrfix.GenGrid, Sources: true, New: pairKernel(true)}),
+		f.RegisterAlgo(reg, &csrfix.Algo{Name: "BidirectionalDijkstra", Unit: "query", Packages: pkgs, Graph: csrfix.GenRMAT, Sources: true, New: pairKernel(false)}),
+		f.RegisterAlgo(reg, &csrfix.Algo{Name: "AStar", Unit: "query", Packages: pkgs, Graph: csrfix.GenGrid, Sources: true, New: pairKernel(true)}),
 		f.RegisterAlgo(reg, &csrfix.Algo{
 			Name: "YenK", Unit: "path", Packages: pkgs, Graph: csrfix.GenGrid, Sources: true, New: yenKernel,
 			Params: []perf.ParamSpec{
@@ -77,6 +77,7 @@ func bfsKernel(directionOpt bool) func(perf.Params) (csrfix.Kernel, error) {
 	return func(perf.Params) (csrfix.Kernel, error) {
 		var depth []int32
 		return csrfix.Kernel{
+			Views: csrfix.ViewSym.If(directionOpt),
 			Run: func(ctx context.Context, g *csrfix.Graph, q csrfix.Query) (perf.Result, error) {
 				if len(depth) != g.N {
 					depth = make([]int32, g.N)
@@ -146,15 +147,16 @@ func pathCost(a *csrfix.Adj, p []graph.NodeID) float64 {
 func biBFSKernel(perf.Params) (csrfix.Kernel, error) {
 	var path []graph.NodeID
 	return csrfix.Kernel{
+		Views: csrfix.ViewSym,
 		Run: func(ctx context.Context, g *csrfix.Graph, q csrfix.Query) (perf.Result, error) {
 			var err error
 			path, err = search.BiBFSCtx(ctx, g.Sym(), q.Src, q.Dst)
 			if errors.Is(err, search.ErrNoPath) {
 				path = nil
-				return perf.Result{Digest: pairDigest(q, math.MaxUint64)}, nil
+				return perf.Result{Count: 1, Digest: pairDigest(q, math.MaxUint64)}, nil
 			}
 			hops := int64(len(path) - 1)
-			return perf.Result{Count: hops, Digest: pairDigest(q, uint64(hops))}, err //nolint:gosec // G115: hops >= 0
+			return perf.Result{Count: 1, Digest: pairDigest(q, uint64(hops))}, err //nolint:gosec // G115: hops >= 0
 		},
 		Check: func(_ context.Context, g *csrfix.Graph, q csrfix.Query, res perf.Result) error {
 			d := g.RefSym().BFSDepths(q.Src)[q.Dst]
@@ -285,6 +287,7 @@ func pairKernel(astar bool) func(perf.Params) (csrfix.Kernel, error) {
 		var cost float64
 		var reached bool
 		return csrfix.Kernel{
+			Views: csrfix.ViewRev.If(!astar),
 			Run: func(ctx context.Context, g *csrfix.Graph, q csrfix.Query) (perf.Result, error) {
 				var err error
 				if astar {
@@ -306,9 +309,9 @@ func pairKernel(astar bool) func(perf.Params) (csrfix.Kernel, error) {
 				reached = true
 				if errors.Is(err, search.ErrNoPath) {
 					reached, path = false, nil
-					return perf.Result{Digest: pairDigest(q, math.MaxUint64)}, nil
+					return perf.Result{Count: 1, Digest: pairDigest(q, math.MaxUint64)}, nil
 				}
-				return perf.Result{Count: int64(len(path) - 1), Digest: pairDigest(q, math.Float64bits(cost))}, err
+				return perf.Result{Count: 1, Digest: pairDigest(q, math.Float64bits(cost))}, err
 			},
 			Check: func(_ context.Context, g *csrfix.Graph, q csrfix.Query, res perf.Result) error {
 				ref := g.RefAdj().Dijkstra(q.Src)[q.Dst]
@@ -521,6 +524,7 @@ func apspKernel(p perf.Params) (csrfix.Kernel, error) {
 
 func diameterKernel(perf.Params) (csrfix.Kernel, error) {
 	return csrfix.Kernel{
+		Views: csrfix.ViewSym,
 		Run: func(ctx context.Context, g *csrfix.Graph, _ csrfix.Query) (perf.Result, error) {
 			lo, hi, exact, err := search.DiameterCtx(ctx, g.Sym())
 			if err == nil && !exact {

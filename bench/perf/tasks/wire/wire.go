@@ -16,10 +16,21 @@
 //
 // Concurrency: task instances are per worker (perf.Task) and own their
 // buffers and connections. The BoltServer state is safe for concurrent use:
-// transports start once under its mutex, and each BoltRoundTrip execution
-// opens its own connection (sim) or driver session (tcp) in Setup and closes
-// it in Teardown, so Do is exactly one RUN + PULL exchange and no connection
-// outlives the execution that opened it. Close must run alone.
+// transports start once under its mutex. Each BoltRoundTrip execution
+// connects in Setup and releases in Teardown, so Do is exactly one RUN + PULL
+// exchange on an established connection:
+//
+//   - sim: Setup dials a fresh in-memory connection and completes the Bolt
+//     handshake and HELLO; Teardown closes it.
+//   - tcp: Setup takes a dedicated neo4j-go-driver/v5 driver whose pool holds
+//     exactly one connection, already accepted, handshaken and verified, and
+//     opens a session on it; Do borrows that idle connection. Teardown closes
+//     the session and returns the driver to the server's free list, so a
+//     driver is never shared by two executions at once. The driver pool
+//     connects lazily on the first Run, which is why the connection is
+//     established in Setup (VerifyConnectivity) rather than left to Do.
+//
+// Close must run alone.
 package wire
 
 import (
@@ -34,6 +45,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/neo4j/neo4j-go-driver/v5/neo4j"
@@ -64,9 +76,18 @@ const (
 // exactly between the engine and every Bolt client.
 const DefaultQuery = "MATCH (n:N) WHERE n.v < 64 RETURN n.v AS v, n.name AS name, n.v * 0.5 AS half"
 
-// maxConns bounds both the server's connections and the driver's pool; it is
-// above the published top level (1 024 workers).
+// maxConns bounds the connections of both servers (sim and tcp). It is four
+// times the published top level (1 024 workers): a closed connection's slot is
+// freed only when the server's connection goroutine observes the close, so a
+// worker's next handshake can arrive while its previous slot is still held, and
+// at the server default (1 024) the 1 025th handshake is refused.
 const maxConns = 4096
+
+// tcpConnTimeout is the TCP server's per-read deadline. A dedicated driver's
+// connection idles in the free list between executions; the default (30 s)
+// would let the server close it, and the next Do would then reconnect inside
+// the timed region or fail.
+const tcpConnTimeout = 10 * time.Minute
 
 // sizes per scale: corpus values, graph nodes.
 var scales = map[string][2]int{
@@ -514,13 +535,49 @@ func checkMessages(got, want [][]byte) error {
 	return nil
 }
 
-// tcpServer is a Bolt server on a loopback TCP socket with a connected
-// neo4j-go-driver/v5 driver.
+// startSim starts the in-memory Bolt server, its connection cap at maxConns.
+func startSim(eng *cypher.Engine) (*sim.SimServer, error) {
+	return sim.NewSimServer(eng, clock.Real(), sim.WithLogger(sim.DiscardLogger()), sim.WithMaxConnections(maxConns))
+}
+
+// countingListener counts the connections its listener accepts.
+type countingListener struct {
+	net.Listener
+	accepts *atomic.Int64
+}
+
+// Accept implements net.Listener.
+func (l countingListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err == nil {
+		l.accepts.Add(1)
+	}
+	return c, err
+}
+
+// tcpServer is a Bolt server on a loopback TCP socket and the free list of
+// the dedicated single-connection drivers BoltRoundTrip(transport: "tcp")
+// executions borrow.
+//
+// Concurrency: acquire and release are safe for concurrent use; close must
+// run alone, after every acquired driver was released.
 type tcpServer struct {
-	srv    *server.Server
-	drv    neo4j.DriverWithContext
-	cancel context.CancelFunc
-	served chan error
+	srv     *server.Server
+	url     string
+	cancel  context.CancelFunc
+	served  chan error
+	accepts atomic.Int64 // connections the listener accepted
+
+	mu   sync.Mutex
+	idle []neo4j.DriverWithContext // released drivers, each holding one open connection
+	all  []neo4j.DriverWithContext // every driver created, closed by close
+
+	// dial serialises the creation of new connections. A block of 1024
+	// workers that all connect at once overflows the listener's accept
+	// backlog (kern.ipc.somaxconn, 128 by default on macOS), and the kernel
+	// resets the excess handshakes; one connect at a time never queues more
+	// than one. It is held only while the free list is empty, in Setup.
+	dial sync.Mutex
 }
 
 func startTCP(ctx context.Context, eng *cypher.Engine) (*tcpServer, error) {
@@ -528,7 +585,7 @@ func startTCP(ctx context.Context, eng *cypher.Engine) (*tcpServer, error) {
 		Auth:           server.NoAuthHandler{},
 		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
 		MaxConnections: maxConns,
-		ConnTimeout:    30 * time.Second,
+		ConnTimeout:    tcpConnTimeout,
 	})
 	if err != nil {
 		return nil, err
@@ -539,26 +596,64 @@ func startTCP(ctx context.Context, eng *cypher.Engine) (*tcpServer, error) {
 		return nil, err
 	}
 	sctx, cancel := context.WithCancel(context.Background())
-	t := &tcpServer{srv: srv, cancel: cancel, served: make(chan error, 1)}
-	go func() { t.served <- srv.Serve(sctx, ln) }()
-	t.drv, err = neo4j.NewDriverWithContext("bolt://"+ln.Addr().String(), neo4j.NoAuth(),
-		func(c *config.Config) { c.MaxConnectionPoolSize = maxConns })
-	if err == nil {
-		err = t.drv.VerifyConnectivity(ctx)
-	}
+	t := &tcpServer{srv: srv, url: "bolt://" + ln.Addr().String(), cancel: cancel, served: make(chan error, 1)}
+	go func() { t.served <- srv.Serve(sctx, countingListener{Listener: ln, accepts: &t.accepts}) }()
+	// One driver verifies the server end to end and seeds the free list.
+	d, err := t.acquire(ctx)
 	if err != nil {
 		return nil, errors.Join(err, t.close())
 	}
+	t.release(d)
 	return t, nil
+}
+
+// acquire returns a released driver, or a new one whose single pooled
+// connection is opened and verified before it is returned, so the caller's
+// next Run borrows an established connection.
+func (t *tcpServer) acquire(ctx context.Context) (neo4j.DriverWithContext, error) {
+	t.mu.Lock()
+	if n := len(t.idle); n > 0 {
+		d := t.idle[n-1]
+		t.idle = t.idle[:n-1]
+		t.mu.Unlock()
+		return d, nil
+	}
+	t.mu.Unlock()
+	t.dial.Lock()
+	defer t.dial.Unlock()
+	d, err := neo4j.NewDriverWithContext(t.url, neo4j.NoAuth(), func(c *config.Config) {
+		c.MaxConnectionPoolSize = 1
+		c.TelemetryDisabled = true // no TELEMETRY message pipelined with the measured RUN
+	})
+	if err != nil {
+		return nil, err
+	}
+	t.mu.Lock()
+	t.all = append(t.all, d)
+	t.mu.Unlock()
+	if err := d.VerifyConnectivity(ctx); err != nil {
+		return nil, err
+	}
+	return d, nil
+}
+
+// release returns an acquired driver to the free list.
+func (t *tcpServer) release(d neo4j.DriverWithContext) {
+	t.mu.Lock()
+	t.idle = append(t.idle, d)
+	t.mu.Unlock()
 }
 
 func (t *tcpServer) close() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	var errs []error
-	if t.drv != nil {
-		errs = append(errs, t.drv.Close(ctx))
+	t.mu.Lock()
+	errs := make([]error, 0, len(t.all)+2)
+	for _, d := range t.all {
+		errs = append(errs, d.Close(ctx))
 	}
+	t.all, t.idle = nil, nil
+	t.mu.Unlock()
 	errs = append(errs, t.srv.Shutdown(ctx))
 	t.cancel()
 	errs = append(errs, <-t.served)
@@ -614,7 +709,7 @@ func (s *BoltServer) start(ctx context.Context, rc *perf.RunContext, transport s
 		if s.sim != nil {
 			return nil
 		}
-		srv, err := sim.NewSimServer(s.eng, clock.Real(), sim.WithLogger(sim.DiscardLogger()))
+		srv, err := startSim(s.eng)
 		if err != nil {
 			return err
 		}
@@ -633,7 +728,7 @@ func (s *BoltServer) start(ctx context.Context, rc *perf.RunContext, transport s
 	}
 	return rc.Annotate("wire.transport."+transport, "bolt/server on "+map[string]string{
 		TransportSim: "internal/sim SimListener (in-memory)",
-		TransportTCP: "127.0.0.1 TCP, neo4j-go-driver/v5 client",
+		TransportTCP: "127.0.0.1 TCP, neo4j-go-driver/v5 client: one dedicated single-connection driver per execution, connected and verified in Setup, telemetry off",
 	}[transport])
 }
 
@@ -686,10 +781,13 @@ func (s *BoltServer) Close() error {
 	return errors.Join(errs...)
 }
 
-// conn is one execution's client: a sim WireClient or a driver session.
+// conn is one execution's client: a sim WireClient, or a session on a
+// dedicated driver borrowed from the tcp free list.
 type conn struct {
 	sim  *sim.WireClient
 	sess neo4j.SessionWithContext
+	drv  neo4j.DriverWithContext
+	tcp  *tcpServer
 }
 
 func (s *BoltServer) open(ctx context.Context, transport string) (conn, error) {
@@ -706,7 +804,11 @@ func (s *BoltServer) open(ctx context.Context, transport string) (conn, error) {
 		}
 		return conn{sim: c}, nil
 	}
-	return conn{sess: t.drv.NewSession(ctx, neo4j.SessionConfig{AccessMode: neo4j.AccessModeRead})}, nil
+	d, err := t.acquire(ctx)
+	if err != nil {
+		return conn{}, err
+	}
+	return conn{sess: d.NewSession(ctx, neo4j.SessionConfig{AccessMode: neo4j.AccessModeRead}), drv: d, tcp: t}, nil
 }
 
 func (c conn) close(ctx context.Context) error {
@@ -714,7 +816,11 @@ func (c conn) close(ctx context.Context) error {
 		return c.sim.Close()
 	}
 	if c.sess != nil {
-		return c.sess.Close(ctx)
+		err := c.sess.Close(ctx)
+		if err == nil {
+			c.tcp.release(c.drv) // a driver whose session failed to close is not reused; close closes it
+		}
+		return err
 	}
 	return nil
 }
@@ -956,7 +1062,7 @@ func RegisterWith(reg *perf.Registry, k Keys) error {
 		reg.Register(&perf.TaskType{
 			Name: "BoltRoundTrip", Unit: "row", Packages: []string{"bolt/server", "bolt/proto", "bolt/packstream"},
 			Params: []perf.ParamSpec{
-				{Name: "transport", Kind: perf.KindString, Default: TransportSim, Doc: "sim (in-memory SimListener) or tcp (127.0.0.1, neo4j-go-driver/v5)"},
+				{Name: "transport", Kind: perf.KindString, Default: TransportSim, Doc: "sim (in-memory SimListener) or tcp (127.0.0.1, neo4j-go-driver/v5); both connect in Setup"},
 				{Name: "query", Kind: perf.KindString, Default: DefaultQuery, Doc: "read query with scalar columns"},
 			},
 			New: func(p perf.Params) (perf.Task, error) {

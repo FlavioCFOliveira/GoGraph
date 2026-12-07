@@ -225,7 +225,7 @@ func boltWireRowsWorkload() Workload {
 		Surface: "bolt/server streaming sink, bolt/proto chunking, bolt/packstream encode",
 		Ops:     20000,
 		Setup: func(_ string) (Op, func() error, error) {
-			srv, err := sim.NewSimServer(sim.SimEngineForServer(), clock.Real(), sim.WithLogger(sim.DiscardLogger()))
+			srv, err := newSharedSimServer()
 			if err != nil {
 				return nil, nil, fmt.Errorf("new sim server: %w", err)
 			}
@@ -271,7 +271,7 @@ func boltWireReadMetricsWorkload() Workload {
 		Ops:     100000,
 		Setup: func(_ string) (Op, func() error, error) {
 			metrics.SetBackend(prometheus.New())
-			srv, err := sim.NewSimServer(sim.SimEngineForServer(), clock.Real(), sim.WithLogger(sim.DiscardLogger()))
+			srv, err := newSharedSimServer()
 			if err != nil {
 				metrics.SetBackend(nil)
 				return nil, nil, fmt.Errorf("new sim server: %w", err)
