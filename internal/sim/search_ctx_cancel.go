@@ -1597,6 +1597,15 @@ func ctxEntries() []ctxEntry {
 			},
 		},
 		{
+			// LabelPropagationLabelsCtx has no non-Ctx counterpart, so the
+			// identity arm is skipped (twin == nil) rather than invented.
+			Name: "LabelPropagationLabelsCtx", Family: famCommunity,
+			run: func(ctx context.Context, f *ctxFixtures) (string, error) {
+				l, err := community.LabelPropagationLabelsCtx(ctx, f.sym, community.DefaultLabelPropagationOptions())
+				return ctxInts(l), err
+			},
+		},
+		{
 			Name: "LeidenCtx", Family: famCommunity, twinIsDelegation: true,
 			run: func(ctx context.Context, f *ctxFixtures) (string, error) {
 				p, err := community.LeidenCtx(ctx, f.sym, community.DefaultLeidenOptions())

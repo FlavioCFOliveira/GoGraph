@@ -68,8 +68,8 @@ type communityFixture struct {
 //   - DETERMINISM: Leiden's godoc promises bit-for-bit reproducible output on
 //     the same input; the checker runs it twice on the same graph and requires
 //     an identical Partition. LabelPropagation is likewise documented
-//     deterministic (ties broken by the smaller label id, nodes visited in
-//     NodeID order), so its output is checked the same way.
+//     deterministic for a given Seed (one seeded PCG drives its random visit
+//     order and tie-break), so its output is checked the same way.
 //   - VALID PARTITION: every live node is assigned exactly one community id in
 //     [0, NumCommunities), the labelling is dense (every id in that range is
 //     used), and ghost slots (none on these dense fixtures) hold the sentinel
@@ -117,12 +117,12 @@ func communityViolations(tick int64) []Violation {
 		// MODULARITY SANITY: at least the all-singletons baseline.
 		vs = appendIfErr(vs, tick, "Leiden", f.name, checkModularityFloor(c, p1, n))
 
-		// --- LabelPropagation (documented deterministic) ---
+		// --- LabelPropagation (documented deterministic per Seed) ---
 		lp1 := community.LabelPropagation(c, community.DefaultLabelPropagationOptions())
 		lp2 := community.LabelPropagation(c, community.DefaultLabelPropagationOptions())
 		if !slices.Equal(lp1.Community, lp2.Community) || lp1.NumCommunities != lp2.NumCommunities {
 			vs = append(vs, communityDiverge(tick, "LabelPropagation", fmt.Sprintf(
-				"%s: LabelPropagation is documented deterministic (smaller-label tie-break, NodeID-order visits) but two runs disagreed",
+				"%s: LabelPropagation is documented deterministic for a given Seed but two runs disagreed",
 				f.name)))
 		}
 		// LabelPropagation is also expected to return a valid partition. It is a

@@ -2,11 +2,32 @@ package community
 
 import (
 	"context"
-	"sort"
+	"math/bits"
+	"math/rand/v2"
 
+	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
+
+// LabelPropagationMode selects the update rule of [LabelPropagation].
+type LabelPropagationMode uint8
+
+const (
+	// LabelPropagationAsynchronous is the Raghavan-Albert-Kumara 2007
+	// algorithm, and the zero value: vertices update in place, in a random
+	// order drawn afresh every iteration, and ties are broken at random.
+	LabelPropagationAsynchronous LabelPropagationMode = iota
+	// LabelPropagationSynchronous is the LDBC Graphalytics CDLP algorithm
+	// (specification v1.0.5, §2.3.4): every vertex reads only the labels of
+	// the previous iteration, ties go to the smallest label, and exactly
+	// MaxIterations iterations run.
+	LabelPropagationSynchronous
+)
+
+// lpaStream is the second PCG word of the per-call generator. It is a fixed
+// constant so that the output depends on [LabelPropagationOptions.Seed] only.
+const lpaStream = 0x4c50_4132_3030_37 // "LPA2007"
 
 // LabelPropagationOptions configures [LabelPropagation].
 //
@@ -16,18 +37,62 @@ import (
 // synchronisation, so do not mutate it while a call that is copying it is in
 // flight.
 type LabelPropagationOptions struct {
+	// MaxIterations bounds the number of sweeps. In asynchronous mode it is a
+	// safety cap: the run normally stops earlier, after the first sweep that
+	// changes no label. In synchronous mode it is the exact iteration count
+	// of the Graphalytics CDLP definition. A value <= 0 means 16.
 	MaxIterations int
+	// Seed seeds the random update order and tie-break of asynchronous mode.
+	// Equal seeds on equal input give equal output. Synchronous mode is
+	// deterministic and ignores it.
+	Seed uint64
+	// Mode selects the update rule; the zero value is
+	// [LabelPropagationAsynchronous].
+	Mode LabelPropagationMode
 }
 
-// DefaultLabelPropagationOptions returns reasonable defaults.
+// DefaultLabelPropagationOptions returns reasonable defaults: asynchronous
+// mode, Seed 0 and a cap of 16 iterations.
 func DefaultLabelPropagationOptions() LabelPropagationOptions {
 	return LabelPropagationOptions{MaxIterations: 16}
 }
 
-// LabelPropagation runs the Raghavan-Albert-Kumara 2007 algorithm:
-// every live node iteratively adopts the most common label among its
-// neighbours, breaking ties deterministically by the smaller label
-// ID. Converges when no node changes label or after MaxIterations.
+// LabelPropagation detects communities by label propagation. Every live node
+// starts with its own NodeID as label and repeatedly adopts the label that is
+// most frequent among its neighbours. [LabelPropagationOptions.Mode] selects
+// one of two update rules.
+//
+// # Asynchronous mode (default)
+//
+// The algorithm of Raghavan, Albert and Kumara 2007 (Phys. Rev. E 76,
+// 036106, §III): each iteration visits the nodes in a fresh uniformly random
+// order and updates each label in place. A node keeps its current label when
+// that label is tied for the highest neighbour count; otherwise it takes one
+// of the most frequent labels chosen uniformly at random. The run stops after
+// the first iteration that changes no label, which is the paper's stopping
+// condition (every node holds a most frequent neighbour label), or after
+// MaxIterations iterations, a safety cap the paper does not have. Randomness
+// comes from one PCG generator per call seeded by
+// [LabelPropagationOptions.Seed], so the output is reproducible per seed and
+// different seeds may give different partitions.
+//
+// # Synchronous mode
+//
+// The LDBC Graphalytics CDLP algorithm (specification v1.0.5, §2.3.4): every
+// iteration computes all new labels from the labels of the previous
+// iteration, a tie goes to the smallest label, and a node without neighbours
+// keeps its label. Exactly MaxIterations iterations are applied; the run
+// returns early only when an iteration changes no label, after which every
+// further iteration would return the same labels. To reproduce Graphalytics
+// output pass the symmetric projection [csr.CSR.BuildSymmetric] of the
+// dataset as stored (directed, or undirected with each edge stored once): it
+// holds each neighbour once per arc, which counts a neighbour that is both
+// an in- and an out-neighbour twice, as the specification requires. One
+// difference remains: the projection keeps a self-loop once, while the
+// specification counts it twice. Use [LabelPropagationLabelsCtx] to obtain
+// the raw labels that Graphalytics validates.
+//
+// # Edge weights
 //
 // Edge weights are ignored: a neighbour contributes a unit vote to its
 // label regardless of the CSR's weight type W, which is accepted only so
@@ -36,9 +101,12 @@ func DefaultLabelPropagationOptions() LabelPropagationOptions {
 // (Reliability audit #1758.)
 //
 // Only live NodeIDs participate; ghost slots receive the sentinel -1
-// in the returned partition.
+// in the returned partition. Communities are numbered 0..K-1 in ascending
+// order of their raw label.
 //
-// Complexity is O(k * (V + E)) for k iterations.
+// Complexity is O(k * (V + E)) time for k iterations and O(V) extra memory.
+// Concurrency: c is only read, so any number of calls may run concurrently
+// on the same CSR.
 func LabelPropagation[W any](c *csr.CSR[W], opts LabelPropagationOptions) Partition {
 	defer metrics.Time("search.community.LabelPropagation").Stop()
 	out, _ := LabelPropagationCtx(context.Background(), c, opts)
@@ -47,114 +115,215 @@ func LabelPropagation[W any](c *csr.CSR[W], opts LabelPropagationOptions) Partit
 
 // LabelPropagationCtx is the context-aware variant of [LabelPropagation].
 // ctx.Err() is checked at every iteration boundary; on cancellation
-// returns (zero Partition, wrapped ctx.Err()).
-//
-// textbook label propagation: defaults + live mask + iteration loop + tie-break
+// returns (zero Partition, ctx.Err()).
 func LabelPropagationCtx[W any](ctx context.Context, c *csr.CSR[W], opts LabelPropagationOptions) (Partition, error) {
 	defer metrics.Time("search.community.LabelPropagationCtx").Stop()
+	labels, err := labelPropagation(ctx, c, opts)
+	if err != nil {
+		metrics.IncCounter("search.community.LabelPropagationCtx.errors", 1)
+		return Partition{}, err
+	}
+	if labels == nil {
+		return Partition{}, nil
+	}
+	return relabel(labels), nil
+}
+
+// LabelPropagationLabelsCtx runs [LabelPropagation] and returns the raw final
+// labels instead of a compacted [Partition]: labels[v] is the NodeID whose
+// initial label node v holds at the end, and -1 for a ghost slot. The slice
+// has length c.MaxNodeID(), and is nil for an empty CSR.
+//
+// A node with no incident arc is not live and also reports -1; under the
+// Graphalytics CDLP definition such an isolated vertex keeps its own
+// identifier, so a caller validating against CDLP output maps -1 at a
+// vertex's index back to that vertex.
+//
+// ctx.Err() is checked at every iteration boundary; on cancellation it
+// returns (nil, ctx.Err()). Complexity and concurrency are those of
+// [LabelPropagation].
+func LabelPropagationLabelsCtx[W any](ctx context.Context, c *csr.CSR[W], opts LabelPropagationOptions) ([]int, error) {
+	defer metrics.Time("search.community.LabelPropagationLabelsCtx").Stop()
+	labels, err := labelPropagation(ctx, c, opts)
+	if err != nil {
+		metrics.IncCounter("search.community.LabelPropagationLabelsCtx.errors", 1)
+		return nil, err
+	}
+	return labels, nil
+}
+
+// labelPropagation returns the raw labels of a run (nil for an empty CSR),
+// with -1 on ghost slots.
+func labelPropagation[W any](ctx context.Context, c *csr.CSR[W], opts LabelPropagationOptions) ([]int, error) {
 	if opts.MaxIterations <= 0 {
 		opts.MaxIterations = 16
 	}
-	verts := c.VerticesSlice()
-	edges := c.EdgesSlice()
 	maxID := int(c.MaxNodeID())
 	if maxID == 0 {
-		return Partition{}, nil
+		return nil, nil
 	}
+	verts := c.VerticesSlice()
 	mask := c.LiveMask()
 	labels := make([]int, maxID)
-	for i := 0; i < maxID; i++ {
-		if mask[i] {
-			labels[i] = i
-		} else {
+	// active holds the live nodes with at least one arc: the only ones whose
+	// label can change.
+	active := make([]int, 0, maxID)
+	for i := range maxID {
+		if !mask[i] {
 			labels[i] = -1
+			continue
+		}
+		labels[i] = i
+		if verts[i+1] > verts[i] {
+			active = append(active, i)
 		}
 	}
-	// Scratch buffers for per-vertex label-count accumulation:
-	// counts is zero-initialised and the touched list records which
-	// indices were written so the reset is O(unique-neighbour-labels)
-	// rather than O(maxID) per vertex.
+	edges := c.EdgesSlice()
+	// counts is zero-initialised and touched records which labels were
+	// counted, so the reset per node is O(distinct neighbour labels) rather
+	// than O(maxID).
 	counts := make([]int, maxID)
 	touched := make([]int, 0, 32)
-	for iter := 0; iter < opts.MaxIterations; iter++ {
+	if opts.Mode == LabelPropagationSynchronous {
+		next := make([]int, maxID)
+		copy(next, labels)
+		for range opts.MaxIterations {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			changed := false
+			for _, v := range active {
+				touched = countLabels(verts, edges, labels, counts, touched[:0], v)
+				best, bestCount := labels[v], 0
+				for _, l := range touched {
+					if n := counts[l]; n > bestCount || n == bestCount && l < best {
+						best, bestCount = l, n
+					}
+					counts[l] = 0
+				}
+				next[v] = best
+				if best != labels[v] {
+					changed = true
+				}
+			}
+			labels, next = next, labels
+			if !changed {
+				// labels == next == F(labels): every further iteration
+				// returns the same labels.
+				break
+			}
+		}
+		return labels, nil
+	}
+
+	pcg := rand.NewPCG(opts.Seed, lpaStream)
+	for range opts.MaxIterations {
 		if err := ctx.Err(); err != nil {
-			metrics.IncCounter("search.community.LabelPropagationCtx.errors", 1)
-			return Partition{}, err
+			return nil, err
+		}
+		// Fisher-Yates shuffle: a fresh uniform update order (RAK step 3).
+		for i := len(active) - 1; i > 0; i-- {
+			j := boundedRand(pcg, uint64(i+1))
+			active[i], active[j] = active[j], active[i]
 		}
 		changed := false
-		for v := 0; v < maxID; v++ {
-			if !mask[v] {
-				continue
-			}
-			if verts[v+1] == verts[v] {
-				continue
-			}
-			touched = touched[:0]
-			for k := verts[v]; k < verts[v+1]; k++ {
-				w := int(edges[k])
-				if !mask[w] {
-					continue
-				}
-				lw := labels[w]
-				if counts[lw] == 0 {
-					touched = append(touched, lw)
-				}
-				counts[lw]++
-			}
-			best := labels[v]
-			bestCount := -1
-			for _, cid := range touched {
-				cnt := counts[cid]
-				if cnt > bestCount || (cnt == bestCount && cid < best) {
-					best = cid
-					bestCount = cnt
+		for _, v := range active {
+			touched = countLabels(verts, edges, labels, counts, touched[:0], v)
+			best, bestCount, ties := -1, 0, 0
+			for _, l := range touched {
+				switch n := counts[l]; {
+				case n > bestCount:
+					best, bestCount, ties = l, n, 1
+				case n == bestCount:
+					ties++
 				}
 			}
-			// Reset touched entries to zero for the next vertex.
-			for _, cid := range touched {
-				counts[cid] = 0
-			}
-			if best != labels[v] {
+			// Keep the current label when it is tied for the lead (so a
+			// sweep with no change is exactly RAK step 5's stopping
+			// condition); otherwise take a most frequent label uniformly
+			// at random (RAK step 4), drawing only when several tie.
+			cur := labels[v]
+			if counts[cur] != bestCount {
+				if ties > 1 {
+					r := boundedRand(pcg, uint64(ties))
+					for _, l := range touched {
+						if counts[l] == bestCount {
+							if r == 0 {
+								best = l
+								break
+							}
+							r--
+						}
+					}
+				}
 				labels[v] = best
 				changed = true
+			}
+			for _, l := range touched {
+				counts[l] = 0
 			}
 		}
 		if !changed {
 			break
 		}
 	}
-	return relabel(labels, mask), nil
+	return labels, nil
 }
 
-// relabel compacts arbitrary label values into [0, K) for live nodes.
-// Ghost slots remain at -1.
-func relabel(labels []int, mask []bool) Partition {
-	seen := map[int]int{}
-	for i, l := range labels {
-		if !mask[i] {
-			continue
-		}
-		if _, ok := seen[l]; !ok {
-			seen[l] = -1
+// boundedRand returns a uniform integer in [0, n), n > 0, from p by Lemire's
+// multiply-shift with rejection ("Fast Random Integer Generation in an
+// Interval", ACM TOMACS 2019), calling the concrete *rand.PCG directly so the
+// hot loop pays no interface dispatch.
+func boundedRand(p *rand.PCG, n uint64) int {
+	hi, lo := bits.Mul64(p.Uint64(), n)
+	if lo < n {
+		thresh := -n % n
+		for lo < thresh {
+			hi, lo = bits.Mul64(p.Uint64(), n)
 		}
 	}
-	cids := make([]int, 0, len(seen))
-	for cid := range seen {
-		cids = append(cids, cid)
+	return int(hi)
+}
+
+// countLabels adds one vote per out-neighbour u of v for labels[u] to
+// counts, appends every label it counts for the first time to touched, and
+// returns touched. The caller resets counts for every label in touched. Every
+// neighbour is live (it has an incident arc), so no live-mask test is needed.
+func countLabels(verts []uint64, edges []graph.NodeID, labels, counts, touched []int, v int) []int {
+	for _, w := range edges[verts[v]:verts[v+1]] {
+		l := labels[w]
+		if counts[l] == 0 {
+			touched = append(touched, l)
+		}
+		counts[l]++
 	}
-	sort.Ints(cids)
-	next := 0
-	for _, cid := range cids {
-		seen[cid] = next
-		next++
+	return touched
+}
+
+// relabel compacts the label values of live nodes into [0, K), in ascending
+// label order. Ghost slots (label -1) remain -1. Every label is a NodeID
+// below len(labels), so a dense remap slice replaces a map and a sort.
+func relabel(labels []int) Partition {
+	remap := make([]int, len(labels))
+	for _, l := range labels {
+		if l >= 0 {
+			remap[l] = 1
+		}
+	}
+	k := 0
+	for l, used := range remap {
+		if used != 0 {
+			remap[l] = k
+			k++
+		}
 	}
 	out := make([]int, len(labels))
 	for i, l := range labels {
-		if !mask[i] {
+		if l < 0 {
 			out[i] = -1
 			continue
 		}
-		out[i] = seen[l]
+		out[i] = remap[l]
 	}
-	return Partition{Community: out, NumCommunities: next}
+	return Partition{Community: out, NumCommunities: k}
 }
