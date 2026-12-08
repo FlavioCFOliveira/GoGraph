@@ -207,7 +207,7 @@ func Bind(s *script.Script, r *Registry) (*Plan, error) {
 
 func checkEngineProp(key string, v value) error {
 	switch key {
-	case PropRecordsMax, PropLatencyEvery, PropParallelMax, PropWorkers:
+	case PropRecordsMax, PropLatencyEvery, PropLatencyMax, PropSpansMax, PropParallelMax, PropWorkers:
 		if v.i < 1 {
 			return fmt.Errorf("must be at least 1, got %d", v.i)
 		}

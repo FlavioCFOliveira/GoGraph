@@ -27,6 +27,19 @@ const (
 	// PropLatencyEvery times one direct-child execution in N inside a ">"
 	// sequence (default 1: every one), with a per-worker phase.
 	PropLatencyEvery = "latency.every"
+	// PropLatencyMax bounds the latency samples one '>' execution keeps
+	// (default 10 000 000, 8 bytes each): every sample is kept exactly, so a
+	// set that would exceed the bound aborts the run with ErrLatencyLimit
+	// instead of being approximated. Raise it, or sample with latency.every.
+	PropLatencyMax = "latency.max"
+	// PropSpansMax bounds the measured intervals (16 bytes each) the run holds
+	// at once while it merges the exact union of a parallel block or of a
+	// sequence with background items (default 10 000 000). Intervals are
+	// merged as they arrive and released once no member can still overlap
+	// them, so only work that a slower member may yet cover is held; a run
+	// that would exceed the bound aborts with ErrSpanLimit instead of
+	// approximating the union.
+	PropSpansMax = "spans.max"
 	// PropAllocExact enables exact per-record allocation figures (default
 	// false): with true, every record of the run's main worker whose window
 	// no other benchmark goroutine overlaps carries AllocBytes, AllocObjects
@@ -82,6 +95,8 @@ func NewRegistry() *Registry {
 		props: map[string]ParamSpec{
 			PropRecordsMax:   {Name: PropRecordsMax, Kind: KindInt, Default: "1000000", Doc: "maximum records between ClearStats controls"},
 			PropLatencyEvery: {Name: PropLatencyEvery, Kind: KindInt, Default: "1", Doc: "time one direct-child execution in N inside a '>' sequence"},
+			PropLatencyMax:   {Name: PropLatencyMax, Kind: KindInt, Default: "10000000", Doc: "maximum latency samples one '>' execution keeps; more aborts the run"},
+			PropSpansMax:     {Name: PropSpansMax, Kind: KindInt, Default: "10000000", Doc: "maximum measured intervals held for exact union merging; more aborts the run"},
 			PropAllocExact:   {Name: PropAllocExact, Kind: KindBool, Default: "false", Doc: "exact per-record allocation figures; perturbs timings"},
 			PropParallelMax:  {Name: PropParallelMax, Kind: KindInt, Default: "4096", Doc: "maximum width of a parallel block"},
 			PropWorkers:      {Name: PropWorkers, Kind: KindInt, Default: "1", Doc: "width of parallel blocks written '[ … ] : ${workers}'"},

@@ -329,7 +329,7 @@ func TestCompare(t *testing.T) {
 			}
 			var marked bool
 			for line := range strings.Lines(string(md)) {
-				if strings.Contains(line, "SelfFixture") && strings.Contains(line, "| sec/op |") && strings.Contains(line, "above threshold, worse") {
+				if strings.Contains(line, "SelfFixture") && strings.Contains(line, "| ns/op |") && strings.Contains(line, "above threshold, worse") {
 					marked = true
 				}
 			}

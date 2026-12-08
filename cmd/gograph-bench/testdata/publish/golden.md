@@ -32,54 +32,54 @@ The `sample` command is reconstructed from the run headers: every property the r
 
 ### Reads and writes
 
-Each figure is the median over processes. Throughput is the executions of the class completed per second of the level's wall time (the parallel sequence `Level/Mixed/Par_workers`); p50, p99 and p999 are exact nearest-rank quantiles of the elapsed time of every execution.
+Each figure is the median over processes, computed exactly and printed without rounding (a quotient whose decimal expansion never terminates is printed as the shortest decimal of its nearest float64). Throughput is the executions of the class completed per second of the level's wall time (the parallel sequence `Level/Mixed/Par_workers`); p50, p99 and p999 are exact nearest-rank quantiles of the elapsed time of every execution. The 95 % CI is benchstat's interval for the median (its order statistics), with the percentage computed exactly from the processes' values.
 
 #### Reads
 
 | Goroutines | Executions | Throughput (op/s) | 95 % CI | p50 | p99 | p999 |
 |-----------:|-----------:|------------------:|--------:|----:|----:|-----:|
-| 1 | 18 | 1,845 | ± 8% | 169 µs | 1.315 ms | 1.315 ms |
-| 8 | 18 | 2,706 | ± 4% | 185 µs | 648.5 µs | 648.5 µs |
-| 64 | 18 | 2,683 | ± 7% | 179.7 µs | 614.9 µs | 614.9 µs |
-| 256 | 18 | 2,660 | ± 6% | 181.7 µs | 356.6 µs | 356.6 µs |
-| 1024 | 18 | 2,477 | ± 18% | 174.2 µs | 246 µs | 246 µs |
+| 1 | 18 | 1,845.3795003028335 | ± 8.071688050210735% | 168.9585 µs | 1.314979 ms | 1.314979 ms |
+| 8 | 18 | 2,705.996253250354 | ± 3.9778667628102857% | 184.979 µs | 648.521 µs | 648.521 µs |
+| 64 | 18 | 2,682.8094620682245 | ± 6.62767189698438% | 179.6875 µs | 614.8955 µs | 614.8955 µs |
+| 256 | 18 | 2,659.560554867206 | ± 5.800130500165824% | 181.729 µs | 356.646 µs | 356.646 µs |
+| 1024 | 18 | 2,477.0228419327823 | ± 18.440796020471282% | 174.1875 µs | 246.0205 µs | 246.0205 µs |
 
 #### Writes
 
 | Goroutines | Executions | Throughput (op/s) | 95 % CI | p50 | p99 | p999 |
 |-----------:|-----------:|------------------:|--------:|----:|----:|-----:|
-| 1 | 2 | 205 | ± 8% | 2.402 ms | 2.984 ms | 2.984 ms |
-| 8 | 2 | 300.7 | ± 4% | 1.723 ms | 4.822 ms | 4.822 ms |
-| 64 | 2 | 298.1 | ± 7% | 1.731 ms | 4.998 ms | 4.998 ms |
-| 256 | 2 | 295.5 | ± 6% | 1.786 ms | 4.988 ms | 4.988 ms |
-| 1024 | 2 | 275.2 | ± 18% | 1.749 ms | 4.662 ms | 4.662 ms |
+| 1 | 2 | 205.04216670031482 | ± 8.071688050210735% | 2.4015415 ms | 2.9841875 ms | 2.9841875 ms |
+| 8 | 2 | 300.6662503611505 | ± 3.9778667628102857% | 1.7228545 ms | 4.821875 ms | 4.821875 ms |
+| 64 | 2 | 298.0899402298027 | ± 6.62767189698438% | 1.7305625 ms | 4.997667 ms | 4.997667 ms |
+| 256 | 2 | 295.50672831857844 | ± 5.800130500165824% | 1.7862085 ms | 4.9881045 ms | 4.9881045 ms |
+| 1024 | 2 | 275.2247602147536 | ± 18.440796020471282% | 1.748646 ms | 4.661854 ms | 4.661854 ms |
 
 ### Level totals
 
-Reads, writes and the background checkpoint of each level together (`Level/Mixed/Par_workers`). Medians over processes. B/op and allocs/op are shown only when every process measured the level's allocation exactly (`alloc.exact = true` and no benchmark goroutine outside the level running beside it); otherwise they are not measured, because process-wide counters would include work that is not the level's.
+Reads, writes and the background checkpoint of each level together (`Level/Mixed/Par_workers`). Medians over processes, exact as above. B/op and allocs/op are shown only when every process measured the level's allocation exactly (`alloc.exact = true` and no benchmark goroutine outside the level running beside it); otherwise they are not measured, because process-wide counters would include work that is not the level's.
 
 | Goroutines | Operations | Throughput (op/s) | 95 % CI | B/op | allocs/op |
 |-----------:|-----------:|------------------:|--------:|-----:|----------:|
-| 1 | 20 | 2,050 | ± 8% | not measured | not measured |
-| 8 | 20 | 3,007 | ± 4% | not measured | not measured |
-| 64 | 20 | 2,981 | ± 7% | not measured | not measured |
-| 256 | 20 | 2,955 | ± 6% | not measured | not measured |
-| 1024 | 20 | 2,752 | ± 18% | not measured | not measured |
+| 1 | 20 | 2,050.4216670031483 | ± 8.071688050210735% | not measured | not measured |
+| 8 | 20 | 3,006.6625036115047 | ± 3.9778667628102857% | not measured | not measured |
+| 64 | 20 | 2,980.8994022980273 | ± 6.62767189698438% | not measured | not measured |
+| 256 | 20 | 2,955.067283185784 | ± 5.800130500165824% | not measured | not measured |
+| 1024 | 20 | 2,752.247602147536 | ± 18.440796020471282% | not measured | not measured |
 
 ### Processes
 
 Peak RSS is that of the whole process, which runs every level, so it is not attributable to one level.
 
-| Process | Wall (s) | Peak RSS (MiB) | load1 before | load1 after |
-|---------|---------:|---------------:|-------------:|------------:|
-| p1 | 0.186686708 | 58.1875 | 5.32080078125 | 5.32080078125 |
-| p2 | 0.186780875 | 60.328125 | 5.32080078125 | 5.0546875 |
-| p3 | 0.187630667 | 56.765625 | 5.0546875 | 5.0546875 |
-| p4 | 0.192612291 | 56.4375 | 5.0546875 | 5.0546875 |
-| p5 | 0.19286375 | 62.53125 | 5.0546875 | 5.0546875 |
-| p6 | 0.190667541 | 56.75 | 5.0546875 | 5.0546875 |
+| Process | Wall (s) | Peak RSS (bytes) | load1 before | load1 after |
+|---------|---------:|-----------------:|-------------:|------------:|
+| p1 | 0.186686708 | 61,014,016 | 5.32080078125 | 5.32080078125 |
+| p2 | 0.186780875 | 63,258,624 | 5.32080078125 | 5.0546875 |
+| p3 | 0.187630667 | 59,523,072 | 5.0546875 | 5.0546875 |
+| p4 | 0.192612291 | 59,179,008 | 5.0546875 | 5.0546875 |
+| p5 | 0.19286375 | 65,568,768 | 5.0546875 | 5.0546875 |
+| p6 | 0.190667541 | 59,506,688 | 5.0546875 | 5.0546875 |
 
-Median peak RSS: **57.4765625 MiB**.
+Median peak RSS: **60,268,544 bytes**.
 
 ### Fixtures
 

@@ -198,7 +198,7 @@ func makeRow(g []perf.Record, v View, sweeps []perf.Property) row {
 		if !rateRecord(rec) {
 			allRate = false
 		} else if rec.ElapsedNs > 0 {
-			rates = append(rates, float64(rec.Count)*1e9/float64(rec.ElapsedNs))
+			rates = append(rates, stats.Rate(rec.Count, rec.ElapsedNs))
 		}
 		if rec.Latency != nil && rec.Latency.Count() > 0 {
 			if r.lat == nil {
@@ -224,7 +224,7 @@ func makeRow(g []perf.Record, v View, sweeps []perf.Property) row {
 		r.rate, r.hasRate = stats.Summarize(rates).Median, true
 	}
 	if u, ok := MeasuredUnion(g); allRate && ok && u > 0 {
-		r.wall, r.hasWall = float64(r.count)*1e9/float64(u), true
+		r.wall, r.hasWall = stats.Rate(r.count, u), true
 	}
 	r.elapsed = stats.Summarize(els)
 	if r.alloc && r.hasCount && r.count > 0 {

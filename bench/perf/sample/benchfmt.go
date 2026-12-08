@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"math"
+	"math/big"
 	"os"
 	"path/filepath"
 	"slices"
@@ -18,6 +18,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf"
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf/report"
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/stats"
 )
 
 // maxLine bounds one line of a benchmark or record file.
@@ -539,15 +540,15 @@ func writeWarmup(path string, outs []*procOut) (err error) {
 	defer func() { err = errors.Join(err, f.Close()) }()
 	w := bufio.NewWriter(f)
 	pf(w, "%s\n", "task\tround\tprocesses\tmedian_ns_per_op\tchange_pct")
-	prev := make(map[string]float64)
+	prev := make(map[string]*big.Rat)
 	for _, c := range cells {
-		med := median(vals[c])
+		med := medianOf(vals[c])
 		change := "-"
-		if p, ok := prev[c.task]; ok && p > 0 {
-			change = strconv.FormatFloat((med/p-1)*100, 'g', -1, 64)
+		if p, ok := prev[c.task]; ok && p.Sign() > 0 {
+			change = stats.DecimalString(pctChange(p, med))
 		}
 		prev[c.task] = med
-		pf(w, "%s\t%d\t%d\t%s\t%s\n", c.task, c.round, len(vals[c]), strconv.FormatFloat(med, 'f', -1, 64), change)
+		pf(w, "%s\t%d\t%d\t%s\t%s\n", c.task, c.round, len(vals[c]), stats.DecimalString(med), change)
 	}
 	return w.Flush()
 }
@@ -561,15 +562,22 @@ func nsPerOp(bl benchLine) (float64, bool) {
 	return 0, false
 }
 
-// median returns the median of v (the mean of the middle pair for an even
-// count); v is sorted in place.
-func median(v []float64) float64 {
-	if len(v) == 0 {
-		return math.NaN()
+// medianOf returns the exact median of v (the exact mean of the middle pair
+// for an even count), each value taken as the decimal it is written as in a
+// benchmark file (stats.RatOf), or nil for an empty v.
+func medianOf(v []float64) *big.Rat {
+	rs := make([]*big.Rat, 0, len(v))
+	for _, x := range v {
+		if r := stats.RatOf(x); r != nil {
+			rs = append(rs, r)
+		}
 	}
-	slices.Sort(v)
-	if len(v)%2 == 1 {
-		return v[len(v)/2]
-	}
-	return (v[len(v)/2-1] + v[len(v)/2]) / 2
+	return stats.MedianRat(rs)
+}
+
+// pctChange returns (to − from)·100/from exactly; from must be non-zero.
+func pctChange(from, to *big.Rat) *big.Rat {
+	d := new(big.Rat).Sub(to, from)
+	d.Mul(d, big.NewRat(100, 1))
+	return d.Quo(d, from)
 }

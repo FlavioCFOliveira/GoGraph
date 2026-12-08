@@ -108,7 +108,8 @@ import (
 //
 // Latency is set only on a ">" sequence or block: the exact set of its direct
 // children's latency samples, one per LatencyEvery executions (latency.every;
-// 1 means every execution). A sample is the child's ElapsedNs, plus, in a
+// 1 means every execution), at most latency.max of them (a larger set aborts
+// the run with ErrLatencyLimit). A sample is the child's ElapsedNs, plus, in a
 // paced sequence, the child's virtual queueing delay behind its slot
 // (response time, free of coordinated omission). Variable marks an execution
 // whose work legitimately varies between processes: a background item ("&"),
@@ -252,6 +253,9 @@ type run struct {
 	maxRecords atomic.Int64
 	every      atomic.Int64
 	exact      atomic.Bool
+	latMax     atomic.Int64 // latency.max
+	spanMax    atomic.Int64 // spans.max
+	spansHeld  atomic.Int64 // measured intervals held by every open union
 }
 
 // slot is one task instance of a worker and its execution count.
@@ -275,12 +279,13 @@ func (a *paceAcc) add(o paceAcc) {
 }
 
 // ival is a measured interval of a worker, in nanoseconds after the run's
-// start: the clock readings around a Do, or the merged intervals of a scope.
+// start: the clock readings around a Do, a segment of a paced virtual
+// timeline, or an interval of a scope's union.
 type ival struct{ s, e int64 }
 
-// maxPrealloc bounds the per-worker capacity reserved in advance for measured
-// intervals and latency samples; beyond it the buffers grow by appending,
-// always outside every measured interval.
+// maxPrealloc bounds the per-worker capacity reserved in advance for latency
+// samples; beyond it the buffers grow by appending, always outside every
+// measured interval.
 const maxPrealloc = 4096
 
 // pending is a record buffered by a worker that is not the main worker, in
@@ -321,12 +326,21 @@ type worker struct {
 	spans   uint64              // measured intervals and scopes added
 	lastEnd int64               // end of the latest measured interval
 	firsts  []int64             // first measured start of each open sequence execution, innermost last (-1: none yet)
-	track   bool                // w keeps its measured intervals in ivs: it runs inside a parallel block or beside background items
-	ivs     []ival
+	// out receives w's measured intervals when a union needs them: w runs
+	// inside a parallel block or beside background items (nil: only their
+	// sum is kept, or a paced timeline replaces them). own is the member
+	// stream w finishes when its scope ends. vout receives the segments of
+	// the paced timeline w runs (nil: none), whose last segment ends at vprev.
+	out   *spanStream
+	own   *spanStream
+	vout  *spanStream
+	vprev int64
 
 	latBuf   *stats.Samples // latency set of this worker's recorded ">" executions, reused
 	lat      *stats.Samples // handoff: set the next execution records its sample into
 	latDelay int64          // handoff: the next execution's virtual queueing delay (paced)
+	latPool  *latPool       // sample count shared with the other workers of w's ">" block (nil: w's set is its own)
+	latUnpub int64          // samples recorded and not yet added to latPool
 
 	vEnd time.Time // paced: virtual end of this worker's previous operation
 	pace paceAcc
@@ -354,7 +368,7 @@ func (w *worker) takeLat() (*stats.Samples, int64) {
 
 // addSpan records the measured interval [s, e] of a Do on w: its time, the
 // first start of every open sequence execution that has none yet, and the
-// interval itself when w is tracked.
+// interval itself when a union needs it.
 func (w *worker) addSpan(s, e int64) {
 	w.doNs += e - s
 	w.spans++
@@ -362,52 +376,29 @@ func (w *worker) addSpan(s, e int64) {
 		w.firsts[i] = s
 	}
 	w.lastEnd = max(w.lastEnd, e)
-	if w.track {
-		w.ivs = append(w.ivs, ival{s, e})
+	if w.out != nil {
+		w.out.push(s, e)
 	}
 }
 
 // addScope records on w a scope that ran with other goroutines or on a
-// virtual timeline: set, its measured intervals (sorted and disjoint), and
-// elapsed, its measured time. A scope can start before work w already
-// recorded inside it (a background item's first Do), so every open
-// execution's first start becomes the earlier of the two.
-func (w *worker) addScope(set []ival, elapsed int64) {
+// virtual timeline: its measured intervals, from first to last (none when
+// !nonEmpty), and elapsed, its measured time. The intervals themselves already
+// reached w's union, if any, as the scope produced them. A scope can start
+// before work w already recorded inside it (a background item's first Do),
+// so every open execution's first start becomes the earlier of the two.
+func (w *worker) addScope(first, last int64, nonEmpty bool, elapsed int64) {
 	w.doNs += elapsed
-	if len(set) == 0 {
+	if !nonEmpty {
 		return
 	}
 	w.spans++
-	first := set[0].s
 	for i := range w.firsts {
 		if w.firsts[i] < 0 || w.firsts[i] > first {
 			w.firsts[i] = first
 		}
 	}
-	w.lastEnd = max(w.lastEnd, set[len(set)-1].e)
-	if w.track {
-		w.ivs = append(w.ivs, set...)
-	}
-}
-
-// mergeSpans sorts all in place and merges its overlapping or touching
-// intervals; it returns the merged intervals (a prefix of all) and the length
-// of their union.
-func mergeSpans(all []ival) ([]ival, int64) {
-	slices.SortFunc(all, func(a, b ival) int { return cmp.Compare(a.s, b.s) })
-	out := all[:0]
-	for _, x := range all {
-		if n := len(out); n > 0 && x.s <= out[n-1].e {
-			out[n-1].e = max(out[n-1].e, x.e)
-			continue
-		}
-		out = append(out, x)
-	}
-	var total int64
-	for _, x := range out {
-		total += x.e - x.s
-	}
-	return out, total
+	w.lastEnd = max(w.lastEnd, last)
 }
 
 type outcome struct {
@@ -428,9 +419,13 @@ func (r *run) readEngineProps() {
 	maxRec, _ := r.rc.PropInt(PropRecordsMax)  // registered by NewRegistry, validated by Bind
 	every, _ := r.rc.PropInt(PropLatencyEvery) // registered by NewRegistry, validated by Bind
 	exact, _ := r.rc.PropBool(PropAllocExact)  // registered by NewRegistry, validated by Bind
+	latMax, _ := r.rc.PropInt(PropLatencyMax)  // registered by NewRegistry, validated by Bind
+	spanMax, _ := r.rc.PropInt(PropSpansMax)   // registered by NewRegistry, validated by Bind
 	r.maxRecords.Store(maxRec)
 	r.every.Store(every)
 	r.exact.Store(exact)
+	r.latMax.Store(latMax)
+	r.spanMax.Store(spanMax)
 }
 
 // markPaced fills r.paced: whether n's subtree holds a paced sequence.
@@ -632,37 +627,6 @@ func (r *run) counts(n *node, record bool) (recs, lats int64) {
 	return r.satAdd(r.satMul(reps, cr), own), r.satAdd(r.satMul(reps, cl), ownLat)
 }
 
-// spansOf returns how many measured intervals one execution of n adds to its
-// worker's list, or unknownCount when that depends on time, exhaustion or
-// other goroutines. It sizes buffers only.
-func (r *run) spansOf(n *node) int64 {
-	switch n.kind {
-	case nodeTask:
-		return 1
-	case nodeControl, nodeReport:
-		return 0
-	}
-	if n.parallel || n.hasBg {
-		return unknownCount
-	}
-	if n.stepNs > 0 {
-		return 1
-	}
-	var per int64
-	for _, c := range n.children {
-		x := r.spansOf(c)
-		if x < 0 {
-			return unknownCount
-		}
-		per = r.satAdd(per, x)
-	}
-	reps := r.repetitions(n)
-	if reps < 0 {
-		return unknownCount
-	}
-	return r.satMul(reps, per)
-}
-
 // samplesOf returns how many latency samples one execution of the ">"
 // sequence n records at most, or unknownCount. It sizes buffers only.
 func (r *run) samplesOf(n *node) int64 {
@@ -808,11 +772,18 @@ func setPace(rec *Record, w *worker, m *mark, slack time.Duration) {
 	rec.PaceLateStarts = w.pace.lateStarts - m.pace0.lateStarts
 }
 
-// seqRecord builds the record of the sequence or block n that began at m:
-// set is its measured intervals when it ran with other goroutines (nil for
-// a serial sequence, whose bounds w's counters hold), fi its index in
-// w.firsts.
-func (r *run) seqRecord(n *node, w *worker, m *mark, o outcome, elapsed int64, fi int, set []ival, lat *stats.Samples) Record {
+// bounds is the first start and last end of a scope's measured intervals
+// (none when !any).
+type bounds struct {
+	first, last int64
+	any         bool
+}
+
+// seqRecord builds the record of the sequence or block n that began at m: sc
+// is the bounds of its measured intervals when it ran with other goroutines
+// (nil for a serial sequence, whose bounds w's counters hold), fi its index
+// in w.firsts.
+func (r *run) seqRecord(n *node, w *worker, m *mark, o outcome, elapsed int64, fi int, sc *bounds, lat *stats.Samples) Record {
 	rec := r.baseRecord(n, w, m, o)
 	if lat != nil {
 		rec.Latency, rec.LatencyEvery = lat, r.every.Load()
@@ -820,9 +791,9 @@ func (r *run) seqRecord(n *node, w *worker, m *mark, o outcome, elapsed int64, f
 	start := m.t0.Sub(r.start).Nanoseconds()
 	end := start
 	switch {
-	case len(set) > 0:
-		start, end = set[0].s, set[len(set)-1].e
-	case set == nil && w.spans != m.spans0:
+	case sc != nil && sc.any:
+		start, end = sc.first, sc.last
+	case sc == nil && w.spans != m.spans0:
 		start, end = w.firsts[fi], w.lastEnd
 	}
 	if exact := r.exactNow(w) && m.exact0 && w.taint == m.taint0; exact {
@@ -917,7 +888,9 @@ func (r *run) execTask(ctx context.Context, n *node, w *worker, record bool, not
 	}
 	v, verify := s.v, s.v != nil
 	if h != nil {
-		h.Record(delay + elapsed)
+		if err := r.recordLat(w, h, delay+elapsed, n); err != nil {
+			return outcome{}, errors.Join(err, s.t.Teardown(ctx, r.rc, res))
+		}
 	}
 	if verify {
 		if !post.exact {
@@ -985,6 +958,49 @@ func isExpected(tt *TaskType, err error) bool {
 	return slices.ContainsFunc(tt.Expected, func(e error) bool { return errors.Is(err, e) })
 }
 
+// latChunk is the number of samples after which a worker of a ">" block adds
+// its count to the block's shared count, so the workers touch the shared
+// counter once per latChunk samples, outside every measured interval.
+const latChunk = 4096
+
+// latPool counts the samples the workers of one ">" parallel block execution
+// recorded and added so far; the block's set is their union.
+type latPool struct{ n atomic.Int64 }
+
+// recordLat records v into h, the latency set of the ">" execution that runs
+// n on w, and enforces latency.max on that execution's set: every sample is
+// kept exactly, and a set holding more than latency.max samples aborts the
+// run with ErrLatencyLimit rather than being truncated or approximated. A
+// serial set is checked at every sample. The workers of a parallel block
+// count locally and add to w.latPool every latChunk samples: the shared count
+// never exceeds the true total, so it fails as soon as it shows the bound
+// exceeded, and execPar checks the merged set's exact count, so the run
+// fails if and only if the set exceeds the bound, while memory never exceeds
+// latency.max plus latChunk samples per worker.
+func (r *run) recordLat(w *worker, h *stats.Samples, v int64, n *node) error {
+	if w.latPool == nil {
+		if int64(h.Count()) >= r.latMax.Load() { //nolint:gosec // G115: a count never exceeds latency.max < 2^63
+			return r.latErr(n.path)
+		}
+		h.Record(v)
+		return nil
+	}
+	h.Record(v)
+	w.latUnpub++
+	if w.latUnpub == latChunk {
+		w.latUnpub = 0
+		if w.latPool.n.Add(latChunk) > r.latMax.Load() {
+			return r.latErr(n.path)
+		}
+	}
+	return nil
+}
+
+func (r *run) latErr(path string) error {
+	return fmt.Errorf("%w: more than %d latency samples in one '>' execution at %s; raise %s or sample with %s",
+		ErrLatencyLimit, r.latMax.Load(), path, PropLatencyMax, PropLatencyEvery)
+}
+
 // latSet returns w's reusable latency set, emptied and sized for k samples
 // when k is known.
 func (w *worker) latSet(k int64) *stats.Samples {
@@ -1042,7 +1058,9 @@ func (r *run) execSeq(ctx context.Context, n *node, w *worker, record bool, notA
 		}
 	}
 	if h != nil {
-		h.Record(delay + elapsed)
+		if err := r.recordLat(w, h, delay+elapsed, n); err != nil {
+			return outcome{}, err
+		}
 	}
 	return total, nil
 }
@@ -1075,30 +1093,37 @@ func (r *run) execSerial(ctx context.Context, n *node, w *worker, childRecord bo
 		deadline = t0.Add(n.dur)
 	}
 	var pace *pacer
+	t0ns := t0.Sub(r.start).Nanoseconds()
 	if n.stepNs > 0 {
 		pace = &pacer{start: t0, stepNs: n.stepNs}
 		w.vEnd = t0
+		// The virtual timeline replaces the measured intervals inside it: they
+		// reach no union, and the timeline's segments reach w's.
+		out, vout, vprev := w.out, w.vout, w.vprev
+		w.vout, w.vprev, w.out = out, t0ns, nil
+		defer func() { w.out, w.vout, w.vprev = out, vout, vprev }()
 	}
-	doNs0, i0, track0 := w.doNs, len(w.ivs), w.track
+	doNs0 := w.doNs
 	var total outcome
 	var err error
 	if !n.hasBg {
 		total, err = r.loop(ctx, n, w, childRecord, lat, deadline, pace, nil)
 	} else {
-		w.track = true // the union with the background items needs w's intervals
 		g := newBgGroup(ctx)
+		outer := w.out
+		g.u = r.newUnion(outer, g.fail)
+		w.out = g.u.member(time.Since(r.start).Nanoseconds())
 		total, err = r.loop(g.fgCtx, n, w, childRecord, lat, deadline, pace, g)
+		w.out.finish()
+		w.out = outer
 		bo, bgErr := g.stop(r, w)
-		all := slices.Clone(w.ivs[i0:])
-		for _, bw := range g.workers {
-			all = append(all, bw.ivs...)
-		}
-		w.ivs, w.track = w.ivs[:i0], track0
-		set, union := mergeSpans(all)
+		sc, union, uErr := g.u.result()
 		w.doNs = doNs0
 		w.taint++ // background goroutines allocated beside w's Dos
-		w.addScope(set, union)
+		w.addScope(sc.first, sc.last, sc.any, union)
 		switch {
+		case uErr != nil:
+			return outcome{}, uErr
 		case bgErr != nil:
 			return outcome{}, bgErr
 		case err != nil:
@@ -1125,12 +1150,9 @@ func (r *run) execSerial(ctx context.Context, n *node, w *worker, childRecord bo
 		slotEnd = now
 	}
 	ve := latest(w.vEnd, slotEnd).Sub(t0).Nanoseconds()
-	s := t0.Sub(r.start).Nanoseconds()
-	if w.track {
-		w.ivs = w.ivs[:i0]
-	}
+	w.vSegment(t0ns + ve)
 	w.doNs = doNs0
-	w.addScope([]ival{{s, s + ve}}, ve)
+	w.addScope(t0ns, t0ns+ve, true, ve)
 	return total, nil
 }
 
@@ -1172,8 +1194,20 @@ func (r *run) pacedStep(ctx context.Context, c *node, w *worker, record bool, la
 		return outcome{}, err
 	}
 	w.vEnd = vStart.Add(time.Duration(w.doNs - d0))
+	w.vSegment(w.vEnd.Sub(r.start).Nanoseconds())
 	pace.done.Add(1)
 	return o, nil
+}
+
+// vSegment extends the paced timeline w runs to end (ns after the run's
+// start): the segment from the previous end reaches w.vout. The timeline is
+// contiguous from its start, as the paced execution's elapsed time counts it,
+// and never moves backwards.
+func (w *worker) vSegment(end int64) {
+	if w.vout != nil && end > w.vprev {
+		w.vout.push(w.vprev, end)
+		w.vprev = end
+	}
 }
 
 func (r *run) loop(ctx context.Context, n *node, w *worker, childRecord bool, lat *stats.Samples,
@@ -1321,6 +1355,7 @@ type bgGroup struct {
 	total   outcome
 	err     error
 	workers []*worker // owned by the starting goroutine; read after wg.Wait
+	u       *union    // the exact union of the sequence's and its items' measured intervals
 }
 
 func newBgGroup(ctx context.Context) *bgGroup {
@@ -1340,14 +1375,10 @@ func (g *bgGroup) fail(err error) {
 }
 
 // start runs item c in the background on a worker of its own that keeps the
-// identity of the starting worker w and tracks its measured intervals for the
-// sequence's union.
+// identity of the starting worker w and streams its measured intervals into
+// the sequence's union.
 func (g *bgGroup) start(r *run, c *node, w *worker, record bool) {
 	bw := r.newWorker(w.w, w.parent, c)
-	bw.track = true
-	if k := r.spansOf(c); k > 0 {
-		bw.ivs = make([]ival, 0, min(k, maxPrealloc))
-	}
 	recs, lats := r.counts(c, record)
 	if recs > 0 {
 		bw.pend = make([]pending, 0, recs)
@@ -1367,11 +1398,17 @@ func (g *bgGroup) start(r *run, c *node, w *worker, record bool) {
 		g.fail(err)
 		return
 	}
+	// Its intervals all start after this reading, which is no earlier than
+	// anything the union has released: w is a member whose intervals all
+	// ended before it.
+	bw.out = g.u.member(time.Since(r.start).Nanoseconds())
+	bw.own = bw.out
 	g.workers = append(g.workers, bw)
 	w.bgRunning++
 	g.wg.Add(1)
 	go func() {
 		defer g.wg.Done()
+		defer bw.own.finish()
 		o, err := r.exec(g.bgCtx, c, bw, record, time.Time{})
 		switch {
 		case err == nil:
@@ -1466,6 +1503,12 @@ func (r *run) execPar(ctx context.Context, n *node, w *worker, record bool, notA
 	if err != nil {
 		return outcome{}, err
 	}
+	if ownLat {
+		pool := new(latPool)
+		for _, cw := range ws {
+			cw.latPool = pool
+		}
+	}
 	outs := make([]workerOut, width)
 	var first parFirst
 	var wg, ready sync.WaitGroup
@@ -1488,6 +1531,7 @@ func (r *run) execPar(ctx context.Context, n *node, w *worker, record bool, notA
 				wl.Reset()
 			}
 			o, err := r.runWorker(pctx, n.children[int64(i)%k], cw, childRecord, wl, every, deadline, pace)
+			cw.own.finish()
 			outs[i].o = o
 			if err != nil {
 				first.once.Do(func() { first.err = err })
@@ -1497,6 +1541,7 @@ func (r *run) execPar(ctx context.Context, n *node, w *worker, record bool, notA
 	}
 	ready.Wait()
 	m, ok := r.admit(w, record, notAfter)
+	var u *union
 	if ok {
 		if n.dur > 0 {
 			deadline = m.t0.Add(n.dur)
@@ -1504,8 +1549,19 @@ func (r *run) execPar(ctx context.Context, n *node, w *worker, record bool, notA
 		if pace != nil {
 			pace.start = m.t0
 		}
+		// Every worker streams into the block's union: its Do intervals, or,
+		// in a paced block, the segments of its virtual timeline from t0. All
+		// of them start after the admission reading.
+		u = r.newUnion(w.out, cancel)
+		t0ns := m.t0.Sub(r.start).Nanoseconds()
 		for _, cw := range ws {
 			cw.vEnd = m.t0
+			cw.own = u.member(t0ns)
+			if pace != nil {
+				cw.vout, cw.vprev = cw.own, t0ns
+			} else {
+				cw.out = cw.own
+			}
 			if record {
 				cw.parent = m.runNum
 			}
@@ -1517,6 +1573,10 @@ func (r *run) execPar(ctx context.Context, n *node, w *worker, record bool, notA
 	wg.Wait()
 	if !ok {
 		return outcome{}, errPastDeadline
+	}
+	sc, union, uErr := u.result()
+	if uErr != nil {
+		return outcome{}, uErr
 	}
 	if first.err != nil {
 		return outcome{}, first.err
@@ -1531,50 +1591,53 @@ func (r *run) execPar(ctx context.Context, n *node, w *worker, record bool, notA
 		w.pace.lateMax = 0 // PaceLateMaxNs is this execution's own maximum
 		defer func() { w.pace.lateMax = max(w.pace.lateMax, m.pace0.lateMax) }()
 	}
-	nIv := 0
-	for _, cw := range ws {
-		nIv += len(cw.ivs)
-	}
-	all := make([]ival, 0, nIv)
 	for i, cw := range ws {
-		all = append(all, cw.ivs...)
 		vEnd = latest(vEnd, cw.vEnd)
 		w.pace.add(cw.pace)
 		total.foldWorker(outs[i].o)
 	}
-	set, elapsed := mergeSpans(all)
+	elapsed := union
 	if pace != nil {
 		// A paced block's time is its workers' virtual timeline, measured to
-		// the latest virtual end (never closed at the schedule's end).
+		// the latest virtual end (never closed at the schedule's end): the
+		// union of their contiguous segments from t0.
 		elapsed = vEnd.Sub(m.t0).Nanoseconds()
 		s := m.t0.Sub(r.start).Nanoseconds()
-		set = []ival{{s, s + elapsed}}
+		sc = bounds{first: s, last: s + elapsed, any: true}
 	}
 	if n.disabled {
 		total.count = 0
 	}
 	w.taint++ // its workers allocated concurrently: no exact allocation figure
-	w.addScope(set, elapsed)
+	w.addScope(sc.first, sc.last, sc.any, elapsed)
 	for _, cw := range ws {
 		if err == nil {
 			err = r.handOver(w, cw)
 		}
 	}
 	if lat != nil {
+		var k uint64
+		for _, cw := range ws {
+			k += cw.latBuf.Count()
+		}
+		if int64(k) > r.latMax.Load() {
+			return outcome{}, r.latErr(n.path)
+		}
 		lat.Reset()
+		lat.Grow(int(k))
 		for _, cw := range ws {
 			lat.Merge(cw.latBuf)
 		}
 	}
 	if err == nil && record {
-		rec := r.seqRecord(n, w, &m, total, elapsed, 0, set, lat)
+		rec := r.seqRecord(n, w, &m, total, elapsed, 0, &sc, lat)
 		if pace != nil {
 			setPace(&rec, w, &m, pace.slack())
 		}
 		err = r.out(w, n, &rec)
 	}
-	if h != nil {
-		h.Record(delay + elapsed)
+	if err == nil && h != nil {
+		err = r.recordLat(w, h, delay+elapsed, n)
 	}
 	if err != nil {
 		return outcome{}, err
@@ -1590,10 +1653,6 @@ func (r *run) parWorkers(n *node, w *worker, width int, childRecord, ownLat, res
 	for i := range ws {
 		c := n.children[int64(i)%k]
 		cw := r.newWorker(Worker{Index: i, Width: width}, w.parent, c)
-		cw.track = true
-		if d := r.spansOf(c); d > 0 {
-			cw.ivs = make([]ival, 0, min(d, maxPrealloc))
-		}
 		if n.stepNs > 0 && cw.timer == nil {
 			cw.timer = time.NewTimer(time.Hour)
 			cw.timer.Stop()
@@ -1697,4 +1756,279 @@ func (r *run) control(ctx context.Context, n *node, w *worker) error {
 		return r.taskErr(n, w, "control", err)
 	}
 	return nil
+}
+
+// ---- exact unions of measured intervals ----
+//
+// A parallel block, or a sequence with background items, is timed by the
+// length of the union of its members' measured intervals. Keeping every
+// interval until the scope ends costs 16 bytes per Do; the union below is
+// computed exactly while the scope runs instead, so memory holds only what a
+// member may still overlap, already merged.
+//
+// Each member (a worker) produces a stream of intervals whose starts never
+// decrease, because one goroutine runs them one after another. So once a
+// member has published intervals ending at wm, none of its later intervals
+// starts before wm (its watermark). Every published batch is merged at once
+// into pend, the sorted, disjoint union of everything published and not yet
+// closed (union is associative, so merging early changes nothing), and every
+// interval of pend that ends before L, the smallest watermark, is closed: no
+// member can extend it any more. The result is exactly the union of every
+// interval, touching intervals merged, as sorting them all at the end would
+// give.
+//
+// Bound: pend holds the disjoint pieces of the union after L. A member that
+// publishes regularly keeps L close to the present; a member inside a long
+// Do, or not scheduled, holds L back, and the pieces since then must be kept:
+// whether its Do covers them is not known before it ends. When many members
+// overlap, those pieces merge into a few; when they do not, their number is
+// bounded run-wide by spans.max, and a run that would exceed it fails with
+// ErrSpanLimit rather than approximating the union.
+
+// Span stream tuning. A worker offers its buffer to the union, without
+// waiting for the union's lock, once it holds spanBatch intervals or its
+// oldest unpublished data is spanFlushNs old; it waits for the lock only when
+// the buffer reaches spanHardBatch, or when it finishes. Publishing is always
+// outside every measured interval.
+const (
+	spanBatch     = 1024
+	spanHardBatch = 16 * spanBatch
+	spanFlushNs   = int64(time.Millisecond)
+)
+
+// spanStream is a member's channel into a union: a local buffer of folded
+// intervals, published in batches. It is used by one goroutine at a time:
+// its worker, or, for the stream a union writes its own result into, the
+// holder of that union's lock.
+type spanStream struct {
+	u       *union
+	m       *unionMember
+	buf     []ival
+	lastPub int64
+}
+
+// push appends [s, e] (s no earlier than any start pushed before) to the
+// stream, folding it into the previous interval when they overlap or touch.
+func (st *spanStream) push(s, e int64) {
+	if n := len(st.buf); n > 0 && s <= st.buf[n-1].e {
+		st.buf[n-1].e = max(st.buf[n-1].e, e)
+	} else {
+		st.buf = append(st.buf, ival{s, e})
+	}
+	if n := len(st.buf); n >= spanBatch || e-st.lastPub >= spanFlushNs {
+		st.publish(n >= spanHardBatch)
+	}
+}
+
+// publish hands the buffer to the union: always when wait, else only when
+// the union's lock is free (the worker keeps buffering otherwise).
+func (st *spanStream) publish(wait bool) {
+	u := st.u
+	if wait {
+		u.mu.Lock()
+	} else if !u.mu.TryLock() {
+		return
+	}
+	end := st.buf[len(st.buf)-1].e
+	u.add(st.m, st.buf, end, false)
+	u.mu.Unlock()
+	st.buf = st.buf[:0]
+	st.lastPub = end
+}
+
+// finish publishes what remains and marks the member done: it adds no more
+// intervals. A nil stream is a no-op.
+func (st *spanStream) finish() {
+	if st == nil {
+		return
+	}
+	st.u.mu.Lock()
+	st.u.add(st.m, st.buf, math.MaxInt64, true)
+	st.u.mu.Unlock()
+	st.buf = nil
+}
+
+// unionMember is one member of a union.
+type unionMember struct {
+	wm int64 // no later interval of the member starts before wm (MaxInt64: done)
+	hi int   // index in union.wms
+}
+
+// union is the exact union of the measured intervals of one scope's members,
+// computed as they arrive. Its closed intervals go, in order, to out, the
+// stream of the worker that owns the scope (nil: only their total is kept).
+// All fields are guarded by mu.
+type union struct {
+	mu      sync.Mutex
+	r       *run
+	out     *spanStream
+	onErr   func(error)    // stops the scope when the union fails
+	wms     []*unionMember // min-heap by watermark
+	pend    []ival         // published, merged and not yet closed: sorted, disjoint, never touching
+	tmp     []ival
+	held    int64 // len(pend), as counted in run.spansHeld
+	total   int64
+	sc      bounds
+	err     error
+	members int
+	done    int
+}
+
+func (r *run) newUnion(out *spanStream, onErr func(error)) *union {
+	return &union{r: r, out: out, onErr: onErr}
+}
+
+// member registers a member none of whose intervals will start before wm,
+// and returns its stream. wm must be no earlier than anything the union has
+// closed.
+func (u *union) member(wm int64) *spanStream {
+	m := &unionMember{wm: wm}
+	u.mu.Lock()
+	m.hi = len(u.wms)
+	u.wms = append(u.wms, m)
+	u.wmUp(m.hi)
+	u.members++
+	u.mu.Unlock()
+	return &spanStream{u: u, m: m, buf: make([]ival, 0, 64), lastPub: wm}
+}
+
+// add merges m's published intervals buf (sorted, disjoint) into pend, sets
+// m's watermark to wm, closes what no member can still extend, and checks the
+// run-wide bound.
+func (u *union) add(m *unionMember, buf []ival, wm int64, done bool) {
+	if u.err == nil && len(buf) > 0 {
+		u.merge(buf)
+	}
+	m.wm = wm
+	u.wmDown(m.hi)
+	if done {
+		u.done++
+	}
+	if u.err != nil {
+		return
+	}
+	u.close()
+	n := int64(len(u.pend))
+	held := u.r.spansHeld.Add(n - u.held)
+	u.held = n
+	if held > u.r.spanMax.Load() {
+		u.fail(fmt.Errorf("%w: %d disjoint measured intervals awaiting the exact union of a scope exceed %s = %d; raise it",
+			ErrSpanLimit, held, PropSpansMax, u.r.spanMax.Load()))
+	}
+}
+
+// merge folds buf into pend. Only the part of pend that buf can reach, from
+// the first interval ending at or after buf's first start, is rewritten.
+func (u *union) merge(buf []ival) {
+	p := u.pend
+	i, _ := slices.BinarySearchFunc(p, buf[0].s, func(x ival, s int64) int { return cmp.Compare(x.e, s) })
+	tail := p[i:]
+	t := u.tmp[:0]
+	a, b := 0, 0
+	for a < len(tail) || b < len(buf) {
+		var x ival
+		if b == len(buf) || (a < len(tail) && tail[a].s <= buf[b].s) {
+			x = tail[a]
+			a++
+		} else {
+			x = buf[b]
+			b++
+		}
+		if n := len(t); n > 0 && x.s <= t[n-1].e {
+			t[n-1].e = max(t[n-1].e, x.e)
+		} else {
+			t = append(t, x)
+		}
+	}
+	p = append(p[:i], t...) // p[i-1].e < buf[0].s and < tail[0].s: nothing to fold at the seam
+	u.pend = p
+	u.tmp = t[:0]
+}
+
+// close closes, in order, every interval of pend that ends before the
+// smallest watermark.
+func (u *union) close() {
+	limit := int64(math.MaxInt64)
+	if len(u.wms) > 0 {
+		limit = u.wms[0].wm
+	}
+	k := 0
+	for k < len(u.pend) && u.pend[k].e < limit {
+		u.emit(u.pend[k])
+		k++
+	}
+	if k > 0 {
+		u.pend = u.pend[:copy(u.pend, u.pend[k:])]
+	}
+}
+
+// emit closes iv, an interval of the union: its length counts, and it goes to
+// the owner's stream.
+func (u *union) emit(iv ival) {
+	u.total += iv.e - iv.s
+	if !u.sc.any {
+		u.sc.first, u.sc.any = iv.s, true
+	}
+	u.sc.last = iv.e
+	if u.out != nil {
+		u.out.push(iv.s, iv.e)
+	}
+}
+
+// fail records err, drops what the union holds and stops the scope.
+func (u *union) fail(err error) {
+	u.err = err
+	u.pend, u.tmp = nil, nil
+	u.r.spansHeld.Add(-u.held)
+	u.held = 0
+	u.onErr(err)
+}
+
+// result returns the union's bounds and length once every member is done, or
+// the error that stopped it.
+func (u *union) result() (bounds, int64, error) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.err != nil {
+		return bounds{}, 0, u.err
+	}
+	if u.done != u.members || len(u.pend) != 0 {
+		return bounds{}, 0, fmt.Errorf("perf: internal error: union read with %d of %d members done and %d intervals held", u.done, u.members, len(u.pend))
+	}
+	return u.sc, u.total, nil
+}
+
+// wmUp and wmDown restore the min-heap order of u.wms (by watermark) from i.
+func (u *union) wmUp(i int) {
+	for i > 0 {
+		p := (i - 1) / 2
+		if u.wms[p].wm <= u.wms[i].wm {
+			return
+		}
+		u.wmSwap(i, p)
+		i = p
+	}
+}
+
+func (u *union) wmDown(i int) {
+	for {
+		l := 2*i + 1
+		if l >= len(u.wms) {
+			return
+		}
+		c := l
+		if r := l + 1; r < len(u.wms) && u.wms[r].wm < u.wms[l].wm {
+			c = r
+		}
+		if u.wms[c].wm >= u.wms[i].wm {
+			return
+		}
+		u.wmSwap(i, c)
+		i = c
+	}
+}
+
+func (u *union) wmSwap(i, j int) {
+	u.wms[i], u.wms[j] = u.wms[j], u.wms[i]
+	u.wms[i].hi, u.wms[j].hi = i, j
 }

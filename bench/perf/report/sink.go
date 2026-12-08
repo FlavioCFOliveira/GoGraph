@@ -414,8 +414,8 @@ const UnitExecution = "execution"
 // ("elapsed-ns") instead. An untimed record (alloc.exact) carries no timing
 // at all. The latency quantiles are exact (p50-ns, p99-ns, p999-ns, max-ns),
 // named sampled-p50-ns and so on when latency.every sampled one execution in
-// several. Every value is the exact float64 of its quotient, written in
-// shortest form.
+// several. Every value is the float64 nearest to its exact quotient (one
+// rounding: stats.Rate for the rate), written in shortest form.
 func benchMetrics(in *metricIn) []MetricValue {
 	var m []MetricValue
 	counted := in.count > 0 && in.unit != "" && !in.disabled
@@ -424,7 +424,7 @@ func benchMetrics(in *metricIn) []MetricValue {
 		if !in.untimed {
 			m = append(m, MetricValue{float64(in.elapsed) / c, "ns/op"})
 			if in.hasWall && in.wall > 0 {
-				m = append(m, MetricValue{c * 1e9 / float64(in.wall), in.unit + "/s"})
+				m = append(m, MetricValue{stats.Rate(in.count, in.wall), in.unit + "/s"})
 			}
 		}
 		if in.alloc != nil {

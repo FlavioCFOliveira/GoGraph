@@ -112,6 +112,8 @@ Engine properties:
 | `parallel.max` | `4096` | bound on every parallel width, checked at bind time |
 | `records.max` | `1000000` | bound on records between `ClearStats` controls |
 | `latency.every` | `1` | inside `>`, time one direct-child execution in N |
+| `latency.max` | `10000000` | samples one `>` execution keeps (8 bytes each); one more aborts the run with `ErrLatencyLimit` |
+| `spans.max` | `10000000` | disjoint measured intervals (16 bytes each) the run holds at once for exact unions; more aborts the run with `ErrSpanLimit` |
 | `alloc.exact` | `false` | exact per-record allocation figures (section 5.1); the reads perturb timings |
 
 A family may declare a property with three options that only properties
@@ -229,6 +231,35 @@ engine's own work lie outside every measured interval by construction, so no
 record is ever charged for them: each worker accumulates the intervals of its
 `Do` calls, and an enclosing record measures exactly what accumulated during
 it.
+
+**Bounded memory.** Neither store grows silently, and neither is ever
+approximated:
+
+* A serial sequence keeps only the sum of its `Do` intervals. A parallel block
+  or a sequence with background items computes its union while it runs: each
+  worker publishes its intervals in batches (1024 intervals or 1 ms, outside
+  every measured interval) with its watermark, the end of its last interval,
+  before which none of its later intervals can start. Every batch is merged at
+  once into the disjoint union of what is still open, and every piece that
+  ends before the smallest watermark is closed. The result equals sorting and
+  merging every interval. Memory holds only the disjoint pieces after the
+  smallest watermark: a worker inside a long `Do`, or not scheduled, holds it
+  back, because its `Do` may still cover them. `spans.max` bounds those pieces
+  run-wide; a run that would exceed it fails with `ErrSpanLimit`, naming the
+  property. A paced timeline streams its contiguous segments the same way.
+* Every latency sample is kept. One `>` execution keeps at most `latency.max`
+  samples; one more fails the run with `ErrLatencyLimit`, naming
+  `latency.max` and `latency.every`. In a `>` parallel block the workers share
+  the bound: each adds its count to a shared counter every 4096 samples and
+  the merged set is counted exactly, so the run fails if and only if the set
+  exceeds the bound, holding at most 4096 samples per worker beyond it. The
+  bound applies to each `>` execution; W concurrent executions hold up to W
+  times it.
+
+Measured on an Apple M4 (10 cores) with `SelfWork(n: 1)` for 5 s: a width-8
+block of 115,960,001 `Do` calls (spans only) peaks at 31,031,296 bytes of
+resident memory, where keeping every interval peaked at 6,632,669,184 bytes
+for 128,773,392 calls.
 
 Allocation figures are exact or absent. `runtime/metrics` publishes small
 allocations only when a cached span is replaced, so it cannot give a
@@ -356,11 +387,27 @@ disk usage (`durability.*`).
   work (so concurrent worker records give their combined throughput, and no
   rate is written when that union is not determinable), and the union of
   their latency sample sets; percentiles are never averaged.
-* `compare.md` and the `publish` tables print benchstat statistics (medians,
-  deltas) with 4 significant digits, rounded textually: a median whose
-  confidence interval is a few per cent carries no meaning in its fifth
-  digit, and no binary-float noise is printed. `compare.txt` and the sample
-  files keep every digit.
+* `compare.md` and the `publish` tables print no rounded figure. Medians are
+  recomputed exactly from the recorded values in their recorded unit (ns/op,
+  p50-ns, MB/s, bytes), never from benchstat's seconds-scaled output: the
+  median is the middle value, or the exact mean of the middle pair, and the
+  delta is (candidate − base)·100/base in exact rational arithmetic. A value
+  whose decimal expansion terminates is printed digit for digit; a quotient
+  that never terminates (100/3) is printed as the shortest decimal of its
+  nearest float64. Durations move to µs, ms or s by shifting the decimal
+  point in the text. The p-value of benchstat's Mann-Whitney U test and the
+  95 % confidence interval of a median are computed by the project
+  (`bench/perf/stats`, a port of the go-moremath code benchstat uses): p is
+  an exact ratio of arrangement counts, ties included, wherever benchstat
+  uses the exact distribution (no ties and at most 50 values per side, or
+  ties and at most 25), and the normal approximation benchstat uses
+  otherwise; the interval takes benchstat's order statistics and its
+  percentage, max(hi/median − 1, 1 − lo/median)·100, is computed exactly.
+  A row is significant when p ≤ 0.05. Every median, p-value, verdict and
+  interval is cross-checked against benchstat's to its printed precision
+  (median relative difference at most 1e-9, p within 0.0005, interval within
+  0.5 percentage points, same verdict), else the command fails.
+  `compare.txt` and the sample files keep benchstat's full output.
 * `warmup.tsv` holds the median time per operation of every task and round
   across processes, with the round-over-round change; keys without a count
   (mixed-unit sequences, disabled items) and untimed keys have no time per
@@ -632,6 +679,7 @@ go test ./cmd/gograph-bench -run TestCatalogueFresh -update
 | `fsync.seed` | int | 0 | seed of the fsync latency |
 | `graphalytics.dir` | string |  | Graphalytics dataset cache root (empty: $GOGRAPH_GRAPHALYTICS_DIR, else the user cache) |
 | `latency.every` | int | 1 | time one direct-child execution in N inside a '>' sequence |
+| `latency.max` | int | 10000000 | maximum latency samples one '>' execution keeps; more aborts the run |
 | `lpgmvcc.fail.round` | int | -1 | round in which write tasks fail (-1: never) |
 | `metrics.backend` | string | noop | process metrics backend, header only, one per run: noop or prometheus |
 | `parallel.max` | int | 4096 | maximum width of a parallel block |
@@ -641,6 +689,7 @@ go test ./cmd/gograph-bench -run TestCatalogueFresh -update
 | `seed` | string |  | run seed, a decimal uint64 |
 | `selftest.fail.round` | int | -1 | round in which SelfWork fails (-1: never) |
 | `selftest.fail.worker` | int | -1 | worker on which SelfWork fails (-1: any) |
+| `spans.max` | int | 10000000 | maximum measured intervals held for exact union merging; more aborts the run |
 | `structure.iters` | int | 1 | per-worker repetitions of the structure kernels, written ': ${structure.iters}' |
 | `tier2.iters` | int | 1 | per-worker repetitions of the tier2 kernels, written ': ${tier2.iters}' |
 | `workers` | int | 1 | width of parallel blocks written '[ … ] : ${workers}' |

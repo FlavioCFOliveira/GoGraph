@@ -1,10 +1,13 @@
 package publish
 
 import (
+	"math/big"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/stats"
 )
 
 func TestQuantileNearestRank(t *testing.T) {
@@ -63,14 +66,22 @@ func TestWriteSectionAppendsWithoutMarkers(t *testing.T) {
 	}
 }
 
-// TestStatisticsArePublishedWithMeaningfulPrecision pins audit R5 of rmp
-// #3284: a benchstat median is published with 4 significant digits, rounded
-// textually, never with the 15 digits of its float64 or its binary noise.
-func TestStatisticsArePublishedWithMeaningfulPrecision(t *testing.T) {
+// TestPublishedFiguresAreExact is the regression test of the no-rounding rule
+// of rmp #3284 (it replaces audit R5's 4-significant-digit rule): a median is
+// printed digit for digit, a duration is moved to a larger unit textually, and
+// no binary scaling noise or rounding appears.
+func TestPublishedFiguresAreExact(t *testing.T) {
 	t.Parallel()
 	for _, c := range [][2]string{
-		{stat(1845.37950030283), "1,845"}, {stat(300.666250361151), "300.7"}, {stat(12345.6), "12,350"}, {stat(0.30000000000000004), "0.3"},
-		{statSeconds(1.6895849999999998e-4), "169 µs"}, {statSeconds(1.314979e-3), "1.315 ms"}, {statSeconds(5.36e-8), "53.6 ns"},
+		{nsText(big.NewRat(337917, 2)), "168.9585 µs"}, // 168958.5 ns: never "169 µs" nor 168.95849999999998
+		{nsText(big.NewRat(1314979, 1)), "1.314979 ms"},
+		{nsText(big.NewRat(107, 2)), "53.5 ns"},
+		{nsText(big.NewRat(1000, 1)), "1 µs"},
+		{nsText(big.NewRat(1500000001, 1)), "1.500000001 s"},
+		{nsText(big.NewRat(0, 1)), "0 ns"},
+		{groupText(stats.DecimalString(big.NewRat(184537950030283, 100000000000))), "1,845.37950030283"},
+		{groupText(stats.DecimalString(stats.RateRat(1000, 3000000000))), "333.3333333333333"}, // non-terminating: nearest float64
+		{groupInt(1234567), "1,234,567"}, {groupInt(999), "999"}, {shiftLeft("5", 3), "0.005"}, {shiftLeft("12000", 3), "12"},
 	} {
 		if c[0] != c[1] {
 			t.Errorf("got %q, want %q", c[0], c[1])
@@ -78,17 +89,18 @@ func TestStatisticsArePublishedWithMeaningfulPrecision(t *testing.T) {
 	}
 }
 
-// TestGroupAndSeconds pins exact formatting (audit C22): values are written
-// with float64's 15 guaranteed significant digits, scaled textually.
-func TestGroupAndSeconds(t *testing.T) {
+// TestMedianOverIsExact: the median over processes of a rate is the exact
+// mean of the two middle exact rates, never the mean of two rounded floats.
+func TestMedianOverIsExact(t *testing.T) {
 	t.Parallel()
-	for _, c := range [][2]string{
-		{group(1234567.891), "1,234,567.891"}, {group(999), "999"}, {group(1000), "1,000"}, {group(0.0004), "0.0004"},
-		{seconds(5.36e-8), "53.6 ns"}, {seconds(1.79e-4), "179 µs"}, {seconds(0.01027), "10.27 ms"}, {seconds(1.5), "1.5 s"},
-		{seconds(1.2345678901e-5), "12.345678901 µs"}, {seconds(1.6895849999999998e-4), "168.9585 µs"},
-	} {
-		if c[0] != c[1] {
-			t.Errorf("got %q, want %q", c[0], c[1])
-		}
+	sd := &sampleDir{}
+	for _, ns := range []int64{3, 7, 11, 13} {
+		sd.procs = append(sd.procs, &proc{levels: map[int]*level{1: {read: make([]int64, 1), parNs: ns}}})
+	}
+	got := medianOver(sd, 1, func(l *level) *big.Rat { return classRate(l, classRead) })
+	want := new(big.Rat).Add(big.NewRat(1e9, 7), big.NewRat(1e9, 11))
+	want.Quo(want, big.NewRat(2, 1))
+	if got.Cmp(want) != 0 {
+		t.Fatalf("median %s, want %s", got.RatString(), want.RatString())
 	}
 }

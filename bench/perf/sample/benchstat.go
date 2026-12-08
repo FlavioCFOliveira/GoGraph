@@ -9,11 +9,14 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/big"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/stats"
 )
 
 // FindBenchstat returns path when it is non-empty, else the benchstat binary
@@ -67,30 +70,35 @@ func benchstat(ctx context.Context, bin, dir string, args ...string) ([]byte, er
 	return stdout.Bytes(), nil
 }
 
-// statRow is one benchmark row of a two-file benchstat comparison.
+// statRow is one benchmark row of a two-file benchstat comparison. unit,
+// base and cand are first benchstat's own (its unit scaled to seconds or
+// bytes, its medians as it printed them); exactRows replaces them by the
+// unit recorded in base.txt and cand.txt and the exact medians of the
+// recorded values, so compare.md never prints a binary scaling artefact.
 type statRow struct {
 	unit, name string
-	base, cand float64
+	base, cand *big.Rat
 	// sig is benchstat's verdict: the "vs base" column is not "~".
 	sig bool
 	p   string
 }
 
-// delta is the relative change from base to candidate, in percent.
-func (r *statRow) delta() float64 {
-	if r.base == 0 {
-		return math.NaN()
+// delta is the exact relative change from base to candidate, in percent, or
+// nil when base is 0.
+func (r *statRow) delta() *big.Rat {
+	if r.base.Sign() == 0 {
+		return nil
 	}
-	return (r.cand/r.base - 1) * 100
+	return pctChange(r.base, r.cand)
 }
 
 // worse reports whether the change is a regression: higher is better for
 // rates ("x/s"), lower for everything else.
 func (r *statRow) worse() bool {
 	if isRate(r.unit) {
-		return r.cand < r.base
+		return r.cand.Cmp(r.base) < 0
 	}
-	return r.cand > r.base
+	return r.cand.Cmp(r.base) > 0
 }
 
 // parseStatCSV reads benchstat -format csv output for two inputs: tables
@@ -123,9 +131,9 @@ func parseStatCSV(r io.Reader) ([]statRow, error) {
 		if unit == "" || rec[0] == "geomean" {
 			continue
 		}
-		b, err1 := strconv.ParseFloat(rec[1], 64)
-		c, err2 := strconv.ParseFloat(rec[3], 64)
-		if err1 != nil || err2 != nil {
+		b, ok1 := new(big.Rat).SetString(rec[1])
+		c, ok2 := new(big.Rat).SetString(rec[3])
+		if !ok1 || !ok2 {
 			continue
 		}
 		rows = append(rows, statRow{unit: unit, name: rec[0], base: b, cand: c, sig: rec[5] != "~" && rec[5] != "", p: rec[6]})
@@ -154,7 +162,8 @@ type compareReport struct {
 }
 
 // writeComparison runs benchstat over base.txt and cand.txt in dir into
-// compare.txt, and writes compare.md from its CSV form.
+// compare.txt, and writes compare.md from its CSV form, with the medians
+// recomputed exactly from base.txt and cand.txt (exactRows).
 func writeComparison(ctx context.Context, bin, dir string, rep *compareReport) error {
 	if err := runBenchstat(ctx, bin, dir, "compare.txt", "base.txt", "cand.txt"); err != nil {
 		return err
@@ -167,18 +176,177 @@ func writeComparison(ctx context.Context, bin, dir string, rep *compareReport) e
 	if err != nil {
 		return err
 	}
+	if err := exactRows(dir, rows); err != nil {
+		return err
+	}
 	return writeCompareMD(filepath.Join(dir, "compare.md"), rep, rows)
 }
 
-// decimal writes a benchstat statistic of compare.md with 4 significant
-// digits, trailing zeros removed: a median over processes carries no meaning
-// in its fifth digit, 4 digits keep the rounding error at most 0.05 %, below
-// any change benchstat can call significant, and the binary noise of
-// benchstat's unit scaling (168958.5 ns read back as 1.6895849999999998e-04
-// s) and of the delta's division is never printed (audit R5 of rmp #3284;
-// benchstat's own text output uses the same precision). compare.txt keeps
-// benchstat's full output.
-func decimal(v float64) string { return strconv.FormatFloat(v, 'g', 4, 64) }
+// benchstatUnit returns the unit benchstat reports for a recorded unit and
+// the factor it scales values by: "ns" components of the numerator become
+// "sec" (×1e-9) and "MB" components "B" (×1e6). It is a port of
+// golang.org/x/perf/benchunit tidyUnit (tidy.go and parse.go at
+// v0.0.0-20261117185222-4febdb082b2c, BSD-3-Clause, Copyright 2009 The Go
+// Authors), used only to match benchstat's rows to the recorded values.
+func benchstatUnit(unit string) (string, float64) {
+	switch unit {
+	case "ns/op":
+		return "sec/op", 1e-9
+	case "MB/s":
+		return "B/s", 1e6
+	case "B/op", "allocs/op":
+		return unit, 1
+	}
+	if !strings.Contains(unit, "ns") && !strings.Contains(unit, "MB") {
+		return unit, 1
+	}
+	var out strings.Builder
+	factor := 1.0
+	denom := false
+	for i := 0; i < len(unit); {
+		c := unit[i]
+		switch c {
+		case '*':
+			denom = false
+		case '/':
+			denom = true
+		}
+		if c == '*' || c == '/' || c == '-' || c == ' ' || c == '\t' || c == '\n' || c == '\v' || c == '\f' || c == '\r' {
+			out.WriteByte(c)
+			i++
+			continue
+		}
+		j := i
+		for j < len(unit) && !strings.ContainsRune("*/- \t\n\v\f\r", rune(unit[j])) {
+			j++
+		}
+		tok := unit[i:j]
+		switch {
+		case !denom && tok == "ns":
+			tok, factor = "sec", factor/1e9
+		case !denom && tok == "MB":
+			tok, factor = "B", factor*1e6
+		}
+		out.WriteString(tok)
+		i = j
+	}
+	return out.String(), factor
+}
+
+// centerTolerance bounds the relative difference accepted between
+// benchstat's median and the exact median: benchstat scales by a power of ten
+// in binary and interpolates its median with a float64 fraction, which moves
+// the last few bits only.
+const centerTolerance = 1e-9
+
+// exactRows replaces every row's benchstat unit, medians, p-value and verdict
+// by values computed from base.txt and cand.txt in dir, in the recorded unit:
+// the exact medians (the middle value, or the exact mean of the middle pair,
+// of the decimals the files hold), the Mann-Whitney U test's p-value
+// (stats.UTest, exact for benchstat's exact sizes) and its verdict at
+// stats.CompareAlpha. Every value is cross-checked against benchstat's: a
+// median that differs beyond centerTolerance, a p-value that differs from
+// benchstat's printed one by more than its last printed digit's half unit, a
+// different verdict, or a row that matches no recorded unit fails the
+// comparison.
+func exactRows(dir string, rows []statRow) error {
+	type key struct{ name, unit string }
+	type recorded struct {
+		unit   string
+		factor float64
+		vals   []float64
+	}
+	var sides [2]map[key]*recorded
+	for s, file := range []string{"base.txt", "cand.txt"} {
+		bf, err := readBenchFile(filepath.Join(dir, file))
+		if err != nil {
+			return err
+		}
+		sides[s] = make(map[key]*recorded)
+		for _, bl := range bf.lines {
+			name := strings.TrimPrefix(bl.name, "Benchmark")
+			for _, m := range bl.metrics {
+				tu, f := benchstatUnit(m.unit)
+				k := key{name, tu}
+				rc := sides[s][k]
+				if rc == nil {
+					rc = &recorded{unit: m.unit, factor: f}
+					sides[s][k] = rc
+				}
+				if rc.unit != m.unit {
+					return fmt.Errorf("%w: %s: units %q and %q both read as %q", ErrBenchstat, name, rc.unit, m.unit, tu)
+				}
+				rc.vals = append(rc.vals, m.v)
+			}
+		}
+	}
+	for i := range rows {
+		r := &rows[i]
+		k := key{r.name, r.unit}
+		b, c := sides[0][k], sides[1][k]
+		if b == nil || c == nil {
+			return fmt.Errorf("%w: %s %s matches no recorded unit", ErrBenchstat, r.name, r.unit)
+		}
+		bm, cm := medianOf(b.vals), medianOf(c.vals)
+		if bm == nil || cm == nil {
+			return fmt.Errorf("%w: %s %s has no finite value", ErrBenchstat, r.name, r.unit)
+		}
+		for _, x := range []struct{ got, exact *big.Rat }{{r.base, bm}, {r.cand, cm}} {
+			g, _ := x.got.Float64()
+			e, _ := x.exact.Float64()
+			if e *= b.factor; math.Abs(g-e) > centerTolerance*math.Max(math.Abs(g), math.Abs(e)) {
+				return fmt.Errorf("%w: %s %s: benchstat median %v disagrees with the exact median %s %s",
+					ErrBenchstat, r.name, r.unit, g, stats.DecimalString(x.exact), b.unit)
+			}
+		}
+		p, _ := stats.UTest(rats(b.vals), rats(c.vals))
+		sig := p.Cmp(stats.RatOf(stats.CompareAlpha)) <= 0
+		if err := checkP(r, p, sig, len(b.vals), len(c.vals)); err != nil {
+			return err
+		}
+		r.unit, r.base, r.cand = b.unit, bm, cm
+		r.p, r.sig = stats.PString(p, len(b.vals), len(c.vals)), sig
+	}
+	return nil
+}
+
+// rats returns the exact decimals of vals (stats.RatOf), skipping non-finite
+// values.
+func rats(vals []float64) []*big.Rat {
+	out := make([]*big.Rat, 0, len(vals))
+	for _, v := range vals {
+		if r := stats.RatOf(v); r != nil {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// checkP compares the exact p-value and verdict with benchstat's "p=0.002
+// n=6" text and "vs base" verdict for row r: benchstat prints p with three
+// decimals, so the two must differ by at most 0.0005; it omits p when it is
+// 0, which the exact test never returns.
+func checkP(r *statRow, p *big.Rat, sig bool, n1, n2 int) error {
+	if sig != r.sig {
+		return fmt.Errorf("%w: %s %s: exact p %s gives significance %v, benchstat %v", ErrBenchstat, r.name, r.unit, stats.DecimalString(p), sig, r.sig)
+	}
+	if !strings.HasSuffix(r.p, " "+stats.SizeLabel(n1, n2)) {
+		return fmt.Errorf("%w: %s %s: benchstat reports %q, the files hold n=%d and %d", ErrBenchstat, r.name, r.unit, r.p, n1, n2)
+	}
+	ps, ok := strings.CutPrefix(r.p, "p=")
+	if !ok {
+		return fmt.Errorf("%w: %s %s: benchstat reports no p (%q), the exact p is %s", ErrBenchstat, r.name, r.unit, r.p, stats.DecimalString(p))
+	}
+	bp, ok := new(big.Rat).SetString(strings.Fields(ps)[0])
+	if !ok {
+		return fmt.Errorf("%w: %s %s: unreadable benchstat p %q", ErrBenchstat, r.name, r.unit, r.p)
+	}
+	d := new(big.Rat).Sub(p, bp)
+	if d.Abs(d).Cmp(big.NewRat(1, 2000)) > 0 {
+		return fmt.Errorf("%w: %s %s: exact p %s disagrees with benchstat's %s", ErrBenchstat, r.name, r.unit, stats.DecimalString(p), r.p)
+	}
+	return nil
+}
 
 func writeCompareMD(path string, rep *compareReport, rows []statRow) (err error) {
 	f, err := os.Create(path) //nolint:gosec // G304: the caller's out directory
@@ -207,7 +375,11 @@ func writeCompareMD(path string, rep *compareReport, rows []statRow) (err error)
 	for i := range rows {
 		r := &rows[i]
 		d := r.delta()
-		above := rep.threshold > 0 && !math.IsNaN(d) && math.Abs(d) > rep.threshold
+		above := false
+		if d != nil && rep.threshold > 0 {
+			abs := new(big.Rat).Abs(d)
+			above = abs.Cmp(stats.RatOf(rep.threshold)) > 0
+		}
 		if !r.sig && !above {
 			continue
 		}
@@ -222,12 +394,15 @@ func writeCompareMD(path string, rep *compareReport, rows []statRow) (err error)
 				mark = "**above threshold, worse**"
 			}
 		}
-		delta := decimal(d)
-		if d > 0 {
-			delta = "+" + delta
+		delta := "-"
+		if d != nil {
+			delta = stats.DecimalString(d) + "%"
+			if d.Sign() > 0 {
+				delta = "+" + delta
+			}
 		}
-		pf(w, "| `%s` | %s | %s | %s | %s%% | %s | %s | %s |\n", r.name, r.unit,
-			decimal(r.base), decimal(r.cand), delta, r.p,
+		pf(w, "| `%s` | %s | %s | %s | %s | %s | %s | %s |\n", r.name, r.unit,
+			stats.DecimalString(r.base), stats.DecimalString(r.cand), delta, r.p,
 			map[bool]string{true: "yes", false: "no"}[r.sig], mark)
 	}
 	switch {

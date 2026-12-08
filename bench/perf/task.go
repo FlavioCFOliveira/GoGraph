@@ -72,6 +72,12 @@ var (
 	// ErrRecordLimit aborts a run that would emit more records than the
 	// records.max property allows since the last ClearStats.
 	ErrRecordLimit = errors.New("perf: record limit reached")
+	// ErrLatencyLimit aborts a run in which one '>' execution would keep more
+	// latency samples than the latency.max property allows.
+	ErrLatencyLimit = errors.New("perf: latency sample limit reached")
+	// ErrSpanLimit aborts a run that would hold more measured intervals for
+	// an exact union than the spans.max property allows.
+	ErrSpanLimit = errors.New("perf: measured interval limit reached")
 	// ErrUnknownTask, ErrUnknownParam and ErrUnknownProperty are wrapped by
 	// Bind's errors for names the registry does not know.
 	ErrUnknownTask     = errors.New("perf: unknown task")

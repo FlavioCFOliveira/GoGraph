@@ -1,6 +1,11 @@
 package sample
 
 import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"math/big"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -164,7 +169,7 @@ func TestParseStatCSV(t *testing.T) {
 	if len(rows) != 3 {
 		t.Fatalf("rows %+v", rows)
 	}
-	if r := rows[0]; r.name != "A/x=1,y=2" || r.unit != "sec/op" || !r.sig || r.delta() != 100 || !r.worse() {
+	if r := rows[0]; r.name != "A/x=1,y=2" || r.unit != "sec/op" || !r.sig || r.delta().Cmp(big.NewRat(100, 1)) != 0 || !r.worse() {
 		t.Errorf("row 0 %+v", r)
 	}
 	if r := rows[1]; r.sig {
@@ -242,7 +247,7 @@ func TestProcessesTSVIsExact(t *testing.T) {
 func TestCompareMDNeverClaimsNoChangeWithTooFewSamples(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(testbin.TempDir(t), "compare.md")
-	rows := []statRow{{unit: "sec/op", name: "A", base: 100, cand: 200, sig: false, p: "p=0.100 n=3"}}
+	rows := []statRow{{unit: "sec/op", name: "A", base: big.NewRat(100, 1), cand: big.NewRat(200, 1), sig: false, p: "p=0.100 n=3"}}
 	if err := writeCompareMD(path, &compareReport{title: "t", n: 3, order: "ABBAAB"}, rows); err != nil {
 		t.Fatal(err)
 	}
@@ -255,14 +260,45 @@ func TestCompareMDNeverClaimsNoChangeWithTooFewSamples(t *testing.T) {
 	}
 }
 
-// TestCompareMDPrintsNoBinaryNoise is the regression test of audit R5 of rmp
-// #3284: compare.md writes benchstat's values and the delta with 4
-// significant digits, so 168958.5 ns read back as 1.6895849999999998e-04 s
-// prints as 0.000169 and the delta as +0.6164 %.
-func TestCompareMDPrintsNoBinaryNoise(t *testing.T) {
+// TestCompareMDIsExact is the regression test of the no-rounding rule of rmp
+// #3284 (it replaces audit R5's 4-significant-digit rule), end to end through
+// benchstat: compare.md writes the medians recorded in base.txt and cand.txt
+// in their own unit, digit for digit, the exact delta and the exact p-value,
+// never benchstat's seconds-scaled values (1.6895849999999998e-04 s), never a
+// rounded figure (0.000169, +0.6164 %, p=0.002); and a benchstat row that
+// disagrees with the files fails the comparison.
+func TestCompareMDIsExact(t *testing.T) {
 	t.Parallel()
-	path := filepath.Join(testbin.TempDir(t), "compare.md")
-	rows := []statRow{{unit: "sec/op", name: "A", base: 1.6895849999999998e-04, cand: 1.7e-04, sig: true, p: "p=0.002 n=6"}}
+	bin, err := FindBenchstat("")
+	if err != nil {
+		t.Skip("benchstat not found")
+	}
+	dir := testbin.TempDir(t)
+	var base, cand strings.Builder
+	base.WriteString("goos: darwin\n")
+	cand.WriteString("goos: darwin\n")
+	// Fully separated sides of 6: p = 2/C(12,6) = 1/462 for every unit.
+	for i, v := range []string{"168957", "168958", "168958", "168959", "168959", "168960"} {
+		fmt.Fprintf(&base, "BenchmarkPerf/s/A-8\t10\t%s ns/op\t%d p50-ns\t%s it/s\t1.%d MB/s\n", v, 3+i, []string{"12", "12.25", "12.5", "12.75", "13", "13.25"}[i], 1+i)
+		fmt.Fprintf(&cand, "BenchmarkPerf/s/A-8\t10\t%s ns/op\t%d p50-ns\t%s it/s\t2.%d MB/s\n", []string{"170000", "170000.5", "170001", "170001.5", "170002", "170003"}[i], 13+i, []string{"10", "10.25", "10.5", "10.75", "11", "11.25"}[i], 1+i)
+	}
+	for f, c := range map[string]string{"base.txt": base.String(), "cand.txt": cand.String()} {
+		if err := os.WriteFile(filepath.Join(dir, f), []byte(c), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out, err := benchstat(context.Background(), bin, dir, "-format", "csv", "base.txt", "cand.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := parseStatCSV(bytes.NewReader(out))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := exactRows(dir, rows); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "compare.md")
 	if err := writeCompareMD(path, &compareReport{title: "t", n: 6, order: "ABBAAB"}, rows); err != nil {
 		t.Fatal(err)
 	}
@@ -270,8 +306,49 @@ func TestCompareMDPrintsNoBinaryNoise(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := "| `A` | sec/op | 0.000169 | 0.00017 | +0.6164" + "%"; !strings.Contains(string(b), want) {
-		t.Fatalf("compare.md lacks %q:\n%s", want, b)
+	// Expected values: Python fractions → float → repr where non-terminating.
+	const p = "p=0.0021645021645021645 n=6" // 1/462
+	for _, want := range []string{
+		"| `Perf/s/A-8` | ns/op | 168958.5 | 170001.25 | +0.617163386275328% | " + p + " | yes |",
+		"| `Perf/s/A-8` | p50-ns | 5.5 | 15.5 | +181.8181818181818% | " + p + " | yes |",
+		"| `Perf/s/A-8` | it/s | 12.625 | 10.625 | -15.841584158415841% | " + p + " | yes |",
+		"| `Perf/s/A-8` | MB/s | 1.35 | 2.35 | +74.07407407407408% | " + p + " | yes |",
+	} {
+		if !strings.Contains(string(b), want) {
+			t.Errorf("compare.md lacks %q:\n%s", want, b)
+		}
+	}
+	for _, bad := range []string{"e-0", "0.000169", "p=0.002 ", "00000000000", "99999999999"} {
+		if strings.Contains(string(b), bad) {
+			t.Errorf("compare.md holds a scaled, rounded or noisy figure %q:\n%s", bad, b)
+		}
+	}
+	// A benchstat median or p that disagrees with the recorded values fails.
+	rows2, _ := parseStatCSV(bytes.NewReader(out))
+	rows2[0].base = new(big.Rat).Mul(rows2[0].base, big.NewRat(2, 1))
+	if err := exactRows(dir, rows2[:1]); !errors.Is(err, ErrBenchstat) {
+		t.Fatalf("exactRows with a disagreeing median = %v, want ErrBenchstat", err)
+	}
+	rows3, _ := parseStatCSV(bytes.NewReader(out))
+	rows3[0].p = "p=0.400 n=6"
+	if err := exactRows(dir, rows3[:1]); !errors.Is(err, ErrBenchstat) {
+		t.Fatalf("exactRows with a disagreeing p = %v, want ErrBenchstat", err)
+	}
+}
+
+// TestBenchstatUnit pins the port of benchunit's unit tidying.
+func TestBenchstatUnit(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		in, want string
+		f        float64
+	}{
+		{"ns/op", "sec/op", 1e-9}, {"MB/s", "B/s", 1e6}, {"B/op", "B/op", 1}, {"p50-ns", "p50-sec", 1e-9},
+		{"sampled-p999-ns", "sampled-p999-sec", 1e-9}, {"op/ns", "op/ns", 1}, {"it/s", "it/s", 1}, {"elapsed-ns", "elapsed-sec", 1e-9},
+	} {
+		if got, f := benchstatUnit(c.in); got != c.want || f != c.f {
+			t.Errorf("benchstatUnit(%q) = %q, %v; want %q, %v", c.in, got, f, c.want, c.f)
+		}
 	}
 }
 
