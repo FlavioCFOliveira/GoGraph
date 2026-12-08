@@ -459,8 +459,12 @@ disk usage (`durability.*`).
   rate is written when that union is not determinable), and the union of
   their latency sample sets; percentiles are never averaged.
 * `compare.md` and the `publish` tables print no rounded figure. Medians are
-  recomputed exactly from the recorded values in their recorded unit (ns/op,
-  p50-ns, MB/s, bytes), never from benchstat's seconds-scaled output: the
+  recomputed exactly in their recorded unit (ns/op, p50-ns, MB/s, bytes),
+  never from benchstat's seconds-scaled output, from each process's exact
+  value: for a record key, the quotient of its records' integers read from
+  `records.jsonl` (for example summed `ElapsedNs` over summed `Count`), never
+  the rounded float64 of its `bench.txt` line; for a metric line or a
+  `go test` line, the decimal written. The
   median is the middle value, or the exact mean of the middle pair, and the
   delta is (candidate − base)·100/base in exact rational arithmetic. A value
   whose decimal expansion terminates is printed digit for digit; a quotient
@@ -480,9 +484,13 @@ disk usage (`durability.*`).
   0.5 percentage points, same verdict), else the command fails.
   `compare.txt` and the sample files keep benchstat's full output.
 * `warmup.tsv` holds the median time per operation of every task and round
-  across processes, with the round-over-round change; keys without a count
-  (mixed-unit sequences, disabled items) and untimed keys have no time per
-  operation and no row.
+  across processes, with the round-over-round change in percent, both
+  computed exactly from each process's summed `ElapsedNs` and `Count` and
+  printed with `stats.DecimalString`; keys without a count (mixed-unit
+  sequences, disabled items) and untimed keys have no time per operation and
+  no row. It has no sweep column: the rounds of a sweep run different
+  parameter values, so a round-to-round change across a sweep step mixes the
+  parameter's effect with warm-up and is not warm-up.
 * `processes.tsv` holds one row per child: exit code, wall time in seconds,
   peak RSS, load average before and after, written exactly.
 * `compare`, and `micro` with two trees, refuse `-n` below 4: with 3

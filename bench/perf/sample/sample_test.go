@@ -46,13 +46,15 @@ func TestParseAndAggregate(t *testing.T) {
 	a := lines["BenchmarkA"]
 	// ns/op: (10*100 + 30*200)/40 = 175; the lines ran 10*100 = 1000 ns and
 	// 30*200 = 6000 ns, so it/s = (1000*1000 + 3000*6000) / 7000.
-	want := []metric{{175, "ns/op"}, {(1000*1000 + 3000*6000) / 7000.0, "it/s"}}
+	// The exact values pool the same way in big.Rat: 175 and 19000000/7000.
+	want := []metric{{175, "ns/op", big.NewRat(175, 1)}, {(1000*1000 + 3000*6000) / 7000.0, "it/s", big.NewRat(19000, 7)}}
 	if a.iters != 40 || len(a.metrics) != 2 {
 		t.Fatalf("A = %+v", a)
 	}
 	for i, m := range want {
-		if a.metrics[i] != m {
-			t.Errorf("A metric %d = %+v, want %+v", i, a.metrics[i], m)
+		g := a.metrics[i]
+		if g.v != m.v || g.unit != m.unit || g.exact == nil || g.exact.Cmp(m.exact) != 0 {
+			t.Errorf("A metric %d = %v %s exact %v, want %v %s exact %v", i, g.v, g.unit, g.exact, m.v, m.unit, m.exact)
 		}
 	}
 	if b := lines["BenchmarkB-10"]; b.format() != "BenchmarkB-10\t7\t1.5 ns/op" {
@@ -134,8 +136,8 @@ func TestWarmup(t *testing.T) {
 	t.Parallel()
 	mk := func(ns0, ns1 float64) *procOut {
 		lines := []benchLine{
-			{name: "BenchmarkPerf/s/T/round=0/w=1", iters: 1, metrics: []metric{{ns0, "ns/op"}}},
-			{name: "BenchmarkPerf/s/T/round=1/w=4", iters: 1, metrics: []metric{{ns1, "ns/op"}}},
+			{name: "BenchmarkPerf/s/T/round=0/w=1", iters: 1, metrics: []metric{{ns0, "ns/op", stats.RatOf(ns0)}}},
+			{name: "BenchmarkPerf/s/T/round=1/w=4", iters: 1, metrics: []metric{{ns1, "ns/op", stats.RatOf(ns1)}}},
 		}
 		po := &procOut{}
 		po.keys, po.lines = aggregate(lines)
@@ -153,6 +155,141 @@ func TestWarmup(t *testing.T) {
 		"BenchmarkPerf/s/T\t0\t3\t200\t-\nBenchmarkPerf/s/T\t1\t3\t60\t-70\n"
 	if string(b) != want {
 		t.Errorf("warmup.tsv:\n%s\nwant:\n%s", b, want)
+	}
+}
+
+// perfProc returns a perf process whose keys are pooled from recs exactly as
+// readPerfOut pools them (perfLine), in the order of names.
+func perfProc(t *testing.T, names []string, recs map[string][]perf.Record) *procOut {
+	t.Helper()
+	po := &procOut{label: "p", lines: make(map[string]benchLine)}
+	for _, k := range names {
+		bl, err := perfLine(k, recs[k])
+		if err != nil {
+			t.Fatal(err)
+		}
+		po.keys = append(po.keys, k)
+		po.lines[k] = bl
+	}
+	return po
+}
+
+// timed returns one contiguous timed record of count units of unit "it" in
+// ns nanoseconds.
+func timed(count, ns int64) []perf.Record {
+	return []perf.Record{{Unit: "it", Count: count, ElapsedNs: ns, WindowNs: ns}}
+}
+
+// TestWarmupExactFromRecords is the regression test of rmp #3297: warmup.tsv
+// computes each process's ns/op from its records' integers, never from the
+// bench line's float64. 17974118287 ns over 1024 ops is exactly
+// 17552849.8896484375 ns/op, whose shortest float64 decimal is
+// 17552849.889648438; the median of a pair and the change are exact too
+// (expected values: Python fractions, repr of the nearest float where the
+// expansion never terminates).
+func TestWarmupExactFromRecords(t *testing.T) {
+	t.Parallel()
+	const r0, r1 = "BenchmarkPerf/s/T/round=0", "BenchmarkPerf/s/T/round=1"
+	mk := func(ns1 int64) *procOut {
+		return perfProc(t, []string{r0, r1}, map[string][]perf.Record{r0: timed(1024, 17974118287), r1: timed(1024, ns1)})
+	}
+	path := filepath.Join(testbin.TempDir(t), "warmup.tsv")
+	if err := writeWarmup(path, []*procOut{mk(15000000000), mk(15000000001)}); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(path) //nolint:gosec // G304: the test's own file
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "task\tround\tprocesses\tmedian_ns_per_op\tchange_pct\n" +
+		"BenchmarkPerf/s/T\t0\t2\t17552849.8896484375\t-\n" +
+		"BenchmarkPerf/s/T\t1\t2\t14648437.50048828125\t-16.546671380543142\n"
+	if string(b) != want {
+		t.Errorf("warmup.tsv:\n%s\nwant:\n%s", b, want)
+	}
+}
+
+// TestPerfLineExact: every value of a pooled perf line carries the exact
+// quotient of the records' integers.
+func TestPerfLineExact(t *testing.T) {
+	t.Parallel()
+	recs := []perf.Record{
+		{Unit: "execution", Count: 3, ElapsedNs: 10, WindowNs: 10, Expected: 1, AllocMeasured: true, AllocBytes: 7, AllocObjects: 2, GCCycles: 1},
+		{Unit: "execution", Count: 4, ElapsedNs: 11, WindowNs: 11, OriginNs: 100, Expected: 1, AllocMeasured: true, AllocBytes: 8, AllocObjects: 3},
+	}
+	bl, err := perfLine("K", recs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]*big.Rat{
+		"ns/op": big.NewRat(21, 7), "execution/s": big.NewRat(7e9, 21), "B/op": big.NewRat(15, 7),
+		"allocs/op": big.NewRat(5, 7), "gc/op": big.NewRat(1, 7), "expected/op": big.NewRat(2, 7),
+	}
+	if len(bl.metrics) != len(want) {
+		t.Fatalf("line %+v, want units %v", bl.metrics, want)
+	}
+	for _, m := range bl.metrics {
+		if w := want[m.unit]; w == nil || m.exact == nil || m.exact.Cmp(w) != 0 {
+			t.Errorf("%s: exact %v, want %v", m.unit, m.exact, w)
+		}
+	}
+	z, err := perfLine("Z", []perf.Record{{Unit: "", Count: 0, ElapsedNs: 9}})
+	if err != nil || len(z.metrics) != 1 || z.metrics[0].unit != "elapsed-ns" || z.metrics[0].exact.Cmp(big.NewRat(9, 1)) != 0 {
+		t.Errorf("count-less line %+v, %v", z, err)
+	}
+}
+
+// TestCompareExactFromRecords is the regression test of rmp #3297 for
+// compare.md, end to end through benchstat: the candidate's it/s median is
+// the exact mean of 5e12/19959 and 5e12/19999 (250263026.7041184114…,
+// written as its nearest float64's shortest decimal 250263026.7041184),
+// never the mean of their rounded bench-line decimals (250263026.704118415).
+func TestCompareExactFromRecords(t *testing.T) {
+	t.Parallel()
+	bin, err := FindBenchstat("")
+	if err != nil {
+		t.Skip("benchstat not found")
+	}
+	dir := testbin.TempDir(t)
+	const k = "BenchmarkPerf/s/T/round=0"
+	var sides [2][]sampleGroup
+	for s, ns := range [2][]int64{{40000, 40001, 40002, 40003}, {19900, 19959, 19999, 20100}} {
+		var outs []*procOut
+		for _, n := range ns {
+			outs = append(outs, perfProc(t, []string{k}, map[string][]perf.Record{k: timed(5000, n)}))
+		}
+		sides[s] = []sampleGroup{{config: [][2]string{{"goos", "darwin"}}, outs: outs}}
+		if err := writeGroups(filepath.Join(dir, sideNames[s]+".txt"), sides[s]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out, err := benchstat(context.Background(), bin, dir, "-format", "csv", "base.txt", "cand.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := parseStatCSV(bytes.NewReader(out))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := exactRows(rows, sides); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "compare.md")
+	if err := writeCompareMD(path, &compareReport{title: "t", n: 4, order: "ABBA"}, rows); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(path) //nolint:gosec // G304: the test's own file
+	if err != nil {
+		t.Fatal(err)
+	}
+	const p = "p=0.02857142857142857 n=4" // 2/70
+	for _, want := range []string{
+		"| `Perf/s/T/round=0` | ns/op | 8.0003 | 3.9958 | -50.05437296101396% | " + p + " | yes |",
+		"| `Perf/s/T/round=0` | it/s | 124995312.69530371 | 250263026.7041184 | +100.21792922281415% | " + p + " | yes |",
+	} {
+		if !strings.Contains(string(b), want) {
+			t.Errorf("compare.md lacks %q:\n%s", want, b)
+		}
 	}
 }
 
@@ -295,7 +432,8 @@ func TestCompareMDIsExact(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := exactRows(dir, rows); err != nil {
+	sides := fileSides(t, dir)
+	if err := exactRows(rows, sides); err != nil {
 		t.Fatal(err)
 	}
 	path := filepath.Join(dir, "compare.md")
@@ -326,14 +464,33 @@ func TestCompareMDIsExact(t *testing.T) {
 	// A benchstat median or p that disagrees with the recorded values fails.
 	rows2, _ := parseStatCSV(bytes.NewReader(out))
 	rows2[0].base = new(big.Rat).Mul(rows2[0].base, big.NewRat(2, 1))
-	if err := exactRows(dir, rows2[:1]); !errors.Is(err, ErrBenchstat) {
+	if err := exactRows(rows2[:1], sides); !errors.Is(err, ErrBenchstat) {
 		t.Fatalf("exactRows with a disagreeing median = %v, want ErrBenchstat", err)
 	}
 	rows3, _ := parseStatCSV(bytes.NewReader(out))
 	rows3[0].p = "p=0.400 n=6"
-	if err := exactRows(dir, rows3[:1]); !errors.Is(err, ErrBenchstat) {
+	if err := exactRows(rows3[:1], sides); !errors.Is(err, ErrBenchstat) {
 		t.Fatalf("exactRows with a disagreeing p = %v, want ErrBenchstat", err)
 	}
+}
+
+// fileSides reads base.txt and cand.txt in dir as sample groups of one
+// process per benchmark line, as writeGroups writes them.
+func fileSides(t *testing.T, dir string) [2][]sampleGroup {
+	t.Helper()
+	var sides [2][]sampleGroup
+	for s := range sides {
+		bf, err := readBenchFile(filepath.Join(dir, sideNames[s]+".txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var outs []*procOut
+		for _, bl := range bf.lines {
+			outs = append(outs, &procOut{keys: []string{bl.name}, lines: map[string]benchLine{bl.name: bl}})
+		}
+		sides[s] = []sampleGroup{{config: bf.config, outs: outs}}
+	}
+	return sides
 }
 
 // TestBenchstatUnit pins the port of benchunit's unit tidying.

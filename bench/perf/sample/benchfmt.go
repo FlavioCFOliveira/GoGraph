@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -24,10 +25,16 @@ import (
 // maxLine bounds one line of a benchmark or record file.
 const maxLine = 4 << 20
 
-// metric is one "value unit" pair of a benchmark line.
+// metric is one "value unit" pair of a benchmark line. v is the float64
+// written in the line; exact is the value it stands for: the quotient of the
+// records' integers for a perf record key (exactPerf), the decimal written
+// for a line read from text (a go test line, a perf metric line), or nil
+// when that text is not a finite decimal. warmup.tsv and compare.md compute
+// from exact only.
 type metric struct {
-	v    float64
-	unit string
+	v     float64
+	unit  string
+	exact *big.Rat
 }
 
 // benchLine is one Go benchmark line.
@@ -100,7 +107,11 @@ func parseBenchLine(line string) (benchLine, bool) {
 		if err != nil {
 			return benchLine{}, false
 		}
-		bl.metrics = append(bl.metrics, metric{v: v, unit: f[i+1]})
+		var exact *big.Rat
+		if !math.IsNaN(v) && !math.IsInf(v, 0) {
+			exact, _ = new(big.Rat).SetString(f[i]) // a finite float token is a valid decimal
+		}
+		bl.metrics = append(bl.metrics, metric{v: v, unit: f[i+1], exact: exact})
 	}
 	return bl, true
 }
@@ -126,7 +137,9 @@ func configLine(line string) (string, string, bool) {
 // each line's time being its iterations × ns/op, so a rate of 0 is pooled
 // exactly. A unit that cannot be pooled exactly from per-line values (a
 // percentile, a rate of a line without ns/op) is dropped from a pooled line
-// rather than averaged. A name with a single line is kept unchanged. Perf
+// rather than averaged. Each pooled value's exact counterpart is pooled the
+// same way in big.Rat from the lines' exact values (nil when one of them is
+// nil). A name with a single line is kept unchanged. Perf
 // children are pooled from their raw records instead (report.PooledMetrics).
 func aggregate(lines []benchLine) ([]string, map[string]benchLine) {
 	var keys []string
@@ -165,42 +178,64 @@ func poolLines(name string, g []benchLine) benchLine {
 	for _, l := range g {
 		bl.iters += l.iters
 	}
-	value := func(l benchLine, unit string) (float64, bool) {
+	value := func(l benchLine, unit string) (metric, bool) {
 		for _, m := range l.metrics {
 			if m.unit == unit {
-				return m.v, true
+				return m, true
 			}
 		}
-		return 0, false
+		return metric{}, false
 	}
 	for _, u := range units {
 		if seen[u] != len(g) {
 			continue // not on every line: no exact pool
 		}
 		var num, den float64
-		ok := true
+		xnum, xden, t := new(big.Rat), new(big.Rat), new(big.Rat)
+		ok, exactOK := true, true
 		for _, l := range g {
-			v, _ := value(l, u)
+			m, _ := value(l, u)
 			it := float64(l.iters)
+			xit := new(big.Rat).SetInt64(l.iters)
 			switch {
 			case strings.HasSuffix(u, "/op"):
-				num += v * it
+				num += m.v * it
 				den += it
+				t.Set(xit)
 			case isRate(u):
 				ns, has := value(l, "ns/op")
 				if !has {
 					ok = false
 					break
 				}
-				t := it * ns
-				num += v * t
-				den += t
+				w := it * ns.v
+				num += m.v * w
+				den += w
+				if ns.exact == nil {
+					exactOK = false
+					break
+				}
+				t.Mul(xit, ns.exact)
 			default:
 				ok = false
 			}
+			if !ok {
+				break
+			}
+			if m.exact == nil {
+				exactOK = false
+			}
+			if exactOK {
+				xnum.Add(xnum, new(big.Rat).Mul(m.exact, t))
+				xden.Add(xden, t)
+			}
 		}
 		if ok && den > 0 {
-			bl.metrics = append(bl.metrics, metric{v: num / den, unit: u})
+			var exact *big.Rat
+			if exactOK && xden.Sign() > 0 {
+				exact = xnum.Quo(xnum, xden)
+			}
+			bl.metrics = append(bl.metrics, metric{v: num / den, unit: u, exact: exact})
 		}
 	}
 	return bl
@@ -237,7 +272,8 @@ type procOut struct {
 // the raw records (report.PooledMetrics: summed counts, elapsed times,
 // allocations and expected errors, the rate over the exact union of their
 // measured work, merged latency sample sets), never from
-// the rounded per-record values.
+// the rounded per-record values; every value also carries its exact
+// counterpart (exactPerf).
 func readPerfOut(dir, label string) (*procOut, error) {
 	bf, err := readBenchFile(filepath.Join(dir, report.BenchFile))
 	if err != nil {
@@ -282,10 +318,9 @@ func readPerfOut(dir, label string) (*procOut, error) {
 		}
 	}
 	for _, k := range po.keys {
-		iters, ms := report.PooledMetrics(byKey[k])
-		bl := benchLine{name: k, iters: iters}
-		for _, m := range ms {
-			bl.metrics = append(bl.metrics, metric{v: m.Value, unit: m.Unit})
+		bl, err := perfLine(k, byKey[k])
+		if err != nil {
+			return nil, fmt.Errorf("sample: %s: %w", dir, err)
 		}
 		po.lines[k] = bl
 	}
@@ -297,6 +332,100 @@ func readPerfOut(dir, label string) (*procOut, error) {
 		po.lines[k] = mlines[k]
 	}
 	return po, nil
+}
+
+// perfLine returns the line of key k pooled from its records
+// (report.PooledMetrics), each value paired with its exact counterpart: the
+// same quotient of the records' integers in big.Rat (exactPerf), or, for a
+// latency percentile, the integer number of nanoseconds it is. A value
+// without an exact counterpart is an error, so a unit added to the bench
+// line without its exact computation fails loudly instead of falling back to
+// the rounded float64.
+func perfLine(k string, recs []perf.Record) (benchLine, error) {
+	iters, ms := report.PooledMetrics(recs)
+	ex := exactPerf(recs)
+	bl := benchLine{name: k, iters: iters, metrics: make([]metric, 0, len(ms))}
+	for _, m := range ms {
+		x := ex[m.Unit]
+		if x == nil && latencyUnit(m.Unit) {
+			x = integralRat(m.Value)
+		}
+		if x == nil {
+			return benchLine{}, fmt.Errorf("key %s: no exact value for %s", k, m.Unit)
+		}
+		bl.metrics = append(bl.metrics, metric{v: m.Value, unit: m.Unit, exact: x})
+	}
+	return bl, nil
+}
+
+// exactPerf returns, per unit, the exact value of every quotient
+// report.PooledMetrics writes for recs (one key: one unit, one disabled
+// state): ns/op (summed ElapsedNs over summed Count), <unit>/s (Count·1e9
+// over the exact union of the measured work), B/op, allocs/op and gc/op
+// (summed allocation totals over Count, when every record measured them),
+// expected/op (unit execution) and elapsed-ns (a line without a count). The
+// latency percentiles are integers and are not quotients; they are absent.
+func exactPerf(recs []perf.Record) map[string]*big.Rat {
+	unit := report.BenchUnit(recs[0].Unit)
+	var count, elapsed, expected int64
+	var alloc stats.RuntimeSample
+	untimed, allMeasured := false, true
+	for i := range recs {
+		r := &recs[i]
+		count += r.Count
+		elapsed += r.ElapsedNs
+		expected += r.Expected
+		untimed = untimed || r.Untimed
+		if r.AllocMeasured {
+			alloc = alloc.Add(stats.RuntimeSample{AllocBytes: r.AllocBytes, AllocObjects: r.AllocObjects, GCCycles: r.GCCycles})
+		} else {
+			allMeasured = false
+		}
+	}
+	ex := make(map[string]*big.Rat, 6)
+	if count <= 0 || unit == "" || recs[0].Disabled {
+		if !untimed {
+			ex["elapsed-ns"] = new(big.Rat).SetInt64(elapsed)
+		}
+		return ex
+	}
+	c := big.NewInt(count)
+	perOp := func(n *big.Int) *big.Rat { return new(big.Rat).SetFrac(n, c) }
+	if !untimed {
+		ex["ns/op"] = perOp(big.NewInt(elapsed))
+		if wall, ok := report.MeasuredUnion(recs); ok && wall > 0 {
+			ex[unit+"/s"] = stats.RateRat(count, wall)
+		}
+	}
+	if allMeasured {
+		ex["B/op"] = perOp(new(big.Int).SetUint64(alloc.AllocBytes))
+		ex["allocs/op"] = perOp(new(big.Int).SetUint64(alloc.AllocObjects))
+		ex["gc/op"] = perOp(new(big.Int).SetUint64(alloc.GCCycles))
+	}
+	if unit == report.UnitExecution {
+		ex["expected/op"] = perOp(big.NewInt(expected))
+	}
+	return ex
+}
+
+// latencyUnit reports whether unit is a latency percentile of a perf line
+// (p50-ns, p99-ns, p999-ns, max-ns, or their sampled- forms).
+func latencyUnit(unit string) bool {
+	switch strings.TrimPrefix(unit, "sampled-") {
+	case "p50-ns", "p99-ns", "p999-ns", "max-ns":
+		return true
+	}
+	return false
+}
+
+// integralRat returns v exactly when it is an integer of magnitude at most
+// 2^53 (every such integer is exactly a float64 and was written exactly),
+// else nil.
+func integralRat(v float64) *big.Rat {
+	if v != math.Trunc(v) || math.Abs(v) > 1<<53 {
+		return nil
+	}
+	return new(big.Rat).SetInt64(int64(v))
 }
 
 func readBenchFile(path string) (*benchFile, error) {
@@ -485,7 +614,9 @@ func writeGroups(path string, groups []sampleGroup) (err error) {
 
 // writeWarmup writes warmup.tsv: for every task (the benchmark name before
 // "/round=") and round, the median ns/op across processes and the change
-// from the task's previous round, in percent (negative: faster). Rounds of a
+// from the task's previous round, in percent (negative: faster), both exact:
+// each process contributes its exact ns/op (metric.exact, the quotient of
+// its records' integers), never its rounded bench-line value. Rounds of a
 // sweep run different parameter values, so their change mixes warm-up with
 // the parameter's effect.
 func writeWarmup(path string, outs []*procOut) (err error) {
@@ -494,7 +625,7 @@ func writeWarmup(path string, outs []*procOut) (err error) {
 		round int
 	}
 	var cells []cell
-	vals := make(map[cell][]float64)
+	vals := make(map[cell][]*big.Rat)
 	for _, o := range outs {
 		for _, k := range o.keys {
 			i := strings.Index(k, "/round=")
@@ -553,23 +684,24 @@ func writeWarmup(path string, outs []*procOut) (err error) {
 	return w.Flush()
 }
 
-func nsPerOp(bl benchLine) (float64, bool) {
+// nsPerOp returns the exact ns/op of bl, if it has one.
+func nsPerOp(bl benchLine) (*big.Rat, bool) {
 	for _, m := range bl.metrics {
-		if m.unit == "ns/op" {
-			return m.v, true
+		if m.unit == "ns/op" && m.exact != nil {
+			return m.exact, true
 		}
 	}
-	return 0, false
+	return nil, false
 }
 
-// medianOf returns the exact median of v (the exact mean of the middle pair
-// for an even count), each value taken as the decimal it is written as in a
-// benchmark file (stats.RatOf), or nil for an empty v.
-func medianOf(v []float64) *big.Rat {
+// medianOf returns the exact median of the non-nil values of v (the exact
+// mean of the middle pair for an even count), or nil when there are none. v
+// is not modified.
+func medianOf(v []*big.Rat) *big.Rat {
 	rs := make([]*big.Rat, 0, len(v))
 	for _, x := range v {
-		if r := stats.RatOf(x); r != nil {
-			rs = append(rs, r)
+		if x != nil {
+			rs = append(rs, x)
 		}
 	}
 	return stats.MedianRat(rs)

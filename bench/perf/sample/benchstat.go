@@ -74,7 +74,8 @@ func benchstat(ctx context.Context, bin, dir string, args ...string) ([]byte, er
 // base and cand are first benchstat's own (its unit scaled to seconds or
 // bytes, its medians as it printed them); exactRows replaces them by the
 // unit recorded in base.txt and cand.txt and the exact medians of the
-// recorded values, so compare.md never prints a binary scaling artefact.
+// processes' exact values, so compare.md never prints a binary scaling
+// artefact.
 type statRow struct {
 	unit, name string
 	base, cand *big.Rat
@@ -163,8 +164,9 @@ type compareReport struct {
 
 // writeComparison runs benchstat over base.txt and cand.txt in dir into
 // compare.txt, and writes compare.md from its CSV form, with the medians
-// recomputed exactly from base.txt and cand.txt (exactRows).
-func writeComparison(ctx context.Context, bin, dir string, rep *compareReport) error {
+// recomputed exactly from the exact values of the processes those files
+// were written from (sides, exactRows).
+func writeComparison(ctx context.Context, bin, dir string, sides [2][]sampleGroup, rep *compareReport) error {
 	if err := runBenchstat(ctx, bin, dir, "compare.txt", "base.txt", "cand.txt"); err != nil {
 		return err
 	}
@@ -176,7 +178,7 @@ func writeComparison(ctx context.Context, bin, dir string, rep *compareReport) e
 	if err != nil {
 		return err
 	}
-	if err := exactRows(dir, rows); err != nil {
+	if err := exactRows(rows, sides); err != nil {
 		return err
 	}
 	return writeCompareMD(filepath.Join(dir, "compare.md"), rep, rows)
@@ -240,50 +242,63 @@ func benchstatUnit(unit string) (string, float64) {
 const centerTolerance = 1e-9
 
 // exactRows replaces every row's benchstat unit, medians, p-value and verdict
-// by values computed from base.txt and cand.txt in dir, in the recorded unit:
-// the exact medians (the middle value, or the exact mean of the middle pair,
-// of the decimals the files hold), the Mann-Whitney U test's p-value
+// by values computed from sides — the sample groups base.txt and cand.txt
+// were written from (writeGroups), walked in the same order — in the
+// recorded unit: the exact medians (the middle value, or the exact mean of
+// the middle pair, of the processes' exact values, metric.exact, never their
+// rounded bench-line values), the Mann-Whitney U test's p-value
 // (stats.UTest, exact for benchstat's exact sizes) and its verdict at
 // stats.CompareAlpha. Every value is cross-checked against benchstat's: a
 // median that differs beyond centerTolerance, a p-value that differs from
 // benchstat's printed one by more than its last printed digit's half unit, a
 // different verdict, or a row that matches no recorded unit fails the
 // comparison.
-func exactRows(dir string, rows []statRow) error {
+func exactRows(rows []statRow, sides [2][]sampleGroup) error {
 	type key struct{ name, unit string }
 	type recorded struct {
 		unit   string
 		factor float64
-		vals   []float64
+		n      int        // values recorded, finite or not
+		vals   []*big.Rat // the finite ones
 	}
-	var sides [2]map[key]*recorded
-	for s, file := range []string{"base.txt", "cand.txt"} {
-		bf, err := readBenchFile(filepath.Join(dir, file))
-		if err != nil {
-			return err
-		}
-		sides[s] = make(map[key]*recorded)
-		for _, bl := range bf.lines {
-			name := strings.TrimPrefix(bl.name, "Benchmark")
-			for _, m := range bl.metrics {
-				tu, f := benchstatUnit(m.unit)
-				k := key{name, tu}
-				rc := sides[s][k]
-				if rc == nil {
-					rc = &recorded{unit: m.unit, factor: f}
-					sides[s][k] = rc
+	var recs [2]map[key]*recorded
+	for s := range sides {
+		recs[s] = make(map[key]*recorded)
+		for _, g := range sides[s] {
+			if len(g.outs) == 0 {
+				continue
+			}
+			for _, o := range g.outs {
+				for _, lk := range g.outs[0].keys {
+					bl, ok := o.lines[lk]
+					if !ok {
+						continue
+					}
+					name := strings.TrimPrefix(bl.name, "Benchmark")
+					for _, m := range bl.metrics {
+						tu, f := benchstatUnit(m.unit)
+						k := key{name, tu}
+						rc := recs[s][k]
+						if rc == nil {
+							rc = &recorded{unit: m.unit, factor: f}
+							recs[s][k] = rc
+						}
+						if rc.unit != m.unit {
+							return fmt.Errorf("%w: %s: units %q and %q both read as %q", ErrBenchstat, name, rc.unit, m.unit, tu)
+						}
+						rc.n++
+						if m.exact != nil {
+							rc.vals = append(rc.vals, m.exact)
+						}
+					}
 				}
-				if rc.unit != m.unit {
-					return fmt.Errorf("%w: %s: units %q and %q both read as %q", ErrBenchstat, name, rc.unit, m.unit, tu)
-				}
-				rc.vals = append(rc.vals, m.v)
 			}
 		}
 	}
 	for i := range rows {
 		r := &rows[i]
 		k := key{r.name, r.unit}
-		b, c := sides[0][k], sides[1][k]
+		b, c := recs[0][k], recs[1][k]
 		if b == nil || c == nil {
 			return fmt.Errorf("%w: %s %s matches no recorded unit", ErrBenchstat, r.name, r.unit)
 		}
@@ -299,27 +314,15 @@ func exactRows(dir string, rows []statRow) error {
 					ErrBenchstat, r.name, r.unit, g, stats.DecimalString(x.exact), b.unit)
 			}
 		}
-		p, _ := stats.UTest(rats(b.vals), rats(c.vals))
+		p, _ := stats.UTest(b.vals, c.vals)
 		sig := p.Cmp(stats.RatOf(stats.CompareAlpha)) <= 0
-		if err := checkP(r, p, sig, len(b.vals), len(c.vals)); err != nil {
+		if err := checkP(r, p, sig, b.n, c.n); err != nil {
 			return err
 		}
 		r.unit, r.base, r.cand = b.unit, bm, cm
-		r.p, r.sig = stats.PString(p, len(b.vals), len(c.vals)), sig
+		r.p, r.sig = stats.PString(p, b.n, c.n), sig
 	}
 	return nil
-}
-
-// rats returns the exact decimals of vals (stats.RatOf), skipping non-finite
-// values.
-func rats(vals []float64) []*big.Rat {
-	out := make([]*big.Rat, 0, len(vals))
-	for _, v := range vals {
-		if r := stats.RatOf(v); r != nil {
-			out = append(out, r)
-		}
-	}
-	return out
 }
 
 // checkP compares the exact p-value and verdict with benchstat's "p=0.002

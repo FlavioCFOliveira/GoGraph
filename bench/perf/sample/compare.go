@@ -148,12 +148,14 @@ func checkSides(outs *[2][]*procOut, s int) error {
 func finishComparison(ctx context.Context, c *Config, outs [2][]*procOut, report func([]*procOut) *compareReport) error {
 	all := append(append([]*procOut(nil), outs[sideBase]...), outs[sideCand]...)
 	cfg := commonConfig(all)
+	var groups [2][]sampleGroup
 	for s := range outs {
-		if err := writeSamples(filepath.Join(c.Out, sideNames[s]+".txt"), cfg, outs[s]); err != nil {
+		groups[s] = []sampleGroup{{config: cfg, outs: outs[s]}}
+		if err := writeGroups(filepath.Join(c.Out, sideNames[s]+".txt"), groups[s]); err != nil {
 			return err
 		}
 	}
-	return writeComparison(ctx, c.Benchstat, c.Out, report(all))
+	return writeComparison(ctx, c.Benchstat, c.Out, groups, report(all))
 }
 
 func perfReport(o *CompareOptions, all []*procOut, results []procResult) *compareReport {

@@ -130,7 +130,7 @@ func Micro(ctx context.Context, o *MicroOptions) (err error) {
 			return err
 		}
 	}
-	return writeComparison(ctx, o.Benchstat, o.Out, o.report(ctx, notes, results))
+	return writeComparison(ctx, o.Benchstat, o.Out, sideGroups, o.report(ctx, notes, results))
 }
 
 // build resolves o.Pkgs in src and builds one test binary per package into
