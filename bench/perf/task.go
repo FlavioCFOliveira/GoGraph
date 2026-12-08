@@ -22,8 +22,8 @@
 //     digest are its children's sum. A sequence's ": N" repeats its children
 //     inside one execution, so it yields one record.
 //   - "-" zeroes the count of a task or sequence; ">" suppresses the records of
-//     every execution inside a sequence and attaches a latency histogram of its
-//     direct children to the sequence's record instead.
+//     every execution inside a sequence and attaches the exact latency samples
+//     of its direct children to the sequence's record instead.
 //   - NewRound, ResetInputs, ResetSystem and ClearStats are engine controls:
 //     they are never recorded and never counted. Report task types
 //     (TaskType.Report) run the same way.

@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -38,12 +37,19 @@ func statName(class string, w int) string {
 	return "LoadTest/class=" + class + "/w=" + strconv.Itoa(w)
 }
 
-// quantile is the exact nearest-rank q-quantile of sorted (non-empty).
-func quantile(sorted []int64, q float64) int64 {
-	i := int(math.Ceil(q*float64(len(sorted)))) - 1
-	return sorted[max(0, min(i, len(sorted)-1))]
+// quantile is the exact nearest-rank quantile num/den of sorted (non-empty):
+// the value of rank ceil(num·n/den), computed in integer arithmetic, so the
+// rank is exact by construction for every n (stats.Samples.Rank does the
+// same).
+func quantile(sorted []int64, num, den int) int64 {
+	n := len(sorted)
+	i := (num*n+den-1)/den - 1
+	return sorted[max(0, min(i, n-1))]
 }
 
+// fv writes v exactly, as the shortest decimal that reads back as the same
+// float64: it feeds benchstat, a machine reader, so no digit is dropped; the
+// published tables round for people (scaled).
 func fv(v float64) string { return strconv.FormatFloat(v, 'g', -1, 64) }
 
 // benchLines writes one Go benchmark line per process, class and level.
@@ -60,7 +66,7 @@ func benchLines(w io.Writer, sd *sampleDir) error {
 				s := slices.Clone(c.ns)
 				slices.Sort(s)
 				fmt.Fprintf(&b, "Benchmark%s\t%d\t%s op/s\t%d p50-ns\t%d p99-ns\t%d p999-ns\n",
-					statName(c.class, lv), len(s), fv(float64(len(s))/wall), quantile(s, 0.5), quantile(s, 0.99), quantile(s, 0.999))
+					statName(c.class, lv), len(s), fv(float64(len(s))/wall), quantile(s, 1, 2), quantile(s, 99, 100), quantile(s, 999, 1000))
 			}
 			fmt.Fprintf(&b, "Benchmark%s\t%d\t%s op/s", statName(classLevel, lv), l.parOps, fv(float64(l.parOps)/wall))
 			if sd.allocMeasured(lv) && l.parOps > 0 {

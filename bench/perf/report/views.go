@@ -10,10 +10,12 @@
 //
 // Two Lucene weaknesses are fixed here (study §12 #6, #12): a rate is the
 // median of per-record rates, and the wall-clock rate divides the summed count
-// by the length of the union of the enclosing records' measured intervals on
-// the run timeline, never by summed elapsed times, so concurrent parents are
-// counted once; and every run writes machine-readable outputs that benchstat
-// reads, result values that are not timings (AddMetric) included.
+// by the exact length of the union of the row's own records' measured work on
+// the run timeline (MeasuredUnion), never by summed elapsed times or by a
+// parent's span, so concurrent records are counted once; and every run writes
+// machine-readable outputs that benchstat reads, result values that are not
+// timings (AddMetric) included. Rows are keyed by record path, so two items
+// with the same name in different places are never merged.
 package report
 
 import (
@@ -38,14 +40,16 @@ type Kind uint8
 const (
 	// All shows every record (RepAll).
 	All Kind = iota + 1
-	// SumByName aggregates records by task name (RepSumByName).
+	// SumByName aggregates records by record path, one row per item of the
+	// script (RepSumByName).
 	SumByName
-	// SumByNameRound aggregates by task name and round (RepSumByNameRound).
+	// SumByNameRound aggregates by record path and round (RepSumByNameRound).
 	SumByNameRound
 	// SumByPrefix aggregates the records whose name starts with the prefix,
-	// by name (RepSumByPref).
+	// by record path (RepSumByPref).
 	SumByPrefix
-	// SumByPrefixRound aggregates them by name and round (RepSumByPrefRound).
+	// SumByPrefixRound aggregates them by record path and round
+	// (RepSumByPrefRound).
 	SumByPrefixRound
 	// SelectByPrefix shows every record whose name starts with the prefix
 	// (RepSelectByPref).
@@ -81,9 +85,14 @@ func (v View) byRound() bool { return v.Kind == SumByNameRound || v.Kind == SumB
 
 func (v View) perRecord() bool { return v.Kind == All || v.Kind == SelectByPrefix }
 
-// AllocNote states what the fixture, allocation and latency columns hold: it
-// is printed under every table.
-const AllocNote = "note: fixture 'yes' marks the build of a fixture or long-lived state (perf.TaskType.Fixture): real GoGraph work, but a one-off build rate, not benchmark throughput; elapsed columns are per-record ElapsedNs; p50/p99/p999/max lat are the latency histogram of '>' sequences (quantiles within 0.78125 %, '-' without one); B/op, allocs/op and gc/op are exact runtime.ReadMemStats deltas, shown only when every record of the row measured them (alloc.exact = true, main worker, no concurrent benchmark goroutine), '-' otherwise; bg is the part of count done by background items."
+// AllocNote states what the columns hold: it is printed under every table.
+const AllocNote = "note: Operation is the record path; fixture 'yes' marks the build of a fixture or long-lived state (perf.TaskType.Fixture): real GoGraph work, but a one-off build rate, not benchmark throughput; " +
+	"elapsed columns are per-record ElapsedNs, the exact union of the Do intervals the record contains (Setup, Teardown, Verify, controls and framework work are never included); " +
+	"rate is the median of per-record count/elapsed and wall rate is count over the exact union of the row's own records' measured work, '-' when that union cannot be determined exactly, for a disabled ('-') item, a mixed-unit sequence (count '-') or an untimed record; " +
+	"p50/p99/p999/max lat are exact nearest-rank quantiles of every latency sample of '>' sequences, and 'lat n' is the number of samples, '(1/k)' when latency.every = k sampled one execution in k ('-' without samples); " +
+	"timing columns are '-' for records run with alloc.exact = true, whose stop-the-world reads perturb timings; " +
+	"B/op, allocs/op and gc/op are exact runtime.ReadMemStats deltas around each Do, shown only when every record of the row measured them (alloc.exact = true, main worker, no concurrent benchmark goroutine), '-' otherwise; " +
+	"bg is the part of count done by background items; late starts counts paced starts later than the pacer's slack ('-' when not paced)."
 
 // row is one line of a view.
 type row struct {
@@ -94,49 +103,24 @@ type row struct {
 	bg       int64
 	expected int64
 	unit     string
+	hasCount bool    // a single-unit row: count and bg are counts
 	rate     float64 // median of per-record rates
-	wall     float64 // count / union of the enclosing records' intervals
+	hasRate  bool
+	wall     float64 // count / exact union of the row's records' measured work
 	hasWall  bool
 	elapsed  stats.Summary
-	lat      *stats.Histogram
+	timed    bool
+	lat      *stats.Samples
+	every    int64
 	alloc    bool
 	bop      float64
 	aop      float64
 	gop      float64
 	overlap  float64
+	paced    bool
+	late     int64
 	sweeps   []string
 	fixture  string // "yes", "-", or "*" when the row's records disagree
-}
-
-// span is a measured interval on the run timeline.
-type span struct{ start, end int64 }
-
-func spanOf(r *perf.Record) span {
-	s := r.OriginNs + r.StartNs
-	return span{s, s + r.ElapsedNs}
-}
-
-// unionLen returns the total length of the union of spans; spans is sorted
-// in place.
-func unionLen(spans []span) int64 {
-	slices.SortFunc(spans, func(a, b span) int { return cmp.Compare(a.start, b.start) })
-	var total int64
-	var cur span
-	for i, x := range spans {
-		switch {
-		case i == 0:
-			cur = x
-		case x.start <= cur.end:
-			cur.end = max(cur.end, x.end)
-		default:
-			total += cur.end - cur.start
-			cur = x
-		}
-	}
-	if len(spans) > 0 {
-		total += cur.end - cur.start
-	}
-	return total
 }
 
 // Render writes view v of recs to w. props are the plan's properties: their
@@ -149,10 +133,6 @@ func Render(w io.Writer, recs []perf.Record, v View, props []perf.Property) erro
 		}
 	}
 	slices.SortStableFunc(sel, func(a, b perf.Record) int { return cmp.Compare(a.RunNum, b.RunNum) })
-	spanOfRun := make(map[int64]span, len(recs))
-	for i := range recs {
-		spanOfRun[recs[i].RunNum] = spanOf(&recs[i])
-	}
 	var sweeps []perf.Property
 	for _, p := range props {
 		if p.Column != "" {
@@ -167,12 +147,12 @@ func Render(w io.Writer, recs []perf.Record, v View, props []perf.Property) erro
 		}
 	} else {
 		type key struct {
-			name  string
+			path  string
 			round int
 		}
 		index := map[key]int{}
 		for i := range sel {
-			k := key{name: sel[i].Task, round: -1}
+			k := key{path: sel[i].Path, round: -1}
 			if v.byRound() {
 				k.round = sel[i].Round
 			}
@@ -187,16 +167,13 @@ func Render(w io.Writer, recs []perf.Record, v View, props []perf.Property) erro
 	}
 	rows := make([]row, 0, len(groups))
 	for _, g := range groups {
-		rows = append(rows, makeRow(g, v, spanOfRun, sweeps))
+		rows = append(rows, makeRow(g, v, sweeps))
 	}
 	return writeTable(w, v, rows, sweeps, len(sel))
 }
 
-func makeRow(g []perf.Record, v View, spanOfRun map[int64]span, sweeps []perf.Property) row {
-	r := row{name: g[0].Task, round: -1, runs: len(g), unit: g[0].Unit, alloc: true}
-	if v.perRecord() {
-		r.name = g[0].Path
-	}
+func makeRow(g []perf.Record, v View, sweeps []perf.Property) row {
+	r := row{name: g[0].Path, round: -1, runs: len(g), unit: g[0].Unit, alloc: true, hasCount: true, every: 1}
 	if v.byRound() || v.perRecord() {
 		r.round = g[0].Round
 	}
@@ -205,22 +182,30 @@ func makeRow(g []perf.Record, v View, spanOfRun map[int64]span, sweeps []perf.Pr
 	els := make([]float64, 0, len(g))
 	var allocB, allocO, gcs uint64
 	var overlap int64
-	var walls []span
-	parents := map[int64]bool{}
+	allRate := true
 	for i := range g {
 		rec := &g[i]
+		if rec.Unit == "" {
+			r.hasCount = false
+		}
 		r.count += rec.Count
 		r.bg += rec.Background
 		r.expected += rec.Expected
-		els = append(els, float64(rec.ElapsedNs))
-		if rec.ElapsedNs > 0 {
+		if !rec.Untimed {
+			r.timed = true
+			els = append(els, float64(rec.ElapsedNs))
+		}
+		if !rateRecord(rec) {
+			allRate = false
+		} else if rec.ElapsedNs > 0 {
 			rates = append(rates, float64(rec.Count)*1e9/float64(rec.ElapsedNs))
 		}
-		if rec.Latency != nil {
+		if rec.Latency != nil && rec.Latency.Count() > 0 {
 			if r.lat == nil {
-				r.lat = new(stats.Histogram)
+				r.lat = new(stats.Samples)
 			}
 			r.lat.Merge(rec.Latency)
+			r.every = max(r.every, rec.LatencyEvery)
 		}
 		if rec.AllocMeasured {
 			allocB += rec.AllocBytes
@@ -230,21 +215,19 @@ func makeRow(g []perf.Record, v View, spanOfRun map[int64]span, sweeps []perf.Pr
 			r.alloc = false
 		}
 		overlap += rec.Overlap
-		ps, ok := spanOfRun[rec.Parent]
-		switch {
-		case rec.Parent < 0 || !ok:
-			walls = append(walls, spanOf(rec))
-		case !parents[rec.Parent]:
-			parents[rec.Parent] = true
-			walls = append(walls, ps)
+		if rec.PaceStarts > 0 {
+			r.paced = true
+			r.late += rec.PaceLateStarts
 		}
 	}
-	r.rate = stats.Summarize(rates).Median
-	if u := unionLen(walls); u > 0 {
+	if allRate && len(rates) > 0 {
+		r.rate, r.hasRate = stats.Summarize(rates).Median, true
+	}
+	if u, ok := MeasuredUnion(g); allRate && ok && u > 0 {
 		r.wall, r.hasWall = float64(r.count)*1e9/float64(u), true
 	}
 	r.elapsed = stats.Summarize(els)
-	if r.alloc && r.count > 0 {
+	if r.alloc && r.hasCount && r.count > 0 {
 		c := float64(r.count)
 		r.bop, r.aop, r.gop = float64(allocB)/c, float64(allocO)/c, float64(gcs)/c
 	} else {
@@ -284,6 +267,52 @@ func fixtureCell(g []perf.Record) string {
 	return "*"
 }
 
+// cells renders r as the cells of one table line.
+func (r *row) cells() []string {
+	round := "-"
+	if r.round >= 0 {
+		round = strconv.Itoa(r.round)
+	}
+	count, bg := "-", "-"
+	if r.hasCount {
+		count, bg = strconv.FormatInt(r.count, 10), strconv.FormatInt(r.bg, 10)
+	}
+	rate, wall := "-", "-"
+	if r.hasRate {
+		rate = num(r.rate) + " " + r.unit + "/s"
+	}
+	if r.hasWall {
+		wall = num(r.wall) + " " + r.unit + "/s"
+	}
+	el := []string{"-", "-", "-", "-"}
+	if r.timed {
+		el = []string{dur(r.elapsed.Mean), dur(r.elapsed.Min), dur(r.elapsed.Max), dur(r.elapsed.StdDev)}
+	}
+	lat := []string{"-", "-", "-", "-", "-"}
+	if h := r.lat; h != nil && h.Count() > 0 {
+		n := strconv.FormatUint(h.Count(), 10)
+		if r.every > 1 {
+			n += " (1/" + strconv.FormatInt(r.every, 10) + ")"
+		}
+		lat = []string{dur(float64(h.P50())), dur(float64(h.P99())), dur(float64(h.P999())), dur(float64(h.Max())), n}
+	}
+	alloc := []string{"-", "-", "-"}
+	if r.alloc {
+		alloc = []string{num(r.bop), num(r.aop), num(r.gop)}
+	}
+	late := "-"
+	if r.paced {
+		late = strconv.FormatInt(r.late, 10)
+	}
+	cells := make([]string, 0, 23+len(r.sweeps))
+	cells = append(cells, r.name, r.fixture, round, strconv.Itoa(r.runs), count, bg, strconv.FormatInt(r.expected, 10), rate, wall)
+	cells = append(cells, el...)
+	cells = append(cells, lat...)
+	cells = append(cells, alloc...)
+	cells = append(cells, num(r.overlap), late)
+	return append(cells, r.sweeps...)
+}
+
 // dur writes a duration in nanoseconds exactly: a whole number of
 // nanoseconds as a time.Duration, anything else as its exact float64 in ns.
 func dur(ns float64) string {
@@ -305,7 +334,7 @@ func writeTable(w io.Writer, v View, rows []row, sweeps []perf.Property, nrec in
 		return err
 	}
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', tabwriter.AlignRight)
-	head := []string{"Operation", "fixture", "round", "runs", "count", "bg", "expected", "rate", "wall rate", "mean", "min", "max", "stddev", "p50 lat", "p99 lat", "p999 lat", "max lat", "B/op", "allocs/op", "gc/op", "overlap"}
+	head := []string{"Operation", "fixture", "round", "runs", "count", "bg", "expected", "rate", "wall rate", "mean", "min", "max", "stddev", "p50 lat", "p99 lat", "p999 lat", "max lat", "lat n", "B/op", "allocs/op", "gc/op", "overlap", "late starts"}
 	for _, p := range sweeps {
 		head = append(head, p.Column)
 	}
@@ -313,33 +342,7 @@ func writeTable(w io.Writer, v View, rows []row, sweeps []perf.Property, nrec in
 		return err
 	}
 	for i := range rows {
-		r := &rows[i]
-		round := "-"
-		if r.round >= 0 {
-			round = strconv.Itoa(r.round)
-		}
-		wall := "-"
-		if r.hasWall {
-			wall = num(r.wall) + " " + r.unit + "/s"
-		}
-		lat := []string{"-", "-", "-", "-"}
-		if h := r.lat; h != nil && h.Count() > 0 {
-			lat = []string{dur(float64(h.Quantile(0.5))), dur(float64(h.Quantile(0.99))), dur(float64(h.Quantile(0.999))), dur(float64(h.Max()))}
-		}
-		alloc := []string{"-", "-", "-"}
-		if r.alloc {
-			alloc = []string{num(r.bop), num(r.aop), num(r.gop)}
-		}
-		cells := []string{
-			r.name, r.fixture, round, strconv.Itoa(r.runs), strconv.FormatInt(r.count, 10), strconv.FormatInt(r.bg, 10), strconv.FormatInt(r.expected, 10),
-			num(r.rate) + " " + r.unit + "/s", wall,
-			dur(r.elapsed.Mean), dur(r.elapsed.Min), dur(r.elapsed.Max), dur(r.elapsed.StdDev),
-		}
-		cells = append(cells, lat...)
-		cells = append(cells, alloc...)
-		cells = append(cells, num(r.overlap))
-		cells = append(cells, r.sweeps...)
-		if _, err := fmt.Fprintln(tw, strings.Join(cells, "\t")+"\t"); err != nil {
+		if _, err := fmt.Fprintln(tw, strings.Join(rows[i].cells(), "\t")+"\t"); err != nil {
 			return err
 		}
 	}

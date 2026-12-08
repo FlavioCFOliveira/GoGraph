@@ -75,8 +75,8 @@ func render(o *Options, sd *sampleDir, st summary) ([]byte, error) {
 			if c.class == classWrite {
 				n = len(first.levels[w].write)
 			}
-			p("| %d | %s | %s | ± %s | %s | %s | %s |\n", w, group(float64(n)), group(cells[0].center), cells[0].ci,
-				seconds(cells[1].center), seconds(cells[2].center), seconds(cells[3].center))
+			p("| %d | %s | %s | ± %s | %s | %s | %s |\n", w, group(float64(n)), stat(cells[0].center), cells[0].ci,
+				statSeconds(cells[1].center), statSeconds(cells[2].center), statSeconds(cells[3].center))
 		}
 		p("\n")
 	}
@@ -102,9 +102,9 @@ func render(o *Options, sd *sampleDir, st summary) ([]byte, error) {
 					return nil, err
 				}
 			}
-			bop, aop = group(cells[0].center), group(cells[1].center)
+			bop, aop = stat(cells[0].center), stat(cells[1].center)
 		}
-		p("| %d | %s | %s | ± %s | %s | %s |\n", w, group(float64(first.levels[w].parOps)), group(tput.center), tput.ci, bop, aop)
+		p("| %d | %s | %s | ± %s | %s | %s |\n", w, group(float64(first.levels[w].parOps)), stat(tput.center), tput.ci, bop, aop)
 	}
 	p("\n")
 
@@ -218,11 +218,30 @@ func fixtureFacts(v any) (files int, size int64, shards, logical string) {
 // digits survives a float64 round trip (DBL_DIG), so this restores the value
 // a producer such as benchstat computed before its own binary unit scaling
 // (168958.5 ns printed as 1.6895849999999998e-4 s reads 168.9585 µs).
-func scaled(v float64, shift int) string {
+func scaled(v float64, shift int) string { return scaledSig(v, shift, 15) }
+
+// statSig is the number of significant digits a statistic is published with:
+// a median over processes whose 95 % confidence interval is a few per cent
+// carries no meaning in its fifth digit, and 4 digits keep the rounding error
+// at most 0.05 %, below any interval benchstat reports (audit R5 of rmp
+// #3284; benchstat's own text output uses the same precision).
+const statSig = 4
+
+// stat writes a benchstat statistic with statSig significant digits and
+// thousands separators.
+func stat(v float64) string { return groupText(scaledSig(v, 0, statSig)) }
+
+// statSeconds writes a benchstat duration statistic with statSig significant
+// digits, in the unit seconds would choose.
+func statSeconds(s float64) string { return secondsSig(s, statSig) }
+
+// scaledSig writes v·10^shift rounded to sig significant digits (1 ≤ sig ≤
+// 15), trailing zeros removed, its decimal point moved textually.
+func scaledSig(v float64, shift, sig int) string {
 	if v == 0 {
 		return "0"
 	}
-	m, e, _ := strings.Cut(strconv.FormatFloat(v, 'e', 14, 64), "e")
+	m, e, _ := strings.Cut(strconv.FormatFloat(v, 'e', sig-1, 64), "e")
 	if strings.Contains(m, ".") {
 		m = strings.TrimRight(strings.TrimRight(m, "0"), ".")
 	}
@@ -244,8 +263,10 @@ func scaled(v float64, shift int) string {
 }
 
 // group writes v exactly (scaled) with thousands separators.
-func group(v float64) string {
-	s := scaled(v, 0)
+func group(v float64) string { return groupText(scaled(v, 0)) }
+
+// groupText inserts thousands separators into a decimal string.
+func groupText(s string) string {
 	sign := ""
 	if strings.HasPrefix(s, "-") {
 		sign, s = "-", s[1:]
@@ -266,16 +287,20 @@ func group(v float64) string {
 
 // seconds writes a duration in seconds exactly, in the unit that keeps its
 // integer part between 1 and 999.
-func seconds(s float64) string {
+func seconds(s float64) string { return secondsSig(s, 15) }
+
+// secondsSig writes a duration in seconds with sig significant digits, in
+// the unit that keeps its integer part between 1 and 999.
+func secondsSig(s float64, sig int) string {
 	switch {
 	case s < 1e-6:
-		return scaled(s, 9) + " ns"
+		return scaledSig(s, 9, sig) + " ns"
 	case s < 1e-3:
-		return scaled(s, 6) + " µs"
+		return scaledSig(s, 6, sig) + " µs"
 	case s < 1:
-		return scaled(s, 3) + " ms"
+		return scaledSig(s, 3, sig) + " ms"
 	default:
-		return scaled(s, 0) + " s"
+		return scaledSig(s, 0, sig) + " s"
 	}
 }
 

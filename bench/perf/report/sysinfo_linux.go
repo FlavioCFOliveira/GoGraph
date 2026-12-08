@@ -44,3 +44,18 @@ func LoadAvg() []float64 {
 	}
 	return out
 }
+
+// cpuModel returns the processor model, as go test's "cpu:" line reads it on
+// Linux (the first "model name" of /proc/cpuinfo), or "" when unavailable.
+func cpuModel() string {
+	b, err := os.ReadFile("/proc/cpuinfo")
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		if k, v, ok := strings.Cut(line, ":"); ok && strings.TrimSpace(k) == "model name" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}

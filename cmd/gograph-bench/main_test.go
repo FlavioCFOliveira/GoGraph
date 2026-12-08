@@ -187,6 +187,23 @@ func runBench(t *testing.T, bin, dir string, env []string, args ...string) (int,
 	return exitCode(cmd.Run()), stderr.String()
 }
 
+// keysWithUnit returns the names of the benchmark lines of a sample file
+// that carry unit.
+func keysWithUnit(t *testing.T, path, unit string) map[string]bool {
+	t.Helper()
+	b, err := os.ReadFile(path) //nolint:gosec // G304: the test's own output
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := make(map[string]bool)
+	for line := range strings.Lines(string(b)) {
+		if f := strings.Fields(line); len(f) > 0 && strings.HasPrefix(line, "Benchmark") && slices.Contains(f, unit) {
+			keys[f[0]] = true
+		}
+	}
+	return keys
+}
+
 // linesPerKey counts the benchmark lines of a sample file per name.
 func linesPerKey(t *testing.T, path string) map[string]int {
 	t.Helper()
@@ -220,6 +237,9 @@ func TestSample(t *testing.T) {
 	if len(keys) == 0 {
 		t.Fatal("samples.txt holds no benchmark line")
 	}
+	// warmup.tsv has a row per task and round whose lines carry ns/op: a
+	// mixed-unit sequence ("Selftest") has no count, so no time per op.
+	perOp := keysWithUnit(t, filepath.Join(out, "samples.txt"), "ns/op")
 	tasks := make(map[string]bool)
 	for k, n := range keys {
 		if n != 3 {
@@ -229,7 +249,9 @@ func TestSample(t *testing.T) {
 		if !ok {
 			t.Fatalf("key %s has no round", k)
 		}
-		tasks[task+" "+strings.Split(round, "/")[0]] = true
+		if perOp[k] {
+			tasks[task+" "+strings.Split(round, "/")[0]] = true
+		}
 	}
 	warm, err := os.ReadFile(filepath.Join(out, "warmup.tsv")) //nolint:gosec // G304: the test's own output
 	if err != nil {

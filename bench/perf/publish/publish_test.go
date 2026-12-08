@@ -14,14 +14,14 @@ func TestQuantileNearestRank(t *testing.T) {
 		s[i] = int64(i + 1)
 	}
 	for _, c := range []struct {
-		q    float64
-		want int64
-	}{{0.5, 500}, {0.99, 990}, {0.999, 999}, {1, 1000}} {
-		if got := quantile(s, c.q); got != c.want {
-			t.Errorf("quantile(1..1000, %v) = %d, want %d", c.q, got, c.want)
+		num, den int
+		want     int64
+	}{{1, 2, 500}, {99, 100, 990}, {999, 1000, 999}, {1, 1, 1000}} {
+		if got := quantile(s, c.num, c.den); got != c.want {
+			t.Errorf("quantile(1..1000, %d/%d) = %d, want %d", c.num, c.den, got, c.want)
 		}
 	}
-	if got := quantile([]int64{7}, 0.999); got != 7 {
+	if got := quantile([]int64{7}, 999, 1000); got != 7 {
 		t.Errorf("single value: %d", got)
 	}
 }
@@ -60,6 +60,21 @@ func TestWriteSectionAppendsWithoutMarkers(t *testing.T) {
 	}
 	if string(b) != "# Benchmarks\n\n"+sec {
 		t.Fatalf("got %q", b)
+	}
+}
+
+// TestStatisticsArePublishedWithMeaningfulPrecision pins audit R5 of rmp
+// #3284: a benchstat median is published with 4 significant digits, rounded
+// textually, never with the 15 digits of its float64 or its binary noise.
+func TestStatisticsArePublishedWithMeaningfulPrecision(t *testing.T) {
+	t.Parallel()
+	for _, c := range [][2]string{
+		{stat(1845.37950030283), "1,845"}, {stat(300.666250361151), "300.7"}, {stat(12345.6), "12,350"}, {stat(0.30000000000000004), "0.3"},
+		{statSeconds(1.6895849999999998e-4), "169 µs"}, {statSeconds(1.314979e-3), "1.315 ms"}, {statSeconds(5.36e-8), "53.6 ns"},
+	} {
+		if c[0] != c[1] {
+			t.Errorf("got %q, want %q", c[0], c[1])
+		}
 	}
 }
 

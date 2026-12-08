@@ -32,18 +32,12 @@ import (
 
 func TestMain(m *testing.M) { goleak.VerifyTestMain(m) }
 
-func hist(vals ...int64) *stats.Histogram {
-	h := new(stats.Histogram)
-	for _, v := range vals {
-		h.Record(v)
-	}
-	return h
-}
+func hist(vals ...int64) *stats.Samples { return stats.FromValues(vals) }
 
 // fixedRecords is one deterministic record set over two rounds: a ">" load
-// sequence with a latency histogram, marked as a fixture build (fixture
-// column "yes"), and a parallel block of four Search
-// workers whose wall rate comes from the block's own record.
+// sequence with a latency set, marked as a fixture build (fixture column
+// "yes"), and a parallel block of four Search workers that start together,
+// so the union of their measured work is the longest one's.
 func fixedRecords() []perf.Record {
 	ms := time.Millisecond.Nanoseconds()
 	recs := make([]perf.Record, 0, 12)
@@ -52,16 +46,16 @@ func fixedRecords() []perf.Record {
 	for round := range 2 {
 		f := int64(round + 1)
 		recs = append(recs, perf.Record{Path: "Load", Task: "Load", Unit: "doc", Round: round, RunNum: run, Parent: -1,
-			StartNs: at, ElapsedNs: 10 * ms * f, Count: 1000, Fixture: true, AllocMeasured: true, AllocBytes: 4096 * uint64(f), AllocObjects: 10, Latency: hist(5000, 7000, 9000, 120000)})
+			StartNs: at, WindowNs: 10 * ms * f, ElapsedNs: 10 * ms * f, Count: 1000, Fixture: true, AllocMeasured: true, AllocBytes: 4096 * uint64(f), AllocObjects: 10, Latency: hist(5000, 7000, 9000, 120000)})
 		run++
 		at += 10 * ms * f
 		par := run
 		recs = append(recs, perf.Record{Path: "Par_4", Task: "Par_4", Unit: "query", Round: round, RunNum: par, Parent: -1,
-			StartNs: at, ElapsedNs: 4 * ms * f, Count: 40, Overlap: 0})
+			StartNs: at, WindowNs: 4 * ms * f, ElapsedNs: 4 * ms * f, Count: 40, Overlap: 0})
 		run++
 		for w := range 4 {
 			recs = append(recs, perf.Record{Path: "Par_4/Search", Task: "Search", Unit: "query", Round: round, RunNum: run, Parent: par,
-				Worker: w, StartNs: at + int64(w)*1000, ElapsedNs: int64(w+1) * ms * f, Count: 10, AllocMeasured: true, AllocBytes: 512, AllocObjects: 4, Overlap: 3})
+				Worker: w, StartNs: at, WindowNs: int64(w+1) * ms * f, ElapsedNs: int64(w+1) * ms * f, Count: 10, AllocMeasured: true, AllocBytes: 512, AllocObjects: 4, Overlap: 3})
 			run++
 		}
 		at += 4 * ms * f
@@ -99,16 +93,17 @@ func TestViewsGolden(t *testing.T) {
 	}
 }
 
-// TestWallRateUsesTheEnclosingRecord pins the §12 #6 fix: Search's wall rate
-// is its count over the block's elapsed time, not over its summed elapsed.
-func TestWallRateUsesTheEnclosingRecord(t *testing.T) {
+// TestWallRateOfConcurrentRecords pins the §12 #6 fix: Search's wall rate is
+// its count over the union of its four concurrent records (4 ms), not over
+// their summed elapsed time (10 ms).
+func TestWallRateOfConcurrentRecords(t *testing.T) {
 	t.Parallel()
 	recs := fixedRecords()[:6] // round 0
 	var b bytes.Buffer
 	if err := Render(&b, recs, View{Kind: SumByPrefix, Prefix: "Search"}, nil); err != nil {
 		t.Fatal(err)
 	}
-	// 40 queries over the block's 4ms = 10000/s; the median per-record rate is
+	// 40 queries over the union's 4ms = 10000/s; the median per-record rate is
 	// the median of 10000, 5000, 3333.33…, 2500 = 4166.666666666667, written
 	// exactly (audit C8).
 	if !strings.Contains(b.String(), "10000 query/s") || !strings.Contains(b.String(), "4166.666666666667 query/s") {
@@ -407,8 +402,8 @@ func (nopSink) Emit(perf.Record) error { return nil }
 func (nopSink) ClearStats() error      { return nil }
 
 // TestWallRateUnionOfConcurrentParents is the regression test of audit C5:
-// four concurrent parents each spanning [0, 100ms] with 100 children of count
-// 1 give a wall rate of 400 / 100ms = 4000/s, not 400 / 400ms.
+// four concurrent workers each running 100 children of count 1 over [0,
+// 100ms] give a wall rate of 400 / 100ms = 4000/s, not 400 / 400ms.
 func TestWallRateUnionOfConcurrentParents(t *testing.T) {
 	t.Parallel()
 	ms := time.Millisecond.Nanoseconds()
@@ -420,7 +415,7 @@ func TestWallRateUnionOfConcurrentParents(t *testing.T) {
 		run++
 		for i := range 100 {
 			recs = append(recs, perf.Record{Path: "W/X", Task: "X", Unit: "op", RunNum: run, Parent: parent, Worker: w,
-				StartNs: int64(i) * ms, ElapsedNs: ms, Count: 1})
+				StartNs: int64(i) * ms, WindowNs: ms, ElapsedNs: ms, Count: 1})
 			run++
 		}
 	}
@@ -474,7 +469,7 @@ func TestZeroCountAndZeroElapsedRecordsPoolExactly(t *testing.T) {
 		{Path: "Mix", Task: "Mix", Unit: "hit", Count: 5, ElapsedNs: 0},
 	}
 	iters, m := PooledMetrics(recs)
-	want := map[string]float64{"ns/op": 11e6 / 15, "hit/s": 15 * 1e9 / 11e6, "expected/op": 0}
+	want := map[string]float64{"ns/op": 11e6 / 15, "hit/s": 15 * 1e9 / 11e6} // no expected/op: "hit" is not "execution"
 	if iters != 15 || len(m) != len(want) {
 		t.Fatalf("pooled %d iters %v", iters, m)
 	}
@@ -491,17 +486,17 @@ func TestZeroCountAndZeroElapsedRecordsPoolExactly(t *testing.T) {
 	}
 }
 
-// TestPooledLatencyMergesHistograms is the regression test of audit C6: two
-// records of one key with disjoint latency ranges pool to the p99 of their
-// merged histogram, never to a mean of percentiles.
-func TestPooledLatencyMergesHistograms(t *testing.T) {
+// TestPooledLatencyMergesSampleSets is the regression test of audit C6: two
+// records of one key with disjoint latency ranges pool to the exact p99 of
+// their merged sample set, never to a mean of percentiles.
+func TestPooledLatencyMergesSampleSets(t *testing.T) {
 	t.Parallel()
-	fast, slow := new(stats.Histogram), new(stats.Histogram)
+	fast, slow := new(stats.Samples), new(stats.Samples)
 	for i := range 40 {
 		fast.Record(100_000 + int64(i))
 		slow.Record(5_000_000 + int64(i))
 	}
-	merged := new(stats.Histogram)
+	merged := new(stats.Samples)
 	merged.Merge(fast)
 	merged.Merge(slow)
 	recs := []perf.Record{
@@ -510,29 +505,31 @@ func TestPooledLatencyMergesHistograms(t *testing.T) {
 	}
 	_, m := PooledMetrics(recs)
 	for _, v := range m {
-		if v.Unit == "p99-ns" && v.Value != float64(merged.Quantile(0.99)) {
-			t.Fatalf("pooled p99 %v, want merged %d", v.Value, merged.Quantile(0.99))
+		if v.Unit == "p99-ns" && v.Value != 5_000_039 {
+			t.Fatalf("pooled p99 %v, want the merged set's exact 5000039 (rank 80 of 80)", v.Value)
 		}
-		if v.Unit == "p50-ns" && v.Value != float64(merged.Quantile(0.5)) {
-			t.Fatalf("pooled p50 %v, want merged %d", v.Value, merged.Quantile(0.5))
+		if v.Unit == "p50-ns" && v.Value != 100_039 {
+			t.Fatalf("pooled p50 %v, want the merged set's exact 100039 (rank 40 of 80)", v.Value)
 		}
 	}
 }
 
 // TestRecordStreamRoundTrip pins that records.jsonl carries every Record
-// field and the complete latency histogram (audit C18): ReadStream restores
-// exactly what was emitted.
+// field and the complete latency sample set (audit C18): ReadStream restores
+// exactly what was emitted, an untimed record included.
 func TestRecordStreamRoundTrip(t *testing.T) {
 	t.Parallel()
-	h := new(stats.Histogram)
+	h := new(stats.Samples)
 	for i := range 1000 {
-		h.Record(int64(i*i) + 3)
+		h.Record(int64((i*7919)%1000*(i%1000)) + 3)
 	}
 	recs := []perf.Record{
 		{Path: "A/B", Task: "B", Unit: "op", Round: 2, RunNum: 7, Parent: 3, Worker: 5, OriginNs: 11, StartNs: 13, WindowNs: 29,
 			ElapsedNs: 17, Count: 19, Background: 4, Expected: 23, Digest: 0xdeadbeefcafe, AllocMeasured: true, AllocBytes: 31,
-			AllocObjects: 37, GCCycles: 41, Overlap: 43, PaceStarts: 47, PaceLateNs: 53, PaceLateMaxNs: 59, Latency: h, Variable: true, Fixture: true},
+			AllocObjects: 37, GCCycles: 41, Overlap: 43, PaceStarts: 47, PaceLateNs: 53, PaceLateMaxNs: 59, PaceSlackNs: 61,
+			PaceLateStarts: 2, Latency: h, LatencyEvery: 3, Variable: true, Fixture: true, Disabled: true},
 		{Path: "C", Task: "C", Unit: "doc", Parent: -1, Count: 0, ElapsedNs: 0, Digest: 0},
+		{Path: "U", Task: "U", Unit: "", Parent: -1, Count: 0, Digest: 9, PaceStarts: 4, AllocMeasured: true, AllocBytes: 8, Untimed: true},
 	}
 	var b []byte
 	for i := range recs {
@@ -542,27 +539,30 @@ func TestRecordStreamRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(st.Records) != 2 {
+	if len(st.Records) != 3 {
 		t.Fatalf("%d records", len(st.Records))
 	}
 	got := st.Records[0]
-	if *got.Latency != *h {
-		t.Fatal("latency histogram not restored exactly")
+	if !slices.Equal(got.Latency.Values(), h.Values()) || got.Latency.Sum() != h.Sum() || got.Latency.Min() != h.Min() || got.Latency.Max() != h.Max() {
+		t.Fatal("latency sample set not restored exactly")
 	}
+	line := string(appendRecordJSON(nil, &recs[0], 0))
 	got.Latency, recs[0].Latency = nil, nil
-	if got != recs[0] || st.Records[1] != recs[1] {
-		t.Fatalf("round trip:\n got %+v\nwant %+v", got, recs[0])
+	if got != recs[0] || st.Records[1] != recs[1] || st.Records[2] != recs[2] {
+		t.Fatalf("round trip:\n got %+v\nwant %+v", st.Records, recs)
+	}
+	if u := string(appendRecordJSON(nil, &recs[2], 0)); !strings.Contains(u, `"untimed":true`) || strings.Contains(u, "_ns") {
+		t.Fatalf("untimed record line carries timing fields: %s", u)
 	}
 	// Every exported Record field must be written: a new field without an
 	// output fails here.
 	rt := reflect.TypeFor[perf.Record]()
-	line := string(appendRecordJSON(nil, &recs[0], 0))
 	for i := range rt.NumField() {
 		f := rt.Field(i)
-		if f.Name == "Latency" || f.Name == "AllocMeasured" || f.Name == "Variable" {
+		if f.Name == "Latency" || f.Name == "AllocMeasured" || f.Name == "Variable" || f.Name == "Untimed" {
 			continue
 		}
-		key := map[string]string{"RunNum": "run", "Path": "path", "Task": "task", "Unit": "unit"}[f.Name]
+		key := map[string]string{"RunNum": "run", "Path": "path", "Task": "task", "Unit": "unit", "LatencyEvery": "every"}[f.Name]
 		if key == "" {
 			key = snake(f.Name)
 		}
@@ -612,8 +612,8 @@ func TestHeaderProvenanceClockAndRuntime(t *testing.T) { //nolint:paralleltest /
 	if h.ClockResNs <= 0 || h.ClockReadNs <= 0 {
 		t.Fatalf("clock resolution %d ns, read %v ns: want both > 0", h.ClockResNs, h.ClockReadNs)
 	}
-	if h.LatencyError != stats.QuantileRelError {
-		t.Fatalf("latency_rel_error %v, want %v", h.LatencyError, stats.QuantileRelError)
+	if h.LatencyError != 0 {
+		t.Fatalf("latency_rel_error %v, want 0: every quantile is exact", h.LatencyError)
 	}
 	if h.GOGC != before || h.GOGCEnd != "37" {
 		t.Fatalf("gogc %q -> %q, want %q -> \"37\"", h.GOGC, h.GOGCEnd, before)
@@ -627,7 +627,7 @@ func TestHeaderProvenanceClockAndRuntime(t *testing.T) { //nolint:paralleltest /
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"clock-resolution-ns: " + strconv.FormatInt(h.ClockResNs, 10), "latency-rel-error: 0.0078125"} {
+	for _, want := range []string{"clock-resolution-ns: " + strconv.FormatInt(h.ClockResNs, 10), "latency-rel-error: 0"} {
 		if !bytes.Contains(b, []byte(want+"\n")) {
 			t.Errorf("bench.txt lacks %q", want)
 		}

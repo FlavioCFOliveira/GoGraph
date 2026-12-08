@@ -23,8 +23,9 @@ const (
 )
 
 // unitMixed is the unit of a sequence whose counted tasks declare different
-// units: its count is a plain number of operations.
-const unitMixed = "op"
+// units, or none: a sum of different units is not a count, so its records
+// carry no count (Record.Unit).
+const unitMixed = ""
 
 // node is one bound item of a Plan.
 type node struct {
@@ -248,6 +249,7 @@ func joinPath(parent, name string) string {
 // lie inside a variable-work item (a background item or a timed sequence).
 func (b *binder) bindNodes(items []script.Node, parent, block string, inVar bool) ([]*node, error) {
 	out := make([]*node, 0, len(items))
+	names := siblingNames(items)
 	for _, it := range items {
 		var (
 			n   *node
@@ -257,7 +259,7 @@ func (b *binder) bindNodes(items []script.Node, parent, block string, inVar bool
 		case *script.Task:
 			n, err = b.bindTask(it, parent, block, inVar)
 		case *script.Sequence:
-			n, err = b.bindSeq(it, parent, block, inVar)
+			n, err = b.bindSeq(it, names[it], parent, block, inVar)
 		default:
 			err = fmt.Errorf("perf: bind %s: unknown node type %T", b.name, it)
 		}
@@ -269,8 +271,57 @@ func (b *binder) bindNodes(items []script.Node, parent, block string, inVar bool
 	return out, nil
 }
 
+// siblingNames returns the record name of every sequence among items: its
+// label, or an automatic name made unique among the siblings' names (labels
+// and task invocations included) with a "#k" suffix, k = 2, 3, …, so two
+// unlabelled sequences of the same shape never share a record path (audit D4
+// of rmp #3284). A disabled item's name keeps its leading "-".
+func siblingNames(items []script.Node) map[*script.Sequence]string {
+	taken := make(map[string]bool, len(items))
+	for _, it := range items {
+		switch it := it.(type) {
+		case *script.Task:
+			taken[taskName(it)] = true
+		case *script.Sequence:
+			if it.Label != "" {
+				taken[disabledPrefix(it.Disabled)+it.Label] = true
+			}
+		}
+	}
+	names := make(map[*script.Sequence]string)
+	for _, it := range items {
+		s, ok := it.(*script.Sequence)
+		if !ok {
+			continue
+		}
+		base := disabledPrefix(s.Disabled) + seqName(s)
+		if s.Label != "" {
+			names[s] = base
+			continue
+		}
+		name := base
+		for k := 2; taken[name]; k++ {
+			name = base + "#" + strconv.Itoa(k)
+		}
+		taken[name] = true
+		names[s] = name
+	}
+	return names
+}
+
+func disabledPrefix(disabled bool) string {
+	if disabled {
+		return "-"
+	}
+	return ""
+}
+
+// taskName is the record name of a task: its canonical invocation, with a
+// leading "-" when disabled.
+func taskName(t *script.Task) string { return disabledPrefix(t.Disabled) + script.FormatTask(t) }
+
 func (b *binder) bindTask(t *script.Task, parent, block string, inVar bool) (*node, error) {
-	name := script.FormatTask(t)
+	name := taskName(t)
 	n := &node{name: name, path: joinPath(parent, name), disabled: t.Disabled, bg: t.Background, variable: inVar || t.Background}
 	if t.Background && block == "" {
 		block = n.path
@@ -399,8 +450,7 @@ func seqUnit(children []*node) string {
 	return unit
 }
 
-func (b *binder) bindSeq(s *script.Sequence, parent, block string, inVar bool) (*node, error) {
-	name := seqName(s)
+func (b *binder) bindSeq(s *script.Sequence, name, parent, block string, inVar bool) (*node, error) {
 	n := &node{
 		kind:     nodeSeq,
 		name:     name,

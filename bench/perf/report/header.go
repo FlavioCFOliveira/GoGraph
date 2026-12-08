@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf"
-	"github.com/FlavioCFOliveira/GoGraph/bench/perf/stats"
 )
 
 // Mount describes the filesystem holding a directory. MountPoint and FSType
@@ -44,8 +43,12 @@ type CoreClasses struct {
 // completed at close.
 //
 // Commit and Dirty come from the binary's VCS build settings, or, when the
-// binary carries none (go run), from read-only git in the working directory;
-// CommitSource names which ("buildinfo", "git" or "unknown"). Dirty is null
+// binary carries none (go run, go test), from read-only git in the module's
+// own repository, located from this package's source path at build time and
+// never from the working directory (a -trimpath build has no such path and
+// reports unknown); CommitSource names which ("buildinfo", "git" or
+// "unknown"). CPU is the processor model as go test prints it on its "cpu:"
+// line ("" where the platform does not report it). Dirty is null
 // when unknown, never a guessed false. GOGC and GOGCEnd are the effective
 // garbage-collection percentages at the start and at the close as the runtime
 // reports them ("off" when disabled), so a task that changes it is visible.
@@ -53,7 +56,8 @@ type CoreClasses struct {
 // monotonic clock readings observed at start-up and ClockReadNs the mean cost
 // of one reading: every timing is a difference of two readings, so it is
 // quantised to ClockResolutionNs. LatencyRelError is the bound of the
-// relative error of every latency quantile (stats.QuantileRelError).
+// relative error of every latency quantile: 0, since every quantile is the
+// exact nearest-rank value of the complete sample set (stats.Samples).
 //
 // A Header is plain data: safe for concurrent reads, not for concurrent
 // mutation.
@@ -68,6 +72,7 @@ type Header struct {
 	GoVersion    string          `json:"go_version"`
 	GOOS         string          `json:"goos"`
 	GOARCH       string          `json:"goarch"`
+	CPU          string          `json:"cpu"`
 	GOMAXPROCS   int             `json:"gomaxprocs"`
 	NumCPU       int             `json:"num_cpu"`
 	CoreClasses  CoreClasses     `json:"core_classes"`
@@ -92,7 +97,7 @@ type Header struct {
 // HeaderKeys lists every JSON key of a header, in order.
 var HeaderKeys = []string{
 	"script", "script_sha256", "tree", "properties", "commit", "dirty", "commit_source", "go_version", "goos", "goarch",
-	"gomaxprocs", "num_cpu", "core_classes", "gogc", "gogc_end", "gomemlimit", "data_dir", "out_dir", "fsync_latency",
+	"cpu", "gomaxprocs", "num_cpu", "core_classes", "gogc", "gogc_end", "gomemlimit", "data_dir", "out_dir", "fsync_latency",
 	"fixtures", "annotations", "load_avg_start", "load_avg_end", "clock_resolution_ns", "clock_read_ns",
 	"latency_rel_error", "started", "status",
 }
@@ -108,6 +113,7 @@ func collectHeader(opts *Options, tree, sum string) Header {
 		GoVersion:    runtime.Version(),
 		GOOS:         runtime.GOOS,
 		GOARCH:       runtime.GOARCH,
+		CPU:          cpuModel(),
 		GOMAXPROCS:   runtime.GOMAXPROCS(0),
 		NumCPU:       runtime.NumCPU(),
 		CoreClasses:  coreClasses(),
@@ -119,7 +125,7 @@ func collectHeader(opts *Options, tree, sum string) Header {
 		Fixtures:     map[string]any{},
 		Annotations:  map[string]any{},
 		LoadAvgStart: LoadAvg(),
-		LatencyError: stats.QuantileRelError,
+		LatencyError: 0,
 		Started:      time.Now().UTC(),
 		Status:       "running",
 	}
@@ -128,7 +134,7 @@ func collectHeader(opts *Options, tree, sum string) Header {
 	if bi, ok := debug.ReadBuildInfo(); ok {
 		settings = bi.Settings
 	}
-	h.Commit, h.Dirty, h.CommitSource = commitOf(settings, ".")
+	h.Commit, h.Dirty, h.CommitSource = commitOf(settings, moduleDir())
 	var fsync []string
 	for _, p := range h.Properties {
 		if p.Name == "fsync.latency" || p.Name == "fsync.seed" {
@@ -141,9 +147,21 @@ func collectHeader(opts *Options, tree, sum string) Header {
 	return h
 }
 
+// moduleDir returns the root of the module this package was built from, from
+// the absolute source path the compiler recorded for this file, or "" when
+// the build recorded none (-trimpath).
+func moduleDir() string {
+	_, file, _, ok := runtime.Caller(0)
+	if !ok || !filepath.IsAbs(file) {
+		return ""
+	}
+	// file is <module>/bench/perf/report/header.go.
+	return filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(file))))
+}
+
 // commitOf returns the commit, dirty state and their source: the VCS build
-// settings when present, else read-only git in dir, else unknown with a nil
-// dirty state.
+// settings when present, else read-only git in dir (the module's repository),
+// else unknown with a nil dirty state.
 func commitOf(settings []debug.BuildSetting, dir string) (string, *bool, string) {
 	i := slices.IndexFunc(settings, func(s debug.BuildSetting) bool { return s.Key == "vcs.revision" })
 	if i >= 0 {
@@ -153,6 +171,9 @@ func commitOf(settings []debug.BuildSetting, dir string) (string, *bool, string)
 			dirty = &d
 		}
 		return settings[i].Value, dirty, "buildinfo"
+	}
+	if dir == "" {
+		return "unknown", nil, "unknown"
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -229,10 +250,11 @@ func (h *Header) Text() string {
 	w("script sha256", h.ScriptSHA256)
 	w("commit", h.Commit+" (dirty: "+dirtyText(h.Dirty)+", from "+h.CommitSource+")")
 	w("go", h.GoVersion+" "+h.GOOS+"/"+h.GOARCH)
+	w("cpu", h.CPU)
 	w("cpus", fmt.Sprintf("GOMAXPROCS=%d NumCPU=%d perf=%d eff=%d", h.GOMAXPROCS, h.NumCPU, h.CoreClasses.Performance, h.CoreClasses.Efficiency))
 	w("memory", fmt.Sprintf("GOGC=%s GOMEMLIMIT=%d", h.GOGC, h.GOMEMLIMIT))
 	w("clock", fmt.Sprintf("resolution %d ns, read %s ns", h.ClockResNs, strconv.FormatFloat(h.ClockReadNs, 'g', -1, 64)))
-	w("latency", fmt.Sprintf("quantiles within %s relative error", strconv.FormatFloat(h.LatencyError, 'g', -1, 64)))
+	w("latency", fmt.Sprintf("exact nearest-rank quantiles of every sample (relative error %s)", strconv.FormatFloat(h.LatencyError, 'g', -1, 64)))
 	w("data dir", fmt.Sprintf("%s (%s %s)", h.DataDir.Path, h.DataDir.MountPoint, h.DataDir.FSType))
 	w("out dir", fmt.Sprintf("%s (%s %s)", h.OutDir.Path, h.OutDir.MountPoint, h.OutDir.FSType))
 	w("fsync", h.FsyncLatency)
@@ -255,10 +277,10 @@ func (h *Header) Text() string {
 
 // benchConfig returns the configuration lines that precede bench.txt's
 // benchmark lines: lower-case keys without spaces, as the Go benchmark format
-// requires.
+// requires, the processor model on a "cpu:" line as go test writes it.
 func (h *Header) benchConfig() [][2]string {
-	return [][2]string{
-		{"goos", h.GOOS}, {"goarch", h.GOARCH}, {"pkg", "github.com/FlavioCFOliveira/GoGraph/bench/perf"},
+	kv := [][2]string{
+		{"goos", h.GOOS}, {"goarch", h.GOARCH}, {"cpu", h.CPU}, {"pkg", "github.com/FlavioCFOliveira/GoGraph/bench/perf"},
 		{"script", h.Script}, {"script-sha256", h.ScriptSHA256}, {"commit", h.Commit},
 		{"dirty", dirtyText(h.Dirty)}, {"commit-source", h.CommitSource}, {"go", h.GoVersion},
 		{"gomaxprocs", strconv.Itoa(h.GOMAXPROCS)}, {"numcpu", strconv.Itoa(h.NumCPU)},
@@ -266,4 +288,8 @@ func (h *Header) benchConfig() [][2]string {
 		{"clock-resolution-ns", strconv.FormatInt(h.ClockResNs, 10)},
 		{"latency-rel-error", strconv.FormatFloat(h.LatencyError, 'g', -1, 64)},
 	}
+	if h.CPU == "" { // as go test, no "cpu:" line when the model is unknown
+		kv = slices.DeleteFunc(kv, func(p [2]string) bool { return p[0] == "cpu" })
+	}
+	return kv
 }

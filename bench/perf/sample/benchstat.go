@@ -170,6 +170,16 @@ func writeComparison(ctx context.Context, bin, dir string, rep *compareReport) e
 	return writeCompareMD(filepath.Join(dir, "compare.md"), rep, rows)
 }
 
+// decimal writes a benchstat statistic of compare.md with 4 significant
+// digits, trailing zeros removed: a median over processes carries no meaning
+// in its fifth digit, 4 digits keep the rounding error at most 0.05 %, below
+// any change benchstat can call significant, and the binary noise of
+// benchstat's unit scaling (168958.5 ns read back as 1.6895849999999998e-04
+// s) and of the delta's division is never printed (audit R5 of rmp #3284;
+// benchstat's own text output uses the same precision). compare.txt keeps
+// benchstat's full output.
+func decimal(v float64) string { return strconv.FormatFloat(v, 'g', 4, 64) }
+
 func writeCompareMD(path string, rep *compareReport, rows []statRow) (err error) {
 	f, err := os.Create(path) //nolint:gosec // G304: the caller's out directory
 	if err != nil {
@@ -212,12 +222,12 @@ func writeCompareMD(path string, rep *compareReport, rows []statRow) (err error)
 				mark = "**above threshold, worse**"
 			}
 		}
-		delta := strconv.FormatFloat(d, 'g', -1, 64)
+		delta := decimal(d)
 		if d > 0 {
 			delta = "+" + delta
 		}
 		pf(w, "| `%s` | %s | %s | %s | %s%% | %s | %s | %s |\n", r.name, r.unit,
-			strconv.FormatFloat(r.base, 'g', -1, 64), strconv.FormatFloat(r.cand, 'g', -1, 64), delta, r.p,
+			decimal(r.base), decimal(r.cand), delta, r.p,
 			map[bool]string{true: "yes", false: "no"}[r.sig], mark)
 	}
 	switch {

@@ -29,7 +29,7 @@ layer; `gograph-bench micro` runs them across separate processes.
 |---|---|
 | `bench/perf` | task contract, registry, bind, engine |
 | `bench/perf/script` | `.bench` grammar, AST, canonical printer |
-| `bench/perf/stats` | latency histogram, summaries, allocation samples, peak RSS |
+| `bench/perf/stats` | exact latency sample sets, summaries, allocation samples, peak RSS |
 | `bench/perf/feed` | seeded, rewindable inputs partitioned by worker |
 | `bench/perf/fixture` | deterministic graph fixtures and their fingerprints |
 | `bench/perf/report` | sink, views, `bench.txt`, run header |
@@ -126,7 +126,7 @@ script runs the named task). `metrics.backend` uses all three.
 | task | `SelfWork` | runs one task with default parameters |
 | parameters | `SelfWork(n: 500)` | `key: value`; int `42`, float `0.5`, duration `2ms`, string `"x"`, bool `true` |
 | serial sequence | `{ SelfWork SelfWork }` | runs the children in order |
-| label | `{ "Load" SelfWork }` | names the sequence in records and reports |
+| label | `{ "Load" SelfWork }` | names the sequence in records and reports; an unlabelled sequence is named `Seq_<repeat>` or `Par_<repeat>`, with `#2`, `#3`, … appended when a sibling already has that name, so every item has its own record path |
 | repeat | `{ SelfWork } : 10` | repeats the children 10 times inside **one** execution and one record |
 | repeat from a property | `{ SelfWork } : ${workers}` | the count is an integer property |
 | until exhausted | `{ SelfDraw } : *` | repeats until a task returns `perf.ErrExhausted` |
@@ -134,8 +134,8 @@ script runs the named task). `metrics.backend` uses all three.
 | paced | `{ SelfWork } : 100 : 20/s` | starts operation k at `t0 + k/R` (`/min` also accepted; no unit means per second) |
 | parallel | `[ SelfWork SelfWork ] : 4` | starts `4 × 2` workers; worker i runs child `i mod 2` |
 | timed parallel | `[ SelfWork ] : 5s` | k workers repeat their child until the deadline |
-| no child records | `{ "Batch" SelfWork > : 100` | the closer `>` suppresses child records and attaches a latency histogram to the sequence record |
-| disabled count | `-SelfWork`, `-{ … }` | the item runs but its count is zero |
+| no child records | `{ "Batch" SelfWork > : 100` | the closer `>` suppresses child records and attaches the exact set of its children's latencies to the sequence record |
+| disabled count | `-SelfWork`, `-{ … }` | the item runs but its count is zero; its record name keeps the `-` and its record is flagged `disabled` |
 | background | `SelfWork &` | runs while the enclosing sequence's other children run; stopped and joined when they finish |
 | controls | `NewRound`, `ResetInputs`, `ResetSystem(erase: true)`, `ClearStats` | never recorded or counted |
 | report views | `RepSumByName`, `RepSumByPref(prefix: "Load")` | render a view; never recorded or counted |
@@ -181,7 +181,10 @@ Controls:
   record and from every enclosing record. Digest and golden checks belong in
   `Verify`, never in `Do`.
 * A sequence adds no count of its own: its count, expected-error count and
-  digest are its children's sum.
+  digest are its children's sum. A sequence whose counted tasks declare
+  different units is a mixed-unit sequence: its `Unit` is empty and its record
+  carries no count (a sum of different units is not a count), so reports show
+  its elapsed time only.
 * A parallel block starts every worker behind a barrier, gives each worker a
   stable `Worker{Index, Width, Iter}`, folds the workers' digests in worker
   order, and fails the run with the first worker's `TaskError` after joining
@@ -205,18 +208,27 @@ Every field of a `perf.Record` states one quantity of the work that ran:
 
 | Field | Measures |
 |---|---|
-| `ElapsedNs` of a task | its `Do`, between two monotonic clock readings |
-| `ElapsedNs` of a serial sequence | its window minus the framework's own work inside it, which the engine brackets with clock readings and subtracts: record emission, allocation reads, latency bookkeeping, parallel-block setup, background starts and the hand-over of buffered records, and every `Verify` |
-| `ElapsedNs` of a parallel block | the longest worker timeline from the release barrier to the worker's end, each minus that worker's framework work |
-| `ElapsedNs` of a paced sequence or block | its virtual timeline: operation k starts at max(its slot `t0 + k/R`, the virtual end of the previous operation on its worker) and lasts its measured span minus framework work; the window closes no earlier than the end of the last used slot, so `n` operations that keep up span exactly `n/R` |
-| `WindowNs` | the time between the execution's start and end clock readings: `[OriginNs+StartNs, +WindowNs]` is when it actually ran |
-| `OriginNs`, `StartNs` | the start: `OriginNs` is the time from the run's start to the last `ResetSystem` before the execution began, `StartNs` the time after it; their sum is one run-wide timeline |
-| `Count`, `Expected`, `Digest` | the counting rules of section 5 |
+| `ElapsedNs` of a task | its `Do`, between two monotonic clock readings taken immediately around the call |
+| `ElapsedNs` of a serial sequence | the sum of its children's `ElapsedNs`: exactly the union of the `Do` intervals it contains, since they run one after another on one worker |
+| `ElapsedNs` of a parallel block, or of a sequence with background items | the length of the union of the `Do` intervals of every worker it contains, each read on the worker's own clock after the release barrier; time in which no contained worker is inside a `Do` (worker start-up, wake-up lag, every `Setup` and `Teardown`, also between successive `Do`s of one worker) is not counted |
+| `ElapsedNs` of a paced sequence | its virtual timeline: operation k starts at max(its slot `t0 + k/R`, the virtual end of the previous operation) and lasts its measured `ElapsedNs` (from its first `Do`'s start reading, so `Setup` is excluded); the timeline closes no earlier than the end of the last used slot, so `n` operations that keep up span exactly `n/R` |
+| `ElapsedNs` of a paced parallel block | the latest virtual end of its workers minus its start `t0`, measured, never closed at `t0 + n/R` |
+| `StartNs`, `WindowNs` | `[OriginNs+StartNs, +WindowNs]` runs from the start of the execution's first measured interval to the end of its last (a paced execution starts at `t0`); `ElapsedNs ≤ WindowNs`, with equality exactly when the measured work is contiguous (always for a task); an execution that measured nothing has its admission reading and a zero window |
+| `OriginNs` | the time from the run's start to the last `ResetSystem` before the execution began; `OriginNs+StartNs` is one run-wide timeline |
+| `Count`, `Expected`, `Digest` | the counting rules of section 5 (`Count` 0 for a mixed-unit sequence and for a disabled item) |
 | `Background` | the part of `Count` done by background items started inside the execution (included in `Count`) |
-| `AllocBytes`, `AllocObjects`, `GCCycles` | with `alloc.exact = true` only, and only when `AllocMeasured`: the exact heap allocation (`runtime.ReadMemStats` `TotalAlloc`, `Mallocs`, `NumGC` deltas) of the process during the measured region, framework work excluded |
+| `AllocBytes`, `AllocObjects`, `GCCycles` | with `alloc.exact = true` only, and only when `AllocMeasured`: exactly the heap allocation of the `Do` calls the record contains (`runtime.ReadMemStats` `TotalAlloc`, `Mallocs`, `NumGC` deltas read immediately before and after each `Do`, summed) |
 | `Overlap` | the records that started on other workers during the window, its own descendants on parallel workers included; records already running when it started are not counted |
-| `PaceStarts`, `PaceLateNs`, `PaceLateMaxNs` | on a paced execution: the paced starts, and the sum and maximum of the time by which a start that waited for its slot began after it (the scheduler's lateness, excluded from `ElapsedNs` and latency) |
-| `Latency` | on a `>` sequence or block: one sample per direct child (per `latency.every`), the child's `ElapsedNs`, plus, when paced, the child's virtual queueing delay behind its slot (response time, free of coordinated omission) |
+| `PaceStarts`, `PaceLateNs`, `PaceLateMaxNs`, `PaceSlackNs`, `PaceLateStarts` | on a paced execution: the paced starts; the sum and maximum of the time by which a start that waited for its slot began after it (the timer's lateness, excluded from `ElapsedNs` and latency); the pacer's slack (the polled part of each wait: a tenth of the step, at most 5 ms); and the starts later than the slack, which did not hold the schedule: a positive count marks the record (`"pace_late": true`) |
+| `Latency`, `LatencyEvery` | on a `>` sequence or block: the exact set of its direct children's samples, one per `LatencyEvery` executions (`latency.every`), each the child's `ElapsedNs` plus, when paced, the child's virtual queueing delay behind its slot (response time, free of coordinated omission) |
+| `Disabled` | the item was written with a leading `-` |
+| `Untimed` | the execution ran while `alloc.exact` was in force: its timings are perturbed by the reads and are not emitted (every timing field zero, `"untimed": true`) |
+
+`Setup`, `SetupWorker`, `Teardown`, `Verify`, controls, report tasks and the
+engine's own work lie outside every measured interval by construction, so no
+record is ever charged for them: each worker accumulates the intervals of its
+`Do` calls, and an enclosing record measures exactly what accumulated during
+it.
 
 Allocation figures are exact or absent. `runtime/metrics` publishes small
 allocations only when a cached span is replaced, so it cannot give a
@@ -224,15 +236,18 @@ per-record figure; `runtime.ReadMemStats` is exact because it stops the world
 and flushes every allocation cache, but each read costs about 19 µs and leaves
 the caches empty, which slows the next allocations of the measured code (a Do
 allocating 24 small objects measured 1167 ns warm and 2000 ns after a read).
-Allocation is therefore measured only with `alloc.exact = true`, and timings
-of such a run include those cache refills. Even then a record carries figures
-only when it ran on the main worker, no other benchmark goroutine ran during
-its window (no parallel worker beside it, no background item outside it), and
-no framework allocation inside its window escaped exact exclusion; a parallel
-block's own record qualifies when its workers' records fit in buffers sized
-before the release. The figures are process-wide: a GC cycle that runs during
-the window makes the runtime allocate on its own behalf (sudogs of its mark
-workers), and those allocations are included.
+Allocation is therefore measured only with `alloc.exact = true`, and every
+record of such a run is untimed. Even then a record carries figures only when
+it ran on the main worker and no other benchmark goroutine ran during any of
+its `Do` calls: a parallel block and a sequence with background items never
+carry figures, because process-wide counters cannot separate their workers'
+`Do` allocations from the same workers' concurrent `Setup`, `Teardown` and
+`Verify` allocations. The figures are process-wide: while a measured `Do`
+runs the framework runs no other allocating goroutine (the command's signal
+watcher allocates only on a signal), but allocations made during the `Do` by
+goroutines that the tasks or GoGraph components started themselves (a
+store's background work, for example) and by the Go runtime on its own behalf
+(a GC cycle's mark workers, for example) are included.
 
 The engine hands the records of parallel workers and background items to the
 sink after their block or item ends, in worker order, so no worker takes the
@@ -243,23 +258,24 @@ The clock's resolution is measured at start-up and recorded in the header
 readings, and `clock_read_ns`). A record whose `ElapsedNs` is below
 `report.TickLimit` (100) ticks is marked `"tick_limited": true` in
 `records.jsonl`: the clock's quantisation is then more than 1 % of the value.
-Latency quantiles are within `latency_rel_error` (0.78125 %) of the exact
-nearest-rank value; a value above about 36.6 minutes is kept in an overflow
-bucket and reported as the maximum.
+Latency quantiles are exact: every sample is kept, and p50, p99 and p999 are
+the nearest-rank values (rank `ceil(q·n)`, computed in integer arithmetic) of
+the complete set; `latency_rel_error` is 0.
 
-**Framework overhead.** The engine removes every bracketed interval of its own
-work from the enclosing records. What it cannot remove is the loop that runs
-the children and the part of each clock reading that falls outside the
-interval it delimits. Measured on an Apple M4 (go1.27.4) with `{ "N" Nop } :
-100000`: the residue is about 44 ns per recorded child (it was about 640 ns
-before the brackets), and each recorded child costs about 300 ns of wall time
-(`WindowNs` per child); with `alloc.exact` the residue is about 125 ns and the
-wall cost about 59 µs per child. Under a parallel block whose goroutines
-outnumber the processors, the framework's per-record work also takes
-processor time from the other workers, which no timeline subtraction can
-recover: a 64-worker block of 15 ns operations measured 4 to 5 times slower
-with child records than without (it was 30 to 80 times before records were
-buffered per worker). Use `>` for operations that short.
+**Framework overhead.** An enclosing record is exactly the sum, or union, of
+its contained `Do` intervals, so the framework adds nothing to it. What the
+engine cannot remove is the part of the two clock readings around each `Do`
+that falls inside the interval they delimit. Measured on an Apple M4
+(go1.27.4) with `{ "N" Nop } : 100000`: a `Do` that does nothing reads 26 to
+30 ns (the earlier bracket-subtraction engine left a further 44 to 53 ns per
+child in the enclosing record), and each recorded child costs about 250 to
+320 ns of wall time outside its `Do`; with `>` a sample costs about 125 ns.
+Under a parallel block whose goroutines outnumber the processors, the
+framework's per-record work also takes processor time from the other
+workers, which no interval accounting can recover: a 64-worker block of
+15 ns operations measured 4 to 5 times slower with child records than
+without (measured before the interval accounting of rmp #3283, which left
+the per-record work unchanged). Use `>` for operations that short.
 
 ## 6. Run outputs
 
@@ -270,27 +286,46 @@ buffered per worker). Use `>` for operations that short.
 | `records.jsonl` | every record and metric as streamed, a `clear` line per `ClearStats`, and an `end` line with the status |
 | `bench.txt` | Go benchmark lines read by `benchstat`, one per kept record, then one per metric |
 | `report.txt` | the views the script's report tasks rendered |
-| `header.json` | the self-describing header: script and its SHA-256, effective properties, commit, dirty state and their source, Go version, CPU, effective GOGC at the start and at the close, GOMEMLIMIT, data and out mounts, fsync latency, fixture fingerprints, annotations, load average at the start and at the close, clock resolution, latency error bound, status |
+| `header.json` | the self-describing header: script and its SHA-256, effective properties, commit, dirty state and their source, Go version, processor model (`cpu`), CPU counts, effective GOGC at the start and at the close, GOMEMLIMIT, data and out mounts, fsync latency, fixture fingerprints, annotations, load average at the start and at the close, clock resolution, latency error bound (0), status |
 
-A `records.jsonl` record line carries every `Record` field: the allocation
-fields only when measured, the pacing fields only on paced executions, and
-the latency histogram complete (`n`, `min`, `max`, `sum`, its quantiles and
-its non-empty buckets as `[index, count]` pairs), so a reader rebuilds it
-exactly (`report.ReadStream`).
+A `records.jsonl` record line carries every `Record` field: the timing fields
+only when timed (`"untimed": true` replaces them), the allocation fields only
+when measured, the pacing fields only on paced executions, the `disabled`
+flag on a disabled item, and the latency set complete (`n`, `every`, `min`,
+`max`, `sum`, its exact `p50`, `p99` and `p999`, and every value in ascending
+order), so a reader rebuilds it exactly (`report.ReadStream`).
 
 A record line in `bench.txt` is
 `BenchmarkPerf/<script>/<path>/round=<r>[/<column>=<value>…]`, its
 iteration count the record's `Count`, with `ns/op` (`ElapsedNs/Count`),
 `<unit>/s` (omitted when `ElapsedNs` is 0), `B/op`, `allocs/op` and `gc/op`
-when the allocation was measured, `expected/op`, and `p50-ns`, `p99-ns`,
-`p999-ns` and `max-ns` when the record carries a latency histogram. A record
-with count 0 has no per-unit value: its line has 0 iterations and its
-`elapsed-ns`. Every value is the exact float64 of its quotient in shortest
-form.
+when the allocation was measured, `expected/op` only when the unit is
+`execution` (only then is the count a number of executions), and the exact
+`p50-ns`, `p99-ns`, `p999-ns` and `max-ns` when the record carries latency
+samples (`sampled-p50-ns` and so on when `latency.every` sampled one
+execution in several). A record without a count (count 0, a mixed-unit
+sequence or a disabled item) has no per-unit value: its line has 0
+iterations and its `elapsed-ns`. An untimed record carries no timing value.
+Every value is the exact float64 of its quotient in shortest form. The
+configuration lines include `cpu:`, the processor model as `go test` writes
+it.
 
 Commit and dirty state come from the binary's VCS build settings or, under
-`go run`, from read-only `git` in the working directory (`commit_source`);
-`dirty` is `null` when unknown.
+`go run` and `go test`, from read-only `git` in the module's own repository,
+located from the source path recorded at build time, never from the working
+directory (`commit_source`); `dirty` is `null` when unknown.
+
+**Views.** A view row aggregates the records of one record path (and round,
+for the `…Round` views), and is labelled with the path, so two items with
+the same name in different places are never merged. `rate` is the median of
+the per-record rates; `wall rate` is the row's count over the exact union of
+its own records' measured work on the run timeline (never a parent's span):
+a record's work fills `[start, start+ElapsedNs]` exactly when it is
+contiguous, so the union is exact when records whose windows overlap are all
+contiguous, and the wall rate is `-` otherwise. Disabled items, mixed-unit
+sequences and untimed records show no rate. `lat n` is the number of latency
+samples, `N (1/k)` when `latency.every = k` sampled them; `late starts` counts
+paced starts later than the slack.
 
 A **metric line** carries a result value that is not a timing
 (`report.AddMetric`), for example the modularity of a partition:
@@ -314,12 +349,22 @@ disk usage (`durability.*`).
 | `micro -pkgs <patterns> [-bench re] [-n K] -data -out [-benchtime d] [-base-src dir -cand-src dir] [-threshold P]` | builds one `go test` binary per package (and tree) and runs each K times as separate processes, round-robin across packages and ABBA across trees | `bin/`, `samples.txt` and `summary.txt` (one tree), or the `compare` files (two trees), and `processes.tsv` |
 | `publish -samples <dir> -release vX.Y.Z -out <file.md> [-benchstat bin]` | turns a `sample` directory of `bench/perf/scripts/mixed/loadtest.bench` into the release load-test section | the Markdown file |
 
-* `samples.txt` holds one line per key per process. A key with several
-  records in one process is pooled from its raw records: summed counts,
-  elapsed times, allocations and expected errors, and merged latency
-  histograms; percentiles are never averaged.
+* `samples.txt` holds one line per key per process; a key is one record
+  path in one round. A key with several records in one process is pooled
+  from its raw records: summed counts, elapsed times, allocations and
+  expected errors, the rate over the exact union of the records' measured
+  work (so concurrent worker records give their combined throughput, and no
+  rate is written when that union is not determinable), and the union of
+  their latency sample sets; percentiles are never averaged.
+* `compare.md` and the `publish` tables print benchstat statistics (medians,
+  deltas) with 4 significant digits, rounded textually: a median whose
+  confidence interval is a few per cent carries no meaning in its fifth
+  digit, and no binary-float noise is printed. `compare.txt` and the sample
+  files keep every digit.
 * `warmup.tsv` holds the median time per operation of every task and round
-  across processes, with the round-over-round change.
+  across processes, with the round-over-round change; keys without a count
+  (mixed-unit sequences, disabled items) and untimed keys have no time per
+  operation and no row.
 * `processes.tsv` holds one row per child: exit code, wall time in seconds,
   peak RSS, load average before and after, written exactly.
 * `compare`, and `micro` with two trees, refuse `-n` below 4: with 3

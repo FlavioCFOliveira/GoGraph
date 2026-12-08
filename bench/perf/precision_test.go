@@ -70,6 +70,19 @@ func oracleRun(t *testing.T, src string) []Record {
 		return &oracle{setup: func() { time.Sleep(time.Duration(v) * time.Microsecond) }, do: one}
 	})
 	mk("TdAlloc", func(v int64) Task { return &oracle{do: one, teardown: func() { alloc(v) }} })
+	mk("TdSleep", func(v int64) Task {
+		return &oracle{do: one, teardown: func() { time.Sleep(time.Duration(v) * time.Microsecond) }}
+	})
+	if err := reg.Register(&TaskType{Name: "SlowReport", Unit: "report", Report: true, Params: p, New: func(ps Params) (Task, error) {
+		v, _ := ps.Int("v")
+		return &oracle{do: func(Worker) Result {
+			time.Sleep(time.Duration(v) * time.Microsecond)
+			alloc(4096)
+			return Result{}
+		}}, nil
+	}}); err != nil {
+		t.Fatal(err)
+	}
 	mk("SetupAlloc", func(v int64) Task { return &oracle{setup: func() { alloc(v) }, do: one} })
 	mk("DoAlloc", func(v int64) Task { return &oracle{do: func(Worker) Result { alloc(v); return Result{Count: 1} }} })
 	mk("Hiccup", func(v int64) Task {
@@ -180,29 +193,30 @@ func TestAllocationIsExactAndDoOnly(t *testing.T) { //nolint:paralleltest // exa
 	}
 }
 
-// TestAllocationOfParallelBlocks covers audit C9: a parallel block of four
-// workers allocating 1 KiB each reads exactly 4096 bytes and four objects,
-// and the leaf records, which ran beside other workers, carry no allocation
-// figures.
+// TestAllocationOfParallelBlocks covers audit C9 as revised by D1 of rmp
+// #3283: process-wide counters cannot separate a parallel block's Do
+// allocations from its workers' concurrent Setup and Teardown allocations, so
+// neither the block nor its leaf records carry allocation figures, while a
+// serial sequence beside them stays exact.
 func TestAllocationOfParallelBlocks(t *testing.T) { //nolint:paralleltest // exact process-wide allocation reads
 	noGC(t)
-	recs := oracleRun(t, "alloc.exact = true\n---\n[ DoAlloc(v: 1024) ] : 4\n[ { \"W\" DoAlloc(v: 1024) } : 3 ] : 4\n")
-	p := named(recs, "Par_4")
-	if len(p) != 2 {
-		t.Fatalf("%d Par_4 records", len(p))
-	}
-	for i, want := range []uint64{4, 12} {
-		if !p[i].AllocMeasured || p[i].AllocBytes != want*1024 || p[i].AllocObjects != want {
-			t.Fatalf("Par_4 #%d: measured %v, %d bytes / %d objects, want exactly %d / %d",
-				i, p[i].AllocMeasured, p[i].AllocBytes, p[i].AllocObjects, want*1024, want)
+	recs := oracleRun(t, "alloc.exact = true\n---\n[ DoAlloc(v: 1024) ] : 4\n[ { \"W\" SetupAlloc(v: 4096) DoAlloc(v: 1024) } : 3 ] : 4\n{ \"S\" DoAlloc(v: 1024) } : 3\n")
+	for _, task := range []string{"Par_4", "Par_4#2", "DoAlloc(v: 1024)", "W"} {
+		rs := named(recs, task)
+		if len(rs) == 0 {
+			t.Fatalf("no record of %s", task)
 		}
-	}
-	for _, task := range []string{"DoAlloc(v: 1024)", "W"} {
-		for _, r := range named(recs, task) {
+		for _, r := range rs {
+			if r.Path == "S/DoAlloc(v: 1024)" {
+				continue
+			}
 			if r.AllocMeasured || r.AllocBytes != 0 {
 				t.Fatalf("%s on worker %d carries allocation figures (%d bytes) although it ran beside other workers", r.Path, r.Worker, r.AllocBytes)
 			}
 		}
+	}
+	if s := single(t, recs, "S"); !s.AllocMeasured || s.AllocBytes != 3*1024 || s.AllocObjects != 3 {
+		t.Fatalf("S: measured %v, %d bytes / %d objects, want exactly 3072 / 3", s.AllocMeasured, s.AllocBytes, s.AllocObjects)
 	}
 	// Without alloc.exact nothing is measured.
 	for _, r := range oracleRun(t, "{ \"D\" DoAlloc(v: 1024) } : 3\n") {
@@ -221,7 +235,7 @@ func TestLatencyTimesDoOnly(t *testing.T) {
 	if l.Latency == nil || l.Latency.Count() != 20 {
 		t.Fatalf("latency %v, want 20 samples", l.Latency)
 	}
-	if p99 := l.Latency.Quantile(0.99); p99 > (100 * time.Microsecond).Nanoseconds() {
+	if p99 := l.Latency.P99(); p99 > (100 * time.Microsecond).Nanoseconds() {
 		t.Fatalf("latency p99 %v: it includes Setup's 2 ms sleep", time.Duration(p99))
 	}
 }
@@ -242,25 +256,26 @@ func TestStartNsOfARecordSpanningAReset(t *testing.T) {
 	}
 }
 
-// TestEnclosingRecordsExcludeFrameworkWork covers audit C11: with alloc.exact
-// each recorded child costs three stop-the-world reads (about 57 µs) and an
-// emission outside its Do; the enclosing sequence must see only its
-// children's work. Unsubtracted, the residue per child would be tens of µs.
+// TestEnclosingRecordsExcludeFrameworkWork covers audit C11 and D9 of rmp
+// #3283: an enclosing sequence's elapsed time is exactly the sum of its
+// children's, whatever the framework does between them (emission,
+// bookkeeping, latency recording); with alloc.exact every record is untimed,
+// since the stop-the-world reads around each Do perturb timings (D7).
 func TestEnclosingRecordsExcludeFrameworkWork(t *testing.T) { //nolint:paralleltest // exact process-wide allocation reads
 	noGC(t)
-	const n = 300
-	recs := oracleRun(t, "alloc.exact = true\n---\n{ \"N\" Nop } : 300\n")
+	recs := oracleRun(t, "{ \"N\" Nop } : 300\n")
 	parent := single(t, recs, "N")
 	var kids int64
 	for _, r := range named(recs, "Nop") {
 		kids += r.ElapsedNs
 	}
-	residue := (parent.ElapsedNs - kids) / n
-	if residue < 0 || residue > (5*time.Microsecond).Nanoseconds() {
-		t.Fatalf("N elapsed %v, children %v: residue %v per child", time.Duration(parent.ElapsedNs), time.Duration(kids), time.Duration(residue))
+	if parent.ElapsedNs != kids {
+		t.Fatalf("N elapsed %d ns, children %d ns: the enclosing record is not exactly its children's work", parent.ElapsedNs, kids)
 	}
-	if parent.WindowNs < parent.ElapsedNs+n*(10*time.Microsecond).Nanoseconds() {
-		t.Fatalf("window %v vs elapsed %v: the reads did not happen inside the window", time.Duration(parent.WindowNs), time.Duration(parent.ElapsedNs))
+	for _, r := range oracleRun(t, "alloc.exact = true\n---\n{ \"N\" Nop } : 30\n") {
+		if !r.Untimed || r.ElapsedNs != 0 || r.WindowNs != 0 || r.StartNs != 0 {
+			t.Fatalf("%s under alloc.exact: untimed %v elapsed %d window %d start %d", r.Path, r.Untimed, r.ElapsedNs, r.WindowNs, r.StartNs)
+		}
 	}
 }
 
@@ -271,7 +286,7 @@ func TestEnclosingRecordsExcludeFrameworkWork(t *testing.T) { //nolint:parallelt
 func TestPacedLatencyIsResponseTime(t *testing.T) {
 	t.Parallel()
 	c := single(t, oracleRun(t, "{ \"C\" Hiccup(v: 20000) > : 40 : 1000/s\n"), "C")
-	if p50 := c.Latency.Quantile(0.5); p50 < (5 * time.Millisecond).Nanoseconds() {
+	if p50 := c.Latency.P50(); p50 < (5 * time.Millisecond).Nanoseconds() {
 		t.Fatalf("paced p50 %v: queueing delay behind schedule is omitted", time.Duration(p50))
 	}
 }
@@ -323,24 +338,34 @@ func TestOverlapCountsRecordsStartedDuringTheWindow(t *testing.T) {
 // TestVerifyIsNotMeasured covers the untimed verification step (#3277): a
 // Verify that sleeps 2 ms and allocates 64 KiB sets the digest but adds
 // nothing to the record's elapsed time, latency or allocation, nor to the
-// enclosing sequences.
+// enclosing sequences. Allocation is read in an alloc.exact run, timing in a
+// timed one.
 func TestVerifyIsNotMeasured(t *testing.T) { //nolint:paralleltest // exact process-wide allocation reads
 	noGC(t)
-	recs := oracleRun(t, "alloc.exact = true\n---\n{ \"S\" Verified(v: 2000) } : 5\n{ \"L\" Verified(v: 2000) > : 5\n")
-	limit := time.Millisecond.Nanoseconds()
-	for _, r := range named(recs, "Verified(v: 2000)") {
-		if r.Digest != 42 || r.ElapsedNs > limit || !r.AllocMeasured || r.AllocBytes != 0 {
-			t.Fatalf("Verified: digest %d elapsed %v alloc %d", r.Digest, time.Duration(r.ElapsedNs), r.AllocBytes)
+	const src = "{ \"S\" Verified(v: 2000) } : 5\n{ \"L\" Verified(v: 2000) > : 5\n"
+	exact := oracleRun(t, "alloc.exact = true\n---\n"+src)
+	for _, r := range named(exact, "Verified(v: 2000)") {
+		if r.Digest != 42 || !r.AllocMeasured || r.AllocBytes != 0 {
+			t.Fatalf("Verified: digest %d measured %v alloc %d", r.Digest, r.AllocMeasured, r.AllocBytes)
 		}
 	}
-	s, l := single(t, recs, "S"), single(t, recs, "L")
-	if s.Digest != 5*42 || s.ElapsedNs > limit || !s.AllocMeasured || s.AllocBytes != 0 {
-		t.Fatalf("S: digest %d elapsed %v measured %v alloc %d; want 210, < 1ms, 0 bytes", s.Digest, time.Duration(s.ElapsedNs), s.AllocMeasured, s.AllocBytes)
+	for _, task := range []string{"S", "L"} {
+		if r := single(t, exact, task); r.Digest != 5*42 || !r.AllocMeasured || r.AllocBytes != 0 {
+			t.Fatalf("%s: digest %d measured %v alloc %d; want 210, 0 bytes", task, r.Digest, r.AllocMeasured, r.AllocBytes)
+		}
 	}
-	if l.Digest != 5*42 || l.Latency.Max() > limit || l.ElapsedNs > limit || l.AllocBytes != 0 {
-		t.Fatalf("L: digest %d latency max %v elapsed %v alloc %d", l.Digest, time.Duration(l.Latency.Max()), time.Duration(l.ElapsedNs), l.AllocBytes)
+	timed := oracleRun(t, src)
+	limit := time.Millisecond.Nanoseconds()
+	for _, r := range named(timed, "Verified(v: 2000)") {
+		if r.ElapsedNs > limit {
+			t.Fatalf("Verified: elapsed %v includes Verify", time.Duration(r.ElapsedNs))
+		}
 	}
-	if s.WindowNs < 5*2*limit {
-		t.Fatalf("S window %v: Verify did not run", time.Duration(s.WindowNs))
+	s, l := single(t, timed, "S"), single(t, timed, "L")
+	if s.ElapsedNs > limit || l.Latency.Max() > limit || l.ElapsedNs > limit {
+		t.Fatalf("S elapsed %v, L latency max %v elapsed %v: Verify was timed", time.Duration(s.ElapsedNs), time.Duration(l.Latency.Max()), time.Duration(l.ElapsedNs))
+	}
+	if s.WindowNs < 4*2*limit { // four 2 ms Verify calls lie between the first and the last Do
+		t.Fatalf("S window %v: Verify did not run between the Dos", time.Duration(s.WindowNs))
 	}
 }

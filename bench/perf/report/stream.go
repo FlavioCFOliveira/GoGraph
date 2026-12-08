@@ -12,9 +12,11 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf/stats"
 )
 
-// maxStreamLine bounds one line of records.jsonl: a record with a full
-// latency histogram is at most a few tens of KiB.
-const maxStreamLine = 4 << 20
+// maxStreamLine bounds one line of records.jsonl: a record carries every
+// latency sample of its execution (about 8 bytes each), so the bound is set
+// far above any run within records.max; the scanner grows its buffer only as
+// far as a line needs.
+const maxStreamLine = 1 << 30
 
 // ErrInvalidStream reports a records.jsonl line that does not decode.
 var ErrInvalidStream = errors.New("report: invalid record stream")
@@ -32,11 +34,12 @@ type Stream struct {
 }
 
 type jsonLatency struct {
-	N       uint64      `json:"n"`
-	Min     int64       `json:"min"`
-	Max     int64       `json:"max"`
-	Sum     int64       `json:"sum"`
-	Buckets [][2]uint64 `json:"buckets"`
+	N      uint64  `json:"n"`
+	Every  int64   `json:"every"`
+	Min    int64   `json:"min"`
+	Max    int64   `json:"max"`
+	Sum    int64   `json:"sum"`
+	Values []int64 `json:"values"`
 }
 
 type jsonLine struct {
@@ -63,8 +66,12 @@ type jsonLine struct {
 	PaceStarts    int64        `json:"pace_starts"`
 	PaceLateNs    int64        `json:"pace_late_ns"`
 	PaceLateMaxNs int64        `json:"pace_late_max_ns"`
+	PaceSlackNs   int64        `json:"pace_slack_ns"`
+	PaceLateStart int64        `json:"pace_late_starts"`
 	Variable      bool         `json:"variable"`
 	Fixture       bool         `json:"fixture"`
+	Disabled      bool         `json:"disabled"`
+	Untimed       bool         `json:"untimed"`
 	Latency       *jsonLatency `json:"latency"`
 	Name          string       `json:"name"`
 	Values        []struct {
@@ -76,7 +83,7 @@ type jsonLine struct {
 }
 
 // ReadStream decodes a records.jsonl stream as the report sink writes it.
-// Every field of every record is restored exactly, its latency histogram
+// Every field of every record is restored exactly, its latency set
 // included.
 func ReadStream(r io.Reader) (*Stream, error) {
 	st := &Stream{}
@@ -123,8 +130,8 @@ func (j *jsonLine) record() (perf.Record, error) {
 		Path: j.Path, Task: j.Task, Unit: j.Unit, Round: j.Round, RunNum: j.Run, Parent: j.Parent, Worker: j.Worker,
 		OriginNs: j.OriginNs, StartNs: j.StartNs, WindowNs: j.WindowNs, ElapsedNs: j.ElapsedNs,
 		Count: j.Count, Background: j.Background, Expected: j.Expected, Digest: d, Overlap: j.Overlap,
-		PaceStarts: j.PaceStarts, PaceLateNs: j.PaceLateNs, PaceLateMaxNs: j.PaceLateMaxNs, Variable: j.Variable,
-		Fixture: j.Fixture,
+		PaceStarts: j.PaceStarts, PaceLateNs: j.PaceLateNs, PaceLateMaxNs: j.PaceLateMaxNs, PaceSlackNs: j.PaceSlackNs,
+		PaceLateStarts: j.PaceLateStart, Variable: j.Variable, Fixture: j.Fixture, Disabled: j.Disabled, Untimed: j.Untimed,
 	}
 	switch {
 	case j.AllocBytes != nil && j.AllocObjects != nil && j.GCCycles != nil:
@@ -134,21 +141,12 @@ func (j *jsonLine) record() (perf.Record, error) {
 		return perf.Record{}, errors.New("partial allocation fields")
 	}
 	if l := j.Latency; l != nil {
-		bs := make([]stats.Bucket, len(l.Buckets))
-		for i, b := range l.Buckets {
-			if b[0] >= uint64(stats.NumBuckets) {
-				return perf.Record{}, fmt.Errorf("latency bucket index %d", b[0])
-			}
-			bs[i] = stats.Bucket{Index: int(b[0]), Count: b[1]} //nolint:gosec // G115: b[0] < NumBuckets, checked above
+		h := stats.FromValues(l.Values)
+		if h.Count() != l.N || h.Min() != l.Min || h.Max() != l.Max || h.Sum() != l.Sum || l.Every < 1 {
+			return perf.Record{}, fmt.Errorf("latency n %d min %d max %d sum %d every %d disagree with its %d values",
+				l.N, l.Min, l.Max, l.Sum, l.Every, len(l.Values))
 		}
-		h, err := stats.FromBuckets(bs, l.Min, l.Max, l.Sum)
-		if err != nil {
-			return perf.Record{}, err
-		}
-		if h.Count() != l.N {
-			return perf.Record{}, fmt.Errorf("latency n %d, buckets sum %d", l.N, h.Count())
-		}
-		rec.Latency = h
+		rec.Latency, rec.LatencyEvery = h, l.Every
 	}
 	return rec, nil
 }

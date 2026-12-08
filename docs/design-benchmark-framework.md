@@ -54,8 +54,8 @@ Synergy decision in the same entry: backlog task #2069 (stale
 | #1 Workload as data | `BT/Benchmark.java`, `BT/utils/Config.java`, `BT/utils/Algorithm.java` | `.bench` text parsed by `script.Parse`, resolved by `perf.Bind` against an explicit `perf.Registry`, run by `perf.Engine.Run`; the CLI only loads and runs | #3233, #3234, #3239 |
 | #2 Uniform task contract | `BT/tasks/PerfTask.java` (`runAndMaybeStats`) | `perf.Task`: `Setup` and `Teardown` around every execution, outside the timed region; measured `Do` returns `Result{Count, Digest}` | #3234 |
 | #3 Shape by composition | `Algorithm.java`, `BT/tasks/TaskSequence.java` | grammar `{ }`, `[ ]`, `: N`, `: *`, `: 5s`, `: N : R/s`, `: ${prop}`, `&`; serial execution in the engine core, the others in the concurrency layer | #3233, #3234, #3235 |
-| #4 One record per measured execution | `BT/stats/TaskStats.java`, `Points.markTaskStart/markTaskEnd` | `perf.Record` streamed to a `perf.Sink`: path, round, run number, worker, monotonic start and elapsed ns, count, expected errors, digest, allocation delta, overlap, latency histogram | #3232, #3234 |
-| #5 Explicit measurement granularity | `TaskSequence.setNoChildReport`, `Algorithm` case `-`, `shouldNotRecordStats` | `>` suppresses child records and attaches a latency histogram instead; `-` zeroes a task's **or a sequence's** count; controls never record; `latency.every` sampling | #3233, #3234 |
+| #4 One record per measured execution | `BT/stats/TaskStats.java`, `Points.markTaskStart/markTaskEnd` | `perf.Record` streamed to a `perf.Sink`: path, round, run number, worker, monotonic start and elapsed ns, count, expected errors, digest, allocation delta, overlap, exact latency sample set | #3232, #3234 |
+| #5 Explicit measurement granularity | `TaskSequence.setNoChildReport`, `Algorithm` case `-`, `shouldNotRecordStats` | `>` suppresses child records and attaches the exact latency sample set instead; `-` zeroes a task's **or a sequence's** count; controls never record; `latency.every` sampling | #3233, #3234 |
 | #6 Task-defined work units | `BT/package-info.java`, `ReadTask.withTopDocs` | `TaskType.Unit` (required at registration) and `Result.Count`; a task is compared only with itself | #3234 |
 | #7 Reproducible inputs | `BM/build.gradle`, `BT/feeds/SingleDocSource.java`, `DocMaker` (`Random(179)`), `AbstractQueryMaker.nextQnum` | seeded feeds consumed round-robin; generated fixtures from `internal/shapegen`; a gate against unseeded randomness | #3236, #3237, #3260 |
 | #8 Explicit rewind and reset | `ResetInputsTask`, `PerfRunData.resetInputs/reinit` | controls `ResetInputs` (rewinds every registered `perf.Input`) and `ResetSystem(erase: bool)` (closes states in reverse open order, erases `Eraser` states, `runtime.GC()`, `debug.FreeOSMemory()`, resets the clock) | #3234, #3236 |
@@ -89,11 +89,11 @@ Synergy decision in the same entry: backlog task #2069 (stale
 | §12 | Weakness | Fix | Task |
 |---|---|---|---|
 | #1 | Non-monotonic millisecond timer | `time.Now`/`time.Since` monotonic nanoseconds | #3232, #3234 |
-| #2 | No dispersion statistics | `stats.Summary` (n, min, max, mean, median, stddev, exact quantiles); histogram quantiles; significance by `benchstat` across processes | #3232, #3241, #3258 |
-| #3 | No per-operation latency distribution | `stats.Histogram` (≤ 0.78125 % quantile error, complete buckets in `records.jsonl`) on every `>` record, sampled by `latency.every`; paced samples are response times | #3232, #3234, #3273, #3274 |
+| #2 | No dispersion statistics | `stats.Summary` (n, min, max, mean, median, stddev, exact quantiles); exact latency quantiles (`stats.Samples`); significance by `benchstat` across processes | #3232, #3241, #3258 |
+| #3 | No per-operation latency distribution | `stats.Samples` (every sample kept, exact nearest-rank quantiles, every value in `records.jsonl`; the earlier `stats.Histogram` had a 0.78125 % quantile error) on every `>` record, sampled by `latency.every`; paced samples are response times | #3232, #3234, #3273, #3274, #3284 |
 | #4 | Memory as two point samples | exact `stats.RuntimeSample` allocation-volume deltas (`runtime.ReadMemStats`) per exclusive record with `alloc.exact`; `stats.PeakRSS` per process | #3232, #3241, #3272 |
 | #5 | No warm-up or GC noise control | warm-up curve; separate processes per sample; `ResetSystem` GC. There is no JIT in Go; GC noise is the remaining source | #3241, #3259 |
-| #6 | `rec/s` mixes summed counts and summed elapsed | views compute rates per record and wall-clock rates over the union of the enclosing records' measured intervals, so concurrent parents count once | #3238, #3274 |
+| #6 | `rec/s` mixes summed counts and summed elapsed | views compute rates per record and wall-clock rates over the exact union of the row's own records' measured work, so concurrent records count once; rows are keyed by record path | #3238, #3274, #3284 |
 | #7 | Reset gaps (three CONFIRMED in §10.4) | `perf.Input.Rewind` contract; every feed has a test that a rewind replays the same items | #3236 |
 | #8 | Reuters striding depends on thread names | explicit `Worker{Index, Width}` passed to every `Do` | #3235, #3236 |
 | #9 | Exceptions in parallel workers are lost | any task error aborts the run with a `perf.TaskError` naming path, round and worker; parallel workers join and report | #3234, #3235 |
@@ -165,36 +165,43 @@ must close; none is a Lucene principle, all are measured facts.
   cancellation and joined when its sequence's other children finish.
   `[ … ] : *` is refused at bind time, and `parallel.max` bounds every
   width.
-* Measured region (#3272, #3273): a task's `ElapsedNs` is its `Do`; the
-  framework's own work inside an enclosing window (record emission,
-  allocation reads, latency bookkeeping, parallel-block setup, background
-  starts, hand-over of buffered records, `Verify`) is bracketed by clock
-  readings and subtracted, so every enclosing record sees a child as exactly
-  the child's `ElapsedNs`; `WindowNs` keeps the real interval. A parallel
-  block reports its longest worker timeline net of that worker's framework
-  work. Records of parallel workers and background items are buffered per
+* Measured region (#3272, #3273, #3283): a task's `ElapsedNs` is its `Do`;
+  every worker accumulates the intervals of its `Do` calls, and an enclosing
+  record's `ElapsedNs` is exactly the union of the intervals it contains: the
+  sum of its children's for a serial sequence, the merged union of every
+  worker's intervals for a parallel block or a sequence with background
+  items. `Setup`, `Teardown`, `Verify`, controls, report tasks and the
+  framework's own work are outside every interval, so no record is charged
+  for them. (The engine of #3272 subtracted bracketed framework intervals
+  from the window instead; an unbracketed line and every `Setup`, `Teardown`
+  and control leaked into enclosing records.) Records of parallel workers and background items are buffered per
   worker and handed to the sink after the block or item ends, so no worker
   contends on the sink while others are measured.
 * Pacing (#3273): operation k is scheduled at t0 + k/R and waited for with a
   timer that stops a tenth of the step before the slot, then polls the clock.
   A paced execution reports its virtual timeline (each operation starts at
-  max(its slot, the previous operation's virtual end) and lasts its span net
-  of framework work, closed no earlier than the end of the last used slot),
-  so n operations that keep up span exactly n/R; a latency sample adds the
-  virtual queueing delay behind the slot (the HdrHistogram/wrk2 correction of
-  coordinated omission). The scheduler's lateness is reported in
-  `PaceLateNs`/`PaceLateMaxNs`, never charged.
+  max(its slot, the previous operation's virtual end) and lasts its measured
+  `ElapsedNs`, closed no earlier than the end of the last used slot), so n
+  operations that keep up span exactly n/R; a paced parallel block reports
+  its latest virtual end, measured, never closed at n/R (#3283); a latency
+  sample adds the virtual queueing delay behind the slot (the HdrHistogram/wrk2
+  correction of coordinated omission). The scheduler's lateness is reported
+  in `PaceLateNs`/`PaceLateMaxNs`, never charged; a start later than the
+  slack counts in `PaceLateStarts` and marks the record (#3283).
 * Allocation (#3272): `runtime/metrics` publishes small allocations only when
   a cached span is replaced (`runtime/mcache.go`, `refill`, `releaseAll`), so
   it cannot give a per-record figure. `runtime.ReadMemStats` is exact but
   stops the world (about 19 µs) and empties the allocation caches, which
   slows the next allocations of the measured code (+71 % on a small
   allocating Do). Allocation is therefore measured only with the
-  `alloc.exact` property, only on the main worker, and only for a record
-  whose window no other benchmark goroutine overlaps and no unexcluded
-  framework allocation touches; otherwise `AllocMeasured` is false. A record
-  emitted beside other workers would count their allocations, so it never
-  carries figures.
+  `alloc.exact` property, only on the main worker, as the sum of exact reads
+  around each `Do` the record contains, and only when no other benchmark
+  goroutine ran during those `Do`s; otherwise `AllocMeasured` is false. A
+  record emitted beside other workers, a parallel block and a sequence with
+  background items would count concurrent `Setup`, `Teardown` and other
+  workers' allocations, so they never carry figures (#3283). Every record of
+  an `alloc.exact` round is untimed: the reads perturb its timings, which are
+  therefore not emitted (#3284).
 
 ## 10. Core additions to the task contract
 
@@ -250,7 +257,8 @@ one is refused.
   checks identical work, and writes `samples.txt`, `summary.txt` (benchstat),
   `warmup.tsv` and `processes.tsv` (#3241). A key with several records in one
   process is pooled from the raw records: summed counts, elapsed times and
-  allocations, merged histograms (#3274).
+  allocations, the rate over the exact union of the records' measured work,
+  merged latency sample sets (#3274, #3284).
 * `compare` runs K processes per side in ABBA order, for two binaries, or one
   binary given as both sides with `-base-set` and `-cand-set` variants, and
   exits 3 when the sides did different work (#3258). It, and `micro` with

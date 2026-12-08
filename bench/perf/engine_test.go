@@ -39,8 +39,7 @@ func (s *memSink) Emit(r Record) error { //nolint:gocritic // hugeParam: Sink.Em
 		return errors.New("sink full")
 	}
 	if r.Latency != nil { // valid only during Emit: keep a copy
-		h := *r.Latency
-		r.Latency = &h
+		r.Latency = r.Latency.Clone()
 	}
 	s.recs = append(s.recs, r)
 	return nil
@@ -245,7 +244,10 @@ func one(t *testing.T, recs []Record, what string) Record {
 
 // ---- tests ported from TestPerfTasksLogic ----
 
-// TestDisableCounting ports testDisableCounting: Rounds counts 20 + 2n.
+// TestDisableCounting ports testDisableCounting: a disabled item ("-") keeps
+// its "-" in its name and counts nothing. Rounds mixes docs (Add) and ops
+// (Open, Close), so, unlike Lucene's 20 + 2n, it carries no count at all
+// (audit D5 of rmp #3284); a single-unit enclosing sequence counts 20 + 2n.
 func TestDisableCounting(t *testing.T) {
 	t.Parallel()
 	for _, disable := range []bool{true, false} {
@@ -256,23 +258,32 @@ func TestDisableCounting(t *testing.T) {
 				dis, n = "-", 0
 			}
 			src := "docs.count = 20\n---\n{ \"Rounds\"\n  ResetSystem(erase: true)\n  " + dis + "Open\n" +
-				"  { \"AddDocs\" Add > : *\n  " + dis + "  Close\n}\n"
+				"  { \"AddDocs\" Add > : *\n  " + dis + "  Close\n}\n" +
+				"{ \"Ops\" " + dis + "Open { \"Ticks\" Tick } : 20 " + dis + "Close }\n"
 			sink := newFixture(t).mustRun(t, src)
-			if r := one(t, sink.byTask("Rounds"), "Rounds"); r.Count != 20+2*n {
-				t.Errorf("Rounds count = %d, want %d", r.Count, 20+2*n)
+			if r := one(t, sink.byTask("Rounds"), "Rounds"); r.Unit != "" || r.Count != 0 {
+				t.Errorf("Rounds unit %q count %d, want a mixed-unit record without a count", r.Unit, r.Count)
 			}
-			if r := one(t, sink.byTask("Open"), "Open"); r.Count != n {
-				t.Errorf("Open count = %d, want %d", r.Count, n)
+			if r := one(t, sink.byTask("Ops"), "Ops"); r.Unit != "op" || r.Count != 20+2*n {
+				t.Errorf("Ops unit %q count %d, want op and %d", r.Unit, r.Count, 20+2*n)
 			}
-			if r := one(t, sink.byTask("Close"), "Close"); r.Count != n {
-				t.Errorf("Close count = %d, want %d", r.Count, n)
+			for _, name := range []string{dis + "Open", dis + "Close"} {
+				var rs []Record
+				for _, r := range sink.recs {
+					if r.Task == name {
+						rs = append(rs, r)
+					}
+				}
+				if len(rs) != 2 || rs[0].Count != n || rs[0].Disabled != disable {
+					t.Errorf("%s: %d records, count %d disabled %v; want 2 records of count %d", name, len(rs), rs[0].Count, rs[0].Disabled, n)
+				}
 			}
 			add := one(t, sink.byTask("AddDocs"), "AddDocs")
 			if add.Count != 20 || add.Latency == nil || add.Latency.Count() != 20 {
 				t.Errorf("AddDocs count %d latency %v, want 20 and 20 samples", add.Count, add.Latency)
 			}
-			if got := len(sink.recs); got != 4 {
-				t.Errorf("%d records, want 4 (Open, AddDocs, Close, Rounds)", got)
+			if got := len(sink.recs); got != 4+24 {
+				t.Errorf("%d records, want 28 (Open, AddDocs, Close, Rounds; Open, Ticks, 20 Ticks, Close, Ops)", got)
 			}
 		})
 	}

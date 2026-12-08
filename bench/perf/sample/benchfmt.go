@@ -234,7 +234,8 @@ type procOut struct {
 // its metric lines (bench.txt's remaining lines, which carry no work), and
 // header.json. The line of a key with several records is pooled exactly from
 // the raw records (report.PooledMetrics: summed counts, elapsed times,
-// allocations and expected errors, merged latency histograms), never from
+// allocations and expected errors, the rate over the exact union of their
+// measured work, merged latency sample sets), never from
 // the rounded per-record values.
 func readPerfOut(dir, label string) (*procOut, error) {
 	bf, err := readBenchFile(filepath.Join(dir, report.BenchFile))

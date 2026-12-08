@@ -255,14 +255,34 @@ func TestCompareMDNeverClaimsNoChangeWithTooFewSamples(t *testing.T) {
 	}
 }
 
+// TestCompareMDPrintsNoBinaryNoise is the regression test of audit R5 of rmp
+// #3284: compare.md writes benchstat's values and the delta with 4
+// significant digits, so 168958.5 ns read back as 1.6895849999999998e-04 s
+// prints as 0.000169 and the delta as +0.6164 %.
+func TestCompareMDPrintsNoBinaryNoise(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(testbin.TempDir(t), "compare.md")
+	rows := []statRow{{unit: "sec/op", name: "A", base: 1.6895849999999998e-04, cand: 1.7e-04, sig: true, p: "p=0.002 n=6"}}
+	if err := writeCompareMD(path, &compareReport{title: "t", n: 6, order: "ABBAAB"}, rows); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(path) //nolint:gosec // G304: the test's own file
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "| `A` | sec/op | 0.000169 | 0.00017 | +0.6164" + "%"; !strings.Contains(string(b), want) {
+		t.Fatalf("compare.md lacks %q:\n%s", want, b)
+	}
+}
+
 // TestReadPerfOutPoolsRecordsExactly is the regression test of audit C6 and
 // C7 at the sample level: a key with several records in one process is
-// pooled from its raw records (summed counts and times, merged histograms).
+// pooled from its raw records (summed counts and times, merged sample sets).
 func TestReadPerfOutPoolsRecordsExactly(t *testing.T) {
 	t.Parallel()
 	dir := filepath.Join(testbin.TempDir(t), "run")
 	s := newRunSink(t, dir)
-	fast, slow := new(stats.Histogram), new(stats.Histogram)
+	fast, slow := new(stats.Samples), new(stats.Samples)
 	for i := range 40 {
 		fast.Record(126_000 + int64(i))
 		slow.Record(5_664_000 + int64(i))
@@ -270,8 +290,8 @@ func TestReadPerfOutPoolsRecordsExactly(t *testing.T) {
 	for _, r := range []perf.Record{
 		{Path: "Mix", Task: "Mix", Unit: "hit", Parent: -1, Count: 0, ElapsedNs: 1_000_000},
 		{Path: "Mix", Task: "Mix", Unit: "hit", Parent: -1, Count: 10, ElapsedNs: 10_000_000},
-		{Path: "H", Task: "H", Unit: "op", Parent: -1, Count: 40, ElapsedNs: 5e6, Latency: fast},
-		{Path: "H", Task: "H", Unit: "op", Parent: -1, Count: 40, ElapsedNs: 2.3e8, Latency: slow},
+		{Path: "H", Task: "H", Unit: "op", Parent: -1, Count: 40, ElapsedNs: 5e6, Latency: fast, LatencyEvery: 1},
+		{Path: "H", Task: "H", Unit: "op", Parent: -1, Count: 40, ElapsedNs: 2.3e8, Latency: slow, LatencyEvery: 1},
 	} {
 		if err := s.Emit(r); err != nil {
 			t.Fatal(err)
@@ -284,13 +304,12 @@ func TestReadPerfOutPoolsRecordsExactly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	merged := new(stats.Histogram)
-	merged.Merge(fast)
-	merged.Merge(slow)
+	// The merged set is 126000..126039 then 5664000..5664039: exact ranks 40,
+	// 80 and 80 of 80 (expected/op only for the "execution" unit).
 	want := map[string]map[string]float64{
-		"Mix": {"ns/op": 11e6 / 10, "hit/s": 10 * 1e9 / 11e6, "expected/op": 0},
-		"H": {"ns/op": 2.35e8 / 80, "op/s": 80 * 1e9 / 2.35e8, "expected/op": 0, "p50-ns": float64(merged.Quantile(0.5)),
-			"p99-ns": float64(merged.Quantile(0.99)), "p999-ns": float64(merged.Quantile(0.999)), "max-ns": float64(merged.Max())},
+		"Mix": {"ns/op": 11e6 / 10, "hit/s": 10 * 1e9 / 11e6},
+		"H": {"ns/op": 2.35e8 / 80, "op/s": 80 * 1e9 / 2.35e8, "p50-ns": 126_039,
+			"p99-ns": 5_664_039, "p999-ns": 5_664_039, "max-ns": 5_664_039},
 	}
 	if len(po.keys) != 2 {
 		t.Fatalf("keys %v", po.keys)

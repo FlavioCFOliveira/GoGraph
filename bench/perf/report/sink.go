@@ -136,7 +136,7 @@ func (s *Sink) Header() Header {
 	return h
 }
 
-// Emit keeps rec, with a copy of its latency histogram (valid only during the
+// Emit keeps rec, with a copy of its latency set (valid only during the
 // call), and appends it to records.jsonl.
 func (s *Sink) Emit(rec perf.Record) error { //nolint:gocritic // hugeParam: perf.Sink takes a Record by value by contract
 	s.mu.Lock()
@@ -145,8 +145,7 @@ func (s *Sink) Emit(rec perf.Record) error { //nolint:gocritic // hugeParam: per
 		return s.err
 	}
 	if rec.Latency != nil {
-		h := *rec.Latency
-		rec.Latency = &h
+		rec.Latency = rec.Latency.Clone()
 	}
 	s.recs = append(s.recs, rec)
 	s.line = appendRecordJSON(s.line[:0], &rec, s.header.ClockResNs)
@@ -256,10 +255,12 @@ func (s *Sink) writeHeader() error {
 const TickLimit = 100
 
 // appendRecordJSON appends rec as one "record" line of records.jsonl. Every
-// Record field is written exactly; the allocation fields only when measured,
-// the pacing fields only for paced executions, and the latency histogram
-// complete (count, min, max, sum and its non-empty buckets as [index, count]
-// pairs, from which stats.FromBuckets rebuilds it), with its quantiles.
+// Record field is written exactly: the timing fields only for a timed record
+// (an untimed one carries "untimed":true instead), the allocation fields only
+// when measured, the pacing fields only for paced executions ("pace_late":true
+// when a start missed its slot by more than the slack), and the latency set
+// complete (count, sampling interval, min, max, sum, its exact p50, p99 and
+// p999, and every value in ascending order).
 func appendRecordJSON(b []byte, r *perf.Record, clockRes int64) []byte {
 	b = append(b, `{"type":"record","path":`...)
 	b = strconv.AppendQuote(b, r.Path)
@@ -279,14 +280,23 @@ func appendRecordJSON(b []byte, r *perf.Record, clockRes int64) []byte {
 		b = append(b, "\":"...)
 		b = strconv.AppendUint(b, v, 10)
 	}
+	flag := func(k string, on bool) {
+		if on {
+			b = append(b, ",\""...)
+			b = append(b, k...)
+			b = append(b, "\":true"...)
+		}
+	}
 	field("round", int64(r.Round))
 	field("run", r.RunNum)
 	field("parent", r.Parent)
 	field("worker", int64(r.Worker))
-	field("origin_ns", r.OriginNs)
-	field("start_ns", r.StartNs)
-	field("window_ns", r.WindowNs)
-	field("elapsed_ns", r.ElapsedNs)
+	if !r.Untimed {
+		field("origin_ns", r.OriginNs)
+		field("start_ns", r.StartNs)
+		field("window_ns", r.WindowNs)
+		field("elapsed_ns", r.ElapsedNs)
+	}
 	field("count", r.Count)
 	field("background", r.Background)
 	field("expected", r.Expected)
@@ -301,41 +311,37 @@ func appendRecordJSON(b []byte, r *perf.Record, clockRes int64) []byte {
 	field("overlap", r.Overlap)
 	if r.PaceStarts > 0 {
 		field("pace_starts", r.PaceStarts)
-		field("pace_late_ns", r.PaceLateNs)
-		field("pace_late_max_ns", r.PaceLateMaxNs)
+		if !r.Untimed {
+			field("pace_late_ns", r.PaceLateNs)
+			field("pace_late_max_ns", r.PaceLateMaxNs)
+			field("pace_slack_ns", r.PaceSlackNs)
+			field("pace_late_starts", r.PaceLateStarts)
+			flag("pace_late", r.PaceLateStarts > 0)
+		}
 	}
-	if r.Variable {
-		b = append(b, `,"variable":true`...)
-	}
-	if r.Fixture {
-		b = append(b, `,"fixture":true`...)
-	}
-	if clockRes > 0 && r.ElapsedNs < TickLimit*clockRes {
-		b = append(b, `,"tick_limited":true`...)
-	}
-	if h := r.Latency; h != nil && h.Count() > 0 {
+	flag("variable", r.Variable)
+	flag("fixture", r.Fixture)
+	flag("disabled", r.Disabled)
+	flag("untimed", r.Untimed)
+	flag("tick_limited", !r.Untimed && clockRes > 0 && r.ElapsedNs < TickLimit*clockRes)
+	if h := r.Latency; h != nil && h.Count() > 0 && !r.Untimed {
 		b = append(b, `,"latency":{`...)
 		b = append(b, `"n":`...)
 		b = strconv.AppendUint(b, h.Count(), 10)
+		field("every", r.LatencyEvery)
 		field("min", h.Min())
 		field("max", h.Max())
 		field("sum", h.Sum())
-		field("p50", h.Quantile(0.5))
-		field("p99", h.Quantile(0.99))
-		field("p999", h.Quantile(0.999))
-		b = append(b, `,"buckets":[`...)
-		first := true
-		h.Buckets(func(k stats.Bucket) {
-			if !first {
+		field("p50", h.P50())
+		field("p99", h.P99())
+		field("p999", h.P999())
+		b = append(b, `,"values":[`...)
+		for i, v := range h.Values() {
+			if i > 0 {
 				b = append(b, ',')
 			}
-			first = false
-			b = append(b, '[')
-			b = strconv.AppendInt(b, int64(k.Index), 10)
-			b = append(b, ',')
-			b = strconv.AppendUint(b, k.Count, 10)
-			b = append(b, ']')
-		})
+			b = strconv.AppendInt(b, v, 10)
+		}
 		b = append(b, "]}"...)
 	}
 	return append(b, "}\n"...)
@@ -376,33 +382,69 @@ func (s *Sink) benchName(path string, round int, fixture bool) string {
 
 func ff(v float64) string { return strconv.FormatFloat(v, 'f', -1, 64) }
 
+// metricIn is what a bench.txt line is computed from: one record, or the
+// records of one key pooled exactly.
+type metricIn struct {
+	unit     string // benchmark-format work unit; "" for a mixed-unit sequence
+	count    int64
+	elapsed  int64 // summed ElapsedNs
+	wall     int64 // exact union of the measured work (MeasuredUnion)
+	hasWall  bool
+	untimed  bool
+	disabled bool
+	alloc    *stats.RuntimeSample
+	expected int64
+	lat      *stats.Samples
+	every    int64
+}
+
+// UnitExecution is the work unit of a task whose count is its number of
+// executions: only then is expected/op a fraction of executions (audit R7 of
+// rmp #3284).
+const UnitExecution = "execution"
+
 // benchMetrics returns the value-unit pairs of the bench.txt line of a
-// record or of a pooled key: count work units in elapsed nanoseconds, with
-// the allocation totals when measured, the expected-error count and the
-// latency histogram. Every value is the exact float64 of its quotient,
-// written in shortest form. With count 0 there is no per-unit value: the line
-// carries the total elapsed time ("elapsed-ns") instead. The rate is omitted
-// when elapsed is 0 (below the clock's resolution).
-func benchMetrics(unit string, count, elapsed int64, alloc *stats.RuntimeSample, expected int64, h *stats.Histogram) []MetricValue {
+// record or of a pooled key. A counted line (a single unit, a non-zero count,
+// not disabled) carries ns/op (summed elapsed over count) and the rate
+// "<unit>/s", count over the exact union of the measured work, omitted when
+// that union is not exactly determinable or is 0 (below the clock's
+// resolution); the allocation totals per unit when measured; and expected/op
+// only when the unit is "execution". A line without a count (a mixed-unit
+// sequence, a disabled item, a zero count) carries the total elapsed time
+// ("elapsed-ns") instead. An untimed record (alloc.exact) carries no timing
+// at all. The latency quantiles are exact (p50-ns, p99-ns, p999-ns, max-ns),
+// named sampled-p50-ns and so on when latency.every sampled one execution in
+// several. Every value is the exact float64 of its quotient, written in
+// shortest form.
+func benchMetrics(in *metricIn) []MetricValue {
 	var m []MetricValue
-	if count > 0 {
-		c := float64(count)
-		m = append(m, MetricValue{float64(elapsed) / c, "ns/op"})
-		if elapsed > 0 {
-			m = append(m, MetricValue{c * 1e9 / float64(elapsed), unit + "/s"})
+	counted := in.count > 0 && in.unit != "" && !in.disabled
+	if counted {
+		c := float64(in.count)
+		if !in.untimed {
+			m = append(m, MetricValue{float64(in.elapsed) / c, "ns/op"})
+			if in.hasWall && in.wall > 0 {
+				m = append(m, MetricValue{c * 1e9 / float64(in.wall), in.unit + "/s"})
+			}
 		}
-		if alloc != nil {
-			m = append(m, MetricValue{float64(alloc.AllocBytes) / c, "B/op"},
-				MetricValue{float64(alloc.AllocObjects) / c, "allocs/op"},
-				MetricValue{float64(alloc.GCCycles) / c, "gc/op"})
+		if in.alloc != nil {
+			m = append(m, MetricValue{float64(in.alloc.AllocBytes) / c, "B/op"},
+				MetricValue{float64(in.alloc.AllocObjects) / c, "allocs/op"},
+				MetricValue{float64(in.alloc.GCCycles) / c, "gc/op"})
 		}
-		m = append(m, MetricValue{float64(expected) / c, "expected/op"})
-	} else {
-		m = append(m, MetricValue{float64(elapsed), "elapsed-ns"})
+		if in.unit == UnitExecution {
+			m = append(m, MetricValue{float64(in.expected) / c, "expected/op"})
+		}
+	} else if !in.untimed {
+		m = append(m, MetricValue{float64(in.elapsed), "elapsed-ns"})
 	}
-	if h != nil && h.Count() > 0 {
-		m = append(m, MetricValue{float64(h.Quantile(0.5)), "p50-ns"}, MetricValue{float64(h.Quantile(0.99)), "p99-ns"},
-			MetricValue{float64(h.Quantile(0.999)), "p999-ns"}, MetricValue{float64(h.Max()), "max-ns"})
+	if h := in.lat; h != nil && h.Count() > 0 && !in.untimed {
+		p := ""
+		if in.every > 1 {
+			p = "sampled-"
+		}
+		m = append(m, MetricValue{float64(h.P50()), p + "p50-ns"}, MetricValue{float64(h.P99()), p + "p99-ns"},
+			MetricValue{float64(h.P999()), p + "p999-ns"}, MetricValue{float64(h.Max()), p + "max-ns"})
 	}
 	return m
 }
@@ -436,45 +478,52 @@ func BenchLine(name string, iters int64, m []MetricValue) string {
 
 // RecordMetrics returns the bench.txt value-unit pairs of one record.
 func RecordMetrics(rec *perf.Record) []MetricValue {
-	var alloc *stats.RuntimeSample
+	in := metricIn{unit: BenchUnit(rec.Unit), count: rec.Count, elapsed: rec.ElapsedNs, wall: rec.ElapsedNs, hasWall: true,
+		untimed: rec.Untimed, disabled: rec.Disabled, expected: rec.Expected, lat: rec.Latency, every: rec.LatencyEvery}
 	if rec.AllocMeasured {
-		alloc = &stats.RuntimeSample{AllocBytes: rec.AllocBytes, AllocObjects: rec.AllocObjects, GCCycles: rec.GCCycles}
+		in.alloc = &stats.RuntimeSample{AllocBytes: rec.AllocBytes, AllocObjects: rec.AllocObjects, GCCycles: rec.GCCycles}
 	}
-	return benchMetrics(BenchUnit(rec.Unit), rec.Count, rec.ElapsedNs, alloc, rec.Expected, rec.Latency)
+	return benchMetrics(&in)
 }
 
-// PooledMetrics returns the value-unit pairs of the records of one key pooled
-// exactly: summed counts, elapsed times and expected errors, summed
-// allocations when every record measured them, and merged latency
-// histograms. It is what sample writes for a key that has several records in
-// one process; percentiles are never averaged.
+// PooledMetrics returns the value-unit pairs of the records of one key (one
+// record path in one round, so one unit, one disabled state and one sampling
+// interval) pooled exactly: summed counts, elapsed times and expected errors;
+// the rate over the exact union of the records' measured work, so records
+// that ran concurrently on parallel workers yield their combined throughput,
+// never a per-worker rate (audit R3 of rmp #3284), and no rate when that
+// union is not exactly determinable; summed allocations when every record
+// measured them; and the union of their latency sets. It is what sample
+// writes for a key that has several records in one process; percentiles are
+// never averaged.
 func PooledMetrics(recs []perf.Record) (iters int64, m []MetricValue) {
-	var count, elapsed, expected int64
+	in := metricIn{unit: BenchUnit(recs[0].Unit), disabled: recs[0].Disabled}
 	var alloc stats.RuntimeSample
-	allMeasured := len(recs) > 0
-	var lat *stats.Histogram
+	allMeasured := true
 	for i := range recs {
 		r := &recs[i]
-		count += r.Count
-		elapsed += r.ElapsedNs
-		expected += r.Expected
+		in.count += r.Count
+		in.elapsed += r.ElapsedNs
+		in.expected += r.Expected
+		in.untimed = in.untimed || r.Untimed
 		if r.AllocMeasured {
 			alloc = alloc.Add(stats.RuntimeSample{AllocBytes: r.AllocBytes, AllocObjects: r.AllocObjects, GCCycles: r.GCCycles})
 		} else {
 			allMeasured = false
 		}
 		if r.Latency != nil {
-			if lat == nil {
-				lat = new(stats.Histogram)
+			if in.lat == nil {
+				in.lat = new(stats.Samples)
 			}
-			lat.Merge(r.Latency)
+			in.lat.Merge(r.Latency)
+			in.every = max(in.every, r.LatencyEvery)
 		}
 	}
-	var ap *stats.RuntimeSample
+	in.wall, in.hasWall = MeasuredUnion(recs)
 	if allMeasured {
-		ap = &alloc
+		in.alloc = &alloc
 	}
-	return count, benchMetrics(BenchUnit(recs[0].Unit), count, elapsed, ap, expected, lat)
+	return in.count, benchMetrics(&in)
 }
 
 func (s *Sink) writeBench() (err error) {

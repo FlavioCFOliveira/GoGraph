@@ -1,7 +1,7 @@
 // Package stats holds the measurement primitives of the benchmark framework:
-// a fixed-size latency histogram, dispersion summaries over repeated values,
-// runtime allocation and GC samples, and the peak resident set of a child
-// process.
+// exact latency sample sets (and a fixed-size latency histogram), dispersion
+// summaries over repeated values, runtime allocation and GC samples, and the
+// peak resident set of a child process.
 //
 // Responsibility: turn raw observations into numbers with stated error bounds.
 // It owns no clock, no worker, and no report; the engine in bench/perf decides

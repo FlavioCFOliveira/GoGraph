@@ -1,6 +1,7 @@
 package perf
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -21,104 +22,138 @@ import (
 //
 // Identity: Path is the "/"-joined names from the top-level item down to this
 // one; Task is this item's name (a task's canonical invocation, or a
-// sequence's label or automatic name). Unit is the task's work unit; a
-// sequence takes the unit its counted tasks share, or "op" when they differ.
-// Round is the round at the start; RunNum is the run-wide start order; Parent
-// is the RunNum of the enclosing recorded execution, or -1 when there is none;
+// sequence's label or automatic name, with a leading "-" when the item is
+// disabled). Unit is the task's work unit; a sequence takes the unit its
+// counted tasks share, or "" when they differ (a mixed-unit sequence). Round
+// is the round at the start; RunNum is the run-wide start order; Parent is the
+// RunNum of the enclosing recorded execution, or -1 when there is none;
 // Worker is the index of the worker that ran it.
 //
-// Time: OriginNs is the time from the run's start to the origin of StartNs,
-// the last ResetSystem before this execution began (0 when there was none),
-// so OriginNs+StartNs is the start on one run-wide timeline. WindowNs is the
-// time between the execution's start and end clock readings, so
-// [OriginNs+StartNs, OriginNs+StartNs+WindowNs] is the interval in which it
-// actually ran. ElapsedNs, at most WindowNs except for a parallel or paced
-// execution whose definition below says otherwise, is the measured duration
-// in nanoseconds:
+// Time: every timing derives from the measured intervals of Do calls, each
+// delimited by two monotonic clock readings taken immediately around the
+// call. Setup, SetupWorker, Teardown, Verify, controls, report tasks and the
+// framework's own work lie outside every measured interval, so no record is
+// ever charged for them. ElapsedNs is the measured duration in nanoseconds:
 //
-//   - a task: its Do, between two monotonic clock readings;
-//   - a serial sequence: its window minus the framework's own work inside it
-//     (record emission, allocation reads, latency bookkeeping, parallel-block
-//     setup, background starts and joins of records), which the engine
-//     brackets with clock readings and subtracts exactly;
-//   - a parallel block: the longest worker timeline from the release barrier
-//     to the worker's end, each minus that worker's framework work;
-//   - a paced sequence or block (": N : R/s"): the virtual timeline in which
-//     operation k starts at max(its scheduled start t0+k/R, the virtual end of
-//     the previous operation on its worker) and lasts its measured span minus
-//     framework work, closed no earlier than t0+n/R for its n operations, so a
-//     sequence that keeps up reports exactly n/R.
+//   - a task: its Do;
+//   - a sequence: the sum of its children's ElapsedNs, which, its children
+//     running one after another on one worker, is exactly the union of the
+//     Do intervals it contains;
+//   - a parallel block, or a sequence with background items ("&"): the length
+//     of the union of the Do intervals of every worker it contains, read from
+//     each worker's own clock readings after the release barrier, so time in
+//     which no contained worker was inside a Do is never counted;
+//   - a paced sequence (": N : R/s"): a virtual timeline from its start t0 in
+//     which operation k starts at max(its slot t0+k/R, the virtual end of the
+//     previous operation) and lasts its measured ElapsedNs, closed no earlier
+//     than t0+n/R for its n operations, so a sequence that keeps up reports
+//     exactly n/R;
+//   - a paced parallel block: the latest virtual end of its workers minus its
+//     start t0 (measured, never closed at t0+n/R).
 //
+// OriginNs is the time from the run's start to the origin of StartNs, the
+// last ResetSystem before this execution began (0 when there was none), so
+// OriginNs+StartNs is a position on one run-wide timeline. StartNs is the
+// start of the execution's first measured interval and WindowNs the time from
+// there to the end of its last (a paced execution starts at its t0), so
+// [OriginNs+StartNs, OriginNs+StartNs+WindowNs] bounds its measured work and
+// ElapsedNs ≤ WindowNs; an execution that measured nothing has its admission
+// reading as StartNs and a zero WindowNs. ElapsedNs = WindowNs exactly when
+// its measured work is contiguous (always for a task and a paced execution).
 // Every enclosing record sees a child as exactly the child's ElapsedNs. The
-// residue the engine cannot remove is the cost of the clock readings that
-// delimit the brackets (docs/benchmark-framework.md, "Framework overhead").
+// residue the engine cannot remove is the part of the two clock readings that
+// falls inside each interval (docs/benchmark-framework.md, "Framework
+// overhead").
+//
+// Untimed is set when the record ran while alloc.exact was in force: the
+// stop-the-world allocation reads around every Do perturb the timings, so
+// OriginNs, StartNs, WindowNs, ElapsedNs, the pacing lateness fields and the
+// latency samples are zero or nil and must not be read as measurements.
 //
 // Work: Count, Expected and Digest follow the counting rules of the package
 // documentation; Background is the part of Count contributed by background
-// items ("&") started inside this execution, included in Count.
+// items started inside this execution, included in Count. A mixed-unit
+// sequence (Unit "") has Count and Background 0: a sum of different units is
+// not a count. Disabled marks an item written with a leading "-": its own
+// Count is 0 and it adds nothing to its parent.
 //
 // Allocation: AllocMeasured reports that AllocBytes, AllocObjects and
-// GCCycles hold the exact allocation of the measured region (runtime
-// MemStats TotalAlloc, Mallocs and NumGC deltas), framework work excluded.
-// They are measured only with the alloc.exact property, only on the run's
-// main worker, and only when no other benchmark goroutine ran during the
-// window and no framework allocation that could not be excluded exactly
-// occurred in it; otherwise AllocMeasured is false and the three are zero.
-// Allocation figures of a record that ran beside other workers would count
-// their allocations too, so they are never produced.
+// GCCycles hold exactly the allocation of the Do calls the record contains:
+// runtime MemStats TotalAlloc, Mallocs and NumGC deltas read immediately
+// before and after each Do and summed. They are measured only with the
+// alloc.exact property, only on the run's main worker, and only when no other
+// benchmark goroutine ran during any of those Do calls; a parallel block or a
+// sequence with background items is therefore never measured, because the
+// process-wide counters cannot separate its workers' Do allocations from
+// their concurrent Setup, Teardown and Verify allocations. The counters are
+// process-wide (audit R6 of rmp #3284): while a measured Do runs, the
+// framework itself runs no other allocating goroutine (background items and
+// parallel workers exclude the record, and the only other framework
+// goroutine, the command's signal watcher, allocates only on a signal), but
+// allocations made during the Do by goroutines the tasks or GoGraph started
+// themselves (a store's background work, for example) and by the Go runtime
+// on its own behalf (for example for the garbage collector) are included.
 //
 // Concurrency and pacing: Overlap is the number of records that started on
 // other workers while this one ran, its own descendants on parallel workers
 // included; records already running when it started are not counted.
-// PaceStarts, PaceLateNs and PaceLateMaxNs are set on a paced sequence or
-// block: the number of paced starts and the sum and maximum of the time by
-// which a start that waited for its slot began after the slot (the timer's
-// lateness, a framework artefact that is excluded from ElapsedNs and Latency).
+// PaceStarts, PaceLateNs, PaceLateMaxNs, PaceSlackNs and PaceLateStarts are
+// set on a paced sequence or block: the number of paced starts, the sum and
+// maximum of the time by which a start that waited for its slot began after
+// the slot (the timer's lateness, a framework artefact kept out of ElapsedNs
+// and Latency), the slack (the polled part of each wait, a tenth of the step
+// and at most 5 ms), and the number of starts whose lateness exceeded that
+// slack: such a start did not hold the schedule, and a positive
+// PaceLateStarts marks the record.
 //
-// Latency is set only on a ">" sequence or block: the distribution of its
-// direct children's executions, sampled per latency.every. A sample is the
-// child's ElapsedNs, plus, in a paced sequence, the child's virtual queueing
-// delay behind its scheduled start (response time, free of coordinated
-// omission). Variable marks an execution whose work legitimately varies
-// between processes: a background item ("&"), a timed sequence (": 5s"),
-// every item beneath one, and every sequence whose count and digest sum one;
-// tools that compare the work of two processes exclude such records from that
-// check.
+// Latency is set only on a ">" sequence or block: the exact set of its direct
+// children's latency samples, one per LatencyEvery executions (latency.every;
+// 1 means every execution). A sample is the child's ElapsedNs, plus, in a
+// paced sequence, the child's virtual queueing delay behind its slot
+// (response time, free of coordinated omission). Variable marks an execution
+// whose work legitimately varies between processes: a background item ("&"),
+// a timed sequence (": 5s"), every item beneath one, and every sequence whose
+// count and digest sum one; tools that compare the work of two processes
+// exclude such records from that check.
 //
 // Fixture copies TaskType.Fixture of the record's task (false for sequences):
 // the record measures a fixture or state build, not steady-state throughput.
 //
-// A Record is a value. Its Latency histogram is owned by the engine and is
-// valid only during the Sink.Emit call that receives the record: the engine
-// reuses it afterwards, so a Sink that keeps the record must copy the
-// histogram.
+// A Record is a value. Its Latency set is owned by the engine and is valid
+// only during the Sink.Emit call that receives the record: the engine reuses
+// it afterwards, so a Sink that keeps the record must copy it.
 type Record struct {
-	Path          string
-	Task          string
-	Unit          string
-	Round         int
-	RunNum        int64
-	Parent        int64
-	Worker        int
-	OriginNs      int64
-	StartNs       int64
-	WindowNs      int64
-	ElapsedNs     int64
-	Count         int64
-	Background    int64
-	Expected      int64
-	Digest        uint64
-	AllocMeasured bool
-	AllocBytes    uint64
-	AllocObjects  uint64
-	GCCycles      uint64
-	Overlap       int64
-	PaceStarts    int64
-	PaceLateNs    int64
-	PaceLateMaxNs int64
-	Latency       *stats.Histogram
-	Variable      bool
-	Fixture       bool
+	Path           string
+	Task           string
+	Unit           string
+	Round          int
+	RunNum         int64
+	Parent         int64
+	Worker         int
+	OriginNs       int64
+	StartNs        int64
+	WindowNs       int64
+	ElapsedNs      int64
+	Count          int64
+	Background     int64
+	Expected       int64
+	Digest         uint64
+	AllocMeasured  bool
+	AllocBytes     uint64
+	AllocObjects   uint64
+	GCCycles       uint64
+	Overlap        int64
+	PaceStarts     int64
+	PaceLateNs     int64
+	PaceLateMaxNs  int64
+	PaceSlackNs    int64
+	PaceLateStarts int64
+	Latency        *stats.Samples
+	LatencyEvery   int64
+	Variable       bool
+	Fixture        bool
+	Disabled       bool
+	Untimed        bool
 }
 
 // Sink receives the records of a run as they are produced, and the
@@ -200,7 +235,7 @@ func (e *Engine) Run(ctx context.Context, p *Plan, sink Sink) (err error) {
 	defer func() {
 		err = errors.Join(err, r.rc.closeAll(false))
 	}()
-	_, _, err = r.execSerial(ctx, p.root, w, true, nil, time.Now())
+	_, err = r.execSerial(ctx, p.root, w, true, nil, time.Now())
 	return err
 }
 
@@ -229,27 +264,39 @@ type slot struct {
 
 // paceAcc accumulates a worker's paced starts and their timer lateness.
 type paceAcc struct {
-	starts, lateSum, lateMax int64
+	starts, lateSum, lateMax, lateStarts int64
 }
 
 func (a *paceAcc) add(o paceAcc) {
 	a.starts += o.starts
 	a.lateSum += o.lateSum
 	a.lateMax = max(a.lateMax, o.lateMax)
+	a.lateStarts += o.lateStarts
 }
+
+// ival is a measured interval of a worker, in nanoseconds after the run's
+// start: the clock readings around a Do, or the merged intervals of a scope.
+type ival struct{ s, e int64 }
+
+// maxPrealloc bounds the per-worker capacity reserved in advance for measured
+// intervals and latency samples; beyond it the buffers grow by appending,
+// always outside every measured interval.
+const maxPrealloc = 4096
 
 // pending is a record buffered by a worker that is not the main worker, in
 // a pointer-free form, so a large buffer adds no work to the garbage
 // collector's marking during the measured block. node indexes Plan.nodes and
-// lat the worker's copies of latency histograms (-1: none). Records of
-// non-main workers never carry allocation figures.
+// lat the worker's copies of latency sets (-1: none). Records of non-main
+// workers never carry allocation figures.
 type pending struct {
 	runNum, parent, origin, start, window, elapsed int64
 	count, background, expected, overlap           int64
 	paceStarts, paceLateNs, paceLateMaxNs          int64
+	paceSlackNs, paceLateStarts, latEvery          int64
 	digest                                         uint64
 	node, lat, worker                              int32
 	round                                          int32
+	untimed                                        bool
 }
 
 // worker is the per-goroutine execution state. It is used by exactly one
@@ -263,25 +310,34 @@ type worker struct {
 	slots   []slot
 	timer   *time.Timer
 
-	bgRunning int                 // background items started from this worker and still running
-	taint     uint64              // framework allocations that could not be excluded exactly
-	ovNs      int64               // framework time on this goroutine, cumulative
-	ovAlloc   stats.RuntimeSample // framework allocation excluded exactly, cumulative (main worker)
+	bgRunning int // background items started from this worker and still running
 
-	latBuf   *stats.Histogram // histogram of this worker's recorded ">" executions, reused
-	lat      *stats.Histogram // handoff: histogram the next execution records its sample into
-	latDelay int64            // handoff: the next execution's virtual queueing delay (paced)
+	// Measurement. Every Do on w adds its interval; the cumulative counters
+	// below are read at the start and the end of every enclosing execution.
+	doNs    int64               // measured time of the executions run on w
+	doAlloc stats.RuntimeSample // allocation of w's Dos, read around each (main worker, alloc.exact)
+	taint   uint64              // Dos and scopes whose allocation could not be read exactly
+	reads   uint64              // stop-the-world allocation reads taken on w
+	spans   uint64              // measured intervals and scopes added
+	lastEnd int64               // end of the latest measured interval
+	firsts  []int64             // first measured start of each open sequence execution, innermost last (-1: none yet)
+	track   bool                // w keeps its measured intervals in ivs: it runs inside a parallel block or beside background items
+	ivs     []ival
+
+	latBuf   *stats.Samples // latency set of this worker's recorded ">" executions, reused
+	lat      *stats.Samples // handoff: set the next execution records its sample into
+	latDelay int64          // handoff: the next execution's virtual queueing delay (paced)
 
 	vEnd time.Time // paced: virtual end of this worker's previous operation
 	pace paceAcc
 
 	pend     []pending // records of a non-main worker, handed over when its block or item ends
-	pendLat  []stats.Histogram
+	pendLat  []stats.Samples
 	reserved bool // the records.max budget of every record w can emit was taken when w was created
 }
 
 func (r *run) newWorker(id Worker, parent int64, root *node) *worker {
-	w := &worker{w: id, parent: parent, slots: make([]slot, r.plan.nslots)}
+	w := &worker{w: id, parent: parent, slots: make([]slot, r.plan.nslots), firsts: make([]int64, 0, 8)}
 	if r.paced[root] {
 		w.timer = time.NewTimer(time.Hour)
 		w.timer.Stop()
@@ -290,10 +346,68 @@ func (r *run) newWorker(id Worker, parent int64, root *node) *worker {
 }
 
 // takeLat returns and clears the latency handoff of w.
-func (w *worker) takeLat() (*stats.Histogram, int64) {
+func (w *worker) takeLat() (*stats.Samples, int64) {
 	h, d := w.lat, w.latDelay
 	w.lat, w.latDelay = nil, 0
 	return h, d
+}
+
+// addSpan records the measured interval [s, e] of a Do on w: its time, the
+// first start of every open sequence execution that has none yet, and the
+// interval itself when w is tracked.
+func (w *worker) addSpan(s, e int64) {
+	w.doNs += e - s
+	w.spans++
+	for i := len(w.firsts) - 1; i >= 0 && w.firsts[i] < 0; i-- {
+		w.firsts[i] = s
+	}
+	w.lastEnd = max(w.lastEnd, e)
+	if w.track {
+		w.ivs = append(w.ivs, ival{s, e})
+	}
+}
+
+// addScope records on w a scope that ran with other goroutines or on a
+// virtual timeline: set, its measured intervals (sorted and disjoint), and
+// elapsed, its measured time. A scope can start before work w already
+// recorded inside it (a background item's first Do), so every open
+// execution's first start becomes the earlier of the two.
+func (w *worker) addScope(set []ival, elapsed int64) {
+	w.doNs += elapsed
+	if len(set) == 0 {
+		return
+	}
+	w.spans++
+	first := set[0].s
+	for i := range w.firsts {
+		if w.firsts[i] < 0 || w.firsts[i] > first {
+			w.firsts[i] = first
+		}
+	}
+	w.lastEnd = max(w.lastEnd, set[len(set)-1].e)
+	if w.track {
+		w.ivs = append(w.ivs, set...)
+	}
+}
+
+// mergeSpans sorts all in place and merges its overlapping or touching
+// intervals; it returns the merged intervals (a prefix of all) and the length
+// of their union.
+func mergeSpans(all []ival) ([]ival, int64) {
+	slices.SortFunc(all, func(a, b ival) int { return cmp.Compare(a.s, b.s) })
+	out := all[:0]
+	for _, x := range all {
+		if n := len(out); n > 0 && x.s <= out[n-1].e {
+			out[n-1].e = max(out[n-1].e, x.e)
+			continue
+		}
+		out = append(out, x)
+	}
+	var total int64
+	for _, x := range out {
+		total += x.e - x.s
+	}
+	return out, total
 }
 
 type outcome struct {
@@ -380,54 +494,12 @@ func (r *run) cancelled(ctx context.Context, n *node) error {
 	return fmt.Errorf("perf: run cancelled before %s: %w", n.path, ctx.Err())
 }
 
-// ---- framework brackets ----
-
-// bracket is an interval of framework work on one worker: its time is
-// subtracted from every enclosing record, and so is its allocation when it is
-// exact (read on the main worker with alloc.exact while no other benchmark
-// goroutine runs).
-type bracket struct {
-	t     time.Time
-	s     stats.RuntimeSample
-	exact bool
-	on    bool // the bracket is open (the zero bracket is none)
-}
-
-// exactNow reports whether w may read the allocation counters now: the reads
-// stop the world, which must never pause another goroutine's measured work.
-func (r *run) exactNow(w *worker) bool {
-	return w.main && w.bgRunning == 0 && r.exact.Load()
-}
-
-// open starts a bracket on w; allocates says whether the framework work in
-// it may allocate. An allocating bracket that cannot be read exactly taints
-// w: no enclosing record of w gets allocation figures.
-func (r *run) open(w *worker, allocates bool) bracket {
-	b := bracket{t: time.Now(), on: true}
-	if allocates {
-		if r.exactNow(w) {
-			b.exact = true
-			b.s = w.sampler.Read()
-		} else {
-			w.taint++
-		}
-	}
-	return b
-}
-
-// close ends b on w.
-func (r *run) close(w *worker, b *bracket) {
-	if b.exact {
-		w.ovAlloc = w.ovAlloc.Add(w.sampler.Read().Delta(b.s))
-	}
-	w.ovNs += time.Since(b.t).Nanoseconds()
-}
-
 // ---- record emission ----
 
 // out hands rec, the record of n, to the sink within the records.max budget:
 // directly on the main worker, else into w's buffer, which its block or item
-// hands over when it ends. A buffer that must grow allocates, which taints w.
+// hands over when it ends. Either way it runs outside every measured
+// interval.
 func (r *run) out(w *worker, n *node, rec *Record) error {
 	if !w.reserved {
 		if err := r.reserve(1, rec.Path); err != nil {
@@ -457,27 +529,23 @@ func (r *run) emit(rec *Record) error {
 	return nil
 }
 
-// buffer appends rec, the record of n, and a copy of its latency histogram
-// to w's buffer.
+// buffer appends rec, the record of n, and a copy of its latency set to w's
+// buffer.
 func (w *worker) buffer(n *node, rec *Record) {
 	p := pending{
 		runNum: rec.RunNum, parent: rec.Parent, origin: rec.OriginNs, start: rec.StartNs, window: rec.WindowNs,
 		elapsed: rec.ElapsedNs, count: rec.Count, background: rec.Background, expected: rec.Expected,
 		overlap: rec.Overlap, paceStarts: rec.PaceStarts, paceLateNs: rec.PaceLateNs, paceLateMaxNs: rec.PaceLateMaxNs,
+		paceSlackNs: rec.PaceSlackNs, paceLateStarts: rec.PaceLateStarts, latEvery: rec.LatencyEvery,
 		digest: rec.Digest, node: n.id, lat: -1, worker: int32(rec.Worker), round: int32(rec.Round), //nolint:gosec // G115: worker < parallel.max, round < 2^31
+		untimed: rec.Untimed,
 	}
 	w.addPending(&p, rec.Latency)
 }
 
-func (w *worker) addPending(p *pending, lat *stats.Histogram) {
+func (w *worker) addPending(p *pending, lat *stats.Samples) {
 	if lat != nil {
-		if len(w.pendLat) == cap(w.pendLat) {
-			w.taint++
-		}
-		w.pendLat = append(w.pendLat, *lat)
-	}
-	if len(w.pend) == cap(w.pend) {
-		w.taint++
+		w.pendLat = append(w.pendLat, *lat.Clone())
 	}
 	w.pend = append(w.pend, *p)
 	if lat != nil {
@@ -486,11 +554,11 @@ func (w *worker) addPending(p *pending, lat *stats.Histogram) {
 }
 
 // handOver moves the buffered records of from to w: to the sink when w is
-// the main worker, else into w's buffer. It runs inside a bracket of w.
+// the main worker, else into w's buffer.
 func (r *run) handOver(w, from *worker) error {
 	for i := range from.pend {
 		p := &from.pend[i]
-		var lat *stats.Histogram
+		var lat *stats.Samples
 		if p.lat >= 0 {
 			lat = &from.pendLat[p.lat]
 		}
@@ -503,13 +571,14 @@ func (r *run) handOver(w, from *worker) error {
 			Path: n.path, Task: n.name, Unit: n.unit, Round: int(p.round), RunNum: p.runNum, Parent: p.parent,
 			Worker: int(p.worker), OriginNs: p.origin, StartNs: p.start, WindowNs: p.window, ElapsedNs: p.elapsed,
 			Count: p.count, Background: p.background, Expected: p.expected, Digest: p.digest, Overlap: p.overlap,
-			PaceStarts: p.paceStarts, PaceLateNs: p.paceLateNs, PaceLateMaxNs: p.paceLateMaxNs, Latency: lat, Variable: n.variable, Fixture: n.fixture(),
+			PaceStarts: p.paceStarts, PaceLateNs: p.paceLateNs, PaceLateMaxNs: p.paceLateMaxNs,
+			PaceSlackNs: p.paceSlackNs, PaceLateStarts: p.paceLateStarts, Latency: lat, LatencyEvery: p.latEvery,
+			Variable: n.variable, Fixture: n.fixture(), Disabled: n.disabled, Untimed: p.untimed,
 		}
 		if err := r.emit(&rec); err != nil {
 			return err
 		}
 	}
-	w.taint += from.taint
 	from.pend, from.pendLat = nil, nil
 	return nil
 }
@@ -518,7 +587,7 @@ func (r *run) handOver(w, from *worker) error {
 const unknownCount = -1
 
 // counts returns how many records, and how many of them carry a latency
-// histogram, one execution of n emits when record says whether n itself is
+// set, one execution of n emits when record says whether n itself is
 // recorded; unknownCount when it depends on time, exhaustion or background
 // work. Counts saturate at records.max, which no run may exceed.
 func (r *run) counts(n *node, record bool) (recs, lats int64) {
@@ -563,6 +632,53 @@ func (r *run) counts(n *node, record bool) (recs, lats int64) {
 	return r.satAdd(r.satMul(reps, cr), own), r.satAdd(r.satMul(reps, cl), ownLat)
 }
 
+// spansOf returns how many measured intervals one execution of n adds to its
+// worker's list, or unknownCount when that depends on time, exhaustion or
+// other goroutines. It sizes buffers only.
+func (r *run) spansOf(n *node) int64 {
+	switch n.kind {
+	case nodeTask:
+		return 1
+	case nodeControl, nodeReport:
+		return 0
+	}
+	if n.parallel || n.hasBg {
+		return unknownCount
+	}
+	if n.stepNs > 0 {
+		return 1
+	}
+	var per int64
+	for _, c := range n.children {
+		x := r.spansOf(c)
+		if x < 0 {
+			return unknownCount
+		}
+		per = r.satAdd(per, x)
+	}
+	reps := r.repetitions(n)
+	if reps < 0 {
+		return unknownCount
+	}
+	return r.satMul(reps, per)
+}
+
+// samplesOf returns how many latency samples one execution of the ">"
+// sequence n records at most, or unknownCount. It sizes buffers only.
+func (r *run) samplesOf(n *node) int64 {
+	reps := r.repetitions(n)
+	if reps < 0 {
+		return unknownCount
+	}
+	var k int64
+	for _, c := range n.children {
+		if c.counted() && !c.bg {
+			k++
+		}
+	}
+	return r.satMul(reps, k)
+}
+
 func (r *run) satAdd(a, b int64) int64 { return min(a+b, r.maxRecords.Load()) }
 
 func (r *run) satMul(a, b int64) int64 {
@@ -575,107 +691,71 @@ func (r *run) satMul(a, b int64) int64 {
 
 // ---- measurement of one execution ----
 
-// mark holds the start readings of an execution.
+// mark holds the start readings of an execution: its identity when recorded,
+// and the worker's cumulative counters, whose growth over the execution is
+// what it measured.
 type mark struct {
-	runNum   int64
-	taken    int64
-	parent   int64
-	round    int
-	origin   int64
-	measured bool
-	taint    uint64
-	s0       stats.RuntimeSample
-	ov0      int64
-	oa0      stats.RuntimeSample
-	pace0    paceAcc
-	t0       time.Time
+	runNum int64
+	taken  int64
+	parent int64
+	round  int
+	origin int64
+	t0     time.Time // admission reading
+	doNs0  int64
+	alloc0 stats.RuntimeSample
+	taint0 uint64
+	reads0 uint64
+	spans0 uint64
+	exact0 bool // alloc.exact at the admission
+	pace0  paceAcc
 }
 
-// begin takes the start readings of an execution and closes pre, the
-// bracket of framework work that prepared it (the zero bracket: none); record
-// says whether the execution is recorded. It returns false when the
-// execution is not admitted because its admission reading is at or after
-// notAfter (a non-zero deadline). A recorded execution is admitted, and takes
-// its run number, before its start reading: the run-number increment is
-// shared by every worker, so it must stay outside the measured region. Its
-// start therefore follows its admission by that increment; an unrecorded
-// execution's start reading is its admission reading.
-func (r *run) begin(w *worker, record bool, notAfter time.Time, pre bracket) (mark, bool) {
+// admit takes the admission reading of an execution on w and, unless it is
+// at or after notAfter (a non-zero deadline), admits it: a recorded execution
+// takes its run number, and the worker's counters are read. Admission is
+// framework work outside every measured interval.
+func (r *run) admit(w *worker, record bool, notAfter time.Time) (mark, bool) {
 	var m mark
+	m.t0 = time.Now()
+	if !notAfter.IsZero() && !m.t0.Before(notAfter) {
+		return m, false
+	}
 	if record {
-		if !pre.on {
-			pre = bracket{t: time.Now(), on: true} // the bookkeeping below is framework work
-		}
-		if !notAfter.IsZero() && !time.Now().Before(notAfter) {
-			r.refuse(w, &m, pre)
-			return m, false
-		}
 		m.runNum = r.runNum.Add(1) - 1
 		m.round = r.rc.Round()
 		m.parent = w.parent
 		m.origin = r.originNs.Load()
 		w.taken++
 		m.taken = w.taken
-		if r.exactNow(w) {
-			m.s0 = w.sampler.Read()
-			m.measured = true
-		}
 	}
-	var preEnd stats.RuntimeSample
-	if pre.exact {
-		preEnd = m.s0
-		if !m.measured {
-			preEnd = w.sampler.Read()
-		}
-	}
-	m.t0 = time.Now()
-	if pre.on {
-		w.ovNs += m.t0.Sub(pre.t).Nanoseconds()
-		if pre.exact {
-			w.ovAlloc = w.ovAlloc.Add(preEnd.Delta(pre.s))
-		}
-	}
-	m.ov0, m.oa0, m.taint, m.pace0 = w.ovNs, w.ovAlloc, w.taint, w.pace
-	if !record && !notAfter.IsZero() && !m.t0.Before(notAfter) {
-		return m, false
-	}
+	m.doNs0, m.alloc0, m.taint0, m.reads0, m.spans0, m.pace0 = w.doNs, w.doAlloc, w.taint, w.reads, w.spans, w.pace
+	m.exact0 = r.exact.Load()
 	return m, true
 }
 
-// refuse closes pre for an execution that was not admitted.
-func (r *run) refuse(w *worker, m *mark, pre bracket) {
-	if pre.exact {
-		w.ovAlloc = w.ovAlloc.Add(w.sampler.Read().Delta(pre.s))
-	}
-	m.t0 = time.Now()
-	w.ovNs += m.t0.Sub(pre.t).Nanoseconds()
-	m.ov0, m.oa0, m.taint, m.pace0 = w.ovNs, w.ovAlloc, w.taint, w.pace
+// exactNow reports whether w may read the allocation counters around its
+// next Do: the reads stop the world, which must never pause another
+// goroutine's measured work, and only the main worker runs alone.
+func (r *run) exactNow(w *worker) bool {
+	return w.main && w.bgRunning == 0 && r.exact.Load()
 }
 
-// settle makes every enclosing record of w see the execution that began at m
-// and ended at t1 as exactly elapsed: the rest of its window is framework
-// work (or, when paced, time outside its virtual timeline).
-func settle(w *worker, m *mark, t1 time.Time, elapsed int64) {
-	w.ovNs = m.ov0 + t1.Sub(m.t0).Nanoseconds() - elapsed
+// readAlloc takes one exact allocation reading on w.
+func (w *worker) readAlloc() stats.RuntimeSample {
+	w.reads++
+	return w.sampler.Read()
 }
 
-// endReading opens the post bracket of an execution that ended at t1: when
-// the execution is measured it also takes the end allocation reading, which
-// is the bracket's start.
-func (r *run) endReading(w *worker, m *mark, t1 time.Time) (bracket, stats.RuntimeSample) {
-	b := bracket{t: t1}
-	if m.measured && r.exactNow(w) {
-		b.s = w.sampler.Read()
-		b.exact = true
-		return b, b.s
-	}
-	return b, stats.RuntimeSample{}
+// doReading is the allocation reading that ends a Do: exact when the
+// counters were read immediately before and after it.
+type doReading struct {
+	s1    stats.RuntimeSample
+	exact bool
 }
 
-// record builds the record of n's execution from its readings. s1 is the end
-// allocation reading when post is exact.
-func (r *run) record(n *node, w *worker, m *mark, post *bracket, s1 stats.RuntimeSample, elapsed int64, o outcome, lat *stats.Histogram) Record {
-	window := post.t.Sub(m.t0).Nanoseconds()
+// baseRecord fills the identity, work and concurrency fields of the record of
+// n's execution that began at m with outcome o.
+func (r *run) baseRecord(n *node, w *worker, m *mark, o outcome) Record {
 	started := r.runNum.Load() - m.runNum - 1
 	rec := Record{
 		Path:       n.path,
@@ -686,40 +766,72 @@ func (r *run) record(n *node, w *worker, m *mark, post *bracket, s1 stats.Runtim
 		Parent:     m.parent,
 		Worker:     w.w.Index,
 		OriginNs:   m.origin,
-		StartNs:    m.t0.Sub(r.start).Nanoseconds() - m.origin,
-		WindowNs:   window,
-		ElapsedNs:  elapsed,
 		Count:      o.count,
 		Background: o.background,
 		Expected:   o.expected,
 		Digest:     o.digest,
 		Overlap:    started - (w.taken - m.taken),
-		Latency:    lat,
 		Variable:   n.variable,
 		Fixture:    n.fixture(),
+		Disabled:   n.disabled,
 	}
-	if post.exact && w.taint == m.taint {
-		d := s1.Delta(m.s0).Delta(w.ovAlloc.Delta(m.oa0))
-		rec.AllocMeasured = true
-		rec.AllocBytes, rec.AllocObjects, rec.GCCycles = d.AllocBytes, d.AllocObjects, d.GCCycles
-	}
-	if n.stepNs > 0 {
-		var p paceAcc
-		p.starts = w.pace.starts - m.pace0.starts
-		p.lateSum = w.pace.lateSum - m.pace0.lateSum
-		p.lateMax = w.pace.lateMax
-		rec.PaceStarts, rec.PaceLateNs, rec.PaceLateMaxNs = p.starts, p.lateSum, p.lateMax
+	if n.kind == nodeSeq && n.unit == unitMixed {
+		rec.Count, rec.Background = 0, 0
 	}
 	return rec
 }
 
-// emitIn emits rec inside the post bracket: an emission that the bracket
-// cannot read exactly may allocate in the sink, which taints the main worker.
-func (r *run) emitIn(w *worker, n *node, post *bracket, rec *Record) error {
-	if w.main && !post.exact {
-		w.taint++
+// setTimes sets the timing fields of rec: its first measured start, the end
+// of its last measured interval (both ns after the run's start) and its
+// elapsed time, or, when alloc.exact was in force at any point of the
+// execution, marks it Untimed with every timing zero.
+func (r *run) setTimes(rec *Record, w *worker, m *mark, start, end, elapsed int64) {
+	if m.exact0 || r.exact.Load() || w.reads != m.reads0 {
+		rec.Untimed = true
+		rec.OriginNs, rec.LatencyEvery = 0, 0
+		rec.Latency = nil
+		return
 	}
-	return r.out(w, n, rec)
+	rec.StartNs, rec.WindowNs, rec.ElapsedNs = start-m.origin, end-start, elapsed
+}
+
+// setPace sets the pacing fields of rec, the record of a paced execution
+// with the given slack, from w's pace accumulator since m.
+func setPace(rec *Record, w *worker, m *mark, slack time.Duration) {
+	rec.PaceStarts = w.pace.starts - m.pace0.starts
+	if rec.Untimed {
+		return
+	}
+	rec.PaceLateNs = w.pace.lateSum - m.pace0.lateSum
+	rec.PaceLateMaxNs = w.pace.lateMax
+	rec.PaceSlackNs = slack.Nanoseconds()
+	rec.PaceLateStarts = w.pace.lateStarts - m.pace0.lateStarts
+}
+
+// seqRecord builds the record of the sequence or block n that began at m:
+// set is its measured intervals when it ran with other goroutines (nil for
+// a serial sequence, whose bounds w's counters hold), fi its index in
+// w.firsts.
+func (r *run) seqRecord(n *node, w *worker, m *mark, o outcome, elapsed int64, fi int, set []ival, lat *stats.Samples) Record {
+	rec := r.baseRecord(n, w, m, o)
+	if lat != nil {
+		rec.Latency, rec.LatencyEvery = lat, r.every.Load()
+	}
+	start := m.t0.Sub(r.start).Nanoseconds()
+	end := start
+	switch {
+	case len(set) > 0:
+		start, end = set[0].s, set[len(set)-1].e
+	case set == nil && w.spans != m.spans0:
+		start, end = w.firsts[fi], w.lastEnd
+	}
+	if exact := r.exactNow(w) && m.exact0 && w.taint == m.taint0; exact {
+		d := w.doAlloc.Delta(m.alloc0)
+		rec.AllocMeasured = true
+		rec.AllocBytes, rec.AllocObjects, rec.GCCycles = d.AllocBytes, d.AllocObjects, d.GCCycles
+	}
+	r.setTimes(&rec, w, m, start, end, elapsed)
+	return rec
 }
 
 // exec runs one execution of n; record says whether it emits a record and
@@ -757,7 +869,7 @@ func (r *run) execTask(ctx context.Context, n *node, w *worker, record bool, not
 	if setupErr != nil {
 		return outcome{}, r.taskErr(n, w, "setup", setupErr)
 	}
-	m, ok := r.begin(w, record, notAfter, bracket{})
+	m, ok := r.admit(w, record, notAfter)
 	if !ok {
 		if err := s.t.Teardown(ctx, r.rc, Result{}); err != nil {
 			return outcome{}, r.taskErr(n, w, "teardown", err)
@@ -765,9 +877,22 @@ func (r *run) execTask(ctx context.Context, n *node, w *worker, record bool, not
 		return outcome{}, errPastDeadline
 	}
 	s.iter++
+	// The measured interval: nothing but Do between the two clock readings,
+	// and, with exact allocation, nothing but them between the two
+	// allocation readings.
+	var post doReading
+	var s0 stats.RuntimeSample
+	exact := r.exactNow(w)
+	if exact {
+		s0 = w.readAlloc()
+	}
+	t0 := time.Now()
 	res, doErr := s.t.Do(ctx, r.rc, id)
 	t1 := time.Now()
-	elapsed := t1.Sub(m.t0).Nanoseconds()
+	if exact {
+		post.s1, post.exact = w.readAlloc(), true
+	}
+	elapsed := t1.Sub(t0).Nanoseconds()
 
 	o := outcome{count: res.Count, digest: res.Digest}
 	switch {
@@ -783,18 +908,14 @@ func (r *run) execTask(ctx context.Context, n *node, w *worker, record bool, not
 	default:
 		return outcome{}, r.taskErr(n, w, "do", errors.Join(doErr, s.t.Teardown(ctx, r.rc, res)))
 	}
-	v, verify := s.v, s.v != nil
-	var post bracket
-	var s1 stats.RuntimeSample
-	switch {
-	case record:
-		post, s1 = r.endReading(w, &m, t1)
-	case verify:
-		post = bracket{t: t1}
-		if r.exactNow(w) {
-			post.s, post.exact = w.sampler.Read(), true
-		}
+	start := t0.Sub(r.start).Nanoseconds()
+	w.addSpan(start, start+elapsed)
+	if post.exact {
+		w.doAlloc = w.doAlloc.Add(post.s1.Delta(s0))
+	} else {
+		w.taint++
 	}
+	v, verify := s.v, s.v != nil
 	if h != nil {
 		h.Record(delay + elapsed)
 	}
@@ -813,11 +934,14 @@ func (r *run) execTask(ctx context.Context, n *node, w *worker, record bool, not
 	}
 	var emitErr error
 	if record {
-		rec := r.record(n, w, &m, &post, s1, elapsed, o, nil)
-		emitErr = r.emitIn(w, n, &post, &rec)
-	}
-	if record || verify {
-		r.close(w, &post)
+		rec := r.baseRecord(n, w, &m, o)
+		if post.exact {
+			d := post.s1.Delta(s0)
+			rec.AllocMeasured = true
+			rec.AllocBytes, rec.AllocObjects, rec.GCCycles = d.AllocBytes, d.AllocObjects, d.GCCycles
+		}
+		r.setTimes(&rec, w, &m, start, start+elapsed, elapsed)
+		emitErr = r.out(w, n, &rec)
 	}
 	tdErr := s.t.Teardown(ctx, r.rc, res)
 	switch {
@@ -852,16 +976,18 @@ func isExpected(tt *TaskType, err error) bool {
 	return slices.ContainsFunc(tt.Expected, func(e error) bool { return errors.Is(err, e) })
 }
 
-// latHist returns w's reusable latency histogram, emptied, and the open
-// bracket of that work, which begin closes; a first use allocates it.
-func (r *run) latHist(w *worker) (*stats.Histogram, bracket) {
-	b := r.open(w, w.latBuf == nil)
+// latSet returns w's reusable latency set, emptied and sized for k samples
+// when k is known.
+func (w *worker) latSet(k int64) *stats.Samples {
 	if w.latBuf == nil {
-		w.latBuf = new(stats.Histogram)
+		w.latBuf = new(stats.Samples)
 	} else {
 		w.latBuf.Reset()
 	}
-	return w.latBuf, b
+	if k > 0 {
+		w.latBuf.Grow(int(min(k, maxPrealloc)))
+	}
+	return w.latBuf
 }
 
 func (r *run) execSeq(ctx context.Context, n *node, w *worker, record bool, notAfter time.Time) (outcome, error) {
@@ -869,12 +995,11 @@ func (r *run) execSeq(ctx context.Context, n *node, w *worker, record bool, notA
 	if err := r.cancelled(ctx, n); err != nil {
 		return outcome{}, err
 	}
-	var pre bracket
-	var lat *stats.Histogram
+	var lat *stats.Samples
 	if record && n.noChild {
-		lat, pre = r.latHist(w)
+		lat = w.latSet(r.samplesOf(n))
 	}
-	m, ok := r.begin(w, record, notAfter, pre)
+	m, ok := r.admit(w, record, notAfter)
 	if !ok {
 		return outcome{}, errPastDeadline
 	}
@@ -882,45 +1007,35 @@ func (r *run) execSeq(ctx context.Context, n *node, w *worker, record bool, notA
 		w.pace.lateMax = 0 // PaceLateMaxNs is this execution's own maximum
 		defer func() { w.pace.lateMax = max(w.pace.lateMax, m.pace0.lateMax) }()
 	}
+	fi := len(w.firsts)
+	w.firsts = append(w.firsts, -1)
+	defer func() { w.firsts = w.firsts[:fi] }()
 	prev := w.parent
 	if record {
 		w.parent = m.runNum
 	}
-	total, pacedEnd, err := r.execSerial(ctx, n, w, record && !n.noChild, lat, m.t0)
+	total, err := r.execSerial(ctx, n, w, record && !n.noChild, lat, m.t0)
 	w.parent = prev
-	t1 := time.Now()
 	if err != nil {
 		return outcome{}, err
 	}
-	elapsed := t1.Sub(m.t0).Nanoseconds() - (w.ovNs - m.ov0)
-	if !pacedEnd.IsZero() {
-		elapsed = pacedEnd.Sub(m.t0).Nanoseconds()
-	}
+	elapsed := w.doNs - m.doNs0
 	if n.disabled {
 		total.count = 0
 	}
-	return total, r.finish(n, w, &m, t1, elapsed, total, lat, record, h, delay)
-}
-
-// finish ends the execution of sequence or block n that began at m and ended
-// at t1 with elapsed: it records the latency sample of the enclosing ">",
-// emits the record when recorded, and settles w's framework time.
-func (r *run) finish(n *node, w *worker, m *mark, t1 time.Time, elapsed int64, o outcome, lat *stats.Histogram,
-	record bool, h *stats.Histogram, delay int64) error {
-	var err error
 	if record {
-		post, s1 := r.endReading(w, m, t1)
-		rec := r.record(n, w, m, &post, s1, elapsed, o, lat)
-		err = r.emitIn(w, n, &post, &rec)
-		settle(w, m, t1, elapsed)
-		r.close(w, &post)
-	} else {
-		settle(w, m, t1, elapsed)
+		rec := r.seqRecord(n, w, &m, total, elapsed, fi, nil, lat)
+		if n.stepNs > 0 {
+			setPace(&rec, w, &m, pacerSlack(n.stepNs))
+		}
+		if err := r.out(w, n, &rec); err != nil {
+			return outcome{}, err
+		}
 	}
 	if h != nil {
 		h.Record(delay + elapsed)
 	}
-	return err
+	return total, nil
 }
 
 // repetitions returns how often n repeats its children (serial) or how many
@@ -942,9 +1057,10 @@ func (r *run) repetitions(n *node) int64 {
 
 // execSerial runs the children of the serial sequence n, which started at t0:
 // repeated, timed and paced as declared, with its background items stopped
-// and joined at the end. For a paced sequence it returns the end of its
-// virtual timeline (zero otherwise).
-func (r *run) execSerial(ctx context.Context, n *node, w *worker, childRecord bool, lat *stats.Histogram, t0 time.Time) (outcome, time.Time, error) {
+// and joined at the end. It leaves w's measured time grown by exactly n's
+// elapsed time: the sum of its children's, the union of every interval when
+// background items ran beside them, or the virtual timeline when paced.
+func (r *run) execSerial(ctx context.Context, n *node, w *worker, childRecord bool, lat *stats.Samples, t0 time.Time) (outcome, error) {
 	var deadline time.Time
 	if n.dur > 0 {
 		deadline = t0.Add(n.dur)
@@ -954,38 +1070,59 @@ func (r *run) execSerial(ctx context.Context, n *node, w *worker, childRecord bo
 		pace = &pacer{start: t0, stepNs: n.stepNs}
 		w.vEnd = t0
 	}
+	doNs0, i0, track0 := w.doNs, len(w.ivs), w.track
 	var total outcome
 	var err error
 	if !n.hasBg {
 		total, err = r.loop(ctx, n, w, childRecord, lat, deadline, pace, nil)
 	} else {
-		b := r.open(w, true)
+		w.track = true // the union with the background items needs w's intervals
 		g := newBgGroup(ctx)
-		r.close(w, &b)
 		total, err = r.loop(g.fgCtx, n, w, childRecord, lat, deadline, pace, g)
 		bo, bgErr := g.stop(r, w)
+		all := slices.Clone(w.ivs[i0:])
+		for _, bw := range g.workers {
+			all = append(all, bw.ivs...)
+		}
+		w.ivs, w.track = w.ivs[:i0], track0
+		set, union := mergeSpans(all)
+		w.doNs = doNs0
+		w.taint++ // background goroutines allocated beside w's Dos
+		w.addScope(set, union)
 		switch {
 		case bgErr != nil:
-			return outcome{}, time.Time{}, bgErr
+			return outcome{}, bgErr
 		case err != nil:
-			return outcome{}, time.Time{}, err
+			return outcome{}, err
 		}
 		bo.background = bo.count
 		total.add(bo)
 	}
 	if err != nil {
-		return outcome{}, time.Time{}, err
+		return outcome{}, err
 	}
 	if pace == nil {
-		return total, time.Time{}, nil
+		return total, nil
 	}
 	// Close the window no earlier than the end of the last used slot, so a
 	// sequence that keeps up spans exactly n slots (audit C13).
+	// A background item stopped before that end closes at its stop instead:
+	// the timeline never extends past the time the sequence actually ran.
 	slotEnd := pace.slotEnd()
 	if err := pace.until(ctx, w, slotEnd); err != nil && !endsLoop(n, err) {
-		return outcome{}, time.Time{}, fmt.Errorf("perf: run cancelled in %s: %w", n.path, err)
+		return outcome{}, fmt.Errorf("perf: run cancelled in %s: %w", n.path, err)
 	}
-	return total, latest(w.vEnd, slotEnd), nil
+	if now := time.Now(); now.Before(slotEnd) {
+		slotEnd = now
+	}
+	ve := latest(w.vEnd, slotEnd).Sub(t0).Nanoseconds()
+	s := t0.Sub(r.start).Nanoseconds()
+	if w.track {
+		w.ivs = w.ivs[:i0]
+	}
+	w.doNs = doNs0
+	w.addScope([]ival{{s, s + ve}}, ve)
+	return total, nil
 }
 
 func latest(a, b time.Time) time.Time {
@@ -1004,10 +1141,11 @@ func endsLoop(n *node, err error) bool {
 
 // pacedStep runs one paced operation c on w: it waits for the next slot,
 // hands the virtual queueing delay to c's latency sample when timed, runs c,
-// and advances w's virtual timeline by c's span minus framework work.
-func (r *run) pacedStep(ctx context.Context, c *node, w *worker, record bool, lat *stats.Histogram,
+// and advances w's virtual timeline by c's measured time, which starts at its
+// first Do's start reading.
+func (r *run) pacedStep(ctx context.Context, c *node, w *worker, record bool, lat *stats.Samples,
 	deadline time.Time, pace *pacer) (outcome, error) {
-	at, wake, err := pace.wait(ctx, w, deadline)
+	at, err := pace.wait(ctx, w, deadline)
 	if err != nil {
 		if errors.Is(err, errPastDeadline) || errors.Is(err, errStopped) {
 			return outcome{}, err
@@ -1018,19 +1156,18 @@ func (r *run) pacedStep(ctx context.Context, c *node, w *worker, record bool, la
 	if lat != nil {
 		w.lat, w.latDelay = lat, vStart.Sub(at).Nanoseconds()
 	}
-	ov0 := w.ovNs
+	d0 := w.doNs
 	o, err := r.exec(ctx, c, w, record, deadline)
 	w.lat = nil
 	if err != nil {
 		return outcome{}, err
 	}
-	span := time.Since(wake).Nanoseconds() - (w.ovNs - ov0)
-	w.vEnd = vStart.Add(time.Duration(span))
+	w.vEnd = vStart.Add(time.Duration(w.doNs - d0))
 	pace.done.Add(1)
 	return o, nil
 }
 
-func (r *run) loop(ctx context.Context, n *node, w *worker, childRecord bool, lat *stats.Histogram,
+func (r *run) loop(ctx context.Context, n *node, w *worker, childRecord bool, lat *stats.Samples,
 	deadline time.Time, pace *pacer, g *bgGroup) (outcome, error) {
 	var total outcome
 	reps := r.repetitions(n)
@@ -1052,7 +1189,7 @@ func (r *run) loop(ctx context.Context, n *node, w *worker, childRecord bool, la
 				g.start(r, c, w, childRecord)
 				continue
 			}
-			var hist *stats.Histogram
+			var hist *stats.Samples
 			if lat != nil && i%every == phase && c.counted() {
 				hist = lat
 			}
@@ -1098,29 +1235,30 @@ func (p *pacer) slot(k int64) time.Time {
 // slotEnd is the end of the last slot used by a completed operation.
 func (p *pacer) slotEnd() time.Time { return p.slot(p.done.Load()) }
 
-// wait takes the next slot and blocks until its start (until). It returns the slot's start
-// and the time the wait returned, and records the start's lateness on w. It
-// returns errPastDeadline when the slot starts at or after deadline, and
-// errStopped or ctx.Err() when ctx ends first.
-func (p *pacer) wait(ctx context.Context, w *worker, deadline time.Time) (at, wake time.Time, err error) {
+// wait takes the next slot and blocks until its start (until). It returns the
+// slot's start and records the start's lateness on w: a start later than the
+// slack counts as late. It returns errPastDeadline when the slot starts at or
+// after deadline, and errStopped or ctx.Err() when ctx ends first.
+func (p *pacer) wait(ctx context.Context, w *worker, deadline time.Time) (time.Time, error) {
 	k := p.next.Add(1) - 1
-	at = p.slot(k)
+	at := p.slot(k)
 	if !deadline.IsZero() && !at.Before(deadline) {
-		return at, at, errPastDeadline
+		return at, errPastDeadline
 	}
-	now := time.Now()
 	w.pace.starts++
-	if !now.Before(at) {
-		return at, now, nil // behind schedule: the delay is the system's, not the timer's
+	if !time.Now().Before(at) {
+		return at, nil // behind schedule: the delay is the system's, not the timer's
 	}
 	if err := p.until(ctx, w, at); err != nil {
-		return at, at, err
+		return at, err
 	}
-	wake = time.Now()
-	late := wake.Sub(at).Nanoseconds()
+	late := time.Since(at).Nanoseconds()
 	w.pace.lateSum += late
 	w.pace.lateMax = max(w.pace.lateMax, late)
-	return at, wake, nil
+	if late > p.slack().Nanoseconds() {
+		w.pace.lateStarts++
+	}
+	return at, nil
 }
 
 // until blocks w until t: a timer sleeps until the pacer's slack before t,
@@ -1128,7 +1266,6 @@ func (p *pacer) wait(ctx context.Context, w *worker, deadline time.Time) (at, wa
 func (p *pacer) until(ctx context.Context, w *worker, t time.Time) error {
 	if d := time.Until(t) - p.slack(); d > 0 {
 		if w.timer == nil {
-			w.taint++ // allocated inside a measured window
 			w.timer = time.NewTimer(d)
 		} else {
 			w.timer.Reset(d)
@@ -1149,12 +1286,16 @@ func (p *pacer) until(ctx context.Context, w *worker, t time.Time) error {
 	return nil
 }
 
-// slack is the polled part of a wait: a tenth of the step, at most maxSlack,
-// so polling costs at most a tenth of one processor per paced sequence
-// whatever its rate, while absorbing the timer's oversleep (up to about a
-// millisecond on macOS under load).
-func (p *pacer) slack() time.Duration {
-	return min(time.Duration(p.stepNs/10), maxSlack)
+// slack is the polled part of a wait (pacerSlack).
+func (p *pacer) slack() time.Duration { return pacerSlack(p.stepNs) }
+
+// pacerSlack is the polled part of a wait of a pacer of step stepNs: a tenth
+// of the step, at most maxSlack, so polling costs at most a tenth of one
+// processor per paced sequence whatever its rate, while absorbing the
+// timer's oversleep (up to about a millisecond on macOS under load). A start
+// later than its slot by more than the slack did not hold the schedule.
+func pacerSlack(stepNs float64) time.Duration {
+	return min(time.Duration(stepNs/10), maxSlack)
 }
 
 // bgGroup owns the background items started by one sequence execution. Its
@@ -1190,39 +1331,38 @@ func (g *bgGroup) fail(err error) {
 }
 
 // start runs item c in the background on a worker of its own that keeps the
-// identity of the starting worker w. The setup is a bracket of w; the item's
-// goroutine waits behind a release channel until the bracket is closed, so
-// the bracket's allocation reading is exact.
+// identity of the starting worker w and tracks its measured intervals for the
+// sequence's union.
 func (g *bgGroup) start(r *run, c *node, w *worker, record bool) {
-	b := r.open(w, true)
 	bw := r.newWorker(w.w, w.parent, c)
+	bw.track = true
+	if k := r.spansOf(c); k > 0 {
+		bw.ivs = make([]ival, 0, min(k, maxPrealloc))
+	}
 	recs, lats := r.counts(c, record)
 	if recs > 0 {
 		bw.pend = make([]pending, 0, recs)
 	}
 	if lats > 0 {
-		bw.pendLat = make([]stats.Histogram, 0, lats)
+		bw.pendLat = make([]stats.Samples, 0, lats)
 	}
 	bw.reserved = w.reserved && recs >= 0
 	if !bw.reserved && recs > 0 {
 		if err := r.reserve(recs, c.path); err != nil {
-			r.close(w, &b)
 			g.fail(err)
 			return
 		}
 		bw.reserved = true
 	}
 	if err := r.instantiate(c, bw); err != nil {
-		r.close(w, &b)
 		g.fail(err)
 		return
 	}
 	g.workers = append(g.workers, bw)
-	release := make(chan struct{})
+	w.bgRunning++
 	g.wg.Add(1)
 	go func() {
 		defer g.wg.Done()
-		<-release
 		o, err := r.exec(g.bgCtx, c, bw, record, time.Time{})
 		switch {
 		case err == nil:
@@ -1234,9 +1374,6 @@ func (g *bgGroup) start(r *run, c *node, w *worker, record bool) {
 			g.fail(err)
 		}
 	}()
-	r.close(w, &b)
-	w.bgRunning++
-	close(release)
 }
 
 // stop stops and joins every item, hands their records over to w, and
@@ -1246,14 +1383,12 @@ func (g *bgGroup) stop(r *run, w *worker) (outcome, error) {
 	g.wg.Wait()
 	g.fgCancel(nil)
 	w.bgRunning -= len(g.workers)
-	b := r.open(w, true)
 	var err error
 	for _, bw := range g.workers {
 		if err == nil {
 			err = r.handOver(w, bw)
 		}
 	}
-	r.close(w, &b)
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.total, errors.Join(g.err, err)
@@ -1261,8 +1396,7 @@ func (g *bgGroup) stop(r *run, w *worker) (outcome, error) {
 
 // workerOut is what one parallel worker produced.
 type workerOut struct {
-	o   outcome
-	fin time.Time
+	o outcome
 }
 
 // parFirst keeps the first failure of a parallel block.
@@ -1272,8 +1406,10 @@ type parFirst struct {
 }
 
 // execPar runs the parallel block n: reps×k workers behind a start barrier,
-// joined before it returns. Their setup is a bracket of w, closed while every
-// worker is parked at the barrier.
+// joined before it returns. Its elapsed time is the length of the union of
+// every worker's measured intervals, each read on the worker's own clock
+// after the release, so worker creation, the barrier, goroutine wake-up and
+// every Setup and Teardown are excluded.
 func (r *run) execPar(ctx context.Context, n *node, w *worker, record bool, notAfter time.Time) (outcome, error) {
 	h, delay := w.takeLat()
 	if err := r.cancelled(ctx, n); err != nil {
@@ -1282,7 +1418,6 @@ func (r *run) execPar(ctx context.Context, n *node, w *worker, record bool, notA
 	if !notAfter.IsZero() && !time.Now().Before(notAfter) {
 		return outcome{}, errPastDeadline
 	}
-	pre := r.open(w, true)
 	k := int64(len(n.children))
 	reps := r.repetitions(n)
 	if reps < 0 { // RepeatFor: one worker per child, each until the deadline
@@ -1292,12 +1427,9 @@ func (r *run) execPar(ctx context.Context, n *node, w *worker, record bool, notA
 	childRecord := record && !n.noChild
 	every := r.every.Load()
 	ownLat := record && n.noChild
-	var lat *stats.Histogram
+	var lat *stats.Samples
 	if ownLat {
-		if w.latBuf == nil {
-			w.latBuf = new(stats.Histogram)
-		}
-		lat = w.latBuf
+		lat = w.latSet(0)
 	}
 
 	pctx, cancel := context.WithCancelCause(ctx)
@@ -1321,29 +1453,9 @@ func (r *run) execPar(ctx context.Context, n *node, w *worker, record bool, notA
 		}
 		reserved = true
 	}
-	ws := make([]*worker, width)
-	for i := range ws {
-		c := n.children[int64(i)%k]
-		cw := r.newWorker(Worker{Index: i, Width: width}, w.parent, c)
-		if n.stepNs > 0 && cw.timer == nil {
-			cw.timer = time.NewTimer(time.Hour)
-			cw.timer.Stop()
-		}
-		recs, lats := r.counts(c, childRecord)
-		if recs > 0 {
-			cw.pend = make([]pending, 0, recs)
-		}
-		if lats > 0 {
-			cw.pendLat = make([]stats.Histogram, 0, lats)
-		}
-		if ownLat || lats != 0 {
-			cw.latBuf = new(stats.Histogram)
-		}
-		cw.reserved = reserved
-		if err := r.instantiate(c, cw); err != nil {
-			return outcome{}, err
-		}
-		ws[i] = cw
+	ws, err := r.parWorkers(n, w, width, childRecord, ownLat, reserved)
+	if err != nil {
+		return outcome{}, err
 	}
 	outs := make([]workerOut, width)
 	var first parFirst
@@ -1361,13 +1473,12 @@ func (r *run) execPar(ctx context.Context, n *node, w *worker, record bool, notA
 			defer wg.Done()
 			ready.Done()
 			<-start // release every worker at once: a staggered start hides contention
-			var wl *stats.Histogram
+			var wl *stats.Samples
 			if ownLat {
 				wl = cw.latBuf
 				wl.Reset()
 			}
 			o, err := r.runWorker(pctx, n.children[int64(i)%k], cw, childRecord, wl, every, deadline, pace)
-			outs[i].fin = time.Now()
 			outs[i].o = o
 			if err != nil {
 				first.once.Do(func() { first.err = err })
@@ -1376,7 +1487,7 @@ func (r *run) execPar(ctx context.Context, n *node, w *worker, record bool, notA
 		}(i, cw)
 	}
 	ready.Wait()
-	m, ok := r.begin(w, record, notAfter, pre)
+	m, ok := r.admit(w, record, notAfter)
 	if ok {
 		if n.dur > 0 {
 			deadline = m.t0.Add(n.dur)
@@ -1395,7 +1506,6 @@ func (r *run) execPar(ctx context.Context, n *node, w *worker, record bool, notA
 	}
 	close(start)
 	wg.Wait()
-	t1 := time.Now()
 	if !ok {
 		return outcome{}, errPastDeadline
 	}
@@ -1406,36 +1516,36 @@ func (r *run) execPar(ctx context.Context, n *node, w *worker, record bool, notA
 		return outcome{}, err
 	}
 
-	// The block's time is its longest worker timeline, each worker's
-	// framework work removed; a paced block uses its virtual timeline.
-	var elapsed int64
-	var vEnd time.Time
 	var total outcome
+	var vEnd time.Time
 	if pace != nil {
 		w.pace.lateMax = 0 // PaceLateMaxNs is this execution's own maximum
 		defer func() { w.pace.lateMax = max(w.pace.lateMax, m.pace0.lateMax) }()
 	}
-	for i, cw := range ws {
-		elapsed = max(elapsed, outs[i].fin.Sub(m.t0).Nanoseconds()-cw.ovNs)
-		vEnd = latest(vEnd, cw.vEnd)
-		w.taint += cw.taint
-		w.pace.add(cw.pace)
-		total.count += outs[i].o.count
-		total.expected += outs[i].o.expected
-		total.background += outs[i].o.background
-		total.digest = total.digest*0x100000001b3 + mix64(outs[i].o.digest)
+	nIv := 0
+	for _, cw := range ws {
+		nIv += len(cw.ivs)
 	}
+	all := make([]ival, 0, nIv)
+	for i, cw := range ws {
+		all = append(all, cw.ivs...)
+		vEnd = latest(vEnd, cw.vEnd)
+		w.pace.add(cw.pace)
+		total.foldWorker(outs[i].o)
+	}
+	set, elapsed := mergeSpans(all)
 	if pace != nil {
-		elapsed = latest(vEnd, pace.slotEnd()).Sub(m.t0).Nanoseconds()
+		// A paced block's time is its workers' virtual timeline, measured to
+		// the latest virtual end (never closed at the schedule's end).
+		elapsed = vEnd.Sub(m.t0).Nanoseconds()
+		s := m.t0.Sub(r.start).Nanoseconds()
+		set = []ival{{s, s + elapsed}}
 	}
 	if n.disabled {
 		total.count = 0
 	}
-	post, s1 := r.endReading(w, &m, t1)
-	if !post.exact && w.main {
-		w.taint++ // the hand-over below may allocate in the sink
-	}
-	var err error
+	w.taint++ // its workers allocated concurrently: no exact allocation figure
+	w.addScope(set, elapsed)
 	for _, cw := range ws {
 		if err == nil {
 			err = r.handOver(w, cw)
@@ -1448,11 +1558,12 @@ func (r *run) execPar(ctx context.Context, n *node, w *worker, record bool, notA
 		}
 	}
 	if err == nil && record {
-		rec := r.record(n, w, &m, &post, s1, elapsed, total, lat)
-		err = r.emitIn(w, n, &post, &rec)
+		rec := r.seqRecord(n, w, &m, total, elapsed, 0, set, lat)
+		if pace != nil {
+			setPace(&rec, w, &m, pace.slack())
+		}
+		err = r.out(w, n, &rec)
 	}
-	settle(w, &m, t1, elapsed)
-	r.close(w, &post)
 	if h != nil {
 		h.Record(delay + elapsed)
 	}
@@ -1462,14 +1573,61 @@ func (r *run) execPar(ctx context.Context, n *node, w *worker, record bool, notA
 	return total, nil
 }
 
+// parWorkers creates the width workers of the parallel block n started by
+// w, each with its task instances and buffers sized before the release.
+func (r *run) parWorkers(n *node, w *worker, width int, childRecord, ownLat, reserved bool) ([]*worker, error) {
+	k := int64(len(n.children))
+	ws := make([]*worker, width)
+	for i := range ws {
+		c := n.children[int64(i)%k]
+		cw := r.newWorker(Worker{Index: i, Width: width}, w.parent, c)
+		cw.track = true
+		if d := r.spansOf(c); d > 0 {
+			cw.ivs = make([]ival, 0, min(d, maxPrealloc))
+		}
+		if n.stepNs > 0 && cw.timer == nil {
+			cw.timer = time.NewTimer(time.Hour)
+			cw.timer.Stop()
+		}
+		recs, lats := r.counts(c, childRecord)
+		if recs > 0 {
+			cw.pend = make([]pending, 0, recs)
+		}
+		if lats > 0 {
+			cw.pendLat = make([]stats.Samples, 0, lats)
+		}
+		if ownLat || lats != 0 {
+			cw.latBuf = new(stats.Samples)
+			if ownLat && n.dur == 0 {
+				cw.latBuf.Grow(1)
+			}
+		}
+		cw.reserved = reserved
+		if err := r.instantiate(c, cw); err != nil {
+			return nil, err
+		}
+		ws[i] = cw
+	}
+	return ws, nil
+}
+
+// foldWorker adds a parallel worker's outcome to o: counts are summed, the
+// digest folded in worker order.
+func (o *outcome) foldWorker(c outcome) {
+	o.count += c.count
+	o.expected += c.expected
+	o.background += c.background
+	o.digest = o.digest*0x100000001b3 + mix64(c.digest)
+}
+
 // runWorker runs child c on cw: once, or repeatedly until deadline when the
 // block is timed, each start paced when the block is paced.
-func (r *run) runWorker(ctx context.Context, c *node, cw *worker, record bool, lat *stats.Histogram,
+func (r *run) runWorker(ctx context.Context, c *node, cw *worker, record bool, lat *stats.Samples,
 	every int64, deadline time.Time, pace *pacer) (outcome, error) {
 	var total outcome
 	phase := int64(cw.w.Index) % every
 	for i := int64(0); ; i++ {
-		var hist *stats.Histogram
+		var hist *stats.Samples
 		if lat != nil && i%every == phase {
 			hist = lat
 		}
