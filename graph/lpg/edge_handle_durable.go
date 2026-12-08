@@ -379,8 +379,12 @@ func (g *Graph[N, W]) EdgeLabelsByHandleIDAsOf(srcID, dstID graph.NodeID, handle
 	}
 	k := edgeKey{src: srcID, dst: dstID}
 	sh := g.edgeHandleLabelShardFor(k)
-	sh.mu.Lock()
-	defer sh.mu.Unlock()
+	// Shared, not exclusive: nothing below mutates the shard, and the CSR
+	// column build calls this once per edge from many goroutines at once, so an
+	// exclusive lock convoyed every concurrent builder on the shard of each src
+	// it walked (rmp #3292: 97% of mutex delay at 64 workers).
+	sh.mu.RLock()
+	defer sh.mu.RUnlock()
 	// The lookup is INLINE rather than through handleLabelBagAsOf, and that is
 	// measured, not stylistic: each extra call frame returning a 40-byte bag
 	// cost 3.6 ns on BenchmarkEdgeSideRead_LabelsByHandle, a tenth of the whole
