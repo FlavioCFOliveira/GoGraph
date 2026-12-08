@@ -51,11 +51,14 @@ func Wrap(reg *perf.Registry, wrap func(tt *perf.TaskType, t perf.Task) perf.Tas
 	return out, nil
 }
 
-// Forward is a perf.Task, perf.WorkerSetup and perf.Verifier that forwards to
-// Inner with the engine's semantics: SetupWorker calls the inner
+// Forward is a perf.Task, perf.WorkerSetup and perf.CountingVerifier that
+// forwards to Inner with the engine's semantics: SetupWorker calls the inner
 // SetupWorker when Inner has one and its Setup otherwise; Verify calls the
-// inner Verify when Inner has one and keeps Do's digest otherwise. Embed it to
-// observe a task without changing what it does.
+// inner Verify when Inner has one and keeps Do's digest otherwise;
+// VerifyCount calls the inner VerifyCount when Inner has one and otherwise
+// keeps Do's count with Verify's digest. Embed it to observe a task without
+// changing what it does; a wrapper that overrides Verify must override
+// VerifyCount too, because the engine calls VerifyCount.
 //
 // Concurrency: as for perf.Task.
 type Forward struct {
@@ -63,8 +66,8 @@ type Forward struct {
 }
 
 var (
-	_ perf.WorkerSetup = Forward{}
-	_ perf.Verifier    = Forward{}
+	_ perf.WorkerSetup      = Forward{}
+	_ perf.CountingVerifier = Forward{}
 )
 
 // Setup implements perf.Task.
@@ -91,19 +94,31 @@ func (f Forward) Verify(ctx context.Context, rc *perf.RunContext, w perf.Worker,
 	return res.Digest, nil
 }
 
+// VerifyCount implements perf.CountingVerifier.
+func (f Forward) VerifyCount(ctx context.Context, rc *perf.RunContext, w perf.Worker, res perf.Result) (int64, uint64, error) {
+	if cv, ok := f.Inner.(perf.CountingVerifier); ok {
+		return cv.VerifyCount(ctx, rc, w, res)
+	}
+	d, err := f.Verify(ctx, rc, w, res)
+	return res.Count, d, err
+}
+
 // Teardown implements perf.Task.
 func (f Forward) Teardown(ctx context.Context, rc *perf.RunContext, res perf.Result) error {
 	return f.Inner.Teardown(ctx, rc, res)
 }
 
-// Digests are the digests one task type's executions produced: Do is what
-// each measured Do returned, Verify what the unmeasured Verify supplied (the
-// recorded digest), in execution order per worker.
+// Digests are the digests and counts one task type's executions produced: Do
+// is the digest each measured Do returned, Verify what the unmeasured Verify
+// supplied (the recorded digest); DoCount is the count each Do returned,
+// Count the recorded count (perf.CountingVerifier's, else Do's), in
+// execution order per worker.
 //
 // Digests is plain data once Spy's run has ended, then safe for concurrent
 // reads; it must not be read while that run is in progress.
 type Digests struct {
-	Do, Verify []uint64
+	Do, Verify     []uint64
+	DoCount, Count []int64
 }
 
 // Spied collects, per task type name, the digests of every execution of a
@@ -120,7 +135,7 @@ func (s *Spied) Of(name string) *Digests {
 	return s.m[name]
 }
 
-func (s *Spied) add(name string, do, verify uint64) {
+func (s *Spied) add(name string, do, verify uint64, doCount, count int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	d := s.m[name]
@@ -129,10 +144,12 @@ func (s *Spied) add(name string, do, verify uint64) {
 		s.m[name] = d
 	}
 	d.Do, d.Verify = append(d.Do, do), append(d.Verify, verify)
+	d.DoCount, d.Count = append(d.DoCount, doCount), append(d.Count, count)
 }
 
 // Spy returns a registry equal to reg whose tasks record, per execution, the
-// digest Do returned and the digest Verify supplied (Wrap with Forward).
+// digest and count Do returned and the digest and count Verify supplied (Wrap
+// with Forward).
 func Spy(reg *perf.Registry) (*perf.Registry, *Spied, error) {
 	s := &Spied{m: make(map[string]*Digests)}
 	out, err := Wrap(reg, func(tt *perf.TaskType, t perf.Task) perf.Task {
@@ -145,21 +162,21 @@ type spyTask struct {
 	Forward
 	name string
 	s    *Spied
-	do   uint64
+	do   perf.Result
 }
 
 func (t *spyTask) Do(ctx context.Context, rc *perf.RunContext, w perf.Worker) (perf.Result, error) {
 	res, err := t.Inner.Do(ctx, rc, w)
-	t.do = res.Digest
+	t.do = res
 	return res, err
 }
 
-func (t *spyTask) Verify(ctx context.Context, rc *perf.RunContext, w perf.Worker, res perf.Result) (uint64, error) {
-	d, err := t.Forward.Verify(ctx, rc, w, res)
+func (t *spyTask) VerifyCount(ctx context.Context, rc *perf.RunContext, w perf.Worker, res perf.Result) (int64, uint64, error) {
+	c, d, err := t.Forward.VerifyCount(ctx, rc, w, res)
 	if err == nil {
-		t.s.add(t.name, t.do, d)
+		t.s.add(t.name, t.do.Digest, d, t.do.Count, c)
 	}
-	return d, err
+	return c, d, err
 }
 
 // RunRegistry runs script as gograph-bench run does, in-process, but bound to

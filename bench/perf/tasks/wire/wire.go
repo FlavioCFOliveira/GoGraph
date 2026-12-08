@@ -437,7 +437,12 @@ func encodeAll(enc *packstream.Encoder, vals []packstream.Value) error {
 }
 
 func decodeAll(data []byte, out []packstream.Value) error {
-	dec := packstream.NewDecoder(bytes.NewReader(data))
+	return readAll(packstream.NewDecoder(bytes.NewReader(data)), out)
+}
+
+// readAll decodes len(out) values from dec into out: the measured decode,
+// over a decoder built before the clock starts.
+func readAll(dec *packstream.Decoder, out []packstream.Value) error {
 	for i := range out {
 		v, err := dec.ReadValue()
 		if err != nil {
@@ -515,7 +520,12 @@ func encodeChunks(w io.Writer, msgs [][]byte) error {
 }
 
 func dechunk(stream []byte, out [][]byte) error {
-	cr := proto.NewChunkedReaderWithLimit(bytes.NewReader(stream), proto.DefaultMaxMessageBytes)
+	return readChunks(proto.NewChunkedReaderWithLimit(bytes.NewReader(stream), proto.DefaultMaxMessageBytes), out)
+}
+
+// readChunks reads len(out) messages from cr into out: the measured
+// dechunking, over a reader built before the clock starts.
+func readChunks(cr *proto.ChunkedReader, out [][]byte) error {
 	for i := range out {
 		msg, err := cr.ReadMessage()
 		if err != nil {
@@ -905,9 +915,11 @@ func RegisterWith(reg *perf.Registry, k Keys) error {
 					out []packstream.Value
 				)
 				return &task{
-					setup: func(_ context.Context, rc *perf.RunContext) error { return loadCorpus(rc, &c, v[0]) },
+					setup: func(_ context.Context, rc *perf.RunContext) error {
+						buf.Reset() // emptied before the clock starts
+						return loadCorpus(rc, &c, v[0])
+					},
 					do: func(context.Context, *perf.RunContext, perf.Worker) (perf.Result, error) {
-						buf.Reset()
 						if err := encodeAll(enc, c.vals); err != nil {
 							return perf.Result{}, err
 						}
@@ -934,10 +946,14 @@ func RegisterWith(reg *perf.Registry, k Keys) error {
 					c    corpus
 					data []byte
 					out  []packstream.Value
+					dec  *packstream.Decoder
 				)
+				// Setup builds the decoder over the encoded corpus; Do is the
+				// decode alone.
 				return &task{
 					setup: func(_ context.Context, rc *perf.RunContext) error {
 						if data != nil {
+							dec = packstream.NewDecoder(bytes.NewReader(data))
 							return nil
 						}
 						if err := loadCorpus(rc, &c, v[0]); err != nil {
@@ -948,10 +964,11 @@ func RegisterWith(reg *perf.Registry, k Keys) error {
 							return err
 						}
 						data, out = buf.Bytes(), make([]packstream.Value, len(c.vals))
+						dec = packstream.NewDecoder(bytes.NewReader(data))
 						return nil
 					},
 					do: func(context.Context, *perf.RunContext, perf.Worker) (perf.Result, error) {
-						if err := decodeAll(data, out); err != nil {
+						if err := readAll(dec, out); err != nil {
 							return perf.Result{}, err
 						}
 						return perf.Result{Count: int64(len(out)), Digest: c.sum}, nil
@@ -975,9 +992,11 @@ func RegisterWith(reg *perf.Registry, k Keys) error {
 				)
 				cw.SetAutoFlush(false)
 				return &task{
-					setup: func(_ context.Context, rc *perf.RunContext) error { return loadMessages(rc, &m, v[0], v[1]) },
+					setup: func(_ context.Context, rc *perf.RunContext) error {
+						buf.Reset() // emptied before the clock starts
+						return loadMessages(rc, &m, v[0], v[1])
+					},
 					do: func(context.Context, *perf.RunContext, perf.Worker) (perf.Result, error) {
-						buf.Reset()
 						for _, msg := range m.msgs {
 							if err := cw.WriteMessage(msg); err != nil {
 								return perf.Result{}, err
@@ -1009,10 +1028,17 @@ func RegisterWith(reg *perf.Registry, k Keys) error {
 					m      messages
 					stream []byte
 					got    [][]byte
+					cr     *proto.ChunkedReader
 				)
+				// Setup builds the chunked reader over the stream; Do is the
+				// dechunking alone.
+				newReader := func() {
+					cr = proto.NewChunkedReaderWithLimit(bytes.NewReader(stream), proto.DefaultMaxMessageBytes)
+				}
 				return &task{
 					setup: func(_ context.Context, rc *perf.RunContext) error {
 						if stream != nil {
+							newReader()
 							return nil
 						}
 						if err := loadMessages(rc, &m, v[0], v[1]); err != nil {
@@ -1023,10 +1049,11 @@ func RegisterWith(reg *perf.Registry, k Keys) error {
 							return err
 						}
 						stream, got = buf.Bytes(), make([][]byte, len(m.msgs))
+						newReader()
 						return nil
 					},
 					do: func(context.Context, *perf.RunContext, perf.Worker) (perf.Result, error) {
-						if err := dechunk(stream, got); err != nil {
+						if err := readChunks(cr, got); err != nil {
 							return perf.Result{}, err
 						}
 						return perf.Result{Count: int64(len(got)), Digest: m.sum}, nil

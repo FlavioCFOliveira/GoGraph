@@ -2,6 +2,7 @@ package perf
 
 import (
 	"context"
+	"errors"
 	"runtime"
 	"runtime/debug"
 	"strings"
@@ -48,6 +49,28 @@ type verifying struct{ oracle }
 
 func (v *verifying) Verify(context.Context, *RunContext, Worker, Result) (uint64, error) {
 	return v.verify(), nil
+}
+
+// counting is an oracle that implements CountingVerifier: Do returns count 0
+// and VerifyCount supplies the count the oracle's v parameter names; td
+// records the Result Teardown received.
+type counting struct {
+	oracle
+	n  int64
+	td *Result
+}
+
+func (c *counting) Verify(context.Context, *RunContext, Worker, Result) (uint64, error) {
+	return 0, errors.New("counting: Verify called instead of VerifyCount")
+}
+
+func (c *counting) VerifyCount(_ context.Context, _ *RunContext, _ Worker, res Result) (int64, uint64, error) {
+	return c.n, res.Digest + uint64(c.n), nil
+}
+
+func (c *counting) Teardown(_ context.Context, _ *RunContext, res Result) error {
+	*c.td = res
+	return nil
 }
 
 func oracleRun(t *testing.T, src string) []Record {
@@ -102,6 +125,9 @@ func oracleRun(t *testing.T, src string) []Record {
 			alloc(64 << 10)
 			return 42
 		}}}
+	})
+	mk("Counted", func(v int64) Task {
+		return &counting{oracle: oracle{do: func(Worker) Result { return Result{Digest: 1} }}, n: v, td: &countedTeardown}
 	})
 	s, err := script.Parse("oracle.bench", strings.NewReader(src))
 	if err != nil {
@@ -367,5 +393,31 @@ func TestVerifyIsNotMeasured(t *testing.T) { //nolint:paralleltest // exact proc
 	}
 	if s.WindowNs < 4*2*limit { // four 2 ms Verify calls lie between the first and the last Do
 		t.Fatalf("S window %v: Verify did not run between the Dos", time.Duration(s.WindowNs))
+	}
+}
+
+// countedTeardown is the last Result a Counted oracle's Teardown received.
+var countedTeardown Result
+
+// TestCountingVerifierSetsTheCount covers the CountingVerifier hook (rmp
+// #3285): a Do that returns count 0 records the count VerifyCount supplies,
+// on its own record, in the enclosing sequence's sum and in the Result passed
+// to Teardown, with VerifyCount's digest; a disabled item ("-") still records
+// count 0. Before the hook the record kept Do's count 0.
+func TestCountingVerifierSetsTheCount(t *testing.T) { //nolint:paralleltest // countedTeardown is shared by the oracle
+	recs := oracleRun(t, "---\n{ \"S\" Counted(v: 3) } : 4\n{ \"D\" -Counted(v: 5) } : 2\n")
+	for _, r := range named(recs, "Counted(v: 3)") {
+		if r.Count != 3 || r.Digest != 4 {
+			t.Fatalf("Counted: count %d digest %d, want 3 and 4", r.Count, r.Digest)
+		}
+	}
+	if s := single(t, recs, "S"); s.Count != 12 || s.Digest != 16 {
+		t.Fatalf("S: count %d digest %d, want 12 and 16", s.Count, s.Digest)
+	}
+	if d := single(t, recs, "D"); d.Count != 0 || d.Digest != 12 {
+		t.Fatalf("D: count %d digest %d, want 0 and 12", d.Count, d.Digest)
+	}
+	if countedTeardown.Count != 5 || countedTeardown.Digest != 6 {
+		t.Fatalf("Teardown received %+v, want count 5 and digest 6", countedTeardown)
 	}
 }

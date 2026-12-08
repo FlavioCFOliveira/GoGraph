@@ -32,12 +32,23 @@ var verifiedOutsideDo = []string{
 	"CypherQuery", "CypherQueryCold", "CypherExplain", "CypherProfile", "CypherFunction", "CypherProcedure", "FluentQuery",
 	// graphcore
 	"AdjAddEdges",
+	// rmp #3285: digests that read O(1) of the output, moved out of Do too
+	"BiBFS", "BidirectionalDijkstra", "AStar", "PrimMST",
+	"MaxFlow", "EdmondsKarp", "PushRelabelMaxFlow", "MinCostMaxFlow",
+	"BulkLoad", "CSRFileOpen", "IndexBuild", "IndexedWrite",
+	"AdjNeighbours", "UnionFind", "GenerationOpen", "GenerationAcquire",
 }
 
-// TestDigestsAreComputedOutsideDo (rmp #3277 F5): over the shipped scripts at
-// scale tiny with one worker, every execution of every task type in
+// countedOutsideDo are the task types whose work count is derived from their
+// output by a scan (rmp #3285): their Do returns count 0 and VerifyCount
+// (perf.CountingVerifier) supplies the recorded count.
+var countedOutsideDo = []string{"Dijkstra", "BellmanFord", "PrimMST"}
+
+// TestDigestsAreComputedOutsideDo (rmp #3277 F5, #3285): over the shipped
+// scripts at scale tiny with one worker, every execution of every task type in
 // verifiedOutsideDo returns digest 0 from its measured Do, and its Verify
-// supplies a digest; CSRFileScan's Do returns its one-add-per-element
+// supplies a digest; every execution of every task type in countedOutsideDo
+// returns count 0 from Do and records a positive count from VerifyCount; CSRFileScan's Do returns its one-add-per-element
 // consumer sum and Verify the full digest. Before, each computed its digest
 // inside Do, so its Do digest was the recorded one.
 func TestDigestsAreComputedOutsideDo(t *testing.T) {
@@ -68,6 +79,19 @@ func TestDigestsAreComputedOutsideDo(t *testing.T) {
 		}
 		if !slices.ContainsFunc(d.Verify, func(x uint64) bool { return x != 0 }) {
 			t.Errorf("%s: Verify supplied no digest in %d executions", name, len(d.Verify))
+		}
+	}
+	for _, name := range countedOutsideDo {
+		d := spied.Of(name)
+		if d == nil {
+			t.Errorf("%s: no execution in the scripts run", name)
+			continue
+		}
+		if i := slices.IndexFunc(d.DoCount, func(c int64) bool { return c != 0 }); i >= 0 {
+			t.Errorf("%s: execution %d of %d returned count %d from Do; the count belongs in VerifyCount", name, i, len(d.DoCount), d.DoCount[i])
+		}
+		if i := slices.IndexFunc(d.Count, func(c int64) bool { return c < 1 }); i >= 0 {
+			t.Errorf("%s: execution %d of %d recorded count %d; VerifyCount must count at least the source", name, i, len(d.Count), d.Count[i])
 		}
 	}
 	d := spied.Of("CSRFileScan")

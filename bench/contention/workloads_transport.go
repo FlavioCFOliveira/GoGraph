@@ -527,8 +527,13 @@ func setupTransportArm(kind string, q transportQuery, level int) (Op, func() err
 		}
 		clients = append(clients, c)
 	}
+	pulled := newBoltRecs()
 	op := func(_ context.Context, worker, _ int) (Out, error) {
 		c := clients[worker]
+		slot, err := pulled.get(worker)
+		if err != nil {
+			return Out{}, err
+		}
 		reply, err := c.Run(q.cypher, nil)
 		if err != nil {
 			return Out{}, fmt.Errorf("run: %w", err)
@@ -547,7 +552,8 @@ func setupTransportArm(kind string, q transportQuery, level int) (Op, func() err
 		if len(recs) != q.wantRecords {
 			return Out{}, fmt.Errorf("pull: got %d records, want %d", len(recs), q.wantRecords)
 		}
-		return transportOut(reply, term, recs), nil
+		*slot = recs
+		return transportOut(reply, term, slot), nil
 	}
 	return op, teardown, nil
 }
@@ -574,6 +580,7 @@ func setupTransportArmLazy(
 		errs = append(errs, ts.Close())
 		return errors.Join(errs...)
 	}
+	pulled := newBoltRecs()
 	op := func(ctx context.Context, worker, _ int) (Out, error) {
 		slot, err := clients.get(worker)
 		if err != nil {
@@ -587,6 +594,10 @@ func setupTransportArmLazy(
 			*slot = c
 		}
 		c := *slot
+		rslot, err := pulled.get(worker)
+		if err != nil {
+			return Out{}, err
+		}
 		reply, err := c.Run(q.cypher, nil)
 		if err != nil {
 			return Out{}, fmt.Errorf("run: %w", err)
@@ -601,7 +612,8 @@ func setupTransportArmLazy(
 		if len(recs) != q.wantRecords {
 			return Out{}, fmt.Errorf("pull: got %d records, want %d", len(recs), q.wantRecords)
 		}
-		return transportOut(reply, term, recs), nil
+		*rslot = recs
+		return transportOut(reply, term, rslot), nil
 	}
 	return op, teardown, nil
 }
@@ -730,9 +742,11 @@ func (t *transportServer) Close() error {
 	}
 }
 
-// transportOut is [boltRecords] of recs with the RUN and PULL reply flags.
-func transportOut(reply, term any, recs []*proto.Record) Out {
-	out := boltRecords(recs)
+// transportOut is the record count of the records in slot, with the RUN and
+// PULL reply flags and Ref pointing at slot; [boltResolve] completes it in
+// Check, as for [boltRead].
+func transportOut(reply, term any, slot *[]*proto.Record) Out {
+	out := Out{Key: uint64(len(*slot)), Ref: slot}
 	if _, ok := reply.(*proto.Success); ok {
 		out.Key |= boltRunOK
 	}

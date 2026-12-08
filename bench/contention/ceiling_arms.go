@@ -218,10 +218,15 @@ func fixedCheck[T any](c Check) func(func(int) T) Check {
 	return func(func(int) T) Check { return c }
 }
 
+// The ceiling arms below keep their per-worker inputs (parameter maps, node
+// ids) in the arm's own closure: one table per Workload value, which every
+// replica shares because a worker uses only its own slot.
+
 func cypherWriteMemCeiling() Workload {
+	ps := newIDParams()
 	return ceilingArm("cypher-write-mem", cypherEngineReplica(0), noRelease[*cypher.Engine],
 		func(ctx context.Context, eng *cypher.Engine, worker, iter int) (Out, error) {
-			return cypherCreate(ctx, eng, createID(worker, iter))
+			return cypherCreate(ctx, eng, ps, worker, createID(worker, iter))
 		},
 		fixedCheck[*cypher.Engine](checkCreate))
 }
@@ -235,8 +240,11 @@ func cypherReadLabelSmallCeiling() Workload {
 }
 
 func cypherMixedRWCeiling() Workload {
+	ps := newIDParams()
 	return ceilingArm("cypher-mixed-rw", cypherEngineReplica(mixedLabelNodes), noRelease[*cypher.Engine],
-		mixedOp, fixedCheck[*cypher.Engine](checkMixed))
+		func(ctx context.Context, eng *cypher.Engine, worker, iter int) (Out, error) {
+			return mixedOp(ctx, eng, ps, worker, iter)
+		}, fixedCheck[*cypher.Engine](checkMixed))
 }
 
 func mvccSessionWriteCeiling() Workload {
@@ -246,6 +254,7 @@ func mvccSessionWriteCeiling() Workload {
 		eng      *cypher.Engine
 		sessions *perWorker[*cypher.Session]
 	}
+	ps := newIDParams()
 	return ceilingArm("mvcc-session-write",
 		func(_ int, _ string) (*replica, error) {
 			g, err := seedGraph(0)
@@ -256,17 +265,18 @@ func mvccSessionWriteCeiling() Workload {
 		},
 		noRelease[*replica],
 		func(ctx context.Context, r *replica, worker, iter int) (Out, error) {
-			return sessionCreate(ctx, r.eng, r.sessions, worker, iter)
+			return sessionCreate(ctx, r.eng, r.sessions, ps, worker, iter)
 		},
 		fixedCheck[*replica](checkCreate))
 }
 
 func lpgNeighboursReadCeiling() Workload {
+	ids := lpgNeighbourIDs()
 	return ceilingArm("lpg-neighbours-read",
 		func(_ int, _ string) (*lpg.Graph[string, float64], error) { return seedGraph(lpgNeighboursNodes) },
 		noRelease[*lpg.Graph[string, float64]],
 		func(_ context.Context, g *lpg.Graph[string, float64], worker, iter int) (Out, error) {
-			return lpgNeighboursOp(g, worker, iter)
+			return lpgNeighboursOp(g, ids, worker, iter)
 		},
 		fixedCheck[*lpg.Graph[string, float64]](checkLPGNeighbours))
 }
@@ -415,8 +425,10 @@ func metricsCeiling() Workload {
 	// put an allocation and a format parse in the hot loop and the arm would
 	// then be measuring strconv.
 	suffixes := make([]string, ceilingReplicas())
+	names := make([]metricNames, len(suffixes))
 	for i := range suffixes {
 		suffixes[i] = fmt.Sprintf(".r%d", i)
+		names[i] = newMetricNames(suffixes[i])
 	}
 	return Workload{
 		Name:    base.Name + ceilingSuffix,
@@ -426,7 +438,7 @@ func metricsCeiling() Workload {
 			reg := prometheus.New()
 			metrics.SetBackend(reg)
 			op := func(_ context.Context, worker, iter int) (Out, error) {
-				return metricsOp(suffixes[worker%len(suffixes)], worker, iter), nil
+				return metricsOp(names[worker%len(names)], worker, iter), nil
 			}
 			teardown := func() error {
 				metrics.SetBackend(nil)
@@ -457,6 +469,7 @@ func dstDiskCeiling() Workload {
 		eng *cypher.Engine
 		db  *store.DB
 	}
+	ps := newIDParams()
 	return ceilingArm(dstDiskCleanName,
 		func(i int, _ string) (*replica, error) {
 			g, err := seedGraph(0)
@@ -483,7 +496,7 @@ func dstDiskCeiling() Workload {
 		},
 		func(r *replica) error { return r.db.Close() },
 		func(ctx context.Context, r *replica, worker, iter int) (Out, error) {
-			return cypherCreate(ctx, r.eng, createID(worker, iter))
+			return cypherCreate(ctx, r.eng, ps, worker, createID(worker, iter))
 		},
 		fixedCheck[*replica](checkCreate))
 }

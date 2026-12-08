@@ -261,25 +261,31 @@ func (f *family) graphalyticsGraphTask() *perf.TaskType {
 			if name == "" {
 				name = ds
 			}
-			return &adapter{do: func(_ context.Context, rc *perf.RunContext, _ perf.Worker) (perf.Result, error) {
-				root, err := rc.PropStr(PropGraphalyticsDir)
-				if err != nil {
-					return perf.Result{}, err
-				}
-				fx, err := loadDataset(ds, name, root)
-				if err != nil {
-					return perf.Result{}, err
-				}
-				if err := f.put(rc, fx); err != nil {
-					return perf.Result{}, err
-				}
-				d := fx.ga
-				err = rc.Annotate("quality/graphalytics/"+name, map[string]any{
-					"dataset": ds, "vertices": len(d.ids), "arcs": len(d.g.Src), "live": len(d.g.Live),
-					"directed": d.directed, "weighted": d.weighted, "simple": d.simple, "digest": fmt.Sprint(d.g.Digest),
-				})
-				return perf.Result{Count: int64(len(d.g.Src)), Digest: d.g.Digest}, err
-			}}, nil
+			// Do loads the dataset and registers the fixture; verify annotates
+			// it after the clock stops.
+			var fx *fixture
+			return &adapter{
+				do: func(_ context.Context, rc *perf.RunContext, _ perf.Worker) (perf.Result, error) {
+					root, err := rc.PropStr(PropGraphalyticsDir)
+					if err != nil {
+						return perf.Result{}, err
+					}
+					if fx, err = loadDataset(ds, name, root); err != nil {
+						return perf.Result{}, err
+					}
+					if err := f.put(rc, fx); err != nil {
+						return perf.Result{}, err
+					}
+					return perf.Result{Count: int64(len(fx.ga.g.Src)), Digest: fx.ga.g.Digest}, nil
+				},
+				verify: func(_ context.Context, rc *perf.RunContext, _ perf.Worker, res perf.Result) (uint64, error) {
+					d := fx.ga
+					return res.Digest, rc.Annotate("quality/graphalytics/"+name, map[string]any{
+						"dataset": ds, "vertices": len(d.ids), "arcs": len(d.g.Src), "live": len(d.g.Live),
+						"directed": d.directed, "weighted": d.weighted, "simple": d.simple, "digest": fmt.Sprint(d.g.Digest),
+					})
+				},
+			}, nil
 		},
 	}
 }

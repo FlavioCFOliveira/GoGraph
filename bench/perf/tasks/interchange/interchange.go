@@ -667,17 +667,23 @@ func (f *family) newWrite(name string, c codec) func(perf.Params) (perf.Task, er
 	return func(perf.Params) (perf.Task, error) {
 		var s *state
 		var buf bytes.Buffer
+		var n int64
 		return &task{
+			// Setup empties the buffer and counts the records; Do is the
+			// encode alone.
 			setup: func(_ context.Context, rc *perf.RunContext) (err error) {
-				s, err = f.get(rc)
-				return err
+				if s, err = f.get(rc); err != nil {
+					return err
+				}
+				buf.Reset()
+				n = s.records(c)
+				return nil
 			},
 			do: func(context.Context, *perf.RunContext, perf.Worker) (perf.Result, error) {
-				buf.Reset()
 				if err := encode(&buf, c, s.src); err != nil {
 					return perf.Result{}, err
 				}
-				return perf.Result{Count: s.records(c)}, nil
+				return perf.Result{Count: n}, nil
 			},
 			verify: func(context.Context, *perf.RunContext, perf.Worker, perf.Result) (uint64, error) {
 				return bufDigest(buf.Bytes()), nil
@@ -703,34 +709,44 @@ func (f *family) newRead(name string, c codec) func(perf.Params) (perf.Task, err
 	return func(perf.Params) (perf.Task, error) {
 		var s *state
 		var last decoded
-		var size int64
+		var size, n int64
+		var fh *os.File
 		checked := false
 		return &task{
+			// Setup opens the file and reads its size and the record count;
+			// Do is the decode alone; Verify digests the decoded graph and
+			// Teardown closes the file, after the clock stops.
 			setup: func(_ context.Context, rc *perf.RunContext) (err error) {
-				s, err = f.get(rc)
-				return err
+				if s, err = f.get(rc); err != nil {
+					return err
+				}
+				if fh, err = os.Open(filepath.Join(s.dir, c.file)); err != nil {
+					return err
+				}
+				fi, err := fh.Stat()
+				if err != nil {
+					return errors.Join(err, fh.Close())
+				}
+				size, n = fi.Size(), s.records(c)
+				return nil
 			},
 			do: func(ctx context.Context, _ *perf.RunContext, _ perf.Worker) (perf.Result, error) {
-				fh, err := os.Open(filepath.Join(s.dir, c.file))
-				if err != nil {
+				var err error
+				if last, err = decode(ctx, fh, c); err != nil {
 					return perf.Result{}, err
 				}
-				d, derr := decode(ctx, fh, c)
-				if fi, err := fh.Stat(); err == nil {
-					size = fi.Size()
-				}
-				if err := errors.Join(derr, fh.Close()); err != nil {
-					return perf.Result{}, errors.Join(err, d.close())
-				}
-				last = d
-				order := d.src.adj.Order()
-				return perf.Result{Count: s.records(c), Digest: mix(uint64(d.n)<<32 ^ order ^ uint64(size)<<20)}, nil //nolint:gosec // G115: counts
+				return perf.Result{Count: n}, nil
+			},
+			verify: func(context.Context, *perf.RunContext, perf.Worker, perf.Result) (uint64, error) {
+				return mix(uint64(last.n)<<32 ^ last.src.adj.Order() ^ uint64(size)<<20), nil //nolint:gosec // G115: counts
 			},
 			teardown: func(ctx context.Context, rc *perf.RunContext, res perf.Result) error {
+				cerr := fh.Close()
+				fh = nil
 				d := last
 				last = decoded{}
 				if d.src.adj == nil {
-					return nil
+					return errors.Join(cerr, d.close())
 				}
 				var errs []error
 				if first, err := s.once(name, res.Digest); err != nil {
@@ -739,7 +755,7 @@ func (f *family) newRead(name string, c codec) func(perf.Params) (perf.Task, err
 					checked = true
 					errs = append(errs, s.check(ctx, name, d, c), annotate(rc, name, int(size), s.records(c)))
 				}
-				return errors.Join(append(errs, d.close())...)
+				return errors.Join(append(errs, cerr, d.close())...)
 			},
 		}, nil
 	}
@@ -784,6 +800,7 @@ func (f *family) newDOTWrite(perf.Params) (perf.Task, error) {
 func (f *family) newBulkImport(perf.Params) (perf.Task, error) {
 	var s *state
 	var dir string
+	var bst bulkimport.Stats
 	return &task{
 		setup: func(_ context.Context, rc *perf.RunContext) (err error) {
 			if s, err = f.get(rc); err != nil {
@@ -805,8 +822,11 @@ func (f *family) newBulkImport(perf.Params) (perf.Task, error) {
 			if err := errors.Join(err, b.Graph().Close()); err != nil {
 				return perf.Result{}, err
 			}
-			n := int64(len(s.bulkNodes) + len(s.bulkEdges))
-			return perf.Result{Count: n, Digest: mix(uint64(st.Nodes)<<32^uint64(st.Edges)) ^ mix(uint64(st.NodeRecords))}, nil //nolint:gosec // G115: counts
+			bst = st
+			return perf.Result{Count: int64(len(s.bulkNodes) + len(s.bulkEdges))}, nil
+		},
+		verify: func(context.Context, *perf.RunContext, perf.Worker, perf.Result) (uint64, error) {
+			return mix(uint64(bst.Nodes)<<32^uint64(bst.Edges)) ^ mix(uint64(bst.NodeRecords)), nil //nolint:gosec // G115: counts
 		},
 		teardown: func(ctx context.Context, rc *perf.RunContext, _ perf.Result) error {
 			defer os.RemoveAll(dir) //nolint:errcheck // best-effort removal of a verified store; the proc dir is removed at run end

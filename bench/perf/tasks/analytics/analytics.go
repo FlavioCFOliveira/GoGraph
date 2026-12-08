@@ -527,19 +527,20 @@ func spectralKernel(katz bool) func(perf.Params) (csrfix.Kernel, error) {
 		}
 		var out []float64
 		var it int
+		// The options are built here, once: Run calls the kernel and nothing
+		// else.
+		ko := centrality.DefaultKatzOptions()
+		ko.Tolerance = tol
+		eo := centrality.DefaultEigenvectorOptions()
+		eo.Tolerance = tol
 		return csrfix.Kernel{
 			Views: csrfix.ViewSym.If(!katz),
 			Run: func(ctx context.Context, g *csrfix.Graph, _ csrfix.Query) (perf.Result, error) {
 				var err error
-				var c = g.C
 				if katz {
-					o := centrality.DefaultKatzOptions()
-					o.Tolerance = tol
-					out, it, err = centrality.KatzCtx(ctx, c, o)
+					out, it, err = centrality.KatzCtx(ctx, g.C, ko)
 				} else {
-					o := centrality.DefaultEigenvectorOptions()
-					o.Tolerance = tol
-					out, it, err = centrality.EigenvectorCtx(ctx, g.Sym(), o)
+					out, it, err = centrality.EigenvectorCtx(ctx, g.Sym(), eo)
 				}
 				return perf.Result{Count: int64(len(g.Live))}, err
 			},

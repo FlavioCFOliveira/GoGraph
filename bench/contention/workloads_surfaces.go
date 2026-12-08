@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
@@ -180,16 +179,15 @@ func searchWorkloads() []Workload {
 				live := c.LiveNodes()
 				op := func(_ context.Context, worker, iter int) (Out, error) {
 					src := liveSource(live, worker, iter)
-					var seen, idSum uint64
-					search.BFS(c, src, func(v graph.NodeID, _ int) bool {
+					var seen uint64
+					search.BFS(c, src, func(graph.NodeID, int) bool {
 						seen++
-						idSum += uint64(v)
 						return seen < bfsLimit // bound the walk so every op costs the same
 					})
 					if seen == 0 {
 						return Out{}, fmt.Errorf("BFS(%d) visited nothing", src)
 					}
-					return bfsOut(seen, idSum), nil
+					return bfsOut(seen), nil
 				}
 				scratch := newPerWorker[bfsScratch]()
 				check := func(worker, iter int, out Out) (uint64, error) {
@@ -441,8 +439,9 @@ func mvccWorkloads() []Workload {
 				}
 				eng := cypher.NewEngine(g)
 				sessions := newPerWorker[*cypher.Session]()
+				ps := newIDParams()
 				op := func(ctx context.Context, worker, iter int) (Out, error) {
-					return sessionCreate(ctx, eng, sessions, worker, iter)
+					return sessionCreate(ctx, eng, sessions, ps, worker, iter)
 				}
 				return Fixture{Op: op, Check: checkCreate, Teardown: noTeardown}, nil
 			},
@@ -460,6 +459,7 @@ func mvccWorkloads() []Workload {
 					return Fixture{}, err
 				}
 				eng := cypher.NewEngine(g)
+				ps := newIDParams()
 				op := func(ctx context.Context, worker, iter int) (Out, error) {
 					tx, err := eng.BeginTx(ctx)
 					if err != nil {
@@ -467,9 +467,12 @@ func mvccWorkloads() []Workload {
 					}
 					out := Out{Key: uint64(explicitTxID(worker, iter, 0))} //nolint:gosec // G115: non-negative
 					for k := range 3 {
-						id := explicitTxID(worker, iter, k)
-						res, err := tx.Exec(createQuery,
-							map[string]expr.Value{"id": expr.IntegerValue(id)})
+						params, err := ps.bind(worker, explicitTxID(worker, iter, k))
+						if err != nil {
+							_ = tx.Rollback()
+							return Out{}, err
+						}
+						res, err := tx.Exec(createQuery, params)
 						if err != nil {
 							_ = tx.Rollback()
 							return Out{}, err
@@ -507,12 +510,17 @@ func serviceWorkloads() []Workload {
 					return Fixture{}, fmt.Errorf("new sim server: %w", err)
 				}
 				clients := newPerWorker[*sim.WireClient]()
+				recs := newBoltRecs()
 				op := func(ctx context.Context, worker, _ int) (Out, error) {
 					c, err := boltClient(ctx, clients, srv, worker)
 					if err != nil {
 						return Out{}, err
 					}
-					return boltRead(c, "MATCH (n) RETURN count(n)")
+					slot, err := recs.get(worker)
+					if err != nil {
+						return Out{}, err
+					}
+					return boltRead(c, "MATCH (n) RETURN count(n)", slot)
 				}
 				teardown := func() error {
 					clients.each(func(c **sim.WireClient) {
@@ -535,8 +543,9 @@ func serviceWorkloads() []Workload {
 				if err != nil {
 					return Fixture{}, fmt.Errorf("new sim server: %w", err)
 				}
-				op := func(ctx context.Context, _, _ int) (Out, error) {
-					return connectChurnOp(ctx, srv)
+				recs := newBoltRecs()
+				op := func(ctx context.Context, worker, _ int) (Out, error) {
+					return connectChurnOp(ctx, srv, recs, worker)
 				}
 				return Fixture{Op: op, Check: checkBolt(boltRunOK|boltPullOK, 1, 1), Teardown: srv.Close}, nil
 			},
@@ -560,8 +569,9 @@ func serviceWorkloads() []Workload {
 				if err != nil {
 					return Fixture{}, err
 				}
+				ps := newIDParams()
 				op := func(ctx context.Context, worker, iter int) (Out, error) {
-					return cypherCreate(ctx, eng, createID(worker, iter))
+					return cypherCreate(ctx, eng, ps, worker, createID(worker, iter))
 				}
 				return Fixture{Op: op, Check: checkCreate, Teardown: teardown}, nil
 			},
@@ -576,7 +586,7 @@ func explicitTxID(worker, iter, k int) int64 {
 
 // sessionCreate is one mvcc-session-write operation, shared with its ceiling
 // arm: a create through this worker's own long-lived session.
-func sessionCreate(ctx context.Context, eng *cypher.Engine, sessions *perWorker[*cypher.Session], worker, iter int) (Out, error) {
+func sessionCreate(ctx context.Context, eng *cypher.Engine, sessions *perWorker[*cypher.Session], ps idParams, worker, iter int) (Out, error) {
 	slot, err := sessions.get(worker)
 	if err != nil {
 		return Out{}, err
@@ -584,12 +594,16 @@ func sessionCreate(ctx context.Context, eng *cypher.Engine, sessions *perWorker[
 	if *slot == nil {
 		*slot = eng.NewSession()
 	}
-	return cypherCreate(ctx, *slot, createID(worker, iter))
+	return cypherCreate(ctx, *slot, ps, worker, createID(worker, iter))
 }
 
 // connectChurnOp is one connect-churn operation: dial, handshake, one RETURN 1,
 // close.
-func connectChurnOp(ctx context.Context, srv *sim.SimServer) (Out, error) {
+func connectChurnOp(ctx context.Context, srv *sim.SimServer, recs *boltRecs, worker int) (Out, error) {
+	slot, err := recs.get(worker)
+	if err != nil {
+		return Out{}, err
+	}
 	c, err := srv.Dial()
 	if err != nil {
 		return Out{}, fmt.Errorf("dial: %w", err)
@@ -598,7 +612,7 @@ func connectChurnOp(ctx context.Context, srv *sim.SimServer) (Out, error) {
 	if err := c.Connect(ctx); err != nil {
 		return Out{}, fmt.Errorf("connect: %w", err)
 	}
-	return boltRead(c, "RETURN 1")
+	return boltRead(c, "RETURN 1", slot)
 }
 
 // liveSource returns the source of one search operation: a live NodeID, drawn

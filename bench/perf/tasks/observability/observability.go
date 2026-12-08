@@ -187,11 +187,15 @@ func Register(reg *perf.Registry) error {
 	)
 }
 
-// task adapts closures to perf.Task; a nil setup does nothing.
+// task adapts closures to perf.Task and perf.Verifier; nil setup and verify
+// do nothing (verify keeps Do's digest).
 type task struct {
-	setup func(context.Context, *perf.RunContext) error
-	do    func(context.Context, *perf.RunContext, perf.Worker) (perf.Result, error)
+	setup  func(context.Context, *perf.RunContext) error
+	do     func(context.Context, *perf.RunContext, perf.Worker) (perf.Result, error)
+	verify func(context.Context, *perf.RunContext, perf.Worker, perf.Result) (uint64, error)
 }
+
+var _ perf.Verifier = (*task)(nil)
 
 func (t *task) Setup(ctx context.Context, rc *perf.RunContext) error {
 	if t.setup == nil {
@@ -202,6 +206,14 @@ func (t *task) Setup(ctx context.Context, rc *perf.RunContext) error {
 
 func (t *task) Do(ctx context.Context, rc *perf.RunContext, w perf.Worker) (perf.Result, error) {
 	return t.do(ctx, rc, w)
+}
+
+// Verify implements perf.Verifier: verify, else Do's digest unchanged.
+func (t *task) Verify(ctx context.Context, rc *perf.RunContext, w perf.Worker, res perf.Result) (uint64, error) {
+	if t.verify == nil {
+		return res.Digest, nil
+	}
+	return t.verify(ctx, rc, w, res)
 }
 
 func (t *task) Teardown(context.Context, *perf.RunContext, perf.Result) error { return nil }
@@ -218,28 +230,41 @@ func checkBackend(name string) error {
 // newBackendTask builds MetricsBackend: it installs the header's backend once
 // per run state and re-installs it when run again under the same state.
 func newBackendTask(k keys) perf.Task {
-	return &task{do: func(_ context.Context, rc *perf.RunContext, _ perf.Worker) (perf.Result, error) {
-		name, err := rc.PropStr(PropBackend)
-		if err != nil {
-			return perf.Result{}, err
-		}
-		if s, ok := k.backend.Get(rc); ok {
-			if s.name != name {
-				return perf.Result{}, fmt.Errorf("%w: %s changed from %q to %q inside one run", perf.ErrInvalidValue, PropBackend, s.name, name)
+	// Do reads the property and installs the backend; a new backend is
+	// annotated in verify, after the clock stops.
+	var created string
+	return &task{
+		do: func(_ context.Context, rc *perf.RunContext, _ perf.Worker) (perf.Result, error) {
+			created = ""
+			name, err := rc.PropStr(PropBackend)
+			if err != nil {
+				return perf.Result{}, err
+			}
+			if s, ok := k.backend.Get(rc); ok {
+				if s.name != name {
+					return perf.Result{}, fmt.Errorf("%w: %s changed from %q to %q inside one run", perf.ErrInvalidValue, PropBackend, s.name, name)
+				}
+				s.install()
+				return perf.Result{Count: 1}, nil
+			}
+			s := &backendState{name: name, marks: make(map[string]mark)}
+			if name == BackendPrometheus {
+				s.reg = metrics.NewPrometheusRegistry()
 			}
 			s.install()
+			if err := k.backend.Put(rc, s); err != nil {
+				return perf.Result{}, errors.Join(err, s.Close())
+			}
+			created = name
 			return perf.Result{Count: 1}, nil
-		}
-		s := &backendState{name: name, marks: make(map[string]mark)}
-		if name == BackendPrometheus {
-			s.reg = metrics.NewPrometheusRegistry()
-		}
-		s.install()
-		if err := k.backend.Put(rc, s); err != nil {
-			return perf.Result{}, errors.Join(err, s.Close())
-		}
-		return perf.Result{Count: 1}, rc.Annotate("metrics/backend", name)
-	}}
+		},
+		verify: func(_ context.Context, rc *perf.RunContext, _ perf.Worker, res perf.Result) (uint64, error) {
+			if created == "" {
+				return res.Digest, nil
+			}
+			return res.Digest, rc.Annotate("metrics/backend", created)
+		},
+	}
 }
 
 // splitCounters returns the trimmed, non-empty names of a comma-separated

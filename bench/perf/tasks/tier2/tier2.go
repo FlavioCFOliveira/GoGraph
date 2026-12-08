@@ -188,20 +188,21 @@ func Register(reg *perf.Registry) error {
 		reg.Register(&perf.TaskType{
 			Name: "DiskBytes", Unit: "byte",
 			New: func(perf.Params) (perf.Task, error) {
-				return &csrfix.Task{DoFn: func(_ context.Context, rc *perf.RunContext, _ perf.Worker) (perf.Result, error) {
-					t, err := get(rc)
-					if err != nil {
-						return perf.Result{}, err
-					}
-					fi, err := os.Stat(t.path)
-					if err != nil {
-						return perf.Result{}, err
-					}
-					if err := rc.Annotate("tier2/disk-bytes", fi.Size()); err != nil {
-						return perf.Result{}, err
-					}
-					return perf.Result{Count: fi.Size(), Digest: csrfix.Mix(uint64(fi.Size()))}, nil //nolint:gosec // G115: size >= 0
-				}}, nil
+				var t *Tier
+				return &csrfix.Task{
+					SetupFn: func(_ context.Context, rc *perf.RunContext) (err error) { t, err = get(rc); return err },
+					DoFn: func(context.Context, *perf.RunContext, perf.Worker) (perf.Result, error) {
+						fi, err := os.Stat(t.path)
+						if err != nil {
+							return perf.Result{}, err
+						}
+						return perf.Result{Count: fi.Size()}, nil
+					},
+					// The size is annotated and digested after the clock stops.
+					VerifyFn: func(_ context.Context, rc *perf.RunContext, _ perf.Worker, res perf.Result) (uint64, error) {
+						return csrfix.Mix(uint64(res.Count)), rc.Annotate("tier2/disk-bytes", res.Count) //nolint:gosec // G115: size >= 0
+					},
+				}, nil
 			},
 		}),
 		reg.Register(openTask(get)),
@@ -276,7 +277,10 @@ func bulkLoadTask(key perf.StateKey[*Tier]) *perf.TaskType {
 						return perf.Result{}, err
 					}
 					built = c
-					return perf.Result{Count: int64(rows), Digest: csrfix.Fold(uint64(rows), c.Size())}, nil //nolint:gosec // G115: rows >= 0
+					return perf.Result{Count: int64(rows)}, nil
+				},
+				VerifyFn: func(_ context.Context, _ *perf.RunContext, _ perf.Worker, res perf.Result) (uint64, error) {
+					return csrfix.Fold(uint64(res.Count), built.Size()), nil //nolint:gosec // G115: rows >= 0
 				},
 				TeardownFn: func(context.Context, *perf.RunContext, perf.Result) error {
 					if built == nil {
@@ -321,8 +325,11 @@ func openTask(get func(*perf.RunContext) (*Tier, error)) *perf.TaskType {
 					if r, err = csrfile.Open(t.path); err != nil {
 						return perf.Result{}, err
 					}
+					return perf.Result{Count: 1}, nil
+				},
+				VerifyFn: func(context.Context, *perf.RunContext, perf.Worker, perf.Result) (uint64, error) {
 					h := r.Header()
-					return perf.Result{Count: 1, Digest: csrfix.Fold(csrfix.Fold(0, h.NVertices), h.NEdges)}, nil
+					return csrfix.Fold(csrfix.Fold(0, h.NVertices), h.NEdges), nil
 				},
 				TeardownFn: func(context.Context, *perf.RunContext, perf.Result) error {
 					if r == nil {
@@ -398,6 +405,12 @@ func scanTask(get func(*perf.RunContext) (*Tier, error)) *perf.TaskType {
 
 func depthDigest(src graph.NodeID, depth []int32) uint64 { return csrfix.DepthDigest(src, depth) }
 
+// reachDigest folds a traversal's source and the count of nodes it visited:
+// the recorded digest of a kernel whose visitor only counts.
+func reachDigest(src graph.NodeID, n int64) uint64 {
+	return csrfix.Fold(csrfix.Fold(0, uint64(src)), uint64(n)) //nolint:gosec // G115: n >= 0
+}
+
 func externBFSTask(f *csrfix.Family, get func(*perf.RunContext) (*Tier, error)) *perf.TaskType {
 	return &perf.TaskType{
 		Name: "ExternBFS", Unit: "node", Packages: []string{"search/extern", "store/csrfile"},
@@ -406,12 +419,21 @@ func externBFSTask(f *csrfix.Family, get func(*perf.RunContext) (*Tier, error)) 
 			var r *csrfile.Reader
 			var depth []int32
 			var src graph.NodeID
-			ok := false
+			ok, serial := false, false
+			// The measured visitor only counts the nodes it is given; the
+			// count is checked against search.BFS in Teardown, and the depth
+			// of every node, which a re-run of the same kernel records, only in
+			// a serial block, where the re-run loads no concurrent worker.
+			var count int64
+			visit := func(graph.NodeID, int) bool {
+				count++
+				return true
+			}
 			return &csrfix.Task{
-				// SetupWorkerFn draws the execution's source and resets the
-				// depth scratch before the clock starts.
+				// SetupWorkerFn draws the execution's source before the clock
+				// starts.
 				SetupWorkerFn: func(_ context.Context, rc *perf.RunContext, w perf.Worker) (err error) {
-					ok = false
+					ok, serial, count = false, w.Width <= 1, 0
 					if t, err = get(rc); err != nil {
 						return err
 					}
@@ -431,47 +453,55 @@ func externBFSTask(f *csrfix.Family, get func(*perf.RunContext) (*Tier, error)) 
 						return err
 					}
 					src = t.live[uint64(item[0])%uint64(len(t.live))] //nolint:gosec // G115: items >= 0
+					return nil
+				},
+				DoFn: func(ctx context.Context, _ *perf.RunContext, _ perf.Worker) (perf.Result, error) {
+					err := extern.BFSCtx(ctx, r, src, visit)
+					return perf.Result{Count: count}, err
+				},
+				// The engine calls VerifyFn only after Do succeeded (the task
+				// type declares no expected error).
+				VerifyFn: func(_ context.Context, _ *perf.RunContext, _ perf.Worker, res perf.Result) (uint64, error) {
+					ok = true
+					return reachDigest(src, res.Count), nil
+				},
+				TeardownFn: func(ctx context.Context, _ *perf.RunContext, res perf.Result) error {
+					if !ok {
+						return nil
+					}
 					n := len(t.mem.VerticesSlice()) - 1
+					ref := make([]int32, n)
+					for i := range ref {
+						ref[i] = -1
+					}
+					var reached int64
+					if err := search.BFSCtx(ctx, t.mem, src, func(v graph.NodeID, d int) bool {
+						ref[v] = int32(d) //nolint:gosec // G115: depth < n
+						reached++
+						return true
+					}); err != nil {
+						return err
+					}
+					if want := reachDigest(src, reached); res.Digest != want {
+						return fmt.Errorf("%w: ExternBFS from %d: digest %#x (%d nodes), search.BFS %#x (%d nodes)", csrfix.ErrMismatch, src, res.Digest, res.Count, want, reached)
+					}
+					if !serial {
+						return nil
+					}
 					if len(depth) != n {
 						depth = make([]int32, n)
 					}
 					for i := range depth {
 						depth[i] = -1
 					}
-					return nil
-				},
-				DoFn: func(ctx context.Context, _ *perf.RunContext, _ perf.Worker) (perf.Result, error) {
-					var count int64
-					err := extern.BFSCtx(ctx, r, src, func(v graph.NodeID, d int) bool {
+					if err := extern.BFSCtx(ctx, r, src, func(v graph.NodeID, d int) bool {
 						depth[v] = int32(d) //nolint:gosec // G115: depth < n
-						count++
-						return true
-					})
-					ok = err == nil
-					return perf.Result{Count: count}, err
-				},
-				VerifyFn: func(_ context.Context, _ *perf.RunContext, _ perf.Worker, res perf.Result) (uint64, error) {
-					if !ok {
-						return res.Digest, nil
-					}
-					return depthDigest(src, depth), nil
-				},
-				TeardownFn: func(ctx context.Context, _ *perf.RunContext, res perf.Result) error {
-					if !ok {
-						return nil
-					}
-					ref := make([]int32, len(depth))
-					for i := range ref {
-						ref[i] = -1
-					}
-					if err := search.BFSCtx(ctx, t.mem, src, func(v graph.NodeID, d int) bool {
-						ref[v] = int32(d) //nolint:gosec // G115: depth < n
 						return true
 					}); err != nil {
 						return err
 					}
-					if want := depthDigest(src, ref); res.Digest != want {
-						return fmt.Errorf("%w: ExternBFS from %d: digest %#x, search.BFS %#x", csrfix.ErrMismatch, src, res.Digest, want)
+					if got, want := depthDigest(src, depth), depthDigest(src, ref); got != want {
+						return fmt.Errorf("%w: ExternBFS from %d: depth digest %#x, search.BFS %#x", csrfix.ErrMismatch, src, got, want)
 					}
 					return nil
 				},
@@ -493,6 +523,8 @@ func externPageRankTask(get func(*perf.RunContext) (*Tier, error)) *perf.TaskTyp
 			var r *csrfile.Reader
 			var ranks []float64
 			var it int
+			opts := extern.DefaultPageRankOptions() // built once: Do calls the kernel alone
+			opts.Tolerance = tol
 			return &csrfix.Task{
 				SetupFn: func(_ context.Context, rc *perf.RunContext) (err error) {
 					ranks = nil
@@ -502,8 +534,6 @@ func externPageRankTask(get func(*perf.RunContext) (*Tier, error)) *perf.TaskTyp
 					return err
 				},
 				DoFn: func(ctx context.Context, _ *perf.RunContext, _ perf.Worker) (perf.Result, error) {
-					opts := extern.DefaultPageRankOptions()
-					opts.Tolerance = tol
 					var err error
 					ranks, it, err = extern.PageRankCtx(ctx, r, opts)
 					return perf.Result{Count: int64(len(t.live))}, err

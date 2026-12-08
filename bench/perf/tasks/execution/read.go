@@ -238,7 +238,9 @@ func readRows(ctx context.Context, e *cypher.Engine, r *renderer, text string, p
 	return b.digest(r), nil
 }
 
-// openEngine opens the fixture and engine of a CypherEngine execution.
+// openEngine opens the fixture and engine of a CypherEngine execution. The
+// caller takes the graph's baseline counts (graphCounts) after the clock
+// stops.
 func openEngine(ctx context.Context, rc *perf.RunContext, target string, cold, csrCache bool) (*engineState, error) {
 	scale, err := rc.PropStr(perf.PropScale)
 	if err != nil {
@@ -265,11 +267,7 @@ func openEngine(ctx context.Context, rc *perf.RunContext, target string, cold, c
 		// so the recovered schema the store constructors re-register is empty.
 		opts.Store = o.Store()
 	}
-	s := &engineState{fix: f, eng: cypher.NewEngineWithOptions(f.Graph(), opts), cold: cold, expected: make(map[string]golden)}
-	if s.baseline, err = graphCounts(ctx, s.eng); err != nil {
-		return nil, errors.Join(err, s.Close(), s.Erase())
-	}
-	return s, nil
+	return &engineState{fix: f, eng: cypher.NewEngineWithOptions(f.Graph(), opts), cold: cold, expected: make(map[string]golden)}, nil
 }
 
 func registerRead(reg *perf.Registry, k keys) error {
@@ -284,21 +282,32 @@ func registerRead(reg *perf.Registry, k keys) error {
 			return nil, fmt.Errorf("%w: CypherEngine(plancache: %q, csrpaircache: %q, target: %q): want warm|cold, on|off, store|memory",
 				perf.ErrInvalidValue, pc, cc, target)
 		}
-		return &task{do: func(ctx context.Context, rc *perf.RunContext, _ perf.Worker) (perf.Result, error) {
-			s, err := openEngine(ctx, rc, target, pc == "cold", cc == "on")
-			if err != nil {
-				return perf.Result{}, err
-			}
-			if err := k.engine.Put(rc, s); err != nil {
-				return perf.Result{}, errors.Join(err, s.Close(), s.Erase())
-			}
-			err = errors.Join(
-				rc.Annotate("cypher/plan_cache", map[string]any{"enabled": true, "state": pc, "capacity": cypher.DefaultPlanCacheCapacity}),
-				rc.Annotate("cypher/csr_pair_cache", map[string]any{"enabled": cc == "on"}),
-			)
-			fp := s.fix.Fingerprint()
-			return perf.Result{Count: int64(s.fix.Graph().LiveOrder()), Digest: fp.Logical}, err //nolint:gosec // G115: node count
-		}}, nil
+		// Do opens the fixture and the engine; Verify, after the clock stops,
+		// takes the baseline counts the write check reads, annotates the
+		// caches and returns the fixture's fingerprint.
+		var s *engineState
+		return &task{
+			do: func(ctx context.Context, rc *perf.RunContext, _ perf.Worker) (perf.Result, error) {
+				var err error
+				if s, err = openEngine(ctx, rc, target, pc == "cold", cc == "on"); err != nil {
+					return perf.Result{}, err
+				}
+				if err := k.engine.Put(rc, s); err != nil {
+					return perf.Result{}, errors.Join(err, s.Close(), s.Erase())
+				}
+				return perf.Result{Count: int64(s.fix.Graph().LiveOrder())}, nil //nolint:gosec // G115: node count
+			},
+			verify: func(ctx context.Context, rc *perf.RunContext, _ perf.Worker, _ perf.Result) (uint64, error) {
+				var err error
+				if s.baseline, err = graphCounts(ctx, s.eng); err != nil {
+					return 0, err
+				}
+				return s.fix.Fingerprint().Logical, errors.Join(
+					rc.Annotate("cypher/plan_cache", map[string]any{"enabled": true, "state": pc, "capacity": cypher.DefaultPlanCacheCapacity}),
+					rc.Annotate("cypher/csr_pair_cache", map[string]any{"enabled": cc == "on"}),
+				)
+			},
+		}, nil
 	}
 	newQueries := func(p perf.Params) (perf.Task, error) {
 		dir, err1 := p.Str("dir")
@@ -407,13 +416,12 @@ func newQueryTask(k keys, cold bool) perf.Task {
 			if err := rows.drain(ctx, s.eng, q.Text, params); err != nil {
 				return perf.Result{}, fmt.Errorf("execution: %s.cypher: %w", q.Name, err)
 			}
-			ran = true
 			return perf.Result{Count: rows.rows}, nil
 		},
-		verify: func(_ context.Context, _ *perf.RunContext, _ perf.Worker, res perf.Result) (uint64, error) {
-			if !ran {
-				return res.Digest, nil
-			}
+		// The engine calls verify only after Do succeeded (the task type
+		// declares no expected error): it marks the output for Teardown.
+		verify: func(context.Context, *perf.RunContext, perf.Worker, perf.Result) (uint64, error) {
+			ran = true
 			return rows.digest(&r).Digest, nil
 		},
 		teardown: func(_ context.Context, _ *perf.RunContext, res perf.Result) error {

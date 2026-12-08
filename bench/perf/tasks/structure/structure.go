@@ -394,18 +394,27 @@ func primKernel(perf.Params) (csrfix.Kernel, error) {
 	digest := func(q csrfix.Query, n int64, w float64) uint64 {
 		return csrfix.Fold(csrfix.Fold(csrfix.Fold(0, uint64(q.Src)), uint64(n)), math.Float64bits(w)) //nolint:gosec // G115: n >= 0
 	}
+	var found []bool
+	var total float64
 	return csrfix.Kernel{
 		Views: csrfix.ViewSym,
 		Run: func(ctx context.Context, g *csrfix.Graph, q csrfix.Query) (perf.Result, error) {
-			_, found, total, err := search.PrimMSTCtx(ctx, g.Sym(), q.Src)
+			var err error
+			_, found, total, err = search.PrimMSTCtx(ctx, g.Sym(), q.Src)
+			return perf.Result{}, err
+		},
+		// The spanned nodes are counted from found after the clock stops:
+		// the scan is not the spanning-tree work.
+		Count: func(*csrfix.Graph, csrfix.Query, perf.Result) int64 {
 			var n int64
 			for _, f := range found {
 				if f {
 					n++
 				}
 			}
-			return perf.Result{Count: n, Digest: digest(q, n, total)}, err
+			return n
 		},
+		Digest: func(_ *csrfix.Graph, q csrfix.Query, res perf.Result) uint64 { return digest(q, res.Count, total) },
 		Check: func(_ context.Context, g *csrfix.Graph, q csrfix.Query, res perf.Result) error {
 			var n int64
 			for _, d := range g.RefSym().BFSDepths(q.Src) {
@@ -722,13 +731,13 @@ func hungarianTask() *perf.TaskType {
 				DoFn: func(ctx context.Context, _ *perf.RunContext, _ perf.Worker) (perf.Result, error) {
 					var err error
 					out, err = search.HungarianCtx(ctx, work, n, n)
-					ok = err == nil
 					return perf.Result{Count: int64(n)}, err
 				},
-				VerifyFn: func(_ context.Context, _ *perf.RunContext, _ perf.Worker, res perf.Result) (uint64, error) {
-					if !ok {
-						return res.Digest, nil
-					}
+				// The engine calls VerifyFn only after Do succeeded (the
+				// task type declares no expected error), so the output is
+				// marked valid for Teardown here, not in Do.
+				VerifyFn: func(context.Context, *perf.RunContext, perf.Worker, perf.Result) (uint64, error) {
+					ok = true
 					return csrfix.Fold(csrfix.Fold(0, math.Float64bits(out.TotalCost)), intsDigest(out.RowToCol)), nil
 				},
 				TeardownFn: func(context.Context, *perf.RunContext, perf.Result) error {

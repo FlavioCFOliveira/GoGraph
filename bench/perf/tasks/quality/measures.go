@@ -502,9 +502,11 @@ func (f *family) plannerQErrorTask() *perf.TaskType {
 			var qs []feed.Query
 			var tables []string
 			ok := false
+			params := map[string]expr.Value{"p0": expr.IntegerValue(0)} // built once, read-only
 			return &adapter{
 				setup: func(ctx context.Context, rc *perf.RunContext) error {
 					ok = false
+					tables = tables[:0]
 					root, err := moduleRoot(dir)
 					if err != nil {
 						return err
@@ -545,19 +547,26 @@ func (f *family) plannerQErrorTask() *perf.TaskType {
 					}
 					return nil
 				},
+				// Do profiles every query and keeps the tables; verify digests
+				// the query names after the clock stops and marks the tables
+				// for Teardown (the engine calls it only after Do succeeded).
 				do: func(ctx context.Context, _ *perf.RunContext, _ perf.Worker) (perf.Result, error) {
-					tables = tables[:0]
-					var h uint64
 					for _, q := range qs {
-						t, err := st.eng.ProfileTable(ctx, q.Text, map[string]expr.Value{"p0": expr.IntegerValue(0)})
+						t, err := st.eng.ProfileTable(ctx, q.Text, params)
 						if err != nil {
 							return perf.Result{}, fmt.Errorf("quality: profile %s: %w", q.Name, err)
 						}
 						tables = append(tables, t)
+					}
+					return perf.Result{Count: int64(len(qs))}, nil
+				},
+				verify: func(context.Context, *perf.RunContext, perf.Worker, perf.Result) (uint64, error) {
+					ok = true
+					var h uint64
+					for _, q := range qs {
 						h = csrfix.Fold(h, csrfix.HashString(q.Name))
 					}
-					ok = true
-					return perf.Result{Count: int64(len(qs)), Digest: h}, nil
+					return h, nil
 				},
 				teardown: func(_ context.Context, rc *perf.RunContext, _ perf.Result) error {
 					defer func() { ok = false }()

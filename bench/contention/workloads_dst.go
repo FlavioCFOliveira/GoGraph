@@ -5,10 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"sync/atomic"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/internal/sim"
 	"github.com/FlavioCFOliveira/GoGraph/store"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
@@ -260,8 +258,8 @@ func dstDiskWorkload(name string, faultRate float64) Workload {
 //
 // The counter is reset by Setup, so one process may build the workload once and
 // observe several windows without inheriting the previous window's tally.
-func dstDiskWorkloadWithFaultCount(name string, faultRate float64) (Workload, *atomic.Int64) {
-	var faults atomic.Int64
+func dstDiskWorkloadWithFaultCount(name string, faultRate float64) (Workload, *faultCount) {
+	faults := &faultCount{}
 	return Workload{
 		Name: name,
 		Surface: "internal/sim.SimDisk, store/wal, store/txn, cypher write path" +
@@ -278,7 +276,7 @@ func dstDiskWorkloadWithFaultCount(name string, faultRate float64) (Workload, *a
 			if err != nil {
 				return Fixture{}, err
 			}
-			faults.Store(0)
+			faults.reset()
 			disk := sim.NewSimDisk(sim.NewSeed(dstDiskFaultSeed), faultRate)
 			// The disk is in memory, so the name is a key rather than a path,
 			// and it is deliberately ROOT-LEVEL: SimDisk treats a root-level
@@ -300,13 +298,17 @@ func dstDiskWorkloadWithFaultCount(name string, faultRate float64) (Workload, *a
 			db := store.New(wr, store.WithQuiesce(st.RunUnderCommitLock))
 			eng := cypher.NewEngineWithStore(st)
 
+			ps := newIDParams()
 			op := func(ctx context.Context, worker, iter int) (Out, error) {
 				id := createID(worker, iter)
-				res, err := eng.RunInTx(ctx, createQuery,
-					map[string]expr.Value{"id": expr.IntegerValue(id)})
+				params, err := ps.bind(worker, id)
+				if err != nil {
+					return Out{}, err
+				}
+				res, err := eng.RunInTx(ctx, createQuery, params)
 				if err != nil {
 					if errors.Is(err, sim.ErrSimFault) {
-						faults.Add(1)
+						faults.add(worker)
 						return Out{Key: uint64(id), Val: dstFaultVal}, nil //nolint:gosec // G115: non-negative
 					}
 					return Out{}, err
@@ -326,7 +328,37 @@ func dstDiskWorkloadWithFaultCount(name string, faultRate float64) (Workload, *a
 			}
 			return Fixture{Op: op, Check: check, Teardown: teardown}, nil
 		},
-	}, &faults
+	}, faults
+}
+
+// faultCount counts injected faults per worker, so an operation that meets a
+// fault touches only its own slot, never a counter every worker shares. Load
+// sums the slots; it must run after every worker has finished (the harness's
+// WaitGroup orders it after their writes), as reset must run before any
+// starts.
+type faultCount struct {
+	slots *perWorker[int64]
+}
+
+// reset empties every slot.
+func (f *faultCount) reset() { f.slots = newPerWorker[int64]() }
+
+// add counts one fault met by worker; a worker beyond the table is not
+// counted (the operation fails on that worker elsewhere).
+func (f *faultCount) add(worker int) {
+	if s, err := f.slots.get(worker); err == nil {
+		*s++
+	}
+}
+
+// Load returns the faults counted since the last reset.
+func (f *faultCount) Load() int64 {
+	var n int64
+	if f.slots == nil {
+		return 0
+	}
+	f.slots.each(func(s *int64) { n += *s })
+	return n
 }
 
 // dstFaultVal is the Out.Val of a dst-disk commit the simulated disk refused.
