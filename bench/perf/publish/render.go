@@ -88,7 +88,7 @@ func render(o *Options, sd *sampleDir, st summary) ([]byte, error) {
 	}
 
 	p("### Level totals\n\n")
-	p("Reads, writes and the background checkpoint of each level together (`%s`). Medians over processes, exact as above.", first.parPath)
+	p("Reads and writes of each level together (`%s`); the background checkpoint runs beside them and is not included. Medians over processes, exact as above.", first.parPath)
 	p(" B/op and allocs/op are shown only when every process measured the level's allocation exactly")
 	p(" (`alloc.exact = true` and no benchmark goroutine outside the level running beside it);")
 	p(" otherwise they are not measured, because process-wide counters would include work that is not the level's.\n\n")

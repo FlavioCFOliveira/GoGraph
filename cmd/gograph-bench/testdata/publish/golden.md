@@ -56,7 +56,7 @@ Each figure is the median over processes, computed exactly and printed without r
 
 ### Level totals
 
-Reads, writes and the background checkpoint of each level together (`Level/Mixed/Par_workers`). Medians over processes, exact as above. B/op and allocs/op are shown only when every process measured the level's allocation exactly (`alloc.exact = true` and no benchmark goroutine outside the level running beside it); otherwise they are not measured, because process-wide counters would include work that is not the level's.
+Reads and writes of each level together (`Level/Mixed/Par_workers`); the background checkpoint runs beside them and is not included. Medians over processes, exact as above. B/op and allocs/op are shown only when every process measured the level's allocation exactly (`alloc.exact = true` and no benchmark goroutine outside the level running beside it); otherwise they are not measured, because process-wide counters would include work that is not the level's.
 
 | Goroutines | Operations | Throughput (op/s) | 95 % CI | B/op | allocs/op |
 |-----------:|-----------:|------------------:|--------:|-----:|----------:|

@@ -250,3 +250,16 @@ func TestStoppedPacedBackgroundItemEndsAtItsStop(t *testing.T) {
 		}
 	}
 }
+
+// TestPaceStartsCountOnlyOperationsThatRan is the regression test of rmp
+// #3286 (final output audit: pace_starts = count+1 in every round): a paced
+// background item whose wait for its second slot (250 ms at 4/s) is cut off
+// by the stop after the 20 ms foreground ran one operation, and records one
+// paced start, never two.
+func TestPaceStartsCountOnlyOperationsThatRan(t *testing.T) {
+	t.Parallel()
+	recs := oracleRun(t, "{ \"B\" { \"P\" Nop > : 10m : 4/s & Sleep(v: 20000) }\n")
+	if p := single(t, recs, "P"); p.Count != 1 || p.PaceStarts != p.Count {
+		t.Fatalf("P count %d, pace starts %d: a slot cut off by the stop counted as a start", p.Count, p.PaceStarts)
+	}
+}

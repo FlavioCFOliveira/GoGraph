@@ -1279,8 +1279,10 @@ func (p *pacer) slot(k int64) time.Time {
 func (p *pacer) slotEnd() time.Time { return p.slot(p.done.Load()) }
 
 // wait takes the next slot and blocks until its start (until). It returns the
-// slot's start and records the start's lateness on w: a start later than the
-// slack counts as late. It returns errPastDeadline when the slot starts at or
+// slot's start and records the start on w, with its lateness: a start later
+// than the slack counts as late. A start is counted only once the wait has
+// completed and the operation is about to run, so a slot whose wait ends in
+// a stop or a cancellation is not a start. It returns errPastDeadline when the slot starts at or
 // after deadline, and errStopped or ctx.Err() when ctx ends first.
 func (p *pacer) wait(ctx context.Context, w *worker, deadline time.Time) (time.Time, error) {
 	k := p.next.Add(1) - 1
@@ -1288,13 +1290,14 @@ func (p *pacer) wait(ctx context.Context, w *worker, deadline time.Time) (time.T
 	if !deadline.IsZero() && !at.Before(deadline) {
 		return at, errPastDeadline
 	}
-	w.pace.starts++
 	if !time.Now().Before(at) {
+		w.pace.starts++
 		return at, nil // behind schedule: the delay is the system's, not the timer's
 	}
 	if err := p.until(ctx, w, at); err != nil {
-		return at, err
+		return at, err // a slot cut off before its start is not a start
 	}
+	w.pace.starts++
 	late := time.Since(at).Nanoseconds()
 	w.pace.lateSum += late
 	w.pace.lateMax = max(w.pace.lateMax, late)

@@ -280,3 +280,40 @@ func TestHeaderCarriesCPUAndModuleCommit(t *testing.T) {
 		t.Fatalf("moduleDir %q is not the module root: %v", root, err)
 	}
 }
+
+// TestZeroElapsedRecordsAreDisclosedInTheRate is the regression test of rmp
+// #3286 (final output audit: 14 of 800 SelfDraw records at 0 ns dropped from
+// the rate median without notice): a record at 0 ns has no rate and stays
+// excluded from the median, and the rate cell states how many were excluded;
+// a row without one carries no disclosure, and a row whose every record is at
+// 0 ns shows no rate but still states the exclusion.
+func TestZeroElapsedRecordsAreDisclosedInTheRate(t *testing.T) {
+	t.Parallel()
+	rec := func(path string, count, el int64) perf.Record {
+		return perf.Record{Path: path, Task: path, Unit: "op", Parent: -1, Count: count, ElapsedNs: el, WindowNs: el}
+	}
+	recs := []perf.Record{
+		rec("Z", 1, 0), rec("Z", 1, 1000), rec("Z", 2, 1000), rec("Z", 1, 0),
+		rec("N", 1, 1000), rec("N", 1, 2000),
+		rec("A", 1, 0), rec("A", 1, 0),
+	}
+	rows := renderRows(t, recs, View{Kind: SumByName})
+	want := map[string]string{
+		"Z": "1500000 op/s (2 of 4 records at 0 ns excluded)", // median of 1e6 and 2e6
+		"N": "750000 op/s",                                    // median of 1e6 and 5e5
+		"A": "- (2 of 2 records at 0 ns excluded)",
+	}
+	for name, w := range want {
+		r, ok := rows[name]
+		if !ok || len(r) != rowsColumns || r[colRate] != w {
+			t.Fatalf("%s rate cell %q, want %q (row %q)", name, cell(r, colRate), w, r)
+		}
+	}
+}
+
+func cell(r []string, i int) string {
+	if i < len(r) {
+		return r[i]
+	}
+	return ""
+}

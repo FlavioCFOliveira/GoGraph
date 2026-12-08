@@ -90,7 +90,7 @@ func (v View) perRecord() bool { return v.Kind == All || v.Kind == SelectByPrefi
 const AllocNote = "note: Operation is the record path; fixture 'yes' marks the build of a fixture or long-lived state (perf.TaskType.Fixture): real GoGraph work, but a one-off build rate, not benchmark throughput; " +
 	"elapsed columns are per-record ElapsedNs, the exact union of the Do intervals the record contains (Setup, Teardown, Verify, controls and framework work are never included); " +
 	"every value except stddev is exact: rate, wall rate, mean, B/op, allocs/op, gc/op and overlap are computed in exact rational arithmetic and printed digit for digit when their decimal expansion terminates, otherwise as the shortest decimal of their nearest float64, never with an exponent; durations are shown in h/m/s/ms/µs only when the value is a whole number of nanoseconds (an exact conversion), otherwise in ns; stddev is irrational in general and is the shortest decimal of its correctly rounded float64, in ns; " +
-	"rate is the median of per-record count/elapsed and wall rate is count over the exact union of the row's own records' measured work, '-' when that union cannot be determined exactly, for a disabled ('-') item, a mixed-unit sequence (count '-') or an untimed record; " +
+	"rate is the median of per-record count/elapsed over the records whose elapsed is above 0 ns: a record at 0 ns (work below the clock's resolution) has no rate, since count/0 is undefined, and is excluded, the cell then stating '(k of n records at 0 ns excluded)'; wall rate is count over the exact union of the row's own records' measured work, '-' when that union cannot be determined exactly, for a disabled ('-') item, a mixed-unit sequence (count '-') or an untimed record; " +
 	"p50/p99/p999/max lat are exact nearest-rank quantiles of every latency sample of '>' sequences, and 'lat n' is the number of samples, '(1/k)' when latency.every = k sampled one execution in k ('-' without samples); " +
 	"timing columns are '-' for records run with alloc.exact = true, whose stop-the-world reads perturb timings; " +
 	"B/op, allocs/op and gc/op are exact runtime.ReadMemStats deltas around each Do, shown only when every record of the row measured them (alloc.exact = true, main worker, no concurrent benchmark goroutine), '-' otherwise; " +
@@ -107,6 +107,8 @@ type row struct {
 	unit     string
 	hasCount bool     // a single-unit row: count and bg are counts
 	rate     *big.Rat // exact median of per-record rates
+	rateN    int      // rate records of the row
+	rateZero int      // rate records at 0 ns, excluded from rate (count/0 is undefined)
 	wall     *big.Rat // count / exact union of the row's records' measured work
 	mean     *big.Rat // exact mean of ElapsedNs
 	minNs    int64
@@ -206,10 +208,15 @@ func makeRow(g []perf.Record, v View, sweeps []perf.Property) row {
 			els = append(els, float64(rec.ElapsedNs)) // exact: ns below 2^53
 			sumNs.Add(sumNs, big.NewInt(rec.ElapsedNs))
 		}
-		if !rateRecord(rec) {
+		switch {
+		case !rateRecord(rec):
 			allRate = false
-		} else if rec.ElapsedNs > 0 {
+		case rec.ElapsedNs > 0:
+			r.rateN++
 			rates = append(rates, stats.RateRat(rec.Count, rec.ElapsedNs))
+		default:
+			r.rateN++
+			r.rateZero++
 		}
 		if rec.Latency != nil && rec.Latency.Count() > 0 {
 			if r.lat == nil {
@@ -233,6 +240,9 @@ func makeRow(g []perf.Record, v View, sweeps []perf.Property) row {
 	}
 	if allRate && len(rates) > 0 {
 		r.rate = stats.MedianRat(rates)
+	}
+	if !allRate {
+		r.rateZero = 0 // the row shows no rate: nothing is excluded from one
 	}
 	if u, ok := MeasuredUnion(g); allRate && ok && u > 0 {
 		r.wall = stats.RateRat(r.count, u)
@@ -294,6 +304,9 @@ func (r *row) cells() []string {
 	rate, wall := "-", "-"
 	if r.rate != nil {
 		rate = stats.DecimalString(r.rate) + " " + r.unit + "/s"
+	}
+	if r.rateZero > 0 {
+		rate += " (" + strconv.Itoa(r.rateZero) + " of " + strconv.Itoa(r.rateN) + " records at 0 ns excluded)"
 	}
 	if r.wall != nil {
 		wall = stats.DecimalString(r.wall) + " " + r.unit + "/s"

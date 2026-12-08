@@ -213,7 +213,7 @@ Every field of a `perf.Record` states one quantity of the work that ran:
 | `ElapsedNs` of a task | its `Do`, between two monotonic clock readings taken immediately around the call |
 | `ElapsedNs` of a serial sequence | the sum of its children's `ElapsedNs`: exactly the union of the `Do` intervals it contains, since they run one after another on one worker |
 | `ElapsedNs` of a parallel block, or of a sequence with background items | the length of the union of the `Do` intervals of every worker it contains, each read on the worker's own clock after the release barrier; time in which no contained worker is inside a `Do` (worker start-up, wake-up lag, every `Setup` and `Teardown`, also between successive `Do`s of one worker) is not counted |
-| `ElapsedNs` of a paced sequence | its virtual timeline: operation k starts at max(its slot `t0 + k/R`, the virtual end of the previous operation) and lasts its measured `ElapsedNs` (from its first `Do`'s start reading, so `Setup` is excluded); the timeline closes no earlier than the end of the last used slot, so `n` operations that keep up span exactly `n/R` |
+| `ElapsedNs` of a paced sequence | its virtual timeline: operation k starts at max(its slot `t0 + k/R`, the virtual end of the previous operation) and lasts its measured `ElapsedNs` (from its first `Do`'s start reading, so `Setup` is excluded); the timeline closes at the later of the virtual end of its last operation and the end of the last used slot, so `n` operations that keep up span exactly `n/R`; a background item stopped before the end of its last used slot closes at the later of that virtual end and its stop time instead, so the timeline never extends past the time the sequence ran |
 | `ElapsedNs` of a paced parallel block | the latest virtual end of its workers minus its start `t0`, measured, never closed at `t0 + n/R` |
 | `StartNs`, `WindowNs` | `[OriginNs+StartNs, +WindowNs]` runs from the start of the execution's first measured interval to the end of its last (a paced execution starts at `t0`); `ElapsedNs ≤ WindowNs`, with equality exactly when the measured work is contiguous (always for a task); an execution that measured nothing has its admission reading and a zero window |
 | `OriginNs` | the time from the run's start to the last `ResetSystem` before the execution began; `OriginNs+StartNs` is one run-wide timeline |
@@ -403,7 +403,12 @@ directory (`commit_source`); `dirty` is `null` when unknown.
 **Views.** A view row aggregates the records of one record path (and round,
 for the `…Round` views), and is labelled with the path, so two items with
 the same name in different places are never merged. `rate` is the median of
-the per-record rates; `wall rate` is the row's count over the exact union of
+the per-record rates (`Count/ElapsedNs`) over the records whose `ElapsedNs`
+is above 0; a record at 0 ns (work below the clock's resolution) has no
+rate, since `Count/0` is undefined, and is excluded from the median, the
+cell then appending `(k of n records at 0 ns excluded)`, where `n` is the
+row's records and `k` those at 0 ns (`- (k of n …)` when every record is at
+0 ns); `wall rate` is the row's count over the exact union of
 its own records' measured work on the run timeline (never a parent's span):
 a record's work fills `[start, start+ElapsedNs]` exactly when it is
 contiguous, so the union is exact when records whose windows overlap are all
