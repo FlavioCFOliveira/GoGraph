@@ -102,6 +102,9 @@ func fnDate(args []expr.Value) (expr.Value, error) {
 			}
 			return d, nil
 		case expr.MapValue:
+			if err := checkTemporalMapKeys("date", "Date", v, keysDate); err != nil {
+				return nil, err
+			}
 			return dateFromMap(v)
 		case expr.DateValue:
 			return v, nil
@@ -314,6 +317,9 @@ func fnLocalDateTime(args []expr.Value) (expr.Value, error) {
 			}
 			return d, nil
 		case expr.MapValue:
+			if err := checkTemporalMapKeys("localdatetime", "LocalDateTime", v, keysDate|keysTime|keysDateTime); err != nil {
+				return nil, err
+			}
 			return localDateTimeFromMap(v)
 		case expr.LocalDateTimeValue:
 			return v, nil
@@ -351,6 +357,9 @@ func fnDateTime(args []expr.Value) (expr.Value, error) {
 			}
 			return d, nil
 		case expr.MapValue:
+			if err := checkTemporalMapKeys("datetime", "DateTime", v, keysDate|keysTime|keysDateTime|keysTimezone|keysEpoch); err != nil {
+				return nil, err
+			}
 			return dateTimeFromMap(v)
 		case expr.DateTimeValue:
 			return v, nil
@@ -533,6 +542,80 @@ func dateTimeFromEpochMap(m expr.MapValue) (expr.Value, error) {
 // epoch component map.
 func epochArgError(format string, a ...any) error {
 	return &expr.EvalError{Msg: "ArgumentError: InvalidArgumentValue: datetime(): " + fmt.Sprintf(format, a...)}
+}
+
+// temporalKeyGroups is a set of component-map key groups a temporal
+// constructor accepts; see [checkTemporalMapKeys].
+type temporalKeyGroups uint8
+
+const (
+	// keysDate: the calendar keys (year, quarter, month, week, dayOfWeek,
+	// ordinalDay, dayOfYear, dayOfQuarter, day) and the "date" selector.
+	keysDate temporalKeyGroups = 1 << iota
+	// keysTime: the time-of-day keys (hour, minute, second, millisecond,
+	// microsecond, nanosecond) and the "time" selector.
+	keysTime
+	// keysDateTime: the "datetime" selector.
+	keysDateTime
+	// keysTimezone: the "timezone" key.
+	keysTimezone
+	// keysEpoch: the "epochSeconds" and "epochMillis" selectors.
+	keysEpoch
+)
+
+// checkTemporalMapKeys rejects a component-map key that the constructor fn
+// (building a value of type typ) does not support: a key outside every
+// group, or a key from a group outside allowed. Keys are case-sensitive.
+// The check covers key names only: datetime() validates how its epoch and
+// selector keys combine in [dateTimeFromEpochMap].
+//
+// The groups follow the openCypher temporal CIP (CIP2015-08-06-date-time,
+// "Available components per instant type") and the Neo4j temporal builder,
+// which rejects unknown and unsupported fields (the TCK has no scenario for
+// either). "dayOfYear" is a GoGraph alias of "ordinalDay".
+//
+// A map whose only key is "timezone" is exempt for the zone-less types: per
+// the CIP it requests the current time in that zone, which this check does
+// not decide (rmp #3290).
+//
+// When several keys are invalid, the lexically smallest is reported, so the
+// error does not depend on map iteration order.
+func checkTemporalMapKeys(fn, typ string, m expr.MapValue, allowed temporalKeyGroups) error {
+	if allowed&keysTimezone == 0 && len(m) == 1 {
+		if _, ok := m["timezone"]; ok {
+			return nil
+		}
+	}
+	bad, badKnown := "", false
+	for k := range m {
+		var g temporalKeyGroups
+		switch k {
+		case "year", "quarter", "month", "week", "dayOfWeek", "ordinalDay", "dayOfYear", "dayOfQuarter", "day", "date":
+			g = keysDate
+		case "hour", "minute", "second", "millisecond", "microsecond", "nanosecond", "time":
+			g = keysTime
+		case "datetime":
+			g = keysDateTime
+		case "timezone":
+			g = keysTimezone
+		case "epochSeconds", "epochMillis":
+			g = keysEpoch
+		}
+		if g&allowed != 0 {
+			continue
+		}
+		if bad == "" || k < bad {
+			bad, badKnown = k, g != 0
+		}
+	}
+	if bad == "" {
+		return nil
+	}
+	msg := fmt.Sprintf("no such temporal component: %s", bad)
+	if badKnown {
+		msg = fmt.Sprintf("%s is not supported for %s", bad, typ)
+	}
+	return &expr.EvalError{Msg: "ArgumentError: InvalidArgumentValue: " + fn + "(): " + msg}
 }
 
 // baseOffsetFromMap returns the offset (seconds east of UTC) of the
@@ -809,6 +892,9 @@ func fnLocalTime(args []expr.Value) (expr.Value, error) {
 			}
 			return d, nil
 		case expr.MapValue:
+			if err := checkTemporalMapKeys("localtime", "LocalTime", v, keysTime); err != nil {
+				return nil, err
+			}
 			h, mn, s, ns := timeComponentsFromMap(v)
 			return expr.NewLocalTime(h, mn, s, ns), nil
 		case expr.LocalTimeValue:
@@ -844,6 +930,9 @@ func fnTime(args []expr.Value) (expr.Value, error) {
 			}
 			return d, nil
 		case expr.MapValue:
+			if err := checkTemporalMapKeys("time", "Time", v, keysTime|keysTimezone); err != nil {
+				return nil, err
+			}
 			h, mn, s, ns := timeComponentsFromMap(v)
 			// Resolve the new (target) offset and the base offset (if any).
 			// When BOTH are present, the base's wall-clock is converted to
