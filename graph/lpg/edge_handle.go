@@ -38,8 +38,9 @@ package lpg
 // # Concurrency
 //
 // The label store is sharded by the src endpoint NodeID (mod propMapShards),
-// matching every other per-edge metadata map on [Graph]; each shard's mutex
-// serialises only writers landing in the same shard. The property cells are
+// matching every other per-edge metadata map on [Graph]; each shard's
+// RWMutex serialises only writers landing in the same shard, and readers share
+// it. The property cells are
 // read lock-free from the immutable adjacency entry. All exported methods here
 // are safe for concurrent use.
 //
@@ -93,8 +94,11 @@ type edgeHandleLabelShard struct {
 	// timestamp (rmp #2291). Keyed by (pair, handle) rather than by pair, so a
 	// write copies ONE instance's small bag instead of the whole pair's inner
 	// map — O(1) against O(parallel edges) per write.
-	v  sideVersions[edgeHandleKey, labelBag]
-	mu sync.Mutex
+	v sideVersions[edgeHandleKey, labelBag]
+	// mu guards m and v. Every writer takes it exclusively; the pure as-of
+	// readers take it shared, so concurrent CSR column builders resolving
+	// edge types do not queue behind one another on a shard (rmp #3292).
+	mu sync.RWMutex
 }
 
 // edgeHandleLabelShardFor selects the responsible label shard for k.
@@ -172,8 +176,8 @@ func (g *Graph[N, W]) edgeHandleHasLabelAsOf(srcID, dstID graph.NodeID, handle u
 	}
 	k := edgeKey{src: srcID, dst: dstID}
 	sh := g.edgeHandleLabelShardFor(k)
-	sh.mu.Lock()
-	defer sh.mu.Unlock()
+	sh.mu.RLock()
+	defer sh.mu.RUnlock()
 	bag, ok := g.handleLabelBagAsOf(sh, k, handle, snap)
 	if !ok {
 		return false, false
@@ -195,7 +199,7 @@ func (g *Graph[N, W]) edgeHandleHasLabelAsOf(srcID, dstID graph.NodeID, handle u
 // testing the result for emptiness — resolves every id to a name and allocates a
 // []string per slot, which a per-slot classification sweep over a whole graph
 // cannot pay. This allocates nothing and takes one map lookup under the pair's
-// shard lock. It also needs no Mapper round-trip, taking NodeIDs directly.
+// shard read lock. It also needs no Mapper round-trip, taking NodeIDs directly.
 //
 // HasEdgeHandleLabelRecordByID is safe for concurrent use.
 //
@@ -220,8 +224,8 @@ func (g *Graph[N, W]) HasEdgeHandleLabelRecordByIDAsOf(srcID, dstID graph.NodeID
 	}
 	k := edgeKey{src: srcID, dst: dstID}
 	sh := g.edgeHandleLabelShardFor(k)
-	sh.mu.Lock()
-	defer sh.mu.Unlock()
+	sh.mu.RLock()
+	defer sh.mu.RUnlock()
 	_, ok := g.handleLabelBagAsOf(sh, k, handle, snap)
 	return ok
 }

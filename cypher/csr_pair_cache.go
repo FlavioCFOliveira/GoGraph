@@ -1,6 +1,8 @@
 package cypher
 
 import (
+	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 
@@ -140,7 +142,44 @@ type csrPairKey struct {
 	versioned bool
 }
 
-// csrPairCache is safe for concurrent use by any number of goroutines.
+// csrPairCache is safe for concurrent use by any number of goroutines. Every
+// method may be called concurrently with every other; the entry, the column
+// and both in-flight build slots are guarded by mu, which is never held while
+// a pair or a column is being built.
+//
+// # Concurrent misses build once (rmp #3287)
+//
+// Readers that miss at the same snapshot state wait for ONE build instead of
+// each running their own O(V+E) pass: [csrPairCache.loadOrBuild] for the pair
+// and [csrPairCache.columnFor] for its relationship-type column. The contract:
+//
+//   - one build per state: a miss that the in-flight build can serve
+//     ([csrPairFlight.canServe]) waits for it rather than building;
+//   - context-aware waiting: a waiter whose context ends returns ctx.Err()
+//     at once, and the build continues for the leader and every other waiter;
+//   - failures are not cached: a build that returns an error, panics or calls
+//     runtime.Goexit files nothing, and every waiter returns an error
+//     ([errCSRPairBuildAborted] for the last two) — none is left blocked;
+//   - bounded: at most ONE pair build and ONE column build are shared at a
+//     time, matching the single entry. A miss the in-flight build cannot serve
+//     builds privately, exactly as every miss did before, and no goroutine is
+//     ever spawned: the leader builds on its own goroutine;
+//   - hits are unchanged: one mutex acquisition, no allocation.
+//
+// Only snapshot (versioned) states are shared. A present-reading build
+// ([lpg.ReadView] with no snapshot) relies on its caller excluding writers
+// ([csr.BuildFromAdjListLive]); making such a caller wait on another
+// goroutine's build could wait on work that the caller's own exclusion blocks,
+// so those misses keep building privately.
+//
+// The design takes golang.org/x/sync/singleflight (v0.24.0, singleflight.go)
+// as prior art — a leader runs the work, duplicates wait and share its result,
+// the slot is cleared when the leader returns — and departs from it where this
+// project's rules require: completion is a closed channel rather than a
+// sync.WaitGroup so that a waiter can select on its context, and a leader's
+// panic is never recovered (the project forbids recover outside owned
+// goroutines); a deferred flag records the abort and wakes the waiters while
+// the panic keeps unwinding. No code is copied.
 type csrPairCache struct {
 	mu  sync.Mutex
 	fwd *csr.CSR[float64]
@@ -157,6 +196,16 @@ type csrPairCache struct {
 	col   *exec.RelTypeColumn
 	key   csrPairKey
 	valid bool
+	// flight is the pair build other missers may wait on, nil when none runs;
+	// colFlight is the same for the column. See the type's doc for why there
+	// is at most one of each.
+	flight    *csrPairFlight
+	colFlight *csrColumnFlight
+	// onFlightJoin, when non-nil, runs after a miss has joined an in-flight
+	// build and released the mutex, before it starts waiting. It is set only
+	// by tests, before the cache is shared, to know deterministically that
+	// every waiter has joined; production leaves it nil.
+	onFlightJoin func()
 	// beforeLookup, when non-nil, runs at the start of every lookup, after the
 	// caller drew its key and before the mutex is taken. It is set only by
 	// tests, before the cache is shared, to hold a reader inside that window
@@ -207,12 +256,251 @@ func (c *csrPairCache) getWithColumn(
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.valid || (c.key != key && !c.servesAcrossLocked(key, topo)) {
+	if !c.servesLocked(key, topo) {
 		metrics.IncCounter("cypher.csr_pair_cache.misses", 1)
 		return nil, nil, nil, csrPairKey{}, false
 	}
 	metrics.IncCounter("cypher.csr_pair_cache.hits", 1)
 	return c.fwd, c.rev, c.col, c.key, true
+}
+
+// servesLocked reports whether the entry exists and serves key, exactly or
+// across instants. The caller holds c.mu.
+func (c *csrPairCache) servesLocked(key csrPairKey, topo topoCommitSource) bool {
+	return c.valid && (c.key == key || c.servesAcrossLocked(key, topo))
+}
+
+// errCSRPairBuildAborted is what a waiter receives when the build it waited on
+// ended without a result because its leader panicked or called
+// runtime.Goexit. The waiter is woken rather than left blocked; the panic
+// itself keeps unwinding on the leader's goroutine.
+var errCSRPairBuildAborted = errors.New("cypher: shared CSR pair build aborted")
+
+// csrPairFlight is one in-flight pair build that concurrent missers wait on.
+// want is written once, before the flight is published under the cache mutex;
+// fwd, rev, at and err are written by the leader before done is closed and
+// only read after it, so the close orders them.
+type csrPairFlight struct {
+	done     chan struct{}
+	want     csrPairKey
+	fwd, rev *csr.CSR[float64]
+	at       csrPairKey
+	err      error
+}
+
+// canServe reports whether a miss for key should wait on this flight. It holds
+// when the keys are equal snapshot states, or when the pair the flight builds
+// may serve key across instants ([csrPairKey.servesAcross]) on the topology
+// bound read NOW. That bound only grows, so a flight it refuses now would be
+// refused after the build too; one it admits is re-checked under the mutex
+// after the build ([csrPairCache.loadOrBuild]), so admission here is an
+// optimisation and never the soundness argument.
+func (f *csrPairFlight) canServe(key csrPairKey, topo topoCommitSource) bool {
+	if !f.want.versioned || !key.versioned {
+		return false
+	}
+	return f.want == key || f.want.servesAcross(key, topo.TopoCommitTS())
+}
+
+// csrPairBuild builds a pair and returns the key it was sampled at, as
+// [csrPairFromGraphAt] does. It may fail; a failed build is never filed.
+type csrPairBuild func() (fwd, rev *csr.CSR[float64], at csrPairKey, err error)
+
+// loadOrBuild returns the pair for key: from the entry when it serves key,
+// from the in-flight build when that build can serve key, and otherwise from
+// build, which it runs on the calling goroutine and files with
+// [csrPairCache.put]. col is the entry's column on a hit and nil otherwise;
+// at is the key the returned pair is filed under. See [csrPairCache] for the
+// concurrency contract.
+//
+// A key that is not a snapshot state never joins nor leads a shared build.
+// err is non-nil only when build failed — directly for the caller that ran it,
+// or as the shared failure for a waiter — or when ctx ended while waiting.
+func (c *csrPairCache) loadOrBuild(
+	ctx context.Context, key csrPairKey, topo topoCommitSource, build csrPairBuild,
+) (fwd, rev *csr.CSR[float64], col *exec.RelTypeColumn, at csrPairKey, err error) {
+	if c.beforeLookup != nil {
+		c.beforeLookup()
+	}
+	c.mu.Lock()
+	if c.servesLocked(key, topo) {
+		fwd, rev, col, at = c.fwd, c.rev, c.col, c.key
+		c.mu.Unlock()
+		metrics.IncCounter("cypher.csr_pair_cache.hits", 1)
+		return fwd, rev, col, at, nil
+	}
+	fl := c.flight
+	switch {
+	case fl != nil && fl.canServe(key, topo):
+		hook := c.onFlightJoin
+		c.mu.Unlock()
+		if hook != nil {
+			hook()
+		}
+		return c.awaitPair(ctx, fl, key, topo, build)
+	case fl == nil && key.versioned:
+		fl = &csrPairFlight{done: make(chan struct{}), want: key}
+		c.flight = fl
+		c.mu.Unlock()
+		metrics.IncCounter("cypher.csr_pair_cache.misses", 1)
+		return c.leadPair(fl, build)
+	default:
+		c.mu.Unlock()
+		metrics.IncCounter("cypher.csr_pair_cache.misses", 1)
+		return c.buildPrivately(build)
+	}
+}
+
+// awaitPair waits for fl and returns what it built when that serves key. A
+// pair filed under exactly key is served directly; any other is re-checked
+// against the entry under the mutex, which is where [csrPairKey.servesAcross]
+// requires the topology bound to be read. A refused waiter builds privately,
+// so a reader is never handed a pair that does not describe its state.
+func (c *csrPairCache) awaitPair(
+	ctx context.Context, fl *csrPairFlight, key csrPairKey, topo topoCommitSource, build csrPairBuild,
+) (fwd, rev *csr.CSR[float64], col *exec.RelTypeColumn, at csrPairKey, err error) {
+	select {
+	case <-fl.done:
+	case <-ctx.Done():
+		metrics.IncCounter("cypher.csr_pair_cache.flight_abandoned", 1)
+		return nil, nil, nil, csrPairKey{}, ctx.Err()
+	}
+	if fl.err != nil {
+		return nil, nil, nil, csrPairKey{}, fl.err
+	}
+	if fl.at == key {
+		metrics.IncCounter("cypher.csr_pair_cache.flight_shared", 1)
+		return fl.fwd, fl.rev, nil, fl.at, nil
+	}
+	c.mu.Lock()
+	if c.servesLocked(key, topo) {
+		fwd, rev, col, at = c.fwd, c.rev, c.col, c.key
+		c.mu.Unlock()
+		metrics.IncCounter("cypher.csr_pair_cache.hits", 1)
+		return fwd, rev, col, at, nil
+	}
+	c.mu.Unlock()
+	metrics.IncCounter("cypher.csr_pair_cache.misses", 1)
+	return c.buildPrivately(build)
+}
+
+// leadPair runs build for the flight fl, files a successful result, then
+// clears the slot and wakes every waiter — on success, on error, and on a
+// panic or runtime.Goexit inside build, which it does not recover.
+func (c *csrPairCache) leadPair(
+	fl *csrPairFlight, build csrPairBuild,
+) (fwd, rev *csr.CSR[float64], col *exec.RelTypeColumn, at csrPairKey, err error) {
+	finished := false
+	defer func() {
+		if !finished {
+			fl.err = errCSRPairBuildAborted
+		}
+		c.mu.Lock()
+		if c.flight == fl {
+			c.flight = nil
+		}
+		c.mu.Unlock()
+		close(fl.done)
+	}()
+	fwd, rev, at, err = build()
+	finished = true
+	if err != nil {
+		fl.err = err
+		return nil, nil, nil, csrPairKey{}, err
+	}
+	fl.fwd, fl.rev, fl.at = fwd, rev, at
+	c.put(at, fwd, rev)
+	return fwd, rev, nil, at, nil
+}
+
+// buildPrivately runs build for one caller and files a successful result.
+func (c *csrPairCache) buildPrivately(
+	build csrPairBuild,
+) (fwd, rev *csr.CSR[float64], col *exec.RelTypeColumn, at csrPairKey, err error) {
+	fwd, rev, at, err = build()
+	if err != nil {
+		return nil, nil, nil, csrPairKey{}, err
+	}
+	c.put(at, fwd, rev)
+	return fwd, rev, nil, at, nil
+}
+
+// csrColumnFlight is one in-flight column build, for the pair filed under key.
+// col and err are written before done is closed and read only after it.
+type csrColumnFlight struct {
+	done chan struct{}
+	key  csrPairKey
+	col  *exec.RelTypeColumn
+	err  error
+}
+
+// columnFor returns the relationship-type column of the pair filed under key:
+// the entry's column when it is present, the in-flight column build for the
+// same key when one runs, and otherwise the result of build, run on the
+// calling goroutine and filed with [csrPairCache.putColumn]. Only a snapshot
+// key leads or joins a shared build. reused reports whether the column was
+// built by another goroutine. err is non-nil when build failed or ctx ended
+// while waiting; nothing is filed then.
+func (c *csrPairCache) columnFor(
+	ctx context.Context, key csrPairKey, build func() (*exec.RelTypeColumn, error),
+) (col *exec.RelTypeColumn, reused bool, err error) {
+	c.mu.Lock()
+	if c.valid && c.key == key && c.col != nil {
+		col = c.col
+		c.mu.Unlock()
+		return col, true, nil
+	}
+	fl := c.colFlight
+	switch {
+	case fl != nil && fl.key == key:
+		hook := c.onFlightJoin
+		c.mu.Unlock()
+		if hook != nil {
+			hook()
+		}
+		select {
+		case <-fl.done:
+		case <-ctx.Done():
+			metrics.IncCounter("cypher.csr_pair_cache.flight_abandoned", 1)
+			return nil, false, ctx.Err()
+		}
+		if fl.err != nil {
+			return nil, false, fl.err
+		}
+		return fl.col, true, nil
+	case fl == nil && key.versioned:
+		fl = &csrColumnFlight{done: make(chan struct{}), key: key}
+		c.colFlight = fl
+		c.mu.Unlock()
+		finished := false
+		defer func() {
+			if !finished {
+				fl.err = errCSRPairBuildAborted
+			}
+			c.mu.Lock()
+			if c.colFlight == fl {
+				c.colFlight = nil
+			}
+			c.mu.Unlock()
+			close(fl.done)
+		}()
+		col, err = build()
+		finished = true
+		if err != nil {
+			fl.err = err
+			return nil, false, err
+		}
+		fl.col = col
+		c.putColumn(key, col)
+		return col, false, nil
+	default:
+		c.mu.Unlock()
+		if col, err = build(); err != nil {
+			return nil, false, err
+		}
+		c.putColumn(key, col)
+		return col, false, nil
+	}
 }
 
 // servesAcrossLocked reports whether the valid entry also serves key, reading
@@ -389,12 +677,37 @@ func csrPairCachedAt(
 		f, r, built := csrPairFromGraphAt(g)
 		return f, r, built
 	}
-	if f, r, at, ok := cache.get(csrPairKeyFor(g), g); ok {
-		return f, r, at
+	f, r, _, at := cache.pairFor(g)
+	return f, r, at
+}
+
+// pairFor is the production entry to [csrPairCache.loadOrBuild] for the
+// snapshot g reads at, returning the pair, its column when the entry holds
+// one, and the key the pair is filed under.
+//
+// It waits without a deadline because [exec.AdjacencySource], the only route
+// production reaches it by, can carry neither a context nor an error: the
+// wait is bounded by one build, the work the waiter would otherwise have done
+// itself. The only error the shared build can return in production is
+// [errCSRPairBuildAborted] (its leader panicked); this caller then builds the
+// pair itself, as every caller did before builds were shared, so a defect in
+// the build surfaces on this goroutine too rather than being masked.
+func (c *csrPairCache) pairFor(
+	g *lpg.ReadView[string, float64],
+) (fwd, rev *csr.CSR[float64], col *exec.RelTypeColumn, at csrPairKey) {
+	f, r, col, at, err := c.loadOrBuild(context.Background(), csrPairKeyFor(g), g, func() (
+		*csr.CSR[float64], *csr.CSR[float64], csrPairKey, error,
+	) {
+		f, r, k := csrPairFromGraphAt(g)
+		return f, r, k, nil
+	})
+	if err == nil {
+		return f, r, col, at
 	}
-	f, r, built := csrPairFromGraphAt(g)
-	cache.put(built, f, r)
-	return f, r, built
+	metrics.IncCounter("cypher.csr_pair_cache.misses", 1)
+	f, r, at = csrPairFromGraphAt(g)
+	c.put(at, f, r)
+	return f, r, nil, at
 }
 
 // countCSRPairBypass records ONE consultation of the engine-scoped pair cache
@@ -412,7 +725,12 @@ func csrPairCachedAt(
 //
 // With this counter the partition is exact:
 //
-//	hits + misses + bypasses_{no_cache,own_writes} = every consultation
+//	hits + misses + flight_shared + flight_abandoned
+//	     + bypasses_{no_cache,own_writes} = every consultation
+//
+// flight_shared counts a miss served by another goroutine's in-flight build and
+// flight_abandoned a waiter whose context ended first (rmp #3287); neither
+// builds, so the identity with the build counter below is unchanged.
 //
 // # Why it is non-vacuous
 //
@@ -534,9 +852,11 @@ var csrPairAbsentCacheBuildCount atomic.Uint64
 // The column is built LAZILY: an untyped workload never pays for one. It is built
 // OUTSIDE the cache mutex, deliberately — it is an O(V+E) sweep, and serialising
 // concurrent queries behind it is exactly the hot-path contention this project's
-// concurrency mandates forbid. Two racers may therefore both build one; both
-// results are equally valid for the state they were built against, and whichever
-// lands last is kept.
+// concurrency mandates forbid. Concurrent missers at one snapshot state share
+// ONE build of each — the pair and then the column — through
+// [csrPairCache.pairFor] and [csrPairCache.columnFor] (rmp #3287). A miss the
+// in-flight build cannot serve builds its own; both results are equally valid
+// for the state they were built against, and whichever lands last is kept.
 func csrPairAndColumnCachedFor(
 	bopts *buildOpts, g *lpg.ReadView[string, float64],
 ) (fwd, rev *csr.CSR[float64], col *exec.RelTypeColumn) {
@@ -557,23 +877,149 @@ func csrPairAndColumnCachedFor(
 		f, r, _ := csrPairFromGraphAt(g)
 		return f, r, buildRelTypeColumn(g, f, r)
 	}
-	key := csrPairKeyFor(g)
-	f, r, c, at, ok := cache.getWithColumn(key, g)
-	if ok {
-		key = at
-	} else {
-		var built csrPairKey
-		f, r, built = csrPairFromGraphAt(g)
-		cache.put(built, f, r)
-		key, c = built, nil
+	f, r, c, key := cache.pairFor(g)
+	if c != nil {
+		metrics.IncCounter("cypher.reltype_column.reuses", 1)
+		return f, r, c
 	}
-	if c == nil {
-		c = buildRelTypeColumn(g, f, r)
-		cache.putColumn(key, c)
-	} else {
+	return f, r, cache.columnOfPair(g, f, r, key)
+}
+
+// columnOfPair returns the relationship-type column of the pair (f, r) filed
+// under key, through [csrPairCache.columnFor]: the entry's column, the
+// in-flight build's, or a build run here and filed against key.
+func (c *csrPairCache) columnOfPair(
+	g *lpg.ReadView[string, float64], f, r *csr.CSR[float64], key csrPairKey,
+) *exec.RelTypeColumn {
+	// Waits without a deadline, for the reason [csrPairCache.pairFor] gives.
+	col, reused, err := c.columnFor(context.Background(), key, func() (*exec.RelTypeColumn, error) {
+		return buildRelTypeColumn(g, f, r), nil
+	})
+	if err != nil {
+		// Only errCSRPairBuildAborted: the shared column build's leader
+		// panicked. Build here so the defect surfaces on this goroutine too.
+		col = buildRelTypeColumn(g, f, r)
+		c.putColumn(key, col)
+		return col
+	}
+	if reused {
 		metrics.IncCounter("cypher.reltype_column.reuses", 1)
 	}
-	return f, r, c
+	return col
+}
+
+// csrPairMemo is one read statement's memo of the CSR pair and the
+// relationship-type column it resolved at its snapshot (rmp #3291).
+//
+// # Why the engine cache alone is not enough
+//
+// [exec.Expand.Init] runs once per OUTER ROW under Apply, and each Init asks
+// its [exec.AdjacencySource] for the adjacency again. The engine cache answers
+// those repeats only while its single entry serves the statement's snapshot.
+// A reader whose snapshot predates the newest topology commit is refused by
+// [csrPairKey.servesAcross] once a newer reader has filed its pair, its own
+// build is then dropped as stale by [csrPairCache.put], and so it rebuilt the
+// pair and its column on EVERY outer row. Measured on the mixed load test
+// (rmp #3289): 5.0 misses per read at 64 workers and 8.6 at 1024, against
+// 0.11 at one, with the rebuilds ~92 % of read CPU.
+//
+// # Why reuse within a statement is sound
+//
+// A pure snapshot read — a snapshot with transaction id zero, which sees no
+// uncommitted write of its own — observes exactly the commits published at
+// its start instant, for the whole statement. The pair and column built for
+// that snapshot therefore describe every Init of the statement, whatever
+// commits or cache replacements happen meanwhile. Every other view keeps
+// resolving per Init: a present-time view (no snapshot) has no fixed instant,
+// and a write transaction's view changes with its own writes and must not
+// share across transactions either (rmp #2317, #2446). Entries record the
+// snapshot they were resolved at and serve only that snapshot.
+//
+// The memo changes neither the engine cache nor its semantics: a statement's
+// FIRST resolution goes through the cache exactly as before, and only the
+// repeats are answered here.
+//
+// # Concurrency
+//
+// csrPairMemo is safe for concurrent use: operators built for morsel-parallel
+// workers share it through [buildOpts.forWorker]'s value copy. Entries are
+// immutable and published with one atomic pointer swap, so a lookup is one
+// atomic load and takes no lock. Two goroutines that miss together both
+// resolve through the cache, and the first to publish wins.
+type csrPairMemo struct {
+	cur atomic.Pointer[csrPairMemoEntry]
+}
+
+// csrPairMemoEntry is one immutable resolution: the pair, its key, and the
+// column when a typed operator has needed one.
+type csrPairMemoEntry struct {
+	snap     *lpg.Snapshot
+	fwd, rev *csr.CSR[float64]
+	col      *exec.RelTypeColumn
+	at       csrPairKey
+}
+
+// statementPairMemo returns the memo and the snapshot it may serve for g, or
+// a nil memo when g's resolutions must not be reused within the statement:
+// no memo or no engine cache behind the build, no view, a present-time view,
+// or a view that carries its own writes.
+func statementPairMemo(bopts *buildOpts, g *lpg.ReadView[string, float64]) (*csrPairMemo, *lpg.Snapshot) {
+	if bopts == nil || bopts.csrPairMemo == nil || bopts.csrPairCache == nil || g == nil {
+		return nil, nil
+	}
+	snap := g.Snapshot()
+	if snap == nil || snap.TxID() != 0 {
+		return nil, nil
+	}
+	return bopts.csrPairMemo, snap
+}
+
+// statementPair is [csrPairCachedFor] answered from the statement's memo
+// after its first resolution; see [csrPairMemo].
+func statementPair(bopts *buildOpts, g *lpg.ReadView[string, float64]) (fwd, rev *csr.CSR[float64]) {
+	m, snap := statementPairMemo(bopts, g)
+	if m == nil {
+		return csrPairCachedFor(bopts, g)
+	}
+	cur := m.cur.Load()
+	if cur != nil && cur.snap == snap {
+		return cur.fwd, cur.rev
+	}
+	f, r, col, at := bopts.csrPairCache.pairFor(g)
+	m.cur.CompareAndSwap(cur, &csrPairMemoEntry{snap: snap, fwd: f, rev: r, col: col, at: at})
+	return f, r
+}
+
+// statementPairAndColumn is [csrPairAndColumnCachedFor] answered from the
+// statement's memo after its first resolution; see [csrPairMemo]. A memoised
+// pair without a column gains one from [csrPairCache.columnOfPair], filed
+// against the key the pair was resolved under.
+func statementPairAndColumn(
+	bopts *buildOpts, g *lpg.ReadView[string, float64],
+) (fwd, rev *csr.CSR[float64], col *exec.RelTypeColumn) {
+	m, snap := statementPairMemo(bopts, g)
+	if m == nil {
+		return csrPairAndColumnCachedFor(bopts, g)
+	}
+	cache := bopts.csrPairCache
+	cur := m.cur.Load()
+	var at csrPairKey
+	if cur != nil && cur.snap == snap {
+		if cur.col != nil {
+			return cur.fwd, cur.rev, cur.col
+		}
+		fwd, rev, at = cur.fwd, cur.rev, cur.at
+	} else {
+		fwd, rev, col, at = cache.pairFor(g)
+		if col != nil {
+			metrics.IncCounter("cypher.reltype_column.reuses", 1)
+		}
+	}
+	if col == nil {
+		col = cache.columnOfPair(g, fwd, rev, at)
+	}
+	m.cur.CompareAndSwap(cur, &csrPairMemoEntry{snap: snap, fwd: fwd, rev: rev, col: col, at: at})
+	return fwd, rev, col
 }
 
 // expandAdjacencySource returns an [exec.AdjacencySource] that resolves the CSR
@@ -602,12 +1048,12 @@ func expandAdjacencySource(
 ) exec.AdjacencySource {
 	if len(relTypes) == 0 {
 		return func() (exec.CSRAdjacency, exec.CSRAdjacency, exec.RelTypeAdmit) {
-			fwd, rev := csrPairCachedFor(bopts, g)
+			fwd, rev := statementPair(bopts, g)
 			return fwd, rev, exec.RelTypeAdmit{}
 		}
 	}
 	return func() (exec.CSRAdjacency, exec.CSRAdjacency, exec.RelTypeAdmit) {
-		fwd, rev, col := csrPairAndColumnCachedFor(bopts, g)
+		fwd, rev, col := statementPairAndColumn(bopts, g)
 		return fwd, rev, col.Admit(relTypeCodesFor(g, relTypes))
 	}
 }
@@ -621,12 +1067,12 @@ func intersectAdjacencySource(
 ) exec.IntersectAdjacencySource {
 	if len(midRelTypes) == 0 && len(endRelTypes) == 0 {
 		return func() (exec.CSRAdjacency, exec.CSRAdjacency, exec.RelTypeAdmit, exec.RelTypeAdmit) {
-			fwd, rev := csrPairCachedFor(bopts, g)
+			fwd, rev := statementPair(bopts, g)
 			return fwd, rev, exec.RelTypeAdmit{}, exec.RelTypeAdmit{}
 		}
 	}
 	return func() (exec.CSRAdjacency, exec.CSRAdjacency, exec.RelTypeAdmit, exec.RelTypeAdmit) {
-		fwd, rev, col := csrPairAndColumnCachedFor(bopts, g)
+		fwd, rev, col := statementPairAndColumn(bopts, g)
 		var mid, end exec.RelTypeAdmit
 		if len(midRelTypes) > 0 {
 			mid = col.Admit(relTypeCodesFor(g, midRelTypes))
