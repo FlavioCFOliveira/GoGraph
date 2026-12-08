@@ -108,36 +108,70 @@ type txRunner interface {
 	RunInTx(ctx context.Context, query string, params map[string]expr.Value) (*cypher.Result, error)
 }
 
-// idParams is one reusable Cypher parameter map {"id": …} per worker: an
-// operation binds its id into its worker's map instead of building a map, so
-// the timed operation allocates no parameter map. A map is written and read
-// only by its own worker, and the engine keeps no reference to it once the
-// statement's Result is closed.
+// errNotPrepared is returned by an Op whose parameter map its Prepare did not
+// bind: a workload that forgot to declare its [Prepare].
+var errNotPrepared = errors.New("contention: operation parameters not prepared")
+
+// idParams is n reusable Cypher parameter maps {"id": …} per worker, one per
+// statement of an operation. The workload's [Prepare] binds the operation's
+// ids into its worker's maps (bind), outside the timed operation; the
+// operation only looks the maps up (params), so it neither builds a map nor
+// writes one. A map is written and read only by its own worker, and the
+// engine keeps no reference to it once the statement's Result is closed.
 type idParams struct {
-	slots *perWorker[map[string]expr.Value]
+	slots *perWorker[[]map[string]expr.Value]
+	n     int
 }
 
-func newIDParams() idParams { return idParams{slots: newPerWorker[map[string]expr.Value]()} }
+// newIDParams returns the parameter maps of a one-statement operation.
+func newIDParams() idParams { return newIDParamsN(1) }
 
-// bind returns worker's parameter map holding id.
-func (p idParams) bind(worker int, id int64) (map[string]expr.Value, error) {
-	m, err := p.slots.get(worker)
+// newIDParamsN returns the parameter maps of an n-statement operation.
+func newIDParamsN(n int) idParams {
+	return idParams{slots: newPerWorker[[]map[string]expr.Value](), n: n}
+}
+
+// bind writes id into worker's map of statement k. It is Prepare's work.
+func (p idParams) bind(worker, k int, id int64) error {
+	ms, err := p.slots.get(worker)
+	if err != nil {
+		return err
+	}
+	if *ms == nil {
+		*ms = make([]map[string]expr.Value, p.n)
+		for i := range *ms {
+			(*ms)[i] = make(map[string]expr.Value, 1)
+		}
+	}
+	(*ms)[k]["id"] = expr.IntegerValue(id)
+	return nil
+}
+
+// params returns worker's map of statement k, as its Prepare bound it.
+func (p idParams) params(worker, k int) (map[string]expr.Value, error) {
+	ms, err := p.slots.get(worker)
 	if err != nil {
 		return nil, err
 	}
-	if *m == nil {
-		*m = make(map[string]expr.Value, 1)
+	if *ms == nil {
+		return nil, errNotPrepared
 	}
-	(*m)["id"] = expr.IntegerValue(id)
-	return *m, nil
+	return (*ms)[k], nil
+}
+
+// prepareCreate is the [Prepare] of an operation that is one [cypherCreate]
+// of createID(worker, iter).
+func (p idParams) prepareCreate(worker, iter int) error {
+	return p.bind(worker, 0, createID(worker, iter))
 }
 
 // cypherCreate runs one CREATE of id through r, with worker's parameter map
-// from ps, and returns Out{Key: id, Val: packed counters}. It closes the
-// Result, as the cypher.Result contract requires of every successful call.
-// The counters are packed before the Close because the Result owns them.
+// from ps, which the workload's Prepare bound to id (prepareCreate), and
+// returns Out{Key: id, Val: packed counters}. It closes the Result, as the
+// cypher.Result contract requires of every successful call. The counters are
+// packed before the Close because the Result owns them.
 func cypherCreate(ctx context.Context, r txRunner, ps idParams, worker int, id int64) (Out, error) {
-	params, err := ps.bind(worker, id)
+	params, err := ps.params(worker, 0)
 	if err != nil {
 		return Out{}, err
 	}
@@ -174,8 +208,7 @@ func checkCreateID(worker, iter int, out Out, id, effects uint64) (uint64, error
 // cell (one allocation per row for most integers), work the timed operation
 // never did before it had an output. [checkRows] drains, verifies and closes
 // the Result outside the timed region. A caller that never checks the output
-// (the standalone observatory) leaves the Result to the cypher.Result
-// finaliser, exactly as these workloads always did.
+// (the sweep's drive) leaves the Result to the cypher.Result finaliser.
 func cypherRows(ctx context.Context, eng *cypher.Engine, query string) (Out, error) {
 	res, err := eng.Run(ctx, query, nil)
 	if err != nil {

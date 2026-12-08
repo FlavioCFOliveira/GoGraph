@@ -25,7 +25,7 @@ func driveSmoke(t *testing.T, w Workload, n int) {
 	})
 	ctx := context.Background()
 	for i := range n {
-		out, err := fx.Op(ctx, 0, i)
+		out, err := runOp(ctx, fx, 0, i)
 		if err != nil {
 			t.Fatalf("%s: op %d: %v", w.Name, i, err)
 		}
@@ -184,7 +184,7 @@ func driveSmokeConcurrent(t *testing.T, w Workload, workers, opsPerWorker int) {
 		go func() {
 			defer wg.Done()
 			for i := range opsPerWorker {
-				out, err := fx.Op(ctx, worker, i)
+				out, err := runOp(ctx, fx, worker, i)
 				if err == nil {
 					_, err = fx.Check(worker, i, out)
 				}

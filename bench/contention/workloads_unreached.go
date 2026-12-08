@@ -190,10 +190,11 @@ func indexManagerWorkload() Workload {
 			if err != nil {
 				return Fixture{}, err
 			}
+			names := newDDLNames()
 			op := func(_ context.Context, worker, iter int) (Out, error) {
-				return indexManagerOp(m, worker, iter)
+				return indexManagerOp(m, names, worker, iter)
 			}
-			return Fixture{Op: op, Check: checkIndexManager(m), Teardown: noTeardown}, nil
+			return Fixture{Prepare: names.prepare, Op: op, Check: checkIndexManager(m), Teardown: noTeardown}, nil
 		},
 	}
 }
@@ -205,13 +206,16 @@ func indexManagerWorkload() Workload {
 // Output: a DDL operation is Out{Key: kindDDL, Val: len(ListIndexes()) while
 // its own index existed}; a read is Out{Key: kindRead, Val: Count()}; a change
 // is Out{Key: label, Val: node}. See [checkIndexManager].
-func indexManagerOp(m *index.Manager, worker, iter int) (Out, error) {
+func indexManagerOp(m *index.Manager, names ddlNames, worker, iter int) (Out, error) {
 	switch {
 	case (worker+iter)%indexManagerDDLEvery == 0:
 		// Names are per worker AND per iteration, so two workers never collide
 		// on the same name and ErrIndexExists is a real defect rather than an
-		// expected race.
-		name := indexManagerDDLName(worker, iter)
+		// expected race. Prepare formatted it (ddlNames.prepare).
+		name, err := names.name(worker)
+		if err != nil {
+			return Out{}, err
+		}
 		if err := m.CreateIndex(name, label.NewNodeIndex()); err != nil {
 			return Out{}, fmt.Errorf("CreateIndex: %w", err)
 		}
@@ -249,6 +253,41 @@ func indexManagerChange(worker, iter int) (uint32, graph.NodeID) {
 
 // indexManagerDDLName is the index one DDL operation creates and drops.
 func indexManagerDDLName(worker, iter int) string { return fmt.Sprintf("ddl-%d-%d", worker, iter) }
+
+// ddlNames holds, per worker, the index name of that worker's next
+// index-manager-fanout DDL operation: its [Prepare] (prepare) formats the
+// name outside the timed operation, which only reads it (name).
+type ddlNames struct {
+	slots *perWorker[string]
+}
+
+func newDDLNames() ddlNames { return ddlNames{slots: newPerWorker[string]()} }
+
+// prepare is the [Prepare] of index-manager-fanout: a DDL operation's name is
+// formatted into its worker's slot; other operations bind nothing.
+func (d ddlNames) prepare(worker, iter int) error {
+	if (worker+iter)%indexManagerDDLEvery != 0 {
+		return nil
+	}
+	s, err := d.slots.get(worker)
+	if err != nil {
+		return err
+	}
+	*s = indexManagerDDLName(worker, iter)
+	return nil
+}
+
+// name returns the name prepare formatted for worker's operation.
+func (d ddlNames) name(worker int) (string, error) {
+	s, err := d.slots.get(worker)
+	if err != nil {
+		return "", err
+	}
+	if *s == "" {
+		return "", errNotPrepared
+	}
+	return *s, nil
+}
 
 // newIndexManager builds a Manager with its [indexManagerSubscribers] label
 // indexes.

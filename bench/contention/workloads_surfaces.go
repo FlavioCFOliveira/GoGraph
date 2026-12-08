@@ -441,9 +441,12 @@ func mvccWorkloads() []Workload {
 				sessions := newPerWorker[*cypher.Session]()
 				ps := newIDParams()
 				op := func(ctx context.Context, worker, iter int) (Out, error) {
-					return sessionCreate(ctx, eng, sessions, ps, worker, iter)
+					return sessionCreate(ctx, sessions, ps, worker, iter)
 				}
-				return Fixture{Op: op, Check: checkCreate, Teardown: noTeardown}, nil
+				prep := func(worker, iter int) error {
+					return sessionPrepare(eng, sessions, ps, worker, iter)
+				}
+				return Fixture{Prepare: prep, Op: op, Check: checkCreate, Teardown: noTeardown}, nil
 			},
 		},
 		{
@@ -459,15 +462,23 @@ func mvccWorkloads() []Workload {
 					return Fixture{}, err
 				}
 				eng := cypher.NewEngine(g)
-				ps := newIDParams()
+				ps := newIDParamsN(explicitTxStatements)
+				prep := func(worker, iter int) error {
+					for k := range explicitTxStatements {
+						if err := ps.bind(worker, k, explicitTxID(worker, iter, k)); err != nil {
+							return err
+						}
+					}
+					return nil
+				}
 				op := func(ctx context.Context, worker, iter int) (Out, error) {
 					tx, err := eng.BeginTx(ctx)
 					if err != nil {
 						return Out{}, err
 					}
 					out := Out{Key: uint64(explicitTxID(worker, iter, 0))} //nolint:gosec // G115: non-negative
-					for k := range 3 {
-						params, err := ps.bind(worker, explicitTxID(worker, iter, k))
+					for k := range explicitTxStatements {
+						params, err := ps.params(worker, k)
 						if err != nil {
 							_ = tx.Rollback()
 							return Out{}, err
@@ -486,9 +497,9 @@ func mvccWorkloads() []Workload {
 					return out, tx.Commit()
 				}
 				check := func(worker, iter int, out Out) (uint64, error) {
-					return checkCreateID(worker, iter, out, uint64(explicitTxID(worker, iter, 0)), createEffects(3)) //nolint:gosec // G115: non-negative
+					return checkCreateID(worker, iter, out, uint64(explicitTxID(worker, iter, 0)), createEffects(explicitTxStatements)) //nolint:gosec // G115: non-negative
 				}
-				return Fixture{Op: op, Check: check, Teardown: noTeardown}, nil
+				return Fixture{Prepare: prep, Op: op, Check: check, Teardown: noTeardown}, nil
 			},
 		},
 	}
@@ -573,26 +584,46 @@ func serviceWorkloads() []Workload {
 				op := func(ctx context.Context, worker, iter int) (Out, error) {
 					return cypherCreate(ctx, eng, ps, worker, createID(worker, iter))
 				}
-				return Fixture{Op: op, Check: checkCreate, Teardown: teardown}, nil
+				return Fixture{Prepare: ps.prepareCreate, Op: op, Check: checkCreate, Teardown: teardown}, nil
 			},
 		},
 	}
 }
+
+// explicitTxStatements is the number of CREATE statements one mvcc-explicit-tx
+// operation runs in its transaction.
+const explicitTxStatements = 3
 
 // explicitTxID is the id statement k of an mvcc-explicit-tx operation writes.
 func explicitTxID(worker, iter, k int) int64 {
 	return int64(worker)<<40 + int64(iter)*4 + int64(k)
 }
 
+// sessionPrepare is the [Prepare] of an mvcc-session-write operation, shared
+// with its ceiling arm: it opens the worker's long-lived session on eng at the
+// worker's first operation and binds the operation's id, so the operation
+// does neither.
+func sessionPrepare(eng *cypher.Engine, sessions *perWorker[*cypher.Session], ps idParams, worker, iter int) error {
+	slot, err := sessions.get(worker)
+	if err != nil {
+		return err
+	}
+	if *slot == nil {
+		*slot = eng.NewSession()
+	}
+	return ps.prepareCreate(worker, iter)
+}
+
 // sessionCreate is one mvcc-session-write operation, shared with its ceiling
-// arm: a create through this worker's own long-lived session.
-func sessionCreate(ctx context.Context, eng *cypher.Engine, sessions *perWorker[*cypher.Session], ps idParams, worker, iter int) (Out, error) {
+// arm: a create through this worker's own long-lived session, which
+// sessionPrepare opened.
+func sessionCreate(ctx context.Context, sessions *perWorker[*cypher.Session], ps idParams, worker, iter int) (Out, error) {
 	slot, err := sessions.get(worker)
 	if err != nil {
 		return Out{}, err
 	}
 	if *slot == nil {
-		*slot = eng.NewSession()
+		return Out{}, errNotPrepared
 	}
 	return cypherCreate(ctx, *slot, ps, worker, createID(worker, iter))
 }

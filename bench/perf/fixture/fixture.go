@@ -12,14 +12,18 @@
 // identical layout. A store fixture is built once into
 // <data.dir>/fixtures/<key>, published with one atomic rename; every process
 // copies it into <data.dir>/proc/<pid>/ before opening it, hashing every file
-// while copying and refusing a copy whose files or logical content differ
-// from the recorded fingerprint. Nothing is written outside data.dir; the data
+// while copying and refusing a copy whose files differ from the recorded
+// fingerprint; Fixture.Verify then refuses a graph whose logical content
+// differs. A benchmark opens a fixture in its measured Do (OpenRun) and
+// verifies it in its unmeasured Verify (VerifyRun), so a fixture row times
+// the build and open only; on a first build the logical fingerprint is
+// computed then too and recorded with the pristine fixture. Nothing is written outside data.dir; the data
 // directory belongs on the RAM drive (CLAUDE.md, Tests and validation).
 //
-// Concurrency: Build and Open are safe for concurrent use, also across
-// processes sharing one data directory. A Fixture is safe for concurrent reads
-// of its graph (lpg.Graph's own contract); Close and Erase must not run
-// concurrently with any other use of it.
+// Concurrency: Build, Open and OpenUnverified are safe for concurrent use,
+// also across processes sharing one data directory. A Fixture is safe for
+// concurrent reads of its graph (lpg.Graph's own contract); Verify, Close and
+// Erase must not run concurrently with any other use of it.
 package fixture
 
 import (
@@ -275,61 +279,136 @@ func readFingerprint(dir string) (Fingerprint, error) {
 }
 
 // Build makes sure the pristine store fixture of s exists under
-// dataDir/fixtures and returns its fingerprint. A fixture already built, by
-// this or another process, is reused.
+// dataDir/fixtures and returns its complete fingerprint. A fixture already
+// built, by this or another process, is reused. When the recorded logical
+// fingerprint is still pending (see build), Build computes it from the
+// generated graph and records it.
 func Build(ctx context.Context, dataDir string, s Spec) (Fingerprint, error) {
-	if err := s.validate(); err != nil {
+	fp, b, err := build(ctx, dataDir, s)
+	if err != nil || !fp.Pending {
+		closeBuilder(b)
+		return fp, err
+	}
+	want, err := referenceLogical(s, b)
+	if err != nil {
 		return Fingerprint{}, err
 	}
+	fp.Logical, fp.Pending = want, false
+	return fp, recordFingerprint(dataDir, fp)
+}
+
+// build makes sure the pristine store fixture of s exists and returns its
+// recorded fingerprint, and, when this call generated the content, the
+// finished builder (the caller closes its graph). A fixture it publishes
+// records its files but not yet its logical fingerprint (Pending): the logical
+// fingerprint is computed outside the build, from the builder's graph, by
+// Fixture.Verify or Build, and recorded then (recordFingerprint), so a fixture
+// row's measured build does not hash the graph.
+func build(ctx context.Context, dataDir string, s Spec) (Fingerprint, *bulkimport.Builder[float64], error) {
+	if err := s.validate(); err != nil {
+		return Fingerprint{}, nil, err
+	}
 	if dataDir == "" {
-		return Fingerprint{}, ErrNoDataDir
+		return Fingerprint{}, nil, ErrNoDataDir
 	}
 	root := filepath.Join(dataDir, "fixtures")
 	final := filepath.Join(root, s.Key())
 	if fp, err := readFingerprint(final); err == nil || !errors.Is(err, fs.ErrNotExist) {
-		return fp, err
+		return fp, nil, err
 	}
 	if err := os.MkdirAll(root, 0o750); err != nil {
-		return Fingerprint{}, err
+		return Fingerprint{}, nil, err
 	}
 	tmp, err := os.MkdirTemp(root, ".tmp-"+s.Key()+"-")
 	if err != nil {
-		return Fingerprint{}, err
+		return Fingerprint{}, nil, err
 	}
 	defer os.RemoveAll(tmp) //nolint:errcheck // best-effort removal of the assembly directory; a no-op after the rename
 
 	b, err := buildGraph(s)
 	if err != nil {
-		return Fingerprint{}, err
+		return Fingerprint{}, nil, err
 	}
-	logical, err := Logical(b.Graph())
-	if err != nil {
-		return Fingerprint{}, err
-	}
+	ok := false
+	defer func() {
+		if !ok {
+			closeBuilder(b)
+		}
+	}()
 	storeDir := filepath.Join(tmp, "store")
 	if _, err := bulkimport.Publish(ctx, storeDir, b); err != nil {
-		return Fingerprint{}, fmt.Errorf("fixture: publish %s: %w", s.Key(), err)
+		return Fingerprint{}, nil, fmt.Errorf("fixture: publish %s: %w", s.Key(), err)
 	}
 	files, err := copyTree(storeDir, "")
 	if err != nil {
-		return Fingerprint{}, err
+		return Fingerprint{}, nil, err
 	}
-	fp := Fingerprint{Key: s.Key(), Logical: logical, Files: files, Shards: graph.MapperShards}
+	fp := Fingerprint{Key: s.Key(), Pending: true, Files: files, Shards: graph.MapperShards}
 	data, err := json.MarshalIndent(fp, "", "  ")
 	if err != nil {
-		return Fingerprint{}, err
+		return Fingerprint{}, nil, err
 	}
 	if err := os.WriteFile(filepath.Join(tmp, fingerprintFile), data, 0o600); err != nil {
-		return Fingerprint{}, err
+		return Fingerprint{}, nil, err
 	}
 	if err := os.Rename(tmp, final); err != nil {
-		// Another process published the same key first: reuse its build.
-		if won, rerr := readFingerprint(final); rerr == nil {
-			return won, nil
+		// Another process published the same key first: reuse its build. The
+		// builder holds identical content (same spec), so it still serves as
+		// the logical reference.
+		won, rerr := readFingerprint(final)
+		if rerr != nil {
+			return Fingerprint{}, nil, fmt.Errorf("fixture: publish %s: %w", s.Key(), err)
 		}
-		return Fingerprint{}, fmt.Errorf("fixture: publish %s: %w", s.Key(), err)
+		ok = true
+		return won, b, nil
 	}
-	return fp, nil
+	ok = true
+	return fp, b, nil
+}
+
+// closeBuilder closes the graph of a builder build returned, if any.
+func closeBuilder(b *bulkimport.Builder[float64]) {
+	if b != nil {
+		_ = b.Graph().Close() // an in-memory graph's vacuum stop; nothing is lost
+	}
+}
+
+// referenceLogical returns the logical fingerprint of the generated content
+// of s: of b's graph when b is not nil (b is closed), else of a fresh
+// generation (a fixture whose builder did not record it, for example after a
+// crash between publication and verification).
+func referenceLogical(s Spec, b *bulkimport.Builder[float64]) (uint64, error) {
+	if b == nil {
+		var err error
+		if b, err = buildGraph(s); err != nil {
+			return 0, err
+		}
+	}
+	defer closeBuilder(b)
+	return Logical(b.Graph())
+}
+
+// recordFingerprint replaces the recorded fingerprint of a pristine fixture
+// with fp atomically (a temporary file renamed over it); concurrent writers
+// write identical bytes.
+func recordFingerprint(dataDir string, fp Fingerprint) error {
+	dir := filepath.Join(dataDir, "fixtures", fp.Key)
+	data, err := json.MarshalIndent(fp, "", "  ")
+	if err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".fingerprint-")
+	if err != nil {
+		return err
+	}
+	_, werr := f.Write(data)
+	if err := errors.Join(werr, f.Close()); err != nil {
+		return errors.Join(err, os.Remove(f.Name()))
+	}
+	if err := os.Rename(f.Name(), filepath.Join(dir, fingerprintFile)); err != nil {
+		return errors.Join(err, os.Remove(f.Name()))
+	}
+	return nil
 }
 
 // OpenOptions configures Open.
@@ -362,13 +441,41 @@ type Fixture struct {
 	graph  *lpg.Graph[string, float64]
 	opened *store.Opened[string, float64]
 	dir    string
+	// verified is set by Verify once the logical fingerprint is confirmed.
+	verified bool
+	dataDir  string
+	// builder is the generated content of a first build, the logical
+	// reference Verify consumes; nil otherwise.
+	builder *bulkimport.Builder[float64]
 }
 
-// Open opens a fixture: a memory fixture is generated in place; a store
-// fixture is built if needed, copied into a private directory under
-// dataDir/proc/<pid> and opened there. The copy's files and the reopened
-// graph's logical content are checked against the fingerprint.
+// Open opens a fixture and verifies it: OpenUnverified followed by
+// Fixture.Verify. A fixture that fails the verification is closed and its
+// private copy erased.
 func Open(ctx context.Context, dataDir string, s Spec, opts OpenOptions) (*Fixture, error) {
+	f, err := OpenUnverified(ctx, dataDir, s, opts)
+	if err != nil {
+		return nil, err
+	}
+	if err := f.Verify(); err != nil {
+		return nil, errors.Join(err, f.Close(), f.Erase())
+	}
+	return f, nil
+}
+
+// OpenUnverified builds or opens a fixture and nothing else: a memory fixture
+// is generated in place; a store fixture is built if needed, copied into a
+// private directory under dataDir/proc/<pid> and opened there. The copy's
+// files are hashed while they are copied and checked against the recorded
+// fingerprint (the hash is part of the copy); the logical content is not
+// checked: call Fixture.Verify before trusting it. It is the measured body of
+// a fixture task, whose unmeasured Verify calls VerifyRun.
+//
+// Until Verify runs, Fingerprint().Logical is 0 for a memory fixture and the
+// recorded, not yet confirmed, value for a store fixture; a store fixture this
+// call built (first build) records none yet (Pending) and keeps the builder's
+// graph, the logical reference, until Verify or Close.
+func OpenUnverified(ctx context.Context, dataDir string, s Spec, opts OpenOptions) (*Fixture, error) {
 	if err := s.validate(); err != nil {
 		return nil, err
 	}
@@ -377,25 +484,27 @@ func Open(ctx context.Context, dataDir string, s Spec, opts OpenOptions) (*Fixtu
 		if err != nil {
 			return nil, err
 		}
-		logical, err := Logical(b.Graph())
-		if err != nil {
-			return nil, err
-		}
-		return &Fixture{spec: s, graph: b.Graph(), fp: Fingerprint{Key: s.Key(), Logical: logical, Shards: graph.MapperShards}}, nil
+		return &Fixture{spec: s, graph: b.Graph(), fp: Fingerprint{Key: s.Key(), Shards: graph.MapperShards}}, nil
 	}
-	fp, err := Build(ctx, dataDir, s)
+	fp, b, err := build(ctx, dataDir, s)
 	if err != nil {
 		return nil, err
 	}
+	if !fp.Pending {
+		closeBuilder(b)
+		b = nil
+	}
 	proc := ProcDir(dataDir)
 	if err := os.MkdirAll(proc, 0o750); err != nil {
+		closeBuilder(b)
 		return nil, err
 	}
 	dir, err := os.MkdirTemp(proc, s.Key()+"-")
 	if err != nil {
+		closeBuilder(b)
 		return nil, err
 	}
-	f := &Fixture{spec: s, fp: fp, dir: dir}
+	f := &Fixture{spec: s, fp: fp, dir: dir, dataDir: dataDir, builder: b}
 	ok := false
 	defer func() {
 		if !ok {
@@ -415,15 +524,48 @@ func Open(ctx context.Context, dataDir string, s Spec, opts OpenOptions) (*Fixtu
 		return nil, fmt.Errorf("fixture: open %s: %w", s.Key(), err)
 	}
 	f.graph = f.opened.Graph()
-	logical, err := Logical(f.graph)
-	if err != nil {
-		return nil, err
-	}
-	if logical != fp.Logical {
-		return nil, fmt.Errorf("%w: %s: reopened logical %016x, recorded %016x", ErrMismatch, s.Key(), logical, fp.Logical)
-	}
 	ok = true
 	return f, nil
+}
+
+// Verify computes the logical fingerprint of the opened graph (Logical): a
+// memory fixture records it in Fingerprint().Logical; a store fixture
+// requires it to equal the recorded one and fails with ErrMismatch
+// otherwise. When the recorded one is still pending (a first build), the
+// reference is the generated graph's fingerprint (referenceLogical), which is
+// then recorded with the pristine fixture. A verified fixture is not hashed
+// again. Call it before any write to the graph, and never concurrently with a
+// write (Logical's contract).
+func (f *Fixture) Verify() error {
+	if f.verified {
+		return nil
+	}
+	logical, err := Logical(f.graph)
+	if err != nil {
+		return err
+	}
+	if f.spec.Target == Store {
+		if f.fp.Pending {
+			b := f.builder
+			f.builder = nil
+			want, err := referenceLogical(f.spec, b)
+			if err != nil {
+				return err
+			}
+			if logical != want {
+				return fmt.Errorf("%w: %s: reopened logical %016x, generated %016x", ErrMismatch, f.spec.Key(), logical, want)
+			}
+			f.fp.Logical, f.fp.Pending = want, false
+			if err := recordFingerprint(f.dataDir, f.fp); err != nil {
+				return err
+			}
+		} else if logical != f.fp.Logical {
+			return fmt.Errorf("%w: %s: reopened logical %016x, recorded %016x", ErrMismatch, f.spec.Key(), logical, f.fp.Logical)
+		}
+	}
+	f.fp.Logical = logical
+	f.verified = true
+	return nil
 }
 
 // ProcDir is this process's private directory under dataDir.
@@ -450,8 +592,11 @@ func (f *Fixture) Spec() Spec { return f.spec }
 // Fingerprint returns the fixture's fingerprint.
 func (f *Fixture) Fingerprint() Fingerprint { return f.fp }
 
-// Close closes the opened store; it is a no-op for a memory fixture.
+// Close closes the opened store and releases a first build's reference
+// graph; it is a no-op for a memory fixture.
 func (f *Fixture) Close() error {
+	closeBuilder(f.builder)
+	f.builder = nil
 	if f.opened == nil {
 		return nil
 	}
@@ -489,31 +634,62 @@ func Register(reg *perf.Registry) error {
 	)
 }
 
-// OpenRun opens s with the run's data.dir and fsync properties and records
-// its fingerprint in the run header (annotation "fixture/<key>").
-func OpenRun(ctx context.Context, rc *perf.RunContext, s Spec) (*Fixture, error) {
+// Opener opens fixtures with one run's data.dir and fsync properties. A
+// fixture task builds it in its unmeasured Setup (NewOpener), so the measured
+// Do reads no property: Do calls Open.
+//
+// An Opener is a plain value, safe for concurrent use.
+type Opener struct {
+	dataDir string
+	opts    OpenOptions
+}
+
+// NewOpener reads the run's data.dir, fsync.latency and fsync.seed.
+func NewOpener(rc *perf.RunContext) (Opener, error) {
 	dataDir, err := rc.PropStr(PropDataDir)
 	if err != nil {
-		return nil, err
+		return Opener{}, err
 	}
-	var opts OpenOptions
+	o := Opener{dataDir: dataDir}
 	on, err := rc.PropBool(PropFsyncLatency)
 	if err != nil {
-		return nil, err
+		return Opener{}, err
 	}
 	if on {
 		seed, err := rc.PropInt(PropFsyncSeed)
 		if err != nil {
-			return nil, err
+			return Opener{}, err
 		}
-		opts.SyncLatency = wal.NewSyncLatency(uint64(seed), synclatency.Floor, synclatency.Max) //nolint:gosec // G115: a seed is a bit pattern
+		o.opts.SyncLatency = wal.NewSyncLatency(uint64(seed), synclatency.Floor, synclatency.Max) //nolint:gosec // G115: a seed is a bit pattern
 	}
-	f, err := Open(ctx, dataDir, s, opts)
+	return o, nil
+}
+
+// DataDir returns the run's data directory.
+func (o Opener) DataDir() string { return o.dataDir }
+
+// Open builds or opens s (OpenUnverified): the measured body of a fixture
+// task, whose unmeasured Verify must call VerifyRun.
+func (o Opener) Open(ctx context.Context, s Spec) (*Fixture, error) {
+	return OpenUnverified(ctx, o.dataDir, s, o.opts)
+}
+
+// OpenRun is NewOpener followed by Opener.Open, for unmeasured callers; a
+// fixture task reads the properties in Setup instead.
+func OpenRun(ctx context.Context, rc *perf.RunContext, s Spec) (*Fixture, error) {
+	o, err := NewOpener(rc)
 	if err != nil {
 		return nil, err
 	}
-	if err := rc.Annotate("fixture/"+s.Key(), f.Fingerprint()); err != nil {
-		return nil, errors.Join(err, f.Close())
+	return o.Open(ctx, s)
+}
+
+// VerifyRun verifies a fixture opened by OpenRun (Fixture.Verify) and records
+// its fingerprint in the run header (annotation "fixture/<key>"). It is
+// unmeasured work: call it from a task's Verify, or from an unmeasured Setup.
+func VerifyRun(rc *perf.RunContext, f *Fixture) error {
+	if err := f.Verify(); err != nil {
+		return err
 	}
-	return f, nil
+	return rc.Annotate("fixture/"+f.spec.Key(), f.Fingerprint())
 }

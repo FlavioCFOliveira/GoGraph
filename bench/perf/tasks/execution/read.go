@@ -197,9 +197,14 @@ type rowBuf struct {
 	rows int64
 }
 
-// drain runs a read query and consumes every row: it reads every value of
-// every row (Result.ValueAt) and keeps it, and nothing else. This is the
-// measured body of a read.
+// drain is the measured body of a read, and its timed region contains exactly
+// this: Engine.Run (parse, plan, execute; Run materialises every row before it
+// returns), then iterating every row of the Result with Next and reading every
+// value with ValueAt, which boxes a columnar cell at the API boundary, into
+// the reused buffer, then Result.Close. Consuming the rows stays inside the
+// timed region because reading a query's rows through the API is part of
+// executing it. Rendering and hashing the kept values is digest's work, after
+// the clock stops.
 func (b *rowBuf) drain(ctx context.Context, e *cypher.Engine, text string, params map[string]expr.Value) error {
 	b.vals, b.cols, b.rows = b.vals[:0], 0, 0
 	res, err := e.Run(ctx, text, params)
@@ -238,26 +243,34 @@ func readRows(ctx context.Context, e *cypher.Engine, r *renderer, text string, p
 	return b.digest(r), nil
 }
 
-// openEngine opens the fixture and engine of a CypherEngine execution. The
-// caller takes the graph's baseline counts (graphCounts) after the clock
-// stops.
-func openEngine(ctx context.Context, rc *perf.RunContext, target string, cold, csrCache bool) (*engineState, error) {
+// engineSpec reads the run properties a CypherEngine execution needs: the
+// fixture spec of target at the run's scale and seed, and the fixture opener.
+// It is unmeasured Setup work.
+func engineSpec(rc *perf.RunContext, target string) (fixture.Spec, fixture.Opener, error) {
 	scale, err := rc.PropStr(perf.PropScale)
 	if err != nil {
-		return nil, err
+		return fixture.Spec{}, fixture.Opener{}, err
 	}
 	nodes, degree, err := scaleSpec(scale)
 	if err != nil {
-		return nil, err
+		return fixture.Spec{}, fixture.Opener{}, err
 	}
 	spec := fixture.Spec{Generator: fixture.GenLDBCSNB, Nodes: nodes, Degree: degree, Target: fixture.Store}
 	if target == "memory" {
 		spec.Target = fixture.Memory
 	}
 	if spec.Seed, err = rc.Seed(); err != nil {
-		return nil, err
+		return fixture.Spec{}, fixture.Opener{}, err
 	}
-	f, err := fixture.OpenRun(ctx, rc, spec)
+	op, err := fixture.NewOpener(rc)
+	return spec, op, err
+}
+
+// openEngine opens the fixture (fixture.Opener.Open) and engine of a
+// CypherEngine execution. The caller verifies the fixture (fixture.VerifyRun)
+// and takes the graph's baseline counts (graphCounts) after the clock stops.
+func openEngine(ctx context.Context, op fixture.Opener, spec fixture.Spec, cold, csrCache bool) (*engineState, error) {
+	f, err := op.Open(ctx, spec)
 	if err != nil {
 		return nil, err
 	}
@@ -282,14 +295,26 @@ func registerRead(reg *perf.Registry, k keys) error {
 			return nil, fmt.Errorf("%w: CypherEngine(plancache: %q, csrpaircache: %q, target: %q): want warm|cold, on|off, store|memory",
 				perf.ErrInvalidValue, pc, cc, target)
 		}
-		// Do opens the fixture and the engine; Verify, after the clock stops,
-		// takes the baseline counts the write check reads, annotates the
-		// caches and returns the fixture's fingerprint.
-		var s *engineState
+		// Setup reads the fixture spec and properties; Do opens the fixture
+		// and the engine; Verify, after the clock stops,
+		// verifies the fixture's logical content and annotates its
+		// fingerprint (fixture.VerifyRun), takes the baseline counts the
+		// write check reads, annotates the caches and returns the
+		// fingerprint.
+		var (
+			s    *engineState
+			spec fixture.Spec
+			op   fixture.Opener
+		)
 		return &task{
+			setup: func(_ context.Context, rc *perf.RunContext) error {
+				var err error
+				spec, op, err = engineSpec(rc, target)
+				return err
+			},
 			do: func(ctx context.Context, rc *perf.RunContext, _ perf.Worker) (perf.Result, error) {
 				var err error
-				if s, err = openEngine(ctx, rc, target, pc == "cold", cc == "on"); err != nil {
+				if s, err = openEngine(ctx, op, spec, pc == "cold", cc == "on"); err != nil {
 					return perf.Result{}, err
 				}
 				if err := k.engine.Put(rc, s); err != nil {
@@ -298,6 +323,9 @@ func registerRead(reg *perf.Registry, k keys) error {
 				return perf.Result{Count: int64(s.fix.Graph().LiveOrder())}, nil //nolint:gosec // G115: node count
 			},
 			verify: func(ctx context.Context, rc *perf.RunContext, _ perf.Worker, _ perf.Result) (uint64, error) {
+				if err := fixture.VerifyRun(rc, s.fix); err != nil {
+					return 0, err
+				}
 				var err error
 				if s.baseline, err = graphCounts(ctx, s.eng); err != nil {
 					return 0, err

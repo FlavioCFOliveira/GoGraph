@@ -7,8 +7,9 @@
 // every path by a round trip. InterchangeOpen opens a deterministic LDBC-shaped
 // memory fixture (bench/perf/fixture), converts it to the codecs' int64-weight
 // graph and writes the read inputs under the process's private data directory
-// (fixture.ProcDir), outside the timed region (Lucene §11 #7,
-// BT/tasks/WriteLineDocTask.java, conf/createLineFile.alg). A write task
+// (fixture.ProcDir), outside the timed region of the codec tasks (Lucene §11
+// #7, BT/tasks/WriteLineDocTask.java, conf/createLineFile.alg); its own
+// unmeasured Verify computes the reference fingerprints. A write task
 // encodes into memory; a read task decodes the setup file; Teardown then reads
 // the output back and requires the fixture's logical fingerprint, projected to
 // what the codec carries (fidelity), to be reproduced (Lucene §11 #19). The
@@ -270,6 +271,7 @@ var (
 // state is the run state. Safe for concurrent use (see the package
 // documentation).
 type state struct {
+	fx      *fixture.Fixture // the memory fixture until verify closes it
 	src     *lpg.Graph[string, int64]
 	dir     string
 	nodes   int64
@@ -286,9 +288,15 @@ type state struct {
 	verified map[string]uint64
 }
 
-// Close closes the source graph and removes the input files.
+// Close closes the source graph and, when verify has not, the fixture graph,
+// and removes the input files.
 func (s *state) Close() error {
-	return errors.Join(s.src.Close(), os.RemoveAll(s.dir))
+	var ferr error
+	if s.fx != nil {
+		ferr = s.fx.Graph().Close()
+		s.fx = nil
+	}
+	return errors.Join(ferr, s.src.Close(), os.RemoveAll(s.dir))
 }
 
 // records returns the records a codec carries of the source graph.
@@ -322,56 +330,65 @@ func (s *state) once(name string, d uint64) (bool, error) {
 	return false, nil
 }
 
-// open opens the fixture and prepares every input.
-func open(ctx context.Context, rc *perf.RunContext, n, degree int) (*state, error) {
+// openPlan is what InterchangeOpen's unmeasured Setup reads and prepares: the
+// fixture opener and spec, the seed and size of the bulk-import feeds, and the
+// private input directory.
+type openPlan struct {
+	op     fixture.Opener
+	spec   fixture.Spec
+	seed   uint64
+	n      int
+	degree int
+	dir    string
+}
+
+// planOpen reads the run properties of an InterchangeOpen of n persons and
+// creates its private input directory under the process's data directory.
+func planOpen(rc *perf.RunContext, n, degree int) (openPlan, error) {
 	seed, err := rc.Seed()
 	if err != nil {
-		return nil, err
+		return openPlan{}, err
 	}
-	dataDir, err := rc.PropStr(fixture.PropDataDir)
+	op, err := fixture.NewOpener(rc)
 	if err != nil {
-		return nil, err
+		return openPlan{}, err
 	}
-	if dataDir == "" {
-		return nil, fixture.ErrNoDataDir
+	if op.DataDir() == "" {
+		return openPlan{}, fixture.ErrNoDataDir
 	}
-	fx, err := fixture.OpenRun(ctx, rc, fixture.Spec{Generator: fixture.GenLDBC, Nodes: n, Degree: degree, Seed: seed, Target: fixture.Memory})
+	proc := fixture.ProcDir(op.DataDir())
+	if err := os.MkdirAll(proc, 0o750); err != nil {
+		return openPlan{}, err
+	}
+	dir, err := os.MkdirTemp(proc, "interchange-")
 	if err != nil {
-		return nil, err
+		return openPlan{}, err
 	}
-	defer fx.Graph().Close() //nolint:errcheck // the memory fixture's vacuum stop cannot fail meaningfully; its graph is copied first
-	srcF := lpgSource(fx.Graph())
-	full, err := fingerprint(ctx, srcF, fidFull)
+	return openPlan{op: op, spec: fixture.Spec{Generator: fixture.GenLDBC, Nodes: n, Degree: degree, Seed: seed, Target: fixture.Memory},
+		seed: seed, n: n, degree: degree, dir: dir}, nil
+}
+
+// open opens the fixture and prepares every input: the int64-weight copy of
+// the fixture graph, the codec input files and the bulk-import records. It is
+// InterchangeOpen's measured body; the reference fingerprints are computed by
+// (*state).verify after the clock stops, and the fixture graph is kept open
+// until then. A failed open removes the plan's directory.
+func open(ctx context.Context, p *openPlan) (*state, error) {
+	fx, err := p.op.Open(ctx, p.spec)
 	if err != nil {
-		return nil, err
+		return nil, errors.Join(err, os.RemoveAll(p.dir))
 	}
-	if full != fx.Fingerprint().Logical {
-		return nil, fmt.Errorf("%w: the full-fidelity copy reads %016x, the fixture %016x", ErrVerify, full, fx.Fingerprint().Logical)
-	}
-	g64, err := copyInto[float64, int64](ctx, srcF, fidFull)
+	g64, err := copyInto[float64, int64](ctx, lpgSource(fx.Graph()), fidFull)
 	if err != nil {
-		return nil, err
+		return nil, errors.Join(err, fx.Graph().Close(), os.RemoveAll(p.dir))
 	}
-	s := &state{src: g64, verified: make(map[string]uint64), nodes: int64(g64.AdjList().Order()), edges: int64(g64.AdjList().Size())} //nolint:gosec // G115: counts
+	s := &state{fx: fx, src: g64, dir: p.dir, verified: make(map[string]uint64), nodes: int64(g64.AdjList().Order()), edges: int64(g64.AdjList().Size())} //nolint:gosec // G115: counts
 	ok := false
 	defer func() {
 		if !ok {
 			_ = s.Close() // the open failed; its error is the one returned
 		}
 	}()
-	if s.fpNodes, err = fingerprint(ctx, srcF, fidNodes); err != nil {
-		return nil, err
-	}
-	if s.fpEdges, err = fingerprint(ctx, srcF, fidEdges); err != nil {
-		return nil, err
-	}
-	proc := fixture.ProcDir(dataDir)
-	if err := os.MkdirAll(proc, 0o750); err != nil {
-		return nil, err
-	}
-	if s.dir, err = os.MkdirTemp(proc, "interchange-"); err != nil {
-		return nil, err
-	}
 	for _, c := range []codec{codecCSV, codecGraphML, codecJSONL} {
 		var buf bytes.Buffer
 		if err := encode(&buf, c, g64); err != nil {
@@ -381,11 +398,55 @@ func open(ctx context.Context, rc *perf.RunContext, n, degree int) (*state, erro
 			return nil, err
 		}
 	}
-	if err := s.bulkRecords(ctx, seed, n, degree); err != nil {
+	if err := s.bulkRecords(p.seed, p.n, p.degree); err != nil {
 		return nil, err
 	}
 	ok = true
 	return s, nil
+}
+
+// verify computes the reference fingerprints every later check compares
+// against, outside the timed region: it verifies the fixture and annotates its
+// fingerprint (fixture.VerifyRun), requires the full-fidelity copy of the
+// fixture graph to reproduce it, fingerprints the node and edge fidelities,
+// builds the bulk-import reference graph through the lpg write API and
+// fingerprints it. It then closes the fixture graph and returns
+// InterchangeOpen's digest.
+func (s *state) verify(ctx context.Context, rc *perf.RunContext) (uint64, error) {
+	fx := s.fx
+	if fx == nil {
+		return 0, fmt.Errorf("%w: the fixture graph is already closed", ErrVerify)
+	}
+	err := func() error {
+		if err := fixture.VerifyRun(rc, fx); err != nil {
+			return err
+		}
+		srcF := lpgSource(fx.Graph())
+		full, err := fingerprint(ctx, srcF, fidFull)
+		if err != nil {
+			return err
+		}
+		if full != fx.Fingerprint().Logical {
+			return fmt.Errorf("%w: the full-fidelity copy reads %016x, the fixture %016x", ErrVerify, full, fx.Fingerprint().Logical)
+		}
+		if s.fpNodes, err = fingerprint(ctx, srcF, fidNodes); err != nil {
+			return err
+		}
+		if s.fpEdges, err = fingerprint(ctx, srcF, fidEdges); err != nil {
+			return err
+		}
+		ref, err := s.reference(ctx)
+		if err != nil {
+			return err
+		}
+		s.bulkFP, err = fixture.Logical(ref)
+		return errors.Join(err, ref.Close())
+	}()
+	s.fx = nil
+	if err := errors.Join(err, fx.Graph().Close()); err != nil {
+		return 0, err
+	}
+	return s.fpNodes ^ mix(s.fpEdges) ^ mix(mix(s.bulkFP)), nil
 }
 
 // encode writes g in codec c.
@@ -452,9 +513,9 @@ func (s *state) check(ctx context.Context, name string, d decoded, c codec) erro
 	return nil
 }
 
-// bulkRecords draws the bulk-import records from the node and edge feeds and
-// fingerprints a reference graph built from them through the lpg API.
-func (s *state) bulkRecords(ctx context.Context, seed uint64, n, degree int) error {
+// bulkRecords draws the bulk-import records from the node and edge feeds;
+// (*state).verify fingerprints the reference graph built from them.
+func (s *state) bulkRecords(seed uint64, n, degree int) error {
 	nf, err := feed.NewNodes(seed, &feed.NodeSpec{KeyPrefix: "p", Labels: []string{"Person", "City"}, Props: []string{"age", "score"}, PropMax: 1000, Count: int64(n)})
 	if err != nil {
 		return err
@@ -492,12 +553,7 @@ func (s *state) bulkRecords(ctx context.Context, seed uint64, n, degree int) err
 			Properties: map[string]lpg.PropertyValue{"rank": lpg.Int64Value(int64(e.Src ^ e.Dst))}, //nolint:gosec // G115: bit pattern
 		})
 	}
-	ref, err := s.reference(ctx)
-	if err != nil {
-		return err
-	}
-	s.bulkFP, err = fixture.Logical(ref)
-	return errors.Join(err, ref.Close())
+	return nil
 }
 
 // reference builds the bulk records through the lpg write API.
@@ -641,23 +697,35 @@ func (f *family) newOpen(p perf.Params) (perf.Task, error) {
 	if degree < 1 {
 		return nil, fmt.Errorf("interchange: degree must be >= 1, got %d", degree)
 	}
-	return &task{do: func(ctx context.Context, rc *perf.RunContext, _ perf.Worker) (perf.Result, error) {
+	// Setup reads the properties and creates the input directory; Do opens
+	// the fixture and writes the inputs; verify computes the references.
+	var plan openPlan
+	return &task{setup: func(_ context.Context, rc *perf.RunContext) error {
 		scale, err := rc.PropStr(perf.PropScale)
 		if err != nil {
-			return perf.Result{}, err
+			return err
 		}
 		n, err := scaleNodes(scale)
 		if err != nil {
-			return perf.Result{}, err
+			return err
 		}
-		s, err := open(ctx, rc, n, int(degree))
+		plan, err = planOpen(rc, n, int(degree))
+		return err
+	}, do: func(ctx context.Context, rc *perf.RunContext, _ perf.Worker) (perf.Result, error) {
+		s, err := open(ctx, &plan)
 		if err != nil {
 			return perf.Result{}, err
 		}
 		if err := f.key.Put(rc, s); err != nil {
 			return perf.Result{}, errors.Join(err, s.Close())
 		}
-		return perf.Result{Count: s.nodes + s.edges, Digest: s.fpNodes ^ mix(s.fpEdges) ^ mix(mix(s.bulkFP))}, nil
+		return perf.Result{Count: s.nodes + s.edges}, nil
+	}, verify: func(ctx context.Context, rc *perf.RunContext, _ perf.Worker, _ perf.Result) (uint64, error) {
+		s, err := f.get(rc)
+		if err != nil {
+			return 0, err
+		}
+		return s.verify(ctx, rc)
 	}}, nil
 }
 

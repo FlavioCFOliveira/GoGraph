@@ -217,21 +217,42 @@ func Register(reg *perf.Registry) error {
 				default:
 					return nil, fmt.Errorf("selftest: target %q is neither store nor memory", target)
 				}
-				return &task{do: func(ctx context.Context, rc *perf.RunContext, _ perf.Worker) (perf.Result, error) {
-					s := spec
-					var err error
-					if s.Seed, err = rc.Seed(); err != nil {
-						return perf.Result{}, err
-					}
-					f, err := fixture.OpenRun(ctx, rc, s)
-					if err != nil {
-						return perf.Result{}, err
-					}
-					if err := fixKey.Put(rc, f); err != nil {
-						return perf.Result{}, errors.Join(err, f.Close(), f.Erase())
-					}
-					return perf.Result{Count: int64(f.Graph().LiveOrder()), Digest: f.Fingerprint().Logical}, nil //nolint:gosec // G115: node count
-				}}, nil
+				// Setup reads the seed and the fixture properties; Do builds or
+				// opens the fixture and registers it; verify, after the clock
+				// stops, checks its logical content and annotates its
+				// fingerprint, the digest.
+				var (
+					s  fixture.Spec
+					op fixture.Opener
+					f  *fixture.Fixture
+				)
+				return &task{
+					setup: func(_ context.Context, rc *perf.RunContext) error {
+						s = spec
+						var err error
+						if s.Seed, err = rc.Seed(); err != nil {
+							return err
+						}
+						op, err = fixture.NewOpener(rc)
+						return err
+					},
+					do: func(ctx context.Context, rc *perf.RunContext, _ perf.Worker) (perf.Result, error) {
+						var err error
+						if f, err = op.Open(ctx, s); err != nil {
+							return perf.Result{}, err
+						}
+						if err := fixKey.Put(rc, f); err != nil {
+							return perf.Result{}, errors.Join(err, f.Close(), f.Erase())
+						}
+						return perf.Result{Count: int64(f.Graph().LiveOrder())}, nil //nolint:gosec // G115: node count
+					},
+					verify: func(_ context.Context, rc *perf.RunContext, _ perf.Worker, _ perf.Result) (uint64, error) {
+						if err := fixture.VerifyRun(rc, f); err != nil {
+							return 0, err
+						}
+						return f.Fingerprint().Logical, nil
+					},
+				}, nil
 			},
 		}),
 	)

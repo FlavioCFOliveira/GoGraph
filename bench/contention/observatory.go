@@ -63,6 +63,17 @@
 // the same principle the package already applies to profile state is applied to
 // heap state: one window, one process, no inheritance.
 //
+// # Output checking
+//
+// The sweep ([Observe] and its drive loop) does not check the operations'
+// outputs: each window times the operations alone, and keeping every output
+// for a check after the window would retain, for the largest workloads,
+// gigabytes of results inside the measured window (rmp #3285). The path that
+// checks every output is the bench/perf adapter ContentionOp
+// (bench/perf/tasks/observatory): its untimed Verify passes each operation's
+// [Out] to the workload's [Check]. Both paths run the workload's [Prepare]
+// outside the operation.
+//
 // # Concurrency
 //
 // [Observe] is NOT safe for concurrent use and must not be called from two
@@ -190,17 +201,31 @@ type Out struct {
 // worker, with calls for one worker made in that worker's operation order.
 type Check func(worker, iter int, out Out) (digest uint64, err error)
 
-// Fixture is what a workload's Setup builds: the operation, its checker, an
-// optional end-state verification and the teardown.
+// Prepare binds the inputs of operation (worker, iter) that the operation
+// itself must not compute: a parameter value, a formatted name. It runs
+// outside any timed region, on the worker that then runs the operation,
+// immediately before Op with the same (worker, iter), and Op may rely on what
+// it bound until the worker's next Prepare.
 //
-// Final, when non-nil, verifies state that no single operation returns (for
-// example a metric counter every operation increments); it must be called
-// after the last operation and its Check, and before Teardown. Teardown is
-// never nil.
+// Prepare is safe for concurrent use by every worker, with calls for one
+// worker made in that worker's operation order.
+type Prepare func(worker, iter int) error
+
+// Fixture is what a workload's Setup builds: the operation, its optional
+// preparation, its checker, an optional end-state verification and the
+// teardown.
 //
-// A Fixture's Op and Check are safe for concurrent use as documented on [Op]
-// and [Check]; Final and Teardown run once, after every worker has finished.
+// Prepare, when non-nil, must be called before every Op call with the same
+// (worker, iter), outside the timed operation. Final, when non-nil, verifies
+// state that no single operation returns (for example a metric counter every
+// operation increments); it must be called after the last operation and its
+// Check, and before Teardown. Teardown is never nil.
+//
+// A Fixture's Prepare, Op and Check are safe for concurrent use as documented
+// on [Prepare], [Op] and [Check]; Final and Teardown run once, after every
+// worker has finished.
 type Fixture struct {
+	Prepare  Prepare
 	Op       Op
 	Check    Check
 	Final    func() error
@@ -339,7 +364,10 @@ func samplePhase(worker, stride int) int { return worker % stride }
 // total, and returns the effect metrics. Every worker records its own latency
 // samples into its own slice, so the measurement adds no shared state of its
 // own — an observatory that contends is an observatory that lies.
-func drive(w Workload, opFn Op, level, ops int, profiled bool) Metrics {
+//
+// prep, when non-nil, runs before every operation, outside its latency sample
+// (a failed Prepare counts one error and skips the operation).
+func drive(w Workload, prep Prepare, opFn Op, level, ops int, profiled bool) Metrics {
 	ctx := context.Background()
 
 	split := splitWork(ops, level)
@@ -384,6 +412,12 @@ func drive(w Workload, opFn Op, level, ops int, profiled bool) Metrics {
 			<-start // release every worker at once: a staggered start hides contention
 
 			for i := range count {
+				if prep != nil {
+					if err := prep(worker, i); err != nil {
+						errs.Add(1)
+						continue
+					}
+				}
 				if i%sampleEvery == phase {
 					t0 := time.Now()
 					_, err := opFn(ctx, worker, i)
@@ -487,10 +521,10 @@ func Observe(w Workload, level int, win Window, outDir string) (Metrics, error) 
 	var runErr error
 	if win == WindowProbe {
 		m, runErr = withProfiling(outDir, func() Metrics {
-			return drive(w, fx.Op, level, ops, true)
+			return drive(w, fx.Prepare, fx.Op, level, ops, true)
 		})
 	} else {
-		m = drive(w, fx.Op, level, ops, false)
+		m = drive(w, fx.Prepare, fx.Op, level, ops, false)
 	}
 
 	// Both errors are reported. Returning the teardown error alone would

@@ -58,6 +58,61 @@ func TestOpTaskVerifiesDoOutput(t *testing.T) {
 	}
 }
 
+// TestOpTaskPreparesBeforeDo (rmp #3285): the untimed prepare runs the
+// workload's Prepare for exactly the worker and iteration of the following
+// Do, Do itself never calls it, and a Prepare failure is returned.
+func TestOpTaskPreparesBeforeDo(t *testing.T) {
+	t.Parallel()
+	type wi struct{ worker, iter int }
+	var prepared []wi
+	bound := wi{-1, -1}
+	errPrep := errors.New("prepare failed")
+	failPrep := false
+	f := &Fixture{name: "probe", fx: contention.Fixture{
+		Prepare: func(worker, iter int) error {
+			prepared = append(prepared, wi{worker, iter})
+			if failPrep {
+				return errPrep
+			}
+			bound = wi{worker, iter}
+			return nil
+		},
+		Op: func(_ context.Context, worker, iter int) (contention.Out, error) {
+			if bound != (wi{worker, iter}) {
+				return contention.Out{}, errors.New("operation not prepared")
+			}
+			return contention.Out{Key: uint64(worker), Val: uint64(iter)}, nil
+		},
+		Check:    func(int, int, contention.Out) (uint64, error) { return 1, nil },
+		Teardown: noTeardown,
+	}}
+	tk := &opTask{f: f}
+	ctx := context.Background()
+	for i := range int64(3) {
+		w := perf.Worker{Index: 2, Width: 4, Iter: i}
+		if err := tk.prepare(w); err != nil {
+			t.Fatal(err)
+		}
+		n := len(prepared)
+		if _, err := tk.Do(ctx, nil, w); err != nil {
+			t.Fatalf("Do after prepare: %v", err)
+		}
+		if len(prepared) != n {
+			t.Fatal("Do called Prepare")
+		}
+	}
+	if len(prepared) != 3 || prepared[2] != (wi{2, 2}) {
+		t.Fatalf("prepared %v, want (2,0) (2,1) (2,2)", prepared)
+	}
+	if _, err := tk.Do(ctx, nil, perf.Worker{Index: 2, Width: 4, Iter: 3}); err == nil {
+		t.Fatal("Do of an unprepared operation succeeded")
+	}
+	failPrep = true
+	if err := tk.prepare(perf.Worker{Index: 1, Width: 4, Iter: 0}); !errors.Is(err, errPrep) {
+		t.Fatalf("prepare = %v, want %v", err, errPrep)
+	}
+}
+
 // TestFixtureCloseRunsFinalThenTeardown: Close reports a Final failure and
 // still tears down, once.
 func TestFixtureCloseRunsFinalThenTeardown(t *testing.T) {

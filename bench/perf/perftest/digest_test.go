@@ -37,6 +37,9 @@ var verifiedOutsideDo = []string{
 	"MaxFlow", "EdmondsKarp", "PushRelabelMaxFlow", "MinCostMaxFlow",
 	"BulkLoad", "CSRFileOpen", "IndexBuild", "IndexedWrite",
 	"AdjNeighbours", "UnionFind", "GenerationOpen", "GenerationAcquire",
+	// rmp #3285: fixture rows; the logical fingerprint of the opened or
+	// built content (the digest) and its annotation are Verify's work
+	"SelfFixture", "StoreDB", "CypherEngine", "InterchangeOpen", "RecoveryLog",
 }
 
 // countedOutsideDo are the task types whose work count is derived from their
@@ -65,6 +68,7 @@ func TestDigestsAreComputedOutsideDo(t *testing.T) {
 		"paths/traversal", "paths/allpairs", "structure/structure", "analytics/analytics", "tier2/tier2",
 		"quality/quality", "quality/graphalytics-examples", "indexes/indexes", "interchange/interchange",
 		"execution/ldbc-read", "execution/builtins", "graphcore/core",
+		"selftest", "durability/recovery",
 	} {
 		RunRegistry(t, reg, "../scripts/"+s+".bench", "scale=tiny", "workers=1")
 	}

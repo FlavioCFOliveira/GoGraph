@@ -301,7 +301,7 @@ func dstDiskWorkloadWithFaultCount(name string, faultRate float64) (Workload, *f
 			ps := newIDParams()
 			op := func(ctx context.Context, worker, iter int) (Out, error) {
 				id := createID(worker, iter)
-				params, err := ps.bind(worker, id)
+				params, err := ps.params(worker, 0)
 				if err != nil {
 					return Out{}, err
 				}
@@ -326,7 +326,7 @@ func dstDiskWorkloadWithFaultCount(name string, faultRate float64) (Workload, *f
 			if faultRate > 0 {
 				check = checkFaultableCreate
 			}
-			return Fixture{Op: op, Check: check, Teardown: teardown}, nil
+			return Fixture{Prepare: ps.prepareCreate, Op: op, Check: check, Teardown: teardown}, nil
 		},
 	}, faults
 }
