@@ -3,6 +3,7 @@ package publish
 import (
 	"fmt"
 	"maps"
+	"math/big"
 	"os"
 	"path/filepath"
 	"slices"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf/report"
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/stats"
 )
 
 // render writes the Markdown section.
@@ -32,9 +34,9 @@ func render(o *Options, sd *sampleDir, st summary) ([]byte, error) {
 
 	p("### Run environment\n\n| Property | Value |\n|----------|-------|\n")
 	p("| Date | %s (first process start) |\n", h.Started.UTC().Format("2006-01-02 15:04 UTC"))
-	dirty := ""
-	if h.Dirty {
-		dirty = " (dirty tree)"
+	dirty := " (dirty state unknown)"
+	if h.Dirty != nil {
+		dirty = map[bool]string{true: " (dirty tree)", false: ""}[*h.Dirty]
 	}
 	p("| Commit | `%s`%s |\n", h.Commit, dirty)
 	p("| Go toolchain | %s |\n", h.GoVersion)
@@ -55,68 +57,80 @@ func render(o *Options, sd *sampleDir, st summary) ([]byte, error) {
 	p("The `sample` command is reconstructed from the run headers: every property the run set is passed with `-set`.\n\n")
 
 	p("### Reads and writes\n\n")
-	p("Each figure is the median over processes. Throughput is the executions of the class completed per second of the level's wall time")
-	p(" (the parallel sequence `%s`); p50, p99 and p999 are exact nearest-rank quantiles of the elapsed time of every execution.\n\n", first.parPath)
+	p("Each figure is the median over processes, computed exactly and printed without rounding (a quotient whose decimal expansion never terminates is printed as the shortest decimal of its nearest float64).")
+	p(" Throughput is the executions of the class completed per second of the level's wall time")
+	p(" (the parallel sequence `%s`); p50, p99 and p999 are exact nearest-rank quantiles of the elapsed time of every execution.", first.parPath)
+	p(" The 95 %% CI is benchstat's interval for the median (its order statistics), with the percentage computed exactly from the processes' values.\n\n")
 	for _, c := range []struct{ title, class string }{{"Reads", classRead}, {"Writes", classWrite}} {
 		p("#### %s\n\n", c.title)
 		p("| Goroutines | Executions | Throughput (op/s) | 95 %% CI | p50 | p99 | p999 |\n")
 		p("|-----------:|-----------:|------------------:|--------:|----:|----:|-----:|\n")
 		for _, w := range Levels {
 			name := statName(c.class, w)
-			var cells [4]cell
+			rate, ci := ciOver(sd, w, func(l *level) *big.Rat { return classRate(l, c.class) })
+			exact := [4]*big.Rat{
+				rate,
+				medianOver(sd, w, func(l *level) *big.Rat { return classQuantile(l, c.class, 1, 2) }),
+				medianOver(sd, w, func(l *level) *big.Rat { return classQuantile(l, c.class, 99, 100) }),
+				medianOver(sd, w, func(l *level) *big.Rat { return classQuantile(l, c.class, 999, 1000) }),
+			}
 			for i, u := range []string{"op/s", "p50-sec", "p99-sec", "p999-sec"} {
-				v, err := st.get(name, u)
-				if err != nil {
+				// benchstat reads ns as seconds.
+				if err := st.check(name, u, exact[i], [4]string{ci}[i], [4]float64{1, 1e-9, 1e-9, 1e-9}[i]); err != nil {
 					return nil, err
 				}
-				cells[i] = v
 			}
-			n := len(first.levels[w].read)
-			if c.class == classWrite {
-				n = len(first.levels[w].write)
-			}
-			p("| %d | %s | %s | ± %s | %s | %s | %s |\n", w, group(float64(n), 0), group(cells[0].center, 1), cells[0].ci,
-				seconds(cells[1].center), seconds(cells[2].center), seconds(cells[3].center))
+			n := len(classNs(first.levels[w], c.class))
+			p("| %d | %s | %s | ± %s | %s | %s | %s |\n", w, groupInt(int64(n)), groupText(stats.DecimalString(exact[0])), ci,
+				nsText(exact[1]), nsText(exact[2]), nsText(exact[3]))
 		}
 		p("\n")
 	}
 
 	p("### Level totals\n\n")
-	p("Reads, writes and the background checkpoint of each level together (`%s`): the allocation counters are process-wide,", first.parPath)
-	p(" so B/op and allocs/op cannot be attributed to one class under concurrency. Medians over processes.\n\n")
+	p("Reads and writes of each level together (`%s`); the background checkpoint runs beside them and is not included. Medians over processes, exact as above.", first.parPath)
+	p(" B/op and allocs/op are shown only when every process measured the level's allocation exactly")
+	p(" (`alloc.exact = true` and no benchmark goroutine outside the level running beside it);")
+	p(" otherwise they are not measured, because process-wide counters would include work that is not the level's.\n\n")
 	p("| Goroutines | Operations | Throughput (op/s) | 95 %% CI | B/op | allocs/op |\n")
 	p("|-----------:|-----------:|------------------:|--------:|-----:|----------:|\n")
 	for _, w := range Levels {
 		name := statName(classLevel, w)
-		var cells [3]cell
-		for i, u := range []string{"op/s", "B/op", "allocs/op"} {
-			v, err := st.get(name, u)
-			if err != nil {
+		rate, ci := ciOver(sd, w, func(l *level) *big.Rat { return stats.RateRat(l.parOps, l.parNs) })
+		if err := st.check(name, "op/s", rate, ci, 1); err != nil {
+			return nil, err
+		}
+		bop, aop := "not measured", "not measured"
+		if sd.allocMeasured(w) {
+			bo := medianOver(sd, w, func(l *level) *big.Rat { return perOp(l.parBytes, l.parOps) })
+			ao := medianOver(sd, w, func(l *level) *big.Rat { return perOp(l.parObjects, l.parOps) })
+			if err := st.check(name, "B/op", bo, "", 1); err != nil {
 				return nil, err
 			}
-			cells[i] = v
+			if err := st.check(name, "allocs/op", ao, "", 1); err != nil {
+				return nil, err
+			}
+			bop, aop = groupText(stats.DecimalString(bo)), groupText(stats.DecimalString(ao))
 		}
-		p("| %d | %s | %s | ± %s | %s | %s |\n", w, group(float64(first.levels[w].parOps), 0), group(cells[0].center, 1), cells[0].ci,
-			group(cells[1].center, 0), group(cells[2].center, 0))
+		p("| %d | %s | %s | ± %s | %s | %s |\n", w, groupInt(first.levels[w].parOps), groupText(stats.DecimalString(rate)), ci, bop, aop)
 	}
 	p("\n")
 
 	p("### Processes\n\n")
 	p("Peak RSS is that of the whole process, which runs every level, so it is not attributable to one level.\n\n")
-	p("| Process | Wall (s) | Peak RSS (MiB) | load1 before | load1 after |\n")
-	p("|---------|---------:|---------------:|-------------:|------------:|\n")
-	rss := make([]float64, 0, len(sd.procs))
+	p("| Process | Wall (s) | Peak RSS (bytes) | load1 before | load1 after |\n")
+	p("|---------|---------:|-----------------:|-------------:|------------:|\n")
+	rss := make([]*big.Rat, 0, len(sd.procs))
 	for _, pr := range sd.procs {
-		mib := float64(pr.rss) / (1 << 20)
-		rss = append(rss, mib)
-		p("| %s | %s | %s | %s | %s |\n", pr.label, pr.wallS, group(mib, 1), pr.load1[0], pr.load1[1])
+		rss = append(rss, big.NewRat(pr.rss, 1))
+		p("| %s | %s | %s | %s | %s |\n", pr.label, pr.wallS, groupInt(pr.rss), pr.load1[0], pr.load1[1])
 	}
-	p("\nMedian peak RSS: **%s MiB**.\n\n", group(median(rss), 1))
+	p("\nMedian peak RSS: **%s bytes**.\n\n", groupText(stats.DecimalString(stats.MedianRat(rss))))
 
 	p("### Fixtures\n\n| Fixture | Logical fingerprint | Files | Bytes | Shards |\n|---------|--------------------:|------:|------:|-------:|\n")
 	for _, k := range slices.Sorted(maps.Keys(h.Fixtures)) {
 		files, size, shards, logical := fixtureFacts(h.Fixtures[k])
-		p("| `%s` | `%s` | %d | %s | %s |\n", k, logical, files, group(float64(size), 0), shards)
+		p("| `%s` | `%s` | %d | %s | %s |\n", k, logical, files, groupInt(size), shards)
 	}
 	p("%s\n", EndMarker)
 	return []byte(b.String()), nil
@@ -205,9 +219,11 @@ func fixtureFacts(v any) (files int, size int64, shards, logical string) {
 	return len(fs), size, shards, logical
 }
 
-// group formats v with dec decimals and thousands separators.
-func group(v float64, dec int) string {
-	s := strconv.FormatFloat(v, 'f', dec, 64)
+// groupInt writes v with thousands separators.
+func groupInt(v int64) string { return groupText(strconv.FormatInt(v, 10)) }
+
+// groupText inserts thousands separators into a decimal string.
+func groupText(s string) string {
 	sign := ""
 	if strings.HasPrefix(s, "-") {
 		sign, s = "-", s[1:]
@@ -226,27 +242,35 @@ func group(v float64, dec int) string {
 	return sign + b.String()
 }
 
-// seconds formats a duration in seconds with a unit that keeps three or
-// more significant digits readable.
-func seconds(s float64) string {
-	switch {
-	case s < 1e-6:
-		return strconv.FormatFloat(s*1e9, 'f', 0, 64) + " ns"
-	case s < 1e-3:
-		return strconv.FormatFloat(s*1e6, 'f', 1, 64) + " µs"
-	case s < 1:
-		return strconv.FormatFloat(s*1e3, 'f', 2, 64) + " ms"
-	default:
-		return strconv.FormatFloat(s, 'f', 3, 64) + " s"
+// nsText writes a non-negative duration of ns nanoseconds exactly
+// (stats.DecimalString), in the unit that keeps its integer part between 1
+// and 999: the decimal point is moved in the decimal text, never by a binary
+// multiplication, so 168958.5 ns reads 168.9585 µs digit for digit.
+func nsText(ns *big.Rat) string {
+	units := []struct {
+		shift int
+		name  string
+	}{{9, "s"}, {6, "ms"}, {3, "µs"}}
+	for _, u := range units {
+		limit := new(big.Rat).SetInt(new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(u.shift)), nil))
+		if ns.Cmp(limit) >= 0 {
+			return shiftLeft(stats.DecimalString(ns), u.shift) + " " + u.name
+		}
 	}
+	return stats.DecimalString(ns) + " ns"
 }
 
-// median returns the median of v (the mean of the middle pair for an even
-// count); v is sorted in place.
-func median(v []float64) float64 {
-	slices.Sort(v)
-	if len(v)%2 == 1 {
-		return v[len(v)/2]
+// shiftLeft divides the non-negative decimal text d by 10^k by moving its
+// decimal point, trimming trailing fractional zeros.
+func shiftLeft(d string, k int) string {
+	intPart, frac, _ := strings.Cut(d, ".")
+	if len(intPart) <= k {
+		intPart = strings.Repeat("0", k-len(intPart)+1) + intPart
 	}
-	return (v[len(v)/2-1] + v[len(v)/2]) / 2
+	cut := len(intPart) - k
+	out := intPart[:cut]
+	if f := strings.TrimRight(intPart[cut:]+frac, "0"); f != "" {
+		out += "." + f
+	}
+	return out
 }

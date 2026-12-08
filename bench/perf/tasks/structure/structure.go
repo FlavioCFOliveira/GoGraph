@@ -52,7 +52,7 @@ func Register(reg *perf.Registry) error {
 		f.RegisterAlgo(reg, &csrfix.Algo{Name: "CountTrianglesParallel", Unit: "triangle", Packages: pkgs, Graph: csrfix.GenSimple, New: triKernel(true),
 			Params: []perf.ParamSpec{workersParam}}),
 		f.RegisterAlgo(reg, &csrfix.Algo{Name: "PrimMST", Unit: "node", Packages: pkgs, Graph: csrfix.GenSimple, Sources: true, New: primKernel}),
-		f.RegisterAlgo(reg, &csrfix.Algo{Name: "TopologicalSort", Unit: "node", Packages: append(slices.Clone(pkgs), "internal/shapegen"), Graph: csrfix.GenDAG, New: topoKernel}),
+		f.RegisterAlgo(reg, &csrfix.Algo{Name: "TopologicalSort", Unit: "node", Packages: pkgs, Graph: csrfix.GenDAG, New: topoKernel}),
 		f.RegisterAlgo(reg, &csrfix.Algo{Name: "Hierholzer", Unit: "arc", Packages: pkgs, Graph: csrfix.GenEuler, New: eulerKernel(false)}),
 		f.RegisterAlgo(reg, &csrfix.Algo{Name: "HierholzerUndirected", Unit: "edge", Packages: pkgs, Graph: csrfix.GenEuler, New: eulerKernel(true)}),
 		f.RegisterAlgo(reg, &csrfix.Algo{Name: "BCC", Unit: "node", Packages: pkgs, Graph: csrfix.GenSimple, New: bccKernel}),
@@ -83,10 +83,10 @@ func wccKernel(parallel bool) func(perf.Params) (csrfix.Kernel, error) {
 				return csrfix.Kernel{}, errors.New("structure: WCCParallel needs workers >= 1")
 			}
 		}
+		var comp []int
+		var k int
 		return csrfix.Kernel{
 			Run: func(ctx context.Context, g *csrfix.Graph, _ csrfix.Query) (perf.Result, error) {
-				var comp []int
-				var k int
 				var err error
 				if parallel {
 					comp, k, err = search.WCCParallelCtx(ctx, g.C, int(workers))
@@ -96,8 +96,11 @@ func wccKernel(parallel bool) func(perf.Params) (csrfix.Kernel, error) {
 				if err != nil {
 					return perf.Result{}, err
 				}
+				return perf.Result{Count: int64(len(g.Live))}, nil
+			},
+			Digest: func(g *csrfix.Graph, _ csrfix.Query, _ perf.Result) uint64 {
 				live := g.LiveMask()
-				return perf.Result{Count: int64(len(g.Live)), Digest: csrfix.Fold(csrfix.PartitionDigest(csrfix.Canonical(comp, live), live), uint64(k))}, nil //nolint:gosec // G115: k >= 0
+				return csrfix.Fold(csrfix.PartitionDigest(csrfix.Canonical(comp, live), live), uint64(k)) //nolint:gosec // G115: k >= 0
 			},
 			Check: func(_ context.Context, g *csrfix.Graph, _ csrfix.Query, res perf.Result) error {
 				ref, err := csrfix.MemoOf(g, "structure/wcc", func() (uint64, error) {
@@ -177,12 +180,16 @@ func kosaraju(a *csrfix.Adj) []int {
 }
 
 func sccKernel(perf.Params) (csrfix.Kernel, error) {
+	var comps [][]graph.NodeID
 	return csrfix.Kernel{
 		Run: func(ctx context.Context, g *csrfix.Graph, _ csrfix.Query) (perf.Result, error) {
-			comps, err := search.TarjanSCCCtx(ctx, g.C)
-			if err != nil {
+			var err error
+			if comps, err = search.TarjanSCCCtx(ctx, g.C); err != nil {
 				return perf.Result{}, err
 			}
+			return perf.Result{Count: int64(len(g.Live))}, nil
+		},
+		Digest: func(g *csrfix.Graph, _ csrfix.Query, _ perf.Result) uint64 {
 			label := make([]int, g.N)
 			for i := range label {
 				label[i] = -1
@@ -194,7 +201,7 @@ func sccKernel(perf.Params) (csrfix.Kernel, error) {
 			}
 			live := g.LiveMask()
 			can := csrfix.Canonical(label, live)
-			return perf.Result{Count: int64(len(g.Live)), Digest: csrfix.Fold(csrfix.PartitionDigest(can, live), uint64(len(comps)))}, nil
+			return csrfix.Fold(csrfix.PartitionDigest(can, live), uint64(len(comps)))
 		},
 		Check: func(_ context.Context, g *csrfix.Graph, _ csrfix.Query, res perf.Result) error {
 			ref, err := csrfix.MemoOf(g, "structure/scc", func() (uint64, error) {
@@ -248,11 +255,15 @@ func intsDigest(xs []int) uint64 {
 }
 
 func kcoreKernel(perf.Params) (csrfix.Kernel, error) {
+	var core []int
 	return csrfix.Kernel{
+		Views: csrfix.ViewSym,
 		Run: func(ctx context.Context, g *csrfix.Graph, _ csrfix.Query) (perf.Result, error) {
-			core, err := search.KCoreCtx(ctx, g.Sym())
-			return perf.Result{Count: int64(len(core)), Digest: intsDigest(core)}, err
+			var err error
+			core, err = search.KCoreCtx(ctx, g.Sym())
+			return perf.Result{Count: int64(len(g.Live))}, err
 		},
+		Digest: func(*csrfix.Graph, csrfix.Query, perf.Result) uint64 { return intsDigest(core) },
 		Check: func(_ context.Context, g *csrfix.Graph, _ csrfix.Query, res perf.Result) error {
 			if g.N > csrfix.QuadraticLimit {
 				return nil
@@ -316,18 +327,20 @@ func triKernel(parallel bool) func(perf.Params) (csrfix.Kernel, error) {
 				return csrfix.Kernel{}, errors.New("structure: CountTrianglesParallel needs workers >= 1")
 			}
 		}
+		var total int64
+		var per []int64
 		return csrfix.Kernel{
+			Views: csrfix.ViewSym,
 			Run: func(ctx context.Context, g *csrfix.Graph, _ csrfix.Query) (perf.Result, error) {
-				var total int64
-				var per []int64
 				var err error
 				if parallel {
 					total, per, err = search.CountTrianglesParallelCtx(ctx, g.Sym(), int(workers))
 				} else {
 					total, per, err = search.CountTrianglesCtx(ctx, g.Sym())
 				}
-				return perf.Result{Count: total, Digest: triDigest(total, per)}, err
+				return perf.Result{Count: total}, err
 			},
+			Digest: func(*csrfix.Graph, csrfix.Query, perf.Result) uint64 { return triDigest(total, per) },
 			Check: func(_ context.Context, g *csrfix.Graph, _ csrfix.Query, res perf.Result) error {
 				if g.N > csrfix.QuadraticLimit {
 					return nil
@@ -381,17 +394,27 @@ func primKernel(perf.Params) (csrfix.Kernel, error) {
 	digest := func(q csrfix.Query, n int64, w float64) uint64 {
 		return csrfix.Fold(csrfix.Fold(csrfix.Fold(0, uint64(q.Src)), uint64(n)), math.Float64bits(w)) //nolint:gosec // G115: n >= 0
 	}
+	var found []bool
+	var total float64
 	return csrfix.Kernel{
+		Views: csrfix.ViewSym,
 		Run: func(ctx context.Context, g *csrfix.Graph, q csrfix.Query) (perf.Result, error) {
-			_, found, total, err := search.PrimMSTCtx(ctx, g.Sym(), q.Src)
+			var err error
+			_, found, total, err = search.PrimMSTCtx(ctx, g.Sym(), q.Src)
+			return perf.Result{}, err
+		},
+		// The spanned nodes are counted from found after the clock stops:
+		// the scan is not the spanning-tree work.
+		Count: func(*csrfix.Graph, csrfix.Query, perf.Result) int64 {
 			var n int64
 			for _, f := range found {
 				if f {
 					n++
 				}
 			}
-			return perf.Result{Count: n, Digest: digest(q, n, total)}, err
+			return n
 		},
+		Digest: func(_ *csrfix.Graph, q csrfix.Query, res perf.Result) uint64 { return digest(q, res.Count, total) },
 		Check: func(_ context.Context, g *csrfix.Graph, q csrfix.Query, res perf.Result) error {
 			var n int64
 			for _, d := range g.RefSym().BFSDepths(q.Src) {
@@ -418,8 +441,9 @@ func topoKernel(perf.Params) (csrfix.Kernel, error) {
 		Run: func(ctx context.Context, g *csrfix.Graph, _ csrfix.Query) (perf.Result, error) {
 			var err error
 			order, err = search.TopologicalSortCtx(ctx, g.C)
-			return perf.Result{Count: int64(len(order)), Digest: nodesDigest(order)}, err
+			return perf.Result{Count: int64(len(order))}, err
 		},
+		Digest: func(*csrfix.Graph, csrfix.Query, perf.Result) uint64 { return nodesDigest(order) },
 		Check: func(_ context.Context, g *csrfix.Graph, _ csrfix.Query, _ perf.Result) error {
 			// Certificate: a permutation of the live nodes with every arc forward.
 			pos := make([]int, g.N)
@@ -449,6 +473,7 @@ func eulerKernel(undirected bool) func(perf.Params) (csrfix.Kernel, error) {
 	return func(perf.Params) (csrfix.Kernel, error) {
 		var trail []graph.NodeID
 		return csrfix.Kernel{
+			Views: csrfix.ViewSym.If(undirected),
 			Run: func(ctx context.Context, g *csrfix.Graph, _ csrfix.Query) (perf.Result, error) {
 				var err error
 				if undirected {
@@ -456,8 +481,9 @@ func eulerKernel(undirected bool) func(perf.Params) (csrfix.Kernel, error) {
 				} else {
 					trail, err = search.HierholzerCtx(ctx, g.C)
 				}
-				return perf.Result{Count: int64(max(len(trail)-1, 0)), Digest: nodesDigest(trail)}, err
+				return perf.Result{Count: int64(max(len(trail)-1, 0))}, err
 			},
+			Digest: func(*csrfix.Graph, csrfix.Query, perf.Result) uint64 { return nodesDigest(trail) },
 			Check: func(_ context.Context, g *csrfix.Graph, _ csrfix.Query, _ perf.Result) error {
 				// Certificate: a closed trail that uses every relationship once.
 				if len(trail) != len(g.Src)+1 || trail[0] != trail[len(trail)-1] {
@@ -553,11 +579,13 @@ func cutRef(g *csrfix.Graph) (art []graph.NodeID, bridges [][2]graph.NodeID) {
 func bccKernel(perf.Params) (csrfix.Kernel, error) {
 	var out search.BCCResult
 	return csrfix.Kernel{
+		Views: csrfix.ViewSym,
 		Run: func(ctx context.Context, g *csrfix.Graph, _ csrfix.Query) (perf.Result, error) {
 			var err error
 			out, err = search.HopcroftTarjanBCCCtx(ctx, g.Sym())
-			return perf.Result{Count: int64(len(g.Live)), Digest: bccDigest(out)}, err
+			return perf.Result{Count: int64(len(g.Live))}, err
 		},
+		Digest: func(*csrfix.Graph, csrfix.Query, perf.Result) uint64 { return bccDigest(out) },
 		Check: func(_ context.Context, g *csrfix.Graph, _ csrfix.Query, _ perf.Result) error {
 			if g.N > csrfix.CubicLimit {
 				return nil
@@ -703,9 +731,14 @@ func hungarianTask() *perf.TaskType {
 				DoFn: func(ctx context.Context, _ *perf.RunContext, _ perf.Worker) (perf.Result, error) {
 					var err error
 					out, err = search.HungarianCtx(ctx, work, n, n)
-					ok = err == nil
-					h := csrfix.Fold(0, math.Float64bits(out.TotalCost))
-					return perf.Result{Count: int64(n), Digest: csrfix.Fold(h, intsDigest(out.RowToCol))}, err
+					return perf.Result{Count: int64(n)}, err
+				},
+				// The engine calls VerifyFn only after Do succeeded (the
+				// task type declares no expected error), so the output is
+				// marked valid for Teardown here, not in Do.
+				VerifyFn: func(context.Context, *perf.RunContext, perf.Worker, perf.Result) (uint64, error) {
+					ok = true
+					return csrfix.Fold(csrfix.Fold(0, math.Float64bits(out.TotalCost)), intsDigest(out.RowToCol)), nil
 				},
 				TeardownFn: func(context.Context, *perf.RunContext, perf.Result) error {
 					if !ok {

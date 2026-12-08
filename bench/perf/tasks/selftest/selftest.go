@@ -34,17 +34,41 @@ const (
 	PropFailWorker = "selftest.fail.worker"
 )
 
-// task adapts closures to perf.Task; a nil setup does nothing.
+// task adapts closures to perf.Task, perf.WorkerSetup and perf.Verifier; nil
+// setup, setupWorker and verify do nothing (verify keeps Do's digest).
+// setupWorker, when non-nil, replaces setup and receives the execution's
+// Worker.
 type task struct {
-	setup func(context.Context, *perf.RunContext) error
-	do    func(context.Context, *perf.RunContext, perf.Worker) (perf.Result, error)
+	setup       func(context.Context, *perf.RunContext) error
+	setupWorker func(context.Context, *perf.RunContext, perf.Worker) error
+	do          func(context.Context, *perf.RunContext, perf.Worker) (perf.Result, error)
+	verify      func(context.Context, *perf.RunContext, perf.Worker, perf.Result) (uint64, error)
 }
 
+var (
+	_ perf.WorkerSetup = (*task)(nil)
+	_ perf.Verifier    = (*task)(nil)
+)
+
 func (t *task) Setup(ctx context.Context, rc *perf.RunContext) error {
-	if t.setup == nil {
-		return nil
+	return t.SetupWorker(ctx, rc, perf.Worker{Width: 1})
+}
+
+func (t *task) SetupWorker(ctx context.Context, rc *perf.RunContext, w perf.Worker) error {
+	switch {
+	case t.setupWorker != nil:
+		return t.setupWorker(ctx, rc, w)
+	case t.setup != nil:
+		return t.setup(ctx, rc)
 	}
-	return t.setup(ctx, rc)
+	return nil
+}
+
+func (t *task) Verify(ctx context.Context, rc *perf.RunContext, w perf.Worker, res perf.Result) (uint64, error) {
+	if t.verify == nil {
+		return res.Digest, nil
+	}
+	return t.verify(ctx, rc, w, res)
 }
 
 func (t *task) Do(ctx context.Context, rc *perf.RunContext, w perf.Worker) (perf.Result, error) {
@@ -84,15 +108,22 @@ func Register(reg *perf.Registry) error {
 					return nil, fmt.Errorf("selftest: n must be >= 1, got %d", n)
 				}
 				var seed uint64
+				var fail bool
+				// SetupWorker reads the seed and the failure properties and
+				// decides the injection; Do is the hash work alone (and the
+				// injected failure, which must come from Do).
 				return &task{
-					setup: func(_ context.Context, rc *perf.RunContext) (err error) {
-						seed, err = rc.Seed()
-						return err
-					},
-					do: func(_ context.Context, rc *perf.RunContext, w perf.Worker) (perf.Result, error) {
+					setupWorker: func(_ context.Context, rc *perf.RunContext, w perf.Worker) (err error) {
+						if seed, err = rc.Seed(); err != nil {
+							return err
+						}
 						round, _ := rc.PropInt(PropFailRound)   // registered above
 						worker, _ := rc.PropInt(PropFailWorker) // registered above
-						if int64(rc.Round()) == round && (worker < 0 || int64(w.Index) == worker) {
+						fail = int64(rc.Round()) == round && (worker < 0 || int64(w.Index) == worker)
+						return nil
+					},
+					do: func(_ context.Context, _ *perf.RunContext, w perf.Worker) (perf.Result, error) {
+						if fail {
 							return perf.Result{}, ErrInjected
 						}
 						x := mix(seed ^ uint64(w.Index)<<40 ^ uint64(w.Iter)) //nolint:gosec // G115: bit patterns
@@ -105,7 +136,7 @@ func Register(reg *perf.Registry) error {
 			},
 		}),
 		reg.Register(&perf.TaskType{
-			Name: "SelfOpenFeed", Unit: "feed", Packages: []string{"bench/perf/feed"},
+			Name: "SelfOpenFeed", Unit: "feed", Fixture: true, Packages: []string{"bench/perf/feed"},
 			Params: []perf.ParamSpec{
 				{Name: "width", Kind: perf.KindInt, Required: true, Doc: "width of the parallel block that draws"},
 				{Name: "count", Kind: perf.KindInt, Required: true, Doc: "items in the feed"},
@@ -139,21 +170,33 @@ func Register(reg *perf.Registry) error {
 		reg.Register(&perf.TaskType{
 			Name: "SelfDraw", Unit: "item", Packages: []string{"bench/perf/feed"},
 			New: func(perf.Params) (perf.Task, error) {
-				return &task{do: func(_ context.Context, rc *perf.RunContext, w perf.Worker) (perf.Result, error) {
-					f, ok := feedKey.Get(rc)
-					if !ok {
-						return perf.Result{}, errors.New("selftest: SelfDraw before SelfOpenFeed")
-					}
-					item, err := f.Next(w.Index)
-					if err != nil {
-						return perf.Result{}, err
-					}
-					return perf.Result{Count: 1, Digest: mix(uint64(item[0]))}, nil //nolint:gosec // G115: item >= 0
-				}}, nil
+				// Setup fetches the feed; Do is the draw alone; Verify digests
+				// the drawn item.
+				var f *feed.Gen[[]int64]
+				var item []int64
+				return &task{
+					setup: func(_ context.Context, rc *perf.RunContext) error {
+						var ok bool
+						if f, ok = feedKey.Get(rc); !ok {
+							return errors.New("selftest: SelfDraw before SelfOpenFeed")
+						}
+						return nil
+					},
+					do: func(_ context.Context, _ *perf.RunContext, w perf.Worker) (perf.Result, error) {
+						var err error
+						if item, err = f.Next(w.Index); err != nil {
+							return perf.Result{}, err
+						}
+						return perf.Result{Count: 1}, nil
+					},
+					verify: func(context.Context, *perf.RunContext, perf.Worker, perf.Result) (uint64, error) {
+						return mix(uint64(item[0])), nil //nolint:gosec // G115: item >= 0
+					},
+				}, nil
 			},
 		}),
 		reg.Register(&perf.TaskType{
-			Name: "SelfFixture", Unit: "node", Packages: []string{"bench/perf/fixture", "store", "store/bulkimport"},
+			Name: "SelfFixture", Unit: "node", Fixture: true, Packages: []string{"bench/perf/fixture", "store", "store/bulkimport"},
 			Params: []perf.ParamSpec{
 				{Name: "nodes", Kind: perf.KindInt, Default: "200", Doc: "Person count"},
 				{Name: "degree", Kind: perf.KindInt, Default: "4", Doc: "KNOWS per Person"},
@@ -174,21 +217,42 @@ func Register(reg *perf.Registry) error {
 				default:
 					return nil, fmt.Errorf("selftest: target %q is neither store nor memory", target)
 				}
-				return &task{do: func(ctx context.Context, rc *perf.RunContext, _ perf.Worker) (perf.Result, error) {
-					s := spec
-					var err error
-					if s.Seed, err = rc.Seed(); err != nil {
-						return perf.Result{}, err
-					}
-					f, err := fixture.OpenRun(ctx, rc, s)
-					if err != nil {
-						return perf.Result{}, err
-					}
-					if err := fixKey.Put(rc, f); err != nil {
-						return perf.Result{}, errors.Join(err, f.Close(), f.Erase())
-					}
-					return perf.Result{Count: int64(f.Graph().LiveOrder()), Digest: f.Fingerprint().Logical}, nil //nolint:gosec // G115: node count
-				}}, nil
+				// Setup reads the seed and the fixture properties; Do builds or
+				// opens the fixture and registers it; verify, after the clock
+				// stops, checks its logical content and annotates its
+				// fingerprint, the digest.
+				var (
+					s  fixture.Spec
+					op fixture.Opener
+					f  *fixture.Fixture
+				)
+				return &task{
+					setup: func(_ context.Context, rc *perf.RunContext) error {
+						s = spec
+						var err error
+						if s.Seed, err = rc.Seed(); err != nil {
+							return err
+						}
+						op, err = fixture.NewOpener(rc)
+						return err
+					},
+					do: func(ctx context.Context, rc *perf.RunContext, _ perf.Worker) (perf.Result, error) {
+						var err error
+						if f, err = op.Open(ctx, s); err != nil {
+							return perf.Result{}, err
+						}
+						if err := fixKey.Put(rc, f); err != nil {
+							return perf.Result{}, errors.Join(err, f.Close(), f.Erase())
+						}
+						return perf.Result{Count: int64(f.Graph().LiveOrder())}, nil //nolint:gosec // G115: node count
+					},
+					verify: func(_ context.Context, rc *perf.RunContext, _ perf.Worker, _ perf.Result) (uint64, error) {
+						if err := fixture.VerifyRun(rc, f); err != nil {
+							return 0, err
+						}
+						return f.Fingerprint().Logical, nil
+					},
+				}, nil
 			},
 		}),
 	)

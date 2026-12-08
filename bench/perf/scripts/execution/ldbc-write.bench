@@ -1,5 +1,7 @@
 # Cypher write family (rmp #3251): autocommit writes and explicit
-# transactions over BenchW keys, plus the writing LDBC-shaped query files.
+# transactions over BenchW keys, plus fixed CREATE and MERGE statements named
+# by what they do (create-person, merge-city, create-company,
+# create-person-alice, merge-person-bob).
 # With cypher.keys = disjoint every execution writes its own key, so two runs
 # do identical work; with -set cypher.keys=hot every execution writes key 0
 # and serialization conflicts are counted as expected outcomes.
@@ -19,8 +21,8 @@ CypherEngine(target: "store")
   { "Tx" [ { CypherExplicitTx(stmt: "set") } : 20 ] : ${workers} }
   { "Set" [ { CypherWrite(stmt: "set") } : 20 ] : ${workers} }
   { "Delete" [ { CypherWrite(stmt: "delete") } : 20 ] : ${workers} }
-  { "IC" [ CypherWrite(stmt: "ic5") CypherWrite(stmt: "ic6") CypherWrite(stmt: "ic8") CypherWrite(stmt: "ic12") ] : ${workers} }
-  { "Merge1" CypherWrite(stmt: "ic13") }
+  { "Fixed" [ CypherWrite(stmt: "create-person") CypherWrite(stmt: "merge-city") CypherWrite(stmt: "create-company") CypherWrite(stmt: "create-person-alice") ] : ${workers} }
+  { "Merge1" CypherWrite(stmt: "merge-person-bob") }
   CypherVerifyWrites
   NewRound
 } : 2

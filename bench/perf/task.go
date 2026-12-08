@@ -15,14 +15,16 @@
 //
 // Execution model, as in Lucene:
 //
-//   - Every task execution runs Setup, a measured Do, and Teardown; only Do is
-//     timed. Do returns its own work count.
+//   - Every task execution runs Setup (or SetupWorker, WorkerSetup), a
+//     measured Do, an optional unmeasured Verify (Verifier), and Teardown;
+//     only Do is timed. Do returns its own work count, unless the task
+//     derives it from Do's output after the clock stops (CountingVerifier).
 //   - A sequence adds no count of its own: its count, expected-error count and
 //     digest are its children's sum. A sequence's ": N" repeats its children
 //     inside one execution, so it yields one record.
 //   - "-" zeroes the count of a task or sequence; ">" suppresses the records of
-//     every execution inside a sequence and attaches a latency histogram of its
-//     direct children to the sequence's record instead.
+//     every execution inside a sequence and attaches the exact latency samples
+//     of its direct children to the sequence's record instead.
 //   - NewRound, ResetInputs, ResetSystem and ClearStats are engine controls:
 //     they are never recorded and never counted. Report task types
 //     (TaskType.Report) run the same way.
@@ -41,7 +43,8 @@
 //     it does not depend on scheduling.
 //   - ": 5s" holds for serial, parallel and paced sequences: no operation
 //     starts at or after the deadline. ": N : R/s" starts operation k at
-//     t0 + k/R on an absolute timeline, waited with a timer, never polled.
+//     t0 + k/R on an absolute timeline: a timer sleeps until a tenth of the
+//     step (at most 5 ms) before the slot, then the clock is polled.
 //   - "item &" runs the item in the background under the enclosing sequence
 //     execution: it is stopped (its context cancelled with a stop cause) and
 //     joined when the sequence's own children finish, and its count is added.
@@ -69,6 +72,12 @@ var (
 	// ErrRecordLimit aborts a run that would emit more records than the
 	// records.max property allows since the last ClearStats.
 	ErrRecordLimit = errors.New("perf: record limit reached")
+	// ErrLatencyLimit aborts a run in which one '>' execution would keep more
+	// latency samples than the latency.max property allows.
+	ErrLatencyLimit = errors.New("perf: latency sample limit reached")
+	// ErrSpanLimit aborts a run that would hold more measured intervals for
+	// an exact union than the spans.max property allows.
+	ErrSpanLimit = errors.New("perf: measured interval limit reached")
 	// ErrUnknownTask, ErrUnknownParam and ErrUnknownProperty are wrapped by
 	// Bind's errors for names the registry does not know.
 	ErrUnknownTask     = errors.New("perf: unknown task")
@@ -144,6 +153,64 @@ type Task interface {
 	Teardown(ctx context.Context, rc *RunContext, res Result) error
 }
 
+// Verifier is implemented by a Task that checks or digests its result outside
+// the measured region. The engine calls Verify after Do succeeded (or failed
+// with an expected error) and before Teardown, with Do's Result and the same
+// Worker. The returned digest replaces Result.Digest on the record and in
+// every enclosing digest; Result.Count is kept unless the task also
+// implements CountingVerifier. An error fails the run in phase "verify".
+//
+// Verify is never measured: it runs after the record's end readings, so it is
+// excluded from the record's ElapsedNs, latency sample and allocation figures,
+// and the engine subtracts its time (and, with alloc.exact, its allocation)
+// from every enclosing record, exactly like the framework's own bookkeeping.
+// A task that computes a digest or golden check inside Do should move that
+// work here. Tasks that do not implement Verifier are unaffected.
+//
+// Concurrency: as for Task, one instance is called from one goroutine at a
+// time.
+type Verifier interface {
+	Verify(ctx context.Context, rc *RunContext, w Worker, res Result) (digest uint64, err error)
+}
+
+// CountingVerifier is a Verifier that also supplies the execution's work
+// count, for a task whose count is derived from its output by work that is
+// not the measured GoGraph call (for example a scan of a reached-node vector):
+// Do returns the output untouched and VerifyCount counts it after the clock
+// stops. The engine calls VerifyCount in place of Verify; the returned count
+// replaces Result.Count on the record, in every enclosing count and in the
+// Result passed to Teardown, and the returned digest replaces Result.Digest
+// as Verify's does. A disabled item ("-") still records a zero count. An
+// error fails the run in phase "verify".
+//
+// VerifyCount is unmeasured exactly as Verify is (see Verifier).
+//
+// Concurrency: as for Task, one instance is called from one goroutine at a
+// time.
+type CountingVerifier interface {
+	Verifier
+	VerifyCount(ctx context.Context, rc *RunContext, w Worker, res Result) (count int64, digest uint64, err error)
+}
+
+// WorkerSetup is implemented by a Task whose unmeasured preparation needs the
+// identity of the execution it prepares, for example to draw that execution's
+// input from a feed partitioned by worker index, so the draw stays out of the
+// timed Do. The engine calls SetupWorker in place of Setup, with exactly the
+// Worker (Index, Width and Iter) that the following Do receives.
+//
+// SetupWorker may return ErrExhausted: it then ends the nearest enclosing
+// ": *" sequence, as from Do, and aborts the run anywhere else. Teardown is not
+// called after a failed SetupWorker, as after a failed Setup. When the
+// execution then does not start (a timed sequence whose deadline passed),
+// Teardown runs and the next SetupWorker of that task receives the same
+// Worker again.
+//
+// Concurrency: as for Task, one instance is called from one goroutine at a
+// time.
+type WorkerSetup interface {
+	SetupWorker(ctx context.Context, rc *RunContext, w Worker) error
+}
+
 // Result is what one Do produced: Count work units of the task's Unit, and a
 // Digest of the produced data that lets a run verify its own output.
 //
@@ -175,6 +242,13 @@ type Worker struct {
 // control — never timed, recorded or counted — and rejects it inside parallel
 // blocks and background items.
 //
+// Fixture marks a task whose measured Do builds a fixture or a long-lived
+// state that later tasks read (a graph load, a store or engine open, a server
+// start). Its record times real GoGraph work and counts the units it built,
+// but its rate is a one-off build rate, not steady-state throughput: the
+// engine copies the mark to Record.Fixture, and the report views and outputs
+// label such rows so they are not read as benchmark throughput.
+//
 // Serial marks a task that must not run inside a parallel block or a
 // background item, for example because its setup resets state shared by every
 // worker: Bind rejects it there, naming the task and the enclosing block.
@@ -195,6 +269,7 @@ type TaskType struct {
 	Expected []error
 	Report   bool
 	Serial   bool
+	Fixture  bool
 	Check    func(Params) error
 	New      func(Params) (Task, error)
 }

@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"math"
+	"math/big"
 	"os"
 	"path/filepath"
 	"slices"
@@ -16,7 +16,9 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf"
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf/report"
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/stats"
 )
 
 // maxLine bounds one line of a benchmark or record file.
@@ -117,68 +119,91 @@ func configLine(line string) (string, string, bool) {
 }
 
 // aggregate folds the lines that share a name into one line per name, in
-// first-appearance order: iterations are summed; "x/op" and other units are
-// iteration-weighted means (for "x/op" that is the pooled total over the
-// pooled iterations); "x/s" rates are pooled as total iterations over total
-// time. A name with a single line is kept unchanged.
+// first-appearance order. It pools Go benchmark lines (Micro), whose values
+// are already per-iteration: iterations are summed; "x/op" units are pooled
+// as the total over the total iterations (the iteration-weighted mean, which
+// is exact); "x/s" rates are pooled as the total amount over the total time,
+// each line's time being its iterations × ns/op, so a rate of 0 is pooled
+// exactly. A unit that cannot be pooled exactly from per-line values (a
+// percentile, a rate of a line without ns/op) is dropped from a pooled line
+// rather than averaged. A name with a single line is kept unchanged. Perf
+// children are pooled from their raw records instead (report.PooledMetrics).
 func aggregate(lines []benchLine) ([]string, map[string]benchLine) {
-	type acc struct {
-		n     int
-		iters int64
-		units []string
-		sum   map[string]float64
-		zero  map[string]bool
-	}
 	var keys []string
-	accs := make(map[string]*acc)
-	first := make(map[string]benchLine)
+	groups := make(map[string][]benchLine)
 	for _, bl := range lines {
-		a, ok := accs[bl.name]
-		if !ok {
+		if _, ok := groups[bl.name]; !ok {
 			keys = append(keys, bl.name)
-			a = &acc{sum: make(map[string]float64), zero: make(map[string]bool)}
-			accs[bl.name] = a
-			first[bl.name] = bl
 		}
-		a.n++
-		a.iters += bl.iters
-		it := float64(bl.iters)
-		for _, m := range bl.metrics {
-			if _, seen := a.sum[m.unit]; !seen && !a.zero[m.unit] {
-				a.units = append(a.units, m.unit)
-			}
-			switch {
-			case !isRate(m.unit):
-				a.sum[m.unit] += m.v * it
-			case m.v > 0:
-				a.sum[m.unit] += it / m.v
-			default:
-				a.zero[m.unit] = true
-			}
-		}
+		groups[bl.name] = append(groups[bl.name], bl)
 	}
 	out := make(map[string]benchLine, len(keys))
 	for _, k := range keys {
-		a := accs[k]
-		if a.n == 1 {
-			out[k] = first[k]
+		g := groups[k]
+		if len(g) == 1 {
+			out[k] = g[0]
 			continue
 		}
-		bl := benchLine{name: k, iters: a.iters, metrics: make([]metric, 0, len(a.units))}
-		tot := float64(a.iters)
-		for _, u := range a.units {
-			var v float64
-			switch {
-			case !isRate(u):
-				v = a.sum[u] / tot
-			case !a.zero[u] && a.sum[u] > 0:
-				v = tot / a.sum[u]
-			}
-			bl.metrics = append(bl.metrics, metric{v: v, unit: u})
-		}
-		out[k] = bl
+		out[k] = poolLines(k, g)
 	}
 	return keys, out
+}
+
+// poolLines pools the lines of one name (aggregate).
+func poolLines(name string, g []benchLine) benchLine {
+	var units []string
+	seen := make(map[string]int) // lines carrying the unit
+	for _, bl := range g {
+		for _, m := range bl.metrics {
+			if seen[m.unit] == 0 {
+				units = append(units, m.unit)
+			}
+			seen[m.unit]++
+		}
+	}
+	bl := benchLine{name: name}
+	for _, l := range g {
+		bl.iters += l.iters
+	}
+	value := func(l benchLine, unit string) (float64, bool) {
+		for _, m := range l.metrics {
+			if m.unit == unit {
+				return m.v, true
+			}
+		}
+		return 0, false
+	}
+	for _, u := range units {
+		if seen[u] != len(g) {
+			continue // not on every line: no exact pool
+		}
+		var num, den float64
+		ok := true
+		for _, l := range g {
+			v, _ := value(l, u)
+			it := float64(l.iters)
+			switch {
+			case strings.HasSuffix(u, "/op"):
+				num += v * it
+				den += it
+			case isRate(u):
+				ns, has := value(l, "ns/op")
+				if !has {
+					ok = false
+					break
+				}
+				t := it * ns
+				num += v * t
+				den += t
+			default:
+				ok = false
+			}
+		}
+		if ok && den > 0 {
+			bl.metrics = append(bl.metrics, metric{v: num / den, unit: u})
+		}
+	}
+	return bl
 }
 
 func isRate(unit string) bool { return strings.HasSuffix(unit, "/s") }
@@ -187,13 +212,6 @@ func isRate(unit string) bool { return strings.HasSuffix(unit, "/s") }
 type work struct {
 	count  int64
 	digest uint64
-}
-
-// recWork is the work of one record line of records.jsonl and its
-// Record.Variable mark.
-type recWork struct {
-	work
-	variable bool
 }
 
 // procOut is one child's output, aggregated.
@@ -215,18 +233,28 @@ type procOut struct {
 // records of records.jsonl after its last ClearStats (paired with bench.txt's
 // first lines by position: the report sink writes both in emission order),
 // its metric lines (bench.txt's remaining lines, which carry no work), and
-// header.json.
+// header.json. The line of a key with several records is pooled exactly from
+// the raw records (report.PooledMetrics: summed counts, elapsed times,
+// allocations and expected errors, the rate over the exact union of their
+// measured work, merged latency sample sets), never from
+// the rounded per-record values.
 func readPerfOut(dir, label string) (*procOut, error) {
 	bf, err := readBenchFile(filepath.Join(dir, report.BenchFile))
 	if err != nil {
 		return nil, err
 	}
-	recs, metrics, err := readRecords(filepath.Join(dir, report.RecordsFile))
+	f, err := os.Open(filepath.Join(dir, report.RecordsFile)) //nolint:gosec // G304: the child's out directory
 	if err != nil {
 		return nil, err
 	}
-	if len(recs)+metrics != len(bf.lines) {
-		return nil, fmt.Errorf("sample: %s: %d records after the last ClearStats and %d metrics but %d benchmark lines", dir, len(recs), metrics, len(bf.lines))
+	st, err := report.ReadStream(f)
+	_ = f.Close() // read-only file; a read error was returned by ReadStream
+	if err != nil {
+		return nil, fmt.Errorf("sample: %s: %w", dir, err)
+	}
+	recs := st.Records
+	if len(recs)+len(st.Metrics) != len(bf.lines) {
+		return nil, fmt.Errorf("sample: %s: %d records after the last ClearStats and %d metrics but %d benchmark lines", dir, len(recs), len(st.Metrics), len(bf.lines))
 	}
 	hb, err := os.ReadFile(filepath.Join(dir, report.HeaderFile)) //nolint:gosec // G304: the child's out directory
 	if err != nil {
@@ -236,17 +264,37 @@ func readPerfOut(dir, label string) (*procOut, error) {
 	if err := json.Unmarshal(hb, &h); err != nil {
 		return nil, fmt.Errorf("sample: %s: %w", dir, err)
 	}
-	po := &procOut{label: label, config: bf.config, header: &h, work: make(map[string]work), variable: make(map[string]bool)}
-	po.keys, po.lines = aggregate(bf.lines)
-	for i, r := range recs {
+	po := &procOut{label: label, config: bf.config, header: &h, work: make(map[string]work), variable: make(map[string]bool),
+		lines: make(map[string]benchLine)}
+	byKey := make(map[string][]perf.Record)
+	for i := range recs {
 		name := bf.lines[i].name
+		if _, ok := byKey[name]; !ok {
+			po.keys = append(po.keys, name)
+		}
+		byKey[name] = append(byKey[name], recs[i])
 		w := po.work[name]
-		w.count += r.count
-		w.digest += r.digest
+		w.count += recs[i].Count
+		w.digest += recs[i].Digest
 		po.work[name] = w
-		if r.variable {
+		if recs[i].Variable {
 			po.variable[name] = true
 		}
+	}
+	for _, k := range po.keys {
+		iters, ms := report.PooledMetrics(byKey[k])
+		bl := benchLine{name: k, iters: iters}
+		for _, m := range ms {
+			bl.metrics = append(bl.metrics, metric{v: m.Value, unit: m.Unit})
+		}
+		po.lines[k] = bl
+	}
+	mkeys, mlines := aggregate(bf.lines[len(recs):])
+	for _, k := range mkeys {
+		if _, dup := po.lines[k]; !dup {
+			po.keys = append(po.keys, k)
+		}
+		po.lines[k] = mlines[k]
 	}
 	return po, nil
 }
@@ -262,45 +310,6 @@ func readBenchFile(path string) (*benchFile, error) {
 		return nil, fmt.Errorf("sample: %s: %w", path, err)
 	}
 	return bf, nil
-}
-
-// readRecords returns the count, digest and variable mark of every record
-// line after the last "clear" line of a records.jsonl file, and the number of
-// its metric lines (metrics survive ClearStats).
-func readRecords(path string) ([]recWork, int, error) {
-	f, err := os.Open(path) //nolint:gosec // G304: the child's out directory
-	if err != nil {
-		return nil, 0, err
-	}
-	defer f.Close() //nolint:errcheck // read-only file
-	var recs []recWork
-	metrics := 0
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 64<<10), maxLine)
-	for sc.Scan() {
-		var r struct {
-			Type     string `json:"type"`
-			Count    int64  `json:"count"`
-			Digest   string `json:"digest"`
-			Variable bool   `json:"variable"`
-		}
-		if err := json.Unmarshal(sc.Bytes(), &r); err != nil {
-			return nil, 0, fmt.Errorf("sample: %s: %w", path, err)
-		}
-		switch r.Type {
-		case "clear":
-			recs = recs[:0]
-		case "metric":
-			metrics++
-		case "record":
-			d, err := strconv.ParseUint(r.Digest, 16, 64)
-			if err != nil {
-				return nil, 0, fmt.Errorf("sample: %s: digest %q: %w", path, r.Digest, err)
-			}
-			recs = append(recs, recWork{work: work{count: r.Count, digest: d}, variable: r.Variable})
-		}
-	}
-	return recs, metrics, sc.Err()
 }
 
 // diffProcs names the first difference between the work of a and b, or
@@ -531,15 +540,15 @@ func writeWarmup(path string, outs []*procOut) (err error) {
 	defer func() { err = errors.Join(err, f.Close()) }()
 	w := bufio.NewWriter(f)
 	pf(w, "%s\n", "task\tround\tprocesses\tmedian_ns_per_op\tchange_pct")
-	prev := make(map[string]float64)
+	prev := make(map[string]*big.Rat)
 	for _, c := range cells {
-		med := median(vals[c])
+		med := medianOf(vals[c])
 		change := "-"
-		if p, ok := prev[c.task]; ok && p > 0 {
-			change = strconv.FormatFloat((med/p-1)*100, 'f', 2, 64)
+		if p, ok := prev[c.task]; ok && p.Sign() > 0 {
+			change = stats.DecimalString(pctChange(p, med))
 		}
 		prev[c.task] = med
-		pf(w, "%s\t%d\t%d\t%s\t%s\n", c.task, c.round, len(vals[c]), strconv.FormatFloat(med, 'f', -1, 64), change)
+		pf(w, "%s\t%d\t%d\t%s\t%s\n", c.task, c.round, len(vals[c]), stats.DecimalString(med), change)
 	}
 	return w.Flush()
 }
@@ -553,15 +562,22 @@ func nsPerOp(bl benchLine) (float64, bool) {
 	return 0, false
 }
 
-// median returns the median of v (the mean of the middle pair for an even
-// count); v is sorted in place.
-func median(v []float64) float64 {
-	if len(v) == 0 {
-		return math.NaN()
+// medianOf returns the exact median of v (the exact mean of the middle pair
+// for an even count), each value taken as the decimal it is written as in a
+// benchmark file (stats.RatOf), or nil for an empty v.
+func medianOf(v []float64) *big.Rat {
+	rs := make([]*big.Rat, 0, len(v))
+	for _, x := range v {
+		if r := stats.RatOf(x); r != nil {
+			rs = append(rs, r)
+		}
 	}
-	slices.Sort(v)
-	if len(v)%2 == 1 {
-		return v[len(v)/2]
-	}
-	return (v[len(v)/2-1] + v[len(v)/2]) / 2
+	return stats.MedianRat(rs)
+}
+
+// pctChange returns (to − from)·100/from exactly; from must be non-zero.
+func pctChange(from, to *big.Rat) *big.Rat {
+	d := new(big.Rat).Sub(to, from)
+	d.Mul(d, big.NewRat(100, 1))
+	return d.Quo(d, from)
 }

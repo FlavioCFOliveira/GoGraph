@@ -63,6 +63,17 @@
 // the same principle the package already applies to profile state is applied to
 // heap state: one window, one process, no inheritance.
 //
+// # Output checking
+//
+// The sweep ([Observe] and its drive loop) does not check the operations'
+// outputs: each window times the operations alone, and keeping every output
+// for a check after the window would retain, for the largest workloads,
+// gigabytes of results inside the measured window (rmp #3285). The path that
+// checks every output is the bench/perf adapter ContentionOp
+// (bench/perf/tasks/observatory): its untimed Verify passes each operation's
+// [Out] to the workload's [Check]. Both paths run the workload's [Prepare]
+// outside the operation.
+//
 // # Concurrency
 //
 // [Observe] is NOT safe for concurrent use and must not be called from two
@@ -154,7 +165,72 @@ func ParseWindow(s string) (Window, bool) {
 // the goroutine's index in [0,level) and iter counts that worker's calls, so an
 // Op can carve a disjoint key space and measure the MECHANISM rather than
 // data conflicts.
-type Op func(ctx context.Context, worker, iter int) error
+//
+// An Op returns what the module produced as an [Out], extracted without any
+// hashing, so the timed operation carries no digest work; the fixture's
+// [Check] verifies and digests it afterwards, outside any timed region.
+type Op func(ctx context.Context, worker, iter int) (Out, error)
+
+// Out is the observable output of one operation: what the module returned, in
+// the form the workload's [Check] verifies.
+//
+// Key identifies what the module read or wrote (a row count, a key, a written
+// id, a seed) and Val is the value it returned for it (a count, a sum of
+// returned values, packed write counters, a cardinality); each workload
+// documents its own encoding beside its Op. Ref, when non-nil, holds an
+// immutable module result (a distance table, a rank vector, a run summary)
+// whose digest Check computes, so walking it stays out of the operation.
+//
+// An Out is a plain value, safe to copy; nothing writes Ref once the operation
+// has returned it.
+type Out struct {
+	Key uint64
+	Val uint64
+	Ref any
+}
+
+// Check verifies one operation's [Out] against the output the workload must
+// produce for (worker, iter) and returns its digest. The digest is a function
+// of the module's output only where that output is deterministic; where
+// concurrent writers make a value depend on scheduling, Check verifies the
+// value against its sound bounds and digests its deterministic projection (the
+// key addressed, the operation kind, the invariant held), so equal runs give
+// equal digests. An error reports output the module must not produce.
+//
+// Check runs outside any timed region and is safe for concurrent use by every
+// worker, with calls for one worker made in that worker's operation order.
+type Check func(worker, iter int, out Out) (digest uint64, err error)
+
+// Prepare binds the inputs of operation (worker, iter) that the operation
+// itself must not compute: a parameter value, a formatted name. It runs
+// outside any timed region, on the worker that then runs the operation,
+// immediately before Op with the same (worker, iter), and Op may rely on what
+// it bound until the worker's next Prepare.
+//
+// Prepare is safe for concurrent use by every worker, with calls for one
+// worker made in that worker's operation order.
+type Prepare func(worker, iter int) error
+
+// Fixture is what a workload's Setup builds: the operation, its optional
+// preparation, its checker, an optional end-state verification and the
+// teardown.
+//
+// Prepare, when non-nil, must be called before every Op call with the same
+// (worker, iter), outside the timed operation. Final, when non-nil, verifies
+// state that no single operation returns (for example a metric counter every
+// operation increments); it must be called after the last operation and its
+// Check, and before Teardown. Teardown is never nil.
+//
+// A Fixture's Prepare, Op and Check are safe for concurrent use as documented
+// on [Prepare], [Op] and [Check]; Final and Teardown run once, after every
+// worker has finished.
+type Fixture struct {
+	Prepare  Prepare
+	Op       Op
+	Check    Check
+	Final    func() error
+	Teardown func() error
+}
 
 // Workload is one exercise of a module surface.
 //
@@ -172,9 +248,9 @@ type Workload struct {
 	// total work: a fraction of a fixed workload in a fixed window is a rate,
 	// and comparing rates across levels is the whole point.
 	Ops int
-	// Setup builds the fixture and returns the operation plus a teardown. dir
-	// is a writable directory private to this measurement.
-	Setup func(dir string) (op Op, teardown func() error, err error)
+	// Setup builds the fixture: the operation, its checker and a teardown.
+	// dir is a writable directory private to this measurement.
+	Setup func(dir string) (Fixture, error)
 }
 
 // Metrics is the effect half of a measurement. It is a plain value: safe to
@@ -288,7 +364,10 @@ func samplePhase(worker, stride int) int { return worker % stride }
 // total, and returns the effect metrics. Every worker records its own latency
 // samples into its own slice, so the measurement adds no shared state of its
 // own — an observatory that contends is an observatory that lies.
-func drive(w Workload, opFn Op, level, ops int, profiled bool) Metrics {
+//
+// prep, when non-nil, runs before every operation, outside its latency sample
+// (a failed Prepare counts one error and skips the operation).
+func drive(w Workload, prep Prepare, opFn Op, level, ops int, profiled bool) Metrics {
 	ctx := context.Background()
 
 	split := splitWork(ops, level)
@@ -333,16 +412,22 @@ func drive(w Workload, opFn Op, level, ops int, profiled bool) Metrics {
 			<-start // release every worker at once: a staggered start hides contention
 
 			for i := range count {
+				if prep != nil {
+					if err := prep(worker, i); err != nil {
+						errs.Add(1)
+						continue
+					}
+				}
 				if i%sampleEvery == phase {
 					t0 := time.Now()
-					err := opFn(ctx, worker, i)
+					_, err := opFn(ctx, worker, i)
 					buf = append(buf, time.Since(t0).Nanoseconds())
 					if err != nil {
 						errs.Add(1)
 					}
 					continue
 				}
-				if err := opFn(ctx, worker, i); err != nil {
+				if _, err := opFn(ctx, worker, i); err != nil {
 					errs.Add(1)
 				}
 			}
@@ -427,7 +512,7 @@ func Observe(w Workload, level int, win Window, outDir string) (Metrics, error) 
 	if err := os.MkdirAll(fixtureDir, 0o750); err != nil {
 		return Metrics{}, fmt.Errorf("mkdir %s: %w", fixtureDir, err)
 	}
-	opFn, teardown, err := w.Setup(fixtureDir)
+	fx, err := w.Setup(fixtureDir)
 	if err != nil {
 		return Metrics{}, fmt.Errorf("setup %s (%s): %w", w.Name, win, err)
 	}
@@ -436,17 +521,17 @@ func Observe(w Workload, level int, win Window, outDir string) (Metrics, error) 
 	var runErr error
 	if win == WindowProbe {
 		m, runErr = withProfiling(outDir, func() Metrics {
-			return drive(w, opFn, level, ops, true)
+			return drive(w, fx.Prepare, fx.Op, level, ops, true)
 		})
 	} else {
-		m = drive(w, opFn, level, ops, false)
+		m = drive(w, fx.Prepare, fx.Op, level, ops, false)
 	}
 
 	// Both errors are reported. Returning the teardown error alone would
 	// discard a profiling failure, which is the more interesting of the two.
 	var tearErr error
-	if teardown != nil {
-		if err := teardown(); err != nil {
+	if fx.Teardown != nil {
+		if err := fx.Teardown(); err != nil {
 			tearErr = fmt.Errorf("teardown %s (%s): %w", w.Name, win, err)
 		}
 	}

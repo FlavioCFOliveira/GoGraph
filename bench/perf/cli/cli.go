@@ -381,11 +381,19 @@ func listCmd(args []string, stdout, stderr io.Writer) error {
 		return strings.Join(out, ", ")
 	}
 	types := reg.Types()
+	// unit is a task's unit, marked when the task builds a fixture or a
+	// long-lived state (perf.TaskType.Fixture): its rate is a build rate.
+	unit := func(t *perf.TaskType) string {
+		if t.Fixture {
+			return t.Unit + " (fixture build)"
+		}
+		return t.Unit
+	}
 	if *md {
 		b.WriteString("| Task | Unit | Parameters | Packages |\n|---|---|---|---|\n")
 		for i := range types {
 			t := &types[i]
-			fmt.Fprintf(&b, "| `%s` | %s | %s | %s |\n", t.Name, t.Unit, params(t.Params), strings.Join(t.Packages, ", "))
+			fmt.Fprintf(&b, "| `%s` | %s | %s | %s |\n", t.Name, unit(t), params(t.Params), strings.Join(t.Packages, ", "))
 		}
 		b.WriteString("\n| Property | Kind | Default | Description |\n|---|---|---|---|\n")
 		for _, p := range reg.Properties() {
@@ -395,7 +403,7 @@ func listCmd(args []string, stdout, stderr io.Writer) error {
 		b.WriteString("Tasks:\n")
 		for i := range types {
 			t := &types[i]
-			fmt.Fprintf(&b, "  %-20s %-8s %s\n", t.Name, t.Unit, params(t.Params))
+			fmt.Fprintf(&b, "  %-20s %-8s %s\n", t.Name, unit(t), params(t.Params))
 		}
 		b.WriteString("Controls:\n  NewRound, ResetInputs, ResetSystem(erase: bool), ClearStats\nProperties:\n")
 		for _, p := range reg.Properties() {

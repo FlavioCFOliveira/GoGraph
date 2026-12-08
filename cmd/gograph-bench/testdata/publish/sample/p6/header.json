@@ -1,7 +1,7 @@
 {
-  "script": "cmd/gograph-bench/testdata/publish/loadtest-mini.bench",
-  "script_sha256": "f3015081d8c46e8b038a87cb69b92c215bcb3bd6d9d460935a708595cc26e946",
-  "tree": "seed = 20261207\nscale = tiny\nfsync.latency = true\nfsync.seed = 3256\nworkers = sweep(w: 1, 8, 64, 256, 1024)\ndata.dir = /Volumes/GGRam/mini/p6\n---\n{ \"Level\"\n  ResetSystem(erase: false)\n  StoreDB\n  CypherMixedEngine(blocks: 2)\n  { \"Mixed\"\n    { \"Checkpoint\"\n      Checkpoint\n    > : 10m : 4/s &\n    [\n      {\n        { \"Read\"\n          CypherMixed(op: \"read\")\n        } : 9\n        { \"Write\"\n          CypherMixed(op: \"write\")\n        }\n      } : *\n    ] : ${workers}\n  }\n  StoreOpen\n  NewRound\n} : 5\nRepSumByNameRound\n",
+  "script": "testdata/publish/loadtest-mini.bench",
+  "script_sha256": "ed19725246c48b74686618aafc2dd79972d4981928c2f842f690adbbf16f1bca",
+  "tree": "seed = 20261207\nscale = tiny\nfsync.latency = true\nfsync.seed = 3256\nworkers = sweep(w: 1, 8, 64, 256, 1024)\ndata.dir = /Volumes/GGRam/mini/p6\n---\n{ \"Level\"\n  ResetSystem(erase: false)\n  StoreDB\n  CypherMixedEngine(blocks: 2)\n  { \"Mixed\"\n    { \"Checkpoint\"\n      Checkpoint\n    \u003e : 10m : 4/s \u0026\n    [\n      {\n        { \"Read\"\n          CypherMixed(op: \"read\")\n        } : 9\n        { \"Write\"\n          CypherMixed(op: \"write\")\n        }\n      } : *\n    ] : ${workers}\n  }\n  StoreOpen\n  NewRound\n} : 5\nRepSumByNameRound\n",
   "properties": [
     {
       "name": "seed",
@@ -49,6 +49,13 @@
         "/Volumes/GGRam/mini/p6"
       ],
       "set": true
+    },
+    {
+      "name": "alloc.exact",
+      "values": [
+        "false"
+      ],
+      "set": false
     },
     {
       "name": "analytics.iters",
@@ -149,8 +156,9 @@
       "set": false
     }
   ],
-  "commit": "c871d08fde19a852306a151e56f5fa5358277e2b",
+  "commit": "7ae1ab486d3de0cd6391b9c840673adc231519c5",
   "dirty": true,
+  "commit_source": "buildinfo",
   "go_version": "go1.27.4",
   "goos": "darwin",
   "goarch": "arm64",
@@ -161,6 +169,7 @@
     "efficiency": 6
   },
   "gogc": "100",
+  "gogc_end": "100",
   "gomemlimit": 9223372036854775807,
   "data_dir": {
     "path": "/Volumes/GGRam/mini/p6",
@@ -225,18 +234,26 @@
     "durability.r0.wal-bytes": 1860,
     "durability.r1.disk-bytes": 67810,
     "durability.r1.wal-bytes": 1860,
-    "durability.r2.disk-bytes": 67809,
+    "durability.r2.disk-bytes": 67810,
     "durability.r2.wal-bytes": 1860,
     "durability.r3.disk-bytes": 67810,
     "durability.r3.wal-bytes": 1860,
     "durability.r4.disk-bytes": 67810,
     "durability.r4.wal-bytes": 1860
   },
-  "load_avg": [
-    2.5146484375,
-    4.53515625,
-    5.33837890625
+  "load_avg_start": [
+    5.0546875,
+    4.66796875,
+    5.17626953125
   ],
-  "started": "2026-12-07T10:52:24.707766Z",
+  "load_avg_end": [
+    5.0546875,
+    4.66796875,
+    5.17626953125
+  ],
+  "clock_resolution_ns": 41,
+  "clock_read_ns": 33.94889831542969,
+  "latency_rel_error": 0.0078125,
+  "started": "2026-12-07T13:19:44.898266Z",
   "status": "ok"
 }

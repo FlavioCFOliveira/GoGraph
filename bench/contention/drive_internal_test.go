@@ -1,8 +1,11 @@
 package contention
 
 import (
+	"context"
 	"fmt"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // TestSplitWorkDeliversEveryDeclaredOperation pins the promise the package
@@ -130,5 +133,57 @@ func TestMixedWriteFractionIsLevelInvariant(t *testing.T) {
 			t.Errorf("level %d write fraction %.4f, want %.4f +/- %.2f",
 				level, got, wantFraction, tolerance)
 		}
+	}
+}
+
+// TestDrivePreparesEveryOperation (rmp #3285): drive runs the fixture's
+// Prepare before every operation with that operation's (worker, iter), on the
+// operation's own worker, and counts a failed Prepare as an error that skips
+// its operation.
+func TestDrivePreparesEveryOperation(t *testing.T) {
+	const level, ops = 4, 103
+	type wi struct{ worker, iter int }
+	bound := newPerWorker[wi]()
+	var prepared, ran atomic.Int64
+	prep := func(worker, iter int) error {
+		s, err := bound.get(worker)
+		if err != nil {
+			return err
+		}
+		*s = wi{worker, iter}
+		prepared.Add(1)
+		return nil
+	}
+	op := func(_ context.Context, worker, iter int) (Out, error) {
+		ran.Add(1)
+		s, err := bound.get(worker)
+		if err != nil {
+			return Out{}, err
+		}
+		if *s != (wi{worker, iter}) {
+			return Out{}, errNotPrepared
+		}
+		return Out{}, nil
+	}
+	w := Workload{Name: "prepare-probe"}
+	if m := drive(w, prep, op, level, ops, false); m.Errors != 0 || prepared.Load() != ops || ran.Load() != ops {
+		t.Fatalf("errors %d, prepared %d, ran %d; want 0, %d, %d", m.Errors, prepared.Load(), ran.Load(), ops, ops)
+	}
+	ran.Store(0)
+	failing := func(int, int) error { return errNotPrepared }
+	if m := drive(w, failing, op, level, ops, false); m.Errors != ops || ran.Load() != 0 {
+		t.Fatalf("failing Prepare: errors %d, ran %d; want %d, 0", m.Errors, ran.Load(), ops)
+	}
+}
+
+// TestDriveLatencyExcludesPrepare: a Prepare that sleeps is not part of any
+// latency sample, which times the operation alone.
+func TestDriveLatencyExcludesPrepare(t *testing.T) {
+	const pause = 20 * time.Millisecond
+	prep := func(int, int) error { time.Sleep(pause); return nil }
+	op := func(context.Context, int, int) (Out, error) { return Out{}, nil }
+	m := drive(Workload{Name: "prepare-latency"}, prep, op, 1, 5, false)
+	if m.LatencySamples != 5 || m.MaxNanos >= int64(pause/2) {
+		t.Fatalf("%d samples, max %d ns; want 5 samples, each below %d ns", m.LatencySamples, m.MaxNanos, int64(pause/2))
 	}
 }

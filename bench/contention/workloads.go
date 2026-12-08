@@ -4,9 +4,9 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"strconv"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/store"
@@ -44,24 +44,121 @@ func seedGraph(n int) (*lpg.Graph[string, float64], error) {
 }
 
 // readWorkload builds a read-only Cypher workload over a graph of n nodes.
-func readWorkload(name, surface string, n, ops int, query string) Workload {
+//
+// Output: the open Result ([cypherRows]), which [checkRows] drains outside the
+// timed region: rows returned and the sum of the first column must equal rows
+// and sum exactly; the seed graph fixes both.
+func readWorkload(name, surface string, n, ops int, query string, rows, sum uint64) Workload {
 	return Workload{
 		Name:    name,
 		Surface: surface,
 		Ops:     ops,
-		Setup: func(_ string) (Op, func() error, error) {
+		Setup: func(_ string) (Fixture, error) {
 			g, err := seedGraph(n)
 			if err != nil {
-				return nil, nil, err
+				return Fixture{}, err
 			}
 			eng := cypher.NewEngine(g)
-			op := func(ctx context.Context, _, _ int) error {
-				_, err := eng.Run(ctx, query, nil)
-				return err
+			op := func(ctx context.Context, _, _ int) (Out, error) {
+				return cypherRows(ctx, eng, query)
 			}
-			return op, func() error { return nil }, nil
+			return Fixture{Op: op, Check: checkRows(rows, sum), Teardown: noTeardown}, nil
 		},
 	}
+}
+
+// noTeardown is the teardown of a fixture that owns nothing to release.
+func noTeardown() error { return nil }
+
+// seedSum is the sum of the "v" property over a seed graph of n nodes,
+// 0 + 1 + ... + (n-1).
+func seedSum(n uint64) uint64 { return n * (n - 1) / 2 }
+
+// mixedLabelNodes is the :N population cypher-mixed-rw reads; its writes add
+// :Account nodes only, so the count it reads never moves.
+const mixedLabelNodes = 2000
+
+// mixedOp is one cypher-mixed-rw operation, shared with its ceiling arm.
+// Output: a write is a create (see [cypherCreate]); a read is the open Result
+// of count(:N) ([cypherRows]), one row holding mixedLabelNodes.
+func mixedOp(ctx context.Context, eng *cypher.Engine, ps idParams, worker, iter int) (Out, error) {
+	if mixedIsWrite(worker, iter) {
+		return cypherCreate(ctx, eng, ps, worker, createID(worker, iter))
+	}
+	return cypherRows(ctx, eng, "MATCH (n:N) RETURN count(n)")
+}
+
+// mixedPrepare is the [Prepare] of cypher-mixed-rw over ps: a write's id is
+// bound; a read has nothing to bind.
+func mixedPrepare(ps idParams) Prepare {
+	return func(worker, iter int) error {
+		if mixedIsWrite(worker, iter) {
+			return ps.prepareCreate(worker, iter)
+		}
+		return nil
+	}
+}
+
+// checkMixed verifies a cypher-mixed-rw operation.
+func checkMixed(worker, iter int, out Out) (uint64, error) {
+	if mixedIsWrite(worker, iter) {
+		return checkCreate(worker, iter, out)
+	}
+	return checkRows(1, mixedLabelNodes)(worker, iter, out)
+}
+
+// lpgNeighboursNodes is the size of the lpg-neighbours-read graph.
+const lpgNeighboursNodes = 20000
+
+// lpgNeighbourIDs returns the node ids of the lpg-neighbours-read graph,
+// "n0" … "n<lpgNeighboursNodes-1>", built once by the fixture so the timed
+// operation formats none.
+func lpgNeighbourIDs() []string {
+	ids := make([]string, lpgNeighboursNodes)
+	for i := range ids {
+		ids[i] = "n" + strconv.Itoa(i)
+	}
+	return ids
+}
+
+// lpgNeighboursOp is one lpg-neighbours-read operation, shared with its
+// ceiling arm; ids is lpgNeighbourIDs(). Output: Out{Key: the node's "v"
+// property, Val: out-degree | label count << 16 | (first label is "N") << 32}.
+func lpgNeighboursOp(g *lpg.Graph[string, float64], ids []string, worker, iter int) (Out, error) {
+	// 7919 is prime and coprime with n, so successive iterations stride the
+	// whole node space instead of re-reading one cache-hot node.
+	id := ids[(worker*7919+iter)%lpgNeighboursNodes]
+	deg, ok := g.OutDegree(id)
+	if !ok {
+		return Out{}, fmt.Errorf("OutDegree(%s): node absent", id)
+	}
+	labels := g.NodeLabels(id)
+	p, ok := g.GetNodeProperty(id, "v")
+	if !ok {
+		return Out{}, fmt.Errorf("GetNodeProperty(%s): absent", id)
+	}
+	v, _ := p.Int64()
+	val := uint64(deg) | uint64(len(labels))<<16 //nolint:gosec // G115: degree and label count are small and non-negative
+	if len(labels) > 0 && labels[0] == "N" {
+		val |= 1 << 32
+	}
+	return Out{Key: uint64(v), Val: val}, nil //nolint:gosec // G115: v is a non-negative seed index
+}
+
+// checkLPGNeighbours verifies an lpg-neighbours-read operation against the
+// seed graph: node i carries v = i, the one label N, and one out-edge unless
+// it is the last node of the chain.
+func checkLPGNeighbours(worker, iter int, out Out) (uint64, error) {
+	i := uint64((worker*7919 + iter) % lpgNeighboursNodes) //nolint:gosec // G115: non-negative
+	deg := uint64(1)
+	if i == lpgNeighboursNodes-1 {
+		deg = 0
+	}
+	want := deg | 1<<16 | 1<<32
+	if out.Key != i || out.Val != want {
+		return 0, outputErr(worker, iter, "node n%d read v=%d, degree/labels %#x; want v=%d, %#x", i, out.Key, out.Val, i, want)
+	}
+	return Digest(kindRead, out.Key, out.Val), nil
 }
 
 // All is the registry of workloads the sweep drives. Each names the module
@@ -98,18 +195,18 @@ func coreWorkloads() []Workload {
 		// the serial path and hammers the label/property registries. This is
 		// the shape most likely to expose registry-level shared state.
 		readWorkload("cypher-read-label-small", "cypher, cypher/exec, graph/lpg",
-			2000, 800000, "MATCH (n:N) RETURN count(n)"),
+			2000, 800000, "MATCH (n:N) RETURN count(n)", 1, 2000),
 
 		// Large graph: above the 50k parallel-scan threshold, so the parallel
 		// governor and its worker pool are in play — a scheduler-shaped
 		// contention surface rather than a registry-shaped one.
 		readWorkload("cypher-read-scan-large", "cypher/exec parallel scan, graph/lpg",
-			60000, 2000, "MATCH (n) WHERE n.v >= 0 RETURN count(n)"),
+			60000, 2000, "MATCH (n) WHERE n.v >= 0 RETURN count(n)", 1, 60000),
 
 		// Property projection: materialises a value per row, exercising the
 		// property store and the pooled buffers on the read path.
 		readWorkload("cypher-read-project", "cypher/exec, graph/lpg property store",
-			2000, 20000, "MATCH (n) WHERE n.v >= 0 RETURN n.v"),
+			2000, 20000, "MATCH (n) WHERE n.v >= 0 RETURN n.v", 2000, seedSum(2000)),
 
 		// --- Cypher write paths ------------------------------------------
 		// In-memory autocommit writes. bench/mvccwrite names two suspects on
@@ -120,21 +217,20 @@ func coreWorkloads() []Workload {
 			Name:    "cypher-write-mem",
 			Surface: "cypher write barrier, graph/lpg, graph/mvcc",
 			Ops:     400000,
-			Setup: func(_ string) (Op, func() error, error) {
+			// Output: Out{Key: id written, Val: packed write counters}.
+			Setup: func(_ string) (Fixture, error) {
 				g, err := seedGraph(0)
 				if err != nil {
-					return nil, nil, err
+					return Fixture{}, err
 				}
 				eng := cypher.NewEngine(g)
-				op := func(ctx context.Context, worker, iter int) error {
+				ps := newIDParams()
+				op := func(ctx context.Context, worker, iter int) (Out, error) {
 					// Disjoint key spaces: this measures the mechanism, not
 					// data conflicts between writers.
-					id := int64(worker)<<40 + int64(iter)
-					_, err := eng.RunInTx(ctx, "CREATE (:Account {id: $id})",
-						map[string]expr.Value{"id": expr.IntegerValue(id)})
-					return err
+					return cypherCreate(ctx, eng, ps, worker, createID(worker, iter))
 				}
-				return op, func() error { return nil }, nil
+				return Fixture{Prepare: ps.prepareCreate, Op: op, Check: checkCreate, Teardown: noTeardown}, nil
 			},
 		},
 
@@ -144,14 +240,15 @@ func coreWorkloads() []Workload {
 			Name:    "cypher-write-wal",
 			Surface: "store/txn, store/wal group commit, cypher write path",
 			Ops:     4000,
-			Setup: func(dir string) (Op, func() error, error) {
+			// Output: Out{Key: id written, Val: packed write counters}.
+			Setup: func(dir string) (Fixture, error) {
 				g, err := seedGraph(0)
 				if err != nil {
-					return nil, nil, err
+					return Fixture{}, err
 				}
 				wr, err := wal.Open(filepath.Join(dir, "wal"))
 				if err != nil {
-					return nil, nil, fmt.Errorf("wal.Open: %w", err)
+					return Fixture{}, fmt.Errorf("wal.Open: %w", err)
 				}
 				st := txn.NewStoreWithOptions[string, float64](g, wr, txn.Options[string, float64]{
 					Codec:       txn.NewStringCodec(),
@@ -159,13 +256,11 @@ func coreWorkloads() []Workload {
 				})
 				db := store.New(wr, store.WithQuiesce(st.RunUnderCommitLock))
 				eng := cypher.NewEngineWithStore(st)
-				op := func(ctx context.Context, worker, iter int) error {
-					id := int64(worker)<<40 + int64(iter)
-					_, err := eng.RunInTx(ctx, "CREATE (:Account {id: $id})",
-						map[string]expr.Value{"id": expr.IntegerValue(id)})
-					return err
+				ps := newIDParams()
+				op := func(ctx context.Context, worker, iter int) (Out, error) {
+					return cypherCreate(ctx, eng, ps, worker, createID(worker, iter))
 				}
-				return op, db.Close, nil
+				return Fixture{Prepare: ps.prepareCreate, Op: op, Check: checkCreate, Teardown: db.Close}, nil
 			},
 		},
 
@@ -182,23 +277,17 @@ func coreWorkloads() []Workload {
 			Name:    "cypher-mixed-rw",
 			Surface: "graph/mvcc visibility, graph/lpg, cypher",
 			Ops:     200000,
-			Setup: func(_ string) (Op, func() error, error) {
-				g, err := seedGraph(2000)
+			Setup: func(_ string) (Fixture, error) {
+				g, err := seedGraph(mixedLabelNodes)
 				if err != nil {
-					return nil, nil, err
+					return Fixture{}, err
 				}
 				eng := cypher.NewEngine(g)
-				op := func(ctx context.Context, worker, iter int) error {
-					if mixedIsWrite(worker, iter) {
-						id := int64(worker)<<40 + int64(iter)
-						_, err := eng.RunInTx(ctx, "CREATE (:Account {id: $id})",
-							map[string]expr.Value{"id": expr.IntegerValue(id)})
-						return err
-					}
-					_, err := eng.Run(ctx, "MATCH (n:N) RETURN count(n)", nil)
-					return err
+				ps := newIDParams()
+				op := func(ctx context.Context, worker, iter int) (Out, error) {
+					return mixedOp(ctx, eng, ps, worker, iter)
 				}
-				return op, func() error { return nil }, nil
+				return Fixture{Prepare: mixedPrepare(ps), Op: op, Check: checkMixed, Teardown: noTeardown}, nil
 			},
 		},
 
@@ -209,27 +298,16 @@ func coreWorkloads() []Workload {
 			Name:    "lpg-neighbours-read",
 			Surface: "graph/lpg, graph/adjlist",
 			Ops:     10000000,
-			Setup: func(_ string) (Op, func() error, error) {
-				const n = 20000
-				g, err := seedGraph(n)
+			Setup: func(_ string) (Fixture, error) {
+				g, err := seedGraph(lpgNeighboursNodes)
 				if err != nil {
-					return nil, nil, err
+					return Fixture{}, err
 				}
-				op := func(_ context.Context, worker, iter int) error {
-					// 7919 is prime and coprime with n, so successive
-					// iterations stride the whole node space instead of
-					// re-reading one cache-hot node.
-					id := fmt.Sprintf("n%d", (worker*7919+iter)%n)
-					if _, ok := g.OutDegree(id); !ok {
-						return fmt.Errorf("OutDegree(%s): node absent", id)
-					}
-					g.NodeLabels(id)
-					if _, ok := g.GetNodeProperty(id, "v"); !ok {
-						return fmt.Errorf("GetNodeProperty(%s): absent", id)
-					}
-					return nil
+				ids := lpgNeighbourIDs()
+				op := func(_ context.Context, worker, iter int) (Out, error) {
+					return lpgNeighboursOp(g, ids, worker, iter)
 				}
-				return op, func() error { return nil }, nil
+				return Fixture{Op: op, Check: checkLPGNeighbours, Teardown: noTeardown}, nil
 			},
 		},
 	}

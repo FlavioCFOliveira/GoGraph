@@ -14,22 +14,28 @@ import (
 // of only being noticed in a multi-minute sweep.
 func driveSmoke(t *testing.T, w Workload, n int) {
 	t.Helper()
-	op, teardown, err := w.Setup(t.TempDir())
+	fx, err := w.Setup(t.TempDir())
 	if err != nil {
 		t.Fatalf("%s: Setup: %v", w.Name, err)
 	}
 	t.Cleanup(func() {
-		if teardown == nil {
-			return
-		}
-		if err := teardown(); err != nil {
+		if err := fx.Teardown(); err != nil {
 			t.Errorf("%s: teardown: %v", w.Name, err)
 		}
 	})
 	ctx := context.Background()
 	for i := range n {
-		if err := op(ctx, 0, i); err != nil {
+		out, err := runOp(ctx, fx, 0, i)
+		if err != nil {
 			t.Fatalf("%s: op %d: %v", w.Name, i, err)
+		}
+		if _, err := fx.Check(0, i, out); err != nil {
+			t.Fatalf("%s: check %d: %v", w.Name, i, err)
+		}
+	}
+	if fx.Final != nil {
+		if err := fx.Final(); err != nil {
+			t.Fatalf("%s: final: %v", w.Name, err)
 		}
 	}
 }
@@ -160,15 +166,12 @@ func TestCeilingArmsAreNotSwept(t *testing.T) {
 // arm. It remains a smoke driver, not a measurement.
 func driveSmokeConcurrent(t *testing.T, w Workload, workers, opsPerWorker int) {
 	t.Helper()
-	op, teardown, err := w.Setup(t.TempDir())
+	fx, err := w.Setup(t.TempDir())
 	if err != nil {
 		t.Fatalf("%s: Setup: %v", w.Name, err)
 	}
 	t.Cleanup(func() {
-		if teardown == nil {
-			return
-		}
-		if err := teardown(); err != nil {
+		if err := fx.Teardown(); err != nil {
 			t.Errorf("%s: teardown: %v", w.Name, err)
 		}
 	})
@@ -181,7 +184,11 @@ func driveSmokeConcurrent(t *testing.T, w Workload, workers, opsPerWorker int) {
 		go func() {
 			defer wg.Done()
 			for i := range opsPerWorker {
-				if err := op(ctx, worker, i); err != nil {
+				out, err := runOp(ctx, fx, worker, i)
+				if err == nil {
+					_, err = fx.Check(worker, i, out)
+				}
+				if err != nil {
 					errs[worker] = err
 					return
 				}
@@ -189,6 +196,11 @@ func driveSmokeConcurrent(t *testing.T, w Workload, workers, opsPerWorker int) {
 		}()
 	}
 	wg.Wait()
+	if fx.Final != nil {
+		if err := fx.Final(); err != nil {
+			t.Errorf("%s: final: %v", w.Name, err)
+		}
+	}
 
 	for worker, err := range errs {
 		if err != nil {

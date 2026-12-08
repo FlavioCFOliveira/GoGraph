@@ -79,6 +79,8 @@ func TestExitCodes(t *testing.T) {
 		{"missing -out", []string{"run", "-data", data, selftest}, 2},
 		{"parse", []string{"parse", "-set", "workers=sweep(w: 1, 8)", selftest}, 0},
 		{"list", []string{"list", "-markdown"}, 0},
+		{"compare -n 3", []string{"compare", "-benchstat", "true", "-base", bin, "-cand", bin, "-n", "3", "-data", data, "-out", filepath.Join(outs, "n3"), selftest}, 2},
+		{"micro two trees -n 3", []string{"micro", "-benchstat", "true", "-pkgs", "./x", "-base-src", data, "-cand-src", data, "-n", "3", "-data", data, "-out", filepath.Join(outs, "m3")}, 2},
 	}
 	for _, c := range cases {
 		cmd := exec.Command(bin, c.args...) //nolint:gosec // G204: the test runs the binary it built
@@ -100,6 +102,12 @@ func TestExitCodes(t *testing.T) {
 		case "parse":
 			if !strings.Contains(stdout.String(), "# workers = sweep(w: 1, 8)") {
 				t.Errorf("parse output lacks the override:\n%s", stdout.String())
+			}
+		case "compare -n 3", "micro two trees -n 3":
+			// Audit C16: with 3 processes per side benchstat's smallest p is
+			// 0.1, so no change could ever be reported.
+			if !strings.Contains(stderr.String(), "-n >= 4") {
+				t.Errorf("%s was not refused for its sample count: %s", c.name, stderr.String())
 			}
 		case "list":
 			if !strings.Contains(stdout.String(), "| `SelfWork` |") || !strings.Contains(stdout.String(), "| `seed` |") {
@@ -179,6 +187,23 @@ func runBench(t *testing.T, bin, dir string, env []string, args ...string) (int,
 	return exitCode(cmd.Run()), stderr.String()
 }
 
+// keysWithUnit returns the names of the benchmark lines of a sample file
+// that carry unit.
+func keysWithUnit(t *testing.T, path, unit string) map[string]bool {
+	t.Helper()
+	b, err := os.ReadFile(path) //nolint:gosec // G304: the test's own output
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := make(map[string]bool)
+	for line := range strings.Lines(string(b)) {
+		if f := strings.Fields(line); len(f) > 0 && strings.HasPrefix(line, "Benchmark") && slices.Contains(f, unit) {
+			keys[f[0]] = true
+		}
+	}
+	return keys
+}
+
 // linesPerKey counts the benchmark lines of a sample file per name.
 func linesPerKey(t *testing.T, path string) map[string]int {
 	t.Helper()
@@ -212,6 +237,9 @@ func TestSample(t *testing.T) {
 	if len(keys) == 0 {
 		t.Fatal("samples.txt holds no benchmark line")
 	}
+	// warmup.tsv has a row per task and round whose lines carry ns/op: a
+	// mixed-unit sequence ("Selftest") has no count, so no time per op.
+	perOp := keysWithUnit(t, filepath.Join(out, "samples.txt"), "ns/op")
 	tasks := make(map[string]bool)
 	for k, n := range keys {
 		if n != 3 {
@@ -221,7 +249,9 @@ func TestSample(t *testing.T) {
 		if !ok {
 			t.Fatalf("key %s has no round", k)
 		}
-		tasks[task+" "+strings.Split(round, "/")[0]] = true
+		if perOp[k] {
+			tasks[task+" "+strings.Split(round, "/")[0]] = true
+		}
 	}
 	warm, err := os.ReadFile(filepath.Join(out, "warmup.tsv")) //nolint:gosec // G304: the test's own output
 	if err != nil {
@@ -254,7 +284,7 @@ func TestSample(t *testing.T) {
 	}
 }
 
-// TestCompare: the same binary twice runs ABBAAB and exits 0; a count change
+// TestCompare: the same binary twice runs ABBAABBA and exits 0; a count change
 // or a skipped key on the candidate exits 3 naming the key; a slowdown with
 // -threshold 1 is marked and exits 0.
 func TestCompare(t *testing.T) {
@@ -275,7 +305,7 @@ func TestCompare(t *testing.T) {
 	}
 	for _, c := range cases {
 		out := filepath.Join(outs, c.name)
-		args := append([]string{"compare", "-base", bin, "-cand", bin, "-n", "3", "-data", t.TempDir(), "-out", out}, c.args...)
+		args := append([]string{"compare", "-base", bin, "-cand", bin, "-n", "4", "-data", t.TempDir(), "-out", out}, c.args...)
 		code, stderr := runBench(t, bin, "", nil, append(args, selftestScript)...)
 		if code != c.want || !strings.Contains(stderr, c.msg) {
 			t.Errorf("%s: exit %d, want %d with %q:\n%s", c.name, code, c.want, c.msg, stderr)
@@ -284,8 +314,8 @@ func TestCompare(t *testing.T) {
 		switch c.name {
 		case "same":
 			order, err := os.ReadFile(filepath.Join(out, "order.txt")) //nolint:gosec // G304: the test's own output
-			if err != nil || strings.TrimSpace(string(order)) != "ABBAAB" {
-				t.Errorf("order.txt = %q, %v; want ABBAAB", order, err)
+			if err != nil || strings.TrimSpace(string(order)) != "ABBAABBA" {
+				t.Errorf("order.txt = %q, %v; want ABBAABBA", order, err)
 			}
 			for _, f := range []string{"compare.txt", "compare.md", "base.txt", "cand.txt"} {
 				if _, err := os.Stat(filepath.Join(out, f)); err != nil {
@@ -299,7 +329,7 @@ func TestCompare(t *testing.T) {
 			}
 			var marked bool
 			for line := range strings.Lines(string(md)) {
-				if strings.Contains(line, "SelfFixture") && strings.Contains(line, "| sec/op |") && strings.Contains(line, "above threshold, worse") {
+				if strings.Contains(line, "SelfFixture") && strings.Contains(line, "| ns/op |") && strings.Contains(line, "above threshold, worse") {
 					marked = true
 				}
 			}
@@ -366,7 +396,7 @@ func TestMicro(t *testing.T) {
 	}
 
 	out = filepath.Join(outs, "same")
-	if code, stderr := runBench(t, bin, root, microEnv(), "micro", "-n", "2", "-pkgs", "./ds/", "-bench", "Slice", "-benchtime", "1x",
+	if code, stderr := runBench(t, bin, root, microEnv(), "micro", "-n", "4", "-pkgs", "./ds/", "-bench", "Slice", "-benchtime", "1x",
 		"-base-src", root, "-cand-src", root, "-data", t.TempDir(), "-out", out); code != 0 {
 		t.Fatalf("micro on one tree twice exited %d:\n%s", code, stderr)
 	}
@@ -383,7 +413,7 @@ func TestMicro(t *testing.T) {
 	}
 	writeModule(t, base, "Kept", "Dropped")
 	writeModule(t, cand, "Kept")
-	code, stderr := runBench(t, bin, root, microEnv(), "micro", "-n", "2", "-pkgs", "./...", "-benchtime", "1x",
+	code, stderr := runBench(t, bin, root, microEnv(), "micro", "-n", "4", "-pkgs", "./...", "-benchtime", "1x",
 		"-base-src", base, "-cand-src", cand, "-data", t.TempDir(), "-out", filepath.Join(outs, "missing"))
 	if code != 3 || !strings.Contains(stderr, "BenchmarkDropped") {
 		t.Errorf("missing benchmark: exit %d, want 3 naming BenchmarkDropped:\n%s", code, stderr)

@@ -237,7 +237,7 @@ func loadDataset(name, fixtureName, root string) (*fixture, error) {
 
 func (f *family) graphalyticsGraphTask() *perf.TaskType {
 	return &perf.TaskType{
-		Name: "GraphalyticsGraph", Unit: "arc", Packages: []string{"internal/shapegen", "graph/csr"},
+		Name: "GraphalyticsGraph", Unit: "arc", Fixture: true, Packages: []string{"internal/shapegen", "graph/csr"},
 		Params: []perf.ParamSpec{
 			{Name: "dataset", Kind: perf.KindString, Required: true, Doc: "registered Graphalytics dataset (shapegen.GraphalyticsDatasets)"},
 			{Name: "name", Kind: perf.KindString, Doc: "fixture name (default: the dataset)"},
@@ -261,25 +261,31 @@ func (f *family) graphalyticsGraphTask() *perf.TaskType {
 			if name == "" {
 				name = ds
 			}
-			return &adapter{do: func(_ context.Context, rc *perf.RunContext, _ perf.Worker) (perf.Result, error) {
-				root, err := rc.PropStr(PropGraphalyticsDir)
-				if err != nil {
-					return perf.Result{}, err
-				}
-				fx, err := loadDataset(ds, name, root)
-				if err != nil {
-					return perf.Result{}, err
-				}
-				if err := f.put(rc, fx); err != nil {
-					return perf.Result{}, err
-				}
-				d := fx.ga
-				err = rc.Annotate("quality/graphalytics/"+name, map[string]any{
-					"dataset": ds, "vertices": len(d.ids), "arcs": len(d.g.Src), "live": len(d.g.Live),
-					"directed": d.directed, "weighted": d.weighted, "simple": d.simple, "digest": fmt.Sprint(d.g.Digest),
-				})
-				return perf.Result{Count: int64(len(d.g.Src)), Digest: d.g.Digest}, err
-			}}, nil
+			// Do loads the dataset and registers the fixture; verify annotates
+			// it after the clock stops.
+			var fx *fixture
+			return &adapter{
+				do: func(_ context.Context, rc *perf.RunContext, _ perf.Worker) (perf.Result, error) {
+					root, err := rc.PropStr(PropGraphalyticsDir)
+					if err != nil {
+						return perf.Result{}, err
+					}
+					if fx, err = loadDataset(ds, name, root); err != nil {
+						return perf.Result{}, err
+					}
+					if err := f.put(rc, fx); err != nil {
+						return perf.Result{}, err
+					}
+					return perf.Result{Count: int64(len(fx.ga.g.Src)), Digest: fx.ga.g.Digest}, nil
+				},
+				verify: func(_ context.Context, rc *perf.RunContext, _ perf.Worker, res perf.Result) (uint64, error) {
+					d := fx.ga
+					return res.Digest, rc.Annotate("quality/graphalytics/"+name, map[string]any{
+						"dataset": ds, "vertices": len(d.ids), "arcs": len(d.g.Src), "live": len(d.g.Live),
+						"directed": d.directed, "weighted": d.weighted, "simple": d.simple, "digest": fmt.Sprint(d.g.Digest),
+					})
+				},
+			}, nil
 		},
 	}
 }
@@ -302,119 +308,158 @@ func (o *checkOut) digest() uint64 {
 	return h
 }
 
-// runCheck runs the GoGraph kernel of alg over the dataset.
-func runCheck(ctx context.Context, fx *fixture, alg string) (checkOut, error) {
+// checkRun is one GraphalyticsCheck execution split into its three phases,
+// so that the measured Do holds the GoGraph kernel call alone: prepare
+// (Setup: parameters, the source vertex and scratch sized and reset), run (Do:
+// the kernel) and finish (Verify: the kernel's raw output converted to the
+// specification's vertex-ordered output).
+type checkRun struct {
+	fx  *fixture
+	alg string
+	src graph.NodeID
+
+	depth  []int64        // BFS
+	dist   []float64      // SSSP
+	parent []graph.NodeID // SSSP
+	found  []bool         // SSSP
+	comp   []int          // WCC
+	pr     centrality.PageRankOptions
+	ranks  []float64 // PR
+	lp     community.LabelPropagationOptions
+	labels []int   // CDLP
+	tri    []int64 // LCC
+}
+
+// prepare readies r for one execution of alg over fx, unmeasured.
+func (r *checkRun) prepare(fx *fixture, alg string) error {
 	d := fx.ga
 	n := len(d.ids)
-	c := fx.view()
+	r.fx, r.alg = fx, alg
+	var err error
 	switch alg {
 	case AlgoBFS:
-		src, err := d.source("bfs.source-vertex")
-		if err != nil {
-			return checkOut{}, err
+		if r.src, err = d.source("bfs.source-vertex"); err != nil {
+			return err
 		}
-		depth := make([]int64, n)
-		for i := range depth {
-			depth[i] = graphalyticsInfinity
+		if len(r.depth) != n {
+			r.depth = make([]int64, n)
 		}
-		err = search.BFSCtx(ctx, c, src, func(v graph.NodeID, k int) bool {
-			depth[v] = int64(k)
-			return true
-		})
-		return checkOut{ints: depth}, err
+		for i := range r.depth {
+			r.depth[i] = graphalyticsInfinity
+		}
 	case AlgoSSSP:
 		if !d.weighted {
-			return checkOut{}, fmt.Errorf("quality: dataset %s has no edge weights; SSSP is not defined on it", d.name)
+			return fmt.Errorf("quality: dataset %s has no edge weights; SSSP is not defined on it", d.name)
 		}
-		src, err := d.source("sssp.source-vertex")
-		if err != nil {
-			return checkOut{}, err
+		if r.src, err = d.source("sssp.source-vertex"); err != nil {
+			return err
 		}
-		dist, parent, found := make([]float64, n), make([]graph.NodeID, n), make([]bool, n)
-		if err := search.DijkstraInto(ctx, c, src, dist, parent, found); err != nil {
-			return checkOut{}, err
+		if len(r.dist) != n {
+			r.dist, r.parent, r.found = make([]float64, n), make([]graph.NodeID, n), make([]bool, n)
 		}
-		for i := range dist {
-			if !found[i] {
-				dist[i] = math.Inf(1)
-			}
-		}
-		return checkOut{floats: dist}, nil
-	case AlgoWCC:
-		comp, _, err := search.WCCCtx(ctx, fx.g.C)
-		out := make([]int64, n)
-		for i := range out {
-			out[i] = -int64(i) - 1 // an isolated vertex is its own component
-			if i < len(comp) && comp[i] >= 0 {
-				out[i] = int64(comp[i])
-			}
-		}
-		return checkOut{ints: out}, err
 	case AlgoPR:
-		opts, err := d.pageRankOptions()
-		if err != nil {
-			return checkOut{}, err
-		}
-		ranks, _, err := centrality.PageRankCtx(ctx, c, opts)
-		return checkOut{floats: ranks}, err
+		r.pr, err = d.pageRankOptions()
+		return err
 	case AlgoCDLP:
 		it, err := d.intProp("cdlp.max-iterations")
 		if err != nil {
-			return checkOut{}, err
+			return err
 		}
 		if d.directed && d.selfLoop {
-			return checkOut{}, fmt.Errorf("quality: directed dataset %s has a self-loop: the symmetric projection counts it once, CDLP twice", d.name)
+			return fmt.Errorf("quality: directed dataset %s has a self-loop: the symmetric projection counts it once, CDLP twice", d.name)
 		}
 		// Graphalytics CDLP (spec §2.3.4) is GoGraph's synchronous label
 		// propagation over the symmetric projection of the stored graph:
 		// it holds every in- and out-neighbour once per arc, the
 		// multiplicity the specification counts. Dense ids keep the vertex
 		// ids' order, so the smallest-label rule agrees on both.
-		opts := community.LabelPropagationOptions{MaxIterations: int(it), Mode: community.LabelPropagationSynchronous}
-		labels, err := community.LabelPropagationLabelsCtx(ctx, fx.g.Sym(), opts)
-		if err != nil {
-			return checkOut{}, err
+		r.lp = community.LabelPropagationOptions{MaxIterations: int(it), Mode: community.LabelPropagationSynchronous}
+	case AlgoLCC:
+		// LCC (spec §2.3.5) is derived from search.CountTriangles, which
+		// counts the undirected definition only.
+		if d.directed || !d.simple {
+			return fmt.Errorf("quality: LCC is checked on undirected simple datasets only; %s is directed=%t simple=%t", d.name, d.directed, d.simple)
 		}
+	}
+	return nil
+}
+
+// run is the measured GoGraph kernel call of the prepared execution.
+func (r *checkRun) run(ctx context.Context) error {
+	fx := r.fx
+	var err error
+	switch r.alg {
+	case AlgoBFS:
+		depth := r.depth
+		return search.BFSCtx(ctx, fx.view(), r.src, func(v graph.NodeID, k int) bool {
+			depth[v] = int64(k)
+			return true
+		})
+	case AlgoSSSP:
+		return search.DijkstraInto(ctx, fx.view(), r.src, r.dist, r.parent, r.found)
+	case AlgoWCC:
+		r.comp, _, err = search.WCCCtx(ctx, fx.g.C)
+	case AlgoPR:
+		r.ranks, _, err = centrality.PageRankCtx(ctx, fx.view(), r.pr)
+	case AlgoCDLP:
+		r.labels, err = community.LabelPropagationLabelsCtx(ctx, fx.g.Sym(), r.lp)
+	default:
+		_, r.tri, err = search.CountTrianglesCtx(ctx, fx.g.Sym())
+	}
+	return err
+}
+
+// finish converts the kernel's raw output to the specification's output in
+// vertex order, unmeasured.
+func (r *checkRun) finish() checkOut {
+	d := r.fx.ga
+	n := len(d.ids)
+	switch r.alg {
+	case AlgoBFS:
+		return checkOut{ints: r.depth}
+	case AlgoSSSP:
+		out := make([]float64, n)
+		for i := range out {
+			out[i] = math.Inf(1)
+			if r.found[i] {
+				out[i] = r.dist[i]
+			}
+		}
+		return checkOut{floats: out}
+	case AlgoWCC:
+		out := make([]int64, n)
+		for i := range out {
+			out[i] = -int64(i) - 1 // an isolated vertex is its own component
+			if i < len(r.comp) && r.comp[i] >= 0 {
+				out[i] = int64(r.comp[i])
+			}
+		}
+		return checkOut{ints: out}
+	case AlgoPR:
+		return checkOut{floats: r.ranks}
+	case AlgoCDLP:
 		out := make([]int64, n)
 		for i := range out {
 			// A vertex with no arc is not live (label -1, or beyond the
 			// CSR's last source); CDLP keeps its own identifier.
 			out[i] = d.ids[i]
-			if i < len(labels) && labels[i] >= 0 {
-				out[i] = d.ids[labels[i]]
+			if i < len(r.labels) && r.labels[i] >= 0 {
+				out[i] = d.ids[r.labels[i]]
 			}
 		}
-		return checkOut{ints: out}, nil
+		return checkOut{ints: out}
 	default:
-		lcc, err := localClustering(ctx, fx)
-		return checkOut{floats: lcc}, err
-	}
-}
-
-// localClustering is the Graphalytics LCC (spec §2.3.5) of an undirected
-// simple dataset from search.CountTriangles: LCC(v) = 2·T(v)/(d(d−1)), 0
-// when d ≤ 1. The directed definition (neighbour sets without direction,
-// directed edges between neighbours) is not what CountTriangles counts, so a
-// directed or non-simple dataset is rejected.
-func localClustering(ctx context.Context, fx *fixture) ([]float64, error) {
-	d := fx.ga
-	if d.directed || !d.simple {
-		return nil, fmt.Errorf("quality: LCC is checked on undirected simple datasets only; %s is directed=%t simple=%t", d.name, d.directed, d.simple)
-	}
-	sym := fx.g.Sym()
-	_, tri, err := search.CountTrianglesCtx(ctx, sym)
-	if err != nil {
-		return nil, err
-	}
-	verts := sym.VerticesSlice()
-	out := make([]float64, len(d.ids))
-	for v := range out {
-		deg := float64(verts[v+1] - verts[v])
-		if deg > 1 && v < len(tri) {
-			out[v] = 2 * float64(tri[v]) / (deg * (deg - 1))
+		// LCC(v) = 2·T(v)/(d(d−1)), 0 when d ≤ 1.
+		verts := r.fx.g.Sym().VerticesSlice()
+		out := make([]float64, n)
+		for v := range out {
+			deg := float64(verts[v+1] - verts[v])
+			if deg > 1 && v < len(r.tri) {
+				out[v] = 2 * float64(r.tri[v]) / (deg * (deg - 1))
+			}
 		}
+		return checkOut{floats: out}
 	}
-	return out, nil
 }
 
 // exactMatch is the specification's exact match.
@@ -508,6 +553,7 @@ func (f *family) graphalyticsCheckTask() *perf.TaskType {
 				return nil, err
 			}
 			var fx *fixture
+			var run checkRun
 			var out checkOut
 			ok := false
 			return &adapter{
@@ -519,17 +565,21 @@ func (f *family) graphalyticsCheckTask() *perf.TaskType {
 					if fx.ga == nil {
 						return fmt.Errorf("quality: fixture %q is not a Graphalytics dataset", name)
 					}
-					fx.view() // build the undirected view outside the measured region
-					if alg == AlgoCDLP {
-						fx.g.Sym()
-					}
-					return nil
+					// Build the undirected view outside the measured region.
+					fx.g.Prepare(csrfix.ViewSym.If(!fx.directed || alg == AlgoCDLP || alg == AlgoLCC))
+					return run.prepare(fx, alg)
 				},
 				do: func(ctx context.Context, _ *perf.RunContext, _ perf.Worker) (perf.Result, error) {
-					var err error
-					out, err = runCheck(ctx, fx, alg)
+					err := run.run(ctx)
 					ok = err == nil
-					return perf.Result{Count: int64(len(fx.ga.ids)), Digest: out.digest()}, err
+					return perf.Result{Count: int64(len(fx.ga.ids))}, err
+				},
+				verify: func(_ context.Context, _ *perf.RunContext, _ perf.Worker, res perf.Result) (uint64, error) {
+					if !ok {
+						return res.Digest, nil
+					}
+					out = run.finish()
+					return out.digest(), nil
 				},
 				teardown: func(_ context.Context, rc *perf.RunContext, _ perf.Result) error {
 					if !ok {

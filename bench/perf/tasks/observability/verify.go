@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/FlavioCFOliveira/GoGraph/bench/contention"
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf"
 )
 
@@ -23,6 +24,12 @@ type recorder interface {
 // count under the key (counters, task); MetricsCheck first verifies that the
 // counter delta since the previous snapshot equals the number of records of
 // task emitted since then, and reports that number as its count.
+//
+// Digests: MetricsMark digests the counter sum it snapshotted; MetricsCheck
+// digests the verified sum and the execution count it equals. Both are
+// deterministic: a counter that grows by exactly one per recorded execution
+// sums to the executions recorded so far. Under the no-op backend there is no
+// exposition, nothing is verified, and the digest stays zero.
 //
 // The comparison requires every execution of task between the two snapshots
 // to be recorded: no '>' sequence and no ClearStats in between. A ClearStats
@@ -62,7 +69,7 @@ func newVerifyTask(k keys, p perf.Params, check bool) (perf.Task, error) {
 		s.marks[key] = mark{value: value, records: len(recs)}
 		s.mu.Unlock()
 		if !check {
-			return perf.Result{Count: 1}, nil
+			return perf.Result{Count: 1, Digest: contention.Digest(value)}, nil
 		}
 		if !marked {
 			return perf.Result{}, fmt.Errorf("observability: MetricsCheck(%s) without an earlier MetricsMark", key)
@@ -79,7 +86,7 @@ func newVerifyTask(k keys, p perf.Params, check bool) (perf.Task, error) {
 		if delta := value - prev.value; delta != n {
 			return perf.Result{}, fmt.Errorf("%w: %s grew by %d, but %d %s executions were recorded", ErrMismatch, strings.Join(counters, " + "), delta, n, name)
 		}
-		return perf.Result{Count: int64(n)}, nil
+		return perf.Result{Count: int64(n), Digest: contention.Digest(value, n)}, nil
 	}}, nil
 }
 

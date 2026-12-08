@@ -3,6 +3,7 @@ package execution
 import (
 	"context"
 	"flag"
+	"strings"
 	"testing"
 
 	"go.uber.org/goleak"
@@ -30,7 +31,7 @@ func computeGoldens(t *testing.T, scale string) (read, builtins map[string]golde
 	if err != nil {
 		t.Fatal(err)
 	}
-	f, err := fixture.Open(ctx, "", fixture.Spec{Generator: fixture.GenLDBC, Nodes: nodes, Degree: degree, Seed: scriptSeed, Target: fixture.Memory}, fixture.OpenOptions{})
+	f, err := fixture.Open(ctx, "", fixture.Spec{Generator: fixture.GenLDBCSNB, Nodes: nodes, Degree: degree, Seed: scriptSeed, Target: fixture.Memory}, fixture.OpenOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -39,14 +40,34 @@ func computeGoldens(t *testing.T, scale string) (read, builtins map[string]golde
 	scope := f.Spec().Key()
 	r := renderer{g: f.Graph()}
 	read, builtins = make(map[string]golden), make(map[string]golden)
-	qs, err := loadQueries(DefaultQueryDir, DefaultReadQueries)
+	qs, err := loadQueries(DefaultReadQueryDir, DefaultReadQueries)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, q := range qs {
-		if read[goldenKey(scope, q.Name)], err = readRows(ctx, e, &r, q.Text, nil); err != nil {
-			t.Fatalf("%s: %v", q.Name, err)
+	// Item i of a CypherQueries feed is query qs[i mod len(qs)] with parameter
+	// tuple i, whatever the width or the reps; the goldens cover the first
+	// maxGoldenReps passes.
+	tuples, err := paramTuples(scriptSeed, int64(nodes), maxGoldenReps*len(qs))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, tup := range tuples {
+		q, params := qs[i%len(qs)], readParams(tup)
+		name := goldenName(q.Name, tup)
+		if read[goldenKey(scope, name)], err = readRows(ctx, e, &r, q.Text, params); err != nil {
+			t.Fatalf("%s: %v", name, err)
 		}
+		plan, err := e.ExplainLogical(q.Text, params)
+		if err != nil {
+			t.Fatalf("explain %s: %v", name, err)
+		}
+		builtins[goldenKey(scope, "explain/"+name)] = golden{Rows: int64(strings.Count(plan, "\n") + 1), Digest: hashBytes([]byte(plan))}
+		prof, err := e.Profile(ctx, q.Text, params)
+		if err != nil {
+			t.Fatalf("profile %s: %v", name, err)
+		}
+		prof = stripTimes(prof)
+		builtins[goldenKey(scope, "profile/"+name)] = golden{Rows: int64(strings.Count(prof, "\n") + 1), Digest: hashBytes([]byte(prof))}
 	}
 	for _, p := range ProcedureNames(e) {
 		if p == "db.stats.refresh" {

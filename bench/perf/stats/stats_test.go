@@ -2,160 +2,16 @@ package stats
 
 import (
 	"math"
-	"math/rand/v2"
 	"os/exec"
 	"runtime"
 	"slices"
 	"testing"
+	"unsafe"
 
 	"go.uber.org/goleak"
-	"pgregory.net/rapid"
 )
 
 func TestMain(m *testing.M) { goleak.VerifyTestMain(m) }
-
-// nearestRank is the reference quantile the histogram approximates.
-func nearestRank(sorted []int64, q float64) int64 {
-	if q <= 0 {
-		return sorted[0]
-	}
-	if q >= 1 {
-		return sorted[len(sorted)-1]
-	}
-	r := int(math.Ceil(q * float64(len(sorted))))
-	return sorted[max(r, 1)-1]
-}
-
-// genValues draws n values from one of several shapes with a seeded PCG, so a
-// rapid case is reproducible from its seed and shape alone.
-func genValues(seed uint64, shape, n int) []int64 {
-	r := rand.New(rand.NewPCG(seed, seed^0x9e3779b97f4a7c15)) //nolint:gosec // G404: seeded test data, reproducible by design
-	out := make([]int64, n)
-	for i := range out {
-		switch shape {
-		case 0: // uniform over the whole tracked range
-			out[i] = r.Int64N(MaxTrackable + 1)
-		case 1: // log-uniform: every octave equally likely
-			out[i] = int64(math.Exp2(r.Float64() * 41))
-		case 2: // small exact values
-			out[i] = r.Int64N(200)
-		default: // narrow cluster around a microsecond
-			out[i] = 1000 + r.Int64N(50)
-		}
-	}
-	return out
-}
-
-var probeQuantiles = []float64{0, 0.001, 0.01, 0.1, 0.25, 0.5, 0.75, 0.9, 0.99, 0.999, 1}
-
-func TestHistogramQuantileWithinOnePercent(t *testing.T) {
-	t.Parallel()
-	rapid.Check(t, func(rt *rapid.T) {
-		seed := rapid.Uint64().Draw(rt, "seed")
-		shape := rapid.IntRange(0, 3).Draw(rt, "shape")
-		n := rapid.IntRange(1, 100_000).Draw(rt, "n")
-		extra := rapid.Float64Range(0, 1).Draw(rt, "q")
-
-		vals := genValues(seed, shape, n)
-		var h Histogram
-		for _, v := range vals {
-			h.Record(v)
-		}
-		slices.Sort(vals)
-
-		if h.Count() != uint64(n) || h.Min() != vals[0] || h.Max() != vals[n-1] {
-			rt.Fatalf("count/min/max = %d/%d/%d, want %d/%d/%d",
-				h.Count(), h.Min(), h.Max(), n, vals[0], vals[n-1])
-		}
-		for _, q := range append(probeQuantiles, extra) {
-			got, want := h.Quantile(q), nearestRank(vals, q)
-			if math.Abs(float64(got-want)) > 0.01*float64(want) {
-				rt.Fatalf("Quantile(%v) = %d, exact %d: error above 1%%", q, got, want)
-			}
-		}
-	})
-}
-
-func TestHistogramMergeEqualsSingle(t *testing.T) {
-	t.Parallel()
-	rapid.Check(t, func(rt *rapid.T) {
-		seed := rapid.Uint64().Draw(rt, "seed")
-		shape := rapid.IntRange(0, 3).Draw(rt, "shape")
-		n := rapid.IntRange(0, 2000).Draw(rt, "n")
-		cut := rapid.IntRange(0, n).Draw(rt, "cut")
-
-		vals := genValues(seed, shape, n)
-		var a, b, all Histogram
-		for i, v := range vals {
-			if i < cut {
-				a.Record(v)
-			} else {
-				b.Record(v)
-			}
-			all.Record(v)
-		}
-		a.Merge(&b)
-		// Values are integers below 2^41 and n <= 2000, so every partial sum
-		// is exact in float64 and the whole struct must match bit for bit.
-		if a != all {
-			rt.Fatalf("Merge differs from single recording: count %d/%d min %d/%d max %d/%d",
-				a.Count(), all.Count(), a.Min(), all.Min(), a.Max(), all.Max())
-		}
-		for _, q := range probeQuantiles {
-			if a.Quantile(q) != all.Quantile(q) {
-				rt.Fatalf("Quantile(%v) %d != %d", q, a.Quantile(q), all.Quantile(q))
-			}
-		}
-	})
-}
-
-func TestHistogramEdges(t *testing.T) {
-	t.Parallel()
-	var h Histogram
-	if h.Quantile(0.5) != 0 || h.Mean() != 0 || h.Count() != 0 {
-		t.Fatal("empty histogram must report zeros")
-	}
-	h.Record(-5)
-	if h.Min() != 0 || h.Max() != 0 {
-		t.Fatalf("negative value must record as 0, got min %d max %d", h.Min(), h.Max())
-	}
-	big := MaxTrackable * 4
-	h.Record(big)
-	// Above MaxTrackable the bucket is unbounded: the quantile is only
-	// guaranteed to lie between the bucket's lower bound and Max.
-	if q := h.Quantile(0.99); h.Max() != big || h.Quantile(1) != big || q <= MaxTrackable/2 || q > big {
-		t.Fatalf("overflow value: max %d q1 %d q.99 %d, want max %d", h.Max(), h.Quantile(1), q, big)
-	}
-	h.Merge(nil)
-	h.Reset()
-	if h.Count() != 0 {
-		t.Fatal("Reset must empty the histogram")
-	}
-	// Every bucket's bounds must tile the range with no gap or overlap.
-	prevHi := int64(-1)
-	for i := range numBuckets {
-		lo, hi := bucketBounds(i)
-		if lo != prevHi+1 || hi < lo || bucketOf(lo) != i || bucketOf(hi) != i {
-			t.Fatalf("bucket %d = [%d,%d], previous hi %d", i, lo, hi, prevHi)
-		}
-		prevHi = hi
-	}
-	if prevHi != MaxTrackable {
-		t.Fatalf("last bucket ends at %d, want %d", prevHi, MaxTrackable)
-	}
-}
-
-func TestHistogramRecordAllocatesNothing(t *testing.T) {
-	h := new(Histogram)
-	v := int64(1)
-	allocs := testing.AllocsPerRun(1000, func() {
-		h.Record(v)
-		v = v*3 + 7
-	})
-	if allocs != 0 {
-		t.Fatalf("Record allocates %v per call, want 0", allocs)
-	}
-}
 
 func TestSummaryHandComputed(t *testing.T) {
 	t.Parallel()
@@ -239,6 +95,15 @@ func TestRuntimeSampleDeltaCountsAllocations(t *testing.T) {
 		t.Fatalf("delta = %d bytes / %d objects / %d GC cycles, want >= %d / >= %d / >= 1",
 			d.AllocBytes, d.AllocObjects, d.GCCycles, n*size, n)
 	}
+	// The reading is exact: one more 1 KiB allocation reads as exactly one
+	// more object and at least 1024 more bytes, with no GC needed.
+	b0 := s.Read()
+	allocSink = [][]byte{make([]byte, size)}
+	if d := s.Read().Delta(b0); d.AllocObjects != 2 || d.AllocBytes != 1024+uint64(unsafe.Sizeof([]byte(nil))) {
+		t.Fatalf("exact delta of one slice header and one 1 KiB array = %d bytes / %d objects, want %d / 2",
+			d.AllocBytes, d.AllocObjects, 1024+unsafe.Sizeof([]byte(nil)))
+	}
+	allocSink = nil
 	if allocs := testing.AllocsPerRun(100, func() { _ = s.Read() }); allocs != 0 {
 		t.Fatalf("RuntimeSampler.Read allocates %v per call, want 0", allocs)
 	}

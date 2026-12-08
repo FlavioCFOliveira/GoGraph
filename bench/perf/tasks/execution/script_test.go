@@ -118,13 +118,13 @@ func TestReadGoldenMismatch(t *testing.T) {
 	lines := strings.Split(string(src), "\n")
 	edited := false
 	for i, l := range lines {
-		if f := strings.Fields(l); len(f) == 4 && f[0] == "ldbc-n300-d4-s20261207" && f[1] == "ic7" {
+		if f := strings.Fields(l); len(f) == 4 && f[0] == "ldbc-snb-n300-d4-s20261207" && strings.HasPrefix(f[1], "ic13@") {
 			f[3] = "0123456789abcdef"
 			lines[i], edited = strings.Join(f, " "), true
 		}
 	}
 	if !edited {
-		t.Fatal("no tiny ic7 line in the golden file")
+		t.Fatal("no tiny ic13 line in the golden file")
 	}
 	golden := filepath.Join(dir, "edited.golden")
 	if err := os.WriteFile(golden, []byte(strings.Join(lines, "\n")), 0o600); err != nil { //nolint:gosec // G703: a testbin temporary file
@@ -137,8 +137,50 @@ func TestReadGoldenMismatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	code, stderr, _ := run(t, script)
-	if code != cli.ExitFailure || !strings.Contains(stderr, "ic7.cypher") {
-		t.Fatalf("exit %d, want %d naming ic7.cypher:\n%s", code, cli.ExitFailure, stderr)
+	if code != cli.ExitFailure || !strings.Contains(stderr, "ic13.cypher") {
+		t.Fatalf("exit %d, want %d naming ic13.cypher:\n%s", code, cli.ExitFailure, stderr)
+	}
+}
+
+// TestPlanGoldenMismatch: an edited EXPLAIN or PROFILE golden digest — a
+// changed plan — fails the run with exit 1 naming the rendering (rmp #3279,
+// R4: the renderings were compared only between runs).
+func TestPlanGoldenMismatch(t *testing.T) {
+	t.Parallel()
+	for _, stage := range []struct{ prefix, task string }{{"explain/", "CypherExplain"}, {"profile/", "CypherProfile"}} {
+		t.Run(stage.task, func(t *testing.T) {
+			t.Parallel()
+			dir := testbin.TempDir(t)
+			src, err := os.ReadFile("../../scripts/execution/builtins.golden")
+			if err != nil {
+				t.Fatal(err)
+			}
+			lines := strings.Split(string(src), "\n")
+			edited := false
+			for i, l := range lines {
+				if f := strings.Fields(l); len(f) == 4 && f[0] == "ldbc-snb-n300-d4-s20261207" && strings.HasPrefix(f[1], stage.prefix+"ic1@") {
+					f[3] = "0123456789abcdef"
+					lines[i], edited = strings.Join(f, " "), true
+				}
+			}
+			if !edited {
+				t.Fatalf("no tiny %sic1 line in the golden file", stage.prefix)
+			}
+			golden := filepath.Join(dir, "edited.golden")
+			if err := os.WriteFile(golden, []byte(strings.Join(lines, "\n")), 0o600); err != nil { //nolint:gosec // G703: a testbin temporary file
+				t.Fatal(err)
+			}
+			script := filepath.Join(dir, "edited.bench")
+			body := strings.Replace(mustRead(t, builtinsScript), "{ "+stage.task+" }", "{ "+stage.task+"(golden: \""+golden+"\") }", 1)
+			body = strings.Replace(body, "sweep(w: 1, 8)", "1", 1)
+			if err := os.WriteFile(script, []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			code, stderr, _ := run(t, script)
+			if code != cli.ExitFailure || !strings.Contains(stderr, stage.prefix+"ic1@") {
+				t.Fatalf("exit %d, want %d naming %sic1:\n%s", code, cli.ExitFailure, stage.prefix, stderr)
+			}
+		})
 	}
 }
 

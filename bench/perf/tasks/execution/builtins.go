@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf"
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/feed"
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
@@ -65,18 +66,19 @@ func functionQuery(name string, n int64, seed uint64) (string, map[string]expr.V
 }
 
 // fluentShape returns a FluentQuery shape: its graph/query predicates and the
-// Cypher statement it is equivalent to.
+// Cypher statement it is equivalent to. The shapes are named for what they
+// read; none is an LDBC query.
 func fluentShape(name string) ([]query.Predicate[string, float64], string, error) {
 	switch name {
-	case "ic2":
+	case "person-label":
 		return []query.Predicate[string, float64]{query.WithLabel[string, float64]("Person")}, "MATCH (n:Person) RETURN n", nil
-	case "ic7":
+	case "city-label":
 		return []query.Predicate[string, float64]{query.WithLabel[string, float64]("City")}, "MATCH (n:City) RETURN n", nil
-	case "ic11":
+	case "active-property":
 		return []query.Predicate[string, float64]{query.WithProperty[string, float64]("active", lpg.BoolValue(true))},
 			"MATCH (n) WHERE n.active = true RETURN n", nil
 	}
-	return nil, "", fmt.Errorf("%w: fluent shape %q; known: ic2, ic7, ic11", perf.ErrInvalidValue, name)
+	return nil, "", fmt.Errorf("%w: fluent shape %q; known: person-label, city-label, active-property", perf.ErrInvalidValue, name)
 }
 
 // stripTimes removes the wall-clock fields ("time=…") of a PROFILE rendering,
@@ -134,14 +136,37 @@ func (s *engineState) fluentExpected(ctx context.Context, shape, text string) (g
 	return g, nil
 }
 
-// planTask builds CypherExplain and CypherProfile: the next query of the
-// CypherQueries feed, rendered by render; the digest is the rendering's.
-func planTask(k keys, render func(context.Context, *cypher.Engine, string, map[string]expr.Value) (string, error)) func(perf.Params) (perf.Task, error) {
-	return func(perf.Params) (perf.Task, error) {
-		var s *engineState
-		var qs *queryState
+// planTask builds CypherExplain and CypherProfile (stage "explain" or
+// "profile"): the next query of the CypherQueries feed, rendered by render;
+// the digest is the rendering's, checked in Teardown against the golden file
+// at gpath under "<stage>/<query>@<tuple>".
+//
+// The plan cache is warm by construction: Setup compiles every query of the
+// feed once per run state (unmeasured, primePlans) before the first measured
+// execution, so no execution pays a parse and plan that another is spared
+// (rmp #3277, R2). A cold compile is what CypherQueryCold and the front-end
+// family's PrepareCold measure.
+//
+// post, when non-nil, normalises the rendering after the clock stops (for
+// example by stripping the timings of a profile), before it is digested.
+func planTask(k keys, stage string, render func(context.Context, *cypher.Engine, string, map[string]expr.Value) (string, error), post func(string) string) func(perf.Params) (perf.Task, error) {
+	return func(p perf.Params) (perf.Task, error) {
+		gpath, err := p.Str("golden")
+		if err != nil {
+			return nil, err
+		}
+		var (
+			s      *engineState
+			qs     *queryState
+			gf     *goldenFile
+			q      feed.Query
+			t      []int64
+			params map[string]expr.Value
+			text   string
+			ran    bool
+		)
 		return &task{
-			setup: func(_ context.Context, rc *perf.RunContext) error {
+			setupWorker: func(ctx context.Context, rc *perf.RunContext, w perf.Worker) error {
 				var err error
 				if s, err = k.state(rc); err != nil {
 					return err
@@ -150,18 +175,39 @@ func planTask(k keys, render func(context.Context, *cypher.Engine, string, map[s
 				if qs, ok = k.queries.Get(rc); !ok {
 					return errors.New("execution: plan task before CypherQueries")
 				}
-				return nil
-			},
-			do: func(ctx context.Context, _ *perf.RunContext, w perf.Worker) (perf.Result, error) {
-				q, params, err := qs.next(w.Index)
-				if err != nil {
-					return perf.Result{}, err
+				if gf, err = s.goldenFile(gpath); err != nil {
+					return err
 				}
-				text, err := render(ctx, s.eng, q.Text, params)
-				if err != nil {
+				ran = false
+				if err := qs.primePlans(ctx, s.eng); err != nil {
+					return err
+				}
+				q, params, t, err = qs.next(w.Index)
+				return err
+			},
+			do: func(ctx context.Context, _ *perf.RunContext, _ perf.Worker) (perf.Result, error) {
+				var err error
+				if text, err = render(ctx, s.eng, q.Text, params); err != nil {
 					return perf.Result{}, fmt.Errorf("execution: %s.cypher: %w", q.Name, err)
 				}
-				return perf.Result{Count: 1, Digest: hashBytes([]byte(text))}, nil
+				return perf.Result{Count: 1}, nil
+			},
+			// The engine calls verify only after Do succeeded (the task type
+			// declares no expected error): it marks the output for Teardown.
+			verify: func(context.Context, *perf.RunContext, perf.Worker, perf.Result) (uint64, error) {
+				ran = true
+				if post != nil {
+					text = post(text)
+				}
+				return hashBytes([]byte(text)), nil
+			},
+			teardown: func(_ context.Context, _ *perf.RunContext, res perf.Result) error {
+				if !ran {
+					return nil
+				}
+				ran = false
+				name := stage + "/" + goldenName(q.Name, t)
+				return gf.check(s.fix.Spec().Key(), name, name, golden{Rows: int64(strings.Count(text, "\n") + 1), Digest: res.Digest})
 			},
 		}, nil
 	}
@@ -179,6 +225,7 @@ func checkedRows(k keys, gpath, what string,
 		text, scope string
 		name        string
 		params      map[string]expr.Value
+		rows        rowBuf
 		ran         bool
 	)
 	return &task{
@@ -196,12 +243,16 @@ func checkedRows(k keys, gpath, what string,
 			return err
 		},
 		do: func(ctx context.Context, _ *perf.RunContext, _ perf.Worker) (perf.Result, error) {
-			got, err := readRows(ctx, s.eng, &r, text, params)
-			if err != nil {
+			if err := rows.drain(ctx, s.eng, text, params); err != nil {
 				return perf.Result{}, fmt.Errorf("execution: %s %s: %w", what, name, err)
 			}
+			return perf.Result{Count: rows.rows}, nil
+		},
+		// The engine calls verify only after Do succeeded (the task types
+		// declare no expected error): it marks the output for Teardown.
+		verify: func(context.Context, *perf.RunContext, perf.Worker, perf.Result) (uint64, error) {
 			ran = true
-			return perf.Result{Count: got.Rows, Digest: got.Digest}, nil
+			return rows.digest(&r).Digest, nil
 		},
 		teardown: func(_ context.Context, _ *perf.RunContext, res perf.Result) error {
 			if !ran {
@@ -217,17 +268,18 @@ func registerBuiltins(reg *perf.Registry, k keys) error {
 	goldenParam := perf.ParamSpec{Name: "golden", Kind: perf.KindString, Default: DefaultBuiltinsGolden, Doc: "golden results"}
 	return errors.Join(
 		reg.Register(&perf.TaskType{
-			Name: "CypherExplain", Unit: "plan", Packages: []string{"cypher", "cypher/explain", "cypher/ir"},
-			New: planTask(k, func(_ context.Context, e *cypher.Engine, q string, p map[string]expr.Value) (string, error) {
+			Name: "CypherExplain", Unit: "plan", Packages: []string{"cypher", "cypher/ir"},
+			Params: []perf.ParamSpec{goldenParam},
+			New: planTask(k, "explain", func(_ context.Context, e *cypher.Engine, q string, p map[string]expr.Value) (string, error) {
 				return e.ExplainLogical(q, p)
-			}),
+			}, nil),
 		}),
 		reg.Register(&perf.TaskType{
-			Name: "CypherProfile", Unit: "plan", Packages: []string{"cypher", "cypher/exec", "cypher/explain"},
-			New: planTask(k, func(ctx context.Context, e *cypher.Engine, q string, p map[string]expr.Value) (string, error) {
-				s, err := e.Profile(ctx, q, p)
-				return stripTimes(s), err
-			}),
+			Name: "CypherProfile", Unit: "plan", Packages: []string{"cypher", "cypher/exec"},
+			Params: []perf.ParamSpec{goldenParam},
+			New: planTask(k, "profile", func(ctx context.Context, e *cypher.Engine, q string, p map[string]expr.Value) (string, error) {
+				return e.Profile(ctx, q, p)
+			}, stripTimes),
 		}),
 		reg.Register(withCheck(&perf.TaskType{
 			Name: "CypherFunction", Unit: "rows", Packages: []string{"cypher", "cypher/funcs"},
@@ -281,8 +333,8 @@ func registerBuiltins(reg *perf.Registry, k keys) error {
 			},
 		})),
 		reg.Register(withCheck(&perf.TaskType{
-			Name: "FluentQuery", Unit: "rows", Packages: []string{"graph/query", "graph/csr", "graph/lpg"},
-			Params: []perf.ParamSpec{{Name: "shape", Kind: perf.KindString, Required: true, Doc: "ic2, ic7 or ic11: the graph/query equivalent of that query"}},
+			Name: "FluentQuery", Unit: "rows", Packages: []string{"graph/query", "graph/lpg"},
+			Params: []perf.ParamSpec{{Name: "shape", Kind: perf.KindString, Required: true, Doc: "person-label, city-label or active-property"}},
 			New: func(p perf.Params) (perf.Task, error) {
 				shape, err := p.Str("shape")
 				if err != nil {
@@ -297,6 +349,7 @@ func registerBuiltins(reg *perf.Registry, k keys) error {
 					fe   *query.Engine[string, float64]
 					want golden
 					r    renderer
+					ids  []uint64
 					ran  bool
 				)
 				return &task{
@@ -311,16 +364,30 @@ func registerBuiltins(reg *perf.Registry, k keys) error {
 						fe, r.g, ran = s.fluentEngine(), s.fix.Graph(), false
 						return nil
 					},
+					// Do's timed region contains exactly the match and the
+					// consumption of its result: Match().Vertex(preds...),
+					// which evaluates the predicates into the result bitmap,
+					// then iterating every id of NodeIDs over that bitmap into
+					// the reused buffer. Verify renders and digests the ids
+					// after the clock stops.
 					do: func(context.Context, *perf.RunContext, perf.Worker) (perf.Result, error) {
-						var got perf.Result
+						ids = ids[:0]
 						for id := range fe.Match().Vertex(preds...).NodeIDs() {
-							got.Count++
-							r.buf = append(r.buf[:0], '|')
-							r.node(uint64(id))
-							got.Digest += mix(hashBytes(r.buf))
+							ids = append(ids, uint64(id))
 						}
+						return perf.Result{Count: int64(len(ids))}, nil
+					},
+					// The engine calls verify only after Do succeeded (no
+					// expected error): it marks the output for Teardown.
+					verify: func(context.Context, *perf.RunContext, perf.Worker, perf.Result) (uint64, error) {
 						ran = true
-						return got, nil
+						var d uint64
+						for _, id := range ids {
+							r.buf = append(r.buf[:0], '|')
+							r.node(id)
+							d += mix(hashBytes(r.buf))
+						}
+						return d, nil
 					},
 					teardown: func(_ context.Context, _ *perf.RunContext, res perf.Result) error {
 						if !ran {

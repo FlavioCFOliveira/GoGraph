@@ -181,9 +181,22 @@ func (f *family) get(rc *perf.RunContext, name string) (*fixture, error) {
 
 // adapter turns closures into a perf.Task; nil members do nothing.
 type adapter struct {
-	setup    func(context.Context, *perf.RunContext) error
-	do       func(context.Context, *perf.RunContext, perf.Worker) (perf.Result, error)
+	setup func(context.Context, *perf.RunContext) error
+	do    func(context.Context, *perf.RunContext, perf.Worker) (perf.Result, error)
+	// verify, when non-nil, computes the digest after the clock stops
+	// (perf.Verifier); nil keeps Do's digest.
+	verify   func(context.Context, *perf.RunContext, perf.Worker, perf.Result) (uint64, error)
 	teardown func(context.Context, *perf.RunContext, perf.Result) error
+}
+
+var _ perf.Verifier = (*adapter)(nil)
+
+// Verify implements perf.Verifier.
+func (t *adapter) Verify(ctx context.Context, rc *perf.RunContext, w perf.Worker, res perf.Result) (uint64, error) {
+	if t.verify == nil {
+		return res.Digest, nil
+	}
+	return t.verify(ctx, rc, w, res)
 }
 
 func (t *adapter) Setup(ctx context.Context, rc *perf.RunContext) error {
@@ -220,7 +233,7 @@ func oneOf(name string, allowed ...string) func(perf.Params) error {
 func (f *family) qualityGraphTask() *perf.TaskType {
 	gens := []string{GenCliques, GenSBM, GenLFR, GenRMAT}
 	return &perf.TaskType{
-		Name: "QualityGraph", Unit: "arc", Packages: []string{"internal/shapegen", "graph/csr"},
+		Name: "QualityGraph", Unit: "arc", Fixture: true, Packages: []string{"internal/shapegen", "graph/csr"},
 		Params: []perf.ParamSpec{
 			{Name: "gen", Kind: perf.KindString, Default: GenCliques, Doc: "generator: cliques, sbm, lfr or rmat"},
 			{Name: "name", Kind: perf.KindString, Doc: "fixture name (default: the generator)"},
@@ -251,35 +264,43 @@ func (f *family) qualityGraphTask() *perf.TaskType {
 			if name == "" {
 				name = gen
 			}
-			return &adapter{do: func(_ context.Context, rc *perf.RunContext, _ perf.Worker) (perf.Result, error) {
-				seed, err := rc.Seed()
-				if err != nil {
-					return perf.Result{}, err
-				}
-				seed = csrfix.Mix(seed ^ csrfix.HashString(gen))
-				var fx *fixture
-				switch gen {
-				case GenCliques:
-					fx, err = plantedFixture(name, gen, shapegen.PlantedPartition, int(k), int(size), 100, 0, seed)
-				case GenSBM:
-					fx, err = plantedFixture(name, gen, shapegen.PlantedPartition, int(k), int(size), int(pin), int(pout), seed)
-				case GenLFR:
-					fx, err = lfrFixture(name, int(n), int(mu), seed)
-				default:
-					fx, err = rmatFixture(rc, name, int(nodes), int(degree), seed)
-				}
-				if err != nil {
-					return perf.Result{}, err
-				}
-				if err := f.put(rc, fx); err != nil {
-					return perf.Result{}, err
-				}
-				err = rc.Annotate("quality/fixture/"+name, map[string]any{
-					"gen": gen, "nodes": fx.g.N, "arcs": len(fx.g.Src), "directed": fx.directed,
-					"seed": fmt.Sprint(seed), "digest": fmt.Sprint(fx.g.Digest),
-				})
-				return perf.Result{Count: int64(len(fx.g.Src)), Digest: fx.g.Digest}, err
-			}}, nil
+			// Do builds and registers the fixture; verify annotates it after
+			// the clock stops.
+			var fx *fixture
+			var seed uint64
+			return &adapter{
+				do: func(_ context.Context, rc *perf.RunContext, _ perf.Worker) (perf.Result, error) {
+					var err error
+					seed, err = rc.Seed()
+					if err != nil {
+						return perf.Result{}, err
+					}
+					seed = csrfix.Mix(seed ^ csrfix.HashString(gen))
+					switch gen {
+					case GenCliques:
+						fx, err = plantedFixture(name, gen, shapegen.PlantedPartition, int(k), int(size), 100, 0, seed)
+					case GenSBM:
+						fx, err = plantedFixture(name, gen, shapegen.PlantedPartition, int(k), int(size), int(pin), int(pout), seed)
+					case GenLFR:
+						fx, err = lfrFixture(name, int(n), int(mu), seed)
+					default:
+						fx, err = rmatFixture(rc, name, int(nodes), int(degree), seed)
+					}
+					if err != nil {
+						return perf.Result{}, err
+					}
+					if err := f.put(rc, fx); err != nil {
+						return perf.Result{}, err
+					}
+					return perf.Result{Count: int64(len(fx.g.Src)), Digest: fx.g.Digest}, nil
+				},
+				verify: func(_ context.Context, rc *perf.RunContext, _ perf.Worker, res perf.Result) (uint64, error) {
+					return res.Digest, rc.Annotate("quality/fixture/"+name, map[string]any{
+						"gen": gen, "nodes": fx.g.N, "arcs": len(fx.g.Src), "directed": fx.directed,
+						"seed": fmt.Sprint(seed), "digest": fmt.Sprint(fx.g.Digest),
+					})
+				},
+			}, nil
 		},
 	}
 }

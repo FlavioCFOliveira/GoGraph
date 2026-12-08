@@ -158,7 +158,7 @@ func (f *family) modularityTask() *perf.TaskType {
 					lpa = labelPropagationOptions(seed)
 					fx, err = f.get(rc, name)
 					if err == nil {
-						fx.g.Sym() // build the undirected view outside the measured region
+						fx.g.Prepare(csrfix.ViewSym) // build the undirected view outside the measured region
 					}
 					return err
 				},
@@ -170,7 +170,10 @@ func (f *family) modularityTask() *perf.TaskType {
 						part, err = community.LabelPropagationCtx(ctx, fx.g.Sym(), lpa)
 					}
 					ok = err == nil
-					return perf.Result{Count: int64(len(fx.g.Live)), Digest: labelsDigest(part.Community)}, err
+					return perf.Result{Count: int64(len(fx.g.Live))}, err
+				},
+				verify: func(context.Context, *perf.RunContext, perf.Worker, perf.Result) (uint64, error) {
+					return labelsDigest(part.Community), nil
 				},
 				teardown: func(_ context.Context, rc *perf.RunContext, _ perf.Result) error {
 					if !ok {
@@ -286,6 +289,7 @@ func (f *family) pageRankErrorTask() *perf.TaskType {
 			}
 			var fx *fixture
 			var ranks []float64
+			var it int
 			var opts centrality.PageRankOptions
 			ok := false
 			return &adapter{
@@ -294,7 +298,7 @@ func (f *family) pageRankErrorTask() *perf.TaskType {
 					if fx, err = f.get(rc, name); err != nil {
 						return err
 					}
-					fx.view()
+					fx.g.Prepare(csrfix.ViewSym.If(!fx.directed)) // build the undirected view outside the measured region
 					opts = centrality.PageRankOptions{Damping: damping, Tolerance: tol, MaxIterations: 100}
 					if fx.ga != nil {
 						opts, err = fx.ga.pageRankOptions()
@@ -302,11 +306,13 @@ func (f *family) pageRankErrorTask() *perf.TaskType {
 					return err
 				},
 				do: func(ctx context.Context, _ *perf.RunContext, _ perf.Worker) (perf.Result, error) {
-					var it int
 					var err error
 					ranks, it, err = centrality.PageRankCtx(ctx, fx.view(), opts)
 					ok = err == nil
-					return perf.Result{Count: int64(len(fx.g.Live)), Digest: csrfix.Fold(floatsDigest(ranks), uint64(it))}, err //nolint:gosec // G115: it >= 0
+					return perf.Result{Count: int64(len(fx.g.Live))}, err
+				},
+				verify: func(context.Context, *perf.RunContext, perf.Worker, perf.Result) (uint64, error) {
+					return csrfix.Fold(floatsDigest(ranks), uint64(it)), nil //nolint:gosec // G115: it >= 0
 				},
 				teardown: func(_ context.Context, rc *perf.RunContext, _ perf.Result) error {
 					if !ok {
@@ -481,7 +487,7 @@ func (s *qeState) close() error {
 
 func (f *family) plannerQErrorTask() *perf.TaskType {
 	return &perf.TaskType{
-		Name: "PlannerQError", Unit: "query", Packages: []string{"cypher"}, Serial: true,
+		Name: "PlannerQError", Unit: "query", Packages: []string{"cypher", "cypher/explain"}, Serial: true,
 		Params: []perf.ParamSpec{
 			{Name: "dir", Kind: perf.KindString, Default: DefaultQErrorDir, Doc: "query directory (relative to the module root)"},
 			{Name: "queries", Kind: perf.KindString, Default: DefaultQErrorQueries, Doc: "comma-separated read query names, without .cypher"},
@@ -496,9 +502,11 @@ func (f *family) plannerQErrorTask() *perf.TaskType {
 			var qs []feed.Query
 			var tables []string
 			ok := false
+			params := map[string]expr.Value{"p0": expr.IntegerValue(0)} // built once, read-only
 			return &adapter{
 				setup: func(ctx context.Context, rc *perf.RunContext) error {
 					ok = false
+					tables = tables[:0]
 					root, err := moduleRoot(dir)
 					if err != nil {
 						return err
@@ -531,6 +539,11 @@ func (f *family) plannerQErrorTask() *perf.TaskType {
 					if st.fix, err = benchfix.OpenRun(ctx, rc, spec); err != nil {
 						return err
 					}
+					if err := benchfix.VerifyRun(rc, st.fix); err != nil {
+						err = errors.Join(err, st.fix.Graph().Close(), st.fix.Close(), st.fix.Erase())
+						st.fix = nil
+						return err
+					}
 					st.eng = cypher.NewEngineWithOptions(st.fix.Graph(), cypher.EngineOptions{})
 					// Filter estimates exist only over fresh statistics (rmp
 					// #3270 log): without them every Filter renders "-".
@@ -539,19 +552,26 @@ func (f *family) plannerQErrorTask() *perf.TaskType {
 					}
 					return nil
 				},
+				// Do profiles every query and keeps the tables; verify digests
+				// the query names after the clock stops and marks the tables
+				// for Teardown (the engine calls it only after Do succeeded).
 				do: func(ctx context.Context, _ *perf.RunContext, _ perf.Worker) (perf.Result, error) {
-					tables = tables[:0]
-					var h uint64
 					for _, q := range qs {
-						t, err := st.eng.ProfileTable(ctx, q.Text, map[string]expr.Value{"p0": expr.IntegerValue(0)})
+						t, err := st.eng.ProfileTable(ctx, q.Text, params)
 						if err != nil {
 							return perf.Result{}, fmt.Errorf("quality: profile %s: %w", q.Name, err)
 						}
 						tables = append(tables, t)
+					}
+					return perf.Result{Count: int64(len(qs))}, nil
+				},
+				verify: func(context.Context, *perf.RunContext, perf.Worker, perf.Result) (uint64, error) {
+					ok = true
+					var h uint64
+					for _, q := range qs {
 						h = csrfix.Fold(h, csrfix.HashString(q.Name))
 					}
-					ok = true
-					return perf.Result{Count: int64(len(qs)), Digest: h}, nil
+					return h, nil
 				},
 				teardown: func(_ context.Context, rc *perf.RunContext, _ perf.Result) error {
 					defer func() { ok = false }()

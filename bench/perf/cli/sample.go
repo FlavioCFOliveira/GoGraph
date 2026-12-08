@@ -155,6 +155,9 @@ func compareCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	if err != nil {
 		return err
 	}
+	if c.N < sample.MinCompareSamples {
+		return fmt.Errorf("%w: compare needs -n >= %d: with fewer processes per side benchstat cannot detect any difference at α = 0.05, got %d", ErrUsage, sample.MinCompareSamples, c.N)
+	}
 	c.Progress = stdout
 	return sample.Compare(ctx, &sample.CompareOptions{
 		Config: c, Script: fs.Arg(0), Sets: over, Threshold: *threshold,
@@ -187,6 +190,9 @@ func microCmd(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 	c, err := cfg()
 	if err != nil {
 		return err
+	}
+	if *baseSrc != "" && c.N < sample.MinCompareSamples {
+		return fmt.Errorf("%w: a two-tree micro comparison needs -n >= %d: with fewer processes per side benchstat cannot detect any difference at α = 0.05, got %d", ErrUsage, sample.MinCompareSamples, c.N)
 	}
 	c.Progress = stdout
 	return sample.Micro(ctx, &sample.MicroOptions{

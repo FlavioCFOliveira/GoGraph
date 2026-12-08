@@ -27,9 +27,12 @@
 //     measured task, records it in the run header, and restores the no-op
 //     backend when the state closes.
 //   - MetricsScrape renders the Prometheus registry's HTTP handler exposition
-//     into a discarding writer; it needs metrics.backend = prometheus.
+//     into a reused buffer; its untimed Verify checks the exposition's
+//     structure against an independent render and digests it. It needs
+//     metrics.backend = prometheus.
 //   - MetricsEmitFixture (Serial) and MetricsEmitOp run the bench/contention
-//     metrics-emit workload (rmp #3253) under the header's backend.
+//     metrics-emit workload (rmp #3253) under the header's backend;
+//     MetricsEmitOp's untimed Verify runs the workload's Check.
 //   - MetricsMark and MetricsCheck (Serial) verify that the delta of named
 //     counters equals the number of records of a named task since the mark,
 //     for example cypher.plan_cache.hits + cypher.plan_cache.misses against
@@ -73,8 +76,23 @@ var (
 	ErrMismatch = errors.New("observability: verification failed")
 )
 
-// packages are the GoGraph packages the family exercises.
-var packages = []string{"metrics", "internal/metrics", "internal/metrics/prometheus"}
+// Packages each task type's Do runs (TaskType.Packages), proved by the soak
+// gate TestDeclaredPackagesAreCalled of cmd/gograph-bench:
+//
+//   - backendPackages: MetricsBackend creates the registry and installs it
+//     through the public facade, which delegates to internal/metrics;
+//     MetricsEmitFixture also runs the metrics-emit Setup (bench/contention).
+//   - emitPackages: MetricsEmitOp emits through internal/metrics, which
+//     dispatches to the installed backend (internal/metrics/prometheus under
+//     prometheus); it never calls the public facade.
+//   - registryPackages: MetricsScrape's Do serves the registry's handler, and
+//     MetricsMark and MetricsCheck render the registry (Registry.WriteText,
+//     under prometheus; under noop they return at once and run nothing).
+var (
+	backendPackages  = []string{"metrics", "internal/metrics", "internal/metrics/prometheus"}
+	emitPackages     = []string{"bench/contention", "internal/metrics", "internal/metrics/prometheus"}
+	registryPackages = []string{"internal/metrics/prometheus"}
+)
 
 // mark is a counter-sum snapshot and the number of records the sink held when
 // it was taken.
@@ -141,39 +159,43 @@ func Register(reg *perf.Registry) error {
 			Doc: "process metrics backend, header only, one per run: noop or prometheus", Check: checkBackend,
 			NoSweep: true, RequiresTask: "MetricsBackend"}),
 		reg.Register(&perf.TaskType{
-			Name: "MetricsBackend", Unit: "backend", Packages: packages, Serial: true,
+			Name: "MetricsBackend", Unit: "backend", Packages: backendPackages, Serial: true, Fixture: true,
 			New: func(perf.Params) (perf.Task, error) { return newBackendTask(k), nil },
 		}),
 		reg.Register(&perf.TaskType{
-			Name: "MetricsScrape", Unit: "scrape", Packages: packages,
+			Name: "MetricsScrape", Unit: "scrape", Packages: registryPackages,
 			New: func(perf.Params) (perf.Task, error) { return newScrapeTask(k), nil },
 		}),
 		reg.Register(&perf.TaskType{
-			Name: "MetricsEmitFixture", Unit: "fixture", Packages: append([]string{"bench/contention"}, packages...), Serial: true,
+			Name: "MetricsEmitFixture", Unit: "fixture", Packages: append([]string{"bench/contention"}, backendPackages...), Serial: true, Fixture: true,
 			New: func(perf.Params) (perf.Task, error) { return newEmitFixtureTask(k), nil },
 		}),
 		reg.Register(&perf.TaskType{
-			Name: "MetricsEmitOp", Unit: "ops", Packages: append([]string{"bench/contention"}, packages...),
+			Name: "MetricsEmitOp", Unit: "ops", Packages: emitPackages,
 			New: func(perf.Params) (perf.Task, error) { return newEmitOpTask(k), nil },
 		}),
 		reg.Register(&perf.TaskType{
-			Name: "MetricsMark", Unit: "mark", Packages: packages, Serial: true, Params: verifyParams,
+			Name: "MetricsMark", Unit: "mark", Packages: registryPackages, Serial: true, Params: verifyParams,
 			Check: checkVerify,
 			New:   func(p perf.Params) (perf.Task, error) { return newVerifyTask(k, p, false) },
 		}),
 		reg.Register(&perf.TaskType{
-			Name: "MetricsCheck", Unit: "execution", Packages: packages, Serial: true, Params: verifyParams,
+			Name: "MetricsCheck", Unit: "execution", Packages: registryPackages, Serial: true, Params: verifyParams,
 			Check: checkVerify,
 			New:   func(p perf.Params) (perf.Task, error) { return newVerifyTask(k, p, true) },
 		}),
 	)
 }
 
-// task adapts closures to perf.Task; a nil setup does nothing.
+// task adapts closures to perf.Task and perf.Verifier; nil setup and verify
+// do nothing (verify keeps Do's digest).
 type task struct {
-	setup func(context.Context, *perf.RunContext) error
-	do    func(context.Context, *perf.RunContext, perf.Worker) (perf.Result, error)
+	setup  func(context.Context, *perf.RunContext) error
+	do     func(context.Context, *perf.RunContext, perf.Worker) (perf.Result, error)
+	verify func(context.Context, *perf.RunContext, perf.Worker, perf.Result) (uint64, error)
 }
+
+var _ perf.Verifier = (*task)(nil)
 
 func (t *task) Setup(ctx context.Context, rc *perf.RunContext) error {
 	if t.setup == nil {
@@ -184,6 +206,14 @@ func (t *task) Setup(ctx context.Context, rc *perf.RunContext) error {
 
 func (t *task) Do(ctx context.Context, rc *perf.RunContext, w perf.Worker) (perf.Result, error) {
 	return t.do(ctx, rc, w)
+}
+
+// Verify implements perf.Verifier: verify, else Do's digest unchanged.
+func (t *task) Verify(ctx context.Context, rc *perf.RunContext, w perf.Worker, res perf.Result) (uint64, error) {
+	if t.verify == nil {
+		return res.Digest, nil
+	}
+	return t.verify(ctx, rc, w, res)
 }
 
 func (t *task) Teardown(context.Context, *perf.RunContext, perf.Result) error { return nil }
@@ -200,28 +230,41 @@ func checkBackend(name string) error {
 // newBackendTask builds MetricsBackend: it installs the header's backend once
 // per run state and re-installs it when run again under the same state.
 func newBackendTask(k keys) perf.Task {
-	return &task{do: func(_ context.Context, rc *perf.RunContext, _ perf.Worker) (perf.Result, error) {
-		name, err := rc.PropStr(PropBackend)
-		if err != nil {
-			return perf.Result{}, err
-		}
-		if s, ok := k.backend.Get(rc); ok {
-			if s.name != name {
-				return perf.Result{}, fmt.Errorf("%w: %s changed from %q to %q inside one run", perf.ErrInvalidValue, PropBackend, s.name, name)
+	// Do reads the property and installs the backend; a new backend is
+	// annotated in verify, after the clock stops.
+	var created string
+	return &task{
+		do: func(_ context.Context, rc *perf.RunContext, _ perf.Worker) (perf.Result, error) {
+			created = ""
+			name, err := rc.PropStr(PropBackend)
+			if err != nil {
+				return perf.Result{}, err
+			}
+			if s, ok := k.backend.Get(rc); ok {
+				if s.name != name {
+					return perf.Result{}, fmt.Errorf("%w: %s changed from %q to %q inside one run", perf.ErrInvalidValue, PropBackend, s.name, name)
+				}
+				s.install()
+				return perf.Result{Count: 1}, nil
+			}
+			s := &backendState{name: name, marks: make(map[string]mark)}
+			if name == BackendPrometheus {
+				s.reg = metrics.NewPrometheusRegistry()
 			}
 			s.install()
+			if err := k.backend.Put(rc, s); err != nil {
+				return perf.Result{}, errors.Join(err, s.Close())
+			}
+			created = name
 			return perf.Result{Count: 1}, nil
-		}
-		s := &backendState{name: name, marks: make(map[string]mark)}
-		if name == BackendPrometheus {
-			s.reg = metrics.NewPrometheusRegistry()
-		}
-		s.install()
-		if err := k.backend.Put(rc, s); err != nil {
-			return perf.Result{}, errors.Join(err, s.Close())
-		}
-		return perf.Result{Count: 1}, rc.Annotate("metrics/backend", name)
-	}}
+		},
+		verify: func(_ context.Context, rc *perf.RunContext, _ perf.Worker, res perf.Result) (uint64, error) {
+			if created == "" {
+				return res.Digest, nil
+			}
+			return res.Digest, rc.Annotate("metrics/backend", created)
+		},
+	}
 }
 
 // splitCounters returns the trimmed, non-empty names of a comma-separated

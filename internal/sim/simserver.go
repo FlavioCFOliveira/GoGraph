@@ -91,6 +91,17 @@ func WithLogger(log *slog.Logger) ServerOption {
 	return func(o *simServerOptions) { o.log = log }
 }
 
+// WithMaxConnections sets the server's cap on concurrently accepted
+// connections ([server.Options.MaxConnections]); n <= 0 keeps the server
+// default (1024). A harness that runs N concurrent clients, each closing its
+// connection and dialling the next, needs a cap above N: the server frees a
+// closed connection's slot only when its connection goroutine observes the
+// close, so a fresh handshake can arrive while the previous slot is still
+// held, and a refused handshake reaches the client as EOF.
+func WithMaxConnections(n int) ServerOption {
+	return func(o *simServerOptions) { o.maxConnections = n }
+}
+
 // DiscardLogger returns a logger that drops every record. Pass it to
 // [WithLogger] so benchmark runs print nothing.
 func DiscardLogger() *slog.Logger { return quietSimLogger() }
@@ -441,6 +452,11 @@ type simServerOptions struct {
 	// concurrent maximal messages — neither a short-layer budget nor a legible
 	// report. See [NewSimServerInboundBudget].
 	maxInboundDecodeBytes int64
+
+	// maxConnections overrides [server.Options.MaxConnections], the cap on
+	// concurrently accepted connections. Zero keeps the server default (1024).
+	// See [WithMaxConnections].
+	maxConnections int
 }
 
 // simServeListener decorates a [SimListener] so every accepted connection passes
@@ -485,6 +501,7 @@ func newSimServer(eng *cypher.Engine, clk clock.Clock, opts *simServerOptions) (
 		Closer:                   opts.closer,
 		MaxInFlightPerConnection: opts.maxInFlight,
 		MaxInboundDecodeBytes:    opts.maxInboundDecodeBytes,
+		MaxConnections:           opts.maxConnections,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("sim: NewSimServer: %w", err)

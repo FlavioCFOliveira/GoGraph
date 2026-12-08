@@ -54,8 +54,8 @@ Synergy decision in the same entry: backlog task #2069 (stale
 | #1 Workload as data | `BT/Benchmark.java`, `BT/utils/Config.java`, `BT/utils/Algorithm.java` | `.bench` text parsed by `script.Parse`, resolved by `perf.Bind` against an explicit `perf.Registry`, run by `perf.Engine.Run`; the CLI only loads and runs | #3233, #3234, #3239 |
 | #2 Uniform task contract | `BT/tasks/PerfTask.java` (`runAndMaybeStats`) | `perf.Task`: `Setup` and `Teardown` around every execution, outside the timed region; measured `Do` returns `Result{Count, Digest}` | #3234 |
 | #3 Shape by composition | `Algorithm.java`, `BT/tasks/TaskSequence.java` | grammar `{ }`, `[ ]`, `: N`, `: *`, `: 5s`, `: N : R/s`, `: ${prop}`, `&`; serial execution in the engine core, the others in the concurrency layer | #3233, #3234, #3235 |
-| #4 One record per measured execution | `BT/stats/TaskStats.java`, `Points.markTaskStart/markTaskEnd` | `perf.Record` streamed to a `perf.Sink`: path, round, run number, worker, monotonic start and elapsed ns, count, expected errors, digest, allocation delta, overlap, latency histogram | #3232, #3234 |
-| #5 Explicit measurement granularity | `TaskSequence.setNoChildReport`, `Algorithm` case `-`, `shouldNotRecordStats` | `>` suppresses child records and attaches a latency histogram instead; `-` zeroes a task's **or a sequence's** count; controls never record; `latency.every` sampling | #3233, #3234 |
+| #4 One record per measured execution | `BT/stats/TaskStats.java`, `Points.markTaskStart/markTaskEnd` | `perf.Record` streamed to a `perf.Sink`: path, round, run number, worker, monotonic start and elapsed ns, count, expected errors, digest, allocation delta, overlap, exact latency sample set | #3232, #3234 |
+| #5 Explicit measurement granularity | `TaskSequence.setNoChildReport`, `Algorithm` case `-`, `shouldNotRecordStats` | `>` suppresses child records and attaches the exact latency sample set instead; `-` zeroes a task's **or a sequence's** count; controls never record; `latency.every` sampling | #3233, #3234 |
 | #6 Task-defined work units | `BT/package-info.java`, `ReadTask.withTopDocs` | `TaskType.Unit` (required at registration) and `Result.Count`; a task is compared only with itself | #3234 |
 | #7 Reproducible inputs | `BM/build.gradle`, `BT/feeds/SingleDocSource.java`, `DocMaker` (`Random(179)`), `AbstractQueryMaker.nextQnum` | seeded feeds consumed round-robin; generated fixtures from `internal/shapegen`; a gate against unseeded randomness | #3236, #3237, #3260 |
 | #8 Explicit rewind and reset | `ResetInputsTask`, `PerfRunData.resetInputs/reinit` | controls `ResetInputs` (rewinds every registered `perf.Input`) and `ResetSystem(erase: bool)` (closes states in reverse open order, erases `Eraser` states, `runtime.GC()`, `debug.FreeOSMemory()`, resets the clock) | #3234, #3236 |
@@ -89,15 +89,15 @@ Synergy decision in the same entry: backlog task #2069 (stale
 | §12 | Weakness | Fix | Task |
 |---|---|---|---|
 | #1 | Non-monotonic millisecond timer | `time.Now`/`time.Since` monotonic nanoseconds | #3232, #3234 |
-| #2 | No dispersion statistics | `stats.Summary` (n, min, max, mean, median, stddev, exact quantiles); histogram quantiles; significance by `benchstat` across processes | #3232, #3241, #3258 |
-| #3 | No per-operation latency distribution | `stats.Histogram` (≤ 1 % quantile error) on every `>` record, sampled by `latency.every` | #3232, #3234 |
-| #4 | Memory as two point samples | `stats.RuntimeSample` allocation-volume deltas per record; `stats.PeakRSS` per process | #3232, #3241 |
+| #2 | No dispersion statistics | `stats.Summary` (n, min, max, mean, median, stddev, exact quantiles); exact latency quantiles (`stats.Samples`); significance by `benchstat` across processes | #3232, #3241, #3258 |
+| #3 | No per-operation latency distribution | `stats.Samples` (every sample kept, exact nearest-rank quantiles, every value in `records.jsonl`; the earlier `stats.Histogram` had a 0.78125 % quantile error) on every `>` record, sampled by `latency.every`; paced samples are response times | #3232, #3234, #3273, #3274, #3284 |
+| #4 | Memory as two point samples | exact `stats.RuntimeSample` allocation-volume deltas (`runtime.ReadMemStats`) per exclusive record with `alloc.exact`; `stats.PeakRSS` per process | #3232, #3241, #3272 |
 | #5 | No warm-up or GC noise control | warm-up curve; separate processes per sample; `ResetSystem` GC. There is no JIT in Go; GC noise is the remaining source | #3241, #3259 |
-| #6 | `rec/s` mixes summed counts and summed elapsed | views compute rates per record and wall-clock rates from the enclosing sequence's own record | #3238 |
+| #6 | `rec/s` mixes summed counts and summed elapsed | views compute rates per record and wall-clock rates over the exact union of the row's own records' measured work, so concurrent records count once; rows are keyed by record path | #3238, #3274, #3284 |
 | #7 | Reset gaps (three CONFIRMED in §10.4) | `perf.Input.Rewind` contract; every feed has a test that a rewind replays the same items | #3236 |
 | #8 | Reuters striding depends on thread names | explicit `Worker{Index, Width}` passed to every `Do` | #3235, #3236 |
 | #9 | Exceptions in parallel workers are lost | any task error aborts the run with a `perf.TaskError` naming path, round and worker; parallel workers join and report | #3234, #3235 |
-| #10 | `: Ns` ignored by parallel and paced sequences; `sleep(1)` polling | timed repetition honoured by every sequence kind; timer-based pacing | #3235 |
+| #10 | `: Ns` ignored by parallel and paced sequences; `sleep(1)` polling | timed repetition honoured by every sequence kind; timer-based pacing with a bounded clock-polling tail (a tenth of the step, at most 5 ms) | #3235, #3273 |
 | #11 | Results not validated | `Result.Digest` and per-family reference checks | #3234, #3245 |
 | #12 | Text-only output | machine-readable outputs; comparison tooling | #3238, #3258 |
 | #13 | Corpus downloads not checksum-verified | generated fixtures with a recorded fingerprint; no download | #3237 |
@@ -161,14 +161,47 @@ must close; none is a Lucene principle, all are measured facts.
   background items (`&`) run as #3235 delivered them: `[ c1 … ck ] : N` starts
   N×k workers behind a barrier, each with a stable `Worker{Index, Width,
   Iter}`; `: 5s` holds for serial, parallel and paced sequences; pacing starts
-  operation k at t0 + k/R on a timer; a background item is stopped by context
+  operation k at t0 + k/R (see the pacing item below); a background item is stopped by context
   cancellation and joined when its sequence's other children finish.
   `[ … ] : *` is refused at bind time, and `parallel.max` bounds every
   width.
-* Allocation deltas come from `runtime/metrics`, which publishes small
-  allocations per cached span (`runtime/mcache.go`): a delta is exact over
-  windows much larger than a span and can read near zero for a handful of small
-  allocations.
+* Measured region (#3272, #3273, #3283): a task's `ElapsedNs` is its `Do`;
+  every worker accumulates the intervals of its `Do` calls, and an enclosing
+  record's `ElapsedNs` is exactly the union of the intervals it contains: the
+  sum of its children's for a serial sequence, the merged union of every
+  worker's intervals for a parallel block or a sequence with background
+  items. `Setup`, `Teardown`, `Verify`, controls, report tasks and the
+  framework's own work are outside every interval, so no record is charged
+  for them. (The engine of #3272 subtracted bracketed framework intervals
+  from the window instead; an unbracketed line and every `Setup`, `Teardown`
+  and control leaked into enclosing records.) Records of parallel workers and background items are buffered per
+  worker and handed to the sink after the block or item ends, so no worker
+  contends on the sink while others are measured.
+* Pacing (#3273): operation k is scheduled at t0 + k/R and waited for with a
+  timer that stops a tenth of the step before the slot, then polls the clock.
+  A paced execution reports its virtual timeline (each operation starts at
+  max(its slot, the previous operation's virtual end) and lasts its measured
+  `ElapsedNs`, closed no earlier than the end of the last used slot), so n
+  operations that keep up span exactly n/R; a paced parallel block reports
+  its latest virtual end, measured, never closed at n/R (#3283); a latency
+  sample adds the virtual queueing delay behind the slot (the HdrHistogram/wrk2
+  correction of coordinated omission). The scheduler's lateness is reported
+  in `PaceLateNs`/`PaceLateMaxNs`, never charged; a start later than the
+  slack counts in `PaceLateStarts` and marks the record (#3283).
+* Allocation (#3272): `runtime/metrics` publishes small allocations only when
+  a cached span is replaced (`runtime/mcache.go`, `refill`, `releaseAll`), so
+  it cannot give a per-record figure. `runtime.ReadMemStats` is exact but
+  stops the world (about 19 µs) and empties the allocation caches, which
+  slows the next allocations of the measured code (+71 % on a small
+  allocating Do). Allocation is therefore measured only with the
+  `alloc.exact` property, only on the main worker, as the sum of exact reads
+  around each `Do` the record contains, and only when no other benchmark
+  goroutine ran during those `Do`s; otherwise `AllocMeasured` is false. A
+  record emitted beside other workers, a parallel block and a sequence with
+  background items would count concurrent `Setup`, `Teardown` and other
+  workers' allocations, so they never carry figures (#3283). Every record of
+  an `alloc.exact` round is untimed: the reads perturb its timings, which are
+  therefore not emitted (#3284).
 
 ## 10. Core additions to the task contract
 
@@ -185,6 +218,20 @@ must close; none is a Lucene principle, all are measured facts.
 * `scale` is an engine property (`tiny`, `small`, `large`; default `small`)
   that every family maps to its own sizes, replacing per-family scale
   properties.
+
+* `perf.Verifier` (#3277): an optional `Verify(ctx, rc, w, res) (digest,
+  error)` runs after Do's end readings and before `Teardown`, outside every
+  measured region; its digest replaces `Result.Digest`.
+* `perf.WorkerSetup` (#3277): an optional `SetupWorker(ctx, rc, w)` replaces
+  `Setup` and receives the `Worker` of the execution it prepares, so inputs
+  partitioned by worker are drawn outside the timed region. It is an optional
+  interface rather than a new `Setup` signature so that task types written
+  against `Setup` keep working unchanged.
+* `TaskType.Fixture` (#3278): marks a task whose `Do` builds a fixture or a
+  long-lived state. The engine copies it to `Record.Fixture`; report views show
+  a `fixture` column ("yes"), `records.jsonl` carries `"fixture": true`, the
+  benchstat name carries `/fixture=yes`, and `gograph-bench list` shows the
+  unit as "(fixture build)", so a build rate is never read as throughput.
 
 ## 11. Variable-work records
 
@@ -208,17 +255,28 @@ one is refused.
 
 * `sample` runs K `run` children of one binary strictly one after another,
   checks identical work, and writes `samples.txt`, `summary.txt` (benchstat),
-  `warmup.tsv` and `processes.tsv` (#3241).
+  `warmup.tsv` and `processes.tsv` (#3241). A key with several records in one
+  process is pooled from the raw records: summed counts, elapsed times and
+  allocations, the rate over the exact union of the records' measured work,
+  merged latency sample sets (#3274, #3284).
 * `compare` runs K processes per side in ABBA order, for two binaries, or one
   binary given as both sides with `-base-set` and `-cand-set` variants, and
-  exits 3 when the sides did different work (#3258).
+  exits 3 when the sides did different work (#3258). It, and `micro` with
+  two trees, refuse fewer than 4 processes per side, the minimum at which
+  benchstat's Mann-Whitney test can reach p < 0.05 (#3275).
 * `micro` runs the `go test` benchmarks of chosen packages as separate
   processes, for one source tree or two (#3259).
 * `publish` turns a `sample` directory of
   `bench/perf/scripts/mixed/loadtest.bench` into the release load-test section
   of `docs/benchmarks/<version>.md`: throughput and exact latency quantiles at
   1, 8, 64, 256 and 1024 goroutines, medians and confidence intervals from
-  benchstat (#3261).
+  benchstat (#3261). Level B/op and allocs/op are published only when every
+  process measured the level's allocation exactly.
+* Run header (#3275): commit and dirty state from the VCS build settings, or
+  from read-only `git` under `go run` (`commit_source`; `dirty` is `null`
+  when unknown); effective GOGC (`debug.SetGCPercent` round trip) and load
+  average at the start and at the close; the measured clock resolution and
+  the latency error bound.
 
 ## 14. Durability with external commits
 

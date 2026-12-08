@@ -37,6 +37,9 @@ type level struct {
 	// checkpoint included.
 	parNs, parOps, parBytes, parObjects int64
 	parRecs                             int
+	// parUnmeasured counts the parallel sequence records without exact
+	// allocation figures (perf.Record.AllocMeasured false).
+	parUnmeasured int
 }
 
 // proc is one sampled process.
@@ -55,6 +58,17 @@ type proc struct {
 type sampleDir struct {
 	settings map[string]string // GOMAXPROCS, GOGC, GOMEMLIMIT of processes.tsv
 	procs    []*proc
+}
+
+// allocMeasured reports whether every process measured the allocation of
+// every parallel sequence record of level w exactly.
+func (sd *sampleDir) allocMeasured(w int) bool {
+	for _, p := range sd.procs {
+		if l := p.levels[w]; l == nil || l.parUnmeasured > 0 || l.parRecs == 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // readSampleDir reads processes.tsv and, for every process it lists, the
@@ -138,8 +152,8 @@ func readRecords(path string, p *proc) error {
 		Round      int    `json:"round"`
 		ElapsedNs  int64  `json:"elapsed_ns"`
 		Count      int64  `json:"count"`
-		AllocBytes int64  `json:"alloc_bytes"`
-		AllocObjs  int64  `json:"alloc_objects"`
+		AllocBytes *int64 `json:"alloc_bytes"`
+		AllocObjs  *int64 `json:"alloc_objects"`
 		Status     string `json:"status"`
 	}
 	var leaves, pars []rec
@@ -210,8 +224,12 @@ func readRecords(path string, p *proc) error {
 		l := get(r.Round)
 		l.parNs += r.ElapsedNs
 		l.parOps += r.Count
-		l.parBytes += r.AllocBytes
-		l.parObjects += r.AllocObjs
+		if r.AllocBytes != nil && r.AllocObjs != nil {
+			l.parBytes += *r.AllocBytes
+			l.parObjects += *r.AllocObjs
+		} else {
+			l.parUnmeasured++
+		}
 		l.parRecs++
 	}
 	return nil

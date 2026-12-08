@@ -133,11 +133,11 @@ func (s *Sink) AddMetric(m Metric) error {
 // metricLine is the bench.txt line of m.
 func (s *Sink) metricLine(m *Metric) string {
 	var b strings.Builder
-	b.WriteString(s.benchName(MetricPrefix+"/"+m.Name, m.Round))
+	b.WriteString(s.benchName(MetricPrefix+"/"+m.Name, m.Round, false))
 	b.WriteString("\t1")
 	for _, v := range m.Values {
 		b.WriteByte('\t')
-		b.WriteString(strconv.FormatFloat(v.Value, 'g', -1, 64))
+		b.WriteString(ff(v.Value)) // shortest decimal of the float64, no exponent
 		b.WriteByte(' ')
 		b.WriteString(v.Unit)
 	}

@@ -149,22 +149,47 @@ func loadQueries(dir, names string) ([]feed.Query, error) {
 	return out, nil
 }
 
-// task adapts closures to perf.Task; nil setup and teardown do nothing.
+// task adapts closures to perf.Task, perf.WorkerSetup and perf.Verifier; nil
+// setup, setupWorker, verify and teardown do nothing (verify keeps Do's
+// digest). setupWorker, when non-nil, replaces setup and receives the
+// execution's Worker, so a per-execution input is drawn before the clock
+// starts; verify digests the output after it stops.
 type task struct {
-	setup    func(context.Context, *perf.RunContext) error
-	do       func(context.Context, *perf.RunContext, perf.Worker) (perf.Result, error)
-	teardown func(context.Context, *perf.RunContext, perf.Result) error
+	setup       func(context.Context, *perf.RunContext) error
+	setupWorker func(context.Context, *perf.RunContext, perf.Worker) error
+	do          func(context.Context, *perf.RunContext, perf.Worker) (perf.Result, error)
+	verify      func(context.Context, *perf.RunContext, perf.Worker, perf.Result) (uint64, error)
+	teardown    func(context.Context, *perf.RunContext, perf.Result) error
 }
 
+var (
+	_ perf.WorkerSetup = (*task)(nil)
+	_ perf.Verifier    = (*task)(nil)
+)
+
 func (t *task) Setup(ctx context.Context, rc *perf.RunContext) error {
-	if t.setup == nil {
-		return nil
+	return t.SetupWorker(ctx, rc, perf.Worker{Width: 1})
+}
+
+func (t *task) SetupWorker(ctx context.Context, rc *perf.RunContext, w perf.Worker) error {
+	switch {
+	case t.setupWorker != nil:
+		return t.setupWorker(ctx, rc, w)
+	case t.setup != nil:
+		return t.setup(ctx, rc)
 	}
-	return t.setup(ctx, rc)
+	return nil
 }
 
 func (t *task) Do(ctx context.Context, rc *perf.RunContext, w perf.Worker) (perf.Result, error) {
 	return t.do(ctx, rc, w)
+}
+
+func (t *task) Verify(ctx context.Context, rc *perf.RunContext, w perf.Worker, res perf.Result) (uint64, error) {
+	if t.verify == nil {
+		return res.Digest, nil
+	}
+	return t.verify(ctx, rc, w, res)
 }
 
 func (t *task) Teardown(ctx context.Context, rc *perf.RunContext, res perf.Result) error {

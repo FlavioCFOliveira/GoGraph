@@ -59,3 +59,13 @@ func LoadAvg() []float64 {
 	}
 	return out
 }
+
+// cpuModel returns the processor model, as go test's "cpu:" line reads it on
+// darwin (sysctl machdep.cpu.brand_string), or "" when unavailable.
+func cpuModel() string {
+	s, err := unix.Sysctl("machdep.cpu.brand_string")
+	if err != nil {
+		return ""
+	}
+	return s
+}
