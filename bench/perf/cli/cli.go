@@ -48,6 +48,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf/tasks/observability"
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf/tasks/observatory"
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf/tasks/paths"
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/tasks/portalbase"
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf/tasks/quality"
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf/tasks/selftest"
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf/tasks/structure"
@@ -92,6 +93,7 @@ func NewRegistry() (*perf.Registry, error) {
 		observability.Register,
 		wire.Register,
 		quality.Register,
+		portalbase.Register,
 	} {
 		if err := register(reg); err != nil {
 			return nil, err

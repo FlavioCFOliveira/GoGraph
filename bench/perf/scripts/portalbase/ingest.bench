@@ -1,0 +1,17 @@
+# Portal BASE family (rmp #3299): fetch, parse, ingest, open and schema build
+# of the full 2026-12-06 Portal BASE snapshot (docs/benchmarks/
+# portalbase-dataset.md). PortalBaseFetch verifies the cached files against
+# the pinned manifest and downloads only a missing or corrupted one into
+# portalbase.cache (outside the repository). Verify requires the measured
+# volumes of the doc: 12 550 026 nodes, 48 934 476 relationships.
+# Run with -set scale=tiny it ingests the seeded synthetic sample instead.
+seed = 20261208
+scale = large
+fsync.latency = false
+---
+PortalBaseFetch
+PortalBaseParse
+PortalBaseIngest(path: "bulk")
+PortalBaseOpen
+PortalBaseSchema
+RepSumByName

@@ -278,7 +278,7 @@ found:
 | same: `precoBaseProcedimento` | 30 | same |
 | same: announcements `PrazoPropostas` | 19 536 | same |
 | same: registry `totAdjudicanteValorContratIni` / `totValorContratIni` | 206 477 / 8 659 | same |
-| JSON rounds money to 2 decimals where xlsx keeps 3 (`0.215` vs `0.22`): `precoBaseProcedimento` / `PrecoTotalEfetivo` | 476 / 25 | take the xlsx value |
+| JSON rounds money to 2 decimals where xlsx keeps the stored value (`0.215` vs `0.22`): `precoBaseProcedimento` / `PrecoTotalEfetivo` / `precoEstimadoProc` | 20 919 / 880 / 67 | take the xlsx value: its shortest decimal of at most 6 places, when it is within half a cent of the JSON value (the xlsx writes 17 significant digits, so float noise such as `48223.289999999994` is not a difference) |
 | xlsx truncates list cells and says so in column `Info` (contracts) / `InfoLote` (announcements) | 1 837 / 664 rows | lists from JSON; notice → `xlsxInfo` |
 | xlsx coerces text to numbers or dates (`7/2012` → `41091`, `5%` → `0.05`) | 4 033 contract cells, 32 announcement descriptions | text from JSON |
 | xlsx escapes control characters (`_x000D_`) | 17 739 contract, 4 223 announcement, 3 registry cells | text from JSON |
@@ -287,8 +287,10 @@ found:
 | Modifications xlsx column `Info` | empty in all 91 467 rows | → `Modification.xlsxInfo` (never set) |
 
 **JSON is the primary source; xlsx supplies `ultActuliza`, the `Info`/`InfoLote`
-notices, null-versus-zero for the five numeric fields above, and the 501 more
-precise money values.** The remaining differences are xlsx export artefacts
+notices, null-versus-zero for the five numeric fields above, and the 21 866 more
+precise money values.** (An earlier comparison counted 501, because it compared
+the two values rounded to 2 decimals and so missed every 3-decimal value whose
+rounding equals the JSON value.) The remaining differences are xlsx export artefacts
 (numbers re-formatted, long digit strings re-typed as floats, quotes stripped);
 the full per-field count is in Appendix A.
 
@@ -612,7 +614,7 @@ index in the JSON array); `PUBLISHED_BY` carries them per announcement row.
 | `Contract` | `contractId` | `announcementNumber`, `announcementId`, `incmId`, `object`, `description`, `publicationDate`, `signingDate`, `awardDecisionDate`, `closeDate`, `lastUpdated` (Date); `price`, `basePrice`, `effectivePrice`, `estimatedPrice` (Float64); `executionDays`, `year` (Int64); `centralised`, `materialCriteria`, `green`, `jointPurchase`, `occurrences` (Boolean); `piecesUrl`, `observations`, `deadlineChangeCauses`, `priceChangeCauses`, `xlsxInfo`, `sourceFile` (String); `sourceRow` (Int64) | 2 309 350 |
 | `Procedure` | `procedureId` | — | 1 950 290 |
 | `Lot` | `lotKey` = `<contractId>#<numLot>` | `number`, `designation`, `description` (String); `bidCount` (Int64) | 2 787 819 |
-| `AwardCriterion` | `criterionKey` = `<lotKey>#<position>` | `name` (String), `weight` (Float64); announcement-lot criteria of the 28 conflicting lots also carry the row's `lotDesignation`, `lotDescription`, `lotCpv`, `lotBaseValue` | 3 945 999 |
+| `AwardCriterion` | `criterionKey` = `<parent lot node id>#<position>`, i.e. `Lot:<lotKey>#<position>` or `AnnouncementLot:<lotKey>#<position>` (contract and announcement ids share one numeric space, so `<lotKey>#<position>` alone collides: it merged 4 criteria in the 2012 files) | `name` (String), `weight` (Float64); announcement-lot criteria of the 28 conflicting lots also carry the row's `lotDesignation`, `lotDescription`, `lotCpv`, `lotBaseValue` | 3 945 999 |
 | `Announcement` | `announcementId` | `number`, `incmId`, `description`, `drUrl`, `drNumber`, `drSeries`, `basePriceRaw`, `xlsxInfo`, `sourceFile` (String); `publicationDate`, `proposalDeadline` (Date); `basePrice` (Float64); `year`, `proposalDays`, `sourceRow` (Int64); `environmentalCriteria`, `frameworkAgreement`, `dynamicPurchasingSystem` (Boolean); `unresolvedPreviousIds` (List) | 270 207 |
 | `AnnouncementLot` | `lotKey` = `<announcementId>#<numLot>` | `number`, `designation`, `description` (String); `baseValue` (Float64) | 691 691 |
 | `Modification` | `modificationKey` = `<contractId>#<seq>` (`seq` = order by file year, then row) | `contractId`, `xlsxInfo`, `sourceFile` (String); `date`, `publicationDate` (Date); `newPrice` (Float64); `newExecutionDays`, `year`, `sourceRow` (Int64) | 91 467 |
@@ -697,7 +699,7 @@ index in the JSON array); `PUBLISHED_BY` carries them per announcement row.
 | `MODIFIED_BY` | Contract → Modification | — | 91 467 |
 | `HAS_MODIFICATION_GROUND` | Modification → ModificationGround | — | 91 467 |
 | `OF_ACT_TYPE` | Modification → ModificationActType | — | 91 467 |
-| **Total** | 43 types | | **48 934 476** |
+| **Total** | 39 types (47 rows: a type is listed once per endpoint pair) | | **48 934 476** |
 
 `EXECUTED_IN` points at the deepest level present (depth 1 → `Country`,
 2 → `District`, 3 → `Municipality`). Entity-level `IN_COUNTRY`, `LOCATED_IN`,
@@ -759,6 +761,16 @@ check), `profile.py` (per-field profile), `analyse_contracts.py`,
 `analyse_extra.py`, `analyse_others.py`, `ann_dups.py`, `xlsx_vs_json.py`,
 `criteria_counts.py`, `volumes.py` (applies the rules of § 3 and counts § 5),
 `mapping.py` (§ 4). They are inspection tools, not part of the module.
+
+## 9. Benchmark scripts
+
+The ingestion is implemented by the task family `bench/perf/tasks/portalbase`
+and driven by the scripts in `bench/perf/scripts/portalbase/`: `ingest-3y.bench`
+(reference: 2012–2014 plus the entity registry), `ingest.bench` (full
+snapshot), `parse.bench` (full snapshot, no graph) and `ingest-tiny.bench`
+(synthetic sample of § 7). The property `portalbase.years` selects the years of a
+subset; links to records outside it follow the unresolved-link rules of § 3.4.
+Measured figures belong to the run outputs, not to this document.
 
 ## Appendix A. xlsx versus JSON differences
 

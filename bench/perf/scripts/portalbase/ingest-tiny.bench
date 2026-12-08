@@ -1,0 +1,19 @@
+# Portal BASE family (rmp #3299) on the seeded synthetic sample (doc § 7):
+# both ingestion paths, each followed by the open and the schema build, two
+# rounds. Verify requires the generator's exact volumes. No network.
+seed = 20261208
+scale = tiny
+fsync.latency = false
+---
+{ "Rounds"
+  PortalBaseFetch
+  PortalBaseParse
+  PortalBaseIngest(path: "bulk")
+  PortalBaseOpen
+  PortalBaseSchema
+  PortalBaseIngest(path: "txn", batch: 5000)
+  PortalBaseOpen
+  PortalBaseSchema
+  NewRound
+} : 2
+RepSumByNameRound
