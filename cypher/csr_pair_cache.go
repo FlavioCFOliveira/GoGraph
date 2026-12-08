@@ -882,21 +882,144 @@ func csrPairAndColumnCachedFor(
 		metrics.IncCounter("cypher.reltype_column.reuses", 1)
 		return f, r, c
 	}
+	return f, r, cache.columnOfPair(g, f, r, key)
+}
+
+// columnOfPair returns the relationship-type column of the pair (f, r) filed
+// under key, through [csrPairCache.columnFor]: the entry's column, the
+// in-flight build's, or a build run here and filed against key.
+func (c *csrPairCache) columnOfPair(
+	g *lpg.ReadView[string, float64], f, r *csr.CSR[float64], key csrPairKey,
+) *exec.RelTypeColumn {
 	// Waits without a deadline, for the reason [csrPairCache.pairFor] gives.
-	c, reused, err := cache.columnFor(context.Background(), key, func() (*exec.RelTypeColumn, error) {
+	col, reused, err := c.columnFor(context.Background(), key, func() (*exec.RelTypeColumn, error) {
 		return buildRelTypeColumn(g, f, r), nil
 	})
 	if err != nil {
 		// Only errCSRPairBuildAborted: the shared column build's leader
 		// panicked. Build here so the defect surfaces on this goroutine too.
-		c = buildRelTypeColumn(g, f, r)
-		cache.putColumn(key, c)
-		return f, r, c
+		col = buildRelTypeColumn(g, f, r)
+		c.putColumn(key, col)
+		return col
 	}
 	if reused {
 		metrics.IncCounter("cypher.reltype_column.reuses", 1)
 	}
-	return f, r, c
+	return col
+}
+
+// csrPairMemo is one read statement's memo of the CSR pair and the
+// relationship-type column it resolved at its snapshot (rmp #3291).
+//
+// # Why the engine cache alone is not enough
+//
+// [exec.Expand.Init] runs once per OUTER ROW under Apply, and each Init asks
+// its [exec.AdjacencySource] for the adjacency again. The engine cache answers
+// those repeats only while its single entry serves the statement's snapshot.
+// A reader whose snapshot predates the newest topology commit is refused by
+// [csrPairKey.servesAcross] once a newer reader has filed its pair, its own
+// build is then dropped as stale by [csrPairCache.put], and so it rebuilt the
+// pair and its column on EVERY outer row. Measured on the mixed load test
+// (rmp #3289): 5.0 misses per read at 64 workers and 8.6 at 1024, against
+// 0.11 at one, with the rebuilds ~92 % of read CPU.
+//
+// # Why reuse within a statement is sound
+//
+// A pure snapshot read — a snapshot with transaction id zero, which sees no
+// uncommitted write of its own — observes exactly the commits published at
+// its start instant, for the whole statement. The pair and column built for
+// that snapshot therefore describe every Init of the statement, whatever
+// commits or cache replacements happen meanwhile. Every other view keeps
+// resolving per Init: a present-time view (no snapshot) has no fixed instant,
+// and a write transaction's view changes with its own writes and must not
+// share across transactions either (rmp #2317, #2446). Entries record the
+// snapshot they were resolved at and serve only that snapshot.
+//
+// The memo changes neither the engine cache nor its semantics: a statement's
+// FIRST resolution goes through the cache exactly as before, and only the
+// repeats are answered here.
+//
+// # Concurrency
+//
+// csrPairMemo is safe for concurrent use: operators built for morsel-parallel
+// workers share it through [buildOpts.forWorker]'s value copy. Entries are
+// immutable and published with one atomic pointer swap, so a lookup is one
+// atomic load and takes no lock. Two goroutines that miss together both
+// resolve through the cache, and the first to publish wins.
+type csrPairMemo struct {
+	cur atomic.Pointer[csrPairMemoEntry]
+}
+
+// csrPairMemoEntry is one immutable resolution: the pair, its key, and the
+// column when a typed operator has needed one.
+type csrPairMemoEntry struct {
+	snap     *lpg.Snapshot
+	fwd, rev *csr.CSR[float64]
+	col      *exec.RelTypeColumn
+	at       csrPairKey
+}
+
+// statementPairMemo returns the memo and the snapshot it may serve for g, or
+// a nil memo when g's resolutions must not be reused within the statement:
+// no memo or no engine cache behind the build, no view, a present-time view,
+// or a view that carries its own writes.
+func statementPairMemo(bopts *buildOpts, g *lpg.ReadView[string, float64]) (*csrPairMemo, *lpg.Snapshot) {
+	if bopts == nil || bopts.csrPairMemo == nil || bopts.csrPairCache == nil || g == nil {
+		return nil, nil
+	}
+	snap := g.Snapshot()
+	if snap == nil || snap.TxID() != 0 {
+		return nil, nil
+	}
+	return bopts.csrPairMemo, snap
+}
+
+// statementPair is [csrPairCachedFor] answered from the statement's memo
+// after its first resolution; see [csrPairMemo].
+func statementPair(bopts *buildOpts, g *lpg.ReadView[string, float64]) (fwd, rev *csr.CSR[float64]) {
+	m, snap := statementPairMemo(bopts, g)
+	if m == nil {
+		return csrPairCachedFor(bopts, g)
+	}
+	cur := m.cur.Load()
+	if cur != nil && cur.snap == snap {
+		return cur.fwd, cur.rev
+	}
+	f, r, col, at := bopts.csrPairCache.pairFor(g)
+	m.cur.CompareAndSwap(cur, &csrPairMemoEntry{snap: snap, fwd: f, rev: r, col: col, at: at})
+	return f, r
+}
+
+// statementPairAndColumn is [csrPairAndColumnCachedFor] answered from the
+// statement's memo after its first resolution; see [csrPairMemo]. A memoised
+// pair without a column gains one from [csrPairCache.columnOfPair], filed
+// against the key the pair was resolved under.
+func statementPairAndColumn(
+	bopts *buildOpts, g *lpg.ReadView[string, float64],
+) (fwd, rev *csr.CSR[float64], col *exec.RelTypeColumn) {
+	m, snap := statementPairMemo(bopts, g)
+	if m == nil {
+		return csrPairAndColumnCachedFor(bopts, g)
+	}
+	cache := bopts.csrPairCache
+	cur := m.cur.Load()
+	var at csrPairKey
+	if cur != nil && cur.snap == snap {
+		if cur.col != nil {
+			return cur.fwd, cur.rev, cur.col
+		}
+		fwd, rev, at = cur.fwd, cur.rev, cur.at
+	} else {
+		fwd, rev, col, at = cache.pairFor(g)
+		if col != nil {
+			metrics.IncCounter("cypher.reltype_column.reuses", 1)
+		}
+	}
+	if col == nil {
+		col = cache.columnOfPair(g, fwd, rev, at)
+	}
+	m.cur.CompareAndSwap(cur, &csrPairMemoEntry{snap: snap, fwd: fwd, rev: rev, col: col, at: at})
+	return fwd, rev, col
 }
 
 // expandAdjacencySource returns an [exec.AdjacencySource] that resolves the CSR
@@ -925,12 +1048,12 @@ func expandAdjacencySource(
 ) exec.AdjacencySource {
 	if len(relTypes) == 0 {
 		return func() (exec.CSRAdjacency, exec.CSRAdjacency, exec.RelTypeAdmit) {
-			fwd, rev := csrPairCachedFor(bopts, g)
+			fwd, rev := statementPair(bopts, g)
 			return fwd, rev, exec.RelTypeAdmit{}
 		}
 	}
 	return func() (exec.CSRAdjacency, exec.CSRAdjacency, exec.RelTypeAdmit) {
-		fwd, rev, col := csrPairAndColumnCachedFor(bopts, g)
+		fwd, rev, col := statementPairAndColumn(bopts, g)
 		return fwd, rev, col.Admit(relTypeCodesFor(g, relTypes))
 	}
 }
@@ -944,12 +1067,12 @@ func intersectAdjacencySource(
 ) exec.IntersectAdjacencySource {
 	if len(midRelTypes) == 0 && len(endRelTypes) == 0 {
 		return func() (exec.CSRAdjacency, exec.CSRAdjacency, exec.RelTypeAdmit, exec.RelTypeAdmit) {
-			fwd, rev := csrPairCachedFor(bopts, g)
+			fwd, rev := statementPair(bopts, g)
 			return fwd, rev, exec.RelTypeAdmit{}, exec.RelTypeAdmit{}
 		}
 	}
 	return func() (exec.CSRAdjacency, exec.CSRAdjacency, exec.RelTypeAdmit, exec.RelTypeAdmit) {
-		fwd, rev, col := csrPairAndColumnCachedFor(bopts, g)
+		fwd, rev, col := statementPairAndColumn(bopts, g)
 		var mid, end exec.RelTypeAdmit
 		if len(midRelTypes) > 0 {
 			mid = col.Admit(relTypeCodesFor(g, midRelTypes))

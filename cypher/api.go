@@ -423,6 +423,13 @@ type buildOpts struct {
 	// nil on the public BuildPlanWithMutator path, which then builds uncached —
 	// correct, just unamortised, exactly as edgeTypeFilterCache behaves.
 	csrPairCache *csrPairCache
+	// csrPairMemo, when non-nil, is the statement's snapshot-scoped memo of the
+	// CSR pair and type column it resolved (rmp #3291), so an operator re-Init'd
+	// once per outer row resolves them once per statement instead of once per
+	// row. It points into the per-execution [readBuildScaffold], is carried into
+	// subqueries by [buildOpts.forSubquery] and into workers by the value copy of
+	// [buildOpts.forWorker], and is nil on every write build. See [csrPairMemo].
+	csrPairMemo *csrPairMemo
 	// liveTopo, when non-nil, is the statement's journal of its own adjacency
 	// writes, owned by the concrete mutator adapter the statement was built with
 	// (rmp #2883). Its presence is what lets [traversalAdjacencySource] serve a
@@ -14093,6 +14100,10 @@ func (b *buildOpts) forSubquery() *buildOpts {
 		// The adjacency cache (rmp #2646). Keyed to graph state, not to this
 		// scope — see "Why the adjacency cache IS carried" above.
 		csrPairCache: b.csrPairCache,
+		// The statement's pair memo (rmp #3291). Scope-independent for the same
+		// reason as the cache: it is keyed to the statement's snapshot, which an
+		// inner scope of a read statement reads too.
+		csrPairMemo: b.csrPairMemo,
 		// The statement's live-traversal journal (rmp #2883). Scope-independent in
 		// the same way: it describes the statement's writes, and an inner forward
 		// traversal must see them journaled exactly as an outer one does. Absent,
