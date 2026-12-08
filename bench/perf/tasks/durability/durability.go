@@ -51,6 +51,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf"
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
+	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/synclatency"
@@ -303,28 +304,74 @@ type StoreDB struct {
 	ext      []External // ledgers of commits made by other code
 }
 
-// OpenStoreDB opens the store fixture of spec for the run, with the run's
-// fsync properties and fault hook. The caller records the Notice annotation.
-func OpenStoreDB(ctx context.Context, rc *perf.RunContext, spec fixture.Spec) (*StoreDB, error) {
+// StoreDBPlan is what opening a StoreDB needs from the run, read and
+// prepared by PlanStoreDB in an unmeasured Setup: the fixture spec and opener,
+// the fsync latency, the fault hook and the snapshot directory.
+//
+// A StoreDBPlan is a plain value; Open must be called once.
+type StoreDBPlan struct {
+	spec     fixture.Spec
+	open     fixture.Opener
+	lat      *wal.SyncLatency
+	drop     int64
+	snapRoot string
+}
+
+// PlanStoreDB reads the run's fixture, fsync and fault properties and creates
+// the snapshot directory beside the fixture's private copy. Remove releases
+// the directory of a plan that is never opened.
+func PlanStoreDB(rc *perf.RunContext, spec fixture.Spec) (StoreDBPlan, error) {
 	lat, err := syncLatency(rc)
 	if err != nil {
-		return nil, err
+		return StoreDBPlan{}, err
 	}
 	drop, err := rc.PropInt(PropFaultDrop)
 	if err != nil {
-		return nil, err
+		return StoreDBPlan{}, err
 	}
-	fx, err := fixture.OpenRun(ctx, rc, spec)
+	op, err := fixture.NewOpener(rc)
 	if err != nil {
-		return nil, err
+		return StoreDBPlan{}, err
 	}
-	snapRoot, err := os.MkdirTemp(filepath.Dir(fx.Dir()), "snapshot-")
+	if op.DataDir() == "" {
+		return StoreDBPlan{}, fixture.ErrNoDataDir
+	}
+	proc := fixture.ProcDir(op.DataDir())
+	if err := os.MkdirAll(proc, 0o750); err != nil {
+		return StoreDBPlan{}, err
+	}
+	snapRoot, err := os.MkdirTemp(proc, "snapshot-")
 	if err != nil {
-		return nil, errors.Join(err, fx.Close(), fx.Erase())
+		return StoreDBPlan{}, err
 	}
-	s := &StoreDB{fx: fx, lat: lat, drop: drop, base: fx.Graph().LiveOrder(), baseE: fx.Graph().AdjList().Size(), snapRoot: snapRoot}
+	return StoreDBPlan{spec: spec, open: op, lat: lat, drop: drop, snapRoot: snapRoot}, nil
+}
+
+// Remove deletes the snapshot directory of a plan that was never opened.
+func (p *StoreDBPlan) Remove() error { return os.RemoveAll(p.snapRoot) }
+
+// Open opens the store fixture of the plan (fixture.Opener.Open): the measured
+// body of StoreDB. The caller verifies the fixture with fixture.VerifyRun
+// after the clock stops and records the Notice annotation. A failed Open
+// removes the snapshot directory.
+func (p *StoreDBPlan) Open(ctx context.Context) (*StoreDB, error) {
+	fx, err := p.open.Open(ctx, p.spec)
+	if err != nil {
+		return nil, errors.Join(err, p.Remove())
+	}
+	s := &StoreDB{fx: fx, lat: p.lat, drop: p.drop, base: fx.Graph().LiveOrder(), baseE: fx.Graph().AdjList().Size(), snapRoot: p.snapRoot}
 	s.cur.Store(&generation{opened: fx.Opened()})
 	return s, nil
+}
+
+// OpenStoreDB is PlanStoreDB followed by StoreDBPlan.Open, for unmeasured
+// callers.
+func OpenStoreDB(ctx context.Context, rc *perf.RunContext, spec fixture.Spec) (*StoreDB, error) {
+	p, err := PlanStoreDB(rc, spec)
+	if err != nil {
+		return nil, err
+	}
+	return p.Open(ctx)
 }
 
 func (s *StoreDB) gen() (*generation, error) {
@@ -697,7 +744,8 @@ func (l *WALLog) Erase() error { return os.RemoveAll(l.dir) }
 type RecoveryLog struct {
 	dir     string
 	txs     uint64
-	logical uint64
+	ops     int
+	logical uint64 // set by reference, in RecoveryLog's Verify
 }
 
 // Close does nothing: the store is already closed.
@@ -733,11 +781,39 @@ func buildRecoveryLog(ctx context.Context, dir string, txs, ops int) (*RecoveryL
 			return nil, errors.Join(err, o.Close())
 		}
 	}
-	logical, lerr := fixture.Logical(o.Graph())
-	if err := errors.Join(lerr, o.Close()); err != nil {
+	if err := o.Close(); err != nil {
 		return nil, err
 	}
-	return &RecoveryLog{dir: dir, txs: uint64(txs), logical: logical}, nil //nolint:gosec // G115: txs > 0
+	return &RecoveryLog{dir: dir, txs: uint64(txs), ops: ops}, nil //nolint:gosec // G115: txs > 0
+}
+
+// reference computes r.logical outside the timed region: the logical
+// fingerprint of the content buildRecoveryLog committed, built independently
+// of the store through the lpg write API: Txs nodes keyPrefix+i, each labelled
+// commitLabel and carrying ops-2 properties p<j> = i.
+func (r *RecoveryLog) reference(ctx context.Context) error {
+	g := lpg.New[string, float64](adjlist.Config{})
+	props := propNames(r.ops)
+	err := g.ApplyVersionedCtx(ctx, func(tx lpg.WriteTx) error {
+		wv := g.Writer(tx)
+		for i := range r.txs {
+			key := keyPrefix + strconv.FormatUint(i, 10)
+			err := errors.Join(wv.AddNode(key), wv.SetNodeLabel(key, commitLabel))
+			for j := 0; err == nil && j < len(props); j++ {
+				err = wv.SetNodeProperty(key, props[j], lpg.Int64Value(int64(i)))
+			}
+			if err != nil {
+				tx.Abandon()
+				return err
+			}
+		}
+		return tx.Err()
+	})
+	if err != nil {
+		return errors.Join(err, g.Close())
+	}
+	r.logical, err = fixture.Logical(g)
+	return errors.Join(err, g.Close())
 }
 
 func propNames(ops int) []string {
@@ -868,26 +944,44 @@ func taskTypes(k Keys) []*perf.TaskType {
 				if err := errors.Join(err1, err2); err != nil {
 					return nil, err
 				}
+				// Setup reads the properties and creates the snapshot
+				// directory (PlanStoreDB); Do opens the store fixture and
+				// registers it.
+				var (
+					db   *StoreDB
+					plan StoreDBPlan
+				)
 				return &task{
-					do: func(ctx context.Context, rc *perf.RunContext, _ perf.Worker) (perf.Result, error) {
+					setup: func(_ context.Context, rc *perf.RunContext) error {
 						n, err1 := scaled(rc, nodes, 0)
 						d, err2 := scaled(rc, degree, 1)
 						seed, err3 := rc.Seed()
 						if err := errors.Join(err1, err2, err3); err != nil {
-							return perf.Result{}, err
+							return err
 						}
-						s, err := OpenStoreDB(ctx, rc, fixture.Spec{Generator: fixture.GenLDBC, Nodes: n, Degree: d, Seed: seed, Target: fixture.Store})
+						var err error
+						plan, err = PlanStoreDB(rc, fixture.Spec{Generator: fixture.GenLDBC, Nodes: n, Degree: d, Seed: seed, Target: fixture.Store})
+						return err
+					},
+					do: func(ctx context.Context, rc *perf.RunContext, _ perf.Worker) (perf.Result, error) {
+						s, err := plan.Open(ctx)
 						if err != nil {
 							return perf.Result{}, err
 						}
 						if err := k.Store.Put(rc, s); err != nil {
 							return perf.Result{}, errors.Join(err, s.Close(), s.Erase())
 						}
-						return perf.Result{Count: int64(s.base), Digest: s.fx.Fingerprint().Logical}, nil //nolint:gosec // G115: node count
+						db = s
+						return perf.Result{Count: int64(s.base)}, nil //nolint:gosec // G115: node count
 					},
-					// The notice is annotated after the clock stops.
-					verify: func(_ context.Context, rc *perf.RunContext, _ perf.Worker, res perf.Result) (uint64, error) {
-						return res.Digest, rc.Annotate("durability.notice", Notice)
+					// After the clock stops: the fixture's logical content is
+					// verified and its fingerprint (the digest) annotated, with
+					// the notice.
+					verify: func(_ context.Context, rc *perf.RunContext, _ perf.Worker, _ perf.Result) (uint64, error) {
+						if err := fixture.VerifyRun(rc, db.fx); err != nil {
+							return 0, err
+						}
+						return db.fx.Fingerprint().Logical, rc.Annotate("durability.notice", Notice)
 					},
 				}, nil
 			},
@@ -1153,7 +1247,7 @@ func taskTypes(k Keys) []*perf.TaskType {
 			},
 		},
 		{
-			Name: "RecoveryLog", Unit: "tx", Packages: []string{"store", "store/txn", "store/wal"},
+			Name: "RecoveryLog", Unit: "tx", Fixture: true, Packages: []string{"store", "store/txn", "store/wal"},
 			Params: []perf.ParamSpec{
 				{Name: "txs", Kind: perf.KindInt, Default: "0", Doc: "committed transactions in the log (0: by scale)"},
 				{Name: "ops", Kind: perf.KindInt, Default: "4", Doc: "operations per transaction"},
@@ -1167,24 +1261,41 @@ func taskTypes(k Keys) []*perf.TaskType {
 				if ops < 2 || ops > 1<<20 {
 					return nil, fmt.Errorf("durability: ops must be in [2, 2^20], got %d", ops)
 				}
-				return &task{do: func(ctx context.Context, rc *perf.RunContext, _ perf.Worker) (perf.Result, error) {
-					m, err := scaled(rc, txs, 2)
-					if err != nil {
-						return perf.Result{}, err
-					}
-					dir, err := privateDir(rc, "recovery-")
-					if err != nil {
-						return perf.Result{}, err
-					}
-					r, err := buildRecoveryLog(ctx, dir, m, int(ops))
-					if err != nil {
-						return perf.Result{}, errors.Join(err, os.RemoveAll(dir))
-					}
-					if err := k.Recovery.Put(rc, r); err != nil {
-						return perf.Result{}, errors.Join(err, r.Erase())
-					}
-					return perf.Result{Count: int64(m), Digest: r.logical}, nil
-				}}, nil
+				// Setup reads the size and creates the private directory; Do
+				// commits the log and registers it; verify computes the
+				// reference fingerprint Recovery checks against, the digest,
+				// after the clock stops.
+				var (
+					r   *RecoveryLog
+					m   int
+					dir string
+				)
+				return &task{
+					setup: func(_ context.Context, rc *perf.RunContext) error {
+						var err error
+						if m, err = scaled(rc, txs, 2); err != nil {
+							return err
+						}
+						dir, err = privateDir(rc, "recovery-")
+						return err
+					},
+					do: func(ctx context.Context, rc *perf.RunContext, _ perf.Worker) (perf.Result, error) {
+						var err error
+						if r, err = buildRecoveryLog(ctx, dir, m, int(ops)); err != nil {
+							return perf.Result{}, errors.Join(err, os.RemoveAll(dir))
+						}
+						if err := k.Recovery.Put(rc, r); err != nil {
+							return perf.Result{}, errors.Join(err, r.Erase())
+						}
+						return perf.Result{Count: int64(m)}, nil
+					},
+					verify: func(ctx context.Context, _ *perf.RunContext, _ perf.Worker, _ perf.Result) (uint64, error) {
+						if err := r.reference(ctx); err != nil {
+							return 0, err
+						}
+						return r.logical, nil
+					},
+				}, nil
 			},
 		},
 		{

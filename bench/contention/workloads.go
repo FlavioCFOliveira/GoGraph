@@ -88,6 +88,17 @@ func mixedOp(ctx context.Context, eng *cypher.Engine, ps idParams, worker, iter 
 	return cypherRows(ctx, eng, "MATCH (n:N) RETURN count(n)")
 }
 
+// mixedPrepare is the [Prepare] of cypher-mixed-rw over ps: a write's id is
+// bound; a read has nothing to bind.
+func mixedPrepare(ps idParams) Prepare {
+	return func(worker, iter int) error {
+		if mixedIsWrite(worker, iter) {
+			return ps.prepareCreate(worker, iter)
+		}
+		return nil
+	}
+}
+
 // checkMixed verifies a cypher-mixed-rw operation.
 func checkMixed(worker, iter int, out Out) (uint64, error) {
 	if mixedIsWrite(worker, iter) {
@@ -219,7 +230,7 @@ func coreWorkloads() []Workload {
 					// data conflicts between writers.
 					return cypherCreate(ctx, eng, ps, worker, createID(worker, iter))
 				}
-				return Fixture{Op: op, Check: checkCreate, Teardown: noTeardown}, nil
+				return Fixture{Prepare: ps.prepareCreate, Op: op, Check: checkCreate, Teardown: noTeardown}, nil
 			},
 		},
 
@@ -249,7 +260,7 @@ func coreWorkloads() []Workload {
 				op := func(ctx context.Context, worker, iter int) (Out, error) {
 					return cypherCreate(ctx, eng, ps, worker, createID(worker, iter))
 				}
-				return Fixture{Op: op, Check: checkCreate, Teardown: db.Close}, nil
+				return Fixture{Prepare: ps.prepareCreate, Op: op, Check: checkCreate, Teardown: db.Close}, nil
 			},
 		},
 
@@ -276,7 +287,7 @@ func coreWorkloads() []Workload {
 				op := func(ctx context.Context, worker, iter int) (Out, error) {
 					return mixedOp(ctx, eng, ps, worker, iter)
 				}
-				return Fixture{Op: op, Check: checkMixed, Teardown: noTeardown}, nil
+				return Fixture{Prepare: mixedPrepare(ps), Op: op, Check: checkMixed, Teardown: noTeardown}, nil
 			},
 		},
 

@@ -2,6 +2,7 @@ package fixture
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -163,9 +164,16 @@ func (s *annSink) Annotate(k string, v any) error {
 	return nil
 }
 
+// openTask is a fixture task as the benchmark families write one: Do opens
+// the fixture (OpenRun) and registers it; the unmeasured Verify verifies it
+// (VerifyRun) and returns its logical fingerprint as the digest. afterDo and
+// afterVerify, when set, observe the fixture at the end of each phase.
 type openTask struct {
-	key  perf.StateKey[*Fixture]
-	spec Spec
+	key         perf.StateKey[*Fixture]
+	spec        Spec
+	f           *Fixture
+	afterDo     func(*Fixture)
+	afterVerify func(*Fixture)
 }
 
 func (o *openTask) Setup(context.Context, *perf.RunContext) error { return nil }
@@ -174,12 +182,140 @@ func (o *openTask) Do(ctx context.Context, rc *perf.RunContext, _ perf.Worker) (
 	if err != nil {
 		return perf.Result{}, err
 	}
-	if f.Opened() == nil {
+	if o.spec.Target == Store && f.Opened() == nil {
 		return perf.Result{}, errors.New("store fixture without a store")
 	}
-	return perf.Result{Count: 1, Digest: f.Fingerprint().Logical}, o.key.Put(rc, f)
+	o.f = f
+	if o.afterDo != nil {
+		o.afterDo(f)
+	}
+	return perf.Result{Count: 1}, o.key.Put(rc, f)
+}
+func (o *openTask) Verify(_ context.Context, rc *perf.RunContext, _ perf.Worker, _ perf.Result) (uint64, error) {
+	if err := VerifyRun(rc, o.f); err != nil {
+		return 0, err
+	}
+	if o.afterVerify != nil {
+		o.afterVerify(o.f)
+	}
+	return o.f.Fingerprint().Logical, nil
 }
 func (o *openTask) Teardown(context.Context, *perf.RunContext, perf.Result) error { return nil }
+
+func (s *annSink) count() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.ann)
+}
+
+// runOpenTask runs "OpenFixture ResetSystem(erase: true)" over data with o as
+// the OpenFixture task and returns the run's error.
+func runOpenTask(t *testing.T, data string, o *openTask, sink *annSink) error {
+	t.Helper()
+	reg := perf.NewRegistry()
+	if err := Register(reg); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Register(&perf.TaskType{Name: "OpenFixture", Unit: "fixture", Fixture: true, New: func(perf.Params) (perf.Task, error) {
+		return o, nil
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	sc, err := script.Parse("f.bench", strings.NewReader("data.dir = "+data+"\n---\nOpenFixture ResetSystem(erase: true)\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := perf.Bind(sc, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var e perf.Engine
+	return e.Run(context.Background(), p, sink)
+}
+
+// TestFixtureRowVerifiesOutsideDo (rmp #3285): a fixture task's measured Do
+// (OpenRun) neither computes the logical fingerprint nor annotates it; its
+// unmeasured Verify (VerifyRun) does both, exactly once. For a memory fixture
+// the fingerprint is still unset when Do returns; for a store fixture a
+// recorded fingerprint that the content does not match passes Do and fails
+// Verify. Before, OpenRun hashed the whole graph and annotated inside Do.
+func TestFixtureRowVerifiesOutsideDo(t *testing.T) {
+	t.Parallel()
+	for _, target := range []Target{Memory, Store} {
+		t.Run(map[Target]string{Memory: "memory", Store: "store"}[target], func(t *testing.T) {
+			t.Parallel()
+			s := Spec{Generator: GenLDBC, Nodes: 50, Degree: 2, Seed: 5, Target: target}
+			want, err := Build(context.Background(), t.TempDir(), Spec{Generator: s.Generator, Nodes: s.Nodes, Degree: s.Degree, Seed: s.Seed, Target: Store})
+			if err != nil {
+				t.Fatal(err)
+			}
+			sink := &annSink{ann: map[string]any{}}
+			var doAnn, verifyAnn int
+			var doVerified, verifyVerified, doPending bool
+			var doLogical uint64
+			o := &openTask{key: perf.NewStateKey[*Fixture]("fixture"), spec: s,
+				afterDo: func(f *Fixture) {
+					doAnn, doVerified, doLogical, doPending = sink.count(), f.verified, f.Fingerprint().Logical, f.Fingerprint().Pending
+				},
+				afterVerify: func(f *Fixture) { verifyAnn, verifyVerified = sink.count(), f.verified },
+			}
+			data := t.TempDir()
+			if err := runOpenTask(t, data, o, sink); err != nil {
+				t.Fatal(err)
+			}
+			if doAnn != 0 || doVerified {
+				t.Fatalf("inside Do: %d annotations, verified %v; want 0, false", doAnn, doVerified)
+			}
+			// The data directory is fresh, so a store fixture is built inside
+			// Do: its logical fingerprint must still be pending there.
+			if doLogical != 0 || (target == Store && !doPending) {
+				t.Fatalf("inside Do: logical %016x, pending %v; want 0 and, for a first store build, pending", doLogical, doPending)
+			}
+			if target == Store {
+				rec, err := readFingerprint(filepath.Join(data, "fixtures", s.Key()))
+				if err != nil || rec.Pending || rec.Logical != want.Logical {
+					t.Fatalf("recorded after Verify: %+v (%v), want logical %016x, not pending", rec, err, want.Logical)
+				}
+			}
+			if verifyAnn != 1 || !verifyVerified {
+				t.Fatalf("after Verify: %d annotations, verified %v; want 1, true", verifyAnn, verifyVerified)
+			}
+			fp, ok := sink.ann["fixture/"+s.Key()].(Fingerprint)
+			if !ok || fp.Logical != want.Logical {
+				t.Fatalf("annotated %+v, want logical %016x", sink.ann, want.Logical)
+			}
+		})
+	}
+	t.Run("store-mismatch", func(t *testing.T) {
+		t.Parallel()
+		data := t.TempDir()
+		s := Spec{Generator: GenLDBC, Nodes: 50, Degree: 2, Seed: 6, Target: Store}
+		fp, err := Build(context.Background(), data, s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fp.Logical++
+		b, err := json.Marshal(fp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(data, "fixtures", s.Key(), fingerprintFile), b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		sink := &annSink{ann: map[string]any{}}
+		doRan := false
+		o := &openTask{key: perf.NewStateKey[*Fixture]("fixture"), spec: s, afterDo: func(*Fixture) { doRan = true }}
+		if err := runOpenTask(t, data, o, sink); !errors.Is(err, ErrMismatch) {
+			t.Fatalf("run = %v, want ErrMismatch from Verify", err)
+		}
+		if !doRan || sink.count() != 0 {
+			t.Fatalf("Do ran %v, %d annotations; want Do to succeed and no annotation", doRan, sink.count())
+		}
+		if err := Cleanup(data); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
 
 // TestOpenRunReadsPropertiesAndAnnotates drives OpenRun through the engine:
 // data.dir and fsync.latency come from the script, the fingerprint reaches the

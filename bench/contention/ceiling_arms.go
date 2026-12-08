@@ -144,6 +144,19 @@ func ceilingArm[T any](
 	run func(ctx context.Context, t T, worker, iter int) (Out, error),
 	check func(pick func(worker int) T) Check,
 ) Workload {
+	return ceilingArmPrep(baseName, build, release, nil, run, check)
+}
+
+// ceilingArmPrep is [ceilingArm] with a per-replica [Prepare]: prep, when not
+// nil, runs with the replica the operation will use.
+func ceilingArmPrep[T any](
+	baseName string,
+	build func(i int, dir string) (T, error),
+	release func(T) error,
+	prep func(t T, worker, iter int) error,
+	run func(ctx context.Context, t T, worker, iter int) (Out, error),
+	check func(pick func(worker int) T) Check,
+) Workload {
 	base, ok := lookupBase(baseName)
 	if !ok {
 		// An arm naming a workload the registry no longer has is a defect, but
@@ -166,7 +179,11 @@ func ceilingArm[T any](
 			op := func(ctx context.Context, worker, iter int) (Out, error) {
 				return run(ctx, set.pick(worker), worker, iter)
 			}
-			return Fixture{Op: op, Check: check(set.pick), Teardown: set.close}, nil
+			fx := Fixture{Op: op, Check: check(set.pick), Teardown: set.close}
+			if prep != nil {
+				fx.Prepare = func(worker, iter int) error { return prep(set.pick(worker), worker, iter) }
+			}
+			return fx, nil
 		},
 	}
 }
@@ -222,13 +239,28 @@ func fixedCheck[T any](c Check) func(func(int) T) Check {
 // ids) in the arm's own closure: one table per Workload value, which every
 // replica shares because a worker uses only its own slot.
 
+// withPrepare returns w with prep as the [Prepare] of every Fixture its Setup
+// builds: a ceiling arm keeps its per-worker inputs in the arm's closure, so
+// its preparation is the arm's too.
+func withPrepare(w Workload, prep Prepare) Workload {
+	setup := w.Setup
+	w.Setup = func(dir string) (Fixture, error) {
+		fx, err := setup(dir)
+		if err == nil {
+			fx.Prepare = prep
+		}
+		return fx, err
+	}
+	return w
+}
+
 func cypherWriteMemCeiling() Workload {
 	ps := newIDParams()
-	return ceilingArm("cypher-write-mem", cypherEngineReplica(0), noRelease[*cypher.Engine],
+	return withPrepare(ceilingArm("cypher-write-mem", cypherEngineReplica(0), noRelease[*cypher.Engine],
 		func(ctx context.Context, eng *cypher.Engine, worker, iter int) (Out, error) {
 			return cypherCreate(ctx, eng, ps, worker, createID(worker, iter))
 		},
-		fixedCheck[*cypher.Engine](checkCreate))
+		fixedCheck[*cypher.Engine](checkCreate)), ps.prepareCreate)
 }
 
 func cypherReadLabelSmallCeiling() Workload {
@@ -241,10 +273,10 @@ func cypherReadLabelSmallCeiling() Workload {
 
 func cypherMixedRWCeiling() Workload {
 	ps := newIDParams()
-	return ceilingArm("cypher-mixed-rw", cypherEngineReplica(mixedLabelNodes), noRelease[*cypher.Engine],
+	return withPrepare(ceilingArm("cypher-mixed-rw", cypherEngineReplica(mixedLabelNodes), noRelease[*cypher.Engine],
 		func(ctx context.Context, eng *cypher.Engine, worker, iter int) (Out, error) {
 			return mixedOp(ctx, eng, ps, worker, iter)
-		}, fixedCheck[*cypher.Engine](checkMixed))
+		}, fixedCheck[*cypher.Engine](checkMixed)), mixedPrepare(ps))
 }
 
 func mvccSessionWriteCeiling() Workload {
@@ -255,7 +287,7 @@ func mvccSessionWriteCeiling() Workload {
 		sessions *perWorker[*cypher.Session]
 	}
 	ps := newIDParams()
-	return ceilingArm("mvcc-session-write",
+	return ceilingArmPrep("mvcc-session-write",
 		func(_ int, _ string) (*replica, error) {
 			g, err := seedGraph(0)
 			if err != nil {
@@ -264,8 +296,11 @@ func mvccSessionWriteCeiling() Workload {
 			return &replica{eng: cypher.NewEngine(g), sessions: newPerWorker[*cypher.Session]()}, nil
 		},
 		noRelease[*replica],
+		func(r *replica, worker, iter int) error {
+			return sessionPrepare(r.eng, r.sessions, ps, worker, iter)
+		},
 		func(ctx context.Context, r *replica, worker, iter int) (Out, error) {
-			return sessionCreate(ctx, r.eng, r.sessions, ps, worker, iter)
+			return sessionCreate(ctx, r.sessions, ps, worker, iter)
 		},
 		fixedCheck[*replica](checkCreate))
 }
@@ -372,17 +407,18 @@ func indexCountHotCeiling() Workload {
 }
 
 func indexManagerFanoutCeiling() Workload {
-	return ceilingArm("index-manager-fanout",
+	names := newDDLNames()
+	return withPrepare(ceilingArm("index-manager-fanout",
 		func(_ int, _ string) (*index.Manager, error) { return newIndexManager() },
 		noRelease[*index.Manager],
 		func(_ context.Context, m *index.Manager, worker, iter int) (Out, error) {
-			return indexManagerOp(m, worker, iter)
+			return indexManagerOp(m, names, worker, iter)
 		},
 		func(pick func(int) *index.Manager) Check {
 			return func(worker, iter int, out Out) (uint64, error) {
 				return checkIndexManager(pick(worker))(worker, iter, out)
 			}
-		})
+		}), names.prepare)
 }
 
 // --- Round-2 surface arms ------------------------------------------------
@@ -470,7 +506,7 @@ func dstDiskCeiling() Workload {
 		db  *store.DB
 	}
 	ps := newIDParams()
-	return ceilingArm(dstDiskCleanName,
+	return withPrepare(ceilingArm(dstDiskCleanName,
 		func(i int, _ string) (*replica, error) {
 			g, err := seedGraph(0)
 			if err != nil {
@@ -498,5 +534,5 @@ func dstDiskCeiling() Workload {
 		func(ctx context.Context, r *replica, worker, iter int) (Out, error) {
 			return cypherCreate(ctx, r.eng, ps, worker, createID(worker, iter))
 		},
-		fixedCheck[*replica](checkCreate))
+		fixedCheck[*replica](checkCreate)), ps.prepareCreate)
 }

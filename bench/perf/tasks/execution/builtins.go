@@ -364,8 +364,12 @@ func registerBuiltins(reg *perf.Registry, k keys) error {
 						fe, r.g, ran = s.fluentEngine(), s.fix.Graph(), false
 						return nil
 					},
-					// Do iterates the match and keeps the node ids; Verify
-					// renders and digests them after the clock stops.
+					// Do's timed region contains exactly the match and the
+					// consumption of its result: Match().Vertex(preds...),
+					// which evaluates the predicates into the result bitmap,
+					// then iterating every id of NodeIDs over that bitmap into
+					// the reused buffer. Verify renders and digests the ids
+					// after the clock stops.
 					do: func(context.Context, *perf.RunContext, perf.Worker) (perf.Result, error) {
 						ids = ids[:0]
 						for id := range fe.Match().Vertex(preds...).NodeIDs() {

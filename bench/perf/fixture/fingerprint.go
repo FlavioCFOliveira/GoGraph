@@ -44,9 +44,14 @@ type FileSum struct {
 // layout parameter that places node ids.
 //
 // A Fingerprint is plain data, safe for concurrent reads.
+//
+// Pending marks a pristine fixture whose logical fingerprint is not recorded
+// yet: build publishes the store without it, and Fixture.Verify or Build
+// records it; a verified fingerprint never carries it.
 type Fingerprint struct {
 	Key     string    `json:"key"`
 	Logical uint64    `json:"logical,string"`
+	Pending bool      `json:"logical_pending,omitempty"`
 	Files   []FileSum `json:"files"`
 	Shards  int       `json:"shards"`
 }

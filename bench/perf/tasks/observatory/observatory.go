@@ -5,9 +5,10 @@
 // Responsibility: the adapter only. ContentionFixture calls a workload's
 // Setup once under data.dir and keeps its contention.Fixture as a run state;
 // ContentionOp calls the fixture's Op with the framework's stable worker index
-// and per-worker iteration, and its untimed Verify (perf.Verifier) passes the
-// operation's contention.Out to the fixture's Check, whose digest becomes the
-// record's digest. Every Op error and every Check error fails the run: the
+// and per-worker iteration; its untimed SetupWorker (perf.WorkerSetup) first
+// runs the fixture's Prepare, if any, for that operation, and its untimed
+// Verify (perf.Verifier) passes the operation's contention.Out to the
+// fixture's Check, whose digest becomes the record's digest. Every Op error and every Check error fails the run: the
 // observatory counts errors, the framework does not tolerate them. Closing the
 // fixture runs its Final end-state check, if any, before its teardown. The
 // workloads, their profiled windows and their sweep stay in bench/contention.
@@ -240,8 +241,10 @@ func (t *task) Verify(ctx context.Context, rc *perf.RunContext, w perf.Worker, r
 
 func (t *task) Teardown(context.Context, *perf.RunContext, perf.Result) error { return nil }
 
-// opTask is ContentionOp: Do runs one operation and keeps its output, and
-// Verify (perf.Verifier, untimed) checks and digests it.
+// opTask is ContentionOp: SetupWorker (perf.WorkerSetup, untimed) runs the
+// workload's Prepare for the execution's (worker, iter), Do runs the one
+// operation and keeps its output, and Verify (perf.Verifier, untimed) checks
+// and digests it.
 //
 // Concurrency: as for every perf.Task, one instance is called from one
 // goroutine at a time, so out needs no synchronisation.
@@ -251,10 +254,36 @@ type opTask struct {
 	out contention.Out
 }
 
+var (
+	_ perf.WorkerSetup = (*opTask)(nil)
+	_ perf.Verifier    = (*opTask)(nil)
+)
+
 func (t *opTask) Setup(_ context.Context, rc *perf.RunContext) error {
 	var ok bool
 	if t.f, ok = t.key.Get(rc); !ok {
 		return errors.New("observatory: ContentionOp before ContentionFixture")
+	}
+	return nil
+}
+
+// SetupWorker implements perf.WorkerSetup: Setup, then the workload's
+// Prepare, when it has one, for exactly the (worker, iter) the following Do
+// runs, so the operation's input binding stays out of the timed Do.
+func (t *opTask) SetupWorker(ctx context.Context, rc *perf.RunContext, w perf.Worker) error {
+	if err := t.Setup(ctx, rc); err != nil {
+		return err
+	}
+	return t.prepare(w)
+}
+
+// prepare runs the workload's Prepare, when it has one, for w's operation.
+func (t *opTask) prepare(w perf.Worker) error {
+	if t.f.fx.Prepare == nil {
+		return nil
+	}
+	if err := t.f.fx.Prepare(w.Index, int(w.Iter)); err != nil {
+		return fmt.Errorf("observatory: %s prepare (worker %d, iter %d): %w", t.f.name, w.Index, w.Iter, err)
 	}
 	return nil
 }

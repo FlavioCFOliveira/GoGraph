@@ -539,6 +539,11 @@ func (f *family) plannerQErrorTask() *perf.TaskType {
 					if st.fix, err = benchfix.OpenRun(ctx, rc, spec); err != nil {
 						return err
 					}
+					if err := benchfix.VerifyRun(rc, st.fix); err != nil {
+						err = errors.Join(err, st.fix.Graph().Close(), st.fix.Close(), st.fix.Erase())
+						st.fix = nil
+						return err
+					}
 					st.eng = cypher.NewEngineWithOptions(st.fix.Graph(), cypher.EngineOptions{})
 					// Filter estimates exist only over fresh statistics (rmp
 					// #3270 log): without them every Filter renders "-".

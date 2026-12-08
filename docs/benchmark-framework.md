@@ -277,6 +277,59 @@ workers, which no interval accounting can recover: a 64-worker block of
 without (measured before the interval accounting of rmp #3283, which left
 the per-record work unchanged). Use `>` for operations that short.
 
+### 5.2 Timed regions of fixture, Cypher read and contention tasks
+
+A task's `Do` holds exactly the named GoGraph work; inputs are built in
+`Setup` or `SetupWorker`, and checks, digests and annotations run in `Verify`
+or `Teardown`. Where that boundary is not evident from the task's name, it is
+stated here.
+
+* **Fixture rows** (`fixture build` in the catalogue). The run properties a
+  fixture row needs (scale, seed, `data.dir`, fsync settings, fault hook) are
+  read, and its private directories created, in `Setup`. A task that opens a
+  fixture through `fixture.Opener` times the build or open only:
+  * a memory fixture: generating and bulk-importing the graph;
+  * a store fixture: on a first build, generating the graph, publishing the
+    pristine store and hashing its files (the build's file list); then copying
+    the pristine store into the process's private directory, every file's
+    SHA-256 computed during the copy and the resulting list compared with the
+    recorded one (a copy with an integrity hash), and opening the copy with
+    `store.OpenCtx`.
+
+  The logical fingerprint is never computed in `Do`: the task's `Verify`
+  (`fixture.VerifyRun`) computes it over the opened graph, compares it with
+  the recorded one and writes the `fixture/<key>` annotation. On a first
+  build the pristine fixture is published with its logical fingerprint
+  pending; `Verify` then compares the opened graph with the generated one,
+  which the fixture keeps until then, and records the fingerprint with the
+  pristine fixture. `InterchangeOpen` times the fixture open, the int64-weight
+  copy, the codec input files and the bulk-import record draws; its `Verify`
+  computes every reference fingerprint (the full-fidelity check, the node and
+  edge fidelities, and the bulk-import reference graph). `RecoveryLog` times
+  the store open, its commits and its close; its `Verify` builds the committed
+  content through the `lpg` write API and fingerprints it, as the reference
+  `Recovery` checks against.
+* **Cypher reads** (`CypherQuery`, `CypherQueryCold`, `CypherFunction`,
+  `CypherProcedure` and the reads of `CypherMixed`). The timed region holds
+  `Engine.Run` (parse, plan and execute; `Run` materialises every row before it
+  returns), then iterating every row with `Next` and reading every value with
+  `ValueAt` (which boxes a columnar cell at the API boundary) into a reused
+  buffer, then `Result.Close`. Reading the rows stays inside the timed region
+  because consuming a query's rows through the API is part of executing it;
+  rendering and hashing them is `Verify`'s work, and the golden comparison is
+  `Teardown`'s. `FluentQuery` times `Match().Vertex(…)`, which evaluates the
+  predicates into the result bitmap, and iterating every id of `NodeIDs` into
+  a reused buffer.
+* **Contention operations** (`ContentionOp`). `SetupWorker` runs the
+  workload's `Prepare` (`bench/contention`), which binds the operation's
+  inputs (a parameter map's id, an index name, a worker's session); `Do` runs the workload's `Op`
+  alone; `Verify` passes its output to the workload's `Check`, which drains and
+  closes a read's `Result`. The contention sweep (`bench/contention`, `drive`)
+  also runs `Prepare` before every operation, outside the operation's latency
+  sample, but inside the window whose wall clock gives the throughput. The
+  sweep does not check the operations' outputs; `ContentionOp` is the path
+  that checks every output.
+
 ## 6. Run outputs
 
 `gograph-bench run` writes into `-out`:
@@ -581,7 +634,7 @@ go test ./cmd/gograph-bench -run TestCatalogueFresh -update
 | `QualityGraph` | arc (fixture build) | gen: string = cliques, name: string, k: int = 4, size: int = 16, pin: int = 50, pout: int = 2, n: int = 300, mu: int = 20, nodes: int = 0, degree: int = 8 | internal/shapegen, graph/csr |
 | `QualityReport` | view |  | bench/perf/report |
 | `Recovery` | op |  | store/recovery, store/wal |
-| `RecoveryLog` | tx | txs: int = 0, ops: int = 4 | store, store/txn, store/wal |
+| `RecoveryLog` | tx (fixture build) | txs: int = 0, ops: int = 4 | store, store/txn, store/wal |
 | `RelPropSeek` | query |  | graph/index/relprop |
 | `RepAll` | view |  | bench/perf/report |
 | `RepSelectByPref` | view | prefix: string (required) | bench/perf/report |

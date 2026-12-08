@@ -22,6 +22,17 @@ const (
 	outputOps     = 12
 )
 
+// runOp runs operation (worker, iter) of fx as every driver does: its
+// Prepare, when it has one, then its Op.
+func runOp(ctx context.Context, fx Fixture, worker, iter int) (Out, error) {
+	if fx.Prepare != nil {
+		if err := fx.Prepare(worker, iter); err != nil {
+			return Out{}, err
+		}
+	}
+	return fx.Op(ctx, worker, iter)
+}
+
 // TestWorkloadOutputsVerified drives every registry workload and every ceiling
 // arm with outputWorkers concurrent workers on one fixture and requires that:
 //
@@ -48,7 +59,7 @@ func TestWorkloadOutputsVerified(t *testing.T) {
 			for worker := range outputWorkers {
 				wg.Go(func() {
 					for i := range outputOps {
-						out, err := fx.Op(ctx, worker, i)
+						out, err := runOp(ctx, fx, worker, i)
 						if err != nil {
 							errs[worker] = err
 							return
@@ -102,7 +113,7 @@ func TestWorkloadDigestsDeterministic(t *testing.T) {
 		}()
 		ds := make([]uint64, 0, ops)
 		for i := range ops {
-			out, err := fx.Op(context.Background(), 0, i)
+			out, err := runOp(context.Background(), fx, 0, i)
 			if err != nil {
 				t.Fatalf("op %d: %v", i, err)
 			}
@@ -148,7 +159,7 @@ func TestChecksRejectCorruptedValues(t *testing.T) {
 			// Iteration 1 of worker 0 is a read for every mixed workload
 			// above (cypher-mixed-rw writes at iteration 0), so the value
 			// half is the module's returned value.
-			out, err := fx.Op(ctx, 0, 1)
+			out, err := runOp(ctx, fx, 0, 1)
 			if err != nil {
 				t.Fatalf("op: %v", err)
 			}
@@ -166,11 +177,11 @@ func TestChecksRejectCorruptedValues(t *testing.T) {
 			t.Fatalf("Setup: %v", err)
 		}
 		defer func() { _ = fx.Teardown() }()
-		a, err := fx.Op(ctx, 0, 0)
+		a, err := runOp(ctx, fx, 0, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
-		b, err := fx.Op(ctx, 0, 1)
+		b, err := runOp(ctx, fx, 0, 1)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -188,7 +199,7 @@ func TestChecksRejectCorruptedValues(t *testing.T) {
 			t.Fatalf("Setup: %v", err)
 		}
 		defer func() { _ = fx.Teardown() }()
-		out, err := fx.Op(ctx, 0, 0)
+		out, err := runOp(ctx, fx, 0, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -208,7 +219,7 @@ func TestChecksRejectCorruptedValues(t *testing.T) {
 		}
 		defer func() { _ = fx.Teardown() }()
 		for i := range 4 {
-			out, err := fx.Op(ctx, 0, i)
+			out, err := runOp(ctx, fx, 0, i)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -274,7 +285,7 @@ func TestPageRankIterates(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = fx.Teardown() }()
-	out, err := fx.Op(context.Background(), 0, 0)
+	out, err := runOp(context.Background(), fx, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -292,4 +303,53 @@ func TestPageRankIterates(t *testing.T) {
 // before the previous slot was released.
 func TestConnectChurnQuietAtTopLevel(t *testing.T) {
 	driveSmokeConcurrent(t, boltConnectChurnQuietWorkload(), 1024, 4)
+}
+
+// preparedWorkloads are the workloads and ceiling arms whose operations bind
+// a parameter map or format an index name: rmp #3285 moved that work into
+// their Prepare.
+var preparedWorkloads = []string{
+	"cypher-write-mem", "cypher-write-wal", "cypher-mixed-rw", "mvcc-session-write", "mvcc-explicit-tx",
+	"store-checkpoint-write", "index-manager-fanout", dstDiskCleanName, dstDiskFaultName,
+	"cypher-write-mem" + ceilingSuffix, "cypher-mixed-rw" + ceilingSuffix, "mvcc-session-write" + ceilingSuffix,
+	"index-manager-fanout" + ceilingSuffix, dstDiskCleanName + ceilingSuffix,
+}
+
+// TestPrepareBindsOutsideTheOperation (rmp #3285): every workload in
+// preparedWorkloads declares a Prepare, and its first operation (worker 0,
+// iteration 0: a write of cypher-mixed-rw, a DDL of index-manager-fanout)
+// fails with errNotPrepared when its Prepare did not run, so the operation
+// binds nothing itself; after Prepare the same operation passes its Check.
+func TestPrepareBindsOutsideTheOperation(t *testing.T) {
+	for _, name := range preparedWorkloads {
+		t.Run(name, func(t *testing.T) {
+			w, ok := ByName(name)
+			if !ok {
+				t.Fatalf("%s is not registered", name)
+			}
+			fx, err := w.Setup(t.TempDir())
+			if err != nil {
+				t.Fatalf("Setup: %v", err)
+			}
+			t.Cleanup(func() {
+				if err := fx.Teardown(); err != nil {
+					t.Errorf("teardown: %v", err)
+				}
+			})
+			if fx.Prepare == nil {
+				t.Fatal("no Prepare: the operation binds its own inputs")
+			}
+			ctx := context.Background()
+			if _, err := fx.Op(ctx, 0, 0); !errors.Is(err, errNotPrepared) {
+				t.Fatalf("unprepared operation = %v, want errNotPrepared", err)
+			}
+			out, err := runOp(ctx, fx, 0, 0)
+			if err != nil {
+				t.Fatalf("prepared operation: %v", err)
+			}
+			if _, err := fx.Check(0, 0, out); err != nil {
+				t.Fatalf("Check: %v", err)
+			}
+		})
+	}
 }
