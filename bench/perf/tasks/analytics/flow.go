@@ -191,12 +191,37 @@ func flowKernel(algo string) func(perf.Params) (csrfix.Kernel, error) {
 		var net *flow.Network
 		var cnet *flow.CostNetwork
 		var got, gotCost int
+		// The algorithm is chosen here, once: Run calls it and nothing else.
+		var run func(ctx context.Context) error
+		switch algo {
+		case "dinic":
+			run = func(ctx context.Context) (err error) {
+				got, err = flow.MaxFlowCtx(ctx, net, fc.src, fc.sink)
+				return err
+			}
+		case "edmonds-karp":
+			run = func(ctx context.Context) (err error) {
+				got, err = flow.EdmondsKarpCtx(ctx, net, fc.src, fc.sink)
+				return err
+			}
+		case "push-relabel":
+			run = func(ctx context.Context) (err error) {
+				got, err = flow.PushRelabelMaxFlowCtx(ctx, net, fc.src, fc.sink)
+				return err
+			}
+		default:
+			run = func(ctx context.Context) (err error) {
+				got, gotCost, err = flow.MinCostMaxFlowCtx(ctx, cnet, fc.src, fc.sink)
+				return err
+			}
+		}
 		return csrfix.Kernel{
-			Prepare: func(_ context.Context, g *csrfix.Graph) error {
+			Prepare: func(_ context.Context, g *csrfix.Graph, _ csrfix.Query) error {
 				var err error
 				if fc, err = flowCaseOf(g); err != nil {
 					return err
 				}
+				got, gotCost = 0, 0
 				if algo == "min-cost" {
 					cnet = flow.NewCostNetwork(g.N)
 					for k := range g.Src {
@@ -211,19 +236,10 @@ func flowKernel(algo string) func(perf.Params) (csrfix.Kernel, error) {
 				return nil
 			},
 			Run: func(ctx context.Context, _ *csrfix.Graph, _ csrfix.Query) (perf.Result, error) {
-				var err error
-				gotCost = 0
-				switch algo {
-				case "dinic":
-					got, err = flow.MaxFlowCtx(ctx, net, fc.src, fc.sink)
-				case "edmonds-karp":
-					got, err = flow.EdmondsKarpCtx(ctx, net, fc.src, fc.sink)
-				case "push-relabel":
-					got, err = flow.PushRelabelMaxFlowCtx(ctx, net, fc.src, fc.sink)
-				default:
-					got, gotCost, err = flow.MinCostMaxFlowCtx(ctx, cnet, fc.src, fc.sink)
-				}
-				return perf.Result{Count: 1, Digest: csrfix.Fold(csrfix.Fold(0, uint64(got)), uint64(gotCost))}, err //nolint:gosec // G115: flow, cost >= 0
+				return perf.Result{Count: 1}, run(ctx)
+			},
+			Digest: func(*csrfix.Graph, csrfix.Query, perf.Result) uint64 {
+				return csrfix.Fold(csrfix.Fold(0, uint64(got)), uint64(gotCost)) //nolint:gosec // G115: flow, cost >= 0
 			},
 			Check: func(_ context.Context, g *csrfix.Graph, _ csrfix.Query, _ perf.Result) error {
 				type ref struct{ flow, cut, mcFlow, mcCost int }

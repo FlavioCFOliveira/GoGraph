@@ -17,7 +17,8 @@
 //
 //   - Every task execution runs Setup (or SetupWorker, WorkerSetup), a
 //     measured Do, an optional unmeasured Verify (Verifier), and Teardown;
-//     only Do is timed. Do returns its own work count.
+//     only Do is timed. Do returns its own work count, unless the task
+//     derives it from Do's output after the clock stops (CountingVerifier).
 //   - A sequence adds no count of its own: its count, expected-error count and
 //     digest are its children's sum. A sequence's ": N" repeats its children
 //     inside one execution, so it yields one record.
@@ -150,8 +151,8 @@ type Task interface {
 // the measured region. The engine calls Verify after Do succeeded (or failed
 // with an expected error) and before Teardown, with Do's Result and the same
 // Worker. The returned digest replaces Result.Digest on the record and in
-// every enclosing digest; Result.Count is kept. An error fails the run in
-// phase "verify".
+// every enclosing digest; Result.Count is kept unless the task also
+// implements CountingVerifier. An error fails the run in phase "verify".
 //
 // Verify is never measured: it runs after the record's end readings, so it is
 // excluded from the record's ElapsedNs, latency sample and allocation figures,
@@ -164,6 +165,25 @@ type Task interface {
 // time.
 type Verifier interface {
 	Verify(ctx context.Context, rc *RunContext, w Worker, res Result) (digest uint64, err error)
+}
+
+// CountingVerifier is a Verifier that also supplies the execution's work
+// count, for a task whose count is derived from its output by work that is
+// not the measured GoGraph call (for example a scan of a reached-node vector):
+// Do returns the output untouched and VerifyCount counts it after the clock
+// stops. The engine calls VerifyCount in place of Verify; the returned count
+// replaces Result.Count on the record, in every enclosing count and in the
+// Result passed to Teardown, and the returned digest replaces Result.Digest
+// as Verify's does. A disabled item ("-") still records a zero count. An
+// error fails the run in phase "verify".
+//
+// VerifyCount is unmeasured exactly as Verify is (see Verifier).
+//
+// Concurrency: as for Task, one instance is called from one goroutine at a
+// time.
+type CountingVerifier interface {
+	Verifier
+	VerifyCount(ctx context.Context, rc *RunContext, w Worker, res Result) (count int64, digest uint64, err error)
 }
 
 // WorkerSetup is implemented by a Task whose unmeasured preparation needs the

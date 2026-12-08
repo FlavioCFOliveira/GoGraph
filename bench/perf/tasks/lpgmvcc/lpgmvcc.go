@@ -167,28 +167,53 @@ func value(round int, w perf.Worker, variant int64) int64 {
 // legal: without its read floor, a transaction can start below the commit
 // frontier and refuse the worker's own previous commit as a conflict.
 func (s *state) write(ctx context.Context, sess *lpg.Session[string, float64], keys string, abandon bool, fn func(lpg.WriteView[string, float64]) error) error {
-	ran, committed := false, false
-	var ferr error
-	err := sess.ApplyVersionedCtx(ctx, func(tx lpg.WriteTx) error {
-		ran = true
-		ferr = fn(s.g.Writer(tx))
-		if ferr == nil {
-			ferr = tx.Err()
+	var o txOutcome
+	err := sess.ApplyVersionedCtx(ctx, o.body(s.g, abandon, fn))
+	s.account(&o, abandon)
+	return classify(keys, err)
+}
+
+// txOutcome is what one versioned write transaction did: whether its body
+// ran, whether it committed versions, and the body's own error.
+type txOutcome struct {
+	ran, committed bool
+	ferr           error
+}
+
+// body returns the transaction function of fn: it runs fn through the
+// graph's writer, abandons the transaction when fn failed or abandon is set,
+// and records the outcome in o.
+func (o *txOutcome) body(g *lpg.Graph[string, float64], abandon bool, fn func(lpg.WriteView[string, float64]) error) func(lpg.WriteTx) error {
+	return func(tx lpg.WriteTx) error {
+		o.ran = true
+		o.ferr = fn(g.Writer(tx))
+		if o.ferr == nil {
+			o.ferr = tx.Err()
 		}
-		if ferr != nil || abandon {
+		if o.ferr != nil || abandon {
 			tx.Abandon()
-			return ferr
+			return o.ferr
 		}
 		n, ok := tx.Versions()
-		committed = ok && n > 0
+		o.committed = ok && n > 0
 		return nil
-	})
+	}
+}
+
+// account adds o to the run's commit and abort counters.
+func (s *state) account(o *txOutcome, abandon bool) {
 	switch {
-	case ran && (ferr != nil || abandon):
+	case o.ran && (o.ferr != nil || abandon):
 		s.aborts.Add(1)
-	case committed:
+	case o.committed:
 		s.commits.Add(1)
 	}
+}
+
+// classify returns a write's error: a conflict as is under hot keys (an
+// expected outcome) and re-wrapped without %w under disjoint keys, so it
+// fails the run.
+func classify(keys string, err error) error {
 	if err != nil && keys == keysDisjoint &&
 		(errors.Is(err, mvcc.ErrSerializationConflict) || errors.Is(err, lpg.ErrDirectWriteConflict)) {
 		return fmt.Errorf("lpgmvcc: conflict under disjoint keys: %v", err) //nolint:errorlint // deliberately not wrapped: a disjoint-key conflict must not match TaskType.Expected
@@ -208,11 +233,26 @@ func (s *state) verifyNodes() error {
 // scan returns the digest of property v over the first n base nodes, read as
 // of snap (nil: the present).
 func (s *state) scan(n int, snap *lpg.Snapshot) uint64 {
+	vals, oks := make([]lpg.PropertyValue, n), make([]bool, n)
+	s.read(vals, oks, snap)
+	return digestValues(vals, oks)
+}
+
+// read reads property v of the first len(vals) base nodes as of snap (nil:
+// the present) into vals and oks: the measured scan, which keeps what the
+// graph returned and computes nothing.
+func (s *state) read(vals []lpg.PropertyValue, oks []bool, snap *lpg.Snapshot) {
+	for i, k := range s.keys[:len(vals)] {
+		vals[i], oks[i] = s.g.GetNodePropertyAsOf(k, propV, snap)
+	}
+}
+
+// digestValues is the digest of a scan read: an absent value counts as -1.
+func digestValues(vals []lpg.PropertyValue, oks []bool) uint64 {
 	var d uint64
-	for i, k := range s.keys[:n] {
-		v, ok := s.g.GetNodePropertyAsOf(k, propV, snap)
+	for i, v := range vals {
 		x, _ := v.Int64()
-		if !ok {
+		if !oks[i] {
 			x = -1
 		}
 		d += mix(uint64(i)<<40 ^ uint64(x)) //nolint:gosec // G115: bit patterns
@@ -220,18 +260,43 @@ func (s *state) scan(n int, snap *lpg.Snapshot) uint64 {
 	return d
 }
 
-// task adapts closures to perf.Task; nil setup and teardown do nothing.
+// task adapts closures to perf.Task, perf.WorkerSetup and perf.Verifier; nil
+// setup, setupWorker, verify and teardown do nothing (verify keeps Do's
+// digest). setupWorker, when non-nil, replaces setup and receives the
+// execution's Worker, so the execution's input is prepared before the clock
+// starts; verify digests the output after it stops.
 type task struct {
-	setup    func(context.Context, *perf.RunContext) error
-	do       func(context.Context, *perf.RunContext, perf.Worker) (perf.Result, error)
-	teardown func(context.Context, *perf.RunContext, perf.Result) error
+	setup       func(context.Context, *perf.RunContext) error
+	setupWorker func(context.Context, *perf.RunContext, perf.Worker) error
+	do          func(context.Context, *perf.RunContext, perf.Worker) (perf.Result, error)
+	verify      func(context.Context, *perf.RunContext, perf.Worker, perf.Result) (uint64, error)
+	teardown    func(context.Context, *perf.RunContext, perf.Result) error
 }
 
+var (
+	_ perf.WorkerSetup = (*task)(nil)
+	_ perf.Verifier    = (*task)(nil)
+)
+
 func (t *task) Setup(ctx context.Context, rc *perf.RunContext) error {
-	if t.setup == nil {
-		return nil
+	return t.SetupWorker(ctx, rc, perf.Worker{Width: 1})
+}
+
+func (t *task) SetupWorker(ctx context.Context, rc *perf.RunContext, w perf.Worker) error {
+	switch {
+	case t.setupWorker != nil:
+		return t.setupWorker(ctx, rc, w)
+	case t.setup != nil:
+		return t.setup(ctx, rc)
 	}
-	return t.setup(ctx, rc)
+	return nil
+}
+
+func (t *task) Verify(ctx context.Context, rc *perf.RunContext, w perf.Worker, res perf.Result) (uint64, error) {
+	if t.verify == nil {
+		return res.Digest, nil
+	}
+	return t.verify(ctx, rc, w, res)
 }
 
 func (t *task) Do(ctx context.Context, rc *perf.RunContext, w perf.Worker) (perf.Result, error) {
@@ -439,37 +504,120 @@ func checkKeys(p perf.Params) (string, error) {
 // newWrite builds a write task from a planner that returns the transaction
 // body, the execution's digest and whether to abandon the transaction.
 // nodes is the number of nodes one committed execution creates.
+//
+// The timed Do is the versioned write alone: SetupWorker reads the failure
+// property and plans the execution (its key, value, body and digest), Do runs
+// the transaction, Verify returns the planned digest, and Teardown adds the
+// outcome Do recorded on the task instance to the run's counters.
 func (f *family) newWrite(nodes int64, plan func(*state, perf.Worker, int, string) (func(lpg.WriteView[string, float64]) error, uint64, bool, error)) func(perf.Params) (perf.Task, error) {
 	return func(p perf.Params) (perf.Task, error) {
 		keys, err := checkKeys(p)
 		if err != nil {
 			return nil, err
 		}
-		var s *state
-		var sess *lpg.Session[string, float64]
-		return &task{
-			setup: func(_ context.Context, rc *perf.RunContext) (err error) {
-				s, sess, err = f.session(rc, s, sess)
-				return err
-			},
-			do: func(ctx context.Context, rc *perf.RunContext, w perf.Worker) (perf.Result, error) {
-				if err := injected(rc); err != nil {
-					return perf.Result{}, err
-				}
-				body, digest, abandon, err := plan(s, w, rc.Round(), keys)
-				if err != nil {
-					return perf.Result{}, err
-				}
-				if err := s.write(ctx, sess, keys, abandon, body); err != nil {
-					return perf.Result{}, err
-				}
-				if nodes != 0 && !abandon {
-					s.created.Add(nodes)
-				}
-				return perf.Result{Count: 1, Digest: digest}, nil
-			},
-		}, nil
+		w := &writeTask{f: f, keys: keys, nodes: nodes, plan: plan, inject: true}
+		return &task{setupWorker: w.setupWorker, do: w.do, verify: w.verify, teardown: w.teardown}, nil
 	}
+}
+
+// writeTask is one worker's write task instance: the planned execution and
+// the outcome of its transaction. Not shared between goroutines (perf.Task).
+type writeTask struct {
+	f      *family
+	keys   string
+	nodes  int64
+	plan   func(*state, perf.Worker, int, string) (func(lpg.WriteView[string, float64]) error, uint64, bool, error)
+	after  func(*state) // run in Teardown after a successful execution; nil: none
+	inject bool         // the task fails with ErrInjected in round lpgmvcc.fail.round
+
+	s    *state
+	sess *lpg.Session[string, float64]
+
+	fail    bool // the round is lpgmvcc.fail.round
+	body    func(lpg.WriteView[string, float64]) error
+	digest  uint64
+	abandon bool
+	o       txOutcome
+	tx      func(lpg.WriteTx) error
+	g       *lpg.Graph[string, float64] // the graph tx writes through
+}
+
+func (t *writeTask) setupWorker(_ context.Context, rc *perf.RunContext, w perf.Worker) error {
+	s, sess, err := t.f.session(rc, t.s, t.sess)
+	if err != nil {
+		return err
+	}
+	fail := false
+	if t.inject {
+		switch err := injected(rc); {
+		case errors.Is(err, ErrInjected):
+			fail = true
+		case err != nil:
+			return err
+		}
+	}
+	return t.prepare(s, sess, w, rc.Round(), fail)
+}
+
+// prepare plans worker w's execution in round against s through sess: its
+// body, digest and abandon flag, and the transaction function Do runs. fail
+// makes Do return ErrInjected instead.
+func (t *writeTask) prepare(s *state, sess *lpg.Session[string, float64], w perf.Worker, round int, fail bool) error {
+	t.s, t.sess, t.fail, t.o = s, sess, fail, txOutcome{}
+	var err error
+	if t.body, t.digest, t.abandon, err = t.plan(s, w, round, t.keys); err != nil {
+		return err
+	}
+	if t.g != s.g {
+		t.g = s.g
+		t.tx = func(tx lpg.WriteTx) error {
+			t.o.ran = true
+			t.o.ferr = t.body(t.g.Writer(tx))
+			if t.o.ferr == nil {
+				t.o.ferr = tx.Err()
+			}
+			if t.o.ferr != nil || t.abandon {
+				tx.Abandon()
+				return t.o.ferr
+			}
+			n, ok := tx.Versions()
+			t.o.committed = ok && n > 0
+			return nil
+		}
+	}
+	return nil
+}
+
+func (t *writeTask) do(ctx context.Context, _ *perf.RunContext, _ perf.Worker) (perf.Result, error) {
+	if t.fail {
+		return perf.Result{}, ErrInjected
+	}
+	if err := t.sess.ApplyVersionedCtx(ctx, t.tx); err != nil {
+		return perf.Result{}, classify(t.keys, err)
+	}
+	return perf.Result{Count: 1}, nil
+}
+
+func (t *writeTask) verify(context.Context, *perf.RunContext, perf.Worker, perf.Result) (uint64, error) {
+	return t.digest, nil
+}
+
+// teardown accounts the execution's outcome. res.Count is 1 exactly when Do
+// succeeded: the engine passes Do's own Result, before any "-" zeroing.
+func (t *writeTask) teardown(_ context.Context, _ *perf.RunContext, res perf.Result) error {
+	if t.fail {
+		return nil
+	}
+	t.s.account(&t.o, t.abandon)
+	if res.Count == 1 {
+		if t.nodes != 0 && !t.abandon {
+			t.s.created.Add(t.nodes)
+		}
+		if t.after != nil {
+			t.after(t.s)
+		}
+	}
+	return nil
 }
 
 // nodeCreate creates a node whose key is unique to (round, worker, width,
@@ -568,27 +716,34 @@ func (f *family) newPropGet(p perf.Params) (perf.Task, error) {
 	}
 	var s *state
 	var sess *lpg.Session[string, float64]
+	var k string
+	var v lpg.PropertyValue
+	var ok bool
 	return &task{
-		setup: func(_ context.Context, rc *perf.RunContext) (err error) {
-			s, sess, err = f.session(rc, s, sess)
+		// SetupWorker picks the node; Do is the snapshot read alone; Verify
+		// checks and digests the value read.
+		setupWorker: func(_ context.Context, rc *perf.RunContext, w perf.Worker) (err error) {
+			if s, sess, err = f.session(rc, s, sess); err != nil {
+				return err
+			}
+			k, err = s.node(keys, w, w.Iter)
 			return err
 		},
-		do: func(ctx context.Context, _ *perf.RunContext, w perf.Worker) (perf.Result, error) {
-			k, err := s.node(keys, w, w.Iter)
-			if err != nil {
-				return perf.Result{}, err
-			}
+		do: func(ctx context.Context, _ *perf.RunContext, _ perf.Worker) (perf.Result, error) {
 			snap, err := sess.BeginReadCtx(ctx)
 			if err != nil {
 				return perf.Result{}, err
 			}
-			v, ok := s.g.GetNodePropertyAsOf(k, propV, snap)
+			v, ok = s.g.GetNodePropertyAsOf(k, propV, snap)
 			s.g.EndRead(snap)
+			return perf.Result{Count: 1}, nil
+		},
+		verify: func(context.Context, *perf.RunContext, perf.Worker, perf.Result) (uint64, error) {
 			x, isInt := v.Int64()
 			if !ok || !isInt {
-				return perf.Result{}, fmt.Errorf("%w: %s has no integer %s", ErrVerify, k, propV)
+				return 0, fmt.Errorf("%w: %s has no integer %s", ErrVerify, k, propV)
 			}
-			return perf.Result{Count: 1, Digest: mix(strHash(k) ^ uint64(x))}, nil //nolint:gosec // G115: bit pattern
+			return mix(strHash(k) ^ uint64(x)), nil //nolint:gosec // G115: bit pattern
 		},
 	}, nil
 }
@@ -618,27 +773,23 @@ func (f *family) newChurn(p perf.Params) (perf.Task, error) {
 	if err != nil {
 		return nil, err
 	}
-	var s *state
-	var sess *lpg.Session[string, float64]
-	return &task{
-		setup: func(_ context.Context, rc *perf.RunContext) (err error) {
-			if s, sess, err = f.session(rc, s, sess); err != nil {
-				return err
+	// The write runs through writeTask, so its key, value and body are
+	// planned before the clock starts; the churn counter, which
+	// SnapshotCheck waits on, advances in Teardown after each commit.
+	var k string
+	var v int64
+	body := func(wv lpg.WriteView[string, float64]) error {
+		return wv.SetNodeProperty(k, propV, lpg.Int64Value(v))
+	}
+	w := &writeTask{f: f, keys: keysHot, after: func(s *state) { s.churn.Add(1) },
+		plan: func(s *state, w perf.Worker, _ int, _ string) (func(lpg.WriteView[string, float64]) error, uint64, bool, error) {
+			if err := s.checkN(n); err != nil {
+				return nil, 0, false, err
 			}
-			return s.checkN(n)
-		},
-		do: func(ctx context.Context, _ *perf.RunContext, w perf.Worker) (perf.Result, error) {
-			k := s.keys[w.Iter%int64(n)]
-			v := 1<<57 | s.churn.Load()<<1 | 1
-			if err := s.write(ctx, sess, keysHot, false, func(wv lpg.WriteView[string, float64]) error {
-				return wv.SetNodeProperty(k, propV, lpg.Int64Value(v))
-			}); err != nil {
-				return perf.Result{}, err
-			}
-			s.churn.Add(1)
-			return perf.Result{Count: 1}, nil
-		},
-	}, nil
+			k, v = s.keys[w.Iter%int64(n)], 1<<57|s.churn.Load()<<1|1
+			return body, 0, false, nil
+		}}
+	return &task{setupWorker: w.setupWorker, do: w.do, teardown: w.teardown}, nil
 }
 
 // newPin opens the plain snapshot later SnapshotRead(pinned: true) and
@@ -681,30 +832,46 @@ func (f *family) newSnapshotRead(p perf.Params) (perf.Task, error) {
 		return nil, err
 	}
 	var s *state
+	var snap *lpg.Snapshot // the pinned snapshot (pinned: true)
+	var want uint64
+	vals := make([]lpg.PropertyValue, n)
+	oks := make([]bool, n)
 	return &task{
+		// SetupWorker fetches the pinned snapshot; Do reads the n values,
+		// keeping them; Verify digests them and, pinned, checks the digest
+		// against the pin's.
 		setup: func(_ context.Context, rc *perf.RunContext) (err error) {
 			if s, err = f.get(rc); err != nil {
 				return err
 			}
-			return s.checkN(n)
-		},
-		do: func(context.Context, *perf.RunContext, perf.Worker) (perf.Result, error) {
-			if !pinned {
-				snap := s.g.BeginRead()
-				d := s.scan(n, snap)
-				s.g.EndRead(snap)
-				return perf.Result{Count: int64(n), Digest: d}, nil
+			if err := s.checkN(n); err != nil || !pinned {
+				return err
 			}
 			s.mu.Lock()
-			snap, want, pn := s.pin, s.pinDigest, s.pinN
+			pn := s.pinN
+			snap, want = s.pin, s.pinDigest
 			s.mu.Unlock()
 			if snap == nil || pn != n {
-				return perf.Result{}, fmt.Errorf("lpgmvcc: SnapshotRead(pinned: true, n: %d) needs SnapshotPin(n: %d) first", n, n)
+				return fmt.Errorf("lpgmvcc: SnapshotRead(pinned: true, n: %d) needs SnapshotPin(n: %d) first", n, n)
 			}
-			if d := s.scan(n, snap); d != want {
-				return perf.Result{}, fmt.Errorf("%w: pinned snapshot read %016x, pinned at %016x", ErrVerify, d, want)
+			return nil
+		},
+		do: func(context.Context, *perf.RunContext, perf.Worker) (perf.Result, error) {
+			if pinned {
+				s.read(vals, oks, snap)
+				return perf.Result{Count: int64(n)}, nil
 			}
-			return perf.Result{Count: int64(n), Digest: want}, nil
+			fresh := s.g.BeginRead()
+			s.read(vals, oks, fresh)
+			s.g.EndRead(fresh)
+			return perf.Result{Count: int64(n)}, nil
+		},
+		verify: func(context.Context, *perf.RunContext, perf.Worker, perf.Result) (uint64, error) {
+			d := digestValues(vals, oks)
+			if pinned && d != want {
+				return 0, fmt.Errorf("%w: pinned snapshot read %016x, pinned at %016x", ErrVerify, d, want)
+			}
+			return d, nil
 		},
 	}, nil
 }

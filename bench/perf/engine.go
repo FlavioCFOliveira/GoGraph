@@ -802,7 +802,16 @@ func (r *run) execTask(ctx context.Context, n *node, w *worker, record bool, not
 		if !post.exact {
 			w.taint++ // Verify may allocate
 		}
-		d, err := v.Verify(ctx, r.rc, id, res)
+		var d uint64
+		var err error
+		if cv, ok := v.(CountingVerifier); ok {
+			var c int64
+			if c, d, err = cv.VerifyCount(ctx, r.rc, id, res); err == nil {
+				o.count, res.Count = c, c
+			}
+		} else {
+			d, err = v.Verify(ctx, r.rc, id, res)
+		}
 		if err != nil {
 			return outcome{}, r.taskErr(n, w, "verify", errors.Join(err, s.t.Teardown(ctx, r.rc, res)))
 		}

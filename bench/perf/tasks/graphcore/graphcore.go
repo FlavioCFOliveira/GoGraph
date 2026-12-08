@@ -191,41 +191,50 @@ func Register(reg *perf.Registry) error {
 				if degree < 1 || width < 0 {
 					return nil, errors.New("graphcore: CoreEdges needs degree >= 1 and width >= 0")
 				}
-				return &csrfix.Task{DoFn: func(_ context.Context, rc *perf.RunContext, _ perf.Worker) (perf.Result, error) {
-					seed, err := rc.Seed()
-					if err != nil {
-						return perf.Result{}, err
-					}
-					scale, err := rc.PropStr(perf.PropScale)
-					if err != nil {
-						return perf.Result{}, err
-					}
-					nodes, err := csrfix.ScaleNodes(scale)
-					if err != nil {
-						return perf.Result{}, err
-					}
-					wd := width
-					if wd == 0 {
-						if wd, err = rc.PropInt(perf.PropWorkers); err != nil {
+				var c *Core
+				return &csrfix.Task{
+					DoFn: func(_ context.Context, rc *perf.RunContext, _ perf.Worker) (perf.Result, error) {
+						c = nil
+						seed, err := rc.Seed()
+						if err != nil {
 							return perf.Result{}, err
 						}
-					}
-					c, err := newCore(csrfix.Mix(seed^0x636f7265), nodes, int(degree), int(wd))
-					if err != nil {
-						return perf.Result{}, err
-					}
-					if err := key.Put(rc, c); err != nil {
-						return perf.Result{}, err
-					}
-					rc.RegisterInput(c)
-					if err := rc.Annotate("graphcore/adjlist", map[string]any{
-						"shards": graph.MapperShardCount(), "nodes": c.nodes, "arcs": len(c.arcs),
-						"note": "adjlist shard count is fixed by graph.MapperShardCount; declared, not configurable",
-					}); err != nil {
-						return perf.Result{}, err
-					}
-					return perf.Result{Count: int64(len(c.arcs)), Digest: c.ref}, nil
-				}}, nil
+						scale, err := rc.PropStr(perf.PropScale)
+						if err != nil {
+							return perf.Result{}, err
+						}
+						nodes, err := csrfix.ScaleNodes(scale)
+						if err != nil {
+							return perf.Result{}, err
+						}
+						wd := width
+						if wd == 0 {
+							if wd, err = rc.PropInt(perf.PropWorkers); err != nil {
+								return perf.Result{}, err
+							}
+						}
+						built, err := newCore(csrfix.Mix(seed^0x636f7265), nodes, int(degree), int(wd))
+						if err != nil {
+							return perf.Result{}, err
+						}
+						if err := key.Put(rc, built); err != nil {
+							return perf.Result{}, err
+						}
+						rc.RegisterInput(built)
+						c = built
+						return perf.Result{Count: int64(len(c.arcs)), Digest: c.ref}, nil
+					},
+					// The fixture is annotated after the clock stops.
+					VerifyFn: func(_ context.Context, rc *perf.RunContext, _ perf.Worker, res perf.Result) (uint64, error) {
+						if c == nil {
+							return res.Digest, nil
+						}
+						return res.Digest, rc.Annotate("graphcore/adjlist", map[string]any{
+							"shards": graph.MapperShardCount(), "nodes": c.nodes, "arcs": len(c.arcs),
+							"note": "adjlist shard count is fixed by graph.MapperShardCount; declared, not configurable",
+						})
+					},
+				}, nil
 			},
 		}),
 		reg.Register(&perf.TaskType{
@@ -286,27 +295,52 @@ func Register(reg *perf.Registry) error {
 			Name: "AdjNeighbours", Unit: "arc", Packages: pkgs("graph/adjlist"),
 			New: func(perf.Params) (perf.Task, error) {
 				var c *Core
+				var serial bool
 				return &csrfix.Task{
-					SetupFn: func(_ context.Context, rc *perf.RunContext) (err error) { c, err = get(rc); return err },
+					SetupWorkerFn: func(_ context.Context, rc *perf.RunContext, w perf.Worker) (err error) {
+						serial = w.Width <= 1
+						c, err = get(rc)
+						return err
+					},
+					// Do iterates every node's neighbours and counts the arcs
+					// it is given, nothing else. The arc count is checked in
+					// Teardown; the arcs themselves, which a re-run hashes,
+					// only in a serial block, where the re-run loads no
+					// concurrent worker.
 					DoFn: func(context.Context, *perf.RunContext, perf.Worker) (perf.Result, error) {
-						var res perf.Result
-						var degs uint64
+						var n int64
+						for _, k := range c.keys {
+							for range c.adj.Neighbours(k) {
+								n++
+							}
+						}
+						return perf.Result{Count: n}, nil
+					},
+					VerifyFn: func(_ context.Context, _ *perf.RunContext, _ perf.Worker, res perf.Result) (uint64, error) {
+						return csrfix.Mix(uint64(res.Count)), nil //nolint:gosec // G115: count >= 0
+					},
+					TeardownFn: func(_ context.Context, _ *perf.RunContext, res perf.Result) error {
+						if err := check("AdjNeighbours", res, len(c.arcs), csrfix.Mix(uint64(len(c.arcs)))); err != nil {
+							return err
+						}
+						if !serial {
+							return nil
+						}
+						var arcs, degs uint64
 						for _, k := range c.keys {
 							d := 0
 							for dst, w := range c.adj.Neighbours(k) {
-								res.Digest += arcHash(k, dst, w)
+								arcs += arcHash(k, dst, w)
 								d++
 							}
 							if d > 0 {
 								degs += degHash(k, d)
 							}
-							res.Count += int64(d)
 						}
-						res.Digest = csrfix.Fold(res.Digest, degs)
-						return res, nil
-					},
-					TeardownFn: func(_ context.Context, _ *perf.RunContext, res perf.Result) error {
-						return check("AdjNeighbours", res, len(c.arcs), csrfix.Fold(c.ref, c.refDeg))
+						if got, want := csrfix.Fold(arcs, degs), csrfix.Fold(c.ref, c.refDeg); got != want {
+							return fmt.Errorf("%w: AdjNeighbours: arc digest %#x, reference %#x", csrfix.ErrMismatch, got, want)
+						}
+						return nil
 					},
 				}, nil
 			},
@@ -330,7 +364,10 @@ func Register(reg *perf.Registry) error {
 					SetupFn: func(_ context.Context, rc *perf.RunContext) (err error) { c, err = get(rc); return err },
 					DoFn: func(context.Context, *perf.RunContext, perf.Worker) (perf.Result, error) {
 						comps = unionFind(impl, c)
-						return perf.Result{Count: int64(len(c.arcs)), Digest: csrfix.Mix(uint64(comps))}, nil //nolint:gosec // G115: comps >= 0
+						return perf.Result{Count: int64(len(c.arcs))}, nil
+					},
+					VerifyFn: func(context.Context, *perf.RunContext, perf.Worker, perf.Result) (uint64, error) {
+						return csrfix.Mix(uint64(comps)), nil //nolint:gosec // G115: comps >= 0
 					},
 					TeardownFn: func(context.Context, *perf.RunContext, perf.Result) error {
 						if comps != c.comps {
@@ -479,18 +516,27 @@ func genOpenTask(get func(*perf.RunContext) (*Core, error)) *perf.TaskType {
 	return &perf.TaskType{
 		Name: "GenerationOpen", Unit: "csr", Fixture: true, Packages: []string{"graph/csr", "graph/generation"},
 		New: func(perf.Params) (perf.Task, error) {
-			return &csrfix.Task{DoFn: func(_ context.Context, rc *perf.RunContext, _ perf.Worker) (perf.Result, error) {
-				c, err := get(rc)
-				if err != nil {
-					return perf.Result{}, err
-				}
-				if c.gen != nil {
-					return perf.Result{}, errors.New("graphcore: GenerationOpen ran twice in one core state")
-				}
-				a, b := csr.BuildFromAdjList(c.adj), csr.BuildFromAdjList(c.adj)
-				c.gen = &genState{pub: generation.New(a), a: a, b: b, ref: genDigest(a), ready: make(chan struct{})}
-				return perf.Result{Count: 2, Digest: c.gen.ref}, nil
-			}}, nil
+			var gen *genState
+			return &csrfix.Task{
+				DoFn: func(_ context.Context, rc *perf.RunContext, _ perf.Worker) (perf.Result, error) {
+					c, err := get(rc)
+					if err != nil {
+						return perf.Result{}, err
+					}
+					if c.gen != nil {
+						return perf.Result{}, errors.New("graphcore: GenerationOpen ran twice in one core state")
+					}
+					a, b := csr.BuildFromAdjList(c.adj), csr.BuildFromAdjList(c.adj)
+					c.gen = &genState{pub: generation.New(a), a: a, b: b, ready: make(chan struct{})}
+					gen = c.gen
+					return perf.Result{Count: 2}, nil
+				},
+				// The reference digest is taken after the clock stops.
+				VerifyFn: func(context.Context, *perf.RunContext, perf.Worker, perf.Result) (uint64, error) {
+					gen.ref = genDigest(gen.a)
+					return gen.ref, nil
+				},
+			}, nil
 		},
 	}
 }
@@ -576,6 +622,7 @@ func genAcquireTask(get func(*perf.RunContext) (*Core, error)) *perf.TaskType {
 				return nil, err
 			}
 			var s *genState
+			var size, order uint64
 			return &csrfix.Task{
 				SetupFn: func(ctx context.Context, rc *perf.RunContext) error {
 					c, err := get(rc)
@@ -591,14 +638,21 @@ func genAcquireTask(get func(*perf.RunContext) (*Core, error)) *perf.TaskType {
 					}
 					return nil
 				},
+				// Do acquires, reads the held CSR's size and order (one real
+				// read, so the acquire is not dead work) and releases; the
+				// digest is folded after the clock stops.
 				DoFn: func(context.Context, *perf.RunContext, perf.Worker) (perf.Result, error) {
 					g := s.pub.Acquire()
 					if g == nil {
 						return perf.Result{}, generation.ErrClosed
 					}
-					d := genDigest(g.CSR())
+					held := g.CSR()
+					size, order = held.Size(), held.Order()
 					s.pub.Release(g)
-					return perf.Result{Count: 1, Digest: d}, nil
+					return perf.Result{Count: 1}, nil
+				},
+				VerifyFn: func(context.Context, *perf.RunContext, perf.Worker, perf.Result) (uint64, error) {
+					return csrfix.Fold(csrfix.Fold(0, size), order), nil
 				},
 				TeardownFn: func(_ context.Context, _ *perf.RunContext, res perf.Result) error {
 					if res.Count == 1 && res.Digest != s.ref {

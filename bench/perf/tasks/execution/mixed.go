@@ -12,6 +12,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/store"
 )
 
 // Defaults of the mixed read-write load test (rmp #3256).
@@ -164,45 +165,66 @@ func registerMixed(reg *perf.Registry, k keys) error {
 		if blocks < 1 {
 			return nil, fmt.Errorf("%w: CypherMixedEngine blocks %d", perf.ErrInvalidValue, blocks)
 		}
-		return &task{do: func(_ context.Context, rc *perf.RunContext, _ perf.Worker) (perf.Result, error) {
-			db, ok := k.store.Store.Get(rc)
-			if !ok {
-				return perf.Result{}, fmt.Errorf("%w: CypherMixedEngine needs StoreDB first", durability.ErrNoState)
-			}
-			o := db.Opened()
-			if o == nil {
-				return perf.Result{}, fmt.Errorf("%w: the StoreDB store is closed", durability.ErrNoState)
-			}
-			seed, err := rc.Seed()
-			if err != nil {
-				return perf.Result{}, err
-			}
-			qs, err := loadQueries(dir, files)
-			if err != nil {
-				return perf.Result{}, err
-			}
-			params, err := paramTuples(seed, int64(db.Spec().Nodes), mixedParamPool)
-			if err != nil {
-				return perf.Result{}, err
-			}
-			s := &mixedState{
-				eng: cypher.NewEngineWithOptions(o.Graph(), cypher.EngineOptions{Store: o.Store()}),
-				g:   o.Graph(), scope: db.Spec().Key(), queries: qs, params: params, seed: seed, blocks: blocks,
-			}
-			for _, t := range params {
-				s.bound = append(s.bound, readParams(t))
-			}
-			if gpath != "" {
-				if s.golden, err = readGolden(gpath); err != nil {
+		// Setup reads the query files, the parameter pool and the golden file
+		// and binds the parameters; Do builds the engine over the store and
+		// registers the state; Verify digests the scope after the clock stops.
+		var (
+			db     *durability.StoreDB
+			o      *store.Opened[string, float64]
+			seed   uint64
+			qs     []feed.Query
+			params [][]int64
+			bound  []map[string]expr.Value
+			gold   *goldenFile
+			scope  string
+		)
+		return &task{
+			setup: func(_ context.Context, rc *perf.RunContext) error {
+				var ok bool
+				if db, ok = k.store.Store.Get(rc); !ok {
+					return fmt.Errorf("%w: CypherMixedEngine needs StoreDB first", durability.ErrNoState)
+				}
+				if o = db.Opened(); o == nil {
+					return fmt.Errorf("%w: the StoreDB store is closed", durability.ErrNoState)
+				}
+				var err error
+				if seed, err = rc.Seed(); err != nil {
+					return err
+				}
+				if qs, err = loadQueries(dir, files); err != nil {
+					return err
+				}
+				if params, err = paramTuples(seed, int64(db.Spec().Nodes), mixedParamPool); err != nil {
+					return err
+				}
+				bound = make([]map[string]expr.Value, 0, len(params))
+				for _, t := range params {
+					bound = append(bound, readParams(t))
+				}
+				gold = nil
+				if gpath != "" {
+					if gold, err = readGolden(gpath); err != nil {
+						return err
+					}
+				}
+				scope = db.Spec().Key()
+				return nil
+			},
+			do: func(_ context.Context, rc *perf.RunContext, _ perf.Worker) (perf.Result, error) {
+				s := &mixedState{
+					eng: cypher.NewEngineWithOptions(o.Graph(), cypher.EngineOptions{Store: o.Store()}),
+					g:   o.Graph(), scope: scope, queries: qs, params: params, bound: bound, golden: gold, seed: seed, blocks: blocks,
+				}
+				if err := k.mixed.Put(rc, s); err != nil {
 					return perf.Result{}, err
 				}
-			}
-			if err := k.mixed.Put(rc, s); err != nil {
-				return perf.Result{}, err
-			}
-			db.AddExternal(s)
-			return perf.Result{Count: blocks, Digest: hashBytes([]byte(s.scope))}, nil
-		}}, nil
+				db.AddExternal(s)
+				return perf.Result{Count: blocks}, nil
+			},
+			verify: func(context.Context, *perf.RunContext, perf.Worker, perf.Result) (uint64, error) {
+				return hashBytes([]byte(scope)), nil
+			},
+		}, nil
 	}
 	newMixed := func(p perf.Params) (perf.Task, error) {
 		op, err1 := p.Str("op")
@@ -232,12 +254,22 @@ func registerMixed(reg *perf.Registry, k keys) error {
 			},
 		}
 		if op == "write" {
-			t.do = func(ctx context.Context, _ *perf.RunContext, w perf.Worker) (perf.Result, error) {
-				b := writeBlock(w)
-				if b >= s.blocks {
-					return perf.Result{}, perf.ErrExhausted
+			// SetupWorker picks and binds the execution's block; Do runs the
+			// write alone; Verify digests the block and Teardown enters an
+			// acknowledged write in the ledger, after the clock stops.
+			var b int64
+			setup := t.setup
+			t.setup, t.setupWorker = nil, func(ctx context.Context, rc *perf.RunContext, w perf.Worker) error {
+				if err := setup(ctx, rc); err != nil {
+					return err
+				}
+				if b = writeBlock(w); b >= s.blocks {
+					return perf.ErrExhausted
 				}
 				params["k"] = expr.IntegerValue(b)
+				return nil
+			}
+			t.do = func(ctx context.Context, _ *perf.RunContext, _ perf.Worker) (perf.Result, error) {
 				res, err := s.eng.RunInTx(ctx, mixedWrite, params)
 				if err != nil {
 					return perf.Result{}, err
@@ -248,9 +280,17 @@ func registerMixed(reg *perf.Registry, k keys) error {
 				if err := errors.Join(res.Err(), res.Close()); err != nil {
 					return perf.Result{}, err
 				}
-				s.acked.Add(1)
-				s.sumK.Add(uint64(b))                                     //nolint:gosec // G115: b is a block index, 0 <= b < blocks
-				return perf.Result{Count: 1, Digest: mix(uint64(b))}, nil //nolint:gosec // G115: as above
+				return perf.Result{Count: 1}, nil
+			}
+			t.verify = func(context.Context, *perf.RunContext, perf.Worker, perf.Result) (uint64, error) {
+				return mix(uint64(b)), nil //nolint:gosec // G115: b is a block index, 0 <= b < blocks
+			}
+			t.teardown = func(_ context.Context, _ *perf.RunContext, res perf.Result) error {
+				if res.Count == 1 {
+					s.acked.Add(1)
+					s.sumK.Add(uint64(b)) //nolint:gosec // G115: as above
+				}
+				return nil
 			}
 			return t, nil
 		}
@@ -279,13 +319,12 @@ func registerMixed(reg *perf.Registry, k keys) error {
 			if err := rows.drain(ctx, s.eng, q.Text, bound); err != nil {
 				return perf.Result{}, fmt.Errorf("execution: %s.cypher: %w", q.Name, err)
 			}
-			ran = true
 			return perf.Result{Count: 1}, nil
 		}
-		t.verify = func(_ context.Context, _ *perf.RunContext, _ perf.Worker, res perf.Result) (uint64, error) {
-			if !ran {
-				return res.Digest, nil
-			}
+		// The engine calls verify only after Do succeeded (no expected
+		// error): it marks the output for Teardown.
+		t.verify = func(context.Context, *perf.RunContext, perf.Worker, perf.Result) (uint64, error) {
+			ran = true
 			got = rows.digest(&r)
 			return mix(uint64(got.Rows)) ^ got.Digest, nil //nolint:gosec // G115: row count
 		}

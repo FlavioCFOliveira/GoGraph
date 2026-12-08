@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"strconv"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
@@ -80,9 +81,9 @@ const mixedLabelNodes = 2000
 // mixedOp is one cypher-mixed-rw operation, shared with its ceiling arm.
 // Output: a write is a create (see [cypherCreate]); a read is the open Result
 // of count(:N) ([cypherRows]), one row holding mixedLabelNodes.
-func mixedOp(ctx context.Context, eng *cypher.Engine, worker, iter int) (Out, error) {
+func mixedOp(ctx context.Context, eng *cypher.Engine, ps idParams, worker, iter int) (Out, error) {
 	if mixedIsWrite(worker, iter) {
-		return cypherCreate(ctx, eng, createID(worker, iter))
+		return cypherCreate(ctx, eng, ps, worker, createID(worker, iter))
 	}
 	return cypherRows(ctx, eng, "MATCH (n:N) RETURN count(n)")
 }
@@ -98,13 +99,24 @@ func checkMixed(worker, iter int, out Out) (uint64, error) {
 // lpgNeighboursNodes is the size of the lpg-neighbours-read graph.
 const lpgNeighboursNodes = 20000
 
+// lpgNeighbourIDs returns the node ids of the lpg-neighbours-read graph,
+// "n0" … "n<lpgNeighboursNodes-1>", built once by the fixture so the timed
+// operation formats none.
+func lpgNeighbourIDs() []string {
+	ids := make([]string, lpgNeighboursNodes)
+	for i := range ids {
+		ids[i] = "n" + strconv.Itoa(i)
+	}
+	return ids
+}
+
 // lpgNeighboursOp is one lpg-neighbours-read operation, shared with its
-// ceiling arm. Output: Out{Key: the node's "v" property, Val: out-degree |
-// label count << 16 | (first label is "N") << 32}.
-func lpgNeighboursOp(g *lpg.Graph[string, float64], worker, iter int) (Out, error) {
+// ceiling arm; ids is lpgNeighbourIDs(). Output: Out{Key: the node's "v"
+// property, Val: out-degree | label count << 16 | (first label is "N") << 32}.
+func lpgNeighboursOp(g *lpg.Graph[string, float64], ids []string, worker, iter int) (Out, error) {
 	// 7919 is prime and coprime with n, so successive iterations stride the
 	// whole node space instead of re-reading one cache-hot node.
-	id := fmt.Sprintf("n%d", (worker*7919+iter)%lpgNeighboursNodes)
+	id := ids[(worker*7919+iter)%lpgNeighboursNodes]
 	deg, ok := g.OutDegree(id)
 	if !ok {
 		return Out{}, fmt.Errorf("OutDegree(%s): node absent", id)
@@ -201,10 +213,11 @@ func coreWorkloads() []Workload {
 					return Fixture{}, err
 				}
 				eng := cypher.NewEngine(g)
+				ps := newIDParams()
 				op := func(ctx context.Context, worker, iter int) (Out, error) {
 					// Disjoint key spaces: this measures the mechanism, not
 					// data conflicts between writers.
-					return cypherCreate(ctx, eng, createID(worker, iter))
+					return cypherCreate(ctx, eng, ps, worker, createID(worker, iter))
 				}
 				return Fixture{Op: op, Check: checkCreate, Teardown: noTeardown}, nil
 			},
@@ -232,8 +245,9 @@ func coreWorkloads() []Workload {
 				})
 				db := store.New(wr, store.WithQuiesce(st.RunUnderCommitLock))
 				eng := cypher.NewEngineWithStore(st)
+				ps := newIDParams()
 				op := func(ctx context.Context, worker, iter int) (Out, error) {
-					return cypherCreate(ctx, eng, createID(worker, iter))
+					return cypherCreate(ctx, eng, ps, worker, createID(worker, iter))
 				}
 				return Fixture{Op: op, Check: checkCreate, Teardown: db.Close}, nil
 			},
@@ -258,8 +272,9 @@ func coreWorkloads() []Workload {
 					return Fixture{}, err
 				}
 				eng := cypher.NewEngine(g)
+				ps := newIDParams()
 				op := func(ctx context.Context, worker, iter int) (Out, error) {
-					return mixedOp(ctx, eng, worker, iter)
+					return mixedOp(ctx, eng, ps, worker, iter)
 				}
 				return Fixture{Op: op, Check: checkMixed, Teardown: noTeardown}, nil
 			},
@@ -277,8 +292,9 @@ func coreWorkloads() []Workload {
 				if err != nil {
 					return Fixture{}, err
 				}
+				ids := lpgNeighbourIDs()
 				op := func(_ context.Context, worker, iter int) (Out, error) {
-					return lpgNeighboursOp(g, worker, iter)
+					return lpgNeighboursOp(g, ids, worker, iter)
 				}
 				return Fixture{Op: op, Check: checkLPGNeighbours, Teardown: noTeardown}, nil
 			},

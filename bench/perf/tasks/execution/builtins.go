@@ -146,7 +146,10 @@ func (s *engineState) fluentExpected(ctx context.Context, shape, text string) (g
 // execution, so no execution pays a parse and plan that another is spared
 // (rmp #3277, R2). A cold compile is what CypherQueryCold and the front-end
 // family's PrepareCold measure.
-func planTask(k keys, stage string, render func(context.Context, *cypher.Engine, string, map[string]expr.Value) (string, error)) func(perf.Params) (perf.Task, error) {
+//
+// post, when non-nil, normalises the rendering after the clock stops (for
+// example by stripping the timings of a profile), before it is digested.
+func planTask(k keys, stage string, render func(context.Context, *cypher.Engine, string, map[string]expr.Value) (string, error), post func(string) string) func(perf.Params) (perf.Task, error) {
 	return func(p perf.Params) (perf.Task, error) {
 		gpath, err := p.Str("golden")
 		if err != nil {
@@ -187,12 +190,14 @@ func planTask(k keys, stage string, render func(context.Context, *cypher.Engine,
 				if text, err = render(ctx, s.eng, q.Text, params); err != nil {
 					return perf.Result{}, fmt.Errorf("execution: %s.cypher: %w", q.Name, err)
 				}
-				ran = true
 				return perf.Result{Count: 1}, nil
 			},
-			verify: func(_ context.Context, _ *perf.RunContext, _ perf.Worker, res perf.Result) (uint64, error) {
-				if !ran {
-					return res.Digest, nil
+			// The engine calls verify only after Do succeeded (the task type
+			// declares no expected error): it marks the output for Teardown.
+			verify: func(context.Context, *perf.RunContext, perf.Worker, perf.Result) (uint64, error) {
+				ran = true
+				if post != nil {
+					text = post(text)
 				}
 				return hashBytes([]byte(text)), nil
 			},
@@ -241,13 +246,12 @@ func checkedRows(k keys, gpath, what string,
 			if err := rows.drain(ctx, s.eng, text, params); err != nil {
 				return perf.Result{}, fmt.Errorf("execution: %s %s: %w", what, name, err)
 			}
-			ran = true
 			return perf.Result{Count: rows.rows}, nil
 		},
-		verify: func(_ context.Context, _ *perf.RunContext, _ perf.Worker, res perf.Result) (uint64, error) {
-			if !ran {
-				return res.Digest, nil
-			}
+		// The engine calls verify only after Do succeeded (the task types
+		// declare no expected error): it marks the output for Teardown.
+		verify: func(context.Context, *perf.RunContext, perf.Worker, perf.Result) (uint64, error) {
+			ran = true
 			return rows.digest(&r).Digest, nil
 		},
 		teardown: func(_ context.Context, _ *perf.RunContext, res perf.Result) error {
@@ -268,15 +272,14 @@ func registerBuiltins(reg *perf.Registry, k keys) error {
 			Params: []perf.ParamSpec{goldenParam},
 			New: planTask(k, "explain", func(_ context.Context, e *cypher.Engine, q string, p map[string]expr.Value) (string, error) {
 				return e.ExplainLogical(q, p)
-			}),
+			}, nil),
 		}),
 		reg.Register(&perf.TaskType{
 			Name: "CypherProfile", Unit: "plan", Packages: []string{"cypher", "cypher/exec"},
 			Params: []perf.ParamSpec{goldenParam},
 			New: planTask(k, "profile", func(ctx context.Context, e *cypher.Engine, q string, p map[string]expr.Value) (string, error) {
-				s, err := e.Profile(ctx, q, p)
-				return stripTimes(s), err
-			}),
+				return e.Profile(ctx, q, p)
+			}, stripTimes),
 		}),
 		reg.Register(withCheck(&perf.TaskType{
 			Name: "CypherFunction", Unit: "rows", Packages: []string{"cypher", "cypher/funcs"},
@@ -368,13 +371,12 @@ func registerBuiltins(reg *perf.Registry, k keys) error {
 						for id := range fe.Match().Vertex(preds...).NodeIDs() {
 							ids = append(ids, uint64(id))
 						}
-						ran = true
 						return perf.Result{Count: int64(len(ids))}, nil
 					},
-					verify: func(_ context.Context, _ *perf.RunContext, _ perf.Worker, res perf.Result) (uint64, error) {
-						if !ran {
-							return res.Digest, nil
-						}
+					// The engine calls verify only after Do succeeded (no
+					// expected error): it marks the output for Teardown.
+					verify: func(context.Context, *perf.RunContext, perf.Worker, perf.Result) (uint64, error) {
+						ran = true
 						var d uint64
 						for _, id := range ids {
 							r.buf = append(r.buf[:0], '|')

@@ -217,7 +217,7 @@ func TestChecksRejectCorruptedValues(t *testing.T) {
 			}
 		}
 		// One emission the Checks never saw: the counter no longer matches.
-		metricsOp("", 0, 1)
+		metricsOp(newMetricNames(""), 0, 1)
 		if err := fx.Final(); !errors.Is(err, ErrOutput) {
 			t.Fatalf("Final accepted an unaccounted emission: %v", err)
 		}

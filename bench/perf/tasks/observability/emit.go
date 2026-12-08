@@ -56,41 +56,50 @@ func (s *emitState) Erase() error { return os.RemoveAll(s.dir) }
 // backend straight after, so the operations emit to the backend the run
 // header names.
 func newEmitFixtureTask(k keys) perf.Task {
-	return &task{do: func(_ context.Context, rc *perf.RunContext, _ perf.Worker) (perf.Result, error) {
-		b, err := k.state(rc)
-		if err != nil {
-			return perf.Result{}, err
-		}
-		w, err := observatory.Lookup(emitWorkload)
-		if err != nil {
-			return perf.Result{}, err
-		}
-		dataDir, err := rc.PropStr(fixture.PropDataDir)
-		if err != nil {
-			return perf.Result{}, err
-		}
-		if dataDir == "" {
-			return perf.Result{}, fixture.ErrNoDataDir
-		}
-		proc := fixture.ProcDir(dataDir)
-		if err := os.MkdirAll(proc, 0o750); err != nil {
-			return perf.Result{}, err
-		}
-		dir, err := os.MkdirTemp(proc, "observability-"+emitWorkload+"-")
-		if err != nil {
-			return perf.Result{}, err
-		}
-		fx, err := w.Setup(dir)
-		b.install()
-		if err != nil {
-			return perf.Result{}, errors.Join(fmt.Errorf("observability: %s setup: %w", emitWorkload, err), os.RemoveAll(dir))
-		}
-		s := &emitState{op: fx.Op, check: fx.Check, teardown: fx.Teardown, backend: b, dir: dir}
-		if err := k.emit.Put(rc, s); err != nil {
-			return perf.Result{}, errors.Join(err, s.Close(), s.Erase())
-		}
-		return perf.Result{Count: 1}, nil
-	}}
+	// Setup resolves the backend and the workload and creates the private
+	// directory; Do runs the workload's Setup, re-installs the backend and
+	// registers the state.
+	var (
+		b   *backendState
+		w   contention.Workload
+		dir string
+	)
+	return &task{
+		setup: func(_ context.Context, rc *perf.RunContext) error {
+			var err error
+			if b, err = k.state(rc); err != nil {
+				return err
+			}
+			if w, err = observatory.Lookup(emitWorkload); err != nil {
+				return err
+			}
+			dataDir, err := rc.PropStr(fixture.PropDataDir)
+			if err != nil {
+				return err
+			}
+			if dataDir == "" {
+				return fixture.ErrNoDataDir
+			}
+			proc := fixture.ProcDir(dataDir)
+			if err := os.MkdirAll(proc, 0o750); err != nil {
+				return err
+			}
+			dir, err = os.MkdirTemp(proc, "observability-"+emitWorkload+"-")
+			return err
+		},
+		do: func(_ context.Context, rc *perf.RunContext, _ perf.Worker) (perf.Result, error) {
+			fx, err := w.Setup(dir)
+			b.install()
+			if err != nil {
+				return perf.Result{}, errors.Join(fmt.Errorf("observability: %s setup: %w", emitWorkload, err), os.RemoveAll(dir))
+			}
+			s := &emitState{op: fx.Op, check: fx.Check, teardown: fx.Teardown, backend: b, dir: dir}
+			if err := k.emit.Put(rc, s); err != nil {
+				return perf.Result{}, errors.Join(err, s.Close(), s.Erase())
+			}
+			return perf.Result{Count: 1}, nil
+		},
+	}
 }
 
 // emitOpTask is MetricsEmitOp: one metrics-emit operation with the

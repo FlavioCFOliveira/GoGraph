@@ -209,11 +209,15 @@ func (f *Fixture) Close() error {
 // Erase deletes the workload's private directory; call it after Close.
 func (f *Fixture) Erase() error { return os.RemoveAll(f.dir) }
 
-// task adapts closures to perf.Task.
+// task adapts closures to perf.Task and perf.Verifier; nil setup and verify
+// do nothing (verify keeps Do's digest).
 type task struct {
-	setup func(context.Context, *perf.RunContext) error
-	do    func(context.Context, *perf.RunContext, perf.Worker) (perf.Result, error)
+	setup  func(context.Context, *perf.RunContext) error
+	do     func(context.Context, *perf.RunContext, perf.Worker) (perf.Result, error)
+	verify func(context.Context, *perf.RunContext, perf.Worker, perf.Result) (uint64, error)
 }
+
+var _ perf.Verifier = (*task)(nil)
 
 func (t *task) Setup(ctx context.Context, rc *perf.RunContext) error {
 	if t.setup == nil {
@@ -224,6 +228,14 @@ func (t *task) Setup(ctx context.Context, rc *perf.RunContext) error {
 
 func (t *task) Do(ctx context.Context, rc *perf.RunContext, w perf.Worker) (perf.Result, error) {
 	return t.do(ctx, rc, w)
+}
+
+// Verify implements perf.Verifier: verify, else Do's digest unchanged.
+func (t *task) Verify(ctx context.Context, rc *perf.RunContext, w perf.Worker, res perf.Result) (uint64, error) {
+	if t.verify == nil {
+		return res.Digest, nil
+	}
+	return t.verify(ctx, rc, w, res)
 }
 
 func (t *task) Teardown(context.Context, *perf.RunContext, perf.Result) error { return nil }
@@ -326,32 +338,41 @@ func RegisterWith(reg *perf.Registry, key perf.StateKey[*Fixture]) error {
 				if err != nil {
 					return nil, err
 				}
-				return &task{do: func(_ context.Context, rc *perf.RunContext, _ perf.Worker) (perf.Result, error) {
-					dataDir, err := rc.PropStr(fixture.PropDataDir)
-					if err != nil {
-						return perf.Result{}, err
-					}
-					if dataDir == "" {
-						return perf.Result{}, fixture.ErrNoDataDir
-					}
-					proc := fixture.ProcDir(dataDir)
-					if err := os.MkdirAll(proc, 0o750); err != nil {
-						return perf.Result{}, err
-					}
-					dir, err := os.MkdirTemp(proc, "contention-"+w.Name+"-")
-					if err != nil {
-						return perf.Result{}, err
-					}
-					fx, err := w.Setup(dir)
-					if err != nil {
-						return perf.Result{}, errors.Join(fmt.Errorf("observatory: %s setup: %w", w.Name, err), os.RemoveAll(dir))
-					}
-					f := &Fixture{name: w.Name, fx: fx, dir: dir}
-					if err := key.Put(rc, f); err != nil {
-						return perf.Result{}, errors.Join(err, f.Close(), f.Erase())
-					}
-					return perf.Result{Count: 1}, rc.Annotate("observatory.surface."+w.Name, w.Surface)
-				}}, nil
+				// Setup creates the workload's private directory; Do runs the
+				// workload's Setup and registers the fixture; verify annotates
+				// the surface after the clock stops.
+				var dir string
+				return &task{
+					setup: func(_ context.Context, rc *perf.RunContext) error {
+						dataDir, err := rc.PropStr(fixture.PropDataDir)
+						if err != nil {
+							return err
+						}
+						if dataDir == "" {
+							return fixture.ErrNoDataDir
+						}
+						proc := fixture.ProcDir(dataDir)
+						if err := os.MkdirAll(proc, 0o750); err != nil {
+							return err
+						}
+						dir, err = os.MkdirTemp(proc, "contention-"+w.Name+"-")
+						return err
+					},
+					do: func(_ context.Context, rc *perf.RunContext, _ perf.Worker) (perf.Result, error) {
+						fx, err := w.Setup(dir)
+						if err != nil {
+							return perf.Result{}, errors.Join(fmt.Errorf("observatory: %s setup: %w", w.Name, err), os.RemoveAll(dir))
+						}
+						f := &Fixture{name: w.Name, fx: fx, dir: dir}
+						if err := key.Put(rc, f); err != nil {
+							return perf.Result{}, errors.Join(err, f.Close(), f.Erase())
+						}
+						return perf.Result{Count: 1}, nil
+					},
+					verify: func(_ context.Context, rc *perf.RunContext, _ perf.Worker, res perf.Result) (uint64, error) {
+						return res.Digest, rc.Annotate("observatory.surface."+w.Name, w.Surface)
+					},
+				}, nil
 			},
 		}),
 		reg.Register(&perf.TaskType{

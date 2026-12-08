@@ -175,19 +175,43 @@ func registerWrite(reg *perf.Registry, k keys) error {
 				}
 				var s *engineState
 				var hot bool
+				var c exec.QueryCounters
+				params := map[string]expr.Value{"k": nil}
+				prepare := setup(&s, &hot)
+				// SetupWorker binds the execution's key; Do runs the statement
+				// and keeps its counters; Verify digests them and Teardown adds
+				// a successful execution's effects to the run's tally.
 				return &task{
-					setup: setup(&s, &hot),
-					do: func(ctx context.Context, _ *perf.RunContext, w perf.Worker) (perf.Result, error) {
-						res, err := s.eng.RunInTx(ctx, text, map[string]expr.Value{"k": expr.IntegerValue(writeKey(hot, w))})
+					setupWorker: func(ctx context.Context, rc *perf.RunContext, w perf.Worker) error {
+						if err := prepare(ctx, rc); err != nil {
+							return err
+						}
+						params["k"] = expr.IntegerValue(writeKey(hot, w))
+						return nil
+					},
+					do: func(ctx context.Context, _ *perf.RunContext, _ perf.Worker) (perf.Result, error) {
+						res, err := s.eng.RunInTx(ctx, text, params)
 						if err != nil {
 							return perf.Result{}, conflict(hot, err)
 						}
-						c, err := drain(res)
+						got, err := drain(res)
 						if err != nil {
 							return perf.Result{}, err
 						}
-						s.writes.add(c, props(c))
-						return perf.Result{Count: 1, Digest: countersDigest(name, c)}, nil
+						c = *got
+						return perf.Result{Count: 1}, nil
+					},
+					verify: func(_ context.Context, _ *perf.RunContext, _ perf.Worker, res perf.Result) (uint64, error) {
+						if res.Count == 0 {
+							return 0, nil // an expected conflict wrote nothing
+						}
+						return countersDigest(name, &c), nil
+					},
+					teardown: func(_ context.Context, _ *perf.RunContext, res perf.Result) error {
+						if res.Count == 1 {
+							s.writes.add(&c, props(&c))
+						}
+						return nil
 					},
 				}, nil
 			},
@@ -210,23 +234,42 @@ func registerWrite(reg *perf.Registry, k keys) error {
 				}
 				var s *engineState
 				var hot bool
+				cs := make([]exec.QueryCounters, n)
+				params := map[string]expr.Value{"k": nil}
+				prepare := setup(&s, &hot)
+				// sum folds the statements' counters and property deltas.
+				sum := func() (exec.QueryCounters, int64) {
+					var t exec.QueryCounters
+					var delta int64
+					for i := range cs {
+						t.Add(&cs[i])
+						delta += props(&cs[i])
+					}
+					return t, delta
+				}
+				// SetupWorker binds the execution's key; Do runs the
+				// transaction and keeps each statement's counters; Verify
+				// digests their sum and Teardown adds a successful execution's
+				// effects to the run's tally.
 				return &task{
-					setup: setup(&s, &hot),
-					do: func(ctx context.Context, _ *perf.RunContext, w perf.Worker) (perf.Result, error) {
+					setupWorker: func(ctx context.Context, rc *perf.RunContext, w perf.Worker) error {
+						if err := prepare(ctx, rc); err != nil {
+							return err
+						}
+						params["k"] = expr.IntegerValue(writeKey(hot, w))
+						return nil
+					},
+					do: func(ctx context.Context, _ *perf.RunContext, _ perf.Worker) (perf.Result, error) {
 						tx, err := s.eng.BeginTx(ctx)
 						if err != nil {
 							return perf.Result{}, err
 						}
-						params := map[string]expr.Value{"k": expr.IntegerValue(writeKey(hot, w))}
-						var sum exec.QueryCounters
-						var delta int64
-						for range n {
+						for i := range cs {
 							res, err := tx.Exec(text, params)
 							if err == nil {
 								var c *exec.QueryCounters
 								if c, err = drain(res); err == nil {
-									sum.Add(c)
-									delta += props(c)
+									cs[i] = *c
 									continue
 								}
 							}
@@ -235,8 +278,21 @@ func registerWrite(reg *perf.Registry, k keys) error {
 						if err := tx.Commit(); err != nil {
 							return perf.Result{}, conflict(hot, err)
 						}
-						s.writes.add(&sum, delta)
-						return perf.Result{Count: 1, Digest: countersDigest(name, &sum)}, nil
+						return perf.Result{Count: 1}, nil
+					},
+					verify: func(_ context.Context, _ *perf.RunContext, _ perf.Worker, res perf.Result) (uint64, error) {
+						if res.Count == 0 {
+							return 0, nil // an expected conflict wrote nothing
+						}
+						t, _ := sum()
+						return countersDigest(name, &t), nil
+					},
+					teardown: func(_ context.Context, _ *perf.RunContext, res perf.Result) error {
+						if res.Count == 1 {
+							t, delta := sum()
+							s.writes.add(&t, delta)
+						}
+						return nil
 					},
 				}, nil
 			},

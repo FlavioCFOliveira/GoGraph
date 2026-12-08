@@ -80,6 +80,7 @@ func newScrapeTask(k keys) perf.Task {
 }
 
 func (t *scrapeTask) Setup(ctx context.Context, rc *perf.RunContext) error {
+	t.w.reset() // the response buffer is emptied before the clock starts
 	if t.h != nil {
 		return nil
 	}
@@ -98,7 +99,6 @@ func (t *scrapeTask) Setup(ctx context.Context, rc *perf.RunContext) error {
 }
 
 func (t *scrapeTask) Do(context.Context, *perf.RunContext, perf.Worker) (perf.Result, error) {
-	t.w.reset()
 	t.h.ServeHTTP(&t.w, t.req)
 	return perf.Result{Count: 1}, nil
 }

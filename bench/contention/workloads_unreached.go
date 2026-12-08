@@ -341,8 +341,9 @@ func metricsWorkload() Workload {
 		Setup: func(_ string) (Fixture, error) {
 			reg := prometheus.New()
 			metrics.SetBackend(reg)
+			names := newMetricNames("")
 			op := func(_ context.Context, worker, iter int) (Out, error) {
-				return metricsOp("", worker, iter), nil
+				return metricsOp(names, worker, iter), nil
 			}
 			teardown := func() error {
 				metrics.SetBackend(nil)
@@ -364,25 +365,38 @@ const (
 	metricsGaugeEvery   = 16
 )
 
-// metricsOp is one metrics-emit operation. nameSuffix is appended to every
-// metric name, which is how the ceiling arm gives each replica its own counter
+// metricNames are the three metric names one metrics-emit operation emits
+// to, each the base name followed by a suffix, built by the fixture so the
+// timed operation concatenates none.
+type metricNames struct{ ops, latency, gauge string }
+
+func newMetricNames(suffix string) metricNames {
+	return metricNames{
+		ops:     "bench.contention.ops" + suffix,
+		latency: "bench.contention.latency" + suffix,
+		gauge:   "bench.contention.gauge" + suffix,
+	}
+}
+
+// metricsOp is one metrics-emit operation. The names carry a suffix
+// appended to every metric name, which is how the ceiling arm gives each replica its own counter
 // through the same shared registry; the base workload passes "".
 //
 // The facade returns nothing, so an operation's Out records the emissions it
 // made: Out{Key: emission mask (1 counter, 2 latency, 4 gauge), Val: the
 // latency in microseconds}. The emissions are verified as an end state by
 // [checkMetrics]'s Final against the registry.
-func metricsOp(nameSuffix string, worker, iter int) Out {
-	metrics.IncCounter("bench.contention.ops"+nameSuffix, 1)
+func metricsOp(n metricNames, worker, iter int) Out {
+	metrics.IncCounter(n.ops, 1)
 	out := Out{Key: metricsEmitCounter}
 	if (worker+iter)%metricsLatencyEvery == 0 {
-		metrics.ObserveLatency("bench.contention.latency"+nameSuffix,
+		metrics.ObserveLatency(n.latency,
 			time.Duration(iter%1000)*time.Microsecond)
 		out.Key |= metricsEmitLatency
 		out.Val = uint64(iter % 1000) //nolint:gosec // G115: non-negative
 	}
 	if (worker+iter)%metricsGaugeEvery == 0 {
-		metrics.SetGauge("bench.contention.gauge"+nameSuffix, float64(iter))
+		metrics.SetGauge(n.gauge, float64(iter))
 		out.Key |= metricsEmitGauge
 	}
 	return out

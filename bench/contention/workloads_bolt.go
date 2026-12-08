@@ -140,8 +140,9 @@ func boltConnectChurnQuietWorkload() Workload {
 			if err != nil {
 				return Fixture{}, fmt.Errorf("new sim server: %w", err)
 			}
-			op := func(ctx context.Context, _, _ int) (Out, error) {
-				return connectChurnOp(ctx, srv)
+			recs := newBoltRecs()
+			op := func(ctx context.Context, worker, _ int) (Out, error) {
+				return connectChurnOp(ctx, srv, recs, worker)
 			}
 			return Fixture{Op: op, Check: checkBolt(boltRunOK|boltPullOK, 1, 1), Teardown: srv.Close}, nil
 		},
@@ -176,8 +177,13 @@ func boltTxReadWorkload(name string, quota int) Workload {
 				return Fixture{}, fmt.Errorf("new sim server (quota=%d): %w", quota, err)
 			}
 			clients := newPerWorker[*sim.WireClient]()
+			recs := newBoltRecs()
 			op := func(ctx context.Context, worker, _ int) (Out, error) {
 				c, err := boltClient(ctx, clients, srv, worker)
+				if err != nil {
+					return Out{}, err
+				}
+				slot, err := recs.get(worker)
 				if err != nil {
 					return Out{}, err
 				}
@@ -188,7 +194,7 @@ func boltTxReadWorkload(name string, quota int) Workload {
 				if err != nil {
 					return Out{}, fmt.Errorf("begin: %w", err)
 				}
-				out, err := boltRead(c, "RETURN 1")
+				out, err := boltRead(c, "RETURN 1", slot)
 				if err != nil {
 					return Out{}, fmt.Errorf("run: %w", err)
 				}
@@ -233,12 +239,17 @@ func boltWireRowsWorkload() Workload {
 			// another workload's graph shape would impose.
 			query := fmt.Sprintf("UNWIND range(1, %d) AS i RETURN i", boltRowLimit)
 			clients := newPerWorker[*sim.WireClient]()
+			recs := newBoltRecs()
 			op := func(ctx context.Context, worker, _ int) (Out, error) {
 				c, err := boltClient(ctx, clients, srv, worker)
 				if err != nil {
 					return Out{}, err
 				}
-				out, err := boltRead(c, query)
+				slot, err := recs.get(worker)
+				if err != nil {
+					return Out{}, err
+				}
+				out, err := boltRead(c, query, slot)
 				if err != nil {
 					return Out{}, err
 				}
@@ -276,12 +287,17 @@ func boltWireReadMetricsWorkload() Workload {
 				return Fixture{}, fmt.Errorf("new sim server: %w", err)
 			}
 			clients := newPerWorker[*sim.WireClient]()
+			recs := newBoltRecs()
 			op := func(ctx context.Context, worker, _ int) (Out, error) {
 				c, err := boltClient(ctx, clients, srv, worker)
 				if err != nil {
 					return Out{}, err
 				}
-				return boltRead(c, "MATCH (n) RETURN count(n)")
+				slot, err := recs.get(worker)
+				if err != nil {
+					return Out{}, err
+				}
+				return boltRead(c, "MATCH (n) RETURN count(n)", slot)
 			}
 			inner := boltTeardown(clients, srv)
 			teardown := func() error {

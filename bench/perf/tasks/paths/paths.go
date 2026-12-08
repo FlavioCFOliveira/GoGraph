@@ -73,42 +73,76 @@ func pairDigest(q csrfix.Query, v uint64) uint64 {
 	return csrfix.Fold(csrfix.Fold(csrfix.Fold(0, uint64(q.Src)), uint64(q.Dst)), v)
 }
 
+// countDigest folds a query's source and the count of units its traversal
+// visited: the recorded digest of a kernel whose visitor only counts.
+func countDigest(q csrfix.Query, n int64) uint64 {
+	return csrfix.Fold(csrfix.Fold(0, uint64(q.Src)), uint64(n)) //nolint:gosec // G115: n >= 0
+}
+
+// reached returns how many entries of a reference depth vector are reached.
+func reached(d []int32) int64 {
+	var n int64
+	for _, x := range d {
+		if x >= 0 {
+			n++
+		}
+	}
+	return n
+}
+
+// bfsKernel is BFS (BFSCtx) or direction-optimising BFS
+// (BFSDirectionOptCtx). The measured visitor only counts the nodes it is
+// given; the count is checked against the reference in Teardown, and the
+// depth of every node, which a re-run of the same kernel records, only in a
+// serial block (Kernel.SerialCheck).
 func bfsKernel(directionOpt bool) func(perf.Params) (csrfix.Kernel, error) {
 	return func(perf.Params) (csrfix.Kernel, error) {
+		var n int64
+		visit := func(graph.NodeID, int) bool {
+			n++
+			return true
+		}
+		bfs := func(ctx context.Context, g *csrfix.Graph, src graph.NodeID, f func(graph.NodeID, int) bool) error {
+			if directionOpt {
+				return search.BFSDirectionOptCtx(ctx, g.Sym(), src, f)
+			}
+			return search.BFSCtx(ctx, g.C, src, f)
+		}
+		ref := func(g *csrfix.Graph) *csrfix.Adj {
+			if directionOpt {
+				return g.RefSym()
+			}
+			return g.RefAdj()
+		}
 		var depth []int32
 		return csrfix.Kernel{
-			Views: csrfix.ViewSym.If(directionOpt),
-			Prepare: func(_ context.Context, g *csrfix.Graph) error {
+			Views:   csrfix.ViewSym.If(directionOpt),
+			Prepare: func(context.Context, *csrfix.Graph, csrfix.Query) error { n = 0; return nil },
+			Run: func(ctx context.Context, g *csrfix.Graph, q csrfix.Query) (perf.Result, error) {
+				err := bfs(ctx, g, q.Src, visit)
+				return perf.Result{Count: n}, err
+			},
+			Digest: func(_ *csrfix.Graph, q csrfix.Query, res perf.Result) uint64 { return countDigest(q, res.Count) },
+			Check: func(_ context.Context, g *csrfix.Graph, q csrfix.Query, res perf.Result) error {
+				return csrfix.Expect(res, countDigest(q, reached(ref(g).BFSDepths(q.Src))))
+			},
+			SerialCheck: func(ctx context.Context, g *csrfix.Graph, q csrfix.Query, _ perf.Result) error {
 				if len(depth) != g.N {
 					depth = make([]int32, g.N)
 				}
 				for i := range depth {
 					depth[i] = -1
 				}
-				return nil
-			},
-			Run: func(ctx context.Context, g *csrfix.Graph, q csrfix.Query) (perf.Result, error) {
-				var n int64
-				visit := func(v graph.NodeID, d int) bool {
+				if err := bfs(ctx, g, q.Src, func(v graph.NodeID, d int) bool {
 					depth[v] = int32(d) //nolint:gosec // G115: depth < n
-					n++
 					return true
+				}); err != nil {
+					return err
 				}
-				var err error
-				if directionOpt {
-					err = search.BFSDirectionOptCtx(ctx, g.Sym(), q.Src, visit)
-				} else {
-					err = search.BFSCtx(ctx, g.C, q.Src, visit)
+				if got, want := csrfix.DepthDigest(q.Src, depth), csrfix.DepthDigest(q.Src, ref(g).BFSDepths(q.Src)); got != want {
+					return fmt.Errorf("depth digest %#x, reference %#x", got, want)
 				}
-				return perf.Result{Count: n}, err
-			},
-			Digest: func(_ *csrfix.Graph, q csrfix.Query, _ perf.Result) uint64 { return csrfix.DepthDigest(q.Src, depth) },
-			Check: func(_ context.Context, g *csrfix.Graph, q csrfix.Query, res perf.Result) error {
-				ref := g.RefAdj()
-				if directionOpt {
-					ref = g.RefSym()
-				}
-				return csrfix.Expect(res, csrfix.DepthDigest(q.Src, ref.BFSDepths(q.Src)))
+				return nil
 			},
 		}, nil
 	}
@@ -154,13 +188,16 @@ func biBFSKernel(perf.Params) (csrfix.Kernel, error) {
 		Views: csrfix.ViewSym,
 		Run: func(ctx context.Context, g *csrfix.Graph, q csrfix.Query) (perf.Result, error) {
 			var err error
-			path, err = search.BiBFSCtx(ctx, g.Sym(), q.Src, q.Dst)
-			if errors.Is(err, search.ErrNoPath) {
-				path = nil
-				return perf.Result{Count: 1, Digest: pairDigest(q, math.MaxUint64)}, nil
+			if path, err = search.BiBFSCtx(ctx, g.Sym(), q.Src, q.Dst); err != nil && errors.Is(err, search.ErrNoPath) {
+				path, err = nil, nil // unreachable: an answer, not a failure
 			}
-			hops := int64(len(path) - 1)
-			return perf.Result{Count: 1, Digest: pairDigest(q, uint64(hops))}, err //nolint:gosec // G115: hops >= 0
+			return perf.Result{Count: 1}, err
+		},
+		Digest: func(_ *csrfix.Graph, q csrfix.Query, _ perf.Result) uint64 {
+			if path == nil {
+				return pairDigest(q, math.MaxUint64)
+			}
+			return pairDigest(q, uint64(len(path)-1)) //nolint:gosec // G115: hops >= 0
 		},
 		Check: func(_ context.Context, g *csrfix.Graph, q csrfix.Query, res perf.Result) error {
 			d := g.RefSym().BFSDepths(q.Src)[q.Dst]
@@ -187,33 +224,47 @@ func reachDigest(src graph.NodeID, seen []bool) uint64 {
 	return h
 }
 
+// dfsKernel is DFS (DFSCtx). The measured visitor only counts; the count is
+// checked against the reference in Teardown, and the reached set, which a
+// re-run of the same kernel records, only in a serial block
+// (Kernel.SerialCheck).
 func dfsKernel(perf.Params) (csrfix.Kernel, error) {
+	var n int64
+	visit := func(graph.NodeID, int) bool {
+		n++
+		return true
+	}
 	var seen []bool
 	return csrfix.Kernel{
-		Prepare: func(_ context.Context, g *csrfix.Graph) error {
+		Prepare: func(context.Context, *csrfix.Graph, csrfix.Query) error { n = 0; return nil },
+		Run: func(ctx context.Context, g *csrfix.Graph, q csrfix.Query) (perf.Result, error) {
+			err := search.DFSCtx(ctx, g.C, q.Src, visit)
+			return perf.Result{Count: n}, err
+		},
+		Digest: func(_ *csrfix.Graph, q csrfix.Query, res perf.Result) uint64 { return countDigest(q, res.Count) },
+		Check: func(_ context.Context, g *csrfix.Graph, q csrfix.Query, res perf.Result) error {
+			return csrfix.Expect(res, countDigest(q, reached(g.RefAdj().BFSDepths(q.Src))))
+		},
+		SerialCheck: func(ctx context.Context, g *csrfix.Graph, q csrfix.Query, _ perf.Result) error {
 			if len(seen) != g.N {
 				seen = make([]bool, g.N)
 			}
 			clear(seen)
-			return nil
-		},
-		Run: func(ctx context.Context, g *csrfix.Graph, q csrfix.Query) (perf.Result, error) {
-			var n int64
-			err := search.DFSCtx(ctx, g.C, q.Src, func(v graph.NodeID, _ int) bool {
+			if err := search.DFSCtx(ctx, g.C, q.Src, func(v graph.NodeID, _ int) bool {
 				seen[v] = true
-				n++
 				return true
-			})
-			return perf.Result{Count: n}, err
-		},
-		Digest: func(_ *csrfix.Graph, q csrfix.Query, _ perf.Result) uint64 { return reachDigest(q.Src, seen) },
-		Check: func(_ context.Context, g *csrfix.Graph, q csrfix.Query, res perf.Result) error {
+			}); err != nil {
+				return err
+			}
 			d := g.RefAdj().BFSDepths(q.Src)
 			ref := make([]bool, len(d))
 			for i, x := range d {
 				ref[i] = x >= 0
 			}
-			return csrfix.Expect(res, reachDigest(q.Src, ref))
+			if got, want := reachDigest(q.Src, seen), reachDigest(q.Src, ref); got != want {
+				return fmt.Errorf("reached-set digest %#x, reference %#x", got, want)
+			}
+			return nil
 		},
 	}, nil
 }
@@ -250,26 +301,28 @@ func sssKernel(bellmanFord bool) func(perf.Params) (csrfix.Kernel, error) {
 		var found []bool
 		var out []float64
 		return csrfix.Kernel{
-			Prepare: func(_ context.Context, g *csrfix.Graph) error {
+			Prepare: func(_ context.Context, g *csrfix.Graph, _ csrfix.Query) error {
 				if len(dist) != g.N {
 					dist, parent, found, out = make([]float64, g.N), make([]graph.NodeID, g.N), make([]bool, g.N), make([]float64, g.N)
 				}
 				return nil
 			},
 			Run: func(ctx context.Context, g *csrfix.Graph, q csrfix.Query) (perf.Result, error) {
-				var err error
 				if bellmanFord {
-					err = search.BellmanFordInto(ctx, g.C, q.Src, dist, parent, found)
-				} else {
-					err = search.DijkstraInto(ctx, g.C, q.Src, dist, parent, found)
+					return perf.Result{}, search.BellmanFordInto(ctx, g.C, q.Src, dist, parent, found)
 				}
+				return perf.Result{}, search.DijkstraInto(ctx, g.C, q.Src, dist, parent, found)
+			},
+			// The settled nodes are counted from found after the clock
+			// stops: the scan is not the shortest-path work.
+			Count: func(*csrfix.Graph, csrfix.Query, perf.Result) int64 {
 				var n int64
 				for _, f := range found {
 					if f {
 						n++
 					}
 				}
-				return perf.Result{Count: n}, err
+				return n
 			},
 			Digest: func(_ *csrfix.Graph, q csrfix.Query, _ perf.Result) uint64 {
 				for i := range out {
@@ -287,10 +340,25 @@ func sssKernel(bellmanFord bool) func(perf.Params) (csrfix.Kernel, error) {
 				} else {
 					ref = g.RefAdj().Dijkstra(q.Src)
 				}
+				if n := reachedDist(ref); res.Count != n {
+					return fmt.Errorf("%d nodes settled, reference reaches %d", res.Count, n)
+				}
 				return csrfix.Expect(res, csrfix.DistDigest(q.Src, ref))
 			},
 		}, nil
 	}
+}
+
+// reachedDist returns how many entries of a reference distance vector are
+// finite.
+func reachedDist(d []float64) int64 {
+	var n int64
+	for _, x := range d {
+		if !math.IsInf(x, 1) {
+			n++
+		}
+	}
+	return n
 }
 
 // pairKernel is bidirectional Dijkstra (rmat fixture, cached reverse CSR) or
@@ -304,9 +372,17 @@ func pairKernel(astar bool) func(perf.Params) (csrfix.Kernel, error) {
 		var path []graph.NodeID
 		var cost float64
 		var reached bool
+		// The A* heuristic is the query's input: Prepare aims it at the
+		// query's target, so Run only calls the kernel.
+		var side, dr, dc int
+		h := func(v graph.NodeID) float64 {
+			r, c := int(v)/side, int(v)%side //nolint:gosec // G115: ids < n
+			return float64(abs(r-dr) + abs(c-dc))
+		}
 		return csrfix.Kernel{
 			Views: csrfix.ViewRev.If(!astar),
-			Prepare: func(_ context.Context, g *csrfix.Graph) error {
+			Prepare: func(_ context.Context, g *csrfix.Graph, q csrfix.Query) error {
+				reached = true
 				if !astar {
 					return nil
 				}
@@ -316,29 +392,32 @@ func pairKernel(astar bool) func(perf.Params) (csrfix.Kernel, error) {
 				if len(dist) != g.N {
 					dist, parent, found = make([]float64, g.N), make([]graph.NodeID, g.N), make([]bool, g.N)
 				}
+				side, dr, dc = g.Side, int(q.Dst)/g.Side, int(q.Dst)%g.Side //nolint:gosec // G115: ids < n
 				return nil
 			},
 			Run: func(ctx context.Context, g *csrfix.Graph, q csrfix.Query) (perf.Result, error) {
 				var err error
 				if astar {
-					side, dr, dc := g.Side, int(q.Dst)/g.Side, int(q.Dst)%g.Side //nolint:gosec // G115: ids < n
-					h := func(v graph.NodeID) float64 {
-						r, c := int(v)/side, int(v)%side //nolint:gosec // G115: ids < n
-						return float64(abs(r-dr) + abs(c-dc))
-					}
 					cost, err = search.AStarInto(ctx, g.C, q.Src, q.Dst, h, dist, parent, found, &path)
 				} else {
 					path, cost, err = search.BidirectionalDijkstraOnCtx(ctx, g.C, g.Rev(), q.Src, q.Dst)
 				}
-				reached = true
-				if errors.Is(err, search.ErrNoPath) {
-					reached, path = false, nil
-					return perf.Result{Count: 1, Digest: pairDigest(q, math.MaxUint64)}, nil
+				if err != nil && errors.Is(err, search.ErrNoPath) {
+					reached, err = false, nil // unreachable: an answer, not a failure
 				}
-				return perf.Result{Count: 1, Digest: pairDigest(q, math.Float64bits(cost))}, err
+				return perf.Result{Count: 1}, err
+			},
+			Digest: func(_ *csrfix.Graph, q csrfix.Query, _ perf.Result) uint64 {
+				if !reached {
+					return pairDigest(q, math.MaxUint64)
+				}
+				return pairDigest(q, math.Float64bits(cost))
 			},
 			Check: func(_ context.Context, g *csrfix.Graph, q csrfix.Query, res perf.Result) error {
 				ref := g.RefAdj().Dijkstra(q.Src)[q.Dst]
+				if !reached {
+					path = nil
+				}
 				if math.IsInf(ref, 1) {
 					if reached {
 						return fmt.Errorf("found a path of cost %g, reference unreachable", cost)
@@ -550,16 +629,22 @@ func apspKernel(p perf.Params) (csrfix.Kernel, error) {
 }
 
 func diameterKernel(perf.Params) (csrfix.Kernel, error) {
+	var lo, hi int
+	var exact bool
 	return csrfix.Kernel{
 		Views: csrfix.ViewSym,
 		Run: func(ctx context.Context, g *csrfix.Graph, _ csrfix.Query) (perf.Result, error) {
-			lo, hi, exact, err := search.DiameterCtx(ctx, g.Sym())
-			if err == nil && !exact {
-				err = fmt.Errorf("paths: Diameter returned an inexact [%d, %d]", lo, hi)
-			}
-			return perf.Result{Count: int64(len(g.Live)), Digest: csrfix.Fold(csrfix.Fold(0, uint64(lo)), uint64(hi))}, err //nolint:gosec // G115: lo, hi >= 0
+			var err error
+			lo, hi, exact, err = search.DiameterCtx(ctx, g.Sym())
+			return perf.Result{Count: int64(len(g.Live))}, err
+		},
+		Digest: func(*csrfix.Graph, csrfix.Query, perf.Result) uint64 {
+			return csrfix.Fold(csrfix.Fold(0, uint64(lo)), uint64(hi)) //nolint:gosec // G115: lo, hi >= 0
 		},
 		Check: func(_ context.Context, g *csrfix.Graph, _ csrfix.Query, res perf.Result) error {
+			if !exact {
+				return fmt.Errorf("paths: Diameter returned an inexact [%d, %d]", lo, hi)
+			}
 			if g.N > csrfix.QuadraticLimit || len(g.Live) == 0 {
 				return nil
 			}

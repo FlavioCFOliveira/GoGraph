@@ -11,38 +11,67 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/search"
 )
 
-// BenchmarkBFSBody (rmp #3277 F5) compares what one measured BFS execution
-// runs with the bare kernel: "bare" is search.BFSCtx with the same visit
-// callback over a depth slice reset outside the timer; "body" is the BFS
-// kernel's Run (its Prepare and Digest run outside the timer, as the adapter
-// runs them in Setup and Verify); "old" is the pre-#3277 body, which reset
-// the depth slice and digested it inside the measured region. Each reports
-// "timed-ns/op": the mean time of the measured call alone, read with two
-// clock readings around it, as the engine times Do (per-iteration
-// StopTimer/StartTimer would stop the world at every iteration). Compare with
-// benchstat: body must match bare within noise.
-func BenchmarkBFSBody(b *testing.B) {
-	for _, n := range []int{256, 16384} {
-		g, err := csrfix.Generate(csrfix.Spec{Name: "rmat", Gen: csrfix.GenRMAT, Nodes: n, Degree: 8, Seed: 20261207})
+// bodyFixture returns the rmat fixture of n nodes the body benchmarks run on,
+// and the query from its first live node.
+func bodyFixture(b *testing.B, n int) (*csrfix.Graph, csrfix.Query) {
+	b.Helper()
+	g, err := csrfix.Generate(csrfix.Spec{Name: "rmat", Gen: csrfix.GenRMAT, Nodes: n, Degree: 8, Seed: 20261207})
+	if err != nil {
+		b.Fatal(err)
+	}
+	return g, csrfix.Query{Src: g.Live[0]}
+}
+
+// timedKernel runs k's Prepare, Run and Verify work as the adapter does, and
+// times Run alone with two clock readings around it, as the engine times Do
+// (per-iteration StopTimer/StartTimer would stop the world at every
+// iteration). It reports "timed-ns/op", the mean of those readings.
+func timedKernel(b *testing.B, k csrfix.Kernel, g *csrfix.Graph, q csrfix.Query) {
+	b.Helper()
+	ctx := context.Background()
+	var timed time.Duration
+	for b.Loop() {
+		if k.Prepare != nil {
+			if err := k.Prepare(ctx, g, q); err != nil {
+				b.Fatal(err)
+			}
+		}
+		t0 := time.Now()
+		res, err := k.Run(ctx, g, q)
+		timed += time.Since(t0)
 		if err != nil {
 			b.Fatal(err)
 		}
-		q := csrfix.Query{Src: g.Live[0]}
-		ctx := context.Background()
+		if k.Count != nil {
+			res.Count = k.Count(g, q, res) // Verify's work, unmeasured
+		}
+		if k.Digest != nil {
+			_ = k.Digest(g, q, res) // Verify's work, unmeasured; its value is checked by the scripts
+		}
+	}
+	b.ReportMetric(float64(timed.Nanoseconds())/float64(b.N), "timed-ns/op")
+}
+
+// BenchmarkBFSBody (rmp #3277 F5, #3285) compares what one measured BFS
+// execution runs with the bare kernel: "bare" is search.BFSCtx with a visitor
+// that only counts, the least a caller of the visitor API can do; "body" is
+// the BFS kernel's Run, with its Prepare and Digest outside the timer as the
+// adapter runs them in Setup and Verify. Compare with benchstat: body must
+// match bare within noise.
+func BenchmarkBFSBody(b *testing.B) {
+	for _, n := range []int{256, 16384} {
+		g, q := bodyFixture(b, n)
 		name := map[int]string{256: "n=256", 16384: "n=16384"}[n]
 		b.Run(name+"/bare", func(b *testing.B) {
-			depth := make([]int32, g.N)
+			ctx := context.Background()
 			var count int64
-			visit := func(v graph.NodeID, d int) bool {
-				depth[v] = int32(d)
+			visit := func(graph.NodeID, int) bool {
 				count++
 				return true
 			}
 			var timed time.Duration
 			for b.Loop() {
-				for i := range depth {
-					depth[i] = -1
-				}
+				count = 0
 				t0 := time.Now()
 				err := search.BFSCtx(ctx, g.C, q.Src, visit)
 				timed += time.Since(t0)
@@ -57,45 +86,41 @@ func BenchmarkBFSBody(b *testing.B) {
 			if err != nil {
 				b.Fatal(err)
 			}
+			timedKernel(b, k, g, q)
+		})
+	}
+}
+
+// BenchmarkDijkstraBody (rmp #3285) compares what one measured Dijkstra
+// execution runs with the bare kernel: "bare" is search.DijkstraInto into
+// buffers sized outside the timer; "body" is the Dijkstra kernel's Run, with
+// its Prepare, Count and Digest outside the timer as the adapter runs them in
+// Setup and Verify. Before #3285 the body also scanned found for the count
+// inside the timer. Compare with benchstat: body must match bare within noise.
+func BenchmarkDijkstraBody(b *testing.B) {
+	for _, n := range []int{256, 16384} {
+		g, q := bodyFixture(b, n)
+		name := map[int]string{256: "n=256", 16384: "n=16384"}[n]
+		b.Run(name+"/bare", func(b *testing.B) {
+			ctx := context.Background()
+			dist, parent, found := make([]float64, g.N), make([]graph.NodeID, g.N), make([]bool, g.N)
 			var timed time.Duration
 			for b.Loop() {
-				if err := k.Prepare(ctx, g); err != nil {
-					b.Fatal(err)
-				}
 				t0 := time.Now()
-				_, err := k.Run(ctx, g, q)
+				err := search.DijkstraInto(ctx, g.C, q.Src, dist, parent, found)
 				timed += time.Since(t0)
 				if err != nil {
 					b.Fatal(err)
 				}
-				_ = k.Digest(g, q, perf.Result{}) // Verify's work, unmeasured; its value is checked by the scripts
 			}
 			b.ReportMetric(float64(timed.Nanoseconds())/float64(b.N), "timed-ns/op")
 		})
-		b.Run(name+"/old", func(b *testing.B) {
-			var depth []int32
-			var timed time.Duration
-			for b.Loop() {
-				t0 := time.Now()
-				if len(depth) != g.N {
-					depth = make([]int32, g.N)
-				}
-				for i := range depth {
-					depth[i] = -1
-				}
-				var count int64
-				err := search.BFSCtx(ctx, g.C, q.Src, func(v graph.NodeID, d int) bool {
-					depth[v] = int32(d)
-					count++
-					return true
-				})
-				if err != nil {
-					b.Fatal(err)
-				}
-				_ = csrfix.DepthDigest(q.Src, depth)
-				timed += time.Since(t0)
+		b.Run(name+"/body", func(b *testing.B) {
+			k, err := sssKernel(false)(perf.Params{})
+			if err != nil {
+				b.Fatal(err)
 			}
-			b.ReportMetric(float64(timed.Nanoseconds())/float64(b.N), "timed-ns/op")
+			timedKernel(b, k, g, q)
 		})
 	}
 }

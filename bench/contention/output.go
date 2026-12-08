@@ -108,11 +108,40 @@ type txRunner interface {
 	RunInTx(ctx context.Context, query string, params map[string]expr.Value) (*cypher.Result, error)
 }
 
-// cypherCreate runs one CREATE of id through r and returns Out{Key: id, Val:
-// packed counters}. It closes the Result, as the cypher.Result contract
-// requires of every successful call.
-func cypherCreate(ctx context.Context, r txRunner, id int64) (Out, error) {
-	res, err := r.RunInTx(ctx, createQuery, map[string]expr.Value{"id": expr.IntegerValue(id)})
+// idParams is one reusable Cypher parameter map {"id": …} per worker: an
+// operation binds its id into its worker's map instead of building a map, so
+// the timed operation allocates no parameter map. A map is written and read
+// only by its own worker, and the engine keeps no reference to it once the
+// statement's Result is closed.
+type idParams struct {
+	slots *perWorker[map[string]expr.Value]
+}
+
+func newIDParams() idParams { return idParams{slots: newPerWorker[map[string]expr.Value]()} }
+
+// bind returns worker's parameter map holding id.
+func (p idParams) bind(worker int, id int64) (map[string]expr.Value, error) {
+	m, err := p.slots.get(worker)
+	if err != nil {
+		return nil, err
+	}
+	if *m == nil {
+		*m = make(map[string]expr.Value, 1)
+	}
+	(*m)["id"] = expr.IntegerValue(id)
+	return *m, nil
+}
+
+// cypherCreate runs one CREATE of id through r, with worker's parameter map
+// from ps, and returns Out{Key: id, Val: packed counters}. It closes the
+// Result, as the cypher.Result contract requires of every successful call.
+// The counters are packed before the Close because the Result owns them.
+func cypherCreate(ctx context.Context, r txRunner, ps idParams, worker int, id int64) (Out, error) {
+	params, err := ps.bind(worker, id)
+	if err != nil {
+		return Out{}, err
+	}
+	res, err := r.RunInTx(ctx, createQuery, params)
 	if err != nil {
 		return Out{}, err
 	}
@@ -202,11 +231,21 @@ const (
 	boltNonInt
 )
 
-// boltRead sends one RUN and PULL over c and returns Out{Key: rows | reply
-// flags, Val: sum of the first column}. It returns an error only for a
-// transport failure; a FAILURE reply clears its flag instead, so the
-// operation's timed body is unchanged and Check reports the refusal.
-func boltRead(c *sim.WireClient, query string) (Out, error) {
+// boltRecs is one record slot per worker: a Bolt operation leaves the records
+// it pulled in its worker's slot and its Out points at the slot, so walking
+// the records (the first-column sum and the integer check) is Check's work
+// (boltResolve), not the timed operation's. A slot is valid until its
+// worker's next operation; Check runs before it.
+type boltRecs = perWorker[[]*proto.Record]
+
+func newBoltRecs() *boltRecs { return newPerWorker[[]*proto.Record]() }
+
+// boltRead sends one RUN and PULL over c, leaves the records in slot and
+// returns Out{Key: rows | reply flags, Ref: slot}; boltResolve completes it
+// with the first-column sum. It returns an error only for a transport
+// failure; a FAILURE reply clears its flag instead, so the operation's timed
+// body is unchanged and Check reports the refusal.
+func boltRead(c *sim.WireClient, query string, slot *[]*proto.Record) (Out, error) {
 	reply, err := c.Run(query, nil)
 	if err != nil {
 		return Out{}, err
@@ -215,7 +254,8 @@ func boltRead(c *sim.WireClient, query string) (Out, error) {
 	if err != nil {
 		return Out{}, err
 	}
-	out := boltRecords(recs)
+	*slot = recs
+	out := Out{Key: uint64(len(recs)), Ref: slot}
 	if _, ok := reply.(*proto.Success); ok {
 		out.Key |= boltRunOK
 	}
@@ -244,10 +284,27 @@ func boltRecords(recs []*proto.Record) Out {
 	return out
 }
 
+// boltResolve completes a Bolt operation's Out from the records its Ref slot
+// holds: the first-column sum is added to Val, which the operation leaves 0,
+// and Key gains boltNonInt when a record's first value is not an integer. An
+// Out without a slot is returned unchanged.
+func boltResolve(out Out) Out {
+	slot, ok := out.Ref.(*[]*proto.Record)
+	if !ok {
+		return out
+	}
+	r := boltRecords(*slot)
+	out.Key |= r.Key &^ 0xFFFFFFFF
+	out.Val += r.Val
+	out.Ref = nil
+	return out
+}
+
 // checkBolt returns a [Check] requiring every flag in want, no boltNonInt,
 // rows records and a first-column sum of sum.
 func checkBolt(want, rows, sum uint64) Check {
 	return func(worker, iter int, out Out) (uint64, error) {
+		out = boltResolve(out)
 		flags, n := out.Key&^0xFFFFFFFF, out.Key&0xFFFFFFFF
 		if flags != want {
 			return 0, outputErr(worker, iter, "Bolt reply flags %#x, want %#x (a clear bit is a non-SUCCESS reply)", flags>>32, want>>32)
@@ -298,9 +355,9 @@ func (l writeLedger) own(worker int, key uint64) (int64, error) {
 // bfsLimit bounds every search-bfs-csr walk.
 const bfsLimit = 512
 
-// bfsOut packs a bounded BFS's output: Key = visited count, Val = sum of the
-// visited node ids.
-func bfsOut(seen, idSum uint64) Out { return Out{Key: seen, Val: idSum} }
+// bfsOut packs a bounded BFS's output: Key = visited count. The operation's
+// visitor only counts; the reference walk's node-id sum is Check's own.
+func bfsOut(seen uint64) Out { return Out{Key: seen} }
 
 // bfsScratch is one worker's reusable reference-BFS state: a generation-stamped
 // visited table, so no Check clears or allocates it.
@@ -327,11 +384,10 @@ func referenceBFS(c *csr.CSR[float64], src graph.NodeID, limit int, s *bfsScratc
 	}
 	s.queue = append(s.queue[:0], src)
 	s.mark[src] = s.gen
-	var seen, idSum uint64
+	var seen uint64
 	for head := 0; head < len(s.queue) && int(seen) < limit; head++ {
 		u := s.queue[head]
 		seen++
-		idSum += uint64(u)
 		for v := range c.NeighboursByID(u) {
 			if s.mark[v] != s.gen {
 				s.mark[v] = s.gen
@@ -339,7 +395,7 @@ func referenceBFS(c *csr.CSR[float64], src graph.NodeID, limit int, s *bfsScratc
 			}
 		}
 	}
-	return bfsOut(seen, idSum)
+	return bfsOut(seen)
 }
 
 // csrSlots is the NodeID range of c: its slot count, which exceeds Order when

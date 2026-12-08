@@ -321,10 +321,23 @@ type task struct {
 	// Worker (perf.WorkerSetup).
 	setupWorker func(context.Context, *perf.RunContext, perf.Worker) error
 	do          func(context.Context, *perf.RunContext, perf.Worker) (perf.Result, error)
-	teardown    func(context.Context, *perf.RunContext, perf.Result) error
+	// verify, when non-nil, digests the output after the clock stops
+	// (perf.Verifier); nil keeps Do's digest.
+	verify   func(context.Context, *perf.RunContext, perf.Worker, perf.Result) (uint64, error)
+	teardown func(context.Context, *perf.RunContext, perf.Result) error
 }
 
-var _ perf.WorkerSetup = (*task)(nil)
+var (
+	_ perf.WorkerSetup = (*task)(nil)
+	_ perf.Verifier    = (*task)(nil)
+)
+
+func (t *task) Verify(ctx context.Context, rc *perf.RunContext, w perf.Worker, res perf.Result) (uint64, error) {
+	if t.verify == nil {
+		return res.Digest, nil
+	}
+	return t.verify(ctx, rc, w, res)
+}
 
 func (t *task) Setup(ctx context.Context, rc *perf.RunContext) error {
 	return t.SetupWorker(ctx, rc, perf.Worker{Width: 1})
@@ -357,59 +370,55 @@ type stage struct {
 	unit    string
 	pkgs    []string
 	golden  int
-	serial  bool                            // perf.TaskType.Serial: never inside a parallel block
-	setup   func(*corpusState)              // unmeasured, before every execution
-	measure func(*corpusState, *parsed) any // the measured work; its result goes to render
-	render  func(*parsed, any) string       // unmeasured output rendering for verification
+	serial  bool                                   // perf.TaskType.Serial: never inside a parallel block
+	setup   func(*corpusState)                     // unmeasured, before every execution
+	measure func(*corpusState, *parsed, *stageOut) // the measured work; it stores its result in the stageOut
+	render  func(*parsed, *stageOut) string        // unmeasured output rendering for verification
+}
+
+// stageOut holds what one stage execution returned, in typed fields, so the
+// measured call stores its result without boxing it in an interface.
+type stageOut struct {
+	node  ast.Query
+	mode  parser.PlanMode
+	err   error
+	errs  []sema.ScopeError
+	bolt  *sema.SemanticError
+	names []string
+	plan  string
 }
 
 // Register declares the front-end task types in reg: FrontendCorpus, Parse,
 // Sema, PrepareWarm and PrepareCold.
 func Register(reg *perf.Registry) error {
 	key := perf.NewStateKey[*corpusState]("frontend.corpus")
-	type planOut struct {
-		s   string
-		err error
+	plan := func(s *corpusState, p *parsed, o *stageOut) {
+		o.plan, o.err = s.eng.ExplainLogical(p.q.Text, nil)
 	}
-	plan := func(s *corpusState, p *parsed) any {
-		out, err := s.eng.ExplainLogical(p.q.Text, nil)
-		return planOut{out, err}
-	}
-	renderPlanOut := func(_ *parsed, v any) string { o := v.(planOut); return renderPlan(o.s, o.err) } //nolint:forcetypeassert // set by plan
+	renderPlanOut := func(_ *parsed, o *stageOut) string { return renderPlan(o.plan, o.err) }
 	planPkgs := []string{"cypher", "cypher/parser", "cypher/sema", "cypher/ir"}
 	// A warm prepare is served from the plan cache: it runs no semantic
 	// analysis (TestDeclaredPackagesAreCalled).
 	warmPkgs := []string{"cypher", "cypher/parser", "cypher/ir"}
-	type parseOut struct {
-		node ast.Query
-		mode parser.PlanMode
-		err  error
-	}
-	type semaOut struct {
-		errs  []sema.ScopeError
-		bolt  *sema.SemanticError
-		names []string
-	}
 	stages := []stage{
 		{name: "Parse", unit: "stmt", pkgs: []string{"cypher/parser", "cypher/parser/gen", "cypher/ast"}, golden: stageParse,
-			measure: func(_ *corpusState, p *parsed) any {
-				node, mode, err := parser.ParseStatement(p.q.Text)
-				return parseOut{node, mode, err}
+			measure: func(_ *corpusState, p *parsed, o *stageOut) {
+				o.node, o.mode, o.err = parser.ParseStatement(p.q.Text)
 			},
-			render: func(_ *parsed, v any) string { o := v.(parseOut); return renderParse(o.node, o.mode, o.err) }}, //nolint:forcetypeassert // set by measure
+			render: func(_ *parsed, o *stageOut) string { return renderParse(o.node, o.mode, o.err) }},
 		{name: "Sema", unit: "stmt", pkgs: []string{"cypher/sema"}, golden: stageSema,
-			measure: func(_ *corpusState, p *parsed) any {
+			measure: func(_ *corpusState, p *parsed, o *stageOut) {
 				if p.err != nil {
-					return nil
+					return
 				}
-				errs := sema.Analyse(p.node)
-				return semaOut{errs, sema.MapToBolt(errs), sema.CollectParamNames(p.node)}
+				o.errs = sema.Analyse(p.node)
+				o.bolt = sema.MapToBolt(o.errs)
+				o.names = sema.CollectParamNames(p.node)
 			},
-			render: func(p *parsed, v any) string {
+			render: func(p *parsed, o *stageOut) string {
 				if p.err != nil {
 					return "parse error"
 				}
-				o := v.(semaOut) //nolint:forcetypeassert // set by measure
 				return renderSema(o.errs, o.bolt, o.names)
 			}},
 		{name: "PrepareWarm", unit: "stmt", pkgs: warmPkgs, golden: stagePlan, measure: plan, render: renderPlanOut,
@@ -477,13 +486,14 @@ func Register(reg *perf.Registry) error {
 func newStageTask(key perf.StateKey[*corpusState], st *stage) perf.Task {
 	var (
 		s    *corpusState
-		p    *parsed
+		p    *parsed // the statement whose output Teardown checks; nil: none
 		next *parsed
-		out  any
+		out  stageOut
 	)
 	return &task{
 		// setupWorker draws the execution's statement before the clock
-		// starts; Do runs the stage on it alone.
+		// starts; Do runs the stage on it alone; verify digests the
+		// statement's name after the clock stops.
 		setupWorker: func(_ context.Context, rc *perf.RunContext, w perf.Worker) error {
 			var ok bool
 			if s, ok = key.Get(rc); !ok {
@@ -498,20 +508,24 @@ func newStageTask(key perf.StateKey[*corpusState], st *stage) perf.Task {
 				return err
 			}
 			next = s.byName[q.Name]
+			out = stageOut{}
 			return nil
 		},
 		do: func(context.Context, *perf.RunContext, perf.Worker) (perf.Result, error) {
+			st.measure(s, next, &out)
+			return perf.Result{Count: 1}, nil
+		},
+		verify: func(context.Context, *perf.RunContext, perf.Worker, perf.Result) (uint64, error) {
 			p = next
-			out = st.measure(s, p)
-			return perf.Result{Count: 1, Digest: hashString(p.q.Name)}, nil
+			return hashString(p.q.Name), nil
 		},
 		teardown: func(context.Context, *perf.RunContext, perf.Result) error {
 			if p == nil {
 				return nil
 			}
 			name := p.q.Name
-			err := s.check(name, st.golden, st.render(p, out))
-			p, out = nil, nil
+			err := s.check(name, st.golden, st.render(p, &out))
+			p, out = nil, stageOut{}
 			return err
 		},
 	}

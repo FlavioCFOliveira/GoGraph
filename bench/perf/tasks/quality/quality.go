@@ -264,35 +264,43 @@ func (f *family) qualityGraphTask() *perf.TaskType {
 			if name == "" {
 				name = gen
 			}
-			return &adapter{do: func(_ context.Context, rc *perf.RunContext, _ perf.Worker) (perf.Result, error) {
-				seed, err := rc.Seed()
-				if err != nil {
-					return perf.Result{}, err
-				}
-				seed = csrfix.Mix(seed ^ csrfix.HashString(gen))
-				var fx *fixture
-				switch gen {
-				case GenCliques:
-					fx, err = plantedFixture(name, gen, shapegen.PlantedPartition, int(k), int(size), 100, 0, seed)
-				case GenSBM:
-					fx, err = plantedFixture(name, gen, shapegen.PlantedPartition, int(k), int(size), int(pin), int(pout), seed)
-				case GenLFR:
-					fx, err = lfrFixture(name, int(n), int(mu), seed)
-				default:
-					fx, err = rmatFixture(rc, name, int(nodes), int(degree), seed)
-				}
-				if err != nil {
-					return perf.Result{}, err
-				}
-				if err := f.put(rc, fx); err != nil {
-					return perf.Result{}, err
-				}
-				err = rc.Annotate("quality/fixture/"+name, map[string]any{
-					"gen": gen, "nodes": fx.g.N, "arcs": len(fx.g.Src), "directed": fx.directed,
-					"seed": fmt.Sprint(seed), "digest": fmt.Sprint(fx.g.Digest),
-				})
-				return perf.Result{Count: int64(len(fx.g.Src)), Digest: fx.g.Digest}, err
-			}}, nil
+			// Do builds and registers the fixture; verify annotates it after
+			// the clock stops.
+			var fx *fixture
+			var seed uint64
+			return &adapter{
+				do: func(_ context.Context, rc *perf.RunContext, _ perf.Worker) (perf.Result, error) {
+					var err error
+					seed, err = rc.Seed()
+					if err != nil {
+						return perf.Result{}, err
+					}
+					seed = csrfix.Mix(seed ^ csrfix.HashString(gen))
+					switch gen {
+					case GenCliques:
+						fx, err = plantedFixture(name, gen, shapegen.PlantedPartition, int(k), int(size), 100, 0, seed)
+					case GenSBM:
+						fx, err = plantedFixture(name, gen, shapegen.PlantedPartition, int(k), int(size), int(pin), int(pout), seed)
+					case GenLFR:
+						fx, err = lfrFixture(name, int(n), int(mu), seed)
+					default:
+						fx, err = rmatFixture(rc, name, int(nodes), int(degree), seed)
+					}
+					if err != nil {
+						return perf.Result{}, err
+					}
+					if err := f.put(rc, fx); err != nil {
+						return perf.Result{}, err
+					}
+					return perf.Result{Count: int64(len(fx.g.Src)), Digest: fx.g.Digest}, nil
+				},
+				verify: func(_ context.Context, rc *perf.RunContext, _ perf.Worker, res perf.Result) (uint64, error) {
+					return res.Digest, rc.Annotate("quality/fixture/"+name, map[string]any{
+						"gen": gen, "nodes": fx.g.N, "arcs": len(fx.g.Src), "directed": fx.directed,
+						"seed": fmt.Sprint(seed), "digest": fmt.Sprint(fx.g.Digest),
+					})
+				},
+			}, nil
 		},
 	}
 }
