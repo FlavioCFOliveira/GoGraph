@@ -390,8 +390,9 @@ samples (`sampled-p50-ns` and so on when `latency.every` sampled one
 execution in several). A record without a count (count 0, a mixed-unit
 sequence or a disabled item) has no per-unit value: its line has 0
 iterations and its `elapsed-ns`. An untimed record carries no timing value.
-Every value is the exact float64 of its quotient in shortest form. The
-configuration lines include `cpu:`, the processor model as `go test` writes
+Every value is the float64 nearest to its exact quotient, written as its
+shortest decimal without an exponent; a metric value is its float64 written
+the same way. The configuration lines include `cpu:`, the processor model as `go test` writes
 it.
 
 Commit and dirty state come from the binary's VCS build settings or, under
@@ -410,6 +411,18 @@ contiguous, and the wall rate is `-` otherwise. Disabled items, mixed-unit
 sequences and untimed records show no rate. `lat n` is the number of latency
 samples, `N (1/k)` when `latency.every = k` sampled them; `late starts` counts
 paced starts later than the slack.
+
+**View formatting.** No view cell uses exponent notation. `rate`, `wall
+rate`, `mean`, `B/op`, `allocs/op`, `gc/op` and `overlap` are computed in
+exact rational arithmetic (`math/big`) from the records' integers and
+printed with `stats.DecimalString`: digit for digit when the decimal
+expansion terminates, otherwise as the shortest decimal of the nearest
+float64. A duration is shown in h, m, s, ms or µs (`time.Duration`) only
+when it is a whole number of nanoseconds, an exact conversion; otherwise it
+is printed in ns (`83000000000.33333ns`). `stddev` is irrational in general:
+it is the correctly rounded float64 of the exact sample standard deviation,
+printed as its shortest decimal in ns. The header's clock read cost and
+latency relative error are float64 measurements, printed the same way.
 
 A **metric line** carries a result value that is not a timing
 (`report.AddMetric`), for example the modularity of a partition:

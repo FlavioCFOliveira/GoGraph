@@ -338,8 +338,8 @@ func TestMetricsInBenchFile(t *testing.T) {
 		}
 	}
 	want := []string{
-		"BenchmarkPerf/demo/metric/quality/cliques/round=0\t1\t0.75 modularity\t1e-07 l1-error",
-		"BenchmarkPerf/demo/metric/quality/cliques/round=1\t1\t0.75 modularity\t1e-07 l1-error",
+		"BenchmarkPerf/demo/metric/quality/cliques/round=0\t1\t0.75 modularity\t0.0000001 l1-error",
+		"BenchmarkPerf/demo/metric/quality/cliques/round=1\t1\t0.75 modularity\t0.0000001 l1-error",
 	}
 	if len(lines) != 3 || !strings.HasPrefix(lines[0], "BenchmarkPerf/demo/Work/round=2\t") || lines[1] != want[0] || lines[2] != want[1] {
 		t.Fatalf("benchmark lines:\n%s", strings.Join(lines, "\n"))

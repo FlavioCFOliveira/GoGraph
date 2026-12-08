@@ -253,8 +253,8 @@ func (h *Header) Text() string {
 	w("cpu", h.CPU)
 	w("cpus", fmt.Sprintf("GOMAXPROCS=%d NumCPU=%d perf=%d eff=%d", h.GOMAXPROCS, h.NumCPU, h.CoreClasses.Performance, h.CoreClasses.Efficiency))
 	w("memory", fmt.Sprintf("GOGC=%s GOMEMLIMIT=%d", h.GOGC, h.GOMEMLIMIT))
-	w("clock", fmt.Sprintf("resolution %d ns, read %s ns", h.ClockResNs, strconv.FormatFloat(h.ClockReadNs, 'g', -1, 64)))
-	w("latency", fmt.Sprintf("exact nearest-rank quantiles of every sample (relative error %s)", strconv.FormatFloat(h.LatencyError, 'g', -1, 64)))
+	w("clock", fmt.Sprintf("resolution %d ns, read %s ns", h.ClockResNs, strconv.FormatFloat(h.ClockReadNs, 'f', -1, 64)))
+	w("latency", fmt.Sprintf("exact nearest-rank quantiles of every sample (relative error %s)", strconv.FormatFloat(h.LatencyError, 'f', -1, 64)))
 	w("data dir", fmt.Sprintf("%s (%s %s)", h.DataDir.Path, h.DataDir.MountPoint, h.DataDir.FSType))
 	w("out dir", fmt.Sprintf("%s (%s %s)", h.OutDir.Path, h.OutDir.MountPoint, h.OutDir.FSType))
 	w("fsync", h.FsyncLatency)
@@ -286,7 +286,7 @@ func (h *Header) benchConfig() [][2]string {
 		{"gomaxprocs", strconv.Itoa(h.GOMAXPROCS)}, {"numcpu", strconv.Itoa(h.NumCPU)},
 		{"gogc", h.GOGC}, {"gomemlimit", strconv.FormatInt(h.GOMEMLIMIT, 10)}, {"fsync", h.FsyncLatency},
 		{"clock-resolution-ns", strconv.FormatInt(h.ClockResNs, 10)},
-		{"latency-rel-error", strconv.FormatFloat(h.LatencyError, 'g', -1, 64)},
+		{"latency-rel-error", strconv.FormatFloat(h.LatencyError, 'f', -1, 64)},
 	}
 	if h.CPU == "" { // as go test, no "cpu:" line when the model is unknown
 		kv = slices.DeleteFunc(kv, func(p [2]string) bool { return p[0] == "cpu" })

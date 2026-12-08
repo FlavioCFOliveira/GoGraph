@@ -137,7 +137,7 @@ func (s *Sink) metricLine(m *Metric) string {
 	b.WriteString("\t1")
 	for _, v := range m.Values {
 		b.WriteByte('\t')
-		b.WriteString(strconv.FormatFloat(v.Value, 'g', -1, 64))
+		b.WriteString(ff(v.Value)) // shortest decimal of the float64, no exponent
 		b.WriteByte(' ')
 		b.WriteString(v.Unit)
 	}

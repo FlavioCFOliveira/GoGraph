@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/big"
 	"slices"
 	"strconv"
 	"strings"
@@ -88,6 +89,7 @@ func (v View) perRecord() bool { return v.Kind == All || v.Kind == SelectByPrefi
 // AllocNote states what the columns hold: it is printed under every table.
 const AllocNote = "note: Operation is the record path; fixture 'yes' marks the build of a fixture or long-lived state (perf.TaskType.Fixture): real GoGraph work, but a one-off build rate, not benchmark throughput; " +
 	"elapsed columns are per-record ElapsedNs, the exact union of the Do intervals the record contains (Setup, Teardown, Verify, controls and framework work are never included); " +
+	"every value except stddev is exact: rate, wall rate, mean, B/op, allocs/op, gc/op and overlap are computed in exact rational arithmetic and printed digit for digit when their decimal expansion terminates, otherwise as the shortest decimal of their nearest float64, never with an exponent; durations are shown in h/m/s/ms/µs only when the value is a whole number of nanoseconds (an exact conversion), otherwise in ns; stddev is irrational in general and is the shortest decimal of its correctly rounded float64, in ns; " +
 	"rate is the median of per-record count/elapsed and wall rate is count over the exact union of the row's own records' measured work, '-' when that union cannot be determined exactly, for a disabled ('-') item, a mixed-unit sequence (count '-') or an untimed record; " +
 	"p50/p99/p999/max lat are exact nearest-rank quantiles of every latency sample of '>' sequences, and 'lat n' is the number of samples, '(1/k)' when latency.every = k sampled one execution in k ('-' without samples); " +
 	"timing columns are '-' for records run with alloc.exact = true, whose stop-the-world reads perturb timings; " +
@@ -103,20 +105,21 @@ type row struct {
 	bg       int64
 	expected int64
 	unit     string
-	hasCount bool    // a single-unit row: count and bg are counts
-	rate     float64 // median of per-record rates
-	hasRate  bool
-	wall     float64 // count / exact union of the row's records' measured work
-	hasWall  bool
-	elapsed  stats.Summary
+	hasCount bool     // a single-unit row: count and bg are counts
+	rate     *big.Rat // exact median of per-record rates
+	wall     *big.Rat // count / exact union of the row's records' measured work
+	mean     *big.Rat // exact mean of ElapsedNs
+	minNs    int64
+	maxNs    int64
+	stddev   float64 // correctly rounded sample standard deviation of ElapsedNs
 	timed    bool
 	lat      *stats.Samples
 	every    int64
 	alloc    bool
-	bop      float64
-	aop      float64
-	gop      float64
-	overlap  float64
+	bop      *big.Rat
+	aop      *big.Rat
+	gop      *big.Rat
+	overlap  *big.Rat
 	paced    bool
 	late     int64
 	sweeps   []string
@@ -178,8 +181,9 @@ func makeRow(g []perf.Record, v View, sweeps []perf.Property) row {
 		r.round = g[0].Round
 	}
 	r.fixture = fixtureCell(g)
-	rates := make([]float64, 0, len(g))
+	rates := make([]*big.Rat, 0, len(g))
 	els := make([]float64, 0, len(g))
+	sumNs := new(big.Int)
 	var allocB, allocO, gcs uint64
 	var overlap int64
 	allRate := true
@@ -192,13 +196,20 @@ func makeRow(g []perf.Record, v View, sweeps []perf.Property) row {
 		r.bg += rec.Background
 		r.expected += rec.Expected
 		if !rec.Untimed {
+			if !r.timed || rec.ElapsedNs < r.minNs {
+				r.minNs = rec.ElapsedNs
+			}
+			if !r.timed || rec.ElapsedNs > r.maxNs {
+				r.maxNs = rec.ElapsedNs
+			}
 			r.timed = true
-			els = append(els, float64(rec.ElapsedNs))
+			els = append(els, float64(rec.ElapsedNs)) // exact: ns below 2^53
+			sumNs.Add(sumNs, big.NewInt(rec.ElapsedNs))
 		}
 		if !rateRecord(rec) {
 			allRate = false
 		} else if rec.ElapsedNs > 0 {
-			rates = append(rates, stats.Rate(rec.Count, rec.ElapsedNs))
+			rates = append(rates, stats.RateRat(rec.Count, rec.ElapsedNs))
 		}
 		if rec.Latency != nil && rec.Latency.Count() > 0 {
 			if r.lat == nil {
@@ -221,19 +232,22 @@ func makeRow(g []perf.Record, v View, sweeps []perf.Property) row {
 		}
 	}
 	if allRate && len(rates) > 0 {
-		r.rate, r.hasRate = stats.Summarize(rates).Median, true
+		r.rate = stats.MedianRat(rates)
 	}
 	if u, ok := MeasuredUnion(g); allRate && ok && u > 0 {
-		r.wall, r.hasWall = stats.Rate(r.count, u), true
+		r.wall = stats.RateRat(r.count, u)
 	}
-	r.elapsed = stats.Summarize(els)
+	if r.timed {
+		r.mean = new(big.Rat).SetFrac(sumNs, big.NewInt(int64(len(els))))
+		r.stddev = stats.Summarize(els).StdDev
+	}
 	if r.alloc && r.hasCount && r.count > 0 {
-		c := float64(r.count)
-		r.bop, r.aop, r.gop = float64(allocB)/c, float64(allocO)/c, float64(gcs)/c
+		c := big.NewInt(r.count)
+		r.bop, r.aop, r.gop = perUnit(allocB, c), perUnit(allocO, c), perUnit(gcs, c)
 	} else {
 		r.alloc = false
 	}
-	r.overlap = float64(overlap) / float64(len(g))
+	r.overlap = big.NewRat(overlap, int64(len(g)))
 	for _, p := range sweeps {
 		val := ""
 		for i := range g {
@@ -278,15 +292,15 @@ func (r *row) cells() []string {
 		count, bg = strconv.FormatInt(r.count, 10), strconv.FormatInt(r.bg, 10)
 	}
 	rate, wall := "-", "-"
-	if r.hasRate {
-		rate = num(r.rate) + " " + r.unit + "/s"
+	if r.rate != nil {
+		rate = stats.DecimalString(r.rate) + " " + r.unit + "/s"
 	}
-	if r.hasWall {
-		wall = num(r.wall) + " " + r.unit + "/s"
+	if r.wall != nil {
+		wall = stats.DecimalString(r.wall) + " " + r.unit + "/s"
 	}
 	el := []string{"-", "-", "-", "-"}
 	if r.timed {
-		el = []string{dur(r.elapsed.Mean), dur(r.elapsed.Min), dur(r.elapsed.Max), dur(r.elapsed.StdDev)}
+		el = []string{durRat(r.mean), durNs(r.minNs), durNs(r.maxNs), floatNs(r.stddev)}
 	}
 	lat := []string{"-", "-", "-", "-", "-"}
 	if h := r.lat; h != nil && h.Count() > 0 {
@@ -294,11 +308,11 @@ func (r *row) cells() []string {
 		if r.every > 1 {
 			n += " (1/" + strconv.FormatInt(r.every, 10) + ")"
 		}
-		lat = []string{dur(float64(h.P50())), dur(float64(h.P99())), dur(float64(h.P999())), dur(float64(h.Max())), n}
+		lat = []string{durNs(h.P50()), durNs(h.P99()), durNs(h.P999()), durNs(h.Max()), n}
 	}
 	alloc := []string{"-", "-", "-"}
 	if r.alloc {
-		alloc = []string{num(r.bop), num(r.aop), num(r.gop)}
+		alloc = []string{stats.DecimalString(r.bop), stats.DecimalString(r.aop), stats.DecimalString(r.gop)}
 	}
 	late := "-"
 	if r.paced {
@@ -309,25 +323,37 @@ func (r *row) cells() []string {
 	cells = append(cells, el...)
 	cells = append(cells, lat...)
 	cells = append(cells, alloc...)
-	cells = append(cells, num(r.overlap), late)
+	cells = append(cells, stats.DecimalString(r.overlap), late)
 	return append(cells, r.sweeps...)
 }
 
-// dur writes a duration in nanoseconds exactly: a whole number of
-// nanoseconds as a time.Duration, anything else as its exact float64 in ns.
-func dur(ns float64) string {
+// perUnit is total/count exactly; count is positive.
+func perUnit(total uint64, count *big.Int) *big.Rat {
+	return new(big.Rat).SetFrac(new(big.Int).SetUint64(total), count)
+}
+
+// durNs writes a whole number of nanoseconds as a time.Duration: an exact
+// conversion to h, m, s, ms or µs.
+func durNs(ns int64) string { return time.Duration(ns).String() }
+
+// durRat writes an exact duration in nanoseconds: as a time.Duration when it
+// is a whole number of nanoseconds, otherwise as stats.DecimalString in ns
+// (no unit conversion, no exponent).
+func durRat(ns *big.Rat) string {
+	if ns.IsInt() && ns.Num().IsInt64() {
+		return durNs(ns.Num().Int64())
+	}
+	return stats.DecimalString(ns) + "ns"
+}
+
+// floatNs writes an irrational duration (a standard deviation) in ns as the
+// shortest decimal of its float64, without exponent; NaN is "-".
+func floatNs(ns float64) string {
 	if math.IsNaN(ns) {
 		return "-"
 	}
-	if ns == math.Trunc(ns) && math.Abs(ns) < 1<<62 {
-		return time.Duration(int64(ns)).String()
-	}
-	return num(ns) + "ns"
+	return strconv.FormatFloat(ns, 'f', -1, 64) + "ns"
 }
-
-// num writes f exactly: the shortest decimal that reads back as the same
-// float64.
-func num(f float64) string { return strconv.FormatFloat(f, 'g', -1, 64) }
 
 func writeTable(w io.Writer, v View, rows []row, sweeps []perf.Property, nrec int) error {
 	if _, err := fmt.Fprintf(w, "------------> %s (%d rows from %d records)\n", v.title(), len(rows), nrec); err != nil {

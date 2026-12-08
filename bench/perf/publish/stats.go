@@ -52,9 +52,11 @@ func quantile(sorted []int64, num, den int) int64 {
 	return sorted[max(0, min(i, n-1))]
 }
 
-// fv writes v as the shortest decimal that reads back as the same float64:
-// it feeds benchstat, a machine reader, so no digit is dropped.
-func fv(v float64) string { return strconv.FormatFloat(v, 'g', -1, 64) }
+// fv writes the exact value v for benchstat with stats.DecimalString: digit
+// for digit when its decimal expansion terminates, otherwise the shortest
+// decimal of its nearest float64; never with an exponent. benchstat reads
+// either as the float64 nearest to v.
+func fv(v *big.Rat) string { return stats.DecimalString(v) }
 
 // ratF is the float64 nearest to r.
 func ratF(r *big.Rat) float64 {
@@ -109,7 +111,7 @@ func ciOver(sd *sampleDir, w int, f func(*level) *big.Rat) (*big.Rat, string) {
 }
 
 // benchLines writes one Go benchmark line per process, class and level, each
-// value the float64 nearest to its exact per-process value.
+// value its exact per-process value written by fv.
 func benchLines(w io.Writer, sd *sampleDir) error {
 	var b strings.Builder
 	for _, p := range sd.procs {
@@ -117,12 +119,12 @@ func benchLines(w io.Writer, sd *sampleDir) error {
 			l := p.levels[lv]
 			for _, class := range []string{classRead, classWrite} {
 				fmt.Fprintf(&b, "Benchmark%s\t%d\t%s op/s\t%s p50-ns\t%s p99-ns\t%s p999-ns\n",
-					statName(class, lv), len(classNs(l, class)), fv(ratF(classRate(l, class))),
+					statName(class, lv), len(classNs(l, class)), fv(classRate(l, class)),
 					classQuantile(l, class, 1, 2).RatString(), classQuantile(l, class, 99, 100).RatString(), classQuantile(l, class, 999, 1000).RatString())
 			}
-			fmt.Fprintf(&b, "Benchmark%s\t%d\t%s op/s", statName(classLevel, lv), l.parOps, fv(ratF(stats.RateRat(l.parOps, l.parNs))))
+			fmt.Fprintf(&b, "Benchmark%s\t%d\t%s op/s", statName(classLevel, lv), l.parOps, fv(stats.RateRat(l.parOps, l.parNs)))
 			if sd.allocMeasured(lv) && l.parOps > 0 {
-				fmt.Fprintf(&b, "\t%s B/op\t%s allocs/op", fv(ratF(perOp(l.parBytes, l.parOps))), fv(ratF(perOp(l.parObjects, l.parOps))))
+				fmt.Fprintf(&b, "\t%s B/op\t%s allocs/op", fv(perOp(l.parBytes, l.parOps)), fv(perOp(l.parObjects, l.parOps)))
 			}
 			b.WriteByte('\n')
 		}
