@@ -176,6 +176,11 @@ type fusableProjItem struct {
 	// fresh marks an item whose plan is a [newRefsRowBindPlan]: its context is
 	// built on fresh slots ([rowBindPlan.fresh]).
 	fresh bool
+	// plan is the item's own bind plan, the one its unfused closure reads. The
+	// fused closure's unbracketed fallback reads the same plan rather than making
+	// a second one from the same inputs, which cost an allocation and a fresh
+	// resolution per item per execution (rmp #3329).
+	plan *rowBindPlan
 }
 
 // projRowBinder is the [exec.RowBinder] that holds one projection body's shared
@@ -429,6 +434,7 @@ func fusionPreservesEveryItem(union map[string]*nodeScalarUse, items []fusablePr
 // general-path item in one body resolves against the same input layout, because
 // buildIRProjection does not touch the schema map until after the pass.
 func newProjRowBinder(
+	siteKey any,
 	items []fusableProjItem,
 	rs rowSchema,
 	g *lpg.ReadView[string, float64],
@@ -439,11 +445,18 @@ func newProjRowBinder(
 	if len(items) < projFusionMinItems || projFusionDisabled.Load() {
 		return nil, nil
 	}
-	union, ok := unionNodeScalarUses(items)
-	if !ok || !fusionPreservesEveryItem(union, items) {
+	union, ok := bopts.fusionUnion(siteKey, items)
+	if !ok {
 		return nil, nil
 	}
-	b := &projRowBinder{bp: newRowBindPlan(rs, bopts, g, union)}
+	// Keyed, so an execution of a cached plan reuses the binding program an
+	// earlier one resolved (rmp #3329). The key is distinct from every item's own
+	// key: the fused plan binds the union analysis, not any one item's.
+	var bindKey any
+	if siteKey != nil {
+		bindKey = projFusionKey{site: siteKey}
+	}
+	b := &projRowBinder{bp: newKeyedRowBindPlan(bindKey, rs, bopts, g, union)}
 	for i := range items {
 		b.owned = b.owned || items[i].owned
 		b.fresh = b.fresh || items[i].fresh
@@ -453,12 +466,16 @@ func newProjRowBinder(
 		capturedExpr := it.expr
 		// The item's OWN plan, for the unbracketed fallback below: it carries the
 		// item's own analysis, not the fusion union, exactly as the fallback used
-		// to pass items[i].use to evalRowPooled.
-		var itemPlan *rowBindPlan
-		if it.fresh {
-			itemPlan = newRefsRowBindPlan(nil, rs, bopts, g, it.use)
-		} else {
-			itemPlan = newRowBindPlan(rs, bopts, g, it.use)
+		// to pass items[i].use to evalRowPooled. It is the plan the item's unfused
+		// closure was built with — the same schema snapshot, analysis and freshness
+		// — so it is shared rather than made again (rmp #3329).
+		itemPlan := it.plan
+		if itemPlan == nil {
+			if it.fresh {
+				itemPlan = newRefsRowBindPlan(nil, rs, bopts, g, it.use)
+			} else {
+				itemPlan = newRowBindPlan(rs, bopts, g, it.use)
+			}
 		}
 		owned := it.owned
 		fns[i] = func(row exec.Row) (expr.Value, error) {
@@ -477,4 +494,107 @@ func newProjRowBinder(
 		}
 	}
 	return b, fns
+}
+
+// projFusionKey names a projection body's fused bind plan in the plan-cache
+// entry's program memo (rmp #3329): site is the body's layout key, its first
+// item. A distinct type, so the fused plan never shares a key with an item's own.
+type projFusionKey struct {
+	site any
+}
+
+// fusionUnionEntry is one memoised fusion decision for a projection body: the
+// per-item analyses it was derived from, the union [unionNodeScalarUses] built
+// from them, and whether the body may fuse at all. Immutable once stored.
+type fusionUnionEntry struct {
+	uses  []map[string]*nodeScalarUse
+	union map[string]*nodeScalarUse
+	ok    bool
+}
+
+// fusionUnion returns [unionNodeScalarUses] of items and whether the body may fuse
+// (the union exists and [fusionPreservesEveryItem] holds), answered from the
+// plan-cache entry's layout memo when an earlier execution derived it from the
+// same analyses (rmp #3329).
+//
+// # Why it is memoised
+//
+// The union was rebuilt on every execution — fresh maps and fresh
+// [nodeScalarUse] values — so the fused bind plan, whose program reuse compares
+// those value POINTERS ([bindProgram.reusableFor]), could never reuse a program
+// and resolved afresh every time. Measured at 8 workers on the Portal BASE point
+// lookups: unionNodeScalarUses 0.60 s and the fresh resolution 0.48 s of a 30.9 s
+// profile. A stable union is what lets the existing program memo serve the plan.
+//
+// # Why reuse is exact
+//
+// The decision is a pure function of the per-item analyses, which are immutable
+// ([nodeScalarUseMemo]). A stored entry is reused only when every item's analysis
+// has the same variables bound to the same [nodeScalarUse] pointers as the ones it
+// was derived from ([sameScalarUses]); anything else is derived afresh, exactly as
+// before. A stored union is read-only for every consumer, as the per-item
+// analyses already are.
+//
+// # Concurrency and bound
+//
+// Safe for concurrent use: entries are published once with LoadOrStore and never
+// overwritten. At most [layoutMemoMaxEntries] bodies per plan; past it every
+// execution derives afresh.
+func (b *buildOpts) fusionUnion(siteKey any, items []fusableProjItem) (map[string]*nodeScalarUse, bool) {
+	var lm *layoutMemo
+	if b != nil {
+		lm = b.layoutMemo
+	}
+	if lm == nil || siteKey == nil {
+		union, ok := unionNodeScalarUses(items)
+		return union, ok && fusionPreservesEveryItem(union, items)
+	}
+	if v, ok := lm.fusion.Load(siteKey); ok {
+		//nolint:forcetypeassert // the fusion map is unexported and only ever stores *fusionUnionEntry
+		e := v.(*fusionUnionEntry)
+		if e.matches(items) {
+			lm.fusionHits.Add(1)
+			return e.union, e.ok
+		}
+	}
+	union, ok := unionNodeScalarUses(items)
+	ok = ok && fusionPreservesEveryItem(union, items)
+	if lm.fusionEntries.Load() < layoutMemoMaxEntries {
+		uses := make([]map[string]*nodeScalarUse, len(items))
+		for i := range items {
+			uses[i] = items[i].use
+		}
+		if _, loaded := lm.fusion.LoadOrStore(siteKey, &fusionUnionEntry{uses: uses, union: union, ok: ok}); !loaded {
+			lm.fusionEntries.Add(1)
+		}
+	}
+	return union, ok
+}
+
+// matches reports whether e was derived from exactly the analyses of items.
+func (e *fusionUnionEntry) matches(items []fusableProjItem) bool {
+	if len(e.uses) != len(items) {
+		return false
+	}
+	for i := range items {
+		if !sameScalarUses(e.uses[i], items[i].use) {
+			return false
+		}
+	}
+	return true
+}
+
+// sameScalarUses reports whether a and b are both nil, or both non-nil and bind
+// the same names to the same [nodeScalarUse] pointers. Pointer equality suffices
+// because the analyses are immutable once memoised.
+func sameScalarUses(a, b map[string]*nodeScalarUse) bool {
+	if (a == nil) != (b == nil) || len(a) != len(b) {
+		return false
+	}
+	for name, u := range a {
+		if w, ok := b[name]; !ok || w != u {
+			return false
+		}
+	}
+	return true
 }

@@ -13330,6 +13330,8 @@ func buildOperatorRec(
 			ExcludedRelCols: excludedCols,
 			// Decided per plan by collectPruneVLE (#2164); see vle_prune_plan.go.
 			PruneToEndpoints: bopts != nil && bopts.pruneVLE[p],
+			// Shared per cached CSR pair rather than rebuilt per execution (rmp #3328).
+			RevToFwd: revToFwdSourceFor(bopts),
 		}
 		// The filter travels with the adjacency, both resolved at execution time; see
 		// [expandAdjacencySource].
@@ -16253,15 +16255,25 @@ func tryBuildIndexSeekFromSelection(
 			}
 			guard.admit = admit
 		}
-		if op, ok := tryNamedHashSeek(idxMgr, label, propKey, seekVal, &guard, pending); ok {
-			schema[nodeVar] = schemaWidth(schema)
-			bopts.hints.claimIndex(nodeVar, label, propKey)
-			return op, true, nil
+		// The transaction has already moved this coordinate in the graph without
+		// the index being told, so the index's posting list is not this reader's
+		// answer (rmp #2814). Declining hands the shape back to the scan+filter,
+		// which reads the writer view and is right in both directions — the lost
+		// row and the fabricated one. Checked before the catalog is consulted, so
+		// a blocked coordinate costs no index lookup.
+		if pending.blocksNodeIndex(label, propKey) {
+			continue
 		}
-		if op, ok := tryAnyHashSeek(idxMgr, label, propKey, seekVal, &guard, pending); ok {
-			schema[nodeVar] = schemaWidth(schema)
-			bopts.hints.claimIndex(nodeVar, label, propKey)
-			return op, true, nil
+		// The covering hash indexes, in the order the seek tries them: the
+		// auto-named one first, then every other in catalog order. Resolved once
+		// per catalog epoch per cached plan (rmp #3329); see
+		// [buildOpts.coveringHashIndexes].
+		for _, sub := range bopts.coveringHashIndexes(idxMgr, label, propKey) {
+			if op, ok := tryNewHashSeekGuarded(sub, seekVal, &guard); ok {
+				schema[nodeVar] = schemaWidth(schema)
+				bopts.hints.claimIndex(nodeVar, label, propKey)
+				return op, true, nil
+			}
 		}
 	}
 	return nil, false, nil
@@ -16355,50 +16367,6 @@ func indexDeclaresNodeKey(sub index.Subscriber, label, propKey string) bool {
 		return true
 	}
 	return bl == label && bp == propKey
-}
-
-// tryNamedHashSeek looks up the auto-named hash index for a (label,
-// propKey) pair and returns the seek operator + true when present
-// and applicable to seekVal.
-func tryNamedHashSeek(idxMgr *index.Manager, label, propKey string, seekVal expr.Value, guard *hashSeekGuard, pending *pendingIndexDelta) (exec.Operator, bool) {
-	if label == "" || propKey == "" {
-		return nil, false
-	}
-	// The transaction has already moved this coordinate in the graph without the
-	// index being told, so the index's posting list is not this reader's answer
-	// (rmp #2814). Declining hands the shape back to the scan+filter, which reads
-	// the writer view and is right in both directions — the lost row and the
-	// fabricated one.
-	if pending.blocksNodeIndex(label, propKey) {
-		return nil, false
-	}
-	wantName := strings.ToLower(label) + "_" + strings.ToLower(propKey) + "_hash"
-	sub, err := idxMgr.GetIndex(wantName)
-	if err != nil || sub.Kind() != "hash" || !indexCoversNode(sub, label, propKey) {
-		return nil, false
-	}
-	return tryNewHashSeekGuarded(sub, seekVal, guard)
-}
-
-// tryAnyHashSeek iterates every registered index and returns the
-// first hash index that both covers the (label, propKey) predicate and can
-// serve seekVal. It is the fallback when the named-index lookup misses.
-func tryAnyHashSeek(idxMgr *index.Manager, label, propKey string, seekVal expr.Value, guard *hashSeekGuard, pending *pendingIndexDelta) (exec.Operator, bool) {
-	// See [tryNamedHashSeek]: the same decline, applied before the listing walk so
-	// a blocked coordinate costs no GetIndex calls (rmp #2814).
-	if pending.blocksNodeIndex(label, propKey) {
-		return nil, false
-	}
-	for _, name := range idxMgr.ListIndexes() {
-		sub, err := idxMgr.GetIndex(name)
-		if err != nil || sub.Kind() != "hash" || !indexCoversNode(sub, label, propKey) {
-			continue
-		}
-		if op, ok := tryNewHashSeekGuarded(sub, seekVal, guard); ok {
-			return op, true
-		}
-	}
-	return nil, false
 }
 
 // extractEqFromAST extracts (propKey, seekVal, true) from a
@@ -20052,7 +20020,7 @@ func buildIRProjection(
 				// scalarUse is now the GATED analysis — exactly what this item's
 				// closure hands populateRowCtx — which is what the fusion union
 				// must be built from (#2658).
-				fusable = append(fusable, fusableProjItem{idx: i, expr: capturedExpr, use: scalarUse, owned: owned, fresh: itemPlan.fresh})
+				fusable = append(fusable, fusableProjItem{idx: i, expr: capturedExpr, use: scalarUse, owned: owned, fresh: itemPlan.fresh, plan: itemPlan})
 				if owned {
 					evalFn = func(row exec.Row) (expr.Value, error) {
 						countProjRowCtxBuild()
@@ -20192,7 +20160,7 @@ func buildIRProjection(
 	// general-path items, and whenever the shared materialisation level would
 	// demote any single item; see projection_fusion.go.
 	var projBinder exec.RowBinder
-	if binder, fns := newProjRowBinder(fusable, generalSnap, g, params, reg, bopts); binder != nil {
+	if binder, fns := newProjRowBinder(layoutKey, fusable, generalSnap, g, params, reg, bopts); binder != nil {
 		for k := range fusable {
 			projItems[fusable[k].idx].Eval = fns[k]
 		}
@@ -27087,6 +27055,7 @@ func buildShortestPathWithPred(
 	if p.All {
 		op := exec.NewAllShortestPaths(child, expandAdjacencySource(bopts, g, p.RelTypes), dir, srcCol, dstCol).
 			WithTypeFilter(edgeType).
+			WithRevToFwdSource(revToFwdSourceFor(bopts)).
 			WithHopBounds(p.MinDepth, maxHops).
 			WithOptional(p.Optional)
 		if pathPred != nil {
@@ -27099,6 +27068,7 @@ func buildShortestPathWithPred(
 	}
 	op := exec.NewShortestPath(child, expandAdjacencySource(bopts, g, p.RelTypes), dir, srcCol, dstCol).
 		WithTypeFilter(edgeType).
+		WithRevToFwdSource(revToFwdSourceFor(bopts)).
 		WithHopBounds(p.MinDepth, maxHops).
 		WithOptional(p.Optional)
 	if pathPred != nil {

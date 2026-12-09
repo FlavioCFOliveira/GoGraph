@@ -86,7 +86,9 @@ import (
 //     workload the retained pair is still reachable while the next pair is being
 //     built, so four snapshots can be live at once against an uncached two.
 //
-// Roughly (V+1)·8 + E·24 bytes per direction. No EngineOptions result-memory
+// Roughly (V+1)·8 + E·24 bytes per direction, plus E·8 bytes for the
+// reverse→forward position table once a reverse-traversing search has asked for
+// it (rmp #3328, [csrPairCache.revToFwdFor]). No EngineOptions result-memory
 // ceiling covers it (those bound result and aggregation memory), so
 // [EngineOptions.DisableCSRPairCache] exists for an Engine that is long-lived over
 // a large graph and would rather pay the rebuild than the retention.
@@ -193,9 +195,18 @@ type csrPairCache struct {
 	// invalidation. The per-type-set LRU it replaced had to carry the pair key as a
 	// second component to say the same thing (rmp #2293), and had to be consulted
 	// through a second mutex on every outer row. Both are gone.
-	col   *exec.RelTypeColumn
-	key   csrPairKey
-	valid bool
+	col *exec.RelTypeColumn
+	// rtf is the reverse→forward position table slot for THIS pair (rmp #3328),
+	// created on the first reverse-traversing search against the pair and dropped
+	// with it. It lives here for the reason col does: the table indexes the pair's
+	// reverse positions, so the pair's replacement is its invalidation. See
+	// [csrPairCache.revToFwdFor].
+	rtf *revToFwdSlot
+	// revToFwdBuilds counts the shared table builds, so a test can prove the
+	// table is built once per pair rather than once per execution.
+	revToFwdBuilds atomic.Uint64
+	key            csrPairKey
+	valid          bool
 	// flight is the pair build other missers may wait on, nil when none runs;
 	// colFlight is the same for the column. See the type's doc for why there
 	// is at most one of each.
@@ -628,7 +639,74 @@ func (c *csrPairCache) put(key csrPairKey, fwd, rev *csr.CSR[float64]) {
 	}
 	// The column describes the OUTGOING pair's arc positions, so it must not
 	// survive the pair it was built for.
-	c.fwd, c.rev, c.col, c.key, c.valid = fwd, rev, nil, key, true
+	c.fwd, c.rev, c.col, c.rtf, c.key, c.valid = fwd, rev, nil, nil, key, true
+}
+
+// revToFwdSlot is the shared reverse→forward table of one cached pair. table is
+// written once, inside once, and read only after once.Do returns, which orders it.
+type revToFwdSlot struct {
+	once  sync.Once
+	table []uint64
+}
+
+// revToFwdFor is the [exec.RevToFwdSource] of the engine cache (rmp #3328). It
+// returns the reverse→forward position table of the pair (fwd, rev) when that
+// pair IS the cached entry — compared by pointer identity, so a pair this cache
+// did not hand out (a write transaction's private pair, an entry replaced since
+// the statement resolved its pair) is never served a table — and nil otherwise,
+// in which case the operator builds its own, as before.
+//
+// # Built once per pair, shared read-only
+//
+// The table is built by [exec.BuildRevToFwd], outside the cache mutex, at most
+// once per entry: concurrent first callers for the same entry wait on the slot's
+// sync.Once rather than each running their own O(V+E) pass, which bounds the
+// transient memory of a cold burst to one table. The wait is bounded by one build
+// and carries no context, for the reason [csrPairCache.pairFor] gives. A build
+// that panics leaves the slot done with a nil table, so every later caller for
+// that entry builds privately — the behaviour before this cache — and the panic
+// surfaces on the goroutine that ran the build.
+//
+// # Invalidation and bound
+//
+// [csrPairCache.put] replaces the slot together with the pair, so a table can
+// never outlive the pair it describes, and the cache holds at most one table:
+// 8 bytes per reverse arc, retained for as long as the pair is.
+func (c *csrPairCache) revToFwdFor(fwd, rev exec.CSRAdjacency) []uint64 {
+	if c == nil {
+		return nil
+	}
+	f, fok := fwd.(*csr.CSR[float64])
+	r, rok := rev.(*csr.CSR[float64])
+	if !fok || !rok || f == nil || r == nil {
+		return nil
+	}
+	c.mu.Lock()
+	if !c.valid || c.fwd != f || c.rev != r {
+		c.mu.Unlock()
+		return nil
+	}
+	slot := c.rtf
+	if slot == nil {
+		slot = &revToFwdSlot{}
+		c.rtf = slot
+	}
+	c.mu.Unlock()
+	slot.once.Do(func() {
+		c.revToFwdBuilds.Add(1)
+		slot.table = exec.BuildRevToFwd(f, r)
+	})
+	return slot.table
+}
+
+// revToFwdSourceFor returns the shared reverse→forward table source of the build's
+// engine cache, or nil when the build has no cache (every operator then builds
+// its own table).
+func revToFwdSourceFor(bopts *buildOpts) exec.RevToFwdSource {
+	if bopts == nil || bopts.csrPairCache == nil {
+		return nil
+	}
+	return bopts.csrPairCache.revToFwdFor
 }
 
 // csrPairBytes is the resident size of one CSR's arrays: 8 bytes per vertex

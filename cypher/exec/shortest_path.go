@@ -213,6 +213,9 @@ type ShortestPath struct {
 	// may differ between two of them; a once-only flag served a stale table then
 	// (rmp #3190). See [revToFwdMemo].
 	revMemo revToFwdMemo
+	// revSrc, when non-nil, supplies a reverse→forward table shared across
+	// executions for the pair Init resolved (rmp #3328); see [RevToFwdSource].
+	revSrc RevToFwdSource
 
 	// anchor holds the single-source tree shared by consecutive rows with a
 	// common endpoint (rmp #3320); see shortest_path_tree.go.
@@ -289,6 +292,15 @@ func (op *ShortestPath) WithHopBounds(minHops, maxHops int) *ShortestPath {
 	return op
 }
 
+// WithRevToFwdSource sets the source of the reverse→forward position table
+// shared across executions for the CSR pair Init resolves (rmp #3328). nil, the
+// default, builds the table per operator. See [RevToFwdSource]. It returns op
+// for chaining.
+func (op *ShortestPath) WithRevToFwdSource(src RevToFwdSource) *ShortestPath {
+	op.revSrc = src
+	return op
+}
+
 // WithOptional selects the OPTIONAL MATCH no-path behaviour (emit a Null-path
 // row) when optional is true; the default (false) drops the row when no path
 // exists, the MATCH behaviour. It returns op for chaining.
@@ -341,7 +353,8 @@ func (op *ShortestPath) Init(ctx context.Context) error {
 	// E=200k (BenchmarkRevToFwd). The DirOut policy is unchanged anyway: a table
 	// this operator never reads is pure cost however cheap it is.
 	if op.rev != nil && op.dir != DirOut {
-		op.revToFwd = op.revMemo.get(
+		op.revToFwd = op.revMemo.resolve(
+			op.revSrc, op.fwd, op.rev,
 			op.fwdVerts, op.fwdEdges, op.fwdHandles,
 			op.revVerts, op.revEdges, op.revHandles,
 		)
@@ -1409,6 +1422,9 @@ type AllShortestPaths struct {
 	// CorrelatedApply re-Initing this operator once per outer row builds the table
 	// once rather than once per row (rmp #2243). See [revToFwdMemo].
 	revMemo revToFwdMemo
+	// revSrc, when non-nil, supplies a reverse→forward table shared across
+	// executions for the pair Init resolved (rmp #3328); see [RevToFwdSource].
+	revSrc RevToFwdSource
 	// anchor holds the single-source tree shared by consecutive rows with a
 	// common endpoint (rmp #3320); see shortest_path_tree.go.
 	anchor spAnchor
@@ -1499,6 +1515,15 @@ func (op *AllShortestPaths) WithHopBounds(minHops, maxHops int) *AllShortestPath
 	return op
 }
 
+// WithRevToFwdSource sets the source of the reverse→forward position table
+// shared across executions for the CSR pair Init resolves (rmp #3328). nil, the
+// default, builds the table per operator. See [RevToFwdSource]. It returns op
+// for chaining.
+func (op *AllShortestPaths) WithRevToFwdSource(src RevToFwdSource) *AllShortestPaths {
+	op.revSrc = src
+	return op
+}
+
 // WithOptional selects the OPTIONAL MATCH no-path behaviour (emit a single
 // Null-path row) when optional is true; the default (false) drops the row. It
 // returns op for chaining.
@@ -1533,7 +1558,8 @@ func (op *AllShortestPaths) Init(ctx context.Context) error {
 		op.revHandles = op.rev.HandlesSlice()
 		// Rebuilt only when this Init resolved a different CSR pair from the last;
 		// see [revToFwdMemo] for why Init runs once per outer row.
-		op.revToFwd = op.revMemo.get(
+		op.revToFwd = op.revMemo.resolve(
+			op.revSrc, op.fwd, op.rev,
 			op.fwdVerts, op.fwdEdges, op.fwdHandles,
 			op.revVerts, op.revEdges, op.revHandles,
 		)

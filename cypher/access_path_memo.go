@@ -37,6 +37,7 @@ package cypher
 // epoch, which are ordered before the change that advanced it.
 
 import (
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -60,6 +61,123 @@ type accessPathMemo struct {
 	// hits counts the builder walks the memo answered, so a test can prove it is
 	// consulted rather than merely populated.
 	hits atomic.Int64
+
+	// hashSeek maps a (label, property) to the covering hash indexes an equality
+	// seek tries for it (rmp #3329); see [buildOpts.coveringHashIndexes].
+	// hashSeekKey -> *hashSeekCandidates.
+	hashSeek        sync.Map
+	hashSeekEntries atomic.Int64
+	// hashSeekHits and hashSeekWalks count the resolutions answered from the memo
+	// and the catalog walks it ran, so a test can prove repeated executions of a
+	// cached plan do not enumerate the catalog.
+	hashSeekHits, hashSeekWalks atomic.Int64
+}
+
+// hashSeekKey names one (label, property) coordinate an equality seek probes.
+type hashSeekKey struct {
+	label, prop string
+}
+
+// hashSeekCandidates is one memoised resolution: the covering hash indexes of a
+// coordinate, in seek order, when the catalog of mgr was at epoch. Immutable once
+// stored.
+type hashSeekCandidates struct {
+	mgr   *index.Manager
+	subs  []index.Subscriber
+	epoch uint64
+}
+
+// coveringHashIndexes returns the hash indexes that may serve an equality seek on
+// (label, propKey), in the order the seek tries them: the auto-named
+// "<label>_<prop>_hash" index first, then every other covering hash index in the
+// catalog's listing order (rmp #3329).
+//
+// # Why it is memoised
+//
+// Resolving the list walks the catalog — one GetIndex on the auto-generated name,
+// which on a miss also formats an error, then ListIndexes and one GetIndex per
+// registered index, each a read-lock round trip on the manager's one RWMutex. Every
+// execution of a cached point lookup repeated that walk for an answer fixed by the
+// catalog: measured at 8 workers on the Portal BASE point lookups (about 32
+// indexes, none auto-named), the walk was 8.5 % of CPU and GetIndex alone 6.2 %.
+//
+// # Why reuse is exact
+//
+// The list depends on nothing but the set of registered indexes: whether a
+// subscriber is a hash index and which bound (label, property) it covers are fixed
+// when it is registered. The list is stored with the manager and its
+// [index.Manager.CatalogEpoch] read BEFORE the walk, and reused only while that
+// epoch is current, which is the rule [buildOpts.selectionUncovered] follows: the
+// epoch advances after every registration and drop, so a reader that observes the
+// current epoch is served exactly the list its own walk would have produced. A walk
+// racing a catalog change is filed under the older epoch and is served only to
+// readers ordered before that change, to whom either catalog state was visible.
+//
+// Everything that depends on the execution stays per execution: the seek value and
+// its kind, the snapshot proof (guard) and the pending-delta decline (rmp #2814).
+//
+// # Bound
+//
+// At most [accessPathMemoMaxEntries] coordinates per plan; past the ceiling the
+// walk runs uncached, as before. A stored list may keep a dropped index reachable
+// until the coordinate is next resolved at a newer epoch or the plan-cache entry is
+// dropped — which schema DDL through the Engine does at once ([Engine.ClearPlanCache]).
+func (b *buildOpts) coveringHashIndexes(idxMgr *index.Manager, label, propKey string) []index.Subscriber {
+	if b == nil || b.accessMemo == nil || idxMgr == nil {
+		return walkCoveringHashIndexes(idxMgr, label, propKey)
+	}
+	memo := b.accessMemo
+	key := hashSeekKey{label: label, prop: propKey}
+	epoch := idxMgr.CatalogEpoch()
+	if v, ok := memo.hashSeek.Load(key); ok {
+		//nolint:forcetypeassert // the memo is unexported and stores only *hashSeekCandidates
+		vd := v.(*hashSeekCandidates)
+		if vd.mgr == idxMgr && vd.epoch == epoch {
+			memo.hashSeekHits.Add(1)
+			return vd.subs
+		}
+		memo.hashSeekWalks.Add(1)
+		vd = &hashSeekCandidates{mgr: idxMgr, epoch: epoch, subs: walkCoveringHashIndexes(idxMgr, label, propKey)}
+		// Replacing a list of an older epoch does not grow the table.
+		memo.hashSeek.Store(key, vd)
+		return vd.subs
+	}
+	memo.hashSeekWalks.Add(1)
+	subs := walkCoveringHashIndexes(idxMgr, label, propKey)
+	if memo.hashSeekEntries.Load() < accessPathMemoMaxEntries {
+		vd := &hashSeekCandidates{mgr: idxMgr, epoch: epoch, subs: subs}
+		if _, loaded := memo.hashSeek.LoadOrStore(key, vd); !loaded {
+			memo.hashSeekEntries.Add(1)
+		}
+	}
+	return subs
+}
+
+// walkCoveringHashIndexes walks the catalog for [buildOpts.coveringHashIndexes].
+// A hash index qualifies when it covers exactly (label, propKey)
+// ([indexCoversNode]). The auto-named index is listed once, first; an empty label
+// or property has no auto-named index.
+func walkCoveringHashIndexes(idxMgr *index.Manager, label, propKey string) []index.Subscriber {
+	var out []index.Subscriber
+	wantName := ""
+	if label != "" && propKey != "" {
+		name := strings.ToLower(label) + "_" + strings.ToLower(propKey) + "_hash"
+		if sub, err := idxMgr.GetIndex(name); err == nil && sub.Kind() == "hash" && indexCoversNode(sub, label, propKey) {
+			out = append(out, sub)
+			wantName = name
+		}
+	}
+	for _, name := range idxMgr.ListIndexes() {
+		if wantName != "" && name == wantName {
+			continue
+		}
+		sub, err := idxMgr.GetIndex(name)
+		if err != nil || sub.Kind() != "hash" || !indexCoversNode(sub, label, propKey) {
+			continue
+		}
+		out = append(out, sub)
+	}
+	return out
 }
 
 // uncoveredVerdict is one memoised answer: whether a bound index covered the

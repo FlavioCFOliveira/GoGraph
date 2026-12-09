@@ -53,8 +53,15 @@ type layoutMemo struct {
 	// [bindProgram.reusableFor] proves the execution would resolve the same one.
 	programs sync.Map
 
-	entries     atomic.Int64
-	progEntries atomic.Int64
+	// fusion holds each projection body's fusion decision (rmp #3329): layout key
+	// -> *fusionUnionEntry. See [buildOpts.fusionUnion].
+	fusion sync.Map
+
+	entries       atomic.Int64
+	progEntries   atomic.Int64
+	fusionEntries atomic.Int64
+	// fusionHits lets a test prove the fusion decision is consulted.
+	fusionHits atomic.Int64
 
 	// hits and misses let a test prove the memo is consulted; progHits and
 	// progMisses do the same for programs.

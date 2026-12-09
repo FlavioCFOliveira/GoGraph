@@ -257,6 +257,9 @@ type VarLengthExpand struct {
 	// once rather than once per row (rmp #2244). It guards ONLY the table: Init's
 	// per-run counters still reset on every Init (#1478). See [revToFwdMemo].
 	revMemo revToFwdMemo
+	// revSrc, when non-nil, supplies a reverse→forward table shared across
+	// executions for the pair Init resolved (rmp #3328); see [RevToFwdSource].
+	revSrc RevToFwdSource
 
 	// BFS state for the current input row. Two slices are kept and ping-ponged
 	// per BFS level: `queue` is read by runBFS while extensions are appended to
@@ -388,6 +391,10 @@ type VarLengthConfig struct {
 	// only where its own exactness argument holds (MinHops <= 1 and no
 	// ExcludedRelCols) and enumerates paths otherwise; see varlen_prune.go.
 	PruneToEndpoints bool
+	// RevToFwd, when non-nil, supplies the reverse→forward position table shared
+	// across executions for the CSR pair the operator resolves (rmp #3328). nil
+	// builds the table per operator, as before. See [RevToFwdSource].
+	RevToFwd RevToFwdSource
 }
 
 // NewVarLengthExpand creates a VarLengthExpand operator. cfg is read-only and
@@ -425,6 +432,7 @@ func NewVarLengthExpand(input Operator, src AdjacencySource, cfg *VarLengthConfi
 		maxTotalEdgesTraversed: totalCap,
 		excludedRelCols:        append([]int(nil), cfg.ExcludedRelCols...),
 		prune:                  cfg.PruneToEndpoints && cfg.MinHops <= 1 && len(cfg.ExcludedRelCols) == 0,
+		revSrc:                 cfg.RevToFwd,
 	}
 }
 
@@ -498,7 +506,8 @@ func (op *VarLengthExpand) Init(ctx context.Context) error {
 // and goes through [revToFwdMemo] so a re-Init over the same CSR pair reuses the
 // table it built before (rmp #2244).
 func (op *VarLengthExpand) buildRevToFwd() {
-	op.revToFwd = op.revMemo.get(
+	op.revToFwd = op.revMemo.resolve(
+		op.revSrc, op.fwd, op.rev,
 		op.fwdVerts, op.fwdEdges, op.fwdHandles,
 		op.revVerts, op.revEdges, op.revHandles,
 	)
