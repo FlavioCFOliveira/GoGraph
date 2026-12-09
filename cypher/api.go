@@ -26666,16 +26666,35 @@ func buildShortestPathWithPred(
 	// closure snapshots the schema so a later mutation cannot shift the columns
 	// it reads; it evaluates the predicate against a candidate's full output row,
 	// where the path variable hydrates to a PathValue through pathVarMeta.
-	var pathPred func(exec.Row) (bool, error)
+	//
+	// The per-element conjuncts of the predicate (rmp #3315) are compiled against
+	// the same schema: the node and relationship admission predicates are the
+	// conjuncts themselves, evaluated on a one-element path in the path column,
+	// so the operator can prune during the BFS; see
+	// [splitShortestPathElemPredicates] and cypher/exec/shortest_path_elem.go.
+	var (
+		pathPred                    func(exec.Row) (bool, error)
+		nodePred, relPred, restPred func(exec.Row) (bool, error)
+	)
 	if predExpr != nil {
 		predSchema := newRowSchema(copySchema(schema))
-		pathPredPlan := newRowBindPlan(predSchema, bopts, g, nil)
-		pathPred = func(out exec.Row) (bool, error) {
-			v, perr := evalRowPooled(predExpr, out, pathPredPlan, params, reg)
-			if perr != nil {
-				return false, perr
+		compile := func(e ast.Expression) func(exec.Row) (bool, error) {
+			if e == nil {
+				return nil
 			}
-			return v == expr.BoolValue(true), nil
+			plan := newRowBindPlan(predSchema, bopts, g, nil)
+			return func(out exec.Row) (bool, error) {
+				v, perr := evalRowPooled(e, out, plan, params, reg)
+				if perr != nil {
+					return false, perr
+				}
+				return v == expr.BoolValue(true), nil
+			}
+		}
+		pathPred = compile(predExpr)
+		split := splitShortestPathElemPredicates(predExpr, p.PathVar, p.RelVar)
+		if split.node != nil || split.rel != nil {
+			nodePred, relPred, restPred = compile(split.node), compile(split.rel), compile(split.rest)
 		}
 	}
 
@@ -26699,7 +26718,7 @@ func buildShortestPathWithPred(
 			WithHopBounds(p.MinDepth, maxHops).
 			WithOptional(p.Optional)
 		if pathPred != nil {
-			op = op.WithPathPredicate(pathPred)
+			op = op.WithPathPredicate(pathPred).WithElementPredicates(nodePred, relPred, restPred)
 		}
 		return op, nil
 	}
@@ -26708,7 +26727,7 @@ func buildShortestPathWithPred(
 		WithHopBounds(p.MinDepth, maxHops).
 		WithOptional(p.Optional)
 	if pathPred != nil {
-		op = op.WithPathPredicate(pathPred)
+		op = op.WithPathPredicate(pathPred).WithElementPredicates(nodePred, relPred, restPred)
 	}
 	return op, nil
 }
