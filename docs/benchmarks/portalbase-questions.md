@@ -74,11 +74,11 @@ outputs (`docs/benchmark-framework.md` § 6).
 
 Contract-splitting and legality questions compare values with the ceilings of
 direct award under the Portuguese Public Contracts Code (CCP, Decreto-Lei
-n.º 18/2008) **as in force in 2012–2014**. The defaults below are parameters, to
-be confirmed against the consolidated CCP text of that period before any
-finding is published:
+n.º 18/2008) **as in force in 2012–2014**. The values below are fixed constants
+of the queries (section 3), to be confirmed against the consolidated CCP text of
+that period before any finding is published:
 
-| Parameter | Default | Meaning |
+| Name | Value | Meaning |
 |---|---:|---|
 | `$goodsCeiling` | 75 000 € | direct award, goods and services (CCP art. 20.º, n.º 1, a), 2008 wording) |
 | `$worksCeiling` | 150 000 € | direct award, public works (CCP art. 19.º, a), 2008 wording) |
@@ -101,19 +101,36 @@ only.
 
 ## 2. Execution model
 
-* **One task per question.** Each question `Qnnn` is a task of the `portalbase`
-  family. `Setup` builds the parameter pools (section 3) and, for algorithm
-  questions, the projection (section 9); `Do` runs the query or the algorithm
-  only; `Verify` digests the result rows in order (`docs/benchmark-framework.md`
-  § 5). Read questions use `Engine.Run`; write questions use `Engine.RunInTx`,
-  because `Engine.Run` rejects write clauses (`cypher/api.go`,
-  `cypher/run_rejects_write_test.go`).
-* **Scripts.** A single-thread latency script runs every read question; the
-  concurrency sweep runs the read questions at 1, 8, 64, 256 and 1024 workers.
-  Write questions (section 10) run last, in their own block, and Q100 restores
-  the graph (section 2.1).
-* **Units.** One execution of a question is one `query` (Cypher) or one `run`
-  (algorithm).
+* **Task types** (`bench/perf/tasks/portalbase/questions.go`):
+  * `PortalBaseQuestions` (serial, fixture build, unit `row`) runs once per
+    store after `PortalBaseOpen` and `PortalBaseSchema`. It builds the
+    parameter pools (section 3) and the projections P1 and P2 (section 9.1);
+    its count is the rows read. Its `Verify` records the baseline node count of
+    every label and relationship count of every type, which Q100 must restore.
+  * `PortalBaseQuestion(id: "Qnnn")` (unit `question`) runs one read or
+    algorithm question; it may run in parallel blocks.
+  * `PortalBaseWrite(id: "Qnnn")` (serial, unit `question`) runs one write
+    question (section 10); the script binder refuses it inside a parallel
+    block.
+* **One execution.** `SetupWorker` draws the parameters and runs a question's
+  one-off preparation (unmeasured); `Do` runs the query, reading every row, or
+  the algorithm call, and counts 1; `Verify` digests the result (unmeasured);
+  `Teardown` compares the digest with the section's golden file at scale
+  `tiny` (the synthetic sample). Read questions use `Engine.Run`; write
+  questions use `Engine.RunInTx`, because `Engine.Run` rejects write clauses
+  (`cypher/api.go`, `cypher/run_rejects_write_test.go`).
+* **Digest.** Rows are rendered by content, floats at 9 significant digits. A
+  result whose order is defined (a final `ORDER BY` on a unique key, or one
+  row) is digested in order; list columns whose element order is undefined
+  (Q073 `nifs`) are digested as multisets of elements.
+* **Scripts** (`bench/perf/scripts/portalbase/`). `questions.bench` runs each
+  of the 100 questions once with feed item 0, one record per question;
+  `questions-sweep.bench` runs every read and algorithm question at 1, 8, 64,
+  256 and 1024 workers. In both, the write questions (section 10) run last, in
+  their own serial block, and Q100 restores the graph (section 2.1). Both run
+  at scale `tiny` on the synthetic sample, where every result is checked
+  against the golden files.
+* **Unit.** One execution of a question is one `question`.
 
 ### 2.1 Write isolation
 
@@ -125,11 +142,13 @@ the same digest before and after the write block.
 
 ## 3. Parameter pools and feeds
 
-`Setup` runs each pool query once per store (unmeasured) and keeps the rows in
-order. A question draws its parameters with
-`feed.NewParams(seed, bounds, count)` (`bench/perf/feed/feed.go`): each draw is
-a tuple of indexes, one per pool, bounded by the pool sizes, derived from the
-script seed. Two runs with one seed therefore ask the same questions.
+`PortalBaseQuestions` runs each pool query once per store and keeps the rows in
+order (`bench/perf/tasks/portalbase/questions_pools.go`). A question draws its
+parameters from `feed.NewParams(seed ^ fnv64a(id), bounds, 0)`
+(`bench/perf/feed/feed.go`): an execution takes item `Iter·Width + Index` of the
+feed, a tuple of indexes, one per pool, bounded by the pool sizes. The draw
+depends only on the script seed, the question and the worker, so two runs with
+one seed ask the same questions.
 
 | Pool | Query (or rule) | Used by |
 |---|---|---|
@@ -145,10 +164,19 @@ script seed. Two runs with one seed therefore ask the same questions.
 | `WINDOWS` | for year `y` of `YEARS` and month `m` in 1–12: `$from = date({year: y, month: m, day: 1})`, `$to = $from + P3M − P1D` | date-window questions |
 | `DISTRICTS` | `MATCH (d:District) RETURN d.key AS key ORDER BY key` | Q031 |
 | `CPVS` | `MATCH (:Contract)-[:CLASSIFIED_AS]->(v:CPV) WITH v, count(*) AS n ORDER BY n DESC, v.code LIMIT 100 RETURN v.code AS code` | Q030 |
-| `PAIRS` | two distinct indexes into `SUPPLIERS` | Q085, Q086 |
+| `PAIRS` | two distinct indexes into `SUPPLIERS` (a `SUPPLIERS` draw, then a draw of a different element of the same pool) | Q085, Q086 |
 
-Scalar parameters (thresholds, tolerances, limits) are task parameters with the
-defaults given in each question.
+**Scalar parameters are fixed query constants.** Thresholds, tolerances and
+limits (`$limit`, `$minContracts`, `$goodsCeiling`, …) are neither task nor
+query parameters: each is written into the query text with the value its
+question lists. In the queries below, a `$name` that the question lists with a
+value (`$limit` = 50) stands for that constant; only values drawn from a pool
+are query parameters. Three questions draw a scalar from the feed item instead
+of a pool: Q027 (the value band, section 5) and Q097–Q099 (section 10).
+
+A question without a pool takes no parameter, so every execution returns the
+same result: its golden entry is item 0 only, and a script checks every one of
+its executions against that entry.
 
 ## 4. Section A — Lookups and dossiers (Q001–Q008)
 
@@ -603,7 +631,7 @@ LIMIT 20
 How many contracts of year `$year` fall between `$low` and `$high` euros, and for how much?
 
 * **Purpose:** size distribution of a market segment.
-* **Parameters:** `$year` from `YEARS`; `($low, $high)` drawn from the bands `[0, 5000)`, `[5000, 75000)`, `[75000, 150000)`, `[150000, 1e6)`, `[1e6, 1e12)`.
+* **Parameters:** `$year` from `YEARS`; `($low, $high)` = band `item mod 5` of `[0, 5000)`, `[5000, 75000)`, `[75000, 150000)`, `[150000, 1e6)`, `[1e6, 1e12)`, where `item` is the feed item of the execution.
 * **Exercises:** `RANGE`, `FILTER`, `AGG`, `MONEY`
 
 ```cypher
@@ -1262,9 +1290,12 @@ WHERE c1.contractId < c2.contractId
   AND c1.price = c2.price AND c1.object = c2.object
   AND abs(duration.inDays(c1.publicationDate, c2.publicationDate).days) <= $windowDays
 RETURN b.key AS buyer, s.key AS supplier, c1.contractId AS first, c2.contractId AS second, c1.price AS value
-ORDER BY value DESC, first, second
+ORDER BY value DESC, first, second, buyer, supplier
 LIMIT $limit
 ```
+
+`buyer` and `supplier` end the `ORDER BY`: a contract with two authorities or
+two suppliers gives rows equal on (`value`, `first`, `second`).
 
 ### 8.3 Timing (Q061–Q065)
 
@@ -1805,8 +1836,8 @@ GoGraph exposes graph algorithms as Go functions over a `*csr.CSR[W]`
 (`search/`, `search/centrality/`, `search/community/`) and registers no
 algorithm procedure in Cypher (`cypher/procs/builtin_db.go` registers only
 `db.*`). It has no projection by label or relationship type. Each algorithm
-question therefore runs on one of two projections that `Setup` builds once per
-store (unmeasured):
+question therefore runs on one of two projections that `PortalBaseQuestions`
+builds once per store (`bench/perf/tasks/portalbase/questions_projection.go`):
 
 * **P1 — award network** (buyer–supplier). Rows streamed from
   ```cypher
@@ -1837,17 +1868,22 @@ The projection rows are aggregated in Go rather than in Cypher because a
 per-pair aggregation can exceed `exec.DefaultMaxGroups` (1 000 000 groups,
 `cypher/exec/eager_aggregation.go`). The pairs are sorted by key before
 `AddEdge`, so the node ids, and with them every algorithm output, are identical
-from run to run. Building a projection is `Setup` work: its cost is outside the
-algorithm records.
+from run to run. Building a projection is `PortalBaseQuestions` work: its cost
+is outside the algorithm records. Q095 builds its restricted network once, in
+its preparation step (unmeasured).
 
 **Digests.** Scores (`float64`) are rounded to 9 significant digits before
 digesting, because parallel reductions may differ in the last bits
 (`search/centrality/pagerank.go`, `brandes_parallel.go`). A partition is
-digested as the sorted list of its communities, each a sorted list of entity
-keys, because community ids carry no meaning. `community.LeidenCtx` is
+digested through its report rows (Q091), which name each community by its
+sorted member keys, because community ids carry no meaning. `community.LeidenCtx` is
 deterministic for a given CSR (`search/community/leiden.go`, Determinism);
-label propagation uses its default synchronous mode, which is deterministic
-(`search/community/label_propagation.go`).
+`community.DefaultLabelPropagationOptions()` selects the **asynchronous** mode
+with seed 0 (`search/community/label_propagation.go`), deterministic for a given
+CSR and seed.
+
+**Report rows.** An algorithm's output is rendered as rows after the clock
+stops, sorted by the score rounded to 9 significant digits, then by entity key.
 
 ### 9.2 Questions
 
@@ -1862,9 +1898,14 @@ What is the shortest chain of contracts, bids and invitations linking supplier `
 ```cypher
 MATCH (a:Entity {key: $a}), (b:Entity {key: $b})
 MATCH p = shortestPath((a)-[:AWARDED_BY|AWARDED_TO|HAD_BIDDER|INVITED*..8]-(b))
-WHERE none(n IN nodes(p) WHERE n.key = 'unidentified')
+WHERE none(n IN nodes(p) WHERE coalesce(n.key, '') = 'unidentified')
 RETURN length(p) AS hops, [n IN nodes(p) | coalesce(n.key, n.contractId)] AS chain
 ```
+
+The sentinel test reads `coalesce(n.key, '')`: a `Contract` node has no `key`,
+so `n.key = 'unidentified'` is null on it, `none()` over a list holding a null
+and no true is null (TCK `Quantifier1` [10]), and no path through a contract
+would qualify. Same in Q086.
 
 ### Q086 — All shortest co-bidding links between two suppliers
 
@@ -1877,7 +1918,7 @@ Through which tenders, at the shortest distance, are suppliers `$a` and `$b` lin
 ```cypher
 MATCH (a:Entity {key: $a}), (b:Entity {key: $b})
 MATCH p = allShortestPaths((a)-[:HAD_BIDDER|AWARDED_TO*..6]-(b))
-WHERE none(n IN nodes(p) WHERE n.key = 'unidentified')
+WHERE none(n IN nodes(p) WHERE coalesce(n.key, '') = 'unidentified')
 WITH p, [n IN nodes(p) | coalesce(n.key, n.contractId)] AS chain
 RETURN length(p) AS hops, chain
 ORDER BY chain
@@ -1890,15 +1931,23 @@ How many distinct entities lie within one, two and three contract hops of author
 
 * **Purpose:** the extent of an authority's commercial network.
 * **Parameters:** `$buyer` from `MID_BUYERS` (bounded fan-out, § 11 I-11).
-* **Exercises:** `SEEK-U`, `VARLEN`, `AGG`, `TOPK`
+* **Exercises:** `SEEK-U`, `SPATH`, `AGG`, `TOPK`
 
 ```cypher
-MATCH p = (b:Entity {key: $buyer})-[:AWARDED_BY|AWARDED_TO*2..6]-(x:Entity)
+MATCH (b:Entity {key: $buyer})
+MATCH p = shortestPath((b)-[:AWARDED_BY|AWARDED_TO*..6]-(x:Entity))
 WHERE x <> b
-WITH x, min(length(p)) / 2 AS contractHops
-RETURN contractHops, count(x) AS entities
+RETURN length(p) / 2 AS contractHops, count(x) AS entities
 ORDER BY contractHops
 ```
+
+One single-source `shortestPath` per reachable entity gives each entity's
+distance without enumerating every path: `min(length(p))` over every `*2..6`
+path exceeds the variable-length traversal cap (`exec.ErrVarLenCapExceeded`)
+even on the synthetic sample. Both relationship types point from a contract to
+an entity, so an entity-to-entity path has even length, and `x <> b` makes it at
+least 2. On the synthetic sample the two forms give identical
+(`contractHops`, `entities`) rows for every buyer at `*..4` versus `*2..4`.
 
 ### Q088 — Re-launched tenders
 
@@ -1948,7 +1997,7 @@ Which groups of authorities and suppliers trade only among themselves, disconnec
 * **Signal:** isolated buyer–supplier clusters.
 * **Indicator:** NET (closed buyer–supplier groups).
 * **Why a graph:** components are a global property of the network; no flat query computes them.
-* **API:** `search.WCCCtx(ctx, c)` → `(component []int, k int, err error)` (`search/wcc.go`) on P1 (`csr.BuildSymmetricFromAdjList`). The task then reports the number of components, the size of the largest, and the 20 largest non-giant components by member count with their member keys sorted.
+* **API:** `search.WCCCtx(ctx, c)` → `(component []int, k int, err error)` (`search/wcc.go`) on P1 (`csr.BuildSymmetricFromAdjList`). The task reports one row per component with columns `rank`, `size`, `members`, `components`: rank 0 is the largest (giant) component, its members omitted; then the 20 largest other components with their member keys sorted. Every row carries the number of components.
 * **Exercises:** `ALGO`
 
 ### Q091 — Communities that trade among themselves (Leiden)
@@ -1985,7 +2034,7 @@ Beyond its direct suppliers, which suppliers are closest to authority `$buyer` i
 
 * **Purpose:** find the companies one step removed from a buyer (suppliers of its peers).
 * **Parameters:** `$buyer` from `BUYERS`.
-* **API:** `centrality.PersonalisedPushPageRankCtx(ctx, c, src, centrality.DefaultPPRPushOptions())` → `([]float64, error)` (`search/centrality/ppr_push.go`) on P1, symmetric; `src` resolved with `a.Mapper().Lookup($buyer)`. The task reports the 20 highest-scored suppliers that are not direct suppliers of `$buyer`.
+* **API:** `centrality.PersonalisedPushPageRankCtx(ctx, c, src, centrality.DefaultPPRPushOptions())` → `([]float64, error)` (`search/centrality/ppr_push.go`) on P1, symmetric; `src` resolved with `a.Mapper().Lookup($buyer)`. The task reports the 20 highest-scored suppliers that are neither `$buyer` nor its direct suppliers; suppliers with score 0 (not reached) are not reported, and a buyer that is not in P1 gives an empty result.
 * **Exercises:** `ALGO`
 
 ### Q095 — Broker bidders (betweenness)
@@ -1995,7 +2044,7 @@ Which bidders link otherwise separate groups of co-bidders?
 * **Signal:** an intermediary that coordinates several bidding groups.
 * **Indicator:** OECD bid rigging (coordination), NET centrality.
 * **Why a graph:** betweenness counts shortest paths through every node of the network.
-* **API:** `centrality.BetweennessParallelCtx(ctx, c, 0)` → `([]float64, error)` (`search/centrality/brandes_parallel.go`) on P2, symmetric, restricted to suppliers with at least `$minBids` = 20 bids (§ 11 I-12). The task reports the 50 highest scores.
+* **API:** `centrality.BetweennessParallelCtx(ctx, c, 0)` → `([]float64, error)` (`search/centrality/brandes_parallel.go`) on P2, symmetric, restricted to suppliers with at least `$minBids` = 20 bids (§ 11 I-12): the subgraph of P2 induced by the suppliers with `count(DISTINCT c) >= 20` `HAD_BIDDER` contracts, built in the question's preparation step. The task reports the 50 highest scores; bidders with score 0 are not reported.
 * **Exercises:** `ALGO`
 
 ### Q096 — Dense co-bidding cores (k-core)
@@ -2011,13 +2060,18 @@ Which suppliers belong to the densest cores of the co-bidding network?
 ## 10. Section G — Writes (Q097–Q100)
 
 Write questions run through `Engine.RunInTx` in the namespace of section 2.1.
+Q097–Q099 return no rows (no `RETURN`); the evidence that they wrote is Q100's
+row. Their scalar parameters come from a **seeded scalar stream**: the `k`-th
+scalar of an execution is `mix(mix(seed ^ fnv64a(id) ^ item) + k)`
+(`scalarDraw`, `bench/perf/tasks/portalbase/questions_g.go`), a function of the
+run seed, the question and the feed item only, as the pool draw is.
 
 ### Q097 — Flag a contract for investigation
 
 Record that contract `$contractId` raised flag `$flag`.
 
 * **Purpose:** the investigator's annotation; idempotent.
-* **Parameters:** `$contractId` from `CONTRACTS`; `$flag` from the question ids `Q045`–`Q084`.
+* **Parameters:** `$contractId` from `CONTRACTS`; `$flag` = one of the question ids `Q045`–`Q084`, drawn from the question's seeded scalar stream (below).
 * **Exercises:** `SEEK-U`, `WRITE`
 
 ```cypher
@@ -2031,7 +2085,7 @@ MERGE (c)-[:FLAGGED_AS]->(f)
 Set the review status and date of contract `$contractId`.
 
 * **Purpose:** update a property of an indexed, constrained node.
-* **Parameters:** `$contractId` from `CONTRACTS`; `$status` from `['open', 'cleared', 'referred']`; `$on` from `WINDOWS.$from`.
+* **Parameters:** `$contractId` from `CONTRACTS`; `$status` = one of `'open'`, `'cleared'`, `'referred'`, drawn from the question's seeded scalar stream; `$on` = `$from` of a `WINDOWS` draw.
 * **Exercises:** `SEEK-U`, `WRITE`, `TEMP`
 
 ```cypher
@@ -2044,7 +2098,7 @@ SET c.reviewStatus = $status, c.reviewedOn = $on
 Register a contract `bench-<worker>-<iteration>` awarded by `$buyer` to `$supplier` under CPV `$cpv`.
 
 * **Purpose:** the ingestion of a new contract through Cypher: unique and NOT NULL constraint checks, index maintenance, relationship creation.
-* **Parameters:** `$id` = `bench-<worker>-<iteration>`; `$buyer` from `BUYERS`; `$supplier` from `SUPPLIERS`; `$cpv` from `CPVS`; `$price` from a seeded draw in [1 000, 100 000); `$date` from `WINDOWS.$from`; `$year` = the year of `$date`.
+* **Parameters:** `$id` = `bench-<worker index>-<iteration>`; `$buyer` from `BUYERS`; `$supplier` from `SUPPLIERS`; `$cpv` from `CPVS`; `$price` = a whole number of euros in [1 000, 100 000), drawn from the question's seeded scalar stream; `$date` = `$from` of a `WINDOWS` draw; `$year` = the year of `$date`.
 * **Exercises:** `SEEK-U`, `WRITE`, `RELIDX`, `TEMP`
 
 ```cypher
@@ -2100,32 +2154,52 @@ reading. The choice is applied in the queries above.
 | I-10 | Q080 | `Modification.newPrice` (`modifContratoPrecoAlterado`) is read as the contract price after the modification, and the latest modification by `modificationKey` gives the final price. **To be confirmed** on a sample of records against the published contract pages. | reading it as the price change |
 | I-11 | Q087 | The neighbourhood question draws authorities with 20–200 contracts (`MID_BUYERS`): a six-hop expansion from the largest authorities enumerates millions of paths. | the `BUYERS` pool |
 | I-12 | Q095 | Betweenness runs on the co-bidding network restricted to suppliers with at least 20 bids; Brandes' algorithm costs O(V·E). | the full co-bidding network |
-| I-13 | Q055–Q059, Q048 | Thresholds are the 2008-wording CCP ceilings (section 1.2), as parameters. Q055 and Q059 use the goods-and-services ceiling for every contract type. | per-type ceilings in Q055/Q059 |
+| I-13 | Q055–Q059, Q048 | Thresholds are the 2008-wording CCP ceilings (section 1.2), as query constants. Q055 and Q059 use the goods-and-services ceiling for every contract type. | per-type ceilings in Q055/Q059 |
 | I-14 | Q015 | "Largest difference" orders by the absolute value of paid − awarded, so overruns and shortfalls both surface. | signed order (overruns only) |
 | I-15 | Q045 | Single bid is counted only on contracts with recorded bidders (`HAD_BIDDER` present) and a non-direct-award procedure. | counting contracts with no recorded bidders as single-bid |
 
 ## 12. Validation and open points
 
-### 12.1 To validate on a real store
+### 12.1 Validation status
 
-The queries were checked against the openCypher 9 grammar and the GoGraph
-parser and planner sources, not yet executed. Before golden results are
-fixed, each must run on the synthetic sample and on the reference subset. Points
-that need explicit confirmation:
+Every query has run on the synthetic sample (dataset document § 7) through the
+task types, and its result is pinned by the golden files
+(`bench/perf/tasks/portalbase/golden/questions_<section>.golden`): every read and
+algorithm question returns rows for at least one golden item. Runs on the
+reference subset are pending. Points confirmed on GoGraph (in-memory engine and
+the bulk-built store):
 
 * **Order preserved into `collect`** after `ORDER BY` (Q017, Q052, Q068, Q071,
-  Q074, Q080). openCypher does not define the order of `collect`; GoGraph's
-  parallel aggregation must be checked to keep the input order, or the query
-  must be changed to sort in Go after the result.
-* **Lists as grouping keys** (Q052, Q071).
-* **Pattern predicates inside a list-comprehension `WHERE`** (Q066) and
-  inside `NOT (… AND …)` (Q069).
-* **Path predicates on `shortestPath` / `allShortestPaths`** (Q085, Q086):
-  the `none(...)` filter must apply during the search, not after it.
-* **Undirected variable-length expansion with a type alternation** (Q087,
-  Q085, Q086) on high-degree hubs: cost to be measured.
+  Q074, Q080): `MATCH (n:N) WITH n ORDER BY n.v DESC WITH collect(n.v) AS l`
+  returns the sorted list, also per group. openCypher leaves the order of
+  `collect` undefined; GoGraph keeps the input order, as Neo4j does.
+* **Lists as grouping keys** (Q052, Q071): grouping by a list value works.
+* **Pattern predicates inside `NOT (… AND …)`** (Q069) work, and **inside a
+  list comprehension's or quantifier's `WHERE` in a projection item** (Q066)
+  work since rmp #3309.
+* **Path predicates on `shortestPath` / `allShortestPaths`** (Q085, Q086) are
+  applied during the search: the result is the shortest path that satisfies
+  the predicate, as in Neo4j. `shortestPath` is not part of openCypher 9 or the
+  TCK.
 * **Aggregating a deleted variable** (Q100): `count(c)` after
-  `DETACH DELETE c` must count the deleted rows.
+  `DETACH DELETE c` counts the deleted rows (TCK Delete4 [1], [2] cover
+  `count(*)`).
+
+GoGraph defects found while implementing the catalogue:
+
+| rmp | Defect | Questions | Status |
+|---|---|---|---|
+| #3309 | A pattern predicate in a list comprehension's or quantifier's `WHERE` was rejected in a projection item | Q066 | fixed |
+| #3310 | A typed pattern predicate in `WHERE` was wrong on a bulk-built graph | Q025, Q050, Q051, Q053, Q059, Q069, Q070, Q072, Q077, Q083 | fixed |
+| #3311 | A named variable-length path bound after `WITH` was malformed | none in the final queries (found while checking Q087) | fixed |
+| #3312 | `RETURN … ORDER BY` ignored comprehension keys over variables not returned | — | fixed |
+| — | `shortestPath` / `allShortestPaths` with a path predicate fail with `exec: variable-length expand safety cap exceeded` on a pair whose shortest qualifying path is near the length bound, or absent, where the same search without the predicate succeeds | Q085, Q086 | open; no task yet |
+
+Open points:
+
+* **Undirected variable-length expansion with a type alternation** (Q085–Q087)
+  on high-degree hubs: cost to be measured on the reference subset, together
+  with the shortest-path defect above.
 * **Group counts on the full snapshot:** Q016, Q019, Q055, Q060, Q066, Q067,
   Q078 and Q080 group per contract, per pair or per contract pair. They fit
   `exec.DefaultMaxGroups` (1 000 000) on the reference subset (250 516
@@ -2240,7 +2314,7 @@ relationship-property access · `ALGO` Go graph algorithm · `WRITE` write path.
 | Q084 | ● |  |  |  | ● | ● | ● |  |  |  | ● | ● |  |  |  | ● | ● |  |  |
 | Q085 |  | ● |  |  |  |  |  |  | ● |  |  |  | ● |  |  |  |  |  |  |
 | Q086 |  | ● |  |  |  |  |  |  | ● |  |  | ● | ● |  |  |  |  |  |  |
-| Q087 |  | ● |  |  |  |  |  | ● |  |  | ● | ● |  |  |  |  |  |  |  |
+| Q087 |  | ● |  |  |  |  |  |  | ● |  | ● | ● |  |  |  |  |  |  |  |
 | Q088 | ● |  |  |  | ● |  |  | ● |  |  | ● | ● |  |  |  |  |  |  |  |
 | Q089 | ● | ● |  |  |  |  | ● |  |  |  | ● | ● | ● |  |  |  |  |  |  |
 | Q090 | ● |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  | ● |  |
@@ -2254,4 +2328,4 @@ relationship-property access · `ALGO` Go graph algorithm · `WRITE` write path.
 | Q098 |  | ● |  |  |  |  |  |  |  |  |  |  |  |  | ● |  |  |  | ● |
 | Q099 |  | ● |  |  |  |  |  |  |  |  |  |  |  |  | ● |  | ● |  | ● |
 | Q100 |  |  |  |  | ● | ● |  |  |  | ● | ● |  |  |  |  |  |  |  | ● |
-| **Total** | **49** | **23** | **2** | **9** | **64** | **33** | **73** | **10** | **2** | **12** | **72** | **78** | **26** | **11** | **15** | **41** | **6** | **7** | **4** |
+| **Total** | **49** | **23** | **2** | **9** | **64** | **33** | **73** | **9** | **3** | **12** | **72** | **78** | **26** | **11** | **15** | **41** | **6** | **7** | **4** |

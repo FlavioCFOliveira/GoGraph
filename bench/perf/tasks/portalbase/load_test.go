@@ -20,8 +20,8 @@ func TestMain(m *testing.M) { goleak.VerifyTestMain(m) }
 // goldenSynthetic are the exact totals of DefaultSyntheticSpec(7): a change
 // of the generator shows here, not only as a truth/loader disagreement.
 const (
-	goldenSyntheticNodes = 8850
-	goldenSyntheticRels  = 27993
+	goldenSyntheticNodes = 9285
+	goldenSyntheticRels  = 29115
 )
 
 func synthetic(t *testing.T) Truth {

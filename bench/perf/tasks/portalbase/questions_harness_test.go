@@ -20,16 +20,18 @@ import (
 )
 
 // The shared test harness of the question catalogue. Every section X has its
-// own test file, questions_<x>_test.go, in package portalbase_test (the
-// script runner imports perftest, which imports this package), holding
+// own test file, questions_<x>_test.go, in package portalbase_test, holding
 //
 //	func TestQuestionsSection<X>(t *testing.T) { portalbase.RunSectionGolden(t, '<X>') }
-//	func TestQuestionTasksSection<X>(t *testing.T) { runSectionScript(t, '<X>') }
+//
+// The task path (PortalBaseQuestion, PortalBaseWrite, golden check in
+// Teardown) is covered for all sections at once by TestQuestionScripts, which
+// runs the shipped scripts at scale tiny.
 //
 // plus any question-specific test (in an internal file when it needs
 // unexported identifiers). Regenerate a section's golden file with
 //
-//	go test ./bench/perf/tasks/portalbase -run TestQuestionsSection<X> -update
+//	go test ./bench/perf/tasks/portalbase -run TestQuestionsSection<X> -args -update
 
 // updateGolden rewrites the golden file of the sections whose golden test runs.
 var updateGolden = flag.Bool("update", false, "rewrite golden/questions_<section>.golden from the synthetic sample")
@@ -38,9 +40,10 @@ var updateGolden = flag.Bool("update", false, "rewrite golden/questions_<section
 // (bench/perf/scripts/portalbase/questions*.bench); the goldens are keyed by it.
 const questionsSeed = 20261208
 
-// goldenItems is the number of draws (feed items 0 … goldenItems-1) every
-// question's golden entries cover: enough for a script that runs each
-// question up to goldenItems times in total, over every round and worker.
+// goldenItems is the number of draws (feed items 0 … goldenItems-1) the
+// golden entries of a question with pools cover: enough for a script that
+// runs each question up to goldenItems times in total, over every round and
+// worker. A question without pools has one entry, item 0 (goldenItem).
 const goldenItems = 16
 
 // questionFixture builds the synthetic sample of seed questionsSeed exactly as
@@ -86,27 +89,6 @@ func questionFixture(t *testing.T) *questionState {
 	return s
 }
 
-// SectionScript returns the text of a script that runs every question of
-// section once through the task types over the synthetic sample (fetch,
-// ingest, open, schema, PortalBaseQuestions, the section's questions in
-// catalogue order).
-func SectionScript(t *testing.T, section byte) string {
-	t.Helper()
-	var b strings.Builder
-	fmt.Fprintf(&b, "seed = %d\nscale = tiny\nfsync.latency = false\n---\n", questionsSeed)
-	b.WriteString("PortalBaseFetch\nPortalBaseIngest(path: \"bulk\")\nPortalBaseOpen\nPortalBaseSchema\nPortalBaseQuestions\n")
-	fmt.Fprintf(&b, "{ \"Section%c\"\n", section)
-	for _, q := range sectionQuestions(t, section) {
-		typ := "PortalBaseQuestion"
-		if q.kind == qWrite {
-			typ = "PortalBaseWrite"
-		}
-		fmt.Fprintf(&b, "  %s(id: %q)\n", typ, q.id)
-	}
-	b.WriteString("}\nRepSumByName\n")
-	return b.String()
-}
-
 // sectionQuestions returns the questions of section, failing when it has none.
 func sectionQuestions(t *testing.T, section byte) []*question {
 	t.Helper()
@@ -150,12 +132,17 @@ func runQuestion(ctx context.Context, s *questionState, q *question, dr *drawer,
 }
 
 // RunSectionGolden runs every question of section on the synthetic sample for
-// feed items 0 … goldenItems-1, in the order a serial script runs them round
-// after round (item outer, catalogue order inner, so write questions see the
-// history they see in a script), and compares each outcome with the
-// section's golden file, or rewrites the file with -update.
+// feed items 0 … goldenItems-1 (item 0 only for a question without pools), in
+// the order a serial script runs them round after round (item outer,
+// catalogue order inner, so write questions see the history they see in a
+// script), and compares each outcome with the section's golden file, or
+// rewrites the file with -update.
+//
+// The test runs in parallel with the package's other parallel tests: it owns
+// its fixture, and -update writes only its section's file.
 func RunSectionGolden(t *testing.T, section byte) {
 	t.Helper()
+	t.Parallel()
 	ctx := context.Background()
 	qs := sectionQuestions(t, section)
 	s := questionFixture(t)
@@ -164,6 +151,9 @@ func RunSectionGolden(t *testing.T, section byte) {
 	got := map[string]golden{}
 	for item := range int64(goldenItems) {
 		for i, q := range qs {
+			if q.goldenItem(item) != item {
+				continue // no pools: item 0 is the result of every draw
+			}
 			g, it, err := runQuestion(ctx, s, q, &drawers[i], perf.Worker{Index: 0, Width: 1, Iter: item})
 			if err != nil {
 				t.Fatalf("%s item %d: %v", q.id, item, err)
@@ -192,7 +182,7 @@ func RunSectionGolden(t *testing.T, section byte) {
 func writeSectionGolden(t *testing.T, section byte, entries map[string]golden) {
 	t.Helper()
 	var b strings.Builder
-	fmt.Fprintf(&b, "# <scope> <question@item> <rows> <digest>: rmp #3300, generated by TestQuestionsSection%c -update\n", section)
+	fmt.Fprintf(&b, "# <scope> <question@item> <rows> <digest>: rmp #3300, generated by TestQuestionsSection%c -args -update\n", section)
 	for _, k := range slices.SortedFunc(maps.Keys(entries), cmp.Compare[string]) {
 		fmt.Fprintf(&b, "%s %d %016x\n", k, entries[k].Rows, entries[k].Digest)
 	}

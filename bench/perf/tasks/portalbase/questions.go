@@ -394,6 +394,16 @@ func (s *questionState) finish(ctx context.Context, q *question, prep any, args 
 // goldenScope is the golden-file scope of a run: the synthetic sample of seed.
 func goldenScope(seed uint64) string { return fmt.Sprintf("tiny-s%d", seed) }
 
+// goldenItem returns the golden-file item that holds the result of draw
+// item: a question without pools takes no parameter, so every draw has the
+// result of item 0 and the golden file holds that item only.
+func (q *question) goldenItem(item int64) int64 {
+	if len(q.pools) == 0 {
+		return 0
+	}
+	return item
+}
+
 // goldenName is the golden-file name of item item of question id.
 func goldenName(id string, item int64) string { return fmt.Sprintf("%s@%d", id, item) }
 
@@ -573,7 +583,7 @@ func (t *questionTask) Teardown(context.Context, *perf.RunContext, perf.Result) 
 	if err != nil {
 		return err
 	}
-	return gf.check(goldenScope(t.s.seed), goldenName(t.q.id, t.d.Item), t.got)
+	return gf.check(goldenScope(t.s.seed), goldenName(t.q.id, t.q.goldenItem(t.d.Item)), t.got)
 }
 
 // ---- parameter helpers ------------------------------------------------------------

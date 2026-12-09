@@ -4,12 +4,14 @@ import (
 	"archive/zip"
 	"encoding/json"
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // The synthetic sample (docs/benchmarks/portalbase-dataset.md § 7): a seeded,
@@ -34,8 +36,9 @@ type SyntheticSpec struct {
 	ContractsPerYear int
 }
 
-// DefaultSyntheticSpec is the tiny-scale sample: 340 contracts a year over
-// three years.
+// DefaultSyntheticSpec is the tiny-scale sample: 340 base contracts a year
+// over three years, plus the planted contracts of the investigative
+// scenarios (plants).
 func DefaultSyntheticSpec(seed uint64) SyntheticSpec {
 	return SyntheticSpec{Seed: seed, Years: []int{2024, 2025, 2026}, ContractsPerYear: 340}
 }
@@ -60,6 +63,7 @@ type gEntity struct {
 	nutsNm  string
 	etype   string
 	act     string
+	cluster int // community of the party: suppliers favour authorities of their cluster
 }
 
 func (e *gEntity) sentinel() bool { return e.key == sentinelKey }
@@ -137,7 +141,16 @@ var synthCPVs = []synthCPV{
 	{"79341000-6", "Serviços de publicidade", []string{"79340000", "79300000", "79000000"}},
 	{"09134100-8", "Gasóleo", []string{"09134000", "09130000", "09100000", "09000000"}},
 	{"90911200-8", "Serviços de limpeza de edifícios", []string{"90911000", "90910000", "90900000", "90000000"}},
+	// Used only by planted contracts (the isolated markets of plants), so
+	// its division has a single supplier per authority.
+	{"50110000-9", "Serviços de reparação e manutenção de veículos", []string{"50100000", "50000000"}},
 }
+
+// baseCPVs is the number of synthCPVs entries the base rules draw from.
+const baseCPVs = 6
+
+// cpvIsolated is the synthCPVs index of the planted isolated markets.
+const cpvIsolated = 6
 
 // synthLoc is a localExecucao value with its model targets.
 type synthLoc struct {
@@ -174,13 +187,44 @@ type gen struct {
 	nameEnts []*gEntity
 	sentinel *gEntity
 	auths    []*gEntity
+	special  []*gEntity // parties of the planted scenarios only (plants)
+	cast     plantCast
 
 	annIDs     []string // published announcement ids, all years so far
+	anns       map[string]*annInfo
+	annOrder   []string         // announcement ids in generation order (first row of each)
+	annByYear  map[int][]string // year → announcement id by record index i
 	annTypes   map[string]map[string]struct{}
 	annCPVs    map[string]map[string]struct{}
-	contracts  []string
+	contracts  []string // base contracts, the targets of the base modifications
 	modSeq     map[string]int
 	frameworks map[string]bool
+	plantMods  map[int][]plantMod // year → planted modifications
+}
+
+// annInfo is what a contract or a later announcement needs of an
+// announcement: its publication, its proposal deadline (zero when none) and
+// the fields an anuncioAnterior entry repeats.
+type annInfo struct {
+	pub, deadline time.Time
+	number, incm  string
+	act           string
+}
+
+// plantCast are the parties of the planted scenarios (plants).
+type plantCast struct {
+	person, personNR  *gEntity    // natural persons: NIF prefix 1, and 45 (non-resident)
+	burst, favoured   *gEntity    // the split-burst supplier; the supplier paid above base and price
+	cartel            [4]*gEntity // three rotating winners and one cover bidder
+	isoBuyer, isoSupp *gEntity    // isolated market 1: one authority, one supplier
+	isoBuyer2         *gEntity    // isolated market 2: one authority …
+	isoSupp2          [2]*gEntity // … two suppliers
+}
+
+// plantMod is a planted modification: contract cid subcontracts subs.
+type plantMod struct {
+	cid  string
+	subs []*gEntity
 }
 
 func (g *gen) id() string { g.nextID++; return strconv.Itoa(100000 + g.nextID) }
@@ -206,7 +250,11 @@ func (g *gen) newEntities() {
 		}
 		nu := nuts[i%len(nuts)]
 		e := &gEntity{key: nif, nifRaws: []string{nif}, names: []string{fmt.Sprintf("Empresa Sintética %d, Lda", i)},
-			country: c.code, cname: c.name, nuts: nu.code, nutsNm: nu.name, etype: types[i%len(types)], act: acts[i%len(acts)]}
+			country: c.code, cname: c.name, nuts: nu.code, nutsNm: nu.name, etype: types[i%len(types)], act: acts[i%len(acts)],
+			cluster: i % 2}
+		if i == 4 || i == 24 { // one name held by two NIFs (Q073)
+			e.names = []string{"Construções Ribeiro Sintética, Lda"}
+		}
 		switch i % 10 {
 		case 1: // spaced, tab-padded and dotted NIFs (§ 3.2)
 			e.nifRaws = append(e.nifRaws, nif[:3]+" "+nif[3:6]+" "+nif[6:], nif+"      ", nif+"\t")
@@ -240,6 +288,36 @@ func (g *gen) newEntities() {
 	for i := 0; i < 8; i++ {
 		g.auths = append(g.auths, g.nifEnts[i*7])
 	}
+	g.newCast()
+}
+
+// newCast creates the parties of the planted scenarios. They never take part
+// in base contracts, so every pattern they carry is exactly the planted one.
+func (g *gen) newCast() {
+	n := 0
+	party := func(nif, name, nuts, nutsNm, etype string) *gEntity {
+		if nif == "" {
+			nif = g.nif(100 + n)
+			n++
+		}
+		e := &gEntity{key: nif, nifRaws: []string{nif}, names: []string{name}, country: "PRT", cname: "Portugal",
+			nuts: nuts, nutsNm: nutsNm, etype: etype}
+		g.special = append(g.special, e)
+		return e
+	}
+	c := &g.cast
+	c.person = party("187654320", "Maria Sintética Ferreira", "", "", "")
+	c.personNR = party("451234560", "John Synthetic Smith", "", "", "")
+	c.burst = party("", "Auto Reparações Sintéticas, Lda", "PT16D", "Região de Aveiro", "")
+	c.favoured = party("", "Engenharia Favorecida Sintética, SA", "PT170", "Área Metropolitana de Lisboa", "")
+	for k := range c.cartel {
+		c.cartel[k] = party("", fmt.Sprintf("Consórcio Rotativo Sintético %d, Lda", k+1), "PT170", "Área Metropolitana de Lisboa", "")
+	}
+	c.isoBuyer = party("", "Junta de Freguesia Sintética Isolada", "PT111", "Alto Minho", "Administração Local")
+	c.isoSupp = party("", "Oficina Cativa Sintética, Lda", "PT111", "Alto Minho", "")
+	c.isoBuyer2 = party("", "Serviços Municipalizados Sintéticos", "PT111", "Alto Minho", "Administração Local")
+	c.isoSupp2 = [2]*gEntity{party("", "Garagem Sintética do Norte, Lda", "PT111", "Alto Minho", ""),
+		party("", "Pneus Sintéticos do Minho, Lda", "PT111", "Alto Minho", "")}
 }
 
 // raw returns a raw (NIF, name) rendering of e.
@@ -257,6 +335,21 @@ func (g *gen) anyParty() *gEntity {
 	return g.nifEnts[g.pick(len(g.nifEnts))]
 }
 
+// supplierFor draws a supplier, bidder or invited entity for authority a:
+// a name-keyed party with probability 0.15, otherwise a NIF party of a's
+// cluster (the parties of index parity a.cluster) with probability 0.9,
+// which gives the buyer–supplier network its community structure.
+func (g *gen) supplierFor(a *gEntity) *gEntity {
+	if g.chance(0.15) {
+		return g.nameEnts[g.pick(len(g.nameEnts))]
+	}
+	cl := a.cluster
+	if g.chance(0.1) {
+		cl = 1 - cl
+	}
+	return g.nifEnts[2*g.pick(len(g.nifEnts)/2)+cl]
+}
+
 // GenerateSynthetic writes the synthetic sample of spec into dir and returns
 // its truth. dir must exist; existing files of the same names are replaced.
 func GenerateSynthetic(dir string, spec SyntheticSpec) (Truth, error) {
@@ -265,6 +358,7 @@ func GenerateSynthetic(dir string, spec SyntheticSpec) (Truth, error) {
 		t:   newSynthTruth(), dir: dir,
 		rows: map[string]int64{}, annTypes: map[string]map[string]struct{}{}, annCPVs: map[string]map[string]struct{}{},
 		modSeq: map[string]int{}, frameworks: map[string]bool{},
+		anns: map[string]*annInfo{}, annByYear: map[int][]string{}, plantMods: map[int][]plantMod{},
 	}
 	g.newEntities()
 	years := slices.Clone(spec.Years)
@@ -277,7 +371,7 @@ func GenerateSynthetic(dir string, spec SyntheticSpec) (Truth, error) {
 		}
 	}
 	for i, y := range years {
-		if err := g.contractYear(y, spec.ContractsPerYear, i == 0); err != nil {
+		if err := g.contractYear(y, i, spec.ContractsPerYear, i == 0); err != nil {
 			return Truth{}, err
 		}
 	}
@@ -418,6 +512,12 @@ func (g *gen) announcements(y int, quirks bool) error {
 			prev = append(prev, map[string]any{"antIDAnuncio": "999999999", "antNAnuncio": "9/2020", "antIdIncm": "4999999",
 				"antDataPublicacao": "2020-02-02", "antTipoActo": synthActTypes[1]})
 		}
+		if i == 11 || i == 12 { // one announcement chain a year: #12 → #11 → #10 (Q088)
+			prev = append(prev, g.antRecord(g.annByYear[y][i-1]))
+			g.t.r(RPrecededBy)
+		}
+		pubT := time.Date(y, time.Month(1+i%12), 1+i%28, 0, 0, 0, 0, time.UTC)
+		info := &annInfo{pub: pubT, number: fmt.Sprintf("%d/%d", i+1, y), incm: strconv.Itoa(400000 + g.nextID), act: at}
 		price := fmtMoney(g.money())
 		if quirks && i == 2 {
 			price = "Inexistente"
@@ -444,7 +544,7 @@ func (g *gen) announcements(y int, quirks bool) error {
 			}
 			var cpvs []string
 			if !g.chance(0.05) || (quirks && i == 3) {
-				c := synthCPVs[(i+row)%len(synthCPVs)]
+				c := synthCPVs[(i+row)%baseCPVs]
 				cpvs = append(cpvs, c.id+" - "+c.desc)
 				if quirks && i == 4 {
 					cpvs = append(cpvs, c.id+" - "+c.desc) // a CPV repeated in one record
@@ -453,21 +553,25 @@ func (g *gen) announcements(y int, quirks bool) error {
 					g.annCPV(id, s[:8])
 				}
 			}
-			pd := int64(10 + g.pick(30))
+			pd := int64(5 + g.pick(36)) // some periods of 9 days or fewer (Q049)
 			xpd := xNum(strconv.FormatInt(pd, 10))
-			if g.chance(0.2) {
+			if g.chance(0.2) && i != annQ065 {
 				pd, xpd = 0, xlsxValue{} // JSON 0 where the xlsx cell is empty (§ 3.1)
 			}
-			deadline := fmt.Sprintf("%d-%02d-%02d", y, 1+g.pick(12), 1+g.pick(28))
-			if pd == 0 {
-				deadline = ""
+			deadline := ""
+			if pd != 0 {
+				dl := pubT.AddDate(0, 0, int(pd))
+				deadline = dl.Format(time.DateOnly)
+				if row == 0 {
+					info.deadline = dl
+				}
 			}
 			pieces := "https://example.invalid/pecas/" + id
 			if row == 1 {
 				pieces = "https://example.invalid/pecas/" + id + "/b"
 			}
 			rec := map[string]any{
-				"nAnuncio": fmt.Sprintf("%d/%d", i+1, y), "IdIncm": strconv.Itoa(400000 + g.nextID), "dataPublicacao": fmt.Sprintf("%d-%02d-%02d", y, 1+i%12, 1+i%28),
+				"nAnuncio": info.number, "IdIncm": info.incm, "dataPublicacao": pubT.Format(time.DateOnly),
 				"nifEntidade": nif, "designacaoEntidade": name, "descricaoAnuncio": fmt.Sprintf("Aquisição sintética %d", i),
 				"url": "https://example.invalid/dr/" + id, "numDR": strconv.Itoa(1 + i%200), "serie": "2", "tipoActo": at,
 				"tiposContrato": ctypes, "PrecoBase": price, "CPVs": cpvs, "modeloAnuncio": model, "Ano": y,
@@ -503,8 +607,22 @@ func (g *gen) announcements(y int, quirks bool) error {
 			}))
 		}
 		g.annIDs = append(g.annIDs, id)
+		g.anns[id] = info
+		g.annOrder = append(g.annOrder, id)
+		g.annByYear[y] = append(g.annByYear[y], id)
 	}
 	return g.writePair(announcementsJSON(y), recs, "", announcementsXLSX(y), announcementsXLSXHeader, xrows)
+}
+
+// annQ065 is the record index, in every year, of the announcement the
+// planted fast award follows (Q065): it always has a proposal deadline.
+const annQ065 = 15
+
+// antRecord returns the anuncioAnterior entry that points at announcement id.
+func (g *gen) antRecord(id string) map[string]any {
+	a := g.anns[id]
+	return map[string]any{"antIDAnuncio": id, "antNAnuncio": a.number, "antIdIncm": a.incm,
+		"antDataPublicacao": a.pub.Format(time.DateOnly), "antTipoActo": a.act}
 }
 
 func (g *gen) annType(id, t string) {
@@ -549,7 +667,7 @@ func (g *gen) annLots(id string, conflict bool) []map[string]any {
 		num := strconv.Itoa(lot)
 		g.t.n(LAnnouncementLot, id+"#"+num)
 		g.t.r(RHasLot)
-		c := synthCPVs[g.pick(len(synthCPVs))]
+		c := synthCPVs[g.pick(baseCPVs)]
 		withCPV := lot > 0
 		if withCPV {
 			g.cpvObserved(c.id[:8])
@@ -624,7 +742,6 @@ func (g *gen) annLots(id string, conflict bool) []map[string]any {
 // ---- contracts -------------------------------------------------------------
 
 var (
-	synthProcTypes   = []string{"Ajuste Direto Regime Geral", "Concurso público", "Consulta Prévia"}
 	synthGrounds     = []string{"Artigo 20.º, n.º 1, alínea d) do Código dos Contratos Públicos", "Outra - Não Preenchido", "Artigo 24.º "}
 	synthRegimes     = []string{"Código dos Contratos Públicos (DL 18/2008)", "Código dos Contratos Públicos (DL 111-B/2017)"}
 	synthEnds        = []string{"", "", "Cumprimento integral do contrato", "Revogação"}
@@ -637,36 +754,170 @@ var (
 	synthFactorW     = "Ponderação (percentagem, valor exato)"
 )
 
-func (g *gen) contractYear(y, n int, quirks bool) error {
+// Procedure types (tipoprocedimento) as the real data writes them, with the
+// weight (percent) the base rules draw them with: direct awards
+// (`Ajuste direto…`, in both capitalisations) are the majority, as in the
+// dataset (doc § 4.1 profile).
+const (
+	ptDirect     = "Ajuste Direto Regime Geral"
+	ptSimplified = "Ajuste direto simplificado"
+	ptPrior      = "Consulta Prévia"
+	ptOpen       = "Concurso público"
+)
+
+var synthProcTypes = []struct {
+	name   string
+	weight int
+}{
+	{ptDirect, 45}, {ptOpen, 20}, {ptPrior, 15}, {"Ao abrigo de acordo-quadro (art.º 259.º)", 8}, {ptSimplified, 7},
+	{"Concurso limitado por prévia qualificação", 3}, {"Ajuste direto simplificado ao abrigo da Lei n.º 30/2021, de 21.05", 2},
+}
+
+func (g *gen) procType() string {
+	r := g.pick(100)
+	for _, p := range synthProcTypes {
+		if r < p.weight {
+			return p.name
+		}
+		r -= p.weight
+	}
+	return synthProcTypes[0].name
+}
+
+func isDirect(ptype string) bool { return strings.HasPrefix(strings.ToLower(ptype), "ajuste direto") }
+
+// cents returns a whole-cent amount in [lo, hi) euros.
+func (g *gen) cents(lo, hi int) float64 { return float64(lo*100+g.rng.IntN((hi-lo)*100)) / 100 }
+
+func roundCents(x float64) float64 { return math.Round(x*100) / 100 }
+
+// contractPrice draws a base contract's price. Simplified direct awards stay
+// under the 5 000 € ceiling; the other prices span every threshold of the
+// catalogue (§ 1.2): 5 000, 75 000 and 150 000 €, up to 5 M€. The bunching
+// authority's direct awards fall in [60 000, 75 000) with probability 0.7
+// (Q057).
+func (g *gen) contractPrice(ptype string, bunching bool) float64 {
+	switch {
+	case strings.HasPrefix(ptype, ptSimplified):
+		return g.cents(100, 5_000)
+	case bunching && isDirect(ptype) && g.chance(0.7):
+		return g.cents(60_000, 75_000)
+	}
+	switch r := g.rng.Float64(); {
+	case r < 0.45:
+		return g.cents(100, 5_000)
+	case r < 0.80:
+		return g.cents(5_000, 75_000)
+	case r < 0.92:
+		return g.cents(75_000, 150_000)
+	case r < 0.98:
+		return g.cents(150_000, 1_000_000)
+	default:
+		return g.cents(1_000_000, 5_000_000)
+	}
+}
+
+// plant is one planted contract of an investigative scenario (plants). Its
+// fields replace the base rules of contractYear; the rules it does not name
+// (contract types, lots, locations, NUTS, legal codes) stay.
+type plant struct {
+	buyer     *gEntity
+	suppliers []*gEntity
+	bidders   []*gEntity // nil: the suppliers and one name-keyed bidder
+	invited   []*gEntity // nil: no invited list
+	ptype     string
+	cpv       int // synthCPVs index
+	price     float64
+	base      float64 // basePrice; 0: 1.1 × price
+	paid      float64 // > 0: closed at the year's end with this effective price
+	sign      time.Time
+	decision  time.Time // zero: five days before sign
+	object    string    // "": the base object
+	execDays  int       // 0: the base rule
+	ann       string    // announcement id ("": none)
+	cartelWin int       // 1 + index of the winning cartel member, 0 for other plants
+}
+
+// plants returns the planted contracts of year y (yi-th year). Each scenario
+// is the minimal set of contracts that makes its catalogue question return
+// rows on the tiny sample:
+//
+//   - a natural person (NIF prefix 1) with one similar simplified direct
+//     award a year from one authority (Q016, Q058), and a non-resident
+//     person (prefix 45) with dissimilar ones;
+//   - a burst of three identical direct awards (price, object) to one
+//     supplier within 14 days, together above the 75 000 € ceiling (Q055,
+//     Q060);
+//   - three direct awards in one month and one CPV division to three
+//     suppliers, together above the ceiling (Q059);
+//   - four tenders of a rotating cartel (three members win in turn, a
+//     fourth always loses), the same four bidders and invited entities, two
+//     of them for one authority (Q052, Q066–Q068, Q071, Q095, Q096); each
+//     year one loser is subcontracted by the winner (Q070, plantMods);
+//   - a supplier paid 40 % above a price that is above the base price, with
+//     no modification (Q054, Q082, Q083);
+//   - a 250 000 € award decided the day after the proposal deadline (Q065);
+//   - two isolated markets, one authority with one supplier (four contracts
+//     a year) and one authority with two suppliers, in a CPV division no
+//     other contract uses (Q053, Q074, the P1 components of Q090); their
+//     suppliers also bid, and lose, on base tenders (contractParties).
+func (g *gen) plants(y, yi int) []plant {
+	c, a := &g.cast, g.auths
+	day := func(m, d int) time.Time { return time.Date(y, time.Month(m), d, 0, 0, 0, 0, time.UTC) }
+	ps := make([]plant, 0, 19)
+	ps = append(ps,
+		plant{buyer: a[0], suppliers: []*gEntity{c.person}, ptype: ptSimplified, cpv: 5, price: 4_900 + 25*float64(yi),
+			sign: day(3, 10+yi), execDays: 365},
+		plant{buyer: a[3], suppliers: []*gEntity{c.personNR}, ptype: ptDirect, cpv: 3, price: 1_200 * float64(1+2*yi),
+			sign: day(4, 5), execDays: 30 + 60*yi},
+	)
+	for k := range 3 {
+		ps = append(ps, plant{buyer: a[4], suppliers: []*gEntity{c.burst}, ptype: ptDirect, cpv: 2, price: 38_000,
+			sign: day(6, 2+7*k), object: "Reparação de viaturas da frota municipal"})
+	}
+	for k, p := range []float64{29_000, 31_000, 27_500} {
+		ps = append(ps, plant{buyer: a[6], suppliers: []*gEntity{g.nifEnts[2*k+1]}, ptype: ptDirect, cpv: 0, price: p,
+			sign: day(9, 3+9*k)})
+	}
+	for k, b := range []*gEntity{a[1], a[1], a[2], a[3]} {
+		w := (4*yi + k) % 3
+		ps = append(ps, plant{buyer: b, suppliers: []*gEntity{c.cartel[w]}, bidders: c.cartel[:], invited: c.cartel[:],
+			ptype: ptPrior, cpv: 1, price: 120_000 + 5_000*float64(k), sign: day(2+3*k, 20), cartelWin: 1 + w})
+	}
+	ps = append(ps, plant{buyer: a[7], suppliers: []*gEntity{c.favoured}, bidders: []*gEntity{c.favoured, g.nifEnts[9], g.nameEnts[2]},
+		ptype: ptOpen, cpv: 4, price: 90_000 + 10_000*float64(yi), base: 80_000, paid: 1.4 * (90_000 + 10_000*float64(yi)),
+		sign: day(5, 15)})
+	ann := g.anns[g.annByYear[y][annQ065]]
+	decision := ann.deadline.AddDate(0, 0, 1)
+	ps = append(ps, plant{buyer: a[2], suppliers: []*gEntity{g.nifEnts[10]}, bidders: []*gEntity{g.nifEnts[10], g.nifEnts[12]},
+		ptype: ptOpen, cpv: 0, price: 250_000, decision: decision, sign: decision.AddDate(0, 0, 12), ann: g.annByYear[y][annQ065]})
+	for k := range 4 {
+		pt := ptDirect
+		if k%2 == 1 {
+			pt = ptPrior
+		}
+		ps = append(ps, plant{buyer: c.isoBuyer, suppliers: []*gEntity{c.isoSupp}, ptype: pt, cpv: cpvIsolated,
+			price: 12_000 + 1_000*float64(k), sign: day(1+3*k, 8)})
+	}
+	ps = append(ps, plant{buyer: c.isoBuyer2, suppliers: []*gEntity{c.isoSupp2[yi%2]}, ptype: ptDirect, cpv: cpvIsolated,
+		price: 8_000, sign: day(10, 6)})
+	return ps
+}
+
+func (g *gen) contractYear(y, yi, n int, quirks bool) error {
 	var recs []any
 	var xrows [][]xlsxValue
-	var lastProc string
-	for i := 0; i < n; i++ {
+	var lastProc, lastType string
+	plants := g.plants(y, yi)
+	for i := 0; i < n+len(plants); i++ {
+		var p *plant
+		if i >= n {
+			p = &plants[i-n]
+		}
 		id := g.id()
 		q := func(k int) bool { return quirks && i == k }
 		g.t.n(LContract, id)
-		g.contracts = append(g.contracts, id)
-		// Procedure: every fifth contract shares the previous procedure.
-		pid := "P" + id
-		if i%5 == 4 && lastProc != "" {
-			pid = lastProc
-		}
-		lastProc = pid
-		ptype := synthProcTypes[len(pid)%len(synthProcTypes)]
-		if q(11) {
-			ptype = "" // an empty tipoprocedimento (§ 4.1)
-			pid = "P" + id
-			lastProc = ""
-		}
-		g.t.n(LProcedure, pid)
-		g.t.r(RInProcedure)
-		if ptype != "" {
-			g.t.n(LProcedureType, ptype)
-			if _, ok := g.t.procTyped[pid]; !ok {
-				g.t.procTyped[pid] = struct{}{}
-				g.t.r(ROfProcedureType)
-			}
-		}
+		pid, ptype := g.contractProcedure(id, i, p, q(11), &lastProc, &lastType)
 		var ctypes []string
 		if !q(12) {
 			ctypes = []string{synthCTypes[i%3]}
@@ -678,25 +929,27 @@ func (g *gen) contractYear(y, n int, quirks bool) error {
 				g.t.r(ROfContractType)
 			}
 		}
-		annID, nAnn, tipoAnn, incm := "", "", "", ""
-		switch {
-		case q(13):
-			annID, nAnn, tipoAnn, incm = "888888888", "88/2020", synthActTypes[0], "4888888" // unresolved (§ 3.4)
-		case i%3 == 0 && len(g.annIDs) > 0:
-			annID = g.annIDs[g.pick(len(g.annIDs))]
-			nAnn, tipoAnn, incm = fmt.Sprintf("%d/%d", i, y), synthActTypes[g.pick(len(synthActTypes))], strconv.Itoa(400000+i)
-			g.t.r(RAnnouncedIn)
+		sign, decision, pub := g.contractDates(y, i, p)
+		annID, nAnn, tipoAnn, incm := g.contractAnnouncement(y, i, p, q(13), sign)
+		auth := g.auths[i%len(g.auths)]
+		if p != nil {
+			auth = p.buyer
 		}
-		if tipoAnn != "" {
-			g.t.n(LAnnouncementActType, tipoAnn)
-			g.t.r(ROfAnnouncementActType)
+		price := g.contractPrice(ptype, auth == g.auths[5])
+		if p != nil {
+			price = p.price
 		}
-		authJSON, supJSON, bidders, invited := g.contractParties(i, q)
-		// CPV.
+		if q(25) {
+			price = -1250.5 // a negative price
+		}
+		authJSON, supJSON, bidders, invited := g.contractParties(i, q, auth, p)
+		// CPV: the classification value is the contract price.
 		var cpvs []map[string]any
 		if !q(19) {
-			c := synthCPVs[i%len(synthCPVs)]
-			price := g.money()
+			c := synthCPVs[i%baseCPVs]
+			if p != nil {
+				c = synthCPVs[p.cpv]
+			}
 			cpvs = append(cpvs, map[string]any{"cpvID": c.id, "cpvdescricao": c.desc, "cpvValor": price, "CPVObjeto": "Principal"})
 			if q(20) {
 				cpvs = append(cpvs, map[string]any{"cpvID": c.id, "cpvdescricao": c.desc, "cpvValor": 1.0, "CPVObjeto": "Secundário"})
@@ -760,30 +1013,29 @@ func (g *gen) contractYear(y, n int, quirks bool) error {
 			g.t.r(RHasStatus)
 		}
 		lots := g.contractLots(id, i, q(22))
-		// Dates and money.
-		pub := fmt.Sprintf("%d-%02d-%02d", y, 1+i%12, 1+i%28)
-		sign, decision, closeDate := pub, pub, ""
+		signS, decisionS, closeDate := sign.Format(time.DateOnly), decision.Format(time.DateOnly), ""
 		if q(23) {
-			sign, decision = "", ""
+			signS, decisionS = "", ""
 		}
-		if i%3 == 2 {
+		// Money: the base price is usually 0–25 % above the price, below it
+		// in 10 % of the contracts (Q054); the effective price is set only on
+		// closed contracts (0 otherwise, as in the dataset), 0.85–1.10 × the
+		// price, 1.25–1.60 × in 10 % of them (Q082).
+		eff, base, closed := g.contractMoney(i, p, price)
+		if closed {
 			closeDate = fmt.Sprintf("%d-12-31", y)
 		}
 		if q(24) {
 			closeDate = "1926-05-28" // a date in 1926 (§ 3.5)
 		}
-		price := g.money()
-		if q(25) {
-			price = -1250.5 // a negative price
-		}
-		base, xbase := price, xNum(fmtMoney(price))
+		xbase := xNum(fmtMoney(base))
 		if i%10 == 0 {
 			base, xbase = 0, xlsxValue{} // JSON 0, xlsx empty
 		}
 		if q(26) {
 			base, xbase = 0.22, xNum("0.215") // the xlsx keeps the third decimal
 		}
-		eff, xeff := price, xNum(fmtMoney(price))
+		xeff := xNum(fmtMoney(eff))
 		if q(27) {
 			eff, xeff = 10.13, xNum("10.125")
 		}
@@ -796,18 +1048,25 @@ func (g *gen) contractYear(y, n int, quirks bool) error {
 		if q(28) {
 			info = xStr("Info: lista de entidades convidadas truncada")
 		}
+		object, execDays := fmt.Sprintf("Objeto sintético %d", i), 30+i%300
+		if p != nil && p.object != "" {
+			object = p.object
+		}
+		if p != nil && p.execDays > 0 {
+			execDays = p.execDays
+		}
 		rec := map[string]any{
 			"idcontrato": id, "nAnuncio": nAnn, "TipoAnuncio": tipoAnn, "idINCM": incm, "tipoContrato": ctypes,
-			"idprocedimento": pid, "tipoprocedimento": ptype, "objectoContrato": fmt.Sprintf("Objeto sintético %d", i),
+			"idprocedimento": pid, "tipoprocedimento": ptype, "objectoContrato": object,
 			"descContrato": fmt.Sprintf("Descrição sintética %d", i), "adjudicante": authJSON, "adjudicatarios": supJSON,
-			"dataPublicacao": pub, "dataCelebracaoContrato": sign, "precoContratual": price, "CPV": cpvs,
-			"prazoExecucao": 30 + i%300, "localExecucao": locs, "fundamentacao": ground,
+			"dataPublicacao": pub.Format(time.DateOnly), "dataCelebracaoContrato": signS, "precoContratual": price, "CPV": cpvs,
+			"prazoExecucao": execDays, "localExecucao": locs, "fundamentacao": ground,
 			"ProcedimentoCentralizado": []string{"Sim", "Não"}[i%2], "numAcordoQuadro": fa, "DescrAcordoQuadro": faDesc,
-			"precoBaseProcedimento": base, "dataDecisaoAdjudicacao": decision, "dataFechoContrato": closeDate,
+			"precoBaseProcedimento": base, "dataDecisaoAdjudicacao": decisionS, "dataFechoContrato": closeDate,
 			"PrecoTotalEfetivo": eff, "regime": regime, "justifNReducEscrContrato": waivers, "tipoFimContrato": end,
 			"CritMateriais": "Não", "concorrentes": bidders, "linkPecasProc": "", "Observacoes": "",
 			"ContratEcologico": []string{"Não", "Sim"}[i%2], "Ano": y, "fundamentAjusteDireto": direct, "NUTs": nuts,
-			"Lotes": lots, "compraConjunta": "Não", "TipoMEC": measure, "entidadesConvidadas": invited,
+			"Lotes": lots, "compraConjunta": []string{"Não", "Sim"}[b2i(i%17 == 5)], "TipoMEC": measure, "entidadesConvidadas": invited,
 			"CausasAlteraPrazo": "", "CausasAlteraPreco": "", "IDAnuncio": annID, "estadoContrato": status,
 			"precoEstimadoProc": est, "ocorrencias": i%13 == 0,
 		}
@@ -824,11 +1083,17 @@ func (g *gen) contractYear(y, n int, quirks bool) error {
 			}
 		}
 		recs = append(recs, rec)
+		if p != nil && p.cartelWin > 0 && len(g.plantMods[y]) == 0 {
+			// The year's first cartel tender subcontracts the next member,
+			// a losing bidder (Q070).
+			loser := g.cast.cartel[p.cartelWin%3]
+			g.plantMods[y] = append(g.plantMods[y], plantMod{cid: id, subs: []*gEntity{loser}})
+		}
 		mo := 1 + i%12
 		xrows = append(xrows, xrow(contractsXLSXHeader, map[string]xlsxValue{
 			"idcontrato": xStr(id), "ultActuliza": xNum(excelSerial(y, mo, 1+i%28)), "precoBaseProcedimento": xbase,
 			"PrecoTotalEfetivo": xeff, "precoEstimadoProc": xest, "Info": info,
-			"objectoContrato": xInline(fmt.Sprintf("Objeto sintético %d", i)), "Ano": xNum(strconv.Itoa(y)),
+			"objectoContrato": xInline(object), "Ano": xNum(strconv.Itoa(y)),
 		}))
 	}
 	// Reverse the xlsx row order: the loader joins contracts by idcontrato.
@@ -836,15 +1101,147 @@ func (g *gen) contractYear(y, n int, quirks bool) error {
 	return g.writePair(contractsZip(y), recs, fmt.Sprintf("Contratos%d.json", y), contractsXLSX(y), contractsXLSXHeader, xrows)
 }
 
+// contractProcedure records the procedure of contract id (contract i,
+// planted contract p when not nil) and returns its id and type. Every fifth base
+// contract shares the previous procedure, whose type it keeps; emptyType
+// writes an empty tipoprocedimento (§ 4.1).
+func (g *gen) contractProcedure(id string, i int, p *plant, emptyType bool, lastProc, lastType *string) (pid, ptype string) {
+	pid = "P" + id
+	switch {
+	case p != nil:
+		ptype = p.ptype
+	case i%5 == 4 && *lastProc != "":
+		pid, ptype = *lastProc, *lastType
+	default:
+		ptype = g.procType()
+	}
+	if p == nil {
+		g.contracts = append(g.contracts, id)
+		*lastProc, *lastType = pid, ptype
+	}
+	if emptyType {
+		ptype = ""
+		pid = "P" + id
+		*lastProc = ""
+	}
+	g.t.n(LProcedure, pid)
+	g.t.r(RInProcedure)
+	if ptype != "" {
+		g.t.n(LProcedureType, ptype)
+		if _, ok := g.t.procTyped[pid]; !ok {
+			g.t.procTyped[pid] = struct{}{}
+			g.t.r(ROfProcedureType)
+		}
+	}
+	return pid, ptype
+}
+
+// contractAnnouncement returns the announcement fields of contract i of
+// year y (planted contract p when not nil) signed on sign, and records their
+// truth: an unresolved IDAnuncio when unresolved (§ 3.4), the planted
+// announcement, or, on every third base contract, an announcement published
+// on or before the signing.
+func (g *gen) contractAnnouncement(y, i int, p *plant, unresolved bool, sign time.Time) (annID, nAnn, tipoAnn, incm string) {
+	switch {
+	case unresolved:
+		annID, nAnn, tipoAnn, incm = "888888888", "88/2020", synthActTypes[0], "4888888"
+	case p != nil && p.ann != "":
+		a := g.anns[p.ann]
+		annID, nAnn, tipoAnn, incm = p.ann, a.number, a.act, a.incm
+		g.t.r(RAnnouncedIn)
+	case p == nil && i%3 == 0:
+		if a := g.announcementBefore(sign); a != "" {
+			annID = a
+			nAnn, tipoAnn, incm = fmt.Sprintf("%d/%d", i, y), synthActTypes[g.pick(len(synthActTypes))], strconv.Itoa(400000+i)
+			g.t.r(RAnnouncedIn)
+		}
+	}
+	if tipoAnn != "" {
+		g.t.n(LAnnouncementActType, tipoAnn)
+		g.t.r(ROfAnnouncementActType)
+	}
+	return annID, nAnn, tipoAnn, incm
+}
+
+// contractDates returns the signing, award-decision and publication dates of
+// contract i of year y (planted contract p when not nil). The decision
+// precedes the signing (one contract in 40 is signed before it, Q062), and the
+// contract is published 0–15 days after the signing, 31–90 days in 15 % of
+// the contracts (Q063).
+func (g *gen) contractDates(y, i int, p *plant) (sign, decision, pub time.Time) {
+	sign = time.Date(y, time.Month(1+i%12), 1+i%28, 0, 0, 0, 0, time.UTC)
+	decision = sign.AddDate(0, 0, -g.pick(21))
+	if i%40 == 17 {
+		decision = sign.AddDate(0, 0, 3)
+	}
+	delay := g.pick(16)
+	if g.chance(0.15) {
+		delay = 31 + g.pick(60)
+	}
+	if p != nil {
+		sign, decision, delay = p.sign, p.decision, 3
+		if decision.IsZero() {
+			decision = sign.AddDate(0, 0, -5)
+		}
+	}
+	return sign, decision, sign.AddDate(0, 0, delay)
+}
+
+// contractMoney returns the effective price, the base price and whether
+// contract i (planted contract p when not nil) is closed.
+func (g *gen) contractMoney(i int, p *plant, price float64) (eff, base float64, closed bool) {
+	closed = i%3 == 2
+	if p != nil {
+		closed = p.paid > 0
+	}
+	if closed {
+		f := 0.85 + 0.25*g.rng.Float64()
+		if g.chance(0.1) {
+			f = 1.25 + 0.35*g.rng.Float64()
+		}
+		eff = roundCents(price * f)
+		if p != nil {
+			eff = roundCents(p.paid)
+		}
+	}
+	f := 1 + 0.25*g.rng.Float64()
+	if g.chance(0.1) {
+		f = 0.85 + 0.15*g.rng.Float64()
+	}
+	base = roundCents(price * f)
+	if p != nil {
+		base = roundCents(1.1 * price)
+		if p.base > 0 {
+			base = p.base
+		}
+	}
+	return eff, base, closed
+}
+
+// announcementBefore draws an announcement published on or before day, or
+// returns "" when there is none.
+func (g *gen) announcementBefore(day time.Time) string {
+	var ok []string
+	for _, id := range g.annOrder {
+		if !g.anns[id].pub.After(day) {
+			ok = append(ok, id)
+		}
+	}
+	if len(ok) == 0 {
+		return ""
+	}
+	return ok[g.pick(len(ok))]
+}
+
 // contractParties generates the authorities, suppliers, bidders and invited
-// entities of contract i and records their truth.
-func (g *gen) contractParties(i int, q func(int) bool) (authJSON, supJSON []map[string]any, bidders []string, invited []map[string]any) {
-	// Parties.
-	auth := []*gEntity{g.auths[i%len(g.auths)]}
-	if q(14) {
+// entities of contract i (planted contract p when not nil) and records their
+// truth.
+func (g *gen) contractParties(i int, q func(int) bool, auth0 *gEntity, p *plant) (authJSON, supJSON []map[string]any, bidders []string, invited []map[string]any) {
+	auth := []*gEntity{auth0}
+	if p == nil && q(14) {
 		auth = append(auth, g.sentinel) // an authority with neither NIF nor name
 	}
-	if i%50 == 25 {
+	if p == nil && i%50 == 25 {
 		auth = append(auth, g.auths[(i+1)%len(g.auths)])
 	}
 	for _, e := range auth {
@@ -852,13 +1249,16 @@ func (g *gen) contractParties(i int, q func(int) bool) (authJSON, supJSON []map[
 		authJSON = append(authJSON, g.partyJSON(e, false))
 	}
 	var sup []*gEntity
-	if !q(15) {
-		sup = []*gEntity{g.anyParty()}
+	switch {
+	case p != nil:
+		sup = p.suppliers
+	case !q(15):
+		sup = []*gEntity{g.supplierFor(auth0)}
 		if q(16) {
 			sup = append(sup, sup[0]) // the same supplier twice in one contract
 		}
 		if i%11 == 3 {
-			sup = append(sup, g.anyParty())
+			sup = append(sup, g.supplierFor(auth0))
 		}
 	}
 	supJSON = make([]map[string]any, 0, len(sup))
@@ -866,33 +1266,78 @@ func (g *gen) contractParties(i int, q func(int) bool) (authJSON, supJSON []map[
 		g.t.party(e, RAwardedTo, true)
 		supJSON = append(supJSON, g.partyJSON(e, true))
 	}
-	if i%2 == 0 || q(17) {
-		for _, e := range append(slices.Clone(sup), g.anyParty(), g.nameEnts[i%len(g.nameEnts)]) {
-			nif, name := e.raw(g.rng)
-			if strings.HasPrefix(e.key, "name:") && (nif == "-" || nif == "") {
-				bidders = append(bidders, "--"+name)
-			} else {
-				bidders = append(bidders, nif+"-"+name)
-			}
-			g.t.n(LEntity, e.key)
-			g.t.r(RHadBidder)
+	// Bidders: on every second base contract, 1–4 entries; the winners
+	// first, except on one contract in 20, whose list leaves them out (Q050);
+	// a list of two or more holds a name-keyed party, as the dataset's
+	// frequent foreign bidders.
+	var bs []*gEntity
+	switch {
+	case p != nil && p.bidders != nil:
+		bs = p.bidders
+	case p != nil:
+		// The winners and one frequent (name-keyed) bidder: every planted
+		// supplier is a few bidding hops from the others (Q085, Q086).
+		bs = append(slices.Clone(p.suppliers), g.nameEnts[i%len(g.nameEnts)])
+	case q(17):
+		bs = append(slices.Clone(sup), g.anyParty(), g.nameEnts[i%len(g.nameEnts)])
+	case i%2 == 0:
+		k := 1 + g.pick(4)
+		if i%20 != 10 {
+			bs = slices.Clone(sup)
+		}
+		if k >= 2 { // the name-keyed parties are frequent bidders (hubs)
+			bs = append(bs, g.nameEnts[i%len(g.nameEnts)])
+		}
+		for len(bs) < k {
+			bs = append(bs, g.supplierFor(auth0))
+		}
+		// The suppliers of the isolated markets bid, and lose, on one base
+		// tender in twelve: absent from the award network P1's giant
+		// component, they stay within a few hops of every supplier on the
+		// bidding paths of Q085 and Q086.
+		switch i % 24 {
+		case 0:
+			bs = append(bs, g.cast.isoSupp)
+		case 12:
+			bs = append(bs, g.cast.isoSupp2[(i/24)%2])
 		}
 	}
-	if i%3 == 1 || q(18) {
-		for k, e := range []*gEntity{g.anyParty(), g.anyParty(), g.sentinel} {
-			if k == 2 && !q(18) && i%30 != 1 {
-				continue
-			}
-			nif, name := e.raw(g.rng)
-			rec := map[string]any{"NIPCEntidade": nif, "Entidade": nilIfEmpty(name), "AliasPais": nilIfEmpty(e.country), "Pais": nilIfEmpty(e.cname)}
-			invited = append(invited, rec)
-			g.t.n(LEntity, e.key)
-			g.t.r(RInvited)
-			if e.country != "" {
-				g.t.countries[e.country] = struct{}{}
-				if !e.sentinel() {
-					g.t.aggCountry[pairKey{e.key, e.country}] = struct{}{}
-				}
+	for _, e := range bs {
+		nif, name := e.raw(g.rng)
+		if strings.HasPrefix(e.key, "name:") && (nif == "-" || nif == "") {
+			bidders = append(bidders, "--"+name)
+		} else {
+			bidders = append(bidders, nif+"-"+name)
+		}
+		g.t.n(LEntity, e.key)
+		g.t.r(RHadBidder)
+	}
+	// Invited entities: on every third base contract, two (three with the
+	// unidentified sentinel); on every sixth the first is the winner, so
+	// both outcomes of Q051 exist.
+	var inv []*gEntity
+	switch {
+	case p != nil:
+		inv = p.invited
+	case i%3 == 1 || q(18):
+		inv = []*gEntity{g.supplierFor(auth0), g.supplierFor(auth0)}
+		if i%6 == 1 && len(sup) > 0 {
+			inv[0] = sup[0]
+		}
+		if q(18) || i%30 == 1 {
+			inv = append(inv, g.sentinel)
+		}
+	}
+	for _, e := range inv {
+		nif, name := e.raw(g.rng)
+		rec := map[string]any{"NIPCEntidade": nif, "Entidade": nilIfEmpty(name), "AliasPais": nilIfEmpty(e.country), "Pais": nilIfEmpty(e.cname)}
+		invited = append(invited, rec)
+		g.t.n(LEntity, e.key)
+		g.t.r(RInvited)
+		if e.country != "" {
+			g.t.countries[e.country] = struct{}{}
+			if !e.sentinel() {
+				g.t.aggCountry[pairKey{e.key, e.country}] = struct{}{}
 			}
 		}
 	}
@@ -1008,8 +1453,16 @@ func (g *gen) modifications(y int, quirks bool) error {
 	var xrows [][]xlsxValue
 	grounds := []string{"Trabalhos Complementares (art. 370.º do CCP)", "Outros fundamentos"}
 	acts := []string{"Acordo entre as partes", "Decisão judicial ou arbitral"}
-	for i := 0; i < 25; i++ {
-		cid := g.contracts[(i*13)%len(g.contracts)]
+	planted := g.plantMods[y]
+	for i := 0; i < 25+len(planted); i++ {
+		var pm *plantMod
+		var cid string
+		if i < 25 {
+			cid = g.contracts[(i*13)%len(g.contracts)]
+		} else {
+			pm = &planted[i-25]
+			cid = pm.cid
+		}
 		seq := g.modSeq[cid]
 		g.modSeq[cid] = seq + 1
 		g.t.n(LModification, fmt.Sprintf("%s#%d", cid, seq))
@@ -1030,13 +1483,18 @@ func (g *gen) modifications(y int, quirks bool) error {
 			date = "" // an empty modifContratoData (§ 2)
 		}
 		var subs []map[string]any
-		if i%5 == 2 {
-			for _, e := range []*gEntity{g.nifEnts[i], g.nameEnts[i%len(g.nameEnts)]} {
-				nif, name := e.raw(g.rng)
-				subs = append(subs, map[string]any{"NIPCEntidade": nif, "Entidade": name})
-				g.t.n(LEntity, e.key)
-				g.t.r(RSubcontractedTo)
-			}
+		var subEnts []*gEntity
+		switch {
+		case pm != nil:
+			subEnts = pm.subs
+		case i%5 == 2:
+			subEnts = []*gEntity{g.nifEnts[i], g.nameEnts[i%len(g.nameEnts)]}
+		}
+		for _, e := range subEnts {
+			nif, name := e.raw(g.rng)
+			subs = append(subs, map[string]any{"NIPCEntidade": nif, "Entidade": name})
+			g.t.n(LEntity, e.key)
+			g.t.r(RSubcontractedTo)
 		}
 		rec := map[string]any{"idcontrato": cid, "modifContratoFundamento": gr, "modifContratoTipoAto": at,
 			"modifContratoData": date, "modifContratoPrecoAlterado": g.money(), "modifPrazoExecucao": strconv.Itoa(30 + i),
@@ -1085,6 +1543,9 @@ func (g *gen) registry() error {
 	add(g.nifEnts[3], g.nifEnts[3].key, g.nifEnts[3].names[1]) // one NIF with two rows
 	for _, e := range g.nameEnts {
 		add(e, "-", e.names[0])
+	}
+	for _, e := range g.special {
+		add(e, e.key, e.names[0])
 	}
 	if err := writeJSONArray(filepath.Join(g.dir, registryJSONName), recs, ""); err != nil {
 		return err

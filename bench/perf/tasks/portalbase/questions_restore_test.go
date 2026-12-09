@@ -9,6 +9,7 @@ import (
 // TestCheckRestored: the restoration check Q100's Verify relies on passes on
 // the baseline graph and fails on anything left in the write namespace.
 func TestCheckRestored(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	s := questionFixture(t)
 	if err := s.checkRestored(ctx); err != nil {

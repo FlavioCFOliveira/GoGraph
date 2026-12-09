@@ -736,8 +736,10 @@ No real record is committed. Tests and fixtures (#3299) use a **seeded,
 deterministic generator of synthetic records** that writes the exact source
 shapes: JSON arrays per year (`ContratosYYYY.json` inside `contratosYYYY.zip`,
 `anunciosYYYY.json`, `modcontratsYYYY.json`, `entidades.json`) and, for the
-xlsx-only fields, a matching xlsx sheet. Recommended content, about 1 000
-contracts over 3 years:
+xlsx-only fields, a matching xlsx sheet
+(`bench/perf/tasks/portalbase/synth.go`). The tiny sample has 340 base
+contracts a year over 3 years plus 19 planted contracts a year (1 077 in all),
+and contains:
 
 * every field of § 4 present at least once, with the same JSON types and
   null/empty forms;
@@ -750,6 +752,24 @@ contracts over 3 years:
   a `numLot` null), an unresolved `IDAnuncio`, an unresolved `antIDAnuncio`,
   `PrecoBase = "Inexistente"`, JSON `0` with xlsx empty, a 3-decimal xlsx price,
   a 1926 date, a negative price;
+* the value distributions the question catalogue
+  (`docs/benchmarks/portalbase-questions.md`) needs: the real procedure-type
+  names, weighted towards direct award; prices across the 5 000, 75 000 and
+  150 000 € thresholds up to 5 M€; base prices and effective prices that
+  differ from the price (effective price set only on closed contracts);
+  proposal periods of 9 days or fewer; publication after signing, sometimes by
+  more than 30 days; announcements published before the contracts that cite
+  them; bidder lists of 1 to 4 entries, some without the winner; invited lists
+  with and without the winner; one name held by two NIFs; one
+  `PRECEDED_BY` chain a year; suppliers that favour the authorities of their
+  cluster;
+* planted investigative scenarios, each the minimal set of contracts that
+  makes its question return rows: natural persons (NIF prefixes `1` and `45`)
+  with recurring similar awards; a burst of identical direct awards; a split
+  across suppliers in one month; a rotating bidder cartel with a cover bidder
+  and a subcontracted loser; an overrun above the base price without
+  modification; an award decided the day after the proposal deadline; two
+  isolated buyer–supplier markets;
 * expected node and relationship counts computed by the generator, so
   ingestion tests assert exact volumes.
 

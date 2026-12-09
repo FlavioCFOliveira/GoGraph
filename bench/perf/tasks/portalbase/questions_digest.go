@@ -193,7 +193,7 @@ func digestResult(g *lpg.Graph[string, float64], q *question, r *qResult) golden
 // (section in lower case). Lines are "<scope> <name> <rows> <digest hex>";
 // '#' starts a comment. The scope is goldenScope(seed) of the synthetic
 // sample; the name is goldenName(id, item). Regenerate a section's file with
-// go test ./bench/perf/tasks/portalbase -run TestQuestionsSection<X> -update.
+// go test ./bench/perf/tasks/portalbase -run TestQuestionsSection<X> -args -update.
 //
 //go:embed golden/*.golden
 var goldenFS embed.FS
@@ -265,7 +265,7 @@ func sectionGolden(section byte) (*goldenFile, error) {
 func (gf *goldenFile) check(scope, name string, got golden) error {
 	want, ok := gf.entries[scope+" "+name]
 	if !ok {
-		return fmt.Errorf("%w: no golden entry %q in %s (regenerate with go test ./bench/perf/tasks/portalbase -run TestQuestionsSection -update)",
+		return fmt.Errorf("%w: no golden entry %q in %s (regenerate with go test ./bench/perf/tasks/portalbase -run TestQuestionsSection -args -update)",
 			ErrMismatch, scope+" "+name, gf.name)
 	}
 	if want != got {
