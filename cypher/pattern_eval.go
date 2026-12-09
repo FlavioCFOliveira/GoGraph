@@ -34,7 +34,9 @@ package cypher
 // reads, so concurrent engine calls on the same graph are safe.
 
 import (
+	"cmp"
 	"context"
+	"math/bits"
 	"slices"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
@@ -125,6 +127,14 @@ type patternEvaluator struct {
 	// to bound (rmp #2894); the regression test reads it. A plain counter: the
 	// evaluator is single-goroutine by contract.
 	relTypeChecks uint64
+
+	// incomingEntryReads counts the adjacency entries read to find the slots
+	// INTO a node ([patternEvaluator.matchIncoming],
+	// [patternEvaluator.scanIncoming]). It is the cost unit the in-edge index
+	// bounds to the node's in-degree plus one where a walk of every node used to
+	// pay the node count (rmp #3316); the regression test reads it. A plain
+	// counter, for the same reason as relTypeChecks.
+	incomingEntryReads uint64
 
 	// Variable-length search state (rmp #2898; see pattern_eval_varlen.go).
 	//
@@ -621,35 +631,35 @@ type incomingSlot struct {
 // the first slot of each source. dstID's own loops are included only when
 // includeSelf is set, and a source in skip is not read at all.
 //
-// # The callback only collects (rmp #2896)
+// # Sources from the in-edge index (rmp #3316)
 //
-// Walk holds each shard's read lock for the whole of that shard's iteration,
-// and its contract forbids the callback from re-entering the Mapper while a
-// writer may run: once a concurrent Intern queues on the shard's write lock,
-// sync.RWMutex admits no new reader, so a nested read lock on the walked shard
-// blocks the callback, the writer, and every later operation on the shard. The
-// callers used to test the edge type inside the callback, and
-// [lpg.ReadView.EdgeLabels] / [lpg.ReadView.HasEdge] look the source key up in
-// the Mapper — on the very shard being walked, because that is the key's own
-// shard. So the callback now reads nothing but the source's adjacency entry,
-// which lives outside the Mapper, and every other test runs after Walk has
-// released its last lock. The walked set, the entries read and the snapshot they
-// are read at are the same as before, so what is visible is unchanged; keys are
-// interned once and never change, so the captured key is the one a later
-// Resolve would return.
+// The sources are [patternEvaluator.incomingSources]: the in-edge index answered
+// at this view's instant, so the cost is O(in-degree) entry reads rather than one
+// per node of the graph. Each source's slots are then read through the same
+// snapshot-bound [lpg.ReadView.EntryView] the node walk this replaces read, in
+// the same order, so the slots found, their handles, cells and visibility are
+// unchanged.
+//
+// No Mapper lock is held while an entry is read or a key resolved, so the
+// re-entry deadlock the Walk-based form had to avoid (rmp #2896) cannot arise. A
+// source whose key no longer resolves is skipped, as the walk never yielded it.
 func (pe *patternEvaluator) scanIncoming(ctx context.Context, dstID graph.NodeID, includeSelf, everySlot bool, skip map[graph.NodeID]struct{}) ([]incomingSlot, error) {
+	mapper := pe.g.AdjList().Mapper()
 	var hits []incomingSlot
-	var err error
-	pe.g.AdjList().Mapper().Walk(func(id graph.NodeID, key string) bool {
-		if err = ctx.Err(); err != nil {
-			return false
-		}
-		if id == dstID && !includeSelf {
-			return true
+	cands := pe.incomingSources(dstID, includeSelf)
+	for k := range cands.len() {
+		id := cands.at(k)
+		if err := ctx.Err(); err != nil {
+			return hits, err
 		}
 		if _, seen := skip[id]; seen {
-			return true
+			continue
 		}
+		key, ok := mapper.Resolve(id)
+		if !ok {
+			continue
+		}
+		pe.incomingEntryReads++
 		view := pe.g.EntryView(id)
 		for i, nb := range view.Neighbours {
 			if nb != dstID {
@@ -660,9 +670,71 @@ func (pe *patternEvaluator) scanIncoming(ctx context.Context, dstID graph.NodeID
 				break
 			}
 		}
-		return true
-	})
-	return hits, err
+	}
+	return hits, nil
+}
+
+// incomingSources returns the NodeIDs whose adjacency entry holds a slot
+// pointing at dstID at this view's instant, in [graph.Mapper.Walk] order, with
+// dstID itself merged in at its own Walk position when includeSelf is set so that
+// its self-loops are read (the in-edge index excludes a node from its own
+// sources).
+//
+// The index is [lpg.Graph.InNeighbourIDsAsOf] at [lpg.ReadView.Snapshot]: a nil
+// snapshot reads the stored present, which is what a nil-snapshot
+// [lpg.ReadView.EntryView] reads, and a pinned one reconciles the present index
+// with the removals the snapshot must still see (rmp #2884). It is the read the
+// DELETE path relies on for the same question. [lpg.ReadView.Raw] is used only to
+// reach that method; the snapshot is passed explicitly, so the read stays bound to
+// this view's instant.
+//
+// dstID is merged in by position rather than inserted into the slice, which
+// would reallocate it on every evaluation.
+func (pe *patternEvaluator) incomingSources(dstID graph.NodeID, includeSelf bool) incomingCandidates {
+	c := incomingCandidates{srcs: pe.g.Raw().InNeighbourIDsAsOf(dstID, pe.g.Snapshot()), self: dstID, selfAt: -1}
+	if includeSelf {
+		c.selfAt, _ = slices.BinarySearchFunc(c.srcs, dstID, compareWalkOrder)
+	}
+	return c
+}
+
+// incomingCandidates is the result of [patternEvaluator.incomingSources]: the
+// index's sources, with self read at position selfAt when selfAt >= 0.
+type incomingCandidates struct {
+	srcs   []graph.NodeID
+	self   graph.NodeID
+	selfAt int
+}
+
+// len returns the number of candidates.
+func (c incomingCandidates) len() int {
+	if c.selfAt >= 0 {
+		return len(c.srcs) + 1
+	}
+	return len(c.srcs)
+}
+
+// at returns candidate k, 0 <= k < c.len(), in [graph.Mapper.Walk] order.
+func (c incomingCandidates) at(k int) graph.NodeID {
+	switch {
+	case c.selfAt < 0 || k < c.selfAt:
+		return c.srcs[k]
+	case k == c.selfAt:
+		return c.self
+	default:
+		return c.srcs[k-1]
+	}
+}
+
+// compareWalkOrder orders two NodeIDs as [graph.Mapper.Walk] yields them: by
+// Mapper shard first, then by ascending index within the shard. The shard
+// occupies the id's low bits, so this is not ascending NodeID order.
+func compareWalkOrder(x, y graph.NodeID) int {
+	if c := cmp.Compare(graph.MapperShardOf(x), graph.MapperShardOf(y)); c != 0 {
+		return c
+	}
+	shardBits := bits.TrailingZeros(uint(graph.MapperShardCount()))
+	return cmp.Compare(uint64(x)>>shardBits, uint64(y)>>shardBits)
 }
 
 // handleAt returns slot i's stable handle, or 0 when the entry stores none.
@@ -1215,9 +1287,9 @@ func (pe *patternEvaluator) matchOutgoingUnique(ctx context.Context, srcID graph
 	return false, nil
 }
 
-// matchIncoming scans all nodes for those that have an outgoing edge to dstID
-// (= the current "source" in the traversal direction), satisfying the rel
-// pattern and end-node constraints, and recurses.
+// matchIncoming finds the nodes that have an outgoing edge to dstID (= the
+// current "source" in the traversal direction), satisfying the rel pattern and
+// end-node constraints, and recurses.
 //
 // dstID's own self-loops are included: a self-loop is a real incoming edge, so
 // `WHERE (n)<-[:R]-(:L)` must hold for a node whose only :R edge is a loop —
@@ -1227,25 +1299,26 @@ func (pe *patternEvaluator) matchOutgoingUnique(ctx context.Context, srcID graph
 //
 // # Bound end node (rmp #2894)
 //
-// When the end node is bound, the only candidate the full scan could accept is
-// that node — [patternEvaluator.checkEndNode] rejects every other — so the scan
-// is replaced by a read of that one node's out-slots, through the same
-// snapshot-bound [lpg.ReadView.EntryView] the scan reads. The unversioned
-// in-edge index is deliberately NOT used. [graph.Mapper.Walk] visits exactly the
-// NodeIDs [graph.Mapper.Resolve] resolves, so a bound node the scan would never
-// have visited is rejected here by the failed Resolve.
+// When the end node is bound, the only candidate that can be accepted is that
+// node — [patternEvaluator.checkEndNode] rejects every other — so the read is
+// that one node's out-slots, through the same snapshot-bound
+// [lpg.ReadView.EntryView] the unbound branch reads. A bound node that
+// [graph.Mapper.Resolve] cannot resolve is rejected.
 //
-// # Unbound end node (rmp #2896)
+// # Unbound end node (rmp #3316)
 //
-// The scan used to be a [graph.Mapper.Walk] whose callback tested the edge type
-// by key and recursed, re-entering the Mapper on the shard it held — the
-// deadlock [patternEvaluator.scanIncoming] documents. It now copies the interned
-// ids out in batches with [graph.Mapper.AppendIDs] (rmp #2901), so no Mapper lock
-// is held while a candidate is examined, reads each entry through the same
-// snapshot-bound [lpg.ReadView.EntryView], and resolves a key only for a slot
-// that points at dstID. Unlike collecting the slots first, this keeps the early
-// exit on the first match. Without tracked relationships the first slot of each
-// source whose own type qualifies decides, exactly as for the bound end node.
+// The candidates are [patternEvaluator.incomingSources]: the sources the in-edge
+// index records for dstID at this view's instant, plus dstID itself for its
+// self-loops, in [graph.Mapper.Walk] order. Each candidate's slots are read
+// through the same snapshot-bound [lpg.ReadView.EntryView], a key is resolved
+// only for a slot that points at dstID, and the first match still ends the
+// search. One evaluation therefore reads O(in-degree) entries. It used to walk
+// every interned id of the graph (rmp #2896, #2901) and test each one's
+// out-slots, so `WHERE (e)<-[:AWARDED_BY]-(:Contract)` cost the node count per
+// row: 1.6 M entry reads per row on the portal-base data, where Q077 timed out.
+// The slots visited, their order and their visibility are those of the walk.
+// Without tracked relationships the first slot of each source whose own type
+// qualifies decides, exactly as for the bound end node.
 func (pe *patternEvaluator) matchIncoming(ctx context.Context, dstID graph.NodeID, dstKey string, s step, remaining []step, row expr.RowContext, used relPath) (bool, error) {
 	mapper := pe.g.AdjList().Mapper()
 	if endID, endBound, endOK := pe.boundEndID(s.node, row); endBound {
@@ -1256,6 +1329,7 @@ func (pe *patternEvaluator) matchIncoming(ctx context.Context, dstID graph.NodeI
 		if !resolved {
 			return false, nil
 		}
+		pe.incomingEntryReads++
 		view := pe.g.EntryView(endID)
 		for i, nb := range view.Neighbours {
 			if nb != dstID {
@@ -1283,60 +1357,36 @@ func (pe *patternEvaluator) matchIncoming(ctx context.Context, dstID graph.NodeI
 		}
 		return false, nil
 	}
-	// The candidates are the interned ids, copied out of the Mapper a batch at a
-	// time by [graph.Mapper.AppendIDs] in [graph.Mapper.Walk] order (rmp #2901).
-	// Each shard's read lock is held only while its ids are copied, so no Mapper
-	// lock is held while a candidate is examined, resolved, or recursed from —
-	// the re-entry #2896 removed cannot come back. Unlike the NodeID loop it
-	// replaces, it visits exactly the interned ids rather than every id below
-	// [graph.Mapper.MaxNodeID]: with 256 shards that bound is about 256 times
-	// the fullest shard's size, several times the node count on a small or
-	// unevenly spread graph, and each surplus id cost an entry read.
-	//
-	// An id interned behind the cursor while the scan runs is not visited, and an
-	// id released after it was copied fails to resolve and is skipped; both
-	// belong to writes concurrent with this read, which no ordering guarantee
-	// covers. The buffer lives in this frame because the recursion below re-enters
-	// matchIncoming.
-	var buf [64]graph.NodeID
-	var cur graph.MapperCursor
-	for !cur.Done() {
-		var ids []graph.NodeID
-		ids, cur = mapper.AppendIDs(buf[:0], cur, len(buf))
-		for _, id := range ids {
-			if err := ctx.Err(); err != nil {
-				return false, err
-			}
-			// Almost every candidate holds no slot into dstID, so the scan first asks
-			// only that of the entry's neighbour column, and copies the whole view
-			// into this large frame only for a candidate that does. Holding the
-			// full view across the scan cost about 15% of a miss on 513 nodes
-			// (rmp #3191). The second read is the one every slot below is taken
-			// from, so handle and slot index always come from one entry; a slot a
-			// concurrent write removed between the two reads is simply not found.
-			if !slices.Contains(pe.g.EntryView(id).Neighbours, dstID) {
+	// No Mapper lock is held while a candidate is examined, resolved, or recursed
+	// from, so the re-entry #2896 removed cannot come back. A source released
+	// after the index was read fails to resolve and is skipped; it belongs to a
+	// write concurrent with this read, which no ordering guarantee covers.
+	cands := pe.incomingSources(dstID, true)
+	for k := range cands.len() {
+		id := cands.at(k)
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		pe.incomingEntryReads++
+		view := pe.g.EntryView(id)
+		for i, nb := range view.Neighbours {
+			if nb != dstID {
 				continue
 			}
-			view := pe.g.EntryView(id)
-			for i, nb := range view.Neighbours {
-				if nb != dstID {
-					continue
-				}
-				key, resolved := mapper.Resolve(id)
-				if !resolved {
-					break
-				}
-				hit := incomingSlot{key: key, id: id, handle: handleAt(view.Handles, i), slot: i, cell: cellAt(view.Labels, i)}
-				if !pe.edgeMatchesRel(id, dstID, key, dstKey, hit.handle, hit.cell, s.rel) {
-					continue // the slot's own type decides; a parallel slot may qualify (rmp #3310)
-				}
-				found, err := pe.incomingSlotMatches(ctx, hit, dstID, dstKey, s, remaining, row, used)
-				if err != nil || found {
-					return found, err
-				}
-				if used == nil && s.props == nil {
-					break // the first QUALIFYING slot id → dstID decides: every later verdict is the pair's
-				}
+			key, resolved := mapper.Resolve(id)
+			if !resolved {
+				break
+			}
+			hit := incomingSlot{key: key, id: id, handle: handleAt(view.Handles, i), slot: i, cell: cellAt(view.Labels, i)}
+			if !pe.edgeMatchesRel(id, dstID, key, dstKey, hit.handle, hit.cell, s.rel) {
+				continue // the slot's own type decides; a parallel slot may qualify (rmp #3310)
+			}
+			found, err := pe.incomingSlotMatches(ctx, hit, dstID, dstKey, s, remaining, row, used)
+			if err != nil || found {
+				return found, err
+			}
+			if used == nil && s.props == nil {
+				break // the first QUALIFYING slot id → dstID decides: every later verdict is the pair's
 			}
 		}
 	}

@@ -58,15 +58,16 @@ package cypher
 // would succeed from the same (node, depth) with it free. The full state almost
 // never repeats, so it is not memoised either. What is memoised is a function of
 // the snapshot and one node alone: the relationship slots INTO a node, which this
-// evaluator can only find by scanning every node ([patternEvaluator.scanIncoming]),
-// are cached for the duration of one top-level evaluation
-// ([patternEvaluator.incomingSlotsOf]).
+// evaluator finds by reading the entry of every source the in-edge index records
+// for it ([patternEvaluator.scanIncoming]), are cached for the duration of one
+// top-level evaluation ([patternEvaluator.incomingSlotsOf]).
 //
 // # Bound end node
 //
 // When the hop is the whole pattern, both of its ends are bound and it is
 // traversed INCOMING, the search runs from the bound end outwards instead: an
-// outgoing expansion reads one adjacency entry, an incoming one scans the graph.
+// outgoing expansion reads one adjacency entry, an incoming one reads the entry
+// of every source of the node.
 
 import (
 	"context"
@@ -203,7 +204,7 @@ func (pe *patternEvaluator) frameBuffer() []candidateHop {
 // incomingSlotsOf returns every adjacency slot pointing at id, self-loops
 // included, memoised for the current top-level evaluation. The slots into a node
 // are a function of the snapshot and the node alone, so the cache is exact; it is
-// what keeps an incoming search from rescanning the graph at every visit.
+// what keeps an incoming search from re-reading a node's sources at every visit.
 func (pe *patternEvaluator) incomingSlotsOf(ctx context.Context, id graph.NodeID) ([]incomingSlot, error) {
 	if hits, ok := pe.incomingCache[id]; ok {
 		return hits, nil
@@ -635,8 +636,7 @@ type patBFSNode struct {
 
 // bfsExpandIncoming appends reverse-direction neighbours to frontier for BFS.
 // The sources are found by [patternEvaluator.scanIncoming], which skips visited
-// nodes, and their edge type is tested only after its walk has returned
-// (rmp #2896). An untyped hop without a relationship property map reads only
+// nodes, and their edge type is tested only after it has returned. An untyped hop without a relationship property map reads only
 // the first slot of each source, which decides; a typed hop, or one with a
 // property map, reads every slot and tests each on its own, because parallel
 // relationships may differ in type (rmp #3310) and in properties (rmp #2908).
