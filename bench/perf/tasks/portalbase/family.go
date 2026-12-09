@@ -159,16 +159,19 @@ func (s *Store) Erase() error {
 	return errors.Join(errs...)
 }
 
-// Keys holds the family's state key. A query family (#3300) built on the
-// ingested store registers with the same Keys and reads Store.
+// Keys holds the family's state keys: the store state, and the question state
+// PortalBaseQuestions builds over it (#3300).
 //
 // Keys is immutable and safe for concurrent use.
 type Keys struct {
-	Store perf.StateKey[*Store]
+	Store     perf.StateKey[*Store]
+	Questions perf.StateKey[*questionState]
 }
 
 // NewKeys returns fresh keys.
-func NewKeys() Keys { return Keys{Store: perf.NewStateKey[*Store]("PortalBaseStore")} }
+func NewKeys() Keys {
+	return Keys{Store: perf.NewStateKey[*Store]("PortalBaseStore"), Questions: perf.NewStateKey[*questionState]("PortalBaseQuestions")}
+}
 
 // StoreOf returns the run's Store, or ErrNoState.
 func (k Keys) StoreOf(rc *perf.RunContext) (*Store, error) {
@@ -242,7 +245,7 @@ var (
 )
 
 func (f *family) types() []*perf.TaskType {
-	return []*perf.TaskType{
+	return append([]*perf.TaskType{
 		{Name: "PortalBaseFetch", Unit: "byte", Serial: true, Fixture: true, Packages: fetchPackages, New: f.newFetch},
 		{Name: "PortalBaseParse", Unit: "record", Serial: true, Packages: fetchPackages, New: f.newParse},
 		{Name: "PortalBaseIngest", Unit: "element", Serial: true, Fixture: true, Packages: ingestPackages,
@@ -270,7 +273,7 @@ func (f *family) types() []*perf.TaskType {
 			New: f.newIngest},
 		{Name: "PortalBaseOpen", Unit: "element", Serial: true, Fixture: true, Packages: openPackages, New: f.newOpen},
 		{Name: "PortalBaseSchema", Unit: "object", Serial: true, Packages: schemaPackages, New: f.newSchema},
-	}
+	}, f.questionTypes()...)
 }
 
 // ---- PortalBaseFetch ---------------------------------------------------------

@@ -700,7 +700,10 @@ go test ./cmd/gograph-bench -run TestCatalogueFresh -update
 | `PortalBaseIngest` | element (fixture build) | path: string = bulk, batch: int = 200000 | store/bulkimport, store, store/txn, store/checkpoint, graph/lpg |
 | `PortalBaseOpen` | element (fixture build) |  | store, store/recovery, cypher |
 | `PortalBaseParse` | record |  | bench/perf/tasks/portalbase |
+| `PortalBaseQuestion` | question | id: string (required) | cypher, cypher/exec, cypher/expr, graph/lpg, graph/index, graph/csr, search, search/centrality, search/community |
+| `PortalBaseQuestions` | row (fixture build) |  | cypher, graph/adjlist, graph/csr |
 | `PortalBaseSchema` | object |  | cypher, cypher/exec, graph/index |
+| `PortalBaseWrite` | question | id: string (required) | cypher, cypher/exec, graph/lpg, graph/mvcc, store/txn, store/wal |
 | `PrepareCold` | stmt |  | cypher, cypher/parser, cypher/sema, cypher/ir |
 | `PrepareWarm` | stmt |  | cypher, cypher/parser, cypher/ir |
 | `PrimMST` | node | graph: string = simple | search, graph/csr |
