@@ -311,7 +311,12 @@ func TestProfileDbHits_TypeFilteredExpandCountsSlotsWalked(t *testing.T) {
 	g := lpg.New[string, float64](adjlist.Config{})
 	eng := cypher.NewEngine(g)
 	t.Cleanup(func() { _ = eng.Close() })
-	const others = 99
+	// Seven :LIKES and one :KNOWS: an eight-slot run, which every typed hop
+	// scans slot by slot (exec typedMinRun). That full scan is the path whose
+	// rejection accounting this gate pins; a longer run is served by the type
+	// index (rmp #3332), which reads only the :KNOWS slot — pinned by
+	// TestRelTypeIndex_TypedHubVisitsOnlyItsType.
+	const others = 7
 	const slots = others + 1
 	runHonestyWrite(t, eng, "CREATE (:Root {k:0})")
 	for i := 0; i < others; i++ {
@@ -392,7 +397,12 @@ func TestProfileDbHits_ColumnarExpandCountsSlotsWalked(t *testing.T) {
 	g := lpg.New[string, float64](adjlist.Config{})
 	eng := cypher.NewEngine(g)
 	t.Cleanup(func() { _ = eng.Close() })
-	const others = 99
+	// Seven :LIKES and one :KNOWS: an eight-slot run, which every typed hop
+	// scans slot by slot (exec typedMinRun). That full scan is the path whose
+	// rejection accounting this gate pins; a longer run is served by the type
+	// index (rmp #3332), which reads only the :KNOWS slot — pinned by
+	// TestRelTypeIndex_TypedHubVisitsOnlyItsType.
+	const others = 7
 	const slots = others + 1
 	runHonestyWrite(t, eng, "CREATE (:Root {k:0})")
 	for i := 0; i < others; i++ {

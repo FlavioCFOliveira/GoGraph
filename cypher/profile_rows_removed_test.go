@@ -304,7 +304,12 @@ func TestProfileRowsRemoved_TypeFilteredExpandSaysWhatItSkipped(t *testing.T) {
 	g := lpg.New[string, float64](adjlist.Config{})
 	eng := cypher.NewEngine(g)
 	t.Cleanup(func() { _ = eng.Close() })
-	const others = 99
+	// Seven :LIKES and one :KNOWS: an eight-slot run, which every typed hop
+	// scans slot by slot (exec typedMinRun). That full scan is the path whose
+	// rejection accounting this gate pins; a longer run is served by the type
+	// index (rmp #3332), which reads only the :KNOWS slot — pinned by
+	// TestRelTypeIndex_TypedHubVisitsOnlyItsType.
+	const others = 7
 	const slots = others + 1
 	runHonestyWrite(t, eng, "CREATE (:Root {k:0})")
 	for i := 0; i < others; i++ {
@@ -468,10 +473,12 @@ func TestProfileRowsRemoved_ReverseDirectionRejectionsAreCounted(t *testing.T) {
 	eng := cypher.NewEngine(g)
 	t.Cleanup(func() { _ = eng.Close() })
 
-	// A Hub with 99 :LIKES in-edges and one :KNOWS in-edge — the mirror of the
-	// forward fixture, so a DirIn hop exercises reverseEdgePassesFilter.
+	// A Hub with 7 :LIKES in-edges and one :KNOWS in-edge — the mirror of the
+	// forward fixture, so a DirIn hop exercises reverseEdgePassesFilter. Eight
+	// slots keep the hop on the full scan (exec typedMinRun); a longer run is
+	// served by the type index (rmp #3332) and rejects nothing on type.
 	runHonestyWrite(t, eng, "CREATE (:Hub {k:0})")
-	for i := 0; i < 99; i++ {
+	for i := 0; i < 7; i++ {
 		runHonestyWrite(t, eng, fmt.Sprintf("MATCH (h:Hub) CREATE (:Src {i:%d})-[:LIKES]->(h)", i))
 	}
 	runHonestyWrite(t, eng, "MATCH (h:Hub) CREATE (:Src {i:999})-[:KNOWS]->(h)")
@@ -500,8 +507,8 @@ func TestProfileRowsRemoved_ReverseDirectionRejectionsAreCounted(t *testing.T) {
 			name:   "reverse type filter",
 			query:  "MATCH (h:Hub)<-[:KNOWS]-(x) RETURN x",
 			branch: "Expand.reverseEdgePassesFilter",
-			// 100 in-edges walked in reverse, 1 admitted.
-			wantRows: 1, wantRemoved: 99, wantHits: 100,
+			// 8 in-edges walked in reverse, 1 admitted.
+			wantRows: 1, wantRemoved: 7, wantHits: 8,
 		},
 		{
 			name:   "undirected self-loop deduplication",
@@ -580,10 +587,15 @@ func TestProfileRowsRemoved_ColumnarExpandReportsThroughAPlannedQuery(t *testing
 	g := lpg.New[string, float64](adjlist.Config{})
 	eng := cypher.NewEngine(g)
 	t.Cleanup(func() { _ = eng.Close() })
-	const others = 99
+	// Seven :LIKES and one :KNOWS: an eight-slot run, which every typed hop
+	// scans slot by slot (exec typedMinRun). That full scan is the path whose
+	// rejection accounting this gate pins; a longer run is served by the type
+	// index (rmp #3332), which reads only the :KNOWS slot — pinned by
+	// TestRelTypeIndex_TypedHubVisitsOnlyItsType.
+	const others = 7
 	const slots = others + 1
 
-	// A Root with 99 :LIKES and one :KNOWS OUT-edge, for the forward arm.
+	// A Root with 7 :LIKES and one :KNOWS OUT-edge, for the forward arm.
 	runHonestyWrite(t, eng, "CREATE (:Root {k:0})")
 	for i := 0; i < others; i++ {
 		runHonestyWrite(t, eng, fmt.Sprintf("MATCH (r:Root) CREATE (r)-[:LIKES]->(:Leaf {v:%d})", i))

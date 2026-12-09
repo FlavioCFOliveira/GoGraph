@@ -88,7 +88,9 @@ import (
 //
 // Roughly (V+1)·8 + E·24 bytes per direction, plus E·8 bytes for the
 // reverse→forward position table once a reverse-traversing search has asked for
-// it (rmp #3328, [csrPairCache.revToFwdFor]). No EngineOptions result-memory
+// it (rmp #3328, [csrPairCache.revToFwdFor]), plus E·4 bytes per direction for
+// the relationship-type index once a typed expand has asked for it (rmp #3332,
+// [csrPairCache.relTypeIndexFor]). No EngineOptions result-memory
 // ceiling covers it (those bound result and aggregation memory), so
 // [EngineOptions.DisableCSRPairCache] exists for an Engine that is long-lived over
 // a large graph and would rather pay the rebuild than the retention.
@@ -202,6 +204,13 @@ type csrPairCache struct {
 	// reverse positions, so the pair's replacement is its invalidation. See
 	// [csrPairCache.revToFwdFor].
 	rtf *revToFwdSlot
+	// rti is the relationship-type index slot for THIS pair and its column
+	// (rmp #3332), created on the first typed expand that asks for it and dropped
+	// with the pair. See [csrPairCache.relTypeIndexFor].
+	rti *relTypeIndexSlot
+	// relTypeIndexBuilds counts the shared index builds, so a test can prove the
+	// index is built once per pair and column rather than once per execution.
+	relTypeIndexBuilds atomic.Uint64
 	// revToFwdBuilds counts the shared table builds, so a test can prove the
 	// table is built once per pair rather than once per execution.
 	revToFwdBuilds atomic.Uint64
@@ -639,7 +648,7 @@ func (c *csrPairCache) put(key csrPairKey, fwd, rev *csr.CSR[float64]) {
 	}
 	// The column describes the OUTGOING pair's arc positions, so it must not
 	// survive the pair it was built for.
-	c.fwd, c.rev, c.col, c.rtf, c.key, c.valid = fwd, rev, nil, nil, key, true
+	c.fwd, c.rev, c.col, c.rtf, c.rti, c.key, c.valid = fwd, rev, nil, nil, nil, key, true
 }
 
 // revToFwdSlot is the shared reverse→forward table of one cached pair. table is
@@ -697,6 +706,83 @@ func (c *csrPairCache) revToFwdFor(fwd, rev exec.CSRAdjacency) []uint64 {
 		slot.table = exec.BuildRevToFwd(f, r)
 	})
 	return slot.table
+}
+
+// relTypeIndexSlot is the shared relationship-type index of one cached pair and
+// its column. idx is written once, inside once, and read only after once.Do
+// returns, which orders it.
+type relTypeIndexSlot struct {
+	once sync.Once
+	col  *exec.RelTypeColumn
+	idx  *exec.RelTypeIndex
+}
+
+// relTypeIndexFor is the [exec.RelTypeIndexSource] of the engine cache
+// (rmp #3332). It returns the type index of the pair (fwd, rev) and the column
+// col when that pair IS the cached entry, col IS the entry's column — both
+// compared by pointer identity, the rule [csrPairCache.revToFwdFor] follows —
+// and the entry describes a SNAPSHOT state. Otherwise it returns nil and the
+// operator scans every slot, as before.
+//
+// # What it refuses, and why
+//
+//   - a pair the cache did not hand out: a write transaction's private pair,
+//     which carries its own uncommitted arcs (rmp #2446), or an entry replaced
+//     since the statement resolved its pair;
+//   - a column that is not the entry's: the index is a function of the column,
+//     and a column filed against another pair names other arcs;
+//   - a present-time entry (no snapshot): its builder relies on its caller
+//     excluding writers, so it is not shared further than the pair itself.
+//
+// # Built once per pair and column, shared read-only
+//
+// The index is built by [exec.BuildRelTypeIndex], outside the cache mutex, at
+// most once per entry: concurrent first callers wait on the slot's sync.Once
+// rather than each running their own O(V+E) pass, which bounds the transient
+// memory of a cold burst to one index. A build that panics leaves the slot done
+// with a nil index, so every later caller scans, and the panic surfaces on the
+// goroutine that ran the build.
+//
+// # Invalidation and bound
+//
+// [csrPairCache.put] replaces the slot together with the pair, so an index can
+// never outlive the pair it describes, and the cache holds at most one: 4 bytes
+// per arc per indexed direction, retained for as long as the pair is.
+func (c *csrPairCache) relTypeIndexFor(fwd, rev exec.CSRAdjacency, col *exec.RelTypeColumn) *exec.RelTypeIndex {
+	if c == nil || col == nil {
+		return nil
+	}
+	f, fok := fwd.(*csr.CSR[float64])
+	r, rok := rev.(*csr.CSR[float64])
+	if !fok || !rok || f == nil || r == nil {
+		return nil
+	}
+	c.mu.Lock()
+	if !c.valid || !c.key.versioned || c.fwd != f || c.rev != r || c.col != col {
+		c.mu.Unlock()
+		return nil
+	}
+	slot := c.rti
+	if slot == nil || slot.col != col {
+		slot = &relTypeIndexSlot{col: col}
+		c.rti = slot
+	}
+	c.mu.Unlock()
+	slot.once.Do(func() {
+		c.relTypeIndexBuilds.Add(1)
+		slot.idx = exec.BuildRelTypeIndex(f, r, col)
+		metrics.SetGauge("cypher.reltype_index.bytes", float64(slot.idx.RelTypeIndexBytes()))
+	})
+	return slot.idx
+}
+
+// relTypeIndexSourceFor returns the shared type-index source of the build's
+// engine cache, or nil when the build has no cache (every typed hop then scans).
+func relTypeIndexSourceFor(bopts *buildOpts) exec.RelTypeIndexSource {
+	if bopts == nil || bopts.csrPairCache == nil || bopts.relTypeIndexDisabled {
+		return nil
+	}
+	return bopts.csrPairCache.relTypeIndexFor
 }
 
 // revToFwdSourceFor returns the shared reverse→forward table source of the build's

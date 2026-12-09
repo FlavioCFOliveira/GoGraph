@@ -48,12 +48,34 @@ package cypher
 // reaches it through [expr.LazyNodeValue.HasLabel] → [lazyNodeResolver.HasNodeLabel].
 // One accessor, one snapshot, one answer.
 //
-// It deliberately does NOT use the label index bitmap, which would be faster
-// still: [lpg.Graph.LabelBitmapAsOf] additionally requires the node to be LIVE as
-// of the snapshot, where HasNodeLabelByID tests only the label bag. The two agree
-// on every destination reachable through a live edge, but "every destination
-// reachable through a live edge" is an argument, and this optimisation is not
-// worth one. The bitmap variant is left measured and unclaimed.
+// # The bitmap probe for a pure snapshot read (rmp #3333)
+//
+// HasNodeLabelByID pays a registry lookup, a shard RLock and a label-bag probe
+// for EVERY destination: 7.7 % of Q054's CPU on Portal BASE. A pure snapshot
+// read (a snapshot with transaction id zero) instead resolves each label's
+// snapshot-corrected bitmap ONCE per statement, through the statement's label
+// resolver and its memo ([lpgLabelResolver.statementLabelBitmap]), and probes it
+// with a lock-free Contains.
+//
+// [lpg.Graph.LabelBitmapAsOfContext] answers "carried the label AND was live at
+// S", where HasNodeLabelByID tests only the label bag. The two agree on every
+// destination the gate can see, because a pure snapshot read expands over the
+// pair built AS OF S, which holds no arc incident to a node not live at S
+// (rmp #1790, #2293). TestExpandDstLabelPush_BitmapMatchesBagOnDeletedAndUncommitted
+// pins that agreement on deleted and uncommitted nodes. Every other view — a
+// write transaction's, which sees its own uncommitted writes, or a present-time
+// one — keeps HasNodeLabelByID. A resolution that fails (the statement was
+// cancelled while the bitmap was corrected) also falls back to it, so the gate
+// never answers from a partial bitmap.
+//
+// # The row-mode push (rmp #3333)
+//
+// The same rewrite applies to the plain row-mode plan: a Selection whose whole
+// predicate is a bare label test on the ToVar of the Expand directly below it
+// becomes that Expand's destination gate, and the Filter is not built (see the
+// Selection case of buildOperator). The predicate is the innermost one above the
+// Expand, so applying it inside the Expand moves it earlier than no other
+// predicate.
 //
 // # Why only ONE predicate
 //
@@ -77,6 +99,8 @@ package cypher
 import (
 	"sync/atomic"
 
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
+
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
@@ -92,6 +116,11 @@ import (
 // Process-wide diagnostic counter, matching labelledHopRewriteCount and
 // exec.ExpandIntoSeekCount.
 var expandDstLabelPushCount atomic.Uint64
+
+// expandDstLabelBitmapResolves counts the destination gates that resolved their
+// labels' snapshot bitmaps (rmp #3333), so a test can prove the bitmap probe —
+// not the label-bag fallback — answered. Process-wide and monotonic.
+var expandDstLabelBitmapResolves atomic.Uint64
 
 // ExpandDstLabelPushCount reports how many times the far-endpoint label push
 // (rmp #2629) has fired since process start. It is a diagnostic seam for tests
@@ -134,9 +163,15 @@ func expandDstLabels(pe ast.Expression, exp *ir.Expand) ([]string, bool) {
 //
 // The names are copied so a later mutation of the AST slice cannot change the
 // built gate, exactly as [makeColumnarLabelPredicate] copies them.
-func makeExpandDstLabelAdmit(labels []string, g *lpg.ReadView[string, float64]) exec.DstAdmit {
+func makeExpandDstLabelAdmit(
+	labels []string, g *lpg.ReadView[string, float64], labelSrc labelResolverIface,
+) exec.DstAdmit {
 	if g == nil || len(labels) == 0 {
 		return nil
+	}
+	if res := pureSnapshotLabelResolver(g, labelSrc); res != nil {
+		b := &dstLabelBitmapAdmit{res: res, g: g, names: append([]string(nil), labels...)}
+		return b.admit
 	}
 	if len(labels) == 1 {
 		// The overwhelmingly common case, kept off the loop so the gate is one
@@ -154,4 +189,115 @@ func makeExpandDstLabelAdmit(labels []string, g *lpg.ReadView[string, float64]) 
 		}
 		return true
 	}
+}
+
+// pureSnapshotLabelResolver returns the statement's label resolver when g is a
+// PURE snapshot read — a snapshot with transaction id zero — and the resolver
+// reads that same snapshot through a statement memo, or nil otherwise.
+func pureSnapshotLabelResolver(g *lpg.ReadView[string, float64], labelSrc labelResolverIface) *lpgLabelResolver {
+	snap := g.Snapshot()
+	if snap == nil || snap.TxID() != 0 {
+		return nil
+	}
+	res, ok := labelSrc.(*lpgLabelResolver)
+	if !ok || res == nil || res.memo == nil || res.g == nil || res.g.Snapshot() != snap {
+		return nil
+	}
+	return res
+}
+
+// dstLabelBitmapAdmit is the destination gate of a pure snapshot read: each
+// label's snapshot-corrected bitmap, resolved once on first use and probed per
+// destination (rmp #3333). See the file comment for why it answers exactly as
+// HasNodeLabelByID does on every destination the gate sees.
+//
+// It is safe for concurrent use: the resolution is published with one atomic
+// pointer store and the bitmaps are read-only by contract.
+type dstLabelBitmapAdmit struct {
+	res   *lpgLabelResolver
+	g     *lpg.ReadView[string, float64]
+	names []string
+	bms   atomic.Pointer[[]*roaring64.Bitmap]
+}
+
+// admit is the [exec.DstAdmit].
+func (a *dstLabelBitmapAdmit) admit(dst graph.NodeID) bool {
+	bms := a.bms.Load()
+	if bms == nil {
+		bms = a.resolve()
+		if bms == nil {
+			return a.bagAdmit(dst)
+		}
+	}
+	for _, bm := range *bms {
+		if !bm.Contains(uint64(dst)) {
+			return false
+		}
+	}
+	return true
+}
+
+// resolve resolves every label's bitmap under the statement's context, or
+// returns nil when one resolution failed, in which case the caller answers from
+// the label bag and a later call tries again.
+func (a *dstLabelBitmapAdmit) resolve() *[]*roaring64.Bitmap {
+	out := make([]*roaring64.Bitmap, len(a.names))
+	for i, name := range a.names {
+		bm, err := a.res.statementLabelBitmap(name)
+		if err != nil || bm == nil {
+			return nil
+		}
+		out[i] = bm
+	}
+	a.bms.Store(&out)
+	expandDstLabelBitmapResolves.Add(1)
+	return &out
+}
+
+// bagAdmit is the HasNodeLabelByID answer, the gate every other view uses.
+func (a *dstLabelBitmapAdmit) bagAdmit(dst graph.NodeID) bool {
+	for _, name := range a.names {
+		if !a.g.HasNodeLabelByID(dst, name) {
+			return false
+		}
+	}
+	return true
+}
+
+// pushDstLabelIntoExpand applies the far-endpoint label push to the row-mode
+// plan (rmp #3333): when sel's whole predicate is a bare label test on the ToVar
+// of the [ir.Expand] directly below it, and child — that Expand, built — is a
+// plain [exec.Expand] carrying no destination gate yet, the labels become its
+// gate and it reports true; the caller then returns child in place of a Filter.
+// Otherwise it changes nothing and reports false.
+func pushDstLabelIntoExpand(
+	sel *ir.Selection, child exec.Operator, walker nodeWalkerIface,
+	labelSrc labelResolverIface, bopts *buildOpts,
+) bool {
+	if bopts == nil || !bopts.expandLabelPushEnabled || sel.PredicateExpr == nil {
+		return false
+	}
+	irExp, ok := sel.Child.(*ir.Expand)
+	if !ok {
+		return false
+	}
+	labels, pushable := expandDstLabels(sel.PredicateExpr, irExp)
+	if !pushable {
+		return false
+	}
+	lw, ok := walker.(*lpgNodeWalker)
+	if !ok || lw.g == nil {
+		return false
+	}
+	exp, ok := exec.UnwrapProfiled(child).(*exec.Expand)
+	if !ok || exp.HasDstAdmit() {
+		return false
+	}
+	admit := makeExpandDstLabelAdmit(labels, lw.g, labelSrc)
+	if admit == nil {
+		return false
+	}
+	exp.WithDstAdmit(admit)
+	expandDstLabelPushCount.Add(1)
+	return true
 }

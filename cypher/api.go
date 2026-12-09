@@ -717,6 +717,26 @@ type buildOpts struct {
 	// runs without them.
 	accessMemo   *accessPathMemo
 	minLabelMemo *minLabelResidualMemo
+	// unreadRelMemo is the plan-cache entry's memo of the Expand nodes whose
+	// relationship column nothing reads (rmp #3334), and unreadRelRoot the plan
+	// it describes. A pointer INTO the shared entry, set only on an ordinary
+	// read build of the cached plan with no hint, reorder or anchor swap; nil
+	// everywhere else, where every hop keeps boxing its edge id.
+	unreadRelMemo *unreadRelMemo
+	unreadRelRoot ir.LogicalPlan
+	// relTypeIndexDisabled keeps every typed hop on the full scan. It is set only
+	// from [Engine.disableRelTypeIndexForTest], so a differential test can obtain
+	// the scan's answer for the same graph and query (rmp #3332).
+	relTypeIndexDisabled bool
+}
+
+// relColumnUnread reports whether nothing reads exp's relationship column, so
+// its Expand may leave the edge id unboxed (rmp #3334; expand_unread_rel.go).
+func (b *buildOpts) relColumnUnread(exp *ir.Expand) bool {
+	if b == nil || b.unreadRelMemo == nil {
+		return false
+	}
+	return b.unreadRelMemo.unread(b.unreadRelRoot, exp)
 }
 
 // evalRow is the canonical bridge from a per-row closure to [expr.Eval] /
@@ -1720,6 +1740,10 @@ type Engine struct {
 	// obtain the pre-#2883 answer for the same statement on the same engine
 	// shape. Test-only; nothing in the module sets it.
 	disableLiveTraversalForTest bool
+	// disableRelTypeIndexForTest keeps every typed hop of a read on the full
+	// scan instead of the shared type index (rmp #3332). Written only by the
+	// in-package differential tests, before the engine is shared.
+	disableRelTypeIndexForTest bool
 
 	// forceColumnarChainDeclineForTest makes all three columnar read-chain
 	// recognisers — the two shipping ones and [tryBuildColumnarAggSource] (#2655) —
@@ -3345,6 +3369,14 @@ func (e *Engine) buildReadPhysicalNotes(
 	// the memo keeps it exact regardless (see [layoutMemo]).
 	if entry != nil && inTx == nil && prof == nil && estimates == nil && len(bopts.reorderSwap) == 0 && len(bopts.anchorSwap) == 0 {
 		bopts.layoutMemo = &entry.layouts
+	}
+	bopts.relTypeIndexDisabled = e.disableRelTypeIndexForTest
+	// Unread relationship columns (rmp #3334): only for a build of the cached
+	// plan itself that no rewrite re-shapes — a USING hint, a reorder or an
+	// anchor swap builds hops the cached plan does not contain.
+	if entry != nil && inTx == nil && plan == entry.plan && len(entry.hints) == 0 &&
+		len(entry.hintJoins) == 0 && len(bopts.reorderSwap) == 0 && len(bopts.anchorSwap) == 0 {
+		bopts.unreadRelMemo, bopts.unreadRelRoot = &entry.unreadRels, entry.plan
 	}
 	bopts.streamed = streamed
 	switch {
@@ -6209,6 +6241,9 @@ type planCacheEntry struct {
 	// per Selection, so the predicate is one stable pointer across executions
 	// (rmp #2390). See [minLabelResidualMemo].
 	minLabelResiduals minLabelResidualMemo
+	// unreadRels memoises the Expand nodes of plan whose relationship column
+	// nothing reads (rmp #3334). See [unreadRelMemo].
+	unreadRels unreadRelMemo
 }
 
 // nodeScalarUseMemo memoises [analyseNodeScalarUse] per AST expression for the
@@ -12297,6 +12332,13 @@ func buildOperatorRec(
 			if err != nil {
 				return nil, err
 			}
+			// Far-endpoint label push, row mode (rmp #3333): a Selection that is
+			// exactly a bare label test on the ToVar of the Expand below it
+			// becomes that Expand's destination gate and is not built. See
+			// expand_dst_label_plan.go.
+			if pushDstLabelIntoExpand(p, child, walker, labelSrc, bopts) {
+				return child, nil
+			}
 		}
 		if p.PredicateExpr != nil {
 			var selG *lpg.ReadView[string, float64]
@@ -12507,6 +12549,8 @@ func buildOperatorRec(
 			Direction:     dir,
 			InputCol:      fromCol,
 			EmitStoredDir: dirCol >= 0,
+			// rmp #3334: no box for an edge id nothing reads.
+			EdgeIDUnread: bopts.relColumnUnread(p),
 		}
 		if len(p.RelTypes) > 0 {
 			cfg.EdgeType = p.RelTypes[0]
@@ -12535,6 +12579,11 @@ func buildOperatorRec(
 			return fused, nil
 		}
 		exp := exec.NewExpand(child, traversalAdjacencySource(bopts, g, p.RelTypes, dir), cfg)
+		if len(p.RelTypes) > 0 {
+			// A typed hop walks the shared type index of its pair when the engine
+			// cache holds one (rmp #3332); without it, it scans every slot.
+			exp = exp.WithRelTypeIndexSource(relTypeIndexSourceFor(bopts))
+		}
 		// Expand-into (#2206): when this hop's destination is a variable the row
 		// already carries, filter to edges landing on it INSIDE the operator instead
 		// of emitting one row per neighbour for the equality Selection above to
@@ -20701,6 +20750,22 @@ func tryBuildColumnarExpandFilterChain(
 	// profileIntermediateChunk hands back a ChunkProducer, so the substitution needs
 	// no type assertion and grows no branch that cannot be exercised.
 	claimFused(bopts, exp, colExp, walker, params)
+	// Far-endpoint label push (rmp #3333): a lone bare label predicate on the
+	// hop's own destination becomes the traversal's gate and no filter is built,
+	// exactly as [tryBuildColumnarAggSource] does for a count (#2629).
+	if bopts.expandLabelPushEnabled && len(predsInner) == 1 {
+		if labels, pushable := expandDstLabels(predsInner[0], exp); pushable {
+			if admit := makeExpandDstLabelAdmit(labels, g, labelSrc); admit != nil {
+				expandExec.WithDstAdmit(admit)
+				expandDstLabelPushCount.Add(1)
+				projOp, perr := buildIRProjection(proj.Items, profileIntermediate(bopts, colExp), schema, g, params, reg, bopts, nil)
+				if perr != nil {
+					return nil, false, perr
+				}
+				return projOp, true, nil
+			}
+		}
+	}
 	filter := exec.NewColumnarFilter(profileIntermediateChunk(bopts, colExp),
 		chainRowPredicates(rowPreds), makeColumnarConjunctionPredicate(cpreds))
 	claimFused(bopts, sel, filter, walker, params)
@@ -20923,7 +20988,7 @@ func tryBuildColumnarAggSource(
 		// expand_dst_label_plan.go.
 		if bopts.expandLabelPushEnabled && len(predsInner) == 1 {
 			if labels, pushable := expandDstLabels(predsInner[0], expandArm); pushable {
-				if admit := makeExpandDstLabelAdmit(labels, g); admit != nil {
+				if admit := makeExpandDstLabelAdmit(labels, g, labelSrc); admit != nil {
 					expandExec.WithDstAdmit(admit)
 					expandDstLabelPushCount.Add(1)
 					// The expansion now applies the Selection's whole predicate, so it

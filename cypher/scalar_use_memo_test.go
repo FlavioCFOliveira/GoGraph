@@ -234,7 +234,10 @@ func TestNodeScalarUseMemoObservesBothBailoutStates(t *testing.T) {
 // the test was retargeted rather than left to pass vacuously.
 func TestNodeScalarUseMemoIsBoundedForSynthesisedPredicates(t *testing.T) {
 	g := seedHubGraph(t)
-	e := NewEngine(g)
+	// The far-endpoint label push (rmp #3333) absorbs the swap's synthesised
+	// label Selection into the mirror Expand, so the analyser would never see it;
+	// it is held off to keep the synthesis this test bounds.
+	e := NewEngineWithOptions(g, EngineOptions{DisableExpandLabelPush: true})
 	const q = `MATCH (a:Hub)<-[:R]-(b:Leaf) RETURN a.tag AS at, b.i AS bi`
 
 	// Deliberately MORE executions than the ceiling allows entries. That is what

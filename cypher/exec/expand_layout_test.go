@@ -29,6 +29,13 @@ import (
 // BenchmarkExpandDir_InVsOut_Baseline was run for it (fd696e6b against the
 // change); its result is recorded in the task.
 //
+// rmp #3332/#3334 appended the typed-walk selections (fwdSel, revSel and their
+// bases), the per-input-row source box srcVal and the type-index state pointer
+// typed, after pull, and placed the edgeUnread bool in the free byte after
+// cPendInv: the size grows from 608 to 696 and no existing offset moves. The
+// two-binary interleaved A/B on BenchmarkExpandDir_InVsOut_Baseline was run for
+// it (5f916f58 against the change); its result is recorded in the task.
+//
 // A failure is not necessarily a defect — a Go release may repack the struct —
 // but it does mean the layout moved, and the rule is that a layout move is
 // measured with the two-binary interleaved A/B on
@@ -40,7 +47,10 @@ func TestExpandLayoutUnchangedByStoredDir(t *testing.T) {
 		got  uintptr
 		want uintptr
 	}{
-		{"Sizeof(Expand)", unsafe.Sizeof(Expand{}), 608},
+		{"Sizeof(Expand)", unsafe.Sizeof(Expand{}), 696},
+		{"Offsetof(typed)", unsafe.Offsetof(Expand{}.typed), 688},
+		{"Offsetof(fwdSel)", unsafe.Offsetof(Expand{}.fwdSel), 608},
+		{"Offsetof(edgeUnread)", unsafe.Offsetof(Expand{}.edgeUnread), 571},
 		{"Offsetof(pull)", unsafe.Offsetof(Expand{}.pull), 584},
 		{"Offsetof(live)", unsafe.Offsetof(Expand{}.live), 576},
 		{"Offsetof(dstAdmit)", unsafe.Offsetof(Expand{}.dstAdmit), 560},
