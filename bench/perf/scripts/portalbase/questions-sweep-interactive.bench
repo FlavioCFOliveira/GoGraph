@@ -1,10 +1,16 @@
-# Portal BASE question catalogue (rmp #3300), concurrency sweep: every read
-# and algorithm question at 1, 8, 64, 256 and 1024 workers (one round per
-# level), each worker running the question once with its own feed item
+# Portal BASE question catalogue (rmp #3300), concurrency sweep of the
+# interactive class: every read and algorithm question that ran under 1 s
+# single-worker (67 questions) at 1, 8, 64, 256 and 1024 workers (one round
+# per level), each worker running the question once with its own feed item
 # (Iter·Width + Index). One record per question and level; the write
 # questions run serially after the reads of every level and Q100 restores the
 # graph before the next level. Store, schema, pools and projections as in
 # questions.bench.
+# Class split: a question is analytical when its single-worker latency was
+# 1 s or more in run2 of questions.bench on 2012–2014 (HEAD f36e37b),
+# interactive otherwise; the split and the 1 s threshold are a user decision
+# (rmp sprint 380). The analytical class runs in
+# questions-sweep-analytical.bench.
 # Run with -set scale=tiny -set 'workers=sweep(w: 1, 2)' on the synthetic
 # sample, where every result is checked against the golden files.
 seed = 20261208
@@ -35,23 +41,17 @@ PortalBaseQuestions
   { "Q014" [ PortalBaseQuestion(id: "Q014") ] : ${workers} }
   { "Q015" [ PortalBaseQuestion(id: "Q015") ] : ${workers} }
   { "Q016" [ PortalBaseQuestion(id: "Q016") ] : ${workers} }
-  { "Q017" [ PortalBaseQuestion(id: "Q017") ] : ${workers} }
   { "Q018" [ PortalBaseQuestion(id: "Q018") ] : ${workers} }
-  { "Q019" [ PortalBaseQuestion(id: "Q019") ] : ${workers} }
   { "Q020" [ PortalBaseQuestion(id: "Q020") ] : ${workers} }
-  { "Q021" [ PortalBaseQuestion(id: "Q021") ] : ${workers} }
   { "Q022" [ PortalBaseQuestion(id: "Q022") ] : ${workers} }
   { "Q023" [ PortalBaseQuestion(id: "Q023") ] : ${workers} }
   { "Q024" [ PortalBaseQuestion(id: "Q024") ] : ${workers} }
-  { "Q025" [ PortalBaseQuestion(id: "Q025") ] : ${workers} }
   { "Q026" [ PortalBaseQuestion(id: "Q026") ] : ${workers} }
   { "Q027" [ PortalBaseQuestion(id: "Q027") ] : ${workers} }
   { "Q028" [ PortalBaseQuestion(id: "Q028") ] : ${workers} }
   { "Q029" [ PortalBaseQuestion(id: "Q029") ] : ${workers} }
   { "Q030" [ PortalBaseQuestion(id: "Q030") ] : ${workers} }
   { "Q031" [ PortalBaseQuestion(id: "Q031") ] : ${workers} }
-  { "Q032" [ PortalBaseQuestion(id: "Q032") ] : ${workers} }
-  { "Q033" [ PortalBaseQuestion(id: "Q033") ] : ${workers} }
   { "Q034" [ PortalBaseQuestion(id: "Q034") ] : ${workers} }
   { "Q035" [ PortalBaseQuestion(id: "Q035") ] : ${workers} }
   { "Q036" [ PortalBaseQuestion(id: "Q036") ] : ${workers} }
@@ -62,50 +62,27 @@ PortalBaseQuestions
   { "Q041" [ PortalBaseQuestion(id: "Q041") ] : ${workers} }
   { "Q042" [ PortalBaseQuestion(id: "Q042") ] : ${workers} }
   { "Q043" [ PortalBaseQuestion(id: "Q043") ] : ${workers} }
-  { "Q044" [ PortalBaseQuestion(id: "Q044") ] : ${workers} }
   { "Q045" [ PortalBaseQuestion(id: "Q045") ] : ${workers} }
   { "Q046" [ PortalBaseQuestion(id: "Q046") ] : ${workers} }
-  { "Q047" [ PortalBaseQuestion(id: "Q047") ] : ${workers} }
-  { "Q048" [ PortalBaseQuestion(id: "Q048") ] : ${workers} }
   { "Q049" [ PortalBaseQuestion(id: "Q049") ] : ${workers} }
   { "Q050" [ PortalBaseQuestion(id: "Q050") ] : ${workers} }
   { "Q051" [ PortalBaseQuestion(id: "Q051") ] : ${workers} }
-  { "Q052" [ PortalBaseQuestion(id: "Q052") ] : ${workers} }
-  { "Q053" [ PortalBaseQuestion(id: "Q053") ] : ${workers} }
   { "Q054" [ PortalBaseQuestion(id: "Q054") ] : ${workers} }
-  { "Q055" [ PortalBaseQuestion(id: "Q055") ] : ${workers} }
   { "Q056" [ PortalBaseQuestion(id: "Q056") ] : ${workers} }
   { "Q057" [ PortalBaseQuestion(id: "Q057") ] : ${workers} }
   { "Q058" [ PortalBaseQuestion(id: "Q058") ] : ${workers} }
-  { "Q059" [ PortalBaseQuestion(id: "Q059") ] : ${workers} }
-  { "Q060" [ PortalBaseQuestion(id: "Q060") ] : ${workers} }
-  { "Q061" [ PortalBaseQuestion(id: "Q061") ] : ${workers} }
   { "Q062" [ PortalBaseQuestion(id: "Q062") ] : ${workers} }
-  { "Q063" [ PortalBaseQuestion(id: "Q063") ] : ${workers} }
   { "Q064" [ PortalBaseQuestion(id: "Q064") ] : ${workers} }
   { "Q065" [ PortalBaseQuestion(id: "Q065") ] : ${workers} }
   { "Q066" [ PortalBaseQuestion(id: "Q066") ] : ${workers} }
-  { "Q067" [ PortalBaseQuestion(id: "Q067") ] : ${workers} }
   { "Q068" [ PortalBaseQuestion(id: "Q068") ] : ${workers} }
-  { "Q069" [ PortalBaseQuestion(id: "Q069") ] : ${workers} }
   { "Q070" [ PortalBaseQuestion(id: "Q070") ] : ${workers} }
-  { "Q071" [ PortalBaseQuestion(id: "Q071") ] : ${workers} }
-  { "Q072" [ PortalBaseQuestion(id: "Q072") ] : ${workers} }
   { "Q073" [ PortalBaseQuestion(id: "Q073") ] : ${workers} }
-  { "Q074" [ PortalBaseQuestion(id: "Q074") ] : ${workers} }
-  { "Q075" [ PortalBaseQuestion(id: "Q075") ] : ${workers} }
-  { "Q076" [ PortalBaseQuestion(id: "Q076") ] : ${workers} }
-  { "Q077" [ PortalBaseQuestion(id: "Q077") ] : ${workers} }
-  { "Q078" [ PortalBaseQuestion(id: "Q078") ] : ${workers} }
-  { "Q079" [ PortalBaseQuestion(id: "Q079") ] : ${workers} }
   { "Q080" [ PortalBaseQuestion(id: "Q080") ] : ${workers} }
   { "Q081" [ PortalBaseQuestion(id: "Q081") ] : ${workers} }
   { "Q082" [ PortalBaseQuestion(id: "Q082") ] : ${workers} }
   { "Q083" [ PortalBaseQuestion(id: "Q083") ] : ${workers} }
-  { "Q084" [ PortalBaseQuestion(id: "Q084") ] : ${workers} }
   { "Q085" [ PortalBaseQuestion(id: "Q085") ] : ${workers} }
-  { "Q086" [ PortalBaseQuestion(id: "Q086") ] : ${workers} }
-  { "Q087" [ PortalBaseQuestion(id: "Q087") ] : ${workers} }
   { "Q088" [ PortalBaseQuestion(id: "Q088") ] : ${workers} }
   { "Q089" [ PortalBaseQuestion(id: "Q089") ] : ${workers} }
   { "Q090" [ PortalBaseQuestion(id: "Q090") ] : ${workers} }

@@ -124,10 +124,22 @@ only.
   row) is digested in order; list columns whose element order is undefined
   (Q073 `nifs`) are digested as multisets of elements.
 * **Scripts** (`bench/perf/scripts/portalbase/`). `questions.bench` runs each
-  of the 100 questions once with feed item 0, one record per question;
-  `questions-sweep.bench` runs every read and algorithm question at 1, 8, 64,
-  256 and 1024 workers. In both, the write questions (section 10) run last, in
-  their own serial block, and Q100 restores the graph (section 2.1). Both run
+  of the 100 questions once with feed item 0, one record per question. Two
+  sweep scripts run the read and algorithm questions in parallel blocks, each
+  worker once per level with its own feed item, split by class (a user
+  decision, rmp sprint 380): a question is **analytical** when its
+  single-worker latency was 1 s or more in run 2 of `questions.bench` on
+  2012–2014 (HEAD `f36e37b`), **interactive** otherwise.
+  * `questions-sweep-interactive.bench` runs the 67 interactive questions at
+    1, 8, 64, 256 and 1024 workers, then the write questions after the reads
+    of every level.
+  * `questions-sweep-analytical.bench` runs the 29 analytical questions (Q017,
+    Q019, Q021, Q025, Q032, Q033, Q044, Q047, Q048, Q052, Q053, Q055, Q059,
+    Q060, Q061, Q063, Q067, Q069, Q071, Q072, Q074, Q075, Q076, Q077, Q078,
+    Q079, Q084, Q086, Q087) at 1, 8 and 64 workers, and no write question.
+
+  Where they run, the write questions (section 10) run last, in their own
+  serial block, and Q100 restores the graph (section 2.1). Every script runs
   at scale `tiny` on the synthetic sample, where every result is checked
   against the golden files.
 * **Unit.** One execution of a question is one `question`.
