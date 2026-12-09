@@ -12,7 +12,7 @@ package exec
 // task is to enumerate every simple path (under relationship-isomorphism) whose
 // length falls in the requested window. The candidate algorithms are:
 //
-//   - DFS with a per-path edge bitset. Same worst-case asymptotic complexity
+//   - DFS with a per-path visited set. Same worst-case asymptotic complexity
 //     O(b^d) where b is the average branching factor and d is maxHops, but
 //     emission order is depth-first and harder to bound by depth.
 //   - BFS level-synchronous expansion. Same asymptotic complexity, but emission
@@ -38,10 +38,20 @@ package exec
 // # Edge deduplication within a single path
 //
 // Cypher relationship-uniqueness: no edge may appear more than once in a
-// single path. Each pathState carries a compact []uint64 bitset that tracks
-// which edge IDs are already on that path. Two uint64 words cover 128 edge
-// positions; for larger CSRs the bitset grows dynamically. The bitset is
-// copied per branch (copy-on-write) so distinct path suffixes never alias.
+// single path. The set of edges already on a path is the path itself: a
+// candidate edge is rejected when its emitted identity equals that of a step of
+// the parent path, or when it is one of the input row's excluded sibling
+// relationships (see [VarLengthExpand.excluded]). The membership test is a
+// linear scan of at most maxHops steps; it adds no per-path state and no
+// allocation, and its cost is of the same order as the per-hop path copy the
+// expansion already pays.
+//
+// Before rmp #3317 each pathState carried a bitset indexed by the edge identity
+// and copied on every hop. The identity is a forward-CSR position or a stable
+// handle, so on a graph with millions of relationships every hop allocated,
+// zeroed and copied up to ~540 KB for a path of at most eight steps. A per-path
+// sorted identity slice was measured as the alternative and rejected: it adds an
+// allocation per hop and is slower than the scan in both measured regimes.
 //
 // # Read/write separation in the BFS loop
 //
@@ -76,6 +86,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"slices"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
@@ -185,7 +196,6 @@ type edgeStep struct {
 // pathState is the state of one BFS path being explored.
 type pathState struct {
 	path    []edgeStep // edges taken so far (length == hops)
-	visited []uint64   // bitset of edge positions used in this path
 	hops    int        // number of hops taken so far
 	srcNode uint64     // source node of the most recent hop (=current node)
 }
@@ -221,7 +231,7 @@ type VarLengthExpand struct {
 
 	// revToFwd maps a reverse-CSR edge position to its corresponding
 	// forward-CSR edge position. Used by the relationship-uniqueness
-	// bitset to recognise that a reverse traversal of the same physical
+	// check to recognise that a reverse traversal of the same physical
 	// edge is NOT a distinct edge, and (rmp #1685) to record the FORWARD
 	// position on each reverse hop so the relationship hydrator can recover
 	// the edge's stable handle and report its per-instance type/properties.
@@ -256,6 +266,12 @@ type VarLengthExpand struct {
 	queue     []pathState // current BFS frontier (read)
 	nextQueue []pathState // next BFS frontier (write target during expansion)
 	inputRow  Row         // current outer input row (stable copy)
+
+	// excluded holds, sorted, the emitted identities of the current input row's
+	// excluded sibling relationships ([VarLengthConfig.ExcludedRelCols]). No path
+	// of the row may traverse them. It is shared by every path of the row, so a
+	// path carries only its own steps; the buffer is reused across rows.
+	excluded []uint64
 
 	// pending result rows: paths whose hop count is in [minHops..maxHops]
 	// that have been collected during BFS but not yet emitted.
@@ -341,8 +357,8 @@ type VarLengthConfig struct {
 	// no-repeated-relationships rule across distinct rel patterns within
 	// the same MATCH (e.g. `MATCH ()-[r:EDGE]-() MATCH (n)-[*0..1]-()-[r]
 	// -()-[*0..1]-(m)` — the two variable-length steps must not reuse the
-	// edge bound to `r`). The visited bitset is pre-populated with each
-	// listed column's edge position at BFS seed time.
+	// edge bound to `r`). Each listed column's edge identities are excluded
+	// from every path of the row.
 	ExcludedRelCols []int
 	// InputCol is the column index in each input row that holds the source
 	// NodeID. Defaults to 0.
@@ -444,7 +460,7 @@ func (op *VarLengthExpand) Init(ctx context.Context) error {
 	op.edgesTraversedPrior += op.totalEdgesVisited
 	op.totalEdgesVisited = 0
 	// Precompute a reverse-edge-position → forward-edge-position mapping
-	// so the relationship-uniqueness bitset can dedupe the same physical
+	// so the relationship-uniqueness check can dedupe the same physical
 	// edge across direction. For each reverse edge (b←a) in revEdges,
 	// scan a's forward adjacency for the matching destination b. Without
 	// this, DirBoth VLE traversal can use the same edge twice (once
@@ -580,20 +596,20 @@ func (op *VarLengthExpand) Next(out *Row) (bool, error) {
 		op.resultIdx = 0
 		op.edgesVisited = 0
 
-		// Compute the per-row initial visited bitset from any
-		// excluded-rel columns. Edge identifiers carried in those
-		// columns (IntegerValue raw edge position or
-		// RelationshipValue.ID) are added to the visited set so the
-		// BFS cannot traverse them — closing the openCypher
-		// no-repeated-relationships rule across distinct rel patterns
-		// within the same MATCH (Match4 [7] / Match5 [27]).
-		var initialVisited []uint64
+		// Collect the row's excluded edge identities from any excluded-rel
+		// columns. Edge identifiers carried in those columns (IntegerValue
+		// raw edge position or RelationshipValue.ID) are excluded from every
+		// path so the BFS cannot traverse them — closing the openCypher
+		// no-repeated-relationships rule across distinct rel patterns within
+		// the same MATCH (Match4 [7] / Match5 [27]).
+		op.excluded = op.excluded[:0]
 		for _, exCol := range op.excludedRelCols {
 			if exCol < 0 || exCol >= len(cp) {
 				continue
 			}
-			initialVisited = appendExcludedFromValue(initialVisited, cp[exCol])
+			op.excluded = appendExcludedFromValue(op.excluded, cp[exCol])
 		}
+		slices.Sort(op.excluded)
 
 		// If minHops == 0, the source node itself is a valid result.
 		if op.minHops == 0 {
@@ -601,13 +617,12 @@ func (op *VarLengthExpand) Next(out *Row) (bool, error) {
 				hops:    0,
 				srcNode: srcID,
 				path:    nil,
-				visited: initialVisited,
 			})
 		}
 
 		// Seed BFS queue with each neighbour of srcID (hop 1).
 		if op.maxHops > 0 {
-			if err := op.seedQueueWithVisited(srcID, initialVisited); err != nil {
+			if err := op.seedQueue(srcID); err != nil {
 				return false, err
 			}
 		}
@@ -615,7 +630,7 @@ func (op *VarLengthExpand) Next(out *Row) (bool, error) {
 }
 
 // appendExcludedFromValue extracts edge identifiers from v and appends
-// each to the bitset. Handles the three shapes a relationship-bearing
+// each to ids. Handles the three shapes a relationship-bearing
 // row column can carry: IntegerValue (raw edge position from Expand),
 // RelationshipValue (canonical projection form), and ListValue (the
 // alternating-flat representation a sibling VLE emits for the path's
@@ -625,12 +640,12 @@ func (op *VarLengthExpand) Next(out *Row) (bool, error) {
 // no-repeated-relationships rule, because it rejects the same physical edge
 // regardless of the direction the sibling VLE traversed it (rmp #1685).
 // Other types are silently ignored so the exclusion stays conservative.
-func appendExcludedFromValue(visited []uint64, v expr.Value) []uint64 {
+func appendExcludedFromValue(ids []uint64, v expr.Value) []uint64 {
 	switch t := v.(type) {
 	case expr.IntegerValue:
-		return bitsetAdd(visited, uint64(t))
+		return append(ids, uint64(t))
 	case expr.RelationshipValue:
-		return bitsetAdd(visited, t.ID)
+		return append(ids, t.ID)
 	case expr.ListValue:
 		// VLE flat encoding:
 		// [srcNode, fwdPos0, dstNode0, dir0, fwdPos1, dstNode1, dir1, …].
@@ -638,38 +653,29 @@ func appendExcludedFromValue(visited []uint64, v expr.Value) []uint64 {
 		for i := 1; i < len(t); i += VLEHopStride {
 			switch x := t[i].(type) {
 			case expr.IntegerValue:
-				visited = bitsetAdd(visited, uint64(x))
+				ids = append(ids, uint64(x))
 			case expr.RelationshipValue:
-				visited = bitsetAdd(visited, x.ID)
+				ids = append(ids, x.ID)
 			}
 		}
 	}
-	return visited
+	return ids
 }
 
-// seedQueueWithVisited enqueues all one-hop neighbours of srcID into the BFS
-// frontier (op.queue), which at this point is empty. It returns an error if the
-// safety cap is exceeded during seeding. It pre-loads the per-path visited
-// bitset from an excluded-edge set (sibling bound rel vars in the same MATCH
-// pattern). The seeded paths' visited bitset inherits the initial set so the
-// corresponding edges are unreachable.
-func (op *VarLengthExpand) seedQueueWithVisited(srcID uint64, initialVisited []uint64) error {
-	// Build a synthetic parent state when initialVisited is non-empty so
-	// enqueueEdges' bitsetContains check rejects excluded edges at hop 1
-	// already.
-	var parent *pathState
-	if len(initialVisited) > 0 {
-		parent = &pathState{visited: initialVisited}
-	}
+// seedQueue enqueues all one-hop neighbours of srcID into the BFS frontier
+// (op.queue), which at this point is empty. It returns an error if the safety
+// cap is exceeded during seeding. The row's excluded edges (op.excluded) are
+// rejected at hop 1 already by enqueueEdges' uniqueness check.
+func (op *VarLengthExpand) seedQueue(srcID uint64) error {
 	// Forward edges.
 	if op.dir != DirIn {
-		if err := op.enqueueEdges(srcID, true, parent, &op.queue); err != nil {
+		if err := op.enqueueEdges(srcID, true, nil, &op.queue); err != nil {
 			return err
 		}
 	}
 	// Reverse edges.
 	if op.dir != DirOut && op.revVerts != nil {
-		if err := op.enqueueEdges(srcID, false, parent, &op.queue); err != nil {
+		if err := op.enqueueEdges(srcID, false, nil, &op.queue); err != nil {
 			return err
 		}
 	}
@@ -783,7 +789,7 @@ func (op *VarLengthExpand) enqueueEdges(uid uint64, isFwd bool, parent *pathStat
 		// reverse self-loop at the current node has already been enqueued
 		// by the forward pass under a different absolute position
 		// (synthetic reverse positions use base = len(fwdEdges)). The
-		// relationship-uniqueness bitset cannot detect this aliasing
+		// relationship-uniqueness check cannot detect this aliasing
 		// because it keys on the absolute position. Skip reverse self-
 		// loops to keep each matched edge from spawning two BFS branches.
 		if !isFwd && op.dir == DirBoth && dst == uid {
@@ -792,7 +798,7 @@ func (op *VarLengthExpand) enqueueEdges(uid uint64, isFwd bool, parent *pathStat
 
 		// Alias the reverse-edge synthetic position to its forward
 		// counterpart. On undirected (DirBoth) traversal this lets the
-		// relationship-uniqueness bitset reject a path that uses the SAME
+		// relationship-uniqueness check reject a path that uses the SAME
 		// physical edge twice (once forward, once reverse) — see Match9
 		// [3]/[4]; without it the BFS would emit `(a)-[REL1]->(b)-[REL1
 		// reverse]->(a)` as a length-2 path that "reuses" the only edge
@@ -840,7 +846,7 @@ func (op *VarLengthExpand) enqueueEdges(uid uint64, isFwd bool, parent *pathStat
 		}
 
 		// Relationship-uniqueness: skip if this edge is already on the path.
-		// Key the bitset on the FORWARD position so a reverse-direction
+		// Key the check on the FORWARD position so a reverse-direction
 		// traversal of the same edge is recognised as the same edge.
 		// RELATIONSHIP UNIQUENESS keys on the EMITTED identity (rmp #2317), not on
 		// the forward position, so it compares equal to the ids sibling patterns
@@ -852,7 +858,7 @@ func (op *VarLengthExpand) enqueueEdges(uid uint64, isFwd bool, parent *pathStat
 		// no-handle case; where handles exist it is redundant, because
 		// csr.BuildReverse gives both directions of one logical edge the same handle.
 		edgeUID := op.emittedEdgeID(fwdAbsPos)
-		if parent != nil && bitsetContains(parent.visited, edgeUID) {
+		if op.isExcluded(edgeUID) || (parent != nil && op.pathHasEmittedID(parent.path, edgeUID)) {
 			continue
 		}
 
@@ -861,30 +867,26 @@ func (op *VarLengthExpand) enqueueEdges(uid uint64, isFwd bool, parent *pathStat
 		// (reversed). The relationship hydrator recovers the edge's stable
 		// handle from this forward position to report its per-instance type
 		// and properties, and the renderer uses reversed to emit `<-[…]-`
-		// for an undirected/reverse hop (rmp #1685). The visited bitset
-		// keys on the same fwdAbsPos so a later traversal of the same edge
-		// in the opposite direction is still rejected by
-		// relationship-uniqueness.
+		// for an undirected/reverse hop (rmp #1685). The uniqueness check
+		// maps the same fwdAbsPos to its emitted identity, so a later
+		// traversal of the same edge in the opposite direction is still
+		// rejected by relationship-uniqueness.
 		reversed := !isFwd
 		var newPath []edgeStep
-		var newVisited []uint64
 		hops := 1
 		if parent != nil {
 			hops = parent.hops + 1
 			newPath = make([]edgeStep, len(parent.path)+1)
 			copy(newPath, parent.path)
 			newPath[len(parent.path)] = edgeStep{fwdPos: fwdAbsPos, dstID: dst, reversed: reversed}
-			newVisited = bitsetAdd(parent.visited, edgeUID)
 		} else {
 			newPath = []edgeStep{{fwdPos: fwdAbsPos, dstID: dst, reversed: reversed}}
-			newVisited = bitsetAdd(nil, edgeUID)
 		}
 
 		*target = append(*target, pathState{
 			hops:    hops,
 			srcNode: dst,
 			path:    newPath,
-			visited: newVisited,
 		})
 	}
 	return nil
@@ -936,7 +938,7 @@ func (op *VarLengthExpand) buildRow(out *Row, inputRow Row, ps pathState) {
 		}
 		// The EMITTED identity is the stable handle, not the forward position
 		// (rmp #2317). The position stays internal: it is what the
-		// relationship-uniqueness bitset keys on, and what the reverse-to-forward
+		// relationship-uniqueness check keys on, and what the reverse-to-forward
 		// alias makes comparable across directions.
 		pathList[1+VLEHopStride*i] = expr.IntegerValue(int64(op.emittedEdgeID(step.fwdPos)))
 		pathList[2+VLEHopStride*i] = expr.IntegerValue(int64(step.dstID))
@@ -1083,59 +1085,84 @@ func (op *VarLengthExpand) enqueueLiveEdges(run *vleLiveRun, parent *pathState, 
 		if typed && !op.admit.Fwd(uint64(i)) {
 			continue
 		}
+		// A live step records the emitted identity itself in fwdPos, so the
+		// parent path is compared on fwdPos directly.
 		edgeUID := run.ids[i]
-		if parent != nil && bitsetContains(parent.visited, edgeUID) {
+		if op.isExcluded(edgeUID) || (parent != nil && pathHasFwdPos(parent.path, edgeUID)) {
 			continue
 		}
 		dst := uint64(d)
 		step := edgeStep{fwdPos: edgeUID, dstID: dst}
 		var newPath []edgeStep
-		var newVisited []uint64
 		hops := 1
 		if parent != nil {
 			hops = parent.hops + 1
 			newPath = make([]edgeStep, len(parent.path)+1)
 			copy(newPath, parent.path)
 			newPath[len(parent.path)] = step
-			newVisited = bitsetAdd(parent.visited, edgeUID)
 		} else {
 			newPath = []edgeStep{step}
-			newVisited = bitsetAdd(nil, edgeUID)
 		}
 		*target = append(*target, pathState{
 			hops:    hops,
 			srcNode: dst,
 			path:    newPath,
-			visited: newVisited,
 		})
 	}
 	return nil
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Compact bitset helpers (inline, no alloc for ≤128 edges)
+// Relationship-uniqueness membership (rmp #3317)
 // ─────────────────────────────────────────────────────────────────────────────
 
-// bitsetContains reports whether pos is set in bs.
-func bitsetContains(bs []uint64, pos uint64) bool {
-	word := pos / 64
-	bit := pos % 64
-	if word >= uint64(len(bs)) {
+// excludedLinearMax is the excluded-set size up to which
+// [VarLengthExpand.isExcluded] scans linearly; a larger set (a sibling
+// variable-length path's edges) is binary-searched.
+const excludedLinearMax = 8
+
+// isExcluded reports whether uid is one of the current row's excluded sibling
+// relationships. op.excluded is sorted.
+func (op *VarLengthExpand) isExcluded(uid uint64) bool {
+	ex := op.excluded
+	if len(ex) <= excludedLinearMax {
+		for _, x := range ex {
+			if x == uid {
+				return true
+			}
+		}
 		return false
 	}
-	return bs[word]>>bit&1 == 1
+	_, found := slices.BinarySearch(ex, uid)
+	return found
 }
 
-// bitsetAdd returns a new bitset with pos set. The original slice is not
-// modified (copy-on-write semantics so each path branch has its own copy).
-func bitsetAdd(bs []uint64, pos uint64) []uint64 {
-	word := pos / 64
-	bit := pos % 64
-	need := int(word) + 1
-	newBs := make([]uint64, max(len(bs), need))
-	copy(newBs, bs)
-	newBs[word] |= 1 << bit
-	return newBs
+// pathHasEmittedID reports whether a step of path traverses the relationship
+// whose emitted identity is uid. It answers the membership query the per-path
+// bitset answered before rmp #3317: that set held exactly
+// emittedEdgeID(step.fwdPos) for every step, so comparing identities rather than
+// positions keeps the semantics identical. Without a handle column the identity
+// is the position itself.
+func (op *VarLengthExpand) pathHasEmittedID(path []edgeStep, uid uint64) bool {
+	if len(op.fwdHandles) == 0 {
+		return pathHasFwdPos(path, uid)
+	}
+	for i := range path {
+		if op.emittedEdgeID(path[i].fwdPos) == uid {
+			return true
+		}
+	}
+	return false
+}
+
+// pathHasFwdPos reports whether a step of path records fwdPos.
+func pathHasFwdPos(path []edgeStep, fwdPos uint64) bool {
+	for i := range path {
+		if path[i].fwdPos == fwdPos {
+			return true
+		}
+	}
+	return false
 }
 
 // emittedEdgeID is the relationship identity this operator emits for a forward
@@ -1145,7 +1172,7 @@ func bitsetAdd(bs []uint64, pos uint64) []uint64 {
 //
 // A synthetic reverse position that the reverse-to-forward alias could not resolve
 // has no forward slot and therefore no handle; it keeps its position, which is
-// unique within this Init and is all the uniqueness bitset needs.
+// unique within this Init and is all the uniqueness check needs.
 func (op *VarLengthExpand) emittedEdgeID(fwdPos uint64) uint64 {
 	if fwdPos < uint64(len(op.fwdHandles)) {
 		return op.fwdHandles[fwdPos]
