@@ -44,6 +44,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	lpg "github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/edgepropseam"
+	"github.com/FlavioCFOliveira/GoGraph/internal/reltypeseam"
 )
 
 // patternEvaluator implements [expr.PatternEvaluator] using the live LPG
@@ -556,12 +557,9 @@ func (pe *patternEvaluator) collectOutgoingCandidates(srcID graph.NodeID, srcKey
 		if !ok {
 			continue
 		}
-		if !pe.edgeMatchesRel(srcKey, dstKey, s.rel) {
+		handle := handleAt(handles, i)
+		if !pe.edgeMatchesRel(srcID, dstID, srcKey, dstKey, handle, cellAt(view.Labels, i), s.rel) {
 			continue
-		}
-		var handle uint64
-		if i < len(handles) {
-			handle = handles[i]
 		}
 		if !pe.slotQualifies(srcID, dstID, srcKey, dstKey, handle, s) {
 			continue
@@ -569,40 +567,6 @@ func (pe *patternEvaluator) collectOutgoingCandidates(srcID graph.NodeID, srcKey
 		out = append(out, candidateHop{srcID: srcID, dstID: dstID, srcKey: srcKey, dstKey: dstKey, handle: handle, slot: i, forward: true})
 	}
 	return out
-}
-
-// slotMatchesRelType narrows the per-PAIR verdict of [edgeMatchesRel] to THIS
-// parallel slot. edgeMatchesRel answers an existence question — does the pair
-// carry at least one edge of an accepted type — which is exactly right for the
-// existential WHERE predicate but too weak for enumeration: over a multi-type
-// parallel pair such as (a)-[:KNOWS]->(b) / (a)-[:LIKES]->(b) it admits BOTH
-// slots for a `[r:KNOWS]` hop, so the comprehension emitted one row per parallel
-// edge where the MATCH baseline emits one per edge of the requested type
-// (rmp #2505).
-//
-// The narrowing applies only where it is decidable: with no type filter every
-// slot qualifies, and a slot whose handle carries no per-instance label record
-// (handle 0 on pre-handle storage, or a Go-API edge that stamped
-// a handle without recording a type) cannot be distinguished from its siblings,
-// so the per-pair verdict already reached stands. Both fallbacks preserve the
-// pre-#2505 behaviour exactly for graphs that have no per-instance types to
-// disagree about.
-func (pe *patternEvaluator) slotMatchesRelType(srcID, dstID graph.NodeID, handle uint64, rel *ast.RelationshipPattern) bool {
-	if rel == nil || len(rel.Types) == 0 || handle == 0 {
-		return true
-	}
-	instanceLabels := pe.g.EdgeLabelsByHandleID(srcID, dstID, handle)
-	if len(instanceLabels) == 0 {
-		return true
-	}
-	for _, label := range instanceLabels {
-		for _, t := range rel.Types {
-			if label == t {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 // collectIncomingCandidates enumerates every adjacency slot pointing AT dstID.
@@ -626,12 +590,12 @@ func (pe *patternEvaluator) collectIncomingCandidates(ctx context.Context, dstID
 	}
 	var out []candidateHop
 	for _, h := range hits {
-		if !pe.edgeMatchesRel(h.key, dstKey, s.rel) {
-			continue
-		}
 		// The slot is stored h.id → dstID, so the per-instance type lookup uses
 		// that orientation even though the traversal crosses it backwards (see
 		// [candidateHop]'s orientation contract).
+		if !pe.edgeMatchesRel(h.id, dstID, h.key, dstKey, h.handle, h.cell, s.rel) {
+			continue
+		}
 		if !pe.slotQualifies(h.id, dstID, h.key, dstKey, h.handle, s) {
 			continue
 		}
@@ -642,12 +606,14 @@ func (pe *patternEvaluator) collectIncomingCandidates(ctx context.Context, dstID
 
 // incomingSlot is one adjacency slot id → dst found by
 // [patternEvaluator.scanIncoming]. key is id's interned key, captured during the
-// walk so that no later step has to resolve it.
+// walk so that no later step has to resolve it. handle and cell are the slot's
+// stable handle and label-column cell, read from the same entry as slot.
 type incomingSlot struct {
 	key    string
 	id     graph.NodeID
 	handle uint64
 	slot   int
+	cell   uint32
 }
 
 // scanIncoming returns the adjacency slots pointing AT dstID, in
@@ -689,7 +655,7 @@ func (pe *patternEvaluator) scanIncoming(ctx context.Context, dstID graph.NodeID
 			if nb != dstID {
 				continue
 			}
-			hits = append(hits, incomingSlot{key: key, id: id, handle: handleAt(view.Handles, i), slot: i})
+			hits = append(hits, incomingSlot{key: key, id: id, handle: handleAt(view.Handles, i), slot: i, cell: cellAt(view.Labels, i)})
 			if !everySlot {
 				break
 			}
@@ -1136,25 +1102,29 @@ func (pe *patternEvaluator) endNodePatternOK(s step, dstID graph.NodeID) bool {
 // When the end node is bound — `WHERE NOT (h)-[:LINK]->(s)` with both h and s
 // in scope — only slots pointing at that one node can match, so a neighbour is
 // first compared by NodeID and only a matching slot pays for
-// [patternEvaluator.edgeMatchesRel]'s versioned label lookup. Before this, every
-// neighbour of a hub paid that lookup before the end-node check rejected it,
-// which made one predicate evaluation deg(h) label lookups.
+// [patternEvaluator.edgeMatchesRel]'s type test. Before this, every neighbour
+// of a hub paid that test before the end-node check rejected it, which made one
+// predicate evaluation deg(h) type lookups.
 //
 // The reordering is sound because both filters are pure boolean functions of
-// (view, pair, row): edgeMatchesRel and the bound comparison raise no error and
+// (view, slot, row): edgeMatchesRel and the bound comparison raise no error and
 // write nothing, so their conjunction is the same in either order. The
 // neighbour list, edgeMatchesRel and checkNodePattern still read the same
 // snapshot-bound [lpg.ReadView] as before, so visibility is unchanged.
 //
-// The loop also stops after the FIRST slot pointing at the bound node: every
-// verdict below it — edgeMatchesRel (a per-PAIR existence question), the node
-// pattern, and the recursion from that same node with the same row — is a
-// function of the pair alone, so a parallel slot to the same node cannot
-// answer differently. That holds only while no relationship is tracked: with a
-// non-nil used the verdict also depends on WHICH slot the path crossed, so the
-// multi-hop form is [patternEvaluator.matchOutgoingUnique]. Nor does it hold for
-// a hop with a relationship property map, whose verdict is the slot's own
-// (rmp #2908), so that hop takes the per-slot form too.
+// # The first QUALIFYING slot decides
+//
+// The type is the slot's own (rmp #3310): parallel relationships to one node
+// may carry different types, so a slot whose type does not qualify hands the
+// verdict to the next slot of the pair. Once a slot's type qualifies, every
+// verdict below it — the node pattern and the recursion from that node with the
+// same row — is a function of the destination alone, so a further parallel slot
+// to the same node cannot answer differently and a bound end node stops the
+// loop. That holds only while no relationship is tracked: with a non-nil used
+// the verdict also depends on WHICH slot the path crossed, so the multi-hop form
+// is [patternEvaluator.matchOutgoingUnique]. Nor does it hold for a hop with a
+// relationship property map, whose verdict is the slot's own (rmp #2908), so
+// that hop takes the per-slot form too.
 func (pe *patternEvaluator) matchOutgoing(ctx context.Context, srcID graph.NodeID, srcKey string, s step, remaining []step, row expr.RowContext, used relPath) (bool, error) {
 	if used != nil || s.props != nil {
 		return pe.matchOutgoingUnique(ctx, srcID, srcKey, s, remaining, row, used)
@@ -1164,15 +1134,22 @@ func (pe *patternEvaluator) matchOutgoing(ctx context.Context, srcID graph.NodeI
 		return false, nil
 	}
 	mapper := pe.g.AdjList().Mapper()
-	neighbours := pe.g.EntryView(srcID).Neighbours
-	for _, dstID := range neighbours {
+	view := pe.g.EntryView(srcID)
+	for i, dstID := range view.Neighbours {
 		if endBound && dstID != endID {
 			continue
 		}
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
-		ok, err := pe.outgoingHopMatches(ctx, srcKey, dstID, s, remaining, row, mapper)
+		dstKey, dstOK := mapper.Resolve(dstID)
+		if !dstOK {
+			continue
+		}
+		if !pe.edgeMatchesRel(srcID, dstID, srcKey, dstKey, handleAt(view.Handles, i), cellAt(view.Labels, i), s.rel) {
+			continue
+		}
+		ok, err := pe.outgoingHopMatches(ctx, dstID, s, remaining, row)
 		if err != nil || ok {
 			return ok, err
 		}
@@ -1183,17 +1160,10 @@ func (pe *patternEvaluator) matchOutgoing(ctx context.Context, srcID graph.NodeI
 	return false, nil
 }
 
-// outgoingHopMatches applies the edge-type and end-node-pattern filters to the
-// slot srcKey → dstID and recurses into the remaining steps. The bound-variable
-// comparison is the caller's.
-func (pe *patternEvaluator) outgoingHopMatches(ctx context.Context, srcKey string, dstID graph.NodeID, s step, remaining []step, row expr.RowContext, mapper *graph.Mapper[string]) (bool, error) {
-	dstKey, dstOK := mapper.Resolve(dstID)
-	if !dstOK {
-		return false, nil
-	}
-	if !pe.edgeMatchesRel(srcKey, dstKey, s.rel) {
-		return false, nil
-	}
+// outgoingHopMatches applies the end-node-pattern filter to dstID and recurses
+// into the remaining steps. The slot's type test and the bound-variable
+// comparison are the caller's.
+func (pe *patternEvaluator) outgoingHopMatches(ctx context.Context, dstID graph.NodeID, s step, remaining []step, row expr.RowContext) (bool, error) {
 	if !pe.endNodePatternOK(s, dstID) {
 		return false, nil
 	}
@@ -1204,8 +1174,8 @@ func (pe *patternEvaluator) outgoingHopMatches(ctx context.Context, srcKey strin
 // or more hops, where relationship isomorphism applies (rmp #2895), and for a hop
 // with a relationship property map (rmp #2908; used may then be nil). Each slot
 // is a distinct relationship, so a slot already on used is skipped, the type and
-// the property map are tested on THE SLOT ([patternEvaluator.slotQualifies]) as
-// well as the type on the pair, and a parallel slot to the same node is still
+// the property map are tested on THE SLOT ([patternEvaluator.edgeMatchesRel],
+// [patternEvaluator.slotQualifies]), and a parallel slot to the same node is still
 // tried when the first one cannot complete the path. The bound end node is still
 // compared by NodeID before any lookup.
 func (pe *patternEvaluator) matchOutgoingUnique(ctx context.Context, srcID graph.NodeID, srcKey string, s step, remaining []step, row expr.RowContext, used relPath) (bool, error) {
@@ -1230,7 +1200,8 @@ func (pe *patternEvaluator) matchOutgoingUnique(ctx context.Context, srcID graph
 		if !ok {
 			continue
 		}
-		if !pe.edgeMatchesRel(srcKey, dstKey, s.rel) || !pe.slotQualifies(srcID, dstID, srcKey, dstKey, handleAt(view.Handles, i), s) {
+		handle := handleAt(view.Handles, i)
+		if !pe.edgeMatchesRel(srcID, dstID, srcKey, dstKey, handle, cellAt(view.Labels, i), s.rel) || !pe.slotQualifies(srcID, dstID, srcKey, dstKey, handle, s) {
 			continue
 		}
 		if !pe.endNodePatternOK(s, dstID) {
@@ -1274,7 +1245,7 @@ func (pe *patternEvaluator) matchOutgoingUnique(ctx context.Context, srcID graph
 // snapshot-bound [lpg.ReadView.EntryView], and resolves a key only for a slot
 // that points at dstID. Unlike collecting the slots first, this keeps the early
 // exit on the first match. Without tracked relationships the first slot of each
-// source decides, exactly as for the bound end node.
+// source whose own type qualifies decides, exactly as for the bound end node.
 func (pe *patternEvaluator) matchIncoming(ctx context.Context, dstID graph.NodeID, dstKey string, s step, remaining []step, row expr.RowContext, used relPath) (bool, error) {
 	mapper := pe.g.AdjList().Mapper()
 	if endID, endBound, endOK := pe.boundEndID(s.node, row); endBound {
@@ -1293,15 +1264,18 @@ func (pe *patternEvaluator) matchIncoming(ctx context.Context, dstID graph.NodeI
 			if err := ctx.Err(); err != nil {
 				return false, err
 			}
+			hit := incomingSlot{key: candidateKey, id: endID, handle: handleAt(view.Handles, i), slot: i, cell: cellAt(view.Labels, i)}
+			if !pe.edgeMatchesRel(endID, dstID, candidateKey, dstKey, hit.handle, hit.cell, s.rel) {
+				continue // the slot's own type decides; a parallel slot may qualify (rmp #3310)
+			}
 			if used == nil && s.props == nil {
-				// The first slot endID → dstID decides: every verdict below is a
-				// function of the pair (see [patternEvaluator.matchOutgoing]).
-				if !pe.edgeMatchesRel(candidateKey, dstKey, s.rel) || !pe.endNodePatternOK(s, endID) {
+				// The first QUALIFYING slot endID → dstID decides: every verdict
+				// below is a function of the pair (see [patternEvaluator.matchOutgoing]).
+				if !pe.endNodePatternOK(s, endID) {
 					return false, nil
 				}
 				return pe.matchSteps(ctx, endID, remaining, row, nil)
 			}
-			hit := incomingSlot{key: candidateKey, id: endID, handle: handleAt(view.Handles, i), slot: i}
 			found, err := pe.incomingSlotMatches(ctx, hit, dstID, dstKey, s, remaining, row, used)
 			if err != nil || found {
 				return found, err
@@ -1352,13 +1326,16 @@ func (pe *patternEvaluator) matchIncoming(ctx context.Context, dstID graph.NodeI
 				if !resolved {
 					break
 				}
-				hit := incomingSlot{key: key, id: id, handle: handleAt(view.Handles, i), slot: i}
+				hit := incomingSlot{key: key, id: id, handle: handleAt(view.Handles, i), slot: i, cell: cellAt(view.Labels, i)}
+				if !pe.edgeMatchesRel(id, dstID, key, dstKey, hit.handle, hit.cell, s.rel) {
+					continue // the slot's own type decides; a parallel slot may qualify (rmp #3310)
+				}
 				found, err := pe.incomingSlotMatches(ctx, hit, dstID, dstKey, s, remaining, row, used)
 				if err != nil || found {
 					return found, err
 				}
 				if used == nil && s.props == nil {
-					break // the first slot id → dstID decides: every verdict is the pair's
+					break // the first QUALIFYING slot id → dstID decides: every later verdict is the pair's
 				}
 			}
 		}
@@ -1366,20 +1343,17 @@ func (pe *patternEvaluator) matchIncoming(ctx context.Context, dstID graph.NodeI
 	return false, nil
 }
 
-// incomingSlotMatches applies the edge-type and end-node filters to the slot
-// hit.id → dstID and recurses into the remaining steps from hit.id. With a
-// non-nil used the slot must not already be on the path and its own type must
-// qualify (rmp #2895); with a relationship property map its type and properties
-// must (rmp #2908); without either the verdict is the pair's.
+// incomingSlotMatches applies the end-node filter, and the property map when the
+// hop declares one, to the slot hit.id → dstID and recurses into the remaining
+// steps from hit.id. With a non-nil used the slot must not already be on the
+// path (rmp #2895). The caller has already tested the slot's own type with
+// [patternEvaluator.edgeMatchesRel].
 func (pe *patternEvaluator) incomingSlotMatches(ctx context.Context, hit incomingSlot, dstID graph.NodeID, dstKey string, s step, remaining []step, row expr.RowContext, used relPath) (bool, error) {
 	inst := relInstance{src: hit.id, slot: hit.slot}
 	if relUsed(used, inst) {
 		return false, nil
 	}
-	if !pe.edgeMatchesRel(hit.key, dstKey, s.rel) {
-		return false, nil
-	}
-	if (used != nil || s.props != nil) && !pe.slotQualifies(hit.id, dstID, hit.key, dstKey, hit.handle, s) {
+	if s.props != nil && !pe.slotQualifies(hit.id, dstID, hit.key, dstKey, hit.handle, s) {
 		return false, nil
 	}
 	if !pe.checkEndNode(s, hit.id, row) {
@@ -1388,37 +1362,51 @@ func (pe *patternEvaluator) incomingSlotMatches(ctx context.Context, hit incomin
 	return pe.matchSteps(ctx, hit.id, remaining, row, pushRel(used, inst))
 }
 
-// edgeMatchesRel reports whether the directed edge (srcKey → dstKey) satisfies
-// the relationship pattern rel. When rel is nil or has no type constraints, all
-// edges match.
-func (pe *patternEvaluator) edgeMatchesRel(srcKey, dstKey string, rel *ast.RelationshipPattern) bool {
+// edgeMatchesRel reports whether ONE adjacency slot of the stored pair
+// (srcID → dstID) — the slot whose stable handle is handle (0 for none) and
+// whose label-column cell is cell, both read from one [lpg.ReadView.EntryView]
+// of srcID — satisfies the relationship pattern rel's type filter. When rel is
+// nil or has no type constraints, any existing edge matches.
+//
+// # The verdict is the slot's, never the pair's (rmp #3310)
+//
+// It resolves the slot's type by the rule MATCH's per-slot resolution
+// ([resolveSourceSlotTypes]) and the typed-degree walk apply: the slot's
+// by-handle record is authoritative, else its label column, else the pair's
+// overflow. It used to test the PAIR's derived union [lpg.ReadView.EdgeLabels]
+// instead, which is built from the column and the overflow alone, so a
+// relationship typed only by its handle — every relationship store/bulkimport
+// and store/txn create — failed the gate: `WHERE (a)-[:T]->()` answered false
+// where MATCH, EXISTS { } and COUNT { } found the relationship. The union also
+// let a slot pass on a parallel sibling's type, which the per-slot
+// narrowing then had to undo.
+//
+// openCypher OR semantics: the slot matches when it carries at least one of
+// rel.Types. A name the registry has never interned matches nothing. The test
+// is O(1) and allocates nothing.
+func (pe *patternEvaluator) edgeMatchesRel(srcID, dstID graph.NodeID, srcKey, dstKey string, handle uint64, cell uint32, rel *ast.RelationshipPattern) bool {
 	pe.relTypeChecks++
 	if rel == nil || len(rel.Types) == 0 {
 		// No type constraint — any edge matches (but the edge must exist AT THIS
 		// VIEW'S INSTANT; ReadView.HasEdge is the versioned form, rmp #2294).
 		return pe.g.HasEdge(srcKey, dstKey)
 	}
-	labels := pe.g.EdgeLabels(srcKey, dstKey)
-	if len(labels) == 0 {
-		return false
-	}
-	// openCypher OR semantics: the pattern matches when the pair
-	// (srcKey → dstKey) carries at least one edge whose relationship type is
-	// among rel.Types. [Graph.EdgeLabels] returns the UNION of the types over
-	// all parallel edges between the pair, in unspecified order, so every
-	// label must be tested — not only labels[0]. A multigraph pair such as
-	// (a)-[:FIRST]->(b) and (a)-[:SECOND]->(b) reports both types, and a
-	// `[:SECOND]` predicate must match even when SECOND is not the first entry
-	// (rmp #2016: the pre-fix labels[0] check reported every non-first type as
-	// non-existent).
-	for _, edgeLabel := range labels {
-		for _, t := range rel.Types {
-			if edgeLabel == t {
-				return true
-			}
+	reg := pe.g.Registry()
+	for _, t := range rel.Types {
+		lid, ok := reg.Lookup(t)
+		if ok && reltypeseam.SlotCarriesType(pe.g, srcID, dstID, handle, cell, uint32(lid)) {
+			return true
 		}
 	}
 	return false
+}
+
+// cellAt returns slot i's label-column cell, or 0 when the entry stores none.
+func cellAt(labels []uint32, i int) uint32 {
+	if i < len(labels) {
+		return labels[i]
+	}
+	return 0
 }
 
 // resolveStep evaluates the relationship property map of s against row, the row
@@ -1470,11 +1458,11 @@ func (pe *patternEvaluator) resolveStep(ctx context.Context, s step, row expr.Ro
 }
 
 // slotQualifies reports whether the ONE relationship stored in slot handle of
-// srcID → dstID satisfies the hop's type filter ([patternEvaluator.slotMatchesRelType])
-// and its relationship property map ([patternEvaluator.slotPropsMatch]). The
-// caller has already established the per-pair type verdict.
+// srcID → dstID satisfies the hop's relationship property map
+// ([patternEvaluator.slotPropsMatch]). The caller has already established the
+// slot's own type verdict with [patternEvaluator.edgeMatchesRel].
 func (pe *patternEvaluator) slotQualifies(srcID, dstID graph.NodeID, srcKey, dstKey string, handle uint64, s step) bool {
-	return pe.slotMatchesRelType(srcID, dstID, handle, s.rel) && pe.slotPropsMatch(srcID, dstID, srcKey, dstKey, handle, s.props)
+	return pe.slotPropsMatch(srcID, dstID, srcKey, dstKey, handle, s.props)
 }
 
 // slotPropsMatch reports whether the relationship in slot handle of the stored
@@ -1564,7 +1552,7 @@ func (pe *patternEvaluator) boundRelHop(cur graph.NodeID, s step, row expr.RowCo
 		if nb != end || handle != id {
 			continue
 		}
-		if !pe.edgeMatchesRel(srcKey, dstKey, s.rel) || !pe.slotQualifies(start, end, srcKey, dstKey, handle, s) {
+		if !pe.edgeMatchesRel(start, end, srcKey, dstKey, handle, cellAt(view.Labels, i), s.rel) || !pe.slotQualifies(start, end, srcKey, dstKey, handle, s) {
 			return c, true, false
 		}
 		c.srcID, c.dstID, c.srcKey, c.dstKey, c.handle, c.slot = start, end, srcKey, dstKey, handle, i

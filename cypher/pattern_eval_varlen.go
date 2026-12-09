@@ -246,7 +246,7 @@ func (pe *patternEvaluator) varLenCandidates(ctx context.Context, cur graph.Node
 				continue
 			}
 			handle := handleAt(view.Handles, i)
-			if !pe.edgeMatchesRel(curKey, dstKey, rel) || !pe.slotQualifies(cur, dstID, curKey, dstKey, handle, s) {
+			if !pe.edgeMatchesRel(cur, dstID, curKey, dstKey, handle, cellAt(view.Labels, i), rel) || !pe.slotQualifies(cur, dstID, curKey, dstKey, handle, s) {
 				continue
 			}
 			buf = append(buf, candidateHop{srcID: cur, dstID: dstID, srcKey: curKey, dstKey: dstKey, handle: handle, slot: i, forward: true})
@@ -268,7 +268,7 @@ func (pe *patternEvaluator) varLenCandidates(ctx context.Context, cur graph.Node
 			if relUsed(used, inst) {
 				continue
 			}
-			if !pe.edgeMatchesRel(h.key, curKey, rel) || !pe.slotQualifies(h.id, cur, h.key, curKey, h.handle, s) {
+			if !pe.edgeMatchesRel(h.id, cur, h.key, curKey, h.handle, h.cell, rel) || !pe.slotQualifies(h.id, cur, h.key, curKey, h.handle, s) {
 				continue
 			}
 			buf = append(buf, candidateHop{srcID: h.id, dstID: cur, srcKey: h.key, dstKey: curKey, handle: h.handle, slot: h.slot, forward: false})
@@ -397,19 +397,21 @@ func (pe *patternEvaluator) closesCycle(cur, from graph.NodeID, curKey, fromKey 
 }
 
 // pairQualifies reports whether the stored pair srcID → dstID carries at least
-// one relationship the hop s may cross. Without a relationship property map that
-// is the per-pair type verdict; with one it needs a slot whose own type and
-// properties qualify (rmp #2908), because parallel relationships may differ.
+// one relationship the hop s may cross: a slot whose own type
+// ([patternEvaluator.edgeMatchesRel], rmp #3310) and, when the hop declares one,
+// whose own properties (rmp #2908) qualify, because parallel relationships may
+// differ in both.
 func (pe *patternEvaluator) pairQualifies(srcID, dstID graph.NodeID, srcKey, dstKey string, s step) bool {
-	if !pe.edgeMatchesRel(srcKey, dstKey, s.rel) {
-		return false
-	}
-	if s.props == nil {
-		return true
-	}
 	view := pe.g.EntryView(srcID)
 	for i, nb := range view.Neighbours {
-		if nb == dstID && pe.slotQualifies(srcID, dstID, srcKey, dstKey, handleAt(view.Handles, i), s) {
+		if nb != dstID {
+			continue
+		}
+		handle := handleAt(view.Handles, i)
+		if !pe.edgeMatchesRel(srcID, dstID, srcKey, dstKey, handle, cellAt(view.Labels, i), s.rel) {
+			continue
+		}
+		if s.props == nil || pe.slotQualifies(srcID, dstID, srcKey, dstKey, handle, s) {
 			return true
 		}
 	}
@@ -613,10 +615,11 @@ func (pe *patternEvaluator) bfsExpandOutgoing(mapper *graph.Mapper[string], curI
 		if !nbOK {
 			continue
 		}
-		if !pe.edgeMatchesRel(curKey, nbKey, s.rel) {
+		handle := handleAt(view.Handles, i)
+		if !pe.edgeMatchesRel(curID, nbID, curKey, nbKey, handle, cellAt(view.Labels, i), s.rel) {
 			continue
 		}
-		if s.props != nil && !pe.slotQualifies(curID, nbID, curKey, nbKey, handleAt(view.Handles, i), s) {
+		if s.props != nil && !pe.slotQualifies(curID, nbID, curKey, nbKey, handle, s) {
 			continue
 		}
 		visited[nbID] = struct{}{}
@@ -633,10 +636,13 @@ type patBFSNode struct {
 // bfsExpandIncoming appends reverse-direction neighbours to frontier for BFS.
 // The sources are found by [patternEvaluator.scanIncoming], which skips visited
 // nodes, and their edge type is tested only after its walk has returned
-// (rmp #2896). Without a relationship property map the first slot of each
-// source decides; with one every slot is read and tested on its own (rmp #2908).
+// (rmp #2896). An untyped hop without a relationship property map reads only
+// the first slot of each source, which decides; a typed hop, or one with a
+// property map, reads every slot and tests each on its own, because parallel
+// relationships may differ in type (rmp #3310) and in properties (rmp #2908).
 func (pe *patternEvaluator) bfsExpandIncoming(ctx context.Context, dstID graph.NodeID, dstKey string, s step, visited map[graph.NodeID]struct{}, frontier *[]patBFSNode, depth int64) error {
-	hits, err := pe.scanIncoming(ctx, dstID, true, s.props != nil, visited)
+	everySlot := s.props != nil || (s.rel != nil && len(s.rel.Types) > 0)
+	hits, err := pe.scanIncoming(ctx, dstID, true, everySlot, visited)
 	if err != nil {
 		return err
 	}
@@ -644,7 +650,7 @@ func (pe *patternEvaluator) bfsExpandIncoming(ctx context.Context, dstID graph.N
 		if _, seen := visited[hit.id]; seen {
 			continue // an earlier slot of the same source already qualified
 		}
-		if !pe.edgeMatchesRel(hit.key, dstKey, s.rel) {
+		if !pe.edgeMatchesRel(hit.id, dstID, hit.key, dstKey, hit.handle, hit.cell, s.rel) {
 			continue
 		}
 		if s.props != nil && !pe.slotQualifies(hit.id, dstID, hit.key, dstKey, hit.handle, s) {

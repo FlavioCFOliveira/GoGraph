@@ -48,6 +48,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/label"
 	"github.com/FlavioCFOliveira/GoGraph/internal/edgepropseam"
+	"github.com/FlavioCFOliveira/GoGraph/internal/reltypeseam"
 )
 
 // ReadView is a [Graph] bound to a [Snapshot]: the same read surface, with
@@ -606,6 +607,41 @@ type edgeHandlePropertyStreamer interface {
 // module-private route by which the Cypher engine reaches
 // [ReadView.forEachEdgePropertyByHandleID] (rmp #2919).
 func init() { edgepropseam.Register(forEachEdgePropertyByHandleAny) }
+
+// slotRelTypeProber is satisfied by every instantiation of *ReadView and by
+// nothing outside this package, because its method is unexported.
+type slotRelTypeProber interface {
+	slotCarriesRelType(srcID, dstID graph.NodeID, handle uint64, cell uint32, relType LabelID) bool
+}
+
+// init registers the per-slot type read with internal/reltypeseam, the
+// module-private route by which the Cypher engine's pattern evaluator reaches
+// [ReadView.slotCarriesRelType] (rmp #3310).
+func init() { reltypeseam.Register(slotCarriesRelTypeAny) }
+
+// slotCarriesRelTypeAny is the registered form of [ReadView.slotCarriesRelType].
+// view must be a *ReadView of any instantiation; anything else is a programming
+// error and panics.
+func slotCarriesRelTypeAny(view any, srcID, dstID graph.NodeID, handle uint64, cell, relType uint32) bool {
+	p, ok := view.(slotRelTypeProber)
+	if !ok {
+		panic(fmt.Sprintf("lpg: slotCarriesRelType on %T, want *lpg.ReadView", view))
+	}
+	return p.slotCarriesRelType(srcID, dstID, handle, cell, LabelID(relType))
+}
+
+// slotCarriesRelType reports whether the slot of srcID towards dstID whose
+// stable handle is handle (0 for none) and whose label-column cell is cell —
+// both read from one entry of srcID at this view's instant
+// ([ReadView.EntryView]) — carries relType at this view's instant. It is
+// [Graph.slotCarriesTypeAsOf], the rule MATCH's per-slot resolution and the
+// typed-degree walk apply: the slot's by-handle record is authoritative, else
+// its column, else the pair's overflow. It allocates nothing.
+//
+// Safe for concurrent use.
+func (v *ReadView[N, W]) slotCarriesRelType(srcID, dstID graph.NodeID, handle uint64, cell uint32, relType LabelID) bool {
+	return v.g.slotCarriesTypeAsOf(srcID, dstID, handle, cell, encodeSlotLabel(relType), relType, v.snap)
+}
 
 // forEachEdgePropertyByHandleAny is the registered form of
 // [ReadView.forEachEdgePropertyByHandleID]. view must be a *ReadView of any
