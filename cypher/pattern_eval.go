@@ -1568,8 +1568,9 @@ func (pe *patternEvaluator) boundRelHop(cur graph.NodeID, s step, row expr.RowCo
 // A [*expr.LazyRelationshipValue] never reaches here, so it has no case (rmp
 // #2674). The lazy form is built only for a variable whose every use in the
 // evaluated expression is a scalar property access or a type predicate, and the
-// use analysis ([analyseNodeScalarUse]) bails out to the eager form on any
-// expression that holds a pattern — the only route into this function.
+// use analysis ([analysePatternPredicateUse]) marks every relationship variable a
+// pattern names as a whole-entity use, which loads it in the eager form — a
+// pattern is the only route into this function.
 func relIdentity(v expr.Value) (id uint64, start, end graph.NodeID, ok bool) {
 	if r, isRel := v.(expr.RelationshipValue); isRel {
 		return r.ID, graph.NodeID(r.StartID), graph.NodeID(r.EndID), true

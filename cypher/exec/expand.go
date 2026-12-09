@@ -725,20 +725,48 @@ func (op *Expand) refreshDstGated() {
 // dstMatchesInto reports whether dst is the already-bound destination this hop must
 // land on, or true when no destination is bound (intoCol < 0), which is the common case.
 //
-// A row whose intoCol cell is not a resolvable bare NodeID — a NULL, or a boxed
-// entity a projection put there — cannot be compared unboxed, so the filter admits the
-// edge and lets the equality Selection above decide. That keeps the operator's result a
-// SUPERSET of the correct one in every case it cannot decide, which is what makes the
-// filter safe to apply before the Selection rather than instead of it (#2206).
+// The cell is a bare NodeID, or a node a projection boxed into it (`WITH DISTINCT a, b
+// MATCH (a)<--(c)-->(b)`), which is decided on its ID — see [intoCellNodeID] for why
+// that is exactly the equality Selection's verdict (rmp #3318). Any other cell — a
+// NULL, a non-node value — cannot be decided here, so the filter admits the edge and
+// lets the Selection above decide. That keeps the operator's result a SUPERSET of the
+// correct one in every case it cannot decide, which is what makes the filter safe to
+// apply before the Selection rather than instead of it (#2206).
 func (op *Expand) dstMatchesInto(dst int64) bool {
 	if op.intoCol < 0 || op.intoCol >= len(op.inputRow) {
 		return true
 	}
-	want, ok := op.inputRow[op.intoCol].(expr.IntegerValue)
-	if !ok {
-		return true // not a bare NodeID: defer to the boxed predicate above
+	cell := op.inputRow[op.intoCol]
+	if want, ok := cell.(expr.IntegerValue); ok {
+		return int64(want) == dst
 	}
-	return int64(want) == dst
+	want, ok := intoCellNodeID(cell)
+	if !ok {
+		return true // not a node: defer to the boxed predicate above
+	}
+	return want == uint64(dst)
+}
+
+// intoCellNodeID resolves an expand-into cell holding a BOXED node to that node's ID
+// (rmp #3318). A bound destination reaches the hop boxed whenever a projection sits
+// between its binding and the hop — `WITH DISTINCT a, b` emits [expr.NodeValue] —
+// and declining it left the seek and the filter both inert, so the hop emitted one
+// row per neighbour for the Selection above to discard (11 M rows for 82 k kept on
+// the #3300 Q069 workload).
+//
+// Deciding it on the ID is exactly the Selection's verdict, not an approximation of
+// it: the Selection is `bound = __anon_N_to_bound` over this cell and the hop's raw
+// destination id, and [expr.NodeValue.Equal] and [expr.LazyNodeValue.Equal] compare
+// a node with an [expr.IntegerValue] by ID alone — labels, properties and the
+// Deleted stamp play no part.
+func intoCellNodeID(v expr.Value) (uint64, bool) {
+	switch n := v.(type) {
+	case expr.NodeValue:
+		return n.ID, true
+	case *expr.LazyNodeValue:
+		return n.ID(), true
+	}
+	return 0, false
 }
 
 // WithDstAdmit pushes a far-endpoint predicate INTO this traversal, so a slot whose
@@ -814,13 +842,12 @@ var (
 // still decided) but the optimisation was absent; reading the chunk cell restores
 // it and lets the seek engage on both paths.
 //
-// It resolves ONLY a bare NodeID, exactly the case [Expand.dstMatchesInto] is
-// willing to decide. A NULL, or an entity a projection boxed into the cell, yields
-// ok=false and the caller keeps the full range so the Selection above stays the
-// source of truth. Deliberately NOT resolving a boxed NodeValue keeps the seek's
-// decision boundary IDENTICAL to the shipped filter's, which is what makes the
-// narrower cursor provably result-identical rather than dependent on how the
-// Selection compares a node to an integer.
+// It resolves exactly the cells [Expand.dstMatchesInto] decides: a bare
+// non-negative NodeID, or a boxed node decided on its ID ([intoCellNodeID],
+// rmp #3318). A NULL, or any other value, yields ok=false and the caller keeps the
+// full range so the Selection above stays the source of truth. Keeping the seek's
+// decision boundary IDENTICAL to the filter's is what makes the narrower cursor
+// provably result-identical.
 func (op *Expand) boundIntoDst() (uint64, bool) {
 	if op.intoCol < 0 {
 		return 0, false
@@ -837,18 +864,20 @@ func (op *Expand) boundIntoDst() (uint64, bool) {
 			}
 			return uint64(v), true
 		}
-		if iv, ok := op.cScratch.BoxCell(op.intoCol, op.cRow).(expr.IntegerValue); ok && iv >= 0 {
+		cell := op.cScratch.BoxCell(op.intoCol, op.cRow)
+		if iv, ok := cell.(expr.IntegerValue); ok && iv >= 0 {
 			return uint64(iv), true
 		}
-		return 0, false
+		return intoCellNodeID(cell)
 	}
 	if op.intoCol >= len(op.inputRow) {
 		return 0, false
 	}
-	if iv, ok := op.inputRow[op.intoCol].(expr.IntegerValue); ok && iv >= 0 {
+	cell := op.inputRow[op.intoCol]
+	if iv, ok := cell.(expr.IntegerValue); ok && iv >= 0 {
 		return uint64(iv), true
 	}
-	return 0, false
+	return intoCellNodeID(cell)
 }
 
 // seekIntoRuns narrows the cursors loaded by [Expand.loadAdjacency] from the

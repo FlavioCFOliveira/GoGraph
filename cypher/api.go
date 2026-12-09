@@ -16959,7 +16959,12 @@ type nodeScalarUse struct {
 	// needsIDOnly  — id(x)/elementId(x): reads only x.ID. The id already sits in
 	//                the row as an IntegerValue, but fnID/fnElementId type-switch on
 	//                a Node/Relationship value, so a minimal entity (ID only, no
-	//                labels, no properties) must be boxed.
+	//                labels, no properties) must be boxed. A bare variable that is
+	//                an operand of `=` / `<>` sets it too (rmp #3319): node,
+	//                relationship and path equality compare IDs only, so the boxed
+	//                minimal entity answers exactly as the complete one, while a
+	//                raw id would not (IntegerValue equals a FloatValue of the
+	//                same magnitude; a NodeValue does not).
 	// needsType    — type(r): reads only r.Type (already built cheaply by
 	//                [buildRelationshipValueFromRow]); the property map is skipped.
 	// needsEndpoint— startNode(r)/endNode(r): reads only r.StartID / r.EndID; the
@@ -16976,7 +16981,9 @@ type nodeScalarUse struct {
 	needsKeyNames  bool
 	needsWholeNode bool
 	// nodeRefOnly is set by [analyseNodeScalarUse] for a variable read only for
-	// its identity by a subquery body (rmp #3198), whose seed row carries the id.
+	// its identity by a subquery body (rmp #3198), whose seed row carries the id,
+	// or as a node element of a pattern predicate (rmp #3319), which reads only
+	// the node's id ([nodeIDFromValue]).
 	// The aggregation builder also sets it, together with needsWholeNode, on a
 	// use it constructs for a bare
 	// variable whose consumer needs a plain node binding only as a REFERENCE —
@@ -17017,6 +17024,12 @@ func (u *nodeScalarUse) hasScalarFnNeed() bool {
 // body is classified by [analyseSubqueryBodyUse], which still bails on the body
 // shapes that can name an outer variable without spelling it.
 //
+// A pattern predicate (`WHERE (a)-[:K]->(b)`) and a node/relationship identity
+// comparison (`a = b`, the Selection every expand-into hop carries) are on it
+// since rmp #3319; see [analysePatternPredicateUse] and the `=` / `<>` case
+// below. Before, the first bailed and the second marked both operands
+// needsWholeNode, so either one materialised every property of the row's nodes.
+//
 // The analysis must only be applied to a single read-only expression evaluated
 // inside the query's pinned visibility barrier (the WHERE predicate and the
 // SET/DELETE value/target evaluators). It must never gate the materialisation
@@ -17034,9 +17047,10 @@ func (u *nodeScalarUse) hasScalarFnNeed() bool {
 // the derived boolean ever escapes into a row, never the placeholder itself.
 func analyseNodeScalarUse(e ast.Expression) (uses map[string]*nodeScalarUse, bailout bool) {
 	uses = map[string]*nodeScalarUse{}
-	// subqIdentity collects the names a subquery body reads only for their
-	// identity (rmp #3198), true for a name a body EXPRESSION reads (a property
-	// receiver); nil until the walk meets a subquery.
+	// subqIdentity collects the names a subquery body (rmp #3198) or a pattern
+	// predicate (rmp #3319) reads only for their identity, true for a name a
+	// subquery body EXPRESSION reads (a property receiver); nil until the walk
+	// meets a subquery or a pattern.
 	var subqIdentity map[string]bool
 	get := func(name string) *nodeScalarUse {
 		u, ok := uses[name]
@@ -17093,6 +17107,19 @@ func analyseNodeScalarUse(e ast.Expression) (uses map[string]*nodeScalarUse, bai
 			walk(v.From)
 			walk(v.To)
 		case *ast.BinaryOp:
+			if v.Operator == "=" || v.Operator == "<>" {
+				// Identity comparison (rmp #3319): a bare operand is read only
+				// through Equal, which compares entities by ID. needsIDOnly binds
+				// it as a minimal boxed entity, never as a raw id: see the field.
+				for _, op := range [2]ast.Expression{v.Left, v.Right} {
+					if rv, ok := op.(*ast.Variable); ok {
+						get(rv.Name).needsIDOnly = true
+						continue
+					}
+					walk(op)
+				}
+				return
+			}
 			walk(v.Left)
 			walk(v.Right)
 		case *ast.UnaryOp:
@@ -17152,6 +17179,14 @@ func analyseNodeScalarUse(e ast.Expression) (uses map[string]*nodeScalarUse, bai
 			if !analyseSubqueryBodyUse(v, subqIdentity, get) {
 				bailout = true
 			}
+		case *ast.PathPattern:
+			// rmp #3319: a pattern predicate is analysed rather than bailed on.
+			if subqIdentity == nil {
+				subqIdentity = map[string]bool{}
+			}
+			if !analysePatternPredicateUse(v, subqIdentity, get, walk) {
+				bailout = true
+			}
 		default:
 			// Unknown / complex kind (comprehension, pattern, reduce, map
 			// projection, or a future node type): bail to the safe eager path
@@ -17162,8 +17197,9 @@ func analyseNodeScalarUse(e ast.Expression) (uses map[string]*nodeScalarUse, bai
 	walk(e)
 	// rmp #3198: a variable a subquery body reads only for its identity, and that
 	// nothing else in the expression needs, binds its raw node id. The seed of the
-	// subquery's inner pipeline is the id ([downgradeForRow]), so materialising the
-	// node would be pure waste. needsWholeNode stays set alongside nodeRefOnly, as
+	// subquery's inner pipeline is the id ([downgradeForRow]), and a pattern
+	// predicate reads a bound node through [nodeIDFromValue] alone (rmp #3319), so
+	// materialising the node would be pure waste. needsWholeNode stays set alongside nodeRefOnly, as
 	// the aggregation builder sets it (rmp #2732): every non-plain-node binding of
 	// the name — a relationship, a path — is still built in full, and only the
 	// plain-node branch of [populateRowCtx] honours nodeRefOnly.
@@ -17293,6 +17329,54 @@ func classifyFieldExtractor(v *ast.FunctionInvocation, get func(string) *nodeSca
 		get(rv.Name).needsKeyNames = true
 	default:
 		return false
+	}
+	return true
+}
+
+// analysePatternPredicateUse records, for [analyseNodeScalarUse], how the pattern
+// predicate pp (`WHERE (a)-[:K]->(b)`) uses each name it mentions (rmp #3319). It
+// returns false for a shape it does not classify, and the caller then bails to the
+// eager path.
+//
+// The classification follows what [patternEvaluator.EvalPattern] reads from the
+// row:
+//
+//   - IDENTITY — a node element's variable. The evaluator reads a bound node only
+//     through [nodeIDFromValue], which accepts the raw id, the lazy node and the
+//     complete node alike, so the name goes into identity and the caller binds
+//     its raw id when nothing else in the expression needs the node.
+//   - ENTITY — a relationship element's variable and a path variable. The
+//     evaluator reads a bound relationship as a value ([relIdentity] and the
+//     bound list of a variable-length hop), so it sets needsWholeNode and is
+//     loaded in full, as before.
+//   - The property maps of the elements are expressions evaluated against the
+//     row ([patternEvaluator.resolveNodeProps], [patternEvaluator.resolveStep]),
+//     so they are walked like any other operand.
+//
+// A shortestPath / allShortestPaths wrapper is not a predicate shape and bails.
+func analysePatternPredicateUse(pp *ast.PathPattern, identity map[string]bool, get func(string) *nodeScalarUse, walk func(ast.Expression)) bool {
+	if pp.Shortest != ast.ShortestNone {
+		return false
+	}
+	if pp.Variable != nil {
+		get(*pp.Variable).needsWholeNode = true
+	}
+	for el := pp.Head; el != nil; el = el.Next {
+		if r := el.Relationship; r != nil {
+			if r.Variable != nil {
+				get(*r.Variable).needsWholeNode = true
+			}
+			walk(r.Properties)
+		}
+		if n := el.Node; n != nil {
+			if n.Variable != nil {
+				get(*n.Variable)
+				if _, seen := identity[*n.Variable]; !seen {
+					identity[*n.Variable] = false
+				}
+			}
+			walk(n.Properties)
+		}
 	}
 	return true
 }
