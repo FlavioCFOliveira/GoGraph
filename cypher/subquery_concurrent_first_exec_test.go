@@ -128,7 +128,7 @@ func TestSubqueryConcurrentFirstExecution_2508(t *testing.T) {
 		},
 		{
 			name:  "count_with_orderby_in_body",
-			path:  "ir.rewriteOrderByForAggregation — rewrites *ast.SortItem.Expr in place",
+			path:  "ir.orderByOverProjection — rewrites the sort keys of an aggregating WITH",
 			query: `MATCH (n:Person) RETURN COUNT { MATCH (n)-[:KNOWS]->(m:Person) WITH m.age AS a ORDER BY m.age RETURN a } AS c ORDER BY c`,
 		},
 		{

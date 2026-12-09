@@ -121,7 +121,9 @@ func TestOrderByScopedKeyRemovedVarRejected_3312(t *testing.T) {
 	// a is neither projected nor inside a projected expression, so DISTINCT or
 	// aggregation has removed it.
 	cases := []struct{ name, q string }{
-		{"distinct_comprehension", m + `RETURN DISTINCT a.k AS r ORDER BY size([y IN [1,2] WHERE a.k = 'a'])`},
+		// a.n, not the projected a.k: a projected expression may be reused
+		// inside a key (ReturnOrderBy6 [3], rmp #3314).
+		{"distinct_comprehension", m + `RETURN DISTINCT a.k AS r ORDER BY size([y IN [1,2] WHERE a.n = y])`},
 		{"distinct_count_subquery", m + `RETURN DISTINCT a.k AS r ORDER BY COUNT { (a)<-[:R]-() }`},
 		{"distinct_exists_subquery", m + `RETURN DISTINCT a.k AS r ORDER BY EXISTS { (a)<-[:R]-() }`},
 		{"distinct_pattern_comprehension", m + `RETURN DISTINCT a.k AS r ORDER BY size([(a)<-[:R]-(x) | x])`},

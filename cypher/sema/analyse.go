@@ -411,44 +411,11 @@ func (a *analyser) withClause(w *ast.With) {
 	for _, s := range w.Projection.OrderBy {
 		a.checkExpr(s.Expr)
 	}
-	// When the projection aggregates, the post-WITH row only contains
-	// projected aliases, so an ORDER BY reference to a non-projected
-	// pre-WITH variable is undefined per openCypher 9 §3.3.5. Flag
-	// those cases without disturbing the merged-scope check above.
-	projAggregates := false
-	for _, p := range projs {
-		if containsAggregation(p.expr) {
-			projAggregates = true
-			break
-		}
-	}
-	if projAggregates {
-		projected := map[string]struct{}{}
-		projectedExprs := map[string]struct{}{}
-		for _, p := range projs {
-			if name := projectedName(p.expr, p.alias); name != "" {
-				projected[name] = struct{}{}
-			}
-			if p.expr != nil {
-				projectedExprs[p.expr.String()] = struct{}{}
-			}
-		}
-		for _, s := range w.Projection.OrderBy {
-			// In an aggregated projection, the post-WITH row only carries
-			// the projected aliases plus the values of projected aggregate
-			// calls. The ORDER BY may compose them freely with literals and
-			// scalar function calls, but a reference to a pre-WITH variable
-			// that is not itself projected and does not sit inside a
-			// projected aggregate is undefined per openCypher 9 §3.3.5.
-			for _, v := range collectFreeVarsOutsideProjectedAggs(s.Expr, projectedExprs, a.isBound) {
-				if _, ok := projected[v]; ok {
-					continue
-				}
-				a.error(undefinedVarError(v, positionOf(s.Expr)))
-				break
-			}
-		}
-	}
+	// When the projection is DISTINCT or aggregates, the post-WITH row only
+	// contains the projected columns, so an ORDER BY reference to a
+	// non-projected pre-WITH variable is undefined. Flag those cases without
+	// disturbing the merged-scope check above.
+	a.checkOrderByAfterCollapse(w.Projection)
 	// InvalidAggregation: an ORDER BY item containing an aggregation
 	// function is only legal when the projection itself contains an
 	// aggregation. Otherwise the aggregation has no group to fold over.
@@ -1436,56 +1403,7 @@ func (a *analyser) projectionCheck(proj *ast.Projection) {
 	for _, s := range proj.OrderBy {
 		a.checkExpr(s.Expr)
 	}
-	// DISTINCT or aggregation collapses the row identity so that ORDER BY can
-	// only reference the projected columns. openCypher 9 §3.3.5 raises
-	// UndefinedVariable for an ORDER BY item that references a pre-projection
-	// variable that is no longer accessible after the projection.
-	projAggregates := false
-	for _, item := range proj.Items {
-		if containsAggregation(item.Expr) {
-			projAggregates = true
-			break
-		}
-	}
-	if proj.Distinct || projAggregates {
-		projected := map[string]struct{}{}
-		projectedExprs := map[string]struct{}{}
-		for _, item := range proj.Items {
-			if name := projectedName(item.Expr, item.Alias); name != "" {
-				projected[name] = struct{}{}
-			}
-			if item.Expr != nil {
-				projectedExprs[item.Expr.String()] = struct{}{}
-			}
-		}
-		for _, s := range proj.OrderBy {
-			if projAggregates {
-				for _, v := range collectFreeVarsOutsideProjectedAggs(s.Expr, projectedExprs, a.isBound) {
-					if _, ok := projected[v]; ok {
-						continue
-					}
-					a.error(undefinedVarError(v, positionOf(s.Expr)))
-					break
-				}
-				continue
-			}
-			// DISTINCT (no aggregation): the row identity is collapsed to
-			// the projected columns. ORDER BY may compose new values from
-			// projected sub-expressions, so allow a partial sub-expression
-			// match. Variables that are not in projected and never appear
-			// as a top-level projected expression are undefined.
-			if s.Expr != nil && exprMatchesAnyProjection(s.Expr, projectedExprs) {
-				continue
-			}
-			for _, v := range collectFreeVarsOutsideProjectedAggs(s.Expr, nil, a.isBound) {
-				if _, ok := projected[v]; ok {
-					continue
-				}
-				a.error(undefinedVarError(v, positionOf(s.Expr)))
-				break
-			}
-		}
-	}
+	a.checkOrderByAfterCollapse(proj)
 	a.checkOrderByAggregation(proj)
 	a.checkProjectionSkipLimit("SKIP", proj.Skip)
 	a.checkProjectionSkipLimit("LIMIT", proj.Limit)
@@ -2335,62 +2253,55 @@ func positionOf(e ast.Expression) ast.Position {
 	return ast.Position{}
 }
 
-// exprMatchesAnyProjection reports whether e or any of its sub-expressions
-// (Property receivers, BinaryOp operands, FunctionInvocation arguments, …)
-// has a String() that appears in the projected set. Used by the
-// aggregating-WITH ORDER BY check to allow expressions that compose new
-// values from projected sub-expressions.
-func exprMatchesAnyProjection(e ast.Expression, projected map[string]struct{}) bool {
-	if e == nil {
-		return false
+// checkOrderByAfterCollapse raises UndefinedVariable for an ORDER BY item of a
+// DISTINCT or aggregating RETURN or WITH that reads a pre-projection variable
+// the projection removed. It is a no-op for any other projection.
+//
+// DISTINCT and aggregation collapse the row identity, so the sort keys see the
+// projected columns only (openCypher 9 §3.3.5; TCK ReturnOrderBy2 [13] `RETURN
+// DISTINCT a.name ORDER BY a.age`, ReturnOrderBy6 [4]). A key may still reuse a
+// projected expression, as a whole or inside a larger expression
+// (ReturnOrderBy6 [3], WithOrderBy2 [23] / [24]); the planner rewrites such a
+// sub-expression onto its column. What is left of the key once those
+// sub-expressions are discounted may name projected names only.
+//
+// RETURN and WITH share this one check (rmp #3313): WITH DISTINCT had none, and
+// RETURN DISTINCT accepted the whole key as soon as any part of it matched a
+// projected expression, so `RETURN DISTINCT a.k AS r ORDER BY a.k + id(a)` was
+// accepted and `id(a)` silently evaluated to NULL.
+func (a *analyser) checkOrderByAfterCollapse(proj *ast.Projection) {
+	if proj == nil || len(proj.OrderBy) == 0 {
+		return
 	}
-	if _, ok := projected[e.String()]; ok {
-		return true
+	collapses := proj.Distinct
+	for _, item := range proj.Items {
+		if collapses {
+			break
+		}
+		collapses = containsAggregation(item.Expr)
 	}
-	switch v := e.(type) {
-	case *ast.Property:
-		return exprMatchesAnyProjection(v.Receiver, projected)
-	case *ast.BinaryOp:
-		return exprMatchesAnyProjection(v.Left, projected) || exprMatchesAnyProjection(v.Right, projected)
-	case *ast.UnaryOp:
-		return exprMatchesAnyProjection(v.Operand, projected)
-	case *ast.SubscriptExpr:
-		return exprMatchesAnyProjection(v.Expr, projected) || exprMatchesAnyProjection(v.Index, projected)
-	case *ast.SliceExpr:
-		return exprMatchesAnyProjection(v.Expr, projected) ||
-			exprMatchesAnyProjection(v.From, projected) ||
-			exprMatchesAnyProjection(v.To, projected)
-	case *ast.FunctionInvocation:
-		for _, arg := range v.Args {
-			if exprMatchesAnyProjection(arg, projected) {
-				return true
-			}
-		}
-	case *ast.ListLiteral:
-		for _, el := range v.Elements {
-			if exprMatchesAnyProjection(el, projected) {
-				return true
-			}
-		}
-	case *ast.MapLiteral:
-		for _, val := range v.Values {
-			if exprMatchesAnyProjection(val, projected) {
-				return true
-			}
-		}
-	case *ast.CaseExpression:
-		if exprMatchesAnyProjection(v.Subject, projected) {
-			return true
-		}
-		for _, alt := range v.Alternatives {
-			if exprMatchesAnyProjection(alt.Condition, projected) ||
-				exprMatchesAnyProjection(alt.Consequent, projected) {
-				return true
-			}
-		}
-		return exprMatchesAnyProjection(v.ElseExpr, projected)
+	if !collapses {
+		return
 	}
-	return false
+	projected := make(map[string]struct{}, len(proj.Items))
+	projectedExprs := make(map[string]struct{}, len(proj.Items))
+	for _, item := range proj.Items {
+		if name := projectedName(item.Expr, item.Alias); name != "" {
+			projected[name] = struct{}{}
+		}
+		if item.Expr != nil {
+			projectedExprs[item.Expr.String()] = struct{}{}
+		}
+	}
+	for _, s := range proj.OrderBy {
+		for _, v := range collectFreeVarsOutsideProjectedAggs(s.Expr, projectedExprs, a.isBound) {
+			if _, ok := projected[v]; ok {
+				continue
+			}
+			a.error(undefinedVarError(v, positionOf(s.Expr)))
+			break
+		}
+	}
 }
 
 // collectFreeVarsOutsideProjectedAggs returns, deduplicated and in first-use

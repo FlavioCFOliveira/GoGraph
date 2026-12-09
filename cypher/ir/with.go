@@ -101,14 +101,6 @@ func (t *translator) translateWith(w *ast.With, child LogicalPlan) (LogicalPlan,
 		if rewritten := rewriteProjectionForAggregation(aggProj); rewritten != nil {
 			items = rewritten
 		}
-		// openCypher §3.6.4: ORDER BY on an aggregating WITH can reference
-		// either the grouping-key alias or its source expression. Rewrite
-		// the ORDER BY items so any subexpression whose String() equals a
-		// projection item's source expression is replaced by a Variable
-		// referencing the alias. Without this, `WITH a.name AS name,
-		// count(*) AS cnt ORDER BY a.name + 'C'` fails because `a` is no
-		// longer in scope after the aggregation (WithOrderBy2 [23]).
-		rewriteOrderByForAggregation(w.Projection, items)
 		if len(items) > 0 {
 			plan = NewProjection(items, plan)
 		}
@@ -146,7 +138,13 @@ func (t *translator) translateWith(w *ast.With, child LogicalPlan) (LogicalPlan,
 	// DISTINCT, SKIP, ORDER BY, LIMIT — mirror the RETURN translator at
 	// translator.go so that `WITH x ORDER BY x LIMIT k` produces an actual
 	// Sort+Limit pipeline rather than silently passing the full row stream.
-	plan = applyProjectionTail(plan, w.Projection)
+	// After DISTINCT or aggregation the sort keys read the projected columns
+	// (rmp #3314).
+	tail := w.Projection
+	if hasAgg || w.Projection.Distinct {
+		tail = orderByOverProjection(tail)
+	}
+	plan = applyProjectionTail(plan, tail)
 
 	// Aggregation HAVING-style filter: WHERE applies AFTER the
 	// EagerAggregation+Projection because it filters aggregated groups
@@ -531,61 +529,157 @@ func substScoped(subst map[string]ast.Expression, local string) (map[string]ast.
 	return inner, fresh
 }
 
-// rewriteOrderByForAggregation rewrites every ORDER BY expression on the
-// projection so any subexpression matching a projection item's source
-// expression is replaced by a Variable referencing the item's alias.
-// openCypher allows aggregating-WITH ORDER BY to reference the grouping
-// expression OR its alias; after EagerAggregation only the alias is in
-// scope, so the source-expression form must be rewritten to evaluate
-// against the aggregated row.
-func rewriteOrderByForAggregation(proj *ast.Projection, items []ProjectionItem) {
+// orderByOverProjection returns the projection the ORDER BY of a
+// row-collapsing RETURN or WITH — DISTINCT or aggregating — must be planned
+// from: proj itself when no sort key reads a projected expression, otherwise a
+// shallow copy whose OrderBy keys read the projection's output columns.
+//
+// # Why (rmp #3314)
+//
+// The Sort of such a projection runs over the collapsed row, which holds the
+// projected columns only: a pre-projection variable has no slot there. openCypher
+// still lets a sort key reuse a projected expression, as the whole key or as a
+// part of a larger one (TCK ReturnOrderBy6 [3] `RETURN me.age AS age,
+// count(you.age) AS cnt ORDER BY me.age + count(you.age)`; WithOrderBy2 [23]
+// `WITH a.name AS name, count(*) AS cnt ORDER BY a.name + 'C'`; WithOrderBy2
+// [24] `WITH DISTINCT a.name AS name ORDER BY a.name`). Every such
+// sub-expression is therefore replaced by a reference to its column, in every
+// expression form a key can take. A part left unreplaced read a variable the
+// collapse removed and evaluated to NULL, so `RETURN a.k AS r, count(*) ORDER BY
+// CASE a.k WHEN 'b' THEN 0 ELSE 1 END` was accepted and silently left
+// unsorted. The semantic analyser rejects every key that still reads a removed
+// variable once these parts are discounted (ReturnOrderBy2 [13], ReturnOrderBy6
+// [4]).
+//
+// The AST is never mutated: a projection can be translated concurrently, once
+// per execution of the subquery that holds it (rmp #2508).
+func orderByOverProjection(proj *ast.Projection) *ast.Projection {
 	if proj == nil || len(proj.OrderBy) == 0 {
-		return
+		return proj
 	}
-	// Build a map from source-expression string → alias variable.
-	exprToAlias := make(map[string]string, len(items))
-	for _, it := range items {
-		if it.Name == "" || it.Expression == "" || it.Expression == it.Name {
-			continue
-		}
-		exprToAlias[it.Expression] = it.Name
+	cols := projectedColumns(proj)
+	if len(cols) == 0 {
+		return proj
 	}
-	if len(exprToAlias) == 0 {
-		return
-	}
-	for _, s := range proj.OrderBy {
+	var keys []*ast.SortItem
+	for i, s := range proj.OrderBy {
 		if s == nil || s.Expr == nil {
 			continue
 		}
-		s.Expr = substExprByString(s.Expr, exprToAlias)
+		e := cols.subst(s.Expr)
+		if e == s.Expr {
+			continue
+		}
+		if keys == nil {
+			keys = make([]*ast.SortItem, len(proj.OrderBy))
+			copy(keys, proj.OrderBy)
+		}
+		cp := *s
+		cp.Expr = e
+		keys[i] = &cp
 	}
+	if keys == nil {
+		return proj
+	}
+	cp := *proj
+	cp.OrderBy = keys
+	return &cp
 }
 
-// substExprByString returns a copy of e in which any sub-expression whose
-// String() equals a key in subst is replaced by a Variable referencing
-// subst[s.String()]. Used by rewriteOrderByForAggregation to translate
-// grouping-expression references in ORDER BY items into the alias variable
-// they were projected as.
-func substExprByString(e ast.Expression, subst map[string]string) ast.Expression { // case-per-AST-node dispatch
-	if e == nil {
-		return nil
+// projectedColumn is one entry of a [columnSubst]: the projected expression
+// and the name of the output column that carries its value.
+type projectedColumn struct {
+	expr ast.Expression
+	name string
+}
+
+// columnSubst maps the text of every projected expression to its column.
+type columnSubst map[string]projectedColumn
+
+// projectedColumns returns the [columnSubst] of proj's explicit items. A bare
+// variable projected under its own name maps onto itself and is left out.
+func projectedColumns(proj *ast.Projection) columnSubst {
+	var cols columnSubst
+	for _, it := range proj.Items {
+		if it == nil || it.Expr == nil {
+			continue
+		}
+		name := projectionColumnName(it)
+		if v, isVar := it.Expr.(*ast.Variable); isVar && v.Name == name {
+			continue
+		}
+		if cols == nil {
+			cols = make(columnSubst, len(proj.Items))
+		}
+		key := it.Expr.String()
+		if _, dup := cols[key]; !dup {
+			cols[key] = projectedColumn{expr: it.Expr, name: name}
+		}
 	}
-	if alias, ok := subst[e.String()]; ok {
-		return &ast.Variable{Name: alias}
+	return cols
+}
+
+// targets reports whether name is the column of some entry.
+func (c columnSubst) targets(name string) bool {
+	for _, col := range c {
+		if col.name == name {
+			return true
+		}
+	}
+	return false
+}
+
+// without returns the entries whose expression does not read any of locals:
+// inside an expression that binds locals, such an expression names the local
+// variable, not the projected one.
+func (c columnSubst) without(locals map[string]struct{}) columnSubst {
+	var out columnSubst
+	for k, col := range c {
+		if referencesOuterVar(col.expr, locals) {
+			if out == nil {
+				out = make(columnSubst, len(c))
+				for k2, col2 := range c {
+					out[k2] = col2
+				}
+			}
+			delete(out, k)
+		}
+	}
+	if out == nil {
+		return c
+	}
+	return out
+}
+
+// subst returns a copy of e in which every sub-expression whose text is a key
+// of c is replaced by a reference to its column. Nodes are rebuilt only along a
+// path that holds a replacement.
+//
+// A list comprehension, quantifier or reduce binds local variables. An entry
+// that reads one is dropped inside the body ([columnSubst.without]); when a
+// column carries the name of a local variable, the local variable is renamed
+// in the body first ([columnSubst.scoped]) so the column reference is not
+// captured. The pattern of a pattern comprehension and the body of a pattern
+// predicate or an EXISTS / COUNT / COLLECT subquery are left as they are: a
+// pattern names graph elements, which an expression cannot stand in for.
+func (c columnSubst) subst(e ast.Expression) ast.Expression { // case-per-AST-node dispatch
+	if e == nil || len(c) == 0 {
+		return e
+	}
+	if col, ok := c[e.String()]; ok {
+		return &ast.Variable{Name: col.name}
 	}
 	switch n := e.(type) {
 	case *ast.BinaryOp:
-		left := substExprByString(n.Left, subst)
-		right := substExprByString(n.Right, subst)
-		if left == n.Left && right == n.Right {
+		l, r := c.subst(n.Left), c.subst(n.Right)
+		if l == n.Left && r == n.Right {
 			return n
 		}
 		cp := *n
-		cp.Left = left
-		cp.Right = right
+		cp.Left, cp.Right = l, r
 		return &cp
 	case *ast.UnaryOp:
-		op := substExprByString(n.Operand, subst)
+		op := c.subst(n.Operand)
 		if op == n.Operand {
 			return n
 		}
@@ -593,7 +687,15 @@ func substExprByString(e ast.Expression, subst map[string]string) ast.Expression
 		cp.Operand = op
 		return &cp
 	case *ast.Property:
-		rec := substExprByString(n.Receiver, subst)
+		rec := c.subst(n.Receiver)
+		if rec == n.Receiver {
+			return n
+		}
+		cp := *n
+		cp.Receiver = rec
+		return &cp
+	case *ast.LabelPredicate:
+		rec := c.subst(n.Receiver)
 		if rec == n.Receiver {
 			return n
 		}
@@ -601,44 +703,231 @@ func substExprByString(e ast.Expression, subst map[string]string) ast.Expression
 		cp.Receiver = rec
 		return &cp
 	case *ast.FunctionInvocation:
-		var changed bool
-		newArgs := make([]ast.Expression, len(n.Args))
-		for i, a := range n.Args {
-			newArgs[i] = substExprByString(a, subst)
-			if newArgs[i] != a {
-				changed = true
-			}
-		}
+		args, changed := c.substList(n.Args)
 		if !changed {
 			return n
 		}
 		cp := *n
-		cp.Args = newArgs
+		cp.Args = args
 		return &cp
 	case *ast.SubscriptExpr:
-		expr := substExprByString(n.Expr, subst)
-		idx := substExprByString(n.Index, subst)
-		if expr == n.Expr && idx == n.Index {
+		ex, idx := c.subst(n.Expr), c.subst(n.Index)
+		if ex == n.Expr && idx == n.Index {
 			return n
 		}
 		cp := *n
-		cp.Expr = expr
-		cp.Index = idx
+		cp.Expr, cp.Index = ex, idx
 		return &cp
 	case *ast.SliceExpr:
-		ex := substExprByString(n.Expr, subst)
-		from := substExprByString(n.From, subst)
-		to := substExprByString(n.To, subst)
+		ex, from, to := c.subst(n.Expr), c.subst(n.From), c.subst(n.To)
 		if ex == n.Expr && from == n.From && to == n.To {
 			return n
 		}
 		cp := *n
-		cp.Expr = ex
-		cp.From = from
-		cp.To = to
+		cp.Expr, cp.From, cp.To = ex, from, to
 		return &cp
+	case *ast.ListLiteral:
+		elems, changed := c.substList(n.Elements)
+		if !changed {
+			return n
+		}
+		cp := *n
+		cp.Elements = elems
+		return &cp
+	case *ast.MapLiteral:
+		vals, changed := c.substList(n.Values)
+		if !changed {
+			return n
+		}
+		cp := *n
+		cp.Values = vals
+		return &cp
+	case *ast.CaseExpression:
+		return c.substCase(n)
+	case *ast.MapProjection:
+		return c.substMapProjection(n)
+	case *ast.ListComprehension:
+		return c.substListComprehension(n)
+	case *ast.ReduceExpr:
+		return c.substReduce(n)
+	case *ast.PatternComprehension:
+		return c.substPatternComprehension(n)
 	}
 	return e
+}
+
+// substList applies [columnSubst.subst] to every element of es. It returns es
+// itself, and false, when no element changed.
+func (c columnSubst) substList(es []ast.Expression) ([]ast.Expression, bool) {
+	var out []ast.Expression
+	for i, x := range es {
+		nx := c.subst(x)
+		if nx != x && out == nil {
+			out = make([]ast.Expression, len(es))
+			copy(out, es[:i])
+		}
+		if out != nil {
+			out[i] = nx
+		}
+	}
+	if out == nil {
+		return es, false
+	}
+	return out, true
+}
+
+// substCase is the *ast.CaseExpression case of [columnSubst.subst].
+func (c columnSubst) substCase(n *ast.CaseExpression) ast.Expression {
+	subj, els := c.subst(n.Subject), c.subst(n.ElseExpr)
+	changed := subj != n.Subject || els != n.ElseExpr
+	alts := make([]*ast.CaseAlternative, len(n.Alternatives))
+	for i, alt := range n.Alternatives {
+		alts[i] = alt
+		if alt == nil {
+			continue
+		}
+		cond, cons := c.subst(alt.Condition), c.subst(alt.Consequent)
+		if cond != alt.Condition || cons != alt.Consequent {
+			cpAlt := *alt
+			cpAlt.Condition, cpAlt.Consequent = cond, cons
+			alts[i] = &cpAlt
+			changed = true
+		}
+	}
+	if !changed {
+		return n
+	}
+	cp := *n
+	cp.Subject, cp.ElseExpr, cp.Alternatives = subj, els, alts
+	return &cp
+}
+
+// substMapProjection is the *ast.MapProjection case of [columnSubst.subst].
+func (c columnSubst) substMapProjection(n *ast.MapProjection) ast.Expression {
+	subj := c.subst(n.Subject)
+	changed := subj != n.Subject
+	items := make([]*ast.MapProjectionItem, len(n.Items))
+	for i, it := range n.Items {
+		items[i] = it
+		if it == nil || it.Value == nil {
+			continue
+		}
+		val := c.subst(it.Value)
+		if val == it.Value {
+			continue
+		}
+		cpIt := *it
+		cpIt.Value = val
+		// A variable selector (`m {q}`) takes its key from the variable's
+		// name, which the column reference no longer carries.
+		if v, isVar := it.Value.(*ast.Variable); isVar && cpIt.Key == "" {
+			cpIt.Key = v.Name
+		}
+		items[i] = &cpIt
+		changed = true
+	}
+	if !changed {
+		return n
+	}
+	cp := *n
+	cp.Subject, cp.Items = subj, items
+	return &cp
+}
+
+// scoped returns the substitution to apply inside the body of an expression
+// that binds the local variable local, and the name local takes there. An
+// entry reading local is dropped. A column named local would be captured by
+// the local variable, so local is renamed to a synthetic name, which no user
+// variable can take ([IsSyntheticVar]); the caller renames its references in
+// the body with rename.
+func (c columnSubst) scoped(local string) (inner columnSubst, renamed string, rename map[string]ast.Expression) {
+	if local == "" {
+		return c, local, nil
+	}
+	if c.targets(local) {
+		fresh := anonVarPrefix + "order_by_" + local
+		return c, fresh, map[string]ast.Expression{local: &ast.Variable{Name: fresh}}
+	}
+	return c.without(map[string]struct{}{local: {}}), local, nil
+}
+
+// substListComprehension is the *ast.ListComprehension case of
+// [columnSubst.subst]; it also covers the quantifiers, whose argument is a
+// list comprehension.
+func (c columnSubst) substListComprehension(n *ast.ListComprehension) ast.Expression {
+	src := c.subst(n.Source)
+	inner, local, rename := c.scoped(n.Variable)
+	pred, proj := n.Predicate, n.Projection
+	if rename != nil {
+		pred, proj = substVarRefs(pred, rename), substVarRefs(proj, rename)
+	}
+	pred, proj = inner.subst(pred), inner.subst(proj)
+	if src == n.Source && pred == n.Predicate && proj == n.Projection && local == n.Variable {
+		return n
+	}
+	cp := *n
+	cp.Source, cp.Predicate, cp.Projection, cp.Variable = src, pred, proj, local
+	return &cp
+}
+
+// substReduce is the *ast.ReduceExpr case of [columnSubst.subst].
+func (c columnSubst) substReduce(n *ast.ReduceExpr) ast.Expression {
+	init, src := c.subst(n.Init), c.subst(n.Source)
+	inner, acc, renameAcc := c.scoped(n.AccVar)
+	inner, elem, renameElem := inner.scoped(n.ElemVar)
+	proj := n.Projection
+	if renameAcc != nil {
+		proj = substVarRefs(proj, renameAcc)
+	}
+	if renameElem != nil {
+		proj = substVarRefs(proj, renameElem)
+	}
+	proj = inner.subst(proj)
+	if init == n.Init && src == n.Source && proj == n.Projection && acc == n.AccVar && elem == n.ElemVar {
+		return n
+	}
+	cp := *n
+	cp.Init, cp.Source, cp.Projection, cp.AccVar, cp.ElemVar = init, src, proj, acc, elem
+	return &cp
+}
+
+// substPatternComprehension is the *ast.PatternComprehension case of
+// [columnSubst.subst]. Its pattern is kept; its WHERE and projection are
+// rewritten, with every variable the pattern names treated as local. Renaming
+// a pattern variable is out of reach of an expression rewrite, so when a column
+// carries the name of one, the comprehension is left as it is.
+func (c columnSubst) substPatternComprehension(n *ast.PatternComprehension) ast.Expression {
+	locals := map[string]struct{}{}
+	if n.Variable != nil {
+		locals[*n.Variable] = struct{}{}
+	}
+	if n.Pattern != nil {
+		for m := range ast.Walk(n.Pattern) {
+			switch v := m.(type) {
+			case *ast.NodePattern:
+				if v.Variable != nil {
+					locals[*v.Variable] = struct{}{}
+				}
+			case *ast.RelationshipPattern:
+				if v.Variable != nil {
+					locals[*v.Variable] = struct{}{}
+				}
+			}
+		}
+	}
+	for name := range locals {
+		if c.targets(name) {
+			return n
+		}
+	}
+	inner := c.without(locals)
+	pred, proj := inner.subst(n.Predicate), inner.subst(n.Projection)
+	if pred == n.Predicate && proj == n.Projection {
+		return n
+	}
+	cp := *n
+	cp.Predicate, cp.Projection = pred, proj
+	return &cp
 }
 
 // appendOrderByPassthrough scans proj.OrderBy for Variable references that
