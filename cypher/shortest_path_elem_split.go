@@ -21,6 +21,11 @@ type elemPredicateSplit struct {
 	rel ast.Expression
 	// rest holds every other conjunct, evaluated on the whole path.
 	rest ast.Expression
+	// rowInvariant reports that every node and rel conjunct's φ reads no
+	// variable but its own element (parameters aside), so its verdicts are the
+	// same for every input row and may be shared by a single-source search
+	// across rows (rmp #3320). It is true when node and rel are both nil.
+	rowInvariant bool
 }
 
 // splitShortestPathElemPredicates splits pred, the WHERE fused onto the
@@ -40,18 +45,36 @@ type elemPredicateSplit struct {
 // any() and single() are not per-element: whether a path satisfies them depends
 // on more than one element at a time, so they stay in rest.
 func splitShortestPathElemPredicates(pred ast.Expression, pathVar, relVar string) elemPredicateSplit {
-	var out elemPredicateSplit
+	out := elemPredicateSplit{rowInvariant: true}
 	for _, c := range splitConjuncts(pred) {
 		switch elemConjunctKind(c, pathVar, relVar) {
 		case elemKindNode:
 			out.node = andExpr(out.node, c)
+			out.rowInvariant = out.rowInvariant && elemRowInvariant(c)
 		case elemKindRel:
 			out.rel = andExpr(out.rel, c)
+			out.rowInvariant = out.rowInvariant && elemRowInvariant(c)
 		default:
 			out.rest = andExpr(out.rest, c)
 		}
 	}
 	return out
+}
+
+// elemRowInvariant reports whether the per-element conjunct c (already
+// classified by [elemConjunctKind]) reads no variable but its own iteration
+// variable. Every form [elemLocal] accepts exposes its variable references, so
+// the walk is complete.
+func elemRowInvariant(c ast.Expression) bool {
+	fn, ok := c.(*ast.FunctionInvocation)
+	if !ok || len(fn.Args) != 1 {
+		return false
+	}
+	lc, ok := fn.Args[0].(*ast.ListComprehension)
+	if !ok {
+		return false
+	}
+	return elemExprOK(lc.Predicate, func(name string) bool { return name == lc.Variable })
 }
 
 type elemKind uint8
@@ -106,50 +129,59 @@ func elemConjunctKind(c ast.Expression, pathVar, relVar string) elemKind {
 // deterministic, non-aggregating built-in functions. Any other form makes the
 // answer false, which keeps the conjunct on the whole-path (unpruned) route.
 func elemLocal(e ast.Expression, pathVar, relVar string) bool {
+	return elemExprOK(e, func(name string) bool {
+		return name != pathVar && (relVar == "" || name != relVar)
+	})
+}
+
+// elemExprOK reports whether e is built only from the expression forms below,
+// calls only deterministic, non-aggregating built-in functions, and references
+// only variables varOK accepts.
+func elemExprOK(e ast.Expression, varOK func(string) bool) bool {
 	switch n := e.(type) {
 	case nil:
 		return true
 	case *ast.Variable:
-		return n.Name != pathVar && (relVar == "" || n.Name != relVar)
+		return varOK(n.Name)
 	case *ast.Parameter, *ast.IntLiteral, *ast.FloatLiteral, *ast.StringLiteral,
 		*ast.BoolLiteral, *ast.NullLiteral:
 		return true
 	case *ast.Property:
-		return elemLocal(n.Receiver, pathVar, relVar)
+		return elemExprOK(n.Receiver, varOK)
 	case *ast.LabelPredicate:
-		return elemLocal(n.Receiver, pathVar, relVar)
+		return elemExprOK(n.Receiver, varOK)
 	case *ast.BinaryOp:
-		return elemLocal(n.Left, pathVar, relVar) && elemLocal(n.Right, pathVar, relVar)
+		return elemExprOK(n.Left, varOK) && elemExprOK(n.Right, varOK)
 	case *ast.UnaryOp:
-		return elemLocal(n.Operand, pathVar, relVar)
+		return elemExprOK(n.Operand, varOK)
 	case *ast.FunctionInvocation:
 		if len(n.Namespace) != 0 || n.Distinct || n.CountStar || !elemDeterministicFunc(n.Name) {
 			return false
 		}
 		for _, a := range n.Args {
-			if !elemLocal(a, pathVar, relVar) {
+			if !elemExprOK(a, varOK) {
 				return false
 			}
 		}
 		return true
 	case *ast.SubscriptExpr:
-		return elemLocal(n.Expr, pathVar, relVar) && elemLocal(n.Index, pathVar, relVar)
+		return elemExprOK(n.Expr, varOK) && elemExprOK(n.Index, varOK)
 	case *ast.SliceExpr:
-		return elemLocal(n.Expr, pathVar, relVar) && elemLocal(n.From, pathVar, relVar) &&
-			elemLocal(n.To, pathVar, relVar)
+		return elemExprOK(n.Expr, varOK) && elemExprOK(n.From, varOK) &&
+			elemExprOK(n.To, varOK)
 	case *ast.CaseExpression:
-		if !elemLocal(n.Subject, pathVar, relVar) || !elemLocal(n.ElseExpr, pathVar, relVar) {
+		if !elemExprOK(n.Subject, varOK) || !elemExprOK(n.ElseExpr, varOK) {
 			return false
 		}
 		for _, alt := range n.Alternatives {
-			if !elemLocal(alt.Condition, pathVar, relVar) || !elemLocal(alt.Consequent, pathVar, relVar) {
+			if !elemExprOK(alt.Condition, varOK) || !elemExprOK(alt.Consequent, varOK) {
 				return false
 			}
 		}
 		return true
 	case *ast.ListLiteral:
 		for _, el := range n.Elements {
-			if !elemLocal(el, pathVar, relVar) {
+			if !elemExprOK(el, varOK) {
 				return false
 			}
 		}

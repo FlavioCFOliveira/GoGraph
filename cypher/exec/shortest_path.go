@@ -214,6 +214,10 @@ type ShortestPath struct {
 	// (rmp #3190). See [revToFwdMemo].
 	revMemo revToFwdMemo
 
+	// anchor holds the single-source tree shared by consecutive rows with a
+	// common endpoint (rmp #3320); see shortest_path_tree.go.
+	anchor spAnchor
+
 	// pull receives every child Next call of this operator (see nextRow), so the
 	// per-row pull does not heap-allocate its receiver.
 	pull Row
@@ -353,6 +357,7 @@ func (op *ShortestPath) Init(ctx context.Context) error {
 	// The type COLUMN carries the reverse answer already, built once per CSR pair
 	// and independent of which types a pattern accepts, so the per-query build is
 	// gone and the per-slot test is the same one word read.
+	op.anchor.reset()
 	return op.input.Init(ctx)
 }
 
@@ -382,11 +387,9 @@ func (op *ShortestPath) Next(out *Row) (bool, error) {
 			continue
 		}
 
-		var (
-			path  expr.Value
-			found bool
-		)
+		path, found, handled, err := op.treeShortestPath(srcID, dstID, inputRow)
 		switch {
+		case handled:
 		case op.elem != nil:
 			path, found, err = op.prunedShortestPath(srcID, dstID, inputRow)
 		case op.pathPred != nil:
@@ -1353,6 +1356,7 @@ func (op *ShortestPath) storageAccesses() int64 { return op.slotsRead }
 // Close closes the input operator.
 func (op *ShortestPath) Close() error {
 	op.outBuf = nil
+	op.anchor.release()
 	return op.input.Close()
 }
 
@@ -1402,6 +1406,9 @@ type AllShortestPaths struct {
 	// CorrelatedApply re-Initing this operator once per outer row builds the table
 	// once rather than once per row (rmp #2243). See [revToFwdMemo].
 	revMemo revToFwdMemo
+	// anchor holds the single-source tree shared by consecutive rows with a
+	// common endpoint (rmp #3320); see shortest_path_tree.go.
+	anchor spAnchor
 	// per-input-row state
 	inputRow Row
 	pending  []expr.ListValue // collected paths from last BFS
@@ -1533,6 +1540,7 @@ func (op *AllShortestPaths) Init(ctx context.Context) error {
 	op.pendingNull = false
 	op.inputRow = nil
 	op.inputEOS = false
+	op.anchor.reset()
 	return op.input.Init(ctx)
 }
 
@@ -1584,7 +1592,10 @@ func (op *AllShortestPaths) Next(out *Row) (bool, error) {
 			continue
 		}
 
-		paths, err := op.bfsAllShortest(srcID, dstID)
+		paths, handled, err := op.treeAllShortest(srcID, dstID, cp)
+		if !handled {
+			paths, err = op.bfsAllShortest(srcID, dstID)
+		}
 		if err != nil {
 			return false, err
 		}
@@ -2561,6 +2572,7 @@ func (op *AllShortestPaths) storageAccesses() int64 { return op.slotsRead }
 func (op *AllShortestPaths) Close() error {
 	op.pending = nil
 	op.outBuf = nil
+	op.anchor.release()
 	return op.input.Close()
 }
 

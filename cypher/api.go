@@ -26759,6 +26759,9 @@ func buildShortestPathWithPred(
 	var (
 		pathPred                    func(exec.Row) (bool, error)
 		nodePred, relPred, restPred func(exec.Row) (bool, error)
+		// elemRowInvariant lets the operator share element verdicts across the
+		// rows of a single-source search (rmp #3320).
+		elemRowInvariant bool
 	)
 	if predExpr != nil {
 		predSchema := newRowSchema(copySchema(schema))
@@ -26779,6 +26782,7 @@ func buildShortestPathWithPred(
 		split := splitShortestPathElemPredicates(predExpr, p.PathVar, p.RelVar)
 		if split.node != nil || split.rel != nil {
 			nodePred, relPred, restPred = compile(split.node), compile(split.rel), compile(split.rest)
+			elemRowInvariant = split.rowInvariant
 		}
 	}
 
@@ -26803,6 +26807,9 @@ func buildShortestPathWithPred(
 			WithOptional(p.Optional)
 		if pathPred != nil {
 			op = op.WithPathPredicate(pathPred).WithElementPredicates(nodePred, relPred, restPred)
+			if elemRowInvariant {
+				op = op.WithRowInvariantElementPredicates()
+			}
 		}
 		return op, nil
 	}
@@ -26812,6 +26819,9 @@ func buildShortestPathWithPred(
 		WithOptional(p.Optional)
 	if pathPred != nil {
 		op = op.WithPathPredicate(pathPred).WithElementPredicates(nodePred, relPred, restPred)
+		if elemRowInvariant {
+			op = op.WithRowInvariantElementPredicates()
+		}
 	}
 	return op, nil
 }

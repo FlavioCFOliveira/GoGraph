@@ -73,6 +73,11 @@ type elemFilter struct {
 	rel  func(Row) (bool, error)
 	rest func(Row) (bool, error)
 
+	// rowInvariant reports that node and rel read no variable but their own
+	// element, so one memo may serve every input row of a single-source tree
+	// (rmp #3320; see shortest_path_tree.go).
+	rowInvariant bool
+
 	// Per-input-row state, reset by [elemFilter.reset].
 	inputRow Row
 	nodeMemo map[uint64]bool
