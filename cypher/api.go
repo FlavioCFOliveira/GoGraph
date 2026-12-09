@@ -13559,6 +13559,28 @@ func tryBuildParallelScanProject(
 	if !isLeaf {
 		return nil, false, nil
 	}
+	// An index access path pre-empts the parallel tier (rmp #3327). A hash, key-set
+	// or range seek replaces the scan and is sublinear in the label population;
+	// parallel execution only divides the cost of each scanned row by the worker
+	// count. This is the yield the columnar recognisers tried before this one
+	// already make (#2204). Without it, an equality on a unique or hash-indexed key
+	// of a label above the threshold walked the whole label: MEASURED on Portal
+	// BASE Q001 (`MATCH (c:Contract {contractId: $id}) RETURN …`, one row out of
+	// 250 516 contracts) 16.9 ms and 144 ms of CPU, against 42 µs and 43 µs for the
+	// NodeByIndexSeek plan (docs/benchmarks/portalbase-results.md § 5 P2).
+	//
+	// It is asked after the allocation-free threshold screens, so a graph too small
+	// to parallelise never pays for it, and before the labelled arm materialises the
+	// label bitmap, a clone that is pure waste when the seek fires. The probe hands
+	// the seek it built to the Selection build of the same statement
+	// ([seekProbeVerdict]), so the decline costs no second build; a verdict a
+	// columnar recogniser already recorded for this Selection answers the question
+	// without probing again. The intersection arm below never asks: it admits only
+	// a bare label conjunction, which no index answers.
+	seekPreempts := func() bool {
+		return sel != nil && (bopts.seekPending(sel) ||
+			indexSeekWouldFire(sel, walker, labelSrc, params, schema, idxMgr, bopts))
+	}
 	// Row source and threshold. A bare all-nodes scan walks the whole graph and is
 	// gated on its live order; a labelled scan walks the label's bitmap and is gated
 	// on that label's own cardinality (#2187), so a small label inside a large graph
@@ -13657,6 +13679,9 @@ func tryBuildParallelScanProject(
 					return nil, false, nil
 				}
 			}
+			if seekPreempts() {
+				return nil, false, nil
+			}
 			lblWalker, card, resolved := newLabelWalker(leafLabel, labelSrc)
 			if !resolved {
 				return nil, false, nil
@@ -13670,7 +13695,7 @@ func tryBuildParallelScanProject(
 				return nil, false, nil
 			}
 			srcWalker = lblWalker
-		} else if !useParallelScan(walker, bopts) {
+		} else if !useParallelScan(walker, bopts) || seekPreempts() {
 			return nil, false, nil
 		}
 	}

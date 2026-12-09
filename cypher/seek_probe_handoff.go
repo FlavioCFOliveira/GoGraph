@@ -109,3 +109,11 @@ func (v *seekProbeVerdict) skipsHash() bool {
 func (v *seekProbeVerdict) skipsSet() bool {
 	return v.kind == seekProbeRange
 }
+
+// seekPending reports whether a probe verdict for sel is still waiting to be
+// adopted by its Selection build. A recogniser asking whether a seek would fire
+// for sel then has its answer without probing again: a recorded verdict exists
+// only when [indexSeekWouldFire] found an access path for sel (rmp #3327).
+func (b *buildOpts) seekPending(sel *ir.Selection) bool {
+	return b != nil && sel != nil && b.seekProbe.sel == sel && b.seekProbe.op != nil
+}
