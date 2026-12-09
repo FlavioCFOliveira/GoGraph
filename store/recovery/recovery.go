@@ -2383,7 +2383,20 @@ func replayWALInto[N comparable, W any](
 				break
 			}
 			failedIdx := -1
-			for i := range committed {
+			for i := 0; i < len(committed); i++ {
+				if i+1 < len(committed) {
+					// An OpAddEdgeH and the OpSetEdgeLabelByHandle of the
+					// same relationship replay as one typed append (rmp #3305).
+					if fused, ok := applyFusedTypedEdge(g, &committed[i], &committed[i+1], codec, wcodec, legacy); fused {
+						if !ok {
+							failedIdx = i
+							break
+						}
+						res.WALOps += 2
+						i++
+						continue
+					}
+				}
 				if !applyOrAccumulate(g, &committed[i], codec, wcodec, cAcc, iAcc, touched, legacy) {
 					failedIdx = i
 					break
@@ -2846,6 +2859,73 @@ func applyAddEdgeH[N comparable, W any](g *lpg.Graph[N, W], src, dst N, rest []b
 		return false
 	}
 	return insertEdgeH(g, src, dst, zero, handle)
+}
+
+// applyFusedTypedEdge applies the pair (add, label) as one typed append when
+// add is an [txn.OpAddEdgeH] frame and label the [txn.OpSetEdgeLabelByHandle]
+// frame of the same relationship — same endpoints, same handle — which is the
+// shape every by-handle creation writes (bulk-style store/txn writers emit the
+// two back to back). The relationship's type then lands in its slot's cell in
+// the append that creates the slot, instead of a second rebuild of the
+// source's label column per relationship (rmp #3305). The result is the state
+// the two frames replayed one after the other leave: the append is idempotent
+// as [applyAddEdgeH], and a type the append does not place is written by the
+// same replay primitive [applySetEdgeLabelByHandle] uses.
+//
+// fused is false, and nothing is applied, when the pair does not have that
+// shape or the replay is a legacy one (whose compatibility layer must see each
+// frame); the caller then replays the frames one by one. ok reports whether the
+// fused replay succeeded.
+func applyFusedTypedEdge[N comparable, W any](
+	g *lpg.Graph[N, W], add, label *Op, codec txn.Codec[N], wcodec txn.WeightCodec[W], legacy *legacyReplay,
+) (fused, ok bool) {
+	if legacy != nil || add.Kind != txn.OpAddEdgeH || label.Kind != txn.OpSetEdgeLabelByHandle {
+		return false, false
+	}
+	if (add.Version != txn.OpRecordV2 && add.Version != txn.OpRecordV3) || label.Version != add.Version {
+		return false, false
+	}
+	src, dst, rest, _, err := decodeEndpoints(g, add, codec, nil)
+	if err != nil {
+		return false, false
+	}
+	lsrc, ldst, lrest, _, err := decodeEndpoints(g, label, codec, nil)
+	if err != nil || lsrc != src || ldst != dst || len(lrest) < 2 {
+		return false, false
+	}
+	n := binary.LittleEndian.Uint16(lrest)
+	lrest = lrest[2:]
+	if uint64(len(lrest)) < uint64(n) {
+		return false, false
+	}
+	relType := string(lrest[:n])
+	lhandle, hok := trailingHandle(lrest[n:])
+	if !hok {
+		return false, false
+	}
+	var weight W
+	handle, wok := uint64(0), false
+	if wcodec != nil {
+		if w, tail, derr := wcodec.Decode(rest); derr == nil {
+			if h, ok := edgeHTail(tail); ok {
+				weight, handle, wok = w, h, true
+			}
+		}
+	}
+	if !wok {
+		if handle, wok = edgeHTail(rest); !wok {
+			return false, false
+		}
+	}
+	if handle != lhandle || handle == 0 {
+		return false, false
+	}
+	if _, err := lpgrestore.TypedAppenderOf[N, W](g).AddEdgeHTyped(src, dst, weight, handle, relType); err != nil {
+		metrics.IncCounter("store.recovery.applyOp.addEdgeErrors", 1)
+		return true, false
+	}
+	g.SeedEdgeHandle(handle + 1)
+	return true, true
 }
 
 // edgeHTail parses the mandatory tail of an [txn.OpAddEdgeH] body: a

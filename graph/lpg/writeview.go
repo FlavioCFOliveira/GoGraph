@@ -365,7 +365,7 @@ func (wv WriteView[N, W]) AddEdgeHIfAbsent(src, dst N, w W, handle uint64) (bool
 		var inserted bool
 		err := wv.g.direct(func(tx *writeCtx) error {
 			var e error
-			inserted, e = wv.g.addEdgeHIfAbsentInfo(src, dst, w, handle, tx)
+			inserted, e = wv.g.addEdgeHIfAbsentInfo(src, dst, w, handle, 0, tx)
 			return e
 		})
 		if err != nil {
@@ -373,7 +373,7 @@ func (wv WriteView[N, W]) AddEdgeHIfAbsent(src, dst N, w W, handle uint64) (bool
 		}
 		return inserted, nil
 	}
-	return wv.g.addEdgeHIfAbsentInfo(src, dst, w, handle, wv.w)
+	return wv.g.addEdgeHIfAbsentInfo(src, dst, w, handle, 0, wv.w)
 }
 
 // RemoveEdge is [Graph.RemoveEdge] inside this view's transaction.

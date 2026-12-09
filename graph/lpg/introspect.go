@@ -122,13 +122,19 @@ func (g *Graph[N, W]) RelationshipTypesInUse() []string {
 		}
 		for i := 0; i < n; i++ {
 			lid, ok := decodeSlotLabel(labs[i])
-			if !ok {
+			il, inst := slotInstance(labs[i]) // the slot's instance type (rmp #3305)
+			if !ok && !inst {
 				continue
 			}
 			if !g.edgeEndpointLive(edgeKey{src: srcID, dst: nbs[i]}) {
 				continue
 			}
-			seen[lid] = struct{}{}
+			if ok {
+				seen[lid] = struct{}{}
+			}
+			if inst {
+				seen[il] = struct{}{}
+			}
 		}
 	}
 	// Overflow labels (multi-label and orphaned pairs).

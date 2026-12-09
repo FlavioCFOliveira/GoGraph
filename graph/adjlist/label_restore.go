@@ -89,21 +89,21 @@ func (a *AdjList[N, W]) setEdgeLabelSlotsIfFreeTx(src graph.NodeID, writes []lpg
 		if w.Idx < len(col) {
 			cur = col[w.Idx]
 		}
-		switch {
-		case cur == w.Value:
-			w.Outcome = lpgrestore.LabelSlotHeld
-		case cur != 0:
-			w.Outcome = lpgrestore.LabelSlotOccupied
-		default:
-			if newL == nil {
-				newL = make([]uint32, len(current.neighbours))
-				copy(newL, current.labels) // no-op when current.labels is nil
-				col = newL
-			}
-			newL[w.Idx] = w.Value
-			w.Outcome = lpgrestore.LabelSlotWritten
-			written++
+		next, outcome := mergeSlotLabel(cur, w.Value)
+		w.Outcome, w.Prev = outcome, 0
+		if outcome != lpgrestore.LabelSlotWritten && outcome != lpgrestore.LabelSlotDemoted {
+			continue
 		}
+		if outcome == lpgrestore.LabelSlotDemoted {
+			w.Prev = cur
+		}
+		if newL == nil {
+			newL = make([]uint32, len(current.neighbours))
+			copy(newL, current.labels) // no-op when current.labels is nil
+			col = newL
+		}
+		newL[w.Idx] = next
+		written++
 	}
 	if newL == nil {
 		return 0, nil
@@ -121,4 +121,48 @@ func (a *AdjList[N, W]) setEdgeLabelSlotsIfFreeTx(src graph.NodeID, writes []lpg
 		return 0, err
 	}
 	return written, nil
+}
+
+// mergeSlotLabel decides the free-slot write of v onto a slot whose cell is cur
+// and returns the new cell and the outcome (rmp #3305). The rule is the one the
+// restore always applied — a free slot takes the label, a slot holding it keeps
+// it, a slot holding another keeps that — applied to each half of the cell:
+//
+//   - v an INSTANCE value ([LabelInstanceBit]): a cell with no instance type
+//     takes it when its column is empty or carries the same label (the column
+//     half is then kept, [LabelColumnBit]); a cell with the same instance type
+//     holds it; anything else is occupied.
+//   - v a COLUMN value: a cell whose column half is v holds it; an empty cell
+//     takes it; a cell carrying only an instance type takes it as its column
+//     half when the labels agree, and otherwise cannot hold both, so the column
+//     label replaces it and the outcome is LabelSlotDemoted.
+func mergeSlotLabel(cur, v uint32) (uint32, lpgrestore.LabelSlotOutcome) {
+	if v&LabelInstanceBit != 0 {
+		label := v & LabelValueMask
+		switch {
+		case cur&LabelInstanceBit != 0:
+			if cur&LabelValueMask == label {
+				return cur, lpgrestore.LabelSlotHeld
+			}
+			return cur, lpgrestore.LabelSlotOccupied
+		case cur == 0:
+			return LabelInstanceBit | label, lpgrestore.LabelSlotWritten
+		case cur == label:
+			return LabelInstanceBit | LabelColumnBit | label, lpgrestore.LabelSlotWritten
+		default:
+			return cur, lpgrestore.LabelSlotOccupied
+		}
+	}
+	switch col := LabelColumnValue(cur); {
+	case col == v:
+		return cur, lpgrestore.LabelSlotHeld
+	case cur == 0:
+		return v, lpgrestore.LabelSlotWritten
+	case col != 0:
+		return cur, lpgrestore.LabelSlotOccupied
+	case cur&LabelValueMask == v:
+		return cur | LabelColumnBit, lpgrestore.LabelSlotWritten
+	default:
+		return v, lpgrestore.LabelSlotDemoted
+	}
 }

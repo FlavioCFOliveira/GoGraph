@@ -478,11 +478,18 @@ func restoreEdgeHandleSlotsAny(g any, src graph.NodeID, recs []edgeHandleSlotRes
 //
 // Safe for concurrent use.
 func (g *Graph[N, W]) restoreEdgeHandleSlots(src graph.NodeID, recs []edgeHandleSlotRestore, countMixed bool) (missing, mixed int, err error) {
+	typed := false
 	for i := range recs {
 		for j := range recs[i].Props {
 			if err := CheckToken("property key", recs[i].Props[j].Key); err != nil {
 				return 0, 0, err
 			}
+		}
+		for _, name := range recs[i].Labels {
+			if err := CheckToken("relationship type", name); err != nil {
+				return 0, 0, err
+			}
+			typed = true
 		}
 	}
 	if len(recs) == 0 {
@@ -544,9 +551,65 @@ func (g *Graph[N, W]) restoreEdgeHandleSlots(src graph.NodeID, recs []edgeHandle
 			}
 			return b.block(), true
 		})
-		return adjErr(tx, err)
+		if err := adjErr(tx, err); err != nil || !typed {
+			return err
+		}
+		return g.restoreEdgeHandleTypes(src, recs, tx)
 	})
 	return missing, mixed, err
+}
+
+// restoreEdgeHandleTypes restores the relationship types of the edgehandles.bin
+// records recs, all of source src, inside tx (rmp #3305): each record's first
+// type goes into its slot's cell in ONE copy-on-write of src's label column for
+// the whole run, through the same cell rule as the labels.bin restore
+// ([lpgrestore.SetEdgeLabelSlotsIfFree]); a type the cell cannot take, a
+// record's further types, and the types of a record whose handle names no slot
+// go to the per-handle map, which is where every one of them went before.
+func (g *Graph[N, W]) restoreEdgeHandleTypes(src graph.NodeID, recs []edgeHandleSlotRestore, tx *writeCtx) error {
+	v := g.adj.LoadEntryView(src)
+	writes := make([]lpgrestore.LabelSlot, 0, len(recs))
+	owner := make([]int, 0, len(recs))
+	cursor := 0
+	toMap := func(r *edgeHandleSlotRestore, names []string) {
+		for _, name := range names {
+			g.addHandleTypeToMap(edgeKey{src: src, dst: r.Dst}, r.Handle, g.reg.intern(name), tx)
+		}
+	}
+	for i := range recs {
+		r := &recs[i]
+		if len(r.Labels) == 0 || r.Handle == 0 {
+			continue
+		}
+		var slot int
+		if cursor < len(v.Handles) && v.Handles[cursor] == r.Handle && v.Neighbours[cursor] == r.Dst {
+			slot = cursor
+		} else {
+			slot = viewSlotOfHandle(&v, r.Dst, r.Handle)
+		}
+		enc, fits := encodeSlotInstance(g.reg.intern(r.Labels[0]), false)
+		if slot < 0 || !fits {
+			toMap(r, r.Labels)
+			continue
+		}
+		cursor = slot + 1
+		writes = append(writes, lpgrestore.LabelSlot{Dst: r.Dst, Idx: slot, Value: enc})
+		owner = append(owner, i)
+		toMap(r, r.Labels[1:])
+	}
+	if len(writes) > 0 {
+		_, err := lpgrestore.SetEdgeLabelSlotsIfFree(g.adj, src, writes, tx.adjTx())
+		if adjErr(tx, err) != nil {
+			return tx.err()
+		}
+		for j := range writes {
+			if o := writes[j].Outcome; o == lpgrestore.LabelSlotOccupied || o == lpgrestore.LabelSlotSkipped {
+				r := &recs[owner[j]]
+				toMap(r, r.Labels[:1])
+			}
+		}
+	}
+	return tx.err()
 }
 
 // countMixedPairs returns the number of distinct destinations in neighbours

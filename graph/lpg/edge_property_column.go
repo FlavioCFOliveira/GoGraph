@@ -326,6 +326,9 @@ func (c *edgePropCols) GrowSlot(oldLen int) auxColumn {
 // other dynamic type is ignored and the new slot is left absent (defensive — it
 // cannot happen through the public API).
 func (c *edgePropCols) GrowSlotWithValue(oldLen int, payload any) auxColumn {
+	if ps, ok := payload.(*edgePropPayloads); ok && ps != nil {
+		return c.growSlotWithValues(oldLen, *ps)
+	}
 	p, ok := payload.(*edgePropPayload)
 	if !ok || p == nil {
 		// Defensive: an unexpected payload degrades to an absent grow rather than
@@ -389,6 +392,12 @@ func (c *edgePropCols) GrowSlotWithValue(oldLen int, payload any) auxColumn {
 // The signature matches adjlist's registered factory type exactly; payload must
 // be a *edgePropPayload.
 func newEdgePropColsAux(length int, payload any) auxColumn {
+	if ps, ok := payload.(*edgePropPayloads); ok && ps != nil {
+		if length < 1 {
+			length = 1
+		}
+		return (*edgePropCols)(nil).growSlotWithValues(length-1, *ps)
+	}
 	p, ok := payload.(*edgePropPayload)
 	if !ok || p == nil {
 		return nil // defensive: unreachable through the public API

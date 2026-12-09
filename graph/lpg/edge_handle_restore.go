@@ -79,7 +79,7 @@ func (g *Graph[N, W]) restoreEdgeHandle(srcID, dstID graph.NodeID, handle uint64
 	if len(labels) > 0 {
 		if err := g.direct(func(tx *writeCtx) error {
 			for _, name := range labels {
-				if err := g.setEdgeLabelByHandleIDRaw(srcID, dstID, handle, name, tx); err != nil {
+				if err := g.setEdgeLabelByHandleMode(srcID, dstID, handle, name, true, tx); err != nil {
 					return err
 				}
 			}

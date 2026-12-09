@@ -1114,6 +1114,15 @@ authoritative for *what such a slot is*, but the label column is what
 omitting it would leave every Cypher-created relationship's type absent
 from those answers after a restart.
 
+Since rmp #3305 the slot's 4-byte label cell also holds the relationship's
+first by-handle type in memory, marked by its high bits, so the per-handle
+type map no longer needs an entry for it. `labels.bin` records only the cell's
+**column half** — exactly the value the column held before — so its layout and
+its bytes are unchanged, and the by-handle type is still written to and read
+from `edgehandles.bin`. Loading any snapshot puts the first type of each
+`edgehandles.bin` record back into its slot's cell; that is the whole migration
+of a store written before rmp #3305.
+
 #### Reading a version-1 file
 
 Format version 1 had no `slot` field and keyed an edge record by
@@ -1312,13 +1321,21 @@ bytes as written, that is the compressed form.
 | Offset | Field         | Type                                                   |
 |--------|---------------|--------------------------------------------------------|
 | 0      | magic         | uint32 LE = `0x44484553` (`'SEHD'`)                    |
-| 4      | formatVersion | uint32 LE (currently 4)                                |
-| 8      | payloadLen    | uint64 LE, the decompressed payload length in bytes    |
-| 16     | payload       | one zstd frame (RFC 8878) holding payloadLen bytes     |
+| 4      | formatVersion | uint32 LE (currently 5)                                |
+| 8      | payload       | one zstd frame (RFC 8878), streamed                    |
 
-The decompressed version-3 payload (rmp #3153) is a `uint64` LE record count
-followed by **row groups**. Integers inside a group are uvarints; a string is a
-uvarint length and its bytes.
+The decompressed version-5 payload (rmp #3305) is the **row groups**, then an
+end marker (uvarint `0`, where a group would start with its record count), then
+the `uint64` LE record count, which must equal the records the groups held.
+Nothing in the file is sized before the body is written, so the writer streams
+each group into the frame as the walk completes it and never holds the body.
+Integers inside a group are uvarints; a string is a uvarint length and its
+bytes.
+
+Versions 3 and 4 hold the same groups behind an 8-byte `payloadLen` field at
+offset 8 (the decompressed payload length, also the zstd frame content size),
+with the record count at the start of the payload and no end marker; version 4
+may hold the point kind, version 3 not. Both are still read.
 
 | Group field | Content |
 |-------------|---------|
@@ -1351,11 +1368,14 @@ The writer encodes each key column with the smallest encoding that applies
 holds no global tables and no second copy of the body.
 
 The readers bound every group before producing a record from it: `n` at most
-the records left; `groupLen` at most 64 MiB unless the group holds one record;
+the records left (versions 3 and 4) or at most 65,536 (version 5);
+`groupLen` at most 64 MiB unless the group holds one record;
 at most 16 Mi property values; every table index, set length (≤ 1 Mi), string
 length (≤ 1 MiB), value length (≤ 1 GiB), dictionary index and run checked
-against its table or block; every block consumed exactly; and a `recordCount`
-that the payload cannot hold at 5 bytes per record refused. A CONST or
+against its table or block; every block consumed exactly; a version-3 or
+version-4 `recordCount` that the payload cannot hold at 5 bytes per record
+refused; and a version-5 payload that ends before its end marker, whose count
+disagrees with its groups, or that holds a byte after the count refused. A CONST or
 dictionary scalar is decoded once and shared by the relationships that hold it;
 a `Bytes` or `List` value is decoded per relationship. A group's bytes are read
 as they arrive, so a declared length allocates no more than the data present.

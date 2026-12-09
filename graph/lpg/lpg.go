@@ -710,6 +710,10 @@ type Graph[N comparable, W any] struct {
 	// per-source slot restore (edge_handle_slot.go), and the fused
 	// property-carrying append. See [Graph.AnyEdgeHandlePropertyEverWritten].
 	anyHandleProp atomic.Bool
+	// handleTypeMapUsed latches, never to be cleared, before the first write
+	// to the per-handle relationship-type map ([Graph.handleTypesInMap],
+	// rmp #3305).
+	handleTypeMapUsed atomic.Bool
 
 	// tombstones records NodeIDs that have been removed by RemoveNode.
 	// The underlying Mapper cannot release the index slot (NodeID stability
@@ -2202,7 +2206,14 @@ func encodeSlotLabel(lid LabelID) uint32 { return EncodeSlotLabel(lid) }
 
 // decodeSlotLabel is the inverse of [encodeSlotLabel]. The second return is
 // false for the 0 ("no label") sentinel.
+//
+// It decodes the COLUMN half of a cell (rmp #3305): a cell that carries only the
+// slot's instance type ([adjlist.LabelInstanceBit] without
+// [adjlist.LabelColumnBit]) has no column label, so every column reader — the
+// pair unions, the overflow precedence, labels.bin — sees what it saw when the
+// instance type lived in the per-handle map.
 func decodeSlotLabel(v uint32) (LabelID, bool) {
+	v = adjlist.LabelColumnValue(v)
 	if v == 0 {
 		return 0, false
 	}
@@ -2889,7 +2900,11 @@ func (g *Graph[N, W]) addEdgeInfo(src, dst N, w W, tx *writeCtx) error {
 // direct write refused it ([Graph.direct]) appends under the identity its first
 // attempt took, so concurrent appenders still leave the handle sequence
 // contiguous.
-func (g *Graph[N, W]) appendEdgeInfo(src, dst N, w W, relType uint32, payload *edgePropPayload, h *uint64, tx *writeCtx) (uint64, error) {
+//
+// payload is the new slot's aux payload: nil, a *edgePropPayload or a
+// *edgePropPayloads (rmp #3306). A caller passes a nil interface, never a
+// typed nil pointer.
+func (g *Graph[N, W]) appendEdgeInfo(src, dst N, w W, relType uint32, payload any, h *uint64, tx *writeCtx) (uint64, error) {
 	// An endpoint that already exists is CLAIMED before the adjacency mutation —
 	// tested and stamped in one step ([adjVersions.claimAppend]) — so a doomed
 	// transaction appends nothing, a refused append consumes no identity and
@@ -2947,11 +2962,7 @@ func (g *Graph[N, W]) appendEdgeInfo(src, dst N, w W, relType uint32, payload *e
 		*h = g.nextEdgeHandle()
 	}
 	handle := *h
-	var aux any
-	if payload != nil {
-		aux = payload
-	}
-	if err := g.adj.Writer(tx.adjTx()).AppendEdge(src, dst, w, handle, relType, relType != 0, aux); err != nil {
+	if err := g.adj.Writer(tx.adjTx()).AppendEdge(src, dst, w, handle, relType, relType != 0, payload); err != nil {
 		return 0, adjErr(tx, err)
 	}
 	// An endpoint this append CREATED is stamped AFTER the insert, because its id
@@ -3000,11 +3011,13 @@ func (g *Graph[N, W]) appendEdgeInfo(src, dst N, w W, relType uint32, payload *e
 			}
 		}
 	}
-	if relType != 0 {
+	if col := adjlist.LabelColumnValue(relType); col != 0 {
 		// The coarse src-keyed edge-label index, exactly as [Graph.SetEdgeLabel]
-		// updates it, so index-driven candidate enumeration is unaffected.
+		// updates it, so index-driven candidate enumeration is unaffected. An
+		// instance type alone (rmp #3305) is not a column label and, as with
+		// [Graph.SetEdgeLabelByHandle], is not indexed.
 		if srcID, ok := g.adj.Mapper().Lookup(src); ok {
-			g.edgeIdx.Add(relType-1, srcID)
+			g.edgeIdx.Add(col-1, srcID)
 		}
 	}
 	defer g.reclaimAfterDirectWrite(tx)
@@ -3334,7 +3347,7 @@ func (g *Graph[N, W]) removeArcInfo(src, dst N, handle uint64, tx *writeCtx) boo
 		// The removed instance's per-handle labels and properties. Sibling
 		// handles are untouched. Through the transaction-carrying form: the
 		// exported one would open a transaction of its own (rmp #2320).
-		g.removeEdgeInstanceByHandleRaw(srcID, dstID, handle, tx)
+		g.removeEdgeInstanceByHandleRaw(srcID, dstID, handle, true, tx)
 	}
 	if last {
 		g.clearPairSides(k, tx)
@@ -4761,10 +4774,20 @@ func (g *Graph[N, W]) OutDegreeByTypeBoundedByIDAsOf(srcID graph.NodeID, relType
 // overflow — is resolved at the reader's own instant rather than at the
 // writer's.
 func (g *Graph[N, W]) slotCarriesTypeAsOf(srcID, dst graph.NodeID, handle uint64, lbl, want uint32, relType LabelID, snap *Snapshot) bool {
-	if has, known := g.edgeHandleHasLabelAsOf(srcID, dst, handle, relType, snap); known {
+	// A cell carrying the slot's instance type is a record (rmp #3305): the
+	// record is authoritative, so the column and the overflow are not read.
+	if il, ok := slotInstance(lbl); ok {
+		if il == relType {
+			return true
+		}
+		has, _ := g.handleMapHasLabelAsOf(srcID, dst, handle, relType, snap)
 		return has
 	}
-	if lbl == want {
+	// The cell carries no instance type, so only the map can hold a record.
+	if has, known := g.handleMapHasLabelAsOf(srcID, dst, handle, relType, snap); known {
+		return has
+	}
+	if adjlist.LabelColumnValue(lbl) == want {
 		return true
 	}
 	return g.pairOverflowHasTypeAsOf(srcID, dst, relType, snap)
@@ -5981,11 +6004,8 @@ func (g *Graph[N, W]) columnTypedSlots(srcID, dstID graph.NodeID, lid LabelID, e
 			}
 			continue
 		}
-		var cur uint32
-		if i < len(labs) {
-			cur = labs[i]
-		}
-		switch cur {
+		// A slot with no record has no instance bit, so its cell is its column.
+		switch slotLabelAt(labs, i) {
 		case 0:
 			free = append(free, i)
 		case enc:

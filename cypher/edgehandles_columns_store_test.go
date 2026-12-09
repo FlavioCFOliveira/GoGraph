@@ -1,12 +1,13 @@
 package cypher_test
 
-// edgehandles_columns_store_test.go — edgehandles.bin format versions 3 and 4,
+// edgehandles_columns_store_test.go — edgehandles.bin format versions 3 to 5,
 // the column-encoded relationship records (rmp #3153; version 4, rmp #2048, adds
-// PropPoint), end to end through store.Open and Cypher: a store restored from a
-// version-4 snapshot, from the same snapshot re-stamped as version 3, and from
-// the same snapshot rewritten in the row layout of version 2 (the layout every
-// earlier release wrote), reads back through Cypher exactly what the live store
-// held before the checkpoint, for three relationship shapes.
+// PropPoint; version 5, rmp #3305, streams them), end to end through store.Open
+// and Cypher: a store restored from a version-5 snapshot, from the same snapshot
+// rewritten in the version-4 and version-3 layout, and from the same snapshot
+// rewritten in the row layout of version 2 (the layout every earlier release
+// wrote), reads back through Cypher exactly what the live store held before the
+// checkpoint, for three relationship shapes.
 //
 // Layer: short.
 
@@ -136,13 +137,15 @@ func TestEdgeHandlesV3_CypherRestoreEquivalence(t *testing.T) {
 			}
 			s.checkpoint(t, dir)
 			s.close(t)
-			// Version 4 (rmp #2048) is the version-3 column layout plus PropPoint.
-			if v := fileVersion(t, dir, snapshot.EdgeHandlesFile); v != 4 {
-				t.Fatalf("edgehandles.bin is version %d, want 4", v)
+			// Version 5 (rmp #3305) is the version-4 column layout, streamed.
+			if v := fileVersion(t, dir, snapshot.EdgeHandlesFile); v != 5 {
+				t.Fatalf("edgehandles.bin is version %d, want 5", v)
 			}
 
-			for _, layout := range []string{"v4", "v3", "v2"} {
+			for _, layout := range []string{"v5", "v4", "v3", "v2"} {
 				switch layout {
+				case "v4":
+					rewriteEdgeHandlesColumnar(t, dir, 4)
 				case "v3":
 					setFileVersion(t, dir, snapshot.EdgeHandlesFile, 3)
 				case "v2":
@@ -274,6 +277,75 @@ func rewriteEdgeHandlesAsV2(t *testing.T, dir string) {
 	}
 	out := le32(le32(nil, binary.LittleEndian.Uint32(data[0:4])), 2)
 	out = le64(out, uint64(len(p)))
+	out = append(out, frame...)
+	if err := os.WriteFile(path, out, 0o600); err != nil { //nolint:gosec // G703: a test-owned path under t.TempDir()
+		t.Fatal(err)
+	}
+	mPath := filepath.Join(filepath.Dir(path), "manifest.json")
+	m, err := snapshot.ReadManifestFile(mPath)
+	if err != nil {
+		t.Fatalf("manifest: %v", err)
+	}
+	for i := range m.Files {
+		if m.Files[i].Name == snapshot.EdgeHandlesFile {
+			m.Files[i].CRC32C = crc32.Checksum(out, crc32.MakeTable(crc32.Castagnoli))
+			m.Files[i].Size = int64(len(out))
+		}
+	}
+	f, err := os.OpenFile(mPath, os.O_WRONLY|os.O_TRUNC, 0o600) //nolint:gosec // test-owned path
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := snapshot.WriteManifest(f, m); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// rewriteEdgeHandlesColumnar rewrites the version-5 edgehandles.bin of the
+// snapshot under dir in the column layout of versions 3 and 4 — the same row
+// groups behind a declared payload length, with the record count leading the
+// payload and no end marker — stamped with version, and re-stamps its manifest
+// entry (rmp #3305).
+func rewriteEdgeHandlesColumnar(t *testing.T, dir string, version uint32) {
+	t.Helper()
+	path := findFile(t, dir, snapshot.EdgeHandlesFile)
+	if path == "" {
+		t.Fatalf("no %s under %s", snapshot.EdgeHandlesFile, dir)
+	}
+	data, err := os.ReadFile(path) //nolint:gosec // test-owned path
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v := binary.LittleEndian.Uint32(data[4:8]); v != 5 {
+		t.Fatalf("edgehandles.bin is version %d, want 5", v)
+	}
+	dec, err := zstd.NewReader(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p5, err := dec.DecodeAll(data[8:], nil)
+	dec.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p5) < 9 || p5[len(p5)-9] != 0 {
+		t.Fatal("version-5 payload does not end with the end marker and count")
+	}
+	p := append(append([]byte(nil), p5[len(p5)-8:]...), p5[:len(p5)-9]...)
+	enc, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedFastest), zstd.WithEncoderConcurrency(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	frame := enc.EncodeAll(p, nil)
+	if err := enc.Close(); err != nil {
+		t.Fatal(err)
+	}
+	out := binary.LittleEndian.AppendUint32(nil, binary.LittleEndian.Uint32(data[0:4]))
+	out = binary.LittleEndian.AppendUint32(out, version)
+	out = binary.LittleEndian.AppendUint64(out, uint64(len(p)))
 	out = append(out, frame...)
 	if err := os.WriteFile(path, out, 0o600); err != nil { //nolint:gosec // G703: a test-owned path under t.TempDir()
 		t.Fatal(err)

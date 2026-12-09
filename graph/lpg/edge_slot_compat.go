@@ -96,7 +96,7 @@ func (g *Graph[N, W]) replayEdgeLabelByHandle(srcID, dstID graph.NodeID, handle 
 		return err
 	}
 	return g.direct(func(tx *writeCtx) error {
-		return g.setEdgeLabelByHandleRaw(srcID, dstID, handle, name, tx)
+		return g.setEdgeLabelByHandleMode(srcID, dstID, handle, name, true, tx)
 	})
 }
 
@@ -108,7 +108,7 @@ func (g *Graph[N, W]) replayEdgeLabelByHandle(srcID, dstID graph.NodeID, handle 
 // Safe for concurrent use.
 func (g *Graph[N, W]) replayRemoveEdgeInstanceByHandle(srcID, dstID graph.NodeID, handle uint64) error {
 	return g.direct(func(tx *writeCtx) error {
-		g.removeEdgeInstanceByHandleRaw(srcID, dstID, handle, tx)
+		g.removeEdgeInstanceByHandleRaw(srcID, dstID, handle, false, tx)
 		return nil
 	})
 }

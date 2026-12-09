@@ -484,6 +484,12 @@ type adjEntry[W any] struct {
 	weights    []W
 	handles    []uint64 // nil unless AddEdgeH supplied a handle; parallel to neighbours when set
 	labels     []uint32 // nil unless SetEdgeLabelSlot set one; parallel to neighbours when set; 0 == no label
+	// hidx caches this entry's handle-to-slot index ([EntryView.SlotOfHandle]),
+	// built on the first by-handle lookup of an entry of at least
+	// [handleIndexMinDegree] slots. The entry's columns are immutable once
+	// published, so the index never goes stale; it is atomic only because two
+	// readers may build it at once (rmp #3305).
+	hidx atomic.Pointer[entryHandleIndex]
 }
 
 // AuxColumn is an opaque, immutable per-entry side column the higher layer
@@ -2304,14 +2310,16 @@ func (a *AdjList[N, W]) clearEdgeLabelSlotsValueTx(src, dst graph.NodeID, v uint
 	var newL []uint32
 	cleared := 0
 	for i, n := range current.neighbours {
-		if n != dst || i >= len(current.labels) || current.labels[i] != v {
+		if n != dst || i >= len(current.labels) || LabelColumnValue(current.labels[i]) != v {
 			continue
 		}
 		if newL == nil {
 			newL = make([]uint32, len(current.labels))
 			copy(newL, current.labels)
 		}
-		newL[i] = 0
+		// Only the column half is cleared: a slot that also carries its
+		// instance type keeps it (rmp #3305).
+		newL[i] = labelClearColumn(current.labels[i])
 		cleared++
 	}
 	if newL == nil {
