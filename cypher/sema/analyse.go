@@ -1645,8 +1645,10 @@ func (a *analyser) checkExpr(e ast.Expression) {
 		a.checkExpr(v.To)
 
 	case *ast.ReduceExpr:
-		// Source and init are evaluated in the outer scope.
+		// Source and init are evaluated in the outer scope. The source must
+		// be a List (rmp #3325).
 		a.checkExpr(v.Init)
+		a.checkListSource(v.Source)
 		a.checkExpr(v.Source)
 		// AccVar and ElemVar are local to the reduce body.
 		inner := a.scope.Child()
@@ -1662,7 +1664,10 @@ func (a *analyser) checkExpr(e ast.Expression) {
 		a.scope = saved
 
 	case *ast.ListComprehension:
-		// Source is evaluated in the outer scope.
+		// Source is evaluated in the outer scope. It must be a List (list
+		// comprehension, quantifiers, legacy reduce): a source statically
+		// known not to be one is InvalidArgumentType (rmp #3325).
+		a.checkListSource(v.Source)
 		a.checkExpr(v.Source)
 		// The loop variable is local to the comprehension.
 		inner := a.scope.Child()
@@ -1840,6 +1845,37 @@ func nonBooleanLiteralKind(e ast.Expression) (string, bool) {
 		return "Map", true
 	}
 	return "", false
+}
+
+// checkListSource reports InvalidArgumentType when src, the source of a list
+// comprehension, a quantifier (all/any/none/single) or reduce, is statically
+// known not to be a List: a non-list literal (see [nonListLiteralKind]) or a
+// variable whose scope type is a node, a relationship, a path, a scalar or a
+// map. A variable-length relationship variable ([relListType]) holds a List
+// and is accepted. Null, parameters and every expression of unknown type are
+// left to the runtime check in cypher/expr, which raises a TypeError.
+//
+// openCypher has no TCK scenario for this source; the rule mirrors List5 [42]
+// (a non-list right operand of IN is InvalidArgumentType at compile time) and
+// Neo4j's front end (SemanticExpressionCheck.FilteringExpressions expects
+// CTList(CTAny) for the source) (rmp #3325).
+func (a *analyser) checkListSource(src ast.Expression) {
+	if kind, bad := nonListLiteralKind(src); bad {
+		a.error(nonListSourceError(kind+" literal", positionOf(src)))
+		return
+	}
+	v, ok := src.(*ast.Variable)
+	if !ok {
+		return
+	}
+	sym, ok := a.scope.Lookup(v.Name)
+	if !ok {
+		return
+	}
+	switch sym.Type {
+	case "node", "relationship", "path", "scalar", "map":
+		a.error(nonListSourceError(sym.Type+" variable", v.Pos))
+	}
 }
 
 // nonListLiteralKind classifies e as a literal expression of a known

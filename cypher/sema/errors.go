@@ -203,6 +203,18 @@ func invalidBooleanOperandError(op, gotKind string, pos ast.Position) *ScopeErro
 	}
 }
 
+// nonListSourceError constructs a KindInvalidArgumentType ScopeError for the
+// source of a list comprehension, quantifier or reduce that is statically
+// known not to be a List; got describes it (e.g. "Integer literal",
+// "node variable") (rmp #3325).
+func nonListSourceError(got string, pos ast.Position) *ScopeError {
+	return &ScopeError{
+		Kind:    KindInvalidArgumentType,
+		Pos:     pos,
+		Message: "the iteration source of a list comprehension, quantifier or reduce must be a List, got " + got,
+	}
+}
+
 // emptyTypeOrLabelError constructs a ScopeError for an empty relationship-type
 // or node-label name (the empty backtick identifier “). openCypher's property-
 // graph data model has no empty type or label, so such a pattern predicate is

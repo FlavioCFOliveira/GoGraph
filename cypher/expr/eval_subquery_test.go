@@ -6,6 +6,7 @@ package expr
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
@@ -242,8 +243,8 @@ func TestEvalReduce_NullSource(t *testing.T) {
 	}
 }
 
-// TestEvalReduce_NonListSource passes a string as the list source; reduce
-// returns the accumulator unchanged because the source is not a ListValue.
+// TestEvalReduce_NonListSource passes a string as the list source; a String is
+// not a List, so reduce raises an InvalidArgumentType TypeError (rmp #3325).
 func TestEvalReduce_NonListSource(t *testing.T) {
 	t.Parallel()
 	pos := ast.Position{}
@@ -254,11 +255,11 @@ func TestEvalReduce_NonListSource(t *testing.T) {
 		Source:   &ast.StringLiteral{Pos: pos, Value: "not a list"},
 	}
 	got, err := evalReduce(init, lc, RowContext{}, nil, nil, nopReg{})
-	if err != nil {
-		t.Fatalf("evalReduce non-list: %v", err)
+	if err == nil {
+		t.Fatalf("evalReduce non-list: got %v, want an InvalidArgumentType error", got)
 	}
-	if got != IntegerValue(3) {
-		t.Errorf("got %v want 3", got)
+	if !strings.Contains(err.Error(), "InvalidArgumentType:") {
+		t.Errorf("evalReduce non-list: error %q lacks the InvalidArgumentType prefix", err)
 	}
 }
 

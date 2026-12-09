@@ -1840,7 +1840,7 @@ func evalQuantifier(name string, lc *ast.ListComprehension, row RowContext, st *
 	}
 	list, ok := src.(ListValue)
 	if !ok {
-		return Null, nil
+		return nil, nonListSourceError(name+"()", src)
 	}
 
 	counts, err := countQuantifierMatches(lc, list, row, st, params, reg)
@@ -1966,7 +1966,7 @@ func evalReduceExpr(n *ast.ReduceExpr, row RowContext, st *evalCallState, params
 	}
 	list, ok := src.(ListValue)
 	if !ok {
-		return acc, nil
+		return nil, nonListSourceError("reduce()", src)
 	}
 	// ctx comes from the evaluation state; on the bare Eval path it is
 	// context.Background() and the per-stride cancellation check never fires.
@@ -2018,7 +2018,7 @@ func evalReduce(initExpr ast.Expression, lc *ast.ListComprehension, row RowConte
 	}
 	list, ok := src.(ListValue)
 	if !ok {
-		return acc, nil
+		return nil, nonListSourceError("reduce()", src)
 	}
 	if lc.Projection == nil {
 		return acc, nil

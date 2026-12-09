@@ -13,10 +13,14 @@ package expr
 // NULL propagation:
 //   - Slicing: if the source list is NULL, return NULL. NULL bounds are treated
 //     as absent (start-of-list or end-of-list respectively).
-//   - Comprehension: if the source is NULL, return an empty list (openCypher
-//     semantics: iterating over NULL yields no rows).
+//   - Comprehension: if the source is NULL, return NULL (rmp #3324); any other
+//     non-list source is an InvalidArgumentType TypeError (rmp #3325).
 
-import "github.com/FlavioCFOliveira/GoGraph/cypher/ast"
+import (
+	"fmt"
+
+	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
+)
 
 // evalSlice evaluates a [ast.SliceExpr]: expr[from..to].
 //
@@ -109,6 +113,8 @@ func resolveIndex(idx, length int) int {
 // itself is the output. A NULL source yields NULL (null in, null out), so
 // `[x IN nodes(p) | x]` over the null path of an unmatched OPTIONAL MATCH is
 // NULL, as `nodes(null)` is (openCypher TCK Path1 [1], Path2 [3]; rmp #3324).
+// Any other non-list source is an InvalidArgumentType TypeError
+// ([nonListSourceError]; rmp #3325).
 func evalListComprehension(n *ast.ListComprehension, row RowContext, st *evalCallState, params map[string]Value, reg FunctionRegistry) (Value, error) {
 	src, err := evalExpr(n.Source, row, st, params, reg)
 	if err != nil {
@@ -119,7 +125,7 @@ func evalListComprehension(n *ast.ListComprehension, row RowContext, st *evalCal
 	}
 	list, ok := src.(ListValue)
 	if !ok {
-		return ListValue{}, nil
+		return nil, nonListSourceError("list comprehension", src)
 	}
 
 	// ctx is the (possibly cancellable) context the evaluation state carries;
@@ -167,4 +173,16 @@ func evalListComprehension(n *ast.ListComprehension, row RowContext, st *evalCal
 		}
 	}
 	return result, nil
+}
+
+// nonListSourceError is the runtime TypeError raised when the iteration source
+// of a list comprehension, a quantifier (all/any/none/single) or reduce
+// evaluates to a non-null value that is not a List. A String, a Map, a Node, a
+// Relationship and a Path are not Lists in openCypher, so none of them is
+// iterated. The "InvalidArgumentType:" prefix maps the error to the openCypher
+// TypeError taxonomy, as for indexing a non-list (TCK List1 [6]). A source
+// statically known not to be a List is rejected earlier, at compile time, by
+// cypher/sema (rmp #3325).
+func nonListSourceError(construct string, src Value) error {
+	return &EvalError{Msg: fmt.Sprintf("InvalidArgumentType: the iteration source of %s must be a List, got %s", construct, src.Kind())}
 }
