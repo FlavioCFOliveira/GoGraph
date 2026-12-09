@@ -1,8 +1,10 @@
 package lpg
 
 import (
+	"cmp"
 	"encoding/binary"
 	"math"
+	"slices"
 	"unsafe"
 )
 
@@ -13,8 +15,11 @@ import (
 // Node properties were originally a nested map[graph.NodeID]map[PropertyKeyID]
 // PropertyValue. Sprint 207 (#1587) replaced the INNER map with a small
 // unsorted slice of (key, value) pairs, which removed a ~300 B Go map per node.
-// Sprint 339 (#2408) replaced that slice with the byte stream below, which is
-// what this file now documents; the pair-slice tier is gone.
+// Sprint 339 (#2408) replaced that slice with the byte stream below. Sprint 380
+// (#3302) extended the stream to temporals and lists and removed its 8-record
+// limit, adding a sorted offset index for wide bags: on the Portal BASE dataset
+// 30 % of nodes carry 9–27 properties and most carry a Date, and every one of
+// them used to fall back to a Go map of boxed values (~595 B per node).
 //
 // # Motivation for the byte stream
 //
@@ -42,22 +47,57 @@ import (
 // this project, in BenchmarkPropBagRepresentation: 96.11 -> 40.00 B for one
 // string property and 224.0 -> 56.00 B for three properties.
 //
+// The record types, by type nibble:
+//
+//	PropString   payload width = length width; length; the bytes
+//	PropInt64    payload width = value width; the zig-zag value
+//	PropFloat64  the IEEE-754 bits, 8 bytes
+//	PropBool     the value rides in the payload width; no payload
+//	PropTemporal payload width = length width; length; [Temporal.AppendBinary]
+//	PropList     payload width = length width; byte length; the elements, each
+//	             encoded as a record under key 0
+//	bagTypeDate  (0xA) a [TemporalDate]: payload width = value width; zig-zag days.
+//	             A Date is the commonest temporal and needs 2–3 bytes this way
+//	             against the 9 of its general encoding.
+//
+// A record's end is computable from its header alone (the length field of the
+// variable-shaped types), which is what lets [bagKeyAt] skip a record without
+// decoding it.
+//
 // What was NOT taken: Memgraph sorts its records by property id and relies on
 // that for a merge-style rewrite. Here the records are unsorted, because
 // iteration order is not observable — the public accessors return a
-// map[string]PropertyValue and the snapshot serializer emits self-describing
-// records whose on-disk order never depended on bag order — and an unsorted
-// stream makes an append O(1) in the number of properties.
+// map[string]PropertyValue and the snapshot serializer sorts each node's
+// records by key before writing them — and an unsorted stream makes an append
+// a copy plus one record.
+//
+// # The offset index of a wide bag
+//
+// A bag of at most bagLinearMax records is the bare record stream, searched
+// linearly: at that width a scan is as fast as a binary search (measured in rmp
+// #3302: 18.0 ns against 19.0 ns per hit at 8 records). A wider bag prefixes
+// the records with an index of their offsets sorted by key, searched by
+// binary search, which keeps a 27-record lookup at ~25 ns where the linear
+// scan costs ~47 ns (hit) and ~71 ns (miss):
+//
+//	header byte: 0bTTTT_CCOO — bagTypeIndex, 2-bit count width, 2-bit offset width
+//	count        the record count, in the count width
+//	offsets      count offsets in the offset width, sorted by the record's key,
+//	             each relative to the first record
+//	records      the record stream
+//
+// The header's type nibble (0xE) is one no record uses, so a reader tells the two
+// layouts apart from the first byte.
 //
 // # Tiers
 //
-//	stream — the byte encoding, for the four SCALAR kinds (PropString,
-//	         PropInt64, PropFloat64, PropBool). This is the overwhelmingly
-//	         common case and the one the audit measured.
+//	stream — the byte encoding above, for every value [bagEncodable] accepts:
+//	         the four scalar kinds, every valid [Temporal], and lists of such
+//	         values. This is the overwhelmingly common case.
 //	map    — a promoted map[PropertyKeyID]PropertyValue. Reached when a set
-//	         would store a kind the stream does not model (PropTime, PropBytes,
-//	         PropList, all of which are variable-shaped or hold references), or
-//	         would grow the bag past smallBagMax records. Promotion is ONE-WAY,
+//	         would store a value the stream does not model (PropTime, PropBytes,
+//	         PropPoint, an invalid Temporal, or a list holding one of them), or
+//	         would grow the bag past bagStreamMax records. Promotion is ONE-WAY,
 //	         mirroring [index.NodeSet] and the tiers that preceded this one.
 //
 // # The immutability invariant, and why it lets reads avoid a copy
@@ -86,16 +126,23 @@ import (
 // read only under the matching read lock, and — because it is held by value —
 // every mutation must be written back into the shard map under that same lock.
 
-// smallBagMax is the largest number of records the byte-stream tier holds
-// before a propBag promotes to a map. It matches the [index.NodeSet] small-set
-// threshold. Beyond it a linear scan of the stream stops being competitive with
-// a map probe, and a property-heavy node is better served by O(1) lookup than
-// by the stream's compactness.
-const smallBagMax = 8
+// bagLinearMax is the largest number of records a bag holds as the bare
+// stream, searched linearly. A wider bag carries the sorted offset index. At 8
+// records the measured linear hit (18.0 ns) and index hit (19.0 ns) are level;
+// from 12 records on the index wins and the gap widens with the width.
+const bagLinearMax = 8
+
+// bagStreamMax is the largest number of records the stream tier holds before a
+// bag promotes to a map. Every stream mutation rewrites the whole buffer, so
+// building a bag property by property costs O(n²) bytes copied; the cap bounds
+// that for a node with an unusually large property set, where a map's O(1)
+// write is worth its memory. Real nodes stay far below it (Portal BASE: at most
+// 27 properties).
+const bagStreamMax = 128
 
 // Metadata-byte layout, mirroring the scheme described above.
 const (
-	bagMaskType    = 0xf0 // 4 bits: the PropertyKind
+	bagMaskType    = 0xf0 // 4 bits: the record type
 	bagMaskIDSize  = 0x0c // 2 bits: 1/2/4/8-byte property id
 	bagMaskPaySize = 0x03 // 2 bits: payload width, or the value itself for a bool
 	bagShiftType   = 4
@@ -104,6 +151,34 @@ const (
 	// bagBoolTrue is the payload-width value a true boolean carries. False is
 	// 0. No payload bytes follow either.
 	bagBoolTrue = 0x03
+
+	// bagTypeDate is the type nibble of a compact [TemporalDate] record. It is
+	// PropInt64 with the high bit set, so the record scanners switch on the low
+	// three bits (bagShapeMask) and find a Date in the integer arm: the switch
+	// keeps the four arms it had before dates were streamed, which measured
+	// ~3 % faster per narrow lookup than a fifth arm (rmp #3302).
+	bagTypeDate = 0x8 | byte(PropInt64)
+	// bagTypeIndex is the type nibble of a wide bag's index header. No record
+	// scanner ever reads it.
+	bagTypeIndex = 0xe
+
+	// bagShapeMask selects the low three bits of a type nibble: the record's
+	// shape. String (1), Temporal (8 -> 0) and List (7) share the
+	// length-prefixed shape; Int64 and Date share the width-selected one.
+	bagShapeMask = 0x7
+)
+
+// The streamed kinds' type nibbles must keep the shapes bagShapeMask assumes,
+// and stay clear of bagTypeDate and bagTypeIndex. Each line fails to compile
+// when that stops being true.
+var (
+	_ [0]struct{} = [byte(PropString)&bagShapeMask ^ byte(PropString)]struct{}{}
+	_ [0]struct{} = [byte(PropInt64)&bagShapeMask ^ 2]struct{}{}
+	_ [0]struct{} = [byte(PropFloat64)&bagShapeMask ^ 3]struct{}{}
+	_ [0]struct{} = [byte(PropBool)&bagShapeMask ^ 4]struct{}{}
+	_ [0]struct{} = [byte(PropList)&bagShapeMask ^ 7]struct{}{}
+	_ [0]struct{} = [byte(PropTemporal) & bagShapeMask]struct{}{}
+	_ [0]struct{} = [bagTypeDate&bagShapeMask ^ 2]struct{}{}
 )
 
 // bagWidth returns the narrowest of 1/2/4/8 bytes that holds v, with its 2-bit
@@ -129,6 +204,20 @@ func bagPutUint(dst []byte, v uint64, n int) []byte {
 	var tmp [8]byte
 	binary.LittleEndian.PutUint64(tmp[:], v)
 	return append(dst, tmp[:n]...)
+}
+
+// bagPutUintAt writes the low n bytes of v, little-endian, at dst[off:].
+func bagPutUintAt(dst []byte, off int, v uint64, n int) {
+	switch n {
+	case 1:
+		dst[off] = byte(v)
+	case 2:
+		binary.LittleEndian.PutUint16(dst[off:], uint16(v))
+	case 4:
+		binary.LittleEndian.PutUint32(dst[off:], uint32(v))
+	default:
+		binary.LittleEndian.PutUint64(dst[off:], v)
+	}
 }
 
 // bagUint reads an n-byte little-endian unsigned integer at off.
@@ -161,18 +250,52 @@ func bagUint(buf []byte, off, n int) uint64 {
 	return binary.LittleEndian.Uint64(tmp[:])
 }
 
-// bagStreamable reports whether kind is one the byte stream models. Every other
-// kind forces promotion to the map tier.
-func bagStreamable(kind PropertyKind) bool {
-	switch kind {
+// bagEncodable reports whether the stream models val: the four scalar kinds, a
+// [Temporal] that is [Temporal.Valid], and a list whose every element is itself
+// encodable. Every other value forces promotion to the map tier.
+func bagEncodable(val PropertyValue) bool {
+	switch val.kind {
 	case PropString, PropInt64, PropFloat64, PropBool:
+		return true
+	case PropTemporal:
+		t, ok := val.v.(Temporal)
+		return ok && t.Valid()
+	case PropList:
+		elems, ok := val.v.([]PropertyValue)
+		if !ok {
+			return false
+		}
+		for i := range elems {
+			if !bagEncodable(elems[i]) {
+				return false
+			}
+		}
 		return true
 	}
 	return false
 }
 
+// bagTemporalLen returns the length of t's [Temporal.AppendBinary] encoding.
+// t must be valid.
+func bagTemporalLen(t Temporal) int {
+	n := temporalFixedLen(t.Kind)
+	if t.Kind == TemporalDateTime {
+		n += len(t.Zone)
+	}
+	return n
+}
+
+// bagListLen returns the byte length of the element records of a list.
+func bagListLen(elems []PropertyValue) int {
+	n := 0
+	for i := range elems {
+		n += bagEncodedLen(0, elems[i])
+	}
+	return n
+}
+
 // bagEncodedLen returns the exact number of bytes the record for (key, val)
-// occupies. The caller must have checked bagStreamable(val.Kind()).
+// occupies. The caller must have checked bagEncodable(val).
 func bagEncodedLen(key PropertyKeyID, val PropertyValue) int {
 	idN, _ := bagWidth(uint64(key))
 	switch val.Kind() {
@@ -184,10 +307,24 @@ func bagEncodedLen(key PropertyKeyID, val PropertyValue) int {
 		return 1 + idN + vN
 	case PropFloat64:
 		return 1 + idN + 8
-	default: // PropString
+	case PropString:
 		sv, _ := val.String()
 		lN, _ := bagWidth(uint64(len(sv)))
 		return 1 + idN + lN + len(sv)
+	case PropTemporal:
+		t, _ := val.v.(Temporal)
+		if t.Kind == TemporalDate {
+			vN, _ := bagWidth(bagZigZag(t.Days))
+			return 1 + idN + vN
+		}
+		n := bagTemporalLen(t)
+		lN, _ := bagWidth(uint64(n))
+		return 1 + idN + lN + n
+	default: // PropList
+		elems, _ := val.v.([]PropertyValue)
+		n := bagListLen(elems)
+		lN, _ := bagWidth(uint64(n))
+		return 1 + idN + lN + n
 	}
 }
 
@@ -199,7 +336,8 @@ func bagZigZag(v int64) uint64 { return uint64(v<<1) ^ uint64(v>>63) }
 // bagUnZigZag inverts [bagZigZag].
 func bagUnZigZag(v uint64) int64 { return int64(v>>1) ^ -int64(v&1) }
 
-// bagAppend writes the record for (key, val) at the end of dst.
+// bagAppend writes the record for (key, val) at the end of dst. The caller
+// must have checked bagEncodable(val).
 func bagAppend(dst []byte, key PropertyKeyID, val PropertyValue) []byte {
 	idN, idSel := bagWidth(uint64(key))
 	switch val.Kind() {
@@ -223,6 +361,34 @@ func bagAppend(dst []byte, key PropertyKeyID, val PropertyValue) []byte {
 		dst = append(dst, byte(PropFloat64)<<bagShiftType|idSel<<bagShiftIDSize)
 		dst = bagPutUint(dst, uint64(key), idN)
 		return bagPutUint(dst, math.Float64bits(fv), 8)
+	case PropTemporal:
+		t, _ := val.v.(Temporal)
+		if t.Kind == TemporalDate {
+			zz := bagZigZag(t.Days)
+			vN, vSel := bagWidth(zz)
+			dst = append(dst, bagTypeDate<<bagShiftType|idSel<<bagShiftIDSize|vSel)
+			dst = bagPutUint(dst, uint64(key), idN)
+			return bagPutUint(dst, zz, vN)
+		}
+		lN, lSel := bagWidth(uint64(bagTemporalLen(t)))
+		dst = append(dst, byte(PropTemporal)<<bagShiftType|idSel<<bagShiftIDSize|lSel)
+		dst = bagPutUint(dst, uint64(key), idN)
+		dst = bagPutUint(dst, uint64(bagTemporalLen(t)), lN)
+		// The error is impossible: the caller checked bagEncodable, so t is
+		// valid, and AppendBinary refuses only an invalid value.
+		out, _ := t.AppendBinary(dst)
+		return out
+	case PropList:
+		elems, _ := val.v.([]PropertyValue)
+		n := bagListLen(elems)
+		lN, lSel := bagWidth(uint64(n))
+		dst = append(dst, byte(PropList)<<bagShiftType|idSel<<bagShiftIDSize|lSel)
+		dst = bagPutUint(dst, uint64(key), idN)
+		dst = bagPutUint(dst, uint64(n), lN)
+		for i := range elems {
+			dst = bagAppend(dst, 0, elems[i])
+		}
+		return dst
 	default: // PropString
 		sv, _ := val.String()
 		lN, lSel := bagWidth(uint64(len(sv)))
@@ -241,6 +407,65 @@ type bagRecord struct {
 	next int
 }
 
+// bagAlias returns buf[p:p+n] as a string without copying it.
+//
+// SAFETY: buf is a published bag buffer, which the immutability invariant in
+// this file's header guarantees is never written again, so the string is
+// immutable for its whole lifetime. Avoiding the copy is the point: the tier
+// this replaced returned the stored header without allocating, and a copying
+// decoder would have made every string property read allocate.
+func bagAlias(buf []byte, p, n int) string {
+	if n == 0 {
+		return ""
+	}
+	//nolint:gosec // G103: audited; buf is produced only by bagAppend, which wrote this
+	// record's own length field, so p+n is the record end <= len(buf), and the bytes are
+	// immutable (see the file header).
+	return unsafe.String(&buf[p], n)
+}
+
+// bagTemporalAt decodes the [Temporal.AppendBinary] encoding in data, which
+// bagAppend wrote from a valid value, so it is trusted and not re-validated.
+// A DateTime's zone aliases data exactly as a string record does.
+func bagTemporalAt(data []byte) Temporal {
+	u64 := func(off int) int64 { return int64(binary.LittleEndian.Uint64(data[off:])) }
+	u32 := func(off int) uint32 { return binary.LittleEndian.Uint32(data[off:]) }
+	v := Temporal{Kind: TemporalKind(data[0])}
+	switch v.Kind {
+	case TemporalDate:
+		v.Days = u64(1)
+	case TemporalLocalTime:
+		v.Nanos = u64(1)
+	case TemporalTime:
+		v.Nanos, v.Offset = u64(1), int32(u32(9))
+	case TemporalLocalDateTime:
+		v.Seconds, v.Nanos = u64(1), int64(u32(9))
+	case TemporalDateTime:
+		v.Seconds, v.Nanos, v.Offset = u64(1), int64(u32(9)), int32(u32(13))
+		n := temporalFixedLen(TemporalDateTime)
+		v.Zone = bagAlias(data, n, len(data)-n)
+	case TemporalDuration:
+		v.Months, v.Days, v.Seconds, v.Nanos = u64(1), u64(9), u64(17), int64(u32(25))
+	}
+	return v
+}
+
+// bagListAt decodes the element records in data into a list. An empty list
+// decodes to a non-nil empty slice.
+func bagListAt(data []byte) []PropertyValue {
+	n := 0
+	for off := 0; off < len(data); n++ {
+		_, off = bagKeyAt(data, off)
+	}
+	elems := make([]PropertyValue, n)
+	for i, off := 0, 0; off < len(data); i++ {
+		r := bagDecodeAt(data, off)
+		elems[i] = r.val
+		off = r.next
+	}
+	return elems
+}
+
 // bagDecodeAt decodes the record beginning at off.
 //
 // The returned string, when the record holds one, ALIASES buf rather than
@@ -248,43 +473,49 @@ type bagRecord struct {
 // see the immutability invariant in this file's header.
 func bagDecodeAt(buf []byte, off int) bagRecord {
 	meta := buf[off]
-	kind := PropertyKind(meta & bagMaskType >> bagShiftType)
+	typ := meta & bagMaskType >> bagShiftType
 	idN := bagSizeOf(meta & bagMaskIDSize >> bagShiftIDSize)
 	paySel := meta & bagMaskPaySize
 	p := off + 1
 	key := PropertyKeyID(bagUint(buf, p, idN))
 	p += idN
 
-	switch kind {
-	case PropBool:
+	switch typ {
+	case byte(PropBool):
 		return bagRecord{key: key, val: BoolValue(paySel == bagBoolTrue), next: p}
-	case PropInt64:
+	case byte(PropInt64):
 		vN := bagSizeOf(paySel)
 		v := bagUnZigZag(bagUint(buf, p, vN))
 		return bagRecord{key: key, val: Int64Value(v), next: p + vN}
-	case PropFloat64:
+	case byte(PropFloat64):
 		v := math.Float64frombits(bagUint(buf, p, 8))
 		return bagRecord{key: key, val: Float64Value(v), next: p + 8}
-	default: // PropString
+	case byte(PropString):
 		lN := bagSizeOf(paySel)
 		n := int(bagUint(buf, p, lN))
 		p += lN
-		var s string
-		if n > 0 {
-			// SAFETY: buf[p:p+n] belongs to a published buffer, which this
-			// file's invariant guarantees is never written again, so the
-			// string is immutable for its whole lifetime. Avoiding the copy is
-			// the point: the tier this replaced returned the stored header
-			// without allocating, and a copying decoder would have made every
-			// string property read allocate.
-			//
-			//nolint:gosec // G103: audited; buf is produced only by bagAppend, which
-			// wrote this record's own length field, so p+n == the record end <= len(buf)
-			// by construction, and the bytes are immutable (see the file header).
-			s = unsafe.String(&buf[p], n)
-		}
-		return bagRecord{key: key, val: StringValue(s), next: p + n}
+		return bagRecord{key: key, val: StringValue(bagAlias(buf, p, n)), next: p + n}
+	default:
+		return bagDecodeRareAt(buf, typ, paySel, key, p)
 	}
+}
+
+// bagDecodeRareAt is bagDecodeAt for the Date, temporal and list records,
+// whose value starts at p. It is a function of its own so that bagDecodeAt
+// keeps the size, and the speed, it had for the four scalar kinds.
+func bagDecodeRareAt(buf []byte, typ, paySel byte, key PropertyKeyID, p int) bagRecord {
+	if typ == bagTypeDate {
+		vN := bagSizeOf(paySel)
+		days := bagUnZigZag(bagUint(buf, p, vN))
+		return bagRecord{key: key, val: TemporalValue(Temporal{Kind: TemporalDate, Days: days}), next: p + vN}
+	}
+	lN := bagSizeOf(paySel)
+	n := int(bagUint(buf, p, lN))
+	p += lN
+	if typ == byte(PropTemporal) {
+		return bagRecord{key: key, val: TemporalValue(bagTemporalAt(buf[p : p+n])), next: p + n}
+	}
+	return bagRecord{key: key, val: ListValue(bagListAt(buf[p : p+n])), next: p + n}
 }
 
 // bagKeyAt decodes ONLY the key of the record at off, and the offset of the
@@ -303,24 +534,221 @@ func bagDecodeAt(buf []byte, off int) bagRecord {
 // pinned against each other by TestBagKeyAtAgreesWithDecodeAt.
 func bagKeyAt(buf []byte, off int) (key PropertyKeyID, next int) {
 	meta := buf[off]
-	kind := PropertyKind(meta & bagMaskType >> bagShiftType)
+	typ := meta & bagMaskType >> bagShiftType
 	idN := bagSizeOf(meta & bagMaskIDSize >> bagShiftIDSize)
 	paySel := meta & bagMaskPaySize
 	p := off + 1
 	key = PropertyKeyID(bagUint(buf, p, idN))
 	p += idN
 
-	switch kind {
-	case PropBool:
+	switch typ & bagShapeMask {
+	case byte(PropBool):
 		return key, p
-	case PropInt64:
+	case byte(PropInt64): // and bagTypeDate
 		return key, p + bagSizeOf(paySel)
-	case PropFloat64:
+	case byte(PropFloat64):
 		return key, p + 8
-	default: // PropString
+	default: // length-prefixed: PropString, PropTemporal, PropList
 		lN := bagSizeOf(paySel)
 		return key, p + lN + int(bagUint(buf, p, lN))
 	}
+}
+
+// bagIndexed reports whether buf carries a wide bag's offset index.
+func bagIndexed(buf []byte) bool {
+	return len(buf) != 0 && buf[0]>>bagShiftType == bagTypeIndex
+}
+
+// bagIndexHeader decodes a wide bag's header: the record count, the offset
+// width, where the offsets start, and where the records start.
+func bagIndexHeader(buf []byte) (n, offW, idx, recs int) {
+	meta := buf[0]
+	cntW := bagSizeOf(meta & bagMaskIDSize >> bagShiftIDSize)
+	offW = bagSizeOf(meta & bagMaskPaySize)
+	n = int(bagUint(buf, 1, cntW))
+	idx = 1 + cntW
+	return n, offW, idx, idx + n*offW
+}
+
+// bagRecords returns the record stream of buf, without a wide bag's header.
+func bagRecords(buf []byte) []byte {
+	if !bagIndexed(buf) {
+		return buf
+	}
+	_, _, _, recs := bagIndexHeader(buf)
+	return buf[recs:]
+}
+
+// bagFind locates the record for key in buf. It returns the record stream and
+// the record's offset within it, or -1 when key is absent. A narrow bag is
+// scanned; a wide one is binary-searched through its offset index.
+func bagFind(buf []byte, key PropertyKeyID) (recs []byte, off int) {
+	if bagIndexed(buf) {
+		return bagIndexFind(buf, key)
+	}
+	for off := 0; off < len(buf); {
+		k, next := bagKeyAt(buf, off)
+		if k == key {
+			return buf, off
+		}
+		off = next
+	}
+	return buf, -1
+}
+
+// bagIndexSearch binary-searches a wide bag's offsets, which the index keeps
+// sorted by the key of the record each one locates. It returns the index
+// position of key, or the position key would be inserted at, and whether key
+// is present.
+func bagIndexSearch(buf []byte, key PropertyKeyID) (pos int, found bool) {
+	n, offW, idx, rs := bagIndexHeader(buf)
+	recs := buf[rs:]
+	lo, hi := 0, n
+	for lo < hi {
+		m := int(uint(lo+hi) >> 1)
+		if k, _ := bagKeyAt(recs, int(bagUint(buf, idx+m*offW, offW))); k < key {
+			lo = m + 1
+		} else {
+			hi = m
+		}
+	}
+	if lo < n {
+		k, _ := bagKeyAt(recs, int(bagUint(buf, idx+lo*offW, offW)))
+		return lo, k == key
+	}
+	return lo, false
+}
+
+// bagIndexFind is bagFind for a wide bag.
+func bagIndexFind(buf []byte, key PropertyKeyID) (recs []byte, off int) {
+	_, offW, idx, rs := bagIndexHeader(buf)
+	pos, found := bagIndexSearch(buf, key)
+	if !found {
+		return buf[rs:], -1
+	}
+	return buf[rs:], int(bagUint(buf, idx+pos*offW, offW))
+}
+
+// bagIndexGet is [propBag.get] for a wide bag. It is a function of its own so
+// that the narrow scan in get stays as small as it was before wide bags.
+func bagIndexGet(buf []byte, key PropertyKeyID) (PropertyValue, bool) {
+	recs, off := bagIndexFind(buf, key)
+	if off < 0 {
+		return PropertyValue{}, false
+	}
+	return bagDecodeAt(recs, off).val, true
+}
+
+// bagIndexRewrite returns a new exact-size buffer for a change to the wide bag
+// buf: the record at index position pos is dropped when found is set, and the
+// record for (key, val) is appended when add is set (pos is then key's
+// position in the sorted index: its own when found, its insertion point
+// otherwise). The new index is derived from the old one in a single pass —
+// the offsets past a dropped record shift down by its length — so a write to
+// a wide bag neither re-walks its records nor re-sorts its index. A result of
+// at most bagLinearMax records (a delete) is the bare stream. It allocates
+// exactly once.
+func bagIndexRewrite(buf []byte, pos int, found, add bool, key PropertyKeyID, val PropertyValue) []byte {
+	n, offW, idx, rs := bagIndexHeader(buf)
+	recs := buf[rs:]
+	head, tail := recs, []byte(nil)
+	offF, removed := 0, 0
+	newN := n
+	if found {
+		offF = int(bagUint(buf, idx+pos*offW, offW))
+		_, end := bagKeyAt(recs, offF)
+		removed = end - offF
+		head, tail = recs[:offF], recs[end:]
+		newN--
+	}
+	recLen := len(recs) - removed
+	size := recLen
+	if add {
+		size += bagEncodedLen(key, val)
+		newN++
+	}
+	if newN <= bagLinearMax {
+		out := make([]byte, 0, size)
+		out = append(out, head...)
+		out = append(out, tail...)
+		if add {
+			out = bagAppend(out, key, val)
+		}
+		return out
+	}
+
+	cntW, cntSel := bagWidth(uint64(newN))
+	nOffW, offSel := bagWidth(uint64(size))
+	base := 1 + cntW
+	hdr := base + newN*nOffW
+	out := make([]byte, hdr, hdr+size)
+	out[0] = bagTypeIndex<<bagShiftType | cntSel<<bagShiftIDSize | offSel
+	bagPutUintAt(out, 1, uint64(newN), cntW)
+	w := 0
+	for i := range n {
+		if i == pos {
+			if add {
+				bagPutUintAt(out, base+w*nOffW, uint64(recLen), nOffW)
+				w++
+			}
+			if found {
+				continue
+			}
+		}
+		o := int(bagUint(buf, idx+i*offW, offW))
+		if found && o > offF {
+			o -= removed
+		}
+		bagPutUintAt(out, base+w*nOffW, uint64(o), nOffW)
+		w++
+	}
+	if add && pos == n {
+		bagPutUintAt(out, base+w*nOffW, uint64(recLen), nOffW)
+	}
+	out = append(out, head...)
+	out = append(out, tail...)
+	if add {
+		out = bagAppend(out, key, val)
+	}
+	return out
+}
+
+// bagKeyOff is one entry of the scratch an index build sorts.
+type bagKeyOff struct {
+	key PropertyKeyID
+	off uint32
+}
+
+// bagIndexBuild returns a new exact-size wide-bag buffer holding the narrow
+// record stream recs followed by the record for (key, val), n records in all
+// (n > bagLinearMax): the one write that turns a narrow bag into a wide one.
+// It walks the records once and sorts their offsets by key. It allocates
+// exactly once.
+func bagIndexBuild(recs []byte, n int, key PropertyKeyID, val PropertyValue) []byte {
+	size := len(recs) + bagEncodedLen(key, val)
+	cntW, cntSel := bagWidth(uint64(n))
+	offW, offSel := bagWidth(uint64(size))
+	hdr := 1 + cntW + n*offW
+	out := make([]byte, hdr, hdr+size)
+	out[0] = bagTypeIndex<<bagShiftType | cntSel<<bagShiftIDSize | offSel
+	bagPutUintAt(out, 1, uint64(n), cntW)
+	out = append(out, recs...)
+	out = bagAppend(out, key, val)
+
+	// n is bagLinearMax+1 here, so the scratch lives on the stack.
+	var scratch [bagLinearMax + 1]bagKeyOff
+	kos := scratch[:0]
+	all := out[hdr:]
+	for off := 0; off < len(all); {
+		k, next := bagKeyAt(all, off)
+		kos = append(kos, bagKeyOff{key: k, off: uint32(off)})
+		off = next
+	}
+	slices.SortFunc(kos, func(a, b bagKeyOff) int { return cmp.Compare(a.key, b.key) })
+	for i, ko := range kos {
+		bagPutUintAt(out, 1+cntW+i*offW, uint64(ko.off), offW)
+	}
+	return out
 }
 
 // propBag is the per-node property bag. The zero value is a valid empty bag.
@@ -343,15 +771,26 @@ func (b *propBag) get(key PropertyKeyID) (PropertyValue, bool) {
 	// concurrent writer swap the buffer between them, leaving the second read to
 	// apply this buffer's offset to a different one. Published buffers are
 	// immutable, so a snapshot is a consistent view for the whole scan.
+	//
+	// The emptiness test is hoisted out of the scan, which then runs as a
+	// do-while: that pays for the wide-bag test on the first byte, so a narrow
+	// lookup costs what it did before wide bags existed.
 	buf := b.buf
-	for off := 0; off < len(buf); {
+	if len(buf) == 0 {
+		return PropertyValue{}, false
+	}
+	if buf[0]>>bagShiftType == bagTypeIndex {
+		return bagIndexGet(buf, key)
+	}
+	for off := 0; ; {
 		k, next := bagKeyAt(buf, off)
 		if k == key {
 			return bagDecodeAt(buf, off).val, true
 		}
-		off = next
+		if off = next; off >= len(buf) {
+			return PropertyValue{}, false
+		}
 	}
-	return PropertyValue{}, false
 }
 
 // getString is [propBag.get] for a caller that only wants a string value. It
@@ -370,17 +809,13 @@ func (b *propBag) getString(key PropertyKeyID) (s string, isString, ok bool) {
 		str, _ := v.v.(string)
 		return str, true, true
 	}
-	// One snapshot of the buffer for the whole scan; see [propBag.get].
-	buf := b.buf
-	for off := 0; off < len(buf); {
-		k, next := bagKeyAt(buf, off)
-		if k == key {
-			str, isStr := bagStringAt(buf, off)
-			return str, isStr, true
-		}
-		off = next
+	// One snapshot of the buffer for the whole lookup; see [propBag.get].
+	recs, off := bagFind(b.buf, key)
+	if off < 0 {
+		return "", false, false
 	}
-	return "", false, false
+	str, isStr := bagStringAt(recs, off)
+	return str, isStr, true
 }
 
 // bagStringAt decodes the string payload of the record at off without building
@@ -390,20 +825,14 @@ func (b *propBag) getString(key PropertyKeyID) (s string, isString, ok bool) {
 // against each other by TestBagStringAtAgreesWithDecodeAt.
 func bagStringAt(buf []byte, off int) (string, bool) {
 	meta := buf[off]
-	if PropertyKind(meta&bagMaskType>>bagShiftType) != PropString {
+	if meta&bagMaskType>>bagShiftType != byte(PropString) {
 		return "", false
 	}
 	idN := bagSizeOf(meta & bagMaskIDSize >> bagShiftIDSize)
 	lN := bagSizeOf(meta & bagMaskPaySize)
 	p := off + 1 + idN
 	n := int(bagUint(buf, p, lN))
-	p += lN
-	if n == 0 {
-		return "", true
-	}
-	//nolint:gosec // G103: audited exactly as in bagDecodeAt; buf is produced only by
-	// bagAppend, so p+n is the record end <= len(buf), and published bytes are immutable.
-	return unsafe.String(&buf[p], n), true
+	return bagAlias(buf, p+lN, n), true
 }
 
 // getScalar is [propBag.get] without boxing: it returns the value as a
@@ -418,44 +847,51 @@ func (b *propBag) getScalar(key PropertyKeyID) (PropertyScalar, bool) {
 		}
 		return scalarOf(v), true
 	}
-	// One snapshot of the buffer for the whole scan; see [propBag.get].
-	buf := b.buf
-	for off := 0; off < len(buf); {
-		k, next := bagKeyAt(buf, off)
-		if k == key {
-			return bagScalarAt(buf, off), true
-		}
-		off = next
+	// One snapshot of the buffer for the whole lookup; see [propBag.get].
+	recs, off := bagFind(b.buf, key)
+	if off < 0 {
+		return PropertyScalar{}, false
 	}
-	return PropertyScalar{}, false
+	return bagScalarAt(recs, off), true
 }
 
 // bagScalarAt decodes the record at off into a [PropertyScalar] without
 // building a [PropertyValue]. A string aliases buf exactly as [bagDecodeAt]'s
-// does. It must stay in lockstep with bagDecodeAt's value arms; the two are
+// does; a temporal or a list is reported by kind only, as [scalarOf] reports
+// it. It must stay in lockstep with bagDecodeAt's value arms; the two are
 // pinned against each other by TestBagScalarAtAgreesWithDecodeAt.
 func bagScalarAt(buf []byte, off int) PropertyScalar {
 	meta := buf[off]
-	kind := PropertyKind(meta & bagMaskType >> bagShiftType)
+	typ := meta & bagMaskType >> bagShiftType
 	idN := bagSizeOf(meta & bagMaskIDSize >> bagShiftIDSize)
 	paySel := meta & bagMaskPaySize
 	p := off + 1 + idN
 
-	switch kind {
-	case PropBool:
+	switch typ & bagShapeMask {
+	case byte(PropBool):
 		var n uint64
 		if paySel == bagBoolTrue {
 			n = 1
 		}
 		return PropertyScalar{kind: PropBool, num: n}
-	case PropInt64:
+	case byte(PropInt64): // and bagTypeDate
+		if typ == bagTypeDate {
+			return PropertyScalar{kind: PropTemporal}
+		}
 		v := bagUnZigZag(bagUint(buf, p, bagSizeOf(paySel)))
 		return PropertyScalar{kind: PropInt64, num: uint64(v)}
-	case PropFloat64:
+	case byte(PropFloat64):
 		return PropertyScalar{kind: PropFloat64, num: bagUint(buf, p, 8)}
-	default: // PropString
-		s, _ := bagStringAt(buf, off)
-		return PropertyScalar{kind: PropString, str: s}
+	default: // length-prefixed: PropString, PropTemporal, PropList
+		switch typ {
+		case byte(PropString):
+			s, _ := bagStringAt(buf, off)
+			return PropertyScalar{kind: PropString, str: s}
+		case byte(PropTemporal):
+			return PropertyScalar{kind: PropTemporal}
+		default: // PropList
+			return PropertyScalar{kind: PropList}
+		}
 	}
 }
 
@@ -463,8 +899,9 @@ func bagScalarAt(buf []byte, off int) PropertyScalar {
 // capacity hint for the records the caller is about to add.
 func (b *propBag) promote(extra int) {
 	m := make(map[PropertyKeyID]PropertyValue, b.count()+extra)
-	for off := 0; off < len(b.buf); {
-		r := bagDecodeAt(b.buf, off)
+	recs := bagRecords(b.buf)
+	for off := 0; off < len(recs); {
+		r := bagDecodeAt(recs, off)
 		// The value may alias b.buf; the buffer is immutable, so carrying the
 		// alias into the map is safe and avoids copying every string on
 		// promotion.
@@ -475,8 +912,13 @@ func (b *propBag) promote(extra int) {
 	b.buf = nil
 }
 
-// count returns how many records the stream holds.
+// count returns how many records the stream holds: read from the header of a
+// wide bag, counted in a narrow one.
 func (b *propBag) count() int {
+	if bagIndexed(b.buf) {
+		n, _, _, _ := bagIndexHeader(b.buf)
+		return n
+	}
 	n := 0
 	for off := 0; off < len(b.buf); {
 		n++
@@ -486,8 +928,8 @@ func (b *propBag) count() int {
 }
 
 // set inserts or overwrites the value stored under key, promoting to the map
-// tier when the value's kind is not one the stream models or when an insert
-// would grow the bag past smallBagMax.
+// tier when the stream does not model the value ([bagEncodable]) or when an
+// insert would grow the bag past bagStreamMax records.
 //
 // Every mutation of the stream allocates a new exact-size buffer; see the
 // immutability invariant in this file's header.
@@ -496,13 +938,27 @@ func (b *propBag) set(key PropertyKeyID, val PropertyValue) {
 		b.m[key] = val
 		return
 	}
-	if !bagStreamable(val.Kind()) {
+	// The four scalar kinds (PropString..PropBool) always stream; only the
+	// rarer kinds pay the bagEncodable call, which recursion keeps out of line.
+	if val.kind-PropString > PropBool-PropString && !bagEncodable(val) {
 		b.promote(1)
 		b.m[key] = val
 		return
 	}
 
-	// Locate an existing record for key, and measure the stream while doing so.
+	if bagIndexed(b.buf) {
+		pos, found := bagIndexSearch(b.buf, key)
+		if !found && b.count() >= bagStreamMax {
+			b.promote(1)
+			b.m[key] = val
+			return
+		}
+		b.buf = bagIndexRewrite(b.buf, pos, found, true, key, val)
+		return
+	}
+
+	// A narrow bag: locate an existing record for key, and measure the stream
+	// while doing so.
 	found, foundEnd, n := -1, 0, 0
 	for off := 0; off < len(b.buf); {
 		k, next := bagKeyAt(b.buf, off)
@@ -514,9 +970,8 @@ func (b *propBag) set(key PropertyKeyID, val PropertyValue) {
 	}
 
 	if found < 0 {
-		if n >= smallBagMax {
-			b.promote(1)
-			b.m[key] = val
+		if n >= bagLinearMax {
+			b.buf = bagIndexBuild(b.buf, n+1, key, val)
 			return
 		}
 		next := make([]byte, 0, len(b.buf)+bagEncodedLen(key, val))
@@ -541,6 +996,14 @@ func (b *propBag) del(key PropertyKeyID) (nowEmpty bool) {
 		delete(b.m, key)
 		return len(b.m) == 0
 	}
+	if bagIndexed(b.buf) {
+		// A wide bag holds more than bagLinearMax records, so it never
+		// empties here.
+		if pos, found := bagIndexSearch(b.buf, key); found {
+			b.buf = bagIndexRewrite(b.buf, pos, true, false, 0, PropertyValue{})
+		}
+		return false
+	}
 	for off := 0; off < len(b.buf); {
 		k, recEnd := bagKeyAt(b.buf, off)
 		if k != key {
@@ -560,11 +1023,10 @@ func (b *propBag) del(key PropertyKeyID) (nowEmpty bool) {
 	return len(b.buf) == 0
 }
 
-// len returns the number of properties in the bag.
 // empty reports whether the bag carries no properties.
 //
 // It is O(1) in BOTH tiers, which is why it exists next to [propBag.len]: len
-// walks the encoded buffer through count to total the records, and the
+// walks a narrow encoded buffer through count to total the records, and the
 // shared-lock pre-pass in [Graph.delNodePropertyInfo] asks this question on
 // every absent-key delete. Emptiness needs no count — a bag is empty exactly
 // when its tier's backing store is.
@@ -575,6 +1037,7 @@ func (b *propBag) empty() bool {
 	return len(b.buf) == 0
 }
 
+// len returns the number of properties in the bag.
 func (b *propBag) len() int {
 	if b.m != nil {
 		return len(b.m)
@@ -582,9 +1045,6 @@ func (b *propBag) len() int {
 	return b.count()
 }
 
-// forEach invokes fn once per (keyID, value) pair in the bag. The iteration
-// order is unspecified, matching the prior map-backed behaviour. fn must not
-// mutate the bag.
 // forEachKey invokes fn once per key in the bag, in the order forEach visits
 // them, decoding no value: it reads only each record's header ([bagKeyAt]), so it
 // allocates nothing for a string or a boxed value.
@@ -595,13 +1055,17 @@ func (b *propBag) forEachKey(fn func(key PropertyKeyID)) {
 		}
 		return
 	}
-	for off := 0; off < len(b.buf); {
-		k, next := bagKeyAt(b.buf, off)
+	recs := bagRecords(b.buf)
+	for off := 0; off < len(recs); {
+		k, next := bagKeyAt(recs, off)
 		fn(k)
 		off = next
 	}
 }
 
+// forEach invokes fn once per (keyID, value) pair in the bag. The iteration
+// order is unspecified, matching the prior map-backed behaviour. fn must not
+// mutate the bag.
 func (b *propBag) forEach(fn func(key PropertyKeyID, val PropertyValue)) {
 	if b.m != nil {
 		for k, v := range b.m {
@@ -609,8 +1073,9 @@ func (b *propBag) forEach(fn func(key PropertyKeyID, val PropertyValue)) {
 		}
 		return
 	}
-	for off := 0; off < len(b.buf); {
-		r := bagDecodeAt(b.buf, off)
+	recs := bagRecords(b.buf)
+	for off := 0; off < len(recs); {
+		r := bagDecodeAt(recs, off)
 		fn(r.key, r.val)
 		off = r.next
 	}

@@ -71,7 +71,7 @@ package lpg
 
 // smallInstMax is the largest number of instances a pair holds in the unsorted
 // inline-slice tier before its instMap promotes to a map. It matches
-// [smallBagMax] and the [index.NodeSet] threshold: at this cardinality a linear
+// [bagLinearMax] and the [index.NodeSet] threshold: at this cardinality a linear
 // scan is competitive with a map probe, and the whole point is to keep the
 // dominant one-instance pair off the map's per-pair overhead. A pair with more
 // than eight parallel edges is rare enough that paying for a map there is the

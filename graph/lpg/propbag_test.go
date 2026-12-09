@@ -93,31 +93,32 @@ func TestPropBag_DeleteEmptiesAndSwap(t *testing.T) {
 	}
 }
 
-// TestPropBag_PromotionThreshold confirms the bag promotes to the map tier on
-// the (smallBagMax+1)th distinct key and never demotes thereafter.
+// TestPropBag_PromotionThreshold confirms the bag stays in the stream tier up
+// to bagStreamMax distinct keys, promotes to the map tier on the
+// (bagStreamMax+1)th, and never demotes thereafter.
 func TestPropBag_PromotionThreshold(t *testing.T) {
 	t.Parallel()
 	var b propBag
-	for i := 0; i < smallBagMax; i++ {
+	for i := 0; i < bagStreamMax; i++ {
 		b.set(PropertyKeyID(i), Int64Value(int64(i)))
 	}
 	if b.m != nil {
-		t.Fatalf("promoted at %d entries; want small until %d", smallBagMax, smallBagMax)
+		t.Fatalf("promoted at %d entries; want the stream until %d", bagStreamMax, bagStreamMax)
 	}
 	// Cross the threshold.
-	b.set(PropertyKeyID(smallBagMax), Int64Value(int64(smallBagMax)))
+	b.set(PropertyKeyID(bagStreamMax), Int64Value(int64(bagStreamMax)))
 	if b.m == nil {
-		t.Fatalf("did not promote at %d entries", smallBagMax+1)
+		t.Fatalf("did not promote at %d entries", bagStreamMax+1)
 	}
 	if b.buf != nil {
 		t.Fatal("promoted bag still holds an encoded buffer")
 	}
-	if b.len() != smallBagMax+1 {
-		t.Fatalf("promoted len = %d, want %d", b.len(), smallBagMax+1)
+	if b.len() != bagStreamMax+1 {
+		t.Fatalf("promoted len = %d, want %d", b.len(), bagStreamMax+1)
 	}
 	// All contents survived the promotion.
 	got := collectBag(&b)
-	for i := 0; i <= smallBagMax; i++ {
+	for i := 0; i <= bagStreamMax; i++ {
 		v, ok := got[PropertyKeyID(i)]
 		if !ok {
 			t.Errorf("promoted bag lost key %d", i)
@@ -128,7 +129,7 @@ func TestPropBag_PromotionThreshold(t *testing.T) {
 		}
 	}
 	// Never demotes: deleting back down to one key keeps the map tier.
-	for i := 0; i < smallBagMax; i++ {
+	for i := 0; i < bagStreamMax; i++ {
 		b.del(PropertyKeyID(i))
 	}
 	if b.m == nil {
@@ -144,7 +145,7 @@ func TestPropBag_PromotionThreshold(t *testing.T) {
 func TestPropBag_MapTierOverwriteAndGet(t *testing.T) {
 	t.Parallel()
 	var b propBag
-	for i := 0; i <= smallBagMax; i++ { // forces promotion
+	for i := 0; i <= bagStreamMax; i++ { // forces promotion
 		b.set(PropertyKeyID(i), Int64Value(int64(i)))
 	}
 	if b.m == nil {

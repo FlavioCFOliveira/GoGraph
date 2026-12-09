@@ -51,8 +51,8 @@ func handleRestoreCases() []handleRestoreCase {
 			hp("s", StringValue("x")), hp("i", Int64Value(-5)), hp("f", Float64Value(1.5)), hp("b", BoolValue(true)),
 			hp("e", StringValue("")),
 		}},
-		{name: "stream tier full", props: strProps(smallBagMax)},
-		{name: "map tier by count", props: strProps(smallBagMax + 3)},
+		{name: "stream tier full", props: strProps(bagLinearMax)},
+		{name: "map tier by count", props: strProps(bagLinearMax + 3)},
 		{name: "map tier by kind", props: []edgeHandlePropertyRestore{
 			hp("s", StringValue("x")), hp("t", TimeValue(time.Unix(42, 7).UTC())),
 			hp("l", ListValue([]PropertyValue{Int64Value(1), StringValue("y")})), hp("by", BytesValue([]byte{1, 2})),
@@ -60,7 +60,7 @@ func handleRestoreCases() []handleRestoreCase {
 		{name: "duplicate key small", props: []edgeHandlePropertyRestore{
 			hp("a", Int64Value(1)), hp("b", Int64Value(2)), hp("a", Int64Value(3)),
 		}},
-		{name: "duplicates fold to stream", props: append(strProps(smallBagMax), strProps(2)...)},
+		{name: "duplicates fold to stream", props: append(strProps(bagLinearMax), strProps(2)...)},
 		{name: "existing bag", preset: strProps(3), props: []edgeHandlePropertyRestore{
 			hp("k1", StringValue("over")), hp("new", Int64Value(9)),
 		}},

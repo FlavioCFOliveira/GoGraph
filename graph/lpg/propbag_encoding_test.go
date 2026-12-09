@@ -88,6 +88,22 @@ func sameValue(t *testing.T, got, want PropertyValue) bool {
 		g, _ := got.String()
 		w, _ := want.String()
 		return g == w
+	case PropTemporal:
+		g, _ := got.Temporal()
+		w, _ := want.Temporal()
+		return g == w
+	case PropList:
+		g, _ := got.List()
+		w, _ := want.List()
+		if len(g) != len(w) {
+			return false
+		}
+		for i := range w {
+			if !sameValue(t, g[i], w[i]) {
+				return false
+			}
+		}
+		return true
 	}
 	return false
 }
@@ -118,7 +134,7 @@ func TestPropBagEncoding_RoundTripsEveryEdgeCase(t *testing.T) {
 	}
 }
 
-// TestPropBagEncoding_NonStreamableKindsPromote pins that the kinds the stream
+// TestPropBagEncoding_NonStreamableKindsPromote pins that the values the stream
 // does not model reach the map tier rather than being silently dropped or
 // mis-encoded.
 func TestPropBagEncoding_NonStreamableKindsPromote(t *testing.T) {
@@ -128,14 +144,17 @@ func TestPropBagEncoding_NonStreamableKindsPromote(t *testing.T) {
 	}{
 		{"time", TimeValue(time.Unix(1_700_000_000, 123).UTC())},
 		{"bytes", BytesValue([]byte{1, 2, 3})},
-		{"list", ListValue([]PropertyValue{Int64Value(1), StringValue("a")})},
+		{"point", PointValue(Point{SRID: 7203, X: 1, Y: 2})},
+		{"invalid temporal", TemporalValue(Temporal{Kind: TemporalDate, Days: 1, Nanos: 5})},
+		{"list holding bytes", ListValue([]PropertyValue{Int64Value(1), BytesValue([]byte{9})})},
+		{"list nesting a time", ListValue([]PropertyValue{ListValue([]PropertyValue{TimeValue(time.Unix(5, 0).UTC())})})},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var b propBag
 			b.set(1, StringValue("streamed-first"))
 			b.set(2, tc.val)
 			if b.m == nil {
-				t.Fatal("storing a non-streamable kind did not promote to the map tier")
+				t.Fatal("storing a non-streamable value did not promote to the map tier")
 			}
 			// The record written before the promotion must survive it.
 			if got, ok := b.get(1); !ok || !sameValue(t, got, StringValue("streamed-first")) {
@@ -261,7 +280,7 @@ func TestPropBagEncoding_AliasedStringSurvivesLaterMutation(t *testing.T) {
 	b.set(1, StringValue("REPLACED"))
 	b.set(3, StringValue(strings.Repeat("q", 500)))
 	b.del(2)
-	for i := 10; i < 10+smallBagMax; i++ {
+	for i := 10; i < 10+bagLinearMax+4; i++ { // crosses into the indexed layout
 		b.set(PropertyKeyID(i), Int64Value(int64(i)))
 	}
 
@@ -278,32 +297,64 @@ func TestPropBagEncoding_RapidRoundTrip(t *testing.T) {
 		var b propBag
 		model := map[PropertyKeyID]PropertyValue{}
 
-		genVal := func(rt *rapid.T) PropertyValue {
-			switch rapid.IntRange(0, 3).Draw(rt, "kind") {
+		var genVal func(rt *rapid.T, depth int) PropertyValue
+		genVal = func(rt *rapid.T, depth int) PropertyValue {
+			switch rapid.IntRange(0, 6).Draw(rt, "kind") {
 			case 0:
 				return Int64Value(rapid.Int64().Draw(rt, "int"))
 			case 1:
 				return Float64Value(rapid.Float64().Draw(rt, "float"))
 			case 2:
 				return BoolValue(rapid.Bool().Draw(rt, "bool"))
+			case 3:
+				return DateValue(time.Unix(0, 0).UTC().AddDate(0, 0, rapid.IntRange(-800000, 800000).Draw(rt, "days")))
+			case 4:
+				return TemporalValue(Temporal{
+					Kind:    TemporalDateTime,
+					Seconds: rapid.Int64().Draw(rt, "secs"),
+					Nanos:   rapid.Int64Range(0, 999_999_999).Draw(rt, "nanos"),
+					Offset:  rapid.Int32Range(-64800, 64800).Draw(rt, "offset"),
+					Zone:    rapid.StringMatching(`[A-Za-z/_]{0,20}`).Draw(rt, "zone"),
+				})
+			case 5:
+				if depth < 2 {
+					elems := make([]PropertyValue, rapid.IntRange(0, 4).Draw(rt, "listLen"))
+					for i := range elems {
+						elems[i] = genVal(rt, depth+1)
+					}
+					return ListValue(elems)
+				}
+				fallthrough
 			default:
 				return StringValue(rapid.String().Draw(rt, "str"))
 			}
 		}
 
-		for range rapid.IntRange(1, 40).Draw(rt, "ops") {
-			key := PropertyKeyID(rapid.Uint32Range(0, 70000).Draw(rt, "key"))
+		for range rapid.IntRange(1, 60).Draw(rt, "ops") {
+			// Half the keys come from a small range, so overwrites and
+			// deletes of present keys are frequent; the rest span every id
+			// width.
+			key := PropertyKeyID(rapid.Uint32Range(0, 40).Draw(rt, "smallKey"))
+			if rapid.Bool().Draw(rt, "wideKey") {
+				key = PropertyKeyID(rapid.Uint32Range(0, 70000).Draw(rt, "key"))
+			}
 			if rapid.Bool().Draw(rt, "isDel") && len(model) > 0 {
 				b.del(key)
 				delete(model, key)
 			} else {
-				v := genVal(rt)
+				v := genVal(rt, 0)
 				b.set(key, v)
 				model[key] = v
 			}
 
+			if b.m != nil {
+				rt.Fatalf("an encodable bag of %d records promoted to the map tier", len(model))
+			}
 			if b.len() != len(model) {
 				rt.Fatalf("len = %d, model has %d", b.len(), len(model))
+			}
+			if got, want := bagIndexed(b.buf), len(model) > bagLinearMax; got != want {
+				rt.Fatalf("%d records: indexed = %v, want %v", len(model), got, want)
 			}
 			for k, want := range model {
 				got, ok := b.get(k)
