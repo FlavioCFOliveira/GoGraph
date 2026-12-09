@@ -1035,7 +1035,10 @@ func (op *ShortestPath) bfsShortestCycleBranch(src uint64) (expr.Value, bool, er
 		frontier = next
 	}
 
-	if !found || bestLen < op.minHops {
+	// A collision found while expanding the last admitted level can close a
+	// cycle longer than maxHops (up to 2*maxHops-1): no cycle within the bound
+	// exists then, since every one of them is witnessed below that level.
+	if !found || bestLen < op.minHops || (op.maxHops != shortestNoMaxHops && bestLen > op.maxHops) {
 		return expr.Null, false, nil
 	}
 
@@ -2192,8 +2195,11 @@ func (op *AllShortestPaths) bfsAllShortestCycleBranch(src uint64) ([]expr.ListVa
 	var witnesses []witness
 	type loopW struct{ arc scanArc }
 	var selfLoops []loopW
-	type parW struct{ first, second scanArc }
-	var parallels []parW
+	// bundles groups the level-1 arcs by neighbour, in discovery order: a
+	// bundle of k >= 2 distinct relationships between src and m closes
+	// k*(k-1) ordered 2-cycles, one per ordered pair of distinct arcs (#3323).
+	var bundles [][]scanArc
+	bundleOf := map[uint64]int{}
 
 	bestLen := -1
 	consider := func(w witness) {
@@ -2205,7 +2211,6 @@ func (op *AllShortestPaths) bfsAllShortestCycleBranch(src uint64) ([]expr.ListVa
 
 	// Level-1 seeding from src.
 	seedSeen := map[uint64]struct{}{}
-	firstArcTo := map[uint64]scanArc{}
 	var frontier []uint64
 	for _, arc := range op.branchArcs(src, seedSeen) {
 		if arc.neighbour == src {
@@ -2215,14 +2220,15 @@ func (op *AllShortestPaths) bfsAllShortestCycleBranch(src uint64) ([]expr.ListVa
 			}
 			continue
 		}
-		if prev, ok := firstArcTo[arc.neighbour]; ok {
-			parallels = append(parallels, parW{first: prev, second: arc})
+		if b, ok := bundleOf[arc.neighbour]; ok {
+			bundles[b] = append(bundles[b], arc)
 			if bestLen == -1 || 2 < bestLen {
 				bestLen = 2
 			}
 			continue
 		}
-		firstArcTo[arc.neighbour] = arc
+		bundleOf[arc.neighbour] = len(bundles)
+		bundles = append(bundles, []scanArc{arc})
 		dist[arc.neighbour] = 1
 		branchTags[arc.neighbour] = map[uint64]struct{}{arc.handle: {}}
 		apreds[arc.neighbour] = []branchPred{{parent: src, arc: arc}}
@@ -2283,7 +2289,9 @@ func (op *AllShortestPaths) bfsAllShortestCycleBranch(src uint64) ([]expr.ListVa
 		frontier = next
 	}
 
-	if bestLen == -1 || bestLen < op.minHops {
+	// As in [ShortestPath.bfsShortestCycleBranch], a witness may close a cycle
+	// longer than maxHops; then no cycle within the bound exists.
+	if bestLen == -1 || bestLen < op.minHops || (op.maxHops != shortestNoMaxHops && bestLen > op.maxHops) {
 		return nil, nil
 	}
 
@@ -2323,14 +2331,21 @@ func (op *AllShortestPaths) bfsAllShortestCycleBranch(src uint64) ([]expr.ListVa
 			emit([]cycleStep{{from: src, to: src, handle: sl.arc.handle}})
 		}
 	case 2:
-		for _, p := range parallels {
-			if err := checkCtx(); err != nil {
-				return nil, err
+		for _, bundle := range bundles {
+			m := bundle[0].neighbour
+			// Every ordered pair of distinct relationships between src and m:
+			// src-(hi)-m-(hj)-src for i != j, both orientations included.
+			for i := range bundle {
+				for j := range bundle {
+					if i == j {
+						continue
+					}
+					if err := checkCtx(); err != nil {
+						return nil, err
+					}
+					emit([]cycleStep{{src, m, bundle[i].handle}, {m, src, bundle[j].handle}})
+				}
 			}
-			m := p.first.neighbour
-			// Both orientations: src-(h1)-m-(h2)-src and src-(h2)-m-(h1)-src.
-			emit([]cycleStep{{src, m, p.first.handle}, {m, src, p.second.handle}})
-			emit([]cycleStep{{src, m, p.second.handle}, {m, src, p.first.handle}})
 		}
 	default:
 		for _, w := range witnesses {

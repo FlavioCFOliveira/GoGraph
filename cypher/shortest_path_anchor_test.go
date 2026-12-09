@@ -70,10 +70,10 @@ func TestShortestPathAnchor_Differential(t *testing.T) {
 }
 
 // anchorCheck compares, for every bound node a, the anchored query with the
-// per-pair reference restricted to a. The bound node is written on the left:
-// a pattern bound on the right only is not planned as a correlated search today
-// (recorded on rmp #3320), so its dst-rooted tree is covered at the operator
-// level (cypher/exec/shortest_path_tree_test.go).
+// per-pair reference restricted to a. The bound node is written on the left;
+// the right-bound form is gated end to end by
+// TestShortestPath_BoundAndCycle_Differential (rmp #3322), and the dst-rooted
+// tree at the operator level (cypher/exec/shortest_path_tree_test.go).
 func anchorCheck(t *testing.T, eng *cypher.Engine, seed uint64, nodes int, fn, pat, far, pred string) {
 	t.Helper()
 	shape := fmt.Sprintf("((a)%s(b%s))", pat, far)
@@ -125,10 +125,8 @@ func pruneSigsByA(t *testing.T, eng *cypher.Engine, q string) map[string]pruneRe
 }
 
 // dropCycles removes the a == b rows. Such a row is a cycle search, which the
-// operator never answers from a shared tree, so it is outside this gate; and
-// its two per-pair routes disagree today on an undirected multigraph (the BFS
-// branch-collision search omits some 2-cycles over parallel edges that the
-// exhaustive search returns; recorded on rmp #3320).
+// operator never answers from a shared tree, so it is outside this gate; cycle
+// rows are gated by TestShortestPath_BoundAndCycle_Differential (rmp #3323).
 func dropCycles(r pruneResult) pruneResult {
 	keep := func(sigs []string) []string {
 		var out []string
