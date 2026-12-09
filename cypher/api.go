@@ -12518,51 +12518,9 @@ func buildOperatorRec(
 		for k, v := range innerSchema {
 			schema[k] = v + outerWidth
 		}
-		if bopts != nil {
-			for name, info := range bopts.edgeVarMeta {
-				if _, was := preEdgeKeys[name]; was {
-					continue
-				}
-				info.srcCol += outerWidth
-				info.edgeCol += outerWidth
-				info.dstCol += outerWidth
-				if info.dirCol >= 0 {
-					info.dirCol += outerWidth // -1 means "no column", not column -1
-				}
-				bopts.edgeVarMeta[name] = info
-			}
-			for name, info := range bopts.pathVarChain {
-				if _, was := prePathChainKeys[name]; was {
-					continue
-				}
-				info.leadingCol += outerWidth
-				for i := range info.steps {
-					info.steps[i].srcCol += outerWidth
-					info.steps[i].edgeCol += outerWidth
-					info.steps[i].dstCol += outerWidth
-				}
-				bopts.pathVarChain[name] = info
-			}
-			for name, info := range bopts.pathVarMeta {
-				if _, was := prePathMetaKeys[name]; was {
-					continue
-				}
-				info.listCol += outerWidth
-				bopts.pathVarMeta[name] = info
-			}
-			for name, info := range bopts.vleRelMeta {
-				if _, was := preVLEKeys[name]; was {
-					continue
-				}
-				info.listCol += outerWidth
-				bopts.vleRelMeta[name] = info
-			}
-			for i := preTripletLen; i < len(bopts.expandTripletSeq); i++ {
-				bopts.expandTripletSeq[i].srcCol += outerWidth
-				bopts.expandTripletSeq[i].edgeCol += outerWidth
-				bopts.expandTripletSeq[i].dstCol += outerWidth
-			}
-		}
+		// The helper shifts every inner-relative metadata column, including the
+		// named-path segments and leading hops (rmp #3311). It is nil-safe.
+		shiftApplyMetaColumns(bopts, outerWidth, preEdgeKeys, prePathChainKeys, prePathMetaKeys, preVLEKeys, preTripletLen)
 		return exec.NewApply(outer, inner, arg), nil
 
 	case *ir.CorrelatedApply:

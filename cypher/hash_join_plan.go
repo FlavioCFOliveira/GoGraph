@@ -47,6 +47,7 @@ package cypher
 
 import (
 	"context"
+	"slices"
 	"sync/atomic"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
@@ -503,6 +504,24 @@ func shiftApplyMetaColumns(
 			continue
 		}
 		info.listCol += outerWidth
+		// The reconstruction ([buildPathValueFromVLEMeta]) reads the
+		// per-segment list columns and the leading-hop triplets, not the
+		// legacy listCol, so every one of them is shifted too: leaving them
+		// inner-relative made a named variable-length path bound in a plain
+		// Apply arm (`WITH 1 AS one MATCH p = (a)-[*2]-(b)`) decode the wrong
+		// column and come back as the raw hop list (rmp #3311). Both slices are
+		// copied before the shift so no snapshot sharing their backing array
+		// observes it.
+		info.segments = slices.Clone(info.segments)
+		for i := range info.segments {
+			info.segments[i].listCol += outerWidth
+		}
+		info.leadingSteps = slices.Clone(info.leadingSteps)
+		for i := range info.leadingSteps {
+			info.leadingSteps[i].srcCol += outerWidth
+			info.leadingSteps[i].edgeCol += outerWidth
+			info.leadingSteps[i].dstCol += outerWidth
+		}
 		bopts.pathVarMeta[name] = info
 	}
 	for name, info := range bopts.vleRelMeta {

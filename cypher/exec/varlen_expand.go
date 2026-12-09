@@ -915,8 +915,20 @@ func (op *VarLengthExpand) buildRow(out *Row, inputRow Row, ps pathState) {
 
 	// Build flat alternating list:
 	// [srcID, fwdPos0, dst0, dir0, fwdPos1, dst1, dir1, ...].
+	//
+	// The source cell is either the raw IntegerValue NodeID or, after a WITH
+	// projection, an upgraded NodeValue (Next accepts both). Slot 0 of the list
+	// is a NodeID by contract, and every decoder of the list
+	// (buildPathValueFromVLEMeta, decodeVLEHops) reads it as an IntegerValue,
+	// so a NodeValue is reduced to its ID there. Copying it verbatim made a
+	// named path bound after a WITH undecodable: `p` was null and `length(p)`
+	// was the raw list size (rmp #3311). The zero-hop endpoint column below
+	// keeps the source cell's own shape, as the pruned traversal does.
 	pathList := make(expr.ListValue, 1+VLEHopStride*len(ps.path))
 	pathList[0] = srcID
+	if nv, ok := srcID.(expr.NodeValue); ok {
+		pathList[0] = expr.IntegerValue(int64(nv.ID))
+	}
 	for i, step := range ps.path {
 		dir := VLEDirForward
 		if step.reversed {
