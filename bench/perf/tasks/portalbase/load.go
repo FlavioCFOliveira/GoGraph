@@ -166,6 +166,7 @@ type loader struct {
 	fid  map[string]int64
 	recs int64
 	ps   []prop
+	at   rowPos // the record being normalised; file "" outside the row loops
 
 	seen        map[string]struct{}
 	contracts   map[string]uint32
@@ -187,6 +188,12 @@ type loader struct {
 	annOrder    []string
 	prevs       []prevRef
 	modSeq      map[string]int
+
+	// Source units in emission order, one per year (registry: one).
+	srcContracts     []recSource[map[string]*contractXLSX, contractJSON]
+	srcAnnouncements []recSource[*xlsxTable, announcementJSON]
+	srcModifications []recSource[*xlsxTable, modificationJSON]
+	srcRegistry      recSource[*xlsxTable, registryJSON]
 }
 
 // Entity aggregate kinds (agg index).
@@ -227,15 +234,137 @@ func newLoader(ctx context.Context, ds Dataset, s sink) *loader {
 // Load reads every file of ds, applies the normalisation rules of
 // docs/benchmarks/portalbase-dataset.md § 3 and emits the graph of § 5 to s.
 // It is the whole ingestion except the graph writes, which s performs.
-func load(ctx context.Context, ds Dataset, s sink) (LoadResult, error) {
+//
+// With decoders = 0 everything runs on the calling goroutine. With
+// decoders > 0, that many workers decode the source units (xlsx side and
+// JSON records) ahead of the normaliser, in bounded channels, and, unless s
+// is a discardSink, one writer goroutine applies the writes to s. The
+// normaliser still consumes the units and emits the graph in the same order,
+// so the emissions, the digest, the counts and the first error are those of
+// the sequential load. Every goroutine has ended when load returns.
+func load(ctx context.Context, ds Dataset, s sink, decoders int) (LoadResult, error) {
+	lctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	l := newLoader(ctx, ds, s)
-	steps := []func() error{l.loadContracts, l.loadAnnouncements, l.loadModifications, l.loadRegistry, l.finish}
-	for _, step := range steps {
-		if err := step(); err != nil {
-			return LoadResult{}, err
+	var p *pipeline
+	if decoders > 0 {
+		p = &pipeline{ctx: lctx}
+	}
+	l.plan(p)
+	var w *asyncSink
+	if p != nil {
+		p.start(decoders)
+		defer func() {
+			cancel()
+			p.wait()
+		}()
+		if _, discard := s.(discardSink); !discard {
+			w = newAsyncSink(lctx, s, &l.at)
+			l.sink = w
 		}
 	}
+	var err error
+	steps := []func() error{l.loadContracts, l.loadAnnouncements, l.loadModifications, l.loadRegistry, l.finish}
+	for _, step := range steps {
+		if err = step(); err != nil {
+			break
+		}
+	}
+	if w != nil {
+		if err != nil {
+			cancel() // drop the queued writes
+		}
+		err = w.finish(err)
+	}
+	if err != nil {
+		return LoadResult{}, err
+	}
 	return LoadResult{Volumes: l.vol, Records: l.recs, Digest: uint64(l.dig), Fidelity: l.fid}, nil
+}
+
+// plan registers the source units of l.ds in emission order: inline sources
+// when p is nil, pipeline units otherwise.
+func (l *loader) plan(p *pipeline) {
+	ds := l.ds
+	for _, y := range ds.Years {
+		name := contractsZip(y)
+		l.srcContracts = append(l.srcContracts, addUnit(p, unitDecoder[map[string]*contractXLSX, contractJSON]{
+			readHead: func() (map[string]*contractXLSX, error) { return readContractsXLSX(ds, y) },
+			path:     ds.path(name), name: name, zipped: true,
+		}))
+	}
+	for _, y := range ds.Years {
+		xname, name := announcementsXLSX(y), announcementsJSON(y)
+		l.srcAnnouncements = append(l.srcAnnouncements, addUnit(p, unitDecoder[*xlsxTable, announcementJSON]{
+			readHead: func() (*xlsxTable, error) {
+				return readCheckedXLSX(ds, xname, announcementsXLSXHeader, announcementsXLSXCols)
+			},
+			path: ds.path(name), name: name,
+		}))
+	}
+	for _, y := range ds.Years {
+		xname, name := modificationsXLSX(y), modificationsJSON(y)
+		l.srcModifications = append(l.srcModifications, addUnit(p, unitDecoder[*xlsxTable, modificationJSON]{
+			readHead: func() (*xlsxTable, error) {
+				return readCheckedXLSX(ds, xname, modificationsXLSXHeader, modificationsXLSXCols)
+			},
+			path: ds.path(name), name: name,
+		}))
+	}
+	l.srcRegistry = addUnit(p, unitDecoder[*xlsxTable, registryJSON]{
+		readHead: func() (*xlsxTable, error) {
+			return readCheckedXLSX(ds, registryXLSXName, registryXLSXHeader, registryXLSXCols)
+		},
+		path: ds.path(registryJSONName), name: registryJSONName,
+	})
+}
+
+// readCheckedXLSX reads the wanted columns of an xlsx file and checks its row
+// count.
+func readCheckedXLSX(ds Dataset, name string, header, cols []string) (*xlsxTable, error) {
+	t, err := readXLSXColumns(ds.path(name), header, cols)
+	if err != nil {
+		return nil, err
+	}
+	if err := ds.checkRows(name, int64(t.rows)); err != nil {
+		return nil, err
+	}
+	return t, nil
+}
+
+// rowPos names the source record whose normalisation emits a write.
+type rowPos struct {
+	file string
+	row  int64
+}
+
+// wrap attributes err to the record, as the row loops report it.
+func (p rowPos) wrap(err error) error {
+	if p.file == "" {
+		return err
+	}
+	return fmt.Errorf("%s row %d: %w", p.file, p.row, err)
+}
+
+// leaveRows ends a row loop: later writes belong to no record.
+func (l *loader) leaveRows() { l.at = rowPos{} }
+
+// atRow attributes a record's normalisation error to the record, unless the
+// writer goroutine already attributed it.
+func (l *loader) atRow(err error) error {
+	if _, ok := errors.AsType[*attributedError](err); ok {
+		return err
+	}
+	return l.at.wrap(err)
+}
+
+// fromSink returns a sink error as the loader reports it: an error the
+// writer goroutine already attributed is returned as is.
+func fromSink(err error, attribute func(error) error) error {
+	if _, ok := errors.AsType[*attributedError](err); ok {
+		return err
+	}
+	return attribute(err)
 }
 
 // ---- emission ------------------------------------------------------------
@@ -249,7 +378,7 @@ func (l *loader) node(label, key string, ps []prop) (string, error) {
 	l.dig.str(id)
 	l.dig.props(ps)
 	if err := l.sink.node(id, label, ps); err != nil {
-		return "", fmt.Errorf("portalbase: node %s: %w", id, err)
+		return "", fromSink(err, func(err error) error { return nodeError(id, err) })
 	}
 	return id, nil
 }
@@ -262,7 +391,7 @@ func (l *loader) setProps(id string, ps []prop) error {
 	l.dig.str(id)
 	l.dig.props(ps)
 	if err := l.sink.setProps(id, ps); err != nil {
-		return fmt.Errorf("portalbase: properties of %s: %w", id, err)
+		return fromSink(err, func(err error) error { return propsError(id, err) })
 	}
 	return nil
 }
@@ -275,7 +404,7 @@ func (l *loader) edge(src, dst, typ string, ps []prop) error {
 	l.dig.str(dst)
 	l.dig.props(ps)
 	if err := l.sink.edge(src, dst, typ, ps); err != nil {
-		return fmt.Errorf("portalbase: %s %s->%s: %w", typ, src, dst, err)
+		return fromSink(err, func(err error) error { return edgeError(src, dst, typ, err) })
 	}
 	return nil
 }
@@ -412,11 +541,14 @@ func (l *loader) tick() error {
 	return nil
 }
 
-func (l *loader) path(name string) string { return filepath.Join(l.ds.Dir, name) }
+func (ds Dataset) path(name string) string { return filepath.Join(ds.Dir, name) }
 
 // checkRows compares a file's record count with the expected count.
-func (l *loader) checkRows(name string, n int64) error {
-	if want, ok := l.ds.Rows[name]; ok && want != n {
+func (l *loader) checkRows(name string, n int64) error { return l.ds.checkRows(name, n) }
+
+// checkRows compares a file's record count with the expected count.
+func (ds Dataset) checkRows(name string, n int64) error {
+	if want, ok := ds.Rows[name]; ok && want != n {
 		return fmt.Errorf("%w: %s holds %d records, expected %d", ErrSource, name, n, want)
 	}
 	return nil
@@ -430,13 +562,12 @@ type contractXLSX struct {
 	basePrice, effective, estimate xcell
 }
 
-func (l *loader) readContractsXLSX(y int) (map[string]*contractXLSX, error) {
+// readContractsXLSX reads the contracts xlsx of year y, keyed by idcontrato.
+// It reads only ds, so a decode worker may run it.
+func readContractsXLSX(ds Dataset, y int) (map[string]*contractXLSX, error) {
 	name := contractsXLSX(y)
-	t, err := readXLSXColumns(l.path(name), contractsXLSXHeader, contractsXLSXCols)
+	t, err := readCheckedXLSX(ds, name, contractsXLSXHeader, contractsXLSXCols)
 	if err != nil {
-		return nil, err
-	}
-	if err := l.checkRows(name, int64(t.rows)); err != nil {
 		return nil, err
 	}
 	out := make(map[string]*contractXLSX, t.rows)
@@ -493,29 +624,26 @@ func (l *loader) xlsxMoney(field string, j float64, c xcell, nullable bool) (flo
 }
 
 func (l *loader) loadContracts() error {
-	for _, y := range l.ds.Years {
-		if err := l.loadContractYear(y); err != nil {
+	for i, y := range l.ds.Years {
+		if err := l.loadContractYear(y, l.srcContracts[i]); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (l *loader) loadContractYear(y int) error {
-	xs, err := l.readContractsXLSX(y)
+func (l *loader) loadContractYear(y int, src recSource[map[string]*contractXLSX, contractJSON]) error {
+	defer src.close()
+	defer l.leaveRows()
+	xs, err := src.head()
 	if err != nil {
 		return err
 	}
 	name := contractsZip(y)
-	a, err := openJSONArray(l.path(name), name, true)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = a.Close() }() // read-only
 	var row int64
 	for {
-		var r contractJSON
-		if err := a.next(&r); errors.Is(err, io.EOF) {
+		r, err := src.next()
+		if errors.Is(err, io.EOF) {
 			break
 		} else if err != nil {
 			return err
@@ -525,8 +653,9 @@ func (l *loader) loadContractYear(y int) error {
 			return fmt.Errorf("%w: %s row %d: contract %q has no xlsx row", ErrSource, name, row, r.ID)
 		}
 		delete(xs, r.ID)
-		if err := l.contract(&r, x, name, row); err != nil {
-			return fmt.Errorf("%s row %d: %w", name, row, err)
+		l.at = rowPos{name, row}
+		if err := l.contract(r, x, name, row); err != nil {
+			return l.atRow(err)
 		}
 		row++
 		if err := l.tick(); err != nil {
@@ -955,8 +1084,8 @@ func (l *loader) criterion(lid string, pos int, name string, weight float64, cty
 // ---- announcements -----------------------------------------------------------
 
 func (l *loader) loadAnnouncements() error {
-	for _, y := range l.ds.Years {
-		if err := l.loadAnnouncementYear(y); err != nil {
+	for i, y := range l.ds.Years {
+		if err := l.loadAnnouncementYear(y, l.srcAnnouncements[i]); err != nil {
 			return err
 		}
 	}
@@ -1032,25 +1161,18 @@ type announcementXLSX struct {
 	info         string
 }
 
-func (l *loader) loadAnnouncementYear(y int) error {
-	xname := announcementsXLSX(y)
-	t, err := readXLSXColumns(l.path(xname), announcementsXLSXHeader, announcementsXLSXCols)
+func (l *loader) loadAnnouncementYear(y int, src recSource[*xlsxTable, announcementJSON]) error {
+	defer src.close()
+	defer l.leaveRows()
+	t, err := src.head()
 	if err != nil {
 		return err
 	}
-	if err := l.checkRows(xname, int64(t.rows)); err != nil {
-		return err
-	}
-	name := announcementsJSON(y)
-	a, err := openJSONArray(l.path(name), name, false)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = a.Close() }() // read-only
+	xname, name := announcementsXLSX(y), announcementsJSON(y)
 	var row int64
 	for {
-		var r announcementJSON
-		if err := a.next(&r); errors.Is(err, io.EOF) {
+		r, err := src.next()
+		if errors.Is(err, io.EOF) {
 			break
 		} else if err != nil {
 			return err
@@ -1062,8 +1184,9 @@ func (l *loader) loadAnnouncementYear(y int) error {
 			return fmt.Errorf("%w: %s row %d: IDAnuncio %q, xlsx %q", ErrSource, name, row, r.ID, xid)
 		}
 		x := announcementXLSX{proposalDays: t.cell(int(row), 1), info: t.cell(int(row), 2).v}
-		if err := l.announcement(&r, &x, name, row); err != nil {
-			return fmt.Errorf("%s row %d: %w", name, row, err)
+		l.at = rowPos{name, row}
+		if err := l.announcement(r, &x, name, row); err != nil {
+			return l.atRow(err)
 		}
 		row++
 		if err := l.tick(); err != nil {
@@ -1291,33 +1414,26 @@ func (l *loader) announcementLots(aid, annID string, lots []announcementLotJSON)
 // ---- modifications --------------------------------------------------------
 
 func (l *loader) loadModifications() error {
-	for _, y := range l.ds.Years {
-		if err := l.loadModificationYear(y); err != nil {
+	for i, y := range l.ds.Years {
+		if err := l.loadModificationYear(y, l.srcModifications[i]); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (l *loader) loadModificationYear(y int) error {
-	xname := modificationsXLSX(y)
-	t, err := readXLSXColumns(l.path(xname), modificationsXLSXHeader, modificationsXLSXCols)
+func (l *loader) loadModificationYear(y int, src recSource[*xlsxTable, modificationJSON]) error {
+	defer src.close()
+	defer l.leaveRows()
+	t, err := src.head()
 	if err != nil {
 		return err
 	}
-	if err := l.checkRows(xname, int64(t.rows)); err != nil {
-		return err
-	}
-	name := modificationsJSON(y)
-	a, err := openJSONArray(l.path(name), name, false)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = a.Close() }() // read-only
+	xname, name := modificationsXLSX(y), modificationsJSON(y)
 	var row int64
 	for {
-		var r modificationJSON
-		if err := a.next(&r); errors.Is(err, io.EOF) {
+		r, err := src.next()
+		if errors.Is(err, io.EOF) {
 			break
 		} else if err != nil {
 			return err
@@ -1328,8 +1444,9 @@ func (l *loader) loadModificationYear(y int) error {
 		if xid := t.cell(int(row), 0).v; xid != r.ContractID {
 			return fmt.Errorf("%w: %s row %d: idcontrato %q, xlsx %q", ErrSource, name, row, r.ContractID, xid)
 		}
-		if err := l.modification(&r, t.cell(int(row), 1).v, name, row); err != nil {
-			return fmt.Errorf("%s row %d: %w", name, row, err)
+		l.at = rowPos{name, row}
+		if err := l.modification(r, t.cell(int(row), 1).v, name, row); err != nil {
+			return l.atRow(err)
 		}
 		row++
 		if err := l.tick(); err != nil {
@@ -1416,22 +1533,17 @@ func (l *loader) modification(r *modificationJSON, info, file string, row int64)
 // ---- registry ------------------------------------------------------------
 
 func (l *loader) loadRegistry() error {
-	t, err := readXLSXColumns(l.path(registryXLSXName), registryXLSXHeader, registryXLSXCols)
+	src := l.srcRegistry
+	defer src.close()
+	defer l.leaveRows()
+	t, err := src.head()
 	if err != nil {
 		return err
 	}
-	if err := l.checkRows(registryXLSXName, int64(t.rows)); err != nil {
-		return err
-	}
-	a, err := openJSONArray(l.path(registryJSONName), registryJSONName, false)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = a.Close() }() // read-only
 	var row int64
 	for {
-		var r registryJSON
-		if err := a.next(&r); errors.Is(err, io.EOF) {
+		r, err := src.next()
+		if errors.Is(err, io.EOF) {
 			break
 		} else if err != nil {
 			return err
@@ -1439,8 +1551,9 @@ func (l *loader) loadRegistry() error {
 		if row >= int64(t.rows) {
 			return fmt.Errorf("%w: %s has more records than %s", ErrSource, registryJSONName, registryXLSXName)
 		}
-		if err := l.registry(&r, t.cell(int(row), 0), t.cell(int(row), 1), row); err != nil {
-			return fmt.Errorf("%s row %d: %w", registryJSONName, row, err)
+		l.at = rowPos{registryJSONName, row}
+		if err := l.registry(r, t.cell(int(row), 0), t.cell(int(row), 1), row); err != nil {
+			return l.atRow(err)
 		}
 		row++
 		if err := l.tick(); err != nil {

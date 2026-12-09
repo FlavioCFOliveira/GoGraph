@@ -39,6 +39,13 @@ const (
 	// read. Only the full selection has external volumes to verify against.
 	// Scale tiny ignores it: the synthetic sample has its own years.
 	PropYears = "portalbase.years"
+	// PropDecoders is the number of goroutines that decode the source files
+	// (xlsx side and JSON records) ahead of the normaliser in
+	// PortalBaseParse and PortalBaseIngest; with a value above 0,
+	// PortalBaseIngest also writes the graph on its own goroutine. 0 runs
+	// the whole load on one goroutine. The value never changes what is
+	// loaded: emissions, counts and digest are those of the sequential load.
+	PropDecoders = "portalbase.decoders"
 	// DefaultCache is PropCache's default.
 	DefaultCache = "/Volumes/DataAUX/datasets/portalbase/raw"
 )
@@ -179,13 +186,16 @@ func Register(reg *perf.Registry) error { return RegisterWith(reg, NewKeys()) }
 func RegisterWith(reg *perf.Registry, k Keys) error {
 	f := &family{k: k}
 	types := f.types()
-	errs := make([]error, 0, 2+len(types))
+	errs := make([]error, 0, 3+len(types))
 	errs = append(errs,
 		reg.RegisterProperty(perf.ParamSpec{Name: PropCache, Kind: perf.KindString, Default: DefaultCache, NoSweep: true,
 			RequiresTask: "PortalBaseFetch", Doc: "download cache of the real Portal BASE snapshot (outside the repository)"}),
 		reg.RegisterProperty(perf.ParamSpec{Name: PropYears, Kind: perf.KindString, NoSweep: true,
 			RequiresTask: "PortalBaseFetch", Check: func(s string) error { _, err := parseYears(s); return err },
-			Doc: "years of the real snapshot to load: empty for the scale's selection, or a comma-separated list such as 2025"}))
+			Doc: "years of the real snapshot to load: empty for the scale's selection, or a comma-separated list such as 2025"}),
+		reg.RegisterProperty(perf.ParamSpec{Name: PropDecoders, Kind: perf.KindInt, Default: strconv.Itoa(DefaultDecoders), NoSweep: true,
+			RequiresTask: "PortalBaseFetch", Check: checkDecoders,
+			Doc: "goroutines decoding the source files ahead of the normaliser, plus one graph writer (0: the sequential load)"}))
 	for _, tt := range types {
 		errs = append(errs, reg.Register(tt))
 	}
@@ -505,14 +515,18 @@ func union(a, b map[string]int64) map[string]int64 {
 // the result is counted and digested but not written. Count: source records.
 func (f *family) newParse(perf.Params) (perf.Task, error) {
 	var (
-		st  *Store
-		ds  Dataset
-		res LoadResult
+		st       *Store
+		ds       Dataset
+		res      LoadResult
+		decoders int
 	)
 	t := &task{}
 	t.setup = func(_ context.Context, rc *perf.RunContext) error {
 		var err error
 		if st, err = f.located(rc); err != nil {
+			return err
+		}
+		if decoders, err = propDecoders(rc); err != nil {
 			return err
 		}
 		st.mu.Lock()
@@ -522,7 +536,7 @@ func (f *family) newParse(perf.Params) (perf.Task, error) {
 	}
 	t.do = func(ctx context.Context, _ *perf.RunContext) (perf.Result, error) {
 		var err error
-		if res, err = load(ctx, ds, discardSink{}); err != nil {
+		if res, err = load(ctx, ds, discardSink{}, decoders); err != nil {
 			return perf.Result{}, err
 		}
 		return perf.Result{Count: res.Records, Digest: res.Digest}, nil
@@ -561,11 +575,12 @@ func (f *family) newIngest(p perf.Params) (perf.Task, error) {
 		return nil, err
 	}
 	var (
-		st      *Store
-		ds      Dataset
-		dataDir string
-		dir     string
-		res     LoadResult
+		st       *Store
+		ds       Dataset
+		dataDir  string
+		dir      string
+		res      LoadResult
+		decoders int
 	)
 	t := &task{}
 	t.setup = func(_ context.Context, rc *perf.RunContext) error {
@@ -578,6 +593,9 @@ func (f *family) newIngest(p perf.Params) (perf.Task, error) {
 		}
 		if dataDir == "" {
 			return fixture.ErrNoDataDir
+		}
+		if decoders, err = propDecoders(rc); err != nil {
+			return err
 		}
 		st.mu.Lock()
 		defer st.mu.Unlock()
@@ -605,9 +623,9 @@ func (f *family) newIngest(p perf.Params) (perf.Task, error) {
 	t.do = func(ctx context.Context, _ *perf.RunContext) (perf.Result, error) {
 		var err error
 		if path == PathBulk {
-			res, err = ingestBulk(ctx, ds, dir)
+			res, err = ingestBulk(ctx, ds, dir, decoders)
 		} else {
-			res, err = ingestTxn(ctx, ds, dir, int(batch))
+			res, err = ingestTxn(ctx, ds, dir, int(batch), decoders)
 		}
 		if err != nil {
 			return perf.Result{}, errors.Join(err, os.RemoveAll(filepath.Dir(dir)))
@@ -634,10 +652,20 @@ func (f *family) newIngest(p perf.Params) (perf.Task, error) {
 	return t, nil
 }
 
-// ingestBulk loads ds into a bulkimport.Builder and publishes it into dir.
-func ingestBulk(ctx context.Context, ds Dataset, dir string) (LoadResult, error) {
+// propDecoders reads PropDecoders.
+func propDecoders(rc *perf.RunContext) (int, error) {
+	n, err := rc.PropInt(PropDecoders)
+	if err != nil {
+		return 0, err
+	}
+	return int(n), nil
+}
+
+// ingestBulk loads ds into a bulkimport.Builder with the given number of
+// decoders (see load) and publishes it into dir.
+func ingestBulk(ctx context.Context, ds Dataset, dir string, decoders int) (LoadResult, error) {
 	s := newBulkSink(expectNodes(ds))
-	res, err := load(ctx, ds, s)
+	res, err := load(ctx, ds, s, decoders)
 	if err != nil {
 		return LoadResult{}, err
 	}
@@ -663,9 +691,10 @@ func expectNodes(ds Dataset) int {
 	return 1 << 16
 }
 
-// ingestTxn loads ds through durable transactions of batch operations into a
-// new store at dir, then checkpoints and closes it.
-func ingestTxn(ctx context.Context, ds Dataset, dir string, batch int) (LoadResult, error) {
+// ingestTxn loads ds with the given number of decoders (see load) through
+// durable transactions of batch operations into a new store at dir, then
+// checkpoints and closes it.
+func ingestTxn(ctx context.Context, ds Dataset, dir string, batch, decoders int) (LoadResult, error) {
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return LoadResult{}, err
 	}
@@ -677,7 +706,7 @@ func ingestTxn(ctx context.Context, ds Dataset, dir string, batch int) (LoadResu
 	if err != nil {
 		return LoadResult{}, errors.Join(err, o.Close())
 	}
-	res, err := load(ctx, ds, s)
+	res, err := load(ctx, ds, s, decoders)
 	if err == nil {
 		err = s.commit(false)
 	}

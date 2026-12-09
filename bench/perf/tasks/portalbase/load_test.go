@@ -39,7 +39,7 @@ func synthetic(t *testing.T) Truth {
 func TestLoadSyntheticMatchesTruth(t *testing.T) {
 	t.Parallel()
 	truth := synthetic(t)
-	res, err := load(context.Background(), truth.Dataset, discardSink{})
+	res, err := load(context.Background(), truth.Dataset, discardSink{}, DefaultDecoders)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -70,7 +70,7 @@ func TestLoadSyntheticMatchesTruth(t *testing.T) {
 		}
 	}
 	// Determinism: the same input gives the same counts and digest.
-	again, err := load(context.Background(), truth.Dataset, discardSink{})
+	again, err := load(context.Background(), truth.Dataset, discardSink{}, DefaultDecoders)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,9 +116,9 @@ func TestIngestPathsAndOpen(t *testing.T) {
 			err error
 		)
 		if path == PathBulk {
-			res, err = ingestBulk(ctx, truth.Dataset, dir)
+			res, err = ingestBulk(ctx, truth.Dataset, dir, DefaultDecoders)
 		} else {
-			res, err = ingestTxn(ctx, truth.Dataset, dir, 997)
+			res, err = ingestTxn(ctx, truth.Dataset, dir, 997, DefaultDecoders)
 		}
 		if err != nil {
 			t.Fatalf("%s: %v", path, err)
@@ -174,7 +174,7 @@ func TestFailedIngestLeavesNoStore(t *testing.T) {
 	broken := truth.Dataset
 	broken.Rows = map[string]int64{registryJSONName: 1} // the last file contradicts its count
 	dir := filepath.Join(t.TempDir(), "store")
-	if _, err := ingestBulk(context.Background(), broken, dir); !errors.Is(err, ErrSource) {
+	if _, err := ingestBulk(context.Background(), broken, dir, DefaultDecoders); !errors.Is(err, ErrSource) {
 		t.Fatalf("bulk: %v", err)
 	}
 	if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
@@ -182,7 +182,7 @@ func TestFailedIngestLeavesNoStore(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := ingestTxn(ctx, truth.Dataset, filepath.Join(t.TempDir(), "store"), 100); err == nil {
+	if _, err := ingestTxn(ctx, truth.Dataset, filepath.Join(t.TempDir(), "store"), 100, DefaultDecoders); err == nil {
 		t.Fatal("txn: a cancelled ingestion succeeded")
 	}
 }

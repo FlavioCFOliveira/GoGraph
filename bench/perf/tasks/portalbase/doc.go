@@ -83,5 +83,16 @@
 // Store state is guarded by its mutex; once PortalBaseOpen has run, Store's
 // Engine and Graph are safe for concurrent use by any number of query
 // workers. Fetch, the loader, the sinks and the xlsx reader are used by one
-// goroutine at a time and spawn none.
+// goroutine at a time.
+//
+// A load with portalbase.decoders = W > 0 (default 4) spawns W decode workers
+// and, when it writes a graph, one writer goroutine. The workers take the
+// source units (per year: contracts, announcements, modifications; then the
+// registry) in reading order and decode each (xlsx side, then JSON records)
+// into its own bounded channel (16 chunks of 256 records); the normaliser
+// consumes the units strictly in that order, and the writer applies its
+// writes in emission order (16 batches of 1024 writes in flight). The
+// emissions, counts, digest and first error are therefore those of the
+// sequential load (W = 0, no goroutine). Every goroutine ends before the
+// load returns: on completion, on the first error and on cancellation.
 package portalbase
