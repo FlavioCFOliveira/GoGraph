@@ -106,14 +106,16 @@ func resolveIndex(idx, length int) int {
 // evalListComprehension evaluates [variable IN source WHERE predicate | projection].
 //
 // If predicate is nil, all elements pass. If projection is nil, the element
-// itself is the output. A NULL source is treated as an empty list.
+// itself is the output. A NULL source yields NULL (null in, null out), so
+// `[x IN nodes(p) | x]` over the null path of an unmatched OPTIONAL MATCH is
+// NULL, as `nodes(null)` is (openCypher TCK Path1 [1], Path2 [3]; rmp #3324).
 func evalListComprehension(n *ast.ListComprehension, row RowContext, st *evalCallState, params map[string]Value, reg FunctionRegistry) (Value, error) {
 	src, err := evalExpr(n.Source, row, st, params, reg)
 	if err != nil {
 		return nil, err
 	}
 	if IsNull(src) {
-		return ListValue{}, nil
+		return Null, nil
 	}
 	list, ok := src.(ListValue)
 	if !ok {

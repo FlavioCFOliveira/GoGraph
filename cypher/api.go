@@ -17752,6 +17752,35 @@ func buildPathValueFromChainInfo(row exec.Row, cinfo pathChainInfo, g *lpg.ReadV
 	return expr.PathValue{Nodes: nodes, Relationships: rels}, true
 }
 
+// chainHopNullPadded reports whether row carries a raw leading node for
+// the fixed-length named path cinfo but a null relationship or destination
+// column in at least one step: the shape [exec.OptionalApply] emits when the
+// OPTIONAL MATCH binding the path matched nothing for a bound anchor.
+func chainHopNullPadded(row exec.Row, cinfo pathChainInfo) bool {
+	if cinfo.leadingCol >= len(row) {
+		return false
+	}
+	// Only the raw anchor shapes qualify: after a projection the column holds
+	// the projected PathValue and the step columns belong to other variables.
+	switch row[cinfo.leadingCol].(type) {
+	case expr.NodeValue, expr.IntegerValue:
+	default:
+		return false
+	}
+	for _, step := range cinfo.steps {
+		if step.edgeCol >= len(row) || step.dstCol >= len(row) {
+			return false
+		}
+		if e := row[step.edgeCol]; e == nil || expr.IsNull(e) {
+			return true
+		}
+		if d := row[step.dstCol]; d == nil || expr.IsNull(d) {
+			return true
+		}
+	}
+	return false
+}
+
 // buildPathValueFromVLEMeta reconstructs an [expr.PathValue] from the flat
 // alternating ListValue [srcID, fwdPos0, dst0, dir0, fwdPos1, dst1, dir1, …]
 // (stride [exec.VLEHopStride]) that the
@@ -18131,6 +18160,15 @@ func populateRowCtx(slots []expr.Value, row exec.Row, bp *rowBindPlan, arena *po
 			if k&bindPathChain != 0 {
 				if pv, ok := buildPathValueFromChainInfo(row, b.meta.chain, g, bopts); ok {
 					slots[i] = pv
+					continue
+				}
+				// An OPTIONAL MATCH that bound no row null-pads the hop
+				// columns but keeps the anchor in leadingCol, the column the
+				// kinds below read: falling through would bind the path to
+				// its anchor node. The path is null, as the projection fast
+				// path already answers (rmp #3324).
+				if chainHopNullPadded(row, b.meta.chain) {
+					slots[i] = expr.Null
 					continue
 				}
 			}
