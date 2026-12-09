@@ -858,6 +858,27 @@ func evalBinaryOp(n *ast.BinaryOp, row RowContext, st *evalCallState, params map
 		return eval3VLOR(n, row, st, params, reg)
 	}
 
+	// `n.prop < <date>` on a lazily-resolved node compares the stored Date's
+	// day count without boxing it (rmp #3330); see evalDatePropertyOrdering.
+	switch n.Operator {
+	case "<", "<=", ">", ">=":
+		if v, handled, err := evalDatePropertyOrdering(n, row, st, params, reg); handled || err != nil {
+			return v, err
+		}
+	}
+
+	// `<date> ± <folded duration call>` — Q076's `firstSeen + duration({months:
+	// 12})` — is a pure function of the two values, so the last result is reused
+	// while they repeat (rmp #3330); see evalDateOffset.
+	switch n.Operator {
+	case "+", "-":
+		if fi, ok := n.Right.(*ast.FunctionInvocation); ok {
+			if host, ok := reg.(callSiteHost); ok {
+				return evalDateOffset(n, fi, host, row, st, params, reg)
+			}
+		}
+	}
+
 	// A COUNT { … } compared against an integer literal never needs the exact
 	// count — only enough of it to decide the comparison. When the wired
 	// SubqueryEvaluator can stop early, give it the ceiling (#2232). See
@@ -928,6 +949,159 @@ func evalBinaryOp(n *ast.BinaryOp, row RowContext, st *evalCallState, params map
 	default:
 		return nil, &EvalError{Msg: fmt.Sprintf("unsupported binary operator %q", n.Operator)}
 	}
+}
+
+// evalDateOffset evaluates `left op right` for op "+" or "-" when right is a
+// function call and the registry hosts the statement's call sites. It evaluates
+// the operands in the generic order and, when left is a [DateValue], right a
+// [DurationValue] and right's call site is folded (its value is fixed for the
+// statement), reuses the result memoised on that site while left and right
+// equal the memoised operands; any other operands take [evalArith] unchanged.
+//
+// This is the row-invariant hoisting of rmp #3330 in the only form the
+// evaluator can prove without the planner: the result is a pure function of
+// two values compared exactly (Date ± Duration reads no clock and no row), so
+// reusing it for equal operands is indistinguishable from recomputing it. A
+// filter `c.d < firstSeen + duration({months: 12})` under a per-outer-row
+// argument then shifts the date once per distinct firstSeen, not once per inner
+// row. The memo is one atomic pointer per site, so concurrent evaluation of one
+// statement is safe; a miss replaces it, so the memo is bounded at one entry.
+func evalDateOffset(n *ast.BinaryOp, fi *ast.FunctionInvocation, host callSiteHost, row RowContext, st *evalCallState, params map[string]Value, reg FunctionRegistry) (Value, error) {
+	left, err := evalExpr(n.Left, row, st, params, reg)
+	if err != nil {
+		return nil, err
+	}
+	right, err := evalExpr(fi, row, st, params, reg)
+	if err != nil {
+		return nil, err
+	}
+	ld, lok := left.(DateValue)
+	rd, rok := right.(DurationValue)
+	if !lok || !rok {
+		return evalArith(st, n.Operator, left, right)
+	}
+	site := resolveCallSite(host, fi, reg)
+	if site == nil || !site.fold || site.noFold.Load() {
+		return evalArith(st, n.Operator, left, right)
+	}
+	if m := site.offset.Load(); m != nil && m.left == ld && m.right == rd && m.op == n.Operator {
+		return m.result, nil
+	}
+	v, err := evalArith(st, n.Operator, left, right)
+	if err != nil {
+		return nil, err
+	}
+	site.offset.Store(&dateOffsetMemo{left: ld, right: rd, result: v, op: n.Operator})
+	return v, nil
+}
+
+// nodeDateReader is the optional [NodeResolver] capability behind
+// [evalDatePropertyOrdering]: it reads a node property and, when it holds a
+// Date, returns the Date's day count since 1970-01-01 without boxing a [Value].
+// present is false when the node does not carry key; isDate is false when it
+// carries a value of another kind, which the caller then reads with
+// [NodeResolver.NodeProperty].
+//
+// The interface is unexported on purpose, as [callSiteHost] is: it is an
+// internal contract between this package and the engine's resolver, not an
+// extension point. Implementations must read at the same instant, and with the
+// same visibility, as their NodeProperty.
+type nodeDateReader interface {
+	NodeDateProperty(id uint64, key string) (days int64, isDate, present bool)
+}
+
+// evalDatePropertyOrdering answers `v.key op right` for an ordering operator
+// when v is a [*LazyNodeValue] whose resolver implements [nodeDateReader] and
+// right evaluates to a [DateValue]: a stored Date is compared by day count, so
+// the property is neither boxed by the storage read nor converted to a
+// DateValue (rmp #3330). handled is false when the shape does not apply; the
+// caller then evaluates the comparison generically.
+//
+// The verdict is the generic one. Two Dates order as their day counts order,
+// which is the (year, month, day) order [compareValues] applies; a missing
+// property is NULL, and NULL compared with a Date is NULL; a stored value of
+// any other kind takes the generic [evalOrdering] with the boxed read. The
+// operands are evaluated in the generic order — the receiver, the property
+// read (which cannot fail on a lazy node), then right — so an error from
+// right surfaces exactly as before. The receiver must be a variable, so that
+// reading it again on the fallback path observes the same value.
+func evalDatePropertyOrdering(n *ast.BinaryOp, row RowContext, st *evalCallState, params map[string]Value, reg FunctionRegistry) (v Value, handled bool, err error) {
+	p, ok := n.Left.(*ast.Property)
+	if !ok {
+		return nil, false, nil
+	}
+	rv, ok := p.Receiver.(*ast.Variable)
+	if !ok {
+		return nil, false, nil
+	}
+	recv, _ := row.Get(rv.Name)
+	lz, ok := recv.(*LazyNodeValue)
+	if !ok || lz.res == nil {
+		return nil, false, nil
+	}
+	dr, ok := lz.res.(nodeDateReader)
+	if !ok {
+		return nil, false, nil
+	}
+	right, err := evalExpr(n.Right, row, st, params, reg)
+	if err != nil {
+		return nil, true, err
+	}
+	if rd, isDate := right.(DateValue); isDate && canonicalDate(rd) {
+		days, stored, present := dr.NodeDateProperty(lz.id, p.Key)
+		if !present {
+			return Null, true, nil
+		}
+		if stored {
+			c := cmpInt64(days, epochDays(rd))
+			switch n.Operator {
+			case "<":
+				return BoolValue(c < 0), true, nil
+			case "<=":
+				return BoolValue(c <= 0), true, nil
+			case ">":
+				return BoolValue(c > 0), true, nil
+			default: // ">="
+				return BoolValue(c >= 0), true, nil
+			}
+		}
+	}
+	v, err = evalOrdering(n.Operator, lz.Property(p.Key), right)
+	return v, true, err
+}
+
+// canonicalDate reports whether d names a real calendar day: month 1–12 and
+// day 1–(days in that month). Every constructor of a DateValue yields one; the
+// check guards the day-count comparison, which agrees with the generic
+// (year, month, day) order only on canonical dates.
+func canonicalDate(d DateValue) bool {
+	if d.Month < 1 || d.Month > 12 || d.Day < 1 {
+		return false
+	}
+	maxDay := [13]int{0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31}[d.Month]
+	if d.Month == 2 && d.Year%4 == 0 && (d.Year%100 != 0 || d.Year%400 == 0) {
+		maxDay = 29
+	}
+	return d.Day <= maxDay
+}
+
+// epochDays returns the proleptic-Gregorian day count of d since 1970-01-01
+// (H. Hinnant's days_from_civil). d must be [canonicalDate].
+func epochDays(d DateValue) int64 {
+	y := int64(d.Year)
+	if d.Month <= 2 {
+		y--
+	}
+	era := y
+	if era < 0 {
+		era -= 399
+	}
+	era /= 400
+	yoe := y - era*400
+	mp := int64((d.Month + 9) % 12)
+	doy := (153*mp+2)/5 + int64(d.Day) - 1
+	doe := yoe*365 + yoe/4 - yoe/100 + doy
+	return era*146097 + doe - 719468
 }
 
 // logicalOperandError reports the InvalidArgumentType error to raise when v is
@@ -1796,7 +1970,7 @@ func evalFunction(n *ast.FunctionInvocation, row RowContext, st *evalCallState, 
 		}
 		result, err = fn(args)
 		if fold {
-			if foldableArgs(args) {
+			if foldableArgs(args, mapArgFoldable(site.name)) {
 				site.value.CompareAndSwap(nil, &foldedCall{v: result, err: err})
 			} else {
 				site.noFold.Store(true)

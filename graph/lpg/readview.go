@@ -48,6 +48,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/label"
 	"github.com/FlavioCFOliveira/GoGraph/internal/edgepropseam"
+	"github.com/FlavioCFOliveira/GoGraph/internal/inedgeseam"
 	"github.com/FlavioCFOliveira/GoGraph/internal/reltypeseam"
 )
 
@@ -80,6 +81,11 @@ type ReadView[N comparable, W any] struct {
 	lastSrc  atomic.Uint64
 	lastHits atomic.Uint32
 	smallSrc atomic.Uint64
+
+	// inVisible is this view's snapshot verdict as the closure
+	// [ReadView.anyInSource] hands the adjacency walk, built on first use so a
+	// per-row existence check does not allocate it per call.
+	inVisible atomic.Pointer[func(*commitInfo, uint64) bool]
 }
 
 // ReadAt binds g to snap, returning a view whose every read is resolved at that
@@ -612,6 +618,52 @@ func init() { edgepropseam.Register(forEachEdgePropertyByHandleAny) }
 // nothing outside this package, because its method is unexported.
 type slotRelTypeProber interface {
 	slotCarriesRelType(srcID, dstID graph.NodeID, handle uint64, cell uint32, relType LabelID) bool
+}
+
+// inSourceReader is satisfied by every instantiation of *ReadView and by nothing
+// outside this package, because its method is unexported.
+type inSourceReader interface {
+	anyInSource(dst graph.NodeID, sc *inedgeseam.Scratch, v inedgeseam.Visitor) bool
+}
+
+// init registers the in-edge source walk with internal/inedgeseam, the
+// module-private route by which the Cypher engine's pattern evaluator reaches
+// [ReadView.anyInSource] (rmp #3331).
+func init() { inedgeseam.RegisterView(anyInSourceAny) }
+
+// anyInSourceAny is the registered form of [ReadView.anyInSource]. view must be
+// a *ReadView of any instantiation; anything else is a programming error and
+// panics.
+func anyInSourceAny(view any, dst graph.NodeID, sc *inedgeseam.Scratch, v inedgeseam.Visitor) bool {
+	r, ok := view.(inSourceReader)
+	if !ok {
+		panic(fmt.Sprintf("lpg: anyInSource on %T, want *lpg.ReadView", view))
+	}
+	return r.anyInSource(dst, sc, v)
+}
+
+// anyInSource visits the distinct sources of the arcs into dst at this view's
+// instant, excluding dst itself, until v stops the walk, and reports whether it
+// did. The sources are exactly those [Graph.InNeighbourIDsAsOf] returns for this
+// view's snapshot — the stored arcs for a nil snapshot, the snapshot's own view
+// of the in-edge index otherwise — visited in no particular order and without
+// building that list (rmp #3331).
+//
+// Safe for concurrent use with distinct sc values.
+func (v *ReadView[N, W]) anyInSource(dst graph.NodeID, sc *inedgeseam.Scratch, vis inedgeseam.Visitor) bool {
+	if _, _, walk := snapshotTimes(v.snap); !walk {
+		return inedgeseam.AnyInSourceAdj(v.g.adj, dst, nil, sc, vis)
+	}
+	visible := v.inVisible.Load()
+	if visible == nil {
+		// The times are read on every call, as [Graph.InNeighbourIDsAsOf] reads
+		// them: a write context re-stamps the Snapshot its view points at.
+		s := v.snap
+		f := func(info *commitInfo, ts uint64) bool { return s.visible(info, ts, s.startTS, s.txID) }
+		v.inVisible.CompareAndSwap(nil, &f)
+		visible = v.inVisible.Load()
+	}
+	return inedgeseam.AnyInSourceAdj(v.g.adj, dst, *visible, sc, vis)
 }
 
 // init registers the per-slot type read with internal/reltypeseam, the

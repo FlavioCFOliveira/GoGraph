@@ -46,6 +46,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	lpg "github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/edgepropseam"
+	"github.com/FlavioCFOliveira/GoGraph/internal/inedgeseam"
 	"github.com/FlavioCFOliveira/GoGraph/internal/reltypeseam"
 )
 
@@ -151,6 +152,12 @@ type patternEvaluator struct {
 	varLenFrame           int
 	varLenBufs            [][]candidateHop
 	incomingCache         map[graph.NodeID][]incomingSlot
+
+	// inScratch and inVisit are the reusable state of the existence walk over a
+	// node's in-edge sources ([patternEvaluator.anyIncomingMatch]; rmp #3331),
+	// held here so that a per-row evaluation allocates neither.
+	inScratch inedgeseam.Scratch
+	inVisit   incomingVisit
 }
 
 // bind attaches the enclosing query's parameter map and subquery evaluator. It is
@@ -1357,6 +1364,9 @@ func (pe *patternEvaluator) matchIncoming(ctx context.Context, dstID graph.NodeI
 		}
 		return false, nil
 	}
+	if used == nil && s.props == nil && len(remaining) == 0 {
+		return pe.anyIncomingMatch(ctx, dstID, dstKey, s, row)
+	}
 	// No Mapper lock is held while a candidate is examined, resolved, or recursed
 	// from, so the re-entry #2896 removed cannot come back. A source released
 	// after the index was read fails to resolve and is skipped; it belongs to a
@@ -1391,6 +1401,83 @@ func (pe *patternEvaluator) matchIncoming(ctx context.Context, dstID graph.NodeI
 		}
 	}
 	return false, nil
+}
+
+// anyIncomingMatch is [patternEvaluator.matchIncoming]'s unbound-end loop for
+// the hop that ends the pattern when no relationship is tracked and the hop has
+// no relationship property map — `WHERE (e)<-[:T]-(:L)`, the existence check of
+// portal-base Q077 (rmp #3331).
+//
+// The general loop lists every in-edge source of dstID in Walk order
+// ([patternEvaluator.incomingSources]: a copy, a sort and two allocations per
+// row) and stops at the first qualifying one. Here each source's verdict — its
+// slots into dstID, the slot's own type ([patternEvaluator.edgeMatchesRel]) and
+// the far-node pattern ([patternEvaluator.checkEndNode]) — is a pure boolean
+// function of the view, the source and the row: none of them raises an error,
+// writes anything, or evaluates an expression, and with no remaining hop no
+// recursion follows. The disjunction over the sources is therefore the same in
+// any order, so the sources are visited as the in-edge index holds them, through
+// a reused buffer ([inedgeseam.AnyInSource]), and the walk stops at the first
+// that qualifies. The sources visited are those [lpg.Graph.InNeighbourIDsAsOf]
+// returns at the view's snapshot, so visibility is unchanged; dstID itself, for
+// its self-loops, is visited last. Cancellation is checked per source, as the
+// general loop checks it.
+func (pe *patternEvaluator) anyIncomingMatch(ctx context.Context, dstID graph.NodeID, dstKey string, s step, row expr.RowContext) (bool, error) {
+	prev := pe.inVisit
+	pe.inVisit = incomingVisit{pe: pe, ctx: ctx, row: row, s: s, dstID: dstID, dstKey: dstKey}
+	defer func() { pe.inVisit = prev }()
+	v := &pe.inVisit
+	if !inedgeseam.AnyInSource(pe.g, dstID, &pe.inScratch, v) {
+		v.VisitInSource(dstID)
+	}
+	return v.found, v.err
+}
+
+// incomingVisit is the [inedgeseam.Visitor] of
+// [patternEvaluator.anyIncomingMatch]: it decides one source at a time with the
+// general loop's per-source test.
+type incomingVisit struct {
+	pe     *patternEvaluator
+	ctx    context.Context //nolint:containedctx // per-call visitor state; reset by every anyIncomingMatch
+	row    expr.RowContext
+	s      step
+	dstKey string
+	dstID  graph.NodeID
+	found  bool
+	err    error
+}
+
+// VisitInSource implements [inedgeseam.Visitor]: it reports whether id has a
+// slot into the visitor's node whose type and far node qualify, recording the
+// verdict, or a cancellation, and stopping the walk on either.
+func (v *incomingVisit) VisitInSource(id graph.NodeID) bool {
+	pe := v.pe
+	if err := v.ctx.Err(); err != nil {
+		v.err = err
+		return true
+	}
+	pe.incomingEntryReads++
+	view := pe.g.EntryView(id)
+	for i, nb := range view.Neighbours {
+		if nb != v.dstID {
+			continue
+		}
+		key, resolved := pe.g.AdjList().Mapper().Resolve(id)
+		if !resolved {
+			return false
+		}
+		if !pe.edgeMatchesRel(id, v.dstID, key, v.dstKey, handleAt(view.Handles, i), cellAt(view.Labels, i), v.s.rel) {
+			continue // the slot's own type decides; a parallel slot may qualify (rmp #3310)
+		}
+		// The first QUALIFYING slot id → dstID decides: the far-node verdict is
+		// the pair's.
+		if pe.checkEndNode(v.s, id, v.row) {
+			v.found = true
+			return true
+		}
+		return false
+	}
+	return false
 }
 
 // incomingSlotMatches applies the end-node filter, and the property map when the
@@ -1898,17 +1985,12 @@ func (pe *patternEvaluator) checkNodePattern(np *ast.NodePattern, props *nodePro
 	if !resolved {
 		return false
 	}
-	// Label check: every declared label must be present.
-	if len(np.Labels) > 0 {
-		nodeLabels := pe.g.NodeLabels(key)
-		labelSet := make(map[string]struct{}, len(nodeLabels))
-		for _, l := range nodeLabels {
-			labelSet[l] = struct{}{}
-		}
-		for _, required := range np.Labels {
-			if _, ok := labelSet[required]; !ok {
-				return false
-			}
+	// Label check: every declared label must be present. Each is a membership
+	// test at this view's instant, which allocates nothing; it used to build the
+	// node's label list and a set of it per candidate (rmp #3331).
+	for _, required := range np.Labels {
+		if !pe.g.HasNodeLabelByID(nodeID, required) {
+			return false
 		}
 	}
 	// Property check: every declared property must match.

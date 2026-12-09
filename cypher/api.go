@@ -17574,6 +17574,19 @@ func (r lazyNodeResolver) NodeProperty(id uint64, key string) (expr.Value, bool)
 	return lpgPropToExpr(pv), true
 }
 
+// NodeDateProperty implements the evaluator's unboxed Date read (rmp #3330; see
+// expr's nodeDateReader): the day count of a Date stored under key, read through
+// [lpg.ReadView.NodePropertyScalarByID] at the same instant and with the same
+// visibility as [lazyNodeResolver.NodeProperty], without boxing it.
+func (r lazyNodeResolver) NodeDateProperty(id uint64, key string) (days int64, isDate, present bool) {
+	sv, ok := r.g.NodePropertyScalarByID(graph.NodeID(id), key)
+	if !ok {
+		return 0, false, false
+	}
+	days, isDate = scalarseam.DateDays(sv)
+	return days, isDate, true
+}
+
 // HasNodeLabel implements [expr.NodeResolver] with an allocation-free,
 // NodeID-keyed membership test.
 func (r lazyNodeResolver) HasNodeLabel(id uint64, label string) bool {

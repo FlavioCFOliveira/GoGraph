@@ -41,6 +41,14 @@ package expr
 //     map forms (date({timezone: 'Europe/Lisbon'})), which read the current
 //     instant through a path other than the statement's frozen one.
 //
+// duration() is the one exception to the map exclusion (rmp #3330): its map
+// form builds the value from the map's components alone and never reads the
+// clock (cypher/funcs durationFromMap), so `duration({months: 12})` — a map
+// literal whose values are themselves literals, parameters or such calls — and
+// `duration($m)` with a map parameter of scalar values are folded too. Without
+// this, a filter such as `c.d < x + duration({months: 12})` rebuilt the map and
+// the duration on every row.
+//
 // Folding is lazy — the value is computed by the first evaluation that
 // reaches the call — so a call behind a CASE branch or on a zero-row input is
 // still never evaluated, and an error is raised exactly where the unfolded
@@ -84,6 +92,18 @@ type callSite struct {
 	// noFold is set when an evaluation saw a non-scalar argument value, which
 	// disqualifies the site from folding for the rest of the statement.
 	noFold atomic.Bool
+	// offset memoises the last `date ± <this call>` its parent operator computed
+	// ([evalDateOffset]; rmp #3330). Each stored memo is immutable.
+	offset atomic.Pointer[dateOffsetMemo]
+}
+
+// dateOffsetMemo is one memoised `left op right` of [evalDateOffset]: a Date
+// shifted by the folded Duration of the site that holds it.
+type dateOffsetMemo struct {
+	left   DateValue
+	right  DurationValue
+	result Value
+	op     string
 }
 
 // foldedCall is a memoised call result. It is immutable once stored.
@@ -141,35 +161,77 @@ func isStatementConstantCall(n *ast.FunctionInvocation) bool {
 	if n.Distinct || n.CountStar {
 		return false
 	}
-	if !isStatementConstantFn(callName(n)) {
+	name := callName(n)
+	if !isStatementConstantFn(name) {
 		return false
 	}
 	for _, a := range n.Args {
-		switch v := a.(type) {
-		case *ast.IntLiteral, *ast.FloatLiteral, *ast.StringLiteral, *ast.BoolLiteral,
-			*ast.NullLiteral, *ast.Parameter:
-		case *ast.FunctionInvocation:
-			if !isStatementConstantCall(v) {
-				return false
+		if ml, ok := a.(*ast.MapLiteral); ok && mapArgFoldable(name) {
+			for _, v := range ml.Values {
+				if !isStatementConstantArg(v) {
+					return false
+				}
 			}
-		default:
+			continue
+		}
+		if !isStatementConstantArg(a) {
 			return false
 		}
 	}
 	return true
 }
 
+// isStatementConstantArg reports whether a is a literal scalar, a parameter, or
+// an [isStatementConstantCall] — an argument whose value cannot change within
+// the statement.
+func isStatementConstantArg(a ast.Expression) bool {
+	switch v := a.(type) {
+	case *ast.IntLiteral, *ast.FloatLiteral, *ast.StringLiteral, *ast.BoolLiteral,
+		*ast.NullLiteral, *ast.Parameter:
+		return true
+	case *ast.FunctionInvocation:
+		return isStatementConstantCall(v)
+	}
+	return false
+}
+
+// mapArgFoldable reports whether the statement-constant function name may be
+// folded with a map argument: only duration(), whose map form reads no clock
+// (see the file comment). name is lower-cased, as [callName] produces it.
+func mapArgFoldable(name string) bool { return name == "duration" }
+
 // foldableArgs reports whether every evaluated argument is a scalar or temporal
-// value — the value half of condition 3.
-func foldableArgs(args []Value) bool {
+// value — the value half of condition 3. When mapOK is set (a function
+// [mapArgFoldable] accepts), a map argument whose every value is scalar or
+// temporal also qualifies.
+func foldableArgs(args []Value, mapOK bool) bool {
 	for _, a := range args {
 		if a == nil {
 			return false
 		}
-		switch a.Kind() {
-		case KindList, KindMap, KindNode, KindRelationship, KindPath:
+		if m, isMap := a.(MapValue); isMap && mapOK {
+			for _, v := range m {
+				if !scalarOrTemporal(v) {
+					return false
+				}
+			}
+			continue
+		}
+		if !scalarOrTemporal(a) {
 			return false
 		}
+	}
+	return true
+}
+
+// scalarOrTemporal reports whether v is neither a container nor a graph entity.
+func scalarOrTemporal(v Value) bool {
+	if v == nil {
+		return false
+	}
+	switch v.Kind() {
+	case KindList, KindMap, KindNode, KindRelationship, KindPath:
+		return false
 	}
 	return true
 }
