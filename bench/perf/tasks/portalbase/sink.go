@@ -29,7 +29,8 @@ type bulkSink struct {
 
 func newBulkSink(expectNodes int) *bulkSink {
 	return &bulkSink{
-		b:     bulkimport.New[float64](bulkimport.Options{ExpectNodes: expectNodes}),
+		// Portal BASE relationships carry no weight (rmp #3308).
+		b:     bulkimport.New[float64](bulkimport.Options{ExpectNodes: expectNodes, Weightless: true}),
 		props: make(map[string]lpg.PropertyValue, 48),
 	}
 }

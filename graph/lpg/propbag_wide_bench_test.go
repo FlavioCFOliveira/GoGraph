@@ -107,3 +107,28 @@ func BenchmarkPropBagBuild(b *testing.B) {
 		})
 	}
 }
+
+var benchScalarSink PropertyScalar
+
+// BenchmarkPropBagGetScalar measures one box-free lookup hit, cycling over every
+// stored key, on a bag built through set (rmp #3307: wide and Date values read
+// with zero allocations).
+func BenchmarkPropBagGetScalar(b *testing.B) {
+	for _, sh := range benchBagShapes {
+		props := benchBagShape(sh.n, sh.dates, sh.lists)
+		var bag propBag
+		for _, p := range props {
+			bag.set(p.k, p.v)
+		}
+		b.Run(sh.name+"/hit", func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				v, ok := bag.getScalar(props[i%len(props)].k)
+				if !ok {
+					b.Fatal("absent")
+				}
+				benchScalarSink = v
+			}
+		})
+	}
+}

@@ -66,7 +66,7 @@ func TestPropBagWide_TemporalAndListRoundTrip(t *testing.T) {
 				var b propBag
 				b.set(k+1, Int64Value(1)) // the record under test is not at offset 0
 				b.set(k, tc.val)
-				if b.m != nil {
+				if b.mapped() != nil {
 					t.Fatalf("key %d: promoted to the map tier; the value should stream", k)
 				}
 				got, ok := b.get(k)
@@ -104,7 +104,7 @@ func TestPropBagWide_EmptyListDecodesNonNil(t *testing.T) {
 func TestPropBagWide_DateIsCompact(t *testing.T) {
 	var b propBag
 	b.set(1, DateValue(time.Date(2013, 5, 17, 0, 0, 0, 0, time.UTC))) // day 15842, zig-zag 31684
-	if got, want := len(b.buf), 1+1+2; got != want {
+	if got, want := len(b.bytes()), 1+1+2; got != want {
 		t.Fatalf("a 2013 date encodes to %d bytes, want %d", got, want)
 	}
 }
@@ -117,12 +117,12 @@ func TestPropBagWide_IndexOverheadIsExact(t *testing.T) {
 	for i := range bagLinearMax {
 		b.set(PropertyKeyID(i), Int64Value(int64(i)))
 	}
-	if got, want := len(b.buf), bagLinearMax*3; got != want {
+	if got, want := len(b.bytes()), bagLinearMax*3; got != want {
 		t.Fatalf("%d one-byte ints encode to %d bytes, want %d (no index)", bagLinearMax, got, want)
 	}
 	b.set(bagLinearMax, Int64Value(1))
 	n := bagLinearMax + 1
-	if got, want := len(b.buf), 1+1+n*1+n*3; got != want {
+	if got, want := len(b.bytes()), 1+1+n*1+n*3; got != want {
 		t.Fatalf("%d one-byte ints encode to %d bytes, want %d (header, count, %d one-byte offsets, records)",
 			n, got, want, n)
 	}
@@ -130,7 +130,7 @@ func TestPropBagWide_IndexOverheadIsExact(t *testing.T) {
 	b.set(100, StringValue(strings.Repeat("s", 300)))
 	n++
 	recs := (n-1)*3 + 1 + 1 + 2 + 300
-	if got, want := len(b.buf), 1+1+n*2+recs; got != want {
+	if got, want := len(b.bytes()), 1+1+n*2+recs; got != want {
 		t.Fatalf("encoded to %d bytes, want %d (two-byte offsets)", got, want)
 	}
 }
@@ -159,10 +159,10 @@ func wideValue(i, r int) PropertyValue {
 // layout its width calls for, and that absent keys read as absent.
 func checkBag(t *testing.T, b *propBag, model map[PropertyKeyID]PropertyValue) {
 	t.Helper()
-	if b.m != nil {
+	if b.mapped() != nil {
 		t.Fatalf("%d records: promoted to the map tier", len(model))
 	}
-	if got, want := bagIndexed(b.buf), len(model) > bagLinearMax; got != want {
+	if got, want := bagIndexed(b.bytes()), len(model) > bagLinearMax; got != want {
 		t.Fatalf("%d records: indexed = %v, want %v", len(model), got, want)
 	}
 	if b.len() != len(model) || b.empty() != (len(model) == 0) {
@@ -242,8 +242,8 @@ func TestPropBagWide_EveryWidth(t *testing.T) {
 				}
 				checkBag(t, &b, model)
 			}
-			if b.buf != nil {
-				t.Fatalf("an emptied bag kept a %d-byte buffer", len(b.buf))
+			if b.bytes() != nil {
+				t.Fatalf("an emptied bag kept a %d-byte buffer", len(b.bytes()))
 			}
 		})
 	}
@@ -257,13 +257,13 @@ func TestPropBagWide_PortalShape(t *testing.T) {
 	for _, p := range benchBagShape(27, true, true) {
 		b.set(p.k, p.v)
 	}
-	if b.m != nil || !bagIndexed(b.buf) {
-		t.Fatalf("a 27-property node: map tier = %v, indexed = %v; want the indexed stream", b.m != nil, bagIndexed(b.buf))
+	if b.mapped() != nil || !bagIndexed(b.bytes()) {
+		t.Fatalf("a 27-property node: map tier = %v, indexed = %v; want the indexed stream", b.mapped() != nil, bagIndexed(b.bytes()))
 	}
 	// 27 records of at most 14 bytes plus a 29-byte index; the map tier held
 	// 27 boxed values in a Go map, well above 1 KiB.
-	if len(b.buf) > 27*14+29 {
-		t.Fatalf("a 27-property node encodes to %d bytes", len(b.buf))
+	if len(b.bytes()) > 27*14+29 {
+		t.Fatalf("a 27-property node encodes to %d bytes", len(b.bytes()))
 	}
 }
 
@@ -300,7 +300,7 @@ func TestPropBagWide_MVCCPreImageAndAbort(t *testing.T) {
 		}
 		committed[g.propKeys().intern(name)] = v
 	}
-	if bag := g.propBagPlain(id); bag.m != nil || !bagIndexed(bag.buf) {
+	if bag := g.propBagPlain(id); bag.mapped() != nil || !bagIndexed(bag.bytes()) {
 		t.Fatal("the committed 12-property node is not in the indexed stream")
 	}
 	before := g.readTS()
@@ -342,7 +342,7 @@ func TestPropBagWide_MVCCPreImageAndAbort(t *testing.T) {
 	if !propsEqual(t, g.propBagAsOf(id, g.readTS(), 0), committed) {
 		t.Fatal("the abort did not restore the committed bag exactly")
 	}
-	if bag := g.propBagPlain(id); bag.m != nil || !propsEqual(t, bag, committed) {
-		t.Fatalf("after the abort the stored bag is in the map tier (%v) or differs", bag.m != nil)
+	if bag := g.propBagPlain(id); bag.mapped() != nil || !propsEqual(t, bag, committed) {
+		t.Fatalf("after the abort the stored bag is in the map tier (%v) or differs", bag.mapped() != nil)
 	}
 }

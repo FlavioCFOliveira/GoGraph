@@ -8,6 +8,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/scalarseam"
 )
 
 // PropertyKind tags a [PropertyValue] with its underlying Go type.
@@ -123,18 +124,35 @@ func (p PropertyValue) List() ([]PropertyValue, bool) {
 // [Graph.NodePropertyScalarByIDAsOf] and [ReadView.NodePropertyScalarByID]. It
 // carries the four scalar kinds — PropString, PropInt64, PropFloat64 and
 // PropBool — without boxing them into an interface, so producing and reading it
-// allocates nothing. For PropTime, PropBytes and PropList it carries the kind
-// only: every typed accessor reports false, and the caller reads the value with
-// [Graph.NodePropertyByIDAsOf].
+// allocates nothing. For every other kind it carries the kind only as far as
+// its exported accessors go: every typed accessor reports false, and the caller
+// reads the value with [Graph.NodePropertyByIDAsOf]. A Date also carries its day
+// count, which the module's own readers take through an internal seam
+// (internal/scalarseam) without a second read (rmp #3307).
 //
 // A PropertyScalar is immutable and copied by value, so it is safe for
 // concurrent reads. A string it carries aliases the stored property buffer,
 // which is never written again.
 type PropertyScalar struct {
 	str  string
-	num  uint64 // int64 bits, float64 bits, or 1/0 for a bool
+	num  uint64 // int64 bits, float64 bits, 1/0 for a bool, or a Date's epoch days
 	kind PropertyKind
+	// temporal is TemporalDate when kind is PropTemporal and num holds a Date's
+	// day count; zero otherwise (a temporal of another kind is kind-only).
+	temporal TemporalKind
 }
+
+// scalarDateDays returns the day count of a Date carried by p. It is the
+// implementation behind internal/scalarseam.DateDays.
+func scalarDateDays(p PropertyScalar) (days int64, ok bool) {
+	if p.kind != PropTemporal || p.temporal != TemporalDate {
+		return 0, false
+	}
+	return int64(p.num), true
+}
+
+// init registers the Date read of a PropertyScalar with internal/scalarseam.
+func init() { scalarseam.RegisterDateDays(scalarDateDays) }
 
 // Kind returns the underlying type tag.
 func (p PropertyScalar) Kind() PropertyKind { return p.kind }
@@ -191,6 +209,10 @@ func scalarOf(v PropertyValue) PropertyScalar {
 			n = 1
 		}
 		return PropertyScalar{kind: PropBool, num: n}
+	case PropTemporal:
+		if t, ok := v.v.(Temporal); ok && t.Kind == TemporalDate {
+			return PropertyScalar{kind: PropTemporal, num: uint64(t.Days), temporal: TemporalDate}
+		}
 	}
 	return PropertyScalar{kind: v.kind}
 }

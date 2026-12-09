@@ -64,14 +64,14 @@ func TestBagKeyAtAgreesWithDecodeAt(t *testing.T) {
 			// caught as a misread of the second.
 			b.set(k+1, Int64Value(int64(i)))
 			b.set(k, v)
-			if b.buf == nil {
+			if b.bytes() == nil {
 				t.Fatalf("value %d key %d: bag promoted unexpectedly", i, k)
 			}
 
 			records := 0
-			for off := 0; off < len(b.buf); {
-				fullRec := bagDecodeAt(b.buf, off)
-				gotKey, gotNext := bagKeyAt(b.buf, off)
+			for off := 0; off < len(b.bytes()); {
+				fullRec := bagDecodeAt(b.bytes(), off)
+				gotKey, gotNext := bagKeyAt(b.bytes(), off)
 				if gotKey != fullRec.key {
 					t.Fatalf("value %d key %d, record %d at offset %d: bagKeyAt key=%d, bagDecodeAt key=%d",
 						i, k, records, off, gotKey, fullRec.key)
@@ -113,7 +113,7 @@ func TestBagKeyAtSkipsToTheRightRecordOnDelete(t *testing.T) {
 	b.set(3, StringValue("three"))
 	b.set(4, Float64Value(4.5))
 
-	if b.m != nil {
+	if b.mapped() != nil {
 		t.Skip("bag promoted to the map tier; this test is about the stream")
 	}
 

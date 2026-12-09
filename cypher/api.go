@@ -133,6 +133,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/internal/memlimit"
 	cmetrics "github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	"github.com/FlavioCFOliveira/GoGraph/internal/planseam"
+	"github.com/FlavioCFOliveira/GoGraph/internal/scalarseam"
 	"github.com/FlavioCFOliveira/GoGraph/internal/temporalprop"
 	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
 	"github.com/FlavioCFOliveira/GoGraph/store/snapshot"
@@ -22246,8 +22247,16 @@ func fillScalarProperty(dst *exec.Chunk, col int, g *lpg.ReadView[string, float6
 			dst.PutString(col, s) // a string is always a string (rmp #3186)
 			return
 		}
+	case lpg.PropTemporal:
+		// A Date rides in the unboxed read (rmp #3307): convert it here, through
+		// the same canonical converter lpgPropToExpr uses, instead of reading the
+		// property a second time, boxed.
+		if days, ok := scalarseam.DateDays(pv); ok {
+			dst.PutValue(col, temporalprop.ToExpr(lpg.Temporal{Kind: lpg.TemporalDate, Days: days}))
+			return
+		}
 	}
-	// PropTemporal / PropTime / PropBytes / PropList, which the unboxed read reports by kind only:
+	// Another PropTemporal, PropTime, PropBytes or PropList, which the unboxed read reports by kind only:
 	// read the boxed value and convert it via the canonical converter so the sink
 	// value is byte-identical to lpgPropToExpr. Under a snapshot the second read
 	// observes the same version; either way it is one atomic read of the value.

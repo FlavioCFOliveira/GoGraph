@@ -27,7 +27,7 @@ func TestPropBag_SmallTierBasics(t *testing.T) {
 
 	b.set(1, Int64Value(10))
 	b.set(2, StringValue("two"))
-	if b.m != nil {
+	if b.mapped() != nil {
 		t.Fatal("bag promoted to map at 2 entries; want small tier")
 	}
 	if b.len() != 2 {
@@ -102,15 +102,15 @@ func TestPropBag_PromotionThreshold(t *testing.T) {
 	for i := 0; i < bagStreamMax; i++ {
 		b.set(PropertyKeyID(i), Int64Value(int64(i)))
 	}
-	if b.m != nil {
+	if b.mapped() != nil {
 		t.Fatalf("promoted at %d entries; want the stream until %d", bagStreamMax, bagStreamMax)
 	}
 	// Cross the threshold.
 	b.set(PropertyKeyID(bagStreamMax), Int64Value(int64(bagStreamMax)))
-	if b.m == nil {
+	if b.mapped() == nil {
 		t.Fatalf("did not promote at %d entries", bagStreamMax+1)
 	}
-	if b.buf != nil {
+	if b.bytes() != nil {
 		t.Fatal("promoted bag still holds an encoded buffer")
 	}
 	if b.len() != bagStreamMax+1 {
@@ -132,7 +132,7 @@ func TestPropBag_PromotionThreshold(t *testing.T) {
 	for i := 0; i < bagStreamMax; i++ {
 		b.del(PropertyKeyID(i))
 	}
-	if b.m == nil {
+	if b.mapped() == nil {
 		t.Fatal("bag demoted from map tier; promote-and-never-demote violated")
 	}
 	if b.len() != 1 {
@@ -148,7 +148,7 @@ func TestPropBag_MapTierOverwriteAndGet(t *testing.T) {
 	for i := 0; i <= bagStreamMax; i++ { // forces promotion
 		b.set(PropertyKeyID(i), Int64Value(int64(i)))
 	}
-	if b.m == nil {
+	if b.mapped() == nil {
 		t.Fatal("bag not promoted")
 	}
 	b.set(3, StringValue("overwritten"))

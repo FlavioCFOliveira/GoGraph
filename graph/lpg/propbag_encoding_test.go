@@ -117,7 +117,7 @@ func TestPropBagEncoding_RoundTripsEveryEdgeCase(t *testing.T) {
 		for _, k := range keys {
 			var b propBag
 			b.set(k, tc.val)
-			if b.m != nil {
+			if b.mapped() != nil {
 				t.Fatalf("%s key=%d: promoted to the map tier; this kind should stream", tc.name, k)
 			}
 			got, ok := b.get(k)
@@ -153,7 +153,7 @@ func TestPropBagEncoding_NonStreamableKindsPromote(t *testing.T) {
 			var b propBag
 			b.set(1, StringValue("streamed-first"))
 			b.set(2, tc.val)
-			if b.m == nil {
+			if b.mapped() == nil {
 				t.Fatal("storing a non-streamable value did not promote to the map tier")
 			}
 			// The record written before the promotion must survive it.
@@ -347,13 +347,13 @@ func TestPropBagEncoding_RapidRoundTrip(t *testing.T) {
 				model[key] = v
 			}
 
-			if b.m != nil {
+			if b.mapped() != nil {
 				rt.Fatalf("an encodable bag of %d records promoted to the map tier", len(model))
 			}
 			if b.len() != len(model) {
 				rt.Fatalf("len = %d, model has %d", b.len(), len(model))
 			}
-			if got, want := bagIndexed(b.buf), len(model) > bagLinearMax; got != want {
+			if got, want := bagIndexed(b.bytes()), len(model) > bagLinearMax; got != want {
 				rt.Fatalf("%d records: indexed = %v, want %v", len(model), got, want)
 			}
 			for k, want := range model {
@@ -393,7 +393,7 @@ func TestPropBagEncoding_UsesNarrowestWidths(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var b propBag
 			b.set(tc.key, tc.val)
-			if got := len(b.buf); got != tc.want {
+			if got := len(b.bytes()); got != tc.want {
 				t.Fatalf("encoded to %d bytes, want %d — the encoding is no longer using the narrowest width", got, tc.want)
 			}
 		})
@@ -405,7 +405,7 @@ func TestPropBagEncoding_UsesNarrowestWidths(t *testing.T) {
 	b.set(1, StringValue("p00000001"))
 	b.set(2, StringValue("person-1"))
 	b.set(3, Int64Value(25))
-	if got, want := len(b.buf), 26; got != want {
+	if got, want := len(b.bytes()), 26; got != want {
 		t.Fatalf("the audit's three-property node encodes to %d bytes, want %d", got, want)
 	}
 }

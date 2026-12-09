@@ -60,6 +60,7 @@
 package bulkimport
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -109,7 +110,8 @@ type Edge[W any] struct {
 	Src        string
 	Dst        string
 	// Type is the relationship type. Empty means an untyped edge.
-	Type   string
+	Type string
+	// Weight is the edge weight. A [Options.Weightless] build ignores it.
 	Weight W
 }
 
@@ -118,6 +120,15 @@ type Options struct {
 	// ExpectNodes, when > 0, pre-sizes the interning table to that cardinality.
 	// It is a pure capacity hint with no effect on the result.
 	ExpectNodes int
+	// Weightless builds a graph that stores no per-edge weight
+	// (adjlist.Config.Weightless): every [Edge.Weight] is ignored and every edge
+	// reads back as the zero weight, which saves one W per relationship in memory
+	// and in the published CSR. The published snapshot records the choice — its
+	// csr.bin carries no weight column (hasWeights = 0) and its manifest marks
+	// the graph weightless — so the store reopens, checkpoints and recovers as a
+	// weightless graph. Use it when the edges carry no weight; a weighted
+	// algorithm then sees the zero weight on every edge (rmp #3308).
+	Weightless bool
 }
 
 // Stats reports what an import ingested.
@@ -152,7 +163,7 @@ type Builder[W any] struct {
 
 // New returns a Builder over a fresh graph configured by opts.
 func New[W any](opts Options) *Builder[W] {
-	g := lpg.New[string, W](adjlist.Config{})
+	g := lpg.New[string, W](adjlist.Config{Weightless: opts.Weightless})
 	// The private build (see the package documentation): versioning off until
 	// Finish. The graph was created on the line above, so it is fresh and Begin
 	// cannot refuse it.
@@ -322,6 +333,12 @@ func (b *Builder[W]) AddEdges(es []Edge[W]) error {
 // is what freezes each touched shard's builder, so a graph handed out before it
 // could still be mutated in place under a reader.
 //
+// Finish also right-sizes the adjacency ([adjlist.AdjList.Compact]): the build
+// grows every node's columns by doubling, and the slack it leaves — measured at
+// 25 B per relationship on Portal BASE, plus the edge-property columns' own —
+// would otherwise stay resident for the graph's life (rmp #3307). The graph is
+// still private here, so the pass races no reader and no writer.
+//
 // Finish is idempotent in the sense that a second call returns [ErrFinished]
 // rather than closing the window twice.
 func (b *Builder[W]) Finish() (Stats, error) {
@@ -330,6 +347,8 @@ func (b *Builder[W]) Finish() (Stats, error) {
 	}
 	b.finished = true
 	b.g.AdjList().EndExclusiveBuild()
+	// No caller can cancel a Finish, and the pass is bounded by the graph.
+	b.g.AdjList().Compact(context.Background())
 	// Versioning back on before anyone can see the graph (rmp #3306).
 	b.build.Arm()
 	return b.stats, nil

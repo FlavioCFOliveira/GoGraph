@@ -500,6 +500,33 @@ func bagDecodeAt(buf []byte, off int) bagRecord {
 	}
 }
 
+// bagValueAt is bagDecodeAt for a caller that has already matched the record's
+// key: it skips the key and decodes only the value, so a lookup hit does not
+// decode the key a second time (rmp #3307). It must stay in lockstep with
+// bagDecodeAt's value arms; the two are pinned against each other by
+// TestBagValueAtAgreesWithDecodeAt.
+func bagValueAt(buf []byte, off int) PropertyValue {
+	meta := buf[off]
+	typ := meta & bagMaskType >> bagShiftType
+	paySel := meta & bagMaskPaySize
+	p := off + 1 + bagSizeOf(meta&bagMaskIDSize>>bagShiftIDSize)
+
+	switch typ {
+	case byte(PropBool):
+		return BoolValue(paySel == bagBoolTrue)
+	case byte(PropInt64):
+		return Int64Value(bagUnZigZag(bagUint(buf, p, bagSizeOf(paySel))))
+	case byte(PropFloat64):
+		return Float64Value(math.Float64frombits(bagUint(buf, p, 8)))
+	case byte(PropString):
+		lN := bagSizeOf(paySel)
+		n := int(bagUint(buf, p, lN))
+		return StringValue(bagAlias(buf, p+lN, n))
+	default:
+		return bagDecodeRareAt(buf, typ, paySel, 0, p).val
+	}
+}
+
 // bagDecodeRareAt is bagDecodeAt for the Date, temporal and list records,
 // whose value starts at p. It is a function of its own so that bagDecodeAt
 // keeps the size, and the speed, it had for the four scalar kinds.
@@ -636,7 +663,7 @@ func bagIndexGet(buf []byte, key PropertyKeyID) (PropertyValue, bool) {
 	if off < 0 {
 		return PropertyValue{}, false
 	}
-	return bagDecodeAt(recs, off).val, true
+	return bagValueAt(recs, off), true
 }
 
 // bagIndexRewrite returns a new exact-size buffer for a change to the wide bag
@@ -752,40 +779,117 @@ func bagIndexBuild(recs []byte, n int, key PropertyKeyID, val PropertyValue) []b
 }
 
 // propBag is the per-node property bag. The zero value is a valid empty bag.
-// The fields form a tagged union resolved by which is non-nil:
-//   - m != nil -> map state (promoted; never demotes).
-//   - m == nil -> stream state, the (possibly empty) encoded buffer.
+//
+// It is 16 bytes, stored by value in the shard map, because the map entry is
+// paid by every node with a property: the 32-byte bag it replaced (a byte-slice
+// header and a map pointer held inline) cost 59 B per node on Portal BASE
+// (rmp #3307). The two words are:
+//
+//	p    stream tiers: the buffer's first byte (nil when empty);
+//	     map tier: the *propBagMap holding the promoted map
+//	hdr  bits 0–47: the buffer length; bits 48–61: the record count;
+//	     bits 62–63: the tier
+//
+// The tier and the count live in the header word rather than in the buffer, so
+// a narrow lookup knows it needs no offset index without reading a byte of the
+// buffer, and [propBag.len] is O(1) in every tier. A 48-bit length bounds a
+// bag's encoded size at 256 TiB, and the count field holds far more than
+// bagStreamMax.
+//
+// The tiers:
+//   - bagTierNarrow: the bare record stream, at most bagLinearMax records.
+//   - bagTierWide: the stream behind its sorted offset index.
+//   - bagTierMap: promoted; never demotes.
 type propBag struct {
-	buf []byte                          // stream state; exact-size, never rewritten
-	m   map[PropertyKeyID]PropertyValue // non-nil iff promoted to map (one-way)
+	p   unsafe.Pointer
+	hdr uint64
+}
+
+// propBagMap is the out-of-line map tier of a [propBag].
+type propBagMap struct {
+	m map[PropertyKeyID]PropertyValue
+}
+
+// The fields of [propBag.hdr].
+const (
+	bagTierShift  = 62
+	bagCountShift = 48
+	bagLenMask    = 1<<bagCountShift - 1
+	bagCountMask  = 1<<(bagTierShift-bagCountShift) - 1
+	bagTierNarrow = 0
+	bagTierWide   = 1
+	bagTierMap    = 2
+)
+
+// bagCountMask must hold bagStreamMax, the most records a stream carries.
+var _ [bagCountMask - bagStreamMax]struct{}
+
+// bytes returns the stream buffer: exact-size (cap == len), nil when the bag is
+// empty or in the map tier.
+func (b *propBag) bytes() []byte {
+	if b.hdr>>bagTierShift == bagTierMap {
+		return nil
+	}
+	//nolint:gosec // G103: audited; p and the length were taken together from one exact-size buffer by setStream, which they keep alive.
+	return unsafe.Slice((*byte)(b.p), int(b.hdr&bagLenMask))
+}
+
+// mapped returns the promoted map, or nil when the bag is in a stream tier.
+func (b *propBag) mapped() map[PropertyKeyID]PropertyValue {
+	if b.hdr>>bagTierShift != bagTierMap {
+		return nil
+	}
+	return (*propBagMap)(b.p).m
+}
+
+// setStream installs buf, a new exact-size buffer holding n records, as the
+// stream. The tier follows from n: a bag of more than bagLinearMax records
+// carries the offset index ([bagIndexRewrite] and [bagIndexBuild] return the
+// bare stream exactly when they produce at most bagLinearMax records).
+func (b *propBag) setStream(buf []byte, n int) {
+	if n == 0 {
+		b.p, b.hdr = nil, 0
+		return
+	}
+	tier := uint64(bagTierNarrow)
+	if n > bagLinearMax {
+		tier = bagTierWide
+	}
+	b.p = unsafe.Pointer(unsafe.SliceData(buf)) //nolint:gosec // G103: audited; the base of an exact-size buffer, kept alive by p; see [propBag.bytes].
+	b.hdr = uint64(len(buf)) | uint64(n)<<bagCountShift | tier<<bagTierShift
+}
+
+// setNarrow is [propBag.setStream] for a non-empty buffer of n <= bagLinearMax
+// records, whose tier the caller already knows to be narrow.
+func (b *propBag) setNarrow(buf []byte, n int) {
+	b.p = unsafe.Pointer(unsafe.SliceData(buf)) //nolint:gosec // G103: audited; as in [propBag.setStream].
+	b.hdr = uint64(len(buf)) | uint64(n)<<bagCountShift
+}
+
+// setMap installs m as the promoted map tier.
+func (b *propBag) setMap(m map[PropertyKeyID]PropertyValue) {
+	b.p = unsafe.Pointer(&propBagMap{m: m}) //nolint:gosec // G103: audited; p is read back as *propBagMap only when the header says map tier.
+	b.hdr = bagTierMap << bagTierShift
 }
 
 // get returns the value stored under key and whether it is present.
 func (b *propBag) get(key PropertyKeyID) (PropertyValue, bool) {
-	if b.m != nil {
-		v, ok := b.m[key]
-		return v, ok
-	}
-	// The buffer is snapshotted ONCE. The key-only scan and the value decode on
-	// the match are two reads, and taking them from b.buf separately would let a
-	// concurrent writer swap the buffer between them, leaving the second read to
-	// apply this buffer's offset to a different one. Published buffers are
-	// immutable, so a snapshot is a consistent view for the whole scan.
-	//
-	// The emptiness test is hoisted out of the scan, which then runs as a
-	// do-while: that pays for the wide-bag test on the first byte, so a narrow
-	// lookup costs what it did before wide bags existed.
-	buf := b.buf
-	if len(buf) == 0 {
+	// The header is read ONCE: the key-only scan and the value decode on the
+	// match then work on one buffer. Published buffers are immutable, so it is a
+	// consistent view for the whole scan.
+	h := b.hdr
+	if h == 0 {
 		return PropertyValue{}, false
 	}
-	if buf[0]>>bagShiftType == bagTypeIndex {
-		return bagIndexGet(buf, key)
+	if h>>bagTierShift != bagTierNarrow {
+		return b.getOther(key)
 	}
+	//nolint:gosec // G103: audited; see [propBag.bytes].
+	buf := unsafe.Slice((*byte)(b.p), int(h&bagLenMask))
 	for off := 0; ; {
 		k, next := bagKeyAt(buf, off)
 		if k == key {
-			return bagDecodeAt(buf, off).val, true
+			return bagValueAt(buf, off), true
 		}
 		if off = next; off >= len(buf) {
 			return PropertyValue{}, false
@@ -793,13 +897,23 @@ func (b *propBag) get(key PropertyKeyID) (PropertyValue, bool) {
 	}
 }
 
+// getOther is [propBag.get] for the wide and map tiers. It is a function of its
+// own so that the narrow scan in get stays small.
+func (b *propBag) getOther(key PropertyKeyID) (PropertyValue, bool) {
+	if m := b.mapped(); m != nil {
+		v, ok := m[key]
+		return v, ok
+	}
+	return bagIndexGet(b.bytes(), key)
+}
+
 // getString is [propBag.get] for a caller that only wants a string value. It
 // returns the string itself rather than a [PropertyValue], so a string read
 // does not box the string header and allocates nothing. isString is false when
 // key holds a value of another kind; ok is false when key is absent.
 func (b *propBag) getString(key PropertyKeyID) (s string, isString, ok bool) {
-	if b.m != nil {
-		v, found := b.m[key]
+	if m := b.mapped(); m != nil {
+		v, found := m[key]
 		if !found {
 			return "", false, false
 		}
@@ -810,7 +924,7 @@ func (b *propBag) getString(key PropertyKeyID) (s string, isString, ok bool) {
 		return str, true, true
 	}
 	// One snapshot of the buffer for the whole lookup; see [propBag.get].
-	recs, off := bagFind(b.buf, key)
+	recs, off := bagFind(b.bytes(), key)
 	if off < 0 {
 		return "", false, false
 	}
@@ -840,15 +954,15 @@ func bagStringAt(buf []byte, off int) (string, bool) {
 // [bagDecodeAt]'s Int64Value/Float64Value would heap-allocate the interface
 // payload (rmp #3149). ok is false when key is absent.
 func (b *propBag) getScalar(key PropertyKeyID) (PropertyScalar, bool) {
-	if b.m != nil {
-		v, found := b.m[key]
+	if m := b.mapped(); m != nil {
+		v, found := m[key]
 		if !found {
 			return PropertyScalar{}, false
 		}
 		return scalarOf(v), true
 	}
 	// One snapshot of the buffer for the whole lookup; see [propBag.get].
-	recs, off := bagFind(b.buf, key)
+	recs, off := bagFind(b.bytes(), key)
 	if off < 0 {
 		return PropertyScalar{}, false
 	}
@@ -876,7 +990,8 @@ func bagScalarAt(buf []byte, off int) PropertyScalar {
 		return PropertyScalar{kind: PropBool, num: n}
 	case byte(PropInt64): // and bagTypeDate
 		if typ == bagTypeDate {
-			return PropertyScalar{kind: PropTemporal}
+			days := bagUnZigZag(bagUint(buf, p, bagSizeOf(paySel)))
+			return PropertyScalar{kind: PropTemporal, num: uint64(days), temporal: TemporalDate}
 		}
 		v := bagUnZigZag(bagUint(buf, p, bagSizeOf(paySel)))
 		return PropertyScalar{kind: PropInt64, num: uint64(v)}
@@ -899,32 +1014,22 @@ func bagScalarAt(buf []byte, off int) PropertyScalar {
 // capacity hint for the records the caller is about to add.
 func (b *propBag) promote(extra int) {
 	m := make(map[PropertyKeyID]PropertyValue, b.count()+extra)
-	recs := bagRecords(b.buf)
+	recs := bagRecords(b.bytes())
 	for off := 0; off < len(recs); {
 		r := bagDecodeAt(recs, off)
-		// The value may alias b.buf; the buffer is immutable, so carrying the
-		// alias into the map is safe and avoids copying every string on
+		// The value may alias the buffer; the buffer is immutable, so carrying
+		// the alias into the map is safe and avoids copying every string on
 		// promotion.
 		m[r.key] = r.val
 		off = r.next
 	}
-	b.m = m
-	b.buf = nil
+	b.setMap(m)
 }
 
-// count returns how many records the stream holds: read from the header of a
-// wide bag, counted in a narrow one.
+// count returns how many records the stream holds, from the header word. The
+// bag must be in a stream tier.
 func (b *propBag) count() int {
-	if bagIndexed(b.buf) {
-		n, _, _, _ := bagIndexHeader(b.buf)
-		return n
-	}
-	n := 0
-	for off := 0; off < len(b.buf); {
-		n++
-		_, off = bagKeyAt(b.buf, off)
-	}
-	return n
+	return int(b.hdr >> bagCountShift & bagCountMask)
 }
 
 // set inserts or overwrites the value stored under key, promoting to the map
@@ -934,93 +1039,104 @@ func (b *propBag) count() int {
 // Every mutation of the stream allocates a new exact-size buffer; see the
 // immutability invariant in this file's header.
 func (b *propBag) set(key PropertyKeyID, val PropertyValue) {
-	if b.m != nil {
-		b.m[key] = val
+	h := b.hdr
+	tier := h >> bagTierShift
+	if tier == bagTierMap {
+		(*propBagMap)(b.p).m[key] = val
 		return
 	}
 	// The four scalar kinds (PropString..PropBool) always stream; only the
 	// rarer kinds pay the bagEncodable call, which recursion keeps out of line.
 	if val.kind-PropString > PropBool-PropString && !bagEncodable(val) {
 		b.promote(1)
-		b.m[key] = val
+		b.mapped()[key] = val
 		return
 	}
 
-	if bagIndexed(b.buf) {
-		pos, found := bagIndexSearch(b.buf, key)
-		if !found && b.count() >= bagStreamMax {
+	//nolint:gosec // G103: audited; see [propBag.bytes]. A stream tier here.
+	buf := unsafe.Slice((*byte)(b.p), int(h&bagLenMask))
+	if tier == bagTierWide {
+		pos, found := bagIndexSearch(buf, key)
+		n := b.count()
+		if !found && n >= bagStreamMax {
 			b.promote(1)
-			b.m[key] = val
+			b.mapped()[key] = val
 			return
 		}
-		b.buf = bagIndexRewrite(b.buf, pos, found, true, key, val)
+		if !found {
+			n++
+		}
+		b.setStream(bagIndexRewrite(buf, pos, found, true, key, val), n)
 		return
 	}
 
-	// A narrow bag: locate an existing record for key, and measure the stream
-	// while doing so.
-	found, foundEnd, n := -1, 0, 0
-	for off := 0; off < len(b.buf); {
-		k, next := bagKeyAt(b.buf, off)
-		n++
+	// A narrow bag: locate an existing record for key. The record count is in
+	// the header, so the scan stops at the match.
+	n := int(h >> bagCountShift & bagCountMask)
+	found, foundEnd := -1, 0
+	for off := 0; off < len(buf); {
+		k, next := bagKeyAt(buf, off)
 		if k == key {
 			found, foundEnd = off, next
+			break
 		}
 		off = next
 	}
 
 	if found < 0 {
 		if n >= bagLinearMax {
-			b.buf = bagIndexBuild(b.buf, n+1, key, val)
+			b.setStream(bagIndexBuild(buf, n+1, key, val), n+1)
 			return
 		}
-		next := make([]byte, 0, len(b.buf)+bagEncodedLen(key, val))
-		next = append(next, b.buf...)
-		b.buf = bagAppend(next, key, val)
+		next := make([]byte, 0, len(buf)+bagEncodedLen(key, val))
+		next = append(next, buf...)
+		b.setNarrow(bagAppend(next, key, val), n+1)
 		return
 	}
 
 	// Overwrite: rebuild without the old record, then append the new one. The
 	// old buffer is left untouched for anything that aliases it.
-	next := make([]byte, 0, len(b.buf)-(foundEnd-found)+bagEncodedLen(key, val))
-	next = append(next, b.buf[:found]...)
-	next = append(next, b.buf[foundEnd:]...)
-	b.buf = bagAppend(next, key, val)
+	next := make([]byte, 0, len(buf)-(foundEnd-found)+bagEncodedLen(key, val))
+	next = append(next, buf[:found]...)
+	next = append(next, buf[foundEnd:]...)
+	b.setNarrow(bagAppend(next, key, val), n)
 }
 
 // del removes the value stored under key. It reports whether the bag became
 // empty as a result, so the caller can drop the node's bag entry. A bag in the
 // map tier never demotes (promote-and-never-demote, mirroring [index.NodeSet]).
 func (b *propBag) del(key PropertyKeyID) (nowEmpty bool) {
-	if b.m != nil {
-		delete(b.m, key)
-		return len(b.m) == 0
+	if m := b.mapped(); m != nil {
+		delete(m, key)
+		return len(m) == 0
 	}
-	if bagIndexed(b.buf) {
+	buf := b.bytes()
+	if b.hdr>>bagTierShift == bagTierWide {
 		// A wide bag holds more than bagLinearMax records, so it never
 		// empties here.
-		if pos, found := bagIndexSearch(b.buf, key); found {
-			b.buf = bagIndexRewrite(b.buf, pos, true, false, 0, PropertyValue{})
+		if pos, found := bagIndexSearch(buf, key); found {
+			b.setStream(bagIndexRewrite(buf, pos, true, false, 0, PropertyValue{}), b.count()-1)
 		}
 		return false
 	}
-	for off := 0; off < len(b.buf); {
-		k, recEnd := bagKeyAt(b.buf, off)
+	for off := 0; off < len(buf); {
+		k, recEnd := bagKeyAt(buf, off)
 		if k != key {
 			off = recEnd
 			continue
 		}
-		if len(b.buf)-(recEnd-off) == 0 {
-			b.buf = nil
+		n := b.count() - 1
+		if n == 0 {
+			b.setStream(nil, 0)
 			return true
 		}
-		next := make([]byte, 0, len(b.buf)-(recEnd-off))
-		next = append(next, b.buf[:off]...)
-		next = append(next, b.buf[recEnd:]...)
-		b.buf = next
+		next := make([]byte, 0, len(buf)-(recEnd-off))
+		next = append(next, buf[:off]...)
+		next = append(next, buf[recEnd:]...)
+		b.setStream(next, n)
 		return false
 	}
-	return len(b.buf) == 0
+	return len(buf) == 0
 }
 
 // empty reports whether the bag carries no properties.
@@ -1031,16 +1147,16 @@ func (b *propBag) del(key PropertyKeyID) (nowEmpty bool) {
 // every absent-key delete. Emptiness needs no count — a bag is empty exactly
 // when its tier's backing store is.
 func (b *propBag) empty() bool {
-	if b.m != nil {
-		return len(b.m) == 0
+	if m := b.mapped(); m != nil {
+		return len(m) == 0
 	}
-	return len(b.buf) == 0
+	return b.hdr == 0
 }
 
 // len returns the number of properties in the bag.
 func (b *propBag) len() int {
-	if b.m != nil {
-		return len(b.m)
+	if b.hdr>>bagTierShift == bagTierMap {
+		return len((*propBagMap)(b.p).m)
 	}
 	return b.count()
 }
@@ -1049,13 +1165,13 @@ func (b *propBag) len() int {
 // them, decoding no value: it reads only each record's header ([bagKeyAt]), so it
 // allocates nothing for a string or a boxed value.
 func (b *propBag) forEachKey(fn func(key PropertyKeyID)) {
-	if b.m != nil {
-		for k := range b.m {
+	if m := b.mapped(); m != nil {
+		for k := range m {
 			fn(k)
 		}
 		return
 	}
-	recs := bagRecords(b.buf)
+	recs := bagRecords(b.bytes())
 	for off := 0; off < len(recs); {
 		k, next := bagKeyAt(recs, off)
 		fn(k)
@@ -1067,13 +1183,13 @@ func (b *propBag) forEachKey(fn func(key PropertyKeyID)) {
 // order is unspecified, matching the prior map-backed behaviour. fn must not
 // mutate the bag.
 func (b *propBag) forEach(fn func(key PropertyKeyID, val PropertyValue)) {
-	if b.m != nil {
-		for k, v := range b.m {
+	if m := b.mapped(); m != nil {
+		for k, v := range m {
 			fn(k, v)
 		}
 		return
 	}
-	recs := bagRecords(b.buf)
+	recs := bagRecords(b.bytes())
 	for off := 0; off < len(recs); {
 		r := bagDecodeAt(recs, off)
 		fn(r.key, r.val)
