@@ -288,6 +288,12 @@ type rowBindPlan struct {
 	nextPending *rowBindPlan
 	// gated mirrors scalarUse != nil, hoisted out of the per-variable loop.
 	gated bool
+	// fresh marks a plan made by [newRefsRowBindPlan]: gated only to omit the
+	// variables its expression never names, every named one loaded whole. Its
+	// contexts are built on freshly allocated slots, never on a pooled unit, so
+	// it behaves exactly as the ungated plan it replaces for an expression whose
+	// evaluator may retain the context (rmp #3326).
+	fresh bool
 }
 
 // newRowBindPlan freezes the inputs of one row-context-building closure into a
@@ -316,6 +322,24 @@ func newKeyedRowBindPlan(key any, rs rowSchema, bopts *buildOpts, g *lpg.ReadVie
 		p.nextPending = bopts.pendingBindPlans
 		bopts.pendingBindPlans = p
 	}
+	return p
+}
+
+// newRefsRowBindPlan is the plan of a closure that used to be ungated — every
+// node, relationship and path of the row loaded whole for every row — and that
+// now loads only the variables its expression can read (rmp #3326). refs is
+// [nodeRefsUse]'s answer for the expression: every name the expression can read,
+// each marked needsWholeNode. A nil refs — an expression that can read a variable
+// it does not spell — yields the ungated plan, exactly as before.
+//
+// A named variable is loaded exactly as the ungated plan loads it, because
+// [populateRowCtx], [relLazyRoute] and [buildEdgeProps] treat a needsWholeNode use
+// as no use at all; the plan differs only by the variables it omits, which the
+// expression cannot read. Its contexts are always built on fresh slots (see
+// [rowBindPlan.fresh]).
+func newRefsRowBindPlan(key any, rs rowSchema, bopts *buildOpts, g *lpg.ReadView[string, float64], refs map[string]*nodeScalarUse) *rowBindPlan {
+	p := newKeyedRowBindPlan(key, rs, bopts, g, refs)
+	p.fresh = refs != nil
 	return p
 }
 

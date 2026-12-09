@@ -47,12 +47,13 @@ var memoQueries = []string{
 	// so the analysis is memoised and its consumer still takes the eager path.
 	`MATCH (n:Person) WHERE n.age > 30 RETURN n`,
 	`MATCH (n:Person) RETURN id(n) AS i, labels(n) AS l`,
-	// A pattern comprehension is outside the analysis's allowlist, so this shape
+	// A list comprehension is outside the analysis's allowlist, so this shape
 	// memoises a BAILOUT — the state the two nulling call sites gate on. It has to
 	// sit inside the PREDICATE: a comprehension in the projection list never
 	// reaches analyseNodeScalarUse at all, so putting it there tests nothing (which
-	// is what TestNodeScalarUseMemoObservesBothBailoutStates caught).
-	`MATCH (n:Person) WHERE size([(n)-[:KNOWS]->(m) | m.name]) > 0 RETURN n.name AS name`,
+	// is what TestNodeScalarUseMemoObservesBothBailoutStates caught). A pattern
+	// comprehension served here until rmp #3326 brought it into the allowlist.
+	`MATCH (n:Person) WHERE size([x IN [n.age] WHERE x > 0]) > 0 RETURN n.name AS name`,
 	`MATCH (a:Person)-[r:KNOWS]->(b:Person) RETURN r.since AS s, a.name AS an`,
 	`MATCH (a:Person)-[r:KNOWS]->(b:Person) WHERE r.since IS NOT NULL RETURN b.name AS bn`,
 }

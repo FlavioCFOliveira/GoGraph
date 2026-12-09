@@ -170,6 +170,12 @@ type fusableProjItem struct {
 	expr ast.Expression
 	use  map[string]*nodeScalarUse
 	idx  int
+	// owned marks an item whose value can carry a variable it loads whole (rmp
+	// #3326): its context takes no lazy arena ([evalRowPooledOwned]).
+	owned bool
+	// fresh marks an item whose plan is a [newRefsRowBindPlan]: its context is
+	// built on fresh slots ([rowBindPlan.fresh]).
+	fresh bool
 }
 
 // projRowBinder is the [exec.RowBinder] that holds one projection body's shared
@@ -214,6 +220,9 @@ type projRowBinder struct {
 	bound  bool
 	// built reports that ctx holds the current row's context.
 	built bool
+	// owned and fresh are the OR of the fused items' flags (rmp #3326): an owned
+	// item forbids the lazy arena, a fresh one the pooled slots.
+	owned, fresh bool
 }
 
 // BindRow opens the shared-context window for row. The context itself is built by
@@ -248,13 +257,17 @@ func (b *projRowBinder) contextFor(row exec.Row) expr.RowContext {
 	}
 	countProjRowCtxBuild()
 	b.built = true
-	if !b.bp.gated {
+	if !b.bp.gated || b.fresh {
 		b.ctx = buildRowCtxWithUse(row, b.bp)
 		return b.ctx
 	}
 	b.pooled = acquireRowCtx(b.bp.rs.width)
 	slots := b.pooled.slotsFor(b.bp.rs.width)
-	populateRowCtx(slots, row, b.bp, b.pooled)
+	arena := b.pooled
+	if b.owned {
+		arena = nil
+	}
+	populateRowCtx(slots, row, b.bp, arena)
 	b.ctx = expr.NewRowContext(b.bp.rowLayout(), slots)
 	return b.ctx
 }
@@ -431,13 +444,23 @@ func newProjRowBinder(
 		return nil, nil
 	}
 	b := &projRowBinder{bp: newRowBindPlan(rs, bopts, g, union)}
-	fns := make([]func(exec.Row) (expr.Value, error), len(items))
 	for i := range items {
-		capturedExpr := items[i].expr
+		b.owned = b.owned || items[i].owned
+		b.fresh = b.fresh || items[i].fresh
+	}
+	fns := make([]func(exec.Row) (expr.Value, error), len(items))
+	for i, it := range items {
+		capturedExpr := it.expr
 		// The item's OWN plan, for the unbracketed fallback below: it carries the
 		// item's own analysis, not the fusion union, exactly as the fallback used
 		// to pass items[i].use to evalRowPooled.
-		itemPlan := newRowBindPlan(rs, bopts, g, items[i].use)
+		var itemPlan *rowBindPlan
+		if it.fresh {
+			itemPlan = newRefsRowBindPlan(nil, rs, bopts, g, it.use)
+		} else {
+			itemPlan = newRowBindPlan(rs, bopts, g, it.use)
+		}
+		owned := it.owned
 		fns[i] = func(row exec.Row) (expr.Value, error) {
 			if b.bound {
 				return evalRow(bopts, capturedExpr, b.contextFor(row), params, reg)
@@ -447,6 +470,9 @@ func newProjRowBinder(
 			// optimisation. See [projFusedItemUnboundCount].
 			projFusedItemUnboundCount.Add(1)
 			countProjRowCtxBuild()
+			if owned {
+				return evalRowPooledOwned(capturedExpr, row, itemPlan, params, reg)
+			}
 			return evalRowPooled(capturedExpr, row, itemPlan, params, reg)
 		}
 	}

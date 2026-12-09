@@ -1213,9 +1213,10 @@ func tryBuildNodeHashJoin(
 	}
 	shiftApplyMetaColumns(bopts, outerWidth, preEdgeKeys, prePathChainKeys, prePathMetaKeys, preVLEKeys, preTripletLen)
 
-	outerPlan := newRowBindPlan(newRowSchema(outerSchema), bopts, g, nil)
-	innerPlan := newRowBindPlan(newRowSchema(copySchema(innerSchema)), bopts, g, nil)
 	outerKey, innerKey := key.Left, key.Right
+	// Only the names each key can read, each whole (rmp #3326, [nodeRefsUse]).
+	outerPlan := newRefsRowBindPlan(nil, newRowSchema(outerSchema), bopts, g, nodeRefsUseFor(bopts, outerKey))
+	innerPlan := newRefsRowBindPlan(nil, newRowSchema(copySchema(innerSchema)), bopts, g, nodeRefsUseFor(bopts, innerKey))
 	outerFn := func(row exec.Row) (expr.Value, error) {
 		return evalRow(bopts, outerKey, buildRowCtx(row, outerPlan), params, reg)
 	}

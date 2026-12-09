@@ -219,8 +219,9 @@ func tryBuildHashJoin(
 	innerKeyExpr := key.innerKey
 	outerKeyExpr := key.outerKey
 
-	buildKeyPlan := newRowBindPlan(buildKeySchema, bopts, g, nil)
-	probeKeyPlan := newRowBindPlan(probeKeySchema, bopts, g, nil)
+	// Only the names each key can read, each whole (rmp #3326, [nodeRefsUse]).
+	buildKeyPlan := newRefsRowBindPlan(nil, buildKeySchema, bopts, g, nodeRefsUseFor(bopts, innerKeyExpr))
+	probeKeyPlan := newRefsRowBindPlan(nil, probeKeySchema, bopts, g, nodeRefsUseFor(bopts, outerKeyExpr))
 
 	buildFn := func(row exec.Row) (expr.Value, error) {
 		rc := buildRowCtx(row, buildKeyPlan)

@@ -678,6 +678,16 @@ type buildOpts struct {
 	// node id (see [newAggregationNodeKeyEval], rmp #2732): on a writing statement a
 	// later row may observe a write an earlier row's value predates.
 	pinnedRead bool
+	// nodeIDCarriers are the Projection and EagerAggregation nodes of the plan
+	// being built that carry a plain node as its id on a pinned read (rmp #3326,
+	// node_id_carry.go): [collectNodeIDCarriers] of the plan root, set by
+	// [buildPlanEngine] for the plan it builds. Read-only after it is set; nil on
+	// every build that sets none, which carries nothing.
+	nodeIDCarriers []ir.LogicalPlan
+	// carryNodeIDProj is set while a carrier projection is built: its bare node
+	// items then forward the row's node id instead of materialising the node
+	// (see [buildIRProjection]). False everywhere else.
+	carryNodeIDProj bool
 	// scalarUseMemo is the plan-cache entry's cross-execution memo for
 	// [analyseNodeScalarUse] (rmp #2383). The read-path build points it at the
 	// entry serving this query; every other build path leaves it nil, and
@@ -6271,6 +6281,82 @@ type nodeScalarUseMemo struct {
 	// result-identical differential test.
 	hits   atomic.Int64
 	misses atomic.Int64
+
+	// refs memoises [nodeRefsUse] per expression (rmp #3326), under the same
+	// ceiling as m, counted by refsEntries. ast.Expression -> *nodeRefsAnalysis.
+	refs        sync.Map
+	refsEntries atomic.Int64
+	// caseRefs memoises [countCaseRefUse] the same way, counted by
+	// caseRefsEntries. ast.Expression -> *nodeRefsAnalysis.
+	caseRefs        sync.Map
+	caseRefsEntries atomic.Int64
+}
+
+// nodeRefsAnalysis is one memoised [nodeRefsUse] result. Immutable once stored.
+type nodeRefsAnalysis struct {
+	uses map[string]*nodeScalarUse
+}
+
+// getRefs returns the memoised [nodeRefsUse] of x, computing and storing it on a
+// miss, exactly as [nodeScalarUseMemo.get] does for the scalar-use analysis.
+func (m *nodeScalarUseMemo) getRefs(x ast.Expression) map[string]*nodeScalarUse {
+	if x == nil {
+		return nodeRefsUse(x)
+	}
+	if v, ok := m.refs.Load(x); ok {
+		//nolint:forcetypeassert // the refs cache only ever stores *nodeRefsAnalysis
+		return v.(*nodeRefsAnalysis).uses
+	}
+	uses := nodeRefsUse(x)
+	if m.refsEntries.Load() >= scalarUseMemoMaxEntries {
+		return uses
+	}
+	actual, loaded := m.refs.LoadOrStore(x, &nodeRefsAnalysis{uses: uses})
+	if !loaded {
+		m.refsEntries.Add(1)
+	}
+	//nolint:forcetypeassert // LoadOrStore returns the value already in the refs cache, which only stores *nodeRefsAnalysis
+	return actual.(*nodeRefsAnalysis).uses
+}
+
+// getCaseRefs returns the memoised [countCaseRefUse] of x, computing and storing
+// it on a miss, exactly as [nodeScalarUseMemo.getRefs] does.
+func (m *nodeScalarUseMemo) getCaseRefs(x ast.Expression) map[string]*nodeScalarUse {
+	if x == nil {
+		return countCaseRefUse(x)
+	}
+	if v, ok := m.caseRefs.Load(x); ok {
+		//nolint:forcetypeassert // the case-refs cache only ever stores *nodeRefsAnalysis
+		return v.(*nodeRefsAnalysis).uses
+	}
+	uses := countCaseRefUse(x)
+	if m.caseRefsEntries.Load() >= scalarUseMemoMaxEntries {
+		return uses
+	}
+	actual, loaded := m.caseRefs.LoadOrStore(x, &nodeRefsAnalysis{uses: uses})
+	if !loaded {
+		m.caseRefsEntries.Add(1)
+	}
+	//nolint:forcetypeassert // LoadOrStore returns the value already in the case-refs cache, which only stores *nodeRefsAnalysis
+	return actual.(*nodeRefsAnalysis).uses
+}
+
+// countCaseRefUseFor routes [countCaseRefUse] of x through the memo on bopts
+// when there is one, exactly as [analyseNodeScalarUseFor] does.
+func countCaseRefUseFor(bopts *buildOpts, x ast.Expression) map[string]*nodeScalarUse {
+	if bopts == nil || bopts.scalarUseMemo == nil {
+		return countCaseRefUse(x)
+	}
+	return bopts.scalarUseMemo.getCaseRefs(x)
+}
+
+// nodeRefsUseFor routes [nodeRefsUse] of x through the memo on bopts when there
+// is one, exactly as [analyseNodeScalarUseFor] does.
+func nodeRefsUseFor(bopts *buildOpts, x ast.Expression) map[string]*nodeScalarUse {
+	if bopts == nil || bopts.scalarUseMemo == nil {
+		return nodeRefsUse(x)
+	}
+	return bopts.scalarUseMemo.getRefs(x)
 }
 
 // scalarUseMemoMaxEntries is the ceiling on entries in one [nodeScalarUseMemo].
@@ -11698,6 +11784,15 @@ func buildPlanEngine(
 	schema := make(map[string]int)
 	argByTag := make(map[uint32]*exec.Argument)
 
+	// The projections and aggregations of this plan that carry a node as its id
+	// (rmp #3326, node_id_carry.go). Restored on return: a UNION branch and a
+	// subquery body are plans of their own.
+	if bopts != nil && bopts.pinnedRead {
+		prevCarriers := bopts.nodeIDCarriers
+		bopts.nodeIDCarriers = collectNodeIDCarriers(pr.Child)
+		defer func() { bopts.nodeIDCarriers = prevCarriers }()
+	}
+
 	// A streamed read whose result root is its RETURN projection lets that
 	// projection emit lazy entity cells (rmp #1825): nothing between the
 	// projection and the Result can observe them.
@@ -12277,6 +12372,11 @@ func buildOperatorRec(
 		if bopts != nil && bopts.lazyRoot == p {
 			bopts.lazyEntities = true
 			defer func() { bopts.lazyEntities = false }()
+		}
+		// A carrier projection forwards its bare node items as ids (rmp #3326).
+		if bopts.carriesNodeIDs(p) {
+			bopts.carryNodeIDProj = true
+			defer func() { bopts.carryNodeIDProj = false }()
 		}
 		return buildIRProjection(p.Items, child, schema, projG, params, reg, bopts, lifted)
 
@@ -14407,11 +14507,13 @@ func tryBuildParallelAggregateScan(
 	// Either carries the SAME per-row byte ceiling the serial arm of the same kind
 	// carries — see [applyWorkerAggRowBudget] for the per-worker-versus-shared
 	// decision and the resulting numeric bound (rmp #2668).
+	// Decided once, at build time: the carrier set is the build's (rmp #3326).
+	carryKeys := bopts.carriesNodeIDs(p)
 	factory := func(ids []graph.NodeID) (exec.Operator, error) {
 		wWalker := &lpgNodeWalker{g: g, morsel: ids}
 		scan := exec.NewAllNodesScan(wWalker)
 		wBopts := bopts.forWorker()
-		wItems, _ := buildAggPreProjItems(p, schemaSnap, g, params, reg, wBopts, false)
+		wItems, _ := buildAggPreProjItems(p, schemaSnap, g, params, reg, wBopts, false, carryKeys)
 		cp, colOK, cerr := tryBuildColumnarAggInput(p, wItems, scan, schemaSnap, g, wBopts)
 		if cerr != nil {
 			return nil, cerr
@@ -14431,7 +14533,7 @@ func tryBuildParallelAggregateScan(
 	// tryBuildParallelScanProject's probe).
 	if _, perr := exec.NewProject(exec.NewAllNodesScan(&lpgNodeWalker{g: g, morsel: []graph.NodeID{}}),
 		func() []exec.ProjectionItem {
-			items, _ := buildAggPreProjItems(p, schemaSnap, g, params, reg, bopts.forWorker(), false)
+			items, _ := buildAggPreProjItems(p, schemaSnap, g, params, reg, bopts.forWorker(), false, carryKeys)
 			return items
 		}()); perr != nil {
 		return nil, false, perr
@@ -14925,7 +15027,7 @@ func buildEagerAggregation(
 	// Built by the shared helper so the serial EagerAggregation and the parallel
 	// aggregate scan (#2111) evaluate every key and argument through the SAME
 	// closures, byte-identically.
-	items, keyCols := buildAggPreProjItems(p, schemaSnap, capturedG, capturedParams, capturedReg, capturedBopts, capturedBopts != nil && capturedBopts.pinnedRead)
+	items, keyCols := buildAggPreProjItems(p, schemaSnap, capturedG, capturedParams, capturedReg, capturedBopts, capturedBopts != nil && capturedBopts.pinnedRead, capturedBopts.carriesNodeIDs(p))
 
 	// Wrap child with the pre-projection. When the grouping keys and aggregate
 	// arguments are scalar-property accesses on a bound node and the child emits raw
@@ -15006,7 +15108,7 @@ func buildAggPreProjItems(
 	params map[string]expr.Value,
 	reg expr.FunctionRegistry,
 	bopts *buildOpts,
-	reuseNodeKeys bool,
+	reuseNodeKeys, carryNodeKeys bool,
 ) ([]exec.ProjectionItem, []int) {
 	items := make([]exec.ProjectionItem, 0, len(p.GroupBy)+len(p.Aggregates))
 
@@ -15020,7 +15122,12 @@ func buildAggPreProjItems(
 			astExpr = p.GroupByExprs[i]
 		}
 		var eval func(exec.Row) (expr.Value, error)
-		if v, isVar := astExpr.(*ast.Variable); isVar && reuseNodeKeys {
+		if v, isVar := astExpr.(*ast.Variable); isVar && carryNodeKeys {
+			// A carrier aggregation keys a plain node by its id (rmp #3326,
+			// node_id_carry.go): the group holds the id, and the reader above
+			// materialises the node for the groups it emits.
+			eval, _ = newAggregationNodeRefEval(v, schemaSnap, g, params, reg, bopts)
+		} else if isVar && reuseNodeKeys {
 			eval = newAggregationNodeKeyEval(v, schemaSnap, g, params, reg, bopts)
 		} else {
 			eval = newAggregationEval(astExpr, varName, schemaSnap, g, params, reg, bopts)
@@ -15093,6 +15200,23 @@ func aggArgItem(
 		if v, isVar := aggExpr.ArgumentExpr.(*ast.Variable); isVar {
 			eval, _ := newAggregationNodeRefEval(v, schemaSnap, g, params, reg, bopts)
 			return exec.ProjectionItem{Alias: aggExpr.OutputName, Eval: eval}
+		}
+	}
+
+	// count([DISTINCT] CASE WHEN … THEN n END): the same reads as above — a null
+	// check, and for DISTINCT an equivalence that compares a node by its id — of
+	// a value that is either n or null. n is bound as its raw id when nothing
+	// else in the expression reads it (rmp #3326); see [countCaseRefUse].
+	if aggExpr.Function == "count" {
+		if use := countCaseRefUseFor(bopts, aggExpr.ArgumentExpr); use != nil {
+			arg := aggExpr.ArgumentExpr
+			bp := newRowBindPlan(newRowSchema(schemaSnap), bopts, g, use)
+			return exec.ProjectionItem{
+				Alias: aggExpr.OutputName,
+				Eval: func(row exec.Row) (expr.Value, error) {
+					return evalRowPooledOwned(arg, row, bp, params, reg)
+				},
+			}
 		}
 	}
 
@@ -15474,7 +15598,14 @@ func newAggregationEval(
 		// TCK 3897/3897 unchanged.
 		scalarUse, bail := analyseNodeScalarUseFor(bopts, astExpr)
 		if bail {
-			scalarUse = nil
+			// An expression the analysis cannot classify still loads only the
+			// names it can read, each whole, on fresh slots (rmp #3326,
+			// [nodeRefsUse]): a node carried as an id would otherwise be
+			// materialised on every row whether the expression names it or not.
+			bp := newRefsRowBindPlan(nil, rs, bopts, g, nodeRefsUseFor(bopts, astExpr))
+			return func(row exec.Row) (expr.Value, error) {
+				return evalRow(bopts, astExpr, buildRowCtxWithUse(row, bp), params, reg)
+			}
 		}
 		bp := newRowBindPlan(rs, bopts, g, scalarUse)
 		if bp.gated {
@@ -15711,22 +15842,22 @@ func irSortKeys(
 			capturedExpr := si.Expr
 			capturedParams := params
 			capturedReg := reg
-			// scalarUse nil — see the comment on the Eval closure below.
-			sortKeyPlan := newRowBindPlan(rs, bopts, g, nil)
+			// Only the names the key reads, as it reads them — see the comment
+			// on the Eval closure below (rmp #3326, [newOwnedExprPlan]).
+			sortKeyPlan := newOwnedExprPlan(rs, bopts, g, capturedExpr)
 			ascending := !si.Descending
 			keys = append(keys, exec.SortKey{
 				Ascending: ascending,
 				Eval: func(row exec.Row) (expr.Value, error) {
-					// scalarUse is deliberately nil. The value this returns is
-					// RETAINED by [exec.Sort] / [exec.Top] for the whole span of
-					// the sort (decorate-sort-undecorate, #2652), so it must not
-					// borrow a pooled RowContext map or a pooled lazy node, and it
-					// must be a fully materialised value rather than a partial
-					// one. Passing nil selects the fresh-map, fresh-lazy-node arm
-					// of evalRowPooled, which is byte-for-byte the historical
-					// buildRowCtx behaviour.
+					// The value this returns is RETAINED by [exec.Sort] /
+					// [exec.Top] for the whole span of the sort
+					// (decorate-sort-undecorate, #2652), so it must not borrow a
+					// pooled lazy node, and a node it returns must be whole. The
+					// owned evaluation guarantees both (rmp #3326): no lazy arena,
+					// and a variable the key returns is loaded whole; a variable
+					// it reads through n.k yields only a fresh scalar.
 					sortKeyEvalCount.Add(1)
-					return evalRowPooled(capturedExpr, row, sortKeyPlan, capturedParams, capturedReg)
+					return evalRowPooledOwned(capturedExpr, row, sortKeyPlan, capturedParams, capturedReg)
 				},
 			})
 			continue
@@ -16845,11 +16976,13 @@ func buildUnwindOperator(
 	capturedG := g
 	capturedBopts := bopts
 
-	unwindPlan := newRowBindPlan(schemaSnap, capturedBopts, capturedG, nil)
+	// Only the names the list expression reads, as it reads them; its elements
+	// escape into the rows, so the evaluation is owned (rmp #3326,
+	// [newOwnedExprPlan]).
+	unwindPlan := newOwnedExprPlan(schemaSnap, capturedBopts, capturedG, listExpr)
 
 	return exec.NewUnwind(child, func(row exec.Row) (expr.ListValue, error) {
-		rowCtx := buildRowCtx(row, unwindPlan)
-		v, err := evalRow(capturedBopts, listExpr, rowCtx, capturedParams, capturedReg)
+		v, err := evalRowPooledOwned(listExpr, row, unwindPlan, capturedParams, capturedReg)
 		if err != nil {
 			return nil, err
 		}
@@ -16887,7 +17020,10 @@ func buildUnwindOperator(
 // would require the row to carry a node reference that every downstream
 // consumer resolves, which is not this engine's row contract. The one remaining
 // avoidable cost — re-materialising a grouping key once per input row — is
-// bounded to once per run of equal ids by [newAggregationNodeKeyEval].
+// bounded to once per run of equal ids by [newAggregationNodeKeyEval]. On a
+// pinned read, a WITH item or a grouping key whose rows another projection reads
+// does not reach here at all: it carries the node as its id (rmp #3326,
+// node_id_carry.go), and the reader that needs the whole node calls this.
 //
 // Relationships are not upgraded here. The engine emits a relationship as three
 // separate IntegerValue columns (srcID, edgeID, dstID) and the schema carries
@@ -17204,18 +17340,21 @@ func analyseNodeScalarUse(e ast.Expression) (uses map[string]*nodeScalarUse, bai
 			if !analyseSubqueryBodyUse(v, subqIdentity, get) {
 				bailout = true
 			}
-		case *ast.PathPattern:
-			// rmp #3319: a pattern predicate is analysed rather than bailed on.
+		case *ast.PathPattern, *ast.PatternComprehension:
+			// rmp #3319: a pattern predicate is analysed rather than bailed on;
+			// rmp #3326: so is a pattern comprehension. See
+			// [analysePatternPredicateUse] and [analysePatternComprehensionUse].
 			if subqIdentity == nil {
 				subqIdentity = map[string]bool{}
 			}
-			if !analysePatternPredicateUse(v, subqIdentity, get, walk) {
+			if !analysePatternUse(v, subqIdentity, get, walk) {
 				bailout = true
 			}
 		default:
-			// Unknown / complex kind (comprehension, pattern, reduce, map
+			// Unknown / complex kind (list comprehension, reduce, map
 			// projection, or a future node type): bail to the safe eager path
-			// rather than risk missing a non-scalar use.
+			// rather than risk missing a non-scalar use. The eager path loads
+			// only the names the expression can read ([nodeRefsUse], rmp #3326).
 			bailout = true
 		}
 	}
@@ -17403,6 +17542,43 @@ func analysePatternPredicateUse(pp *ast.PathPattern, identity map[string]bool, g
 			walk(n.Properties)
 		}
 	}
+	return true
+}
+
+// analysePatternUse dispatches a pattern predicate or a pattern comprehension
+// to its classifier; it returns false for any other expression.
+func analysePatternUse(x ast.Expression, identity map[string]bool, get func(string) *nodeScalarUse, walk func(ast.Expression)) bool {
+	switch v := x.(type) {
+	case *ast.PathPattern:
+		return analysePatternPredicateUse(v, identity, get, walk)
+	case *ast.PatternComprehension:
+		return analysePatternComprehensionUse(v, identity, get, walk)
+	}
+	return false
+}
+
+// analysePatternComprehensionUse records, for [analyseNodeScalarUse], how the
+// pattern comprehension pc uses each name it mentions (rmp #3326): its pattern as
+// [analysePatternPredicateUse] classifies a pattern predicate, its path variable
+// as a whole use, and its WHERE and projection through walk. It returns false
+// for a shape it does not classify.
+//
+// A comprehension is enumerated by the same matcher as a pattern predicate
+// ([patternEvaluator.EvalPatternComp], and [patternEvaluator.CountPatternComp]
+// for a degree), which reads a bound node of the pattern only through
+// [nodeIDFromValue]. Its WHERE and projection are evaluated against the row
+// extended with the pattern's new variables, so an outer variable they name is
+// loaded as they read it, and a pattern variable they name is marked whole —
+// which loads it only if the row binds it.
+func analysePatternComprehensionUse(pc *ast.PatternComprehension, identity map[string]bool, get func(string) *nodeScalarUse, walk func(ast.Expression)) bool {
+	if pc.Pattern == nil || !analysePatternPredicateUse(pc.Pattern, identity, get, walk) {
+		return false
+	}
+	if pc.Variable != nil {
+		get(*pc.Variable).needsWholeNode = true
+	}
+	walk(pc.Predicate)
+	walk(pc.Projection)
 	return true
 }
 
@@ -18114,11 +18290,12 @@ func releaseRowCtx(p *pooledRowCtx) {
 // non-escaping case (scalarUse != nil — set only for ctx-safe expressions; see
 // [rowCtxPool]) it draws the unit from the pool and returns it afterwards; only
 // the evaluation result escapes, never the map nor a borrowed lazy node. When
-// scalarUse is nil it falls back to a freshly allocated RowContext (the
-// historical behaviour), preserving exact semantics. It is the shared body of
+// scalarUse is nil, or the plan is a fresh [newRefsRowBindPlan] (rmp #3326), it
+// falls back to a freshly allocated RowContext (the historical behaviour),
+// preserving exact semantics. It is the shared body of
 // the non-escaping Filter-predicate and scalar-projection evaluation closures.
 func evalRowPooled(e ast.Expression, row exec.Row, bp *rowBindPlan, params map[string]expr.Value, reg expr.FunctionRegistry) (expr.Value, error) {
-	if !bp.gated {
+	if !bp.gated || bp.fresh {
 		return evalRow(bp.bopts, e, buildRowCtxWithUse(row, bp), params, reg)
 	}
 	p := acquireRowCtx(bp.rs.width)
@@ -18136,8 +18313,12 @@ func evalRowPooled(e ast.Expression, row exec.Row, bp *rowBindPlan, params map[s
 // escape (see [newAggregationEval] for the argument), so returning them to the
 // pool after the evaluation cannot recycle anything the result references.
 //
-// bp must be gated; an ungated plan has no non-escape guarantee for the map.
+// bp must be gated; an ungated plan has no non-escape guarantee for the map. A
+// fresh plan ([newRefsRowBindPlan]) is evaluated on fresh slots instead.
 func evalRowPooledOwned(e ast.Expression, row exec.Row, bp *rowBindPlan, params map[string]expr.Value, reg expr.FunctionRegistry) (expr.Value, error) {
+	if bp.fresh {
+		return evalRow(bp.bopts, e, buildRowCtxWithUse(row, bp), params, reg)
+	}
 	p := acquireRowCtx(bp.rs.width)
 	slots := p.slotsFor(bp.rs.width)
 	populateRowCtx(slots, row, bp, nil)
@@ -19689,6 +19870,18 @@ func buildIRProjection(
 								}
 								return expr.Null, nil
 							}
+						} else if bopts != nil && bopts.carryNodeIDProj && !bopts.aliasHasScalarFact(name) {
+							// A carrier projection (rmp #3326, node_id_carry.go):
+							// the cell passes through as it is — a node id stays
+							// an id, read whole only by the reader that needs it.
+							// Every other cell is returned unchanged by the
+							// upgrade below too, so only the copy is skipped.
+							evalFn = func(row exec.Row) (expr.Value, error) {
+								if idx < len(row) {
+									return row[idx], nil
+								}
+								return expr.Null, nil
+							}
 						} else {
 							evalFn = func(row exec.Row) (expr.Value, error) {
 								if idx < len(row) {
@@ -19823,8 +20016,20 @@ func buildIRProjection(
 				// any other whole-node use returns the node itself into the row, so
 				// it must keep full eager materialisation; the gate below disables
 				// the partial path for those cases by nulling scalarUse.
+				//
+				// Since rmp #3326 the gate is kept PER VARIABLE when some
+				// variable needs the whole node: that variable is still loaded
+				// whole, but the others the item reads through scalar shapes
+				// stay partial and the variables it never names are not loaded
+				// at all. Nulling the analysis, as before, loaded every node of
+				// the row whole — on `WITH s, CASE WHEN l:D THEN l END AS d`
+				// the unnamed Contract node of every row. Such an item's value
+				// can escape, so its context takes no lazy arena (owned, as the
+				// aggregation pre-projection does, rmp #2890). An expression
+				// the analysis cannot classify loads only the names it can read
+				// ([nodeRefsUse]), each whole, on fresh slots.
 				scalarUse, bail := analyseNodeScalarUseFor(bopts, capturedExpr)
-				projectsWholeNode := bail
+				projectsWholeNode := false
 				for _, u := range scalarUse {
 					// A nodeRefOnly use is a subquery's correlation read (rmp
 					// #3198): the subquery returns its own value, never the outer
@@ -19834,19 +20039,30 @@ func buildIRProjection(
 						break
 					}
 				}
-				if projectsWholeNode {
-					scalarUse = nil
+				var itemPlan *rowBindPlan
+				if bail {
+					scalarUse = nodeRefsUseFor(bopts, capturedExpr)
+					// Keyed on the item, so an execution of a cached plan reuses
+					// the binding program an earlier one resolved (rmp #3098).
+					itemPlan = newRefsRowBindPlan(&items[i], schemaSnap, capturedBopts, capturedG, scalarUse)
+				} else {
+					itemPlan = newKeyedRowBindPlan(&items[i], schemaSnap, capturedBopts, capturedG, scalarUse)
 				}
+				owned := projectsWholeNode && !bail
 				// scalarUse is now the GATED analysis — exactly what this item's
 				// closure hands populateRowCtx — which is what the fusion union
 				// must be built from (#2658).
-				fusable = append(fusable, fusableProjItem{idx: i, expr: capturedExpr, use: scalarUse})
-				// Keyed on the item, so an execution of a cached plan reuses the
-				// binding program an earlier one resolved (rmp #3098).
-				itemPlan := newKeyedRowBindPlan(&items[i], schemaSnap, capturedBopts, capturedG, scalarUse)
-				evalFn = func(row exec.Row) (expr.Value, error) {
-					countProjRowCtxBuild()
-					return evalRowPooled(capturedExpr, row, itemPlan, capturedParams, capturedReg)
+				fusable = append(fusable, fusableProjItem{idx: i, expr: capturedExpr, use: scalarUse, owned: owned, fresh: itemPlan.fresh})
+				if owned {
+					evalFn = func(row exec.Row) (expr.Value, error) {
+						countProjRowCtxBuild()
+						return evalRowPooledOwned(capturedExpr, row, itemPlan, capturedParams, capturedReg)
+					}
+				} else {
+					evalFn = func(row exec.Row) (expr.Value, error) {
+						countProjRowCtxBuild()
+						return evalRowPooled(capturedExpr, row, itemPlan, capturedParams, capturedReg)
+					}
 				}
 			}
 		} else if colIdx, ok := schema[exprStr]; ok {
@@ -21343,12 +21559,16 @@ func newRowPredicate(predExpr ast.Expression, schema map[string]int, g *lpg.Read
 	// #3097, [layoutMemo]).
 	rs := bopts.filterRowSchema(predExpr, schema)
 	scalarUse, bail := analyseNodeScalarUseFor(bopts, predExpr)
-	if bail {
-		scalarUse = nil
-	}
 	// Keyed on the predicate, like the layout above, so an execution of a cached
-	// plan reuses the binding program an earlier one resolved (rmp #3098).
-	bp := newKeyedRowBindPlan(predExpr, rs, bopts, g, scalarUse)
+	// plan reuses the binding program an earlier one resolved (rmp #3098). A
+	// predicate the analysis cannot classify loads only the names it can read,
+	// each whole, on fresh slots (rmp #3326, [nodeRefsUse]).
+	var bp *rowBindPlan
+	if bail {
+		bp = newRefsRowBindPlan(predExpr, rs, bopts, g, nodeRefsUseFor(bopts, predExpr))
+	} else {
+		bp = newKeyedRowBindPlan(predExpr, rs, bopts, g, scalarUse)
+	}
 	// Typed fast path (rmp #2892): a predicate in the columnar grammar — a node
 	// property compared with a constant, a label test, an IN over constants, or
 	// a conjunction of those — is decided per row without a RowContext, a lazy
@@ -26832,7 +27052,8 @@ func buildShortestPathWithPred(
 			if e == nil {
 				return nil
 			}
-			plan := newRowBindPlan(predSchema, bopts, g, nil)
+			// Only the names e can read, each whole, on fresh slots (rmp #3326).
+			plan := newRefsRowBindPlan(nil, predSchema, bopts, g, nodeRefsUseFor(bopts, e))
 			return func(out exec.Row) (bool, error) {
 				v, perr := evalRowPooled(e, out, plan, params, reg)
 				if perr != nil {

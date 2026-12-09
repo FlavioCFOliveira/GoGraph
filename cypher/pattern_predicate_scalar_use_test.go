@@ -95,9 +95,23 @@ func TestScalarUse_PatternPredicateAndIdentity(t *testing.T) {
 			want: map[string]use{"a": {whole: true, idOnly: true}, "b": {idOnly: true}},
 		},
 		{
-			// A pattern comprehension is still outside the allowlist.
-			name: "pattern_comprehension_bails",
+			// A pattern comprehension is classified like a pattern predicate
+			// (rmp #3326): the anchor is read for its identity, the projected
+			// pattern variable is marked whole (loaded only if the row binds it).
+			name: "pattern_comprehension",
 			src:  "size([(a)-->(x) | x]) > 0",
+			want: map[string]use{"a": {whole: true, ref: true}, "x": {whole: true}},
+		},
+		{
+			// An outer variable the comprehension projects is loaded whole.
+			name: "pattern_comprehension_projects_outer",
+			src:  "size([(a)-->(x) WHERE x.v > b.v | a]) > 0",
+			want: map[string]use{"a": {whole: true}, "b": {keys: true}, "x": {keys: true}},
+		},
+		{
+			// A list comprehension is still outside the allowlist.
+			name: "list_comprehension_bails",
+			src:  "size([y IN a.l WHERE y > 0]) > 0",
 			bail: true,
 		},
 	} {
