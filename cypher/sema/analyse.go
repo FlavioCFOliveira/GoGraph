@@ -124,6 +124,12 @@ func (a *analyser) error(e *ScopeError) {
 	}
 }
 
+// isBound reports whether name is bound in the current scope chain.
+func (a *analyser) isBound(name string) bool {
+	_, ok := a.scope.Lookup(name)
+	return ok
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Query dispatch
 // ─────────────────────────────────────────────────────────────────────────────
@@ -434,7 +440,7 @@ func (a *analyser) withClause(w *ast.With) {
 			// scalar function calls, but a reference to a pre-WITH variable
 			// that is not itself projected and does not sit inside a
 			// projected aggregate is undefined per openCypher 9 §3.3.5.
-			for _, v := range collectFreeVarsOutsideProjectedAggs(s.Expr, projectedExprs) {
+			for _, v := range collectFreeVarsOutsideProjectedAggs(s.Expr, projectedExprs, a.isBound) {
 				if _, ok := projected[v]; ok {
 					continue
 				}
@@ -1454,7 +1460,7 @@ func (a *analyser) projectionCheck(proj *ast.Projection) {
 		}
 		for _, s := range proj.OrderBy {
 			if projAggregates {
-				for _, v := range collectFreeVarsOutsideProjectedAggs(s.Expr, projectedExprs) {
+				for _, v := range collectFreeVarsOutsideProjectedAggs(s.Expr, projectedExprs, a.isBound) {
 					if _, ok := projected[v]; ok {
 						continue
 					}
@@ -1471,7 +1477,7 @@ func (a *analyser) projectionCheck(proj *ast.Projection) {
 			if s.Expr != nil && exprMatchesAnyProjection(s.Expr, projectedExprs) {
 				continue
 			}
-			for _, v := range collectVariables(s.Expr) {
+			for _, v := range collectFreeVarsOutsideProjectedAggs(s.Expr, nil, a.isBound) {
 				if _, ok := projected[v]; ok {
 					continue
 				}
@@ -2387,152 +2393,193 @@ func exprMatchesAnyProjection(e ast.Expression, projected map[string]struct{}) b
 	return false
 }
 
-// collectVariables walks e and returns every Variable name referenced,
-// deduplicated. Used by the ORDER-BY-after-aggregation check to find
-// references that fall outside the post-WITH projected-alias scope.
-// collectFreeVarsOutsideProjectedAggs returns the variable names referenced
-// in e that fall outside any aggregation function call whose surface text is
-// in projectedExprs. Used by the aggregated-projection ORDER BY check so an
-// expression like `me.age + count(you.age)` (where `count(you.age)` is
-// projected but `me.age` is not) reports `me` as undefined while still
-// permitting expressions composed entirely of projected aggregates and
-// literals.
-func collectFreeVarsOutsideProjectedAggs(e ast.Expression, projectedExprs map[string]struct{}) []string {
-	seen := map[string]struct{}{}
-	var out []string
-	var walk func(x ast.Expression)
-	walk = func(x ast.Expression) {
-		if x == nil {
-			return
-		}
-		// If the sub-expression's surface form matches a projected
-		// expression (e.g. a projected aggregate call), every variable
-		// inside is consumed by the projection — stop the descent.
-		if _, projected := projectedExprs[x.String()]; projected {
-			return
-		}
-		switch v := x.(type) {
-		case *ast.Variable:
-			if _, dup := seen[v.Name]; !dup {
-				seen[v.Name] = struct{}{}
-				out = append(out, v.Name)
-			}
-		case *ast.Property:
-			walk(v.Receiver)
-		case *ast.LabelPredicate:
-			walk(v.Receiver)
-		case *ast.BinaryOp:
-			walk(v.Left)
-			walk(v.Right)
-		case *ast.UnaryOp:
-			walk(v.Operand)
-		case *ast.FunctionInvocation:
-			for _, arg := range v.Args {
-				walk(arg)
-			}
-		case *ast.SubscriptExpr:
-			walk(v.Expr)
-			walk(v.Index)
-		case *ast.SliceExpr:
-			walk(v.Expr)
-			walk(v.From)
-			walk(v.To)
-		case *ast.ListLiteral:
-			for _, el := range v.Elements {
-				walk(el)
-			}
-		case *ast.MapLiteral:
-			for _, val := range v.Values {
-				walk(val)
-			}
-		case *ast.CaseExpression:
-			walk(v.Subject)
-			for _, alt := range v.Alternatives {
-				walk(alt.Condition)
-				walk(alt.Consequent)
-			}
-			walk(v.ElseExpr)
-		case *ast.ReduceExpr:
-			walk(v.Init)
-			walk(v.Source)
-			walk(v.Projection)
-		case *ast.ListComprehension:
-			walk(v.Source)
-			walk(v.Predicate)
-			walk(v.Projection)
-		case *ast.PatternComprehension:
-			walk(v.Predicate)
-			walk(v.Projection)
-		}
-	}
-	walk(e)
-	return out
+// collectFreeVarsOutsideProjectedAggs returns, deduplicated and in first-use
+// order, the outer-scope variable names that ORDER BY item e reads, skipping
+// every sub-expression whose surface text is in projectedExprs. Used by the
+// DISTINCT and aggregated-projection ORDER BY checks: with projectedExprs
+// holding the projection's expressions, an expression like
+// `me.age + count(you.age)` (where `count(you.age)` is projected but `me.age`
+// is not) reports `me`, while expressions composed entirely of projected
+// expressions and literals report nothing. A nil projectedExprs stops nowhere.
+//
+// isOuter reports whether a name is bound in the scope the projection reads.
+// The walk covers every expression form, including the ones that open a
+// nested scope (rmp #3312): the element variable of a list comprehension or
+// quantifier and the accumulator and element variables of reduce are local
+// and never reported; a pattern variable of a pattern comprehension, pattern
+// predicate or EXISTS / COUNT / COLLECT subquery is reported only when it
+// names an outer variable, because any other pattern variable is new and
+// local to that pattern. Missing these forms let a key read a variable that
+// DISTINCT or aggregation removed, so the query was accepted and the key
+// silently evaluated to NULL.
+func collectFreeVarsOutsideProjectedAggs(e ast.Expression, projectedExprs map[string]struct{}, isOuter func(string) bool) []string {
+	c := freeVarCollector{projectedExprs: projectedExprs, isOuter: isOuter}
+	c.expr(e)
+	return c.out
 }
 
-func collectVariables(e ast.Expression) []string {
-	seen := map[string]struct{}{}
-	var out []string
-	var walk func(x ast.Expression)
-	walk = func(x ast.Expression) {
-		if x == nil {
-			return
-		}
-		switch v := x.(type) {
-		case *ast.Variable:
-			if _, dup := seen[v.Name]; !dup {
-				seen[v.Name] = struct{}{}
-				out = append(out, v.Name)
-			}
-		case *ast.Property:
-			walk(v.Receiver)
-		case *ast.LabelPredicate:
-			walk(v.Receiver)
-		case *ast.BinaryOp:
-			walk(v.Left)
-			walk(v.Right)
-		case *ast.UnaryOp:
-			walk(v.Operand)
-		case *ast.FunctionInvocation:
-			for _, arg := range v.Args {
-				walk(arg)
-			}
-		case *ast.SubscriptExpr:
-			walk(v.Expr)
-			walk(v.Index)
-		case *ast.SliceExpr:
-			walk(v.Expr)
-			walk(v.From)
-			walk(v.To)
-		case *ast.ListLiteral:
-			for _, el := range v.Elements {
-				walk(el)
-			}
-		case *ast.MapLiteral:
-			for _, val := range v.Values {
-				walk(val)
-			}
-		case *ast.CaseExpression:
-			walk(v.Subject)
-			for _, alt := range v.Alternatives {
-				walk(alt.Condition)
-				walk(alt.Consequent)
-			}
-			walk(v.ElseExpr)
-		case *ast.ReduceExpr:
-			walk(v.Init)
-			walk(v.Source)
-			walk(v.Projection)
-		case *ast.ListComprehension:
-			walk(v.Source)
-			walk(v.Predicate)
-			walk(v.Projection)
-		case *ast.PatternComprehension:
-			walk(v.Predicate)
-			walk(v.Projection)
+// freeVarCollector carries the state of one
+// collectFreeVarsOutsideProjectedAggs walk. shadow counts, per name, the
+// enclosing comprehension or reduce scopes that bind it locally.
+type freeVarCollector struct {
+	projectedExprs map[string]struct{}
+	isOuter        func(string) bool
+	shadow         map[string]int
+	seen           map[string]struct{}
+	out            []string
+}
+
+func (c *freeVarCollector) name(v string) {
+	if c.shadow[v] > 0 || !c.isOuter(v) {
+		return
+	}
+	if _, dup := c.seen[v]; dup {
+		return
+	}
+	if c.seen == nil {
+		c.seen = map[string]struct{}{}
+	}
+	c.seen[v] = struct{}{}
+	c.out = append(c.out, v)
+}
+
+func (c *freeVarCollector) optName(v *string) {
+	if v != nil {
+		c.name(*v)
+	}
+}
+
+// bind opens a local scope for names; the returned function closes it.
+func (c *freeVarCollector) bind(names ...string) func() {
+	if c.shadow == nil {
+		c.shadow = make(map[string]int, len(names))
+	}
+	for _, v := range names {
+		c.shadow[v]++
+	}
+	return func() {
+		for _, v := range names {
+			c.shadow[v]--
 		}
 	}
-	walk(e)
-	return out
+}
+
+func (c *freeVarCollector) path(p *ast.PathPattern) {
+	if p == nil {
+		return
+	}
+	c.optName(p.Variable)
+	for step := p.Head; step != nil; step = step.Next {
+		if r := step.Relationship; r != nil {
+			c.optName(r.Variable)
+			c.expr(r.Properties)
+		}
+		if n := step.Node; n != nil {
+			c.optName(n.Variable)
+			c.expr(n.Properties)
+		}
+	}
+}
+
+// subtree reports every outer variable named anywhere under root: the
+// conservative walk for the subquery forms. isOuter admits only names bound
+// outside the subquery, so a variable the subquery introduces is never
+// reported; an outer name the subquery reads is.
+func (c *freeVarCollector) subtree(root ast.Node) {
+	for n := range ast.Walk(root) {
+		switch v := n.(type) {
+		case *ast.Variable:
+			c.name(v.Name)
+		case *ast.NodePattern:
+			c.optName(v.Variable)
+		case *ast.RelationshipPattern:
+			c.optName(v.Variable)
+		case *ast.PathPattern:
+			c.optName(v.Variable)
+		}
+	}
+}
+
+func (c *freeVarCollector) expr(x ast.Expression) {
+	if x == nil {
+		return
+	}
+	// A sub-expression whose surface form matches a projected expression
+	// (e.g. a projected aggregate call) is consumed by the projection.
+	if _, projected := c.projectedExprs[x.String()]; projected {
+		return
+	}
+	switch v := x.(type) {
+	case *ast.Variable:
+		c.name(v.Name)
+	case *ast.Property:
+		c.expr(v.Receiver)
+	case *ast.LabelPredicate:
+		c.expr(v.Receiver)
+	case *ast.BinaryOp:
+		c.expr(v.Left)
+		c.expr(v.Right)
+	case *ast.UnaryOp:
+		c.expr(v.Operand)
+	case *ast.FunctionInvocation:
+		for _, arg := range v.Args {
+			c.expr(arg)
+		}
+	case *ast.SubscriptExpr:
+		c.expr(v.Expr)
+		c.expr(v.Index)
+	case *ast.SliceExpr:
+		c.expr(v.Expr)
+		c.expr(v.From)
+		c.expr(v.To)
+	case *ast.ListLiteral:
+		for _, el := range v.Elements {
+			c.expr(el)
+		}
+	case *ast.MapLiteral:
+		for _, val := range v.Values {
+			c.expr(val)
+		}
+	case *ast.MapProjection:
+		c.expr(v.Subject)
+		for _, it := range v.Items {
+			if it != nil {
+				c.expr(it.Value)
+			}
+		}
+	case *ast.CaseExpression:
+		c.expr(v.Subject)
+		for _, alt := range v.Alternatives {
+			c.expr(alt.Condition)
+			c.expr(alt.Consequent)
+		}
+		c.expr(v.ElseExpr)
+	case *ast.ReduceExpr:
+		c.expr(v.Init)
+		c.expr(v.Source)
+		unbind := c.bind(v.AccVar, v.ElemVar)
+		c.expr(v.Projection)
+		unbind()
+	case *ast.ListComprehension:
+		c.expr(v.Source)
+		unbind := c.bind(v.Variable)
+		c.expr(v.Predicate)
+		c.expr(v.Projection)
+		unbind()
+	case *ast.PatternComprehension:
+		c.path(v.Pattern)
+		unbind := func() {}
+		if v.Variable != nil {
+			unbind = c.bind(*v.Variable)
+		}
+		c.expr(v.Predicate)
+		c.expr(v.Projection)
+		unbind()
+	case *ast.PathPattern:
+		c.path(v)
+	case *ast.ExistsSubquery, *ast.CountSubquery, *ast.CollectSubquery:
+		c.subtree(v)
+	}
 }
 
 // aggInsideComprehension reports whether e contains a list or pattern

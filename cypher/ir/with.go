@@ -807,60 +807,187 @@ func hoistableSortKeyItem(e ast.Expression, preSet, itemNames, hoisted map[strin
 // collectOrderByVars walks the expression and appends to *out every variable
 // name that exists in preSet but not in itemNames, deduplicated. Helper for
 // appendOrderByPassthrough.
+//
+// The walk covers every expression form, including the ones that open a
+// nested scope: list comprehensions and quantifiers, reduce, pattern
+// comprehensions, pattern predicates, map projections and the EXISTS / COUNT /
+// COLLECT subqueries. A variable those forms read from the enclosing row needs
+// the same passthrough as a bare reference; missing one evaluates the key over
+// a row without the variable, so every row sorts as NULL and the ORDER BY is
+// silently ignored (rmp #3312). The variables a comprehension or reduce binds
+// itself are local and are not collected.
 func collectOrderByVars(e ast.Expression, preSet, itemNames map[string]struct{}, out *[]string) {
+	c := orderByVarCollector{preSet: preSet, itemNames: itemNames, out: out}
+	c.expr(e)
+}
+
+// orderByVarCollector carries the state of one collectOrderByVars walk.
+// shadow counts, per name, the enclosing comprehension or reduce scopes that
+// bind it locally; a shadowed name does not refer to the pre-projection row.
+type orderByVarCollector struct {
+	preSet    map[string]struct{}
+	itemNames map[string]struct{}
+	out       *[]string
+	shadow    map[string]int
+}
+
+// name records a reference to variable v when it resolves to a pre-projection
+// variable the projection does not already carry.
+func (c *orderByVarCollector) name(v string) {
+	if c.shadow[v] > 0 {
+		return
+	}
+	if _, inPre := c.preSet[v]; !inPre {
+		return
+	}
+	if _, exists := c.itemNames[v]; exists {
+		return
+	}
+	for _, existing := range *c.out {
+		if existing == v {
+			return
+		}
+	}
+	*c.out = append(*c.out, v)
+}
+
+// bind opens a local scope for names; the returned function closes it.
+func (c *orderByVarCollector) bind(names ...string) func() {
+	if c.shadow == nil {
+		c.shadow = make(map[string]int, len(names))
+	}
+	for _, v := range names {
+		c.shadow[v]++
+	}
+	return func() {
+		for _, v := range names {
+			c.shadow[v]--
+		}
+	}
+}
+
+// optName records the optional pattern variable v.
+func (c *orderByVarCollector) optName(v *string) {
+	if v != nil {
+		c.name(*v)
+	}
+}
+
+// path records every variable of a path pattern and walks its property maps.
+// A pattern variable that names a pre-projection variable refers to it; any
+// other pattern variable is new and never in preSet.
+func (c *orderByVarCollector) path(p *ast.PathPattern) {
+	if p == nil {
+		return
+	}
+	c.optName(p.Variable)
+	for step := p.Head; step != nil; step = step.Next {
+		if r := step.Relationship; r != nil {
+			c.optName(r.Variable)
+			c.expr(r.Properties)
+		}
+		if n := step.Node; n != nil {
+			c.optName(n.Variable)
+			c.expr(n.Properties)
+		}
+	}
+}
+
+// subtree records every variable and pattern variable under root. It is the
+// conservative walk for the subquery forms, whose inner clauses may rebind
+// names: a name it collects in excess costs one hidden column and never
+// changes a result, whereas a missed one does.
+func (c *orderByVarCollector) subtree(root ast.Node) {
+	for n := range ast.Walk(root) {
+		switch v := n.(type) {
+		case *ast.Variable:
+			c.name(v.Name)
+		case *ast.NodePattern:
+			c.optName(v.Variable)
+		case *ast.RelationshipPattern:
+			c.optName(v.Variable)
+		case *ast.PathPattern:
+			c.optName(v.Variable)
+		}
+	}
+}
+
+func (c *orderByVarCollector) expr(e ast.Expression) {
 	if e == nil {
 		return
 	}
 	switch n := e.(type) {
 	case *ast.Variable:
-		if _, inPre := preSet[n.Name]; !inPre {
-			return
-		}
-		if _, exists := itemNames[n.Name]; exists {
-			return
-		}
-		// Dedupe.
-		for _, existing := range *out {
-			if existing == n.Name {
-				return
-			}
-		}
-		*out = append(*out, n.Name)
+		c.name(n.Name)
 	case *ast.Property:
-		collectOrderByVars(n.Receiver, preSet, itemNames, out)
+		c.expr(n.Receiver)
 	case *ast.LabelPredicate:
-		collectOrderByVars(n.Receiver, preSet, itemNames, out)
+		c.expr(n.Receiver)
 	case *ast.BinaryOp:
-		collectOrderByVars(n.Left, preSet, itemNames, out)
-		collectOrderByVars(n.Right, preSet, itemNames, out)
+		c.expr(n.Left)
+		c.expr(n.Right)
 	case *ast.UnaryOp:
-		collectOrderByVars(n.Operand, preSet, itemNames, out)
+		c.expr(n.Operand)
 	case *ast.FunctionInvocation:
 		for _, a := range n.Args {
-			collectOrderByVars(a, preSet, itemNames, out)
+			c.expr(a)
 		}
 	case *ast.SubscriptExpr:
-		collectOrderByVars(n.Expr, preSet, itemNames, out)
-		collectOrderByVars(n.Index, preSet, itemNames, out)
+		c.expr(n.Expr)
+		c.expr(n.Index)
 	case *ast.SliceExpr:
-		collectOrderByVars(n.Expr, preSet, itemNames, out)
-		collectOrderByVars(n.From, preSet, itemNames, out)
-		collectOrderByVars(n.To, preSet, itemNames, out)
+		c.expr(n.Expr)
+		c.expr(n.From)
+		c.expr(n.To)
 	case *ast.CaseExpression:
-		collectOrderByVars(n.Subject, preSet, itemNames, out)
+		c.expr(n.Subject)
 		for _, alt := range n.Alternatives {
-			collectOrderByVars(alt.Condition, preSet, itemNames, out)
-			collectOrderByVars(alt.Consequent, preSet, itemNames, out)
+			c.expr(alt.Condition)
+			c.expr(alt.Consequent)
 		}
-		collectOrderByVars(n.ElseExpr, preSet, itemNames, out)
+		c.expr(n.ElseExpr)
 	case *ast.ListLiteral:
 		for _, el := range n.Elements {
-			collectOrderByVars(el, preSet, itemNames, out)
+			c.expr(el)
 		}
 	case *ast.MapLiteral:
 		for _, v := range n.Values {
-			collectOrderByVars(v, preSet, itemNames, out)
+			c.expr(v)
 		}
+	case *ast.MapProjection:
+		c.expr(n.Subject)
+		for _, it := range n.Items {
+			if it != nil {
+				c.expr(it.Value)
+			}
+		}
+	case *ast.ListComprehension:
+		// Quantifiers (any/all/none/single) reach here as the argument of a
+		// FunctionInvocation.
+		c.expr(n.Source)
+		unbind := c.bind(n.Variable)
+		c.expr(n.Predicate)
+		c.expr(n.Projection)
+		unbind()
+	case *ast.ReduceExpr:
+		c.expr(n.Init)
+		c.expr(n.Source)
+		unbind := c.bind(n.AccVar, n.ElemVar)
+		c.expr(n.Projection)
+		unbind()
+	case *ast.PatternComprehension:
+		c.path(n.Pattern)
+		unbind := func() {}
+		if n.Variable != nil {
+			unbind = c.bind(*n.Variable)
+		}
+		c.expr(n.Predicate)
+		c.expr(n.Projection)
+		unbind()
+	case *ast.PathPattern:
+		c.path(n)
+	case *ast.ExistsSubquery, *ast.CountSubquery, *ast.CollectSubquery:
+		c.subtree(n)
 	}
 }
 
