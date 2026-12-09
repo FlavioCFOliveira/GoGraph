@@ -139,11 +139,12 @@ func WriteSnapshotFullWithMapperCodec[N comparable, W any](
 }
 
 // WriteSnapshotFullCtx is the context-aware variant of
-// [WriteSnapshotFull]. ctx.Err() is checked at five stage boundaries:
-// before the CSR write, before the labels write, before the
-// properties write, before the manifest write, and before the
-// atomic rename. On cancellation the temporary staging directory is
-// cleaned up and the wrapped ctx.Err is returned.
+// [WriteSnapshotFull]. ctx.Err() is checked between components, before
+// the manifest write and before the atomic rename, and is also polled
+// inside every component walk and on every staging-buffer flush, since
+// each component is serialised straight into its staging file (rmp
+// #3303). On cancellation the temporary staging directory is cleaned up
+// and ctx.Err is returned.
 func WriteSnapshotFullCtx[N comparable, W any](
 	ctx context.Context,
 	dir string,
@@ -393,7 +394,12 @@ func captureAndWriteW[N comparable, W any](
 	// nil instant: this path is the full, one-shot snapshot writer, whose caller holds
 	// its own exclusion and is reading the present. The CONCURRENT capture — the one
 	// rmp #2310 built — goes through CaptureGraph with a snapshot instead.
-	capt, err := CaptureGraphWithWeightCodec(g, c, codec, wcodec, nil)
+	//
+	// Streamed (rmp #3303): the exclusion covers the whole call, so each component is
+	// serialised straight into its staging file instead of into an in-memory image
+	// first, and ctx is polled inside every component walk. The bytes are those the
+	// in-memory capture produces; see stream_full.go.
+	capt, err := streamedCapture(ctx, g, c, codec, wcodec)
 	if err != nil {
 		return err
 	}
@@ -500,6 +506,9 @@ func WriteCaptureFS[W any](fsys fileSystem, dir string, capt *Capture[W], constr
 // bytes, their sizes and their CRC32Cs were all fixed at capture time, so the
 // published bytes are identical to those a streaming write of the same instant
 // would have produced, and no component can observe a later state than another.
+// The exception is a Capture built by [streamedCapture] for the one-shot
+// present-time writer, whose components are serialised from the graph here,
+// under the caller's exclusion (rmp #3303).
 //
 // snapshot publish: dir prep + CSR + labels + properties + mapper + constraints + indexdefs + manifest + atomic rename + ctx ticks
 func writeCaptureCore[W any](
@@ -531,9 +540,12 @@ func writeCaptureCore[W any](
 		return err
 	}
 
-	// csr.bin
+	// csr.bin. ctx is checked on every staging-buffer flush of the write; a
+	// context that can never be cancelled adds nothing (rmp #3303).
+	cp := newCancelPoll(ctx)
 	csrPath := filepath.Join(tmp, CSRFile)
 	csrSize, csrCRC, err := writeAndSync(fsys, csrPath, func(w io.Writer) (int64, uint32, error) {
+		w = withPoll(w, cp)
 		// The capture's own weight codec, adopted at CaptureGraphWithWeightCodec
 		// time. When it is nil and the weights cannot be expressed by the
 		// fixed-width layout, this returns ErrWeightNotPersistable and the whole
@@ -555,8 +567,8 @@ func writeCaptureCore[W any](
 	}
 
 	// labels.bin
-	labelsSize, labelsCRC := capt.labels.size, capt.labels.crc
-	if err := writeCapturedComponent(fsys, filepath.Join(tmp, LabelsFile), capt.labels); err != nil {
+	labelsSize, labelsCRC, _, err := writeCapturedComponent(fsys, filepath.Join(tmp, LabelsFile), capt.labels)
+	if err != nil {
 		_ = fsys.RemoveAll(tmp)
 		metrics.IncCounter("store.snapshot.WriteSnapshotFullCtx.errors", 1)
 		return err
@@ -569,8 +581,8 @@ func writeCaptureCore[W any](
 	}
 
 	// properties.bin
-	propsSize, propsCRC := capt.properties.size, capt.properties.crc
-	if err := writeCapturedComponent(fsys, filepath.Join(tmp, PropertiesFile), capt.properties); err != nil {
+	propsSize, propsCRC, _, err := writeCapturedComponent(fsys, filepath.Join(tmp, PropertiesFile), capt.properties)
+	if err != nil {
 		_ = fsys.RemoveAll(tmp)
 		metrics.IncCounter("store.snapshot.WriteSnapshotFullCtx.errors", 1)
 		return err
@@ -587,9 +599,11 @@ func writeCaptureCore[W any](
 	// every key type; without one, only for string-keyed graphs (the
 	// historical v3 behaviour). When absent, recovery rebuilds the mapper
 	// from the WAL. The manifest version does not depend on it.
-	mapperSize, mapperCRC, haveMapper := capt.mapper.size, capt.mapper.crc, capt.mapper.present
+	var mapperSize int64
+	var mapperCRC uint32
+	haveMapper := capt.mapper.present
 	if haveMapper {
-		if err := writeCapturedComponent(fsys, filepath.Join(tmp, MapperFile), capt.mapper); err != nil {
+		if mapperSize, mapperCRC, haveMapper, err = writeCapturedComponent(fsys, filepath.Join(tmp, MapperFile), capt.mapper); err != nil {
 			_ = fsys.RemoveAll(tmp)
 			metrics.IncCounter("store.snapshot.WriteSnapshotFullCtx.errors", 1)
 			return err
@@ -597,9 +611,11 @@ func writeCaptureCore[W any](
 	}
 	// nodeids.bin — the mapper's per-shard high-water marks, with every
 	// mapper.bin (WAL v2 step 1).
+	var nodeIDsSize int64
+	var nodeIDsCRC uint32
 	haveNodeIDs := capt.nodeIDs.present
 	if haveNodeIDs {
-		if err := writeCapturedComponent(fsys, filepath.Join(tmp, NodeIDsFile), capt.nodeIDs); err != nil {
+		if nodeIDsSize, nodeIDsCRC, haveNodeIDs, err = writeCapturedComponent(fsys, filepath.Join(tmp, NodeIDsFile), capt.nodeIDs); err != nil {
 			_ = fsys.RemoveAll(tmp)
 			metrics.IncCounter("store.snapshot.WriteSnapshotFullCtx.errors", 1)
 			return err
@@ -620,9 +636,11 @@ func writeCaptureCore[W any](
 	// survive WAL truncation: the tombstone lives only in memory, and the
 	// CSR/labels/properties writers treat a removed node as a live,
 	// label-stripped one (the durability defect this fixes).
-	tombSize, tombCRC, haveTombstones := capt.tombstones.size, capt.tombstones.crc, capt.tombstones.present
+	var tombSize int64
+	var tombCRC uint32
+	haveTombstones := capt.tombstones.present
 	if haveTombstones {
-		if err := writeCapturedComponent(fsys, filepath.Join(tmp, TombstonesFile), capt.tombstones); err != nil {
+		if tombSize, tombCRC, haveTombstones, err = writeCapturedComponent(fsys, filepath.Join(tmp, TombstonesFile), capt.tombstones); err != nil {
 			_ = fsys.RemoveAll(tmp)
 			metrics.IncCounter("store.snapshot.WriteSnapshotFullCtx.errors", 1)
 			return err
@@ -645,9 +663,11 @@ func writeCaptureCore[W any](
 	// labels.bin / properties.bin deliberately collapse to a per-pair union.
 	// Without it a self-sufficient snapshot would recover parallel edges with
 	// the right handles but the wrong (unioned) per-edge type.
-	edgeHandleSize, edgeHandleCRC, haveEdgeHandles := capt.edgeHandles.size, capt.edgeHandles.crc, capt.edgeHandles.present
+	var edgeHandleSize int64
+	var edgeHandleCRC uint32
+	haveEdgeHandles := capt.edgeHandles.present
 	if haveEdgeHandles {
-		if err := writeCapturedComponent(fsys, filepath.Join(tmp, EdgeHandlesFile), capt.edgeHandles); err != nil {
+		if edgeHandleSize, edgeHandleCRC, haveEdgeHandles, err = writeCapturedComponent(fsys, filepath.Join(tmp, EdgeHandlesFile), capt.edgeHandles); err != nil {
 			_ = fsys.RemoveAll(tmp)
 			metrics.IncCounter("store.snapshot.WriteSnapshotFullCtx.errors", 1)
 			return err
@@ -757,7 +777,7 @@ func writeCaptureCore[W any](
 		files = append(files, FileEntry{Name: MapperFile, Size: mapperSize, CRC32C: mapperCRC})
 	}
 	if haveNodeIDs {
-		files = append(files, FileEntry{Name: NodeIDsFile, Size: capt.nodeIDs.size, CRC32C: capt.nodeIDs.crc})
+		files = append(files, FileEntry{Name: NodeIDsFile, Size: nodeIDsSize, CRC32C: nodeIDsCRC})
 	}
 	// The tombstones.bin entry is additive and does NOT change the manifest
 	// version: it is an optional component (like indexes/<name>.bin),
@@ -949,17 +969,41 @@ func writeCaptureCore[W any](
 	return nil
 }
 
-// writeCapturedComponent writes one already-serialised component to path and
-// fsyncs it. The bytes, size and CRC32C were fixed when the [Capture] was
-// taken, so this step cannot observe a different graph state than any other
-// component — the property that makes a concurrently-published snapshot an
-// image of a single instant (rmp #2269).
+// writeCapturedComponent writes one component to path, fsyncs it, and returns
+// the size and CRC32C its manifest entry records and whether it is present.
 //
-// It re-declares the capture's own size and CRC to [writeAndSync] rather than
-// recomputing them, so a short write surfaces as an error instead of silently
+// An already-serialised component is written from its chunks: the bytes, size
+// and CRC32C were fixed when the [Capture] was taken, so this step cannot
+// observe a different graph state than any other component — the property that
+// makes a concurrently-published snapshot an image of a single instant (rmp
+// #2269). The capture's own size and CRC are re-declared rather than
+// recomputed, so a short write surfaces as an error instead of silently
 // producing a component whose manifest entry disagrees with its bytes.
-func writeCapturedComponent(fsys fileSystem, path string, c component) error {
-	_, _, err := writeAndSync(fsys, path, func(w io.Writer) (int64, uint32, error) {
+//
+// A streamed component (the one-shot present-time writer, rmp #3303) is
+// serialised into the file here, and its writer's size and CRC32C are
+// returned. A stream that emits nothing leaves no file and reports the
+// component absent.
+func writeCapturedComponent(fsys fileSystem, path string, c component) (size int64, crc uint32, present bool, err error) {
+	if c.stream != nil {
+		emitted := true
+		size, crc, err = writeAndSyncFile(fsys, path, func(f File) (int64, uint32, error) {
+			s, k, e, werr := c.stream(f)
+			emitted = e
+			return s, k, werr
+		})
+		if err != nil {
+			return 0, 0, false, err
+		}
+		if !emitted {
+			if err := fsys.Remove(path); err != nil {
+				return 0, 0, false, err
+			}
+			return 0, 0, false, nil
+		}
+		return size, crc, true, nil
+	}
+	size, crc, err = writeAndSync(fsys, path, func(w io.Writer) (int64, uint32, error) {
 		var n int64
 		for _, chunk := range c.chunks {
 			k, werr := w.Write(chunk)
@@ -973,7 +1017,7 @@ func writeCapturedComponent(fsys fileSystem, path string, c component) error {
 		}
 		return c.size, c.crc, nil
 	})
-	return err
+	return size, crc, err == nil, err
 }
 
 // writeCapturedIndexes writes the captured indexes/<name>.bin payloads under
@@ -994,7 +1038,7 @@ func writeCapturedIndexes(fsys fileSystem, dir string, idx []capturedIndex) ([]I
 	out := make([]IndexFileEntry, 0, len(idx))
 	for _, ci := range idx {
 		filename := filepath.Join(idxDir, ci.name+".bin")
-		if err := writeCapturedComponent(fsys, filename, ci.comp); err != nil {
+		if _, _, _, err := writeCapturedComponent(fsys, filename, ci.comp); err != nil {
 			_ = fsys.RemoveAll(idxDir)
 			metrics.IncCounter("store.snapshot.WriteIndexes.errors", 1)
 			return nil, fmt.Errorf("snapshot: index %q: %w", ci.name, err)
@@ -1022,6 +1066,17 @@ func writeAndSync(
 	fsys fileSystem,
 	path string,
 	write func(io.Writer) (int64, uint32, error),
+) (size int64, crc uint32, err error) {
+	return writeAndSyncFile(fsys, path, func(f File) (int64, uint32, error) { return write(f) })
+}
+
+// writeAndSyncFile is [writeAndSync] handing write the [File] itself, for a
+// writer that needs more of it than io.Writer (the streamed properties.bin
+// patches its section counts in place before the fsync).
+func writeAndSyncFile(
+	fsys fileSystem,
+	path string,
+	write func(File) (int64, uint32, error),
 ) (size int64, crc uint32, err error) {
 	f, err := fsys.Create(path)
 	if err != nil {

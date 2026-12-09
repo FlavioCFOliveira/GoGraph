@@ -185,10 +185,17 @@ type edgeHandleRaw struct {
 //
 // edgehandles write: walk + per-record guards + row groups + zstd, each guarded
 func WriteEdgeHandles[N comparable, W any](w io.Writer, g *lpg.Graph[N, W], at *lpg.Snapshot) (size int64, crc uint32, emitted bool, err error) {
+	return writeEdgeHandles(w, g, at, nil)
+}
+
+// writeEdgeHandles is [WriteEdgeHandles] polling cp once per walked handle, so
+// a cancelled offline publish stops inside the walk (rmp #3303); a nil cp
+// never stops.
+func writeEdgeHandles[N comparable, W any](w io.Writer, g *lpg.Graph[N, W], at *lpg.Snapshot, cp *cancelPoll) (size int64, crc uint32, emitted bool, err error) {
 	defer metrics.Time("store.snapshot.WriteEdgeHandles").Stop()
 
 	var body chunkSink
-	count, err := streamEdgeHandleGroups(g, at, &body)
+	count, err := streamEdgeHandleGroups(g, at, &body, cp)
 	if err != nil {
 		metrics.IncCounter("store.snapshot.WriteEdgeHandles.errors", 1)
 		return 0, 0, false, err
@@ -208,10 +215,13 @@ func WriteEdgeHandles[N comparable, W any](w io.Writer, g *lpg.Graph[N, W], at *
 // encodes each one that carries a label or a property into the row groups of
 // body, in the walk's deterministic order, with its label names and property
 // keys sorted. It returns the number of records.
-func streamEdgeHandleGroups[N comparable, W any](g *lpg.Graph[N, W], at *lpg.Snapshot, body io.Writer) (count uint64, err error) {
+func streamEdgeHandleGroups[N comparable, W any](g *lpg.Graph[N, W], at *lpg.Snapshot, body io.Writer, cp *cancelPoll) (count uint64, err error) {
 	gw := newEhGroupWriter()
 	var raw edgeHandleRaw
 	g.WalkEdgeHandlesAsOf(at, func(t lpg.EdgeHandleTriple) bool {
+		if err = cp.poll(); err != nil {
+			return false
+		}
 		lbls := g.EdgeLabelsByHandleIDAsOf(t.Src, t.Dst, t.Handle, at)
 		props := g.EdgePropertiesByHandleIDAsOf(t.Src, t.Dst, t.Handle, at)
 		if len(lbls) == 0 && len(props) == 0 {
