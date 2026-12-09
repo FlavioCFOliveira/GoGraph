@@ -1166,15 +1166,16 @@ direct awards that are each below the ceiling but together exceed it?
 * **Exercises:** `SCAN`, `EXPAND`, `FILTER`, `AGG`, `TOPK`, `TEMP`, `MONEY`
 
 ```cypher
-MATCH (b:Entity)<-[:AWARDED_BY]-(c1:Contract)-[:AWARDED_TO]->(s:Entity),
-      (c1)-[:IN_PROCEDURE]->(:Procedure)-[:OF_PROCEDURE_TYPE]->(t1:ProcedureType)
-WHERE toLower(t1.name) STARTS WITH 'ajuste direto'
-  AND c1.signingDate IS NOT NULL AND c1.price > 0 AND c1.price < $goodsCeiling
-MATCH (b)<-[:AWARDED_BY]-(c2:Contract)-[:AWARDED_TO]->(s),
-      (c2)-[:IN_PROCEDURE]->(:Procedure)-[:OF_PROCEDURE_TYPE]->(t2:ProcedureType)
-WHERE toLower(t2.name) STARTS WITH 'ajuste direto'
-  AND c2.price > 0 AND c2.price < $goodsCeiling
-  AND (c2.signingDate > c1.signingDate
+MATCH (b:Entity)<-[:AWARDED_BY]-(c:Contract)-[:AWARDED_TO]->(s:Entity),
+      (c)-[:IN_PROCEDURE]->(:Procedure)-[:OF_PROCEDURE_TYPE]->(t:ProcedureType)
+WHERE toLower(t.name) STARTS WITH 'ajuste direto'
+  AND c.signingDate IS NOT NULL AND c.price > 0 AND c.price < $goodsCeiling
+WITH b, s, collect(c) AS cs
+WHERE size(cs) >= 2
+UNWIND cs AS c1
+UNWIND cs AS c2
+WITH b, s, c1, c2
+WHERE (c2.signingDate > c1.signingDate
        OR (c2.signingDate = c1.signingDate AND c2.contractId > c1.contractId))
   AND c2.signingDate <= c1.signingDate + duration({days: $windowDays})
 WITH b, s, c1, count(c2) AS followers, c1.price + sum(c2.price) AS burstValue
@@ -1183,6 +1184,15 @@ RETURN b.key AS buyer, s.key AS supplier, count(c1) AS bursts, max(burstValue) A
 ORDER BY bursts DESC, largestBurst DESC, buyer, supplier
 LIMIT $limit
 ```
+
+**Form.** The query groups the candidate contracts by (`b`, `s`) and pairs them
+only inside the group. The earlier form matched `c2` again from the buyer and
+then checked the supplier. That form expanded every contract of the buyer for
+each `c1`: 212 M rows on 2012–2014, against 3.0 M same-pair candidates. Both
+forms return the same rows. Every contract matched for `c1` also qualifies as
+`c2`, because the date predicates reject a null `signingDate`. The list keeps
+one entry per matched binding, so `count` and `sum` see the same multiplicities.
+`collect` and `UNWIND` are standard openCypher 9.
 
 ### Q056 — One procedure, many sub-ceiling contracts
 
@@ -1284,15 +1294,27 @@ Which contracts repeat the same authority, supplier, object and value within `$w
 * **Exercises:** `SCAN`, `EXPAND`, `FILTER`, `TOPK`, `TEMP`
 
 ```cypher
-MATCH (b:Entity)<-[:AWARDED_BY]-(c1:Contract)-[:AWARDED_TO]->(s:Entity)
-MATCH (b)<-[:AWARDED_BY]-(c2:Contract)-[:AWARDED_TO]->(s)
+MATCH (b:Entity)<-[:AWARDED_BY]-(c:Contract)-[:AWARDED_TO]->(s:Entity)
+WHERE c.price IS NOT NULL AND c.object IS NOT NULL
+WITH b, s, c.price AS price, c.object AS object, collect(c) AS cs
+WHERE size(cs) >= 2
+UNWIND cs AS c1
+UNWIND cs AS c2
+WITH b, s, c1, c2
 WHERE c1.contractId < c2.contractId
-  AND c1.price = c2.price AND c1.object = c2.object
   AND abs(duration.inDays(c1.publicationDate, c2.publicationDate).days) <= $windowDays
 RETURN b.key AS buyer, s.key AS supplier, c1.contractId AS first, c2.contractId AS second, c1.price AS value
 ORDER BY value DESC, first, second, buyer, supplier
 LIMIT $limit
 ```
+
+**Form.** The query groups the contracts by (`b`, `s`, `price`, `object`) and
+pairs them only inside the group. The earlier form matched `c2` again from the
+buyer and then checked the supplier, which gave 252 M candidate pairs on
+2012–2014 against 4.9 M same-pair ones. Both forms return the same rows. The
+`IS NOT NULL` filter has the same effect as the earlier `=` comparisons, which
+are null when either side is null. The list keeps one entry per matched binding,
+so pairs keep their multiplicity. `collect` and `UNWIND` are standard openCypher 9.
 
 `buyer` and `supplier` end the `ORDER BY`: a contract with two authorities or
 two suppliers gives rows equal on (`value`, `first`, `second`).
@@ -1657,6 +1679,11 @@ RETURN s.key AS supplier, firstSeen, b.key AS buyer, captured, captured / buyerT
 ORDER BY captured DESC, supplier, buyer
 LIMIT $limit
 ```
+
+On 2012–2014 the cost of this question comes from the engine evaluating the
+window predicate once per contract, about 24 M checks, and not from the query
+form. A rewrite that computes each buyer's total once per distinct
+(`b`, `firstSeen`) returned the same rows but was not measurably faster.
 
 ### Q077 — Entities that are both buyer and supplier
 

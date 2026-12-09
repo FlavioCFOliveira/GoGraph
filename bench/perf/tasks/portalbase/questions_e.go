@@ -130,15 +130,16 @@ LIMIT 100`,
 		// ---- 8.2 Contract splitting and thresholds ----
 		{
 			id: "Q055", section: 'E', kind: qRead, ordered: true,
-			cypher: `MATCH (b:Entity)<-[:AWARDED_BY]-(c1:Contract)-[:AWARDED_TO]->(s:Entity),
-      (c1)-[:IN_PROCEDURE]->(:Procedure)-[:OF_PROCEDURE_TYPE]->(t1:ProcedureType)
-WHERE toLower(t1.name) STARTS WITH 'ajuste direto'
-  AND c1.signingDate IS NOT NULL AND c1.price > 0 AND c1.price < 75000
-MATCH (b)<-[:AWARDED_BY]-(c2:Contract)-[:AWARDED_TO]->(s),
-      (c2)-[:IN_PROCEDURE]->(:Procedure)-[:OF_PROCEDURE_TYPE]->(t2:ProcedureType)
-WHERE toLower(t2.name) STARTS WITH 'ajuste direto'
-  AND c2.price > 0 AND c2.price < 75000
-  AND (c2.signingDate > c1.signingDate
+			cypher: `MATCH (b:Entity)<-[:AWARDED_BY]-(c:Contract)-[:AWARDED_TO]->(s:Entity),
+      (c)-[:IN_PROCEDURE]->(:Procedure)-[:OF_PROCEDURE_TYPE]->(t:ProcedureType)
+WHERE toLower(t.name) STARTS WITH 'ajuste direto'
+  AND c.signingDate IS NOT NULL AND c.price > 0 AND c.price < 75000
+WITH b, s, collect(c) AS cs
+WHERE size(cs) >= 2
+UNWIND cs AS c1
+UNWIND cs AS c2
+WITH b, s, c1, c2
+WHERE (c2.signingDate > c1.signingDate
        OR (c2.signingDate = c1.signingDate AND c2.contractId > c1.contractId))
   AND c2.signingDate <= c1.signingDate + duration({days: 30})
 WITH b, s, c1, count(c2) AS followers, c1.price + sum(c2.price) AS burstValue
@@ -200,10 +201,14 @@ LIMIT 100`,
 			// buyer, supplier end the ORDER BY: (value, first, second) is not
 			// unique when a contract has two authorities or two suppliers.
 			id: "Q060", section: 'E', kind: qRead, ordered: true,
-			cypher: `MATCH (b:Entity)<-[:AWARDED_BY]-(c1:Contract)-[:AWARDED_TO]->(s:Entity)
-MATCH (b)<-[:AWARDED_BY]-(c2:Contract)-[:AWARDED_TO]->(s)
+			cypher: `MATCH (b:Entity)<-[:AWARDED_BY]-(c:Contract)-[:AWARDED_TO]->(s:Entity)
+WHERE c.price IS NOT NULL AND c.object IS NOT NULL
+WITH b, s, c.price AS price, c.object AS object, collect(c) AS cs
+WHERE size(cs) >= 2
+UNWIND cs AS c1
+UNWIND cs AS c2
+WITH b, s, c1, c2
 WHERE c1.contractId < c2.contractId
-  AND c1.price = c2.price AND c1.object = c2.object
   AND abs(duration.inDays(c1.publicationDate, c2.publicationDate).days) <= 90
 RETURN b.key AS buyer, s.key AS supplier, c1.contractId AS first, c2.contractId AS second, c1.price AS value
 ORDER BY value DESC, first, second, buyer, supplier
