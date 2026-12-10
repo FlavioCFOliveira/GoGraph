@@ -166,6 +166,34 @@ type patternEvaluator struct {
 	// held here so that a per-row evaluation allocates neither.
 	inScratch inedgeseam.Scratch
 	inVisit   incomingVisit
+
+	// memoVerdicts licenses [patternEvaluator.EvalPattern] to reuse a pattern
+	// predicate's verdict across rows of the statement (rmp #3344). It is set
+	// only by [readBuildScaffold.evaluators], from [buildOpts.pinnedRead]: a
+	// read-only statement at a pinned snapshot observes one state throughout, so
+	// a verdict that depends on the start node alone ([memoKeyVar]) is the same
+	// on every row carrying that node. A writing statement may observe its own
+	// writes between rows and never sets it.
+	memoVerdicts bool
+	// verdictMemos holds the verdict memo of each pattern occurrence, nil for
+	// an occurrence [memoKeyVar] refuses; lastMemoPP / lastMemo cache the most
+	// recent entry so a row repeating the occurrence skips the map. Lazily
+	// created; bounded by the statement's pattern occurrences, each memo by
+	// [patternMemoBits].
+	verdictMemos map[*ast.PathPattern]*patternMemo
+	lastMemoPP   *ast.PathPattern
+	lastMemo     *patternMemo
+	// patternMatchRuns counts the pattern predicates EvalPattern actually
+	// matched, memo hits excluded (rmp #3344); the regression test reads it. A
+	// plain counter, for the same reason as relTypeChecks.
+	patternMatchRuns uint64
+	// relTypeLookups counts relationship-type names resolved through the
+	// registry by name ([patternEvaluator.edgeMatchesRel],
+	// [patternEvaluator.anyIncomingMatch]). The existence walk resolves its
+	// types once per evaluation where it used to resolve them per slot
+	// (rmp #3344); the regression test reads it. A plain counter, for the same
+	// reason as relTypeChecks.
+	relTypeLookups uint64
 }
 
 // bind attaches the enclosing query's parameter map and subquery evaluator. It is
@@ -219,19 +247,37 @@ func (pe *patternEvaluator) EvalPattern(ctx context.Context, pp *ast.PathPattern
 	if pe.g == nil || pp == nil || pp.Head == nil {
 		return expr.BoolValue(false), nil
 	}
+	// A verdict that depends on the start node alone is computed once per
+	// distinct start node on a pinned read-only statement (rmp #3344).
+	m, id, keyed := pe.verdictMemoKey(pp, row)
+	if keyed {
+		if found, hit := m.lookup(id); hit {
+			return expr.BoolValue(found), nil
+		}
+	}
+	found, err := pe.evalPatternVerdict(ctx, pp, row)
+	if err != nil {
+		return nil, err
+	}
+	if keyed {
+		m.store(id, found)
+	}
+	return expr.BoolValue(found), nil
+}
+
+// evalPatternVerdict matches pp against row: [patternEvaluator.EvalPattern]
+// without the verdict memo.
+func (pe *patternEvaluator) evalPatternVerdict(ctx context.Context, pp *ast.PathPattern, row expr.RowContext) (bool, error) {
+	pe.patternMatchRuns++
 	pe.beginEval()
 	defer pe.endEval()
 	// Labelled single hop (#2235): `WHERE (a)-[:K]->(:P)` asks only whether ONE
 	// qualifying neighbour exists, which is one adjacency walk that stops at the
 	// first match — not an enumeration of every candidate hop.
 	if found, ok := pe.matchLabelledHop(pp, row); ok {
-		return expr.BoolValue(found), nil
+		return found, nil
 	}
-	found, err := pe.matchPattern(ctx, pp, row)
-	if err != nil {
-		return nil, err
-	}
-	return expr.BoolValue(found), nil
+	return pe.matchPattern(ctx, pp, row)
 }
 
 // EvalPatternComp implements the list-producing variant of
@@ -1453,6 +1499,7 @@ func (pe *patternEvaluator) anyIncomingMatch(ctx context.Context, dstID graph.No
 	pe.inVisit = incomingVisit{pe: pe, ctx: ctx, rel: s.rel, node: s.node, nodeProps: s.nodeProps, dstID: dstID, dstKey: dstKey}
 	defer func() { pe.inVisit = prev }()
 	v := &pe.inVisit
+	v.resolveTypes()
 	if np := s.node; np != nil && np.Variable != nil {
 		if bv, ok := row.Get(*np.Variable); ok {
 			v.endBound = true
@@ -1490,6 +1537,47 @@ type incomingVisit struct {
 	srcResolved bool
 	found       bool
 	err         error
+	// typeIDs[:nTypes] are the registry ids of rel's types that are interned,
+	// resolved once per walk by [incomingVisit.resolveTypes] (rmp #3344);
+	// byID is false when rel is untyped or names more types than typeIDs holds,
+	// and each slot then goes through [patternEvaluator.edgeMatchesRel].
+	typeIDs [4]uint32
+	nTypes  int
+	byID    bool
+}
+
+// resolveTypes resolves the relationship types of the walk to registry ids
+// once, so the per-slot test compares ids instead of looking each name up per
+// slot (rmp #3344). A name the registry has never interned resolves to no id
+// and so matches no slot, as in [patternEvaluator.edgeMatchesRel]; the walk
+// itself is unchanged.
+func (v *incomingVisit) resolveTypes() {
+	if v.rel == nil || len(v.rel.Types) == 0 || len(v.rel.Types) > len(v.typeIDs) {
+		return
+	}
+	reg := v.pe.g.Registry()
+	for _, t := range v.rel.Types {
+		v.pe.relTypeLookups++
+		if lid, ok := reg.Lookup(t); ok {
+			v.typeIDs[v.nTypes] = uint32(lid)
+			v.nTypes++
+		}
+	}
+	v.byID = true
+}
+
+// slotTyped reports whether the slot v.src → v.dstID of handle and cell carries
+// one of the walk's resolved types: [patternEvaluator.edgeMatchesRel] with the
+// names already resolved.
+func (v *incomingVisit) slotTyped(handle uint64, cell uint32) bool {
+	pe := v.pe
+	pe.relTypeChecks++
+	for _, lid := range v.typeIDs[:v.nTypes] {
+		if reltypeseam.SlotCarriesType(pe.g, v.src, v.dstID, handle, cell, lid) {
+			return true
+		}
+	}
+	return false
 }
 
 // VisitInSource implements [inedgeseam.Visitor]: it reports whether id has a
@@ -1521,7 +1609,11 @@ func (v *incomingVisit) VisitSlot(handle uint64, cell uint32) bool {
 		}
 		v.srcKey, v.srcResolved = key, true
 	}
-	if !pe.edgeMatchesRel(v.src, v.dstID, v.srcKey, v.dstKey, handle, cell, v.rel) {
+	if v.byID {
+		if !v.slotTyped(handle, cell) {
+			return false
+		}
+	} else if !pe.edgeMatchesRel(v.src, v.dstID, v.srcKey, v.dstKey, handle, cell, v.rel) {
 		return false
 	}
 	v.found = v.endNodeOK(v.src)
@@ -1591,6 +1683,7 @@ func (pe *patternEvaluator) edgeMatchesRel(srcID, dstID graph.NodeID, srcKey, ds
 	}
 	reg := pe.g.Registry()
 	for _, t := range rel.Types {
+		pe.relTypeLookups++
 		lid, ok := reg.Lookup(t)
 		if ok && reltypeseam.SlotCarriesType(pe.g, srcID, dstID, handle, cell, uint32(lid)) {
 			return true
