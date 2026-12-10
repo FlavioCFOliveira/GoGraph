@@ -121,22 +121,26 @@ func viewSlotOfHandle[W any](v *adjlist.EntryView[W], dstID graph.NodeID, handle
 // srcID's entry as of snap (nil: the stored entry). It reads the slot's cell
 // alone, through the entry's handle index, without projecting the entry.
 func (g *Graph[N, W]) slotInstanceAsOf(srcID, dstID graph.NodeID, handle uint64, snap *Snapshot) (LabelID, bool) {
-	if handle == 0 {
-		return 0, false
-	}
-	var v uint32
-	var ok bool
-	if startTS, txID, walk := snapshotTimes(snap); walk {
-		v, ok = g.adj.SlotLabelOfHandleVisible(srcID, dstID, handle, func(info *commitInfo, ts uint64) bool {
-			return snap.visible(info, ts, startTS, txID)
-		})
-	} else {
-		v, ok = g.adj.SlotLabelOfHandle(srcID, dstID, handle)
-	}
+	v, ok := g.slotCellOfHandleAsOf(srcID, dstID, handle, snap)
 	if !ok {
 		return 0, false
 	}
 	return slotInstance(v)
+}
+
+// slotCellOfHandleAsOf returns the label-column cell of the slot of handle in
+// srcID's entry as of snap (nil: the stored entry), and whether a slot towards
+// dstID carries handle. An entry without a label column reports false.
+func (g *Graph[N, W]) slotCellOfHandleAsOf(srcID, dstID graph.NodeID, handle uint64, snap *Snapshot) (uint32, bool) {
+	if handle == 0 {
+		return 0, false
+	}
+	if startTS, txID, walk := snapshotTimes(snap); walk {
+		return g.adj.SlotLabelOfHandleVisible(srcID, dstID, handle, func(info *commitInfo, ts uint64) bool {
+			return snap.visible(info, ts, startTS, txID)
+		})
+	}
+	return g.adj.SlotLabelOfHandle(srcID, dstID, handle)
 }
 
 // handleTypesInMap reports whether the per-handle type map may hold anything:

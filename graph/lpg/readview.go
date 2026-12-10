@@ -798,6 +798,51 @@ func (v *ReadView[N, W]) slotCarriesRelType(srcID, dstID graph.NodeID, handle ui
 	return v.g.slotCarriesTypeAsOf(srcID, dstID, handle, cell, encodeSlotLabel(relType), relType, v.snap)
 }
 
+// init registers the per-handle cell read with internal/reltypeseam: the route
+// by which the Cypher engine names the type of a relationship without a
+// by-handle record from its own slot (rmp #3356).
+func init() { reltypeseam.RegisterSlotCell(slotCellOfHandleAny) }
+
+// slotCellReader is the per-handle cell read; *ReadView and *Graph implement
+// it.
+type slotCellReader interface {
+	slotCellOfHandle(srcID, dstID graph.NodeID, handle uint64) (uint32, bool)
+}
+
+// slotCellOfHandleAny is the registered form of [ReadView.slotCellOfHandle] and
+// [Graph.slotCellOfHandle]. view must be a *ReadView or a *Graph of any
+// instantiation; anything else is a programming error and panics.
+func slotCellOfHandleAny(view any, srcID, dstID graph.NodeID, handle uint64) (uint32, bool) {
+	r, ok := view.(slotCellReader)
+	if !ok {
+		panic(fmt.Sprintf("lpg: slotCellOfHandle on %T, want *lpg.ReadView or *lpg.Graph", view))
+	}
+	return r.slotCellOfHandle(srcID, dstID, handle)
+}
+
+// slotCellOfHandle returns, at this view's instant, the label-column cell of
+// the slot of srcID towards dstID carrying handle, and whether one does. It
+// reuses the view's cached visibility verdict, so it allocates nothing.
+//
+// Safe for concurrent use.
+func (v *ReadView[N, W]) slotCellOfHandle(srcID, dstID graph.NodeID, handle uint64) (uint32, bool) {
+	if handle == 0 {
+		return 0, false
+	}
+	if visible := v.visibleVerdict(); visible != nil {
+		return v.g.adj.SlotLabelOfHandleVisible(srcID, dstID, handle, visible)
+	}
+	return v.g.adj.SlotLabelOfHandle(srcID, dstID, handle)
+}
+
+// slotCellOfHandle is [ReadView.slotCellOfHandle] on the stored state,
+// uncommitted writes included, as the engine's write-path mutators read.
+//
+// Safe for concurrent use.
+func (g *Graph[N, W]) slotCellOfHandle(srcID, dstID graph.NodeID, handle uint64) (uint32, bool) {
+	return g.slotCellOfHandleAsOf(srcID, dstID, handle, nil)
+}
+
 // forEachEdgePropertyByHandleAny is the registered form of
 // [ReadView.forEachEdgePropertyByHandleID]. view must be a *ReadView of any
 // instantiation; anything else is a programming error and panics.

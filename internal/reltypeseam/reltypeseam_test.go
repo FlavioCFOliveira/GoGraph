@@ -50,3 +50,27 @@ func TestSlotCarriesType_Contract(t *testing.T) {
 		Register(func(any, graph.NodeID, graph.NodeID, uint64, uint32, uint32) bool { return false })
 	})
 }
+
+func TestSlotCellOfHandle_Contract(t *testing.T) {
+	saved := slotCell
+	slotCell = nil
+	t.Cleanup(func() { slotCell = saved })
+
+	mustPanic(t, "no per-handle cell read registered", func() { SlotCellOfHandle(nil, 1, 2, 3) })
+	mustPanic(t, "nil function", func() { RegisterSlotCell(nil) })
+
+	var got [3]uint64
+	RegisterSlotCell(func(_ any, src, dst graph.NodeID, handle uint64) (uint32, bool) {
+		got = [3]uint64{uint64(src), uint64(dst), handle}
+		return 7, true
+	})
+	if cell, ok := SlotCellOfHandle(nil, 1, 2, 3); !ok || cell != 7 {
+		t.Fatalf("SlotCellOfHandle = (%d, %v), want the registered read's (7, true)", cell, ok)
+	}
+	if got != [3]uint64{1, 2, 3} {
+		t.Fatalf("forwarded %v, want [1 2 3]", got)
+	}
+	mustPanic(t, "RegisterSlotCell called twice", func() {
+		RegisterSlotCell(func(any, graph.NodeID, graph.NodeID, uint64) (uint32, bool) { return 0, false })
+	})
+}

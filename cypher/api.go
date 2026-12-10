@@ -11470,6 +11470,12 @@ func (m txViewRelMutator) EdgeLabelsByHandle(src, dst string, handle uint64) []s
 	return m.view.EdgeLabelsByHandle(src, dst, handle)
 }
 
+// EdgeSlotTypesByHandle returns, in the transaction's view, the types of a
+// relationship without a by-handle record read from its own slot (rmp #3356).
+func (m txViewRelMutator) EdgeSlotTypesByHandle(src, dst string, handle uint64) ([]string, bool) {
+	return edgeSlotTypesByHandle(m.view.Raw(), m.view, src, dst, handle)
+}
+
 // EdgeProperties returns the pair's properties in the transaction's view.
 func (m txViewRelMutator) EdgeProperties(src, dst string) map[string]lpg.PropertyValue {
 	return m.view.EdgeProperties(src, dst)
@@ -19107,19 +19113,21 @@ func buildRelationshipValueFromRow(row exec.Row, meta *edgeVarInfo, g *lpg.ReadV
 			}
 			// No by-handle record: the edge was not created by Cypher (every
 			// Cypher CREATE/MERGE records its mandatory type by handle), so its
-			// type is the pair's derived union. The per-CREATE ordinal store is
+			// type is its OWN slot's column type plus the pair's overflow; the
+			// pair's union over its parallel slots is read only when no slot
+			// carries the handle (rmp #3356). The per-CREATE ordinal store is
 			// NOT consulted: only Cypher-created edges populate it, and they never
 			// reach here. Reading it by treating the handle as a forward-CSR
 			// position typed a Go-API edge as a Cypher sibling (rmp #3088).
 			//
-			// The pair union is streamed into the picker rather than returned as a
+			// The types are streamed into the picker rather than returned as a
 			// slice: the slice was one allocation per materialised relationship,
 			// read once by pickEdgeType and dropped (rmp #3106).
 			if handled {
 				if len(ets) > 0 {
 					edgeType = pickEdgeType(ets, meta.acceptedTypes)
 				}
-			} else if t, ok := pickPairEdgeType(g, stID, enID, meta.acceptedTypes); ok {
+			} else if t, ok := pickSlotOrPairEdgeType(g, stID, enID, fwdHandle, meta.acceptedTypes); ok {
 				edgeType = t
 			}
 			// Lazy relationship (rmp #2388): every field below is already
@@ -19248,16 +19256,11 @@ func resolveHopRel(_ *buildOpts, g *lpg.ReadView[string, float64], prevID, dstID
 	}
 	rel.StartID, rel.EndID = stID, enID
 
-	hasByHandleEntry := false
-	ets := g.EdgeLabels(stKey, enKey)
-	if fwdHandle != 0 {
-		if perHandle := g.EdgeLabelsByHandle(stKey, enKey, fwdHandle); len(perHandle) > 0 {
-			ets = perHandle
-			hasByHandleEntry = true
-		}
-	}
-	if len(ets) > 0 {
-		rel.Type = pickEdgeType(ets, accepted)
+	// The hop's own type: its by-handle record, else its own slot's column type
+	// and the pair's overflow, never a parallel sibling's (rmp #3356).
+	typ, hasByHandleEntry, typed := instanceEdgeType(g, graph.NodeID(stID), graph.NodeID(enID), fwdHandle, accepted)
+	if typed {
+		rel.Type = typ
 	}
 	rel.Properties = buildEdgeProps(g, stKey, enKey, fwdHandle, hasByHandleEntry, nil)
 	return rel
@@ -19497,38 +19500,6 @@ func pickEdgeType(stored, accepted []string) string {
 		}
 	}
 	return best
-}
-
-// pickPairEdgeType is [pickEdgeType] over the pair's derived type union,
-// streamed from [lpg.ReadView.ForEachEdgeLabelByID] instead of materialised by
-// [lpg.ReadView.EdgeLabelsByID] (rmp #3106). Both surfaces emit the same names
-// in the same order, so the result is pickEdgeType's: the first emitted name
-// that is accepted, else the smallest emitted name. ok is false when the pair
-// has no type, where the caller keeps its declared type exactly as it did on an
-// empty slice.
-func pickPairEdgeType(g *lpg.ReadView[string, float64], srcID, dstID graph.NodeID, accepted []string) (string, bool) {
-	var (
-		best, hit    string
-		seen, hasHit bool
-	)
-	g.ForEachEdgeLabelByID(srcID, dstID, func(name string) {
-		if !seen || name < best {
-			best = name
-		}
-		seen = true
-		if !hasHit {
-			for _, a := range accepted {
-				if name == a {
-					hit, hasHit = name, true
-					break
-				}
-			}
-		}
-	})
-	if hasHit {
-		return hit, true
-	}
-	return best, seen
 }
 
 // buildIRProjection converts IR ProjectionItems to a physical Project operator.
@@ -20121,13 +20092,13 @@ func buildIRProjection(
 										propSrc, propDst = dstKey, srcKey
 										storageStart, storageEnd = dstID, srcID
 									}
-									ets := capturedG.EdgeLabelsByHandle(propSrc, propDst, edgeID)
-									hasByHandleEntry := len(ets) > 0
-									if !hasByHandleEntry {
-										ets = capturedG.EdgeLabels(propSrc, propDst)
-									}
-									if len(ets) > 0 {
-										edgeType = pickEdgeType(ets, capturedMeta.acceptedTypes)
+									// The bound edge's own type, never a parallel
+									// sibling's (rmp #3356).
+									t, hasByHandleEntry, typed := instanceEdgeType(capturedG,
+										graph.NodeID(storageStart), graph.NodeID(storageEnd),
+										edgeID, capturedMeta.acceptedTypes)
+									if typed {
+										edgeType = t
 									}
 									// The properties follow the SAME per-instance routing
 									// as the type: the cells of the bound edge's own slot when
@@ -25418,6 +25389,13 @@ func (a *lpgMutatorAdapter) SetEdgeLabelByHandle(src, dst string, handle uint64,
 func (a *lpgMutatorAdapter) EdgeLabelsByHandle(src, dst string, handle uint64) []string {
 	return a.g.EdgeLabelsByHandleAsOf(src, dst, handle, nil)
 }
+
+// EdgeSlotTypesByHandle reads, from the stored state as EdgeLabelsByHandle
+// does, the types of a relationship without a by-handle record from its own
+// slot (rmp #3356).
+func (a *lpgMutatorAdapter) EdgeSlotTypesByHandle(src, dst string, handle uint64) ([]string, bool) {
+	return edgeSlotTypesByHandle(a.g, nil, src, dst, handle)
+}
 func (a *lpgMutatorAdapter) SetEdgePropertyByHandle(src, dst string, handle uint64, key string, value lpg.PropertyValue) error {
 	if err := lpg.CheckToken("edge property key", key); err != nil {
 		return err
@@ -26918,6 +26896,13 @@ func (a *walMutatorAdapter) SetEdgeLabelByHandle(src, dst string, handle uint64,
 }
 func (a *walMutatorAdapter) EdgeLabelsByHandle(src, dst string, handle uint64) []string {
 	return a.g.EdgeLabelsByHandleAsOf(src, dst, handle, nil)
+}
+
+// EdgeSlotTypesByHandle reads, from the stored state as EdgeLabelsByHandle
+// does, the types of a relationship without a by-handle record from its own
+// slot (rmp #3356).
+func (a *walMutatorAdapter) EdgeSlotTypesByHandle(src, dst string, handle uint64) ([]string, bool) {
+	return edgeSlotTypesByHandle(a.g, nil, src, dst, handle)
 }
 func (a *walMutatorAdapter) SetEdgePropertyByHandle(src, dst string, handle uint64, key string, value lpg.PropertyValue) error {
 	// Reject at the API, backstop at the encoder — see

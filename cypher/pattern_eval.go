@@ -956,26 +956,21 @@ func relValueFromHop(g *lpg.ReadView[string, float64], hop candidateHop, rel *as
 	// (hop.srcID → hop.dstID), which is the orientation the hop already records,
 	// so no swap is involved.
 	//
-	// The per-pair union is the fallback for a handle-less slot (handle 0 —
-	// pre-handle storage) or a handle that carries no per-instance
-	// label: [Graph.EdgeLabels] returns the UNION of the types over all parallel
-	// edges between the pair, and pickEdgeType prefers a label the pattern's type
-	// filter accepts, else the deterministic alphabetically-smallest label. A
-	// typed `[r:SECOND]` hop still reports SECOND via that pick even without a
-	// handle (rmp #2016).
-	instanceLabels := g.EdgeLabelsByHandleID(hop.srcID, hop.dstID, hop.handle)
-	var typeName string
-	if len(instanceLabels) > 0 {
-		typeName = pickEdgeType(instanceLabels, relTypes)
-	} else {
-		typeName = pickEdgeType(g.EdgeLabels(hop.srcKey, hop.dstKey), relTypes)
-	}
+	// A handle with no per-instance record (a Go-API relationship) takes its own
+	// slot's column type and the pair's overflow (rmp #3356). The per-pair union
+	// is the fallback only when no slot carries the handle (handle 0 —
+	// pre-handle storage): [Graph.EdgeLabels] returns the UNION of the types over
+	// all parallel edges between the pair, and pickEdgeType prefers a label the
+	// pattern's type filter accepts, else the deterministic alphabetically-smallest
+	// label. A typed `[r:SECOND]` hop still reports SECOND via that pick even
+	// without a handle (rmp #2016).
+	typeName, hasRecord, _ := instanceEdgeType(g, hop.srcID, hop.dstID, hop.handle, relTypes)
 	return expr.RelationshipValue{
 		ID:         hop.handle,
 		StartID:    uint64(hop.srcID),
 		EndID:      uint64(hop.dstID),
 		Type:       typeName,
-		Properties: relPropsFromHop(g, hop, len(instanceLabels) > 0),
+		Properties: relPropsFromHop(g, hop, hasRecord),
 	}
 }
 

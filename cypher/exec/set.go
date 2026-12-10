@@ -349,20 +349,30 @@ func resolveRelBinding(rc *RelCols, row Row, mut GraphMutator) (entityBinding, e
 // always normalised this (see relStoredInverted in package cypher, and
 // removeEdgeEitherDirection for DELETE); SET did not.
 //
-// The handle is the exact disambiguator and is consulted first: a Cypher-created
-// edge always has its (mandatory, immutable) type recorded by-handle on the pair
-// that stores it, so whichever orientation carries that record IS the storage
-// orientation — which is decisive even for a reciprocal pair, where topology
-// alone cannot tell the two edges apart. Without a usable handle the decision
-// falls back to topology, matching removeEdgeEitherDirection: swap only when the
-// traversal pair holds no edge and the reverse pair does. A pair that is
-// ambiguous under both tests keeps the traversal order, so no existing
+// The handle is the exact disambiguator and is consulted first: whichever
+// orientation holds a slot carrying it IS the storage orientation — which is
+// decisive even for a reciprocal pair, where topology alone cannot tell the two
+// edges apart. The slot is asked before the by-handle type record because a
+// relationship created through the Go API has no record: keyed by the record
+// alone, a reciprocal Go-API pair kept the traversal order and the write landed
+// on the other pair's per-pair store (rmp #3356). A Cypher-created edge also
+// has its (mandatory, immutable) type recorded by-handle on the pair that
+// stores it, which is still consulted after the slot. Without a usable handle
+// the decision falls back to topology, matching removeEdgeEitherDirection: swap
+// only when the traversal pair holds no edge and the reverse pair does. A pair
+// that is ambiguous under both tests keeps the traversal order, so no existing
 // single-direction behaviour moves.
 func relStorageDirection(mut GraphMutator, srcKey, dstKey string, handle uint64) (string, string) {
 	if srcKey == dstKey {
 		return srcKey, dstKey // self-loop: both orientations are the same pair
 	}
 	if handle != 0 {
+		if mut.HasEdgeHandle(srcKey, dstKey, handle) {
+			return srcKey, dstKey
+		}
+		if mut.HasEdgeHandle(dstKey, srcKey, handle) {
+			return dstKey, srcKey
+		}
 		if len(mut.EdgeLabelsByHandle(srcKey, dstKey, handle)) > 0 {
 			return srcKey, dstKey
 		}

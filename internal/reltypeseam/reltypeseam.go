@@ -19,6 +19,12 @@
 // function, and Go's internal-package rule keeps this package importable only
 // from inside the module. internal/edgepropseam follows the same reasoning.
 //
+// The same holds for the second read, [SlotCellOfHandle] (rmp #3356): the
+// label-column cell of the one slot carrying a relationship's handle, from
+// which the type of a relationship without a by-handle record is named.
+// Without it every reader of such a relationship's type fell back to the
+// pair's union and reported a parallel sibling's type.
+//
 // # Mechanism
 //
 // This package cannot import graph/lpg (graph/lpg imports it), so the
@@ -28,10 +34,10 @@
 //
 // # Concurrency
 //
-// The registration is written once during package initialisation, before any
-// goroutine of the program can call [SlotCarriesType], and is read-only
-// afterwards. [SlotCarriesType] has the concurrency contract of the registered
-// read: safe for concurrent use.
+// Each registration is written once during package initialisation, before any
+// goroutine of the program can call [SlotCarriesType] or
+// [SlotCellOfHandle], and is read-only afterwards. Both have the
+// concurrency contract of the registered read: safe for concurrent use.
 package reltypeseam
 
 import "github.com/FlavioCFOliveira/GoGraph/graph"
@@ -75,4 +81,45 @@ func SlotCarriesType(view any, srcID, dstID graph.NodeID, handle uint64, cell, r
 		panic("reltypeseam: no per-slot type read registered")
 	}
 	return slotType(view, srcID, dstID, handle, cell, relType)
+}
+
+// SlotCellFunc is the registered per-handle cell read (rmp #3356): it returns
+// the label-column cell of the slot of the directed pair (srcID → dstID) that
+// carries handle, as view sees it, and whether such a slot exists.
+type SlotCellFunc func(view any, srcID, dstID graph.NodeID, handle uint64) (cell uint32, ok bool)
+
+// slotCell holds the registered read. Written once by [RegisterSlotCell]
+// during package initialisation; read-only afterwards.
+var slotCell SlotCellFunc
+
+// RegisterSlotCell installs fn as the per-handle cell read. graph/lpg calls it
+// once, from an init function. A second registration, or a nil fn, is a
+// programming error and panics. RegisterSlotCell is not safe for concurrent
+// use; it is meant for package initialisation only.
+func RegisterSlotCell(fn SlotCellFunc) {
+	if fn == nil {
+		panic("reltypeseam: RegisterSlotCell called with a nil function")
+	}
+	if slotCell != nil {
+		panic("reltypeseam: RegisterSlotCell called twice")
+	}
+	slotCell = fn
+}
+
+// SlotCellOfHandle returns the label-column cell of the ONE slot of srcID
+// towards dstID that carries the stable handle, as view — an *lpg.ReadView, or
+// an *lpg.Graph for the stored state, of any instantiation — sees it. ok is
+// false when no such slot exists: handle 0, a handle of another pair, or an
+// entry without a label column. The cell is what lpg.ReadView's
+// ForEachSlotRelTypeByID takes to name the types of a relationship without a
+// by-handle type record. It allocates nothing.
+//
+// A missing registration is a programming error and panics.
+//
+// Safe for concurrent use.
+func SlotCellOfHandle(view any, srcID, dstID graph.NodeID, handle uint64) (cell uint32, ok bool) {
+	if slotCell == nil {
+		panic("reltypeseam: no per-handle cell read registered")
+	}
+	return slotCell(view, srcID, dstID, handle)
 }
