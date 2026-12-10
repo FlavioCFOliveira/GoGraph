@@ -98,7 +98,7 @@ func TestSharedAppend_EarlierVersionNeverSeesLaterSlot(t *testing.T) {
 	check("after absent grow")
 
 	// The freeze pass materialises an exact, unshared block that reads the same.
-	f := b.Compact().(*edgePropCols)
+	f := b.compactHot()
 	if f.shr != 0 {
 		t.Fatal("Compact left a shared column")
 	}

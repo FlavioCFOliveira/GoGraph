@@ -868,12 +868,12 @@ func (v *ReadView[N, W]) forEachEdgePropertyByHandleID(srcID, dstID graph.NodeID
 	if handle == 0 || len(ev.Handles) != len(ev.Neighbours) {
 		return false
 	}
-	b := asEdgePropCols(ev.Aux)
-	slot := slotOfHandle(b, ev.Handles, handle)
+	b := propsOf(ev.Aux)
+	slot := slotOfHandle(b.hidxRef(), ev.Handles, handle)
 	if slot < 0 || ev.Neighbours[slot] != dstID {
 		return false
 	}
-	if visit == nil || b == nil || slot >= b.length {
+	if visit == nil || b.none() || slot >= b.lenOrZero() {
 		return true // found; no cell to visit
 	}
 	pk := v.g.pkeys

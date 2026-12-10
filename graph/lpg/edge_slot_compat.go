@@ -141,8 +141,8 @@ func forEachHandlelessEdgePropertyAny(g any, srcID, dstID graph.NodeID, snap any
 // Safe for concurrent use.
 func (g *Graph[N, W]) forEachHandlelessEdgePropertyByIDAsOf(srcID, dstID graph.NodeID, snap *Snapshot, visit func(name string, v PropertyValue)) {
 	v := g.EntryViewAsOf(srcID, snap)
-	block := asEdgePropCols(v.Aux)
-	if block == nil {
+	block := propsOf(v.Aux)
+	if block.none() {
 		return
 	}
 	nbs, hs := v.Neighbours, v.Handles

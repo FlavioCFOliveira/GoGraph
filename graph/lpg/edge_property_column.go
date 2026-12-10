@@ -450,14 +450,15 @@ func (c *edgePropCols) CompactSlot(idx int) auxColumn {
 	return out
 }
 
-// Compact returns a block whose columns hold no backing slack and whose dense
-// date columns are frame-of-reference bit-packed when their value range is
-// narrow enough to save bytes, or the receiver when no column needs either
-// transform. It is the freeze pass adjlist runs when it trims an entry to exact
+// Compact returns the block in its frozen form: every column in the
+// representation its fill dictates, its dense date columns frame-of-reference
+// bit-packed when their value range is narrow enough to save bytes, and no
+// backing slack. It is the freeze pass adjlist runs when it trims an entry to exact
 // size (see adjlist.trimEntry), the columnar analogue of an Arrow array builder
 // picking its physical encoding at Finish rather than per Append.
 //
-// Two per-column transforms can fire:
+// Per column, the representation is re-evaluated (see the comment in
+// [edgePropCols.compactHot]) and two transforms can fire:
 //
 //   - Slack trim: a SPARSE (COO) column built by amortised-growth inserts can
 //     carry up to ~2x slack in its idx and value backings; [compactBacking]
@@ -469,10 +470,26 @@ func (c *edgePropCols) CompactSlot(idx int) auxColumn {
 //     bits.Len(max-min) bits each). This is the freeze-only, pack-once step; any
 //     subsequent mutation unpacks it.
 //
-// A column needing neither is left untouched, so a property-free or
-// already-packed/dense-only block returns the receiver. Implements
+// The transformed block is then encoded in the frozen, pointer-free form
+// ([edgePropFrozen], rmp #3361). A block without columns is returned as is, and
+// a block the frozen form cannot encode ([freezeEdgeProps]) keeps the write
+// form, trimmed and packed by [edgePropCols.compactHot]. Implements
 // [adjlist.AuxColumn].
 func (c *edgePropCols) Compact() auxColumn {
+	if c == nil || len(c.cols) == 0 {
+		return c
+	}
+	if f := c.freeze(); f != nil {
+		return f
+	}
+	return c.compactHot()
+}
+
+// compactHot is the freeze pass in the write form: it applies the slack trim
+// and date packing described on [edgePropCols.Compact] and returns the trimmed
+// block, or the receiver when no column needs either transform. A column
+// needing neither is left untouched.
+func (c *edgePropCols) compactHot() *edgePropCols {
 	if c == nil || len(c.cols) == 0 {
 		return c
 	}

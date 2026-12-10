@@ -267,24 +267,34 @@ func (g *Graph[N, W]) PropertyKeysInUse() []string {
 	maxID := uint64(g.adj.MaxNodeID())
 	for id := uint64(0); id < maxID; id++ {
 		srcID = graph.NodeID(id)
-		block := asEdgePropCols(g.adj.LoadEntryAux(srcID))
-		if block == nil {
+		block := propsOf(g.adj.LoadEntryAux(srcID))
+		if block.none() {
 			continue
 		}
 		nbs = nil
 		loaded := false
-		var tmp edgePropColumn
-		for ci := range block.cols {
-			col := block.colAt(ci, &tmp)
-			if seen.has(col.key) {
-				continue
-			}
+		load := func() int {
 			if !loaded {
 				nbs, _ = g.adj.LoadEntry(srcID)
 				loaded = true
 			}
-			n := minInt(len(nbs), block.lenOrZero())
-			if col.anyPresentSlot(n, live) {
+			return minInt(len(nbs), block.lenOrZero())
+		}
+		if f := block.f; f != nil {
+			// The frozen form (rmp #3361): the same column-major,
+			// presence-only walk over the encoded directory.
+			for ci := range f.ncols() {
+				key := f.colKey(ci)
+				if !seen.has(key) && f.anyPresentSlot(ci, load(), live) {
+					seen.add(key)
+				}
+			}
+			continue
+		}
+		var tmp edgePropColumn
+		for ci := range block.h.cols {
+			col := block.h.colAt(ci, &tmp)
+			if !seen.has(col.key) && col.anyPresentSlot(load(), live) {
 				seen.add(col.key)
 			}
 		}

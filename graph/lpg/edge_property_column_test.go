@@ -758,7 +758,7 @@ func TestEdgePropCols_DatePacksAtCompact(t *testing.T) {
 
 	plainBytes := datesColBytes(findCol(t, block, key))
 
-	packed := block.Compact().(*edgePropCols)
+	packed := block.compactHot()
 	pc := findCol(t, packed, key)
 	if !pc.packedDate {
 		t.Fatalf("dense narrow-range date column was not packed at Compact")
@@ -826,7 +826,7 @@ func TestEdgePropCols_DatePackRoundTripWithNulls(t *testing.T) {
 		dense := col.toDense()
 		block.cols[0] = dense
 	}
-	packed := block.Compact().(*edgePropCols)
+	packed := block.compactHot()
 	pc := findCol(t, packed, key)
 	if !pc.packedDate {
 		t.Fatalf("date column with nulls was not packed (fill too low for the gate?)")
@@ -860,7 +860,7 @@ func TestEdgePropCols_DateConstantColumnWidth0(t *testing.T) {
 		days[i] = ed
 	}
 	block := buildFullDenseDateColumn(t, key, days)
-	packed := block.Compact().(*edgePropCols)
+	packed := block.compactHot()
 	pc := findCol(t, packed, key)
 	if !pc.packedDate {
 		t.Fatalf("constant date column was not packed")
@@ -898,7 +898,7 @@ func TestEdgePropCols_WideRangeDateNotPacked(t *testing.T) {
 		days[i] = int32(i)
 	}
 	block := buildFullDenseDateColumn(t, key, days)
-	packed := block.Compact().(*edgePropCols)
+	packed := block.compactHot()
 	pc := findCol(t, packed, key)
 	if pc.packedDate {
 		t.Fatalf("a full int32-range date column was packed; the byte gate should reject it")
@@ -920,7 +920,7 @@ func TestEdgePropCols_ShortDateColumnNotPacked(t *testing.T) {
 		days[i] = base + int32(i)
 	}
 	block := buildFullDenseDateColumn(t, key, days)
-	packed := block.Compact().(*edgePropCols)
+	packed := block.compactHot()
 	pc := findCol(t, packed, key)
 	if pc.packedDate {
 		t.Fatalf("a length-%d column was packed below the minPackLength floor (%d)", len(days), minPackLength)
@@ -943,7 +943,7 @@ func TestEdgePropCols_MutateAfterPackUnpacks(t *testing.T) {
 
 	t.Run("set-overwrite", func(t *testing.T) {
 		t.Parallel()
-		packed := buildFullDenseDateColumn(t, key, days).Compact().(*edgePropCols)
+		packed := buildFullDenseDateColumn(t, key, days).compactHot()
 		if !findCol(t, packed, key).packedDate {
 			t.Fatalf("setup: column not packed")
 		}
@@ -971,7 +971,7 @@ func TestEdgePropCols_MutateAfterPackUnpacks(t *testing.T) {
 
 	t.Run("del-clears", func(t *testing.T) {
 		t.Parallel()
-		packed := buildFullDenseDateColumn(t, key, days).Compact().(*edgePropCols)
+		packed := buildFullDenseDateColumn(t, key, days).compactHot()
 		out, changed := packed.del(key, 20)
 		if !changed {
 			t.Fatalf("del reported no change")
@@ -993,7 +993,7 @@ func TestEdgePropCols_MutateAfterPackUnpacks(t *testing.T) {
 
 	t.Run("grow-and-compact-splice", func(t *testing.T) {
 		t.Parallel()
-		packed := buildFullDenseDateColumn(t, key, days).Compact().(*edgePropCols)
+		packed := buildFullDenseDateColumn(t, key, days).compactHot()
 		// GrowSlot then CompactSlot both reach the packed column via grown/compacted.
 		grown := packed.GrowSlot(n).(*edgePropCols)
 		gc := findCol(t, grown, key)
@@ -1009,7 +1009,7 @@ func TestEdgePropCols_MutateAfterPackUnpacks(t *testing.T) {
 			t.Fatalf("slot 0 = %q, want %q", gs, epochDayToString(days[0]))
 		}
 
-		packed2 := buildFullDenseDateColumn(t, key, days).Compact().(*edgePropCols)
+		packed2 := buildFullDenseDateColumn(t, key, days).compactHot()
 		comp := packed2.CompactSlot(0).(*edgePropCols)
 		cc := findCol(t, comp, key)
 		if cc.packedDate {
@@ -1116,7 +1116,7 @@ func BenchmarkDateColumnPacking(b *testing.B) {
 		plain = plain.set(key, i, i+1, dateVal(ed))
 	}
 	plainCol := &plain.cols[0]
-	packed := plain.Compact().(*edgePropCols)
+	packed := plain.compactHot()
 	packedCol := &packed.cols[0]
 	if !packedCol.packedDate {
 		b.Fatalf("date column not packed; benchmark would be meaningless")

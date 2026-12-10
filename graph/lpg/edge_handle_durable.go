@@ -502,9 +502,9 @@ func (g *Graph[N, W]) EdgePropertyByHandleIDAsOf(srcID, dstID graph.NodeID, hand
 	} else {
 		v = g.EntryViewAsOf(srcID, snap)
 	}
-	b := asEdgePropCols(v.Aux)
+	pv := propsOf(v.Aux)
 	hs := v.Handles
-	if b == nil || len(hs) != len(v.Neighbours) {
+	if pv.none() || len(hs) != len(v.Neighbours) {
 		return PropertyValue{}, false
 	}
 	slot := -1
@@ -516,11 +516,15 @@ func (g *Graph[N, W]) EdgePropertyByHandleIDAsOf(srcID, dstID graph.NodeID, hand
 			}
 		}
 	} else {
-		slot = slotOfHandle(b, hs, handle)
+		slot = slotOfHandle(pv.hidxRef(), hs, handle)
 	}
-	if slot < 0 || v.Neighbours[slot] != dstID || slot >= b.length {
+	if slot < 0 || v.Neighbours[slot] != dstID || slot >= pv.lenOrZero() {
 		return PropertyValue{}, false
 	}
+	if pv.f != nil {
+		return pv.f.get(pid, slot)
+	}
+	b := pv.h
 	var tmp edgePropColumn
 	for i := range b.cols {
 		c := &b.cols[i]

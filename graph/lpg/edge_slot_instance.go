@@ -106,8 +106,8 @@ func viewSlotOfHandle[W any](v *adjlist.EntryView[W], dstID graph.NodeID, handle
 		return -1
 	}
 	var slot int
-	if b := asEdgePropCols(v.Aux); b != nil {
-		slot = slotOfHandle(b, v.Handles, handle)
+	if b := propsOf(v.Aux); !b.none() {
+		slot = slotOfHandle(b.hidxRef(), v.Handles, handle)
 	} else {
 		slot = v.SlotOfHandle(handle)
 	}

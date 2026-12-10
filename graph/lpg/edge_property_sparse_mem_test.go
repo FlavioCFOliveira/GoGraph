@@ -164,7 +164,7 @@ func TestMem_SparseVsDenseAtSameFill(t *testing.T) {
 			for _, s := range presentSlots {
 				block = block.set(PropertyKeyID(1), s, length, edgeDate(s))
 			}
-			out[c] = block.Compact().(*edgePropCols)
+			out[c] = block.compactHot()
 		}
 		return out
 	})
