@@ -1,6 +1,7 @@
 package cypher
 
 import (
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -137,7 +138,8 @@ const bindScalarPassThrough = bindScalarCol | bindProjAliasScalarCol
 // bindMeta carries the metadata a resolved entity binding needs, taken by VALUE
 // from its map at resolution time.
 //
-// It is behind a pointer on [boundVar] and shared by no one: only a variable that
+// It is behind a pointer on [boundVar], owned by its program and read-only once
+// the program is published ([bindMeta.owned]): only a variable that
 // is actually registered in one of the four entity maps allocates one, so the
 // walk a plain scan carries stays 48 bytes per variable instead of ~200. The four
 // live in one struct rather than four fields because the kinds are disjoint in
@@ -175,10 +177,11 @@ type boundVar struct {
 // one program can serve every execution whose resolution would produce it.
 //
 // A program reaches other executions only through the plan-cache entry's
-// [layoutMemo], and only when it holds no entity binding (see
-// [bindProgram.shareable]). [bindProgram.reusableFor] decides reuse by
-// recomputing the resolution and comparing it, so a reused program is the one
-// the execution would have resolved, not merely a plausible one.
+// [layoutMemo]. [bindProgram.reusableFor] decides reuse by recomputing the
+// resolution and comparing it — entity metadata included, element by element
+// (rmp #3338) — so a reused program is the one the execution would have
+// resolved, not merely a plausible one. The entity metadata a program holds is
+// its own copy ([bindMeta.owned]), never a slice shared with a build's maps.
 //
 // # Concurrency
 //
@@ -202,37 +205,82 @@ type bindProgram struct {
 	gated  bool
 }
 
-// shareable reports whether the program may be stored in a cross-execution
-// memo. A program with an entity binding is never shared: its [bindMeta]
-// carries column coordinates and type lists that [bindProgram.reusableFor]
-// does not compare, so it is resolved afresh by every execution, as before.
-func (prog *bindProgram) shareable() bool {
-	for i := range prog.vars {
-		if prog.vars[i].kind&bindEntityKinds != 0 {
-			return false
-		}
-	}
-	return true
-}
-
 // reusableFor reports whether resolving p now would produce exactly prog. It
 // performs the resolution's map lookups and compares each [boundVar] — name,
-// column, kind set and scalar-use entry — without allocating. A variable that
-// would resolve to an entity kind is a mismatch, because only programs with no
-// entity binding are ever shared. The row layout is a function of the walk's
-// names in order, which the per-variable comparison covers.
+// column, kind set and scalar-use entry — and, for a variable with an entity
+// binding, the whole [bindMeta] the maps carry now against the one the program
+// holds (rmp #3338): the column coordinates, the relationship type lists, the
+// path segments and steps. It allocates nothing. The row layout is a function of
+// the walk's names in order, which the per-variable comparison covers.
 func (prog *bindProgram) reusableFor(p *rowBindPlan) bool {
 	walk := p.rs.walk
 	if prog.gated != p.gated || prog.rs.width != p.rs.width || len(prog.vars) != len(walk) {
 		return false
 	}
 	for i, w := range walk {
-		v, _ := resolveBoundVar(w, p.bopts, p.scalarUse)
-		if v.kind&bindEntityKinds != 0 || v != prog.vars[i] {
+		v, meta := resolveBoundVar(w, p.bopts, p.scalarUse)
+		pv := &prog.vars[i]
+		if v.name != pv.name || v.col != pv.col || v.kind != pv.kind || v.use != pv.use {
+			return false
+		}
+		if v.kind&bindEntityKinds != 0 && (pv.meta == nil || !meta.equal(pv.meta)) {
 			return false
 		}
 	}
 	return true
+}
+
+// equal reports whether m and o carry the same entity metadata, element by
+// element. It allocates nothing.
+func (m *bindMeta) equal(o *bindMeta) bool {
+	return m.chain.equal(&o.chain) && m.path.equal(&o.path) &&
+		m.vleRel.equal(&o.vleRel) && m.edge.equal(&o.edge)
+}
+
+// owned returns a copy of m whose slices share no backing array with the build
+// maps it was read from (rmp #3338). A program is published to the plan-cache
+// entry's memo and read by later executions, while the build that resolved it
+// goes on rewriting its maps — the Apply-arm rebase shifts pathVarChain steps in
+// place (hash_join_plan.go) — so the program must own what it reads.
+func (m *bindMeta) owned() bindMeta {
+	c := *m
+	c.chain.steps = slices.Clone(c.chain.steps)
+	c.path.segments = slices.Clone(c.path.segments)
+	for i := range c.path.segments {
+		c.path.segments[i].acceptedTypes = slices.Clone(c.path.segments[i].acceptedTypes)
+	}
+	c.path.leadingSteps = slices.Clone(c.path.leadingSteps)
+	c.vleRel.acceptedTypes = slices.Clone(c.vleRel.acceptedTypes)
+	c.edge.acceptedTypes = slices.Clone(c.edge.acceptedTypes)
+	return c
+}
+
+func (a *pathChainInfo) equal(b *pathChainInfo) bool {
+	return a.leadingCol == b.leadingCol && slices.Equal(a.steps, b.steps)
+}
+
+func (a *pathVarInfo) equal(b *pathVarInfo) bool {
+	if a.edgeType != b.edgeType || a.listCol != b.listCol ||
+		!slices.Equal(a.leadingSteps, b.leadingSteps) || len(a.segments) != len(b.segments) {
+		return false
+	}
+	for i := range a.segments {
+		x, y := &a.segments[i], &b.segments[i]
+		if x.edgeType != y.edgeType || x.listCol != y.listCol || !slices.Equal(x.acceptedTypes, y.acceptedTypes) {
+			return false
+		}
+	}
+	return true
+}
+
+func (a *vleRelInfo) equal(b *vleRelInfo) bool {
+	return a.edgeType == b.edgeType && a.listCol == b.listCol && slices.Equal(a.acceptedTypes, b.acceptedTypes)
+}
+
+func (a *edgeVarInfo) equal(b *edgeVarInfo) bool {
+	return a.edgeType == b.edgeType && a.srcCol == b.srcCol && a.edgeCol == b.edgeCol &&
+		a.dstCol == b.dstCol && a.dir == b.dir && a.dirCol == b.dirCol &&
+		slices.Equal(a.acceptedTypes, b.acceptedTypes)
 }
 
 // rowLayout returns the program's [expr.RowLayout], building it on first use.
@@ -554,8 +602,8 @@ func (p *rowBindPlan) program() *bindProgram {
 
 // resolveSlow resolves the plan exactly once, under p.mu: from the plan-cache
 // entry's program memo when a stored program is the one this resolution would
-// produce, otherwise afresh — and a fresh program with no entity binding is
-// offered to the memo for later executions. Stored programs are never
+// produce, otherwise afresh — and a fresh program is offered to the memo for
+// later executions. Stored programs are never
 // overwritten, and the memo holds at most [layoutMemoMaxEntries] of them.
 func (p *rowBindPlan) resolveSlow() *bindProgram {
 	p.mu.Lock()
@@ -576,7 +624,7 @@ func (p *rowBindPlan) resolveSlow() *bindProgram {
 		memo.progMisses.Add(1)
 	}
 	prog := p.resolve()
-	if memo != nil && prog.shareable() {
+	if memo != nil {
 		memo.storeProgram(p.key, prog)
 	}
 	p.prog.Store(prog)
@@ -645,7 +693,7 @@ func (p *rowBindPlan) resolve() *bindProgram {
 	for i, w := range walk {
 		v, meta := resolveBoundVar(w, p.bopts, p.scalarUse)
 		if v.kind&bindEntityKinds != 0 {
-			m := meta
+			m := meta.owned()
 			v.meta = &m
 		}
 		vars[i] = v

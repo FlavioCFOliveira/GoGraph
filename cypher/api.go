@@ -110,6 +110,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
 
@@ -12544,7 +12545,11 @@ func buildOperatorRec(
 			}
 			if len(p.RelTypes) > 0 {
 				info.edgeType = p.RelTypes[0]
-				info.acceptedTypes = append([]string(nil), p.RelTypes...)
+				// The cached plan's own list, read-only for every consumer: no
+				// reader writes an element, and a bind program takes its own copy
+				// ([bindMeta.owned]), so the per-execution copy bought nothing
+				// (rmp #3338).
+				info.acceptedTypes = p.RelTypes
 			}
 			// edgeVarMeta is read PER ROW and keyed by NAME, so a second hop
 			// binding the same name serves the first hop's rows too. A resolved
@@ -16401,11 +16406,7 @@ func extractSeekFromSelection(
 	nodeVar string,
 ) (expr.Value, string, error) {
 	if paramName, pk := extractEqParamFromPredicate(sel.Predicate, nodeVar); paramName != "" && pk != "" {
-		sv, err := resolveSeekValue("$"+paramName, params)
-		if err != nil {
-			return nil, "", err
-		}
-		return sv, pk, nil
+		return resolveSeekParam(paramName, params), pk, nil
 	}
 	if sel.PredicateExpr != nil {
 		if pk, sv, ok := extractEqFromAST(sel.PredicateExpr, nodeVar, params); ok {
@@ -16631,6 +16632,17 @@ func resolveSeekValue(value string, params map[string]expr.Value) (expr.Value, e
 		return expr.IntegerValue(n), nil
 	}
 	return nil, fmt.Errorf("unsupported seek value %q", value)
+}
+
+// resolveSeekParam is [resolveSeekValue] of "$"+name without building that
+// string, which cost an allocation per execution of every parameterised seek
+// (rmp #3338): the parameter bound to name with its trailing white space
+// trimmed — exactly what TrimSpace leaves after the "$" — or NULL when unbound.
+func resolveSeekParam(name string, params map[string]expr.Value) expr.Value {
+	if v, ok := params[strings.TrimRightFunc(name, unicode.IsSpace)]; ok {
+		return v
+	}
+	return expr.Null
 }
 
 // hashStringLookup is satisfied by hash.Index[string].
@@ -19651,7 +19663,10 @@ func buildIRProjection(
 	// fusable collects the general-path items — the only ones that build a row
 	// context — so the fusion decision can be taken after the pass, when every
 	// item's materialisation analysis is known. See projection_fusion.go (#2658).
-	var fusable []fusableProjItem
+	// Its backing array is sized for the common body, so collecting allocates
+	// nothing up to [projFusableInline] items (rmp #3338).
+	var fusableBuf [projFusableInline]fusableProjItem
+	fusable := fusableBuf[:0]
 	for i, item := range items {
 		name := item.Name
 		exprStr := item.Expression
@@ -20288,17 +20303,13 @@ func buildIRProjection(
 				// closure hands populateRowCtx — which is what the fusion union
 				// must be built from (#2658).
 				fusable = append(fusable, fusableProjItem{idx: i, expr: capturedExpr, use: scalarUse, owned: owned, fresh: itemPlan.fresh, plan: itemPlan})
-				if owned {
-					evalFn = func(row exec.Row) (expr.Value, error) {
-						countProjRowCtxBuild()
-						return evalRowPooledOwned(capturedExpr, row, itemPlan, capturedParams, capturedReg)
-					}
-				} else {
-					evalFn = func(row exec.Row) (expr.Value, error) {
-						countProjRowCtxBuild()
-						return evalRowPooled(capturedExpr, row, itemPlan, capturedParams, capturedReg)
-					}
-				}
+				// The item's own closure is made after the fusion decision, and
+				// only when the body does not fuse ([unfusedProjEval]): a fused
+				// body replaces it, so making it here cost one allocation per item
+				// per execution that nothing called (rmp #3338). Nothing between
+				// here and the decision reads this item's Eval.
+				projItems[i] = exec.ProjectionItem{Alias: name}
+				continue
 			}
 		} else if colIdx, ok := schema[exprStr]; ok {
 			// String-only projection (no AST expression). Aggregate aliases
@@ -20397,31 +20408,7 @@ func buildIRProjection(
 	// item 1's value (`b`'s pre-projection value) instead of item 0's
 	// (`a`'s pre-projection value). Closes With7 [1]'s rename-swap
 	// chain.
-	keep := make(map[string]int, len(items)*2)
-	aliasNames := make(map[string]struct{}, len(items))
-	for _, item := range items {
-		aliasNames[item.Name] = struct{}{}
-	}
-	for i, item := range items {
-		keep[item.Name] = i
-	}
-	for i, item := range items {
-		if item.Expression == "" || item.Expression == item.Name {
-			continue
-		}
-		if _, isAlias := aliasNames[item.Expression]; isAlias {
-			continue
-		}
-		keep[item.Expression] = i
-	}
-	for k := range schema {
-		if _, ok := keep[k]; !ok {
-			delete(schema, k)
-		}
-	}
-	for k, v := range keep {
-		schema[k] = v
-	}
+	resetProjectionSchema(schema, items)
 	// Projection fusion (rmp #2658): give every general-path item ONE shared
 	// per-row [expr.RowContext] instead of one each, so a body that reads two
 	// properties off the same bound entity resolves that entity once per ROW rather
@@ -20437,6 +20424,10 @@ func buildIRProjection(
 			projItems[fusable[k].idx].Eval = fns[k]
 		}
 		projBinder = binder
+	} else {
+		for k := range fusable {
+			projItems[fusable[k].idx].Eval = unfusedProjEval(&fusable[k], params, reg)
+		}
 	}
 	// ERROR-TO-NULL FOR HIDDEN ITEMS (rmp #2662). A Hidden item exists only so a
 	// downstream Sort can read an ORDER BY key it does not output (#1805), and
@@ -20531,6 +20522,70 @@ func attachProjRowBinder(op exec.Operator, b exec.RowBinder) exec.Operator {
 		p.WithRowBinder(b)
 	}
 	return op
+}
+
+// unfusedProjEval is the eval closure of a general-path projection item whose
+// body does not fuse: the item binds its own row context through its own plan.
+func unfusedProjEval(it *fusableProjItem, params map[string]expr.Value, reg expr.FunctionRegistry) func(exec.Row) (expr.Value, error) {
+	capturedExpr, itemPlan := it.expr, it.plan
+	if it.owned {
+		return func(row exec.Row) (expr.Value, error) {
+			countProjRowCtxBuild()
+			return evalRowPooledOwned(capturedExpr, row, itemPlan, params, reg)
+		}
+	}
+	return func(row exec.Row) (expr.Value, error) {
+		countProjRowCtxBuild()
+		return evalRowPooled(capturedExpr, row, itemPlan, params, reg)
+	}
+}
+
+// projResetLinearMax is the largest projection whose post-projection schema
+// reset decides alias collisions by a linear scan of the items rather than a map.
+const projResetLinearMax = 16
+
+// resetProjectionSchema rewrites schema to the layout a projection of items
+// emits: each item's alias at its own column, plus each item's expression string
+// as a secondary key on that column, unless the expression is empty, equals the
+// alias, or names another item's alias. Every other entry is dropped.
+//
+// A later item wins a duplicated key, and an expression key never overwrites an
+// alias key (they are disjoint by the rule above), so writing the aliases in item
+// order and then the expression keys in item order yields exactly the layout the
+// previous two-map construction produced — without building either map: the
+// reset cost three allocations and two map walks per projection per execution
+// (rmp #3338). Over [projResetLinearMax] items the alias test uses a set.
+func resetProjectionSchema(schema map[string]int, items []ir.ProjectionItem) {
+	var aliases map[string]struct{}
+	if len(items) > projResetLinearMax {
+		aliases = make(map[string]struct{}, len(items))
+		for i := range items {
+			aliases[items[i].Name] = struct{}{}
+		}
+	}
+	isAlias := func(name string) bool {
+		if aliases != nil {
+			_, ok := aliases[name]
+			return ok
+		}
+		for i := range items {
+			if items[i].Name == name {
+				return true
+			}
+		}
+		return false
+	}
+	clear(schema)
+	for i := range items {
+		schema[items[i].Name] = i
+	}
+	for i := range items {
+		x := items[i].Expression
+		if x == "" || x == items[i].Name || isAlias(x) {
+			continue
+		}
+		schema[x] = i
+	}
 }
 
 // tryBuildColumnarProjection builds a [exec.ColumnarProject] for a projection all

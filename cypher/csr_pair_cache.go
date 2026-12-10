@@ -232,6 +232,13 @@ type csrPairCache struct {
 	// deterministically (TestCSRPairCache_StaleTopoBoundRefused); production
 	// leaves it nil and pays one predictable branch.
 	beforeLookup func()
+	// relTypeIndexSrc and revToFwdSrc are the method values
+	// [csrPairCache.relTypeIndexFor] and [csrPairCache.revToFwdFor], made once
+	// by [newCSRPairCache] and never written again: every hop of every build hands
+	// one to its operator, and making the method value there cost an allocation
+	// per hop per execution (rmp #3338).
+	relTypeIndexSrc exec.RelTypeIndexSource
+	revToFwdSrc     exec.RevToFwdSource
 }
 
 // topoCommitSource is what a lookup reads its topology bound from:
@@ -243,7 +250,12 @@ type topoCommitSource interface {
 }
 
 // newCSRPairCache returns an empty cache.
-func newCSRPairCache() *csrPairCache { return &csrPairCache{} }
+func newCSRPairCache() *csrPairCache {
+	c := &csrPairCache{}
+	c.relTypeIndexSrc = c.relTypeIndexFor
+	c.revToFwdSrc = c.revToFwdFor
+	return c
+}
 
 // get returns the cached pair when it describes the state key names — exactly,
 // or across instants ([csrPairKey.servesAcross]) — with the key it is filed
@@ -782,6 +794,9 @@ func relTypeIndexSourceFor(bopts *buildOpts) exec.RelTypeIndexSource {
 	if bopts == nil || bopts.csrPairCache == nil || bopts.relTypeIndexDisabled {
 		return nil
 	}
+	if src := bopts.csrPairCache.relTypeIndexSrc; src != nil {
+		return src
+	}
 	return bopts.csrPairCache.relTypeIndexFor
 }
 
@@ -791,6 +806,9 @@ func relTypeIndexSourceFor(bopts *buildOpts) exec.RelTypeIndexSource {
 func revToFwdSourceFor(bopts *buildOpts) exec.RevToFwdSource {
 	if bopts == nil || bopts.csrPairCache == nil {
 		return nil
+	}
+	if src := bopts.csrPairCache.revToFwdSrc; src != nil {
+		return src
 	}
 	return bopts.csrPairCache.revToFwdFor
 }

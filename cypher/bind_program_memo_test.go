@@ -123,14 +123,12 @@ func TestBindProgramMemo_ConcurrentExecutions(t *testing.T) {
 }
 
 // TestBindProgram_ReusableForIsExact pins the reuse rule: a stored program is
-// reused only when the execution's resolution would produce it, and a program
-// with an entity binding is never shared.
+// reused only when the execution's resolution would produce it. Since rmp #3338
+// that includes a program with an entity binding, reused only when every
+// metadata field and list it carries is equal.
 func TestBindProgram_ReusableForIsExact(t *testing.T) {
 	rs := newRowSchema(map[string]int{"a": 0, "b": 1})
 	stored := newRowBindPlan(rs, &buildOpts{}, nil, nil).program()
-	if !stored.shareable() {
-		t.Fatal("a program with no entity binding must be shareable")
-	}
 	if !stored.reusableFor(newRowBindPlan(rs, &buildOpts{}, nil, nil)) {
 		t.Fatal("identical inputs and facts must reuse the stored program")
 	}
@@ -138,12 +136,42 @@ func TestBindProgram_ReusableForIsExact(t *testing.T) {
 	if stored.reusableFor(newRowBindPlan(rs, scalar, nil, nil)) {
 		t.Fatal("a scalar-column fact the stored program lacks must not reuse it")
 	}
-	edge := &buildOpts{edgeVarMeta: map[string]edgeVarInfo{"a": {srcCol: 0, edgeCol: 1, dstCol: 2}}}
+	edgeInfo := edgeVarInfo{srcCol: 0, edgeCol: 1, dstCol: 2, dirCol: -1, edgeType: "T", acceptedTypes: []string{"T", "U"}}
+	edge := &buildOpts{edgeVarMeta: map[string]edgeVarInfo{"a": edgeInfo}}
 	if stored.reusableFor(newRowBindPlan(rs, edge, nil, nil)) {
-		t.Fatal("an entity fact must not reuse a stored program")
+		t.Fatal("an entity fact the stored program lacks must not reuse it")
 	}
-	if newRowBindPlan(rs, edge, nil, nil).program().shareable() {
-		t.Fatal("a program with an entity binding must not be shareable")
+	edgeProg := newRowBindPlan(rs, edge, nil, nil).program()
+	if !edgeProg.reusableFor(newRowBindPlan(rs, edge, nil, nil)) {
+		t.Fatal("identical entity metadata must reuse the stored program")
+	}
+	for name, mutate := range map[string]func(*edgeVarInfo){
+		"edgeCol":       func(i *edgeVarInfo) { i.edgeCol = 3 },
+		"dirCol":        func(i *edgeVarInfo) { i.dirCol = 4 },
+		"dir":           func(i *edgeVarInfo) { i.dir = 1 },
+		"edgeType":      func(i *edgeVarInfo) { i.edgeType = "U" },
+		"acceptedTypes": func(i *edgeVarInfo) { i.acceptedTypes = []string{"T", "V"} },
+		"fewer types":   func(i *edgeVarInfo) { i.acceptedTypes = []string{"T"} },
+	} {
+		info := edgeInfo
+		info.acceptedTypes = append([]string(nil), edgeInfo.acceptedTypes...)
+		mutate(&info)
+		other := &buildOpts{edgeVarMeta: map[string]edgeVarInfo{"a": info}}
+		if edgeProg.reusableFor(newRowBindPlan(rs, other, nil, nil)) {
+			t.Fatalf("a different %s must not reuse the stored program", name)
+		}
+	}
+	// The program owns its metadata: rewriting the build's list in place, as the
+	// Apply-arm rebase does with path steps, does not reach it.
+	chainSteps := []pathChainStep{{srcCol: 0, edgeCol: 1, dstCol: 2}}
+	chain := &buildOpts{pathVarChain: map[string]pathChainInfo{"b": {steps: chainSteps, leadingCol: 0}}}
+	chainProg := newRowBindPlan(rs, chain, nil, nil).program()
+	chainSteps[0].edgeCol = 7
+	if got := chainProg.vars[1].meta.chain.steps[0].edgeCol; got != 1 {
+		t.Fatalf("program chain step edgeCol = %d after the build rewrote its list, want 1", got)
+	}
+	if chainProg.reusableFor(newRowBindPlan(rs, chain, nil, nil)) {
+		t.Fatal("a rewritten path step must not reuse the stored program")
 	}
 	use := map[string]*nodeScalarUse{"a": {keys: map[string]struct{}{"k": {}}}}
 	if stored.reusableFor(newRowBindPlan(rs, &buildOpts{}, nil, use)) {

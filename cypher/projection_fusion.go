@@ -58,6 +58,7 @@ package cypher
 // combination. The class check means fusion never depends on it having done so.
 
 import (
+	"reflect"
 	"sync/atomic"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
@@ -597,6 +598,12 @@ func sameScalarUses(a, b map[string]*nodeScalarUse) bool {
 	if (a == nil) != (b == nil) || len(a) != len(b) {
 		return false
 	}
+	// The analyses come from the entry's memo, so a stored decision is normally
+	// compared with the very map it was derived from: one pointer test then
+	// answers without walking it (rmp #3338).
+	if reflect.ValueOf(a).UnsafePointer() == reflect.ValueOf(b).UnsafePointer() {
+		return true
+	}
 	for name, u := range a {
 		if w, ok := b[name]; !ok || w != u {
 			return false
@@ -604,3 +611,7 @@ func sameScalarUses(a, b map[string]*nodeScalarUse) bool {
 	}
 	return true
 }
+
+// projFusableInline is the number of general-path items a projection body
+// collects for the fusion decision without allocating (rmp #3338).
+const projFusableInline = 8
