@@ -898,7 +898,7 @@ Your working team comprises **all available sub-agents** — global, user, and p
 | `graph-theory-expert` | Graph model selection, algorithm correctness, complexity analysis, data structure trade-offs for graphs specifically. Consult **before** choosing any algorithm or graph representation. |
 | `go-elite-developer` | Go implementation, idiomatic patterns, module structure, Go toolchain. The primary implementation agent. |
 | `rust-elite-developer` | Cross-language performance insight: zero-copy patterns, arena allocation, SIMD, lock-free structures. Translate findings to Go. |
-| `rust-perf-engineer` | Hot-path profiling methodology, cache behaviour, concurrency bottleneck diagnosis. Apply findings to Go benchmarks. |
+| `rust-elite-perf-engineer` | Hot-path profiling methodology, cache behaviour, concurrency bottleneck diagnosis. Apply findings to Go benchmarks. |
 | `Plan` | Architectural decisions before any sprint begins. Use for evaluating alternative designs when the stakes are high. |
 
 ### Every task is developed under a specialist sub-agent
