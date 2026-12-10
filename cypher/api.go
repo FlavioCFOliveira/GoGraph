@@ -396,6 +396,14 @@ type buildOpts struct {
 	// logging costs no allocation. Build-time state of one goroutine; forWorker
 	// clears it.
 	pendingBindPlans *rowBindPlan
+	// bindPlanSlab holds the not-yet-used [rowBindPlan]s of this build's slab,
+	// bindPlanHint the plan count the slab is sized for (the entry's
+	// [layoutMemo.bindPlanHint], 0 for no slab) and bindPlansMade the plans made
+	// so far (rmp #3345). See [buildOpts.allocBindPlan]. Build-time state of one
+	// goroutine; forWorker clears it.
+	bindPlanSlab  []rowBindPlan
+	bindPlanHint  int
+	bindPlansMade int
 	// seekProbe is the access path [indexSeekWouldFire] built for a Selection,
 	// pending adoption by that Selection's build (rmp #3096). Build-time state of
 	// one goroutine; forWorker clears it and forSubquery does not carry it.
@@ -3414,6 +3422,7 @@ func (e *Engine) buildReadPhysicalNotes(
 	// the memo keeps it exact regardless (see [layoutMemo]).
 	if entry != nil && inTx == nil && prof == nil && estimates == nil && len(bopts.reorderSwap) == 0 && len(bopts.anchorSwap) == 0 {
 		bopts.layoutMemo = &entry.layouts
+		bopts.bindPlanHint = int(entry.layouts.bindPlanHint.Load())
 	}
 	bopts.relTypeIndexDisabled = e.disableRelTypeIndexForTest
 	bopts.lazyNodeListsDisabled = e.disableLazyNodeListsForTest
@@ -3438,6 +3447,9 @@ func (e *Engine) buildReadPhysicalNotes(
 		return op, nil, err
 	}
 	op, cols, err := buildPlanEngine(plan, walker, labelSrc, queryReg, params, e.g.IndexManager(), e.procReg, bopts)
+	if err == nil {
+		bopts.layoutMemo.noteBindPlans(bopts.bindPlansMade)
+	}
 	if err == nil && bopts.hints != nil {
 		hn, herr := bopts.hints.outcome(e.hintsError)
 		if herr != nil {
@@ -12519,7 +12531,13 @@ func buildOperatorRec(
 		// a sibling AllNodesScan inside an Apply) that allocate schema slots
 		// based on the row width.
 		schemaBase := schemaWidth(schema)
-		schema[p.FromVar+"__dup"] = schemaBase // srcID dup — anonymous internal slot
+		// srcID dup — anonymous internal slot. Its key is the same string on every
+		// execution, so a cached plan takes it from the entry's memo (rmp #3345).
+		var dupMemo *layoutMemo
+		if bopts != nil {
+			dupMemo = bopts.layoutMemo
+		}
+		schema[dupMemo.dupKey(p.FromVar)] = schemaBase
 		relKey := p.RelVar
 		if relKey == "" {
 			relKey = fmt.Sprintf("__anon_rel_%d", schemaBase+1)
@@ -14180,6 +14198,10 @@ func (b *buildOpts) forWorker() *buildOpts {
 	// Bind-plan log: a worker builds its subtree at execution time and must not
 	// append to the shared log's backing array; it keeps a log of its own.
 	cp.pendingBindPlans = nil
+	// Bind-plan slab: a copied slice header would hand the worker the SAME unused
+	// slots the parent build still carves from. A worker allocates its plans one
+	// by one (rmp #3345).
+	cp.bindPlanSlab, cp.bindPlanHint, cp.bindPlansMade = nil, 0, 0
 	// SHARED INSTRUMENTATION. The profiler is a POINTER, so a value copy hands
 	// every worker the same *exec.Profiler and each one mutates it while building
 	// its sub-plan — the data race at cypher/exec/profile.go:93 (rmp #2664).
@@ -21403,19 +21425,15 @@ func tryBuildColumnarProjection(
 	if g == nil || bopts == nil || len(items) == 0 {
 		return nil, false, nil
 	}
-	fillers := make([]exec.ColumnFiller, len(items))
-	propNames := make([]string, len(items))
-	nodeCols := make([]int, len(items))
+	set := make(scalarPropFills, len(items))
 	for i := range items {
 		nodeCol, propName, ok := columnarPropertyItem(items[i], inputSchema, bopts)
 		if !ok {
 			return nil, false, nil
 		}
-		fillers[i] = buildScalarPropertyFiller(nodeCol, propName, g, projItems[i].Eval)
-		propNames[i] = propName
-		nodeCols[i] = nodeCol
+		set[i] = scalarPropFillItem{g: g, fallback: projItems[i].Eval, propName: propName, nodeCol: nodeCol}
 	}
-	cp, err := exec.NewColumnarProject(child, projItems, fillers)
+	cp, err := exec.NewColumnarProject(child, projItems, set.rowFillers())
 	if err != nil {
 		return nil, false, err
 	}
@@ -21431,11 +21449,7 @@ func tryBuildColumnarProjection(
 	// the child row-at-a-time. Any non-[exec.NodeIDColumnProducer] child keeps the
 	// row-input path — byte-identical. See [exec.ColumnarProject].
 	if _, isChunk := child.(exec.NodeIDColumnProducer); isChunk {
-		chunkFillers := make([]exec.ChunkColumnFiller, len(items))
-		for i := range items {
-			chunkFillers[i] = buildScalarPropertyChunkFiller(nodeCols[i], propNames[i], g, projItems[i].Eval)
-		}
-		if werr := cp.WithChunkInput(chunkFillers); werr != nil {
+		if werr := cp.WithChunkInput(set.chunkFillers()); werr != nil {
 			// Preconditions are already checked above; on the (unreachable) error
 			// keep the byte-identical row-input path rather than failing the query.
 			//nolint:nilerr // WithChunkInput validates both preconditions (exec/columnar_project.go:170,173) before it mutates anything (exec/columnar_project.go:175-176), so on error cp is still the unmodified row-input operator and the query result is byte-identical
@@ -21935,6 +21949,114 @@ func buildScalarPropertyChunkFiller(nodeChunkCol int, propName string, g *lpg.Re
 		dst.PutValue(dstCol, v)
 		return nil
 	}
+}
+
+// scalarPropFillItem is one item of a [scalarPropFills]: the inputs one
+// [buildScalarPropertyFiller] closure used to capture.
+type scalarPropFillItem struct {
+	g        *lpg.ReadView[string, float64]
+	fallback func(exec.Row) (expr.Value, error)
+	propName string
+	nodeCol  int
+}
+
+// scalarPropFills is the columnar fillers of one [tryBuildColumnarProjection] as
+// ONE slice of item inputs served by one bound method (rmp #3345).
+//
+// It used to be one closure per item for the row input, one more (each with its
+// own boxing scratch) per item for the chunk input, and three side slices —
+// eight allocations per execution of a five-column point lookup on the row
+// input, now three (the items, the filler slice and the bound method), and never
+// more bytes. A filler answers exactly as [buildScalarPropertyFiller] and
+// [buildScalarPropertyChunkFiller] answer for its item: the bodies are the same
+// and select the item by the column the operator passes.
+//
+// # Why the column selects the item
+//
+// [exec.ColumnarProject] calls filler i — row or chunk — with column i, on both
+// of its paths, and len(fillers) equals len(items); so items[col] is the item
+// whose filler the operator meant to call.
+//
+// # Concurrency
+//
+// Read-only once built; the chunk path's boxing scratch lives in the
+// [scalarPropChunkFills] its operator owns, which one goroutine drives.
+type scalarPropFills []scalarPropFillItem
+
+// rowFillers returns the row-input fillers, one per item, all the same bound
+// method.
+func (s scalarPropFills) rowFillers() []exec.ColumnFiller {
+	out := make([]exec.ColumnFiller, len(s))
+	fill := exec.ColumnFiller(s.fillRow)
+	for i := range out {
+		out[i] = fill
+	}
+	return out
+}
+
+// chunkFillers returns the chunk-input fillers, one per item, all the same bound
+// method of one [scalarPropChunkFills].
+func (s scalarPropFills) chunkFillers() []exec.ChunkColumnFiller {
+	c := &scalarPropChunkFills{items: s}
+	out := make([]exec.ChunkColumnFiller, len(s))
+	fill := exec.ChunkColumnFiller(c.fillChunk)
+	for i := range out {
+		out[i] = fill
+	}
+	return out
+}
+
+// fillRow is [buildScalarPropertyFiller]'s filler for item col.
+func (s scalarPropFills) fillRow(row exec.Row, dst *exec.Chunk, col int) error {
+	it := &s[col]
+	if it.nodeCol < len(row) {
+		if iv, isInt := row[it.nodeCol].(expr.IntegerValue); isInt {
+			id := graph.NodeID(iv)
+			if it.g.AdjList().Mapper().Exists(id) {
+				fillScalarProperty(dst, col, it.g, id, it.propName)
+				return nil
+			}
+		}
+	}
+	// Not a resolvable bare NodeID: use the row-at-a-time eval (byte-identical).
+	v, err := it.fallback(row)
+	if err != nil {
+		return err
+	}
+	dst.PutValue(col, v)
+	return nil
+}
+
+// scalarPropChunkFills is the chunk-input side of a [scalarPropFills]: the items
+// and the boxing scratch every item's fallback reuses, as each chunk filler
+// reused its own. Owned by its operator, which one goroutine drives; not safe
+// for concurrent use.
+type scalarPropChunkFills struct {
+	items      scalarPropFills
+	boxScratch exec.Row
+}
+
+// fillChunk is [buildScalarPropertyChunkFiller]'s filler for item dstCol.
+func (c *scalarPropChunkFills) fillChunk(src *exec.Chunk, srcRow int, dst *exec.Chunk, dstCol int) error {
+	it := &c.items[dstCol]
+	if src.IsInt64Column(it.nodeCol) {
+		if id64, valid := src.Int64(it.nodeCol, srcRow); valid {
+			id := graph.NodeID(id64)
+			if it.g.AdjList().Mapper().Exists(id) {
+				fillScalarProperty(dst, dstCol, it.g, id, it.propName)
+				return nil
+			}
+		}
+	}
+	// Not a resolvable bare NodeID: box the source row and use the row-at-a-time
+	// eval (byte-identical to the row-input path's fallback).
+	c.boxScratch = src.BoxRow(srcRow, c.boxScratch)
+	v, err := it.fallback(c.boxScratch)
+	if err != nil {
+		return err
+	}
+	dst.PutValue(dstCol, v)
+	return nil
 }
 
 // newRowPredicate builds the row-at-a-time WHERE predicate closure shared by the

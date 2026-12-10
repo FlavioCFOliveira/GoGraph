@@ -331,6 +331,17 @@ type Expand struct {
 	// [Expand.passesRelMorphism].
 	relIDs      []int64
 	relIDsState uint8
+	// intoSeeks and intoSeeksRev count this operator's forward and reverse
+	// expand-into seeks since its last Close, which adds them to the
+	// process-wide [ExpandIntoSeekCount] and [ExpandIntoSeekReverseCount]
+	// ([Expand.flushIntoSeeks]). A seek runs once per input row, so counting it
+	// in the shared atomics directly was a write to one cache line per row from
+	// every concurrent query. uint16 keeps both in the padding after
+	// relIDsState, so Sizeof(Expand) stays 760 (see
+	// TestExpandLayoutUnchangedByStoredDir); a counter that wraps adds 1<<16 to
+	// its atomic at once.
+	intoSeeks    uint16
+	intoSeeksRev uint16
 }
 
 // relIDsState values: the current input row's cyphermorphism cells are not
@@ -908,7 +919,9 @@ func (op *Expand) WithExpandIntoSeek(enabled bool) *Expand {
 // diagnostic seam for tests that must prove the seek actually FIRED — an EXPLAIN
 // line proves the plan, this proves the access path — and for operational
 // observability. Process-global and monotonic; callers snapshot it before and
-// after a query rather than resetting it.
+// after a query rather than resetting it. Each operator counts its own seeks and
+// adds them here when it is closed, so a query's seeks are visible once its
+// result is closed, not while it is still running.
 func ExpandIntoSeekCount() uint64 { return expandIntoSeekCount.Load() }
 
 // ExpandIntoSeekReverseCount reports the same for the REVERSE cursor, which a
@@ -1005,11 +1018,32 @@ func (op *Expand) seekIntoRuns(dst uint64) {
 		if op.fwdStart >= op.fwdEnd {
 			op.fwdDone = true
 		}
-		expandIntoSeekCount.Add(1)
+		op.intoSeeks++
+		if op.intoSeeks == 0 {
+			expandIntoSeekCount.Add(1 << 16)
+		}
 	}
 	if op.dir != DirOut && op.revEdges != nil {
 		op.revStart, op.revEnd = dstRun(op.revEdges, op.revStart, op.revEnd, dst)
-		expandIntoSeekRevCount.Add(1)
+		op.intoSeeksRev++
+		if op.intoSeeksRev == 0 {
+			expandIntoSeekRevCount.Add(1 << 16)
+		}
+	}
+}
+
+// flushIntoSeeks adds the seeks this operator counted since its last flush to
+// the process-wide counters and resets its own. It runs on Close, so a query's
+// seeks are visible to [ExpandIntoSeekCount] once its operator tree is closed,
+// and an operator that never seeks never writes the shared counters.
+func (op *Expand) flushIntoSeeks() {
+	if op.intoSeeks != 0 {
+		expandIntoSeekCount.Add(uint64(op.intoSeeks))
+		op.intoSeeks = 0
+	}
+	if op.intoSeeksRev != 0 {
+		expandIntoSeekRevCount.Add(uint64(op.intoSeeksRev))
+		op.intoSeeksRev = 0
 	}
 }
 
@@ -1729,6 +1763,7 @@ func (op *Expand) Close() error {
 	if op.typed != nil {
 		op.typed.idx, op.typed.lastIdx, op.typed.lastCol, op.typed.lastValid = nil, nil, nil, false
 	}
+	op.flushIntoSeeks()
 	return op.input.Close()
 }
 

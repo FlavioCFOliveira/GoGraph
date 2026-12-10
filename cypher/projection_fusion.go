@@ -229,6 +229,10 @@ type projRowBinder struct {
 	// owned and fresh are the OR of the fused items' flags (rmp #3326): an owned
 	// item forbids the lazy arena, a fresh one the pooled slots.
 	owned, fresh bool
+	// fnsBuf backs the item closures [newProjRowBinder] returns for a body of at
+	// most [projFusedFnsInline] items, so the slice costs no allocation of its own
+	// (rmp #3345). Written only by newProjRowBinder.
+	fnsBuf [projFusedFnsInline]func(exec.Row) (expr.Value, error)
 }
 
 // BindRow opens the shared-context window for row. The context itself is built by
@@ -468,7 +472,12 @@ func newProjRowBinder(
 		b.owned = b.owned || items[i].owned
 		b.fresh = b.fresh || items[i].fresh
 	}
-	fns := make([]func(exec.Row) (expr.Value, error), len(items))
+	var fns []func(exec.Row) (expr.Value, error)
+	if len(items) <= len(b.fnsBuf) {
+		fns = b.fnsBuf[:len(items)]
+	} else {
+		fns = make([]func(exec.Row) (expr.Value, error), len(items))
+	}
 	for i, it := range items {
 		capturedExpr := it.expr
 		// The item's OWN plan, for the unbracketed fallback below: it carries the
@@ -616,3 +625,9 @@ func sameScalarUses(a, b map[string]*nodeScalarUse) bool {
 // projFusableInline is the number of general-path items a projection body
 // collects for the fusion decision without allocating (rmp #3338).
 const projFusableInline = 8
+
+// projFusedFnsInline is the number of fused item closures a [projRowBinder]
+// holds without a slice allocation of their own (rmp #3345). Six keeps the
+// binder in the 128-byte size class: a body of six items costs exactly the bytes
+// the separate slice cost, in one allocation fewer.
+const projFusedFnsInline = 6

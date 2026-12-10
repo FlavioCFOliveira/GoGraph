@@ -67,6 +67,59 @@ type layoutMemo struct {
 	// progMisses do the same for programs.
 	hits, misses         atomic.Int64
 	progHits, progMisses atomic.Int64
+
+	// bindPlanHint is the most [rowBindPlan]s one execution of the entry has made,
+	// at most [bindPlanHintMax] (rmp #3345). A build reads it once and carves its
+	// plans from one slab of that size instead of allocating each; see
+	// [buildOpts.allocBindPlan]. It only sizes an allocation: a build that makes
+	// more plans allocates the rest one by one.
+	bindPlanHint atomic.Int32
+
+	// dupKeys holds the schema key of an Expand's source-duplicate slot per source
+	// variable (rmp #3345): FromVar -> FromVar+"__dup", so an execution does not
+	// concatenate it again. dupEntries bounds it at [layoutMemoMaxEntries].
+	dupKeys    sync.Map
+	dupEntries atomic.Int64
+}
+
+// bindPlanHintMax bounds [layoutMemo.bindPlanHint], and with it the slab one
+// build allocates up front.
+const bindPlanHintMax = 64
+
+// noteBindPlans raises the entry's bind-plan hint to n, clamped to
+// [bindPlanHintMax]. A nil memo is a no-op.
+func (lm *layoutMemo) noteBindPlans(n int) {
+	if lm == nil || n <= 0 {
+		return
+	}
+	n = min(n, bindPlanHintMax)
+	for {
+		cur := lm.bindPlanHint.Load()
+		if int(cur) >= n || lm.bindPlanHint.CompareAndSwap(cur, int32(n)) {
+			return
+		}
+	}
+}
+
+// dupKey returns fromVar+"__dup", the schema key of an Expand's source-duplicate
+// slot, from the memo when an earlier execution made it. A nil memo, or a full
+// one, concatenates afresh.
+func (lm *layoutMemo) dupKey(fromVar string) string {
+	if lm == nil {
+		return fromVar + "__dup"
+	}
+	if v, ok := lm.dupKeys.Load(fromVar); ok {
+		//nolint:forcetypeassert // dupKeys is unexported and only ever stores string
+		return v.(string)
+	}
+	k := fromVar + "__dup"
+	if lm.dupEntries.Load() >= layoutMemoMaxEntries {
+		return k
+	}
+	if _, loaded := lm.dupKeys.LoadOrStore(fromVar, k); !loaded {
+		lm.dupEntries.Add(1)
+	}
+	return k
 }
 
 // program returns the program stored for key, or nil.

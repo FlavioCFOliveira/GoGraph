@@ -409,7 +409,8 @@ func newRowBindPlan(rs rowSchema, bopts *buildOpts, g *lpg.ReadView[string, floa
 // entry's [layoutMemo]. A key shared by two sites is harmless: reuse is decided
 // by [bindProgram.reusableFor], never by the key alone.
 func newKeyedRowBindPlan(key any, rs rowSchema, bopts *buildOpts, g *lpg.ReadView[string, float64], scalarUse map[string]*nodeScalarUse) *rowBindPlan {
-	p := &rowBindPlan{rs: rs, bopts: bopts, g: g, scalarUse: scalarUse, gated: scalarUse != nil}
+	p := bopts.allocBindPlan()
+	p.rs, p.bopts, p.g, p.scalarUse, p.gated = rs, bopts, g, scalarUse, scalarUse != nil
 	if bopts != nil {
 		if bopts.layoutMemo != nil {
 			p.key = key
@@ -417,6 +418,49 @@ func newKeyedRowBindPlan(key any, rs rowSchema, bopts *buildOpts, g *lpg.ReadVie
 		p.nextPending = bopts.pendingBindPlans
 		bopts.pendingBindPlans = p
 	}
+	return p
+}
+
+// allocBindPlan returns a zero [rowBindPlan] for this build (rmp #3345).
+//
+// A build of a cached plan makes the same handful of plans on every execution —
+// six on an indexed point lookup — and each used to be its own heap object. When
+// the plan-cache entry has recorded how many an execution makes
+// ([layoutMemo.bindPlanHint], read into bindPlanHint), the first plan of the build
+// allocates ONE slab sized for all of them and every later plan takes the next
+// slot; a build that outruns the hint, and every build without one, allocates
+// plans one by one as before.
+//
+// # Why a slab is exact
+//
+// A slot is a fresh zero value, used by exactly one plan, and never handed out
+// twice: the slab only advances, and a new one is a new allocation. The slab is
+// not pooled — nothing is reused across executions — so a plan reachable from an
+// operator, a closure or a reused bind program keeps its slot, and Go's
+// collector keeps the whole slab alive through that interior pointer. The one
+// cost moved rather than removed: a retained plan pins the slab, at most
+// [bindPlanHintMax] plans, which the build's operator tree pins anyway.
+//
+// # Concurrency
+//
+// Build-time state of the goroutine that owns b, exactly as pendingBindPlans is:
+// [buildOpts.forWorker] clears the slab, so a worker never takes a parent's slot.
+// The plans themselves keep their own contract.
+func (b *buildOpts) allocBindPlan() *rowBindPlan {
+	if b == nil {
+		return new(rowBindPlan)
+	}
+	b.bindPlansMade++
+	if len(b.bindPlanSlab) == 0 {
+		// The slots this build is still expected to need, this plan included.
+		n := b.bindPlanHint - b.bindPlansMade + 1
+		if n < 2 {
+			return new(rowBindPlan)
+		}
+		b.bindPlanSlab = make([]rowBindPlan, n)
+	}
+	p := &b.bindPlanSlab[0]
+	b.bindPlanSlab = b.bindPlanSlab[1:]
 	return p
 }
 

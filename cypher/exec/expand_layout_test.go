@@ -42,6 +42,13 @@ import (
 // BenchmarkExpandDir_InVsOut_Baseline was run for it (443fe0cc against the
 // change); its result is recorded in the task.
 //
+// rmp #3345 moved the expand-into seek counters into the operator (intoSeeks,
+// intoSeeksRev, two uint16) and placed them in the padding after relIDsState:
+// the size stays 760, so with the 8-byte malloc header of an object over 512
+// bytes an Expand still fits the 768-byte size class, and no offset moves. Two
+// padding bytes remain; a field past them takes it to the 896-byte class, 128 B
+// more per hop.
+//
 // A failure is not necessarily a defect — a Go release may repack the struct —
 // but it does mean the layout moved, and the rule is that a layout move is
 // measured with the two-binary interleaved A/B on
@@ -54,6 +61,8 @@ func TestExpandLayoutUnchangedByStoredDir(t *testing.T) {
 		want uintptr
 	}{
 		{"Sizeof(Expand)", unsafe.Sizeof(Expand{}), 760},
+		{"Offsetof(intoSeeksRev)", unsafe.Offsetof(Expand{}.intoSeeksRev), 756},
+		{"Offsetof(intoSeeks)", unsafe.Offsetof(Expand{}.intoSeeks), 754},
 		{"Offsetof(relIDsState)", unsafe.Offsetof(Expand{}.relIDsState), 752},
 		{"Offsetof(relIDs)", unsafe.Offsetof(Expand{}.relIDs), 728},
 		{"Offsetof(box)", unsafe.Offsetof(Expand{}.box), 696},

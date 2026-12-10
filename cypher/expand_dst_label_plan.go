@@ -161,8 +161,12 @@ func expandDstLabels(pe ast.Expression, exp *ir.Expand) ([]string, bool) {
 // resolve to — see the file comment. That is what makes the gate and the
 // Selection answer-identical rather than merely intended to be.
 //
-// The names are copied so a later mutation of the AST slice cannot change the
-// built gate, exactly as [makeColumnarLabelPredicate] copies them.
+// The pure-snapshot gate reads labels in place: it is the label list of the
+// cached plan's own predicate ([expandDstLabels] returns the AST slice), which no
+// consumer writes — a write would already race with every concurrent execution
+// of the plan — so the per-execution copy bought nothing (rmp #3345, as rmp #3338
+// found for an Expand's accepted types). The other gates still copy, exactly as
+// [makeColumnarLabelPredicate] does.
 func makeExpandDstLabelAdmit(
 	labels []string, g *lpg.ReadView[string, float64], labelSrc labelResolverIface,
 ) exec.DstAdmit {
@@ -170,7 +174,7 @@ func makeExpandDstLabelAdmit(
 		return nil
 	}
 	if res := pureSnapshotLabelResolver(g, labelSrc); res != nil {
-		b := &dstLabelBitmapAdmit{res: res, g: g, names: append([]string(nil), labels...)}
+		b := &dstLabelBitmapAdmit{res: res, g: g, names: labels}
 		return b.admit
 	}
 	if len(labels) == 1 {
@@ -206,30 +210,48 @@ func pureSnapshotLabelResolver(g *lpg.ReadView[string, float64], labelSrc labelR
 	return res
 }
 
+// dstLabelInline is the number of label bitmaps a [dstLabelBitmapAdmit] holds
+// without an allocation of their own.
+const dstLabelInline = 2
+
+// Resolution states of a [dstLabelBitmapAdmit].
+const (
+	dstBitmapsUnresolved uint32 = iota // no bitmap resolved; the next call tries
+	dstBitmapsResolving                // one call is resolving; others use the bag
+	dstBitmapsResolved                 // bms is published and read-only
+)
+
 // dstLabelBitmapAdmit is the destination gate of a pure snapshot read: each
 // label's snapshot-corrected bitmap, resolved once on first use and probed per
 // destination (rmp #3333). See the file comment for why it answers exactly as
 // HasNodeLabelByID does on every destination the gate sees.
 //
-// It is safe for concurrent use: the resolution is published with one atomic
-// pointer store and the bitmaps are read-only by contract.
+// The resolved bitmaps live in the gate's own buffer for up to [dstLabelInline]
+// labels and the names are the plan's own, so a gate costs its own object and
+// the bound method only (rmp #3345); the label copy and the published bitmap
+// slice used to be three more allocations per hop per execution.
+//
+// It is safe for concurrent use. One caller at a time resolves — the one that
+// moves state from unresolved to resolving — and publishes bms with the store
+// of the resolved state; every other caller, and the resolver on a failed
+// resolution (which resets the state so a later call tries again), answers
+// from the label bag, which is answer-identical. bms is read only after a load
+// observes the resolved state, and never written again.
 type dstLabelBitmapAdmit struct {
 	res   *lpgLabelResolver
 	g     *lpg.ReadView[string, float64]
 	names []string
-	bms   atomic.Pointer[[]*roaring64.Bitmap]
+	bms   []*roaring64.Bitmap
+	state atomic.Uint32
+	bmBuf [dstLabelInline]*roaring64.Bitmap
 }
 
 // admit is the [exec.DstAdmit].
 func (a *dstLabelBitmapAdmit) admit(dst graph.NodeID) bool {
-	bms := a.bms.Load()
-	if bms == nil {
-		bms = a.resolve()
-		if bms == nil {
-			return a.bagAdmit(dst)
-		}
+	if a.state.Load() != dstBitmapsResolved && !a.resolve() {
+		return a.bagAdmit(dst)
 	}
-	for _, bm := range *bms {
+	for _, bm := range a.bms {
 		if !bm.Contains(uint64(dst)) {
 			return false
 		}
@@ -237,21 +259,33 @@ func (a *dstLabelBitmapAdmit) admit(dst graph.NodeID) bool {
 	return true
 }
 
-// resolve resolves every label's bitmap under the statement's context, or
-// returns nil when one resolution failed, in which case the caller answers from
-// the label bag and a later call tries again.
-func (a *dstLabelBitmapAdmit) resolve() *[]*roaring64.Bitmap {
-	out := make([]*roaring64.Bitmap, len(a.names))
+// resolve resolves every label's bitmap under the statement's context and
+// reports whether bms is published. It reports false when another call is
+// resolving, or when one resolution failed, in which case a later call tries
+// again.
+func (a *dstLabelBitmapAdmit) resolve() bool {
+	if !a.state.CompareAndSwap(dstBitmapsUnresolved, dstBitmapsResolving) {
+		return a.state.Load() == dstBitmapsResolved
+	}
+	var out []*roaring64.Bitmap
+	if len(a.names) <= len(a.bmBuf) {
+		out = a.bmBuf[:len(a.names)]
+	} else {
+		out = make([]*roaring64.Bitmap, len(a.names))
+	}
 	for i, name := range a.names {
 		bm, err := a.res.statementLabelBitmap(name)
 		if err != nil || bm == nil {
-			return nil
+			clear(out)
+			a.state.Store(dstBitmapsUnresolved)
+			return false
 		}
 		out[i] = bm
 	}
-	a.bms.Store(&out)
+	a.bms = out
+	a.state.Store(dstBitmapsResolved)
 	expandDstLabelBitmapResolves.Add(1)
-	return &out
+	return true
 }
 
 // bagAdmit is the HasNodeLabelByID answer, the gate every other view uses.

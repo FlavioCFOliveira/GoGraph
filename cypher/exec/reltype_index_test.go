@@ -11,6 +11,7 @@ import (
 	"math/rand/v2"
 	"slices"
 	"testing"
+	"unsafe"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
@@ -286,12 +287,19 @@ func TestExpandTyped_HubReadsOnlyItsType(t *testing.T) {
 	}
 }
 
-// TestExpand_BoxingPerRow pins the row path's boxing cost. rmp #3334 boxed the
-// source id once per input row and left an unread edge id unboxed; rmp #3347
-// batch-boxes every id the row path emits through [Expand.box], so a drain of
-// deg rows allocates one cell array per idBoxMaxBatch boxed ids instead of one
-// cell per id (the #3334 count was exactly deg*perRow + 1). Every id is above
-// 255, so each id needs a cell.
+// TestExpand_BoxingPerRow pins the row path's boxing on the cells and on the
+// allocation count.
+//
+// rmp #3334: the source id is boxed once per input row — every row of that input
+// row carries the SAME source box (one data pointer) — a read edge cell is a box
+// of its own per row, and an unread one is NULL. Every value is the plain
+// conversion's. Every id is above 255, so each one needs a cell.
+//
+// rmp #3347 (and #3345, which made the same change in parallel): every id the
+// row path emits is batch-boxed through [Expand.box], so a box is no longer one
+// allocation. A drain of deg rows boxes cells = deg*perRow + 1 ids into cell
+// arrays of idBoxMaxBatch, so it allocates between cells/idBoxMaxBatch arrays
+// and one more, where the #3334 count was exactly cells.
 func TestExpand_BoxingPerRow(t *testing.T) {
 	const hub, deg = 300, 200
 	edges := make([]typedEdge, deg)
@@ -303,6 +311,9 @@ func TestExpand_BoxingPerRow(t *testing.T) {
 		fwd.handles[i] += 1 << 20
 	}
 	adj := func() (CSRAdjacency, CSRAdjacency, RelTypeAdmit) { return fwd, rev, RelTypeAdmit{} }
+	dataPtr := func(v expr.Value) unsafe.Pointer {
+		return (*ifaceWords)(unsafe.Pointer(&v)).data //nolint:gosec // reads the box's data word for an identity check
+	}
 	for _, tc := range []struct {
 		unread bool
 		perRow int
@@ -310,6 +321,7 @@ func TestExpand_BoxingPerRow(t *testing.T) {
 		op := NewExpand(&sliceInput{rows: []Row{{expr.IntegerValue(hub)}}}, adj,
 			ExpandConfig{Direction: DirOut, EdgeIDUnread: tc.unread})
 		var r Row
+		var rows []Row
 		drain := func() {
 			if err := op.Init(context.Background()); err != nil {
 				t.Fatalf("Init: %v", err)
@@ -322,17 +334,44 @@ func TestExpand_BoxingPerRow(t *testing.T) {
 				if !ok {
 					return
 				}
+				if rows != nil {
+					rows = append(rows, slices.Clone(r))
+				}
 			}
 		}
-		drain() // size outBuf
+		rows = make([]Row, 0, deg)
+		drain() // size outBuf, and keep the rows of one drain
+		if len(rows) != deg {
+			t.Fatalf("unread=%v: %d rows, want %d", tc.unread, len(rows), deg)
+		}
+		edgeBoxes := make(map[unsafe.Pointer]bool, deg)
+		for i, row := range rows {
+			if row[1] != expr.IntegerValue(hub) || dataPtr(row[1]) != dataPtr(rows[0][1]) {
+				t.Fatalf("unread=%v: row %d source cell %v is not the input row's one box", tc.unread, i, row[1])
+			}
+			if tc.unread {
+				if row[2] != expr.Null {
+					t.Fatalf("unread=%v: row %d edge cell %v, want NULL", tc.unread, i, row[2])
+				}
+			} else {
+				if id, isInt := row[2].(expr.IntegerValue); !isInt || id < 256 {
+					t.Fatalf("unread=%v: row %d edge cell %v, want a boxed id over 255", tc.unread, i, row[2])
+				}
+				edgeBoxes[dataPtr(row[2])] = true
+			}
+			if row[3] != expr.IntegerValue(1000+i) {
+				t.Fatalf("unread=%v: row %d destination %v, want %d", tc.unread, i, row[3], 1000+i)
+			}
+		}
+		if !tc.unread && len(edgeBoxes) != deg {
+			t.Fatalf("unread=%v: %d distinct edge boxes over %d rows, want one each", tc.unread, len(edgeBoxes), deg)
+		}
+		rows = nil
 		allocs := testing.AllocsPerRun(20, drain)
-		// perRow boxed ids per row plus the source once per input row, in cell
-		// arrays of idBoxMaxBatch: at most one array more than they fill, since a
-		// drain may straddle two arrays.
 		cells := deg*tc.perRow + 1
-		if limit := float64(cells/idBoxMaxBatch + 1); allocs > limit {
-			t.Fatalf("unread=%v: %.0f allocations per %d-row drain (%d boxed ids), want at most %.0f",
-				tc.unread, allocs, deg, cells, limit)
+		if lo, hi := float64(cells/idBoxMaxBatch), float64(cells/idBoxMaxBatch+1); allocs < lo || allocs > hi {
+			t.Fatalf("unread=%v: %.0f allocations per %d-row drain (%d boxed ids), want %.0f..%.0f",
+				tc.unread, allocs, deg, cells, lo, hi)
 		}
 	}
 }
