@@ -740,6 +740,11 @@ type buildOpts struct {
 	// from [Engine.disableRelTypeIndexForTest], so a differential test can obtain
 	// the scan's answer for the same graph and query (rmp #3332).
 	relTypeIndexDisabled bool
+	// lazyNodeListsDisabled makes every collect(n) list hold whole nodes, as
+	// before rmp #3339 (lazy_node_list.go). It is set only from
+	// [Engine.disableLazyNodeListsForTest], so a differential test can obtain
+	// the whole-node answer for the same statement.
+	lazyNodeListsDisabled bool
 }
 
 // relColumnUnread reports whether nothing reads exp's relationship column, so
@@ -757,6 +762,21 @@ func (b *buildOpts) relColumnUnread(exp *ir.Expand) bool {
 // and pattern predicate dispatch are enabled; otherwise the call degrades to
 // [expr.Eval], preserving exact backward compatibility.
 func evalRow(bopts *buildOpts, e ast.Expression, row expr.RowContext, params map[string]expr.Value, reg expr.FunctionRegistry) (expr.Value, error) {
+	v, err := evalRowExpr(bopts, e, row, params, reg)
+	// A detached lazy node never leaves an expression bare (rmp #3339,
+	// lazy_node_list.go): every row cell an expression fills holds a whole
+	// node, as every cell consumer expects.
+	if lz, ok := v.(*expr.LazyNodeValue); ok {
+		if nv, built := lz.Materialize(); built {
+			v = nv
+		}
+	}
+	return v, err
+}
+
+// evalRowExpr is the evaluation [evalRow] performs before it resolves a bare
+// detached lazy node.
+func evalRowExpr(bopts *buildOpts, e ast.Expression, row expr.RowContext, params map[string]expr.Value, reg expr.FunctionRegistry) (expr.Value, error) {
 	if bopts != nil && bopts.fresh != nil {
 		e, reg = bopts.fresh.prepare(e, reg)
 	}
@@ -1756,6 +1776,10 @@ type Engine struct {
 	// scan instead of the shared type index (rmp #3332). Written only by the
 	// in-package differential tests, before the engine is shared.
 	disableRelTypeIndexForTest bool
+	// disableLazyNodeListsForTest makes collect(n) build whole nodes on every
+	// read (rmp #3339). Written only by the in-package differential tests,
+	// before the engine is shared.
+	disableLazyNodeListsForTest bool
 
 	// forceColumnarChainDeclineForTest makes all three columnar read-chain
 	// recognisers — the two shipping ones and [tryBuildColumnarAggSource] (#2655) —
@@ -3383,6 +3407,7 @@ func (e *Engine) buildReadPhysicalNotes(
 		bopts.layoutMemo = &entry.layouts
 	}
 	bopts.relTypeIndexDisabled = e.disableRelTypeIndexForTest
+	bopts.lazyNodeListsDisabled = e.disableLazyNodeListsForTest
 	// Unread relationship columns (rmp #3334): only for a build of the cached
 	// plan itself that no rewrite re-shapes — a USING hint, a reorder or an
 	// anchor swap builds hops the cached plan does not contain.
@@ -7252,13 +7277,27 @@ func (r *Result) materialize() {
 		// row's backing array on the next Next (Project.outBuf etc.). append grows
 		// the single backing slice amortised, turning N per-row map allocations
 		// into O(log N) slice-grow allocations.
+		//
+		// Every detached lazy node a cell holds is resolved to the node it stands
+		// for here, while the statement's snapshot is still held (rmp #3339): no
+		// value leaves the statement lazy, and the byte estimate below measures
+		// the row the caller receives.
+		start := len(r.matRows)
 		row := r.rs.Row()
 		for i := 0; i < r.matRowLen; i++ {
 			if i < len(row) {
-				r.matRows = append(r.matRows, row[i])
+				r.matRows = append(r.matRows, expr.ResolveLazyNodes(row[i]))
 			} else {
 				r.matRows = append(r.matRows, nil)
 			}
+		}
+		// The estimate reads the resolved cells in place of the row's own, and
+		// every cell the row holds beyond them, exactly as it read the row.
+		var rowExtra []expr.Value
+		if n := len(row); n <= r.matRowLen {
+			row = r.matRows[start : start+n]
+		} else {
+			row, rowExtra = r.matRows[start:], row[r.matRowLen:]
 		}
 		r.matRecords++
 		if r.maxRows > 0 && int64(r.matRecords) > r.maxRows {
@@ -7276,7 +7315,7 @@ func (r *Result) materialize() {
 		// overflow. With the column-oriented store (#1499) the estimate reads the
 		// positional row slice directly — no map lookup per column.
 		if r.maxBytes > 0 || r.globalMem != nil {
-			sz := estimateRowSize(row)
+			sz := estimateRowSize(row) + estimateRowSize(rowExtra)
 			if r.maxBytes > 0 {
 				byteCount += sz
 				if byteCount > r.maxBytes {
@@ -14289,6 +14328,9 @@ func (b *buildOpts) forSubquery() *buildOpts {
 		// read-only statement at a pinned snapshot reads that same snapshot, and a
 		// subquery of a writing statement inherits false.
 		pinnedRead: b.pinnedRead,
+		// The lazy node list differential-test seam (rmp #3339): it holds for the
+		// whole statement, for the reason labelCountPushdownDisabled does.
+		lazyNodeListsDisabled: b.lazyNodeListsDisabled,
 	}
 }
 
@@ -15238,6 +15280,12 @@ func buildAggPreProjItems(
 			items = append(items, exec.ProjectionItem{Alias: p.Aggregates[i].OutputName, Eval: eval})
 			continue
 		}
+		if eval := newLazyCollectArgEval(&p.Aggregates[i], schemaSnap, g, params, reg, bopts); eval != nil {
+			// A collect() of a plain node holds detached lazy nodes (rmp #3339,
+			// lazy_node_list.go).
+			items = append(items, exec.ProjectionItem{Alias: p.Aggregates[i].OutputName, Eval: eval})
+			continue
+		}
 		items = append(items, aggArgItem(&p.Aggregates[i], schemaSnap, g, params, reg, bopts))
 	}
 	return items, keyCols
@@ -16173,6 +16221,10 @@ func buildProcedureCallOperator(
 	}
 	_ = emitSlots // reserved for future column subsetting; today ProcedureCallOp emits all declared columns
 
+	if bopts != nil && bopts.pinnedRead {
+		// A procedure observes its arguments whole (rmp #3339).
+		resolveProcArgs(argEvals)
+	}
 	return exec.NewProcedureCallOp(p.Namespace, p.Name, argEvals, yieldVars, child, effectiveProcReg), nil
 }
 
@@ -17068,7 +17120,8 @@ func buildUnwindOperator(
 			// Per openCypher: UNWIND on a non-list scalar wraps it in a single-element list.
 			return expr.ListValue{v}, nil
 		}
-		return lv, nil
+		// Each element becomes a row cell, which holds a whole node (rmp #3339).
+		return resolveLazyElements(lv), nil
 	})
 }
 
@@ -17083,16 +17136,19 @@ func buildUnwindOperator(
 //
 // What forces the WHOLE node (rmp #2732). Every caller reaching this function
 // holds a value that can escape into a result row or a retained structure —
-// a bare `RETURN n`, collect(n), a grouping key `WITH n, count(*)` that is
-// emitted downstream, properties(n) — or comes from a closure that analysed no
-// expression. A reader that needs only some of the node never arrives here:
-// scalar reads (n.k, n:L) take the lazy [upgradeNodeIDToValuePartial] path,
-// field extractors (id/labels/keys) take [buildPartialNodeValueForFn], and an
-// identity-only consumer (count(DISTINCT n)) binds the raw id through
-// nodeScalarUse.nodeRefOnly. Because the value is self-describing and carries
-// no reference to the read view, it must be complete when built; deferring it
-// would require the row to carry a node reference that every downstream
-// consumer resolves, which is not this engine's row contract. The one remaining
+// a bare `RETURN n`, collect(n) off a pinned read (on one, its list holds lazy
+// nodes, which call this when observed: lazy_node_list.go), a grouping key
+// `WITH n, count(*)` that is emitted downstream, properties(n) — or comes from
+// a closure that analysed no expression. A reader that needs only some of the
+// node never arrives here: scalar reads (n.k, n:L) take the lazy
+// [upgradeNodeIDToValuePartial] path, field extractors (id/labels/keys) take
+// [buildPartialNodeValueForFn], and an identity-only consumer
+// (count(DISTINCT n)) binds the raw id through nodeScalarUse.nodeRefOnly.
+// Because the value is self-describing and carries no reference to the read
+// view, it must be complete when built. A row cell never defers it; only an
+// element of a collect() list on a pinned read does, as a detached lazy node
+// that every whole-node consumer resolves through this function (rmp #3339,
+// lazy_node_list.go). The one remaining
 // avoidable cost — re-materialising a grouping key once per input row — is
 // bounded to once per run of equal ids by [newAggregationNodeKeyEval]. On a
 // pinned read, a WITH item or a grouping key whose rows another projection reads

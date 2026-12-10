@@ -42,7 +42,9 @@ package cypher
 // aggregate call (`cs = collect(c)`), which reads the column as it is. Any other
 // occurrence — a projection that forwards the list by name, RETURN,
 // reduce(), a list comprehension, an index, a subquery body, an unrelated equal
-// string — keeps the list whole. AST nodes are visited at every occurrence, so a
+// string — keeps the list out of the id form (a collect() list of a plain node
+// then holds detached lazy nodes instead, rmp #3339, lazy_node_list.go; any
+// other list is built whole). AST nodes are visited at every occurrence, so a
 // shared subtree is counted as often as it is read.
 //
 // Distinctness is unchanged: collect(DISTINCT c) compares ids where it compared

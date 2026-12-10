@@ -151,6 +151,9 @@ func (r *Result) nextStreamed() bool {
 		// behind them are covered by it (rmp #1825).
 		boxEntityCells(r.rs.Row())
 	}
+	// No value leaves the statement lazy (rmp #3339): resolve before the
+	// validation below, which then covers the reads behind them too.
+	resolveLazyCells(r.rs.Row())
 	if r.maxBytes > 0 {
 		r.streamBytes += estimateRowSize(r.rs.Row())
 		if r.streamBytes > r.maxBytes {

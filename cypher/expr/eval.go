@@ -1961,12 +1961,13 @@ func evalFunction(n *ast.FunctionInvocation, row RowContext, st *evalCallState, 
 		result, err = memo.v, memo.err
 	} else {
 		args := make([]Value, len(n.Args))
+		structural := structuralListFunction(name)
 		for i, arg := range n.Args {
 			v, aerr := evalExpr(arg, row, st, params, reg)
 			if aerr != nil {
 				return nil, aerr
 			}
-			args[i] = v
+			args[i] = resolveFunctionArg(v, structural)
 		}
 		result, err = fn(args)
 		if fold {
@@ -1998,6 +1999,33 @@ func evalFunction(n *ast.FunctionInvocation, row RowContext, st *evalCallState, 
 		}
 	}
 	return result, nil
+}
+
+// structuralListFunction reports whether the built-in function name reads a
+// list argument only as a sequence — its length, or which elements it returns —
+// and never inspects an element. Such a function may receive a list holding
+// detached lazy nodes as it is (rmp #3339): an element it returns is observed,
+// and resolved, by whatever consumes it.
+func structuralListFunction(name string) bool {
+	switch name {
+	case "size", "head", "last", "tail", "reverse":
+		return true
+	}
+	return false
+}
+
+// resolveFunctionArg prepares the value v of a function argument (rmp #3339): a
+// function observes its arguments whole, so every detached lazy node v holds is
+// replaced by the node it stands for — except inside the list argument of a
+// structural list function, which reads no element. A bare lazy node is always
+// replaced, so every function sees a node argument as a [NodeValue].
+func resolveFunctionArg(v Value, structural bool) Value {
+	if structural {
+		if _, isList := v.(ListValue); isList {
+			return v
+		}
+	}
+	return ResolveLazyNodes(v)
 }
 
 // evalQuantifier handles all(x IN list WHERE pred), any(...), none(...), single(...).

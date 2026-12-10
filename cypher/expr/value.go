@@ -608,6 +608,16 @@ type NodeResolver interface {
 // (see the engine's analyseNodeScalarUse) guarantees it never escapes the row
 // in which it is read. Callers outside that pooled lifecycle must treat
 // instances as immutable and must not call [LazyNodeValue.Reset].
+//
+// Detached lazy nodes (rmp #3339): an instance built by
+// [NewDetachedLazyNodeValue] has a resolver that also implements
+// [NodeMaterializer]. The engine puts such instances in the lists collect(n)
+// builds on a read-only statement at a pinned snapshot, where they may be
+// observed by ANY consumer: scalar accessors read through the resolver, and
+// every whole-node consumer first replaces the value by the node it stands for
+// ([ResolveLazyNodes]). A detached instance is never reset, is immutable and is
+// safe for concurrent reads; it is valid only while its statement's read view
+// is, and the engine resolves every value that leaves the statement.
 type LazyNodeValue struct {
 	res NodeResolver
 	id  uint64
@@ -665,6 +675,135 @@ func (v *LazyNodeValue) Hash() uint64 { return v.id ^ (v.id >> 32) }
 
 // String returns the same diagnostic form as the eager [NodeValue].
 func (v *LazyNodeValue) String() string { return fmt.Sprintf("(node#%d)", v.id) }
+
+// NodeMaterializer is the optional extension of a [NodeResolver] that builds
+// the whole node a [LazyNodeValue] stands for. A lazy node whose resolver
+// implements it is DETACHED: it may be held inside a list value for the rest of
+// the statement that built it, and every consumer that needs the whole node
+// obtains it through [LazyNodeValue.Materialize] (see [ResolveLazyNodes]).
+//
+// The implementation (in package cypher) reads through the statement's pinned
+// read view, so every materialisation of one id within the statement yields the
+// same node. A detached lazy node must therefore be resolved before that view
+// is released: the engine resolves every value that leaves the statement.
+//
+// Concurrency: an implementation must be safe for concurrent use.
+type NodeMaterializer interface {
+	// MaterializeNode returns the whole node id stands for, and false when id
+	// names no node visible to the resolver.
+	MaterializeNode(id uint64) (NodeValue, bool)
+}
+
+// DetachedNodeResolver is the resolver of a detached [LazyNodeValue]: it reads
+// single attributes and builds the whole node.
+type DetachedNodeResolver interface {
+	NodeResolver
+	NodeMaterializer
+}
+
+// NewDetachedLazyNodeValue constructs a detached [LazyNodeValue]: one whose
+// resolver can build the whole node, so the value may be held inside a list
+// for the rest of its statement. It is immutable after construction and never
+// rebound ([LazyNodeValue.Reset] must not be called on it), so it is safe for
+// concurrent reads.
+func NewDetachedLazyNodeValue(id uint64, res DetachedNodeResolver) *LazyNodeValue {
+	return &LazyNodeValue{id: id, res: res}
+}
+
+// Detached reports whether v's resolver can build the whole node, i.e. whether
+// v was built by [NewDetachedLazyNodeValue] or an equivalent constructor.
+func (v *LazyNodeValue) Detached() bool {
+	_, ok := v.res.(NodeMaterializer)
+	return ok
+}
+
+// Materialize returns the whole node v stands for and true when v is detached
+// and its node is visible; otherwise the zero NodeValue and false.
+func (v *LazyNodeValue) Materialize() (NodeValue, bool) {
+	m, ok := v.res.(NodeMaterializer)
+	if !ok {
+		return NodeValue{}, false
+	}
+	return m.MaterializeNode(v.id)
+}
+
+// ResolveLazyNodes returns v with every detached [LazyNodeValue] it holds — v
+// itself, or an element of a list or map at any depth — replaced by the whole
+// node it stands for. It copies only the containers on the path to a replaced
+// element and returns v itself, without allocating, when v holds none. A lazy
+// node that is not detached (the engine's row-bound lazy nodes) is left as it
+// is.
+//
+// It is the single materialisation step of the lazy node lists the engine
+// builds for collect(n) (rmp #3339): every consumer that observes a whole node
+// — a function argument, a result row, a procedure argument, an UNWIND element
+// — passes the value through it, so each sees exactly the node it would have
+// seen had the list been built whole.
+func ResolveLazyNodes(v Value) Value {
+	r, _ := resolveLazyNodes(v)
+	return r
+}
+
+// resolveLazyNodes is [ResolveLazyNodes], also reporting whether it replaced
+// anything.
+func resolveLazyNodes(v Value) (Value, bool) {
+	switch t := v.(type) {
+	case *LazyNodeValue:
+		if nv, built := t.Materialize(); built {
+			return nv, true
+		}
+	case ListValue:
+		var out ListValue
+		for i, e := range t {
+			r, changed := resolveLazyNodes(e)
+			if !changed {
+				if out != nil {
+					out[i] = e
+				}
+				continue
+			}
+			if out == nil {
+				out = make(ListValue, len(t))
+				copy(out, t[:i])
+			}
+			out[i] = r
+		}
+		if out != nil {
+			return out, true
+		}
+	case MapValue:
+		var out MapValue
+		for k, e := range t {
+			r, changed := resolveLazyNodes(e)
+			if !changed {
+				continue
+			}
+			if out == nil {
+				out = make(MapValue, len(t))
+				for k2, e2 := range t {
+					out[k2] = e2
+				}
+			}
+			out[k] = r
+		}
+		if out != nil {
+			return out, true
+		}
+	}
+	return v, false
+}
+
+// LazyNodeID returns the id of a node value in any of its node forms: a
+// [NodeValue] or a [*LazyNodeValue]. ok is false for every other value.
+func LazyNodeID(v Value) (id uint64, ok bool) {
+	switch t := v.(type) {
+	case NodeValue:
+		return t.ID, true
+	case *LazyNodeValue:
+		return t.id, true
+	}
+	return 0, false
+}
 
 // Equal compares on node identity, symmetric with [NodeValue.Equal] and
 // [IntegerValue.Equal], so a lazy node compares equal to the same node in
@@ -1278,7 +1417,10 @@ func compareSameKind(k Kind, a, b Value) int {
 	case KindList:
 		return compareList(a.(ListValue), b.(ListValue)) //nolint:forcetypeassert // kind pre-checked
 	case KindNode:
-		return cmpUint64(a.(NodeValue).ID, b.(NodeValue).ID) //nolint:forcetypeassert // kind pre-checked
+		// A node is a NodeValue or a lazy node (rmp #3339): both order by id.
+		ia, _ := LazyNodeID(a)
+		ib, _ := LazyNodeID(b)
+		return cmpUint64(ia, ib)
 	case KindRelationship:
 		return cmpUint64(a.(RelationshipValue).ID, b.(RelationshipValue).ID) //nolint:forcetypeassert // kind pre-checked
 	case KindPath:
