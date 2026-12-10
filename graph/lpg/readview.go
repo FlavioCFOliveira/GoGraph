@@ -172,15 +172,38 @@ func (v *ReadView[N, W]) NodePropertyScalarsByID(id graph.NodeID, keys []string,
 }
 
 // hintedScalarsReader is satisfied by every instantiation of *ReadView and by
-// nothing outside this package, because its method is unexported.
+// nothing outside this package, because its methods are unexported.
 type hintedScalarsReader interface {
 	nodePropertyScalarsHinted(id graph.NodeID, keys []string, h *scalarseam.Hint, out []PropertyScalar, present []bool)
+	nodePropertyScalarHinted(id graph.NodeID, keys []string, h *scalarseam.Hint) (PropertyScalar, bool)
 }
 
-// init registers the memoised multi-key read with internal/scalarseam, the
-// module-private route by which the Cypher engine's batch reads reach
-// [ReadView.nodePropertyScalarsHinted] (rmp #3342).
-func init() { scalarseam.RegisterNodeScalars(nodePropertyScalarsHintedAny) }
+// init registers the memoised multi-key and single-key reads with
+// internal/scalarseam, the module-private route by which the Cypher engine's
+// reads reach [ReadView.nodePropertyScalarsHinted] (rmp #3342) and
+// [ReadView.nodePropertyScalarHinted] (rmp #3346).
+func init() {
+	scalarseam.RegisterNodeScalars(nodePropertyScalarsHintedAny)
+	scalarseam.RegisterNodeScalar(nodePropertyScalarHintedAny)
+}
+
+// nodePropertyScalarHintedAny is the registered form of
+// [ReadView.nodePropertyScalarHinted]: view is an *lpg.ReadView of any
+// instantiation.
+func nodePropertyScalarHintedAny(view any, id uint64, keys []string, h *scalarseam.Hint) (PropertyScalar, bool) {
+	r, ok := view.(hintedScalarsReader)
+	if !ok {
+		panic(fmt.Sprintf("lpg: memoised single-key read on %T, want *lpg.ReadView", view))
+	}
+	return r.nodePropertyScalarHinted(graph.NodeID(id), keys, h)
+}
+
+// nodePropertyScalarHinted is [ReadView.NodePropertyScalarByID] for keys[0]
+// through the caller-owned position memo h, which is bound to this view (rmp
+// #3346): see [Graph.nodePropertyScalarHintedAsOf].
+func (v *ReadView[N, W]) nodePropertyScalarHinted(id graph.NodeID, keys []string, h *scalarseam.Hint) (PropertyScalar, bool) {
+	return v.g.nodePropertyScalarHintedAsOf(v, id, keys, v.snap, h)
+}
 
 // nodePropertyScalarsHintedAny is the registered form of
 // [ReadView.nodePropertyScalarsHinted]: view is an *lpg.ReadView of any

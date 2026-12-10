@@ -27,6 +27,10 @@
 // search only when the bag's key set differs. The bag format carries no layout
 // identity; the memo is a hint, never trusted without that check.
 //
+// [NodeScalar] is the single-key form of the same read through the same memo
+// (rmp #3346), for the readers that ask for one key per row: a typed filter
+// comparison, and a lazy node whose expression reads one property.
+//
 // # Mechanism
 //
 // graph/lpg registers its implementation once, from an init function. This
@@ -38,10 +42,10 @@
 // # Concurrency
 //
 // The registration is written once during package initialisation, before any
-// goroutine of the program can call [DateDays] or [NodeScalars], and is
-// read-only afterwards. [DateDays] is safe for concurrent use. [NodeScalars] is
-// safe for concurrent use with distinct [Hint] values; a Hint must not be
-// shared by concurrent calls.
+// goroutine of the program can call [DateDays], [NodeScalars] or [NodeScalar],
+// and is read-only afterwards. [DateDays] is safe for concurrent use.
+// [NodeScalars] and [NodeScalar] are safe for concurrent use with distinct
+// [Hint] values; a Hint must not be shared by concurrent calls.
 package scalarseam
 
 // dateDays is graph/lpg's func(lpg.PropertyScalar) (int64, bool).
@@ -151,4 +155,34 @@ func NodeScalars[S any](view any, id uint64, keys []string, h *Hint, out []S, pr
 		panic("scalarseam: no multi-key read registered for this scalar type")
 	}
 	f(view, id, keys, h, out, present)
+}
+
+// nodeScalar is graph/lpg's func(view any, id uint64, keys []string, h *Hint)
+// (lpg.PropertyScalar, bool).
+var nodeScalar any
+
+// RegisterNodeScalar records graph/lpg's memoised single-key read. It must be
+// called once, from graph/lpg's initialisation; a second call is a programming
+// error and panics.
+func RegisterNodeScalar(f any) {
+	if nodeScalar != nil {
+		panic("scalarseam: RegisterNodeScalar called twice")
+	}
+	nodeScalar = f
+}
+
+// NodeScalar reads keys[0] of node id at the instant of view, an lpg.ReadView,
+// exactly as lpg.ReadView.NodePropertyScalarByID does, using and updating the
+// memo h (rmp #3346). keys must hold exactly one key, and the caller passes the
+// same slice on every call: its identity is what binds h to the key, as it is
+// for [NodeScalars]. It allocates nothing once h has grown to the key.
+//
+// It panics when graph/lpg has not registered a read for S, which can only be
+// a programming error.
+func NodeScalar[S any](view any, id uint64, keys []string, h *Hint) (S, bool) {
+	f, isF := nodeScalar.(func(any, uint64, []string, *Hint) (S, bool))
+	if !isF {
+		panic("scalarseam: no single-key read registered for this scalar type")
+	}
+	return f(view, id, keys, h)
 }

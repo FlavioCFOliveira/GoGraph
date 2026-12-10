@@ -17614,12 +17614,13 @@ func (u *nodeScalarUse) otherwiseUnused() bool {
 
 // finishPrefetch sets prefetchKeys from keyReads and the key sets: the sorted
 // union of keys and presenceKeys when the expression reads the variable's
-// properties at least twice, nil otherwise (rmp #3336). A single read is served
-// as well by one lookup as by one batch, and the batch would cost the slot
-// bookkeeping for nothing.
+// properties at all, nil otherwise (rmp #3336). Two or more reads are served by
+// one batch read. A single read is served by a batch of one key, read on first
+// use through the slot's position memo (rmp #3346): the shared resolver would
+// resolve the key's interned id and binary-search a wide bag on every row.
 func (u *nodeScalarUse) finishPrefetch() {
 	u.prefetchKeys = nil
-	if u.keyReads < 2 || len(u.keys)+len(u.presenceKeys) == 0 {
+	if u.keyReads < 1 || len(u.keys)+len(u.presenceKeys) == 0 {
 		return
 	}
 	ks := make([]string, 0, len(u.keys)+len(u.presenceKeys))
@@ -18513,7 +18514,18 @@ func (p *pooledRowCtx) borrowLazy(id uint64, res expr.NodeResolver) *expr.LazyNo
 // returns a distinct slot.
 func (p *pooledRowCtx) nextLazySlot() *lazyNodeSlot {
 	if int(p.used) >= len(p.lazy) {
+		realloc := len(p.lazy) == cap(p.lazy)
 		p.lazy = append(p.lazy, lazyNodeSlot{})
+		if realloc {
+			// The growth copied every earlier slot by value, while the row
+			// still holds the old ones: a copy would share its batch buffers
+			// and position memo with a slot whose node may yet be read, and a
+			// read on the old slot would rewrite the copy's memo (rmp #3346).
+			// The copies start empty instead; they are refilled before use.
+			for i := range p.lazy[:len(p.lazy)-1] {
+				p.lazy[i].pre = nodePropPrefetch{}
+			}
+		}
 	}
 	s := &p.lazy[p.used]
 	p.used++
@@ -22006,7 +22018,7 @@ func buildColumnarPredicateAt(
 	bopts *buildOpts,
 	anyCol bool,
 ) (exec.ChunkPredicate, bool) {
-	tp, ok := parseTypedPredicate(predExpr, schema, params, reg, bopts, anyCol)
+	tp, ok := parseTypedPredicate(predExpr, schema, params, reg, bopts, anyCol, false)
 	if !ok {
 		return nil, false
 	}
@@ -22026,6 +22038,11 @@ const (
 	typedPredIn
 	// typedPredAnd is an n-way conjunction of the other kinds, never of itself.
 	typedPredAnd
+	// typedPredRowDate is `node.prop op operand`, op one of <, <=, >, >=, where
+	// operand is a row-bound Date ([parseRowDateOperand]; rmp #3343). Only the
+	// row evaluator parses it: the chunk evaluator has no row to read the
+	// operand from.
+	typedPredRowDate
 )
 
 // typedPred is a WHERE predicate parsed into the typed grammar the unboxed
@@ -22042,17 +22059,29 @@ type typedPred struct {
 	// walkIdx is the receiver's index in the row walk; set by
 	// [typedPred.bindWalk] for the row evaluator only.
 	walkIdx int
-	op      string       // typedPredCompare
-	prop    string       // typedPredCompare, typedPredIn
+	op      string       // typedPredCompare, typedPredRowDate
+	prop    string       // typedPredCompare, typedPredIn, typedPredRowDate
 	cv      expr.Value   // typedPredCompare: the pre-evaluated constant
 	vals    []expr.Value // typedPredIn: the pre-evaluated constants
 	labels  []string     // typedPredLabel: a private copy of the AST's labels
 	kids    []typedPred  // typedPredAnd
+	// The operand of typedPredRowDate: its scalar-column variable, the
+	// variable's column and row-walk index, and the shifted expression (nil for
+	// the bare variable) with the one-slot layout it is evaluated under.
+	opVar     string
+	opCol     int
+	opWalkIdx int
+	shift     ast.Expression
+	opLayout  *expr.RowLayout
+	// leaf is the leaf's entry in its row evaluator's [typedScratch]; set by
+	// [typedPred.bindWalk] for the leaves that read a property.
+	leaf int
 }
 
 // parseTypedPredicate parses predExpr into the typed grammar described on
 // [buildColumnarPredicate], or reports false. anyCol selects the receiver rule of
-// [buildColumnarPredicateAt].
+// [buildColumnarPredicateAt]. rowBound admits the [typedPredRowDate] leaf, whose
+// operand only the row evaluator can read; the chunk evaluator passes false.
 func parseTypedPredicate(
 	predExpr ast.Expression,
 	schema map[string]int,
@@ -22060,6 +22089,7 @@ func parseTypedPredicate(
 	reg expr.FunctionRegistry,
 	bopts *buildOpts,
 	anyCol bool,
+	rowBound bool,
 ) (typedPred, bool) {
 	// resolve reports whether e is `node.prop` on an eligible bound NODE variable and
 	// returns the property key, the variable and its column.
@@ -22119,7 +22149,7 @@ func parseTypedPredicate(
 	case *ast.BinaryOp:
 		switch e.Operator {
 		case "AND":
-			return parseTypedConjunction(e, schema, params, reg, bopts, anyCol)
+			return parseTypedConjunction(e, schema, params, reg, bopts, anyCol, rowBound)
 		case "IN":
 			propName, varName, nodeCol, isProp := resolve(e.Left)
 			if !isProp {
@@ -22139,6 +22169,19 @@ func parseTypedPredicate(
 			if propName, varName, nodeCol, isProp := resolve(e.Right); isProp {
 				if cv, isConst := columnarConstValue(e.Left, params, reg); isConst {
 					return typedPred{kind: typedPredCompare, varName: varName, col: nodeCol, op: flipComparisonOp(e.Operator), prop: propName, cv: cv}, true
+				}
+			}
+			if rowBound && e.Operator != "=" && e.Operator != "<>" {
+				// `node.prop op <row-bound Date>` (rmp #3343), either way round.
+				if propName, varName, nodeCol, isProp := resolve(e.Left); isProp {
+					if od, isOp := parseRowDateOperand(e.Right, schema, bopts, reg); isOp {
+						return newRowDatePred(varName, nodeCol, e.Operator, propName, od), true
+					}
+				}
+				if propName, varName, nodeCol, isProp := resolve(e.Right); isProp {
+					if od, isOp := parseRowDateOperand(e.Left, schema, bopts, reg); isOp {
+						return newRowDatePred(varName, nodeCol, flipComparisonOp(e.Operator), propName, od), true
+					}
 				}
 			}
 			return typedPred{}, false
@@ -22196,6 +22239,7 @@ func parseTypedConjunction(
 	reg expr.FunctionRegistry,
 	bopts *buildOpts,
 	anyCol bool,
+	rowBound bool,
 ) (typedPred, bool) {
 	// Flatten the conjunction so an n-way AND costs one predicate slice, not a tree
 	// of closures.
@@ -22205,7 +22249,7 @@ func parseTypedConjunction(
 		if inner, isBO := e.(*ast.BinaryOp); isBO && inner.Operator == "AND" {
 			return flatten(inner.Left) && flatten(inner.Right)
 		}
-		kid, ok := parseTypedPredicate(e, schema, params, reg, bopts, anyCol)
+		kid, ok := parseTypedPredicate(e, schema, params, reg, bopts, anyCol, rowBound)
 		if !ok {
 			return false
 		}
@@ -22274,8 +22318,18 @@ const (
 // FALSE can never short-circuit past a conjunct whose boxed evaluation would
 // raise (a cell holding a deleted-entity value, for instance).
 type rowTypedPredicate struct {
-	tp typedPred
-	bp *rowBindPlan
+	tp     typedPred
+	bp     *rowBindPlan
+	params map[string]expr.Value
+	reg    expr.FunctionRegistry
+	// idle holds the per-row state ([typedScratch]) while no call holds it; it
+	// is nil when the predicate has no leaf that reads a property. own backs it.
+	idle atomic.Pointer[typedScratch]
+	own  typedScratch
+	// boundEvals counts the evaluations of a shifted row-bound operand
+	// ([typedPred.rowDateOperandDays]): one per distinct operand cell while one
+	// goroutine evaluates the predicate (rmp #3343).
+	boundEvals atomic.Int64
 }
 
 // newRowTypedPredicate parses predExpr into the typed grammar against bp's frozen
@@ -22284,37 +22338,76 @@ func newRowTypedPredicate(predExpr ast.Expression, bp *rowBindPlan, params map[s
 	if bp.g == nil {
 		return nil, false
 	}
-	tp, ok := parseTypedPredicate(predExpr, bp.rs.cols, params, reg, bp.bopts, true)
-	if !ok || !tp.bindWalk(bp.rs.walk) {
+	tp, ok := parseTypedPredicate(predExpr, bp.rs.cols, params, reg, bp.bopts, true, true)
+	if !ok {
 		return nil, false
 	}
-	return &rowTypedPredicate{tp: tp, bp: bp}, true
+	var keys []string
+	if !tp.bindWalk(bp.rs.walk, &keys) {
+		return nil, false
+	}
+	rp := &rowTypedPredicate{tp: tp, bp: bp, params: params, reg: reg}
+	if len(keys) != 0 {
+		rp.own.leaves = make([]typedLeafScratch, len(keys))
+		for i, k := range keys {
+			rp.own.leaves[i].kh.init(k)
+		}
+		rp.idle.Store(&rp.own)
+	}
+	return rp, true
 }
 
-// bindWalk sets every leaf's walkIdx to its receiver's entry in walk, reporting
-// false when a receiver has no entry at the column the parse resolved.
-func (tp *typedPred) bindWalk(walk schemaWalk) bool {
+// bindWalk sets every leaf's walkIdx (and a row-date leaf's opWalkIdx) to its
+// variable's entry in walk, reporting false when a variable has no entry at the
+// column the parse resolved. Each leaf that reads a property is numbered in
+// leaf and its key appended to keys, so the evaluator can size its scratch.
+func (tp *typedPred) bindWalk(walk schemaWalk, keys *[]string) bool {
 	if tp.kind == typedPredAnd {
 		for i := range tp.kids {
-			if !tp.kids[i].bindWalk(walk) {
+			if !tp.kids[i].bindWalk(walk, keys) {
 				return false
 			}
 		}
 		return true
 	}
-	for i, w := range walk {
-		if w.name == tp.varName && w.col == tp.col {
-			tp.walkIdx = i
-			return true
+	idx, ok := walkIndex(walk, tp.varName, tp.col)
+	if !ok {
+		return false
+	}
+	tp.walkIdx = idx
+	if tp.kind == typedPredRowDate {
+		if tp.opWalkIdx, ok = walkIndex(walk, tp.opVar, tp.opCol); !ok {
+			return false
 		}
 	}
-	return false
+	if tp.kind != typedPredLabel {
+		tp.leaf = len(*keys)
+		*keys = append(*keys, tp.prop)
+	}
+	return true
+}
+
+// walkIndex returns the index of the walk entry for name at col.
+func walkIndex(walk schemaWalk, name string, col int) (int, bool) {
+	for i, w := range walk {
+		if w.name == name && w.col == col {
+			return i, true
+		}
+	}
+	return 0, false
 }
 
 // eval decides the predicate for row. decided is false when the boxed predicate
 // must evaluate the row.
 func (rp *rowTypedPredicate) eval(row exec.Row) (v expr.Value, decided bool) {
-	switch rp.tp.evalRow(row, rp.bp.resolved(), rp.bp) {
+	// The per-row state goes to one caller at a time; a concurrent caller
+	// evaluates without it, which yields the same verdict.
+	sc := rp.idle.Swap(nil)
+	verdict := rp.tp.evalRow(row, rp.bp.resolved(), rp, sc)
+	if sc != nil {
+		rp.idle.Store(sc)
+	}
+	switch verdict {
 	case triTrue:
 		return expr.BoolValue(true), true
 	case triFalse:
@@ -22325,12 +22418,23 @@ func (rp *rowTypedPredicate) eval(row exec.Row) (v expr.Value, decided bool) {
 	return nil, false
 }
 
-// evalRow is the per-node evaluation behind [rowTypedPredicate.eval].
-func (tp *typedPred) evalRow(row exec.Row, vars []boundVar, bp *rowBindPlan) triState {
+// readScalar returns what [lpg.ReadView.NodePropertyScalarByID] returns for the
+// leaf's key of node id: through the leaf's position memo when the scratch is
+// held (rmp #3346), directly otherwise.
+func (tp *typedPred) readScalar(g *lpg.ReadView[string, float64], id graph.NodeID, sc *typedScratch) (lpg.PropertyScalar, bool) {
+	if sc == nil {
+		return g.NodePropertyScalarByID(id, tp.prop)
+	}
+	return sc.leaves[tp.leaf].kh.read(g, id)
+}
+
+// evalRow is the per-node evaluation behind [rowTypedPredicate.eval]. sc is the
+// evaluator's scratch, or nil when another goroutine holds it.
+func (tp *typedPred) evalRow(row exec.Row, vars []boundVar, rp *rowTypedPredicate, sc *typedScratch) triState {
 	if tp.kind == typedPredAnd {
 		verdict := triTrue
 		for i := range tp.kids {
-			switch tp.kids[i].evalRow(row, vars, bp) {
+			switch tp.kids[i].evalRow(row, vars, rp, sc) {
 			case triUndecided:
 				return triUndecided
 			case triFalse:
@@ -22343,6 +22447,7 @@ func (tp *typedPred) evalRow(row exec.Row, vars []boundVar, bp *rowBindPlan) tri
 		}
 		return verdict
 	}
+	bp := rp.bp
 	id, ok := rowNodeID(row, &vars[tp.walkIdx], bp)
 	if !ok {
 		return triUndecided
@@ -22357,7 +22462,7 @@ func (tp *typedPred) evalRow(row exec.Row, vars []boundVar, bp *rowBindPlan) tri
 		}
 		return triTrue
 	case typedPredIn:
-		pv, present := g.NodePropertyByID(id, tp.prop)
+		pv, present := tp.readScalar(g, id, sc)
 		if !present {
 			return triNull // NULL IN [non-empty list] is NULL
 		}
@@ -22373,8 +22478,28 @@ func (tp *typedPred) evalRow(row exec.Row, vars []boundVar, bp *rowBindPlan) tri
 			}
 		}
 		return verdict
+	case typedPredRowDate:
+		// The operand first, as the boxed path evaluates it before it reads the
+		// property: an operand it cannot decide leaves the row to the boxed
+		// path, which raises whatever the operand raises.
+		bound, ok := tp.rowDateOperandDays(row, vars, rp, sc)
+		if !ok {
+			return triUndecided
+		}
+		pv, present := tp.readScalar(g, id, sc)
+		if !present {
+			return triNull // NULL compared with a Date is NULL
+		}
+		days, isDate := scalarseam.DateDays(pv)
+		if !isDate {
+			return triUndecided
+		}
+		if cmpKeepOrdered(tp.op, days, bound) {
+			return triTrue
+		}
+		return triFalse
 	default: // typedPredCompare
-		pv, present := g.NodePropertyByID(id, tp.prop)
+		pv, present := tp.readScalar(g, id, sc)
 		if !present {
 			return triNull
 		}
@@ -22660,6 +22785,9 @@ func columnarConstValue(e ast.Expression, params map[string]expr.Value, reg expr
 // share the same primitive kind — otherwise it reports undecided (the filter falls
 // back to the boxed predicate). See [buildColumnarPredicate] for the semantics.
 func makeColumnarComparePredicate(op, propName string, cv expr.Value, nodeCol int, g *lpg.ReadView[string, float64]) exec.ChunkPredicate {
+	// The key's position memo (rmp #3346): one per leaf, lent to one caller at
+	// a time.
+	kh := newKeyHintBox(propName)
 	return func(src *exec.Chunk, row int) (keep, decided bool) {
 		if nodeCol < 0 || nodeCol >= src.NumCols() || !src.IsInt64Column(nodeCol) {
 			return false, false
@@ -22669,8 +22797,9 @@ func makeColumnarComparePredicate(op, propName string, cv expr.Value, nodeCol in
 			return false, false
 		}
 		// The unboxed read (rmp #3149): a boxed PropertyValue heap-allocates every
-		// int64/float64 decoded from the node's property stream.
-		pv, present := g.NodePropertyScalarByID(graph.NodeID(id64), propName)
+		// int64/float64 decoded from the node's property stream. It goes through
+		// the key's position memo (rmp #3346).
+		pv, present := kh.read(g, graph.NodeID(id64))
 		if !present {
 			// Absent property → NULL comparison → row dropped (three-valued logic),
 			// for every comparison operator.

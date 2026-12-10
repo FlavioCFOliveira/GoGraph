@@ -11,15 +11,20 @@ package cypher
 // times; on the Portal BASE catalogue those reads were 10.2 % of all CPU at 8
 // workers and 30–48 % of Q083, Q026, Q009, Q062 and Q065.
 //
-// When the scalar-use analysis finds two or more property reads of a variable
+// When the scalar-use analysis finds a property read of a variable
 // ([nodeScalarUse.prefetchKeys]), the lazy node drawn from a pooled arena is
-// backed by a [nodePropPrefetch] instead of the shared resolver: it reads every
-// key the expression can read in one [lpg.ReadView.NodePropertyScalarsByID]
-// call — one lock, one lookup, one bag header — and converts each value at most
-// once per row. The call goes through internal/scalarseam with a memo the slot
-// keeps from row to row, so the keys' interned ids are resolved once per read
-// view and a wide bag's records are found at their memoised index positions
-// (rmp #3342).
+// backed by a [nodePropPrefetch] instead of the shared resolver. For two or
+// more reads it reads every key the expression can read in one
+// [lpg.ReadView.NodePropertyScalarsByID] call — one lock, one lookup, one bag
+// header — and converts each value at most once per row. The call goes through
+// internal/scalarseam with a memo the slot keeps from row to row, so the keys'
+// interned ids are resolved once per read view and a wide bag's records are
+// found at their memoised index positions (rmp #3342).
+//
+// For one read of one key it reads that key through the single-key form of the
+// same memo (rmp #3346), and only when the expression asks for it: a read
+// behind a short-circuited conjunct or an untaken CASE branch is not made, as
+// the shared resolver would not make it.
 //
 // # Why the answers are the ones the lazy reads gave
 //
@@ -70,6 +75,15 @@ type nodePropPrefetch struct {
 	// read view and the key list it was built for; graph/lpg resets it when
 	// either changes.
 	hint scalarseam.Hint
+	// The batch of one key (rmp #3346) is held inline rather than in vals,
+	// present and conv, whose bookkeeping cost more per row than the read
+	// itself on a narrow bag: one and onePresent hold the read once filled is
+	// set, oneConv its conversion, nil until asked for. It is read on first
+	// use; a wider batch is read by fill.
+	one        lpg.PropertyScalar
+	oneConv    expr.Value
+	onePresent bool
+	filled     bool
 }
 
 // fill reads keys of node id through g into the batch, reusing its buffers. The
@@ -78,6 +92,11 @@ type nodePropPrefetch struct {
 // row, each key is found by one key comparison instead of a binary search.
 func (p *nodePropPrefetch) fill(g *lpg.ReadView[string, float64], id uint64, keys []string) {
 	n := len(keys)
+	if n == 1 {
+		p.g, p.id, p.keys = g, id, keys
+		p.oneConv, p.filled = nil, false
+		return
+	}
 	if cap(p.vals) < n {
 		p.vals = make([]lpg.PropertyScalar, n)
 		p.present = make([]bool, n)
@@ -87,6 +106,16 @@ func (p *nodePropPrefetch) fill(g *lpg.ReadView[string, float64], id uint64, key
 	p.vals, p.present, p.conv = p.vals[:n], p.present[:n], p.conv[:n]
 	clear(p.conv)
 	scalarseam.NodeScalars(g, id, keys, &p.hint, p.vals, p.present)
+}
+
+// oneRead returns the read of a batch of one key, making it on its first use
+// in the row through the single-key form of the position memo (rmp #3346).
+func (p *nodePropPrefetch) oneRead() (lpg.PropertyScalar, bool) {
+	if !p.filled {
+		p.one, p.onePresent = scalarseam.NodeScalar[lpg.PropertyScalar](p.g, p.id, p.keys, &p.hint)
+		p.filled = true
+	}
+	return p.one, p.onePresent
 }
 
 // index returns the position of key in the batch, or -1.
@@ -104,6 +133,9 @@ func (p *nodePropPrefetch) index(id uint64, key string) int {
 
 // NodeProperty implements [expr.NodeResolver].
 func (p *nodePropPrefetch) NodeProperty(id uint64, key string) (expr.Value, bool) {
+	if len(p.keys) == 1 {
+		return p.oneProperty(id, key)
+	}
 	i := p.index(id, key)
 	if i < 0 {
 		return lazyNodeResolver{g: p.g}.NodeProperty(id, key)
@@ -122,9 +154,40 @@ func (p *nodePropPrefetch) NodeProperty(id uint64, key string) (expr.Value, bool
 	return v, true
 }
 
+// oneProperty is [nodePropPrefetch.NodeProperty] for a batch of one key.
+func (p *nodePropPrefetch) oneProperty(id uint64, key string) (expr.Value, bool) {
+	if id != p.id || key != p.keys[0] {
+		return lazyNodeResolver{g: p.g}.NodeProperty(id, key)
+	}
+	sv, ok := p.oneRead()
+	if !ok {
+		return nil, false
+	}
+	if p.oneConv != nil {
+		return p.oneConv, true
+	}
+	v, ok := scalarToExpr(sv)
+	if !ok {
+		return lazyNodeResolver{g: p.g}.NodeProperty(id, key)
+	}
+	p.oneConv = v
+	return v, true
+}
+
 // NodeDateProperty implements the evaluator's unboxed Date read, as
 // [lazyNodeResolver.NodeDateProperty] does, from the batch.
 func (p *nodePropPrefetch) NodeDateProperty(id uint64, key string) (days int64, isDate, present bool) {
+	if len(p.keys) == 1 {
+		if id != p.id || key != p.keys[0] {
+			return lazyNodeResolver{g: p.g}.NodeDateProperty(id, key)
+		}
+		sv, ok := p.oneRead()
+		if !ok {
+			return 0, false, false
+		}
+		days, isDate = scalarseam.DateDays(sv)
+		return days, isDate, true
+	}
 	i := p.index(id, key)
 	if i < 0 {
 		return lazyNodeResolver{g: p.g}.NodeDateProperty(id, key)

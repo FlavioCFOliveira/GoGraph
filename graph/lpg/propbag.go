@@ -1015,21 +1015,9 @@ func (b *propBag) getScalars(pids []PropertyKeyID, known []bool, out []PropertyS
 
 // getScalarsHinted is [propBag.getScalars] through the position memo of
 // [scalarseam.Hint] (rmp #3342): out[i] and present[i] answer slots[i]'s key,
-// absent when the slot is not Known.
-//
-// A wide bag's offset index is sorted by key id, so every wide bag with the
-// same key set lists a given key at the same index position, whatever its
-// values. A slot's memoised Pos is therefore read first and re-verified: the
-// key found there is the slot's key (one comparison: a hit), or the slot's key
-// lies strictly between the keys at Pos-1 and Pos (two comparisons: absent).
-// Keys are unique within a bag, so either verdict is exact. Only when neither
-// holds — the bag's key set differs from the last one seen — is the index
-// binary-searched, *searches incremented and Pos re-memoised. The memo is never
-// trusted unverified, so a stale or foreign one costs a search, never a wrong
-// answer.
-//
-// Narrow and map-tier bags are read as [propBag.getScalar] reads them; their
-// Pos is left untouched.
+// absent when the slot is not Known. Each key of a wide bag is found by
+// [bagIndexFindHinted]; narrow and map-tier bags are read as
+// [propBag.getScalar] reads them, and their Pos is left untouched.
 func (b *propBag) getScalarsHinted(slots []scalarseam.HintSlot, searches *int, out []PropertyScalar, present []bool) {
 	if b.hdr>>bagTierShift != bagTierWide {
 		for i := range slots {
@@ -1045,45 +1033,80 @@ func (b *propBag) getScalarsHinted(slots []scalarseam.HintSlot, searches *int, o
 	n, offW, idx, rs := bagIndexHeader(buf)
 	recs := buf[rs:]
 	for i := range slots {
-		sl := &slots[i]
 		out[i], present[i] = PropertyScalar{}, false
-		if !sl.Known {
+		if !slots[i].Known {
 			continue
 		}
-		pid := PropertyKeyID(sl.PID)
-		if p := int(sl.Pos); p >= 0 && p <= n {
-			if p < n {
-				off := int(bagUint(buf, idx+p*offW, offW))
-				k := bagKeyOnlyAt(recs, off)
-				if k == pid {
-					out[i], present[i] = bagScalarAt(recs, off), true
-					continue
-				}
-				if k > pid && (p == 0 || bagIndexKeyAt(buf, recs, idx, offW, p-1) < pid) {
-					continue // absent: pid sorts strictly between Pos-1 and Pos
-				}
-			} else if bagIndexKeyAt(buf, recs, idx, offW, n-1) < pid {
-				continue // absent: pid sorts after every key
-			}
-		}
-		*searches++
-		lo, hi := 0, n
-		for lo < hi {
-			m := int(uint(lo+hi) >> 1)
-			if bagIndexKeyAt(buf, recs, idx, offW, m) < pid {
-				lo = m + 1
-			} else {
-				hi = m
-			}
-		}
-		sl.Pos = int32(lo)
-		if lo < n {
-			off := int(bagUint(buf, idx+lo*offW, offW))
-			if bagKeyOnlyAt(recs, off) == pid {
-				out[i], present[i] = bagScalarAt(recs, off), true
-			}
+		if off := bagIndexFindHinted(buf, recs, n, offW, idx, &slots[i], searches); off >= 0 {
+			out[i], present[i] = bagScalarAt(recs, off), true
 		}
 	}
+}
+
+// getScalarHinted is [propBag.getScalar] for the Known key of sl through the
+// position memo of [scalarseam.Hint] (rmp #3346): the single-key form of
+// [propBag.getScalarsHinted], with the same verdicts and the same memo.
+func (b *propBag) getScalarHinted(sl *scalarseam.HintSlot, searches *int) (PropertyScalar, bool) {
+	if b.hdr>>bagTierShift != bagTierWide {
+		return b.getScalar(PropertyKeyID(sl.PID))
+	}
+	buf := b.bytes()
+	n, offW, idx, rs := bagIndexHeader(buf)
+	recs := buf[rs:]
+	if off := bagIndexFindHinted(buf, recs, n, offW, idx, sl, searches); off >= 0 {
+		return bagScalarAt(recs, off), true
+	}
+	return PropertyScalar{}, false
+}
+
+// bagIndexFindHinted returns the offset in recs of the record of sl's key in
+// the wide bag buf, whose header [bagIndexHeader] decoded as n, offW and idx,
+// or -1 when the key is absent. sl must be Known.
+//
+// A wide bag's offset index is sorted by key id, so every wide bag with the
+// same key set lists a given key at the same index position, whatever its
+// values. The slot's memoised Pos is therefore read first and re-verified: the
+// key found there is the slot's key (one comparison: a hit), or the slot's key
+// lies strictly between the keys at Pos-1 and Pos (two comparisons: absent).
+// Keys are unique within a bag, so either verdict is exact. Only when neither
+// holds — the bag's key set differs from the last one seen — is the index
+// binary-searched, *searches incremented and Pos re-memoised. The memo is never
+// trusted unverified, so a stale or foreign one costs a search, never a wrong
+// answer.
+func bagIndexFindHinted(buf, recs []byte, n, offW, idx int, sl *scalarseam.HintSlot, searches *int) int {
+	pid := PropertyKeyID(sl.PID)
+	if p := int(sl.Pos); p >= 0 && p <= n {
+		if p < n {
+			off := int(bagUint(buf, idx+p*offW, offW))
+			k := bagKeyOnlyAt(recs, off)
+			if k == pid {
+				return off
+			}
+			if k > pid && (p == 0 || bagIndexKeyAt(buf, recs, idx, offW, p-1) < pid) {
+				return -1 // absent: pid sorts strictly between Pos-1 and Pos
+			}
+		} else if bagIndexKeyAt(buf, recs, idx, offW, n-1) < pid {
+			return -1 // absent: pid sorts after every key
+		}
+	}
+	*searches++
+	lo, hi := 0, n
+	for lo < hi {
+		m := int(uint(lo+hi) >> 1)
+		if bagIndexKeyAt(buf, recs, idx, offW, m) < pid {
+			lo = m + 1
+		} else {
+			hi = m
+		}
+	}
+	sl.Pos = int32(lo)
+	if lo < n {
+		off := int(bagUint(buf, idx+lo*offW, offW))
+		if bagKeyOnlyAt(recs, off) == pid {
+			return off
+		}
+	}
+	return -1
 }
 
 // bagIndexKeyAt returns the key of the record at index position pos of the wide
