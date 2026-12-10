@@ -456,6 +456,12 @@ func evalExpr(e ast.Expression, row RowContext, st *evalCallState, params map[st
 			return v, nil
 		}
 		return Null, nil // unbound variable → NULL per openCypher semantics
+	case *slotVar:
+		// A variable bound to its slot once per plan (rmp #3348, bind.go).
+		if v, ok := n.lookup(row); ok {
+			return v, nil
+		}
+		return Null, nil
 
 	case *ast.Parameter:
 		if params != nil {
@@ -1030,11 +1036,10 @@ func evalDatePropertyOrdering(n *ast.BinaryOp, row RowContext, st *evalCallState
 	if !ok {
 		return nil, false, nil
 	}
-	rv, ok := p.Receiver.(*ast.Variable)
-	if !ok {
+	recv, isVar := varValue(p.Receiver, row)
+	if !isVar {
 		return nil, false, nil
 	}
-	recv, _ := row.Get(rv.Name)
 	lz, ok := recv.(*LazyNodeValue)
 	if !ok || lz.res == nil {
 		return nil, false, nil
@@ -2240,8 +2245,8 @@ func evalReduce(initExpr ast.Expression, lc *ast.ListComprehension, row RowConte
 	// reduction: the loop variable iterates over the list and the accumulator
 	// is accessible as an outer variable in the row.
 	accVarName := "_acc"
-	if v, ok := initExpr.(*ast.Variable); ok {
-		accVarName = v.Name
+	if name, ok := varName(initExpr); ok {
+		accVarName = name
 	}
 
 	// ctx comes from the evaluation state; on the bare Eval path it is

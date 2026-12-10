@@ -487,7 +487,8 @@ func newProjRowBinder(
 		owned := it.owned
 		fns[i] = func(row exec.Row) (expr.Value, error) {
 			if b.bound {
-				return evalRow(bopts, capturedExpr, b.contextFor(row), params, reg)
+				ctx := b.contextFor(row)
+				return evalRow(bopts, b.bp.boundExpr(capturedExpr), ctx, params, reg)
 			}
 			// No bound context: a driver did not bracket this row. Correct, and
 			// counted, because the correctness is exactly what would hide the lost

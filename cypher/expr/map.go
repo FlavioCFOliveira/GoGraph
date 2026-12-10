@@ -84,8 +84,8 @@ func evalMapProjection(n *ast.MapProjection, row RowContext, st *evalCallState, 
 		key := item.Key
 		if key == "" {
 			// Variable reference: derive the key from the expression.
-			if vr, ok := item.Value.(*ast.Variable); ok {
-				key = vr.Name
+			if name, ok := varName(item.Value); ok {
+				key = name
 			} else {
 				// Unnamed expression — skip (should not happen for well-formed AST).
 				continue

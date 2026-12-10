@@ -5,8 +5,10 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/exprseam"
 )
 
 // This file holds the PLAN-TIME resolution of the per-row binding ladder that
@@ -202,7 +204,52 @@ type bindProgram struct {
 	// plan per execution (measured on bench/cypher_scale BenchmarkFilterProject:
 	// +9 allocs/op). A shared program builds it once for every execution.
 	layout atomic.Pointer[expr.RowLayout]
-	gated  bool
+	// bound holds the expressions evaluated against this program's rows with
+	// their variable references bound to the layout's slots (rmp #3348); see
+	// [bindProgram.boundExpr]. Each entry is published once and immutable.
+	bound [boundExprCap]atomic.Pointer[boundExprEntry]
+	gated bool
+}
+
+// boundExprCap bounds how many expressions one program binds. A build site
+// evaluates one expression per program, except a fused projection, which
+// evaluates each of its items against one program; a program a [layoutMemo]
+// key shares between sites serves one per site. An expression past the bound
+// keeps the name lookup.
+const boundExprCap = 8
+
+// boundExprEntry pairs an expression with its bound form.
+type boundExprEntry struct {
+	src, dst ast.Expression
+}
+
+// boundExpr returns e with its variable references bound to the slots of the
+// program's layout (internal/exprseam.Bind), binding it on its first use and
+// returning the stored form afterwards: one atomic load and one comparison per
+// entry scanned. The bound form evaluates exactly as e does against any
+// context; against this program's contexts it reads each variable without a
+// name lookup. When every entry holds another expression, e is returned as is.
+//
+// Safe for concurrent use: two goroutines binding the same e at once both
+// build a form, the CompareAndSwap keeps one, and the two are equivalent.
+func (prog *bindProgram) boundExpr(e ast.Expression) ast.Expression {
+	var mine *boundExprEntry
+	for i := range prog.bound {
+		b := prog.bound[i].Load()
+		if b == nil {
+			if mine == nil {
+				mine = &boundExprEntry{src: e, dst: exprseam.Bind(e, prog.rowLayout())}
+			}
+			if prog.bound[i].CompareAndSwap(nil, mine) {
+				return mine.dst
+			}
+			b = prog.bound[i].Load()
+		}
+		if b.src == e {
+			return b.dst
+		}
+	}
+	return e
 }
 
 // reusableFor reports whether resolving p now would produce exactly prog. It
@@ -589,6 +636,18 @@ func (p *rowBindPlan) resolved() []boundVar {
 // rowLayout returns the [expr.RowLayout] of the plan's program.
 func (p *rowBindPlan) rowLayout() *expr.RowLayout {
 	return p.program().rowLayout()
+}
+
+// boundExpr returns e bound to the slots of the plan's layout
+// ([bindProgram.boundExpr]), so the contexts this plan builds are read without
+// a per-row name lookup (rmp #3348). A statement with a fresh-entity reader
+// ([buildOpts.fresh]) gets e unchanged: its evaluation rewrites e per
+// statement, by a reflective copy that must see the parser's node kinds only.
+func (p *rowBindPlan) boundExpr(e ast.Expression) ast.Expression {
+	if p.bopts != nil && (p.bopts.fresh != nil || p.bopts.boundExprDisabled) {
+		return e
+	}
+	return p.program().boundExpr(e)
 }
 
 // program returns the plan's resolved program, resolving it on the first call.

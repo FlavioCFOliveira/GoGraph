@@ -745,6 +745,11 @@ type buildOpts struct {
 	// [Engine.disableLazyNodeListsForTest], so a differential test can obtain
 	// the whole-node answer for the same statement.
 	lazyNodeListsDisabled bool
+	// boundExprDisabled makes every row plan evaluate its expression by name
+	// lookup, as before rmp #3348 ([rowBindPlan.boundExpr]). It is set only from
+	// [Engine.disableBoundExprForTest], so a differential test can obtain the
+	// name-lookup answer for the same statement.
+	boundExprDisabled bool
 }
 
 // relColumnUnread reports whether nothing reads exp's relationship column, so
@@ -1780,6 +1785,10 @@ type Engine struct {
 	// read (rmp #3339). Written only by the in-package differential tests,
 	// before the engine is shared.
 	disableLazyNodeListsForTest bool
+	// disableBoundExprForTest makes every row plan read its variables by name
+	// (rmp #3348). Written only by the in-package differential tests, before
+	// the engine is shared.
+	disableBoundExprForTest bool
 
 	// forceColumnarChainDeclineForTest makes all three columnar read-chain
 	// recognisers — the two shipping ones and [tryBuildColumnarAggSource] (#2655) —
@@ -3408,6 +3417,7 @@ func (e *Engine) buildReadPhysicalNotes(
 	}
 	bopts.relTypeIndexDisabled = e.disableRelTypeIndexForTest
 	bopts.lazyNodeListsDisabled = e.disableLazyNodeListsForTest
+	bopts.boundExprDisabled = e.disableBoundExprForTest
 	// Unread relationship columns (rmp #3334): only for a build of the cached
 	// plan itself that no rewrite re-shapes — a USING hint, a reorder or an
 	// anchor swap builds hops the cached plan does not contain.
@@ -14331,6 +14341,9 @@ func (b *buildOpts) forSubquery() *buildOpts {
 		// The lazy node list differential-test seam (rmp #3339): it holds for the
 		// whole statement, for the reason labelCountPushdownDisabled does.
 		lazyNodeListsDisabled: b.lazyNodeListsDisabled,
+		// The bound-expression differential-test seam (rmp #3348), carried for
+		// the same reason.
+		boundExprDisabled: b.boundExprDisabled,
 	}
 }
 
@@ -15753,7 +15766,7 @@ func newAggregationEval(
 			// materialised on every row whether the expression names it or not.
 			bp := newRefsRowBindPlan(nil, rs, bopts, g, nodeRefsUseFor(bopts, astExpr))
 			return func(row exec.Row) (expr.Value, error) {
-				return evalRow(bopts, astExpr, buildRowCtxWithUse(row, bp), params, reg)
+				return evalRow(bopts, bp.boundExpr(astExpr), buildRowCtxWithUse(row, bp), params, reg)
 			}
 		}
 		bp := newRowBindPlan(rs, bopts, g, scalarUse)
@@ -15784,7 +15797,7 @@ func newAggregationEval(
 		}
 		return func(row exec.Row) (expr.Value, error) {
 			rowCtx := buildRowCtxWithUse(row, bp)
-			return evalRow(bopts, astExpr, rowCtx, params, reg)
+			return evalRow(bopts, bp.boundExpr(astExpr), rowCtx, params, reg)
 		}
 	}
 	// Legacy schema-lookup path.
@@ -18575,7 +18588,10 @@ func releaseRowCtx(p *pooledRowCtx) {
 // falls back to a freshly allocated RowContext (the historical behaviour),
 // preserving exact semantics. It is the shared body of
 // the non-escaping Filter-predicate and scalar-projection evaluation closures.
+// e is evaluated in its form bound to the plan's slots ([rowBindPlan.boundExpr],
+// rmp #3348), which reads each variable without a per-row name lookup.
 func evalRowPooled(e ast.Expression, row exec.Row, bp *rowBindPlan, params map[string]expr.Value, reg expr.FunctionRegistry) (expr.Value, error) {
+	e = bp.boundExpr(e)
 	if !bp.gated || bp.fresh {
 		return evalRow(bp.bopts, e, buildRowCtxWithUse(row, bp), params, reg)
 	}
@@ -18597,6 +18613,7 @@ func evalRowPooled(e ast.Expression, row exec.Row, bp *rowBindPlan, params map[s
 // bp must be gated; an ungated plan has no non-escape guarantee for the map. A
 // fresh plan ([newRefsRowBindPlan]) is evaluated on fresh slots instead.
 func evalRowPooledOwned(e ast.Expression, row exec.Row, bp *rowBindPlan, params map[string]expr.Value, reg expr.FunctionRegistry) (expr.Value, error) {
+	e = bp.boundExpr(e)
 	if bp.fresh {
 		return evalRow(bp.bopts, e, buildRowCtxWithUse(row, bp), params, reg)
 	}
