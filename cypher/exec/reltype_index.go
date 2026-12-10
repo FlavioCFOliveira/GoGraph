@@ -42,8 +42,6 @@ package exec
 import (
 	"math/bits"
 	"slices"
-
-	"github.com/FlavioCFOliveira/GoGraph/graph"
 )
 
 // RelTypeIndex is the per-direction type permutation of one CSR pair and its
@@ -292,31 +290,4 @@ func mergeAscending(dst, a, b []uint32) []uint32 {
 	}
 	dst = append(dst, a[i:]...)
 	return append(dst, b[j:]...)
-}
-
-// lowerBoundDstSel returns the first index i in [from, to) of sel whose arc's
-// destination, edges[base+sel[i]], is at least dst. sel must be in ascending
-// run-offset order, which makes the destinations non-decreasing.
-func lowerBoundDstSel(edges []graph.NodeID, base uint64, sel []uint32, from, to, dst uint64) uint64 {
-	lo, hi := from, to
-	for lo < hi {
-		mid := lo + (hi-lo)/2
-		if uint64(edges[base+uint64(sel[mid])]) < dst {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
-	}
-	return lo
-}
-
-// dstRunSel is [dstRun] over a typed selection: the index range of sel, within
-// [from, to), whose arcs land on dst.
-func dstRunSel(edges []graph.NodeID, base uint64, sel []uint32, from, to, dst uint64) (lo, hi uint64) {
-	lo = lowerBoundDstSel(edges, base, sel, from, to, dst)
-	hi = lo
-	for hi < to && uint64(edges[base+uint64(sel[hi])]) == dst {
-		hi++
-	}
-	return lo, hi
 }

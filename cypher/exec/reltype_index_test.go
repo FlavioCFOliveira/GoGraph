@@ -286,9 +286,12 @@ func TestExpandTyped_HubReadsOnlyItsType(t *testing.T) {
 	}
 }
 
-// TestExpand_BoxingPerRow pins rmp #3334 with exact allocation counts: the
-// source id is boxed once per input row, and an unread edge id is not boxed.
-// Every id is above 255, so each box is a real allocation.
+// TestExpand_BoxingPerRow pins the row path's boxing cost. rmp #3334 boxed the
+// source id once per input row and left an unread edge id unboxed; rmp #3347
+// batch-boxes every id the row path emits through [Expand.box], so a drain of
+// deg rows allocates one cell array per idBoxMaxBatch boxed ids instead of one
+// cell per id (the #3334 count was exactly deg*perRow + 1). Every id is above
+// 255, so each id needs a cell.
 func TestExpand_BoxingPerRow(t *testing.T) {
 	const hub, deg = 300, 200
 	edges := make([]typedEdge, deg)
@@ -323,9 +326,13 @@ func TestExpand_BoxingPerRow(t *testing.T) {
 		}
 		drain() // size outBuf
 		allocs := testing.AllocsPerRun(20, drain)
-		// One box per row per boxed cell, plus the source box once per input row.
-		if want := float64(deg*tc.perRow + 1); allocs != want {
-			t.Fatalf("unread=%v: %.0f allocations per %d-row drain, want %.0f", tc.unread, allocs, deg, want)
+		// perRow boxed ids per row plus the source once per input row, in cell
+		// arrays of idBoxMaxBatch: at most one array more than they fill, since a
+		// drain may straddle two arrays.
+		cells := deg*tc.perRow + 1
+		if limit := float64(cells/idBoxMaxBatch + 1); allocs > limit {
+			t.Fatalf("unread=%v: %.0f allocations per %d-row drain (%d boxed ids), want at most %.0f",
+				tc.unread, allocs, deg, cells, limit)
 		}
 	}
 }

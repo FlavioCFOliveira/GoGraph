@@ -36,6 +36,12 @@ import (
 // two-binary interleaved A/B on BenchmarkExpandDir_InVsOut_Baseline was run for
 // it (5f916f58 against the change); its result is recorded in the task.
 //
+// rmp #3347 appended the row path's id boxer (box), and the decoded
+// cyphermorphism cells (relIDs, relIDsState), after typed: the size grows from
+// 696 to 760 and no existing offset moves. The two-binary interleaved A/B on
+// BenchmarkExpandDir_InVsOut_Baseline was run for it (443fe0cc against the
+// change); its result is recorded in the task.
+//
 // A failure is not necessarily a defect — a Go release may repack the struct —
 // but it does mean the layout moved, and the rule is that a layout move is
 // measured with the two-binary interleaved A/B on
@@ -47,7 +53,10 @@ func TestExpandLayoutUnchangedByStoredDir(t *testing.T) {
 		got  uintptr
 		want uintptr
 	}{
-		{"Sizeof(Expand)", unsafe.Sizeof(Expand{}), 696},
+		{"Sizeof(Expand)", unsafe.Sizeof(Expand{}), 760},
+		{"Offsetof(relIDsState)", unsafe.Offsetof(Expand{}.relIDsState), 752},
+		{"Offsetof(relIDs)", unsafe.Offsetof(Expand{}.relIDs), 728},
+		{"Offsetof(box)", unsafe.Offsetof(Expand{}.box), 696},
 		{"Offsetof(typed)", unsafe.Offsetof(Expand{}.typed), 688},
 		{"Offsetof(fwdSel)", unsafe.Offsetof(Expand{}.fwdSel), 608},
 		{"Offsetof(edgeUnread)", unsafe.Offsetof(Expand{}.edgeUnread), 571},
