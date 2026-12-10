@@ -277,19 +277,30 @@ func (g *Graph[N, W]) reclaimAbortedLife() int {
 // nothing either. It is reachable when a full sweep has already withdrawn this
 // transaction's own records, so a later writer recorded on the same node before
 // this withdrawal took the sweeper slot. The first pass therefore pins what it
-// saw ([lifePin]) and the second deletes only a pinned record; any other is left
-// for its own transaction's withdrawal (TestLifeWithdrawal_LaterAbortIsLeftToItsOwner).
+// saw ([lifePin], one byte per node) and the second deletes only a pinned
+// record; any other is left for its own transaction's withdrawal
+// (TestLifeWithdrawal_LaterAbortIsLeftToItsOwner).
 func (g *Graph[N, W]) reclaimAbortedLifeOf(ids []graph.NodeID) int {
 	if !slices.IsSorted(ids) {
 		slices.Sort(ids)
 	}
 	ids = slices.Compact(ids)
 	lw := lifeWithdrawal{markUnborn: g.markUnborn, sizeHint: len(ids)}
-	for _, id := range ids {
+	// pins[i] is what pass 1 saw aborted on ids[i] ([lifePin]). It is allocated
+	// at the first node with anything aborted, so a withdrawal that finds
+	// nothing allocates nothing.
+	var pins []lifePin
+	for i, id := range ids {
 		sh := g.nodeLifeShardFor(id)
 		sh.mu.RLock()
-		lw.planLocked(sh, id)
+		p := lw.planLocked(sh, id)
 		sh.mu.RUnlock()
+		if p != 0 {
+			if pins == nil {
+				pins = make([]lifePin, len(ids))
+			}
+			pins[i] = p
+		}
 	}
 	g.tombstoneAbortedBatch(lw.toTombstone)
 	for _, id := range lw.toRevive {
@@ -298,17 +309,21 @@ func (g *Graph[N, W]) reclaimAbortedLifeOf(ids []graph.NodeID) int {
 	if h := g.lifeWithdrawalHookForTest; h != nil {
 		h()
 	}
-	for _, p := range lw.pins {
-		sh := g.nodeLifeShardFor(p.id)
+	for i, p := range pins {
+		if p == 0 {
+			continue
+		}
+		id := ids[i]
+		sh := g.nodeLifeShardFor(id)
 		sh.mu.Lock()
-		lw.withdrawPinnedLocked(sh, p)
+		lw.withdrawPinnedLocked(sh, id, p)
 		sh.dropRecordsIfEmpty()
 		if len(sh.claim) == 0 {
 			sh.claim = nil
 		}
 		sh.mu.Unlock()
 		if h := g.lifeWithdrawnHookForTest; h != nil {
-			h(p.id)
+			h(id)
 		}
 	}
 	return g.finishLifeWithdrawal(&lw)
@@ -325,13 +340,12 @@ type lifeWithdrawal struct {
 	// neither recorded nor unborn (WAL v2 step 1, design risk 6). The lock order
 	// is life shard, then unbornMu, which is a leaf lock.
 	markUnborn  func(graph.NodeID)
-	pins        []lifePin
 	toTombstone []lifeTombstone
 	toRevive    []graph.NodeID
 	released    []LabelID
 	freed       int
 	// sizeHint is the number of nodes the withdrawal visits, or zero when it is
-	// not known in advance. pins, toTombstone and toRevive each take it as their
+	// not known in advance. toTombstone and toRevive each take it as their
 	// capacity on their first entry, so a withdrawal of a large write set
 	// allocates each list once rather than through repeated append growth,
 	// which for a large slice copies about four times its final size
@@ -340,23 +354,26 @@ type lifeWithdrawal struct {
 }
 
 // lifePin is what the first pass of [Graph.reclaimAbortedLifeOf] saw aborted on
-// one node: the seq of its aborted birth and death records, zero for none (a
-// recorded seq is never zero), and the commit record of its aborted existence
-// claim, nil for none. The second pass withdraws a record or claim only when it
-// still matches its pin.
-type lifePin struct {
-	id               graph.NodeID
-	bornSeq, diedSeq uint64
-	claim            *commitInfo
-}
+// one node: one bit each for an aborted birth record, death record and
+// existence claim, zero for nothing aborted. The second pass withdraws a pinned
+// record or claim while it still reads aborted.
+//
+// A bit is exact without the record's seq or the claim's commit record
+// (rmp #3371; storage audit FINDING 3901 on #3362) because an aborted record or
+// claim is terminal: every writer carrying a transaction refuses on it
+// ([writeCtx.conflicts]), reclamation never takes it (AbortedTS is above every
+// watermark), and the caller's sweeper slot excludes every other withdrawal. The
+// aborted record pass 1 pinned is therefore the one still in place at pass 2,
+// and a record pass 1 saw in flight carries no bit and is left to its owner.
+// One byte per node replaces a 32 B {id, seq, seq, claim} entry, which a large
+// rollback paid per node.
+type lifePin uint8
 
-// pin records p for the second pass.
-func (lw *lifeWithdrawal) pin(p lifePin) {
-	if lw.pins == nil && lw.sizeHint > 0 {
-		lw.pins = make([]lifePin, 0, lw.sizeHint)
-	}
-	lw.pins = append(lw.pins, p)
-}
+const (
+	pinBorn  lifePin = 1 << iota // the birth record read aborted
+	pinDied                      // the death record read aborted
+	pinClaim                     // the existence claim read aborted
+)
 
 // tombstone records that t's node must be left dead.
 func (lw *lifeWithdrawal) tombstone(t lifeTombstone) {
@@ -451,38 +468,38 @@ func abortedLifeTarget(born, died lifeStamp, bornAborted, diedAborted bool) (tar
 	return lifeUnchanged, false
 }
 
-// planLocked pins id's aborted birth and death records and aborted claim, and
-// records the bitmap flip withdrawing them owes, as [abortedLifeTarget] decides
-// it. It changes no record, and plans nothing for a node with nothing aborted.
-// The caller holds sh's lock.
-func (lw *lifeWithdrawal) planLocked(sh *nodeLifeShard, id graph.NodeID) {
-	p := lifePin{id: id}
+// planLocked returns the pin of id's aborted birth and death records and
+// aborted claim, and records the bitmap flip withdrawing them owes, as
+// [abortedLifeTarget] decides it. It changes no record; for a node with nothing
+// aborted it plans nothing and returns zero. The caller holds sh's lock.
+func (lw *lifeWithdrawal) planLocked(sh *nodeLifeShard, id graph.NodeID) lifePin {
+	var p lifePin
 	if c, ok := sh.claim[id]; ok && c.info != nil && c.at() == mvcc.AbortedTS {
-		p.claim = c.info
+		p |= pinClaim
 	}
 	born, died, bornAborted, diedAborted := abortedLifeRecords(sh, id)
 	if bornAborted {
-		p.bornSeq = born.seq
+		p |= pinBorn
 	}
 	if diedAborted {
-		p.diedSeq = died.seq
+		p |= pinDied
 	}
-	if p.claim == nil && !bornAborted && !diedAborted {
-		return
+	if p == 0 {
+		return 0
 	}
-	lw.pin(p)
 	switch target, unborn := abortedLifeTarget(born, died, bornAborted, diedAborted); target {
 	case lifeAlive:
 		lw.revive(id)
 	case lifeDead:
 		lw.tombstone(lifeTombstone{id: id, unborn: unborn})
 	}
+	return p
 }
 
 // withdrawPinnedLocked withdraws the aborted birth and death records and the
 // aborted existence claim p pinned, after [Graph.reclaimAbortedLifeOf] has
 // flipped the bitmap to the state [lifeWithdrawal.planLocked] planned for them.
-// A record or claim is withdrawn only while it still matches its pin and reads
+// A record or claim is withdrawn only while it is pinned and still reads
 // aborted; anything else on the node is another transaction's, left for its own
 // withdrawal. The caller holds sh's write lock.
 //
@@ -490,25 +507,25 @@ func (lw *lifeWithdrawal) planLocked(sh *nodeLifeShard, id graph.NodeID) {
 // before the birth record goes. An aborted existence claim
 // ([Graph.noteNodeClaim]) is dropped and changes nothing else: it recorded no
 // event.
-func (lw *lifeWithdrawal) withdrawPinnedLocked(sh *nodeLifeShard, p lifePin) {
-	if p.claim != nil {
-		if c, ok := sh.claim[p.id]; ok && c.info == p.claim && c.at() == mvcc.AbortedTS {
-			delete(sh.claim, p.id)
+func (lw *lifeWithdrawal) withdrawPinnedLocked(sh *nodeLifeShard, id graph.NodeID, p lifePin) {
+	if p&pinClaim != 0 {
+		if c, ok := sh.claim[id]; ok && c.info != nil && c.at() == mvcc.AbortedTS {
+			delete(sh.claim, id)
 			lw.freed++
 		}
 	}
-	born, hasBorn := sh.born[p.id]
-	died, hasDied := sh.died[p.id]
-	bornPinned := p.bornSeq != 0 && hasBorn && born.seq == p.bornSeq && born.at() == mvcc.AbortedTS
-	diedPinned := p.diedSeq != 0 && hasDied && died.seq == p.diedSeq && died.at() == mvcc.AbortedTS
+	born, hasBorn := sh.born[id]
+	died, hasDied := sh.died[id]
+	bornPinned := p&pinBorn != 0 && hasBorn && born.at() == mvcc.AbortedTS
+	diedPinned := p&pinDied != 0 && hasDied && died.at() == mvcc.AbortedTS
 	if target, unborn := abortedLifeTarget(born, died, bornPinned, diedPinned); target == lifeDead && unborn {
-		lw.markUnborn(p.id)
+		lw.markUnborn(id)
 	}
 	if bornPinned {
-		lw.withdrawRecordLocked(sh, true, p.id, born)
+		lw.withdrawRecordLocked(sh, true, id, born)
 	}
 	if diedPinned {
-		lw.withdrawRecordLocked(sh, false, p.id, died)
+		lw.withdrawRecordLocked(sh, false, id, died)
 	}
 }
 
