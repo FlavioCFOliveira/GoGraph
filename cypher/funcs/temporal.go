@@ -1034,7 +1034,7 @@ func fnDuration(args []expr.Value) (expr.Value, error) {
 		}
 		return d, nil
 	case expr.MapValue:
-		return durationFromMap(v), nil
+		return durationFromMap(v)
 	case expr.DurationValue:
 		return v, nil
 	default:
@@ -1043,52 +1043,68 @@ func fnDuration(args []expr.Value) (expr.Value, error) {
 }
 
 // durationFromMap builds a DurationValue from a component map. Recognised
-// keys (singular and plural):
+// keys:
 //
-//	years, months, weeks, days,
+//	years, quarters, months, weeks, days,
 //	hours, minutes, seconds, milliseconds, microseconds, nanoseconds.
 //
-// Fractional values are supported.
-//
-// Sequential extraction; each branch is uniform.
-func durationFromMap(m expr.MapValue) expr.Value {
+// Fractional values are supported; a NULL component counts as absent. A
+// component of any other non-numeric kind is a [TypeError], and a months,
+// days or seconds total outside the Int64 range is an ArithmeticOverflow
+// error.
+func durationFromMap(m expr.MapValue) (expr.Value, error) {
 	var (
 		months  float64
 		days    float64
 		seconds float64
 	)
-	if v, ok := m["years"]; ok {
-		months += floatFromValue(v) * 12
+	// The components in accumulation order, with the group each folds into
+	// and its scale to that group's unit.
+	components := [...]struct {
+		key   string
+		group int
+		scale float64
+	}{
+		{"years", durationGroupMonths, 12},
+		{"quarters", durationGroupMonths, 3},
+		{"months", durationGroupMonths, 1},
+		{"weeks", durationGroupDays, 7},
+		{"days", durationGroupDays, 1},
+		{"hours", durationGroupSeconds, 3600},
+		{"minutes", durationGroupSeconds, 60},
+		{"seconds", durationGroupSeconds, 1},
+		{"milliseconds", durationGroupSeconds, 1e-3},
+		{"microseconds", durationGroupSeconds, 1e-6},
+		{"nanoseconds", durationGroupSeconds, 1e-9},
 	}
-	if v, ok := m["months"]; ok {
-		months += floatFromValue(v)
-	}
-	if v, ok := m["weeks"]; ok {
-		days += floatFromValue(v) * 7
-	}
-	if v, ok := m["days"]; ok {
-		days += floatFromValue(v)
-	}
-	if v, ok := m["hours"]; ok {
-		seconds += floatFromValue(v) * 3600
-	}
-	if v, ok := m["minutes"]; ok {
-		seconds += floatFromValue(v) * 60
-	}
-	if v, ok := m["seconds"]; ok {
-		seconds += floatFromValue(v)
-	}
-	if v, ok := m["milliseconds"]; ok {
-		seconds += floatFromValue(v) * 1e-3
-	}
-	if v, ok := m["microseconds"]; ok {
-		seconds += floatFromValue(v) * 1e-6
-	}
-	if v, ok := m["nanoseconds"]; ok {
-		seconds += floatFromValue(v) * 1e-9
+	for _, c := range components {
+		v, ok := m[c.key]
+		if !ok || expr.IsNull(v) {
+			continue
+		}
+		var f float64
+		switch x := v.(type) {
+		case expr.IntegerValue:
+			f = float64(int64(x))
+		case expr.FloatValue:
+			f = float64(x)
+		default:
+			return nil, &TypeError{Function: "duration", ArgIndex: 0, Got: v.Kind(), Want: "Integer or Float for component " + c.key}
+		}
+		switch c.group {
+		case durationGroupMonths:
+			months += f * c.scale
+		case durationGroupDays:
+			days += f * c.scale
+		default:
+			seconds += f * c.scale
+		}
 	}
 	// Fold months and days into canonical form.
-	mInt := int64(months)
+	mInt, ok := durationFloatToInt64(months)
+	if !ok {
+		return nil, errDurationOverflow("months")
+	}
 	mFrac := months - float64(mInt)
 	// Fractional months → days approximation. openCypher's reference
 	// constant is the Gregorian average month — 365.2425 days / 12 =
@@ -1096,18 +1112,48 @@ func durationFromMap(m expr.MapValue) expr.Value {
 	// 30.4375 instead introduces a 40-second drift on the smallest
 	// fractional input (months: 0.75 → P22DT19H51M49.5S vs P22DT19H52M30S).
 	days += mFrac * 30.436875
-	dInt := int64(days)
+	dInt, ok := durationFloatToInt64(days)
+	if !ok {
+		return nil, errDurationOverflow("days")
+	}
 	dFrac := days - float64(dInt)
 	// Fractional days → seconds.
 	seconds += dFrac * 86400
-	sInt := int64(seconds)
+	sInt, ok := durationFloatToInt64(seconds)
+	if !ok {
+		return nil, errDurationOverflow("seconds")
+	}
 	sFrac := seconds - float64(sInt)
 	// math.Round defends against float64 precision drift — e.g.
 	// nanoseconds:1 produces sFrac ≈ 1e-9 whose product with 1e9 is
 	// 0.999999..., and a bare int32 cast would truncate the lone
 	// nanosecond away.
 	nanos := int32(math.Round(sFrac * 1_000_000_000))
-	return expr.NewDuration(mInt, dInt, sInt, nanos)
+	return expr.NewDuration(mInt, dInt, sInt, nanos), nil
+}
+
+// Component groups of a duration map: each group folds into one
+// DurationValue field before normalisation.
+const (
+	durationGroupMonths = iota
+	durationGroupDays
+	durationGroupSeconds
+)
+
+// durationFloatToInt64 truncates f toward zero and reports false when the
+// result is outside the Int64 range or f is NaN.
+func durationFloatToInt64(f float64) (int64, bool) {
+	const twoTo63 = 9223372036854775808.0
+	if !(f >= -twoTo63 && f < twoTo63) {
+		return 0, false
+	}
+	return int64(f), true
+}
+
+// errDurationOverflow returns the ArithmeticOverflow error for a duration
+// component total outside the Int64 range.
+func errDurationOverflow(component string) error {
+	return &expr.EvalError{Msg: "ArithmeticOverflow: duration(): " + component + " value is out of Int64 range"}
 }
 
 // fnDurationBetween computes the duration from t1 to t2 for any two
@@ -1639,18 +1685,5 @@ func intFromValue(v expr.Value) (int64, bool) {
 		return int64(float64(x)), true
 	default:
 		return 0, false
-	}
-}
-
-// floatFromValue coerces a numeric expr.Value to float64. Returns 0 for any
-// non-numeric kind.
-func floatFromValue(v expr.Value) float64 {
-	switch x := v.(type) {
-	case expr.IntegerValue:
-		return float64(int64(x))
-	case expr.FloatValue:
-		return float64(x)
-	default:
-		return 0
 	}
 }

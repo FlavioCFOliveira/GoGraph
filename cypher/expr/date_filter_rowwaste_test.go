@@ -101,18 +101,20 @@ func TestDurationMapArgument_NotFoldedWhenNotConstant(t *testing.T) {
 	for _, tc := range []struct {
 		name, fn string
 		folds    bool
+		wantErr  bool
 		e        ast.Expression
 	}{
-		{"variable value", "duration", true, call("duration", mapLit("months", &ast.Variable{Name: "x"}))},
-		{"map parameter holding a list", "duration", true, call("duration", &ast.Parameter{Name: "l"})},
-		{"date map form reads the clock", "date", true, call("date", mapLit("year", &ast.IntLiteral{Value: 2025}))},
-		{"registry is not the built-ins", "duration", false, call("duration", mapLit("months", &ast.IntLiteral{Value: 12}))},
+		{"variable value", "duration", true, false, call("duration", mapLit("months", &ast.Variable{Name: "x"}))},
+		// A list component is a TypeError (rmp #3349); the failing call is not folded either.
+		{"map parameter holding a list", "duration", true, true, call("duration", &ast.Parameter{Name: "l"})},
+		{"date map form reads the clock", "date", true, false, call("date", mapLit("year", &ast.IntLiteral{Value: 2025}))},
+		{"registry is not the built-ins", "duration", false, false, call("duration", mapLit("months", &ast.IntLiteral{Value: 12}))},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			host := &builtinHost{folds: tc.folds}
 			for range 50 {
-				if _, err := expr.Eval(tc.e, expr.RowContextOf(map[string]expr.Value{"x": expr.IntegerValue(1)}), params, host); err != nil {
-					t.Fatalf("Eval: %v", err)
+				if _, err := expr.Eval(tc.e, expr.RowContextOf(map[string]expr.Value{"x": expr.IntegerValue(1)}), params, host); (err != nil) != tc.wantErr {
+					t.Fatalf("Eval: error %v, want error %t", err, tc.wantErr)
 				}
 			}
 			if got := host.counter(tc.fn).Load(); got != 50 {
