@@ -70,6 +70,15 @@ func (op *Expand) resolveTypeIndex() {
 
 // selectFwdTyped narrows the forward cursor, just loaded with the source's whole
 // run, to the selection of the accepted types.
+//
+// # A selected slot needs no type test
+//
+// Every slot of the selection carries one of t.accept, which is exactly the set
+// of codes the admission mask accepts ([RelTypeMask.appendCodes]); the index
+// serves only the admission view's own column ([Expand.resolveTypeIndex]) and is
+// never built over an arc carrying a second type ([BuildRelTypeIndex]). So
+// [RelTypeAdmit.Fwd] answers true for every selected slot, and
+// [Expand.advanceFwdEdge] does not ask it (rmp #3354).
 func (op *Expand) selectFwdTyped() {
 	s, e := op.fwdStart, op.fwdEnd
 	if e-s <= typedMinRun {
@@ -83,7 +92,10 @@ func (op *Expand) selectFwdTyped() {
 }
 
 // selectRevTyped is [Expand.selectFwdTyped] for the reverse cursor, when the
-// index carries the reverse permutation.
+// index carries the reverse permutation. That permutation exists only when the
+// column resolves every reverse slot to exactly one type, so
+// [RelTypeAdmit.Rev] would answer (true, true) for every selected slot and
+// [Expand.advanceRevEdge] does not ask it (rmp #3354).
 func (op *Expand) selectRevTyped() {
 	t := op.typed
 	if t.idx.revPerm == nil {

@@ -1073,14 +1073,16 @@ func (op *Expand) advanceFwdEdge() (src, edge, dst int64, st edgeStatus) {
 		return 0, 0, 0, edgeNone
 	}
 	pos := op.fwdStart
+	op.fwdStart++
+	// A slot reached through a type selection is of an accepted type by
+	// construction, so only a slot the cursor reaches directly is type-tested
+	// (rmp #3354); see [Expand.selectFwdTyped] for why the test cannot fail there.
 	if op.fwdSel != nil {
 		pos = op.fwdSelBase + uint64(op.fwdSel[pos])
-	}
-	d := op.fwdEdges[pos]
-	op.fwdStart++
-	if !op.passesFilter(pos) {
+	} else if !op.passesFilter(pos) {
 		return 0, 0, 0, edgeSkip // filtered out; caller retries
 	}
+	d := op.fwdEdges[pos]
 	edgeID := op.emittedEdgeID(op.fwdHandles, pos)
 	if !op.passesRelMorphism(edgeID) {
 		return 0, 0, 0, edgeSkip // cyphermorphism: duplicate edge; caller retries
@@ -1128,7 +1130,8 @@ func (op *Expand) advanceRevEdge() (src, edge, dst int64, st edgeStatus) {
 		return 0, 0, 0, edgeNone
 	}
 	pos := op.revStart
-	if op.revSel != nil {
+	selected := op.revSel != nil
+	if selected {
 		pos = op.revSelBase + uint64(op.revSel[pos])
 	}
 	d := op.revEdges[pos]
@@ -1150,7 +1153,10 @@ func (op *Expand) advanceRevEdge() (src, edge, dst int64, st edgeStatus) {
 	// (dst → src), found by scanning dst's outgoing range in the forward
 	// CSR. The scan is O(deg(dst)) per reverse edge; acceptable for typical
 	// graphs where in-degree and out-degree are bounded.
-	if op.edgeType != "" {
+	//
+	// A slot reached through a type selection is of an accepted type by
+	// construction and is not re-tested (rmp #3354); see [Expand.selectRevTyped].
+	if !selected && op.edgeType != "" {
 		if !op.reverseEdgePassesFilter(uint64(d), uint64(op.srcID), pos) {
 			return 0, 0, 0, edgeSkip // filtered out; caller retries
 		}

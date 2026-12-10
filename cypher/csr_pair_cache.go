@@ -1222,9 +1222,11 @@ func statementPairAndColumn(
 // The column says what each arc IS; the MASK says what this pattern accepts, and
 // it is derived from the graph's label registry, which a preceding clause of the
 // same statement may have extended. Resolving it here, beside the adjacency,
-// keeps the two describing the same instant. It costs one registry lookup per
-// named type and — because [exec.RelTypeAdmit] is a value — no allocation at all
-// for any schema whose LabelIDs stay below 64.
+// keeps the two describing the same instant. That is needed only while some name
+// is not interned yet: when every name already resolves at build time the list
+// is final, and every Init reuses it (rmp #3354). Because [exec.RelTypeAdmit] is
+// a value, such an Init allocates nothing for any schema whose LabelIDs stay
+// below 64.
 func expandAdjacencySource(
 	bopts *buildOpts, g *lpg.ReadView[string, float64], relTypes []string,
 ) exec.AdjacencySource {
@@ -1232,6 +1234,18 @@ func expandAdjacencySource(
 		return func() (exec.CSRAdjacency, exec.CSRAdjacency, exec.RelTypeAdmit) {
 			fwd, rev := statementPair(bopts, g)
 			return fwd, rev, exec.RelTypeAdmit{}
+		}
+	}
+	if codes := relTypeCodesFor(g, relTypes); len(codes) == len(relTypes) && g.Registry() != nil {
+		// Every name is already interned, so the list is final: a LabelRegistry
+		// only ever adds names, each under a stable LabelID, and a graph keeps one
+		// registry for its life. Resolving it again on every Init — once per outer
+		// row under Apply — cost a slice allocation and a registry lookup per name
+		// each time (4.1 % of the Q079 shape, rmp #3354). The shared slice is only
+		// read by Admit.
+		return func() (exec.CSRAdjacency, exec.CSRAdjacency, exec.RelTypeAdmit) {
+			fwd, rev, col := statementPairAndColumn(bopts, g)
+			return fwd, rev, col.Admit(codes)
 		}
 	}
 	return func() (exec.CSRAdjacency, exec.CSRAdjacency, exec.RelTypeAdmit) {
