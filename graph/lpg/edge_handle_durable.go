@@ -521,8 +521,48 @@ func (g *Graph[N, W]) EdgePropertyByHandleIDAsOf(srcID, dstID graph.NodeID, hand
 	if slot < 0 || v.Neighbours[slot] != dstID || slot >= pv.lenOrZero() {
 		return PropertyValue{}, false
 	}
-	if pv.f != nil {
-		return pv.f.get(pid, slot)
+	if f := pv.f; f != nil {
+		// The frozen form of the dense-column fast path below (rmp #3372): a
+		// dense, unpacked column of a scalar or boxed kind is read straight
+		// from the directory, its validity word and its value cell. The
+		// get -> locate -> cellValue chain is not inlined and made the read
+		// 2-7 ns slower than the write form's fast path (rmp #3361). Every
+		// other shape takes [edgePropFrozen.locate] and
+		// [edgePropFrozen.cellValue], exactly as [edgePropFrozen.get] does.
+		// slot < length was checked above.
+		w := f.words
+		length := int(w[0] >> 32)
+		for i := range int(uint32(w[0])) {
+			j := 1 + frozenDirWords*i
+			d0 := w[j]
+			if PropertyKeyID(uint32(d0)) != pid {
+				continue
+			}
+			if flags := uint8(d0 >> 40); flags&(frozenSparse|frozenPacked) == 0 {
+				off := int(uint32(w[j+2]))
+				if flags&frozenHasValid != 0 {
+					if w[off+slot>>6]&(1<<(uint(slot)&63)) == 0 {
+						continue
+					}
+					off += words(length)
+				}
+				switch PropertyKind(d0 >> 32) {
+				case PropInt64:
+					return Int64Value(int64(w[off+slot])), true
+				case PropFloat64:
+					return Float64Value(math.Float64frombits(w[off+slot])), true
+				case PropString:
+					return StringValue(f.str(off, slot)), true
+				case PropBool, dateKind: // bit-packed and half-word cells: locate below
+				default: // a boxed kind: the cell is in the boxed tail
+					return (*f.boxed)[int(w[j+2]>>32)+slot], true
+				}
+			}
+			if c, ok := f.locate(i, slot, length); ok {
+				return f.cellValue(&c), true
+			}
+		}
+		return PropertyValue{}, false
 	}
 	b := pv.h
 	var tmp edgePropColumn
