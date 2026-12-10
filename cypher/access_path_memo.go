@@ -58,6 +58,11 @@ const accessPathMemoMaxEntries = 256
 type accessPathMemo struct {
 	m       sync.Map // *ir.Selection -> *uncoveredVerdict
 	entries atomic.Int64
+	// counting enables hits, hashSeekHits and hashSeekWalks. They exist only so a
+	// test can prove the memo is consulted, so production never writes them (rmp
+	// #3363). Set from [Engine.countMemoHitsForTest] before the entry is
+	// published, never written after.
+	counting bool
 	// hits counts the builder walks the memo answered, so a test can prove it is
 	// consulted rather than merely populated.
 	hits atomic.Int64
@@ -133,16 +138,22 @@ func (b *buildOpts) coveringHashIndexes(idxMgr *index.Manager, label, propKey st
 		//nolint:forcetypeassert // the memo is unexported and stores only *hashSeekCandidates
 		vd := v.(*hashSeekCandidates)
 		if vd.mgr == idxMgr && vd.epoch == epoch {
-			memo.hashSeekHits.Add(1)
+			if memo.counting {
+				memo.hashSeekHits.Add(1)
+			}
 			return vd.subs
 		}
-		memo.hashSeekWalks.Add(1)
+		if memo.counting {
+			memo.hashSeekWalks.Add(1)
+		}
 		vd = &hashSeekCandidates{mgr: idxMgr, epoch: epoch, subs: walkCoveringHashIndexes(idxMgr, label, propKey)}
 		// Replacing a list of an older epoch does not grow the table.
 		memo.hashSeek.Store(key, vd)
 		return vd.subs
 	}
-	memo.hashSeekWalks.Add(1)
+	if memo.counting {
+		memo.hashSeekWalks.Add(1)
+	}
 	subs := walkCoveringHashIndexes(idxMgr, label, propKey)
 	if memo.hashSeekEntries.Load() < accessPathMemoMaxEntries {
 		vd := &hashSeekCandidates{mgr: idxMgr, epoch: epoch, subs: subs}
@@ -202,7 +213,7 @@ func (b *buildOpts) selectionUncovered(sel *ir.Selection, idxMgr *index.Manager)
 		//nolint:forcetypeassert // the memo is unexported and stores only *uncoveredVerdict
 		vd := v.(*uncoveredVerdict)
 		if vd.mgr == idxMgr && vd.epoch == epoch {
-			if vd.uncovered {
+			if vd.uncovered && memo.counting {
 				memo.hits.Add(1)
 			}
 			return vd.uncovered

@@ -200,6 +200,7 @@ func pointLookupEngine(t *testing.T) (e, ddl *Engine) {
 	t.Helper()
 	g := lpg.New[string, float64](adjlist.Config{})
 	e = NewEngine(g)
+	e.countMemoHitsForTest = true // the memo hit counters are off in production (rmp #3363)
 	ddl = NewEngine(g)
 	runWrite(t, e, `UNWIND range(0, 99) AS i CREATE (:Contract {contractId: 'c' + toString(i), object: 'o' + toString(i), price: toFloat(i), year: 2012 + i % 3})`)
 	for i := 0; i < 4; i++ {
@@ -319,7 +320,7 @@ func TestProjRowBinder_ReusesFusedProgramAcrossExecutions(t *testing.T) {
 	useA := map[string]*nodeScalarUse{"r": fusionUse([]string{"a"}, nil)}
 	useB := map[string]*nodeScalarUse{"r": fusionUse([]string{"b"}, nil)}
 	site := new(int) // stands in for the projection's first item
-	bopts := &buildOpts{layoutMemo: &layoutMemo{}}
+	bopts := &buildOpts{layoutMemo: &layoutMemo{counting: true}}
 	build := func() *bindProgram {
 		t.Helper()
 		items := []fusableProjItem{{idx: 0, use: useA}, {idx: 1, use: useB}}

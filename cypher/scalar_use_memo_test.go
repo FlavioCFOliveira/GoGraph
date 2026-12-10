@@ -103,6 +103,7 @@ func TestNodeScalarUseMemoIsConsulted(t *testing.T) {
 	for _, q := range memoQueries {
 		t.Run(q, func(t *testing.T) {
 			e := NewEngine(g)
+			e.countMemoHitsForTest = true // the memo hit counters are off in production (rmp #3363)
 
 			// First execution: cold. Every analysed expression is a miss.
 			drainRows(t, e, q)
@@ -238,6 +239,7 @@ func TestNodeScalarUseMemoIsBoundedForSynthesisedPredicates(t *testing.T) {
 	// label Selection into the mirror Expand, so the analyser would never see it;
 	// it is held off to keep the synthesis this test bounds.
 	e := NewEngineWithOptions(g, EngineOptions{DisableExpandLabelPush: true})
+	e.countMemoHitsForTest = true // the memo hit counters are off in production (rmp #3363)
 	const q = `MATCH (a:Hub)<-[:R]-(b:Leaf) RETURN a.tag AS at, b.i AS bi`
 
 	// Deliberately MORE executions than the ceiling allows entries. That is what

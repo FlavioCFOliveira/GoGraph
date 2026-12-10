@@ -60,11 +60,16 @@ type layoutMemo struct {
 	entries       atomic.Int64
 	progEntries   atomic.Int64
 	fusionEntries atomic.Int64
-	// fusionHits lets a test prove the fusion decision is consulted.
+	// counting enables the five counters below. They exist only so a test can
+	// prove the memo is consulted, so production never writes them: a shared
+	// atomic add on every execution of a cached plan is a cross-core cache-line
+	// write (rmp #3363). Set from [Engine.countMemoHitsForTest] before the entry
+	// is published, never written after.
+	counting bool
+	// fusionHits counts the fusion decisions answered from the memo.
 	fusionHits atomic.Int64
-
-	// hits and misses let a test prove the memo is consulted; progHits and
-	// progMisses do the same for programs.
+	// hits and misses count the layout lookups the memo answered and those it
+	// did not; progHits and progMisses do the same for programs.
 	hits, misses         atomic.Int64
 	progHits, progMisses atomic.Int64
 
@@ -155,13 +160,19 @@ func (lm *layoutMemo) rowSchemaAt(m *sync.Map, key any, schema map[string]int) r
 		//nolint:forcetypeassert // the layout memo is unexported and only ever stores *rowSchema
 		rs := v.(*rowSchema)
 		if sameLayout(rs.cols, schema) {
-			lm.hits.Add(1)
+			if lm.counting {
+				lm.hits.Add(1)
+			}
 			return *rs
 		}
-		lm.misses.Add(1)
+		if lm.counting {
+			lm.misses.Add(1)
+		}
 		return newRowSchema(copySchema(schema))
 	}
-	lm.misses.Add(1)
+	if lm.counting {
+		lm.misses.Add(1)
+	}
 	rs := newRowSchema(copySchema(schema))
 	if lm.entries.Load() >= layoutMemoMaxEntries {
 		return rs

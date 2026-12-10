@@ -756,11 +756,15 @@ func (p *rowBindPlan) resolveSlow() *bindProgram {
 	}
 	if memo != nil {
 		if prog := memo.program(p.key); prog != nil && prog.reusableFor(p) {
-			memo.progHits.Add(1)
+			if memo.counting {
+				memo.progHits.Add(1)
+			}
 			p.prog.Store(prog)
 			return prog
 		}
-		memo.progMisses.Add(1)
+		if memo.counting {
+			memo.progMisses.Add(1)
+		}
 	}
 	prog := p.resolve()
 	if memo != nil {

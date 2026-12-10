@@ -28,6 +28,7 @@ import (
 func hopEngine(t *testing.T) *Engine {
 	t.Helper()
 	e := NewEngine(lpg.New[string, float64](adjlist.Config{}))
+	e.countMemoHitsForTest = true // the memo hit counters are off in production (rmp #3363)
 	runWrite(t, e, `UNWIND range(0, 11) AS i CREATE (:P {key: 'k' + toString(i), n: i})`)
 	runWrite(t, e, `CREATE CONSTRAINT bc_p_key FOR (n:P) REQUIRE n.key IS UNIQUE`)
 	runWrite(t, e, `MATCH (a:P), (b:P) WHERE b.n = (a.n + 1) % 12 CREATE (a)-[:KNOWS {w: a.n}]->(b)`)

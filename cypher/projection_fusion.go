@@ -584,7 +584,9 @@ func (b *buildOpts) fusionUnion(siteKey any, items []fusableProjItem) (map[strin
 		//nolint:forcetypeassert // the fusion map is unexported and only ever stores *fusionUnionEntry
 		e := v.(*fusionUnionEntry)
 		if e.matches(items) {
-			lm.fusionHits.Add(1)
+			if lm.counting {
+				lm.fusionHits.Add(1)
+			}
 			return e.union, e.ok
 		}
 	}

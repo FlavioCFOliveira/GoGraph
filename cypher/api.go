@@ -1804,6 +1804,11 @@ type Engine struct {
 	// (rmp #3348). Written only by the in-package differential tests, before
 	// the engine is shared.
 	disableBoundExprForTest bool
+	// countMemoHitsForTest makes the plan-cache entries this engine creates count
+	// their memo hits and misses (rmp #3363), so a test can prove a memo is
+	// consulted. Production leaves it false and the counters are never written.
+	// Written only by in-package tests, before the engine is shared.
+	countMemoHitsForTest bool
 
 	// forceColumnarChainDeclineForTest makes all three columnar read-chain
 	// recognisers — the two shipping ones and [tryBuildColumnarAggSource] (#2655) —
@@ -6383,9 +6388,13 @@ type nodeScalarUseMemo struct {
 
 	// hits and misses exist so a test can prove the memo is CONSULTED rather than
 	// merely present — a memo that is populated but never read is invisible to a
-	// result-identical differential test.
-	hits   atomic.Int64
-	misses atomic.Int64
+	// result-identical differential test. They count only when counting is set,
+	// so production never writes them (rmp #3363); counting is set from
+	// [Engine.countMemoHitsForTest] before the entry is published, never written
+	// after.
+	counting bool
+	hits     atomic.Int64
+	misses   atomic.Int64
 
 	// refs memoises [nodeRefsUse] per expression (rmp #3326), under the same
 	// ceiling as m, counted by refsEntries. ast.Expression -> *nodeRefsAnalysis.
@@ -6495,12 +6504,16 @@ func (m *nodeScalarUseMemo) get(x ast.Expression) (map[string]*nodeScalarUse, bo
 		return analyseNodeScalarUse(x)
 	}
 	if v, ok := m.m.Load(x); ok {
-		m.hits.Add(1)
+		if m.counting {
+			m.hits.Add(1)
+		}
 		//nolint:forcetypeassert // the analysis cache is unexported and only ever stores *nodeScalarAnalysis
 		a := v.(*nodeScalarAnalysis)
 		return a.uses, a.bailout
 	}
-	m.misses.Add(1)
+	if m.counting {
+		m.misses.Add(1)
+	}
 	uses, bailout := analyseNodeScalarUse(x)
 	if m.entries.Load() >= scalarUseMemoMaxEntries {
 		// Ceiling reached: answer from the live analysis and store nothing. This is
@@ -6758,6 +6771,12 @@ func (e *Engine) compilePlanCacheEntryContext(ctx context.Context, query string)
 		containsWrite:    ir.ContainsWrite(plan),
 		inTx:             ir.FindInTransactions(plan),
 		literalSensitive: literalSensitive,
+	}
+	if e.countMemoHitsForTest {
+		entry.scalarUse.counting = true
+		entry.countVarRewrite.counting = true
+		entry.layouts.counting = true
+		entry.accessPaths.counting = true
 	}
 	actual, _ := e.cache.loadOrStoreAt(query, entry, gen)
 	return actual, nil
