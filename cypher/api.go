@@ -22130,9 +22130,9 @@ func newRowPredicate(predExpr ast.Expression, schema map[string]int, g *lpg.Read
 // CIP2016-06-14 and the openCypher TCK).
 // Beyond the bare comparison it also accepts a CONJUNCTION of accepted shapes, a
 // LABEL test and an IN over a scalar literal list — see
-// [parseTypedConjunction], [makeColumnarLabelPredicate] and
-// [makeColumnarInPredicate] (#2186). Each of those recurses through this function
-// (via the col0 resolver) so the accepted-shape set stays a single definition.
+// [parseTypedConjunction] and [typedPred.evalChunk] (#2186). Every conjunct is
+// parsed by [parseTypedPredicate] (via the col0 resolver), so the accepted-shape
+// set stays a single definition.
 func buildColumnarPredicate(predExpr ast.Expression, schema map[string]int, g *lpg.ReadView[string, float64], params map[string]expr.Value, reg expr.FunctionRegistry, bopts *buildOpts) (exec.ChunkPredicate, bool) {
 	return buildColumnarPredicateAt(predExpr, schema, g, params, reg, bopts, false)
 }
@@ -22215,6 +22215,10 @@ type typedPred struct {
 	// leaf is the leaf's entry in its row evaluator's [typedScratch]; set by
 	// [typedPred.bindWalk] for the leaves that read a property.
 	leaf int
+	// rgrp and rkey are the leaf's receiver group and key within it in its
+	// evaluator's [propRowReads]; set by [typedPred.bindReads] for the leaves
+	// that read a property (rmp #3351).
+	rgrp, rkey int
 }
 
 // parseTypedPredicate parses predExpr into the typed grammar described on
@@ -22401,21 +22405,161 @@ func parseTypedConjunction(
 	return typedPred{kind: typedPredAnd, kids: kids}, true
 }
 
-// chunkPredicate builds tp's [exec.ChunkPredicate] over g.
+// chunkPredicate builds tp's [exec.ChunkPredicate] over g. Its property reads
+// resolve each receiver node's bag once per row ([propRowReads], rmp #3351);
+// the state is lent to one caller at a time, and a concurrent caller reads each
+// leaf directly.
 func (tp *typedPred) chunkPredicate(g *lpg.ReadView[string, float64]) exec.ChunkPredicate {
+	var specs []readGroupSpec
+	tp.bindReads(&specs)
+	if len(specs) == 0 {
+		return func(src *exec.Chunk, row int) (keep, decided bool) {
+			return tp.evalChunk(src, row, g, nil)
+		}
+	}
+	box := newPropRowReadsBox(specs)
+	return func(src *exec.Chunk, row int) (keep, decided bool) {
+		r := box.take()
+		keep, decided = tp.evalChunk(src, row, g, r)
+		box.give(r)
+		return keep, decided
+	}
+}
+
+// bindReads numbers every property-reading leaf of tp into the group of its
+// receiver column, appending a group per new column and a key per new key of a
+// group to specs, and sets the leaf's rgrp and rkey (rmp #3351). Two leaves
+// reading the same key of the same receiver share one entry.
+func (tp *typedPred) bindReads(specs *[]readGroupSpec) {
+	switch tp.kind {
+	case typedPredAnd:
+		for i := range tp.kids {
+			tp.kids[i].bindReads(specs)
+		}
+		return
+	case typedPredLabel:
+		return
+	}
+	gi := slices.IndexFunc(*specs, func(s readGroupSpec) bool { return s.col == tp.col })
+	if gi < 0 {
+		gi = len(*specs)
+		*specs = append(*specs, readGroupSpec{col: tp.col})
+	}
+	s := &(*specs)[gi]
+	ki := slices.Index(s.keys, tp.prop)
+	if ki < 0 {
+		ki = len(s.keys)
+		s.keys = append(s.keys, tp.prop)
+	}
+	tp.rgrp, tp.rkey = gi, ki
+}
+
+// readChunkScalar returns what [lpg.ReadView.NodePropertyScalarByID] returns
+// for the leaf's key of node id: through the evaluator's per-row reads when r
+// is held, directly otherwise.
+func (tp *typedPred) readChunkScalar(g *lpg.ReadView[string, float64], id graph.NodeID, r *propRowReads) (lpg.PropertyScalar, bool) {
+	if r == nil {
+		return g.NodePropertyScalarByID(id, tp.prop)
+	}
+	return r.read(g, tp.rgrp, tp.rkey, id)
+}
+
+// evalChunk decides tp for row of src: keep and decided as an
+// [exec.ChunkPredicate] returns them. r is the evaluator's per-row read state,
+// or nil when another goroutine holds it.
+//
+// A conjunction is folded as [makeColumnarConjunctionPredicate] folds its
+// leaves: a decided drop from any leaf decides it FALSE-or-NULL; all leaves
+// decided TRUE decide it TRUE; anything else is undecided.
+//
+// Every leaf reads the raw NodeID from chunk column tp.col (0 for a single-node
+// scan; the dstID/srcID column for a traversal, #2106) and reports a cell that
+// is not a valid int64 NodeID undecided, so the boxed path — where the receiver
+// may be a non-node value that openCypher maps to NULL — decides it
+// byte-identically.
+//
+//   - A label test `node:A:B` (#2186) is a roaring-bitmap membership test per
+//     label on the raw NodeID ([lpg.Graph.HasNodeLabelByID]), which allocates
+//     nothing and never materialises the node's label slice. It is decided for
+//     every valid NodeID: a node either carries every named label or it does
+//     not, and a label never interned is a definite absent.
+//   - A comparison `node.prop op const` reads the stored property unboxed (rmp
+//     #3149: a boxed PropertyValue heap-allocates every int64/float64 decoded
+//     from the node's property stream) and compares it to the pre-evaluated
+//     constant only when both share the same primitive kind
+//     ([compareStoredScalar]); otherwise it is undecided and the filter falls
+//     back to the boxed predicate. An absent property is a NULL comparison: a
+//     decided drop, for every operator. See [buildColumnarPredicate].
+//   - `node.prop IN [..]` over scalar constants (#2186) is decided exactly as a
+//     chain of `=` comparisons: TRUE if any element compares equal; otherwise
+//     NULL if any element comparison is NULL; otherwise FALSE. Under a WHERE,
+//     NULL and FALSE both drop the row, so "no element decided equal, and every
+//     element comparison decided" is a decided drop, and an undecided element
+//     comparison (a kind mismatch the unboxed path will not resolve) leaves the
+//     whole test undecided. The property is read once for all the elements.
+func (tp *typedPred) evalChunk(src *exec.Chunk, row int, g *lpg.ReadView[string, float64], r *propRowReads) (keep, decided bool) {
+	if tp.kind == typedPredAnd {
+		allDecided := true
+		for i := range tp.kids {
+			k, d := tp.kids[i].evalChunk(src, row, g, r)
+			if !d {
+				allDecided = false
+				continue
+			}
+			if !k {
+				return false, true // this conjunct is not TRUE → the AND is not TRUE
+			}
+		}
+		if !allDecided {
+			return false, false // no decided drop, but not every conjunct is known
+		}
+		return true, true // every conjunct decided TRUE
+	}
+	nodeCol := tp.col
+	if nodeCol < 0 || nodeCol >= src.NumCols() || !src.IsInt64Column(nodeCol) {
+		return false, false
+	}
+	id64, valid := src.Int64(nodeCol, row)
+	if !valid {
+		return false, false
+	}
+	id := graph.NodeID(id64)
 	switch tp.kind {
 	case typedPredLabel:
-		return makeColumnarLabelPredicate(tp.labels, tp.col, g)
-	case typedPredIn:
-		return makeColumnarInPredicate(tp.prop, tp.vals, tp.col, g)
-	case typedPredAnd:
-		leaves := make([]exec.ChunkPredicate, len(tp.kids))
-		for i := range tp.kids {
-			leaves[i] = tp.kids[i].chunkPredicate(g)
+		for _, name := range tp.labels {
+			if !g.HasNodeLabelByID(id, name) {
+				return false, true
+			}
 		}
-		return makeColumnarConjunctionPredicate(leaves)
+		return true, true
+	case typedPredIn:
+		pv, present := tp.readChunkScalar(g, id, r)
+		if !present {
+			return false, true // NULL IN [non-empty list] is NULL → drop
+		}
+		allDecided := true
+		for _, c := range tp.vals {
+			k, d := compareStoredScalar("=", pv, c)
+			if !d {
+				allDecided = false
+				continue
+			}
+			if k {
+				return true, true // some element compares equal → IN is TRUE
+			}
+		}
+		if !allDecided {
+			return false, false
+		}
+		return false, true // every element decided not-equal → FALSE or NULL → drop
 	default: // typedPredCompare
-		return makeColumnarComparePredicate(tp.op, tp.prop, tp.cv, tp.col, g)
+		pv, present := tp.readChunkScalar(g, id, r)
+		if !present {
+			// Absent property → NULL comparison → row dropped (three-valued logic),
+			// for every comparison operator.
+			return false, true
+		}
+		return compareStoredScalar(tp.op, pv, tp.cv)
 	}
 }
 
@@ -22487,10 +22631,10 @@ func newRowTypedPredicate(predExpr ast.Expression, bp *rowBindPlan, params map[s
 	}
 	rp := &rowTypedPredicate{tp: tp, bp: bp, params: params, reg: reg}
 	if len(keys) != 0 {
+		var specs []readGroupSpec
+		rp.tp.bindReads(&specs)
+		rp.own.reads = newPropRowReads(specs)
 		rp.own.leaves = make([]typedLeafScratch, len(keys))
-		for i, k := range keys {
-			rp.own.leaves[i].kh.init(k)
-		}
 		rp.idle.Store(&rp.own)
 	}
 	return rp, true
@@ -22542,6 +22686,9 @@ func (rp *rowTypedPredicate) eval(row exec.Row) (v expr.Value, decided bool) {
 	// The per-row state goes to one caller at a time; a concurrent caller
 	// evaluates without it, which yields the same verdict.
 	sc := rp.idle.Swap(nil)
+	if sc != nil {
+		sc.reads.nextRow()
+	}
 	verdict := rp.tp.evalRow(row, rp.bp.resolved(), rp, sc)
 	if sc != nil {
 		rp.idle.Store(sc)
@@ -22558,13 +22705,13 @@ func (rp *rowTypedPredicate) eval(row exec.Row) (v expr.Value, decided bool) {
 }
 
 // readScalar returns what [lpg.ReadView.NodePropertyScalarByID] returns for the
-// leaf's key of node id: through the leaf's position memo when the scratch is
-// held (rmp #3346), directly otherwise.
+// leaf's key of node id: through the evaluator's per-row reads when the scratch
+// is held (rmp #3346, #3351), directly otherwise.
 func (tp *typedPred) readScalar(g *lpg.ReadView[string, float64], id graph.NodeID, sc *typedScratch) (lpg.PropertyScalar, bool) {
 	if sc == nil {
 		return g.NodePropertyScalarByID(id, tp.prop)
 	}
-	return sc.leaves[tp.leaf].kh.read(g, id)
+	return sc.reads.read(g, tp.rgrp, tp.rkey, id)
 }
 
 // evalRow is the per-node evaluation behind [rowTypedPredicate.eval]. sc is the
@@ -22759,76 +22906,6 @@ func chainRowPredicates(preds []func(exec.Row) (expr.Value, error)) func(exec.Ro
 	}
 }
 
-// makeColumnarLabelPredicate returns the [exec.ChunkPredicate] for a conjunctive
-// label test `node:A:B` whose receiver's raw NodeID sits in chunk column nodeCol
-// (#2186). Each label is a roaring-bitmap membership test on the raw NodeID
-// ([lpg.Graph.HasNodeLabelByID]), which allocates nothing and never materialises the
-// node's label slice.
-//
-// It is decided for every row whose cell is a valid int64 NodeID: a node either
-// carries every named label or it does not, and a label never interned is a definite
-// absent. A cell that is not a valid int64 NodeID is reported undecided, so the
-// boxed path — where the receiver may be a non-node value that openCypher maps to
-// NULL — decides it byte-identically.
-func makeColumnarLabelPredicate(labels []string, nodeCol int, g *lpg.ReadView[string, float64]) exec.ChunkPredicate {
-	// Copy so a later mutation of the AST slice cannot change the built predicate.
-	want := make([]string, len(labels))
-	copy(want, labels)
-	return func(src *exec.Chunk, row int) (keep, decided bool) {
-		if nodeCol < 0 || nodeCol >= src.NumCols() || !src.IsInt64Column(nodeCol) {
-			return false, false
-		}
-		id64, valid := src.Int64(nodeCol, row)
-		if !valid {
-			return false, false
-		}
-		id := graph.NodeID(id64)
-		for _, name := range want {
-			if !g.HasNodeLabelByID(id, name) {
-				return false, true
-			}
-		}
-		return true, true
-	}
-}
-
-// makeColumnarInPredicate returns the [exec.ChunkPredicate] for `node.prop IN [..]`
-// over a list of scalar literal constants whose receiver's raw NodeID sits in chunk
-// column nodeCol (#2186).
-//
-// It is built from the SAME per-element comparison the `=` fast path uses
-// ([makeColumnarComparePredicate] with "="), so membership is decided exactly as a
-// chain of equalities would be. That matters for the three-valued rule openCypher
-// gives IN: TRUE if any element compares equal; otherwise NULL if any element
-// comparison is NULL; otherwise FALSE. Under a WHERE, NULL and FALSE both drop the
-// row, so "no element decided equal, and every element comparison was decided" is a
-// decided drop — and if any element comparison was UNDECIDED (a kind mismatch the
-// unboxed path will not resolve), the whole test is undecided and the boxed predicate
-// decides the row.
-func makeColumnarInPredicate(propName string, vals []expr.Value, nodeCol int, g *lpg.ReadView[string, float64]) exec.ChunkPredicate {
-	eqs := make([]exec.ChunkPredicate, len(vals))
-	for i, v := range vals {
-		eqs[i] = makeColumnarComparePredicate("=", propName, v, nodeCol, g)
-	}
-	return func(src *exec.Chunk, row int) (keep, decided bool) {
-		allDecided := true
-		for _, eq := range eqs {
-			k, d := eq(src, row)
-			if !d {
-				allDecided = false
-				continue
-			}
-			if k {
-				return true, true // some element compares equal → IN is TRUE
-			}
-		}
-		if !allDecided {
-			return false, false
-		}
-		return false, true // every element decided not-equal → FALSE or NULL → drop
-	}
-}
-
 // columnarConstList reports whether e is a list literal every element of which is a
 // plain scalar constant [columnarConstValue] accepts, returning those values. An
 // empty list is rejected: `x IN []` is always FALSE and is not worth a predicate.
@@ -22917,44 +22994,13 @@ func columnarConstValue(e ast.Expression, params map[string]expr.Value, reg expr
 	return nil, false
 }
 
-// makeColumnarComparePredicate builds the per-row [exec.ChunkPredicate] for
-// `node.prop op const`. It reads the raw NodeID from chunk column nodeCol (0 for a
-// single-node scan; the dstID/srcID column for a traversal, #2106), reads the
-// stored property, and compares it to the pre-evaluated constant only when both
-// share the same primitive kind — otherwise it reports undecided (the filter falls
-// back to the boxed predicate). See [buildColumnarPredicate] for the semantics.
-func makeColumnarComparePredicate(op, propName string, cv expr.Value, nodeCol int, g *lpg.ReadView[string, float64]) exec.ChunkPredicate {
-	// The key's position memo (rmp #3346): one per leaf, lent to one caller at
-	// a time.
-	kh := newKeyHintBox(propName)
-	return func(src *exec.Chunk, row int) (keep, decided bool) {
-		if nodeCol < 0 || nodeCol >= src.NumCols() || !src.IsInt64Column(nodeCol) {
-			return false, false
-		}
-		id64, valid := src.Int64(nodeCol, row)
-		if !valid {
-			return false, false
-		}
-		// The unboxed read (rmp #3149): a boxed PropertyValue heap-allocates every
-		// int64/float64 decoded from the node's property stream. It goes through
-		// the key's position memo (rmp #3346).
-		pv, present := kh.read(g, graph.NodeID(id64))
-		if !present {
-			// Absent property → NULL comparison → row dropped (three-valued logic),
-			// for every comparison operator.
-			return false, true
-		}
-		return compareStoredScalar(op, pv, cv)
-	}
-}
-
 // compareStoredScalar decides `stored op cv` for a PRESENT stored property pv and
 // a constant cv that [columnarConstValue] accepted. It decides only when both
 // share the same primitive kind, reproducing the openCypher comparison with Go's
 // native operators; every other pairing — cross-type numeric included, which the
 // boxed path resolves with lossy promotion, and a temporal stored as a SOH-tagged
 // string — is reported undecided. It is the single comparison core of the chunk
-// ([makeColumnarComparePredicate]) and row ([typedPred.evalRow]) evaluators; it
+// ([typedPred.evalChunk]) and row ([typedPred.evalRow]) evaluators; it
 // is generic so the chunk evaluator can pass the unboxed [lpg.PropertyScalar]
 // and the row evaluator its boxed [lpg.PropertyValue] through one body.
 func compareStoredScalar[P storedScalar](op string, pv P, cv expr.Value) (keep, decided bool) {

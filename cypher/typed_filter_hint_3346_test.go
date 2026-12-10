@@ -1,7 +1,7 @@
 package cypher
 
 // typed_filter_hint_3346_test.go — the single-key position memo (rmp #3346) on
-// the cypher side: the typed chunk leaf's memo box, and a lazy node whose
+// the cypher side: the typed chunk leaf's memo, and a lazy node whose
 // expression reads one property.
 //
 // Layer: short.
@@ -36,16 +36,30 @@ func wideContracts(t *testing.T, n int) (*lpg.Graph[string, float64], *Engine, [
 	return g, eng, ids
 }
 
-// TestKeyHintBox_NoSearchAfterFirstRow is the counter test of the chunk leaf's
-// memo: one search on the first wide bag of a key set, none on the others, and
-// every answer that of the unmemoised read.
-func TestKeyHintBox_NoSearchAfterFirstRow(t *testing.T) {
+// boxRead reads key 0 of group 0 of b's state for node id, one row, exactly as
+// [typedPred.chunkPredicate] reads a leaf: through the state when it is free,
+// directly when another goroutine holds it.
+func boxRead(b *propRowReadsBox, view *lpg.ReadView[string, float64], key string, id graph.NodeID) (lpg.PropertyScalar, bool) {
+	r := b.take()
+	if r == nil {
+		return view.NodePropertyScalarByID(id, key)
+	}
+	sv, ok := r.read(view, 0, 0, id)
+	b.give(r)
+	return sv, ok
+}
+
+// TestPropRowReadsBox_NoSearchAfterFirstRow is the counter test of the chunk
+// leaf's memo (rmp #3346), now held by the per-row read state that replaced the
+// per-leaf memo box (rmp #3351): one search on the first wide bag of a key set,
+// none on the others, and every answer that of the unmemoised read.
+func TestPropRowReadsBox_NoSearchAfterFirstRow(t *testing.T) {
 	g, _, ids := wideContracts(t, 40)
 	view := g.ReadAt(nil)
 	for _, key := range []string{"price", "year", "missing-key", "f6"} {
-		b := newKeyHintBox(key)
+		b := newPropRowReadsBox([]readGroupSpec{{keys: []string{key}}})
 		for _, id := range ids {
-			got, gotOK := b.read(view, id)
+			got, gotOK := boxRead(b, view, key, id)
 			want, wantOK := view.NodePropertyScalarByID(id, key)
 			if gotOK != wantOK || got != want {
 				t.Fatalf("key %q node %d: memo (%+v, %v), direct (%+v, %v)", key, id, got, gotOK, want, wantOK)
@@ -55,25 +69,26 @@ func TestKeyHintBox_NoSearchAfterFirstRow(t *testing.T) {
 		if key == "missing-key" {
 			wantSearches = 0 // never interned: no bag is searched
 		}
-		if s := b.own.hint.Searches; s != wantSearches {
+		if s := b.own.groups[0].hint.Searches; s != wantSearches {
 			t.Fatalf("key %q: %d searches over %d rows, want %d", key, s, len(ids), wantSearches)
 		}
 	}
 }
 
-// TestKeyHintBox_Concurrent checks under -race that the memo is lent to one
-// goroutine at a time and that a caller that finds it taken reads correctly.
-func TestKeyHintBox_Concurrent(t *testing.T) {
+// TestPropRowReadsBox_Concurrent checks under -race that the read state is lent
+// to one goroutine at a time and that a caller that finds it taken reads
+// correctly.
+func TestPropRowReadsBox_Concurrent(t *testing.T) {
 	g, _, ids := wideContracts(t, 16)
 	view := g.ReadAt(nil)
-	b := newKeyHintBox("price")
+	b := newPropRowReadsBox([]readGroupSpec{{keys: []string{"price"}}})
 	var wg sync.WaitGroup
 	errs := make(chan string, 4)
 	for w := range 4 {
 		wg.Go(func() {
 			for r := range 400 {
 				id := ids[(r*5+w)%len(ids)]
-				got, gotOK := b.read(view, id)
+				got, gotOK := boxRead(b, view, "price", id)
 				want, wantOK := view.NodePropertyScalarByID(id, "price")
 				if gotOK != wantOK || got != want {
 					select {
@@ -90,8 +105,8 @@ func TestKeyHintBox_Concurrent(t *testing.T) {
 	for e := range errs {
 		t.Fatal(e)
 	}
-	if b.idle.Load() != &b.own {
-		t.Fatal("the memo was not returned to its box")
+	if b.idle.Load() != b.own {
+		t.Fatal("the read state was not returned to its box")
 	}
 }
 

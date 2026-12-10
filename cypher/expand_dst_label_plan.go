@@ -44,7 +44,7 @@ package cypher
 //
 // The gate closure calls [lpg.ReadView.HasNodeLabelByID] — the SAME accessor both
 // forms of the predicate it replaces resolve to. The columnar fast path
-// ([makeColumnarLabelPredicate]) calls it directly; the boxed row fallback
+// (the label arm of [typedPred.evalChunk]) calls it directly; the boxed row fallback
 // reaches it through [expr.LazyNodeValue.HasLabel] → [lazyNodeResolver.HasNodeLabel].
 // One accessor, one snapshot, one answer.
 //
@@ -166,7 +166,7 @@ func expandDstLabels(pe ast.Expression, exp *ir.Expand) ([]string, bool) {
 // consumer writes — a write would already race with every concurrent execution
 // of the plan — so the per-execution copy bought nothing (rmp #3345, as rmp #3338
 // found for an Expand's accepted types). The other gates still copy, exactly as
-// [makeColumnarLabelPredicate] does.
+// the typed parse ([parseTypedPredicate]) does.
 func makeExpandDstLabelAdmit(
 	labels []string, g *lpg.ReadView[string, float64], labelSrc labelResolverIface,
 ) exec.DstAdmit {

@@ -95,6 +95,10 @@ type Hint struct {
 	// memoised reads ran: one per key on the first row of a key set, none on a
 	// later row whose bag has the same key set.
 	Searches int
+	// Resolves counts the node bag resolutions the memoised reads ran: one per
+	// call that took the node's property-shard read lock and looked its bag up
+	// (rmp #3351). A single-key call for a key not yet interned resolves no bag.
+	Resolves int
 }
 
 // HintSlot is the memo of one key of a [Hint].

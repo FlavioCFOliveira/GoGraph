@@ -256,11 +256,12 @@ func TestRowTypedPredicate_RowDateBoundOncePerOuterRow(t *testing.T) {
 	if n := rp.boundEvals.Load(); n != outer {
 		t.Fatalf("bound evaluated %d times over %d outer rows, want once per outer row", n, outer)
 	}
-	// One binary search per leaf, on the first row; every later row of the
-	// same key set finds signingDate at its memoised position.
-	for i := range rp.own.leaves {
-		if s := rp.own.leaves[i].kh.hint.Searches; s != 1 {
-			t.Fatalf("leaf %d: %d searches, want 1", i, s)
+	// One binary search, on the first row; every later row of the same key
+	// set finds signingDate at its memoised position. Both leaves read n's
+	// signingDate through one receiver group (rmp #3351).
+	for i := range rp.own.reads.groups {
+		if s := rp.own.reads.groups[i].hint.Searches; s != 1 {
+			t.Fatalf("group %d: %d searches, want 1", i, s)
 		}
 	}
 	// No RowContext, no lazy node, no boxed operand: a decided row allocates

@@ -311,7 +311,7 @@ func (g *Graph[N, W]) NodePropertyScalarByIDAsOf(id graph.NodeID, key string, s 
 		present bool
 	)
 	if s != nil && sh.d != nil {
-		sv, present = propScalarAsOfLockedSnap(sh, id, pid, s)
+		sv, present = propScalarAsOfLockedSnap(sh.m[id], sh.d[id], pid, s)
 	} else {
 		bag := sh.m[id]
 		sv, present = bag.getScalar(pid)
@@ -353,10 +353,11 @@ func (g *Graph[N, W]) NodePropertyScalarsByIDAsOf(id graph.NodeID, keys []string
 	// current bag, which is what that walk reads for it.
 	sh := g.nodePropShardFor(id)
 	sh.mu.RLock()
-	if s != nil && sh.d != nil && sh.d[id] != nil {
+	if head := snapUndoHead(sh, id, s); head != nil {
+		cur := sh.m[id]
 		for i, pid := range pids {
 			if known[i] {
-				out[i], present[i] = propScalarAsOfLockedSnap(sh, id, pid, s)
+				out[i], present[i] = propScalarAsOfLockedSnap(cur, head, pid, s)
 			} else {
 				out[i], present[i] = PropertyScalar{}, false
 			}
@@ -392,16 +393,19 @@ func (g *Graph[N, W]) nodePropertyScalarsHintedAsOf(view any, id graph.NodeID, k
 	}
 	sh := g.nodePropShardFor(id)
 	sh.mu.RLock()
-	if s != nil && sh.d != nil && sh.d[id] != nil {
+	h.Resolves++
+	// One lookup of the bag and, when s can need it, of the undo chain, for
+	// every key (rmp #3351).
+	bag := sh.m[id]
+	if head := snapUndoHead(sh, id, s); head != nil {
 		for i := range slots {
 			if slots[i].Known {
-				out[i], present[i] = propScalarAsOfLockedSnap(sh, id, PropertyKeyID(slots[i].PID), s)
+				out[i], present[i] = propScalarAsOfLockedSnap(bag, head, PropertyKeyID(slots[i].PID), s)
 			} else {
 				out[i], present[i] = PropertyScalar{}, false
 			}
 		}
 	} else {
-		bag := sh.m[id]
 		bag.getScalarsHinted(slots, &h.Searches, out, present)
 	}
 	sh.mu.RUnlock()
@@ -433,29 +437,41 @@ func (g *Graph[N, W]) nodePropertyScalarHintedAsOf(view any, id graph.NodeID, ke
 	}
 	sh := g.nodePropShardFor(id)
 	sh.mu.RLock()
+	h.Resolves++
 	var (
 		sv      PropertyScalar
 		present bool
 	)
-	if s != nil && sh.d != nil && sh.d[id] != nil {
-		sv, present = propScalarAsOfLockedSnap(sh, id, PropertyKeyID(sl.PID), s)
+	bag := sh.m[id]
+	if head := snapUndoHead(sh, id, s); head != nil {
+		sv, present = propScalarAsOfLockedSnap(bag, head, PropertyKeyID(sl.PID), s)
 	} else {
-		bag := sh.m[id]
 		sv, present = bag.getScalarHinted(sl, &h.Searches)
 	}
 	sh.mu.RUnlock()
 	return sv, present
 }
 
+// snapUndoHead returns the head of id's undo chain when a read at s must walk
+// it, nil when the current bag is the answer: s is nil, or the shard or the node
+// has no undo record. The caller holds the shard's read lock.
+func snapUndoHead(sh *nodePropShard, id graph.NodeID, s *Snapshot) *nodePropDelta {
+	if s == nil || sh.d == nil {
+		return nil
+	}
+	return sh.d[id]
+}
+
 // propScalarAsOfLockedSnap is [propStringAsOfLockedSnap] for every scalar kind:
-// the same walk over id's undo records, applying only pid's, so it yields the
-// value the rebuilt bag would hold without rebuilding it. The caller holds the
-// shard's read lock.
-func propScalarAsOfLockedSnap(sh *nodePropShard, id graph.NodeID, pid PropertyKeyID, snap *Snapshot) (PropertyScalar, bool) {
-	cur := sh.m[id]
+// the same walk over a node's undo records, applying only pid's, so it yields
+// the value the rebuilt bag would hold without rebuilding it. cur and head are
+// the node's current bag and undo-chain head (sh.m[id] and sh.d[id]), which a
+// caller reading several keys looks up once for all of them (rmp #3351). The
+// caller holds the shard's read lock.
+func propScalarAsOfLockedSnap(cur propBag, head *nodePropDelta, pid PropertyKeyID, snap *Snapshot) (PropertyScalar, bool) {
 	undone, present := false, false
 	var val PropertyValue
-	for d := sh.d[id]; d != nil; d = d.next {
+	for d := head; d != nil; d = d.next {
 		if snap.visible(d.info, d.ts, snap.startTS, snap.txID) {
 			break
 		}
