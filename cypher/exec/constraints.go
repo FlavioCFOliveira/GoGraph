@@ -885,6 +885,7 @@ func (r *ConstraintRegistry) SeedUniqueValues(label, prop string, values []lpg.P
 			}
 		}
 	}
+	seed.trimArena() // outside the lock: the seed is still private (rmp #3369)
 
 	r.mu.Lock()
 	r.mergeSeed(key, seed)
@@ -907,6 +908,7 @@ func (r *ConstraintRegistry) SeedUniqueValuesIgnoringDuplicates(label, prop stri
 			seed.add(strVal)
 		}
 	}
+	seed.trimArena() // outside the lock: the seed is still private (rmp #3369)
 	r.mu.Lock()
 	r.mergeSeed(key, seed)
 	r.mu.Unlock()
@@ -931,6 +933,7 @@ func (r *ConstraintRegistry) mergeSeed(key ckey, seed *uniqueSet) {
 	for v := range seed.all() {
 		vs.add(v)
 	}
+	vs.trimArena() // the merge grew vs by append (rmp #3369)
 }
 
 // RegisterNotNull adds a not-null constraint for (label, prop).
@@ -1644,6 +1647,7 @@ func (r *ConstraintRegistry) ReseedFromGraph(scanFn func(label, prop string) []l
 				seed.add(sv)
 			}
 		}
+		seed.trimArena() // outside the lock: the seed is still private (rmp #3369)
 		r.mu.Lock()
 		if r.valueSets[k] != nil {
 			// Replace the whole value-set under the write lock, so a reader (which

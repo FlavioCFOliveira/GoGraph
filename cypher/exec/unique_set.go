@@ -42,6 +42,10 @@ import (
 // the arena. Each rebuild is O(live) and is paid for by at least a constant
 // fraction of that many prior operations, so every operation is amortised O(1).
 //
+// A seed grows its arena by append, which leaves up to one growth step of spare
+// capacity; [uniqueSet.trimArena] drops it once the seed is complete (rmp
+// #3369).
+//
 // # Concurrency
 //
 // uniqueSet is NOT safe for concurrent use. Every set lives in
@@ -135,6 +139,20 @@ func (s *uniqueSet) remove(v string) bool {
 		s.rebuild(len(s.slots))
 	}
 	return true
+}
+
+// trimArena drops the arena's spare capacity when it exceeds uniqueSetDeadFloor,
+// replacing the arena with an exactly sized copy. Seeding calls it once the set
+// is complete: append growth leaves up to one growth step of capacity unused,
+// and a seeded set may never grow again (rmp #3369). make plus copy, not
+// append, so the new capacity is the length and not a rounded size class.
+func (s *uniqueSet) trimArena() {
+	if cap(s.arena)-len(s.arena) <= uniqueSetDeadFloor {
+		return
+	}
+	a := make([]byte, len(s.arena))
+	copy(a, s.arena)
+	s.arena = a
 }
 
 // all yields every value in the set, in no particular order. The set must not
