@@ -111,7 +111,7 @@ func TestMinLabelResidualIsStableAcrossExecutions(t *testing.T) {
 	runWrite(t, seed, `CREATE (:Person:Admin {name:'a', age: 30}), (:Person {name:'b', age: 31})`)
 
 	e := NewEngine(g)
-	e.countMemoHitsForTest = true // the memo hit counters are off in production (rmp #3363)
+	e.countMemoHitsForTest = true // the memo hit and re-anchor counters are off in production (rmp #3363, #3370)
 	const q = `MATCH (n:Person:Admin) WHERE n.age > 1 RETURN n.name AS name`
 	before := minLabelScanBuildCount.Load()
 	const executions = 3 * scalarUseMemoMaxEntries

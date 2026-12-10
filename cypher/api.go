@@ -577,6 +577,11 @@ type buildOpts struct {
 	// false by every other build path, which therefore always anchors a
 	// multi-label node scan on Labels[0] as today.
 	minLabelScanEnabled bool
+	// countMinLabelScanForTest makes the re-anchor count itself in
+	// [minLabelScanBuildCount] (rmp #3370). Set from [Engine.countMemoHitsForTest]
+	// by the read and write build paths; false in production, where the counter
+	// is never written.
+	countMinLabelScanForTest bool
 	// indexSeekEnabled gates the EQUALITY hash seek ([tryBuildIndexSeekFromSelection])
 	// and the key-set seek ([tryBuildIndexSeekSetFromSelection]). It is the kill
 	// switch those two rewrites shipped without: until rmp #2814 the equality seek's
@@ -1805,8 +1810,10 @@ type Engine struct {
 	// the engine is shared.
 	disableBoundExprForTest bool
 	// countMemoHitsForTest makes the plan-cache entries this engine creates count
-	// their memo hits and misses (rmp #3363), so a test can prove a memo is
-	// consulted. Production leaves it false and the counters are never written.
+	// their memo hits and misses (rmp #3363), and the plans it builds count their
+	// min-label re-anchors in [minLabelScanBuildCount] (rmp #3370), so a test can
+	// prove a memo is consulted or a rewrite fired. Production leaves it false and
+	// the counters are never written.
 	// Written only by in-package tests, before the engine is shared.
 	countMemoHitsForTest bool
 
@@ -3355,6 +3362,7 @@ func (e *Engine) buildReadPhysicalNotes(
 	// and never scans more rows than the Labels[0] plan, so it needs no
 	// order-safety companion.
 	bopts.minLabelScanEnabled = e.minLabelScanEnabled
+	bopts.countMinLabelScanForTest = e.countMemoHitsForTest
 	// Bound-destination seek (#2149): negative polarity, so leaving this unset on
 	// any other build path enables the seek.
 	bopts.expandIntoSeekDisabled = !e.expandIntoSeekEnabled
@@ -9075,6 +9083,9 @@ type planGates struct {
 	minLabelScan    bool
 	bitmapIntersect bool
 	hashJoin        bool
+	// countMinLabelScan carries [Engine.countMemoHitsForTest] to the write-path
+	// build (rmp #3370); see buildOpts.countMinLabelScanForTest.
+	countMinLabelScan bool
 	// indexSeek gates the EQUALITY hash seek and the key-set seek. Unlike the
 	// gates above it is not an order-neutrality question: the equality rewrite
 	// shipped with no kill switch of its own — its only gate was idxMgr != nil —
@@ -9150,6 +9161,7 @@ func buildPlanWithMutatorFull(
 	// order the btree already guarantees.
 	bopts.prefixSeekEnabled = gates.prefixSeek
 	bopts.minLabelScanEnabled = gates.minLabelScan
+	bopts.countMinLabelScanForTest = gates.countMinLabelScan
 	// Admissible on a writing path for the same reason the min-label re-anchor is:
 	// a label conjunction is commutative, the intersected bitmap yields the same
 	// node set, and the scan's emission order is the bitmap's ascending NodeID
@@ -24144,6 +24156,7 @@ func (e *Engine) execUnderBarrier(
 				hashJoin: e.hashJoinEnabled, indexSeek: e.indexSeekEnabled,
 				pendingIdx:         mutatorIndexDelta(mutator, plan),
 				trustIndexSnapshot: e.trustIndexSnapshotForTest,
+				countMinLabelScan:  e.countMemoHitsForTest,
 				hints:              hints,
 				inTx:               inTx},
 			&evals, prof)
