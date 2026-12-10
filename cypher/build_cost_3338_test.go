@@ -316,7 +316,7 @@ func TestResetProjectionSchema_MatchesReference(t *testing.T) {
 	for name, items := range cases {
 		got := map[string]int{"stale": 9, "n": 0, "a": 1, "x": 5}
 		want := map[string]int{"stale": 9, "n": 0, "a": 1, "x": 5}
-		resetProjectionSchema(got, items)
+		resetProjectionSchema(got, items, false)
 		resetProjectionSchemaRef(want, items)
 		if !sameLayout(got, want) {
 			t.Errorf("%s: got %v, want %v", name, got, want)

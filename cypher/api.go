@@ -285,6 +285,13 @@ type buildOpts struct {
 	// boxed values (rmp #1825, entity_cell.go). Both are nil/false elsewhere.
 	lazyRoot     *ir.Projection
 	lazyEntities bool
+	// rootProjItems is &Items[0] of the Projection that is the direct child of the
+	// plan's ProduceResults, nil when the root is anything else (rmp #3355). Only
+	// the final column passthrough reads the schema after that projection, and it
+	// reads aliases only, so the projection's reset writes no expression keys
+	// ([resetProjectionSchema]). Set and restored by [buildPlanEngine] per plan,
+	// so a UNION branch has its own; [buildOpts.forSubquery] does not carry it.
+	rootProjItems *ir.ProjectionItem
 	// inTx carries the state of a `CALL { … } IN TRANSACTIONS` statement's
 	// builds between the engine and the CallSubquery cases of both builders
 	// (rmp #3201); nil on every other build. See [inTxBuild].
@@ -11919,6 +11926,16 @@ func buildPlanEngine(
 			bopts.lazyRoot = p
 		}
 	}
+	// The RETURN projection directly under the result root (rmp #3355): see
+	// [buildOpts.rootProjItems]. Restored on return, like the carriers above.
+	if bopts != nil {
+		prevRoot := bopts.rootProjItems
+		bopts.rootProjItems = nil
+		if p, ok := pr.Child.(*ir.Projection); ok && len(p.Items) > 0 {
+			bopts.rootProjItems = &p.Items[0]
+		}
+		defer func() { bopts.rootProjItems = prevRoot }()
+	}
 	child, err := buildOperator(pr.Child, walker, labelSrc, reg, params, schema, idxMgr, procReg, argByTag, bopts)
 	if err != nil {
 		return nil, nil, err
@@ -20486,7 +20503,12 @@ func buildIRProjection(
 	// item 1's value (`b`'s pre-projection value) instead of item 0's
 	// (`a`'s pre-projection value). Closes With7 [1]'s rename-swap
 	// chain.
-	resetProjectionSchema(schema, items)
+	//
+	// The RETURN projection under the result root writes its aliases only: the
+	// final column passthrough is the one reader of the schema after it, and it
+	// looks up aliases (rmp #3355, [buildOpts.rootProjItems]).
+	atRoot := bopts != nil && len(items) > 0 && bopts.rootProjItems == &items[0]
+	resetProjectionSchema(schema, items, atRoot)
 	// Projection fusion (rmp #2658): give every general-path item ONE shared
 	// per-row [expr.RowContext] instead of one each, so a body that reads two
 	// properties off the same bound entity resolves that entity once per ROW rather
@@ -20633,7 +20655,20 @@ const projResetLinearMax = 16
 // previous two-map construction produced — without building either map: the
 // reset cost three allocations and two map walks per projection per execution
 // (rmp #3338). Over [projResetLinearMax] items the alias test uses a set.
-func resetProjectionSchema(schema map[string]int, items []ir.ProjectionItem) {
+//
+// aliasesOnly drops the expression keys: the layout then holds each alias at its
+// column and nothing else. It is for the projection whose output only the final
+// column passthrough reads (rmp #3355): once aliases and expression keys together
+// pass eight, the expression keys grow the map from its small form to a table on
+// every execution, for keys no reader looks up.
+func resetProjectionSchema(schema map[string]int, items []ir.ProjectionItem, aliasesOnly bool) {
+	if aliasesOnly {
+		clear(schema)
+		for i := range items {
+			schema[items[i].Name] = i
+		}
+		return
+	}
 	var aliases map[string]struct{}
 	if len(items) > projResetLinearMax {
 		aliases = make(map[string]struct{}, len(items))
