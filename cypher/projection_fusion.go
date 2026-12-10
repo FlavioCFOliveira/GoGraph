@@ -233,6 +233,13 @@ type projRowBinder struct {
 	// most [projFusedFnsInline] items, so the slice costs no allocation of its own
 	// (rmp #3345). Written only by newProjRowBinder.
 	fnsBuf [projFusedFnsInline]func(exec.Row) (expr.Value, error)
+	// exprs holds each fused item's direct reference to its expression bound
+	// to bp's slots, nil until the item's first bracketed row (rmp #3352): the
+	// items share bp, so bp's single site reference serves one of them, and
+	// each item resolves its own once instead of scanning bp's program per row.
+	// Backed by exprsBuf for a body of at most [projFusedFnsInline] items.
+	exprs    []ast.Expression
+	exprsBuf [projFusedFnsInline]ast.Expression
 }
 
 // BindRow opens the shared-context window for row. The context itself is built by
@@ -475,8 +482,10 @@ func newProjRowBinder(
 	var fns []func(exec.Row) (expr.Value, error)
 	if len(items) <= len(b.fnsBuf) {
 		fns = b.fnsBuf[:len(items)]
+		b.exprs = b.exprsBuf[:len(items)]
 	} else {
 		fns = make([]func(exec.Row) (expr.Value, error), len(items))
+		b.exprs = make([]ast.Expression, len(items))
 	}
 	for i, it := range items {
 		capturedExpr := it.expr
@@ -497,7 +506,12 @@ func newProjRowBinder(
 		fns[i] = func(row exec.Row) (expr.Value, error) {
 			if b.bound {
 				ctx := b.contextFor(row)
-				return evalRow(bopts, b.bp.boundExpr(capturedExpr), ctx, params, reg)
+				e := b.exprs[i]
+				if e == nil {
+					e = b.bp.boundExpr(capturedExpr)
+					b.exprs[i] = e
+				}
+				return evalRow(bopts, e, ctx, params, reg)
 			}
 			// No bound context: a driver did not bracket this row. Correct, and
 			// counted, because the correctness is exactly what would hide the lost

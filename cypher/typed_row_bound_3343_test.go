@@ -133,6 +133,10 @@ func TestRowTypedPredicate_RowDateOperand_MatchesBoxed(t *testing.T) {
 		}
 		preds = append(preds, "firstSeen "+op+" n.d")
 	}
+	// Equality against the row-bound Date is in the grammar since rmp #3352.
+	for _, op := range []string{"=", "<>"} {
+		preds = append(preds, "n.d "+op+" firstSeen", "n.d "+op+" firstSeen + duration({months: 12})", "firstSeen "+op+" n.d")
+	}
 	preds = append(preds,
 		"n.d >= firstSeen AND n.d < firstSeen + duration({months: 12})",
 		"n.d >= firstSeen AND n.i < 3",
@@ -196,7 +200,6 @@ func TestRowTypedPredicate_RowDateOperandNotTyped(t *testing.T) {
 		{"n.d < firstSeen + duration({months: n.i})", reg},    // argument read from the row
 		{"n.d < firstSeen + date('2012-01-01')", reg},         // not duration()
 		{"n.d < firstSeen + duration({months: 12})", userReg}, // user registry
-		{"n.d = firstSeen", reg},                              // equality is not in the grammar
 	} {
 		t.Run(tc.pred, func(t *testing.T) {
 			bopts := &buildOpts{scalarCols: map[string]struct{}{"firstSeen": {}}}

@@ -56,10 +56,23 @@ package cypher
 // that cell, so reusing it while the cell repeats is indistinguishable from
 // recomputing it. Under a correlated apply the cell repeats for every inner row
 // of one outer row, so the bound is computed once per outer row.
+//
+// Q055's burst bound, `c2.signingDate <= c1.signingDate + duration({days:
+// 30})`, reads its operand from a NODE property instead (rmp #3352). The
+// grammar admits `v.prop`, alone or shifted by the same constant duration(),
+// for a bound node variable v: the property is read per row with the rest of
+// v's keys ([propRowReads]: the operand is numbered into v's group), and the
+// shift is memoised on the stored day count it reads, so a run of rows over
+// one outer node computes it once. The memo is keyed on the value read, not on
+// the node, so a property written between two rows of one statement is never
+// answered from a stale entry. An unshifted `v.prop` operand makes the leaf a
+// [typedPredPropCmp], which compares the two properties for every scalar kind
+// the typed grammar decides, Dates included.
 
 import (
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
@@ -202,61 +215,85 @@ type typedScratch struct {
 // typedLeafScratch is the state of one typed leaf: for a [typedPredRowDate]
 // leaf, the memo of its operand.
 type typedLeafScratch struct {
-	// memoSet reports that memoIn, memoDays and memoOK hold the operand
-	// computed for the cell value memoIn.
+	// memoSet reports that memoDays and memoOK hold the operand computed for
+	// the cell value memoIn (a scalar-column operand) or for the stored day
+	// count memoKey (a node-property operand; rmp #3352).
 	memoSet  bool
 	memoOK   bool
 	memoIn   expr.DateValue
+	memoKey  int64
 	memoDays int64
 }
 
-// rowDateOperand is the parsed operand of a [typedPredRowDate] leaf: the scalar
-// column variable it reads and, when it is shifted, the whole `var ± duration(…)`
-// expression.
+// rowDateOperand is the parsed operand of a [typedPredRowDate] or
+// [typedPredPropCmp] leaf: the variable it reads, the property it reads of
+// that variable (empty for a scalar-column operand) and, when it is shifted,
+// the `x ± duration(…)` expression evaluated with x bound to the variable's
+// cell or, for a property operand, to the property's Date.
 type rowDateOperand struct {
 	name  string
+	prop  string
 	col   int
 	shift ast.Expression
 }
 
 // parseRowDateOperand reports whether e is an operand the typed row evaluator
-// can compute from the row alone: a variable bound to a scalar column, or such
-// a variable plus or minus a duration() call whose arguments are constants of
-// the statement. Both are pure functions of the variable's cell, which is what
-// licenses memoising them on that cell.
+// can compute from the row alone: a variable bound to a scalar column, a
+// property of a bound node variable (rmp #3352), or either of those plus or
+// minus a duration() call whose arguments are constants of the statement. Each
+// is a pure function of the value it reads — the variable's cell, or the
+// property's stored value — which is what licenses memoising it on that value.
 //
-// The variable must be a scalar column ([isScalarColumn]): its cell holds a
-// value materialised at query time, which the boxed path binds unchanged.
+// The scalar-column variable must be one ([isScalarColumn]): its cell holds a
+// value materialised at query time, which the boxed path binds unchanged. The
+// node property is accepted on exactly the receiver rule of a typed leaf
+// ([nodePropAtAnyCol]), and read per row as the leaf's own property is.
 // duration() is pure in its arguments (its map form reads no clock: cypher/funcs
 // durationFromMap) and is the built-in only when reg resolves the openCypher
 // built-ins, which FoldsStatementConstants reports — a user registry may bind
 // the name to a function of unknown determinism.
 func parseRowDateOperand(e ast.Expression, schema map[string]int, bopts *buildOpts, reg expr.FunctionRegistry) (rowDateOperand, bool) {
-	var (
-		v     *ast.Variable
-		shift ast.Expression
-	)
-	switch x := e.(type) {
-	case *ast.Variable:
-		v = x
-	case *ast.BinaryOp:
+	base := e
+	var shift *ast.BinaryOp
+	if x, isBO := e.(*ast.BinaryOp); isBO {
 		if x.Operator != "+" && x.Operator != "-" {
 			return rowDateOperand{}, false
 		}
-		lv, isVar := x.Left.(*ast.Variable)
 		fi, isCall := x.Right.(*ast.FunctionInvocation)
-		if !isVar || !isCall || !isConstantDurationCall(fi) || !foldsBuiltins(reg) {
+		if !isCall || !isConstantDurationCall(fi) || !foldsBuiltins(reg) {
 			return rowDateOperand{}, false
 		}
-		v, shift = lv, x
-	default:
-		return rowDateOperand{}, false
+		base, shift = x.Left, x
 	}
-	col, inSchema := schema[v.Name]
-	if !inSchema || !isScalarColumn(v.Name, bopts) {
-		return rowDateOperand{}, false
+	switch v := base.(type) {
+	case *ast.Variable:
+		col, inSchema := schema[v.Name]
+		if !inSchema || !isScalarColumn(v.Name, bopts) {
+			return rowDateOperand{}, false
+		}
+		od := rowDateOperand{name: v.Name, col: col}
+		if shift != nil {
+			od.shift = shift
+		}
+		return od, true
+	case *ast.Property:
+		recv, isVar := v.Receiver.(*ast.Variable)
+		if !isVar {
+			return rowDateOperand{}, false
+		}
+		prop, col, ok := nodePropAtAnyCol(v, schema, bopts)
+		if !ok {
+			return rowDateOperand{}, false
+		}
+		od := rowDateOperand{name: recv.Name, prop: prop, col: col}
+		if shift != nil {
+			// The shift is evaluated with the receiver's name bound to the
+			// property's Date: the value the boxed path adds the duration to.
+			od.shift = &ast.BinaryOp{Left: &ast.Variable{Name: recv.Name}, Right: shift.Right, Operator: shift.Operator}
+		}
+		return od, true
 	}
-	return rowDateOperand{name: v.Name, col: col, shift: shift}, true
+	return rowDateOperand{}, false
 }
 
 // isConstantDurationCall reports whether fi is the built-in duration() over one
@@ -318,6 +355,9 @@ func dateEpochDays(d expr.DateValue) (int64, bool) {
 // the operand is not a calendar Date or raised an error (the boxed path then
 // raises it).
 func (tp *typedPred) rowDateOperandDays(row exec.Row, vars []boundVar, rp *rowTypedPredicate, sc *typedScratch) (int64, bool) {
+	if tp.opProp != "" {
+		return tp.nodePropOperandDays(row, vars, rp, sc)
+	}
 	b := &vars[tp.opWalkIdx]
 	// The binding the boxed path gives the variable: an entity kind may be
 	// rebuilt from other columns, and a gated plan leaves a variable it does not
@@ -355,12 +395,69 @@ func (tp *typedPred) rowDateOperandDays(row exec.Row, vars []boundVar, rp *rowTy
 	return days, ok
 }
 
-// newRowDatePred returns the [typedPredRowDate] leaf `varName.prop op od` for
-// the node variable varName at column col.
+// nodePropOperandDays is [typedPred.rowDateOperandDays] for a node-property
+// operand (rmp #3352). The operand node must be bound as the boxed path binds a
+// plain node ([rowNodeID]); its property is read with the rest of the operand
+// node's keys ([typedPred.readOperand]) and must hold a Date. An absent or non-Date property, like a shift that
+// raises or leaves the calendar, leaves the row undecided: the boxed path then
+// answers it, raising what it raises. The shift is computed at most once per
+// distinct stored day count while the scratch is held.
+func (tp *typedPred) nodePropOperandDays(row exec.Row, vars []boundVar, rp *rowTypedPredicate, sc *typedScratch) (int64, bool) {
+	bp := rp.bp
+	id, ok := rowNodeID(row, &vars[tp.opWalkIdx], bp)
+	if !ok {
+		return 0, false
+	}
+	pv, present := tp.readOperand(bp.g, id, sc)
+	if !present {
+		return 0, false
+	}
+	stored, isDate := scalarseam.DateDays(pv)
+	if !isDate {
+		return 0, false
+	}
+	if tp.shift == nil {
+		return stored, true
+	}
+	var ls *typedLeafScratch
+	if sc != nil {
+		ls = &sc.leaves[tp.leaf]
+	}
+	if ls != nil && ls.memoSet && ls.memoKey == stored {
+		return ls.memoDays, ls.memoOK
+	}
+	rp.boundEvals.Add(1)
+	v, err := evalRowExpr(bp.bopts, tp.shift, expr.NewRowContext(tp.opLayout, []expr.Value{storedDate(stored)}), rp.params, rp.reg)
+	rd, isRD := v.(expr.DateValue)
+	days, dayOK := int64(0), err == nil && isRD
+	if dayOK {
+		days, dayOK = dateEpochDays(rd)
+	}
+	if ls != nil {
+		ls.memoSet, ls.memoKey, ls.memoDays, ls.memoOK = true, stored, days, dayOK
+	}
+	return days, dayOK
+}
+
+// storedDate returns the [expr.DateValue] a stored Date of the given day count
+// reads as: the conversion internal/temporalprop.ToExpr applies to a
+// lpg.TemporalDate, so the shift sees the value the boxed path reads.
+func storedDate(days int64) expr.DateValue {
+	u := time.Unix(days*86400, 0).UTC()
+	return expr.NewDate(u.Year(), int(u.Month()), u.Day())
+}
+
+// newRowDatePred returns the leaf `varName.prop op od` for the node variable
+// varName at column col: a [typedPredPropCmp] when od is an unshifted node
+// property (rmp #3352), a [typedPredRowDate] otherwise.
 func newRowDatePred(varName string, col int, op, prop string, od rowDateOperand) typedPred {
+	kind := typedPredRowDate
+	if od.prop != "" && od.shift == nil {
+		kind = typedPredPropCmp
+	}
 	tp := typedPred{
-		kind: typedPredRowDate, varName: varName, col: col, op: op, prop: prop,
-		opVar: od.name, opCol: od.col, shift: od.shift,
+		kind: kind, varName: varName, col: col, op: op, prop: prop,
+		opVar: od.name, opProp: od.prop, opCol: od.col, shift: od.shift,
 	}
 	if od.shift != nil {
 		// The shift is evaluated against the operand variable alone.

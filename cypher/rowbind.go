@@ -206,9 +206,13 @@ type bindProgram struct {
 	layout atomic.Pointer[expr.RowLayout]
 	// bound holds the expressions evaluated against this program's rows with
 	// their variable references bound to the layout's slots (rmp #3348); see
-	// [bindProgram.boundExpr]. Each entry is published once and immutable.
+	// [bindProgram.boundEntry]. Each entry is published once and immutable.
 	bound [boundExprCap]atomic.Pointer[boundExprEntry]
-	gated bool
+	// boundScans counts the scans of bound ([bindProgram.boundEntry]). A plan
+	// scans once per evaluation site, on its first row, never per row (rmp
+	// #3352).
+	boundScans atomic.Int64
+	gated      bool
 }
 
 // boundExprCap bounds how many expressions one program binds. A build site
@@ -223,16 +227,20 @@ type boundExprEntry struct {
 	src, dst ast.Expression
 }
 
-// boundExpr returns e with its variable references bound to the slots of the
-// program's layout (internal/exprseam.Bind), binding it on its first use and
-// returning the stored form afterwards: one atomic load and one comparison per
-// entry scanned. The bound form evaluates exactly as e does against any
-// context; against this program's contexts it reads each variable without a
-// name lookup. When every entry holds another expression, e is returned as is.
+// boundEntry returns the entry pairing e with its variable references bound to
+// the slots of the program's layout (internal/exprseam.Bind), binding it on
+// its first use and returning the stored entry afterwards, or nil when every
+// entry holds another expression. It scans the entries, one atomic load and
+// one comparison each, so it is called once per evaluation site — by
+// [rowBindPlan.bindSite] and by a fused projection item — never per row (rmp
+// #3352). The bound form evaluates exactly as e does against any context;
+// against this program's contexts it reads each variable without a name
+// lookup.
 //
 // Safe for concurrent use: two goroutines binding the same e at once both
 // build a form, the CompareAndSwap keeps one, and the two are equivalent.
-func (prog *bindProgram) boundExpr(e ast.Expression) ast.Expression {
+func (prog *bindProgram) boundEntry(e ast.Expression) *boundExprEntry {
+	prog.boundScans.Add(1)
 	var mine *boundExprEntry
 	for i := range prog.bound {
 		b := prog.bound[i].Load()
@@ -241,15 +249,15 @@ func (prog *bindProgram) boundExpr(e ast.Expression) ast.Expression {
 				mine = &boundExprEntry{src: e, dst: exprseam.Bind(e, prog.rowLayout())}
 			}
 			if prog.bound[i].CompareAndSwap(nil, mine) {
-				return mine.dst
+				return mine
 			}
 			b = prog.bound[i].Load()
 		}
 		if b.src == e {
-			return b.dst
+			return b
 		}
 	}
-	return e
+	return nil
 }
 
 // reusableFor reports whether resolving p now would produce exactly prog. It
@@ -381,6 +389,12 @@ type rowBindPlan struct {
 	// [buildOpts.flushBindPlans]. An intrusive link, so logging a plan costs no
 	// allocation.
 	nextPending *rowBindPlan
+	// site is the evaluation site's direct reference to its bound expression
+	// (rmp #3352): the entry [rowBindPlan.boundExpr] serves, published once by
+	// [rowBindPlan.bindSite] on the site's first row. Every build site but a
+	// fused projection evaluates one expression per plan; a second expression
+	// on one plan is served by bindSite.
+	site atomic.Pointer[boundExprEntry]
 	// gated mirrors scalarUse != nil, hoisted out of the per-variable loop.
 	gated bool
 	// fresh marks a plan made by [newRefsRowBindPlan]: gated only to omit the
@@ -683,15 +697,37 @@ func (p *rowBindPlan) rowLayout() *expr.RowLayout {
 }
 
 // boundExpr returns e bound to the slots of the plan's layout
-// ([bindProgram.boundExpr]), so the contexts this plan builds are read without
-// a per-row name lookup (rmp #3348). A statement with a fresh-entity reader
+// ([bindProgram.boundEntry]), so the contexts this plan builds are read without
+// a per-row name lookup (rmp #3348). After the site's first row it costs one
+// atomic load and one comparison: the plan keeps a direct reference to the
+// bound form ([rowBindPlan.site]), so no row scans the program's entries (rmp
+// #3352).
+func (p *rowBindPlan) boundExpr(e ast.Expression) ast.Expression {
+	if s := p.site.Load(); s != nil && s.src == e {
+		return s.dst
+	}
+	return p.bindSite(e)
+}
+
+// bindSite resolves e's bound form and publishes it as the plan's site
+// reference when the plan has none. A statement with a fresh-entity reader
 // ([buildOpts.fresh]) gets e unchanged: its evaluation rewrites e per
 // statement, by a reflective copy that must see the parser's node kinds only.
-func (p *rowBindPlan) boundExpr(e ast.Expression) ast.Expression {
+// An expression the program has no entry left for is evaluated by name, and
+// referenced as such.
+//
+// Safe for concurrent use: the CompareAndSwap publishes one entry, and every
+// entry a racing caller builds for e is equivalent.
+func (p *rowBindPlan) bindSite(e ast.Expression) ast.Expression {
 	if p.bopts != nil && (p.bopts.fresh != nil || p.bopts.boundExprDisabled) {
 		return e
 	}
-	return p.program().boundExpr(e)
+	entry := p.program().boundEntry(e)
+	if entry == nil {
+		entry = &boundExprEntry{src: e, dst: e}
+	}
+	p.site.CompareAndSwap(nil, entry)
+	return entry.dst
 }
 
 // program returns the plan's resolved program, resolving it on the first call.
