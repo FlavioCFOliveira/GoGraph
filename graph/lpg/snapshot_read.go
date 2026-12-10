@@ -319,6 +319,54 @@ func (g *Graph[N, W]) NodePropertyScalarByIDAsOf(id graph.NodeID, key string, s 
 	return sv, present
 }
 
+// nodePropScalarsInline is the number of keys [Graph.NodePropertyScalarsByIDAsOf]
+// resolves without allocating.
+const nodePropScalarsInline = 8
+
+// NodePropertyScalarsByIDAsOf reads several properties of id at s in one call
+// (rmp #3336): out[i] and present[i] are exactly what
+// [Graph.NodePropertyScalarByIDAsOf] returns for keys[i] at s. out and present
+// must be at least as long as keys.
+//
+// It takes the node's property-shard read lock and looks the node up once for
+// all the keys, instead of once per key, and decodes a wide bag's header once.
+// The keys are read under that one lock, so the answers are also mutually
+// consistent when s is nil. It allocates nothing for up to eight keys.
+//
+// Safe for concurrent use.
+func (g *Graph[N, W]) NodePropertyScalarsByIDAsOf(id graph.NodeID, keys []string, s *Snapshot, out []PropertyScalar, present []bool) {
+	var (
+		pidBuf   [nodePropScalarsInline]PropertyKeyID
+		knownBuf [nodePropScalarsInline]bool
+	)
+	pids, known := pidBuf[:0], knownBuf[:0]
+	if len(keys) > nodePropScalarsInline {
+		pids, known = make([]PropertyKeyID, 0, len(keys)), make([]bool, 0, len(keys))
+	}
+	for _, k := range keys {
+		pid, ok := g.pkeys.Lookup(k)
+		pids, known = append(pids, pid), append(known, ok)
+	}
+	// The same lock, snapshot gate and per-key version walk as
+	// [Graph.NodePropertyScalarByIDAsOf]; a node with no undo record reads its
+	// current bag, which is what that walk reads for it.
+	sh := g.nodePropShardFor(id)
+	sh.mu.RLock()
+	if s != nil && sh.d != nil && sh.d[id] != nil {
+		for i, pid := range pids {
+			if known[i] {
+				out[i], present[i] = propScalarAsOfLockedSnap(sh, id, pid, s)
+			} else {
+				out[i], present[i] = PropertyScalar{}, false
+			}
+		}
+	} else {
+		bag := sh.m[id]
+		bag.getScalars(pids, known, out, present)
+	}
+	sh.mu.RUnlock()
+}
+
 // propScalarAsOfLockedSnap is [propStringAsOfLockedSnap] for every scalar kind:
 // the same walk over id's undo records, applying only pid's, so it yields the
 // value the rebuilt bag would hold without rebuilding it. The caller holds the

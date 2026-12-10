@@ -162,6 +162,13 @@ func (v *ReadView[N, W]) NodePropertyScalarByID(id graph.NodeID, key string) (Pr
 	return v.g.NodePropertyScalarByIDAsOf(id, key, v.snap)
 }
 
+// NodePropertyScalarsByID is [Graph.NodePropertyScalarsByIDAsOf] at this view's
+// instant: several properties of id in one call, each exactly what
+// [ReadView.NodePropertyScalarByID] returns for it.
+func (v *ReadView[N, W]) NodePropertyScalarsByID(id graph.NodeID, keys []string, out []PropertyScalar, present []bool) {
+	v.g.NodePropertyScalarsByIDAsOf(id, keys, v.snap, out, present)
+}
+
 // NodePropertyStringIDByID is [Graph.NodePropertyStringIDAsOf] at this view's
 // instant: the string value id carries under the interned key pid, without
 // allocating.

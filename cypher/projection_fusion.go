@@ -352,10 +352,14 @@ func unionNodeScalarUses(items []fusableProjItem) (map[string]*nodeScalarUse, bo
 					// context may bind the raw id only when EVERY item that names
 					// the variable reads it as a reference.
 					nodeRefOnly: u.nodeRefOnly,
+					// pathLengthOnly is AND-ed for the same reason (rmp #3335):
+					// a length-only path answers length() and nothing else.
+					pathLengthOnly: u.pathLengthOnly,
 				}
 				out[name] = m
 			} else {
 				m.nodeRefOnly = m.nodeRefOnly && u.nodeRefOnly
+				m.pathLengthOnly = m.pathLengthOnly && u.pathLengthOnly
 			}
 			for k := range u.keys {
 				m.keys[k] = struct{}{}
@@ -370,6 +374,7 @@ func unionNodeScalarUses(items []fusableProjItem) (map[string]*nodeScalarUse, bo
 			m.needsLabelList = m.needsLabelList || u.needsLabelList
 			m.needsKeyNames = m.needsKeyNames || u.needsKeyNames
 			m.needsWholeNode = m.needsWholeNode || u.needsWholeNode
+			m.keyReads += u.keyReads
 		}
 	}
 	// C1 reconciliation, on the SAME terms [analyseNodeScalarUse] applies it: a key
@@ -377,6 +382,7 @@ func unionNodeScalarUses(items []fusableProjItem) (map[string]*nodeScalarUse, bo
 	// leaves presenceKeys. Then re-intern the presence table, because the key set it
 	// is indexed by is the merged one and the per-item tables cannot answer for it.
 	for _, m := range out {
+		m.finishPrefetch()
 		for k := range m.presenceKeys {
 			if _, alsoValue := m.keys[k]; alsoValue {
 				delete(m.presenceKeys, k)

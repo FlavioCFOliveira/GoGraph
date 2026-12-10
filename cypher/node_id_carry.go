@@ -40,7 +40,10 @@ package cypher
 // id as an integer instead of upgrading it.
 
 import (
+	"slices"
+
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
+	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
@@ -428,4 +431,105 @@ func newOwnedExprPlan(rs rowSchema, bopts *buildOpts, g *lpg.ReadView[string, fl
 		return newRefsRowBindPlan(nil, rs, bopts, g, nodeRefsUseFor(bopts, e))
 	}
 	return newRowBindPlan(rs, bopts, g, uses)
+}
+
+// caseCarryUses returns the binding analysis under which the WITH item e of a
+// carrier projection is evaluated so that it yields a node as its id (rmp
+// #3335), or false when e is not of the shape that permits it.
+//
+// The shape is a CASE expression whose every result — each THEN and the ELSE —
+// is a bare variable or null (an absent ELSE included), each such variable a
+// plain node binding under the facts the build holds now, and whose subject and
+// conditions read those variables, if at all, only through the shapes a lazy
+// node answers (n.k, n:Label, n IS NULL):
+//
+//	WITH c, CASE WHEN l:District THEN l WHEN l:Municipality THEN up END AS d
+//
+// Its value is one of those nodes or null. A result variable the conditions do
+// not read is bound as its raw cell (nodeRefOnly); one they read is bound as a
+// freshly allocated lazy node, which [carryCaseResult] turns back into the id
+// before the value leaves the item. Every other variable keeps the analysis of
+// the conditions. The value the item emits is therefore the raw cell of the
+// chosen variable, exactly what a carrier emits for a bare node item, and the
+// item's alias takes no scalar fact ([boundaryItemIsScalar]), so every reader of
+// it materialises the id as it materialises a MATCH-bound node.
+func caseCarryUses(e ast.Expression, bopts *buildOpts) (map[string]*nodeScalarUse, bool) {
+	ce, ok := e.(*ast.CaseExpression)
+	if !ok || len(ce.Alternatives) == 0 || bopts == nil {
+		return nil, false
+	}
+	var results []string
+	result := func(x ast.Expression) bool {
+		switch v := x.(type) {
+		case nil, *ast.NullLiteral:
+			return true
+		case *ast.Variable:
+			if !slices.Contains(results, v.Name) {
+				results = append(results, v.Name)
+			}
+			return true
+		}
+		return false
+	}
+	conds := &ast.CaseExpression{Subject: ce.Subject, Alternatives: make([]*ast.CaseAlternative, len(ce.Alternatives))}
+	for i, alt := range ce.Alternatives {
+		if alt == nil || !result(alt.Consequent) {
+			return nil, false
+		}
+		conds.Alternatives[i] = &ast.CaseAlternative{Condition: alt.Condition, Consequent: &ast.NullLiteral{}}
+	}
+	if !result(ce.ElseExpr) || len(results) == 0 {
+		return nil, false
+	}
+	for _, n := range results {
+		bv, _ := resolveBoundVar(schemaBinding{name: n}, bopts, nil)
+		if bv.kind&(bindEntityKinds|bindScalarPassThrough) != 0 || bopts.aliasHasScalarFact(n) {
+			return nil, false
+		}
+	}
+	uses, bail := analyseNodeScalarUse(conds)
+	if bail {
+		return nil, false
+	}
+	for _, n := range results {
+		u, read := uses[n]
+		switch {
+		case !read:
+			uses[n] = &nodeScalarUse{
+				keys:           map[string]struct{}{},
+				presenceKeys:   map[string]struct{}{},
+				needsWholeNode: true,
+				nodeRefOnly:    true,
+			}
+		case u.nodeRefOnly:
+			// Read only by a null test: the raw cell answers it and is the id.
+		case u.needsWholeNode || u.hasScalarFnNeed():
+			return nil, false
+		}
+	}
+	return uses, true
+}
+
+// carryCaseResult returns the value a CASE item evaluated under [caseCarryUses]
+// emits: a lazy node becomes its id, which the lazy node was built from; every
+// other value — a raw cell, a node an upstream operator materialised, null — is
+// emitted unchanged.
+func carryCaseResult(v expr.Value) expr.Value {
+	if lz, ok := v.(*expr.LazyNodeValue); ok {
+		return expr.IntegerValue(lz.ID())
+	}
+	return v
+}
+
+// caseItemCarriesID reports whether the projection item (e, name) is a CASE
+// item that carries a node as its id: the projection is a carrier (carrying
+// reports it), the alias has no scalar fact, and [caseCarryUses] admits e. The
+// build of the item, the scalar-fact registration after the item loop and the
+// scope boundary all ask it, against the same facts, so they agree.
+func caseItemCarriesID(carrying bool, e ast.Expression, name string, bopts *buildOpts) bool {
+	if !carrying || bopts == nil || bopts.aliasHasScalarFact(name) {
+		return false
+	}
+	_, ok := caseCarryUses(e, bopts)
+	return ok
 }

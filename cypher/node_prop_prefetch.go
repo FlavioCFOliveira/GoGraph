@@ -1,0 +1,167 @@
+package cypher
+
+// node_prop_prefetch.go — reading the properties an expression reads off a
+// lazy node in one snapshot call (rmp #3336).
+//
+// A lazy node ([expr.LazyNodeValue]) answers each `n.k` the evaluator asks for
+// with its own storage read: a property-shard read lock, a map lookup of the
+// node, a search of its property bag, and for a Date a conversion through
+// time.Time. A filter `c.signingDate >= $from AND c.signingDate <= $to` paid
+// that twice per row for one key, and a projection reading three keys three
+// times; on the Portal BASE catalogue those reads were 10.2 % of all CPU at 8
+// workers and 30–48 % of Q083, Q026, Q009, Q062 and Q065.
+//
+// When the scalar-use analysis finds two or more property reads of a variable
+// ([nodeScalarUse.prefetchKeys]), the lazy node drawn from a pooled arena is
+// backed by a [nodePropPrefetch] instead of the shared resolver: it reads every
+// key the expression can read in one [lpg.ReadView.NodePropertyScalarsByID]
+// call — one lock, one lookup, one bag header — and converts each value at most
+// once per row.
+//
+// # Why the answers are the ones the lazy reads gave
+//
+// The batch is read through the same pinned view, at the same instant, as the
+// lazy reads it replaces, and each of its values is the one
+// [lpg.ReadView.NodePropertyScalarByID] returns for that key (the lpg tests pin
+// the batch against the single reads). A scalar is converted to the runtime
+// value [lpgPropToExpr] makes of the same stored value; a kind the scalar form
+// reports by kind only (a list, a non-Date temporal, a point, bytes) is read
+// again through the shared resolver, exactly as before. A key the analysis did
+// not record, an id other than the node's, and every label test go to the
+// shared resolver unchanged.
+//
+// # Concurrency
+//
+// A nodePropPrefetch lives in a slot of a [pooledRowCtx] arena and shares its
+// ownership: one goroutine, for one row. It is mutable (filled per row, its
+// conversions memoised) and must never be reached from another goroutine or
+// after the unit is released — the guarantee the arena gives every borrowed
+// lazy node.
+
+import (
+	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
+	"github.com/FlavioCFOliveira/GoGraph/graph"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/scalarseam"
+	"github.com/FlavioCFOliveira/GoGraph/internal/temporalprop"
+)
+
+// lazyNodeSlot is one slot of a [pooledRowCtx]'s lazy-node arena: the lazy node
+// handed to the row and the batch that may back it.
+type lazyNodeSlot struct {
+	node expr.LazyNodeValue
+	pre  nodePropPrefetch
+}
+
+// nodePropPrefetch is the per-row [expr.NodeResolver] of a lazy node whose
+// properties were read in one batch; see the file comment. Not safe for
+// concurrent use.
+type nodePropPrefetch struct {
+	g       *lpg.ReadView[string, float64]
+	keys    []string // the use's prefetchKeys: shared and read-only
+	vals    []lpg.PropertyScalar
+	present []bool
+	conv    []expr.Value // the converted value of vals[i], nil until asked for
+	id      uint64
+}
+
+// fill reads keys of node id through g into the batch, reusing its buffers.
+func (p *nodePropPrefetch) fill(g *lpg.ReadView[string, float64], id uint64, keys []string) {
+	n := len(keys)
+	if cap(p.vals) < n {
+		p.vals = make([]lpg.PropertyScalar, n)
+		p.present = make([]bool, n)
+		p.conv = make([]expr.Value, n)
+	}
+	p.g, p.id, p.keys = g, id, keys
+	p.vals, p.present, p.conv = p.vals[:n], p.present[:n], p.conv[:n]
+	clear(p.conv)
+	g.NodePropertyScalarsByID(graph.NodeID(id), keys, p.vals, p.present)
+}
+
+// index returns the position of key in the batch, or -1.
+func (p *nodePropPrefetch) index(id uint64, key string) int {
+	if id != p.id {
+		return -1
+	}
+	for i, k := range p.keys {
+		if k == key {
+			return i
+		}
+	}
+	return -1
+}
+
+// NodeProperty implements [expr.NodeResolver].
+func (p *nodePropPrefetch) NodeProperty(id uint64, key string) (expr.Value, bool) {
+	i := p.index(id, key)
+	if i < 0 {
+		return lazyNodeResolver{g: p.g}.NodeProperty(id, key)
+	}
+	if !p.present[i] {
+		return nil, false
+	}
+	if v := p.conv[i]; v != nil {
+		return v, true
+	}
+	v, ok := scalarToExpr(p.vals[i])
+	if !ok {
+		return lazyNodeResolver{g: p.g}.NodeProperty(id, key)
+	}
+	p.conv[i] = v
+	return v, true
+}
+
+// NodeDateProperty implements the evaluator's unboxed Date read, as
+// [lazyNodeResolver.NodeDateProperty] does, from the batch.
+func (p *nodePropPrefetch) NodeDateProperty(id uint64, key string) (days int64, isDate, present bool) {
+	i := p.index(id, key)
+	if i < 0 {
+		return lazyNodeResolver{g: p.g}.NodeDateProperty(id, key)
+	}
+	if !p.present[i] {
+		return 0, false, false
+	}
+	days, isDate = scalarseam.DateDays(p.vals[i])
+	return days, isDate, true
+}
+
+// HasNodeLabel implements [expr.NodeResolver] through the shared resolver.
+func (p *nodePropPrefetch) HasNodeLabel(id uint64, label string) bool {
+	return lazyNodeResolver{g: p.g}.HasNodeLabel(id, label)
+}
+
+// scalarToExpr converts a scalar read to the runtime value [lpgPropToExpr]
+// makes of the same stored value. ok is false for a kind the scalar form
+// carries by kind only, which the caller reads boxed instead.
+func scalarToExpr(sv lpg.PropertyScalar) (expr.Value, bool) {
+	switch sv.Kind() {
+	case lpg.PropString:
+		s, _ := sv.String()
+		return expr.StringValue(s), true
+	case lpg.PropInt64:
+		i, _ := sv.Int64()
+		return expr.IntegerValue(i), true
+	case lpg.PropFloat64:
+		f, _ := sv.Float64()
+		return expr.FloatValue(f), true
+	case lpg.PropBool:
+		b, _ := sv.Bool()
+		return expr.BoolValue(b), true
+	case lpg.PropTemporal:
+		if days, ok := scalarseam.DateDays(sv); ok {
+			return temporalprop.ToExpr(lpg.Temporal{Kind: lpg.TemporalDate, Days: days}), true
+		}
+	}
+	return nil, false
+}
+
+// borrowPrefetched returns a lazy node from the unit's arena backed by a batch
+// read of keys, the use's prefetchKeys; see [pooledRowCtx.borrowLazy] for the
+// ownership of the slot.
+func (p *pooledRowCtx) borrowPrefetched(id uint64, g *lpg.ReadView[string, float64], keys []string) *expr.LazyNodeValue {
+	s := p.nextLazySlot()
+	s.pre.fill(g, id, keys)
+	s.node.Reset(id, &s.pre)
+	return &s.node
+}

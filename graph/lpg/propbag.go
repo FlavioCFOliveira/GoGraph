@@ -969,6 +969,48 @@ func (b *propBag) getScalar(key PropertyKeyID) (PropertyScalar, bool) {
 	return bagScalarAt(recs, off), true
 }
 
+// getScalars is [propBag.getScalar] for several keys of one bag (rmp #3336):
+// out[i] and present[i] answer pids[i], and a key whose known[i] is false is
+// absent. A wide bag's header is decoded once for all the keys instead of once
+// per key; every key is then found by the same binary search over the offset
+// index that [bagIndexSearch] runs, and decoded by the same [bagScalarAt].
+func (b *propBag) getScalars(pids []PropertyKeyID, known []bool, out []PropertyScalar, present []bool) {
+	buf := b.bytes()
+	if b.mapped() != nil || !bagIndexed(buf) {
+		for i, pid := range pids {
+			if known[i] {
+				out[i], present[i] = b.getScalar(pid)
+			} else {
+				out[i], present[i] = PropertyScalar{}, false
+			}
+		}
+		return
+	}
+	n, offW, idx, rs := bagIndexHeader(buf)
+	recs := buf[rs:]
+	for i, pid := range pids {
+		out[i], present[i] = PropertyScalar{}, false
+		if !known[i] {
+			continue
+		}
+		lo, hi := 0, n
+		for lo < hi {
+			m := int(uint(lo+hi) >> 1)
+			if k, _ := bagKeyAt(recs, int(bagUint(buf, idx+m*offW, offW))); k < pid {
+				lo = m + 1
+			} else {
+				hi = m
+			}
+		}
+		if lo < n {
+			off := int(bagUint(buf, idx+lo*offW, offW))
+			if k, _ := bagKeyAt(recs, off); k == pid {
+				out[i], present[i] = bagScalarAt(recs, off), true
+			}
+		}
+	}
+}
+
 // bagScalarAt decodes the record at off into a [PropertyScalar] without
 // building a [PropertyValue]. A string aliases buf exactly as [bagDecodeAt]'s
 // does; a temporal or a list is reported by kind only, as [scalarOf] reports

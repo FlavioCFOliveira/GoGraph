@@ -724,6 +724,17 @@ type buildOpts struct {
 	// everywhere else, where every hop keeps boxing its edge id.
 	unreadRelMemo *unreadRelMemo
 	unreadRelRoot ir.LogicalPlan
+	// idListMemo is the plan-cache entry's memo of the collected lists that may
+	// carry node ids (rmp #3335; collect_id_carry.go), and idListRoot the plan it
+	// describes. Set under exactly the conditions unreadRelMemo is; nil
+	// everywhere else, where every list is built whole.
+	idListMemo *idListMemo
+	idListRoot ir.LogicalPlan
+	// idElementLists names the collected lists of this build that hold node ids
+	// and are unwound: the UNWIND element of such a list is a node column
+	// ([buildOpts.unwindsIDList]). Written only by the serial build of the
+	// collect() aggregate, before the UNWIND above it is built.
+	idElementLists map[string]struct{}
 	// relTypeIndexDisabled keeps every typed hop on the full scan. It is set only
 	// from [Engine.disableRelTypeIndexForTest], so a differential test can obtain
 	// the scan's answer for the same graph and query (rmp #3332).
@@ -3377,6 +3388,7 @@ func (e *Engine) buildReadPhysicalNotes(
 	if entry != nil && inTx == nil && plan == entry.plan && len(entry.hints) == 0 &&
 		len(entry.hintJoins) == 0 && len(bopts.reorderSwap) == 0 && len(bopts.anchorSwap) == 0 {
 		bopts.unreadRelMemo, bopts.unreadRelRoot = &entry.unreadRels, entry.plan
+		bopts.idListMemo, bopts.idListRoot = &entry.idLists, entry.plan
 	}
 	bopts.streamed = streamed
 	switch {
@@ -6244,6 +6256,9 @@ type planCacheEntry struct {
 	// unreadRels memoises the Expand nodes of plan whose relationship column
 	// nothing reads (rmp #3334). See [unreadRelMemo].
 	unreadRels unreadRelMemo
+	// idLists memoises the collected lists of plan that may carry node ids (rmp
+	// #3335). See [idListMemo].
+	idLists idListMemo
 }
 
 // nodeScalarUseMemo memoises [analyseNodeScalarUse] per AST expression for the
@@ -11998,7 +12013,12 @@ func endScopeAt(plan ir.LogicalPlan, bopts *buildOpts) {
 		// projection off the heap on the per-execution read path.
 		var buf [8]string
 		scalarOut := buf[:0]
+		carrying := bopts.carriesNodeIDs(p) || bopts.rollUpCarriesIDs(p)
 		for i := range p.Items {
+			if caseItemCarriesID(carrying, p.Items[i].Expr, p.Items[i].Name, bopts) {
+				// Carries a node as its id (rmp #3335): a node column.
+				continue
+			}
 			if boundaryItemIsScalar(p.Items[i].Expr, p.Items[i].Name, bopts) {
 				scalarOut = append(scalarOut, p.Items[i].Name)
 			}
@@ -12415,8 +12435,10 @@ func buildOperatorRec(
 			bopts.lazyEntities = true
 			defer func() { bopts.lazyEntities = false }()
 		}
-		// A carrier projection forwards its bare node items as ids (rmp #3326).
-		if bopts.carriesNodeIDs(p) {
+		// A carrier projection forwards its bare node items as ids (rmp #3326),
+		// and so does the inner projection of a pattern comprehension whose
+		// list carries ids (rmp #3335, collect_id_carry.go).
+		if bopts.carriesNodeIDs(p) || bopts.rollUpCarriesIDs(p) {
 			bopts.carryNodeIDProj = true
 			defer func() { bopts.carryNodeIDProj = false }()
 		}
@@ -13184,7 +13206,15 @@ func buildOperatorRec(
 		// Without this, `UNWIND range(0, 20) AS i` would project i=14 as
 		// node#14 whenever a node with internal id 14 happened to exist —
 		// breaking downstream `list[i]` (Match4 [4] setup query).
-		if bopts != nil && p.ElementVar != "" {
+		//
+		// The one exception is a collected list that carries node ids (rmp
+		// #3335, collect_id_carry.go): its elements are the ids of plain nodes,
+		// so the element column is a node column, read as a MATCH-bound node is.
+		if bopts.unwindsIDList(p) && p.ElementVar != "" {
+			delete(bopts.scalarCols, p.ElementVar)
+			delete(bopts.projAliasScalarCols, p.ElementVar)
+			delete(bopts.aggKeyScalarCols, p.ElementVar)
+		} else if bopts != nil && p.ElementVar != "" {
 			if bopts.scalarCols == nil {
 				bopts.scalarCols = make(map[string]struct{})
 			}
@@ -14560,11 +14590,14 @@ func tryBuildParallelAggregateScan(
 	// decision and the resulting numeric bound (rmp #2668).
 	// Decided once, at build time: the carrier set is the build's (rmp #3326).
 	carryKeys := bopts.carriesNodeIDs(p)
+	// So is the set of collect() lists that carry ids (rmp #3335): the scan
+	// variable is the only binding, a plain node.
+	idArgs := collectIDArgs(p, schemaSnap, bopts, true)
 	factory := func(ids []graph.NodeID) (exec.Operator, error) {
 		wWalker := &lpgNodeWalker{g: g, morsel: ids}
 		scan := exec.NewAllNodesScan(wWalker)
 		wBopts := bopts.forWorker()
-		wItems, _ := buildAggPreProjItems(p, schemaSnap, g, params, reg, wBopts, false, carryKeys)
+		wItems, _ := buildAggPreProjItems(p, schemaSnap, g, params, reg, wBopts, false, carryKeys, idArgs)
 		cp, colOK, cerr := tryBuildColumnarAggInput(p, wItems, scan, schemaSnap, g, wBopts)
 		if cerr != nil {
 			return nil, cerr
@@ -14584,7 +14617,7 @@ func tryBuildParallelAggregateScan(
 	// tryBuildParallelScanProject's probe).
 	if _, perr := exec.NewProject(exec.NewAllNodesScan(&lpgNodeWalker{g: g, morsel: []graph.NodeID{}}),
 		func() []exec.ProjectionItem {
-			items, _ := buildAggPreProjItems(p, schemaSnap, g, params, reg, bopts.forWorker(), false, carryKeys)
+			items, _ := buildAggPreProjItems(p, schemaSnap, g, params, reg, bopts.forWorker(), false, carryKeys, idArgs)
 			return items
 		}()); perr != nil {
 		return nil, false, perr
@@ -15078,7 +15111,8 @@ func buildEagerAggregation(
 	// Built by the shared helper so the serial EagerAggregation and the parallel
 	// aggregate scan (#2111) evaluate every key and argument through the SAME
 	// closures, byte-identically.
-	items, keyCols := buildAggPreProjItems(p, schemaSnap, capturedG, capturedParams, capturedReg, capturedBopts, capturedBopts != nil && capturedBopts.pinnedRead, capturedBopts.carriesNodeIDs(p))
+	idArgs := collectIDArgs(p, schemaSnap, capturedBopts, true)
+	items, keyCols := buildAggPreProjItems(p, schemaSnap, capturedG, capturedParams, capturedReg, capturedBopts, capturedBopts != nil && capturedBopts.pinnedRead, capturedBopts.carriesNodeIDs(p), idArgs)
 
 	// Wrap child with the pre-projection. When the grouping keys and aggregate
 	// arguments are scalar-property accesses on a bound node and the child emits raw
@@ -15160,6 +15194,7 @@ func buildAggPreProjItems(
 	reg expr.FunctionRegistry,
 	bopts *buildOpts,
 	reuseNodeKeys, carryNodeKeys bool,
+	idArgs []bool,
 ) ([]exec.ProjectionItem, []int) {
 	items := make([]exec.ProjectionItem, 0, len(p.GroupBy)+len(p.Aggregates))
 
@@ -15188,6 +15223,16 @@ func buildAggPreProjItems(
 
 	// Aggregate argument projections.
 	for i := range p.Aggregates {
+		if i < len(idArgs) && idArgs[i] {
+			// A collect() whose list carries node ids (rmp #3335,
+			// collect_id_carry.go): a plain node argument is passed as its raw
+			// cell; every other binding is built as [newAggregationEval] builds
+			// it (see [newAggregationNodeRefEval]).
+			v, _ := p.Aggregates[i].ArgumentExpr.(*ast.Variable)
+			eval, _ := newAggregationNodeRefEval(v, schemaSnap, g, params, reg, bopts)
+			items = append(items, exec.ProjectionItem{Alias: p.Aggregates[i].OutputName, Eval: eval})
+			continue
+		}
 		items = append(items, aggArgItem(&p.Aggregates[i], schemaSnap, g, params, reg, bopts))
 	}
 	return items, keyCols
@@ -17055,12 +17100,13 @@ func upgradeNodeIDToValue(v expr.Value, g *lpg.ReadView[string, float64]) expr.V
 		return v
 	}
 	id := graph.NodeID(iv)
-	// Resolve still gates identity: it distinguishes a genuine NodeID from a
-	// plain integer that merely falls in NodeID range. Once identity is
+	// The mapper still gates identity: it distinguishes a genuine NodeID from a
+	// plain integer that merely falls in NodeID range. Exists answers it without
+	// the shard lock Resolve takes (rmp #3337). Once identity is
 	// confirmed we fetch properties and labels by NodeID, skipping the two
 	// internal external-key → NodeID lookups that NodeProperties/NodeLabels
 	// would otherwise perform — 3 Mapper ops per node collapse to 1.
-	if _, resolved := g.AdjList().Mapper().Resolve(id); !resolved {
+	if !g.AdjList().Mapper().Exists(id) {
 		return v
 	}
 	// Materialise the property map directly from storage into expr form — one
@@ -17158,6 +17204,21 @@ type nodeScalarUse struct {
 	needsLabelList bool
 	needsKeyNames  bool
 	needsWholeNode bool
+	// pathLengthOnly is set, together with needsWholeNode, on a variable whose
+	// ONLY use is as the bare argument of length() (rmp #3335). The two path
+	// reconstructions of [populateRowCtx] then bind a path that carries only its
+	// number of relationships ([pathLengthOnlyValue]); every other binding of the
+	// name — a node, a relationship, a list — keeps needsWholeNode and is built as
+	// before.
+	pathLengthOnly bool
+	// keyReads counts the property reads of the variable the expression spells
+	// (n.k, n["k"], n.k IS NULL), and prefetchKeys — set by
+	// [nodeScalarUse.finishPrefetch] when there are at least two — is the sorted
+	// set of keys they read (rmp #3336). A lazy node drawn from a pooled arena
+	// then reads all of them in one snapshot call ([nodePropPrefetch]). Read-only
+	// once the analysis returns.
+	keyReads     int
+	prefetchKeys []string
 	// nodeRefOnly is set by [analyseNodeScalarUse] for a variable read only for
 	// its identity by a subquery body (rmp #3198), whose seed row carries the id,
 	// or as a node element of a pattern predicate (rmp #3319), which reads only
@@ -17230,6 +17291,9 @@ func analyseNodeScalarUse(e ast.Expression) (uses map[string]*nodeScalarUse, bai
 	// subquery body EXPRESSION reads (a property receiver); nil until the walk
 	// meets a subquery or a pattern.
 	var subqIdentity map[string]bool
+	// lengthUse collects the names read as the bare argument of length() (rmp
+	// #3335); nil until the walk meets one.
+	var lengthUse map[string]struct{}
 	get := func(name string) *nodeScalarUse {
 		u, ok := uses[name]
 		if !ok {
@@ -17258,7 +17322,9 @@ func analyseNodeScalarUse(e ast.Expression) (uses map[string]*nodeScalarUse, bai
 			return
 		case *ast.Property:
 			if rv, ok := v.Receiver.(*ast.Variable); ok {
-				get(rv.Name).keys[v.Key] = struct{}{}
+				u := get(rv.Name)
+				u.keys[v.Key] = struct{}{}
+				u.keyReads++
 				return
 			}
 			walk(v.Receiver)
@@ -17274,7 +17340,9 @@ func analyseNodeScalarUse(e ast.Expression) (uses map[string]*nodeScalarUse, bai
 			// statically resolved, so the whole node is required.
 			if rv, ok := v.Expr.(*ast.Variable); ok {
 				if sl, ok := v.Index.(*ast.StringLiteral); ok {
-					get(rv.Name).keys[sl.Value] = struct{}{}
+					u := get(rv.Name)
+					u.keys[sl.Value] = struct{}{}
+					u.keyReads++
 					return
 				}
 			}
@@ -17313,9 +17381,27 @@ func analyseNodeScalarUse(e ast.Expression) (uses map[string]*nodeScalarUse, bai
 			if v.Operator == "IS NULL" || v.Operator == "IS NOT NULL" {
 				if p, ok := v.Operand.(*ast.Property); ok {
 					if rv, ok := p.Receiver.(*ast.Variable); ok {
-						get(rv.Name).presenceKeys[p.Key] = struct{}{}
+						u := get(rv.Name)
+						u.presenceKeys[p.Key] = struct{}{}
+						u.keyReads++
 						return
 					}
+				}
+				// A bare variable tested for null (rmp #3335; `WHERE d IS NOT
+				// NULL` over a CASE result carried as an id) reads no state of
+				// the entity: a plain node's raw cell is null exactly when the
+				// materialised node is. Recorded like a pattern predicate's
+				// identity read, so it binds the raw cell when nothing else in
+				// the expression needs the node.
+				if rv, ok := v.Operand.(*ast.Variable); ok {
+					get(rv.Name)
+					if subqIdentity == nil {
+						subqIdentity = map[string]bool{}
+					}
+					if _, seen := subqIdentity[rv.Name]; !seen {
+						subqIdentity[rv.Name] = false
+					}
+					return
 				}
 			}
 			walk(v.Operand)
@@ -17328,6 +17414,16 @@ func analyseNodeScalarUse(e ast.Expression) (uses map[string]*nodeScalarUse, bai
 			// returns the entity's full property map, which must be materialised in
 			// full, so it falls through to the bare-variable needsWholeNode path.
 			if classifyFieldExtractor(v, get) {
+				return
+			}
+			// length(<bare variable>) (rmp #3335): recorded, and resolved after
+			// the walk — see lengthUse below.
+			if name, ok := lengthArgVariable(v); ok {
+				get(name)
+				if lengthUse == nil {
+					lengthUse = map[string]struct{}{}
+				}
+				lengthUse[name] = struct{}{}
 				return
 			}
 			for _, a := range v.Args {
@@ -17376,6 +17472,46 @@ func analyseNodeScalarUse(e ast.Expression) (uses map[string]*nodeScalarUse, bai
 		}
 	}
 	walk(e)
+	resolveDeferredUses(get, lengthUse, subqIdentity)
+	// C1 reconciliation (#1638): a key recorded BOTH as a value use (keys) and a
+	// presence use (presenceKeys) is value-needed — e.g. `r.k IS NOT NULL AND
+	// r.k > x` reads k as both. Drop every such key from presenceKeys so the two
+	// sets are disjoint and the relationship path never substitutes a placeholder
+	// for a key whose actual value the expression also dereferences.
+	for _, u := range uses {
+		u.finishPrefetch()
+		if len(u.presenceKeys) == 0 {
+			continue
+		}
+		for k := range u.presenceKeys {
+			if _, alsoValue := u.keys[k]; alsoValue {
+				delete(u.presenceKeys, k)
+			}
+		}
+		u.internPresenceMaps()
+	}
+	return uses, bailout
+}
+
+// resolveDeferredUses settles, after [analyseNodeScalarUse]'s walk, the uses the
+// walk only recorded: the arguments of length() (rmp #3335) and the identity
+// reads of subquery bodies, pattern predicates and null tests (rmp #3198,
+// #3319, #3335). Split out of the walk to keep its complexity in bounds.
+func resolveDeferredUses(get func(string) *nodeScalarUse, lengthUse map[string]struct{}, subqIdentity map[string]bool) {
+	// rmp #3335: a variable read only as the argument of length() is bound as a
+	// length-only path when it is a path ([pathLengthOnlyValue]); every other
+	// binding of it, and a variable with any other use, is loaded whole, as a
+	// bare reference always was. Resolved BEFORE the identity reads below, so a
+	// variable that is both measured and null-tested is never bound as a raw id.
+	for name := range lengthUse {
+		u := get(name)
+		if u.otherwiseUnused() {
+			if _, identity := subqIdentity[name]; !identity {
+				u.pathLengthOnly = true
+			}
+		}
+		u.needsWholeNode = true
+	}
 	// rmp #3198: a variable a subquery body reads only for its identity, and that
 	// nothing else in the expression needs, binds its raw node id. The seed of the
 	// subquery's inner pipeline is the id ([downgradeForRow]), and a pattern
@@ -17392,31 +17528,43 @@ func analyseNodeScalarUse(e ast.Expression) (uses map[string]*nodeScalarUse, bai
 	for name, inExpr := range subqIdentity {
 		u := get(name)
 		switch {
-		case !u.needsWholeNode && len(u.keys) == 0 && len(u.presenceKeys) == 0 &&
-			!u.needsLabels && !u.hasScalarFnNeed():
+		case u.otherwiseUnused():
 			u.needsWholeNode = true
 			u.nodeRefOnly = true
 		case inExpr:
 			u.needsWholeNode = true
 		}
 	}
-	// C1 reconciliation (#1638): a key recorded BOTH as a value use (keys) and a
-	// presence use (presenceKeys) is value-needed — e.g. `r.k IS NOT NULL AND
-	// r.k > x` reads k as both. Drop every such key from presenceKeys so the two
-	// sets are disjoint and the relationship path never substitutes a placeholder
-	// for a key whose actual value the expression also dereferences.
-	for _, u := range uses {
-		if len(u.presenceKeys) == 0 {
-			continue
-		}
-		for k := range u.presenceKeys {
-			if _, alsoValue := u.keys[k]; alsoValue {
-				delete(u.presenceKeys, k)
-			}
-		}
-		u.internPresenceMaps()
+}
+
+// otherwiseUnused reports whether the walk recorded no read of the variable at
+// all: no whole-node use, no property, presence, label or field-extractor read.
+func (u *nodeScalarUse) otherwiseUnused() bool {
+	return !u.needsWholeNode && len(u.keys) == 0 && len(u.presenceKeys) == 0 &&
+		!u.needsLabels && !u.hasScalarFnNeed()
+}
+
+// finishPrefetch sets prefetchKeys from keyReads and the key sets: the sorted
+// union of keys and presenceKeys when the expression reads the variable's
+// properties at least twice, nil otherwise (rmp #3336). A single read is served
+// as well by one lookup as by one batch, and the batch would cost the slot
+// bookkeeping for nothing.
+func (u *nodeScalarUse) finishPrefetch() {
+	u.prefetchKeys = nil
+	if u.keyReads < 2 || len(u.keys)+len(u.presenceKeys) == 0 {
+		return
 	}
-	return uses, bailout
+	ks := make([]string, 0, len(u.keys)+len(u.presenceKeys))
+	for k := range u.keys {
+		ks = append(ks, k)
+	}
+	for k := range u.presenceKeys {
+		if _, dup := u.keys[k]; !dup {
+			ks = append(ks, k)
+		}
+	}
+	slices.Sort(ks)
+	u.prefetchKeys = ks
 }
 
 // presenceInternMaxKeys bounds the interned presence table at 2^4 = 16 maps per
@@ -17459,6 +17607,19 @@ func (u *nodeScalarUse) internPresenceMaps() {
 	}
 	// presenceMaps[0] stays nil: the per-row build returned an absent map when no
 	// key was present, and box-at-sink must keep seeing exactly that.
+}
+
+// lengthArgVariable reports the variable of a call length(<bare variable>): a
+// single-argument, non-DISTINCT, non-namespaced call of length.
+func lengthArgVariable(v *ast.FunctionInvocation) (string, bool) {
+	if len(v.Namespace) != 0 || v.Distinct || v.CountStar || len(v.Args) != 1 || !strings.EqualFold(v.Name, "length") {
+		return "", false
+	}
+	rv, ok := v.Args[0].(*ast.Variable)
+	if !ok {
+		return "", false
+	}
+	return rv.Name, true
 }
 
 // classifyFieldExtractor recognises a call of the form f(<bare variable>) where
@@ -17817,10 +17978,16 @@ func upgradeNodeIDToValuePartial(v expr.Value, g *lpg.ReadView[string, float64],
 		return v
 	}
 	id := graph.NodeID(iv)
-	if _, resolved := g.AdjList().Mapper().Resolve(id); !resolved {
+	if !g.AdjList().Mapper().Exists(id) {
 		return v
 	}
 	if arena != nil {
+		// Two or more property reads: one batch read backs them all (rmp
+		// #3336, node_prop_prefetch.go). Only on the arena path, whose slot
+		// holds the batch's buffers from row to row.
+		if len(use.prefetchKeys) != 0 {
+			return arena.borrowPrefetched(uint64(id), g, use.prefetchKeys)
+		}
 		return arena.borrowLazy(uint64(id), lazyResolver(bopts, g))
 	}
 	return expr.NewLazyNodeValue(uint64(id), lazyResolver(bopts, g))
@@ -17867,7 +18034,7 @@ func buildPartialNodeValueForFn(v expr.Value, g *lpg.ReadView[string, float64], 
 		return expr.NodeValue{}, false
 	}
 	id := graph.NodeID(iv)
-	if _, resolved := g.AdjList().Mapper().Resolve(id); !resolved {
+	if !g.AdjList().Mapper().Exists(id) {
 		return expr.NodeValue{}, false
 	}
 	nv := expr.NodeValue{ID: uint64(id)}
@@ -17908,7 +18075,7 @@ func buildNodeValueFromID(id graph.NodeID, g *lpg.ReadView[string, float64]) exp
 	if g == nil {
 		return expr.NodeValue{ID: uint64(id)}
 	}
-	if _, resolved := g.AdjList().Mapper().Resolve(id); !resolved {
+	if !g.AdjList().Mapper().Exists(id) {
 		return expr.NodeValue{ID: uint64(id)}
 	}
 	props := nodePropsToExprMap(g, id)
@@ -18186,7 +18353,7 @@ type pooledRowCtx struct {
 	// variables. It is nil on a unit made for a wider schema, which is never
 	// pooled and whose slots [pooledRowCtx.slotsFor] allocates instead.
 	buf     *[rowCtxPoolMaxSchema]expr.Value
-	lazy    []expr.LazyNodeValue         // arena of reusable lazy node structs
+	lazy    []lazyNodeSlot               // arena of reusable lazy node structs (and their batches, rmp #3336)
 	rels    []expr.LazyRelationshipValue // arena of reusable lazy relationship structs (rmp #3104)
 	used    int32                        // cursor into lazy; reset to 0 on each acquire
 	relUsed int32                        // cursor into rels; reset to 0 on each acquire
@@ -18268,17 +18435,21 @@ func (p *pooledRowCtx) slotsFor(width int) []expr.Value {
 // a distinct arena slot (the cursor advances per call within one populateRowCtx
 // pass), so two variables in the same row never alias one struct.
 func (p *pooledRowCtx) borrowLazy(id uint64, res expr.NodeResolver) *expr.LazyNodeValue {
-	if int(p.used) < len(p.lazy) {
-		v := &p.lazy[p.used]
-		p.used++
-		v.Reset(id, res)
-		return v
+	s := p.nextLazySlot()
+	s.node.Reset(id, res)
+	return &s.node
+}
+
+// nextLazySlot returns the next slot of the unit's lazy-node arena, growing it
+// when every slot is in use by the row. Each call within one populateRowCtx pass
+// returns a distinct slot.
+func (p *pooledRowCtx) nextLazySlot() *lazyNodeSlot {
+	if int(p.used) >= len(p.lazy) {
+		p.lazy = append(p.lazy, lazyNodeSlot{})
 	}
-	p.lazy = append(p.lazy, expr.LazyNodeValue{})
-	v := &p.lazy[len(p.lazy)-1]
+	s := &p.lazy[p.used]
 	p.used++
-	v.Reset(id, res)
-	return v
+	return s
 }
 
 // borrowLazyRel is [pooledRowCtx.borrowLazy] for a relationship (rmp #3104): it
@@ -18388,6 +18559,25 @@ func populateRowCtx(slots []expr.Value, row exec.Row, bp *rowBindPlan, arena *po
 			continue
 		}
 		if k := b.kind; k&bindEntityKinds != 0 {
+			// Demand gate (rmp #3335): on a gated plan a variable the expression
+			// never names needs no value at all, whatever its kind. Every branch
+			// below — and the node branch they fall through to — would leave it
+			// absent anyway, after building it: a path or a variable-length
+			// relationship list read every node and relationship of the hop
+			// list first (Q087's `WHERE x <> b` built the shortest path of
+			// every row). The edge branch skipped already (#1630).
+			if gated && k&bindScalarUsed == 0 {
+				continue
+			}
+			// length(p) as the path's only use (rmp #3335): the hop count is
+			// all the expression reads, so no node or relationship is loaded.
+			// The builders' success and failure conditions are kept exactly.
+			if gated && k&(bindPathChain|bindPathVLE) != 0 && b.use != nil && b.use.pathLengthOnly {
+				if v, ok := pathLengthOnlyValue(row, b); ok {
+					slots[i] = v
+					continue
+				}
+			}
 			// The four entity reconstructions, in the order the name-keyed
 			// ladder ran them. Each may FAIL — a column that is absent, of the
 			// wrong kind, or a path with no nodes — and a failure falls through
@@ -20058,6 +20248,21 @@ func buildIRProjection(
 				// aggregation pre-projection does, rmp #2890). An expression
 				// the analysis cannot classify loads only the names it can read
 				// ([nodeRefsUse]), each whole, on fresh slots.
+				if caseItemCarriesID(bopts != nil && bopts.carryNodeIDProj, capturedExpr, name, bopts) {
+					// A CASE item of a carrier projection whose results are plain
+					// nodes emits the chosen node as its id (rmp #3335,
+					// [caseCarryUses]). Its value can escape, so its context
+					// takes no lazy arena; it is not fused.
+					uses, _ := caseCarryUses(capturedExpr, bopts)
+					casePlan := newRowBindPlan(schemaSnap, capturedBopts, capturedG, uses)
+					evalFn = func(row exec.Row) (expr.Value, error) {
+						countProjRowCtxBuild()
+						v, err := evalRowPooledOwned(capturedExpr, row, casePlan, capturedParams, capturedReg)
+						return carryCaseResult(v), err
+					}
+					projItems[i] = exec.ProjectionItem{Alias: name, Eval: evalFn}
+					continue
+				}
 				scalarUse, bail := analyseNodeScalarUseFor(bopts, capturedExpr)
 				projectsWholeNode := false
 				for _, u := range scalarUse {
@@ -20152,6 +20357,11 @@ func buildIRProjection(
 				continue
 			}
 			if _, isVar := item.Expr.(*ast.Variable); isVar {
+				continue
+			}
+			// A CASE item that carries a node as its id is a node column (rmp
+			// #3335, [caseCarryUses]).
+			if caseItemCarriesID(bopts.carryNodeIDProj, item.Expr, item.Name, bopts) {
 				continue
 			}
 			// Skip when the alias name was already in the INPUT schema as
@@ -21569,7 +21779,7 @@ func buildScalarPropertyChunkFiller(nodeChunkCol int, propName string, g *lpg.Re
 		if src.IsInt64Column(nodeChunkCol) {
 			if id64, valid := src.Int64(nodeChunkCol, srcRow); valid {
 				id := graph.NodeID(id64)
-				if _, resolved := g.AdjList().Mapper().Resolve(id); resolved {
+				if g.AdjList().Mapper().Exists(id) {
 					fillScalarProperty(dst, dstCol, g, id, propName)
 					return nil
 				}
@@ -22091,7 +22301,7 @@ func rowNodeID(row exec.Row, b *boundVar, bp *rowBindPlan) (graph.NodeID, bool) 
 	id := graph.NodeID(iv)
 	// The identity gate both node upgrades apply: an unresolved integer stays an
 	// integer in the boxed path, which the typed leaves do not model.
-	if _, resolved := bp.g.AdjList().Mapper().Resolve(id); !resolved {
+	if !bp.g.AdjList().Mapper().Exists(id) {
 		return 0, false
 	}
 	return id, true
@@ -22570,7 +22780,7 @@ func buildScalarPropertyFiller(nodeCol int, propName string, g *lpg.ReadView[str
 		if nodeCol < len(row) {
 			if iv, isInt := row[nodeCol].(expr.IntegerValue); isInt {
 				id := graph.NodeID(iv)
-				if _, resolved := g.AdjList().Mapper().Resolve(id); resolved {
+				if g.AdjList().Mapper().Exists(id) {
 					fillScalarProperty(dst, col, g, id, propName)
 					return nil
 				}

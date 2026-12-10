@@ -152,10 +152,12 @@ func (m *Mapper[N]) LoadFrom(entries []MapperEntry[N], next *[MapperShards]uint6
 		m.rebuildIndexLocked(s, keyIndexGroupsFor(len(bucket)))
 		for i, ie := range bucket {
 			if i > 0 && ie.intra == bucket[i-1].intra {
+				s.publishLiveLocked()
 				s.mu.Unlock()
 				return fmt.Errorf("%w: shard %d duplicate intra index %d", ErrMapperEntryCorrupted, shardIdx, ie.intra)
 			}
 			if _, dup := m.lookupLocked(s, uint64(shardIdx), ie.key); dup {
+				s.publishLiveLocked()
 				s.mu.Unlock()
 				return fmt.Errorf("%w: shard %d duplicate key", ErrMapperEntryCorrupted, shardIdx)
 			}
@@ -164,6 +166,9 @@ func (m *Mapper[N]) LoadFrom(entries []MapperEntry[N], next *[MapperShards]uint6
 			m.indexKeyLocked(s, uint64(shardIdx), ie.key, ie.intra)
 		}
 		s.next = max(hw, top)
+		// Published on every exit, the error ones above included, so Exists
+		// agrees with Resolve on whatever the shard holds (rmp #3337).
+		s.publishLiveLocked()
 		s.mu.Unlock()
 	}
 
@@ -254,6 +259,7 @@ func (m *Mapper[N]) PlaceUnborn(k N, id NodeID) (placed bool, err error) {
 	s := &m.shards[shardIdx]
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	defer s.publishLiveLocked()
 	if cur, ok := m.lookupLocked(s, shardIdx, k); ok {
 		if cur == id {
 			return false, nil
@@ -304,6 +310,7 @@ func (m *Mapper[N]) Unplace(k N, id NodeID) bool {
 	if cur, ok := m.lookupLocked(s, shardIdx, k); !ok || cur != id {
 		return false
 	}
+	defer s.publishLiveLocked()
 	// The index entry goes first: removing it rehashes the keys it shifts,
 	// which reads them from the slots, k's own included until it is cleared.
 	m.unindexKeyLocked(s, k, idx)
