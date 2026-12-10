@@ -613,9 +613,20 @@ func newEdgePropColsBuilder(base *edgePropCols, length int) edgePropColsBuilder 
 }
 
 // block returns the built block, or the source block when no set was applied.
+//
+// The built block's column slice is returned at exact length (cap == len).
+// A set that adds a (key, kind) column appends to it, and append growth leaves
+// spare capacity that a published block never uses: the block is immutable and
+// every later write copies the slice afresh ([edgePropCols.clone]). The spare
+// headers are zeroed but still scanned by every GC cycle, since an
+// edgePropColumn holds pointers up to its last word (rmp #3353 measured 56 MB
+// of such slack, 17% of all column headers, on the Portal BASE store).
 func (b *edgePropColsBuilder) block() *edgePropCols {
 	if b.out == nil {
 		return b.base
+	}
+	if cols := b.out.cols; cap(cols) > len(cols) {
+		b.out.cols = append(make([]edgePropColumn, 0, len(cols)), cols...)
 	}
 	return b.out
 }
