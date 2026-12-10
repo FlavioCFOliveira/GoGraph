@@ -484,12 +484,14 @@ type adjEntry[W any] struct {
 	weights    []W
 	handles    []uint64 // nil unless AddEdgeH supplied a handle; parallel to neighbours when set
 	labels     []uint32 // nil unless SetEdgeLabelSlot set one; parallel to neighbours when set; 0 == no label
-	// hidx caches this entry's handle-to-slot index ([EntryView.SlotOfHandle]),
-	// built on the first by-handle lookup of an entry of at least
-	// [handleIndexMinDegree] slots. The entry's columns are immutable once
-	// published, so the index never goes stale; it is atomic only because two
-	// readers may build it at once (rmp #3305).
-	hidx atomic.Pointer[entryHandleIndex]
+	// idx holds this entry's lazily built lookup indexes: the handle-to-slot
+	// index ([AdjList.SlotLabelOfHandle]; rmp #3305) and the destination-ordered
+	// slot index ([AdjList.slotsTo]; rmp #3340). It is nil until the first
+	// indexed lookup of an entry large enough to build one. The entry's columns
+	// are immutable once published, so no index ever goes stale; the pointers
+	// are atomic only because two readers may build them at once. One pointer
+	// for both keeps adjEntry at 128 bytes (heapshape_test.go).
+	idx atomic.Pointer[entryIndexes]
 }
 
 // AuxColumn is an opaque, immutable per-entry side column the higher layer

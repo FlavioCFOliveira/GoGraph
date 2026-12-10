@@ -124,11 +124,12 @@ func (e *adjEntry[W]) slotOfHandle(h uint64) int {
 	if len(hs) < handleIndexMinDegree {
 		return scanHandles(hs, h)
 	}
-	x := e.hidx.Load()
+	ix := e.indexes()
+	x := ix.handles.Load()
 	if x == nil {
 		x = buildEntryHandleIndex(hs)
-		if !e.hidx.CompareAndSwap(nil, x) {
-			x = e.hidx.Load()
+		if !ix.handles.CompareAndSwap(nil, x) {
+			x = ix.handles.Load()
 		}
 	}
 	if i, ok := slices.BinarySearch(x.keys, h); ok {

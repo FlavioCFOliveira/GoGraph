@@ -83,8 +83,9 @@ type ReadView[N comparable, W any] struct {
 	smallSrc atomic.Uint64
 
 	// inVisible is this view's snapshot verdict as the closure
-	// [ReadView.anyInSource] hands the adjacency walk, built on first use so a
-	// per-row existence check does not allocate it per call.
+	// [ReadView.anyInSource] and [ReadView.slotsTo] hand the adjacency
+	// ([ReadView.visibleVerdict]), built on first use so a per-row existence
+	// check does not allocate it per call.
 	inVisible atomic.Pointer[func(*commitInfo, uint64) bool]
 }
 
@@ -658,8 +659,17 @@ func anyInSourceAny(view any, dst graph.NodeID, sc *inedgeseam.Scratch, v inedge
 //
 // Safe for concurrent use with distinct sc values.
 func (v *ReadView[N, W]) anyInSource(dst graph.NodeID, sc *inedgeseam.Scratch, vis inedgeseam.Visitor) bool {
+	return inedgeseam.AnyInSourceAdj(v.g.adj, dst, v.visibleVerdict(), sc, vis)
+}
+
+// visibleVerdict returns this view's snapshot verdict for the adjacency's
+// versioned reads, or nil when the view reads the stored state (a nil snapshot,
+// or one that needs no walk), exactly as [Graph.EntryViewAsOf] and
+// [Graph.InNeighbourIDsAsOf] decide. The closure is built once per view and
+// cached ([ReadView.inVisible]), so a per-row read does not allocate it.
+func (v *ReadView[N, W]) visibleVerdict() func(*commitInfo, uint64) bool {
 	if _, _, walk := snapshotTimes(v.snap); !walk {
-		return inedgeseam.AnyInSourceAdj(v.g.adj, dst, nil, sc, vis)
+		return nil
 	}
 	visible := v.inVisible.Load()
 	if visible == nil {
@@ -670,7 +680,40 @@ func (v *ReadView[N, W]) anyInSource(dst graph.NodeID, sc *inedgeseam.Scratch, v
 		v.inVisible.CompareAndSwap(nil, &f)
 		visible = v.inVisible.Load()
 	}
-	return inedgeseam.AnyInSourceAdj(v.g.adj, dst, *visible, sc, vis)
+	return *visible
+}
+
+// slotsToReader is satisfied by every instantiation of *ReadView and by nothing
+// outside this package, because its method is unexported.
+type slotsToReader interface {
+	slotsTo(src, dst graph.NodeID, v inedgeseam.SlotVisitor) (bool, int)
+}
+
+// init registers the slot read with internal/inedgeseam, the module-private
+// route by which the Cypher engine's pattern evaluator reaches
+// [ReadView.slotsTo] (rmp #3340).
+func init() { inedgeseam.RegisterViewSlots(slotsToAny) }
+
+// slotsToAny is the registered form of [ReadView.slotsTo]. view must be a
+// *ReadView of any instantiation; anything else is a programming error and
+// panics.
+func slotsToAny(view any, src, dst graph.NodeID, v inedgeseam.SlotVisitor) (bool, int) {
+	r, ok := view.(slotsToReader)
+	if !ok {
+		panic(fmt.Sprintf("lpg: slotsTo on %T, want *lpg.ReadView", view))
+	}
+	return r.slotsTo(src, dst, v)
+}
+
+// slotsTo visits the slots of src's adjacency entry at this view's instant —
+// the entry [ReadView.EntryView] returns — whose neighbour is dst, in ascending
+// slot order, until vis stops, and reports whether it did and how many
+// neighbour cells it read. A large entry is searched through its cached
+// destination-ordered index rather than scanned (rmp #3340).
+//
+// Safe for concurrent use.
+func (v *ReadView[N, W]) slotsTo(src, dst graph.NodeID, vis inedgeseam.SlotVisitor) (bool, int) {
+	return inedgeseam.SlotsToAdj(v.g.adj, src, dst, v.visibleVerdict(), vis)
 }
 
 // init registers the per-slot type read with internal/reltypeseam, the

@@ -137,6 +137,14 @@ type patternEvaluator struct {
 	// counter, for the same reason as relTypeChecks.
 	incomingEntryReads uint64
 
+	// forwardSlotReads counts the neighbour cells of in-edge sources' forward
+	// lists read by [patternEvaluator.anyIncomingMatch] to find their slots into
+	// the node ([inedgeseam.SlotsTo]). It is the cost unit the destination-ordered
+	// entry index bounds to O(log d) per source of out-degree d where a scan of
+	// the forward list paid d (rmp #3340); the regression test reads it. A plain
+	// counter, for the same reason as relTypeChecks.
+	forwardSlotReads uint64
+
 	// Variable-length search state (rmp #2898; see pattern_eval_varlen.go).
 	//
 	// varLenRowTraversals and varLenTotalTraversals count the relationship slots
@@ -1422,11 +1430,35 @@ func (pe *patternEvaluator) matchIncoming(ctx context.Context, dstID graph.NodeI
 // returns at the view's snapshot, so visibility is unchanged; dstID itself, for
 // its self-loops, is visited last. Cancellation is checked per source, as the
 // general loop checks it.
+//
+// # Per-source slot reads (rmp #3340)
+//
+// A source's slots into dstID are read through [inedgeseam.SlotsTo] from the
+// one entry the view resolves, in ascending slot order, so the first qualifying
+// slot is the one the scan of [lpg.ReadView.EntryView] found first. A large
+// forward list is searched through the entry's destination-ordered index rather
+// than scanned, which made the check O(out-degree) per source.
+//
+// # No row in the visitor (rmp #3341)
+//
+// The visitor lives in the heap-resident evaluator, so whatever it holds
+// escapes. It used to hold row; in the recursive matcher row shares a struct
+// with the remaining steps ([varLenSearch]), so the escape analysis moved
+// every [patternEvaluator.matchPattern] step slice to the heap — one allocation
+// per evaluation of EVERY pattern predicate. The row is read here instead, once:
+// the far node's binding, the only thing [patternEvaluator.checkEndNode] reads
+// from it, is resolved before the walk.
 func (pe *patternEvaluator) anyIncomingMatch(ctx context.Context, dstID graph.NodeID, dstKey string, s step, row expr.RowContext) (bool, error) {
 	prev := pe.inVisit
-	pe.inVisit = incomingVisit{pe: pe, ctx: ctx, row: row, s: s, dstID: dstID, dstKey: dstKey}
+	pe.inVisit = incomingVisit{pe: pe, ctx: ctx, rel: s.rel, node: s.node, nodeProps: s.nodeProps, dstID: dstID, dstKey: dstKey}
 	defer func() { pe.inVisit = prev }()
 	v := &pe.inVisit
+	if np := s.node; np != nil && np.Variable != nil {
+		if bv, ok := row.Get(*np.Variable); ok {
+			v.endBound = true
+			v.endID, v.endResolved = nodeIDFromValue(bv, pe.g.AdjList().Mapper())
+		}
+	}
 	if !inedgeseam.AnyInSource(pe.g, dstID, &pe.inScratch, v) {
 		v.VisitInSource(dstID)
 	}
@@ -1435,16 +1467,29 @@ func (pe *patternEvaluator) anyIncomingMatch(ctx context.Context, dstID graph.No
 
 // incomingVisit is the [inedgeseam.Visitor] of
 // [patternEvaluator.anyIncomingMatch]: it decides one source at a time with the
-// general loop's per-source test.
+// general loop's per-source test, and is the [inedgeseam.SlotVisitor] of that
+// source's slots into the node.
 type incomingVisit struct {
-	pe     *patternEvaluator
-	ctx    context.Context //nolint:containedctx // per-call visitor state; reset by every anyIncomingMatch
-	row    expr.RowContext
-	s      step
-	dstKey string
-	dstID  graph.NodeID
-	found  bool
-	err    error
+	pe        *patternEvaluator
+	ctx       context.Context //nolint:containedctx // per-call visitor state; reset by every anyIncomingMatch
+	rel       *ast.RelationshipPattern
+	node      *ast.NodePattern
+	nodeProps *nodePropValues
+	dstKey    string
+	dstID     graph.NodeID
+	// endBound reports that the far node's variable is bound on the row; endID
+	// is its node, and endResolved is false when the bound value is NULL or
+	// not a node ([patternEvaluator.checkEndNode]).
+	endID       graph.NodeID
+	endBound    bool
+	endResolved bool
+	// src is the source being decided and srcKey its key, resolved at its first
+	// slot into the node (srcResolved).
+	src         graph.NodeID
+	srcKey      string
+	srcResolved bool
+	found       bool
+	err         error
 }
 
 // VisitInSource implements [inedgeseam.Visitor]: it reports whether id has a
@@ -1457,27 +1502,43 @@ func (v *incomingVisit) VisitInSource(id graph.NodeID) bool {
 		return true
 	}
 	pe.incomingEntryReads++
-	view := pe.g.EntryView(id)
-	for i, nb := range view.Neighbours {
-		if nb != v.dstID {
-			continue
-		}
-		key, resolved := pe.g.AdjList().Mapper().Resolve(id)
-		if !resolved {
-			return false
-		}
-		if !pe.edgeMatchesRel(id, v.dstID, key, v.dstKey, handleAt(view.Handles, i), cellAt(view.Labels, i), v.s.rel) {
-			continue // the slot's own type decides; a parallel slot may qualify (rmp #3310)
-		}
-		// The first QUALIFYING slot id → dstID decides: the far-node verdict is
-		// the pair's.
-		if pe.checkEndNode(v.s, id, v.row) {
-			v.found = true
+	v.src, v.srcKey, v.srcResolved = id, "", false
+	_, reads := inedgeseam.SlotsTo(pe.g, id, v.dstID, v)
+	pe.forwardSlotReads += uint64(reads)
+	return v.found
+}
+
+// VisitSlot implements [inedgeseam.SlotVisitor] for one slot v.src → v.dstID.
+// A slot whose own type does not qualify hands the verdict to the next parallel
+// slot (rmp #3310); the first QUALIFYING slot decides, because the far-node
+// verdict is the pair's. A source that no longer resolves is skipped.
+func (v *incomingVisit) VisitSlot(handle uint64, cell uint32) bool {
+	pe := v.pe
+	if !v.srcResolved {
+		key, ok := pe.g.AdjList().Mapper().Resolve(v.src)
+		if !ok {
 			return true
 		}
+		v.srcKey, v.srcResolved = key, true
+	}
+	if !pe.edgeMatchesRel(v.src, v.dstID, v.srcKey, v.dstKey, handle, cell, v.rel) {
 		return false
 	}
-	return false
+	v.found = v.endNodeOK(v.src)
+	return true
+}
+
+// endNodeOK is [patternEvaluator.checkEndNode] for id with the far node's row
+// binding already resolved by [patternEvaluator.anyIncomingMatch].
+func (v *incomingVisit) endNodeOK(id graph.NodeID) bool {
+	np := v.node
+	if np == nil {
+		return true
+	}
+	if v.endBound && (!v.endResolved || v.endID != id) {
+		return false
+	}
+	return v.pe.checkNodePattern(np, v.nodeProps, id)
 }
 
 // incomingSlotMatches applies the end-node filter, and the property map when the

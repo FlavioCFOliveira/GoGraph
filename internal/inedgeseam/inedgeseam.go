@@ -36,12 +36,25 @@
 // and a [Visitor] — an interface rather than a func value, so that a visitor
 // held by pointer does not escape to the heap per call.
 //
+// # The slots of one source into the node (rmp #3340)
+//
+// Deciding one source means reading the slots of its adjacency entry that point
+// at the node. The source's forward list is in insertion order, so finding them
+// by a scan costs the source's out-degree per source. [SlotsTo] visits those
+// slots instead, in ascending slot order, from ONE entry resolved at the view's
+// instant: graph/adjlist scans an entry of fewer than 32 slots and seeks a
+// larger one through a destination-ordered index it builds once per entry
+// version and caches on the immutable entry. graph/adjlist registers the read
+// ([AdjSlotsFunc]) and graph/lpg the view-level form ([ViewSlotsFunc]), as for
+// the walk above.
+//
 // # Concurrency
 //
 // The registrations are written once during package initialisation, before any
-// goroutine of the program can call [AnyInSource], and are read-only
-// afterwards. [AnyInSource] is safe for concurrent use with distinct Scratch
-// values; a Scratch must not be shared by concurrent calls.
+// goroutine of the program can call [AnyInSource] or [SlotsTo], and are
+// read-only afterwards. [AnyInSource] is safe for concurrent use with distinct
+// Scratch values; a Scratch must not be shared by concurrent calls. [SlotsTo] is
+// safe for concurrent use.
 package inedgeseam
 
 import (
@@ -68,9 +81,31 @@ type AdjFunc func(adj any, dst graph.NodeID, visible func(*mvcc.CommitInfo, uint
 // *lpg.ReadView of any instantiation.
 type ViewFunc func(view any, dst graph.NodeID, sc *Scratch, v Visitor) bool
 
+// SlotVisitor receives the slots of one source's adjacency entry that point at
+// the node, in one [SlotsTo] call.
+type SlotVisitor interface {
+	// VisitSlot is called once per such slot, in ascending slot order, with the
+	// slot's stable handle (0 for none) and its label-column cell (0 for none),
+	// both read from the one entry the call resolved; it returns true to stop.
+	VisitSlot(handle uint64, cell uint32) (stop bool)
+}
+
+// AdjSlotsFunc is graph/adjlist's read: it visits the slots of src's entry —
+// the stored entry when visible is nil, else the entry a reader for which
+// visible decides what is committed resolves — whose neighbour is dst, and
+// reports whether v stopped and how many neighbour cells it read to find them.
+// adj is an *adjlist.AdjList of any instantiation.
+type AdjSlotsFunc func(adj any, src, dst graph.NodeID, visible func(*mvcc.CommitInfo, uint64) bool, v SlotVisitor) (stopped bool, reads int)
+
+// ViewSlotsFunc is graph/lpg's read: [AdjSlotsFunc] at the instant of view, an
+// *lpg.ReadView of any instantiation.
+type ViewSlotsFunc func(view any, src, dst graph.NodeID, v SlotVisitor) (stopped bool, reads int)
+
 var (
-	adjFn  AdjFunc
-	viewFn ViewFunc
+	adjFn       AdjFunc
+	viewFn      ViewFunc
+	adjSlotsFn  AdjSlotsFunc
+	viewSlotsFn ViewSlotsFunc
 )
 
 // RegisterAdj records graph/adjlist's walk. It must be called once, from
@@ -97,6 +132,54 @@ func RegisterView(fn ViewFunc) {
 		panic("inedgeseam: RegisterView called twice")
 	}
 	viewFn = fn
+}
+
+// RegisterAdjSlots records graph/adjlist's slot read. It must be called once,
+// from graph/adjlist's package initialisation; a nil fn or a second call is a
+// programming error and panics.
+func RegisterAdjSlots(fn AdjSlotsFunc) {
+	if fn == nil {
+		panic("inedgeseam: RegisterAdjSlots called with a nil function")
+	}
+	if adjSlotsFn != nil {
+		panic("inedgeseam: RegisterAdjSlots called twice")
+	}
+	adjSlotsFn = fn
+}
+
+// RegisterViewSlots records graph/lpg's slot read. It must be called once, from
+// graph/lpg's package initialisation; a nil fn or a second call is a
+// programming error and panics.
+func RegisterViewSlots(fn ViewSlotsFunc) {
+	if fn == nil {
+		panic("inedgeseam: RegisterViewSlots called with a nil function")
+	}
+	if viewSlotsFn != nil {
+		panic("inedgeseam: RegisterViewSlots called twice")
+	}
+	viewSlotsFn = fn
+}
+
+// SlotsToAdj forwards to the registered [AdjSlotsFunc]. It panics when none is
+// registered, which can only be a programming error.
+func SlotsToAdj(adj any, src, dst graph.NodeID, visible func(*mvcc.CommitInfo, uint64) bool, v SlotVisitor) (stopped bool, reads int) {
+	if adjSlotsFn == nil {
+		panic("inedgeseam: no adjacency slot read registered")
+	}
+	return adjSlotsFn(adj, src, dst, visible, v)
+}
+
+// SlotsTo visits the slots of src's adjacency entry that point at dst, as view
+// resolves the entry, in ascending slot order, stopping when v returns true. It
+// reports whether v stopped and how many neighbour cells were read to find the
+// slots: at most 31 for an entry of fewer than 32 slots, O(log d) plus the
+// slots into dst for an entry of d slots otherwise. It panics when no read is
+// registered, which can only be a programming error.
+func SlotsTo(view any, src, dst graph.NodeID, v SlotVisitor) (stopped bool, reads int) {
+	if viewSlotsFn == nil {
+		panic("inedgeseam: no view slot read registered")
+	}
+	return viewSlotsFn(view, src, dst, v)
 }
 
 // AnyInSourceAdj forwards to the registered [AdjFunc]. It panics when none is
