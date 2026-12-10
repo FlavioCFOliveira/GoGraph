@@ -548,6 +548,20 @@ type Graph[N comparable, W any] struct {
 	// takes any claim (ACID audit round 6). A test commits a peer's label write
 	// there: the window between a durable removal's first strip and its claim.
 	nodeRemovalEntryHookForTest func()
+	// lifeWithdrawalHookForTest is a TEST-ONLY seam, nil in production and with
+	// no exported setter, called once per withdrawal of aborted node-life
+	// records ([Graph.reclaimAbortedLifeOf]) BETWEEN its two halves: the
+	// tombstone flips and the record deletion (rmp #3362). It runs on the
+	// aborting goroutine, with no life-shard lock and no tombstone lock held. A
+	// test runs a peer's existence write there, the window in which a removal
+	// was once admitted as a no-op and then undone by the flip.
+	lifeWithdrawalHookForTest func()
+	// lifeWithdrawnHookForTest is a TEST-ONLY seam, nil in production and with
+	// no exported setter, called in the second half of the same withdrawal
+	// after each node's aborted records are deleted, with that node's id, on
+	// the aborting goroutine with no life-shard lock held (rmp #3362). A test
+	// runs a peer's write of a node the withdrawal has already finished.
+	lifeWithdrawnHookForTest func(graph.NodeID)
 	// unborn holds the ids whose only existence was a creation by a transaction
 	// that never committed: [Graph.tombstoneAborted] tombstoned them when the
 	// abort was processed, so to every reader they never existed (rmp #2947). An
@@ -2589,23 +2603,23 @@ func (g *Graph[N, W]) existenceNoOpAdmits(id graph.NodeID, tx *writeCtx) bool {
 		return true
 	}
 	// THE HEAD FIRST, THE UNBORN SET LAST (rmp #3029). Withdrawing an aborted
-	// first creation marks the id unborn and THEN deletes its birth record, both
-	// under the life-shard lock, decrements the record count after the unlock, and
-	// flips the tombstone last. Read in this order, every interleaving refuses:
-	// a head read that still finds the record finds it uncommitted or aborted and
-	// conflicts; one that finds it gone — through the shard lock or through the
-	// record count — is ordered after the unborn mark, which the read below then
-	// sees. Reading the unborn set first let a write slip between the two reads
-	// of one withdrawal and find neither.
+	// first creation flips the tombstone first (rmp #3362), then marks the id
+	// unborn and deletes its birth record, both under the life-shard lock, and
+	// decrements the record count after the unlock. Read in this order, every
+	// interleaving refuses: a head read that still finds the record finds it
+	// uncommitted or aborted and conflicts; one that finds it gone — through the
+	// shard lock or through the record count — is ordered after the unborn mark,
+	// which the read below then sees. Reading the unborn set first let a write
+	// slip between the two reads of one withdrawal and find neither.
 	if !g.existenceHeadAdmits(id, tx) {
 		return false
 	}
 	// AN UNBORN ID IS NEVER A NO-OP (WAL v2 step 3, rmp #3029). Every caller
 	// decided BEFORE this call that the key is not "unborn and tombstoned" — the
 	// state in which it would have recreated the node — so an unborn id here
-	// means that decision raced the withdrawal: either the flip is still to come,
-	// and the node is about to vanish, or it landed between the caller's read and
-	// this one, and the node is already dead. Either way the write would build on
+	// means that decision raced the withdrawal: the flip landed between the
+	// caller's read and this one, and the node is already dead (the flip precedes
+	// the unborn mark, rmp #3362). The write would build on
 	// a node it does not create, so the commit marker's id annex would not name
 	// it, and recovery refuses such a log (ErrUnboundNodeKey). Testing the
 	// tombstone here as well, as this did before rmp #3029, admitted the second

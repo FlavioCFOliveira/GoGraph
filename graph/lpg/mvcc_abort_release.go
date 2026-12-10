@@ -166,7 +166,7 @@ func (g *Graph[N, W]) nodeBagsEmpty(id graph.NodeID) bool {
 // never-born node no transaction holds: no birth, death or claim record, and
 // tombstoned and unborn. With drop it also removes the unborn mark when it
 // reports true. The lock order — life shard, then unbornMu — is the one
-// [lifeWithdrawal.withdrawLocked] takes.
+// [lifeWithdrawal.withdrawPinnedLocked] takes.
 func (g *Graph[N, W]) neverBornHeld(id graph.NodeID, drop bool) bool {
 	sh := g.nodeLifeShardFor(id)
 	sh.mu.Lock()
