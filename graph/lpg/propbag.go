@@ -6,6 +6,8 @@ import (
 	"math"
 	"slices"
 	"unsafe"
+
+	"github.com/FlavioCFOliveira/GoGraph/internal/scalarseam"
 )
 
 // propbag.go — the per-node property bag's compact representation.
@@ -1009,6 +1011,93 @@ func (b *propBag) getScalars(pids []PropertyKeyID, known []bool, out []PropertyS
 			}
 		}
 	}
+}
+
+// getScalarsHinted is [propBag.getScalars] through the position memo of
+// [scalarseam.Hint] (rmp #3342): out[i] and present[i] answer slots[i]'s key,
+// absent when the slot is not Known.
+//
+// A wide bag's offset index is sorted by key id, so every wide bag with the
+// same key set lists a given key at the same index position, whatever its
+// values. A slot's memoised Pos is therefore read first and re-verified: the
+// key found there is the slot's key (one comparison: a hit), or the slot's key
+// lies strictly between the keys at Pos-1 and Pos (two comparisons: absent).
+// Keys are unique within a bag, so either verdict is exact. Only when neither
+// holds — the bag's key set differs from the last one seen — is the index
+// binary-searched, *searches incremented and Pos re-memoised. The memo is never
+// trusted unverified, so a stale or foreign one costs a search, never a wrong
+// answer.
+//
+// Narrow and map-tier bags are read as [propBag.getScalar] reads them; their
+// Pos is left untouched.
+func (b *propBag) getScalarsHinted(slots []scalarseam.HintSlot, searches *int, out []PropertyScalar, present []bool) {
+	if b.hdr>>bagTierShift != bagTierWide {
+		for i := range slots {
+			if slots[i].Known {
+				out[i], present[i] = b.getScalar(PropertyKeyID(slots[i].PID))
+			} else {
+				out[i], present[i] = PropertyScalar{}, false
+			}
+		}
+		return
+	}
+	buf := b.bytes()
+	n, offW, idx, rs := bagIndexHeader(buf)
+	recs := buf[rs:]
+	for i := range slots {
+		sl := &slots[i]
+		out[i], present[i] = PropertyScalar{}, false
+		if !sl.Known {
+			continue
+		}
+		pid := PropertyKeyID(sl.PID)
+		if p := int(sl.Pos); p >= 0 && p <= n {
+			if p < n {
+				off := int(bagUint(buf, idx+p*offW, offW))
+				k := bagKeyOnlyAt(recs, off)
+				if k == pid {
+					out[i], present[i] = bagScalarAt(recs, off), true
+					continue
+				}
+				if k > pid && (p == 0 || bagIndexKeyAt(buf, recs, idx, offW, p-1) < pid) {
+					continue // absent: pid sorts strictly between Pos-1 and Pos
+				}
+			} else if bagIndexKeyAt(buf, recs, idx, offW, n-1) < pid {
+				continue // absent: pid sorts after every key
+			}
+		}
+		*searches++
+		lo, hi := 0, n
+		for lo < hi {
+			m := int(uint(lo+hi) >> 1)
+			if bagIndexKeyAt(buf, recs, idx, offW, m) < pid {
+				lo = m + 1
+			} else {
+				hi = m
+			}
+		}
+		sl.Pos = int32(lo)
+		if lo < n {
+			off := int(bagUint(buf, idx+lo*offW, offW))
+			if bagKeyOnlyAt(recs, off) == pid {
+				out[i], present[i] = bagScalarAt(recs, off), true
+			}
+		}
+	}
+}
+
+// bagIndexKeyAt returns the key of the record at index position pos of the wide
+// bag buf, whose offsets start at idx in offW-byte entries and whose records are
+// recs.
+func bagIndexKeyAt(buf, recs []byte, idx, offW, pos int) PropertyKeyID {
+	return bagKeyOnlyAt(recs, int(bagUint(buf, idx+pos*offW, offW)))
+}
+
+// bagKeyOnlyAt decodes only the key of the record at off: [bagKeyAt] without
+// the record's end, for a reader that compares keys and never advances. It must
+// agree with bagKeyAt's key, which TestBagKeyOnlyAtAgreesWithKeyAt pins.
+func bagKeyOnlyAt(buf []byte, off int) PropertyKeyID {
+	return PropertyKeyID(bagUint(buf, off+1, bagSizeOf(buf[off]&bagMaskIDSize>>bagShiftIDSize)))
 }
 
 // bagScalarAt decodes the record at off into a [PropertyScalar] without

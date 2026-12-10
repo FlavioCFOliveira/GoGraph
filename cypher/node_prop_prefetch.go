@@ -16,7 +16,10 @@ package cypher
 // backed by a [nodePropPrefetch] instead of the shared resolver: it reads every
 // key the expression can read in one [lpg.ReadView.NodePropertyScalarsByID]
 // call — one lock, one lookup, one bag header — and converts each value at most
-// once per row.
+// once per row. The call goes through internal/scalarseam with a memo the slot
+// keeps from row to row, so the keys' interned ids are resolved once per read
+// view and a wide bag's records are found at their memoised index positions
+// (rmp #3342).
 //
 // # Why the answers are the ones the lazy reads gave
 //
@@ -40,7 +43,6 @@ package cypher
 
 import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/scalarseam"
 	"github.com/FlavioCFOliveira/GoGraph/internal/temporalprop"
@@ -63,9 +65,17 @@ type nodePropPrefetch struct {
 	present []bool
 	conv    []expr.Value // the converted value of vals[i], nil until asked for
 	id      uint64
+	// hint memoises, from row to row, the keys' interned ids and their
+	// positions in a wide bag's offset index (rmp #3342). It is bound to the
+	// read view and the key list it was built for; graph/lpg resets it when
+	// either changes.
+	hint scalarseam.Hint
 }
 
-// fill reads keys of node id through g into the batch, reusing its buffers.
+// fill reads keys of node id through g into the batch, reusing its buffers. The
+// read is [lpg.ReadView.NodePropertyScalarsByID] through the slot's position
+// memo (rmp #3342): on a row whose wide bag has the key set of the previous
+// row, each key is found by one key comparison instead of a binary search.
 func (p *nodePropPrefetch) fill(g *lpg.ReadView[string, float64], id uint64, keys []string) {
 	n := len(keys)
 	if cap(p.vals) < n {
@@ -76,7 +86,7 @@ func (p *nodePropPrefetch) fill(g *lpg.ReadView[string, float64], id uint64, key
 	p.g, p.id, p.keys = g, id, keys
 	p.vals, p.present, p.conv = p.vals[:n], p.present[:n], p.conv[:n]
 	clear(p.conv)
-	g.NodePropertyScalarsByID(graph.NodeID(id), keys, p.vals, p.present)
+	scalarseam.NodeScalars(g, id, keys, &p.hint, p.vals, p.present)
 }
 
 // index returns the position of key in the batch, or -1.

@@ -50,6 +50,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/internal/edgepropseam"
 	"github.com/FlavioCFOliveira/GoGraph/internal/inedgeseam"
 	"github.com/FlavioCFOliveira/GoGraph/internal/reltypeseam"
+	"github.com/FlavioCFOliveira/GoGraph/internal/scalarseam"
 )
 
 // ReadView is a [Graph] bound to a [Snapshot]: the same read surface, with
@@ -168,6 +169,35 @@ func (v *ReadView[N, W]) NodePropertyScalarByID(id graph.NodeID, key string) (Pr
 // [ReadView.NodePropertyScalarByID] returns for it.
 func (v *ReadView[N, W]) NodePropertyScalarsByID(id graph.NodeID, keys []string, out []PropertyScalar, present []bool) {
 	v.g.NodePropertyScalarsByIDAsOf(id, keys, v.snap, out, present)
+}
+
+// hintedScalarsReader is satisfied by every instantiation of *ReadView and by
+// nothing outside this package, because its method is unexported.
+type hintedScalarsReader interface {
+	nodePropertyScalarsHinted(id graph.NodeID, keys []string, h *scalarseam.Hint, out []PropertyScalar, present []bool)
+}
+
+// init registers the memoised multi-key read with internal/scalarseam, the
+// module-private route by which the Cypher engine's batch reads reach
+// [ReadView.nodePropertyScalarsHinted] (rmp #3342).
+func init() { scalarseam.RegisterNodeScalars(nodePropertyScalarsHintedAny) }
+
+// nodePropertyScalarsHintedAny is the registered form of
+// [ReadView.nodePropertyScalarsHinted]: view is an *lpg.ReadView of any
+// instantiation.
+func nodePropertyScalarsHintedAny(view any, id uint64, keys []string, h *scalarseam.Hint, out []PropertyScalar, present []bool) {
+	r, ok := view.(hintedScalarsReader)
+	if !ok {
+		panic(fmt.Sprintf("lpg: memoised multi-key read on %T, want *lpg.ReadView", view))
+	}
+	r.nodePropertyScalarsHinted(graph.NodeID(id), keys, h, out, present)
+}
+
+// nodePropertyScalarsHinted is [ReadView.NodePropertyScalarsByID] through the
+// caller-owned position memo h, which is bound to this view (rmp #3342): see
+// [Graph.nodePropertyScalarsHintedAsOf].
+func (v *ReadView[N, W]) nodePropertyScalarsHinted(id graph.NodeID, keys []string, h *scalarseam.Hint, out []PropertyScalar, present []bool) {
+	v.g.nodePropertyScalarsHintedAsOf(v, id, keys, v.snap, h, out, present)
 }
 
 // NodePropertyStringIDByID is [Graph.NodePropertyStringIDAsOf] at this view's

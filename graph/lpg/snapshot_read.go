@@ -28,6 +28,7 @@ package lpg
 import (
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
+	"github.com/FlavioCFOliveira/GoGraph/internal/scalarseam"
 )
 
 // ── node labels ──────────────────────────────────────────────────────────────
@@ -363,6 +364,45 @@ func (g *Graph[N, W]) NodePropertyScalarsByIDAsOf(id graph.NodeID, keys []string
 	} else {
 		bag := sh.m[id]
 		bag.getScalars(pids, known, out, present)
+	}
+	sh.mu.RUnlock()
+}
+
+// nodePropertyScalarsHintedAsOf is [Graph.NodePropertyScalarsByIDAsOf] through
+// the caller-owned memo h (rmp #3342), for the read view view: out[i] and
+// present[i] are exactly what that read returns for keys[i] at s.
+//
+// h is reset when it was built for another view or another key list, so it
+// never outlives the view it serves. Each key is interned-id-resolved once per
+// view (a key not yet interned is looked up again on every call, since a later
+// write may intern it); a wide bag is read through the position memo of
+// [propBag.getScalarsHinted]. A node with undo records at s takes the per-key
+// version walk, unchanged. It allocates nothing once h has grown to keys.
+func (g *Graph[N, W]) nodePropertyScalarsHintedAsOf(view any, id graph.NodeID, keys []string, s *Snapshot, h *scalarseam.Hint, out []PropertyScalar, present []bool) {
+	if !h.Matches(view, keys) {
+		h.Reset(view, keys)
+	}
+	slots := h.Slots
+	for i := range slots {
+		if !slots[i].Known {
+			if pid, ok := g.pkeys.Lookup(keys[i]); ok {
+				slots[i].PID, slots[i].Known = uint32(pid), true
+			}
+		}
+	}
+	sh := g.nodePropShardFor(id)
+	sh.mu.RLock()
+	if s != nil && sh.d != nil && sh.d[id] != nil {
+		for i := range slots {
+			if slots[i].Known {
+				out[i], present[i] = propScalarAsOfLockedSnap(sh, id, PropertyKeyID(slots[i].PID), s)
+			} else {
+				out[i], present[i] = PropertyScalar{}, false
+			}
+		}
+	} else {
+		bag := sh.m[id]
+		bag.getScalarsHinted(slots, &h.Searches, out, present)
 	}
 	sh.mu.RUnlock()
 }
