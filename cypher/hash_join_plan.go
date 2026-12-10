@@ -493,6 +493,12 @@ func shiftApplyMetaColumns(
 			continue
 		}
 		info.leadingCol += outerWidth
+		// Copy before the shift: the entry's steps share their backing array
+		// with every scope snapshot ([buildOpts.snapshotScopeFacts],
+		// [snapshotBuildState]) and projection closure taken while the arm was
+		// built, and none of them may observe the rebase (rmp #3350, as for
+		// pathVarMeta in #3311).
+		info.steps = slices.Clone(info.steps)
 		for i := range info.steps {
 			info.steps[i].srcCol += outerWidth
 			info.steps[i].edgeCol += outerWidth
