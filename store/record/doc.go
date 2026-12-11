@@ -17,12 +17,24 @@
 //     back with every page validated, and walks its pages for purge and
 //     rollback;
 //   - the PagePtr form of every page reference (§1.6, [PagePtr]) and the
-//     16-byte chain reference ([ChainRef]).
+//     16-byte chain reference ([ChainRef]);
+//   - the record header shared by every versioned record (§7.1, [Header]);
+//   - the node record (§8.1–§8.3): slot and body codecs ([DecodeNodeSlot],
+//     [AppendNodeBody], [ParseNodeBody]), the node before-image of an UPDATE
+//     undo record ([AppendNodeImage], [DecodeNodeImage]), and [NodeStore],
+//     which reads a node as an optimistic copy and writes one node version as
+//     one WAL WRITE record with its undo record;
+//   - the inline adjacency groups of a node body (§8.5, §8.6): [AdjBlock] and
+//     [AdjGroup] views, lookups, and the copy-on-write mutators
+//     [InsertAdjEntry], [RemoveAdjEntry], [RemoveAdjGroup], [SetAdjWeight];
+//   - the dynamic runs of props.bin (§10.1, §10.2) that hold bodies larger
+//     than their slot: [DynStore] reads runs, places new runs (one home page
+//     per undo stream, OPEN pages adopted from the space map, fresh pages
+//     allocated inside the WRITE record), and applies run and space-class
+//     changes ([DynStore.FreeRun], [DynStore.SetSpaceClass]).
 //
-// Later tasks of sprint 382 add to this package, beside the property store:
-// the node record (§8.2, §8.3), the inline adjacency group (§8.5), the
-// relationship record (§9) and record visibility through the record header
-// (§7). They build on the block codec and the chain store exported here.
+// Later tasks of sprint 382 add the relationship record (§9) and record
+// visibility through the record header (§7.2).
 //
 // # Boundaries
 //
@@ -33,7 +45,12 @@
 // of a chain page is appended by the caller's [ChainUndo]. It does not decide
 // when a chain is freed — purge (task 3436) and rollback do, using
 // [ChainStore.WalkChain] to enumerate the pages — and it does not own the
-// property-key token store.
+// property-key token store. It does not decide whether a transaction may
+// write a record — the claim and conflict check is the caller's [NodePlan]
+// (task 3426) — nor which version a snapshot sees (task 3425); it does not
+// roll back or purge (tasks 3427, 3428), though it exports the run and class
+// primitives they apply, and it does not allocate ids or choose epochs (tasks
+// 3416, 3436).
 //
 // # Large values
 //

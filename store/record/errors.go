@@ -26,6 +26,26 @@ var ErrInvalidProps = errors.New("record: property keys not strictly ascending")
 // [BigValueBytes] met while no chain reader or writer was supplied.
 var ErrNoChainStore = errors.New("record: value needs an overflow chain but none was supplied")
 
+// ErrInvalidNode reports a node record, body or adjacency change the format
+// refuses: an id above [MaxNodeID], labels or dense types out of order or above
+// their caps, a chained section below its threshold, a type both dense and
+// inline, a bad direction or entry width, or an update a [NodePlan] may not
+// make.
+var ErrInvalidNode = errors.New("record: invalid node record")
+
+// ErrBodyTooLarge reports a node body above [MaxNodeBodyBytes]. The page-fit
+// guard of docs/storage-format-v1.md §8.6 answers it by moving the largest
+// inline adjacency group to the dense tree ([AdjBlock.LargestGroup]).
+var ErrBodyTooLarge = errors.New("record: node body exceeds the record image cap")
+
+// ErrGroupFull reports an inline adjacency group that already holds T(t)
+// entries ([Threshold]): the insert moves the group to the dense tree (§8.6).
+var ErrGroupFull = errors.New("record: inline adjacency group full")
+
+// ErrDuplicateEntry reports an inline adjacency entry that is already
+// present.
+var ErrDuplicateEntry = errors.New("record: duplicate adjacency entry")
+
 // ErrInvalidConfig reports a [ChainStoreConfig] or [ChainWrite] that cannot be
 // used.
 var ErrInvalidConfig = errors.New("record: invalid configuration")
