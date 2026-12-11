@@ -292,7 +292,7 @@ comparisonSigns
     ;
 
 addSubExpression
-    : multDivExpression ((PLUS | SUB) multDivExpression)*
+    : multDivExpression ((PLUS | SUB | DOUBLEBAR) multDivExpression)*
     ;
 
 multDivExpression

@@ -906,7 +906,7 @@ func binaryOpPrecedence(op string) int {
 		return 4
 	case "STARTS WITH", "ENDS WITH", "CONTAINS", "IN", "=~":
 		return 5
-	case "+", "-":
+	case "+", "-", "||":
 		return 6
 	case "*", "/", "%":
 		return 7
@@ -918,11 +918,11 @@ func binaryOpPrecedence(op string) int {
 }
 
 // operatorIsAssociative reports whether op is associative — i.e. the
-// right operand can elide parens at equal precedence. + and *, AND and
+// right operand can elide parens at equal precedence. +, || and *, AND and
 // OR are associative; -, /, ^ are not.
 func operatorIsAssociative(op string) bool {
 	switch op {
-	case "+", "*", "AND", "OR", "XOR":
+	case "+", "||", "*", "AND", "OR", "XOR":
 		return true
 	}
 	return false

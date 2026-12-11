@@ -1008,10 +1008,11 @@ indexes exist. Output is ordered deterministically by `name`.
 | Column | Type | Value |
 |---|---|---|
 | `name` | `STRING` | the declared (or auto-generated) constraint name — the name `DROP CONSTRAINT` takes |
-| `type` | `STRING` | `UNIQUE` or `NOT_NULL` |
+| `type` | `STRING` | `UNIQUE`, `NOT_NULL` or `PROPERTY_TYPE` |
 | `entityType` | `STRING` | always `NODE` |
 | `labelsOrTypes` | `LIST<STRING>` | the single label, e.g. `["Person"]` |
 | `properties` | `LIST<STRING>` | the single property, e.g. `["email"]` |
+| `propertyType` | `STRING` | the declared type of a `PROPERTY_TYPE` constraint in canonical form, e.g. `INTEGER`; `null` for `UNIQUE` and `NOT_NULL` |
 
 `SHOW INDEXES` yields, in order:
 
@@ -1035,8 +1036,9 @@ GoGraph's own vocabulary rather than being remapped to Neo4j's — this is both
 faithful to what GoGraph is and consistent with `db.constraints()` /
 `db.indexes()`:
 
-- Constraint `type` is `UNIQUE` / `NOT_NULL`, not Neo4j's `UNIQUENESS` /
-  `NODE_PROPERTY_EXISTENCE`.
+- Constraint `type` is `UNIQUE` / `NOT_NULL` / `PROPERTY_TYPE`, not the
+  `NODE_PROPERTY_UNIQUENESS` / `NODE_PROPERTY_EXISTENCE` / `NODE_PROPERTY_TYPE`
+  values the Neo4j Cypher Manual lists.
 - Index `type` is `hash` / `btree` (GoGraph's real index kinds), not Neo4j's
   `RANGE` — a hash index is equality-only and reporting it as `RANGE` would be
   incorrect.
@@ -1045,7 +1047,7 @@ faithful to what GoGraph is and consistent with `db.constraints()` /
 
 Columns that Neo4j reports for data GoGraph does not track — `id`,
 `populationPercent`, `indexProvider`, `owningConstraint`, `ownedIndex`,
-`lastRead`, `readCount`, `propertyType` — are **omitted** rather than filled with
+`lastRead`, `readCount` — are **omitted** rather than filled with
 fabricated values.
 
 #### Projecting and filtering (YIELD / WHERE / RETURN)
@@ -1155,9 +1157,12 @@ Returns all registered constraints.
 CALL db.constraints()
 ```
 
-Yields: `name STRING`, `type STRING`, `label STRING`, `property STRING`. The
-`name` column is the constraint's declared (or auto-generated) name — the same
-name `DROP CONSTRAINT` takes. `type` is `UNIQUE` or `NOT_NULL`.
+Yields: `name STRING`, `type STRING`, `label STRING`, `property STRING`,
+`propertyType STRING`. The `name` column is the constraint's declared (or
+auto-generated) name — the same name `DROP CONSTRAINT` takes. `type` is
+`UNIQUE`, `NOT_NULL` or `PROPERTY_TYPE`. `propertyType` is the declared type of
+a `PROPERTY_TYPE` constraint in canonical form, e.g. `INTEGER`, and `null` for
+`UNIQUE` and `NOT_NULL`.
 
 > Note: `db.constraints()` / `db.indexes()` are the legacy schema-introspection
 > procedures. The modern [`SHOW CONSTRAINTS` / `SHOW INDEXES`](#show-constraints--show-indexes)
@@ -2289,28 +2294,63 @@ MATCH (n) RETURN n // uses != !  // fine — inside a comment
 RETURN 'abc' =~ '[a-z]+'         // fine — =~ is openCypher
 ```
 
-### String + number concatenation
+### String concatenation with `+`
 
-The `+` operator concatenates only when **both** operands are strings. A mixed
-string + number expression returns `null` rather than implicitly coercing the
-number to text:
+When exactly one operand of `+` is a string and the other is a number, a
+boolean or a temporal value, the other operand is converted with the
+`toString()` rules and the two are concatenated in operand order, as Neo4j
+Cypher 5 and Cypher 25 do (*String concatenation operators*):
 
 ```cypher
-RETURN 'a' + 1                   // → null
+RETURN 't' + 1                       // → 't1'
 
-RETURN 'count: ' + 5             // → null
+RETURN 't' + 1.5                     // → 't1.5'
 
-RETURN 1 + '2'                   // → null
+RETURN 't' + 1.0                     // → 't1.0'
 
-RETURN 'count: ' + toString(5)   // → 'count: 5'
+RETURN 1 + 't'                       // → '1t'
+
+RETURN 't' + true                    // → 'ttrue'
+
+RETURN 'd' + date('2024-01-02')      // → 'd2024-01-02'
+
+RETURN 't' + null                    // → null
 ```
 
-openCypher deliberately leaves implicit `string + number` coercion
-underspecified (openCypher issue #189 notes the conversion is internally
-inconsistent), and the manual steers users to `toString()`. GoGraph therefore
-requires an explicit `toString()` for mixed concatenation, mirroring the
-`date()`-returns-`null`-on-invalid-input choice. This is pinned by a regression
-test so the behaviour cannot drift silently.
+`toString(v) = '' + v` holds for every kind `toString()` accepts. A map, node,
+relationship, path or point operand yields `null`. A list operand keeps the list
+rule: `'x' + [1]` is `['x', 1]` and `[1] + 'x'` is `[1, 'x']`. The result is
+charged against the per-evaluation string byte budget before it is allocated,
+like string + string. Before rmp #3365 a mixed string + non-string expression
+returned `null` (#1794).
+
+### Concatenation operator `||`
+
+`||` is the GQL concatenation operator (ISO/IEC 39075:2024 §20.23, also in Neo4j
+Cypher 5 and Cypher 25). It concatenates two strings or two lists:
+
+```cypher
+RETURN 'Neo' || '4j'                 // → 'Neo4j'
+
+RETURN 'Alpha' || ' ' || 'Beta'      // → 'Alpha Beta'
+
+RETURN [1, 2] || [3, 4]              // → [1, 2, 3, 4]
+
+RETURN [1, 2] || [3, null]           // → [1, 2, 3, null]
+
+RETURN 'Neo' || null                 // → null
+```
+
+- **Precedence:** `||` has the precedence of `+` and `-` and is
+  left-associative, so `'a' || 'b' + 'c'` is `('a' || 'b') + 'c'` = `'abc'`. It
+  binds tighter than comparisons and `IN`.
+- **Null:** a `null` operand yields `null`.
+- **No conversion:** unlike `+`, `||` converts nothing. Any other operand pair —
+  `'t' || 1`, `'t' || [1]`, `[1] || 't'` — fails with an
+  `InvalidArgumentType` error, reported over Bolt as
+  `Neo.ClientError.Statement.TypeError`.
+- **Budget:** the result is charged against the per-evaluation string byte or
+  list element budget before it is allocated, exactly as for `+`.
 
 ### Element identity: `id()` and `elementId()`
 

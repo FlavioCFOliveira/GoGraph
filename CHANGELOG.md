@@ -6,6 +6,67 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- **The GQL concatenation operator `||` (rmp #3368, GitHub #35).** `'Neo' || '4j'` returns
+  `'Neo4j'` and `[1, 2] || [3, 4]` returns `[1, 2, 3, 4]`; it failed to parse before. It has the
+  precedence of `+`, yields `null` for a `null` operand, and converts nothing: any operand pair
+  other than two strings or two lists fails with `InvalidArgumentType`
+  (`Neo.ClientError.Statement.TypeError` over Bolt). The lexer gains the `DOUBLEBAR` token,
+  which moves the `cypher/parser/gen` token ids of `ID` and every token after it by one.
+
+### Changed
+
+- **String + non-string scalar concatenates via `toString()` (rmp #3365, GitHub #32).**
+  `'t' + 1` returns `'t1'`, `1.5 + 't'` returns `'1.5t'`, `'t' + true` returns `'ttrue'` and
+  `'d' + date('2024-01-02')` returns `'d2024-01-02'`, as in Neo4j; each returned `null` before.
+  `null`, map, node, relationship, path and point operands still yield `null`, and string +
+  list keeps the list rule. New `expr.ToStringValue` holds the conversion `toString()` uses.
+
+### Fixed
+
+- **Every migration of a store written before version 6 logs one record (rmp #3367, GH #34).**
+  A pre-v6 store with no snapshot was migrated without any log record, and an unclean
+  (`store.Options.AllowUnclean`) open of a pre-v6 snapshot store logged a migration it did not
+  perform. Recovery now writes one `slog.Default()` record once the WAL control file is rewritten
+  at version 2: `snapshot=<bool> mixed_pairs=<n> records_without_slot=<n>`, at `INFO`, or `WARN`
+  when `mixed_pairs > 0`. The open that completes a migration interrupted after its snapshot was
+  published logs one `INFO` record `completed=true snapshot=true` after the same rewrite. The
+  restore-time record is removed.
+- **Bolt reports which `CALL { … } IN TRANSACTIONS` batch failed and how many stay committed
+  (rmp #3364, GH #31).** A failed batch whose cause is not a serialization conflict reached the
+  client as `An internal error occurred…`. The `FAILURE` message is now the engine's prefix —
+  `cypher: CALL { … } IN TRANSACTIONS failed in batch <k>, which was rolled back; <m> earlier
+  batch(es) remain committed` (or `failed after the last batch; …`) — followed by the cause,
+  sanitised by the existing rules, so an internal cause still shows only the generic text. The
+  code stays `Neo.DatabaseError.Statement.ExecutionFailed`. New
+  `cypher.InTransactionsError.Prefix` returns the prefix that `Error` puts before the cause.
+- **A temporal constructor given only a timezone returns the current instant in that zone
+  (rmp #3290).** `date({timezone: 'Europe/Lisbon'})`, `localtime(…)`, `time(…)`,
+  `localdatetime(…)` and `datetime(…)`, and their `.statement`, `.transaction` and `.realtime`
+  forms, now return the statement's current instant observed in that zone, as the openCypher
+  temporal CIP (CIP2015-08-06) and Neo4j specify; they returned `1970-01-01` or midnight
+  before. `time()` carries the zone's offset at that instant and `datetime()` the zone itself.
+  An unknown zone name still resolves to UTC. New `funcs.CurrentInZone` builds the value from
+  a given instant, so `cypher.Engine` answers the form from the frozen statement clock.
+- **Removing the last NodeID above 2^62−1 from an index node set leaves it empty (rmp #3373).**
+  `index.NodeSet.Remove` on a one-element small set (only reachable for a NodeID above
+  2^62−1) now returns `nowEmpty == true` and leaves the empty state; it left a zero-length
+  small set whose `IsEmpty()` returned `false`. The btree index now deletes the emptied key,
+  the label index reaps the emptied label, and the hash index reports the emptied entry.
+
+### Documentation
+
+- **`docs/cypher.md` documents the `propertyType` column of `SHOW CONSTRAINTS` and
+  `db.constraints()` (rmp #3366, GH #33).** The reference listed five `SHOW CONSTRAINTS` columns,
+  four `db.constraints()` columns and the constraint `type` values `UNIQUE` and `NOT_NULL` only,
+  and named `propertyType` among the omitted Neo4j columns. It now lists the sixth (fifth)
+  column `propertyType`, the declared type of a `PROPERTY_TYPE` constraint and `null` otherwise,
+  and the `type` value `PROPERTY_TYPE`. The deviation note names the Neo4j Cypher Manual values
+  `NODE_PROPERTY_UNIQUENESS` / `NODE_PROPERTY_EXISTENCE` / `NODE_PROPERTY_TYPE`. Gated by
+  `internal/cypherdocgate/show_constraints_test.go`, which compares both documented column lists
+  with `ir.ShowConstraintColumns` and the `db.constraints()` signature.
+
 [Unreleased]: https://github.com/FlavioCFOliveira/GoGraph/compare/v0.18.0...HEAD
 
 ## [0.18.0] — 2026-12-04

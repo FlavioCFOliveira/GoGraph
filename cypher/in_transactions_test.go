@@ -179,6 +179,33 @@ func TestInTransactions_FailureInBatchK(t *testing.T) {
 	})
 }
 
+// TestInTransactionsError_Message pins the error's text and its split into
+// [InTransactionsError.Prefix] and the cause, which the Bolt server relies on to
+// rewrite the cause alone (rmp #3364).
+func TestInTransactionsError_Message(t *testing.T) {
+	cause := errors.New("boom")
+	cases := []struct {
+		name       string
+		err        *InTransactionsError
+		wantPrefix string
+	}{
+		{"in a batch", &InTransactionsError{Batch: 4, CommittedBatches: 3, Err: cause},
+			"cypher: CALL { … } IN TRANSACTIONS failed in batch 4, which was rolled back; 3 earlier batch(es) remain committed"},
+		{"after the last batch", &InTransactionsError{Batch: 0, CommittedBatches: 2, Err: cause},
+			"cypher: CALL { … } IN TRANSACTIONS failed after the last batch; 2 earlier batch(es) remain committed"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := c.err.Prefix(); got != c.wantPrefix {
+				t.Fatalf("Prefix() = %q, want %q", got, c.wantPrefix)
+			}
+			if got, want := c.err.Error(), c.wantPrefix+": boom"; got != want {
+				t.Fatalf("Error() = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
 func itxItoa(i int64) string { return strconv.FormatInt(i, 10) }
 
 // TestInTransactions_ReturningBodyReadsAfterTheLastBatch: the clauses after the

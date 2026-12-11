@@ -33,10 +33,13 @@ package recovery_test
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"fmt"
+	"hash/crc32"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -46,6 +49,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
+	"github.com/FlavioCFOliveira/GoGraph/internal/waltest"
 	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
 	"github.com/FlavioCFOliveira/GoGraph/store/snapshot"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
@@ -267,5 +271,188 @@ func TestPreAMigration_MixedPairsCountedAndLogged(t *testing.T) {
 	}
 	if got := cb.get("store.recovery.preAMigration.started"); got != 1 {
 		t.Errorf("preAMigration.started = %d after two opens, want 1: the second open must be a plain version-6 open", got)
+	}
+}
+
+// migrationLog captures the records a recovery writes to slog.Default. A
+// migration record is one that carries a snapshot or a mixed_pairs attribute.
+type migrationLog struct {
+	mu   sync.Mutex
+	recs []slog.Record
+}
+
+func (*migrationLog) Enabled(context.Context, slog.Level) bool { return true }
+
+//nolint:gocritic // hugeParam: slog.Handler fixes this signature; Handle must take slog.Record by value
+func (l *migrationLog) Handle(_ context.Context, r slog.Record) error {
+	l.mu.Lock()
+	l.recs = append(l.recs, r.Clone())
+	l.mu.Unlock()
+	return nil
+}
+func (l *migrationLog) WithAttrs([]slog.Attr) slog.Handler { return l }
+func (l *migrationLog) WithGroup(string) slog.Handler      { return l }
+
+// take returns the migration records captured since the last call, each
+// rendered as its level and attributes, and forgets every captured record.
+func (l *migrationLog) take() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var out []string
+	for i := range l.recs {
+		r := &l.recs[i]
+		var attrs []string
+		migration := false
+		r.Attrs(func(a slog.Attr) bool {
+			migration = migration || a.Key == "snapshot" || a.Key == "mixed_pairs"
+			attrs = append(attrs, a.Key+"="+a.Value.String())
+			return true
+		})
+		if migration {
+			out = append(out, r.Level.String()+" "+strings.Join(attrs, " "))
+		}
+	}
+	l.recs = nil
+	return out
+}
+
+// corruptMidFrame flips the last byte of the middle frame of the WAL at
+// dir/wal. Frames follow it, so recovery reports a CRC mismatch, not a torn
+// tail, and the recovery is not clean.
+func corruptMidFrame(t *testing.T, dir string) {
+	t.Helper()
+	locs, err := waltest.LocateFrames(filepath.Join(dir, "wal"))
+	if err != nil {
+		t.Fatalf("locate WAL frames: %v", err)
+	}
+	if len(locs) < 3 {
+		t.Fatalf("%d WAL frames, want at least 3", len(locs))
+	}
+	l := locs[len(locs)/2]
+	raw, err := os.ReadFile(l.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw[l.Offset+l.Size-1] ^= 0xFF
+	if err := os.WriteFile(l.Path, raw, 0o600); err != nil { //nolint:gosec // G703: path under t.TempDir
+		t.Fatal(err)
+	}
+}
+
+// TestPreAMigration_LogsOneRecord pins GitHub #34: every migration of a store
+// written before rmp #3138 logs exactly one record, once the WAL control file
+// is rewritten, with or without a snapshot; a recovery that is not clean (a
+// store.Options.AllowUnclean open) migrates nothing and logs nothing; and the
+// next open, a plain version-6 open, logs nothing. slog.SetDefault is
+// process-wide, so the test is not parallel.
+func TestPreAMigration_LogsOneRecord(t *testing.T) {
+	logs := &migrationLog{}
+	prev := slog.Default()
+	slog.SetDefault(slog.New(logs))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	cases := []struct {
+		name    string
+		fixture string
+		corrupt bool
+		want    []string
+	}{
+		{"wal-only", "prea_wal_seed1", false,
+			[]string{"INFO snapshot=false mixed_pairs=0 records_without_slot=0"}},
+		// prea_snap_mixed: one mixed pair (ga -> gb) and one orphan record (999999).
+		{"v5-snapshot", "prea_snap_mixed", false,
+			[]string{"WARN snapshot=true mixed_pairs=1 records_without_slot=1"}},
+		{"unclean", "prea_snap_mixed", true, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, _ := copyPreAFixture(t, tc.fixture)
+			if tc.corrupt {
+				corruptMidFrame(t, dir)
+			}
+			logs.take()
+			res, err := recovery.Open[string, float64](dir, preaOpts())
+			if tc.corrupt {
+				if res.IsClean() {
+					t.Fatalf("Open of a corrupted WAL is clean (err %v), want not clean", err)
+				}
+			} else if err != nil || !res.IsClean() {
+				t.Fatalf("Open: err %v, TailErr %v", err, res.TailErr)
+			}
+			if got := logs.take(); !slices.Equal(got, tc.want) {
+				t.Fatalf("migration records = %q, want %q", got, tc.want)
+			}
+			if tc.corrupt {
+				return
+			}
+			if _, err := recovery.Open[string, float64](dir, preaOpts()); err != nil {
+				t.Fatalf("second Open: %v", err)
+			}
+			if got := logs.take(); len(got) != 0 {
+				t.Fatalf("second Open logged %q, want no migration record", got)
+			}
+		})
+	}
+}
+
+// interruptBeforeControlRewrite turns the migrated store in dir into the state
+// a crash between the migration's reclaim and its control rewrite leaves
+// (crash point recovery.prea-migration.reclaimed-pre-control-v2): a version-6
+// snapshot, the WAL folded under it, and a version-1 control file. The
+// migration's checkpoint rewrite keeps version 1 and MarkFormatCurrent changes
+// only the version field, so setting that field back to 1 (and re-sealing the
+// CRC32C, store/wal/control.go) reproduces the file the crash leaves.
+func interruptBeforeControlRewrite(t *testing.T, dir string) {
+	t.Helper()
+	p := filepath.Join(dir, "wal.control")
+	b, err := os.ReadFile(p) //nolint:gosec // G304: path under t.TempDir
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(b) != 64 || binary.LittleEndian.Uint16(b[4:6]) != wal.ControlVersion {
+		t.Fatalf("control file: %d bytes, version %d, want 64 bytes at version %d", len(b), binary.LittleEndian.Uint16(b[4:6]), wal.ControlVersion)
+	}
+	binary.LittleEndian.PutUint16(b[4:6], wal.ControlVersionLegacy)
+	binary.LittleEndian.PutUint32(b[56:60], crc32.Checksum(b[0:56], crc32.MakeTable(crc32.Castagnoli)))
+	if err := os.WriteFile(p, b, 0o600); err != nil { //nolint:gosec // G703: path under t.TempDir
+		t.Fatal(err)
+	}
+}
+
+// TestPreAMigration_CompletionLogsOneRecord pins that the open completing a
+// migration interrupted after its snapshot was published (finishFormatMigration)
+// logs exactly one record, completed=true snapshot=true with no counts, and
+// that the next open, a plain version-6 open, logs nothing. slog.SetDefault is
+// process-wide, so the test is not parallel.
+func TestPreAMigration_CompletionLogsOneRecord(t *testing.T) {
+	logs := &migrationLog{}
+	prev := slog.Default()
+	slog.SetDefault(slog.New(logs))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	dir, want := copyPreAFixture(t, "prea_snap_seed4")
+	if _, err := recovery.Open[string, float64](dir, preaOpts()); err != nil {
+		t.Fatalf("migrating Open: %v", err)
+	}
+	interruptBeforeControlRewrite(t, dir)
+	logs.take()
+
+	res, err := recovery.Open[string, float64](dir, preaOpts())
+	if err != nil || !res.IsClean() {
+		t.Fatalf("completing Open: err %v, TailErr %v", err, res.TailErr)
+	}
+	if got, w := logs.take(), []string{"INFO completed=true snapshot=true"}; !slices.Equal(got, w) {
+		t.Fatalf("completing Open: migration records = %q, want %q", got, w)
+	}
+	requireCurrentFormat(t, dir)
+	if got := preaDump(t, cypher.NewEngine(res.Graph)); got != want {
+		t.Fatalf("Cypher state after the completing open differs:\n got:\n%s\nwant:\n%s", got, want)
+	}
+
+	if _, err := recovery.Open[string, float64](dir, preaOpts()); err != nil {
+		t.Fatalf("following Open: %v", err)
+	}
+	if got := logs.take(); len(got) != 0 {
+		t.Fatalf("following Open logged %q, want no migration record", got)
 	}
 }

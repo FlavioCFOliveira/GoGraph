@@ -393,6 +393,17 @@ func inferBinaryOpTypes(op string, lt, rt CypherType, pos ast.Position) (CypherT
 	case "+":
 		return inferPlus(lt, rt, pos)
 
+	case "||":
+		// GQL concatenation (rmp #3368): String || String → String,
+		// List || List → List, no implicit conversion of any other pair.
+		if lt == TypeString && rt == TypeString {
+			return TypeString, nil
+		}
+		if lt == TypeList && rt == TypeList {
+			return TypeList, nil
+		}
+		return TypeAny, &TypeError{Op: op, Left: lt, Right: rt, Pos: pos}
+
 	case "-", "*", "/", "%":
 		// Number op Number → Number (Int op Int → Int; otherwise Float)
 		if isNumeric(lt) && isNumeric(rt) {
@@ -458,20 +469,30 @@ func inferBinaryOpTypes(op string, lt, rt CypherType, pos ast.Position) (CypherT
 //	Float   + Integer → Float  (coercion)
 //	String  + String  → String
 //	List    + List    → List
-//	String  + Number  → TypeError  (NOT allowed in oC9)
-//	Number  + String  → TypeError
+//	String  + Integer, Float or Boolean (either order) → String
 //	any other combination → TypeError
+//
+// The mixed STRING rule follows Neo4j Cypher 5/25 (*String concatenation
+// operators*), as the evaluator does since rmp #3365: the non-STRING operand
+// is converted with toString(). Temporal operands convert too, but this
+// inference has no temporal type, so they reach it as TypeAny.
 func inferPlus(lt, rt CypherType, pos ast.Position) (CypherType, error) {
 	if isNumeric(lt) && isNumeric(rt) {
 		return numericResult(lt, rt), nil
 	}
-	if lt == TypeString && rt == TypeString {
+	if (lt == TypeString && toStringConvertible(rt)) || (rt == TypeString && toStringConvertible(lt)) {
 		return TypeString, nil
 	}
 	if lt == TypeList && rt == TypeList {
 		return TypeList, nil
 	}
 	return TypeAny, &TypeError{Op: "+", Left: lt, Right: rt, Pos: pos}
+}
+
+// toStringConvertible reports whether toString() accepts a value of type t,
+// among the types this inference tracks.
+func toStringConvertible(t CypherType) bool {
+	return t == TypeString || t == TypeBoolean || isNumeric(t)
 }
 
 // numericResult returns the result type of a numeric operation: if both

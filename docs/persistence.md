@@ -666,7 +666,7 @@ store migrates it before `recovery.Open` returns:
 1. The snapshot is restored with the v1 rule above. The number of pairs that
    hold both a slot an `edgehandles.bin` record names and a slot no record names
    (`mixed_pairs`), and the number of records whose handle names no slot
-   (`records_without_slot`), are counted and logged in one line.
+   (`records_without_slot`), are counted. A store with no snapshot has 0 of each.
 2. The WAL suffix is replayed with the compatibility rule: one bit per slot
    records whether the relationship had a by-handle record. A per-pair Set or
    Del frame writes only the slots whose bit is clear, and the first by-handle
@@ -676,11 +676,20 @@ store migrates it before `recovery.Open` returns:
    the usual swap, and the WAL below its redo position is reclaimed.
 4. The control file is rewritten at version 2 (`wal.Writer.MarkFormatCurrent`).
 
+Every migration, with or without a snapshot, logs exactly one record to
+`slog.Default()`, immediately after step 4 succeeds:
+`snapshot=<bool> mixed_pairs=<n> records_without_slot=<n>`, at `INFO`, or at
+`WARN` when `mixed_pairs` is greater than 0. A recovery that does not reach step
+4 logs no migration record.
+
 A crash before step 3 publishes its snapshot leaves the pre-migration store, and
 the next open repeats the migration, which is deterministic. A crash after the
 publication and before step 4 leaves a version-6 manifest beside a version-1
 control file; the next clean open only reclaims the folded segments and rewrites
-the control file. An unclean recovery opens read-only and does not migrate.
+the control file, then logs exactly one `INFO` record with the same message,
+`completed=true snapshot=true`, and no counts, which that open cannot recover. A
+failed rewrite logs nothing. An unclean recovery opens read-only, does not
+migrate, and logs no migration record.
 
 After the migration a build that predates version 6 refuses the store: the
 manifest by `snapshot.ErrManifestUnsupported`, and the version-2 control file by

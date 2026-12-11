@@ -3606,8 +3606,10 @@ func stringPrefixOp(ctx gen.IStringExpPrefixContext) string {
 	return "STARTS WITH"
 }
 
-// addSubOperators returns the ordered list of + / - tokens in an
+// addSubOperators returns the ordered list of + / - / || tokens in an
 // addSubExpression by walking all children and recording operator tokens.
+// `||` (DOUBLEBAR, rmp #3368) shares the precedence and left associativity of
+// + and -, as in GQL and Neo4j Cypher 5/25.
 func addSubOperators(ctx *gen.AddSubExpressionContext) []string {
 	var ops []string
 	for _, child := range ctx.GetChildren() {
@@ -3617,6 +3619,8 @@ func addSubOperators(ctx *gen.AddSubExpressionContext) []string {
 				ops = append(ops, "+")
 			case gen.CypherParserSUB:
 				ops = append(ops, "-")
+			case gen.CypherParserDOUBLEBAR:
+				ops = append(ops, "||")
 			}
 		}
 	}

@@ -86,14 +86,23 @@ type InTransactionsError struct {
 	CommittedBatches int64
 }
 
-// Error describes the failure, the batch it hit and what stays committed.
-func (e *InTransactionsError) Error() string {
+// Prefix describes the failure without its cause: the batch it hit and what
+// stays committed. It is the text [InTransactionsError.Error] puts before the
+// cause, so a caller that must rewrite the cause — the Bolt server, which hides
+// internal detail from clients — keeps exactly the engine's wording.
+func (e *InTransactionsError) Prefix() string {
 	where := "after the last batch"
 	if e.Batch > 0 {
 		where = "in batch " + strconv.FormatInt(e.Batch, 10) + ", which was rolled back"
 	}
-	return fmt.Sprintf("cypher: CALL { … } IN TRANSACTIONS failed %s; %d earlier batch(es) remain committed: %v",
-		where, e.CommittedBatches, e.Err)
+	return "cypher: CALL { … } IN TRANSACTIONS failed " + where + "; " +
+		strconv.FormatInt(e.CommittedBatches, 10) + " earlier batch(es) remain committed"
+}
+
+// Error describes the failure, the batch it hit, what stays committed, and the
+// cause: [InTransactionsError.Prefix], ": ", then the cause's text.
+func (e *InTransactionsError) Error() string {
+	return fmt.Sprintf("%s: %v", e.Prefix(), e.Err)
 }
 
 // Unwrap returns the cause.

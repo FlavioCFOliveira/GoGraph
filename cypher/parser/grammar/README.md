@@ -212,6 +212,16 @@ re-applied after any upstream refresh:
   (`Atom`'s state 733 → 755, its decision 87 → 91; `Literal`'s state 944 → 966).
   The parse errors of other inputs are unchanged.
 
+- **Concatenation operator `||`** (rmp #3368) — the `DOUBLEBAR : '||'` lexer
+  token, placed after `SEEK` and before `ID` for the reason FOREACH is there
+  (token 99; `ID` and the literal/whitespace tokens below it moved by +1), and
+  `DOUBLEBAR` added to the operator set of `addSubExpression`
+  (`multDivExpression ((PLUS | SUB | DOUBLEBAR) multDivExpression)*`), so `||`
+  has the precedence of `+`, as in GQL (ISO/IEC 39075:2024 §20.23) and Neo4j
+  Cypher 5/25. No rule or alternative was added: rule indices, ATN state numbers
+  and `AdaptivePredict` decision numbers are unchanged, and `gen-patches.patch`
+  applied without change.
+
 ## How to update
 
 1. Identify the new commit hash:

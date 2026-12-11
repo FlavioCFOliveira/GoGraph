@@ -1569,7 +1569,7 @@ func openCodec[N comparable, W any](
 		if legacy == nil {
 			legacy = &legacyReplay{}
 		}
-		legacy.compat = newCompatReplay(legacy.undirected)
+		legacy.compat = newCompatReplay(legacy.undirected, haveManifest)
 		metrics.IncCounter("store.recovery.preAMigration.started", 1)
 	}
 
@@ -1986,8 +1986,9 @@ func openCodec[N comparable, W any](
 // only (rmp #3138). For a store written before that task (legacy.compat
 // non-nil) the restore seeds the compatibility replay's record bits from
 // edgehandles.bin, feeds the per-pair shadow of a legacy undirected store, and
-// counts and logs the pairs that mix slots with and without a record
-// (condition C4 of the design).
+// counts the pairs that mix slots with and without a record (condition C4 of
+// the design); [migrateLegacyStore] logs the counts once the migration is
+// durable.
 func restoreSnapshotStreams[N comparable, W any](g *lpg.Graph[N, W], loaded *snapshot.LoadedSnapshot, legacy *legacyReplay) (int, error) {
 	popts := snaprestore.PropertyRestoreOptions{
 		HandlelessEdges: loaded.Manifest.Version >= snapshot.ManifestVersionSlotProps,
@@ -2015,7 +2016,6 @@ func restoreSnapshotStreams[N comparable, W any](g *lpg.Graph[N, W], loaded *sna
 		if stats.MixedPairs > 0 {
 			metrics.IncCounter("store.recovery.preAMigration.mixedPairs", uint64(stats.MixedPairs))
 		}
-		logPreARestore(stats)
 	}
 	if err != nil {
 		if snapshotOpenFailure(err) {
