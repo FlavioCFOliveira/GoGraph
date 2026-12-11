@@ -685,3 +685,16 @@ Remaining open points, stated plainly:
 * **D1–D17:** the user accepted every recommended option (D1a, D2b, D3a, D4a, D5b, D6b, D7b, D8b, D9a, D10a, D11a, D12a, D13a, D14a, D15b, D16a, D17a). Spilling (D14) is deferred to a later phase; this sprint raises a typed error.
 * **D18:** the edge weight stays only in the relationship record if spike N3 shows weighted cursor search slows by less than 20%; otherwise it is copied into adjacency entries as an option.
 * **D19:** two-record conflict granularity is accepted if spike N5 shows at most 1 percentage point more conflicts; otherwise inline adjacency gets per-slot version stamps.
+* **D20 — retirement phase:** the order is spikes → implementation (compile-only) → tests → retirement → docs. Deleting old code and retiring the old in-memory engine wait for the TCK, crash battery, examples and benchmarks gates.
+* **D21 — oversized index keys:** a fixed-size prefix plus a hash of the full value, rechecked against the record.
+* **D22 — tokens:** stored in an on-disk B+tree; token creation is never undone.
+* **D23 — user-key index entries:** carry version stamps.
+* **D24 — counts:** each counter keeps its last-change timestamp, so counts are exact at a snapshot or the exact path is used.
+* **D25 — schema changes:** commit or roll back with their DDL transaction through undo records.
+* **D26 — migration code:** lives in the new package `internal/migrate`.
+* **D27 — checkpoint rate:** new option `CheckpointRateBytesPerSec`.
+* **D28 — larger-than-RAM acceptance test:** lives in `internal/largerthanram`.
+* **D29 — open-time threshold:** opening a store reads fewer than 1% of its pages.
+* **D30 — `lpg.New`:** kept, building the in-memory paged engine, with a storage-neutral `lpg.Config` replacing `adjlist.Config`.
+
+Each decision is also recorded, with the options rejected, as a `DECISION` comment on rmp sprint 382. The tasks derived from §15 are listed in `phase3-task-map.md`.
