@@ -183,6 +183,14 @@ JOIN: 'JOIN';
 SCAN: 'SCAN';
 SEEK: 'SEEK';
 
+// DOUBLEBAR is the GQL concatenation operator `||` (rmp #3368, GitHub #35;
+// ISO/IEC 39075:2024 GQL §20.23 <concatenation operator>, Neo4j Cypher 5/25
+// *String concatenation operators*). It sits after the keywords and before ID
+// for the reason FOREACH does: keyword token ids stay unchanged and only ID and
+// the tokens below it move by +1. Longest match lexes `||` as DOUBLEBAR and a
+// single `|` as STICK; no rule accepted two adjacent STICK tokens before.
+DOUBLEBAR: '||';
+
 ID: LetterOrDigit+;
 
 // ESC_LITERAL is openCypher's EscapedSymbolicName (rmp #3150): one or more

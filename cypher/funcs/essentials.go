@@ -680,19 +680,6 @@ func fnRange(args []expr.Value) (expr.Value, error) {
 // Type conversion
 // ─────────────────────────────────────────────────────────────────────────────
 
-// formatFloatToString renders a FLOAT for toString() so its FLOAT-ness survives:
-// an integer-valued finite float keeps an explicit ".0" suffix ("1.0", not "1"),
-// matching openCypher/Neo4j (toString(1.0)='1.0') and the engine's own TCK
-// comparison formatter. Non-integer floats and NaN/±Inf are unchanged from the
-// prior shortest-fixed-point form (#1764). The 1e21 ceiling avoids emitting an
-// astronomically long fixed-point digit string for huge magnitudes.
-func formatFloatToString(f float64) string {
-	if !math.IsInf(f, 0) && !math.IsNaN(f) && f == math.Trunc(f) && math.Abs(f) < 1e21 {
-		return strconv.FormatFloat(f, 'f', 1, 64)
-	}
-	return strconv.FormatFloat(f, 'f', -1, 64)
-}
-
 func fnToString(args []expr.Value) (expr.Value, error) {
 	if err := requireArity("toString", args, 1); err != nil {
 		return nil, err
@@ -700,34 +687,10 @@ func fnToString(args []expr.Value) (expr.Value, error) {
 	if expr.IsNull(args[0]) {
 		return expr.Null, nil
 	}
-	switch v := args[0].(type) {
-	case expr.StringValue:
-		return v, nil
-	case expr.IntegerValue:
-		return expr.StringValue(strconv.FormatInt(int64(v), 10)), nil
-	case expr.FloatValue:
-		return expr.StringValue(formatFloatToString(float64(v))), nil
-	case expr.BoolValue:
-		if bool(v) {
-			return expr.StringValue("true"), nil
-		}
-		return expr.StringValue("false"), nil
-	// Temporal types — return their canonical ISO-8601 string representation.
-	case expr.DateValue:
-		return expr.StringValue(v.String()), nil
-	case expr.LocalDateTimeValue:
-		return expr.StringValue(v.String()), nil
-	case expr.DateTimeValue:
-		return expr.StringValue(v.String()), nil
-	case expr.LocalTimeValue:
-		return expr.StringValue(v.String()), nil
-	case expr.TimeValue:
-		return expr.StringValue(v.String()), nil
-	case expr.DurationValue:
-		return expr.StringValue(v.String()), nil
-	default:
-		return nil, &TypeError{Function: "toString", ArgIndex: 0, Got: args[0].Kind(), Want: "String, Integer, Float, Boolean, or temporal type"}
+	if s, ok := expr.ToStringValue(args[0]); ok {
+		return s, nil
 	}
+	return nil, &TypeError{Function: "toString", ArgIndex: 0, Got: args[0].Kind(), Want: "String, Integer, Float, Boolean, or temporal type"}
 }
 
 func fnToInteger(args []expr.Value) (expr.Value, error) {

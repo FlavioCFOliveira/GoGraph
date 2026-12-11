@@ -6,6 +6,23 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- **The GQL concatenation operator `||` (rmp #3368, GitHub #35).** `'Neo' || '4j'` returns
+  `'Neo4j'` and `[1, 2] || [3, 4]` returns `[1, 2, 3, 4]`; it failed to parse before. It has the
+  precedence of `+`, yields `null` for a `null` operand, and converts nothing: any operand pair
+  other than two strings or two lists fails with `InvalidArgumentType`
+  (`Neo.ClientError.Statement.TypeError` over Bolt). The lexer gains the `DOUBLEBAR` token,
+  which moves the `cypher/parser/gen` token ids of `ID` and every token after it by one.
+
+### Changed
+
+- **String + non-string scalar concatenates via `toString()` (rmp #3365, GitHub #32).**
+  `'t' + 1` returns `'t1'`, `1.5 + 't'` returns `'1.5t'`, `'t' + true` returns `'ttrue'` and
+  `'d' + date('2024-01-02')` returns `'d2024-01-02'`, as in Neo4j; each returned `null` before.
+  `null`, map, node, relationship, path and point operands still yield `null`, and string +
+  list keeps the list rule. New `expr.ToStringValue` holds the conversion `toString()` uses.
+
 [Unreleased]: https://github.com/FlavioCFOliveira/GoGraph/compare/v0.18.0...HEAD
 
 ## [0.18.0] — 2026-12-04

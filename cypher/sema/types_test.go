@@ -169,22 +169,51 @@ func TestInfer_BinPlus_ListList(t *testing.T) {
 	assertType(t, binop(listLit(intLit(1)), "+", listLit(intLit(2))), sema.TypeList)
 }
 
-// oC9: String + Number is a TypeError, NOT String concatenation.
-func TestInfer_BinPlus_StringInt_TypeError(t *testing.T) {
-	te := inferErr(t, binop(strLit("x"), "+", intLit(1)))
-	if te.Op != "+" {
-		t.Errorf("want op +, got %q", te.Op)
-	}
-	if te.Left != sema.TypeString {
-		t.Errorf("want left String, got %v", te.Left)
-	}
-	if te.Right != sema.TypeInteger {
-		t.Errorf("want right Integer, got %v", te.Right)
+// String + Integer/Float/Boolean converts the non-STRING operand with
+// toString() (rmp #3365, Neo4j Cypher 5/25), in either operand order.
+func TestInfer_BinPlus_StringScalar_String(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		e    ast.Expression
+	}{
+		{"string+int", binop(strLit("x"), "+", intLit(1))},
+		{"int+string", binop(intLit(1), "+", strLit("x"))},
+		{"string+float", binop(strLit("x"), "+", floatLit(1.5))},
+		{"float+string", binop(floatLit(1.5), "+", strLit("x"))},
+		{"string+bool", binop(strLit("x"), "+", boolLit(true))},
+		{"bool+string", binop(boolLit(true), "+", strLit("x"))},
+	} {
+		t.Run(tc.name, func(t *testing.T) { assertType(t, tc.e, sema.TypeString) })
 	}
 }
 
-func TestInfer_BinPlus_IntString_TypeError(t *testing.T) {
-	_ = inferErr(t, binop(intLit(1), "+", strLit("x")))
+func TestInfer_BinPlus_StringMap_TypeError(t *testing.T) {
+	te := inferErr(t, binop(strLit("x"), "+", mapLit()))
+	if te.Op != "+" || te.Left != sema.TypeString || te.Right != sema.TypeMap {
+		t.Errorf("want + String Map, got %q %v %v", te.Op, te.Left, te.Right)
+	}
+}
+
+// || concatenates two Strings or two Lists and converts nothing (rmp #3368).
+func TestInfer_DoubleBar(t *testing.T) {
+	assertType(t, binop(strLit("a"), "||", strLit("b")), sema.TypeString)
+	assertType(t, binop(listLit(intLit(1)), "||", listLit(intLit(2))), sema.TypeList)
+	assertType(t, binop(variable("n"), "||", strLit("b")), sema.TypeAny)
+	assertType(t, binop(nullLit(), "||", strLit("b")), sema.TypeNull)
+	for _, tc := range []struct {
+		name string
+		e    ast.Expression
+	}{
+		{"string||int", binop(strLit("t"), "||", intLit(1))},
+		{"string||list", binop(strLit("t"), "||", listLit(intLit(1)))},
+		{"list||string", binop(listLit(intLit(1)), "||", strLit("t"))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if te := inferErr(t, tc.e); te.Op != "||" {
+				t.Errorf("want op ||, got %q", te.Op)
+			}
+		})
+	}
 }
 
 func TestInfer_BinPlus_MapList_TypeError(t *testing.T) {
@@ -480,8 +509,8 @@ func TestInfer_Compound_BoolAndNotBool(t *testing.T) {
 }
 
 func TestInfer_Compound_PropagatesError(t *testing.T) {
-	// (1 + "x") + 2 → TypeError propagates from inner expression.
-	inner := binop(intLit(1), "+", strLit("x")) // TypeError
+	// (1 + true) + 2 → TypeError propagates from inner expression.
+	inner := binop(intLit(1), "+", boolLit(true)) // TypeError
 	outer := binop(inner, "+", intLit(2))
 	_ = inferErr(t, outer)
 }
@@ -554,7 +583,7 @@ func TestInfer_NilExpression(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestTypeError_Message_BinaryOp(t *testing.T) {
-	te := inferErr(t, binop(strLit("x"), "+", intLit(1)))
+	te := inferErr(t, binop(strLit("x"), "+", mapLit()))
 	msg := te.Error()
 	if msg == "" {
 		t.Fatal("TypeError.Error() returned empty string")

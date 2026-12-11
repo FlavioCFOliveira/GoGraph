@@ -62,10 +62,11 @@ func liftListPredicate(bo *ast.BinaryOp) ast.Expression {
 }
 
 // isArithmeticOp reports whether op is one of the arithmetic infix operators
-// that bind tighter than IN/CONTAINS/STARTS WITH/ENDS WITH per openCypher.
+// that bind tighter than IN/CONTAINS/STARTS WITH/ENDS WITH per openCypher. The
+// concatenation operator || sits at the level of + (rmp #3368).
 func isArithmeticOp(op string) bool {
 	switch op {
-	case "+", "-", "*", "/", "%", "^":
+	case "+", "-", "||", "*", "/", "%", "^":
 		return true
 	}
 	return false

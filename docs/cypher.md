@@ -2289,28 +2289,53 @@ MATCH (n) RETURN n // uses != !  // fine — inside a comment
 RETURN 'abc' =~ '[a-z]+'         // fine — =~ is openCypher
 ```
 
-### String + number concatenation
+### String concatenation with `+`
 
-The `+` operator concatenates only when **both** operands are strings. A mixed
-string + number expression returns `null` rather than implicitly coercing the
-number to text:
+When exactly one operand of `+` is a string and the other is a number, a
+boolean or a temporal value, the other operand is converted with the
+`toString()` rules and the two are concatenated in operand order, as Neo4j
+Cypher 5 and Cypher 25 do (*String concatenation operators*):
 
 ```cypher
-RETURN 'a' + 1                   // → null
-
-RETURN 'count: ' + 5             // → null
-
-RETURN 1 + '2'                   // → null
-
-RETURN 'count: ' + toString(5)   // → 'count: 5'
+RETURN 't' + 1                       // → 't1'
+RETURN 't' + 1.5                     // → 't1.5'
+RETURN 't' + 1.0                     // → 't1.0'
+RETURN 1 + 't'                       // → '1t'
+RETURN 't' + true                    // → 'ttrue'
+RETURN 'd' + date('2024-01-02')      // → 'd2024-01-02'
+RETURN 't' + null                    // → null
 ```
 
-openCypher deliberately leaves implicit `string + number` coercion
-underspecified (openCypher issue #189 notes the conversion is internally
-inconsistent), and the manual steers users to `toString()`. GoGraph therefore
-requires an explicit `toString()` for mixed concatenation, mirroring the
-`date()`-returns-`null`-on-invalid-input choice. This is pinned by a regression
-test so the behaviour cannot drift silently.
+`toString(v) = '' + v` holds for every kind `toString()` accepts. A map, node,
+relationship, path or point operand yields `null`. A list operand keeps the list
+rule: `'x' + [1]` is `['x', 1]` and `[1] + 'x'` is `[1, 'x']`. The result is
+charged against the per-evaluation string byte budget before it is allocated,
+like string + string. Before rmp #3365 a mixed string + non-string expression
+returned `null` (#1794).
+
+### Concatenation operator `||`
+
+`||` is the GQL concatenation operator (ISO/IEC 39075:2024 §20.23, also in Neo4j
+Cypher 5 and Cypher 25). It concatenates two strings or two lists:
+
+```cypher
+RETURN 'Neo' || '4j'                 // → 'Neo4j'
+RETURN 'Alpha' || ' ' || 'Beta'      // → 'Alpha Beta'
+RETURN [1, 2] || [3, 4]              // → [1, 2, 3, 4]
+RETURN [1, 2] || [3, null]           // → [1, 2, 3, null]
+RETURN 'Neo' || null                 // → null
+```
+
+- **Precedence:** `||` has the precedence of `+` and `-` and is
+  left-associative, so `'a' || 'b' + 'c'` is `('a' || 'b') + 'c'` = `'abc'`. It
+  binds tighter than comparisons and `IN`.
+- **Null:** a `null` operand yields `null`.
+- **No conversion:** unlike `+`, `||` converts nothing. Any other operand pair —
+  `'t' || 1`, `'t' || [1]`, `[1] || 't'` — fails with an
+  `InvalidArgumentType` error, reported over Bolt as
+  `Neo.ClientError.Statement.TypeError`.
+- **Budget:** the result is charged against the per-evaluation string byte or
+  list element budget before it is allocated, exactly as for `+`.
 
 ### Element identity: `id()` and `elementId()`
 

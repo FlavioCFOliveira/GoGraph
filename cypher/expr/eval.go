@@ -934,6 +934,10 @@ func evalBinaryOp(n *ast.BinaryOp, row RowContext, st *evalCallState, params map
 	case "^":
 		return evalArith(st, "^", left, right)
 
+	// ── GQL concatenation ─────────────────────────────────────────────────────
+	case "||":
+		return evalConcat(st, left, right)
+
 	// ── String operators ──────────────────────────────────────────────────────
 	case "CONTAINS":
 		return evalStringOp("CONTAINS", left, right)
@@ -1383,19 +1387,11 @@ func evalArith(st *evalCallState, op string, left, right Value) (Value, error) {
 	if IsNull(left) || IsNull(right) {
 		return Null, nil
 	}
-	// String concatenation: "+" between strings.
 	if op == "+" {
+		// String concatenation: "+" between strings.
 		if ls, lok := left.(StringValue); lok {
 			if rs, rok := right.(StringValue); rok {
-				// Charge the bytes the concatenation is about to materialise
-				// against the per-evaluation byte budget BEFORE allocating, so a
-				// doubling accumulator (reduce(s='x', … | s + s)) is rejected
-				// with a typed [EvalError] rather than growing one string to
-				// gigabytes from O(1) query text (#1482).
-				if err := chargeStringGrowth(st, int64(len(ls))+int64(len(rs))); err != nil {
-					return nil, err
-				}
-				return StringValue(string(ls) + string(rs)), nil
+				return concatStrings(st, ls, rs)
 			}
 		}
 		// List concatenation and list+element / element+list append.
@@ -1406,14 +1402,7 @@ func evalArith(st *evalCallState, op string, left, right Value) (Value, error) {
 		// fails fast instead of attempting an oversized allocation (#1475).
 		if ll, lok := left.(ListValue); lok {
 			if rl, rok := right.(ListValue); rok {
-				// list + list
-				if err := chargeListGrowth(st, int64(len(ll))+int64(len(rl))); err != nil {
-					return nil, err
-				}
-				result := make(ListValue, len(ll)+len(rl))
-				copy(result, ll)
-				copy(result[len(ll):], rl)
-				return result, nil
+				return concatLists(st, ll, rl)
 			}
 			// list + element: wrap right in a single-element list and append.
 			if err := chargeListGrowth(st, int64(len(ll))+1); err != nil {
@@ -1433,6 +1422,26 @@ func evalArith(st *evalCallState, op string, left, right Value) (Value, error) {
 			result[0] = left
 			copy(result[1:], rl)
 			return result, nil
+		}
+		// STRING + non-STRING scalar (rmp #3365, GitHub #32): the other operand
+		// is converted with the toString() rules and concatenated in operand
+		// order, as Neo4j Cypher 5/25 does (*String concatenation operators*):
+		// 't' + 1 → 't1', 1.5 + 't' → '1.5t', 'd' + date('2024-01-02') →
+		// 'd2024-01-02'. A kind toString() does not accept (map, node,
+		// relationship, path, point) yields null.
+		if ls, lok := left.(StringValue); lok {
+			rs, ok := ToStringValue(right)
+			if !ok {
+				return Null, nil
+			}
+			return concatStrings(st, ls, rs)
+		}
+		if rs, rok := right.(StringValue); rok {
+			ls, ok := ToStringValue(left)
+			if !ok {
+				return Null, nil
+			}
+			return concatStrings(st, ls, rs)
 		}
 	}
 	// Temporal arithmetic (Date/DateTime/Time/Duration/...): dispatched
@@ -1456,6 +1465,58 @@ func evalArith(st *evalCallState, op string, left, right Value) (Value, error) {
 		return evalFloatArith(op, float64(lv), float64(rv))
 	}
 	return Null, nil
+}
+
+// concatStrings returns l followed by r. It charges the bytes the result is
+// about to materialise against the per-evaluation byte budget BEFORE
+// allocating, so a doubling accumulator (reduce(s='x', … | s + s)) is rejected
+// with a typed [EvalError] rather than growing one string to gigabytes from
+// O(1) query text (#1482). "+" and "||" share it, so both fail identically.
+func concatStrings(st *evalCallState, l, r StringValue) (Value, error) {
+	if err := chargeStringGrowth(st, int64(len(l))+int64(len(r))); err != nil {
+		return nil, err
+	}
+	return l + r, nil
+}
+
+// concatLists returns the elements of l followed by those of r in a new list.
+// It charges the elements it is about to materialise against the
+// per-evaluation budget BEFORE make(), so an over-budget concatenation fails
+// fast instead of attempting an oversized allocation (#1475). "+" and "||"
+// share it, so both fail identically.
+func concatLists(st *evalCallState, l, r ListValue) (Value, error) {
+	if err := chargeListGrowth(st, int64(len(l))+int64(len(r))); err != nil {
+		return nil, err
+	}
+	result := make(ListValue, len(l)+len(r))
+	copy(result, l)
+	copy(result[len(l):], r)
+	return result, nil
+}
+
+// evalConcat evaluates the GQL concatenation operator `left || right`
+// (rmp #3368, GitHub #35; ISO/IEC 39075:2024 GQL §20.23, Neo4j Cypher 5/25).
+// A null operand yields null; two STRINGs concatenate; two LISTs concatenate.
+// Unlike "+", "||" converts nothing: any other operand pair — 't' || 1,
+// 't' || [1], [1] || 't' — is a typed "InvalidArgumentType:" [EvalError],
+// which the Bolt server reports as Neo.ClientError.Statement.TypeError.
+func evalConcat(st *evalCallState, left, right Value) (Value, error) {
+	if IsNull(left) || IsNull(right) {
+		return Null, nil
+	}
+	switch l := left.(type) {
+	case StringValue:
+		if r, ok := right.(StringValue); ok {
+			return concatStrings(st, l, r)
+		}
+	case ListValue:
+		if r, ok := right.(ListValue); ok {
+			return concatLists(st, l, r)
+		}
+	}
+	return nil, &EvalError{Msg: fmt.Sprintf(
+		"InvalidArgumentType: operator \"||\" expects two Strings or two Lists, got %s and %s",
+		left.Kind(), right.Kind())}
 }
 
 // evalTemporalArith handles temporal × temporal and temporal × number
