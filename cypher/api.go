@@ -1062,6 +1062,12 @@ type EngineOptions struct {
 	//   - A positive value is the bound in bytes.
 	//   - A negative value switches tracking off; [MaxStatementMemory] is then
 	//     not enforced either.
+	//
+	// When the graph carries a shared memory budget (a store with a page cache,
+	// sprint 382 decision D17a), MemoryBudget is ignored: statements are
+	// admitted against the budget's shared remainder, the memory the page cache
+	// leaves to query memory and RAM metadata together, and tracking cannot be
+	// switched off.
 	MemoryBudget int64
 
 	// MaxStatementMemory bounds, in bytes, the memory a single statement may
@@ -1069,6 +1075,11 @@ type EngineOptions struct {
 	// fails with [ErrStatementMemoryExceeded], and a failed write is rolled back
 	// completely. Zero or a negative value sets no per-statement bound. It is
 	// enforced whenever tracking is on, including when MemoryBudget is zero.
+	//
+	// When the graph carries a shared memory budget with a finite remainder,
+	// zero or a negative value selects half of that remainder instead of no
+	// bound, so one statement cannot take the memory the store's RAM metadata
+	// also draws from.
 	MaxStatementMemory int64
 
 	// MemoryAdmissionWait is the longest a statement waits to be admitted
@@ -1622,8 +1633,10 @@ type Engine struct {
 	globalMem *globalMemBudget
 
 	// memPool is the statement memory pool (EngineOptions.MemoryBudget, rmp
-	// #3378); nil when tracking is off. memAdmissionWait and maxStmtMemory are
-	// the resolved EngineOptions.MemoryAdmissionWait and MaxStatementMemory.
+	// #3378), or the shared pool of the graph's memory budget when the graph
+	// has one (newStmtMemoryPool); nil when tracking is off. memAdmissionWait
+	// and maxStmtMemory are the resolved EngineOptions.MemoryAdmissionWait and
+	// MaxStatementMemory.
 	memPool          *memtrack.Pool
 	memAdmissionWait time.Duration
 	maxStmtMemory    int64
@@ -2348,9 +2361,8 @@ func NewEngineWithOptions(g *lpg.Graph[string, float64], opts EngineOptions) *En
 	if gl := resolveGlobalMaxResultBytes(opts.GlobalMaxResultBytes); gl > 0 {
 		e.globalMem = &globalMemBudget{limit: gl}
 	}
-	if opts.MemoryBudget >= 0 {
-		e.memPool = memtrack.NewPool(opts.MemoryBudget)
-		e.maxStmtMemory = max(opts.MaxStatementMemory, 0)
+	e.memPool, e.maxStmtMemory = newStmtMemoryPool(any(g), &opts)
+	if e.memPool != nil {
 		e.memAdmissionWait = opts.MemoryAdmissionWait
 		if e.memAdmissionWait == 0 {
 			e.memAdmissionWait = defaultMemoryAdmissionWait
