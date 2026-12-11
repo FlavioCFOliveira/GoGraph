@@ -4,6 +4,7 @@ import (
 	"math"
 	"strings"
 	"testing"
+	"time"
 )
 
 // bagKeyAt exists to skip the value decode when a scan only needs the key, so
@@ -41,14 +42,20 @@ func TestBagKeyAtAgreesWithDecodeAt(t *testing.T) {
 		StringValue(strings.Repeat("x", 255)),
 		StringValue(strings.Repeat("y", 256)),
 		StringValue(strings.Repeat("z", 70000)),
+		DateValue(time.Date(2013, 5, 17, 0, 0, 0, 0, time.UTC)),
+		DateValue(time.Date(1, 1, 1, 0, 0, 0, 0, time.UTC)),
+		TemporalValue(Temporal{Kind: TemporalDateTime, Seconds: 1e9, Nanos: 7, Offset: 3600, Zone: "Europe/Lisbon"}),
+		TemporalValue(Temporal{Kind: TemporalDuration, Months: -3, Days: 2, Seconds: 9, Nanos: 1}),
+		ListValue([]PropertyValue{}),
+		ListValue([]PropertyValue{StringValue(strings.Repeat("l", 300)), Int64Value(-2)}),
+		ListValue([]PropertyValue{ListValue([]PropertyValue{BoolValue(true)}), DateValue(time.Unix(0, 0).UTC())}),
 	}
 
 	// Key ids chosen across the id-width boundaries the metadata byte encodes.
 	keys := []PropertyKeyID{0, 1, 255, 256, 65535, 65536, math.MaxUint32}
 
-	// Each case gets its OWN bag, because the stream tier holds only
-	// smallBagMax records before promoting to a map and discarding the buffer;
-	// one bag holding every case would test the map tier instead.
+	// Each case gets its OWN bag, so the record under test sits in a narrow
+	// (unindexed) stream whose buffer the loop below walks from offset 0.
 	for i, v := range values {
 		for _, k := range keys {
 			var b propBag
@@ -57,14 +64,14 @@ func TestBagKeyAtAgreesWithDecodeAt(t *testing.T) {
 			// caught as a misread of the second.
 			b.set(k+1, Int64Value(int64(i)))
 			b.set(k, v)
-			if b.buf == nil {
+			if b.bytes() == nil {
 				t.Fatalf("value %d key %d: bag promoted unexpectedly", i, k)
 			}
 
 			records := 0
-			for off := 0; off < len(b.buf); {
-				fullRec := bagDecodeAt(b.buf, off)
-				gotKey, gotNext := bagKeyAt(b.buf, off)
+			for off := 0; off < len(b.bytes()); {
+				fullRec := bagDecodeAt(b.bytes(), off)
+				gotKey, gotNext := bagKeyAt(b.bytes(), off)
 				if gotKey != fullRec.key {
 					t.Fatalf("value %d key %d, record %d at offset %d: bagKeyAt key=%d, bagDecodeAt key=%d",
 						i, k, records, off, gotKey, fullRec.key)
@@ -106,7 +113,7 @@ func TestBagKeyAtSkipsToTheRightRecordOnDelete(t *testing.T) {
 	b.set(3, StringValue("three"))
 	b.set(4, Float64Value(4.5))
 
-	if b.m != nil {
+	if b.mapped() != nil {
 		t.Skip("bag promoted to the map tier; this test is about the stream")
 	}
 

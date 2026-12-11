@@ -143,13 +143,13 @@ func TestLabelBag_Unit(t *testing.T) {
 	for lid := LabelID(8); lid <= 14; lid++ { // total now 8 (7..14)
 		b.add(lid)
 	}
-	if b.len() != 8 || b.m != nil {
-		t.Fatalf("expected small tier len 8 (m nil), got len=%d m!=nil=%v", b.len(), b.m != nil)
+	if b.len() != 8 || b.mapTier() != nil {
+		t.Fatalf("expected small tier len 8 (m nil), got len=%d m!=nil=%v", b.len(), b.mapTier() != nil)
 	}
 	// promotion to map at the 9th distinct label
 	b.add(99)
-	if b.len() != 9 || b.m == nil {
-		t.Fatalf("expected promotion to map at 9, got len=%d m==nil=%v", b.len(), b.m == nil)
+	if b.len() != 9 || b.mapTier() == nil {
+		t.Fatalf("expected promotion to map at 9, got len=%d m==nil=%v", b.len(), b.mapTier() == nil)
 	}
 	if !b.has(99) || !b.has(7) {
 		t.Fatal("map tier lost a member")
@@ -164,7 +164,7 @@ func TestLabelBag_Unit(t *testing.T) {
 	if b.del(99) {
 		t.Fatal("del should not report empty")
 	}
-	if b.m == nil {
+	if b.mapTier() == nil {
 		t.Fatal("map tier must not demote after del")
 	}
 	if b.has(99) || b.len() != 8 {
@@ -195,7 +195,7 @@ func TestLabelBag_Unit(t *testing.T) {
 	if c.del(1) { // -> 1 left, must collapse to singleton
 		t.Fatal("unexpected empty")
 	}
-	if c.len() != 1 || c.ids != nil || c.count != 1 || !c.has(3) {
-		t.Fatalf("small->singleton collapse failed: len=%d ids=%v count=%d", c.len(), c.ids, c.count)
+	if c.len() != 1 || c.ext != nil || c.count != 1 || !c.has(3) {
+		t.Fatalf("small->singleton collapse failed: len=%d ids=%v count=%d", c.len(), c.ext, c.count)
 	}
 }

@@ -16,7 +16,9 @@
 //   - Zero args: returns the current instant. We use StatementNow() for
 //     determinism and document the deviation in godoc.
 //   - One String arg: parsed via expr.Parse*.
-//   - One Map arg: built from component keys (year, month, day, ...).
+//   - One Map arg: built from component keys (year, month, day, ...). A map
+//     whose only key is "timezone" returns the current instant observed in
+//     that zone ([CurrentInZone]).
 //
 // NULL inputs propagate to NULL.
 //
@@ -102,6 +104,12 @@ func fnDate(args []expr.Value) (expr.Value, error) {
 			}
 			return d, nil
 		case expr.MapValue:
+			if loc, ok := timezoneOnly(v); ok {
+				return currentIn("date", StatementNow(), loc), nil
+			}
+			if err := checkTemporalMapKeys("date", "Date", v, keysDate); err != nil {
+				return nil, err
+			}
 			return dateFromMap(v)
 		case expr.DateValue:
 			return v, nil
@@ -314,6 +322,12 @@ func fnLocalDateTime(args []expr.Value) (expr.Value, error) {
 			}
 			return d, nil
 		case expr.MapValue:
+			if loc, ok := timezoneOnly(v); ok {
+				return currentIn("localdatetime", StatementNow(), loc), nil
+			}
+			if err := checkTemporalMapKeys("localdatetime", "LocalDateTime", v, keysDate|keysTime|keysDateTime); err != nil {
+				return nil, err
+			}
 			return localDateTimeFromMap(v)
 		case expr.LocalDateTimeValue:
 			return v, nil
@@ -351,6 +365,12 @@ func fnDateTime(args []expr.Value) (expr.Value, error) {
 			}
 			return d, nil
 		case expr.MapValue:
+			if loc, ok := timezoneOnly(v); ok {
+				return currentIn("datetime", StatementNow(), loc), nil
+			}
+			if err := checkTemporalMapKeys("datetime", "DateTime", v, keysDate|keysTime|keysDateTime|keysTimezone|keysEpoch); err != nil {
+				return nil, err
+			}
 			return dateTimeFromMap(v)
 		case expr.DateTimeValue:
 			return v, nil
@@ -430,7 +450,15 @@ func localDateTimeFromMap(m expr.MapValue) (expr.Value, error) {
 // "timezone" override, the wall-clock is shifted so the instant is
 // preserved (timezone conversion). Explicit hour/minute keys on the
 // override map still win over the shift.
+//
+// A map carrying "epochSeconds" or "epochMillis" is built by
+// [dateTimeFromEpochMap].
 func dateTimeFromMap(m expr.MapValue) (expr.Value, error) {
+	_, hasEpochSec := m["epochSeconds"]
+	_, hasEpochMs := m["epochMillis"]
+	if hasEpochSec || hasEpochMs {
+		return dateTimeFromEpochMap(m)
+	}
 	dv, err := dateFromMap(m)
 	if err != nil {
 		return expr.Null, nil //nolint:nilerr
@@ -459,6 +487,140 @@ func dateTimeFromMap(m expr.MapValue) (expr.Value, error) {
 		}
 	}
 	return expr.NewDateTime(d.Year, d.Month, d.Day, h, mn, s, ns, loc), nil
+}
+
+// dateTimeFromEpochMap builds a DateTimeValue from a component map that
+// selects its instant with "epochSeconds" or "epochMillis", per the
+// openCypher temporal CIP (CIP2015-08-06-date-time, "Creating temporal
+// instant values from timestamps"): the epoch value is an Integer offset
+// from 1970-01-01T00:00:00Z, and the result carries the "timezone" key's
+// zone, or UTC when it is absent.
+//
+// The epoch key is a selector, as "datetime" is: the instant, rendered in
+// the target zone, becomes the {datetime: …} base, so every other
+// component key overrides the base's wall clock exactly as it does for a
+// datetime base, and millisecond / microsecond / nanosecond replace the
+// fraction of the second (so epochSeconds plus nanosecond is the epoch plus
+// that many nanoseconds). This, the conflicts and the Integer requirement
+// follow the Neo4j DateTimeValue builder, the CIP being silent on them.
+//
+// It returns ArgumentError when both epoch keys are present, when an epoch
+// key is combined with "datetime", "date" or "time", or when the epoch value
+// is neither an Integer nor null. A null epoch value yields NULL.
+func dateTimeFromEpochMap(m expr.MapValue) (expr.Value, error) {
+	secV, hasSec := m["epochSeconds"]
+	msV, hasMs := m["epochMillis"]
+	if hasSec && hasMs {
+		return nil, epochArgError("epochSeconds cannot be combined with epochMillis")
+	}
+	key, v := "epochMillis", msV
+	if hasSec {
+		key, v = "epochSeconds", secV
+	}
+	for _, sel := range [...]string{"datetime", "date", "time"} {
+		if _, ok := m[sel]; ok {
+			return nil, epochArgError("%s cannot be combined with %s", key, sel)
+		}
+	}
+	if expr.IsNull(v) {
+		return expr.Null, nil
+	}
+	n, ok := v.(expr.IntegerValue)
+	if !ok {
+		return nil, epochArgError("%s must be an Integer, got %s", key, v.Kind())
+	}
+	var instant time.Time
+	if hasSec {
+		instant = time.Unix(int64(n), 0)
+	} else {
+		instant = time.UnixMilli(int64(n))
+	}
+	// zoneFromMap yields UTC when "timezone" is absent: the map carries no
+	// time/datetime base, which the conflict check above guarantees.
+	based := make(expr.MapValue, len(m))
+	for k, cv := range m {
+		switch k {
+		case "epochSeconds", "epochMillis", "timezone":
+			continue
+		}
+		based[k] = cv
+	}
+	based["datetime"] = expr.DateTimeValue{T: instant.In(zoneFromMap(m))}
+	return dateTimeFromMap(based)
+}
+
+// epochArgError is the ArgumentError datetime() raises for an invalid
+// epoch component map.
+func epochArgError(format string, a ...any) error {
+	return &expr.EvalError{Msg: "ArgumentError: InvalidArgumentValue: datetime(): " + fmt.Sprintf(format, a...)}
+}
+
+// temporalKeyGroups is a set of component-map key groups a temporal
+// constructor accepts; see [checkTemporalMapKeys].
+type temporalKeyGroups uint8
+
+const (
+	// keysDate: the calendar keys (year, quarter, month, week, dayOfWeek,
+	// ordinalDay, dayOfYear, dayOfQuarter, day) and the "date" selector.
+	keysDate temporalKeyGroups = 1 << iota
+	// keysTime: the time-of-day keys (hour, minute, second, millisecond,
+	// microsecond, nanosecond) and the "time" selector.
+	keysTime
+	// keysDateTime: the "datetime" selector.
+	keysDateTime
+	// keysTimezone: the "timezone" key.
+	keysTimezone
+	// keysEpoch: the "epochSeconds" and "epochMillis" selectors.
+	keysEpoch
+)
+
+// checkTemporalMapKeys rejects a component-map key that the constructor fn
+// (building a value of type typ) does not support: a key outside every
+// group, or a key from a group outside allowed. Keys are case-sensitive.
+// The check covers key names only: datetime() validates how its epoch and
+// selector keys combine in [dateTimeFromEpochMap].
+//
+// The groups follow the openCypher temporal CIP (CIP2015-08-06-date-time,
+// "Available components per instant type") and the Neo4j temporal builder,
+// which rejects unknown and unsupported fields (the TCK has no scenario for
+// either). "dayOfYear" is a GoGraph alias of "ordinalDay".
+//
+// A map whose only key is "timezone" never reaches this check: every
+// constructor answers it first with the current instant ([timezoneOnly]).
+//
+// When several keys are invalid, the lexically smallest is reported, so the
+// error does not depend on map iteration order.
+func checkTemporalMapKeys(fn, typ string, m expr.MapValue, allowed temporalKeyGroups) error {
+	bad, badKnown := "", false
+	for k := range m {
+		var g temporalKeyGroups
+		switch k {
+		case "year", "quarter", "month", "week", "dayOfWeek", "ordinalDay", "dayOfYear", "dayOfQuarter", "day", "date":
+			g = keysDate
+		case "hour", "minute", "second", "millisecond", "microsecond", "nanosecond", "time":
+			g = keysTime
+		case "datetime":
+			g = keysDateTime
+		case "timezone":
+			g = keysTimezone
+		case "epochSeconds", "epochMillis":
+			g = keysEpoch
+		}
+		if g&allowed != 0 {
+			continue
+		}
+		if bad == "" || k < bad {
+			bad, badKnown = k, g != 0
+		}
+	}
+	if bad == "" {
+		return nil
+	}
+	msg := fmt.Sprintf("no such temporal component: %s", bad)
+	if badKnown {
+		msg = fmt.Sprintf("%s is not supported for %s", bad, typ)
+	}
+	return &expr.EvalError{Msg: "ArgumentError: InvalidArgumentValue: " + fn + "(): " + msg}
 }
 
 // baseOffsetFromMap returns the offset (seconds east of UTC) of the
@@ -618,6 +780,73 @@ func splitNanos(n int64) (h, mn, s, ns int) {
 	return
 }
 
+// CurrentInZone reports whether arg is a component map whose only key is
+// "timezone" and, when it is, returns the value the temporal constructor fn
+// ("date", "localtime", "time", "localdatetime" or "datetime") yields for it:
+// the instant now observed in that zone. It reports false for any other
+// argument or constructor name.
+//
+// The openCypher temporal CIP (CIP2015-08-06-date-time, "Getting the current
+// temporal instant value") defines this form for every instant type, zoned
+// or not, and Neo4j implements it as now(clock.withZone(zone)). The zone
+// resolves as every other component map resolves it ([zoneFromMap]): an
+// unknown zone name or a non-String value yields UTC.
+//
+// The constructors registered on [DefaultRegistry] read now from
+// [StatementNow]; the engine passes its frozen statement instant instead, so
+// the form observes the same current time as the zero-argument constructors
+// of the same statement.
+//
+// CurrentInZone is safe for concurrent use.
+func CurrentInZone(fn string, now time.Time, arg expr.Value) (expr.Value, bool) {
+	m, ok := arg.(expr.MapValue)
+	if !ok {
+		return nil, false
+	}
+	loc, ok := timezoneOnly(m)
+	if !ok {
+		return nil, false
+	}
+	switch fn {
+	case "date", "localtime", "time", "localdatetime", "datetime":
+		return currentIn(fn, now, loc), true
+	}
+	return nil, false
+}
+
+// timezoneOnly reports whether m's only key is "timezone", the form that
+// requests the current instant in that zone, and returns the zone.
+func timezoneOnly(m expr.MapValue) (*time.Location, bool) {
+	if len(m) != 1 {
+		return nil, false
+	}
+	if _, ok := m["timezone"]; !ok {
+		return nil, false
+	}
+	return zoneFromMap(m), true
+}
+
+// currentIn returns the value of the temporal constructor fn for the instant
+// now observed in loc: the wall-clock date and time in loc for the local
+// types, the wall-clock time with loc's offset at that instant for Time, and
+// the instant carrying loc for DateTime. fn must be one of the five
+// constructor names; any other name yields Date.
+func currentIn(fn string, now time.Time, loc *time.Location) expr.Value {
+	t := now.In(loc)
+	switch fn {
+	case "localtime":
+		return expr.NewLocalTime(t.Hour(), t.Minute(), t.Second(), t.Nanosecond())
+	case "time":
+		_, off := t.Zone()
+		return expr.NewTime(t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), off)
+	case "localdatetime":
+		return expr.NewLocalDateTime(t.Year(), int(t.Month()), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond())
+	case "datetime":
+		return expr.DateTimeValue{T: t}
+	}
+	return expr.DateFromTime(t)
+}
+
 // zoneFromMap resolves a "timezone" key to a *time.Location. Recognises:
 //
 //   - "Z" or "UTC"          → time.UTC
@@ -735,6 +964,12 @@ func fnLocalTime(args []expr.Value) (expr.Value, error) {
 			}
 			return d, nil
 		case expr.MapValue:
+			if loc, ok := timezoneOnly(v); ok {
+				return currentIn("localtime", StatementNow(), loc), nil
+			}
+			if err := checkTemporalMapKeys("localtime", "LocalTime", v, keysTime); err != nil {
+				return nil, err
+			}
 			h, mn, s, ns := timeComponentsFromMap(v)
 			return expr.NewLocalTime(h, mn, s, ns), nil
 		case expr.LocalTimeValue:
@@ -770,6 +1005,12 @@ func fnTime(args []expr.Value) (expr.Value, error) {
 			}
 			return d, nil
 		case expr.MapValue:
+			if loc, ok := timezoneOnly(v); ok {
+				return currentIn("time", StatementNow(), loc), nil
+			}
+			if err := checkTemporalMapKeys("time", "Time", v, keysTime|keysTimezone); err != nil {
+				return nil, err
+			}
 			h, mn, s, ns := timeComponentsFromMap(v)
 			// Resolve the new (target) offset and the base offset (if any).
 			// When BOTH are present, the base's wall-clock is converted to
@@ -871,7 +1112,7 @@ func fnDuration(args []expr.Value) (expr.Value, error) {
 		}
 		return d, nil
 	case expr.MapValue:
-		return durationFromMap(v), nil
+		return durationFromMap(v)
 	case expr.DurationValue:
 		return v, nil
 	default:
@@ -880,52 +1121,68 @@ func fnDuration(args []expr.Value) (expr.Value, error) {
 }
 
 // durationFromMap builds a DurationValue from a component map. Recognised
-// keys (singular and plural):
+// keys:
 //
-//	years, months, weeks, days,
+//	years, quarters, months, weeks, days,
 //	hours, minutes, seconds, milliseconds, microseconds, nanoseconds.
 //
-// Fractional values are supported.
-//
-// Sequential extraction; each branch is uniform.
-func durationFromMap(m expr.MapValue) expr.Value {
+// Fractional values are supported; a NULL component counts as absent. A
+// component of any other non-numeric kind is a [TypeError], and a months,
+// days or seconds total outside the Int64 range is an ArithmeticOverflow
+// error.
+func durationFromMap(m expr.MapValue) (expr.Value, error) {
 	var (
 		months  float64
 		days    float64
 		seconds float64
 	)
-	if v, ok := m["years"]; ok {
-		months += floatFromValue(v) * 12
+	// The components in accumulation order, with the group each folds into
+	// and its scale to that group's unit.
+	components := [...]struct {
+		key   string
+		group int
+		scale float64
+	}{
+		{"years", durationGroupMonths, 12},
+		{"quarters", durationGroupMonths, 3},
+		{"months", durationGroupMonths, 1},
+		{"weeks", durationGroupDays, 7},
+		{"days", durationGroupDays, 1},
+		{"hours", durationGroupSeconds, 3600},
+		{"minutes", durationGroupSeconds, 60},
+		{"seconds", durationGroupSeconds, 1},
+		{"milliseconds", durationGroupSeconds, 1e-3},
+		{"microseconds", durationGroupSeconds, 1e-6},
+		{"nanoseconds", durationGroupSeconds, 1e-9},
 	}
-	if v, ok := m["months"]; ok {
-		months += floatFromValue(v)
-	}
-	if v, ok := m["weeks"]; ok {
-		days += floatFromValue(v) * 7
-	}
-	if v, ok := m["days"]; ok {
-		days += floatFromValue(v)
-	}
-	if v, ok := m["hours"]; ok {
-		seconds += floatFromValue(v) * 3600
-	}
-	if v, ok := m["minutes"]; ok {
-		seconds += floatFromValue(v) * 60
-	}
-	if v, ok := m["seconds"]; ok {
-		seconds += floatFromValue(v)
-	}
-	if v, ok := m["milliseconds"]; ok {
-		seconds += floatFromValue(v) * 1e-3
-	}
-	if v, ok := m["microseconds"]; ok {
-		seconds += floatFromValue(v) * 1e-6
-	}
-	if v, ok := m["nanoseconds"]; ok {
-		seconds += floatFromValue(v) * 1e-9
+	for _, c := range components {
+		v, ok := m[c.key]
+		if !ok || expr.IsNull(v) {
+			continue
+		}
+		var f float64
+		switch x := v.(type) {
+		case expr.IntegerValue:
+			f = float64(int64(x))
+		case expr.FloatValue:
+			f = float64(x)
+		default:
+			return nil, &TypeError{Function: "duration", ArgIndex: 0, Got: v.Kind(), Want: "Integer or Float for component " + c.key}
+		}
+		switch c.group {
+		case durationGroupMonths:
+			months += f * c.scale
+		case durationGroupDays:
+			days += f * c.scale
+		default:
+			seconds += f * c.scale
+		}
 	}
 	// Fold months and days into canonical form.
-	mInt := int64(months)
+	mInt, ok := durationFloatToInt64(months)
+	if !ok {
+		return nil, errDurationOverflow("months")
+	}
 	mFrac := months - float64(mInt)
 	// Fractional months → days approximation. openCypher's reference
 	// constant is the Gregorian average month — 365.2425 days / 12 =
@@ -933,18 +1190,48 @@ func durationFromMap(m expr.MapValue) expr.Value {
 	// 30.4375 instead introduces a 40-second drift on the smallest
 	// fractional input (months: 0.75 → P22DT19H51M49.5S vs P22DT19H52M30S).
 	days += mFrac * 30.436875
-	dInt := int64(days)
+	dInt, ok := durationFloatToInt64(days)
+	if !ok {
+		return nil, errDurationOverflow("days")
+	}
 	dFrac := days - float64(dInt)
 	// Fractional days → seconds.
 	seconds += dFrac * 86400
-	sInt := int64(seconds)
+	sInt, ok := durationFloatToInt64(seconds)
+	if !ok {
+		return nil, errDurationOverflow("seconds")
+	}
 	sFrac := seconds - float64(sInt)
 	// math.Round defends against float64 precision drift — e.g.
 	// nanoseconds:1 produces sFrac ≈ 1e-9 whose product with 1e9 is
 	// 0.999999..., and a bare int32 cast would truncate the lone
 	// nanosecond away.
 	nanos := int32(math.Round(sFrac * 1_000_000_000))
-	return expr.NewDuration(mInt, dInt, sInt, nanos)
+	return expr.NewDuration(mInt, dInt, sInt, nanos), nil
+}
+
+// Component groups of a duration map: each group folds into one
+// DurationValue field before normalisation.
+const (
+	durationGroupMonths = iota
+	durationGroupDays
+	durationGroupSeconds
+)
+
+// durationFloatToInt64 truncates f toward zero and reports false when the
+// result is outside the Int64 range or f is NaN.
+func durationFloatToInt64(f float64) (int64, bool) {
+	const twoTo63 = 9223372036854775808.0
+	if !(f >= -twoTo63 && f < twoTo63) {
+		return 0, false
+	}
+	return int64(f), true
+}
+
+// errDurationOverflow returns the ArithmeticOverflow error for a duration
+// component total outside the Int64 range.
+func errDurationOverflow(component string) error {
+	return &expr.EvalError{Msg: "ArithmeticOverflow: duration(): " + component + " value is out of Int64 range"}
 }
 
 // fnDurationBetween computes the duration from t1 to t2 for any two
@@ -1476,18 +1763,5 @@ func intFromValue(v expr.Value) (int64, bool) {
 		return int64(float64(x)), true
 	default:
 		return 0, false
-	}
-}
-
-// floatFromValue coerces a numeric expr.Value to float64. Returns 0 for any
-// non-numeric kind.
-func floatFromValue(v expr.Value) float64 {
-	switch x := v.(type) {
-	case expr.IntegerValue:
-		return float64(int64(x))
-	case expr.FloatValue:
-		return float64(x)
-	default:
-		return 0
 	}
 }

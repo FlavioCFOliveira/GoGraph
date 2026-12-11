@@ -1,0 +1,14 @@
+# LPG and MVCC family (rmp #3243): writes on a graph with a schema validator
+# (Item.v: integer, required), disjoint keys. Compare with PropSet in
+# disjoint.bench for the cost of validation.
+seed = 20261207
+workers = sweep(w: 1, 8, 64, 256, 1024)
+scale = small
+---
+MVCCOpen(schema: true)
+{ "Rounds"
+  [ { "SchemaValidatedWrite" SchemaValidatedWrite > : 8 ] : ${workers}
+  MVCCVerify
+  NewRound
+} : 5
+RepSumByName

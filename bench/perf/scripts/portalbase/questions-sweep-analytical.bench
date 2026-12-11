@@ -1,0 +1,58 @@
+# Portal BASE question catalogue (rmp #3300), concurrency sweep of the
+# analytical class: every read and algorithm question that took 1 s or more
+# single-worker (29 questions) at 1, 8 and 64 workers (one round per level),
+# each worker running the question once with its own feed item
+# (Iter·Width + Index). One record per question and level. No write question
+# runs: the graph stays as PortalBaseQuestions found it. Store, schema, pools
+# and projections as in questions.bench.
+# Class split: a question is analytical when its single-worker latency was
+# 1 s or more in run2 of questions.bench on 2012–2014 (HEAD f36e37b),
+# interactive otherwise; the split and the 1 s threshold are a user decision
+# (rmp sprint 380). The interactive class and the write questions run in
+# questions-sweep-interactive.bench.
+# Run with -set scale=tiny -set 'workers=sweep(w: 1, 2)' on the synthetic
+# sample, where every result is checked against the golden files.
+seed = 20261208
+scale = small
+portalbase.years = 2012,2013,2014
+fsync.latency = false
+workers = sweep(w: 1, 8, 64)
+---
+PortalBaseFetch
+PortalBaseIngest(path: "bulk")
+PortalBaseOpen
+PortalBaseSchema
+PortalBaseQuestions
+{ "Level"
+  { "Q017" [ PortalBaseQuestion(id: "Q017") ] : ${workers} }
+  { "Q019" [ PortalBaseQuestion(id: "Q019") ] : ${workers} }
+  { "Q021" [ PortalBaseQuestion(id: "Q021") ] : ${workers} }
+  { "Q025" [ PortalBaseQuestion(id: "Q025") ] : ${workers} }
+  { "Q032" [ PortalBaseQuestion(id: "Q032") ] : ${workers} }
+  { "Q033" [ PortalBaseQuestion(id: "Q033") ] : ${workers} }
+  { "Q044" [ PortalBaseQuestion(id: "Q044") ] : ${workers} }
+  { "Q047" [ PortalBaseQuestion(id: "Q047") ] : ${workers} }
+  { "Q048" [ PortalBaseQuestion(id: "Q048") ] : ${workers} }
+  { "Q052" [ PortalBaseQuestion(id: "Q052") ] : ${workers} }
+  { "Q053" [ PortalBaseQuestion(id: "Q053") ] : ${workers} }
+  { "Q055" [ PortalBaseQuestion(id: "Q055") ] : ${workers} }
+  { "Q059" [ PortalBaseQuestion(id: "Q059") ] : ${workers} }
+  { "Q060" [ PortalBaseQuestion(id: "Q060") ] : ${workers} }
+  { "Q061" [ PortalBaseQuestion(id: "Q061") ] : ${workers} }
+  { "Q063" [ PortalBaseQuestion(id: "Q063") ] : ${workers} }
+  { "Q067" [ PortalBaseQuestion(id: "Q067") ] : ${workers} }
+  { "Q069" [ PortalBaseQuestion(id: "Q069") ] : ${workers} }
+  { "Q071" [ PortalBaseQuestion(id: "Q071") ] : ${workers} }
+  { "Q072" [ PortalBaseQuestion(id: "Q072") ] : ${workers} }
+  { "Q074" [ PortalBaseQuestion(id: "Q074") ] : ${workers} }
+  { "Q075" [ PortalBaseQuestion(id: "Q075") ] : ${workers} }
+  { "Q076" [ PortalBaseQuestion(id: "Q076") ] : ${workers} }
+  { "Q077" [ PortalBaseQuestion(id: "Q077") ] : ${workers} }
+  { "Q078" [ PortalBaseQuestion(id: "Q078") ] : ${workers} }
+  { "Q079" [ PortalBaseQuestion(id: "Q079") ] : ${workers} }
+  { "Q084" [ PortalBaseQuestion(id: "Q084") ] : ${workers} }
+  { "Q086" [ PortalBaseQuestion(id: "Q086") ] : ${workers} }
+  { "Q087" [ PortalBaseQuestion(id: "Q087") ] : ${workers} }
+  NewRound
+} : 3
+RepSumByNameRound

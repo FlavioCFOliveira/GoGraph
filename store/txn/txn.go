@@ -73,6 +73,7 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgrestore"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
@@ -2054,9 +2055,24 @@ func (t *Tx[N, W]) CommitCtx(ctx context.Context) error {
 		// created ids are the commit marker's id annex (WAL v2 step 3).
 		t.AttachWriteTx(wtx)
 		wv := t.store.g.Writer(wtx)
-		for i := range t.ops {
+		for i := 0; i < len(t.ops); i++ {
 			op := &t.ops[i]
 			before, counted := wtx.Versions()
+			if i+1 < len(t.ops) && fusesTypedEdge(op, &t.ops[i+1]) {
+				// The relationship's type lands in its slot's cell in the
+				// append that creates the slot (rmp #3305). Both ops keep
+				// their own WAL frame; neither is left out unless the pair
+				// changed nothing.
+				next := &t.ops[i+1]
+				if _, aerr := lpgrestore.TypedAppenderOf[N, W](wv).AddEdgeHTyped(op.Src, op.Dst, op.Weight, op.Handle, next.Label); aerr != nil {
+					return aerr
+				}
+				after, _ := wtx.Versions()
+				op.noEffect = counted && after == before
+				next.noEffect = op.noEffect
+				i++
+				continue
+			}
 			if aerr := applyOp(wv, *op); aerr != nil {
 				return aerr
 			}
@@ -4044,6 +4060,14 @@ func decodeTxnTimeProp(buf []byte) (lpg.PropertyValue, []byte, error) {
 		return lpg.PropertyValue{}, buf, errors.New("txn: short time property")
 	}
 	return lpg.TimeValue(time.Unix(0, nanos).UTC()), buf[n:], nil
+}
+
+// fusesTypedEdge reports whether add and label are an [OpAddEdgeH] and the
+// [OpSetEdgeLabelByHandle] of the same relationship (same endpoints and handle),
+// which [Tx.Commit] applies as one typed append (rmp #3305).
+func fusesTypedEdge[N comparable, W any](add, label *Op[N, W]) bool {
+	return add.Kind == OpAddEdgeH && label.Kind == OpSetEdgeLabelByHandle &&
+		add.Handle != 0 && add.Handle == label.Handle && add.Src == label.Src && add.Dst == label.Dst
 }
 
 // applyOp dispatches one buffered Op against the in-memory LPG, inside the

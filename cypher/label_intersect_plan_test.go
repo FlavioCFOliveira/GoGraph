@@ -267,6 +267,7 @@ func TestLabelIntersect_DisabledFallsThroughToMinLabel(t *testing.T) {
 	const q = `MATCH (n:Big:Small) RETURN n.sid AS s`
 
 	off := NewEngineWithOptions(g, EngineOptions{DisableBitmapIntersection: true})
+	off.countMemoHitsForTest = true // the re-anchor counter is off in production (rmp #3370)
 	before := minLabelScanBuildCount.Load()
 	plan, err := off.Explain(q, nil)
 	if err != nil {

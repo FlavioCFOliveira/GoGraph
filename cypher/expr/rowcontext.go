@@ -41,6 +41,7 @@ package expr
 import (
 	"iter"
 	"slices"
+	"sync/atomic"
 )
 
 // linearLayoutMax is the width up to which [RowLayout.Index] scans the names
@@ -64,6 +65,10 @@ type RowLayout struct {
 	// len(names) <= linearLayoutMax, where Index scans names directly.
 	table []int32
 	mask  uint32
+	// probe, when non-nil, counts Index calls. It is set only by the tests that
+	// prove a bound expression reads its variables without a name lookup
+	// (rmp #3348, bind.go), before the layout is used, and is nil otherwise.
+	probe *atomic.Int64
 }
 
 // NewRowLayout returns the layout whose slot i is named names[i]. The names
@@ -117,6 +122,9 @@ func (l *RowLayout) Name(i int) string { return l.names[i] }
 func (l *RowLayout) Index(name string) int {
 	if l == nil {
 		return -1
+	}
+	if l.probe != nil {
+		l.probe.Add(1)
 	}
 	if l.table == nil {
 		for i, n := range l.names {

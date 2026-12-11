@@ -145,13 +145,29 @@ type edgeHandlesPayload struct {
 	groups       *ehGroupReader
 	labels, keys []string
 	scratch      []byte
+	// count and read are the declared record count of a version 1 to 4 file
+	// and the records read so far; a version-5 file, streamed, declares none.
+	count, read uint64
 	// legacyTags reports a file older than [edgeHandlesFormatVersionTemporal], whose
 	// tagged temporal strings are converted on decode (rmp #3186).
 	legacyTags bool
+	streamed   bool
 }
 
-// next reads the next record into row, reusing its storage.
+// errEdgeHandlesEnd is returned by [edgeHandlesPayload.next] once every record
+// has been read: after the declared count, or at a version-5 end marker.
+var errEdgeHandlesEnd = errors.New("snapshot: end of edgehandles records")
+
+// next reads the next record into row, reusing its storage, or returns
+// [errEdgeHandlesEnd] after the last one.
 func (p *edgeHandlesPayload) next(row *edgeHandleRow) error {
+	if p.streamed {
+		return p.groups.next(p.r, row)
+	}
+	if p.read == p.count {
+		return errEdgeHandlesEnd
+	}
+	p.read++
 	if p.groups != nil {
 		return p.groups.next(p.r, row)
 	}
@@ -173,7 +189,12 @@ func (p *edgeHandlesPayload) finish() error {
 			return err
 		}
 	}
-	if left := p.dec.lim.N + int64(p.r.Buffered()); left != 0 {
+	if p.streamed {
+		// No declared length: the stream must end right after the count.
+		if n := p.r.Buffered(); n != 0 {
+			return fmt.Errorf("%d payload bytes past the record count", n)
+		}
+	} else if left := p.dec.lim.N + int64(p.r.Buffered()); left != 0 {
 		return fmt.Errorf("%d declared payload bytes past the last record", left)
 	}
 	var one [1]byte

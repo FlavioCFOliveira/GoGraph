@@ -307,6 +307,10 @@ type transportQuery struct {
 	// just as happily against a server that returned nothing, and would then be
 	// measuring the message path instead of the streaming path.
 	wantRecords int
+	// wantSum is the sum of the records' first values every operation must
+	// return: 1+...+N for an UNWIND range(1, N), and 0 for the count query,
+	// whose server engine starts empty and is never written.
+	wantSum uint64
 	// ops is the total operation count, fixed per query rather than per level
 	// so every level does the same total work.
 	ops int
@@ -336,6 +340,7 @@ var transportQueries = map[string]transportQuery{
 	"rows": {
 		cypher:      fmt.Sprintf("UNWIND range(1, %d) AS i RETURN i", transportRowLimit),
 		wantRecords: transportRowLimit,
+		wantSum:     seedSum(transportRowLimit + 1),
 		ops:         20000,
 		surface:     "bolt/server streaming sink, bolt/proto chunking, bolt/packstream encode",
 		committed:   "bolt-wire-rows",
@@ -360,6 +365,7 @@ var transportQueries = map[string]transportQuery{
 	"rows1k": {
 		cypher:      "UNWIND range(1, 1000) AS i RETURN i",
 		wantRecords: 1000,
+		wantSum:     seedSum(1000 + 1),
 		ops:         2000,
 		surface:     "bolt/server streaming sink, bolt/proto chunking, bolt/packstream encode [1000 rows]",
 		committed:   "",
@@ -367,6 +373,7 @@ var transportQueries = map[string]transportQuery{
 	"count": {
 		cypher:      "MATCH (n) RETURN count(n)",
 		wantRecords: 1,
+		wantSum:     0,
 		ops:         40000,
 		surface:     "bolt/server message loop, bolt/proto, cypher read path",
 		committed:   "bolt-wire-read",
@@ -452,8 +459,15 @@ func TransportWorkload(kind, query string, level int) (Workload, error) {
 		Name:    name,
 		Surface: q.surface + " [transport=" + kind + "]",
 		Ops:     q.ops,
-		Setup: func(_ string) (Op, func() error, error) {
-			return setupTransportArm(kind, q, level)
+		Setup: func(_ string) (Fixture, error) {
+			op, teardown, err := setupTransportArm(kind, q, level)
+			if err != nil {
+				return Fixture{}, err
+			}
+			// Output: [boltRecords] of the PULL, with the RUN and PULL reply
+			// flags: a refused RUN already fails the operation, as before.
+			check := checkBolt(boltRunOK|boltPullOK, uint64(q.wantRecords), q.wantSum) //nolint:gosec // G115: positive constant
+			return Fixture{Op: op, Check: check, Teardown: teardown}, nil
 		},
 	}, nil
 }
@@ -513,27 +527,33 @@ func setupTransportArm(kind string, q transportQuery, level int) (Op, func() err
 		}
 		clients = append(clients, c)
 	}
-	op := func(_ context.Context, worker, _ int) error {
+	pulled := newBoltRecs()
+	op := func(_ context.Context, worker, _ int) (Out, error) {
 		c := clients[worker]
+		slot, err := pulled.get(worker)
+		if err != nil {
+			return Out{}, err
+		}
 		reply, err := c.Run(q.cypher, nil)
 		if err != nil {
-			return fmt.Errorf("run: %w", err)
+			return Out{}, fmt.Errorf("run: %w", err)
 		}
 		// A FAILURE arrives as a value with a nil error, and the PULL that
 		// follows it is IGNORED. The record-count assertion below would catch
 		// that too, but only as "0 records", which reads as an empty result
 		// rather than as a refused statement.
 		if f, ok := reply.(*proto.Failure); ok {
-			return fmt.Errorf("run refused: %s %s", f.Code, f.Message)
+			return Out{}, fmt.Errorf("run refused: %s %s", f.Code, f.Message)
 		}
-		recs, _, err := c.PullAll()
+		recs, term, err := c.PullAll()
 		if err != nil {
-			return fmt.Errorf("pull: %w", err)
+			return Out{}, fmt.Errorf("pull: %w", err)
 		}
 		if len(recs) != q.wantRecords {
-			return fmt.Errorf("pull: got %d records, want %d", len(recs), q.wantRecords)
+			return Out{}, fmt.Errorf("pull: got %d records, want %d", len(recs), q.wantRecords)
 		}
-		return nil
+		*slot = recs
+		return transportOut(reply, term, slot), nil
 	}
 	return op, teardown, nil
 }
@@ -560,34 +580,40 @@ func setupTransportArmLazy(
 		errs = append(errs, ts.Close())
 		return errors.Join(errs...)
 	}
-	op := func(ctx context.Context, worker, _ int) error {
+	pulled := newBoltRecs()
+	op := func(ctx context.Context, worker, _ int) (Out, error) {
 		slot, err := clients.get(worker)
 		if err != nil {
-			return err
+			return Out{}, err
 		}
 		if *slot == nil {
 			c, err := connect(ctx)
 			if err != nil {
-				return fmt.Errorf("worker %d: %w", worker, err)
+				return Out{}, fmt.Errorf("worker %d: %w", worker, err)
 			}
 			*slot = c
 		}
 		c := *slot
+		rslot, err := pulled.get(worker)
+		if err != nil {
+			return Out{}, err
+		}
 		reply, err := c.Run(q.cypher, nil)
 		if err != nil {
-			return fmt.Errorf("run: %w", err)
+			return Out{}, fmt.Errorf("run: %w", err)
 		}
 		if f, ok := reply.(*proto.Failure); ok {
-			return fmt.Errorf("run refused: %s %s", f.Code, f.Message)
+			return Out{}, fmt.Errorf("run refused: %s %s", f.Code, f.Message)
 		}
-		recs, _, err := c.PullAll()
+		recs, term, err := c.PullAll()
 		if err != nil {
-			return fmt.Errorf("pull: %w", err)
+			return Out{}, fmt.Errorf("pull: %w", err)
 		}
 		if len(recs) != q.wantRecords {
-			return fmt.Errorf("pull: got %d records, want %d", len(recs), q.wantRecords)
+			return Out{}, fmt.Errorf("pull: got %d records, want %d", len(recs), q.wantRecords)
 		}
-		return nil
+		*rslot = recs
+		return transportOut(reply, term, rslot), nil
 	}
 	return op, teardown, nil
 }
@@ -714,4 +740,18 @@ func (t *transportServer) Close() error {
 	case <-time.After(30 * time.Second):
 		return fmt.Errorf("transport server (%T): serve goroutine did not exit", t.ln)
 	}
+}
+
+// transportOut is the record count of the records in slot, with the RUN and
+// PULL reply flags and Ref pointing at slot; [boltResolve] completes it in
+// Check, as for [boltRead].
+func transportOut(reply, term any, slot *[]*proto.Record) Out {
+	out := Out{Key: uint64(len(*slot)), Ref: slot}
+	if _, ok := reply.(*proto.Success); ok {
+		out.Key |= boltRunOK
+	}
+	if _, ok := term.(*proto.Success); ok {
+		out.Key |= boltPullOK
+	}
+	return out
 }

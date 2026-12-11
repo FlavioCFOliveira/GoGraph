@@ -454,17 +454,23 @@ func TestSubqueryAdjacencyRebuild_Attribution(t *testing.T) {
 	if subDelta.pairs != 0 || subDelta.filter != 0 {
 		t.Errorf("subject arm still rebuilds: %s — want zero pair builds and zero slot-type resolutions", subDelta)
 	}
-	// And it was SERVED, not merely spared: one lookup per outer row, every one a
-	// hit. Asserting the HITS, rather than only the absence of builds, is what makes
-	// this fail on a future change that stops the inner Expand from running at all
-	// instead of passing on a vacuous zero.
-	if subProbe.pairHits.Load() != uint64(n) || subProbe.pairMisses.Load() != 0 {
-		t.Errorf("CSR-pair cache not serving the inner Expand per row: %s, want hit=%d miss=0",
-			subProbe, n)
+	// And it was SERVED, not merely spared: the statement's first resolution is
+	// one cache lookup, a hit, and every later outer row is answered by the
+	// statement's snapshot-scoped memo without consulting the cache again
+	// (rmp #3291; before it, one lookup per outer row). Asserting the HIT, with
+	// all n rows shipped, rather than only the absence of builds, is what makes
+	// this fail on a future change that stops the inner Expand from running at
+	// all instead of passing on a vacuous zero.
+	if subDelta.rows != n {
+		t.Errorf("subject arm shipped %d rows, want %d", subDelta.rows, n)
 	}
-	if subProbe.colReuses.Load() != uint64(n) || subProbe.colBuilds.Load() != 0 {
-		t.Errorf("relationship-type column not serving the inner Expand per row: %s, want reuse=%d build=0",
-			subProbe, n)
+	if subProbe.pairHits.Load() != 1 || subProbe.pairMisses.Load() != 0 {
+		t.Errorf("CSR-pair cache not serving the inner Expand once per statement: %s, want hit=1 miss=0",
+			subProbe)
+	}
+	if subProbe.colReuses.Load() != 1 || subProbe.colBuilds.Load() != 0 {
+		t.Errorf("relationship-type column not serving the inner Expand once per statement: %s, want reuse=1 build=0",
+			subProbe)
 	}
 	// The absent-cache route must be gone entirely: that counter firing again is the
 	// exact signature of the allowlist having regressed.

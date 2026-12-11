@@ -234,12 +234,12 @@ func TestPropBag_ForEachKeyMatchesForEach_3081(t *testing.T) {
 		var want, got []PropertyKeyID
 		b.forEach(func(k PropertyKeyID, _ PropertyValue) { want = append(want, k) })
 		b.forEachKey(func(k PropertyKeyID) { got = append(got, k) })
-		if b.m != nil {
+		if b.mapped() != nil {
 			sort.Slice(want, func(i, j int) bool { return want[i] < want[j] })
 			sort.Slice(got, func(i, j int) bool { return got[i] < got[j] })
 		}
 		if fmt.Sprint(got) != fmt.Sprint(want) {
-			t.Fatalf("n=%d (map=%v): forEachKey = %v, forEach keys = %v", n, b.m != nil, got, want)
+			t.Fatalf("n=%d (map=%v): forEachKey = %v, forEach keys = %v", n, b.mapped() != nil, got, want)
 		}
 	}
 }

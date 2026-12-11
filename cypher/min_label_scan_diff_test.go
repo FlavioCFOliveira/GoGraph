@@ -127,6 +127,7 @@ func assertMinLabelIdentical(t *testing.T, g *lpg.Graph[string, float64], q stri
 	// has its own differential in label_intersect_diff_test.go.
 	on := NewEngineWithOptions(g, EngineOptions{DisableBitmapIntersection: true})
 	off := NewEngineWithOptions(g, EngineOptions{DisableMinLabelScan: true, DisableBitmapIntersection: true})
+	on.countMemoHitsForTest = true // the re-anchor counter is off in production (rmp #3370)
 
 	before := minLabelScanBuildCount.Load()
 	gotOn := drainSortedMinLabel(t, on, q)
@@ -286,6 +287,8 @@ func TestMinLabelScan_IndexSeekStillWins(t *testing.T) {
 		}
 	}
 	e := NewEngine(g)
+	// Count, or the "must NOT fire" check below could not fail (rmp #3370).
+	e.countMemoHitsForTest = true
 	if _, err := e.Run(context.Background(), "CREATE INDEX FOR (p:Person) ON (p.email)", nil); err != nil {
 		t.Fatal(err)
 	}

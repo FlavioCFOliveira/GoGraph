@@ -294,7 +294,15 @@ func (s *NodeSet) Remove(node uint64) (nowEmpty bool) {
 		if i >= len(cur) || cur[i] != node {
 			return false
 		}
-		if len(cur)-1 == 1 {
+		switch len(cur) - 1 {
+		case 0:
+			// A 1-element small set exists only for an id above
+			// maxSingletonID; removing it must reach the empty state, never
+			// a 0-length small set (which IsEmpty would report as non-empty,
+			// #3373).
+			s.setEmpty()
+			return true
+		case 1:
 			// Collapse to the singleton state so a key that churned down to
 			// one node is as cheap as a fresh singleton.
 			if i == 0 {

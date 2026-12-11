@@ -499,7 +499,10 @@ func TestProfile_DerivedCorpusCoversEveryRenderableOperator(t *testing.T) {
 // rows=0 for a query that returns 2400 rows.
 func TestProfile_ExpandUnderColumnarProjectionSurvivesProfiling(t *testing.T) {
 	t.Parallel()
-	eng := NewEngine(profileCorpusGraph(t))
+	// The far-endpoint label push (rmp #3333) would absorb `(b:P)` into the
+	// traversal and leave no ColumnarFilter; it is held off so the chain keeps
+	// the shape rmp #2665 broke.
+	eng := NewEngineWithOptions(profileCorpusGraph(t), EngineOptions{DisableExpandLabelPush: true})
 	const q = "MATCH (a:P)-[:K]->(b:P) RETURN b.big"
 
 	ran := len(runRows(t, eng, q))

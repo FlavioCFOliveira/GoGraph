@@ -1,11 +1,13 @@
 package adjlist
 
 import (
+	"fmt"
 	"slices"
 	"sync"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/inedgeseam"
 )
 
 // revIndex is the live in-edge index: for every node it records which nodes
@@ -546,4 +548,89 @@ func (a *AdjList[N, W]) InNeighbourIDsStored(dst graph.NodeID) []graph.NodeID {
 		return nil
 	}
 	return a.rev.sources(dst)
+}
+
+// inSourceWalker is satisfied by every instantiation of *AdjList and by nothing
+// outside this package, because its method is unexported.
+type inSourceWalker interface {
+	anyInSource(dst graph.NodeID, visible func(*mvcc.CommitInfo, uint64) bool, sc *inedgeseam.Scratch, v inedgeseam.Visitor) bool
+}
+
+// init registers the in-edge source walk with internal/inedgeseam, the
+// module-private route by which graph/lpg reaches [AdjList.anyInSource]
+// (rmp #3331).
+func init() { inedgeseam.RegisterAdj(anyInSourceAny) }
+
+// anyInSourceAny is the registered form of [AdjList.anyInSource]. adj must be an
+// *AdjList of any instantiation; anything else is a programming error and
+// panics.
+func anyInSourceAny(adj any, dst graph.NodeID, visible func(*mvcc.CommitInfo, uint64) bool, sc *inedgeseam.Scratch, v inedgeseam.Visitor) bool {
+	w, ok := adj.(inSourceWalker)
+	if !ok {
+		panic(fmt.Sprintf("adjlist: anyInSource on %T, want *adjlist.AdjList", adj))
+	}
+	return w.anyInSource(dst, visible, sc, v)
+}
+
+// anyInSource visits each distinct source of an arc into dst, excluding dst
+// itself, until v stops the walk, and reports whether it did. With a nil
+// visible it visits the sources of the STORED arcs, as
+// [AdjList.InNeighbourIDsStored] returns them; otherwise those a reader
+// resolving entries through visible sees, as [AdjList.InNeighbourIDsVisible]
+// returns them. The set of sources visited is exactly the set those two return;
+// only the order differs, and the walk stops early (rmp #3331).
+//
+// The candidates are copied out of dst's reverse shard into sc under its read
+// lock, and the lock is released before any candidate is checked or visited, so
+// v may read the adjacency — and an adjacency writer holding a shard lock while
+// it updates the reverse index can never wait on this walk. A source listed both
+// live and as a ghost is checked once, as live, which is the record that may
+// take the fast path in [AdjList.arcVisible].
+//
+// Safe for concurrent use with distinct sc values.
+func (a *AdjList[N, W]) anyInSource(dst graph.NodeID, visible func(*mvcc.CommitInfo, uint64) bool, sc *inedgeseam.Scratch, v inedgeseam.Visitor) bool {
+	if visible == nil {
+		if a.size.Load() == 0 {
+			return false
+		}
+	} else if a.size.Load() == 0 && a.versionActive.Load() == 0 {
+		return false
+	}
+	cands := a.rev.appendCandidates(sc.Reset(), dst, visible != nil)
+	sc.Keep(cands)
+	for _, c := range cands {
+		if c.Src == dst || !sc.Admit(c.Src) {
+			continue
+		}
+		if visible != nil && !a.arcVisible(revCandidate{src: c.Src, live: c.Live}, dst, visible) {
+			continue
+		}
+		if v.VisitInSource(c.Src) {
+			return true
+		}
+	}
+	return false
+}
+
+// appendCandidates appends to buf every source recorded for dst — the live
+// membership list, then the ghosts when ghosts is set — unsorted and with
+// duplicates, and returns the extended buffer. It is the copy half of
+// [revIndex.candidates] and [revIndex.sources], for a caller that neither
+// needs their order nor keeps the slice.
+func (r *revIndex) appendCandidates(buf []inedgeseam.Candidate, dst graph.NodeID, ghosts bool) []inedgeseam.Candidate {
+	sh := &r.shards[dst&shardMask]
+	intra := uint64(dst) >> shardBits
+	sh.mu.RLock()
+	if intra < uint64(len(sh.srcs)) {
+		for _, src := range sh.srcs[intra] {
+			buf = append(buf, inedgeseam.Candidate{Src: src, Live: true})
+		}
+	}
+	if ghosts {
+		for _, gh := range sh.ghosts[intra] {
+			buf = append(buf, inedgeseam.Candidate{Src: gh.src})
+		}
+	}
+	sh.mu.RUnlock()
+	return buf
 }

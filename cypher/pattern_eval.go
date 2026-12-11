@@ -34,7 +34,9 @@ package cypher
 // reads, so concurrent engine calls on the same graph are safe.
 
 import (
+	"cmp"
 	"context"
+	"math/bits"
 	"slices"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
@@ -44,6 +46,8 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	lpg "github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/edgepropseam"
+	"github.com/FlavioCFOliveira/GoGraph/internal/inedgeseam"
+	"github.com/FlavioCFOliveira/GoGraph/internal/reltypeseam"
 )
 
 // patternEvaluator implements [expr.PatternEvaluator] using the live LPG
@@ -125,6 +129,22 @@ type patternEvaluator struct {
 	// evaluator is single-goroutine by contract.
 	relTypeChecks uint64
 
+	// incomingEntryReads counts the adjacency entries read to find the slots
+	// INTO a node ([patternEvaluator.matchIncoming],
+	// [patternEvaluator.scanIncoming]). It is the cost unit the in-edge index
+	// bounds to the node's in-degree plus one where a walk of every node used to
+	// pay the node count (rmp #3316); the regression test reads it. A plain
+	// counter, for the same reason as relTypeChecks.
+	incomingEntryReads uint64
+
+	// forwardSlotReads counts the neighbour cells of in-edge sources' forward
+	// lists read by [patternEvaluator.anyIncomingMatch] to find their slots into
+	// the node ([inedgeseam.SlotsTo]). It is the cost unit the destination-ordered
+	// entry index bounds to O(log d) per source of out-degree d where a scan of
+	// the forward list paid d (rmp #3340); the regression test reads it. A plain
+	// counter, for the same reason as relTypeChecks.
+	forwardSlotReads uint64
+
 	// Variable-length search state (rmp #2898; see pattern_eval_varlen.go).
 	//
 	// varLenRowTraversals and varLenTotalTraversals count the relationship slots
@@ -140,6 +160,40 @@ type patternEvaluator struct {
 	varLenFrame           int
 	varLenBufs            [][]candidateHop
 	incomingCache         map[graph.NodeID][]incomingSlot
+
+	// inScratch and inVisit are the reusable state of the existence walk over a
+	// node's in-edge sources ([patternEvaluator.anyIncomingMatch]; rmp #3331),
+	// held here so that a per-row evaluation allocates neither.
+	inScratch inedgeseam.Scratch
+	inVisit   incomingVisit
+
+	// memoVerdicts licenses [patternEvaluator.EvalPattern] to reuse a pattern
+	// predicate's verdict across rows of the statement (rmp #3344). It is set
+	// only by [readBuildScaffold.evaluators], from [buildOpts.pinnedRead]: a
+	// read-only statement at a pinned snapshot observes one state throughout, so
+	// a verdict that depends on the start node alone ([memoKeyVar]) is the same
+	// on every row carrying that node. A writing statement may observe its own
+	// writes between rows and never sets it.
+	memoVerdicts bool
+	// verdictMemos holds the verdict memo of each pattern occurrence, nil for
+	// an occurrence [memoKeyVar] refuses; lastMemoPP / lastMemo cache the most
+	// recent entry so a row repeating the occurrence skips the map. Lazily
+	// created; bounded by the statement's pattern occurrences, each memo by
+	// [patternMemoBits].
+	verdictMemos map[*ast.PathPattern]*patternMemo
+	lastMemoPP   *ast.PathPattern
+	lastMemo     *patternMemo
+	// patternMatchRuns counts the pattern predicates EvalPattern actually
+	// matched, memo hits excluded (rmp #3344); the regression test reads it. A
+	// plain counter, for the same reason as relTypeChecks.
+	patternMatchRuns uint64
+	// relTypeLookups counts relationship-type names resolved through the
+	// registry by name ([patternEvaluator.edgeMatchesRel],
+	// [patternEvaluator.anyIncomingMatch]). The existence walk resolves its
+	// types once per evaluation where it used to resolve them per slot
+	// (rmp #3344); the regression test reads it. A plain counter, for the same
+	// reason as relTypeChecks.
+	relTypeLookups uint64
 }
 
 // bind attaches the enclosing query's parameter map and subquery evaluator. It is
@@ -193,19 +247,37 @@ func (pe *patternEvaluator) EvalPattern(ctx context.Context, pp *ast.PathPattern
 	if pe.g == nil || pp == nil || pp.Head == nil {
 		return expr.BoolValue(false), nil
 	}
+	// A verdict that depends on the start node alone is computed once per
+	// distinct start node on a pinned read-only statement (rmp #3344).
+	m, id, keyed := pe.verdictMemoKey(pp, row)
+	if keyed {
+		if found, hit := m.lookup(id); hit {
+			return expr.BoolValue(found), nil
+		}
+	}
+	found, err := pe.evalPatternVerdict(ctx, pp, row)
+	if err != nil {
+		return nil, err
+	}
+	if keyed {
+		m.store(id, found)
+	}
+	return expr.BoolValue(found), nil
+}
+
+// evalPatternVerdict matches pp against row: [patternEvaluator.EvalPattern]
+// without the verdict memo.
+func (pe *patternEvaluator) evalPatternVerdict(ctx context.Context, pp *ast.PathPattern, row expr.RowContext) (bool, error) {
+	pe.patternMatchRuns++
 	pe.beginEval()
 	defer pe.endEval()
 	// Labelled single hop (#2235): `WHERE (a)-[:K]->(:P)` asks only whether ONE
 	// qualifying neighbour exists, which is one adjacency walk that stops at the
 	// first match — not an enumeration of every candidate hop.
 	if found, ok := pe.matchLabelledHop(pp, row); ok {
-		return expr.BoolValue(found), nil
+		return found, nil
 	}
-	found, err := pe.matchPattern(ctx, pp, row)
-	if err != nil {
-		return nil, err
-	}
-	return expr.BoolValue(found), nil
+	return pe.matchPattern(ctx, pp, row)
 }
 
 // EvalPatternComp implements the list-producing variant of
@@ -556,12 +628,9 @@ func (pe *patternEvaluator) collectOutgoingCandidates(srcID graph.NodeID, srcKey
 		if !ok {
 			continue
 		}
-		if !pe.edgeMatchesRel(srcKey, dstKey, s.rel) {
+		handle := handleAt(handles, i)
+		if !pe.edgeMatchesRel(srcID, dstID, srcKey, dstKey, handle, cellAt(view.Labels, i), s.rel) {
 			continue
-		}
-		var handle uint64
-		if i < len(handles) {
-			handle = handles[i]
 		}
 		if !pe.slotQualifies(srcID, dstID, srcKey, dstKey, handle, s) {
 			continue
@@ -569,40 +638,6 @@ func (pe *patternEvaluator) collectOutgoingCandidates(srcID graph.NodeID, srcKey
 		out = append(out, candidateHop{srcID: srcID, dstID: dstID, srcKey: srcKey, dstKey: dstKey, handle: handle, slot: i, forward: true})
 	}
 	return out
-}
-
-// slotMatchesRelType narrows the per-PAIR verdict of [edgeMatchesRel] to THIS
-// parallel slot. edgeMatchesRel answers an existence question — does the pair
-// carry at least one edge of an accepted type — which is exactly right for the
-// existential WHERE predicate but too weak for enumeration: over a multi-type
-// parallel pair such as (a)-[:KNOWS]->(b) / (a)-[:LIKES]->(b) it admits BOTH
-// slots for a `[r:KNOWS]` hop, so the comprehension emitted one row per parallel
-// edge where the MATCH baseline emits one per edge of the requested type
-// (rmp #2505).
-//
-// The narrowing applies only where it is decidable: with no type filter every
-// slot qualifies, and a slot whose handle carries no per-instance label record
-// (handle 0 on pre-handle storage, or a Go-API edge that stamped
-// a handle without recording a type) cannot be distinguished from its siblings,
-// so the per-pair verdict already reached stands. Both fallbacks preserve the
-// pre-#2505 behaviour exactly for graphs that have no per-instance types to
-// disagree about.
-func (pe *patternEvaluator) slotMatchesRelType(srcID, dstID graph.NodeID, handle uint64, rel *ast.RelationshipPattern) bool {
-	if rel == nil || len(rel.Types) == 0 || handle == 0 {
-		return true
-	}
-	instanceLabels := pe.g.EdgeLabelsByHandleID(srcID, dstID, handle)
-	if len(instanceLabels) == 0 {
-		return true
-	}
-	for _, label := range instanceLabels {
-		for _, t := range rel.Types {
-			if label == t {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 // collectIncomingCandidates enumerates every adjacency slot pointing AT dstID.
@@ -626,12 +661,12 @@ func (pe *patternEvaluator) collectIncomingCandidates(ctx context.Context, dstID
 	}
 	var out []candidateHop
 	for _, h := range hits {
-		if !pe.edgeMatchesRel(h.key, dstKey, s.rel) {
-			continue
-		}
 		// The slot is stored h.id → dstID, so the per-instance type lookup uses
 		// that orientation even though the traversal crosses it backwards (see
 		// [candidateHop]'s orientation contract).
+		if !pe.edgeMatchesRel(h.id, dstID, h.key, dstKey, h.handle, h.cell, s.rel) {
+			continue
+		}
 		if !pe.slotQualifies(h.id, dstID, h.key, dstKey, h.handle, s) {
 			continue
 		}
@@ -642,12 +677,14 @@ func (pe *patternEvaluator) collectIncomingCandidates(ctx context.Context, dstID
 
 // incomingSlot is one adjacency slot id → dst found by
 // [patternEvaluator.scanIncoming]. key is id's interned key, captured during the
-// walk so that no later step has to resolve it.
+// walk so that no later step has to resolve it. handle and cell are the slot's
+// stable handle and label-column cell, read from the same entry as slot.
 type incomingSlot struct {
 	key    string
 	id     graph.NodeID
 	handle uint64
 	slot   int
+	cell   uint32
 }
 
 // scanIncoming returns the adjacency slots pointing AT dstID, in
@@ -655,48 +692,110 @@ type incomingSlot struct {
 // the first slot of each source. dstID's own loops are included only when
 // includeSelf is set, and a source in skip is not read at all.
 //
-// # The callback only collects (rmp #2896)
+// # Sources from the in-edge index (rmp #3316)
 //
-// Walk holds each shard's read lock for the whole of that shard's iteration,
-// and its contract forbids the callback from re-entering the Mapper while a
-// writer may run: once a concurrent Intern queues on the shard's write lock,
-// sync.RWMutex admits no new reader, so a nested read lock on the walked shard
-// blocks the callback, the writer, and every later operation on the shard. The
-// callers used to test the edge type inside the callback, and
-// [lpg.ReadView.EdgeLabels] / [lpg.ReadView.HasEdge] look the source key up in
-// the Mapper — on the very shard being walked, because that is the key's own
-// shard. So the callback now reads nothing but the source's adjacency entry,
-// which lives outside the Mapper, and every other test runs after Walk has
-// released its last lock. The walked set, the entries read and the snapshot they
-// are read at are the same as before, so what is visible is unchanged; keys are
-// interned once and never change, so the captured key is the one a later
-// Resolve would return.
+// The sources are [patternEvaluator.incomingSources]: the in-edge index answered
+// at this view's instant, so the cost is O(in-degree) entry reads rather than one
+// per node of the graph. Each source's slots are then read through the same
+// snapshot-bound [lpg.ReadView.EntryView] the node walk this replaces read, in
+// the same order, so the slots found, their handles, cells and visibility are
+// unchanged.
+//
+// No Mapper lock is held while an entry is read or a key resolved, so the
+// re-entry deadlock the Walk-based form had to avoid (rmp #2896) cannot arise. A
+// source whose key no longer resolves is skipped, as the walk never yielded it.
 func (pe *patternEvaluator) scanIncoming(ctx context.Context, dstID graph.NodeID, includeSelf, everySlot bool, skip map[graph.NodeID]struct{}) ([]incomingSlot, error) {
+	mapper := pe.g.AdjList().Mapper()
 	var hits []incomingSlot
-	var err error
-	pe.g.AdjList().Mapper().Walk(func(id graph.NodeID, key string) bool {
-		if err = ctx.Err(); err != nil {
-			return false
-		}
-		if id == dstID && !includeSelf {
-			return true
+	cands := pe.incomingSources(dstID, includeSelf)
+	for k := range cands.len() {
+		id := cands.at(k)
+		if err := ctx.Err(); err != nil {
+			return hits, err
 		}
 		if _, seen := skip[id]; seen {
-			return true
+			continue
 		}
+		key, ok := mapper.Resolve(id)
+		if !ok {
+			continue
+		}
+		pe.incomingEntryReads++
 		view := pe.g.EntryView(id)
 		for i, nb := range view.Neighbours {
 			if nb != dstID {
 				continue
 			}
-			hits = append(hits, incomingSlot{key: key, id: id, handle: handleAt(view.Handles, i), slot: i})
+			hits = append(hits, incomingSlot{key: key, id: id, handle: handleAt(view.Handles, i), slot: i, cell: cellAt(view.Labels, i)})
 			if !everySlot {
 				break
 			}
 		}
-		return true
-	})
-	return hits, err
+	}
+	return hits, nil
+}
+
+// incomingSources returns the NodeIDs whose adjacency entry holds a slot
+// pointing at dstID at this view's instant, in [graph.Mapper.Walk] order, with
+// dstID itself merged in at its own Walk position when includeSelf is set so that
+// its self-loops are read (the in-edge index excludes a node from its own
+// sources).
+//
+// The index is [lpg.Graph.InNeighbourIDsAsOf] at [lpg.ReadView.Snapshot]: a nil
+// snapshot reads the stored present, which is what a nil-snapshot
+// [lpg.ReadView.EntryView] reads, and a pinned one reconciles the present index
+// with the removals the snapshot must still see (rmp #2884). It is the read the
+// DELETE path relies on for the same question. [lpg.ReadView.Raw] is used only to
+// reach that method; the snapshot is passed explicitly, so the read stays bound to
+// this view's instant.
+//
+// dstID is merged in by position rather than inserted into the slice, which
+// would reallocate it on every evaluation.
+func (pe *patternEvaluator) incomingSources(dstID graph.NodeID, includeSelf bool) incomingCandidates {
+	c := incomingCandidates{srcs: pe.g.Raw().InNeighbourIDsAsOf(dstID, pe.g.Snapshot()), self: dstID, selfAt: -1}
+	if includeSelf {
+		c.selfAt, _ = slices.BinarySearchFunc(c.srcs, dstID, compareWalkOrder)
+	}
+	return c
+}
+
+// incomingCandidates is the result of [patternEvaluator.incomingSources]: the
+// index's sources, with self read at position selfAt when selfAt >= 0.
+type incomingCandidates struct {
+	srcs   []graph.NodeID
+	self   graph.NodeID
+	selfAt int
+}
+
+// len returns the number of candidates.
+func (c incomingCandidates) len() int {
+	if c.selfAt >= 0 {
+		return len(c.srcs) + 1
+	}
+	return len(c.srcs)
+}
+
+// at returns candidate k, 0 <= k < c.len(), in [graph.Mapper.Walk] order.
+func (c incomingCandidates) at(k int) graph.NodeID {
+	switch {
+	case c.selfAt < 0 || k < c.selfAt:
+		return c.srcs[k]
+	case k == c.selfAt:
+		return c.self
+	default:
+		return c.srcs[k-1]
+	}
+}
+
+// compareWalkOrder orders two NodeIDs as [graph.Mapper.Walk] yields them: by
+// Mapper shard first, then by ascending index within the shard. The shard
+// occupies the id's low bits, so this is not ascending NodeID order.
+func compareWalkOrder(x, y graph.NodeID) int {
+	if c := cmp.Compare(graph.MapperShardOf(x), graph.MapperShardOf(y)); c != 0 {
+		return c
+	}
+	shardBits := bits.TrailingZeros(uint(graph.MapperShardCount()))
+	return cmp.Compare(uint64(x)>>shardBits, uint64(y)>>shardBits)
 }
 
 // handleAt returns slot i's stable handle, or 0 when the entry stores none.
@@ -857,26 +956,21 @@ func relValueFromHop(g *lpg.ReadView[string, float64], hop candidateHop, rel *as
 	// (hop.srcID → hop.dstID), which is the orientation the hop already records,
 	// so no swap is involved.
 	//
-	// The per-pair union is the fallback for a handle-less slot (handle 0 —
-	// pre-handle storage) or a handle that carries no per-instance
-	// label: [Graph.EdgeLabels] returns the UNION of the types over all parallel
-	// edges between the pair, and pickEdgeType prefers a label the pattern's type
-	// filter accepts, else the deterministic alphabetically-smallest label. A
-	// typed `[r:SECOND]` hop still reports SECOND via that pick even without a
-	// handle (rmp #2016).
-	instanceLabels := g.EdgeLabelsByHandleID(hop.srcID, hop.dstID, hop.handle)
-	var typeName string
-	if len(instanceLabels) > 0 {
-		typeName = pickEdgeType(instanceLabels, relTypes)
-	} else {
-		typeName = pickEdgeType(g.EdgeLabels(hop.srcKey, hop.dstKey), relTypes)
-	}
+	// A handle with no per-instance record (a Go-API relationship) takes its own
+	// slot's column type and the pair's overflow (rmp #3356). The per-pair union
+	// is the fallback only when no slot carries the handle (handle 0 —
+	// pre-handle storage): [Graph.EdgeLabels] returns the UNION of the types over
+	// all parallel edges between the pair, and pickEdgeType prefers a label the
+	// pattern's type filter accepts, else the deterministic alphabetically-smallest
+	// label. A typed `[r:SECOND]` hop still reports SECOND via that pick even
+	// without a handle (rmp #2016).
+	typeName, hasRecord, _ := instanceEdgeType(g, hop.srcID, hop.dstID, hop.handle, relTypes)
 	return expr.RelationshipValue{
 		ID:         hop.handle,
 		StartID:    uint64(hop.srcID),
 		EndID:      uint64(hop.dstID),
 		Type:       typeName,
-		Properties: relPropsFromHop(g, hop, len(instanceLabels) > 0),
+		Properties: relPropsFromHop(g, hop, hasRecord),
 	}
 }
 
@@ -1136,25 +1230,29 @@ func (pe *patternEvaluator) endNodePatternOK(s step, dstID graph.NodeID) bool {
 // When the end node is bound — `WHERE NOT (h)-[:LINK]->(s)` with both h and s
 // in scope — only slots pointing at that one node can match, so a neighbour is
 // first compared by NodeID and only a matching slot pays for
-// [patternEvaluator.edgeMatchesRel]'s versioned label lookup. Before this, every
-// neighbour of a hub paid that lookup before the end-node check rejected it,
-// which made one predicate evaluation deg(h) label lookups.
+// [patternEvaluator.edgeMatchesRel]'s type test. Before this, every neighbour
+// of a hub paid that test before the end-node check rejected it, which made one
+// predicate evaluation deg(h) type lookups.
 //
 // The reordering is sound because both filters are pure boolean functions of
-// (view, pair, row): edgeMatchesRel and the bound comparison raise no error and
+// (view, slot, row): edgeMatchesRel and the bound comparison raise no error and
 // write nothing, so their conjunction is the same in either order. The
 // neighbour list, edgeMatchesRel and checkNodePattern still read the same
 // snapshot-bound [lpg.ReadView] as before, so visibility is unchanged.
 //
-// The loop also stops after the FIRST slot pointing at the bound node: every
-// verdict below it — edgeMatchesRel (a per-PAIR existence question), the node
-// pattern, and the recursion from that same node with the same row — is a
-// function of the pair alone, so a parallel slot to the same node cannot
-// answer differently. That holds only while no relationship is tracked: with a
-// non-nil used the verdict also depends on WHICH slot the path crossed, so the
-// multi-hop form is [patternEvaluator.matchOutgoingUnique]. Nor does it hold for
-// a hop with a relationship property map, whose verdict is the slot's own
-// (rmp #2908), so that hop takes the per-slot form too.
+// # The first QUALIFYING slot decides
+//
+// The type is the slot's own (rmp #3310): parallel relationships to one node
+// may carry different types, so a slot whose type does not qualify hands the
+// verdict to the next slot of the pair. Once a slot's type qualifies, every
+// verdict below it — the node pattern and the recursion from that node with the
+// same row — is a function of the destination alone, so a further parallel slot
+// to the same node cannot answer differently and a bound end node stops the
+// loop. That holds only while no relationship is tracked: with a non-nil used
+// the verdict also depends on WHICH slot the path crossed, so the multi-hop form
+// is [patternEvaluator.matchOutgoingUnique]. Nor does it hold for a hop with a
+// relationship property map, whose verdict is the slot's own (rmp #2908), so
+// that hop takes the per-slot form too.
 func (pe *patternEvaluator) matchOutgoing(ctx context.Context, srcID graph.NodeID, srcKey string, s step, remaining []step, row expr.RowContext, used relPath) (bool, error) {
 	if used != nil || s.props != nil {
 		return pe.matchOutgoingUnique(ctx, srcID, srcKey, s, remaining, row, used)
@@ -1164,15 +1262,22 @@ func (pe *patternEvaluator) matchOutgoing(ctx context.Context, srcID graph.NodeI
 		return false, nil
 	}
 	mapper := pe.g.AdjList().Mapper()
-	neighbours := pe.g.EntryView(srcID).Neighbours
-	for _, dstID := range neighbours {
+	view := pe.g.EntryView(srcID)
+	for i, dstID := range view.Neighbours {
 		if endBound && dstID != endID {
 			continue
 		}
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
-		ok, err := pe.outgoingHopMatches(ctx, srcKey, dstID, s, remaining, row, mapper)
+		dstKey, dstOK := mapper.Resolve(dstID)
+		if !dstOK {
+			continue
+		}
+		if !pe.edgeMatchesRel(srcID, dstID, srcKey, dstKey, handleAt(view.Handles, i), cellAt(view.Labels, i), s.rel) {
+			continue
+		}
+		ok, err := pe.outgoingHopMatches(ctx, dstID, s, remaining, row)
 		if err != nil || ok {
 			return ok, err
 		}
@@ -1183,17 +1288,10 @@ func (pe *patternEvaluator) matchOutgoing(ctx context.Context, srcID graph.NodeI
 	return false, nil
 }
 
-// outgoingHopMatches applies the edge-type and end-node-pattern filters to the
-// slot srcKey → dstID and recurses into the remaining steps. The bound-variable
-// comparison is the caller's.
-func (pe *patternEvaluator) outgoingHopMatches(ctx context.Context, srcKey string, dstID graph.NodeID, s step, remaining []step, row expr.RowContext, mapper *graph.Mapper[string]) (bool, error) {
-	dstKey, dstOK := mapper.Resolve(dstID)
-	if !dstOK {
-		return false, nil
-	}
-	if !pe.edgeMatchesRel(srcKey, dstKey, s.rel) {
-		return false, nil
-	}
+// outgoingHopMatches applies the end-node-pattern filter to dstID and recurses
+// into the remaining steps. The slot's type test and the bound-variable
+// comparison are the caller's.
+func (pe *patternEvaluator) outgoingHopMatches(ctx context.Context, dstID graph.NodeID, s step, remaining []step, row expr.RowContext) (bool, error) {
 	if !pe.endNodePatternOK(s, dstID) {
 		return false, nil
 	}
@@ -1204,8 +1302,8 @@ func (pe *patternEvaluator) outgoingHopMatches(ctx context.Context, srcKey strin
 // or more hops, where relationship isomorphism applies (rmp #2895), and for a hop
 // with a relationship property map (rmp #2908; used may then be nil). Each slot
 // is a distinct relationship, so a slot already on used is skipped, the type and
-// the property map are tested on THE SLOT ([patternEvaluator.slotQualifies]) as
-// well as the type on the pair, and a parallel slot to the same node is still
+// the property map are tested on THE SLOT ([patternEvaluator.edgeMatchesRel],
+// [patternEvaluator.slotQualifies]), and a parallel slot to the same node is still
 // tried when the first one cannot complete the path. The bound end node is still
 // compared by NodeID before any lookup.
 func (pe *patternEvaluator) matchOutgoingUnique(ctx context.Context, srcID graph.NodeID, srcKey string, s step, remaining []step, row expr.RowContext, used relPath) (bool, error) {
@@ -1230,7 +1328,8 @@ func (pe *patternEvaluator) matchOutgoingUnique(ctx context.Context, srcID graph
 		if !ok {
 			continue
 		}
-		if !pe.edgeMatchesRel(srcKey, dstKey, s.rel) || !pe.slotQualifies(srcID, dstID, srcKey, dstKey, handleAt(view.Handles, i), s) {
+		handle := handleAt(view.Handles, i)
+		if !pe.edgeMatchesRel(srcID, dstID, srcKey, dstKey, handle, cellAt(view.Labels, i), s.rel) || !pe.slotQualifies(srcID, dstID, srcKey, dstKey, handle, s) {
 			continue
 		}
 		if !pe.endNodePatternOK(s, dstID) {
@@ -1244,9 +1343,9 @@ func (pe *patternEvaluator) matchOutgoingUnique(ctx context.Context, srcID graph
 	return false, nil
 }
 
-// matchIncoming scans all nodes for those that have an outgoing edge to dstID
-// (= the current "source" in the traversal direction), satisfying the rel
-// pattern and end-node constraints, and recurses.
+// matchIncoming finds the nodes that have an outgoing edge to dstID (= the
+// current "source" in the traversal direction), satisfying the rel pattern and
+// end-node constraints, and recurses.
 //
 // dstID's own self-loops are included: a self-loop is a real incoming edge, so
 // `WHERE (n)<-[:R]-(:L)` must hold for a node whose only :R edge is a loop —
@@ -1256,25 +1355,26 @@ func (pe *patternEvaluator) matchOutgoingUnique(ctx context.Context, srcID graph
 //
 // # Bound end node (rmp #2894)
 //
-// When the end node is bound, the only candidate the full scan could accept is
-// that node — [patternEvaluator.checkEndNode] rejects every other — so the scan
-// is replaced by a read of that one node's out-slots, through the same
-// snapshot-bound [lpg.ReadView.EntryView] the scan reads. The unversioned
-// in-edge index is deliberately NOT used. [graph.Mapper.Walk] visits exactly the
-// NodeIDs [graph.Mapper.Resolve] resolves, so a bound node the scan would never
-// have visited is rejected here by the failed Resolve.
+// When the end node is bound, the only candidate that can be accepted is that
+// node — [patternEvaluator.checkEndNode] rejects every other — so the read is
+// that one node's out-slots, through the same snapshot-bound
+// [lpg.ReadView.EntryView] the unbound branch reads. A bound node that
+// [graph.Mapper.Resolve] cannot resolve is rejected.
 //
-// # Unbound end node (rmp #2896)
+// # Unbound end node (rmp #3316)
 //
-// The scan used to be a [graph.Mapper.Walk] whose callback tested the edge type
-// by key and recursed, re-entering the Mapper on the shard it held — the
-// deadlock [patternEvaluator.scanIncoming] documents. It now copies the interned
-// ids out in batches with [graph.Mapper.AppendIDs] (rmp #2901), so no Mapper lock
-// is held while a candidate is examined, reads each entry through the same
-// snapshot-bound [lpg.ReadView.EntryView], and resolves a key only for a slot
-// that points at dstID. Unlike collecting the slots first, this keeps the early
-// exit on the first match. Without tracked relationships the first slot of each
-// source decides, exactly as for the bound end node.
+// The candidates are [patternEvaluator.incomingSources]: the sources the in-edge
+// index records for dstID at this view's instant, plus dstID itself for its
+// self-loops, in [graph.Mapper.Walk] order. Each candidate's slots are read
+// through the same snapshot-bound [lpg.ReadView.EntryView], a key is resolved
+// only for a slot that points at dstID, and the first match still ends the
+// search. One evaluation therefore reads O(in-degree) entries. It used to walk
+// every interned id of the graph (rmp #2896, #2901) and test each one's
+// out-slots, so `WHERE (e)<-[:AWARDED_BY]-(:Contract)` cost the node count per
+// row: 1.6 M entry reads per row on the portal-base data, where Q077 timed out.
+// The slots visited, their order and their visibility are those of the walk.
+// Without tracked relationships the first slot of each source whose own type
+// qualifies decides, exactly as for the bound end node.
 func (pe *patternEvaluator) matchIncoming(ctx context.Context, dstID graph.NodeID, dstKey string, s step, remaining []step, row expr.RowContext, used relPath) (bool, error) {
 	mapper := pe.g.AdjList().Mapper()
 	if endID, endBound, endOK := pe.boundEndID(s.node, row); endBound {
@@ -1285,6 +1385,7 @@ func (pe *patternEvaluator) matchIncoming(ctx context.Context, dstID graph.NodeI
 		if !resolved {
 			return false, nil
 		}
+		pe.incomingEntryReads++
 		view := pe.g.EntryView(endID)
 		for i, nb := range view.Neighbours {
 			if nb != dstID {
@@ -1293,15 +1394,18 @@ func (pe *patternEvaluator) matchIncoming(ctx context.Context, dstID graph.NodeI
 			if err := ctx.Err(); err != nil {
 				return false, err
 			}
+			hit := incomingSlot{key: candidateKey, id: endID, handle: handleAt(view.Handles, i), slot: i, cell: cellAt(view.Labels, i)}
+			if !pe.edgeMatchesRel(endID, dstID, candidateKey, dstKey, hit.handle, hit.cell, s.rel) {
+				continue // the slot's own type decides; a parallel slot may qualify (rmp #3310)
+			}
 			if used == nil && s.props == nil {
-				// The first slot endID → dstID decides: every verdict below is a
-				// function of the pair (see [patternEvaluator.matchOutgoing]).
-				if !pe.edgeMatchesRel(candidateKey, dstKey, s.rel) || !pe.endNodePatternOK(s, endID) {
+				// The first QUALIFYING slot endID → dstID decides: every verdict
+				// below is a function of the pair (see [patternEvaluator.matchOutgoing]).
+				if !pe.endNodePatternOK(s, endID) {
 					return false, nil
 				}
 				return pe.matchSteps(ctx, endID, remaining, row, nil)
 			}
-			hit := incomingSlot{key: candidateKey, id: endID, handle: handleAt(view.Handles, i), slot: i}
 			found, err := pe.incomingSlotMatches(ctx, hit, dstID, dstKey, s, remaining, row, used)
 			if err != nil || found {
 				return found, err
@@ -1309,77 +1413,232 @@ func (pe *patternEvaluator) matchIncoming(ctx context.Context, dstID graph.NodeI
 		}
 		return false, nil
 	}
-	// The candidates are the interned ids, copied out of the Mapper a batch at a
-	// time by [graph.Mapper.AppendIDs] in [graph.Mapper.Walk] order (rmp #2901).
-	// Each shard's read lock is held only while its ids are copied, so no Mapper
-	// lock is held while a candidate is examined, resolved, or recursed from —
-	// the re-entry #2896 removed cannot come back. Unlike the NodeID loop it
-	// replaces, it visits exactly the interned ids rather than every id below
-	// [graph.Mapper.MaxNodeID]: with 256 shards that bound is about 256 times
-	// the fullest shard's size, several times the node count on a small or
-	// unevenly spread graph, and each surplus id cost an entry read.
-	//
-	// An id interned behind the cursor while the scan runs is not visited, and an
-	// id released after it was copied fails to resolve and is skipped; both
-	// belong to writes concurrent with this read, which no ordering guarantee
-	// covers. The buffer lives in this frame because the recursion below re-enters
-	// matchIncoming.
-	var buf [64]graph.NodeID
-	var cur graph.MapperCursor
-	for !cur.Done() {
-		var ids []graph.NodeID
-		ids, cur = mapper.AppendIDs(buf[:0], cur, len(buf))
-		for _, id := range ids {
-			if err := ctx.Err(); err != nil {
-				return false, err
-			}
-			// Almost every candidate holds no slot into dstID, so the scan first asks
-			// only that of the entry's neighbour column, and copies the whole view
-			// into this large frame only for a candidate that does. Holding the
-			// full view across the scan cost about 15% of a miss on 513 nodes
-			// (rmp #3191). The second read is the one every slot below is taken
-			// from, so handle and slot index always come from one entry; a slot a
-			// concurrent write removed between the two reads is simply not found.
-			if !slices.Contains(pe.g.EntryView(id).Neighbours, dstID) {
+	if used == nil && s.props == nil && len(remaining) == 0 {
+		return pe.anyIncomingMatch(ctx, dstID, dstKey, s, row)
+	}
+	// No Mapper lock is held while a candidate is examined, resolved, or recursed
+	// from, so the re-entry #2896 removed cannot come back. A source released
+	// after the index was read fails to resolve and is skipped; it belongs to a
+	// write concurrent with this read, which no ordering guarantee covers.
+	cands := pe.incomingSources(dstID, true)
+	for k := range cands.len() {
+		id := cands.at(k)
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		pe.incomingEntryReads++
+		view := pe.g.EntryView(id)
+		for i, nb := range view.Neighbours {
+			if nb != dstID {
 				continue
 			}
-			view := pe.g.EntryView(id)
-			for i, nb := range view.Neighbours {
-				if nb != dstID {
-					continue
-				}
-				key, resolved := mapper.Resolve(id)
-				if !resolved {
-					break
-				}
-				hit := incomingSlot{key: key, id: id, handle: handleAt(view.Handles, i), slot: i}
-				found, err := pe.incomingSlotMatches(ctx, hit, dstID, dstKey, s, remaining, row, used)
-				if err != nil || found {
-					return found, err
-				}
-				if used == nil && s.props == nil {
-					break // the first slot id → dstID decides: every verdict is the pair's
-				}
+			key, resolved := mapper.Resolve(id)
+			if !resolved {
+				break
+			}
+			hit := incomingSlot{key: key, id: id, handle: handleAt(view.Handles, i), slot: i, cell: cellAt(view.Labels, i)}
+			if !pe.edgeMatchesRel(id, dstID, key, dstKey, hit.handle, hit.cell, s.rel) {
+				continue // the slot's own type decides; a parallel slot may qualify (rmp #3310)
+			}
+			found, err := pe.incomingSlotMatches(ctx, hit, dstID, dstKey, s, remaining, row, used)
+			if err != nil || found {
+				return found, err
+			}
+			if used == nil && s.props == nil {
+				break // the first QUALIFYING slot id → dstID decides: every later verdict is the pair's
 			}
 		}
 	}
 	return false, nil
 }
 
-// incomingSlotMatches applies the edge-type and end-node filters to the slot
-// hit.id → dstID and recurses into the remaining steps from hit.id. With a
-// non-nil used the slot must not already be on the path and its own type must
-// qualify (rmp #2895); with a relationship property map its type and properties
-// must (rmp #2908); without either the verdict is the pair's.
+// anyIncomingMatch is [patternEvaluator.matchIncoming]'s unbound-end loop for
+// the hop that ends the pattern when no relationship is tracked and the hop has
+// no relationship property map — `WHERE (e)<-[:T]-(:L)`, the existence check of
+// portal-base Q077 (rmp #3331).
+//
+// The general loop lists every in-edge source of dstID in Walk order
+// ([patternEvaluator.incomingSources]: a copy, a sort and two allocations per
+// row) and stops at the first qualifying one. Here each source's verdict — its
+// slots into dstID, the slot's own type ([patternEvaluator.edgeMatchesRel]) and
+// the far-node pattern ([patternEvaluator.checkEndNode]) — is a pure boolean
+// function of the view, the source and the row: none of them raises an error,
+// writes anything, or evaluates an expression, and with no remaining hop no
+// recursion follows. The disjunction over the sources is therefore the same in
+// any order, so the sources are visited as the in-edge index holds them, through
+// a reused buffer ([inedgeseam.AnyInSource]), and the walk stops at the first
+// that qualifies. The sources visited are those [lpg.Graph.InNeighbourIDsAsOf]
+// returns at the view's snapshot, so visibility is unchanged; dstID itself, for
+// its self-loops, is visited last. Cancellation is checked per source, as the
+// general loop checks it.
+//
+// # Per-source slot reads (rmp #3340)
+//
+// A source's slots into dstID are read through [inedgeseam.SlotsTo] from the
+// one entry the view resolves, in ascending slot order, so the first qualifying
+// slot is the one the scan of [lpg.ReadView.EntryView] found first. A large
+// forward list is searched through the entry's destination-ordered index rather
+// than scanned, which made the check O(out-degree) per source.
+//
+// # No row in the visitor (rmp #3341)
+//
+// The visitor lives in the heap-resident evaluator, so whatever it holds
+// escapes. It used to hold row; in the recursive matcher row shares a struct
+// with the remaining steps ([varLenSearch]), so the escape analysis moved
+// every [patternEvaluator.matchPattern] step slice to the heap — one allocation
+// per evaluation of EVERY pattern predicate. The row is read here instead, once:
+// the far node's binding, the only thing [patternEvaluator.checkEndNode] reads
+// from it, is resolved before the walk.
+func (pe *patternEvaluator) anyIncomingMatch(ctx context.Context, dstID graph.NodeID, dstKey string, s step, row expr.RowContext) (bool, error) {
+	prev := pe.inVisit
+	pe.inVisit = incomingVisit{pe: pe, ctx: ctx, rel: s.rel, node: s.node, nodeProps: s.nodeProps, dstID: dstID, dstKey: dstKey}
+	defer func() { pe.inVisit = prev }()
+	v := &pe.inVisit
+	v.resolveTypes()
+	if np := s.node; np != nil && np.Variable != nil {
+		if bv, ok := row.Get(*np.Variable); ok {
+			v.endBound = true
+			v.endID, v.endResolved = nodeIDFromValue(bv, pe.g.AdjList().Mapper())
+		}
+	}
+	if !inedgeseam.AnyInSource(pe.g, dstID, &pe.inScratch, v) {
+		v.VisitInSource(dstID)
+	}
+	return v.found, v.err
+}
+
+// incomingVisit is the [inedgeseam.Visitor] of
+// [patternEvaluator.anyIncomingMatch]: it decides one source at a time with the
+// general loop's per-source test, and is the [inedgeseam.SlotVisitor] of that
+// source's slots into the node.
+type incomingVisit struct {
+	pe        *patternEvaluator
+	ctx       context.Context //nolint:containedctx // per-call visitor state; reset by every anyIncomingMatch
+	rel       *ast.RelationshipPattern
+	node      *ast.NodePattern
+	nodeProps *nodePropValues
+	dstKey    string
+	dstID     graph.NodeID
+	// endBound reports that the far node's variable is bound on the row; endID
+	// is its node, and endResolved is false when the bound value is NULL or
+	// not a node ([patternEvaluator.checkEndNode]).
+	endID       graph.NodeID
+	endBound    bool
+	endResolved bool
+	// src is the source being decided and srcKey its key, resolved at its first
+	// slot into the node (srcResolved).
+	src         graph.NodeID
+	srcKey      string
+	srcResolved bool
+	found       bool
+	err         error
+	// typeIDs[:nTypes] are the registry ids of rel's types that are interned,
+	// resolved once per walk by [incomingVisit.resolveTypes] (rmp #3344);
+	// byID is false when rel is untyped or names more types than typeIDs holds,
+	// and each slot then goes through [patternEvaluator.edgeMatchesRel].
+	typeIDs [4]uint32
+	nTypes  int
+	byID    bool
+}
+
+// resolveTypes resolves the relationship types of the walk to registry ids
+// once, so the per-slot test compares ids instead of looking each name up per
+// slot (rmp #3344). A name the registry has never interned resolves to no id
+// and so matches no slot, as in [patternEvaluator.edgeMatchesRel]; the walk
+// itself is unchanged.
+func (v *incomingVisit) resolveTypes() {
+	if v.rel == nil || len(v.rel.Types) == 0 || len(v.rel.Types) > len(v.typeIDs) {
+		return
+	}
+	reg := v.pe.g.Registry()
+	for _, t := range v.rel.Types {
+		v.pe.relTypeLookups++
+		if lid, ok := reg.Lookup(t); ok {
+			v.typeIDs[v.nTypes] = uint32(lid)
+			v.nTypes++
+		}
+	}
+	v.byID = true
+}
+
+// slotTyped reports whether the slot v.src → v.dstID of handle and cell carries
+// one of the walk's resolved types: [patternEvaluator.edgeMatchesRel] with the
+// names already resolved.
+func (v *incomingVisit) slotTyped(handle uint64, cell uint32) bool {
+	pe := v.pe
+	pe.relTypeChecks++
+	for _, lid := range v.typeIDs[:v.nTypes] {
+		if reltypeseam.SlotCarriesType(pe.g, v.src, v.dstID, handle, cell, lid) {
+			return true
+		}
+	}
+	return false
+}
+
+// VisitInSource implements [inedgeseam.Visitor]: it reports whether id has a
+// slot into the visitor's node whose type and far node qualify, recording the
+// verdict, or a cancellation, and stopping the walk on either.
+func (v *incomingVisit) VisitInSource(id graph.NodeID) bool {
+	pe := v.pe
+	if err := v.ctx.Err(); err != nil {
+		v.err = err
+		return true
+	}
+	pe.incomingEntryReads++
+	v.src, v.srcKey, v.srcResolved = id, "", false
+	_, reads := inedgeseam.SlotsTo(pe.g, id, v.dstID, v)
+	pe.forwardSlotReads += uint64(reads)
+	return v.found
+}
+
+// VisitSlot implements [inedgeseam.SlotVisitor] for one slot v.src → v.dstID.
+// A slot whose own type does not qualify hands the verdict to the next parallel
+// slot (rmp #3310); the first QUALIFYING slot decides, because the far-node
+// verdict is the pair's. A source that no longer resolves is skipped.
+func (v *incomingVisit) VisitSlot(handle uint64, cell uint32) bool {
+	pe := v.pe
+	if !v.srcResolved {
+		key, ok := pe.g.AdjList().Mapper().Resolve(v.src)
+		if !ok {
+			return true
+		}
+		v.srcKey, v.srcResolved = key, true
+	}
+	if v.byID {
+		if !v.slotTyped(handle, cell) {
+			return false
+		}
+	} else if !pe.edgeMatchesRel(v.src, v.dstID, v.srcKey, v.dstKey, handle, cell, v.rel) {
+		return false
+	}
+	v.found = v.endNodeOK(v.src)
+	return true
+}
+
+// endNodeOK is [patternEvaluator.checkEndNode] for id with the far node's row
+// binding already resolved by [patternEvaluator.anyIncomingMatch].
+func (v *incomingVisit) endNodeOK(id graph.NodeID) bool {
+	np := v.node
+	if np == nil {
+		return true
+	}
+	if v.endBound && (!v.endResolved || v.endID != id) {
+		return false
+	}
+	return v.pe.checkNodePattern(np, v.nodeProps, id)
+}
+
+// incomingSlotMatches applies the end-node filter, and the property map when the
+// hop declares one, to the slot hit.id → dstID and recurses into the remaining
+// steps from hit.id. With a non-nil used the slot must not already be on the
+// path (rmp #2895). The caller has already tested the slot's own type with
+// [patternEvaluator.edgeMatchesRel].
 func (pe *patternEvaluator) incomingSlotMatches(ctx context.Context, hit incomingSlot, dstID graph.NodeID, dstKey string, s step, remaining []step, row expr.RowContext, used relPath) (bool, error) {
 	inst := relInstance{src: hit.id, slot: hit.slot}
 	if relUsed(used, inst) {
 		return false, nil
 	}
-	if !pe.edgeMatchesRel(hit.key, dstKey, s.rel) {
-		return false, nil
-	}
-	if (used != nil || s.props != nil) && !pe.slotQualifies(hit.id, dstID, hit.key, dstKey, hit.handle, s) {
+	if s.props != nil && !pe.slotQualifies(hit.id, dstID, hit.key, dstKey, hit.handle, s) {
 		return false, nil
 	}
 	if !pe.checkEndNode(s, hit.id, row) {
@@ -1388,37 +1647,52 @@ func (pe *patternEvaluator) incomingSlotMatches(ctx context.Context, hit incomin
 	return pe.matchSteps(ctx, hit.id, remaining, row, pushRel(used, inst))
 }
 
-// edgeMatchesRel reports whether the directed edge (srcKey → dstKey) satisfies
-// the relationship pattern rel. When rel is nil or has no type constraints, all
-// edges match.
-func (pe *patternEvaluator) edgeMatchesRel(srcKey, dstKey string, rel *ast.RelationshipPattern) bool {
+// edgeMatchesRel reports whether ONE adjacency slot of the stored pair
+// (srcID → dstID) — the slot whose stable handle is handle (0 for none) and
+// whose label-column cell is cell, both read from one [lpg.ReadView.EntryView]
+// of srcID — satisfies the relationship pattern rel's type filter. When rel is
+// nil or has no type constraints, any existing edge matches.
+//
+// # The verdict is the slot's, never the pair's (rmp #3310)
+//
+// It resolves the slot's type by the rule MATCH's per-slot resolution
+// ([resolveSourceSlotTypes]) and the typed-degree walk apply: the slot's
+// by-handle record is authoritative, else its label column, else the pair's
+// overflow. It used to test the PAIR's derived union [lpg.ReadView.EdgeLabels]
+// instead, which is built from the column and the overflow alone, so a
+// relationship typed only by its handle — every relationship store/bulkimport
+// and store/txn create — failed the gate: `WHERE (a)-[:T]->()` answered false
+// where MATCH, EXISTS { } and COUNT { } found the relationship. The union also
+// let a slot pass on a parallel sibling's type, which the per-slot
+// narrowing then had to undo.
+//
+// openCypher OR semantics: the slot matches when it carries at least one of
+// rel.Types. A name the registry has never interned matches nothing. The test
+// is O(1) and allocates nothing.
+func (pe *patternEvaluator) edgeMatchesRel(srcID, dstID graph.NodeID, srcKey, dstKey string, handle uint64, cell uint32, rel *ast.RelationshipPattern) bool {
 	pe.relTypeChecks++
 	if rel == nil || len(rel.Types) == 0 {
 		// No type constraint — any edge matches (but the edge must exist AT THIS
 		// VIEW'S INSTANT; ReadView.HasEdge is the versioned form, rmp #2294).
 		return pe.g.HasEdge(srcKey, dstKey)
 	}
-	labels := pe.g.EdgeLabels(srcKey, dstKey)
-	if len(labels) == 0 {
-		return false
-	}
-	// openCypher OR semantics: the pattern matches when the pair
-	// (srcKey → dstKey) carries at least one edge whose relationship type is
-	// among rel.Types. [Graph.EdgeLabels] returns the UNION of the types over
-	// all parallel edges between the pair, in unspecified order, so every
-	// label must be tested — not only labels[0]. A multigraph pair such as
-	// (a)-[:FIRST]->(b) and (a)-[:SECOND]->(b) reports both types, and a
-	// `[:SECOND]` predicate must match even when SECOND is not the first entry
-	// (rmp #2016: the pre-fix labels[0] check reported every non-first type as
-	// non-existent).
-	for _, edgeLabel := range labels {
-		for _, t := range rel.Types {
-			if edgeLabel == t {
-				return true
-			}
+	reg := pe.g.Registry()
+	for _, t := range rel.Types {
+		pe.relTypeLookups++
+		lid, ok := reg.Lookup(t)
+		if ok && reltypeseam.SlotCarriesType(pe.g, srcID, dstID, handle, cell, uint32(lid)) {
+			return true
 		}
 	}
 	return false
+}
+
+// cellAt returns slot i's label-column cell, or 0 when the entry stores none.
+func cellAt(labels []uint32, i int) uint32 {
+	if i < len(labels) {
+		return labels[i]
+	}
+	return 0
 }
 
 // resolveStep evaluates the relationship property map of s against row, the row
@@ -1470,11 +1744,11 @@ func (pe *patternEvaluator) resolveStep(ctx context.Context, s step, row expr.Ro
 }
 
 // slotQualifies reports whether the ONE relationship stored in slot handle of
-// srcID → dstID satisfies the hop's type filter ([patternEvaluator.slotMatchesRelType])
-// and its relationship property map ([patternEvaluator.slotPropsMatch]). The
-// caller has already established the per-pair type verdict.
+// srcID → dstID satisfies the hop's relationship property map
+// ([patternEvaluator.slotPropsMatch]). The caller has already established the
+// slot's own type verdict with [patternEvaluator.edgeMatchesRel].
 func (pe *patternEvaluator) slotQualifies(srcID, dstID graph.NodeID, srcKey, dstKey string, handle uint64, s step) bool {
-	return pe.slotMatchesRelType(srcID, dstID, handle, s.rel) && pe.slotPropsMatch(srcID, dstID, srcKey, dstKey, handle, s.props)
+	return pe.slotPropsMatch(srcID, dstID, srcKey, dstKey, handle, s.props)
 }
 
 // slotPropsMatch reports whether the relationship in slot handle of the stored
@@ -1564,7 +1838,7 @@ func (pe *patternEvaluator) boundRelHop(cur graph.NodeID, s step, row expr.RowCo
 		if nb != end || handle != id {
 			continue
 		}
-		if !pe.edgeMatchesRel(srcKey, dstKey, s.rel) || !pe.slotQualifies(start, end, srcKey, dstKey, handle, s) {
+		if !pe.edgeMatchesRel(start, end, srcKey, dstKey, handle, cellAt(view.Labels, i), s.rel) || !pe.slotQualifies(start, end, srcKey, dstKey, handle, s) {
 			return c, true, false
 		}
 		c.srcID, c.dstID, c.srcKey, c.dstKey, c.handle, c.slot = start, end, srcKey, dstKey, handle, i
@@ -1580,8 +1854,9 @@ func (pe *patternEvaluator) boundRelHop(cur graph.NodeID, s step, row expr.RowCo
 // A [*expr.LazyRelationshipValue] never reaches here, so it has no case (rmp
 // #2674). The lazy form is built only for a variable whose every use in the
 // evaluated expression is a scalar property access or a type predicate, and the
-// use analysis ([analyseNodeScalarUse]) bails out to the eager form on any
-// expression that holds a pattern — the only route into this function.
+// use analysis ([analysePatternPredicateUse]) marks every relationship variable a
+// pattern names as a whole-entity use, which loads it in the eager form — a
+// pattern is the only route into this function.
 func relIdentity(v expr.Value) (id uint64, start, end graph.NodeID, ok bool) {
 	if r, isRel := v.(expr.RelationshipValue); isRel {
 		return r.ID, graph.NodeID(r.StartID), graph.NodeID(r.EndID), true
@@ -1859,17 +2134,12 @@ func (pe *patternEvaluator) checkNodePattern(np *ast.NodePattern, props *nodePro
 	if !resolved {
 		return false
 	}
-	// Label check: every declared label must be present.
-	if len(np.Labels) > 0 {
-		nodeLabels := pe.g.NodeLabels(key)
-		labelSet := make(map[string]struct{}, len(nodeLabels))
-		for _, l := range nodeLabels {
-			labelSet[l] = struct{}{}
-		}
-		for _, required := range np.Labels {
-			if _, ok := labelSet[required]; !ok {
-				return false
-			}
+	// Label check: every declared label must be present. Each is a membership
+	// test at this view's instant, which allocates nothing; it used to build the
+	// node's label list and a set of it per candidate (rmp #3331).
+	for _, required := range np.Labels {
+		if !pe.g.HasNodeLabelByID(nodeID, required) {
+			return false
 		}
 	}
 	// Property check: every declared property must match.

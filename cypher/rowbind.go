@@ -1,11 +1,14 @@
 package cypher
 
 import (
+	"slices"
 	"sync"
 	"sync/atomic"
 
+	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/exprseam"
 )
 
 // This file holds the PLAN-TIME resolution of the per-row binding ladder that
@@ -137,7 +140,8 @@ const bindScalarPassThrough = bindScalarCol | bindProjAliasScalarCol
 // bindMeta carries the metadata a resolved entity binding needs, taken by VALUE
 // from its map at resolution time.
 //
-// It is behind a pointer on [boundVar] and shared by no one: only a variable that
+// It is behind a pointer on [boundVar], owned by its program and read-only once
+// the program is published ([bindMeta.owned]): only a variable that
 // is actually registered in one of the four entity maps allocates one, so the
 // walk a plain scan carries stays 48 bytes per variable instead of ~200. The four
 // live in one struct rather than four fields because the kinds are disjoint in
@@ -175,10 +179,11 @@ type boundVar struct {
 // one program can serve every execution whose resolution would produce it.
 //
 // A program reaches other executions only through the plan-cache entry's
-// [layoutMemo], and only when it holds no entity binding (see
-// [bindProgram.shareable]). [bindProgram.reusableFor] decides reuse by
-// recomputing the resolution and comparing it, so a reused program is the one
-// the execution would have resolved, not merely a plausible one.
+// [layoutMemo]. [bindProgram.reusableFor] decides reuse by recomputing the
+// resolution and comparing it — entity metadata included, element by element
+// (rmp #3338) — so a reused program is the one the execution would have
+// resolved, not merely a plausible one. The entity metadata a program holds is
+// its own copy ([bindMeta.owned]), never a slice shared with a build's maps.
 //
 // # Concurrency
 //
@@ -199,40 +204,138 @@ type bindProgram struct {
 	// plan per execution (measured on bench/cypher_scale BenchmarkFilterProject:
 	// +9 allocs/op). A shared program builds it once for every execution.
 	layout atomic.Pointer[expr.RowLayout]
-	gated  bool
+	// bound holds the expressions evaluated against this program's rows with
+	// their variable references bound to the layout's slots (rmp #3348); see
+	// [bindProgram.boundEntry]. Each entry is published once and immutable.
+	bound [boundExprCap]atomic.Pointer[boundExprEntry]
+	// boundScans counts the scans of bound ([bindProgram.boundEntry]). A plan
+	// scans once per evaluation site, on its first row, never per row (rmp
+	// #3352).
+	boundScans atomic.Int64
+	gated      bool
 }
 
-// shareable reports whether the program may be stored in a cross-execution
-// memo. A program with an entity binding is never shared: its [bindMeta]
-// carries column coordinates and type lists that [bindProgram.reusableFor]
-// does not compare, so it is resolved afresh by every execution, as before.
-func (prog *bindProgram) shareable() bool {
-	for i := range prog.vars {
-		if prog.vars[i].kind&bindEntityKinds != 0 {
-			return false
+// boundExprCap bounds how many expressions one program binds. A build site
+// evaluates one expression per program, except a fused projection, which
+// evaluates each of its items against one program; a program a [layoutMemo]
+// key shares between sites serves one per site. An expression past the bound
+// keeps the name lookup.
+const boundExprCap = 8
+
+// boundExprEntry pairs an expression with its bound form.
+type boundExprEntry struct {
+	src, dst ast.Expression
+}
+
+// boundEntry returns the entry pairing e with its variable references bound to
+// the slots of the program's layout (internal/exprseam.Bind), binding it on
+// its first use and returning the stored entry afterwards, or nil when every
+// entry holds another expression. It scans the entries, one atomic load and
+// one comparison each, so it is called once per evaluation site — by
+// [rowBindPlan.bindSite] and by a fused projection item — never per row (rmp
+// #3352). The bound form evaluates exactly as e does against any context;
+// against this program's contexts it reads each variable without a name
+// lookup.
+//
+// Safe for concurrent use: two goroutines binding the same e at once both
+// build a form, the CompareAndSwap keeps one, and the two are equivalent.
+func (prog *bindProgram) boundEntry(e ast.Expression) *boundExprEntry {
+	prog.boundScans.Add(1)
+	var mine *boundExprEntry
+	for i := range prog.bound {
+		b := prog.bound[i].Load()
+		if b == nil {
+			if mine == nil {
+				mine = &boundExprEntry{src: e, dst: exprseam.Bind(e, prog.rowLayout())}
+			}
+			if prog.bound[i].CompareAndSwap(nil, mine) {
+				return mine
+			}
+			b = prog.bound[i].Load()
+		}
+		if b.src == e {
+			return b
 		}
 	}
-	return true
+	return nil
 }
 
 // reusableFor reports whether resolving p now would produce exactly prog. It
 // performs the resolution's map lookups and compares each [boundVar] — name,
-// column, kind set and scalar-use entry — without allocating. A variable that
-// would resolve to an entity kind is a mismatch, because only programs with no
-// entity binding are ever shared. The row layout is a function of the walk's
-// names in order, which the per-variable comparison covers.
+// column, kind set and scalar-use entry — and, for a variable with an entity
+// binding, the whole [bindMeta] the maps carry now against the one the program
+// holds (rmp #3338): the column coordinates, the relationship type lists, the
+// path segments and steps. It allocates nothing. The row layout is a function of
+// the walk's names in order, which the per-variable comparison covers.
 func (prog *bindProgram) reusableFor(p *rowBindPlan) bool {
 	walk := p.rs.walk
 	if prog.gated != p.gated || prog.rs.width != p.rs.width || len(prog.vars) != len(walk) {
 		return false
 	}
 	for i, w := range walk {
-		v, _ := resolveBoundVar(w, p.bopts, p.scalarUse)
-		if v.kind&bindEntityKinds != 0 || v != prog.vars[i] {
+		v, meta := resolveBoundVar(w, p.bopts, p.scalarUse)
+		pv := &prog.vars[i]
+		if v.name != pv.name || v.col != pv.col || v.kind != pv.kind || v.use != pv.use {
+			return false
+		}
+		if v.kind&bindEntityKinds != 0 && (pv.meta == nil || !meta.equal(pv.meta)) {
 			return false
 		}
 	}
 	return true
+}
+
+// equal reports whether m and o carry the same entity metadata, element by
+// element. It allocates nothing.
+func (m *bindMeta) equal(o *bindMeta) bool {
+	return m.chain.equal(&o.chain) && m.path.equal(&o.path) &&
+		m.vleRel.equal(&o.vleRel) && m.edge.equal(&o.edge)
+}
+
+// owned returns a copy of m whose slices share no backing array with the build
+// maps it was read from (rmp #3338). A program is published to the plan-cache
+// entry's memo and read by later executions, while the build that resolved it
+// goes on rewriting its maps — the Apply-arm rebase shifts pathVarChain steps in
+// place (hash_join_plan.go) — so the program must own what it reads.
+func (m *bindMeta) owned() bindMeta {
+	c := *m
+	c.chain.steps = slices.Clone(c.chain.steps)
+	c.path.segments = slices.Clone(c.path.segments)
+	for i := range c.path.segments {
+		c.path.segments[i].acceptedTypes = slices.Clone(c.path.segments[i].acceptedTypes)
+	}
+	c.path.leadingSteps = slices.Clone(c.path.leadingSteps)
+	c.vleRel.acceptedTypes = slices.Clone(c.vleRel.acceptedTypes)
+	c.edge.acceptedTypes = slices.Clone(c.edge.acceptedTypes)
+	return c
+}
+
+func (a *pathChainInfo) equal(b *pathChainInfo) bool {
+	return a.leadingCol == b.leadingCol && slices.Equal(a.steps, b.steps)
+}
+
+func (a *pathVarInfo) equal(b *pathVarInfo) bool {
+	if a.edgeType != b.edgeType || a.listCol != b.listCol ||
+		!slices.Equal(a.leadingSteps, b.leadingSteps) || len(a.segments) != len(b.segments) {
+		return false
+	}
+	for i := range a.segments {
+		x, y := &a.segments[i], &b.segments[i]
+		if x.edgeType != y.edgeType || x.listCol != y.listCol || !slices.Equal(x.acceptedTypes, y.acceptedTypes) {
+			return false
+		}
+	}
+	return true
+}
+
+func (a *vleRelInfo) equal(b *vleRelInfo) bool {
+	return a.edgeType == b.edgeType && a.listCol == b.listCol && slices.Equal(a.acceptedTypes, b.acceptedTypes)
+}
+
+func (a *edgeVarInfo) equal(b *edgeVarInfo) bool {
+	return a.edgeType == b.edgeType && a.srcCol == b.srcCol && a.edgeCol == b.edgeCol &&
+		a.dstCol == b.dstCol && a.dir == b.dir && a.dirCol == b.dirCol &&
+		slices.Equal(a.acceptedTypes, b.acceptedTypes)
 }
 
 // rowLayout returns the program's [expr.RowLayout], building it on first use.
@@ -286,8 +389,20 @@ type rowBindPlan struct {
 	// [buildOpts.flushBindPlans]. An intrusive link, so logging a plan costs no
 	// allocation.
 	nextPending *rowBindPlan
+	// site is the evaluation site's direct reference to its bound expression
+	// (rmp #3352): the entry [rowBindPlan.boundExpr] serves, published once by
+	// [rowBindPlan.bindSite] on the site's first row. Every build site but a
+	// fused projection evaluates one expression per plan; a second expression
+	// on one plan is served by bindSite.
+	site atomic.Pointer[boundExprEntry]
 	// gated mirrors scalarUse != nil, hoisted out of the per-variable loop.
 	gated bool
+	// fresh marks a plan made by [newRefsRowBindPlan]: gated only to omit the
+	// variables its expression never names, every named one loaded whole. Its
+	// contexts are built on freshly allocated slots, never on a pooled unit, so
+	// it behaves exactly as the ungated plan it replaces for an expression whose
+	// evaluator may retain the context (rmp #3326).
+	fresh bool
 }
 
 // newRowBindPlan freezes the inputs of one row-context-building closure into a
@@ -308,7 +423,8 @@ func newRowBindPlan(rs rowSchema, bopts *buildOpts, g *lpg.ReadView[string, floa
 // entry's [layoutMemo]. A key shared by two sites is harmless: reuse is decided
 // by [bindProgram.reusableFor], never by the key alone.
 func newKeyedRowBindPlan(key any, rs rowSchema, bopts *buildOpts, g *lpg.ReadView[string, float64], scalarUse map[string]*nodeScalarUse) *rowBindPlan {
-	p := &rowBindPlan{rs: rs, bopts: bopts, g: g, scalarUse: scalarUse, gated: scalarUse != nil}
+	p := bopts.allocBindPlan()
+	p.rs, p.bopts, p.g, p.scalarUse, p.gated = rs, bopts, g, scalarUse, scalarUse != nil
 	if bopts != nil {
 		if bopts.layoutMemo != nil {
 			p.key = key
@@ -316,6 +432,67 @@ func newKeyedRowBindPlan(key any, rs rowSchema, bopts *buildOpts, g *lpg.ReadVie
 		p.nextPending = bopts.pendingBindPlans
 		bopts.pendingBindPlans = p
 	}
+	return p
+}
+
+// allocBindPlan returns a zero [rowBindPlan] for this build (rmp #3345).
+//
+// A build of a cached plan makes the same handful of plans on every execution —
+// six on an indexed point lookup — and each used to be its own heap object. When
+// the plan-cache entry has recorded how many an execution makes
+// ([layoutMemo.bindPlanHint], read into bindPlanHint), the first plan of the build
+// allocates ONE slab sized for all of them and every later plan takes the next
+// slot; a build that outruns the hint, and every build without one, allocates
+// plans one by one as before.
+//
+// # Why a slab is exact
+//
+// A slot is a fresh zero value, used by exactly one plan, and never handed out
+// twice: the slab only advances, and a new one is a new allocation. The slab is
+// not pooled — nothing is reused across executions — so a plan reachable from an
+// operator, a closure or a reused bind program keeps its slot, and Go's
+// collector keeps the whole slab alive through that interior pointer. The one
+// cost moved rather than removed: a retained plan pins the slab, at most
+// [bindPlanHintMax] plans, which the build's operator tree pins anyway.
+//
+// # Concurrency
+//
+// Build-time state of the goroutine that owns b, exactly as pendingBindPlans is:
+// [buildOpts.forWorker] clears the slab, so a worker never takes a parent's slot.
+// The plans themselves keep their own contract.
+func (b *buildOpts) allocBindPlan() *rowBindPlan {
+	if b == nil {
+		return new(rowBindPlan)
+	}
+	b.bindPlansMade++
+	if len(b.bindPlanSlab) == 0 {
+		// The slots this build is still expected to need, this plan included.
+		n := b.bindPlanHint - b.bindPlansMade + 1
+		if n < 2 {
+			return new(rowBindPlan)
+		}
+		b.bindPlanSlab = make([]rowBindPlan, n)
+	}
+	p := &b.bindPlanSlab[0]
+	b.bindPlanSlab = b.bindPlanSlab[1:]
+	return p
+}
+
+// newRefsRowBindPlan is the plan of a closure that used to be ungated — every
+// node, relationship and path of the row loaded whole for every row — and that
+// now loads only the variables its expression can read (rmp #3326). refs is
+// [nodeRefsUse]'s answer for the expression: every name the expression can read,
+// each marked needsWholeNode. A nil refs — an expression that can read a variable
+// it does not spell — yields the ungated plan, exactly as before.
+//
+// A named variable is loaded exactly as the ungated plan loads it, because
+// [populateRowCtx], [relLazyRoute] and [buildEdgeProps] treat a needsWholeNode use
+// as no use at all; the plan differs only by the variables it omits, which the
+// expression cannot read. Its contexts are always built on fresh slots (see
+// [rowBindPlan.fresh]).
+func newRefsRowBindPlan(key any, rs rowSchema, bopts *buildOpts, g *lpg.ReadView[string, float64], refs map[string]*nodeScalarUse) *rowBindPlan {
+	p := newKeyedRowBindPlan(key, rs, bopts, g, refs)
+	p.fresh = refs != nil
 	return p
 }
 
@@ -519,6 +696,40 @@ func (p *rowBindPlan) rowLayout() *expr.RowLayout {
 	return p.program().rowLayout()
 }
 
+// boundExpr returns e bound to the slots of the plan's layout
+// ([bindProgram.boundEntry]), so the contexts this plan builds are read without
+// a per-row name lookup (rmp #3348). After the site's first row it costs one
+// atomic load and one comparison: the plan keeps a direct reference to the
+// bound form ([rowBindPlan.site]), so no row scans the program's entries (rmp
+// #3352).
+func (p *rowBindPlan) boundExpr(e ast.Expression) ast.Expression {
+	if s := p.site.Load(); s != nil && s.src == e {
+		return s.dst
+	}
+	return p.bindSite(e)
+}
+
+// bindSite resolves e's bound form and publishes it as the plan's site
+// reference when the plan has none. A statement with a fresh-entity reader
+// ([buildOpts.fresh]) gets e unchanged: its evaluation rewrites e per
+// statement, by a reflective copy that must see the parser's node kinds only.
+// An expression the program has no entry left for is evaluated by name, and
+// referenced as such.
+//
+// Safe for concurrent use: the CompareAndSwap publishes one entry, and every
+// entry a racing caller builds for e is equivalent.
+func (p *rowBindPlan) bindSite(e ast.Expression) ast.Expression {
+	if p.bopts != nil && (p.bopts.fresh != nil || p.bopts.boundExprDisabled) {
+		return e
+	}
+	entry := p.program().boundEntry(e)
+	if entry == nil {
+		entry = &boundExprEntry{src: e, dst: e}
+	}
+	p.site.CompareAndSwap(nil, entry)
+	return entry.dst
+}
+
 // program returns the plan's resolved program, resolving it on the first call.
 // The common case is one atomic load.
 func (p *rowBindPlan) program() *bindProgram {
@@ -530,8 +741,8 @@ func (p *rowBindPlan) program() *bindProgram {
 
 // resolveSlow resolves the plan exactly once, under p.mu: from the plan-cache
 // entry's program memo when a stored program is the one this resolution would
-// produce, otherwise afresh — and a fresh program with no entity binding is
-// offered to the memo for later executions. Stored programs are never
+// produce, otherwise afresh — and a fresh program is offered to the memo for
+// later executions. Stored programs are never
 // overwritten, and the memo holds at most [layoutMemoMaxEntries] of them.
 func (p *rowBindPlan) resolveSlow() *bindProgram {
 	p.mu.Lock()
@@ -545,14 +756,18 @@ func (p *rowBindPlan) resolveSlow() *bindProgram {
 	}
 	if memo != nil {
 		if prog := memo.program(p.key); prog != nil && prog.reusableFor(p) {
-			memo.progHits.Add(1)
+			if memo.counting {
+				memo.progHits.Add(1)
+			}
 			p.prog.Store(prog)
 			return prog
 		}
-		memo.progMisses.Add(1)
+		if memo.counting {
+			memo.progMisses.Add(1)
+		}
 	}
 	prog := p.resolve()
-	if memo != nil && prog.shareable() {
+	if memo != nil {
 		memo.storeProgram(p.key, prog)
 	}
 	p.prog.Store(prog)
@@ -621,7 +836,7 @@ func (p *rowBindPlan) resolve() *bindProgram {
 	for i, w := range walk {
 		v, meta := resolveBoundVar(w, p.bopts, p.scalarUse)
 		if v.kind&bindEntityKinds != 0 {
-			m := meta
+			m := meta.owned()
 			v.meta = &m
 		}
 		vars[i] = v

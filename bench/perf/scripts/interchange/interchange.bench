@@ -1,0 +1,20 @@
+# Import and export family (rmp #3249): bulk import and the csv, dot, graphml
+# and jsonl codecs, counted in records. Every write is read back and every read
+# compared with the source fixture's fingerprint; bytes per execution are in
+# the run header annotations "interchange/<Task>".
+seed = 20261207
+scale = small
+---
+InterchangeOpen
+{ "Rounds"
+  { "CSVWrite" CSVWrite > : 5
+  { "CSVRead" CSVRead > : 5
+  { "GraphMLWrite" GraphMLWrite > : 5
+  { "GraphMLRead" GraphMLRead > : 5
+  { "JSONLWrite" JSONLWrite > : 5
+  { "JSONLRead" JSONLRead > : 5
+  { "DOTWrite" DOTWrite > : 5
+  { "BulkImport" BulkImport > : 2
+  NewRound
+} : 3
+RepSumByName

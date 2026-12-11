@@ -28,6 +28,10 @@
 //     store/recovery. They do not refuse a handle no slot carries, as the live
 //     writes do with lpg.ErrEdgeHandleNotFound, so a store whose log holds such
 //     a frame replays as it did before that refusal existed (rmp #3137).
+//   - [TypedAppenderOf]: the fused relationship append of the WAL replay
+//     (store/recovery) and of store/txn's apply, which writes an OpAddEdgeH and
+//     the OpSetEdgeLabelByHandle that follows it as one append carrying the type
+//     in the new slot's label cell (rmp #3305).
 //
 // Each caller lives in another package and cannot name an unexported method.
 // Go's internal-package rule makes this package importable only from inside the
@@ -202,6 +206,12 @@ const (
 	LabelSlotHeld
 	// LabelSlotOccupied: the slot carries another label, which was kept.
 	LabelSlotOccupied
+	// LabelSlotDemoted: a column Value was written onto a slot whose cell held
+	// only another INSTANCE type (rmp #3305), which one cell cannot hold beside
+	// a different column label. The slot now carries Value as a plain column
+	// label and Prev holds the instance-typed cell it replaced: the caller must
+	// record that instance type elsewhere.
+	LabelSlotDemoted
 )
 
 // LabelSlot is one write of [SetEdgeLabelSlotsIfFree]: Value on the adjacency
@@ -211,10 +221,15 @@ const (
 // It is a plain value that [SetEdgeLabelSlotsIfFree] writes Outcome into: a
 // slice of LabelSlot belongs to the one goroutine that passes it, and is not
 // safe for concurrent use during the call.
+//
+// A Value with the adjlist instance bit set writes the slot's INSTANCE type
+// (rmp #3305); any other Value writes its column label. Both are matched against
+// the slot's cell by the rules on the adjlist implementation.
 type LabelSlot struct {
 	Dst     graph.NodeID
 	Idx     int
 	Value   uint32
+	Prev    uint32
 	Outcome LabelSlotOutcome
 }
 
@@ -314,8 +329,14 @@ func RestoreEdgeHandle[V any](g any, src, dst graph.NodeID, handle uint64, label
 //
 // It is a plain value: safe to copy and to read concurrently, not to mutate
 // while another goroutine reads it.
+//
+// Labels are the record's relationship types (rmp #3305): the first is restored
+// into the slot's cell when the cell can take it, the rest into the per-handle
+// store. They are restored for a handle no slot carries too, as the per-record
+// restore always did.
 type EdgeHandleSlot[V any] struct {
 	Props  []EdgeHandleProperty[V]
+	Labels []string
 	Dst    graph.NodeID
 	Handle uint64
 }
@@ -466,4 +487,47 @@ func ReplayRemoveEdgeInstanceByHandle(g any, srcID, dstID graph.NodeID, handle u
 		panic("lpgrestore: no replay registered")
 	}
 	return replayRemove(g, srcID, dstID, handle, "")
+}
+
+// TypedAppender is the fused relationship append of the WAL replay and of
+// store/txn's apply (rmp #3305): an OpAddEdgeH frame immediately followed by the
+// OpSetEdgeLabelByHandle of the same relationship is applied as one append that
+// carries the type in the new slot, instead of an append and a second write of
+// the slot's cell.
+type TypedAppender[N comparable, W any] interface {
+	// AddEdgeHTyped is AddEdgeHIfAbsent(src, dst, w, handle) followed by the
+	// by-handle type write of relType — the replay primitive for a graph, the
+	// live write for a write view — fused when the append inserts. It reports
+	// whether the append inserted.
+	AddEdgeHTyped(src, dst N, w W, handle uint64, relType string) (inserted bool, err error)
+}
+
+// typedAppender holds the registered constructor of a [TypedAppender]. Written
+// once by [RegisterTypedAppender] during package initialisation; read-only
+// afterwards.
+var typedAppender func(x any) any
+
+// RegisterTypedAppender installs fn, which returns the [TypedAppender] of an
+// *lpg.Graph or an lpg.WriteView. graph/lpg calls it once, from an init
+// function; a second call panics. Not safe for concurrent use.
+func RegisterTypedAppender(fn func(x any) any) {
+	if typedAppender != nil {
+		panic("lpgrestore: RegisterTypedAppender called twice")
+	}
+	typedAppender = fn
+}
+
+// TypedAppenderOf returns the [TypedAppender] of x, an *lpg.Graph[N, W] or an
+// lpg.WriteView[N, W]. A missing registration or a mismatched instantiation is
+// a programming error and panics. The appender has the concurrency contract of
+// x.
+func TypedAppenderOf[N comparable, W any](x any) TypedAppender[N, W] {
+	if typedAppender == nil {
+		panic("lpgrestore: no typed appender registered")
+	}
+	a, ok := typedAppender(x).(TypedAppender[N, W])
+	if !ok {
+		panic(fmt.Sprintf("lpgrestore: %T has no typed appender for this instantiation", x))
+	}
+	return a
 }

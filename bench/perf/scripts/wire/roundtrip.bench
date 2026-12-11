@@ -1,0 +1,20 @@
+# Bolt family (rmp #3254): full bolt/server round trips (RUN + PULL) over the
+# in-memory transport (internal/sim SimListener) and loopback TCP
+# (neo4j-go-driver/v5), at the published concurrency levels; rows are checked
+# against cypher.Engine.Run. Connection churn runs the bench/contention
+# workload bolt-connect-churn (rmp #3253). The header records the transports.
+seed = 20261207
+scale = small
+workers = sweep(w: 1, 8, 64, 256, 1024)
+---
+{ "Rounds"
+  ResetSystem(erase: true)
+  BoltServer
+  { "Sim" [ { BoltRoundTrip(transport: "sim") } : 10 ] : ${workers} }
+  { "TCP" [ { BoltRoundTrip(transport: "tcp") } : 10 ] : ${workers} }
+  ContentionFixture(workload: "bolt-connect-churn")
+  { "Churn" [ { ContentionOp } : 10 ] : ${workers} }
+  ResetSystem(erase: true)
+  NewRound
+} : 5
+RepSumByNameRound

@@ -287,7 +287,7 @@ func (op *ColumnarHashJoin) Init(ctx context.Context) error {
 	op.bucketIdx = 0
 	op.emitted = 0
 	op.outBuf = op.outBuf[:0]
-	op.budget.reset()
+	op.budget.begin(ctx, memColumnarHashEntry)
 	if err := op.build.Init(ctx); err != nil {
 		return err
 	}
@@ -358,7 +358,7 @@ func (op *ColumnarHashJoin) retainBuildRow(row int) error {
 		return nil
 	}
 	if op.budget.charge(op.keyScratch) {
-		return ErrHashJoinMemoryExceeded
+		return op.budget.fail(ErrHashJoinMemoryExceeded)
 	}
 	for j := 0; j < op.buildCols; j++ {
 		op.buildScratch.CopyCellTo(j, row, op.buildBuf, j)
@@ -591,6 +591,7 @@ func (op *ColumnarHashJoin) Close() error {
 	op.bucket = nil
 	op.probeKey = nil
 	op.outBuf = nil
+	op.budget.end()
 	if buildErr != nil {
 		return buildErr
 	}

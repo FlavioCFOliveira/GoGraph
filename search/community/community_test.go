@@ -6,6 +6,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/shapegen"
 )
 
 // BenchmarkLeiden_RandomGraph measures the steady-state allocation
@@ -59,6 +60,24 @@ func BenchmarkLabelPropagation_RandomGraph(b *testing.B) {
 		}
 	}
 	c := csr.BuildFromAdjList(a).BuildSymmetric()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = LabelPropagation(c, DefaultLabelPropagationOptions())
+	}
+}
+
+// BenchmarkLabelPropagation_LFR measures label propagation on a graph with
+// community structure, LFR(n=2000, mu=0.10) seed 42, on which the pre-#3269
+// deterministic rule did not collapse (42 communities) and the Raghavan-
+// Albert-Kumara rule finds 51; both stop after the same 5 sweeps, so the
+// cost of the two rules is compared on equal work (rmp #3269).
+func BenchmarkLabelPropagation_LFR(b *testing.B) {
+	g, err := shapegen.LFR(2000, 250, 150, 20, 80, 20, 100, 10, 42).Build(adjlist.Config{})
+	if err != nil {
+		b.Fatalf("LFR Build: %v", err)
+	}
+	c := csr.BuildFromAdjList(g.AdjList()).BuildSymmetric()
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {

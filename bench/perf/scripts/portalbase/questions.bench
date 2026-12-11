@@ -1,0 +1,127 @@
+# Portal BASE question catalogue (rmp #3300), single-worker latency: the 100
+# questions of docs/benchmarks/portalbase-questions.md over the 2012–2014
+# reference subset (ingest-3y.bench), one record per question. The store is
+# ingested (bulk), opened and given the schema of the dataset document § 5.4;
+# PortalBaseQuestions builds the parameter pools and the algorithm
+# projections outside every question record. Each question runs once, with
+# the parameters of feed item 0, its result digested and checked by Verify.
+# The write questions (PortalBaseWrite, section G) run last, serially, in the
+# reserved namespace of the catalogue's § 2.1; Q100 removes every write and
+# its Verify requires the baseline label and type counts.
+# Run with -set scale=tiny on the synthetic sample, where every result is
+# checked against the golden files of the package.
+seed = 20261208
+scale = small
+portalbase.years = 2012,2013,2014
+fsync.latency = false
+---
+PortalBaseFetch
+PortalBaseIngest(path: "bulk")
+PortalBaseOpen
+PortalBaseSchema
+PortalBaseQuestions
+{ "Questions"
+  PortalBaseQuestion(id: "Q001")
+  PortalBaseQuestion(id: "Q002")
+  PortalBaseQuestion(id: "Q003")
+  PortalBaseQuestion(id: "Q004")
+  PortalBaseQuestion(id: "Q005")
+  PortalBaseQuestion(id: "Q006")
+  PortalBaseQuestion(id: "Q007")
+  PortalBaseQuestion(id: "Q008")
+  PortalBaseQuestion(id: "Q009")
+  PortalBaseQuestion(id: "Q010")
+  PortalBaseQuestion(id: "Q011")
+  PortalBaseQuestion(id: "Q012")
+  PortalBaseQuestion(id: "Q013")
+  PortalBaseQuestion(id: "Q014")
+  PortalBaseQuestion(id: "Q015")
+  PortalBaseQuestion(id: "Q016")
+  PortalBaseQuestion(id: "Q017")
+  PortalBaseQuestion(id: "Q018")
+  PortalBaseQuestion(id: "Q019")
+  PortalBaseQuestion(id: "Q020")
+  PortalBaseQuestion(id: "Q021")
+  PortalBaseQuestion(id: "Q022")
+  PortalBaseQuestion(id: "Q023")
+  PortalBaseQuestion(id: "Q024")
+  PortalBaseQuestion(id: "Q025")
+  PortalBaseQuestion(id: "Q026")
+  PortalBaseQuestion(id: "Q027")
+  PortalBaseQuestion(id: "Q028")
+  PortalBaseQuestion(id: "Q029")
+  PortalBaseQuestion(id: "Q030")
+  PortalBaseQuestion(id: "Q031")
+  PortalBaseQuestion(id: "Q032")
+  PortalBaseQuestion(id: "Q033")
+  PortalBaseQuestion(id: "Q034")
+  PortalBaseQuestion(id: "Q035")
+  PortalBaseQuestion(id: "Q036")
+  PortalBaseQuestion(id: "Q037")
+  PortalBaseQuestion(id: "Q038")
+  PortalBaseQuestion(id: "Q039")
+  PortalBaseQuestion(id: "Q040")
+  PortalBaseQuestion(id: "Q041")
+  PortalBaseQuestion(id: "Q042")
+  PortalBaseQuestion(id: "Q043")
+  PortalBaseQuestion(id: "Q044")
+  PortalBaseQuestion(id: "Q045")
+  PortalBaseQuestion(id: "Q046")
+  PortalBaseQuestion(id: "Q047")
+  PortalBaseQuestion(id: "Q048")
+  PortalBaseQuestion(id: "Q049")
+  PortalBaseQuestion(id: "Q050")
+  PortalBaseQuestion(id: "Q051")
+  PortalBaseQuestion(id: "Q052")
+  PortalBaseQuestion(id: "Q053")
+  PortalBaseQuestion(id: "Q054")
+  PortalBaseQuestion(id: "Q055")
+  PortalBaseQuestion(id: "Q056")
+  PortalBaseQuestion(id: "Q057")
+  PortalBaseQuestion(id: "Q058")
+  PortalBaseQuestion(id: "Q059")
+  PortalBaseQuestion(id: "Q060")
+  PortalBaseQuestion(id: "Q061")
+  PortalBaseQuestion(id: "Q062")
+  PortalBaseQuestion(id: "Q063")
+  PortalBaseQuestion(id: "Q064")
+  PortalBaseQuestion(id: "Q065")
+  PortalBaseQuestion(id: "Q066")
+  PortalBaseQuestion(id: "Q067")
+  PortalBaseQuestion(id: "Q068")
+  PortalBaseQuestion(id: "Q069")
+  PortalBaseQuestion(id: "Q070")
+  PortalBaseQuestion(id: "Q071")
+  PortalBaseQuestion(id: "Q072")
+  PortalBaseQuestion(id: "Q073")
+  PortalBaseQuestion(id: "Q074")
+  PortalBaseQuestion(id: "Q075")
+  PortalBaseQuestion(id: "Q076")
+  PortalBaseQuestion(id: "Q077")
+  PortalBaseQuestion(id: "Q078")
+  PortalBaseQuestion(id: "Q079")
+  PortalBaseQuestion(id: "Q080")
+  PortalBaseQuestion(id: "Q081")
+  PortalBaseQuestion(id: "Q082")
+  PortalBaseQuestion(id: "Q083")
+  PortalBaseQuestion(id: "Q084")
+  PortalBaseQuestion(id: "Q085")
+  PortalBaseQuestion(id: "Q086")
+  PortalBaseQuestion(id: "Q087")
+  PortalBaseQuestion(id: "Q088")
+  PortalBaseQuestion(id: "Q089")
+  PortalBaseQuestion(id: "Q090")
+  PortalBaseQuestion(id: "Q091")
+  PortalBaseQuestion(id: "Q092")
+  PortalBaseQuestion(id: "Q093")
+  PortalBaseQuestion(id: "Q094")
+  PortalBaseQuestion(id: "Q095")
+  PortalBaseQuestion(id: "Q096")
+}
+{ "Writes"
+  PortalBaseWrite(id: "Q097")
+  PortalBaseWrite(id: "Q098")
+  PortalBaseWrite(id: "Q099")
+  PortalBaseWrite(id: "Q100")
+}
+RepSumByName

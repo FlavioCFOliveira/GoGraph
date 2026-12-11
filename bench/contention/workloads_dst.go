@@ -5,11 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"sync/atomic"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/internal/clock"
 	"github.com/FlavioCFOliveira/GoGraph/internal/sim"
 	"github.com/FlavioCFOliveira/GoGraph/store"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
@@ -97,15 +94,15 @@ func dstConcurrentWorkload() Workload {
 		// it a shorter one. A larger count made the level-1 window 15.6 s and
 		// the whole ladder unaffordable.
 		Ops: 2000,
-		Setup: func(_ string) (Op, func() error, error) {
-			srv, err := sim.NewSimServer(sim.SimEngineForServer(), clock.Real())
+		Setup: func(_ string) (Fixture, error) {
+			srv, err := newSharedSimServer()
 			if err != nil {
-				return nil, nil, fmt.Errorf("new sim server: %w", err)
+				return Fixture{}, fmt.Errorf("new sim server: %w", err)
 			}
-			op := func(ctx context.Context, worker, iter int) error {
+			op := func(ctx context.Context, worker, iter int) (Out, error) {
 				return dstConcurrentOp(ctx, srv, worker, iter)
 			}
-			return op, srv.Close, nil
+			return Fixture{Op: op, Check: checkDstConcurrent, Teardown: srv.Close}, nil
 		},
 	}
 }
@@ -114,28 +111,72 @@ func dstConcurrentWorkload() Workload {
 // so the ceiling arm runs the IDENTICAL body against an unshared server; two
 // copies of it would let the arms drift and the ratio between them would then
 // measure the drift rather than the sharing.
-func dstConcurrentOp(ctx context.Context, srv *sim.SimServer, worker, iter int) error {
+//
+// Output: Out{Key: seed, Ref: the *sim.ConcurrentResult}; see
+// [checkDstConcurrent].
+func dstConcurrentOp(ctx context.Context, srv *sim.SimServer, worker, iter int) (Out, error) {
+	seed := dstSeed(worker, iter)
 	res, err := sim.RunConcurrent(ctx, srv, sim.ConcurrentConfig{
 		// Disjoint seed per operation: worker in the high bits, iteration in
 		// the low, so no two operations replay the same role and op stream.
-		Seed:        uint64(worker)<<40 | uint64(iter), //nolint:gosec // G115: both are non-negative loop indices
+		Seed:        seed,
 		Connections: 1,
 		OpsPerConn:  dstConcurrentOpsPerConn,
 	})
 	if err != nil {
-		return fmt.Errorf("RunConcurrent: %w", err)
+		return Out{}, fmt.Errorf("RunConcurrent: %w", err)
 	}
 	if res.Panics != 0 {
-		return fmt.Errorf("RunConcurrent: %d recovered panic(s)", res.Panics)
+		return Out{}, fmt.Errorf("RunConcurrent: %d recovered panic(s)", res.Panics)
 	}
 	if res.TransportErrors != 0 {
-		return fmt.Errorf("RunConcurrent: %d transport error(s)", res.TransportErrors)
+		return Out{}, fmt.Errorf("RunConcurrent: %d transport error(s)", res.TransportErrors)
 	}
 	if n := len(res.WireParamFailures); n != 0 {
-		return fmt.Errorf("RunConcurrent: %d Bolt parameter-matrix divergence(s), first: %s",
+		return Out{}, fmt.Errorf("RunConcurrent: %d Bolt parameter-matrix divergence(s), first: %s",
 			n, res.WireParamFailures[0])
 	}
-	return nil
+	return Out{Key: seed, Ref: &res}, nil
+}
+
+// dstSeed is the seed of one DST operation: worker in the high bits,
+// iteration in the low.
+func dstSeed(worker, iter int) uint64 {
+	return uint64(worker)<<40 | uint64(iter) //nolint:gosec // G115: both are non-negative loop indices
+}
+
+// checkDstConcurrent verifies one RunConcurrent summary: it ran the
+// operation's seed on one connection, its transaction outcomes are conserved,
+// and every oracle that survives a shared server reads zero (isolation
+// violations, missing or phantom transaction markers, heavy-write violations
+// and ignored heavy writes). The digest folds the client-side ledger, which
+// the seed fixes: names issued, acknowledged and failed, the transaction
+// outcome buckets, bounded rejects, isolation reads and heavy writes issued
+// and acknowledged. That ledger was measured identical for one seed run alone
+// and under 16-way sharing of one server.
+func checkDstConcurrent(worker, iter int, out Out) (uint64, error) {
+	r, ok := out.Ref.(*sim.ConcurrentResult)
+	seed := dstSeed(worker, iter)
+	if !ok || out.Key != seed || r.Seed != seed || r.Connections != 1 {
+		return 0, outputErr(worker, iter, "RunConcurrent output %T for seed %d, want seed %d on 1 connection", out.Ref, out.Key, seed)
+	}
+	switch {
+	case !r.TxConserved():
+		return 0, outputErr(worker, iter, "transaction outcomes not conserved: issued %d", r.TxIssued)
+	case r.IsoMonotonicViolations != 0 || r.IsoRYOWViolations != 0 || r.IsoBatchViolations != 0:
+		return 0, outputErr(worker, iter, "isolation violations: monotonic %d, RYOW %d, batch %d",
+			r.IsoMonotonicViolations, r.IsoRYOWViolations, r.IsoBatchViolations)
+	case r.TxMissingAcked != 0 || r.TxPhantomRefused != 0:
+		return 0, outputErr(worker, iter, "transaction markers: %d acknowledged missing, %d refused present", r.TxMissingAcked, r.TxPhantomRefused)
+	case r.OverloadHeavyViolations != 0 || r.OverloadHeavyIgnored != 0:
+		return 0, outputErr(worker, iter, "heavy writes: %d violations, %d ignored", r.OverloadHeavyViolations, r.OverloadHeavyIgnored)
+	}
+	return Digest(kindRun, seed,
+		uint64(len(r.IssuedNames)), uint64(len(r.AckedNames)), uint64(len(r.FailedNames)),
+		uint64(r.TxIssued), uint64(r.TxCommitted), uint64(r.TxConflicted), //nolint:gosec // G115: non-negative tallies
+		uint64(r.TxRolledBack), uint64(r.TxFailed), uint64(r.TxAmbiguous), //nolint:gosec // G115: non-negative tallies
+		uint64(r.BoundedRejects), uint64(r.IsoReads), //nolint:gosec // G115: non-negative tallies
+		uint64(r.OverloadHeavyIssued), uint64(r.OverloadHeavyAcked)), nil //nolint:gosec // G115: non-negative tallies
 }
 
 // dstDiskFaultRate is the per-Sync / per-written-sector fault probability the
@@ -217,8 +258,8 @@ func dstDiskWorkload(name string, faultRate float64) Workload {
 //
 // The counter is reset by Setup, so one process may build the workload once and
 // observe several windows without inheriting the previous window's tally.
-func dstDiskWorkloadWithFaultCount(name string, faultRate float64) (Workload, *atomic.Int64) {
-	var faults atomic.Int64
+func dstDiskWorkloadWithFaultCount(name string, faultRate float64) (Workload, *faultCount) {
+	faults := &faultCount{}
 	return Workload{
 		Name: name,
 		Surface: "internal/sim.SimDisk, store/wal, store/txn, cypher write path" +
@@ -228,12 +269,14 @@ func dstDiskWorkloadWithFaultCount(name string, faultRate float64) (Workload, *a
 		// measured 163k commits/s at level 1, where cypher-write-wal's 4000
 		// operations would have closed the window in 24 ms.
 		Ops: 200000,
-		Setup: func(_ string) (Op, func() error, error) {
+		// Output: Out{Key: id written, Val: packed write counters, or
+		// dstFaultVal when the simulated disk refused the commit}.
+		Setup: func(_ string) (Fixture, error) {
 			g, err := seedGraph(0)
 			if err != nil {
-				return nil, nil, err
+				return Fixture{}, err
 			}
-			faults.Store(0)
+			faults.reset()
 			disk := sim.NewSimDisk(sim.NewSeed(dstDiskFaultSeed), faultRate)
 			// The disk is in memory, so the name is a key rather than a path,
 			// and it is deliberately ROOT-LEVEL: SimDisk treats a root-level
@@ -242,11 +285,11 @@ func dstDiskWorkloadWithFaultCount(name string, faultRate float64) (Workload, *a
 			// harness for the same reason.
 			h, err := disk.OpenFile(simWALName, os.O_CREATE|os.O_RDWR)
 			if err != nil {
-				return nil, nil, fmt.Errorf("sim disk open: %w", err)
+				return Fixture{}, fmt.Errorf("sim disk open: %w", err)
 			}
 			wr, err := wal.OpenWith(h)
 			if err != nil {
-				return nil, nil, fmt.Errorf("wal.OpenWith: %w", err)
+				return Fixture{}, fmt.Errorf("wal.OpenWith: %w", err)
 			}
 			st := txn.NewStoreWithOptions[string, float64](g, wr, txn.Options[string, float64]{
 				Codec:       txn.NewStringCodec(),
@@ -255,18 +298,23 @@ func dstDiskWorkloadWithFaultCount(name string, faultRate float64) (Workload, *a
 			db := store.New(wr, store.WithQuiesce(st.RunUnderCommitLock))
 			eng := cypher.NewEngineWithStore(st)
 
-			op := func(ctx context.Context, worker, iter int) error {
-				id := int64(worker)<<40 + int64(iter)
-				res, err := eng.RunInTx(ctx, "CREATE (:Account {id: $id})",
-					map[string]expr.Value{"id": expr.IntegerValue(id)})
+			ps := newIDParams()
+			op := func(ctx context.Context, worker, iter int) (Out, error) {
+				id := createID(worker, iter)
+				params, err := ps.params(worker, 0)
+				if err != nil {
+					return Out{}, err
+				}
+				res, err := eng.RunInTx(ctx, createQuery, params)
 				if err != nil {
 					if errors.Is(err, sim.ErrSimFault) {
-						faults.Add(1)
-						return nil
+						faults.add(worker)
+						return Out{Key: uint64(id), Val: dstFaultVal}, nil //nolint:gosec // G115: non-negative
 					}
-					return err
+					return Out{}, err
 				}
-				return res.Close()
+				out := Out{Key: uint64(id), Val: packCounters(res.Counters())} //nolint:gosec // G115: non-negative
+				return out, res.Close()
 			}
 			teardown := func() error {
 				if err := db.Close(); err != nil && !errors.Is(err, sim.ErrSimFault) {
@@ -274,9 +322,62 @@ func dstDiskWorkloadWithFaultCount(name string, faultRate float64) (Workload, *a
 				}
 				return nil
 			}
-			return op, teardown, nil
+			check := checkCreate
+			if faultRate > 0 {
+				check = checkFaultableCreate
+			}
+			return Fixture{Prepare: ps.prepareCreate, Op: op, Check: check, Teardown: teardown}, nil
 		},
-	}, &faults
+	}, faults
+}
+
+// faultCount counts injected faults per worker, so an operation that meets a
+// fault touches only its own slot, never a counter every worker shares. Load
+// sums the slots; it must run after every worker has finished (the harness's
+// WaitGroup orders it after their writes), as reset must run before any
+// starts.
+type faultCount struct {
+	slots *perWorker[int64]
+}
+
+// reset empties every slot.
+func (f *faultCount) reset() { f.slots = newPerWorker[int64]() }
+
+// add counts one fault met by worker; a worker beyond the table is not
+// counted (the operation fails on that worker elsewhere).
+func (f *faultCount) add(worker int) {
+	if s, err := f.slots.get(worker); err == nil {
+		*s++
+	}
+}
+
+// Load returns the faults counted since the last reset.
+func (f *faultCount) Load() int64 {
+	var n int64
+	if f.slots == nil {
+		return 0
+	}
+	f.slots.each(func(s *int64) { n += *s })
+	return n
+}
+
+// dstFaultVal is the Out.Val of a dst-disk commit the simulated disk refused.
+// No packed counter value reaches it.
+const dstFaultVal = ^uint64(0)
+
+// checkFaultableCreate verifies one operation of the faulted dst-disk arm: it
+// wrote createID(worker, iter) and either committed it as one clean create or
+// was refused by an injected fault. Which commits fault depends on how
+// concurrent commits group onto syncs, so the outcome is scheduling-dependent:
+// both outcomes are verified, and only (kind, id) is digested. The fault count
+// itself is the workload's separate counter, asserted by
+// TestDiskArmsAreAControlledPair.
+func checkFaultableCreate(worker, iter int, out Out) (uint64, error) {
+	id := uint64(createID(worker, iter)) //nolint:gosec // G115: non-negative
+	if out.Key != id || (out.Val != createEffects(1) && out.Val != dstFaultVal) {
+		return 0, outputErr(worker, iter, "wrote id %d with outcome %#x, want id %d committed (%#x) or faulted", out.Key, out.Val, id, createEffects(1))
+	}
+	return Digest(kindCreate, id), nil
 }
 
 // faultSurfaceSuffix labels an arm's Surface with its fault rate, so the sweep's
@@ -347,30 +448,58 @@ func dstMVCCSessionsWorkload() Workload {
 		// There is no fixture to build: RunMVCCSessions constructs its own
 		// disk, store and engine per call, so the operation IS the workload
 		// and there is nothing to tear down.
-		Setup: func(_ string) (Op, func() error, error) {
-			return dstMVCCSessionsOp, func() error { return nil }, nil
+		Setup: func(_ string) (Fixture, error) {
+			return Fixture{Op: dstMVCCSessionsOp, Check: checkDstMVCCSessions, Teardown: noTeardown}, nil
 		},
 	}
 }
 
 // dstMVCCSessionsOp is one dst-mvcc-sessions operation. It is a package-level
 // function rather than a closure because it captures nothing.
-func dstMVCCSessionsOp(ctx context.Context, worker, iter int) error {
+//
+// Output: Out{Key: seed, Ref: the *sim.MVCCSessionsResult}; see
+// [checkDstMVCCSessions].
+func dstMVCCSessionsOp(ctx context.Context, worker, iter int) (Out, error) {
+	seed := dstSeed(worker, iter)
 	res, err := sim.RunMVCCSessions(ctx, sim.MVCCSessionsConfig{
 		// Disjoint seed per operation, worker in the high bits and iteration
 		// in the low, so no two operations replay the same schedule.
-		Seed:     uint64(worker)<<40 | uint64(iter), //nolint:gosec // G115: both are non-negative loop indices
+		Seed:     seed,
 		Ticks:    dstMVCCTicks,
 		Sessions: dstMVCCSessions,
 	})
 	if err != nil {
-		return fmt.Errorf("RunMVCCSessions: %w", err)
+		return Out{}, fmt.Errorf("RunMVCCSessions: %w", err)
 	}
 	if n := len(res.Violations); n != 0 {
-		return fmt.Errorf("RunMVCCSessions: %d invariant violation(s): %v", n, res.Violations[0])
+		return Out{}, fmt.Errorf("RunMVCCSessions: %d invariant violation(s): %v", n, res.Violations[0])
 	}
 	if n := len(res.FoldErrors); n != 0 {
-		return fmt.Errorf("RunMVCCSessions: %d oracle fold error(s): %s", n, res.FoldErrors[0])
+		return Out{}, fmt.Errorf("RunMVCCSessions: %d oracle fold error(s): %s", n, res.FoldErrors[0])
 	}
-	return nil
+	return Out{Key: seed, Ref: res}, nil
+}
+
+// checkDstMVCCSessions verifies one RunMVCCSessions summary: it replayed the
+// operation's seed with the workload's shape and executed statements; its own
+// oracles (Violations, FoldErrors) were already asserted by the operation. A
+// run shares
+// nothing with any other, and its schedule is a function of its seed (two runs
+// of one seed were measured identical), so the digest folds the whole outcome
+// ledger.
+func checkDstMVCCSessions(worker, iter int, out Out) (uint64, error) {
+	r, ok := out.Ref.(*sim.MVCCSessionsResult)
+	seed := dstSeed(worker, iter)
+	if !ok || out.Key != seed || r.Seed != seed || r.Sessions != dstMVCCSessions || r.Ticks != dstMVCCTicks {
+		return 0, outputErr(worker, iter, "RunMVCCSessions output %T for seed %d, want seed %d with %d sessions over %d ticks",
+			out.Ref, out.Key, seed, dstMVCCSessions, dstMVCCTicks)
+	}
+	if r.Statements == 0 {
+		return 0, outputErr(worker, iter, "RunMVCCSessions executed no statement")
+	}
+	return Digest(kindRun, seed,
+		uint64(r.Statements), uint64(r.TxCommitted), uint64(r.TxRolledBack), uint64(r.TxConflicted), //nolint:gosec // G115: non-negative tallies
+		uint64(r.TxReadOnly), uint64(r.StabilityProbes), uint64(r.StabilityInterleaved), //nolint:gosec // G115: non-negative tallies
+		uint64(r.RYOWProbes), uint64(r.RYOWCrossTx), uint64(r.PairsCommitted), uint64(r.PairProbes), //nolint:gosec // G115: non-negative tallies
+		uint64(r.TxDoomed)), nil //nolint:gosec // G115: non-negative tallies
 }

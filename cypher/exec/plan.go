@@ -54,7 +54,8 @@ type PlanNode struct {
 	Children []PlanNode
 
 	// Rows is the number of rows this operator emitted, and Time the wall-clock
-	// time attributed to its own Next calls. Both are zero unless the plan was
+	// time attributed to its own Init, Next, FillChunk and rowCountHint calls,
+	// inclusive of its children's. Both are zero unless the plan was
 	// captured by a profiling run ([Profiler]); Profiled records which.
 	Rows     int64
 	Time     time.Duration

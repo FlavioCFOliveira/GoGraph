@@ -30,16 +30,21 @@ package lpg
 //
 // # Stores
 //
-// edgeHandleLabelShards key per-CREATE relationship-type sets by (edgeKey,
-// handle). A relationship's PROPERTIES have no per-handle store: they are the
-// cells of its slot in the source node's columnar block (rmp #3137), read and
-// written through edge_handle_slot.go.
+// A relationship's per-CREATE relationship types are its slot's label cell —
+// the first type, written by the transaction that created the relationship
+// (rmp #3305, edge_slot_instance.go) — plus edgeHandleLabelShards, keyed by
+// (edgeKey, handle), for whatever the cell cannot hold: a further type, a type
+// beside a different column label, or a type written after creation. A
+// relationship's PROPERTIES have no per-handle store: they are the cells of its
+// slot in the source node's columnar block (rmp #3137), read and written
+// through edge_handle_slot.go.
 //
 // # Concurrency
 //
 // The label store is sharded by the src endpoint NodeID (mod propMapShards),
-// matching every other per-edge metadata map on [Graph]; each shard's mutex
-// serialises only writers landing in the same shard. The property cells are
+// matching every other per-edge metadata map on [Graph]; each shard's
+// RWMutex serialises only writers landing in the same shard, and readers share
+// it. The property cells are
 // read lock-free from the immutable adjacency entry. All exported methods here
 // are safe for concurrent use.
 //
@@ -93,8 +98,11 @@ type edgeHandleLabelShard struct {
 	// timestamp (rmp #2291). Keyed by (pair, handle) rather than by pair, so a
 	// write copies ONE instance's small bag instead of the whole pair's inner
 	// map — O(1) against O(parallel edges) per write.
-	v  sideVersions[edgeHandleKey, labelBag]
-	mu sync.Mutex
+	v sideVersions[edgeHandleKey, labelBag]
+	// mu guards m and v. Every writer takes it exclusively; the pure as-of
+	// readers take it shared, so concurrent CSR column builders resolving
+	// edge types do not queue behind one another on a shard (rmp #3292).
+	mu sync.RWMutex
 }
 
 // edgeHandleLabelShardFor selects the responsible label shard for k.
@@ -147,15 +155,26 @@ func (g *Graph[N, W]) edgeHandleLabelForWrite(srcID, dstID graph.NodeID, handle 
 	if handle == 0 {
 		return false, false, true
 	}
-	k := edgeKey{src: srcID, dst: dstID}
-	sh := g.edgeHandleLabelShardFor(k)
-	sh.mu.Lock()
-	defer sh.mu.Unlock()
-	if head := sh.v.headStamp(edgeHandleKey{pair: k, handle: handle}); tx.conflicts(head) {
-		_ = tx.conflictErr(mvcc.StoreEdgeTypesHandle, head)
-		return false, false, false
+	var bag labelBag
+	var rec bool
+	if g.handleTypesInMap() { // else no record and no version: nothing to test
+		k := edgeKey{src: srcID, dst: dstID}
+		sh := g.edgeHandleLabelShardFor(k)
+		sh.mu.Lock()
+		if head := sh.v.headStamp(edgeHandleKey{pair: k, handle: handle}); tx.conflicts(head) {
+			_ = tx.conflictErr(mvcc.StoreEdgeTypesHandle, head)
+			sh.mu.Unlock()
+			return false, false, false
+		}
+		bag, rec = g.handleLabelBagAsOf(sh, k, handle, nil)
+		sh.mu.Unlock()
 	}
-	bag, rec := g.handleLabelBagAsOf(sh, k, handle, nil)
+	// The slot's own instance type (rmp #3305), read from the stored entry:
+	// every caller has claimed srcID's adjacency first, so no other
+	// transaction's uncommitted cell can be in it.
+	if il, inSlot := g.slotInstanceAsOf(srcID, dstID, handle, nil); inSlot {
+		return il == lid || bag.has(lid), true, true
+	}
 	if !rec {
 		return false, false, true
 	}
@@ -170,10 +189,24 @@ func (g *Graph[N, W]) edgeHandleHasLabelAsOf(srcID, dstID graph.NodeID, handle u
 	if handle == 0 {
 		return false, false
 	}
+	il, inSlot := g.slotInstanceAsOf(srcID, dstID, handle, snap)
+	if inSlot && il == lid {
+		return true, true
+	}
+	has, known = g.handleMapHasLabelAsOf(srcID, dstID, handle, lid, snap)
+	return has, known || inSlot
+}
+
+// handleMapHasLabelAsOf is [Graph.edgeHandleHasLabelAsOf] for the per-handle
+// map alone, for a caller that has read the slot's cell already.
+func (g *Graph[N, W]) handleMapHasLabelAsOf(srcID, dstID graph.NodeID, handle uint64, lid LabelID, snap *Snapshot) (has, known bool) {
+	if handle == 0 || !g.handleTypesInMap() {
+		return false, false
+	}
 	k := edgeKey{src: srcID, dst: dstID}
 	sh := g.edgeHandleLabelShardFor(k)
-	sh.mu.Lock()
-	defer sh.mu.Unlock()
+	sh.mu.RLock()
+	defer sh.mu.RUnlock()
 	bag, ok := g.handleLabelBagAsOf(sh, k, handle, snap)
 	if !ok {
 		return false, false
@@ -195,7 +228,7 @@ func (g *Graph[N, W]) edgeHandleHasLabelAsOf(srcID, dstID graph.NodeID, handle u
 // testing the result for emptiness — resolves every id to a name and allocates a
 // []string per slot, which a per-slot classification sweep over a whole graph
 // cannot pay. This allocates nothing and takes one map lookup under the pair's
-// shard lock. It also needs no Mapper round-trip, taking NodeIDs directly.
+// shard read lock. It also needs no Mapper round-trip, taking NodeIDs directly.
 //
 // HasEdgeHandleLabelRecordByID is safe for concurrent use.
 //
@@ -218,10 +251,16 @@ func (g *Graph[N, W]) HasEdgeHandleLabelRecordByIDAsOf(srcID, dstID graph.NodeID
 	if handle == 0 {
 		return false
 	}
+	if _, inSlot := g.slotInstanceAsOf(srcID, dstID, handle, snap); inSlot {
+		return true
+	}
+	if !g.handleTypesInMap() {
+		return false
+	}
 	k := edgeKey{src: srcID, dst: dstID}
 	sh := g.edgeHandleLabelShardFor(k)
-	sh.mu.Lock()
-	defer sh.mu.Unlock()
+	sh.mu.RLock()
+	defer sh.mu.RUnlock()
 	_, ok := g.handleLabelBagAsOf(sh, k, handle, snap)
 	return ok
 }
@@ -277,63 +316,25 @@ func (g *Graph[N, W]) setEdgeLabelByHandleInfo(src, dst N, handle uint64, name s
 // replay primitive ([Graph.replayEdgeLabelByHandle]), which must keep accepting
 // a frame for a handle no slot carries, as the build that wrote the frame did.
 func (g *Graph[N, W]) setEdgeLabelByHandleRaw(srcID, dstID graph.NodeID, handle uint64, name string, tx *writeCtx) error {
+	return g.setEdgeLabelByHandleMode(srcID, dstID, handle, name, false, tx)
+}
+
+// setEdgeLabelByHandleMode records name for handle on the directed pair (srcID,
+// dstID) inside tx, in the slot's cell or the per-handle map
+// ([Graph.setHandleTypeRaw]; force is the replay and restore form). It moves
+// [Graph.TopoGeneration] only once the write is fully published, and only when
+// the type set changed: the derived edge-label set is inside its scope
+// (rmp #2255), and rmp #2151 established that the epoch must move after the
+// write it announces. Re-asserting a recorded type — every MERGE that binds an
+// existing relationship (cypher/exec/merge_relationship.go) — must not bump it,
+// or the forward/reverse CSR pair cache would be rebuilt for nothing.
+func (g *Graph[N, W]) setEdgeLabelByHandleMode(srcID, dstID graph.NodeID, handle uint64, name string, force bool, tx *writeCtx) error {
 	if handle == 0 {
 		return nil
 	}
-	lid := g.reg.intern(name)
-	k := edgeKey{src: srcID, dst: dstID}
-	sh := g.edgeHandleLabelShardFor(k)
-	// changed is read by the FIRST-registered defer, which therefore runs LAST —
-	// after sh.mu.Unlock below. That ordering is deliberate: the derived
-	// edge-label set is inside [Graph.TopoGeneration]'s scope (rmp #2255), and
-	// rmp #2151/fafc50c7 established that the epoch must move only once the write
-	// it announces is fully published, so a reader sampling the new epoch cannot
-	// miss it.
-	changed := false
-	defer func() {
-		if changed {
-			g.topoGeneration.Add(1)
-		}
-	}()
-	sh.mu.Lock()
-	defer sh.mu.Unlock()
-	if sh.m == nil {
-		sh.m = make(map[edgeKey]instMap[uint64, labelBag])
+	if g.setHandleTypeRaw(srcID, dstID, handle, g.reg.intern(name), force, tx) {
+		g.topoGeneration.Add(1)
 	}
-	// Both the instMap and the labelBag inside it are stored BY VALUE: mutate
-	// local copies and write both back under the shard lock. Each write-back is
-	// load-bearing — add may grow or promote the bag, and set may grow or
-	// promote the instMap.
-	// EVERY write tests the record's head before the presence guard: a peer's
-	// uncommitted add makes the type look present, and returning then would lose
-	// this write to the peer's rollback (rmp #2947) — a direct write's and a
-	// durable store commit's alike, whose no-op is left out of the WAL (ACID
-	// audit round 6, finding C1).
-	if tx != nil {
-		if head := sh.v.headStamp(edgeHandleKey{pair: k, handle: handle}); tx.conflicts(head) {
-			_ = tx.conflictErr(mvcc.StoreEdgeTypesHandle, head)
-			return nil
-		}
-	}
-	im := sh.m[k]
-	bag, _ := im.get(handle)
-	if bag.has(lid) {
-		// Already recorded for this handle. Re-asserting it must NOT bump the
-		// epoch: the MERGE MATCH branch (cypher/exec/merge_relationship.go) calls
-		// through here for every MERGE that binds an existing relationship, and a
-		// spurious bump would invalidate the forward/reverse CSR pair cache and
-		// force an O(V+E) rebuild for a mutation that changed nothing.
-		return nil
-	}
-	if !g.pushHandleLabelVersion(sh, k, handle, tx) {
-		// Refused: the conflict is recorded on tx and this write must not land,
-		// so the epoch must not move either.
-		return nil
-	}
-	bag.add(lid)
-	im.set(handle, bag)
-	sh.m[k] = im
-	changed = true
 	return nil
 }
 
@@ -691,8 +692,9 @@ func (g *Graph[N, W]) delEdgePropertyByHandleInfo(src, dst N, handle uint64, key
 // It runs as a single-operation transaction (rmp #2947): it refuses with an
 // error wrapping [ErrDirectWriteConflict], and changes nothing, while another
 // transaction holds an uncommitted write on the instance's per-handle types or,
-// when the relationship carries a property, on src's adjacency entry. The
-// refusal is retryable. See [ErrDirectWriteConflict].
+// when the relationship carries a property or a type in its slot's label cell
+// (rmp #3305), on src's adjacency entry. The refusal is retryable. See
+// [ErrDirectWriteConflict].
 //
 // The error return is a breaking change: RemoveEdgeInstanceByHandle used to
 // return nothing.
@@ -720,7 +722,7 @@ func (g *Graph[N, W]) removeEdgeInstanceByHandleInfo(src, dst N, handle uint64, 
 	if err := g.requireEdgeSlot(srcID, dstID, handle, tx); err != nil {
 		return err
 	}
-	g.removeEdgeInstanceByHandleRaw(srcID, dstID, handle, tx)
+	g.removeEdgeInstanceByHandleRaw(srcID, dstID, handle, false, tx)
 	return nil
 }
 
@@ -731,11 +733,19 @@ func (g *Graph[N, W]) removeEdgeInstanceByHandleInfo(src, dst N, handle uint64, 
 // ([Graph.removeArcInfo], which has located it) and the WAL replay
 // ([Graph.replayRemoveEdgeInstanceByHandle]), which must keep the behaviour of
 // the build that wrote the frame.
-func (g *Graph[N, W]) removeEdgeInstanceByHandleRaw(srcID, dstID graph.NodeID, handle uint64, tx *writeCtx) {
+func (g *Graph[N, W]) removeEdgeInstanceByHandleRaw(srcID, dstID graph.NodeID, handle uint64, slotGoes bool, tx *writeCtx) {
 	if handle == 0 {
 		return
 	}
 	g.dropHandleLabelRecord(edgeKey{src: srcID, dst: dstID}, handle, tx)
+	if tx.doomed() || slotGoes {
+		// A slot being removed takes its cell and its properties with it.
+		return
+	}
+	// The instance type held in the slot's cell (rmp #3305).
+	if g.clearSlotInstance(srcID, dstID, handle, tx) {
+		g.topoGeneration.Add(1)
+	}
 	if tx.doomed() {
 		return
 	}

@@ -456,6 +456,12 @@ func evalExpr(e ast.Expression, row RowContext, st *evalCallState, params map[st
 			return v, nil
 		}
 		return Null, nil // unbound variable → NULL per openCypher semantics
+	case *slotVar:
+		// A variable bound to its slot once per plan (rmp #3348, bind.go).
+		if v, ok := n.lookup(row); ok {
+			return v, nil
+		}
+		return Null, nil
 
 	case *ast.Parameter:
 		if params != nil {
@@ -858,6 +864,27 @@ func evalBinaryOp(n *ast.BinaryOp, row RowContext, st *evalCallState, params map
 		return eval3VLOR(n, row, st, params, reg)
 	}
 
+	// `n.prop < <date>` on a lazily-resolved node compares the stored Date's
+	// day count without boxing it (rmp #3330); see evalDatePropertyOrdering.
+	switch n.Operator {
+	case "<", "<=", ">", ">=":
+		if v, handled, err := evalDatePropertyOrdering(n, row, st, params, reg); handled || err != nil {
+			return v, err
+		}
+	}
+
+	// `<date> ± <folded duration call>` — Q076's `firstSeen + duration({months:
+	// 12})` — is a pure function of the two values, so the last result is reused
+	// while they repeat (rmp #3330); see evalDateOffset.
+	switch n.Operator {
+	case "+", "-":
+		if fi, ok := n.Right.(*ast.FunctionInvocation); ok {
+			if host, ok := reg.(callSiteHost); ok {
+				return evalDateOffset(n, fi, host, row, st, params, reg)
+			}
+		}
+	}
+
 	// A COUNT { … } compared against an integer literal never needs the exact
 	// count — only enough of it to decide the comparison. When the wired
 	// SubqueryEvaluator can stop early, give it the ceiling (#2232). See
@@ -907,6 +934,10 @@ func evalBinaryOp(n *ast.BinaryOp, row RowContext, st *evalCallState, params map
 	case "^":
 		return evalArith(st, "^", left, right)
 
+	// ── GQL concatenation ─────────────────────────────────────────────────────
+	case "||":
+		return evalConcat(st, left, right)
+
 	// ── String operators ──────────────────────────────────────────────────────
 	case "CONTAINS":
 		return evalStringOp("CONTAINS", left, right)
@@ -928,6 +959,158 @@ func evalBinaryOp(n *ast.BinaryOp, row RowContext, st *evalCallState, params map
 	default:
 		return nil, &EvalError{Msg: fmt.Sprintf("unsupported binary operator %q", n.Operator)}
 	}
+}
+
+// evalDateOffset evaluates `left op right` for op "+" or "-" when right is a
+// function call and the registry hosts the statement's call sites. It evaluates
+// the operands in the generic order and, when left is a [DateValue], right a
+// [DurationValue] and right's call site is folded (its value is fixed for the
+// statement), reuses the result memoised on that site while left and right
+// equal the memoised operands; any other operands take [evalArith] unchanged.
+//
+// This is the row-invariant hoisting of rmp #3330 in the only form the
+// evaluator can prove without the planner: the result is a pure function of
+// two values compared exactly (Date ± Duration reads no clock and no row), so
+// reusing it for equal operands is indistinguishable from recomputing it. A
+// filter `c.d < firstSeen + duration({months: 12})` under a per-outer-row
+// argument then shifts the date once per distinct firstSeen, not once per inner
+// row. The memo is one atomic pointer per site, so concurrent evaluation of one
+// statement is safe; a miss replaces it, so the memo is bounded at one entry.
+func evalDateOffset(n *ast.BinaryOp, fi *ast.FunctionInvocation, host callSiteHost, row RowContext, st *evalCallState, params map[string]Value, reg FunctionRegistry) (Value, error) {
+	left, err := evalExpr(n.Left, row, st, params, reg)
+	if err != nil {
+		return nil, err
+	}
+	right, err := evalExpr(fi, row, st, params, reg)
+	if err != nil {
+		return nil, err
+	}
+	ld, lok := left.(DateValue)
+	rd, rok := right.(DurationValue)
+	if !lok || !rok {
+		return evalArith(st, n.Operator, left, right)
+	}
+	site := resolveCallSite(host, fi, reg)
+	if site == nil || !site.fold || site.noFold.Load() {
+		return evalArith(st, n.Operator, left, right)
+	}
+	if m := site.offset.Load(); m != nil && m.left == ld && m.right == rd && m.op == n.Operator {
+		return m.result, nil
+	}
+	v, err := evalArith(st, n.Operator, left, right)
+	if err != nil {
+		return nil, err
+	}
+	site.offset.Store(&dateOffsetMemo{left: ld, right: rd, result: v, op: n.Operator})
+	return v, nil
+}
+
+// nodeDateReader is the optional [NodeResolver] capability behind
+// [evalDatePropertyOrdering]: it reads a node property and, when it holds a
+// Date, returns the Date's day count since 1970-01-01 without boxing a [Value].
+// present is false when the node does not carry key; isDate is false when it
+// carries a value of another kind, which the caller then reads with
+// [NodeResolver.NodeProperty].
+//
+// The interface is unexported on purpose, as [callSiteHost] is: it is an
+// internal contract between this package and the engine's resolver, not an
+// extension point. Implementations must read at the same instant, and with the
+// same visibility, as their NodeProperty.
+type nodeDateReader interface {
+	NodeDateProperty(id uint64, key string) (days int64, isDate, present bool)
+}
+
+// evalDatePropertyOrdering answers `v.key op right` for an ordering operator
+// when v is a [*LazyNodeValue] whose resolver implements [nodeDateReader] and
+// right evaluates to a [DateValue]: a stored Date is compared by day count, so
+// the property is neither boxed by the storage read nor converted to a
+// DateValue (rmp #3330). handled is false when the shape does not apply; the
+// caller then evaluates the comparison generically.
+//
+// The verdict is the generic one. Two Dates order as their day counts order,
+// which is the (year, month, day) order [compareValues] applies; a missing
+// property is NULL, and NULL compared with a Date is NULL; a stored value of
+// any other kind takes the generic [evalOrdering] with the boxed read. The
+// operands are evaluated in the generic order — the receiver, the property
+// read (which cannot fail on a lazy node), then right — so an error from
+// right surfaces exactly as before. The receiver must be a variable, so that
+// reading it again on the fallback path observes the same value.
+func evalDatePropertyOrdering(n *ast.BinaryOp, row RowContext, st *evalCallState, params map[string]Value, reg FunctionRegistry) (v Value, handled bool, err error) {
+	p, ok := n.Left.(*ast.Property)
+	if !ok {
+		return nil, false, nil
+	}
+	recv, isVar := varValue(p.Receiver, row)
+	if !isVar {
+		return nil, false, nil
+	}
+	lz, ok := recv.(*LazyNodeValue)
+	if !ok || lz.res == nil {
+		return nil, false, nil
+	}
+	dr, ok := lz.res.(nodeDateReader)
+	if !ok {
+		return nil, false, nil
+	}
+	right, err := evalExpr(n.Right, row, st, params, reg)
+	if err != nil {
+		return nil, true, err
+	}
+	if rd, isDate := right.(DateValue); isDate && canonicalDate(rd) {
+		days, stored, present := dr.NodeDateProperty(lz.id, p.Key)
+		if !present {
+			return Null, true, nil
+		}
+		if stored {
+			c := cmpInt64(days, epochDays(rd))
+			switch n.Operator {
+			case "<":
+				return BoolValue(c < 0), true, nil
+			case "<=":
+				return BoolValue(c <= 0), true, nil
+			case ">":
+				return BoolValue(c > 0), true, nil
+			default: // ">="
+				return BoolValue(c >= 0), true, nil
+			}
+		}
+	}
+	v, err = evalOrdering(n.Operator, lz.Property(p.Key), right)
+	return v, true, err
+}
+
+// canonicalDate reports whether d names a real calendar day: month 1–12 and
+// day 1–(days in that month). Every constructor of a DateValue yields one; the
+// check guards the day-count comparison, which agrees with the generic
+// (year, month, day) order only on canonical dates.
+func canonicalDate(d DateValue) bool {
+	if d.Month < 1 || d.Month > 12 || d.Day < 1 {
+		return false
+	}
+	maxDay := [13]int{0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31}[d.Month]
+	if d.Month == 2 && d.Year%4 == 0 && (d.Year%100 != 0 || d.Year%400 == 0) {
+		maxDay = 29
+	}
+	return d.Day <= maxDay
+}
+
+// epochDays returns the proleptic-Gregorian day count of d since 1970-01-01
+// (H. Hinnant's days_from_civil). d must be [canonicalDate].
+func epochDays(d DateValue) int64 {
+	y := int64(d.Year)
+	if d.Month <= 2 {
+		y--
+	}
+	era := y
+	if era < 0 {
+		era -= 399
+	}
+	era /= 400
+	yoe := y - era*400
+	mp := int64((d.Month + 9) % 12)
+	doy := (153*mp+2)/5 + int64(d.Day) - 1
+	doe := yoe*365 + yoe/4 - yoe/100 + doy
+	return era*146097 + doe - 719468
 }
 
 // logicalOperandError reports the InvalidArgumentType error to raise when v is
@@ -1204,19 +1387,11 @@ func evalArith(st *evalCallState, op string, left, right Value) (Value, error) {
 	if IsNull(left) || IsNull(right) {
 		return Null, nil
 	}
-	// String concatenation: "+" between strings.
 	if op == "+" {
+		// String concatenation: "+" between strings.
 		if ls, lok := left.(StringValue); lok {
 			if rs, rok := right.(StringValue); rok {
-				// Charge the bytes the concatenation is about to materialise
-				// against the per-evaluation byte budget BEFORE allocating, so a
-				// doubling accumulator (reduce(s='x', … | s + s)) is rejected
-				// with a typed [EvalError] rather than growing one string to
-				// gigabytes from O(1) query text (#1482).
-				if err := chargeStringGrowth(st, int64(len(ls))+int64(len(rs))); err != nil {
-					return nil, err
-				}
-				return StringValue(string(ls) + string(rs)), nil
+				return concatStrings(st, ls, rs)
 			}
 		}
 		// List concatenation and list+element / element+list append.
@@ -1227,14 +1402,7 @@ func evalArith(st *evalCallState, op string, left, right Value) (Value, error) {
 		// fails fast instead of attempting an oversized allocation (#1475).
 		if ll, lok := left.(ListValue); lok {
 			if rl, rok := right.(ListValue); rok {
-				// list + list
-				if err := chargeListGrowth(st, int64(len(ll))+int64(len(rl))); err != nil {
-					return nil, err
-				}
-				result := make(ListValue, len(ll)+len(rl))
-				copy(result, ll)
-				copy(result[len(ll):], rl)
-				return result, nil
+				return concatLists(st, ll, rl)
 			}
 			// list + element: wrap right in a single-element list and append.
 			if err := chargeListGrowth(st, int64(len(ll))+1); err != nil {
@@ -1255,11 +1423,31 @@ func evalArith(st *evalCallState, op string, left, right Value) (Value, error) {
 			copy(result[1:], rl)
 			return result, nil
 		}
+		// STRING + non-STRING scalar (rmp #3365, GitHub #32): the other operand
+		// is converted with the toString() rules and concatenated in operand
+		// order, as Neo4j Cypher 5/25 does (*String concatenation operators*):
+		// 't' + 1 → 't1', 1.5 + 't' → '1.5t', 'd' + date('2024-01-02') →
+		// 'd2024-01-02'. A kind toString() does not accept (map, node,
+		// relationship, path, point) yields null.
+		if ls, lok := left.(StringValue); lok {
+			rs, ok := ToStringValue(right)
+			if !ok {
+				return Null, nil
+			}
+			return concatStrings(st, ls, rs)
+		}
+		if rs, rok := right.(StringValue); rok {
+			ls, ok := ToStringValue(left)
+			if !ok {
+				return Null, nil
+			}
+			return concatStrings(st, ls, rs)
+		}
 	}
 	// Temporal arithmetic (Date/DateTime/Time/Duration/...): dispatched
 	// before numeric promotion to keep typed combinations precise.
-	if v, ok := evalTemporalArith(op, left, right); ok {
-		return v, nil
+	if v, ok, err := evalTemporalArith(op, left, right); ok {
+		return v, err
 	}
 	left, right = promoteNumeric(left, right)
 	switch lv := left.(type) {
@@ -1279,37 +1467,91 @@ func evalArith(st *evalCallState, op string, left, right Value) (Value, error) {
 	return Null, nil
 }
 
+// concatStrings returns l followed by r. It charges the bytes the result is
+// about to materialise against the per-evaluation byte budget BEFORE
+// allocating, so a doubling accumulator (reduce(s='x', … | s + s)) is rejected
+// with a typed [EvalError] rather than growing one string to gigabytes from
+// O(1) query text (#1482). "+" and "||" share it, so both fail identically.
+func concatStrings(st *evalCallState, l, r StringValue) (Value, error) {
+	if err := chargeStringGrowth(st, int64(len(l))+int64(len(r))); err != nil {
+		return nil, err
+	}
+	return l + r, nil
+}
+
+// concatLists returns the elements of l followed by those of r in a new list.
+// It charges the elements it is about to materialise against the
+// per-evaluation budget BEFORE make(), so an over-budget concatenation fails
+// fast instead of attempting an oversized allocation (#1475). "+" and "||"
+// share it, so both fail identically.
+func concatLists(st *evalCallState, l, r ListValue) (Value, error) {
+	if err := chargeListGrowth(st, int64(len(l))+int64(len(r))); err != nil {
+		return nil, err
+	}
+	result := make(ListValue, len(l)+len(r))
+	copy(result, l)
+	copy(result[len(l):], r)
+	return result, nil
+}
+
+// evalConcat evaluates the GQL concatenation operator `left || right`
+// (rmp #3368, GitHub #35; ISO/IEC 39075:2024 GQL §20.23, Neo4j Cypher 5/25).
+// A null operand yields null; two STRINGs concatenate; two LISTs concatenate.
+// Unlike "+", "||" converts nothing: any other operand pair — 't' || 1,
+// 't' || [1], [1] || 't' — is a typed "InvalidArgumentType:" [EvalError],
+// which the Bolt server reports as Neo.ClientError.Statement.TypeError.
+func evalConcat(st *evalCallState, left, right Value) (Value, error) {
+	if IsNull(left) || IsNull(right) {
+		return Null, nil
+	}
+	switch l := left.(type) {
+	case StringValue:
+		if r, ok := right.(StringValue); ok {
+			return concatStrings(st, l, r)
+		}
+	case ListValue:
+		if r, ok := right.(ListValue); ok {
+			return concatLists(st, l, r)
+		}
+	}
+	return nil, &EvalError{Msg: fmt.Sprintf(
+		"InvalidArgumentType: operator \"||\" expects two Strings or two Lists, got %s and %s",
+		left.Kind(), right.Kind())}
+}
+
 // evalTemporalArith handles temporal × temporal and temporal × number
 // arithmetic dispatched from [evalArith]. It returns (value, true) when at
 // least one operand is a temporal kind and the operation has a defined
-// outcome; otherwise (Null, false) leaves dispatch to the numeric path.
+// outcome; otherwise (Null, false) leaves dispatch to the numeric path. The
+// error is an ArithmeticOverflow when temporal ± duration leaves the supported
+// range.
 //
 // One branch per (kind, op) pair; splitting hides the pattern.
-func evalTemporalArith(op string, left, right Value) (Value, bool) {
+func evalTemporalArith(op string, left, right Value) (Value, bool, error) {
 	// Duration ± Duration, Duration * scalar, Duration / scalar.
 	if ld, lok := left.(DurationValue); lok {
 		if rd, rok := right.(DurationValue); rok {
 			switch op {
 			case "+":
-				return AddDurations(ld, rd), true
+				return AddDurations(ld, rd), true, nil
 			case "-":
-				return SubDurations(ld, rd), true
+				return SubDurations(ld, rd), true, nil
 			}
 		}
 		if op == "*" {
 			if ri, ok := right.(IntegerValue); ok {
-				return MulDuration(ld, int64(ri)), true
+				return MulDuration(ld, int64(ri)), true, nil
 			}
 			if rf, ok := right.(FloatValue); ok {
-				return MulDurationFloat(ld, float64(rf)), true
+				return MulDurationFloat(ld, float64(rf)), true, nil
 			}
 		}
 		if op == "/" {
 			if ri, ok := right.(IntegerValue); ok {
-				return DivDurationFloat(ld, float64(int64(ri))), true
+				return DivDurationFloat(ld, float64(int64(ri))), true, nil
 			}
 			if rf, ok := right.(FloatValue); ok {
-				return DivDurationFloat(ld, float64(rf)), true
+				return DivDurationFloat(ld, float64(rf)), true, nil
 			}
 		}
 	}
@@ -1317,66 +1559,23 @@ func evalTemporalArith(op string, left, right Value) (Value, bool) {
 	if op == "*" {
 		if rd, ok := right.(DurationValue); ok {
 			if li, ok2 := left.(IntegerValue); ok2 {
-				return MulDuration(rd, int64(li)), true
+				return MulDuration(rd, int64(li)), true, nil
 			}
 			if lf, ok2 := left.(FloatValue); ok2 {
-				return MulDurationFloat(rd, float64(lf)), true
+				return MulDurationFloat(rd, float64(lf)), true, nil
 			}
 		}
 	}
 	// Temporal ± Duration → Temporal.
-	if rd, rok := right.(DurationValue); rok {
-		switch lv := left.(type) {
-		case DateValue:
-			if op == "+" {
-				return AddDurationToDate(lv, rd), true
-			}
-			if op == "-" {
-				return SubDurationFromDate(lv, rd), true
-			}
-		case LocalDateTimeValue:
-			if op == "+" {
-				return AddDurationToLocalDateTime(lv, rd), true
-			}
-			if op == "-" {
-				return SubDurationFromLocalDateTime(lv, rd), true
-			}
-		case DateTimeValue:
-			if op == "+" {
-				return AddDurationToDateTime(lv, rd), true
-			}
-			if op == "-" {
-				return SubDurationFromDateTime(lv, rd), true
-			}
-		case LocalTimeValue:
-			if op == "+" {
-				return AddDurationToLocalTime(lv, rd), true
-			}
-			if op == "-" {
-				return SubDurationFromLocalTime(lv, rd), true
-			}
-		case TimeValue:
-			if op == "+" {
-				return AddDurationToTime(lv, rd), true
-			}
-			if op == "-" {
-				return SubDurationFromTime(lv, rd), true
-			}
+	if rd, rok := right.(DurationValue); rok && (op == "+" || op == "-") {
+		if v, ok, err := temporalPlusDuration(left, rd, op == "-"); ok {
+			return v, true, err
 		}
 	}
 	// Duration + Temporal (commutative add only).
 	if ld, lok := left.(DurationValue); lok && op == "+" {
-		switch rv := right.(type) {
-		case DateValue:
-			return AddDurationToDate(rv, ld), true
-		case LocalDateTimeValue:
-			return AddDurationToLocalDateTime(rv, ld), true
-		case DateTimeValue:
-			return AddDurationToDateTime(rv, ld), true
-		case LocalTimeValue:
-			return AddDurationToLocalTime(rv, ld), true
-		case TimeValue:
-			return AddDurationToTime(rv, ld), true
+		if v, ok, err := temporalPlusDuration(right, ld, false); ok {
+			return v, true, err
 		}
 	}
 	// Temporal - Temporal → Duration (same kind only).
@@ -1384,27 +1583,27 @@ func evalTemporalArith(op string, left, right Value) (Value, bool) {
 		switch lv := left.(type) {
 		case DateValue:
 			if rv, ok := right.(DateValue); ok {
-				return SubDates(lv, rv), true
+				return SubDates(lv, rv), true, nil
 			}
 		case LocalDateTimeValue:
 			if rv, ok := right.(LocalDateTimeValue); ok {
-				return SubLocalDateTimes(lv, rv), true
+				return SubLocalDateTimes(lv, rv), true, nil
 			}
 		case DateTimeValue:
 			if rv, ok := right.(DateTimeValue); ok {
-				return SubDateTimes(lv, rv), true
+				return SubDateTimes(lv, rv), true, nil
 			}
 		case LocalTimeValue:
 			if rv, ok := right.(LocalTimeValue); ok {
-				return SubLocalTimes(lv, rv), true
+				return SubLocalTimes(lv, rv), true, nil
 			}
 		case TimeValue:
 			if rv, ok := right.(TimeValue); ok {
-				return SubTimes(lv, rv), true
+				return SubTimes(lv, rv), true, nil
 			}
 		}
 	}
-	return Null, false
+	return Null, false, nil
 }
 
 func evalIntArith(op string, a, b int64) (Value, error) {
@@ -1787,16 +1986,17 @@ func evalFunction(n *ast.FunctionInvocation, row RowContext, st *evalCallState, 
 		result, err = memo.v, memo.err
 	} else {
 		args := make([]Value, len(n.Args))
+		structural := structuralListFunction(name)
 		for i, arg := range n.Args {
 			v, aerr := evalExpr(arg, row, st, params, reg)
 			if aerr != nil {
 				return nil, aerr
 			}
-			args[i] = v
+			args[i] = resolveFunctionArg(v, structural)
 		}
 		result, err = fn(args)
 		if fold {
-			if foldableArgs(args) {
+			if foldableArgs(args, mapArgFoldable(site.name)) {
 				site.value.CompareAndSwap(nil, &foldedCall{v: result, err: err})
 			} else {
 				site.noFold.Store(true)
@@ -1826,6 +2026,33 @@ func evalFunction(n *ast.FunctionInvocation, row RowContext, st *evalCallState, 
 	return result, nil
 }
 
+// structuralListFunction reports whether the built-in function name reads a
+// list argument only as a sequence — its length, or which elements it returns —
+// and never inspects an element. Such a function may receive a list holding
+// detached lazy nodes as it is (rmp #3339): an element it returns is observed,
+// and resolved, by whatever consumes it.
+func structuralListFunction(name string) bool {
+	switch name {
+	case "size", "head", "last", "tail", "reverse":
+		return true
+	}
+	return false
+}
+
+// resolveFunctionArg prepares the value v of a function argument (rmp #3339): a
+// function observes its arguments whole, so every detached lazy node v holds is
+// replaced by the node it stands for — except inside the list argument of a
+// structural list function, which reads no element. A bare lazy node is always
+// replaced, so every function sees a node argument as a [NodeValue].
+func resolveFunctionArg(v Value, structural bool) Value {
+	if structural {
+		if _, isList := v.(ListValue); isList {
+			return v
+		}
+	}
+	return ResolveLazyNodes(v)
+}
+
 // evalQuantifier handles all(x IN list WHERE pred), any(...), none(...), single(...).
 // It evaluates the source list and counts how many elements satisfy the predicate.
 //
@@ -1840,7 +2067,7 @@ func evalQuantifier(name string, lc *ast.ListComprehension, row RowContext, st *
 	}
 	list, ok := src.(ListValue)
 	if !ok {
-		return Null, nil
+		return nil, nonListSourceError(name+"()", src)
 	}
 
 	counts, err := countQuantifierMatches(lc, list, row, st, params, reg)
@@ -1966,7 +2193,7 @@ func evalReduceExpr(n *ast.ReduceExpr, row RowContext, st *evalCallState, params
 	}
 	list, ok := src.(ListValue)
 	if !ok {
-		return acc, nil
+		return nil, nonListSourceError("reduce()", src)
 	}
 	// ctx comes from the evaluation state; on the bare Eval path it is
 	// context.Background() and the per-stride cancellation check never fires.
@@ -2018,7 +2245,7 @@ func evalReduce(initExpr ast.Expression, lc *ast.ListComprehension, row RowConte
 	}
 	list, ok := src.(ListValue)
 	if !ok {
-		return acc, nil
+		return nil, nonListSourceError("reduce()", src)
 	}
 	if lc.Projection == nil {
 		return acc, nil
@@ -2038,8 +2265,8 @@ func evalReduce(initExpr ast.Expression, lc *ast.ListComprehension, row RowConte
 	// reduction: the loop variable iterates over the list and the accumulator
 	// is accessible as an outer variable in the row.
 	accVarName := "_acc"
-	if v, ok := initExpr.(*ast.Variable); ok {
-		accVarName = v.Name
+	if name, ok := varName(initExpr); ok {
+		accVarName = name
 	}
 
 	// ctx comes from the evaluation state; on the bare Eval path it is

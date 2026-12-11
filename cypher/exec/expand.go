@@ -274,6 +274,10 @@ type Expand struct {
 	// already occupies and EVERY existing offset is byte-identical to HEAD's
 	// (verified: dstAdmit 560, dir 552, slotsRejected 496, size 576).
 	cPendInv bool
+	// edgeUnread is [ExpandConfig.EdgeIDUnread] (rmp #3334). It lands in the
+	// free byte after cPendInv, in the word dstGated already occupies, so no
+	// existing offset moves.
+	edgeUnread bool
 
 	// live is the per-source forward-run state (rmp #2883), allocated on the first
 	// Init that serves live runs and kept across re-Inits so its buffers are
@@ -285,7 +289,94 @@ type Expand struct {
 	// pull receives every child Next call of this operator (see nextRow), so the
 	// per-row pull does not heap-allocate its receiver.
 	pull Row
+
+	// ─────────────────────────────────────────────────────────────────────────
+	// Typed traversal and per-row boxing (rmp #3332, #3334), APPENDED for the
+	// reason the block above gives: no existing offset moves.
+	// ─────────────────────────────────────────────────────────────────────────
+
+	// fwdSel and revSel are the current source's TYPED SELECTIONS: the run
+	// offsets, relative to fwdSelBase / revSelBase, of the arcs whose type the
+	// pattern accepts, in the order the full scan visits them (rmp #3332). nil
+	// means the cursor walks positions directly, which is the shape of every
+	// untyped hop and of every source the type index does not serve. When
+	// non-nil, fwdStart/fwdEnd (revStart/revEnd) index the selection.
+	fwdSel     []uint32
+	revSel     []uint32
+	fwdSelBase uint64
+	revSelBase uint64
+	// srcVal is the current source id, boxed on the input row's first emission
+	// and nil until then (rmp #3334), so a source with d emitted arcs boxes its id
+	// once instead of d times, and a source with none boxes nothing.
+	srcVal expr.Value
+	// typed is the type-index state, nil unless [Expand.WithRelTypeIndexSource]
+	// configured a source.
+	typed *expandTyped
+
+	// ─────────────────────────────────────────────────────────────────────────
+	// Row-mode per-row costs (rmp #3347), APPENDED for the reason the blocks
+	// above give: no existing offset moves.
+	// ─────────────────────────────────────────────────────────────────────────
+
+	// box batch-boxes the source, relationship and destination ids the row path
+	// emits, so a run of emitted rows costs one cell-array allocation per
+	// idBoxMaxBatch ids instead of one per boxed id ([idBoxer], rmp #2211). The
+	// values are bit-for-bit the plain conversion's. It persists across re-Init,
+	// so an Expand driven once per outer row under Apply keeps filling its batch.
+	box idBoxer
+	// relIDs holds the current input row's cyphermorphism cells as raw ids when
+	// every one of them is an [expr.IntegerValue], so the per-slot check is a
+	// loop over int64s instead of a type switch per sibling column. relIDsState
+	// says whether relIDs describes the current input row; see
+	// [Expand.passesRelMorphism].
+	relIDs      []int64
+	relIDsState uint8
+	// intoSeeks and intoSeeksRev count this operator's forward and reverse
+	// expand-into seeks since its last Close, which adds them to the
+	// process-wide [ExpandIntoSeekCount] and [ExpandIntoSeekReverseCount]
+	// ([Expand.flushIntoSeeks]). A seek runs once per input row, so counting it
+	// in the shared atomics directly was a write to one cache line per row from
+	// every concurrent query. uint16 keeps both in the padding after
+	// relIDsState, so Sizeof(Expand) stays 760 (see
+	// TestExpandLayoutUnchangedByStoredDir); a counter that wraps adds 1<<16 to
+	// its atomic at once.
+	intoSeeks    uint16
+	intoSeeksRev uint16
 }
+
+// relIDsState values: the current input row's cyphermorphism cells are not
+// decoded yet, are decoded into relIDs, or hold a value other than a bare id, in
+// which case every slot takes the boxed check [relColHolds].
+const (
+	relIDsUnset uint8 = iota
+	relIDsInts
+	relIDsBoxed
+)
+
+// expandTyped is an [Expand]'s type-index state (rmp #3332).
+type expandTyped struct {
+	src RelTypeIndexSource
+	// idx serves THIS Init, or nil when it scans every slot.
+	idx *RelTypeIndex
+	// accept is the pattern's accepted codes for THIS Init, ascending.
+	accept []uint32
+	// The last resolution, so a re-Init over the same pair and column (once per
+	// outer row under Apply) asks the shared source nothing.
+	lastFwdVerts               *uint64
+	lastFwdEdges, lastRevEdges *graph.NodeID
+	lastFwdLen, lastRevLen     int
+	lastCol                    *RelTypeColumn
+	lastIdx                    *RelTypeIndex
+	lastValid                  bool
+	// Merge buffers for a multi-type selection, one pair per direction because an
+	// undirected hop holds both selections at once.
+	fwdBuf, fwdTmp, revBuf, revTmp []uint32
+}
+
+// typedMinRun is the run length at and below which a source is scanned slot by
+// slot even when a type index serves the hop: two binary searches over a run
+// this short cost about what reading it does.
+const typedMinRun = 8
 
 // ExpandConfig carries the optional configuration for [NewExpand].
 //
@@ -339,6 +430,12 @@ type ExpandConfig struct {
 	// stale across a projection then lands on a non-Bool and falls back,
 	// instead of reading a node id as a direction.
 	EmitStoredDir bool
+	// EdgeIDUnread declares that nothing above this hop reads its relationship
+	// column — no expression, no cyphermorphism check, no path — so the operator
+	// may emit [expr.Null] there instead of boxing the edge id on every row
+	// (rmp #3334). The planner sets it only when it has proved the column unread;
+	// the columnar path, which boxes nothing, ignores it.
+	EdgeIDUnread bool
 }
 
 // AdjacencySource yields the adjacency a traversal expands over, RESOLVED AT THE
@@ -441,6 +538,7 @@ func NewExpand(input Operator, src AdjacencySource, cfg ExpandConfig) *Expand {
 		relCols:       cfg.RelCols,
 		multiplicity:  cfg.MultiplicityFn,
 		emitStoredDir: cfg.EmitStoredDir,
+		edgeUnread:    cfg.EdgeIDUnread,
 		// Expand-into is off unless the planner opts in via WithExpandInto (#2206).
 		intoCol: -1,
 		// The seek is on by default, so opting into expand-into gets the O(log d)
@@ -465,6 +563,8 @@ func (op *Expand) Init(ctx context.Context) error {
 		op.revEdges = op.rev.EdgesSlice()
 		op.revHandles = op.rev.HandlesSlice()
 	}
+	op.fwdSel, op.revSel = nil, nil
+	op.resolveTypeIndex()
 	op.srcID = -1
 	op.fwdDone = true
 	// RESET THE REVERSE CURSOR AND THE PENDING QUEUE TOO — Init means START OVER,
@@ -506,6 +606,7 @@ func (op *Expand) Init(ctx context.Context) error {
 	op.revBase = 0
 	op.pendingRemaining, op.pendingRow = 0, nil
 	op.inputRow = nil
+	op.relIDsState = relIDsUnset
 	// Derived from the two destination gates, so a caller that configured either
 	// one after construction cannot leave the screen stale.
 	op.refreshDstGated()
@@ -630,7 +731,7 @@ const (
 // cursor needs to skip a filtered edge (caller retries), (_, false) when no
 // forward edge is available and the caller should check reverse edges.
 func (op *Expand) tryFwdEdge(out *Row) (emitted, handled bool) {
-	src, edge, dst, st := op.advanceFwdEdge()
+	_, edge, dst, st := op.advanceFwdEdge()
 	switch st {
 	case edgeNone:
 		return false, false
@@ -642,14 +743,17 @@ func (op *Expand) tryFwdEdge(out *Row) (emitted, handled bool) {
 			op.slotsRejected++
 			return false, true // a destination gate refused this slot — skip
 		}
+		if op.srcVal == nil {
+			op.srcVal = op.box.box(op.srcID)
+		}
 		// The two builders are dispatched HERE rather than behind one helper:
 		// a wrapper is itself too large to inline, so it would turn what the
 		// compiler inlines today into a real call per emitted row — which is
 		// the cost [Expand.buildRow] documents.
 		if op.emitStoredDir {
-			op.buildRowStoredDir(out, src, edge, dst, false) // forward: stored src -> dst
+			op.buildRowStoredDir(out, op.edgeCell(edge), op.box.box(dst), false) // forward: stored src -> dst
 		} else {
-			op.buildRow(out, src, edge, dst)
+			op.buildRow(out, op.edgeCell(edge), op.box.box(dst))
 		}
 		return true, true
 	}
@@ -660,7 +764,7 @@ func (op *Expand) tryFwdEdge(out *Row) (emitted, handled bool) {
 // cursor needs to skip a filtered edge, (_, false) when no reverse edge is
 // available and the caller should pull a new input row.
 func (op *Expand) tryRevEdge(out *Row) (emitted, handled bool) {
-	src, edge, dst, st := op.advanceRevEdge()
+	_, edge, dst, st := op.advanceRevEdge()
 	switch st {
 	case edgeNone:
 		return false, false
@@ -672,10 +776,13 @@ func (op *Expand) tryRevEdge(out *Row) (emitted, handled bool) {
 			op.slotsRejected++
 			return false, true // a destination gate refused this slot — skip
 		}
+		if op.srcVal == nil {
+			op.srcVal = op.box.box(op.srcID)
+		}
 		if op.emitStoredDir {
-			op.buildRowStoredDir(out, src, edge, dst, true) // reverse: stored dst -> src
+			op.buildRowStoredDir(out, op.edgeCell(edge), op.box.box(dst), true) // reverse: stored dst -> src
 		} else {
-			op.buildRow(out, src, edge, dst)
+			op.buildRow(out, op.edgeCell(edge), op.box.box(dst))
 		}
 		return true, true
 	}
@@ -725,20 +832,48 @@ func (op *Expand) refreshDstGated() {
 // dstMatchesInto reports whether dst is the already-bound destination this hop must
 // land on, or true when no destination is bound (intoCol < 0), which is the common case.
 //
-// A row whose intoCol cell is not a resolvable bare NodeID — a NULL, or a boxed
-// entity a projection put there — cannot be compared unboxed, so the filter admits the
-// edge and lets the equality Selection above decide. That keeps the operator's result a
-// SUPERSET of the correct one in every case it cannot decide, which is what makes the
-// filter safe to apply before the Selection rather than instead of it (#2206).
+// The cell is a bare NodeID, or a node a projection boxed into it (`WITH DISTINCT a, b
+// MATCH (a)<--(c)-->(b)`), which is decided on its ID — see [intoCellNodeID] for why
+// that is exactly the equality Selection's verdict (rmp #3318). Any other cell — a
+// NULL, a non-node value — cannot be decided here, so the filter admits the edge and
+// lets the Selection above decide. That keeps the operator's result a SUPERSET of the
+// correct one in every case it cannot decide, which is what makes the filter safe to
+// apply before the Selection rather than instead of it (#2206).
 func (op *Expand) dstMatchesInto(dst int64) bool {
 	if op.intoCol < 0 || op.intoCol >= len(op.inputRow) {
 		return true
 	}
-	want, ok := op.inputRow[op.intoCol].(expr.IntegerValue)
-	if !ok {
-		return true // not a bare NodeID: defer to the boxed predicate above
+	cell := op.inputRow[op.intoCol]
+	if want, ok := cell.(expr.IntegerValue); ok {
+		return int64(want) == dst
 	}
-	return int64(want) == dst
+	want, ok := intoCellNodeID(cell)
+	if !ok {
+		return true // not a node: defer to the boxed predicate above
+	}
+	return want == uint64(dst)
+}
+
+// intoCellNodeID resolves an expand-into cell holding a BOXED node to that node's ID
+// (rmp #3318). A bound destination reaches the hop boxed whenever a projection sits
+// between its binding and the hop — `WITH DISTINCT a, b` emits [expr.NodeValue] —
+// and declining it left the seek and the filter both inert, so the hop emitted one
+// row per neighbour for the Selection above to discard (11 M rows for 82 k kept on
+// the #3300 Q069 workload).
+//
+// Deciding it on the ID is exactly the Selection's verdict, not an approximation of
+// it: the Selection is `bound = __anon_N_to_bound` over this cell and the hop's raw
+// destination id, and [expr.NodeValue.Equal] and [expr.LazyNodeValue.Equal] compare
+// a node with an [expr.IntegerValue] by ID alone — labels, properties and the
+// Deleted stamp play no part.
+func intoCellNodeID(v expr.Value) (uint64, bool) {
+	switch n := v.(type) {
+	case expr.NodeValue:
+		return n.ID, true
+	case *expr.LazyNodeValue:
+		return n.ID(), true
+	}
+	return 0, false
 }
 
 // WithDstAdmit pushes a far-endpoint predicate INTO this traversal, so a slot whose
@@ -784,7 +919,9 @@ func (op *Expand) WithExpandIntoSeek(enabled bool) *Expand {
 // diagnostic seam for tests that must prove the seek actually FIRED — an EXPLAIN
 // line proves the plan, this proves the access path — and for operational
 // observability. Process-global and monotonic; callers snapshot it before and
-// after a query rather than resetting it.
+// after a query rather than resetting it. Each operator counts its own seeks and
+// adds them here when it is closed, so a query's seeks are visible once its
+// result is closed, not while it is still running.
 func ExpandIntoSeekCount() uint64 { return expandIntoSeekCount.Load() }
 
 // ExpandIntoSeekReverseCount reports the same for the REVERSE cursor, which a
@@ -814,13 +951,12 @@ var (
 // still decided) but the optimisation was absent; reading the chunk cell restores
 // it and lets the seek engage on both paths.
 //
-// It resolves ONLY a bare NodeID, exactly the case [Expand.dstMatchesInto] is
-// willing to decide. A NULL, or an entity a projection boxed into the cell, yields
-// ok=false and the caller keeps the full range so the Selection above stays the
-// source of truth. Deliberately NOT resolving a boxed NodeValue keeps the seek's
-// decision boundary IDENTICAL to the shipped filter's, which is what makes the
-// narrower cursor provably result-identical rather than dependent on how the
-// Selection compares a node to an integer.
+// It resolves exactly the cells [Expand.dstMatchesInto] decides: a bare
+// non-negative NodeID, or a boxed node decided on its ID ([intoCellNodeID],
+// rmp #3318). A NULL, or any other value, yields ok=false and the caller keeps the
+// full range so the Selection above stays the source of truth. Keeping the seek's
+// decision boundary IDENTICAL to the filter's is what makes the narrower cursor
+// provably result-identical.
 func (op *Expand) boundIntoDst() (uint64, bool) {
 	if op.intoCol < 0 {
 		return 0, false
@@ -837,29 +973,38 @@ func (op *Expand) boundIntoDst() (uint64, bool) {
 			}
 			return uint64(v), true
 		}
-		if iv, ok := op.cScratch.BoxCell(op.intoCol, op.cRow).(expr.IntegerValue); ok && iv >= 0 {
+		cell := op.cScratch.BoxCell(op.intoCol, op.cRow)
+		if iv, ok := cell.(expr.IntegerValue); ok && iv >= 0 {
 			return uint64(iv), true
 		}
-		return 0, false
+		return intoCellNodeID(cell)
 	}
 	if op.intoCol >= len(op.inputRow) {
 		return 0, false
 	}
-	if iv, ok := op.inputRow[op.intoCol].(expr.IntegerValue); ok && iv >= 0 {
+	cell := op.inputRow[op.intoCol]
+	if iv, ok := cell.(expr.IntegerValue); ok && iv >= 0 {
 		return uint64(iv), true
 	}
-	return 0, false
+	return intoCellNodeID(cell)
 }
 
 // seekIntoRuns narrows the cursors loaded by [Expand.loadAdjacency] from the
 // source's whole neighbour run to just the bound destination's contiguous run,
 // turning a Θ(d) walk into an O(log d + r) seek (#2149, design §3.2).
 //
-// It is a no-op — leaving the full range in place — whenever the seek is disabled,
-// no destination is bound, or the bound cell is not a resolvable bare NodeID. In
-// every such case the operator's output stays a SUPERSET of the correct result and
-// the equality Selection above decides, which is what makes this incapable of
-// being a regression.
+// It runs only when [Expand.intoSeekTarget] resolved a destination: with the
+// seek disabled, no destination bound, or a bound cell that is not a resolvable
+// NodeID, the full range stays in place, the operator's output stays a SUPERSET of
+// the correct result and the equality Selection above decides, which is what
+// makes this incapable of being a regression.
+//
+// It narrows the RAW run, never a typed selection (rmp #3347): a seeking hop is
+// not handed a type selection by [Expand.loadAdjacency], because the bound
+// destination's run is a handful of slots that the per-slot type test answers for
+// less than the two type-block binary searches a selection costs per input row.
+// The rows and their order are unchanged — the selection was the run's accepted
+// slots in run order, and the type test admits exactly those.
 //
 // Both directions are seekable: the forward CSR's run is (destination, handle)-
 // ordered unconditionally since #2141, and the reverse CSR's run is
@@ -867,25 +1012,50 @@ func (op *Expand) boundIntoDst() (uint64, bool) {
 // source ascending over already-handle-ordered forward runs. That reverse
 // invariant is implicit, so graph/csr pins it with a permanent test; a seek here
 // depends on it.
-func (op *Expand) seekIntoRuns() {
-	if !op.intoSeek || op.intoCol < 0 {
-		return
-	}
-	dst, ok := op.boundIntoDst()
-	if !ok {
-		return
-	}
+func (op *Expand) seekIntoRuns(dst uint64) {
 	if op.dir != DirIn {
 		op.fwdStart, op.fwdEnd = dstRun(op.fwdEdges, op.fwdStart, op.fwdEnd, dst)
 		if op.fwdStart >= op.fwdEnd {
 			op.fwdDone = true
 		}
-		expandIntoSeekCount.Add(1)
+		op.intoSeeks++
+		if op.intoSeeks == 0 {
+			expandIntoSeekCount.Add(1 << 16)
+		}
 	}
 	if op.dir != DirOut && op.revEdges != nil {
 		op.revStart, op.revEnd = dstRun(op.revEdges, op.revStart, op.revEnd, dst)
-		expandIntoSeekRevCount.Add(1)
+		op.intoSeeksRev++
+		if op.intoSeeksRev == 0 {
+			expandIntoSeekRevCount.Add(1 << 16)
+		}
 	}
+}
+
+// flushIntoSeeks adds the seeks this operator counted since its last flush to
+// the process-wide counters and resets its own. It runs on Close, so a query's
+// seeks are visible to [ExpandIntoSeekCount] once its operator tree is closed,
+// and an operator that never seeks never writes the shared counters.
+func (op *Expand) flushIntoSeeks() {
+	if op.intoSeeks != 0 {
+		expandIntoSeekCount.Add(uint64(op.intoSeeks))
+		op.intoSeeks = 0
+	}
+	if op.intoSeeksRev != 0 {
+		expandIntoSeekRevCount.Add(uint64(op.intoSeeksRev))
+		op.intoSeeksRev = 0
+	}
+}
+
+// intoSeekTarget returns the bound destination an expand-into SEEK narrows the
+// current source's cursors to, and whether the seek applies: it is enabled, a
+// destination column is bound, and its cell resolves to a NodeID
+// ([Expand.boundIntoDst]).
+func (op *Expand) intoSeekTarget() (uint64, bool) {
+	if !op.intoSeek || op.intoCol < 0 {
+		return 0, false
+	}
+	return op.boundIntoDst()
 }
 
 // advanceFwdEdge consumes at most one forward edge from the current source's
@@ -903,11 +1073,16 @@ func (op *Expand) advanceFwdEdge() (src, edge, dst int64, st edgeStatus) {
 		return 0, 0, 0, edgeNone
 	}
 	pos := op.fwdStart
-	d := op.fwdEdges[pos]
 	op.fwdStart++
-	if !op.passesFilter(pos) {
+	// A slot reached through a type selection is of an accepted type by
+	// construction, so only a slot the cursor reaches directly is type-tested
+	// (rmp #3354); see [Expand.selectFwdTyped] for why the test cannot fail there.
+	if op.fwdSel != nil {
+		pos = op.fwdSelBase + uint64(op.fwdSel[pos])
+	} else if !op.passesFilter(pos) {
 		return 0, 0, 0, edgeSkip // filtered out; caller retries
 	}
+	d := op.fwdEdges[pos]
 	edgeID := op.emittedEdgeID(op.fwdHandles, pos)
 	if !op.passesRelMorphism(edgeID) {
 		return 0, 0, 0, edgeSkip // cyphermorphism: duplicate edge; caller retries
@@ -955,6 +1130,10 @@ func (op *Expand) advanceRevEdge() (src, edge, dst int64, st edgeStatus) {
 		return 0, 0, 0, edgeNone
 	}
 	pos := op.revStart
+	selected := op.revSel != nil
+	if selected {
+		pos = op.revSelBase + uint64(op.revSel[pos])
+	}
 	d := op.revEdges[pos]
 	op.revStart++
 	// Undirected self-loop deduplication: when the pattern is undirected
@@ -974,7 +1153,10 @@ func (op *Expand) advanceRevEdge() (src, edge, dst int64, st edgeStatus) {
 	// (dst → src), found by scanning dst's outgoing range in the forward
 	// CSR. The scan is O(deg(dst)) per reverse edge; acceptable for typical
 	// graphs where in-degree and out-degree are bounded.
-	if op.edgeType != "" {
+	//
+	// A slot reached through a type selection is of an accepted type by
+	// construction and is not re-tested (rmp #3354); see [Expand.selectRevTyped].
+	if !selected && op.edgeType != "" {
 		if !op.reverseEdgePassesFilter(uint64(d), uint64(op.srcID), pos) {
 			return 0, 0, 0, edgeSkip // filtered out; caller retries
 		}
@@ -1110,6 +1292,10 @@ func (op *Expand) advanceInput() (done bool, err error) {
 		return false, nil // not a node-typed value; skip silently
 	}
 	op.inputRow = inputRow
+	op.relIDsState = relIDsUnset
+	// Boxed at most ONCE per input row (rmp #3334), on its first emission, so a
+	// source that emits nothing boxes nothing; every row it emits shares the box.
+	op.srcVal = nil
 	op.loadAdjacency(uint64(op.srcID))
 	return false, nil
 }
@@ -1121,6 +1307,11 @@ func (op *Expand) loadAdjacency(uid uint64) {
 	// walked, so it is the only place the window has to be closed (rmp #2761).
 	op.closeSlotWindow()
 	op.fwdDone = false
+	op.fwdSel, op.revSel = nil, nil
+	// An expand-into hop whose destination resolves seeks the raw run instead of
+	// walking a type selection (rmp #3347); see [Expand.seekIntoRuns].
+	intoDst, seek := op.intoSeekTarget()
+	typed := !seek && op.typed != nil && op.typed.idx != nil
 	// The whole-graph case is tested FIRST so an Init over a whole-graph
 	// adjacency takes exactly the pre-#2883 path. A live Init has no offsets
 	// array, so it always falls through to the second case.
@@ -1128,6 +1319,9 @@ func (op *Expand) loadAdjacency(uid uint64) {
 	case uid+1 < uint64(len(op.fwdVerts)):
 		op.fwdStart = op.fwdVerts[uid]
 		op.fwdEnd = op.fwdVerts[uid+1]
+		if typed && op.dir != DirIn {
+			op.selectFwdTyped()
+		}
 	case op.live != nil && op.live.src != nil:
 		op.loadLiveRun(uid)
 	default:
@@ -1137,6 +1331,9 @@ func (op *Expand) loadAdjacency(uid uint64) {
 	if op.dir != DirOut && op.revVerts != nil && uid+1 < uint64(len(op.revVerts)) {
 		op.revStart = op.revVerts[uid]
 		op.revEnd = op.revVerts[uid+1]
+		if typed {
+			op.selectRevTyped()
+		}
 	} else {
 		op.revStart, op.revEnd = 0, 0
 	}
@@ -1146,7 +1343,9 @@ func (op *Expand) loadAdjacency(uid uint64) {
 	// applies to both paths while every downstream behaviour (the edge-type filter,
 	// cyphermorphism, CREATE-multiplicity re-emission, DirBoth ordering and its
 	// self-loop dedup, the cancellation cadence) is inherited unchanged.
-	op.seekIntoRuns()
+	if seek {
+		op.seekIntoRuns(intoDst)
+	}
 	// Rebase AFTER the seek: a narrowed cursor starts at the bound destination's
 	// run, and the block the binary search stepped over was never read.
 	op.fwdBase, op.revBase = op.fwdStart, op.revStart
@@ -1164,6 +1363,49 @@ func (op *Expand) passesRelMorphism(edgeID int64) bool {
 	if op.chunkMode {
 		return op.passesRelMorphismChunk(edgeID)
 	}
+	if op.relIDsState != relIDsInts {
+		if op.relIDsState == relIDsUnset {
+			op.decodeRelIDs()
+		}
+		if op.relIDsState != relIDsInts {
+			return op.passesRelMorphismBoxed(edgeID)
+		}
+	}
+	for _, id := range op.relIDs {
+		if id == edgeID {
+			return false
+		}
+	}
+	return true
+}
+
+// decodeRelIDs decodes the current input row's cyphermorphism cells once, on the
+// row's first check (rmp #3347). The cells are fixed for the life of the input
+// row while a source's run is checked once per slot, so a row whose cells are all
+// bare ids pays one type assertion per sibling column instead of one per slot and
+// column. A column outside the row is skipped, exactly as the boxed check skips
+// it; any cell other than an [expr.IntegerValue] — a path list, a bound
+// relationship, a NULL — leaves the row on the boxed check, so [relColHolds]
+// stays the one definition of what a cell excludes.
+func (op *Expand) decodeRelIDs() {
+	op.relIDs = op.relIDs[:0]
+	for _, col := range op.relCols {
+		if col < 0 || col >= len(op.inputRow) {
+			continue
+		}
+		iv, ok := op.inputRow[col].(expr.IntegerValue)
+		if !ok {
+			op.relIDsState = relIDsBoxed
+			return
+		}
+		op.relIDs = append(op.relIDs, int64(iv))
+	}
+	op.relIDsState = relIDsInts
+}
+
+// passesRelMorphismBoxed is the per-cell check of [Expand.passesRelMorphism] for
+// an input row whose cells are not all bare ids.
+func (op *Expand) passesRelMorphismBoxed(edgeID int64) bool {
 	for _, col := range op.relCols {
 		if col < 0 || col >= len(op.inputRow) {
 			continue
@@ -1261,7 +1503,7 @@ func (op *Expand) lookupFwdEdgePos(src, dst uint64) (uint64, bool) {
 
 // buildRow writes (inputRow... || srcID || edgeID || dstID) into out.
 //
-// # Its body is byte-identical to the pre-#2864 one, deliberately
+// # Its body is kept inlinable, deliberately
 //
 // This function runs once per emitted row and the compiler INLINES it. rmp
 // #2864 first added the fourth stored-direction cell here, behind an
@@ -1275,33 +1517,49 @@ func (op *Expand) lookupFwdEdgePos(src, dst uint64) (uint64, bool) {
 // So the fourth cell lives in [Expand.buildRowStoredDir] instead, and this one
 // keeps its shape. Do not add a parameter or a statement here without checking
 // that `can inline (*Expand).buildRow` survives.
-func (op *Expand) buildRow(out *Row, srcID, edgeID, dstID int64) {
+//
+// Since rmp #3347 it receives the relationship and destination cells already
+// boxed: boxing them through [Expand.box] inside it priced it out of inlining
+// (cost 221 against the budget of 80), so the callers, which are not inlined
+// themselves, box them and this keeps the stores only.
+func (op *Expand) buildRow(out *Row, edgeCell, dstCell expr.Value) {
 	need := len(op.inputRow) + 3
 	if cap(op.outBuf) < need {
 		op.outBuf = make([]expr.Value, need)
 	}
 	op.outBuf = op.outBuf[:need]
 	copy(op.outBuf, op.inputRow)
-	op.outBuf[len(op.inputRow)] = expr.IntegerValue(srcID)
-	op.outBuf[len(op.inputRow)+1] = expr.IntegerValue(edgeID)
-	op.outBuf[len(op.inputRow)+2] = expr.IntegerValue(dstID)
+	op.outBuf[len(op.inputRow)] = op.srcVal
+	op.outBuf[len(op.inputRow)+1] = edgeCell
+	op.outBuf[len(op.inputRow)+2] = dstCell
 	*out = op.outBuf
+}
+
+// edgeCell is the relationship cell of an emitted row: the boxed edge id, or
+// [expr.Null] when the planner proved the column unread (rmp #3334), which
+// saves the box. The ids are boxed through [Expand.box] (rmp #3347), like the
+// source and destination cells.
+func (op *Expand) edgeCell(edgeID int64) expr.Value {
+	if op.edgeUnread {
+		return expr.Null
+	}
+	return op.box.box(edgeID)
 }
 
 // buildRowStoredDir is [Expand.buildRow] plus the fourth stored-direction cell,
 // reached only by a hop that emits one. Keeping it separate is what leaves
 // buildRow inlinable for every hop that does not — see that function for the
 // measurement.
-func (op *Expand) buildRowStoredDir(out *Row, srcID, edgeID, dstID int64, storedInverted bool) {
+func (op *Expand) buildRowStoredDir(out *Row, edgeCell, dstCell expr.Value, storedInverted bool) {
 	need := len(op.inputRow) + 4
 	if cap(op.outBuf) < need {
 		op.outBuf = make([]expr.Value, need)
 	}
 	op.outBuf = op.outBuf[:need]
 	copy(op.outBuf, op.inputRow)
-	op.outBuf[len(op.inputRow)] = expr.IntegerValue(srcID)
-	op.outBuf[len(op.inputRow)+1] = expr.IntegerValue(edgeID)
-	op.outBuf[len(op.inputRow)+2] = expr.IntegerValue(dstID)
+	op.outBuf[len(op.inputRow)] = op.srcVal
+	op.outBuf[len(op.inputRow)+1] = edgeCell
+	op.outBuf[len(op.inputRow)+2] = dstCell
 	op.outBuf[len(op.inputRow)+3] = expr.BoolValue(storedInverted)
 	*out = op.outBuf
 }
@@ -1375,9 +1633,15 @@ func (op *Expand) closeSlotWindow() {
 // op.slotsRead survives re-Init, so an operator driven once per outer row under an
 // Apply reports its whole lifetime.
 //
-// Two access-path reads are deliberately OUTSIDE it, both binary searches rather
+// A typed hop served by a type index (rmp #3332) consumes only the slots of the
+// accepted types, so those are what it counts: the slots of other types are
+// never read, exactly as the slots an expand-into seek steps over are not.
+//
+// Three access-path reads are deliberately OUTSIDE it, all binary searches rather
 // than walks:
 //
+//   - the type-block searches of a typed hop ([selectTyped]), which locate the
+//     accepted types' slots without reading the others;
 //   - [Expand.seekIntoRuns]'s dstRun, which narrows the cursor to the bound
 //     destination's contiguous run. The slots it steps over are not read, so
 //     charging them would report the walk the seek exists to avoid.
@@ -1500,6 +1764,12 @@ func (op *Expand) Close() error {
 	op.outBuf = nil
 	op.cScratch = nil
 	op.live = nil
+	op.fwdSel, op.revSel = nil, nil
+	op.srcVal = nil
+	if op.typed != nil {
+		op.typed.idx, op.typed.lastIdx, op.typed.lastCol, op.typed.lastValid = nil, nil, nil, false
+	}
+	op.flushIntoSeeks()
 	return op.input.Close()
 }
 

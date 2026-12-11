@@ -1,0 +1,32 @@
+# Analytics family (rmp #3247): centrality (PageRank, personalised push
+# PageRank, betweenness serial/parallel/weighted, closeness, harmonic,
+# eigenvector, Katz), community detection (Leiden, label propagation) and
+# network flow (Dinic, Edmonds-Karp, push-relabel, min-cost max flow). Every
+# result is verified in Teardown against a reference with the tolerance stated
+# in the package documentation; two runs do identical work (bench/perf/perftest).
+seed = 20261207
+scale = tiny
+---
+AnalyticsGraph(gen: "rmat")
+AnalyticsGraph(gen: "simple")
+AnalyticsGraph(gen: "rmat", name: "flow", nodes: 64, degree: 4)
+{ "Analytics"
+  AnalyticsSources(width: 1)
+  PageRank(tolerance: 1e-6)
+  { "PPR" PersonalisedPushPageRank(epsilon: 1e-6) } : 4
+  Betweenness
+  BetweennessParallel(workers: 4)
+  WeightedBetweenness
+  Closeness
+  Harmonic
+  Eigenvector(tolerance: 1e-6)
+  Katz(tolerance: 1e-6)
+  Leiden
+  LabelPropagation
+  MaxFlow
+  EdmondsKarp
+  PushRelabelMaxFlow
+  MinCostMaxFlow
+  NewRound
+} : 3
+RepSumByName

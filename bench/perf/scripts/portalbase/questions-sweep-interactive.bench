@@ -1,0 +1,103 @@
+# Portal BASE question catalogue (rmp #3300), concurrency sweep of the
+# interactive class: every read and algorithm question that ran under 1 s
+# single-worker (67 questions) at 1, 8, 64, 256 and 1024 workers (one round
+# per level), each worker running the question once with its own feed item
+# (Iter·Width + Index). One record per question and level; the write
+# questions run serially after the reads of every level and Q100 restores the
+# graph before the next level. Store, schema, pools and projections as in
+# questions.bench.
+# Class split: a question is analytical when its single-worker latency was
+# 1 s or more in run2 of questions.bench on 2012–2014 (HEAD f36e37b),
+# interactive otherwise; the split and the 1 s threshold are a user decision
+# (rmp sprint 380). The analytical class runs in
+# questions-sweep-analytical.bench.
+# Run with -set scale=tiny -set 'workers=sweep(w: 1, 2)' on the synthetic
+# sample, where every result is checked against the golden files.
+seed = 20261208
+scale = small
+portalbase.years = 2012,2013,2014
+fsync.latency = false
+workers = sweep(w: 1, 8, 64, 256, 1024)
+---
+PortalBaseFetch
+PortalBaseIngest(path: "bulk")
+PortalBaseOpen
+PortalBaseSchema
+PortalBaseQuestions
+{ "Level"
+  { "Q001" [ PortalBaseQuestion(id: "Q001") ] : ${workers} }
+  { "Q002" [ PortalBaseQuestion(id: "Q002") ] : ${workers} }
+  { "Q003" [ PortalBaseQuestion(id: "Q003") ] : ${workers} }
+  { "Q004" [ PortalBaseQuestion(id: "Q004") ] : ${workers} }
+  { "Q005" [ PortalBaseQuestion(id: "Q005") ] : ${workers} }
+  { "Q006" [ PortalBaseQuestion(id: "Q006") ] : ${workers} }
+  { "Q007" [ PortalBaseQuestion(id: "Q007") ] : ${workers} }
+  { "Q008" [ PortalBaseQuestion(id: "Q008") ] : ${workers} }
+  { "Q009" [ PortalBaseQuestion(id: "Q009") ] : ${workers} }
+  { "Q010" [ PortalBaseQuestion(id: "Q010") ] : ${workers} }
+  { "Q011" [ PortalBaseQuestion(id: "Q011") ] : ${workers} }
+  { "Q012" [ PortalBaseQuestion(id: "Q012") ] : ${workers} }
+  { "Q013" [ PortalBaseQuestion(id: "Q013") ] : ${workers} }
+  { "Q014" [ PortalBaseQuestion(id: "Q014") ] : ${workers} }
+  { "Q015" [ PortalBaseQuestion(id: "Q015") ] : ${workers} }
+  { "Q016" [ PortalBaseQuestion(id: "Q016") ] : ${workers} }
+  { "Q018" [ PortalBaseQuestion(id: "Q018") ] : ${workers} }
+  { "Q020" [ PortalBaseQuestion(id: "Q020") ] : ${workers} }
+  { "Q022" [ PortalBaseQuestion(id: "Q022") ] : ${workers} }
+  { "Q023" [ PortalBaseQuestion(id: "Q023") ] : ${workers} }
+  { "Q024" [ PortalBaseQuestion(id: "Q024") ] : ${workers} }
+  { "Q026" [ PortalBaseQuestion(id: "Q026") ] : ${workers} }
+  { "Q027" [ PortalBaseQuestion(id: "Q027") ] : ${workers} }
+  { "Q028" [ PortalBaseQuestion(id: "Q028") ] : ${workers} }
+  { "Q029" [ PortalBaseQuestion(id: "Q029") ] : ${workers} }
+  { "Q030" [ PortalBaseQuestion(id: "Q030") ] : ${workers} }
+  { "Q031" [ PortalBaseQuestion(id: "Q031") ] : ${workers} }
+  { "Q034" [ PortalBaseQuestion(id: "Q034") ] : ${workers} }
+  { "Q035" [ PortalBaseQuestion(id: "Q035") ] : ${workers} }
+  { "Q036" [ PortalBaseQuestion(id: "Q036") ] : ${workers} }
+  { "Q037" [ PortalBaseQuestion(id: "Q037") ] : ${workers} }
+  { "Q038" [ PortalBaseQuestion(id: "Q038") ] : ${workers} }
+  { "Q039" [ PortalBaseQuestion(id: "Q039") ] : ${workers} }
+  { "Q040" [ PortalBaseQuestion(id: "Q040") ] : ${workers} }
+  { "Q041" [ PortalBaseQuestion(id: "Q041") ] : ${workers} }
+  { "Q042" [ PortalBaseQuestion(id: "Q042") ] : ${workers} }
+  { "Q043" [ PortalBaseQuestion(id: "Q043") ] : ${workers} }
+  { "Q045" [ PortalBaseQuestion(id: "Q045") ] : ${workers} }
+  { "Q046" [ PortalBaseQuestion(id: "Q046") ] : ${workers} }
+  { "Q049" [ PortalBaseQuestion(id: "Q049") ] : ${workers} }
+  { "Q050" [ PortalBaseQuestion(id: "Q050") ] : ${workers} }
+  { "Q051" [ PortalBaseQuestion(id: "Q051") ] : ${workers} }
+  { "Q054" [ PortalBaseQuestion(id: "Q054") ] : ${workers} }
+  { "Q056" [ PortalBaseQuestion(id: "Q056") ] : ${workers} }
+  { "Q057" [ PortalBaseQuestion(id: "Q057") ] : ${workers} }
+  { "Q058" [ PortalBaseQuestion(id: "Q058") ] : ${workers} }
+  { "Q062" [ PortalBaseQuestion(id: "Q062") ] : ${workers} }
+  { "Q064" [ PortalBaseQuestion(id: "Q064") ] : ${workers} }
+  { "Q065" [ PortalBaseQuestion(id: "Q065") ] : ${workers} }
+  { "Q066" [ PortalBaseQuestion(id: "Q066") ] : ${workers} }
+  { "Q068" [ PortalBaseQuestion(id: "Q068") ] : ${workers} }
+  { "Q070" [ PortalBaseQuestion(id: "Q070") ] : ${workers} }
+  { "Q073" [ PortalBaseQuestion(id: "Q073") ] : ${workers} }
+  { "Q080" [ PortalBaseQuestion(id: "Q080") ] : ${workers} }
+  { "Q081" [ PortalBaseQuestion(id: "Q081") ] : ${workers} }
+  { "Q082" [ PortalBaseQuestion(id: "Q082") ] : ${workers} }
+  { "Q083" [ PortalBaseQuestion(id: "Q083") ] : ${workers} }
+  { "Q085" [ PortalBaseQuestion(id: "Q085") ] : ${workers} }
+  { "Q088" [ PortalBaseQuestion(id: "Q088") ] : ${workers} }
+  { "Q089" [ PortalBaseQuestion(id: "Q089") ] : ${workers} }
+  { "Q090" [ PortalBaseQuestion(id: "Q090") ] : ${workers} }
+  { "Q091" [ PortalBaseQuestion(id: "Q091") ] : ${workers} }
+  { "Q092" [ PortalBaseQuestion(id: "Q092") ] : ${workers} }
+  { "Q093" [ PortalBaseQuestion(id: "Q093") ] : ${workers} }
+  { "Q094" [ PortalBaseQuestion(id: "Q094") ] : ${workers} }
+  { "Q095" [ PortalBaseQuestion(id: "Q095") ] : ${workers} }
+  { "Q096" [ PortalBaseQuestion(id: "Q096") ] : ${workers} }
+  { "Writes"
+    PortalBaseWrite(id: "Q097")
+    PortalBaseWrite(id: "Q098")
+    PortalBaseWrite(id: "Q099")
+    PortalBaseWrite(id: "Q100")
+  }
+  NewRound
+} : 5
+RepSumByNameRound

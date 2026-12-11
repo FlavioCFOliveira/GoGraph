@@ -1,0 +1,23 @@
+# Self-test of the benchmark framework (rmp #3239): mock task types driven
+# through every engine construct, and every report view. Two runs must do
+# identical work (bench/perf/perftest, RequireIdenticalWork).
+seed = 20261207
+workers = sweep(w: 1, 4)
+---
+{ "Selftest"
+  ResetSystem(erase: true)
+  SelfFixture(nodes: 200, degree: 4)
+  SelfOpenFeed(width: 4, count: 400)
+  { "Serial" SelfWork(n: 1000) } : 5
+  [ { "Draw" SelfDraw } : 100 ] : 4
+  [ SelfWork(n: 500) ] : ${workers}
+  { "Paced" SelfWork(n: 10) } : 10 : 1000/s
+  { "Hist" SelfWork(n: 50) > : 20
+  NewRound
+} : 2
+RepSumByName
+RepSumByNameRound
+RepSumByPref(prefix: "Self")
+RepSumByPrefRound(prefix: "Self")
+RepSelectByPref(prefix: "Paced")
+RepAll

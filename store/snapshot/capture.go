@@ -31,11 +31,18 @@ import (
 // joined into one slice: joining a 1.3 GB properties.bin copied it once more
 // and held both copies at the capture's peak (rmp #3144). The publish step
 // writes the chunks in order.
+//
+// A component of the one-shot present-time writer carries a stream instead of
+// chunks (rmp #3303, see stream_full.go): [writeCaptureCore] runs it against
+// the component's staging file, and its returned size and CRC32C are the ones
+// the manifest records. emitted false means the stream wrote nothing, and the
+// component is then absent, as an optional component the capture did not emit.
 type component struct {
 	chunks  [][]byte
 	size    int64
 	crc     uint32
 	present bool
+	stream  func(f File) (size int64, crc uint32, emitted bool, err error)
 }
 
 // capturedIndex is one serialisable secondary index's payload, captured with
@@ -424,7 +431,7 @@ func captureGraph[N comparable, W any](
 
 	// labels.bin — always emitted (possibly empty), matching the writer.
 	if out.labels, err = captureComponent(func(w io.Writer) (int64, uint32, error) {
-		return writeLabels(w, g, at, snapshotRegistry, captureBufSize)
+		return writeLabels(w, g, at, snapshotRegistry, captureBufSize, nil)
 	}); err != nil {
 		return nil, fmt.Errorf("snapshot: capture %s: %w", LabelsFile, err)
 	}
@@ -435,7 +442,7 @@ func captureGraph[N comparable, W any](
 		// A CSR without a handle column cannot carry the identities
 		// edgehandles.bin keys properties by, so the per-pair records carry
 		// every slot's (see writePropertiesSlots).
-		return writePropertiesSlots(w, g, at, snapshotPropertyKeys, newPropValueArena, captureBufSize, cs.HandlesSlice() == nil)
+		return writePropertiesSlots(w, g, at, snapshotPropertyKeys, newPropValueArena, captureBufSize, cs.HandlesSlice() == nil, nil)
 	}); err != nil {
 		return nil, fmt.Errorf("snapshot: capture %s: %w", PropertiesFile, err)
 	}

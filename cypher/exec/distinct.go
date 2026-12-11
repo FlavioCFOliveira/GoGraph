@@ -78,7 +78,7 @@ func (op *Distinct) Init(ctx context.Context) error {
 	op.ctx = ctx
 	op.seen = make(map[uint64][]Row)
 	op.distinctCount = 0
-	op.budget.reset()
+	op.budget.begin(ctx, memDistinctEntry)
 	return op.child.Init(ctx)
 }
 
@@ -118,7 +118,7 @@ func (op *Distinct) Next(out *Row) (bool, error) {
 			return false, ErrDistinctMemoryExceeded
 		}
 		if op.budget.charge(*out) {
-			return false, ErrDistinctMemoryExceeded
+			return false, op.budget.fail(ErrDistinctMemoryExceeded)
 		}
 
 		// The copy is REQUIRED for two independent reasons and cannot be elided
@@ -148,6 +148,7 @@ func (op *Distinct) Next(out *Row) (bool, error) {
 // Close closes the child operator and releases internal state.
 func (op *Distinct) Close() error {
 	op.seen = nil
+	op.budget.end()
 	return op.child.Close()
 }
 

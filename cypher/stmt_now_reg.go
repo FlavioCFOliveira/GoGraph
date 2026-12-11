@@ -11,14 +11,16 @@ import (
 )
 
 // nowAwareRegistry wraps an [expr.FunctionRegistry] and overrides the
-// zero-argument forms of the five temporal "now" constructors so that each
+// "current instant" forms of the five temporal constructors so that each
 // query observes its own frozen statement timestamp rather than the
 // process-global statementNow in [funcs].
 //
 // The five functions affected are date(), time(), localtime(), datetime(), and
-// localdatetime(). For zero-argument calls the wrapper returns a value derived
-// from r.now directly, bypassing the process-global entirely. Non-zero-argument
-// calls are delegated unchanged to the underlying registry.
+// localdatetime(). For a zero-argument call, and for a call whose only argument
+// is a map with the sole key "timezone" (the current instant in that zone,
+// [funcs.CurrentInZone]; rmp #3290), the wrapper returns a value derived from
+// r.now directly, bypassing the process-global entirely. Every other call is
+// delegated unchanged to the underlying registry.
 //
 // A nowAwareRegistry is constructed once per Engine.Run / Engine.RunInTx call
 // via [newNowAwareRegistry] and is never shared across queries, so r.now is
@@ -116,8 +118,8 @@ func (r *nowAwareRegistry) bind(delegate expr.FunctionRegistry, t time.Time) exp
 }
 
 // Resolve implements [expr.FunctionRegistry]. For the five temporal-now
-// constructors the returned function handles the zero-argument case using
-// r.now; all other call shapes (and all other function names) are delegated
+// constructors the returned function handles the zero-argument and the
+// timezone-only map cases using r.now; all other call shapes (and all other function names) are delegated
 // to the underlying registry.
 func (r *nowAwareRegistry) Resolve(name string) (expr.BuiltinFn, bool) {
 	fn, ok := r.delegate.Resolve(name)
@@ -128,40 +130,65 @@ func (r *nowAwareRegistry) Resolve(name string) (expr.BuiltinFn, bool) {
 	case "date":
 		now := r.now
 		return func(args []expr.Value) (expr.Value, error) {
-			if len(args) == 0 {
+			switch len(args) {
+			case 0:
 				return expr.DateFromTime(now), nil
+			case 1:
+				if v, ok := funcs.CurrentInZone("date", now, args[0]); ok {
+					return v, nil
+				}
 			}
 			return fn(args)
 		}, true
 	case "localdatetime":
 		now := r.now
 		return func(args []expr.Value) (expr.Value, error) {
-			if len(args) == 0 {
+			switch len(args) {
+			case 0:
 				return expr.LocalDateTimeValue{T: now}, nil
+			case 1:
+				if v, ok := funcs.CurrentInZone("localdatetime", now, args[0]); ok {
+					return v, nil
+				}
 			}
 			return fn(args)
 		}, true
 	case "datetime":
 		now := r.now
 		return func(args []expr.Value) (expr.Value, error) {
-			if len(args) == 0 {
+			switch len(args) {
+			case 0:
 				return expr.DateTimeValue{T: now}, nil
+			case 1:
+				if v, ok := funcs.CurrentInZone("datetime", now, args[0]); ok {
+					return v, nil
+				}
 			}
 			return fn(args)
 		}, true
 	case "localtime":
 		now := r.now
 		return func(args []expr.Value) (expr.Value, error) {
-			if len(args) == 0 {
+			switch len(args) {
+			case 0:
 				return expr.NewLocalTime(now.Hour(), now.Minute(), now.Second(), now.Nanosecond()), nil
+			case 1:
+				if v, ok := funcs.CurrentInZone("localtime", now, args[0]); ok {
+					return v, nil
+				}
 			}
 			return fn(args)
 		}, true
 	case "time":
 		now := r.now
 		return func(args []expr.Value) (expr.Value, error) {
-			if len(args) == 0 {
+			switch len(args) {
+			case 0:
 				return expr.NewTime(now.Hour(), now.Minute(), now.Second(), now.Nanosecond(), 0), nil
+			case 1:
+				if v, ok := funcs.CurrentInZone("time", now, args[0]); ok {
+					return v, nil
+				}
 			}
 			return fn(args)
 		}, true

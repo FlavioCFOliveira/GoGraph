@@ -73,7 +73,7 @@ func TestComponentWriters_ByteIdenticalAcrossBufferSizes(t *testing.T) {
 
 			writers := map[string]func(w io.Writer, bufSize int) (int64, uint32, error){
 				"labels": func(w io.Writer, n int) (int64, uint32, error) {
-					return writeLabels(w, g, nil, snapshotRegistry, n)
+					return writeLabels(w, g, nil, snapshotRegistry, n, nil)
 				},
 				"properties": func(w io.Writer, n int) (int64, uint32, error) {
 					return writeProperties(w, g, nil, snapshotPropertyKeys, newPropValueArena, n)

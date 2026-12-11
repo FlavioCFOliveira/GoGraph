@@ -46,7 +46,6 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 )
 
 // HasEdgeHandle reports whether the directed (src, dst) pair carries a
@@ -131,7 +130,7 @@ func (g *Graph[N, W]) AddEdgeHIfAbsent(src, dst N, w W, handle uint64) (inserted
 	}
 	err = g.direct(func(tx *writeCtx) error {
 		var e error
-		inserted, e = g.addEdgeHIfAbsentInfo(src, dst, w, handle, tx)
+		inserted, e = g.addEdgeHIfAbsentInfo(src, dst, w, handle, 0, tx)
 		return e
 	})
 	if err != nil {
@@ -182,7 +181,7 @@ func (g *Graph[N, W]) AddEdgeHIfAbsent(src, dst N, w W, handle uint64) (inserted
 // method's contract already says it is not safe for concurrent use, and its
 // idempotence is against a snapshot that has already been loaded, not against a
 // concurrent writer.
-func (g *Graph[N, W]) addEdgeHIfAbsentInfo(src, dst N, w W, handle uint64, tx *writeCtx) (inserted bool, err error) {
+func (g *Graph[N, W]) addEdgeHIfAbsentInfo(src, dst N, w W, handle uint64, label uint32, tx *writeCtx) (inserted bool, err error) {
 	// The STORED entry (nil snapshot) first: it is the cheap filter, and an edge
 	// absent from it is absent from every view.
 	if handle != 0 && g.HasEdgeHandleAsOf(src, dst, handle, nil) {
@@ -245,9 +244,14 @@ func (g *Graph[N, W]) addEdgeHIfAbsentInfo(src, dst N, w W, handle uint64, tx *w
 	if tx.doomed() {
 		return false, tx.err()
 	}
-	if handle == 0 {
+	switch {
+	case handle == 0:
 		err = g.adj.Writer(tx.adjTx()).AddEdge(src, dst, w)
-	} else {
+	case label != 0:
+		// The fused typed append of store/txn's apply and the WAL replay
+		// (rmp #3305): the instance type lands in the new slot's cell.
+		err = g.adj.Writer(tx.adjTx()).AppendEdge(src, dst, w, handle, label, true, nil)
+	default:
 		err = g.adj.Writer(tx.adjTx()).AddEdgeH(src, dst, w, handle)
 	}
 	if err != nil {
@@ -377,25 +381,49 @@ func (g *Graph[N, W]) EdgeLabelsByHandleIDAsOf(srcID, dstID graph.NodeID, handle
 	if handle == 0 {
 		return nil
 	}
-	k := edgeKey{src: srcID, dst: dstID}
-	sh := g.edgeHandleLabelShardFor(k)
-	sh.mu.Lock()
-	defer sh.mu.Unlock()
-	// The lookup is INLINE rather than through handleLabelBagAsOf, and that is
-	// measured, not stylistic: each extra call frame returning a 40-byte bag
-	// cost 3.6 ns on BenchmarkEdgeSideRead_LabelsByHandle, a tenth of the whole
-	// read. Indexing the nil OUTER map is deliberate — Go returns the zero
-	// instMap, whose get reports "no record", which is exactly right.
-	im := sh.m[k]
-	bag, ok := im.get(handle)
-	if snap != nil && !sh.v.empty() {
-		bag, ok = sh.v.asOfSnap(edgeHandleKey{pair: k, handle: handle}, bag, ok, snap, snap.startTS, snap.txID)
+	// The first instance type lives in the slot's cell (rmp #3305); the map
+	// holds only the rest, and is not consulted at all while nothing was ever
+	// written to it ([Graph.handleTypesInMap]).
+	il, inSlot := g.slotInstanceAsOf(srcID, dstID, handle, snap)
+	var bag labelBag
+	ok := false
+	if g.handleTypesInMap() {
+		k := edgeKey{src: srcID, dst: dstID}
+		sh := g.edgeHandleLabelShardFor(k)
+		// Shared, not exclusive: nothing below mutates the shard, and the CSR
+		// column build calls this once per edge from many goroutines at once
+		// (rmp #3292: 97% of mutex delay at 64 workers under an exclusive lock).
+		// Held until the names are built: the bag's small tier aliases a
+		// backing the writer may change in place.
+		sh.mu.RLock()
+		defer sh.mu.RUnlock()
+		// Inline rather than through handleLabelBagAsOf: each extra call frame
+		// returning a 40-byte bag cost 3.6 ns on
+		// BenchmarkEdgeSideRead_LabelsByHandle. Indexing the nil OUTER map is
+		// deliberate — Go returns the zero instMap, whose get reports "no record".
+		im := sh.m[k]
+		bag, ok = im.get(handle)
+		if snap != nil && !sh.v.empty() {
+			bag, ok = sh.v.asOfSnap(edgeHandleKey{pair: k, handle: handle}, bag, ok, snap, snap.startTS, snap.txID)
+		}
 	}
-	if !ok {
+	if !ok && !inSlot {
 		return nil
 	}
-	out := make([]string, 0, bag.len())
+	n := bag.len()
+	if inSlot {
+		n++
+	}
+	out := make([]string, 0, n)
+	if inSlot {
+		if name, ok := g.reg.Resolve(il); ok {
+			out = append(out, name)
+		}
+	}
 	bag.forEach(func(lid LabelID) {
+		if inSlot && lid == il {
+			return
+		}
 		if name, ok := g.reg.Resolve(lid); ok {
 			out = append(out, name)
 		}
@@ -474,9 +502,9 @@ func (g *Graph[N, W]) EdgePropertyByHandleIDAsOf(srcID, dstID graph.NodeID, hand
 	} else {
 		v = g.EntryViewAsOf(srcID, snap)
 	}
-	b := asEdgePropCols(v.Aux)
+	pv := propsOf(v.Aux)
 	hs := v.Handles
-	if b == nil || len(hs) != len(v.Neighbours) {
+	if pv.none() || len(hs) != len(v.Neighbours) {
 		return PropertyValue{}, false
 	}
 	slot := -1
@@ -488,11 +516,55 @@ func (g *Graph[N, W]) EdgePropertyByHandleIDAsOf(srcID, dstID graph.NodeID, hand
 			}
 		}
 	} else {
-		slot = slotOfHandle(b, hs, handle)
+		slot = slotOfHandle(pv.hidxRef(), hs, handle)
 	}
-	if slot < 0 || v.Neighbours[slot] != dstID || slot >= b.length {
+	if slot < 0 || v.Neighbours[slot] != dstID || slot >= pv.lenOrZero() {
 		return PropertyValue{}, false
 	}
+	if f := pv.f; f != nil {
+		// The frozen form of the dense-column fast path below (rmp #3372): a
+		// dense, unpacked column of a scalar or boxed kind is read straight
+		// from the directory, its validity word and its value cell. The
+		// get -> locate -> cellValue chain is not inlined and made the read
+		// 2-7 ns slower than the write form's fast path (rmp #3361). Every
+		// other shape takes [edgePropFrozen.locate] and
+		// [edgePropFrozen.cellValue], exactly as [edgePropFrozen.get] does.
+		// slot < length was checked above.
+		w := f.words
+		length := int(w[0] >> 32)
+		for i := range int(uint32(w[0])) {
+			j := 1 + frozenDirWords*i
+			d0 := w[j]
+			if PropertyKeyID(uint32(d0)) != pid {
+				continue
+			}
+			if flags := uint8(d0 >> 40); flags&(frozenSparse|frozenPacked) == 0 {
+				off := int(uint32(w[j+2]))
+				if flags&frozenHasValid != 0 {
+					if w[off+slot>>6]&(1<<(uint(slot)&63)) == 0 {
+						continue
+					}
+					off += words(length)
+				}
+				switch PropertyKind(d0 >> 32) {
+				case PropInt64:
+					return Int64Value(int64(w[off+slot])), true
+				case PropFloat64:
+					return Float64Value(math.Float64frombits(w[off+slot])), true
+				case PropString:
+					return StringValue(f.str(off, slot)), true
+				case PropBool, dateKind: // bit-packed and half-word cells: locate below
+				default: // a boxed kind: the cell is in the boxed tail
+					return (*f.boxed)[int(w[j+2]>>32)+slot], true
+				}
+			}
+			if c, ok := f.locate(i, slot, length); ok {
+				return f.cellValue(&c), true
+			}
+		}
+		return PropertyValue{}, false
+	}
+	b := pv.h
 	var tmp edgePropColumn
 	for i := range b.cols {
 		c := &b.cols[i]
@@ -579,39 +651,7 @@ func (g *Graph[N, W]) setEdgeLabelByHandleIDInfo(srcID, dstID graph.NodeID, hand
 // records through it, so a record whose handle names no slot loads as it did
 // before rmp #3137 refused such a live write.
 func (g *Graph[N, W]) setEdgeLabelByHandleIDRaw(srcID, dstID graph.NodeID, handle uint64, name string, tx *writeCtx) error {
-	if handle == 0 {
-		return nil
-	}
-	lid := g.reg.intern(name)
-	k := edgeKey{src: srcID, dst: dstID}
-	sh := g.edgeHandleLabelShardFor(k)
-	sh.mu.Lock()
-	defer sh.mu.Unlock()
-	if sh.m == nil {
-		sh.m = make(map[edgeKey]instMap[uint64, labelBag])
-	}
-	// EVERY write tests the record's head before the presence guard, for the
-	// reason given on [Graph.setEdgeLabelByHandleInfo] (rmp #2947).
-	if tx != nil {
-		if head := sh.v.headStamp(edgeHandleKey{pair: k, handle: handle}); tx.conflicts(head) {
-			_ = tx.conflictErr(mvcc.StoreEdgeTypesHandle, head)
-			return nil
-		}
-	}
-	// Both tiers are held BY VALUE; each write-back is load-bearing.
-	im := sh.m[k]
-	bag, _ := im.get(handle)
-	if bag.has(lid) {
-		return nil
-	}
-	if !g.pushHandleLabelVersion(sh, k, handle, tx) {
-		// Refused: the conflict is recorded on tx and this write must not land.
-		return nil
-	}
-	bag.add(lid)
-	im.set(handle, bag)
-	sh.m[k] = im
-	return nil
+	return g.setEdgeLabelByHandleMode(srcID, dstID, handle, name, false, tx)
 }
 
 // SetEdgePropertyByHandleID records key=value on the edge identified by

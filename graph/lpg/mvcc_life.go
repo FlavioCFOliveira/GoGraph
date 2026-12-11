@@ -141,7 +141,7 @@ type lifeStamp struct {
 	//     displaced record rather than to empty, or every reader older than the
 	//     displaced commit falls back to the present tombstone bitmap — a node
 	//     created after a read transaction began reappeared in it once a DETACH
-	//     DELETE of that node rolled back. See [lifeWithdrawal.withdrawLocked].
+	//     DELETE of that node rolled back. See [lifeWithdrawal.withdrawPinnedLocked].
 	//
 	// The chain is changed only under the shard's write lock, by
 	// [Graph.reclaimNodeLife], which drops every displaced record at or before
@@ -440,16 +440,19 @@ func (g *Graph[N, W]) noteNodeLife(id graph.NodeID, tx *writeCtx, alive, unbornB
 		_ = tx.conflictErr(mvcc.StoreNodeExistence, head)
 		return false
 	}
-	// NO DEATH ON AN UNBORN ID (rmp #3029). Withdrawing an aborted first creation
-	// marks the id unborn and deletes its birth record under this lock, and flips
-	// the tombstone only after releasing it. In between, the node has no record and
-	// looks alive, so a removal records the death of a living node; if that removal
-	// aborts in turn, the withdrawal of a lone death revives the node and clears
-	// its unborn mark — a node no committed transaction created, which later writes
-	// then build on without the commit annex naming it. The unborn mark is read
-	// under the same lock as the head above, so the test is atomic with the
-	// withdrawal. Refused as a conflict; a birth on an unborn id is a legitimate
-	// revival and is not refused here.
+	// NO DEATH ON AN UNBORN ID (rmp #3029). An unborn id is dead, so a removal
+	// must not record a death on it: if that removal aborts in turn, the
+	// withdrawal of a lone death revives the node and clears its unborn mark — a
+	// node no committed transaction created, which later writes then build on
+	// without the commit annex naming it. Withdrawing an aborted first creation
+	// once deleted the birth record and marked the id unborn under this lock and
+	// flipped the tombstone only after releasing it, so a removal in between saw
+	// no record and a live node. The withdrawal now flips the tombstone first and
+	// deletes the record second (rmp #3362), which closes that window; the test
+	// stays as the guard of the invariant itself, at one map probe when an unborn
+	// id exists. The unborn mark is read under the same lock as the head above, so
+	// the test is atomic with the withdrawal. Refused as a conflict; a birth on an
+	// unborn id is a legitimate revival and is not refused here.
 	if !alive && tx != nil && g.unbornN.Load() != 0 && g.inUnborn(id) {
 		sh.mu.Unlock()
 		g.labelChurn.releaseAll(held)
@@ -1149,7 +1152,7 @@ func (g *Graph[N, W]) NodeInternedAsOf(id graph.NodeID, s *Snapshot) bool {
 //   - no birth record: born unless id is in the unborn set. A reclaimed birth is
 //     in every reader's past; an aborted first creation is marked unborn BEFORE
 //     its record is withdrawn, under this same lock (see
-//     [lifeWithdrawal.withdrawLocked]), so there is no moment at which it reads
+//     [lifeWithdrawal.withdrawPinnedLocked]), so there is no moment at which it reads
 //     as neither recorded nor unborn.
 //
 // A nil snapshot answers for the present: born unless unborn.

@@ -124,6 +124,14 @@ func (g *Graph[N, W]) restoreEdgeRelTypeSlotsInfo(src graph.NodeID, recs []edgeS
 	}
 	changed := n > 0
 	for j := range writes {
+		if writes[j].Outcome == lpgrestore.LabelSlotDemoted {
+			// The cell held another instance type (rmp #3305), which moves to
+			// the per-handle map beside the column label that replaced it.
+			il, _ := slotInstance(writes[j].Prev)
+			k := edgeKey{src: src, dst: writes[j].Dst}
+			g.addHandleTypeToMap(k, slotHandleAt(handles, writes[j].Idx), il, tx)
+			continue
+		}
 		if writes[j].Outcome != lpgrestore.LabelSlotOccupied {
 			continue
 		}

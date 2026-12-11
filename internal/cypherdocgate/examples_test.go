@@ -326,6 +326,18 @@ var historicalDocs = map[string]bool{
 	// assert nothing about the record; bench/r4audit/shortestpath_test.go
 	// reproduces the figures.
 	filepath.Join("docs", "benchmarks", "shortest-path-bidir-2026-07-27.md"): true,
+	// Publishes the 93 Cypher queries of the Portal BASE benchmark catalogue
+	// (rmp #3300). They cannot run meaningfully here: they read the Portal BASE
+	// graph model (33 labels, 39 relationship types), which no fixture of this
+	// gate holds, so against one they would return no rows and pass vacuously;
+	// and a $name the catalogue lists with a value ($limit = 50, $minContracts,
+	// $goodsCeiling, …) stands for a constant written into the query, not a
+	// bound parameter. The same queries, with those constants substituted, are
+	// executed on the synthetic sample and checked row by row against golden
+	// digests by bench/perf/tasks/portalbase (questions_*.go,
+	// questions_*_test.go, golden/questions_<section>.golden), a stronger check
+	// than this gate's no-error one.
+	filepath.Join("docs", "benchmarks", "portalbase-questions.md"): true,
 	// Quotes the three reproductions of rmp #2316 — an edge CREATE and an edge
 	// DELETE that a later clause of the same statement does not observe, and the
 	// node CREATE that it does — to name the shapes the investigation is about.

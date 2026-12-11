@@ -103,7 +103,7 @@ func TestFusedRewrite_PackedDateColumn(t *testing.T) {
 		b = b.set(7, i, i+1, dateVal(d))
 	}
 	b = b.set(1, 0, len(days), Int64Value(0))
-	b = b.Compact().(*edgePropCols)
+	b = b.compactHot()
 	packed := false
 	for i := range b.cols {
 		packed = packed || b.cols[i].packedDate

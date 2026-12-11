@@ -1,0 +1,26 @@
+# Portal BASE family (rmp #3299), reference script: the first three years of
+# the real snapshot (2012, 2013, 2014: contracts, announcements and
+# modifications of those years) plus the whole entity registry. Links to
+# records of other years follow the unresolved-link rules of the package
+# documentation. Fetch verifies (or downloads) the files against the pinned
+# manifest; every file's record count must equal the manifest; both ingestion
+# paths are measured, each followed by the open and the schema build, three
+# rounds; Verify requires the reopened store to hold exactly the ingested
+# counts per label and type.
+seed = 20261208
+scale = small
+portalbase.years = 2012,2013,2014
+fsync.latency = false
+---
+PortalBaseFetch
+PortalBaseParse
+{ "Rounds"
+  PortalBaseIngest(path: "bulk")
+  PortalBaseOpen
+  PortalBaseSchema
+  PortalBaseIngest(path: "txn")
+  PortalBaseOpen
+  PortalBaseSchema
+  NewRound
+} : 3
+RepSumByNameRound

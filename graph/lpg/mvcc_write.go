@@ -995,7 +995,15 @@ func (g *Graph[N, W]) armMVCC() {
 // name says what it is for.
 //
 // Must be called before any write and never concurrently with another operation.
-func (g *Graph[N, W]) disarmMVCCForTest() {
+func (g *Graph[N, W]) disarmMVCCForTest() { g.disarmMVCC() }
+
+// disarmMVCC turns the versioning substrate off. Besides the tests, its only
+// caller is the private build of internal/lpgbuild ([Graph.beginBuild]), which
+// applies it to a graph that has never been written and arms it again with
+// [Graph.armMVCC] before the graph is shared (rmp #3306).
+//
+// Must be called before any write and never concurrently with another operation.
+func (g *Graph[N, W]) disarmMVCC() {
 	g.mvccArmed = false
 	g.labelDeltas = false
 	g.propDeltas = false

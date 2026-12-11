@@ -27,7 +27,7 @@ const (
 // nodeRefGraph builds nodeRefNodes :P nodes with four properties each and
 // nodeRefOutDegree outgoing :K relationships per node, each carrying one
 // property. Every node therefore has in-degree and out-degree nodeRefOutDegree.
-func nodeRefGraph(t *testing.T) *lpg.Graph[string, float64] {
+func nodeRefGraph(t testing.TB) *lpg.Graph[string, float64] {
 	t.Helper()
 	g := lpg.New[string, float64](adjlist.Config{})
 	t.Cleanup(func() { _ = g.Close() })

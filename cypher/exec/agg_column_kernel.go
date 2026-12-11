@@ -75,7 +75,7 @@ type aggKernel interface {
 // DISTINCT-wrapped aggregate, whose factory returns a wrapper type — falls back to a
 // [boxedKernel]. The probe instance is discarded for the vectorized kernels and
 // re-created per group by [boxedKernel] via the same factory, so no state leaks.
-func buildAggKernels(factories []funcs.AggregatorFactory) []aggKernel {
+func buildAggKernels(factories []funcs.AggregatorFactory, budget *byteBudget) []aggKernel {
 	kernels := make([]aggKernel, len(factories))
 	for i, f := range factories {
 		switch f().(type) {
@@ -92,7 +92,7 @@ func buildAggKernels(factories []funcs.AggregatorFactory) []aggKernel {
 		case *funcs.MaxAgg:
 			kernels[i] = &minMaxKernel{isMax: true}
 		default:
-			kernels[i] = &boxedKernel{factory: f}
+			kernels[i] = &boxedKernel{factory: f, budget: budget}
 		}
 	}
 	return kernels
@@ -517,11 +517,17 @@ func (k *minMaxKernel) result(gid int) expr.Value {
 type boxedKernel struct {
 	factory funcs.AggregatorFactory
 	aggs    []funcs.Aggregator
+	// budget is the owning operator's byte budget; every aggregator the kernel
+	// creates is bound to its statement memory account (rmp #3378). nil binds
+	// nothing.
+	budget *byteBudget
 }
 
 func (k *boxedKernel) grow(ngroups int) {
 	for len(k.aggs) < ngroups {
-		k.aggs = append(k.aggs, k.factory()) // factory() returns an Init-ed aggregator
+		a := k.factory() // factory() returns an Init-ed aggregator
+		k.budget.bindAggregator(a)
+		k.aggs = append(k.aggs, a)
 	}
 }
 

@@ -280,7 +280,7 @@ func writeProperties[N comparable, W any](
 	newArena func() *propValueArena,
 	bufSize int,
 ) (size int64, crc uint32, err error) {
-	return writePropertiesSlots(w, g, at, snapKeys, newArena, bufSize, false)
+	return writePropertiesSlots(w, g, at, snapKeys, newArena, bufSize, false, nil)
 }
 
 // writePropertiesSlots is [writeProperties] choosing which slots a pair's edge
@@ -302,6 +302,7 @@ func writePropertiesSlots[N comparable, W any](
 	newArena func() *propValueArena,
 	bufSize int,
 	allEdgeSlots bool,
+	cp *cancelPoll,
 ) (size int64, crc uint32, err error) {
 	defer metrics.Time("store.snapshot.WriteProperties").Stop()
 
@@ -377,7 +378,7 @@ func writePropertiesSlots[N comparable, W any](
 		// not a key-table race, so it fails the write at once instead of
 		// retrying.
 		var werr error
-		cerr := streamNodePropertyRecords(g, at, keys, arena, func(rec *NodePropertyEntry) error {
+		cerr := streamNodePropertyRecords(g, at, keys, arena, cp, func(rec *NodePropertyEntry) error {
 			n, err := writeNodePropRecord(&nodeBody, scratch[:], rec)
 			if err != nil {
 				werr = err
@@ -388,7 +389,7 @@ func writePropertiesSlots[N comparable, W any](
 			return nil
 		})
 		if cerr == nil {
-			cerr = streamEdgePropertyRecords(g, at, keys, arena, allEdgeSlots, func(rec *EdgePropertyEntry) error {
+			cerr = streamEdgePropertyRecords(g, at, keys, arena, allEdgeSlots, cp, func(rec *EdgePropertyEntry) error {
 				n, err := writeEdgePropRecord(&edgeBody, scratch[:], rec)
 				if err != nil {
 					werr = err
@@ -588,6 +589,7 @@ func streamNodePropertyRecords[N comparable, W any](
 	at *lpg.Snapshot,
 	keys []string,
 	arena *propValueArena,
+	cp *cancelPoll,
 	emit func(*NodePropertyEntry) error,
 ) error {
 	idx := buildKeyIndex(keys)
@@ -630,6 +632,9 @@ func streamNodePropertyRecords[N comparable, W any](
 		})
 	}
 	for _, id := range collectInternedNodeIDs(g) {
+		if err := cp.poll(); err != nil {
+			return err
+		}
 		curNodeID = uint64(id)
 		clear(out)
 		out = out[:0]
@@ -679,6 +684,7 @@ func streamEdgePropertyRecords[N comparable, W any](
 	keys []string,
 	arena *propValueArena,
 	allSlots bool,
+	cp *cancelPoll,
 	emit func(*EdgePropertyEntry) error,
 ) error {
 	idx := buildKeyIndex(keys)
@@ -717,6 +723,9 @@ func streamEdgePropertyRecords[N comparable, W any](
 		coalesce[ki] = val
 	}
 	for _, srcID := range collectInternedNodeIDs(g) {
+		if err := cp.poll(); err != nil {
+			return err
+		}
 		neighbours, _ := adj.LoadEntry(srcID)
 		if len(neighbours) == 0 || (!allSlots && allSlotsHandled(g.EntryViewAsOf(srcID, at))) {
 			continue

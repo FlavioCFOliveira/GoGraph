@@ -1,0 +1,25 @@
+# Out-of-core family (rmp #3248): bulk load from an edge feed to a csrfile
+# under data.dir, the file's size (DiskBytes, unit byte), mmap open, full scan,
+# and the external BFS and PageRank over the mapping, swept over the published
+# concurrency levels. Each result is verified against its in-memory
+# counterpart; two runs do identical work (bench/perf/perftest). The header's
+# data_dir and the "tier2/medium" annotation state the medium: a RAM-drive run
+# supports no production I/O conclusion.
+seed = 20261207
+scale = tiny
+tier2.iters = 1
+workers = sweep(w: 1, 8, 64, 256, 1024)
+---
+{ "Load" BulkLoad(degree: 8) } : 3
+DiskBytes
+{ "Open" CSRFileOpen } : 10
+CSRFileOpen(keep: true)
+{ "Tier2"
+  Tier2Sources
+  [ CSRFileScan ] : ${workers}
+  [ { ExternBFS } : ${tier2.iters} ] : ${workers}
+  ExternPageRank(tolerance: 1e-6)
+  NewRound
+} : 5
+ResetSystem(erase: true)
+RepSumByName

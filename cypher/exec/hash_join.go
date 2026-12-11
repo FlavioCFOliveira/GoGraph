@@ -158,7 +158,7 @@ func (op *HashJoin) Init(ctx context.Context) error {
 	op.bucketIdx = 0
 	op.probeEOS = false
 	op.outBuf = op.outBuf[:0]
-	op.budget.reset()
+	op.budget.begin(ctx, memHashEntry)
 	if err := op.build.Init(ctx); err != nil {
 		return err
 	}
@@ -192,7 +192,7 @@ func (op *HashJoin) buildTable() error {
 			continue
 		}
 		if op.budget.charge(r) {
-			return ErrHashJoinMemoryExceeded
+			return op.budget.fail(ErrHashJoinMemoryExceeded)
 		}
 		// The copy is REQUIRED and cannot be elided (rmp #2702): cp is retained
 		// in op.table for the ENTIRE probe phase — hundreds of thousands of
@@ -323,6 +323,7 @@ func (op *HashJoin) Close() error {
 	op.bucket = nil
 	op.probeRow = nil
 	op.outBuf = nil
+	op.budget.end()
 	if buildErr != nil {
 		return buildErr
 	}

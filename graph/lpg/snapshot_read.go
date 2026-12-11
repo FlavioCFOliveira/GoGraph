@@ -28,6 +28,7 @@ package lpg
 import (
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
+	"github.com/FlavioCFOliveira/GoGraph/internal/scalarseam"
 )
 
 // ── node labels ──────────────────────────────────────────────────────────────
@@ -310,7 +311,7 @@ func (g *Graph[N, W]) NodePropertyScalarByIDAsOf(id graph.NodeID, key string, s 
 		present bool
 	)
 	if s != nil && sh.d != nil {
-		sv, present = propScalarAsOfLockedSnap(sh, id, pid, s)
+		sv, present = propScalarAsOfLockedSnap(sh.m[id], sh.d[id], pid, s)
 	} else {
 		bag := sh.m[id]
 		sv, present = bag.getScalar(pid)
@@ -319,15 +320,158 @@ func (g *Graph[N, W]) NodePropertyScalarByIDAsOf(id graph.NodeID, key string, s 
 	return sv, present
 }
 
+// nodePropScalarsInline is the number of keys [Graph.NodePropertyScalarsByIDAsOf]
+// resolves without allocating.
+const nodePropScalarsInline = 8
+
+// NodePropertyScalarsByIDAsOf reads several properties of id at s in one call
+// (rmp #3336): out[i] and present[i] are exactly what
+// [Graph.NodePropertyScalarByIDAsOf] returns for keys[i] at s. out and present
+// must be at least as long as keys.
+//
+// It takes the node's property-shard read lock and looks the node up once for
+// all the keys, instead of once per key, and decodes a wide bag's header once.
+// The keys are read under that one lock, so the answers are also mutually
+// consistent when s is nil. It allocates nothing for up to eight keys.
+//
+// Safe for concurrent use.
+func (g *Graph[N, W]) NodePropertyScalarsByIDAsOf(id graph.NodeID, keys []string, s *Snapshot, out []PropertyScalar, present []bool) {
+	var (
+		pidBuf   [nodePropScalarsInline]PropertyKeyID
+		knownBuf [nodePropScalarsInline]bool
+	)
+	pids, known := pidBuf[:0], knownBuf[:0]
+	if len(keys) > nodePropScalarsInline {
+		pids, known = make([]PropertyKeyID, 0, len(keys)), make([]bool, 0, len(keys))
+	}
+	for _, k := range keys {
+		pid, ok := g.pkeys.Lookup(k)
+		pids, known = append(pids, pid), append(known, ok)
+	}
+	// The same lock, snapshot gate and per-key version walk as
+	// [Graph.NodePropertyScalarByIDAsOf]; a node with no undo record reads its
+	// current bag, which is what that walk reads for it.
+	sh := g.nodePropShardFor(id)
+	sh.mu.RLock()
+	if head := snapUndoHead(sh, id, s); head != nil {
+		cur := sh.m[id]
+		for i, pid := range pids {
+			if known[i] {
+				out[i], present[i] = propScalarAsOfLockedSnap(cur, head, pid, s)
+			} else {
+				out[i], present[i] = PropertyScalar{}, false
+			}
+		}
+	} else {
+		bag := sh.m[id]
+		bag.getScalars(pids, known, out, present)
+	}
+	sh.mu.RUnlock()
+}
+
+// nodePropertyScalarsHintedAsOf is [Graph.NodePropertyScalarsByIDAsOf] through
+// the caller-owned memo h (rmp #3342), for the read view view: out[i] and
+// present[i] are exactly what that read returns for keys[i] at s.
+//
+// h is reset when it was built for another view or another key list, so it
+// never outlives the view it serves. Each key is interned-id-resolved once per
+// view (a key not yet interned is looked up again on every call, since a later
+// write may intern it); a wide bag is read through the position memo of
+// [propBag.getScalarsHinted]. A node with undo records at s takes the per-key
+// version walk, unchanged. It allocates nothing once h has grown to keys.
+func (g *Graph[N, W]) nodePropertyScalarsHintedAsOf(view any, id graph.NodeID, keys []string, s *Snapshot, h *scalarseam.Hint, out []PropertyScalar, present []bool) {
+	if !h.Matches(view, keys) {
+		h.Reset(view, keys)
+	}
+	slots := h.Slots
+	for i := range slots {
+		if !slots[i].Known {
+			if pid, ok := g.pkeys.Lookup(keys[i]); ok {
+				slots[i].PID, slots[i].Known = uint32(pid), true
+			}
+		}
+	}
+	sh := g.nodePropShardFor(id)
+	sh.mu.RLock()
+	h.Resolves++
+	// One lookup of the bag and, when s can need it, of the undo chain, for
+	// every key (rmp #3351).
+	bag := sh.m[id]
+	if head := snapUndoHead(sh, id, s); head != nil {
+		for i := range slots {
+			if slots[i].Known {
+				out[i], present[i] = propScalarAsOfLockedSnap(bag, head, PropertyKeyID(slots[i].PID), s)
+			} else {
+				out[i], present[i] = PropertyScalar{}, false
+			}
+		}
+	} else {
+		bag.getScalarsHinted(slots, &h.Searches, out, present)
+	}
+	sh.mu.RUnlock()
+}
+
+// nodePropertyScalarHintedAsOf is [Graph.NodePropertyScalarByIDAsOf] for
+// keys[0] through the caller-owned memo h (rmp #3346), for the read view view:
+// it returns exactly what that read returns for keys[0] at s. keys must hold
+// exactly one key; its slice identity is what binds h to it.
+//
+// h is reset when it was built for another view or another key list, exactly
+// as [Graph.nodePropertyScalarsHintedAsOf] resets it. The key is
+// interned-id-resolved once per view (a key not yet interned is looked up again
+// on every call, since a later write may intern it); a wide bag is read through
+// the position memo of [propBag.getScalarHinted]. A node with undo records at
+// s takes the per-key version walk, unchanged. It allocates nothing once h has
+// grown to the key.
+func (g *Graph[N, W]) nodePropertyScalarHintedAsOf(view any, id graph.NodeID, keys []string, s *Snapshot, h *scalarseam.Hint) (PropertyScalar, bool) {
+	if !h.Matches(view, keys) {
+		h.Reset(view, keys)
+	}
+	sl := &h.Slots[0]
+	if !sl.Known {
+		pid, ok := g.pkeys.Lookup(keys[0])
+		if !ok {
+			return PropertyScalar{}, false
+		}
+		sl.PID, sl.Known = uint32(pid), true
+	}
+	sh := g.nodePropShardFor(id)
+	sh.mu.RLock()
+	h.Resolves++
+	var (
+		sv      PropertyScalar
+		present bool
+	)
+	bag := sh.m[id]
+	if head := snapUndoHead(sh, id, s); head != nil {
+		sv, present = propScalarAsOfLockedSnap(bag, head, PropertyKeyID(sl.PID), s)
+	} else {
+		sv, present = bag.getScalarHinted(sl, &h.Searches)
+	}
+	sh.mu.RUnlock()
+	return sv, present
+}
+
+// snapUndoHead returns the head of id's undo chain when a read at s must walk
+// it, nil when the current bag is the answer: s is nil, or the shard or the node
+// has no undo record. The caller holds the shard's read lock.
+func snapUndoHead(sh *nodePropShard, id graph.NodeID, s *Snapshot) *nodePropDelta {
+	if s == nil || sh.d == nil {
+		return nil
+	}
+	return sh.d[id]
+}
+
 // propScalarAsOfLockedSnap is [propStringAsOfLockedSnap] for every scalar kind:
-// the same walk over id's undo records, applying only pid's, so it yields the
-// value the rebuilt bag would hold without rebuilding it. The caller holds the
-// shard's read lock.
-func propScalarAsOfLockedSnap(sh *nodePropShard, id graph.NodeID, pid PropertyKeyID, snap *Snapshot) (PropertyScalar, bool) {
-	cur := sh.m[id]
+// the same walk over a node's undo records, applying only pid's, so it yields
+// the value the rebuilt bag would hold without rebuilding it. cur and head are
+// the node's current bag and undo-chain head (sh.m[id] and sh.d[id]), which a
+// caller reading several keys looks up once for all of them (rmp #3351). The
+// caller holds the shard's read lock.
+func propScalarAsOfLockedSnap(cur propBag, head *nodePropDelta, pid PropertyKeyID, snap *Snapshot) (PropertyScalar, bool) {
 	undone, present := false, false
 	var val PropertyValue
-	for d := sh.d[id]; d != nil; d = d.next {
+	for d := head; d != nil; d = d.next {
 		if snap.visible(d.info, d.ts, snap.startTS, snap.txID) {
 			break
 		}

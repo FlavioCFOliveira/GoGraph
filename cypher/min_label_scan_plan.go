@@ -75,10 +75,14 @@ import (
 
 // minLabelScanBuildCount counts how many times the planner has re-anchored a
 // multi-label node scan on a smaller-cardinality label than Labels[0]. It is a
-// diagnostic seam read only by the in-package differential test to assert the
-// substitution actually fired (or, under a guard, did not). It is process-global
-// and monotonic; tests snapshot it before/after a query rather than resetting
-// it, so concurrent tests do not interfere.
+// diagnostic seam read only by in-package tests to assert the substitution
+// actually fired (or, under a guard, did not). It is process-global and
+// monotonic; tests snapshot it before/after a query rather than resetting it.
+//
+// It counts only builds whose engine sets [Engine.countMemoHitsForTest]
+// (carried as buildOpts.countMinLabelScanForTest), so a production build never
+// writes it: an unconditional Add was one shared atomic write per execution of
+// every re-anchored plan (rmp #3370).
 var minLabelScanBuildCount atomic.Uint64
 
 // labelIDResolver exposes a stable label id used only to break ties between
@@ -261,7 +265,9 @@ func buildMinLabelScanIfEnabled(
 	// scan underneath rendered "(not measured)" under PROFILE (rmp #2665).
 	filter := exec.NewFilter(profileIntermediate(bopts, scanOp),
 		newRowPredicate(residualPred, schema, lw.g, params, reg, bopts))
-	minLabelScanBuildCount.Add(1)
+	if bopts.countMinLabelScanForTest {
+		minLabelScanBuildCount.Add(1)
+	}
 	return filter, true, nil
 }
 

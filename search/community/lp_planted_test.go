@@ -10,15 +10,15 @@ import (
 
 // TestLabelPropagation_Planted runs label propagation on a planted-
 // partition graph with k=5 communities of 80 nodes each (40% intra,
-// 1% inter) and asserts NMI >= 0.70 against the ground-truth block
+// 1% inter) and asserts NMI >= 0.95 against the ground-truth block
 // labels.
 //
-// LP is a greedy fixed-point algorithm that can converge to a
-// suboptimal partition. On the canonical seed=42 instance it
-// stabilises at 3 communities (NMI ≈ 0.74), which is the expected
-// lower bound for this implementation. The threshold of 0.70 is
-// chosen to allow for small variance while remaining above a
-// purely random assignment. For higher NMI, use [Leiden].
+// The threshold was 0.70 while LabelPropagation used a deterministic
+// NodeID-order, smallest-label rule, which stabilised at 3 communities
+// (NMI ≈ 0.74) on this instance. Since rmp #3269 it follows Raghavan,
+// Albert and Kumara 2007 (random order and tie-break), which recovers all
+// 5 blocks (NMI 1.0 for each of seeds 0..199, measured), so the test now
+// asserts NMI >= 0.95 for the default seed.
 
 func TestLabelPropagation_Planted(t *testing.T) {
 	t.Parallel()
@@ -54,8 +54,8 @@ func TestLabelPropagation_Planted(t *testing.T) {
 	}
 
 	nmiVal := nmi(pred, gtLive, p.NumCommunities, k)
-	if nmiVal < 0.70 {
-		t.Errorf("LabelPropagation Planted: NMI = %.4f, want >= 0.70 (NumCommunities=%d)",
+	if nmiVal < 0.95 {
+		t.Errorf("LabelPropagation Planted: NMI = %.4f, want >= 0.95 (NumCommunities=%d)",
 			nmiVal, p.NumCommunities)
 	}
 }

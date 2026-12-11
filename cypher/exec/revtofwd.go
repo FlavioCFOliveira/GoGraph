@@ -312,6 +312,59 @@ func (m *revToFwdMemo) get(
 	return m.table
 }
 
+// RevToFwdSource returns a reverse→forward position table SHARED across
+// operators for the CSR pair (fwd, rev), or nil when it holds none for that exact
+// pair (rmp #3328).
+//
+// # Why operators need one
+//
+// [revToFwdMemo] amortises the O(V+E) build across the re-Inits of ONE operator,
+// but the operator tree is rebuilt for every execution of a statement, so a query
+// repeated against an unchanged graph rebuilt the whole table every time —
+// 85–87 % of CPU on the Portal BASE `<-[:T*a..b]-` queries at 8 workers. The table
+// is a pure function of the pair, so whoever caches the pair can cache it too.
+//
+// # The contract an implementation must honour
+//
+//   - A non-nil result MUST equal [BuildRevToFwd](fwd, rev) element for element.
+//     The simplest way to honour it is to build it with that function.
+//   - It MUST be immutable: every operator reads it and none writes it, from as
+//     many goroutines as share the pair.
+//   - It MUST be safe for concurrent use.
+//
+// nil is always a correct answer: the operator then builds its own table through
+// its [revToFwdMemo], exactly as without a source.
+type RevToFwdSource func(fwd, rev CSRAdjacency) []uint64
+
+// BuildRevToFwd builds the reverse-CSR-position → forward-CSR-position table of
+// the pair (fwd, rev): the table [VarLengthExpand], [ShortestPath] and
+// [AllShortestPaths] build for a reverse-traversing search, indexed by reverse
+// position, with [unresolvedFwdPos] (^uint64(0)) for a slot that has no forward
+// counterpart. It is exported for a [RevToFwdSource] implementation, which must
+// return exactly this table.
+func BuildRevToFwd(fwd, rev CSRAdjacency) []uint64 {
+	return buildRevToFwd(
+		fwd.VerticesSlice(), fwd.EdgesSlice(), fwd.HandlesSlice(),
+		rev.VerticesSlice(), rev.EdgesSlice(), rev.HandlesSlice(),
+	)
+}
+
+// resolve returns the table for the pair (fwd, rev), whose arrays the remaining
+// arguments are: src's shared table when src is non-nil and holds one for the
+// pair, otherwise the memoised per-operator table ([revToFwdMemo.get]).
+func (m *revToFwdMemo) resolve(
+	src RevToFwdSource, fwd, rev CSRAdjacency,
+	fwdVerts []uint64, fwdEdges []graph.NodeID, fwdHandles []uint64,
+	revVerts []uint64, revEdges []graph.NodeID, revHandles []uint64,
+) []uint64 {
+	if src != nil {
+		if t := src(fwd, rev); t != nil {
+			return t
+		}
+	}
+	return m.get(fwdVerts, fwdEdges, fwdHandles, revVerts, revEdges, revHandles)
+}
+
 // firstElem returns a pointer to s[0], or nil for an empty slice. Two slices
 // with the same first element and the same length view the same array range.
 func firstElem[T any](s []T) *T {

@@ -41,6 +41,7 @@ func layoutMemoEngine(t *testing.T) *Engine {
 		}
 	}
 	e := NewEngine(g)
+	e.countMemoHitsForTest = true // the memo hit counters are off in production (rmp #3363)
 	if _, err := e.RunInTx(context.Background(), "CREATE INDEX FOR (n:Big) ON (n.k)", nil); err != nil {
 		t.Fatal(err)
 	}
@@ -113,7 +114,7 @@ func TestLayoutMemo_CachedMatchesRebuilt(t *testing.T) {
 // TestLayoutMemo_ContentMismatchGetsFreshSnapshot pins the exactness rule: a
 // stored snapshot is returned only for an identical schema.
 func TestLayoutMemo_ContentMismatchGetsFreshSnapshot(t *testing.T) {
-	var lm layoutMemo
+	lm := layoutMemo{counting: true}
 	key := new(int)
 	a := lm.rowSchemaAt(&lm.filter, key, map[string]int{"n": 0, "m": 1})
 	b := lm.rowSchemaAt(&lm.filter, key, map[string]int{"n": 0, "m": 1})

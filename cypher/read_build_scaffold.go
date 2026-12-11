@@ -65,6 +65,9 @@ type readBuildScaffold struct {
 	// memo is the label resolver's per-statement bitmap memo (rmp #3011), held
 	// here so it costs no allocation of its own. See [labelBitmapMemo].
 	memo labelBitmapMemo
+	// pairMemo is the statement's CSR pair memo (rmp #3291), held here so it
+	// costs no allocation of its own. See [csrPairMemo].
+	pairMemo csrPairMemo
 
 	// evals holds the subquery and pattern evaluators. It is nil until a row
 	// first evaluates an EXISTS/COUNT subquery, a pattern predicate or a pattern
@@ -123,6 +126,11 @@ func (sc *readBuildScaffold) init(
 	// A read-only statement at a pinned snapshot observes one state throughout
 	// (rmp #2732); a present-time view (a rendering build) does not.
 	sc.bopts.pinnedRead = rv.Snapshot() != nil
+	// One instant for the whole statement, so the pair and column it resolves
+	// may be resolved once (rmp #3291); a present-time view re-resolves.
+	if rv.Snapshot() != nil {
+		sc.bopts.csrPairMemo = &sc.pairMemo
+	}
 	return &sc.walker, &sc.labelSrc, &sc.bopts
 }
 
@@ -162,6 +170,9 @@ func (sc *readBuildScaffold) evaluators() *readEvaluators {
 	ev.patEval.adjacencyCountsDisabled = disabled
 	ev.subEval.bind(sc.params, &sc.bopts)
 	ev.patEval.bind(sc.params, &ev.subEval)
+	// A pinned read-only statement observes one state throughout, so a pattern
+	// predicate's verdict may be reused across its rows (rmp #3344).
+	ev.patEval.memoVerdicts = sc.bopts.pinnedRead
 	sc.evals = ev
 	return ev
 }

@@ -59,6 +59,7 @@ import (
 	"slices"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
+	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 )
 
 // slotHandleAt returns the stable handle of adjacency slot i, or 0 when the
@@ -335,22 +336,57 @@ func (g *Graph[N, W]) setSlotRelTypeLocked(k edgeKey, ordinal int, lid LabelID, 
 	}
 	idx := slots[ordinal]
 	labels := g.adj.LoadEntryLabels(k.src)
-	var cur uint32
-	if idx < len(labels) {
-		cur = labels[idx]
+	cur := slotLabelAt(labels, idx)
+	// The cell may also carry the slot's instance type (rmp #3305): only its
+	// column half is the slot's column label.
+	next, outcome := mergeSlotColumn(cur, enc)
+	switch outcome {
+	case slotColumnHeld:
+		return true, false
+	case slotColumnOccupied:
+		return true, g.addPairOverflowLocked(k, lid, tx)
 	}
-	switch cur {
-	case 0:
-		one := [1]int{idx}
-		n, err := g.adj.Writer(tx.adjTx()).SetEdgeLabelSlotsAt(k.src, k.dst, one[:], enc)
-		if adjErr(tx, err) != nil {
-			return true, false
-		}
-		return true, n > 0
-	case enc:
+	one := [1]int{idx}
+	n, err := g.adj.Writer(tx.adjTx()).SetEdgeLabelSlotsAt(k.src, k.dst, one[:], next)
+	if adjErr(tx, err) != nil {
 		return true, false
 	}
-	return true, g.addPairOverflowLocked(k, lid, tx)
+	if outcome == slotColumnDemoted {
+		// The cell held another instance type, which cannot share it with a
+		// different column label: it moves to the per-handle map.
+		il, _ := slotInstance(cur)
+		g.addHandleTypeToMap(k, slotHandleAt(handles, idx), il, tx)
+	}
+	return true, n > 0
+}
+
+// The outcomes of [mergeSlotColumn].
+const (
+	slotColumnWritten = iota
+	slotColumnHeld
+	slotColumnOccupied
+	slotColumnDemoted
+)
+
+// mergeSlotColumn decides the free-slot write of the column label enc onto a
+// cell cur, as the snapshot restore's bulk form does
+// ([adjlist.AdjList] label_restore.go): the column half takes enc when it is
+// free, holds it when it carries it, keeps another label; a cell holding only a
+// different instance type takes enc as a plain column label and the instance
+// type must move to the per-handle map (slotColumnDemoted).
+func mergeSlotColumn(cur, enc uint32) (uint32, int) {
+	switch col := adjlist.LabelColumnValue(cur); {
+	case col == enc:
+		return cur, slotColumnHeld
+	case cur == 0:
+		return enc, slotColumnWritten
+	case col != 0:
+		return cur, slotColumnOccupied
+	case cur&slotValueMax == enc:
+		return cur | slotColBit, slotColumnWritten
+	default:
+		return enc, slotColumnDemoted
+	}
 }
 
 // AddEdgeRelTypeOverflowByID adds name to the OVERFLOW list of the directed pair

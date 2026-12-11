@@ -44,22 +44,40 @@ func ehFixture(t *testing.T, nodes int) (data []byte, base LoadedSnapshot, dir s
 // payload, checking the header's declared length against it.
 func ehPayload(t *testing.T, file []byte) []byte {
 	t.Helper()
-	if len(file) < 16 || binary.LittleEndian.Uint32(file[4:8]) != edgeHandlesFormatVersion {
-		t.Fatalf("not a version-%d edgehandles.bin", edgeHandlesFormatVersion)
+	if len(file) < 8 {
+		t.Fatal("not an edgehandles.bin")
 	}
 	dec, err := zstd.NewReader(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer dec.Close()
-	payload, err := dec.DecodeAll(file[16:], nil)
-	if err != nil {
-		t.Fatal(err)
+	switch v := binary.LittleEndian.Uint32(file[4:8]); v {
+	case edgeHandlesFormatVersion:
+		// Version 5: groups, end marker, count. Returned in the version-4
+		// payload form — count, then groups — so one parser serves both.
+		p, err := dec.DecodeAll(file[8:], nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(p) < 9 || p[len(p)-9] != 0 {
+			t.Fatal("version-5 payload does not end with the end marker and count")
+		}
+		out := append([]byte(nil), p[len(p)-8:]...)
+		return append(out, p[:len(p)-9]...)
+	case edgeHandlesFormatVersionPoint, edgeHandlesFormatVersionTemporal:
+		payload, err := dec.DecodeAll(file[16:], nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if declared := binary.LittleEndian.Uint64(file[8:16]); declared != uint64(len(payload)) {
+			t.Fatalf("declared payload length %d, decoded %d", declared, len(payload))
+		}
+		return payload
+	default:
+		t.Fatalf("not a column-layout edgehandles.bin: version %d", v)
+		return nil
 	}
-	if declared := binary.LittleEndian.Uint64(file[8:16]); declared != uint64(len(payload)) {
-		t.Fatalf("declared payload length %d, decoded %d", declared, len(payload))
-	}
-	return payload
 }
 
 // ehV1 returns a row payload as a version-1 file: the bytes the writer produced
@@ -70,10 +88,10 @@ func ehV1(payload []byte) []byte {
 	return append(out, payload...)
 }
 
-// ehV3 returns a current-version file declaring declared bytes whose zstd
-// stream holds frame (already compressed).
+// ehV3 returns a version-4 file (the layout of version 3 and 4) declaring
+// declared bytes whose zstd stream holds frame (already compressed).
 func ehV3(declared uint64, frame []byte) []byte {
-	return ehZstdFile(edgeHandlesFormatVersion, declared, frame)
+	return ehZstdFile(edgeHandlesFormatVersionPoint, declared, frame)
 }
 
 // ehZstdFile returns a file of the given zstd-framed version declaring declared

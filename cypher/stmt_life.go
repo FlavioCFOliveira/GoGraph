@@ -23,6 +23,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 )
 
 // stmtLife owns, or borrows, one statement's read snapshot.
@@ -52,6 +53,11 @@ type stmtLife struct {
 	cancel context.CancelFunc
 	// quota is the engine's deferred-result counter, decremented on release.
 	quota *atomic.Int64
+	// mem is a streamed statement's memory account (rmp #3378), closed on
+	// release after the operator tree, with memEntry the plan-cache entry that
+	// learns its peak. nil when the statement is not accounted.
+	mem      *memtrack.Stmt
+	memEntry *planCacheEntry
 }
 
 // own makes l the owner of snap, which l releases.
@@ -83,6 +89,10 @@ func (l *stmtLife) release() {
 	}
 	if l.rs != nil {
 		l.closeTree()
+	}
+	if l.mem != nil {
+		endStmtMemory(l.memEntry, l.mem)
+		l.mem = nil
 	}
 	if l.owns {
 		l.g.EndRead(l.snap)

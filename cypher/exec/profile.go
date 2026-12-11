@@ -87,9 +87,13 @@ import (
 //   - a morsel-parallel leaf implements no [PlanChildren], so [PlanTree] stops at
 //     it and a measurement taken below it would be unreachable anyway.
 //
-// The leaf therefore reports the rows it emitted and the time its own Next and
-// FillChunk calls took on the driving goroutine: the whole parallel phase
-// attributed to one node. That is a deliberate contract, not a limitation of the
+// The leaf therefore reports the rows it emitted and the wall-clock time its own
+// Init, Next, FillChunk and rowCountHint calls took on the driving goroutine: the
+// whole parallel phase — the source walk and worker start in Init, and the worker
+// join in whichever of rowCountHint or the first Next runs it — attributed to one
+// node (rmp #3379). The time is wall-clock on the driving goroutine, not a sum of
+// the workers' busy time: a sum would exceed the parent's inclusive time and make
+// the parent's exclusive cost negative. That is a deliberate contract, not a limitation of the
 // wrapper. Showing the inside would mean rendering one sub-tree per morsel, or
 // merging N morsel sub-trees into one synthetic tree; both change what PROFILE
 // reports, so neither is done here.
@@ -178,7 +182,7 @@ type Profiler struct {
 func NewProfiler() *Profiler { return &Profiler{} }
 
 // Wrap returns op instrumented to record the rows it emits and the time its own
-// Next/FillChunk calls take, preserving every capability op exposes. It returns
+// Init, Next, FillChunk and rowCountHint calls take, preserving every capability op exposes. It returns
 // op unchanged when op is nil or already wrapped, so a double-wrap cannot
 // double-count.
 func (p *Profiler) Wrap(op Operator) Operator {
@@ -326,10 +330,10 @@ type profiledNode interface {
 }
 
 // profiledOp measures one operator: the rows it emits and the wall-clock time
-// spent inside its own Next.
+// spent inside its own Init, Next, FillChunk and rowCountHint calls.
 //
-// The time is inclusive: a pipelined operator's Next pulls from its children, so
-// their cost is inside its measurement. The children are wrapped too, so a
+// The time is inclusive: a pipelined operator's Init and Next call its
+// children's, so their cost is inside its measurement. The children are wrapped too, so a
 // reader obtains an operator's exclusive cost by subtracting its children's —
 // the same arithmetic a reader of Neo4j's PROFILE performs, and the reason each
 // node reports its own total rather than a pre-computed exclusive figure that
@@ -350,8 +354,22 @@ type profiledOp struct {
 	ended bool
 }
 
-// Init delegates, counting the invocation. It is not timed: folding it into a
-// per-row measurement would distort what the profile is for.
+// Init delegates, counting the invocation and accumulating its elapsed time.
+//
+// # Why Init is timed (rmp #3379)
+//
+// An operator's work is not confined to Next. A scan leaf walks its access path
+// in Init ([AllNodesScan], [collectNodeIDs]), and a morsel-parallel leaf both
+// walks the source and starts its workers there. Until #3379 Init was untimed,
+// and PROFILE reported `ParallelScanProject (rows=200, time=4µs)` for a phase a
+// plain Run measured at 1.86 ms: the walk ran in Init and the worker join in
+// [profiledOp.rowCountHint], both outside every timed call.
+//
+// Timing Init in EVERY wrapper, not only in the parallel leaves', is what keeps
+// times inclusive: a parent's Init calls its children's, so the parent's interval
+// contains the child's, exactly as for Next. Timing only the leaf would report a
+// child slower than its parent, and the subtraction a reader performs to obtain
+// an exclusive cost would go negative.
 //
 // The count is what tells a consumer of [profiledOp.rows] whether that figure
 // describes ONE execution. An operator on the inner side of [Apply],
@@ -362,7 +380,10 @@ type profiledOp struct {
 // divides its `actual rows` by `nloops`.
 func (p *profiledOp) Init(ctx context.Context) error {
 	p.inits++
-	return p.inner.Init(ctx)
+	start := time.Now()
+	err := p.inner.Init(ctx)
+	p.elapsed += time.Since(start)
+	return err
 }
 
 // Next delegates, counting the row and accumulating the elapsed time.
@@ -398,11 +419,20 @@ func (p *profiledOp) PlanChildren() []Operator {
 // "no sound upper bound is known". Forwarding unconditionally keeps the hint
 // reachable through the wrapper, so an allocation bound derived from it is not
 // silently lost to profiling.
+//
+// The call is timed (rmp #3379): a morsel-parallel leaf's hint joins its workers
+// ([ParallelScanProject.rowCountHint]), and the materialise drain asks for the
+// hint before its first Next, so the whole worker phase ran inside this call.
+// Untimed, that phase was attributed to no operator at all.
 func (p *profiledOp) rowCountHint() (int, bool) {
-	if h, ok := p.inner.(rowCountHinter); ok {
-		return h.rowCountHint()
+	h, ok := p.inner.(rowCountHinter)
+	if !ok {
+		return 0, false
 	}
-	return 0, false
+	start := time.Now()
+	n, ok := h.rowCountHint()
+	p.elapsed += time.Since(start)
+	return n, ok
 }
 
 func (p *profiledOp) planUnwrap() Operator { return p.inner }

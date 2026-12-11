@@ -55,7 +55,7 @@ type sourceSlots struct {
 	nbs   []graph.NodeID
 	labs  []uint32
 	aux   adjlist.AuxColumn
-	block *edgePropCols
+	block edgePropsView
 	// keys holds one key per slot, neighbour<<32 | position, sorted: a pair's
 	// slots are one contiguous run in ascending position, found by a binary
 	// search over this one contiguous array.
@@ -103,7 +103,7 @@ func (v *ReadView[N, W]) buildSourceSlots(srcID graph.NodeID) *sourceSlots {
 		nbs:   ev.Neighbours,
 		labs:  ev.Labels,
 		aux:   ev.Aux,
-		block: asEdgePropCols(ev.Aux),
+		block: propsOf(ev.Aux),
 		keys:  make([]uint64, n),
 	}
 	for i, nb := range s.nbs {
@@ -268,7 +268,7 @@ func (v *ReadView[N, W]) forEachEdgePropertyBySlots(s *sourceSlots, dstID graph.
 		return false
 	}
 	block := s.block
-	if block == nil {
+	if block.none() {
 		return true
 	}
 	n := minInt(len(s.nbs), block.lenOrZero())
@@ -292,7 +292,7 @@ func (v *ReadView[N, W]) edgePropertyBySlots(s *sourceSlots, dstID graph.NodeID,
 	if !v.propsCurrent(s) {
 		return PropertyValue{}, false, false
 	}
-	if s.block == nil {
+	if s.block.none() {
 		return PropertyValue{}, false, true
 	}
 	n := minInt(len(s.nbs), s.block.lenOrZero())
@@ -315,7 +315,7 @@ func (v *ReadView[N, W]) edgeHasPropertyBySlots(s *sourceSlots, dstID graph.Node
 	if !v.propsCurrent(s) {
 		return false, false
 	}
-	if s.block == nil {
+	if s.block.none() {
 		return false, true
 	}
 	n := minInt(len(s.nbs), s.block.lenOrZero())

@@ -5,29 +5,33 @@ designed to scale from in-memory graphs to graphs that exceed RAM.
 
 ## Status
 
-**Current release: `v0.18.0`.** This is the project's **twenty-fifth
+**Current release: `v0.19.0`.** This is the project's **twenty-sixth
 release**, published at a pre-1.0 baseline: under Semantic Versioning a
 `0.y.z` version signals that the public API is **not yet stable** and may
 change without a major bump while the module matures toward `1.0.0`.
-`v0.18.0` is a pre-1.0 **MINOR** release of **162 commits** — 156 changes
-and 6 merges — from **four sprints**: 371 (*Find and optimize excessive
-memory usage*), 372 (*Store each edge property once, in slot columns*), 375
-(*Test-suite efficiency campaign*) and 376 (*Bug fixes and improvements*).
+`v0.19.0` is a pre-1.0 **MINOR** release of **147 commits** — 134 changes
+and 13 merges — from **five sprints**: 377 (*Lucene Inspired Benchmark
+Framework*), 378 (*Cypher CSR pair cache miss dedup and temporal map key
+validation*), 379 (*Exact warmup and compare values from recorded
+integers*), 380 (*Benchmark with Portal Base*) and 381 (*Bug Fixing
+261210*).
 
-**This release breaks the exported API and the on-disk format.** 34 exported
-changes in the Cypher pipeline packages (`cypher/exec`, `cypher/ir`,
-`cypher/expr`, `cypher/ast`, `cypher/parser`) are incompatible. A store is
-migrated in place on its first open and is then **refused by `v0.17.2` and
-earlier**: back up a store before its first open if a rollback must remain
-possible.
+**No exported identifier changed incompatibly, but one on-disk format
+did.** `edgehandles.bin` is written at format 5, which **`v0.18.0` and
+earlier refuse**: back up a store before its first checkpoint under
+`v0.19.0` if a rollback must remain possible. `go.mod` and `go.sum` are
+unchanged.
 
-**What it adds:** `CALL { … }` subqueries and `CALL { … } IN TRANSACTIONS`,
-`COLLECT { … }`, the `POINT` type, relationship and bit-sliced indexes,
-`USING` query hints, property-type constraints, dynamic property keys, and
-Bolt `PULL` results streamed with bounded memory. Edge properties are stored
-once: on the 2.2 GB measurement store, open time fell from **47 s to
-15.0 s** and the live heap from **4 132 MiB to 1 701 MiB**. GO-2026-6865 is
-fixed by upgrading `klauspost/compress` to v1.20.5.
+**What it adds:** the GQL `||` concatenation operator, `STRING + scalar`
+concatenation through `toString()`, a statement memory budget
+(`EngineOptions.MemoryBudget`, `MaxStatementMemory`,
+`MemoryAdmissionWait`), cancellable `ExplainCtx` variants, synchronous
+(Graphalytics CDLP) label propagation, and the `gograph-bench` benchmark
+framework with the 100-question Portal BASE benchmark. On that benchmark
+the single-worker latency sum fell from **98.64 s to 33.34 s**. It also
+fixes an abort that could undo a concurrent acknowledged node write, and
+stricter temporal, duration and list rules now raise errors where
+`v0.18.0` returned `null` or a silent default.
 
 The two compliance invariants remain in force: the module is **100 %
 openCypher TCK-compliant at the execution level** (**3 897/3 897
@@ -36,9 +40,9 @@ ACID-compliant**.
 
 The module uses the conventional Go path
 `github.com/FlavioCFOliveira/GoGraph` and is fetchable with
-`go get github.com/FlavioCFOliveira/GoGraph@v0.18.0`. See
+`go get github.com/FlavioCFOliveira/GoGraph@v0.19.0`. See
 [CHANGELOG.md](CHANGELOG.md) and
-[release-notes/v0.18.0.md](release-notes/v0.18.0.md) for the full release
+[release-notes/v0.19.0.md](release-notes/v0.19.0.md) for the full release
 narrative, the behaviour changes a caller must know about, and what the
 release does **not** establish.
 

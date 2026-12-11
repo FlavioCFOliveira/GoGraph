@@ -75,6 +75,36 @@ func TestE2E_InTransactions(t *testing.T) {
 	}
 }
 
+// TestE2E_InTransactions_FailureMessage is the regression test of rmp #3364
+// (GH #31): a batch that fails with a cause other than a serialization conflict
+// reached the client as the generic internal-error text, hiding which batch
+// failed and how many stay committed. The message now carries the engine's
+// prefix and the sanitised cause.
+func TestE2E_InTransactions_FailureMessage(t *testing.T) {
+	ctx := context.Background()
+	driver, _ := newDriverForTest(t)
+	session := driver.NewSession(ctx, neo4j.SessionConfig{})
+	defer session.Close(ctx)
+
+	// One row per batch; row 4 (i = 0) divides by zero, so batches 1..3 commit.
+	res, err := session.Run(ctx,
+		"UNWIND [1,2,3,0,5] AS i CALL { WITH i CREATE (:Probe {v: 10/i}) } IN TRANSACTIONS OF 1 ROWS", nil)
+	if err == nil {
+		_, err = res.Consume(ctx)
+	}
+	assertNeo4jCode(t, err, "Neo.DatabaseError.Statement.ExecutionFailed")
+	var ne *neo4j.Neo4jError
+	errors.As(err, &ne) // assertNeo4jCode proved it matches
+	const want = "cypher: CALL { … } IN TRANSACTIONS failed in batch 4, which was rolled back; " +
+		"3 earlier batch(es) remain committed: eval: ArithmeticError: / by zero"
+	if ne.Msg != want {
+		t.Fatalf("message = %q, want %q", ne.Msg, want)
+	}
+	if got := runRead(ctx, t, session, "MATCH (n:Probe) RETURN count(n) AS c", nil); got[0]["c"] != int64(3) {
+		t.Fatalf("committed :Probe nodes = %v, want the 3 of batches 1..3", got)
+	}
+}
+
 // assertNeo4jCode fails unless err is a Neo4jError carrying code.
 func assertNeo4jCode(t *testing.T, err error, code string) {
 	t.Helper()

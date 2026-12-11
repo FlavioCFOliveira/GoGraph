@@ -2181,6 +2181,9 @@ func authErrorCode(err error) string {
 //     resource caps, transaction-too-large, index/procedure misuse — see
 //     [isClientFaultErr]) → the error text, which is the client's own
 //     diagnostic (task #1353).
+//   - A serialization conflict → the conflict's own message.
+//   - A [cypher.InTransactionsError] → its prefix (failed batch, committed
+//     batches), ": ", and its cause sanitised by these same rules (rmp #3364).
 //   - All other errors → a generic message with a session ID for log correlation.
 func (s *Session) sanitiseErr(err error) string {
 	if err == nil {
@@ -2205,6 +2208,16 @@ func (s *Session) sanitiseErr(err error) string {
 	// reading driver logs the one fact worth having (rmp #2300).
 	if errors.Is(err, mvcc.ErrSerializationConflict) {
 		return err.Error()
+	}
+	// A failed CALL { … } IN TRANSACTIONS batch (rmp #3364): the batch it hit and
+	// the count of committed batches are the client's to know — earlier batches
+	// stay committed and a blind retry would apply them twice. The prefix is the
+	// engine's own ([cypher.InTransactionsError.Prefix]) and names no internal
+	// state; the cause passes through every rule above, so an internal cause is
+	// still replaced by the generic text.
+	var ite *cypher.InTransactionsError
+	if errors.As(err, &ite) {
+		return ite.Prefix() + ": " + s.sanitiseErr(ite.Err)
 	}
 	// All other errors (internal engine, storage, unexpected): generic + session ID.
 	return fmt.Sprintf("An internal error occurred. See server logs for details (session: %s).", s.id)

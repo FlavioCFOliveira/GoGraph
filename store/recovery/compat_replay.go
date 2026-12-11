@@ -1,15 +1,12 @@
 package recovery
 
 import (
-	"context"
 	"encoding/binary"
-	"log/slog"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/lpgrestore"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
-	"github.com/FlavioCFOliveira/GoGraph/internal/snaprestore"
 	"github.com/FlavioCFOliveira/GoGraph/store/snapshot"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
@@ -88,8 +85,11 @@ type compatReplay struct {
 	// store, by directed pair: what that build's per-pair read returned. Nil for
 	// any other store.
 	pairProps map[[2]graph.NodeID]map[string]lpg.PropertyValue
-	// mixedPairs and slotMissing are what the snapshot restore counted.
+	// mixedPairs and slotMissing are what the snapshot restore counted; both
+	// stay 0 for a store with no snapshot.
 	mixedPairs, slotMissing int
+	// hasSnapshot reports whether the store had a snapshot to restore.
+	hasSnapshot bool
 }
 
 // compatPageWords is the number of 64-bit words of one page of record bits:
@@ -101,9 +101,9 @@ const compatPageBits = compatPageWords * 64
 
 // newCompatReplay returns the replay state of a pre-A history; undirected
 // selects the per-(source, handle) bits and the per-pair shadow of a legacy
-// undirected store.
-func newCompatReplay(undirected bool) *compatReplay {
-	c := &compatReplay{}
+// undirected store, and hasSnapshot records whether the store has a snapshot.
+func newCompatReplay(undirected, hasSnapshot bool) *compatReplay {
+	c := &compatReplay{hasSnapshot: hasSnapshot}
 	if undirected {
 		c.slotBits = map[[2]uint64]struct{}{}
 		c.pairProps = map[[2]graph.NodeID]map[string]lpg.PropertyValue{}
@@ -330,21 +330,4 @@ func compatByHandleHandle(kind txn.OpKind, rest []byte) (uint64, bool) {
 		body = after
 	}
 	return trailingHandle(body)
-}
-
-// logPreARestore logs what the restore of a snapshot written before rmp #3138
-// counted: the pairs that mix slots with and without an edgehandles.bin record
-// (condition C4), where the restored state may differ from what the old build's
-// Cypher read when a slot was appended after the pair's last per-pair write, and
-// the records whose handle named no slot. A mixed pair is a warning; otherwise
-// the line is informational.
-func logPreARestore(stats snaprestore.EdgeHandleRestoreStats) {
-	level := slog.LevelInfo
-	if stats.MixedPairs > 0 {
-		level = slog.LevelWarn
-	}
-	slog.Default().Log(context.Background(), level,
-		"recovery: restoring a snapshot written before the single edge-property format (rmp #3138); the store is migrated before it is opened",
-		slog.Int("mixed_pairs", stats.MixedPairs),
-		slog.Int("records_without_slot", stats.SlotMissing))
 }

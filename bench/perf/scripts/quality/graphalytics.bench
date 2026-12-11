@@ -1,0 +1,24 @@
+# Large-scale Graphalytics result checks (rmp #3263; Lucene §11 #19): GoGraph's
+# BFS, Dijkstra (SSSP), WCC, PageRank (fixed iterations), the specification's
+# synchronous CDLP over GoGraph's CSR, and LCC from CountTriangles, on the LDBC
+# Graphalytics kgs dataset (832 247 vertices, 17 891 698 undirected weighted
+# edges), each compared with the dataset's reference output: exact match
+# (BFS, CDLP), equivalence (WCC), |r-s| <= 1e-4·|r| (PR, LCC, SSSP). A
+# mismatch fails the run. PageRankError reports the PR L1 and maximum error.
+# The dataset (69 MB archive) is fetched into graphalytics.dir on first use;
+# the soak-layer test runs this script (bench/perf/tasks/quality).
+seed = 20261207
+scale = large
+---
+GraphalyticsGraph(dataset: "kgs")
+{ "Graphalytics"
+  GraphalyticsCheck(algorithm: "BFS", graph: "kgs")
+  GraphalyticsCheck(algorithm: "SSSP", graph: "kgs")
+  GraphalyticsCheck(algorithm: "WCC", graph: "kgs")
+  GraphalyticsCheck(algorithm: "PR", graph: "kgs")
+  GraphalyticsCheck(algorithm: "CDLP", graph: "kgs")
+  GraphalyticsCheck(algorithm: "LCC", graph: "kgs")
+  PageRankError(graph: "kgs")
+}
+QualityReport
+RepSumByName

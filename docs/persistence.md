@@ -666,7 +666,7 @@ store migrates it before `recovery.Open` returns:
 1. The snapshot is restored with the v1 rule above. The number of pairs that
    hold both a slot an `edgehandles.bin` record names and a slot no record names
    (`mixed_pairs`), and the number of records whose handle names no slot
-   (`records_without_slot`), are counted and logged in one line.
+   (`records_without_slot`), are counted. A store with no snapshot has 0 of each.
 2. The WAL suffix is replayed with the compatibility rule: one bit per slot
    records whether the relationship had a by-handle record. A per-pair Set or
    Del frame writes only the slots whose bit is clear, and the first by-handle
@@ -676,11 +676,20 @@ store migrates it before `recovery.Open` returns:
    the usual swap, and the WAL below its redo position is reclaimed.
 4. The control file is rewritten at version 2 (`wal.Writer.MarkFormatCurrent`).
 
+Every migration, with or without a snapshot, logs exactly one record to
+`slog.Default()`, immediately after step 4 succeeds:
+`snapshot=<bool> mixed_pairs=<n> records_without_slot=<n>`, at `INFO`, or at
+`WARN` when `mixed_pairs` is greater than 0. A recovery that does not reach step
+4 logs no migration record.
+
 A crash before step 3 publishes its snapshot leaves the pre-migration store, and
 the next open repeats the migration, which is deterministic. A crash after the
 publication and before step 4 leaves a version-6 manifest beside a version-1
 control file; the next clean open only reclaims the folded segments and rewrites
-the control file. An unclean recovery opens read-only and does not migrate.
+the control file, then logs exactly one `INFO` record with the same message,
+`completed=true snapshot=true`, and no counts, which that open cannot recover. A
+failed rewrite logs nothing. An unclean recovery opens read-only, does not
+migrate, and logs no migration record.
 
 After the migration a build that predates version 6 refuses the store: the
 manifest by `snapshot.ErrManifestUnsupported`, and the version-2 control file by
@@ -1114,6 +1123,15 @@ authoritative for *what such a slot is*, but the label column is what
 omitting it would leave every Cypher-created relationship's type absent
 from those answers after a restart.
 
+Since rmp #3305 the slot's 4-byte label cell also holds the relationship's
+first by-handle type in memory, marked by its high bits, so the per-handle
+type map no longer needs an entry for it. `labels.bin` records only the cell's
+**column half** — exactly the value the column held before — so its layout and
+its bytes are unchanged, and the by-handle type is still written to and read
+from `edgehandles.bin`. Loading any snapshot puts the first type of each
+`edgehandles.bin` record back into its slot's cell; that is the whole migration
+of a store written before rmp #3305.
+
 #### Reading a version-1 file
 
 Format version 1 had no `slot` field and keyed an edge record by
@@ -1312,13 +1330,21 @@ bytes as written, that is the compressed form.
 | Offset | Field         | Type                                                   |
 |--------|---------------|--------------------------------------------------------|
 | 0      | magic         | uint32 LE = `0x44484553` (`'SEHD'`)                    |
-| 4      | formatVersion | uint32 LE (currently 4)                                |
-| 8      | payloadLen    | uint64 LE, the decompressed payload length in bytes    |
-| 16     | payload       | one zstd frame (RFC 8878) holding payloadLen bytes     |
+| 4      | formatVersion | uint32 LE (currently 5)                                |
+| 8      | payload       | one zstd frame (RFC 8878), streamed                    |
 
-The decompressed version-3 payload (rmp #3153) is a `uint64` LE record count
-followed by **row groups**. Integers inside a group are uvarints; a string is a
-uvarint length and its bytes.
+The decompressed version-5 payload (rmp #3305) is the **row groups**, then an
+end marker (uvarint `0`, where a group would start with its record count), then
+the `uint64` LE record count, which must equal the records the groups held.
+Nothing in the file is sized before the body is written, so the writer streams
+each group into the frame as the walk completes it and never holds the body.
+Integers inside a group are uvarints; a string is a uvarint length and its
+bytes.
+
+Versions 3 and 4 hold the same groups behind an 8-byte `payloadLen` field at
+offset 8 (the decompressed payload length, also the zstd frame content size),
+with the record count at the start of the payload and no end marker; version 4
+may hold the point kind, version 3 not. Both are still read.
 
 | Group field | Content |
 |-------------|---------|
@@ -1351,11 +1377,14 @@ The writer encodes each key column with the smallest encoding that applies
 holds no global tables and no second copy of the body.
 
 The readers bound every group before producing a record from it: `n` at most
-the records left; `groupLen` at most 64 MiB unless the group holds one record;
+the records left (versions 3 and 4) or at most 65,536 (version 5);
+`groupLen` at most 64 MiB unless the group holds one record;
 at most 16 Mi property values; every table index, set length (≤ 1 Mi), string
 length (≤ 1 MiB), value length (≤ 1 GiB), dictionary index and run checked
-against its table or block; every block consumed exactly; and a `recordCount`
-that the payload cannot hold at 5 bytes per record refused. A CONST or
+against its table or block; every block consumed exactly; a version-3 or
+version-4 `recordCount` that the payload cannot hold at 5 bytes per record
+refused; and a version-5 payload that ends before its end marker, whose count
+disagrees with its groups, or that holds a byte after the count refused. A CONST or
 dictionary scalar is decoded once and shared by the relationships that hold it;
 a `Bytes` or `List` value is decoded per relationship. A group's bytes are read
 as they arrive, so a declared length allocates no more than the data present.

@@ -167,7 +167,7 @@ func (op *Top) Init(ctx context.Context) error {
 	op.kvBuf = op.kvBuf[:0]
 	op.built = false
 	op.emitIdx = 0
-	op.budget.reset()
+	op.budget.begin(ctx, memTopEntry)
 	return op.child.Init(ctx)
 }
 
@@ -200,6 +200,7 @@ func (op *Top) Close() error {
 	op.rows = nil
 	op.kvBuf = nil
 	op.permBuf = nil
+	op.budget.end()
 	return op.child.Close()
 }
 
@@ -304,7 +305,7 @@ func (op *Top) consumeAndFinish() error {
 			cp := make(Row, len(row))
 			copy(cp, row)
 			if op.budget.charge(cp) {
-				return ErrSortMemoryExceeded
+				return op.budget.fail(ErrSortMemoryExceeded)
 			}
 			op.rows = append(op.rows, cp)
 			seq++
@@ -624,7 +625,7 @@ func (op *Top) replaceWorst(row Row, scratch []expr.Value, seq int) error {
 	e := &op.h.entries[0]
 	op.budget.release(e.bytes)
 	if op.budget.retain(size) {
-		return ErrSortMemoryExceeded
+		return op.budget.fail(ErrSortMemoryExceeded)
 	}
 	e.row = cp
 	e.bytes = size

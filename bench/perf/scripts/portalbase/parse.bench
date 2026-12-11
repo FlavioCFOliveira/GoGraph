@@ -1,0 +1,13 @@
+# Portal BASE family (rmp #3299): fetch and parse of the full 2026-12-06
+# snapshot without building a graph. PortalBaseParse reads, normalises and
+# maps every record of every file, and its Verify requires the volumes the
+# graph would have, exactly as docs/benchmarks/portalbase-dataset.md measured
+# them (12 550 026 nodes, 48 934 476 relationships). It needs ~2 GB of memory,
+# so it runs where the full ingestion (ingest.bench) does not fit.
+seed = 20261208
+scale = large
+fsync.latency = false
+---
+PortalBaseFetch
+{ "Rounds" PortalBaseParse NewRound } : 3
+RepSumByNameRound

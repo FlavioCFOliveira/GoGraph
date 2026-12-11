@@ -1,8 +1,9 @@
 package cypher
 
 // pattern_eval_incoming_bench_test.go — rmp #2901: the cost of an incoming
-// pattern-predicate hop whose far end is UNBOUND, the leg that scans every
-// interned node for arcs into the bound one.
+// pattern-predicate hop whose far end is UNBOUND. Until rmp #3316 that leg
+// scanned every interned node for arcs into the bound one; it now reads the
+// in-edge index, so a miss and a hit cost O(in-degree) whatever n is.
 //
 // The graph is a ring of n nodes, every node linked to the next by one :R arc,
 // plus one node with no incoming arc at all. A MISS probes that node, so the scan

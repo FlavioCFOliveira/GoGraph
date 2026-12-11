@@ -57,7 +57,7 @@ func (c *entityCell) setNode(v expr.Value) expr.Value {
 	if !ok || c.g == nil {
 		return v
 	}
-	if _, resolved := c.g.AdjList().Mapper().Resolve(graph.NodeID(iv)); !resolved {
+	if !c.g.AdjList().Mapper().Exists(graph.NodeID(iv)) {
 		return v
 	}
 	c.rel, c.id = false, uint64(iv)

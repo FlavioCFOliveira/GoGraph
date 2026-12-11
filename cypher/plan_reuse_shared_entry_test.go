@@ -480,6 +480,7 @@ func TestReadBuildScaffoldWiring(t *testing.T) {
 // function is pure.
 func TestCountVarRewriteMemoIsConsultedAndAgrees(t *testing.T) {
 	eng := newSharedEntryRig(t)
+	eng.countMemoHitsForTest = true // the memo hit counters are off in production (rmp #3363)
 	ctx := context.Background()
 	// count(n) over a labelled scan: the count(<bare pattern-bound variable>)
 	// spelling the rewrite exists for. A count(*) query would leave the rewrite

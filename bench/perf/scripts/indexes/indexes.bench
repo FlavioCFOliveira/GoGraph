@@ -1,0 +1,45 @@
+# Index family (rmp #3244): build every index kind from a scan of the graph,
+# run every seek against it (each answer checked against a naive scan computed
+# in setup), then the IndexedWrite A/B: the same writes with and without index
+# maintenance, counterbalanced A B B A inside every round, because the variant
+# run second measured about 8 % slower at p50 whichever it was (rmp #3277, R6).
+# Unindexed writes leave the indexes stale, so the indexes are rebuilt before
+# the second indexed block and verified after each indexed block.
+seed = 20261207
+workers = sweep(w: 1, 8, 64, 256, 1024)
+scale = small
+---
+IndexOpen
+{ "Rounds"
+  IndexBuild(kind: "label")
+  IndexBuild(kind: "hash")
+  IndexBuild(kind: "btree")
+  IndexBuild(kind: "bsi")
+  IndexBuild(kind: "count")
+  IndexBuild(kind: "relprop")
+  IndexBuild(kind: "stats")
+  [ { "SeekEqHash" SeekEq(kind: "hash") > : 16 ] : ${workers}
+  [ { "SeekEqBTree" SeekEq(kind: "btree") > : 16 ] : ${workers}
+  [ { "SeekRangeBTree" SeekRange(kind: "btree") > : 16 ] : ${workers}
+  [ { "SeekRangeBSI" SeekRange(kind: "bsi") > : 16 ] : ${workers}
+  [ { "BSISum" BSISum > : 16 ] : ${workers}
+  [ { "LabelScan" LabelScan > : 2 ] : ${workers}
+  [ { "CountLookup" CountLookup > : 16 ] : ${workers}
+  [ { "RelPropSeek" RelPropSeek > : 16 ] : ${workers}
+  [ { "StatsEstimate" StatsEstimate > : 16 ] : ${workers}
+  [ { "IndexedWrite" IndexedWrite(indexes: true) > : 4 ] : ${workers}
+  IndexVerify
+  [ { "UnindexedWrite" IndexedWrite(indexes: false) > : 4 ] : ${workers}
+  [ { "UnindexedWrite" IndexedWrite(indexes: false) > : 4 ] : ${workers}
+  IndexBuild(kind: "label")
+  IndexBuild(kind: "hash")
+  IndexBuild(kind: "btree")
+  IndexBuild(kind: "bsi")
+  IndexBuild(kind: "count")
+  IndexBuild(kind: "relprop")
+  IndexBuild(kind: "stats")
+  [ { "IndexedWrite" IndexedWrite(indexes: true) > : 4 ] : ${workers}
+  IndexVerify
+  NewRound
+} : 5
+RepSumByName

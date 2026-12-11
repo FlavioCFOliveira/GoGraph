@@ -162,7 +162,9 @@ func TestQueryErrorStatuses(t *testing.T) {
 		wantKind   string
 	}{
 		{"syntax error", `{"query":"MATCH (("}`, http.StatusBadRequest, "bad_request"},
-		{"unsupported feature", `{"query":"CALL { RETURN 1 AS x } RETURN x"}`, http.StatusBadRequest, "bad_request"},
+		// Valid syntax that the parser rejects with *parser.SemaError: GoGraph has
+		// no text index kind, so a USING TEXT INDEX hint is an unsupported feature.
+		{"unsupported feature", `{"query":"MATCH (n:Person) USING TEXT INDEX n:Person(name) WHERE n.name = 'a' RETURN n"}`, http.StatusBadRequest, "bad_request"},
 		{"unknown function", `{"query":"RETURN nope(1)"}`, http.StatusUnprocessableEntity, "semantic"},
 		{"malformed json", `{"query":`, http.StatusBadRequest, "bad_request"},
 		{"missing query", `{"params":{}}`, http.StatusBadRequest, "bad_request"},

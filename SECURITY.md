@@ -11,7 +11,8 @@ Security fixes are issued for the following release lines:
 
 | Version line | Status                    | Receives security fixes      |
 |--------------|---------------------------|------------------------------|
-| v0.18.x      | Current (pre-1.0)         | Yes                          |
+| v0.19.x      | Current (pre-1.0)         | Yes                          |
+| v0.18.x      | Superseded by v0.19.x     | No                           |
 | v0.17.x      | Superseded by v0.18.x     | No                           |
 | v0.16.x      | Superseded by v0.17.x     | No                           |
 | v0.15.x      | Superseded by v0.16.x     | No                           |

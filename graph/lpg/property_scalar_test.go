@@ -71,13 +71,13 @@ func TestBagScalarAtAgreesWithDecodeAt(t *testing.T) {
 			var b propBag
 			b.set(k+1, Int64Value(7)) // the record under test is never at offset 0
 			b.set(k, v)
-			if b.buf == nil {
+			if b.bytes() == nil {
 				t.Fatal("expected the stream tier")
 			}
 			check(t, &b, k)
 			check(t, &b, k+2) // absent
 			b.promote(0)
-			if b.m == nil {
+			if b.mapped() == nil {
 				t.Fatal("expected the map tier")
 			}
 			check(t, &b, k)

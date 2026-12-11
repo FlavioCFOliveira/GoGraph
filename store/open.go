@@ -197,6 +197,10 @@ func Open[N comparable, W any](dir string, opts Options[N, W]) (*Opened[N, W], e
 //     bound ([recovery.Result.MaxTxnOps]), and the codecs recovery used.
 //  5. The [DB] teardown owner is assembled over the WAL, with the store's
 //     commit lock wired as the quiesce, followed by [Options.CloseOptions].
+//  6. The recovered adjacency is right-sized
+//     ([github.com/FlavioCFOliveira/GoGraph/graph/adjlist.AdjList.Compact]), so the
+//     growth slack recovery left is not resident for the store's life.
+//     A read-only open runs the same pass.
 //
 // The recovered schema and index payloads live in [Opened.Recovery]; the query
 // layer consumes them from there (cypher.NewEngineWithOpened).
@@ -245,7 +249,9 @@ func Open[N comparable, W any](dir string, opts Options[N, W]) (*Opened[N, W], e
 // of distinct directories are independent and may run concurrently.
 //
 // ctx bounds recovery (step 1); it is checked by recovery at the snapshot
-// boundary and periodically during WAL replay.
+// boundary and periodically during WAL replay. It also stops the compaction
+// pass (step 6) between shards, which leaves the graph consistent and does not
+// fail the open.
 func OpenCtx[N comparable, W any](ctx context.Context, dir string, opts Options[N, W]) (*Opened[N, W], error) {
 	defer metrics.Time("store.Open").Stop()
 	o, err := openCtx(ctx, dir, opts)
@@ -280,7 +286,9 @@ func openCtx[N comparable, W any](ctx context.Context, dir string, opts Options[
 		if !opts.AllowUnclean {
 			return nil, &UncleanRecoveryError[N, W]{Dir: dir, TailErr: tailErr, Result: res}
 		}
-		return openReadOnly(res, opts), nil
+		ro := openReadOnly(res, opts)
+		compactAdjacency(ctx, ro.Graph())
+		return ro, nil
 	}
 	wlog, err := wal.OpenWithSyncLatency(filepath.Join(dir, walFileName), opts.SyncLatency)
 	if err != nil {
@@ -305,12 +313,40 @@ func openCtx[N comparable, W any](ctx context.Context, dir string, opts Options[
 		})
 	}))
 	closeOpts = append(closeOpts, opts.CloseOptions...)
+	compactAdjacency(ctx, st.Graph())
 	return &Opened[N, W]{
 		DB:     New(wlog, closeOpts...),
 		store:  st,
 		wlog:   wlog,
 		result: res,
 	}, nil
+}
+
+// compactAdjacency right-sizes the recovered adjacency
+// ([github.com/FlavioCFOliveira/GoGraph/graph/adjlist.AdjList.Compact]) before the
+// graph is handed to the caller. Recovery rebuilds every entry by appending, so
+// the topology columns and the edge-property columns keep the slack of
+// geometric growth. It would stay resident for the life of the store, and the
+// pointer-bearing part of it is scanned by every GC cycle. Measured on
+// the Portal BASE 2012–2014 store: GC-scanned heap 782 -> 721 MiB, GC CPU per
+// cycle -13 % (rmp #3353, #3358).
+//
+// It is safe here, and changes no durable state:
+//   - recovery has closed its exclusive-build windows, so no shard builder is
+//     open, and the graph is not yet reachable by any caller, so the pass races
+//     no reader and no writer (Compact is safe against both regardless);
+//   - every trimmed entry carries its predecessor's MVCC version chain and the
+//     same live data, so snapshot visibility and conflict detection are
+//     unchanged;
+//   - it writes nothing to the WAL or the directory: the pass is in-memory and
+//     logically a no-op, so checkpoints, snapshots and the next recovery see the
+//     same graph.
+//
+// A cancelled ctx stops the pass between shards; the shards already trimmed are
+// published consistently and the open still succeeds, because the pass only
+// reclaims memory.
+func compactAdjacency[N comparable, W any](ctx context.Context, g *lpg.Graph[N, W]) {
+	g.AdjList().Compact(ctx)
 }
 
 // openReadOnly assembles a read-only [Opened] over an unclean recovery: a

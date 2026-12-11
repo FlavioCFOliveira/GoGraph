@@ -1,0 +1,22 @@
+# Cypher front-end family (rmp #3250): parse, semantic analysis and planning,
+# stage by stage, over the examples statement corpus. Every execution's output
+# is checked against corpus.golden. Planning is measured with a warm plan
+# cache (PrepareWarm) and a cold one (PrepareCold); PrepareCold clears the
+# shared plan cache in its setup, so it runs serially (width 1); the other
+# stages run at ${workers}.
+seed = 20261207
+workers = sweep(w: 1, 8)
+---
+ResetSystem(erase: true)
+{ "Level"
+  FrontendCorpus
+  { "ParseAll" [ { Parse } : * ] : ${workers} }
+  ResetInputs
+  { "SemaAll" [ { Sema } : * ] : ${workers} }
+  ResetInputs
+  { "WarmAll" [ { PrepareWarm } : * ] : ${workers} }
+  FrontendCorpus(width: 1)
+  { "ColdAll" { PrepareCold } : * }
+  NewRound
+} : 2
+RepSumByNameRound

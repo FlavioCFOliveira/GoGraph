@@ -1,0 +1,21 @@
+# LPG and MVCC family (rmp #3243), hot keys: every worker writes the same four
+# nodes. Serialization conflicts are expected outcomes, counted in the
+# "expected" column; any other error fails the run. NodeCreate has no hot-key
+# form (a creation targets a fresh key; creation contention is measured by
+# disjoint.bench); PropGet is a snapshot read and never conflicts.
+seed = 20261207
+workers = sweep(w: 1, 8, 64, 256, 1024)
+scale = small
+---
+MVCCOpen(hot: 4)
+{ "Rounds"
+  [ { "EdgeCreate" EdgeCreate(keys: "hot") > : 8 ] : ${workers}
+  [ { "PropSet" PropSet(keys: "hot") > : 8 ] : ${workers}
+  [ { "PropGet" PropGet(keys: "hot") > : 8 ] : ${workers}
+  [ { "LabelAddRemove" LabelAddRemove(keys: "hot") > : 8 ] : ${workers}
+  [ { "CommitAbortMix" CommitAbortMix(keys: "hot") > : 8 ] : ${workers}
+  Vacuum
+  MVCCVerify
+  NewRound
+} : 5
+RepSumByName
