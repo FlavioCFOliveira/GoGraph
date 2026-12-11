@@ -1,0 +1,504 @@
+package record
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"sync/atomic"
+
+	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/store/undo"
+)
+
+// Record visibility (sprint 382 task 3425, catalogue need N42;
+// docs/storage-format-v1.md §7.2, §7.4, §15.5, §15.7; undo design §1, §2.4,
+// §4.3, §5; gap analysis §13.7; decisions D1a, D8b, D9a).
+//
+// The newest version of every versioned record is in place (D1a); each older
+// version is the before-image of the UPDATE undo record its successor's undo
+// pointer names. A reader at snapshot s resolves the head's stamp through the
+// commit-status table ([mvcc.CommitStatus.StampTS]) and decides with the
+// current engine's own predicate ([mvcc.Visible]), plus the statement rule for
+// its own writes: an own version is visible iff its cid is below the cid the
+// reader captured (§13.7, PostgreSQL CommandId, HeapTupleSatisfiesMVCC). When
+// the head is not visible the reader steps to the version the undo record
+// holds, and so on, until a visible version, an INSERTED version (its
+// predecessor is absent), or a free slot.
+//
+//   - Node: the slot, its body and therefore its inline adjacency block — both
+//     directions, OUT, LOOP and IN — are one version (D8b).
+//   - Dense entry: each entry of a dense sub-tree is a record with its own
+//     header; whether a (node, type) is dense at s is read from the node
+//     version visible at s, never from the tree (a sparse → dense move keeps
+//     the copied entries' stamps and marks them INSERTED).
+//   - Relationship: the slot and its body.
+//   - Properties live in the node or relationship body and share its version;
+//     schema records and user keys resolve through [Visibility.Resolve].
+//
+// Deletions are delete stamps (FlagDeleted) until purge: a visible delete
+// stamp means the record does not exist at s, while a reader that cannot see
+// it steps to the live version before it.
+//
+// # Chain order (termination and corruption)
+//
+// Writers overwrite only versions visible to them (first-updater-wins), so
+// along a chain the versions strictly descend by (commit ts, cid): a
+// version's predecessor is an earlier write of the same transaction (smaller
+// cid) or a committed version with a smaller commit timestamp. The walk checks
+// this at every step; a violation is [ErrCorrupt]. Every chain therefore ends
+// after finitely many steps without an arbitrary cap, and a stale or cyclic
+// pointer fails stop instead of looping or answering with a wrong version.
+//
+// The walk follows an undo pointer only while the purge horizon protects it:
+// a version a registered snapshot cannot see was written by a transaction not
+// yet purged (undo design §4.3).
+
+// Target names the record a version chain belongs to, as its UPDATE undo
+// records name it (§13.3): the target kind, the target id (node or
+// relationship id; the owning node for a dense entry; 0 otherwise) and the
+// key (dense, schema and user-key records).
+//
+// Target is a plain value; Key must not be modified while it is in use.
+type Target struct {
+	// Key is the record key; nil for node and relationship records.
+	Key []byte
+	// ID is the target id.
+	ID uint64
+	// Kind is the undo target kind.
+	Kind undo.TargetKind
+}
+
+// Version is the version of a record visible at a snapshot, as
+// [Visibility.Resolve] found it.
+//
+// A Version is a read-only view; Image aliases the [VisBuffer] it was
+// resolved with and stays valid until that buffer's next use.
+type Version struct {
+	// Image is the before-image of the visible version when it is older than
+	// the newest (Older): the UPDATE record's image, laid out per target kind
+	// (§13.3). Empty otherwise.
+	Image []byte
+	// Header is the visible version's header; zero when no version is visible.
+	Header Header
+	// Older reports that the visible version is not the newest one: Header is
+	// the prevHeader of the UPDATE record whose Image holds the version.
+	Older bool
+	// Exists reports that the record exists at the snapshot: a visible
+	// version that is in use and not a delete stamp.
+	Exists bool
+}
+
+// VisibilityConfig configures [NewVisibility].
+//
+// A VisibilityConfig is a plain value; NewVisibility keeps the pointers.
+type VisibilityConfig struct {
+	// Status is the commit-status table; required.
+	Status *mvcc.CommitStatus
+	// Undo is the undo store; required.
+	Undo *undo.Store
+	// Nodes is the node store; nil refuses node reads with ErrInvalidConfig.
+	Nodes *NodeStore
+	// Rels is the relationship store; nil refuses relationship reads.
+	Rels *RelStore
+	// Dense is the dense adjacency store; nil refuses dense-entry reads.
+	Dense *DenseStore
+	// Chains reads chained node property blocks for index rechecks; nil
+	// refuses them with ErrNoChainStore.
+	Chains *ChainStore
+}
+
+// Visibility resolves record versions at a reader's snapshot.
+//
+// Visibility holds no mutable state and is safe for concurrent use by any
+// number of goroutines; each goroutine passes its own [VisBuffer].
+type Visibility struct {
+	status *mvcc.CommitStatus
+	undo   *undo.Store
+	nodes  *NodeStore
+	rels   *RelStore
+	dense  *DenseStore
+	chains *ChainStore
+}
+
+// NewVisibility returns the visibility resolver over cfg. It fails with an
+// error wrapping [ErrInvalidConfig] when Status or Undo is missing.
+func NewVisibility(cfg VisibilityConfig) (*Visibility, error) {
+	if cfg.Status == nil || cfg.Undo == nil {
+		return nil, fmt.Errorf("%w: visibility needs the commit-status table and the undo store", ErrInvalidConfig)
+	}
+	return &Visibility{status: cfg.Status, undo: cfg.Undo, nodes: cfg.Nodes, rels: cfg.Rels, dense: cfg.Dense, chains: cfg.Chains}, nil
+}
+
+// VisBuffer is the goroutine-local memory of visibility resolution: the undo
+// record copy (about 32 KiB) and, allocated on first use and kept afterwards,
+// a node buffer, a relationship buffer and a chained property block. Callers
+// pool it (sync.Pool) and reuse it across reads, which keeps the steady state
+// free of allocations.
+//
+// A VisBuffer is owned by one goroutine at a time; it is not safe for
+// concurrent use. The zero value is ready to use.
+type VisBuffer struct {
+	undo  undo.ReadBuffer
+	rec   undo.Record
+	node  *NodeBuffer
+	rel   *RelBuffer
+	view  NodeView
+	props []byte
+}
+
+// nodeBuf returns b's node buffer, allocating it on first use.
+func (b *VisBuffer) nodeBuf() *NodeBuffer {
+	if b.node == nil {
+		b.node = new(NodeBuffer)
+	}
+	return b.node
+}
+
+// relBuf returns b's relationship buffer, allocating it on first use.
+func (b *VisBuffer) relBuf() *RelBuffer {
+	if b.rel == nil {
+		b.rel = new(RelBuffer)
+	}
+	return b.rel
+}
+
+// NodeView is the version of a node visible at a snapshot: its slot and its
+// body. Body aliases the [VisBuffer] (or the [NodeBuffer] of the record it was
+// resolved from) and stays valid until that buffer's next use.
+//
+// A NodeView is a read-only view; it is safe for concurrent reads while its
+// buffer is not reused.
+type NodeView struct {
+	// Body is the node body.
+	Body []byte
+	// ID is the node id.
+	ID uint64
+	// Slot is the version's slot: header, descriptor and dynRef.
+	Slot NodeSlot
+}
+
+// Parse validates and returns the body view for entries of entryBytes
+// ([NodeStore.EntryBytes]).
+func (n *NodeView) Parse(entryBytes int) (NodeBody, error) {
+	return ParseNodeBody(n.Slot.Desc, n.Body, entryBytes, n.ID)
+}
+
+// Sees reports whether the version with header h is visible to s by its
+// header alone: the stamp resolved through the commit-status table, own
+// versions by cid. A free slot is never visible. A stamp naming a txid never
+// minted returns an error wrapping [ErrCorrupt].
+func (v *Visibility) Sees(h Header, s mvcc.Snapshot) (bool, error) {
+	if !h.InUse() {
+		return false, nil
+	}
+	ts, err := v.status.StampTS(h.Stamp, s.TxID)
+	if err != nil {
+		return false, fmt.Errorf("%w: %w", ErrCorrupt, err)
+	}
+	return s.SeesTS(ts, h.CID), nil
+}
+
+// Resolve walks the version chain of target t whose newest version has header
+// h and returns the version visible to s (see visibility.go). It reads undo
+// records into b; the returned Image aliases b. Every pointer it follows is
+// checked against the version that names it — undo record kind, owner (the
+// stamp's txid, or the txid the commit-ts index names for a rewritten stamp),
+// target, key and cid — and every predecessor against the chain order; a
+// mismatch returns an error wrapping [ErrCorrupt] (the undo store fail-stops
+// on its own checks). Resolve waits only on latches and page I/O, honouring
+// ctx; it allocates nothing on the hot path.
+func (v *Visibility) Resolve(ctx context.Context, h Header, t Target, s mvcc.Snapshot, b *VisBuffer) (Version, error) {
+	var (
+		older        bool
+		prevTS       uint64
+		prevCID      uint32
+		prevAssigned bool
+	)
+	for {
+		if !h.InUse() {
+			return Version{Older: older}, nil
+		}
+		ts, err := v.status.StampTS(h.Stamp, s.TxID)
+		if err != nil {
+			return Version{}, fmt.Errorf("%w: %w", ErrCorrupt, err)
+		}
+		if prevAssigned {
+			if err := chainOrder(prevTS, prevCID, ts, h.CID); err != nil {
+				return Version{}, err
+			}
+		}
+		if s.SeesTS(ts, h.CID) {
+			ver := Version{Header: h, Older: older, Exists: !h.Has(FlagDeleted)}
+			if older {
+				ver.Image = b.rec.Image
+			}
+			return ver, nil
+		}
+		if h.Has(FlagInserted) {
+			return Version{Older: older}, nil // the predecessor is absent
+		}
+		if h.UndoPtr.IsNull() {
+			return Version{}, corrupt("version invisible to a snapshot has no older version")
+		}
+		if err := ctx.Err(); err != nil {
+			return Version{}, err
+		}
+		want := undo.Expect{Kind: undo.KindUpdate, TargetKind: t.Kind, TargetID: t.ID}
+		if h.Uncommitted() {
+			want.TxID = h.Stamp
+		}
+		rec, err := v.undo.Read(ctx, h.UndoPtr, want, &b.undo)
+		if err != nil {
+			return Version{}, err
+		}
+		if !h.Uncommitted() {
+			// A rewritten stamp (§7.4): the owner is checked through the
+			// commit-ts index while the writer's entry is unpurged.
+			if txid, ok := v.status.TxIDOf(h.Stamp); ok && !mvcc.SameTx(txid, rec.TxID) {
+				return Version{}, corrupt("undo record owner does not match the rewritten stamp")
+			}
+		}
+		switch {
+		case rec.CID != h.CID:
+			return Version{}, corrupt("undo record cid does not match the version that names it")
+		case rec.Flags&undo.FlagInserted != 0:
+			return Version{}, corrupt("insert undo record named by a version that is not INSERTED")
+		case t.Key != nil && !bytes.Equal(rec.Key, t.Key):
+			return Version{}, corrupt("undo record key does not match the chain link")
+		}
+		b.rec = rec
+		prevTS, prevCID, prevAssigned = ts, h.CID, true
+		h = HeaderFromWords(rec.PrevHeader)
+		if err := h.Validate(); err != nil {
+			return Version{}, err
+		}
+		older = true
+	}
+}
+
+// chainOrder checks that the version (ts, cid) may precede the version
+// (prevTS, prevCID) in a chain: both mapped by [mvcc.CommitStatus.StampTS].
+func chainOrder(prevTS uint64, prevCID uint32, ts uint64, cid uint32) error {
+	switch {
+	case ts == prevTS:
+		if cid < prevCID {
+			return nil
+		}
+	case prevTS >= mvcc.TxIDBase:
+		// In flight, own or aborted: its writer overwrote a committed version.
+		if ts < mvcc.TxIDBase {
+			return nil
+		}
+	case ts < prevTS:
+		return nil
+	}
+	return corrupt("version chain out of order")
+}
+
+// Node returns the version of node id visible to s and true, or false when
+// the node does not exist at s (absent, or a visible delete stamp). It reads
+// the newest version into b and walks its chain ([Visibility.NodeVersion]).
+// The returned view aliases b.
+func (v *Visibility) Node(ctx context.Context, id uint64, s mvcc.Snapshot, b *VisBuffer) (*NodeView, bool, error) {
+	if v.nodes == nil {
+		return nil, false, fmt.Errorf("%w: visibility has no node store", ErrInvalidConfig)
+	}
+	rec, err := v.nodes.Read(ctx, id, b.nodeBuf())
+	if err != nil {
+		return nil, false, err
+	}
+	return v.NodeVersion(ctx, rec, s, b)
+}
+
+// NodeVersion returns the version visible to s of the node whose newest
+// version rec holds ([NodeStore.Read]) and true, or false when the node does
+// not exist at s. When rec itself is visible the view aliases rec's buffer;
+// an older version's body is the image's copy or the run its dynRef names
+// ([NodeStore.VersionBody]), read into b.
+func (v *Visibility) NodeVersion(ctx context.Context, rec *NodeRecord, s mvcc.Snapshot, b *VisBuffer) (*NodeView, bool, error) {
+	if v.nodes == nil {
+		return nil, false, fmt.Errorf("%w: visibility has no node store", ErrInvalidConfig)
+	}
+	ver, err := v.Resolve(ctx, rec.Slot.Header, Target{Kind: undo.TargetNode, ID: rec.ID}, s, b)
+	if err != nil || !ver.Exists {
+		return nil, false, err
+	}
+	view := &b.view
+	if !ver.Older {
+		*view = NodeView{Body: rec.Body, ID: rec.ID, Slot: rec.Slot}
+		return view, true, nil
+	}
+	img, err := DecodeNodeImage(ver.Header, ver.Image)
+	if err != nil {
+		return nil, false, err
+	}
+	body, err := v.nodes.VersionBody(ctx, rec.ID, &img, b.nodeBuf())
+	if err != nil {
+		return nil, false, err
+	}
+	*view = NodeView{Body: body, ID: rec.ID, Slot: img.Slot}
+	return view, true, nil
+}
+
+// Rel returns the version of relationship id visible to s and true, or false
+// when the relationship does not exist at s. The returned record aliases b.
+func (v *Visibility) Rel(ctx context.Context, id uint64, s mvcc.Snapshot, b *VisBuffer) (*RelRecord, bool, error) {
+	if v.rels == nil {
+		return nil, false, fmt.Errorf("%w: visibility has no relationship store", ErrInvalidConfig)
+	}
+	rec, err := v.rels.Read(ctx, id, b.relBuf())
+	if err != nil {
+		return nil, false, err
+	}
+	return v.RelVersion(ctx, rec, s, b)
+}
+
+// RelVersion returns the version visible to s of the relationship whose
+// newest version rec holds ([RelStore.Read]) and true, or false when the
+// relationship does not exist at s. When rec itself is visible it is
+// returned; an older version is read into b ([RelStore.ReadVersion]).
+func (v *Visibility) RelVersion(ctx context.Context, rec *RelRecord, s mvcc.Snapshot, b *VisBuffer) (*RelRecord, bool, error) {
+	if v.rels == nil {
+		return nil, false, fmt.Errorf("%w: visibility has no relationship store", ErrInvalidConfig)
+	}
+	id := rec.ID
+	ver, err := v.Resolve(ctx, rec.Slot.Header, Target{Kind: undo.TargetRel, ID: id}, s, b)
+	if err != nil || !ver.Exists {
+		return nil, false, err
+	}
+	if !ver.Older {
+		return rec, true, nil
+	}
+	old, err := v.rels.ReadVersion(ctx, id, ver.Header, ver.Image, b.relBuf())
+	if err != nil {
+		return nil, false, err
+	}
+	return old, true, nil
+}
+
+// DenseEntryAt returns the version visible to s of node's dense entry k and
+// true, or false when the entry does not exist at s. See
+// [Visibility.DenseVersion].
+func (v *Visibility) DenseEntryAt(ctx context.Context, node uint64, k DenseKey, s mvcc.Snapshot, b *VisBuffer) (DenseEntry, bool, error) {
+	if v.dense == nil {
+		return DenseEntry{}, false, fmt.Errorf("%w: visibility has no dense store", ErrInvalidConfig)
+	}
+	e, found, err := v.dense.Get(ctx, node, k)
+	if err != nil || !found {
+		return DenseEntry{}, false, err
+	}
+	return v.DenseVersion(ctx, node, e, s, b)
+}
+
+// DenseVersion returns the version visible to s of the dense entry of node
+// whose newest version is e ([DenseStore.Get], [DenseCursor.Entry]) and true,
+// or false when the entry does not exist at s. The caller consults the dense
+// tree for a (node, type) only when that type is dense in the node version
+// visible at s.
+func (v *Visibility) DenseVersion(ctx context.Context, node uint64, e DenseEntry, s mvcc.Snapshot, b *VisBuffer) (DenseEntry, bool, error) {
+	if v.dense == nil {
+		return DenseEntry{}, false, fmt.Errorf("%w: visibility has no dense store", ErrInvalidConfig)
+	}
+	var key [DenseKeyBytes]byte
+	e.Key.put(&key)
+	ver, err := v.Resolve(ctx, e.Header, Target{Kind: undo.TargetDense, ID: node, Key: key[:]}, s, b)
+	if err != nil || !ver.Exists {
+		return DenseEntry{}, false, err
+	}
+	if !ver.Older {
+		return e, true, nil
+	}
+	old, ok, err := v.dense.UndoVersion(&b.rec)
+	if err != nil {
+		return DenseEntry{}, false, err
+	}
+	if !ok || old.Header != ver.Header {
+		return DenseEntry{}, false, corrupt("dense entry version does not match its undo record")
+	}
+	return old, true, nil
+}
+
+// RecheckNodeProp is the index recheck of D9a for node property indexes: it
+// returns the entry of property key in the version of node id visible to s
+// and true, or false when the node does not exist at s or that version has no
+// such property. The caller compares the entry with the index key (an
+// out-of-line value is read with [PropEntry.Value] through the chain store).
+// A chained property block is read into b; the entry aliases b.
+func (v *Visibility) RecheckNodeProp(ctx context.Context, id uint64, key uint32, s mvcc.Snapshot, b *VisBuffer) (PropEntry, bool, error) {
+	view, ok, err := v.Node(ctx, id, s, b)
+	if err != nil || !ok {
+		return PropEntry{}, false, err
+	}
+	body, err := view.Parse(v.nodes.EntryBytes())
+	if err != nil {
+		return PropEntry{}, false, err
+	}
+	block := body.PropBlock()
+	if ref, chained := body.PropsChain(); chained {
+		if v.chains == nil {
+			return PropEntry{}, false, ErrNoChainStore
+		}
+		if b.props, err = v.chains.ReadChain(ctx, ref, id, b.props[:0]); err != nil {
+			return PropEntry{}, false, err
+		}
+		block = b.props
+	}
+	return FindProp(block, key)
+}
+
+// RecheckRelProp is the index recheck of D9a for relationship property
+// indexes (D10a): the entry of property key in the version of relationship id
+// visible to s and true, or false when the relationship does not exist at s
+// or has no such property. The entry aliases b.
+func (v *Visibility) RecheckRelProp(ctx context.Context, id uint64, key uint32, s mvcc.Snapshot, b *VisBuffer) (PropEntry, bool, error) {
+	rec, ok, err := v.Rel(ctx, id, s, b)
+	if err != nil || !ok {
+		return PropEntry{}, false, err
+	}
+	return FindProp(rec.Props, key)
+}
+
+// VersionGuard is purge's version guard (undo design §4.2 step 3; format
+// §15.6): it reports whether the record whose newest header is h still
+// carries the version committed transaction tx wrote with the UPDATE undo
+// record at ptr — in use, its undo pointer names ptr, and its stamp is tx's
+// txid, tx's commit timestamp or FrozenTS (a stamp rewritten after tx's entry
+// was forgotten, §7.4). Undo positions are unique while ptr's page is live,
+// so a head naming ptr with any other stamp is corruption. A purger applies
+// its work only while the guard holds, which makes a re-run after a crash
+// idempotent.
+func VersionGuard(h Header, tx undo.PurgeTx, ptr undo.Ptr) (bool, error) {
+	if !h.InUse() || h.UndoPtr != ptr {
+		return false, nil
+	}
+	if h.Stamp == tx.TxID || h.Stamp == mvcc.FrozenTS || (tx.CommitTS != 0 && h.Stamp == tx.CommitTS) {
+		return true, nil
+	}
+	return false, corrupt("record head names the purged undo record but carries another stamp")
+}
+
+// HintStamp applies the stamp hint of §7.4 (undo design §5) to the record
+// header whose stamp is word w of words, a page frame's words (the page-cache
+// arena's Words, accessed with sync/atomic only, §1.3). The caller already
+// holds the frame's shared or exclusive latch for another purpose (its own write, the write-back copy,
+// purge); readers never latch to hint. A txid stamp that resolves COMMITTED is
+// rewritten to its commit timestamp, one that resolves absent to FrozenTS, by
+// an 8-byte compare-and-swap; ABORTING, ABORTED and ACTIVE stamps are left as
+// they are. Both stamp forms resolve to the same answer for every snapshot,
+// so the hint is never WAL-logged, never dirties a clean frame and does not
+// bump the frame version: the caller changes nothing else. HintStamp reports
+// whether it rewrote the stamp; it allocates nothing.
+func HintStamp(status *mvcc.CommitStatus, words []uint64, w int) bool {
+	p := &words[w]
+	stamp := atomic.LoadUint64(p)
+	if stamp < mvcc.TxIDBase {
+		return false
+	}
+	switch st, ts := status.Resolve(stamp); st {
+	case mvcc.StatusCommitted:
+		return atomic.CompareAndSwapUint64(p, stamp, ts)
+	case mvcc.StatusAbsent:
+		return atomic.CompareAndSwapUint64(p, stamp, mvcc.FrozenTS)
+	}
+	return false
+}

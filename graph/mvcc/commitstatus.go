@@ -43,7 +43,8 @@ package mvcc
 //
 // A txid stamp whose entry is absent denotes a committed transaction visible to
 // every snapshot: committed entries are forgotten only after purge passed them
-// (commit ts at or below the horizon, every stamp rewritten), aborted entries
+// (commit ts at or below the horizon; stamps need not be rewritten first — an
+// absent entry is exactly "committed, visible to every snapshot"), aborted entries
 // only after every registered reader began after the rollback ended (3390
 // C10), and after a restart the table starts empty while recovery registers
 // every loser as ABORTING before Open returns (DECISION 4303 on 3394). Stamps
@@ -736,10 +737,13 @@ func (t *CommitStatus) release(key uint64) bool {
 }
 
 // Forget removes txid's entry. Purge calls it for a COMMITTED entry once the
-// transaction is purged — its commit timestamp is at or below the horizon and
-// every stamp of it is rewritten — and for an ABORTED entry once
-// [AbortedEntryReclaimable] holds. Afterwards the txid resolves as
-// [StatusAbsent]. The stream must have been released.
+// transaction is purged — its commit timestamp is at or below the horizon —
+// and for an ABORTED entry once [AbortedEntryReclaimable] holds. Afterwards
+// the txid resolves as [StatusAbsent]. Stamps need not be rewritten first: an
+// absent txid resolves as committed and visible to every snapshot (the
+// resolution rule above), which is exact once the commit timestamp is at or
+// below the horizon; the rewrite stays an optional hint (format §7.4). The
+// stream must have been released.
 func (t *CommitStatus) Forget(txid uint64) error {
 	sl, key := t.entry(txid)
 	if sl == nil {
