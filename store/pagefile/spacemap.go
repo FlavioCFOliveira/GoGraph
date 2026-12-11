@@ -40,12 +40,14 @@ const (
 	SpaceAllocated SpaceCode = 1
 	// SpaceOpen: a DYNAMIC page with at least 1/4 of its units free.
 	SpaceOpen SpaceCode = 2
-	// spaceReserved is code 3, invalid in format v1.
-	spaceReserved SpaceCode = 3
+	// SpaceRetired: a B+tree page (dense.bin, index.bin) unlinked from its
+	// tree and not yet free (§6 amendment, D542). The allocator takes FREE
+	// pages only, so it never hands out a RETIRED page.
+	SpaceRetired SpaceCode = 3
 )
 
-// Valid reports whether c is a code of format v1 (0–2).
-func (c SpaceCode) Valid() bool { return c < spaceReserved }
+// Valid reports whether c is a code of format v1 (0–3).
+func (c SpaceCode) Valid() bool { return c <= SpaceRetired }
 
 // String returns the §6 name of c.
 func (c SpaceCode) String() string {
@@ -56,6 +58,8 @@ func (c SpaceCode) String() string {
 		return "ALLOCATED"
 	case SpaceOpen:
 		return "OPEN"
+	case SpaceRetired:
+		return "RETIRED"
 	}
 	return "SpaceCode(" + strconv.Itoa(int(c)) + ")"
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sync/atomic"
 
+	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/store/btree"
 	"github.com/FlavioCFOliveira/GoGraph/store/undo"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
@@ -42,11 +43,18 @@ const densePurgeCredits = wal.MaxWriteRecordBytes + wal.HeaderSizeV2
 type DensePurger struct {
 	s    *DenseStore
 	next undo.RecordPurger
-
-	lg      btree.RecordLogger
-	credits wal.Credits
+	rm   denseRemover
 
 	removed, dropped, skipped atomic.Uint64
+}
+
+// denseRemover removes dead dense entries in PURGE REMOVE records. It is the
+// scratch memory of one goroutine (a WAL credit set and a record logger); it
+// is not safe for concurrent use.
+type denseRemover struct {
+	s       *DenseStore
+	lg      btree.RecordLogger
+	credits wal.Credits
 }
 
 // DensePurgeStats is a point-in-time view of a [DensePurger]. It is a plain
@@ -63,7 +71,7 @@ func NewDensePurger(s *DenseStore, next undo.RecordPurger) (*DensePurger, error)
 	if s == nil {
 		return nil, fmt.Errorf("%w: dense purger needs the dense store", ErrInvalidConfig)
 	}
-	return &DensePurger{s: s, next: next}, nil
+	return &DensePurger{s: s, next: next, rm: denseRemover{s: s}}, nil
 }
 
 // Stats returns the counters of p. It takes no lock.
@@ -108,12 +116,18 @@ func (p *DensePurger) PurgeRecord(ctx context.Context, tx undo.PurgeTx, rec *und
 	if !cur.Header.Has(FlagDeleted) {
 		return undo.ReleasedID{}, corrupt("dense delete undo record whose head is not a delete stamp")
 	}
-	if err := p.remove(ctx, tx, node, rec.Key); err != nil {
+	removed, err := p.rm.remove(ctx, tx, node, rec.Key)
+	if err != nil {
 		return undo.ReleasedID{}, err
 	}
-	dropped, err := p.s.forest.DropEmpty(ctx, node)
+	if removed {
+		p.removed.Add(1)
+	} else {
+		p.skipped.Add(1)
+	}
+	dropped, err := p.rm.dropEmpty(ctx, node)
 	if err != nil {
-		return undo.ReleasedID{}, fmt.Errorf("record: drop empty dense sub-tree of node %d: %w", node, err)
+		return undo.ReleasedID{}, err
 	}
 	if dropped {
 		p.dropped.Add(1)
@@ -123,29 +137,103 @@ func (p *DensePurger) PurgeRecord(ctx context.Context, tx undo.PurgeTx, rec *und
 
 // remove deletes the entry key of node's sub-tree in one PURGE REMOVE record
 // of tx, taking its WAL credits before the tree latches the leaf (§15.1, 3390
-// C8). The entry's writers are serialised by its relationship's claim, and a
-// relationship id is reused only after purge (§9.3), so the dead version read
-// by the guard is the one removed.
-func (p *DensePurger) remove(ctx context.Context, tx undo.PurgeTx, node uint64, key []byte) error {
-	w := p.s.wal
-	if err := w.AcquireCredits(ctx, &p.credits, densePurgeCredits); err != nil {
-		return fmt.Errorf("record: dense purge record credits: %w", err)
+// C8), and reports whether the entry was there. The entry's writers are
+// serialised by its relationship's claim, and a relationship id is reused only
+// after purge removed the relationship's entries and released the id (§9.3,
+// 3436 DECISION 4636), so the dead version read by the caller's guard is the
+// one removed.
+func (r *denseRemover) remove(ctx context.Context, tx undo.PurgeTx, node uint64, key []byte) (bool, error) {
+	w := r.s.wal
+	if err := w.AcquireCredits(ctx, &r.credits, densePurgeCredits); err != nil {
+		return false, fmt.Errorf("record: dense purge record credits: %w", err)
 	}
-	defer w.ReleaseCredits(&p.credits)
-	p.lg.Logger, p.lg.Credits, p.lg.TxID, p.lg.Type = p.s.nodes.logger, &p.credits, tx.TxID, wal.RecPurge
-	p.lg.Main = wal.AppendPurgeMain(p.lg.Main[:0], wal.PurgeRemove, nil)
-	tree := p.s.forest.Subtree(node)
-	found, err := tree.Delete(ctx, key, &p.lg)
+	defer w.ReleaseCredits(&r.credits)
+	r.lg.Logger, r.lg.Credits, r.lg.TxID, r.lg.Type = r.s.nodes.logger, &r.credits, tx.TxID, wal.RecPurge
+	r.lg.Main = wal.AppendPurgeMain(r.lg.Main[:0], wal.PurgeRemove, nil)
+	tree := r.s.forest.Subtree(node)
+	found, err := tree.Delete(ctx, key, &r.lg)
 	if errors.Is(err, btree.ErrTreeNotFound) || (err == nil && !found) {
-		p.skipped.Add(1)
-		return nil
+		return false, nil
 	}
 	if err != nil && !found {
-		return err
+		return false, err
 	}
 	// found: the delete is logged; an error is that of the merge after it.
-	p.removed.Add(1)
-	return err
+	return true, err
+}
+
+// dropEmpty drops node's sub-tree when it is one empty root leaf
+// (btree.Forest.DropEmpty) and reports whether it did.
+func (r *denseRemover) dropEmpty(ctx context.Context, node uint64) (bool, error) {
+	dropped, err := r.s.forest.DropEmpty(ctx, node)
+	if err != nil {
+		return false, fmt.Errorf("record: drop empty dense sub-tree of node %d: %w", node, err)
+	}
+	return dropped, nil
+}
+
+// removeRelEntries removes the dense entries of relationship id, deleted by
+// the committed transaction tx with endpoints src, dst and type t — the
+// entries RelWriter.Delete delete-stamped: (t, LOOP, src, id) at src for a
+// self-loop, else (t, OUT, dst, id) at src and (t, IN, src, id) at dst — each
+// in its own PURGE REMOVE record (txid tx), and drops a sub-tree left empty.
+// It returns the number of entries removed.
+//
+// [SlotPurger] calls it while the relationship's head is still tx's delete
+// stamp, before the PURGE REMOVE record that releases the id, so the id is
+// never reused while an entry naming it remains (3436 DECISION 4636): a reuse
+// with the same (type, direction, neighbour) would otherwise meet the dead
+// entry's key. The id is not released yet, so every entry keyed by it
+// belongs to this relationship, which tx deleted: a present entry must be
+// tx's delete stamp, and anything else is corruption. An entry already absent
+// (inline adjacency, or removed by an earlier run before a crash) is skipped,
+// so a re-run is idempotent; the dense-entry undo records of tx that purge
+// visits afterwards find their entries gone and change nothing.
+func (r *denseRemover) removeRelEntries(ctx context.Context, tx undo.PurgeTx, id, src, dst uint64, t uint32) (uint64, error) {
+	type end struct {
+		node uint64
+		k    DenseKey
+	}
+	var buf [2]end
+	ends := buf[:0]
+	if src == dst {
+		ends = append(ends, end{src, DenseKey{Nbr: src, RelID: id, Type: t, Dir: DirLoop}})
+	} else {
+		ends = append(ends,
+			end{src, DenseKey{Nbr: dst, RelID: id, Type: t, Dir: DirOut}},
+			end{dst, DenseKey{Nbr: src, RelID: id, Type: t, Dir: DirIn}})
+	}
+	var removed uint64
+	var key [DenseKeyBytes]byte
+	for _, en := range ends {
+		node, k := en.node, en.k
+		e, found, err := r.s.Get(ctx, node, k)
+		if err != nil {
+			return removed, err
+		}
+		if !found {
+			continue
+		}
+		h := e.Header
+		if !h.InUse() || !h.Has(FlagDeleted) {
+			return removed, corrupt("deleted relationship's dense entry is not a delete stamp")
+		}
+		if h.Stamp != tx.TxID && h.Stamp != mvcc.FrozenTS && (tx.CommitTS == 0 || h.Stamp != tx.CommitTS) {
+			return removed, corrupt("deleted relationship's dense entry carries another transaction's stamp")
+		}
+		k.put(&key)
+		ok, err := r.remove(ctx, tx, node, key[:])
+		if err != nil {
+			return removed, err
+		}
+		if ok {
+			removed++
+		}
+		if _, err := r.dropEmpty(ctx, node); err != nil {
+			return removed, err
+		}
+	}
+	return removed, nil
 }
 
 var _ undo.RecordPurger = (*DensePurger)(nil)

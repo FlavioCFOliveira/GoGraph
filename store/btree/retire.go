@@ -34,11 +34,6 @@ import (
 // its number. After a crash every page still RETIRED is found by scanning the
 // space-map pages (one per 1 022 MiB of file), so no retired page leaks.
 
-// SpaceRetired is space-map code 3: a page unlinked from its tree and not yet
-// free (format §6 amendment). The allocator never hands it out (it takes FREE
-// pages only).
-const SpaceRetired pagefile.SpaceCode = 3
-
 // treeReleasing is root-directory treeFlags bit 2: a release of the dropped
 // tree is in progress (its pages are being marked RETIRED).
 const treeReleasing = 1 << 2
@@ -71,7 +66,7 @@ func (pe *pageEdit) mapRetire(k pagefile.FileKind, page uint64, idempotent bool)
 	word := le.Uint64(pe.img[8*w:])
 	switch pagefile.SpaceCodeAt(word, shift) {
 	case pagefile.SpaceAllocated:
-	case SpaceRetired:
+	case pagefile.SpaceRetired:
 		if idempotent {
 			return false, nil
 		}
@@ -79,9 +74,9 @@ func (pe *pageEdit) mapRetire(k pagefile.FileKind, page uint64, idempotent bool)
 	default:
 		return false, corrupt(k, page, "unlinked page is not ALLOCATED in the space map")
 	}
-	le.PutUint64(pe.img[8*w:], pagefile.WithSpaceCode(word, shift, SpaceRetired))
+	le.PutUint64(pe.img[8*w:], pagefile.WithSpaceCode(word, shift, pagefile.SpaceRetired))
 	pe.dirty.add(8*w, 8*w+8)
-	pe.ops.MapSet(idx, uint8(SpaceRetired))
+	pe.ops.MapSet(idx, uint8(pagefile.SpaceRetired))
 	return true, nil
 }
 

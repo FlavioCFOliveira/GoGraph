@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
+	"github.com/FlavioCFOliveira/GoGraph/store/undo"
 )
 
 // Relationship purge target (sprint 382 task 3436, 3436 NOTE 4597): the
@@ -16,19 +17,26 @@ type relTarget struct {
 	s   *RelStore
 	cs  *ChainStore
 	buf *RelBuffer
+	rm  denseRemover
+
+	// The endpoints and type of the head PurgeHead read last.
+	src, dst uint64
+	typ      uint32
 }
 
 // PurgeTarget returns the relationship store's [PurgeTarget], which purge
 // uses to clear delete-stamped relationship slots, free the runs and chains
 // versions left and release relationship ids (pass it as
 // SlotPurgerConfig.Rels). chains is the props.bin chain store the property
-// chains (PROPS_CHAIN) and out-of-line values live in. The target owns a
-// [RelBuffer]; it is used by purge's one goroutine only.
-func (s *RelStore) PurgeTarget(chains *ChainStore) (PurgeTarget, error) {
-	if chains == nil {
-		return nil, fmt.Errorf("%w: relationship purge target needs the chain store", ErrInvalidConfig)
+// chains (PROPS_CHAIN) and out-of-line values live in; dense is the dense
+// adjacency store, whose entries of a deleted relationship purge removes
+// before it releases the relationship's id (3436 DECISION 4636). The target
+// owns a [RelBuffer]; it is used by purge's one goroutine only.
+func (s *RelStore) PurgeTarget(chains *ChainStore, dense *DenseStore) (PurgeTarget, error) {
+	if chains == nil || dense == nil {
+		return nil, fmt.Errorf("%w: relationship purge target needs the chain store and the dense store", ErrInvalidConfig)
 	}
-	return &relTarget{s: s, cs: chains, buf: new(RelBuffer)}, nil
+	return &relTarget{s: s, cs: chains, buf: new(RelBuffer), rm: denseRemover{s: dense}}, nil
 }
 
 // PurgeKinds implements [PurgeTarget].
@@ -51,6 +59,7 @@ func (t *relTarget) PurgeHead(ctx context.Context, id uint64, v *PurgeVersion) e
 	copy(v.Slot[:RelSlotWords], rec.words[:])
 	clear(v.Slot[RelSlotWords:])
 	v.Words, v.Header = RelSlotWords, rec.Slot.Header
+	t.src, t.dst, t.typ = rec.Slot.Src, rec.Slot.Dst, rec.Slot.Type
 	if !rec.InUse() {
 		return nil
 	}
@@ -92,4 +101,14 @@ func (t *relTarget) chains(ctx context.Context, id uint64, rec *RelRecord, v *Pu
 	return err
 }
 
-var _ PurgeTarget = (*relTarget)(nil)
+// beforeIDRelease implements [idReleaseGate]: it removes the dense entries
+// of relationship id, whose head PurgeHead just read as tx's delete stamp
+// (denseRemover.removeRelEntries).
+func (t *relTarget) beforeIDRelease(ctx context.Context, tx undo.PurgeTx, id uint64) (uint64, error) {
+	return t.rm.removeRelEntries(ctx, tx, id, t.src, t.dst, t.typ)
+}
+
+var (
+	_ PurgeTarget   = (*relTarget)(nil)
+	_ idReleaseGate = (*relTarget)(nil)
+)

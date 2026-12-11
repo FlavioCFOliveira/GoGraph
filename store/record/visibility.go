@@ -102,8 +102,8 @@ type VisibilityConfig struct {
 	Rels *RelStore
 	// Dense is the dense adjacency store; nil refuses dense-entry reads.
 	Dense *DenseStore
-	// Chains reads chained node property blocks for index rechecks; nil
-	// refuses them with ErrNoChainStore.
+	// Chains reads chained node and relationship property blocks for index
+	// rechecks; nil refuses them with ErrNoChainStore.
 	Chains *ChainStore
 }
 
@@ -449,13 +449,25 @@ func (v *Visibility) RecheckNodeProp(ctx context.Context, id uint64, key uint32,
 // RecheckRelProp is the index recheck of D9a for relationship property
 // indexes (D10a): the entry of property key in the version of relationship id
 // visible to s and true, or false when the relationship does not exist at s
-// or has no such property. The entry aliases b.
+// or has no such property. A chained property block (PROPS_CHAIN) is read
+// into b through the chain store; the entry aliases b.
 func (v *Visibility) RecheckRelProp(ctx context.Context, id uint64, key uint32, s mvcc.Snapshot, b *VisBuffer) (PropEntry, bool, error) {
 	rec, ok, err := v.Rel(ctx, id, s, b)
 	if err != nil || !ok {
 		return PropEntry{}, false, err
 	}
-	return FindProp(rec.Props, key)
+	if rec.PropsChain.Ptr.IsNull() {
+		return FindProp(rec.Props, key)
+	}
+	// Checked here, not in PropBlock: a nil *ChainStore converted to
+	// ChainLoader is a non-nil interface.
+	if v.chains == nil {
+		return PropEntry{}, false, ErrNoChainStore
+	}
+	if b.props, err = rec.PropBlock(ctx, v.chains, b.props[:0]); err != nil {
+		return PropEntry{}, false, err
+	}
+	return FindProp(b.props, key)
 }
 
 // VersionGuard is purge's version guard (undo design §4.2 step 3; format

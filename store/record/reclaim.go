@@ -43,7 +43,7 @@ import (
 // # Durable retired list (DECISION 542, closing 3415 FINDING 4474)
 //
 // The record that unlinks a page marks it RETIRED (space-map code 3,
-// btree.SpaceRetired; store/btree retire.go), so the space maps are the
+// [pagefile.SpaceRetired]; store/btree retire.go), so the space maps are the
 // durable retired list and the RAM queue only its working copy. After
 // recovery, [PageReclaimer.Recover] scans the SPACE_MAP pages of the B+tree
 // files (one page per 1 022 MiB of file: well inside the open budget, D29)
@@ -458,7 +458,7 @@ func (r *PageReclaimer) freeGroup(ctx context.Context, k pagefile.FileKind, mapP
 			}
 		}
 		word, shift, ok := pagefile.SpaceMapField(idx)
-		if !ok || pagefile.SpaceCodeAt(atomic.LoadUint64(&w[word]), shift) != btree.SpaceRetired {
+		if !ok || pagefile.SpaceCodeAt(atomic.LoadUint64(&w[word]), shift) != pagefile.SpaceRetired {
 			return &pagefile.CorruptError{File: k, Page: mapPage, Reason: "retired page is not RETIRED in the space map"}
 		}
 	}
@@ -566,7 +566,7 @@ func (r *PageReclaimer) recoverGroup(kind pagefile.FileKind, img *[pagefile.Page
 		if !ok {
 			break
 		}
-		if pagefile.SpaceCodeAt(img[word], shift) != btree.SpaceRetired {
+		if pagefile.SpaceCodeAt(img[word], shift) != pagefile.SpaceRetired {
 			continue
 		}
 		page := base + uint64(i)

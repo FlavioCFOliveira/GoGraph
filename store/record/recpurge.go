@@ -26,7 +26,10 @@ import (
 //
 //   - Committed T, R a delete (FlagDelete): the slot is zeroed except its
 //     epoch (§7.5), the runs and overflow chains of the tombstone and of the
-//     before-image are freed, and the id's free bit is set (§12.9).
+//     before-image are freed, and the id's free bit is set (§12.9). A
+//     relationship's dense entries are removed first, in their own PURGE
+//     REMOVE records, so the id is released last (DECISION 4636,
+//     [idReleaseGate]).
 //   - Committed T, R an overwrite (FlagPurgeAction without FlagDelete): the
 //     head's undo pointer is set to 0 — the version chain is cut below T's
 //     version, which no snapshot needs once T.commitTS <= horizon — and the
@@ -155,6 +158,18 @@ type PurgeTarget interface {
 	PurgeImage(ctx context.Context, id uint64, prev Header, image []byte, v *PurgeVersion) error
 }
 
+// idReleaseGate is implemented by a [PurgeTarget] whose records are named by
+// entries of other structures keyed by the record id (relationships: their
+// dense adjacency entries). Purge of a committed delete calls
+// beforeIDRelease, after the guard holds and before the PURGE REMOVE record
+// that releases the id, so the id is released only after those entries are
+// removed and is never reused while one remains (3436 DECISION 4636). It
+// returns the number of entries removed; it must be idempotent, since a
+// retry or a re-run after a crash calls it again.
+type idReleaseGate interface {
+	beforeIDRelease(ctx context.Context, tx undo.PurgeTx, id uint64) (uint64, error)
+}
+
 // SlotPurgerConfig configures [NewSlotPurger].
 //
 // A SlotPurgerConfig is a plain value; NewSlotPurger keeps the pointers.
@@ -187,8 +202,10 @@ type PurgeStats struct {
 	// Slots counts slots cleared; Released ids returned; Runs runs freed;
 	// ChainPages chain pages freed; Retired empty dynamic pages returned to
 	// FREE; Cuts back-links cut for superseded versions; WalkLimit superseded
-	// versions skipped because their chain exceeded MaxSupersedeWalk.
-	Slots, Released, Runs, ChainPages, Retired, Cuts, WalkLimit uint64
+	// versions skipped because their chain exceeded MaxSupersedeWalk;
+	// DenseRemoved dense entries of deleted relationships removed before
+	// their ids were released.
+	Slots, Released, Runs, ChainPages, Retired, Cuts, WalkLimit, DenseRemoved uint64
 }
 
 // SlotPurger implements [undo.RecordPurger] for node and relationship
@@ -225,7 +242,7 @@ type SlotPurger struct {
 	nretired   int
 
 	removed, skipped, slots, released, runsFreed, chainFreed atomic.Uint64
-	retiredN, cuts, walkLimit                                atomic.Uint64
+	retiredN, cuts, walkLimit, denseRemoved                  atomic.Uint64
 }
 
 // purgeMap is one props.bin SPACE_MAP page of a PURGE REMOVE record: the
@@ -255,6 +272,7 @@ func (p *SlotPurger) Stats() PurgeStats {
 		Removed: p.removed.Load(), Skipped: p.skipped.Load(), Slots: p.slots.Load(),
 		Released: p.released.Load(), Runs: p.runsFreed.Load(), ChainPages: p.chainFreed.Load(),
 		Retired: p.retiredN.Load(), Cuts: p.cuts.Load(), WalkLimit: p.walkLimit.Load(),
+		DenseRemoved: p.denseRemoved.Load(),
 	}
 }
 
@@ -354,6 +372,15 @@ func (p *SlotPurger) purgeCommitted(ctx context.Context, t PurgeTarget, tx undo.
 		}
 		if deleting && !p.head.Header.Has(FlagDeleted) {
 			return undo.ReleasedID{}, corrupt("delete undo record whose head is not a delete stamp")
+		}
+		if g, ok := t.(idReleaseGate); ok && deleting {
+			// The id is released last (DECISION 4636): the entries naming it
+			// go first, each in its own PURGE REMOVE record of tx.
+			n, err := g.beforeIDRelease(ctx, tx, id)
+			p.denseRemoved.Add(n)
+			if err != nil {
+				return undo.ReleasedID{}, err
+			}
 		}
 		p.prev.reset()
 		if err := t.PurgeImage(ctx, id, HeaderFromWords(rec.PrevHeader), rec.Image, &p.prev); err != nil {

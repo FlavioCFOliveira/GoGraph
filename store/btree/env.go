@@ -16,7 +16,7 @@ import (
 // Reclaimer takes over the pages a structure modification unlinked from a
 // tree (a merged right sibling, a shrunk root, the pages of a dropped tree or
 // sub-tree). The record that unlinked them is already logged and the pages are
-// RETIRED (space-map code 3, [SpaceRetired]; see retire.go). The implementer
+// RETIRED (space-map code 3, [pagefile.SpaceRetired]; see retire.go). The implementer
 // frees each one — RETIRED → FREE through pagefile.Allocator.Free in a SYS
 // PAGE_FREE record — only once no reader that could still hold its page number
 // remains (task 3436, §6, §15.6), so an optimistic reader that reached the page
