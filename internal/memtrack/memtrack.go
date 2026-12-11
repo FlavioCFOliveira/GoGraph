@@ -28,6 +28,13 @@
 // only: GPLv3) and ClickHouse's untracked-memory batching
 // (src/Common/CurrentMemoryTracker.cpp, max_untracked_memory).
 //
+// # Budget
+//
+// A store with a page cache wraps its Pool in a [Budget] (sprint 382 D17a): the
+// page cache's bytes are reserved once at open, and the shared remainder bounds
+// the Pool, which RAM-metadata structures also draw from through their
+// [Account]s. Statements see no difference.
+//
 // # Growth never waits
 //
 // Only admission ([Pool.Begin]) waits, bounded by its context and a timeout.
