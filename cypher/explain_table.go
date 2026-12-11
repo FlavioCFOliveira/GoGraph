@@ -280,7 +280,8 @@ func (e *Engine) ExplainTable(query string, params map[string]expr.Value) (s str
 // # Which of these columns are measurements
 //
 // Rows and Time (ms) are MEASURED: the profiling wrapper counts the rows an
-// operator returned and times its own Next calls.
+// operator returned and times its own Init, Next, FillChunk and row-count-hint
+// calls (rmp #3379).
 //
 // DbHits is MIXED, and the column says only whether a cell is a figure at all —
 // which it does say, since rmp #2760, by printing "?" when it is not. Read a
