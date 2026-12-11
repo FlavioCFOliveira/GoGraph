@@ -5,6 +5,8 @@ import (
 	"iter"
 	"sync"
 	"sync/atomic"
+
+	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
 // MaxAccounts bounds the number of metadata accounts one [Budget] hands out.
@@ -12,6 +14,40 @@ import (
 // table, frame metadata, commit-status table, caches), so the bound is never
 // reached by a correct caller; it exists so the account list is not unbounded.
 const MaxAccounts = 64
+
+// Budget metrics (sprint 382 task 3472, catalogue need N89), emitted by
+// [Budget.Publish]:
+//
+//   - memtrack.budget.total_bytes (gauge): the whole budget, 0 when tracking only;
+//   - memtrack.budget.shared_bytes (gauge): the remainder shared by query memory
+//     and metadata, 0 when tracking only;
+//   - memtrack.budget.reserved_bytes{consumer} (gauge): bytes each consumer
+//     holds — consumer "page_cache" (the fixed reservation), "query" (open
+//     statements, [Budget.QueryUsed]) and one value per metadata [Account] name;
+//   - memtrack.budget.refused{consumer} (counter): reservations refused with
+//     [ErrPoolExhausted] — "query" ([Pool.Refused]) and one value per account.
+const (
+	metricBudgetTotal    = "memtrack.budget.total_bytes"
+	metricBudgetShared   = "memtrack.budget.shared_bytes"
+	metricBudgetReserved = "memtrack.budget.reserved_bytes"
+	metricBudgetRefused  = "memtrack.budget.refused"
+
+	// ConsumerPageCache and ConsumerQuery are the consumer label values of the
+	// page-cache reservation and of query memory; no [Account] may take them.
+	ConsumerPageCache = "page_cache"
+	ConsumerQuery     = "query"
+)
+
+// Label sets of the two built-in consumers, built once (internal/metrics Labels).
+var (
+	labelsPageCache = consumerLabels(ConsumerPageCache)
+	labelsQuery     = consumerLabels(ConsumerQuery)
+)
+
+// consumerLabels returns the label set {consumer=name}.
+func consumerLabels(name string) metrics.Labels {
+	return metrics.NewLabels(metrics.Label{Name: "consumer", Value: name})
+}
 
 // Budget is the one memory budget of a store with a page cache (sprint 382
 // D17a). The page cache's frame memory is reserved once, at open, and never
@@ -24,6 +60,9 @@ const MaxAccounts = 64
 // metadata accounts) or [ErrStatementExceeded] (a statement over its own cap),
 // wrapped; spilling to disk is deferred (D14a).
 //
+// [Budget.Publish] exports the budget's capacity, each consumer's usage and
+// each consumer's refusals as memtrack.budget.* metrics.
+//
 // Budget is safe for concurrent use by any number of goroutines.
 type Budget struct {
 	total     int64
@@ -31,7 +70,10 @@ type Budget struct {
 	pool      *Pool
 
 	mu       sync.Mutex
-	accounts []*Account // guarded by mu; at most MaxAccounts
+	accounts []*Account // guarded by mu; append-only, at most MaxAccounts
+
+	pubMu        sync.Mutex // serialises Publish
+	lastQueryRef uint64     // guarded by pubMu: Pool.Refused published last
 }
 
 // NewBudget returns a Budget of total bytes of which pageCacheBytes are reserved
@@ -76,15 +118,26 @@ func (b *Budget) Pool() *Pool { return b.pool }
 var errTooManyAccounts = fmt.Errorf("memtrack: more than %d metadata accounts: %w", MaxAccounts, ErrPoolExhausted)
 
 // Account returns a new metadata account named name, for one RAM-metadata
-// structure. The name labels the account's usage in metrics. It fails, wrapping
-// [ErrPoolExhausted], once [MaxAccounts] accounts exist.
+// structure. The name is the account's consumer label in metrics, so it must
+// come from a closed set fixed in code. It fails, wrapping [ErrPoolExhausted],
+// once [MaxAccounts] accounts exist, and with a plain error when name is empty,
+// is [ConsumerPageCache] or [ConsumerQuery], or names an existing account (two
+// accounts of one name would share one gauge series).
 func (b *Budget) Account(name string) (*Account, error) {
+	if name == "" || name == ConsumerPageCache || name == ConsumerQuery {
+		return nil, fmt.Errorf("memtrack: account name %q is empty or reserved", name)
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if len(b.accounts) >= MaxAccounts {
 		return nil, errTooManyAccounts
 	}
-	a := &Account{b: b, name: name}
+	for _, a := range b.accounts {
+		if a.name == name {
+			return nil, fmt.Errorf("memtrack: account %q already exists", name)
+		}
+	}
+	a := &Account{b: b, name: name, labels: consumerLabels(name)}
 	b.accounts = append(b.accounts, a)
 	return a, nil
 }
@@ -121,6 +174,43 @@ func (b *Budget) QueryUsed() int64 {
 	return max(b.pool.Used()-b.MetadataUsed(), 0)
 }
 
+// Publish emits the budget metrics through the current internal/metrics
+// backend: the memtrack.budget.total_bytes, memtrack.budget.shared_bytes and
+// memtrack.budget.reserved_bytes{consumer} gauges, and the
+// memtrack.budget.refused{consumer} counter as the delta since the previous
+// publication. Calls
+// are serialised; run it from one metrics.Publisher per Budget. It allocates
+// nothing and holds b's account lock only to read the account list's length.
+func (b *Budget) Publish() {
+	b.pubMu.Lock()
+	defer b.pubMu.Unlock()
+	b.mu.Lock()
+	// accounts is append-only: the first n entries never change, so they are
+	// read below without the lock.
+	accounts := b.accounts[:len(b.accounts):len(b.accounts)]
+	b.mu.Unlock()
+
+	metrics.SetGauge(metricBudgetTotal, float64(b.total))
+	metrics.SetGauge(metricBudgetShared, float64(b.pool.Limit()))
+	metrics.SetGaugeLabelled(metricBudgetReserved, labelsPageCache, float64(b.pageCache))
+
+	var meta int64
+	for _, a := range accounts {
+		used := a.used.Load()
+		meta += used
+		metrics.SetGaugeLabelled(metricBudgetReserved, a.labels, float64(used))
+		if r := a.refused.Load(); r > a.lastRefused {
+			metrics.IncCounterLabelled(metricBudgetRefused, a.labels, r-a.lastRefused)
+			a.lastRefused = r
+		}
+	}
+	metrics.SetGaugeLabelled(metricBudgetReserved, labelsQuery, float64(max(b.pool.Used()-meta, 0)))
+	if r := b.pool.Refused(); r > b.lastQueryRef {
+		metrics.IncCounterLabelled(metricBudgetRefused, labelsQuery, r-b.lastQueryRef)
+		b.lastQueryRef = r
+	}
+}
+
 // Account is the memory account of one RAM-metadata structure, drawing from its
 // Budget's shared pool. Reservations never wait: a refusal returns at once, the
 // structure's operation fails with the error, and nothing is allocated.
@@ -129,9 +219,13 @@ func (b *Budget) QueryUsed() int64 {
 // Release touch the shared pool's padded counter and the account's own counter
 // with atomics only.
 type Account struct {
-	b    *Budget
-	name string
-	used atomic.Int64
+	b       *Budget
+	name    string
+	labels  metrics.Labels // {consumer=name}, built once
+	used    atomic.Int64
+	refused atomic.Uint64 // reservations refused; touched only on refusal
+
+	lastRefused uint64 // guarded by b.pubMu: refused published last
 }
 
 // Name returns the account's metrics label.
@@ -139,6 +233,9 @@ func (a *Account) Name() string { return a.name }
 
 // Used returns the bytes the account currently holds.
 func (a *Account) Used() int64 { return a.used.Load() }
+
+// Refused returns the number of reservations the account had refused.
+func (a *Account) Refused() uint64 { return a.refused.Load() }
 
 // Reserve charges n bytes to the shared pool before the caller allocates them.
 // It returns an error wrapping [ErrPoolExhausted] when the pool cannot supply
@@ -148,6 +245,7 @@ func (a *Account) Reserve(n int64) error {
 		return nil
 	}
 	if !a.b.pool.tryReserve(n) {
+		a.refused.Add(1)
 		return fmt.Errorf("memtrack: %s: reserve %d bytes: %w", a.name, n, ErrPoolExhausted)
 	}
 	a.used.Add(n)

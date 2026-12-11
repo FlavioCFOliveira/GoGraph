@@ -123,6 +123,13 @@ func (c *stripedCounter) inc() {
 	c.shards[(base*hitFibMul)>>(64-hitShardBits)].n.Add(1)
 }
 
+// add adds n to the counter, on the shard [stripedCounter.inc] would choose.
+func (c *stripedCounter) add(n uint64) {
+	var x byte
+	base := uint64(uintptr(unsafe.Pointer(&x)) >> hitStackShift) //nolint:gosec // G103: address sampled as an integer hint; never dereferenced.
+	c.shards[(base*hitFibMul)>>(64-hitShardBits)].n.Add(n)
+}
+
 // load returns the sum of every shard.
 func (c *stripedCounter) load() uint64 {
 	var n uint64

@@ -3,8 +3,10 @@ package pagecache
 import (
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 
+	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
@@ -34,17 +36,47 @@ import (
 // did not hold the exclusive latch of a bound frame.
 var ErrFrameUnbound = errors.New("pagecache: frame holds no page")
 
+// Full-page-image metrics (sprint 382 task 3472, catalogue need N89). A logged
+// record's images are counted with striped atomics after its append, never
+// through the metrics backend: [PageLogger.LogWith] runs under exclusive page
+// latches. [PageLogger.Publish] emits the counts as deltas:
+//
+//   - store.pagecache.fpi.images (counter): full-page images written to the WAL;
+//   - store.pagecache.fpi.bytes (counter): their bytes in the WAL, each image
+//     [wal.PageSize] minus its elided hole (block headers excluded).
+const (
+	metricFPIImages = "store.pagecache.fpi.images"
+	metricFPIBytes  = "store.pagecache.fpi.bytes"
+)
+
+// FPIStats is a snapshot of a [PageLogger]'s full-page-image counters,
+// cumulative since NewPageLogger, which [PageLogger.Publish] emits as the
+// store.pagecache.fpi.images and store.pagecache.fpi.bytes counters. It is a
+// plain value.
+type FPIStats struct {
+	// Images counts full-page images in logged records.
+	Images uint64
+	// Bytes totals their image bytes, holes elided.
+	Bytes uint64
+}
+
 // PageLogger appends the WAL record of a page change, deciding full-page images
 // against the WAL's FPI horizon and stamping the page LSN of every changed
-// frame. It holds no mutable state of its own.
+// frame. Its only mutable state is its full-page-image counters.
 //
 // PageLogger is safe for concurrent use by any number of goroutines; each call
 // requires the exclusive latch of the frames it names, and a [LogBuffer] owned by
-// the calling goroutine.
+// the calling goroutine. [PageLogger.Stats] and [PageLogger.Publish] may be
+// called from any goroutine.
 type PageLogger struct {
 	arena  *Arena
 	frames *FrameTable
 	log    *wal.Writer
+
+	images, imageBytes stripedCounter
+
+	pubMu sync.Mutex
+	last  FPIStats // guarded by pubMu: the counts published last
 }
 
 // NewPageLogger returns the logger of the frames of arena a, described by t,
@@ -164,7 +196,37 @@ func (l *PageLogger) LogWith(c *wal.Credits, buf *LogBuffer, r *PageRecord) (int
 		// atomic store, because optimistic readers may be copying the frame.
 		atomic.StoreUint64(&l.arena.Words(r.Changes[i].Frame)[0], uint64(lsn)) //nolint:gosec // G115: WAL positions are non-negative
 	}
+	// buf holds the blocks of the assembly that was appended (the last one).
+	for i := range buf.blocks {
+		if b := &buf.blocks[i]; b.Image != nil {
+			l.images.add(1)
+			l.imageBytes.add(uint64(wal.PageSize - int(b.HoleBytes))) //nolint:gosec // G115: HoleBytes < PageSize
+		}
+	}
 	return lsn, nil
+}
+
+// Stats returns the full-page-image counters. It takes no lock.
+func (l *PageLogger) Stats() FPIStats {
+	return FPIStats{Images: l.images.load(), Bytes: l.imageBytes.load()}
+}
+
+// Publish emits the counts accumulated since the previous publication through
+// the current internal/metrics backend, and returns the cumulative counts. Calls
+// are serialised; one Publish caller (a metrics.Publisher) is expected per
+// logger, since two would split the deltas between them, not duplicate them.
+func (l *PageLogger) Publish() FPIStats {
+	l.pubMu.Lock()
+	defer l.pubMu.Unlock()
+	s := l.Stats()
+	if s.Images > l.last.Images {
+		metrics.IncCounter(metricFPIImages, s.Images-l.last.Images)
+	}
+	if s.Bytes > l.last.Bytes {
+		metrics.IncCounter(metricFPIBytes, s.Bytes-l.last.Bytes)
+	}
+	l.last = s
+	return s
 }
 
 // assemble encodes r into buf with every image decided against horizon.

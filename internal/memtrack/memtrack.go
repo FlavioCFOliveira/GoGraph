@@ -33,7 +33,9 @@
 // A store with a page cache wraps its Pool in a [Budget] (sprint 382 D17a): the
 // page cache's bytes are reserved once at open, and the shared remainder bounds
 // the Pool, which RAM-metadata structures also draw from through their
-// [Account]s. Statements see no difference.
+// [Account]s. Statements see no difference. [Budget.Publish] exports the
+// per-consumer usage and refusals as memtrack.budget.* metrics; refusals are
+// counted with atomics on the refusal path only.
 //
 // # Growth never waits
 //
@@ -96,6 +98,10 @@ type Pool struct {
 
 	limit int64 // > 0 enforced; <= 0 tracks without refusing
 
+	// refused counts statement reservations refused with ErrPoolExhausted (at
+	// admission or during execution); touched only on the refusal path.
+	refused atomic.Uint64
+
 	waiting atomic.Int64 // len(queue), read without mu on the release path
 	mu      sync.Mutex
 	queue   []*waiter // FIFO admission queue, guarded by mu
@@ -125,6 +131,12 @@ func (p *Pool) Used() int64 { return p.used.Load() }
 
 // Waiting returns the number of statements queued for admission.
 func (p *Pool) Waiting() int64 { return p.waiting.Load() }
+
+// Refused returns the number of statement reservations refused with
+// [ErrPoolExhausted] since NewPool: admissions refused at once or after their
+// wait, and grabs refused during execution. Metadata [Account] refusals are
+// counted by their account, not here.
+func (p *Pool) Refused() uint64 { return p.refused.Load() }
 
 // tryReserve adds n to used when the result stays within the limit, or
 // unconditionally when the Pool only tracks.
@@ -287,6 +299,9 @@ func (p *Pool) Begin(ctx context.Context, reserve int64, wait time.Duration, stm
 		}
 		start := time.Now()
 		if err := p.admit(ctx, reserve, wait); err != nil {
+			if errors.Is(err, ErrPoolExhausted) {
+				p.refused.Add(1)
+			}
 			return ctx, nil, err
 		}
 		waited = time.Since(start)
@@ -363,6 +378,7 @@ func (s *Stmt) grab(need, chunk int64) (int64, error) {
 	err := ErrStatementExceeded
 	if poolShort && (s.limit <= 0 || s.used+need <= s.limit) {
 		err = ErrPoolExhausted
+		s.pool.refused.Add(1)
 	}
 	if s.refused == nil {
 		s.refused = err

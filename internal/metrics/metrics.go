@@ -35,6 +35,10 @@
 // the bare family name. Label sets are built once at package initialisation
 // from closed value sets, so an emission allocates nothing and the number of
 // series stays bounded.
+//
+// Periodic publication. A component that counts its events with its own
+// atomics exposes a Publish method; a [Publisher] runs those methods on one
+// owned goroutine every interval and once more on Close (publisher.go).
 package metrics
 
 import (

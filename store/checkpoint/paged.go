@@ -70,6 +70,21 @@ import (
 // Crash-injection points ([crashpoint.Breakpoint]) follow the flush, the
 // data-file sync, the durable record and the control-file mark.
 
+// Metrics of the fuzzy checkpoint (task 3472, catalogue need N89), each emitted
+// once per checkpoint by [Paged.RunOnce] and the trigger loop:
+//
+//   - store.checkpoint.paged (latency histogram): checkpoint duration;
+//   - store.checkpoint.paged.errors (counter): failed checkpoints;
+//   - store.checkpoint.paged.pages_flushed (counter): frames written back;
+//   - store.checkpoint.paged.redo_distance_bytes (gauge): WAL bytes past the
+//     redo point at completion, what recovery would replay.
+const (
+	metricPaged             = "store.checkpoint.paged"
+	metricPagedErrors       = "store.checkpoint.paged.errors"
+	metricPagedPagesFlushed = "store.checkpoint.paged.pages_flushed"
+	metricPagedRedoDistance = "store.checkpoint.paged.redo_distance_bytes"
+)
+
 // Crashpoint names of the fuzzy checkpoint, one after each of the flush, sync,
 // record and mark steps (task 3446; consumed by the crash-injection battery).
 const (
@@ -191,6 +206,9 @@ type flushTarget struct {
 }
 
 // Paged is the fuzzy checkpointer of the paged engine (see the file comment).
+// Each checkpoint emits the store.checkpoint.paged latency, the
+// store.checkpoint.paged.errors and store.checkpoint.paged.pages_flushed
+// counters, and the store.checkpoint.paged.redo_distance_bytes gauge.
 //
 // Paged is safe for concurrent use: [Paged.Start], [Paged.Stop],
 // [Paged.Close], [Paged.Trigger], [Paged.TriggerCtx], [Paged.RunOnce] and
@@ -496,7 +514,7 @@ func (c *Paged) due() bool {
 // runLocked runs one checkpoint and records its outcome. The caller holds
 // runMu.
 func (c *Paged) runLocked(ctx context.Context) error {
-	defer metrics.Time("store.checkpoint.paged").Stop()
+	defer metrics.Time(metricPaged).Stop()
 	start := c.clk.Now()
 	pages, err := c.checkpoint(ctx)
 	d := c.clk.Since(start)
@@ -504,17 +522,20 @@ func (c *Paged) runLocked(ctx context.Context) error {
 	c.lastPages.Store(pages)
 	c.pagesFlushed.Add(pages)
 	c.bytesFlushed.Add(pages * pagefile.PageSize)
+	if pages > 0 {
+		metrics.IncCounter(metricPagedPagesFlushed, pages)
+	}
 	if err != nil {
 		c.failures.Add(1)
 		msg := err.Error()
 		c.lastErr.Store(&msg)
-		metrics.IncCounter("store.checkpoint.paged.errors", 1)
+		metrics.IncCounter(metricPagedErrors, 1)
 		return err
 	}
 	c.checkpoints.Add(1)
 	c.lastErr.Store(nil)
 	c.lastAt.Store(c.clk.Now().UnixNano())
-	metrics.SetGauge("store.checkpoint.paged.redo_distance_bytes", float64(c.wlog.InsertPos()-c.lastRedo.Load()))
+	metrics.SetGauge(metricPagedRedoDistance, float64(c.wlog.InsertPos()-c.lastRedo.Load()))
 	return nil
 }
 

@@ -32,13 +32,15 @@
 //     hints dropped and counted when it is saturated;
 //   - the page cache's metrics ([MetricsExporter], stats.go, task 3407):
 //     atomic and striped counters on the cache paths, published through
-//     internal/metrics as store.pagecache.* counters and gauges.
+//     internal/metrics as store.pagecache.* counters and gauges, and the
+//     full-page-image counters store.pagecache.fpi.* ([PageLogger.Publish],
+//     fpi.go, task 3472).
 //
 // pagecache does not own the page format (package store/pagefile), the WAL
 // (package store/wal: record encoding, reservation, durability), the decision
 // of which page a caller reads (nor which pages a scan hints for prefetch), or
-// the interval at which metrics are published (the store calls
-// [MetricsExporter.Publish]). The Pager reaches the WAL only through
+// the interval at which metrics are published (the store runs
+// [MetricsExporter.Publish] and [PageLogger.Publish] on a metrics.Publisher). The Pager reaches the WAL only through
 // [WALGate] and obtains free frames only through [FrameSource], which CLOCK
 // eviction ([Evictor], task 3402) implements: the free list, the usage counter
 // ([FrameTable.Touch]), the background evictor and write-back goroutines,
