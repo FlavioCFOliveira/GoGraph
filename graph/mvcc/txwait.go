@@ -1,0 +1,402 @@
+package mvcc
+
+// txwait.go — waiting for a blocking transaction to end, in the paged engine
+// (sprint 382, rmp #3426, catalogue need N43; gap analysis §13.1 step 5;
+// storage format v1 §15.7 step 8; 3390 C4).
+//
+// # Responsibility and boundaries
+//
+// [WaitTable] is the successor of graph/lpg/txwait.go's txWaitTable, which the
+// current engine keeps using unchanged (D16a). It owns: one entry per in-flight
+// bounded transaction, keyed by txid, for exactly that transaction's lifetime;
+// the FIFO queue of writers parked on each entry; the hand-off of a queue to
+// its first live waiter when the transaction ends; and the bounded wait for a
+// blocker that has no entry (an implicit transaction, an ABORTING rollback, a
+// recovery loser), which it observes through the commit-status table. It does
+// not own the claim ruling ([Claimant]), the decision to wait
+// ([CommitStatus.MayWait]) or the attempt loop (the engine).
+//
+// # Semantics carried over unchanged (graph/lpg/txwait.go, rmp #2965 round 5)
+//
+//   - A writer waits only after its own attempt has ended, so it holds no
+//     claim, no latch and no lock while parked. The transaction it waits for
+//     never waits for a waiter: it is bounded (it runs no caller code) or it is
+//     a rollback, and both wait only for their own I/O and lower commits.
+//     Hence no deadlock, and no wait-for graph or detector (PostgreSQL needs
+//     DeadLockCheck because its waiters sleep holding locks).
+//   - FIFO: a waiter enqueues under the shard lock only while the entry
+//     exists; [WaitTable.Leave] removes the entry under the same lock before it
+//     wakes anyone, so there is no lost wakeup, and wakes the FIRST live waiter
+//     only, handing it every waiter queued behind it. That waiter enters its
+//     next bounded attempt with the queue it inherited ([WaitTable.Enter]) or
+//     hands it on ([WaitTable.HandOff]) once its one-operation attempt ends.
+//   - A fresh writer defers to a woken waiter for at most [BargeDeferLimit]
+//     ([WaitTable.YieldToHandoffs]), so the waiter the queue chose takes its
+//     claims first.
+//   - Every wait is bounded by the writer's deadline and by its context; a
+//     timed-out wait reports no retry and the caller returns its refusal, a
+//     cancelled one returns the context's error.
+//   - Released on every exit: the holder calls Leave after its commit-status
+//     entry is published — COMMITTED by [CommitStatus.Commit] and the frontier
+//     by [Clock.PublishCommit], or ABORTED by [CommitStatus.Abort] — on every
+//     path, panic included (a deferred call registered before its first write).
+//   - Bounded memory: one entry per in-flight bounded transaction and one
+//     record per parked goroutine, both freed when they end.
+//
+// # What is new
+//
+// In the current engine a blocker without an entry was waited out by
+// re-running the whole attempt after a backoff. Here the stamp's state is
+// readable in the commit-status table, so a writer blocked by such a
+// transaction waits for that state to change — a bounded spin of yields, then
+// sleeps doubling from [pollMinSleep] to [pollMaxSleep] (3390 C4,
+// spin-then-park) — and re-runs its attempt only once the blocker has ended.
+// The outcome is the one today's loop reaches: retry once the blocker ends,
+// refusal at the deadline. An explicit transaction still ACTIVE has no entry
+// and is never waited for (MayWait is false for it, and Wait reports no retry
+// at once).
+//
+// # Prior art (structure only, never code)
+//
+// PostgreSQL XactLockTableWait (src/backend/storage/lmgr/lmgr.c) waits on the
+// writer's transaction and heap_acquire_tuplock (src/backend/access/heap/
+// heapam.c) orders the waiters of one tuple; GoGraph queues on the transaction
+// and hands the queue to the next owner. Read at postgres/postgres commit
+// 50d6e533e4d9a0f70d798c534254007c83c0d428, as recorded in
+// graph/lpg/txwait.go.
+
+import (
+	"context"
+	"fmt"
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"time"
+	"unsafe"
+
+	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
+)
+
+// DefaultWaitBudget bounds how long one writer keeps waiting out blockers
+// before it returns its refusal; [WaitTable.Wait] applies it to a zero
+// deadline. It is the current engine's direct-write budget (graph/lpg
+// directWaitBudget, measured there).
+const DefaultWaitBudget = time.Second
+
+// BargeDeferLimit bounds how long a fresh writer defers to woken waiters
+// ([WaitTable.YieldToHandoffs]). It is a priority hint, not an exclusion.
+const BargeDeferLimit = 200 * time.Microsecond
+
+const (
+	// waitShards is the shard count of [WaitTable]: a power of two, so the
+	// shard is a mask of the txid key.
+	waitShards = 64
+	// pollSpins is how many yields a writer spends re-reading a blocker's state
+	// before it sleeps.
+	pollSpins = 4
+	// pollMinSleep and pollMaxSleep bound the sleeps between re-reads of a
+	// blocker without an entry; the cap is the current engine's backoff cap
+	// (graph/lpg directBackoff, 256 µs, measured there).
+	pollMinSleep = time.Microsecond
+	pollMaxSleep = 256 * time.Microsecond
+)
+
+const (
+	waiterWaiting uint32 = iota
+	waiterWoken
+	waiterAbandoned
+)
+
+// txWaiter is one goroutine parked on a transaction's end.
+type txWaiter struct {
+	// ch receives exactly one wake, from the hand-off that chose this waiter.
+	ch chan struct{}
+	// state is waiterWaiting until a hand-off claims the waiter (waiterWoken)
+	// or the waiter gives up (waiterAbandoned); exactly one of the two wins.
+	state atomic.Uint32
+	// next links the FIFO queue; written only under the owning shard lock or
+	// by the single goroutine that holds a detached queue.
+	next *txWaiter
+	// inherit is the queue handed over with the wake; written by the waker
+	// before the send on ch, read by this waiter after the receive.
+	inherit WaitQueue
+}
+
+// WaitQueue is a FIFO queue of parked writers handed from a transaction that
+// ended to the waiter it woke. The zero value is empty.
+//
+// A WaitQueue is owned by one goroutine at a time — the one it was handed to
+// — and is not safe for concurrent use; it is consumed exactly once, by
+// [WaitTable.Enter] or [WaitTable.HandOff].
+type WaitQueue struct{ head, tail *txWaiter }
+
+// Empty reports whether q holds no waiter.
+func (q WaitQueue) Empty() bool { return q.head == nil }
+
+// push appends w to the queue.
+func (q *WaitQueue) push(w *txWaiter) {
+	if q.tail == nil {
+		q.head, q.tail = w, w
+		return
+	}
+	q.tail.next = w
+	q.tail = w
+}
+
+// waitShard is one shard of [WaitTable]; the pad makes the stride 64 bytes.
+type waitShard struct {
+	mu sync.Mutex
+	m  map[uint64]WaitQueue
+	_  [64 - unsafe.Sizeof(sync.Mutex{}) - unsafe.Sizeof(map[uint64]WaitQueue(nil))]byte
+}
+
+// WaitTable holds one entry per in-flight bounded transaction and the queue of
+// writers waiting for it to end (see the file comment).
+//
+// WaitTable is safe for concurrent use by any number of goroutines. Its zero
+// value is ready to use; it must not be copied after first use. Its memory is
+// bounded by the in-flight bounded transactions and the parked writers.
+type WaitTable struct {
+	shards [waitShards]waitShard
+	// handoffs counts woken waiters that have not yet run the attempt they
+	// were woken for; while it is non-zero fresh writers defer.
+	handoffs atomic.Int64
+}
+
+func (t *WaitTable) shard(key uint64) *waitShard {
+	return &t.shards[key&(waitShards-1)]
+}
+
+// YieldToHandoffs defers a fresh writer — one that has not been refused —
+// while a hand-off is in flight, for at most [BargeDeferLimit], so the waiter
+// the FIFO queue woke takes its claims first. One atomic load when no
+// hand-off is in flight.
+func (t *WaitTable) YieldToHandoffs() {
+	if t.handoffs.Load() == 0 {
+		return
+	}
+	deadline := time.Now().Add(BargeDeferLimit)
+	for t.handoffs.Load() > 0 && time.Now().Before(deadline) {
+		runtime.Gosched()
+	}
+}
+
+// HandoffDone retires the hand-off token a woken waiter owes once its next
+// attempt has run (its claims are taken, or it was refused), on every path.
+func (t *WaitTable) HandoffDone() { t.handoffs.Add(-1) }
+
+// Enter records the bounded transaction txID as in flight, carrying the queue
+// its owner inherited. It must run before the transaction's first stamp
+// reaches a page, and be paired with exactly one [WaitTable.Leave].
+func (t *WaitTable) Enter(txID uint64, inherited WaitQueue) {
+	key := txKey(txID)
+	sh := t.shard(key)
+	sh.mu.Lock()
+	if sh.m == nil {
+		sh.m = make(map[uint64]WaitQueue, 8)
+	}
+	sh.m[key] = inherited
+	sh.mu.Unlock()
+}
+
+// Leave removes txID and wakes the first live waiter of its queue, handing it
+// the rest. It runs on every exit of the transaction, after its commit-status
+// entry is published COMMITTED (and the frontier with [Clock.PublishCommit])
+// or ABORTED.
+func (t *WaitTable) Leave(txID uint64) {
+	key := txKey(txID)
+	sh := t.shard(key)
+	sh.mu.Lock()
+	q := sh.m[key]
+	delete(sh.m, key)
+	sh.mu.Unlock()
+	t.HandOff(q)
+}
+
+// HandOff wakes the first waiter of q that has not given up and hands it the
+// waiters behind it; abandoned waiters are dropped. The woken waiter owes one
+// [WaitTable.HandoffDone]. A writer that inherited q and will not enter a
+// bounded attempt with it calls HandOff as soon as its own attempt has ended.
+func (t *WaitTable) HandOff(q WaitQueue) {
+	for w := q.head; w != nil; {
+		next := w.next
+		w.next = nil
+		if w.state.CompareAndSwap(waiterWaiting, waiterWoken) {
+			t.handoffs.Add(1)
+			if next == nil {
+				w.inherit = WaitQueue{}
+			} else {
+				w.inherit = WaitQueue{head: next, tail: q.tail}
+			}
+			w.ch <- struct{}{}
+			return
+		}
+		w = next
+	}
+}
+
+// Wait blocks the caller until the transaction head ([Conflict.HeadTS] of the
+// refusal) ends, deadline passes, or ctx is done; a zero deadline means
+// [DefaultWaitBudget] from now. The caller must hold no claim, latch or lock:
+// its refused attempt has ended.
+//
+// It reports retry — true when head ended, or had already ended, so the
+// caller runs its attempt again — the queue the caller inherited, which it
+// must enter with its next bounded attempt or hand on with
+// [WaitTable.HandOff], and woken, true when a hand-off woke it, in which case
+// it owes one [WaitTable.HandoffDone] once its next attempt has run.
+//
+//   - head has an entry: the caller parks on its FIFO queue.
+//   - head has no entry and is ACTIVE as an implicit or bounded transaction,
+//     or is ABORTING: the caller re-reads its state in status, spinning
+//     briefly and then sleeping with a doubling backoff, until it ends.
+//   - head is an explicit transaction still ACTIVE: no retry, at once.
+//   - head is committed, forgotten, aborted, [AbortedTS] or a commit
+//     timestamp: retry, at once. A version being withdrawn ([AbortedTS]) is
+//     re-tested by the next attempt, which the caller paces with
+//     [WaitTable.Backoff].
+//
+// A deadline that passes reports no retry and no error. When ctx is done
+// first Wait returns ctx's error and owes nothing: if a hand-off chose the
+// caller at the same moment it retires that token and hands the inherited
+// queue on itself. A stamp naming a txid never minted returns an error
+// wrapping [ErrInvalidStamp].
+func (t *WaitTable) Wait(ctx context.Context, status *CommitStatus, head uint64, deadline time.Time) (inherited WaitQueue, retry, woken bool, err error) {
+	if err := ctx.Err(); err != nil {
+		return WaitQueue{}, false, false, err
+	}
+	if head < TxIDBase || head == AbortedTS {
+		return WaitQueue{}, true, false, nil
+	}
+	if deadline.IsZero() {
+		deadline = time.Now().Add(DefaultWaitBudget)
+	}
+	key := txKey(head)
+	sh := t.shard(key)
+	sh.mu.Lock()
+	q, inFlight := sh.m[key]
+	if !inFlight {
+		sh.mu.Unlock()
+		retry, err := t.poll(ctx, status, head, deadline)
+		return WaitQueue{}, retry, false, err
+	}
+	w := &txWaiter{ch: make(chan struct{}, 1)}
+	q.push(w)
+	sh.m[key] = q
+	sh.mu.Unlock()
+	metrics.IncCounter("lpg.mvcc.commit_waits", 1)
+	return t.park(ctx, w, deadline)
+}
+
+// park waits for w's wake, deadline or ctx (see [WaitTable.Wait]).
+func (t *WaitTable) park(ctx context.Context, w *txWaiter, deadline time.Time) (WaitQueue, bool, bool, error) {
+	d := time.Until(deadline)
+	if d <= 0 {
+		d = time.Nanosecond
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	cancelled := false
+	select {
+	case <-w.ch:
+		return w.inherit, true, true, nil
+	case <-timer.C:
+	case <-ctx.Done():
+		cancelled = true
+	}
+	if w.state.CompareAndSwap(waiterWaiting, waiterAbandoned) {
+		if cancelled {
+			metrics.IncCounter("lpg.mvcc.commit_wait_cancels", 1)
+			return WaitQueue{}, false, false, ctx.Err()
+		}
+		metrics.IncCounter("lpg.mvcc.commit_wait_timeouts", 1)
+		return WaitQueue{}, false, false, nil
+	}
+	// A hand-off chose this waiter as the timer fired or ctx finished; its
+	// send is imminent. Take it and the queue that came with it — dropping the
+	// queue would strand every waiter behind this one until its deadline.
+	<-w.ch
+	if cancelled {
+		t.HandoffDone()
+		t.HandOff(w.inherit)
+		metrics.IncCounter("lpg.mvcc.commit_wait_cancels", 1)
+		return WaitQueue{}, false, false, ctx.Err()
+	}
+	return w.inherit, true, true, nil
+}
+
+// poll waits for a blocker without an entry by re-reading its commit-status
+// state (see [WaitTable.Wait]). It reports retry once the blocker has ended.
+func (t *WaitTable) poll(ctx context.Context, status *CommitStatus, head uint64, deadline time.Time) (bool, error) {
+	counted := false
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+	sleep := pollMinSleep
+	for i := 0; ; i++ {
+		switch st, _ := status.Resolve(head); st {
+		case StatusActive:
+			if !IsImplicitTx(head) && !IsBoundedTx(head) {
+				return false, nil // explicit: refused at once, never parked
+			}
+		case StatusAborting:
+		case StatusInvalid:
+			return false, fmt.Errorf("%w: %#x", ErrInvalidStamp, head)
+		default:
+			return true, nil
+		}
+		if !counted {
+			counted = true
+			metrics.IncCounter("lpg.mvcc.commit_waits", 1)
+		}
+		now := time.Now()
+		if !now.Before(deadline) {
+			metrics.IncCounter("lpg.mvcc.commit_wait_timeouts", 1)
+			return false, nil
+		}
+		if i < pollSpins {
+			runtime.Gosched()
+			if err := ctx.Err(); err != nil {
+				metrics.IncCounter("lpg.mvcc.commit_wait_cancels", 1)
+				return false, err
+			}
+			continue
+		}
+		d := min(sleep, deadline.Sub(now))
+		if timer == nil {
+			timer = time.NewTimer(d)
+		} else {
+			timer.Reset(d)
+		}
+		select {
+		case <-ctx.Done():
+			metrics.IncCounter("lpg.mvcc.commit_wait_cancels", 1)
+			return false, ctx.Err()
+		case <-timer.C:
+		}
+		sleep = min(2*sleep, pollMaxSleep)
+	}
+}
+
+// Backoff paces attempt+1 of a writer whose refusal it may wait out but that
+// has nothing to wait on ([AbortedTS]: a version being withdrawn): a yield for
+// the first four attempts, then a sleep doubling from 1 µs to at most 256 µs —
+// the current engine's directBackoff, measured there. It returns ctx's error
+// when ctx finishes first.
+func (t *WaitTable) Backoff(ctx context.Context, attempt int) error {
+	if attempt < 4 {
+		runtime.Gosched()
+		return ctx.Err()
+	}
+	timer := time.NewTimer(pollMinSleep << min(attempt-4, 8))
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
