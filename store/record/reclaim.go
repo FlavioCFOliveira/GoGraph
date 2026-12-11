@@ -38,18 +38,18 @@ import (
 // on a reused page detects the new page type or owner and restarts (§11.1).
 //
 // The free is one redo-only SYS PAGE_FREE record per space-map page (MAP_SET
-// FREE for each page, §6, §14.5).
+// RETIRED → FREE for each page, §6, §14.5).
 //
-// # Crash gap (3415 FINDING 4474)
+// # Durable retired list (DECISION 542, closing 3415 FINDING 4474)
 //
-// The retired list lives in RAM: pages retired and not yet freed when the
-// process stops are ALLOCATED and unreachable after recovery — a leak, never
-// a double allocation. [PageReclaimer.Close] closes the gap for a clean
-// shutdown (no reader is registered once the store drains, so every retired
-// page is freed); a crash still leaks the pages of the last unfreed retirements.
-// Closing it for crashes needs either a durable retired list (no format field
-// holds one) or a reachability audit of the B+tree files at open, which reads
-// every tree page and breaks the open budget (D29).
+// The record that unlinks a page marks it RETIRED (space-map code 3,
+// btree.SpaceRetired; store/btree retire.go), so the space maps are the
+// durable retired list and the RAM queue only its working copy. After
+// recovery, [PageReclaimer.Recover] scans the SPACE_MAP pages of the B+tree
+// files (one page per 1 022 MiB of file: well inside the open budget, D29)
+// and queues every RETIRED page with stamp 0 — no reader of the crashed
+// process survives — so it is freed by the first pass. A retirement dropped
+// because the queue was full stays RETIRED and is recovered at the next open.
 
 // Reclaimer bounds and defaults.
 const (
@@ -111,9 +111,10 @@ type ReclaimStats struct {
 	// Queued is the number of pages waiting; Capacity its bound.
 	Queued, Capacity int
 	// Retired counts pages handed in; Freed pages returned to FREE; Dropped
-	// retirements leaked because the queue was full; Records the PAGE_FREE
-	// records appended.
-	Retired, Freed, Dropped, Records uint64
+	// retirements not queued because the queue was full (they stay RETIRED
+	// and are found by the next Recover); Recovered RETIRED pages queued by
+	// Recover; Records the PAGE_FREE records appended.
+	Retired, Freed, Dropped, Recovered, Records uint64
 	// Running reports whether the worker goroutine is alive.
 	Running bool
 }
@@ -161,7 +162,7 @@ type PageReclaimer struct {
 	credits wal.Credits
 	changes [1]pagecache.PageChange
 
-	retired, freed, dropped, records atomic.Uint64
+	retired, freed, dropped, recovered, records atomic.Uint64
 }
 
 // NewPageReclaimer returns the reclaimer over cfg. It fails with an error
@@ -311,7 +312,8 @@ func (r *PageReclaimer) Stats() ReclaimStats {
 	r.mu.Unlock()
 	return ReclaimStats{
 		Queued: q, Capacity: r.max,
-		Retired: r.retired.Load(), Freed: r.freed.Load(), Dropped: r.dropped.Load(), Records: r.records.Load(),
+		Retired: r.retired.Load(), Freed: r.freed.Load(), Dropped: r.dropped.Load(),
+		Recovered: r.recovered.Load(), Records: r.records.Load(),
 		Running: r.running.Load(),
 	}
 }
@@ -456,8 +458,8 @@ func (r *PageReclaimer) freeGroup(ctx context.Context, k pagefile.FileKind, mapP
 			}
 		}
 		word, shift, ok := pagefile.SpaceMapField(idx)
-		if !ok || pagefile.SpaceCodeAt(atomic.LoadUint64(&w[word]), shift) != pagefile.SpaceAllocated {
-			return &pagefile.CorruptError{File: k, Page: mapPage, Reason: "retired page is not ALLOCATED in the space map"}
+		if !ok || pagefile.SpaceCodeAt(atomic.LoadUint64(&w[word]), shift) != btree.SpaceRetired {
+			return &pagefile.CorruptError{File: k, Page: mapPage, Reason: "retired page is not RETIRED in the space map"}
 		}
 	}
 	r.logger.BeginChange(mf)
@@ -491,6 +493,103 @@ func (r *PageReclaimer) freeGroup(ctx context.Context, k pagefile.FileKind, mapP
 	r.records.Add(1)
 	r.freed.Add(uint64(len(pages)))
 	return nil
+}
+
+// Recover queues every page the space maps of the reclaimer's files mark
+// RETIRED (DECISION 542): the retirements a crash left unfreed. The engine
+// calls it once after recovery, after btree.Directory.ResumeReleases (so no
+// page of a tree still named by a RELEASING entry is queued) and before
+// [PageReclaimer.Start]. It reads each SPACE_MAP page within the files'
+// extents as a consistent image, holding no latch, and queues each RETIRED
+// page not already queued, with stamp 0 (no reader of the crashed process
+// survives), up to the queue bound; pages beyond it stay RETIRED for the next
+// Recover and are counted in [ReclaimStats.Dropped]. It returns the number of
+// pages queued.
+func (r *PageReclaimer) Recover(ctx context.Context) (int, error) {
+	r.mu.Lock()
+	queued := make(map[retiredKey]struct{}, len(r.queue))
+	for _, q := range r.queue {
+		queued[retiredKey{kind: q.kind, page: q.page}] = struct{}{}
+	}
+	r.mu.Unlock()
+	img := new([pagefile.PageSize / 8]uint64)
+	total := 0
+	for k, alloc := range r.allocs {
+		if alloc == nil {
+			continue
+		}
+		kind := pagefile.FileKind(k)
+		ext := alloc.Extent()
+		groups := (ext + pagefile.SpaceMapGroupPages - 1) / pagefile.SpaceMapGroupPages
+		for g := range groups {
+			if err := ctx.Err(); err != nil {
+				return total, err
+			}
+			mapPage := pagefile.SpaceMapPageOf(g)
+			if mapPage >= ext {
+				break
+			}
+			if err := r.io.pager.ReadPage(ctx, kind, mapPage, img); err != nil {
+				return total, err
+			}
+			if pagefile.HeaderFromWords([4]uint64(img[:4])).Type != pagefile.PageTypeSpaceMap {
+				continue // never written: every page of the group is FREE
+			}
+			base := g * pagefile.SpaceMapGroupPages
+			limit := min(uint64(pagefile.SpaceMapGroupPages), ext-base)
+			n, err := r.recoverGroup(kind, img, base, limit, queued)
+			total += n
+			if err != nil {
+				return total, err
+			}
+		}
+	}
+	r.recovered.Add(uint64(total))
+	if total > 0 {
+		r.Notify()
+	}
+	return total, nil
+}
+
+// retiredKey identifies a retired page across files.
+type retiredKey struct {
+	page uint64
+	kind pagefile.FileKind
+}
+
+// recoverGroup queues the RETIRED pages of the space-map image img of the
+// group starting at base (limit pages of it lie inside the file).
+func (r *PageReclaimer) recoverGroup(kind pagefile.FileKind, img *[pagefile.PageSize / 8]uint64, base, limit uint64, queued map[retiredKey]struct{}) (int, error) {
+	n := 0
+	for i := range uint32(limit) { //nolint:gosec // G115: limit <= SpaceMapGroupPages
+		word, shift, ok := pagefile.SpaceMapField(i)
+		if !ok {
+			break
+		}
+		if pagefile.SpaceCodeAt(img[word], shift) != btree.SpaceRetired {
+			continue
+		}
+		page := base + uint64(i)
+		if pagefile.IsReservedPage(kind, page) {
+			return n, &pagefile.CorruptError{File: kind, Page: page, Reason: "reserved page marked RETIRED"}
+		}
+		if _, ok := queued[retiredKey{kind: kind, page: page}]; ok {
+			continue
+		}
+		r.mu.Lock()
+		full := len(r.queue) >= r.max
+		if !full {
+			r.queue = append(r.queue, retiredPage{page: page, ts: 0, kind: kind})
+		}
+		r.mu.Unlock()
+		if full {
+			r.dropped.Add(1)
+			continue
+		}
+		queued[retiredKey{kind: kind, page: page}] = struct{}{}
+		n++
+	}
+	return n, nil
 }
 
 // checkMapHeader checks that the latched SPACE_MAP page words w carry the

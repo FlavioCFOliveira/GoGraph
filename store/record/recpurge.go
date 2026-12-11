@@ -8,7 +8,6 @@ import (
 	"slices"
 	"sync/atomic"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/undo"
@@ -48,24 +47,27 @@ import (
 // back insert is guarded by "slot free and free bit clear"; the free bit is
 // the marker.
 //
-// # Superseded versions (known leak, reported to the coordinator)
+// # Superseded versions (DECISION 542, FINDING 4596)
 //
 // When the head is no longer T's version — a later writer overwrote it before
 // T was purged, or T wrote the record more than once (only its last UPDATE
-// record matches the head) — the guard fails and the before-image's own
-// chains and run are not freed: there is no head change that could serve as
-// the idempotency marker. Freeing them needs a logged cut of the superseding
-// UPDATE record's prevHeader.undoPtr (an undo-page change owned by
-// store/undo). Such pages stay ALLOCATED and unreachable; they are never
-// handed out twice.
+// record matches the head) — purge walks the version chain from the head to
+// the UPDATE record R2 whose prevHeader.undoPtr names R (R2 replaced the
+// version V1 that R's write produced). It frees what R's before-image V0
+// references and V1 does not, and cuts R2's back-link (prevHeader.undoPtr :=
+// 0, [undo.Store.CutBackLink]) in the same PURGE REMOVE record, which holds the
+// dynamic pages, R2's undo page and the space-map pages (§15.1 order). The cut
+// is the idempotency marker: a re-run finds no record naming R. Purge runs in
+// commit order, so every version above V1 belongs to a transaction not yet
+// purged and the walk reads only live undo records; it is bounded by
+// MaxSupersedeWalk records (a longer chain is skipped and counted).
 //
-// # Empty dynamic pages
+// # Empty dynamic pages (DECISION 542, FINDING 4596)
 //
-// A dynamic page whose last run is freed stays a DYNAMIC page, OPEN in the
-// space map, and keeps serving new runs. Returning it to FREE would require
-// resetting its header in the same record (W7 rule, dynstore.go), and the
-// storage format has no op that resets a page header to "not a page": INIT
-// refuses page type 0 and ZERO starts at offset 32.
+// A dynamic page whose last run purge frees is retired in the same record:
+// DYN_RETIRE on the page (under its exclusive latch, the W7 rule) and MAP_SET
+// FREE on its space-map page (dynretire.go). Under churn every emptied page
+// returns to the allocator.
 
 // Purge bounds.
 const (
@@ -89,6 +91,9 @@ const (
 	// maxPurgeAttempts bounds the re-reads of a record that changed between
 	// its read and its latch.
 	maxPurgeAttempts = 64
+	// MaxSupersedeWalk bounds the undo records purge reads from the head to
+	// find the record that superseded a purged version.
+	MaxSupersedeWalk = 1 << 16
 )
 
 // Errors of record purge.
@@ -161,6 +166,9 @@ type SlotPurgerConfig struct {
 	Chains *ChainStore
 	// Free is the free-id tree access; required.
 	Free *FreeIDs
+	// Undo is the undo store: purge reads the version chain of a superseded
+	// version and cuts its back-link through it; required.
+	Undo *undo.Store
 	// Rels is the relationship store's purge target; nil refuses
 	// relationship records with ErrPurgeUnsupported.
 	Rels PurgeTarget
@@ -177,8 +185,10 @@ type PurgeStats struct {
 	// changed nothing (re-runs and superseded versions).
 	Removed, Skipped uint64
 	// Slots counts slots cleared; Released ids returned; Runs runs freed;
-	// ChainPages chain pages freed.
-	Slots, Released, Runs, ChainPages uint64
+	// ChainPages chain pages freed; Retired empty dynamic pages returned to
+	// FREE; Cuts back-links cut for superseded versions; WalkLimit superseded
+	// versions skipped because their chain exceeded MaxSupersedeWalk.
+	Slots, Released, Runs, ChainPages, Retired, Cuts, WalkLimit uint64
 }
 
 // SlotPurger implements [undo.RecordPurger] for node and relationship
@@ -191,6 +201,7 @@ type SlotPurger struct {
 	nodes  *NodeStore
 	chains *ChainStore
 	free   *FreeIDs
+	undo   *undo.Store
 	node   nodeTarget
 	rels   PurgeTarget
 	next   undo.RecordPurger
@@ -208,8 +219,13 @@ type SlotPurger struct {
 	log        pagecache.LogBuffer
 	main       []byte
 	credits    wal.Credits
+	rb         undo.ReadBuffer
+	cut        undo.BackLinkCut
+	retiredPgs [maxPurgeRuns]uint64
+	nretired   int
 
 	removed, skipped, slots, released, runsFreed, chainFreed atomic.Uint64
+	retiredN, cuts, walkLimit                                atomic.Uint64
 }
 
 // purgeMap is one props.bin SPACE_MAP page of a PURGE REMOVE record: the
@@ -225,10 +241,10 @@ type purgeMap struct {
 // NewSlotPurger returns the record purger over cfg. It fails with an error
 // wrapping [ErrInvalidConfig] for a missing required field.
 func NewSlotPurger(cfg SlotPurgerConfig) (*SlotPurger, error) {
-	if cfg.Nodes == nil || cfg.Chains == nil || cfg.Free == nil {
-		return nil, fmt.Errorf("%w: record purger needs the node store, chain store and free-id trees", ErrInvalidConfig)
+	if cfg.Nodes == nil || cfg.Chains == nil || cfg.Free == nil || cfg.Undo == nil {
+		return nil, fmt.Errorf("%w: record purger needs the node store, chain store, free-id trees and undo store", ErrInvalidConfig)
 	}
-	p := &SlotPurger{nodes: cfg.Nodes, chains: cfg.Chains, free: cfg.Free, rels: cfg.Rels, next: cfg.Next}
+	p := &SlotPurger{nodes: cfg.Nodes, chains: cfg.Chains, free: cfg.Free, undo: cfg.Undo, rels: cfg.Rels, next: cfg.Next}
 	p.node = nodeTarget{s: cfg.Nodes, cs: cfg.Chains, buf: new(NodeBuffer)}
 	return p, nil
 }
@@ -238,6 +254,7 @@ func (p *SlotPurger) Stats() PurgeStats {
 	return PurgeStats{
 		Removed: p.removed.Load(), Skipped: p.skipped.Load(), Slots: p.slots.Load(),
 		Released: p.released.Load(), Runs: p.runsFreed.Load(), ChainPages: p.chainFreed.Load(),
+		Retired: p.retiredN.Load(), Cuts: p.cuts.Load(), WalkLimit: p.walkLimit.Load(),
 	}
 }
 
@@ -270,17 +287,35 @@ func (p *SlotPurger) PurgeRecord(ctx context.Context, tx undo.PurgeTx, rec *undo
 	return undo.ReleasedID{}, fmt.Errorf("%w: purge of a transaction in state %d", ErrInvalidConfig, tx.State)
 }
 
-// headIsTx reports whether h is the version T wrote with undo record ptr
-// (see the guard in recpurge.go). A head naming ptr with a foreign stamp is
-// corruption.
+// headIsTx reports whether h is the version T wrote with undo record ptr: the
+// purge version guard, [VersionGuard] (one rule for every purger).
 func headIsTx(h Header, tx undo.PurgeTx, ptr undo.Ptr) (bool, error) {
-	if !h.InUse() || h.UndoPtr != ptr {
-		return false, nil
-	}
-	if h.Stamp == tx.TxID || h.Stamp == mvcc.FrozenTS || (tx.CommitTS != 0 && h.Stamp == tx.CommitTS) {
-		return true, nil
-	}
-	return false, corrupt("record head names the purged undo record but carries another stamp")
+	return VersionGuard(h, tx, ptr)
+}
+
+// errPurgeSkip is the internal signal of a guarded purge whose guard failed
+// under the latches: nothing changed.
+var errPurgeSkip = errors.New("record: purge guard failed under the latches")
+
+// applyMode is the slot change of one PURGE REMOVE record.
+type applyMode uint8
+
+const (
+	// applyOverwrite cuts the head's undo pointer (T's version is the head).
+	applyOverwrite applyMode = iota
+	// applyDelete zeroes the slot except its epoch.
+	applyDelete
+	// applySuperseded changes no slot: it cuts the back-link of the undo
+	// record that superseded T's version.
+	applySuperseded
+)
+
+// cutSpec names the back-link a superseded purge cuts: the UPDATE record at
+// ptr, of transaction txid, whose prevHeader.undoPtr is want.
+type cutSpec struct {
+	ptr, want undo.Ptr
+	txid      uint64
+	kind      undo.TargetKind
 }
 
 // purgeCommitted runs the delete or overwrite work of a committed T.
@@ -296,13 +331,27 @@ func (p *SlotPurger) purgeCommitted(ctx context.Context, t PurgeTarget, tx undo.
 			return undo.ReleasedID{}, err
 		}
 		ok, err := headIsTx(p.head.Header, tx, rec.Ptr)
-		if err != nil || !ok {
-			if err == nil {
-				p.skipped.Add(1)
-			}
+		if err != nil {
 			return undo.ReleasedID{}, err
 		}
 		deleting := rec.Flags&undo.FlagDelete != 0
+		if !ok {
+			if deleting {
+				// A delete stamp is never overwritten: the slot was already
+				// cleared by an earlier run of this purge.
+				p.skipped.Add(1)
+				return undo.ReleasedID{}, nil
+			}
+			err := p.purgeSuperseded(ctx, t, tx, rec)
+			switch {
+			case errors.Is(err, errRetry):
+				continue
+			case errors.Is(err, errPurgeSkip):
+				p.skipped.Add(1)
+				return undo.ReleasedID{}, nil
+			}
+			return undo.ReleasedID{}, err
+		}
 		if deleting && !p.head.Header.Has(FlagDeleted) {
 			return undo.ReleasedID{}, corrupt("delete undo record whose head is not a delete stamp")
 		}
@@ -327,14 +376,14 @@ func (p *SlotPurger) purgeCommitted(ctx context.Context, t PurgeTarget, tx undo.
 			return undo.ReleasedID{}, err
 		}
 		if deleting {
-			lg := purgeLeafLogger{p: p, ctx: ctx, t: t, tx: tx, id: id, deleting: true}
+			lg := purgeLeafLogger{p: p, ctx: ctx, t: t, tx: tx, id: id, mode: applyDelete}
 			err = p.free.releaseNested(ctx, idKind, id, &lg)
 			if errors.Is(err, errNoFreeBit) {
 				p.wal().ReleaseCredits(&p.credits)
 				return undo.ReleasedID{}, corrupt("deleted record's id is already free")
 			}
 		} else {
-			err = p.apply(ctx, t, tx, id, false, nil)
+			err = p.apply(ctx, t, tx, id, applyOverwrite, nil, nil)
 		}
 		p.wal().ReleaseCredits(&p.credits)
 		switch {
@@ -525,7 +574,7 @@ type purgeLeafLogger struct {
 	t        PurgeTarget
 	tx       undo.PurgeTx
 	id       uint64
-	deleting bool
+	mode     applyMode
 	leafOnly bool
 }
 
@@ -534,75 +583,226 @@ func (l *purgeLeafLogger) LogLeaf(change pagecache.PageChange) error {
 	if l.leafOnly {
 		return l.p.logRecord(l.tx, []pagecache.PageChange{change})
 	}
-	return l.p.apply(l.ctx, l.t, l.tx, l.id, l.deleting, &change)
+	return l.p.apply(l.ctx, l.t, l.tx, l.id, l.mode, &change, nil)
 }
 
-// apply latches the record page, re-checks that the slot is the version
-// collect read (errRetry when not), latches the dynamic pages of the freed
-// runs and the space-map pages, checks every field before changing anything,
-// then applies the slot change, the run frees and the page frees and logs
-// one PURGE REMOVE record, led by leaf when non-nil. Every latch it takes is
-// released before it returns.
-func (p *SlotPurger) apply(ctx context.Context, t PurgeTarget, tx undo.PurgeTx, id uint64, deleting bool, leaf *pagecache.PageChange) error {
+// purgeSuperseded frees what the before-image of rec (version V0) references
+// and the version V1 that rec's write produced does not, when V1 is no longer
+// the head: it finds the UPDATE record R2 that replaced V1 by walking the
+// version chain from the head, and logs the frees with the cut of R2's
+// back-link in one PURGE REMOVE record (see recpurge.go). It returns
+// errPurgeSkip when nothing links to rec (already cut) or nothing is to be
+// freed, errRetry when the record changed under the latches.
+func (p *SlotPurger) purgeSuperseded(ctx context.Context, t PurgeTarget, tx undo.PurgeTx, rec *undo.Record) error {
+	id := rec.TargetID
+	if !p.head.Header.InUse() {
+		return errPurgeSkip
+	}
+	ptr := p.head.Header.UndoPtr
+	want := undo.Expect{Kind: undo.KindUpdate, TargetKind: rec.TargetKind, TargetID: id}
+	var r2 undo.Record
+	found := false
+	for range MaxSupersedeWalk {
+		if ptr == 0 {
+			return errPurgeSkip
+		}
+		r, err := p.undo.Read(ctx, ptr, want, &p.rb)
+		if err != nil {
+			return err
+		}
+		if r.BackLink() == rec.Ptr {
+			r2, found = r, true
+			break
+		}
+		ptr = r.BackLink()
+	}
+	if !found {
+		p.walkLimit.Add(1)
+		return errPurgeSkip
+	}
+	// V1: the version r2 replaced (its prevHeader and before-image, which
+	// alias p.rb); then V0, rec's before-image (purge's own buffer).
+	p.head.reset()
+	if err := t.PurgeImage(ctx, id, HeaderFromWords(r2.PrevHeader), r2.Image, &p.head); err != nil {
+		return err
+	}
+	cut := cutSpec{ptr: r2.Ptr, want: rec.Ptr, txid: r2.TxID, kind: r2.TargetKind}
+	p.prev.reset()
+	if err := t.PurgeImage(ctx, id, HeaderFromWords(rec.PrevHeader), rec.Image, &p.prev); err != nil {
+		return err
+	}
+	if err := p.collect(ctx, id, false); err != nil {
+		return err
+	}
+	if p.nruns == 0 && len(p.chainPages) == 0 {
+		return errPurgeSkip
+	}
+	if err := p.takeCredits(ctx, 1+p.distinctRunPages()+len(p.maps)); err != nil {
+		return err
+	}
+	defer p.wal().ReleaseCredits(&p.credits)
+	return p.apply(ctx, t, tx, id, applySuperseded, nil, &cut)
+}
+
+// purgeRunPage is one dynamic page of a PURGE REMOVE record: its latched
+// frame, its free units after the record's run frees, and whether the record
+// retires it (it becomes empty).
+type purgeRunPage struct {
+	frame     uint32
+	page      uint64
+	freeAfter int
+	retire    bool
+}
+
+// apply latches the record page (not for applySuperseded) and re-checks that
+// the slot is the version collect read (errRetry when not), latches the
+// dynamic pages of the freed runs, then — for applySuperseded — the undo page
+// of the back-link cut (errPurgeSkip when the link is gone), then the
+// space-map pages, checks every field before changing anything, then applies
+// the slot change or the cut, the run frees (retiring a page they empty) and
+// the page frees, and logs one PURGE REMOVE record, led by leaf when non-nil.
+// Every latch it takes is released before it returns.
+func (p *SlotPurger) apply(ctx context.Context, t PurgeTarget, tx undo.PurgeTx, id uint64, mode applyMode, leaf *pagecache.PageChange, cut *cutSpec) error {
 	fk, _, ownerKind := t.PurgeKinds()
 	page, word, words, ok := t.PurgeSlot(id)
-	if !ok || words != p.head.Words || words > NodeSlotWords {
+	if !ok || words > NodeSlotWords || (mode != applySuperseded && words != p.head.Words) {
 		return fmt.Errorf("%w: slot of id %d", ErrInvalidConfig, id)
 	}
 	io := &p.nodes.io
 	p.frames = p.frames[:0]
-	defer func() {
-		for i := len(p.frames) - 1; i >= 0; i-- {
-			io.frames.ExclusiveRelease(p.frames[i])
-		}
-		p.frames = p.frames[:0]
-		for i := range p.maps {
-			p.maps[i].frame = pagecache.UnmappedFrame
-		}
-	}()
+	p.nretired = 0
+	defer p.releaseAll()
 
 	// 1. The record page; the slot must be the version collect read.
-	df, err := io.latchX(ctx, fk, page)
-	if err != nil {
-		return err
-	}
-	p.frames = append(p.frames, df)
-	var now [NodeSlotWords]uint64
-	io.arena.CopyWords(df, word, now[:words])
-	if now != p.head.Slot {
-		return errRetry
+	df := pagecache.UnmappedFrame
+	if mode != applySuperseded {
+		var err error
+		df, err = io.latchX(ctx, fk, page)
+		if err != nil {
+			return err
+		}
+		p.frames = append(p.frames, df)
+		var now [NodeSlotWords]uint64
+		io.arena.CopyWords(df, word, now[:words])
+		if now != p.head.Slot {
+			return errRetry
+		}
 	}
 
 	// 2. The dynamic pages of the freed runs, ascending; every run checked.
-	type runPage struct {
-		frame     uint32
-		page      uint64
-		freeAfter int
+	var rpBuf [maxPurgeRuns]purgeRunPage
+	rps, err := p.latchRunPages(ctx, id, ownerKind, rpBuf[:0])
+	if err != nil {
+		return err
 	}
-	var rpBuf [maxPurgeRuns]runPage
-	rps := rpBuf[:0]
+
+	// 2b. The undo page of the back-link cut (§15.1: after the data and
+	// dynamic pages, before the space-map pages).
+	if mode == applySuperseded {
+		err := p.undo.CutBackLink(ctx, cut.ptr, cut.txid, cut.kind, id, cut.want, &p.cut)
+		if errors.Is(err, undo.ErrBackLinkGone) {
+			return errPurgeSkip
+		}
+		if err != nil {
+			return err
+		}
+	}
+
+	// 3. The space-map pages, ascending; every field checked.
+	if err := p.latchMapPages(ctx, rps); err != nil {
+		return err
+	}
+
+	// 4. Apply. Every check passed; a failure from here on leaves frames
+	// changed and unlogged, which is fail-stop.
+	nblocks := 1 + len(rps) + len(p.maps)
+	if leaf != nil {
+		nblocks++
+	}
+	for len(p.ops) < nblocks {
+		p.ops = append(p.ops, wal.OpBuffer{})
+	}
+	p.changes = p.changes[:0]
+	if leaf != nil {
+		p.changes = append(p.changes, *leaf)
+	}
+	opi := 0
+	if mode != applySuperseded {
+		if err := p.applySlot(df, word, words, mode == applyDelete, &p.ops[opi]); err != nil {
+			return err
+		}
+		opi++
+	}
+	for _, r := range rps {
+		if err := p.applyRunPage(r, id, ownerKind, &p.ops[opi]); err != nil {
+			return err
+		}
+		opi++
+	}
+	if mode == applySuperseded {
+		p.cut.Apply(p.undo)
+		p.changes = append(p.changes, p.cut.Change)
+	}
+	for mi := range p.maps {
+		if err := p.applyMapPage(&p.maps[mi], rps, &p.ops[opi]); err != nil {
+			return err
+		}
+		opi++
+	}
+	if err := p.logRecord(tx, p.changes); err != nil {
+		return err
+	}
+	if mode == applySuperseded {
+		p.cuts.Add(1)
+	}
+	for _, pg := range p.retiredPgs[:p.nretired] {
+		p.nodes.dyn.dropHome(pg)
+		p.retiredN.Add(1)
+	}
+	return nil
+}
+
+// releaseAll releases every latch an apply took, newest first.
+func (p *SlotPurger) releaseAll() {
+	io := &p.nodes.io
+	p.cut.Release(p.undo)
+	for i := len(p.frames) - 1; i >= 0; i-- {
+		io.frames.ExclusiveRelease(p.frames[i])
+	}
+	p.frames = p.frames[:0]
+	for i := range p.maps {
+		p.maps[i].frame = pagecache.UnmappedFrame
+	}
+}
+
+// latchRunPages latches the dynamic pages of p.runs, ascending, checks every
+// run against record id and owner kind, and returns the pages with their free
+// units after the frees; a page left empty is marked for retirement.
+func (p *SlotPurger) latchRunPages(ctx context.Context, id uint64, ownerKind OwnerKind, rps []purgeRunPage) ([]purgeRunPage, error) {
+	io := &p.nodes.io
+	dyn := p.nodes.dyn
 	for i := range p.nruns {
 		ref := p.runs[i]
 		rpage, unit, ok := runLocation(ref)
 		if !ok {
-			return corrupt("run reference malformed")
+			return rps, corrupt("run reference malformed")
 		}
-		if err := p.nodes.dyn.checkRunPage(rpage); err != nil {
-			return err
+		if err := dyn.checkRunPage(rpage); err != nil {
+			return rps, err
 		}
 		if len(rps) == 0 || rps[len(rps)-1].page != rpage {
 			f, err := io.latchX(ctx, pagefile.FileKindProps, rpage)
 			if err != nil {
-				return err
+				return rps, err
 			}
 			p.frames = append(p.frames, f)
 			var head [dynHeadWords]uint64
 			io.arena.CopyWords(f, 0, head[:])
 			dh, err := decodeDynHead(&head, rpage, false)
 			if err != nil {
-				return err
+				return rps, err
 			}
-			rps = append(rps, runPage{frame: f, page: rpage, freeAfter: dh.bm.freeUnits()})
+			rps = append(rps, purgeRunPage{frame: f, page: rpage, freeAfter: dh.bm.freeUnits()})
 		}
 		cur := &rps[len(rps)-1]
 		var head [dynHeadWords]uint64
@@ -611,17 +811,25 @@ func (p *SlotPurger) apply(ctx context.Context, t PurgeTarget, tx undo.PurgeTx, 
 		io.arena.CopyWords(cur.frame, runWord(unit), rw[:])
 		_, h, err := checkRun(&head, rpage, unit, rw[0], rw[1])
 		if err != nil {
-			return err
+			return rps, err
 		}
 		if h.owner != id || h.kind != ownerKind {
-			return dynCorrupt(rpage, "run does not belong to the purged record")
+			return rps, dynCorrupt(rpage, "run does not belong to the purged record")
 		}
 		cur.freeAfter += h.units
 	}
+	for i := range rps {
+		rps[i].retire = rps[i].freeAfter == DynUnitsPerPage
+	}
+	return rps, nil
+}
 
-	// 3. The space-map pages, ascending; every field checked.
-	alloc := p.chains.alloc
-	ext := alloc.Extent()
+// latchMapPages latches the space-map pages of p.maps, ascending, and checks
+// every field the record changes: chain pages ALLOCATED, dynamic pages OPEN or
+// ALLOCATED.
+func (p *SlotPurger) latchMapPages(ctx context.Context, rps []purgeRunPage) error {
+	io := &p.nodes.io
+	ext := p.chains.alloc.Extent()
 	for mi := range p.maps {
 		m := &p.maps[mi]
 		f, err := io.latchX(ctx, pagefile.FileKindProps, m.page)
@@ -653,22 +861,13 @@ func (p *SlotPurger) apply(ctx context.Context, t PurgeTarget, tx undo.PurgeTx, 
 			return dynCorrupt(r.page, "dynamic page with runs is not OPEN or ALLOCATED")
 		}
 	}
+	return nil
+}
 
-	// 4. Apply. Every check passed; a failure from here on leaves frames
-	// changed and unlogged, which is fail-stop.
-	nblocks := 1 + len(rps) + len(p.maps)
-	if leaf != nil {
-		nblocks++
-	}
-	for len(p.ops) < nblocks {
-		p.ops = append(p.ops, wal.OpBuffer{})
-	}
-	p.changes = p.changes[:0]
-	if leaf != nil {
-		p.changes = append(p.changes, *leaf)
-	}
-	opi := 0
-	ops := &p.ops[opi]
+// applySlot applies the slot change to the latched record page frame df: the
+// slot zeroed except its epoch (deleting), or the head's undo pointer cut.
+func (p *SlotPurger) applySlot(df uint32, word, words int, deleting bool, ops *wal.OpBuffer) error {
+	io := &p.nodes.io
 	ops.Reset()
 	p.nodes.logger.BeginChange(df)
 	slotOff := uint16(word * 8) //nolint:gosec // G115: slot word < PageSize/8
@@ -690,70 +889,83 @@ func (p *SlotPurger) apply(ctx context.Context, t PurgeTarget, tx undo.PurgeTx, 
 		atomic.StoreUint64(&dw[word+1], 0)
 		ops.Zero(slotOff+8, 8)
 	}
-	if err := p.appendChange(df, ops); err != nil {
-		return err
-	}
-	for _, r := range rps {
-		opi++
-		ops = &p.ops[opi]
-		ops.Reset()
-		p.nodes.logger.BeginChange(r.frame)
-		for _, run := range p.runs[:p.nruns] {
-			if run.Page() != r.page {
-				continue
-			}
-			if _, err := p.nodes.dyn.FreeRun(r.frame, run, id, ownerKind, ops); err != nil {
-				return p.nodes.fail(err)
-			}
-			p.runsFreed.Add(1)
-		}
-		if err := p.appendChange(r.frame, ops); err != nil {
-			return err
-		}
-	}
-	for mi := range p.maps {
-		m := &p.maps[mi]
-		opi++
-		ops = &p.ops[opi]
-		ops.Reset()
-		p.nodes.logger.BeginChange(m.frame)
-		w := io.arena.Words(m.frame)
-		for _, cp := range p.chainPages[m.first : m.first+m.n] {
-			ferr := alloc.Free(cp, func(al pagefile.Allocation) error {
-				if al.MapPage != m.page {
-					return chainCorrupt(cp, "space-map location changed")
-				}
-				fw, shift, _ := pagefile.SpaceMapField(al.PageInGroup)
-				atomic.StoreUint64(&w[fw], pagefile.WithSpaceCode(atomic.LoadUint64(&w[fw]), shift, pagefile.SpaceFree))
-				ops.MapSet(al.PageInGroup, uint8(pagefile.SpaceFree))
-				return nil
-			})
-			if ferr != nil {
-				return p.nodes.fail(ferr)
-			}
-		}
-		p.chainFreed.Add(uint64(m.n)) //nolint:gosec // G115: m.n <= MaxPurgeChainPages
-		for _, r := range rps {
-			if p.mapOf(r.page) != m {
-				continue
-			}
-			_, _, idx, _ := pagefile.SpaceMapLocate(pagefile.FileKindProps, r.page)
-			fw, shift, _ := pagefile.SpaceMapField(idx)
-			want := SpaceClass(r.freeAfter)
-			if pagefile.SpaceCodeAt(atomic.LoadUint64(&w[fw]), shift) != want {
-				atomic.StoreUint64(&w[fw], pagefile.WithSpaceCode(atomic.LoadUint64(&w[fw]), shift, want))
-				ops.MapSet(idx, uint8(want))
-			}
-		}
-		if ops.Len() == 0 {
-			// A map page latched for a class that did not change: no block.
+	return p.appendChange(df, ops)
+}
+
+// applyRunPage frees the runs of p.runs on dynamic page r and retires the
+// page when they leave it empty (DYN_RETIRE).
+func (p *SlotPurger) applyRunPage(r purgeRunPage, id uint64, ownerKind OwnerKind, ops *wal.OpBuffer) error {
+	dyn := p.nodes.dyn
+	ops.Reset()
+	p.nodes.logger.BeginChange(r.frame)
+	for _, run := range p.runs[:p.nruns] {
+		if run.Page() != r.page {
 			continue
 		}
-		if err := p.appendChange(m.frame, ops); err != nil {
-			return err
+		if _, err := dyn.FreeRun(r.frame, run, id, ownerKind, ops); err != nil {
+			return p.nodes.fail(err)
+		}
+		p.runsFreed.Add(1)
+	}
+	if r.retire {
+		if err := dyn.retireFrame(r.frame, r.page, ops); err != nil {
+			return p.nodes.fail(err)
+		}
+		p.retiredPgs[p.nretired] = r.page
+		p.nretired++
+	}
+	return p.appendChange(r.frame, ops)
+}
+
+// applyMapPage applies the space-map changes on map page m: chain pages and
+// retired dynamic pages to FREE (through the allocator, whose RAM hint learns
+// them), and the space class of the other dynamic pages.
+func (p *SlotPurger) applyMapPage(m *purgeMap, rps []purgeRunPage, ops *wal.OpBuffer) error {
+	alloc := p.chains.alloc
+	ops.Reset()
+	p.nodes.logger.BeginChange(m.frame)
+	w := p.nodes.io.arena.Words(m.frame)
+	free := func(pg uint64) error {
+		return alloc.Free(pg, func(al pagefile.Allocation) error {
+			if al.MapPage != m.page {
+				return chainCorrupt(pg, "space-map location changed")
+			}
+			fw, shift, _ := pagefile.SpaceMapField(al.PageInGroup)
+			atomic.StoreUint64(&w[fw], pagefile.WithSpaceCode(atomic.LoadUint64(&w[fw]), shift, pagefile.SpaceFree))
+			ops.MapSet(al.PageInGroup, uint8(pagefile.SpaceFree))
+			return nil
+		})
+	}
+	for _, cp := range p.chainPages[m.first : m.first+m.n] {
+		if err := free(cp); err != nil {
+			return p.nodes.fail(err)
 		}
 	}
-	return p.logRecord(tx, p.changes)
+	p.chainFreed.Add(uint64(m.n)) //nolint:gosec // G115: m.n <= MaxPurgeChainPages
+	for _, r := range rps {
+		if p.mapOf(r.page) != m {
+			continue
+		}
+		if r.retire {
+			// The emptied page returns to FREE with its DYN_RETIRE.
+			if err := free(r.page); err != nil {
+				return p.nodes.fail(err)
+			}
+			continue
+		}
+		_, _, idx, _ := pagefile.SpaceMapLocate(pagefile.FileKindProps, r.page)
+		fw, shift, _ := pagefile.SpaceMapField(idx)
+		want := SpaceClass(r.freeAfter)
+		if pagefile.SpaceCodeAt(atomic.LoadUint64(&w[fw]), shift) != want {
+			atomic.StoreUint64(&w[fw], pagefile.WithSpaceCode(atomic.LoadUint64(&w[fw]), shift, want))
+			ops.MapSet(idx, uint8(want))
+		}
+	}
+	if ops.Len() == 0 {
+		// A map page latched for a class that did not change: no block.
+		return nil
+	}
+	return p.appendChange(m.frame, ops)
 }
 
 // appendChange adds frame f with ops to p.changes; an op the encoder refused

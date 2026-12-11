@@ -4,6 +4,8 @@ rmp task 3394 (catalogue need N11), sprint 382, target R1. Status: **DRAFT — a
 
 This document is normative for every Phase 1 encoder and decoder of the paged engine: page cache arena (3395), page header codec (3398), data files (3408), page allocator (3409), WAL payload v5 (3410), FPI (3412), commit-status table (3413), undo pages (3414), B+tree (3415), records (3416–3424), indexes (3437–3442), checkpoint (3446) and recovery (3447). Decisions are recorded on task 3394 as comments 4270–4337; each section cites the comment that fixed it as `[c<id>]`.
 
+**Amendments.** Sprint 382 DECISION 542 (user, 2026-12-11; tasks 3423, 3436) and DECISION 543 (user, 2026-12-11; tasks 3417, 3418, 3422) amend this format; each amended item cites `[D542]` or `[D543]` and its task. Two wording corrections are folded in: §15.1 undo-tail reservation (task 3414, DECISION 4464) and §14.7 WRITE credits (task 3420, FINDING 4514).
+
 Out of scope: Go code; final documentation (task "Finalise storage format v1"); the WAL control file and frame header, which are reused unchanged from `store/wal/FORMAT.md` except where §3 and §14 say otherwise.
 
 ---
@@ -119,6 +121,7 @@ Every constant is a named constant shared by writer and reader (3392 R7). "Sourc
 | `T(t)` weightless / weight copy | `floor((4096 − 8) / entryBytes)` | 255 / 170 [c4337] |
 | dynamic units per page `U` | `floor((PageSize − 32 − B)/64)`, `B = 8·ceil(U/64)` | 255 (bitmap 32 B) |
 | largest dynamic run payload | `min(MaxRecordImageBytes, U·64 − 16)` | 16 128 |
+| `MaxRelWeightBytes` (codec weight) [D542, 3423] | `MaxRecordImageBytes − 2 − PropBlockMaxBytes` | 14 078 |
 | overflow-chain payload per page | `PageSize − 48` | 16 336 |
 | undo payload per page | `PageSize − 64` | 16 320 |
 | `MaxUndoRecordBytes` | `MaxRecordImageBytes + 72` | 16 200 |
@@ -291,10 +294,12 @@ A writing transaction's undo stream takes fresh ids in extents of `IdExtentPages
 
 * Files props.bin, dense.bin, index.bin, undo.bin. Group g covers pages `[g·G, (g+1)·G)`, `G = 65 408`. Its SPACE_MAP page is page 2 when g = 0, page `g·G` when g ≥ 1.
 * Page layout: common header (`owner` = g), then 2 bits per page of the group starting at byte 32: page `g·G + i` uses bits `2·(i mod 4)` of byte `32 + i/4`.
-* Codes: `0` FREE, `1` ALLOCATED, `2` OPEN (a DYNAMIC page with ≥ 1/4 free units, accepting new runs), `3` reserved.
+* Codes: `0` FREE, `1` ALLOCATED, `2` OPEN (a DYNAMIC page with ≥ 1/4 free units, accepting new runs), `3` RETIRED [D542, 3436]: a B+tree page (dense.bin, index.bin) unlinked from its tree and not yet free. The allocator takes FREE pages only, so a RETIRED page is never handed out.
 * An all-zero map page is valid: every non-reserved page of the group is FREE. Map pages are never explicitly initialised.
 * Allocation: the bit changes in the **same WAL record** as the `INIT` of the page (op `MAP_SET`), so a crash never leaks a page. Per-stream batches (3390 C16) are RAM reservations of FREE pages taken from distinct groups; the map page X latch is held only for the bit change.
 * Free: a page freed by purge or B+tree merge returns to FREE only after purge has passed the commit ts of the transaction that freed it (3436), in a `PURGE` or `SYS` record.
+* Retirement [D542, 3436]: the record that unlinks a B+tree page also sets its field ALLOCATED → RETIRED (§11.5); a `SYS PAGE_FREE` record sets RETIRED → FREE once no reader can hold the page number. The space maps are therefore the durable retired list: after recovery the reclaimer scans the SPACE_MAP pages of dense.bin and index.bin (one per 1 022 MiB of file) and queues every RETIRED page (§15.7).
+* Dynamic-page retirement [D542, 3436]: when purge frees the last run of a DYNAMIC page, the same `PURGE REMOVE` record applies `DYN_RETIRE` to the page (§10.1, §14.4) and sets its field OPEN/ALLOCATED → FREE. Under churn every emptied dynamic page returns to FREE.
 * Growth: when allocation needs a page ≥ EOF, the file is extended by `FileGrowthBytes` (8 MiB) with `ftruncate`; reads past EOF are all-zero; the checkpoint `fsync` covers the size change.
 
 ---
@@ -367,7 +372,7 @@ The body is either wholly inline (`bodyBytes ≤ 96`) or wholly in one dynamic r
 | adjacency groups | `groupCount` groups (§8.5), sorted by type id ascending |
 
 ### 8.4 Property block
-Sequence of entries sorted by key id ascending: `keyID uvarint` + value in VE1 (§10.4). A value whose VE1 encoding exceeds `BigValueBytes` is stored out of line: kind byte `| 0x80`, then `chainRef u64` + `totalBytes u64` (unaligned inside the block). A block longer than `PropBlockMaxBytes` after that rule is stored whole in a chain (`PROPS_CHAIN`). The same block format is used by relationships (§9).
+Sequence of entries sorted by key id ascending: `keyID uvarint` + value in VE1 (§10.4). A value whose VE1 encoding exceeds `BigValueBytes` is stored out of line: kind byte `| 0x80`, then `chainRef u64` + `totalBytes u64` (unaligned inside the block). A block longer than `PropBlockMaxBytes` after that rule is stored whole in a chain (`PROPS_CHAIN`); a chained block's `totalBytes` is always > `PropBlockMaxBytes` and an unchained block is always ≤ it. The same block format and the same chaining rule are used by relationships (§9.1 `PROPS_CHAIN`) [D542, 3423].
 
 ### 8.5 Inline adjacency group (3391 changes 1, 3, 4) [c4323] [c4325] [c4326]
 
@@ -407,8 +412,8 @@ Common header `pageType = 5`; slots at `32 + i·64`, i = 0…254.
 | 24 | 8 | u64 | `src` | source node id |
 | 32 | 8 | u64 | `dst` | destination node id (= `src` for a loop) |
 | 40 | 4 | u32 | `type` | relationship type id |
-| 44 | 2 | u16 | `propBytes` | inline property-block length (0 when `HAS_DYN`) |
-| 46 | 1 | u8 | `relFlags` | bit 0 `W_IN_BODY` (weight in the body); rest 0 |
+| 44 | 2 | u16 | `propBytes` | inline property-area length (0 when `HAS_DYN`; 16 when `PROPS_CHAIN`) |
+| 46 | 1 | u8 | `relFlags` | bit 0 `W_IN_BODY` (weight in the body); bit 1 `PROPS_CHAIN` (property block in an overflow chain) [D542, 3423]; rest 0 |
 | 47 | 1 | u8 | `weightBytes` | stored fixed weight width, 0 if none |
 | 48 | 16 | — | tail | see below |
 
@@ -417,6 +422,8 @@ Tail:
 * `HAS_DYN = 1`: `[48,56)` dynRef; `[56,64)` fixed weight when width ≤ 8; a wider fixed weight or a codec weight is at the start of the body (`W_IN_BODY`).
 
 Body in a run: `[weight: uvarint length + bytes, if W_IN_BODY]` + property block.
+
+`PROPS_CHAIN` [D542, 3423]: a property block longer than `PropBlockMaxBytes` is stored whole in an overflow chain owned by the relationship id (§10.3), exactly as a node's (§8.4). The property area — inline after the weight, or in the run after the `W_IN_BODY` weight — then holds `chainRef u64` + `totalBytes u64` (16 B, `totalBytes > PropBlockMaxBytes`) instead of the block; inline this fits only a weightless store. With the codec weight bounded by `MaxRelWeightBytes` (14 078 B, §2.2) every relationship body fits one run, so relationships have no body cap. A chain is immutable; a new version may keep its predecessor's chain, and purge frees a chain only when no newer version references it (§15.6).
 
 ### 9.2 Weight encodings (gap analysis §13.6, D18) [c4287]
 `weightKind` in the file header: `none`; `fixed(width)` with width 1–16 (W pointer-free, fixed-size); `codec` (`txn.WeightCodec[W]` bytes). Reopening with another encoding is a typed error. `weightCopy = 1` (allowed only for `fixed` width ≤ 8) copies the weight into both endpoints' adjacency entries (inline 24 B, dense 56 B); a weight change rewrites the relationship record and both entries in one transaction.
@@ -433,7 +440,7 @@ A relationship id is reused only after purge of the deleting transaction has pas
 | Off | Width | Field |
 |---|---|---|
 | 0 | 32 | common header, `pageType = 6`, `itemCount` = runs in page |
-| 32 | 32 | unit bitmap: bit u (byte `32 + u/8`, bit `u mod 8`) = 1 when unit u is used; bit 255 = 0 |
+| 32 | 32 | unit bitmap: bit u (byte `32 + u/8`, bit `u mod 8`) = 1 when unit u is used; bit 255 = 0, except RETIRED (below) |
 | 64 | 255 × 64 | units; unit u at `64 + 64·u` |
 
 A run occupies `n` contiguous units within the page; `dynRef = PagePtr(page, 64 + 64·firstUnit)`.
@@ -447,6 +454,8 @@ Run header (16 B):
 | 10 | 2 | u16 | `payloadBytes` |
 | 12 | 1 | u8 | `ownerKind` (1 node body, 2 relationship body) |
 | 13 | 3 | — | reserved 0 |
+
+RETIRED dynamic page [D542, 3436]: bitmap bit 255 = 1 with every unit bit 0, `itemCount` = 0, header still DYNAMIC (a written page must keep a valid page type, §4.4). It is set only by `DYN_RETIRE` (§14.4) in the `PURGE REMOVE` record that frees the page's last run and sets its space-map field to FREE (§6). A run reference to a RETIRED page is corruption; a writer that latches one through a stale home or reservation retries elsewhere; the allocator re-initialises the page (`INIT`) when it hands it out again.
 
 Payload at run offset 16. Rule: **a write never frees space its rollback needs** — a body that grows moves to a new run; the old run stays allocated until purge of the writing transaction (commit) and the new run is freed by rollback (abort). Rollback therefore never allocates.
 
@@ -517,6 +526,8 @@ Entries of `entryWidth` W bytes, sorted, contiguous from offset 64; `itemCount` 
 ### 11.5 Structure modifications
 Every split, merge, redistribution, root grow/shrink and sub-tree create/drop is **one** `SMO` WAL record covering every page it touches (≤ `MaxSMORecordBytes`); SMOs are redo-only and never undone (ARIES nested top action, undo design §6.4). New pages are built unreachable and published by one pointer write under the owner page's X latch (3390 C5). Trees use optimistic lock coupling for reads (version re-validation of the parent after reading a child pointer). Height ≤ `MaxTreeHeight` = 16.
 
+Unlinked pages [D542, 3436] are marked RETIRED (§6) in the record that unlinks them: a merge's right page and a shrunk root in the merge / root-shrink `SMO`; a bulk load's replaced empty root in its root-grow `SMO`; every page of a dropped dense sub-tree in the sub-tree-drop `SMO` (at most 64 pages; the root's `nodeFlags.ROOT` is cleared in the same record so a writer that reached it re-descends); the pages of an aborted bulk load and of a released tree (§12.1) in `SYS PAGE_RETIRE` records. A page is handed to the reclaimer only after its RETIRED mark is logged.
+
 ---
 
 ## 12. Trees
@@ -531,16 +542,18 @@ Entry for tree id `i` (1–4 095) at page `3 + (16·i)/(PageSize − 32)`, offse
 | 9 | 1 | u8 | `keyFormat` |
 | 10 | 2 | u16 | `keyWidth` |
 | 12 | 2 | u16 | `entryWidth` |
-| 14 | 2 | u16 | `treeFlags`: bit 0 IN_USE, bit 1 DROPPED |
+| 14 | 2 | u16 | `treeFlags`: bit 0 IN_USE, bit 1 DROPPED, bit 2 RELEASING [D542, 3436] |
 
 Root changes are part of the SMO record. A user tree id is reused only after purge has freed the dropped tree. Versioned records never store root pages (FINDING 4272).
+
+Release of a DROPPED tree [D542, 3436]: (1) an `SMO` record sets RELEASING (the entry keeps `rootPage`); (2) `SYS PAGE_RETIRE` records mark every page of the tree RETIRED (§6; idempotent); (3) an `SMO` record clears the entry; (4) the pages go to the reclaimer. After a crash, Open completes every RELEASING entry by repeating (2)–(4) before the reclaimer scans the space maps (§15.7), so no page still named by an entry is freed.
 
 System trees (index.bin):
 
 | Id | Name | Layout / key | Key | Value |
 |---|---|---|---|---|
 | 1 | TOKENS | SLOTTED BYTES | `kind u8 ‖ tokenID u32 BE` | token record §12.2 |
-| 2 | TOKEN_NAMES | SLOTTED BYTES | `kind u8 ‖ name` (D21 form when long) | `tokenID u32`, reserved u32 |
+| 2 | TOKEN_NAMES | SLOTTED BYTES | `kind u8 ‖ name`; long names: `(kind \| 0x80) u8 ‖ name[0:255] ‖ SHA-256(kind ‖ name)[0:16] ‖ tokenID u64 BE` (§12.2) | `tokenID u32`, reserved u32 |
 | 3 | SCHEMA | SLOTTED BYTES | `schemaID u32 BE` | schema record §12.3 |
 | 4 | KEY_BY_ID | SLOTTED BYTES | `nodeID u64 BE` | encoded user key (VAL_CHAIN when long) |
 | 5 | ID_BY_KEY | SLOTTED BYTES | `txn.Codec[N]` key bytes (D21 form when long) | `nodeID u64` + record header |
@@ -565,7 +578,7 @@ Kinds: 1 label, 2 relationship type, 3 property key. TOKENS value:
 | 9 | 7 | — | reserved 0 |
 | 16 | — | — | name UTF-8 bytes, or `chainRef u64` + `totalBytes u64` when `NAME_CHAIN` |
 
-Creation is one redo-only `SYS` record (TOKEN_CREATE) inserting the TOKENS and TOKEN_NAMES entries and advancing the kind's id high-water (meta slot); never undone. A long name uses the D21 form in TOKEN_NAMES and is rechecked through TOKENS.
+Creation is one redo-only `SYS` record (TOKEN_CREATE) inserting the TOKENS and TOKEN_NAMES entries and advancing the kind's id high-water (meta slot); never undone. A long name (`1 + len(name)` above the B+tree key limit) uses the long TOKEN_NAMES key `(kind | 0x80) ‖ name[0:255] ‖ SHA-256(kind ‖ name)[0:16] ‖ tokenID u64 BE` with `entryFlags.OVERSIZE`, and is rechecked through TOKENS [D543, 3417]: the first byte (0x01–0x03 short, 0x81–0x83 long) makes the two key forms disjoint, and the trailing token id makes every long key unique, so no name can block the creation of another.
 
 ### 12.3 Schema store (D25) [c4293]
 SCHEMA value (versioned):
@@ -664,7 +677,7 @@ Bit `id & 63` of entry `id >> 6` = 1 means the id is free. Purge sets it in the 
 | 24 | 24 | — | record header §7.1 (entries are records with their own stamps, D8b) |
 | 48 | 8 | — | weight (only with `weightCopy`) |
 
-Ranges: typed OUT `[t<<2|0, t<<2|1]`, typed IN `[t<<2|1, t<<2|2]`, typed BOTH `[t<<2|0, t<<2|2]`; point lookup `(t, dir, dst, *)`. Inline → dense moves happen inside the writing transaction (node body before-image + INSERTED dense entries). An empty sub-tree is dropped by purge.
+Ranges: typed OUT `[t<<2|0, t<<2|1]`, typed IN `[t<<2|1, t<<2|2]`, typed BOTH `[t<<2|0, t<<2|2]`; point lookup `(t, dir, dst, *)`. Inline → dense moves happen inside the writing transaction (node body before-image + INSERTED dense entries). An empty sub-tree is dropped by purge: purge of a committed dense delete stamp removes the entry in a `PURGE REMOVE` record (txid of the deleting transaction, guarded by "the head is that transaction's delete stamp"), then, when the sub-tree is one empty root leaf (checked under that leaf's X latch), drops it in one sub-tree-drop `SMO` (root-layer entry deleted, root page RETIRED, §11.5); an inserter racing the drop re-creates the sub-tree (task 3436, 3425 FINDING 4606).
 
 ---
 
@@ -718,6 +731,8 @@ Common frame: header u64 = `kind u8 | flags u8 | reserved u16 | bytes u32` (tota
 | … | 8 | — | trailer |
 
 Flags: bit 0 `PURGE_ACTION`, 1 `INSERTED`, 2 `DELETE`, 3 `NEW_RUN` (the write moved the body to a new run; rollback frees the run named by the current record).
+
+Back-link cut [D542, 3436]: `prevHeader.undoPtr` (record offset 40) is the one field of an undo record ever changed after its append. When purge of a committed T finds that a later UPDATE R2 replaced the version T's UPDATE R produced, it frees what R's before-image alone references and sets R2's offset-40 field to 0 in the same `PURGE REMOVE` record (a `PUT` of 8 zero bytes on R2's undo page). No snapshot needs the version below (T.commitTS ≤ horizon), and the cut is purge's idempotency marker.
 
 **3 IDXINS** (24 B + key + 8): `txid` @8, `treeID u32 | keyBytes u16 | reserved u16` @16, key pad8, trailer. Written only when the entry did not exist (FINDING 4274); rollback deletes it.
 
@@ -786,8 +801,9 @@ A block carries `IMAGE` iff the page's LSN ≤ the FPI horizon at reservation ti
 | 0x1B | FIXED_TRUNCATE | `fromIndex u16` |
 | 0x1C | FIXED_APPEND | `count u16`, `count·W` bytes |
 | 0x20 | APPEND | `len u16`, bytes at `lower`; `lower += len`, `itemCount += 1` (undo pages) |
-| 0x28 | MAP_SET | `pageInGroup u32`, `code u8` (space map) |
+| 0x28 | MAP_SET | `pageInGroup u32`, `code u8` (space map; 0–3, 3 = RETIRED [D542]) |
 | 0x29 | UNITS_SET | `firstUnit u16`, `count u16`, `value u8` (dynamic bitmap) |
+| 0x2A | DYN_RETIRE [D542, 3436] | no field; the page must be DYNAMIC with `itemCount` 0 and unit bits 0–254 clear; sets bitmap bit 255 (§10.1) |
 | 0x30 | META_SET | `slot u8`, `value u64` |
 
 ### 14.5 Record types
@@ -801,8 +817,8 @@ A block carries `IMAGE` iff the page's LSN ≤ the FPI horizon at reservation ti
 | 0x05 | END | T | TXHDR page (`PUT` state ROLLED_BACK) | `txHdrPtr u64` |
 | 0x06 | UNDO_PAGE_INIT | T | new undo page (`INIT`), previous tail (`PUT nextPage`), directory page, space map | `stream u16` |
 | 0x07 | SMO | 0 | every page of the modification + space map + root directory/meta | `treeID u32`, `smoKind u8` (1 split, 2 merge, 3 redistribute, 4 root grow, 5 root shrink, 6 sub-tree create, 7 sub-tree drop) |
-| 0x08 | SYS | 0 or T | per kind | `sysKind u8`: 1 TOKEN_CREATE, 2 META_SET, 3 ID_TAKE, 4 COUNT_FOLD, 5 STATS_PUT, 6 OVF_WRITE (chain pages, `INIT` with payload), 7 PAGE_FREE |
-| 0x09 | PURGE | purged T | per kind | `purgeKind u8`: 1 REMOVE (slot clear, free-id bit, run/chain free, stale index entries, guarded by "head still denotes T's version"), 2 ADVANCE (directory entry + freed undo pages) |
+| 0x08 | SYS | 0 or T | per kind | `sysKind u8`: 1 TOKEN_CREATE, 2 META_SET, 3 ID_TAKE, 4 COUNT_FOLD, 5 STATS_PUT, 6 OVF_WRITE (chain pages, `INIT` with payload), 7 PAGE_FREE (RETIRED → FREE), 8 ID_RETURN (never-used ids returned to a free-id tree; free-id leaf blocks; empty body) [D542, 3436], 9 PAGE_RETIRE (SPACE_MAP blocks with `MAP_SET` ALLOCATED → RETIRED; empty body) [D542, 3436] |
+| 0x09 | PURGE | purged T | per kind | `purgeKind u8`: 1 REMOVE (slot clear, free-id bit, run/chain free, `DYN_RETIRE` of an emptied dynamic page, stale index entries, dead dense entry; guarded by "head still denotes T's version", or — for a version superseded before purge — by the back-link of the superseding undo record, which it cuts, §13.3) [D542], 2 ADVANCE (directory entry + freed undo pages) |
 | 0x0A | CHECKPOINT | 0 | none | §14.6 |
 
 ### 14.6 CHECKPOINT main data
@@ -819,15 +835,15 @@ A block carries `IMAGE` iff the page's LSN ≤ the FPI horizon at reservation ti
 | … | 40·attEntryCount | — | ATT entries: `txid u64`, `txHdrPtr u64`, `lastUndoPtr u64`, `undoNxtPtr u64` (0 = none), `state u8` (1 ACTIVE, 2 ABORTING), reserved u8, `shard u16`, reserved u32 |
 
 ### 14.7 Sizes
-`MaxWriteRecordBytes` = 49 408 (two image blocks + dynamic page) sizes the WAL credit taken before the data X latch (3390 C8). `MaxSMORecordBytes` = 805 016. The existing 1 GiB frame cap stays the decoder's allocation bound.
+WAL credits are taken before the data X latch (3390 C8) **per record shape**, not as one fixed constant: `blocks × (PageSize + 64) + 64 + frame header`, where `blocks` counts every block the record may carry as a full-page image. A WRITE record has 2 blocks for a body held in its slot (data page, undo tail), 3 for an in-place run rewrite (+ dynamic page) and 4 for a new run (+ SPACE_MAP page, whose class change §10.2 logs in the same record), which exceeds `MaxWriteRecordBytes` = 49 408 (task 3420 FINDING 4514). `MaxWriteRecordBytes` remains the credit of a single-block-plus-undo record (B+tree leaf WRITE). `MaxSMORecordBytes` = 805 016. The existing 1 GiB frame cap stays the decoder's allocation bound.
 
 ---
 
 ## 15. Protocols bound to the format
 
 ### 15.1 Write ordering and latch order (3390 C5, C7, C8) [c4310] [c4312] [c4313]
-* Before the data X latch, holding nothing: make the page resident; ensure the stream's tail undo page has ≥ `MaxUndoRecordBytes` free, else `UNDO_PAGE_INIT`; take WAL credits for `MaxWriteRecordBytes`. Waits honour `ctx`.
-* Latch order (outermost first): B+tree pages top-down, siblings left to right (upward only by restart); one data-record page; **that record's dynamic-run page** (amendment); own undo tail, then a new undo page; shared metadata pages (directory, space map, meta, root directory) ascending page id; ATT shard; WAL reservation. Purge, rollback and recovery copy an undo record out and release the undo latch before latching data. Background paths use try-acquisition only.
+* Before the data X latch, holding nothing: make the page resident; ensure the stream's tail undo page has at least the caller's reserved bound free — the largest undo record the write can append, ≤ `MaxUndoRecordBytes` — else `UNDO_PAGE_INIT` (task 3414, DECISION 4464); take the WAL credits of the record's shape (§14.7). Waits honour `ctx`.
+* Latch order (outermost first): B+tree pages top-down, siblings left to right (upward only by restart); one data-record page; **that record's dynamic-run page** (amendment); own undo tail, then a new undo page; shared metadata pages (directory, space map, meta, root directory) ascending page id; ATT shard; WAL reservation. Purge, rollback and recovery copy an undo record out and release the undo latch before latching data. Background paths use try-acquisition only. A versioned B+tree entry (dense entry, schema record) is written leaf first: the undo record is prepared, latching the undo tail, while the leaf's X latch is held, and the header with its undo pointer is stored in the entry before the leaf change is applied [D543, 3418, 3422]. A purge record that cuts a back-link (§13.3) latches the undo page after the data and dynamic pages and before the space-map pages.
 * Inside X: if the frame is clean, set DIRTY and `recLSN` = insert position read now; reserve the record (FPI decision re-checked); apply the change; set page LSN = record end; copy the record.
 * Write-back: S latch, copy, release, CRC on the copy, `SyncGroup(copy's pageLSN)`, `pwrite`; clear DIRTY by CAS only if the frame version is unchanged. No latch across force or `pwrite`.
 
@@ -852,7 +868,9 @@ Runtime abort and loser undo share one path: from `undoNxtPtr` (if a CLR exists)
 ### 15.6 Purge and reuse (3390 C10, 3436, 3391 change 5) [c4315]
 * Committed T is purged when `T.commitTS ≤ horizon`, in per-stream commit order (undo design §4).
 * An ABORTED entry and its undo are freed only when `Horizon.Oldest > freeTS` or no reader is registered at a check that starts after END (3390 C10).
-* Node and relationship ids, pages and chains freed by T return to their free sets only after purge has passed T's commit ts; freed slots keep `epoch`; reuse increments it.
+* Node and relationship ids, pages and chains freed by T return to their free sets only after purge has passed T's commit ts; freed slots keep `epoch`; reuse increments it (an insert into a free slot must carry `epoch + 1`, nodes and relationships alike).
+* Superseded versions [D542, 3436]: when the head no longer carries the version T's UPDATE R produced, purge walks the undo chain from the head (bounded) to the UPDATE R2 whose `prevHeader.undoPtr` is R, frees what R's before-image references and R2's before-image does not, and cuts R2's back-link in the same `PURGE REMOVE` record (§13.3).
+* Emptied dynamic pages return to FREE (`DYN_RETIRE`, §10.1); retired B+tree pages are freed RETIRED → FREE by `SYS PAGE_FREE` once no reader began before their retirement (§6).
 
 ### 15.7 Recovery and Open (open item 1) [c4303]
 1. Read `wal.control` (v3); P0 = `checkpointRedoPos` — the only recovery start point.
@@ -862,6 +880,7 @@ Runtime abort and loser undo share one path: from `undoNxtPtr` (if a CLR exists)
 5. Restore the clock (`maxCommitTS`) and `next(s)` per stream (I5).
 6. Count replay: a COMMIT delta enters the RAM delta log iff its commit ts > the entry's `lastChangeTS`.
 7. Insert every loser (ATT survivor) into the commit-status table as **ABORTING**, keeping its stream, and queue its rollback (from `undoNxtPtr`, else `lastUndoPtr`) to the bounded rollback pool.
+7a. [D542, 3436] Complete every RELEASING root-directory entry (§12.1), then scan the SPACE_MAP pages of dense.bin and index.bin and queue every RETIRED page for freeing (no reader of the crashed process survives). Both read only metadata pages (5 directory pages, one map page per 1 022 MiB), which keeps D29.
 8. Open returns. Losers are rolled back in the background: their stamps resolve ABORTING (invisible to readers, which follow `undoPtr`), and writers wait on their txid. Undo invariant I4 becomes: *every loser is in the commit-status table as ABORTING before Open returns*. Open reads page 0/1 of each file, the pages touched by the WAL tail and the COUNTS entries of replayed deltas, which keeps D29 (< 1 % of pages) independent of loser size.
 
 ### 15.8 Close (3390 C12, C15; 3392 R6)

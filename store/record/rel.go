@@ -25,6 +25,12 @@ import (
 // word 7 = the fixed weight when its width is at most 8, else zero. A wider
 // fixed weight or a codec weight is at the start of the body (W_IN_BODY) as
 // uvarint length + bytes; the property block follows it. propBytes is 0.
+//
+// PROPS_CHAIN (relFlags bit 1; storage format amendment, sprint 382 DECISION
+// 542, task 3423): a property block longer than PropBlockMaxBytes is stored
+// whole in an overflow chain exactly as a node's (§8.4), and the property area
+// — inline (propBytes = 16) or after the weight in the run — holds its
+// chainRef u64 + totalBytes u64 instead of the block.
 const (
 	// RelSlotBytes is the size of a relationship slot (§9.1).
 	RelSlotBytes = pagefile.RelSlotBytes
@@ -41,8 +47,11 @@ const (
 	// run: one run never exceeds the largest record image (§2.2, §10.1).
 	MaxRelBodyBytes = MaxRunPayloadBytes
 	// MaxRelWeightBytes is the largest codec weight: its uvarint length
-	// prefix (2 bytes at this size) and its bytes fill one run.
-	MaxRelWeightBytes = MaxRelBodyBytes - 2
+	// prefix (2 bytes at this size), its bytes and the largest unchained
+	// property block (PropBlockMaxBytes) fill one run, so every relationship
+	// whose weight is within it has a body that fits (a longer block is
+	// chained, PROPS_CHAIN).
+	MaxRelWeightBytes = MaxRelBodyBytes - 2 - PropBlockMaxBytes
 	// MaxRelID is the largest relationship id whose record page lies in the
 	// 48-bit page range (§1.6, §5.3); it equals pagefile.IDRel.MaxID().
 	MaxRelID = (maxPageNo-RelFirstPage+1)*RelSlotsPerPage - 1
@@ -96,9 +105,9 @@ func relUvarintLen(v uint64) int {
 // not make.
 var ErrInvalidRel = errors.New("record: invalid relationship record")
 
-// ErrRelBodyTooLarge reports a relationship whose weight and property block
-// exceed one dynamic run ([MaxRelBodyBytes]). The format has no chained form
-// for a relationship property block (§9.1 relFlags defines only W_IN_BODY).
+// ErrRelBodyTooLarge reports a codec weight above [MaxRelWeightBytes]: the
+// only part of a relationship body that cannot be chained. A property block
+// of any size fits, chained (PROPS_CHAIN) above [PropBlockMaxBytes].
 var ErrRelBodyTooLarge = errors.New("record: relationship body exceeds the record image cap")
 
 // ErrWeightEncoding reports a weight codec that cannot be mapped to a weight
@@ -126,11 +135,17 @@ func relSlotWord(slot int) int { return RelSlotOffset(slot) / 8 }
 // RelFlags is a plain value and safe for concurrent use.
 type RelFlags uint8
 
-// Relationship flags (§9.1). Bits 1–7 are reserved and zero.
+// Relationship flags (§9.1). Bits 2–7 are reserved and zero.
 const (
 	// RelWeightInBody (W_IN_BODY): the weight is at the start of the body
 	// in the run, as uvarint length + bytes.
 	RelWeightInBody RelFlags = 1 << 0
+	// RelPropsChain (PROPS_CHAIN): the property area holds the 16-byte
+	// reference of a property block stored whole in an overflow chain
+	// (§8.4; DECISION 542, task 3423).
+	RelPropsChain RelFlags = 1 << 1
+
+	relFlagsKnown = RelWeightInBody | RelPropsChain
 )
 
 // weightInBody reports whether a record of encoding we whose body is in a run
@@ -191,6 +206,26 @@ type FixedWidther interface {
 	FixedWidth() int
 }
 
+// WeightCopy selects the D18 weight copy into adjacency entries (§9.2) when a
+// store is created.
+//
+// WeightCopy is a plain value and safe for concurrent use.
+type WeightCopy uint8
+
+// Weight-copy modes.
+const (
+	// WeightCopyDefault copies the weight when the encoding is fixed and at
+	// most 8 bytes wide (for example float64), and does not otherwise
+	// (sprint 382 DECISION 543: on by default for fixed-width weights of at
+	// most 8 bytes).
+	WeightCopyDefault WeightCopy = iota
+	// WeightCopyOn requires the copy; an encoding that does not allow it is
+	// refused.
+	WeightCopyOn
+	// WeightCopyOff never copies.
+	WeightCopyOff
+)
+
 // DetectWeightEncoding returns the weight encoding a store created for codec
 // records in its file headers (§5.1 bytes 72–74, §9.2):
 //
@@ -199,15 +234,19 @@ type FixedWidther interface {
 //     length of its first encoding (of W's zero value): fixed(width);
 //   - any other codec: codec (length-prefixed bytes).
 //
-// copyWeight requests the D18 weight copy into adjacency entries; it is
-// allowed only for a fixed encoding of at most 8 bytes. It fails with an error
-// wrapping [ErrWeightEncoding] when the copy is not allowed or when the
-// codec's declared width disagrees with its encoding, and returns the codec's
-// encoding error unchanged. Reopening a store with another encoding is refused
-// by pagefile.OpenDataFiles (OpenOptions.Weight).
-func DetectWeightEncoding[W any](codec WeightEncoder[W], copyWeight bool) (pagefile.WeightEncoding, error) {
+// mode selects the D18 weight copy into adjacency entries, which is allowed
+// only for a fixed encoding of at most 8 bytes: [WeightCopyDefault] turns it
+// on exactly then. It fails with an error wrapping [ErrWeightEncoding] for
+// [WeightCopyOn] on an encoding that does not allow the copy, an unknown mode,
+// or a codec whose declared width disagrees with its encoding, and returns the
+// codec's encoding error unchanged. Reopening a store with another encoding
+// is refused by pagefile.OpenDataFiles (OpenOptions.Weight).
+func DetectWeightEncoding[W any](codec WeightEncoder[W], mode WeightCopy) (pagefile.WeightEncoding, error) {
+	if mode > WeightCopyOff {
+		return pagefile.WeightEncoding{}, fmt.Errorf("%w: weight-copy mode %d", ErrWeightEncoding, mode)
+	}
 	if codec == nil {
-		if copyWeight {
+		if mode == WeightCopyOn {
 			return pagefile.WeightEncoding{}, fmt.Errorf("%w: weight copy without a weight codec", ErrWeightEncoding)
 		}
 		return pagefile.WeightEncoding{Kind: pagefile.WeightNone}, nil
@@ -228,7 +267,12 @@ func DetectWeightEncoding[W any](codec WeightEncoder[W], copyWeight bool) (pagef
 			we = pagefile.WeightEncoding{Kind: pagefile.WeightFixed, Width: uint8(width)}
 		}
 	}
-	we.Copy = copyWeight
+	switch mode {
+	case WeightCopyOn:
+		we.Copy = true
+	case WeightCopyDefault:
+		we.Copy = we.Kind == pagefile.WeightFixed && we.Width <= pagefile.MaxCopiedWeightWidth
+	}
 	if !we.Valid() {
 		return pagefile.WeightEncoding{}, fmt.Errorf("%w: weight copy needs a fixed weight of at most %d bytes", ErrWeightEncoding, pagefile.MaxCopiedWeightWidth)
 	}
@@ -319,7 +363,7 @@ func (s *RelSlot) check(we pagefile.WeightEncoding) error {
 	switch {
 	case s.Src > MaxNodeID || s.Dst > MaxNodeID:
 		return corrupt("relationship endpoint above the node id range")
-	case s.Flags&^RelWeightInBody != 0:
+	case s.Flags&^relFlagsKnown != 0:
 		return corrupt("relationship flags reserved bits set")
 	case we.Kind == pagefile.WeightFixed && s.WeightBytes != we.Width,
 		we.Kind != pagefile.WeightFixed && s.WeightBytes != 0:
@@ -328,7 +372,7 @@ func (s *RelSlot) check(we pagefile.WeightEncoding) error {
 	if s.Header.Flags&FlagHasDyn != 0 {
 		return s.checkDyn(we)
 	}
-	if s.Flags != 0 {
+	if s.Flags&RelWeightInBody != 0 {
 		return corrupt("inline relationship has W_IN_BODY")
 	}
 	off := 0
@@ -353,6 +397,9 @@ func (s *RelSlot) check(we pagefile.WeightEncoding) error {
 	p := int(s.PropBytes)
 	if p > RelTailBytes-off {
 		return corrupt("inline relationship property block beyond the slot")
+	}
+	if s.Flags&RelPropsChain != 0 && p != ChainRefBytes {
+		return corrupt("chained relationship property area is not a chain reference")
 	}
 	if !allZero(s.Tail[off+p:]) {
 		return corrupt("relationship slot padding not zero")
@@ -386,29 +433,48 @@ func (s *RelSlot) checkDyn(we pagefile.WeightEncoding) error {
 
 // relSplit returns the weight and the property block of the in-use version
 // whose validated slot is s and whose run body (empty for an inline record) is
-// body. The results alias s.Tail or body. A malformed body returns an error
-// wrapping [ErrCorrupt].
-func relSplit(s *RelSlot, body []byte, we pagefile.WeightEncoding) (weight, props []byte, err error) {
+// body; for PROPS_CHAIN, props is empty and chain references the block. The
+// slices alias s.Tail or body. A malformed body or chain reference returns an
+// error wrapping [ErrCorrupt].
+func relSplit(s *RelSlot, body []byte, we pagefile.WeightEncoding) (weight, props []byte, chain ChainRef, err error) {
 	if s.Header.Flags&FlagHasDyn == 0 {
-		return s.Tail[s.wOff : s.wOff+s.wLen : s.wOff+s.wLen],
-			s.Tail[s.pOff : int(s.pOff)+int(s.PropBytes) : int(s.pOff)+int(s.PropBytes)], nil
-	}
-	if len(body) == 0 || len(body) > MaxRelBodyBytes {
-		return nil, nil, corrupt("relationship body length out of range")
-	}
-	weight = s.Tail[s.wOff : s.wOff+s.wLen : s.wOff+s.wLen]
-	if s.Flags&RelWeightInBody != 0 {
-		l, k := relUvarint(body)
-		if k <= 0 {
-			return nil, nil, corrupt("relationship body weight beyond the body")
+		weight = s.Tail[s.wOff : s.wOff+s.wLen : s.wOff+s.wLen]
+		props = s.Tail[s.pOff : int(s.pOff)+int(s.PropBytes) : int(s.pOff)+int(s.PropBytes)]
+	} else {
+		if len(body) == 0 || len(body) > MaxRelBodyBytes {
+			return nil, nil, ChainRef{}, corrupt("relationship body length out of range")
 		}
-		if we.Kind == pagefile.WeightFixed && l != int(we.Width) {
-			return nil, nil, corrupt("relationship body weight width does not match the store")
+		weight = s.Tail[s.wOff : s.wOff+s.wLen : s.wOff+s.wLen]
+		if s.Flags&RelWeightInBody != 0 {
+			l, k := relUvarint(body)
+			if k <= 0 {
+				return nil, nil, ChainRef{}, corrupt("relationship body weight beyond the body")
+			}
+			if we.Kind == pagefile.WeightFixed && l != int(we.Width) {
+				return nil, nil, ChainRef{}, corrupt("relationship body weight width does not match the store")
+			}
+			end := k + l
+			weight, body = body[k:end:end], body[end:]
 		}
-		end := k + l
-		weight, body = body[k:end:end], body[end:]
+		props = body[:len(body):len(body)]
 	}
-	return weight, body[:len(body):len(body)], nil
+	if s.Flags&RelPropsChain == 0 {
+		if len(props) > PropBlockMaxBytes {
+			return nil, nil, ChainRef{}, corrupt("unchained relationship property block above the chaining threshold")
+		}
+		return weight, props, ChainRef{}, nil
+	}
+	if len(props) != ChainRefBytes {
+		return nil, nil, ChainRef{}, corrupt("chained relationship property area is not a chain reference")
+	}
+	chain, err = DecodeChainRef(props)
+	if err != nil {
+		return nil, nil, ChainRef{}, err
+	}
+	if chain.Total <= PropBlockMaxBytes {
+		return nil, nil, ChainRef{}, corrupt("chained relationship property block below the chaining threshold")
+	}
+	return weight, nil, chain, nil
 }
 
 // relEncoded is the slot form of a new relationship version, computed before
@@ -421,13 +487,28 @@ type relEncoded struct {
 	inRun bool
 }
 
-// encodeRel builds the slot form of a version with weight and props for a
-// store of encoding we: inline when the weight and the property block fit the
-// tail, else a run body appended to bodyBuf[:0]. It fails with
-// [ErrRelBodyTooLarge] when the body exceeds [MaxRelBodyBytes].
-func encodeRel(we pagefile.WeightEncoding, t uint32, weight, props, bodyBuf []byte, e *relEncoded) error {
+// encodeRel builds the slot form of a version with weight and props — or,
+// when chain is not null, the reference of a property block stored whole in a
+// chain (PROPS_CHAIN) — for a store of encoding we: inline when the weight and
+// the property area fit the tail, else a run body appended to bodyBuf[:0]. It
+// fails with [ErrInvalidRel] for an unchained block above
+// [PropBlockMaxBytes] or a chain below it, and with [ErrRelBodyTooLarge] when
+// the body exceeds [MaxRelBodyBytes].
+func encodeRel(we pagefile.WeightEncoding, t uint32, weight, props []byte, chain ChainRef, bodyBuf []byte, e *relEncoded) error {
 	var tail [RelTailBytes]byte
 	*e = relEncoded{}
+	var pf RelFlags
+	var refBuf [ChainRefBytes]byte
+	switch {
+	case !chain.Ptr.IsNull():
+		if len(props) != 0 || chain.Total <= PropBlockMaxBytes || chain.check() != nil {
+			return fmt.Errorf("%w: chained property block below the chaining threshold or malformed", ErrInvalidRel)
+		}
+		props = AppendChainRef(refBuf[:0], chain)
+		pf = RelPropsChain
+	case len(props) > PropBlockMaxBytes:
+		return fmt.Errorf("%w: property block of %d bytes must be chained", ErrInvalidRel, len(props))
+	}
 	wb := uint8(0)
 	if we.Kind == pagefile.WeightFixed {
 		wb = we.Width
@@ -453,13 +534,13 @@ func encodeRel(we pagefile.WeightEncoding, t uint32, weight, props, bodyBuf []by
 	}
 	if fits {
 		copy(tail[off:], props)
-		e.info = relInfo(t, uint16(len(props)), 0, wb) //nolint:gosec // G115: <= 16
+		e.info = relInfo(t, uint16(len(props)), pf, wb) //nolint:gosec // G115: <= 16
 		e.tail[0] = binary.LittleEndian.Uint64(tail[:8])
 		e.tail[1] = binary.LittleEndian.Uint64(tail[8:])
 		return nil
 	}
 	body := bodyBuf[:0]
-	var f RelFlags
+	f := pf
 	if weightInBody(we) {
 		f = RelWeightInBody
 		body = binary.AppendUvarint(body, uint64(len(weight)))

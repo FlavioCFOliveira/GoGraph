@@ -341,7 +341,9 @@ func (b *bulk) abort(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// retireLevel retires the chain of pages of level lvl starting at first.
+// retireLevel retires the chain of pages of level lvl starting at first:
+// each batch is marked RETIRED in SYS PAGE_RETIRE records, then handed to the
+// Reclaimer (retire.go).
 func (t *Tree) retireLevel(ctx context.Context, first uint64, lvl int) error {
 	e := t.env
 	pe, _ := e.edits.Get().(*pageEdit)
@@ -349,6 +351,19 @@ func (t *Tree) retireLevel(ctx context.Context, first uint64, lvl int) error {
 		pe = new(pageEdit)
 	}
 	defer e.done(pe)
+	var batch [128]uint64
+	nb := 0
+	flush := func() error {
+		if nb == 0 {
+			return nil
+		}
+		if err := e.markRetired(ctx, batch[:nb]); err != nil {
+			return err
+		}
+		e.retire(batch[:nb]...)
+		nb = 0
+		return nil
+	}
 	limit := e.alloc.Extent()
 	for p, i := first, uint64(0); p != 0; i++ {
 		if i > limit || !e.checkPage(p) {
@@ -361,10 +376,16 @@ func (t *Tree) retireLevel(ctx context.Context, first uint64, lvl int) error {
 		if reason, ok := n.conforms(t.desc, t.owner, lvl); !ok {
 			return corrupt(e.kind, p, reason)
 		}
-		e.retire(p)
+		batch[nb] = p
+		nb++
+		if nb == len(batch) {
+			if err := flush(); err != nil {
+				return err
+			}
+		}
 		p = n.right
 	}
-	return nil
+	return flush()
 }
 
 // publishRoot sets t's root from old to root in one SMO record (root grow).
@@ -396,6 +417,12 @@ func (t *Tree) publishRoot(ctx context.Context, old, root uint64) error {
 	}
 	if err := t.setRoot(holder, old, root); err != nil {
 		return err
+	}
+	if old != 0 {
+		// The replaced empty root leaf is unlinked by this record.
+		if err := e.addRetired(ctx, s, old); err != nil {
+			return err
+		}
 	}
 	if err := e.commit(s, t.id, wal.SMORootGrow); err != nil {
 		return fmt.Errorf("btree: publish bulk-loaded root: %w", err)

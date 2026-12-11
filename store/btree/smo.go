@@ -555,6 +555,9 @@ func (t *Tree) mergeOnce(ctx context.Context, key []byte, lvl int) (bool, error)
 	}
 	pn2 := parent.node()
 	up, uerr := used(parent, &pn2)
+	if err := e.addRetired(ctx, s, rp); err != nil {
+		return false, err
+	}
 	if err := e.commit(s, t.id, wal.SMOMerge); err != nil {
 		return false, err
 	}
@@ -615,6 +618,9 @@ func (t *Tree) shrinkRoot(ctx context.Context, rs *step, holderLeaf uint64) erro
 		return err
 	}
 	if err := t.setRoot(holder, rpe.r.page, child); err != nil {
+		return err
+	}
+	if err := e.addRetired(ctx, s, rpe.r.page); err != nil {
 		return err
 	}
 	if err := e.commit(s, t.id, wal.SMORootShrink); err != nil {

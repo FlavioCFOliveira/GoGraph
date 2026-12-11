@@ -259,6 +259,15 @@ const (
 	SysStatsPut
 	SysOvfWrite
 	SysPageFree
+	// SysIDReturn returns never-used ids to a free-id tree (FREE_NODE_IDS,
+	// FREE_REL_IDS): Close's unused extents and allocator returns (storage
+	// format amendment, sprint 382 DECISION 542, task 3436). Its blocks are
+	// the free-id leaf changes; its body is empty.
+	SysIDReturn
+	// SysPageRetire marks pages RETIRED (space-map code 3) ahead of a tree
+	// release (DECISION 542, task 3436). Its blocks are SPACE_MAP pages with
+	// MAP_SET ops; its body is empty.
+	SysPageRetire
 )
 
 // PurgeKind is the kind of a PURGE record (storage format §14.5). It is a plain
@@ -285,7 +294,7 @@ func AppendSysMain(dst []byte, kind SysKind, body []byte) []byte {
 // DecodeSysMain decodes a SYS record's main data into its kind and body (which
 // aliases main).
 func DecodeSysMain(main []byte) (SysKind, []byte, error) {
-	if len(main) < 1 || SysKind(main[0]) < SysTokenCreate || SysKind(main[0]) > SysPageFree {
+	if len(main) < 1 || SysKind(main[0]) < SysTokenCreate || SysKind(main[0]) > SysPageRetire {
 		return 0, nil, recordCorrupt("SYS main data without a valid kind")
 	}
 	return SysKind(main[0]), main[1:], nil

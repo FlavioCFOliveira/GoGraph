@@ -125,8 +125,20 @@ func decodeRunHeader(w0, w1 uint64, unit int) (runHeader, error) {
 // dynBitmap is the unit bitmap of a dynamic page, as four words.
 type dynBitmap [dynBitmapWords]uint64
 
-// valid reports whether bit 255, which names no unit, is clear.
+// valid reports whether bit 255, which names no unit, is clear: the page is
+// not retired (RETIRED, DYN_RETIRE; storage format amendment, sprint 382
+// DECISION 542).
 func (b *dynBitmap) valid() bool { return b[3]>>63 == 0 }
+
+// dynRetiredBit is bit 255 of the bitmap (bit 63 of its word 3): the page was
+// retired empty and returned to FREE in the space map.
+const dynRetiredBit = uint64(1) << 63
+
+// retired reports whether the bitmap marks a retired page: bit 255 set and
+// every unit bit clear.
+func (b *dynBitmap) retired() bool {
+	return b[0] == 0 && b[1] == 0 && b[2] == 0 && b[3] == dynRetiredBit
+}
 
 // freeUnits returns the number of free units.
 func (b *dynBitmap) freeUnits() int {
@@ -203,6 +215,8 @@ func decodeDynHead(w *[dynHeadWords]uint64, page uint64, zeroOK bool) (dynHead, 
 		return dynHead{}, dynCorrupt(page, "run reference to a page that is not a dynamic page")
 	case h.hdr.Lower != 0 || h.hdr.Upper != 0 || h.hdr.Owner != 0 || h.hdr.ItemCount > DynUnitsPerPage:
 		return dynHead{}, dynCorrupt(page, "dynamic page header fields out of range")
+	case h.bm.retired() && h.hdr.ItemCount == 0:
+		return dynHead{}, dynCorrupt(page, "dynamic page is retired")
 	case !h.bm.valid():
 		return dynHead{}, dynCorrupt(page, "dynamic page bitmap bit 255 set")
 	}

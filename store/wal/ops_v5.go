@@ -48,6 +48,12 @@ const (
 	OpMapSet OpCode = 0x28
 	// OpUnitsSet sets a run of dynamic-page unit bits.
 	OpUnitsSet OpCode = 0x29
+	// OpDynRetire retires an empty dynamic page (storage format amendment,
+	// sprint 382 DECISION 542, task 3436): the page must be DYNAMIC with
+	// itemCount 0 and every unit bit 0–254 clear; bitmap bit 255 (RETIRED)
+	// is set. It has no field. The same record sets the page's space-map
+	// field to FREE.
+	OpDynRetire OpCode = 0x2A
 	// OpMetaSet sets one u64 meta-page slot.
 	OpMetaSet OpCode = 0x30
 )
@@ -66,8 +72,9 @@ const (
 	undoRecordMinBytes = 16
 	// spaceMapGroupPages is G of §6.
 	spaceMapGroupPages = (PageSize - pageHeaderBytes) * 4
-	// spaceMapMaxCode is the largest assignable space-map code (3 reserved).
-	spaceMapMaxCode = 2
+	// spaceMapMaxCode is the largest assignable space-map code: 3 RETIRED
+	// (storage format amendment, sprint 382 DECISION 542, task 3436).
+	spaceMapMaxCode = 3
 	// dynUnits is the dynamic-page unit count U (§2.2, §10.1).
 	dynUnits = 255
 	// metaSlots is the number of meta-page slots (§5.2).
@@ -143,6 +150,8 @@ func parseOp(b []byte, w uint16) (Op, int, error) {
 		return parseFixedOp(op, body, w)
 	case OpAppend, OpMapSet, OpUnitsSet, OpMetaSet:
 		return parseUnitOp(op, body)
+	case OpDynRetire:
+		return op, 1, nil
 	default:
 		return Op{}, 0, recordCorrupt("unknown op code 0x%02x", uint8(op.Code))
 	}
@@ -385,7 +394,7 @@ func (c *OpCursor) Next() (Op, bool, error) {
 // width entryWidth and returns the first violation as an [ErrRecordCorrupt]
 // error. Redo calls it before applying the first op, so a malformed stream
 // never half-applies to a page. The stream length is bounded by the record, so
-// the loop is bounded by it (each op is at least 3 bytes).
+// the loop is bounded by it (each op is at least 1 byte).
 func ValidateOps(ops []byte, entryWidth uint16) error {
 	c := NewOpCursor(ops, entryWidth)
 	for {
@@ -605,7 +614,7 @@ func (o *OpBuffer) Append(record []byte) {
 }
 
 // MapSet appends MAP_SET: the space-map code of page pageInGroup of the map
-// page's group becomes code (0 FREE, 1 ALLOCATED, 2 OPEN).
+// page's group becomes code (0 FREE, 1 ALLOCATED, 2 OPEN, 3 RETIRED).
 func (o *OpBuffer) MapSet(pageInGroup uint32, code uint8) {
 	if o.err != nil {
 		return
@@ -633,6 +642,15 @@ func (o *OpBuffer) UnitsSet(firstUnit, count uint16, value uint8) {
 	o.u16(firstUnit)
 	o.u16(count)
 	o.u8(value)
+}
+
+// DynRetire appends DYN_RETIRE: the empty dynamic page is retired (bitmap
+// bit 255 set). It has no field.
+func (o *OpBuffer) DynRetire() {
+	if o.err != nil {
+		return
+	}
+	o.u8(uint8(OpDynRetire))
 }
 
 // MetaSet appends META_SET: meta-page slot slot becomes value.

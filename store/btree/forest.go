@@ -128,60 +128,14 @@ func (f *Forest) createOnce(ctx context.Context, nodeID uint64, key []byte) erro
 	})
 }
 
-// Drop removes nodeID's sub-tree: its root-layer entry in one SMO record
-// (kind 7), then every page of the sub-tree goes to the Reclaimer. The caller
-// runs it once no reader can still be inside the sub-tree (purge of an empty
-// sub-tree past the horizon, §12.10). It fails with ErrTreeNotFound when the
-// sub-tree does not exist.
+// Drop removes nodeID's sub-tree: its root-layer entry and the RETIRED mark
+// of every page of the sub-tree in one SMO record (kind 7, retire.go), then
+// every page goes to the Reclaimer. The caller runs it once no reader or
+// writer can still be inside the sub-tree (purge of an empty sub-tree past the
+// horizon, §12.10). It fails with ErrTreeNotFound when the sub-tree does not
+// exist, and with ErrDropTooLarge, changing nothing, for a sub-tree of more
+// than MaxDropPages pages.
 func (f *Forest) Drop(ctx context.Context, nodeID uint64) error {
-	e := f.env
-	key := nodeKey(nodeID)
-	s, err := e.newSMO(ctx)
-	if err != nil {
-		return err
-	}
-	lpe, err := f.layer.lockLeaf(ctx, key[:])
-	if err != nil {
-		e.release(s)
-		return err
-	}
-	if err := e.adopt(s, lpe); err != nil {
-		f.layer.abandon(lpe)
-		e.release(s)
-		return err
-	}
-	ln := lpe.node()
-	idx, found, ok := f.layer.imgSearch(&lpe.img, &ln, key[:], false)
-	var root uint64
-	switch {
-	case !ok:
-		err = corrupt(e.kind, lpe.r.page, "root-layer entry invalid")
-	case !found:
-		err = fmt.Errorf("%w: dense node %d", ErrTreeNotFound, nodeID)
-	default:
-		_, v, _, _ := f.layer.imgEntry(&lpe.img, &ln, idx)
-		root = le.Uint64(v)
-		if !e.checkPage(root) {
-			err = corrupt(e.kind, lpe.r.page, "root-layer entry names an invalid page")
-			break
-		}
-		if err = lpe.fixedDelete(idx); err == nil {
-			err = e.commit(s, 0, wal.SMOSubTreeDrop)
-		}
-	}
-	after := lpe.node()
-	u, uerr := used(lpe, &after)
-	isRoot := after.isRoot()
-	e.release(s)
-	if err != nil {
-		return err
-	}
-	sub := f.Subtree(nodeID)
-	if err := sub.retireAll(ctx, root); err != nil {
-		return err
-	}
-	if uerr == nil && !isRoot && underfull(u) {
-		return f.layer.merge(ctx, key[:], 0)
-	}
-	return nil
+	_, err := f.drop(ctx, nodeID, false)
+	return err
 }

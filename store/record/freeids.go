@@ -29,15 +29,15 @@ import (
 //   - allocation clears bits in a redo-only SYS ID_TAKE record
 //     ([IDLog.TakeFree]) before it hands the ids out;
 //   - Close and migration set the bits of ids that were never live in SYS
-//     records ([IDLog.ReturnFree]).
+//     ID_RETURN records ([IDLog.ReturnFree]).
 //
 // The B+tree offers no compare-and-swap write, so each read-modify-write of an
 // entry runs under one of freeIDStripes mutexes per id kind, chosen by the
 // entry key, held from the read of the entry until its record is logged. No
 // page latch is held when a stripe is taken, so stripes never form a cycle
-// with the latch order (§15.1). The storage format has no SYS kind for
-// returning never-live ids; ReturnFree records use ID_TAKE, the kind of every
-// non-purge change of a free-id tree (redo is generic over the blocks).
+// with the latch order (§15.1). Returned never-live ids are logged as SYS
+// ID_RETURN (sysKind 8; storage format amendment, sprint 382 DECISION 542,
+// task 3436), distinct from ID_TAKE; redo is generic over the blocks.
 
 // freeIDStripes is the number of entry mutexes per id kind.
 const freeIDStripes = 64
@@ -185,10 +185,10 @@ type freeIDRecord struct {
 	credits wal.Credits
 }
 
-// sysLogger returns a pooled single-block SYS ID_TAKE logger holding credits
-// for one record, taken now while the caller holds no latch. done must be
-// called with it.
-func (f *FreeIDs) sysLogger(ctx context.Context) (*freeIDRecord, error) {
+// sysLogger returns a pooled single-block SYS logger of kind kind (ID_TAKE or
+// ID_RETURN) holding credits for one record, taken now while the caller holds
+// no latch. done must be called with it.
+func (f *FreeIDs) sysLogger(ctx context.Context, kind wal.SysKind) (*freeIDRecord, error) {
 	r, _ := f.loggers.Get().(*freeIDRecord)
 	if r == nil {
 		r = new(freeIDRecord)
@@ -199,7 +199,7 @@ func (f *FreeIDs) sysLogger(ctx context.Context) (*freeIDRecord, error) {
 	}
 	lg := &r.lg
 	lg.Logger, lg.Credits, lg.TxID, lg.Type, lg.LSN = f.logger, &r.credits, 0, wal.RecSys, 0
-	lg.Main = wal.AppendSysMain(lg.Main[:0], wal.SysIDTake, nil)
+	lg.Main = wal.AppendSysMain(lg.Main[:0], kind, nil)
 	return r, nil
 }
 
@@ -260,7 +260,7 @@ func (f *FreeIDs) firstEntry(ctx context.Context, ki int, from uint64) (uint64, 
 // record and appends their ids to dst. took is false when the entry is empty
 // by now.
 func (f *FreeIDs) takeEntry(ctx context.Context, ki int, entry uint64, maxIDs int, dst []uint64) ([]uint64, uint64, bool, error) {
-	r, err := f.sysLogger(ctx)
+	r, err := f.sysLogger(ctx, wal.SysIDTake)
 	if err != nil {
 		return dst, 0, false, err
 	}
@@ -317,9 +317,9 @@ func (f *FreeIDs) Return(ctx context.Context, kind pagefile.IDKind, ids []uint64
 	return nil
 }
 
-// returnEntry sets the bits add of entry in one SYS record.
+// returnEntry sets the bits add of entry in one SYS ID_RETURN record.
 func (f *FreeIDs) returnEntry(ctx context.Context, ki int, entry, add uint64) error {
-	r, err := f.sysLogger(ctx)
+	r, err := f.sysLogger(ctx, wal.SysIDReturn)
 	if err != nil {
 		return err
 	}

@@ -110,8 +110,13 @@ func NewRelWriter(rels *RelStore, adj *DenseStore) (*RelWriter, error) {
 type NewRel struct {
 	// Weight is the encoded weight ([RelRecord.Weight] form).
 	Weight []byte
-	// Props is the property block ([EncodeProps]).
+	// Props is the property block ([EncodeProps]), at most
+	// [PropBlockMaxBytes]; empty when PropsChain is set.
 	Props []byte
+	// PropsChain references a longer property block the caller stored whole
+	// in a chain owned by the relationship id (PROPS_CHAIN, see
+	// [RelUpdate]).
+	PropsChain ChainRef
 	// Src and Dst are the endpoints; equal for a self-loop.
 	Src, Dst uint64
 	// Type is the relationship type token id.
@@ -145,7 +150,10 @@ func incomplete(id uint64, err error) error {
 // [RelStore.Write] while nothing is logged; and, once the record is logged,
 // with an error wrapping [ErrRelIncomplete] and the cause (for example
 // [ErrInvalidNode] for a free or deleted endpoint, or a conflict).
-func (rw *RelWriter) Create(ctx context.Context, c *RelChange, id uint64, r NewRel) error {
+func (rw *RelWriter) Create(ctx context.Context, c *RelChange, id uint64, r *NewRel) error {
+	if r == nil {
+		return fmt.Errorf("%w: relationship create without a description", ErrInvalidRel)
+	}
 	if err := c.check(); err != nil {
 		return err
 	}
@@ -157,12 +165,13 @@ func (rw *RelWriter) Create(ctx context.Context, c *RelChange, id uint64, r NewR
 			return err
 		}
 		*next = RelUpdate{
-			Weight: r.Weight,
-			Props:  r.Props,
-			Src:    r.Src,
-			Dst:    r.Dst,
-			Type:   r.Type,
-			Epoch:  NextEpoch(cur.Slot.Header.Epoch),
+			Weight:     r.Weight,
+			Props:      r.Props,
+			PropsChain: r.PropsChain,
+			Src:        r.Src,
+			Dst:        r.Dst,
+			Type:       r.Type,
+			Epoch:      NextEpoch(cur.Slot.Header.Epoch),
 		}
 		return nil
 	}); err != nil {
@@ -278,7 +287,7 @@ func (rw *RelWriter) SetWeight(ctx context.Context, c *RelChange, id uint64, wei
 			return err
 		}
 		src, dst, t = cur.Slot.Src, cur.Slot.Dst, cur.Slot.Type
-		*next = RelUpdate{Weight: weight, Props: cur.Props, Src: src, Dst: dst, Type: t}
+		*next = RelUpdate{Weight: weight, Props: cur.Props, PropsChain: cur.PropsChain, Src: src, Dst: dst, Type: t}
 		return nil
 	}); err != nil {
 		return err

@@ -70,14 +70,48 @@ type denseMove struct {
 	d Dir
 }
 
-// denseLog is the [btree.Logger] of a dense entry write: the leaf change and
-// the prepared UPDATE undo record in one WRITE record.
+// denseLog is the [btree.Logger] and [btree.ValueFiller] of a dense entry
+// write: under the sub-tree leaf's exclusive latch it prepares the UPDATE undo
+// record (latching the undo tail after the leaf, §15.1; sprint 382 DECISION
+// 543) and stores the entry version's header naming it; then it logs the leaf
+// change and the undo record in one WRITE record.
 type denseLog struct {
-	tx      *undo.Tx
-	credits *wal.Credits
-	data    [1]pagecache.PageChange
-	cid     uint32
-	called  bool
+	tx       *undo.Tx
+	credits  *wal.Credits
+	update   undo.Update
+	hdr      Header
+	data     [1]pagecache.PageChange
+	cid      uint32
+	called   bool
+	prepared bool
+}
+
+// FillValue implements [btree.ValueFiller]: value starts with the entry
+// version's record header (§12.10 bytes 24–47), whose undo pointer it sets.
+func (l *denseLog) FillValue(ctx context.Context, value []byte) error {
+	if len(value) < RecordHeaderBytes {
+		return fmt.Errorf("%w: dense value shorter than a record header", ErrInvalidNode)
+	}
+	ptr, err := l.tx.PrepareUpdate(ctx, &l.update)
+	if err != nil {
+		return err
+	}
+	l.prepared = true
+	h := l.hdr
+	h.UndoPtr = ptr
+	hw := h.Words()
+	binary.LittleEndian.PutUint64(value[0:], hw[0])
+	binary.LittleEndian.PutUint64(value[8:], hw[1])
+	binary.LittleEndian.PutUint64(value[16:], hw[2])
+	return nil
+}
+
+// AbandonFill implements [btree.ValueFiller].
+func (l *denseLog) AbandonFill() {
+	if l.prepared && !l.called {
+		l.tx.Cancel()
+		l.prepared = false
+	}
 }
 
 // LogLeaf implements [btree.Logger].
@@ -286,12 +320,10 @@ func (s *DenseStore) encodeValue(w *AdjWrite, h Header, weight uint64) []byte {
 // (FlagInserted, no image), as one WRITE record. A missing sub-tree is created
 // first (a redo-only SMO). An existing key is [ErrDuplicateEntry].
 //
-// The UPDATE record is prepared — latching the transaction's undo tail —
-// before the tree latches the leaf, because the entry's header must carry the
-// record's pointer and btree applies the leaf change before it calls the
-// Logger (the order of SchemaStore.write). A stream's tail is latched only by
-// the transaction holding the stream, and no path waits for a tree page while
-// it holds another stream's undo latch, so this cannot deadlock.
+// The UPDATE record is prepared by the leaf's [btree.ValueFiller] while the
+// tree holds the leaf's exclusive latch, so the transaction's undo tail is
+// latched after the leaf (§15.1; sprint 382 DECISION 543), and the entry's
+// header carries the record's pointer.
 func (s *DenseStore) insertEntry(ctx context.Context, w *AdjWrite, node uint64, k DenseKey, stamp, weight uint64) error {
 	if weight != 0 && !s.weightCopy {
 		return fmt.Errorf("%w: weight on a store without weight copies", ErrInvalidNode)
@@ -305,22 +337,16 @@ func (s *DenseStore) insertEntry(ctx context.Context, w *AdjWrite, node uint64, 
 		if err := s.topUpCredits(ctx, w); err != nil {
 			return err
 		}
-		ptr, err := w.Tx.PrepareUpdate(ctx, &undo.Update{
+		h := Header{Stamp: stamp, CID: w.CID, Flags: FlagInUse | FlagInserted}
+		w.log = denseLog{tx: w.Tx, credits: &w.credits, cid: w.CID, hdr: h, update: undo.Update{
 			Key:        w.key[:],
 			TargetID:   node,
 			CID:        w.CID,
 			TargetKind: undo.TargetDense,
 			Flags:      undo.FlagInserted,
-		})
-		if err != nil {
-			return err
-		}
-		h := Header{Stamp: stamp, UndoPtr: ptr, CID: w.CID, Flags: FlagInUse | FlagInserted}
-		w.log = denseLog{tx: w.Tx, credits: &w.credits, cid: w.CID}
-		err = tree.Insert(ctx, btree.Entry{Key: w.key[:], Value: s.encodeValue(w, h, weight)}, &w.log)
-		if !w.log.called {
-			w.Tx.Cancel()
-		}
+		}}
+		err := tree.Insert(ctx, btree.Entry{Key: w.key[:], Value: s.encodeValue(w, h, weight)}, &w.log)
+		w.log.AbandonFill()
 		switch {
 		case err == nil:
 			return nil
@@ -390,7 +416,8 @@ func (s *DenseStore) updateEntry(ctx context.Context, w *AdjWrite, node uint64, 
 	if err := s.topUpCredits(ctx, w); err != nil {
 		return false, err
 	}
-	ptr, err := w.Tx.PrepareUpdate(ctx, &undo.Update{
+	h := Header{Stamp: own, CID: w.CID, Flags: flags}
+	w.log = denseLog{tx: w.Tx, credits: &w.credits, cid: w.CID, hdr: h, update: undo.Update{
 		Key:        w.key[:],
 		Image:      image,
 		PrevHeader: cur.Header.Words(),
@@ -398,17 +425,10 @@ func (s *DenseStore) updateEntry(ctx context.Context, w *AdjWrite, node uint64, 
 		CID:        w.CID,
 		TargetKind: undo.TargetDense,
 		Flags:      uflags,
-	})
-	if err != nil {
-		return false, err
-	}
-	h := Header{Stamp: own, UndoPtr: ptr, CID: w.CID, Flags: flags}
-	w.log = denseLog{tx: w.Tx, credits: &w.credits, cid: w.CID}
+	}}
 	tree := s.forest.Subtree(node)
 	err = tree.Update(ctx, btree.Entry{Key: w.key[:], Value: s.encodeValue(w, h, nw)}, &w.log)
-	if !w.log.called {
-		w.Tx.Cancel()
-	}
+	w.log.AbandonFill()
 	if errors.Is(err, btree.ErrKeyNotFound) || errors.Is(err, btree.ErrTreeNotFound) {
 		return false, nil
 	}
@@ -624,7 +644,10 @@ func (s *DenseStore) AddAdj(ctx context.Context, w *AdjWrite, node uint64, t uin
 				return err
 			}
 			w.Degrees.AddDegree(node, t, d, 1)
-			return nil
+			// The dense insert does not claim the node header: re-read it
+			// after the entry is in, so a node delete and this insert are
+			// write-then-check on both sides (3426 FINDING 4614).
+			return s.recheckNode(ctx, w, node)
 		}
 		_, err = s.nodes.Write(ctx, &w.node, node, func(cur *NodeRecord, next *NodeUpdate) error {
 			return s.planAdd(w, cur, next, t, d, e)
@@ -677,8 +700,35 @@ func (s *DenseStore) finishMove(ctx context.Context, w *AdjWrite, node uint64, k
 	}
 	if !w.newInline {
 		w.Degrees.AddDegree(node, k.Type, k.Dir, 1)
+		return s.recheckNode(ctx, w, node)
 	}
 	return nil
+}
+
+// recheckNode re-reads node's newest header after a dense entry of w's
+// transaction was inserted (3426 FINDING 4614, NOTE 4615). A delete stamp of
+// another transaction — in flight, or committed since the placement read saw
+// the node live — is a conflict: the transaction must roll back, and its
+// entry with it. Paired with the node delete's check of the sub-tree made
+// after its stamp is written (Claims.CheckDenseDelete), at least one of a
+// racing delete and insert sees the other. A delete stamp of w's own
+// transaction is [ErrInvalidNode].
+func (s *DenseStore) recheckNode(ctx context.Context, w *AdjWrite, node uint64) error {
+	rec, err := s.nodes.Read(ctx, node, &w.node.cur)
+	if err != nil {
+		return err
+	}
+	h := rec.Slot.Header
+	if !rec.InUse() {
+		return corrupt("node freed under a dense entry of an in-flight insert")
+	}
+	if !h.Has(FlagDeleted) {
+		return nil
+	}
+	if h.Stamp == w.Tx.TxID() {
+		return fmt.Errorf("%w: node %d is deleted", ErrInvalidNode, node)
+	}
+	return conflict(node)
 }
 
 // planInline is the node plan of a change of one inline entry: claim, then

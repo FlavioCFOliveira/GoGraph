@@ -33,6 +33,63 @@ type Logger interface {
 	LogLeaf(change pagecache.PageChange) error
 }
 
+// ValueFiller is an optional capability of a [Logger] (sprint 382 DECISION
+// 543, tasks 3418 and 3422): it lets the caller complete the entry's value
+// while the tree holds the target leaf's exclusive latch, so a versioned
+// record whose header carries its undo pointer is written in the latch order
+// of format §15.1 — the leaf (the data page) first, the transaction's undo
+// tail after it.
+//
+// When the Logger passed to Insert, Update or InsertUnique implements
+// ValueFiller, the tree calls FillValue exactly once per write that reaches
+// its leaf change: holding the leaf's exclusive latch, after every check that
+// could still abandon the write (key present or absent, room in the leaf,
+// unique check) and before the change is applied. value is the entry's value
+// bytes inside the encoded leaf entry; FillValue may overwrite them in place
+// (it cannot change their length) — typically by preparing the UPDATE undo
+// record, which latches the undo tail, and storing the record header that
+// names it. An error abandons the write, the leaf unchanged, and is returned
+// by the tree call. When the write is abandoned after a successful FillValue
+// (an op the leaf refuses), the tree calls AbandonFill before releasing the
+// leaf; otherwise LogLeaf follows. A write that restarts (a split) before its
+// leaf change calls neither. AbandonFill may also be called when FillValue
+// was not (a write that ends with no leaf change); it must then do nothing.
+//
+// FillValue must not wait for any B+tree page. It is called on the writing
+// goroutine; implementations need not be safe for concurrent use.
+type ValueFiller interface {
+	FillValue(ctx context.Context, value []byte) error
+	AbandonFill()
+}
+
+// fillValue calls lg's FillValue on the value of the encoded leaf entry ent
+// with key length keyLen, when lg implements [ValueFiller].
+func (t *Tree) fillValue(ctx context.Context, lg Logger, ent []byte, keyLen int) error {
+	vf, ok := lg.(ValueFiller)
+	if !ok {
+		return nil
+	}
+	return vf.FillValue(ctx, t.leafValue(ent, keyLen))
+}
+
+// abandonFill tells lg that a filled write was abandoned.
+func abandonFill(lg Logger) {
+	if vf, ok := lg.(ValueFiller); ok {
+		vf.AbandonFill()
+	}
+}
+
+// leafValue returns the value bytes of the encoded leaf entry ent whose key
+// is keyLen bytes long (encodeLeaf's layout).
+func (t *Tree) leafValue(ent []byte, keyLen int) []byte {
+	if t.desc.Layout == LayoutFixed {
+		return ent[keyLen:]
+	}
+	vlen := int(le.Uint64(ent) >> 16 & 0xFFFF)
+	off := 8 + pad8(keyLen)
+	return ent[off : off+vlen]
+}
+
 // RecordLogger is the [Logger] of a record whose only block is the leaf
 // change: a redo-only SYS or PURGE record, for example. LSN holds the record's
 // LSN after a successful LogLeaf.
@@ -158,10 +215,12 @@ func (t *Tree) commitLeaf(pe *pageEdit, lg Logger) error {
 		e.done(pe)
 	}()
 	if pe.ops.Len() == 0 {
+		abandonFill(lg)
 		return nil
 	}
 	ch, err := pe.change()
 	if err != nil {
+		abandonFill(lg)
 		return err
 	}
 	e.logger.BeginChange(pe.r.f)
@@ -259,7 +318,12 @@ func (t *Tree) Insert(ctx context.Context, e Entry, lg Logger) error {
 			}
 			continue
 		}
+		if err := t.fillValue(ctx, lg, ent, len(e.Key)); err != nil {
+			t.abandon(pe)
+			return err
+		}
 		if err := insertAt(pe, &n, idx, ent); err != nil {
+			abandonFill(lg)
 			t.abandon(pe)
 			return err
 		}
@@ -292,7 +356,12 @@ func (t *Tree) Update(ctx context.Context, e Entry, lg Logger) error {
 			return ErrKeyNotFound
 		}
 		if n.layout == LayoutFixed {
-			if err := pe.fixedPut(idx, int(t.desc.KeyWidth), e.Value); err != nil {
+			if err := t.fillValue(ctx, lg, ent, len(e.Key)); err != nil {
+				t.abandon(pe)
+				return err
+			}
+			if err := pe.fixedPut(idx, int(t.desc.KeyWidth), ent[t.desc.KeyWidth:]); err != nil {
+				abandonFill(lg)
 				t.abandon(pe)
 				return err
 			}
@@ -319,7 +388,12 @@ func (t *Tree) Update(ctx context.Context, e Entry, lg Logger) error {
 				continue
 			}
 		}
+		if err := t.fillValue(ctx, lg, ent, len(e.Key)); err != nil {
+			t.abandon(pe)
+			return err
+		}
 		if err := pe.slotReplace(idx, ent); err != nil {
+			abandonFill(lg)
 			t.abandon(pe)
 			return err
 		}
@@ -481,11 +555,16 @@ func (t *Tree) insertUniqueOnce(ctx context.Context, e Entry, ent, prefix, low [
 	if !fits {
 		return len(ent), errNeedSplit
 	}
+	if err := t.fillValue(ctx, lg, ent, len(e.Key)); err != nil {
+		return 0, err
+	}
 	if err := insertAt(target, &tn, ti, ent); err != nil {
+		abandonFill(lg)
 		return 0, err
 	}
 	ch, err := target.change()
 	if err != nil {
+		abandonFill(lg)
 		return 0, err
 	}
 	env.logger.BeginChange(target.r.f)

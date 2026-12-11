@@ -188,94 +188,104 @@ func (dir *Directory) Drop(ctx context.Context, id uint32) error {
 // becomes reusable) and hands every page of the tree to the Reclaimer. The
 // caller runs it once no operation that opened the tree before Drop returned
 // can still be running (purge past the horizon, §12.1, §15.6).
+//
+// The release is durable in three steps (retire.go): an SMO record marks the
+// entry RELEASING (it keeps its root page); SYS PAGE_RETIRE records mark every
+// page of the tree RETIRED; an SMO record clears the entry; then the pages are
+// handed to the Reclaimer. Release is idempotent on a RELEASING entry, which
+// [Directory.ResumeReleases] uses after a crash. A caller that re-runs
+// Release after the entry was cleared receives ErrTreeNotFound: the release
+// is complete.
 func (dir *Directory) Release(ctx context.Context, id uint32) error {
 	if id == 0 || id >= MaxTrees {
 		return fmt.Errorf("%w: tree id %d", ErrTreeNotFound, id)
 	}
+	root, d, err := dir.markReleasing(ctx, id)
+	if err != nil {
+		return err
+	}
+	t := dir.treeFor(id, d)
+	e := dir.env
+	if root != 0 {
+		if err := t.walkPages(ctx, root, func(pages []uint64) error { return e.markRetired(ctx, pages) }); err != nil {
+			return err
+		}
+	}
+	if err := dir.clearReleased(ctx, id, root); err != nil {
+		return err
+	}
+	if root == 0 {
+		return nil
+	}
+	return t.retireAll(ctx, root)
+}
+
+// markReleasing sets RELEASING on the DROPPED entry of id (one SMO record,
+// none when it is already set) and returns the tree's root and shape.
+func (dir *Directory) markReleasing(ctx context.Context, id uint32) (uint64, Descriptor, error) {
+	e := dir.env
+	s, err := e.newSMO(ctx)
+	if err != nil {
+		return 0, Descriptor{}, err
+	}
+	defer e.release(s)
+	pe, w, err := dir.entryEdit(ctx, s, id, false)
+	if err != nil {
+		return 0, Descriptor{}, err
+	}
+	root, w1 := le.Uint64(pe.img[8*w:]), le.Uint64(pe.img[8*(w+1):])
+	flags := w1 >> 48
+	switch {
+	case flags&treeInUse == 0:
+		return 0, Descriptor{}, fmt.Errorf("%w: tree %d", ErrTreeNotFound, id)
+	case flags&treeDropped == 0:
+		return 0, Descriptor{}, fmt.Errorf("%w: tree %d is not dropped", ErrTreeExists, id)
+	}
+	d := Descriptor{Layout: Layout(lo8(w1)), KeyFormat: KeyFormat(lo8(w1 >> 8)), KeyWidth: lo16(w1 >> 16), EntryWidth: lo16(w1 >> 32)}
+	if checkID(id, d) != nil || (root != 0 && !e.checkPage(root)) {
+		return 0, Descriptor{}, corrupt(e.kind, pe.r.page, "root-directory entry invalid")
+	}
+	if flags&treeReleasing == 0 {
+		if err := pe.putWord(8*(w+1), w1|uint64(treeReleasing)<<48); err != nil {
+			return 0, Descriptor{}, err
+		}
+		if err := e.commit(s, id, wal.SMOSubTreeDrop); err != nil {
+			return 0, Descriptor{}, err
+		}
+	}
+	return root, d, nil
+}
+
+// clearReleased clears the RELEASING entry of id whose root is root (one SMO
+// record): the id becomes reusable.
+func (dir *Directory) clearReleased(ctx context.Context, id uint32, root uint64) error {
 	e := dir.env
 	s, err := e.newSMO(ctx)
 	if err != nil {
 		return err
 	}
+	defer e.release(s)
 	pe, w, err := dir.entryEdit(ctx, s, id, false)
 	if err != nil {
-		e.release(s)
 		return err
 	}
-	root, w1 := le.Uint64(pe.img[8*w:]), le.Uint64(pe.img[8*(w+1):])
-	if w1>>48&treeDropped == 0 {
-		e.release(s)
-		return fmt.Errorf("%w: tree %d is not dropped", ErrTreeExists, id)
-	}
-	d := Descriptor{Layout: Layout(lo8(w1)), KeyFormat: KeyFormat(lo8(w1 >> 8)), KeyWidth: lo16(w1 >> 16), EntryWidth: lo16(w1 >> 32)}
-	if checkID(id, d) != nil || (root != 0 && !e.checkPage(root)) {
-		e.release(s)
-		return corrupt(e.kind, pe.r.page, "root-directory entry invalid")
+	if w1 := le.Uint64(pe.img[8*(w+1):]); w1>>48&treeReleasing == 0 || le.Uint64(pe.img[8*w:]) != root {
+		return corrupt(e.kind, pe.r.page, "releasing root-directory entry changed during its release")
 	}
 	var zero [rootDirEntryBytes]byte
 	if err := pe.put(8*w, zero[:]); err != nil {
-		e.release(s)
 		return err
 	}
-	err = e.commit(s, id, wal.SMOSubTreeDrop)
-	e.release(s)
-	if err != nil || root == 0 {
-		return err
-	}
-	return dir.treeFor(id, d).retireAll(ctx, root)
+	return e.commit(s, id, wal.SMOSubTreeDrop)
 }
 
 // retireAll hands every page of the unreachable tree rooted at root to the
 // Reclaimer, level by level through the sibling links. Each page is copied
-// before it is retired, so the walk never reads a retired page.
+// before it is retired, so the walk never reads a retired page. The pages are
+// already RETIRED in the space map (Release).
 func (t *Tree) retireAll(ctx context.Context, root uint64) error {
-	e := t.env
-	pe, _ := e.edits.Get().(*pageEdit)
-	if pe == nil {
-		pe = new(pageEdit)
-	}
-	defer e.done(pe)
-	var batch [128]uint64
-	nb := 0
-	flush := func() {
-		if nb > 0 {
-			e.retire(batch[:nb]...)
-			nb = 0
-		}
-	}
-	defer flush()
-	limit := e.alloc.Extent()
-	first, lvl := root, -1
-	for range MaxTreeHeight {
-		next := uint64(0)
-		for p, i := first, uint64(0); p != 0; i++ {
-			if i > limit || !e.checkPage(p) {
-				return corrupt(e.kind, p, "B+tree level chain invalid")
-			}
-			if err := t.copyPage(ctx, p, &pe.img); err != nil {
-				return err
-			}
-			n := imgNode(&pe.img)
-			if reason, ok := n.conforms(t.desc, t.owner, lvl); !ok {
-				return corrupt(e.kind, p, reason)
-			}
-			if lvl < 0 {
-				lvl = int(n.level)
-			}
-			if p == first {
-				next = n.leftmost
-			}
-			batch[nb] = p
-			nb++
-			if nb == len(batch) {
-				flush()
-			}
-			p = n.right
-		}
-		if lvl <= 0 {
-			return nil
-		}
-		first, lvl = next, lvl-1
-	}
-	return corrupt(e.kind, root, "B+tree deeper than MaxTreeHeight")
+	return t.walkPages(ctx, root, func(pages []uint64) error {
+		t.env.retire(pages...)
+		return nil
+	})
 }

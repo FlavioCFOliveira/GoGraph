@@ -122,8 +122,12 @@ type RelRecord struct {
 	// codec bytes, or empty for a weightless store. Empty for a free slot.
 	Weight []byte
 	// Props is the property block (§8.4); read it with [PropIter],
-	// [FindProp] or [DecodeProps]. Empty for a free slot.
+	// [FindProp] or [DecodeProps]. Empty for a free slot and for a block
+	// stored in a chain (PropsChain; [RelRecord.PropBlock] reads either).
 	Props []byte
+	// PropsChain references the property block when it is stored whole in
+	// an overflow chain (PROPS_CHAIN, DECISION 542); its Ptr is 0 otherwise.
+	PropsChain ChainRef
 	// ID is the relationship id.
 	ID uint64
 	// Slot is the decoded slot.
@@ -137,6 +141,19 @@ type RelRecord struct {
 // InUse reports whether the slot holds a relationship record (live or a
 // delete stamp).
 func (r *RelRecord) InUse() bool { return r.Slot.Header.InUse() }
+
+// PropBlock returns the version's property block: Props when it is held in
+// the record, else the chain PropsChain read through cl and appended to dst.
+// A chained block is owned by the relationship id (its chain pages carry it).
+func (r *RelRecord) PropBlock(ctx context.Context, cl ChainLoader, dst []byte) ([]byte, error) {
+	if r.PropsChain.Ptr.IsNull() {
+		return r.Props, nil
+	}
+	if cl == nil {
+		return nil, ErrNoChainStore
+	}
+	return cl.ReadChain(ctx, r.PropsChain, r.ID, dst)
+}
 
 // Deleted reports whether the version is a delete stamp.
 func (r *RelRecord) Deleted() bool { return r.Slot.Header.Flags&FlagDeleted != 0 }
@@ -189,7 +206,7 @@ func (s *RelStore) Read(ctx context.Context, id uint64, buf *RelBuffer) (*RelRec
 			return rec, nil
 		}
 		if sl.Header.Flags&FlagHasDyn == 0 {
-			rec.Weight, rec.Props, err = relSplit(&rec.Slot, nil, s.weight)
+			rec.Weight, rec.Props, rec.PropsChain, err = relSplit(&rec.Slot, nil, s.weight)
 			return rec, err
 		}
 		body, units, rerr := s.readBody(ctx, sl.DynRef, id, buf)
@@ -206,7 +223,7 @@ func (s *RelStore) Read(ctx context.Context, id uint64, buf *RelBuffer) (*RelRec
 			return nil, rerr
 		}
 		rec.RunUnits = units
-		rec.Weight, rec.Props, err = relSplit(&rec.Slot, body, s.weight)
+		rec.Weight, rec.Props, rec.PropsChain, err = relSplit(&rec.Slot, body, s.weight)
 		return rec, err
 	}
 }
@@ -263,7 +280,7 @@ func (s *RelStore) ReadVersion(ctx context.Context, id uint64, prev Header, img 
 			return nil, err
 		}
 	}
-	rec.Weight, rec.Props, err = relSplit(&rec.Slot, body, s.weight)
+	rec.Weight, rec.Props, rec.PropsChain, err = relSplit(&rec.Slot, body, s.weight)
 	return rec, err
 }
 
@@ -278,15 +295,23 @@ func (s *RelStore) ReadVersion(ctx context.Context, id uint64, prev Header, img 
 type RelUpdate struct {
 	// Weight is the encoded weight ([RelRecord.Weight] form).
 	Weight []byte
-	// Props is the property block ([EncodeProps]).
+	// Props is the property block ([EncodeProps]), at most
+	// [PropBlockMaxBytes]; empty when PropsChain is set.
 	Props []byte
+	// PropsChain references a property block longer than
+	// [PropBlockMaxBytes] that the caller stored whole in a chain owned by
+	// the relationship id ([ChainStore.WriteChain], PROPS_CHAIN); its Ptr is
+	// 0 for a block held in the record. A chain is immutable: a new version
+	// may keep its predecessor's chain.
+	PropsChain ChainRef
 	// Src and Dst are the endpoints; an existing record keeps its own.
 	Src, Dst uint64
 	// Type is the relationship type token id; an existing record keeps its
 	// own.
 	Type uint32
-	// Epoch is the epoch of a record created in a free slot ([NextEpoch] of
-	// the free slot's epoch, §7.5); an existing record keeps its epoch.
+	// Epoch is the epoch of a record created in a free slot: it must be
+	// [NextEpoch] of the free slot's epoch (§7.5), else the write fails with
+	// [ErrInvalidRel]; an existing record keeps its epoch.
 	Epoch uint32
 	// Flags are the new version's FlagDeleted.
 	Flags Flags
@@ -357,8 +382,8 @@ func (s *RelStore) layout(w *RelWrite, cur *RelRecord) (relLayout, error) {
 		return relLayout{}, fmt.Errorf("%w: relationship %d is delete-stamped", ErrInvalidRel, cur.ID)
 	case cur.InUse() && (next.Src != cur.Slot.Src || next.Dst != cur.Slot.Dst || next.Type != cur.Slot.Type):
 		return relLayout{}, fmt.Errorf("%w: relationship %d endpoints or type changed", ErrInvalidRel, cur.ID)
-	case !cur.InUse() && next.Epoch > MaxEpoch:
-		return relLayout{}, fmt.Errorf("%w: epoch %d", ErrInvalidRel, next.Epoch)
+	case !cur.InUse() && next.Epoch != NextEpoch(cur.Slot.Header.Epoch):
+		return relLayout{}, fmt.Errorf("%w: insert epoch %d is not the next epoch of free slot epoch %d", ErrInvalidRel, next.Epoch, cur.Slot.Header.Epoch)
 	}
 	if err := checkWeight(s.weight, next.Weight); err != nil {
 		return relLayout{}, err
@@ -366,7 +391,7 @@ func (s *RelStore) layout(w *RelWrite, cur *RelRecord) (relLayout, error) {
 	if w.bodyBuf == nil {
 		w.bodyBuf = make([]byte, 0, MaxRelBodyBytes)
 	}
-	if err := encodeRel(s.weight, next.Type, next.Weight, next.Props, w.bodyBuf, &w.enc); err != nil {
+	if err := encodeRel(s.weight, next.Type, next.Weight, next.Props, next.PropsChain, w.bodyBuf, &w.enc); err != nil {
 		return relLayout{}, err
 	}
 	l := relLayout{flags: next.UndoFlags, epoch: cur.Slot.Header.Epoch}
@@ -382,6 +407,9 @@ func (s *RelStore) layout(w *RelWrite, cur *RelRecord) (relLayout, error) {
 	}
 	if cur.InUse() && cur.Slot.Header.Flags&FlagHasDyn != 0 {
 		l.flags |= undo.FlagPurgeAction // purge frees the run the body left
+	}
+	if cur.InUse() && !cur.PropsChain.Ptr.IsNull() && cur.PropsChain != next.PropsChain {
+		l.flags |= undo.FlagPurgeAction // purge frees the property chain the version left
 	}
 	return l, nil
 }

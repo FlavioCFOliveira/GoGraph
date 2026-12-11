@@ -100,8 +100,14 @@ const (
 	// tokenFlagNameChain is tokenFlags bit 0 (NAME_CHAIN).
 	tokenFlagNameChain = 1
 	// tokenOversizeKeyBytes is the D21 key form of a long TOKEN_NAMES key:
-	// 256-byte prefix, 16-byte SHA-256 prefix, tokenID u64 BE (§12.6).
+	// 256-byte prefix (whose first byte is kind | tokenLongKeyBit), 16-byte
+	// SHA-256 prefix, tokenID u64 BE (§12.1, §12.6).
 	tokenOversizeKeyBytes = pagefile.IndexPrefixBytes + pagefile.IndexHashBytes + 8
+	// tokenLongKeyBit marks the first byte of a long name's TOKEN_NAMES key
+	// (storage format amendment, sprint 382 DECISION 543, task 3417): short
+	// keys start with the kind (1–3), long keys with kind | 0x80, so the two
+	// key forms never share a key and a short name can never block a long one.
+	tokenLongKeyBit = 0x80
 	// tokenGroupHeaderBytes is GroupHeaderBytes of §2.1 (inline adjacency
 	// group header), used by the relationship-type threshold T(t) (§8.6).
 	tokenGroupHeaderBytes = 8
@@ -119,9 +125,12 @@ var (
 	ErrInvalidToken = errors.New("record: invalid token")
 	// ErrTokenSpace reports a kind whose ids are exhausted (MaxTokenID).
 	ErrTokenSpace = errors.New("record: token id space exhausted")
-	// ErrTokenCollision reports a name whose TOKEN_NAMES key equals the key
-	// of another token: a long name's D21 key (prefix ‖ hash ‖ id) and a
-	// short name with the same bytes. Nothing is created.
+	// ErrTokenCollision reports a TOKEN_NAMES key that already exists for a
+	// name the lookup under the kind's creation semaphore did not find. The
+	// key forms are collision-proof (short keys start with the kind, long
+	// keys with kind | 0x80 and end with the new token's id, §12.1), so this
+	// is corruption of the name index; the error also wraps
+	// pagefile.ErrCorrupt. Nothing is created.
 	ErrTokenCollision = errors.New("record: token name key collides with another token")
 	// ErrTokenStoreClosed reports a call on a closed TokenStore.
 	ErrTokenStoreClosed = errors.New("record: token store closed")
@@ -445,7 +454,7 @@ func (s *TokenStore) create(ctx context.Context, tok Token, hw, newHW uint64) er
 	case err == nil:
 		return nil
 	case lg.nameExists:
-		return fmt.Errorf("%w: %s %d", ErrTokenCollision, tok.Kind, tok.ID)
+		return fmt.Errorf("%w: %s %d: %w", ErrTokenCollision, tok.Kind, tok.ID, pagefile.ErrCorrupt)
 	case errors.Is(err, btree.ErrKeyExists):
 		return &pagefile.CorruptError{File: pagefile.FileKindIndex, Reason: "TOKENS entry exists above the token high-water"}
 	default:
@@ -518,8 +527,9 @@ func (s *TokenStore) lookupTree(ctx context.Context, kind TokenKind, name string
 		return Token{}, false, err
 	}
 	if flags&btree.FlagOversize != 0 {
-		// A long name's D21 key with exactly these bytes: not this name.
-		return Token{}, false, nil
+		// Long keys start with kind | 0x80: a short key never carries the
+		// flag.
+		return Token{}, false, &pagefile.CorruptError{File: pagefile.FileKindIndex, Reason: "short TOKEN_NAMES key carries the oversize flag"}
 	}
 	id, err := decodeTokenNamesValue(v, flags)
 	if err != nil {
@@ -545,7 +555,7 @@ func (s *TokenStore) lookupOversize(ctx context.Context, kind TokenKind, name st
 	defer c.Close()
 	for c.Next() {
 		if c.Flags()&btree.FlagOversize == 0 || len(c.Key()) != tokenOversizeKeyBytes {
-			continue // a short name whose key starts with these bytes
+			return Token{}, false, &pagefile.CorruptError{File: pagefile.FileKindIndex, Reason: "long TOKEN_NAMES key without the oversize form"}
 		}
 		id, err := decodeTokenNamesValue(c.Value(), c.Flags())
 		if err != nil {
@@ -670,8 +680,9 @@ func tokenChainOwner(kind TokenKind, id uint32) uint64 {
 }
 
 // tokenNameKey appends the TOKEN_NAMES key of kind/name to dst: kind ‖ name,
-// or the D21 form enc[0:256] ‖ SHA-256(enc)[0:16] ‖ id u64 BE (enc = kind ‖
-// name) when kind ‖ name exceeds btree.MaxKeyBytes, reported by oversize.
+// or, when kind ‖ name exceeds btree.MaxKeyBytes (reported by oversize), the
+// long form (kind | 0x80) ‖ name[0:255] ‖ SHA-256(kind ‖ name)[0:16] ‖ id u64
+// BE (§12.1 as amended by sprint 382 DECISION 543).
 func tokenNameKey(dst []byte, kind TokenKind, name string, id uint32) (key []byte, oversize bool) {
 	if 1+len(name) <= btree.MaxKeyBytes {
 		dst = append(dst, byte(kind))
@@ -681,10 +692,10 @@ func tokenNameKey(dst []byte, kind TokenKind, name string, id uint32) (key []byt
 	return binary.BigEndian.AppendUint64(dst, uint64(id)), true
 }
 
-// tokenOversizePrefix appends enc[0:256] ‖ SHA-256(enc)[0:16] to dst, enc =
-// kind ‖ name; name is longer than 255 bytes.
+// tokenOversizePrefix appends (kind | 0x80) ‖ name[0:255] ‖
+// SHA-256(kind ‖ name)[0:16] to dst; name is longer than 255 bytes.
 func tokenOversizePrefix(dst []byte, kind TokenKind, name string) []byte {
-	dst = append(dst, byte(kind))
+	dst = append(dst, byte(kind)|tokenLongKeyBit)
 	dst = append(dst, name[:pagefile.IndexPrefixBytes-1]...)
 	h := sha256.New()
 	_, _ = h.Write([]byte{byte(kind)}) // a hash.Hash Write never fails

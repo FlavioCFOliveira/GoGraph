@@ -409,14 +409,45 @@ type schemaChange struct {
 	insert    bool
 }
 
-// schemaWriteLog is the [btree.Logger] of a schema write: the SCHEMA leaf
-// change and the prepared undo record in one WRITE record (Tx.LogWrite).
+// schemaWriteLog is the [btree.Logger] and [btree.ValueFiller] of a schema
+// write: under the SCHEMA leaf's exclusive latch it prepares the UPDATE undo
+// record (latching the undo tail after the leaf, §15.1) and stores the new
+// version's header naming it; then it logs the leaf change and the undo record
+// in one WRITE record (Tx.LogWrite).
 type schemaWriteLog struct {
-	tx      *undo.Tx
-	credits *wal.Credits
-	data    [1]pagecache.PageChange
-	cid     uint32
-	called  bool
+	tx       *undo.Tx
+	credits  *wal.Credits
+	update   *undo.Update
+	hdr      Header
+	data     [1]pagecache.PageChange
+	cid      uint32
+	called   bool
+	prepared bool
+}
+
+// FillValue implements [btree.ValueFiller]: value starts with the record
+// header, whose undo pointer it sets.
+func (l *schemaWriteLog) FillValue(ctx context.Context, value []byte) error {
+	if len(value) < RecordHeaderBytes {
+		return fmt.Errorf("%w: schema value shorter than a record header", ErrInvalidSchema)
+	}
+	ptr, err := l.tx.PrepareUpdate(ctx, l.update)
+	if err != nil {
+		return err
+	}
+	l.prepared = true
+	h := l.hdr
+	h.UndoPtr = ptr
+	schemaAppendHeader(value[:0], h)
+	return nil
+}
+
+// AbandonFill implements [btree.ValueFiller].
+func (l *schemaWriteLog) AbandonFill() {
+	if l.prepared && !l.called {
+		l.tx.Cancel()
+		l.prepared = false
+	}
 }
 
 // LogLeaf implements [btree.Logger].
@@ -433,19 +464,12 @@ func (l *schemaWriteLog) LogLeaf(c pagecache.PageChange) error {
 // Order (§15.1, 3390 C8), holding the store semaphore: read the newest
 // version (optimistic, no latch) and check that no other transaction has it
 // in flight; write a text chain if needed; reserve undo space and WAL credits
-// holding no latch; prepare the UPDATE undo record — which latches the
-// transaction's own undo tail page — to learn its pointer; write the leaf
-// with the new version (record header undoPtr = that pointer) and log leaf
-// and undo record as one WRITE record from the leaf's Logger.
-//
-// The undo tail is latched before the SCHEMA leaf, the reverse of the
-// data-then-undo order of §15.1, because the new version's header must carry
-// the undo pointer and btree applies the leaf change before it calls the
-// Logger. This cannot deadlock: a stream's tail page is latched exclusively
-// only by the transaction holding the stream, and no path holds an undo-page
-// latch of another stream while it waits for a B+tree page (purge, rollback
-// and recovery copy undo records out and release the undo latch first; undo
-// readers latch nothing else).
+// holding no latch; write the leaf: under the SCHEMA leaf's exclusive latch
+// the leaf's [btree.ValueFiller] prepares the UPDATE undo record — latching
+// the transaction's own undo tail page after the leaf, the data-then-undo
+// order of §15.1 (sprint 382 DECISION 543) — and stores the new version's
+// header with that pointer; the leaf change and the undo record are logged as
+// one WRITE record from the leaf's Logger.
 func (s *SchemaStore) write(ctx context.Context, w *SchemaWrite, id uint32, change func(head *SchemaVersion, found bool) (schemaChange, error)) error {
 	if w == nil || w.Tx == nil {
 		return fmt.Errorf("%w: a schema write needs the transaction's undo handle", ErrInvalidConfig)
@@ -519,30 +543,30 @@ func (s *SchemaStore) write(ctx context.Context, w *SchemaWrite, id uint32, chan
 		return err
 	}
 	defer s.env.wal.ReleaseCredits(&cr)
-	ptr, err := w.Tx.PrepareUpdate(ctx, &undo.Update{
-		Key:        key[:],
-		Image:      image,
-		PrevHeader: prevHdr,
-		CID:        w.CID,
-		TargetKind: undo.TargetSchema,
-		Flags:      ch.undoFlags,
-	})
-	if err != nil {
-		return err
-	}
-	hdr := Header{Stamp: txid, UndoPtr: ptr, CID: w.CID, Flags: ch.hdrFlags}
+	hdr := Header{Stamp: txid, CID: w.CID, Flags: ch.hdrFlags}
 	value := schemaAppendHeader(make([]byte, 0, RecordHeaderBytes+len(body)), hdr)
 	value = append(value, body...)
-	lg := &schemaWriteLog{tx: w.Tx, credits: &cr, cid: w.CID}
+	lg := &schemaWriteLog{
+		tx:      w.Tx,
+		credits: &cr,
+		cid:     w.CID,
+		hdr:     hdr,
+		update: &undo.Update{
+			Key:        key[:],
+			Image:      image,
+			PrevHeader: prevHdr,
+			CID:        w.CID,
+			TargetKind: undo.TargetSchema,
+			Flags:      ch.undoFlags,
+		},
+	}
 	e := btree.Entry{Key: key[:], Value: value}
 	if ch.insert {
 		err = s.tree.Insert(ctx, e, lg)
 	} else {
 		err = s.tree.Update(ctx, e, lg)
 	}
-	if !lg.called {
-		w.Tx.Cancel()
-	}
+	lg.AbandonFill()
 	return err
 }
 

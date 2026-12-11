@@ -15,17 +15,17 @@ import (
 
 // Reclaimer takes over the pages a structure modification unlinked from a
 // tree (a merged right sibling, a shrunk root, the pages of a dropped tree or
-// sub-tree). The SMO record that unlinked them is already logged; the pages are
-// still ALLOCATED in the space map. The implementer frees each one — through
-// pagefile.Allocator.Free in a SYS PAGE_FREE or PURGE record — only once no
-// reader that could still hold its page number remains (task 3436, §6, §15.6),
-// so an optimistic reader that reached the page before the SMO never reads a
-// reused page.
+// sub-tree). The record that unlinked them is already logged and the pages are
+// RETIRED (space-map code 3, [SpaceRetired]; see retire.go). The implementer
+// frees each one — RETIRED → FREE through pagefile.Allocator.Free in a SYS
+// PAGE_FREE record — only once no reader that could still hold its page number
+// remains (task 3436, §6, §15.6), so an optimistic reader that reached the page
+// before the SMO never reads a reused page.
 //
 // Retire must not block and must not retain pages after it returns. A page
-// retired and not yet freed when the process stops stays ALLOCATED and
-// unreachable (a leak that a later space-map audit reclaims); it is never
-// handed out twice.
+// retired and not yet freed when the process stops stays RETIRED; the
+// implementer finds it again by scanning the space maps after recovery
+// (DECISION 542). It is never handed out twice.
 //
 // Implementations are safe for concurrent use by any number of goroutines.
 type Reclaimer interface {
@@ -647,40 +647,7 @@ func (s *smo) find(page uint64) *pageEdit {
 // page LSNs) and, on failure, restores every frame. Pages with no op are left
 // out of the record.
 func (e *env) commit(s *smo, id uint32, kind wal.SMOKind) error {
-	n := 0
-	for i := range s.n {
-		pe := s.edits[i]
-		if pe.ops.Len() == 0 {
-			continue
-		}
-		ch, err := pe.change()
-		if err != nil {
-			return err
-		}
-		s.changes[n] = ch
-		n++
-	}
-	if n == 0 {
-		return nil
-	}
-	for i := range s.n {
-		pe := s.edits[i]
-		if pe.ops.Len() == 0 {
-			continue
-		}
-		e.logger.BeginChange(pe.r.f)
-		pe.publish()
-	}
-	main := wal.AppendSMOMain(s.main[:0], wal.SMOMain{TreeID: id, Kind: kind})
-	rec := pagecache.PageRecord{Main: main, Changes: s.changes[:n], Type: wal.RecSMO}
-	if _, err := e.logger.LogWith(&s.credits, &s.buf, &rec); err != nil {
-		for i := range s.n {
-			s.edits[i].restore()
-		}
-		return fmt.Errorf("btree: log SMO: %w", err)
-	}
-	s.logged = true
-	return nil
+	return e.commitRecord(s, wal.RecSMO, wal.AppendSMOMain(s.main[:0], wal.SMOMain{TreeID: id, Kind: kind}))
 }
 
 // release releases every latch of s and returns its edits and s to the pools.
