@@ -12,9 +12,9 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
-// FrameSource supplies the FREE frames the fault path fills (sprint 382 task
-// 3402 implements it: free list, CLOCK sweep, cooperative eviction of clean
-// frames, ErrCacheExhausted after bounded laps — 3390 C8).
+// FrameSource supplies the FREE frames the fault path fills. [Evictor] (sprint
+// 382 task 3402) implements it: free list, CLOCK sweep, cooperative eviction of
+// clean frames, [ErrCacheExhausted] after bounded laps (3390 C8).
 //
 // Implementations are safe for concurrent use by any number of goroutines.
 type FrameSource interface {
@@ -275,7 +275,8 @@ func (p *Pager) giveBack(f uint32) {
 	p.source.ReleaseFree(f)
 }
 
-// Fault makes page of data file k resident and returns its frame. The frame
+// Fault makes page of data file k resident and returns its frame, recording
+// the access in the frame's CLOCK usage counter ([FrameTable.Touch]). The frame
 // index is a hint, exactly as a page-table lookup: the caller confirms it with
 // [FrameTable.OptimisticBegin] or after taking a latch, and faults again when
 // the binding no longer matches (the page may be evicted at any time once
@@ -303,6 +304,7 @@ func (p *Pager) Fault(ctx context.Context, k pagefile.FileKind, page uint64) (ui
 		}
 		if f, ok := p.pages.Lookup(fileIdx, page); ok {
 			if p.frames.Binding(f) == b && p.frames.State(f).FrameState() == FrameBound {
+				p.frames.Touch(f)
 				return f, nil
 			}
 			// Another goroutine is filling the frame (or eviction is detaching
@@ -337,6 +339,7 @@ func (p *Pager) Fault(ctx context.Context, k pagefile.FileKind, page uint64) (ui
 		}
 		p.frames.Bind(f, b)
 		p.frames.SetFrameState(f, FrameBound)
+		p.frames.Touch(f)
 		p.frames.ExclusiveRelease(f)
 		return f, nil
 	}
@@ -409,6 +412,7 @@ func (p *Pager) NewPage(ctx context.Context, k pagefile.FileKind, page uint64) (
 			}
 			if p.frames.Binding(f) == b && p.frames.State(f).FrameState() == FrameBound {
 				p.zero(f)
+				p.frames.Touch(f)
 				return f, nil
 			}
 			p.frames.ExclusiveRelease(f)
@@ -430,6 +434,7 @@ func (p *Pager) NewPage(ctx context.Context, k pagefile.FileKind, page uint64) (
 		p.zero(f)
 		p.frames.Bind(f, b)
 		p.frames.SetFrameState(f, FrameBound)
+		p.frames.Touch(f)
 		return f, nil
 	}
 }

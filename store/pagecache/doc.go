@@ -29,7 +29,9 @@
 // (package store/wal: record encoding, reservation, durability), or the
 // decision of which page a caller reads. The Pager reaches the WAL only through
 // [WALGate] and obtains free frames only through [FrameSource], which CLOCK
-// eviction (task 3402) implements.
+// eviction ([Evictor], task 3402) implements: the free list, the usage counter
+// ([FrameTable.Touch]), the background evictor and write-back goroutines,
+// cooperative eviction of clean frames, and [ErrCacheExhausted].
 //
 // # Layouts
 //
