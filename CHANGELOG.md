@@ -25,6 +25,14 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **Bolt reports which `CALL { … } IN TRANSACTIONS` batch failed and how many stay committed
+  (rmp #3364, GH #31).** A failed batch whose cause is not a serialization conflict reached the
+  client as `An internal error occurred…`. The `FAILURE` message is now the engine's prefix —
+  `cypher: CALL { … } IN TRANSACTIONS failed in batch <k>, which was rolled back; <m> earlier
+  batch(es) remain committed` (or `failed after the last batch; …`) — followed by the cause,
+  sanitised by the existing rules, so an internal cause still shows only the generic text. The
+  code stays `Neo.DatabaseError.Statement.ExecutionFailed`. New
+  `cypher.InTransactionsError.Prefix` returns the prefix that `Error` puts before the cause.
 - **A temporal constructor given only a timezone returns the current instant in that zone
   (rmp #3290).** `date({timezone: 'Europe/Lisbon'})`, `localtime(…)`, `time(…)`,
   `localdatetime(…)` and `datetime(…)`, and their `.statement`, `.transaction` and `.realtime`

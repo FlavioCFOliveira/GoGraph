@@ -838,6 +838,36 @@ poisoned and the next attempt fails the same way.
 Error matching uses `errors.Is` and `errors.As`, so wrapped errors are matched
 correctly.
 
+#### Failure messages
+
+The `message` of a `FAILURE` is chosen by `Session.sanitiseErr`
+(`bolt/server/session.go`); the real error is logged server-side with the
+session id. The rules are tested in this order:
+
+| Error | Message sent to the client |
+|---|---|
+| `server.ErrSchemeUnknown`, `server.ErrAuthFailed` | `Authentication failed.` |
+| an error whose code is `Neo.ClientError.*` other than `Neo.ClientError.Security.*` | the error's own text |
+| `mvcc.ErrSerializationConflict` | the error's own text |
+| `*cypher.InTransactionsError` (a failed `CALL { … } IN TRANSACTIONS` statement) | `<prefix>: <cause>`, where `<prefix>` is `InTransactionsError.Prefix()` and `<cause>` is the cause's message chosen by these same rules |
+| any other error | `An internal error occurred. See server logs for details (session: <id>).` |
+
+The `IN TRANSACTIONS` prefix names the batch that failed and how many batches
+stay committed:
+
+- `cypher: CALL { … } IN TRANSACTIONS failed in batch <k>, which was rolled back; <m> earlier batch(es) remain committed`
+  when batch `k` failed;
+- `cypher: CALL { … } IN TRANSACTIONS failed after the last batch; <m> earlier batch(es) remain committed`
+  when the failure lies after the last batch, in the clauses that follow the
+  `CALL`.
+
+For example, an autocommit `RUN` of
+`UNWIND [1,2,3,0,5] AS i CALL { WITH i CREATE (:Probe {v: 10/i}) } IN TRANSACTIONS OF 1 ROWS`
+fails with code `Neo.DatabaseError.Statement.ExecutionFailed` and message
+`cypher: CALL { … } IN TRANSACTIONS failed in batch 4, which was rolled back; 3 earlier batch(es) remain committed: eval: ArithmeticError: / by zero`,
+and the three `:Probe` nodes of batches 1 to 3 stay committed. An internal
+cause keeps the prefix and is replaced by the generic text above.
+
 The 65535-byte token limit (`lpg.MaxTokenLen`) is enforced by every engine, so a
 store-less (in-memory) engine and a WAL-backed one both raise
 `Neo.ClientError.Schema.TokenLengthError` for the same label, relationship type or
