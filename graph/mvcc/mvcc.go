@@ -707,6 +707,30 @@ func (c *Clock) ReadTS() uint64 { return c.visible.Load() }
 // never be mistaken for a commit timestamp.
 func (c *Clock) NextTxID() uint64 { return TxIDBase + c.txSeq.Add(1) }
 
+// RatchetTxIDTo raises the clock's transaction-id sequence so that every id
+// [Clock.NextTxID] (and its implicit and bounded forms) mints afterwards has a
+// sequence above floor, and returns the resulting sequence. floor is a
+// sequence — a transaction id without [TxIDBase] and the flag bits — and is
+// the highest one recovery knows was used (rmp #3430). It never lowers the
+// sequence.
+//
+// Transaction ids reach disk as record stamps in the paged engine, so a
+// sequence that restarted at zero in a new process would alias an old stamp.
+// The paged engine's own txids are per undo stream and are restored by
+// [CommitStatus.RestoreFloor]; this restores the clock's single sequence for
+// the callers that still draw from it.
+//
+// Safe for concurrent use; recovery calls it during open, before the clock
+// mints an id.
+func (c *Clock) RatchetTxIDTo(floor uint64) uint64 {
+	for {
+		cur := c.txSeq.Load()
+		if cur >= floor || c.txSeq.CompareAndSwap(cur, floor) {
+			return c.txSeq.Load()
+		}
+	}
+}
+
 // ImplicitTxBit marks the id of an IMPLICIT transaction: the single-operation
 // transaction a direct write (one made outside every transaction) runs as
 // (rmp #2947). The id carries the mark rather than a registry recording it,
