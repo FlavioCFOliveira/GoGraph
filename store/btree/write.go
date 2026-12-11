@@ -1,0 +1,584 @@
+package btree
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
+	"github.com/FlavioCFOliveira/GoGraph/store/wal"
+)
+
+// Logger logs the leaf change of a tree write (Insert, Update, Delete,
+// InsertUnique). The tree calls LogLeaf while it holds the leaf's exclusive
+// latch, after it called pagecache.PageLogger.BeginChange on the leaf frame
+// and applied the change, so the frame holds the page after the change. LogLeaf
+// appends one WAL record that contains change as one of its blocks — a WRITE
+// record with the transaction's undo tail, a SYS or PURGE record, …— through
+// pagecache.PageLogger (which stamps the page LSN of every block), latching
+// any further page it needs after the leaf in the order of §15.1. The WAL
+// credits of the record are taken before the tree call, while no latch is held
+// (3390 C8).
+//
+// LogLeaf returns an error only when nothing was logged; the tree then
+// restores the leaf to its state before the change. A record that names a
+// second tree's leaf is built by calling that tree's write method from inside
+// LogLeaf, with the outer change passed down; trees nested this way are
+// entered in ascending tree id order, so nested writers never wait on each
+// other in a cycle.
+//
+// A Logger is used by one goroutine at a time.
+type Logger interface {
+	LogLeaf(change pagecache.PageChange) error
+}
+
+// RecordLogger is the [Logger] of a record whose only block is the leaf
+// change: a redo-only SYS or PURGE record, for example. LSN holds the record's
+// LSN after a successful LogLeaf.
+//
+// A RecordLogger is owned by one goroutine; it is not safe for concurrent use.
+type RecordLogger struct {
+	// Logger appends the record.
+	Logger *pagecache.PageLogger
+	// Credits, when non-nil, holds the record's WAL credits, taken while the
+	// caller held no latch; the record is appended with them
+	// (pagecache.PageLogger.LogWith). Nil appends without credits.
+	Credits *wal.Credits
+	// Main is the record's main data.
+	Main []byte
+	// Buf is the reusable record buffer.
+	Buf     pagecache.LogBuffer
+	TxID    uint64
+	LSN     int64
+	Type    wal.RecordType
+	changes [1]pagecache.PageChange
+}
+
+// LogLeaf implements [Logger].
+func (l *RecordLogger) LogLeaf(change pagecache.PageChange) error {
+	l.changes[0] = change
+	rec := pagecache.PageRecord{Main: l.Main, Changes: l.changes[:], TxID: l.TxID, Type: l.Type}
+	var lsn int64
+	var err error
+	if l.Credits != nil {
+		lsn, err = l.Logger.LogWith(l.Credits, &l.Buf, &rec)
+	} else {
+		lsn, err = l.Logger.Log(&l.Buf, &rec)
+	}
+	l.changes[0] = pagecache.PageChange{}
+	if err != nil {
+		return err
+	}
+	l.LSN = lsn
+	return nil
+}
+
+// UniqueVerdict is a [UniqueCheck]'s ruling on one existing entry. It is a
+// plain value, safe for concurrent use.
+type UniqueVerdict uint8
+
+// Unique verdicts.
+const (
+	// UniqueOK: the entry does not conflict (for example a version no
+	// snapshot can see any more).
+	UniqueOK UniqueVerdict = iota
+	// UniqueConflict: the entry is a live duplicate; the insert fails with
+	// ErrUniqueViolation.
+	UniqueConflict
+	// UniqueWait: the entry's owner is still in flight; the insert fails with
+	// ErrUniqueWait, holding nothing, and the caller waits and retries.
+	UniqueWait
+)
+
+// UniqueCheck rules on an existing entry whose key shares the unique prefix
+// of the entry being inserted. It runs while leaf latches are held, so it
+// must not block, latch pages or call into any tree; its Entry is valid only
+// during the call (PostgreSQL REL_18_7 _bt_check_unique: wait after release,
+// then retry, nbtinsert.c:102).
+type UniqueCheck func(existing Entry) UniqueVerdict
+
+// maxEditStack bounds the pooled scratch an entry encoding needs.
+const maxEditStack = MaxEntryBytes
+
+// lockLeaf returns the exclusively latched, loaded leaf covering key,
+// creating the root leaf of an empty tree first.
+func (t *Tree) lockLeaf(ctx context.Context, key []byte) (*pageEdit, error) {
+	e := t.env
+	var p path
+	failed := pagecache.UnmappedFrame
+	for attempt := 0; ; attempt++ {
+		err := t.descend(ctx, key, 0, modeFor(attempt), &p, &failed)
+		switch {
+		case errors.Is(err, errEmpty):
+			ok := e.valid(&p.holder)
+			e.releasePath(&p)
+			if !ok {
+				failed, err = p.holder.f, errRestart
+				break
+			}
+			if err = t.growRoot(ctx, 0); err == nil || errors.Is(err, errDone) {
+				continue
+			}
+			return nil, err
+		case err == nil:
+			leaf := p.last()
+			r := leaf.r
+			leaf.r.latch = latchNone
+			e.releasePath(&p)
+			if err = e.upgrade(ctx, &r); err == nil {
+				pe := e.edit(r)
+				n := pe.node()
+				if reason, ok := n.conforms(t.desc, t.owner, 0); !ok {
+					e.close(&pe.r)
+					e.done(pe)
+					return nil, corrupt(e.kind, r.page, reason)
+				}
+				return pe, nil
+			}
+			failed = r.f
+		default:
+			e.releasePath(&p)
+		}
+		if !errors.Is(err, errRestart) {
+			return nil, err
+		}
+		if err := e.backoff(ctx, attempt, failed); err != nil {
+			return nil, err
+		}
+	}
+}
+
+// commitLeaf logs the ops recorded in pe through lg, then releases the leaf.
+// A failed log restores the leaf.
+func (t *Tree) commitLeaf(pe *pageEdit, lg Logger) error {
+	e := t.env
+	defer func() {
+		e.close(&pe.r)
+		e.done(pe)
+	}()
+	if pe.ops.Len() == 0 {
+		return nil
+	}
+	ch, err := pe.change()
+	if err != nil {
+		return err
+	}
+	e.logger.BeginChange(pe.r.f)
+	pe.publish()
+	if err := lg.LogLeaf(ch); err != nil {
+		pe.restore()
+		return err
+	}
+	return nil
+}
+
+// abandon releases a leaf without logging.
+func (t *Tree) abandon(pe *pageEdit) {
+	t.env.close(&pe.r)
+	t.env.done(pe)
+}
+
+// fitsInsert reports whether a leaf or internal image has room for one more
+// entry of size bytes (FIXED: one more entry).
+func fitsInsert(pe *pageEdit, n *node, size int) (bool, error) {
+	count := int(n.count)
+	if n.layout == LayoutFixed {
+		return count < bodyBytes/int(n.entryWidth), nil
+	}
+	newLower := pad8(HeaderBytes + 2*(count+1))
+	if newLower <= int(n.upper)-size {
+		return true, nil
+	}
+	live, err := slottedLive(&pe.img, count, int(n.upper))
+	if err != nil {
+		return false, err
+	}
+	return newLower <= PageSize-live-size, nil
+}
+
+// used returns the bytes of the page body in use: FIXED entries, or SLOTTED
+// live entries plus the slot array.
+func used(pe *pageEdit, n *node) (int, error) {
+	if n.layout == LayoutFixed {
+		return int(n.count) * int(n.entryWidth), nil
+	}
+	live, err := slottedLive(&pe.img, int(n.count), int(n.upper))
+	if err != nil {
+		return 0, err
+	}
+	return live + 2*int(n.count), nil
+}
+
+// underfull reports whether a page uses at most a quarter of its body
+// (vmcache BTreeNodeHeader::underFullSize insight).
+func underfull(u int) bool { return 4*u <= bodyBytes }
+
+// insertAt applies the insert of the encoded entry ent at index i.
+func insertAt(pe *pageEdit, n *node, i int, ent []byte) error {
+	if n.layout == LayoutFixed {
+		return pe.fixedInsert(i, ent)
+	}
+	return pe.slotInsert(i, ent)
+}
+
+// Insert adds e to the tree. It fails with ErrKeyExists, changing nothing,
+// when the key is present, and with ErrEntryTooLarge or ErrInvalidKey for an
+// entry the tree's shape does not accept. The leaf change is logged through
+// lg; a split the insert needs is logged first, as its own SMO record.
+func (t *Tree) Insert(ctx context.Context, e Entry, lg Logger) error {
+	if err := t.checkEntry(e); err != nil {
+		return err
+	}
+	var buf [maxEditStack]byte
+	ent := t.encodeLeaf(buf[:0], e)
+	for {
+		pe, err := t.lockLeaf(ctx, e.Key)
+		if err != nil {
+			return err
+		}
+		n := pe.node()
+		idx, found, ok := t.imgSearch(&pe.img, &n, e.Key, false)
+		if !ok {
+			t.abandon(pe)
+			return corrupt(t.env.kind, pe.r.page, "B+tree leaf entry invalid")
+		}
+		if found {
+			t.abandon(pe)
+			return ErrKeyExists
+		}
+		fits, err := fitsInsert(pe, &n, len(ent))
+		if err != nil {
+			t.abandon(pe)
+			return corrupt(t.env.kind, pe.r.page, err.Error())
+		}
+		if !fits {
+			t.abandon(pe)
+			if err := t.split(ctx, e.Key, 0, len(ent)); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := insertAt(pe, &n, idx, ent); err != nil {
+			t.abandon(pe)
+			return err
+		}
+		return t.commitLeaf(pe, lg)
+	}
+}
+
+// Update replaces the value and flags of the entry with e's key. It fails with
+// ErrKeyNotFound, changing nothing, when the key is absent. A SLOTTED entry
+// that grows may split the leaf first (own SMO record).
+func (t *Tree) Update(ctx context.Context, e Entry, lg Logger) error {
+	if err := t.checkEntry(e); err != nil {
+		return err
+	}
+	var buf [maxEditStack]byte
+	ent := t.encodeLeaf(buf[:0], e)
+	for {
+		pe, err := t.lockLeaf(ctx, e.Key)
+		if err != nil {
+			return err
+		}
+		n := pe.node()
+		idx, found, ok := t.imgSearch(&pe.img, &n, e.Key, false)
+		if !ok {
+			t.abandon(pe)
+			return corrupt(t.env.kind, pe.r.page, "B+tree leaf entry invalid")
+		}
+		if !found {
+			t.abandon(pe)
+			return ErrKeyNotFound
+		}
+		if n.layout == LayoutFixed {
+			if err := pe.fixedPut(idx, int(t.desc.KeyWidth), e.Value); err != nil {
+				t.abandon(pe)
+				return err
+			}
+			return t.commitLeaf(pe, lg)
+		}
+		off, klen, vlen, _, ok := imgSlotted(&pe.img, &n, idx)
+		if !ok {
+			t.abandon(pe)
+			return corrupt(t.env.kind, pe.r.page, "B+tree leaf entry invalid")
+		}
+		_ = off
+		old := slottedEntrySize(klen, vlen)
+		if len(ent) != old {
+			live, err := slottedLive(&pe.img, int(n.count), int(n.upper))
+			if err != nil {
+				t.abandon(pe)
+				return corrupt(t.env.kind, pe.r.page, err.Error())
+			}
+			if pad8(HeaderBytes+2*int(n.count)) > PageSize-(live-old)-len(ent) {
+				t.abandon(pe)
+				if err := t.split(ctx, e.Key, 0, len(ent)); err != nil {
+					return err
+				}
+				continue
+			}
+		}
+		if err := pe.slotReplace(idx, ent); err != nil {
+			t.abandon(pe)
+			return err
+		}
+		return t.commitLeaf(pe, lg)
+	}
+}
+
+// Delete removes the entry with key and reports whether it was present. The
+// leaf change is logged through lg. A leaf left at most a quarter full is then
+// merged with its right sibling when both fit one page (own SMO record); an
+// error of that merge is returned with found = true, the delete itself being
+// logged.
+func (t *Tree) Delete(ctx context.Context, key []byte, lg Logger) (bool, error) {
+	if err := t.checkKey(key); err != nil {
+		return false, err
+	}
+	pe, err := t.lockLeaf(ctx, key)
+	if err != nil {
+		return false, err
+	}
+	n := pe.node()
+	idx, found, ok := t.imgSearch(&pe.img, &n, key, false)
+	if !ok {
+		t.abandon(pe)
+		return false, corrupt(t.env.kind, pe.r.page, "B+tree leaf entry invalid")
+	}
+	if !found {
+		t.abandon(pe)
+		return false, nil
+	}
+	if n.layout == LayoutFixed {
+		err = pe.fixedDelete(idx)
+	} else {
+		err = pe.slotDelete(idx)
+	}
+	if err != nil {
+		t.abandon(pe)
+		return false, err
+	}
+	after := pe.node()
+	u, uerr := used(pe, &after)
+	root := after.isRoot()
+	if err := t.commitLeaf(pe, lg); err != nil {
+		return false, err
+	}
+	if uerr == nil && !root && underfull(u) {
+		return true, t.merge(ctx, key, 0)
+	}
+	return true, nil
+}
+
+// InsertUnique adds e unless an existing entry whose key shares e's first
+// prefixLen bytes conflicts. While it holds the exclusive latch of the leaf
+// where that prefix starts — the point every unique inserter of the prefix
+// serialises on (PostgreSQL REL_18_7 _bt_doinsert, nbtinsert.c:102) — it runs
+// check on every entry of the prefix run, reading the leaves to the right as
+// needed, then inserts into the leaf e's key belongs to. ErrUniqueViolation
+// (a conflict), ErrUniqueWait (check asked to wait) and ErrKeyExists change
+// nothing and hold nothing. prefixLen must be in [1, len(e.Key)] and, for a
+// FIXED tree, a multiple of 8.
+func (t *Tree) InsertUnique(ctx context.Context, e Entry, prefixLen int, check UniqueCheck, lg Logger) error {
+	if err := t.checkEntry(e); err != nil {
+		return err
+	}
+	if prefixLen < 1 || prefixLen > len(e.Key) || (t.desc.Layout == LayoutFixed && prefixLen%8 != 0) || check == nil {
+		return fmt.Errorf("%w: unique prefix of %d bytes", ErrInvalidKey, prefixLen)
+	}
+	var buf, lowBuf [maxEditStack]byte
+	ent := t.encodeLeaf(buf[:0], e)
+	prefix := e.Key[:prefixLen]
+	low := append(lowBuf[:0], prefix...)
+	if t.desc.Layout == LayoutFixed {
+		low = append(low, make([]byte, len(e.Key)-prefixLen)...)
+	}
+	for attempt := 0; ; attempt++ {
+		need, err := t.insertUniqueOnce(ctx, e, ent, prefix, low, check, lg)
+		switch {
+		case err == nil:
+			return nil
+		case errors.Is(err, errRestart):
+			if err := t.env.backoff(ctx, attempt, pagecache.UnmappedFrame); err != nil {
+				return err
+			}
+		case need > 0:
+			if err := t.split(ctx, e.Key, 0, need); err != nil {
+				return err
+			}
+		default:
+			return err
+		}
+	}
+}
+
+// errNeedSplit is the internal signal that the target leaf has no room.
+var errNeedSplit = errors.New("btree: leaf needs a split")
+
+func (t *Tree) insertUniqueOnce(ctx context.Context, e Entry, ent, prefix, low []byte, check UniqueCheck, lg Logger) (int, error) {
+	env := t.env
+	first, err := t.lockLeaf(ctx, low)
+	if err != nil {
+		return 0, err
+	}
+	defer t.abandonIfHeld(first)
+	n := first.node()
+	idx, _, ok := t.imgSearch(&first.img, &n, low, false)
+	if !ok {
+		return 0, corrupt(env.kind, first.r.page, "B+tree leaf entry invalid")
+	}
+	// Run the check over the prefix run, from the first leaf rightwards.
+	verdict, err := t.checkRun(ctx, first, &n, idx, prefix, check)
+	if err != nil {
+		return 0, err
+	}
+	switch verdict {
+	case UniqueConflict:
+		return 0, ErrUniqueViolation
+	case UniqueWait:
+		return 0, ErrUniqueWait
+	}
+	// Find and latch the leaf e.Key belongs to: the first leaf, or a leaf to
+	// its right (left-to-right latch order), reached optimistically.
+	target := first
+	p := path{own: &first.r}
+	failed := pagecache.UnmappedFrame
+	if err := t.descend(ctx, e.Key, 0, modeOptimistic, &p, &failed); err != nil {
+		env.releasePath(&p)
+		if errors.Is(err, errEmpty) {
+			return 0, errRestart
+		}
+		return 0, err
+	}
+	leaf := p.last()
+	if leaf.r.page != first.r.page {
+		r := leaf.r
+		env.releasePath(&p)
+		if err := env.upgrade(ctx, &r); err != nil {
+			return 0, err
+		}
+		target = env.edit(r)
+		defer t.abandonIfHeld(target)
+	} else {
+		env.releasePath(&p)
+	}
+	tn := target.node()
+	if reason, ok := tn.conforms(t.desc, t.owner, 0); !ok {
+		return 0, corrupt(env.kind, target.r.page, reason)
+	}
+	ti, found, ok := t.imgSearch(&target.img, &tn, e.Key, false)
+	if !ok {
+		return 0, corrupt(env.kind, target.r.page, "B+tree leaf entry invalid")
+	}
+	if found {
+		return 0, ErrKeyExists
+	}
+	fits, err := fitsInsert(target, &tn, len(ent))
+	if err != nil {
+		return 0, corrupt(env.kind, target.r.page, err.Error())
+	}
+	if !fits {
+		return len(ent), errNeedSplit
+	}
+	if err := insertAt(target, &tn, ti, ent); err != nil {
+		return 0, err
+	}
+	ch, err := target.change()
+	if err != nil {
+		return 0, err
+	}
+	env.logger.BeginChange(target.r.f)
+	target.publish()
+	if err := lg.LogLeaf(ch); err != nil {
+		target.restore()
+		return 0, err
+	}
+	return 0, nil
+}
+
+// abandonIfHeld releases pe if it still holds its latch.
+func (t *Tree) abandonIfHeld(pe *pageEdit) {
+	if pe.r.latch != latchNone {
+		t.abandon(pe)
+	}
+}
+
+// checkRun calls check on every entry with the given prefix, starting at
+// index idx of the latched first leaf and continuing through right siblings
+// copied optimistically (or under S after retries). It stops at the first
+// non-OK verdict.
+func (t *Tree) checkRun(ctx context.Context, first *pageEdit, n *node, idx int, prefix []byte, check UniqueCheck) (UniqueVerdict, error) {
+	env := t.env
+	img, cur, page := &first.img, *n, first.r.page
+	var copyBuf *pageEdit
+	defer func() {
+		if copyBuf != nil {
+			env.done(copyBuf)
+		}
+	}()
+	limit := env.alloc.Extent()
+	for pages := uint64(0); pages <= limit; pages++ {
+		for i := idx; i < int(cur.count); i++ {
+			k, v, f, ok := t.imgEntry(img, &cur, i)
+			if !ok {
+				return UniqueOK, corrupt(env.kind, page, "B+tree leaf entry invalid")
+			}
+			if !bytes.HasPrefix(k, prefix) {
+				return UniqueOK, nil
+			}
+			if verdict := check(Entry{Key: k, Value: v, Flags: f}); verdict != UniqueOK {
+				return verdict, nil
+			}
+		}
+		right := cur.right
+		if right == 0 {
+			return UniqueOK, nil
+		}
+		if !env.checkPage(right) {
+			return UniqueOK, corrupt(env.kind, page, "B+tree right sibling out of range")
+		}
+		if copyBuf == nil {
+			copyBuf, _ = env.edits.Get().(*pageEdit)
+			if copyBuf == nil {
+				copyBuf = new(pageEdit)
+			}
+		}
+		if err := t.copyPage(ctx, right, &copyBuf.img); err != nil {
+			return UniqueOK, err
+		}
+		next := imgNode(&copyBuf.img)
+		if _, ok := next.conforms(t.desc, t.owner, 0); !ok || next.left != page {
+			// The chain changed under us (a split or merge to the right):
+			// restart the whole insert.
+			return UniqueOK, errRestart
+		}
+		img, cur, page, idx = &copyBuf.img, next, right, 0
+	}
+	return UniqueOK, corrupt(env.kind, page, "B+tree sibling chain longer than the file")
+}
+
+// copyPage copies a consistent image of page into img: optimistic copies,
+// then under the shared latch after retries (3390 C4).
+func (t *Tree) copyPage(ctx context.Context, page uint64, img *[PageSize]byte) error {
+	e := t.env
+	failed := pagecache.UnmappedFrame
+	for attempt := 0; ; attempt++ {
+		r, err := e.open(ctx, page, modeFor(attempt), &failed)
+		if err == nil {
+			copyFrame(&r, img)
+			ok := e.valid(&r)
+			e.close(&r)
+			if ok {
+				return nil
+			}
+			failed, err = r.f, errRestart
+		}
+		if !errors.Is(err, errRestart) {
+			return err
+		}
+		if err := e.backoff(ctx, attempt, failed); err != nil {
+			return err
+		}
+	}
+}

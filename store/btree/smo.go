@@ -1,0 +1,700 @@
+package btree
+
+import (
+	"context"
+	"errors"
+
+	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
+	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
+	"github.com/FlavioCFOliveira/GoGraph/store/wal"
+)
+
+// Structure modifications (docs/storage-format-v1.md §11.5, §14.5). Each one
+// changes one level of one tree and is logged as one redo-only SMO record that
+// covers every page it touches; no transaction rollback undoes it (ARIES
+// nested top action). Latch order (3390 C5, §15.1): new pages (unreachable, so
+// they never wait on anyone), then tree pages top-down and left to right, then
+// the root-layer leaf holding a sub-tree's root, then metadata pages (space
+// map, root directory, meta) in ascending page order. Every page that is not
+// new is faulted before any latch is taken and re-validated after its
+// exclusive latch: a version change restarts the modification and cancels its
+// page allocations. WAL credits are taken first, holding nothing.
+
+// parentFull reports that the parent of a node to split has no room for the
+// separator: the parent is split first (vmcache BTree::ensureSpace insight).
+type parentFull struct{ need int }
+
+func (p *parentFull) Error() string { return "btree: parent needs a split" }
+
+// hint returns the allocation hint that spreads trees over space-map groups.
+func (t *Tree) hint() uint32 { return uint32(t.owner) ^ t.id } //nolint:gosec // G115: a hint, truncation intended
+
+// lockAt takes the exclusive latch of the page ref was read from and adds it
+// to s, restarting when the frame or its version changed since.
+func (e *env) lockAt(ctx context.Context, s *smo, ref fref) (*pageEdit, error) {
+	r, err := e.openX(ctx, ref.page)
+	if err != nil {
+		return nil, err
+	}
+	if r.f != ref.f || e.frames.State(r.f).Version() != uint64(ref.v) {
+		e.close(&r)
+		return nil, errRestart
+	}
+	return e.add(s, r, false)
+}
+
+// lockPage takes the exclusive latch of page and adds it to s.
+func (e *env) lockPage(ctx context.Context, s *smo, page uint64) (*pageEdit, error) {
+	r, err := e.openX(ctx, page)
+	if err != nil {
+		return nil, err
+	}
+	return e.add(s, r, false)
+}
+
+// holderMeta returns the metadata holder page of t's root (root directory or
+// meta page), or 0 for a sub-tree, whose holder is a root-layer leaf.
+func (t *Tree) holderMeta() uint64 {
+	switch t.where {
+	case rootInDirectory:
+		p, _ := dirLocation(t.id)
+		return p
+	case rootInMeta:
+		return pagefile.MetaPageNo
+	}
+	return 0
+}
+
+// setRoot changes t's root page number in the holder image he from old to
+// root. A holder that no longer names old restarts the modification.
+func (t *Tree) setRoot(he *pageEdit, old, root uint64) error {
+	switch t.where {
+	case rootInDirectory:
+		_, w := dirLocation(t.id)
+		w1 := le.Uint64(he.img[8*(w+1):])
+		if w1>>48&treeDropped != 0 {
+			return ErrTreeDropped
+		}
+		if w1>>48&treeInUse == 0 || w1&(1<<48-1) != dirShapeWord(t.desc) {
+			return ErrTreeNotFound
+		}
+		if le.Uint64(he.img[8*w:]) != old {
+			return errRestart
+		}
+		return he.putWord(8*w, root)
+	case rootInMeta:
+		w := metaRootWord()
+		if le.Uint64(he.img[8*w:]) != old {
+			return errRestart
+		}
+		return he.metaSet(pagefile.MetaSlotDenseRootLayer, root)
+	case rootInLayer:
+		layer := &t.forest.layer
+		n := he.node()
+		if _, ok := n.conforms(layer.desc, layer.owner, 0); !ok {
+			return errRestart
+		}
+		var key [8]byte
+		le.PutUint64(key[:], t.node)
+		idx, found, ok := layer.imgSearch(&he.img, &n, key[:], false)
+		if !ok || !found {
+			return errRestart
+		}
+		_, v, _, _ := layer.imgEntry(&he.img, &n, idx)
+		if le.Uint64(v) != old {
+			return errRestart
+		}
+		var b [8]byte
+		le.PutUint64(b[:], root)
+		return he.fixedPut(idx, int(layer.desc.KeyWidth), b[:])
+	}
+	return errors.New("btree: tree has no root location")
+}
+
+// lockHolder latches t's root holder in s: a sub-tree's root-layer leaf now
+// (tree-page order), a metadata holder through addMeta later. It returns the
+// layer leaf edit, or nil for a metadata holder.
+func (t *Tree) lockLayerHolder(ctx context.Context, s *smo, layerLeaf uint64) (*pageEdit, error) {
+	if t.where != rootInLayer {
+		return nil, nil
+	}
+	return t.env.lockPage(ctx, s, layerLeaf)
+}
+
+// growRoot gives an empty tree its root leaf (SMO root grow).
+func (t *Tree) growRoot(ctx context.Context, _ uint64) error {
+	e := t.env
+	if t.where == rootInLayer {
+		return corrupt(e.kind, 0, "dense sub-tree without a root page")
+	}
+	s, err := e.newSMO(ctx)
+	if err != nil {
+		return err
+	}
+	defer e.release(s)
+	return e.newPages(ctx, t.hint(), 1, func(pages []allocPage) error {
+		pe, err := e.take(s, &pages[0])
+		if err != nil {
+			return err
+		}
+		if err := pe.initPage(0, t.desc, t.owner, 0, 0, 0, nodeFlagRoot); err != nil {
+			return err
+		}
+		meta, err := e.addMeta(ctx, s, pages, []uint64{t.holderMeta()})
+		if err != nil {
+			return err
+		}
+		if err := t.setRoot(meta[0], 0, pages[0].al.Page); err != nil {
+			if errors.Is(err, errRestart) {
+				return errDone // another goroutine created the root
+			}
+			return err
+		}
+		return e.commit(s, t.id, wal.SMORootGrow)
+	})
+}
+
+// split makes room for an entry of need bytes in the page of level lvl
+// covering key, splitting parents first as needed.
+func (t *Tree) split(ctx context.Context, key []byte, lvl, need int) error {
+	if lvl >= MaxTreeHeight {
+		return ErrTooTall
+	}
+	for attempt := 0; ; attempt++ {
+		err := t.splitOnce(ctx, key, lvl, need)
+		var pf *parentFull
+		switch {
+		case err == nil || errors.Is(err, errDone):
+			return nil
+		case errors.Is(err, errRestart):
+			if err := t.env.backoff(ctx, attempt, pagecache.UnmappedFrame); err != nil {
+				return err
+			}
+		case errors.As(err, &pf):
+			if err := t.split(ctx, key, lvl+1, pf.need); err != nil {
+				return err
+			}
+		default:
+			return err
+		}
+	}
+}
+
+// splitPoint returns the index of the first entry that moves right: half the
+// entries (FIXED) or half the live bytes (SLOTTED), in [1, count-1].
+func (t *Tree) splitPoint(pe *pageEdit, n *node) (int, error) {
+	count := int(n.count)
+	if count < 2 {
+		return 0, corrupt(t.env.kind, pe.r.page, "B+tree page to split holds fewer than two entries")
+	}
+	if n.layout == LayoutFixed {
+		return count / 2, nil
+	}
+	live, err := slottedLive(&pe.img, count, int(n.upper))
+	if err != nil {
+		return 0, corrupt(t.env.kind, pe.r.page, err.Error())
+	}
+	acc := 0
+	for i := range count {
+		off, klen, vlen, _, ok := imgSlotted(&pe.img, n, i)
+		if !ok {
+			return 0, corrupt(t.env.kind, pe.r.page, "B+tree entry invalid")
+		}
+		_ = off
+		acc += slottedEntrySize(klen, vlen)
+		if 2*acc >= live {
+			return min(max(i, 1), count-1), nil
+		}
+	}
+	return count - 1, nil
+}
+
+// appendEntries appends entries [from, to) of src (an image of node sn) to
+// dst, a page of the same level.
+func (t *Tree) appendEntries(dst *pageEdit, src *[PageSize]byte, sn *node, from, to int) error {
+	if from >= to {
+		return nil
+	}
+	if t.desc.Layout == LayoutFixed {
+		w := t.desc.widthAt(sn.level)
+		return dst.fixedAppend(to-from, src[HeaderBytes+from*w:HeaderBytes+to*w])
+	}
+	dn := dst.node()
+	at := int(dn.count)
+	for i := from; i < to; i++ {
+		off, klen, vlen, _, ok := imgSlotted(src, sn, i)
+		if !ok {
+			return corrupt(t.env.kind, dst.r.page, "B+tree entry invalid")
+		}
+		if err := dst.slotInsert(at, src[off:off+slottedEntrySize(klen, vlen)]); err != nil {
+			return err
+		}
+		at++
+	}
+	return nil
+}
+
+// splitOnce splits the page of level lvl covering key, once.
+func (t *Tree) splitOnce(ctx context.Context, key []byte, lvl, need int) error {
+	e := t.env
+	var p path
+	failed := pagecache.UnmappedFrame
+	err := t.descend(ctx, key, lvl, modeOptimistic, &p, &failed)
+	e.releasePath(&p)
+	if errors.Is(err, errEmpty) {
+		return errDone
+	}
+	if err != nil {
+		return err
+	}
+	ns := *p.last()
+	if int(ns.n.level) != lvl {
+		return errDone
+	}
+	isRoot := p.depth == 1
+	var ps step
+	if !isRoot {
+		ps = p.steps[p.depth-2]
+	}
+	if isRoot && int(ns.n.level)+1 >= MaxTreeHeight {
+		return ErrTooTall
+	}
+	holderLeaf := p.holder.page
+	// Fault every existing page before any latch (§15.1).
+	if ns.n.right != 0 {
+		if !e.checkPage(ns.n.right) {
+			return corrupt(e.kind, ns.r.page, "B+tree right sibling out of range")
+		}
+		if _, err := e.pager.Fault(ctx, e.kind, ns.n.right); err != nil {
+			return err
+		}
+	}
+	npages := 1
+	if isRoot {
+		npages = 2
+		if t.where == rootInLayer {
+			if _, err := e.pager.Fault(ctx, e.kind, holderLeaf); err != nil {
+				return err
+			}
+		}
+	}
+	s, err := e.newSMO(ctx)
+	if err != nil {
+		return err
+	}
+	defer e.release(s)
+	return e.newPages(ctx, t.hint(), npages, func(pages []allocPage) error {
+		rpe, err := e.take(s, &pages[0])
+		if err != nil {
+			return err
+		}
+		var rootPE *pageEdit
+		if isRoot {
+			if rootPE, err = e.take(s, &pages[1]); err != nil {
+				return err
+			}
+		}
+		var parent *pageEdit
+		if !isRoot {
+			if parent, err = e.lockAt(ctx, s, ps.r); err != nil {
+				return err
+			}
+		}
+		npe, err := e.lockAt(ctx, s, ns.r)
+		if err != nil {
+			return err
+		}
+		n := npe.node()
+		var rspe *pageEdit
+		if n.right != 0 {
+			if rspe, err = e.lockPage(ctx, s, n.right); err != nil {
+				return err
+			}
+			if rn := rspe.node(); rn.left != npe.r.page || int(rn.level) != lvl {
+				return corrupt(e.kind, n.right, "B+tree sibling links inconsistent")
+			}
+		}
+		var holder *pageEdit
+		if isRoot {
+			if holder, err = t.lockLayerHolder(ctx, s, holderLeaf); err != nil {
+				return err
+			}
+		}
+		var extra []uint64
+		if isRoot && holder == nil {
+			extra = []uint64{t.holderMeta()}
+		}
+		meta, err := e.addMeta(ctx, s, pages, extra)
+		if err != nil {
+			return err
+		}
+		if holder == nil && len(meta) > 0 {
+			holder = meta[0]
+		}
+
+		if fits, err := fitsInsert(npe, &n, need); err != nil {
+			return corrupt(e.kind, npe.r.page, err.Error())
+		} else if fits {
+			return errDone
+		}
+		at, err := t.splitPoint(npe, &n)
+		if err != nil {
+			return err
+		}
+		sepKey, sepVal, _, ok := t.imgEntry(&npe.img, &n, at)
+		if !ok {
+			return corrupt(e.kind, npe.r.page, "B+tree entry invalid")
+		}
+		newRight := pages[0].al.Page
+		var sepBuf [maxEditStack]byte
+		sep := t.encodeInner(sepBuf[:0], sepKey, newRight)
+		if !isRoot {
+			pn := parent.node()
+			fits, err := fitsInsert(parent, &pn, len(sep))
+			if err != nil {
+				return corrupt(e.kind, parent.r.page, err.Error())
+			}
+			if !fits {
+				return &parentFull{need: len(sep)}
+			}
+		}
+		kind, err := t.buildSplit(&splitParts{rpe: rpe, npe: npe, rspe: rspe, rootPE: rootPE, parent: parent, holder: holder},
+			&n, at, sepVal, sep, ps.slot, pages)
+		if err != nil {
+			return err
+		}
+		return e.commit(s, t.id, kind)
+	})
+}
+
+// childAt returns the child of internal image entry i (-1: leftmost).
+func (t *Tree) childAt(img *[PageSize]byte, n *node, i int) (uint64, bool) {
+	return t.imgChild(img, n, i)
+}
+
+// merge merges the page of level lvl covering key with a sibling when it is
+// underfull, then continues upward while the parent is left underfull, and
+// shrinks the root when it is an internal page without separator. Merging is
+// maintenance: after optimisticAttempts restarts it gives up silently.
+func (t *Tree) merge(ctx context.Context, key []byte, lvl int) error {
+	for lvl < MaxTreeHeight {
+		var up bool
+		var err error
+		for attempt := 0; ; attempt++ {
+			up, err = t.mergeOnce(ctx, key, lvl)
+			if !errors.Is(err, errRestart) {
+				break
+			}
+			if attempt+1 >= optimisticAttempts {
+				return nil
+			}
+			if err := t.env.backoff(ctx, attempt, pagecache.UnmappedFrame); err != nil {
+				return err
+			}
+		}
+		if err != nil {
+			if errors.Is(err, errDone) {
+				return nil
+			}
+			return err
+		}
+		if !up {
+			return nil
+		}
+		lvl++
+	}
+	return nil
+}
+
+// mergeOnce merges once at level lvl and reports whether the parent should be
+// considered next.
+func (t *Tree) mergeOnce(ctx context.Context, key []byte, lvl int) (bool, error) {
+	e := t.env
+	var p path
+	failed := pagecache.UnmappedFrame
+	err := t.descend(ctx, key, lvl, modeOptimistic, &p, &failed)
+	e.releasePath(&p)
+	if errors.Is(err, errEmpty) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	ns := *p.last()
+	if int(ns.n.level) != lvl {
+		return false, nil
+	}
+	if p.depth == 1 {
+		if lvl > 0 && ns.n.count == 0 {
+			return false, t.shrinkRoot(ctx, &ns, p.holder.page)
+		}
+		return false, nil
+	}
+	ps := p.steps[p.depth-2]
+	pcount := int(ps.n.count)
+	// Choose the adjacent pair (L, R) under the parent; j is R's entry.
+	j := ps.slot + 1
+	if j >= pcount {
+		j = ps.slot
+	}
+	if j < 0 || j >= pcount {
+		return pcount == 0, nil
+	}
+	s, err := e.newSMO(ctx)
+	if err != nil {
+		return false, err
+	}
+	var retired uint64
+	defer func() {
+		e.release(s)
+		if retired != 0 {
+			e.retire(retired)
+		}
+	}()
+	parent, err := e.lockAt(ctx, s, ps.r)
+	if err != nil {
+		return false, err
+	}
+	pn := parent.node()
+	lp, ok1 := t.childAt(&parent.img, &pn, j-1)
+	rp, ok2 := t.childAt(&parent.img, &pn, j)
+	if !ok1 || !ok2 || !e.checkPage(lp) || !e.checkPage(rp) {
+		return false, corrupt(e.kind, parent.r.page, "B+tree internal entry invalid")
+	}
+	lpe, err := e.lockPage(ctx, s, lp)
+	if err != nil {
+		return false, err
+	}
+	rpe, err := e.lockPage(ctx, s, rp)
+	if err != nil {
+		return false, err
+	}
+	ln, rn := lpe.node(), rpe.node()
+	if reason, ok := ln.conforms(t.desc, t.owner, lvl); !ok {
+		return false, corrupt(e.kind, lp, reason)
+	}
+	if reason, ok := rn.conforms(t.desc, t.owner, lvl); !ok {
+		return false, corrupt(e.kind, rp, reason)
+	}
+	if ln.right != rp || rn.left != lp {
+		return false, corrupt(e.kind, lp, "B+tree sibling links inconsistent")
+	}
+	var rrpe *pageEdit
+	if rn.right != 0 {
+		if !e.checkPage(rn.right) {
+			return false, corrupt(e.kind, rp, "B+tree right sibling out of range")
+		}
+		if rrpe, err = e.lockPage(ctx, s, rn.right); err != nil {
+			return false, err
+		}
+	}
+	ul, err1 := used(lpe, &ln)
+	ur, err2 := used(rpe, &rn)
+	if err1 != nil || err2 != nil {
+		return false, corrupt(e.kind, lp, "B+tree entry invalid")
+	}
+	if !underfull(ul) && !underfull(ur) {
+		return false, nil
+	}
+	sepKey, _, _, ok := t.imgEntry(&parent.img, &pn, j)
+	if !ok {
+		return false, corrupt(e.kind, parent.r.page, "B+tree internal entry invalid")
+	}
+	var sepBuf [maxEditStack]byte
+	extra := 0
+	var sep []byte
+	if lvl > 0 {
+		sep = t.encodeInner(sepBuf[:0], sepKey, rn.leftmost)
+		extra = len(sep)
+	}
+	total := int(ln.count) + int(rn.count)
+	if lvl > 0 {
+		total++
+	}
+	if ln.layout == LayoutFixed {
+		if total > bodyBytes/int(ln.entryWidth) {
+			return false, nil
+		}
+	} else if pad8(HeaderBytes+2*total) > PageSize-(ul-2*int(ln.count))-(ur-2*int(rn.count))-extra {
+		return false, nil
+	}
+	// L takes the separator (internal) and every entry of R.
+	if lvl > 0 {
+		cur := lpe.node()
+		if err := insertAt(lpe, &cur, int(cur.count), sep); err != nil {
+			return false, err
+		}
+	}
+	if err := t.appendEntries(lpe, &rpe.img, &rn, 0, int(rn.count)); err != nil {
+		return false, err
+	}
+	if err := lpe.putWord(8*wRight, rn.right); err != nil {
+		return false, err
+	}
+	if err := lpe.rebuild(); err != nil {
+		return false, err
+	}
+	if rrpe != nil {
+		if err := rrpe.putWord(8*wLeft, lp); err != nil {
+			return false, err
+		}
+	}
+	// R is unlinked; zeroed sibling links make a cursor that arrives by a
+	// stale link re-descend.
+	var zero [16]byte
+	if err := rpe.put(8*wRight, zero[:]); err != nil {
+		return false, err
+	}
+	if pn.layout == LayoutFixed {
+		err = parent.fixedDelete(j)
+	} else {
+		err = parent.slotDelete(j)
+	}
+	if err != nil {
+		return false, err
+	}
+	pn2 := parent.node()
+	up, uerr := used(parent, &pn2)
+	if err := e.commit(s, t.id, wal.SMOMerge); err != nil {
+		return false, err
+	}
+	retired = rp
+	return uerr == nil && (underfull(up) || pn2.count == 0), nil
+}
+
+// shrinkRoot replaces a root internal page without separator by its only
+// child (SMO root shrink).
+func (t *Tree) shrinkRoot(ctx context.Context, rs *step, holderLeaf uint64) error {
+	e := t.env
+	s, err := e.newSMO(ctx)
+	if err != nil {
+		return err
+	}
+	var retired uint64
+	defer func() {
+		e.release(s)
+		if retired != 0 {
+			e.retire(retired)
+		}
+	}()
+	rpe, err := e.lockAt(ctx, s, rs.r)
+	if err != nil {
+		return err
+	}
+	rn := rpe.node()
+	if !rn.isRoot() || rn.isLeaf() || rn.count != 0 {
+		return errDone
+	}
+	child := rn.leftmost
+	if !e.checkPage(child) {
+		return corrupt(e.kind, rpe.r.page, "B+tree child page out of range")
+	}
+	cpe, err := e.lockPage(ctx, s, child)
+	if err != nil {
+		return err
+	}
+	cn := cpe.node()
+	if reason, ok := cn.conforms(t.desc, t.owner, int(rn.level)-1); !ok {
+		return corrupt(e.kind, child, reason)
+	}
+	holder, err := t.lockLayerHolder(ctx, s, holderLeaf)
+	if err != nil {
+		return err
+	}
+	if holder == nil {
+		meta, err := e.addMeta(ctx, s, nil, []uint64{t.holderMeta()})
+		if err != nil {
+			return err
+		}
+		holder = meta[0]
+	}
+	if err := cpe.putWord(8*wShape, shapeWord(cn.level, t.desc, nodeFlagRoot)); err != nil {
+		return err
+	}
+	if err := rpe.putWord(8*wShape, shapeWord(rn.level, t.desc, 0)); err != nil {
+		return err
+	}
+	if err := t.setRoot(holder, rpe.r.page, child); err != nil {
+		return err
+	}
+	if err := e.commit(s, t.id, wal.SMORootShrink); err != nil {
+		return err
+	}
+	retired = rpe.r.page
+	return nil
+}
+
+// splitParts are the latched pages of one split.
+type splitParts struct {
+	rpe, npe, rspe, rootPE, parent, holder *pageEdit
+}
+
+// buildSplit applies a split of node n at entry at to the latched pages of sp:
+// the new right sibling takes the upper half, the node keeps the lower half,
+// sibling links are relinked, and the separator goes to the parent or to a
+// new root. It returns the SMO kind.
+func (t *Tree) buildSplit(sp *splitParts, n *node, at int, sepVal, sep []byte, slot int, pages []allocPage) (wal.SMOKind, error) {
+	rpe, npe, rspe, rootPE, parent, holder := sp.rpe, sp.npe, sp.rspe, sp.rootPE, sp.parent, sp.holder
+	isRoot := rootPE != nil
+	var err error
+	newRight := pages[0].al.Page
+	// New right sibling: the upper half (for an internal page, the
+	// separator's child becomes its leftmost child).
+	leftmost, first := uint64(0), at
+	if n.level > 0 {
+		leftmost, first = le.Uint64(sepVal), at+1
+	}
+	if err := rpe.initPage(n.level, t.desc, t.owner, npe.r.page, n.right, leftmost, 0); err != nil {
+		return 0, err
+	}
+	if err := t.appendEntries(rpe, &npe.img, n, first, int(n.count)); err != nil {
+		return 0, err
+	}
+	if err := rpe.rebuild(); err != nil {
+		return 0, err
+	}
+	// The node keeps the lower half.
+	if n.layout == LayoutFixed {
+		err = npe.fixedTruncate(at)
+	} else {
+		err = npe.slotTruncate(at)
+	}
+	if err != nil {
+		return 0, err
+	}
+	if err := npe.putWord(8*wRight, newRight); err != nil {
+		return 0, err
+	}
+	if rspe != nil {
+		if err := rspe.putWord(8*wLeft, newRight); err != nil {
+			return 0, err
+		}
+	}
+	kind := wal.SMOSplit
+	if isRoot {
+		kind = wal.SMORootGrow
+		if err := npe.putWord(8*wShape, shapeWord(n.level, t.desc, 0)); err != nil {
+			return 0, err
+		}
+		newRoot := pages[1].al.Page
+		if err := rootPE.initPage(n.level+1, t.desc, t.owner, 0, 0, npe.r.page, nodeFlagRoot); err != nil {
+			return 0, err
+		}
+		rn := rootPE.node()
+		if err := insertAt(rootPE, &rn, 0, sep); err != nil {
+			return 0, err
+		}
+		if err := rootPE.rebuild(); err != nil {
+			return 0, err
+		}
+		if err := t.setRoot(holder, npe.r.page, newRoot); err != nil {
+			return 0, err
+		}
+	} else {
+		pn := parent.node()
+		if err := insertAt(parent, &pn, slot+1, sep); err != nil {
+			return 0, err
+		}
+	}
+	return kind, nil
+}
