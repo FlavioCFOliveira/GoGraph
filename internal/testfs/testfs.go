@@ -248,6 +248,68 @@ func (ff *FaultFile) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// WriteAt implements io.WriterAt, so a FaultFile also satisfies
+// store/pagefile.File. It honours Faults.ReturnENOSPC and
+// Faults.FailWritesAfterBytes exactly as [FaultFile.Write] does (a write that
+// crosses the budget transfers the bytes that fit and returns
+// ErrPartialWrite, modelling a torn page write) and leaves the sequential
+// offset unchanged.
+//
+// LIMITATION (#1809): the sync-fault discard model is suffix-only, so a
+// firing sync fault does not revert a WriteAt that overwrote bytes inside the
+// already-synced prefix. Tests of in-place page overwrites that need lost
+// dirty pages use the simulated disk (internal/sim) instead.
+func (ff *FaultFile) WriteAt(p []byte, off int64) (int, error) {
+	ff.mu.Lock()
+	defer ff.mu.Unlock()
+
+	if ff.faults.ReturnENOSPC {
+		return 0, &os.PathError{Op: "write", Path: ff.f.Name(), Err: syscall.ENOSPC}
+	}
+
+	if ff.faults.FailWritesAfterBytes > 0 {
+		remaining := ff.faults.FailWritesAfterBytes - ff.written
+		if remaining <= 0 {
+			return 0, ErrPartialWrite
+		}
+		if int64(len(p)) > remaining {
+			n, err := ff.f.WriteAt(p[:remaining], off)
+			ff.written += int64(n)
+			if err != nil {
+				return n, err
+			}
+			return n, ErrPartialWrite
+		}
+	}
+
+	n, err := ff.f.WriteAt(p, off)
+	ff.written += int64(n)
+	return n, err
+}
+
+// ReadAt implements io.ReaderAt. It honours Faults.CorruptOnRead with the
+// read's own offset (inverting p[0] when the callback returns true) and
+// leaves the sequential offset unchanged.
+func (ff *FaultFile) ReadAt(p []byte, off int64) (int, error) {
+	ff.mu.Lock()
+	defer ff.mu.Unlock()
+
+	n, err := ff.f.ReadAt(p, off)
+	if n > 0 && ff.faults.CorruptOnRead != nil {
+		if ff.faults.CorruptOnRead(off, int64(n)) {
+			p[0] ^= 0xFF
+		}
+	}
+	return n, err
+}
+
+// Stat returns the underlying file's metadata.
+func (ff *FaultFile) Stat() (os.FileInfo, error) {
+	ff.mu.Lock()
+	defer ff.mu.Unlock()
+	return ff.f.Stat()
+}
+
 // Seek implements io.Seeker and keeps the internal offset in sync.
 func (ff *FaultFile) Seek(offset int64, whence int) (int64, error) {
 	ff.mu.Lock()

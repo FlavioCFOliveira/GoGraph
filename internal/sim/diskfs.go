@@ -8,11 +8,13 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/snaprestore"
 	"github.com/FlavioCFOliveira/GoGraph/store/csrfile"
+	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/snapshot"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
@@ -165,6 +167,113 @@ func (s simWALFS) ParentDirSync(childPath string) error { return s.disk.ParentDi
 func (s simWALFS) ReadDir(dir string) ([]string, error) { return simReadDirNames(s.disk, dir) }
 
 func (s simWALFS) MkdirAll(dir string) error { return s.disk.MkdirAll(dir, 0) }
+
+// SimPageFS adapts a [SimDisk] to the store/pagefile data-file seam
+// ([pagefile.FS]), so the paged engine's data files — creation, positional
+// page I/O, fsync, renames and directory fsyncs — live on the simulated disk
+// and observe its crashes and faults. Files it opens are [*SimPageFile]. Every
+// [pagefile.IOMode] is validated and then treated as buffered: the simulated
+// disk has no OS page cache to bypass.
+//
+// Concurrency: safe for concurrent use; every operation serialises on the
+// disk's own lock.
+//
+//nolint:revive // "Sim" prefix is intentional (see SimDisk).
+type SimPageFS struct{ disk *SimDisk }
+
+var _ pagefile.FS = SimPageFS{}
+
+// PageFS returns the store/pagefile seam over d.
+func (d *SimDisk) PageFS() SimPageFS { return SimPageFS{disk: d} }
+
+// OpenFile opens path on the simulated disk with flag; mode must be valid.
+func (s SimPageFS) OpenFile(path string, flag int, mode pagefile.IOMode) (pagefile.File, error) {
+	if !mode.Valid() {
+		return nil, fmt.Errorf("sim: open %q: invalid I/O mode %d", path, uint8(mode))
+	}
+	h, err := s.disk.OpenFile(path, flag)
+	if err != nil {
+		return nil, err
+	}
+	return &SimPageFile{h: h}, nil
+}
+
+// Remove deletes path.
+func (s SimPageFS) Remove(path string) error { return s.disk.Remove(path) }
+
+// Rename moves oldPath onto newPath; the new name is durable only after a
+// SyncDir of its parent.
+func (s SimPageFS) Rename(oldPath, newPath string) error { return s.disk.Rename(oldPath, newPath) }
+
+// SyncDir makes the entries of dir durable ([SimDisk.DirSync]).
+func (s SimPageFS) SyncDir(dir string) error { return s.disk.DirSync(dir) }
+
+// MkdirAll creates dir and any missing parent.
+func (s SimPageFS) MkdirAll(dir string) error { return s.disk.MkdirAll(dir, 0) }
+
+// SimPageFile is a data file opened by [SimPageFS]. It implements
+// [pagefile.File] over a [SimFileHandle], whose I/O is sequential: ReadAt and
+// WriteAt seek and then read or write under a per-file mutex, so the pair is
+// atomic with respect to other positional calls on the same file.
+//
+// Concurrency: ReadAt and WriteAt are safe for concurrent use (serialised by
+// the mutex); Sync, Truncate and Stat take the disk lock and do not use the
+// handle's position, so they run without the mutex — a gated Sync therefore
+// never blocks page reads. Close must not race any other call.
+//
+//nolint:revive // "Sim" prefix is intentional (see SimDisk).
+type SimPageFile struct {
+	h  *SimFileHandle
+	mu sync.Mutex
+}
+
+// ReadAt reads len(p) bytes at off. A read that reaches end of file returns
+// the bytes read and io.EOF, as io.ReaderAt requires.
+func (f *SimPageFile) ReadAt(p []byte, off int64) (int, error) {
+	if off < 0 {
+		return 0, errors.New("sim: negative read offset")
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, err := f.h.Seek(off, io.SeekStart); err != nil {
+		return 0, err
+	}
+	n := 0
+	for n < len(p) {
+		m, err := f.h.Read(p[n:])
+		n += m
+		if err != nil {
+			return n, err
+		}
+	}
+	return n, nil
+}
+
+// WriteAt writes p at off, growing the file as needed. Short writes (disk
+// full) return the bytes written and the error, as io.WriterAt requires.
+func (f *SimPageFile) WriteAt(p []byte, off int64) (int, error) {
+	if off < 0 {
+		return 0, errors.New("sim: negative write offset")
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, err := f.h.Seek(off, io.SeekStart); err != nil {
+		return 0, err
+	}
+	return f.h.Write(p)
+}
+
+// Sync fsyncs the file; its error is returned unchanged.
+func (f *SimPageFile) Sync() error { return f.h.Sync() }
+
+// Truncate resizes the file to size bytes.
+func (f *SimPageFile) Truncate(size int64) error { return f.h.Truncate(size) }
+
+// Stat reports the file's current size.
+func (f *SimPageFile) Stat() (fs.FileInfo, error) { return f.h.Stat() }
+
+// Close releases the handle.
+func (f *SimPageFile) Close() error { return f.h.Close() }
 
 // simCheckpointBackend adapts a [SimDisk] to the store/checkpoint snapshot
 // backend seam, routing the snapshot write and the manifest read-back through
