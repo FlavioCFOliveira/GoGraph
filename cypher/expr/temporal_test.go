@@ -229,24 +229,24 @@ func TestEvalArith_TemporalDispatch(t *testing.T) {
 	d := NewDate(2020, 1, 1)
 	dur := NewDuration(0, 0, 0, 0)
 	dur.Days = 5
-	got, _ := evalTemporalArith("+", d, dur)
+	got, _, _ := evalTemporalArith("+", d, dur)
 	if dv, ok := got.(DateValue); !ok || dv != NewDate(2020, 1, 6) {
 		t.Errorf("Date + Duration: got %v", got)
 	}
 	// Duration + Duration.
 	a := NewDuration(1, 2, 3, 0)
 	b := NewDuration(4, 5, 6, 0)
-	if got, ok := evalTemporalArith("+", a, b); !ok || got.(DurationValue).Months != 5 {
+	if got, ok, _ := evalTemporalArith("+", a, b); !ok || got.(DurationValue).Months != 5 {
 		t.Errorf("Duration + Duration: %v", got)
 	}
 	// Duration * scalar.
-	if got, ok := evalTemporalArith("*", a, IntegerValue(2)); !ok || got.(DurationValue).Months != 2 {
+	if got, ok, _ := evalTemporalArith("*", a, IntegerValue(2)); !ok || got.(DurationValue).Months != 2 {
 		t.Errorf("Duration * Integer: %v", got)
 	}
 	// Date - Date → Duration.
 	a2 := NewDate(2020, 1, 10)
 	b2 := NewDate(2020, 1, 1)
-	if got, ok := evalTemporalArith("-", a2, b2); !ok || got.(DurationValue).Days != 9 {
+	if got, ok, _ := evalTemporalArith("-", a2, b2); !ok || got.(DurationValue).Days != 9 {
 		t.Errorf("Date - Date: %v", got)
 	}
 }

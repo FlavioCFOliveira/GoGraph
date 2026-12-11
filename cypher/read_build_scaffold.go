@@ -170,6 +170,9 @@ func (sc *readBuildScaffold) evaluators() *readEvaluators {
 	ev.patEval.adjacencyCountsDisabled = disabled
 	ev.subEval.bind(sc.params, &sc.bopts)
 	ev.patEval.bind(sc.params, &ev.subEval)
+	// A pinned read-only statement observes one state throughout, so a pattern
+	// predicate's verdict may be reused across its rows (rmp #3344).
+	ev.patEval.memoVerdicts = sc.bopts.pinnedRead
 	sc.evals = ev
 	return ev
 }

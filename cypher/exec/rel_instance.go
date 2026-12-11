@@ -23,13 +23,32 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
+// relSlotTypeReader is the optional mutator capability that reads the types of
+// a relationship without a by-handle type record from its own slot (rmp #3356).
+// Both engine mutator adapters implement it.
+type relSlotTypeReader interface {
+	// EdgeSlotTypesByHandle returns the types the slot of (src, dst) carrying
+	// handle holds through its label column and the pair's overflow list, and
+	// whether a slot of the pair carries handle. The caller has found no
+	// by-handle type record for handle.
+	EdgeSlotTypesByHandle(src, dst string, handle uint64) ([]string, bool)
+}
+
 // relInstanceLabels returns the relationship type(s) of the instance handle
-// stored as (src, dst). It reads the instance's own by-handle type record and
-// falls back to the per-pair label union only when the instance has none.
+// stored as (src, dst). It reads the instance's own by-handle type record, else
+// its own slot's column type and the pair's overflow (a relationship created
+// through the Go API has no record), and falls back to the per-pair label union
+// only when no slot of the pair carries handle. Reading the union for a
+// recordless instance reported a parallel sibling's type (rmp #3356).
 func relInstanceLabels(mut GraphMutator, src, dst string, handle uint64) []string {
 	if handle != 0 {
 		if labels := mut.EdgeLabelsByHandle(src, dst, handle); len(labels) > 0 {
 			return labels
+		}
+		if r, ok := mut.(relSlotTypeReader); ok {
+			if labels, found := r.EdgeSlotTypesByHandle(src, dst, handle); found {
+				return labels
+			}
 		}
 	}
 	return mut.EdgeLabels(src, dst)
@@ -155,15 +174,8 @@ func removeBoundRelationship(mut GraphMutator, srcKey, dstKey string, handle uin
 		// The rule of relInstanceProps: relStoredOrder found the slot, so the
 		// instance's own cells are its properties, even when there are none.
 		raw := mut.EdgePropertiesByHandle(st, en, handle)
-		var labels []string
 		if wantType {
-			labels = mut.EdgeLabelsByHandle(st, en, handle)
-		}
-		if wantType {
-			if len(labels) == 0 {
-				labels = mut.EdgeLabels(st, en)
-			}
-			if len(labels) > 0 {
+			if labels := relInstanceLabels(mut, st, en, handle); len(labels) > 0 {
 				relType = labels[0]
 			}
 		}

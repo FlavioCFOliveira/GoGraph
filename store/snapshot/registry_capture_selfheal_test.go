@@ -37,12 +37,12 @@ func TestSnapshotRegistryCapture_LabelSelfHeals(t *testing.T) {
 		t.Fatalf("SetNodeLabel: %v", err)
 	}
 
-	if _, err := collectNodeLabelRecords(g, nil, stale); err == nil {
+	if _, err := collectNodeLabelRecords(g, nil, stale, nil); err == nil {
 		t.Fatal("collectNodeLabelRecords with a stale registry snapshot must detect the missing name and error")
 	}
 
 	fresh := snapshotRegistry(g.Registry())
-	if _, err := collectNodeLabelRecords(g, nil, fresh); err != nil {
+	if _, err := collectNodeLabelRecords(g, nil, fresh, nil); err != nil {
 		t.Fatalf("collectNodeLabelRecords after re-capture must succeed (self-heal), got %v", err)
 	}
 }
@@ -63,12 +63,12 @@ func TestSnapshotRegistryCapture_PropertyKeySelfHeals(t *testing.T) {
 	}
 
 	discard := func(*NodePropertyEntry) error { return nil }
-	if err := streamNodePropertyRecords(g, nil, stale, &propValueArena{}, discard); err == nil {
+	if err := streamNodePropertyRecords(g, nil, stale, &propValueArena{}, nil, discard); err == nil {
 		t.Fatal("streamNodePropertyRecords with a stale key snapshot must detect the missing key and error")
 	}
 
 	fresh := snapshotPropertyKeys(g.PropertyKeys())
-	if err := streamNodePropertyRecords(g, nil, fresh, &propValueArena{}, discard); err != nil {
+	if err := streamNodePropertyRecords(g, nil, fresh, &propValueArena{}, nil, discard); err != nil {
 		t.Fatalf("streamNodePropertyRecords after re-capture must succeed (self-heal), got %v", err)
 	}
 }

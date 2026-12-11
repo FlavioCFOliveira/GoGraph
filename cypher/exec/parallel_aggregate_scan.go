@@ -518,6 +518,12 @@ func (op *ParallelAggregateScan) runWorker(ctx context.Context, workCh <-chan ag
 	defer st.finish()
 	var byteB byteBudget
 	byteB.set(op.maxBytes, op.estimateRow)
+	// One statement memory account per worker (rmp #3378). It is returned when
+	// the worker finishes, so the partial tables the merge still reads are not
+	// counted again there: the bound covers the accumulation peak, and the merge
+	// counts only the groups it creates.
+	byteB.begin(ctx, op.groupEntryBytes())
+	defer byteB.end()
 
 	for m := range workCh {
 		if err := ctx.Err(); err != nil {
@@ -542,6 +548,8 @@ func (op *ParallelAggregateScan) runMorselsInline(ctx context.Context, morsels [
 	defer st.finish()
 	var byteB byteBudget
 	byteB.set(op.maxBytes, op.estimateRow)
+	byteB.begin(ctx, op.groupEntryBytes())
+	defer byteB.end()
 
 	for _, m := range morsels {
 		if err := ctx.Err(); err != nil {
@@ -552,6 +560,12 @@ func (op *ParallelAggregateScan) runMorselsInline(ctx context.Context, morsels [
 		}
 	}
 	return st, nil
+}
+
+// groupEntryBytes is the heap one new group costs beyond its key values, charged
+// to the statement memory tracker (rmp #3378).
+func (op *ParallelAggregateScan) groupEntryBytes() int64 {
+	return memAggGroupBase + memAggPerAggregator*int64(len(op.reducers))
 }
 
 // newWorkerState allocates a fresh per-worker partial: the global accumulator slice
@@ -786,7 +800,7 @@ func (op *ParallelAggregateScan) stepGroup(st *workerState, byteB *byteBudget, r
 		return ErrAggMemoryExceeded
 	}
 	if byteB.charge(keyVals) {
-		return ErrAggMemoryExceeded
+		return byteB.fail(ErrAggMemoryExceeded)
 	}
 	g := &aggGroup{keyVals: keyVals, accs: make([]reducerAcc, len(op.reducers)), firstPos: idx}
 	op.stepAccs(g.accs, row, idx)
@@ -932,6 +946,8 @@ func (op *ParallelAggregateScan) combine() ([]Row, error) {
 	var mergedGroups int
 	var byteB byteBudget
 	byteB.set(op.maxBytes, op.estimateRow)
+	byteB.begin(op.ctx, op.groupEntryBytes())
+	defer byteB.end()
 
 	for _, st := range op.states {
 		if st == nil {
@@ -945,7 +961,7 @@ func (op *ParallelAggregateScan) combine() ([]Row, error) {
 						return nil, ErrAggMemoryExceeded
 					}
 					if byteB.charge(wg.keyVals) {
-						return nil, ErrAggMemoryExceeded
+						return nil, byteB.fail(ErrAggMemoryExceeded)
 					}
 					dst = &aggGroup{keyVals: wg.keyVals, accs: make([]reducerAcc, len(op.reducers)), firstPos: wg.firstPos}
 					merged[h] = append(merged[h], dst)

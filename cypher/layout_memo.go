@@ -53,13 +53,78 @@ type layoutMemo struct {
 	// [bindProgram.reusableFor] proves the execution would resolve the same one.
 	programs sync.Map
 
-	entries     atomic.Int64
-	progEntries atomic.Int64
+	// fusion holds each projection body's fusion decision (rmp #3329): layout key
+	// -> *fusionUnionEntry. See [buildOpts.fusionUnion].
+	fusion sync.Map
 
-	// hits and misses let a test prove the memo is consulted; progHits and
-	// progMisses do the same for programs.
+	entries       atomic.Int64
+	progEntries   atomic.Int64
+	fusionEntries atomic.Int64
+	// counting enables the five counters below. They exist only so a test can
+	// prove the memo is consulted, so production never writes them: a shared
+	// atomic add on every execution of a cached plan is a cross-core cache-line
+	// write (rmp #3363). Set from [Engine.countMemoHitsForTest] before the entry
+	// is published, never written after.
+	counting bool
+	// fusionHits counts the fusion decisions answered from the memo.
+	fusionHits atomic.Int64
+	// hits and misses count the layout lookups the memo answered and those it
+	// did not; progHits and progMisses do the same for programs.
 	hits, misses         atomic.Int64
 	progHits, progMisses atomic.Int64
+
+	// bindPlanHint is the most [rowBindPlan]s one execution of the entry has made,
+	// at most [bindPlanHintMax] (rmp #3345). A build reads it once and carves its
+	// plans from one slab of that size instead of allocating each; see
+	// [buildOpts.allocBindPlan]. It only sizes an allocation: a build that makes
+	// more plans allocates the rest one by one.
+	bindPlanHint atomic.Int32
+
+	// dupKeys holds the schema key of an Expand's source-duplicate slot per source
+	// variable (rmp #3345): FromVar -> FromVar+"__dup", so an execution does not
+	// concatenate it again. dupEntries bounds it at [layoutMemoMaxEntries].
+	dupKeys    sync.Map
+	dupEntries atomic.Int64
+}
+
+// bindPlanHintMax bounds [layoutMemo.bindPlanHint], and with it the slab one
+// build allocates up front.
+const bindPlanHintMax = 64
+
+// noteBindPlans raises the entry's bind-plan hint to n, clamped to
+// [bindPlanHintMax]. A nil memo is a no-op.
+func (lm *layoutMemo) noteBindPlans(n int) {
+	if lm == nil || n <= 0 {
+		return
+	}
+	n = min(n, bindPlanHintMax)
+	for {
+		cur := lm.bindPlanHint.Load()
+		if int(cur) >= n || lm.bindPlanHint.CompareAndSwap(cur, int32(n)) {
+			return
+		}
+	}
+}
+
+// dupKey returns fromVar+"__dup", the schema key of an Expand's source-duplicate
+// slot, from the memo when an earlier execution made it. A nil memo, or a full
+// one, concatenates afresh.
+func (lm *layoutMemo) dupKey(fromVar string) string {
+	if lm == nil {
+		return fromVar + "__dup"
+	}
+	if v, ok := lm.dupKeys.Load(fromVar); ok {
+		//nolint:forcetypeassert // dupKeys is unexported and only ever stores string
+		return v.(string)
+	}
+	k := fromVar + "__dup"
+	if lm.dupEntries.Load() >= layoutMemoMaxEntries {
+		return k
+	}
+	if _, loaded := lm.dupKeys.LoadOrStore(fromVar, k); !loaded {
+		lm.dupEntries.Add(1)
+	}
+	return k
 }
 
 // program returns the program stored for key, or nil.
@@ -95,13 +160,19 @@ func (lm *layoutMemo) rowSchemaAt(m *sync.Map, key any, schema map[string]int) r
 		//nolint:forcetypeassert // the layout memo is unexported and only ever stores *rowSchema
 		rs := v.(*rowSchema)
 		if sameLayout(rs.cols, schema) {
-			lm.hits.Add(1)
+			if lm.counting {
+				lm.hits.Add(1)
+			}
 			return *rs
 		}
-		lm.misses.Add(1)
+		if lm.counting {
+			lm.misses.Add(1)
+		}
 		return newRowSchema(copySchema(schema))
 	}
-	lm.misses.Add(1)
+	if lm.counting {
+		lm.misses.Add(1)
+	}
 	rs := newRowSchema(copySchema(schema))
 	if lm.entries.Load() >= layoutMemoMaxEntries {
 		return rs

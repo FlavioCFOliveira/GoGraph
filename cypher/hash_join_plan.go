@@ -47,6 +47,7 @@ package cypher
 
 import (
 	"context"
+	"slices"
 	"sync/atomic"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
@@ -218,8 +219,9 @@ func tryBuildHashJoin(
 	innerKeyExpr := key.innerKey
 	outerKeyExpr := key.outerKey
 
-	buildKeyPlan := newRowBindPlan(buildKeySchema, bopts, g, nil)
-	probeKeyPlan := newRowBindPlan(probeKeySchema, bopts, g, nil)
+	// Only the names each key can read, each whole (rmp #3326, [nodeRefsUse]).
+	buildKeyPlan := newRefsRowBindPlan(nil, buildKeySchema, bopts, g, nodeRefsUseFor(bopts, innerKeyExpr))
+	probeKeyPlan := newRefsRowBindPlan(nil, probeKeySchema, bopts, g, nodeRefsUseFor(bopts, outerKeyExpr))
 
 	buildFn := func(row exec.Row) (expr.Value, error) {
 		rc := buildRowCtx(row, buildKeyPlan)
@@ -491,6 +493,12 @@ func shiftApplyMetaColumns(
 			continue
 		}
 		info.leadingCol += outerWidth
+		// Copy before the shift: the entry's steps share their backing array
+		// with every scope snapshot ([buildOpts.snapshotScopeFacts],
+		// [snapshotBuildState]) and projection closure taken while the arm was
+		// built, and none of them may observe the rebase (rmp #3350, as for
+		// pathVarMeta in #3311).
+		info.steps = slices.Clone(info.steps)
 		for i := range info.steps {
 			info.steps[i].srcCol += outerWidth
 			info.steps[i].edgeCol += outerWidth
@@ -503,6 +511,24 @@ func shiftApplyMetaColumns(
 			continue
 		}
 		info.listCol += outerWidth
+		// The reconstruction ([buildPathValueFromVLEMeta]) reads the
+		// per-segment list columns and the leading-hop triplets, not the
+		// legacy listCol, so every one of them is shifted too: leaving them
+		// inner-relative made a named variable-length path bound in a plain
+		// Apply arm (`WITH 1 AS one MATCH p = (a)-[*2]-(b)`) decode the wrong
+		// column and come back as the raw hop list (rmp #3311). Both slices are
+		// copied before the shift so no snapshot sharing their backing array
+		// observes it.
+		info.segments = slices.Clone(info.segments)
+		for i := range info.segments {
+			info.segments[i].listCol += outerWidth
+		}
+		info.leadingSteps = slices.Clone(info.leadingSteps)
+		for i := range info.leadingSteps {
+			info.leadingSteps[i].srcCol += outerWidth
+			info.leadingSteps[i].edgeCol += outerWidth
+			info.leadingSteps[i].dstCol += outerWidth
+		}
 		bopts.pathVarMeta[name] = info
 	}
 	for name, info := range bopts.vleRelMeta {

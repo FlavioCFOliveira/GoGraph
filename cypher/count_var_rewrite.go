@@ -366,9 +366,12 @@ type countVarRewriteMemo struct {
 	// hits and misses exist so a test can prove the memo is CONSULTED rather than
 	// merely present. A memo that is populated and never read is invisible to a
 	// result-identical differential test, which is the only other check this
-	// rewrite has.
-	hits   atomic.Int64
-	misses atomic.Int64
+	// rewrite has. They count only when counting is set, so production never
+	// writes them (rmp #3363); counting is set from [Engine.countMemoHitsForTest]
+	// before the entry is published, never written after.
+	counting bool
+	hits     atomic.Int64
+	misses   atomic.Int64
 }
 
 // countVarRewriteMemoMaxEntries is the ceiling on entries in one
@@ -387,11 +390,15 @@ func (m *countVarRewriteMemo) get(p *ir.EagerAggregation) *ir.EagerAggregation {
 		return nil
 	}
 	if v, ok := m.m.Load(p); ok {
-		m.hits.Add(1)
+		if m.counting {
+			m.hits.Add(1)
+		}
 		//nolint:forcetypeassert // the memo map is unexported and only ever stores *ir.EagerAggregation
 		return v.(*ir.EagerAggregation)
 	}
-	m.misses.Add(1)
+	if m.counting {
+		m.misses.Add(1)
+	}
 	out := rewriteCountVarToCountStar(p)
 	if m.entries.Load() >= countVarRewriteMemoMaxEntries {
 		return out

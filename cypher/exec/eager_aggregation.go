@@ -186,7 +186,7 @@ func (op *EagerAggregation) Init(ctx context.Context) error {
 	op.kernels = nil
 	op.emitIdx = 0
 	op.scratch = nil
-	op.budget.reset()
+	op.budget.begin(ctx, memAggGroupBase+memAggPerAggregator*int64(len(op.aggFactories)))
 	return op.child.Init(ctx)
 }
 
@@ -257,6 +257,7 @@ func (op *EagerAggregation) Close() error {
 	op.chunkKeyVals = nil
 	op.kernels = nil
 	op.scratch = nil
+	op.budget.end()
 	return op.child.Close()
 }
 
@@ -359,12 +360,13 @@ func (op *EagerAggregation) getOrCreate(row Row) (*groupEntry, error) {
 		return nil, ErrAggMemoryExceeded
 	}
 	if op.budget.charge(keyVals) {
-		return nil, ErrAggMemoryExceeded
+		return nil, op.budget.fail(ErrAggMemoryExceeded)
 	}
 
 	aggs := make([]funcs.Aggregator, len(op.aggFactories))
 	for i, factory := range op.aggFactories {
 		aggs[i] = factory()
+		op.budget.bindAggregator(aggs[i])
 	}
 
 	entry := &groupEntry{keyVals: keyVals, aggs: aggs}
@@ -406,7 +408,7 @@ func (op *EagerAggregation) consumeChunk() error {
 	metrics.IncCounter(metricColumnarAggEngage, 1)
 	op.chunkBuckets = make(map[uint64][]int)
 	op.chunkKeyVals = make([][]expr.Value, 0, 64)
-	op.kernels = buildAggKernels(op.aggFactories)
+	op.kernels = buildAggKernels(op.aggFactories, &op.budget)
 	if op.scratch == nil {
 		op.scratch = op.chunkChild.NewOutputChunk(DefaultChunkCapacity)
 	}
@@ -504,7 +506,7 @@ func (op *EagerAggregation) groupIDChunk(src *Chunk, row int) (int, error) {
 		}
 	}
 	if op.budget.charge(keyVals) {
-		return 0, ErrAggMemoryExceeded
+		return 0, op.budget.fail(ErrAggMemoryExceeded)
 	}
 
 	gid := len(op.chunkKeyVals)

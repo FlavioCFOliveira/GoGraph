@@ -1070,105 +1070,105 @@ func TestEvalTemporalArith_AllPaths(t *testing.T) {
 	d := NewDuration(0, 0, 60, 0)
 
 	// Duration - Duration.
-	if got, ok := evalTemporalArith("-", d, d); !ok || got.(DurationValue).Seconds != 0 {
+	if got, ok, _ := evalTemporalArith("-", d, d); !ok || got.(DurationValue).Seconds != 0 {
 		t.Errorf("Dur - Dur: %v ok=%v", got, ok)
 	}
 	// Duration * float.
-	if got, ok := evalTemporalArith("*", d, FloatValue(0.5)); !ok || got.(DurationValue).Seconds != 30 {
+	if got, ok, _ := evalTemporalArith("*", d, FloatValue(0.5)); !ok || got.(DurationValue).Seconds != 30 {
 		t.Errorf("Dur*float: %v ok=%v", got, ok)
 	}
 	// Duration / int.
-	if got, ok := evalTemporalArith("/", d, IntegerValue(2)); !ok || got.(DurationValue).Seconds != 30 {
+	if got, ok, _ := evalTemporalArith("/", d, IntegerValue(2)); !ok || got.(DurationValue).Seconds != 30 {
 		t.Errorf("Dur/int: %v ok=%v", got, ok)
 	}
 	// Duration / float.
-	if got, ok := evalTemporalArith("/", d, FloatValue(2.0)); !ok || got.(DurationValue).Seconds != 30 {
+	if got, ok, _ := evalTemporalArith("/", d, FloatValue(2.0)); !ok || got.(DurationValue).Seconds != 30 {
 		t.Errorf("Dur/float: %v ok=%v", got, ok)
 	}
 	// scalar * Duration (Integer).
-	if got, ok := evalTemporalArith("*", IntegerValue(2), d); !ok || got.(DurationValue).Seconds != 120 {
+	if got, ok, _ := evalTemporalArith("*", IntegerValue(2), d); !ok || got.(DurationValue).Seconds != 120 {
 		t.Errorf("Int*Dur: %v ok=%v", got, ok)
 	}
 	// scalar * Duration (Float).
-	if got, ok := evalTemporalArith("*", FloatValue(2.0), d); !ok || got.(DurationValue).Seconds != 120 {
+	if got, ok, _ := evalTemporalArith("*", FloatValue(2.0), d); !ok || got.(DurationValue).Seconds != 120 {
 		t.Errorf("Float*Dur: %v ok=%v", got, ok)
 	}
 
 	// LocalDateTime + Duration.
 	ld := NewLocalDateTime(2020, 1, 1, 0, 0, 0, 0)
-	if got, ok := evalTemporalArith("+", ld, d); !ok {
+	if got, ok, _ := evalTemporalArith("+", ld, d); !ok {
 		t.Errorf("LDT+Dur: %v ok=%v", got, ok)
 	} else if got.(LocalDateTimeValue).T.Minute() != 1 {
 		t.Errorf("LDT+Dur minute=%d", got.(LocalDateTimeValue).T.Minute())
 	}
 	// LocalDateTime - Duration.
-	if _, ok := evalTemporalArith("-", ld, d); !ok {
+	if _, ok, _ := evalTemporalArith("-", ld, d); !ok {
 		t.Errorf("LDT-Dur ok=false")
 	}
 	// DateTime + Duration, DateTime - Duration.
 	loc := time.FixedZone("+02:00", 2*3600)
 	dt := DateTimeValue{T: time.Date(2020, 1, 1, 0, 0, 0, 0, loc)}
-	if _, ok := evalTemporalArith("+", dt, d); !ok {
+	if _, ok, _ := evalTemporalArith("+", dt, d); !ok {
 		t.Errorf("DT+Dur ok=false")
 	}
-	if _, ok := evalTemporalArith("-", dt, d); !ok {
+	if _, ok, _ := evalTemporalArith("-", dt, d); !ok {
 		t.Errorf("DT-Dur ok=false")
 	}
 	// LocalTime + Duration, LocalTime - Duration.
 	lt := NewLocalTime(13, 0, 0, 0)
-	if _, ok := evalTemporalArith("+", lt, d); !ok {
+	if _, ok, _ := evalTemporalArith("+", lt, d); !ok {
 		t.Errorf("LT+Dur ok=false")
 	}
-	if _, ok := evalTemporalArith("-", lt, d); !ok {
+	if _, ok, _ := evalTemporalArith("-", lt, d); !ok {
 		t.Errorf("LT-Dur ok=false")
 	}
 	// Time + Duration, Time - Duration.
 	tv := NewTime(13, 0, 0, 0, 3600)
-	if _, ok := evalTemporalArith("+", tv, d); !ok {
+	if _, ok, _ := evalTemporalArith("+", tv, d); !ok {
 		t.Errorf("T+Dur ok=false")
 	}
-	if _, ok := evalTemporalArith("-", tv, d); !ok {
+	if _, ok, _ := evalTemporalArith("-", tv, d); !ok {
 		t.Errorf("T-Dur ok=false")
 	}
 
 	// Duration + Temporal (commutative; only +).
-	if _, ok := evalTemporalArith("+", d, NewDate(2020, 1, 1)); !ok {
+	if _, ok, _ := evalTemporalArith("+", d, NewDate(2020, 1, 1)); !ok {
 		t.Errorf("Dur+Date ok=false")
 	}
-	if _, ok := evalTemporalArith("+", d, ld); !ok {
+	if _, ok, _ := evalTemporalArith("+", d, ld); !ok {
 		t.Errorf("Dur+LDT ok=false")
 	}
-	if _, ok := evalTemporalArith("+", d, dt); !ok {
+	if _, ok, _ := evalTemporalArith("+", d, dt); !ok {
 		t.Errorf("Dur+DT ok=false")
 	}
-	if _, ok := evalTemporalArith("+", d, lt); !ok {
+	if _, ok, _ := evalTemporalArith("+", d, lt); !ok {
 		t.Errorf("Dur+LT ok=false")
 	}
-	if _, ok := evalTemporalArith("+", d, tv); !ok {
+	if _, ok, _ := evalTemporalArith("+", d, tv); !ok {
 		t.Errorf("Dur+Time ok=false")
 	}
 
 	// Temporal - Temporal → Duration.
-	if _, ok := evalTemporalArith("-", ld, ld); !ok {
+	if _, ok, _ := evalTemporalArith("-", ld, ld); !ok {
 		t.Errorf("LDT-LDT ok=false")
 	}
-	if _, ok := evalTemporalArith("-", dt, dt); !ok {
+	if _, ok, _ := evalTemporalArith("-", dt, dt); !ok {
 		t.Errorf("DT-DT ok=false")
 	}
-	if _, ok := evalTemporalArith("-", lt, lt); !ok {
+	if _, ok, _ := evalTemporalArith("-", lt, lt); !ok {
 		t.Errorf("LT-LT ok=false")
 	}
-	if _, ok := evalTemporalArith("-", tv, tv); !ok {
+	if _, ok, _ := evalTemporalArith("-", tv, tv); !ok {
 		t.Errorf("Time-Time ok=false")
 	}
 
 	// No-match cases → (Null, false).
 	// String * Integer is not temporal.
-	if got, ok := evalTemporalArith("*", StringValue("a"), IntegerValue(1)); ok || got != Null {
+	if got, ok, _ := evalTemporalArith("*", StringValue("a"), IntegerValue(1)); ok || got != Null {
 		t.Errorf("str*int returned %v ok=%v; want Null,false", got, ok)
 	}
 	// Date * Date is undefined.
-	if got, ok := evalTemporalArith("*", NewDate(2020, 1, 1), NewDate(2020, 1, 1)); ok || got != Null {
+	if got, ok, _ := evalTemporalArith("*", NewDate(2020, 1, 1), NewDate(2020, 1, 1)); ok || got != Null {
 		t.Errorf("Date*Date returned %v ok=%v", got, ok)
 	}
 }

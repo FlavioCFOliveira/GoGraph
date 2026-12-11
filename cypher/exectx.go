@@ -769,7 +769,15 @@ func (tx *ExplicitTx) Exec(query string, params map[string]expr.Value) (res *Res
 	applyFn := func(fn func(lpg.WriteTx) error) error {
 		return tx.eng.g.ApplyInVersionedTx(tx.ctx, tx.wtx, fn)
 	}
-	r, buildErr := tx.eng.execUnderBarrier(tx.ctx, plan, queryReg, params, mutator, tx.buf, tx.undo, tx.walTx, false, applyFn, tx.touched, prof,
+	// Memory admission and accounting (rmp #3378), as for an autocommit write. A
+	// statement refused during execution fails through its drain error, which
+	// marks the transaction failed exactly as any other statement failure does.
+	memCtx, memSt, err := tx.eng.beginStmtMemory(tx.ctx, entry)
+	if err != nil {
+		return nil, err
+	}
+	defer endStmtMemory(entry, memSt)
+	r, buildErr := tx.eng.execUnderBarrier(memCtx, plan, queryReg, params, mutator, tx.buf, tx.undo, tx.walTx, false, applyFn, tx.touched, prof,
 		newHintState(entry.hints, entry.hintJoins), nil)
 	if buildErr != nil {
 		return nil, fmt.Errorf("cypher: build plan: %w", buildErr)

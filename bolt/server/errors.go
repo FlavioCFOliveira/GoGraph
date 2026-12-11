@@ -273,11 +273,35 @@ func FailureCode(err error) string {
 		return "Neo.TransientError.Transaction.Outdated"
 	}
 
-	// Resource-limit guards — a query whose result set or buffering aggregator
-	// would exceed the engine's configured cap. These are client-controllable
-	// conditions (a narrower query stays within budget), so they map to the same
-	// LimitExceeded code the per-connection in-flight cursor cap uses, rather
-	// than to a generic database error.
+	// Engine-wide memory exhaustion (rmp #3378, #3382): the statement memory pool
+	// ([cypher.ErrMemoryPoolExhausted]) or the engine-wide result-byte ceiling
+	// ([cypher.ErrGlobalMemoryExceeded]) could not supply a statement's memory.
+	// Both are load-dependent — the same statement succeeds once other
+	// statements release theirs — so the code is TRANSIENT, which tells a driver
+	// to retry. It is Neo4j's code for exactly this condition (neo4j/neo4j commit
+	// 2994b43b44f35bf6520bd2667ab181bb76a45585,
+	// community/common/src/main/java/org/neo4j/kernel/api/exceptions/Status.java,
+	// enum General: MemoryPoolOutOfMemoryError, TransientError, "The memory pool
+	// limit was exceeded. The corresponding setting can be found in the error
+	// message"). Insight only: Neo4j is GPLv3 and no code is taken.
+	if errors.Is(err, cypher.ErrMemoryPoolExhausted) || errors.Is(err, cypher.ErrGlobalMemoryExceeded) {
+		return "Neo.TransientError.General.MemoryPoolOutOfMemoryError"
+	}
+	// One statement over its own memory bound ([cypher.ErrStatementMemoryExceeded],
+	// EngineOptions.MaxStatementMemory). Deterministic for the same statement and
+	// data, so a CLIENT error the driver must not retry: Neo4j's
+	// General.TransactionOutOfMemoryError (same Status.java, ClientError, "The
+	// transaction used more memory than was allowed"), the code
+	// txn.ErrTransactionTooLarge already maps to below.
+	if errors.Is(err, cypher.ErrStatementMemoryExceeded) {
+		return "Neo.ClientError.General.TransactionOutOfMemoryError"
+	}
+
+	// Resource-limit guards — a query whose result set, buffering aggregator or
+	// pipeline-breaking operator would exceed the engine's configured cap. These
+	// are client-controllable conditions (a narrower query stays within budget),
+	// so they map to the same LimitExceeded code the per-connection in-flight
+	// cursor cap uses, rather than to a generic database error.
 	if isResourceLimitErr(err) {
 		return "Neo.ClientError.General.LimitExceeded"
 	}
@@ -443,13 +467,18 @@ func isClientFaultErr(err error) bool {
 		!strings.HasPrefix(code, "Neo.ClientError.Security.")
 }
 
-// isResourceLimitErr reports whether err is one of the engine's bounded-resource
-// guards: the per-query result-row cap ([cypher.ErrResultRowsExceeded]), the
-// per-query aggregate-byte budget ([cypher.ErrResultBytesExceeded]), or a
-// buffering aggregator's per-group element budget ([funcs.ErrCollectItemsExceeded]).
-// All are tripped inside the graph's visibility barrier during materialisation,
-// before any surplus rows reach the Bolt stream, so the server rejects the query
-// cleanly rather than letting it exhaust memory.
+// isResourceLimitErr reports whether err is one of the engine's per-query
+// bounded-resource guards: the result-row cap ([cypher.ErrResultRowsExceeded]),
+// the aggregate-byte budget ([cypher.ErrResultBytesExceeded]), a buffering
+// aggregator's per-group element budget ([funcs.ErrCollectItemsExceeded]), an
+// aggregate DISTINCT set's cap ([cypher.ErrAggregateDistinctMemoryExceeded]), or
+// the memory cap of a pipeline-breaking operator or a projected row
+// ([exec.ErrSortMemoryExceeded], [exec.ErrDistinctMemoryExceeded],
+// [exec.ErrEagerMemoryExceeded], [exec.ErrAggMemoryExceeded],
+// [exec.ErrHashJoinMemoryExceeded], [exec.ErrProjectionRowTooLarge]; rmp #3382).
+// All are tripped while the statement executes, before any surplus rows reach
+// the Bolt stream, so the server rejects the query cleanly rather than letting
+// it exhaust memory.
 //
 // It is the single source of truth for classifying these errors: [FailureCode]
 // uses it to pick the LimitExceeded code, which in turn makes
@@ -459,7 +488,14 @@ func isClientFaultErr(err error) bool {
 func isResourceLimitErr(err error) bool {
 	return errors.Is(err, cypher.ErrResultRowsExceeded) ||
 		errors.Is(err, cypher.ErrResultBytesExceeded) ||
-		errors.Is(err, funcs.ErrCollectItemsExceeded)
+		errors.Is(err, funcs.ErrCollectItemsExceeded) ||
+		errors.Is(err, cypher.ErrAggregateDistinctMemoryExceeded) ||
+		errors.Is(err, exec.ErrSortMemoryExceeded) ||
+		errors.Is(err, exec.ErrDistinctMemoryExceeded) ||
+		errors.Is(err, exec.ErrEagerMemoryExceeded) ||
+		errors.Is(err, exec.ErrAggMemoryExceeded) ||
+		errors.Is(err, exec.ErrHashJoinMemoryExceeded) ||
+		errors.Is(err, exec.ErrProjectionRowTooLarge)
 }
 
 // txQuotaRefusalCode is the Bolt failure code for a BEGIN refused because the

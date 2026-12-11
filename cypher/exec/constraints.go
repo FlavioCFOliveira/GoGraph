@@ -477,9 +477,9 @@ func (t *ConstraintTxn) Reset() {
 //
 // ConstraintRegistry is safe for concurrent use.
 type ConstraintRegistry struct {
-	unique    map[ckey]string              // (label, prop) → index name
-	notNull   map[ckey]bool                // (label, prop) → true
-	valueSets map[ckey]map[string]struct{} // (label, prop) → set of string values in use
+	unique    map[ckey]string     // (label, prop) → index name
+	notNull   map[ckey]bool       // (label, prop) → true
+	valueSets map[ckey]*uniqueSet // (label, prop) → set of canonical values in use; see [uniqueSet]
 	// uniqueNames / notNullNames carry the user-defined constraint name per
 	// (label, prop) key, tracked separately per kind because a UNIQUE and a
 	// NOT NULL constraint may coexist on the same key. The name is needed so a
@@ -710,7 +710,7 @@ func NewConstraintRegistry() *ConstraintRegistry {
 	return &ConstraintRegistry{
 		unique:         make(map[ckey]string),
 		notNull:        make(map[ckey]bool),
-		valueSets:      make(map[ckey]map[string]struct{}),
+		valueSets:      make(map[ckey]*uniqueSet),
 		uniqueNames:    make(map[ckey]string),
 		notNullNames:   make(map[ckey]string),
 		notNullByLabel: make(map[string][]string),
@@ -766,7 +766,7 @@ func (r *ConstraintRegistry) RegisterUnique(label, prop, indexName string) {
 	_, existed := r.unique[key]
 	r.unique[key] = indexName
 	if r.valueSets[key] == nil {
-		r.valueSets[key] = make(map[string]struct{})
+		r.valueSets[key] = newUniqueSet(0)
 	}
 	addLabelProp(r.uniqueByLabel, label, prop)
 	if !existed {
@@ -870,13 +870,13 @@ func (r *ConstraintRegistry) SeedUniqueValues(label, prop string, values []lpg.P
 
 	// Build the seed set outside the lock so the duplicate check does not hold
 	// the registry write lock during the O(n) scan of the candidate values.
-	seed := make(map[string]struct{}, len(values))
+	seed := newUniqueSet(len(values))
 	for i := range values {
 		strVal, ok := propertyValueToString(values[i])
 		if !ok {
 			continue // null: not constrained by UNIQUE.
 		}
-		if _, dup := seed[strVal]; dup {
+		if !seed.add(strVal) {
 			return &ConstraintViolationError{
 				Label:    label,
 				Property: prop,
@@ -884,8 +884,8 @@ func (r *ConstraintRegistry) SeedUniqueValues(label, prop string, values []lpg.P
 				Detail:   fmt.Sprintf("pre-existing data contains duplicate value %s", humanConstraintValue(values[i])),
 			}
 		}
-		seed[strVal] = struct{}{}
 	}
+	seed.trimArena() // outside the lock: the seed is still private (rmp #3369)
 
 	r.mu.Lock()
 	r.mergeSeed(key, seed)
@@ -902,12 +902,13 @@ func (r *ConstraintRegistry) SeedUniqueValues(label, prop string, values []lpg.P
 // is registered for (label, prop).
 func (r *ConstraintRegistry) SeedUniqueValuesIgnoringDuplicates(label, prop string, values []lpg.PropertyValue) {
 	key := constraintKey(label, prop)
-	seed := make(map[string]struct{}, len(values))
+	seed := newUniqueSet(len(values))
 	for i := range values {
 		if strVal, ok := propertyValueToString(values[i]); ok {
-			seed[strVal] = struct{}{}
+			seed.add(strVal)
 		}
 	}
+	seed.trimArena() // outside the lock: the seed is still private (rmp #3369)
 	r.mu.Lock()
 	r.mergeSeed(key, seed)
 	r.mu.Unlock()
@@ -916,18 +917,23 @@ func (r *ConstraintRegistry) SeedUniqueValuesIgnoringDuplicates(label, prop stri
 // mergeSeed merges seed into the value-set for key, creating the value-set when
 // the key names a registered UNIQUE constraint that has none yet. It is a no-op
 // when key is not a registered UNIQUE constraint. Callers hold r.mu.
-func (r *ConstraintRegistry) mergeSeed(key ckey, seed map[string]struct{}) {
+//
+// seed is built by the caller and owned by the registry afterwards: when the
+// value-set is absent or empty, seed becomes it, so the common case (a seed into
+// a freshly registered constraint) copies nothing.
+func (r *ConstraintRegistry) mergeSeed(key ckey, seed *uniqueSet) {
 	vs := r.valueSets[key]
-	if vs == nil {
+	if vs == nil || vs.len() == 0 {
 		if _, ok := r.unique[key]; !ok {
 			return // not a registered UNIQUE constraint
 		}
-		vs = make(map[string]struct{}, len(seed))
-		r.valueSets[key] = vs
+		r.valueSets[key] = seed
+		return
 	}
-	for v := range seed {
-		vs[v] = struct{}{}
+	for v := range seed.all() {
+		vs.add(v)
 	}
+	vs.trimArena() // the merge grew vs by append (rmp #3369)
 }
 
 // RegisterNotNull adds a not-null constraint for (label, prop).
@@ -1342,7 +1348,7 @@ func (r *ConstraintRegistry) reserveSetPropertyGen(ct *ConstraintTxn, labels []s
 		// release mark says the transaction's snapshot saw the value held, which
 		// a concurrent commit may already have freed (rmp #2936 enumeration).
 		if vs := r.valueSets[key]; isValue && vs != nil {
-			if _, had := vs[strVal]; !had {
+			if !vs.has(strVal) {
 				g |= reservationInserted
 			}
 		}
@@ -1356,7 +1362,7 @@ func (r *ConstraintRegistry) reserveSetPropertyGen(ct *ConstraintTxn, labels []s
 		for i, label := range labels {
 			key := constraintKey(label, prop)
 			if vs := r.valueSets[key]; vs != nil {
-				vs[strVal] = struct{}{}
+				vs.add(strVal)
 			}
 			// This transaction is taking the value again, so its own pending release
 			// of it is spent. Without this a transaction that released a value and
@@ -1410,7 +1416,7 @@ func (r *ConstraintRegistry) checkSetPropertyLocked(ct *ConstraintTxn, labels []
 					// deliberately NOT consulted — the value is still committed to that
 					// peer's node until the peer commits, and handing it over before then
 					// is how a rolled-back release ends up with two holders.
-					if _, exists := vs[strVal]; exists && !ct.releasedHere(key, strVal) {
+					if vs.has(strVal) && !ct.releasedHere(key, strVal) {
 						return &ConstraintViolationError{
 							Label:    label,
 							Property: prop,
@@ -1491,7 +1497,7 @@ func (r *ConstraintRegistry) RecordPropertySet(labels []string, prop string, val
 	for _, label := range labels {
 		key := constraintKey(label, prop)
 		if vs := r.valueSets[key]; vs != nil {
-			vs[strVal] = struct{}{}
+			vs.add(strVal)
 		}
 	}
 	r.mu.Unlock()
@@ -1550,7 +1556,7 @@ func (r *ConstraintRegistry) ReleasePropertyValue(ct *ConstraintTxn, labels []st
 	for _, label := range labels {
 		key := constraintKey(label, prop)
 		if vs := r.valueSets[key]; vs != nil {
-			delete(vs, strVal)
+			vs.remove(strVal)
 		}
 	}
 	r.mu.Unlock()
@@ -1587,7 +1593,7 @@ func (r *ConstraintRegistry) CommitTxn(ct *ConstraintTxn) {
 	r.mu.Lock()
 	ct.forEachReleased(func(kv ckeyval) {
 		if vs := r.valueSets[kv.key]; vs != nil {
-			delete(vs, kv.val)
+			vs.remove(kv.val)
 		}
 	})
 	r.mu.Unlock()
@@ -1635,23 +1641,20 @@ func (r *ConstraintRegistry) ReseedFromGraph(scanFn func(label, prop string) []l
 
 	for _, k := range keys {
 		values := scanFn(k.label, k.prop)
-		seed := make(map[string]struct{}, len(values))
+		seed := newUniqueSet(len(values))
 		for _, v := range values {
 			if sv, ok := propertyValueToString(v); ok {
-				seed[sv] = struct{}{}
+				seed.add(sv)
 			}
 		}
+		seed.trimArena() // outside the lock: the seed is still private (rmp #3369)
 		r.mu.Lock()
-		if vs := r.valueSets[k]; vs != nil {
-			// Replace the value-set contents in-place so we keep the map header
-			// (avoids an extra allocation) and concurrent readers see the update
-			// as a single atomic swap of the whole set's contents.
-			for oldKey := range vs {
-				delete(vs, oldKey)
-			}
-			for newKey := range seed {
-				vs[newKey] = struct{}{}
-			}
+		if r.valueSets[k] != nil {
+			// Replace the whole value-set under the write lock, so a reader (which
+			// holds at least the read lock) sees either the old contents or the new
+			// ones, never a mix. A key unregistered since the snapshot above stays
+			// absent.
+			r.valueSets[k] = seed
 		}
 		r.mu.Unlock()
 	}

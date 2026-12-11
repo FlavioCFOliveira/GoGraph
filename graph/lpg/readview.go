@@ -48,6 +48,9 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/label"
 	"github.com/FlavioCFOliveira/GoGraph/internal/edgepropseam"
+	"github.com/FlavioCFOliveira/GoGraph/internal/inedgeseam"
+	"github.com/FlavioCFOliveira/GoGraph/internal/reltypeseam"
+	"github.com/FlavioCFOliveira/GoGraph/internal/scalarseam"
 )
 
 // ReadView is a [Graph] bound to a [Snapshot]: the same read surface, with
@@ -79,6 +82,12 @@ type ReadView[N comparable, W any] struct {
 	lastSrc  atomic.Uint64
 	lastHits atomic.Uint32
 	smallSrc atomic.Uint64
+
+	// inVisible is this view's snapshot verdict as the closure
+	// [ReadView.anyInSource] and [ReadView.slotsTo] hand the adjacency
+	// ([ReadView.visibleVerdict]), built on first use so a per-row existence
+	// check does not allocate it per call.
+	inVisible atomic.Pointer[func(*commitInfo, uint64) bool]
 }
 
 // ReadAt binds g to snap, returning a view whose every read is resolved at that
@@ -153,6 +162,65 @@ func (v *ReadView[N, W]) NodePropertyByID(id graph.NodeID, key string) (Property
 // instant: [ReadView.NodePropertyByID] without boxing a scalar value.
 func (v *ReadView[N, W]) NodePropertyScalarByID(id graph.NodeID, key string) (PropertyScalar, bool) {
 	return v.g.NodePropertyScalarByIDAsOf(id, key, v.snap)
+}
+
+// NodePropertyScalarsByID is [Graph.NodePropertyScalarsByIDAsOf] at this view's
+// instant: several properties of id in one call, each exactly what
+// [ReadView.NodePropertyScalarByID] returns for it.
+func (v *ReadView[N, W]) NodePropertyScalarsByID(id graph.NodeID, keys []string, out []PropertyScalar, present []bool) {
+	v.g.NodePropertyScalarsByIDAsOf(id, keys, v.snap, out, present)
+}
+
+// hintedScalarsReader is satisfied by every instantiation of *ReadView and by
+// nothing outside this package, because its methods are unexported.
+type hintedScalarsReader interface {
+	nodePropertyScalarsHinted(id graph.NodeID, keys []string, h *scalarseam.Hint, out []PropertyScalar, present []bool)
+	nodePropertyScalarHinted(id graph.NodeID, keys []string, h *scalarseam.Hint) (PropertyScalar, bool)
+}
+
+// init registers the memoised multi-key and single-key reads with
+// internal/scalarseam, the module-private route by which the Cypher engine's
+// reads reach [ReadView.nodePropertyScalarsHinted] (rmp #3342) and
+// [ReadView.nodePropertyScalarHinted] (rmp #3346).
+func init() {
+	scalarseam.RegisterNodeScalars(nodePropertyScalarsHintedAny)
+	scalarseam.RegisterNodeScalar(nodePropertyScalarHintedAny)
+}
+
+// nodePropertyScalarHintedAny is the registered form of
+// [ReadView.nodePropertyScalarHinted]: view is an *lpg.ReadView of any
+// instantiation.
+func nodePropertyScalarHintedAny(view any, id uint64, keys []string, h *scalarseam.Hint) (PropertyScalar, bool) {
+	r, ok := view.(hintedScalarsReader)
+	if !ok {
+		panic(fmt.Sprintf("lpg: memoised single-key read on %T, want *lpg.ReadView", view))
+	}
+	return r.nodePropertyScalarHinted(graph.NodeID(id), keys, h)
+}
+
+// nodePropertyScalarHinted is [ReadView.NodePropertyScalarByID] for keys[0]
+// through the caller-owned position memo h, which is bound to this view (rmp
+// #3346): see [Graph.nodePropertyScalarHintedAsOf].
+func (v *ReadView[N, W]) nodePropertyScalarHinted(id graph.NodeID, keys []string, h *scalarseam.Hint) (PropertyScalar, bool) {
+	return v.g.nodePropertyScalarHintedAsOf(v, id, keys, v.snap, h)
+}
+
+// nodePropertyScalarsHintedAny is the registered form of
+// [ReadView.nodePropertyScalarsHinted]: view is an *lpg.ReadView of any
+// instantiation.
+func nodePropertyScalarsHintedAny(view any, id uint64, keys []string, h *scalarseam.Hint, out []PropertyScalar, present []bool) {
+	r, ok := view.(hintedScalarsReader)
+	if !ok {
+		panic(fmt.Sprintf("lpg: memoised multi-key read on %T, want *lpg.ReadView", view))
+	}
+	r.nodePropertyScalarsHinted(graph.NodeID(id), keys, h, out, present)
+}
+
+// nodePropertyScalarsHinted is [ReadView.NodePropertyScalarsByID] through the
+// caller-owned position memo h, which is bound to this view (rmp #3342): see
+// [Graph.nodePropertyScalarsHintedAsOf].
+func (v *ReadView[N, W]) nodePropertyScalarsHinted(id graph.NodeID, keys []string, h *scalarseam.Hint, out []PropertyScalar, present []bool) {
+	v.g.nodePropertyScalarsHintedAsOf(v, id, keys, v.snap, h, out, present)
 }
 
 // NodePropertyStringIDByID is [Graph.NodePropertyStringIDAsOf] at this view's
@@ -607,6 +675,174 @@ type edgeHandlePropertyStreamer interface {
 // [ReadView.forEachEdgePropertyByHandleID] (rmp #2919).
 func init() { edgepropseam.Register(forEachEdgePropertyByHandleAny) }
 
+// slotRelTypeProber is satisfied by every instantiation of *ReadView and by
+// nothing outside this package, because its method is unexported.
+type slotRelTypeProber interface {
+	slotCarriesRelType(srcID, dstID graph.NodeID, handle uint64, cell uint32, relType LabelID) bool
+}
+
+// inSourceReader is satisfied by every instantiation of *ReadView and by nothing
+// outside this package, because its method is unexported.
+type inSourceReader interface {
+	anyInSource(dst graph.NodeID, sc *inedgeseam.Scratch, v inedgeseam.Visitor) bool
+}
+
+// init registers the in-edge source walk with internal/inedgeseam, the
+// module-private route by which the Cypher engine's pattern evaluator reaches
+// [ReadView.anyInSource] (rmp #3331).
+func init() { inedgeseam.RegisterView(anyInSourceAny) }
+
+// anyInSourceAny is the registered form of [ReadView.anyInSource]. view must be
+// a *ReadView of any instantiation; anything else is a programming error and
+// panics.
+func anyInSourceAny(view any, dst graph.NodeID, sc *inedgeseam.Scratch, v inedgeseam.Visitor) bool {
+	r, ok := view.(inSourceReader)
+	if !ok {
+		panic(fmt.Sprintf("lpg: anyInSource on %T, want *lpg.ReadView", view))
+	}
+	return r.anyInSource(dst, sc, v)
+}
+
+// anyInSource visits the distinct sources of the arcs into dst at this view's
+// instant, excluding dst itself, until v stops the walk, and reports whether it
+// did. The sources are exactly those [Graph.InNeighbourIDsAsOf] returns for this
+// view's snapshot — the stored arcs for a nil snapshot, the snapshot's own view
+// of the in-edge index otherwise — visited in no particular order and without
+// building that list (rmp #3331).
+//
+// Safe for concurrent use with distinct sc values.
+func (v *ReadView[N, W]) anyInSource(dst graph.NodeID, sc *inedgeseam.Scratch, vis inedgeseam.Visitor) bool {
+	return inedgeseam.AnyInSourceAdj(v.g.adj, dst, v.visibleVerdict(), sc, vis)
+}
+
+// visibleVerdict returns this view's snapshot verdict for the adjacency's
+// versioned reads, or nil when the view reads the stored state (a nil snapshot,
+// or one that needs no walk), exactly as [Graph.EntryViewAsOf] and
+// [Graph.InNeighbourIDsAsOf] decide. The closure is built once per view and
+// cached ([ReadView.inVisible]), so a per-row read does not allocate it.
+func (v *ReadView[N, W]) visibleVerdict() func(*commitInfo, uint64) bool {
+	if _, _, walk := snapshotTimes(v.snap); !walk {
+		return nil
+	}
+	visible := v.inVisible.Load()
+	if visible == nil {
+		// The times are read on every call, as [Graph.InNeighbourIDsAsOf] reads
+		// them: a write context re-stamps the Snapshot its view points at.
+		s := v.snap
+		f := func(info *commitInfo, ts uint64) bool { return s.visible(info, ts, s.startTS, s.txID) }
+		v.inVisible.CompareAndSwap(nil, &f)
+		visible = v.inVisible.Load()
+	}
+	return *visible
+}
+
+// slotsToReader is satisfied by every instantiation of *ReadView and by nothing
+// outside this package, because its method is unexported.
+type slotsToReader interface {
+	slotsTo(src, dst graph.NodeID, v inedgeseam.SlotVisitor) (bool, int)
+}
+
+// init registers the slot read with internal/inedgeseam, the module-private
+// route by which the Cypher engine's pattern evaluator reaches
+// [ReadView.slotsTo] (rmp #3340).
+func init() { inedgeseam.RegisterViewSlots(slotsToAny) }
+
+// slotsToAny is the registered form of [ReadView.slotsTo]. view must be a
+// *ReadView of any instantiation; anything else is a programming error and
+// panics.
+func slotsToAny(view any, src, dst graph.NodeID, v inedgeseam.SlotVisitor) (bool, int) {
+	r, ok := view.(slotsToReader)
+	if !ok {
+		panic(fmt.Sprintf("lpg: slotsTo on %T, want *lpg.ReadView", view))
+	}
+	return r.slotsTo(src, dst, v)
+}
+
+// slotsTo visits the slots of src's adjacency entry at this view's instant —
+// the entry [ReadView.EntryView] returns — whose neighbour is dst, in ascending
+// slot order, until vis stops, and reports whether it did and how many
+// neighbour cells it read. A large entry is searched through its cached
+// destination-ordered index rather than scanned (rmp #3340).
+//
+// Safe for concurrent use.
+func (v *ReadView[N, W]) slotsTo(src, dst graph.NodeID, vis inedgeseam.SlotVisitor) (bool, int) {
+	return inedgeseam.SlotsToAdj(v.g.adj, src, dst, v.visibleVerdict(), vis)
+}
+
+// init registers the per-slot type read with internal/reltypeseam, the
+// module-private route by which the Cypher engine's pattern evaluator reaches
+// [ReadView.slotCarriesRelType] (rmp #3310).
+func init() { reltypeseam.Register(slotCarriesRelTypeAny) }
+
+// slotCarriesRelTypeAny is the registered form of [ReadView.slotCarriesRelType].
+// view must be a *ReadView of any instantiation; anything else is a programming
+// error and panics.
+func slotCarriesRelTypeAny(view any, srcID, dstID graph.NodeID, handle uint64, cell, relType uint32) bool {
+	p, ok := view.(slotRelTypeProber)
+	if !ok {
+		panic(fmt.Sprintf("lpg: slotCarriesRelType on %T, want *lpg.ReadView", view))
+	}
+	return p.slotCarriesRelType(srcID, dstID, handle, cell, LabelID(relType))
+}
+
+// slotCarriesRelType reports whether the slot of srcID towards dstID whose
+// stable handle is handle (0 for none) and whose label-column cell is cell —
+// both read from one entry of srcID at this view's instant
+// ([ReadView.EntryView]) — carries relType at this view's instant. It is
+// [Graph.slotCarriesTypeAsOf], the rule MATCH's per-slot resolution and the
+// typed-degree walk apply: the slot's by-handle record is authoritative, else
+// its column, else the pair's overflow. It allocates nothing.
+//
+// Safe for concurrent use.
+func (v *ReadView[N, W]) slotCarriesRelType(srcID, dstID graph.NodeID, handle uint64, cell uint32, relType LabelID) bool {
+	return v.g.slotCarriesTypeAsOf(srcID, dstID, handle, cell, encodeSlotLabel(relType), relType, v.snap)
+}
+
+// init registers the per-handle cell read with internal/reltypeseam: the route
+// by which the Cypher engine names the type of a relationship without a
+// by-handle record from its own slot (rmp #3356).
+func init() { reltypeseam.RegisterSlotCell(slotCellOfHandleAny) }
+
+// slotCellReader is the per-handle cell read; *ReadView and *Graph implement
+// it.
+type slotCellReader interface {
+	slotCellOfHandle(srcID, dstID graph.NodeID, handle uint64) (uint32, bool)
+}
+
+// slotCellOfHandleAny is the registered form of [ReadView.slotCellOfHandle] and
+// [Graph.slotCellOfHandle]. view must be a *ReadView or a *Graph of any
+// instantiation; anything else is a programming error and panics.
+func slotCellOfHandleAny(view any, srcID, dstID graph.NodeID, handle uint64) (uint32, bool) {
+	r, ok := view.(slotCellReader)
+	if !ok {
+		panic(fmt.Sprintf("lpg: slotCellOfHandle on %T, want *lpg.ReadView or *lpg.Graph", view))
+	}
+	return r.slotCellOfHandle(srcID, dstID, handle)
+}
+
+// slotCellOfHandle returns, at this view's instant, the label-column cell of
+// the slot of srcID towards dstID carrying handle, and whether one does. It
+// reuses the view's cached visibility verdict, so it allocates nothing.
+//
+// Safe for concurrent use.
+func (v *ReadView[N, W]) slotCellOfHandle(srcID, dstID graph.NodeID, handle uint64) (uint32, bool) {
+	if handle == 0 {
+		return 0, false
+	}
+	if visible := v.visibleVerdict(); visible != nil {
+		return v.g.adj.SlotLabelOfHandleVisible(srcID, dstID, handle, visible)
+	}
+	return v.g.adj.SlotLabelOfHandle(srcID, dstID, handle)
+}
+
+// slotCellOfHandle is [ReadView.slotCellOfHandle] on the stored state,
+// uncommitted writes included, as the engine's write-path mutators read.
+//
+// Safe for concurrent use.
+func (g *Graph[N, W]) slotCellOfHandle(srcID, dstID graph.NodeID, handle uint64) (uint32, bool) {
+	return g.slotCellOfHandleAsOf(srcID, dstID, handle, nil)
+}
+
 // forEachEdgePropertyByHandleAny is the registered form of
 // [ReadView.forEachEdgePropertyByHandleID]. view must be a *ReadView of any
 // instantiation; anything else is a programming error and panics.
@@ -632,12 +868,12 @@ func (v *ReadView[N, W]) forEachEdgePropertyByHandleID(srcID, dstID graph.NodeID
 	if handle == 0 || len(ev.Handles) != len(ev.Neighbours) {
 		return false
 	}
-	b := asEdgePropCols(ev.Aux)
-	slot := slotOfHandle(b, ev.Handles, handle)
+	b := propsOf(ev.Aux)
+	slot := slotOfHandle(b.hidxRef(), ev.Handles, handle)
 	if slot < 0 || ev.Neighbours[slot] != dstID {
 		return false
 	}
-	if visit == nil || b == nil || slot >= b.length {
+	if visit == nil || b.none() || slot >= b.lenOrZero() {
 		return true // found; no cell to visit
 	}
 	pk := v.g.pkeys

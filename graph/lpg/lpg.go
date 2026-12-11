@@ -548,6 +548,20 @@ type Graph[N comparable, W any] struct {
 	// takes any claim (ACID audit round 6). A test commits a peer's label write
 	// there: the window between a durable removal's first strip and its claim.
 	nodeRemovalEntryHookForTest func()
+	// lifeWithdrawalHookForTest is a TEST-ONLY seam, nil in production and with
+	// no exported setter, called once per withdrawal of aborted node-life
+	// records ([Graph.reclaimAbortedLifeOf]) BETWEEN its two halves: the
+	// tombstone flips and the record deletion (rmp #3362). It runs on the
+	// aborting goroutine, with no life-shard lock and no tombstone lock held. A
+	// test runs a peer's existence write there, the window in which a removal
+	// was once admitted as a no-op and then undone by the flip.
+	lifeWithdrawalHookForTest func()
+	// lifeWithdrawnHookForTest is a TEST-ONLY seam, nil in production and with
+	// no exported setter, called in the second half of the same withdrawal
+	// after each node's aborted records are deleted, with that node's id, on
+	// the aborting goroutine with no life-shard lock held (rmp #3362). A test
+	// runs a peer's write of a node the withdrawal has already finished.
+	lifeWithdrawnHookForTest func(graph.NodeID)
 	// unborn holds the ids whose only existence was a creation by a transaction
 	// that never committed: [Graph.tombstoneAborted] tombstoned them when the
 	// abort was processed, so to every reader they never existed (rmp #2947). An
@@ -710,6 +724,10 @@ type Graph[N comparable, W any] struct {
 	// per-source slot restore (edge_handle_slot.go), and the fused
 	// property-carrying append. See [Graph.AnyEdgeHandlePropertyEverWritten].
 	anyHandleProp atomic.Bool
+	// handleTypeMapUsed latches, never to be cleared, before the first write
+	// to the per-handle relationship-type map ([Graph.handleTypesInMap],
+	// rmp #3305).
+	handleTypeMapUsed atomic.Bool
 
 	// tombstones records NodeIDs that have been removed by RemoveNode.
 	// The underlying Mapper cannot release the index slot (NodeID stability
@@ -2202,7 +2220,14 @@ func encodeSlotLabel(lid LabelID) uint32 { return EncodeSlotLabel(lid) }
 
 // decodeSlotLabel is the inverse of [encodeSlotLabel]. The second return is
 // false for the 0 ("no label") sentinel.
+//
+// It decodes the COLUMN half of a cell (rmp #3305): a cell that carries only the
+// slot's instance type ([adjlist.LabelInstanceBit] without
+// [adjlist.LabelColumnBit]) has no column label, so every column reader — the
+// pair unions, the overflow precedence, labels.bin — sees what it saw when the
+// instance type lived in the per-handle map.
 func decodeSlotLabel(v uint32) (LabelID, bool) {
+	v = adjlist.LabelColumnValue(v)
 	if v == 0 {
 		return 0, false
 	}
@@ -2578,23 +2603,23 @@ func (g *Graph[N, W]) existenceNoOpAdmits(id graph.NodeID, tx *writeCtx) bool {
 		return true
 	}
 	// THE HEAD FIRST, THE UNBORN SET LAST (rmp #3029). Withdrawing an aborted
-	// first creation marks the id unborn and THEN deletes its birth record, both
-	// under the life-shard lock, decrements the record count after the unlock, and
-	// flips the tombstone last. Read in this order, every interleaving refuses:
-	// a head read that still finds the record finds it uncommitted or aborted and
-	// conflicts; one that finds it gone — through the shard lock or through the
-	// record count — is ordered after the unborn mark, which the read below then
-	// sees. Reading the unborn set first let a write slip between the two reads
-	// of one withdrawal and find neither.
+	// first creation flips the tombstone first (rmp #3362), then marks the id
+	// unborn and deletes its birth record, both under the life-shard lock, and
+	// decrements the record count after the unlock. Read in this order, every
+	// interleaving refuses: a head read that still finds the record finds it
+	// uncommitted or aborted and conflicts; one that finds it gone — through the
+	// shard lock or through the record count — is ordered after the unborn mark,
+	// which the read below then sees. Reading the unborn set first let a write
+	// slip between the two reads of one withdrawal and find neither.
 	if !g.existenceHeadAdmits(id, tx) {
 		return false
 	}
 	// AN UNBORN ID IS NEVER A NO-OP (WAL v2 step 3, rmp #3029). Every caller
 	// decided BEFORE this call that the key is not "unborn and tombstoned" — the
 	// state in which it would have recreated the node — so an unborn id here
-	// means that decision raced the withdrawal: either the flip is still to come,
-	// and the node is about to vanish, or it landed between the caller's read and
-	// this one, and the node is already dead. Either way the write would build on
+	// means that decision raced the withdrawal: the flip landed between the
+	// caller's read and this one, and the node is already dead (the flip precedes
+	// the unborn mark, rmp #3362). The write would build on
 	// a node it does not create, so the commit marker's id annex would not name
 	// it, and recovery refuses such a log (ErrUnboundNodeKey). Testing the
 	// tombstone here as well, as this did before rmp #3029, admitted the second
@@ -2889,7 +2914,11 @@ func (g *Graph[N, W]) addEdgeInfo(src, dst N, w W, tx *writeCtx) error {
 // direct write refused it ([Graph.direct]) appends under the identity its first
 // attempt took, so concurrent appenders still leave the handle sequence
 // contiguous.
-func (g *Graph[N, W]) appendEdgeInfo(src, dst N, w W, relType uint32, payload *edgePropPayload, h *uint64, tx *writeCtx) (uint64, error) {
+//
+// payload is the new slot's aux payload: nil, a *edgePropPayload or a
+// *edgePropPayloads (rmp #3306). A caller passes a nil interface, never a
+// typed nil pointer.
+func (g *Graph[N, W]) appendEdgeInfo(src, dst N, w W, relType uint32, payload any, h *uint64, tx *writeCtx) (uint64, error) {
 	// An endpoint that already exists is CLAIMED before the adjacency mutation —
 	// tested and stamped in one step ([adjVersions.claimAppend]) — so a doomed
 	// transaction appends nothing, a refused append consumes no identity and
@@ -2947,11 +2976,7 @@ func (g *Graph[N, W]) appendEdgeInfo(src, dst N, w W, relType uint32, payload *e
 		*h = g.nextEdgeHandle()
 	}
 	handle := *h
-	var aux any
-	if payload != nil {
-		aux = payload
-	}
-	if err := g.adj.Writer(tx.adjTx()).AppendEdge(src, dst, w, handle, relType, relType != 0, aux); err != nil {
+	if err := g.adj.Writer(tx.adjTx()).AppendEdge(src, dst, w, handle, relType, relType != 0, payload); err != nil {
 		return 0, adjErr(tx, err)
 	}
 	// An endpoint this append CREATED is stamped AFTER the insert, because its id
@@ -3000,11 +3025,13 @@ func (g *Graph[N, W]) appendEdgeInfo(src, dst N, w W, relType uint32, payload *e
 			}
 		}
 	}
-	if relType != 0 {
+	if col := adjlist.LabelColumnValue(relType); col != 0 {
 		// The coarse src-keyed edge-label index, exactly as [Graph.SetEdgeLabel]
-		// updates it, so index-driven candidate enumeration is unaffected.
+		// updates it, so index-driven candidate enumeration is unaffected. An
+		// instance type alone (rmp #3305) is not a column label and, as with
+		// [Graph.SetEdgeLabelByHandle], is not indexed.
 		if srcID, ok := g.adj.Mapper().Lookup(src); ok {
-			g.edgeIdx.Add(relType-1, srcID)
+			g.edgeIdx.Add(col-1, srcID)
 		}
 	}
 	defer g.reclaimAfterDirectWrite(tx)
@@ -3334,7 +3361,7 @@ func (g *Graph[N, W]) removeArcInfo(src, dst N, handle uint64, tx *writeCtx) boo
 		// The removed instance's per-handle labels and properties. Sibling
 		// handles are untouched. Through the transaction-carrying form: the
 		// exported one would open a transaction of its own (rmp #2320).
-		g.removeEdgeInstanceByHandleRaw(srcID, dstID, handle, tx)
+		g.removeEdgeInstanceByHandleRaw(srcID, dstID, handle, true, tx)
 	}
 	if last {
 		g.clearPairSides(k, tx)
@@ -4761,10 +4788,20 @@ func (g *Graph[N, W]) OutDegreeByTypeBoundedByIDAsOf(srcID graph.NodeID, relType
 // overflow — is resolved at the reader's own instant rather than at the
 // writer's.
 func (g *Graph[N, W]) slotCarriesTypeAsOf(srcID, dst graph.NodeID, handle uint64, lbl, want uint32, relType LabelID, snap *Snapshot) bool {
-	if has, known := g.edgeHandleHasLabelAsOf(srcID, dst, handle, relType, snap); known {
+	// A cell carrying the slot's instance type is a record (rmp #3305): the
+	// record is authoritative, so the column and the overflow are not read.
+	if il, ok := slotInstance(lbl); ok {
+		if il == relType {
+			return true
+		}
+		has, _ := g.handleMapHasLabelAsOf(srcID, dst, handle, relType, snap)
 		return has
 	}
-	if lbl == want {
+	// The cell carries no instance type, so only the map can hold a record.
+	if has, known := g.handleMapHasLabelAsOf(srcID, dst, handle, relType, snap); known {
+		return has
+	}
+	if adjlist.LabelColumnValue(lbl) == want {
 		return true
 	}
 	return g.pairOverflowHasTypeAsOf(srcID, dst, relType, snap)
@@ -5981,11 +6018,8 @@ func (g *Graph[N, W]) columnTypedSlots(srcID, dstID graph.NodeID, lid LabelID, e
 			}
 			continue
 		}
-		var cur uint32
-		if i < len(labs) {
-			cur = labs[i]
-		}
-		switch cur {
+		// A slot with no record has no instance bit, so its cell is its column.
+		switch slotLabelAt(labs, i) {
 		case 0:
 			free = append(free, i)
 		case enc:

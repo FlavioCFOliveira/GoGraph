@@ -211,7 +211,7 @@ const maxRegistryCaptureRetries = 8
 // [Checkpointer.truncatePrefixLocked] uses for a schema DDL racing phase 2,
 // #1774), never a Consistency violation.
 func WriteLabels[N comparable, W any](w io.Writer, g *lpg.Graph[N, W], at *lpg.Snapshot) (size int64, crc uint32, err error) {
-	return writeLabels(w, g, at, snapshotRegistry, componentBufMax)
+	return writeLabels(w, g, at, snapshotRegistry, componentBufMax, nil)
 }
 
 // writeLabels is the seam-injected body of [WriteLabels]. snapReg captures the
@@ -223,7 +223,10 @@ func WriteLabels[N comparable, W any](w io.Writer, g *lpg.Graph[N, W], at *lpg.S
 // and safe for concurrent independent calls as the code it replaced.
 //
 // labels write: header + string table + node records + edge records, each guarded
-func writeLabels[N comparable, W any](w io.Writer, g *lpg.Graph[N, W], at *lpg.Snapshot, snapReg func(*lpg.LabelRegistry) []string, bufSize int) (size int64, crc uint32, err error) {
+//
+// cp, when non-nil, is polled while the node and edge records are collected, so a
+// cancelled offline publish stops inside the walk (rmp #3303); nil never stops.
+func writeLabels[N comparable, W any](w io.Writer, g *lpg.Graph[N, W], at *lpg.Snapshot, snapReg func(*lpg.LabelRegistry) []string, bufSize int, cp *cancelPoll) (size int64, crc uint32, err error) {
 	defer metrics.Time("store.snapshot.WriteLabels").Stop()
 
 	bw := bufio.NewWriterSize(w, bufSize)
@@ -288,9 +291,9 @@ func writeLabels[N comparable, W any](w io.Writer, g *lpg.Graph[N, W], at *lpg.S
 			break
 		}
 		var cerr error
-		nodeRecs, cerr = collectNodeLabelRecords(g, at, names)
+		nodeRecs, cerr = collectNodeLabelRecords(g, at, names, cp)
 		if cerr == nil {
-			edgeRecs, cerr = collectEdgeLabelRecords(g, at, names)
+			edgeRecs, cerr = collectEdgeLabelRecords(g, at, names, cp)
 		}
 		if cerr == nil {
 			break
@@ -471,6 +474,7 @@ func collectNodeLabelRecords[N comparable, W any](
 	g *lpg.Graph[N, W],
 	at *lpg.Snapshot,
 	names []string,
+	cp *cancelPoll,
 ) ([]NodeLabelEntry, error) {
 	idx := buildNameIndex(names)
 	out := make([]NodeLabelEntry, 0, 32)
@@ -492,6 +496,9 @@ func collectNodeLabelRecords[N comparable, W any](
 		out = append(out, NodeLabelEntry{NodeID: curNodeID, StringIdx: si})
 	}
 	for _, id := range collectInternedNodeIDs(g) {
+		if err := cp.poll(); err != nil {
+			return nil, err
+		}
 		curNodeID = uint64(id)
 		g.ForEachNodeLabelByIDAsOf(id, at, visit)
 		if visitErr != nil {
@@ -533,6 +540,7 @@ func collectEdgeLabelRecords[N comparable, W any](
 	g *lpg.Graph[N, W],
 	at *lpg.Snapshot,
 	names []string,
+	cp *cancelPoll,
 ) ([]EdgeLabelEntry, error) {
 	idx := buildNameIndex(names)
 	out := make([]EdgeLabelEntry, 0, 32)
@@ -576,6 +584,9 @@ func collectEdgeLabelRecords[N comparable, W any](
 	}
 	visitOverflow := func(name string) { emit(EdgeLabelSlotOverflow, name) }
 	for _, srcID := range collectInternedNodeIDs(g) {
+		if err := cp.poll(); err != nil {
+			return nil, err
+		}
 		neighbours, _ := adj.LoadEntry(srcID)
 		if len(neighbours) == 0 {
 			continue

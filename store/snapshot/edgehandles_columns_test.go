@@ -24,7 +24,8 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
-// ehFileFromRaws writes raws, in order, as a version-3 edgehandles.bin.
+// ehFileFromRaws writes raws, in order, as a version-4 edgehandles.bin: the
+// layout of versions 3 and 4, which the readers must keep accepting (rmp #3305).
 func ehFileFromRaws(t testing.TB, raws []edgeHandleRaw) []byte {
 	t.Helper()
 	var body chunkSink
@@ -38,7 +39,7 @@ func ehFileFromRaws(t testing.TB, raws []edgeHandleRaw) []byte {
 		t.Fatal(err)
 	}
 	var out bytes.Buffer
-	if _, _, err := writeEdgeHandlesFile(&out, uint64(len(raws)), &body); err != nil {
+	if _, _, err := writeEdgeHandlesFileV4(&out, uint64(len(raws)), &body); err != nil {
 		t.Fatal(err)
 	}
 	return out.Bytes()

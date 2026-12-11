@@ -212,8 +212,8 @@ func TestSeekIntoRuns_UndecidableCellKeepsTheFullRange(t *testing.T) {
 		cell expr.Value
 	}{
 		{"null", expr.Null},
-		{"boxed_node_value", expr.NodeValue{ID: 2}},
 		{"string", expr.StringValue("2")},
+		{"relationship_value", expr.RelationshipValue{ID: 2}},
 		{"negative_id", expr.IntegerValue(-1)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -228,6 +228,38 @@ func TestSeekIntoRuns_UndecidableCellKeepsTheFullRange(t *testing.T) {
 				t.Fatalf("boundIntoDst resolved %s, which it must decline", tc.name)
 			}
 		})
+	}
+}
+
+// TestSeekIntoRuns_BoxedNodeCellIsSeeked pins rmp #3318: a bound destination a
+// projection boxed into the cell (`WITH DISTINCT a, b` emits expr.NodeValue) is
+// decided on its ID, exactly as the equality Selection above decides it, so the
+// cursor narrows to the same run a bare NodeID narrows to and the filter admits only
+// that node. Before #3318 both declined it and the hop emitted every neighbour.
+func TestSeekIntoRuns_BoxedNodeCellIsSeeked(t *testing.T) {
+	for _, dir := range []Direction{DirOut, DirIn, DirBoth} {
+		bare := newSeekExpand(dir, true)
+		wfs, wfe, wrs, wre := cursorsAfterLoad(t, bare, Row{expr.IntegerValue(1), expr.IntegerValue(0)})
+		for _, tc := range []struct {
+			name string
+			cell expr.Value
+		}{
+			{"node_value", expr.NodeValue{ID: 0, Labels: []string{"P"}}},
+			{"lazy_node_value", expr.NewLazyNodeValue(0, nil)},
+		} {
+			op := newSeekExpand(dir, true)
+			fs, fe, rs, re := cursorsAfterLoad(t, op, Row{expr.IntegerValue(1), tc.cell})
+			if fs != wfs || fe != wfe || rs != wrs || re != wre {
+				t.Fatalf("dir %v, %s: cursors fwd [%d,%d) rev [%d,%d), want the bare-id seek's fwd [%d,%d) rev [%d,%d)",
+					dir, tc.name, fs, fe, rs, re, wfs, wfe, wrs, wre)
+			}
+			if got, ok := op.boundIntoDst(); !ok || got != 0 {
+				t.Fatalf("dir %v, %s: boundIntoDst = (%d, %v), want (0, true)", dir, tc.name, got, ok)
+			}
+			if !op.dstMatchesInto(0) || op.dstMatchesInto(1) {
+				t.Fatalf("dir %v, %s: the filter must admit node 0 only", dir, tc.name)
+			}
+		}
 	}
 }
 

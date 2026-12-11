@@ -269,8 +269,9 @@ func tryBuildIndexNestedLoopJoin(
 	innerKeyExpr := key.innerKey
 	outerKeyExpr := key.outerKey
 
-	probeKeyPlan := newRowBindPlan(probeKeySchema, bopts, g, nil)
-	buildKeyPlan := newRowBindPlan(buildKeySchema, bopts, g, nil)
+	// Only the names each key can read, each whole (rmp #3326, [nodeRefsUse]).
+	probeKeyPlan := newRefsRowBindPlan(nil, probeKeySchema, bopts, g, nodeRefsUseFor(bopts, outerKeyExpr))
+	buildKeyPlan := newRefsRowBindPlan(nil, buildKeySchema, bopts, g, nodeRefsUseFor(bopts, innerKeyExpr))
 
 	outerKeyFn := func(row exec.Row) (expr.Value, error) {
 		rc := buildRowCtx(row, probeKeyPlan)

@@ -242,19 +242,22 @@ func (g *Graph[N, W]) propBagAsOfLocked(s *nodePropShard, id graph.NodeID, start
 // version. Called only when a chain walk has an undo to apply.
 func clonePropBag(b propBag) propBag {
 	out := b
-	switch {
-	case b.m != nil:
-		out.m = make(map[PropertyKeyID]PropertyValue, len(b.m))
-		for k, v := range b.m {
-			out.m[k] = v
+	if m := b.mapped(); m != nil {
+		cm := make(map[PropertyKeyID]PropertyValue, len(m))
+		for k, v := range m {
+			cm[k] = v
 		}
-	case len(b.buf) > 0:
+		out.setMap(cm)
+		return out
+	}
+	if buf := b.bytes(); len(buf) > 0 {
 		// The buffer must be copied even though it is immutable: the caller is
 		// entitled to mutate the clone, and a mutation of the stream tier
 		// rebuilds the buffer rather than writing it, so sharing would be safe
 		// today and a trap the first time that changes.
-		out.buf = make([]byte, len(b.buf))
-		copy(out.buf, b.buf)
+		cp := make([]byte, len(buf))
+		copy(cp, buf)
+		out.setStream(cp, b.count())
 	}
 	return out
 }

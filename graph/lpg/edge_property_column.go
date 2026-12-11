@@ -326,6 +326,9 @@ func (c *edgePropCols) GrowSlot(oldLen int) auxColumn {
 // other dynamic type is ignored and the new slot is left absent (defensive — it
 // cannot happen through the public API).
 func (c *edgePropCols) GrowSlotWithValue(oldLen int, payload any) auxColumn {
+	if ps, ok := payload.(*edgePropPayloads); ok && ps != nil {
+		return c.growSlotWithValues(oldLen, *ps)
+	}
 	p, ok := payload.(*edgePropPayload)
 	if !ok || p == nil {
 		// Defensive: an unexpected payload degrades to an absent grow rather than
@@ -389,6 +392,12 @@ func (c *edgePropCols) GrowSlotWithValue(oldLen int, payload any) auxColumn {
 // The signature matches adjlist's registered factory type exactly; payload must
 // be a *edgePropPayload.
 func newEdgePropColsAux(length int, payload any) auxColumn {
+	if ps, ok := payload.(*edgePropPayloads); ok && ps != nil {
+		if length < 1 {
+			length = 1
+		}
+		return (*edgePropCols)(nil).growSlotWithValues(length-1, *ps)
+	}
 	p, ok := payload.(*edgePropPayload)
 	if !ok || p == nil {
 		return nil // defensive: unreachable through the public API
@@ -441,14 +450,15 @@ func (c *edgePropCols) CompactSlot(idx int) auxColumn {
 	return out
 }
 
-// Compact returns a block whose columns hold no backing slack and whose dense
-// date columns are frame-of-reference bit-packed when their value range is
-// narrow enough to save bytes, or the receiver when no column needs either
-// transform. It is the freeze pass adjlist runs when it trims an entry to exact
+// Compact returns the block in its frozen form: every column in the
+// representation its fill dictates, its dense date columns frame-of-reference
+// bit-packed when their value range is narrow enough to save bytes, and no
+// backing slack. It is the freeze pass adjlist runs when it trims an entry to exact
 // size (see adjlist.trimEntry), the columnar analogue of an Arrow array builder
 // picking its physical encoding at Finish rather than per Append.
 //
-// Two per-column transforms can fire:
+// Per column, the representation is re-evaluated (see the comment in
+// [edgePropCols.compactHot]) and two transforms can fire:
 //
 //   - Slack trim: a SPARSE (COO) column built by amortised-growth inserts can
 //     carry up to ~2x slack in its idx and value backings; [compactBacking]
@@ -460,10 +470,26 @@ func (c *edgePropCols) CompactSlot(idx int) auxColumn {
 //     bits.Len(max-min) bits each). This is the freeze-only, pack-once step; any
 //     subsequent mutation unpacks it.
 //
-// A column needing neither is left untouched, so a property-free or
-// already-packed/dense-only block returns the receiver. Implements
+// The transformed block is then encoded in the frozen, pointer-free form
+// ([edgePropFrozen], rmp #3361). A block without columns is returned as is, and
+// a block the frozen form cannot encode ([freezeEdgeProps]) keeps the write
+// form, trimmed and packed by [edgePropCols.compactHot]. Implements
 // [adjlist.AuxColumn].
 func (c *edgePropCols) Compact() auxColumn {
+	if c == nil || len(c.cols) == 0 {
+		return c
+	}
+	if f := c.freeze(); f != nil {
+		return f
+	}
+	return c.compactHot()
+}
+
+// compactHot is the freeze pass in the write form: it applies the slack trim
+// and date packing described on [edgePropCols.Compact] and returns the trimmed
+// block, or the receiver when no column needs either transform. A column
+// needing neither is left untouched.
+func (c *edgePropCols) compactHot() *edgePropCols {
 	if c == nil || len(c.cols) == 0 {
 		return c
 	}
@@ -604,9 +630,20 @@ func newEdgePropColsBuilder(base *edgePropCols, length int) edgePropColsBuilder 
 }
 
 // block returns the built block, or the source block when no set was applied.
+//
+// The built block's column slice is returned at exact length (cap == len).
+// A set that adds a (key, kind) column appends to it, and append growth leaves
+// spare capacity that a published block never uses: the block is immutable and
+// every later write copies the slice afresh ([edgePropCols.clone]). The spare
+// headers are zeroed but still scanned by every GC cycle, since an
+// edgePropColumn holds pointers up to its last word (rmp #3353 measured 56 MB
+// of such slack, 17% of all column headers, on the Portal BASE store).
 func (b *edgePropColsBuilder) block() *edgePropCols {
 	if b.out == nil {
 		return b.base
+	}
+	if cols := b.out.cols; cap(cols) > len(cols) {
+		b.out.cols = append(make([]edgePropColumn, 0, len(cols)), cols...)
 	}
 	return b.out
 }

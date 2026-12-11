@@ -161,7 +161,7 @@ func (op *Sort) Init(ctx context.Context) error {
 	op.rows = op.rows[:0] // reuse slice backing if already allocated
 	op.sorted = false
 	op.emitIdx = 0
-	op.budget.reset()
+	op.budget.begin(ctx, memSortEntry)
 	return op.child.Init(ctx)
 }
 
@@ -194,6 +194,7 @@ func (op *Sort) Close() error {
 	op.rows = nil
 	op.keyBuf = nil
 	op.permBuf = nil
+	op.budget.end()
 	return op.child.Close()
 }
 
@@ -232,7 +233,7 @@ func (op *Sort) collectAndSort() error {
 			return ErrSortMemoryExceeded
 		}
 		if op.budget.charge(row) {
-			return ErrSortMemoryExceeded
+			return op.budget.fail(ErrSortMemoryExceeded)
 		}
 		if hinted && len(op.rows) == 0 {
 			// Presize once, on the first row, so the byte bound can use that

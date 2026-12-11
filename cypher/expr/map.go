@@ -34,6 +34,12 @@ func evalMapProjection(n *ast.MapProjection, row RowContext, st *evalCallState, 
 
 	// Extract the source property map from the subject.
 	var srcProps MapValue
+	// A detached lazy node is observed whole here (rmp #3339).
+	if lz, ok := subject.(*LazyNodeValue); ok {
+		if nv, built := lz.Materialize(); built {
+			subject = nv
+		}
+	}
 	switch s := subject.(type) {
 	case NodeValue:
 		srcProps = s.Properties
@@ -78,8 +84,8 @@ func evalMapProjection(n *ast.MapProjection, row RowContext, st *evalCallState, 
 		key := item.Key
 		if key == "" {
 			// Variable reference: derive the key from the expression.
-			if vr, ok := item.Value.(*ast.Variable); ok {
-				key = vr.Name
+			if name, ok := varName(item.Value); ok {
+				key = name
 			} else {
 				// Unnamed expression — skip (should not happen for well-formed AST).
 				continue

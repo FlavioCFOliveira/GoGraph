@@ -1318,8 +1318,9 @@ func (v *visitor) VisitProjectionItem(ctx *gen.ProjectionItemContext) interface{
 	}
 	// A bare relationship-chain pattern is not a valid projection value.
 	// The openCypher specification permits patterns only inside MATCH /
-	// CREATE / MERGE, pattern comprehensions, and EXISTS{…}/COUNT{…}
-	// subqueries; using one as a RETURN / WITH projection item or as a
+	// CREATE / MERGE, pattern comprehensions, EXISTS{…}/COUNT{…}
+	// subqueries, and as a predicate in the WHERE of a list comprehension
+	// or quantifier; using one as a RETURN / WITH projection item or as a
 	// function argument (`size((…)-[…]->…)`) must raise
 	// `UnexpectedSyntax` at compile time.
 	if containsBareRelChainPattern(expr) {
@@ -3904,6 +3905,34 @@ func isHex(b byte) bool {
 	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
 }
 
+// containsBareRelChainPatternInPredicate is [containsBareRelChainPattern]
+// for an expression in a predicate position: the WHERE of a list
+// comprehension, quantifier (any/all/none/single), or pattern comprehension.
+// openCypher 9 (grammar 1.0.0-M23: Atom → PatternPredicate,
+// FilterExpression → IdInColl [Where], Where → WHERE Expression) admits a
+// relationship pattern there as an existence predicate, so a PathPattern is
+// allowed as the predicate itself and as an operand of the boolean
+// connectives AND, OR, XOR, and NOT. Any other use beneath the predicate
+// (a function argument, a comparison operand, `IS NULL`, …) is a value use
+// and is reported exactly as [containsBareRelChainPattern] reports it.
+func containsBareRelChainPatternInPredicate(expr ast.Expression) bool {
+	switch e := expr.(type) {
+	case *ast.PathPattern:
+		return false
+	case *ast.BinaryOp:
+		switch e.Operator {
+		case "AND", "OR", "XOR":
+			return containsBareRelChainPatternInPredicate(e.Left) ||
+				containsBareRelChainPatternInPredicate(e.Right)
+		}
+	case *ast.UnaryOp:
+		if e.Operator == "NOT" {
+			return containsBareRelChainPatternInPredicate(e.Operand)
+		}
+	}
+	return containsBareRelChainPattern(expr)
+}
+
 // containsBareRelChainPattern reports whether expr contains an
 // [*ast.PathPattern] node that is used as a value sub-expression. The
 // openCypher specification permits relationship-chain patterns inside
@@ -3916,7 +3945,10 @@ func isHex(b byte) bool {
 // The walker recurses through every expression-bearing field except those
 // that introduce a new pattern-bearing context: PatternComprehension,
 // ExistsSubquery, and CountSubquery are treated as opaque (they may
-// legitimately contain a PathPattern as their root).
+// legitimately contain a PathPattern as their root). The WHERE of a list
+// comprehension, quantifier, or pattern comprehension is walked with
+// [containsBareRelChainPatternInPredicate], which admits a pattern used as
+// an existence predicate there.
 //
 // Returns true on the first PathPattern found; the caller is responsible
 // for converting that into a SemaError with the appropriate position.
@@ -3976,14 +4008,18 @@ func containsBareRelChainPattern(expr ast.Expression) bool {
 			containsBareRelChainPattern(e.Source) ||
 			containsBareRelChainPattern(e.Projection)
 	case *ast.ListComprehension:
+		// The WHERE of a list comprehension (and of a quantifier, which
+		// the visitor lowers to a ListComprehension argument) is a
+		// predicate position: a pattern predicate is legal there.
 		return containsBareRelChainPattern(e.Source) ||
-			containsBareRelChainPattern(e.Predicate) ||
+			containsBareRelChainPatternInPredicate(e.Predicate) ||
 			containsBareRelChainPattern(e.Projection)
 	case *ast.PatternComprehension:
 		// PatternComprehension legitimately contains a PathPattern; do not
 		// recurse into Pattern. The predicate and projection are scoped to
-		// the bindings introduced by the pattern.
-		return containsBareRelChainPattern(e.Predicate) ||
+		// the bindings introduced by the pattern; the predicate is a
+		// predicate position like a list comprehension's WHERE.
+		return containsBareRelChainPatternInPredicate(e.Predicate) ||
 			containsBareRelChainPattern(e.Projection)
 	case *ast.MapProjection:
 		if containsBareRelChainPattern(e.Subject) {

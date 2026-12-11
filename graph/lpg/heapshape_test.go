@@ -142,20 +142,21 @@ func TestHeapShape_PerNode(t *testing.T) {
 		{
 			name: "propBag",
 			got:  unsafe.Sizeof(propBag{}),
-			want: 32,
-			why: "a byte-stream slice header (24) plus the promoted-map pointer (8). " +
-				"It is the per-node property container, so one extra word here is 8 bytes " +
+			want: 16,
+			why: "the stream buffer's base pointer (or the map-tier holder) plus one word " +
+				"carrying the length and the tier (rmp #3307). It is the per-node property " +
+				"container stored by value in the shard map, so one extra word here is 8 bytes " +
 				"on every node of every resident graph",
 		},
 		{
 			name: "labelBag",
 			got:  unsafe.Sizeof(labelBag{}),
-			want: 40,
-			why: "map pointer (8) + ids slice header (24) + the inline singleton LabelID " +
-				"(uint32) + count (uint8), padded to 40. The singleton state exists precisely " +
-				"so the commonest case — one label on a node — allocates NOTHING beyond this " +
-				"struct, and that is what keeps a labelled node off the 8-objects-per-node " +
-				"count twice over",
+			want: 16,
+			why: "the out-of-line multi-label pointer (8) + the inline singleton LabelID " +
+				"(uint32) + count (uint8), padded to 16 (rmp #3307). The singleton state exists " +
+				"precisely so the commonest case — one label on a node — allocates NOTHING " +
+				"beyond this struct, and that is what keeps a labelled node off the " +
+				"8-objects-per-node count twice over",
 		},
 		{
 			name: "nodeLabelDelta",

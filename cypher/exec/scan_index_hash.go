@@ -182,6 +182,15 @@ func (op *NodeByIndexSeek) Next(out *Row) (bool, error) {
 	return true, nil
 }
 
+// rowCountHint reports the exact number of rows this seek will emit: Init has
+// drained the matching NodeIDs, residual applied, into op.ids, and Next emits each
+// once. It satisfies [rowCountHinter], so the result drain of a point lookup sizes
+// its buffers for the rows it will hold — one, on a unique key — instead of a
+// default batch (rmp #3345).
+func (op *NodeByIndexSeek) rowCountHint() (int, bool) {
+	return len(op.ids), true
+}
+
 // Close releases resources.
 func (op *NodeByIndexSeek) Close() error {
 	op.ids = nil

@@ -103,8 +103,8 @@ func TestFusedPack_FusedMatchesSetAfter(t *testing.T) {
 				t.Fatal("set-after column is unexpectedly sparse before Compact")
 			}
 
-			fc := findCol(t, fused.Compact().(*edgePropCols), key)
-			sc := findCol(t, setAfter.Compact().(*edgePropCols), key)
+			fc := findCol(t, fused.compactHot(), key)
+			sc := findCol(t, setAfter.compactHot(), key)
 
 			if !fc.packedDate {
 				t.Fatalf("fused column was NOT packed at Compact; before #2171 it stayed sparse "+
@@ -188,8 +188,8 @@ func TestFusedPack_CompactIsIdempotent(t *testing.T) {
 	const key = PropertyKeyID(12)
 	days := benchDays(324)
 
-	once := buildFusedDateColumn(t, key, days).Compact().(*edgePropCols)
-	twice := once.Compact().(*edgePropCols)
+	once := buildFusedDateColumn(t, key, days).compactHot()
+	twice := once.compactHot()
 
 	oc := findCol(t, once, key)
 	tc := findCol(t, twice, key)
@@ -244,8 +244,8 @@ func TestFusedPack_WideRangeStaysUnpacked(t *testing.T) {
 		}
 	}
 
-	fc := findCol(t, buildFusedDateColumn(t, key, days).Compact().(*edgePropCols), key)
-	sc := findCol(t, buildFullDenseDateColumn(t, key, days).Compact().(*edgePropCols), key)
+	fc := findCol(t, buildFusedDateColumn(t, key, days).compactHot(), key)
+	sc := findCol(t, buildFullDenseDateColumn(t, key, days).compactHot(), key)
 
 	if fc.packedDate {
 		t.Fatal("fused wide-range column was packed; the byte gate must reject it")

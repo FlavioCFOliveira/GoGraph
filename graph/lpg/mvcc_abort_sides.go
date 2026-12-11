@@ -182,35 +182,36 @@ func (g *Graph[N, W]) withdrawAbortedInstancePropLocked(sh *edgeInstancePropShar
 // PRESENT, so dropping the record without correcting the bitmap would let the
 // aborted transaction's answer stand as the fallback.
 //
-// The bitmap is corrected OUTSIDE the life shard lock, because the tombstone
-// mutators take a lock of their own and taking it under a shard lock inverts the
-// order [Graph.reviveNode] documents.
-//
-// It sweeps every shard, for [Graph.withdrawAbortedAll]; an abort withdraws its
-// own records through [Graph.reclaimAbortedLifeOf].
+// It sweeps every shard, for [Graph.withdrawAbortedAll], collecting every node
+// that carries an aborted record or claim, and withdraws them through
+// [Graph.reclaimAbortedLifeOf], which an abort also uses for its own records.
 func (g *Graph[N, W]) reclaimAbortedLife() int {
-	if g.nodeLifeActive.Load() == 0 {
+	active := g.nodeLifeActive.Load()
+	if active <= 0 {
 		return 0
 	}
-	lw := lifeWithdrawal{markUnborn: g.markUnborn}
+	// Not presized: the gate counts every record and claim held, committed ones
+	// included, so it can exceed the aborted ids this sweep collects by orders
+	// of magnitude (#3362 audit R1). Append growth is bounded by what is found.
+	var ids []graph.NodeID
 	for i := range g.nodeLifeShards {
 		sh := &g.nodeLifeShards[i]
 		sh.mu.Lock()
 		for id, st := range sh.born {
 			if st.at() == mvcc.AbortedTS {
-				lw.withdrawLocked(sh, id)
+				ids = append(ids, id)
 			}
 		}
 		if h := g.reclaimAbortedLifeHookForTest; h != nil {
 			h(sh)
 		}
-		// THE PAIR IS DECIDED HERE TOO (rmp #2949). The abort that makes a
+		// THE PAIR IS DECIDED TOGETHER (rmp #2949). The abort that makes a
 		// record's timestamp read AbortedTS is an atomic store by the
 		// transaction's own goroutine, taken under no shard lock, so it can land
 		// after the loop above passed over this node's birth as not yet aborted
-		// and before this loop reads its death. Both records carry the same
-		// commit record, so the birth reads AbortedTS by now as well, and
-		// [lifeWithdrawal.withdrawLocked] reads both. Withdrawing the death alone
+		// and before this loop reads its death. The node is collected here
+		// anyway, and [abortedLifeTarget] reads the birth and the death as one
+		// observation of their shared commit record. Withdrawing the death alone
 		// split the pair: the birth, left for a later pass, was taken for a
 		// create and tombstoned a node that was alive before the transaction —
 		// the node of a rolled-back DETACH DELETE vanished for every reader,
@@ -218,51 +219,126 @@ func (g *Graph[N, W]) reclaimAbortedLife() int {
 		// enumeration's case.
 		for id, st := range sh.died {
 			if st.at() == mvcc.AbortedTS {
-				lw.withdrawLocked(sh, id)
+				ids = append(ids, id)
 			}
 		}
 		for id, c := range sh.claim {
 			if c.at() == mvcc.AbortedTS {
-				lw.withdrawLocked(sh, id)
+				ids = append(ids, id)
 			}
 		}
-		if len(sh.claim) == 0 {
-			sh.claim = nil
-		}
-		sh.dropRecordsIfEmpty()
 		sh.mu.Unlock()
 	}
-	return g.finishLifeWithdrawal(&lw)
+	if len(ids) == 0 {
+		return 0
+	}
+	return g.reclaimAbortedLifeOf(ids)
 }
 
-// reclaimAbortedLifeOf is [Graph.reclaimAbortedLife] for the nodes ids alone:
-// the node-life write set of one aborted transaction, whose record is already
-// marked aborted (ACID audit round 6, finding M1). A node entered more than once
-// is withdrawn by its first visit.
+// reclaimAbortedLifeOf withdraws the aborted node-life records and claims of the
+// nodes ids and reconciles the tombstone bitmap with them. ids is the node-life
+// write set of one aborted transaction, whose record is already marked aborted
+// (ACID audit round 6, finding M1), or the nodes [Graph.reclaimAbortedLife]
+// collected. It sorts ids and drops repeats in place, so a node entered more
+// than once is locked and probed once. The caller holds the sweeper slot, so no
+// other withdrawal or reclamation runs meanwhile.
+//
+// # The bitmap flips BEFORE the records go (rmp #3362)
+//
+// The withdrawal runs in two passes over ids. The first reads each node's
+// records under its shard lock and plans the state the node returns to; the
+// tombstone bitmap is then flipped to that state; the second pass deletes the
+// records. The bitmap is flipped OUTSIDE the life shard lock, because the
+// tombstone mutators take a lock of their own and taking it under a shard lock
+// inverts the order [Graph.revive] documents.
+//
+// The order is what keeps every writer's existence verdict sound. A writer
+// decides from the stored bitmap, read with no lock, and then tests the node's
+// life head under the shard lock: [Graph.removeNodeInfo] takes a node the bitmap
+// calls dead for already removed, and [Graph.existenceNoOpAdmits] admits a
+// creation of a node the bitmap calls alive as a no-op. While an aborted record
+// is in place its head refuses every such writer; once it is gone nothing does.
+// Deleting the records first therefore left a window in which the bitmap still
+// gave the aborted transaction's answer and nothing refused: a removal was
+// admitted as a no-op on a node the flip then revived, and a creation on a node
+// the flip then tombstoned — acknowledged and lost (seen once under -race in
+// TestWriteViewNoOpOverInFlight_SameOp; forced by
+// TestLifeWithdrawal_ExistenceVerdictInsideTheWithdrawalIsNotLost).
+//
+// # The second pass deletes only what the first pass saw aborted
+//
+// A record the first pass saw aborted is still there, unchanged, when the second
+// pass runs: an aborted record is terminal, every writer refuses on it, and the
+// sweeper slot excludes every other withdrawal and reclamation. A record the
+// first pass saw IN FLIGHT is not covered by that argument: its transaction can
+// abort before the second pass and then reads aborted too. Its bitmap flip was
+// never planned, so deleting it would leave the aborted write in the bitmap with
+// no record, and its own transaction's withdrawal, finding no record, would plan
+// nothing either. It is reachable when a full sweep has already withdrawn this
+// transaction's own records, so a later writer recorded on the same node before
+// this withdrawal took the sweeper slot. The first pass therefore pins what it
+// saw ([lifePin], one byte per node) and the second deletes only a pinned
+// record; any other is left for its own transaction's withdrawal
+// (TestLifeWithdrawal_LaterAbortIsLeftToItsOwner).
 func (g *Graph[N, W]) reclaimAbortedLifeOf(ids []graph.NodeID) int {
+	if !slices.IsSorted(ids) {
+		slices.Sort(ids)
+	}
+	ids = slices.Compact(ids)
 	lw := lifeWithdrawal{markUnborn: g.markUnborn, sizeHint: len(ids)}
-	for _, id := range ids {
+	// pins[i] is what pass 1 saw aborted on ids[i] ([lifePin]). It is allocated
+	// at the first node with anything aborted, so a withdrawal that finds
+	// nothing allocates nothing.
+	var pins []lifePin
+	for i, id := range ids {
+		sh := g.nodeLifeShardFor(id)
+		sh.mu.RLock()
+		p := lw.planLocked(sh, id)
+		sh.mu.RUnlock()
+		if p != 0 {
+			if pins == nil {
+				pins = make([]lifePin, len(ids))
+			}
+			pins[i] = p
+		}
+	}
+	g.tombstoneAbortedBatch(lw.toTombstone)
+	for _, id := range lw.toRevive {
+		g.reviveAborted(id)
+	}
+	if h := g.lifeWithdrawalHookForTest; h != nil {
+		h()
+	}
+	for i, p := range pins {
+		if p == 0 {
+			continue
+		}
+		id := ids[i]
 		sh := g.nodeLifeShardFor(id)
 		sh.mu.Lock()
-		lw.withdrawLocked(sh, id)
+		lw.withdrawPinnedLocked(sh, id, p)
 		sh.dropRecordsIfEmpty()
 		if len(sh.claim) == 0 {
 			sh.claim = nil
 		}
 		sh.mu.Unlock()
+		if h := g.lifeWithdrawnHookForTest; h != nil {
+			h(id)
+		}
 	}
 	return g.finishLifeWithdrawal(&lw)
 }
 
 // lifeWithdrawal accumulates what withdrawing aborted life records owes the
-// tombstone bitmap, the unborn set and the churn gate, for
-// [Graph.finishLifeWithdrawal] to settle outside the shard locks.
+// tombstone bitmap, the unborn set and the churn gate. [Graph.reclaimAbortedLifeOf]
+// applies the bitmap flips between its two passes, and
+// [Graph.finishLifeWithdrawal] settles the rest; both run outside the shard locks.
 type lifeWithdrawal struct {
-	// markUnborn marks an id unborn. [lifeWithdrawal.withdrawLocked] calls it
-	// UNDER the life-shard lock, before it deletes the aborted birth record, so
-	// [Graph.NodeBornAsOf] never sees an aborted first creation as neither
-	// recorded nor unborn (WAL v2 step 1, design risk 6). The lock order is
-	// life shard, then unbornMu, which is a leaf lock.
+	// markUnborn marks an id unborn. [lifeWithdrawal.withdrawPinnedLocked]
+	// calls it UNDER the life-shard lock, before it deletes the aborted birth
+	// record, so [Graph.NodeBornAsOf] never sees an aborted first creation as
+	// neither recorded nor unborn (WAL v2 step 1, design risk 6). The lock order
+	// is life shard, then unbornMu, which is a leaf lock.
 	markUnborn  func(graph.NodeID)
 	toTombstone []lifeTombstone
 	toRevive    []graph.NodeID
@@ -276,6 +352,28 @@ type lifeWithdrawal struct {
 	// (rmp #3125). A list that receives no entry allocates nothing.
 	sizeHint int
 }
+
+// lifePin is what the first pass of [Graph.reclaimAbortedLifeOf] saw aborted on
+// one node: one bit each for an aborted birth record, death record and
+// existence claim, zero for nothing aborted. The second pass withdraws a pinned
+// record or claim while it still reads aborted.
+//
+// A bit is exact without the record's seq or the claim's commit record
+// (rmp #3371; storage audit FINDING 3901 on #3362) because an aborted record or
+// claim is terminal: every writer carrying a transaction refuses on it
+// ([writeCtx.conflicts]), reclamation never takes it (AbortedTS is above every
+// watermark), and the caller's sweeper slot excludes every other withdrawal. The
+// aborted record pass 1 pinned is therefore the one still in place at pass 2,
+// and a record pass 1 saw in flight carries no bit and is left to its owner.
+// One byte per node replaces a 32 B {id, seq, seq, claim} entry, which a large
+// rollback paid per node.
+type lifePin uint8
+
+const (
+	pinBorn  lifePin = 1 << iota // the birth record read aborted
+	pinDied                      // the death record read aborted
+	pinClaim                     // the existence claim read aborted
+)
 
 // tombstone records that t's node must be left dead.
 func (lw *lifeWithdrawal) tombstone(t lifeTombstone) {
@@ -300,9 +398,40 @@ type lifeTombstone struct {
 	unborn bool
 }
 
-// withdrawLocked withdraws id's aborted birth and death records, and records
-// the state the node must return to: the state immediately before the aborted
-// transaction first touched it. The caller holds sh's write lock.
+// abortedLifeRecords reads id's birth and death records and whether each is
+// aborted. The caller holds sh's lock.
+//
+// A birth and a death written by one transaction share its commit record, so
+// their abort is read ONCE, from the birth: the abort is an atomic store taken
+// under no shard lock, and two reads could straddle it and split the pair
+// (rmp #2949).
+func abortedLifeRecords(sh *nodeLifeShard, id graph.NodeID) (born, died lifeStamp, bornAborted, diedAborted bool) {
+	born, hasBorn := sh.born[id]
+	died, hasDied := sh.died[id]
+	bornAborted = hasBorn && born.at() == mvcc.AbortedTS
+	if hasBorn && hasDied && sameTx(born, died) {
+		diedAborted = bornAborted
+	} else {
+		diedAborted = hasDied && died.at() == mvcc.AbortedTS
+	}
+	return born, died, bornAborted, diedAborted
+}
+
+// lifeTarget is the existence a withdrawal of aborted life records returns a
+// node to.
+type lifeTarget uint8
+
+const (
+	lifeUnchanged lifeTarget = iota // no aborted birth or death: nothing to flip
+	lifeAlive                       // revive the node
+	lifeDead                        // tombstone the node
+)
+
+// abortedLifeTarget reports the state id's node must return to once its aborted
+// birth and death records are withdrawn — the state immediately before the
+// aborted transaction first touched it — and, for a node left dead, whether the
+// aborted birth was its first existence. Its arguments are
+// [abortedLifeRecords]'s results.
 //
 //   - An aborted birth AND death are one transaction's whole work on the node
 //     and are withdrawn together; the pair's write order encodes the state
@@ -318,47 +447,85 @@ type lifeTombstone struct {
 //     alive: a removal of a node already dead records nothing
 //     ([Graph.removeNodeInfo]).
 //
-// A node left dead is marked unborn ONLY when the aborted birth was its first
-// existence ([lifeStamp.unbornBefore]); the revival of a committed-dead node
-// returns it to dead-and-born (ACID audit round 6, finding C2).
+// A node left dead is unborn ONLY when the aborted birth was its first existence
+// ([lifeStamp.unbornBefore]); the revival of a committed-dead node returns it to
+// dead-and-born (ACID audit round 6, finding C2).
+func abortedLifeTarget(born, died lifeStamp, bornAborted, diedAborted bool) (target lifeTarget, unborn bool) {
+	switch {
+	case bornAborted && diedAborted:
+		if aliveBefore(born, died) {
+			return lifeAlive, false
+		}
+		return lifeDead, born.unbornBefore
+	case bornAborted:
+		if born.wasAlive {
+			return lifeAlive, false
+		}
+		return lifeDead, born.unbornBefore
+	case diedAborted:
+		return lifeAlive, false
+	}
+	return lifeUnchanged, false
+}
+
+// planLocked returns the pin of id's aborted birth and death records and
+// aborted claim, and records the bitmap flip withdrawing them owes, as
+// [abortedLifeTarget] decides it. It changes no record; for a node with nothing
+// aborted it plans nothing and returns zero. The caller holds sh's lock.
+func (lw *lifeWithdrawal) planLocked(sh *nodeLifeShard, id graph.NodeID) lifePin {
+	var p lifePin
+	if c, ok := sh.claim[id]; ok && c.info != nil && c.at() == mvcc.AbortedTS {
+		p |= pinClaim
+	}
+	born, died, bornAborted, diedAborted := abortedLifeRecords(sh, id)
+	if bornAborted {
+		p |= pinBorn
+	}
+	if diedAborted {
+		p |= pinDied
+	}
+	if p == 0 {
+		return 0
+	}
+	switch target, unborn := abortedLifeTarget(born, died, bornAborted, diedAborted); target {
+	case lifeAlive:
+		lw.revive(id)
+	case lifeDead:
+		lw.tombstone(lifeTombstone{id: id, unborn: unborn})
+	}
+	return p
+}
+
+// withdrawPinnedLocked withdraws the aborted birth and death records and the
+// aborted existence claim p pinned, after [Graph.reclaimAbortedLifeOf] has
+// flipped the bitmap to the state [lifeWithdrawal.planLocked] planned for them.
+// A record or claim is withdrawn only while it is pinned and still reads
+// aborted; anything else on the node is another transaction's, left for its own
+// withdrawal. The caller holds sh's write lock.
 //
-// An aborted existence claim ([Graph.noteNodeClaim]) is dropped and changes
-// nothing else: it recorded no event.
-func (lw *lifeWithdrawal) withdrawLocked(sh *nodeLifeShard, id graph.NodeID) {
-	if c, ok := sh.claim[id]; ok && c.at() == mvcc.AbortedTS {
-		delete(sh.claim, id)
-		lw.freed++
+// A node left dead whose aborted birth was its first existence is marked unborn
+// before the birth record goes. An aborted existence claim
+// ([Graph.noteNodeClaim]) is dropped and changes nothing else: it recorded no
+// event.
+func (lw *lifeWithdrawal) withdrawPinnedLocked(sh *nodeLifeShard, id graph.NodeID, p lifePin) {
+	if p&pinClaim != 0 {
+		if c, ok := sh.claim[id]; ok && c.info != nil && c.at() == mvcc.AbortedTS {
+			delete(sh.claim, id)
+			lw.freed++
+		}
 	}
 	born, hasBorn := sh.born[id]
 	died, hasDied := sh.died[id]
-	bornAborted := hasBorn && born.at() == mvcc.AbortedTS
-	diedAborted := hasDied && died.at() == mvcc.AbortedTS
-	switch {
-	case bornAborted && diedAborted:
-		revive := aliveBefore(born, died)
-		if !revive && born.unbornBefore {
-			lw.markUnborn(id)
-		}
+	bornPinned := p&pinBorn != 0 && hasBorn && born.at() == mvcc.AbortedTS
+	diedPinned := p&pinDied != 0 && hasDied && died.at() == mvcc.AbortedTS
+	if target, unborn := abortedLifeTarget(born, died, bornPinned, diedPinned); target == lifeDead && unborn {
+		lw.markUnborn(id)
+	}
+	if bornPinned {
 		lw.withdrawRecordLocked(sh, true, id, born)
+	}
+	if diedPinned {
 		lw.withdrawRecordLocked(sh, false, id, died)
-		if revive {
-			lw.revive(id)
-		} else {
-			lw.tombstone(lifeTombstone{id: id, unborn: born.unbornBefore})
-		}
-	case bornAborted:
-		if !born.wasAlive && born.unbornBefore {
-			lw.markUnborn(id)
-		}
-		lw.withdrawRecordLocked(sh, true, id, born)
-		if born.wasAlive {
-			lw.revive(id)
-			return
-		}
-		lw.tombstone(lifeTombstone{id: id, unborn: born.unbornBefore})
-	case diedAborted:
-		lw.withdrawRecordLocked(sh, false, id, died)
-		lw.revive(id)
 	}
 }
 
@@ -393,14 +560,14 @@ func (lw *lifeWithdrawal) withdrawRecordLocked(sh *nodeLifeShard, alive bool, id
 	lw.freed++
 }
 
-// finishLifeWithdrawal applies what lw accumulated — the bitmap flips, the
-// unborn marks and the churn holds — and returns the records it freed. It runs
-// with no life shard lock held.
+// finishLifeWithdrawal settles what lw accumulated once its records are gone —
+// the record count, the unborn marks and the churn holds — and returns the
+// records it freed. The bitmap flips are already applied
+// ([Graph.reclaimAbortedLifeOf]). It runs with no life shard lock held.
 func (g *Graph[N, W]) finishLifeWithdrawal(lw *lifeWithdrawal) int {
 	if lw.freed > 0 {
 		g.nodeLifeActive.Add(-int64(lw.freed))
 	}
-	g.tombstoneAbortedBatch(lw.toTombstone)
 	// The node existed only by the aborted transaction's creation: a first
 	// birth, or a create-then-delete pair (rmp #2947, see [Graph.unborn]). A
 	// withdrawal built with the hook already marked it under the life-shard lock
@@ -412,9 +579,6 @@ func (g *Graph[N, W]) finishLifeWithdrawal(lw *lifeWithdrawal) int {
 				g.markUnborn(t.id)
 			}
 		}
-	}
-	for _, id := range lw.toRevive {
-		g.reviveAborted(id)
 	}
 	// THE CHURN HOLDS GO LAST, after both flips (rmp #2686). The records are
 	// already gone, so the holds are over-counting from the moment they were
@@ -574,7 +738,7 @@ func idBatchBitmap(buf []uint64) *roaring64.Bitmap {
 // one birth by tx itself: a first creation or the revival of an unborn key
 // ([lifeStamp.unbornBefore]), which no record displaced, with no death and no
 // existence claim beside it, and its label bag is empty. [Graph.endWrite] then
-// aborts tx, because abandon is set, and [lifeWithdrawal.withdrawLocked] takes a
+// aborts tx, because abandon is set, and [lifeWithdrawal.withdrawPinnedLocked] takes a
 // lone aborted birth of a node that was not alive before to exactly the end
 // state the replayed removal and that withdrawal reach together: the birth
 // record gone, the id unborn and tombstoned. With an empty bag there is no

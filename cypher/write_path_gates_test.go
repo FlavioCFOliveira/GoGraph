@@ -32,10 +32,10 @@ package cypher
 //     case, whose final stored value IS a readout of emission order, plus full
 //     final-state and side-effect-counter identity against the nested loop.
 //
-// Both read the planner's own counters ([minLabelScanBuildCount],
-// [hashJoinBuildCount]) rather than Engine.Explain, because Explain renders the
-// logical IR and cannot be trusted to report a physical substitution (round-4
-// audit finding P3).
+// Both read the planner's own counters ([minLabelScanBuildCount], which counts
+// only on an engine with countMemoHitsForTest set, and [hashJoinBuildCount])
+// rather than Engine.Explain, because Explain renders the logical IR and cannot
+// be trusted to report a physical substitution (round-4 audit finding P3).
 
 import (
 	"context"
@@ -81,6 +81,8 @@ func writeGateFixture(t *testing.T, n int) *Engine {
 	// The write path's intersection gate has its own assertion in
 	// TestWritePathGates_BitmapIntersectionInsideAWrite below.
 	eng := NewEngineWithOptions(g, EngineOptions{DisableBitmapIntersection: true})
+	// The re-anchor counter counts only on engines that ask for it (rmp #3370).
+	eng.countMemoHitsForTest = true
 	// drain() rather than a bare RunAny: an abandoned Result is collected by a
 	// later forced GC and counted by TestResult_Close_DisarmsFinalizer, which
 	// samples the process-global leak counter across its own GC. Discarding the
@@ -224,6 +226,8 @@ func TestWritePathGates_ResultIdentity(t *testing.T) {
 	offEng = NewEngineWithOptions(offEng.g, EngineOptions{
 		DisableMinLabelScan: true, DisableBitmapIntersection: true,
 	})
+	// Count on this arm too, or its "did not re-anchor" check could not fail (rmp #3370).
+	offEng.countMemoHitsForTest = true
 
 	before := minLabelScanBuildCount.Load()
 	drain(t, on, stmt)

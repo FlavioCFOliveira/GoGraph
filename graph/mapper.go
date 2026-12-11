@@ -269,7 +269,29 @@ type mapperShard[N comparable] struct {
 	// ([Mapper.PublishReservation]) with no mapper lock; read by the interner
 	// under s.mu. Monotone non-decreasing; math.MaxUint64 means unlimited.
 	idLimit atomic.Uint64
-	mu      sync.RWMutex
+	// live publishes what [Mapper.Exists] needs to answer without the lock
+	// (rmp #3337): the length of reverse in the low 63 bits, and in the top bit
+	// ([mapperLiveSlow]) whether the shard holds a hole or a tail. Written only by
+	// [mapperShard.publishLiveLocked], under the write lock, after every
+	// mutation of reverse, holes or the tail; read with one atomic load.
+	live atomic.Uint64
+	mu   sync.RWMutex
+}
+
+// mapperLiveSlow is the top bit of [mapperShard.live]: set while the shard has a
+// hole or a tail, whose slots only the locked [Mapper.Resolve] can classify.
+const mapperLiveSlow = uint64(1) << 63
+
+// publishLiveLocked stores the shard's current [mapperShard.live] word. The
+// caller holds s.mu for writing and has finished mutating the shard: until the
+// store, a lock-free reader sees the state before the mutation, which is the
+// state a reader that took the read lock just before the writer would see.
+func (s *mapperShard[N]) publishLiveLocked() {
+	w := uint64(len(s.reverse))
+	if s.holeCount != 0 || s.tailLen != 0 {
+		w |= mapperLiveSlow
+	}
+	s.live.Store(w)
 }
 
 // The tail's page size, and the gap past the end of reverse at which a new key
@@ -629,6 +651,7 @@ func (m *Mapper[N]) internSlowHook(s *mapperShard[N], shardIdx uint64, k N, onCr
 	if id, ok := m.lookupLocked(s, shardIdx, k); ok {
 		return id, false
 	}
+	defer s.publishLiveLocked()
 	// The new key takes the shard's high-water mark. It equals len(reverse)
 	// except after a restore that named a higher next, when the indices in
 	// between become holes: ids that were reserved and never born.
@@ -689,6 +712,30 @@ func (m *Mapper[N]) Resolve(id NodeID) (N, bool) {
 		return zero, false
 	}
 	return s.reverse[idx], true
+}
+
+// Exists reports whether id names an interned value: exactly the second result
+// of [Mapper.Resolve], without the value (rmp #3337).
+//
+// Concurrency: safe for concurrent use with every other method. On a shard that
+// holds no hole and no tail — every shard of a mapper that never released a key
+// and was not restored from a snapshot with holes — it takes no lock and
+// performs one atomic load: the answer is whether id's intra index lies below
+// the shard's published length. A mutation becomes visible to it when the
+// writer publishes, still under the write lock, after the mutation is complete;
+// an Exists that loads the word before that answers as of the state before the
+// mutation, as a [Mapper.Resolve] that took the read lock before the writer
+// would. A key being released concurrently ([Mapper.Unplace]) therefore reads
+// as present until the release is complete and absent afterwards, and its hole
+// then routes every later Exists on that shard through [Mapper.Resolve], which
+// classifies holes and tail slots under the read lock.
+func (m *Mapper[N]) Exists(id NodeID) bool {
+	shardIdx, idx := unpackNodeID(id)
+	if w := m.shards[shardIdx].live.Load(); w&mapperLiveSlow == 0 {
+		return idx < w
+	}
+	_, ok := m.Resolve(id)
+	return ok
 }
 
 // Walk invokes fn for every interned (NodeID, value) pair, skipping holes, taking

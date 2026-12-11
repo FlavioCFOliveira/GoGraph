@@ -30,12 +30,24 @@ func TestHeapShape_PerNode_AdjEntry(t *testing.T) {
 	// the one the B-10 measurements actually describe. The type parameter does
 	// not change the size here: every field of adjEntry is a pointer, an atomic
 	// pointer or a slice header, none of which embeds a W.
-	const want = 120
+	//
+	// 128 since rmp #3305, which added hidx, the lazily built handle-to-slot
+	// index (one atomic pointer, 8 B, one pointer slot). The resident cost did
+	// not change: the runtime's size class for both 120 and 128 bytes is 128, so
+	// an adjEntry occupied 128 bytes before the field too. The mark cost rose by
+	// one pointer slot per entry (~0.52 ns per collection, rmp #2650). The B-10
+	// figures of docs/audit-bottlenecks-2026-08-27.md §3.5 were not re-measured.
+	//
+	// rmp #3340 replaced hidx with idx, one atomic pointer to a lazily built
+	// holder of both the handle index and the destination-ordered slot index,
+	// so the size and the pointer-slot count did not change.
+	const want = 128
 	if got := unsafe.Sizeof(adjEntry[float64]{}); got != want {
 		t.Fatalf("unsafe.Sizeof(adjEntry[float64]{}) = %d, want %d.\n"+
 			"Composition: aux AuxColumn (interface, 16) + ver atomic.Pointer (8) + four "+
-			"slice headers at 24 each — neighbours, weights, handles, labels — = 120, of "+
-			"which 15 of the 15 words are pointer-bearing or slice headers.\n"+
+			"slice headers at 24 each — neighbours, weights, handles, labels — + idx "+
+			"atomic.Pointer (8) = 128, of which 16 of the 16 words are pointer-bearing or "+
+			"slice headers.\n"+
 			"One adjEntry is live per node with outgoing edges, so a change here is a "+
 			"change to the module's resident memory AND to the mark cost of every "+
 			"resident graph. It needs a re-measurement of the B-10 figures in "+

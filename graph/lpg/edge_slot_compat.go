@@ -96,7 +96,7 @@ func (g *Graph[N, W]) replayEdgeLabelByHandle(srcID, dstID graph.NodeID, handle 
 		return err
 	}
 	return g.direct(func(tx *writeCtx) error {
-		return g.setEdgeLabelByHandleRaw(srcID, dstID, handle, name, tx)
+		return g.setEdgeLabelByHandleMode(srcID, dstID, handle, name, true, tx)
 	})
 }
 
@@ -108,7 +108,7 @@ func (g *Graph[N, W]) replayEdgeLabelByHandle(srcID, dstID graph.NodeID, handle 
 // Safe for concurrent use.
 func (g *Graph[N, W]) replayRemoveEdgeInstanceByHandle(srcID, dstID graph.NodeID, handle uint64) error {
 	return g.direct(func(tx *writeCtx) error {
-		g.removeEdgeInstanceByHandleRaw(srcID, dstID, handle, tx)
+		g.removeEdgeInstanceByHandleRaw(srcID, dstID, handle, false, tx)
 		return nil
 	})
 }
@@ -141,8 +141,8 @@ func forEachHandlelessEdgePropertyAny(g any, srcID, dstID graph.NodeID, snap any
 // Safe for concurrent use.
 func (g *Graph[N, W]) forEachHandlelessEdgePropertyByIDAsOf(srcID, dstID graph.NodeID, snap *Snapshot, visit func(name string, v PropertyValue)) {
 	v := g.EntryViewAsOf(srcID, snap)
-	block := asEdgePropCols(v.Aux)
-	if block == nil {
+	block := propsOf(v.Aux)
+	if block.none() {
 		return
 	}
 	nbs, hs := v.Neighbours, v.Handles

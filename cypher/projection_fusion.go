@@ -58,6 +58,7 @@ package cypher
 // combination. The class check means fusion never depends on it having done so.
 
 import (
+	"reflect"
 	"sync/atomic"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
@@ -170,6 +171,17 @@ type fusableProjItem struct {
 	expr ast.Expression
 	use  map[string]*nodeScalarUse
 	idx  int
+	// owned marks an item whose value can carry a variable it loads whole (rmp
+	// #3326): its context takes no lazy arena ([evalRowPooledOwned]).
+	owned bool
+	// fresh marks an item whose plan is a [newRefsRowBindPlan]: its context is
+	// built on fresh slots ([rowBindPlan.fresh]).
+	fresh bool
+	// plan is the item's own bind plan, the one its unfused closure reads. The
+	// fused closure's unbracketed fallback reads the same plan rather than making
+	// a second one from the same inputs, which cost an allocation and a fresh
+	// resolution per item per execution (rmp #3329).
+	plan *rowBindPlan
 }
 
 // projRowBinder is the [exec.RowBinder] that holds one projection body's shared
@@ -214,6 +226,20 @@ type projRowBinder struct {
 	bound  bool
 	// built reports that ctx holds the current row's context.
 	built bool
+	// owned and fresh are the OR of the fused items' flags (rmp #3326): an owned
+	// item forbids the lazy arena, a fresh one the pooled slots.
+	owned, fresh bool
+	// fnsBuf backs the item closures [newProjRowBinder] returns for a body of at
+	// most [projFusedFnsInline] items, so the slice costs no allocation of its own
+	// (rmp #3345). Written only by newProjRowBinder.
+	fnsBuf [projFusedFnsInline]func(exec.Row) (expr.Value, error)
+	// exprs holds each fused item's direct reference to its expression bound
+	// to bp's slots, nil until the item's first bracketed row (rmp #3352): the
+	// items share bp, so bp's single site reference serves one of them, and
+	// each item resolves its own once instead of scanning bp's program per row.
+	// Backed by exprsBuf for a body of at most [projFusedFnsInline] items.
+	exprs    []ast.Expression
+	exprsBuf [projFusedFnsInline]ast.Expression
 }
 
 // BindRow opens the shared-context window for row. The context itself is built by
@@ -248,13 +274,17 @@ func (b *projRowBinder) contextFor(row exec.Row) expr.RowContext {
 	}
 	countProjRowCtxBuild()
 	b.built = true
-	if !b.bp.gated {
+	if !b.bp.gated || b.fresh {
 		b.ctx = buildRowCtxWithUse(row, b.bp)
 		return b.ctx
 	}
 	b.pooled = acquireRowCtx(b.bp.rs.width)
 	slots := b.pooled.slotsFor(b.bp.rs.width)
-	populateRowCtx(slots, row, b.bp, b.pooled)
+	arena := b.pooled
+	if b.owned {
+		arena = nil
+	}
+	populateRowCtx(slots, row, b.bp, arena)
 	b.ctx = expr.NewRowContext(b.bp.rowLayout(), slots)
 	return b.ctx
 }
@@ -334,10 +364,14 @@ func unionNodeScalarUses(items []fusableProjItem) (map[string]*nodeScalarUse, bo
 					// context may bind the raw id only when EVERY item that names
 					// the variable reads it as a reference.
 					nodeRefOnly: u.nodeRefOnly,
+					// pathLengthOnly is AND-ed for the same reason (rmp #3335):
+					// a length-only path answers length() and nothing else.
+					pathLengthOnly: u.pathLengthOnly,
 				}
 				out[name] = m
 			} else {
 				m.nodeRefOnly = m.nodeRefOnly && u.nodeRefOnly
+				m.pathLengthOnly = m.pathLengthOnly && u.pathLengthOnly
 			}
 			for k := range u.keys {
 				m.keys[k] = struct{}{}
@@ -352,6 +386,7 @@ func unionNodeScalarUses(items []fusableProjItem) (map[string]*nodeScalarUse, bo
 			m.needsLabelList = m.needsLabelList || u.needsLabelList
 			m.needsKeyNames = m.needsKeyNames || u.needsKeyNames
 			m.needsWholeNode = m.needsWholeNode || u.needsWholeNode
+			m.keyReads += u.keyReads
 		}
 	}
 	// C1 reconciliation, on the SAME terms [analyseNodeScalarUse] applies it: a key
@@ -359,6 +394,7 @@ func unionNodeScalarUses(items []fusableProjItem) (map[string]*nodeScalarUse, bo
 	// leaves presenceKeys. Then re-intern the presence table, because the key set it
 	// is indexed by is the merged one and the per-item tables cannot answer for it.
 	for _, m := range out {
+		m.finishPrefetch()
 		for k := range m.presenceKeys {
 			if _, alsoValue := m.keys[k]; alsoValue {
 				delete(m.presenceKeys, k)
@@ -416,6 +452,7 @@ func fusionPreservesEveryItem(union map[string]*nodeScalarUse, items []fusablePr
 // general-path item in one body resolves against the same input layout, because
 // buildIRProjection does not touch the schema map until after the pass.
 func newProjRowBinder(
+	siteKey any,
 	items []fusableProjItem,
 	rs rowSchema,
 	g *lpg.ReadView[string, float64],
@@ -426,29 +463,187 @@ func newProjRowBinder(
 	if len(items) < projFusionMinItems || projFusionDisabled.Load() {
 		return nil, nil
 	}
-	union, ok := unionNodeScalarUses(items)
-	if !ok || !fusionPreservesEveryItem(union, items) {
+	union, ok := bopts.fusionUnion(siteKey, items)
+	if !ok {
 		return nil, nil
 	}
-	b := &projRowBinder{bp: newRowBindPlan(rs, bopts, g, union)}
-	fns := make([]func(exec.Row) (expr.Value, error), len(items))
+	// Keyed, so an execution of a cached plan reuses the binding program an
+	// earlier one resolved (rmp #3329). The key is distinct from every item's own
+	// key: the fused plan binds the union analysis, not any one item's.
+	var bindKey any
+	if siteKey != nil {
+		bindKey = projFusionKey{site: siteKey}
+	}
+	b := &projRowBinder{bp: newKeyedRowBindPlan(bindKey, rs, bopts, g, union)}
 	for i := range items {
-		capturedExpr := items[i].expr
+		b.owned = b.owned || items[i].owned
+		b.fresh = b.fresh || items[i].fresh
+	}
+	var fns []func(exec.Row) (expr.Value, error)
+	if len(items) <= len(b.fnsBuf) {
+		fns = b.fnsBuf[:len(items)]
+		b.exprs = b.exprsBuf[:len(items)]
+	} else {
+		fns = make([]func(exec.Row) (expr.Value, error), len(items))
+		b.exprs = make([]ast.Expression, len(items))
+	}
+	for i, it := range items {
+		capturedExpr := it.expr
 		// The item's OWN plan, for the unbracketed fallback below: it carries the
 		// item's own analysis, not the fusion union, exactly as the fallback used
-		// to pass items[i].use to evalRowPooled.
-		itemPlan := newRowBindPlan(rs, bopts, g, items[i].use)
+		// to pass items[i].use to evalRowPooled. It is the plan the item's unfused
+		// closure was built with — the same schema snapshot, analysis and freshness
+		// — so it is shared rather than made again (rmp #3329).
+		itemPlan := it.plan
+		if itemPlan == nil {
+			if it.fresh {
+				itemPlan = newRefsRowBindPlan(nil, rs, bopts, g, it.use)
+			} else {
+				itemPlan = newRowBindPlan(rs, bopts, g, it.use)
+			}
+		}
+		owned := it.owned
 		fns[i] = func(row exec.Row) (expr.Value, error) {
 			if b.bound {
-				return evalRow(bopts, capturedExpr, b.contextFor(row), params, reg)
+				ctx := b.contextFor(row)
+				e := b.exprs[i]
+				if e == nil {
+					e = b.bp.boundExpr(capturedExpr)
+					b.exprs[i] = e
+				}
+				return evalRow(bopts, e, ctx, params, reg)
 			}
 			// No bound context: a driver did not bracket this row. Correct, and
 			// counted, because the correctness is exactly what would hide the lost
 			// optimisation. See [projFusedItemUnboundCount].
 			projFusedItemUnboundCount.Add(1)
 			countProjRowCtxBuild()
+			if owned {
+				return evalRowPooledOwned(capturedExpr, row, itemPlan, params, reg)
+			}
 			return evalRowPooled(capturedExpr, row, itemPlan, params, reg)
 		}
 	}
 	return b, fns
 }
+
+// projFusionKey names a projection body's fused bind plan in the plan-cache
+// entry's program memo (rmp #3329): site is the body's layout key, its first
+// item. A distinct type, so the fused plan never shares a key with an item's own.
+type projFusionKey struct {
+	site any
+}
+
+// fusionUnionEntry is one memoised fusion decision for a projection body: the
+// per-item analyses it was derived from, the union [unionNodeScalarUses] built
+// from them, and whether the body may fuse at all. Immutable once stored.
+type fusionUnionEntry struct {
+	uses  []map[string]*nodeScalarUse
+	union map[string]*nodeScalarUse
+	ok    bool
+}
+
+// fusionUnion returns [unionNodeScalarUses] of items and whether the body may fuse
+// (the union exists and [fusionPreservesEveryItem] holds), answered from the
+// plan-cache entry's layout memo when an earlier execution derived it from the
+// same analyses (rmp #3329).
+//
+// # Why it is memoised
+//
+// The union was rebuilt on every execution — fresh maps and fresh
+// [nodeScalarUse] values — so the fused bind plan, whose program reuse compares
+// those value POINTERS ([bindProgram.reusableFor]), could never reuse a program
+// and resolved afresh every time. Measured at 8 workers on the Portal BASE point
+// lookups: unionNodeScalarUses 0.60 s and the fresh resolution 0.48 s of a 30.9 s
+// profile. A stable union is what lets the existing program memo serve the plan.
+//
+// # Why reuse is exact
+//
+// The decision is a pure function of the per-item analyses, which are immutable
+// ([nodeScalarUseMemo]). A stored entry is reused only when every item's analysis
+// has the same variables bound to the same [nodeScalarUse] pointers as the ones it
+// was derived from ([sameScalarUses]); anything else is derived afresh, exactly as
+// before. A stored union is read-only for every consumer, as the per-item
+// analyses already are.
+//
+// # Concurrency and bound
+//
+// Safe for concurrent use: entries are published once with LoadOrStore and never
+// overwritten. At most [layoutMemoMaxEntries] bodies per plan; past it every
+// execution derives afresh.
+func (b *buildOpts) fusionUnion(siteKey any, items []fusableProjItem) (map[string]*nodeScalarUse, bool) {
+	var lm *layoutMemo
+	if b != nil {
+		lm = b.layoutMemo
+	}
+	if lm == nil || siteKey == nil {
+		union, ok := unionNodeScalarUses(items)
+		return union, ok && fusionPreservesEveryItem(union, items)
+	}
+	if v, ok := lm.fusion.Load(siteKey); ok {
+		//nolint:forcetypeassert // the fusion map is unexported and only ever stores *fusionUnionEntry
+		e := v.(*fusionUnionEntry)
+		if e.matches(items) {
+			if lm.counting {
+				lm.fusionHits.Add(1)
+			}
+			return e.union, e.ok
+		}
+	}
+	union, ok := unionNodeScalarUses(items)
+	ok = ok && fusionPreservesEveryItem(union, items)
+	if lm.fusionEntries.Load() < layoutMemoMaxEntries {
+		uses := make([]map[string]*nodeScalarUse, len(items))
+		for i := range items {
+			uses[i] = items[i].use
+		}
+		if _, loaded := lm.fusion.LoadOrStore(siteKey, &fusionUnionEntry{uses: uses, union: union, ok: ok}); !loaded {
+			lm.fusionEntries.Add(1)
+		}
+	}
+	return union, ok
+}
+
+// matches reports whether e was derived from exactly the analyses of items.
+func (e *fusionUnionEntry) matches(items []fusableProjItem) bool {
+	if len(e.uses) != len(items) {
+		return false
+	}
+	for i := range items {
+		if !sameScalarUses(e.uses[i], items[i].use) {
+			return false
+		}
+	}
+	return true
+}
+
+// sameScalarUses reports whether a and b are both nil, or both non-nil and bind
+// the same names to the same [nodeScalarUse] pointers. Pointer equality suffices
+// because the analyses are immutable once memoised.
+func sameScalarUses(a, b map[string]*nodeScalarUse) bool {
+	if (a == nil) != (b == nil) || len(a) != len(b) {
+		return false
+	}
+	// The analyses come from the entry's memo, so a stored decision is normally
+	// compared with the very map it was derived from: one pointer test then
+	// answers without walking it (rmp #3338).
+	if reflect.ValueOf(a).UnsafePointer() == reflect.ValueOf(b).UnsafePointer() {
+		return true
+	}
+	for name, u := range a {
+		if w, ok := b[name]; !ok || w != u {
+			return false
+		}
+	}
+	return true
+}
+
+// projFusableInline is the number of general-path items a projection body
+// collects for the fusion decision without allocating (rmp #3338).
+const projFusableInline = 8
+
+// projFusedFnsInline is the number of fused item closures a [projRowBinder]
+// holds without a slice allocation of their own (rmp #3345). Six keeps the
+// binder in the 128-byte size class: a body of six items costs exactly the bytes
+// the separate slice cost, in one allocation fewer.
+const projFusedFnsInline = 6

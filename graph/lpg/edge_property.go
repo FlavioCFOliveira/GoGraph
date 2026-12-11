@@ -312,8 +312,8 @@ func (g *Graph[N, W]) GetEdgePropertyAsOf(src, dst N, key string, snap *Snapshot
 	}
 	// ONE entry, so the neighbours and the columnar block are the same version.
 	v := g.EntryViewAsOf(srcID, snap)
-	block := asEdgePropCols(v.Aux)
-	if block == nil {
+	block := propsOf(v.Aux)
+	if block.none() {
 		return PropertyValue{}, false
 	}
 	nbs := v.Neighbours
@@ -387,8 +387,8 @@ func (g *Graph[N, W]) EdgeHasPropertyAsOf(src, dst N, key string, snap *Snapshot
 	}
 	// ONE entry, so the neighbours and the columnar block are the same version.
 	v := g.EntryViewAsOf(srcID, snap)
-	block := asEdgePropCols(v.Aux)
-	if block == nil {
+	block := propsOf(v.Aux)
+	if block.none() {
 		return false
 	}
 	nbs := v.Neighbours
@@ -512,8 +512,8 @@ func (g *Graph[N, W]) delEdgePropertyInfo(src, dst N, key string, tx *writeCtx) 
 // neighbour is dstID — exactly the slots [Graph.delEdgePropertyInfo] would
 // clear. It reads only the validity bitmaps and allocates nothing.
 func edgeKeyOnPair[W any](v adjlist.EntryView[W], dstID graph.NodeID, keyID PropertyKeyID) bool {
-	block := asEdgePropCols(v.Aux)
-	if block == nil {
+	block := propsOf(v.Aux)
+	if block.none() {
 		return false
 	}
 	nbs := v.Neighbours
@@ -676,8 +676,8 @@ func (g *Graph[N, W]) ForEachEdgePropertyByID(srcID, dstID graph.NodeID, visit f
 // Safe for concurrent use.
 func (g *Graph[N, W]) ForEachEdgePropertyByIDAsOf(srcID, dstID graph.NodeID, snap *Snapshot, visit func(name string, pv PropertyValue)) {
 	v := g.EntryViewAsOf(srcID, snap)
-	block := asEdgePropCols(v.Aux)
-	if block == nil {
+	block := propsOf(v.Aux)
+	if block.none() {
 		return
 	}
 	nbs := v.Neighbours
@@ -697,18 +697,21 @@ func (g *Graph[N, W]) ForEachEdgePropertyByIDAsOf(srcID, dstID graph.NodeID, sna
 	}
 }
 
-// asEdgePropCols narrows the opaque [adjlist.AuxColumn] to the concrete
-// [edgePropCols] this package stores there, returning nil when the column is
-// absent. The aux column on an LPG adjacency entry is always an *edgePropCols
-// (this package is the only writer), so the type assertion never fails for a
-// non-nil column; a failed assertion yields nil and is treated as "no
-// properties", which is safe.
+// asEdgePropCols returns the write form of the opaque [adjlist.AuxColumn] this
+// package stores on an LPG adjacency entry, or nil when the column is absent.
+// A frozen block ([edgePropFrozen]) is thawed into a fresh write-form block,
+// which costs O(block): it is the entry point of a mutation, called inside an
+// [adjlist.AdjList.UpdateEntryAux] transform. Readers use [propsOf], which
+// reads either form in place. Any other dynamic type yields nil and is treated
+// as "no properties", which is safe.
 func asEdgePropCols(c adjlist.AuxColumn) *edgePropCols {
-	if c == nil {
-		return nil
+	switch b := c.(type) {
+	case *edgePropCols:
+		return b
+	case *edgePropFrozen:
+		return b.thaw()
 	}
-	b, _ := c.(*edgePropCols)
-	return b
+	return nil
 }
 
 // minInt returns the smaller of two ints.

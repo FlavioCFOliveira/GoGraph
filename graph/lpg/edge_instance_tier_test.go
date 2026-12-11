@@ -29,7 +29,7 @@ func TestEdgeInstanceAndHandleTiering(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	const n = 12 // crosses the smallLabelMax/smallBagMax=8 promotion threshold
+	const n = 12 // crosses the smallLabelMax/smallInstMax=8 promotion threshold
 	wantLabels := make([]string, n)
 	wantProps := map[string]bool{}
 	for i := 0; i < n; i++ {

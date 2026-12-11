@@ -131,18 +131,19 @@ var dstLabelQueries = []struct {
 	// gate.
 	{"untyped_hop", "MATCH (:USER)-->(:ARTICLE) RETURN count(*) AS c", 1},
 
-	// REFUSED — an already-bound destination (expand-into). ToVar names a
-	// synthetic column an equality Selection also reads, so the label predicate is
-	// not the only thing above the Expand and IntoVar vetoes the push outright.
-	{"expand_into", "MATCH (a:USER)-[:FRIEND]->(b:USER)-[:FRIEND]->(a) RETURN count(*) AS c", 0},
+	// REFUSED for the closing hop — an already-bound destination (expand-into).
+	// ToVar names a synthetic column an equality Selection also reads, so IntoVar
+	// vetoes the push outright. The FIRST hop's `(b:USER)` is a lone label on a
+	// fresh destination, which the row-mode push (rmp #3333) takes: one push.
+	{"expand_into", "MATCH (a:USER)-[:FRIEND]->(b:USER)-[:FRIEND]->(a) RETURN count(*) AS c", 1},
 	// REFUSED — a second predicate above the Expand. Pushing one conjunct earlier
 	// than another is what the single-predicate restriction exists to avoid.
 	{"two_predicates", "MATCH (:USER)-[:FRIEND]->(n:USER) WHERE n.name > 'u1' RETURN count(*) AS c", 0},
 
-	// Row-returning forms: the push is confined to the aggregate source, so these
-	// must be untouched AND identical.
-	{"rows_far_name", "MATCH (:USER)-[:FRIEND]->(u:USER) RETURN u.name AS n ORDER BY n", 0},
-	{"rows_both_names", "MATCH (a:USER)-[:FRIEND]->(b:VIP) RETURN a.name AS an, b.name AS bn ORDER BY an, bn", 0},
+	// Row-returning forms: the columnar projection chain (rmp #2106) takes the
+	// push too since rmp #3333, so each pushes once and must stay identical.
+	{"rows_far_name", "MATCH (:USER)-[:FRIEND]->(u:USER) RETURN u.name AS n ORDER BY n", 1},
+	{"rows_both_names", "MATCH (a:USER)-[:FRIEND]->(b:VIP) RETURN a.name AS an, b.name AS bn ORDER BY an, bn", 1},
 	// A GROUPED aggregate over the same hop. The push serves this too — the source
 	// is built the same way — and the grouping key is a RELATIONSHIP property, so
 	// the expansion's edge column must still reach the aggregate intact.
@@ -152,9 +153,10 @@ var dstLabelQueries = []struct {
 	{"self_loop", "MATCH (:USER)-[:SELF]->(:USER) RETURN count(*) AS c", 1},
 	// Two relationship types on one hop.
 	{"multi_type", "MATCH (:USER)-[:FRIEND|FOLLOW]->(:USER) RETURN count(*) AS c", 1},
-	// A count over a longer pattern: only the LAST hop's destination label stands
-	// alone above its Expand.
-	{"two_hops", "MATCH (:USER)-[:FRIEND]->(:USER)-[:LIKE]->(:ARTICLE) RETURN count(*) AS c", 0},
+	// A count over a longer pattern: it is built in row mode, where each hop's
+	// destination label stands alone above its own Expand, so the row-mode push
+	// (rmp #3333) takes both.
+	{"two_hops", "MATCH (:USER)-[:FRIEND]->(:USER)-[:LIKE]->(:ARTICLE) RETURN count(*) AS c", 2},
 }
 
 // dstLabelRows executes q and renders its rows as canonical strings in emission order.

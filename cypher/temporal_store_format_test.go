@@ -251,8 +251,8 @@ func TestTemporalStore_LegacySnapshotRecovers(t *testing.T) {
 	if v := fileVersion(t, dir, snapshot.PropertiesFile); v != 3 {
 		t.Fatalf("properties.bin after the checkpoint is version %d, want 3", v)
 	}
-	if v := fileVersion(t, dir, snapshot.EdgeHandlesFile); v != 4 {
-		t.Fatalf("edgehandles.bin after the checkpoint is version %d, want 4", v)
+	if v := fileVersion(t, dir, snapshot.EdgeHandlesFile); v != 5 {
+		t.Fatalf("edgehandles.bin after the checkpoint is version %d, want 5", v)
 	}
 	s = tsfOpen(t, dir)
 	defer s.close(t)

@@ -17,6 +17,7 @@
 package csr
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"iter"
@@ -62,6 +63,49 @@ type CSR[W any] struct {
 // [BuildFromAdjListLive] with the graph's live-node predicate (#1790).
 func BuildFromAdjList[N comparable, W any](adj *adjlist.AdjList[N, W]) *CSR[W] {
 	return BuildFromAdjListLive(adj, nil)
+}
+
+// BuildFromAdjListCtx is [BuildFromAdjList] honouring ctx: it polls ctx every
+// [buildPollEvery] node ids in each pass over the adjacency, and between the
+// passes, and returns nil and ctx.Err() once ctx is done. A build that
+// completes returns exactly the CSR [BuildFromAdjList] returns.
+//
+// It exists for the offline bulk publish (store/bulkimport), whose build runs
+// for seconds on a large graph and must stop promptly when the caller is
+// cancelled (rmp #3303). A ctx that can never be cancelled (Done() == nil)
+// costs nothing beyond [BuildFromAdjList].
+//
+// The caller's obligations are [BuildFromAdjList]'s: it reads the current
+// adjacency and must exclude writers for the duration.
+func BuildFromAdjListCtx[N comparable, W any](ctx context.Context, adj *adjlist.AdjList[N, W]) (*CSR[W], error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	c := buildFromAdjListRawPoll(adj, adjlist.At{}, ctx.Done())
+	if c == nil {
+		return nil, ctx.Err()
+	}
+	return c, nil
+}
+
+// buildPollEvery is how many node ids [BuildFromAdjListCtx] visits between two
+// polls of its context. A power of two, so the test is a mask. 65 536 ids is
+// well under a millisecond of build work, so cancellation lands promptly while
+// the poll stays invisible in the build's cost.
+const buildPollEvery = 1 << 16
+
+// cancelled reports whether done is closed, without blocking. A nil done (a
+// context that can never be cancelled) is never closed.
+func cancelled(done <-chan struct{}) bool {
+	if done == nil {
+		return false
+	}
+	select {
+	case <-done:
+		return true
+	default:
+		return false
+	}
 }
 
 // BuildFromAdjListAsOf is [BuildFromAdjListLive] resolving every adjacency entry
@@ -279,6 +323,13 @@ func buildFromAdjList[N comparable, W any](
 }
 
 func buildFromAdjListRaw[N comparable, W any](adj *adjlist.AdjList[N, W], at adjlist.At) *CSR[W] {
+	return buildFromAdjListRawPoll(adj, at, nil)
+}
+
+// buildFromAdjListRawPoll is [buildFromAdjListRaw] stopping early when done is
+// closed: it polls done every [buildPollEvery] ids of each pass and between
+// passes, and returns nil once it is closed. A nil done never stops the build.
+func buildFromAdjListRawPoll[N comparable, W any](adj *adjlist.AdjList[N, W], at adjlist.At, done <-chan struct{}) *CSR[W] {
 	maxID := uint64(adj.MaxNodeID())
 	if maxID == 0 {
 		return &CSR[W]{
@@ -299,6 +350,9 @@ func buildFromAdjListRaw[N comparable, W any](adj *adjlist.AdjList[N, W], at adj
 	var total uint64
 	var anyHandles bool
 	for id := uint64(0); id < maxID; id++ {
+		if id&(buildPollEvery-1) == 0 && cancelled(done) {
+			return nil
+		}
 		// The present arm calls LoadEntryH DIRECTLY. Routing both arms through
 		// one accessor that takes the instant reads better but costs the build
 		// 13.94% (measured, benchstat n=6): the common call stops being inlined.
@@ -341,6 +395,9 @@ func buildFromAdjListRaw[N comparable, W any](adj *adjlist.AdjList[N, W], at adj
 	// Pass 2: write out-edges. Two passes avoid the O(V) cost of a
 	// follow-up shift to compute offsets from edge writes.
 	for id := uint64(0); id < maxID; id++ {
+		if id&(buildPollEvery-1) == 0 && cancelled(done) {
+			return nil
+		}
 		// Skip, from the offsets pass one wrote, every id with no arc before
 		// loading its entry: on a sparse id space most ids are holes, and a
 		// second load per hole is pure waste (rmp #3151).
@@ -369,6 +426,9 @@ func buildFromAdjListRaw[N comparable, W any](adj *adjlist.AdjList[N, W], at adj
 		}
 	}
 
+	if cancelled(done) {
+		return nil
+	}
 	// Pass 3: order each source's run by the total key (destination, handle),
 	// permuting the parallel columns identically. See order.go for why this is
 	// unconditional and why the sort must be stable.

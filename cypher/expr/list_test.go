@@ -260,12 +260,21 @@ func TestList_Comprehension_FilterAndProjection(t *testing.T) {
 }
 
 func TestList_Comprehension_NullSource(t *testing.T) {
-	// [x IN null | x] → []
-	e := listComp("x", nullLit(), nil, varExpr("x"))
-	v := eval(t, e, expr.RowContext{}, nil)
-	lv, ok := v.(expr.ListValue)
-	if !ok || len(lv) != 0 {
-		t.Errorf("null source should yield empty list, got %v", v)
+	// A null source is null in, null out (rmp #3324), with or without WHERE
+	// and projection.
+	cases := []struct {
+		name                  string
+		predicate, projection ast.Expression
+	}{
+		{"projection", nil, varExpr("x")},
+		{"where", binary(varExpr("x"), ">", intLit(0)), nil},
+		{"where and projection", binary(varExpr("x"), ">", intLit(0)), binary(varExpr("x"), "*", intLit(2))},
+	}
+	for _, tc := range cases {
+		v := eval(t, listComp("x", nullLit(), tc.predicate, tc.projection), expr.RowContext{}, nil)
+		if !expr.IsNull(v) {
+			t.Errorf("%s: null source should yield null, got %v (%T)", tc.name, v, v)
+		}
 	}
 }
 

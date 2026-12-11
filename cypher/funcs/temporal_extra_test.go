@@ -1050,19 +1050,20 @@ func TestFn_Duration_Map_FractionalSeconds(t *testing.T) {
 	}
 }
 
-func TestFn_Duration_Map_NonNumericValuesIgnored(t *testing.T) {
-	// floatFromValue returns 0 for any non-numeric value.
-	m := expr.MapValue{
+// TestFn_Duration_Map_NonNumericValuesRejected: a non-numeric component is a
+// TypeError (rmp #3349), while a NULL component counts as absent.
+func TestFn_Duration_Map_NonNumericValuesRejected(t *testing.T) {
+	_, err := call(t, "duration", expr.MapValue{
 		"years":  expr.StringValue("nope"),
 		"months": expr.IntegerValue(2),
+	})
+	var te *funcs.TypeError
+	if !errors.As(err, &te) {
+		t.Fatalf("duration(bad-years) error = %v (%T), want TypeError", err, err)
 	}
-	v := mustCall(t, "duration", m)
-	dv, ok := v.(expr.DurationValue)
-	if !ok {
-		t.Fatalf("duration(bad-years) = %T", v)
-	}
-	if dv.Months != 2 {
-		t.Errorf("duration(bad-years).Months = %d, want 2", dv.Months)
+	v := mustCall(t, "duration", expr.MapValue{"years": expr.Null, "months": expr.IntegerValue(2)})
+	if dv, ok := v.(expr.DurationValue); !ok || dv.Months != 2 {
+		t.Errorf("duration({years: null, months: 2}) = %v, want P2M", v)
 	}
 }
 

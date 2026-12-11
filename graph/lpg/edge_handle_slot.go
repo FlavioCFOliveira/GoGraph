@@ -40,6 +40,7 @@ import (
 	"cmp"
 	"fmt"
 	"slices"
+	"sync/atomic"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
@@ -143,26 +144,27 @@ func (x *handleSlotIndex) find(hs []uint64, h uint64) (int, bool) {
 // [handleSlotIndex.find] before it bisects.
 const interpolationProbes = 3
 
-// slotOfHandle returns the slot of the handle column hs carrying h, or -1. b is
-// the columnar block of the same entry: on an entry of at least
-// [handleIndexMinDegree] slots its cached index answers, built and cached here
-// by compare-and-swap when absent. A miss of the index falls back to the scan,
+// slotOfHandle returns the slot of the handle column hs carrying h, or -1. x is
+// the handle-to-slot index cell of the same entry's columnar block, in either
+// form ([edgePropsView.hidxRef]), or nil without a block: on an entry of at
+// least [handleIndexMinDegree] slots its cached index answers, built and cached
+// here by compare-and-swap when absent. A miss of the index falls back to the scan,
 // so the answer never depends on the index being current. h == 0 names no slot.
 //
 // It allocates only when it builds an index, once per entry version.
-func slotOfHandle(b *edgePropCols, hs []uint64, h uint64) int {
+func slotOfHandle(x *atomic.Pointer[handleSlotIndex], hs []uint64, h uint64) int {
 	if h == 0 {
 		return -1
 	}
-	if b != nil && len(hs) >= handleIndexMinDegree {
-		x := b.hidx.Load()
-		if x == nil {
-			x = buildHandleSlotIndex(hs)
-			if !b.hidx.CompareAndSwap(nil, x) {
-				x = b.hidx.Load()
+	if x != nil && len(hs) >= handleIndexMinDegree {
+		idx := x.Load()
+		if idx == nil {
+			idx = buildHandleSlotIndex(hs)
+			if !x.CompareAndSwap(nil, idx) {
+				idx = x.Load()
 			}
 		}
-		if s, ok := x.find(hs, h); ok {
+		if s, ok := idx.find(hs, h); ok {
 			return s
 		}
 	}
@@ -178,14 +180,14 @@ func slotOfHandle(b *edgePropCols, hs []uint64, h uint64) int {
 // the entry view v when that slot's neighbour is dstID and the block spans it,
 // and ok=false otherwise: no handle, no block, no such slot, or a slot of
 // another pair.
-func handleCellSlot[W any](v *adjlist.EntryView[W], dstID graph.NodeID, handle uint64) (b *edgePropCols, slot int, ok bool) {
-	b = asEdgePropCols(v.Aux)
-	if b == nil || handle == 0 || len(v.Handles) != len(v.Neighbours) {
-		return nil, -1, false
+func handleCellSlot[W any](v *adjlist.EntryView[W], dstID graph.NodeID, handle uint64) (b edgePropsView, slot int, ok bool) {
+	b = propsOf(v.Aux)
+	if b.none() || handle == 0 || len(v.Handles) != len(v.Neighbours) {
+		return edgePropsView{}, -1, false
 	}
-	slot = slotOfHandle(b, v.Handles, handle)
-	if slot < 0 || v.Neighbours[slot] != dstID || slot >= b.length {
-		return nil, -1, false
+	slot = slotOfHandle(b.hidxRef(), v.Handles, handle)
+	if slot < 0 || v.Neighbours[slot] != dstID || slot >= b.lenOrZero() {
+		return edgePropsView{}, -1, false
 	}
 	return b, slot, true
 }
@@ -218,7 +220,7 @@ func (g *Graph[N, W]) edgeSlotEntry(srcID, dstID graph.NodeID, handle uint64, b 
 	if len(hs) != len(neighbours) {
 		return -1
 	}
-	slot := slotOfHandle(b, hs, handle)
+	slot := slotOfHandle(b.hidxRef(), hs, handle)
 	if slot < 0 || neighbours[slot] != dstID {
 		return -1
 	}
@@ -238,7 +240,7 @@ func entryHasEdgeSlot[W any](v *adjlist.EntryView[W], dstID graph.NodeID, handle
 	if handle == 0 || len(v.Handles) != len(v.Neighbours) {
 		return false
 	}
-	slot := slotOfHandle(asEdgePropCols(v.Aux), v.Handles, handle)
+	slot := slotOfHandle(propsOf(v.Aux).hidxRef(), v.Handles, handle)
 	return slot >= 0 && v.Neighbours[slot] == dstID
 }
 
@@ -321,16 +323,7 @@ func edgeKeyOnSlot[W any](v adjlist.EntryView[W], dstID graph.NodeID, handle uin
 // dstID) carries any property.
 func edgeSlotHasCells[W any](v adjlist.EntryView[W], dstID graph.NodeID, handle uint64) bool {
 	b, slot, ok := handleCellSlot(&v, dstID, handle)
-	if !ok {
-		return false
-	}
-	var tmp edgePropColumn
-	for i := range b.cols {
-		if b.colAt(i, &tmp).slotValid(slot) {
-			return true
-		}
-	}
-	return false
+	return ok && b.slotHasAny(slot)
 }
 
 // slotWriteNeeded decides whether a removal on the relationship handle of
@@ -478,11 +471,18 @@ func restoreEdgeHandleSlotsAny(g any, src graph.NodeID, recs []edgeHandleSlotRes
 //
 // Safe for concurrent use.
 func (g *Graph[N, W]) restoreEdgeHandleSlots(src graph.NodeID, recs []edgeHandleSlotRestore, countMixed bool) (missing, mixed int, err error) {
+	typed := false
 	for i := range recs {
 		for j := range recs[i].Props {
 			if err := CheckToken("property key", recs[i].Props[j].Key); err != nil {
 				return 0, 0, err
 			}
+		}
+		for _, name := range recs[i].Labels {
+			if err := CheckToken("relationship type", name); err != nil {
+				return 0, 0, err
+			}
+			typed = true
 		}
 	}
 	if len(recs) == 0 {
@@ -515,7 +515,7 @@ func (g *Graph[N, W]) restoreEdgeHandleSlots(src graph.NodeID, recs []edgeHandle
 				if cursor < len(hs) && hs[cursor] == r.Handle && r.Handle != 0 {
 					slot = cursor
 				} else {
-					slot = slotOfHandle(base, hs, r.Handle)
+					slot = slotOfHandle(base.hidxRef(), hs, r.Handle)
 				}
 				if slot < 0 || neighbours[slot] != r.Dst {
 					missing++
@@ -544,9 +544,65 @@ func (g *Graph[N, W]) restoreEdgeHandleSlots(src graph.NodeID, recs []edgeHandle
 			}
 			return b.block(), true
 		})
-		return adjErr(tx, err)
+		if err := adjErr(tx, err); err != nil || !typed {
+			return err
+		}
+		return g.restoreEdgeHandleTypes(src, recs, tx)
 	})
 	return missing, mixed, err
+}
+
+// restoreEdgeHandleTypes restores the relationship types of the edgehandles.bin
+// records recs, all of source src, inside tx (rmp #3305): each record's first
+// type goes into its slot's cell in ONE copy-on-write of src's label column for
+// the whole run, through the same cell rule as the labels.bin restore
+// ([lpgrestore.SetEdgeLabelSlotsIfFree]); a type the cell cannot take, a
+// record's further types, and the types of a record whose handle names no slot
+// go to the per-handle map, which is where every one of them went before.
+func (g *Graph[N, W]) restoreEdgeHandleTypes(src graph.NodeID, recs []edgeHandleSlotRestore, tx *writeCtx) error {
+	v := g.adj.LoadEntryView(src)
+	writes := make([]lpgrestore.LabelSlot, 0, len(recs))
+	owner := make([]int, 0, len(recs))
+	cursor := 0
+	toMap := func(r *edgeHandleSlotRestore, names []string) {
+		for _, name := range names {
+			g.addHandleTypeToMap(edgeKey{src: src, dst: r.Dst}, r.Handle, g.reg.intern(name), tx)
+		}
+	}
+	for i := range recs {
+		r := &recs[i]
+		if len(r.Labels) == 0 || r.Handle == 0 {
+			continue
+		}
+		var slot int
+		if cursor < len(v.Handles) && v.Handles[cursor] == r.Handle && v.Neighbours[cursor] == r.Dst {
+			slot = cursor
+		} else {
+			slot = viewSlotOfHandle(&v, r.Dst, r.Handle)
+		}
+		enc, fits := encodeSlotInstance(g.reg.intern(r.Labels[0]), false)
+		if slot < 0 || !fits {
+			toMap(r, r.Labels)
+			continue
+		}
+		cursor = slot + 1
+		writes = append(writes, lpgrestore.LabelSlot{Dst: r.Dst, Idx: slot, Value: enc})
+		owner = append(owner, i)
+		toMap(r, r.Labels[1:])
+	}
+	if len(writes) > 0 {
+		_, err := lpgrestore.SetEdgeLabelSlotsIfFree(g.adj, src, writes, tx.adjTx())
+		if adjErr(tx, err) != nil {
+			return tx.err()
+		}
+		for j := range writes {
+			if o := writes[j].Outcome; o == lpgrestore.LabelSlotOccupied || o == lpgrestore.LabelSlotSkipped {
+				r := &recs[owner[j]]
+				toMap(r, r.Labels[:1])
+			}
+		}
+	}
+	return tx.err()
 }
 
 // countMixedPairs returns the number of distinct destinations in neighbours

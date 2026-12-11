@@ -26,15 +26,30 @@
 //
 // This package measures 2.068 M edges/s (BenchmarkImport_LabelsAndProperties,
 // ±2 % over 6 runs), 24 % below the spike's figure, and the gap is deliberate.
-// The spike used the fused AddEdgeLabeledWithProperty; this package uses the
-// HANDLE API — AddEdgeH, then SetEdgeLabelByHandle and SetEdgePropertyByHandle —
-// because in a multigraph a pair may carry several edges and a pair-addressed
-// write would silently overwrite the first edge's type and properties with the
-// second's. 24 % is the price of not corrupting parallel edges, and it is worth
-// paying: at 2.068 M edges/s the audit's 200 000-edge dataset builds in ~97 ms,
-// so the whole import including publication is still ~150 ms — 6.5x faster than
-// Memgraph's 977 ms, 16x faster than Neo4j's 2.39 s, and four orders of
-// magnitude faster than the 35 m 33 s Cypher write path.
+// The spike used the fused AddEdgeLabeledWithProperty; this package addresses
+// each edge by its stable HANDLE, because in a multigraph a pair may carry
+// several edges and a pair-addressed write would silently overwrite the first
+// edge's type and properties with the second's. That figure was measured with
+// one write per edge for the handle, the type and each property; since rmp
+// #3306 the handle, the type and every property are written by ONE fused append
+// per edge (see "Private build" below).
+//
+// # Private build (rmp #3306)
+//
+// The graph under construction is private: no reader can reach it before
+// [Builder.Finish]. The Builder therefore builds it through internal/lpgbuild,
+// which switches the graph's MVCC versioning off for the build — no version,
+// commit record or write stamp is kept for a state no reader can ever see — and
+// back on in Finish, before the graph is handed out. The published graph is an
+// ordinary, fully versioned graph, and publication stays one atomic rename. This
+// is a deliberate, bounded exception to rmp #2311 (MVCC is mandatory), approved
+// for this package only: lpgbuild refuses a graph that has ever been written,
+// and nothing can switch an armed graph's versioning off.
+//
+// Each edge is appended with its stable handle, its relationship type in the
+// slot's label cell (rmp #3305) and all its properties in the slot's columnar
+// cells, in one O(1)-amortised append: no per-edge copy of the source's label
+// or property columns.
 //
 // # Concurrency
 //
@@ -45,12 +60,14 @@
 package bulkimport
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgbuild"
 )
 
 // ErrFinished is returned by every ingest method once [Builder.Finish] has run.
@@ -93,7 +110,8 @@ type Edge[W any] struct {
 	Src        string
 	Dst        string
 	// Type is the relationship type. Empty means an untyped edge.
-	Type   string
+	Type string
+	// Weight is the edge weight. A [Options.Weightless] build ignores it.
 	Weight W
 }
 
@@ -102,6 +120,15 @@ type Options struct {
 	// ExpectNodes, when > 0, pre-sizes the interning table to that cardinality.
 	// It is a pure capacity hint with no effect on the result.
 	ExpectNodes int
+	// Weightless builds a graph that stores no per-edge weight
+	// (adjlist.Config.Weightless): every [Edge.Weight] is ignored and every edge
+	// reads back as the zero weight, which saves one W per relationship in memory
+	// and in the published CSR. The published snapshot records the choice — its
+	// csr.bin carries no weight column (hasWeights = 0) and its manifest marks
+	// the graph weightless — so the store reopens, checkpoints and recovers as a
+	// weightless graph. Use it when the edges carry no weight; a weighted
+	// algorithm then sees the zero weight on every edge (rmp #3308).
+	Weightless bool
 }
 
 // Stats reports what an import ingested.
@@ -127,14 +154,23 @@ type Stats struct {
 // Builder is NOT safe for concurrent use. See the package documentation.
 type Builder[W any] struct {
 	g        *lpg.Graph[string, W]
+	build    lpgbuild.Builder[string, W, lpg.PropertyValue]
 	seen     map[string]struct{}
+	props    []lpgbuild.Prop[lpg.PropertyValue] // AddEdge's reused property buffer
 	stats    Stats
 	finished bool
 }
 
 // New returns a Builder over a fresh graph configured by opts.
 func New[W any](opts Options) *Builder[W] {
-	g := lpg.New[string, W](adjlist.Config{})
+	g := lpg.New[string, W](adjlist.Config{Weightless: opts.Weightless})
+	// The private build (see the package documentation): versioning off until
+	// Finish. The graph was created on the line above, so it is fresh and Begin
+	// cannot refuse it.
+	build, err := lpgbuild.Begin[string, W, lpg.PropertyValue](g)
+	if err != nil {
+		panic(fmt.Sprintf("bulkimport: private build of a fresh graph refused: %v", err))
+	}
 	// Open the exclusive-build window for the whole import. Finish closes it,
 	// which freezes every touched shard's builder before the graph is handed out.
 	g.AdjList().BeginExclusiveBuild()
@@ -142,7 +178,7 @@ func New[W any](opts Options) *Builder[W] {
 	if hint < 0 {
 		hint = 0
 	}
-	return &Builder[W]{g: g, seen: make(map[string]struct{}, hint)}
+	return &Builder[W]{g: g, build: build, seen: make(map[string]struct{}, hint)}
 }
 
 // AddNode ingests one node record, creating the node on first sight and merging
@@ -246,11 +282,13 @@ func (b *Builder[W]) AddNodes(ns []Node) error {
 // endpoint is an error rather than an implicit node creation, so a mistyped key
 // cannot silently produce a bare node.
 //
-// The edge is created through the HANDLE API ([lpg.Graph.AddEdgeH]) and its type
-// and properties are attached to that handle. That is what makes parallel edges
-// correct: in a multigraph, addressing an edge by (src, dst) alone is ambiguous,
-// so a second edge between the same pair would otherwise overwrite the first
-// one's type and properties.
+// The edge gets a stable handle, and its type and properties are attached to
+// that one relationship, in one fused append (rmp #3306). That is what makes
+// parallel edges correct: in a multigraph, addressing an edge by (src, dst)
+// alone is ambiguous, so a second edge between the same pair would otherwise
+// overwrite the first one's type and properties. The result is the one of
+// [lpg.Graph.AddEdgeH], then [lpg.Graph.SetEdgeLabelByHandle], then one
+// [lpg.Graph.SetEdgePropertyByHandle] per property in ascending key order.
 func (b *Builder[W]) AddEdge(e Edge[W]) error {
 	if b.finished {
 		return ErrFinished
@@ -265,21 +303,18 @@ func (b *Builder[W]) AddEdge(e Edge[W]) error {
 	if err := checkEdgeTokens(e.Type, e.Properties); err != nil {
 		return fmt.Errorf("bulkimport: edge %q->%q: %w", e.Src, e.Dst, err)
 	}
-	handle, err := b.g.AddEdgeH(e.Src, e.Dst, e.Weight)
+	// Ascending key order, as every write of this package: the order keys are
+	// interned in, and so a publish, is a function of the records (rmp #2519).
+	b.props = b.props[:0]
+	for _, k := range sortedKeys(e.Properties) {
+		b.props = append(b.props, lpgbuild.Prop[lpg.PropertyValue]{Key: k, Value: e.Properties[k]})
+	}
+	_, err := b.build.AddEdge(e.Src, e.Dst, e.Weight, e.Type, b.props)
+	clear(b.props) // drop the values' references until the next edge
 	if err != nil {
 		return fmt.Errorf("bulkimport: add edge %q->%q: %w", e.Src, e.Dst, err)
 	}
 	b.stats.Edges++
-	if e.Type != "" {
-		if lerr := b.g.SetEdgeLabelByHandle(e.Src, e.Dst, handle, e.Type); lerr != nil {
-			return fmt.Errorf("bulkimport: type edge %q->%q as %q: %w", e.Src, e.Dst, e.Type, lerr)
-		}
-	}
-	for _, k := range sortedKeys(e.Properties) {
-		if perr := b.g.SetEdgePropertyByHandle(e.Src, e.Dst, handle, k, e.Properties[k]); perr != nil {
-			return fmt.Errorf("bulkimport: set property %q on edge %q->%q: %w", k, e.Src, e.Dst, perr)
-		}
-	}
 	return nil
 }
 
@@ -298,6 +333,12 @@ func (b *Builder[W]) AddEdges(es []Edge[W]) error {
 // is what freezes each touched shard's builder, so a graph handed out before it
 // could still be mutated in place under a reader.
 //
+// Finish also right-sizes the adjacency ([adjlist.AdjList.Compact]): the build
+// grows every node's columns by doubling, and the slack it leaves — measured at
+// 25 B per relationship on Portal BASE, plus the edge-property columns' own —
+// would otherwise stay resident for the graph's life (rmp #3307). The graph is
+// still private here, so the pass races no reader and no writer.
+//
 // Finish is idempotent in the sense that a second call returns [ErrFinished]
 // rather than closing the window twice.
 func (b *Builder[W]) Finish() (Stats, error) {
@@ -306,6 +347,10 @@ func (b *Builder[W]) Finish() (Stats, error) {
 	}
 	b.finished = true
 	b.g.AdjList().EndExclusiveBuild()
+	// No caller can cancel a Finish, and the pass is bounded by the graph.
+	b.g.AdjList().Compact(context.Background())
+	// Versioning back on before anyone can see the graph (rmp #3306).
+	b.build.Arm()
 	return b.stats, nil
 }
 

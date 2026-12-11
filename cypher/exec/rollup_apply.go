@@ -38,6 +38,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/funcs"
+	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 )
 
 // RollUpApply is a Volcano pipeline operator that performs pattern-comprehension
@@ -56,6 +57,13 @@ type RollUpApply struct {
 	// ceiling: a positive value is an active limit and zero disables the cap
 	// (the explicit opt-out). See [resolveRollUpItems].
 	maxItems int
+
+	// mem is the operator's statement memory account (rmp #3378): each collected
+	// element grows it by memRollUpItem while the list is built, and listBytes is
+	// returned when the next outer row starts, because the finished list belongs
+	// to the consumer from then on.
+	mem       memtrack.Local
+	listBytes int64
 
 	// pull receives every child Next call of this operator (see nextRow), so the
 	// per-row pull does not heap-allocate its receiver.
@@ -112,6 +120,8 @@ func resolveRollUpItems(maxItems int) int {
 func (op *RollUpApply) Init(ctx context.Context) error {
 	op.ctx = ctx
 	op.outBuf = op.outBuf[:0]
+	op.mem.Bind(memtrack.FromContext(ctx))
+	op.listBytes = 0
 	return op.outer.Init(ctx)
 }
 
@@ -120,6 +130,10 @@ func (op *RollUpApply) Init(ctx context.Context) error {
 func (op *RollUpApply) Next(out *Row) (bool, error) {
 	if err := op.ctx.Err(); err != nil {
 		return false, err
+	}
+	if op.listBytes != 0 {
+		op.mem.Shrink(op.listBytes)
+		op.listBytes = 0
 	}
 
 	outerRow, ok, err := nextRow(op.outer, &op.pull)
@@ -200,6 +214,12 @@ func (op *RollUpApply) drainInner() (expr.ListValue, error) {
 		if op.maxItems > 0 && len(list) >= op.maxItems {
 			return nil, funcs.ErrCollectItemsExceeded
 		}
+		if op.mem.Active() {
+			if err := op.mem.Grow(memRollUpItem); err != nil {
+				return nil, err
+			}
+			op.listBytes += memRollUpItem
+		}
 		list = append(list, v)
 		// Per-collected-item cancellation: the outer per-inner-row ctx.Err()
 		// above already fires per emitted row, but an inner Next that emits in
@@ -222,6 +242,8 @@ func (op *RollUpApply) Close() error {
 	outerErr := op.outer.Close()
 	innerErr := op.inner.Close()
 	op.outBuf = nil
+	op.mem.Close()
+	op.listBytes = 0
 	if outerErr != nil {
 		return outerErr
 	}

@@ -309,25 +309,13 @@ func (g *Graph[N, W]) labelBagAsOfLocked(sh *nodeLabelShard, id graph.NodeID, st
 }
 
 // cloneLabelBag returns a deep-enough copy of b that mutating the copy cannot
-// disturb the stored version. The map form must be copied; the singleton and
-// small-slice forms are copied because the slice header aliases its backing
-// array.
+// disturb the stored version. The map form must be copied; the small form is
+// copy-on-write and needs no copy (see [labelBag.clone]).
 //
 // It is called only when a chain walk actually has an undo to apply, so a read
 // that finds no visible delta never pays for it.
 func cloneLabelBag(b labelBag) labelBag {
-	out := b
-	switch {
-	case b.m != nil:
-		out.m = make(map[LabelID]struct{}, len(b.m))
-		for k := range b.m {
-			out.m[k] = struct{}{}
-		}
-	case len(b.ids) > 0:
-		out.ids = make([]LabelID, len(b.ids))
-		copy(out.ids, b.ids)
-	}
-	return out
+	return b.clone()
 }
 
 // labelBagPlain is the non-MVCC read, exposed with the SAME signature shape as

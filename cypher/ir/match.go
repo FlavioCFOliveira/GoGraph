@@ -252,17 +252,15 @@ func (t *translator) appendOptionalInnerPath(
 	outerArgTag uint32,
 	ctx *optionalInnerCtx,
 ) (LogicalPlan, error) {
-	leadVar := leadingNodeVar(pp)
-	_, sharedWithOuter := ctx.outerVars[leadVar]
-	_, sharedWithInner := ctx.innerBound[leadVar]
-
 	if plan == nil {
+		leadVar, sharedWithOuter := correlationVar(pp, ctx.outerVars)
 		out, err := t.firstOptionalPath(pp, child, outerArgTag, leadVar, sharedWithOuter, ctx)
 		if err != nil {
 			return nil, err
 		}
 		plan = out
 	} else {
+		leadVar, sharedWithInner := correlationVar(pp, ctx.innerBound)
 		out, err := t.subsequentOptionalPath(plan, pp, leadVar, sharedWithInner, ctx)
 		if err != nil {
 			return nil, err
@@ -713,12 +711,12 @@ func (t *translator) matchPattern(pat *ast.Pattern, child LogicalPlan, optional 
 	}()
 
 	for _, pp := range pat.Paths {
-		leadVar := leadingNodeVar(pp)
-		// Detect whether this path's leading node variable is already bound by
+		// Detect whether this path's leading node variable (or, for a
+		// shortest-path binding, its trailing endpoint) is already bound by
 		// the cumulative plan. When it is, build the path with an Argument leaf
 		// re-emitting the outer row, and wrap with CorrelatedApply so the
 		// shared variable acts as a join key.
-		_, shared := boundVars[leadVar]
+		leadVar, shared := correlationVar(pp, boundVars)
 
 		if plan == nil {
 			// First path with no preceding child: build as a standalone subtree.
@@ -1089,6 +1087,29 @@ func leadingNodeVar(pp *ast.PathPattern) string {
 		return ""
 	}
 	return *pp.Head.Node.Variable
+}
+
+// correlationVar returns the variable through which pp joins the variables in
+// bound, and whether there is one. It is the leading node's variable when that
+// is bound. A shortestPath()/allShortestPaths() binding has a second candidate:
+// its search needs both endpoints on the same row, so when only the trailing
+// endpoint is bound (`MATCH (a) MATCH p = shortestPath((b)-[*]-(a))`) that
+// endpoint carries the correlation instead (rmp #3322). Any other path pattern
+// correlates through its leading node only.
+func correlationVar(pp *ast.PathPattern, bound map[string]struct{}) (string, bool) {
+	lead := leadingNodeVar(pp)
+	if _, ok := bound[lead]; ok {
+		return lead, true
+	}
+	if pp == nil || pp.Shortest == ast.ShortestNone || pp.Head == nil || pp.Head.Next == nil {
+		return lead, false
+	}
+	if to := pp.Head.Next.Node; to != nil && to.Variable != nil {
+		if _, ok := bound[*to.Variable]; ok {
+			return *to.Variable, true
+		}
+	}
+	return lead, false
 }
 
 // isPureBoundRelPath reports whether every relationship in pp is already in
@@ -1732,7 +1753,10 @@ func (t *translator) matchPathPatternWithArg(pp *ast.PathPattern, optional bool,
 // The Child plan must produce both endpoint columns. The leading endpoint is
 // bound either from outer scope (sharedLeadVar non-empty → an Argument leaf
 // carrying argTag, the same mechanism matchPathPatternWithArg uses) or by a
-// fresh scan. The trailing endpoint is reused when already in boundVars
+// fresh scan. When sharedLeadVar names the trailing endpoint instead (only it is
+// bound outside, rmp #3322) the roles swap: the trailing endpoint is the
+// Argument leaf and the leading one is scanned and cross-joined. The trailing
+// endpoint is reused when already in boundVars
 // (`MATCH (a),(b) MATCH p=shortestPath((a)-[*]-(b))`, the canonical form) and
 // otherwise scanned and cross-joined. Inline label/property predicates on
 // either endpoint are enforced as Selections so the operator only searches
@@ -1758,41 +1782,50 @@ func (t *translator) matchShortestPath(pp *ast.PathPattern, optional bool, share
 	fromVar := *from.Variable
 	toVar := *to.Variable
 
-	// Build the leading-endpoint subtree.
+	// The endpoint shared with outer scope is built first. It is the leading
+	// node unless only the trailing endpoint is bound outside (see
+	// [correlationVar], rmp #3322); the search direction is unaffected, since
+	// the ShortestPath node still reads FromVar and ToVar by name.
+	first, firstVar, second, secondVar := from, fromVar, to, toVar
+	if sharedLeadVar != "" && sharedLeadVar == toVar && sharedLeadVar != fromVar {
+		first, firstVar, second, secondVar = to, toVar, from, fromVar
+	}
+
+	// Build the first endpoint's subtree.
 	var child LogicalPlan
 	if sharedLeadVar != "" {
-		// Leading endpoint shared with outer scope: re-emit the outer row.
+		// Endpoint shared with outer scope: re-emit the outer row.
 		child = NewArgumentWithTag([]string{sharedLeadVar}, argTag)
 		boundVars[sharedLeadVar] = struct{}{}
-		if len(from.Labels) > 0 {
-			child = t.matchApplyNodeLabels(from, fromVar, child)
+		if len(first.Labels) > 0 {
+			child = t.matchApplyNodeLabels(first, firstVar, child)
 		}
-		if from.Properties != nil {
-			child = buildPropertySelection(fromVar, from.Properties, child)
+		if first.Properties != nil {
+			child = buildPropertySelection(firstVar, first.Properties, child)
 		}
-	} else if _, bound := boundVars[fromVar]; bound {
+	} else if _, bound := boundVars[firstVar]; bound {
 		// Already bound by the cumulative plan but not the shared lead (e.g. a
 		// second path in the same MATCH). An Argument leaf with no tag re-emits
 		// it; the matchPattern driver wraps us in Apply/CorrelatedApply.
-		child = NewArgument([]string{fromVar})
+		child = NewArgument([]string{firstVar})
 	} else {
-		child = t.matchNodeScan(from)
-		boundVars[fromVar] = struct{}{}
+		child = t.matchNodeScan(first)
+		boundVars[firstVar] = struct{}{}
 	}
 
-	// Bind the trailing endpoint. When already in scope it travels on the row;
+	// Bind the other endpoint. When already in scope it travels on the row;
 	// otherwise scan it and cross-join (Apply) so both columns are present.
-	if _, bound := boundVars[toVar]; !bound {
-		toScan := t.matchNodeScan(to)
-		child = NewApply(child, toScan)
-		boundVars[toVar] = struct{}{}
+	if _, bound := boundVars[secondVar]; !bound {
+		secondScan := t.matchNodeScan(second)
+		child = NewApply(child, secondScan)
+		boundVars[secondVar] = struct{}{}
 	} else {
 		// Re-enforce inline label/property predicates on the bound endpoint.
-		if len(to.Labels) > 0 {
-			child = t.matchApplyNodeLabels(to, toVar, child)
+		if len(second.Labels) > 0 {
+			child = t.matchApplyNodeLabels(second, secondVar, child)
 		}
-		if to.Properties != nil {
-			child = buildPropertySelection(toVar, to.Properties, child)
+		if second.Properties != nil {
+			child = buildPropertySelection(secondVar, second.Properties, child)
 		}
 	}
 

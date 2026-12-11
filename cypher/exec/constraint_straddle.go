@@ -161,7 +161,7 @@ func (r *ConstraintRegistry) releaseInGeneration(key ckey, val string, gen uint6
 		return
 	}
 	if vs := r.valueSets[key]; vs != nil {
-		delete(vs, val)
+		vs.remove(val)
 	}
 }
 
@@ -315,13 +315,13 @@ func (r *ConstraintRegistry) validateStraddledUnique(
 		if ct.insertedIn(c.key, s, gen, anyMark) {
 			continue
 		}
-		if _, exists := vs[s]; exists {
+		if vs.has(s) {
 			return straddleViolation(c, "UNIQUE", fmt.Sprintf("value %s already exists", humanConstraintValue(after[s])))
 		}
 		take = append(take, s)
 	}
 	for _, s := range take {
-		vs[s] = struct{}{}
+		vs.add(s)
 		ct.markReserved(c.key, s, gen|reservationInserted)
 		key, val := c.key, s
 		journal(func() {

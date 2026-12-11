@@ -94,6 +94,16 @@ type PublishResult struct {
 // directory it created and the first ancestor that already existed before
 // writing the snapshot, so the store directory's own entry survives a host
 // crash once the import is acknowledged (rmp #2970).
+//
+// # Cancellation and memory
+//
+// ctx is polled throughout: during the CSR build, inside every snapshot
+// component walk, and on every staging-buffer flush. A cancelled import returns
+// an error wrapping ctx.Err() promptly, with the staging directory removed, so
+// storeDir holds no snapshot. Each component is serialised straight into its
+// staging file, so the publish holds no in-memory image of the snapshot beside
+// the graph and its CSR (rmp #3303).
+//
 // # Weight types
 //
 // Publish persists edge weights whose Go type has a fixed width the CSR writer
@@ -203,7 +213,13 @@ func publish[W any](
 	}
 
 	snapDir := filepath.Join(storeDir, snapshotName)
-	c := csr.BuildFromAdjList[string, W](g.AdjList())
+	// The build and the snapshot write both poll ctx (rmp #3303): a cancelled
+	// import stops within one poll interval, and the staging directory is removed,
+	// so the store directory holds no snapshot.
+	c, err := csr.BuildFromAdjListCtx[string, W](ctx, g.AdjList())
+	if err != nil {
+		return res, err
+	}
 	// Branch rather than assign through a variable: a nil txn.WeightCodec must
 	// reach the snapshot package as an untyped nil, or its own nil check sees a
 	// non-nil interface holding a nil value and it calls through it.

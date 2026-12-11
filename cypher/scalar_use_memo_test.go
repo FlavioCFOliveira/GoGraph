@@ -47,12 +47,13 @@ var memoQueries = []string{
 	// so the analysis is memoised and its consumer still takes the eager path.
 	`MATCH (n:Person) WHERE n.age > 30 RETURN n`,
 	`MATCH (n:Person) RETURN id(n) AS i, labels(n) AS l`,
-	// A pattern comprehension is outside the analysis's allowlist, so this shape
+	// A list comprehension is outside the analysis's allowlist, so this shape
 	// memoises a BAILOUT — the state the two nulling call sites gate on. It has to
 	// sit inside the PREDICATE: a comprehension in the projection list never
 	// reaches analyseNodeScalarUse at all, so putting it there tests nothing (which
-	// is what TestNodeScalarUseMemoObservesBothBailoutStates caught).
-	`MATCH (n:Person) WHERE size([(n)-[:KNOWS]->(m) | m.name]) > 0 RETURN n.name AS name`,
+	// is what TestNodeScalarUseMemoObservesBothBailoutStates caught). A pattern
+	// comprehension served here until rmp #3326 brought it into the allowlist.
+	`MATCH (n:Person) WHERE size([x IN [n.age] WHERE x > 0]) > 0 RETURN n.name AS name`,
 	`MATCH (a:Person)-[r:KNOWS]->(b:Person) RETURN r.since AS s, a.name AS an`,
 	`MATCH (a:Person)-[r:KNOWS]->(b:Person) WHERE r.since IS NOT NULL RETURN b.name AS bn`,
 }
@@ -102,6 +103,7 @@ func TestNodeScalarUseMemoIsConsulted(t *testing.T) {
 	for _, q := range memoQueries {
 		t.Run(q, func(t *testing.T) {
 			e := NewEngine(g)
+			e.countMemoHitsForTest = true // the memo hit counters are off in production (rmp #3363)
 
 			// First execution: cold. Every analysed expression is a miss.
 			drainRows(t, e, q)
@@ -233,7 +235,11 @@ func TestNodeScalarUseMemoObservesBothBailoutStates(t *testing.T) {
 // the test was retargeted rather than left to pass vacuously.
 func TestNodeScalarUseMemoIsBoundedForSynthesisedPredicates(t *testing.T) {
 	g := seedHubGraph(t)
-	e := NewEngine(g)
+	// The far-endpoint label push (rmp #3333) absorbs the swap's synthesised
+	// label Selection into the mirror Expand, so the analyser would never see it;
+	// it is held off to keep the synthesis this test bounds.
+	e := NewEngineWithOptions(g, EngineOptions{DisableExpandLabelPush: true})
+	e.countMemoHitsForTest = true // the memo hit counters are off in production (rmp #3363)
 	const q = `MATCH (a:Hub)<-[:R]-(b:Leaf) RETURN a.tag AS at, b.i AS bi`
 
 	// Deliberately MORE executions than the ceiling allows entries. That is what

@@ -896,9 +896,9 @@ Your working team comprises **all available sub-agents** — global, user, and p
 | Agent | When to invoke |
 |---|---|
 | `graph-theory-expert` | Graph model selection, algorithm correctness, complexity analysis, data structure trade-offs for graphs specifically. Consult **before** choosing any algorithm or graph representation. |
-| `go-developer` | Go implementation, idiomatic patterns, module structure, Go toolchain. The primary implementation agent. |
+| `go-elite-developer` | Go implementation, idiomatic patterns, module structure, Go toolchain. The primary implementation agent. |
 | `rust-elite-developer` | Cross-language performance insight: zero-copy patterns, arena allocation, SIMD, lock-free structures. Translate findings to Go. |
-| `rust-perf-engineer` | Hot-path profiling methodology, cache behaviour, concurrency bottleneck diagnosis. Apply findings to Go benchmarks. |
+| `rust-elite-perf-engineer` | Hot-path profiling methodology, cache behaviour, concurrency bottleneck diagnosis. Apply findings to Go benchmarks. |
 | `Plan` | Architectural decisions before any sprint begins. Use for evaluating alternative designs when the stakes are high. |
 
 ### Every task is developed under a specialist sub-agent
@@ -970,8 +970,8 @@ validated.
 ### Mandatory consultation rules
 
 - **`graph-theory-expert` must be consulted** before finalising the representation of any graph type and before selecting any search or traversal algorithm.
-- **`go-developer` must validate** all Go code for idiom conformance before a task is closed.
-- **Specialists are consulted in series, never in parallel** — one returns before the next is invoked, however independent their inputs appear. Consulting `graph-theory-expert` on algorithm choice and `go-developer` on the Go implementation are two consecutive invocations, never two concurrent ones.
+- **`go-elite-developer` must validate** all Go code for idiom conformance before a task is closed.
+- **Specialists are consulted in series, never in parallel** — one returns before the next is invoked, however independent their inputs appear. Consulting `graph-theory-expert` on algorithm choice and `go-elite-developer` on the Go implementation are two consecutive invocations, never two concurrent ones.
 - **Evaluations and audits obey the same rule**: one at a time. Concurrent execution requires the user's **explicit prior authorisation** for a named task, and that authorisation lapses automatically when that task ends. Plan every evaluation or audit the work needs, then run them in series, starting the next only as one finishes.
 - Findings from specialists must be summarised in the task description or in a code comment when they influence a non-obvious design decision.
 

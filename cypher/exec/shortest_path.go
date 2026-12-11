@@ -148,6 +148,10 @@ type ShortestPath struct {
 	// shortest path. It is called with the candidate's full output row (the input
 	// row followed by the candidate path-list column).
 	pathPred func(Row) (bool, error)
+	// elem, when non-nil, carries the per-element admission predicates split out
+	// of pathPred (rmp #3315). The search then runs over the subgraph they admit
+	// instead of enumerating every path; see shortest_path_elem.go.
+	elem *elemFilter
 
 	// edgeType is the "a type filter was requested" gate; admit is the slot-aligned
 	// type column masked by the accepted set (membership, not equality). Both
@@ -209,6 +213,13 @@ type ShortestPath struct {
 	// may differ between two of them; a once-only flag served a stale table then
 	// (rmp #3190). See [revToFwdMemo].
 	revMemo revToFwdMemo
+	// revSrc, when non-nil, supplies a reverse→forward table shared across
+	// executions for the pair Init resolved (rmp #3328); see [RevToFwdSource].
+	revSrc RevToFwdSource
+
+	// anchor holds the single-source tree shared by consecutive rows with a
+	// common endpoint (rmp #3320); see shortest_path_tree.go.
+	anchor spAnchor
 
 	// pull receives every child Next call of this operator (see nextRow), so the
 	// per-row pull does not heap-allocate its receiver.
@@ -281,6 +292,15 @@ func (op *ShortestPath) WithHopBounds(minHops, maxHops int) *ShortestPath {
 	return op
 }
 
+// WithRevToFwdSource sets the source of the reverse→forward position table
+// shared across executions for the CSR pair Init resolves (rmp #3328). nil, the
+// default, builds the table per operator. See [RevToFwdSource]. It returns op
+// for chaining.
+func (op *ShortestPath) WithRevToFwdSource(src RevToFwdSource) *ShortestPath {
+	op.revSrc = src
+	return op
+}
+
 // WithOptional selects the OPTIONAL MATCH no-path behaviour (emit a Null-path
 // row) when optional is true; the default (false) drops the row when no path
 // exists, the MATCH behaviour. It returns op for chaining.
@@ -333,7 +353,8 @@ func (op *ShortestPath) Init(ctx context.Context) error {
 	// E=200k (BenchmarkRevToFwd). The DirOut policy is unchanged anyway: a table
 	// this operator never reads is pure cost however cheap it is.
 	if op.rev != nil && op.dir != DirOut {
-		op.revToFwd = op.revMemo.get(
+		op.revToFwd = op.revMemo.resolve(
+			op.revSrc, op.fwd, op.rev,
 			op.fwdVerts, op.fwdEdges, op.fwdHandles,
 			op.revVerts, op.revEdges, op.revHandles,
 		)
@@ -349,6 +370,7 @@ func (op *ShortestPath) Init(ctx context.Context) error {
 	// The type COLUMN carries the reverse answer already, built once per CSR pair
 	// and independent of which types a pattern accepts, so the per-query build is
 	// gone and the per-slot test is the same one word read.
+	op.anchor.reset()
 	return op.input.Init(ctx)
 }
 
@@ -378,13 +400,14 @@ func (op *ShortestPath) Next(out *Row) (bool, error) {
 			continue
 		}
 
-		var (
-			path  expr.Value
-			found bool
-		)
-		if op.pathPred != nil {
-			path, found, err = op.exhaustiveShortestPath(srcID, dstID, inputRow)
-		} else {
+		path, found, handled, err := op.treeShortestPath(srcID, dstID, inputRow)
+		switch {
+		case handled:
+		case op.elem != nil:
+			path, found, err = op.prunedShortestPath(srcID, dstID, inputRow)
+		case op.pathPred != nil:
+			path, found, err = op.exhaustiveShortestPath(srcID, dstID, inputRow, nil, op.pathPred)
+		default:
 			path, found, err = op.bfsShortestPath(srcID, dstID)
 		}
 		if err != nil {
@@ -534,11 +557,19 @@ func (op *ShortestPath) exhArcs(node uint64) []exhParc {
 // length — is returned. The search is bounded by op.maxHops and honours
 // op.ctx (#1780): the enumeration of satisfying paths can be exponential, so a
 // deadline or cancellation interrupts it.
-func (op *ShortestPath) exhaustiveShortestPath(src, dst uint64, inputRow Row) (expr.Value, bool, error) {
+//
+// f, when non-nil, prunes the enumeration to the subgraph its per-element
+// predicates admit (rmp #3315), and pred is then only the remaining whole-path
+// conjuncts (nil accepts every candidate). With f nil, pred is the full fused
+// predicate — the #1786 behaviour.
+func (op *ShortestPath) exhaustiveShortestPath(src, dst uint64, inputRow Row, f *elemFilter, pred func(Row) (bool, error)) (expr.Value, bool, error) {
+	if f != nil && !f.admitNode(src) {
+		return expr.Null, false, nil
+	}
 	// A zero-length path is a candidate only when src == dst and minHops == 0.
 	if src == dst && op.minHops == 0 {
 		cand := expr.ListValue{expr.IntegerValue(int64(src))}
-		okPred, err := op.testCandidate(inputRow, cand)
+		okPred, err := testPathCandidate(pred, inputRow, cand)
 		if err != nil {
 			return nil, false, err
 		}
@@ -587,15 +618,19 @@ func (op *ShortestPath) exhaustiveShortestPath(src, dst uint64, inputRow Row) (e
 				if containsRel(pp.handles, arc.handle) {
 					continue // relationship-uniqueness
 				}
+				h := hop{dstID: arc.neighbour, fwdPos: arc.fwdPos, reversed: arc.reversed}
+				if f != nil && (!f.admitRel(pp.node, h, op.fwdHandles) || !f.admitNode(arc.neighbour)) {
+					continue // outside the subgraph the element predicates admit
+				}
 				nh := make([]hop, len(pp.hops)+1)
 				copy(nh, pp.hops)
-				nh[len(pp.hops)] = hop{dstID: arc.neighbour, fwdPos: arc.fwdPos, reversed: arc.reversed}
+				nh[len(pp.hops)] = h
 				nhandles := make([]uint64, len(pp.handles)+1)
 				copy(nhandles, pp.handles)
 				nhandles[len(pp.handles)] = arc.handle
 				if arc.neighbour == dst && level >= op.minHops {
 					cand := buildHopList(src, nh, op.fwdHandles)
-					okPred, err := op.testCandidate(inputRow, cand)
+					okPred, err := testPathCandidate(pred, inputRow, cand)
 					if err != nil {
 						return nil, false, err
 					}
@@ -611,13 +646,18 @@ func (op *ShortestPath) exhaustiveShortestPath(src, dst uint64, inputRow Row) (e
 	return expr.Null, false, nil
 }
 
-// testCandidate assembles the candidate output row (inputRow followed by the
-// candidate path-list) and evaluates the fused whole-path predicate against it.
-func (op *ShortestPath) testCandidate(inputRow Row, cand expr.ListValue) (bool, error) {
+// testPathCandidate assembles the candidate output row (inputRow followed by
+// the candidate path-list) and evaluates pred against it. A nil pred accepts
+// every candidate: the element-pruned search passes nil when no whole-path
+// conjunct remains (rmp #3315).
+func testPathCandidate(pred func(Row) (bool, error), inputRow Row, cand expr.ListValue) (bool, error) {
+	if pred == nil {
+		return true, nil
+	}
 	row := make(Row, len(inputRow)+1)
 	copy(row, inputRow)
 	row[len(inputRow)] = cand
-	return op.pathPred(row)
+	return pred(row)
 }
 
 // bfsShortestCycle finds the shortest non-trivial closed trail from src back to
@@ -1008,7 +1048,10 @@ func (op *ShortestPath) bfsShortestCycleBranch(src uint64) (expr.Value, bool, er
 		frontier = next
 	}
 
-	if !found || bestLen < op.minHops {
+	// A collision found while expanding the last admitted level can close a
+	// cycle longer than maxHops (up to 2*maxHops-1): no cycle within the bound
+	// exists then, since every one of them is witnessed below that level.
+	if !found || bestLen < op.minHops || (op.maxHops != shortestNoMaxHops && bestLen > op.maxHops) {
 		return expr.Null, false, nil
 	}
 
@@ -1159,6 +1202,9 @@ func (op *ShortestPath) spExpand(node uint64, pred map[uint64]spPredEntry, dst u
 		}
 		neighbour := uint64(edges[pos])
 		if _, visited := pred[neighbour]; visited {
+			continue
+		}
+		if op.elem != nil && !op.admitArc(node, neighbour, pos, isFwd) {
 			continue
 		}
 		pred[neighbour] = spPredEntry{parent: node, rawPos: pos, fwd: isFwd}
@@ -1326,6 +1372,7 @@ func (op *ShortestPath) storageAccesses() int64 { return op.slotsRead }
 // Close closes the input operator.
 func (op *ShortestPath) Close() error {
 	op.outBuf = nil
+	op.anchor.release()
 	return op.input.Close()
 }
 
@@ -1357,6 +1404,9 @@ type AllShortestPaths struct {
 	// shortest paths that SATISFY the predicate (the minimum satisfying length),
 	// rather than all unconstrained shortest paths.
 	pathPred func(Row) (bool, error)
+	// elem, when non-nil, carries the per-element admission predicates split out
+	// of pathPred (rmp #3315); see [ShortestPath.elem].
+	elem *elemFilter
 
 	edgeType string
 
@@ -1372,6 +1422,12 @@ type AllShortestPaths struct {
 	// CorrelatedApply re-Initing this operator once per outer row builds the table
 	// once rather than once per row (rmp #2243). See [revToFwdMemo].
 	revMemo revToFwdMemo
+	// revSrc, when non-nil, supplies a reverse→forward table shared across
+	// executions for the pair Init resolved (rmp #3328); see [RevToFwdSource].
+	revSrc RevToFwdSource
+	// anchor holds the single-source tree shared by consecutive rows with a
+	// common endpoint (rmp #3320); see shortest_path_tree.go.
+	anchor spAnchor
 	// per-input-row state
 	inputRow Row
 	pending  []expr.ListValue // collected paths from last BFS
@@ -1459,6 +1515,15 @@ func (op *AllShortestPaths) WithHopBounds(minHops, maxHops int) *AllShortestPath
 	return op
 }
 
+// WithRevToFwdSource sets the source of the reverse→forward position table
+// shared across executions for the CSR pair Init resolves (rmp #3328). nil, the
+// default, builds the table per operator. See [RevToFwdSource]. It returns op
+// for chaining.
+func (op *AllShortestPaths) WithRevToFwdSource(src RevToFwdSource) *AllShortestPaths {
+	op.revSrc = src
+	return op
+}
+
 // WithOptional selects the OPTIONAL MATCH no-path behaviour (emit a single
 // Null-path row) when optional is true; the default (false) drops the row. It
 // returns op for chaining.
@@ -1493,7 +1558,8 @@ func (op *AllShortestPaths) Init(ctx context.Context) error {
 		op.revHandles = op.rev.HandlesSlice()
 		// Rebuilt only when this Init resolved a different CSR pair from the last;
 		// see [revToFwdMemo] for why Init runs once per outer row.
-		op.revToFwd = op.revMemo.get(
+		op.revToFwd = op.revMemo.resolve(
+			op.revSrc, op.fwd, op.rev,
 			op.fwdVerts, op.fwdEdges, op.fwdHandles,
 			op.revVerts, op.revEdges, op.revHandles,
 		)
@@ -1503,6 +1569,7 @@ func (op *AllShortestPaths) Init(ctx context.Context) error {
 	op.pendingNull = false
 	op.inputRow = nil
 	op.inputEOS = false
+	op.anchor.reset()
 	return op.input.Init(ctx)
 }
 
@@ -1554,7 +1621,10 @@ func (op *AllShortestPaths) Next(out *Row) (bool, error) {
 			continue
 		}
 
-		paths, err := op.bfsAllShortest(srcID, dstID)
+		paths, handled, err := op.treeAllShortest(srcID, dstID, cp)
+		if !handled {
+			paths, err = op.bfsAllShortest(srcID, dstID)
+		}
 		if err != nil {
 			return false, err
 		}
@@ -1571,8 +1641,11 @@ func (op *AllShortestPaths) Next(out *Row) (bool, error) {
 // predicate is fused (#1786) it instead runs an exhaustive search returning all
 // shortest SATISFYING paths.
 func (op *AllShortestPaths) bfsAllShortest(src, dst uint64) ([]expr.ListValue, error) {
+	if op.elem != nil {
+		return op.prunedAllShortest(src, dst, op.inputRow)
+	}
 	if op.pathPred != nil {
-		return op.exhaustiveAllShortest(src, dst, op.inputRow)
+		return op.exhaustiveAllShortest(src, dst, op.inputRow, nil, op.pathPred)
 	}
 	if src == dst {
 		if op.minHops == 0 {
@@ -1589,7 +1662,14 @@ func (op *AllShortestPaths) bfsAllShortest(src, dst uint64) ([]expr.ListValue, e
 		}
 		return op.bfsAllShortestCycle(src)
 	}
+	return op.bfsAllShortestPair(src, dst)
+}
 
+// bfsAllShortestPair is the src != dst level-synchronous BFS of
+// [AllShortestPaths.bfsAllShortest]. With element predicates configured
+// (rmp #3315) [AllShortestPaths.aspExpand] admits only the arcs and nodes they
+// accept, so the same BFS runs over the admitted subgraph.
+func (op *AllShortestPaths) bfsAllShortestPair(src, dst uint64) ([]expr.ListValue, error) {
 	// preds[nodeID] = all predecessor entries that reach nodeID at the shortest
 	// BFS distance. dist[nodeID] = the BFS level at which nodeID was first
 	// reached.
@@ -1680,12 +1760,19 @@ func (op *AllShortestPaths) exhArcs(node uint64) []exhParc {
 // path, every satisfying path of that SAME length is collected and the search
 // stops (longer paths cannot be shortest). Bounded by op.maxHops and honours
 // op.ctx (#1780).
-func (op *AllShortestPaths) exhaustiveAllShortest(src, dst uint64, inputRow Row) ([]expr.ListValue, error) {
+//
+// f and pred follow [ShortestPath.exhaustiveShortestPath]: f, when non-nil,
+// prunes the enumeration to the admitted subgraph and pred is the remaining
+// whole-path conjuncts (rmp #3315).
+func (op *AllShortestPaths) exhaustiveAllShortest(src, dst uint64, inputRow Row, f *elemFilter, pred func(Row) (bool, error)) ([]expr.ListValue, error) {
 	var out []expr.ListValue
 
+	if f != nil && !f.admitNode(src) {
+		return nil, nil
+	}
 	if src == dst && op.minHops == 0 {
 		cand := expr.ListValue{expr.IntegerValue(int64(src))}
-		okPred, err := op.testCandidate(inputRow, cand)
+		okPred, err := testPathCandidate(pred, inputRow, cand)
 		if err != nil {
 			return nil, err
 		}
@@ -1734,15 +1821,19 @@ func (op *AllShortestPaths) exhaustiveAllShortest(src, dst uint64, inputRow Row)
 				if containsRel(pp.handles, arc.handle) {
 					continue
 				}
+				h := hop{dstID: arc.neighbour, fwdPos: arc.fwdPos, reversed: arc.reversed}
+				if f != nil && (!f.admitRel(pp.node, h, op.fwdHandles) || !f.admitNode(arc.neighbour)) {
+					continue // outside the subgraph the element predicates admit
+				}
 				nh := make([]hop, len(pp.hops)+1)
 				copy(nh, pp.hops)
-				nh[len(pp.hops)] = hop{dstID: arc.neighbour, fwdPos: arc.fwdPos, reversed: arc.reversed}
+				nh[len(pp.hops)] = h
 				nhandles := make([]uint64, len(pp.handles)+1)
 				copy(nhandles, pp.handles)
 				nhandles[len(pp.handles)] = arc.handle
 				if arc.neighbour == dst && level >= op.minHops {
 					cand := buildHopList(src, nh, op.fwdHandles)
-					okPred, err := op.testCandidate(inputRow, cand)
+					okPred, err := testPathCandidate(pred, inputRow, cand)
 					if err != nil {
 						return nil, err
 					}
@@ -1764,15 +1855,6 @@ func (op *AllShortestPaths) exhaustiveAllShortest(src, dst uint64, inputRow Row)
 		frontier = next
 	}
 	return out, nil
-}
-
-// testCandidate assembles the candidate output row (inputRow followed by the
-// candidate path-list) and evaluates the fused whole-path predicate.
-func (op *AllShortestPaths) testCandidate(inputRow Row, cand expr.ListValue) (bool, error) {
-	row := make(Row, len(inputRow)+1)
-	copy(row, inputRow)
-	row[len(inputRow)] = cand
-	return op.pathPred(row)
 }
 
 // aspExpand expands edges of node at the given BFS level. isFwd selects forward
@@ -1804,6 +1886,9 @@ func (op *AllShortestPaths) aspExpand(node uint64, dist map[uint64]int, preds ma
 		existingDist, visited := dist[neighbour]
 		if visited && existingDist < level {
 			continue // reached at a shorter distance; not on any shortest path through here
+		}
+		if op.elem != nil && !op.admitArc(node, neighbour, pos, isFwd) {
+			continue
 		}
 		if !visited {
 			dist[neighbour] = level
@@ -2136,8 +2221,11 @@ func (op *AllShortestPaths) bfsAllShortestCycleBranch(src uint64) ([]expr.ListVa
 	var witnesses []witness
 	type loopW struct{ arc scanArc }
 	var selfLoops []loopW
-	type parW struct{ first, second scanArc }
-	var parallels []parW
+	// bundles groups the level-1 arcs by neighbour, in discovery order: a
+	// bundle of k >= 2 distinct relationships between src and m closes
+	// k*(k-1) ordered 2-cycles, one per ordered pair of distinct arcs (#3323).
+	var bundles [][]scanArc
+	bundleOf := map[uint64]int{}
 
 	bestLen := -1
 	consider := func(w witness) {
@@ -2149,7 +2237,6 @@ func (op *AllShortestPaths) bfsAllShortestCycleBranch(src uint64) ([]expr.ListVa
 
 	// Level-1 seeding from src.
 	seedSeen := map[uint64]struct{}{}
-	firstArcTo := map[uint64]scanArc{}
 	var frontier []uint64
 	for _, arc := range op.branchArcs(src, seedSeen) {
 		if arc.neighbour == src {
@@ -2159,14 +2246,15 @@ func (op *AllShortestPaths) bfsAllShortestCycleBranch(src uint64) ([]expr.ListVa
 			}
 			continue
 		}
-		if prev, ok := firstArcTo[arc.neighbour]; ok {
-			parallels = append(parallels, parW{first: prev, second: arc})
+		if b, ok := bundleOf[arc.neighbour]; ok {
+			bundles[b] = append(bundles[b], arc)
 			if bestLen == -1 || 2 < bestLen {
 				bestLen = 2
 			}
 			continue
 		}
-		firstArcTo[arc.neighbour] = arc
+		bundleOf[arc.neighbour] = len(bundles)
+		bundles = append(bundles, []scanArc{arc})
 		dist[arc.neighbour] = 1
 		branchTags[arc.neighbour] = map[uint64]struct{}{arc.handle: {}}
 		apreds[arc.neighbour] = []branchPred{{parent: src, arc: arc}}
@@ -2227,7 +2315,9 @@ func (op *AllShortestPaths) bfsAllShortestCycleBranch(src uint64) ([]expr.ListVa
 		frontier = next
 	}
 
-	if bestLen == -1 || bestLen < op.minHops {
+	// As in [ShortestPath.bfsShortestCycleBranch], a witness may close a cycle
+	// longer than maxHops; then no cycle within the bound exists.
+	if bestLen == -1 || bestLen < op.minHops || (op.maxHops != shortestNoMaxHops && bestLen > op.maxHops) {
 		return nil, nil
 	}
 
@@ -2267,14 +2357,21 @@ func (op *AllShortestPaths) bfsAllShortestCycleBranch(src uint64) ([]expr.ListVa
 			emit([]cycleStep{{from: src, to: src, handle: sl.arc.handle}})
 		}
 	case 2:
-		for _, p := range parallels {
-			if err := checkCtx(); err != nil {
-				return nil, err
+		for _, bundle := range bundles {
+			m := bundle[0].neighbour
+			// Every ordered pair of distinct relationships between src and m:
+			// src-(hi)-m-(hj)-src for i != j, both orientations included.
+			for i := range bundle {
+				for j := range bundle {
+					if i == j {
+						continue
+					}
+					if err := checkCtx(); err != nil {
+						return nil, err
+					}
+					emit([]cycleStep{{src, m, bundle[i].handle}, {m, src, bundle[j].handle}})
+				}
 			}
-			m := p.first.neighbour
-			// Both orientations: src-(h1)-m-(h2)-src and src-(h2)-m-(h1)-src.
-			emit([]cycleStep{{src, m, p.first.handle}, {m, src, p.second.handle}})
-			emit([]cycleStep{{src, m, p.second.handle}, {m, src, p.first.handle}})
 		}
 	default:
 		for _, w := range witnesses {
@@ -2516,6 +2613,7 @@ func (op *AllShortestPaths) storageAccesses() int64 { return op.slotsRead }
 func (op *AllShortestPaths) Close() error {
 	op.pending = nil
 	op.outBuf = nil
+	op.anchor.release()
 	return op.input.Close()
 }
 

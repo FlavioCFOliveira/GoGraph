@@ -696,6 +696,14 @@ go test ./cmd/gograph-bench -run TestCatalogueFresh -update
 | `PathsSources` | feed (fixture build) | width: int = 0 |  |
 | `PersonalisedPushPageRank` | query | epsilon: float = 1e-6, graph: string = rmat | search/centrality, graph/csr |
 | `PlannerQError` | query | dir: string = bench/perf/scripts/quality/qerror, queries: string = qe1,qe2,qe3,qe4,qe5,qe6,qe7,qe8,qe9,qe10 | cypher, cypher/explain |
+| `PortalBaseFetch` | byte (fixture build) |  | bench/perf/tasks/portalbase |
+| `PortalBaseIngest` | element (fixture build) | path: string = bulk, batch: int = 200000 | store/bulkimport, store, store/txn, store/checkpoint, graph/lpg |
+| `PortalBaseOpen` | element (fixture build) |  | store, store/recovery, cypher |
+| `PortalBaseParse` | record |  | bench/perf/tasks/portalbase |
+| `PortalBaseQuestion` | question | id: string (required) | cypher, cypher/exec, cypher/expr, graph/lpg, graph/index, graph/csr, search, search/centrality, search/community |
+| `PortalBaseQuestions` | row (fixture build) |  | cypher, graph/adjlist, graph/csr |
+| `PortalBaseSchema` | object |  | cypher, cypher/exec, graph/index |
+| `PortalBaseWrite` | question | id: string (required) | cypher, cypher/exec, graph/lpg, graph/mvcc, store/txn, store/wal |
 | `PrepareCold` | stmt |  | cypher, cypher/parser, cypher/sema, cypher/ir |
 | `PrepareWarm` | stmt |  | cypher, cypher/parser, cypher/ir |
 | `PrimMST` | node | graph: string = simple | search, graph/csr |
@@ -763,6 +771,9 @@ go test ./cmd/gograph-bench -run TestCatalogueFresh -update
 | `metrics.backend` | string | noop | process metrics backend, header only, one per run: noop or prometheus |
 | `parallel.max` | int | 4096 | maximum width of a parallel block |
 | `paths.iters` | int | 1 | per-worker repetitions of the paths kernels, written ': ${paths.iters}' |
+| `portalbase.cache` | string | /Volumes/DataAUX/datasets/portalbase/raw | download cache of the real Portal BASE snapshot (outside the repository) |
+| `portalbase.decoders` | int | 4 | goroutines decoding the source files ahead of the normaliser, plus one graph writer (0: the sequential load) |
+| `portalbase.years` | string |  | years of the real snapshot to load: empty for the scale's selection, or a comma-separated list such as 2025 |
 | `records.max` | int | 1000000 | maximum records between ClearStats controls |
 | `scale` | string | small | workload size: tiny, small or large |
 | `seed` | string |  | run seed, a decimal uint64 |

@@ -792,6 +792,8 @@ The rules are tested in the order below; the first match wins.
 
 | Go error | Neo4j error code |
 |---|---|
+| `*cypher.InTransactionsError` (a failed `IN TRANSACTIONS` batch) | `Neo.DatabaseError.Statement.ExecutionFailed` |
+| `cypher.ErrInTransactionsNotAutocommit` (`CALL { … } IN TRANSACTIONS` outside an autocommit statement) | `Neo.ClientError.Transaction.ForbiddenDueToTransactionType` |
 | `context.DeadlineExceeded` | `Neo.ClientError.Transaction.TransactionTimedOut` |
 | `context.Canceled` | `Neo.ClientError.Transaction.Terminated` |
 | `server.ErrAuthFailed` | `Neo.ClientError.Security.Unauthorized` |
@@ -808,9 +810,9 @@ The rules are tested in the order below; the first match wins.
 | `wal.ErrDurabilityFailed` | `Neo.DatabaseError.General.UnknownError` |
 | `mvcc.ErrSerializationConflict` | `Neo.TransientError.Transaction.Outdated` |
 | `mvcc.ErrSnapshotTooOld` (a snapshot revoked by the MVCC retention budget) | `Neo.TransientError.Transaction.Outdated` |
-| `cypher.ErrInTransactionsNotAutocommit` (`CALL { … } IN TRANSACTIONS` outside an autocommit statement) | `Neo.ClientError.Transaction.ForbiddenDueToTransactionType` |
-| `*cypher.InTransactionsError` (a failed `IN TRANSACTIONS` batch) | `Neo.DatabaseError.Statement.ExecutionFailed` |
-| `cypher.ErrResultRowsExceeded`, `cypher.ErrResultBytesExceeded`, `funcs.ErrCollectItemsExceeded` | `Neo.ClientError.General.LimitExceeded` |
+| `cypher.ErrMemoryPoolExhausted` (the statement memory pool, `EngineOptions.MemoryBudget`), `cypher.ErrGlobalMemoryExceeded` (the engine-wide result-byte ceiling, `EngineOptions.GlobalMaxResultBytes`) | `Neo.TransientError.General.MemoryPoolOutOfMemoryError` |
+| `cypher.ErrStatementMemoryExceeded` (`EngineOptions.MaxStatementMemory`) | `Neo.ClientError.General.TransactionOutOfMemoryError` |
+| `cypher.ErrResultRowsExceeded`, `cypher.ErrResultBytesExceeded`, `funcs.ErrCollectItemsExceeded`, `cypher.ErrAggregateDistinctMemoryExceeded`, and the operator memory caps `exec.ErrSortMemoryExceeded`, `exec.ErrDistinctMemoryExceeded`, `exec.ErrEagerMemoryExceeded`, `exec.ErrAggMemoryExceeded`, `exec.ErrHashJoinMemoryExceeded`, `exec.ErrProjectionRowTooLarge` | `Neo.ClientError.General.LimitExceeded` |
 | `*exec.ConstraintViolationError` | `Neo.ClientError.Schema.ConstraintValidationFailed` |
 | `exec.ErrConstraintViolation` (the sentinel alone, with no typed error to recover) | `Neo.ClientError.Schema.ConstraintValidationFailed` |
 | `exec.ErrConstraintNotFound` | `Neo.ClientError.Schema.ConstraintDropFailed` |

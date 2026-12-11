@@ -1,6 +1,7 @@
 package cypher
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
@@ -66,9 +67,11 @@ func TestPickEdgeTypeMatchesTheSetRule(t *testing.T) {
 }
 
 // TestMultiTypePairTypeIsUnchanged drives the materialiser end to end on a
-// Go-API pair carrying two types under a multi-type pattern, so the type the
-// row surfaces is the pair-union path through EdgeLabelsByID and pickEdgeType.
-// The expected type is computed from the same stored order with the set rule.
+// Go-API pair carrying two parallel relationships of different types under a
+// multi-type pattern. Each relationship surfaces its OWN type, read from its
+// slot (rmp #3356): w=1 is B and w=2 is A, whatever the pattern's type order.
+// Before #3356 both surfaced the pair-union pick, one type for two
+// relationships.
 func TestMultiTypePairTypeIsUnchanged(t *testing.T) {
 	g := lpg.New[string, float64](adjlist.Config{})
 	for _, k := range []string{"h", "t"} {
@@ -87,20 +90,11 @@ func TestMultiTypePairTypeIsUnchanged(t *testing.T) {
 	if len(stored) != 2 {
 		t.Fatalf("fixture stored %v, want two types on the pair", stored)
 	}
-	for _, q := range []struct{ pattern, accepted []string }{
-		{[]string{"A", "B"}, []string{"A", "B"}},
-		{[]string{"B", "A"}, []string{"B", "A"}},
-	} {
-		query := "MATCH (h)-[r:" + q.pattern[0] + "|" + q.pattern[1] + "]->(t) RETURN DISTINCT type(r) AS ty"
+	for _, pattern := range []string{"A|B", "B|A"} {
+		query := "MATCH (h)-[r:" + pattern + "]->(t) RETURN r.w AS w, type(r) AS ty ORDER BY w"
 		rows := drainRows(t, e, query)
-		want := "ty=\"" + pickEdgeTypeBySet(stored, q.accepted) + "\""
-		if len(rows) == 0 {
-			t.Fatalf("%s: no rows", query)
-		}
-		for _, r := range rows {
-			if r != want {
-				t.Fatalf("%s: row %s, want %s (stored order %v)", query, r, want, stored)
-			}
+		if want := []string{`w=1|ty="B"`, `w=2|ty="A"`}; !slices.Equal(rows, want) {
+			t.Fatalf("%s: rows %v, want %v", query, rows, want)
 		}
 	}
 }

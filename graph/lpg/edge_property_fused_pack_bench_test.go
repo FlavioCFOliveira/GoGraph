@@ -50,8 +50,8 @@ func frozenColumnBytes(tb testing.TB, degree int, fused bool) int {
 		}
 	}
 
-	frozen, ok := block.Compact().(*edgePropCols)
-	if !ok || frozen == nil {
+	frozen := block.compactHot()
+	if frozen == nil {
 		tb.Fatal("Compact returned no block")
 	}
 	for i := range frozen.cols {

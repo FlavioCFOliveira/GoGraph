@@ -677,9 +677,9 @@ func (t *translator) returnClause(r *ast.Return, child LogicalPlan) (LogicalPlan
 	// random). Append hidden projection items for any pre-projection
 	// variable referenced by ORDER BY but not already in items; the
 	// final ProduceResults below drops them again. Skipped when the
-	// projection contains aggregates — the aggregation operator's
-	// pre-projection has its own ORDER-BY rewrite (rewriteOrderByForAggregation
-	// in with.go).
+	// projection contains aggregates (and, inside appendOrderByPassthrough,
+	// when it is DISTINCT): the sort keys of a collapsing projection read its
+	// columns instead ([orderByOverProjection], rmp #3314).
 	if !hasAgg {
 		preVars := collectAllVars(planAfterComp)
 		items = appendOrderByPassthrough(items, proj, preVars, true)
@@ -703,8 +703,13 @@ func (t *translator) returnClause(r *ast.Return, child LogicalPlan) (LogicalPlan
 	// applyProjectionTail builds the plan tree bottom-up in that order so
 	// the runtime evaluation matches the spec (e.g. SKIP reads from the
 	// ordered stream, not the pre-sort one). Sort+Limit fuse into Top only
-	// when no SKIP is present.
-	plan = applyProjectionTail(plan, proj)
+	// when no SKIP is present. After DISTINCT or aggregation the sort keys
+	// read the projected columns (rmp #3314).
+	tail := proj
+	if hasAgg || proj.Distinct {
+		tail = orderByOverProjection(tail)
+	}
+	plan = applyProjectionTail(plan, tail)
 
 	// Collect output column names for ProduceResults. Hidden items are
 	// synthetic ORDER-BY passthroughs (#1805): they are emitted into the row

@@ -1,13 +1,15 @@
 package snapshot
 
 // edgehandles_columns.go — the column-encoded payload of edgehandles.bin format
-// version 3 (rmp #3153): the row-group writer and the bounded group reader both
-// loaders decode it through.
+// versions 3 to 5 (rmp #3153, #3305): the row-group writer and the bounded group
+// reader both loaders decode it through.
 //
 // # Layout
 //
-// The decompressed version-3 payload is a uint64 LE record count followed by row
-// groups. A group carries n records (1..[ehGroupMaxRecords]):
+// The decompressed version-3 and version-4 payload is a uint64 LE record count
+// followed by row groups; the version-5 payload is the row groups followed by an
+// end marker (uvarint 0) and the uint64 LE record count. A group carries n
+// records (1..[ehGroupMaxRecords]):
 //
 //	uvarint n
 //	uvarint groupLen                   byte length of the rest of the group
@@ -703,11 +705,24 @@ type ehGroupReader struct {
 	prevH     uint64
 	left      int    // records of the current group not yet read
 	remaining uint64 // records of the payload not yet in a group
+	// streamed is a version-5 payload: no declared count, the groups end at an
+	// end marker followed by the count, checked against total, the records
+	// grouped so far; ended is set once the marker has been read.
+	streamed bool
+	ended    bool
+	total    uint64
 }
 
 // reset prepares r for a payload of count records.
 func (r *ehGroupReader) reset(count uint64) {
 	r.left, r.remaining = 0, count
+	r.streamed, r.ended, r.total = false, false, 0
+}
+
+// resetStreamed prepares r for a version-5 payload (rmp #3305).
+func (r *ehGroupReader) resetStreamed() {
+	r.left, r.remaining = 0, 0
+	r.streamed, r.ended, r.total = true, false, 0
 }
 
 // release drops what r references, keeping a group buffer of bounded size.
@@ -730,8 +745,14 @@ func (r *ehGroupReader) next(br *bufio.Reader, row *edgeHandleRow) error {
 	clear(row.props)
 	row.labels, row.props = row.labels[:0], row.props[:0]
 	if r.left == 0 {
+		if r.ended {
+			return errEdgeHandlesEnd
+		}
 		if err := r.readGroup(br); err != nil {
 			return err
+		}
+		if r.ended {
+			return errEdgeHandlesEnd
 		}
 	}
 	d, err := r.rec[0].uvarint()
@@ -788,6 +809,9 @@ func (r *ehGroupReader) next(br *bufio.Reader, row *edgeHandleRow) error {
 
 // finish verifies that the payload's last group ended with its last record.
 func (r *ehGroupReader) finish() error {
+	if r.streamed && !r.ended {
+		return errors.New("payload ends before its end marker")
+	}
 	if r.left != 0 || r.remaining != 0 {
 		return fmt.Errorf("%d records of the last group were not read", r.left)
 	}
@@ -799,9 +823,30 @@ func (r *ehGroupReader) finish() error {
 func (r *ehGroupReader) readGroup(br *bufio.Reader) error {
 	n, err := binary.ReadUvarint(br)
 	if err != nil {
+		if r.streamed && errors.Is(err, io.EOF) {
+			return fmt.Errorf("payload ends before its end marker: %w", err)
+		}
 		return fmt.Errorf("group record count: %w", err)
 	}
-	if n == 0 || n > ehGroupMaxRecords || n > r.remaining {
+	if r.streamed {
+		if n == 0 {
+			// The end marker: the record count follows and must be the
+			// number of records the groups held.
+			var c [8]byte
+			if _, err := io.ReadFull(br, c[:]); err != nil {
+				return fmt.Errorf("record count after the end marker: %w", err)
+			}
+			if got := binary.LittleEndian.Uint64(c[:]); got != r.total {
+				return fmt.Errorf("record count %d after the end marker, %d records in the groups", got, r.total)
+			}
+			r.ended = true
+			return nil
+		}
+		if n > ehGroupMaxRecords {
+			return fmt.Errorf("implausible group record count %d (max %d)", n, ehGroupMaxRecords)
+		}
+		r.remaining = n // the group's records, so the shared checks below apply
+	} else if n == 0 || n > ehGroupMaxRecords || n > r.remaining {
 		return fmt.Errorf("implausible group record count %d (max %d, %d records left)", n, ehGroupMaxRecords, r.remaining)
 	}
 	glen, err := binary.ReadUvarint(br)
@@ -864,8 +909,9 @@ func (r *ehGroupReader) readGroup(br *bufio.Reader) error {
 		off += k
 	}
 	r.prevSrc, r.prevH = 0, 0
-	r.left = int(n)
+	r.left = int(n) //nolint:gosec // G115: n <= ehGroupMaxRecords (65,536), checked above on both paths
 	r.remaining -= n
+	r.total += n
 	return nil
 }
 

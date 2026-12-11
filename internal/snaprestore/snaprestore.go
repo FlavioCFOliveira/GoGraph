@@ -355,9 +355,9 @@ func (a *PropertyApplier[N, W]) Flush() {
 // to a graph. It is used by one goroutine restoring one unpublished graph; it is
 // not safe for concurrent use.
 //
-// A record's relationship types are applied when the record arrives. Its
-// property set is the cells of the relationship's adjacency slot (rmp #3137),
-// and records are applied to the slots one source node at a time: the writer
+// A record's property set is the cells of the relationship's adjacency slot
+// (rmp #3137) and its first relationship type is the slot's label cell
+// (rmp #3305), and records are applied to the slots one source node at a time: the writer
 // emits every record of a source contiguously, in slot order, so consecutive
 // records with the same source form a run, handed whole to lpg's per-source slot
 // restore through [lpgrestore.RestoreEdgeHandleSlots]. It rebuilds the source's
@@ -389,18 +389,13 @@ func NewEdgeHandleApplierWith[N comparable, W any](g *lpg.Graph[N, W], opts Edge
 // Stats returns what the applier has counted so far.
 func (a *EdgeHandleApplier[N, W]) Stats() EdgeHandleRestoreStats { return a.stats }
 
-// EdgeHandle applies one record: its relationship types at once, through lpg's
-// per-handle restore ([lpgrestore.RestoreEdgeHandle]), then the handle
-// high-water seed, so a post-recovery edge creation never re-mints a live
-// handle; its property set joins the current source's run, flushed first when
-// the record belongs to another source. A record with neither a type nor a
+// EdgeHandle applies one record: its relationship types and its property set
+// join the current source's run, flushed first when the record belongs to
+// another source, so the types are written to the slots' cells in one label
+// column rebuild per source (rmp #3305); then the handle high-water seed, so a
+// post-recovery edge creation never re-mints a live handle. A record with neither a type nor a
 // property is ignored, as the writer never emits one.
 func (a *EdgeHandleApplier[N, W]) EdgeHandle(src, dst graph.NodeID, handle uint64, labels []string, props []lpgrestore.EdgeHandleProperty[lpg.PropertyValue]) error {
-	if len(labels) > 0 {
-		if err := lpgrestore.RestoreEdgeHandle[lpg.PropertyValue](a.g, src, dst, handle, labels, nil); err != nil {
-			return err
-		}
-	}
 	if len(labels) > 0 || len(props) > 0 {
 		if a.opts.ObserveHandle != nil {
 			a.opts.ObserveHandle(src, dst, handle)
@@ -417,7 +412,11 @@ func (a *EdgeHandleApplier[N, W]) EdgeHandle(src, dst graph.NodeID, handle uint6
 		if len(props) > 0 {
 			own = slices.Clone(props)
 		}
-		a.run = append(a.run, lpgrestore.EdgeHandleSlot[lpg.PropertyValue]{Dst: dst, Handle: handle, Props: own})
+		var types []string
+		if len(labels) > 0 {
+			types = slices.Clone(labels)
+		}
+		a.run = append(a.run, lpgrestore.EdgeHandleSlot[lpg.PropertyValue]{Dst: dst, Handle: handle, Props: own, Labels: types})
 	}
 	a.g.SeedEdgeHandle(handle + 1)
 	return nil

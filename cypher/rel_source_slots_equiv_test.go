@@ -120,8 +120,15 @@ func slotsEquivOracle(t *testing.T, g *lpg.Graph[string, float64]) (whole, lazyP
 		var typ string
 		var props expr.MapValue
 		var qPresent bool
+		// The type is the relationship's own (rmp #3356): its by-handle record,
+		// else its own slot's column type plus the pair's overflow; the pair's
+		// union only for a slot with no handle or an entry with no label column.
 		if byH := g.EdgeLabelsByHandle("h", tk, h); len(byH) > 0 {
 			typ = pickEdgeType(byH, nil)
+		} else if h != 0 && i < len(ev.Labels) {
+			var own []string
+			g.ForEachSlotRelTypeByID(hID, nb, ev.Labels[i], func(n string) { own = append(own, n) })
+			typ = pickEdgeType(own, nil)
 		} else {
 			typ = pickEdgeType(g.EdgeLabels("h", tk), nil)
 		}

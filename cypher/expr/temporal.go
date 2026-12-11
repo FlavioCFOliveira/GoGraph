@@ -1424,76 +1424,277 @@ func splitDaysToSeconds(d float64) (days, nanos int64) {
 // Arithmetic primitives (used by evalArith)
 // ─────────────────────────────────────────────────────────────────────────────
 
-// AddDurationToDate adds d to dv with calendar-aware rules: months are applied
-// first (clamping to month-end), then days, then sub-day components are dropped
-// (Date has no sub-day component).
-func AddDurationToDate(dv DateValue, d DurationValue) DateValue {
-	t := time.Date(dv.Year, time.Month(dv.Month), dv.Day, 0, 0, 0, 0, time.UTC)
-	t = t.AddDate(0, int(d.Months), int(d.Days))
-	// Apply seconds & nanos by truncating to the integer day boundary.
-	if d.Seconds != 0 || d.Nanos != 0 {
-		totalNs := d.Seconds*1_000_000_000 + int64(d.Nanos)
-		dayNs := int64(86_400) * 1_000_000_000
-		dayShift := totalNs / dayNs
-		t = t.Add(time.Duration(dayShift * dayNs))
+// Supported calendar-year range of a temporal arithmetic result: the
+// ±999,999,999-year span the openCypher TCK exercises.
+const (
+	minTemporalYear = -999_999_999
+	maxTemporalYear = 999_999_999
+)
+
+// maxTemporalDayShift bounds a day shift before it reaches [time.Time]: the
+// whole supported year range spans fewer days (about 7.3e11), so a larger
+// shift from an in-range instant always leaves the range, and a bounded one
+// never overflows time.Time's internal seconds counter.
+const maxTemporalDayShift = int64(1_000_000_000_000)
+
+// maxTemporalSecondShift is [maxTemporalDayShift] expressed in seconds.
+const maxTemporalSecondShift = maxTemporalDayShift * 86_400
+
+// errTemporalOverflow returns the ArithmeticOverflow error raised when
+// temporal ± duration arithmetic leaves the supported range.
+func errTemporalOverflow(kind string) error {
+	return &EvalError{Msg: "ArithmeticOverflow: " + kind + " and duration arithmetic result is out of range"}
+}
+
+// temporalYearInRange reports whether y is a supported calendar year.
+func temporalYearInRange(y int64) bool {
+	return y >= minTemporalYear && y <= maxTemporalYear
+}
+
+// negateDurationChecked returns -d and false when a component of d is
+// math.MinInt64, whose negation is not representable.
+func negateDurationChecked(d DurationValue) (DurationValue, bool) {
+	if d.Months == math.MinInt64 || d.Days == math.MinInt64 || d.Seconds == math.MinInt64 {
+		return DurationValue{}, false
 	}
-	return DateFromTime(t)
+	return NewDuration(-d.Months, -d.Days, -d.Seconds, -d.Nanos), true
 }
 
-// SubDurationFromDate is the inverse of [AddDurationToDate].
-func SubDurationFromDate(dv DateValue, d DurationValue) DateValue {
-	return AddDurationToDate(dv, NegateDuration(d))
+// addMonthsDaysChecked applies the month and day components of a duration to
+// t on its wall clock, in that order, as [time.Time.AddDate] does. Each step
+// must land in the supported year range: the months-to-years carry is
+// computed in checked integer arithmetic before t is touched, and the day
+// shift is bounded so that time.Time cannot wrap.
+func addMonthsDaysChecked(t time.Time, months, days int64) (time.Time, bool) {
+	if months != 0 {
+		base := int64(t.Year())*12 + int64(t.Month()) - 1
+		if months > 0 && base > math.MaxInt64-months || months < 0 && base < math.MinInt64-months {
+			return t, false
+		}
+		total := base + months
+		year := total / 12
+		if total%12 < 0 {
+			year--
+		}
+		if !temporalYearInRange(year) {
+			return t, false
+		}
+	}
+	if days < -maxTemporalDayShift || days > maxTemporalDayShift {
+		return t, false
+	}
+	t = t.AddDate(0, int(months), int(days))
+	return t, temporalYearInRange(int64(t.Year()))
 }
 
-// AddDurationToLocalDateTime adds d to v: months → days → seconds → nanos.
-func AddDurationToLocalDateTime(v LocalDateTimeValue, d DurationValue) LocalDateTimeValue {
-	t := v.T.AddDate(0, int(d.Months), int(d.Days))
-	t = t.Add(time.Duration(d.Seconds)*time.Second + time.Duration(d.Nanos)*time.Nanosecond)
-	return LocalDateTimeValue{T: t}
+// addSecondsChecked adds seconds and nanos to t as an absolute shift, the
+// result [time.Time.Add] gives, without the int64-nanosecond accumulation of
+// a time.Duration. The result keeps t's location and must land in the
+// supported year range.
+func addSecondsChecked(t time.Time, seconds int64, nanos int32) (time.Time, bool) {
+	if seconds == 0 && nanos == 0 {
+		return t, true
+	}
+	if seconds < -maxTemporalSecondShift || seconds > maxTemporalSecondShift {
+		return t, false
+	}
+	t = time.Unix(t.Unix()+seconds, int64(t.Nanosecond())+int64(nanos)).In(t.Location())
+	return t, temporalYearInRange(int64(t.Year()))
 }
 
-// SubDurationFromLocalDateTime is the inverse of [AddDurationToLocalDateTime].
-func SubDurationFromLocalDateTime(v LocalDateTimeValue, d DurationValue) LocalDateTimeValue {
-	return AddDurationToLocalDateTime(v, NegateDuration(d))
+// truncatedDayShift returns the whole days in seconds+nanos/1e9, truncated
+// toward zero, without forming the nanosecond total (which overflows int64
+// beyond about 292 years). nanos is in [0, 1e9), so a negative total with a
+// non-zero nanos part is one second short of seconds in magnitude.
+func truncatedDayShift(seconds int64, nanos int32) int64 {
+	if seconds >= 0 {
+		return seconds / 86_400
+	}
+	if nanos > 0 {
+		return -((-(seconds + 1)) / 86_400)
+	}
+	if seconds == math.MinInt64 {
+		return seconds / 86_400
+	}
+	return -((-seconds) / 86_400)
 }
 
-// AddDurationToDateTime adds d to v, preserving v's zone.
-func AddDurationToDateTime(v DateTimeValue, d DurationValue) DateTimeValue {
-	t := v.T.AddDate(0, int(d.Months), int(d.Days))
-	t = t.Add(time.Duration(d.Seconds)*time.Second + time.Duration(d.Nanos)*time.Nanosecond)
-	return DateTimeValue{T: t}
+// timeOfDayShift returns the nanosecond shift d applies to a time of day,
+// reduced modulo 24 hours: months and days are ignored, and the seconds are
+// reduced before scaling so the shift never overflows.
+func timeOfDayShift(d DurationValue) int64 {
+	return (d.Seconds%86_400)*1_000_000_000 + int64(d.Nanos)
 }
 
-// SubDurationFromDateTime is the inverse of [AddDurationToDateTime].
-func SubDurationFromDateTime(v DateTimeValue, d DurationValue) DateTimeValue {
-	return AddDurationToDateTime(v, NegateDuration(d))
-}
-
-// AddDurationToLocalTime wraps modulo 24h.
-func AddDurationToLocalTime(v LocalTimeValue, d DurationValue) LocalTimeValue {
+// wrapTimeOfDay returns (nanos + shift) modulo 24 hours, in [0, 24h).
+func wrapTimeOfDay(nanos, shift int64) int64 {
 	const dayNs = int64(86_400) * 1_000_000_000
-	add := d.Seconds*1_000_000_000 + int64(d.Nanos)
-	total := (v.Nanos + add) % dayNs
+	total := (nanos + shift) % dayNs
 	if total < 0 {
 		total += dayNs
 	}
-	return LocalTimeValue{Nanos: total}
+	return total
+}
+
+// addDurationToDateChecked adds d to dv with calendar-aware rules: months are
+// applied first (clamping to month-end), then days, then the sub-day
+// components as whole days truncated toward zero (Date has no sub-day
+// component). It reports false when a step leaves the supported range.
+func addDurationToDateChecked(dv DateValue, d DurationValue) (DateValue, bool) {
+	t, ok := addMonthsDaysChecked(time.Date(dv.Year, time.Month(dv.Month), dv.Day, 0, 0, 0, 0, time.UTC), d.Months, d.Days)
+	if !ok {
+		return DateValue{}, false
+	}
+	if d.Seconds != 0 || d.Nanos != 0 {
+		// In UTC a whole-day shift equals AddDate on the day component.
+		if t, ok = addMonthsDaysChecked(t, 0, truncatedDayShift(d.Seconds, d.Nanos)); !ok {
+			return DateValue{}, false
+		}
+	}
+	return DateFromTime(t), true
+}
+
+// addDurationToInstantChecked adds d to t: months → days on the wall clock,
+// then seconds → nanos as an absolute shift. It reports false when a step
+// leaves the supported range.
+func addDurationToInstantChecked(t time.Time, d DurationValue) (time.Time, bool) {
+	t, ok := addMonthsDaysChecked(t, d.Months, d.Days)
+	if !ok {
+		return t, false
+	}
+	return addSecondsChecked(t, d.Seconds, d.Nanos)
+}
+
+// AddDurationToDate adds d to dv with calendar-aware rules: months are applied
+// first (clamping to month-end), then days, then sub-day components are
+// truncated to whole days (Date has no sub-day component). When a step leaves
+// the supported year range (±999,999,999) it returns the zero DateValue; the
+// Cypher evaluator reports that case as an ArithmeticOverflow error.
+func AddDurationToDate(dv DateValue, d DurationValue) DateValue {
+	r, _ := addDurationToDateChecked(dv, d) // overflow yields the documented zero value
+	return r
+}
+
+// SubDurationFromDate is the inverse of [AddDurationToDate], with the same
+// overflow contract.
+func SubDurationFromDate(dv DateValue, d DurationValue) DateValue {
+	n, ok := negateDurationChecked(d)
+	if !ok {
+		return DateValue{}
+	}
+	return AddDurationToDate(dv, n)
+}
+
+// AddDurationToLocalDateTime adds d to v: months → days → seconds → nanos.
+// When a step leaves the supported year range (±999,999,999) it returns the
+// zero LocalDateTimeValue; the Cypher evaluator reports that case as an
+// ArithmeticOverflow error.
+func AddDurationToLocalDateTime(v LocalDateTimeValue, d DurationValue) LocalDateTimeValue {
+	t, ok := addDurationToInstantChecked(v.T, d)
+	if !ok {
+		return LocalDateTimeValue{}
+	}
+	return LocalDateTimeValue{T: t}
+}
+
+// SubDurationFromLocalDateTime is the inverse of [AddDurationToLocalDateTime],
+// with the same overflow contract.
+func SubDurationFromLocalDateTime(v LocalDateTimeValue, d DurationValue) LocalDateTimeValue {
+	n, ok := negateDurationChecked(d)
+	if !ok {
+		return LocalDateTimeValue{}
+	}
+	return AddDurationToLocalDateTime(v, n)
+}
+
+// AddDurationToDateTime adds d to v, preserving v's zone. When a step leaves
+// the supported year range (±999,999,999) it returns the zero DateTimeValue;
+// the Cypher evaluator reports that case as an ArithmeticOverflow error.
+func AddDurationToDateTime(v DateTimeValue, d DurationValue) DateTimeValue {
+	t, ok := addDurationToInstantChecked(v.T, d)
+	if !ok {
+		return DateTimeValue{}
+	}
+	return DateTimeValue{T: t}
+}
+
+// SubDurationFromDateTime is the inverse of [AddDurationToDateTime], with the
+// same overflow contract.
+func SubDurationFromDateTime(v DateTimeValue, d DurationValue) DateTimeValue {
+	n, ok := negateDurationChecked(d)
+	if !ok {
+		return DateTimeValue{}
+	}
+	return AddDurationToDateTime(v, n)
+}
+
+// AddDurationToLocalTime wraps modulo 24h. It never overflows: months and
+// days are ignored and the seconds are reduced modulo 24h first.
+func AddDurationToLocalTime(v LocalTimeValue, d DurationValue) LocalTimeValue {
+	return LocalTimeValue{Nanos: wrapTimeOfDay(v.Nanos, timeOfDayShift(d))}
 }
 
 // SubDurationFromLocalTime is the inverse of [AddDurationToLocalTime].
 func SubDurationFromLocalTime(v LocalTimeValue, d DurationValue) LocalTimeValue {
-	return AddDurationToLocalTime(v, NegateDuration(d))
+	return LocalTimeValue{Nanos: wrapTimeOfDay(v.Nanos, -timeOfDayShift(d))}
 }
 
 // AddDurationToTime wraps modulo 24h, preserving zone offset.
 func AddDurationToTime(v TimeValue, d DurationValue) TimeValue {
-	lt := AddDurationToLocalTime(LocalTimeValue{Nanos: v.Nanos}, d)
-	return TimeValue{Nanos: lt.Nanos, OffsetSec: v.OffsetSec}
+	return TimeValue{Nanos: wrapTimeOfDay(v.Nanos, timeOfDayShift(d)), OffsetSec: v.OffsetSec}
 }
 
 // SubDurationFromTime is the inverse of [AddDurationToTime].
 func SubDurationFromTime(v TimeValue, d DurationValue) TimeValue {
-	return AddDurationToTime(v, NegateDuration(d))
+	return TimeValue{Nanos: wrapTimeOfDay(v.Nanos, -timeOfDayShift(d)), OffsetSec: v.OffsetSec}
+}
+
+// temporalPlusDuration returns t + d (or t - d when sub is set) for the
+// temporal kinds that accept a duration, reporting an ArithmeticOverflow
+// error when the result leaves the supported range. ok is false when t is
+// not such a kind.
+func temporalPlusDuration(t Value, d DurationValue, sub bool) (v Value, ok bool, err error) {
+	if sub {
+		switch t.(type) {
+		case DateValue, LocalDateTimeValue, DateTimeValue:
+			n, nok := negateDurationChecked(d)
+			if !nok {
+				return Null, true, errTemporalOverflow(t.Kind().String())
+			}
+			d = n
+		}
+	}
+	switch tv := t.(type) {
+	case DateValue:
+		r, rok := addDurationToDateChecked(tv, d)
+		if !rok {
+			return Null, true, errTemporalOverflow(t.Kind().String())
+		}
+		return r, true, nil
+	case LocalDateTimeValue:
+		r, rok := addDurationToInstantChecked(tv.T, d)
+		if !rok {
+			return Null, true, errTemporalOverflow(t.Kind().String())
+		}
+		return LocalDateTimeValue{T: r}, true, nil
+	case DateTimeValue:
+		r, rok := addDurationToInstantChecked(tv.T, d)
+		if !rok {
+			return Null, true, errTemporalOverflow(t.Kind().String())
+		}
+		return DateTimeValue{T: r}, true, nil
+	case LocalTimeValue:
+		if sub {
+			return SubDurationFromLocalTime(tv, d), true, nil
+		}
+		return AddDurationToLocalTime(tv, d), true, nil
+	case TimeValue:
+		if sub {
+			return SubDurationFromTime(tv, d), true, nil
+		}
+		return AddDurationToTime(tv, d), true, nil
+	}
+	return Null, false, nil
 }
 
 // AddDurations returns a new Duration that is the sum of a and b.
