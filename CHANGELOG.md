@@ -23,6 +23,17 @@ and the project follows [Semantic Versioning](https://semver.org/).
   `null`, map, node, relationship, path and point operands still yield `null`, and string +
   list keeps the list rule. New `expr.ToStringValue` holds the conversion `toString()` uses.
 
+### Fixed
+
+- **A temporal constructor given only a timezone returns the current instant in that zone
+  (rmp #3290).** `date({timezone: 'Europe/Lisbon'})`, `localtime(…)`, `time(…)`,
+  `localdatetime(…)` and `datetime(…)`, and their `.statement`, `.transaction` and `.realtime`
+  forms, now return the statement's current instant observed in that zone, as the openCypher
+  temporal CIP (CIP2015-08-06) and Neo4j specify; they returned `1970-01-01` or midnight
+  before. `time()` carries the zone's offset at that instant and `datetime()` the zone itself.
+  An unknown zone name still resolves to UTC. New `funcs.CurrentInZone` builds the value from
+  a given instant, so `cypher.Engine` answers the form from the frozen statement clock.
+
 [Unreleased]: https://github.com/FlavioCFOliveira/GoGraph/compare/v0.18.0...HEAD
 
 ## [0.18.0] — 2026-12-04

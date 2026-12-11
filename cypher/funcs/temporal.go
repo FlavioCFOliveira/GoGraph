@@ -16,7 +16,9 @@
 //   - Zero args: returns the current instant. We use StatementNow() for
 //     determinism and document the deviation in godoc.
 //   - One String arg: parsed via expr.Parse*.
-//   - One Map arg: built from component keys (year, month, day, ...).
+//   - One Map arg: built from component keys (year, month, day, ...). A map
+//     whose only key is "timezone" returns the current instant observed in
+//     that zone ([CurrentInZone]).
 //
 // NULL inputs propagate to NULL.
 //
@@ -102,6 +104,9 @@ func fnDate(args []expr.Value) (expr.Value, error) {
 			}
 			return d, nil
 		case expr.MapValue:
+			if loc, ok := timezoneOnly(v); ok {
+				return currentIn("date", StatementNow(), loc), nil
+			}
 			if err := checkTemporalMapKeys("date", "Date", v, keysDate); err != nil {
 				return nil, err
 			}
@@ -317,6 +322,9 @@ func fnLocalDateTime(args []expr.Value) (expr.Value, error) {
 			}
 			return d, nil
 		case expr.MapValue:
+			if loc, ok := timezoneOnly(v); ok {
+				return currentIn("localdatetime", StatementNow(), loc), nil
+			}
 			if err := checkTemporalMapKeys("localdatetime", "LocalDateTime", v, keysDate|keysTime|keysDateTime); err != nil {
 				return nil, err
 			}
@@ -357,6 +365,9 @@ func fnDateTime(args []expr.Value) (expr.Value, error) {
 			}
 			return d, nil
 		case expr.MapValue:
+			if loc, ok := timezoneOnly(v); ok {
+				return currentIn("datetime", StatementNow(), loc), nil
+			}
 			if err := checkTemporalMapKeys("datetime", "DateTime", v, keysDate|keysTime|keysDateTime|keysTimezone|keysEpoch); err != nil {
 				return nil, err
 			}
@@ -574,18 +585,12 @@ const (
 // which rejects unknown and unsupported fields (the TCK has no scenario for
 // either). "dayOfYear" is a GoGraph alias of "ordinalDay".
 //
-// A map whose only key is "timezone" is exempt for the zone-less types: per
-// the CIP it requests the current time in that zone, which this check does
-// not decide (rmp #3290).
+// A map whose only key is "timezone" never reaches this check: every
+// constructor answers it first with the current instant ([timezoneOnly]).
 //
 // When several keys are invalid, the lexically smallest is reported, so the
 // error does not depend on map iteration order.
 func checkTemporalMapKeys(fn, typ string, m expr.MapValue, allowed temporalKeyGroups) error {
-	if allowed&keysTimezone == 0 && len(m) == 1 {
-		if _, ok := m["timezone"]; ok {
-			return nil
-		}
-	}
 	bad, badKnown := "", false
 	for k := range m {
 		var g temporalKeyGroups
@@ -775,6 +780,73 @@ func splitNanos(n int64) (h, mn, s, ns int) {
 	return
 }
 
+// CurrentInZone reports whether arg is a component map whose only key is
+// "timezone" and, when it is, returns the value the temporal constructor fn
+// ("date", "localtime", "time", "localdatetime" or "datetime") yields for it:
+// the instant now observed in that zone. It reports false for any other
+// argument or constructor name.
+//
+// The openCypher temporal CIP (CIP2015-08-06-date-time, "Getting the current
+// temporal instant value") defines this form for every instant type, zoned
+// or not, and Neo4j implements it as now(clock.withZone(zone)). The zone
+// resolves as every other component map resolves it ([zoneFromMap]): an
+// unknown zone name or a non-String value yields UTC.
+//
+// The constructors registered on [DefaultRegistry] read now from
+// [StatementNow]; the engine passes its frozen statement instant instead, so
+// the form observes the same current time as the zero-argument constructors
+// of the same statement.
+//
+// CurrentInZone is safe for concurrent use.
+func CurrentInZone(fn string, now time.Time, arg expr.Value) (expr.Value, bool) {
+	m, ok := arg.(expr.MapValue)
+	if !ok {
+		return nil, false
+	}
+	loc, ok := timezoneOnly(m)
+	if !ok {
+		return nil, false
+	}
+	switch fn {
+	case "date", "localtime", "time", "localdatetime", "datetime":
+		return currentIn(fn, now, loc), true
+	}
+	return nil, false
+}
+
+// timezoneOnly reports whether m's only key is "timezone", the form that
+// requests the current instant in that zone, and returns the zone.
+func timezoneOnly(m expr.MapValue) (*time.Location, bool) {
+	if len(m) != 1 {
+		return nil, false
+	}
+	if _, ok := m["timezone"]; !ok {
+		return nil, false
+	}
+	return zoneFromMap(m), true
+}
+
+// currentIn returns the value of the temporal constructor fn for the instant
+// now observed in loc: the wall-clock date and time in loc for the local
+// types, the wall-clock time with loc's offset at that instant for Time, and
+// the instant carrying loc for DateTime. fn must be one of the five
+// constructor names; any other name yields Date.
+func currentIn(fn string, now time.Time, loc *time.Location) expr.Value {
+	t := now.In(loc)
+	switch fn {
+	case "localtime":
+		return expr.NewLocalTime(t.Hour(), t.Minute(), t.Second(), t.Nanosecond())
+	case "time":
+		_, off := t.Zone()
+		return expr.NewTime(t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), off)
+	case "localdatetime":
+		return expr.NewLocalDateTime(t.Year(), int(t.Month()), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond())
+	case "datetime":
+		return expr.DateTimeValue{T: t}
+	}
+	return expr.DateFromTime(t)
+}
+
 // zoneFromMap resolves a "timezone" key to a *time.Location. Recognises:
 //
 //   - "Z" or "UTC"          → time.UTC
@@ -892,6 +964,9 @@ func fnLocalTime(args []expr.Value) (expr.Value, error) {
 			}
 			return d, nil
 		case expr.MapValue:
+			if loc, ok := timezoneOnly(v); ok {
+				return currentIn("localtime", StatementNow(), loc), nil
+			}
 			if err := checkTemporalMapKeys("localtime", "LocalTime", v, keysTime); err != nil {
 				return nil, err
 			}
@@ -930,6 +1005,9 @@ func fnTime(args []expr.Value) (expr.Value, error) {
 			}
 			return d, nil
 		case expr.MapValue:
+			if loc, ok := timezoneOnly(v); ok {
+				return currentIn("time", StatementNow(), loc), nil
+			}
 			if err := checkTemporalMapKeys("time", "Time", v, keysTime|keysTimezone); err != nil {
 				return nil, err
 			}
