@@ -1,0 +1,1625 @@
+package undo
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"runtime/pprof"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
+	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
+	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
+	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
+	"github.com/FlavioCFOliveira/GoGraph/store/wal"
+)
+
+// purge.go — undo purge, the successor of the current engine's vacuum (sprint
+// 382 task 3428; docs/storage-format-v1.md §13.2, §14.5 PURGE, §15.6; undo
+// design N2 §3.2, §4; 3390 C5, C10, C13; decisions D5b, D9a).
+//
+// # Order and condition
+//
+// Every undo stream is a commit-ordered history list: a stream is held by one
+// writer at a time and the next holder allocates its commit timestamp after
+// the previous one published (undo design §3.2). The stream directory entry's
+// head names the oldest unpurged TXHDR (§13.2). Purge keeps a min-heap of the
+// streams whose head transaction has ended, keyed by
+//
+//   - the commit timestamp of a COMMITTED head,
+//   - freeTS+1 of a ROLLED_BACK head (its entry is ABORTED(freeTS)), so the
+//     test below is mvcc.AbortedEntryReclaimable's (3390 C10),
+//   - 0 for a head whose entry is absent from the commit-status table: a
+//     transaction of a previous incarnation (no snapshot survives a restart,
+//     undo design §6.4) or one this process already forgot.
+//
+// A pass samples the visible frontier, then the horizon
+// (mvcc.Horizon.Oldest(frontier): the fallback is sampled first, as the
+// horizon's contract requires), and purges heap tops while key ≤ horizon. An
+// undo record of T is needed only by snapshots that began before T committed,
+// so T is purged when T.commitTS ≤ horizon (format §15.6).
+//
+// # Steps for one transaction T (undo design §4.2)
+//
+//  1. Walk T's records forward from its TXHDR. Each undo page is copied out
+//     through the purge's Vacuum ring (pagecache.Vacuum: purge does not flush
+//     the shared cache); no undo latch is held while the data side latches a
+//     data page (3390 C5).
+//  2. Hand every record that needs data-side work to the [RecordPurger]: an
+//     UPDATE with FlagPurgeAction of a COMMITTED T (tombstone removal, id
+//     release, overflow-chain free, stale index entries — one PURGE REMOVE
+//     record guarded by "the record still carries T's version", so a re-run
+//     after a crash is idempotent), or an UPDATE with FlagInserted on a node
+//     or relationship of a ROLLED_BACK T (the id returns to the free set,
+//     D5b). A committed T without TXHDR HAS_PURGE_WORK is skipped page by
+//     page (firstTxHdrOff).
+//  3. Forget T in the commit-status table (mvcc.CommitStatus.Forget); its
+//     stamps then resolve as absent — committed and visible to every snapshot,
+//     which is true since T.commitTS ≤ horizon.
+//  4. Advance the directory head past T and free the undo pages wholly before
+//     the new head (one PURGE ADVANCE record: directory PUT + MAP_SET FREE).
+//
+// # Bounded ADVANCE records and leftover pages
+//
+// One ADVANCE record moves the head and frees at most advanceMaxPages pages,
+// in ascending page sequence, starting at the oldest page not yet freed, with
+// at most two distinct space-map pages, so the record fits the WAL credits of
+// one own record (ownRecordCredits: three blocks, each at most one page image).
+// The pages of a larger transaction are freed by further ADVANCE records that
+// carry no directory change. After a crash between them, the pages still to
+// free are exactly the chain reached backward from the head page through
+// prevPage links while each page is ALLOCATED in the space map, belongs to
+// the stream and carries the expected sequence; [Purger.Start] finds them and
+// frees them. A freed page reallocated since breaks the backward chain at the
+// first check that fails, so nothing is freed twice.
+//
+// # Head positions
+//
+// When T is the newest transaction of its stream, the new head is the
+// position where the next TXHDR will be appended (§13.2): the end of T's last
+// record, or offset 64 of a page already linked after it. An end at the very
+// end of a full page has no valid pointer form (offset > PageSize−16); the
+// advance is then deferred until the next transaction links its page (T is
+// already forgotten and its data-side work done; only the head waits).
+//
+// # Goroutine
+//
+// One purge worker per store (3390 C13), labelled gograph=undo-purge, started
+// by [Purger.Start] and stopped by [Purger.Close] or its context. It wakes on
+// [Purger.Notify] (the commit path, space pressure) and otherwise backs off
+// from 1 ms to 100 ms between passes that freed nothing, the bounds of the
+// current engine's vacuum (graph/lpg/mvcc_vacuum.go). A pass is bounded by
+// [PurgeConfig.MaxTxs] transactions and [PurgeConfig.MaxRecords] records; a
+// transaction larger than the record budget is resumed at the next pass.
+
+// Purge bounds and defaults.
+const (
+	// DefaultPurgeMaxTxs bounds the transactions one pass purges (InnoDB
+	// innodb_purge_batch_size insight, undo design §4.1).
+	DefaultPurgeMaxTxs = 256
+	// DefaultPurgeMaxRecords bounds the undo records one pass visits.
+	DefaultPurgeMaxRecords = 16384
+	// MaxPurgeHooks bounds the subscribers of one purge.
+	MaxPurgeHooks = 8
+	// advanceMaxPages bounds the undo pages one PURGE ADVANCE record frees.
+	advanceMaxPages = 64
+	// advanceMaxMaps bounds the distinct space-map pages of one ADVANCE.
+	advanceMaxMaps = 2
+	// advanceBodyBytes is the PURGE ADVANCE body: stream u16, reserved u16,
+	// freed u32, newHead u64, newHeadSeq u64.
+	advanceBodyBytes = 24
+	purgeMinBackoff  = time.Millisecond
+	purgeMaxBackoff  = 100 * time.Millisecond
+	// purgeStreamBytes is the RAM charged per stream of purge state.
+	purgeStreamBytes = 128
+)
+
+// Errors of purge.
+var (
+	// ErrPurgeConfig reports a [PurgeConfig] purge cannot run with.
+	ErrPurgeConfig = errors.New("undo: invalid purge configuration")
+	// ErrPurgeClosed reports a call after [Purger.Close].
+	ErrPurgeClosed = errors.New("undo: purge closed")
+	// ErrPurgeFailed is the fail-stop state of purge: a data-side action or a
+	// structural check failed. [Purger.Err] wraps it with the cause; the
+	// worker has stopped, so undo space is no longer reclaimed and writers
+	// eventually receive [ErrUndoSpace].
+	ErrPurgeFailed = errors.New("undo: purge failed; purge stopped")
+)
+
+// PurgeTx describes the transaction a [RecordPurger] call purges.
+//
+// A PurgeTx is a plain value and safe for concurrent use.
+type PurgeTx struct {
+	// TxID is the transaction id (with its flag bits, as its TXHDR holds it).
+	TxID uint64
+	// CommitTS is the commit timestamp of a COMMITTED transaction; 0 for a
+	// ROLLED_BACK one.
+	CommitTS uint64
+	// State is TxCommitted or TxRolledBack.
+	State TxState
+}
+
+// ReleasedID names an id a [RecordPurger] returned to its free set (the free
+// bit set in its PURGE REMOVE record). A zero Kind means none.
+//
+// A ReleasedID is a plain value and safe for concurrent use.
+type ReleasedID struct {
+	Kind pagefile.IDKind
+	ID   uint64
+}
+
+// RecordPurger applies the data-record side of purge for one undo record
+// (format §14.5 PURGE REMOVE, §15.6; undo design §4.2 step 3; D5b, D9a).
+//
+// Purge calls PurgeRecord on its worker goroutine, holding no latch, with the
+// record copied out of its undo page (3390 C5), for:
+//
+//   - every UPDATE record with [FlagPurgeAction] of a COMMITTED transaction:
+//     a delete stamp to remove, the stale index entries of the replaced
+//     version, the overflow chain or run it no longer references, the id of a
+//     deleted record to release;
+//   - every UPDATE record with [FlagInserted] on a [TargetNode] or
+//     [TargetRel] of a ROLLED_BACK transaction: the rollback cleared the
+//     slot, and the id returns to its free set.
+//
+// The implementation X-latches the target page and checks the guard — for a
+// committed transaction, the record's head still carries tx's version (stamp
+// == tx.TxID or stamp == tx.CommitTS); for a rolled-back insert, the slot is
+// free and the id's free bit is clear. When the guard holds it applies, in ONE
+// WAL record of type PURGE, kind REMOVE, txid tx.TxID: the slot clear that
+// keeps the id epoch (§7.5), the free-id bit (§12.9), the run and chain frees,
+// and the removal of the stale index entries (D9a). When the guard fails it
+// changes nothing, so purge re-run after a crash is idempotent. While it holds
+// the target's latch it may rewrite a stamp txid → commit ts (§7.4).
+//
+// It returns the id whose free bit it set, if any; purge then notifies its
+// [PurgeHook]s. rec's Key and Image alias purge's buffer and are valid only
+// during the call. An error means nothing was logged: ctx's error makes purge
+// retry the record at its next pass, any other error fail-stops purge.
+//
+// The data-side implementation belongs to the record and index layers (tasks
+// 3436 slot free, epoch, chain and page frees; 3425 version guard; 3438 index
+// entries). Implementations are called by one goroutine at a time.
+type RecordPurger interface {
+	PurgeRecord(ctx context.Context, tx PurgeTx, rec *Record) (ReleasedID, error)
+}
+
+// PurgeHook receives purge's notifications (task 3428: "purge horizon
+// notifications consumed by id allocators, index removal and space
+// reclamation"). It is called on the purge goroutine and must not block.
+//
+// Implementations are safe for concurrent use with their other users.
+type PurgeHook interface {
+	// IDReleased reports an id whose free bit a PURGE REMOVE record set.
+	IDReleased(kind pagefile.IDKind, id uint64)
+	// PurgedThrough reports that every transaction committed at or below
+	// commitTS is purged: pages and chains its predecessors freed may be
+	// reused (format §6, §15.6). It is called with increasing values.
+	PurgedThrough(commitTS uint64)
+}
+
+// IDReleaseHook forwards released ids to the dense id allocators
+// (pagefile.IDAllocator.Release, task 3416). A nil allocator ignores its kind.
+//
+// IDReleaseHook is safe for concurrent use: it only calls the allocators'
+// concurrent-safe Release.
+type IDReleaseHook struct {
+	Nodes *pagefile.IDAllocator
+	Rels  *pagefile.IDAllocator
+}
+
+// IDReleased implements [PurgeHook].
+func (h IDReleaseHook) IDReleased(kind pagefile.IDKind, id uint64) {
+	switch {
+	case kind == pagefile.IDNode && h.Nodes != nil:
+		h.Nodes.Release(id)
+	case kind == pagefile.IDRel && h.Rels != nil:
+		h.Rels.Release(id)
+	}
+}
+
+// PurgedThrough implements [PurgeHook]; the id allocators need only the
+// releases.
+func (IDReleaseHook) PurgedThrough(uint64) {}
+
+// PurgeConfig configures [NewPurger]. Purge uses, but does not own, every
+// component it names except Ring, which it closes in [Purger.Close].
+//
+// A PurgeConfig is a plain value; NewPurger does not retain it.
+type PurgeConfig struct {
+	// Store is the undo store purged.
+	Store *Store
+	// Status is the commit-status table whose entries purge forgets.
+	Status *mvcc.CommitStatus
+	// Horizon and Clock give the purge horizon: Horizon.Oldest(Clock.ReadTS()).
+	Horizon *mvcc.Horizon
+	Clock   *mvcc.Clock
+	// Ring is a pagecache.Vacuum ring purge reads undo history through;
+	// purge owns it from NewPurger on.
+	Ring *pagecache.Ring
+	// Actions applies the data-record side.
+	Actions RecordPurger
+	// Hooks are notified of released ids and of the purged-through
+	// timestamp; at most MaxPurgeHooks.
+	Hooks []PurgeHook
+	// Retention, when non-nil, is enforced after every pass (task 3429).
+	Retention *Retention
+	// Acct, when non-nil, is charged for purge's per-stream state.
+	Acct *memtrack.Account
+	// MaxTxs and MaxRecords bound one pass; 0 selects the defaults.
+	MaxTxs, MaxRecords int
+}
+
+// Stream classes of purge state.
+const (
+	classIdle    uint8 = iota // no ended transaction at the head
+	classHeap                 // ended head, in the heap
+	classPending              // ended head not yet purgeable for a reason the heap key does not capture; re-checked every pass
+)
+
+// purgeStream is purge's RAM state of one undo stream. It is touched only by
+// the purge goroutine (and by Start before the goroutine exists).
+type purgeStream struct {
+	head     Ptr    // directory head, as last read or written
+	headSeq  uint64 // pageSeq of head's page
+	freeFrom uint64 // oldest page not yet freed; head's page when none
+	freeSeq  uint64
+	gen      uint64 // last seen Store stream gen
+
+	tx       Ptr // head transaction's TXHDR; 0 = none
+	txid     uint64
+	commitTS uint64
+	key      uint64
+	walk     Ptr // resume position of the record walk; 0 = after the TXHDR
+	end      Ptr // set when the walk found T's end
+	endSeq   uint64
+	state    TxState
+	txFlags  uint8
+	absent   bool // the entry is absent from the commit-status table
+	done     bool // data-side work and Forget completed
+	class    uint8
+	hpos     int32
+}
+
+// PurgeStats is a point-in-time view of purge. It is a plain value.
+type PurgeStats struct {
+	// Running reports whether the worker goroutine is alive; Starts and
+	// Exits count its lifecycle.
+	Running       bool
+	Starts, Exits uint64
+	// Passes counts passes; Transactions the transactions purged; Records
+	// the undo records visited; Actions the RecordPurger calls; IDsReleased
+	// the ids those released.
+	Passes, Transactions, Records, Actions, IDsReleased uint64
+	// Advances counts ADVANCE records; PagesFreed the undo pages they freed;
+	// Deferred the head advances deferred at a full page.
+	Advances, PagesFreed, Deferred uint64
+	// PurgedThrough is the purged-through commit timestamp.
+	PurgedThrough uint64
+	// History is the number of streams whose head transaction has ended and
+	// is not yet purged; LagTS is the visible frontier minus the oldest such
+	// commit timestamp at the end of the last pass (purge lag, undo design
+	// §7).
+	History int
+	LagTS   uint64
+}
+
+// Purger is the undo purge of one store: one worker goroutine walking the
+// history lists in commit order up to the horizon (see purge.go).
+//
+// Purger is safe for concurrent use: [Purger.Notify], [Purger.Stats],
+// [Purger.Err] and [Purger.PurgedThrough] may be called from any goroutine;
+// [Purger.Start] and [Purger.Close] are serialised by an internal mutex. All
+// purge state is owned by the worker goroutine.
+type Purger struct {
+	s       *Store
+	status  *mvcc.CommitStatus
+	horizon *mvcc.Horizon
+	clock   *mvcc.Clock
+	ring    *pagecache.Ring
+	actions RecordPurger
+	hooks   []PurgeHook
+	ret     *Retention
+	acct    *memtrack.Account
+	acctB   int64
+	maxTxs  int
+	maxRecs int
+
+	streams []purgeStream
+	heap    []int32
+
+	// Worker scratch.
+	img      [pagefile.PageSize / 8]uint64
+	imgPage  uint64 // page held in img; 0 = none
+	imgInfo  PageInfo
+	recBytes [MaxRecordBytes]byte
+	hdr      [8]uint64
+	ops      [1 + advanceMaxMaps]wal.OpBuffer
+	main     []byte
+	changes  []pagecache.PageChange
+	prec     pagecache.PageRecord
+	log      pagecache.LogBuffer
+	credits  wal.Credits
+	frees    [advanceMaxPages]freePage
+
+	wake        chan struct{}
+	wakePending atomic.Bool
+
+	lifeMu  sync.Mutex
+	started bool
+	closed  bool
+	cancel  context.CancelFunc
+	done    chan struct{}
+
+	failed        atomic.Pointer[error]
+	running       atomic.Bool
+	purgedThrough atomic.Uint64
+	history       atomic.Int64
+	lag           atomic.Uint64
+
+	starts, exits, passes, txs, recs, actionsN, ids, advances, pagesFreed, deferred atomic.Uint64
+}
+
+// freePage is one page an ADVANCE frees.
+type freePage struct {
+	page, next, txid uint64
+	mapPage, group   uint64
+	idx              uint32
+}
+
+// NewPurger returns the purge of cfg.Store. It validates the configuration,
+// charges its per-stream state to cfg.Acct and registers itself with the store
+// (so space pressure wakes it). It reads no page; [Purger.Start] does.
+func NewPurger(cfg *PurgeConfig) (*Purger, error) {
+	switch {
+	case cfg == nil:
+		return nil, fmt.Errorf("%w: nil configuration", ErrPurgeConfig)
+	case cfg.Store == nil || cfg.Status == nil || cfg.Horizon == nil || cfg.Clock == nil || cfg.Ring == nil || cfg.Actions == nil:
+		return nil, fmt.Errorf("%w: store, commit-status table, horizon, clock, ring and actions are required", ErrPurgeConfig)
+	case cfg.Ring.Strategy() != pagecache.Vacuum:
+		return nil, fmt.Errorf("%w: ring strategy %s, want %s", ErrPurgeConfig, cfg.Ring.Strategy(), pagecache.Vacuum)
+	case cfg.Status.Streams() != cfg.Store.Streams():
+		return nil, fmt.Errorf("%w: commit-status table serves %d streams, undo store %d", ErrPurgeConfig, cfg.Status.Streams(), cfg.Store.Streams())
+	case len(cfg.Hooks) > MaxPurgeHooks:
+		return nil, fmt.Errorf("%w: %d hooks, at most %d", ErrPurgeConfig, len(cfg.Hooks), MaxPurgeHooks)
+	case cfg.MaxTxs < 0 || cfg.MaxRecords < 0:
+		return nil, fmt.Errorf("%w: negative pass bound", ErrPurgeConfig)
+	case cfg.Retention != nil && cfg.Retention.s != cfg.Store:
+		return nil, fmt.Errorf("%w: retention of another store", ErrPurgeConfig)
+	}
+	for i, h := range cfg.Hooks {
+		if h == nil {
+			return nil, fmt.Errorf("%w: nil hook %d", ErrPurgeConfig, i)
+		}
+	}
+	n := cfg.Store.Streams()
+	p := &Purger{
+		s:       cfg.Store,
+		status:  cfg.Status,
+		horizon: cfg.Horizon,
+		clock:   cfg.Clock,
+		ring:    cfg.Ring,
+		actions: cfg.Actions,
+		hooks:   append([]PurgeHook(nil), cfg.Hooks...),
+		ret:     cfg.Retention,
+		acct:    cfg.Acct,
+		maxTxs:  cfg.MaxTxs,
+		maxRecs: cfg.MaxRecords,
+		wake:    make(chan struct{}, 1),
+	}
+	if p.maxTxs == 0 {
+		p.maxTxs = DefaultPurgeMaxTxs
+	}
+	if p.maxRecs == 0 {
+		p.maxRecs = DefaultPurgeMaxRecords
+	}
+	need := int64(n) * purgeStreamBytes
+	if p.acct != nil {
+		if err := p.acct.Reserve(need); err != nil {
+			return nil, fmt.Errorf("undo: purge state for %d streams: %w", n, err)
+		}
+		p.acctB = need
+	}
+	p.streams = make([]purgeStream, n)
+	p.heap = make([]int32, 0, n)
+	for i := range p.streams {
+		p.streams[i].hpos = -1
+	}
+	if !cfg.Store.purger.CompareAndSwap(nil, p) {
+		if p.acct != nil {
+			p.acct.Release(need)
+		}
+		return nil, fmt.Errorf("%w: the store already has a purge", ErrPurgeConfig)
+	}
+	return p, nil
+}
+
+// Start loads every stream's purge state — its directory entry, its head
+// transaction and the undo pages a crash left to free — adds the undo pages
+// that survived the restart to the store's live count, and launches the worker
+// goroutine (labelled gograph=undo-purge), which runs until [Purger.Close] or
+// ctx's cancellation.
+//
+// Start must run at open, after recovery and before the first transaction
+// writes (format §15.7): the live page count it adds would otherwise double
+// count a page linked concurrently. It reads one directory entry per stream
+// and the head and tail page of every non-empty stream. It returns
+// [ErrPurgeClosed] after Close and does nothing when already started.
+func (p *Purger) Start(ctx context.Context) error {
+	p.lifeMu.Lock()
+	defer p.lifeMu.Unlock()
+	if p.closed {
+		return ErrPurgeClosed
+	}
+	if p.started {
+		return nil
+	}
+	var live int64
+	for i := range p.streams {
+		n, err := p.load(ctx, i)
+		if err != nil {
+			return err
+		}
+		live += n
+	}
+	p.s.addLivePages(live)
+	lctx, cancel := context.WithCancel(ctx)
+	p.started, p.cancel, p.done = true, cancel, make(chan struct{})
+	done := p.done
+	p.starts.Add(1)
+	p.running.Store(true)
+	go pprof.Do(lctx, pprof.Labels("gograph", "undo-purge"), func(ctx context.Context) {
+		defer func() {
+			p.running.Store(false)
+			p.exits.Add(1)
+			close(done)
+		}()
+		p.run(ctx)
+	})
+	return nil
+}
+
+// Close stops the worker and waits for it to exit (format §15.8: purge stops
+// before the final checkpoint), closes the ring, releases the memory charge and
+// unregisters from the store. A transaction purge was working on is resumed
+// from its TXHDR at the next open; every step is idempotent. Close is
+// idempotent.
+func (p *Purger) Close() {
+	p.lifeMu.Lock()
+	if p.closed {
+		p.lifeMu.Unlock()
+		return
+	}
+	p.closed = true
+	cancel, done := p.cancel, p.done
+	p.lifeMu.Unlock()
+	if cancel != nil {
+		cancel()
+		<-done
+	}
+	p.ring.Close()
+	p.s.purger.CompareAndSwap(p, nil)
+	if p.acct != nil && p.acctB > 0 {
+		p.acct.Release(p.acctB)
+		p.acctB = 0
+	}
+}
+
+// Notify wakes the worker for a pass. It never blocks: a wake already pending
+// absorbs it. The commit path calls it after a commit is published and the
+// stream released; the store calls it under space pressure.
+func (p *Purger) Notify() {
+	if p.wakePending.CompareAndSwap(false, true) {
+		select {
+		case p.wake <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// Err returns nil while purge is healthy, and its fail-stop error (wrapping
+// [ErrPurgeFailed] and the cause) once it has stopped on a failure.
+func (p *Purger) Err() error {
+	if e := p.failed.Load(); e != nil {
+		return *e
+	}
+	return nil
+}
+
+// PurgedThrough returns the purged-through commit timestamp: every
+// transaction committed at or below it is purged.
+func (p *Purger) PurgedThrough() uint64 { return p.purgedThrough.Load() }
+
+// Stats returns a point-in-time view of purge. It takes no lock.
+func (p *Purger) Stats() PurgeStats {
+	return PurgeStats{
+		Running:       p.running.Load(),
+		Starts:        p.starts.Load(),
+		Exits:         p.exits.Load(),
+		Passes:        p.passes.Load(),
+		Transactions:  p.txs.Load(),
+		Records:       p.recs.Load(),
+		Actions:       p.actionsN.Load(),
+		IDsReleased:   p.ids.Load(),
+		Advances:      p.advances.Load(),
+		PagesFreed:    p.pagesFreed.Load(),
+		Deferred:      p.deferred.Load(),
+		PurgedThrough: p.purgedThrough.Load(),
+		History:       int(p.history.Load()),
+		LagTS:         p.lag.Load(),
+	}
+}
+
+// failWith records the first fail-stop cause.
+func (p *Purger) failWith(cause error) error {
+	e := fmt.Errorf("%w: %w", ErrPurgeFailed, cause)
+	p.failed.CompareAndSwap(nil, &e)
+	metrics.IncCounter("undo.purge.failures", 1)
+	return p.Err()
+}
+
+// run is the worker loop.
+func (p *Purger) run(ctx context.Context) {
+	backoff := purgeMinBackoff
+	timer := time.NewTimer(backoff)
+	defer timer.Stop()
+	for {
+		start := time.Now()
+		progress, more, err := p.pass(ctx)
+		metrics.ObserveLatency("undo.purge.pass", time.Since(start))
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			_ = p.failWith(err) // reported by Err and the failure counter
+			return
+		}
+		if more {
+			if ctx.Err() != nil {
+				return
+			}
+			continue
+		}
+		if progress {
+			backoff = purgeMinBackoff
+		} else {
+			backoff = min(2*backoff, purgeMaxBackoff)
+		}
+		timer.Reset(backoff)
+		select {
+		case <-ctx.Done():
+			return
+		case <-p.wake:
+			p.wakePending.Store(false)
+		case <-timer.C:
+		}
+	}
+}
+
+// pass runs one purge pass. progress reports that something was purged or
+// freed; more that a bound stopped the pass with work left.
+func (p *Purger) pass(ctx context.Context) (progress, more bool, err error) {
+	p.passes.Add(1)
+	if err := p.s.Err(); err != nil {
+		return false, false, err
+	}
+	frontier := p.clock.ReadTS()
+	horizon := p.horizon.Oldest(frontier)
+	p.imgPage = 0 // pages may have been freed and reused since the last pass
+
+	for i := range p.streams {
+		ps := &p.streams[i]
+		g := p.s.streams[i].gen.Load()
+		if g != ps.gen || ps.class == classPending {
+			ps.gen = g
+			if err := p.refresh(ctx, i); err != nil {
+				return progress, false, err
+			}
+		}
+	}
+
+	budget := p.maxRecs
+	var txs, recs0, actions0, ids0 uint64 = 0, p.recs.Load(), p.actionsN.Load(), p.ids.Load()
+	for int(txs) < p.maxTxs && budget > 0 {
+		if err := ctx.Err(); err != nil {
+			return progress, false, err
+		}
+		if len(p.heap) == 0 {
+			break
+		}
+		i := int(p.heap[0])
+		ps := &p.streams[i]
+		if ps.key > horizon && !p.abortedReclaimable(ps, frontier) {
+			break
+		}
+		if !ps.done && !p.ready(i) {
+			p.heapRemove(i)
+			ps.class = classPending
+			continue
+		}
+		fin, err := p.purgeHead(ctx, i, &budget)
+		if err != nil {
+			return progress, false, err
+		}
+		if !fin {
+			more = budget <= 0
+			if !more {
+				// Deferred advance: the stream waits for its next page.
+				p.heapRemove(i)
+				ps.class = classPending
+			}
+			progress = true
+			continue
+		}
+		txs++
+		progress = true
+		p.heapRemove(i)
+		if err := p.refresh(ctx, i); err != nil {
+			return progress, false, err
+		}
+	}
+	if int(txs) >= p.maxTxs {
+		more = true
+	}
+
+	// Leftover frees of earlier advances, within what is left of the budget.
+	for i := range p.streams {
+		if budget <= 0 {
+			more = true
+			break
+		}
+		ps := &p.streams[i]
+		if ps.freeFrom != 0 && ps.freeFrom != ps.head.Page() {
+			n, err := p.freeChunk(ctx, i, 0, 0)
+			if err != nil {
+				return progress, false, err
+			}
+			budget -= n
+			progress = progress || n > 0
+		}
+	}
+
+	p.txs.Add(txs)
+	p.publish(horizon, frontier)
+	if txs > 0 {
+		metrics.IncCounter("undo.purge.transactions", txs)
+	}
+	if d := p.recs.Load() - recs0; d > 0 {
+		metrics.IncCounter("undo.purge.records", d)
+	}
+	if d := p.actionsN.Load() - actions0; d > 0 {
+		metrics.IncCounter("undo.purge.actions", d)
+	}
+	if d := p.ids.Load() - ids0; d > 0 {
+		metrics.IncCounter("undo.purge.ids_released", d)
+	}
+	if p.ret != nil && p.ret.enforce() {
+		more = true
+	}
+	return progress, more, nil
+}
+
+// abortedReclaimable reports whether the rolled-back head of ps may be purged
+// although its key exceeds the horizon: no reader is registered at all (3390
+// C10's second branch).
+func (p *Purger) abortedReclaimable(ps *purgeStream, frontier uint64) bool {
+	return ps.state == TxRolledBack && !ps.absent && ps.key > 0 &&
+		mvcc.AbortedEntryReclaimable(p.horizon, ps.key-1, frontier)
+}
+
+// ready reports whether the ended head transaction of stream i has given up
+// its stream in both the undo store and the commit-status table and is in the
+// state its TXHDR says; otherwise its purge would race its own release.
+func (p *Purger) ready(i int) bool {
+	ps := &p.streams[i]
+	if ps.absent {
+		return true
+	}
+	if p.s.streams[i].owner.Load() == ps.txid || p.status.Info(ps.txid) != nil {
+		return false
+	}
+	st, ts := p.status.Resolve(ps.txid)
+	switch ps.state {
+	case TxCommitted:
+		return st == mvcc.StatusCommitted && ts == ps.commitTS
+	case TxRolledBack:
+		return st == mvcc.StatusAborted
+	}
+	return false
+}
+
+// publish computes the purged-through timestamp and the lag, and notifies the
+// hooks when the purged-through timestamp advanced.
+//
+// Every transaction not yet purged has a commit timestamp above the result:
+// the horizon bounds what this pass could purge; a committed head bounds its
+// stream (later transactions of a stream commit later); a rolled-back head
+// with entry ABORTED(freeTS) bounds its stream by freeTS (its successors
+// allocated their timestamps after the rollback ended); a head whose
+// successors' bound is unknown — a rolled-back head of a previous incarnation,
+// a purged head whose advance is deferred — holds the value where it is.
+func (p *Purger) publish(horizon, frontier uint64) {
+	through := horizon
+	oldest := uint64(0)
+	history := 0
+	hold := false
+	for i := range p.streams {
+		ps := &p.streams[i]
+		if ps.class == classIdle {
+			continue
+		}
+		history++
+		switch {
+		case ps.done && ps.state == TxCommitted:
+			through = min(through, ps.commitTS)
+		case ps.done || ps.absent && ps.state == TxRolledBack:
+			hold = true
+		case ps.state == TxCommitted:
+			through = min(through, ps.commitTS-1)
+			if oldest == 0 || ps.commitTS < oldest {
+				oldest = ps.commitTS
+			}
+		case ps.class == classHeap && ps.key > 0:
+			through = min(through, ps.key-1)
+		case ps.class == classPending && ps.state == TxRolledBack:
+			// Rollback ending: the stream is still held, so no successor
+			// exists to bound.
+		default:
+			hold = true
+		}
+	}
+	p.history.Store(int64(history))
+	if oldest > 0 && frontier > oldest {
+		p.lag.Store(frontier - oldest)
+	} else {
+		p.lag.Store(0)
+	}
+	metrics.SetGauge("undo.purge.history", float64(history))
+	if hold {
+		return
+	}
+	for {
+		cur := p.purgedThrough.Load()
+		if through <= cur {
+			return
+		}
+		if p.purgedThrough.CompareAndSwap(cur, through) {
+			break
+		}
+	}
+	for _, h := range p.hooks {
+		h.PurgedThrough(through)
+	}
+}
+
+// load reads stream i's directory entry, finds the undo pages a crash left to
+// free, resolves the head transaction, and returns the stream's live undo
+// pages (head page through tail, plus the leftovers).
+func (p *Purger) load(ctx context.Context, i int) (int64, error) {
+	s, ps := p.s, &p.streams[i]
+	e, err := p.readDirEntry(ctx, i)
+	if err != nil {
+		return 0, err
+	}
+	*ps = purgeStream{hpos: -1, gen: s.streams[i].gen.Load()}
+	if e.TailPage == 0 {
+		return 0, nil
+	}
+	if err := s.checkPage(e.TailPage); err != nil {
+		return 0, s.fail(err)
+	}
+	if err := s.checkPtr(e.Head); err != nil {
+		return 0, s.fail(err)
+	}
+	tail, err := p.pageHeader(ctx, e.TailPage, i)
+	if err != nil {
+		return 0, err
+	}
+	headPage := e.Head.Page()
+	hp, err := p.pageHeader(ctx, headPage, i)
+	if err != nil {
+		return 0, err
+	}
+	if hp.Seq != e.HeadPageSeq || tail.Seq < hp.Seq || tail.Next != 0 {
+		return 0, s.fail(corruptPage(headPage, "undo directory head or tail disagrees with its pages"))
+	}
+	ps.head, ps.headSeq = e.Head, e.HeadPageSeq
+	ps.freeFrom, ps.freeSeq = headPage, hp.Seq
+	live := int64(tail.Seq - hp.Seq + 1) //nolint:gosec // G115: bounded by the file's extent.
+
+	// Leftover pages: walk back from the head page while each page is still
+	// ALLOCATED, of this stream, and chained with the expected sequence.
+	succ, succSeq, prev := headPage, hp.Seq, hp.Prev
+	for steps := uint64(0); prev != 0; steps++ {
+		if steps > s.alloc.Extent() {
+			return 0, s.fail(corruptPage(succ, "undo page chain does not terminate"))
+		}
+		if prev == succ || pagefile.IsReservedPage(pagefile.FileKindUndo, prev) || prev >= s.alloc.Extent() {
+			break
+		}
+		code, err := p.spaceCode(ctx, prev)
+		if err != nil {
+			return 0, err
+		}
+		if code != pagefile.SpaceAllocated {
+			break
+		}
+		if err := p.copy(ctx, prev, 0, nil, &p.hdr, false); err != nil {
+			return 0, err
+		}
+		if p.hdr == ([8]uint64{}) {
+			break
+		}
+		pi := DecodePageInfo(&p.hdr)
+		if pi.Validate(prev) != nil || pi.Stream != uint32(i) || pi.Next != succ || pi.Seq+1 != succSeq { //nolint:gosec // G115: i < MaxStreams.
+			break
+		}
+		ps.freeFrom, ps.freeSeq = prev, pi.Seq
+		live++
+		succ, succSeq, prev = prev, pi.Seq, pi.Prev
+	}
+	if err := p.refresh(ctx, i); err != nil {
+		return 0, err
+	}
+	return live, nil
+}
+
+// readDirEntry copies and decodes stream i's directory entry.
+func (p *Purger) readDirEntry(ctx context.Context, i int) (DirEntry, error) {
+	s := p.s
+	dirPage, dirOff := DirLocation(i)
+	var w [4]uint64
+	if err := s.copyWords(ctx, dirPage, dirOff/8, w[:], &p.hdr); err != nil {
+		return DirEntry{}, err
+	}
+	if hw := [4]uint64{p.hdr[0], p.hdr[1], p.hdr[2], p.hdr[3]}; hw == ([4]uint64{}) {
+		if w != ([4]uint64{}) {
+			return DirEntry{}, s.fail(corruptPage(dirPage, "directory entry set on a page without a header"))
+		}
+		return DirEntry{}, nil
+	} else if h := pagefile.HeaderFromWords(hw); h.Type != pagefile.PageTypeUndoDirectory || h.Owner != dirPage-DirFirstPage {
+		return DirEntry{}, s.fail(corruptPage(dirPage, "undo directory page has a wrong type or owner"))
+	}
+	e, err := DecodeDirEntry(w, dirPage)
+	if err != nil {
+		return DirEntry{}, s.fail(err)
+	}
+	return e, nil
+}
+
+// pageHeader copies and validates the header of undo page page of stream i.
+func (p *Purger) pageHeader(ctx context.Context, page uint64, i int) (PageInfo, error) {
+	if err := p.copy(ctx, page, 0, nil, &p.hdr, true); err != nil {
+		return PageInfo{}, err
+	}
+	pi, err := pageInfo(&p.hdr, page)
+	if err != nil {
+		return PageInfo{}, p.s.fail(err)
+	}
+	if pi.Stream != uint32(i) { //nolint:gosec // G115: i < MaxStreams.
+		return PageInfo{}, p.s.fail(corruptPage(page, "undo page belongs to another stream"))
+	}
+	return pi, nil
+}
+
+// spaceCode returns the space-map code of undo page page.
+func (p *Purger) spaceCode(ctx context.Context, page uint64) (pagefile.SpaceCode, error) {
+	g, mapPage, idx, ok := pagefile.SpaceMapLocate(pagefile.FileKindUndo, page)
+	word, shift, ok2 := pagefile.SpaceMapField(idx)
+	if !ok || !ok2 {
+		return 0, p.s.fail(corruptPage(page, "undo page outside the space map"))
+	}
+	var w [1]uint64
+	if err := p.s.copyWords(ctx, mapPage, word, w[:], &p.hdr); err != nil {
+		return 0, err
+	}
+	if hw := [4]uint64{p.hdr[0], p.hdr[1], p.hdr[2], p.hdr[3]}; hw == ([4]uint64{}) {
+		if w[0] != 0 {
+			return 0, p.s.fail(corruptPage(mapPage, "space-map bits set without a page header"))
+		}
+		return pagefile.SpaceFree, nil
+	} else if h := pagefile.HeaderFromWords(hw); h.Type != pagefile.PageTypeSpaceMap || h.Owner != g {
+		return 0, p.s.fail(corruptPage(mapPage, "space-map page has a wrong type or owner"))
+	}
+	return pagefile.SpaceCodeAt(w[0], shift), nil
+}
+
+// copy copies, as one consistent image, the eight header words of undo.bin page
+// page into hdr and len(dst) words from word first into dst, faulting through
+// purge's ring when viaRing (history pages) and through the pager otherwise:
+// optimistic sections first, the shared latch after optimisticRetries attempts
+// (format §1.3, 3390 C4).
+func (p *Purger) copy(ctx context.Context, page uint64, first int, dst []uint64, hdr *[8]uint64, viaRing bool) error {
+	s := p.s
+	if !viaRing {
+		return s.copyWords(ctx, page, first, dst, hdr)
+	}
+	b := pagecache.MakeBinding(undoFile, page)
+	for attempt := 0; ; attempt++ {
+		f, err := p.ring.Fault(ctx, pagefile.FileKindUndo, page)
+		if err != nil {
+			return err
+		}
+		if attempt < optimisticRetries {
+			if v, ok := s.frames.OptimisticBegin(f, b); ok {
+				s.arena.CopyWords(f, 0, hdr[:])
+				if len(dst) > 0 {
+					s.arena.CopyWords(f, first, dst)
+				}
+				if s.frames.Validate(f, v) {
+					return nil
+				}
+			}
+			if err := s.frames.WaitUnlocked(ctx, f); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := s.frames.SharedAcquire(ctx, f); err != nil {
+			return err
+		}
+		if s.frames.Binding(f) == b && s.frames.State(f).FrameState() == pagecache.FrameBound {
+			s.arena.CopyWords(f, 0, hdr[:])
+			if len(dst) > 0 {
+				s.arena.CopyWords(f, first, dst)
+			}
+			s.frames.SharedRelease(f)
+			return nil
+		}
+		s.frames.SharedRelease(f)
+		attempt = -1
+	}
+}
+
+// loadPage copies undo page page of stream i into p.img (through the ring)
+// unless it is already there and !fresh, and validates its header.
+func (p *Purger) loadPage(ctx context.Context, page uint64, i int, fresh bool) (*PageInfo, error) {
+	if !fresh && p.imgPage == page {
+		return &p.imgInfo, nil
+	}
+	p.imgPage = 0
+	if err := p.s.checkPage(page); err != nil {
+		return nil, p.s.fail(err)
+	}
+	if err := p.copy(ctx, page, 8, p.img[8:], &p.hdr, true); err != nil {
+		return nil, err
+	}
+	copy(p.img[:8], p.hdr[:])
+	pi, err := pageInfo(&p.hdr, page)
+	if err != nil {
+		return nil, p.s.fail(err)
+	}
+	if pi.Stream != uint32(i) { //nolint:gosec // G115: i < MaxStreams.
+		return nil, p.s.fail(corruptPage(page, "undo page belongs to another stream"))
+	}
+	p.imgPage, p.imgInfo = page, pi
+	return &p.imgInfo, nil
+}
+
+// frameAt validates the record frame at byte offset off of p.img (whose lower
+// is lower) and returns its size and kind.
+func (p *Purger) frameAt(page uint64, off, lower int) (int, Kind, error) {
+	w := p.img[off/8]
+	n := int(w >> 32)
+	if (w>>16)&0xFFFF != 0 || n < FrameBytes || n%8 != 0 || n > lower-off || p.img[(off+n)/8-1] != uint64(n) { //nolint:gosec // G115: n > 0.
+		return 0, 0, p.s.fail(corruptPage(page, "undo record frame out of range"))
+	}
+	return n, Kind(w), nil //nolint:gosec // G115: kind byte extraction by design.
+}
+
+// decodeAt decodes the n-byte record at off of p.img, read from stream i, into
+// a Record whose Key and Image alias p.recBytes.
+func (p *Purger) decodeAt(page uint64, off, n, i int) (Record, error) {
+	b := p.recBytes[:n]
+	for k := range n / 8 {
+		v := p.img[off/8+k]
+		for j := range 8 {
+			b[8*k+j] = byte(v >> (8 * j))
+		}
+	}
+	r, err := decodeRecord(b, MakePtr(page, uint16(off)), uint32(i)) //nolint:gosec // G115: off < PageSize, i < MaxStreams.
+	if err != nil {
+		return Record{}, p.s.fail(err)
+	}
+	return r, nil
+}
+
+// refresh resolves stream i's head transaction and files the stream: idle (no
+// ended transaction at the head), in the heap, or pending.
+func (p *Purger) refresh(ctx context.Context, i int) error {
+	ps := &p.streams[i]
+	if ps.hpos >= 0 {
+		p.heapRemove(i)
+	}
+	ps.class = classIdle
+	if ps.head == 0 {
+		// An empty stream gains a head only through its first UNDO_PAGE_INIT.
+		e, err := p.readDirEntry(ctx, i)
+		if err != nil || e.TailPage == 0 {
+			return err
+		}
+		hp, err := p.pageHeader(ctx, e.Head.Page(), i)
+		if err != nil {
+			return err
+		}
+		ps.head, ps.headSeq = e.Head, e.HeadPageSeq
+		ps.freeFrom, ps.freeSeq = e.Head.Page(), hp.Seq
+	}
+	page, off := ps.head.Page(), int(ps.head.Offset())
+	pi, err := p.loadPage(ctx, page, i, true)
+	if err != nil {
+		return err
+	}
+	lower := int(pi.Header.Lower)
+	hdrPage, hdrOff := page, off
+	switch {
+	case off > lower:
+		return p.s.fail(corruptPtr(ps.head, "undo directory head beyond its page's appended bytes"))
+	case off == lower:
+		if pi.Next == 0 {
+			ps.tx = 0
+			return nil
+		}
+		next := pi.Next
+		np, err := p.nextPage(ctx, next, pi.Seq, page, i)
+		if err != nil {
+			return err
+		}
+		if np.Header.Lower == PageHeaderBytes {
+			ps.tx = 0
+			return nil
+		}
+		hdrPage, hdrOff = next, PageHeaderBytes
+	}
+	ip, err := p.loadPage(ctx, hdrPage, i, false)
+	if err != nil {
+		return err
+	}
+	n, kind, err := p.frameAt(hdrPage, hdrOff, int(ip.Header.Lower))
+	if err != nil {
+		return err
+	}
+	if kind != KindTxHdr {
+		return p.s.fail(corruptPtr(ps.head, "undo directory head does not denote a TXHDR"))
+	}
+	r, err := p.decodeAt(hdrPage, hdrOff, n, i)
+	if err != nil {
+		return err
+	}
+	ptr := MakePtr(hdrPage, uint16(hdrOff)) //nolint:gosec // G115: hdrOff < PageSize.
+	if ps.tx != ptr || ps.txid != r.TxID {
+		ps.tx, ps.txid, ps.walk, ps.end, ps.endSeq, ps.done = ptr, r.TxID, 0, 0, 0, false
+	}
+	ps.state, ps.commitTS, ps.txFlags = r.State, r.CommitTS, r.TxFlags
+	if r.State == TxActive {
+		return nil
+	}
+	st, ts := p.status.Resolve(r.TxID)
+	ps.absent = st == mvcc.StatusAbsent
+	switch {
+	case ps.done || ps.absent:
+		ps.key = 0
+	case r.State == TxCommitted && st == mvcc.StatusCommitted:
+		if ts != r.CommitTS {
+			return p.s.fail(corruptPtr(ptr, "committed TXHDR disagrees with the commit-status table"))
+		}
+		ps.key = r.CommitTS
+	case r.State == TxCommitted && st == mvcc.StatusActive:
+		ps.key = r.CommitTS
+		ps.class = classPending // COMMIT logged, not yet published
+		return nil
+	case r.State == TxRolledBack && st == mvcc.StatusAborted:
+		ps.key = ts + 1
+	case r.State == TxRolledBack && (st == mvcc.StatusAborting || st == mvcc.StatusActive):
+		ps.class = classPending // END logged, entry not yet ABORTED
+		return nil
+	default:
+		return p.s.fail(corruptPtr(ptr, "ended TXHDR disagrees with the commit-status table"))
+	}
+	ps.class = classHeap
+	p.heapPush(i)
+	return nil
+}
+
+// nextPage copies next, the page after page (whose sequence is seq), into
+// p.img and checks the chain link.
+func (p *Purger) nextPage(ctx context.Context, next, seq, page uint64, i int) (PageInfo, error) {
+	np, err := p.loadPage(ctx, next, i, true)
+	if err != nil {
+		return PageInfo{}, err
+	}
+	if np.Prev != page || np.Seq != seq+1 {
+		return PageInfo{}, p.s.fail(corruptPage(next, "undo page chain is inconsistent"))
+	}
+	return *np, nil
+}
+
+// purgeHead purges the head transaction of stream i: the record walk (resumed
+// where a previous pass stopped), Forget, and the head advance with the first
+// chunk of page frees. fin is false when the record budget ran out or the
+// advance had to be deferred.
+func (p *Purger) purgeHead(ctx context.Context, i int, budget *int) (fin bool, err error) {
+	ps := &p.streams[i]
+	if ps.end == 0 {
+		found, err := p.walk(ctx, i, budget)
+		if err != nil || !found {
+			return false, err
+		}
+	}
+	if !ps.done {
+		if !ps.absent {
+			if err := p.status.Forget(ps.txid); err != nil {
+				return false, p.failWith(fmt.Errorf("forget %#x: %w", ps.txid, err))
+			}
+		}
+		ps.done = true
+	}
+	if !ps.end.shapeOK() {
+		// The stream ends at the end of a full page: the head has no valid
+		// pointer until the next page is linked.
+		p.deferred.Add(1)
+		ps.end, ps.walk = 0, MakePtr(ps.end.Page(), ps.end.Offset())
+		return false, nil
+	}
+	if _, err := p.freeChunk(ctx, i, ps.end, ps.endSeq); err != nil {
+		return false, err
+	}
+	*budget--
+	return true, nil
+}
+
+// walk visits the records of stream i's head transaction from ps.walk until the
+// next TXHDR or the stream's end, handing the records that need data-side work
+// to the RecordPurger. It sets ps.end/ps.endSeq and returns true when it found
+// the end; false when the budget ran out (ps.walk holds the resume position) or
+// the end is a full page's end not yet followed by a page (ps.end is then that
+// position, which fails shapeOK).
+func (p *Purger) walk(ctx context.Context, i int, budget *int) (bool, error) {
+	ps := &p.streams[i]
+	tx := PurgeTx{TxID: ps.txid, State: ps.state}
+	if ps.state == TxCommitted {
+		tx.CommitTS = ps.commitTS
+	}
+	needRecords := ps.state == TxRolledBack || ps.txFlags&TxFlagHasPurgeWork != 0
+	pos := ps.walk
+	if pos == 0 {
+		pos = MakePtr(ps.tx.Page(), ps.tx.Offset()+TxHdrBytes)
+	}
+	refreshed := false
+	for {
+		if *budget <= 0 {
+			ps.walk = pos
+			return false, nil
+		}
+		if err := ctx.Err(); err != nil {
+			ps.walk = pos
+			return false, err
+		}
+		page, off := pos.Page(), int(pos.Offset())
+		pi, err := p.loadPage(ctx, page, i, false)
+		if err != nil {
+			return false, err
+		}
+		lower := int(pi.Header.Lower)
+		if off < lower {
+			if !needRecords && off == PageHeaderBytes {
+				// Skip a page of T without decoding its records: its first
+				// TXHDR, if any, is the next transaction's.
+				if pi.FirstTxHdrOff != 0 {
+					pos = MakePtr(page, pi.FirstTxHdrOff)
+				} else {
+					pos = MakePtr(page, uint16(lower)) //nolint:gosec // G115: lower <= PageSize.
+				}
+				off = int(pos.Offset())
+				*budget-- // a skipped page costs one unit of the pass budget
+				if off == lower {
+					continue
+				}
+			}
+			n, kind, err := p.frameAt(page, off, lower)
+			if err != nil {
+				return false, err
+			}
+			if kind == KindTxHdr {
+				ps.end, ps.endSeq = MakePtr(page, uint16(off)), pi.Seq //nolint:gosec // G115: off < PageSize.
+				return true, nil
+			}
+			if needRecords && kind == KindUpdate {
+				if err := p.visit(ctx, i, tx, page, off, n); err != nil {
+					ps.walk = pos
+					return false, err
+				}
+			}
+			p.recs.Add(1)
+			*budget--
+			pos = MakePtr(page, uint16(off+n)) //nolint:gosec // G115: off+n <= lower <= PageSize.
+			continue
+		}
+		if off > lower {
+			return false, p.s.fail(corruptPtr(pos, "undo walk position beyond the page's appended bytes"))
+		}
+		if pi.Next == 0 {
+			if !refreshed {
+				// The tail may have grown since the copy.
+				refreshed = true
+				if _, err := p.loadPage(ctx, page, i, true); err != nil {
+					return false, err
+				}
+				continue
+			}
+			ps.end, ps.endSeq = MakePtr(page, uint16(off)), pi.Seq //nolint:gosec // G115: off <= PageSize.
+			ps.walk = pos
+			return true, nil
+		}
+		next := pi.Next
+		np, err := p.nextPage(ctx, next, pi.Seq, page, i)
+		if err != nil {
+			return false, err
+		}
+		if np.Header.Lower == PageHeaderBytes {
+			// The next page is linked for a TXHDR not yet appended.
+			ps.end, ps.endSeq = MakePtr(next, PageHeaderBytes), np.Seq
+			return true, nil
+		}
+		pos = MakePtr(next, PageHeaderBytes)
+		refreshed = false
+	}
+}
+
+// visit decodes the UPDATE record at off of p.img and hands it to the
+// RecordPurger when it needs data-side work.
+func (p *Purger) visit(ctx context.Context, i int, tx PurgeTx, page uint64, off, n int) error {
+	// Flags byte without decoding: bits 8–15 of the frame word.
+	flags := Flags(p.img[off/8] >> 8) //nolint:gosec // G115: field extraction by design.
+	switch tx.State {
+	case TxCommitted:
+		if flags&FlagPurgeAction == 0 {
+			return nil
+		}
+	case TxRolledBack:
+		if flags&FlagInserted == 0 {
+			return nil
+		}
+	default:
+		return nil
+	}
+	r, err := p.decodeAt(page, off, n, i)
+	if err != nil {
+		return err
+	}
+	if r.TxID != tx.TxID {
+		return p.s.fail(corruptPtr(r.Ptr, "undo record owner is not the purged transaction"))
+	}
+	if tx.State == TxRolledBack && r.TargetKind != TargetNode && r.TargetKind != TargetRel {
+		return nil
+	}
+	rel, err := p.actions.PurgeRecord(ctx, tx, &r)
+	if err != nil {
+		if ctx.Err() != nil {
+			return err
+		}
+		return p.failWith(fmt.Errorf("purge record %#x of %#x: %w", uint64(r.Ptr), tx.TxID, err))
+	}
+	p.actionsN.Add(1)
+	if rel.Kind.Valid() {
+		p.ids.Add(1)
+		for _, h := range p.hooks {
+			h.IDReleased(rel.Kind, rel.ID)
+		}
+	}
+	return nil
+}
+
+// freeChunk logs one PURGE ADVANCE record for stream i: when newHead is non-zero
+// it moves the directory head there (its page's sequence newSeq), and it frees
+// up to advanceMaxPages pages from ps.freeFrom, ascending, that lie wholly
+// before the head page. It returns the number of pages freed.
+func (p *Purger) freeChunk(ctx context.Context, i int, newHead Ptr, newSeq uint64) (int, error) {
+	s, ps := p.s, &p.streams[i]
+	headPage, headSeq := ps.head.Page(), ps.headSeq
+	if newHead != 0 {
+		headPage, headSeq = newHead.Page(), newSeq
+	}
+	// Collect the pages to free: the chain from freeFrom up to the head page.
+	n, maps := 0, [advanceMaxMaps]uint64{}
+	nmaps := 0
+	page, seq := ps.freeFrom, ps.freeSeq
+	for n < advanceMaxPages && page != headPage {
+		if seq >= headSeq {
+			return 0, s.fail(corruptPage(page, "undo page chain passes the directory head"))
+		}
+		if err := s.checkPage(page); err != nil {
+			return 0, s.fail(err)
+		}
+		var w [2]uint64 // first record's frame word and txid
+		if err := p.copy(ctx, page, PageHeaderBytes/8, w[:], &p.hdr, true); err != nil {
+			return 0, err
+		}
+		pi, err := pageInfo(&p.hdr, page)
+		if err != nil {
+			return 0, s.fail(err)
+		}
+		if pi.Stream != uint32(i) || pi.Seq != seq || pi.Next == 0 || pi.Header.Lower == PageHeaderBytes || w[1] < mvcc.TxIDBase { //nolint:gosec // G115: i < MaxStreams.
+			return 0, s.fail(corruptPage(page, "undo page to free is not a full page of its stream"))
+		}
+		g, mapPage, idx, ok := pagefile.SpaceMapLocate(pagefile.FileKindUndo, page)
+		if !ok {
+			return 0, s.fail(corruptPage(page, "undo page outside the space map"))
+		}
+		known := false
+		for k := range nmaps {
+			known = known || maps[k] == mapPage
+		}
+		if !known {
+			if nmaps == advanceMaxMaps {
+				break
+			}
+			maps[nmaps] = mapPage
+			nmaps++
+		}
+		p.frees[n] = freePage{page: page, next: pi.Next, txid: w[1], mapPage: mapPage, group: g, idx: idx}
+		n++
+		page, seq = pi.Next, seq+1
+	}
+	if n == 0 && newHead == 0 {
+		return 0, nil
+	}
+	txid := ps.txid
+	if newHead == 0 || txid == 0 {
+		txid = p.frees[0].txid
+	}
+	if err := p.logAdvance(ctx, i, txid, newHead, newSeq, p.frees[:n], maps[:nmaps]); err != nil {
+		return 0, err
+	}
+	for k := range n {
+		// The map bit is FREE already (logged above); Free only lowers the
+		// allocator's search hint, through a no-op apply.
+		if err := s.alloc.Free(p.frees[k].page, func(pagefile.Allocation) error { return nil }); err != nil {
+			return 0, s.fail(err)
+		}
+	}
+	if n > 0 {
+		ps.freeFrom, ps.freeSeq = page, seq
+		s.addLivePages(-int64(n))
+		p.pagesFreed.Add(uint64(n)) //nolint:gosec // G115: n > 0.
+		metrics.IncCounter("undo.purge.pages_freed", uint64(n))
+	}
+	if newHead != 0 {
+		ps.head, ps.headSeq = newHead, newSeq
+		if ps.freeFrom == ps.head.Page() {
+			ps.freeSeq = newSeq
+		}
+	}
+	p.advances.Add(1)
+	return n, nil
+}
+
+// logAdvance applies and logs one PURGE ADVANCE record of stream i under the
+// exclusive latches of the directory page (when newHead is set) and the
+// space-map pages of frees, taken in ascending page order (format §15.1).
+func (p *Purger) logAdvance(ctx context.Context, i int, txid uint64, newHead Ptr, newSeq uint64, frees []freePage, maps []uint64) error {
+	s, ps := p.s, &p.streams[i]
+	dirPage, dirOff := DirLocation(i)
+	var pages [1 + advanceMaxMaps]uint64
+	np := 0
+	if newHead != 0 {
+		pages[np] = dirPage
+		np++
+	}
+	for _, m := range maps {
+		pages[np] = m
+		np++
+	}
+	for a := 1; a < np; a++ {
+		for b := a; b > 0 && pages[b-1] > pages[b]; b-- {
+			pages[b-1], pages[b] = pages[b], pages[b-1]
+		}
+	}
+	for k := range np {
+		if _, err := s.pager.Fault(ctx, pagefile.FileKindUndo, pages[k]); err != nil {
+			return err
+		}
+	}
+	if err := s.wal.AcquireCredits(ctx, &p.credits, ownRecordCredits-p.credits.Bytes()); err != nil {
+		return err
+	}
+	defer s.wal.ReleaseCredits(&p.credits)
+
+	var frames [1 + advanceMaxMaps]uint32
+	release := func(upto int) {
+		for k := upto - 1; k >= 0; k-- {
+			s.frames.ExclusiveRelease(frames[k])
+		}
+	}
+	for k := range np {
+		f, err := s.latchX(ctx, pages[k])
+		if err != nil {
+			release(k)
+			return err
+		}
+		frames[k] = f
+	}
+	frameOf := func(page uint64) uint32 {
+		for k := range np {
+			if pages[k] == page {
+				return frames[k]
+			}
+		}
+		return pagecache.UnmappedFrame
+	}
+
+	// Validate under the latches.
+	if newHead != 0 {
+		df := frameOf(dirPage)
+		h := pagefile.HeaderFromWords(s.loadWords(df, 0))
+		if h.Type != pagefile.PageTypeUndoDirectory || h.Owner != dirPage-DirFirstPage {
+			release(np)
+			return s.fail(corruptPage(dirPage, "undo directory page has a wrong type or owner"))
+		}
+		e, err := DecodeDirEntry(s.loadWords(df, dirOff/8), dirPage)
+		if err == nil && (e.TailPage == 0 || e.Head != ps.head) {
+			err = corruptPage(dirPage, "directory head disagrees with purge's state")
+		}
+		if err != nil {
+			release(np)
+			return s.fail(err)
+		}
+	}
+	for _, fp := range frees {
+		h := pagefile.HeaderFromWords(s.loadWords(frameOf(fp.mapPage), 0))
+		if h.Type != pagefile.PageTypeSpaceMap || h.Owner != fp.group {
+			release(np)
+			return s.fail(corruptPage(fp.mapPage, "space-map page has a wrong type or owner"))
+		}
+	}
+	for _, fp := range frees {
+		mw := s.arena.Words(frameOf(fp.mapPage))
+		word, shift, ok := pagefile.SpaceMapField(fp.idx)
+		if !ok || pagefile.SpaceCodeAt(atomic.LoadUint64(&mw[word]), shift) != pagefile.SpaceAllocated {
+			release(np)
+			return s.fail(corruptPage(fp.mapPage, "undo page to free is not ALLOCATED in the space map"))
+		}
+	}
+
+	// Op streams: the directory entry, then one stream per map page, in
+	// latch (ascending page) order.
+	p.changes = p.changes[:0]
+	for k := range np {
+		o := &p.ops[k]
+		o.Reset()
+		if pages[k] == dirPage && newHead != 0 {
+			var b [8]byte
+			putLE64(b[:], uint64(newHead))
+			o.Put(uint16(dirOff), b[:]) //nolint:gosec // G115: dirOff < PageSize.
+			putLE64(b[:], newSeq)
+			o.Put(uint16(dirOff+16), b[:]) //nolint:gosec // G115: dirOff+16 < PageSize.
+			continue
+		}
+		for _, fp := range frees {
+			if fp.mapPage == pages[k] {
+				o.MapSet(fp.idx, uint8(pagefile.SpaceFree))
+			}
+		}
+	}
+	for k := range np {
+		ob, err := p.ops[k].Bytes()
+		if err != nil {
+			release(np)
+			return err
+		}
+		p.changes = append(p.changes, pagecache.PageChange{Ops: ob, Frame: frames[k]})
+	}
+	var body [advanceBodyBytes]byte
+	body[0], body[1] = byte(i), byte(i>>8)
+	nf := uint32(len(frees)) //nolint:gosec // G115: len(frees) <= advanceMaxPages.
+	body[4], body[5], body[6], body[7] = byte(nf), byte(nf>>8), byte(nf>>16), byte(nf>>24)
+	putLE64(body[8:], uint64(newHead))
+	putLE64(body[16:], newSeq)
+	p.main = wal.AppendPurgeMain(p.main[:0], wal.PurgeAdvance, body[:])
+
+	// Apply and log.
+	for k := range np {
+		s.logger.BeginChange(frames[k])
+	}
+	if newHead != 0 {
+		dw := s.arena.Words(frameOf(dirPage))
+		atomic.StoreUint64(&dw[dirOff/8], uint64(newHead))
+		atomic.StoreUint64(&dw[dirOff/8+2], newSeq)
+	}
+	for _, fp := range frees {
+		mw := s.arena.Words(frameOf(fp.mapPage))
+		word, shift, _ := pagefile.SpaceMapField(fp.idx)
+		cur := atomic.LoadUint64(&mw[word])
+		atomic.StoreUint64(&mw[word], pagefile.WithSpaceCode(cur, shift, pagefile.SpaceFree))
+	}
+	p.prec = pagecache.PageRecord{Main: p.main, Changes: p.changes, TxID: txid, Type: wal.RecPurge}
+	_, err := s.logger.LogWith(&p.credits, &p.log, &p.prec)
+	clear(p.changes)
+	release(np)
+	p.imgPage = 0
+	if err != nil {
+		return s.fail(fmt.Errorf("log PURGE ADVANCE of stream %d: %w", i, err))
+	}
+	return nil
+}
+
+// putLE64 stores v little-endian in b[:8].
+func putLE64(b []byte, v uint64) {
+	_ = b[7]
+	for k := range 8 {
+		b[k] = byte(v >> (8 * k))
+	}
+}
+
+// The heap of streams with an ended head transaction, keyed by ps.key (then
+// stream index, for a total order).
+
+func (p *Purger) less(a, b int32) bool {
+	ka, kb := p.streams[a].key, p.streams[b].key
+	return ka < kb || ka == kb && a < b
+}
+
+func (p *Purger) heapSwap(a, b int) {
+	h := p.heap
+	h[a], h[b] = h[b], h[a]
+	p.streams[h[a]].hpos = int32(a) //nolint:gosec // G115: a < len(heap) <= MaxStreams.
+	p.streams[h[b]].hpos = int32(b) //nolint:gosec // G115: b < len(heap) <= MaxStreams.
+}
+
+func (p *Purger) heapUp(k int) {
+	for k > 0 {
+		parent := (k - 1) / 2
+		if !p.less(p.heap[k], p.heap[parent]) {
+			return
+		}
+		p.heapSwap(k, parent)
+		k = parent
+	}
+}
+
+func (p *Purger) heapDown(k int) {
+	n := len(p.heap)
+	for {
+		l := 2*k + 1
+		if l >= n {
+			return
+		}
+		m := l
+		if r := l + 1; r < n && p.less(p.heap[r], p.heap[l]) {
+			m = r
+		}
+		if !p.less(p.heap[m], p.heap[k]) {
+			return
+		}
+		p.heapSwap(k, m)
+		k = m
+	}
+}
+
+func (p *Purger) heapPush(i int) {
+	p.heap = append(p.heap, int32(i)) //nolint:gosec // G115: i < MaxStreams.
+	k := len(p.heap) - 1
+	p.streams[i].hpos = int32(k) //nolint:gosec // G115: k < MaxStreams.
+	p.heapUp(k)
+}
+
+func (p *Purger) heapRemove(i int) {
+	k := int(p.streams[i].hpos)
+	if k < 0 {
+		return
+	}
+	last := len(p.heap) - 1
+	if k != last {
+		p.heapSwap(k, last)
+	}
+	p.heap = p.heap[:last]
+	p.streams[i].hpos = -1
+	if k < last {
+		p.heapDown(k)
+		p.heapUp(k)
+	}
+}

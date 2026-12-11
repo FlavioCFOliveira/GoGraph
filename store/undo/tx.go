@@ -81,6 +81,9 @@ func (s *Store) Begin(ctx context.Context, txid uint64) (*Tx, error) {
 	if si >= len(s.streams) {
 		return nil, fmt.Errorf("%w: %#x names stream %d of %d", ErrInvalidTxID, txid, si, len(s.streams))
 	}
+	if err := s.admit(ctx); err != nil {
+		return nil, err
+	}
 	st := &s.streams[si]
 	if !st.owner.CompareAndSwap(0, txid) {
 		return nil, fmt.Errorf("%w: stream %d", ErrStreamHeld, si)
@@ -219,6 +222,11 @@ func (tx *Tx) ensureSpace(ctx context.Context, n int) error {
 	st := tx.st
 	if st.tailPage != 0 && pagefile.PageSize-int(st.lower) >= n {
 		return nil
+	}
+	if tx.s.overSpace() {
+		// An in-flight writer that needs a new undo page past the limit is
+		// refused; it rolls back, which needs no undo space (undo design §7).
+		return fmt.Errorf("%w: %d live undo bytes, limit %d", ErrUndoSpace, tx.s.LiveUndoBytes(), tx.s.spaceLimit)
 	}
 	_, err := tx.s.alloc.Alloc(ctx, uint32(tx.stream), func(al pagefile.Allocation) error {
 		return tx.linkPage(ctx, al)
@@ -590,6 +598,7 @@ func (tx *Tx) logTxHdrState(ctx context.Context, typ wal.RecordType, state TxSta
 	if err != nil {
 		return 0, s.fail(fmt.Errorf("log TXHDR state %d of %#x: %w", state, tx.txid, err))
 	}
+	tx.st.gen.Add(1)
 	return lsn, nil
 }
 
@@ -634,6 +643,9 @@ func (tx *Tx) Release() {
 	tx.unpin()
 	tx.dropCredits()
 	tx.st.owner.CompareAndSwap(tx.txid, 0)
+	if tx.committed {
+		s.wakePurge()
+	}
 	clear(tx.changes)
 	tx.changes = tx.changes[:0]
 	tx.prec = pagecache.PageRecord{}
@@ -917,6 +929,7 @@ func (tx *Tx) linkPage(ctx context.Context, al pagefile.Allocation) error {
 	tx.unpin()
 	st.tailPage, st.tailSeq, st.lower, st.hasTxHdr = al.Page, seq, PageHeaderBytes, false
 	s.pagesInit.Add(1)
+	s.livePages.Add(1)
 	return nil
 }
 

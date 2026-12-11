@@ -50,6 +50,11 @@ type Config struct {
 	// MaxTxUndoBytes bounds one transaction's undo bytes; 0 selects
 	// DefaultMaxTxUndoBytes.
 	MaxTxUndoBytes int64
+	// UndoSpaceLimit bounds the live undo space, counted exactly as live
+	// undo pages × PageSize (undo design §7); 0 selects
+	// DefaultUndoSpaceLimit. It must be at least MaxTxUndoBytes. See
+	// space.go for the enforcement ladder.
+	UndoSpaceLimit int64
 }
 
 // stream is the RAM state of one undo stream. owner is the only shared field;
@@ -60,10 +65,13 @@ type stream struct {
 	tailPage  uint64        // 0 = the stream has no page yet
 	tailSeq   uint64
 	lastTxHdr Ptr // newest TXHDR of the stream; 0 = none
-	lower     uint16
-	loaded    bool
-	hasTxHdr  bool // the tail page's firstTxHdrOff is set
-	_         [streamStateBytes - 8 - 8 - 8 - 8 - 2 - 1 - 1]byte
+	// gen counts TXHDR state changes (COMMIT, END) of the stream; purge
+	// re-reads a stream's history only when it moved (purge.go).
+	gen      atomic.Uint64
+	lower    uint16
+	loaded   bool
+	hasTxHdr bool // the tail page's firstTxHdrOff is set
+	_        [streamStateBytes - 8 - 8 - 8 - 8 - 8 - 2 - 1 - 1]byte
 }
 
 // Stats is a point-in-time view of the store's utilisation. It is a plain
@@ -102,6 +110,15 @@ type Store struct {
 
 	streams    []stream
 	maxTxBytes int64
+	spaceLimit int64
+
+	// livePages counts the undo pages linked into streams and not yet freed
+	// by purge (space.go); purger is the store's purge, woken under space
+	// pressure, nil until NewPurger.
+	livePages atomic.Int64
+	purger    atomic.Pointer[Purger]
+	admitWait atomic.Uint64
+	admitFail atomic.Uint64
 
 	txPool   sync.Pool // *Tx
 	pagePool sync.Pool // *[pagefile.PageSize / 8]uint64, stream loading
@@ -136,10 +153,19 @@ func New(cfg *Config) (*Store, error) {
 		return nil, fmt.Errorf("%w: %d streams not in [1, %d]", ErrInvalidConfig, cfg.Streams, MaxStreams)
 	case cfg.MaxTxUndoBytes < 0:
 		return nil, fmt.Errorf("%w: negative MaxTxUndoBytes %d", ErrInvalidConfig, cfg.MaxTxUndoBytes)
+	case cfg.UndoSpaceLimit < 0:
+		return nil, fmt.Errorf("%w: negative UndoSpaceLimit %d", ErrInvalidConfig, cfg.UndoSpaceLimit)
 	}
 	maxTx := cfg.MaxTxUndoBytes
 	if maxTx == 0 {
 		maxTx = DefaultMaxTxUndoBytes
+	}
+	limit := cfg.UndoSpaceLimit
+	if limit == 0 {
+		limit = DefaultUndoSpaceLimit
+	}
+	if limit < maxTx || limit < pagefile.PageSize {
+		return nil, fmt.Errorf("%w: UndoSpaceLimit %d below MaxTxUndoBytes %d or one page", ErrInvalidConfig, limit, maxTx)
 	}
 	s := &Store{
 		arena:      cfg.Arena,
@@ -149,6 +175,7 @@ func New(cfg *Config) (*Store, error) {
 		wal:        cfg.WAL,
 		alloc:      cfg.Alloc,
 		maxTxBytes: maxTx,
+		spaceLimit: limit,
 		acct:       cfg.Acct,
 	}
 	need := int64(cfg.Streams) * streamStateBytes

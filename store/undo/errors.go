@@ -78,6 +78,13 @@ var (
 	// another record is prepared, LogWrite without a prepared record, a
 	// commit while a record is prepared, or any call after Release or commit.
 	ErrTxState = errors.New("undo: transaction handle used out of order")
+	// ErrUndoSpace reports that live undo space reached
+	// [Config.UndoSpaceLimit] (undo design §7, step 3 of the ladder): a new
+	// writer waited a bounded time for purge and revocation to free space,
+	// or an in-flight writer needed a new undo page. The transaction must
+	// roll back, which needs no undo space; a retry may succeed once purge
+	// catches up.
+	ErrUndoSpace = errors.New("undo: undo space limit reached")
 	// ErrFailed is the fail-stop state of the store: an undo page change was
 	// applied in memory but its WAL record could not be appended, or undo
 	// data failed a structural check. Every later call returns an error

@@ -16,14 +16,24 @@
 //     every WRITE record, and the TXHDR state change of COMMIT;
 //   - reading a record back ([Store.Read]) and walking a stream backward and
 //     forward ([Store.Prev], [Store.Next]): the history list consumed by
-//     visibility, rollback, purge and recovery.
+//     visibility, rollback, purge and recovery;
+//   - purge ([Purger], task 3428): the history lists walked in commit order up
+//     to the horizon, the commit-status entries forgotten, the directory head
+//     advanced and the undo pages freed (PURGE ADVANCE), with the data-record
+//     side delegated to a [RecordPurger] and released ids announced to
+//     [PurgeHook]s;
+//   - the live undo space bound ([Store.LiveUndoBytes], [ErrUndoSpace]) and
+//     the retention budget that revokes the oldest revocable reader
+//     ([Retention], task 3429).
 //
 // undo does not own: the data-record layouts (store/record) or the record
-// header §7.1, which it stores as three opaque words; the commit-status table
-// and txid minting (graph/mvcc); the commit protocol around the COMMIT record
-// (store/txn, task 3445); rollback (task 3427) and purge (task 3428), which
-// build on [Store.Read], [Store.Prev] and [Store.Next] and will extend this
-// package; the active-transaction table and checkpoints (tasks 3446, 3447),
+// header §7.1, which it stores as three opaque words; the data-record side of
+// purge (slot clear, id free bit, chain frees, index entries: the
+// [RecordPurger] implementation of the record and index layers); the
+// commit-status table and txid minting (graph/mvcc); the commit protocol
+// around the COMMIT record (store/txn, task 3445); rollback (task 3427), which
+// builds on [Store.Read] and [Store.Prev]; the active-transaction table and
+// checkpoints (tasks 3446, 3447),
 // which read [Tx.Last] and [Tx.TxHdr]; page I/O and latches (store/pagecache);
 // page allocation (store/pagefile); the WAL (store/wal).
 //
