@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
@@ -930,6 +931,7 @@ func (tx *Tx) linkPage(ctx context.Context, al pagefile.Allocation) error {
 	st.tailPage, st.tailSeq, st.lower, st.hasTxHdr = al.Page, seq, PageHeaderBytes, false
 	s.pagesInit.Add(1)
 	s.livePages.Add(1)
+	metrics.IncCounter("undo.pages.allocated", 1)
 	return nil
 }
 

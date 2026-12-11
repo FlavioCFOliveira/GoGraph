@@ -779,6 +779,8 @@ func (p *Purger) publish(horizon, frontier uint64) {
 		p.lag.Store(0)
 	}
 	metrics.SetGauge("undo.purge.history", float64(history))
+	metrics.SetGauge("undo.purge.lag_ts", float64(p.lag.Load()))
+	metrics.SetGauge("undo.space.live_bytes", float64(p.s.LiveUndoBytes()))
 	if hold {
 		return
 	}

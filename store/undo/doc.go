@@ -64,4 +64,27 @@
 // stream-directory and space-map pages, latched briefly once per new undo
 // page. Readers copy undo records with optimistic sections (copy, validate,
 // decode; format §1.3) and never write.
+//
+// # Metrics
+//
+// The package emits these series on the internal/metrics backend (task 3472),
+// none of them while a page latch is held:
+//
+//   - undo.pages.allocated (counter): undo pages linked into a stream.
+//   - undo.space.live_bytes (gauge, once per purge pass): live undo bytes,
+//     [Store.LiveUndoBytes].
+//   - undo.purge.pass (latency): one purge pass.
+//   - undo.purge.transactions, undo.purge.records, undo.purge.actions,
+//     undo.purge.ids_released, undo.purge.pages_freed (counters):
+//     transactions purged, undo records visited, [RecordPurger] calls, ids
+//     released, undo pages freed.
+//   - undo.purge.failures (counter): purge fail-stops.
+//   - undo.purge.history (gauge, once per pass): streams whose head
+//     transaction has ended and is not yet purged.
+//   - undo.purge.lag_ts (gauge, once per pass): visible frontier minus the
+//     oldest unpurged commit timestamp, 0 when none ([PurgeStats] LagTS).
+//   - undo.retention.revocations (counter): snapshots revoked with
+//     mvcc.ErrSnapshotTooOld; undo.retention.held_by_plain_reader_passes and
+//     undo.retention.suspended_passes (counters): retention passes held by a
+//     plain reader or suspended.
 package undo
