@@ -1,10 +1,27 @@
 # Portal BASE benchmark — results and profiling report (2012–2014)
 
 Results of the Portal BASE question benchmark (rmp #3300, sprint 380) on the
-2012–2014 reference subset, and the profile-based list of GoGraph problems and
-improvement opportunities derived from it. The questions are defined in
+2012–2014 reference subset. The questions are defined in
 `docs/benchmarks/portalbase-questions.md`; the dataset and graph model in
 `docs/benchmarks/portalbase-dataset.md`.
+
+**Current state (`0e594bfd`, measured 2026-12-11; § 10).** Against the
+`3c062ad` baseline, after four improvement rounds:
+
+* single-worker latency sum of the 100 questions 98.64 → **33.34 s** (−66 %);
+  CPU 117.68 → 34.06 s; allocation 54.51 → 9.36 GiB; no GC cycle at one worker;
+* 8-worker throughput of the 67 interactive questions: geomean **2.109×**
+  `3c062ad`, 1.724× `d3def4fe`;
+* GC scan work after open 782.9 → 387.7 MiB; live heap after open 1,355 →
+  1,010 MiB;
+* every question returns the same result digest at `49c4edf9`, `9a88ccf6`,
+  `a894ec5d` and `0e594bfd`.
+
+Of the baseline problems P1–P10 (§ 5), P1–P4 and P8 are fixed, P6 and P7 are
+reduced, and P5, P9 and P10 received no code change (§ 10.7).
+
+§§ 1–9 are the baseline at `3c062ad`, with corrections where later data
+supersedes them; § 10 holds the improvement rounds and the final results.
 
 This report states measured data only. An estimate is labelled **estimate**;
 an attribution is labelled **established** (proved by a differential
@@ -72,6 +89,10 @@ experiment or by direct profile attribution) or **hypothesised**.
   therefore computed over the samples **outside** `runtime.madvise` (pprof
   `-ignore=runtime.madvise`). Samples in other syscalls (`osyield`,
   `semasleep`) may carry the same bias; their magnitude is not used.
+  **Correction (round 0, `d3def4fe`, experiment E-skid):** macOS `sample`
+  showed that pprof also skids into allocation frames, by up to about 8× after
+  a GC. The CPU shares in § 5 that fall in allocation frames are inflated by an
+  unknown factor; § 10 excludes allocation frames from CPU shares.
 * **Cross-checks.** N = 1 latencies against run 2 of `questions.bench`
   (column in § 3.2); N = 8 throughput against the interactive sweep's 8-worker
   level for the 47 questions whose mean latency is at least 20 ms: ratio
@@ -359,15 +380,18 @@ saturated at 8 (§ 3.3).
 | #3323 | Undirected `allShortestPaths` cycles dropped valid paths on multigraphs | `2210db7` |
 | #3324 | List comprehension over a null source returned `[]`; unmatched `OPTIONAL MATCH` named paths | `3c062ad` |
 
-Open: **#3325** — a list comprehension over a non-list source returns `[]`
-instead of a type error. The user chose a compile-time `InvalidArgumentType`
-and a runtime `TypeError`; the fix is deferred while this phase only measures.
+**#3325** — a list comprehension over a non-list source returned `[]`
+instead of a type error. Open at `3c062ad`; fixed at `52d70099`
+(compile-time `SyntaxError: InvalidArgumentType` when statically known,
+runtime `TypeError: InvalidArgumentType` otherwise; user decision).
 
 ## 5. GoGraph problems and improvements, ranked
 
 Ranked by impact — latency × number of questions, memory per query, and
 scalability — with effort and risk as the tie-breaker. Gains are
-**estimates** unless a measured A/B is quoted.
+**estimates** unless a measured A/B is quoted. The estimates are superseded by
+the measured outcomes in § 10; the status of each problem at `0e594bfd` is in
+§ 10.7.
 
 ### P1. Whole-node materialisation where identity or one property suffices
 
@@ -527,6 +551,8 @@ scalability — with effort and risk as the tie-breaker. Gains are
 * **Attribution.** Established for the per-cycle cost; which structures of
   the resident heap contain the pointers that make marking expensive is **not
   measured** (no heap profile by type of the base heap was taken).
+  **Superseded:** measured in sprint 380 by GC-scan heap profiles at each
+  phase (§ 10.5, § 10.8).
 * **Improvement.** Profile the post-open heap by allocation site; move the
   largest pointer-bearing structures to pointer-free (index-based) layouts.
 * **Estimated gain.** GC CPU proportional to the pointer-bearing share
@@ -544,7 +570,9 @@ scalability — with effort and risk as the tie-breaker. Gains are
   Q008. FINDING 3582 measured a throughput regression from 4 to 8 workers only
   for a 1 M executions/s micro query.
 * **Attribution.** Established for the sites; the throughput gain is
-  hypothesised.
+  hypothesised. **Superseded (round 0, E-skid at `d3def4fe`):** under macOS
+  `sample` the finalizer is 0.2 % and the plan-cache lock 0.6 % of CPU; the
+  shares above are mostly profiler bias.
 * **Improvement.** Replace the per-`Result` finalizer with an explicit leak
   counter on `Close` or `runtime.AddCleanup` on a smaller object; lock-free
   plan-cache hits (read-mostly snapshot or atomic frequency counter); pool the
@@ -596,6 +624,9 @@ scalability — with effort and risk as the tie-breaker. Gains are
   in `madvise` (the profiler bias); the rest show span initialisation and
   zeroing (`memclrNoHeapPointers` 25 %, `mspan` init 16 %) and `Expand` 12 %.
   The cause of 4.3 s for 400 MiB of allocation is not established.
+  **Superseded (round 0, `d3def4fe`):** PROFILE operator times attribute 3.91
+  of 5.31 s to `Expand`, which read every edge and discarded 91.8 % of 689.6 M
+  slots over the catalogue for the wrong type; fixed by #3332–#3334 (§ 10.3).
 * **Q078 (1.0 s)**: `Expand` 54 % of profiled CPU, intrinsic reciprocity
   enumeration; no defect found.
 * **First executions of point queries** take 0.6–3.6 ms against
@@ -656,9 +687,11 @@ scalability — with effort and risk as the tie-breaker. Gains are
   questions includes objects allocated during marking. Retention is
   established only where a heap profile attributes it (FINDING 3582).
 * **The 256-worker level is compromised** and 1,024 was not run.
-* **Not measured.** The structure of the resident heap (P6); P5's admission
-  gain; the gains of P1, P3, P4, P7 and P8 (estimates); the analytical class
-  at 8 workers beyond the sweep's figures; plan-compilation cost.
+* **Not measured at `3c062ad`.** The structure of the resident heap (P6);
+  P5's admission gain; the gains of P1, P3, P4, P7 and P8 (estimates); the
+  analytical class at 8 workers beyond the sweep's figures; plan-compilation
+  cost. The resident heap and the outcomes of P1, P3, P4, P7 and P8 were
+  measured later (§ 10).
 
 ## 9. Reproduction
 
@@ -687,3 +720,268 @@ scalability — with effort and risk as the tie-breaker. Gains are
   `/Volumes/DataAUX/bench/portalbase/q-3300/sweep1/{interactive,analytical}/out/`;
   concurrency study `/Volumes/DataAUX/bench/portalbase/q-3300/conc/`; triage
   `/Volumes/DataAUX/bench/portalbase/q-3300/triage/`.
+
+## 10. Improvement rounds and final results (2026-12-11)
+
+Sprint 380 ran the baseline fixes (#3325–#3327) and four improvement rounds
+(#3328–#3372). Each round ended with one real-data measurement:
+
+| Round | Tasks | Measured at | Directory |
+|---|---|---|---|
+| 0 (baseline fixes) | #3325–#3327 | `d3def4fe` | `q-head-prof/` |
+| 1 | #3328–#3337 | `49c4edf9` | `q-fixes-prof/` |
+| 2 | #3338–#3342 | `9a88ccf6` | `q-fixes2-prof/` |
+| 3 | #3343–#3350 | `a894ec5d` | `q-fixes3-prof/` |
+| 4 | #3351–#3372 | `0e594bfd` | `q-fixes4-prof/` |
+
+Directories are relative to `/Volumes/DataAUX/bench/portalbase/`.
+
+### 10.1 Method and headline
+
+* **Same harness.** `zz_prof_test.go` is byte-identical to the baseline
+  harness (§ 2) in every round; same pristine store, cloned with `cp -cR`
+  per run; same N = 1 and N = 8 procedures.
+* **Real-data lock and host.** Every run held `realdata.lock` (`lockf`) and
+  ran under the swap watchdog (kill if swap grows by 128 MiB). Swap did not
+  grow. In round 4, each step waited until the 1-minute load average was
+  below 6; load and the top CPU processes are logged in each step's
+  `preflight.log` and `bg.log`.
+* **At most 8 workers** (user decision, § 2).
+* **Profiler bias.** CPU shares exclude samples whose stack contains
+  `runtime.madvise` and allocation frames (§ 2, correction). Contested
+  attributions were checked with macOS `sample` (experiment E-skid, `exp/`).
+  Latency at N = 1 is attributed from PROFILE operator times.
+* **Answers.** 100/100 result digests (`TestDigestAll`) are identical at
+  `49c4edf9`, `9a88ccf6`, `a894ec5d` and `0e594bfd`. No digest was taken at
+  `3c062ad` or `d3def4fe`.
+* **Drift.** About ±3 %. Questions Q090–Q096 have 0 % of their
+  bias-corrected 8-worker CPU samples in files changed in round 4; their
+  geomean throughput ratio from `a894ec5d` to `0e594bfd` is 0.969 (per
+  question 0.89–1.03). A difference within ±3 % is not attributed.
+* **Single run.** Each measurement ran once; the A/B pairs in `ab/` were
+  interleaved.
+
+| Metric | `3c062ad` | `d3def4fe` | `a894ec5d` | `0e594bfd` |
+|---|---|---|---|---|
+| N = 1 latency sum | 98.64 s | 76.83 s | 35.41 s | **33.34 s** |
+| N = 1 CPU | 117.68 s | 85.31 s | 36.12 s | 34.06 s |
+| N = 1 allocation | 54.51 GiB | 29.59 GiB | 9.52 GiB | 9.36 GiB |
+| N = 1 GC cycles / GC CPU | 15 / 16.90 s | 7 / 7.20 s | 0 / 0 | 0 / 0 |
+| N = 8 throughput geomean vs `3c062ad` | 1 | 1.224 | 2.046 | **2.109** |
+| N = 8 throughput geomean vs `d3def4fe` | — | 1 | 1.672 | **1.724** |
+| N = 8 GC share / GC CPU per cycle | 8.8 % / 0.953 s | 8.0 % / 0.982 s | 8.5 % / 0.930 s | 7.0 % / **0.577 s** |
+| Live heap after open | 1,355 MiB | 1,355 MiB | 1,355 MiB | **1,010 MiB** |
+| GC scan work after open | 782.9 MiB | 782.9 MiB | 782.9 MiB | **387.7 MiB** |
+| Heap objects after question state | 20.68 M | 20.68 M | 20.68 M | **13.10 M** |
+| Isolated GC cycle after question state (median of 5) | 0.898 s | 0.894 s | 0.903 s | 0.517 s |
+| Peak RSS, N = 1 / N = 8 | 6.12 / 9.43 GB | 5.40 / 9.13 GB | 4.80 / 8.23 GB | 4.04 / 6.68 GB |
+
+The N = 8 geomean covers the 67 interactive questions; at `0e594bfd` against
+`d3def4fe` no question is slower (minimum ratio 1.00). The N = 8 GC cycle
+count rises from 208 to 275 between `a894ec5d` and `0e594bfd` because
+`GOGC=100` triggers on a smaller live heap; GC CPU falls from 193.5 to
+158.8 s.
+
+### 10.2 Per-question changes
+
+Latency is the N = 1 first execution. Sub-5 ms first executions vary up to
+2× on the same tree (#3355); their N = 1 figures are indicative only.
+
+| ID | N = 1 latency `3c062ad` / `d3def4fe` / `a894ec5d` / `0e594bfd` | N = 1 alloc MiB | N = 8 thr /s | Responsible |
+|---|---|---|---|---|
+| Q001 | 17.9 / 1.19 / 1.39 / 0.77 ms | 10.7 → 2.2 | 71,809 → 777,240 | #3327 `ebc79070`; N = 8: point-lookup build cost (rounds 1–4) |
+| Q002 | 3.6 / 3.3 / 4.0 / 2.0 ms | 3.0 → 3.2 | 66,763 → 108,896 | point-lookup build cost (rounds 1–4) |
+| Q003 | 15.7 / 1.05 / 1.17 / 0.64 ms | 8.1 → 2.1 | 76,756 → 844,563 | as Q001 |
+| Q004 | 13.9 / 0.34 / 0.34 / 0.34 ms | 9.5 → 1.9 | 75,585 → 929,205 | as Q001 |
+| Q005 | 3.1 / 3.4 / 1.8 / 1.1 ms | 3.1 → 2.3 | 12,165 → 56,620 | round 1 (12,724 → 48,699 /s); commit not isolated |
+| Q006 | 1.4 / 1.3 / 1.8 / 1.0 ms | 2.2 → 2.2 | 184,805 → 219,842 | point-lookup build cost (rounds 1–4) |
+| Q007 | 1.1 / 1.2 / 1.3 / 0.8 ms | 2.1 → 2.1 | 187,784 → 257,384 | as Q006 |
+| Q008 | 0.57 / 0.84 / 0.68 / 0.59 ms | 2.0 → 2.0 | 199,973 → 426,270 | as Q006 |
+| Q027 | 103.9 / 105.8 / 101.3 / 91.7 ms | 2.3 → 2.3 | 62.3 → 61.7 | #3346 `5f7ee38e`, #3351 `d8db7e52` |
+| Q030 | 136.9 / 140.8 / 135.6 / 132.0 ms | 35.6 → 35.5 | 28.6 → 828.1 | #3328 `ef8f9724` |
+| Q031 | 158.6 / 139.9 / 4.5 / 3.7 ms | 50.9 → 3.0 | 27.4 → 1,418.9 | N = 8: #3328 `ef8f9724`; N = 1: round 1, commit not isolated |
+| Q032 | 3,156 / 1,700 / 627 / 595 ms | 3,227 → 545 | — | #3326 `d3def4fe`, #3339 `0ea5e1f2` |
+| Q055 | 3,410 / 2,695 / 1,917 / 1,390 ms | 2,135 → 430 | — | #3326 `d3def4fe`, #3352 `8608389c` |
+| Q076 | 27,575 / 26,518 / 11,749 / 11,339 ms | 9,853 → 1,134 | — | #3330 `5f916f58`, #3342 `9a88ccf6`, #3343 `5f7ee38e`, #3351 `d8db7e52` |
+| Q077 | 7,506 / 7,556 / 301 / 296 ms | 2,409 → 26 | — | #3331 `5f916f58`, #3340 `afbc988e`, #3344 `a412b647` |
+| Q079 | 4,276 / 5,143 / 984 / 905 ms | 400 → 354 | — | #3332–#3334 `a21e6b49`, #3347 `00c226e9`, #3354 `0832ac3f` |
+| Q087 | 1,713 / 1,852 / 135 / 123 ms | 1,979 → 94 | — | #3335 `49c4edf9` |
+
+* Point-lookup build cost: #3329 `ef8f9724`, #3338 `4956498d`, #3345
+  `a894ec5d`, #3355 `582a8f60`, #3363 `e2b04b0d` (§ 10.3). Their real-data
+  gains are not separable per commit; #3345 alone was within drift.
+* Interleaved A/B, `a894ec5d` → `0e594bfd`: Q001 N = 8 687,140 / 671,461 →
+  789,325 / 770,432 /s; Q007 N = 8 252,319 / 247,539 → 264,682 / 262,281 /s;
+  Q027 N = 1 10.2 → 10.8 /s; Q055 N = 1 0.6 → 0.8 /s.
+* Q079 at `d3def4fe` (5,143 ms) is a single cold run; repeated runs at that
+  commit took 3.97–4.25 s. The difference from `3c062ad` is not explained.
+
+### 10.3 Changes by area
+
+Each line: task, commit, measured effect. "Real data" is the 2012–2014 store;
+"micro" is a Go benchmark of the same query shape.
+
+**Planning and build cost**
+
+* #3327 `ebc79070` — index seeks before the parallel tier: Q001/Q003/Q004
+  14–18 ms → 6–31 µs.
+* #3328 `ef8f9724` — reverse-to-forward map once per cached CSR pair: Q030
+  N = 8 28.6 → 788 /s; micro −95 %, 1,212.7 → 28.6 KiB/op.
+* #3329 `ef8f9724` — point-lookup index and bind state once per cached plan:
+  micro −24 to −25 %, 99 → 70 allocs/op.
+* #3338 `4956498d` — operator-tree build cost: cached point lookup −14.6 %,
+  70 → 57 allocs; two-hop expand −20.6 %, 126 → 99 allocs.
+* #3345 `a894ec5d` — per-execution allocations: point lookup 57 → 46 allocs,
+  −4.7 % time; real data within drift.
+* #3355 `582a8f60` — root projection schema: cached point lookup −4.3 %,
+  46 → 43 allocs. The reported 0.93 → 1.39 ms first-execution regression was
+  single-sample noise (real-data A/B over 9 trees).
+
+**Expression and filter evaluation**
+
+* #3330 `5f916f58` — constant `duration()` folding, unboxed date compare:
+  Q076 26.5 → 15.2 s, 9.8 → 1.15 GiB.
+* #3343 `5f7ee38e` — row-invariant date bounds once per outer row: Q076
+  13.32 → 11.75 s.
+* #3348 `443fe0cc` — boxed-evaluator slots bound per plan: net CPU neutral;
+  generic filters N = 1 −2 to −8 %.
+* #3352 `8608389c` — per-site bound expressions; typed OR, row-bound
+  equality, property-vs-property: Q055 1,917 → 1,390 ms, allocation −20 %.
+
+**Expand and adjacency**
+
+* #3332, #3333, #3334 `a21e6b49` — per-snapshot type index, label admission
+  in Expand, fewer id boxes: Expand slots read 689.6 M → 66.5 M; Q079 5.14 →
+  1.23 s; Q054 −21 %.
+* #3347 `00c226e9` — batch-boxed ids, typed expand-into seek: Q079 1,129 →
+  984 ms, objects −74 %.
+* #3354 `0832ac3f` — no type re-test on typed selections: Q079 −8 % (A/B −2
+  to −14 %), not separable from #3358.
+
+**Pattern predicates**
+
+* #3331 `5f916f58` — typed incoming check stops at the first match: Q077
+  7.56 → 5.11 s, 2.41 GiB → 33.5 MiB.
+* #3340 `afbc988e` — destination-ordered slot index: Q077 5.11 → 4.54 s;
+  engages on 1.25 % of contracts.
+* #3344 `a412b647` — verdict memoised per start node on pinned reads: Q077
+  4.54 s → 301 ms; Q025/Q053/Q072 −6 to −12 %.
+
+**Value materialisation**
+
+* #3326 `d3def4fe` — nodes carried by id, only read properties loaded: 35 P1
+  questions 39,050 → 13,825 MiB at N = 1; Q038 322 → 70 ms.
+* #3335 `49c4edf9` — unread paths skipped, ids through `collect` and `CASE`:
+  Q087 1.85 s → 129 ms; Q019/Q044/Q060 −58 to −72 %.
+* #3339 `0ea5e1f2` — lazy node values in `collect` lists: Q032 1,552 →
+  610 ms, 1,259 → 547 MiB.
+
+**Property reads**
+
+* #3336, #3337 `49c4edf9` — one snapshot call per node; existence checked
+  without the mapper lock: `Mapper.Resolve` share 3.9 → 0.3 %; Q026 N = 8
+  1.70×.
+* #3342 `9a88ccf6` — wide-bag key-position memo: Q076 15.25 → 13.32 s.
+* #3346 `5f7ee38e` — single-key position memo: Q027 property-read share
+  45 → 37 %; narrow bags +3.6 % (accepted by the user).
+* #3351 `d8db7e52` — one grouped read per node per row: Q076 −3.5 %, Q027
+  −9.5 %.
+
+**Memory and GC** (live heap, scan and objects from the GC-scan ladder in
+`q-fixes4-prof/gcscan/`, one run per commit)
+
+* #3353 `1f738415` — exact-length edge-property blocks: scan after open −53
+  MiB, live −52 MiB.
+* #3358 `99ed9814` — adjacency compacted at the end of `store.Open`: live
+  after open −68 MiB; open +4 %; transient peak RSS +320 MiB.
+* #3359 `c9e3f112` — pointer-free UNIQUE value sets: scan after question
+  state −69 MiB, objects −1.62 M; +~12 ns per constrained write.
+* #3361 `d339f0be` — frozen pointer-free edge-property buffers: scan after
+  open 721 → 387 MiB, live −224 MiB, objects after question state 18.67 →
+  13.10 M; reads by handle +2–7 ns.
+* #3369 `39d61bee` — UNIQUE arena trimmed after seeding: live −2.4 MiB.
+* #3371 `535f921b` — one-byte withdrawal pin: large-rollback abort memory
+  −24 %, time unchanged.
+* #3372 `0e594bfd` — dense frozen columns read by handle: micro geomean
+  −9.5 % vs `d339f0be`.
+
+**Concurrency counters**
+
+* #3363 `e2b04b0d` — memo hit counters written only when a test enables
+  them: cached point lookup −5.6 to −7.1 %.
+* #3370 `464058d3` — `minLabelScanBuildCount` written only when a test
+  enables it: no process-global write per re-anchored plan build;
+  single-goroutine benchmark unchanged, contention not measured.
+
+### 10.4 Correctness defects found and fixed
+
+| Task | Defect | Commit | Regression evidence |
+|---|---|---|---|
+| #3349 | `duration()` ignored non-numeric components and overflowed silently | `b6d9b4b1` | Non-numeric component → `TypeError`; quarters accepted; overflow → `ArithmeticOverflow` (user decisions; spec and TCK silent). Tests fail on the old code; temporal TCK subset 1,182/1,182 |
+| #3350 | Apply-arm rebase shifted shared `pathVarChain` steps in place | `99ca0043` | No query reached the aliasing (11 probe queries correct); unit test fails on the old code |
+| #3356 | `type(r)` reported a sibling's type for parallel edges; `SET` wrote to the wrong pair | `903b8523` | Wrong results; tests fail on the old code; TCK subset 890/890 |
+| #3362 | Abort deleted node-life records before flipping the tombstone: a concurrent removal or creation could be undone (lost acknowledged write; ACID) | `a95e34f4` | Deterministic tests per interleaving fail on the old code; 200× stressed reruns pass; large-rollback abort +30 % (accepted) |
+| #3341 | Q050/Q051 allocated 7 MiB more per execution after `5f916f58` | `afbc988e` | Performance regression, not wrong results; Q050-shape benchmark 16,398 → 6,398 allocs/op |
+
+**Open:** #3373 (sprint 381) — `index.NodeSet.Remove` on a one-element
+small set leaves a set of length 0 whose `IsEmpty()` returns `false`. Found
+in #3360.
+
+### 10.5 Approaches tried and rejected
+
+| Task | Approach | Reason rejected |
+|---|---|---|
+| #3338 | Bounded per-plan pool of operator trees | Unsafe for ACID: a tree binds the snapshot, its start timestamp, parameters, the statement clock and shape decisions at build time. A reused tree reads at a released snapshot (isolation and consistency violation) or returns a stale `datetime()`. Build cost was cut instead (§ 10.3) |
+| #3360 | Pointer-free hash-index entries | Two designs failed the +10 % latency gate: record slab (seek +38 %, inserts up to +47 %) and singleton-inline (list writes +10 to +18 %). Census: 99.98 % of keys share their bytes with the graph, so the attainable scan gain is ~56 MiB, not ~150 MiB. Closed without code change (user decision) |
+| #3357 | Lock-free snapshot property reads | Study only. Padded shards: −8 % reads at 8 workers. Copy-on-write map: 28–135 µs per write. Dense atomic-pointer array: −55 % reads, but an architecture change needing a storage audit. User decision: no change now |
+
+### 10.6 Remaining hot spots at `0e594bfd`
+
+Shares of bias-corrected N = 8 CPU over the 67 interactive questions.
+
+| Hot spot | Share | Evidence | Backlog |
+|---|---|---|---|
+| Node property-bag reads | 19.7 % | `graph/lpg/propbag.go` bag-index search; Q027 80.5 %, Q020 72.4 %, Q013 62.7 % of their CPU | #3374 |
+| Boxed expression evaluation | 18.5 % | `cypher/expr/eval.go`; `populateRowCtx` 49.8 s cumulative | #3375 |
+| Expand | 18.3 % | type-block search `cypher/exec/reltype_index.go` ~18.6 s; roaring destination-label admission ~11.7 s | #3376 |
+| GC marking | 12.3 % (26–49 % on point lookups) | live scanned: `adjlist.trimEntry` 223 MB, `graph/index/hash` 156 MB, `bagIndexRewrite` 126 MB, `revIndex.add` 107 MB | #3377 |
+| `buildPlanEngine` on point lookups | 16–48 % of those questions | operator tree built per execution; reuse rejected (#3338) | none |
+
+### 10.7 Status of P1–P10 at `0e594bfd`
+
+| Problem | Status | Tasks |
+|---|---|---|
+| P1 whole-node materialisation | Fixed | #3326, #3335, #3339 |
+| P2 index lookups on the parallel tier | Fixed | #3327 |
+| P3 Q076 per-row rebuild | Fixed: 27.58 → 11.34 s | #3330, #3342, #3343, #3351 |
+| P4 Q077 in-adjacency copy | Fixed: 7.51 s → 296 ms | #3331, #3340, #3344 |
+| P5 no memory bound on concurrent queries | No code change; no memory-based admission at `0e594bfd`. Per-query memory is lower (P1) and the 8-worker cap stands | — |
+| P6 GC cost of the resident heap | Reduced: GC CPU per cycle at N = 8 0.953 → 0.577 s | #3353, #3358, #3359, #3361, #3369; remaining #3377 |
+| P7 per-query fixed overhead | Cost was mostly profiler bias (§ 5 P7); build cost cut | #3329, #3338, #3345, #3355, #3363 |
+| P8 unread variable-length relationship lists | Fixed: unread VLE relationship lists are no longer built. Q025 1.71 → 0.61 s, 659 → 237 MiB over all rounds | #3335 |
+| P9 `PROFILE` time of the parallel tier | No code change. Q001/Q003/Q004 no longer plan a parallel operator (#3327); no PROFILE at `0e594bfd` contains a root-level parallel operator, so the defect is not re-measured | — |
+| P10 `Engine.Explain` takes no context | Not fixed: `Engine.Explain` (`cypher/api.go:3520`) still builds the plan with `context.Background()` | — |
+
+### 10.8 Reproduction
+
+All paths are under `/Volumes/DataAUX/bench/portalbase/`. Every round
+directory holds `prof.test` (the harness built at that round's commit),
+`harness/` (overlay), `run.sh n1|n8`, `n1/n1.tsv`, `n8/n8.tsv`, the profiles
+and `analysis/`.
+
+* **Final run (`0e594bfd`):** `q-fixes4-prof/`.
+  * `all.sh`: digest, N = 1, N = 8, GC scan at `a894ec5d`, `0e594bfd`,
+    `d3def4fe`, `3c062ad`; `all2.sh`: GC-scan ladder over the round 4
+    commits, A/B (`ab/ab.sh`), E-skid (`exp4.sh`). Both under
+    `lockf realdata.lock`.
+  * GC scan: `gcscan/run.sh <commit>` → `gcscan/<commit>/run.log` and
+    `{open,schema,qstate}.heap.pprof`.
+  * Digests: `digest/run.sh head` → `digest/head/digests.tsv`.
+  * Tables: `analysis/headline.sh <n1.tsv> <n8.tsv>` (headline sums),
+    `analysis/geo.sh <old n8.tsv> <new n8.tsv>` (geomean), `analysis/cmp.sh`
+    (per-question joins `n1_cmp.tsv`, `n8_cmp.tsv`), `n8_untouched.tsv`
+    (drift control), `n8_merged.{flat,cum}.txt` (merged N = 8 profile).
+* **Earlier rounds:** `q-head-prof/` (round 0, `REPORT.md`), `q-fixes-prof/`,
+  `q-fixes2-prof/`, `q-fixes3-prof/`, each with `n1/n1.tsv`, `n8/n8.tsv` and
+  `analysis/`.
+* **Baseline:** `q-3300/prof/` (§ 9).
