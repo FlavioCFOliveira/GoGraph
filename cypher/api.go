@@ -3517,21 +3517,47 @@ func (e *Engine) buildReadPhysicalNotes(
 // outside one; the honest label is preferable to silently returning a different
 // kind of plan. Use [Engine.Profile] on a read to inspect a physical tree with
 // measurements.
-func (e *Engine) Explain(query string, params map[string]expr.Value) (s string, err error) {
+//
+// Explain is [Engine.ExplainCtx] with [context.Background]: it cannot be
+// cancelled and has no deadline. Use ExplainCtx to bound it.
+func (e *Engine) Explain(query string, params map[string]expr.Value) (string, error) {
+	return e.ExplainCtx(context.Background(), query, params)
+}
+
+// ExplainCtx is [Engine.Explain] bounded by ctx (rmp #3380): it renders the same
+// plan, and stops planning when ctx is cancelled or its deadline passes.
+//
+// ctx is checked before any work, is passed to the parser on a plan-cache miss
+// and to the physical-plan build (whose label resolution observes it), and is
+// checked again once the plan is built, so a context done at any point before
+// ExplainCtx returns its rendering yields an error that matches ctx.Err() under
+// [errors.Is] and no plan. A plan-cache hit skips the parse, so on a hit the
+// checks before and after the build are where cancellation is observed.
+//
+// ExplainCtx is safe for concurrent use by multiple goroutines, on the same
+// terms as [Engine.Run]: it takes no lock on the graph, reads one snapshot, and
+// neither produces rows nor modifies the graph.
+func (e *Engine) ExplainCtx(ctx context.Context, query string, params map[string]expr.Value) (s string, err error) {
 	defer recoverQueryPanic(&err, "cypher.Explain", "cypher.Explain.panics")
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	if ir.IsDDL(query) {
 		return "(DDL — no query plan)", nil
 	}
-	entry, autoParams, err := e.parseAndAnalyse(query)
+	entry, autoParams, err := e.parseAndAnalyseContext(ctx, query)
 	params = mergeAutoParams(params, autoParams)
 	if err != nil {
 		return "", err
 	}
 	if !queryHasWritingClause(query) {
-		return e.explainPhysical(entry, params)
+		return e.explainPhysical(ctx, entry, params)
 	}
-	return "(logical plan — a writing statement has no physical tree outside a transaction)\n" +
-		e.explainLogical(entry, params), nil
+	plan := e.explainLogical(entry, params)
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	return "(logical plan — a writing statement has no physical tree outside a transaction)\n" + plan, nil
 }
 
 // explainPhysical builds the physical operator tree exactly as the read path
@@ -3540,7 +3566,10 @@ func (e *Engine) Explain(query string, params map[string]expr.Value) (s string, 
 // The tree is thrown away without Init or Close: no operator has acquired
 // anything at construction time, and Init — which is what starts goroutines and
 // allocates working buffers — is never called, so there is nothing to release.
-func (e *Engine) explainPhysical(entry *planCacheEntry, params map[string]expr.Value) (string, error) {
+//
+// ctx bounds the build; a ctx done by the end of the build fails the call with
+// ctx.Err() rather than rendering a plan built under a cancelled context.
+func (e *Engine) explainPhysical(ctx context.Context, entry *planCacheEntry, params map[string]expr.Value) (string, error) {
 	queryReg := newNowAwareRegistry(e.reg, time.Now())
 	// A SNAPSHOT, not the barrier (rmp #2304). EXPLAIN reads the same label
 	// cardinalities and index metadata Run reads to choose a plan, so it should
@@ -3553,9 +3582,12 @@ func (e *Engine) explainPhysical(entry *planCacheEntry, params map[string]expr.V
 	// beside the operators they were derived for. EXPLAIN measures nothing, so they
 	// are the only figures this rendering has (rmp #2765).
 	est := planEstimatesFor(entry.plan)
-	op, _, err := e.buildReadPhysical(context.Background(), entry, entry.plan, params, queryReg, nil, snap, est)
+	op, _, err := e.buildReadPhysical(ctx, entry, entry.plan, params, queryReg, nil, snap, est)
 	if err != nil {
 		return "", fmt.Errorf("cypher: build plan: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
 	tree := exec.PlanTreeWithEstimates(op, est.est)
 	return exec.RenderPlanNode(&tree), nil
@@ -6568,8 +6600,9 @@ func (e *Engine) parseAndAnalyse(query string) (*planCacheEntry, []parser.AutoPa
 // parseAndAnalyseContext is [Engine.parseAndAnalyse] whose parse stops when ctx
 // is done (rmp #3205): a cache miss is parsed with [parser.ParseStatementContext],
 // and the error then wraps ctx.Err(). A cache hit does not parse and ignores
-// ctx. The callers that hold a statement context use this form; Explain and its
-// siblings, which take none, use [Engine.parseAndAnalyse].
+// ctx. The callers that hold a statement context use this form, [Engine.ExplainCtx]
+// included; the EXPLAIN siblings that take none ([Engine.ExplainLogical],
+// [Engine.ExplainTable]) use [Engine.parseAndAnalyse].
 //
 // # Literal extraction (rmp #2399)
 //
