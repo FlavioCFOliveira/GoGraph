@@ -269,6 +269,15 @@ type Writer struct {
 	// byte accepted since. Both guarded by mu.
 	durablePos  int64
 	appendedPos int64
+	// insertPos mirrors appendedPos for lock-free readers ([Writer.InsertPos]):
+	// stored under mu after every change of appendedPos.
+	insertPos atomic.Int64
+	// fpiHorizon is the full-page-image horizon of a [PagedVersion] writer
+	// (storage format §15.2): P0 of the latest begun checkpoint, or the
+	// control file's checkpoint redo position at open. Stored only under mu
+	// ([Writer.BeginCheckpoint], [Writer.Truncate]) or before the writer is
+	// shared (open); loaded lock-free.
+	fpiHorizon atomic.Int64
 	// lastFramePos is the position of the last accepted frame (-1: none), and
 	// durableLastFramePos the same for the durable prefix. Guarded by mu.
 	lastFramePos        int64
@@ -411,6 +420,11 @@ func openSegmented(walPath string, fsys walFS, dirFsync func(string) error, lat 
 		w.closeFiles()
 		return nil, err
 	}
+	// The recovery start of this log is the last checkpoint's redo position, so
+	// it is the FPI horizon in force until the next checkpoint begins: a page
+	// whose last change precedes it must get an image on its next change
+	// (storage format §15.2, §15.7 step 4).
+	w.fpiHorizon.Store(int64(w.ctl.CheckpointRedoPos)) //nolint:gosec // G115: positions are below 2^63
 	w.bw = bufio.NewWriterSize(w.f, 64*1024)
 	w.startPreparer(w.segNo + 1)
 	return w, nil
@@ -522,6 +536,7 @@ func (w *Writer) attachSegments(lfs LogFS) error {
 	tailErr := log.TailError()
 	end := log.TailOffset()
 	w.appendedPos, w.durablePos = end, end
+	w.insertPos.Store(end)
 	w.lastFramePos = log.LastFramePos()
 	w.durableLastFramePos = w.lastFramePos
 	w.segFramesAtOpen = log.frames > 0 || (tailErr != nil && !errors.Is(tailErr, ErrTornFrame))
@@ -835,6 +850,7 @@ func OpenWith(f WALFile) (*Writer, error) {
 		lastFramePos:        -1,
 		durableLastFramePos: -1,
 	}
+	w.insertPos.Store(pos)
 	w.groupCond = sync.NewCond(&w.mu)
 	return w, nil
 }
@@ -1067,6 +1083,7 @@ func (w *Writer) appendLocked(payload []byte) error {
 	}
 	w.lastFramePos = pos
 	w.appendedPos += int64(n)
+	w.insertPos.Store(w.appendedPos)
 	w.frames.Add(1)
 	//nolint:gosec // G115: io.Writer forbids a negative n
 	w.bytes.Add(uint64(n))
@@ -1368,6 +1385,7 @@ func (w *Writer) poison(err error) {
 	_ = w.f.Sync()
 	w.bw.Reset(w.f)
 	w.appendedPos, w.lastFramePos = w.durablePos, w.durableLastFramePos
+	w.insertPos.Store(w.appendedPos)
 	// Wrapped in [ErrDurabilityFailed] so every caller can identify the class.
 	w.syncErr = fmt.Errorf("%w: %w", ErrDurabilityFailed, err)
 	// Wake every group-commit waiter so each observes the sticky syncErr.
@@ -1429,7 +1447,12 @@ func (w *Writer) Poisoned() error {
 // redoPos is published and read back, and before [Writer.ReclaimSegments]
 // unlinks anything: PostgreSQL's UpdateControlFile before RemoveOldXlogFiles.
 //
-// redoPos must be a value [Writer.DurableOffset] returned. The control file is
+// redoPos must be a value [Writer.DurableOffset] returned; on a [PagedVersion]
+// writer it must also be at most [Writer.FPIHorizon] — the P0 a
+// [Writer.BeginCheckpoint] returned — so that every change logged after the
+// recovery start carries a full-page image on its page's first modification
+// (storage format §15.3, FINDING 4271), and a larger value is refused. The
+// control file is
 // written temp, fsync, rename, directory fsync, so a crash leaves the old or
 // the new one, and both are consistent with the segments on disk.
 //
@@ -1447,6 +1470,9 @@ func (w *Writer) MarkCheckpoint(redoPos int64) error {
 	w.mu.Unlock()
 	if redoPos < 0 || redoPos > durable {
 		return fmt.Errorf("wal: MarkCheckpoint: redo position %d out of range [0, %d]", redoPos, durable)
+	}
+	if h := w.fpiHorizon.Load(); w.frameVersion == PagedVersion && redoPos > h {
+		return fmt.Errorf("%w: MarkCheckpoint: redo position %d above the FPI horizon %d (call BeginCheckpoint first)", ErrRedoAboveHorizon, redoPos, h)
 	}
 	w.ctlMu.Lock()
 	defer w.ctlMu.Unlock()
@@ -1642,6 +1668,11 @@ func (w *Writer) Truncate() (int64, error) {
 		return 0, err
 	}
 	end := w.appendedPos
+	if w.frameVersion == PagedVersion {
+		// Truncate records end as the redo point, so it begins a checkpoint at
+		// end: the FPI horizon moves there under the append lock first.
+		w.fpiHorizon.Store(end)
+	}
 	w.mu.Unlock()
 	w.ctlMu.Lock()
 	old := int64(w.ctl.OldestRetainedPos) //nolint:gosec // G115: positions are bounded

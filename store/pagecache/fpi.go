@@ -1,0 +1,185 @@
+package pagecache
+
+import (
+	"errors"
+	"fmt"
+	"sync/atomic"
+
+	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
+	"github.com/FlavioCFOliveira/GoGraph/store/wal"
+)
+
+// Logging a page change with full-page images (sprint 382 task 3412, D13a;
+// docs/storage-format-v1.md §14.3, §15.1, §15.2). Inside the exclusive latch of
+// every page a change touches, a writer:
+//
+//  1. calls [PageLogger.BeginChange] on each frame before changing it, which
+//     dirties a clean frame with recLSN = the WAL insert position read now;
+//  2. applies the change to the frames;
+//  3. calls [PageLogger.Log], which decides per page whether the record carries
+//     a full-page image (page LSN ≤ FPI horizon, PostgreSQL needs_backup,
+//     xloginsert.c:604-625, REL_18_7), re-checks that decision under the WAL
+//     append lock, appends the record, and sets every changed page's LSN to the
+//     record's LSN;
+//  4. releases the latches.
+//
+// Recovery's use of the images is task 3447's; the checkpoint that moves the
+// horizon is the fuzzy-checkpoint task's ([wal.Writer.BeginCheckpoint]).
+
+// ErrFrameUnbound reports a [PageChange] whose frame holds no page: the caller
+// did not hold the exclusive latch of a bound frame.
+var ErrFrameUnbound = errors.New("pagecache: frame holds no page")
+
+// PageLogger appends the WAL record of a page change, deciding full-page images
+// against the WAL's FPI horizon and stamping the page LSN of every changed
+// frame. It holds no mutable state of its own.
+//
+// PageLogger is safe for concurrent use by any number of goroutines; each call
+// requires the exclusive latch of the frames it names, and a [LogBuffer] owned by
+// the calling goroutine.
+type PageLogger struct {
+	arena  *Arena
+	frames *FrameTable
+	log    *wal.Writer
+}
+
+// NewPageLogger returns the logger of the frames of arena a, described by t,
+// into the paged write-ahead log w. It fails with an error wrapping
+// [ErrInvalidConfig] when the arena's page size is not [wal.PageSize], t does
+// not describe a's frames, or w is not a [wal.PagedVersion] writer.
+func NewPageLogger(a *Arena, t *FrameTable, w *wal.Writer) (*PageLogger, error) {
+	switch {
+	case a == nil || t == nil || w == nil:
+		return nil, fmt.Errorf("%w: nil arena, frame table or WAL writer", ErrInvalidConfig)
+	case a.PageSize() != wal.PageSize:
+		return nil, fmt.Errorf("%w: arena page size %d, WAL images are %d bytes", ErrInvalidConfig, a.PageSize(), wal.PageSize)
+	case t.NumFrames() != a.NumFrames():
+		return nil, fmt.Errorf("%w: frame table of %d frames for an arena of %d", ErrInvalidConfig, t.NumFrames(), a.NumFrames())
+	case w.FrameVersion() != wal.PagedVersion:
+		return nil, fmt.Errorf("%w: WAL writer stamps frame version %d, want %d", ErrInvalidConfig, w.FrameVersion(), wal.PagedVersion)
+	}
+	return &PageLogger{arena: a, frames: t, log: w}, nil
+}
+
+// BeginChange marks frame f dirty before its change is applied and logged. The
+// caller holds f's exclusive latch. A clean frame gets recLSN = the WAL insert
+// position read now, a lower bound of the start of the record the caller is
+// about to append (storage format §15.1, [FrameTable.MarkDirty]); a dirty frame
+// keeps its recLSN. It reports whether the frame was clean.
+func (l *PageLogger) BeginChange(f uint32) bool {
+	return l.frames.MarkDirty(f, uint64(l.log.InsertPos())) //nolint:gosec // G115: WAL positions are non-negative
+}
+
+// PageChange is one page of a [PageRecord]: the frame holding it and the op
+// stream that redoes the change on the page as it was before.
+//
+// A PageChange is a plain value borrowed by [PageLogger.Log]; it is not safe for
+// concurrent mutation.
+type PageChange struct {
+	// Ops is the change's op stream (built with a [wal.OpBuffer]). It is logged
+	// unless the page is logged as a full-page image instead.
+	Ops []byte
+	// Frame is the frame holding the page; the caller holds its exclusive
+	// latch, and its binding names the page.
+	Frame uint32
+	// WillInit marks a change whose Ops start with INIT: redo rebuilds the page
+	// without reading it, so it never needs an image (PostgreSQL
+	// REGBUF_WILL_INIT implies REGBUF_NO_IMAGE).
+	WillInit bool
+}
+
+// PageRecord is one record to log with [PageLogger.Log]: a v5 record whose
+// blocks are its page changes, in latch order.
+//
+// A PageRecord is a plain value borrowed by [PageLogger.Log]; it is not safe for
+// concurrent mutation.
+type PageRecord struct {
+	// Main is the record's main data (built with the wal main-data encoders).
+	Main    []byte
+	Changes []PageChange
+	TxID    uint64
+	Type    wal.RecordType
+}
+
+// LogBuffer holds the reusable buffers [PageLogger.Log] assembles a record in:
+// the block list and the encoded record. It keeps the capacity of the largest
+// record logged through it, at most [wal.MaxBlocks] images plus their ops and
+// main data.
+//
+// A LogBuffer is owned by one goroutine at a time; it is not safe for
+// concurrent use. The zero value is ready to use.
+type LogBuffer struct {
+	blocks []wal.Block
+	rec    []byte
+}
+
+// Log appends r as one v5 record and returns its LSN, after storing that LSN as
+// the page LSN of every frame r changes (storage format §14.1, §15.1).
+//
+// The caller holds the exclusive latch of every frame in r.Changes, called
+// [PageLogger.BeginChange] on each, and has already applied the changes, so
+// each frame holds the page after the change and still carries the page LSN of
+// before it. For each change that is not WillInit, the block carries a
+// full-page image of the frame — with the page's free hole [lower, upper)
+// elided — iff that page LSN is at or below the WAL's FPI horizon, and its op
+// stream otherwise (§14.3). The decision is taken with the horizon read now and
+// re-taken under the WAL append lock if a checkpoint moved the horizon in
+// between ([wal.Writer.AppendRecordFPI]), so a page changed after a checkpoint
+// began is always logged with an image on its first change.
+//
+// An error leaves every page LSN unchanged and the record unlogged. The changes
+// are then in the frames but not in the log: the caller must treat it as
+// fail-stop and never write those frames back.
+func (l *PageLogger) Log(buf *LogBuffer, r *PageRecord) (int64, error) {
+	for i := range r.Changes {
+		if l.frames.Binding(r.Changes[i].Frame) == Unbound {
+			return 0, fmt.Errorf("%w: frame %d (change %d)", ErrFrameUnbound, r.Changes[i].Frame, i)
+		}
+	}
+	lsn, err := l.log.AppendRecordFPI(func(horizon int64) ([]byte, error) {
+		return l.assemble(buf, r, horizon)
+	})
+	if err != nil {
+		return 0, err
+	}
+	for i := range r.Changes {
+		// Word 0 of the page is its little-endian page LSN (§4.1, §1.2); an
+		// atomic store, because optimistic readers may be copying the frame.
+		atomic.StoreUint64(&l.arena.Words(r.Changes[i].Frame)[0], uint64(lsn)) //nolint:gosec // G115: WAL positions are non-negative
+	}
+	return lsn, nil
+}
+
+// assemble encodes r into buf with every image decided against horizon.
+func (l *PageLogger) assemble(buf *LogBuffer, r *PageRecord, horizon int64) ([]byte, error) {
+	blocks := buf.blocks[:0]
+	for i := range r.Changes {
+		c := &r.Changes[i]
+		b := l.frames.Binding(c.Frame)
+		blk := wal.Block{FileKind: b.File(), PageNo: b.Page(), WillInit: c.WillInit, Ops: c.Ops}
+		if !c.WillInit {
+			var hw [4]uint64
+			l.arena.CopyWords(c.Frame, 0, hw[:])
+			h := pagefile.HeaderFromWords(hw)
+			if wal.NeedsImage(h.LSN, horizon) {
+				// The X holder is the frame's only writer, so a plain read of
+				// its bytes cannot race: concurrent optimistic readers only
+				// load (§1.3), and S holders (write-back, hints) are excluded.
+				blk.Image = l.arena.Frame(c.Frame)
+				blk.Ops = nil
+				if h.Lower >= pagefile.PageHeaderBytes && h.Lower < h.Upper && int(h.Upper) <= wal.PageSize &&
+					h.Lower%8 == 0 && h.Upper%8 == 0 {
+					blk.HoleOffset, blk.HoleBytes = h.Lower, h.Upper-h.Lower
+				}
+			}
+		}
+		blocks = append(blocks, blk)
+	}
+	buf.blocks = blocks
+	rec, err := wal.EncodeRecord(buf.rec[:0], &wal.Record{Type: r.Type, TxID: r.TxID, Blocks: blocks, Main: r.Main})
+	if err != nil {
+		return nil, err
+	}
+	buf.rec = rec
+	return rec, nil
+}
