@@ -115,6 +115,10 @@ func OpenFSWithOptions(fsys walFS, walPath string, opts Options) (*Writer, error
 	if err != nil {
 		return nil, err
 	}
+	version, err := opts.frameVersion()
+	if err != nil {
+		return nil, err
+	}
 	dirFsync := fsys.ParentDirSync
 	if lat := opts.SyncLatency; lat != nil {
 		dirFsync = func(p string) error {
@@ -122,7 +126,7 @@ func OpenFSWithOptions(fsys walFS, walPath string, opts Options) (*Writer, error
 			return fsys.ParentDirSync(p)
 		}
 	}
-	w, err := openSegmented(walPath, fsys, dirFsync, opts.SyncLatency, segSize, false)
+	w, err := openSegmented(walPath, fsys, dirFsync, opts.SyncLatency, segSize, false, version)
 	if err != nil {
 		return nil, fmt.Errorf("wal: OpenFS %q: %w", walPath, err)
 	}

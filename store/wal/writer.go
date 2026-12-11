@@ -80,6 +80,24 @@ type Options struct {
 	// SyncLatency, when non-nil, delays every data fsync and directory fsync
 	// of the writer; a testing instrument, see [SyncLatency].
 	SyncLatency *SyncLatency
+	// FrameVersion selects the version the writer stamps on every frame and
+	// the versions its open-time scan accepts: 0 or [CurrentVersion] is the
+	// current engine's log (the default, D16a); [PagedVersion] is the paged
+	// engine's WAL v5, whose frames each carry one v5 record and whose scan
+	// accepts only v5 frames. A paged writer refuses to migrate a legacy
+	// single-file log. Any other value is refused with [ErrUnsupportedVersion].
+	FrameVersion uint16
+}
+
+// frameVersion returns the frame version o selects: [CurrentVersion] for 0.
+func (o Options) frameVersion() (uint16, error) {
+	if _, err := frameVersionFamily(o.FrameVersion); err != nil {
+		return 0, err
+	}
+	if o.FrameVersion == 0 {
+		return CurrentVersion, nil
+	}
+	return o.FrameVersion, nil
 }
 
 func (o Options) segmentSize() (int64, error) {
@@ -227,6 +245,10 @@ type Writer struct {
 	// path is the WAL base path (dir/wal); empty for [OpenWith].
 	path string
 
+	// frameVersion is the version stamped on every frame: [CurrentVersion] or
+	// [PagedVersion]. Set once at construction and never mutated.
+	frameVersion uint16
+
 	// segmented is false only for [OpenWith].
 	segmented bool
 	// asyncPrepare selects the background segment preparer ([Open]); [OpenFS]
@@ -327,6 +349,11 @@ func OpenWithOptions(walPath string, opts Options) (*Writer, error) {
 		metrics.IncCounter("store.wal.Open.errors", 1)
 		return nil, err
 	}
+	version, err := opts.frameVersion()
+	if err != nil {
+		metrics.IncCounter("store.wal.Open.errors", 1)
+		return nil, err
+	}
 	lockFile, err := acquireLock(walPath + ".lock")
 	if err != nil {
 		metrics.IncCounter("store.wal.Open.errors", 1)
@@ -339,7 +366,7 @@ func OpenWithOptions(walPath string, opts Options) (*Writer, error) {
 			return parentDirFsync(p)
 		}
 	}
-	w, err := openSegmented(walPath, osWALFS{}, dirFsync, opts.SyncLatency, segSize, true)
+	w, err := openSegmented(walPath, osWALFS{}, dirFsync, opts.SyncLatency, segSize, true, version)
 	if err != nil {
 		releaseLock(lockFile)
 		metrics.IncCounter("store.wal.Open.errors", 1)
@@ -350,8 +377,9 @@ func OpenWithOptions(walPath string, opts Options) (*Writer, error) {
 }
 
 // openSegmented is the body shared by every segmented constructor.
-func openSegmented(walPath string, fsys walFS, dirFsync func(string) error, lat *SyncLatency, segSize int64, asyncPrepare bool) (*Writer, error) {
+func openSegmented(walPath string, fsys walFS, dirFsync func(string) error, lat *SyncLatency, segSize int64, asyncPrepare bool, version uint16) (*Writer, error) {
 	w := &Writer{
+		frameVersion:        version,
 		fsys:                fsys,
 		dirFsync:            dirFsync,
 		syncLatency:         lat,
@@ -418,6 +446,12 @@ func (w *Writer) initControl(lfs LogFS) (Control, error) {
 	if err != nil {
 		return Control{}, err
 	}
+	if migrating && w.frameVersion == PagedVersion {
+		// A legacy single-file log holds v1 frames of the current engine; the
+		// paged engine never adopts that history (storage format §3.3: a legacy
+		// store is migrated by internal/migrate, not by the paged writer).
+		return Control{}, fmt.Errorf("%w: a paged writer does not migrate the legacy log %q", ErrUnsupportedVersion, w.path)
+	}
 	id, err := newStoreID()
 	if err != nil {
 		return Control{}, err
@@ -467,7 +501,7 @@ func (w *Writer) attachSegments(lfs LogFS) error {
 	if err := w.dirFsync(SegmentDir(w.path)); err != nil {
 		return fmt.Errorf("wal: fsync parent of segment directory: %w", err)
 	}
-	log, err := OpenLogFS(lfs, w.path)
+	log, err := openLogFS(lfs, w.path, familyFor(w.frameVersion))
 	if err != nil {
 		return err
 	}
@@ -790,6 +824,7 @@ func OpenWith(f WALFile) (*Writer, error) {
 	}
 	w := &Writer{
 		f:                   f,
+		frameVersion:        CurrentVersion,
 		fsys:                osWALFS{},
 		dirFsync:            parentDirFsync,
 		bw:                  bufio.NewWriterSize(f, 64*1024),
@@ -937,6 +972,73 @@ func (w *Writer) AppendRun(fn func(emit func([]byte) error) error) (int64, error
 	return w.appendedPos, err
 }
 
+// ErrNotPaged is returned by [Writer.AppendRecord] and [Writer.AppendRecordRun]
+// on a writer whose frame version is not [PagedVersion]: a v5 record must never
+// be stamped as a frame of the current engine's log.
+var ErrNotPaged = errors.New("wal: v5 records need a writer opened with FrameVersion = PagedVersion")
+
+// FrameVersion returns the version the writer stamps on every frame:
+// [CurrentVersion], or [PagedVersion] for the paged engine's log. It is fixed at
+// construction and safe for concurrent use.
+func (w *Writer) FrameVersion() uint16 { return w.frameVersion }
+
+// AppendRecord appends one v5 record (assembled by [AppendRecordBytes]) as one
+// frame and returns its LSN: the log position immediately after the frame
+// (storage format §14.1). The LSN is the page LSN the caller stores in every
+// page the record changed, before it releases their exclusive latches, and the
+// target it hands to [Writer.SyncGroup] to make the record durable.
+//
+// It is [Writer.AppendRecordRun] with a single record: one record is one atomic
+// action, redone or undone whole. It returns [ErrNotPaged] on a writer that is
+// not a [PagedVersion] writer, and otherwise fails exactly as [Writer.AppendRun].
+// Safe for concurrent use.
+func (w *Writer) AppendRecord(record []byte) (int64, error) {
+	var lsn int64
+	_, err := w.AppendRecordRun(func(emit func([]byte) (int64, error)) error {
+		var eerr error
+		lsn, eerr = emit(record)
+		return eerr
+	})
+	return lsn, err
+}
+
+// AppendRecordRun is [Writer.AppendRun] for v5 records: every record fn emits
+// lands contiguously, one record per frame, and emit returns the emitted
+// record's LSN — the position immediately after its frame, which is the page
+// LSN of every page that record changed (storage format §14.1; PostgreSQL's
+// XLogInsert returns the end of the record, xloginsert.c:465-468, REL_18_7).
+// The run's watermark, returned by AppendRecordRun, equals the LSN of its last
+// record.
+//
+// fn runs while the writer's append lock is held, so a decision taken inside
+// fn — the full-page-image test of storage format §14.3, re-checked against the
+// checkpoint redo point — is atomic with respect to every other append. The
+// contract of [Writer.AppendRun] applies unchanged: emit is valid only during
+// fn, fn must not call any other method of this Writer, and frames already
+// emitted when fn fails stay in the log. Under WAL v5 recovery repeats history
+// for every record (there is no commit-marker filter), so fn must emit only
+// records whose redo is correct on its own; a loser's effects are undone
+// afterwards from its undo records.
+//
+// It returns [ErrNotPaged] on a writer that is not a [PagedVersion] writer.
+// Safe for concurrent use.
+func (w *Writer) AppendRecordRun(fn func(emit func(record []byte) (int64, error)) error) (int64, error) {
+	if w.frameVersion != PagedVersion {
+		metrics.IncCounter("store.wal.AppendRecordRun.errors", 1)
+		return 0, ErrNotPaged
+	}
+	return w.AppendRun(func(emit func([]byte) error) error {
+		return fn(func(record []byte) (int64, error) {
+			if err := emit(record); err != nil {
+				return 0, err
+			}
+			// emit runs under w.mu, held by AppendRun for the whole of fn, so
+			// appendedPos is the end of the frame just written.
+			return w.appendedPos, nil
+		})
+	})
+}
+
 // appendLocked encodes one frame at the current position into the buffer. The
 // caller holds w.mu and has checked closed/syncErr. It is the body
 // [Writer.AppendCtx] and [Writer.AppendRun] share.
@@ -955,7 +1057,7 @@ func (w *Writer) appendLocked(payload []byte) error {
 	// The header is built in the writer's own buffer, guarded by w.mu, so a
 	// frame costs no allocation; bufio copies it before writeFrame returns.
 	//nolint:gosec // G115: bounded by the maxFrameSize check above; positions are non-negative
-	putHeaderV2(&w.hdr, CurrentVersion, uint32(len(payload)), uint64(pos), prevLen, w.storeID, crc32.Update(0, castagnoli, payload))
+	putHeaderV2(&w.hdr, w.frameVersion, uint32(len(payload)), uint64(pos), prevLen, w.storeID, crc32.Update(0, castagnoli, payload))
 	n, err := writeFrame(w.bw, w.hdr[:], payload)
 	if err != nil {
 		// A partial frame may now sit in the buffer; bufio's sticky error
