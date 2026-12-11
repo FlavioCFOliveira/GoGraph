@@ -1008,10 +1008,11 @@ indexes exist. Output is ordered deterministically by `name`.
 | Column | Type | Value |
 |---|---|---|
 | `name` | `STRING` | the declared (or auto-generated) constraint name — the name `DROP CONSTRAINT` takes |
-| `type` | `STRING` | `UNIQUE` or `NOT_NULL` |
+| `type` | `STRING` | `UNIQUE`, `NOT_NULL` or `PROPERTY_TYPE` |
 | `entityType` | `STRING` | always `NODE` |
 | `labelsOrTypes` | `LIST<STRING>` | the single label, e.g. `["Person"]` |
 | `properties` | `LIST<STRING>` | the single property, e.g. `["email"]` |
+| `propertyType` | `STRING` | the declared type of a `PROPERTY_TYPE` constraint in canonical form, e.g. `INTEGER`; `null` for `UNIQUE` and `NOT_NULL` |
 
 `SHOW INDEXES` yields, in order:
 
@@ -1035,8 +1036,9 @@ GoGraph's own vocabulary rather than being remapped to Neo4j's — this is both
 faithful to what GoGraph is and consistent with `db.constraints()` /
 `db.indexes()`:
 
-- Constraint `type` is `UNIQUE` / `NOT_NULL`, not Neo4j's `UNIQUENESS` /
-  `NODE_PROPERTY_EXISTENCE`.
+- Constraint `type` is `UNIQUE` / `NOT_NULL` / `PROPERTY_TYPE`, not the
+  `NODE_PROPERTY_UNIQUENESS` / `NODE_PROPERTY_EXISTENCE` / `NODE_PROPERTY_TYPE`
+  values the Neo4j Cypher Manual lists.
 - Index `type` is `hash` / `btree` (GoGraph's real index kinds), not Neo4j's
   `RANGE` — a hash index is equality-only and reporting it as `RANGE` would be
   incorrect.
@@ -1045,7 +1047,7 @@ faithful to what GoGraph is and consistent with `db.constraints()` /
 
 Columns that Neo4j reports for data GoGraph does not track — `id`,
 `populationPercent`, `indexProvider`, `owningConstraint`, `ownedIndex`,
-`lastRead`, `readCount`, `propertyType` — are **omitted** rather than filled with
+`lastRead`, `readCount` — are **omitted** rather than filled with
 fabricated values.
 
 #### Projecting and filtering (YIELD / WHERE / RETURN)
@@ -1155,9 +1157,12 @@ Returns all registered constraints.
 CALL db.constraints()
 ```
 
-Yields: `name STRING`, `type STRING`, `label STRING`, `property STRING`. The
-`name` column is the constraint's declared (or auto-generated) name — the same
-name `DROP CONSTRAINT` takes. `type` is `UNIQUE` or `NOT_NULL`.
+Yields: `name STRING`, `type STRING`, `label STRING`, `property STRING`,
+`propertyType STRING`. The `name` column is the constraint's declared (or
+auto-generated) name — the same name `DROP CONSTRAINT` takes. `type` is
+`UNIQUE`, `NOT_NULL` or `PROPERTY_TYPE`. `propertyType` is the declared type of
+a `PROPERTY_TYPE` constraint in canonical form, e.g. `INTEGER`, and `null` for
+`UNIQUE` and `NOT_NULL`.
 
 > Note: `db.constraints()` / `db.indexes()` are the legacy schema-introspection
 > procedures. The modern [`SHOW CONSTRAINTS` / `SHOW INDEXES`](#show-constraints--show-indexes)
@@ -2298,11 +2303,17 @@ Cypher 5 and Cypher 25 do (*String concatenation operators*):
 
 ```cypher
 RETURN 't' + 1                       // → 't1'
+
 RETURN 't' + 1.5                     // → 't1.5'
+
 RETURN 't' + 1.0                     // → 't1.0'
+
 RETURN 1 + 't'                       // → '1t'
+
 RETURN 't' + true                    // → 'ttrue'
+
 RETURN 'd' + date('2024-01-02')      // → 'd2024-01-02'
+
 RETURN 't' + null                    // → null
 ```
 
@@ -2320,9 +2331,13 @@ Cypher 5 and Cypher 25). It concatenates two strings or two lists:
 
 ```cypher
 RETURN 'Neo' || '4j'                 // → 'Neo4j'
+
 RETURN 'Alpha' || ' ' || 'Beta'      // → 'Alpha Beta'
+
 RETURN [1, 2] || [3, 4]              // → [1, 2, 3, 4]
+
 RETURN [1, 2] || [3, null]           // → [1, 2, 3, null]
+
 RETURN 'Neo' || null                 // → null
 ```
 

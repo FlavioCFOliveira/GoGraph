@@ -55,6 +55,18 @@ and the project follows [Semantic Versioning](https://semver.org/).
   small set whose `IsEmpty()` returned `false`. The btree index now deletes the emptied key,
   the label index reaps the emptied label, and the hash index reports the emptied entry.
 
+### Documentation
+
+- **`docs/cypher.md` documents the `propertyType` column of `SHOW CONSTRAINTS` and
+  `db.constraints()` (rmp #3366, GH #33).** The reference listed five `SHOW CONSTRAINTS` columns,
+  four `db.constraints()` columns and the constraint `type` values `UNIQUE` and `NOT_NULL` only,
+  and named `propertyType` among the omitted Neo4j columns. It now lists the sixth (fifth)
+  column `propertyType`, the declared type of a `PROPERTY_TYPE` constraint and `null` otherwise,
+  and the `type` value `PROPERTY_TYPE`. The deviation note names the Neo4j Cypher Manual values
+  `NODE_PROPERTY_UNIQUENESS` / `NODE_PROPERTY_EXISTENCE` / `NODE_PROPERTY_TYPE`. Gated by
+  `internal/cypherdocgate/show_constraints_test.go`, which compares both documented column lists
+  with `ir.ShowConstraintColumns` and the `db.constraints()` signature.
+
 [Unreleased]: https://github.com/FlavioCFOliveira/GoGraph/compare/v0.18.0...HEAD
 
 ## [0.18.0] — 2026-12-04
