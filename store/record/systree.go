@@ -1,0 +1,206 @@
+package record
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync/atomic"
+
+	"github.com/FlavioCFOliveira/GoGraph/store/btree"
+	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
+	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
+	"github.com/FlavioCFOliveira/GoGraph/store/wal"
+)
+
+// This file holds the page-cache plumbing shared by the token store
+// (tokens.go) and the schema store (schema.go): opening their system trees of
+// index.bin and reading and changing the id high-water slots of index.bin's
+// meta page (docs/storage-format-v1.md §5.2, §12.1, §14.4).
+
+// sysRecordCredits is the WAL credit a token or schema store takes, holding no
+// latch, before each record it logs (§15.1, 3390 C8). Every such record has at
+// most three blocks (two B+tree leaves and the meta page, or a chain page and
+// its space-map page), so it is bounded by MaxWriteRecordBytes (§14.7: three
+// full-page images and their block references fit it), plus the frame header.
+const sysRecordCredits = wal.MaxWriteRecordBytes + wal.HeaderSizeV2
+
+// sysEnv is the page cache, logger and WAL of index.bin as the token and
+// schema stores use them. It holds no mutable state.
+type sysEnv struct {
+	pager  *pagecache.Pager
+	frames *pagecache.FrameTable
+	arena  *pagecache.Arena
+	logger *pagecache.PageLogger
+	wal    *wal.Writer
+}
+
+// validate reports a missing component or an arena of the wrong page size.
+func (e *sysEnv) validate(what string) error {
+	if e.pager == nil || e.frames == nil || e.arena == nil || e.logger == nil || e.wal == nil {
+		return fmt.Errorf("%w: %s needs a pager, frame table, arena, page logger and WAL", ErrInvalidConfig, what)
+	}
+	if e.arena.PageSize() != pagefile.PageSize {
+		return fmt.Errorf("%w: arena page size %d is not %d", ErrInvalidConfig, e.arena.PageSize(), pagefile.PageSize)
+	}
+	return nil
+}
+
+// sysOpenTree returns system tree id of dir, creating it (one SMO record,
+// §12.1) the first time a store opens it. A concurrent creation is tolerated.
+func sysOpenTree(ctx context.Context, dir *btree.Directory, id uint32) (*btree.Tree, error) {
+	t, err := dir.Open(ctx, id)
+	if err == nil {
+		return t, nil
+	}
+	if !errors.Is(err, btree.ErrTreeNotFound) {
+		return nil, err
+	}
+	d, ok := btree.SystemDescriptor(id)
+	if !ok {
+		return nil, fmt.Errorf("%w: tree %d is not a system tree", ErrInvalidConfig, id)
+	}
+	if err := dir.Create(ctx, id, d); err != nil && !errors.Is(err, btree.ErrTreeExists) {
+		return nil, err
+	}
+	return dir.Open(ctx, id)
+}
+
+// sysMetaCorrupt returns the corruption error of index.bin's meta page.
+func sysMetaCorrupt(reason string) error {
+	return &pagefile.CorruptError{File: pagefile.FileKindIndex, Page: pagefile.MetaPageNo, Reason: reason}
+}
+
+// readMetaSlots copies a consistent image of index.bin's meta page and returns
+// the values of slots, in order, into dst. The page must be an initialised
+// meta page (§5.2); anything else is corruption.
+func (e *sysEnv) readMetaSlots(ctx context.Context, slots []int, dst []uint64) error {
+	var words [pagefile.PageSize / 8]uint64
+	if err := e.pager.ReadPage(ctx, pagefile.FileKindIndex, pagefile.MetaPageNo, &words); err != nil {
+		return err
+	}
+	h := pagefile.HeaderFromWords([4]uint64{words[0], words[1], words[2], words[3]})
+	if h.Type != pagefile.PageTypeMeta || h.FormatVersion != pagefile.PageFormatVersion {
+		return sysMetaCorrupt("index.bin page 1 is not a meta page")
+	}
+	for i, slot := range slots {
+		w, ok := pagefile.MetaSlotWord(slot)
+		if !ok {
+			return fmt.Errorf("%w: meta slot %d", ErrInvalidConfig, slot)
+		}
+		dst[i] = words[w]
+	}
+	return nil
+}
+
+// latchX makes page of file k resident and returns its frame with the
+// exclusive latch held, faulting again when the frame was rebound meanwhile.
+func (e *sysEnv) latchX(ctx context.Context, k pagefile.FileKind, page uint64) (uint32, error) {
+	b := pagecache.MakeBinding(uint8(k), page)
+	for {
+		f, err := e.pager.Fault(ctx, k, page)
+		if err != nil {
+			return pagecache.UnmappedFrame, err
+		}
+		if err := e.frames.ExclusiveAcquire(ctx, f); err != nil {
+			return pagecache.UnmappedFrame, err
+		}
+		if e.frames.Binding(f) == b && e.frames.State(f).FrameState() == pagecache.FrameBound {
+			return f, nil
+		}
+		e.frames.ExclusiveRelease(f)
+	}
+}
+
+// sysMetaEdit is one META_SET applied to index.bin's meta page under its
+// exclusive latch, not yet logged.
+type sysMetaEdit struct {
+	env   *sysEnv
+	words []uint64
+	frame uint32
+	word  int
+	old   uint64
+}
+
+// setMeta latches index.bin's meta page exclusively (the last latch of its
+// record, §15.1: shared metadata pages after tree pages), checks that slot
+// still holds want — every writer of the slot serialises on its store's
+// semaphore, so a different value is corruption — marks the frame dirty,
+// stores v with an atomic store (§1.3) and returns the edit and the block's
+// change (one META_SET op built in ops). The caller logs the change in its
+// record, then calls [sysMetaEdit.done] with the logging error.
+func (e *sysEnv) setMeta(ctx context.Context, slot int, want, v uint64, ops *wal.OpBuffer) (*sysMetaEdit, pagecache.PageChange, error) {
+	w, ok := pagefile.MetaSlotWord(slot)
+	if !ok {
+		return nil, pagecache.PageChange{}, fmt.Errorf("%w: meta slot %d", ErrInvalidConfig, slot)
+	}
+	f, err := e.latchX(ctx, pagefile.FileKindIndex, pagefile.MetaPageNo)
+	if err != nil {
+		return nil, pagecache.PageChange{}, err
+	}
+	words := e.arena.Words(f)
+	h := pagefile.HeaderFromWords([4]uint64{
+		atomic.LoadUint64(&words[0]), atomic.LoadUint64(&words[1]),
+		atomic.LoadUint64(&words[2]), atomic.LoadUint64(&words[3]),
+	})
+	if h.Type != pagefile.PageTypeMeta {
+		e.frames.ExclusiveRelease(f)
+		return nil, pagecache.PageChange{}, sysMetaCorrupt("index.bin page 1 is not a meta page")
+	}
+	cur := atomic.LoadUint64(&words[w])
+	if cur != want {
+		e.frames.ExclusiveRelease(f)
+		return nil, pagecache.PageChange{}, sysMetaCorrupt("meta high-water slot changed outside its store")
+	}
+	ops.Reset()
+	ops.MetaSet(uint8(slot), v) //nolint:gosec // G115: slot < pagefile.MetaSlots, checked by MetaSlotWord
+	b, err := ops.Bytes()
+	if err != nil {
+		e.frames.ExclusiveRelease(f)
+		return nil, pagecache.PageChange{}, err
+	}
+	e.logger.BeginChange(f)
+	atomic.StoreUint64(&words[w], v)
+	return &sysMetaEdit{env: e, words: words, frame: f, word: w, old: cur}, pagecache.PageChange{Frame: f, Ops: b}, nil
+}
+
+// done ends the edit: when its record was not logged (logErr != nil) the slot
+// gets its old value back, so the frame holds exactly the logged state; the
+// latch is released either way.
+func (m *sysMetaEdit) done(logErr error) {
+	if logErr != nil {
+		atomic.StoreUint64(&m.words[m.word], m.old)
+	}
+	m.env.frames.ExclusiveRelease(m.frame)
+}
+
+// logMetaSet logs one redo-only SYS META_SET record (§14.5, sysKind 2,
+// txid 0) advancing slot from want to v. It takes the record's WAL credits
+// before it latches the meta page.
+func (e *sysEnv) logMetaSet(ctx context.Context, slot int, want, v uint64) error {
+	var cr wal.Credits
+	if err := e.wal.AcquireCredits(ctx, &cr, sysRecordCredits); err != nil {
+		return err
+	}
+	defer e.wal.ReleaseCredits(&cr)
+	var ops wal.OpBuffer
+	me, change, err := e.setMeta(ctx, slot, want, v, &ops)
+	if err != nil {
+		return err
+	}
+	var buf pagecache.LogBuffer
+	changes := [1]pagecache.PageChange{change}
+	rec := pagecache.PageRecord{
+		Type:    wal.RecSys,
+		Main:    wal.AppendSysMain(nil, wal.SysMetaSet, nil),
+		Changes: changes[:],
+	}
+	_, err = e.logger.LogWith(&cr, &buf, &rec)
+	me.done(err)
+	return err
+}
+
+// sysNextID returns the first id to allocate from a token or schema
+// high-water slot: ids start at 1 (0 means "none" in §12.3 and §12.7).
+func sysNextID(hw uint64) uint64 {
+	return max(hw, 1)
+}
