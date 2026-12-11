@@ -6,68 +6,273 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+[Unreleased]: https://github.com/FlavioCFOliveira/GoGraph/compare/v0.19.0...HEAD
+
+## [0.19.0] — 2026-12-11
+
+**147 commits** — 134 non-merge commits and 13 merges — counted at `c7b47fea`, the `develop` tip
+before release preparation. **Five sprints delivered this window:** 377, *Lucene Inspired
+Benchmark Framework* (58 commits: 44 merged at `8c402452`, then a 14-commit fidelity audit merged
+at `963894b5`); 378, *Cypher CSR pair cache miss dedup and temporal map key validation* (4
+commits, merged at `a5ffc61b`); 379, *Exact warmup and compare values from recorded integers* (1
+commit, merged at `d01924b1`); 380, *Benchmark with Portal Base* (65 commits, merged at
+`a6119466`); and 381, *Bug Fixing 261210* (6 commits, merged at `c7b47fea`). The window also holds
+the back-merge of `v0.18.0` (`3acb2f4b`). 681 files changed, 123 471 insertions, 4 554 deletions
+(`git diff --shortstat v0.18.0..c7b47fea`).
+
+**This release adds exported API and changes one on-disk format.** Measured with
+`golang.org/x/exp/cmd/apidiff` (revision `v0.0.0-20261014143641-f0251eb4aa3e`) in module mode
+between `v0.18.0` and `c7b47fea`: **no incompatible change lies inside the API surface**
+[docs/semver.md](docs/semver.md) defines. The 26 incompatible changes the tool reports are all
+outside it: 24 in the generated `cypher/parser/gen` and 2 in `bench/contention`. The compatible
+additions are listed under *Added*. **`edgehandles.bin` moves from format 4 to format 5**
+(`5cfb1544`): this release reads formats 1 to 5, and `v0.18.0` and earlier refuse a format-5 file
+as corrupted (`unsupported version 5`). Under [docs/semver.md](docs/semver.md) a `0.y.z` release
+absorbs both in the MINOR digit. `go.mod` and `go.sum` are unchanged; the WAL frame (4), snapshot
+manifest (6) and every other component format are unchanged. `tckExecutionBaseline` stays 3 897.
+
+### Changed — BREAKING: on-disk format
+
+- **`edgehandles.bin` format 5 (`5cfb1544`, rmp #3305).** The body is one streamed zstd frame
+  with no declared payload length, an end marker and the record count after the groups, written
+  without buffering the body. Formats 1 to 4 are still read and migrated on load. A snapshot
+  written by this release that contains `edgehandles.bin` is **refused by `v0.18.0` and
+  earlier**. The WAL format is unchanged.
+
+### Changed — outside the API surface
+
+- **`bench/contention`** (`602f31b3`, rmp #3279): `Op` returns `(Out, error)` and
+  `Workload.Setup` returns a `Fixture` whose `Check` and `Final` verify every operation.
+- **`cypher/parser/gen`** (`b8b352fb`, rmp #3368): the lexer gains the `DOUBLEBAR` token, which
+  moves the token ids of `ID` and every token after it by one.
+
 ### Added
 
-- **The GQL concatenation operator `||` (rmp #3368, GitHub #35).** `'Neo' || '4j'` returns
-  `'Neo4j'` and `[1, 2] || [3, 4]` returns `[1, 2, 3, 4]`; it failed to parse before. It has the
-  precedence of `+`, yields `null` for a `null` operand, and converts nothing: any operand pair
-  other than two strings or two lists fails with `InvalidArgumentType`
-  (`Neo.ClientError.Statement.TypeError` over Bolt). The lexer gains the `DOUBLEBAR` token,
-  which moves the `cypher/parser/gen` token ids of `ID` and every token after it by one.
+- **The GQL concatenation operator `||` (`b8b352fb`, rmp #3368, GitHub #35).** `'Neo' || '4j'`
+  returns `'Neo4j'` and `[1, 2] || [3, 4]` returns `[1, 2, 3, 4]`; it failed to parse before. It
+  has the precedence of `+`, yields `null` for a `null` operand, and converts nothing: any operand
+  pair other than two strings or two lists fails with `InvalidArgumentType`
+  (`Neo.ClientError.Statement.TypeError` over Bolt).
+- **A statement memory budget (`360be7dc`, rmp #3378, #3382, #3383).** `EngineOptions.MemoryBudget`
+  (engine-wide bound; `0`, the default, tracks without refusing), `MaxStatementMemory`
+  (per-statement bound) and `MemoryAdmissionWait` (default 5 s) bound the memory that Sort, Top,
+  Distinct, Eager, aggregation, hash joins, the parallel aggregate scan, `RollUpApply`,
+  `collect`/`percentile` and result materialisation retain. A statement reserves the peak its
+  cached plan reached before it opens its snapshot or write; a refusal returns the new
+  `cypher.ErrMemoryPoolExhausted` (transient) or `cypher.ErrStatementMemoryExceeded`, and a
+  refused write rolls back completely. Point lookups never touch the pool. See
+  [docs/cypher.md](docs/cypher.md) § *Statement memory budget*.
+- **Cancellable plan inspection:** `Engine.ExplainCtx` (`441939ca`, rmp #3380),
+  `Engine.ExplainLogicalCtx` and `Engine.ExplainTableCtx` (`360be7dc`) stop when the context is
+  cancelled or its deadline passes. `Explain`, `ExplainLogical` and `ExplainTable` delegate with
+  `context.Background()`.
+- **Synchronous label propagation (`9c67a6f7`, rmp #3268, #3269).** `search/community` gains
+  `LabelPropagationMode` (`LabelPropagationAsynchronous`, the default, and
+  `LabelPropagationSynchronous`), `LabelPropagationOptions.Mode` and `.Seed`, and
+  `LabelPropagationLabelsCtx`. Synchronous mode implements LDBC Graphalytics CDLP exactly; it
+  matches the `kgs` reference on all 832 247 vertices (`4d59e57a`).
+- **`store/bulkimport.Options.Weightless`** builds a store whose `csr.bin` omits the weight
+  column; weighted stores are byte-identical (`15741ba5`, rmp #3308).
+- **Other exported additions:** `cypher.(*InTransactionsError).Prefix` (`3a90418a`);
+  `expr.ToStringValue` (`b8b352fb`); `funcs.CurrentInZone` (`eb709ba6`);
+  `graph.(*Mapper).Exists` and `lpg.(*Graph).NodePropertyScalarsByIDAsOf` (`49c4edf9`);
+  `lpg.(*ReadView).NodePropertyScalarsByID`; `csr.BuildFromAdjListCtx` (`92b46193`);
+  `adjlist.(*AdjList).SlotLabelOfHandle`, `SlotLabelOfHandleVisible`,
+  `(*EntryView).SlotOfHandle` and the `LabelColumnBit`, `LabelColumnValue`, `LabelInstanceBit`
+  and `LabelValueMask` constants (`5cfb1544`); in `cypher/exec`, `BuildRelTypeIndex`,
+  `RelTypeIndex`, `RelTypeIndexSource`, `BuildRevToFwd`, `RevToFwdSource`,
+  `ExpandConfig.EdgeIDUnread`, `VarLengthConfig.RevToFwd` and the `With…` element-predicate and
+  source setters on `ShortestPath`, `AllShortestPaths` and `Expand` (`384130a5`, `72c3c06b`,
+  `ef8f9724`, `a21e6b49`); in `cypher/expr`, `LazyNodeID`, `NewDetachedLazyNodeValue`,
+  `DetachedNodeResolver`, `NodeMaterializer`, `ResolveLazyNodes` and
+  `(*LazyNodeValue).Detached` / `.Materialize` (`0ea5e1f2`).
+- **The `gograph-bench` benchmark framework (sprint 377).** A Lucene-benchmark-inspired engine
+  (`bench/perf` and its subpackages) and CLI (`cmd/gograph-bench`: `run`, `parse`, `list`,
+  `sample`, `compare`, `micro`, `publish`) driven by `.bench` workload scripts: task contract and
+  registry, parallel, timed, paced and background execution, seeded worker-partitioned feeds,
+  fingerprinted fixtures, exact statistics, per-process sampling with ABBA-counterbalanced
+  comparison, and a `publish` command that writes the release load-test section of
+  `docs/benchmarks/<version>.md` at 1/8/64/256/1024 goroutines (`ac5840be`, `6dfad653`,
+  `384a9b96`, `b6f890d0`, `0d231314`, `55dea3da`, `fa9e7ec1`, `1510a03d`, `49ab27a8`, `2fc3611e`,
+  `01b76925`, `c871d08f`, `d6065f74`, `73dc0161`). Task families cover Cypher execution and
+  front end, graph core, paths, structure, analytics, out-of-core, LPG MVCC, indexes,
+  interchange, durability, the `bench/contention` workloads, wire, observability and result
+  quality against Graphalytics references (`fa037ebf`, `f979d073`, `d68bc40e`, `b5e3e73e`,
+  `133e3017`, `b89b2da2`, `706050f1`, `e4b0b39f`, `acebe6a6`, `7997e72c`, `e11fa78b`, `11e4bb35`,
+  `f034ab28`, `4766c88d`, `10be74b3`), and a mixed 9:1 read/write load test (`4d7bf579`). These
+  packages are outside the API surface. Guide: [docs/benchmark-framework.md](docs/benchmark-framework.md)
+  (`b40f5232`); Makefile targets `bench-perf`, `bench-perf-compare` and `bench-micro`.
+- **The Portal BASE benchmark (sprint 380).** A `portalbase` task family that fetches, verifies
+  and ingests the Portuguese public-procurement open data of Portal BASE (`d4637a75`,
+  `a2b5afd8`, `5494af9c`), and 100 measured questions, 49 of them procurement red flags, with
+  golden digests and interactive and analytical sweep scripts (`0413e0ce`, `ed19902f`,
+  `8627cd29`, `1822c86f`). Dataset, catalogue and results:
+  [docs/benchmarks/portalbase-dataset.md](docs/benchmarks/portalbase-dataset.md),
+  [portalbase-questions.md](docs/benchmarks/portalbase-questions.md) and
+  [portalbase-results.md](docs/benchmarks/portalbase-results.md) (`e020e879`, `d0bd6c4d`).
 
 ### Changed
 
-- **String + non-string scalar concatenates via `toString()` (rmp #3365, GitHub #32).**
-  `'t' + 1` returns `'t1'`, `1.5 + 't'` returns `'1.5t'`, `'t' + true` returns `'ttrue'` and
-  `'d' + date('2024-01-02')` returns `'d2024-01-02'`, as in Neo4j; each returned `null` before.
-  `null`, map, node, relationship, path and point operands still yield `null`, and string +
-  list keeps the list rule. New `expr.ToStringValue` holds the conversion `toString()` uses.
+- **String + non-string scalar concatenates via `toString()` (`b8b352fb`, rmp #3365, GitHub
+  #32).** `'t' + 1` returns `'t1'`, `1.5 + 't'` returns `'1.5t'`, `'t' + true` returns `'ttrue'`
+  and `'d' + date('2024-01-02')` returns `'d2024-01-02'`, as in Neo4j; each returned `null`
+  before. `null`, map, node, relationship, path and point operands still yield `null`, and
+  string + list keeps the list rule.
+- **Temporal constructor maps reject unsupported keys (`1f462946`, rmp #3288).** `date()`,
+  `localtime()`, `time()`, `localdatetime()` and `datetime()` raise `ArgumentError`
+  `InvalidArgumentValue` for keys outside their component groups (CIP2015-08-06): epoch keys
+  outside `datetime`, cross-group keys, unknown keys and case variants. `timezone` on a local type
+  is rejected only alongside other keys; `dayOfYear` stays an extension.
+- **`duration()` is stricter and accepts quarters (`b6d9b4b1`, rmp #3349).** A non-numeric map
+  component raises a `TypeError` instead of being ignored; `quarters` counts 3 months each; a
+  months, days or seconds total outside `int64` raises `ArithmeticOverflow`, as does a date,
+  local datetime or datetime plus or minus a duration that leaves years ±999 999 999. A duration
+  string that does not parse still returns `null`.
+- **Comprehensions, quantifiers and `reduce` reject non-list sources (`52d70099`, rmp #3325).** A
+  source statically known not to be a list fails at compile time with `SyntaxError`
+  `InvalidArgumentType`; any other non-list, non-null value raises `TypeError`
+  `InvalidArgumentType` at run time (TCK List5 [42], List1 [6]). They returned `[]`, `null` or the
+  initial accumulator before. A `null` source still yields `null`.
+- **Default label propagation follows Raghavan et al. 2007 (`9c67a6f7`, rmp #3268).** It visits
+  vertices in a seeded random order every iteration, keeps the current label when tied for the
+  lead, picks at random among other leaders and stops on a sweep without change. On a planted
+  4-block partition the NMI rises from 0 to 0.997 over 200 seeds. **Results differ from
+  `v0.18.0`**, and equal work costs about 59 % more (LFR n = 2 000).
+- **Bolt maps the memory errors to Neo4j codes (`360be7dc`).** `ErrMemoryPoolExhausted` and
+  `ErrGlobalMemoryExceeded` → `Neo.TransientError.General.MemoryPoolOutOfMemoryError`;
+  `ErrStatementMemoryExceeded` → `Neo.ClientError.General.TransactionOutOfMemoryError`;
+  `ErrAggregateDistinctMemoryExceeded` and the operator caps `exec.ErrSortMemoryExceeded`,
+  `ErrDistinctMemoryExceeded`, `ErrEagerMemoryExceeded`, `ErrAggMemoryExceeded`,
+  `ErrHashJoinMemoryExceeded` and `ErrProjectionRowTooLarge` →
+  `Neo.ClientError.General.LimitExceeded`. None of them was in the `v0.18.0` mapping table.
+- **`PROFILE` operator times include `Init` and the row-count hint (`6c6ef00d`, rmp #3379).** The
+  parallel scan tier, which does its work in those phases, reported microseconds for
+  milliseconds of work.
 
 ### Fixed
 
-- **Every migration of a store written before version 6 logs one record (rmp #3367, GH #34).**
-  A pre-v6 store with no snapshot was migrated without any log record, and an unclean
-  (`store.Options.AllowUnclean`) open of a pre-v6 snapshot store logged a migration it did not
-  perform. Recovery now writes one `slog.Default()` record once the WAL control file is rewritten
-  at version 2: `snapshot=<bool> mixed_pairs=<n> records_without_slot=<n>`, at `INFO`, or `WARN`
-  when `mixed_pairs > 0`. The open that completes a migration interrupted after its snapshot was
-  published logs one `INFO` record `completed=true snapshot=true` after the same rewrite. The
-  restore-time record is removed.
 - **Bolt reports which `CALL { … } IN TRANSACTIONS` batch failed and how many stay committed
-  (rmp #3364, GH #31).** A failed batch whose cause is not a serialization conflict reached the
-  client as `An internal error occurred…`. The `FAILURE` message is now the engine's prefix —
-  `cypher: CALL { … } IN TRANSACTIONS failed in batch <k>, which was rolled back; <m> earlier
-  batch(es) remain committed` (or `failed after the last batch; …`) — followed by the cause,
-  sanitised by the existing rules, so an internal cause still shows only the generic text. The
-  code stays `Neo.DatabaseError.Statement.ExecutionFailed`. New
-  `cypher.InTransactionsError.Prefix` returns the prefix that `Error` puts before the cause.
-- **A temporal constructor given only a timezone returns the current instant in that zone
-  (rmp #3290).** `date({timezone: 'Europe/Lisbon'})`, `localtime(…)`, `time(…)`,
-  `localdatetime(…)` and `datetime(…)`, and their `.statement`, `.transaction` and `.realtime`
-  forms, now return the statement's current instant observed in that zone, as the openCypher
-  temporal CIP (CIP2015-08-06) and Neo4j specify; they returned `1970-01-01` or midnight
-  before. `time()` carries the zone's offset at that instant and `datetime()` the zone itself.
-  An unknown zone name still resolves to UTC. New `funcs.CurrentInZone` builds the value from
-  a given instant, so `cypher.Engine` answers the form from the frozen statement clock.
-- **Removing the last NodeID above 2^62−1 from an index node set leaves it empty (rmp #3373).**
-  `index.NodeSet.Remove` on a one-element small set (only reachable for a NodeID above
-  2^62−1) now returns `nowEmpty == true` and leaves the empty state; it left a zero-length
-  small set whose `IsEmpty()` returned `false`. The btree index now deletes the emptied key,
-  the label index reaps the emptied label, and the hash index reports the emptied entry.
+  (`3a90418a`, rmp #3364, GitHub #31).** A failed batch whose cause is not a serialization
+  conflict reached the client as `An internal error occurred…`. The `FAILURE` message is now the
+  engine's prefix — `cypher: CALL { … } IN TRANSACTIONS failed in batch <k>, which was rolled
+  back; <m> earlier batch(es) remain committed` (or `failed after the last batch; …`) — followed
+  by the cause, sanitised by the existing rules. The code stays
+  `Neo.DatabaseError.Statement.ExecutionFailed`.
+- **An aborted transaction could undo a concurrent node write (`a95e34f4`, rmp #3362).** An abort
+  deleted its node birth/death records before updating the tombstone bitmap, so a concurrent
+  `RemoveNode`, `AddNode` or `Revive` admitted in between as a no-op was then undone by the
+  abort, losing an acknowledged write. The withdrawal now flips the bitmap first and deletes only
+  the records it pinned. Deterministic tests force every interleaving; a large-rollback abort is
+  about 30 % slower (memory recovered by `535f921b`).
+- **Parallel relationships reported a sibling's type (`903b8523`, rmp #3356).** For relationships
+  created through the Go API, `type(r)`, `RETURN r`, named and variable-length paths, pattern
+  comprehensions, `PROFILE`, `MERGE`'s type check and `SET`/`REMOVE` orientation resolved the
+  union of types over the `(src, dst)` pair; they now resolve each relationship's own type.
+- **A typed pattern predicate ignored relationships typed only by handle (`9a514118`, rmp
+  #3310),** such as every bulk-built relationship: the predicate was false in every direction and
+  `NOT` always true.
+- **`db.relationshipTypes()` returned no rows on bulk-imported graphs (`171e3b5a`, rmp #3265).**
+- **Every migration of a store written before snapshot manifest 6 logs one record (`f2de2e24`,
+  rmp #3367, GitHub #34).** A store with no snapshot was migrated silently, and an unclean
+  (`store.Options.AllowUnclean`) open logged a migration it did not perform. Recovery now writes
+  one `slog.Default()` record after `wal.control` is rewritten at version 2:
+  `snapshot=<bool> mixed_pairs=<n> records_without_slot=<n>`, at `INFO`, or `WARN` when
+  `mixed_pairs > 0`; completing an interrupted migration logs `completed=true snapshot=true`.
+- **Temporal values:** `datetime({epochSeconds | epochMillis …})` returned
+  `1970-01-01T00:00Z` (`af92e283`, rmp #3282); a constructor given only `{timezone: z}`, in all
+  five types and their `.statement`, `.transaction` and `.realtime` forms, returned `1970-01-01`
+  or midnight instead of the statement's current instant in zone `z` (`eb709ba6`, rmp #3290).
+- **Removing the last NodeID above 2^62−1 from an index node set left it non-empty (`fc578112`,
+  rmp #3373),** so the btree index kept a dead key, the label index never reaped the label and
+  the hash index reported a wrong `nowEmpty`.
+- **Cypher semantics:**
+  - pattern predicates are accepted as the `WHERE` of list and pattern comprehensions and
+    quantifiers (`760ac8d6`, rmp #3309);
+  - `ORDER BY` keys reading a variable through a comprehension, quantifier, `reduce`, map
+    projection or subquery evaluated to `null`, and the semantic checker mis-scoped them
+    (`3cc56731`, rmp #3312);
+  - `ORDER BY` after `DISTINCT` raises `UndefinedVariable` for removed variables, and sort keys
+    embedding a projected expression no longer evaluate to `null` (`f70324ef`, rmp #3313, #3314);
+  - a named variable-length path after `WITH` was corrupted (`fbcc3b57`, rmp #3311); a latent
+    aliasing in the same rebase is removed (`99ca0043`, rmp #3350);
+  - `shortestPath` with only its right end bound ignored the correlation, and the undirected
+    `allShortestPaths` cycle search missed cycles over parallel relationships or exceeded the hop
+    limit (`2210db76`, rmp #3322, #3323);
+  - per-element path predicates (`all`/`none` over `nodes(p)` or `relationships(p)`) are applied
+    during the `shortestPath` search, so a distant target no longer exhausts the expand cap
+    (`384130a5`, rmp #3315);
+  - a list comprehension over `null` returns `null`, and an unmatched `OPTIONAL MATCH` named path
+    is `null` (`3c062ad9`, rmp #3324).
+- **Concurrent snapshot readers missing the CSR pair cache each built the pair (`3f8bbd87`, rmp
+  #3287);** one shared build now serves them (up to 16 builds → 1).
+
+### Performance
+
+Development-time measurements recorded in the commit messages; they measure different workloads
+and are not additive. Portal BASE figures use its 2012–2014 subset (1 626 353 nodes, 4 327 581
+relationships).
+
+- **Portal BASE end result (sprint 380, `d0bd6c4d`).** Single-worker latency sum of the 100
+  questions 98.64 → 33.34 s; allocation 54.51 → 9.36 GiB; 8-worker throughput of the 67
+  interactive questions 2.109× the sprint baseline (geomean); GC scan work after open
+  782.9 → 387.7 MiB.
+- **Graph memory.** Compact property encoding for dates, lists and wide nodes, graph heap
+  2 899.5 → 2 265.5 MiB (`31d8979a`); relationship type in its adjacency slot and bulk builds
+  without MVCC churn, 2 267.5 → 1 628.2 MiB (`5cfb1544`); smaller label and property bags,
+  1 628.3 → 1 367.7 MiB (`15741ba5`); frozen pointer-free edge-property blocks, GC scan
+  721 → 387 MiB and live heap −223 MiB (`d339f0be`), with by-handle reads restored by `0e594bfd`;
+  exact-length column blocks, −52 MiB scanned heap (`1f738415`); pointer-free `UNIQUE` value
+  sets, −68.8 MiB scanned heap and −1.62 M objects (`c9e3f112`, `39d61bee`); adjacency
+  compacted at the end of `store.Open`, live heap −68 MiB at +4 % open time and +320 MiB transient
+  peak RSS (`99ed9814`).
+- **Snapshot publish.** The offline full snapshot streams each component, publish peak heap
+  ~582 → ~248 MiB, and a cancel returns in 13–69 ms (`92b46193`).
+- **Cypher execution.** Variable-length expand without the edge-indexed visited bitset,
+  `chain7/highpos` 30.19 ms and 925 MiB/op → 0.51 ms and 1.4 MiB/op (`04f05251`); `shortestPath`
+  rows sharing an endpoint answered from one BFS tree, Q087 30.06 → 0.54 s (`72c3c06b`);
+  incoming-edge index for unbound incoming hops, 5.08 ms → 82 ns per miss (`f36e37b8`);
+  expand-into on boxed targets and lazy pattern-predicate filters, Q069 27.28 → 1.08 s
+  (`f9190867`); index seeks ahead of the parallel scan tier, 14–18 ms → 6–31 µs (`ebc79070`);
+  nodes carried by id, −65 % bytes on 35 questions (`d3def4fe`); per-statement CSR pair memo,
+  read latency 25 → 5.4 ms at 64 workers (`410a3de2`); shared edge-handle label lock, mutex delay
+  275 → 0.6 s (`d2ead9e0`). Further plan-time and per-row work cut in `ef8f9724`, `5f916f58`,
+  `a21e6b49`, `49c4edf9`, `4956498d`, `afbc988e`, `0ea5e1f2`, `9a88ccf6`, `5f7ee38e`,
+  `443fe0cc`, `a412b647`, `00c226e9`, `a894ec5d`, `d8db7e52`, `0832ac3f`, `8608389c`,
+  `582a8f60`, `e2b04b0d` and `464058d3`.
+- **Costs accepted.** Default label propagation +59 % on equal work (`9c67a6f7`); `UNIQUE` lookup
+  about +12 ns per constrained write (`c9e3f112`); narrow-bag property reads +3.6 % (`5f7ee38e`);
+  large-rollback abort about +30 % time (`a95e34f4`); statement memory tracking +0.5 % to +1.2 %
+  at 8 workers (`360be7dc`).
 
 ### Documentation
 
 - **`docs/cypher.md` documents the `propertyType` column of `SHOW CONSTRAINTS` and
-  `db.constraints()` (rmp #3366, GH #33).** The reference listed five `SHOW CONSTRAINTS` columns,
-  four `db.constraints()` columns and the constraint `type` values `UNIQUE` and `NOT_NULL` only,
-  and named `propertyType` among the omitted Neo4j columns. It now lists the sixth (fifth)
-  column `propertyType`, the declared type of a `PROPERTY_TYPE` constraint and `null` otherwise,
-  and the `type` value `PROPERTY_TYPE`. The deviation note names the Neo4j Cypher Manual values
-  `NODE_PROPERTY_UNIQUENESS` / `NODE_PROPERTY_EXISTENCE` / `NODE_PROPERTY_TYPE`. Gated by
-  `internal/cypherdocgate/show_constraints_test.go`, which compares both documented column lists
-  with `ir.ShowConstraintColumns` and the `db.constraints()` signature.
+  `db.constraints()` (`65247a7a`, rmp #3366, GitHub #33),** gated by
+  `internal/cypherdocgate/show_constraints_test.go`, and the statement memory budget and the
+  `Ctx` Explain variants (`efcc45fb`). `docs/bolt.md` maps the memory errors (`efcc45fb`).
+- **Benchmarks:** pre-columnar baselines refreshed with the micro runner (`9e314ee1`,
+  `3fbbe7f5`); the framework design and its Lucene principle map (`ac5840be`, `b40f5232`).
 
-[Unreleased]: https://github.com/FlavioCFOliveira/GoGraph/compare/v0.18.0...HEAD
+### Testing and tooling
+
+- **Benchmark fidelity audit (sprint 377).** Every timed `Do` holds only the named GoGraph call;
+  verification, digests and preparation run outside it; statistics are exact and printed without
+  rounding or exponents; span and latency memory are bounded (`dc645c91`, `4ba50f5b`, `468538f7`,
+  `602f31b3`, `242e1a4a`, `2574fb79`, `45096652`, `d1de32dc`, `09cf2f96`, `97528db3`, `2e7c95ab`,
+  `496418eb`, `26c4b2c8`, `3e4e719a`).
+- **Gates and tests.** Unseeded randomness in benchmark code (`93f161f1`); concurrency-doc and
+  temp-hygiene gates (`c2ec2907`); store-backed write counters (`f6a1f341`); the load test sized
+  to the short layer (`7ae1ab48`, `cd404a64`); the Portal BASE catalogue classified for the doc
+  gate (`378d4b09`).
+- **Simulator.** `internal/sim.NewSimServer` takes options; `WithLogger` and `DiscardLogger`
+  silence its no-auth/no-TLS warning, which still prints by default (`f5d659f2`, rmp #3267).
+- **Datasets.** `internal/shapegen` streams weighted Graphalytics datasets from
+  `GOGRAPH_GRAPHALYTICS_DIR` and the LDBC mirror (`14751ee5`), and pins the verified `kgs` digest
+  (`bf9264ae`).
+- **Project instructions** name `go-elite-developer` and `rust-elite-perf-engineer` as the
+  specialist agents (`d40860d2`, `f9847f8c`).
+
+[0.19.0]: https://github.com/FlavioCFOliveira/GoGraph/releases/tag/v0.19.0
 
 ## [0.18.0] — 2026-12-04
 
