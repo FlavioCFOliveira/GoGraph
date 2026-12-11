@@ -1,0 +1,684 @@
+package record
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync/atomic"
+
+	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
+	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
+	"github.com/FlavioCFOliveira/GoGraph/store/undo"
+	"github.com/FlavioCFOliveira/GoGraph/store/wal"
+)
+
+// RelStoreConfig configures [NewRelStore]. Every field is required.
+//
+// A RelStoreConfig is a plain value; NewRelStore keeps the pointers.
+type RelStoreConfig struct {
+	// Pager makes rels.bin pages resident.
+	Pager *pagecache.Pager
+	// Frames is the frame table the pager latches.
+	Frames *pagecache.FrameTable
+	// Arena is the frame memory.
+	Arena *pagecache.Arena
+	// Logger dirties changed frames (BeginChange).
+	Logger *pagecache.PageLogger
+	// WAL supplies the credits of each WRITE record (§15.1).
+	WAL *wal.Writer
+	// Dyn holds the relationship bodies that do not fit their slot.
+	Dyn *DynStore
+	// Weight is the store's weight encoding, as the data files' headers
+	// record it (pagefile.DataFiles.Weight, §5.1, §9.2).
+	Weight pagefile.WeightEncoding
+}
+
+// RelStore reads and writes the relationship records of rels.bin (§9): the
+// slot of a relationship id — header, endpoints, type, weight and property
+// block — and, when the weight and properties do not fit the slot, the body in
+// a dynamic run of props.bin.
+//
+// A relationship record is addressed by its id (D6b); adjacency entries carry
+// (nbr, type, relID) and, under the D18 copy, the weight, so an expansion that
+// reads no relationship property reads no relationship record.
+//
+// Reads are optimistic copies validated against the frames' versions (§1.3);
+// they take no latch on the hot path and never block a writer. A write is one
+// WRITE record (§14.5) covering the relationship page, the body's dynamic page
+// and its space-map page when they change, and the writing transaction's undo
+// tail, under the latch order of §15.1. A run body is never rewritten in
+// place: a version whose body changes, or any write over a version with a run
+// body, places the new body in a new run (or in the slot) and leaves the old
+// run to older snapshots, rollback and purge (§10.1).
+//
+// RelStore writes one record. A change that spans the relationship record and
+// its endpoints' adjacency entries in one transaction is [RelWriter]'s.
+//
+// RelStore is safe for concurrent use by any number of goroutines. It holds
+// no lock; per-call memory is the caller's [RelBuffer] or [RelWrite]. A WAL
+// failure after a frame changed fail-stops it ([RelStore.Err]).
+type RelStore struct {
+	io     frameIO
+	logger *pagecache.PageLogger
+	wal    *wal.Writer
+	dyn    *DynStore
+	failed atomic.Pointer[relFailure]
+	weight pagefile.WeightEncoding
+}
+
+// relFailure holds the fail-stop cause.
+type relFailure struct{ err error }
+
+// NewRelStore returns the relationship store over cfg. It fails with an error
+// wrapping [ErrInvalidConfig] when a field is missing or the weight encoding
+// is not one of §9.2.
+func NewRelStore(cfg RelStoreConfig) (*RelStore, error) {
+	if cfg.Pager == nil || cfg.Frames == nil || cfg.Arena == nil || cfg.Logger == nil || cfg.WAL == nil || cfg.Dyn == nil {
+		return nil, fmt.Errorf("%w: relationship store needs a pager, frame table, arena, page logger, WAL writer and dynamic store", ErrInvalidConfig)
+	}
+	if !cfg.Weight.Valid() {
+		return nil, fmt.Errorf("%w: weight encoding %+v", ErrInvalidConfig, cfg.Weight)
+	}
+	if cfg.Arena.PageSize() != pagefile.PageSize {
+		return nil, fmt.Errorf("%w: arena page size %d is not %d", ErrInvalidConfig, cfg.Arena.PageSize(), pagefile.PageSize)
+	}
+	return &RelStore{
+		io:     frameIO{pager: cfg.Pager, frames: cfg.Frames, arena: cfg.Arena},
+		logger: cfg.Logger,
+		wal:    cfg.WAL,
+		dyn:    cfg.Dyn,
+		weight: cfg.Weight,
+	}, nil
+}
+
+// Weight returns the store's weight encoding.
+func (s *RelStore) Weight() pagefile.WeightEncoding { return s.weight }
+
+// Err returns nil while the store is healthy and the fail-stop cause after a
+// write failed between changing a frame and logging it.
+func (s *RelStore) Err() error {
+	if f := s.failed.Load(); f != nil {
+		return f.err
+	}
+	return nil
+}
+
+// fail records cause as the fail-stop error and returns the store's error.
+func (s *RelStore) fail(cause error) error {
+	s.failed.CompareAndSwap(nil, &relFailure{err: fmt.Errorf("record: relationship store failed: %w", cause)})
+	return s.Err()
+}
+
+// RelRecord is a version of a relationship as [RelStore.Read] or
+// [RelStore.ReadVersion] copied it. Weight and Props alias the record's own
+// slot copy or the [RelBuffer] it was read into, and stay valid until that
+// buffer's next use. Visibility at a snapshot is resolved by the caller
+// through the header and the undo chain (§7.2).
+//
+// A RelRecord is a read-only view; it is safe for concurrent reads while its
+// buffer is not reused.
+type RelRecord struct {
+	// Weight is the encoded weight: Width bytes for a fixed encoding, the
+	// codec bytes, or empty for a weightless store. Empty for a free slot.
+	Weight []byte
+	// Props is the property block (§8.4); read it with [PropIter],
+	// [FindProp] or [DecodeProps]. Empty for a free slot.
+	Props []byte
+	// ID is the relationship id.
+	ID uint64
+	// Slot is the decoded slot.
+	Slot RelSlot
+	// RunUnits is the unit count of the body's run (0 for a record held in
+	// its slot).
+	RunUnits int
+	words    [RelSlotWords]uint64
+}
+
+// InUse reports whether the slot holds a relationship record (live or a
+// delete stamp).
+func (r *RelRecord) InUse() bool { return r.Slot.Header.InUse() }
+
+// Deleted reports whether the version is a delete stamp.
+func (r *RelRecord) Deleted() bool { return r.Slot.Header.Flags&FlagDeleted != 0 }
+
+// RelBuffer is the goroutine-local memory a relationship is read into: the
+// slot words, the run copy and the body. It is about 32 KiB; callers pool it
+// (sync.Pool) and reuse it across reads. A record held in its slot uses only
+// the record part.
+//
+// A RelBuffer is owned by one goroutine at a time; it is not safe for
+// concurrent use. The zero value is ready to use.
+type RelBuffer struct {
+	rec   RelRecord
+	check [RelSlotWords]uint64
+	head  [dynHeadWords]uint64
+	run   [maxRunWords]uint64
+	body  [MaxRelBodyBytes]byte
+}
+
+// Read copies the newest version of relationship id into buf and returns it.
+// The slot is copied in an optimistic section (shared latch after bounded
+// retries, §1.3, 3390 C4); a body in a dynamic run is copied the same way from
+// its page, and the slot is copied again afterwards: the body belongs to the
+// slot version only when the slot is unchanged, else Read starts again. A free
+// slot is returned with InUse false. Read waits only on latches and page I/O,
+// honouring ctx.
+//
+// It fails with [ErrInvalidRel] for an id above [MaxRelID], an error wrapping
+// [ErrCorrupt] for a slot or run that fails a decoder check while the slot is
+// unchanged, ctx's error, and the page cache's errors.
+func (s *RelStore) Read(ctx context.Context, id uint64, buf *RelBuffer) (*RelRecord, error) {
+	page, slot, ok := RelLocation(id)
+	if !ok {
+		return nil, fmt.Errorf("%w: relationship id %d above %d", ErrInvalidRel, id, uint64(MaxRelID))
+	}
+	rec := &buf.rec
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if err := s.io.copyWords(ctx, pagefile.FileKindRels, page, nil, relSlotWord(slot), rec.words[:]); err != nil {
+			return nil, err
+		}
+		sl, err := DecodeRelSlot(&rec.words, s.weight)
+		if err != nil {
+			return nil, err
+		}
+		*rec = RelRecord{ID: id, Slot: sl, words: rec.words}
+		if !sl.Header.InUse() {
+			return rec, nil
+		}
+		if sl.Header.Flags&FlagHasDyn == 0 {
+			rec.Weight, rec.Props, err = relSplit(&rec.Slot, nil, s.weight)
+			return rec, err
+		}
+		body, units, rerr := s.readBody(ctx, sl.DynRef, id, buf)
+		if rerr != nil && !errors.Is(rerr, ErrCorrupt) && !errors.Is(rerr, pagefile.ErrCorrupt) {
+			return nil, rerr
+		}
+		if err := s.io.copyWords(ctx, pagefile.FileKindRels, page, nil, relSlotWord(slot), buf.check[:]); err != nil {
+			return nil, err
+		}
+		if buf.check != rec.words {
+			continue // the relationship changed while its run was read
+		}
+		if rerr != nil {
+			return nil, rerr
+		}
+		rec.RunUnits = units
+		rec.Weight, rec.Props, err = relSplit(&rec.Slot, body, s.weight)
+		return rec, err
+	}
+}
+
+// readBody copies the body run ref of relationship id into buf and returns the
+// body bytes and the run's unit count. The run's payload length is read from
+// its header first (the slot does not record it), then the run is copied and
+// validated as one image.
+func (s *RelStore) readBody(ctx context.Context, ref PagePtr, id uint64, buf *RelBuffer) ([]byte, int, error) {
+	page, unit, ok := runLocation(ref)
+	if !ok {
+		return nil, 0, corrupt("run reference malformed")
+	}
+	if err := s.dyn.checkRunPage(page); err != nil {
+		return nil, 0, err
+	}
+	var rw [2]uint64
+	if err := s.dyn.io.copyWords(ctx, pagefile.FileKindProps, page, buf.head[:], runWord(unit), rw[:]); err != nil {
+		return nil, 0, err
+	}
+	_, h, err := checkRun(&buf.head, page, unit, rw[0], rw[1])
+	if err != nil {
+		return nil, 0, err
+	}
+	if h.owner != id || h.kind != OwnerRel {
+		return nil, 0, dynCorrupt(page, "run does not belong to the record that references it")
+	}
+	units, err := s.dyn.readRun(ctx, ref, id, OwnerRel, h.payload, &buf.head, buf.run[:])
+	if err != nil {
+		return nil, 0, err
+	}
+	return wordsToBytes(buf.body[:0], buf.run[DynRunHeaderBytes/8:], h.payload), units, nil
+}
+
+// ReadVersion returns the older version of relationship id described by the
+// before-image img of an UPDATE undo record whose prevHeader is prev: the slot
+// the image holds and, for a body in a run, that run, which a write never
+// rewrites in place and purge frees only after the version is unreachable
+// (§10.1). The run is copied into buf as [RelStore.Read] copies it; the
+// returned record aliases buf. A free version is returned with InUse false.
+func (s *RelStore) ReadVersion(ctx context.Context, id uint64, prev Header, img []byte, buf *RelBuffer) (*RelRecord, error) {
+	im, err := DecodeRelImage(prev, img, s.weight)
+	if err != nil {
+		return nil, err
+	}
+	rec := &buf.rec
+	*rec = RelRecord{ID: id, Slot: im.Slot}
+	if !prev.InUse() {
+		return rec, nil
+	}
+	var body []byte
+	if prev.Flags&FlagHasDyn != 0 {
+		if body, rec.RunUnits, err = s.readBody(ctx, im.Slot.DynRef, id, buf); err != nil {
+			return nil, err
+		}
+	}
+	rec.Weight, rec.Props, err = relSplit(&rec.Slot, body, s.weight)
+	return rec, err
+}
+
+// RelUpdate is the new version of a relationship that a [RelPlan] describes.
+// The stamp, cid and undo pointer of the new header are set by
+// [RelStore.Write]; FlagInUse, FlagInserted and FlagHasDyn are derived. Weight
+// and Props may alias the current record: the write encodes them before it
+// reuses any buffer.
+//
+// A RelUpdate is a plain value owned by its [RelWrite]; it is not safe for
+// concurrent use.
+type RelUpdate struct {
+	// Weight is the encoded weight ([RelRecord.Weight] form).
+	Weight []byte
+	// Props is the property block ([EncodeProps]).
+	Props []byte
+	// Src and Dst are the endpoints; an existing record keeps its own.
+	Src, Dst uint64
+	// Type is the relationship type token id; an existing record keeps its
+	// own.
+	Type uint32
+	// Epoch is the epoch of a record created in a free slot ([NextEpoch] of
+	// the free slot's epoch, §7.5); an existing record keeps its epoch.
+	Epoch uint32
+	// Flags are the new version's FlagDeleted.
+	Flags Flags
+	// UndoFlags adds [undo.FlagPurgeAction] when purge has work beyond what
+	// the write derives (an index entry or an overflow chain made stale).
+	UndoFlags undo.Flags
+}
+
+// RelPlan computes the new version of a relationship from its current version
+// cur (a free slot when cur.InUse() is false) and stores it in next. It runs
+// holding no latch, and runs again when the record changed before its page was
+// latched, so it must not have effects that a second run would repeat. It
+// returns an error to abandon the write (for example a write conflict, task
+// 3426); [RelStore.Write] then returns that error unchanged.
+//
+// The record the plan sees is exactly the record the write replaces: Write
+// latches the page and checks that the slot is unchanged since the copy it
+// gave the plan, so a claim or conflict check made in the plan holds under the
+// latch. A plan runs on the writing transaction's goroutine and need not be
+// safe for concurrent use.
+type RelPlan func(cur *RelRecord, next *RelUpdate) error
+
+// RelWrite is the per-transaction working memory of [RelStore.Write]: the copy
+// of the current version, the encoded new version, the run and op buffers and
+// the WAL credits. It is about 70 KiB; a transaction keeps one and reuses it.
+//
+// A RelWrite is owned by the goroutine of its transaction; it is not safe for
+// concurrent use.
+type RelWrite struct {
+	// Tx is the writing transaction's undo side (its stream and txid).
+	Tx *undo.Tx
+	// CID is the write sequence of this write inside the transaction.
+	CID uint32
+
+	cur       RelBuffer
+	next      RelUpdate
+	enc       relEncoded
+	space     runSpace
+	run       runScratch
+	credits   wal.Credits
+	bodyBuf   []byte
+	img       [relImageBytes]byte
+	slot      [RelSlotWords]uint64
+	slotBytes [RelSlotBytes]byte
+	ops       [3]wal.OpBuffer
+	changes   [3]pagecache.PageChange
+	pin       heldPin
+}
+
+// relLayout is the decided shape of one relationship write.
+type relLayout struct {
+	flags undo.Flags
+	epoch uint32
+}
+
+// layout validates next against cur, encodes it into w.enc and decides the
+// undo flags.
+func (s *RelStore) layout(w *RelWrite, cur *RelRecord) (relLayout, error) {
+	next := &w.next
+	switch {
+	case next.Src > MaxNodeID || next.Dst > MaxNodeID:
+		return relLayout{}, fmt.Errorf("%w: endpoints %d, %d above %d", ErrInvalidRel, next.Src, next.Dst, uint64(MaxNodeID))
+	case next.Flags&^FlagDeleted != 0:
+		return relLayout{}, fmt.Errorf("%w: header flags %#x set by a plan", ErrInvalidRel, uint8(next.Flags))
+	case next.UndoFlags&^undo.FlagPurgeAction != 0:
+		return relLayout{}, fmt.Errorf("%w: undo flags %#x set by a plan", ErrInvalidRel, uint8(next.UndoFlags))
+	case cur.InUse() && cur.Deleted():
+		return relLayout{}, fmt.Errorf("%w: relationship %d is delete-stamped", ErrInvalidRel, cur.ID)
+	case cur.InUse() && (next.Src != cur.Slot.Src || next.Dst != cur.Slot.Dst || next.Type != cur.Slot.Type):
+		return relLayout{}, fmt.Errorf("%w: relationship %d endpoints or type changed", ErrInvalidRel, cur.ID)
+	case !cur.InUse() && next.Epoch > MaxEpoch:
+		return relLayout{}, fmt.Errorf("%w: epoch %d", ErrInvalidRel, next.Epoch)
+	}
+	if err := checkWeight(s.weight, next.Weight); err != nil {
+		return relLayout{}, err
+	}
+	if w.bodyBuf == nil {
+		w.bodyBuf = make([]byte, 0, MaxRelBodyBytes)
+	}
+	if err := encodeRel(s.weight, next.Type, next.Weight, next.Props, w.bodyBuf, &w.enc); err != nil {
+		return relLayout{}, err
+	}
+	l := relLayout{flags: next.UndoFlags, epoch: cur.Slot.Header.Epoch}
+	if !cur.InUse() {
+		l.flags |= undo.FlagInserted
+		l.epoch = next.Epoch
+	}
+	if next.Flags&FlagDeleted != 0 {
+		l.flags |= undo.FlagDelete | undo.FlagPurgeAction
+	}
+	if w.enc.inRun {
+		l.flags |= undo.FlagNewRun
+	}
+	if cur.InUse() && cur.Slot.Header.Flags&FlagHasDyn != 0 {
+		l.flags |= undo.FlagPurgeAction // purge frees the run the body left
+	}
+	return l, nil
+}
+
+// Write replaces the newest version of relationship id with the version plan
+// computes, for the transaction w.Tx, and returns the LSN of its WRITE record.
+// One call is one record change (§13.3 UPDATE with a 40-byte before-image,
+// §14.5 WRITE):
+//
+//  1. holding no latch: copy the current version ([RelStore.Read]), run plan,
+//     encode the new version (in the slot, or a body in a new run), reserve
+//     the undo record ([undo.Tx.Reserve]), the place of a new run (the
+//     stream's home page, an adopted OPEN page, or a fresh page) and the WAL
+//     credits (§15.1, 3390 C8);
+//  2. latch the relationship page exclusively and check that the slot is
+//     unchanged (else start again at 1); latch the new run's dynamic page; for
+//     a fresh page all of this runs inside [pagefile.Allocator.Alloc], whose
+//     new page is latched first (no other goroutine can reach it);
+//  3. prepare the UPDATE undo record, latch the space-map page when the
+//     page's space class changes, apply the run, the class and the slot to the
+//     frames, and log one WRITE record through [undo.Tx.LogWrite]; release the
+//     latches.
+//
+// The new header is stamped with w.Tx's txid, w.CID and the undo record's
+// pointer; FlagInserted is set when the slot was free and FlagHasDyn when the
+// body is in a run. A body that leaves a run leaves the run untouched for
+// older snapshots and rollback; purge frees it (FlagPurgeAction).
+//
+// It returns plan's error unchanged; [ErrInvalidRel] or [ErrRelBodyTooLarge]
+// for an update the format refuses; ctx's error and the errors of the page
+// cache, allocator, undo store and WAL while nothing changed; and, when
+// logging fails after a frame changed, the fail-stop error ([RelStore.Err]).
+func (s *RelStore) Write(ctx context.Context, w *RelWrite, id uint64, plan RelPlan) (int64, error) {
+	if err := s.Err(); err != nil {
+		return 0, err
+	}
+	if w.Tx == nil {
+		return 0, fmt.Errorf("%w: relationship write without a transaction", ErrInvalidConfig)
+	}
+	page, slot, ok := RelLocation(id)
+	if !ok {
+		return 0, fmt.Errorf("%w: relationship id %d above %d", ErrInvalidRel, id, uint64(MaxRelID))
+	}
+	defer s.endWrite(w)
+	for {
+		cur, err := s.Read(ctx, id, &w.cur)
+		if err != nil {
+			return 0, err
+		}
+		w.next = RelUpdate{}
+		if err := plan(cur, &w.next); err != nil {
+			return 0, err
+		}
+		l, err := s.layout(w, cur)
+		if err != nil {
+			return 0, err
+		}
+		if err := s.prepare(ctx, w, cur, page); err != nil {
+			return 0, err
+		}
+		var lsn int64
+		if w.enc.inRun && w.space.fresh {
+			lsn, err = s.writeFresh(ctx, w, cur, &l, page, slot)
+		} else {
+			lsn, err = s.writeLatched(ctx, w, cur, &l, page, slot, pagecache.UnmappedFrame)
+		}
+		if errors.Is(err, errRetry) || errors.Is(err, errSpaceLost) {
+			continue
+		}
+		return lsn, err
+	}
+}
+
+// endWrite drops what a write holds outside its latches.
+func (s *RelStore) endWrite(w *RelWrite) {
+	s.dyn.unreserve(&w.space)
+	w.pin.release(&s.io)
+	s.wal.ReleaseCredits(&w.credits)
+}
+
+// prepare runs step 1 after the plan: undo reservation, pin, run place and
+// WAL credits. It holds no latch.
+func (s *RelStore) prepare(ctx context.Context, w *RelWrite, cur *RelRecord, page uint64) error {
+	if err := w.Tx.Reserve(ctx, undo.UpdateBytes(0, RelImageBytes(cur.Slot.Header))); err != nil {
+		return err
+	}
+	w.pin.release(&s.io)
+	f, held, err := s.io.pin(ctx, pagefile.FileKindRels, page)
+	if err != nil {
+		return err
+	}
+	w.pin = heldPin{frame: f, held: held}
+	blocks := int64(2) // relationship page, undo tail
+	if w.enc.inRun {
+		if err := s.dyn.reserve(ctx, uint32(w.Tx.Stream()), RunUnits(len(w.enc.body)), &w.space); err != nil { //nolint:gosec // G115: stream < MaxUndoStreams
+			return err
+		}
+		blocks += 2 // dynamic page, space map
+	} else {
+		s.dyn.unreserve(&w.space)
+	}
+	need := blocks*creditBlockBytes + 64 + wal.HeaderSizeV2 - w.credits.Bytes()
+	if need > 0 {
+		return s.wal.AcquireCredits(ctx, &w.credits, need)
+	}
+	return nil
+}
+
+// writeFresh runs the latched part of a write whose body goes to a fresh
+// dynamic page inside the allocator's apply step, so the page's INIT, its
+// space-map MAP_SET and the relationship change are one WRITE record (§6,
+// §14.5).
+func (s *RelStore) writeFresh(ctx context.Context, w *RelWrite, cur *RelRecord, l *relLayout, page uint64, slot int) (int64, error) {
+	var lsn int64
+	stream := uint32(w.Tx.Stream()) //nolint:gosec // G115: stream < MaxUndoStreams
+	dynPage, err := s.dyn.alloc.Alloc(ctx, stream, func(al pagefile.Allocation) error {
+		// Make the space-map page resident while holding nothing (§15.1).
+		if _, err := s.dyn.io.pager.Fault(ctx, pagefile.FileKindProps, al.MapPage); err != nil {
+			return err
+		}
+		df, err := s.dyn.io.pager.NewPage(ctx, pagefile.FileKindProps, al.Page)
+		if err != nil {
+			return err
+		}
+		w.space.page, w.space.mapPage, w.space.first = al.Page, al.MapPage, 0
+		lsn, err = s.writeLatched(ctx, w, cur, l, page, slot, df)
+		return err
+	})
+	if err != nil {
+		return 0, err
+	}
+	s.dyn.adoptFresh(stream, dynPage)
+	return lsn, nil
+}
+
+// writeLatched runs steps 2 and 3 of [RelStore.Write]. freshFrame is the
+// exclusively latched frame of a fresh dynamic page (writeFresh), else
+// UnmappedFrame; writeLatched releases it on every path.
+func (s *RelStore) writeLatched(ctx context.Context, w *RelWrite, cur *RelRecord, l *relLayout,
+	page uint64, slot int, freshFrame uint32,
+) (int64, error) {
+	frames := s.io.frames
+	df, mf := freshFrame, pagecache.UnmappedFrame
+	release := func() {
+		if mf != pagecache.UnmappedFrame {
+			frames.ExclusiveRelease(mf)
+		}
+		if df != pagecache.UnmappedFrame {
+			frames.ExclusiveRelease(df)
+		}
+	}
+	rf, err := s.io.latchX(ctx, pagefile.FileKindRels, page)
+	if err != nil {
+		release()
+		return 0, err
+	}
+	defer frames.ExclusiveRelease(rf)
+	var now [RelSlotWords]uint64
+	s.io.arena.CopyWords(rf, relSlotWord(slot), now[:])
+	if now != cur.words {
+		release()
+		return 0, errRetry
+	}
+	var hw [4]uint64
+	s.io.arena.CopyWords(rf, 0, hw[:])
+	pageType := pagefile.HeaderFromWords(hw).Type
+	if pageType != pagefile.PageTypeNone && pageType != pagefile.PageTypeRelRecords {
+		release()
+		return 0, &pagefile.CorruptError{File: pagefile.FileKindRels, Page: page, Reason: "relationship page has another page type"}
+	}
+
+	// The new run's dynamic page, latched after the relationship page
+	// (§15.1).
+	fresh := freshFrame != pagecache.UnmappedFrame
+	var dh dynHead
+	var want pagefile.SpaceCode
+	needMap := false
+	if w.enc.inRun {
+		if !fresh {
+			df, dh, err = s.dyn.latchPlace(ctx, &w.space)
+			if err != nil {
+				release()
+				return 0, err
+			}
+		}
+		// The space class after the new run, read as a hint before the
+		// undo record; SetSpaceClass re-reads it under the map page's
+		// latch.
+		free := DynUnitsPerPage - RunUnits(len(w.enc.body))
+		if !fresh {
+			free = dh.bm.freeUnits() - RunUnits(len(w.enc.body))
+		}
+		want = SpaceClass(free)
+		needMap = fresh
+		if !fresh {
+			c, err := s.dyn.classOf(ctx, w.space.page)
+			if err != nil {
+				release()
+				return 0, err
+			}
+			needMap = c != want
+		}
+	}
+
+	var img []byte
+	if cur.InUse() {
+		img = AppendRelImage(w.img[:0], &cur.words)
+	}
+	tx := w.Tx
+	ptr, err := tx.PrepareUpdate(ctx, &undo.Update{
+		TargetKind: undo.TargetRel,
+		TargetID:   cur.ID,
+		PrevHeader: cur.Slot.Header.Words(),
+		Image:      img,
+		CID:        w.CID,
+		Flags:      l.flags,
+	})
+	if err != nil {
+		release()
+		return 0, err
+	}
+	for i := range w.ops {
+		w.ops[i].Reset()
+	}
+	if needMap {
+		var changed bool
+		mf, changed, err = s.dyn.SetSpaceClass(ctx, w.space.page, want, fresh, &w.ops[2])
+		if err != nil {
+			mf = pagecache.UnmappedFrame
+			tx.Cancel()
+			release()
+			return 0, err
+		}
+		if !changed {
+			mf = pagecache.UnmappedFrame
+		}
+	}
+
+	// Apply: run, slot. Nothing below can fail before the record is logged.
+	h := Header{
+		Stamp:   tx.TxID(),
+		UndoPtr: ptr,
+		CID:     w.CID,
+		Epoch:   l.epoch,
+		Flags:   FlagInUse | w.next.Flags,
+	}
+	if !cur.InUse() {
+		h.Flags |= FlagInserted
+	}
+	tail := w.enc.tail
+	if w.enc.inRun {
+		s.logger.BeginChange(df)
+		ref, _ := s.dyn.applyNewRun(df, w.space.page, &dh, fresh, w.space.first, cur.ID, OwnerRel, w.enc.body, &w.run, &w.ops[1])
+		tail[0] = uint64(ref)
+		h.Flags |= FlagHasDyn
+	}
+	hdr := h.Words()
+	copy(w.slot[:RecordHeaderWords], hdr[:])
+	w.slot[relSrcWord], w.slot[relDstWord] = w.next.Src, w.next.Dst
+	w.slot[relInfoWord] = w.enc.info
+	w.slot[relTailWord], w.slot[relTailWord+1] = tail[0], tail[1]
+	s.logger.BeginChange(rf)
+	if pageType == pagefile.PageTypeNone {
+		// First write of the page: its header words, logged as a full
+		// image because the page LSN is 0 (§14.3).
+		ph := pagefile.PageHeader{Type: pagefile.PageTypeRelRecords, FormatVersion: pagefile.PageFormatVersion}.Words()
+		s.io.arena.StoreWords(rf, 1, ph[1:])
+	}
+	s.io.arena.StoreWords(rf, relSlotWord(slot), w.slot[:])
+	sb := wordsToBytes(w.slotBytes[:0], w.slot[:], RelSlotBytes)
+	w.ops[0].Put(uint16(RelSlotOffset(slot)), sb) //nolint:gosec // G115: slot offset < PageSize
+
+	changes := w.changes[:0]
+	relOps, oerr := w.ops[0].Bytes()
+	changes = append(changes, pagecache.PageChange{Frame: rf, Ops: relOps})
+	if df != pagecache.UnmappedFrame {
+		dynOps, err := w.ops[1].Bytes()
+		oerr = errors.Join(oerr, err)
+		changes = append(changes, pagecache.PageChange{Frame: df, Ops: dynOps, WillInit: fresh})
+	}
+	if mf != pagecache.UnmappedFrame {
+		mapOps, err := w.ops[2].Bytes()
+		oerr = errors.Join(oerr, err)
+		changes = append(changes, pagecache.PageChange{Frame: mf, Ops: mapOps})
+	}
+	if oerr != nil {
+		// An op the encoder refused: the frames changed and the record
+		// cannot be logged. The undo record was only prepared; abandon it
+		// and fail-stop.
+		tx.Cancel()
+		release()
+		return 0, s.fail(oerr)
+	}
+	lsn, err := tx.LogWrite(&w.credits, changes, w.CID)
+	release()
+	if err != nil {
+		return 0, s.fail(err)
+	}
+	return lsn, nil
+}
