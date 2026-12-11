@@ -35,6 +35,15 @@
 // state (recovery loads the snapshot and replays the frames from its redo
 // position) — see [wal.Writer.MarkCheckpoint], [wal.Writer.ReclaimSegments] and
 // the checkpoint crashpoints.
+//
+// # Paged engine
+//
+// The package also holds the fuzzy checkpointer of the paged engine ([Paged],
+// sprint 382), built beside the snapshot checkpointer until the paged engine
+// replaces the current one. It takes no commit lock: it flushes the pages
+// dirtied before a redo point, records that point in a CHECKPOINT WAL record
+// with the active-transaction table ([ATT]) and the txid high-waters, and
+// reclaims the WAL below it (docs/storage-format-v1.md §15.3).
 package checkpoint
 
 import (
