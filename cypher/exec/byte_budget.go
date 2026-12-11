@@ -1,5 +1,12 @@
 package exec
 
+import (
+	"context"
+
+	"github.com/FlavioCFOliveira/GoGraph/cypher/funcs"
+	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
+)
+
 // byte_budget.go — shared estimated-byte accounting for the pipeline-breaking
 // operators (Sort, Distinct, Eager, EagerAggregation, HashJoin).
 //
@@ -42,6 +49,17 @@ type byteBudget struct {
 	estimateRow func(Row) int64
 	maxBytes    int64
 	used        int64
+
+	// mem is the breaker's account in the statement memory tracker (rmp #3378),
+	// bound in Init from the statement context and returned in Close. Every
+	// charge also grows it by the row's estimate plus memEntry, the heap the
+	// breaker spends per retained entry beyond the values themselves (slice
+	// headers, map slots, sort keys), calibrated against the live heap. memErr
+	// is the tracker's refusal, reported by fail in place of the breaker's own
+	// cap sentinel.
+	mem      memtrack.Local
+	memEntry int64
+	memErr   error
 }
 
 // set configures the budget. A non-positive maxBytes or a nil estimateRow
@@ -51,41 +69,78 @@ func (b *byteBudget) set(maxBytes int64, estimateRow func(Row) int64) {
 	b.estimateRow = estimateRow
 }
 
-// reset zeroes the running total; call it when a breaker (re)initialises.
-func (b *byteBudget) reset() { b.used = 0 }
+// begin resets the budget and binds it to the statement tracker ctx carries, if
+// any, charging entryBytes of heap overhead per retained entry. A budget with no
+// estimator is never bound: without a size there is nothing to account. Call it
+// from the breaker's Init; [byteBudget.end] from its Close.
+func (b *byteBudget) begin(ctx context.Context, entryBytes int64) {
+	b.used = 0
+	b.memErr = nil
+	b.memEntry = entryBytes
+	var st *memtrack.Stmt
+	if b.estimateRow != nil {
+		st = memtrack.FromContext(ctx)
+	}
+	b.mem.Bind(st)
+}
+
+// end returns the breaker's grant to the statement tracker.
+func (b *byteBudget) end() {
+	b.mem.Close()
+}
+
+// reset zeroes the running totals; call it when a breaker (re)initialises or
+// rebuilds its retained set.
+func (b *byteBudget) reset() {
+	b.used = 0
+	if u := b.mem.Used(); u != 0 {
+		b.mem.Shrink(u)
+	}
+}
+
+// tracked reports whether the budget feeds the statement tracker.
+func (b *byteBudget) tracked() bool { return b.estimateRow != nil && b.mem.Active() }
 
 // charge adds the estimated size of row to the running total and reports whether
-// the budget is now exceeded. When the budget is disabled it is a no-op that
-// returns false, so a breaker never rejects a row that fits within its count cap
-// unless a finite byte budget was configured.
+// the budget is now exceeded, or the statement tracker refused the growth (see
+// [byteBudget.fail]). When neither the cap nor the tracker is configured it is a
+// no-op that returns false, so a breaker never rejects a row that fits within its
+// count cap unless a finite byte budget was configured or the tracker refused.
 func (b *byteBudget) charge(row Row) bool {
-	if !b.active() {
+	if !b.active() && !b.tracked() {
 		return false
 	}
-	b.used += b.estimateRow(row)
-	return b.used > b.maxBytes
+	return b.retain(b.estimateRow(row))
 }
 
 // active reports whether the byte dimension is configured. A disabled budget
 // never rejects anything, so the breaker stays bounded by its count cap alone.
 func (b *byteBudget) active() bool { return b.maxBytes > 0 && b.estimateRow != nil }
 
-// sizeOf returns the estimated size of row, or 0 when the budget is disabled so
-// the caller can store the result unconditionally without a branch of its own.
-// The value is meant to be REMEMBERED by an evicting breaker and handed back to
-// [byteBudget.release]: re-estimating the row at eviction time would be exact
-// only while its values keep the same shape, and storing the number removes that
-// assumption along with a second walk over the row's columns.
+// sizeOf returns the estimated size of row, or 0 when neither the cap nor the
+// tracker is configured so the caller can store the result unconditionally
+// without a branch of its own. The value is meant to be REMEMBERED by an evicting
+// breaker and handed back to [byteBudget.release]: re-estimating the row at
+// eviction time would be exact only while its values keep the same shape, and
+// storing the number removes that assumption along with a second walk over the
+// row's columns.
 func (b *byteBudget) sizeOf(row Row) int64 {
-	if !b.active() {
+	if !b.active() && !b.tracked() {
 		return 0
 	}
 	return b.estimateRow(row)
 }
 
 // retain adds a size obtained from [byteBudget.sizeOf] to the running total and
-// reports whether the budget is now exceeded.
+// reports whether the budget is now exceeded or the tracker refused it.
 func (b *byteBudget) retain(size int64) bool {
+	if b.tracked() {
+		n := size + b.memEntry
+		if err := b.mem.Grow(n); err != nil {
+			b.memErr = err
+			return true
+		}
+	}
 	if !b.active() {
 		return false
 	}
@@ -98,8 +153,75 @@ func (b *byteBudget) retain(size int64) bool {
 // recomputed, so the total returns to exactly the value it had before that row
 // was admitted.
 func (b *byteBudget) release(size int64) {
+	if b.tracked() {
+		b.mem.Shrink(size + b.memEntry)
+	}
 	if !b.active() {
 		return
 	}
 	b.used -= size
 }
+
+// fail returns the error a breaker reports after charge or retain returned
+// true: the statement tracker's refusal when there was one, otherwise the
+// breaker's own cap sentinel capErr.
+func (b *byteBudget) fail(capErr error) error {
+	if b.memErr != nil {
+		return b.memErr
+	}
+	return capErr
+}
+
+// memoryBinder is implemented by an aggregator whose state grows per input value
+// — a DISTINCT seen-set, a collect or percentile buffer. The aggregation operator
+// hands it the operator's own statement memory account when it creates the
+// aggregator, so that growth is charged to the statement and returned when the
+// operator closes (rmp #3378). The aggregator charges through the account and
+// returns its refusal from Step.
+//
+// The interface is unexported and its implementations are unexported types of
+// package cypher, so it adds nothing to the public API of either package.
+type memoryBinder interface {
+	BindMemory(account *memtrack.Local)
+}
+
+// bindAggregator binds a to the budget's statement memory account when the
+// budget is tracked and a retains memory per value. A nil budget binds nothing.
+func (b *byteBudget) bindAggregator(a funcs.Aggregator) {
+	if b == nil || !b.mem.Active() {
+		return
+	}
+	if mb, ok := a.(memoryBinder); ok {
+		mb.BindMemory(&b.mem)
+	}
+}
+
+// Per-entry heap overheads charged to the statement memory tracker on top of a
+// retained row's value estimate (rmp #3378). The value estimate (estimateRowSize
+// in package cypher) counts each value's interface slot and payload; these add
+// what the operator itself spends per retained entry. They were calibrated
+// against the runtime/metrics live heap at 10^5 rows
+// (TestMemtrackCalibration in memtrack_calibration_test.go), whose measured
+// tracked/live ratios are recorded in rmp #3378.
+const (
+	// memSortEntry: the row copy's slice header in the spine, its rounded-up
+	// backing array, one decorated sort key and one permutation slot.
+	memSortEntry int64 = 88
+	// memTopEntry: the row copy and its heap entry.
+	memTopEntry int64 = 88
+	// memDistinctEntry: the row copy and its seen-map slot and bucket slice.
+	memDistinctEntry int64 = 112
+	// memEagerEntry: the row copy and its spine slot.
+	memEagerEntry int64 = 64
+	// memHashEntry: the row copy, its bucket entry and its map slot.
+	memHashEntry int64 = 136
+	// memColumnarHashEntry: the key column slot, the row-id and its map slot; the
+	// row's cells are stored unboxed in the build chunk.
+	memColumnarHashEntry int64 = 32
+	// memAggGroupBase and memAggPerAggregator: a new group's key slice, entry,
+	// map slot and aggregator slice, plus each aggregator's own state.
+	memAggGroupBase     int64 = 160
+	memAggPerAggregator int64 = 48
+	// memRollUpItem: one collected list element's slot and boxed payload.
+	memRollUpItem int64 = 32
+)

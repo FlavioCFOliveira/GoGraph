@@ -132,6 +132,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/internal/crashpoint"
 	"github.com/FlavioCFOliveira/GoGraph/internal/edgepropseam"
 	"github.com/FlavioCFOliveira/GoGraph/internal/memlimit"
+	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	cmetrics "github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	"github.com/FlavioCFOliveira/GoGraph/internal/planseam"
 	"github.com/FlavioCFOliveira/GoGraph/internal/scalarseam"
@@ -279,6 +280,11 @@ type vleRelInfo struct {
 type buildOpts struct {
 	// streamed marks the build of a streamed read ([Engine.RunStreamed]).
 	streamed bool
+	// memStmt is the statement's memory account (rmp #3378), nil when the
+	// statement is not accounted. When set, the breakers receive the row
+	// estimator even with no result-byte cap, and buffering aggregators are
+	// wrapped so their values are charged.
+	memStmt *memtrack.Stmt
 	// lazyRoot is the RETURN projection of a streamed read — the projection the
 	// result root passes through — and lazyEntities is set while it is built: its
 	// node and relationship columns then emit reusable entity cells instead of
@@ -1035,6 +1041,43 @@ type EngineOptions struct {
 	// barrier, so the cap trips before the whole list is built).
 	MaxCollectItems int
 
+	// MemoryBudget is the engine-wide bound, in bytes, on the memory concurrently
+	// executing statements retain: the rows a Sort, Top, Distinct, Eager or hash
+	// join buffers, the groups and DISTINCT/collect state of an aggregation, the
+	// lists a pattern comprehension builds, and the rows a result materialises
+	// while its statement runs (rmp #3378). Sizes are heap-oriented estimates,
+	// not exact heap accounting.
+	//
+	// A statement whose plan retains memory is admitted only when the pool can
+	// reserve the peak the same cached plan reached on its previous execution,
+	// waiting in arrival order for at most [MemoryAdmissionWait]; a statement
+	// that grows past what the pool can supply during execution fails at once.
+	// Both refusals report [ErrMemoryPoolExhausted]; a failed write is rolled
+	// back completely. Statements whose plans retain nothing (index point
+	// lookups, plain projections) are never admitted, accounted or refused.
+	//
+	// The value is interpreted as follows:
+	//
+	//   - Zero (the default) tracks usage without ever refusing or waiting.
+	//   - A positive value is the bound in bytes.
+	//   - A negative value switches tracking off; [MaxStatementMemory] is then
+	//     not enforced either.
+	MemoryBudget int64
+
+	// MaxStatementMemory bounds, in bytes, the memory a single statement may
+	// retain, measured as [MemoryBudget] measures it. A statement that needs more
+	// fails with [ErrStatementMemoryExceeded], and a failed write is rolled back
+	// completely. Zero or a negative value sets no per-statement bound. It is
+	// enforced whenever tracking is on, including when MemoryBudget is zero.
+	MaxStatementMemory int64
+
+	// MemoryAdmissionWait is the longest a statement waits to be admitted
+	// against [MemoryBudget] before it fails with [ErrMemoryPoolExhausted]; the
+	// statement's context can end the wait sooner. Zero selects five seconds; a
+	// negative value fails at once instead of waiting. It has no effect unless
+	// MemoryBudget is positive.
+	MemoryAdmissionWait time.Duration
+
 	// ParallelScanThreshold is the minimum live node count above which the
 	// planner prefers the morsel-parallel count reduce over the serial
 	// EagerAggregation pipeline (#1672). Zero (the default) selects
@@ -1577,6 +1620,13 @@ type Engine struct {
 	// it bounds memory across all connections of a Bolt server sharing this
 	// engine. nil when the ceiling is unlimited (the resolved limit is <= 0).
 	globalMem *globalMemBudget
+
+	// memPool is the statement memory pool (EngineOptions.MemoryBudget, rmp
+	// #3378); nil when tracking is off. memAdmissionWait and maxStmtMemory are
+	// the resolved EngineOptions.MemoryAdmissionWait and MaxStatementMemory.
+	memPool          *memtrack.Pool
+	memAdmissionWait time.Duration
+	maxStmtMemory    int64
 
 	// parallelGov is the engine-shared adaptive worker-budget governor (#1705)
 	// passed to every morsel-parallel leaf (ParallelCountScan, ParallelScanProject)
@@ -2297,6 +2347,14 @@ func NewEngineWithOptions(g *lpg.Graph[string, float64], opts EngineOptions) *En
 	e.recomputeCountStore()
 	if gl := resolveGlobalMaxResultBytes(opts.GlobalMaxResultBytes); gl > 0 {
 		e.globalMem = &globalMemBudget{limit: gl}
+	}
+	if opts.MemoryBudget >= 0 {
+		e.memPool = memtrack.NewPool(opts.MemoryBudget)
+		e.maxStmtMemory = max(opts.MaxStatementMemory, 0)
+		e.memAdmissionWait = opts.MemoryAdmissionWait
+		if e.memAdmissionWait == 0 {
+			e.memAdmissionWait = defaultMemoryAdmissionWait
+		}
 	}
 	// PUBLISH. Every recovered index has been populated and registered by now, so
 	// drop the payload source — releasing its bytes, which are a real fraction of
@@ -3157,9 +3215,18 @@ func (e *Engine) runReadMode(ctx context.Context, query string, params map[strin
 	// returns ErrSnapshotTooOld and never a row read after its versions were freed.
 	// A streamed statement hands its snapshot, operator tree and quota unit to
 	// the Result it returns (docs/design-statement-lifecycle.md Part A).
-	if streamed && at == nil && e.acquireDeferred() {
-		return e.runReadStreamed(ctx, entry, plan, params, queryReg)
+	//
+	// Memory admission (rmp #3378) precedes the snapshot: a statement that waits
+	// for the pool must not hold a horizon slot meanwhile. The account is
+	// returned when this call returns, or, for a streamed Result, when it closes.
+	ctx, memSt, err := e.beginStmtMemory(ctx, entry)
+	if err != nil {
+		return nil, err
 	}
+	if streamed && at == nil && e.acquireDeferred() {
+		return e.runReadStreamed(ctx, entry, plan, params, queryReg, memSt)
+	}
+	defer endStmtMemory(entry, memSt)
 	// The snapshot is held by the statement's lifecycle ([stmtLife]), which
 	// releases it exactly once when this call returns, and only when the
 	// statement opened it.
@@ -3188,8 +3255,10 @@ func (e *Engine) runReadMode(ctx context.Context, query string, params map[strin
 		rs := exec.Run(ctx, op, cols)
 		r = newResultWithLimit(rs, cols, nil, nil, nil, e.maxResultRows, e.maxResultBytes)
 		r.globalMem = e.globalMem
+		r.mem.Bind(memSt)
 		r.notifications = withHintNotes(entry.notifications, hintNotes)
 		r.materialize()
+		learnResultSize(entry, r)
 	}()
 	if buildErr != nil {
 		return nil, fmt.Errorf("cypher: build plan: %w", buildErr)
@@ -3436,6 +3505,7 @@ func (e *Engine) buildReadPhysicalNotes(
 	// the whole result set (#1830).
 	bopts.maxResultRows = e.maxResultRows
 	bopts.maxResultBytes = e.maxResultBytes
+	bopts.memStmt = memtrack.FromContext(ctx)
 	// Row-layout memo (rmp #3097): only on an ordinary execution — not a
 	// rendering or profiled build — and only when no swap gate fired, so the
 	// executions sharing the memo share their layouts. Content equality inside
@@ -3737,6 +3807,13 @@ func (e *Engine) profileMaterialised(
 ) (res *Result, tree exec.PlanNode, err error) {
 	var buildErr error
 	queryReg := newNowAwareRegistry(e.reg, time.Now())
+	// PROFILE executes, so it is accounted and admitted exactly as Run is
+	// (rmp #3378).
+	ctx, memSt, err := e.beginStmtMemory(ctx, entry)
+	if err != nil {
+		return nil, exec.PlanNode{}, err
+	}
+	defer endStmtMemory(entry, memSt)
 	// PROFILE executes the query, so it must read EXACTLY as Run does or its
 	// measurements describe a query nobody runs. Run takes a snapshot and no lock
 	// (rmp #2290), so this takes a snapshot and no lock too.
@@ -3764,6 +3841,7 @@ func (e *Engine) profileMaterialised(
 		rs := exec.Run(ctx, op, cols)
 		r := newResultWithLimit(rs, cols, nil, nil, nil, e.maxResultRows, e.maxResultBytes)
 		r.globalMem = e.globalMem
+		r.mem.Bind(memSt)
 		r.materialize()
 		// Capture the tree BEFORE any Close, while the wrappers still hold their
 		// counters, so the rendering survives teardown. materialize has already
@@ -3804,17 +3882,47 @@ func (e *Engine) profileMaterialised(
 //
 // Reach for this one when an estimate looks wrong (a plan chosen on a bad guess);
 // reach for Explain when you need to know what actually executes.
+//
+// ExplainLogical is [Engine.ExplainLogicalCtx] with [context.Background]: it
+// cannot be cancelled and has no deadline. Use ExplainLogicalCtx to bound it.
 func (e *Engine) ExplainLogical(query string, params map[string]expr.Value) (s string, err error) {
+	return e.ExplainLogicalCtx(context.Background(), query, params)
+}
+
+// ExplainLogicalCtx is [Engine.ExplainLogical] bounded by ctx (rmp #3383): it
+// renders the same plan, and stops planning when ctx is cancelled or its
+// deadline passes.
+//
+// ctx is checked before any work, is passed to the parser on a plan-cache miss
+// and to the count-store-gated reorder gate, and is checked again once the plan
+// is rendered, so a context done at any point before ExplainLogicalCtx returns
+// its rendering yields an error that matches ctx.Err() under [errors.Is] and no
+// plan.
+//
+// ExplainLogicalCtx is safe for concurrent use by multiple goroutines, on the
+// same terms as [Engine.ExplainCtx]: it executes nothing and modifies nothing.
+func (e *Engine) ExplainLogicalCtx(ctx context.Context, query string, params map[string]expr.Value) (s string, err error) {
 	defer recoverQueryPanic(&err, "cypher.ExplainLogical", "cypher.ExplainLogical.panics")
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	if ir.IsDDL(query) {
 		return "(DDL — no query plan)", nil
 	}
-	entry, autoParams, perr := e.parseAndAnalyse(query)
+	entry, autoParams, perr := e.parseAndAnalyseContext(ctx, query)
 	params = mergeAutoParams(params, autoParams)
 	if perr != nil {
 		return "", perr
 	}
-	return e.explainLogical(entry, params), nil
+	in, err := e.explainInputsForCtx(ctx, entry, params)
+	if err != nil {
+		return "", err
+	}
+	plan := in.render(params)
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	return plan, nil
 }
 
 // explainLogical renders the logical IR, annotated with the index seeks, the
@@ -3823,7 +3931,11 @@ func (e *Engine) ExplainLogical(query string, params map[string]expr.Value) (s s
 // back to for a writing statement, whose physical tree is unreachable outside a
 // transaction.
 func (e *Engine) explainLogical(entry *planCacheEntry, params map[string]expr.Value) string {
-	in := e.explainInputsFor(entry, params)
+	return e.explainInputsFor(entry, params).render(params)
+}
+
+// render renders the logical plan the inputs describe as a tree.
+func (in explainInputs) render(params map[string]expr.Value) string {
 	return explainWithIndexes(in.plan, in.idxMgr, params, in.graph, in.labelSrc,
 		in.reorderSwaps, in.anchorSwaps, in.seekHints, in.prefixSeek)
 }
@@ -3841,6 +3953,15 @@ func (e *Engine) explainLogical(entry *planCacheEntry, params map[string]expr.Va
 // rendered plan must be the plan the read path would build for THESE parameters,
 // or EXPLAIN names a drive order the engine does not take.
 func (e *Engine) explainInputsFor(entry *planCacheEntry, params map[string]expr.Value) explainInputs {
+	// A background context can be neither cancelled nor expired, so the gate
+	// cannot fail here.
+	in, _ := e.explainInputsForCtx(context.Background(), entry, params)
+	return in
+}
+
+// explainInputsForCtx is [Engine.explainInputsFor] with the reorder gate bounded
+// by ctx (rmp #3383); it fails only with ctx's error.
+func (e *Engine) explainInputsForCtx(ctx context.Context, entry *planCacheEntry, params map[string]expr.Value) (explainInputs, error) {
 	plan := entry.plan
 	// Reflect the count-store-gated reordering peepholes in the rendered plan so
 	// EXPLAIN shows the physically-built shape, not just the written logical order:
@@ -3859,9 +3980,11 @@ func (e *Engine) explainInputsFor(entry *planCacheEntry, params map[string]expr.
 	var anchorSwaps map[*ir.Expand]string
 	if e.joinReorderEnabled {
 		if cands := collectReorderCandidates(plan); len(cands) > 0 {
-			// This rendering API takes no context, so the gate cannot be
-			// cancelled and cannot fail.
-			reorderSwaps, _ = computeReorderSwaps(context.Background(), cands, labelSrc, params, int64(e.g.LiveOrderStored()))
+			var err error
+			reorderSwaps, err = computeReorderSwaps(ctx, cands, labelSrc, params, int64(e.g.LiveOrderStored()))
+			if err != nil {
+				return explainInputs{}, err
+			}
 		}
 	}
 	if e.anchorSwapEnabled {
@@ -3878,7 +4001,7 @@ func (e *Engine) explainInputsFor(entry *planCacheEntry, params map[string]expr.
 		anchorSwaps:  anchorSwaps,
 		seekHints:    entry.pushedSeekHints,
 		prefixSeek:   e.prefixSeekEnabled,
-	}
+	}, nil
 }
 
 // explainWithIndexes walks plan and renders operator names, substituting
@@ -5774,6 +5897,27 @@ const MaxResultBytesUnlimited int64 = -1
 // charge, so it maps to a Neo.TransientError rather than a client error.
 var ErrGlobalMemoryExceeded = errors.New("cypher: global result memory budget exceeded")
 
+// ErrMemoryPoolExhausted is returned when the engine's statement memory pool
+// ([EngineOptions.MemoryBudget]) cannot supply what a statement needs: at
+// admission, once [EngineOptions.MemoryAdmissionWait] has passed, or during
+// execution, at once. It is transient — the same statement can succeed once
+// other statements release their memory — and the Bolt server reports it as
+// Neo.TransientError.General.MemoryPoolOutOfMemoryError. A write that fails
+// with it is rolled back completely. Matchable with [errors.Is].
+var ErrMemoryPoolExhausted = memtrack.ErrPoolExhausted
+
+// ErrStatementMemoryExceeded is returned when one statement needs more memory
+// than [EngineOptions.MaxStatementMemory] allows. The same statement over the
+// same data fails the same way, so it is a client error: the Bolt server reports
+// it as Neo.ClientError.General.TransactionOutOfMemoryError. A write that fails
+// with it is rolled back completely. Matchable with [errors.Is].
+var ErrStatementMemoryExceeded = memtrack.ErrStatementExceeded
+
+// defaultMemoryAdmissionWait is the admission wait applied when
+// [EngineOptions.MemoryAdmissionWait] is zero. Five seconds follows ClickHouse's
+// bounded overcommit wait (src/Common/OvercommitTracker.cpp at d7dc812c).
+const defaultMemoryAdmissionWait = 5 * time.Second
+
 // GlobalMaxResultBytesUnlimited is the explicit opt-out sentinel for
 // [EngineOptions.GlobalMaxResultBytes]: set the field to this value to disable
 // the engine-wide aggregate ceiling. It is distinct from the zero value, which
@@ -6320,6 +6464,19 @@ type planCacheEntry struct {
 	// nil when it has none. Computed once at entry creation, like containsWrite;
 	// every entry point but the autocommit write path refuses a non-nil one.
 	inTx *ir.CallSubquery
+	// memRetains memoises [planRetainsMemory] (rmp #3378): whether executing the
+	// plan can retain memory that grows with its input, which makes every
+	// execution accounted by the statement memory pool. Computed once at entry
+	// creation, like containsWrite.
+	memRetains bool
+	// memBigResult is set once an execution of a plan that retains nothing
+	// materialised a large result ([learnResultSize]); from then on its
+	// executions are accounted too. memPeak is the peak the previous accounted
+	// execution reached, the reservation the next one is admitted with
+	// ([Engine.beginStmtMemory]). Both are written by concurrent executions, so
+	// they are atomic; a lost update only makes one admission less informed.
+	memBigResult atomic.Bool
+	memPeak      atomic.Int64
 	// scalarUse memoises [analyseNodeScalarUse] across executions of this plan
 	// (rmp #2383). It is the same class as the four fields above — a pure function
 	// of the immutable plan — but it is filled LAZILY rather than at entry
@@ -6811,6 +6968,7 @@ func (e *Engine) compilePlanCacheEntryContext(ctx context.Context, query string)
 		// single plan walk on a cache miss. See [planCacheEntry.containsWrite].
 		containsWrite:    ir.ContainsWrite(plan),
 		inTx:             ir.FindInTransactions(plan),
+		memRetains:       planRetainsMemory(plan),
 		literalSensitive: literalSensitive,
 	}
 	if e.countMemoHitsForTest {
@@ -7057,6 +7215,13 @@ type Result struct {
 	// materialise, hold while the caller drains, release on Close).
 	globalMem     *globalMemBudget
 	globalCharged int64
+
+	// mem is the statement memory account the materialisation charges each row
+	// to (rmp #3378), bound to the statement's account by the execution path and
+	// unbound when the statement is not accounted. The account is returned when
+	// the execution call returns, so it bounds the rows while the statement
+	// runs; the retained result is bounded by globalMem.
+	mem memtrack.Local
 
 	// life is the lifecycle of a STREAMED Result ([Engine.RunStreamed]): the
 	// snapshot, operator tree and quota unit the Result reads through while it
@@ -7403,8 +7568,16 @@ func (r *Result) materialize() {
 		// sooner — never miss — so the additions are deliberately unguarded against
 		// overflow. With the column-oriented store (#1499) the estimate reads the
 		// positional row slice directly — no map lookup per column.
-		if r.maxBytes > 0 || r.globalMem != nil {
+		if r.maxBytes > 0 || r.globalMem != nil || r.mem.Active() {
 			sz := estimateRowSize(row) + estimateRowSize(rowExtra)
+			// Statement memory account (rmp #3378): the row's values plus its
+			// share of the flat backing slice's growth slack.
+			if r.mem.Active() {
+				if err := r.mem.Grow(sz + memMatRowBytes(r.matRowLen)); err != nil {
+					r.rowsErr = err
+					break
+				}
+			}
 			if r.maxBytes > 0 {
 				byteCount += sz
 				if byteCount > r.maxBytes {
@@ -7509,10 +7682,16 @@ func (r *Result) materializeColumnar(cp exec.ChunkProducer) {
 				r.rowsErr = ErrResultRowsExceeded
 				return
 			}
-			if r.maxBytes <= 0 && r.globalMem == nil {
+			if r.maxBytes <= 0 && r.globalMem == nil && !r.mem.Active() {
 				continue
 			}
 			sz := r.matChunk.RowByteEstimate(i, perValueOverhead, estimateExprValueSize)
+			if r.mem.Active() {
+				if err := r.mem.Grow(sz); err != nil {
+					r.rowsErr = err
+					return
+				}
+			}
 			if r.maxBytes > 0 {
 				byteCount += sz
 				if byteCount > r.maxBytes {
@@ -7600,11 +7779,23 @@ func estimateRowSize(row []expr.Value) int64 {
 // estimator reuses [estimateRowSize] so a breaker's byte accounting matches the
 // drain's exactly.
 func resultByteBudget(bopts *buildOpts) (int64, func(exec.Row) int64) {
-	if bopts == nil || bopts.maxResultBytes <= 0 {
+	if bopts == nil {
 		return 0, nil
 	}
-	return bopts.maxResultBytes, func(r exec.Row) int64 { return estimateRowSize(r) }
+	if bopts.maxResultBytes <= 0 {
+		if bopts.memStmt == nil {
+			return 0, nil
+		}
+		// No cap, but an accounted statement: the estimator feeds the statement
+		// memory tracker alone (rmp #3378).
+		return 0, estimateRowSizeFn
+	}
+	return bopts.maxResultBytes, estimateRowSizeFn
 }
+
+// estimateRowSizeFn is [estimateRowSize] as a func(exec.Row) int64 value, so
+// threading it into a breaker allocates no closure.
+func estimateRowSizeFn(r exec.Row) int64 { return estimateRowSize(r) }
 
 // applyProjectionRowBudget threads the per-row byte guard (#1852) into a Project
 // built at an expression-evaluating projection site (the RETURN/WITH projection
@@ -9136,6 +9327,9 @@ type planGates struct {
 	trustIndexSnapshot bool
 	// hints is the statement's planner-hint state (rmp #2165); nil when none.
 	hints *hintState
+	// memStmt is the statement's memory account (rmp #3378), copied onto the
+	// build options; nil when the statement is not accounted.
+	memStmt *memtrack.Stmt
 }
 
 // buildPlanWithMutatorFull is the engine-internal variant of
@@ -9175,7 +9369,7 @@ func buildPlanWithMutatorFull(
 	// of `CREATE (n) RETURN n.x` — ProduceResults → Projection → CreateNode
 	// — falls through to [buildOperator]'s default branch and errors with
 	// "unsupported IR node *ir.CreateNode".
-	bopts := &buildOpts{maxCollectItems: maxCollectItems, procReg: procReg}
+	bopts := &buildOpts{maxCollectItems: maxCollectItems, procReg: procReg, memStmt: gates.memStmt}
 	// The PROFILE instrumentation of a WRITING statement (rmp #2790). nil — and
 	// therefore absent from the built tree — on every unprofiled run, exactly as on
 	// the read path (rmp #2222 AC 3). Installed HERE, in the write builder, so the
@@ -14425,6 +14619,9 @@ func (b *buildOpts) forSubquery() *buildOpts {
 		subEval:  b.subEval,
 		patEval:  b.patEval,
 		queryCtx: b.queryCtx,
+		// The statement's memory account (rmp #3378). Scope-independent: an inner
+		// scope's breakers retain memory of the same statement.
+		memStmt: b.memStmt,
 		// The adjacency cache (rmp #2646). Keyed to graph state, not to this
 		// scope — see "Why the adjacency cache IS carried" above.
 		csrPairCache: b.csrPairCache,
@@ -15258,6 +15455,14 @@ func buildEagerAggregation(
 		// [expr.Equivalent]) — NOT comparability — so NaN ≡ NaN and nulls
 		// nested inside lists/maps dedup correctly, matching the standalone
 		// DISTINCT operator (openCypher CIP2016-06-14 equivalence).
+		if !aggExpr.Distinct && capturedBopts != nil && capturedBopts.memStmt != nil &&
+			isBufferingAggregate(strings.ToLower(aggExpr.Function)) {
+			// An accounted statement charges every value a buffering aggregator
+			// retains (rmp #3378). A DISTINCT one is charged by the set below,
+			// which retains the same values.
+			buffering := factory
+			factory = func() funcs.Aggregator { return &memAggregator{Aggregator: buffering()} }
+		}
 		if aggExpr.Distinct {
 			inner := factory
 			// Resolve the byte dimension once per aggregate (it does not vary
@@ -15740,6 +15945,11 @@ type distinctAggregator struct {
 	count     int
 
 	maxValues int
+
+	// mem is the aggregation operator's statement memory account, bound by the
+	// operator when the statement is accounted (rmp #3378, see stmt_memory.go);
+	// nil otherwise. Every newly seen value is charged to it.
+	mem *memtrack.Local
 }
 
 // newDistinctAggregator wraps inner with DISTINCT dedup bookkeeping.
@@ -15798,6 +16008,14 @@ func (d *distinctAggregator) Step(v expr.Value) error {
 		sz = d.estimateVal(v)
 		if d.usedBytes+sz > d.maxBytes {
 			return ErrAggregateDistinctMemoryExceeded
+		}
+	}
+	if d.mem != nil {
+		if sz == 0 {
+			sz = estimateValueSize(v)
+		}
+		if err := d.chargeDistinct(sz); err != nil {
+			return err
 		}
 	}
 	// Forward to the inner aggregator first; only record the value as "seen"
@@ -23796,6 +24014,15 @@ func (e *Engine) runInTxAttempt(ctx context.Context, sess *lpg.Session[string, f
 	if err := checkParamTypesCached(entry, params); err != nil {
 		return nil, err
 	}
+	// Memory admission (rmp #3378), before the schema gate and the write
+	// transaction's Begin: a statement waiting for the pool holds neither. The
+	// account is returned when this call returns; a statement refused during
+	// execution fails through the drain error, which rolls the write back.
+	ctx, memSt, err := e.beginStmtMemory(ctx, entry)
+	if err != nil {
+		return nil, err
+	}
+	defer endStmtMemory(entry, memSt)
 	if entry.inTx != nil {
 		return e.runInTransactions(ctx, sess, entry, params, stmtNow)
 	}
@@ -24191,7 +24418,8 @@ func (e *Engine) execUnderBarrier(
 				trustIndexSnapshot: e.trustIndexSnapshotForTest,
 				countMinLabelScan:  e.countMemoHitsForTest,
 				hints:              hints,
-				inTx:               inTx},
+				inTx:               inTx,
+				memStmt:            memtrack.FromContext(ctx)},
 			&evals, prof)
 		if berr == nil && hints != nil {
 			// The statement's unfulfilled USING hints (rmp #2165).
@@ -24229,6 +24457,7 @@ func (e *Engine) execUnderBarrier(
 			}
 			r.counters = mutatorCounters(mutator)
 			r.globalMem = e.globalMem
+			r.mem.Bind(memtrack.FromContext(ctx))
 			r.undo = undo
 			r.touched = touched
 			// Relationship count-store (#2082): take ownership of the transaction's
@@ -24272,6 +24501,7 @@ func (e *Engine) execUnderBarrier(
 		// eager writes flip visible atomically with the rest of the open tx.
 		r = newResultWithLimit(rs, cols, nil, nil, nil, e.maxResultRows, e.maxResultBytes)
 		r.globalMem = e.globalMem
+		r.mem.Bind(memtrack.FromContext(ctx))
 		r.counters = mutatorCounters(mutator)
 		r.materialize()
 		attachWriteProfile(r, op, prof)

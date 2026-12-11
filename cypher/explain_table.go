@@ -192,27 +192,56 @@ func (in explainInputs) walk(emit planLineSink, params map[string]expr.Value) {
 //
 // No rows are produced and the graph is not modified. A DDL statement has no
 // query plan and renders as a single explanatory row.
+//
+// ExplainTable is [Engine.ExplainTableCtx] with [context.Background]: it cannot
+// be cancelled and has no deadline. Use ExplainTableCtx to bound it.
 func (e *Engine) ExplainTable(query string, params map[string]expr.Value) (s string, err error) {
+	return e.ExplainTableCtx(context.Background(), query, params)
+}
+
+// ExplainTableCtx is [Engine.ExplainTable] bounded by ctx (rmp #3383): it
+// renders the same table, and stops planning when ctx is cancelled or its
+// deadline passes.
+//
+// ctx is checked before any work, is passed to the parser on a plan-cache miss
+// and to the count-store-gated reorder gate, and is checked again once the table
+// is rendered, so a context done at any point before ExplainTableCtx returns its
+// rendering yields an error that matches ctx.Err() under [errors.Is] and no
+// table.
+//
+// ExplainTableCtx is safe for concurrent use by multiple goroutines, on the same
+// terms as [Engine.ExplainCtx]: it executes nothing and modifies nothing.
+func (e *Engine) ExplainTableCtx(ctx context.Context, query string, params map[string]expr.Value) (s string, err error) {
 	defer recoverQueryPanic(&err, "cypher.ExplainTable", "cypher.ExplainTable.panics")
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	if ir.IsDDL(query) {
 		return explain.FormatPlanTable([]explain.PlanRow{
 			{Operator: "(DDL — no query plan)", EstRows: "-"},
 		}), nil
 	}
-	entry, autoParams, perr := e.parseAndAnalyse(query)
+	entry, autoParams, perr := e.parseAndAnalyseContext(ctx, query)
 	params = mergeAutoParams(params, autoParams)
 	if perr != nil {
 		return "", perr
 	}
+	in, err := e.explainInputsForCtx(ctx, entry, params)
+	if err != nil {
+		return "", err
+	}
 
 	var rows []explain.PlanRow
-	e.explainInputsFor(entry, params).walk(func(l planLine) {
+	in.walk(func(l planLine) {
 		rows = append(rows, explain.PlanRow{
 			Operator: l.prefix + l.connector + l.text,
 			EstRows:  l.estCell(),
 			Vars:     l.varsCell(),
 		})
 	}, params)
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	return explain.FormatPlanTable(rows), nil
 }
 

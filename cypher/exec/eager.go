@@ -87,7 +87,7 @@ func (op *Eager) Init(ctx context.Context) error {
 	op.ctx = ctx
 	op.rows = nil
 	op.emitIdx = 0
-	op.budget.reset()
+	op.budget.begin(ctx, memEagerEntry)
 	if err := op.child.Init(ctx); err != nil {
 		return err
 	}
@@ -112,7 +112,7 @@ func (op *Eager) Init(ctx context.Context) error {
 			return ErrEagerMemoryExceeded
 		}
 		if op.budget.charge(row) {
-			return ErrEagerMemoryExceeded
+			return op.budget.fail(ErrEagerMemoryExceeded)
 		}
 		// The copy is REQUIRED and cannot be elided (rmp #2702): op.rows is
 		// replayed from Next AFTER the child has been drained to exhaustion, so
@@ -148,5 +148,6 @@ func (op *Eager) Next(out *Row) (bool, error) {
 // Close releases the buffer and closes the child.
 func (op *Eager) Close() error {
 	op.rows = nil
+	op.budget.end()
 	return op.child.Close()
 }

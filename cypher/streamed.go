@@ -25,6 +25,8 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
+
+	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 )
 
 // DefaultMaxDeferredResults is the default of [EngineOptions.MaxDeferredResults]:
@@ -114,8 +116,10 @@ func (s *Session) RunAnyStreamed(ctx context.Context, query string, params map[s
 // streamed Result that owns the snapshot, the operator tree and the quota unit
 // the caller acquired. On any failure before the Result exists, every one of
 // them is released here.
-func (e *Engine) runReadStreamed(ctx context.Context, entry *planCacheEntry, plan ir.LogicalPlan, params map[string]expr.Value, queryReg expr.FunctionRegistry) (*Result, error) {
-	life := &stmtLife{g: e.g, quota: &e.deferred}
+func (e *Engine) runReadStreamed(ctx context.Context, entry *planCacheEntry, plan ir.LogicalPlan, params map[string]expr.Value, queryReg expr.FunctionRegistry, memSt *memtrack.Stmt) (*Result, error) {
+	// The statement's memory account (rmp #3378) belongs to the lifecycle, which
+	// returns it after the operator tree closes.
+	life := &stmtLife{g: e.g, quota: &e.deferred, mem: memSt, memEntry: entry}
 	life.own(e.g.BeginReadRevocable())
 	handedOff := false
 	defer func() {
