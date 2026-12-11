@@ -3,7 +3,9 @@ package pagefile
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"strconv"
+	"syscall"
 )
 
 // ErrCorrupt is the corruption class of docs/storage-format-v1.md §17: a CRC
@@ -43,3 +45,58 @@ func (e *CorruptError) Is(target error) bool { return target == ErrCorrupt }
 func corrupt(k FileKind, pageNo uint64, reason string) error {
 	return &CorruptError{File: k, Page: pageNo, Reason: reason}
 }
+
+// ErrFormat is the format-mismatch class of docs/storage-format-v1.md §17: a
+// data file whose format version, page size, store id or decoding parameter
+// differs from the compiled constants, from the other data files, or from the
+// caller's expectation. A store that receives it does not open.
+var ErrFormat = errors.New("pagefile: data-file format mismatch")
+
+// FormatError describes a data file refused at open by a format check. It
+// satisfies errors.Is(err, ErrFormat).
+//
+// A FormatError is immutable once returned and safe for concurrent use.
+type FormatError struct {
+	// Reason states the failed check; it is a constant description.
+	Reason string
+	// File is the data file that failed the check.
+	File FileKind
+}
+
+// Error implements error.
+func (e *FormatError) Error() string {
+	return "pagefile: data-file format mismatch: " + e.File.String() + ": " + e.Reason
+}
+
+// Is reports whether target is [ErrFormat].
+func (e *FormatError) Is(target error) bool { return target == ErrFormat }
+
+// formatMismatch returns a *FormatError for file k.
+func formatMismatch(k FileKind, reason string) error {
+	return &FormatError{File: k, Reason: reason}
+}
+
+// ErrDiskFull is the disk-full class of docs/storage-format-v1.md §17: a
+// data-file extension or page write failed because the device has no space
+// left (ENOSPC), or a file reached the largest addressable page. It is
+// transient for the store: nothing acknowledged was lost, and the operation may
+// be retried once space is available.
+var ErrDiskFull = errors.New("pagefile: no space left for data file")
+
+// WrapDiskFull returns err wrapped with [ErrDiskFull] when it reports ENOSPC,
+// and err unchanged otherwise (nil stays nil).
+func WrapDiskFull(err error) error {
+	if err == nil || errors.Is(err, ErrDiskFull) || !errors.Is(err, syscall.ENOSPC) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", ErrDiskFull, err)
+}
+
+// ErrStoreExists is returned by [Create] when the store directory already
+// holds committed data files (a pages directory).
+var ErrStoreExists = fmt.Errorf("pagefile: data files already exist: %w", fs.ErrExist)
+
+// ErrNotAllocatable reports a page that the allocator cannot hand out or free:
+// a position reserved by §5.3, a page of a file kind without a space map, or a
+// page outside the file's extent.
+var ErrNotAllocatable = errors.New("pagefile: page not allocatable")

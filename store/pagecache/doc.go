@@ -14,13 +14,16 @@
 //     the latch protocol built on them (optimistic, shared, exclusive, pins);
 //   - the dirty page table ([FrameTable.MarkDirty], [FrameTable.MinRecLSN]): the
 //     recLSN of every dirty frame;
-//   - the page table ([PageTable]): page number to frame index, per data file.
+//   - the page table ([PageTable]): page number to frame index, per data file;
+//   - page I/O ([Pager]): faults with de-duplicated, verified reads, zeroed
+//     new pages, write-back of dirty frames, data-file fsync, and the
+//     admission limiter that bounds concurrent data-file reads and writes.
 //
-// pagecache does not own page I/O, the page format (package store/pagefile),
-// eviction, the WAL, or the decision of which page a caller reads. Page I/O,
-// CLOCK eviction, WAL-before-data and full-page images are later sprint 382
-// tasks (3400, 3402, 3411, 3412); they live in this package and build on the
-// unexported state of the types above.
+// pagecache does not own the page format (package store/pagefile), the WAL,
+// or the decision of which page a caller reads. The Pager reaches the WAL only
+// through [WALGate] and obtains free frames only through [FrameSource]; CLOCK
+// eviction, the WAL-before-data gate and full-page images are later sprint
+// 382 tasks (3402, 3411, 3412) that implement or extend those boundaries.
 //
 // # Layouts
 //
