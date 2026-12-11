@@ -1,0 +1,855 @@
+package record
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+
+	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/store/btree"
+	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
+	"github.com/FlavioCFOliveira/GoGraph/store/undo"
+	"github.com/FlavioCFOliveira/GoGraph/store/wal"
+)
+
+// Adjacency writes over the inline block and the dense tree (§8.5, §8.6,
+// §12.10, §13.3).
+
+const (
+	// denseRecordCredits is the WAL credit of one dense WRITE record (leaf
+	// page and undo tail), taken holding no latch (§15.1, 3390 C8).
+	denseRecordCredits = wal.MaxWriteRecordBytes + wal.HeaderSizeV2
+	// denseCreateAttempts bounds the sub-tree creations an insert retries
+	// when purge drops an empty sub-tree under it.
+	denseCreateAttempts = 3
+	// adjWriteAttempts bounds the restarts of an adjacency write whose type
+	// became dense between the placement read and the node write.
+	adjWriteAttempts = 4
+	// denseWalkMax bounds the versions of one in-flight writer an inserter
+	// steps over to find the committed node version; past it the insert is
+	// refused as a conflict, which a retry resolves.
+	denseWalkMax = 4096
+	// maxMovedEntries bounds the inline entries one node write moves dense:
+	// every entry of a body of MaxNodeBodyBytes.
+	maxMovedEntries = MaxNodeBodyBytes / InlineEntryBytes
+)
+
+// errBecameDense reports a node write whose plan found the type dense in the
+// version it would replace; the adjacency write starts again.
+var errBecameDense = errors.New("record: relationship type became dense")
+
+// errAdjAbsent abandons a node write whose entry is not in the inline block.
+var errAdjAbsent = errors.New("record: inline adjacency entry absent")
+
+// NodeClaim is the caller's claim and conflict check of a node record write
+// (task 3426, first-updater-wins): it rules on the version the write would
+// replace and returns an error to abandon the write, which the adjacency
+// write returns unchanged. It runs inside a [NodePlan], holding no latch, and
+// may run more than once per write; [NodeStore.Write] guarantees that the
+// version it saw is the one replaced.
+type NodeClaim func(cur *NodeRecord) error
+
+// DegreeDeltas receives the changes of the dense degree counters
+// DEGREE(node, type, dir) of the count store (§12.7; task 3442), recorded in
+// the transaction's delta log and carried by its COMMIT record. Counters
+// exist only for dense groups: a dense insert adds 1, a dense delete stamp
+// subtracts 1, a sparse → dense move adds each direction's entry count. A
+// rollback discards the transaction's deltas.
+//
+// Implementations are owned by one transaction and are not required to be
+// safe for concurrent use.
+type DegreeDeltas interface {
+	AddDegree(node uint64, relType uint32, d Dir, delta int64)
+}
+
+// denseMove is one inline entry a node write moves to the dense tree.
+type denseMove struct {
+	e AdjEntry
+	t uint32
+	d Dir
+}
+
+// denseLog is the [btree.Logger] of a dense entry write: the leaf change and
+// the prepared UPDATE undo record in one WRITE record.
+type denseLog struct {
+	tx      *undo.Tx
+	credits *wal.Credits
+	data    [1]pagecache.PageChange
+	cid     uint32
+	called  bool
+}
+
+// LogLeaf implements [btree.Logger].
+func (l *denseLog) LogLeaf(c pagecache.PageChange) error {
+	l.called = true
+	l.data[0] = c
+	_, err := l.tx.LogWrite(l.credits, l.data[:], l.cid)
+	l.data[0] = pagecache.PageChange{}
+	return err
+}
+
+// AdjWrite is the per-transaction working memory of the adjacency writes of
+// [DenseStore]: the node write, the undo read buffer, the moved entries and
+// the WAL credits. It is about 120 KiB; a transaction keeps one and reuses it.
+//
+// An AdjWrite is owned by the goroutine of its transaction; it is not safe for
+// concurrent use.
+type AdjWrite struct {
+	// Tx is the writing transaction's undo side.
+	Tx *undo.Tx
+	// Claim is the claim check of node record writes; required.
+	Claim NodeClaim
+	// Degrees receives the dense degree counter changes; required.
+	Degrees DegreeDeltas
+	// CID is the write sequence of this write inside the transaction; every
+	// record of one adjacency write carries it.
+	CID uint32
+
+	node       NodeWrite
+	undoBuf    undo.ReadBuffer
+	credits    wal.Credits
+	log        denseLog
+	adjAlt     []byte
+	labels     []uint32
+	dense      []uint32
+	moved      []denseMove
+	movedTypes []uint32
+	key        [DenseKeyBytes]byte
+	val        [DenseValueBytesWeighted]byte
+	img        [8]byte
+	blockStamp uint64
+	newInline  bool
+}
+
+// check validates the caller-set fields.
+func (w *AdjWrite) check() error {
+	if w == nil || w.Tx == nil || w.Claim == nil || w.Degrees == nil {
+		return fmt.Errorf("%w: an adjacency write needs the transaction's undo handle, claim check and degree deltas", ErrInvalidConfig)
+	}
+	w.node.Tx, w.node.CID = w.Tx, w.CID
+	return nil
+}
+
+// conflict returns the serialization conflict of node.
+func conflict(node uint64) error {
+	return fmt.Errorf("%w: node %d", mvcc.ErrSerializationConflict, node)
+}
+
+// settled reports whether a version stamped stamp is committed or the
+// writer's own (own): a commit timestamp, a txid resolving COMMITTED or
+// absent, or own. A txid never minted is corruption.
+func (s *DenseStore) settled(stamp, own uint64) (bool, error) {
+	if stamp < mvcc.TxIDBase || stamp == own {
+		return true, nil
+	}
+	switch st, _ := s.status.Resolve(stamp); st {
+	case mvcc.StatusCommitted, mvcc.StatusAbsent:
+		return true, nil
+	case mvcc.StatusInvalid:
+		return false, corrupt("version stamped by a txid never minted")
+	}
+	return false, nil
+}
+
+// copyStamp returns the stamp the entries copied from an inline block stamped
+// stamp take: a commit timestamp as is, the writer's own txid as is, a
+// committed txid resolved to its commit timestamp (its commit-status slot may
+// be recycled once purge passes it, and nothing would rewrite the copies), an
+// absent one to FrozenTS. A version of another in-flight writer is a
+// conflict.
+func (s *DenseStore) copyStamp(node, stamp, own uint64) (uint64, error) {
+	if stamp < mvcc.TxIDBase || stamp == own {
+		return stamp, nil
+	}
+	switch st, ts := s.status.Resolve(stamp); st {
+	case mvcc.StatusCommitted:
+		return ts, nil
+	case mvcc.StatusAbsent:
+		return mvcc.FrozenTS, nil
+	case mvcc.StatusInvalid:
+		return 0, corrupt("version stamped by a txid never minted")
+	}
+	return 0, conflict(node)
+}
+
+// denseHere reports whether type t of node is dense for w's transaction: t is
+// dense in the newest version and that version is committed or the
+// transaction's own, or t is dense in the committed version an in-flight
+// writer replaced (dense never reverts to sparse, so committed-dense is
+// permanent). The node's newest record must be read into w.node.cur. A type
+// dense only in another transaction's in-flight version is a conflict.
+func (s *DenseStore) denseHere(ctx context.Context, w *AdjWrite, rec *NodeRecord, body *NodeBody, t uint32) (bool, error) {
+	if !body.IsDenseType(t) {
+		return false, nil
+	}
+	h := rec.Slot.Header
+	ok, err := s.settled(h.Stamp, w.Tx.TxID())
+	if err != nil || ok {
+		return ok, err
+	}
+	// Step over the in-flight writer's versions to the committed one.
+	node, stamp, ptr := rec.ID, h.Stamp, h.UndoPtr
+	for range denseWalkMax {
+		if ptr.IsNull() {
+			return false, conflict(node) // the node was created in flight
+		}
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		u, err := s.undo.Read(ctx, ptr, undo.Expect{TxID: stamp, TargetID: node, Kind: undo.KindUpdate, TargetKind: undo.TargetNode}, &w.undoBuf)
+		if err != nil {
+			return false, err
+		}
+		if u.Flags&undo.FlagInserted != 0 {
+			return false, conflict(node)
+		}
+		prev := HeaderFromWords(u.PrevHeader)
+		if prev.Stamp == stamp {
+			ptr = prev.UndoPtr
+			continue
+		}
+		img, err := DecodeNodeImage(prev, u.Image)
+		if err != nil {
+			return false, err
+		}
+		if !img.Slot.Header.InUse() {
+			return false, conflict(node)
+		}
+		b, err := s.nodes.VersionBody(ctx, node, &img, &w.node.cur)
+		if err != nil {
+			return false, err
+		}
+		pb, err := ParseNodeBody(img.Slot.Desc, b, s.nodes.EntryBytes(), node)
+		if err != nil {
+			return false, err
+		}
+		if !pb.IsDenseType(t) {
+			return false, conflict(node)
+		}
+		return true, nil
+	}
+	return false, conflict(node)
+}
+
+// placement reads node's newest version into w.node.cur and reports whether
+// type t is dense for w's transaction ([DenseStore.denseHere]). forAdd
+// refuses a node that is free or delete-stamped (a delete stamp of another
+// in-flight writer is a conflict).
+func (s *DenseStore) placement(ctx context.Context, w *AdjWrite, node uint64, t uint32, forAdd bool) (bool, error) {
+	rec, err := s.nodes.Read(ctx, node, &w.node.cur)
+	if err != nil {
+		return false, err
+	}
+	if !rec.InUse() {
+		return false, fmt.Errorf("%w: node %d does not exist", ErrInvalidNode, node)
+	}
+	if forAdd && rec.Slot.Header.Has(FlagDeleted) {
+		ok, err := s.settled(rec.Slot.Header.Stamp, w.Tx.TxID())
+		if err != nil {
+			return false, err
+		}
+		if !ok {
+			return false, conflict(node)
+		}
+		return false, fmt.Errorf("%w: node %d is deleted", ErrInvalidNode, node)
+	}
+	body, err := rec.Parse(s.nodes.EntryBytes())
+	if err != nil {
+		return false, err
+	}
+	return s.denseHere(ctx, w, rec, &body, t)
+}
+
+// topUpCredits makes w hold the WAL credits of one dense WRITE record.
+func (s *DenseStore) topUpCredits(ctx context.Context, w *AdjWrite) error {
+	if need := denseRecordCredits - w.credits.Bytes(); need > 0 {
+		return s.wal.AcquireCredits(ctx, &w.credits, need)
+	}
+	return nil
+}
+
+// encodeValue builds the value of a dense entry version in w.val.
+func (s *DenseStore) encodeValue(w *AdjWrite, h Header, weight uint64) []byte {
+	hw := h.Words()
+	binary.LittleEndian.PutUint64(w.val[0:], hw[0])
+	binary.LittleEndian.PutUint64(w.val[8:], hw[1])
+	binary.LittleEndian.PutUint64(w.val[16:], hw[2])
+	if s.weightCopy {
+		binary.LittleEndian.PutUint64(w.val[RecordHeaderBytes:], weight)
+	}
+	return w.val[:denseValueBytes(s.weightCopy)]
+}
+
+// insertEntry inserts the entry (k, weight) into node's sub-tree as a version
+// stamped stamp that created it (INSERTED), with its UPDATE undo record
+// (FlagInserted, no image), as one WRITE record. A missing sub-tree is created
+// first (a redo-only SMO). An existing key is [ErrDuplicateEntry].
+//
+// The UPDATE record is prepared — latching the transaction's undo tail —
+// before the tree latches the leaf, because the entry's header must carry the
+// record's pointer and btree applies the leaf change before it calls the
+// Logger (the order of SchemaStore.write). A stream's tail is latched only by
+// the transaction holding the stream, and no path waits for a tree page while
+// it holds another stream's undo latch, so this cannot deadlock.
+func (s *DenseStore) insertEntry(ctx context.Context, w *AdjWrite, node uint64, k DenseKey, stamp, weight uint64) error {
+	if weight != 0 && !s.weightCopy {
+		return fmt.Errorf("%w: weight on a store without weight copies", ErrInvalidNode)
+	}
+	k.put(&w.key)
+	tree := s.forest.Subtree(node)
+	for attempt := 0; ; attempt++ {
+		if err := w.Tx.Reserve(ctx, undo.UpdateBytes(DenseKeyBytes, 0)); err != nil {
+			return err
+		}
+		if err := s.topUpCredits(ctx, w); err != nil {
+			return err
+		}
+		ptr, err := w.Tx.PrepareUpdate(ctx, &undo.Update{
+			Key:        w.key[:],
+			TargetID:   node,
+			CID:        w.CID,
+			TargetKind: undo.TargetDense,
+			Flags:      undo.FlagInserted,
+		})
+		if err != nil {
+			return err
+		}
+		h := Header{Stamp: stamp, UndoPtr: ptr, CID: w.CID, Flags: FlagInUse | FlagInserted}
+		w.log = denseLog{tx: w.Tx, credits: &w.credits, cid: w.CID}
+		err = tree.Insert(ctx, btree.Entry{Key: w.key[:], Value: s.encodeValue(w, h, weight)}, &w.log)
+		if !w.log.called {
+			w.Tx.Cancel()
+		}
+		switch {
+		case err == nil:
+			return nil
+		case errors.Is(err, btree.ErrKeyExists):
+			return fmt.Errorf("%w: dense entry of node %d relationship %d", ErrDuplicateEntry, node, k.RelID)
+		case errors.Is(err, btree.ErrTreeNotFound) && attempt < denseCreateAttempts:
+			if cerr := s.forest.Create(ctx, node); cerr != nil && !errors.Is(cerr, btree.ErrTreeExists) {
+				return cerr
+			}
+			continue
+		}
+		return err
+	}
+}
+
+// denseUpdate is the change [DenseStore.updateEntry] makes.
+type denseUpdate uint8
+
+const (
+	// denseDelete writes a delete stamp.
+	denseDelete denseUpdate = iota
+	// denseReweight replaces the weight copy.
+	denseReweight
+)
+
+// updateEntry replaces the newest version of node's entry k by a delete stamp
+// or a version with weight, with its UPDATE undo record (prevHeader and, with
+// the weight copy, the old weight as before-image), as one WRITE record. It
+// reports false when the entry is absent or already delete-stamped.
+//
+// The caller holds the claim of relationship k.RelID, which serialises every
+// writer of the entry (an entry changes only when its relationship is deleted
+// or reweighted); an entry whose newest version is another transaction's in
+// flight is refused as a conflict.
+func (s *DenseStore) updateEntry(ctx context.Context, w *AdjWrite, node uint64, k DenseKey, op denseUpdate, weight uint64) (bool, error) {
+	cur, found, err := s.Get(ctx, node, k)
+	if err != nil || !found {
+		return false, err
+	}
+	own := w.Tx.TxID()
+	ok, err := s.settled(cur.Header.Stamp, own)
+	if err != nil {
+		return false, err
+	}
+	if !ok {
+		return false, conflict(node)
+	}
+	if cur.Deleted() {
+		return false, nil
+	}
+	var image []byte
+	if s.weightCopy {
+		binary.LittleEndian.PutUint64(w.img[:], cur.Weight)
+		image = w.img[:]
+	}
+	flags, uflags, nw := FlagInUse, undo.Flags(0), cur.Weight
+	if op == denseDelete {
+		flags |= FlagDeleted
+		uflags = undo.FlagDelete | undo.FlagPurgeAction
+	} else {
+		nw = weight
+	}
+	k.put(&w.key)
+	if err := w.Tx.Reserve(ctx, undo.UpdateBytes(DenseKeyBytes, len(image))); err != nil {
+		return false, err
+	}
+	if err := s.topUpCredits(ctx, w); err != nil {
+		return false, err
+	}
+	ptr, err := w.Tx.PrepareUpdate(ctx, &undo.Update{
+		Key:        w.key[:],
+		Image:      image,
+		PrevHeader: cur.Header.Words(),
+		TargetID:   node,
+		CID:        w.CID,
+		TargetKind: undo.TargetDense,
+		Flags:      uflags,
+	})
+	if err != nil {
+		return false, err
+	}
+	h := Header{Stamp: own, UndoPtr: ptr, CID: w.CID, Flags: flags}
+	w.log = denseLog{tx: w.Tx, credits: &w.credits, cid: w.CID}
+	tree := s.forest.Subtree(node)
+	err = tree.Update(ctx, btree.Entry{Key: w.key[:], Value: s.encodeValue(w, h, nw)}, &w.log)
+	if !w.log.called {
+		w.Tx.Cancel()
+	}
+	if errors.Is(err, btree.ErrKeyNotFound) || errors.Is(err, btree.ErrTreeNotFound) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// adjBufs returns the two adjacency scratch buffers a plan alternates
+// between (a mutator's destination must not alias its source).
+func (w *AdjWrite) adjBufs() [2][]byte {
+	if w.adjAlt == nil {
+		w.adjAlt = make([]byte, 0, MaxNodeBodyBytes)
+	}
+	return [2][]byte{w.node.AdjBuffer(), w.adjAlt[:0]}
+}
+
+// encodeBody re-encodes body with adjacency blk and the types in w.movedTypes
+// added to the dense list (DENSE_ALL when the list would exceed
+// [MaxDenseTypes]) into the node write's body buffer.
+func (w *AdjWrite) encodeBody(body *NodeBody, blk AdjBlock) ([]byte, NodeDescriptor, error) {
+	if w.labels == nil {
+		w.labels = make([]uint32, 0, MaxInlineLabels)
+		w.dense = make([]uint32, 0, 2*MaxDenseTypes)
+	}
+	spec := body.Spec(w.labels[:0], w.dense[:0])
+	if spec.Labels != nil {
+		w.labels = spec.Labels[:0]
+	}
+	if !spec.DenseAll {
+		for _, mt := range w.movedTypes {
+			spec.DenseTypes = insertSortedID(spec.DenseTypes, mt)
+		}
+		if len(spec.DenseTypes) > MaxDenseTypes {
+			spec.DenseAll, spec.DenseTypes = true, nil
+		}
+	}
+	if spec.DenseTypes != nil {
+		w.dense = spec.DenseTypes[:0]
+	}
+	spec.Adjacency = blk
+	return AppendNodeBody(w.node.BodyBuffer(), &spec)
+}
+
+// insertSortedID inserts v into the strictly ascending ids, keeping them
+// strictly ascending (v absent).
+func insertSortedID(ids []uint32, v uint32) []uint32 {
+	i := len(ids)
+	for i > 0 && ids[i-1] > v {
+		i--
+	}
+	if i > 0 && ids[i-1] == v {
+		return ids
+	}
+	ids = append(ids, 0)
+	copy(ids[i+1:], ids[i:])
+	ids[i] = v
+	return ids
+}
+
+// moveGroup records the entries of group g of blk for the dense tree —
+// skipping the entry being added (t, d, e) while it is pending inline, which
+// then goes to the dense tree as a new entry — and builds in dst blk without
+// the group.
+func (w *AdjWrite) moveGroup(dst []byte, blk AdjBlock, g, t uint32, d Dir, e AdjEntry) (AdjBlock, error) {
+	grp, ok := blk.Group(g)
+	if !ok {
+		return blk, corrupt("adjacency group to move is absent")
+	}
+	for gd := DirOut; gd <= DirIn; gd++ {
+		for i := range grp.Len(gd) {
+			ent := grp.Entry(gd, i)
+			if w.newInline && g == t && gd == d && ent.Nbr == e.Nbr && ent.RelID == e.RelID {
+				w.newInline = false
+				continue
+			}
+			if len(w.moved) >= maxMovedEntries {
+				return blk, corrupt("moved adjacency entries above the body capacity")
+			}
+			w.moved = append(w.moved, denseMove{e: ent, t: g, d: gd})
+		}
+	}
+	w.movedTypes = append(w.movedTypes, g)
+	nb, _, err := RemoveAdjGroup(dst, blk, g)
+	return nb, err
+}
+
+// firstGroupType returns the type of the first group of a non-empty blk.
+func firstGroupType(blk AdjBlock) uint32 {
+	for g := range blk.Groups() {
+		return g.Type()
+	}
+	return 0
+}
+
+// planAdd is the node plan of an inline insert of (t, d, e) into node cur:
+// claim, insert into the group of t, move group t to the dense tree when it is
+// full (§8.6 T(t)), move every group when the dense list overflows to
+// DENSE_ALL, and move the largest groups while the body does not fit its
+// record image (§8.6 page-fit guard).
+func (s *DenseStore) planAdd(w *AdjWrite, cur *NodeRecord, next *NodeUpdate, t uint32, d Dir, e AdjEntry) error {
+	w.moved, w.movedTypes, w.newInline = w.moved[:0], w.movedTypes[:0], false
+	if !cur.InUse() || cur.Slot.Header.Has(FlagDeleted) {
+		return fmt.Errorf("%w: node %d does not exist or is deleted", ErrInvalidNode, cur.ID)
+	}
+	if err := w.Claim(cur); err != nil {
+		return err
+	}
+	body, err := cur.Parse(s.nodes.EntryBytes())
+	if err != nil {
+		return err
+	}
+	if body.IsDenseType(t) {
+		return errBecameDense
+	}
+	stamp, err := s.copyStamp(cur.ID, cur.Slot.Header.Stamp, w.Tx.TxID())
+	if err != nil {
+		return err
+	}
+	w.blockStamp = stamp
+	bufs, bi := w.adjBufs(), 0
+	blk := body.Adjacency()
+	nb, err := InsertAdjEntry(bufs[bi], blk, cur.ID, t, d, e)
+	switch {
+	case err == nil:
+		blk, bi, w.newInline = nb, bi^1, true
+	case errors.Is(err, ErrGroupFull):
+		if blk, err = w.moveGroup(bufs[bi], blk, t, t, d, e); err != nil {
+			return err
+		}
+		bi ^= 1
+	default:
+		return err
+	}
+	for range body.adj.groups + 1 {
+		if !body.DenseAll() && body.DenseTypeCount()+len(w.movedTypes) > MaxDenseTypes {
+			// The dense list overflows to DENSE_ALL, under which every type
+			// is looked up dense: no group may stay inline.
+			for blk.GroupCount() > 0 {
+				if blk, err = w.moveGroup(bufs[bi], blk, firstGroupType(blk), t, d, e); err != nil {
+					return err
+				}
+				bi ^= 1
+			}
+		}
+		out, desc, err := w.encodeBody(&body, blk)
+		if err == nil {
+			next.Body, next.Desc = out, desc
+			next.Flags = cur.Slot.Header.Flags & FlagHasDense
+			if len(w.movedTypes) > 0 {
+				next.Flags |= FlagHasDense
+			}
+			return nil
+		}
+		if !errors.Is(err, ErrBodyTooLarge) {
+			return err
+		}
+		g, _, ok := blk.LargestGroup()
+		if !ok {
+			return err
+		}
+		if blk, err = w.moveGroup(bufs[bi], blk, g, t, d, e); err != nil {
+			return err
+		}
+		bi ^= 1
+	}
+	return ErrBodyTooLarge
+}
+
+// AddAdj adds the adjacency entry (t, d, e) — relationship e.RelID of type t
+// to neighbour e.Nbr in direction code d, with its weight copy — to node, for
+// w's transaction. A self-loop is one LOOP entry whose nbr is node.
+//
+// When t is dense for the transaction (see below) the entry goes to node's
+// sub-tree as an INSERTED version stamped with the txid, without claiming the
+// node header, and DEGREE(node, t, d) is incremented. Otherwise it is one
+// [NodeStore.Write] of node under w.Claim that inserts the entry into the
+// inline group of t; when the group already holds T(t) entries, or the body
+// would exceed its record image, the group of t (or the largest groups; every
+// group when the dense list overflows to DENSE_ALL) moves to the dense tree in
+// the same node write (§8.6): the node version lists the
+// type dense and has FlagHasDense, then each moved entry is inserted into the
+// sub-tree (created when absent) with the stamp of the block it left, resolved
+// to a commit timestamp, and the new entry with the txid. Readers at earlier
+// snapshots read the inline block from the node's undo before-image.
+//
+// t is dense for the transaction when the newest node version lists it and is
+// committed or the transaction's own, or when the committed version an
+// in-flight writer replaced lists it; a type dense only in another in-flight
+// version is a conflict ([mvcc.ErrSerializationConflict]).
+//
+// It fails with w.Claim's error unchanged, [ErrInvalidNode] for a free or
+// deleted node or a bad entry, [ErrDuplicateEntry], a conflict, and the
+// errors of the stores it writes. An error after the node write of a move is
+// wrapped in [ErrAdjIncomplete]: the transaction must roll back.
+func (s *DenseStore) AddAdj(ctx context.Context, w *AdjWrite, node uint64, t uint32, d Dir, e AdjEntry) error {
+	if err := w.check(); err != nil {
+		return err
+	}
+	if !d.Valid() || (d == DirLoop && e.Nbr != node) {
+		return fmt.Errorf("%w: direction code %d to node %d", ErrInvalidNode, d, e.Nbr)
+	}
+	if e.Weight != 0 && !s.weightCopy {
+		return fmt.Errorf("%w: weight on a store without weight copies", ErrInvalidNode)
+	}
+	defer s.wal.ReleaseCredits(&w.credits)
+	for range adjWriteAttempts {
+		dense, err := s.placement(ctx, w, node, t, true)
+		if err != nil {
+			return err
+		}
+		k := DenseKey{Nbr: e.Nbr, RelID: e.RelID, Type: t, Dir: d}
+		if dense {
+			if err := s.insertEntry(ctx, w, node, k, w.Tx.TxID(), e.Weight); err != nil {
+				return err
+			}
+			w.Degrees.AddDegree(node, t, d, 1)
+			return nil
+		}
+		_, err = s.nodes.Write(ctx, &w.node, node, func(cur *NodeRecord, next *NodeUpdate) error {
+			return s.planAdd(w, cur, next, t, d, e)
+		})
+		if errors.Is(err, errBecameDense) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if len(w.movedTypes) == 0 {
+			return nil
+		}
+		if err := s.finishMove(ctx, w, node, k, e.Weight); err != nil {
+			return fmt.Errorf("%w: node %d: %w", ErrAdjIncomplete, node, err)
+		}
+		return nil
+	}
+	return conflict(node)
+}
+
+// finishMove inserts the entries a node write moved dense (w.moved, stamped
+// w.blockStamp) and, when it did not stay inline, the new entry k, then
+// records the degree deltas.
+func (s *DenseStore) finishMove(ctx context.Context, w *AdjWrite, node uint64, k DenseKey, weight uint64) error {
+	if err := s.forest.Create(ctx, node); err != nil && !errors.Is(err, btree.ErrTreeExists) {
+		return err
+	}
+	for i := range w.moved {
+		m := &w.moved[i]
+		mk := DenseKey{Nbr: m.e.Nbr, RelID: m.e.RelID, Type: m.t, Dir: m.d}
+		if err := s.insertEntry(ctx, w, node, mk, w.blockStamp, m.e.Weight); err != nil {
+			return err
+		}
+	}
+	if !w.newInline {
+		if err := s.insertEntry(ctx, w, node, k, w.Tx.TxID(), weight); err != nil {
+			return err
+		}
+	}
+	// w.moved holds whole groups in (dir, nbr, relID) order: one delta per
+	// (type, dir) run.
+	for i := 0; i < len(w.moved); {
+		j := i + 1
+		for j < len(w.moved) && w.moved[j].t == w.moved[i].t && w.moved[j].d == w.moved[i].d {
+			j++
+		}
+		w.Degrees.AddDegree(node, w.moved[i].t, w.moved[i].d, int64(j-i))
+		i = j
+	}
+	if !w.newInline {
+		w.Degrees.AddDegree(node, k.Type, k.Dir, 1)
+	}
+	return nil
+}
+
+// planInline is the node plan of a change of one inline entry: claim, then
+// change builds the new adjacency block in dst from the current one and
+// reports whether the entry exists.
+func (s *DenseStore) planInline(w *AdjWrite, cur *NodeRecord, next *NodeUpdate, t uint32,
+	change func(dst []byte, blk AdjBlock) (AdjBlock, bool, error),
+) error {
+	w.moved, w.movedTypes = w.moved[:0], w.movedTypes[:0]
+	if !cur.InUse() {
+		return fmt.Errorf("%w: node %d does not exist", ErrInvalidNode, cur.ID)
+	}
+	if err := w.Claim(cur); err != nil {
+		return err
+	}
+	body, err := cur.Parse(s.nodes.EntryBytes())
+	if err != nil {
+		return err
+	}
+	if body.IsDenseType(t) {
+		return errBecameDense
+	}
+	bufs := w.adjBufs()
+	nb, found, err := change(bufs[0], body.Adjacency())
+	if err != nil {
+		return err
+	}
+	if !found {
+		return errAdjAbsent
+	}
+	out, desc, err := w.encodeBody(&body, nb)
+	if err != nil {
+		return err
+	}
+	next.Body, next.Desc = out, desc
+	next.Flags = cur.Slot.Header.Flags & (FlagDeleted | FlagHasDense)
+	return nil
+}
+
+// RemoveAdj removes the adjacency entry (t, d, nbr, relID) of node for w's
+// transaction and reports whether it existed: a delete stamp on the dense
+// entry (DEGREE(node, t, d) decremented; purge removes it past the horizon),
+// or a [NodeStore.Write] under w.Claim that removes it from the inline block.
+// The caller holds the claim of relationship relID. Placement and errors are
+// those of [DenseStore.AddAdj], except that a delete-stamped node is accepted.
+func (s *DenseStore) RemoveAdj(ctx context.Context, w *AdjWrite, node uint64, t uint32, d Dir, nbr, relID uint64) (bool, error) {
+	if err := w.check(); err != nil {
+		return false, err
+	}
+	if !d.Valid() {
+		return false, fmt.Errorf("%w: direction code %d", ErrInvalidNode, d)
+	}
+	defer s.wal.ReleaseCredits(&w.credits)
+	k := DenseKey{Nbr: nbr, RelID: relID, Type: t, Dir: d}
+	for range adjWriteAttempts {
+		dense, err := s.placement(ctx, w, node, t, false)
+		if err != nil {
+			return false, err
+		}
+		if dense {
+			found, err := s.updateEntry(ctx, w, node, k, denseDelete, 0)
+			if found && err == nil {
+				w.Degrees.AddDegree(node, t, d, -1)
+			}
+			return found, err
+		}
+		_, err = s.nodes.Write(ctx, &w.node, node, func(cur *NodeRecord, next *NodeUpdate) error {
+			return s.planInline(w, cur, next, t, func(dst []byte, blk AdjBlock) (AdjBlock, bool, error) {
+				return RemoveAdjEntry(dst, blk, t, d, nbr, relID)
+			})
+		})
+		switch {
+		case errors.Is(err, errBecameDense):
+			continue
+		case errors.Is(err, errAdjAbsent):
+			return false, nil
+		case err != nil:
+			return false, err
+		}
+		return true, nil
+	}
+	return false, conflict(node)
+}
+
+// UpdateAdjWeight replaces the weight copy of node's adjacency entry
+// (t, d, nbr, relID) with weight for w's transaction (a weight change rewrites
+// both endpoints' entries, §9.2) and reports whether the entry exists: a new
+// version of the dense entry, or a [NodeStore.Write] under w.Claim of the
+// inline block. It fails with [ErrInvalidNode] on a store without weight
+// copies. The caller holds the claim of relationship relID. Placement and
+// errors are those of [DenseStore.RemoveAdj].
+func (s *DenseStore) UpdateAdjWeight(ctx context.Context, w *AdjWrite, node uint64, t uint32, d Dir, nbr, relID, weight uint64) (bool, error) {
+	if err := w.check(); err != nil {
+		return false, err
+	}
+	if !s.weightCopy {
+		return false, fmt.Errorf("%w: weight on a store without weight copies", ErrInvalidNode)
+	}
+	if !d.Valid() {
+		return false, fmt.Errorf("%w: direction code %d", ErrInvalidNode, d)
+	}
+	defer s.wal.ReleaseCredits(&w.credits)
+	k := DenseKey{Nbr: nbr, RelID: relID, Type: t, Dir: d}
+	for range adjWriteAttempts {
+		dense, err := s.placement(ctx, w, node, t, false)
+		if err != nil {
+			return false, err
+		}
+		if dense {
+			return s.updateEntry(ctx, w, node, k, denseReweight, weight)
+		}
+		_, err = s.nodes.Write(ctx, &w.node, node, func(cur *NodeRecord, next *NodeUpdate) error {
+			return s.planInline(w, cur, next, t, func(dst []byte, blk AdjBlock) (AdjBlock, bool, error) {
+				return SetAdjWeight(dst, blk, t, d, nbr, relID, weight)
+			})
+		})
+		switch {
+		case errors.Is(err, errBecameDense):
+			continue
+		case errors.Is(err, errAdjAbsent):
+			return false, nil
+		case err != nil:
+			return false, err
+		}
+		return true, nil
+	}
+	return false, conflict(node)
+}
+
+// Restore undoes the dense entry write recorded by rec, an UPDATE undo record
+// of target kind DENSE read by rollback or recovery (§15.5): an entry the
+// write created (FlagInserted) is deleted from the sub-tree, any other version
+// is replaced by the one rec holds (prevHeader and the before-image weight).
+// The leaf change is logged through lg, which the caller builds to log the CLR
+// record (§14.5). The entry's newest version must be the one rec's write
+// produced — its undo pointer is rec.Ptr, and for a non-inserted version its
+// stamp is rec.TxID (an entry copied by a sparse → dense move keeps its
+// block's stamp) — anything else is corruption. Restore never writes undo and
+// never changes degree counters (rollback discards the transaction's deltas).
+func (s *DenseStore) Restore(ctx context.Context, rec *undo.Record, lg btree.Logger) error {
+	k, err := checkDenseUndo(rec)
+	if err != nil {
+		return err
+	}
+	node := rec.TargetID
+	cur, found, err := s.Get(ctx, node, k)
+	if err != nil {
+		return err
+	}
+	if !found || cur.Header.UndoPtr != rec.Ptr {
+		return corrupt("dense entry to restore is not the one its undo record produced")
+	}
+	tree := s.forest.Subtree(node)
+	if rec.Flags&undo.FlagInserted != 0 {
+		if !cur.Header.Has(FlagInserted) {
+			return corrupt("dense entry to remove is not an inserted version")
+		}
+		if _, err := tree.Delete(ctx, rec.Key, lg); err != nil {
+			return err
+		}
+		return nil
+	}
+	if cur.Header.Stamp != rec.TxID {
+		return corrupt("dense entry to restore is stamped by another transaction")
+	}
+	prev, _, err := s.prevVersion(rec, k)
+	if err != nil {
+		return err
+	}
+	var key [DenseKeyBytes]byte
+	k.put(&key)
+	val := prev.AppendValue(make([]byte, 0, DenseValueBytesWeighted), s.weightCopy)
+	return tree.Update(ctx, btree.Entry{Key: key[:], Value: val}, lg)
+}
