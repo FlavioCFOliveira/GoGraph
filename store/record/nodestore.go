@@ -336,8 +336,10 @@ func layout(cur *NodeRecord, next *NodeUpdate) (nodeLayout, error) {
 		return nodeLayout{}, fmt.Errorf("%w: header flags %#x set by a plan", ErrInvalidNode, uint8(next.Flags))
 	case next.UndoFlags&^undo.FlagPurgeAction != 0:
 		return nodeLayout{}, fmt.Errorf("%w: undo flags %#x set by a plan", ErrInvalidNode, uint8(next.UndoFlags))
-	case !cur.InUse() && next.Epoch > MaxEpoch:
-		return nodeLayout{}, fmt.Errorf("%w: epoch %d", ErrInvalidNode, next.Epoch)
+	case !cur.InUse() && next.Epoch != NextEpoch(cur.Slot.Header.Epoch):
+		// §7.5: a free slot keeps its epoch; the record created in it takes
+		// the next one, so caches keyed on (id, epoch) see the reuse.
+		return nodeLayout{}, fmt.Errorf("%w: epoch %d in a free slot of epoch %d", ErrInvalidNode, next.Epoch, cur.Slot.Header.Epoch)
 	}
 	l := nodeLayout{flags: next.UndoFlags, epoch: cur.Slot.Header.Epoch}
 	curDyn := cur.Slot.Header.Flags&FlagHasDyn != 0
