@@ -139,6 +139,9 @@ type EvictorStats struct {
 	// Evictions counts clean frames detached by the background evictor and
 	// the write-back workers.
 	Evictions uint64
+	// DirtyEvictions counts the frames among Evictions that were dirty when
+	// the evictor chose them and were detached after their write-back.
+	DirtyEvictions uint64
 	// CooperativeEvictions counts clean frames detached by faulting goroutines.
 	CooperativeEvictions uint64
 	// Reclaims counts frames reclaimed in place through [Evictor.Reclaim].
@@ -149,6 +152,9 @@ type EvictorStats struct {
 	WriteBackErrors uint64
 	// Exhausted counts [ErrCacheExhausted] results.
 	Exhausted uint64
+	// BlockedAcquires counts AcquireFree calls that found the free list empty
+	// and had to sweep or wait.
+	BlockedAcquires uint64
 	// Passes counts background evictor passes.
 	Passes uint64
 	// WriteBacksInFlight is the number of dirty frames queued or being
@@ -163,6 +169,8 @@ type EvictorStats struct {
 type evictorCounters struct {
 	_           [128]byte
 	evictions   atomic.Uint64
+	dirtyEvict  atomic.Uint64
+	blocked     atomic.Uint64
 	cooperative atomic.Uint64
 	reclaims    atomic.Uint64
 	writeBacks  atomic.Uint64
@@ -355,6 +363,8 @@ func (e *Evictor) Stats() EvictorStats {
 		FreeFrames:           e.free.len(),
 		Reserve:              int(e.reserve),
 		Evictions:            e.stats.evictions.Load(),
+		DirtyEvictions:       e.stats.dirtyEvict.Load(),
+		BlockedAcquires:      e.stats.blocked.Load(),
 		CooperativeEvictions: e.stats.cooperative.Load(),
 		Reclaims:             e.stats.reclaims.Load(),
 		WriteBacks:           e.stats.writeBacks.Load(),
@@ -432,6 +442,7 @@ func (e *Evictor) AcquireFree(ctx context.Context) (uint32, error) {
 	if f, ok, err := e.popLatched(ctx); ok || err != nil {
 		return f, err
 	}
+	e.stats.blocked.Add(1)
 	e.wakeEvictor()
 	if f, ok, err := e.sweep(ctx, cooperativeLaps*e.n); ok || err != nil {
 		return f, err
@@ -810,6 +821,7 @@ func (e *Evictor) writeBack(ctx context.Context, f uint32) {
 			e.frames.ExclusiveRelease(f)
 			e.free.push(f, f)
 			e.stats.evictions.Add(1)
+			e.stats.dirtyEvict.Add(1)
 		}
 	case ctx.Err() == nil:
 		e.stats.wbErrors.Add(1)

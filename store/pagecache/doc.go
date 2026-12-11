@@ -23,11 +23,22 @@
 //     (storage format §15.1, task 3411); the paged *wal.Writer is the gate;
 //   - logging page changes ([PageLogger], fpi.go): dirtying with recLSN,
 //     full-page-image decisions against the WAL's FPI horizon, and page-LSN
-//     stamping (task 3412).
+//     stamping (task 3412);
+//   - buffer access strategies ([Ring], ring.go, task 3403): bounded frame
+//     rings for bulk reads, bulk writes and purge, so that large sequential
+//     operations do not flush the shared CLOCK pool;
+//   - sequential prefetch ([Prefetcher], prefetch.go, task 3404): a bounded
+//     pool reading ahead of ring scans into their ring frames, with advisory
+//     hints dropped and counted when it is saturated;
+//   - the page cache's metrics ([MetricsExporter], stats.go, task 3407):
+//     atomic and striped counters on the cache paths, published through
+//     internal/metrics as store.pagecache.* counters and gauges.
 //
 // pagecache does not own the page format (package store/pagefile), the WAL
-// (package store/wal: record encoding, reservation, durability), or the
-// decision of which page a caller reads. The Pager reaches the WAL only through
+// (package store/wal: record encoding, reservation, durability), the decision
+// of which page a caller reads (nor which pages a scan hints for prefetch), or
+// the interval at which metrics are published (the store calls
+// [MetricsExporter.Publish]). The Pager reaches the WAL only through
 // [WALGate] and obtains free frames only through [FrameSource], which CLOCK
 // eviction ([Evictor], task 3402) implements: the free list, the usage counter
 // ([FrameTable.Touch]), the background evictor and write-back goroutines,

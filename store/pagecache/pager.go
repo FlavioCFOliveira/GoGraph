@@ -113,6 +113,10 @@ type PagerConfig struct {
 //   - [Pager.SyncFile] fsyncs a data file; an fsync failure is fail-stop,
 //     never retried (docs/isolation-design.md fsync policy).
 //
+// Large sequential operations fault through a [Ring] (buffer access
+// strategy) instead, so that they recycle their own frames; [Pager.Stats]
+// counts hits, faults, page I/O and limiter waits for the metrics.
+//
 // One admission limiter bounds every data-file read and write of the Pager;
 // each of its slots owns one page-aligned scratch buffer, so DirectIO buffer
 // alignment holds for write-back copies.
@@ -135,6 +139,9 @@ type Pager struct {
 	acctBytes int64
 
 	failed atomic.Pointer[error]
+
+	stats pagerCounters
+	hits  stripedCounter
 }
 
 // NewPager returns the I/O layer over cfg. It validates the configuration
@@ -254,11 +261,23 @@ func (p *Pager) acquireSlot(ctx context.Context) (uint32, error) {
 		return s, nil
 	default:
 	}
+	p.stats.ioWaits.Add(1)
 	select {
 	case s := <-p.slots:
 		return s, nil
 	case <-ctx.Done():
 		return 0, ctx.Err()
+	}
+}
+
+// tryAcquireSlot takes an I/O slot only when one is free at once: advisory
+// reads (prefetch) never queue behind demand faults for the limiter.
+func (p *Pager) tryAcquireSlot() (uint32, bool) {
+	select {
+	case s := <-p.slots:
+		return s, true
+	default:
+		return 0, false
 	}
 }
 
@@ -273,6 +292,38 @@ func (p *Pager) giveBack(f uint32) {
 	p.frames.SetFrameState(f, FrameFree)
 	p.frames.ExclusiveRelease(f)
 	p.source.ReleaseFree(f)
+}
+
+// acquire takes a FREE frame, exclusively latched, for a fault or a new page:
+// from the frame source (r == nil, slot -1) or recycled by ring r, which
+// reports the ring slot the frame fills.
+func (p *Pager) acquire(ctx context.Context, r *Ring) (uint32, int, error) {
+	if r == nil {
+		f, err := p.source.AcquireFree(ctx)
+		return f, -1, err
+	}
+	return r.acquire(ctx)
+}
+
+// drop gives back frame f, acquired for ring slot slot of r (if any) and not
+// used, and empties that slot.
+func (p *Pager) drop(f uint32, r *Ring, slot int) {
+	p.giveBack(f)
+	if r != nil {
+		r.put(slot, UnmappedFrame, Unbound)
+	}
+}
+
+// touch records an access to frame f: a CLOCK usage increment for the default
+// strategy, or at most usage 1 for a ring access, so that a scan never makes
+// its pages look hot to the shared CLOCK (PostgreSQL REL_18_7 PinBuffer,
+// bufmgr.c:3119-3133: "Ring buffers shouldn't evict others from pool").
+func (p *Pager) touch(f uint32, r *Ring) {
+	if r == nil {
+		p.frames.Touch(f)
+		return
+	}
+	p.frames.touchOnce(f)
 }
 
 // Fault makes page of data file k resident and returns its frame, recording
@@ -290,6 +341,13 @@ func (p *Pager) giveBack(f uint32) {
 // healthy), or [ErrFailed] when the page fails verification or the Pager has
 // failed.
 func (p *Pager) Fault(ctx context.Context, k pagefile.FileKind, page uint64) (uint32, error) {
+	return p.fault(ctx, k, page, nil)
+}
+
+// fault is [Pager.Fault] for the default access strategy (r == nil) or for
+// scan ring r ([Ring.Fault]): with a ring, a hit raises the usage counter to
+// 1 at most and a miss fills a frame recycled by the ring (task 3403).
+func (p *Pager) fault(ctx context.Context, k pagefile.FileKind, page uint64, r *Ring) (uint32, error) {
 	file, b, err := p.file(k, page)
 	if err != nil {
 		return UnmappedFrame, err
@@ -304,7 +362,8 @@ func (p *Pager) Fault(ctx context.Context, k pagefile.FileKind, page uint64) (ui
 		}
 		if f, ok := p.pages.Lookup(fileIdx, page); ok {
 			if p.frames.Binding(f) == b && p.frames.State(f).FrameState() == FrameBound {
-				p.frames.Touch(f)
+				p.touch(f, r)
+				p.hits.inc()
 				return f, nil
 			}
 			// Another goroutine is filling the frame (or eviction is detaching
@@ -314,18 +373,18 @@ func (p *Pager) Fault(ctx context.Context, k pagefile.FileKind, page uint64) (ui
 			}
 			continue
 		}
-		f, err := p.source.AcquireFree(ctx)
+		f, slot, err := p.acquire(ctx, r)
 		if err != nil {
 			return UnmappedFrame, err
 		}
 		got, installed, err := p.pages.Bind(fileIdx, page, f)
 		if err != nil {
-			p.giveBack(f)
+			p.drop(f, r, slot)
 			return UnmappedFrame, err
 		}
 		if !installed {
 			// A concurrent fault of the same page won: share its read.
-			p.giveBack(f)
+			p.drop(f, r, slot)
 			if err := p.frames.WaitUnlocked(ctx, got); err != nil {
 				return UnmappedFrame, err
 			}
@@ -334,13 +393,17 @@ func (p *Pager) Fault(ctx context.Context, k pagefile.FileKind, page uint64) (ui
 		p.frames.SetFrameState(f, FrameFilling)
 		if err := p.fill(ctx, f, file, k, page); err != nil {
 			p.pages.Unbind(fileIdx, page, f)
-			p.giveBack(f)
+			p.drop(f, r, slot)
 			return UnmappedFrame, err
 		}
 		p.frames.Bind(f, b)
 		p.frames.SetFrameState(f, FrameBound)
-		p.frames.Touch(f)
+		p.touch(f, r)
 		p.frames.ExclusiveRelease(f)
+		p.stats.faults.Add(1)
+		if r != nil {
+			r.put(slot, f, b)
+		}
 		return f, nil
 	}
 }
@@ -354,6 +417,11 @@ func (p *Pager) fill(ctx context.Context, f uint32, file pagefile.File, k pagefi
 		return err
 	}
 	defer p.releaseSlot(slot)
+	return p.fillSlot(slot, f, file, k, page)
+}
+
+// fillSlot is fill with I/O slot already held by the caller.
+func (p *Pager) fillSlot(slot, f uint32, file pagefile.File, k pagefile.FileKind, page uint64) error {
 	dst := p.arena.Frame(f)
 	if raceBuild {
 		dst = p.scratch.Frame(slot)
@@ -362,12 +430,14 @@ func (p *Pager) fill(ctx context.Context, f uint32, file pagefile.File, k pagefi
 	if err != nil && !errors.Is(err, io.EOF) {
 		return fmt.Errorf("pagecache: read %s page %d: %w", k, page, err)
 	}
+	p.stats.pagesRead.Add(1)
 	// Bytes past the end of the file read as zero (§1.8); a page cut short by
 	// a torn extension is then caught by its checksum.
 	clear(dst[n:])
 	img := (*[pagefile.PageSize]byte)(dst)
 	empty, err := pagefile.VerifyCRC(img, page, k)
 	if err != nil {
+		p.stats.checksumFailures.Add(1)
 		return p.fail(err)
 	}
 	if !empty {
@@ -376,6 +446,7 @@ func (p *Pager) fill(ctx context.Context, f uint32, file pagefile.File, k pagefi
 			err = h.Validate(k, page)
 		}
 		if err != nil {
+			p.stats.checksumFailures.Add(1)
 			return p.fail(err)
 		}
 	}
@@ -397,6 +468,12 @@ func (p *Pager) fill(ctx context.Context, f uint32, file pagefile.File, k pagefi
 // deadlock against: NewPage may wait for a frame and for the page's latch,
 // honouring ctx. Errors are those of [Pager.Fault] except read errors.
 func (p *Pager) NewPage(ctx context.Context, k pagefile.FileKind, page uint64) (uint32, error) {
+	return p.newPage(ctx, k, page, nil)
+}
+
+// newPage is [Pager.NewPage] for the default access strategy (r == nil) or
+// for ring r ([Ring.NewPage]).
+func (p *Pager) newPage(ctx context.Context, k pagefile.FileKind, page uint64, r *Ring) (uint32, error) {
 	if _, _, err := p.file(k, page); err != nil {
 		return UnmappedFrame, err
 	}
@@ -412,29 +489,32 @@ func (p *Pager) NewPage(ctx context.Context, k pagefile.FileKind, page uint64) (
 			}
 			if p.frames.Binding(f) == b && p.frames.State(f).FrameState() == FrameBound {
 				p.zero(f)
-				p.frames.Touch(f)
+				p.touch(f, r)
 				return f, nil
 			}
 			p.frames.ExclusiveRelease(f)
 			continue
 		}
-		f, err := p.source.AcquireFree(ctx)
+		f, slot, err := p.acquire(ctx, r)
 		if err != nil {
 			return UnmappedFrame, err
 		}
 		_, installed, err := p.pages.Bind(fileIdx, page, f)
 		if err != nil {
-			p.giveBack(f)
+			p.drop(f, r, slot)
 			return UnmappedFrame, err
 		}
 		if !installed {
-			p.giveBack(f)
+			p.drop(f, r, slot)
 			continue
 		}
 		p.zero(f)
 		p.frames.Bind(f, b)
 		p.frames.SetFrameState(f, FrameBound)
-		p.frames.Touch(f)
+		p.touch(f, r)
+		if r != nil {
+			r.put(slot, f, b)
+		}
 		return f, nil
 	}
 }
@@ -498,12 +578,14 @@ func (p *Pager) WriteBack(ctx context.Context, f uint32) error {
 	img := (*[pagefile.PageSize]byte)(p.scratch.Frame(slot))
 	pagefile.SetCRC(img, page, k)
 	if _, err := file.WriteAt(img[:], int64(page)*pagefile.PageSize); err != nil { //nolint:gosec // G115: page <= MaxPageNo, so the offset is below 2^62.
+		p.stats.writeErrors.Add(1)
 		if wrapped := pagefile.WrapDiskFull(err); errors.Is(wrapped, pagefile.ErrDiskFull) {
 			return fmt.Errorf("pagecache: write %s page %d: %w", k, page, wrapped)
 		}
 		return p.fail(fmt.Errorf("write %s page %d: %w", k, page, err))
 	}
 	p.frames.CleanIfUnchanged(f, v)
+	p.stats.pagesWritten.Add(1)
 	return nil
 }
 
