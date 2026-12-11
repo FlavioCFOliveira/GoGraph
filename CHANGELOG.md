@@ -33,6 +33,11 @@ and the project follows [Semantic Versioning](https://semver.org/).
   before. `time()` carries the zone's offset at that instant and `datetime()` the zone itself.
   An unknown zone name still resolves to UTC. New `funcs.CurrentInZone` builds the value from
   a given instant, so `cypher.Engine` answers the form from the frozen statement clock.
+- **Removing the last NodeID above 2^62−1 from an index node set leaves it empty (rmp #3373).**
+  `index.NodeSet.Remove` on a one-element small set (only reachable for a NodeID above
+  2^62−1) now returns `nowEmpty == true` and leaves the empty state; it left a zero-length
+  small set whose `IsEmpty()` returned `false`. The btree index now deletes the emptied key,
+  the label index reaps the emptied label, and the hash index reports the emptied entry.
 
 [Unreleased]: https://github.com/FlavioCFOliveira/GoGraph/compare/v0.18.0...HEAD
 

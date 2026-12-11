@@ -254,3 +254,51 @@ func TestNodeSet_RemoveRangeParity(t *testing.T) {
 	bref.RemoveRange(40, 61)
 	assertParity(t, &b, bref)
 }
+
+// TestNodeSet_RemoveLastFromSmallReachesEmpty is the regression test for
+// #3373: a 1-element small set (only reachable for an id above
+// maxSingletonID) emptied by Remove must land in the empty state and report
+// it, not linger as a 0-length small set whose IsEmpty returns false.
+func TestNodeSet_RemoveLastFromSmallReachesEmpty(t *testing.T) {
+	t.Parallel()
+	big := maxSingletonID + 1
+	tests := []struct {
+		name   string
+		ids    []uint64 // added in order; every id lands on the small tier
+		remove []uint64 // removed in order; the last removal empties the set
+	}{
+		{name: "one element", ids: []uint64{big}, remove: []uint64{big}},
+		{name: "two elements down to none", ids: []uint64{big, big + 1}, remove: []uint64{big + 1, big}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var s NodeSet
+			for _, id := range tc.ids {
+				s.Add(id)
+			}
+			if s.tag() != stateSmall {
+				t.Fatalf("setup: tag = %d, want stateSmall", s.tag())
+			}
+			for i, id := range tc.remove {
+				nowEmpty := s.Remove(id)
+				last := i == len(tc.remove)-1
+				if nowEmpty != last {
+					t.Fatalf("Remove(%d) nowEmpty = %v, want %v", id, nowEmpty, last)
+				}
+			}
+			if !s.IsEmpty() {
+				t.Fatalf("IsEmpty = false after removing every id (tag=%d card=%d)", s.tag(), s.Cardinality())
+			}
+			if s.tag() != stateEmpty || s.ptr != nil || s.meta != 0 {
+				t.Fatalf("not the canonical empty state: tag=%d ptr=%v meta=%d", s.tag(), s.ptr, s.meta)
+			}
+			if s.Cardinality() != 0 || s.ToArray() != nil {
+				t.Fatalf("emptied set: card=%d ids=%v, want 0 and nil", s.Cardinality(), s.ToArray())
+			}
+			if wasEmpty := s.Add(big); !wasEmpty {
+				t.Fatalf("Add after emptying: wasEmpty = false, want true")
+			}
+		})
+	}
+}
