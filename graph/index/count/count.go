@@ -129,6 +129,17 @@
 // little work the critical section does. Copy-on-write removes the read-side
 // read-modify-write entirely: a reader performs a plain atomic LOAD, which leaves
 // the line in shared state on every core at once.
+//
+// # Durable count store of the paged engine (sprint 382, task 3442)
+//
+// [Counts] is the durable counterpart, built beside [Store] (D16a): the node,
+// node-by-label, E, D, T and dense DEGREE counters of the COUNTS B+tree
+// (docs/storage-format-v1.md §12.7), fed by the count deltas of COMMIT records,
+// folded by the checkpoint, replayed by recovery, and answered exactly or not
+// at all at any snapshot (D24, §15.9). It owns the counter keys, the RAM delta
+// log and the COUNTS entries; it does not own the commit protocol, the
+// checkpoint barrier or the WAL replay loop, which call it. [Store] keeps its
+// contract unchanged until the engine switch.
 package count
 
 import (
