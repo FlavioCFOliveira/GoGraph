@@ -111,7 +111,7 @@ func TestIsPreAStore(t *testing.T) {
 // and cleared independently.
 func TestCompatReplay_Bits(t *testing.T) {
 	t.Parallel()
-	c := newCompatReplay(false)
+	c := newCompatReplay(false, false)
 	for _, h := range []uint64{1, 63, 64, compatPageBits - 1, compatPageBits, 3*compatPageBits + 7} {
 		if c.has(9, h) {
 			t.Fatalf("handle %d set before any set", h)
@@ -125,7 +125,7 @@ func TestCompatReplay_Bits(t *testing.T) {
 	if c.has(9, 64) || !c.has(9, 63) || !c.has(9, compatPageBits) {
 		t.Fatal("clear of handle 64 changed another bit or left 64 set")
 	}
-	u := newCompatReplay(true)
+	u := newCompatReplay(true, false)
 	u.set(1, 101)
 	if !u.has(1, 101) || u.has(2, 101) {
 		t.Fatal("undirected bits must key by (source, handle): the two directions share a handle")

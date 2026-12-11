@@ -1,8 +1,10 @@
 package recovery
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"path/filepath"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
@@ -167,6 +169,8 @@ type legacyCheckpoint[N comparable, W any] struct {
 // checkpoint has folded the legacy history under the current-format snapshot.
 // A crash before that rewrite leaves a current manifest beside a version-1
 // control file, which the next recovery completes ([finishFormatMigration]).
+// Once the rewrite is durable, the migration is logged in one record
+// ([logPreAMigrated]); nothing is logged for a migration that did not complete.
 func migrateLegacyStore[N comparable, W any](fsys recoveryFS, dir string, legacy *legacyReplay, clean bool, c legacyCheckpoint[N, W]) error {
 	if legacy == nil || !clean {
 		return nil
@@ -187,6 +191,8 @@ func migrateLegacyStore[N comparable, W any](fsys recoveryFS, dir string, legacy
 		crashpoint.Breakpoint("recovery.prea-migration.reclaimed-pre-control-v2")
 		if err = w.MarkFormatCurrent(); err != nil {
 			err = fmt.Errorf("WAL control file version: %w", err)
+		} else {
+			logPreAMigrated(legacy.compat)
 		}
 	}
 	if err := errors.Join(err, w.Close()); err != nil {
@@ -199,13 +205,49 @@ func migrateLegacyStore[N comparable, W any](fsys recoveryFS, dir string, legacy
 	return nil
 }
 
+// logPreAMigrated logs the migration of a store written before rmp #3138 in
+// one record, after the WAL control file was rewritten at [wal.ControlVersion]:
+// whether the store had a snapshot, and what its restore counted — the pairs
+// that mix slots with and without an edgehandles.bin record (condition C4),
+// where the migrated state may differ from what the old build's Cypher read
+// when a slot was appended after the pair's last per-pair write, and the
+// records whose handle named no slot. Both counts are 0 without a snapshot. A
+// mixed pair is a warning; otherwise the record is informational.
+func logPreAMigrated(c *compatReplay) {
+	level := slog.LevelInfo
+	if c.mixedPairs > 0 {
+		level = slog.LevelWarn
+	}
+	slog.Default().Log(context.Background(), level, preAMigratedMsg,
+		slog.Bool("snapshot", c.hasSnapshot),
+		slog.Int("mixed_pairs", c.mixedPairs),
+		slog.Int("records_without_slot", c.slotMissing))
+}
+
+// preAMigratedMsg is the message of the one record that logs the migration of
+// a store written before rmp #3138.
+const preAMigratedMsg = "recovery: migrated a store written before the single edge-property format (rmp #3138) to the current format"
+
+// logPreAMigrationCompleted logs, in one informational record, the completion
+// of a migration interrupted after its current-format snapshot was published
+// ([finishFormatMigration]), once the WAL control file was rewritten at
+// [wal.ControlVersion]. The interrupted open logged nothing, and the restore
+// counts of the old snapshot are gone, so the record carries none.
+func logPreAMigrationCompleted() {
+	slog.Default().Info(preAMigratedMsg,
+		slog.Bool("completed", true),
+		slog.Bool("snapshot", true))
+}
+
 // finishFormatMigration completes the migration of a store written before rmp
 // #3138 that died after publishing its current-format snapshot and before
 // rewriting the WAL control file: it reclaims the WAL segments below the
 // snapshot's redo position and rewrites the control file at
 // [wal.ControlVersion]. need is [needsFormatFinish]'s verdict; it does nothing
 // when need is false or the recovery was not clean (an unclean store opens
-// read-only and accepts no write the rewrite would have to precede).
+// read-only and accepts no write the rewrite would have to precede). Once the
+// rewrite is durable, the completion is logged in one record
+// ([logPreAMigrationCompleted]).
 func finishFormatMigration(fsys recoveryFS, dir string, need, clean bool) error {
 	if !need || !clean {
 		return nil
@@ -219,7 +261,9 @@ func finishFormatMigration(fsys recoveryFS, dir string, need, clean bool) error 
 	}
 	_, rerr := w.ReclaimSegments()
 	if rerr == nil {
-		rerr = w.MarkFormatCurrent()
+		if rerr = w.MarkFormatCurrent(); rerr == nil {
+			logPreAMigrationCompleted()
+		}
 	}
 	if err := errors.Join(rerr, w.Close()); err != nil {
 		return fmt.Errorf("recovery: finish edge-property format migration: %w", err)

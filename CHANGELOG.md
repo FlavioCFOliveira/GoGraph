@@ -25,6 +25,14 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **Every migration of a store written before version 6 logs one record (rmp #3367, GH #34).**
+  A pre-v6 store with no snapshot was migrated without any log record, and an unclean
+  (`store.Options.AllowUnclean`) open of a pre-v6 snapshot store logged a migration it did not
+  perform. Recovery now writes one `slog.Default()` record once the WAL control file is rewritten
+  at version 2: `snapshot=<bool> mixed_pairs=<n> records_without_slot=<n>`, at `INFO`, or `WARN`
+  when `mixed_pairs > 0`. The open that completes a migration interrupted after its snapshot was
+  published logs one `INFO` record `completed=true snapshot=true` after the same rewrite. The
+  restore-time record is removed.
 - **Bolt reports which `CALL { … } IN TRANSACTIONS` batch failed and how many stay committed
   (rmp #3364, GH #31).** A failed batch whose cause is not a serialization conflict reached the
   client as `An internal error occurred…`. The `FAILURE` message is now the engine's prefix —
