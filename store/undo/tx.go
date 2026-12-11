@@ -1,0 +1,1049 @@
+package undo
+
+import (
+	"context"
+	"encoding/binary"
+	"fmt"
+	"sync/atomic"
+
+	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
+	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
+	"github.com/FlavioCFOliveira/GoGraph/store/wal"
+)
+
+// pending is the record a Prepare call latched the tail page for.
+type pending struct {
+	ptr     Ptr
+	n       int
+	frame   uint32
+	purge   bool
+	active  bool
+	applied bool // the record is in the frame; only Finish may end it
+}
+
+// Tx is the undo side of one writing transaction: it holds the transaction's
+// stream from [Store.Begin] to [Tx.Release], appends its records and knows its
+// history-list position ([Tx.TxHdr], [Tx.Last]).
+//
+// A Tx is owned by the goroutine running the transaction; it is not safe for
+// concurrent use. Its methods must not be called after [Tx.Release].
+type Tx struct {
+	s  *Store
+	st *stream
+
+	txid     uint64
+	txHdr    Ptr   // the transaction's TXHDR
+	last     Ptr   // newest record (ATT lastUndoPtr)
+	bytes    int64 // undo bytes appended
+	reserved int   // bytes reserved by the last Reserve, consumed by Prepare
+	pinPage  uint64
+	pinFrame uint32
+	stream   uint16
+
+	pinned    bool
+	purgeWork bool // an UPDATE carried FlagPurgeAction
+	committed bool
+
+	pend pending
+
+	credits wal.Credits // WAL credits for the Tx's own records
+
+	ops     [4]wal.OpBuffer
+	main    []byte
+	changes []pagecache.PageChange
+	prec    pagecache.PageRecord
+	log     pagecache.LogBuffer
+	rec     [MaxRecordBytes]byte
+}
+
+// Begin starts the undo side of the transaction txid, minted by
+// mvcc.CommitStatus.Begin at the transaction's first write: it takes txid's
+// stream in the undo store and appends the transaction's TXHDR (one TX_BEGIN
+// record), linking it to the stream's previous TXHDR (format §13.3, §14.5). It
+// may link a new undo page into the stream first (UNDO_PAGE_INIT). The caller
+// holds no latch; every wait honours ctx.
+//
+// It fails with [ErrInvalidTxID] for a txid that is not a transaction id or
+// names a stream beyond [Store.Streams], [ErrStreamHeld] when the stream's
+// previous holder has not called [Tx.Release], a *[CorruptError] for a
+// malformed directory entry or tail page, ctx's error, the page cache's and
+// allocator's errors, and the store's fail-stop error. On failure nothing was
+// appended and the stream is free again.
+func (s *Store) Begin(ctx context.Context, txid uint64) (*Tx, error) {
+	if err := s.Err(); err != nil {
+		return nil, err
+	}
+	if txid < mvcc.TxIDBase {
+		return nil, fmt.Errorf("%w: %#x is not a transaction id", ErrInvalidTxID, txid)
+	}
+	si := mvcc.TxIDStream(txid)
+	if si >= len(s.streams) {
+		return nil, fmt.Errorf("%w: %#x names stream %d of %d", ErrInvalidTxID, txid, si, len(s.streams))
+	}
+	st := &s.streams[si]
+	if !st.owner.CompareAndSwap(0, txid) {
+		return nil, fmt.Errorf("%w: stream %d", ErrStreamHeld, si)
+	}
+	tx, ok := s.txPool.Get().(*Tx)
+	if !ok {
+		tx = new(Tx)
+	}
+	tx.s, tx.st, tx.txid, tx.stream = s, st, txid, uint16(si) //nolint:gosec // G115: si < len(streams) <= MaxStreams.
+	if err := tx.begin(ctx); err != nil {
+		tx.Release()
+		return nil, err
+	}
+	return tx, nil
+}
+
+// begin appends the TXHDR.
+func (tx *Tx) begin(ctx context.Context) error {
+	s, st := tx.s, tx.st
+	if !st.loaded {
+		if err := s.loadStream(ctx, st, int(tx.stream)); err != nil {
+			return err
+		}
+	}
+	if err := tx.ensureSpace(ctx, TxHdrBytes); err != nil {
+		return err
+	}
+	if err := tx.takeCredits(ctx, 0); err != nil {
+		return err
+	}
+	defer tx.dropCredits()
+	f, err := tx.latchTail(ctx)
+	if err != nil {
+		return err
+	}
+	off := st.lower
+	ptr := MakePtr(st.tailPage, off)
+	rec := encodeTxHdr(tx.rec[:0], tx.txid, 0, st.lastTxHdr, TxActive, 0)
+	first := !st.hasTxHdr
+	ops := &tx.ops[0]
+	ops.Reset()
+	ops.Append(rec)
+	if first {
+		var b [2]byte
+		binary.LittleEndian.PutUint16(b[:], off)
+		ops.Put(offFirstTxHdr, b[:])
+	}
+	ob, err := ops.Bytes()
+	if err != nil {
+		s.frames.ExclusiveRelease(f)
+		return err
+	}
+	tx.main = wal.AppendTxBeginMain(tx.main[:0], wal.TxBeginMain{TxHdrPtr: uint64(ptr), Stream: tx.stream})
+	tx.changes = append(tx.changes[:0], pagecache.PageChange{Ops: ob, Frame: f})
+	s.logger.BeginChange(f)
+	s.applyAppend(f, off, rec, first)
+	_, err = tx.logRecord(&tx.credits, wal.RecTxBegin)
+	s.frames.ExclusiveRelease(f)
+	if err != nil {
+		return s.fail(fmt.Errorf("log TX_BEGIN of %#x: %w", tx.txid, err))
+	}
+	st.lower += TxHdrBytes
+	st.hasTxHdr = true
+	st.lastTxHdr = ptr
+	tx.txHdr, tx.last, tx.bytes = ptr, ptr, TxHdrBytes
+	s.records.Add(1)
+	s.bytes.Add(TxHdrBytes)
+	s.transactions.Add(1)
+	return nil
+}
+
+// TxID returns the transaction id.
+func (tx *Tx) TxID() uint64 { return tx.txid }
+
+// Stream returns the undo stream the transaction holds.
+func (tx *Tx) Stream() int { return int(tx.stream) }
+
+// TxHdr returns the pointer of the transaction's TXHDR.
+func (tx *Tx) TxHdr() Ptr { return tx.txHdr }
+
+// Last returns the pointer of the transaction's newest undo record (its
+// TXHDR before the first write): the lastUndoPtr of its active-transaction
+// table entry and the start of its rollback (format §14.6, §15.5).
+func (tx *Tx) Last() Ptr { return tx.last }
+
+// Bytes returns the undo bytes the transaction has appended, TXHDR included.
+func (tx *Tx) Bytes() int64 { return tx.bytes }
+
+// usable reports whether tx may append.
+func (tx *Tx) usable() error {
+	if tx.s == nil || tx.committed {
+		return ErrTxState
+	}
+	return tx.s.Err()
+}
+
+// Reserve secures, before the caller takes a data page's exclusive latch, at
+// least n bytes of free space in the stream's tail page for the next record,
+// linking a new undo page into the stream when the tail has less (one
+// UNDO_PAGE_INIT record), and pins the tail page (3390 C8; format §15.1). n is
+// an upper bound of the record the caller is about to prepare —
+// [UpdateBytes], [IndexInsertBytes], [IndexBitBytes], [ChainAllocBytes] — at
+// most [MaxRecordBytes]; a caller that cannot bound its record passes
+// MaxRecordBytes. One reservation covers one record.
+//
+// The caller holds no latch; every wait honours ctx. It fails with
+// [ErrInvalidRecord] for n out of range, [ErrTxUndoLimit] when n would push the
+// transaction past [Config.MaxTxUndoBytes], [ErrTxState] while a record is
+// prepared or after commit, and with the errors of the page cache, the
+// allocator and the store's fail-stop state.
+func (tx *Tx) Reserve(ctx context.Context, n int) error {
+	if err := tx.usable(); err != nil {
+		return err
+	}
+	if tx.pend.active {
+		return ErrTxState
+	}
+	if n < FrameBytes || n > MaxRecordBytes {
+		return fmt.Errorf("%w: reservation of %d bytes", ErrInvalidRecord, n)
+	}
+	if tx.bytes+int64(n) > tx.s.maxTxBytes {
+		return ErrTxUndoLimit
+	}
+	if err := tx.ensureSpace(ctx, n); err != nil {
+		return err
+	}
+	if err := tx.pinTail(ctx); err != nil {
+		return err
+	}
+	tx.reserved = n
+	return nil
+}
+
+// ensureSpace links a new tail page when the tail has fewer than n free bytes.
+func (tx *Tx) ensureSpace(ctx context.Context, n int) error {
+	st := tx.st
+	if st.tailPage != 0 && pagefile.PageSize-int(st.lower) >= n {
+		return nil
+	}
+	_, err := tx.s.alloc.Alloc(ctx, uint32(tx.stream), func(al pagefile.Allocation) error {
+		return tx.linkPage(ctx, al)
+	})
+	return err
+}
+
+// pinTail pins the tail page's frame so it stays resident until the record is
+// prepared. A saturated pin count leaves it unpinned: the latch path re-faults
+// the page if it was evicted meanwhile.
+func (tx *Tx) pinTail(ctx context.Context) error {
+	s, page := tx.s, tx.st.tailPage
+	if tx.pinned && tx.pinPage == page {
+		return nil
+	}
+	tx.unpin()
+	f, err := s.pager.Fault(ctx, pagefile.FileKindUndo, page)
+	if err != nil {
+		return err
+	}
+	if !s.frames.Pin(f) {
+		return nil
+	}
+	if s.frames.Binding(f) != pagecache.MakeBinding(undoFile, page) {
+		s.frames.Unpin(f)
+		return nil
+	}
+	tx.pinned, tx.pinFrame, tx.pinPage = true, f, page
+	return nil
+}
+
+// unpin drops the tail-page pin, if any.
+func (tx *Tx) unpin() {
+	if tx.pinned {
+		tx.s.frames.Unpin(tx.pinFrame)
+		tx.pinned = false
+	}
+}
+
+// latchTail takes the exclusive latch of the stream's tail page and checks that
+// the page is the stream's tail as the stream state describes it.
+func (tx *Tx) latchTail(ctx context.Context) (uint32, error) {
+	s, st := tx.s, tx.st
+	f, err := s.latchX(ctx, st.tailPage)
+	if err != nil {
+		return pagecache.UnmappedFrame, err
+	}
+	if err := tx.checkTail(f); err != nil {
+		s.frames.ExclusiveRelease(f)
+		return pagecache.UnmappedFrame, s.fail(err)
+	}
+	return f, nil
+}
+
+// checkTail validates the header of the tail page held exclusively in frame f
+// against the stream state.
+func (tx *Tx) checkTail(f uint32) error {
+	st := tx.st
+	var hdr [8]uint64
+	tx.s.arena.CopyWords(f, 0, hdr[:])
+	pi := DecodePageInfo(&hdr)
+	if err := pi.Validate(st.tailPage); err != nil {
+		return err
+	}
+	if pi.Stream != uint32(tx.stream) || pi.Next != 0 || pi.Header.Lower != st.lower || pi.Seq != st.tailSeq ||
+		(pi.FirstTxHdrOff != 0) != st.hasTxHdr {
+		return corruptPage(st.tailPage, "undo tail page disagrees with its stream state")
+	}
+	return nil
+}
+
+// canPrepare reports whether tx may prepare a record now.
+func (tx *Tx) canPrepare() error {
+	if err := tx.usable(); err != nil {
+		return err
+	}
+	if tx.pend.active {
+		return ErrTxState
+	}
+	return nil
+}
+
+// PrepareUpdate prepares u as the transaction's next undo record. The caller
+// holds the exclusive latch of the data page it is about to change (latch
+// order: data page, then undo page; 3390 C5) and reserved space with
+// [Tx.Reserve]. PrepareUpdate takes the tail page's exclusive latch, encodes
+// the record and returns its pointer, which the caller stores as undoPtr in the
+// new version's record header (format §7.1); it changes no page. The caller
+// then applies its data change and calls [Tx.LogWrite], or [Tx.Cancel] to
+// abandon the record.
+//
+// It fails with [ErrInvalidRecord] for a record the format forbids,
+// [ErrNotReserved] for a record larger than the reservation, [ErrTxUndoLimit],
+// [ErrTxState] when a record is already prepared, ctx's error, and the store's
+// fail-stop error. On failure no latch is held.
+func (tx *Tx) PrepareUpdate(ctx context.Context, u *Update) (Ptr, error) {
+	if err := tx.canPrepare(); err != nil {
+		return 0, err
+	}
+	n, err := checkUpdate(u)
+	if err != nil {
+		return 0, err
+	}
+	encodeUpdate(tx.rec[:0], tx.txid, u, n)
+	return tx.prepare(ctx, n, u.Flags&FlagPurgeAction != 0)
+}
+
+// PrepareIndexInsert prepares an IDXINS record: the index entry key of tree
+// treeID did not exist and the transaction inserts it; rollback deletes it
+// (format §13.3). Protocol and errors are those of [Tx.PrepareUpdate].
+func (tx *Tx) PrepareIndexInsert(ctx context.Context, treeID uint32, key []byte) (Ptr, error) {
+	if err := tx.canPrepare(); err != nil {
+		return 0, err
+	}
+	n, err := checkIndexInsert(treeID, key)
+	if err != nil {
+		return 0, err
+	}
+	encodeIndexInsert(tx.rec[:0], tx.txid, treeID, key, n)
+	return tx.prepare(ctx, n, false)
+}
+
+// PrepareIndexBit prepares an IDXBIT record: bit of the token-index bitset
+// keyed (w0, w1) in tree treeID flipped from 0 to 1; rollback clears it
+// (format §13.3). Protocol and errors are those of [Tx.PrepareUpdate].
+func (tx *Tx) PrepareIndexBit(ctx context.Context, treeID uint32, bit uint8, w0, w1 uint64) (Ptr, error) {
+	if err := tx.canPrepare(); err != nil {
+		return 0, err
+	}
+	if err := checkIndexBit(treeID, bit); err != nil {
+		return 0, err
+	}
+	encodeIndexBit(tx.rec[:0], tx.txid, treeID, bit, w0, w1)
+	return tx.prepare(ctx, IndexBitBytes, false)
+}
+
+// PrepareChainAlloc prepares a CHAINALLOC record: the transaction allocated an
+// overflow chain of pages pages starting at first (a props.bin PagePtr,
+// format §1.6); rollback frees it, purge of a committed transaction ignores it
+// (format §13.3). It is appended before the chain pages are written; the WRITE
+// record that logs it may carry no data block. Protocol and errors are those
+// of [Tx.PrepareUpdate].
+func (tx *Tx) PrepareChainAlloc(ctx context.Context, first uint64, pages uint32) (Ptr, error) {
+	if err := tx.canPrepare(); err != nil {
+		return 0, err
+	}
+	if err := checkChainAlloc(first, pages); err != nil {
+		return 0, err
+	}
+	encodeChainAlloc(tx.rec[:0], tx.txid, first, pages)
+	return tx.prepare(ctx, ChainAllocBytes, false)
+}
+
+// prepare latches the tail for the n-byte record encoded in tx.rec.
+func (tx *Tx) prepare(ctx context.Context, n int, purge bool) (Ptr, error) {
+	st := tx.st
+	if n > tx.reserved || st.tailPage == 0 || pagefile.PageSize-int(st.lower) < n {
+		return 0, fmt.Errorf("%w: record of %d bytes, %d reserved", ErrNotReserved, n, tx.reserved)
+	}
+	if tx.bytes+int64(n) > tx.s.maxTxBytes {
+		return 0, ErrTxUndoLimit
+	}
+	f, err := tx.latchTail(ctx)
+	if err != nil {
+		return 0, err
+	}
+	p := MakePtr(st.tailPage, st.lower)
+	tx.pend = pending{ptr: p, n: n, frame: f, purge: purge, active: true}
+	tx.reserved = 0
+	return p, nil
+}
+
+// LogWrite appends the prepared undo record to the tail page and logs one
+// WRITE record (format §14.5) whose blocks are data — the caller's data-page
+// changes, in latch order, each with its op stream — followed by the undo tail
+// page, with main data (cid, undoPtr). It returns the record's LSN, which is
+// then the page LSN of every page in the record, and releases the tail page's
+// latch. The caller holds the exclusive latch of every data page in data, has
+// called pagecache.PageLogger.BeginChange on each and applied its change, and
+// releases those latches after LogWrite returns (format §15.1). c holds the
+// WAL credits the caller took for this record with wal.Writer.AcquireCredits
+// before it latched any page (3390 C8), so the append never waits on WAL I/O
+// under the latches; a nil c appends without credits and may wait.
+//
+// It fails with [ErrTxState] when no record is prepared and with
+// [ErrInvalidRecord] for more blocks than a record holds; the prepared record
+// is then cancelled and nothing changed. A WAL failure after the undo page
+// changed fail-stops the store: the caller must treat its own data changes as
+// unlogged and fail-stop too.
+func (tx *Tx) LogWrite(c *wal.Credits, data []pagecache.PageChange, cid uint32) (int64, error) {
+	if tx.s == nil || !tx.pend.active || tx.pend.applied {
+		return 0, ErrTxState
+	}
+	if len(data) >= wal.MaxBlocks {
+		tx.Cancel()
+		return 0, fmt.Errorf("%w: WRITE record with %d data blocks", ErrInvalidRecord, len(data))
+	}
+	p := tx.pend
+	undo, err := tx.ApplyPrepared()
+	if err != nil {
+		return 0, err
+	}
+	tx.changes = append(append(tx.changes[:0], data...), undo)
+	tx.main = wal.AppendWriteMain(tx.main[:0], wal.WriteMain{UndoPtr: uint64(p.ptr), CID: cid})
+	lsn, err := tx.logRecord(c, wal.RecWrite)
+	if err != nil {
+		err = fmt.Errorf("log WRITE of %#x: %w", tx.txid, err)
+	}
+	if ferr := tx.Finish(err); ferr != nil {
+		return 0, ferr
+	}
+	return lsn, nil
+}
+
+// ApplyPrepared appends the prepared record to the tail page in memory —
+// pagecache.PageLogger.BeginChange on the tail frame, then the bytes, lower
+// and itemCount that the APPEND op redoes — and returns the tail page's change
+// (one APPEND op) for a WAL record the caller logs itself: the record of a page
+// change that is not a WRITE, such as the chain-page record of an overflow
+// write that carries a CHAINALLOC (store/record ChainUndo). The tail latch
+// stays held: after the record is logged — or failed — the caller calls
+// [Tx.Finish] with the logging error. [Tx.LogWrite] is ApplyPrepared, one
+// WRITE record and Finish.
+//
+// It fails with [ErrTxState] when no record is prepared or it was already
+// applied, and with the store's fail-stop error; the prepared record is then
+// cancelled and nothing changed. The returned change's Ops alias the Tx and
+// stay valid until its next call.
+func (tx *Tx) ApplyPrepared() (pagecache.PageChange, error) {
+	if tx.s == nil || !tx.pend.active || tx.pend.applied {
+		return pagecache.PageChange{}, ErrTxState
+	}
+	s, p := tx.s, tx.pend
+	if err := s.Err(); err != nil {
+		tx.Cancel()
+		return pagecache.PageChange{}, err
+	}
+	rec := tx.rec[:p.n]
+	ops := &tx.ops[0]
+	ops.Reset()
+	ops.Append(rec)
+	ob, err := ops.Bytes()
+	if err != nil {
+		tx.Cancel()
+		return pagecache.PageChange{}, err
+	}
+	s.logger.BeginChange(p.frame)
+	s.applyAppend(p.frame, p.ptr.Offset(), rec, false)
+	tx.pend.applied = true
+	return pagecache.PageChange{Ops: ob, Frame: p.frame}, nil
+}
+
+// Finish ends an applied record (see [Tx.ApplyPrepared]): it releases the tail
+// page's latch and, when logErr is nil, makes the record the transaction's
+// newest ([Tx.Last]). A non-nil logErr means the undo page changed in memory
+// without its WAL record: the store fail-stops and Finish returns its error.
+// Finish returns [ErrTxState] when no applied record is pending.
+func (tx *Tx) Finish(logErr error) error {
+	if tx.s == nil || !tx.pend.active || !tx.pend.applied {
+		return ErrTxState
+	}
+	s, p := tx.s, tx.pend
+	s.frames.ExclusiveRelease(p.frame)
+	tx.pend = pending{}
+	if logErr != nil {
+		return s.fail(logErr)
+	}
+	tx.st.lower += uint16(p.n) //nolint:gosec // G115: p.n <= free space of the page.
+	tx.last = p.ptr
+	tx.bytes += int64(p.n)
+	if p.purge {
+		tx.purgeWork = true
+	}
+	s.records.Add(1)
+	s.bytes.Add(uint64(p.n)) //nolint:gosec // G115: p.n > 0.
+	return nil
+}
+
+// Cancel abandons the prepared record, if any, before it is applied: the tail
+// page's latch is released with nothing changed and the reservation stays
+// available to the next Prepare. An applied record is ended only by
+// [Tx.Finish].
+func (tx *Tx) Cancel() {
+	if tx.s == nil || !tx.pend.active || tx.pend.applied {
+		return
+	}
+	tx.s.frames.ExclusiveRelease(tx.pend.frame)
+	tx.reserved = tx.pend.n
+	tx.pend = pending{}
+}
+
+// LogCommit marks the transaction's TXHDR committed at commitTS — state
+// COMMITTED, the commit timestamp and, when any UPDATE carried
+// [FlagPurgeAction], txFlags HAS_PURGE_WORK — and logs it as the COMMIT record
+// (format §14.5), whose main data carries commitTS, the TXHDR pointer and the
+// commit path's count-store deltas. It returns the record's LSN; the commit
+// path then makes it durable (SyncGroup) and publishes the commit in the
+// commit-status table (format §15.4). The caller holds no latch. After
+// LogCommit the transaction appends nothing more.
+//
+// It fails with [ErrInvalidRecord] for a commit timestamp outside
+// [1, mvcc.TxIDBase) or deltas that do not fit a frame, [ErrTxState] while a
+// record is prepared or after commit, a *[CorruptError] when the TXHDR is not
+// this transaction's ACTIVE TXHDR, ctx's error, and the store's fail-stop error
+// (a WAL failure after the TXHDR page changed fail-stops it).
+func (tx *Tx) LogCommit(ctx context.Context, commitTS uint64, deltas []wal.CountDelta) (int64, error) {
+	if err := tx.canPrepare(); err != nil {
+		return 0, err
+	}
+	if commitTS == 0 || commitTS >= mvcc.TxIDBase {
+		return 0, fmt.Errorf("%w: commit timestamp %d", ErrInvalidRecord, commitTS)
+	}
+	var flags uint8
+	if tx.purgeWork {
+		flags = TxFlagHasPurgeWork
+	}
+	main, err := wal.AppendCommitMain(tx.main[:0], wal.CommitMain{Deltas: deltas, CommitTS: commitTS, TxHdrPtr: uint64(tx.txHdr)})
+	if err != nil {
+		return 0, err
+	}
+	tx.main = main
+	lsn, err := tx.logTxHdrState(ctx, wal.RecCommit, TxCommitted, commitTS, flags)
+	if err != nil {
+		return 0, err
+	}
+	tx.committed = true
+	tx.s.commits.Add(1)
+	return lsn, nil
+}
+
+// logTxHdrState sets the state, commit timestamp and txFlags of the
+// transaction's ACTIVE TXHDR under its page's exclusive latch and logs the
+// change as one record of type typ with main data tx.main. COMMIT uses it now;
+// the END of a rollback (task 3427) uses it with TxRolledBack.
+func (tx *Tx) logTxHdrState(ctx context.Context, typ wal.RecordType, state TxState, commitTS uint64, flags uint8) (int64, error) {
+	s := tx.s
+	off := int(tx.txHdr.Offset())
+	ops := &tx.ops[0]
+	ops.Reset()
+	var tb [8]byte
+	binary.LittleEndian.PutUint64(tb[:], commitTS)
+	ops.Put(uint16(off+16), tb[:]) //nolint:gosec // G115: off < PageSize - 48.
+	sb := [2]byte{byte(state), flags}
+	ops.Put(uint16(off+32), sb[:]) //nolint:gosec // G115: off < PageSize - 48.
+	ob, err := ops.Bytes()
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.takeCredits(ctx, int64(len(tx.main))); err != nil {
+		return 0, err
+	}
+	defer tx.dropCredits()
+	f, err := s.latchX(ctx, tx.txHdr.Page())
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.checkActiveTxHdr(f, off); err != nil {
+		s.frames.ExclusiveRelease(f)
+		return 0, s.fail(err)
+	}
+	words := s.arena.Words(f)
+	base := off / 8
+	tx.changes = append(tx.changes[:0], pagecache.PageChange{Ops: ob, Frame: f})
+	s.logger.BeginChange(f)
+	atomic.StoreUint64(&words[base+2], commitTS)
+	atomic.StoreUint64(&words[base+4], uint64(state)|uint64(flags)<<8)
+	lsn, err := tx.logRecord(&tx.credits, typ)
+	s.frames.ExclusiveRelease(f)
+	if err != nil {
+		return 0, s.fail(fmt.Errorf("log TXHDR state %d of %#x: %w", state, tx.txid, err))
+	}
+	return lsn, nil
+}
+
+// checkActiveTxHdr verifies, under the exclusive latch of frame f, that the
+// record at off of the TXHDR page is this transaction's ACTIVE TXHDR.
+func (tx *Tx) checkActiveTxHdr(f uint32, off int) error {
+	s := tx.s
+	var hdr [8]uint64
+	s.arena.CopyWords(f, 0, hdr[:])
+	pi := DecodePageInfo(&hdr)
+	if err := pi.Validate(tx.txHdr.Page()); err != nil {
+		return err
+	}
+	if pi.Stream != uint32(tx.stream) || off+TxHdrBytes > int(pi.Header.Lower) {
+		return corruptPtr(tx.txHdr, "TXHDR pointer outside its stream's appended bytes")
+	}
+	var w [TxHdrBytes / 8]uint64
+	s.arena.CopyWords(f, off/8, w[:])
+	if w[0] != frameWord(KindTxHdr, 0, TxHdrBytes) || w[1] != tx.txid || w[2] != 0 ||
+		w[4] != uint64(TxActive) || w[5] != TxHdrBytes {
+		return corruptPtr(tx.txHdr, "TXHDR is not the transaction's active header")
+	}
+	return nil
+}
+
+// Release ends the transaction's hold on its undo stream, after its commit was
+// published or its rollback ended; the caller then gives the stream up in the
+// commit-status table (mvcc.CommitStatus.Release / Abort), so the next owner
+// finds it free here. A prepared record is cancelled and the tail pin dropped.
+// The Tx must not be used afterwards. Release is idempotent.
+func (tx *Tx) Release() {
+	s := tx.s
+	if s == nil {
+		return
+	}
+	if tx.pend.applied {
+		// An applied record that the caller never finished: its WAL record
+		// is unknown, so the store fail-stops.
+		_ = tx.Finish(fmt.Errorf("undo record of %#x released unfinished", tx.txid)) // the store's fail-stop error is reported by every later call
+	}
+	tx.Cancel()
+	tx.unpin()
+	tx.dropCredits()
+	tx.st.owner.CompareAndSwap(tx.txid, 0)
+	clear(tx.changes)
+	tx.changes = tx.changes[:0]
+	tx.prec = pagecache.PageRecord{}
+	tx.s, tx.st = nil, nil
+	tx.txid, tx.txHdr, tx.last, tx.bytes, tx.reserved = 0, 0, 0, 0, 0
+	tx.stream, tx.purgeWork, tx.committed = 0, false, false
+	s.txPool.Put(tx)
+}
+
+// logRecord logs tx.changes with main data tx.main as one record of type typ,
+// drawing WAL buffer space from c.
+func (tx *Tx) logRecord(c *wal.Credits, typ wal.RecordType) (int64, error) {
+	tx.prec = pagecache.PageRecord{Main: tx.main, Changes: tx.changes, TxID: tx.txid, Type: typ}
+	lsn, err := tx.s.logger.LogWith(c, &tx.log, &tx.prec)
+	clear(tx.changes)
+	return lsn, err
+}
+
+// ownRecordCredits is the WAL space the Tx takes before latching for one of
+// its own records (TX_BEGIN, UNDO_PAGE_INIT, COMMIT): a frame of at most
+// wal.MaxWriteRecordBytes — UNDO_PAGE_INIT carries at most three page images
+// plus an INIT — and its frame header.
+const ownRecordCredits = wal.MaxWriteRecordBytes + wal.HeaderSizeV2
+
+// takeCredits fills tx.credits for one own record, holding no latch
+// (format §15.1, 3390 C8). extra is added for a record larger than
+// ownRecordCredits (a COMMIT with many count deltas).
+func (tx *Tx) takeCredits(ctx context.Context, extra int64) error {
+	need := ownRecordCredits + extra - tx.credits.Bytes()
+	if need <= 0 {
+		return nil
+	}
+	return tx.s.wal.AcquireCredits(ctx, &tx.credits, need)
+}
+
+// dropCredits returns the credits left after an own record.
+func (tx *Tx) dropCredits() { tx.s.wal.ReleaseCredits(&tx.credits) }
+
+// applyAppend stores the record rec at off of the undo page in frame f (held
+// exclusively) and advances its lower and itemCount — exactly what the APPEND
+// op redoes — and, when first, sets firstTxHdrOff to off. Every word is stored
+// atomically, because optimistic readers may be copying the frame (§1.3).
+func (s *Store) applyAppend(f uint32, off uint16, rec []byte, first bool) {
+	words := s.arena.Words(f)
+	base := int(off) / 8
+	for i := range len(rec) / 8 {
+		atomic.StoreUint64(&words[base+i], binary.LittleEndian.Uint64(rec[8*i:]))
+	}
+	w3 := atomic.LoadUint64(&words[3])
+	items := (w3 >> 32) & 0xFFFF
+	lower := uint64(int(off) + len(rec)) //nolint:gosec // G115: within the page.
+	atomic.StoreUint64(&words[3], lower|uint64(pagefile.PageSize)<<16|(items+1)<<32)
+	if first {
+		w7 := atomic.LoadUint64(&words[7])
+		atomic.StoreUint64(&words[7], w7&^(uint64(0xFFFF)<<32)|uint64(off)<<32)
+	}
+}
+
+// latchSet is the set of frames an UNDO_PAGE_INIT holds exclusively, released
+// in reverse acquisition order.
+type latchSet struct {
+	s      *Store
+	frames [4]uint32
+	n      int
+}
+
+func (l *latchSet) add(f uint32) { l.frames[l.n] = f; l.n++ }
+
+func (l *latchSet) releaseAll() {
+	for l.n > 0 {
+		l.n--
+		l.s.frames.ExclusiveRelease(l.frames[l.n])
+	}
+}
+
+// loadWords returns words [first, first+4) of frame f with atomic loads.
+func (s *Store) loadWords(f uint32, first int) [4]uint64 {
+	var w [4]uint64
+	s.arena.CopyWords(f, first, w[:])
+	return w
+}
+
+// linkPage is the apply function of the allocation of a new tail page al: in
+// one UNDO_PAGE_INIT record (format §14.5) it initialises the new page,
+// links it after the old tail (nextPage), points the stream's directory entry
+// at it, and marks it ALLOCATED in the space map.
+//
+// Latch sequence: the new page first, through pagecache.Pager.NewPage — it is
+// unreachable by any other goroutine until this record publishes it, so it
+// cannot take part in a latch cycle, and the wait for its frame happens before
+// any other latch is held; then the old tail (own undo page); then the
+// directory and space-map pages in ascending page id (format §15.1). The
+// shared pages are faulted before any latch is taken.
+func (tx *Tx) linkPage(ctx context.Context, al pagefile.Allocation) error {
+	s, st := tx.s, tx.st
+	dirPage, dirOff := DirLocation(int(tx.stream))
+	if al.Kind != pagefile.FileKindUndo || al.Page == dirPage || al.MapPage == dirPage {
+		return s.fail(corruptPage(al.Page, "allocator returned an unusable undo page"))
+	}
+	hasTail := st.tailPage != 0
+	if _, err := s.pager.Fault(ctx, pagefile.FileKindUndo, dirPage); err != nil {
+		return err
+	}
+	if _, err := s.pager.Fault(ctx, pagefile.FileKindUndo, al.MapPage); err != nil {
+		return err
+	}
+	if hasTail {
+		if _, err := s.pager.Fault(ctx, pagefile.FileKindUndo, st.tailPage); err != nil {
+			return err
+		}
+	}
+
+	if err := tx.takeCredits(ctx, 0); err != nil {
+		return err
+	}
+	defer tx.dropCredits()
+	ls := latchSet{s: s}
+	nf, err := s.pager.NewPage(ctx, pagefile.FileKindUndo, al.Page)
+	if err != nil {
+		return err
+	}
+	ls.add(nf)
+	var tf uint32
+	if hasTail {
+		if tf, err = s.latchX(ctx, st.tailPage); err != nil {
+			ls.releaseAll()
+			return err
+		}
+		ls.add(tf)
+		if err := tx.checkTail(tf); err != nil {
+			ls.releaseAll()
+			return s.fail(err)
+		}
+	}
+	lo, hi := dirPage, al.MapPage
+	if hi < lo {
+		lo, hi = hi, lo
+	}
+	f1, err := s.latchX(ctx, lo)
+	if err != nil {
+		ls.releaseAll()
+		return err
+	}
+	ls.add(f1)
+	f2, err := s.latchX(ctx, hi)
+	if err != nil {
+		ls.releaseAll()
+		return err
+	}
+	ls.add(f2)
+	df, mf := f1, f2
+	if lo != dirPage {
+		df, mf = f2, f1
+	}
+
+	// Validate the shared pages under their latches.
+	dirHdr := s.loadWords(df, 0)
+	dirZero := dirHdr == [4]uint64{}
+	if !dirZero {
+		h := pagefile.HeaderFromWords(dirHdr)
+		if h.Type != pagefile.PageTypeUndoDirectory || h.Owner != dirPage-DirFirstPage {
+			ls.releaseAll()
+			return s.fail(corruptPage(dirPage, "undo directory page has a wrong type or owner"))
+		}
+	}
+	entryWords := s.loadWords(df, dirOff/8)
+	e, err := DecodeDirEntry(entryWords, dirPage)
+	if err == nil && e.TailPage != st.tailPage {
+		err = corruptPage(dirPage, "directory tail disagrees with the stream state")
+	}
+	if err == nil && dirZero && entryWords != ([4]uint64{}) {
+		err = corruptPage(dirPage, "directory entry set on a page without a header")
+	}
+	if err != nil {
+		ls.releaseAll()
+		return s.fail(err)
+	}
+	mapHdr := s.loadWords(mf, 0)
+	mapZero := mapHdr == [4]uint64{}
+	if !mapZero {
+		h := pagefile.HeaderFromWords(mapHdr)
+		if h.Type != pagefile.PageTypeSpaceMap || h.Owner != al.Group {
+			ls.releaseAll()
+			return s.fail(corruptPage(al.MapPage, "space-map page has a wrong type or owner"))
+		}
+	}
+	mword, shift, ok := pagefile.SpaceMapField(al.PageInGroup)
+	if !ok {
+		ls.releaseAll()
+		return s.fail(corruptPage(al.MapPage, "space-map field out of range"))
+	}
+	mapWords := s.arena.Words(mf)
+	cur := atomic.LoadUint64(&mapWords[mword])
+	if pagefile.SpaceCodeAt(cur, shift) != pagefile.SpaceFree {
+		ls.releaseAll()
+		return s.fail(corruptPage(al.MapPage, "allocated undo page is not FREE in the space map"))
+	}
+
+	// New values.
+	seq, prev := uint64(1), uint64(0)
+	if hasTail {
+		seq, prev = st.tailSeq+1, st.tailPage
+	}
+	head, headSeq := e.Head, e.HeadPageSeq
+	if !hasTail {
+		head, headSeq = MakePtr(al.Page, PageHeaderBytes), seq
+	}
+	nw := pageWords(uint32(tx.stream), seq, prev)
+
+	// Op streams, one per block, in the §14.5 block order.
+	var hb [32]byte
+	for i := range 4 {
+		binary.LittleEndian.PutUint64(hb[8*i:], nw[4+i])
+	}
+	opsNew, opsTail, opsDir, opsMap := &tx.ops[0], &tx.ops[1], &tx.ops[2], &tx.ops[3]
+	opsNew.Reset()
+	opsNew.Init(uint8(pagefile.PageTypeUndo), uint64(tx.stream), hb[:])
+	opsNew.Hdr(PageHeaderBytes, pagefile.PageSize, 0)
+	opsTail.Reset()
+	if hasTail {
+		var nb [8]byte
+		binary.LittleEndian.PutUint64(nb[:], al.Page)
+		opsTail.Put(offNextPage, nb[:])
+	}
+	opsDir.Reset()
+	var eb [24]byte
+	binary.LittleEndian.PutUint64(eb[0:], uint64(head))
+	binary.LittleEndian.PutUint64(eb[8:], al.Page)
+	binary.LittleEndian.PutUint64(eb[16:], headSeq)
+	opsDir.Put(uint16(dirOff), eb[:]) //nolint:gosec // G115: dirOff < PageSize.
+	opsMap.Reset()
+	opsMap.MapSet(al.PageInGroup, uint8(pagefile.SpaceAllocated))
+	tx.changes = tx.changes[:0]
+	for i, o := range [4]*wal.OpBuffer{opsNew, opsTail, opsDir, opsMap} {
+		if i == 1 && !hasTail {
+			continue
+		}
+		ob, err := o.Bytes()
+		if err != nil {
+			ls.releaseAll()
+			return err
+		}
+		frame := [4]uint32{nf, tf, df, mf}[i]
+		tx.changes = append(tx.changes, pagecache.PageChange{Ops: ob, Frame: frame, WillInit: i == 0})
+	}
+	tx.main = wal.AppendUndoPageInitMain(tx.main[:0], tx.stream)
+
+	// Apply and log.
+	for i := range tx.changes {
+		s.logger.BeginChange(tx.changes[i].Frame)
+	}
+	newWords := s.arena.Words(nf)
+	for i := 1; i < len(nw); i++ {
+		atomic.StoreUint64(&newWords[i], nw[i])
+	}
+	if hasTail {
+		atomic.StoreUint64(&s.arena.Words(tf)[offNextPage/8], al.Page)
+	}
+	dirWords := s.arena.Words(df)
+	if dirZero {
+		h := dirHeaderWords(dirPage)
+		for i := 1; i < len(h); i++ {
+			atomic.StoreUint64(&dirWords[i], h[i])
+		}
+	}
+	atomic.StoreUint64(&dirWords[dirOff/8], uint64(head))
+	atomic.StoreUint64(&dirWords[dirOff/8+1], al.Page)
+	atomic.StoreUint64(&dirWords[dirOff/8+2], headSeq)
+	if mapZero {
+		h := pagefile.SpaceMapHeader(al.Group).Words()
+		for i := 1; i < len(h); i++ {
+			atomic.StoreUint64(&mapWords[i], h[i])
+		}
+	}
+	atomic.StoreUint64(&mapWords[mword], pagefile.WithSpaceCode(cur, shift, pagefile.SpaceAllocated))
+	_, err = tx.logRecord(&tx.credits, wal.RecUndoPageInit)
+	ls.releaseAll()
+	if err != nil {
+		return s.fail(fmt.Errorf("log UNDO_PAGE_INIT of stream %d: %w", tx.stream, err))
+	}
+	tx.unpin()
+	st.tailPage, st.tailSeq, st.lower, st.hasTxHdr = al.Page, seq, PageHeaderBytes, false
+	s.pagesInit.Add(1)
+	return nil
+}
+
+// loadStream loads the state of stream si from its directory entry and tail
+// page, and finds its newest TXHDR by walking back from the tail to the first
+// page holding a TXHDR (bounded by the pages between the stream's head and
+// tail). It runs once per stream per process, when a transaction first
+// acquires the stream; the caller holds no latch.
+func (s *Store) loadStream(ctx context.Context, st *stream, si int) error {
+	img, ok := s.pagePool.Get().(*[pagefile.PageSize / 8]uint64)
+	if !ok {
+		img = new([pagefile.PageSize / 8]uint64)
+	}
+	defer s.pagePool.Put(img)
+
+	dirPage, dirOff := DirLocation(si)
+	if err := s.pager.ReadPage(ctx, pagefile.FileKindUndo, dirPage, img); err != nil {
+		return err
+	}
+	hw := [4]uint64{img[0], img[1], img[2], img[3]}
+	ew := [4]uint64{img[dirOff/8], img[dirOff/8+1], img[dirOff/8+2], img[dirOff/8+3]}
+	if hw == ([4]uint64{}) {
+		if ew != ([4]uint64{}) {
+			return s.fail(corruptPage(dirPage, "directory entry set on a page without a header"))
+		}
+	} else if h := pagefile.HeaderFromWords(hw); h.Type != pagefile.PageTypeUndoDirectory || h.Owner != dirPage-DirFirstPage {
+		return s.fail(corruptPage(dirPage, "undo directory page has a wrong type or owner"))
+	}
+	e, err := DecodeDirEntry(ew, dirPage)
+	if err != nil {
+		return s.fail(err)
+	}
+	if e.TailPage == 0 {
+		st.tailPage, st.tailSeq, st.lower, st.hasTxHdr, st.lastTxHdr = 0, 0, 0, false, 0
+		st.loaded = true
+		return nil
+	}
+	if err := s.checkPage(e.TailPage); err != nil {
+		return s.fail(err)
+	}
+	if err := s.checkPtr(e.Head); err != nil {
+		return s.fail(err)
+	}
+	if err := s.pager.ReadPage(ctx, pagefile.FileKindUndo, e.TailPage, img); err != nil {
+		return err
+	}
+	pi, err := pageOf(img, e.TailPage, si)
+	if err != nil {
+		return s.fail(err)
+	}
+	if pi.Next != 0 || pi.Seq < e.HeadPageSeq {
+		return s.fail(corruptPage(e.TailPage, "directory tail page is not the stream's tail"))
+	}
+	st.tailPage, st.tailSeq, st.lower, st.hasTxHdr = e.TailPage, pi.Seq, pi.Header.Lower, pi.FirstTxHdrOff != 0
+
+	page := e.TailPage
+	for steps := uint64(0); ; steps++ {
+		if steps > s.alloc.Extent() {
+			return s.fail(corruptPage(page, "undo page chain does not terminate"))
+		}
+		if pi.FirstTxHdrOff != 0 {
+			last, err := lastTxHdrIn(img, page, &pi)
+			if err != nil {
+				return s.fail(err)
+			}
+			st.lastTxHdr = last
+			break
+		}
+		if pi.Seq <= e.HeadPageSeq || pi.Prev == 0 {
+			st.lastTxHdr = 0
+			break
+		}
+		prev := pi.Prev
+		if err := s.checkPage(prev); err != nil {
+			return s.fail(err)
+		}
+		if err := s.pager.ReadPage(ctx, pagefile.FileKindUndo, prev, img); err != nil {
+			return err
+		}
+		pp, err := pageOf(img, prev, si)
+		if err != nil {
+			return s.fail(err)
+		}
+		if pp.Next != page || pp.Seq+1 != pi.Seq {
+			return s.fail(corruptPage(prev, "undo page chain is inconsistent"))
+		}
+		page, pi = prev, pp
+	}
+	st.loaded = true
+	return nil
+}
+
+// pageOf decodes and validates the undo page image img of page, which must
+// belong to stream si.
+func pageOf(img *[pagefile.PageSize / 8]uint64, page uint64, si int) (PageInfo, error) {
+	hdr := [8]uint64(img[:8])
+	pi, err := pageInfo(&hdr, page)
+	if err != nil {
+		return PageInfo{}, err
+	}
+	if int(pi.Stream) != si {
+		return PageInfo{}, corruptPage(page, "undo page belongs to another stream")
+	}
+	return pi, nil
+}
+
+// lastTxHdrIn returns the newest TXHDR of the undo page image img, walking its
+// records forward from firstTxHdrOff. Every record frame is checked.
+func lastTxHdrIn(img *[pagefile.PageSize / 8]uint64, page uint64, pi *PageInfo) (Ptr, error) {
+	off, lower := int(pi.FirstTxHdrOff), int(pi.Header.Lower)
+	if Kind(img[off/8]) != KindTxHdr { //nolint:gosec // G115: kind byte extraction by design.
+		return 0, corruptPage(page, "first TXHDR offset does not name a TXHDR")
+	}
+	last := off
+	for i := 0; off < lower; i++ {
+		if i >= maxRecordsPerPage {
+			return 0, corruptPage(page, "undo page holds more records than fit")
+		}
+		w := img[off/8]
+		n := int(w >> 32)
+		if (w>>16)&0xFFFF != 0 || n < FrameBytes || n%8 != 0 || n > lower-off || img[(off+n)/8-1] != uint64(n) {
+			return 0, corruptPage(page, "undo record frame out of range")
+		}
+		if Kind(w) == KindTxHdr { //nolint:gosec // G115: kind byte extraction by design.
+			last = off
+		}
+		off += n
+	}
+	return MakePtr(page, uint16(last)), nil //nolint:gosec // G115: last < PageSize.
+}
