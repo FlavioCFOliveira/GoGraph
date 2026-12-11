@@ -1,7 +1,10 @@
 package wal
 
 import (
+	"context"
 	"errors"
+	"fmt"
+	"math"
 
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
@@ -14,12 +17,12 @@ import (
 // (FPI): the first record that changes a page after the recovery start carries
 // the whole page, so redo never applies a delta to a torn page. The writer owns
 // the one value that decides which records need an image — the FPI horizon, P0
-// of the latest begun checkpoint — and moves it only under its append lock, so
-// a decision re-checked under that lock is atomic with respect to a checkpoint
-// (PostgreSQL REL_18_7: RedoRecPtr is set at checkpoint start under the
-// insertion locks, xlog.c; XLogInsertRecord re-checks it and asks the caller to
-// re-assemble when a page now needs a backup, xlog.c:840-857; the test itself is
-// needs_backup = page_lsn <= RedoRecPtr, xloginsert.c:604-625).
+// of the latest begun checkpoint — and moves it only under its reservation
+// lock, so a decision re-checked at the reservation is atomic with respect to a
+// checkpoint (PostgreSQL REL_18_7: RedoRecPtr is set at checkpoint start under
+// the insertion locks, xlog.c; XLogInsertRecord re-checks it and asks the
+// caller to re-assemble when a page now needs a backup, xlog.c:840-857; the
+// test itself is needs_backup = page_lsn <= RedoRecPtr, xloginsert.c:604-625).
 //
 // The horizon and the recovery start are the same value: [Writer.BeginCheckpoint]
 // returns P0 and sets the horizon to it before the checkpoint flushes any page,
@@ -53,7 +56,7 @@ func NeedsImage(pageLSN uint64, horizon int64) bool {
 //
 // It is one atomic load and takes no lock, so a writer may read it under a page
 // latch to take the provisional image decision; the decision is final only
-// when [Writer.AppendRecordFPI] re-checks it under the append lock. Safe for
+// when [Writer.AppendRecordFPI] re-checks it at the reservation. Safe for
 // concurrent use.
 func (w *Writer) FPIHorizon() int64 { return w.fpiHorizon.Load() }
 
@@ -69,7 +72,7 @@ func (w *Writer) FPIHorizon() int64 { return w.fpiHorizon.Load() }
 func (w *Writer) InsertPos() int64 { return w.insertPos.Load() }
 
 // BeginCheckpoint starts a fuzzy checkpoint of a [PagedVersion] writer (storage
-// format §15.3 step 1): under the append lock it reads the insert position P0,
+// format §15.3 step 1): under the reservation lock it reads the insert position P0,
 // sets the FPI horizon to P0 and returns P0. Every record appended after the
 // call is decided against the new horizon, so a page changed after P0 is logged
 // with an image on its first change, before the checkpoint flushes anything.
@@ -83,78 +86,116 @@ func (w *Writer) InsertPos() int64 { return w.insertPos.Load() }
 // [ErrWriterClosed] after Close, and the sticky error of a poisoned writer.
 // Safe for concurrent use.
 func (w *Writer) BeginCheckpoint() (int64, error) {
-	if w.frameVersion != PagedVersion {
+	p := w.pl
+	if p == nil {
 		return 0, ErrNotPaged
 	}
 	if w.closed.Load() {
 		return 0, ErrWriterClosed
 	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if w.syncErr != nil {
-		return 0, w.syncErr
-	}
-	p0 := w.appendedPos
-	w.fpiHorizon.Store(p0)
-	return p0, nil
+	return p.beginCheckpoint()
 }
 
 // AppendRecordFPI appends one v5 record whose full-page-image decisions depend
 // on the FPI horizon, and returns its LSN (the position immediately after its
-// frame, storage format §14.1).
+// frame, storage format §14.1). It is [Writer.AppendRecordFPIWith] without
+// pre-acquired credits: it takes the record's WAL buffer space at the call, and
+// may therefore wait for the log to be written while the caller holds its page
+// latches. A page writer should take credits before latching and use
+// AppendRecordFPIWith (storage format §15.1).
+func (w *Writer) AppendRecordFPI(build func(horizon int64) ([]byte, error)) (int64, error) {
+	return w.AppendRecordFPIWith(nil, build)
+}
+
+// AppendRecordFPIWith appends one v5 record whose full-page-image decisions
+// depend on the FPI horizon, and returns its LSN (the position immediately after
+// its frame, storage format §14.1).
 //
 // build assembles the record for a given horizon — each block that is not
 // WILL_INIT carries an image iff [NeedsImage](its page LSN, horizon) — and
-// returns the encoded record ([EncodeRecord]). AppendRecordFPI calls it first
-// with the current horizon, outside the append lock; then, under the lock, if a
-// checkpoint has moved the horizon since, it calls build again with the new
-// value before appending, so the record that is appended was decided against
-// the horizon in force at its reservation (PostgreSQL re-assembles the same
-// way, xlog.c:840-857). The re-assembly happens at most once per call and only
-// when a checkpoint began in between.
+// returns the encoded record ([EncodeRecord]). AppendRecordFPIWith calls it
+// with the current horizon, outside every writer lock, and reserves the
+// record's position; the reservation re-checks the horizon in the critical
+// section that also moves it ([Writer.BeginCheckpoint]), and when a checkpoint
+// has moved it since, nothing is reserved and build runs again with the new
+// horizon. The record that is appended was therefore decided against the
+// horizon in force at its reservation (PostgreSQL re-assembles the same way,
+// xlog.c:840-857). A re-assembly happens only when a checkpoint begins in
+// between.
 //
-// The caller holds the exclusive latch of every page the record changes for the
-// whole call, has already applied the change to those pages (an image is the
-// page after the change), and stores the returned LSN as their page LSN before
-// it releases the latches. build may run under the writer's append lock: it
-// must not call any method of this Writer, must not block, and must return a
-// slice that stays unmodified until AppendRecordFPI returns. Its error is
-// returned unchanged and nothing is appended.
+// The record's WAL buffer space comes from c first (nil: none), then from the
+// writer's free pool; while c covers the frame, the append never waits (3390
+// C6, C8). The caller holds the exclusive latch of every page the record
+// changes for the whole call, has already applied the change to those pages (an
+// image is the page after the change), and stores the returned LSN as their
+// page LSN before it releases the latches. build must not call any method of
+// this Writer, must not block, and must return a slice that stays unmodified
+// until AppendRecordFPIWith returns. Its error is returned unchanged and
+// nothing is appended. The frame is copied into the WAL buffer before the call
+// returns; it is durable once [Writer.SyncGroup] or [Writer.EnsureDurable]
+// covers the returned LSN.
 //
 // A failure after the pages were changed is fail-stop for the caller: the
 // change is in memory but not in the log, so the pages must not be written back
-// (the writer's own append failures poison it, see [Writer.AppendRun]).
+// (the writer's own write failures poison it, see [Writer]).
 //
 // It returns [ErrNotPaged] on a writer that is not a [PagedVersion] writer.
-// Safe for concurrent use.
-func (w *Writer) AppendRecordFPI(build func(horizon int64) ([]byte, error)) (int64, error) {
-	if w.frameVersion != PagedVersion {
+// Safe for concurrent use with distinct c.
+func (w *Writer) AppendRecordFPIWith(c *Credits, build func(horizon int64) ([]byte, error)) (int64, error) {
+	p := w.pl
+	if p == nil {
 		metrics.IncCounter("store.wal.AppendRecordFPI.errors", 1)
 		return 0, ErrNotPaged
 	}
-	h := w.fpiHorizon.Load()
-	rec, err := build(h)
-	if err != nil {
-		return 0, err
-	}
-	var lsn int64
-	_, err = w.AppendRecordRun(func(emit func([]byte) (int64, error)) error {
-		// The horizon moves only under w.mu, which AppendRecordRun holds for
-		// the whole of this function: the value read here is the one in force
-		// at the reservation.
-		if cur := w.fpiHorizon.Load(); cur != h {
-			metrics.IncCounter("store.wal.AppendRecordFPI.reassembled", 1)
-			var berr error
-			if rec, berr = build(cur); berr != nil {
-				return berr
-			}
+	for {
+		h := w.fpiHorizon.Load()
+		rec, err := build(h)
+		if err != nil {
+			return 0, err
 		}
-		var eerr error
-		lsn, eerr = emit(rec)
-		return eerr
-	})
-	if err != nil {
-		return 0, err
+		lsn, ok, err := p.appendFrame(context.Background(), c, rec, true, h)
+		if err != nil {
+			return 0, err
+		}
+		if ok {
+			return lsn, nil
+		}
+		metrics.IncCounter("store.wal.AppendRecordFPI.reassembled", 1)
 	}
-	return lsn, nil
+}
+
+// DurablePos returns the log position covered by the last successful fsync,
+// as of some moment during the call. It is one atomic load and takes no lock;
+// it never decreases. Safe for concurrent use.
+func (w *Writer) DurablePos() int64 { return w.durableAt.Load() }
+
+// EnsureDurable returns once the log is durable at least up to lsn, a page LSN
+// (the end position of the last record applied to the page, storage format
+// §14.1): it is the WAL-before-data gate of page write-back (§15.1, task 3411;
+// PostgreSQL REL_18_7 FlushBuffer calls XLogFlush(page LSN) before the write,
+// bufmgr.c:4307-4371). It satisfies the page cache's WALGate.
+//
+// When the durable position already covers lsn it returns nil after one
+// atomic load, without any lock — the common case for a page whose last change
+// is older than the latest group commit. Otherwise it is [Writer.SyncGroup] of
+// lsn: it is not context-aware for the same reason, and on a poisoned writer it
+// returns the sticky error, on which the caller fail-stops. A page LSN of 0 (a
+// page never changed by a record) is always durable. An lsn beyond every
+// appended frame returns an error wrapping [ErrLSNBeyondLog] (or the sticky
+// error of a poisoned writer). Safe for concurrent use.
+func (w *Writer) EnsureDurable(lsn uint64) error {
+	if lsn > math.MaxInt64 {
+		return fmt.Errorf("%w: %d", ErrLSNBeyondLog, lsn)
+	}
+	target := int64(lsn)
+	if target <= w.durableAt.Load() {
+		return nil
+	}
+	if end := w.insertPos.Load(); target > end {
+		if err := w.Poisoned(); err != nil {
+			return err
+		}
+		return fmt.Errorf("%w: %d > %d", ErrLSNBeyondLog, target, end)
+	}
+	return w.SyncGroup(target)
 }

@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
+
+	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 )
 
 // WAL v5 record codec (docs/storage-format-v1.md §14). A v5 frame
@@ -23,8 +25,9 @@ import (
 const (
 	// PageSize is the page size of the paged engine's data files, in bytes
 	// (storage format §2.1, compile-time). A full-page image is PageSize bytes
-	// minus its elided hole. Every paged-engine package must use this value.
-	PageSize = 16384
+	// minus its elided hole. It is pagefile.PageSize, so the WAL and the data
+	// files can never disagree on it (task 3411).
+	PageSize = pagefile.PageSize
 	// RecordHeaderBytes is the size of a v5 record header.
 	RecordHeaderBytes = 16
 	// BlockRefBytes is the size of one block reference.

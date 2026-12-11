@@ -24,9 +24,10 @@ const minPageSize = 512
 // Arena has no lock. Its methods may be called from any number of goroutines,
 // but the bytes of a frame are read and written only under the latch protocol
 // of [FrameTable]: plain byte access ([Arena.Frame]) only while holding the
-// frame's exclusive latch and while no optimistic reader can be inside the
-// frame (frame state FILLING or FREE, see [Arena.Frame]); every other access
-// goes through the atomic word helpers. [Arena.ReleaseFrames] and
+// frame's exclusive latch — writes only while no optimistic reader can be
+// inside the frame (frame state FILLING or FREE), reads also in a BOUND frame
+// (see [Arena.Frame]); every other access goes through the atomic word
+// helpers. [Arena.ReleaseFrames] and
 // [Arena.Close] must not run concurrently with any access to the frames they
 // affect.
 type Arena struct {
@@ -108,11 +109,15 @@ func (a *Arena) Bytes() int64 { return int64(a.numFrames) * int64(a.pageSize) }
 // Frame returns frame i as a byte slice of exactly PageSize bytes, capacity
 // capped so it cannot reach the next frame. i must be below NumFrames.
 //
-// Plain byte access is permitted only to a goroutine that holds the frame's
+// Plain byte writes are permitted only to a goroutine that holds the frame's
 // exclusive latch while the frame state is FILLING or FREE (no optimistic reader
 // can be inside it, because [FrameTable.OptimisticBegin] rejects both states).
-// For a BOUND frame, writers store every word an optimistic reader may read with
-// [Arena.StoreWords] (§1.3), and readers copy with [Arena.CopyWords].
+// Plain byte reads are permitted in those states and also to the holder of the
+// exclusive latch of a BOUND frame: that holder is the frame's only writer,
+// shared holders are excluded, and optimistic readers only load, so a plain
+// read cannot race ([PageLogger] copies full-page images this way). For a
+// BOUND frame, writers store every word an optimistic reader may read with
+// [Arena.StoreWords] (§1.3), and other readers copy with [Arena.CopyWords].
 func (a *Arena) Frame(i uint32) []byte {
 	off := int(i) * a.pageSize
 	return a.mem[off : off+a.pageSize : off+a.pageSize]

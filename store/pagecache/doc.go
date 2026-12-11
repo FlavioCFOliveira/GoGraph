@@ -17,13 +17,19 @@
 //   - the page table ([PageTable]): page number to frame index, per data file;
 //   - page I/O ([Pager]): faults with de-duplicated, verified reads, zeroed
 //     new pages, write-back of dirty frames, data-file fsync, and the
-//     admission limiter that bounds concurrent data-file reads and writes.
+//     admission limiter that bounds concurrent data-file reads and writes;
+//   - the WAL-before-data rule of write-back: [Pager.WriteBack] forces the WAL
+//     up to the page LSN of its copy through [WALGate] before the page write
+//     (storage format §15.1, task 3411); the paged *wal.Writer is the gate;
+//   - logging page changes ([PageLogger], fpi.go): dirtying with recLSN,
+//     full-page-image decisions against the WAL's FPI horizon, and page-LSN
+//     stamping (task 3412).
 //
-// pagecache does not own the page format (package store/pagefile), the WAL,
-// or the decision of which page a caller reads. The Pager reaches the WAL only
-// through [WALGate] and obtains free frames only through [FrameSource]; CLOCK
-// eviction, the WAL-before-data gate and full-page images are later sprint
-// 382 tasks (3402, 3411, 3412) that implement or extend those boundaries.
+// pagecache does not own the page format (package store/pagefile), the WAL
+// (package store/wal: record encoding, reservation, durability), or the
+// decision of which page a caller reads. The Pager reaches the WAL only through
+// [WALGate] and obtains free frames only through [FrameSource], which CLOCK
+// eviction (task 3402) implements.
 //
 // # Layouts
 //

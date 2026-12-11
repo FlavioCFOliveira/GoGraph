@@ -16,12 +16,16 @@ import (
 //  1. calls [PageLogger.BeginChange] on each frame before changing it, which
 //     dirties a clean frame with recLSN = the WAL insert position read now;
 //  2. applies the change to the frames;
-//  3. calls [PageLogger.Log], which decides per page whether the record carries
-//     a full-page image (page LSN ≤ FPI horizon, PostgreSQL needs_backup,
-//     xloginsert.c:604-625, REL_18_7), re-checks that decision under the WAL
-//     append lock, appends the record, and sets every changed page's LSN to the
-//     record's LSN;
+//  3. calls [PageLogger.LogWith] (or [PageLogger.Log]), which decides per page
+//     whether the record carries a full-page image (page LSN ≤ FPI horizon,
+//     PostgreSQL needs_backup, xloginsert.c:604-625, REL_18_7), re-checks that
+//     decision at the WAL reservation, appends the record, and sets every
+//     changed page's LSN to the record's LSN;
 //  4. releases the latches.
+//
+// Before step 1, holding no latch, the writer takes WAL buffer credits with
+// [wal.Writer.AcquireCredits] for the records it is about to log (§15.1), so
+// the append in step 3 never waits.
 //
 // Recovery's use of the images is task 3447's; the checkpoint that moves the
 // horizon is the fuzzy-checkpoint task's ([wal.Writer.BeginCheckpoint]).
@@ -123,20 +127,33 @@ type LogBuffer struct {
 // full-page image of the frame — with the page's free hole [lower, upper)
 // elided — iff that page LSN is at or below the WAL's FPI horizon, and its op
 // stream otherwise (§14.3). The decision is taken with the horizon read now and
-// re-taken under the WAL append lock if a checkpoint moved the horizon in
-// between ([wal.Writer.AppendRecordFPI]), so a page changed after a checkpoint
+// re-taken if a checkpoint moved the horizon before the WAL reservation
+// ([wal.Writer.AppendRecordFPIWith]), so a page changed after a checkpoint
 // began is always logged with an image on its first change.
 //
 // An error leaves every page LSN unchanged and the record unlogged. The changes
 // are then in the frames but not in the log: the caller must treat it as
 // fail-stop and never write those frames back.
+//
+// Log takes the record's WAL buffer space at the call and may wait for the WAL
+// to be written while the caller holds its latches; [PageLogger.LogWith] with
+// credits taken before the latches does not.
 func (l *PageLogger) Log(buf *LogBuffer, r *PageRecord) (int64, error) {
+	return l.LogWith(nil, buf, r)
+}
+
+// LogWith is [PageLogger.Log] with the record's WAL buffer space taken first
+// from c, which the caller filled with [wal.Writer.AcquireCredits] before it
+// latched any page (storage format §15.1, 3390 C6, C8): while c covers the
+// record, the append never waits. A nil c is Log. c is owned by the calling
+// goroutine.
+func (l *PageLogger) LogWith(c *wal.Credits, buf *LogBuffer, r *PageRecord) (int64, error) {
 	for i := range r.Changes {
 		if l.frames.Binding(r.Changes[i].Frame) == Unbound {
 			return 0, fmt.Errorf("%w: frame %d (change %d)", ErrFrameUnbound, r.Changes[i].Frame, i)
 		}
 	}
-	lsn, err := l.log.AppendRecordFPI(func(horizon int64) ([]byte, error) {
+	lsn, err := l.log.AppendRecordFPIWith(c, func(horizon int64) ([]byte, error) {
 		return l.assemble(buf, r, horizon)
 	})
 	if err != nil {

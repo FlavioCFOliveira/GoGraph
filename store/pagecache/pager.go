@@ -9,6 +9,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
+	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
 // FrameSource supplies the FREE frames the fault path fills (sprint 382 task
@@ -26,9 +27,13 @@ type FrameSource interface {
 	ReleaseFree(f uint32)
 }
 
-// WALGate is the WAL-before-data hook of the write-back path (sprint 382 task
-// 3411 implements it over store/wal; PostgreSQL REL_18_7 FlushBuffer calls
-// XLogFlush(page LSN) before the write, bufmgr.c:4307-4371).
+// WALGate is the WAL-before-data hook of the write-back path: a page never
+// reaches its data file before the WAL record covering its page LSN is durable
+// (storage format §15.1, sprint 382 D1a steal policy; PostgreSQL REL_18_7
+// FlushBuffer calls XLogFlush(page LSN) before the write, bufmgr.c:4307-4371).
+// The paged engine's *wal.Writer implements it ([wal.Writer.EnsureDurable],
+// task 3411): a lock-free durable-position check, else a group-committed WAL
+// force.
 //
 // Implementations are safe for concurrent use by any number of goroutines.
 type WALGate interface {
@@ -554,4 +559,7 @@ func (p *Pager) ReadPage(ctx context.Context, k pagefile.FileKind, page uint64, 
 	}
 }
 
-var _ pagefile.PageReader = (*Pager)(nil)
+var (
+	_ pagefile.PageReader = (*Pager)(nil)
+	_ WALGate             = (*wal.Writer)(nil)
+)
