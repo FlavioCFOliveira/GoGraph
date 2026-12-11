@@ -1520,14 +1520,60 @@ promptly), because an unbounded `MATCH` otherwise materialises every row under
 the graph's visibility barrier. All three caps trip **inside** the barrier
 during materialisation, before the surplus reaches the caller.
 
+### Statement memory budget
+
+`MemoryBudget`, `MaxStatementMemory` and `MemoryAdmissionWait` bound the memory
+that executing statements retain (rmp #3378): the rows a Sort, Top, Distinct,
+Eager or hash join buffers, the groups and DISTINCT/collect state of an
+aggregation, the lists a pattern comprehension builds, and the rows a result
+materialises while its statement runs. Sizes are heap-oriented estimates, not
+exact heap accounting.
+
+| Option | Zero (default) | Positive | Negative | Refusal |
+|---|---|---|---|---|
+| `MemoryBudget` | Tracks usage; never refuses or waits | Engine-wide bound, in bytes | Tracking off; `MaxStatementMemory` is not enforced either | `ErrMemoryPoolExhausted` |
+| `MaxStatementMemory` | No per-statement bound | Per-statement bound, in bytes | No per-statement bound | `ErrStatementMemoryExceeded` |
+| `MemoryAdmissionWait` | 5 s | Longest admission wait | Fails at once instead of waiting | `ErrMemoryPoolExhausted` |
+
+- **Admission.** A statement whose plan retains memory reserves, before it opens
+  its snapshot or write transaction, the peak the same cached plan reached on its
+  previous execution. It waits in arrival order for at most
+  `MemoryAdmissionWait`, or until its context ends; past 4096 waiters it is
+  refused at once. A plan with no learned peak is admitted at once. `MemoryAdmissionWait` has effect only when `MemoryBudget`
+  is positive.
+- **Exempt statements.** A statement whose plan retains nothing (an index point
+  lookup, a plain projection) is never admitted, accounted or refused. Such a
+  plan becomes accounted on its next executions once one execution returns at
+  least 1024 rows.
+- **Growth never waits.** A statement that grows past what the pool or its
+  per-statement bound can supply during execution fails at once.
+- **Atomicity.** A write that fails with either error is rolled back completely.
+- **`MaxStatementMemory`** is enforced whenever tracking is on, including when
+  `MemoryBudget` is zero.
+- **What the budget does not cover.** It counts the estimated bytes held by the
+  structures listed above; garbage not yet collected and memory held outside
+  those structures are not counted, so it is not a bound on the process heap.
+  The bound is also approximate: each operator, and each worker of a parallel
+  operator, may hold up to 32 KiB unreported plus up to one 8 MiB granted but
+  unused chunk (`internal/memtrack`).
+
+`ErrMemoryPoolExhausted` is transient (the same statement can succeed once others
+release memory); `ErrStatementMemoryExceeded` is deterministic for the same
+statement and data. Both match under `errors.Is`. Their Bolt codes are in
+[docs/bolt.md](bolt.md).
+
 ---
 
 ## Inspecting a query plan
 
-Three questions — what runs, what the planner thought, what it cost — across five
-Go APIs: three that render an indented tree and two that render the same
-information as a fixed-width table. Two of the three questions are also reachable
-from Cypher itself, as the `EXPLAIN` and `PROFILE` statement prefixes; see
+Three questions — what runs, what the planner thought, what it cost — across eight
+Go APIs: five that render an indented tree (`Explain`, `ExplainCtx`,
+`ExplainLogical`, `ExplainLogicalCtx`, `Profile`) and three that render the same
+information as a fixed-width table (`ExplainTable`, `ExplainTableCtx`,
+`ProfileTable`). Each `Ctx` variant is its base method bounded by a context;
+`Profile` and `ProfileTable` take a context already. Two of the three questions
+are also reachable from Cypher itself, as the `EXPLAIN` and `PROFILE` statement
+prefixes; see
 [The `EXPLAIN` and `PROFILE` statement prefixes](#the-explain-and-profile-statement-prefixes)
 below.
 
@@ -1572,6 +1618,11 @@ A **writing** statement renders the logical plan and says so on its first line: 
 write's operators bind to an open transaction, so there is no physical tree to
 walk outside one.
 
+`Engine.ExplainCtx(ctx, query, params)` returns the same rendering and stops
+planning when `ctx` is cancelled or its deadline passes; it then returns no plan
+and an error that matches `ctx.Err()` under `errors.Is`. `Explain` is
+`ExplainCtx` with `context.Background()`.
+
 ### `Engine.ExplainLogical` — what the planner thought
 
 Returns the **logical** plan with each operator's cardinality **estimate** and its
@@ -1582,6 +1633,10 @@ ProduceResults
 └─ Projection
    └─ NodeByLabelScan [n:Person] (est. rows=0, exact)
 ```
+
+`Engine.ExplainLogicalCtx(ctx, query, params)` is the cancellable variant, on the
+same terms as `ExplainCtx`; `ExplainLogical` is `ExplainLogicalCtx` with
+`context.Background()`.
 
 Estimates are DERIVED for logical nodes, and this is the surface that shows them
 all — with the full provenance tag and, for a histogram range estimate, the
@@ -1824,7 +1879,8 @@ build in which profiling does not exist.
 return, rendered as a Neo4j-style fixed-width table instead of an indented tree.
 The point of the table is comparison: a column of right-aligned numbers reads
 across operators, where numbers scattered along lines of varying indentation do
-not.
+not. `Engine.ExplainTableCtx(ctx, query, params)` is the cancellable variant of
+`ExplainTable`, on the same terms as `ExplainCtx`.
 
 ```
 +-----------------------+----------+------+

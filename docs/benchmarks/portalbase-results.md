@@ -17,8 +17,8 @@ Results of the Portal BASE question benchmark (rmp #3300, sprint 380) on the
 * every question returns the same result digest at `49c4edf9`, `9a88ccf6`,
   `a894ec5d` and `0e594bfd`.
 
-Of the baseline problems P1–P10 (§ 5), P1–P4 and P8 are fixed, P6 and P7 are
-reduced, and P5, P9 and P10 received no code change (§ 10.7).
+Of the baseline problems P1–P10 (§ 5), P1–P5 and P8–P10 are fixed, and P6 and
+P7 are reduced (§ 10.7). P5, P9 and P10 were fixed after `0e594bfd`.
 
 §§ 1–9 are the baseline at `3c062ad`, with corrections where later data
 supersedes them; § 10 holds the improvement rounds and the final results.
@@ -947,7 +947,10 @@ Shares of bias-corrected N = 8 CPU over the 67 interactive questions.
 | GC marking | 12.3 % (26–49 % on point lookups) | live scanned: `adjlist.trimEntry` 223 MB, `graph/index/hash` 156 MB, `bagIndexRewrite` 126 MB, `revIndex.add` 107 MB | #3377 |
 | `buildPlanEngine` on point lookups | 16–48 % of those questions | operator tree built per execution; reuse rejected (#3338) | none |
 
-### 10.7 Status of P1–P10 at `0e594bfd`
+### 10.7 Status of P1–P10
+
+Figures are measured at `0e594bfd`. P5, P9 and P10 were fixed after it, at the
+commits named in their rows.
 
 | Problem | Status | Tasks |
 |---|---|---|
@@ -955,12 +958,12 @@ Shares of bias-corrected N = 8 CPU over the 67 interactive questions.
 | P2 index lookups on the parallel tier | Fixed | #3327 |
 | P3 Q076 per-row rebuild | Fixed: 27.58 → 11.34 s | #3330, #3342, #3343, #3351 |
 | P4 Q077 in-adjacency copy | Fixed: 7.51 s → 296 ms | #3331, #3340, #3344 |
-| P5 no memory bound on concurrent queries | No code change; no memory-based admission at `0e594bfd`. Per-query memory is lower (P1) and the 8-worker cap stands | — |
+| P5 no memory bound on concurrent queries | Fixed at `360be7dc`: `EngineOptions.MemoryBudget`, `MaxStatementMemory` and `MemoryAdmissionWait` bound the memory executing statements retain, admitting each statement in arrival order against its plan's learned peak; opt-in, as the default budget of 0 tracks without refusing | #3378 |
 | P6 GC cost of the resident heap | Reduced: GC CPU per cycle at N = 8 0.953 → 0.577 s | #3353, #3358, #3359, #3361, #3369; remaining #3377 |
 | P7 per-query fixed overhead | Cost was mostly profiler bias (§ 5 P7); build cost cut | #3329, #3338, #3345, #3355, #3363 |
 | P8 unread variable-length relationship lists | Fixed: unread VLE relationship lists are no longer built. Q025 1.71 → 0.61 s, 659 → 237 MiB over all rounds | #3335 |
-| P9 `PROFILE` time of the parallel tier | No code change. Q001/Q003/Q004 no longer plan a parallel operator (#3327); no PROFILE at `0e594bfd` contains a root-level parallel operator, so the defect is not re-measured | — |
-| P10 `Engine.Explain` takes no context | Not fixed: `Engine.Explain` (`cypher/api.go:3520`) still builds the plan with `context.Background()` | — |
+| P9 `PROFILE` time of the parallel tier | Fixed at `6c6ef00d`: every operator's PROFILE time now includes its Init and row-count-hint phases, where the parallel scan tier does its work | #3379 |
+| P10 `Engine.Explain` takes no context | Fixed at `441939ca`: `Engine.ExplainCtx` honours cancellation and deadlines and `Explain` delegates to it; `ExplainLogicalCtx` and `ExplainTableCtx` followed at `360be7dc` (#3383) | #3380 |
 
 ### 10.8 Reproduction
 
