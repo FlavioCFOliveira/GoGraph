@@ -256,7 +256,8 @@ func (c *TokenCursor) Close() {
 // UndoBit applies the rollback of an IDXBIT undo record (format §13.3,
 // §15.5): it clears the bit the record names in LABEL_INDEX or
 // RELTYPE_INDEX, logging the leaf change through lg — the CLR logger of the
-// rollback, which took the record's WAL credits while holding no latch — and
+// rollback, whose WAL credits are taken after the stripe and before any
+// latch ([undo.CreditTaker]) — and
 // reports whether the bit was set. A bit already clear changes nothing (a
 // repeated rollback after a crash). It takes the stripe of the record's id
 // range.
@@ -280,13 +281,21 @@ func (x *Indexes) UndoBit(ctx context.Context, rec *undo.Record, lg btree.Logger
 	id := w1<<6 | uint64(rec.Bit)
 	mu := x.lockEntity(t.entity, id)
 	defer mu.Unlock()
+	// The CLR's WAL credits after the stripe, never before it (task 3427;
+	// NOTE 4708 on task 3436).
+	if ct, ok := lg.(undo.CreditTaker); ok {
+		if err := ct.TakeCredits(ctx); err != nil {
+			return false, err
+		}
+	}
 	return t.clearBit(ctx, uint32(w0>>32), id, lg)
 }
 
 // UndoInsert applies the rollback of an IDXINS undo record (format §13.3,
 // §15.5): it deletes the entry the record names from its property-index tree,
-// logging the leaf change through lg — the CLR logger of the rollback, which
-// took the record's WAL credits while holding no latch — and reports whether
+// logging the leaf change through lg — the CLR logger of the rollback, whose
+// WAL credits are taken after the stripe and before any latch
+// ([undo.CreditTaker]) — and reports whether
 // the entry was present. An absent entry, or a tree dropped since, changes
 // nothing. It takes the stripe of the entry's entity when the index is
 // registered.
@@ -313,6 +322,13 @@ func (x *Indexes) UndoInsert(ctx context.Context, rec *undo.Record, lg btree.Log
 			return false, err
 		}
 		tree = t
+	}
+	// The CLR's WAL credits after the stripe, never before it (task 3427;
+	// NOTE 4708 on task 3436).
+	if ct, ok := lg.(undo.CreditTaker); ok {
+		if err := ct.TakeCredits(ctx); err != nil {
+			return false, err
+		}
 	}
 	found, err := tree.Delete(ctx, rec.Key, lg)
 	if errors.Is(err, btree.ErrTreeDropped) {

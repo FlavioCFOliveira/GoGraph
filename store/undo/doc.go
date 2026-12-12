@@ -25,14 +25,21 @@
 //   - the live undo space bound ([Store.LiveUndoBytes], [ErrUndoSpace]) and
 //     the retention budget that revokes the oldest revocable reader
 //     ([Retention], task 3429).
+//   - rollback ([RollbackPool], task 3427): the backward walk of a runtime
+//     abort or a recovery loser, one CLR per undo record ([CLRLogger]), the
+//     END record, the ABORTING and ABORTED transitions, and the bounded
+//     background pool that finishes cancelled rollbacks and losers, with the
+//     data-record side delegated to a [Restorer]; and the chain-allocation
+//     recorder of overflow writes ([ChainUndo]).
 //
 // undo does not own: the data-record layouts (store/record) or the record
 // header §7.1, which it stores as three opaque words; the data-record side of
 // purge (slot clear, id free bit, chain frees, index entries: the
 // [RecordPurger] implementation of the record and index layers); the
 // commit-status table and txid minting (graph/mvcc); the commit protocol
-// around the COMMIT record (store/txn, task 3445); rollback (task 3427), which
-// builds on [Store.Read] and [Store.Prev]; the active-transaction table and
+// around the COMMIT record (store/txn, task 3445); the data side of rollback
+// (the [Restorer] implementation of the record and index layers); the
+// active-transaction table and
 // checkpoints (tasks 3446, 3447),
 // which read [Tx.Last] and [Tx.TxHdr]; page I/O and latches (store/pagecache);
 // page allocation (store/pagefile); the WAL (store/wal).

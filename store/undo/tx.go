@@ -51,6 +51,8 @@ type Tx struct {
 
 	credits wal.Credits // WAL credits for the Tx's own records
 
+	chain ChainUndo // the chain-allocation recorder (ChainUndo)
+
 	ops     [4]wal.OpBuffer
 	main    []byte
 	changes []pagecache.PageChange

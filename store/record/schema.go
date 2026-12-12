@@ -591,6 +591,11 @@ func (s *SchemaStore) Restore(ctx context.Context, rec *undo.Record, lg btree.Lo
 		return err
 	}
 	defer s.release()
+	// The CLR's WAL credits after the write semaphore, never before it
+	// (task 3427; NOTE 4708 on task 3436).
+	if err := takeCLRCredits(ctx, lg); err != nil {
+		return err
+	}
 	sc := s.scratch()
 	defer s.bufs.Put(sc)
 	head, _, found, err := s.head(ctx, id, sc)

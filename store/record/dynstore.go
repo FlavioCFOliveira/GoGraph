@@ -81,9 +81,12 @@ type DynStore struct {
 	logger *pagecache.PageLogger
 	alloc  *pagefile.Allocator
 	images sync.Pool // *[pageWords]uint64: SPACE_MAP images of the OPEN scan
-	scan   atomic.Uint64
-	claims [claimShards]claimShard
-	homes  [pagefile.MaxUndoStreams]atomic.Uint64
+	// restores pools the scratch of record rollback (restore.go,
+	// *restoreScratch).
+	restores sync.Pool
+	scan     atomic.Uint64
+	claims   [claimShards]claimShard
+	homes    [pagefile.MaxUndoStreams]atomic.Uint64
 }
 
 // NewDynStore returns the dynamic-run store over cfg. It fails with an error

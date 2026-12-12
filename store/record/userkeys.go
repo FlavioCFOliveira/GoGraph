@@ -1166,6 +1166,11 @@ func (s *UserKeyStore) Restore(ctx context.Context, rec *undo.Record, lg btree.L
 		return err
 	}
 	defer func() { <-st }()
+	// The CLR's WAL credits after the key stripe, never before it (task
+	// 3427; NOTE 4708 on task 3436).
+	if err := takeCLRCredits(ctx, lg); err != nil {
+		return err
+	}
 	sc := s.scratch()
 	defer s.bufs.Put(sc)
 	v, flags, found, err := s.byKey.Get(ctx, rec.Key, sc.val[:0])
