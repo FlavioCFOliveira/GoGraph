@@ -323,6 +323,9 @@ func openLogFS(fsys LogFS, walPath string, fam frameFamily) (*Log, error) {
 		}
 		return l, nil
 	}
+	if err := checkControlEngine(c.Version, fam); err != nil {
+		return nil, err
+	}
 	l.ctl, l.hasCtl = c, true
 	l.list, err = listSegments(fsys, walPath, c, fam)
 	if err != nil {

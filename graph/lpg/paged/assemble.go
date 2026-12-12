@@ -12,6 +12,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
+	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	"github.com/FlavioCFOliveira/GoGraph/store/btree"
 	"github.com/FlavioCFOliveira/GoGraph/store/checkpoint"
 	"github.com/FlavioCFOliveira/GoGraph/store/index"
@@ -19,6 +20,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
+	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
 	"github.com/FlavioCFOliveira/GoGraph/store/undo"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
@@ -34,6 +36,11 @@ var (
 	ErrInvalidOptions = errors.New("paged: invalid options")
 	// ErrClosed reports an operation on a store after Close began.
 	ErrClosed = errors.New("paged: store closed")
+	// ErrNotCommitted reports a directory without the WAL control file of a
+	// paged store (version 3): a creation that never reached its commit
+	// point (storage format §3.2, §3.3), or no paged store at all. Assemble
+	// refuses it without writing anything.
+	ErrNotCommitted = errors.New("paged: no committed paged store (WAL control file version 3 missing)")
 )
 
 // closeWaitPoll is the interval at which Close re-checks that every reader
@@ -41,10 +48,10 @@ var (
 const closeWaitPoll = time.Millisecond
 
 // Components is one assembled paged store: every component of the paged
-// engine, built over the store's data files and WAL by [Assemble]. Its fields
-// are exported so that the store open path (task 3448) hands them to recovery
-// (store/recovery.PagedConfig) between [Assemble] and [Components.Start]; they
-// must not be replaced.
+// engine, built over the store's data files and WAL and recovered by
+// [Assemble]. Its fields are exported for the layers built over it (the
+// store-backed graph, the store open, diagnostics); they must not be
+// replaced.
 //
 // The fields are set by Assemble and never change. Every component is safe
 // for concurrent use as its own package documents; [Components.Start] and
@@ -107,9 +114,23 @@ type Components struct {
 	Purger     *undo.Purger
 	Checkpoint *checkpoint.Paged
 
+	// Exporter publishes the page cache's metrics; Publisher runs it, the
+	// page logger's and the budget's publication on a timer from Start to
+	// Close.
+	Exporter  *pagecache.MetricsExporter
+	Publisher *metrics.Publisher
+
+	// Recovery is the outcome of the recovery Assemble ran, nil for a store
+	// whose log held no frame (nothing to recover).
+	Recovery *recovery.PagedOutcome
+
 	// purgeActions is the record purger chain (index → user keys → dense →
 	// slots → schema), kept between two assembly steps.
 	purgeActions undo.RecordPurger
+	// router routes rollbacks to the record stores; the rollback pool is
+	// built with it before recovery, and its fields are set once the stores
+	// exist, before [Components.Start].
+	router *record.RollbackRouter
 	// tempDir is the in-memory mode's directory, deleted by Close.
 	tempDir string
 	// life is the lifetime context of the background goroutines; stop
@@ -126,17 +147,42 @@ type Components struct {
 	built []func() error
 }
 
-// Assemble builds every component of the committed paged store in dir (data
-// files under dir/pages, WAL at dir/[WALFileName]) and returns them unstarted:
-// no background goroutine runs except the evictor's, which recovery needs.
-// A nil opts selects every default.
-// The caller runs recovery (store/recovery.RecoverPaged) when the store may
-// hold a WAL tail, then [Components.Start]; a freshly created store needs no
-// recovery. On failure every component built so far is released.
+// Assemble opens the committed paged store in dir (data files under
+// dir/pages, WAL at dir/[WALFileName]), recovers it and returns its
+// components unstarted: no background goroutine runs except the evictor's.
+// A nil opts selects every default. The caller then calls
+// [Components.Start], which loads the schema and starts the background
+// services; on any error after Assemble it calls [Components.Close].
 //
-// Page reads at assembly are bounded by metadata: page 0 of each file, the
-// meta pages of nodes.bin and rels.bin and the root-directory pages of
-// index.bin (D29).
+// The open protocol is that of storage format §15.7:
+//
+//  1. The WAL control file must exist at version 3 ([ErrNotCommitted]
+//     otherwise; nothing is written). The WAL writer is opened refusing a log
+//     that does not end cleanly (wal.Options.RefuseUncleanTail): such a store
+//     is refused with an error wrapping wal.ErrUncleanTail before any segment
+//     or page is written. Its buffer is charged to the memory budget (D17a).
+//  2. The six data files are opened and every page 0 validated against the
+//     control file's store id.
+//  3. The page cache is built (evictor → pager → evictor start), then the
+//     transaction machinery, the count store and the rollback pool.
+//  4. When the log holds a frame, recovery runs
+//     (store/recovery.RecoverPaged): redo from the checkpoint's P0, the clock
+//     and stream floors, count replay, losers recorded ABORTING and queued to
+//     the rollback pool, interrupted tree releases completed, the
+//     statistics cleanup (record.StatsStore.Recover) and the RETIRED pages
+//     queued. Any recovery error fails Assemble, and the components are
+//     released without a checkpoint.
+//  5. The id allocators are built from the high-waters of the meta pages as
+//     recovery left them, then the record stores, the indexes, the kernel,
+//     the purge chain and the background services.
+//
+// A store whose log holds no frame (just created, nothing logged) runs no
+// recovery: its data files are its whole state, and the system trees absent
+// from them are created.
+//
+// Page reads at open are bounded by the WAL tail and metadata (D29): page 0
+// and 1 of each file, the root-directory pages, the pages the tail touches
+// and one space-map page per group.
 func Assemble(ctx context.Context, dir string, opts *Options) (*Components, error) {
 	o, err := opts.withDefaults()
 	if err != nil {
@@ -177,18 +223,9 @@ func (c *Components) assemble(ctx context.Context, o *Options) error {
 	if c.Budget, err = memtrack.NewBudget(o.MemoryBudgetBytes, o.PageCacheBytes); err != nil {
 		return fmt.Errorf("paged: memory budget: %w", err)
 	}
-
-	// WAL first: its control file names the store id every data file carries.
-	walOpts := wal.Options{FrameVersion: wal.PagedVersion}
-	if o.NoSync {
-		c.WAL, err = wal.OpenFSWithOptions(noSyncWALFS{}, c.WALPath, walOpts)
-	} else {
-		c.WAL, err = wal.OpenWithOptions(c.WALPath, walOpts)
+	if err := c.openWAL(o); err != nil {
+		return err
 	}
-	if err != nil {
-		return fmt.Errorf("paged: open WAL: %w", err)
-	}
-	c.add(c.WAL.Close)
 
 	fsys := o.FS
 	if fsys == nil {
@@ -203,11 +240,34 @@ func (c *Components) assemble(ctx context.Context, o *Options) error {
 	}
 	c.add(c.Files.Close)
 
-	if err := c.assembleCache(o); err != nil {
+	c.Clock = &mvcc.Clock{}
+	c.Horizon = &mvcc.Horizon{}
+	cache, err := NewCache(&CacheConfig{
+		Files: c.Files, WAL: c.WAL, Budget: c.Budget, Account: "pagecache.metadata",
+		PageCacheBytes: o.PageCacheBytes, EvictionReserve: o.EvictionReserve,
+		Horizon: c.Horizon, Clock: c.Clock,
+	})
+	if err != nil {
 		return err
 	}
+	c.add(func() error { return cache.Close(context.Background()) })
+	c.Arena, c.Frames, c.Pages, c.Evictor, c.Pager, c.Logger = cache.Arena, cache.Frames, cache.Pages, cache.Evictor, cache.Pager, cache.Logger
+	c.Allocs, c.Reclaimer, c.Directory, c.Forest, c.Chains = cache.Allocs, cache.Reclaimer, cache.Directory, cache.Forest, cache.Chains
+
 	if err := c.assembleTx(o); err != nil {
 		return err
+	}
+	// A log without any frame has nothing to redo: the data files are the
+	// whole state (a just-created store), and absent system trees may be
+	// created. Otherwise nothing is written before recovery has run.
+	fresh := c.WAL.InsertPos() == 0
+	if err := c.assembleRecoveryInputs(ctx, fresh); err != nil {
+		return err
+	}
+	if !fresh {
+		if err := c.recover(ctx); err != nil {
+			return err
+		}
 	}
 	if err := c.assembleRecords(ctx, o); err != nil {
 		return err
@@ -215,61 +275,46 @@ func (c *Components) assemble(ctx context.Context, o *Options) error {
 	return c.assembleServices(ctx, o)
 }
 
-// assembleCache builds the page cache: arena, frame and page tables, evictor,
-// pager, page logger, and the page allocators.
-func (c *Components) assembleCache(o *Options) error {
-	var err error
-	if c.Arena, err = pagecache.NewArena(o.PageCacheBytes, pagefile.PageSize); err != nil {
-		return fmt.Errorf("paged: page-cache arena: %w", err)
+// openWAL checks the control file, charges the WAL buffer to the budget and
+// opens the paged WAL writer.
+func (c *Components) openWAL(o *Options) error {
+	ctl, ok, err := wal.ReadControl(c.WALPath)
+	switch {
+	case err != nil:
+		return fmt.Errorf("paged: read WAL control file: %w", err)
+	case !ok:
+		return fmt.Errorf("%w: %s", ErrNotCommitted, c.Dir)
+	case ctl.Version != wal.ControlVersionPaged:
+		return fmt.Errorf("%w: %s holds a control file of version %d", ErrNotCommitted, c.Dir, ctl.Version)
 	}
-	c.add(c.Arena.Close)
-	acct, err := c.account("pagecache.metadata")
+	wacct, err := c.account("wal.buffer")
 	if err != nil {
 		return err
 	}
-	if c.Frames, err = pagecache.NewFrameTable(c.Arena.NumFrames(), acct); err != nil {
-		return fmt.Errorf("paged: frame table: %w", err)
+	if err := wacct.Reserve(wal.DefaultBufferBytes); err != nil {
+		return fmt.Errorf("paged: WAL buffer: %w", err)
 	}
-	if c.Pages, err = pagecache.NewPageTable(len(c.Allocs), acct); err != nil {
-		return fmt.Errorf("paged: page table: %w", err)
+	c.add(func() error { wacct.Release(wal.DefaultBufferBytes); return nil })
+	walOpts := wal.Options{FrameVersion: wal.PagedVersion, StoreID: ctl.StoreID, RefuseUncleanTail: true}
+	if o.NoSync {
+		c.WAL, err = wal.OpenFSWithOptions(noSyncWALFS{}, c.WALPath, walOpts)
+	} else {
+		c.WAL, err = wal.OpenWithOptions(c.WALPath, walOpts)
 	}
-	if c.Evictor, err = pagecache.NewEvictor(&pagecache.EvictorConfig{Frames: c.Frames, Pages: c.Pages, Reserve: o.EvictionReserve, Acct: acct}); err != nil {
-		return fmt.Errorf("paged: evictor: %w", err)
+	if err != nil {
+		return fmt.Errorf("paged: open WAL: %w", err)
 	}
-	c.add(func() error { c.Evictor.Close(); return nil })
-	kinds := pagefile.FileKinds()
-	files := make(map[pagefile.FileKind]pagefile.File, len(kinds))
-	for _, k := range kinds {
-		files[k] = c.Files.File(k)
-	}
-	if c.Pager, err = pagecache.NewPager(&pagecache.PagerConfig{
-		Arena: c.Arena, Frames: c.Frames, Pages: c.Pages, Files: files,
-		Source: c.Evictor, WAL: c.WAL, Acct: acct,
-	}); err != nil {
-		return fmt.Errorf("paged: pager: %w", err)
-	}
-	c.add(c.Pager.Close)
-	if err := c.Evictor.Start(c.Pager); err != nil {
-		return fmt.Errorf("paged: start evictor: %w", err)
-	}
-	if c.Logger, err = pagecache.NewPageLogger(c.Arena, c.Frames, c.WAL); err != nil {
-		return fmt.Errorf("paged: page logger: %w", err)
-	}
-	for _, k := range pagefile.FileKinds() {
-		if !k.HasSpaceMap() {
-			continue
+	c.add(func() error {
+		if err := c.WAL.Close(); err != nil && !errors.Is(err, wal.ErrWriterClosed) {
+			return err
 		}
-		a, aerr := pagefile.NewAllocator(pagefile.AllocatorConfig{Kind: k, File: c.Files.File(k), Pages: c.Pager})
-		if aerr != nil {
-			return fmt.Errorf("paged: %s allocator: %w", k, aerr)
-		}
-		c.Allocs[k] = a
-	}
+		return nil
+	})
 	return nil
 }
 
-// assembleTx builds the transaction machinery: commit-status table, clock,
-// horizon, wait table, active-transaction table and undo store.
+// assembleTx builds the transaction machinery: commit-status table,
+// active-transaction table and undo store.
 func (c *Components) assembleTx(o *Options) error {
 	acct, err := c.account("mvcc.commit_status")
 	if err != nil {
@@ -279,8 +324,6 @@ func (c *Components) assembleTx(o *Options) error {
 		return fmt.Errorf("paged: commit-status table: %w", err)
 	}
 	c.add(func() error { c.Status.Close(); return nil })
-	c.Clock = &mvcc.Clock{}
-	c.Horizon = &mvcc.Horizon{}
 	c.Waits = &mvcc.WaitTable{}
 	if c.ATT, err = checkpoint.NewATT(0); err != nil {
 		return fmt.Errorf("paged: active-transaction table: %w", err)
@@ -299,40 +342,104 @@ func (c *Components) assembleTx(o *Options) error {
 	return nil
 }
 
-// assembleRecords builds the trees and record stores, the id allocators, the
-// indexes, the count store and the kernel.
-func (c *Components) assembleRecords(ctx context.Context, o *Options) error {
-	var err error
-	c.Reclaimer, err = record.NewPageReclaimer(&record.PageReclaimerConfig{
-		Pager: c.Pager, Frames: c.Frames, Arena: c.Arena, Logger: c.Logger, WAL: c.WAL,
-		Allocators: []*pagefile.Allocator{c.Allocs[pagefile.FileKindIndex], c.Allocs[pagefile.FileKindDense], c.Allocs[pagefile.FileKindProps]},
-		Horizon:    c.Horizon, Clock: c.Clock,
+// assembleRecoveryInputs builds what recovery writes through besides the
+// page cache: the count store over the COUNTS tree and the rollback pool,
+// whose router is filled once the record stores exist. Before recovery the
+// COUNTS tree is only opened, never created (fresh is false): every committed
+// store holds its system trees in its data files (the creation of a store
+// writes and checkpoints them before its commit point).
+func (c *Components) assembleRecoveryInputs(ctx context.Context, fresh bool) error {
+	var (
+		countsTree *btree.Tree
+		err        error
+	)
+	if fresh {
+		countsTree, err = openSystemTree(ctx, c.Directory, btree.TreeCounts)
+	} else if countsTree, err = c.Directory.Open(ctx, btree.TreeCounts); errors.Is(err, btree.ErrTreeNotFound) {
+		err = fmt.Errorf("%w: committed store without its COUNTS tree: %w", pagefile.ErrCorrupt, err)
+	}
+	if err != nil {
+		return fmt.Errorf("paged: counts tree: %w", err)
+	}
+	cacct, err := c.account("count.deltas")
+	if err != nil {
+		return err
+	}
+	if c.Counts, err = count.NewCounts(count.CountsConfig{Tree: countsTree, Logger: c.Logger, WAL: c.WAL, Clock: c.Clock, Horizon: c.Horizon, Account: cacct}); err != nil {
+		return fmt.Errorf("paged: count store: %w", err)
+	}
+	c.router = &record.RollbackRouter{}
+	if c.Rollback, err = undo.NewRollbackPool(&undo.RollbackConfig{Store: c.Undo, Status: c.Status, Clock: c.Clock, Restorer: c.router}); err != nil {
+		return fmt.Errorf("paged: rollback pool: %w", err)
+	}
+	c.add(func() error { c.Rollback.Close(); return nil })
+	return nil
+}
+
+// recover runs the paged recovery (format §15.7 steps 3–7a) over the cache,
+// with the statistics cleanup between the completion of the tree releases
+// and the queueing of the RETIRED pages. Its outcome must be clean: the WAL
+// writer already refused a log that does not end cleanly, so an unclean
+// outcome here is reported the same way.
+func (c *Components) recover(ctx context.Context) error {
+	racct, err := c.account("recovery")
+	if err != nil {
+		return err
+	}
+	out, err := recovery.RecoverPaged(ctx, &recovery.PagedConfig{
+		WALPath: c.WALPath, Pager: c.Pager, Frames: c.Frames, Arena: c.Arena,
+		Status: c.Status, Clock: c.Clock, ATT: c.ATT, Rollback: c.Rollback, Counts: c.Counts,
+		Directory: c.Directory, Reclaimer: c.Reclaimer, Acct: racct,
+		BeforeReclaim: c.recoverStats,
 	})
 	if err != nil {
-		return fmt.Errorf("paged: page reclaimer: %w", err)
+		return fmt.Errorf("paged: recover %s: %w", c.Dir, err)
 	}
-	c.add(func() error { return c.Reclaimer.Close(context.Background()) })
-	bt := btree.Config{Pager: c.Pager, Arena: c.Arena, Frames: c.Frames, Logger: c.Logger, WAL: c.WAL, Reclaim: c.Reclaimer}
-	bt.Alloc = c.Allocs[pagefile.FileKindIndex]
-	if c.Directory, err = btree.NewDirectory(bt); err != nil {
-		return fmt.Errorf("paged: root directory: %w", err)
+	if !out.IsClean() {
+		return fmt.Errorf("paged: recover %s: %w", c.Dir, &wal.UncleanTailError{Err: out.TailErr})
 	}
-	weight := c.Files.Weight()
-	bt.Alloc = c.Allocs[pagefile.FileKindDense]
-	if c.Forest, err = btree.NewForest(bt, btree.DenseDescriptor(weight.Copy)); err != nil {
-		return fmt.Errorf("paged: dense forest: %w", err)
-	}
+	c.Recovery = out
+	return nil
+}
 
+// recoverStats builds the statistics store over the redone pages and retires
+// the generations a crash left behind (record.StatsStore.Recover).
+func (c *Components) recoverStats(ctx context.Context) error {
+	if err := c.buildStats(ctx); err != nil {
+		return err
+	}
+	if err := c.Stats.Recover(ctx); err != nil {
+		return fmt.Errorf("paged: statistics cleanup: %w", err)
+	}
+	return nil
+}
+
+// buildStats builds the statistics store unless recovery already did.
+func (c *Components) buildStats(ctx context.Context) error {
+	if c.Stats != nil {
+		return nil
+	}
+	var err error
+	if c.Stats, err = record.NewStatsStore(ctx, &record.StatsStoreConfig{
+		Dir: c.Directory, Chains: c.Chains, Pager: c.Pager, Frames: c.Frames, Arena: c.Arena,
+		Logger: c.Logger, WAL: c.WAL, Reclaimer: c.Reclaimer, Horizon: c.Horizon, Clock: c.Clock,
+	}); err != nil {
+		return fmt.Errorf("paged: statistics store: %w", err)
+	}
+	return nil
+}
+
+// assembleRecords builds the id allocators, the record stores, the indexes
+// and the kernel over the recovered pages.
+func (c *Components) assembleRecords(ctx context.Context, o *Options) error {
 	if err := c.assembleIDs(ctx, o); err != nil {
 		return err
 	}
-
+	weight := c.Files.Weight()
 	propsAlloc := c.Allocs[pagefile.FileKindProps]
+	var err error
 	if c.Dyn, err = record.NewDynStore(record.DynStoreConfig{Pager: c.Pager, Frames: c.Frames, Arena: c.Arena, Logger: c.Logger, Alloc: propsAlloc}); err != nil {
 		return fmt.Errorf("paged: dynamic store: %w", err)
-	}
-	if c.Chains, err = record.NewChainStore(record.ChainStoreConfig{Pager: c.Pager, Frames: c.Frames, Arena: c.Arena, Logger: c.Logger, Alloc: propsAlloc, WAL: c.WAL}); err != nil {
-		return fmt.Errorf("paged: chain store: %w", err)
 	}
 	if c.Nodes, err = record.NewNodeStore(record.NodeStoreConfig{Pager: c.Pager, Frames: c.Frames, Arena: c.Arena, Logger: c.Logger, WAL: c.WAL, Dyn: c.Dyn, EntryBytes: record.EntryBytesFor(weight)}); err != nil {
 		return fmt.Errorf("paged: node store: %w", err)
@@ -370,7 +477,8 @@ func (c *Components) assembleRecords(ctx context.Context, o *Options) error {
 }
 
 // assembleIDs builds the free-id trees, the id log and the dense id
-// allocators, restoring each high-water from its file's meta page.
+// allocators, restoring each high-water from its file's meta page as
+// recovery left it (format §5.4, §15.7).
 func (c *Components) assembleIDs(ctx context.Context, o *Options) error {
 	freeNodes, err := openSystemTree(ctx, c.Directory, btree.TreeFreeNodeIDs)
 	if err != nil {
@@ -418,7 +526,7 @@ func (c *Components) metaSlot(ctx context.Context, k pagefile.FileKind, slot int
 }
 
 // assembleIndexes builds the purge chain, the user-key store, the indexes,
-// constraints, counts, statistics and the kernel.
+// constraints, statistics and the kernel, and completes the rollback router.
 func (c *Components) assembleIndexes(ctx context.Context) error {
 	relTarget, err := c.Rels.PurgeTarget(c.Chains, c.Dense)
 	if err != nil {
@@ -452,22 +560,8 @@ func (c *Components) assembleIndexes(ctx context.Context) error {
 	if c.Constraints, err = index.NewConstraints(index.ConstraintsConfig{Indexes: c.Indexes, Status: c.Status}); err != nil {
 		return fmt.Errorf("paged: constraints: %w", err)
 	}
-	countsTree, err := openSystemTree(ctx, c.Directory, btree.TreeCounts)
-	if err != nil {
-		return fmt.Errorf("paged: counts tree: %w", err)
-	}
-	cacct, err := c.account("count.deltas")
-	if err != nil {
+	if err := c.buildStats(ctx); err != nil {
 		return err
-	}
-	if c.Counts, err = count.NewCounts(count.CountsConfig{Tree: countsTree, Logger: c.Logger, WAL: c.WAL, Clock: c.Clock, Horizon: c.Horizon, Account: cacct}); err != nil {
-		return fmt.Errorf("paged: count store: %w", err)
-	}
-	if c.Stats, err = record.NewStatsStore(ctx, &record.StatsStoreConfig{
-		Dir: c.Directory, Chains: c.Chains, Pager: c.Pager, Frames: c.Frames, Arena: c.Arena,
-		Logger: c.Logger, WAL: c.WAL, Reclaimer: c.Reclaimer, Horizon: c.Horizon, Clock: c.Clock,
-	}); err != nil {
-		return fmt.Errorf("paged: statistics store: %w", err)
 	}
 	if c.Kernel, err = kernel.New(&kernel.Config{
 		Vis: c.Vis, Nodes: c.Nodes, Rels: c.Rels, Dense: c.Dense, Chains: c.Chains,
@@ -480,11 +574,20 @@ func (c *Components) assembleIndexes(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("paged: index purger: %w", err)
 	}
-	return c.assemblePurge(purge)
+	// The rollback pool was built before recovery with this router; it runs
+	// no rollback before Start, which follows this assignment.
+	*c.router = record.RollbackRouter{
+		Nodes: c.Nodes, Rels: c.Rels, Dense: c.Dense, Schema: c.Schema,
+		UserKeys: c.UserKeys, Chains: c.Chains, Index: c.Indexes,
+	}
+	c.purgeActions = purge
+	return nil
 }
 
-// assembleServices builds the background services: rollback pool, retention,
-// purge, prefetcher and checkpointer. None is started.
+// assembleServices builds the background services: retention, purge,
+// prefetcher, checkpointer and the metrics publisher. None is started. The
+// checkpointer becomes the WAL's truncation hook (wal.Writer.Truncate writes
+// a CHECKPOINT record through it).
 func (c *Components) assembleServices(_ context.Context, o *Options) error {
 	var err error
 	if c.Retention, err = undo.NewRetention(&undo.RetentionConfig{Store: c.Undo, Horizon: c.Horizon, Clock: c.Clock, Bytes: o.UndoRetentionBytes}); err != nil {
@@ -502,22 +605,35 @@ func (c *Components) assembleServices(_ context.Context, o *Options) error {
 		return fmt.Errorf("paged: checkpointer: %w", err)
 	}
 	c.add(func() error { c.Checkpoint.Stop(); return nil })
-	return c.finishPurge()
+	if err := c.WAL.SetCheckpointHook(func() error { return c.Checkpoint.RunOnce(context.Background()) }); err != nil {
+		return fmt.Errorf("paged: WAL checkpoint hook: %w", err)
+	}
+	c.add(func() error { return c.WAL.SetCheckpointHook(nil) })
+	if err := c.finishPurge(); err != nil {
+		return err
+	}
+	return c.assembleMetrics(o)
 }
 
-// assemblePurge keeps the record purger chain and builds the rollback pool,
-// whose restorer routes every undo record to its store.
-func (c *Components) assemblePurge(actions undo.RecordPurger) error {
-	router := &record.RollbackRouter{
-		Nodes: c.Nodes, Rels: c.Rels, Dense: c.Dense, Schema: c.Schema,
-		UserKeys: c.UserKeys, Chains: c.Chains, Index: c.Indexes,
-	}
+// assembleMetrics builds the page cache's metrics exporter and the publisher
+// that runs it with the page logger's and the budget's publications.
+func (c *Components) assembleMetrics(o *Options) error {
 	var err error
-	if c.Rollback, err = undo.NewRollbackPool(&undo.RollbackConfig{Store: c.Undo, Status: c.Status, Clock: c.Clock, Restorer: router}); err != nil {
-		return fmt.Errorf("paged: rollback pool: %w", err)
+	if c.Exporter, err = pagecache.NewMetricsExporter(c.Pager, c.Evictor, c.Prefetch); err != nil {
+		return fmt.Errorf("paged: page-cache metrics: %w", err)
 	}
-	c.add(func() error { c.Rollback.Close(); return nil })
-	c.purgeActions = actions
+	exp, logger, budget := c.Exporter, c.Logger, c.Budget
+	if c.Publisher, err = metrics.NewPublisher(&metrics.PublisherConfig{
+		Sources: []func(){
+			func() { exp.Publish() },
+			func() { logger.Publish() },
+			budget.Publish,
+		},
+		Label: o.Label,
+	}); err != nil {
+		return fmt.Errorf("paged: metrics publisher: %w", err)
+	}
+	c.add(func() error { c.Publisher.Close(); return nil })
 	return nil
 }
 
@@ -546,17 +662,181 @@ func (c *Components) finishPurge() error {
 	return nil
 }
 
+// CacheConfig configures [NewCache]. It is a plain value; NewCache does not
+// retain it.
+type CacheConfig struct {
+	// Files are the store's open data files; WAL its paged WAL writer.
+	Files *pagefile.DataFiles
+	WAL   *wal.Writer
+	// Budget is the store's memory budget; Account names the metadata
+	// account the frame table, page table, evictor and pager are charged to.
+	Budget  *memtrack.Budget
+	Account string
+	// PageCacheBytes is the arena size, rounded down to whole frames.
+	PageCacheBytes int64
+	// EvictionReserve is the evictor's free-frame reserve; 0 selects the
+	// page cache's default.
+	EvictionReserve int
+	// Horizon and Clock are the store's reader horizon and MVCC clock, which
+	// the page reclaimer stamps retired pages with.
+	Horizon *mvcc.Horizon
+	Clock   *mvcc.Clock
+}
+
+// Cache is the page cache of a paged store and the page-level services built
+// directly over it: the arena, frame and page tables, the evictor and the
+// pager (wired NewEvictor → NewPager → Evictor.Start, format §15.8), the page
+// logger, the page allocator of every file with a space map, the page
+// reclaimer, the root directory and dense forest of the B+trees, and the
+// chain store. It is the one assembly of these components, shared by
+// [Assemble] and the bulk builder (store/bulk), whose page writes go through
+// the same cache.
+//
+// Every component is safe for concurrent use as its own package documents.
+// The evictor's goroutines run from NewCache to [Cache.Close]; the page
+// reclaimer's worker is started by the owner ([record.PageReclaimer.Start]).
+type Cache struct {
+	Arena     *pagecache.Arena
+	Frames    *pagecache.FrameTable
+	Pages     *pagecache.PageTable
+	Evictor   *pagecache.Evictor
+	Pager     *pagecache.Pager
+	Logger    *pagecache.PageLogger
+	Allocs    [7]*pagefile.Allocator
+	Reclaimer *record.PageReclaimer
+	Directory *btree.Directory
+	Forest    *btree.Forest
+	Chains    *record.ChainStore
+
+	closeOnce sync.Once
+	closeErr  error
+}
+
+// NewCache builds the page cache over cfg's data files and WAL. On failure
+// every component built so far is released.
+func NewCache(cfg *CacheConfig) (*Cache, error) {
+	if cfg == nil || cfg.Files == nil || cfg.WAL == nil || cfg.Budget == nil || cfg.Horizon == nil || cfg.Clock == nil {
+		return nil, fmt.Errorf("%w: page cache needs data files, WAL, budget, horizon and clock", ErrInvalidOptions)
+	}
+	c := &Cache{}
+	if err := c.build(cfg); err != nil {
+		return nil, errors.Join(err, c.Close(context.Background()))
+	}
+	return c, nil
+}
+
+// build is the body of [NewCache].
+func (c *Cache) build(cfg *CacheConfig) error {
+	var err error
+	if c.Arena, err = pagecache.NewArena(cfg.PageCacheBytes, pagefile.PageSize); err != nil {
+		return fmt.Errorf("paged: page-cache arena: %w", err)
+	}
+	acct, err := cfg.Budget.Account(cfg.Account)
+	if err != nil {
+		return fmt.Errorf("paged: memory account %s: %w", cfg.Account, err)
+	}
+	if c.Frames, err = pagecache.NewFrameTable(c.Arena.NumFrames(), acct); err != nil {
+		return fmt.Errorf("paged: frame table: %w", err)
+	}
+	if c.Pages, err = pagecache.NewPageTable(len(c.Allocs), acct); err != nil {
+		return fmt.Errorf("paged: page table: %w", err)
+	}
+	if c.Evictor, err = pagecache.NewEvictor(&pagecache.EvictorConfig{Frames: c.Frames, Pages: c.Pages, Reserve: cfg.EvictionReserve, Acct: acct}); err != nil {
+		return fmt.Errorf("paged: evictor: %w", err)
+	}
+	kinds := pagefile.FileKinds()
+	files := make(map[pagefile.FileKind]pagefile.File, len(kinds))
+	for _, k := range kinds {
+		files[k] = cfg.Files.File(k)
+	}
+	if c.Pager, err = pagecache.NewPager(&pagecache.PagerConfig{
+		Arena: c.Arena, Frames: c.Frames, Pages: c.Pages, Files: files,
+		Source: c.Evictor, WAL: cfg.WAL, Acct: acct,
+	}); err != nil {
+		return fmt.Errorf("paged: pager: %w", err)
+	}
+	if err := c.Evictor.Start(c.Pager); err != nil {
+		return fmt.Errorf("paged: start evictor: %w", err)
+	}
+	if c.Logger, err = pagecache.NewPageLogger(c.Arena, c.Frames, cfg.WAL); err != nil {
+		return fmt.Errorf("paged: page logger: %w", err)
+	}
+	for _, k := range kinds {
+		if !k.HasSpaceMap() {
+			continue
+		}
+		a, aerr := pagefile.NewAllocator(pagefile.AllocatorConfig{Kind: k, File: cfg.Files.File(k), Pages: c.Pager})
+		if aerr != nil {
+			return fmt.Errorf("paged: %s allocator: %w", k, aerr)
+		}
+		c.Allocs[k] = a
+	}
+	if c.Reclaimer, err = record.NewPageReclaimer(&record.PageReclaimerConfig{
+		Pager: c.Pager, Frames: c.Frames, Arena: c.Arena, Logger: c.Logger, WAL: cfg.WAL,
+		Allocators: []*pagefile.Allocator{c.Allocs[pagefile.FileKindIndex], c.Allocs[pagefile.FileKindDense], c.Allocs[pagefile.FileKindProps]},
+		Horizon:    cfg.Horizon, Clock: cfg.Clock,
+	}); err != nil {
+		return fmt.Errorf("paged: page reclaimer: %w", err)
+	}
+	bt := btree.Config{Pager: c.Pager, Arena: c.Arena, Frames: c.Frames, Logger: c.Logger, WAL: cfg.WAL, Reclaim: c.Reclaimer}
+	bt.Alloc = c.Allocs[pagefile.FileKindIndex]
+	if c.Directory, err = btree.NewDirectory(bt); err != nil {
+		return fmt.Errorf("paged: root directory: %w", err)
+	}
+	bt.Alloc = c.Allocs[pagefile.FileKindDense]
+	if c.Forest, err = btree.NewForest(bt, btree.DenseDescriptor(cfg.Files.Weight().Copy)); err != nil {
+		return fmt.Errorf("paged: dense forest: %w", err)
+	}
+	if c.Chains, err = record.NewChainStore(record.ChainStoreConfig{
+		Pager: c.Pager, Frames: c.Frames, Arena: c.Arena, Logger: c.Logger,
+		Alloc: c.Allocs[pagefile.FileKindProps], WAL: cfg.WAL,
+	}); err != nil {
+		return fmt.Errorf("paged: chain store: %w", err)
+	}
+	return nil
+}
+
+// Close stops the page reclaimer (its final pass may free queued pages
+// through the WAL, which must still be open), then the evictor, and releases
+// the pager, the page and frame tables and the arena, in that order: the
+// evictor stops before the pager's I/O buffers are released and before the
+// caller closes the WAL (format §15.8). It writes back no page: a caller that
+// needs the cache durable runs a checkpoint first. Close is idempotent; ctx
+// bounds the reclaimer's final pass.
+func (c *Cache) Close(ctx context.Context) error {
+	c.closeOnce.Do(func() {
+		var errs []error
+		if c.Reclaimer != nil {
+			errs = append(errs, c.Reclaimer.Close(ctx))
+		}
+		if c.Evictor != nil {
+			c.Evictor.Close()
+		}
+		if c.Pager != nil {
+			errs = append(errs, c.Pager.Close())
+		}
+		if c.Pages != nil {
+			c.Pages.Close()
+		}
+		if c.Frames != nil {
+			c.Frames.Close()
+		}
+		if c.Arena != nil {
+			errs = append(errs, c.Arena.Close())
+		}
+		c.closeErr = errors.Join(errs...)
+	})
+	return c.closeErr
+}
+
 // Start loads the schema registries — every committed constraint
 // (index.Constraints.Load) and every committed property index
 // (index.Indexes.Register) — and starts the background services: rollback
-// pool, page reclaimer, purge, prefetcher and checkpointer. It runs once,
-// after recovery (format §15.7) and before the first transaction; ctx bounds
+// pool (which then rolls back the losers recovery queued), page reclaimer,
+// purge, prefetcher (after the evictor, which runs since Assemble),
+// checkpointer and metrics publisher. It runs once, after the recovery
+// [Assemble] ran (format §15.7) and before the first transaction; ctx bounds
 // the schema reads only, the goroutines live until [Components.Close].
-//
-// The recovery-ordered steps of format §15.7 step 7a and NOTE 4838 —
-// btree.Directory.ResumeReleases, StatsStore.Recover, PageReclaimer.Recover —
-// belong to the open path that runs recovery (task 3448), before Start; a
-// freshly created store has nothing to resume.
 func (c *Components) Start(ctx context.Context) error {
 	if c.closing.Load() {
 		return ErrClosed
@@ -582,6 +862,9 @@ func (c *Components) Start(ctx context.Context) error {
 		if err := s.start(c.life); err != nil {
 			return fmt.Errorf("paged: start %s: %w", s.name, err)
 		}
+	}
+	if err := c.Publisher.Start(); err != nil {
+		return fmt.Errorf("paged: start metrics publisher: %w", err)
 	}
 	return nil
 }
@@ -633,8 +916,15 @@ func propDefOf(def record.SchemaDef) (index.PropDef, bool) {
 // barrier, which is what [count.Counts.Fold] takes.
 type countFolder struct{ c *count.Counts }
 
-// FoldCounts implements checkpoint.CountFolder.
-func (f countFolder) FoldCounts(ctx context.Context, upTo uint64) error { return f.c.Fold(ctx, upTo) }
+// FoldCounts implements checkpoint.CountFolder: it folds the deltas up to
+// upTo, then trims the RAM delta log of the deltas no snapshot still needs
+// (format §15.9).
+func (f countFolder) FoldCounts(ctx context.Context, upTo uint64) error {
+	if err := f.c.Fold(ctx, upTo); err != nil {
+		return err
+	}
+	return f.c.Trim(ctx)
+}
 
 // openSystemTree returns system tree id of dir, creating it the first time a
 // store opens it; a concurrent creation is tolerated.
@@ -661,12 +951,15 @@ func (c *Components) Closing() bool { return c.closing.Load() }
 
 // Close shuts the store down in the order of format §15.8: refuse new work;
 // wait, bounded by ctx, until no reader or writer remains registered; stop the
-// prefetcher, purge and the rollback pool (pending rollbacks stay ABORTING for
-// the next open); return the id allocators' unused extents; stop the page
-// reclaimer; run the final checkpoint; then stop the evictor and close the
-// pager, the WAL, the data files and the arena. An in-memory store's
-// directory is deleted last. Close is idempotent; a second call returns the
-// first one's result.
+// metrics publisher, the prefetcher, purge and the rollback pool (pending
+// rollbacks stay ABORTING for the next open); return the id allocators'
+// unused extents; stop the page reclaimer; run the final checkpoint; then
+// stop the evictor and close the pager, the arena, the data files and the
+// WAL. A store that was never started (Assemble's caller failed before
+// [Components.Start], for example after a recovery error) runs no final
+// checkpoint and writes no page back. An in-memory store's directory is
+// deleted last. Close is idempotent; a second call returns the first one's
+// result.
 func (c *Components) Close(ctx context.Context) error {
 	c.closeOnce.Do(func() { c.closeErr = c.doClose(ctx) })
 	return c.closeErr
@@ -680,6 +973,7 @@ func (c *Components) doClose(ctx context.Context) error {
 		errs = append(errs, err)
 	}
 	if c.started.Load() {
+		c.Publisher.Close()
 		c.Prefetch.Close()
 		c.Purger.Close()
 		c.Rollback.Close()

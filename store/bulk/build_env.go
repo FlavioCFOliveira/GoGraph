@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sync/atomic"
 
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/store/btree"
@@ -21,11 +22,12 @@ import (
 // build_env.go — the paged-engine components a build writes through, and the
 // unlogged page writes of the build.
 //
-// The components are those the store open assembles (page cache, evictor,
-// pager, WAL, page allocators, B+tree directory and forest, page reclaimer,
-// chain store), built here over the new store because the build runs before
-// the store exists (NOTE on task 3462: when the shared component assembly of
-// graph/lpg/paged lands, this assembly may move to it).
+// The page cache and the page-level services over it (arena, frame and page
+// tables, evictor, pager, page logger, page allocators, page reclaimer,
+// B+tree directory and forest, chain store) are built by paged.NewCache, the
+// one assembly the store open (paged.Assemble) also uses, over the new
+// store's data files and the build's WAL; the build adds only its BulkWrite
+// ring and its budget accounts.
 //
 // Unlogged writes. Record pages (nodes.bin, rels.bin), dynamic and chain pages
 // (props.bin), space-map fields of props.bin and meta slots are changed in the
@@ -42,7 +44,7 @@ import (
 // background goroutines they own.
 type env struct {
 	budget    *memtrack.Budget
-	acctMeta  *memtrack.Account
+	cache     *paged.Cache
 	acctSort  *memtrack.Account
 	acctDict  *memtrack.Account
 	wal       *wal.Writer
@@ -54,7 +56,7 @@ type env struct {
 	pager     *pagecache.Pager
 	logger    *pagecache.PageLogger
 	ring      *pagecache.Ring
-	allocs    [pagefile.FileKindUndo + 1]*pagefile.Allocator
+	allocs    [7]*pagefile.Allocator
 	reclaimer *record.PageReclaimer
 	dir       *btree.Directory
 	forest    *btree.Forest
@@ -106,77 +108,26 @@ func (e *env) assemble(ctx context.Context, cfg *buildConfig) error {
 		return fmt.Errorf("%w: %w", ErrBuildBudget, err)
 	}
 	e.budget = budget
-	if e.acctMeta, err = budget.Account("bulk-pagecache-metadata"); err != nil {
-		return err
-	}
 	if e.acctSort, err = budget.Account("bulk-sort"); err != nil {
 		return err
 	}
 	if e.acctDict, err = budget.Account("bulk-dictionaries"); err != nil {
 		return err
 	}
-	if e.arena, err = pagecache.NewArena(cfg.cache, pagefile.PageSize); err != nil {
-		return fmt.Errorf("bulk: page cache arena: %w", err)
-	}
-	if e.frames, err = pagecache.NewFrameTable(e.arena.NumFrames(), e.acctMeta); err != nil {
-		return budgetErr("frame table", err)
-	}
-	if e.pages, err = pagecache.NewPageTable(int(pagefile.FileKindUndo)+1, e.acctMeta); err != nil {
-		return budgetErr("page table", err)
-	}
-	if e.evictor, err = pagecache.NewEvictor(&pagecache.EvictorConfig{Frames: e.frames, Pages: e.pages, Acct: e.acctMeta}); err != nil {
-		return budgetErr("evictor", err)
-	}
-	files := make(map[pagefile.FileKind]pagefile.File, 6)
-	for _, k := range pagefile.FileKinds() {
-		files[k] = e.files.File(k)
-	}
-	if e.pager, err = pagecache.NewPager(&pagecache.PagerConfig{
-		Arena: e.arena, Frames: e.frames, Pages: e.pages, Files: files,
-		Source: e.evictor, WAL: e.wal, Acct: e.acctMeta,
+	if e.cache, err = paged.NewCache(&paged.CacheConfig{
+		Files: e.files, WAL: e.wal, Budget: budget, Account: "bulk-pagecache-metadata",
+		PageCacheBytes: cfg.cache, Horizon: e.horizon, Clock: e.clock,
 	}); err != nil {
-		return budgetErr("pager", err)
+		return budgetErr("page cache", err)
 	}
-	if err := e.evictor.Start(e.pager); err != nil {
-		return fmt.Errorf("bulk: start evictor: %w", err)
-	}
-	if e.logger, err = pagecache.NewPageLogger(e.arena, e.frames, e.wal); err != nil {
-		return fmt.Errorf("bulk: page logger: %w", err)
-	}
+	pc := e.cache
+	e.arena, e.frames, e.pages, e.evictor, e.pager, e.logger = pc.Arena, pc.Frames, pc.Pages, pc.Evictor, pc.Pager, pc.Logger
+	e.allocs, e.reclaimer, e.dir, e.forest, e.chains = pc.Allocs, pc.Reclaimer, pc.Directory, pc.Forest, pc.Chains
 	if e.ring, err = pagecache.NewRing(&pagecache.RingConfig{Pager: e.pager, Evictor: e.evictor, Strategy: pagecache.BulkWrite}); err != nil {
 		return fmt.Errorf("bulk: bulk-write ring: %w", err)
 	}
-	for _, k := range []pagefile.FileKind{pagefile.FileKindProps, pagefile.FileKindDense, pagefile.FileKindIndex} {
-		a, err := pagefile.NewAllocator(pagefile.AllocatorConfig{Kind: k, File: e.files.File(k), Pages: e.pager})
-		if err != nil {
-			return fmt.Errorf("bulk: %s allocator: %w", k, err)
-		}
-		e.allocs[k] = a
-	}
-	if e.reclaimer, err = record.NewPageReclaimer(&record.PageReclaimerConfig{
-		Pager: e.pager, Frames: e.frames, Arena: e.arena, Logger: e.logger, WAL: e.wal,
-		Allocators: []*pagefile.Allocator{e.allocs[pagefile.FileKindIndex], e.allocs[pagefile.FileKindDense], e.allocs[pagefile.FileKindProps]},
-		Horizon:    e.horizon, Clock: e.clock,
-	}); err != nil {
-		return fmt.Errorf("bulk: page reclaimer: %w", err)
-	}
 	if err := e.reclaimer.Start(ctx); err != nil {
 		return fmt.Errorf("bulk: start page reclaimer: %w", err)
-	}
-	bc := btree.Config{Pager: e.pager, Arena: e.arena, Frames: e.frames, Logger: e.logger, WAL: e.wal, Reclaim: e.reclaimer}
-	bc.Alloc = e.allocs[pagefile.FileKindIndex]
-	if e.dir, err = btree.NewDirectory(bc); err != nil {
-		return fmt.Errorf("bulk: index.bin directory: %w", err)
-	}
-	bc.Alloc = e.allocs[pagefile.FileKindDense]
-	if e.forest, err = btree.NewForest(bc, btree.DenseDescriptor(e.weight.Copy)); err != nil {
-		return fmt.Errorf("bulk: dense forest: %w", err)
-	}
-	if e.chains, err = record.NewChainStore(record.ChainStoreConfig{
-		Pager: e.pager, Frames: e.frames, Arena: e.arena, Logger: e.logger,
-		Alloc: e.allocs[pagefile.FileKindProps], WAL: e.wal,
-	}); err != nil {
-		return fmt.Errorf("bulk: chain store: %w", err)
 	}
 	e.chainEnc = new(record.ChainPageEncoder)
 	e.dyn = new(record.DynPageImage)
@@ -448,23 +399,15 @@ func (e *env) flushAll(ctx context.Context) error {
 }
 
 // close stops the background goroutines and releases every component, in the
-// order of §15.8: reclaimer, ring, evictor (before the WAL), pager, WAL, data
-// files, page table, frame table, arena.
+// order of §15.8: ring, then the page cache (reclaimer, evictor before the
+// WAL, pager, page and frame tables, arena), WAL, data files.
 func (e *env) close(ctx context.Context) error {
 	var errs []error
-	if e.reclaimer != nil {
-		if err := e.reclaimer.Close(ctx); err != nil {
-			errs = append(errs, err)
-		}
-	}
 	if e.ring != nil {
 		e.ring.Close()
 	}
-	if e.evictor != nil {
-		e.evictor.Close()
-	}
-	if e.pager != nil {
-		if err := e.pager.Close(); err != nil {
+	if e.cache != nil {
+		if err := e.cache.Close(ctx); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -475,17 +418,6 @@ func (e *env) close(ctx context.Context) error {
 	}
 	if e.files != nil {
 		if err := e.files.Close(); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	if e.pages != nil {
-		e.pages.Close()
-	}
-	if e.frames != nil {
-		e.frames.Close()
-	}
-	if e.arena != nil {
-		if err := e.arena.Close(); err != nil {
 			errs = append(errs, err)
 		}
 	}

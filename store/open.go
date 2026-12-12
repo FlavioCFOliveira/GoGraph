@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
@@ -102,6 +103,9 @@ type Options[N comparable, W any] struct {
 	// [recovery.ErrCommittedTxnCorruptOp]. A recovery error that is not a
 	// corruption (an I/O error, a cancelled ctx) is returned whatever this
 	// says, and a clean recovery opens for writing whatever this says.
+	//
+	// A paged store has no read-only open: one whose WAL does not end cleanly
+	// is refused with an [*UncleanPagedError] whatever this says.
 	AllowUnclean bool
 	// SyncLatency, when non-nil, delays every WAL data fsync and directory fsync
 	// of the opened store by a seeded random duration ([wal.SyncLatency]). It is
@@ -132,6 +136,10 @@ type Opened[N comparable, W any] struct {
 	wlog     *wal.Writer // nil when readOnly
 	result   recovery.Result[N, W]
 	readOnly bool
+	// pg is the store-backed graph of a paged store, nil for the current
+	// engine; pagedRec its recovery outcome.
+	pg       *paged.Graph[N, W]
+	pagedRec *recovery.PagedOutcome
 }
 
 // ReadOnly reports whether the directory was opened read-only: its recovery
@@ -152,7 +160,9 @@ func (o *Opened[N, W]) Store() *txn.Store[N, W] { return o.store }
 // only.
 func (o *Opened[N, W]) Graph() *lpg.Graph[N, W] { return o.store.Graph() }
 
-// Recovery returns the recovery result this store was built from: the
+// Recovery returns the current engine's recovery result this store was built
+// from; it is the zero Result for a paged store ([Opened.PagedRecovery]). It
+// holds: the
 // recovered schema ([recovery.Result.Constraints], [recovery.Result.Indexes]),
 // the index payloads, the derived counters, and the replay diagnostics. Hand
 // it whole to the query layer (for the string/float64 Cypher engine,
@@ -160,9 +170,10 @@ func (o *Opened[N, W]) Graph() *lpg.Graph[N, W] { return o.store.Graph() }
 func (o *Opened[N, W]) Recovery() recovery.Result[N, W] { return o.result }
 
 // WAL returns the WAL writer the store appends to. It is exposed so a
-// background checkpointer can be wired to it. Do not close it directly: the
-// embedded [DB] owns it, and closing it out of order is the defect [DB.Close]
-// exists to prevent. It is nil on a read-only Opened.
+// background checkpointer can be wired to it (a paged store runs its own).
+// Do not close it directly: the embedded [DB] owns it, and closing it out of
+// order is the defect [DB.Close] exists to prevent. It is nil on a read-only
+// Opened.
 func (o *Opened[N, W]) WAL() *wal.Writer { return o.wlog }
 
 // Open is [OpenCtx] with a background context.
@@ -173,6 +184,20 @@ func Open[N comparable, W any](dir string, opts Options[N, W]) (*Opened[N, W], e
 // OpenCtx opens the durable store in dir for reading and writing. It is the
 // composed counterpart of [DB.Close]: the one correct reopen sequence, so an
 // embedder no longer hand-writes it and cannot drop recovered state.
+//
+// # Engine selection
+//
+// The directory's format selects the engine (storage format §3.3, D16a),
+// without writing anything: a paged store (WAL control file version 3) is
+// opened by the paged engine exactly as [OpenPagedCtx] opens it; paged data
+// files without a control file are refused with an [*UncommittedStoreError];
+// a control file version 3 without data files is refused as corruption
+// ([ErrCorruption]). Every other directory — a store of the current engine,
+// or an empty or absent directory, which becomes a new current-engine store —
+// is opened by the current engine as described below. [OpenPagedCtx] creates
+// a new paged store.
+//
+// # The current engine
 //
 // It runs, in order:
 //
@@ -269,6 +294,11 @@ func openCtx[N comparable, W any](ctx context.Context, dir string, opts Options[
 	}
 	if opts.Codec == nil {
 		return nil, fmt.Errorf("store: open %q: nil codec", dir)
+	}
+	// A probe that fails (an unreadable or damaged control file) leaves the
+	// directory to the current engine's recovery, which classifies it.
+	if f, _, ferr := inspectFormat(dir); ferr == nil && (f == formatPaged || f == formatUncommitted || f == formatLostData) {
+		return openPaged[N, W](ctx, dir, opts, nil, false)
 	}
 	res, err := recovery.OpenCtx(ctx, dir, recovery.Options[N, W]{
 		Codec:       opts.Codec,

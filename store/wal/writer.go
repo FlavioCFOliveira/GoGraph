@@ -93,7 +93,46 @@ type Options struct {
 	// of it are copied through the buffer in parallel; larger frames are written
 	// directly. A writer of any other version refuses a non-zero value.
 	BufferBytes int64
+	// StoreID is the store id of a [PagedVersion] writer's control file. When
+	// the control file is absent, the writer creates it at
+	// [ControlVersionPaged] with this id (storage format §3.2 step 3: the
+	// data files, created first, carry it); 0 draws a random id. When the
+	// file exists, a non-zero StoreID must equal its id, else the open fails
+	// with [ErrForeignStore]. A writer of any other version refuses a
+	// non-zero value.
+	StoreID uint64
+	// RefuseUncleanTail makes the open fail, before it removes, truncates or
+	// creates any segment, when its scan of the log stops at anything but
+	// the end of the log or a benign torn final frame: the error is an
+	// [*UncleanTailError] wrapping [ErrUncleanTail] and the scan's error. The
+	// paged store open sets it, because a store whose log does not end
+	// cleanly is refused without a write (storage format §15.7). False keeps
+	// the default: the damaged tail is left intact and appends land behind it.
+	RefuseUncleanTail bool
 }
+
+// ErrUncleanTail reports a log whose open-time scan stopped at a frame that
+// is not a benign torn final frame — a checksum mismatch, an undecodable
+// frame or a damaged segment set — when [Options.RefuseUncleanTail] is set.
+var ErrUncleanTail = errors.New("wal: the log does not end cleanly")
+
+// UncleanTailError is the error of an open refused by
+// [Options.RefuseUncleanTail]. It wraps [ErrUncleanTail] and Err, the error
+// the scan stopped at (for example [ErrCRCMismatch] or [ErrTornSegment]), so
+// errors.Is matches either. It is immutable once returned and safe for
+// concurrent reads.
+type UncleanTailError struct {
+	// Err is the error the scan stopped at.
+	Err error
+}
+
+// Error implements error.
+func (e *UncleanTailError) Error() string {
+	return fmt.Sprintf("%v: %v", ErrUncleanTail, e.Err)
+}
+
+// Unwrap returns [ErrUncleanTail] and Err.
+func (e *UncleanTailError) Unwrap() []error { return []error{ErrUncleanTail, e.Err} }
 
 // bufferBytes returns the WAL buffer size o selects for a writer of version v:
 // 0 for a writer that is not a [PagedVersion] writer.
@@ -110,6 +149,14 @@ func (o Options) bufferBytes(v uint16) (int64, error) {
 	default:
 		return o.BufferBytes, nil
 	}
+}
+
+// storeID returns the store id o requests for a writer of version v.
+func (o Options) storeID(v uint16) (uint64, error) {
+	if v != PagedVersion && o.StoreID != 0 {
+		return 0, fmt.Errorf("wal: StoreID applies to a paged (version %d) writer only", PagedVersion)
+	}
+	return o.StoreID, nil
 }
 
 // frameVersion returns the frame version o selects: [CurrentVersion] for 0.
@@ -290,6 +337,13 @@ type Writer struct {
 	asyncPrepare bool
 	storeID      uint64
 	segSize      int64
+	// wantStoreID is [Options.StoreID] and refuseUnclean
+	// [Options.RefuseUncleanTail]; both read only during open.
+	wantStoreID   uint64
+	refuseUnclean bool
+	// ckptHook is the checkpoint a [PagedVersion] writer's [Writer.Truncate]
+	// runs ([Writer.SetCheckpointHook]); nil until set.
+	ckptHook atomic.Pointer[func() error]
 
 	// Active-segment geometry, guarded by mu. A position p of the active
 	// segment lives at file offset fileBase + (p - segStart).
@@ -423,7 +477,13 @@ func OpenWithOptions(walPath string, opts Options) (*Writer, error) {
 		metrics.IncCounter("store.wal.Open.errors", 1)
 		return nil, err
 	}
-	w, err := openSegmented(walPath, osWALFS{}, dirFsync, opts.SyncLatency, segSize, true, version, bufBytes)
+	storeID, err := opts.storeID(version)
+	if err != nil {
+		releaseLock(lockFile)
+		metrics.IncCounter("store.wal.Open.errors", 1)
+		return nil, err
+	}
+	w, err := openSegmented(walPath, osWALFS{}, dirFsync, opts.SyncLatency, segSize, true, version, bufBytes, storeID, opts.RefuseUncleanTail)
 	if err != nil {
 		releaseLock(lockFile)
 		metrics.IncCounter("store.wal.Open.errors", 1)
@@ -436,8 +496,13 @@ func OpenWithOptions(walPath string, opts Options) (*Writer, error) {
 // openSegmented is the body shared by every segmented constructor.
 //
 // bufBytes is the WAL buffer of a [PagedVersion] writer, 0 for any other.
-func openSegmented(walPath string, fsys walFS, dirFsync func(string) error, lat *SyncLatency, segSize int64, asyncPrepare bool, version uint16, bufBytes int64) (*Writer, error) {
+//
+// storeID is [Options.StoreID] (paged writers only); refuseUnclean is
+// [Options.RefuseUncleanTail].
+func openSegmented(walPath string, fsys walFS, dirFsync func(string) error, lat *SyncLatency, segSize int64, asyncPrepare bool, version uint16, bufBytes int64, storeID uint64, refuseUnclean bool) (*Writer, error) {
 	w := &Writer{
+		wantStoreID:         storeID,
+		refuseUnclean:       refuseUnclean,
 		frameVersion:        version,
 		fsys:                fsys,
 		dirFsync:            dirFsync,
@@ -456,7 +521,14 @@ func openSegmented(walPath string, fsys walFS, dirFsync func(string) error, lat 
 	if err != nil {
 		return nil, err
 	}
-	if !ok {
+	if ok {
+		if err := checkControlEngine(c.Version, familyFor(version)); err != nil {
+			return nil, err
+		}
+		if storeID != 0 && c.StoreID != storeID {
+			return nil, fmt.Errorf("%w: control file store id %#x, want %#x", ErrForeignStore, c.StoreID, storeID)
+		}
+	} else {
 		if c, err = w.initControl(lfs); err != nil {
 			return nil, err
 		}
@@ -496,7 +568,9 @@ func (w *Writer) closeFiles() {
 }
 
 // initControl creates the control file of a directory that has none: a fresh
-// store, at [ControlVersion], or a legacy single-file store being migrated, at
+// paged store, at [ControlVersionPaged] with [Options.StoreID] (or a random
+// id), a fresh current-engine store, at [ControlVersion], or a legacy
+// single-file store being migrated, at
 // [ControlVersionLegacy], because its history was written by a build that
 // predates the current edge-property format; recovery raises it with
 // [Writer.MarkFormatCurrent] once that history is folded.
@@ -520,15 +594,20 @@ func (w *Writer) initControl(lfs LogFS) (Control, error) {
 		// store is migrated by internal/migrate, not by the paged writer).
 		return Control{}, fmt.Errorf("%w: a paged writer does not migrate the legacy log %q", ErrUnsupportedVersion, w.path)
 	}
-	id, err := newStoreID()
-	if err != nil {
-		return Control{}, err
+	id := w.wantStoreID
+	if id == 0 {
+		if id, err = newStoreID(); err != nil {
+			return Control{}, err
+		}
 	}
 	c := Control{
 		StoreID:          id,
 		PrevFramePosAtOR: NoFramePos,
 		CreatedUnixNano:  uint64(time.Now().UnixNano()),
 		Version:          ControlVersion,
+	}
+	if w.frameVersion == PagedVersion {
+		c.Version = ControlVersionPaged
 	}
 	if migrating {
 		c.Flags = ControlLegacyV1Pending
@@ -574,13 +653,6 @@ func (w *Writer) attachSegments(lfs LogFS) error {
 		return err
 	}
 	list := log.list
-	removed := false
-	for _, p := range append(list.unfinished, list.leftovers...) {
-		if err := w.fsys.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("wal: remove stale segment %q: %w", p, err)
-		}
-		removed = true
-	}
 	retained := list.segs[list.start:]
 	if len(list.segs) == 0 {
 		retained = nil
@@ -588,6 +660,17 @@ func (w *Writer) attachSegments(lfs LogFS) error {
 	for range log.Frames() {
 	}
 	tailErr := log.TailError()
+	if w.refuseUnclean && tailErr != nil && !errors.Is(tailErr, ErrTornFrame) {
+		// Refused before any segment is removed, truncated or created.
+		return &UncleanTailError{Err: tailErr}
+	}
+	removed := false
+	for _, p := range append(list.unfinished, list.leftovers...) {
+		if err := w.fsys.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("wal: remove stale segment %q: %w", p, err)
+		}
+		removed = true
+	}
 	end := log.TailOffset()
 	w.appendedPos, w.durablePos = end, end
 	w.insertPos.Store(end)
@@ -1610,7 +1693,8 @@ func (w *Writer) MarkCheckpoint(redoPos int64) error {
 }
 
 // ControlVersion returns the version of the control file the writer last read
-// or wrote: [ControlVersionLegacy] or [ControlVersion]. It is 0 for a writer
+// or wrote: [ControlVersionLegacy], [ControlVersion] or [ControlVersionPaged].
+// It is 0 for a writer
 // without segments. Safe for concurrent use.
 func (w *Writer) ControlVersion() uint16 {
 	if !w.segmented {
@@ -1645,7 +1729,7 @@ func (w *Writer) MarkFormatCurrent() error {
 	}
 	w.ctlMu.Lock()
 	defer w.ctlMu.Unlock()
-	if w.ctl.Version == ControlVersion || w.ctl.Version == 0 {
+	if w.ctl.Version == ControlVersion || w.ctl.Version == ControlVersionPaged || w.ctl.Version == 0 {
 		return nil
 	}
 	c := w.ctl
@@ -1747,12 +1831,65 @@ func (w *Writer) ReclaimSegments() (int64, error) {
 	return reclaimed, nil
 }
 
+// ErrNoCheckpointHook is returned by [Writer.Truncate] on a [PagedVersion]
+// writer that has no checkpoint hook ([Writer.SetCheckpointHook]): the log is
+// left untouched, because a paged log's redo position must always name a
+// CHECKPOINT record (storage format §15.7 step 3).
+var ErrNoCheckpointHook = errors.New("wal: a paged log is truncated only by a checkpoint, and no checkpoint hook is set")
+
+// SetCheckpointHook sets the checkpoint [Writer.Truncate] runs on a
+// [PagedVersion] writer. fn must perform a whole fuzzy checkpoint of the
+// store (storage format §15.3): [Writer.BeginCheckpoint], the write-back and
+// fsync of every page changed below its P0, the CHECKPOINT record with redo
+// LSN P0 made durable, [Writer.MarkCheckpoint] and [Writer.ReclaimSegments].
+// The store open sets it to its checkpointer's synchronous run. A nil fn
+// clears the hook. It returns [ErrNotPaged] on any other writer. Safe for
+// concurrent use.
+func (w *Writer) SetCheckpointHook(fn func() error) error {
+	if w.pl == nil {
+		return ErrNotPaged
+	}
+	if fn == nil {
+		w.ckptHook.Store(nil)
+		return nil
+	}
+	w.ckptHook.Store(&fn)
+	return nil
+}
+
+// truncatePaged is [Writer.Truncate] on a [PagedVersion] writer: it runs the
+// checkpoint hook, which appends a CHECKPOINT record whose redo position the
+// control file then names, and returns the log bytes the checkpoint released
+// (the advance of the oldest retained position).
+func (w *Writer) truncatePaged() (int64, error) {
+	fn := w.ckptHook.Load()
+	if fn == nil {
+		metrics.IncCounter("store.wal.Truncate.errors", 1)
+		return 0, ErrNoCheckpointHook
+	}
+	w.ctlMu.Lock()
+	before := int64(w.ctl.OldestRetainedPos) //nolint:gosec // G115: positions are bounded
+	w.ctlMu.Unlock()
+	if err := (*fn)(); err != nil {
+		metrics.IncCounter("store.wal.Truncate.errors", 1)
+		return 0, fmt.Errorf("wal: truncate by checkpoint: %w", err)
+	}
+	w.ctlMu.Lock()
+	after := int64(w.ctl.OldestRetainedPos) //nolint:gosec // G115: positions are bounded
+	w.ctlMu.Unlock()
+	return max(after-before, 0), nil
+}
+
 // Truncate discards every frame written so far. It is a test and maintenance
 // helper, not a checkpoint path; the caller must already hold a snapshot that
 // covers every frame.
 //
-// On a [PagedVersion] writer the end of the log also becomes the FPI horizon,
-// and the active segment is rolled over only when it holds a frame.
+// On a [PagedVersion] writer it runs the checkpoint hook
+// ([Writer.SetCheckpointHook]) instead, so the redo position it leaves always
+// names a CHECKPOINT record (storage format §15.7; coordinator decision on
+// task 3447): the frames below the checkpoint's P0 are released, and the hook
+// writes back the pages they changed first, so no snapshot is required. It
+// returns [ErrNoCheckpointHook], touching nothing, when no hook is set.
 //
 // On a segmented writer it rolls the active segment over (making it durable),
 // writes the control file with [ControlPrefixTruncated] and OR at the current
@@ -1770,8 +1907,8 @@ func (w *Writer) Truncate() (int64, error) {
 	if !w.segmented {
 		return w.truncateSingleFile()
 	}
-	if p := w.pl; p != nil {
-		return p.truncate()
+	if w.pl != nil {
+		return w.truncatePaged()
 	}
 	w.mu.Lock()
 	if w.syncErr != nil {

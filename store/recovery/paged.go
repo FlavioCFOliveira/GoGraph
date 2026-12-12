@@ -59,7 +59,8 @@ import (
 //     the rollback pool ([undo.RollbackPool.RecoverLoser]). No loser is undone
 //     before RecoverPaged returns (DECISION 4303 on task 3394).
 //  6. Interrupted tree releases are completed
-//     ([btree.Directory.ResumeReleases]) and the RETIRED pages of the space
+//     ([btree.Directory.ResumeReleases]), the caller's [PagedConfig.BeforeReclaim]
+//     step runs (the statistics cleanup), and the RETIRED pages of the space
 //     maps are queued for freeing ([record.PageReclaimer.Recover]).
 //
 // Pages are read only through the Pager (bounded cache, bounded I/O): open
@@ -117,6 +118,13 @@ type PagedConfig struct {
 	// of dense.bin and index.bin.
 	Directory *btree.Directory
 	Reclaimer *record.PageReclaimer
+	// BeforeReclaim, when non-nil, runs after the interrupted tree releases
+	// are completed and before the RETIRED pages are queued (§15.7 step 7a):
+	// the store open passes the statistics cleanup
+	// (record.StatsStore.Recover), whose retirements must precede
+	// [record.PageReclaimer.Recover] so that no page is queued twice. An
+	// error fails RecoverPaged.
+	BeforeReclaim func(ctx context.Context) error
 	// Acct, when non-nil, is charged for the recovery-time tables (stream
 	// tracking, undo-page positions, kept count deltas) and released when
 	// RecoverPaged returns.
@@ -283,6 +291,11 @@ func RecoverPaged(ctx context.Context, cfg *PagedConfig) (*PagedOutcome, error) 
 	// Step 7a: interrupted releases, then the retired pages.
 	if err := cfg.Directory.ResumeReleases(ctx); err != nil {
 		return nil, fmt.Errorf("recovery: resume tree releases: %w", err)
+	}
+	if cfg.BeforeReclaim != nil {
+		if err := cfg.BeforeReclaim(ctx); err != nil {
+			return nil, fmt.Errorf("recovery: before queueing retired pages: %w", err)
+		}
 	}
 	n, err := cfg.Reclaimer.Recover(ctx)
 	if err != nil {

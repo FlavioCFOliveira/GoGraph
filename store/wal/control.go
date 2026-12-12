@@ -121,7 +121,34 @@ const (
 	// the file with [ErrControlCorrupt], which is what keeps such a build away
 	// from a migrated store.
 	ControlVersion uint16 = 2
+	// ControlVersionPaged is the control version of a paged-engine store
+	// (docs/storage-format-v1.md §3.1): its log holds only [PagedVersion]
+	// frames and its store id is the one every data file header carries. A
+	// paged store's control file is written after its data files, and its
+	// durable rename is the store's creation commit point (§3.2 step 3). A
+	// current-engine writer or log reader refuses it, and a paged writer or
+	// log reader refuses every other version, with [ErrEngineMismatch].
+	ControlVersionPaged uint16 = 3
 )
+
+// ErrEngineMismatch reports a control file whose version belongs to the other
+// storage engine: a [ControlVersionPaged] file opened by the current engine,
+// or a [ControlVersionLegacy] or [ControlVersion] file opened by the paged
+// engine (storage format §3.3).
+var ErrEngineMismatch = errors.New("wal: the control file belongs to the other storage engine")
+
+// checkControlEngine reports whether a control file of version v may be
+// opened by a writer or reader of frame family fam.
+func checkControlEngine(v uint16, fam frameFamily) error {
+	if v == 0 {
+		v = ControlVersion
+	}
+	paged := fam == familyPaged
+	if paged != (v == ControlVersionPaged) {
+		return fmt.Errorf("%w: control version %d", ErrEngineMismatch, v)
+	}
+	return nil
+}
 
 const (
 	controlSize   = 64
@@ -153,8 +180,9 @@ type Control struct {
 	CreatedUnixNano uint64
 	// Flags holds [ControlPrefixTruncated] and [ControlLegacyV1Pending].
 	Flags uint32
-	// Version is the control version: [ControlVersionLegacy] or
-	// [ControlVersion]. Zero is encoded as [ControlVersion].
+	// Version is the control version: [ControlVersionLegacy],
+	// [ControlVersion] or [ControlVersionPaged]. Zero is encoded as
+	// [ControlVersion].
 	Version uint16
 }
 
@@ -201,7 +229,7 @@ func decodeControl(b []byte) (Control, error) {
 
 // knownControlVersion reports whether v is a control version this build reads.
 func knownControlVersion(v uint16) bool {
-	return v == ControlVersionLegacy || v == ControlVersion
+	return v == ControlVersionLegacy || v == ControlVersion || v == ControlVersionPaged
 }
 
 // newStoreID draws a non-zero random 64-bit store id.
@@ -406,6 +434,15 @@ func readAllFS(fsys LogFS, path string) ([]byte, error) {
 	}
 	defer func() { _ = rc.Close() }()
 	return io.ReadAll(rc)
+}
+
+// ReadControl reads and validates the control file of the write-ahead log at
+// walPath on the operating-system filesystem, taking no lock and writing
+// nothing. ok is false when the file does not exist; err is
+// [ErrControlCorrupt] for a damaged file. It is the probe of the store open's
+// format gate (storage format §3.3). Safe for concurrent use.
+func ReadControl(walPath string) (c Control, ok bool, err error) {
+	return readControl(osLogFS{}, walPath)
 }
 
 // readControl reads and validates the control file of walPath. ok is false

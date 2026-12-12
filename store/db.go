@@ -68,6 +68,14 @@
 // one finish before calling Close (a Bolt server does this by draining its
 // connections in [bolt/server.Server.Shutdown] before tearing down the DB).
 // See docs/persistence.md ("Composed shutdown").
+//
+// # The paged engine
+//
+// A store in the paged format (storage format v1, sprint 382) is opened by
+// [OpenPagedCtx], or by [OpenCtx], whose format gate selects the engine; the
+// current engine keeps opening every other directory until it is retired
+// (D16a). A paged [DB] owns the paged engine, whose Close runs the shutdown
+// order of storage format §15.8 (see [DB.CloseCtx]).
 package store
 
 import (
@@ -128,8 +136,11 @@ type Checkpointer interface {
 // expected live heap; at that headroom the measured peak fell by 13–17%. See
 // docs/benchmarks/node-growth-peak-2026-11-23.md.
 type DB struct {
-	cp             Checkpointer // nil when the DB owns no checkpointer
-	closeErr       error
+	cp       Checkpointer // nil when the DB owns no checkpointer
+	closeErr error
+	// closeFn, set for a paged store, runs the paged engine's whole
+	// shutdown (storage format §15.8) in place of steps 1 to 3.
+	closeFn        func(context.Context) error
 	wal            *wal.Writer
 	quiesce        func(func() error) error // nil when the embedder quiesces writers itself
 	closeOnce      sync.Once
@@ -268,6 +279,22 @@ func (d *DB) Close() error {
 // completion regardless of ctx so the goroutine is always joined and the WAL
 // always closed — abandoning them on ctx cancellation would reintroduce the
 // goroutine/file-handle leak this type exists to prevent.
+//
+// # A paged store
+//
+// On a paged store ([Opened.IsPaged]) a checkpointer supplied with
+// [WithCheckpointer] is stopped first, then the paged engine's shutdown runs
+// in the order of storage format §15.8: new transactions are refused; Close
+// waits, bounded by ctx, until no reader or writer remains registered; the
+// metrics publisher, the prefetcher, purge and the rollback pool stop
+// (pending rollbacks stay ABORTING for the next open); the id allocators
+// return their unused extents; the page reclaimer stops; the final checkpoint
+// writes back every dirty page, fsyncs the data files and records the redo
+// position; then the evictor stops and the pager, the page cache, the data
+// files and the WAL are closed. ctx bounds the wait and the final checkpoint;
+// the goroutines are always stopped and the files always closed. When ctx
+// expires before the transactions left, the error reports it and the final
+// checkpoint is skipped by ctx, so the next open recovers from the WAL.
 func (d *DB) CloseCtx(ctx context.Context) error {
 	defer metrics.Time("store.DB.Close").Stop()
 	d.closeOnce.Do(func() {
@@ -306,6 +333,10 @@ func (d *DB) closeOnce0(ctx context.Context) error {
 	// no WAL call can race the close below.
 	if d.cp != nil {
 		d.cp.Stop()
+	}
+	if d.closeFn != nil {
+		// A paged store: its engine owns the WAL and the whole shutdown order.
+		return d.closeFn(ctx)
 	}
 	// Step 3: close the WAL. Now that the loop is gone the only remaining
 	// writers are in-flight transactions; when a quiesce callback is wired

@@ -130,7 +130,11 @@ func OpenFSWithOptions(fsys walFS, walPath string, opts Options) (*Writer, error
 	if err != nil {
 		return nil, err
 	}
-	w, err := openSegmented(walPath, fsys, dirFsync, opts.SyncLatency, segSize, false, version, bufBytes)
+	storeID, err := opts.storeID(version)
+	if err != nil {
+		return nil, err
+	}
+	w, err := openSegmented(walPath, fsys, dirFsync, opts.SyncLatency, segSize, false, version, bufBytes, storeID, opts.RefuseUncleanTail)
 	if err != nil {
 		return nil, fmt.Errorf("wal: OpenFS %q: %w", walPath, err)
 	}

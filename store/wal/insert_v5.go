@@ -696,55 +696,6 @@ func (p *pagedLog) beginCheckpoint() (int64, error) {
 	return p0, nil
 }
 
-// truncate is [Writer.Truncate] on a paged writer: the log up to its current
-// end is written, the active segment is rolled over when it holds a frame, the
-// end becomes the FPI horizon and the redo point, and older segments are
-// unlinked.
-func (p *pagedLog) truncate() (int64, error) {
-	w := p.w
-	p.writeMu.Lock()
-	if p.shut {
-		p.unlockWrite()
-		return 0, ErrWriterClosed
-	}
-	p.resMu.Lock()
-	if err := p.admitLocked(); err != nil {
-		p.resMu.Unlock()
-		p.unlockWrite()
-		return 0, err
-	}
-	end := p.resPos
-	w.fpiHorizon.Store(end)
-	if p.planSegBytes > segHeaderSize {
-		p.bounds = append(p.bounds, segBoundary{pos: end, prevFramePos: p.resLast})
-		p.planSegBytes = segHeaderSize
-	}
-	old := p.flipLocked()
-	p.resMu.Unlock()
-	p.waitDrained(old)
-	err := p.writeLocked(end)
-	if err == nil {
-		err = p.syncLocked()
-	}
-	p.unlockWrite()
-	if err != nil {
-		metrics.IncCounter("store.wal.Truncate.errors", 1)
-		return 0, err
-	}
-	w.ctlMu.Lock()
-	oldest := int64(w.ctl.OldestRetainedPos) //nolint:gosec // G115: positions are bounded
-	w.ctlMu.Unlock()
-	if err := w.MarkCheckpoint(end); err != nil {
-		metrics.IncCounter("store.wal.Truncate.errors", 1)
-		return 0, err
-	}
-	if _, err := w.ReclaimSegments(); err != nil {
-		metrics.IncCounter("store.wal.Truncate.errors", 1)
-		return 0, err
-	}
-	return end - oldest, nil
-}
-
 // close is [Writer.Close] on a paged writer: reservations are refused, every
 // reserved frame is written and fsynced, and the files and the lock released.
 func (p *pagedLog) close() error {
