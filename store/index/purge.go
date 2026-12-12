@@ -30,10 +30,12 @@ import (
 // (store/record.SlotPurger) clears the slot or cuts the chain below T's
 // version and before any id is released: an entry keyed by an id is removed
 // before the id can be reused (as dense entries are, 3436 DECISION 4636).
-// When the walk does not reach R — the slot was cleared or the chain cut by an
-// earlier run that crashed after logging, or an unpurged later transaction's
-// purge already cut it — nothing is removed: a re-run is idempotent and a
-// missed removal only leaves a candidate the recheck rejects.
+// When the chain from the head does not reach R — the slot was cleared or the
+// chain cut by an earlier run that crashed after logging, or an unpurged later
+// transaction's purge already cut it — nothing is read of V0 and nothing is
+// removed: the cut freed V0's out-of-line storage, which may since belong to
+// another record. A re-run is idempotent and a missed removal only leaves a
+// candidate the recheck rejects.
 
 // Purger implements [undo.RecordPurger]: it removes the stale index entries of
 // the node and relationship versions purge retires, then passes every record
@@ -51,6 +53,8 @@ type Purger struct {
 	rb      undo.ReadBuffer
 	nb      record.NodeBuffer
 	relb    record.RelBuffer
+	headNB  record.NodeBuffer // the head version, read before V0 is decoded
+	headRB  record.RelBuffer
 	cands   []cand
 	lbls    []uint32
 	arena   []byte
@@ -139,7 +143,15 @@ func (p *Purger) purgeEntity(ctx context.Context, tx undo.PurgeTx, rec *undo.Rec
 	if !prev.InUse() || prev.Has(record.FlagDeleted) {
 		return nil // V0 carried nothing
 	}
-	var err error
+	// Reachability first: once the record purger of an earlier run cut the
+	// chain below R (or cleared the slot), it has also freed the out-of-line
+	// storage of R's before-image V0 in the same record, and that storage may
+	// since belong to another record. V0 is decoded only while R is reachable
+	// (task 3480 FINDING 5299: a restart re-walk read a freed, reused run).
+	head, reached, err := p.reach(ctx, rec, e, id)
+	if err != nil || !reached {
+		return err
+	}
 	if e == EntityNode {
 		err = p.nodeVersion(ctx, id, prev, rec.Image, true)
 	} else {
@@ -148,11 +160,78 @@ func (p *Purger) purgeEntity(ctx context.Context, tx undo.PurgeTx, rec *undo.Rec
 	if err != nil || len(p.cands) == 0 {
 		return err
 	}
-	reached, err := p.walk(ctx, rec, e, id)
+	reached, err = p.walk(ctx, rec, e, id, head)
 	if err != nil || !reached {
 		return err
 	}
 	return p.remove(ctx, tx, e, id)
+}
+
+// headVersion is the head of an entity as [Purger.reach] read it, into the
+// purger's head buffers: its header and, for a live head, its record.
+type headVersion struct {
+	nr *record.NodeRecord
+	rr *record.RelRecord
+	h  record.Header
+}
+
+// reach reads the head of entity id and reports whether its version chain
+// still names rec: the head's undo pointer, or a back-link of the UPDATE
+// records below it (read from the undo log, which holds them while T is
+// unpurged), is rec.Ptr. It decodes no before-image. An unreachable rec — the
+// slot cleared or the chain cut by an earlier run, an insert or a null pointer
+// reached first, or the walk bound hit — is counted and reported false.
+func (p *Purger) reach(ctx context.Context, rec *undo.Record, e Entity, id uint64) (headVersion, bool, error) {
+	var hv headVersion
+	target := undo.TargetNode
+	if e == EntityNode {
+		nr, err := p.x.nodes.Read(ctx, id, &p.headNB)
+		if err != nil {
+			return hv, false, err
+		}
+		hv.nr, hv.h = nr, nr.Slot.Header
+	} else {
+		target = undo.TargetRel
+		rr, err := p.x.rels.Read(ctx, id, &p.headRB)
+		if err != nil {
+			return hv, false, err
+		}
+		hv.rr, hv.h = rr, rr.Slot.Header
+	}
+	h := hv.h
+	for steps := 0; ; steps++ {
+		switch {
+		case !h.InUse():
+			p.unreachable.Add(1)
+			return hv, false, nil
+		case h.UndoPtr == rec.Ptr:
+			return hv, true, nil
+		case h.Has(record.FlagInserted) || h.UndoPtr.IsNull():
+			p.unreachable.Add(1)
+			return hv, false, nil
+		case steps >= record.MaxSupersedeWalk:
+			p.walkLimit.Add(1)
+			return hv, false, nil
+		}
+		if err := ctx.Err(); err != nil {
+			return hv, false, err
+		}
+		want := undo.Expect{Kind: undo.KindUpdate, TargetKind: target, TargetID: id}
+		if h.Uncommitted() {
+			want.TxID = h.Stamp
+		}
+		u, err := p.x.undo.Read(ctx, h.UndoPtr, want, &p.rb)
+		if err != nil {
+			return hv, false, err
+		}
+		if u.Flags&undo.FlagInserted != 0 {
+			return hv, false, corrupt("insert undo record named by a version that is not INSERTED")
+		}
+		h = record.HeaderFromWords(u.PrevHeader)
+		if err := h.Validate(); err != nil {
+			return hv, false, err
+		}
+	}
 }
 
 // trim drops scratch that grew past maxRetainedBytes.
@@ -164,36 +243,24 @@ func (p *Purger) trim() {
 	}
 }
 
-// walk justifies the candidates against every version from the head of
-// entity id down to the version rec's write produced, and reports whether it
-// reached that version.
-func (p *Purger) walk(ctx context.Context, rec *undo.Record, e Entity, id uint64) (bool, error) {
+// walk justifies the candidates against every version from head, the head of
+// entity id that [Purger.reach] read, down to the version rec's write
+// produced, and reports whether it reached that version.
+func (p *Purger) walk(ctx context.Context, rec *undo.Record, e Entity, id uint64, head headVersion) (bool, error) {
 	target := undo.TargetNode
 	if e == EntityRel {
 		target = undo.TargetRel
 	}
-	var h record.Header
-	if e == EntityNode {
-		nr, err := p.x.nodes.Read(ctx, id, &p.nb)
+	h := head.h
+	if h.InUse() && !h.Has(record.FlagDeleted) {
+		var err error
+		if e == EntityNode {
+			err = p.justifyNode(ctx, id, head.nr.Slot.Desc, head.nr.Body)
+		} else {
+			err = p.justifyRel(ctx, head.rr)
+		}
 		if err != nil {
 			return false, err
-		}
-		h = nr.Slot.Header
-		if h.InUse() && !h.Has(record.FlagDeleted) {
-			if err := p.justifyNode(ctx, id, nr.Slot.Desc, nr.Body); err != nil {
-				return false, err
-			}
-		}
-	} else {
-		rr, err := p.x.rels.Read(ctx, id, &p.relb)
-		if err != nil {
-			return false, err
-		}
-		h = rr.Slot.Header
-		if h.InUse() && !h.Has(record.FlagDeleted) {
-			if err := p.justifyRel(ctx, rr); err != nil {
-				return false, err
-			}
 		}
 	}
 	for steps := 0; ; steps++ {

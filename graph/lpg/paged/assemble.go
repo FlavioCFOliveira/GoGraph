@@ -870,7 +870,9 @@ func (c *Cache) Close(ctx context.Context) error {
 // purge, prefetcher (after the evictor, which runs since Assemble),
 // checkpointer and metrics publisher. It runs once, after the recovery
 // [Assemble] ran (format §15.7) and before the first transaction; ctx bounds
-// the schema reads only, the goroutines live until [Components.Close].
+// the schema reads only, the goroutines live until [Components.Close]. When
+// the schema load fails nothing has started, and Close then releases the
+// components without a final checkpoint, as after a failed Assemble.
 func (c *Components) Start(ctx context.Context) error {
 	if c.closing.Load() {
 		return ErrClosed
@@ -879,6 +881,11 @@ func (c *Components) Start(ctx context.Context) error {
 		return nil
 	}
 	if err := c.loadSchema(ctx); err != nil {
+		// Nothing has started: Close releases the components as after a
+		// failed Assemble (no final checkpoint, no page write-back) instead
+		// of running the shutdown of a started engine, whose stop function
+		// does not exist yet (task 3480: a nil dereference in Close).
+		c.started.Store(false)
 		return err
 	}
 	c.life, c.stop = context.WithCancel(context.WithoutCancel(ctx))
