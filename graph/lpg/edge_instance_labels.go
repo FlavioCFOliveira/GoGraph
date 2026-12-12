@@ -61,7 +61,14 @@ type edgeInstanceLabelShard struct {
 // error wrapping [ErrDirectWriteConflict], and changes nothing, while another
 // transaction holds an uncommitted write on the instance's per-ordinal types. The refusal is retryable. See
 // [ErrDirectWriteConflict].
+//
+// On a graph with a storage backend ([BackendData]) it returns
+// [ErrBackendUnsupported] and changes nothing: the store has no CREATE
+// ordinals (D565).
 func (g *Graph[N, W]) SetEdgeLabelAt(src, dst N, idx int64, name string) error {
+	if g.bdata != nil {
+		return unsupportedAt("SetEdgeLabelAt")
+	}
 	if err := g.refuseIndexedRawEdgeWrite(); err != nil {
 		return err
 	}
@@ -147,7 +154,13 @@ func (g *Graph[N, W]) setEdgeLabelAtInfo(src, dst N, idx int64, name string, tx 
 // It reads the newest COMMITTED state: a version no transaction has published
 // is stepped back over (rmp #2965, round 5). A transaction reads its own
 // writes through [Graph.WriterViewOf].
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (g *Graph[N, W]) EdgeLabelsAt(src, dst N, idx int64) []string {
+	if g.bdata != nil {
+		return nil
+	}
 	var cs Snapshot // the read position: newest committed (rmp #2965)
 	return g.EdgeLabelsAtAsOf(src, dst, idx, g.latestCommitted(&cs))
 }
@@ -156,7 +169,13 @@ func (g *Graph[N, W]) EdgeLabelsAt(src, dst N, idx int64) []string {
 // snapshot reads the current value; see snapshot_read.go.
 //
 // Safe for concurrent use.
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (g *Graph[N, W]) EdgeLabelsAtAsOf(src, dst N, idx int64, snap *Snapshot) []string {
+	if g.bdata != nil {
+		return nil
+	}
 	if idx <= 0 {
 		return nil
 	}
@@ -205,7 +224,14 @@ func (g *Graph[N, W]) EdgeLabelsAtAsOf(src, dst N, idx int64, snap *Snapshot) []
 //
 // The error return is a breaking change: RemoveEdgeInstance used to return
 // nothing.
+//
+// On a graph with a storage backend ([BackendData]) it returns
+// [ErrBackendUnsupported] and changes nothing: the store has no CREATE
+// ordinals (D565).
 func (g *Graph[N, W]) RemoveEdgeInstance(src, dst N, idx int64) error {
+	if g.bdata != nil {
+		return unsupportedAt("RemoveEdgeInstance")
+	}
 	if err := g.refuseIndexedRawEdgeWrite(); err != nil {
 		return err
 	}

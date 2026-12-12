@@ -19,9 +19,11 @@ package lpg
 // (the view a snapshot is read through, which then exposes the backend's view
 // through [ReadView.Paged]), the graph.GraphV2 surface (Order, Size, HasEdge,
 // View, AddNode, AddEdge, RemoveEdge), [Graph.SharedMemoryBudget] and
-// [Graph.CloseCtx]. Nothing else routes: the rest of Graph's surface reads and
-// writes the in-memory engine, which on a backed graph is an empty skeleton
-// that ported callers do not use.
+// [Graph.CloseCtx]. A backend that also implements [BackendData] receives the
+// label, property and edge mutators, the batch brackets and the label and
+// property readers (backend_data.go, D563–D565). The rest of Graph's surface
+// reads and writes the in-memory engine, which on a backed graph is an empty
+// skeleton that ported callers do not use.
 
 import (
 	"context"
@@ -93,6 +95,9 @@ func (g *Graph[N, W]) AttachBackend(b Backend[N, W]) error {
 		return ErrBackendAttached
 	}
 	g.backend = b
+	if d, ok := b.(BackendData[N, W]); ok {
+		g.bdata = d
+	}
 	return nil
 }
 

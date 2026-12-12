@@ -56,6 +56,7 @@ package lpg
 
 import (
 	"cmp"
+	"fmt"
 	"slices"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
@@ -271,7 +272,14 @@ func (g *Graph[N, W]) ForEachPairOverflowRelTypeByID(srcID, dstID graph.NodeID, 
 // wrapping [ErrDirectWriteConflict], reporting false and changing nothing, while
 // another transaction holds an uncommitted write on src's adjacency or the
 // pair's overflow relationship types. The refusal is retryable.
+//
+// On a graph with a storage backend ([BackendData]) it returns
+// [ErrRelTypeImmutable] and changes nothing: the store fixes a relationship's
+// type at creation (D565).
 func (g *Graph[N, W]) SetEdgeRelTypeAtSlotByID(srcID, dstID graph.NodeID, ordinal int, name string) (bool, error) {
+	if g.bdata != nil {
+		return false, fmt.Errorf("%w: SetEdgeRelTypeAtSlotByID", ErrRelTypeImmutable)
+	}
 	if err := g.refuseIndexedRawEdgeWrite(); err != nil {
 		return false, err
 	}
@@ -415,7 +423,14 @@ func mergeSlotColumn(cur, enc uint32) (uint32, int) {
 // wrapping [ErrDirectWriteConflict], reporting false and changing nothing, while
 // another transaction holds an uncommitted write on the pair's overflow
 // relationship types. The refusal is retryable.
+//
+// On a graph with a storage backend ([BackendData]) it returns
+// [ErrRelTypeImmutable] and changes nothing: the store fixes a relationship's
+// type at creation (D565).
 func (g *Graph[N, W]) AddEdgeRelTypeOverflowByID(srcID, dstID graph.NodeID, name string) (bool, error) {
+	if g.bdata != nil {
+		return false, fmt.Errorf("%w: AddEdgeRelTypeOverflowByID", ErrRelTypeImmutable)
+	}
 	if err := g.refuseIndexedRawEdgeWrite(); err != nil {
 		return false, err
 	}

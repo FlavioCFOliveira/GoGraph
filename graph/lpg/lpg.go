@@ -443,6 +443,9 @@ type Graph[N comparable, W any] struct {
 	// backend is the storage backend of a graph built by graph/lpg/paged, nil
 	// for the in-memory engine; see backend.go. Set once, before sharing.
 	backend Backend[N, W]
+	// bdata is backend as a [BackendData] when it is one (set with backend by
+	// [Graph.AttachBackend]); nil otherwise. See backend_data.go.
+	bdata BackendData[N, W]
 
 	adj     *adjlist.AdjList[N, W]
 	reg     *LabelRegistry
@@ -1369,7 +1372,15 @@ func (g *Graph[N, W]) ApplyAtomically(fn func() error) error {
 // re-entrancy guard, under -race or -tags gograph_debug.
 //
 // Safe for concurrent use from any number of goroutines.
+//
+// On a graph with a storage backend ([BackendData]) fn runs in ONE storage
+// transaction that commits when fn returns nil and is rolled back — leaving
+// nothing — when fn returns an error, abandons it, or panics (D565).
 func (g *Graph[N, W]) ApplyVersioned(fn func(WriteTx) error) error {
+	if g.bdata != nil {
+		_, err := g.bApply(context.Background(), fn, nil)
+		return err
+	}
 	// COMMIT LATENCY (rmp #2312). This bracket opens a transaction, runs fn and
 	// publishes — so its duration IS the commit latency of an autocommit write
 	// transaction, which is the observability mandate's "latency histogram on every
@@ -1473,8 +1484,17 @@ func (g *Graph[N, W]) ApplyVersioned(fn func(WriteTx) error) error {
 // uncancellable ctx such as [context.Background] costs nothing extra.
 //
 // Safe for concurrent use from any number of goroutines.
+//
+// On a graph with a storage backend ([BackendData]) apply runs in one storage
+// transaction, durable runs after it, and the transaction commits — durably,
+// through the store's own log — only when both returned nil; otherwise it is
+// rolled back and leaves nothing (D565). apply runs once.
 func (g *Graph[N, W]) ApplyDurable(ctx context.Context, apply func(WriteTx) error, durable func() error) error {
 	defer metrics.Time("graph.lpg.ApplyDurable").Stop()
+	if g.bdata != nil {
+		_, err := g.bApply(ctx, apply, durable)
+		return err
+	}
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("lpg: ApplyDurable: %w", err)
 	}
@@ -1633,6 +1653,9 @@ func (g *Graph[N, W]) beginBoundedWrite() *writeCtx {
 // for as long as it runs, and a caller with a deadline is entitled to hear about it.
 //
 // Safe for concurrent use from any number of goroutines.
+//
+// On a graph with a storage backend it is [Graph.ApplyVersioned]'s storage
+// transaction, refused with ctx's error when ctx is done on entry.
 func (g *Graph[N, W]) ApplyVersionedCtx(ctx context.Context, fn func(WriteTx) error) error {
 	_, err := g.applyVersionedInstant(ctx, fn)
 	return err
@@ -1675,7 +1698,15 @@ func (g *Graph[N, W]) ApplyVersionedCtx(ctx context.Context, fn func(WriteTx) er
 // one transaction's writes to the other (rmp #2320's defect class).
 //
 // Safe for concurrent use from any number of goroutines.
+//
+// On a graph with a storage backend ([BackendData]) it opens one storage
+// transaction; a failure to open it is reported by [WriteTx.Err] and refuses
+// every write through the returned value. [Graph.EndVersionedTx] commits it,
+// or rolls it back when it was abandoned (D565).
 func (g *Graph[N, W]) BeginVersionedTx() WriteTx {
+	if g.bdata != nil {
+		return WriteTx{b: g.bBegin(context.Background())}
+	}
 	return WriteTx{w: g.beginWrite(false)}
 }
 
@@ -1713,6 +1744,12 @@ func (g *Graph[N, W]) BeginVersionedTx() WriteTx {
 //
 // Safe for concurrent use; each goroutine must pass its own transaction.
 func (g *Graph[N, W]) ApplyInVersionedTx(ctx context.Context, tx WriteTx, fn func(WriteTx) error) error {
+	if tx.b != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return fn(tx)
+	}
 	gid := g.barrier.checkWriter() // panics on re-entry from this goroutine
 	visTok, err := g.visGate.WeakLockCtxAuto(ctx)
 	if err != nil {
@@ -1742,12 +1779,22 @@ func (g *Graph[N, W]) ApplyInVersionedTx(ctx context.Context, tx WriteTx, fn fun
 // Calling it exactly once per [Graph.BeginVersionedTx] is the caller's obligation.
 // Twice would return an already-returned horizon slot and corrupt the reclamation
 // watermark for every other transaction; never at all pins the slot forever.
+//
+// On a graph with a storage backend it commits the storage transaction, or
+// rolls it back when it was abandoned; a commit failure is reported by
+// [WriteTx.Err] on tx afterwards, and the transaction then left nothing. A
+// second call does nothing.
 func (g *Graph[N, W]) EndVersionedTx(tx WriteTx) { _ = g.endVersionedTxInstant(tx) }
 
 // endVersionedTxInstant is [Graph.EndVersionedTx] reporting the instant the
 // transaction published at, or zero when it published none. It exists for [Session],
 // which records that instant as its read floor (rmp #2328).
 func (g *Graph[N, W]) endVersionedTxInstant(tx WriteTx) uint64 {
+	if tx.b != nil {
+		// A commit failure is kept on tx.b and reported by WriteTx.Err.
+		ts, _ := tx.b.bEnd(context.Background(), nil)
+		return ts
+	}
 	if tx.w == nil {
 		return 0
 	}
@@ -1892,6 +1939,9 @@ func (g *Graph[N, W]) finishWriteSharedInstant(w *writeCtx, gid int64, out *uint
 // draft of this function had.
 func (g *Graph[N, W]) applyVersionedInstant(ctx context.Context, fn func(WriteTx) error) (ts uint64, err error) {
 	defer metrics.Time("graph.lpg.ApplyVersionedCtx").Stop()
+	if g.bdata != nil {
+		return g.bApply(ctx, fn, nil)
+	}
 	gid := g.barrier.checkWriter() // panics on re-entry from this goroutine
 	visTok, err := g.visGate.WeakLockCtxAuto(ctx)
 	if err != nil {
@@ -2045,7 +2095,15 @@ func (g *Graph[N, W]) ApplyInsideLocked(fn func() error) error {
 // both the exclusive and the shared bracket ([Graph.ApplyVersioned]) and over
 // [Graph.ApplyInsideLockedTx], instead of resolving the writer's transaction off
 // the graph in three different places.
+//
+// On a graph with a storage backend ([BackendData]) fn runs in one storage
+// transaction, committed when fn returns nil and rolled back — leaving
+// nothing — otherwise (D565); the in-memory barrier is not taken.
 func (g *Graph[N, W]) ApplyAtomicallyTx(fn func(WriteTx) error) error {
+	if g.bdata != nil {
+		_, err := g.bApply(context.Background(), fn, nil)
+		return err
+	}
 	gid := g.barrier.checkWriter() // panics on re-entry from this goroutine
 	g.visGate.StrongLock()
 	g.barrier.stampWriter(gid)
@@ -2839,7 +2897,16 @@ func (g *Graph[N, W]) revive(id graph.NodeID, tx *writeCtx) {
 // wrapping [ErrDirectWriteConflict], and changes nothing, while another
 // transaction holds an uncommitted write on the node's existence. The refusal is
 // retryable. See [ErrDirectWriteConflict].
+//
+// On a graph with a storage backend ([BackendData]) it writes the store as one
+// implicit storage transaction (backend_data.go, D565).
 func (g *Graph[N, W]) Revive(n N) error {
+	if g.bdata != nil {
+		return g.bw(func(ctx context.Context, w BackendWriter[N, W]) error {
+			_, err := w.MergeNode(ctx, n)
+			return err
+		})
+	}
 	if err := g.refuseIndexedRawWrite(); err != nil {
 		return err
 	}
@@ -3089,7 +3156,17 @@ func (g *Graph[N, W]) appendEdgeInfo(src, dst N, w W, relType uint32, payload an
 //
 // It refuses a relationship type longer than [MaxTokenLen] bytes with an error wrapping
 // [ErrTokenTooLong], before changing any state (rmp #2748).
+//
+// On a graph with a storage backend ([BackendData]) it writes the store as one
+// implicit storage transaction (backend_data.go, D565).
 func (g *Graph[N, W]) AddEdgeLabeled(src, dst N, w W, relType string) error {
+	if g.bdata != nil {
+		wt := w
+		return g.bw(func(ctx context.Context, w BackendWriter[N, W]) error {
+			_, err := bwAddEdge(ctx, w, src, dst, wt, relType, nil)
+			return err
+		})
+	}
 	if err := g.refuseIndexedRawEdgeWrite(); err != nil {
 		return err
 	}
@@ -3139,7 +3216,17 @@ func (g *Graph[N, W]) AddEdgeLabeled(src, dst N, w W, relType string) error {
 // [Graph.AddEdge] (rmp #2947).
 //
 // AddEdgeLabeledWithProperty is safe for concurrent use.
+//
+// On a graph with a storage backend ([BackendData]) it writes the store as one
+// implicit storage transaction (backend_data.go, D565).
 func (g *Graph[N, W]) AddEdgeLabeledWithProperty(src, dst N, w W, relType, key string, value PropertyValue) error {
+	if g.bdata != nil {
+		wt := w
+		return g.bw(func(ctx context.Context, w BackendWriter[N, W]) error {
+			_, err := bwAddEdge(ctx, w, src, dst, wt, relType, []BackendProp{{Key: key, Value: value}})
+			return err
+		})
+	}
 	if err := g.refuseIndexedRawEdgeWrite(); err != nil {
 		return err
 	}
@@ -3185,7 +3272,21 @@ func (g *Graph[N, W]) labeledPropAppend(relType, key string, value PropertyValue
 //
 // AddEdgeH honours the same error, revival and refusal contract as
 // [Graph.AddEdge].
+//
+// On a graph with a storage backend ([BackendData]) it writes the store as one
+// implicit storage transaction (backend_data.go, D565).
 func (g *Graph[N, W]) AddEdgeH(src, dst N, w W) (handle uint64, err error) {
+	if g.bdata != nil {
+		wt := w
+		err = g.bw(func(ctx context.Context, w BackendWriter[N, W]) (err error) {
+			handle, err = bwAddEdge(ctx, w, src, dst, wt, "", nil)
+			return err
+		})
+		if err != nil {
+			return 0, err
+		}
+		return handle, nil
+	}
 	if err := g.refuseIndexedRawEdgeWrite(); err != nil {
 		return 0, err
 	}
@@ -3510,7 +3611,18 @@ func (g *Graph[N, W]) overflowWritable(k edgeKey, tx *writeCtx) bool {
 // It runs as a single-operation transaction and refuses on the same terms as
 // [Graph.RemoveEdge] (rmp #2947), reporting false together with the refusal;
 // a refused removal changed nothing.
+//
+// On a graph with a storage backend ([BackendData]) it writes the store as one
+// implicit storage transaction (backend_data.go, D565).
 func (g *Graph[N, W]) RemoveEdgeByHandle(src, dst N, handle uint64) (bool, error) {
+	if g.bdata != nil {
+		var removed bool
+		err := g.bw(func(ctx context.Context, w BackendWriter[N, W]) (err error) {
+			removed, err = bwRemoveEdgeByHandle(ctx, w, src, dst, handle)
+			return err
+		})
+		return removed && err == nil, err
+	}
 	if err := g.refuseIndexedRawEdgeWrite(); err != nil {
 		return false, err
 	}
@@ -3629,7 +3741,15 @@ func (g *Graph[N, W]) repairEdgeLabelLocked(k edgeKey, lid LabelID, tx *writeCtx
 // refusal is retryable.
 //
 // RemoveAllEdgesFrom is safe for concurrent use.
+//
+// On a graph with a storage backend ([BackendData]) it writes the store as one
+// implicit storage transaction (backend_data.go, D565).
 func (g *Graph[N, W]) RemoveAllEdgesFrom(src N) error {
+	if g.bdata != nil {
+		return g.bw(func(ctx context.Context, w BackendWriter[N, W]) error {
+			return bwRemoveAllEdgesFrom(ctx, w, src)
+		})
+	}
 	if err := g.refuseIndexedRawEdgeWrite(); err != nil {
 		return err
 	}
@@ -3894,7 +4014,15 @@ func (g *Graph[N, W]) EdgeWeightAsOf(src, dst N, snap *Snapshot) (W, bool) {
 // error wrapping [ErrDirectWriteConflict], and changes nothing, while another
 // transaction holds an uncommitted write on the node's labels or existence. The refusal is retryable. See
 // [ErrDirectWriteConflict].
+//
+// On a graph with a storage backend ([BackendData]) it writes the store as one
+// implicit storage transaction (backend_data.go, D565).
 func (g *Graph[N, W]) SetNodeLabel(n N, name string) error {
+	if g.bdata != nil {
+		return g.bw(func(ctx context.Context, w BackendWriter[N, W]) error {
+			return bwSetNodeLabel(ctx, w, n, name)
+		})
+	}
 	if err := CheckToken("node label", name); err != nil {
 		return err
 	}
@@ -4193,7 +4321,15 @@ func (g *Graph[N, W]) setNodeLabelInfo(n N, name string, tx *writeCtx) error {
 // transaction holds an uncommitted write on the node's existence, properties or labels, or on an arc
 // touching it. The refusal is retryable. See
 // [ErrDirectWriteConflict].
+//
+// On a graph with a storage backend ([BackendData]) it writes the store as one
+// implicit storage transaction (backend_data.go, D565).
 func (g *Graph[N, W]) RemoveNode(n N) error {
+	if g.bdata != nil {
+		return g.bw(func(ctx context.Context, w BackendWriter[N, W]) error {
+			return bwRemoveNode(ctx, w, n)
+		})
+	}
 	if err := g.refuseIndexedRawWrite(); err != nil {
 		return err
 	}
@@ -5639,7 +5775,15 @@ func (g *Graph[N, W]) DecrEdgesRemoved() {
 // error wrapping [ErrDirectWriteConflict], and changes nothing, while another
 // transaction holds an uncommitted write on the node's labels or existence. The refusal is retryable. See
 // [ErrDirectWriteConflict].
+//
+// On a graph with a storage backend ([BackendData]) it writes the store as one
+// implicit storage transaction (backend_data.go, D565).
 func (g *Graph[N, W]) RemoveNodeLabel(n N, name string) error {
+	if g.bdata != nil {
+		return g.bw(func(ctx context.Context, w BackendWriter[N, W]) error {
+			return bwRemoveNodeLabel(ctx, w, n, name)
+		})
+	}
 	if err := CheckToken("node label", name); err != nil {
 		return err
 	}
@@ -5755,14 +5899,26 @@ func (g *Graph[N, W]) removeNodeLabelInfo(n N, name string, tx *writeCtx) {
 // It reads the newest COMMITTED state: a version no transaction has published
 // is stepped back over (rmp #2965, round 5). A transaction reads its own
 // writes through [Graph.WriterViewOf].
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (g *Graph[N, W]) HasNodeLabel(n N, name string) bool {
+	if g.bdata != nil {
+		return slices.Contains(g.bLabels(nil, nil, n), name)
+	}
 	var cs Snapshot // the read position: newest committed (rmp #2965)
 	return g.HasNodeLabelAsOf(n, name, g.latestCommitted(&cs))
 }
 
 // NodeLabels returns the names of every label attached to n in
 // unspecified order.
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (g *Graph[N, W]) NodeLabels(n N) []string {
+	if g.bdata != nil {
+		return g.bLabels(nil, nil, n)
+	}
 	var cs Snapshot // the read position: newest committed (rmp #2965)
 	return g.NodeLabelsAsOf(n, g.latestCommitted(&cs))
 }
@@ -5775,7 +5931,13 @@ func (g *Graph[N, W]) NodeLabels(n N) []string {
 // It reads the newest COMMITTED state: a version no transaction has published
 // is stepped back over (rmp #2965, round 5). A transaction reads its own
 // writes through [Graph.WriterViewOf].
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (g *Graph[N, W]) NodeLabelsByID(id graph.NodeID) []string {
+	if g.bdata != nil {
+		return g.bLabelsByID(nil, nil, id)
+	}
 	var cs Snapshot // the read position: newest committed (rmp #2965)
 	return g.NodeLabelsByIDAsOf(id, g.latestCommitted(&cs))
 }
@@ -5796,7 +5958,14 @@ func (g *Graph[N, W]) NodeLabelsByID(id graph.NodeID) []string {
 // It reads the newest COMMITTED state: a version no transaction has published
 // is stepped back over (rmp #2965, round 5). A transaction reads its own
 // writes through [Graph.WriterViewOf].
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (g *Graph[N, W]) ForEachNodeLabelByID(id graph.NodeID, visit func(name string)) {
+	if g.bdata != nil {
+		bVisitLabels(g.bLabelsByID(nil, nil, id), visit)
+		return
+	}
 	var cs Snapshot // the read position: newest committed (rmp #2965)
 	g.ForEachNodeLabelByIDAsOf(id, g.latestCommitted(&cs), visit)
 }
@@ -5809,7 +5978,14 @@ func (g *Graph[N, W]) ForEachNodeLabelByID(id graph.NodeID, visit func(name stri
 // copy, so there is nothing left to protect.
 //
 // Safe for concurrent use.
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (g *Graph[N, W]) ForEachNodeLabelByIDAsOf(id graph.NodeID, snap *Snapshot, visit func(name string)) {
+	if g.bdata != nil {
+		bVisitLabels(g.bLabelsByID(snap, nil, id), visit)
+		return
+	}
 	g.withLabelBag(id, snap, func(bag labelBag) {
 		bag.forEach(func(lid LabelID) {
 			if name, ok := g.reg.Resolve(lid); ok {
@@ -5832,7 +6008,13 @@ func (g *Graph[N, W]) ForEachNodeLabelByIDAsOf(id graph.NodeID, snap *Snapshot, 
 // It reads the newest COMMITTED state: a version no transaction has published
 // is stepped back over (rmp #2965, round 5). A transaction reads its own
 // writes through [Graph.WriterViewOf].
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (g *Graph[N, W]) HasNodeLabelByID(id graph.NodeID, name string) bool {
+	if g.bdata != nil {
+		return slices.Contains(g.bLabelsByID(nil, nil, id), name)
+	}
 	var cs Snapshot // the read position: newest committed (rmp #2965)
 	return g.HasNodeLabelByIDAsOf(id, name, g.latestCommitted(&cs))
 }
@@ -5857,7 +6039,15 @@ func (g *Graph[N, W]) HasNodeLabelByID(id graph.NodeID, name string) bool {
 // error wrapping [ErrDirectWriteConflict], and changes nothing, while another
 // transaction holds an uncommitted write on src's adjacency or the pair's
 // overflow relationship types. The refusal is retryable.
+//
+// On a graph with a storage backend ([BackendData]) it writes the store as one
+// implicit storage transaction (backend_data.go, D565).
 func (g *Graph[N, W]) SetEdgeLabel(src, dst N, name string) error {
+	if g.bdata != nil {
+		return g.bw(func(ctx context.Context, w BackendWriter[N, W]) error {
+			return bwSetEdgeLabel(ctx, w, src, dst, name)
+		})
+	}
 	if err := g.refuseIndexedRawEdgeWrite(); err != nil {
 		return err
 	}
@@ -6048,7 +6238,13 @@ func (g *Graph[N, W]) columnTypedSlots(srcID, dstID graph.NodeID, lid LabelID, e
 // It reads the newest COMMITTED state: a version no transaction has published
 // is stepped back over (rmp #2965, round 5). A transaction reads its own
 // writes through [Graph.WriterViewOf].
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (g *Graph[N, W]) HasEdgeLabel(src, dst N, name string) bool {
+	if g.bdata != nil {
+		return slices.Contains(g.bEdgeLabels(nil, nil, src, dst), name)
+	}
 	var cs Snapshot // the read position: newest committed (rmp #2965)
 	return g.HasEdgeLabelAsOf(src, dst, name, g.latestCommitted(&cs))
 }
@@ -6057,7 +6253,13 @@ func (g *Graph[N, W]) HasEdgeLabel(src, dst N, name string) bool {
 // snapshot reads the current value; see snapshot_read.go.
 //
 // Safe for concurrent use.
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (g *Graph[N, W]) HasEdgeLabelAsOf(src, dst N, name string, snap *Snapshot) bool {
+	if g.bdata != nil {
+		return slices.Contains(g.bEdgeLabels(snap, nil, src, dst), name)
+	}
 	srcID, ok := g.adj.Mapper().Lookup(src)
 	if !ok {
 		return false
@@ -6110,7 +6312,15 @@ func (g *Graph[N, W]) HasEdgeLabelAsOf(src, dst N, name string, snap *Snapshot) 
 //
 // It runs as a single-operation transaction and refuses on the same terms as
 // [Graph.SetEdgeLabel] (rmp #2947).
+//
+// On a graph with a storage backend ([BackendData]) it writes the store as one
+// implicit storage transaction (backend_data.go, D565).
 func (g *Graph[N, W]) RemoveEdgeLabel(src, dst N, name string) error {
+	if g.bdata != nil {
+		return g.bw(func(ctx context.Context, w BackendWriter[N, W]) error {
+			return bwRemoveEdgeLabel(ctx, w, src, dst, name)
+		})
+	}
 	if err := g.refuseIndexedRawEdgeWrite(); err != nil {
 		return err
 	}

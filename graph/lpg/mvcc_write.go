@@ -218,7 +218,12 @@ func (g *Graph[N, W]) writerSnapshot() *Snapshot {
 //
 // It is valid only while its bracket is open, and it must not be retained past
 // it: the state it names is recycled on the unwind.
-type WriteTx struct{ w *writeCtx }
+type WriteTx struct {
+	w *writeCtx
+	// b is the storage transaction of a graph with a [BackendData] backend
+	// (backend_data.go); nil on an in-memory graph and for the zero value.
+	b *backendWriteTx
+}
 
 // CreatedNodes appends to dst the ids of the nodes this transaction CREATED —
 // ids it interned first, and unborn ids it revived (keys whose only earlier
@@ -231,6 +236,12 @@ type WriteTx struct{ w *writeCtx }
 // [Graph.EndVersionedTx] or the end of the bracket), because the state behind
 // tx is recycled afterwards. Safe for concurrent use with writes through tx.
 func (tx WriteTx) CreatedNodes(dst []graph.NodeID) []graph.NodeID {
+	if tx.b != nil {
+		if tx.b.tx == nil || tx.b.ended {
+			return dst
+		}
+		return tx.b.tx.CreatedNodes(dst)
+	}
 	if tx.w == nil {
 		return dst
 	}
@@ -245,7 +256,15 @@ func (tx WriteTx) CreatedNodes(dst []graph.NodeID) []graph.NodeID {
 // It is false for the zero value and for a bracket opened on a graph whose
 // versioning substrate is disarmed (see [Graph.disarmMVCCForTest]), where there is no
 // transaction to name and every write is committed as it is made.
-func (tx WriteTx) Valid() bool { return tx.w != nil }
+//
+// On a graph with a storage backend it is true while the storage transaction
+// is open and opened without error.
+func (tx WriteTx) Valid() bool {
+	if tx.b != nil {
+		return tx.b.tx != nil && tx.b.err == nil && !tx.b.ended
+	}
+	return tx.w != nil
+}
 
 // StartTS returns the instant this transaction reads at: every commit at or below
 // it is visible to the transaction, and no commit above it is. It is 0 for the
@@ -256,6 +275,12 @@ func (tx WriteTx) Valid() bool { return tx.w != nil }
 // present — can prove that the structure describes this transaction's snapshot
 // before trusting it as an access path (rmp #2812).
 func (tx WriteTx) StartTS() uint64 {
+	if tx.b != nil {
+		if tx.b.tx == nil || tx.b.ended {
+			return 0
+		}
+		return tx.b.tx.StartTS()
+	}
 	if tx.w == nil {
 		return 0
 	}
@@ -396,6 +421,9 @@ type commitApplyShard struct {
 // it (see [CommitApplier]). At most one applier is held; a second call replaces
 // the first. A no-op on the zero value, whose writes are committed as they are
 // made.
+//
+// On a graph with a storage backend it is a no-op: the store maintains its
+// indexes inside the transaction's own writes.
 func (tx WriteTx) SetCommitApplier(a CommitApplier) {
 	if tx.w == nil {
 		return
@@ -429,7 +457,17 @@ func (tx WriteTx) SetCommitApplier(a CommitApplier) {
 // (src/storage/v2/storage.cpp).
 //
 // Nil on the zero value, so a caller can ask unconditionally.
-func (tx WriteTx) Err() error { return tx.w.err() }
+//
+// On a graph with a storage backend it returns the failure that opened or
+// ended the storage transaction — a failed begin, or a failed commit reported
+// after [Graph.EndVersionedTx] — and nil otherwise; a write's own failure is
+// returned by that write.
+func (tx WriteTx) Err() error {
+	if tx.b != nil {
+		return tx.b.err
+	}
+	return tx.w.err()
+}
 
 // Versions returns how many versions this transaction has written so far, and
 // whether the count is meaningful. ok is false for the zero value and for a
@@ -450,6 +488,9 @@ func (tx WriteTx) Err() error { return tx.w.err() }
 //
 // The count only grows during the transaction. It is not safe to compare across
 // transactions.
+//
+// On a graph with a storage backend ok is false: the store counts no versions
+// for the caller.
 func (tx WriteTx) Versions() (n int64, ok bool) {
 	if tx.w == nil {
 		return 0, false
@@ -484,7 +525,14 @@ func (tx WriteTx) Versions() (n int64, ok bool) {
 // A no-op on the zero value. Not safe for concurrent use: like every other
 // operation on one write transaction, it must be called from the goroutine that
 // drives it.
+//
+// On a graph with a storage backend the storage transaction is rolled back
+// when it ends, leaving nothing.
 func (tx WriteTx) Abandon() {
+	if tx.b != nil {
+		tx.b.abandon = true
+		return
+	}
 	if tx.w != nil {
 		tx.w.abandon = true
 	}
@@ -546,7 +594,18 @@ func (g *Graph[N, W]) WriterView() *ReadView[N, W] { return g.writerView() }
 // A zero tx reads the present, which is the correct answer outside a transaction.
 //
 // Safe for concurrent use; the returned view is immutable.
+//
+// On a graph with a storage backend the view reads the store through the
+// storage transaction tx carries, its own writes included.
 func (g *Graph[N, W]) WriterViewOf(tx WriteTx) *ReadView[N, W] {
+	if tx.b != nil {
+		var pv any
+		var start uint64
+		if tx.b.tx != nil && !tx.b.ended {
+			pv, start = tx.b.tx.View(), tx.b.tx.StartTS()
+		}
+		return g.ReadAtBackendView(NewBackendSnapshot(start, 0, nil), pv)
+	}
 	if tx.w == nil {
 		return g.ReadAt(nil)
 	}

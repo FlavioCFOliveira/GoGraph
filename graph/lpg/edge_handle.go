@@ -59,6 +59,7 @@ package lpg
 // one space; the per-edge metadata stores key by that Id unchanged.
 
 import (
+	"context"
 	"errors"
 	"sync"
 
@@ -131,7 +132,13 @@ func (g *Graph[N, W]) edgeHandleLabelShardFor(k edgeKey) *edgeHandleLabelShard {
 //
 // AnyEdgeHandlePropertyEverWritten is safe for concurrent use and takes no
 // lock.
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (g *Graph[N, W]) AnyEdgeHandlePropertyEverWritten() bool {
+	if g.bdata != nil {
+		return true // the store may hold relationship properties; never skip the read
+	}
 	return g.anyHandleProp.Load()
 }
 
@@ -235,7 +242,14 @@ func (g *Graph[N, W]) handleMapHasLabelAsOf(srcID, dstID graph.NodeID, handle ui
 // It reads the newest COMMITTED state: a version no transaction has published
 // is stepped back over (rmp #2965, round 5). A transaction reads its own
 // writes through [Graph.WriterViewOf].
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (g *Graph[N, W]) HasEdgeHandleLabelRecordByID(srcID, dstID graph.NodeID, handle uint64) bool {
+	if g.bdata != nil {
+		rel, _, found := g.bRel(nil, nil, srcID, dstID, handle, false)
+		return found && rel.Type != ""
+	}
 	var cs Snapshot // the read position: newest committed (rmp #2965)
 	return g.HasEdgeHandleLabelRecordByIDAsOf(srcID, dstID, handle, g.latestCommitted(&cs))
 }
@@ -247,7 +261,14 @@ func (g *Graph[N, W]) HasEdgeHandleLabelRecordByID(srcID, dstID graph.NodeID, ha
 // record that did not exist for it.
 //
 // Safe for concurrent use.
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (g *Graph[N, W]) HasEdgeHandleLabelRecordByIDAsOf(srcID, dstID graph.NodeID, handle uint64, snap *Snapshot) bool {
+	if g.bdata != nil {
+		rel, _, found := g.bRel(snap, nil, srcID, dstID, handle, false)
+		return found && rel.Type != ""
+	}
 	if handle == 0 {
 		return false
 	}
@@ -280,7 +301,19 @@ func (g *Graph[N, W]) HasEdgeHandleLabelRecordByIDAsOf(srcID, dstID graph.NodeID
 // error wrapping [ErrDirectWriteConflict], and changes nothing, while another
 // transaction holds an uncommitted write on the instance's per-handle types. The refusal is retryable. See
 // [ErrDirectWriteConflict].
+//
+// On a graph with a storage backend ([BackendData]) it writes the store as one
+// implicit storage transaction (backend_data.go, D565).
 func (g *Graph[N, W]) SetEdgeLabelByHandle(src, dst N, handle uint64, name string) error {
+	if g.bdata != nil {
+		return g.bw(func(ctx context.Context, w BackendWriter[N, W]) error {
+			rel, err := bwHandle(ctx, w, src, dst, handle)
+			if err != nil {
+				return err
+			}
+			return bwSetRelLabel(rel, true, name)
+		})
+	}
 	if err := g.refuseIndexedRawEdgeWrite(); err != nil {
 		return err
 	}
@@ -361,7 +394,14 @@ func (g *Graph[N, W]) setEdgeLabelByHandleMode(srcID, dstID graph.NodeID, handle
 // It reads the newest COMMITTED state: a version no transaction has published
 // is stepped back over (rmp #2965, round 5). A transaction reads its own
 // writes through [Graph.WriterViewOf].
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (g *Graph[N, W]) EdgeLabelsByHandle(src, dst N, handle uint64) []string {
+	if g.bdata != nil {
+		rel, _, found := g.bRelKeyed(nil, nil, src, dst, handle, false)
+		return relLabels(rel, found)
+	}
 	var cs Snapshot // the read position: newest committed (rmp #2965)
 	return g.EdgeLabelsByHandleAsOf(src, dst, handle, g.latestCommitted(&cs))
 }
@@ -370,7 +410,14 @@ func (g *Graph[N, W]) EdgeLabelsByHandle(src, dst N, handle uint64) []string {
 // snap. A nil snapshot reads the current value; see snapshot_read.go.
 //
 // Safe for concurrent use.
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (g *Graph[N, W]) EdgeLabelsByHandleAsOf(src, dst N, handle uint64, snap *Snapshot) []string {
+	if g.bdata != nil {
+		rel, _, found := g.bRelKeyed(snap, nil, src, dst, handle, false)
+		return relLabels(rel, found)
+	}
 	if handle == 0 {
 		return nil
 	}
@@ -403,7 +450,18 @@ func (g *Graph[N, W]) EdgeLabelsByHandleAsOf(src, dst N, handle uint64, snap *Sn
 // transaction holds an uncommitted write on src's adjacency entry: the write
 // rebuilds that entry, so its unit of conflict is the source node. The refusal
 // is retryable. See [ErrDirectWriteConflict].
+//
+// On a graph with a storage backend ([BackendData]) it writes the store as one
+// implicit storage transaction (backend_data.go, D565).
 func (g *Graph[N, W]) SetEdgePropertyByHandle(src, dst N, handle uint64, key string, value PropertyValue) error {
+	if g.bdata != nil {
+		return g.bw(func(ctx context.Context, w BackendWriter[N, W]) error {
+			if _, err := bwHandle(ctx, w, src, dst, handle); err != nil {
+				return err
+			}
+			return w.SetRelProperty(ctx, handle, key, value)
+		})
+	}
 	if err := g.refuseIndexedRawEdgeWrite(); err != nil {
 		return err
 	}
@@ -457,7 +515,14 @@ func (g *Graph[N, W]) setEdgePropertyByHandleInfo(src, dst N, handle uint64, key
 // It reads the newest COMMITTED state: a version no transaction has published
 // is stepped back over (rmp #2965, round 5). A transaction reads its own
 // writes through [Graph.WriterViewOf].
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (g *Graph[N, W]) EdgePropertiesByHandle(src, dst N, handle uint64) map[string]PropertyValue {
+	if g.bdata != nil {
+		_, props, _ := g.bRelKeyed(nil, nil, src, dst, handle, true)
+		return props
+	}
 	var cs Snapshot // the read position: newest committed (rmp #2965)
 	return g.EdgePropertiesByHandleAsOf(src, dst, handle, g.latestCommitted(&cs))
 }
@@ -466,7 +531,14 @@ func (g *Graph[N, W]) EdgePropertiesByHandle(src, dst N, handle uint64) map[stri
 // stood at snap. A nil snapshot reads the current value; see snapshot_read.go.
 //
 // Safe for concurrent use.
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (g *Graph[N, W]) EdgePropertiesByHandleAsOf(src, dst N, handle uint64, snap *Snapshot) map[string]PropertyValue {
+	if g.bdata != nil {
+		_, props, _ := g.bRelKeyed(snap, nil, src, dst, handle, true)
+		return props
+	}
 	if handle == 0 {
 		return nil
 	}
@@ -497,7 +569,15 @@ func (g *Graph[N, W]) EdgePropertiesByHandleAsOf(src, dst N, handle uint64, snap
 // It reads the newest COMMITTED state: a version no transaction has published
 // is stepped back over (rmp #2965, round 5). A transaction reads its own
 // writes through [Graph.WriterViewOf].
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (g *Graph[N, W]) EdgePropertyByHandle(src, dst N, handle uint64, key string) (PropertyValue, bool) {
+	if g.bdata != nil {
+		_, props, _ := g.bRelKeyed(nil, nil, src, dst, handle, true)
+		v, ok := props[key]
+		return v, ok
+	}
 	var cs Snapshot // the read position: newest committed (rmp #2965)
 	return g.EdgePropertyByHandleAsOf(src, dst, handle, key, g.latestCommitted(&cs))
 }
@@ -506,7 +586,15 @@ func (g *Graph[N, W]) EdgePropertyByHandle(src, dst N, handle uint64, key string
 // at snap. A nil snapshot reads the current value; see snapshot_read.go.
 //
 // Safe for concurrent use.
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (g *Graph[N, W]) EdgePropertyByHandleAsOf(src, dst N, handle uint64, key string, snap *Snapshot) (PropertyValue, bool) {
+	if g.bdata != nil {
+		_, props, _ := g.bRelKeyed(snap, nil, src, dst, handle, true)
+		v, ok := props[key]
+		return v, ok
+	}
 	if handle == 0 {
 		return PropertyValue{}, false
 	}
@@ -651,7 +739,18 @@ func (g *Graph[N, W]) AppendEdgeHandlesAsOf(src, dst N, buf []uint64, s *Snapsho
 // error wrapping [ErrDirectWriteConflict], and changes nothing, while another
 // transaction holds an uncommitted write on src's adjacency entry. The refusal
 // is retryable. See [ErrDirectWriteConflict].
+//
+// On a graph with a storage backend ([BackendData]) it writes the store as one
+// implicit storage transaction (backend_data.go, D565).
 func (g *Graph[N, W]) DelEdgePropertyByHandle(src, dst N, handle uint64, key string) error {
+	if g.bdata != nil {
+		return g.bw(func(ctx context.Context, w BackendWriter[N, W]) error {
+			if _, err := bwHandle(ctx, w, src, dst, handle); err != nil {
+				return err
+			}
+			return w.RemoveRelProperty(ctx, handle, key)
+		})
+	}
 	if err := g.refuseIndexedRawEdgeWrite(); err != nil {
 		return err
 	}
@@ -698,7 +797,18 @@ func (g *Graph[N, W]) delEdgePropertyByHandleInfo(src, dst N, handle uint64, key
 //
 // The error return is a breaking change: RemoveEdgeInstanceByHandle used to
 // return nothing.
+//
+// On a graph with a storage backend ([BackendData]) it writes the store as one
+// implicit storage transaction (backend_data.go, D565).
 func (g *Graph[N, W]) RemoveEdgeInstanceByHandle(src, dst N, handle uint64) error {
+	if g.bdata != nil {
+		return g.bw(func(ctx context.Context, w BackendWriter[N, W]) error {
+			if _, err := bwHandle(ctx, w, src, dst, handle); err != nil {
+				return err
+			}
+			return bwClearRelProperties(ctx, w, handle)
+		})
+	}
 	if err := g.refuseIndexedRawEdgeWrite(); err != nil {
 		return err
 	}

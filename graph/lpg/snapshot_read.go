@@ -26,6 +26,8 @@ package lpg
 // the barrier is still what closes the gap.
 
 import (
+	"slices"
+
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/internal/scalarseam"
@@ -37,7 +39,13 @@ import (
 // unspecified order, or nil when it carried none.
 //
 // Safe for concurrent use.
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (g *Graph[N, W]) NodeLabelsByIDAsOf(id graph.NodeID, s *Snapshot) []string {
+	if g.bdata != nil {
+		return g.bLabelsByID(s, nil, id)
+	}
 	var out []string
 	g.withLabelBag(id, s, func(bag labelBag) {
 		if bag.len() == 0 {
@@ -56,7 +64,13 @@ func (g *Graph[N, W]) NodeLabelsByIDAsOf(id graph.NodeID, s *Snapshot) []string 
 // NodeLabelsAsOf is [Graph.NodeLabelsByIDAsOf] keyed by the external node key.
 //
 // Safe for concurrent use.
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (g *Graph[N, W]) NodeLabelsAsOf(n N, s *Snapshot) []string {
+	if g.bdata != nil {
+		return g.bLabels(s, nil, n)
+	}
 	id, ok := g.adj.Mapper().Lookup(n)
 	if !ok {
 		return nil
@@ -67,7 +81,13 @@ func (g *Graph[N, W]) NodeLabelsAsOf(n N, s *Snapshot) []string {
 // HasNodeLabelByIDAsOf reports whether id carried the named label at s.
 //
 // Safe for concurrent use.
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (g *Graph[N, W]) HasNodeLabelByIDAsOf(id graph.NodeID, name string, s *Snapshot) bool {
+	if g.bdata != nil {
+		return slices.Contains(g.bLabelsByID(s, nil, id), name)
+	}
 	lid, ok := g.reg.Lookup(name)
 	if !ok {
 		return false
@@ -81,7 +101,14 @@ func (g *Graph[N, W]) HasNodeLabelByIDAsOf(id graph.NodeID, name string, s *Snap
 // #2931).
 //
 // Safe for concurrent use.
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (g *Graph[N, W]) HasNodeLabelIDAsOf(id graph.NodeID, lid LabelID, s *Snapshot) bool {
+	if g.bdata != nil {
+		name, known := g.reg.Resolve(lid)
+		return known && slices.Contains(g.bLabelsByID(s, nil, id), name)
+	}
 	// Written out for the same reason as [Graph.NodePropertyByIDAsOf]: this is a
 	// per-ROW predicate on every labelled scan. The membership test runs INSIDE
 	// the lock, because the bag aliases the stored backing array; see
@@ -114,7 +141,13 @@ func (g *Graph[N, W]) HasNodeLabelIDAsOf(id graph.NodeID, lid LabelID, s *Snapsh
 // key.
 //
 // Safe for concurrent use.
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (g *Graph[N, W]) HasNodeLabelAsOf(n N, name string, s *Snapshot) bool {
+	if g.bdata != nil {
+		return slices.Contains(g.bLabels(s, nil, n), name)
+	}
 	id, ok := g.adj.Mapper().Lookup(n)
 	if !ok {
 		return false
@@ -162,7 +195,13 @@ func (g *Graph[N, W]) labelBagTest(id graph.NodeID, s *Snapshot, pred func(label
 // nil when it carried none.
 //
 // Safe for concurrent use.
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (g *Graph[N, W]) NodePropertiesByIDAsOf(id graph.NodeID, s *Snapshot) map[string]PropertyValue {
+	if g.bdata != nil {
+		return g.bPropsByID(s, nil, id)
+	}
 	var out map[string]PropertyValue
 	g.withPropBag(id, s, func(bag propBag) {
 		if bag.len() == 0 {
@@ -182,7 +221,13 @@ func (g *Graph[N, W]) NodePropertiesByIDAsOf(id graph.NodeID, s *Snapshot) map[s
 // node key.
 //
 // Safe for concurrent use.
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (g *Graph[N, W]) NodePropertiesAsOf(n N, s *Snapshot) map[string]PropertyValue {
+	if g.bdata != nil {
+		return g.bProps(s, nil, n)
+	}
 	id, ok := g.adj.Mapper().Lookup(n)
 	if !ok {
 		return nil
@@ -193,7 +238,13 @@ func (g *Graph[N, W]) NodePropertiesAsOf(n N, s *Snapshot) map[string]PropertyVa
 // NodePropertyByIDAsOf returns the value id carried under key at s.
 //
 // Safe for concurrent use.
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (g *Graph[N, W]) NodePropertyByIDAsOf(id graph.NodeID, key string, s *Snapshot) (PropertyValue, bool) {
+	if g.bdata != nil {
+		return g.bPropByID(s, nil, id, key)
+	}
 	pid, ok := g.pkeys.Lookup(key)
 	if !ok {
 		return PropertyValue{}, false
@@ -205,7 +256,17 @@ func (g *Graph[N, W]) NodePropertyByIDAsOf(id graph.NodeID, key string, s *Snaps
 // resolved to its interned id; see [Graph.HasNodeLabelIDAsOf].
 //
 // Safe for concurrent use.
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (g *Graph[N, W]) NodePropertyIDAsOf(id graph.NodeID, pid PropertyKeyID, s *Snapshot) (PropertyValue, bool) {
+	if g.bdata != nil {
+		key, known := g.pkeys.Resolve(pid)
+		if !known {
+			return PropertyValue{}, false
+		}
+		return g.bPropByID(s, nil, id, key)
+	}
 	// The fast path is written out HERE rather than delegated through
 	// propBagAsOf, and that is measured: this is the per-ROW accessor of a
 	// scalar projection, so two extra call frames returning a 32-byte bag cost
@@ -235,7 +296,17 @@ func (g *Graph[N, W]) NodePropertyIDAsOf(id graph.NodeID, pid PropertyKeyID, s *
 // is false when the property holds another kind; ok is false when it is absent.
 //
 // Safe for concurrent use.
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (g *Graph[N, W]) NodePropertyStringIDAsOf(id graph.NodeID, pid PropertyKeyID, s *Snapshot) (str string, isString, ok bool) {
+	if g.bdata != nil {
+		key, known := g.pkeys.Resolve(pid)
+		if !known {
+			return "", false, false
+		}
+		return bStringOf(g.bPropByID(s, nil, id, key))
+	}
 	// The same lock and snapshot visibility as [Graph.NodePropertyIDAsOf], but the
 	// version chain is walked for pid alone ([propStringAsOfLockedSnap]) instead of
 	// rebuilding the whole bag, which cloned it for every node a later commit had
@@ -296,7 +367,17 @@ func propStringAsOfLockedSnap(sh *nodePropShard, id graph.NodeID, pid PropertyKe
 // it with [Graph.NodePropertyByIDAsOf]. ok is false when the property is absent.
 //
 // Safe for concurrent use.
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (g *Graph[N, W]) NodePropertyScalarByIDAsOf(id graph.NodeID, key string, s *Snapshot) (PropertyScalar, bool) {
+	if g.bdata != nil {
+		pv, ok := g.bPropByID(s, nil, id, key)
+		if !ok {
+			return PropertyScalar{}, false
+		}
+		return scalarOf(pv), true
+	}
 	pid, ok := g.pkeys.Lookup(key)
 	if !ok {
 		return PropertyScalar{}, false
@@ -335,7 +416,14 @@ const nodePropScalarsInline = 8
 // consistent when s is nil. It allocates nothing for up to eight keys.
 //
 // Safe for concurrent use.
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (g *Graph[N, W]) NodePropertyScalarsByIDAsOf(id graph.NodeID, keys []string, s *Snapshot, out []PropertyScalar, present []bool) {
+	if g.bdata != nil {
+		g.bScalars(s, nil, id, keys, out, present)
+		return
+	}
 	var (
 		pidBuf   [nodePropScalarsInline]PropertyKeyID
 		knownBuf [nodePropScalarsInline]bool
@@ -498,7 +586,13 @@ func propScalarAsOfLockedSnap(cur propBag, head *nodePropDelta, pid PropertyKeyI
 // node key.
 //
 // Safe for concurrent use.
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (g *Graph[N, W]) GetNodePropertyAsOf(n N, key string, s *Snapshot) (PropertyValue, bool) {
+	if g.bdata != nil {
+		return g.bProp(s, nil, n, key)
+	}
 	id, ok := g.adj.Mapper().Lookup(n)
 	if !ok {
 		return PropertyValue{}, false

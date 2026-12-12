@@ -41,6 +41,7 @@ package lpg
 
 import (
 	"fmt"
+	"slices"
 	"sync/atomic"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
@@ -126,56 +127,124 @@ func (v *ReadView[N, W]) At(snap *Snapshot) *ReadView[N, W] { return v.g.ReadAt(
 
 // HasNodeLabel reports whether n carried the named label at this view's
 // instant.
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (v *ReadView[N, W]) HasNodeLabel(n N, name string) bool {
+	if v.g.bdata != nil {
+		return slices.Contains(v.g.bLabels(v.snap, v.paged, n), name)
+	}
 	return v.g.HasNodeLabelAsOf(n, name, v.snap)
 }
 
 // HasNodeLabelByID is [ReadView.HasNodeLabel] keyed by NodeID.
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (v *ReadView[N, W]) HasNodeLabelByID(id graph.NodeID, name string) bool {
+	if v.g.bdata != nil {
+		return slices.Contains(v.g.bLabelsByID(v.snap, v.paged, id), name)
+	}
 	return v.g.HasNodeLabelByIDAsOf(id, name, v.snap)
 }
 
 // NodeLabels returns n's label names at this view's instant, in unspecified
 // order.
-func (v *ReadView[N, W]) NodeLabels(n N) []string { return v.g.NodeLabelsAsOf(n, v.snap) }
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
+func (v *ReadView[N, W]) NodeLabels(n N) []string {
+	if v.g.bdata != nil {
+		return v.g.bLabels(v.snap, v.paged, n)
+	}
+	return v.g.NodeLabelsAsOf(n, v.snap)
+}
 
 // NodeLabelsByID is [ReadView.NodeLabels] keyed by NodeID.
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (v *ReadView[N, W]) NodeLabelsByID(id graph.NodeID) []string {
+	if v.g.bdata != nil {
+		return v.g.bLabelsByID(v.snap, v.paged, id)
+	}
 	return v.g.NodeLabelsByIDAsOf(id, v.snap)
 }
 
 // ForEachNodeLabelByID streams id's label names at this view's instant.
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (v *ReadView[N, W]) ForEachNodeLabelByID(id graph.NodeID, visit func(name string)) {
+	if v.g.bdata != nil {
+		bVisitLabels(v.g.bLabelsByID(v.snap, v.paged, id), visit)
+		return
+	}
 	v.g.ForEachNodeLabelByIDAsOf(id, v.snap, visit)
 }
 
 // ── node properties ──────────────────────────────────────────────────────────
 
 // NodeProperties returns n's properties at this view's instant.
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (v *ReadView[N, W]) NodeProperties(n N) map[string]PropertyValue {
+	if v.g.bdata != nil {
+		return v.g.bProps(v.snap, v.paged, n)
+	}
 	return v.g.NodePropertiesAsOf(n, v.snap)
 }
 
 // GetNodeProperty returns the value n carried under key at this view's instant.
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (v *ReadView[N, W]) GetNodeProperty(n N, key string) (PropertyValue, bool) {
+	if v.g.bdata != nil {
+		return v.g.bProp(v.snap, v.paged, n, key)
+	}
 	return v.g.GetNodePropertyAsOf(n, key, v.snap)
 }
 
 // NodePropertyByID is [ReadView.GetNodeProperty] keyed by NodeID.
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (v *ReadView[N, W]) NodePropertyByID(id graph.NodeID, key string) (PropertyValue, bool) {
+	if v.g.bdata != nil {
+		return v.g.bPropByID(v.snap, v.paged, id, key)
+	}
 	return v.g.NodePropertyByIDAsOf(id, key, v.snap)
 }
 
 // NodePropertyScalarByID is [Graph.NodePropertyScalarByIDAsOf] at this view's
 // instant: [ReadView.NodePropertyByID] without boxing a scalar value.
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (v *ReadView[N, W]) NodePropertyScalarByID(id graph.NodeID, key string) (PropertyScalar, bool) {
+	if v.g.bdata != nil {
+		pv, ok := v.g.bPropByID(v.snap, v.paged, id, key)
+		if !ok {
+			return PropertyScalar{}, false
+		}
+		return scalarOf(pv), true
+	}
 	return v.g.NodePropertyScalarByIDAsOf(id, key, v.snap)
 }
 
 // NodePropertyScalarsByID is [Graph.NodePropertyScalarsByIDAsOf] at this view's
 // instant: several properties of id in one call, each exactly what
 // [ReadView.NodePropertyScalarByID] returns for it.
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (v *ReadView[N, W]) NodePropertyScalarsByID(id graph.NodeID, keys []string, out []PropertyScalar, present []bool) {
+	if v.g.bdata != nil {
+		v.g.bScalars(v.snap, v.paged, id, keys, out, present)
+		return
+	}
 	v.g.NodePropertyScalarsByIDAsOf(id, keys, v.snap, out, present)
 }
 
@@ -210,6 +279,13 @@ func nodePropertyScalarHintedAny(view any, id uint64, keys []string, h *scalarse
 // through the caller-owned position memo h, which is bound to this view (rmp
 // #3346): see [Graph.nodePropertyScalarHintedAsOf].
 func (v *ReadView[N, W]) nodePropertyScalarHinted(id graph.NodeID, keys []string, h *scalarseam.Hint) (PropertyScalar, bool) {
+	if v.g.bdata != nil {
+		pv, ok := v.g.bPropByID(v.snap, v.paged, id, keys[0])
+		if !ok {
+			return PropertyScalar{}, false
+		}
+		return scalarOf(pv), true
+	}
 	return v.g.nodePropertyScalarHintedAsOf(v, id, keys, v.snap, h)
 }
 
@@ -228,18 +304,39 @@ func nodePropertyScalarsHintedAny(view any, id uint64, keys []string, h *scalars
 // caller-owned position memo h, which is bound to this view (rmp #3342): see
 // [Graph.nodePropertyScalarsHintedAsOf].
 func (v *ReadView[N, W]) nodePropertyScalarsHinted(id graph.NodeID, keys []string, h *scalarseam.Hint, out []PropertyScalar, present []bool) {
+	if v.g.bdata != nil {
+		v.g.bScalars(v.snap, v.paged, id, keys, out, present)
+		return
+	}
 	v.g.nodePropertyScalarsHintedAsOf(v, id, keys, v.snap, h, out, present)
 }
 
 // NodePropertyStringIDByID is [Graph.NodePropertyStringIDAsOf] at this view's
 // instant: the string value id carries under the interned key pid, without
 // allocating.
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (v *ReadView[N, W]) NodePropertyStringIDByID(id graph.NodeID, pid PropertyKeyID) (s string, isString, ok bool) {
+	if v.g.bdata != nil {
+		key, known := v.g.pkeys.Resolve(pid)
+		if !known {
+			return "", false, false
+		}
+		return bStringOf(v.g.bPropByID(v.snap, v.paged, id, key))
+	}
 	return v.g.NodePropertyStringIDAsOf(id, pid, v.snap)
 }
 
 // NodePropertiesByIDFunc streams id's properties at this view's instant.
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (v *ReadView[N, W]) NodePropertiesByIDFunc(id graph.NodeID, visit func(name string, pv PropertyValue)) {
+	if v.g.bdata != nil {
+		bVisitProps(v.g.bPropsByID(v.snap, v.paged, id), visit)
+		return
+	}
 	v.g.NodePropertiesByIDFuncAsOf(id, v.snap, visit)
 }
 
@@ -247,7 +344,13 @@ func (v *ReadView[N, W]) NodePropertiesByIDFunc(id graph.NodeID, visit func(name
 
 // EdgeLabels returns the pair's derived relationship-type union at this view's
 // instant.
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (v *ReadView[N, W]) EdgeLabels(src, dst N) []string {
+	if v.g.bdata != nil {
+		return v.g.bEdgeLabels(v.snap, v.paged, src, dst)
+	}
 	srcID, dstID, ok := v.pairIDs(src, dst)
 	if !ok {
 		return nil
@@ -259,7 +362,13 @@ func (v *ReadView[N, W]) EdgeLabels(src, dst N) []string {
 //
 // For a high-degree source the pair's slots are found through the view's slot
 // index instead of a scan of every slot; the answer is identical.
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (v *ReadView[N, W]) EdgeLabelsByID(srcID, dstID graph.NodeID) []string {
+	if v.g.bdata != nil {
+		return v.g.bEdgeLabelsByID(v.snap, v.paged, srcID, dstID)
+	}
 	if s := v.cachedSlots(srcID); s != nil {
 		if out, ok := v.edgeLabelsBySlots(s, dstID); ok {
 			return out
@@ -273,7 +382,14 @@ func (v *ReadView[N, W]) EdgeLabelsByID(srcID, dstID graph.NodeID) []string {
 // without building the result slice. Like EdgeLabelsByID it finds a
 // high-degree source's pair through the view's slot index; the answer is
 // identical.
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (v *ReadView[N, W]) ForEachEdgeLabelByID(srcID, dstID graph.NodeID, visit func(name string)) {
+	if v.g.bdata != nil {
+		bVisitLabels(v.g.bEdgeLabelsByID(v.snap, v.paged, srcID, dstID), visit)
+		return
+	}
 	if s := v.cachedSlots(srcID); s != nil && v.forEachEdgeLabelBySlots(s, dstID, visit) {
 		return
 	}
@@ -288,30 +404,63 @@ func (v *ReadView[N, W]) ForEachSlotRelTypeByID(srcID, dstID graph.NodeID, encod
 
 // HasEdgeLabel reports whether the pair carried the named type at this view's
 // instant.
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (v *ReadView[N, W]) HasEdgeLabel(src, dst N, name string) bool {
+	if v.g.bdata != nil {
+		return slices.Contains(v.g.bEdgeLabels(v.snap, v.paged, src, dst), name)
+	}
 	return v.g.HasEdgeLabelAsOf(src, dst, name, v.snap)
 }
 
 // EdgeLabelsAt returns the by-ordinal instance's types at this view's instant.
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (v *ReadView[N, W]) EdgeLabelsAt(src, dst N, idx int64) []string {
+	if v.g.bdata != nil {
+		return nil
+	}
 	return v.g.EdgeLabelsAtAsOf(src, dst, idx, v.snap)
 }
 
 // EdgeLabelsByHandle returns the by-handle instance's types at this view's
 // instant.
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (v *ReadView[N, W]) EdgeLabelsByHandle(src, dst N, handle uint64) []string {
+	if v.g.bdata != nil {
+		rel, _, found := v.g.bRelKeyed(v.snap, v.paged, src, dst, handle, false)
+		return relLabels(rel, found)
+	}
 	return v.g.EdgeLabelsByHandleAsOf(src, dst, handle, v.snap)
 }
 
 // EdgeLabelsByHandleID is [ReadView.EdgeLabelsByHandle] keyed by NodeIDs.
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (v *ReadView[N, W]) EdgeLabelsByHandleID(srcID, dstID graph.NodeID, handle uint64) []string {
+	if v.g.bdata != nil {
+		rel, _, found := v.g.bRel(v.snap, v.paged, srcID, dstID, handle, false)
+		return relLabels(rel, found)
+	}
 	return v.g.EdgeLabelsByHandleIDAsOf(srcID, dstID, handle, v.snap)
 }
 
 // HasEdgeHandleLabelRecordByID reports whether a handle-keyed type record
 // existed for the slot at this view's instant, which is the precedence question
 // that decides whether a slot is handle-typed or column-typed.
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (v *ReadView[N, W]) HasEdgeHandleLabelRecordByID(srcID, dstID graph.NodeID, handle uint64) bool {
+	if v.g.bdata != nil {
+		rel, _, found := v.g.bRel(v.snap, v.paged, srcID, dstID, handle, false)
+		return found && rel.Type != ""
+	}
 	return v.g.HasEdgeHandleLabelRecordByIDAsOf(srcID, dstID, handle, v.snap)
 }
 
@@ -324,7 +473,13 @@ func (v *ReadView[N, W]) HasEdgeHandleLabelRecordByID(srcID, dstID graph.NodeID,
 // slots through the view's slot index when the source's type reads
 // ([ReadView.EdgeLabelsByID]) have built one, instead of a scan; the answer is
 // identical. A property read never builds an index itself.
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (v *ReadView[N, W]) EdgeProperties(src, dst N) map[string]PropertyValue {
+	if v.g.bdata != nil {
+		return v.g.bEdgeProps(v.snap, v.paged, src, dst)
+	}
 	var out map[string]PropertyValue
 	v.ForEachEdgeProperty(src, dst, func(name string, pv PropertyValue) {
 		if out == nil {
@@ -337,7 +492,14 @@ func (v *ReadView[N, W]) EdgeProperties(src, dst N) map[string]PropertyValue {
 
 // ForEachEdgeProperty streams the pair's coalesced properties at this view's
 // instant.
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (v *ReadView[N, W]) ForEachEdgeProperty(src, dst N, visit func(name string, pv PropertyValue)) {
+	if v.g.bdata != nil {
+		bVisitProps(v.g.bEdgeProps(v.snap, v.paged, src, dst), visit)
+		return
+	}
 	srcID, dstID, ok := v.pairIDs(src, dst)
 	if !ok {
 		return
@@ -350,7 +512,14 @@ func (v *ReadView[N, W]) ForEachEdgeProperty(src, dst N, visit func(name string,
 
 // GetEdgeProperty returns the pair's coalesced value under key at this view's
 // instant.
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (v *ReadView[N, W]) GetEdgeProperty(src, dst N, key string) (PropertyValue, bool) {
+	if v.g.bdata != nil {
+		v, ok := v.g.bEdgeProps(v.snap, v.paged, src, dst)[key]
+		return v, ok
+	}
 	srcID, dstID, ok := v.pairIDs(src, dst)
 	if !ok {
 		return PropertyValue{}, false
@@ -369,7 +538,14 @@ func (v *ReadView[N, W]) GetEdgeProperty(src, dst N, key string) (PropertyValue,
 
 // EdgeHasProperty reports storage presence of a non-null-mapping value at this
 // view's instant.
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (v *ReadView[N, W]) EdgeHasProperty(src, dst N, key string) bool {
+	if v.g.bdata != nil {
+		_, ok := v.g.bEdgeProps(v.snap, v.paged, src, dst)[key]
+		return ok
+	}
 	srcID, dstID, ok := v.pairIDs(src, dst)
 	if !ok {
 		return false
@@ -388,25 +564,53 @@ func (v *ReadView[N, W]) EdgeHasProperty(src, dst N, key string) bool {
 
 // EdgePropertiesAt returns the by-ordinal instance's properties at this view's
 // instant.
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (v *ReadView[N, W]) EdgePropertiesAt(src, dst N, idx int64) map[string]PropertyValue {
+	if v.g.bdata != nil {
+		return nil
+	}
 	return v.g.EdgePropertiesAtAsOf(src, dst, idx, v.snap)
 }
 
 // EdgePropertiesByHandle returns the by-handle instance's properties at this
 // view's instant.
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (v *ReadView[N, W]) EdgePropertiesByHandle(src, dst N, handle uint64) map[string]PropertyValue {
+	if v.g.bdata != nil {
+		_, props, _ := v.g.bRelKeyed(v.snap, v.paged, src, dst, handle, true)
+		return props
+	}
 	return v.g.EdgePropertiesByHandleAsOf(src, dst, handle, v.snap)
 }
 
 // EdgePropertyByHandle returns the by-handle instance's value under key at this
 // view's instant, without materialising the instance's whole property map.
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (v *ReadView[N, W]) EdgePropertyByHandle(src, dst N, handle uint64, key string) (PropertyValue, bool) {
+	if v.g.bdata != nil {
+		_, props, _ := v.g.bRelKeyed(v.snap, v.paged, src, dst, handle, true)
+		v, ok := props[key]
+		return v, ok
+	}
 	return v.g.EdgePropertyByHandleAsOf(src, dst, handle, key, v.snap)
 }
 
 // EdgePropertiesByHandleID is [ReadView.EdgePropertiesByHandle] keyed by
 // NodeIDs.
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (v *ReadView[N, W]) EdgePropertiesByHandleID(srcID, dstID graph.NodeID, handle uint64) map[string]PropertyValue {
+	if v.g.bdata != nil {
+		_, props, _ := v.g.bRel(v.snap, v.paged, srcID, dstID, handle, true)
+		return props
+	}
 	return v.g.EdgePropertiesByHandleIDAsOf(srcID, dstID, handle, v.snap)
 }
 
@@ -417,7 +621,13 @@ func (v *ReadView[N, W]) EdgePropertiesByHandleID(srcID, dstID graph.NodeID, han
 // the same answer at every instant and is safe to read through a view. False
 // proves that [ReadView.EdgePropertiesByHandle] must return empty; true proves
 // nothing beyond "the read is worth making".
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (v *ReadView[N, W]) AnyEdgeHandlePropertyEverWritten() bool {
+	if v.g.bdata != nil {
+		return true // the store may hold relationship properties; never skip the read
+	}
 	return v.g.AnyEdgeHandlePropertyEverWritten()
 }
 

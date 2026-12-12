@@ -52,7 +52,13 @@ func (g *Graph[N, W]) edgeEndpointLive(k edgeKey) bool {
 // it is an eagerly maintained structure with no versioned form. It is not one
 // of the committed-only present-state readers (rmp #2965, round 6); see
 // docs/design-write-conflict-detection.md.
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (g *Graph[N, W]) NodeLabelsInUse() []string {
+	if g.bdata != nil {
+		return g.bInUse(false)
+	}
 	tombstoned := g.tombstoneActive.Load() != 0
 	seen := make(map[LabelID]struct{})
 	for i := range g.nodeLabelShards {
@@ -220,7 +226,13 @@ func (g *Graph[N, W]) slotCarriesHandle(k edgeKey, handle uint64) bool {
 // it is an eagerly maintained structure with no versioned form. It is not one
 // of the committed-only present-state readers (rmp #2965, round 6); see
 // docs/design-write-conflict-detection.md.
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (g *Graph[N, W]) PropertyKeysInUse() []string {
+	if g.bdata != nil {
+		return g.bInUse(true)
+	}
 	tombstoned := g.tombstoneActive.Load() != 0
 	// A bitset over the registry's dense, sequential ids, not a map (rmp #3081):
 	// the column-major edge walk probes it once per (source, column), which made

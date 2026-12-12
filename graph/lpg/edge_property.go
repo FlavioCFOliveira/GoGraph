@@ -34,6 +34,7 @@ package lpg
 // RemoveEdgeLabel can be called on an absent edge).
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
@@ -61,7 +62,15 @@ import (
 // error wrapping [ErrDirectWriteConflict], and changes nothing, while another
 // transaction holds an uncommitted write on src's adjacency entry. The refusal is retryable. See
 // [ErrDirectWriteConflict].
+//
+// On a graph with a storage backend ([BackendData]) it writes the store as one
+// implicit storage transaction (backend_data.go, D565).
 func (g *Graph[N, W]) SetEdgeProperty(src, dst N, key string, value PropertyValue) error {
+	if g.bdata != nil {
+		return g.bw(func(ctx context.Context, w BackendWriter[N, W]) error {
+			return bwSetEdgeProperty(ctx, w, src, dst, key, value)
+		})
+	}
 	if err := g.refuseIndexedRawEdgeWrite(); err != nil {
 		return err
 	}
@@ -288,7 +297,14 @@ func (g *Graph[N, W]) restorableEdgeProperties(props []edgePropertyRestore) []ed
 // It reads the newest COMMITTED state: a version no transaction has published
 // is stepped back over (rmp #2965, round 5). A transaction reads its own
 // writes through [Graph.WriterViewOf].
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (g *Graph[N, W]) GetEdgeProperty(src, dst N, key string) (PropertyValue, bool) {
+	if g.bdata != nil {
+		v, ok := g.bEdgeProps(nil, nil, src, dst)[key]
+		return v, ok
+	}
 	var cs Snapshot // the read position: newest committed (rmp #2965)
 	return g.GetEdgePropertyAsOf(src, dst, key, g.latestCommitted(&cs))
 }
@@ -297,7 +313,14 @@ func (g *Graph[N, W]) GetEdgeProperty(src, dst N, key string) (PropertyValue, bo
 // nil snapshot reads the current value; see snapshot_read.go.
 //
 // Safe for concurrent use.
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (g *Graph[N, W]) GetEdgePropertyAsOf(src, dst N, key string, snap *Snapshot) (PropertyValue, bool) {
+	if g.bdata != nil {
+		v, ok := g.bEdgeProps(snap, nil, src, dst)[key]
+		return v, ok
+	}
 	srcID, ok := g.adj.Mapper().Lookup(src)
 	if !ok {
 		return PropertyValue{}, false
@@ -363,7 +386,14 @@ func (g *Graph[N, W]) GetEdgePropertyAsOf(src, dst N, key string, snap *Snapshot
 // It reads the newest COMMITTED state: a version no transaction has published
 // is stepped back over (rmp #2965, round 5). A transaction reads its own
 // writes through [Graph.WriterViewOf].
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (g *Graph[N, W]) EdgeHasProperty(src, dst N, key string) bool {
+	if g.bdata != nil {
+		_, ok := g.bEdgeProps(nil, nil, src, dst)[key]
+		return ok
+	}
 	var cs Snapshot // the read position: newest committed (rmp #2965)
 	return g.EdgeHasPropertyAsOf(src, dst, key, g.latestCommitted(&cs))
 }
@@ -372,7 +402,14 @@ func (g *Graph[N, W]) EdgeHasProperty(src, dst N, key string) bool {
 // nil snapshot reads the current value; see snapshot_read.go.
 //
 // Safe for concurrent use.
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (g *Graph[N, W]) EdgeHasPropertyAsOf(src, dst N, key string, snap *Snapshot) bool {
+	if g.bdata != nil {
+		_, ok := g.bEdgeProps(snap, nil, src, dst)[key]
+		return ok
+	}
 	srcID, ok := g.adj.Mapper().Lookup(src)
 	if !ok {
 		return false
@@ -422,7 +459,15 @@ func (g *Graph[N, W]) EdgeHasPropertyAsOf(src, dst N, key string, snap *Snapshot
 // error wrapping [ErrDirectWriteConflict], and changes nothing, while another
 // transaction holds an uncommitted write on src's adjacency entry. The refusal is retryable. See
 // [ErrDirectWriteConflict].
+//
+// On a graph with a storage backend ([BackendData]) it writes the store as one
+// implicit storage transaction (backend_data.go, D565).
 func (g *Graph[N, W]) DelEdgeProperty(src, dst N, key string) error {
+	if g.bdata != nil {
+		return g.bw(func(ctx context.Context, w BackendWriter[N, W]) error {
+			return bwDelEdgeProperty(ctx, w, src, dst, key)
+		})
+	}
 	if err := g.refuseIndexedRawEdgeWrite(); err != nil {
 		return err
 	}
@@ -532,7 +577,13 @@ func edgeKeyOnPair[W any](v adjlist.EntryView[W], dstID graph.NodeID, keyID Prop
 // It reads the newest COMMITTED state: a version no transaction has published
 // is stepped back over (rmp #2965, round 5). A transaction reads its own
 // writes through [Graph.WriterViewOf].
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (g *Graph[N, W]) EdgeProperties(src, dst N) map[string]PropertyValue {
+	if g.bdata != nil {
+		return g.bEdgeProps(nil, nil, src, dst)
+	}
 	var cs Snapshot // the read position: newest committed (rmp #2965)
 	return g.EdgePropertiesAsOf(src, dst, g.latestCommitted(&cs))
 }
@@ -540,7 +591,13 @@ func (g *Graph[N, W]) EdgeProperties(src, dst N) map[string]PropertyValue {
 // EdgePropertiesAsOf is [Graph.EdgeProperties] as the edge stood at snap.
 //
 // Safe for concurrent use.
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (g *Graph[N, W]) EdgePropertiesAsOf(src, dst N, snap *Snapshot) map[string]PropertyValue {
+	if g.bdata != nil {
+		return g.bEdgeProps(snap, nil, src, dst)
+	}
 	srcID, ok := g.adj.Mapper().Lookup(src)
 	if !ok {
 		return nil
@@ -569,7 +626,13 @@ func (g *Graph[N, W]) EdgePropertiesAsOf(src, dst N, snap *Snapshot) map[string]
 // It reads the newest COMMITTED state: a version no transaction has published
 // is stepped back over (rmp #2965, round 5). A transaction reads its own
 // writes through [Graph.WriterViewOf].
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (g *Graph[N, W]) EdgePropertiesByID(srcID, dstID graph.NodeID) map[string]PropertyValue {
+	if g.bdata != nil {
+		return g.bEdgePropsByID(nil, nil, srcID, dstID)
+	}
 	var cs Snapshot // the read position: newest committed (rmp #2965)
 	return g.EdgePropertiesByIDAsOf(srcID, dstID, g.latestCommitted(&cs))
 }
@@ -578,7 +641,13 @@ func (g *Graph[N, W]) EdgePropertiesByID(srcID, dstID graph.NodeID) map[string]P
 // snap. A nil snapshot reads the current value; see snapshot_read.go.
 //
 // Safe for concurrent use.
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (g *Graph[N, W]) EdgePropertiesByIDAsOf(srcID, dstID graph.NodeID, snap *Snapshot) map[string]PropertyValue {
+	if g.bdata != nil {
+		return g.bEdgePropsByID(snap, nil, srcID, dstID)
+	}
 	var out map[string]PropertyValue
 	g.ForEachEdgePropertyByIDAsOf(srcID, dstID, snap, func(name string, v PropertyValue) {
 		if out == nil {
@@ -607,7 +676,14 @@ func (g *Graph[N, W]) EdgePropertiesByIDAsOf(srcID, dstID graph.NodeID, snap *Sn
 // It reads the newest COMMITTED state: a version no transaction has published
 // is stepped back over (rmp #2965, round 5). A transaction reads its own
 // writes through [Graph.WriterViewOf].
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (g *Graph[N, W]) ForEachEdgeProperty(src, dst N, visit func(name string, pv PropertyValue)) {
+	if g.bdata != nil {
+		bVisitProps(g.bEdgeProps(nil, nil, src, dst), visit)
+		return
+	}
 	var cs Snapshot // the read position: newest committed (rmp #2965)
 	g.ForEachEdgePropertyAsOf(src, dst, g.latestCommitted(&cs), visit)
 }
@@ -616,7 +692,14 @@ func (g *Graph[N, W]) ForEachEdgeProperty(src, dst N, visit func(name string, pv
 // snap.
 //
 // Safe for concurrent use.
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (g *Graph[N, W]) ForEachEdgePropertyAsOf(src, dst N, snap *Snapshot, visit func(name string, pv PropertyValue)) {
+	if g.bdata != nil {
+		bVisitProps(g.bEdgeProps(snap, nil, src, dst), visit)
+		return
+	}
 	srcID, ok := g.adj.Mapper().Lookup(src)
 	if !ok {
 		return
@@ -660,7 +743,14 @@ func (g *Graph[N, W]) ForEachEdgePropertyAsOf(src, dst N, snap *Snapshot, visit 
 // It reads the newest COMMITTED state: a version no transaction has published
 // is stepped back over (rmp #2965, round 5). A transaction reads its own
 // writes through [Graph.WriterViewOf].
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (g *Graph[N, W]) ForEachEdgePropertyByID(srcID, dstID graph.NodeID, visit func(name string, pv PropertyValue)) {
+	if g.bdata != nil {
+		bVisitProps(g.bEdgePropsByID(nil, nil, srcID, dstID), visit)
+		return
+	}
 	var cs Snapshot // the read position: newest committed (rmp #2965)
 	g.ForEachEdgePropertyByIDAsOf(srcID, dstID, g.latestCommitted(&cs), visit)
 }
@@ -674,7 +764,14 @@ func (g *Graph[N, W]) ForEachEdgePropertyByID(srcID, dstID graph.NodeID, visit f
 // make the columns agree — adequate under the barrier, not under a snapshot.
 //
 // Safe for concurrent use.
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (g *Graph[N, W]) ForEachEdgePropertyByIDAsOf(srcID, dstID graph.NodeID, snap *Snapshot, visit func(name string, pv PropertyValue)) {
+	if g.bdata != nil {
+		bVisitProps(g.bEdgePropsByID(snap, nil, srcID, dstID), visit)
+		return
+	}
 	v := g.EntryViewAsOf(srcID, snap)
 	block := propsOf(v.Aux)
 	if block.none() {

@@ -41,7 +41,14 @@ type edgeInstancePropShard struct {
 // error wrapping [ErrDirectWriteConflict], and changes nothing, while another
 // transaction holds an uncommitted write on the instance's per-ordinal properties. The refusal is retryable. See
 // [ErrDirectWriteConflict].
+//
+// On a graph with a storage backend ([BackendData]) it returns
+// [ErrBackendUnsupported] and changes nothing: the store has no CREATE
+// ordinals (D565).
 func (g *Graph[N, W]) SetEdgePropertyAt(src, dst N, idx int64, key string, value PropertyValue) error {
+	if g.bdata != nil {
+		return unsupportedAt("SetEdgePropertyAt")
+	}
 	if err := g.refuseIndexedRawEdgeWrite(); err != nil {
 		return err
 	}
@@ -121,7 +128,13 @@ func (g *Graph[N, W]) setEdgePropertyAtInfo(src, dst N, idx int64, key string, v
 // It reads the newest COMMITTED state: a version no transaction has published
 // is stepped back over (rmp #2965, round 5). A transaction reads its own
 // writes through [Graph.WriterViewOf].
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (g *Graph[N, W]) EdgePropertiesAt(src, dst N, idx int64) map[string]PropertyValue {
+	if g.bdata != nil {
+		return nil
+	}
 	var cs Snapshot // the read position: newest committed (rmp #2965)
 	return g.EdgePropertiesAtAsOf(src, dst, idx, g.latestCommitted(&cs))
 }
@@ -130,7 +143,13 @@ func (g *Graph[N, W]) EdgePropertiesAt(src, dst N, idx int64) map[string]Propert
 // snap. A nil snapshot reads the current value; see snapshot_read.go.
 //
 // Safe for concurrent use.
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (g *Graph[N, W]) EdgePropertiesAtAsOf(src, dst N, idx int64, snap *Snapshot) map[string]PropertyValue {
+	if g.bdata != nil {
+		return nil
+	}
 	if idx <= 0 {
 		return nil
 	}

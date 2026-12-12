@@ -22,7 +22,13 @@ import "github.com/FlavioCFOliveira/GoGraph/graph"
 // It reads the newest COMMITTED state: a version no transaction has published
 // is stepped back over (rmp #2965, round 5). A transaction reads its own
 // writes through [Graph.WriterViewOf].
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (g *Graph[N, W]) EdgeLabels(src, dst N) []string {
+	if g.bdata != nil {
+		return g.bEdgeLabels(nil, nil, src, dst)
+	}
 	var cs Snapshot // the read position: newest committed (rmp #2965)
 	return g.EdgeLabelsAsOf(src, dst, g.latestCommitted(&cs))
 }
@@ -32,7 +38,13 @@ func (g *Graph[N, W]) EdgeLabels(src, dst N) []string {
 // snapshot_read.go.
 //
 // Safe for concurrent use.
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (g *Graph[N, W]) EdgeLabelsAsOf(src, dst N, s *Snapshot) []string {
+	if g.bdata != nil {
+		return g.bEdgeLabels(s, nil, src, dst)
+	}
 	srcID, ok := g.adj.Mapper().Lookup(src)
 	if !ok {
 		return nil
@@ -62,7 +74,13 @@ func (g *Graph[N, W]) EdgeLabelsAsOf(src, dst N, s *Snapshot) []string {
 // It reads the newest COMMITTED state: a version no transaction has published
 // is stepped back over (rmp #2965, round 5). A transaction reads its own
 // writes through [Graph.WriterViewOf].
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (g *Graph[N, W]) EdgeLabelsByID(srcID, dstID graph.NodeID) []string {
+	if g.bdata != nil {
+		return g.bEdgeLabelsByID(nil, nil, srcID, dstID)
+	}
 	var cs Snapshot // the read position: newest committed (rmp #2965)
 	return g.EdgeLabelsByIDAsOf(srcID, dstID, g.latestCommitted(&cs))
 }
@@ -70,7 +88,13 @@ func (g *Graph[N, W]) EdgeLabelsByID(srcID, dstID graph.NodeID) []string {
 // EdgeLabelsByIDAsOf is [Graph.EdgeLabelsByID] as the edge stood at s.
 //
 // Safe for concurrent use.
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (g *Graph[N, W]) EdgeLabelsByIDAsOf(srcID, dstID graph.NodeID, snap *Snapshot) []string {
+	if g.bdata != nil {
+		return g.bEdgeLabelsByID(snap, nil, srcID, dstID)
+	}
 	k := edgeKey{src: srcID, dst: dstID}
 	sh := g.edgeLabelShardFor(k)
 	sh.mu.RLock()
@@ -196,7 +220,14 @@ func (g *Graph[N, W]) ForEachSlotRelTypeByIDAsOf(srcID, dstID graph.NodeID, enco
 // It reads the newest COMMITTED state: a version no transaction has published
 // is stepped back over (rmp #2965, round 5). A transaction reads its own
 // writes through [Graph.WriterViewOf].
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (g *Graph[N, W]) ForEachEdgeLabelByID(srcID, dstID graph.NodeID, visit func(name string)) {
+	if g.bdata != nil {
+		bVisitLabels(g.bEdgeLabelsByID(nil, nil, srcID, dstID), visit)
+		return
+	}
 	var cs Snapshot // the read position: newest committed (rmp #2965)
 	g.ForEachEdgeLabelByIDAsOf(srcID, dstID, g.latestCommitted(&cs), visit)
 }
@@ -205,7 +236,14 @@ func (g *Graph[N, W]) ForEachEdgeLabelByID(srcID, dstID graph.NodeID, visit func
 // snap.
 //
 // Safe for concurrent use.
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (g *Graph[N, W]) ForEachEdgeLabelByIDAsOf(srcID, dstID graph.NodeID, snap *Snapshot, visit func(name string)) {
+	if g.bdata != nil {
+		bVisitLabels(g.bEdgeLabelsByID(snap, nil, srcID, dstID), visit)
+		return
+	}
 	k := edgeKey{src: srcID, dst: dstID}
 	sh := g.edgeLabelShardFor(k)
 	sh.mu.RLock()

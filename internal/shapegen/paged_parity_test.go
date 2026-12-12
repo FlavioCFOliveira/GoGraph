@@ -13,6 +13,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"math"
 	"slices"
 	"strings"
 	"testing"
@@ -21,6 +23,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/store/record"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
 
@@ -280,4 +283,298 @@ func TestBuildWith_Contract(t *testing.T) {
 			t.Fatalf("BuildWith(nil constructor) = (%v, %v), want (nil, error)", g, err)
 		}
 	})
+}
+
+// renderValue renders a property value canonically for comparison: its kind
+// and its exact value (a float by its bits, so NaN and -0 compare exactly; a
+// time with its offset).
+func renderValue(t *testing.T, v lpg.PropertyValue) string {
+	t.Helper()
+	switch v.Kind() {
+	case lpg.PropInt64:
+		n, _ := v.Int64()
+		return fmt.Sprintf("int:%d", n)
+	case lpg.PropFloat64:
+		f, _ := v.Float64()
+		return fmt.Sprintf("float:%016x", math.Float64bits(f))
+	case lpg.PropString:
+		s, _ := v.String()
+		return fmt.Sprintf("string:%q", s)
+	case lpg.PropBool:
+		b, _ := v.Bool()
+		return fmt.Sprintf("bool:%t", b)
+	case lpg.PropBytes:
+		b, _ := v.Bytes()
+		return fmt.Sprintf("bytes:%x", b)
+	case lpg.PropTime:
+		tm, _ := v.Time()
+		return "time:" + tm.Format(time.RFC3339Nano)
+	default:
+		t.Fatalf("unexpected property kind %v", v.Kind())
+		return ""
+	}
+}
+
+// renderProps renders a property map as sorted "key=value" entries.
+func renderProps(t *testing.T, m map[string]lpg.PropertyValue) string {
+	t.Helper()
+	parts := make([]string, 0, len(m))
+	for k, v := range m {
+		parts = append(parts, k+"="+renderValue(t, v))
+	}
+	slices.Sort(parts)
+	return strings.Join(parts, ",")
+}
+
+// labelsAndPropsOf renders, through the error-returning readers (D564), the
+// labels and properties of every canonical node of g and the coalesced
+// properties of every connected pair, as sorted lines.
+func labelsAndPropsOf(t *testing.T, g *lpg.Graph[int, int64], first int) []string {
+	t.Helper()
+	ctx := context.Background()
+	var lines []string
+	for _, u := range nodeKeys(t, g, first) {
+		labels, err := g.NodeLabelsCtx(ctx, u)
+		if err != nil {
+			t.Fatalf("NodeLabelsCtx(%d): %v", u, err)
+		}
+		slices.Sort(labels)
+		props, err := g.NodePropertiesCtx(ctx, u)
+		if err != nil {
+			t.Fatalf("NodePropertiesCtx(%d): %v", u, err)
+		}
+		lines = append(lines, fmt.Sprintf("node %d labels=%v props={%s}", u, labels, renderProps(t, props)))
+		seen := map[int]bool{}
+		for v := range mustNeighbours(t, g, u) {
+			if seen[v] {
+				continue
+			}
+			seen[v] = true
+			ep, err := g.EdgePropertiesCtx(ctx, u, v)
+			if err != nil {
+				t.Fatalf("EdgePropertiesCtx(%d, %d): %v", u, v, err)
+			}
+			if len(ep) > 0 {
+				lines = append(lines, fmt.Sprintf("edge %d->%d props={%s}", u, v, renderProps(t, ep)))
+			}
+		}
+	}
+	slices.Sort(lines)
+	return lines
+}
+
+// assertStoreHasLabelsAndProps asserts, through a paged.Tx that never
+// commits, that the paged store behind g holds every node label and property
+// the lpg readers report: adding a present label reports added=false and
+// removing a present property reports removed=true (task 3504 FINDING 5257
+// found added=true and removed=false: they lived only in the lpg skeleton).
+func assertStoreHasLabelsAndProps(t *testing.T, g *lpg.Graph[int, int64], first int) {
+	t.Helper()
+	pg, ok := g.Backend().(*paged.Graph[int, int64])
+	if !ok {
+		t.Fatalf("graph backend is %T, want *paged.Graph[int, int64]", g.Backend())
+	}
+	ctx := context.Background()
+	for _, u := range nodeKeys(t, g, first) {
+		labels, err := g.NodeLabelsCtx(ctx, u)
+		if err != nil {
+			t.Fatalf("NodeLabelsCtx(%d): %v", u, err)
+		}
+		props, err := g.NodePropertiesCtx(ctx, u)
+		if err != nil {
+			t.Fatalf("NodePropertiesCtx(%d): %v", u, err)
+		}
+		if len(labels) == 0 && len(props) == 0 {
+			continue
+		}
+		tx, err := pg.Begin(ctx)
+		if err != nil {
+			t.Fatalf("Begin: %v", err)
+		}
+		id, found, err := tx.NodeID(ctx, u)
+		if err != nil || !found {
+			t.Fatalf("NodeID(%d) = %v, %v", u, found, err)
+		}
+		for _, l := range labels {
+			added, err := tx.AddLabel(ctx, id, l)
+			if err != nil {
+				t.Fatalf("AddLabel(%d, %q): %v", u, l, err)
+			}
+			if added {
+				t.Errorf("paged store: node %d lacks label %q", u, l)
+			}
+		}
+		for k := range props {
+			removed, err := tx.RemoveNodeProperty(ctx, id, k)
+			if err != nil {
+				t.Fatalf("RemoveNodeProperty(%d, %q): %v", u, k, err)
+			}
+			if !removed {
+				t.Errorf("paged store: node %d lacks property %q", u, k)
+			}
+		}
+		if err := tx.Rollback(ctx); err != nil {
+			t.Fatalf("Rollback: %v", err)
+		}
+	}
+}
+
+// TestPaged_ShapeLabelPropertyParity builds every catalogue shape on lpg.New
+// and on the paged engine and asserts equal node labels, node properties and
+// per-pair edge properties, read through the error-returning readers; on the
+// paged graph it also proves the labels and properties are in the store
+// (D563). The shapes
+// that set labels (Petersen, Dodecahedral, Goldner-Harary, Moser spindle,
+// Kneser, Lengauer-Tarjan) and properties (SBM, planted partition, RGG, LFR)
+// are among them; the others prove both engines carry none.
+func TestPaged_ShapeLabelPropertyParity(t *testing.T) {
+	t.Parallel()
+	for _, c := range parityCatalogue() {
+		t.Run(c.shape.Name(), func(t *testing.T) {
+			t.Parallel()
+			mem := buildOn(t, c.shape, newLPG[int, int64])
+			pgd := buildOn(t, c.shape, newPagedGraph)
+			got, want := labelsAndPropsOf(t, pgd, c.first), labelsAndPropsOf(t, mem, c.first)
+			if !slices.Equal(got, want) {
+				t.Fatalf("labels/properties differ:\n--- paged ---\n%s\n--- lpg.New ---\n%s",
+					strings.Join(got, "\n"), strings.Join(want, "\n"))
+			}
+			assertStoreHasLabelsAndProps(t, pgd, c.first)
+		})
+	}
+}
+
+// storeTimeRange reports whether the paged store can hold time tm: its value
+// encoding is int64 Unix nanoseconds (docs/storage-format-v1.md §10.4), and a
+// time outside that range is refused with record.ErrInvalidValue.
+func storeTimeRange(tm time.Time) bool {
+	return !tm.Before(time.Unix(0, math.MinInt64)) && !tm.After(time.Unix(0, math.MaxInt64))
+}
+
+// expectedAdversarial is the oracle of [ApplyAdversarialProps] with AllMix on
+// g: the node properties by key position, and each pair's properties as the
+// last of its edges in g's Neighbours order writes them (the documented
+// bucket rule). A time timeOK rejects is absent: ApplyAdversarialProps drops
+// its write error. It renders them as labelsAndPropsOf does, without labels.
+func expectedAdversarial(t *testing.T, g *lpg.Graph[int, int64], keys []int, timeOK func(time.Time) bool) map[string]string {
+	t.Helper()
+	ints, floats, strs := AdversarialIntWeights(), AdversarialFloatWeights(), AdversarialStrings()
+	bs, times, bools := AdversarialBytes(), AdversarialTimes(), AdversarialBools()
+	stamp := func(i int) map[string]lpg.PropertyValue {
+		m := map[string]lpg.PropertyValue{
+			AdvKeyInt:    lpg.Int64Value(ints[i%len(ints)]),
+			AdvKeyFloat:  lpg.Float64Value(floats[i%len(floats)]),
+			AdvKeyString: lpg.StringValue(strs[i%len(strs)]),
+			AdvKeyBytes:  lpg.BytesValue(bs[i%len(bs)]),
+			AdvKeyBool:   lpg.BoolValue(bools[i%len(bools)]),
+		}
+		if tm := times[i%len(times)]; timeOK(tm) {
+			m[AdvKeyTime] = lpg.TimeValue(tm)
+		}
+		return m
+	}
+	out := map[string]string{}
+	for idx, k := range keys {
+		out[fmt.Sprintf("node %d", k)] = renderProps(t, stamp(idx))
+	}
+	for srcIdx, src := range keys {
+		edgeIdx := 0
+		for dst := range mustNeighbours(t, g, src) {
+			out[fmt.Sprintf("edge %d->%d", src, dst)] = renderProps(t, stamp(srcIdx*7+edgeIdx))
+			edgeIdx++
+		}
+	}
+	return out
+}
+
+// TestPaged_AdversarialPropsParity applies ApplyAdversarialProps (every kind:
+// int, float with NaN and infinities, string, bytes, time, bool) to shapes
+// built on lpg.New and on the paged engine. On each engine every node and
+// every pair must hold exactly what the documented bucket rule writes (pair
+// values depend on the engine's Neighbours order, which the two engines do
+// not share). The one divergence is the time range: the paged store refuses
+// a time outside int64 Unix nanoseconds (years 0001 and 9999 of the corpus)
+// with record.ErrInvalidValue, which ApplyAdversarialProps drops; the
+// refusal itself is asserted, and the oracle omits those times on the paged
+// engine only.
+func TestPaged_AdversarialPropsParity(t *testing.T) {
+	t.Parallel()
+	shapes := []parityCase{
+		{shape: Petersen()},
+		{shape: ParallelDigon(3)},
+		{shape: UniversalSelfLoops(3, true)},
+		{shape: Complete(4, true)},
+		{shape: LengauerTarjanExample(), first: 1},
+	}
+	for _, c := range shapes {
+		t.Run(c.shape.Name(), func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			engines := []struct {
+				name     string
+				newGraph GraphConstructor[int, int64]
+				timeOK   func(time.Time) bool
+			}{
+				{"lpg.New", newLPG[int, int64], func(time.Time) bool { return true }},
+				{"paged", newPagedGraph, storeTimeRange},
+			}
+			for _, e := range engines {
+				name := e.name
+				g := buildOn(t, c.shape, e.newGraph)
+				keys := nodeKeys(t, g, c.first)
+				if err := ApplyAdversarialProps(ctx, g, keys, AllMix()); err != nil {
+					t.Fatalf("%s: ApplyAdversarialProps: %v", name, err)
+				}
+				want := expectedAdversarial(t, g, keys, e.timeOK)
+				got := map[string]string{}
+				for _, u := range keys {
+					props, err := g.NodePropertiesCtx(ctx, u)
+					if err != nil {
+						t.Fatalf("%s: NodePropertiesCtx(%d): %v", name, u, err)
+					}
+					got[fmt.Sprintf("node %d", u)] = renderProps(t, props)
+					for v := range mustNeighbours(t, g, u) {
+						ep, err := g.EdgePropertiesCtx(ctx, u, v)
+						if err != nil {
+							t.Fatalf("%s: EdgePropertiesCtx(%d, %d): %v", name, u, v, err)
+						}
+						got[fmt.Sprintf("edge %d->%d", u, v)] = renderProps(t, ep)
+					}
+				}
+				if !maps.Equal(got, want) {
+					for k, w := range want {
+						if got[k] != w {
+							t.Errorf("%s: %s = {%s}, want {%s}", name, k, got[k], w)
+						}
+					}
+					t.FailNow()
+				}
+			}
+		})
+	}
+}
+
+// TestPaged_StoreRefusesOutOfRangeTime pins the one divergence
+// TestPaged_AdversarialPropsParity accounts for: on the paged engine a time
+// outside int64 Unix nanoseconds is refused with record.ErrInvalidValue and
+// leaves nothing, while lpg.New stores it.
+func TestPaged_StoreRefusesOutOfRangeTime(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	for _, tm := range AdversarialTimes() {
+		g := buildOn(t, SingleNode(), newPagedGraph)
+		err := g.SetNodeProperty(0, AdvKeyTime, lpg.TimeValue(tm))
+		if storeTimeRange(tm) {
+			if err != nil {
+				t.Errorf("SetNodeProperty(%v): %v", tm, err)
+			}
+			continue
+		}
+		if !errors.Is(err, record.ErrInvalidValue) {
+			t.Errorf("SetNodeProperty(%v) = %v, want record.ErrInvalidValue", tm, err)
+		}
+		if _, ok, err := g.NodePropertyCtx(ctx, 0, AdvKeyTime); err != nil || ok {
+			t.Errorf("after the refusal NodePropertyCtx = %v, %v; want absent", ok, err)
+		}
+	}
 }

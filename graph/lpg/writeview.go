@@ -68,7 +68,11 @@ package lpg
 // the transaction-carrying path and the untransacted path run the same code with
 // a different value in one parameter.
 
-import "github.com/FlavioCFOliveira/GoGraph/graph"
+import (
+	"context"
+
+	"github.com/FlavioCFOliveira/GoGraph/graph"
+)
 
 // WriteView is a [Graph] bound to ONE write transaction: every mutation made
 // through it stamps its versions with that transaction's shared commit record,
@@ -97,16 +101,21 @@ import "github.com/FlavioCFOliveira/GoGraph/graph"
 // exactly as far as the graph and the transaction it names are: two goroutines
 // must not drive ONE write transaction concurrently, and two goroutines holding
 // their own transactions may write concurrently.
+//
+// On a graph with a storage backend ([BackendData]) every mutator writes the
+// store: inside the view's storage transaction, or as one implicit storage
+// transaction over the zero [WriteTx] (backend_data.go, D565).
 type WriteView[N comparable, W any] struct {
 	g *Graph[N, W]
 	w *writeCtx
+	b *backendWriteTx
 }
 
 // Writer returns g's write surface bound to transaction tx.
 //
 // It allocates nothing.
 func (g *Graph[N, W]) Writer(tx WriteTx) WriteView[N, W] {
-	return WriteView[N, W]{g: g, w: tx.w}
+	return WriteView[N, W]{g: g, w: tx.w, b: tx.b}
 }
 
 // Graph returns the graph this view writes to, for the read-side and
@@ -119,7 +128,7 @@ func (g *Graph[N, W]) Writer(tx WriteTx) WriteView[N, W] {
 func (wv WriteView[N, W]) Graph() *Graph[N, W] { return wv.g }
 
 // Tx returns the transaction this view carries.
-func (wv WriteView[N, W]) Tx() WriteTx { return WriteTx{w: wv.w} }
+func (wv WriteView[N, W]) Tx() WriteTx { return WriteTx{w: wv.w, b: wv.b} }
 
 // Read returns the graph as this view's transaction READS it: as of the instant
 // the transaction began, plus the versions the transaction has written itself.
@@ -163,6 +172,9 @@ func (wv WriteView[N, W]) Read() *ReadView[N, W] { return wv.g.WriterViewOf(wv.T
 // see [WriteTx.Err]. A view carrying no transaction, or a key that was never
 // interned, is a no-op returning nil.
 func (wv WriteView[N, W]) NoteConstraintTouch(n N) error {
+	if wv.g.bdata != nil {
+		return nil // the store checks its constraints inside the transaction
+	}
 	if wv.w == nil {
 		return nil
 	}
@@ -177,6 +189,9 @@ func (wv WriteView[N, W]) NoteConstraintTouch(n N) error {
 // its id. It exists for commit-time constraint validation, which knows the nodes a
 // transaction touched by id (rmp #2936).
 func (wv WriteView[N, W]) NoteConstraintTouchByID(id graph.NodeID) error {
+	if wv.g.bdata != nil {
+		return nil // the store checks its constraints inside the transaction
+	}
 	if wv.w == nil {
 		return nil
 	}
@@ -194,6 +209,12 @@ func (wv WriteView[N, W]) NoteConstraintTouchByID(id graph.NodeID) error {
 
 // AddNode is [Graph.AddNode] inside this view's transaction.
 func (wv WriteView[N, W]) AddNode(n N) error {
+	if wv.g.bdata != nil {
+		return wv.g.bwTx(wv.b, func(ctx context.Context, w BackendWriter[N, W]) error {
+			_, err := w.MergeNode(ctx, n)
+			return err
+		})
+	}
 	if wv.w == nil {
 		return wv.g.direct(func(tx *writeCtx) error { return wv.g.addNodeInfo(n, tx) })
 	}
@@ -230,6 +251,10 @@ func (wv WriteView[N, W]) AddNode(n N) error {
 // (bool, error) result is a breaking change: RemoveNode used to return only the
 // bool.
 func (wv WriteView[N, W]) RemoveNode(n N) (bool, error) {
+	if wv.g.bdata != nil {
+		err := wv.g.bwTx(wv.b, func(ctx context.Context, w BackendWriter[N, W]) error { return bwRemoveNode(ctx, w, n) })
+		return err == nil, err
+	}
 	if wv.w == nil {
 		err := wv.g.removeNodeDirect(n)
 		return err == nil, err
@@ -246,6 +271,12 @@ func (wv WriteView[N, W]) RemoveNode(n N) (bool, error) {
 // [ErrDirectWriteConflict] (rmp #2947, audit F6). The error return is a breaking
 // change: Revive used to return nothing.
 func (wv WriteView[N, W]) Revive(n N) error {
+	if wv.g.bdata != nil {
+		return wv.g.bwTx(wv.b, func(ctx context.Context, w BackendWriter[N, W]) error {
+			_, err := w.MergeNode(ctx, n)
+			return err
+		})
+	}
 	if wv.w == nil {
 		return wv.g.direct(func(tx *writeCtx) error {
 			wv.g.reviveInfo(n, tx)
@@ -258,6 +289,11 @@ func (wv WriteView[N, W]) Revive(n N) error {
 
 // SetNodeLabel is [Graph.SetNodeLabel] inside this view's transaction.
 func (wv WriteView[N, W]) SetNodeLabel(n N, name string) error {
+	if wv.g.bdata != nil {
+		return wv.g.bwTx(wv.b, func(ctx context.Context, w BackendWriter[N, W]) error {
+			return bwSetNodeLabel(ctx, w, n, name)
+		})
+	}
 	if wv.w == nil {
 		return wv.g.direct(func(tx *writeCtx) error { return wv.g.setNodeLabelInfo(n, name, tx) })
 	}
@@ -268,6 +304,11 @@ func (wv WriteView[N, W]) SetNodeLabel(n N, name string) error {
 // with [ErrTokenTooLong] and changes nothing (rmp #2748); the error return is a
 // breaking change.
 func (wv WriteView[N, W]) RemoveNodeLabel(n N, name string) error {
+	if wv.g.bdata != nil {
+		return wv.g.bwTx(wv.b, func(ctx context.Context, w BackendWriter[N, W]) error {
+			return bwRemoveNodeLabel(ctx, w, n, name)
+		})
+	}
 	if err := CheckToken("node label", name); err != nil {
 		return err
 	}
@@ -283,6 +324,11 @@ func (wv WriteView[N, W]) RemoveNodeLabel(n N, name string) error {
 
 // SetNodeProperty is [Graph.SetNodeProperty] inside this view's transaction.
 func (wv WriteView[N, W]) SetNodeProperty(n N, key string, value PropertyValue) error {
+	if wv.g.bdata != nil {
+		return wv.g.bwTx(wv.b, func(ctx context.Context, w BackendWriter[N, W]) error {
+			return bwSetNodeProperty(ctx, w, n, key, value)
+		})
+	}
 	if wv.w == nil {
 		return wv.g.direct(func(tx *writeCtx) error { return wv.g.setNodePropertyInfo(n, key, value, tx) })
 	}
@@ -293,6 +339,11 @@ func (wv WriteView[N, W]) SetNodeProperty(n N, key string, value PropertyValue) 
 // with [ErrTokenTooLong] and changes nothing (rmp #2748); the error return is a
 // breaking change.
 func (wv WriteView[N, W]) DelNodeProperty(n N, key string) error {
+	if wv.g.bdata != nil {
+		return wv.g.bwTx(wv.b, func(ctx context.Context, w BackendWriter[N, W]) error {
+			return bwDelNodeProperty(ctx, w, n, key)
+		})
+	}
 	if err := CheckToken("property key", key); err != nil {
 		return err
 	}
@@ -310,6 +361,13 @@ func (wv WriteView[N, W]) DelNodeProperty(n N, key string) error {
 
 // AddEdge is [Graph.AddEdge] inside this view's transaction.
 func (wv WriteView[N, W]) AddEdge(src, dst N, w W) error {
+	if wv.g.bdata != nil {
+		wt := w
+		return wv.g.bwTx(wv.b, func(ctx context.Context, w BackendWriter[N, W]) error {
+			_, err := bwAddEdge(ctx, w, src, dst, wt, "", nil)
+			return err
+		})
+	}
 	if wv.w == nil {
 		var h uint64
 		return wv.g.direct(func(tx *writeCtx) error {
@@ -323,6 +381,13 @@ func (wv WriteView[N, W]) AddEdge(src, dst N, w W) error {
 // AddEdgeLabeledWithProperty is [Graph.AddEdgeLabeledWithProperty] inside this
 // view's transaction.
 func (wv WriteView[N, W]) AddEdgeLabeledWithProperty(src, dst N, w W, relType, key string, value PropertyValue) error {
+	if wv.g.bdata != nil {
+		wt := w
+		return wv.g.bwTx(wv.b, func(ctx context.Context, w BackendWriter[N, W]) error {
+			_, err := bwAddEdge(ctx, w, src, dst, wt, relType, []BackendProp{{Key: key, Value: value}})
+			return err
+		})
+	}
 	enc, payload, err := wv.g.labeledPropAppend(relType, key, value)
 	if err != nil {
 		return err
@@ -344,6 +409,18 @@ func (wv WriteView[N, W]) AddEdgeLabeledWithProperty(src, dst N, w W, relType, k
 
 // AddEdgeH is [Graph.AddEdgeH] inside this view's transaction.
 func (wv WriteView[N, W]) AddEdgeH(src, dst N, w W) (uint64, error) {
+	if wv.g.bdata != nil {
+		wt := w
+		var h uint64
+		err := wv.g.bwTx(wv.b, func(ctx context.Context, w BackendWriter[N, W]) (err error) {
+			h, err = bwAddEdge(ctx, w, src, dst, wt, "", nil)
+			return err
+		})
+		if err != nil {
+			return 0, err
+		}
+		return h, nil
+	}
 	if wv.w == nil {
 		var h, handle uint64
 		err := wv.g.direct(func(tx *writeCtx) error {
@@ -361,6 +438,15 @@ func (wv WriteView[N, W]) AddEdgeH(src, dst N, w W) (uint64, error) {
 
 // AddEdgeHIfAbsent is [Graph.AddEdgeHIfAbsent] inside this view's transaction.
 func (wv WriteView[N, W]) AddEdgeHIfAbsent(src, dst N, w W, handle uint64) (bool, error) {
+	if wv.g.bdata != nil {
+		wt := w
+		var ins bool
+		err := wv.g.bwTx(wv.b, func(ctx context.Context, w BackendWriter[N, W]) (err error) {
+			ins, err = bwAddEdgeHIfAbsent(ctx, w, src, dst, wt, handle)
+			return err
+		})
+		return ins && err == nil, err
+	}
 	if wv.w == nil {
 		var inserted bool
 		err := wv.g.direct(func(tx *writeCtx) error {
@@ -396,6 +482,12 @@ func (wv WriteView[N, W]) AddEdgeHIfAbsent(src, dst N, w W, handle uint64) (bool
 // A view over the zero [WriteTx] reports FALSE when the removal was refused with
 // [ErrDirectWriteConflict] (rmp #2947), in which case it changed nothing.
 func (wv WriteView[N, W]) RemoveEdge(src, dst N) bool {
+	if wv.g.bdata != nil {
+		return wv.g.bwTx(wv.b, func(ctx context.Context, w BackendWriter[N, W]) error {
+			_, err := bwRemoveEdgeByHandle(ctx, w, src, dst, 0)
+			return err
+		}) == nil
+	}
 	if wv.w == nil {
 		applied := false
 		err := wv.g.direct(func(tx *writeCtx) error {
@@ -413,6 +505,14 @@ func (wv WriteView[N, W]) RemoveEdge(src, dst N) bool {
 // A view over the zero [WriteTx] reports FALSE for a direct-write refusal, as
 // [WriteView.RemoveEdge] does.
 func (wv WriteView[N, W]) RemoveEdgeByHandle(src, dst N, handle uint64) bool {
+	if wv.g.bdata != nil {
+		var removed bool
+		err := wv.g.bwTx(wv.b, func(ctx context.Context, w BackendWriter[N, W]) (err error) {
+			removed, err = bwRemoveEdgeByHandle(ctx, w, src, dst, handle)
+			return err
+		})
+		return err == nil && removed
+	}
 	if wv.w == nil {
 		removed := false
 		err := wv.g.direct(func(tx *writeCtx) error {
@@ -436,6 +536,9 @@ func (wv WriteView[N, W]) RemoveEdgeByHandle(src, dst N, handle uint64) bool {
 // A view over the zero [WriteTx] reports FALSE for a direct-write refusal, as
 // [WriteView.RemoveEdge] does.
 func (wv WriteView[N, W]) RemoveAllEdgesFrom(src N) bool {
+	if wv.g.bdata != nil {
+		return wv.g.bwTx(wv.b, func(ctx context.Context, w BackendWriter[N, W]) error { return bwRemoveAllEdgesFrom(ctx, w, src) }) == nil
+	}
 	if wv.w == nil {
 		applied := false
 		err := wv.g.direct(func(tx *writeCtx) error {
@@ -452,6 +555,11 @@ func (wv WriteView[N, W]) RemoveAllEdgesFrom(src N) bool {
 // SetEdgeLabel is [Graph.SetEdgeLabel] inside this view's transaction. The error return is a
 // breaking change (rmp #2748).
 func (wv WriteView[N, W]) SetEdgeLabel(src, dst N, name string) error {
+	if wv.g.bdata != nil {
+		return wv.g.bwTx(wv.b, func(ctx context.Context, w BackendWriter[N, W]) error {
+			return bwSetEdgeLabel(ctx, w, src, dst, name)
+		})
+	}
 	if wv.w == nil {
 		return wv.g.direct(func(tx *writeCtx) error { return wv.g.setEdgeLabelInfo(src, dst, name, tx) })
 	}
@@ -462,6 +570,11 @@ func (wv WriteView[N, W]) SetEdgeLabel(src, dst N, name string) error {
 // with [ErrTokenTooLong] and changes nothing (rmp #2748); the error return is a
 // breaking change.
 func (wv WriteView[N, W]) RemoveEdgeLabel(src, dst N, name string) error {
+	if wv.g.bdata != nil {
+		return wv.g.bwTx(wv.b, func(ctx context.Context, w BackendWriter[N, W]) error {
+			return bwRemoveEdgeLabel(ctx, w, src, dst, name)
+		})
+	}
 	if err := CheckToken("relationship type", name); err != nil {
 		return err
 	}
@@ -477,6 +590,11 @@ func (wv WriteView[N, W]) RemoveEdgeLabel(src, dst N, name string) error {
 
 // SetEdgeProperty is [Graph.SetEdgeProperty] inside this view's transaction.
 func (wv WriteView[N, W]) SetEdgeProperty(src, dst N, key string, value PropertyValue) error {
+	if wv.g.bdata != nil {
+		return wv.g.bwTx(wv.b, func(ctx context.Context, w BackendWriter[N, W]) error {
+			return bwSetEdgeProperty(ctx, w, src, dst, key, value)
+		})
+	}
 	if wv.w == nil {
 		return wv.g.direct(func(tx *writeCtx) error { return wv.g.setEdgePropertyInfo(src, dst, key, value, tx) })
 	}
@@ -487,6 +605,11 @@ func (wv WriteView[N, W]) SetEdgeProperty(src, dst N, key string, value Property
 // with [ErrTokenTooLong] and changes nothing (rmp #2748); the error return is a
 // breaking change.
 func (wv WriteView[N, W]) DelEdgeProperty(src, dst N, key string) error {
+	if wv.g.bdata != nil {
+		return wv.g.bwTx(wv.b, func(ctx context.Context, w BackendWriter[N, W]) error {
+			return bwDelEdgeProperty(ctx, w, src, dst, key)
+		})
+	}
 	if err := CheckToken("property key", key); err != nil {
 		return err
 	}
@@ -505,6 +628,9 @@ func (wv WriteView[N, W]) DelEdgeProperty(src, dst N, key string) error {
 // SetEdgeLabelAt is [Graph.SetEdgeLabelAt] inside this view's transaction. The error return is a
 // breaking change (rmp #2748).
 func (wv WriteView[N, W]) SetEdgeLabelAt(src, dst N, idx int64, name string) error {
+	if wv.g.bdata != nil {
+		return unsupportedAt("SetEdgeLabelAt")
+	}
 	if wv.w == nil {
 		return wv.g.direct(func(tx *writeCtx) error { return wv.g.setEdgeLabelAtInfo(src, dst, idx, name, tx) })
 	}
@@ -513,6 +639,9 @@ func (wv WriteView[N, W]) SetEdgeLabelAt(src, dst N, idx int64, name string) err
 
 // SetEdgePropertyAt is [Graph.SetEdgePropertyAt] inside this view's transaction.
 func (wv WriteView[N, W]) SetEdgePropertyAt(src, dst N, idx int64, key string, value PropertyValue) error {
+	if wv.g.bdata != nil {
+		return unsupportedAt("SetEdgePropertyAt")
+	}
 	if wv.w == nil {
 		return wv.g.direct(func(tx *writeCtx) error {
 			return wv.g.setEdgePropertyAtInfo(src, dst, idx, key, value, tx)
@@ -529,6 +658,9 @@ func (wv WriteView[N, W]) SetEdgePropertyAt(src, dst N, idx int64, key string, v
 // direct write, wrapping [ErrDirectWriteConflict] (rmp #2947). The error return
 // is a breaking change: RemoveEdgeInstance used to return nothing.
 func (wv WriteView[N, W]) RemoveEdgeInstance(src, dst N, idx int64) error {
+	if wv.g.bdata != nil {
+		return unsupportedAt("RemoveEdgeInstance")
+	}
 	if wv.w == nil {
 		return wv.g.direct(func(tx *writeCtx) error {
 			wv.g.removeEdgeInstanceInfo(src, dst, idx, tx)
@@ -545,6 +677,15 @@ func (wv WriteView[N, W]) RemoveEdgeInstance(src, dst N, idx int64) error {
 // transaction. The error return is a
 // breaking change (rmp #2748).
 func (wv WriteView[N, W]) SetEdgeLabelByHandle(src, dst N, handle uint64, name string) error {
+	if wv.g.bdata != nil {
+		return wv.g.bwTx(wv.b, func(ctx context.Context, w BackendWriter[N, W]) error {
+			rel, err := bwHandle(ctx, w, src, dst, handle)
+			if err != nil {
+				return err
+			}
+			return bwSetRelLabel(rel, true, name)
+		})
+	}
 	if wv.w == nil {
 		return wv.g.direct(func(tx *writeCtx) error {
 			return wv.g.setEdgeLabelByHandleInfo(src, dst, handle, name, tx)
@@ -556,6 +697,14 @@ func (wv WriteView[N, W]) SetEdgeLabelByHandle(src, dst N, handle uint64, name s
 // SetEdgePropertyByHandle is [Graph.SetEdgePropertyByHandle] inside this view's
 // transaction.
 func (wv WriteView[N, W]) SetEdgePropertyByHandle(src, dst N, handle uint64, key string, value PropertyValue) error {
+	if wv.g.bdata != nil {
+		return wv.g.bwTx(wv.b, func(ctx context.Context, w BackendWriter[N, W]) error {
+			if _, err := bwHandle(ctx, w, src, dst, handle); err != nil {
+				return err
+			}
+			return w.SetRelProperty(ctx, handle, key, value)
+		})
+	}
 	if wv.w == nil {
 		return wv.g.direct(func(tx *writeCtx) error {
 			return wv.g.setEdgePropertyByHandleInfo(src, dst, handle, key, value, tx)
@@ -570,6 +719,14 @@ func (wv WriteView[N, W]) SetEdgePropertyByHandle(src, dst N, handle uint64, key
 // breaking change. It refuses with an error wrapping [ErrEdgeHandleNotFound],
 // changing nothing, when no slot of src towards dst carries handle.
 func (wv WriteView[N, W]) DelEdgePropertyByHandle(src, dst N, handle uint64, key string) error {
+	if wv.g.bdata != nil {
+		return wv.g.bwTx(wv.b, func(ctx context.Context, w BackendWriter[N, W]) error {
+			if _, err := bwHandle(ctx, w, src, dst, handle); err != nil {
+				return err
+			}
+			return w.RemoveRelProperty(ctx, handle, key)
+		})
+	}
 	if err := CheckToken("property key", key); err != nil {
 		return err
 	}
@@ -591,6 +748,14 @@ func (wv WriteView[N, W]) DelEdgePropertyByHandle(src, dst N, handle uint64, key
 // nothing, when no slot of src towards dst carries handle. The error return is
 // a breaking change: RemoveEdgeInstanceByHandle used to return nothing.
 func (wv WriteView[N, W]) RemoveEdgeInstanceByHandle(src, dst N, handle uint64) error {
+	if wv.g.bdata != nil {
+		return wv.g.bwTx(wv.b, func(ctx context.Context, w BackendWriter[N, W]) error {
+			if _, err := bwHandle(ctx, w, src, dst, handle); err != nil {
+				return err
+			}
+			return bwClearRelProperties(ctx, w, handle)
+		})
+	}
 	if wv.w == nil {
 		return wv.g.direct(func(tx *writeCtx) error {
 			return wv.g.removeEdgeInstanceByHandleInfo(src, dst, handle, tx)

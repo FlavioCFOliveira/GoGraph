@@ -1,6 +1,7 @@
 package lpg
 
 import (
+	"context"
 	"math"
 	"sync"
 	"sync/atomic"
@@ -402,7 +403,15 @@ func (r *PropertyKeyRegistry) Resolve(id PropertyKeyID) (string, bool) {
 // error wrapping [ErrDirectWriteConflict], and changes nothing, while another
 // transaction holds an uncommitted write on the node's properties or existence. The refusal is retryable. See
 // [ErrDirectWriteConflict].
+//
+// On a graph with a storage backend ([BackendData]) it writes the store as one
+// implicit storage transaction (backend_data.go, D565).
 func (g *Graph[N, W]) SetNodeProperty(n N, key string, value PropertyValue) error {
+	if g.bdata != nil {
+		return g.bw(func(ctx context.Context, w BackendWriter[N, W]) error {
+			return bwSetNodeProperty(ctx, w, n, key, value)
+		})
+	}
 	if err := CheckToken("property key", key); err != nil {
 		return err
 	}
@@ -507,7 +516,13 @@ func (g *Graph[N, W]) setNodePropertyInfo(n N, key string, value PropertyValue, 
 // It reads the newest COMMITTED state: a version no transaction has published
 // is stepped back over (rmp #2965, round 5). A transaction reads its own
 // writes through [Graph.WriterViewOf].
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (g *Graph[N, W]) GetNodeProperty(n N, key string) (PropertyValue, bool) {
+	if g.bdata != nil {
+		return g.bProp(nil, nil, n, key)
+	}
 	var cs Snapshot // the read position: newest committed (rmp #2965)
 	return g.GetNodePropertyAsOf(n, key, g.latestCommitted(&cs))
 }
@@ -528,7 +543,15 @@ func (g *Graph[N, W]) GetNodeProperty(n N, key string) (PropertyValue, bool) {
 // error wrapping [ErrDirectWriteConflict], and changes nothing, while another
 // transaction holds an uncommitted write on the node's properties or existence. The refusal is retryable. See
 // [ErrDirectWriteConflict].
+//
+// On a graph with a storage backend ([BackendData]) it writes the store as one
+// implicit storage transaction (backend_data.go, D565).
 func (g *Graph[N, W]) DelNodeProperty(n N, key string) error {
+	if g.bdata != nil {
+		return g.bw(func(ctx context.Context, w BackendWriter[N, W]) error {
+			return bwDelNodeProperty(ctx, w, n, key)
+		})
+	}
 	if err := CheckToken("property key", key); err != nil {
 		return err
 	}
@@ -740,7 +763,13 @@ func (g *Graph[N, W]) delNodePropertyShared(s *nodePropShard, id graph.NodeID, k
 // It reads the newest COMMITTED state: a version no transaction has published
 // is stepped back over (rmp #2965, round 5). A transaction reads its own
 // writes through [Graph.WriterViewOf].
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (g *Graph[N, W]) NodeProperties(n N) map[string]PropertyValue {
+	if g.bdata != nil {
+		return g.bProps(nil, nil, n)
+	}
 	var cs Snapshot // the read position: newest committed (rmp #2965)
 	return g.NodePropertiesAsOf(n, g.latestCommitted(&cs))
 }
@@ -756,7 +785,13 @@ func (g *Graph[N, W]) NodeProperties(n N) map[string]PropertyValue {
 // It reads the newest COMMITTED state: a version no transaction has published
 // is stepped back over (rmp #2965, round 5). A transaction reads its own
 // writes through [Graph.WriterViewOf].
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (g *Graph[N, W]) NodePropertiesByID(id graph.NodeID) map[string]PropertyValue {
+	if g.bdata != nil {
+		return g.bPropsByID(nil, nil, id)
+	}
 	var cs Snapshot // the read position: newest committed (rmp #2965)
 	return g.NodePropertiesByIDAsOf(id, g.latestCommitted(&cs))
 }
@@ -787,7 +822,14 @@ func (g *Graph[N, W]) NodePropertiesByID(id graph.NodeID) map[string]PropertyVal
 // It reads the newest COMMITTED state: a version no transaction has published
 // is stepped back over (rmp #2965, round 5). A transaction reads its own
 // writes through [Graph.WriterViewOf].
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (g *Graph[N, W]) NodePropertiesByIDFunc(id graph.NodeID, visit func(name string, pv PropertyValue)) {
+	if g.bdata != nil {
+		bVisitProps(g.bPropsByID(nil, nil, id), visit)
+		return
+	}
 	var cs Snapshot // the read position: newest committed (rmp #2965)
 	g.NodePropertiesByIDFuncAsOf(id, g.latestCommitted(&cs), visit)
 }
@@ -796,7 +838,14 @@ func (g *Graph[N, W]) NodePropertiesByIDFunc(id graph.NodeID, visit func(name st
 // stood at snap. A nil snapshot reads the current value; see snapshot_read.go.
 //
 // Safe for concurrent use.
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (g *Graph[N, W]) NodePropertiesByIDFuncAsOf(id graph.NodeID, snap *Snapshot, visit func(name string, pv PropertyValue)) {
+	if g.bdata != nil {
+		bVisitProps(g.bPropsByID(snap, nil, id), visit)
+		return
+	}
 	g.withPropBag(id, snap, func(bag propBag) {
 		bag.forEach(func(k PropertyKeyID, v PropertyValue) {
 			if name, ok := g.propKeys().Resolve(k); ok {
@@ -825,7 +874,13 @@ func (g *Graph[N, W]) NodePropertiesByIDFuncAsOf(id graph.NodeID, snap *Snapshot
 // It reads the newest COMMITTED state: a version no transaction has published
 // is stepped back over (rmp #2965, round 5). A transaction reads its own
 // writes through [Graph.WriterViewOf].
+//
+// On a graph with a storage backend ([BackendData]) it reads the store and is
+// lossy: a storage failure yields the empty result (backend_data.go, D564).
 func (g *Graph[N, W]) NodePropertyByID(id graph.NodeID, key string) (PropertyValue, bool) {
+	if g.bdata != nil {
+		return g.bPropByID(nil, nil, id, key)
+	}
 	var cs Snapshot // the read position: newest committed (rmp #2965)
 	return g.NodePropertyByIDAsOf(id, key, g.latestCommitted(&cs))
 }
