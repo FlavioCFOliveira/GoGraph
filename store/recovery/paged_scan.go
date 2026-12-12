@@ -1,0 +1,565 @@
+package recovery
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"math"
+
+	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
+	"github.com/FlavioCFOliveira/GoGraph/store/undo"
+	"github.com/FlavioCFOliveira/GoGraph/store/wal"
+)
+
+// Analysis of the paged WAL tail (storage format §14.5, §14.6, §15.7 step 3).
+//
+// The active-transaction table is rebuilt without buffering the log. A stream
+// holds at most one transaction at a time, from its TX_BEGIN to its COMMIT or
+// END, so for each of the 4 096 streams the scan keeps only the last terminal
+// event (TX_BEGIN, COMMIT, END) and the newest undo append and CLR after it,
+// each with its record position. Once the scan ends, each stream resolves
+// against its shard's capture position: an event at or above it is newer than
+// the CHECKPOINT capture and overrides the captured entry; an event below it is
+// already in the entry. The tables are fixed arrays: their size does not
+// depend on the length of the log tail or of the checkpoint window.
+
+// Charges of the recovery-time tables against PagedConfig.Acct: fixed tables
+// are charged at their array sizes; a map entry and a kept delta byte at
+// estimates of their footprint.
+const (
+	streamTrackBytes = 10*8 + 8
+	attEntryBytes    = 40
+	undoLowerBytes   = 32
+	scratchBytes     = 2 * pagefile.PageSize
+	ctxCheckEvery    = 256
+)
+
+// Terminal event kinds of a stream.
+const (
+	termNone uint8 = iota
+	termBegin
+	termEnd
+)
+
+// appendState reports what a record's undo blocks appended.
+type appendState uint8
+
+const (
+	appendNone appendState = iota
+	appendKnown
+	appendUnknown
+)
+
+// streamTrack is the analysis state of one undo stream.
+type streamTrack struct {
+	termPos, termTx, termHdr uint64
+	appPos, appTx, appPtr    uint64
+	clrPos, clrTx, clrNxt    uint64
+	maxSeq                   uint64
+	termKind                 uint8
+	hasApp, hasClr           bool
+}
+
+// pagedScan is the state of one RecoverPaged run. It is owned by the recovery
+// goroutine.
+type pagedScan struct {
+	cfg       *PagedConfig
+	tailErr   error
+	streams   []streamTrack  // indexed by stream
+	captured  []wal.ATTEntry // the checkpoint's ATT, indexed by stream
+	ckptHW    []uint64       // the checkpoint's per-stream high-waters
+	capPos    []uint64       // the checkpoint's per-shard capture positions
+	undoLower map[uint64]uint16
+	deltas    []byte   // main data of the COMMIT records that carry deltas
+	deltaLens []uint32 // length of each, in order
+	rd        *redoer
+	stats     PagedStats
+
+	p0, end     uint64
+	maxCommitTS uint64
+	charged     int64
+	ckptFound   bool
+}
+
+// newPagedScan allocates the fixed tables, charging them to cfg.Acct.
+func newPagedScan(cfg *PagedConfig, p0 uint64) (*pagedScan, error) {
+	sc := &pagedScan{cfg: cfg, p0: p0}
+	fixed := int64(mvcc.MaxUndoStreams)*(streamTrackBytes+attEntryBytes+8) + scratchBytes
+	if err := sc.charge(fixed); err != nil {
+		return nil, err
+	}
+	sc.streams = make([]streamTrack, mvcc.MaxUndoStreams)
+	sc.captured = make([]wal.ATTEntry, mvcc.MaxUndoStreams)
+	sc.ckptHW = make([]uint64, mvcc.MaxUndoStreams)
+	sc.undoLower = make(map[uint64]uint16)
+	sc.rd = &redoer{pager: cfg.Pager, frames: cfg.Frames, arena: cfg.Arena, stats: &sc.stats}
+	return sc, nil
+}
+
+// charge reserves n bytes on the account, when one is configured.
+func (sc *pagedScan) charge(n int64) error {
+	if sc.cfg.Acct == nil || n <= 0 {
+		return nil
+	}
+	if err := sc.cfg.Acct.Reserve(n); err != nil {
+		return fmt.Errorf("recovery: paged recovery tables: %w", err)
+	}
+	sc.charged += n
+	return nil
+}
+
+// release returns every reservation.
+func (sc *pagedScan) release() {
+	if sc.cfg.Acct != nil && sc.charged > 0 {
+		sc.cfg.Acct.Release(sc.charged)
+		sc.charged = 0
+	}
+}
+
+// run scans the log from P0, redoing and analysing every record, and
+// classifies the end of the log.
+func (sc *pagedScan) run(ctx context.Context, log *wal.Log) error {
+	first := true
+	var n uint64
+	for f := range log.Frames() {
+		if f.Pos < sc.p0 {
+			continue
+		}
+		if first {
+			if f.Pos != sc.p0 {
+				return pagedCorrupt(f.Pos, fmt.Sprintf("no frame starts at the redo position %d", sc.p0), nil)
+			}
+			first = false
+		}
+		if n%ctxCheckEvery == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		n++
+		if err := sc.record(ctx, f); err != nil {
+			return err
+		}
+	}
+	sc.stats.Records = n
+	tail := log.TailError()
+	switch {
+	case tail == nil, errors.Is(tail, wal.ErrTornFrame):
+		sc.tailErr = tail
+	case isContainerCorruption(tail):
+		return fmt.Errorf("%w: WAL: %w", ErrPagedCorrupt, tail)
+	case isUncleanTail(tail):
+		sc.tailErr = tail
+	default:
+		return fmt.Errorf("recovery: read paged WAL: %w", tail)
+	}
+	end := log.TailOffset()
+	if end < 0 || uint64(end) < sc.p0 {
+		return pagedCorrupt(sc.p0, fmt.Sprintf("the log ends at %d, below the redo position", end), nil)
+	}
+	sc.end = uint64(end)
+	if !sc.ckptFound && sc.p0 != 0 {
+		return pagedCorrupt(sc.p0, "no CHECKPOINT record carries the control file's redo position", nil)
+	}
+	return nil
+}
+
+// record redoes and analyses the record of frame f.
+func (sc *pagedScan) record(ctx context.Context, f wal.Frame) error {
+	pos := f.Pos
+	rv, err := wal.DecodeRecord(f.Payload)
+	if err != nil {
+		return pagedCorrupt(pos, "v5 record", err)
+	}
+	lsn := pos + wal.HeaderSizeV2 + uint64(len(f.Payload))
+	txid := rv.TxID()
+	stream := -1
+	if txid != 0 {
+		if txid < mvcc.TxIDBase || txid == mvcc.AbortedTS {
+			return pagedCorrupt(pos, fmt.Sprintf("txid %#x outside the txid range", txid), nil)
+		}
+		stream = mvcc.TxIDStream(txid)
+		st := &sc.streams[stream]
+		st.maxSeq = max(st.maxSeq, mvcc.TxIDSeq(txid))
+	}
+
+	// Redo, and the undo pages' append positions.
+	var (
+		ptr   uint64
+		state = appendNone
+	)
+	bc := rv.Blocks()
+	for b, ok := bc.Next(); ok; b, ok = bc.Next() {
+		if err := sc.rd.block(ctx, b, pos, lsn); err != nil {
+			return err
+		}
+		if pagefile.FileKind(b.FileKind) != pagefile.FileKindUndo {
+			continue
+		}
+		p, s, err := sc.trackUndo(b, pos)
+		if err != nil {
+			return err
+		}
+		if s != appendNone {
+			ptr, state = p, s
+		}
+	}
+
+	// Analysis.
+	main := rv.Main()
+	switch rv.Type() {
+	case wal.RecTxBegin:
+		m, err := wal.DecodeTxBeginMain(main)
+		if err != nil {
+			return pagedCorrupt(pos, "TX_BEGIN main data", err)
+		}
+		if int(m.Stream) != stream {
+			return pagedCorrupt(pos, fmt.Sprintf("TX_BEGIN of %#x names stream %d", txid, m.Stream), nil)
+		}
+		if state == appendKnown && ptr != m.TxHdrPtr {
+			return pagedCorrupt(pos, "TX_BEGIN TXHDR pointer disagrees with its undo append", nil)
+		}
+		return sc.begin(stream, txid, m.TxHdrPtr, pos)
+	case wal.RecWrite:
+		m, err := wal.DecodeWriteMain(main)
+		if err != nil {
+			return pagedCorrupt(pos, "WRITE main data", err)
+		}
+		if state == appendKnown && ptr != m.UndoPtr {
+			return pagedCorrupt(pos, "WRITE undo pointer disagrees with its undo append", nil)
+		}
+		return sc.appendUndo(stream, txid, m.UndoPtr, pos)
+	case wal.RecCLR:
+		nxt, err := wal.DecodeCLRMain(main)
+		if err != nil {
+			return pagedCorrupt(pos, "CLR main data", err)
+		}
+		return sc.clr(stream, txid, nxt, pos)
+	case wal.RecCommit:
+		v, err := wal.DecodeCommitMain(main)
+		if err != nil {
+			return pagedCorrupt(pos, "COMMIT main data", err)
+		}
+		sc.stats.Commits++
+		sc.maxCommitTS = max(sc.maxCommitTS, v.CommitTS())
+		if v.DeltaCount() > 0 {
+			if err := sc.keepDeltas(main); err != nil {
+				return err
+			}
+		}
+		return sc.endTx(stream, txid, pos)
+	case wal.RecEnd:
+		if _, err := wal.DecodeEndMain(main); err != nil {
+			return pagedCorrupt(pos, "END main data", err)
+		}
+		return sc.endTx(stream, txid, pos)
+	case wal.RecUndoPageInit:
+		s, err := wal.DecodeUndoPageInitMain(main)
+		if err != nil {
+			return pagedCorrupt(pos, "UNDO_PAGE_INIT main data", err)
+		}
+		if int(s) != stream {
+			return pagedCorrupt(pos, fmt.Sprintf("UNDO_PAGE_INIT of %#x names stream %d", txid, s), nil)
+		}
+	case wal.RecSMO:
+		if _, err := wal.DecodeSMOMain(main); err != nil {
+			return pagedCorrupt(pos, "SMO main data", err)
+		}
+	case wal.RecSys:
+		if _, _, err := wal.DecodeSysMain(main); err != nil {
+			return pagedCorrupt(pos, "SYS main data", err)
+		}
+		// A transactional SYS record that appends an undo record (an
+		// overflow write carrying its CHAINALLOC) moves the chain head.
+		if txid != 0 {
+			switch state {
+			case appendKnown:
+				return sc.appendUndo(stream, txid, ptr, pos)
+			case appendUnknown:
+				return pagedCorrupt(pos, "undo append on an undo page with no image or INIT since the redo position", nil)
+			}
+		}
+	case wal.RecPurge:
+		if _, _, err := wal.DecodePurgeMain(main); err != nil {
+			return pagedCorrupt(pos, "PURGE main data", err)
+		}
+	case wal.RecCheckpoint:
+		v, err := wal.DecodeCheckpointMain(main)
+		if err != nil {
+			return pagedCorrupt(pos, "CHECKPOINT main data", err)
+		}
+		return sc.checkpoint(v, pos)
+	}
+	return nil
+}
+
+// trackUndo follows the free offset of undo page b.PageNo through block b and
+// returns the pointer of the last undo record the block appended, with
+// appendKnown, appendUnknown when the page's offset is not known (no image or
+// INIT since P0), or appendNone.
+func (sc *pagedScan) trackUndo(b wal.BlockView, pos uint64) (uint64, appendState, error) {
+	page := b.PageNo
+	lower, known := sc.undoLower[page]
+	had := known
+	if b.Flags&wal.BlockImage != 0 {
+		// The image keeps the 32-byte header whole: the hole starts at or
+		// after offset 32 (wal checkHole).
+		if pagefile.PageType(b.Image[offPageType]) == pagefile.PageTypeUndo {
+			return 0, appendNone, sc.setLower(page, binary.LittleEndian.Uint16(b.Image[offLower:]), had)
+		}
+		delete(sc.undoLower, page)
+		return 0, appendNone, nil
+	}
+	if b.Flags&wal.BlockOps == 0 {
+		return 0, appendNone, nil
+	}
+	var (
+		ptr   uint64
+		state = appendNone
+	)
+	c := wal.NewOpCursor(b.Ops, 0)
+	for {
+		op, ok, err := c.Next()
+		if err != nil {
+			return 0, appendNone, pagedCorrupt(pos, fmt.Sprintf("ops of undo.bin page %d", page), err)
+		}
+		if !ok {
+			break
+		}
+		switch op.Code {
+		case wal.OpInit:
+			known, lower = pagefile.PageType(op.PageType) == pagefile.PageTypeUndo, 0
+		case wal.OpHdr:
+			lower = op.Lower
+		case wal.OpAppend:
+			if !known {
+				ptr, state = 0, appendUnknown
+				continue
+			}
+			if len(op.Data) > pagefile.PageSize-int(lower) {
+				return 0, appendNone, pagedCorrupt(pos, fmt.Sprintf("undo append overruns undo page %d", page), nil)
+			}
+			ptr, state = uint64(undo.MakePtr(page, lower)), appendKnown
+			lower += uint16(len(op.Data))
+		}
+	}
+	if !known {
+		if had {
+			delete(sc.undoLower, page)
+		}
+		return ptr, state, nil
+	}
+	return ptr, state, sc.setLower(page, lower, had)
+}
+
+// setLower records the free offset of an undo page, charging a new entry.
+func (sc *pagedScan) setLower(page uint64, lower uint16, had bool) error {
+	if !had {
+		if err := sc.charge(undoLowerBytes); err != nil {
+			return err
+		}
+	}
+	sc.undoLower[page] = lower
+	return nil
+}
+
+// keepDeltas keeps a COMMIT record's main data for the count replay that
+// follows redo.
+func (sc *pagedScan) keepDeltas(main []byte) error {
+	if uint64(len(main)) > math.MaxUint32 {
+		return fmt.Errorf("%w: COMMIT main data of %d bytes", ErrPagedCorrupt, len(main))
+	}
+	if need := len(sc.deltas) + len(main); need > cap(sc.deltas) {
+		grown := max(need, 2*cap(sc.deltas))
+		if err := sc.charge(int64(grown - cap(sc.deltas))); err != nil {
+			return err
+		}
+		next := make([]byte, len(sc.deltas), grown)
+		copy(next, sc.deltas)
+		sc.deltas = next
+	}
+	sc.deltas = append(sc.deltas, main...)
+	sc.deltaLens = append(sc.deltaLens, uint32(len(main)))
+	return nil
+}
+
+// checkpoint loads the CHECKPOINT record whose redo LSN is P0. Every
+// CHECKPOINT record scanned raises the commit-timestamp floor and the stream
+// high-waters: both only need to be at or above what was allocated.
+func (sc *pagedScan) checkpoint(v wal.CheckpointView, pos uint64) error {
+	sc.maxCommitTS = max(sc.maxCommitTS, v.MaxCommitTS())
+	for s := range min(v.StreamCount(), len(sc.ckptHW)) {
+		sc.ckptHW[s] = max(sc.ckptHW[s], v.StreamHighWater(s))
+	}
+	if v.RedoLSN() != sc.p0 || sc.ckptFound {
+		return nil
+	}
+	shards := v.ShardCount()
+	if shards == 0 && v.ATTCount() != 0 {
+		return pagedCorrupt(pos, "CHECKPOINT carries ATT entries without shards", nil)
+	}
+	if err := sc.charge(int64(shards) * 8); err != nil {
+		return err
+	}
+	sc.capPos = make([]uint64, shards)
+	for i := range shards {
+		sc.capPos[i] = v.CapturePos(i)
+	}
+	for i := range v.ATTCount() {
+		e, _ := v.ATT(i)
+		if e.TxID < mvcc.TxIDBase || e.TxID == mvcc.AbortedTS {
+			return pagedCorrupt(pos, fmt.Sprintf("CHECKPOINT ATT entry %#x is not a txid", e.TxID), nil)
+		}
+		s := mvcc.TxIDStream(e.TxID)
+		if int(e.Shard) != s%shards {
+			return pagedCorrupt(pos, fmt.Sprintf("CHECKPOINT ATT entry %#x in shard %d, its stream maps to %d", e.TxID, e.Shard, s%shards), nil)
+		}
+		if sc.captured[s].TxID != 0 {
+			return pagedCorrupt(pos, fmt.Sprintf("CHECKPOINT ATT holds two transactions on stream %d", s), nil)
+		}
+		sc.captured[s] = e
+	}
+	sc.ckptFound = true
+	return nil
+}
+
+// begin records TX_BEGIN of txid on stream s.
+func (sc *pagedScan) begin(s int, txid, hdr, pos uint64) error {
+	st := &sc.streams[s]
+	if st.termKind == termBegin && st.termTx != txid {
+		return pagedCorrupt(pos, fmt.Sprintf("TX_BEGIN of %#x on stream %d held by %#x", txid, s, st.termTx), nil)
+	}
+	st.termKind, st.termTx, st.termHdr, st.termPos = termBegin, txid, hdr, pos
+	st.hasApp, st.hasClr = false, false
+	return nil
+}
+
+// owns checks that txid may act on stream s after its last terminal event.
+func (st *streamTrack) owns(s int, txid, pos uint64, what string) error {
+	switch {
+	case st.termKind == termBegin && st.termTx != txid:
+		return pagedCorrupt(pos, fmt.Sprintf("%s of %#x on stream %d held by %#x", what, txid, s, st.termTx), nil)
+	case st.termKind == termEnd:
+		return pagedCorrupt(pos, fmt.Sprintf("%s of %#x on stream %d after its last transaction ended", what, txid, s), nil)
+	}
+	return nil
+}
+
+// appendUndo records a new undo chain head of txid.
+func (sc *pagedScan) appendUndo(s int, txid, ptr, pos uint64) error {
+	st := &sc.streams[s]
+	if err := st.owns(s, txid, pos, "undo append"); err != nil {
+		return err
+	}
+	st.hasApp, st.appTx, st.appPtr, st.appPos = true, txid, ptr, pos
+	return nil
+}
+
+// clr records a CLR of txid: its rollback resumes at nxt.
+func (sc *pagedScan) clr(s int, txid, nxt, pos uint64) error {
+	st := &sc.streams[s]
+	if err := st.owns(s, txid, pos, "CLR"); err != nil {
+		return err
+	}
+	st.hasClr, st.clrTx, st.clrNxt, st.clrPos = true, txid, nxt, pos
+	return nil
+}
+
+// endTx records COMMIT or END of txid: it never needs undo again.
+func (sc *pagedScan) endTx(s int, txid, pos uint64) error {
+	st := &sc.streams[s]
+	if st.termKind == termBegin && st.termTx != txid {
+		return pagedCorrupt(pos, fmt.Sprintf("end of %#x on stream %d held by %#x", txid, s, st.termTx), nil)
+	}
+	st.termKind, st.termTx, st.termHdr, st.termPos = termEnd, txid, 0, pos
+	st.hasApp, st.hasClr = false, false
+	return nil
+}
+
+// capture returns the capture position of stream s's shard: the position from
+// which records override the checkpoint's entry.
+func (sc *pagedScan) capture(s int) uint64 {
+	if len(sc.capPos) == 0 {
+		return sc.p0
+	}
+	return sc.capPos[s%len(sc.capPos)]
+}
+
+// losers resolves every stream against its capture position and returns the
+// transactions that neither committed nor finished their rollback, in stream
+// order, with their undo positions.
+func (sc *pagedScan) losers() ([]wal.ATTEntry, error) {
+	var out []wal.ATTEntry
+	for s := range sc.streams {
+		st := &sc.streams[s]
+		cp := sc.capture(s)
+		var e wal.ATTEntry
+		if st.termKind != termNone && st.termPos >= cp {
+			if st.termKind == termBegin {
+				e = wal.ATTEntry{TxID: st.termTx, TxHdrPtr: st.termHdr, LastUndoPtr: st.termHdr, State: wal.ATTActive}
+			}
+		} else {
+			e = sc.captured[s]
+			// A terminal event below the capture position is in the
+			// captured entry: a transaction begun there is captured, one
+			// ended there is not.
+			switch {
+			case st.termKind == termBegin && e.TxID != st.termTx:
+				return nil, pagedCorrupt(st.termPos, fmt.Sprintf("transaction %#x begun before the capture is absent from the checkpoint ATT", st.termTx), nil)
+			case st.termKind == termEnd && e.TxID == st.termTx:
+				return nil, pagedCorrupt(st.termPos, fmt.Sprintf("transaction %#x ended before the capture is in the checkpoint ATT", st.termTx), nil)
+			}
+		}
+		if st.hasApp && st.appPos >= cp {
+			if e.TxID != st.appTx {
+				return nil, pagedCorrupt(st.appPos, fmt.Sprintf("undo append of %#x absent from the active-transaction table", st.appTx), nil)
+			}
+			e.LastUndoPtr = st.appPtr
+		}
+		if st.hasClr && st.clrPos >= cp {
+			if e.TxID != st.clrTx {
+				return nil, pagedCorrupt(st.clrPos, fmt.Sprintf("CLR of %#x absent from the active-transaction table", st.clrTx), nil)
+			}
+			e.UndoNxtPtr, e.State = st.clrNxt, wal.ATTAborting
+		}
+		if e.TxID == 0 {
+			continue
+		}
+		if out == nil {
+			out = make([]wal.ATTEntry, 0, 8)
+		}
+		out = append(out, e)
+	}
+	return out, nil
+}
+
+// highWaters returns, per stream, the larger of the checkpoint's high-water
+// and the highest sequence the scan met.
+func (sc *pagedScan) highWaters() []uint64 {
+	hw := make([]uint64, len(sc.streams))
+	for s := range sc.streams {
+		hw[s] = max(sc.ckptHW[s], sc.streams[s].maxSeq)
+	}
+	return hw
+}
+
+// replayCounts replays the kept COMMIT deltas into the count store, in log
+// order (§15.7 step 6).
+func (sc *pagedScan) replayCounts(ctx context.Context) error {
+	off := 0
+	for _, n := range sc.deltaLens {
+		main := sc.deltas[off : off+int(n)]
+		off += int(n)
+		v, err := wal.DecodeCommitMain(main)
+		if err != nil {
+			return fmt.Errorf("%w: kept COMMIT main data: %w", ErrPagedCorrupt, err)
+		}
+		if err := sc.cfg.Counts.Replay(ctx, v); err != nil {
+			return fmt.Errorf("recovery: replay count deltas of commit %d: %w", v.CommitTS(), err)
+		}
+		sc.stats.CountReplays++
+	}
+	return nil
+}
