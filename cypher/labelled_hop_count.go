@@ -187,6 +187,20 @@ func (s *labelledHopShape) count(g *lpg.ReadView[string, float64], row expr.RowC
 	if !present {
 		return 0, false
 	}
+	if ps := pagedOf(g); ps != nil {
+		// Paged engine (task 3456): one traversal cursor over the anchor's
+		// outgoing relationships of the type, each far node's labels read
+		// through a node cursor, stopping at the cap.
+		id, resolved := pagedValueNodeID(ps, v)
+		if !resolved {
+			return 0, false
+		}
+		ceiling := maxDegreeLimit
+		if limit >= 0 {
+			ceiling = degreeCeiling(limit)
+		}
+		return pagedOutDegree(ps, id, s.typeName, s.typed, s.farLabels, ceiling)
+	}
 	// Stay in id space: resolving the anchor to a node key and back would cost a
 	// string hash per outer row, which is the cost this path exists to remove.
 	id, resolved := nodeIDFromValue(v, g.AdjList().Mapper())

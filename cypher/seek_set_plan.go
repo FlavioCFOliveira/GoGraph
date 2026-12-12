@@ -1,6 +1,7 @@
 package cypher
 
 import (
+	"context"
 	"math"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
@@ -9,6 +10,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	sindex "github.com/FlavioCFOliveira/GoGraph/store/index"
 )
 
 // Recognising a key SET and serving it with one seek (task #2183).
@@ -244,6 +246,11 @@ const maxSeekSetDisjuncts = 1 << 20
 // This is the plan-time half of the gate; [exec.NodeByIndexSeekSet] enforces the
 // budget itself once the exact count is known.
 func seekSetBudget(g *lpg.ReadView[string, float64], label string) (uint64, bool) {
+	if ps := pagedOf(g); ps != nil {
+		// Paged engine (task 3456): the population is the durable N(label)
+		// counter; a declined counter declines the seek (a cost decision).
+		return pagedLabelBudget(ps, label)
+	}
 	lid, err := g.Registry().Intern(label)
 	if err != nil {
 		// A label over lpg.MaxTokenLen cannot exist, so its population is zero
@@ -296,6 +303,18 @@ func buildSeekSetOperator(
 		if !isStr {
 			continue
 		}
+		if ps := guard.snap.paged; ps != nil && guard.label != "" && guard.key != "" {
+			// Paged engine (task 3456): the catalogue entry decides the plan shape;
+			// the merged posting count is the paged index's, at the reader's
+			// snapshot, and an index the paged store has not registered declines.
+			if !pagedPostingCountWithinBudget(ps, guard.label, guard.key, keys, budget) {
+				return nil, false
+			}
+			// The paged index rechecks the label and every leaf label per
+			// candidate (task 3455); no proof, no admit closure.
+			schema[nodeVar] = schemaWidth(schema)
+			return newPagedSeekSet(keys, budget, guard), true
+		}
 		card, hasCard := sub.(hashStringCardinality)
 		if !hasCard {
 			continue
@@ -308,12 +327,6 @@ func buildSeekSetOperator(
 		if !mergedPostingCountWithinBudget(card, keys, budget) {
 			return nil, false
 		}
-		if guard.snap.paged != nil && guard.label != "" && guard.key != "" {
-			// Paged engine (task 3455): the paged index rechecks the label and every
-			// leaf label per candidate; no proof, no admit closure.
-			schema[nodeVar] = schemaWidth(schema)
-			return newPagedSeekSet(keys, budget, guard), true
-		}
 		op := exec.NewNodeByIndexSeekSet(exec.NewStringHashIndex(sl), keys, budget)
 		if guard.snapshotBound() {
 			op.AtSnapshot(guard.snap.residualFor(guard.label, guard.key, guard.leaf), guard.snap.proof, guard.snap.startTS)
@@ -324,6 +337,55 @@ func buildSeekSetOperator(
 		return op, true
 	}
 	return nil, false
+}
+
+// pagedPostingCountWithinBudget is [mergedPostingCountWithinBudget] on the
+// paged engine: the exact count of each distinct string key is the paged node
+// index's equality count on (label, prop) at the reader's snapshot, every
+// candidate rechecked (D9a), and the running total stops past budget. The
+// keys are on one property, so their counts are disjoint and the sum is the
+// merged result's exact size. A read failure, or an index the paged store has
+// not registered, declines the seek — a cost decision, never a correctness
+// one: the scan answers instead.
+func pagedPostingCountWithinBudget(ps exec.PagedSource, label, prop string, keys []expr.Value, budget uint64) bool {
+	ctx := context.Background()
+	idx := exec.NewPagedNodeIndex(ps, label, prop, nil)
+	var total uint64
+	seen := make(map[string]struct{}, len(keys))
+	for _, k := range keys {
+		sv, isStr := k.(expr.StringValue)
+		if !isStr {
+			continue
+		}
+		s := string(sv)
+		if _, dup := seen[s]; dup {
+			continue
+		}
+		seen[s] = struct{}{}
+		b := &sindex.Bound{Value: lpg.StringValue(s)}
+		n, exact, err := idx.CountRange(ctx, b, b, budget-total)
+		if err != nil || !exact {
+			return false
+		}
+		total += n
+	}
+	return true
+}
+
+// pagedLabelBudget is the population half of the seek gates on the paged
+// engine: the durable N(label) counter at the reader's snapshot, the shared
+// population floor and selectivity ceiling applied. ok is false when the
+// counter declines (D24) or the label is too small for a seek to win.
+func pagedLabelBudget(ps exec.PagedSource, label string) (uint64, bool) {
+	n, exact := pagedNodeCount(context.Background(), ps, label)
+	if !exact || n < int64(rangeSeekMinLabelPopulation) {
+		return 0, false
+	}
+	budget := uint64(float64(n) * rangeSeekMaxSelectivity)
+	if budget == 0 {
+		return 0, false
+	}
+	return budget, true
 }
 
 // mergedPostingCountWithinBudget sums the exact posting counts of the distinct

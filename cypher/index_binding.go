@@ -91,6 +91,24 @@ func propValueOf(v any) (lpg.PropertyValue, bool) {
 // read as such, exactly as it was before the extraction; nothing about which
 // reads happen, or in which order, changed with it.
 func nodeIndexEligible(g *lpg.ReadView[string, float64], labelID uint32) func(graph.NodeID) bool {
+	if ps := pagedOf(g); ps != nil {
+		// Paged engine (task 3456): liveness and the label are read through a
+		// node cursor at the view's snapshot. A read failure is recorded on the
+		// view and reports the node ineligible.
+		label, named := g.Registry().Resolve(lpg.LabelID(labelID))
+		return func(id graph.NodeID) bool {
+			if !named {
+				return false
+			}
+			r := pagedReader(ps)
+			ok, err := r.nodeHasLabel(uint64(id), label)
+			if err != nil {
+				_ = r.fail(err) // recorded on the view, which fails the statement
+				return false
+			}
+			return ok
+		}
+	}
 	nodeIdx := g.NodeIndex()
 	return func(id graph.NodeID) bool {
 		return !g.IsTombstoned(id) && nodeIdx.Has(labelID, id)
@@ -107,6 +125,20 @@ func nodeIndexEligible(g *lpg.ReadView[string, float64], labelID uint32) func(gr
 func nodeIndexRawValue(
 	g *lpg.ReadView[string, float64], prop string,
 ) func(graph.NodeID) (lpg.PropertyValue, bool) {
+	if ps := pagedOf(g); ps != nil {
+		// Paged engine (task 3456): the value is read through a property cursor
+		// at the view's snapshot. A read failure is recorded on the view and
+		// reports no value.
+		return func(id graph.NodeID) (lpg.PropertyValue, bool) {
+			r := pagedReader(ps)
+			pv, found, _, err := r.nodeProperty(uint64(id), prop)
+			if err != nil {
+				_ = r.fail(err) // recorded on the view, which fails the statement
+				return lpg.PropertyValue{}, false
+			}
+			return pv, found
+		}
+	}
 	mapper := g.AdjList().Mapper()
 	return func(id graph.NodeID) (lpg.PropertyValue, bool) {
 		if g.IsTombstoned(id) {
@@ -528,6 +560,14 @@ func (e *Engine) backfillNodeHashIndex(
 	ctx context.Context, rv *lpg.ReadView[string, float64],
 	idx *indexhash.Index[string], label, prop string, seed *uniqueValueSeed,
 ) error {
+	if pagedOf(rv) != nil {
+		// Paged engine (task 3456): the property indexes are the paged store's
+		// B+trees, written with the records and built by the paged DDL; the
+		// planner counts and seeks through them (exec.PagedPropIndex). This
+		// in-memory index is a catalogue descriptor there, and the graph's
+		// in-memory engine is an empty skeleton, so there is nothing to load.
+		return nil
+	}
 	mapper := rv.AdjList().Mapper()
 
 	type nodeRef struct {
@@ -759,6 +799,14 @@ func (e *Engine) backfillNodeBTreeIndexNumeric(
 	ctx context.Context, rv *lpg.ReadView[string, float64],
 	idx *indexbtree.Index[float64], label, prop string,
 ) error {
+	if pagedOf(rv) != nil {
+		// Paged engine (task 3456): the property indexes are the paged store's
+		// B+trees, written with the records and built by the paged DDL; the
+		// planner counts and seeks through them (exec.PagedPropIndex). This
+		// in-memory index is a catalogue descriptor there, and the graph's
+		// in-memory engine is an empty skeleton, so there is nothing to load.
+		return nil
+	}
 	mapper := rv.AdjList().Mapper()
 
 	type nodeRef struct {
@@ -856,6 +904,14 @@ func (e *Engine) backfillNodeBTreeIndex(
 	ctx context.Context, rv *lpg.ReadView[string, float64],
 	idx *indexbtree.Index[string], label, prop string,
 ) error {
+	if pagedOf(rv) != nil {
+		// Paged engine (task 3456): the property indexes are the paged store's
+		// B+trees, written with the records and built by the paged DDL; the
+		// planner counts and seeks through them (exec.PagedPropIndex). This
+		// in-memory index is a catalogue descriptor there, and the graph's
+		// in-memory engine is an empty skeleton, so there is nothing to load.
+		return nil
+	}
 	mapper := rv.AdjList().Mapper()
 
 	type nodeRef struct {

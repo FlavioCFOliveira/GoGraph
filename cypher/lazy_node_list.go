@@ -104,6 +104,20 @@ func (r listNodeResolver) MaterializeNode(id uint64) (expr.NodeValue, bool) {
 	return nv, ok
 }
 
+// pagedListNodeResolver is [listNodeResolver] on the paged engine (task 3456):
+// single reads through [pagedNodeResolver], the whole node as
+// [pagedUpgradeNodeID] builds it, all at the statement's snapshot. Safe for
+// concurrent use.
+type pagedListNodeResolver struct {
+	pagedNodeResolver
+}
+
+// MaterializeNode implements [expr.NodeMaterializer].
+func (r pagedListNodeResolver) MaterializeNode(id uint64) (expr.NodeValue, bool) {
+	nv, ok := pagedUpgradeNodeID(r.ps, expr.IntegerValue(int64(id))).(expr.NodeValue)
+	return nv, ok
+}
+
 // newLazyCollectArgEval returns the pre-projection evaluator of the argument of
 // agg when agg is collect(n), n a plain node binding, on a read-only statement
 // at a pinned snapshot, and nil otherwise. The evaluator returns a detached lazy
@@ -134,6 +148,22 @@ func newLazyCollectArgEval(
 		return nil
 	}
 	ref, _ := newAggregationNodeRefEval(v, schemaSnap, g, params, reg, bopts)
+	if ps := pagedOf(g); ps != nil {
+		res := pagedListNodeResolver{pagedNodeResolver{ps: ps}}
+		return func(row exec.Row) (expr.Value, error) {
+			cell, err := ref(row)
+			if err != nil {
+				return nil, err
+			}
+			iv, isID := cell.(expr.IntegerValue)
+			if !isID || iv < 0 || !pagedNodeExists(ps, graph.NodeID(iv)) {
+				// The identity gate of upgradeNodeIDToValue: a value that names no
+				// node is collected as it is.
+				return cell, nil
+			}
+			return expr.NewDetachedLazyNodeValue(uint64(iv), res), nil
+		}
+	}
 	var res expr.DetachedNodeResolver = listNodeResolver{g: g}
 	mapper := g.AdjList().Mapper()
 	return func(row exec.Row) (expr.Value, error) {

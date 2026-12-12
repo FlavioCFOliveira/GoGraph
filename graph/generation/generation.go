@@ -38,6 +38,19 @@
 // consumer may use to cache a derived structure, and the paragraph above is the
 // contract for doing so safely. It is not a competing notion of "a consistent view",
 // because it never decides what is visible.
+//
+// # Generations over a store that reuses ids (sprint 382 task 3436, D5b)
+//
+// The paged engine reuses a dense node id once every snapshot that saw its
+// previous life has ended — once the id is below the purge horizon
+// ([mvcc.Horizon]). A generation outlives the snapshot it was built from and
+// its holders are not readers the horizon knows, so a holder that resolved an
+// id of an old generation against the store after the id was reused would meet
+// the id's NEW life. A publisher built with [NewPinned] closes that gap: each of
+// its generations holds a reader slot in the store's horizon at the start
+// timestamp of the snapshot it was built from, from its publication until it
+// is superseded (or the publisher closed) AND its last holder has released it.
+// No id a generation can name is reused while anyone can read it.
 package generation
 
 import (
@@ -47,6 +60,7 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 )
 
 // ErrDrainTimeout is returned by [Publisher.PublishWithDrain] when
@@ -57,11 +71,24 @@ var ErrDrainTimeout = errors.New("generation: drain timeout")
 // ErrClosed is returned by Publish when the Publisher has been closed.
 var ErrClosed = errors.New("generation: publisher closed")
 
+// ErrPinMismatch is returned when a pinned publisher ([NewPinned]) is asked to
+// publish without the build snapshot's start timestamp (Publish,
+// PublishWithDrain), or an unpinned one with it (PublishPinned,
+// PublishWithDrainPinned).
+var ErrPinMismatch = errors.New("generation: pinned and unpinned publication mixed")
+
 // Generation wraps an immutable [csr.CSR] snapshot with a refcount.
 // Generation is safe for concurrent use; Acquire/Release on the
 // same generation can run from any number of goroutines.
 type Generation[W any] struct {
 	csr *csr.CSR[W]
+	// horizon is the reclamation horizon this generation holds slot in, nil
+	// for an unpinned generation. The slot is left exactly once (left), when
+	// the generation is retired and its refcount is zero.
+	horizon *mvcc.Horizon
+	slot    int
+	retired atomic.Bool
+	left    atomic.Bool
 	// drainCond signals on the refcount-reaches-zero edge so that
 	// PublishWithDrain can sleep instead of busy-polling.
 	drainCond *sync.Cond
@@ -100,19 +127,63 @@ type Publisher[W any] struct {
 	// path. Off the read hot path, this costs readers nothing.
 	publishMu sync.Mutex
 	closed    atomic.Bool
+
+	// horizon is the reclamation horizon every generation of a pinned
+	// publisher ([NewPinned]) holds a slot in; nil for an unpinned one.
+	horizon *mvcc.Horizon
 }
 
-// newGeneration constructs a Generation with its sync.Cond wired up.
-func newGeneration[W any](c *csr.CSR[W]) *Generation[W] {
-	g := &Generation[W]{csr: c}
+// newGeneration constructs a Generation with its sync.Cond wired up. With h
+// non-nil it enters a reader slot in h at startTS for the generation's life.
+func newGeneration[W any](c *csr.CSR[W], h *mvcc.Horizon, startTS uint64) *Generation[W] {
+	g := &Generation[W]{csr: c, horizon: h}
+	if h != nil {
+		g.slot = h.Enter(startTS)
+	}
 	g.drainCond = sync.NewCond(&g.drainMu)
 	return g
+}
+
+// retire marks g superseded (or its publisher closed): no new holder can
+// acquire it, and its horizon slot is left once its refcount is zero. The
+// store of retired before the refcount load pairs with the decrement before
+// the retired load in [releaseRef], so one of the two leaves the slot.
+func retire[W any](g *Generation[W]) {
+	if g == nil {
+		return
+	}
+	g.retired.Store(true)
+	if g.refcount.Load() == 0 {
+		leaveHorizon(g)
+	}
+}
+
+// leaveHorizon releases g's horizon slot, exactly once.
+func leaveHorizon[W any](g *Generation[W]) {
+	if g.horizon != nil && g.left.CompareAndSwap(false, true) {
+		g.horizon.Leave(g.slot)
+	}
 }
 
 // New returns a Publisher seeded with the given CSR as generation 0.
 func New[W any](initial *csr.CSR[W]) *Publisher[W] {
 	p := &Publisher[W]{}
-	p.current.Store(newGeneration(initial))
+	p.current.Store(newGeneration(initial, nil, 0))
+	return p
+}
+
+// NewPinned returns a Publisher seeded with initial as generation 0, whose
+// every generation holds a reader slot in h — the reclamation horizon of the
+// store its CSRs were built from — at the start timestamp of its build
+// snapshot, so no id a held generation names is purged and reused (D5b). It
+// publishes only through [Publisher.PublishPinned] and
+// [Publisher.PublishWithDrainPinned].
+//
+// The caller must still hold the build snapshot (startTS) when it publishes,
+// so the horizon has not advanced past it.
+func NewPinned[W any](initial *csr.CSR[W], h *mvcc.Horizon, startTS uint64) *Publisher[W] {
+	p := &Publisher[W]{horizon: h}
+	p.current.Store(newGeneration(initial, h, startTS))
 	return p
 }
 
@@ -146,10 +217,16 @@ func (p *Publisher[W]) Acquire() *Generation[W] {
 // parked on g wakes. It is the single zero-edge signalling point shared
 // by Release and the Acquire rollback.
 func releaseRef[W any](g *Generation[W]) {
-	if g.refcount.Add(-1) == 0 && g.drainCond != nil {
+	if g.refcount.Add(-1) != 0 {
+		return
+	}
+	if g.drainCond != nil {
 		g.drainMu.Lock()
 		g.drainCond.Broadcast()
 		g.drainMu.Unlock()
+	}
+	if g.retired.Load() {
+		leaveHorizon(g)
 	}
 }
 
@@ -172,7 +249,26 @@ func (p *Publisher[W]) Release(g *Generation[W]) {
 // PublishWithDrain, and Close calls: the load-prev/store-next swap is
 // serialised so generations are never lost.
 func (p *Publisher[W]) Publish(c *csr.CSR[W]) (*Generation[W], error) {
-	next := newGeneration(c)
+	if p.horizon != nil {
+		return nil, ErrPinMismatch
+	}
+	return p.publish(c, 0)
+}
+
+// PublishPinned is [Publisher.Publish] for a pinned publisher ([NewPinned]):
+// the new generation holds a horizon slot at startTS, the start timestamp of
+// the snapshot c was built from, which the caller still holds. The superseded
+// generation leaves its slot once its last holder releases it.
+func (p *Publisher[W]) PublishPinned(c *csr.CSR[W], startTS uint64) (*Generation[W], error) {
+	if p.horizon == nil {
+		return nil, ErrPinMismatch
+	}
+	return p.publish(c, startTS)
+}
+
+// publish swaps in a generation of c (pinned at startTS on a pinned
+// publisher) and retires its predecessor.
+func (p *Publisher[W]) publish(c *csr.CSR[W], startTS uint64) (*Generation[W], error) {
 	p.publishMu.Lock()
 	defer p.publishMu.Unlock()
 	// Re-check closed under publishMu so a concurrent Close cannot
@@ -181,7 +277,8 @@ func (p *Publisher[W]) Publish(c *csr.CSR[W]) (*Generation[W], error) {
 	if p.closed.Load() {
 		return nil, ErrClosed
 	}
-	p.current.Store(next)
+	next := newGeneration(c, p.horizon, startTS)
+	retire(p.current.Swap(next))
 	return next, nil
 }
 
@@ -200,7 +297,24 @@ func (p *Publisher[W]) Publish(c *csr.CSR[W]) (*Generation[W], error) {
 // predecessor under publishMu, so every superseded generation is
 // drained on by exactly one caller and none is silently leaked.
 func (p *Publisher[W]) PublishWithDrain(c *csr.CSR[W], timeout time.Duration) (*Generation[W], error) {
-	next := newGeneration(c)
+	if p.horizon != nil {
+		return nil, ErrPinMismatch
+	}
+	return p.publishWithDrain(c, 0, timeout)
+}
+
+// PublishWithDrainPinned is [Publisher.PublishWithDrain] for a pinned
+// publisher ([NewPinned]); see [Publisher.PublishPinned] for startTS.
+func (p *Publisher[W]) PublishWithDrainPinned(c *csr.CSR[W], startTS uint64, timeout time.Duration) (*Generation[W], error) {
+	if p.horizon == nil {
+		return nil, ErrPinMismatch
+	}
+	return p.publishWithDrain(c, startTS, timeout)
+}
+
+// publishWithDrain swaps in a generation of c (pinned at startTS on a pinned
+// publisher), retires its predecessor and waits for it to drain.
+func (p *Publisher[W]) publishWithDrain(c *csr.CSR[W], startTS uint64, timeout time.Duration) (*Generation[W], error) {
 	// Hold publishMu only across the load-prev/store-next swap so each
 	// concurrent publisher captures a distinct predecessor and drains on
 	// exactly that one. The drain wait below runs outside the lock so a
@@ -210,8 +324,9 @@ func (p *Publisher[W]) PublishWithDrain(c *csr.CSR[W], timeout time.Duration) (*
 		p.publishMu.Unlock()
 		return nil, ErrClosed
 	}
-	prev := p.current.Load()
-	p.current.Store(next)
+	next := newGeneration(c, p.horizon, startTS)
+	prev := p.current.Swap(next)
+	retire(prev)
 	p.publishMu.Unlock()
 	if prev == nil {
 		return next, nil
@@ -267,6 +382,7 @@ func (p *Publisher[W]) Close() {
 	// Atomically replace the current generation with nil so that new
 	// Acquire calls see a closed publisher and return nil immediately.
 	prev := p.current.Swap(nil)
+	retire(prev)
 	p.publishMu.Unlock()
 	if prev == nil {
 		return

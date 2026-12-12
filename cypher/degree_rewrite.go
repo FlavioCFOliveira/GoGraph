@@ -176,6 +176,16 @@ func (s *degreeShape) count(g *lpg.ReadView[string, float64], row expr.RowContex
 	if !present {
 		return 0, false
 	}
+	if ps := pagedOf(g); ps != nil {
+		// Paged engine (task 3456): the degree is counted through a traversal
+		// cursor, stopping at the cap; see [pagedOutDegree] for why the durable
+		// per-node counter is not read.
+		id, resolved := pagedValueNodeID(ps, v)
+		if !resolved {
+			return 0, false
+		}
+		return pagedOutDegree(ps, id, s.typeName, s.typed, nil, degreeCeiling(limit))
+	}
 	// Stay in id space throughout. Going through the node-value-keyed degree API
 	// would cost an id → key Resolve plus a key → id Lookup (a string hash) per
 	// outer row, which measurement showed dominated this path once the inner plan

@@ -1,6 +1,7 @@
 package cypher
 
 import (
+	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/reltypeseam"
@@ -20,6 +21,26 @@ import (
 // read only when no slot of the pair carries the handle: handle 0 (pre-handle
 // storage) or an entry without a label column, where the union equals the
 // slot's own answer.
+//
+// On the paged engine (task 3456) the handle is the relationship-record id and
+// the type is the one the record holds (D6b): one relationship, one type, no
+// slot or pair to recover.
+
+// pagedRecordType returns the type name of relationship relID at ps's
+// snapshot; ok is false when the record does not exist there or a read fails
+// (recorded on the view, which fails the statement).
+func pagedRecordType(ps exec.PagedSource, relID uint64) (string, bool) {
+	r := pagedReader(ps)
+	rv, ok, err := r.rel(relID, propsNone, nil)
+	if err != nil {
+		_ = r.fail(err) // recorded on the view, which fails the statement
+		return "", false
+	}
+	if !ok || rv.Type == "" {
+		return "", false
+	}
+	return rv.Type, true
+}
 
 // edgeTypePick applies the selection rule of [pickEdgeType] to a stream of type
 // names: the first name accepted wins, else the smallest name.
@@ -63,6 +84,9 @@ func (p *edgeTypePick) result() (string, bool) {
 // else the smallest. ok is false when nothing carries a type, and the caller
 // then keeps its declared type.
 func pickSlotOrPairEdgeType(g *lpg.ReadView[string, float64], stID, enID graph.NodeID, handle uint64, accepted []string) (string, bool) {
+	if ps := pagedOf(g); ps != nil {
+		return pagedRecordType(ps, handle)
+	}
 	p := edgeTypePick{accepted: accepted}
 	if cell, ok := reltypeseam.SlotCellOfHandle(g, stID, enID, handle); ok {
 		// The slot's own column type plus the pair's overflow, the rule MATCH
@@ -79,6 +103,11 @@ func pickSlotOrPairEdgeType(g *lpg.ReadView[string, float64], stID, enID graph.N
 // else as [pickSlotOrPairEdgeType] does. ok is false when nothing carries a
 // type.
 func instanceEdgeType(g *lpg.ReadView[string, float64], stID, enID graph.NodeID, handle uint64, accepted []string) (typ string, hasRecord, ok bool) {
+	if ps := pagedOf(g); ps != nil {
+		// Every paged relationship has its record.
+		typ, ok = pagedRecordType(ps, handle)
+		return typ, ok, ok
+	}
 	if handle != 0 {
 		if rec := g.EdgeLabelsByHandleID(stID, enID, handle); len(rec) > 0 {
 			return pickEdgeType(rec, accepted), true, true
@@ -93,6 +122,15 @@ func instanceEdgeType(g *lpg.ReadView[string, float64], stID, enID graph.NodeID,
 // label column and the pair's overflow, and whether such a slot exists. It
 // reads g at the view's instant, or the stored state when view is nil.
 func edgeSlotTypesByHandle(g *lpg.Graph[string, float64], view *lpg.ReadView[string, float64], src, dst string, handle uint64) ([]string, bool) {
+	if ps := pagedOf(view); ps != nil {
+		// The handle is the record id (D6b; 0 is a valid id): its record holds
+		// its one type.
+		typ, ok := pagedRecordType(ps, handle)
+		if !ok {
+			return nil, false
+		}
+		return []string{typ}, true
+	}
 	if handle == 0 {
 		return nil, false
 	}

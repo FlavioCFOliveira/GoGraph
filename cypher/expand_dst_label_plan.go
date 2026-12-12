@@ -97,6 +97,7 @@ package cypher
 // pre-change answer.
 
 import (
+	"context"
 	"sync/atomic"
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
@@ -172,6 +173,21 @@ func makeExpandDstLabelAdmit(
 ) exec.DstAdmit {
 	if g == nil || len(labels) == 0 {
 		return nil
+	}
+	if ps := pagedOf(g); ps != nil {
+		// Paged engine (task 3456): each destination's labels are read through a
+		// node cursor at the statement's snapshot. A read failure is recorded on
+		// the view, which fails the statement, and rejects the slot.
+		want := make([]string, len(labels))
+		copy(want, labels)
+		return func(dst graph.NodeID) bool {
+			ok, err := pagedNodeMatches(context.Background(), ps, uint64(dst), want, nil)
+			if err != nil {
+				ps.PagedReadFailed(err)
+				return false
+			}
+			return ok
+		}
 	}
 	if res := pureSnapshotLabelResolver(g, labelSrc); res != nil {
 		b := &dstLabelBitmapAdmit{res: res, g: g, names: labels}

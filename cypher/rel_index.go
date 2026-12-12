@@ -79,7 +79,16 @@ func relKindFromTxn(k txn.IndexKind) (relprop.Kind, bool) {
 // (nil: the present). A slot with no handle yields Handle 0, and a handle with
 // no per-handle type record yields no Types: the index counts both as
 // unresolved rather than guessing which of the pair's types they carry.
+//
+// On the paged engine (task 3456) the resolver reports no instance: the
+// relationship indexes are the paged store's B+trees, written with the records
+// (task 3444), and the planner seeks them through exec.PagedPropIndex; the
+// in-memory index is a catalogue descriptor no change feeds, and the graph's
+// in-memory engine is an empty skeleton.
 func relResolver(g *lpg.Graph[string, float64], snap *lpg.Snapshot) relprop.Resolver {
+	if g.Backend() != nil {
+		return func(graph.NodeID, graph.NodeID, string, func(relprop.Instance)) {}
+	}
 	mapper := g.AdjList().Mapper()
 	return func(start, end graph.NodeID, property string, fn func(relprop.Instance)) {
 		sk, ok := mapper.Resolve(start)
@@ -148,8 +157,13 @@ var _ relprop.PairState = (*commitNodeState)(nil)
 // backfillRelIndex reconciles every stored pair of g as of snap into idx: for
 // every node, each distinct in-neighbour and the node itself (self loops; the
 // in-neighbour list excludes them). ctx is checked every 4096 nodes.
+//
+// On the paged engine it loads nothing; see [relResolver].
 func (e *Engine) backfillRelIndex(ctx context.Context, idx *relprop.Index, snap *lpg.Snapshot) error {
 	g := e.g
+	if g.Backend() != nil {
+		return nil
+	}
 	resolve := relResolver(g, snap)
 	var ids []graph.NodeID
 	g.AdjList().Mapper().Walk(func(id graph.NodeID, _ string) bool {
@@ -311,7 +325,8 @@ func (e *Engine) registerRecoveredRelIndex(d IndexDef, kind relprop.Kind) {
 // receives the change at commit; index.Manager.Concerns drops it when nothing
 // is concerned. The change carries no value, so it costs one buffer append.
 func enqueueEdgeRemoval(g *lpg.Graph[string, float64], buf *exec.IndexBuffer, src, dst string) {
-	if buf == nil {
+	if buf == nil || g.Backend() != nil {
+		// The paged store maintains its relationship indexes with the records.
 		return
 	}
 	m := g.AdjList().Mapper()
@@ -330,7 +345,8 @@ func enqueueEdgeRemoval(g *lpg.Graph[string, float64], buf *exec.IndexBuffer, sr
 // Queued whenever a change buffer exists, for the reason given on
 // [enqueueEdgeRemoval] (audit F3).
 func enqueueEdgeTyped(g *lpg.Graph[string, float64], buf *exec.IndexBuffer, src, dst, label string) {
-	if buf == nil {
+	if buf == nil || g.Backend() != nil {
+		// The paged store maintains its relationship indexes with the records.
 		return
 	}
 	m := g.AdjList().Mapper()

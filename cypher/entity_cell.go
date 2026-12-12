@@ -18,12 +18,16 @@ package cypher
 // A cell is valid only until the next Next: the projection rewrites it.
 
 import (
+	"context"
 	"fmt"
 
+	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/edgepropseam"
+	"github.com/FlavioCFOliveira/GoGraph/store/kernel"
+	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
 
 // entityCell is one RETURN column's current entity. It implements expr.Value so
@@ -57,7 +61,12 @@ func (c *entityCell) setNode(v expr.Value) expr.Value {
 	if !ok || c.g == nil {
 		return v
 	}
-	if !c.g.AdjList().Mapper().Exists(graph.NodeID(iv)) {
+	if ps := pagedOf(c.g); ps != nil {
+		// Paged engine (task 3456): the node must exist at the snapshot.
+		if iv < 0 || !pagedNodeExists(ps, graph.NodeID(iv)) {
+			return v
+		}
+	} else if !c.g.AdjList().Mapper().Exists(graph.NodeID(iv)) {
 		return v
 	}
 	c.rel, c.id = false, uint64(iv)
@@ -65,14 +74,37 @@ func (c *entityCell) setNode(v expr.Value) expr.Value {
 }
 
 // setRel points the cell at a relationship resolved by the projection.
+//
+// On the paged engine id is the relationship-record id (D6b): the stored
+// endpoints and the type are read from the record, so the projection's
+// orientation and type recovery is not needed, and resolved reports whether
+// the record exists at the snapshot. A record that does not exist keeps the
+// projection's values and has no properties, as in the eager projection.
 func (c *entityCell) setRel(id, start, end uint64, typ, propSrc, propDst string, resolved bool) *entityCell {
 	c.rel, c.id, c.start, c.end, c.typ = true, id, start, end, typ
 	c.propSrc, c.propDst, c.resolved = propSrc, propDst, resolved
+	if ps := pagedOf(c.g); ps != nil {
+		r := pagedReader(ps)
+		rv, ok, err := r.rel(id, propsNone, nil)
+		if err != nil {
+			_ = r.fail(err) // recorded on the view, which fails the statement
+		}
+		c.resolved = err == nil && ok
+		if c.resolved {
+			c.start, c.end = rv.StartID, rv.EndID
+			if rv.Type != "" {
+				c.typ = rv.Type
+			}
+		}
+	}
 	return c
 }
 
 // box returns the eager value the projection used to emit.
 func (c *entityCell) box() expr.Value {
+	if ps := pagedOf(c.g); ps != nil {
+		return c.pagedBox(ps)
+	}
 	if !c.rel {
 		id := graph.NodeID(c.id)
 		return expr.NodeValue{ID: c.id, Labels: c.g.NodeLabelsByID(id), Properties: nodePropsToExprMap(c.g, id)}
@@ -138,11 +170,25 @@ func (e Entity) Type() string { return e.c.typ }
 
 // Labels returns a node's labels, in the order NodeValue.Labels reports them;
 // nil for a relationship.
+//
+// On the paged engine a read failure is recorded on the statement's view,
+// which fails the statement, and nil is returned.
 func (e Entity) Labels() []string {
 	if e.c.rel {
 		return nil
 	}
-	labels := e.c.g.NodeLabelsByID(graph.NodeID(e.c.id))
+	var labels []string
+	if ps := pagedOf(e.c.g); ps != nil {
+		r := pagedReader(ps)
+		nv, _, err := r.node(e.c.id, true, propsNone, nil)
+		if err != nil {
+			_ = r.fail(err) // recorded on the view, which fails the statement
+			return nil
+		}
+		labels = nv.Labels
+	} else {
+		labels = e.c.g.NodeLabelsByID(graph.NodeID(e.c.id))
+	}
 	for _, l := range labels {
 		e.c.charge(int64(len(l)))
 	}
@@ -153,19 +199,104 @@ func (e Entity) Labels() []string {
 // stored. A relationship may visit a key more than once; the last visit wins,
 // as it does in RelationshipValue.Properties. Convert a value with
 // [PropertyToValue] to obtain what the boxed form holds.
-func (e Entity) Properties(visit func(key string, v lpg.PropertyValue)) {
+//
+// The error is a storage read failure of the paged engine (I/O, corruption,
+// cancellation, a revoked snapshot), wrapped; it is also recorded on the
+// statement's view, which fails the statement and forbids its transaction's
+// commit. The properties visited before it are not a complete map. On the
+// old engine Properties never fails.
+func (e Entity) Properties(visit func(key string, v lpg.PropertyValue)) error {
 	c := e.c
 	sized := func(key string, v lpg.PropertyValue) {
 		c.charge(int64(len(key)) + estimatePropertySize(v))
 		visit(key, v)
 	}
+	if ps := pagedOf(c.g); ps != nil {
+		if c.rel && !c.resolved {
+			return nil
+		}
+		if err := pagedVisitProperties(ps, c.rel, c.id, sized); err != nil {
+			ps.PagedReadFailed(err)
+			return err
+		}
+		return nil
+	}
 	if !c.rel {
 		c.g.NodePropertiesByIDFunc(graph.NodeID(c.id), sized)
-		return
+		return nil
 	}
 	if c.resolved {
 		forEachRelProperty(c.g, c.propSrc, c.propDst, c.id, sized)
 	}
+	return nil
+}
+
+// pagedBox is [entityCell.box] on the paged engine: the whole node, or the
+// relationship's record with its properties; an entity absent at the
+// snapshot boxes as the eager projection does.
+func (c *entityCell) pagedBox(ps exec.PagedSource) expr.Value {
+	if !c.rel {
+		return pagedNodeValue(ps, graph.NodeID(c.id))
+	}
+	if !c.resolved {
+		return expr.RelationshipValue{ID: c.id, StartID: c.start, EndID: c.end, Type: c.typ}
+	}
+	r := pagedReader(ps)
+	rv, ok, err := r.rel(c.id, propsAll, nil)
+	if err != nil {
+		_ = r.fail(err) // recorded on the view, which fails the statement
+	}
+	if err != nil || !ok {
+		return expr.RelationshipValue{ID: c.id, StartID: c.start, EndID: c.end, Type: c.typ}
+	}
+	return rv
+}
+
+// pagedVisitProperties calls visit with every property of the node id (rel
+// false) or the relationship-record id (rel true) at ps's snapshot, with the
+// value as stored. An entity absent at the snapshot has none.
+func pagedVisitProperties(ps exec.PagedSource, rel bool, id uint64, visit func(string, lpg.PropertyValue)) error {
+	ctx := context.Background()
+	pc := ps.PagedKernel().PropertyCursor()
+	defer pc.Close()
+	var exists bool
+	var err error
+	if rel {
+		exists, err = pc.InitRel(ctx, ps.PagedSnapshot(), id)
+	} else {
+		exists, err = pc.InitNode(ctx, ps.PagedSnapshot(), id)
+	}
+	if err != nil {
+		return fmt.Errorf("cypher: paged properties of entity %d: %w", id, err)
+	}
+	if !exists {
+		return nil
+	}
+	return pagedVisitCursor(ctx, ps.PagedTokens(), pc, id, visit)
+}
+
+// pagedVisitCursor visits every property pc is positioned on, resolving each
+// key token to its name; a token without a name is skipped, as the
+// materialisers skip it.
+func pagedVisitCursor(ctx context.Context, ts *record.TokenStore, pc *kernel.PropertyCursor, id uint64, visit func(string, lpg.PropertyValue)) error {
+	for pc.Next() {
+		name, ok, err := ts.Resolve(ctx, record.TokenPropKey, pc.Key())
+		if err != nil {
+			return fmt.Errorf("cypher: resolve property key token %d: %w", pc.Key(), err)
+		}
+		if !ok {
+			continue
+		}
+		pv, err := pc.Value()
+		if err != nil {
+			return fmt.Errorf("cypher: paged property %q of entity %d: %w", name, id, err)
+		}
+		visit(name, pv)
+	}
+	if err := pc.Err(); err != nil {
+		return fmt.Errorf("cypher: paged properties of entity %d: %w", id, err)
+	}
+	return nil
 }
 
 // PropertyToValue converts a stored property value to the Cypher value the

@@ -186,7 +186,11 @@ func pathToStruct(x expr.PathValue, boltMajor uint8) packstream.Struct {
 // validates the row with [cypher.Result.CheckRow] before sending it.
 func entityToStruct(e cypher.Entity, boltMajor uint8) packstream.Struct {
 	props := make(map[string]packstream.Value)
-	e.Properties(func(k string, v lpg.PropertyValue) {
+	// A storage read failure of the paged engine is also recorded on the
+	// statement's view, which fails the statement; routing it to this row's
+	// FAILURE response is task 3471's (Map new errors to Bolt). Until then the
+	// row carries the properties read before the failure.
+	_ = e.Properties(func(k string, v lpg.PropertyValue) {
 		props[k] = propertyToPackstream(v, boltMajor)
 	})
 	if e.IsRelationship() {

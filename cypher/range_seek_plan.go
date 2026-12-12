@@ -43,6 +43,7 @@ package cypher
 // non-selective or small-population range keeps today's NodeByLabelScan+Filter.
 
 import (
+	"context"
 	"math"
 	"strings"
 
@@ -54,6 +55,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	sindex "github.com/FlavioCFOliveira/GoGraph/store/index"
 )
 
 const (
@@ -352,7 +354,16 @@ func tryStringRangeSeek(
 		}
 	}
 	var countFn func(budget uint64) (uint64, bool)
-	if pred.hi != nil {
+	if ps := pagedOf(g); ps != nil {
+		// Paged engine (task 3456): the in-range count is the paged index's, at
+		// the reader's snapshot, over the exact string bounds.
+		lo, okLo := pagedStringRangeBound(pred.lo)
+		hi, okHi := pagedStringRangeBound(pred.hi)
+		if !okLo || !okHi {
+			return nil, false
+		}
+		countFn = pagedRangeCountFn(ps, lblScan.Label, pred.propKey, lo, hi)
+	} else if pred.hi != nil {
 		hiKey := ""
 		if sv, okSv := pred.hi.Value.(expr.StringValue); okSv {
 			hiKey = string(sv)
@@ -425,6 +436,22 @@ func rangeCountWinsFn(
 	return rangeCountWithinBudget(count, exact, budget)
 }
 
+// pagedRangeCountFn is the budgeted in-range count of the paged node index on
+// (label, prop) over [lo, hi] at the reader's snapshot, every candidate
+// rechecked (D9a). A read failure, or an index the paged store has not
+// registered, reports a count that is not exact, which keeps the scan — a cost
+// decision, never a correctness one.
+func pagedRangeCountFn(ps exec.PagedSource, label, prop string, lo, hi *sindex.Bound) func(budget uint64) (uint64, bool) {
+	idx := exec.NewPagedNodeIndex(ps, label, prop, nil)
+	return func(budget uint64) (uint64, bool) {
+		n, exact, err := idx.CountRange(context.Background(), lo, hi, budget)
+		if err != nil {
+			return 0, false
+		}
+		return n, exact
+	}
+}
+
 // rangeSeekBudget returns the exact-count budget the shipped gate allows for
 // label, and ok == false when the label population is below
 // rangeSeekMinLabelPopulation — in which case NO count can change the verdict and
@@ -436,6 +463,10 @@ func rangeCountWinsFn(
 // (#2266). Sharing the derivation is what keeps the two paths from drifting: the
 // population floor and the selectivity ceiling are defined here and nowhere else.
 func rangeSeekBudget(g *lpg.ReadView[string, float64], label string) (uint64, bool) {
+	if ps := pagedOf(g); ps != nil {
+		// Paged engine (task 3456): the durable N(label) counter.
+		return pagedLabelBudget(ps, label)
+	}
 	lid, err := g.Registry().Intern(label)
 	if err != nil {
 		// A label over lpg.MaxTokenLen cannot exist, so its population is zero
@@ -897,8 +928,14 @@ func tryNumericRangeSeek(
 		return nil, false
 	}
 
-	lo, hi := rangeBoundFloats(pred)
-	if hint == nil && !rangeCountWins(g, lblScan.Label, sub.RangeCount, lo, hi) {
+	if ps := pagedOf(g); ps != nil {
+		// Paged engine (task 3456): the in-range count is the paged index's over
+		// the exact numeric bounds, at the reader's snapshot.
+		countFn := pagedRangeCountFn(ps, lblScan.Label, pred.propKey, pagedNumericBound(pred.lo), pagedNumericBound(pred.hi))
+		if hint == nil && !rangeCountWinsFn(g, lblScan.Label, countFn) {
+			return nil, false
+		}
+	} else if lo, hi := rangeBoundFloats(pred); hint == nil && !rangeCountWins(g, lblScan.Label, sub.RangeCount, lo, hi) {
 		return nil, false
 	}
 

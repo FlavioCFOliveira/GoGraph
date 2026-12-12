@@ -40,6 +40,7 @@ import (
 	"slices"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
+	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/funcs"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
@@ -55,6 +56,10 @@ import (
 // snapshot is required.
 type patternEvaluator struct {
 	g *lpg.ReadView[string, float64]
+	// paged is g's paged-engine seam, nil on the old engine; when set, every
+	// hop, start-node and end-node read goes through it
+	// (pattern_eval_paged.go, task 3456).
+	paged exec.PagedSource
 	// maxCollectItems bounds the size of the result list a single
 	// [ast.PatternComprehension] may build, sharing the buffering-aggregator
 	// budget so the cap is consistent and configurable through the same knob
@@ -221,6 +226,7 @@ func newPatternEvaluator(g *lpg.ReadView[string, float64], maxCollectItems int) 
 // heap allocation. [newPatternEvaluator] is this plus the allocation.
 func (pe *patternEvaluator) init(g *lpg.ReadView[string, float64], maxCollectItems int) {
 	pe.g = g
+	pe.paged = pagedOf(g)
 	pe.maxCollectItems = resolvePatternCompBudget(maxCollectItems)
 }
 
@@ -352,6 +358,9 @@ func (pe *patternEvaluator) EvalPatternComp(ctx context.Context, pc *ast.Pattern
 // through each successive step. A variable-length hop binds its relationship
 // variable to the list of relationships it crossed (rmp #2898).
 func (pe *patternEvaluator) enumeratePatternMatches(ctx context.Context, pp *ast.PathPattern, row expr.RowContext, cb func(expr.RowContext) error) error {
+	if pe.paged != nil {
+		return pe.pagedEnumeratePatternMatches(ctx, pp, row, cb)
+	}
 	adj := pe.g.AdjList()
 	mapper := adj.Mapper()
 
@@ -469,7 +478,7 @@ func (pe *patternEvaluator) enumerateSteps(ctx context.Context, srcID graph.Node
 			}
 			next := cloneRow(row)
 			if s.node != nil && s.node.Variable != nil {
-				next.Set(*s.node.Variable, nodeValueForID(pe.g, dstID))
+				next.Set(*s.node.Variable, pe.varLenNodeValue(dstID))
 			}
 			if isLate {
 				if ok, err := pe.lateHopQualifies(ctx, s, c, dstID, next); err != nil || !ok {
@@ -480,16 +489,25 @@ func (pe *patternEvaluator) enumerateSteps(ctx context.Context, srcID graph.Node
 		}
 	}
 
+	dir := ast.RelDirectionOutgoing
+	if s.rel != nil {
+		dir = s.rel.Direction
+	}
+	if pe.paged != nil {
+		// One traversal cursor in the hop's direction: an undirected hop reads a
+		// self-loop once, an incoming hop includes the node's self-loops — the
+		// multiplicities the two collectors below produce.
+		cands, err := pe.pagedFixedCandidates(ctx, srcID, s, dir, false, 0)
+		if err != nil {
+			return err
+		}
+		return pe.enumerateCandidates(ctx, s, isLate, cands, remaining, restLate, row, used, cb)
+	}
 	mapper := pe.g.AdjList().Mapper()
 	srcKey, ok := mapper.Resolve(srcID)
 	if !ok {
 		return nil
 	}
-	dir := ast.RelDirectionOutgoing
-	if s.rel != nil {
-		dir = s.rel.Direction
-	}
-
 	var candidates []candidateHop
 	switch dir {
 	case ast.RelDirectionOutgoing:
@@ -512,6 +530,16 @@ func (pe *patternEvaluator) enumerateSteps(ctx context.Context, srcID graph.Node
 		}
 		candidates = append(pe.collectOutgoingCandidates(srcID, srcKey, s), in...)
 	}
+	return pe.enumerateCandidates(ctx, s, isLate, candidates, remaining, restLate, row, used, cb)
+}
+
+// enumerateCandidates extends the match through every candidate of the fixed
+// hop s — its relationships, already filtered by type and, unless the hop is
+// late, by its property map — binding the hop's variables and recursing into
+// the remaining steps from the node each candidate reaches. It serves both
+// engines: the node and relationship values are materialised by
+// [patternEvaluator.varLenNodeValue] and [patternEvaluator.varLenRelValue].
+func (pe *patternEvaluator) enumerateCandidates(ctx context.Context, s step, isLate bool, candidates []candidateHop, remaining []step, restLate []bool, row expr.RowContext, used relPath, cb func(expr.RowContext) error) error {
 	for _, c := range candidates {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -530,10 +558,10 @@ func (pe *patternEvaluator) enumerateSteps(ctx context.Context, srcID graph.Node
 		}
 		next := cloneRow(row)
 		if s.node != nil && s.node.Variable != nil {
-			next.Set(*s.node.Variable, nodeValueForID(pe.g, dstID))
+			next.Set(*s.node.Variable, pe.varLenNodeValue(dstID))
 		}
 		if s.rel != nil && s.rel.Variable != nil {
-			next.Set(*s.rel.Variable, relValueFromHop(pe.g, c, s.rel))
+			next.Set(*s.rel.Variable, pe.varLenRelValue(c, s.rel))
 		}
 		if isLate {
 			ok, err := pe.lateHopQualifies(ctx, s, c, dstID, next)
@@ -561,8 +589,8 @@ func (pe *patternEvaluator) lateHopQualifies(ctx context.Context, s step, c cand
 	if err != nil || !ok {
 		return false, err
 	}
-	if !pe.slotPropsMatch(c.srcID, c.dstID, c.srcKey, c.dstKey, c.handle, rs.props) {
-		return false, nil
+	if ok, err := pe.varLenPropsMatch(ctx, c, rs.props); err != nil || !ok {
+		return false, err
 	}
 	return rs.nodeProps == nil || pe.checkNodePattern(rs.node, rs.nodeProps, dstID), nil
 }
@@ -997,6 +1025,9 @@ func relPropsFromHop(g *lpg.ReadView[string, float64], hop candidateHop, hasByHa
 // matchPattern returns true iff at least one path in the graph matches pp
 // given the bindings in row.
 func (pe *patternEvaluator) matchPattern(ctx context.Context, pp *ast.PathPattern, row expr.RowContext) (bool, error) {
+	if pe.paged != nil {
+		return pe.pagedMatchPattern(ctx, pp, row)
+	}
 	adj := pe.g.AdjList()
 	mapper := adj.Mapper()
 
@@ -1165,6 +1196,9 @@ func (pe *patternEvaluator) matchSingleHop(ctx context.Context, srcID graph.Node
 // matchUnboundHop is [patternEvaluator.matchSingleHop] for a hop whose
 // relationship variable, if any, is not bound on the row.
 func (pe *patternEvaluator) matchUnboundHop(ctx context.Context, srcID graph.NodeID, s step, remaining []step, row expr.RowContext, used relPath) (bool, error) {
+	if pe.paged != nil {
+		return pe.pagedMatchHop(ctx, srcID, s, remaining, row, used)
+	}
 	mapper := pe.g.AdjList().Mapper()
 
 	// Collect candidate destination node IDs based on direction.
@@ -1211,7 +1245,7 @@ func (pe *patternEvaluator) boundEndID(np *ast.NodePattern, row expr.RowContext)
 	if !present {
 		return 0, false, false
 	}
-	id, ok = nodeIDFromValue(v, pe.g.AdjList().Mapper())
+	id, ok = pe.valueNodeID(v)
 	return id, true, ok
 }
 
@@ -1826,6 +1860,10 @@ func (pe *patternEvaluator) boundRelHop(cur graph.NodeID, s step, row expr.RowCo
 	default:
 		return c, true, false
 	}
+	if pe.paged != nil {
+		c, found = pe.pagedBoundRel(c, id, start, end, s)
+		return c, true, found
+	}
 	mapper := pe.g.AdjList().Mapper()
 	srcKey, srcOK := mapper.Resolve(start)
 	dstKey, dstOK := mapper.Resolve(end)
@@ -1877,8 +1915,7 @@ func (pe *patternEvaluator) checkStartNode(np *ast.NodePattern, props *nodePropV
 	if np.Variable != nil {
 		varName := *np.Variable
 		if v, ok := row.Get(varName); ok {
-			mapper := pe.g.AdjList().Mapper()
-			boundID, resolved := nodeIDFromValue(v, mapper)
+			boundID, resolved := pe.valueNodeID(v)
 			if !resolved || boundID != srcID {
 				return false
 			}
@@ -1899,8 +1936,7 @@ func (pe *patternEvaluator) checkEndNode(s step, dstID graph.NodeID, row expr.Ro
 	if np.Variable != nil {
 		varName := *np.Variable
 		if v, ok := row.Get(varName); ok {
-			mapper := pe.g.AdjList().Mapper()
-			boundID, resolved := nodeIDFromValue(v, mapper)
+			boundID, resolved := pe.valueNodeID(v)
 			if !resolved || boundID != dstID {
 				return false
 			}
@@ -2128,6 +2164,9 @@ func anyMayRead(es []ast.Expression, a, b string) bool {
 func (pe *patternEvaluator) checkNodePattern(np *ast.NodePattern, props *nodePropValues, nodeID graph.NodeID) bool {
 	if len(np.Labels) == 0 && props == nil {
 		return true
+	}
+	if pe.paged != nil {
+		return pe.pagedNodePatternOK(np, props, nodeID)
 	}
 	mapper := pe.g.AdjList().Mapper()
 	key, resolved := mapper.Resolve(nodeID)
