@@ -44,6 +44,11 @@ var (
 // local handle never equals the id of an existing relationship.
 const localHandleBit uint64 = 1 << 63
 
+// AbsentRel is the value of a [TailReport.Refs] entry whose old handle names
+// no relationship of the migrated snapshot. It is above every relationship-
+// record id, so it is never the id of a paged relationship.
+const AbsentRel uint64 = ^uint64(0)
+
 // TailConfig names the old store's WAL tail and how to decode it.
 //
 // WALPath is the old store's WAL path; SnapshotDir and Manifest its published
@@ -77,14 +82,26 @@ type TailConfig[N comparable, W any] struct {
 // instant: the paged store's commit-timestamp floor is their maximum.
 // Constraints and Indexes are the old store's schema after the tail (the
 // snapshot's sets with every CREATE/DROP of the log applied), which the bulk
-// build must create; the replay applies no schema DDL. A TailReport is a plain
-// value.
+// build must create; the replay applies no schema DDL. ConstraintDDL counts
+// the CREATE/DROP CONSTRAINT ops of the committed transactions.
+//
+// Refs is filled by [ScanTail]: one entry per old edge handle that a committed
+// transaction names by handle without an earlier transaction of the tail
+// having created it — the snapshot relationships the tail references, bounded
+// by the tail. ScanTail sets every value to [AbsentRel]; the migration then
+// sets the value of each handle it finds in the snapshot to the paged
+// relationship id the bulk build gave that relationship (ids are not
+// preserved), and [ReplayTail] resolves those references through it.
+//
+// A TailReport is a plain value; Refs is not safe for concurrent mutation.
 type TailReport struct {
+	Refs             map[uint64]uint64
 	Constraints      []recovery.ConstraintRecord
 	Indexes          []recovery.IndexRecord
 	End              int64
 	Txns             int
 	Ops              int
+	ConstraintDDL    int
 	MaxCommitTS      uint64
 	SnapshotCommitTS uint64
 }
@@ -101,12 +118,37 @@ func (r *TailReport) Floor() uint64 { return max(r.SnapshotCommitTS, r.MaxCommit
 // recovery would report the tail not clean, and [ErrTailNeedsOldRecovery] when
 // the tail holds a committed transaction this package cannot replay. The
 // source is never written.
+//
+// It also fills [TailReport.Refs] and [TailReport.ConstraintDDL]. Memory: one
+// set entry per relationship the tail creates and one map entry per snapshot
+// handle it references, both bounded by the tail.
 func ScanTail[N comparable, W any](ctx context.Context, cfg TailConfig[N, W]) (TailReport, error) {
 	defer metrics.Time("internal.migrate.ScanTail").Stop()
 	if err := cfg.check(); err != nil {
 		return TailReport{}, err
 	}
-	return scan(ctx, &cfg, func(context.Context, *recovery.TailTxn[N, W]) error { return nil })
+	refs := make(map[uint64]uint64)
+	created := make(map[uint64]struct{})
+	ddl := 0
+	rep, err := scan(ctx, &cfg, func(_ context.Context, t *recovery.TailTxn[N, W]) error {
+		for i := range t.Ops {
+			op := &t.Ops[i]
+			switch op.Kind {
+			case txn.OpCreateConstraint, txn.OpDropConstraint:
+				ddl++
+			case txn.OpAddEdgeH:
+				created[op.Handle] = struct{}{}
+			case txn.OpSetEdgeLabelByHandle, txn.OpSetEdgePropertyByHandle, txn.OpDelEdgePropertyByHandle,
+				txn.OpRemoveEdgeInstanceByHandle, txn.OpRemoveEdgeByHandle:
+				if _, ok := created[op.Handle]; !ok {
+					refs[op.Handle] = AbsentRel
+				}
+			}
+		}
+		return nil
+	})
+	rep.Refs, rep.ConstraintDDL = refs, ddl
+	return rep, err
 }
 
 // ReplayTail replays the old WAL tail into g, the paged store built from the
@@ -121,10 +163,15 @@ func ScanTail[N comparable, W any](ctx context.Context, cfg TailConfig[N, W]) (T
 // becomes one transaction of g, applied and made durable by the paged commit
 // path (pagedcommit): it is visible whole once its commit returns, and a
 // failure leaves nothing of it. Ops name nodes by user key; a relationship of
-// the snapshot by its record id, which the bulk build set to the old edge
-// handle; a relationship created by an earlier replayed transaction by the id
-// the paged engine gave it. Schema-DDL ops are skipped: the bulk build created
-// the schema after the tail ([TailReport.Constraints], [TailReport.Indexes]).
+// the snapshot by the paged id gate.Refs maps its old handle to (ids are not
+// preserved: the bulk build assigned them); a relationship created by an
+// earlier replayed transaction by the id the paged engine gave it. An op whose
+// handle names no relationship the replay knows — absent from the snapshot, or
+// deleted earlier in the tail — changes nothing, as the previous engine's
+// replay of a handle naming no slot changed nothing; it is counted under
+// internal.migrate.ReplayTail.absentHandle. Schema-DDL ops are skipped: the
+// bulk build created the schema after the tail ([TailReport.Constraints],
+// [TailReport.Indexes]).
 //
 // An op the paged record model cannot express (a relationship-type change, a
 // metadata-only relationship removal) fails the replay with an error wrapping
@@ -151,8 +198,13 @@ func ReplayTail[N comparable, W any](ctx context.Context, cfg TailConfig[N, W], 
 	}
 	r := &replayer[N, W]{
 		backend: backend,
-		remap:   make(map[uint64]uint64),
+		remap:   make(map[uint64]uint64, len(gate.Refs)),
 		inBatch: make(map[uint64]uint64),
+	}
+	for h, id := range gate.Refs {
+		if id != AbsentRel {
+			r.remap[h] = id
+		}
 	}
 	rep, err := scan(ctx, &cfg, r.commit)
 	if err != nil {
@@ -229,8 +281,10 @@ func scan[N comparable, W any](ctx context.Context, cfg *TailConfig[N, W], fn fu
 // goroutine running the replay.
 type replayer[N comparable, W any] struct {
 	backend *pagedcommit.Backend[N, W]
-	// remap maps the old handle of every relationship a committed replayed
-	// transaction created, and no later one deleted, to its paged id.
+	// remap maps the old handle of every live relationship the replay can
+	// name to its paged id: the snapshot relationships the tail references
+	// (seeded from the gate's Refs) and those a committed replayed transaction
+	// created; an entry is removed when a replayed transaction deletes it.
 	remap map[uint64]uint64
 	// inBatch maps the old handle of each relationship the transaction being
 	// replayed creates to its local handle; localOld is the inverse, indexed
@@ -262,12 +316,22 @@ func (r *replayer[N, W]) commit(ctx context.Context, t *recovery.TailTxn[N, W]) 
 			op.Handle = local
 		case txn.OpSetEdgeLabelByHandle, txn.OpSetEdgePropertyByHandle, txn.OpDelEdgePropertyByHandle,
 			txn.OpRemoveEdgeInstanceByHandle:
-			op.Handle = r.resolve(op.Handle)
+			h, ok := r.resolve(op.Handle)
+			if !ok {
+				metrics.IncCounter("internal.migrate.ReplayTail.absentHandle", 1)
+				continue
+			}
+			op.Handle = h
 		case txn.OpRemoveEdgeByHandle:
-			if _, ok := r.inBatch[op.Handle]; !ok {
+			h, ok := r.resolve(op.Handle)
+			if !ok {
+				metrics.IncCounter("internal.migrate.ReplayTail.absentHandle", 1)
+				continue
+			}
+			if _, local := r.inBatch[op.Handle]; !local {
 				r.removed = append(r.removed, op.Handle)
 			}
-			op.Handle = r.resolve(op.Handle)
+			op.Handle = h
 		}
 		ops = append(ops, op)
 	}
@@ -288,17 +352,15 @@ func (r *replayer[N, W]) commit(ctx context.Context, t *recovery.TailTxn[N, W]) 
 }
 
 // resolve returns the handle the paged commit path must see for old handle h:
-// the local handle of a relationship the transaction creates, the paged id of
-// one an earlier replayed transaction created, or h itself, the record id the
-// bulk build gave a snapshot relationship.
-func (r *replayer[N, W]) resolve(h uint64) uint64 {
+// the local handle of a relationship the transaction creates, or the paged id
+// of a snapshot relationship or of one an earlier replayed transaction
+// created. ok is false when h names no relationship the replay knows.
+func (r *replayer[N, W]) resolve(h uint64) (uint64, bool) {
 	if l, ok := r.inBatch[h]; ok {
-		return l
+		return l, true
 	}
-	if id, ok := r.remap[h]; ok {
-		return id
-	}
-	return h
+	id, ok := r.remap[h]
+	return id, ok
 }
 
 // created records the paged id of a relationship the committed transaction

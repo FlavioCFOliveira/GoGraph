@@ -1,33 +1,43 @@
 // Package migrate converts a store of the previous engine (a published
 // store/snapshot directory and a logical write-ahead log of frame versions 2-4)
-// into a store of the paged engine, offline (sprint 382, decision D26).
+// into a store of the paged engine, offline (sprint 382, decision D26). The
+// command cmd/gograph-migrate is its only user.
 //
 // # Responsibility and boundaries
 //
-// This package owns the migration's orchestration. Today that is the WAL tail
-// step (task 3464): [ScanTail] checks the tail written after the old snapshot
-// without applying it — the gate of the migration — and [ReplayTail] replays
-// its committed transactions, in log order, into a paged store already built
-// from the snapshot. It owns no record layout: frames and op bodies are
-// decoded by store/recovery ([recovery.ScanTail]), and every transaction is
-// applied and made durable by the paged commit path
-// (store/txn/pagedcommit, graph/lpg/paged). Snapshot components are read by
-// internal/snapstream and bulk-built by store/bulk, which this package does
-// not reach. It is internal, so it adds no public API, and it retires with the
-// previous engine (D16a).
+// This package owns the migration's orchestration ([Migrate]): the gate, the
+// external sorts that turn the snapshot's components into the bulk builder's
+// node and relationship streams, the identity map from old NodeIDs to the
+// paged ids, the WAL tail step ([ScanTail], [ReplayTail]), the crash-safe
+// publication, and the normalisation of stores the streaming path cannot read
+// through the previous engine's recovery. It owns no record layout: snapshot
+// components are decoded by store/snapshot (through internal/snapstream),
+// frames and op bodies by store/recovery ([recovery.ScanTail]); the paged
+// store is written by store/bulk and graph/lpg/paged, and every replayed
+// transaction is applied and made durable by the paged commit path
+// (store/txn/pagedcommit). Node and relationship ids are not preserved (user
+// decision of 2026-12-12): the build assigns dense ids, and every reference
+// is translated. It is internal, so it adds no public API, and it retires
+// with the previous engine (D16a).
 //
 // # Resource bounds
 //
-// A scan or replay holds one old transaction at a time: its buffered frames
-// (at most the old store's per-transaction op cap) and its decoded ops. The
-// replay also keeps one map entry per relationship created by the tail and
-// still live, mapping the old store's edge handle to the paged relationship
-// id; it is bounded by the tail, never by the snapshot.
+// The streaming path is bounded by [Config.MemoryBytes]: half for the
+// migration's external sorts (at most four buffers of an eighth each, spilled
+// to sorted runs on the scratch directory), half for the bulk build, then for
+// the staged store's page cache. Per node and per relationship pair it holds
+// one entity's facts: its labels and properties, and the pair's distinct
+// overflow and cell types (schema-sized). The tail step holds one old
+// transaction at a time plus one map entry per relationship the tail creates
+// and per snapshot relationship it references, bounded by the tail. A store
+// that must be normalised is recovered whole in RAM by the previous engine,
+// as it was when in service.
 //
 // # Concurrency
 //
 // The functions of this package are safe to call from any goroutine, each call
-// owning its own state; a replay must be the only writer of its paged store
-// while it runs (it raises the store's commit-timestamp floor, which requires
-// that no commit be in flight).
+// owning its own state; a migration must be the only user of its directories
+// (it holds the previous engine's WAL lock), and a replay must be the only
+// writer of its paged store while it runs (it raises the store's
+// commit-timestamp floor, which requires that no commit be in flight).
 package migrate
