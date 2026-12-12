@@ -1,0 +1,224 @@
+package kernel
+
+import (
+	"context"
+	"encoding/binary"
+	"fmt"
+
+	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
+	"github.com/FlavioCFOliveira/GoGraph/store/record"
+)
+
+// ErrNoPosition reports an accessor or a positioning call on a cursor that is
+// not positioned on a record.
+var ErrNoPosition = fmt.Errorf("%w: cursor not positioned on a record", ErrInvalidArgument)
+
+// NodeCursor reads nodes at a snapshot: one node by id ([NodeCursor.Single])
+// or every node of an id range in ascending id order ([NodeCursor.Scan]).
+// Once positioned, its accessors read the node version visible at the
+// snapshot: labels and, through a [PropertyCursor], properties.
+//
+// A NodeCursor is owned by one goroutine and is not safe for concurrent use.
+// It may be re-initialised any number of times; [NodeCursor.Close] returns it
+// to its kernel's pool. It holds no latch or pin between calls; positioned
+// data stays valid until the next Single, Scan, Next or Close.
+type NodeCursor struct {
+	k *Kernel
+	//nolint:containedctx // the context of the current Single or Scan, honoured by every Next and accessor
+	ctx   context.Context
+	snap  mvcc.Snapshot
+	vb    record.VisBuffer
+	body  record.NodeBody
+	scan  idScan
+	err   error
+	chain []byte // chained label list of the current node, when loaded
+	id    uint64
+
+	scanning   bool
+	positioned bool
+	chainRead  bool
+	live       bool
+}
+
+// reset clears the cursor for a new Single or Scan at snapshot s.
+func (c *NodeCursor) reset(ctx context.Context, s mvcc.Snapshot) {
+	c.scan.stop()
+	c.ctx, c.snap, c.err = ctx, s, nil
+	c.scanning, c.positioned, c.chainRead = false, false, false
+	c.body = record.NodeBody{}
+}
+
+// Single positions the cursor on node id as snapshot s sees it and reports
+// whether the node exists at s. An id outside the node id space does not
+// exist. A later Next returns false. Single waits only on latches and page
+// I/O, honouring ctx; errors are the record stores' (corruption, I/O, ctx).
+func (c *NodeCursor) Single(ctx context.Context, s mvcc.Snapshot, id uint64) (bool, error) {
+	c.reset(ctx, s)
+	if _, _, ok := record.NodeLocation(id); !ok {
+		return false, nil
+	}
+	found, err := c.load(id)
+	if err != nil {
+		c.err = err
+		return false, err
+	}
+	return found, nil
+}
+
+// Scan starts an iteration over the nodes with ids in [from, to) that exist
+// at snapshot s, in ascending id order; to = 0 means no upper bound. Ids are
+// bounded by the node allocator's high-water when Scan is called. The id
+// range supports morsel partitioning: disjoint ranges may be scanned by
+// distinct cursors concurrently. Errors surface through Next and Err.
+func (c *NodeCursor) Scan(ctx context.Context, s mvcc.Snapshot, from, to uint64) {
+	c.reset(ctx, s)
+	if err := c.scan.start(c.k, pagefile.FileKindNodes, from, to, c.k.nodeIDs.HighWater()); err != nil {
+		c.err = err
+		return
+	}
+	c.scanning = true
+}
+
+// Next advances a scan to the next node that exists at the snapshot and
+// reports whether there is one. It returns false at the end of the range, on
+// an error (see Err), and after Single. It allocates nothing when the pages
+// are cached.
+func (c *NodeCursor) Next() bool {
+	c.positioned = false
+	if !c.scanning || c.err != nil {
+		return false
+	}
+	for {
+		id, ok, err := c.scan.step(c.ctx)
+		if err != nil {
+			return c.fail(err)
+		}
+		if !ok {
+			c.scanning = false
+			return false
+		}
+		found, err := c.load(id)
+		if err != nil {
+			return c.fail(err)
+		}
+		if found {
+			return true
+		}
+	}
+}
+
+// fail ends the iteration with err.
+func (c *NodeCursor) fail(err error) bool {
+	c.err, c.scanning, c.positioned = err, false, false
+	c.scan.stop()
+	return false
+}
+
+// load reads the version of node id visible to the cursor's snapshot and
+// positions the cursor on it when it exists.
+func (c *NodeCursor) load(id uint64) (bool, error) {
+	c.positioned, c.chainRead = false, false
+	view, ok, err := c.k.vis.Node(c.ctx, id, c.snap, &c.vb)
+	if err != nil || !ok {
+		return false, err
+	}
+	body, err := view.Parse(c.k.entryBytes)
+	if err != nil {
+		return false, err
+	}
+	c.id, c.body, c.positioned = id, body, true
+	return true, nil
+}
+
+// Err returns the error that ended the last Single or iteration, or nil.
+func (c *NodeCursor) Err() error { return c.err }
+
+// ID returns the id of the current node.
+func (c *NodeCursor) ID() uint64 { return c.id }
+
+// LabelCount returns the number of labels of the current node.
+func (c *NodeCursor) LabelCount() int { return c.body.LabelCount() }
+
+// HasLabel reports whether the current node carries label. An inline label
+// list is binary-searched; a chained list is read once per position.
+func (c *NodeCursor) HasLabel(label uint32) (bool, error) {
+	if !c.positioned {
+		return false, ErrNoPosition
+	}
+	has, chained := c.body.HasLabel(label)
+	if !chained {
+		return has, nil
+	}
+	ids, err := c.chainedLabels()
+	if err != nil {
+		return false, err
+	}
+	for i := 0; i < len(ids); i += 4 {
+		if binary.LittleEndian.Uint32(ids[i:]) == label {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// Labels appends the labels of the current node to dst, in ascending id
+// order, and returns the extended slice.
+func (c *NodeCursor) Labels(dst []uint32) ([]uint32, error) {
+	if !c.positioned {
+		return dst, ErrNoPosition
+	}
+	if _, chained := c.body.LabelChain(); !chained {
+		return c.body.AppendLabels(dst), nil
+	}
+	ids, err := c.chainedLabels()
+	if err != nil {
+		return dst, err
+	}
+	for i := 0; i < len(ids); i += 4 {
+		dst = append(dst, binary.LittleEndian.Uint32(ids[i:]))
+	}
+	return dst, nil
+}
+
+// chainedLabels returns the chained label list of the current node as
+// little-endian u32 ids, reading the chain on first use at this position.
+func (c *NodeCursor) chainedLabels() ([]byte, error) {
+	if c.chainRead {
+		return c.chain, nil
+	}
+	ref, _ := c.body.LabelChain()
+	b, err := c.k.chains.ReadChain(c.ctx, ref, c.id, c.chain[:0])
+	c.chain = b
+	if err != nil {
+		return nil, err
+	}
+	if len(b)%4 != 0 || len(b)/4 != c.body.LabelCount() {
+		return nil, fmt.Errorf("%w: chained label list of node %d does not match its label count", record.ErrCorrupt, c.id)
+	}
+	c.chainRead = true
+	return b, nil
+}
+
+// Properties positions pc on the properties of the current node version.
+// pc copies the property block (or reads a chained one), so it stays valid
+// after this cursor moves.
+func (c *NodeCursor) Properties(pc *PropertyCursor) error {
+	if !c.positioned {
+		return ErrNoPosition
+	}
+	return pc.fromNode(c.ctx, c.id, &c.body)
+}
+
+// Close ends any iteration and returns the cursor to its kernel's pool. The
+// cursor must not be used afterwards; Close is idempotent.
+func (c *NodeCursor) Close() {
+	if !c.live {
+		return
+	}
+	c.reset(context.Background(), mvcc.Snapshot{})
+	c.ctx = nil
+	c.chain = trimBuf(c.chain, 1)
+	c.live = false
+	c.k.nodePool.Put(c)
+}
