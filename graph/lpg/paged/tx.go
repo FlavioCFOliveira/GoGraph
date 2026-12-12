@@ -339,7 +339,7 @@ func (t *Tx[N, W]) CommitTS(ctx context.Context) (uint64, error) {
 	if rerr != nil {
 		return 0, g.failStop(fmt.Errorf("release stream: %w", rerr))
 	}
-	return ts, t.applySchema(ctx)
+	return ts, t.applySchema(ctx, ts)
 }
 
 // InsertUnique inserts (v, id) into the backing index of UNIQUE constraint k

@@ -83,7 +83,9 @@ func NewPagedRelIndex(src PagedSource, relType, prop string) *PagedPropIndex {
 // Resolve returns the registered paged index and true; false with a nil error
 // when the scoping token or the property key has never been created, so no
 // entity can be indexed under it; ErrPagedIndexUnavailable when both exist but
-// no index is registered on them.
+// no index registered on them may be sought at the source's snapshot (none
+// registered, still populating, or made ONLINE after the snapshot started:
+// store/kernel Kernel.FindIndex).
 func (p *PagedPropIndex) Resolve(ctx context.Context) (*index.PropIndex, bool, error) {
 	ts := p.src.PagedTokens()
 	kind := record.TokenLabel
@@ -98,7 +100,7 @@ func (p *PagedPropIndex) Resolve(ctx context.Context) (*index.PropIndex, bool, e
 	if err != nil || !ok {
 		return nil, false, err
 	}
-	idx, found := p.src.PagedKernel().FindIndex(p.entity, tok, key)
+	idx, found := p.src.PagedKernel().FindIndex(p.src.PagedSnapshot(), p.entity, tok, key)
 	if !found {
 		return nil, false, fmt.Errorf("%w: %s(%s)", ErrPagedIndexUnavailable, p.token, p.prop)
 	}

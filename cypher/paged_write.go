@@ -37,8 +37,10 @@ package cypher
 //
 // # Constraints
 //
-// UNIQUE is enforced at the write ([pagedMutatorAdapter], InsertUnique after
-// the record write) and NOT NULL's null write at the write (CheckSet). At
+// UNIQUE is enforced at the write by paged.Tx's index maintenance
+// (graph/lpg/paged indexmaint.go: index.Constraints.InsertUnique after the
+// record write), whose errors [pagedMutatorAdapter] renders; NOT NULL's null
+// write is refused at the write by the adapter (CheckSet). At
 // commit, every entity the transaction wrote is checked in its final state
 // (CheckEntity: NOT NULL and PROPERTY TYPE — the in-memory engine checks both
 // on the final state at commit too, cypher/constraint_check.go), and a UNIQUE constraint added

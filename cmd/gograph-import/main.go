@@ -67,8 +67,9 @@
 // committed by the durable rename of its WAL control file, the last step of
 // the build; until then the directory holds data files without a control file,
 // which every open refuses as an uncommitted creation. A failed import removes
-// everything it wrote; a crash leaves a directory to delete before importing
-// again. No reader can ever observe a partial import.
+// everything it wrote, and so does one interrupted by SIGINT (Ctrl-C) or
+// SIGTERM, which cancels it; a crash or SIGKILL leaves a directory to delete
+// before importing again. No reader can ever observe a partial import.
 //
 // What this is NOT: a transaction. There is no transaction id, no isolation level
 // and no rollback once committed — undoing an import means deleting the
@@ -84,9 +85,11 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
@@ -123,7 +126,12 @@ func run(args []string, out io.Writer) (err error) {
 	if err != nil {
 		return err
 	}
-	ctx := context.Background()
+	// SIGINT (Ctrl-C) and SIGTERM cancel the import: the sorts and the build
+	// stop at their next ctx check, bulk.Build removes the half-built target
+	// and the deferred cleanup below removes the scratch directory, instead
+	// of the default signal action killing the process with both left behind.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	// Refuse a bad target before doing any work, as the build would only
 	// after the CSV files were sorted.
 	if err := requireEmptyTarget(cfg.store); err != nil {

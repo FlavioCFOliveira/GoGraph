@@ -162,8 +162,11 @@ func (t *Tx[N, W]) DropSchema(ctx context.Context, id uint32) error {
 // applySchema brings the registries in line with the schema changes of the
 // committed transaction, in commit order. A failure leaves the durable schema
 // committed and the registry behind it: it is reported, and the next open
-// loads the committed schema whole (Components.Start).
-func (t *Tx[N, W]) applySchema(ctx context.Context) error {
+// loads the committed schema whole (Components.Start). ts is the
+// transaction's commit timestamp, recorded on an index it makes ONLINE so
+// that only snapshots that see that commit use the index
+// (index.Indexes.MarkOnline, task 3444).
+func (t *Tx[N, W]) applySchema(ctx context.Context, ts uint64) error {
 	var errs []error
 	c := t.g.c
 	for _, ch := range t.schema {
@@ -174,7 +177,7 @@ func (t *Tx[N, W]) applySchema(ctx context.Context) error {
 			switch ch.def.State {
 			case record.SchemaOnline:
 				if ch.def.TreeID != 0 {
-					c.Indexes.MarkOnline(ch.def.TreeID)
+					c.Indexes.MarkOnline(ch.def.TreeID, ts)
 				}
 			case record.SchemaFailed:
 				unapplySchema(c, &ch.def)

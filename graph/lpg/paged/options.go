@@ -31,6 +31,16 @@ const (
 	// DefaultCheckpointInterval is the age that triggers a checkpoint once the
 	// WAL has grown.
 	DefaultCheckpointInterval = 5 * time.Minute
+	// DefaultCheckpointRateBytesPerSec is the page write-back rate of a
+	// background checkpoint: 32 MiB/s, 2048 pages of 16 KiB per second (task
+	// 3449, sprint DECISION 553). It flushes the default 64 MiB arena in 2 s
+	// and an 8 GiB arena in about 256 s, inside [DefaultCheckpointInterval],
+	// while taking a small share of an SSD's sequential write bandwidth.
+	// Neo4j's advisory default of 600 IOs of 8 KiB (about 4.7 MiB/s,
+	// db.checkpoint.iops.limit; insight only) would need about 29 minutes
+	// for 8 GiB, longer than the checkpoint interval. Close's final
+	// checkpoint and the WAL's truncation checkpoints are never paced.
+	DefaultCheckpointRateBytesPerSec int64 = 32 << 20
 )
 
 // Options configures [Assemble] and [OpenInMemory]. The zero value of every
@@ -116,9 +126,12 @@ type Options struct {
 	// has grown (task 3446); zero selects [DefaultCheckpointInterval]; not
 	// negative.
 	CheckpointInterval time.Duration
-	// CheckpointRateBytesPerSec caps the checkpoint's page write-back rate in
-	// bytes per second (D27, task 3446); zero leaves it unbounded, as the
-	// checkpointer documents; not negative.
+	// CheckpointRateBytesPerSec caps the page write-back rate of background
+	// checkpoints in bytes per second (D27, task 3446, sprint DECISION 553):
+	// the ones the trigger loop starts when the WAL-size or age trigger
+	// fires. Close's final checkpoint and the WAL's truncation checkpoints
+	// are never paced. Zero selects [DefaultCheckpointRateBytesPerSec];
+	// negative leaves background checkpoints unbounded.
 	CheckpointRateBytesPerSec int64
 	// WALBufferBytes is the size of the in-memory WAL buffer, allocated once
 	// at open and charged to the memory budget (task 3448); zero selects
@@ -191,6 +204,13 @@ func (o *Options) withDefaults() (Options, error) {
 	if d.CheckpointInterval == 0 {
 		d.CheckpointInterval = DefaultCheckpointInterval
 	}
+	switch {
+	case d.CheckpointRateBytesPerSec == 0:
+		d.CheckpointRateBytesPerSec = DefaultCheckpointRateBytesPerSec
+	case d.CheckpointRateBytesPerSec < 0:
+		// Unbounded: the checkpointer's 0 (checkpoint.PagedConfig).
+		d.CheckpointRateBytesPerSec = 0
+	}
 	if d.WALBufferBytes == 0 {
 		d.WALBufferBytes = wal.DefaultBufferBytes
 	}
@@ -237,8 +257,8 @@ func checkOptions(d *Options) error {
 			ErrInvalidOptions, d.UndoSpaceLimit, d.MaxTxUndoBytes)
 	case d.PurgeMaxTxs < 0, d.PurgeMaxRecords < 0:
 		return fmt.Errorf("%w: negative purge batch (%d transactions, %d records)", ErrInvalidOptions, d.PurgeMaxTxs, d.PurgeMaxRecords)
-	case d.CheckpointWALBytes < 0, d.CheckpointInterval < 0, d.CheckpointRateBytesPerSec < 0:
-		return fmt.Errorf("%w: negative checkpoint trigger or rate", ErrInvalidOptions)
+	case d.CheckpointWALBytes < 0, d.CheckpointInterval < 0:
+		return fmt.Errorf("%w: negative checkpoint trigger", ErrInvalidOptions)
 	case d.WeightCopy > record.WeightCopyOff:
 		return fmt.Errorf("%w: weight-copy mode %d", ErrInvalidOptions, d.WeightCopy)
 	}

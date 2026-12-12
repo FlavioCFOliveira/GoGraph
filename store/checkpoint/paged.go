@@ -40,7 +40,8 @@ import (
 //     torn by the flush below is repaired by redo from P0.
 //  2. Flush. Every frame whose recLSN is below P0 is written back through
 //     [pagecache.Pager.WriteBack] (WAL-before-data, §15.1), in file and page
-//     order, rate-limited to [PagedConfig.RateBytesPerSec] (D27); then every
+//     order — rate-limited to [PagedConfig.RateBytesPerSec] (D27) when the
+//     checkpoint is a background one (see below); then every
 //     data file is fsynced ([pagecache.Pager.SyncFile]; F_FULLFSYNC on
 //     Darwin). Each write-back copies the frame after P0 was read, so every
 //     change logged before P0 is on disk once the fsyncs return, even for a
@@ -59,6 +60,14 @@ import (
 //  5. Mark. [wal.Writer.MarkCheckpoint](P0) publishes the recovery start in
 //     the WAL control file — only after the data-file fsyncs and the record are
 //     durable — and [wal.Writer.ReclaimSegments] unlinks the segments below it.
+//
+// Only background checkpoints are rate-limited (sprint DECISION 553): those
+// the trigger loop starts on its own because the WAL-size or age trigger
+// fired. A checkpoint somebody waits for runs unthrottled: [Paged.Close]'s
+// final one, [Paged.RunOnce] (the WAL's truncation hook, which a writer short
+// of log space waits on, and explicit callers) and [Paged.TriggerCtx]. Pacing
+// a background checkpoint spreads its write-back so it does not starve
+// foreground page I/O; pacing a waited-for one would only lengthen the wait.
 //
 // A crash at any point leaves either the previous checkpoint in force (the
 // control file still names its redo point, whose segments are retained) or the
@@ -166,8 +175,10 @@ type PagedConfig struct {
 	// Interval is the trigger poll interval; 0 selects MaxAge/4 (at least
 	// 1 ms) or [DefaultPagedInterval] when MaxAge is 0.
 	Interval time.Duration
-	// RateBytesPerSec bounds the page write-back rate of a checkpoint (D27,
-	// CheckpointRateBytesPerSec); 0 leaves it unbounded.
+	// RateBytesPerSec bounds the page write-back rate of a background
+	// checkpoint (D27, CheckpointRateBytesPerSec; sprint DECISION 553): one
+	// the trigger loop starts on its own. Checkpoints run by Close, RunOnce
+	// and TriggerCtx are never paced. 0 leaves it unbounded.
 	RateBytesPerSec int64
 	// Label names the checkpointer's goroutine in pprof labels (for example
 	// the store directory); empty selects "paged".
@@ -436,13 +447,20 @@ func (c *Paged) TriggerCtx(ctx context.Context) error {
 
 // RunOnce runs one checkpoint on the calling goroutine and returns its error.
 // It waits for a checkpoint already in progress (on the loop or another
-// caller) to finish first. ctx bounds the flush, the count-fold wait and the
-// rate limiter's sleeps; once the CHECKPOINT record is appended the
-// checkpoint completes regardless of ctx.
+// caller) to finish first. The checkpoint is not rate-limited: its caller
+// waits for it (sprint DECISION 553). ctx bounds the flush and the
+// count-fold wait; once the CHECKPOINT record is appended the checkpoint
+// completes regardless of ctx.
 func (c *Paged) RunOnce(ctx context.Context) error {
+	return c.run(ctx, false)
+}
+
+// run runs one checkpoint under runMu; paced selects the rate limit
+// ([PagedConfig.RateBytesPerSec]), set only for background checkpoints.
+func (c *Paged) run(ctx context.Context, paced bool) error {
 	c.runMu.Lock()
 	defer c.runMu.Unlock()
-	return c.runLocked(ctx)
+	return c.runLocked(ctx, paced)
 }
 
 // Stats returns the checkpointer's counters.
@@ -490,9 +508,11 @@ func (c *Paged) loop(ctx context.Context) {
 			reply <- c.RunOnce(ctx)
 		case <-ticker.C():
 			if c.due() {
-				// The error is recorded in Stats (LastError, Failures) and
-				// metrics; the loop has no caller to return it to.
-				_ = c.RunOnce(ctx)
+				// A background checkpoint: the only one paced (DECISION
+				// 553). The error is recorded in Stats (LastError,
+				// Failures) and metrics; the loop has no caller to return
+				// it to.
+				_ = c.run(ctx, true)
 			}
 		}
 	}
@@ -511,12 +531,12 @@ func (c *Paged) due() bool {
 	return c.clk.Now().UnixNano()-c.lastAt.Load() >= int64(c.maxAge)
 }
 
-// runLocked runs one checkpoint and records its outcome. The caller holds
-// runMu.
-func (c *Paged) runLocked(ctx context.Context) error {
+// runLocked runs one checkpoint, paced when paced is set, and records its
+// outcome. The caller holds runMu.
+func (c *Paged) runLocked(ctx context.Context, paced bool) error {
 	defer metrics.Time(metricPaged).Stop()
 	start := c.clk.Now()
-	pages, err := c.checkpoint(ctx)
+	pages, err := c.checkpoint(ctx, paced)
 	d := c.clk.Since(start)
 	c.lastDuration.Store(uint64(max(d, 0))) //nolint:gosec // G115: clamped non-negative
 	c.lastPages.Store(pages)
@@ -539,9 +559,9 @@ func (c *Paged) runLocked(ctx context.Context) error {
 	return nil
 }
 
-// checkpoint performs steps 1–5 of the file comment and returns the number of
-// frames written back.
-func (c *Paged) checkpoint(ctx context.Context) (uint64, error) {
+// checkpoint performs steps 1–5 of the file comment, pacing the flush when
+// paced is set, and returns the number of frames written back.
+func (c *Paged) checkpoint(ctx context.Context, paced bool) (uint64, error) {
 	// Step 1: redo point and FPI horizon, before any page is written.
 	p0, err := c.wlog.BeginCheckpoint()
 	if err != nil {
@@ -549,7 +569,7 @@ func (c *Paged) checkpoint(ctx context.Context) (uint64, error) {
 	}
 
 	// Step 2: flush every frame dirtied below P0, then fsync the data files.
-	pages, err := c.flush(ctx, uint64(p0)) //nolint:gosec // G115: log positions are non-negative
+	pages, err := c.flush(ctx, uint64(p0), paced) //nolint:gosec // G115: log positions are non-negative
 	if err != nil {
 		return pages, err
 	}
@@ -599,8 +619,8 @@ func (c *Paged) checkpoint(ctx context.Context) (uint64, error) {
 
 // flush writes back every frame whose recLSN is below p0, in file and page
 // order (sequential within each data file), pacing the writes to the rate
-// limit. It returns the number of write-backs issued.
-func (c *Paged) flush(ctx context.Context, p0 uint64) (uint64, error) {
+// limit when paced is set. It returns the number of write-backs issued.
+func (c *Paged) flush(ctx context.Context, p0 uint64, paced bool) (uint64, error) {
 	targets := c.targets[:0]
 	for f, rec := range c.frames.DirtyFrames() {
 		if rec < p0 {
@@ -619,13 +639,14 @@ func (c *Paged) flush(ctx context.Context, p0 uint64) (uint64, error) {
 	c.targets = targets
 
 	var written uint64
+	limited := paced && c.rate > 0
 	start := c.clk.Now()
 	for _, t := range targets {
 		if err := c.pager.WriteBack(ctx, t.f); err != nil {
 			return written, fmt.Errorf("checkpoint: write back frame %d: %w", t.f, err)
 		}
 		written++
-		if c.rate > 0 {
+		if limited {
 			if err := c.pace(ctx, start, written); err != nil {
 				return written, err
 			}

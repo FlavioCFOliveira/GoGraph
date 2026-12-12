@@ -19,6 +19,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 	"github.com/FlavioCFOliveira/GoGraph/store/snapshot"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
+	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
 // migrate.go — the migration of one store directory (task 3465, design
@@ -76,12 +77,18 @@ const (
 	DefaultMemoryBytes int64 = 1 << 30
 	// MinMemoryBytes is the smallest budget accepted.
 	MinMemoryBytes int64 = 64 << 20
+	// replayHeadroomBytes is the part of the staged store's memory budget
+	// kept, besides its page cache and WAL buffer, for the tail replay's
+	// transactions and the store's RAM metadata, which share the budget's
+	// remainder (paged.Options.MemoryBudgetBytes, D17a).
+	replayHeadroomBytes int64 = 16 << 20
 )
 
 // Errors of the migration.
 var (
 	// ErrBudget reports a memory budget too small for the migration: a sort
-	// buffer or a single record does not fit.
+	// buffer or a single record does not fit, or the staged store's page
+	// cache, WAL buffer and replay headroom do not.
 	ErrBudget = errors.New("migrate: memory budget exhausted")
 	// ErrSourceInvalid reports source content the migration cannot carry over
 	// faithfully: a record the snapshot decoder skips, a duplicate node id,
@@ -184,6 +191,10 @@ func Migrate[N comparable, W any](ctx context.Context, cfg Config[N, W]) (rep *R
 	}
 	if cfg.MemoryBytes < MinMemoryBytes {
 		return nil, fmt.Errorf("%w: memory budget %d below %d", ErrInvalidConfig, cfg.MemoryBytes, MinMemoryBytes)
+	}
+	// Refuse a budget the staged store cannot open under before any work.
+	if _, err := stagedPageCache(cfg.MemoryBytes); err != nil {
+		return nil, err
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.New(slog.DiscardHandler)
@@ -588,11 +599,31 @@ func build[N comparable, W any](ctx context.Context, cfg *Config[N, W], g *gate[
 	return nil
 }
 
+// stagedPageCache returns the page cache of the staged store opened under the
+// memory budget memory: at most half of it, and small enough that the budget
+// also holds the WAL buffer (wal.DefaultBufferBytes, the one fixed
+// reservation at open) and [replayHeadroomBytes], so that
+// paged.Options.Validate accepts the budget and the replay has room. It
+// fails with an error wrapping [ErrBudget] when that leaves less than
+// paged.MinPageCacheBytes.
+func stagedPageCache(memory int64) (int64, error) {
+	pageCache := min(memory/2, memory-wal.DefaultBufferBytes-replayHeadroomBytes)
+	pageCache = pageCache / pagefile.PageSize * pagefile.PageSize
+	if pageCache < paged.MinPageCacheBytes {
+		return 0, fmt.Errorf("%w: memory budget %d bytes cannot hold the staged store's page cache (at least %d bytes), WAL buffer (%d bytes) and replay headroom (%d bytes)",
+			ErrBudget, memory, paged.MinPageCacheBytes, wal.DefaultBufferBytes, replayHeadroomBytes)
+	}
+	return pageCache, nil
+}
+
 // replay runs step 6 on the built store in staging.
 func replay[N comparable, W any](ctx context.Context, cfg *Config[N, W], g *gate[N, W], staging string, weight pagefile.WeightEncoding) (err error) {
-	pageCache := max(cfg.MemoryBytes/2/pagefile.PageSize*pagefile.PageSize, paged.MinPageCacheBytes)
+	pageCache, err := stagedPageCache(cfg.MemoryBytes)
+	if err != nil {
+		return err
+	}
 	c, err := paged.Assemble(ctx, staging, &paged.Options{
-		PageCacheBytes: pageCache, MemoryBudgetBytes: max(cfg.MemoryBytes, pageCache+pagefile.PageSize),
+		PageCacheBytes: pageCache, MemoryBudgetBytes: cfg.MemoryBytes, WALBufferBytes: wal.DefaultBufferBytes,
 		Weight: &weight, Label: "migrate",
 	})
 	if err != nil {

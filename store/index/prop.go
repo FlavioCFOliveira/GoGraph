@@ -30,6 +30,10 @@ type PropIndex struct {
 	// populating is set while the index is being built (schema state
 	// POPULATING, populate.go): writers maintain it, readers do not use it.
 	populating atomic.Bool
+	// onlineTS is the commit timestamp of the transaction that made the
+	// index ONLINE ([Indexes.MarkOnline]); 0 for an index registered online
+	// (complete for every snapshot). Stored before populating is cleared.
+	onlineTS atomic.Uint64
 }
 
 // Def returns the index definition.

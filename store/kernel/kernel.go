@@ -6,6 +6,7 @@ import (
 	"sync"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
+	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/store/index"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
@@ -234,14 +235,19 @@ func (k *Kernel) IndexSeekCursor() *IndexSeekCursor {
 
 // FindIndex returns the registered property index of entity kind e scoped to
 // token (a label for nodes, a relationship type for relationships) on
-// property key propKey, and true; false when none is registered or the one
-// registered is still populating (index.PropIndex.Populating). It reads the
-// registry's immutable snapshot and allocates nothing.
-func (k *Kernel) FindIndex(e index.Entity, token, propKey uint32) (*index.PropIndex, bool) {
+// property key propKey that a reader at snapshot snap may seek, and true;
+// false when none is registered, when the one registered is still populating
+// (index.PropIndex.Populating), or when its ONLINE commit is newer than
+// snap.StartTS (index.PropIndex.UsableAt). It reads the registry's immutable
+// snapshot and allocates nothing.
+func (k *Kernel) FindIndex(snap mvcc.Snapshot, e index.Entity, token, propKey uint32) (*index.PropIndex, bool) {
 	for _, p := range k.idx.Indexed(e, token) {
 		// A populating index (being built, store/index populate.go) may lack
-		// entries of versions a snapshot sees: no reader seeks it.
-		if p.Def().PropKey == propKey && !p.Populating() {
+		// entries of versions a snapshot sees; so may an ONLINE index for a
+		// snapshot older than its ONLINE commit, because the build's
+		// catch-up inserts only the newest committed value of each entity
+		// (task 3444, sprint DECISION 554). Neither is sought.
+		if p.Def().PropKey == propKey && p.UsableAt(snap.StartTS) {
 			return p, true
 		}
 	}

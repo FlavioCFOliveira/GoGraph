@@ -52,8 +52,13 @@ import (
 //     it). This covers every write committed after S that step 3 did not
 //     reach; PostgreSQL CREATE INDEX CONCURRENTLY's validation scan is the
 //     prior art (insight only).
-//  6. DDL transaction: the definition becomes ONLINE; once it commits the
-//     populating mark is cleared and readers use the index.
+//  6. DDL transaction: the definition becomes ONLINE at commit ts O; once it
+//     commits the populating mark is cleared and O is recorded
+//     (index.Indexes.MarkOnline). Only readers whose snapshot starts at or
+//     after O use the index (store/kernel FindIndex): step 5 inserted only the
+//     newest committed value, so a version committed during the build and
+//     superseded before O may have no entry, yet an older snapshot can see
+//     it.
 //
 // The correctness of the result never depends on step 2: an index already
 // registered — a populating index registered again at open after a crash

@@ -291,7 +291,7 @@ func (p *StorePattern[N, W]) seek(ctx context.Context, sps []storePred) error {
 			if lab.kind != predLabel {
 				continue
 			}
-			idx, ok := p.k.FindIndex(index.EntityNode, lab.token, sp.token)
+			idx, ok := p.k.FindIndex(p.snap, index.EntityNode, lab.token, sp.token)
 			if !ok {
 				continue
 			}
