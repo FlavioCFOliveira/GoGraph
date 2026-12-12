@@ -13900,6 +13900,21 @@ func buildOperatorRec(
 			}
 		}
 
+		// The paged engine (task 3454) expands through relationship-traversal
+		// cursors over the whole type set, with its state charged to the
+		// statement's memory account; no CSR pair or position table is built.
+		if ps := pagedOf(g); ps != nil {
+			return exec.NewPagedVarLengthExpand(child, ps, &exec.PagedVarLengthConfig{
+				Types:            p.RelTypes,
+				ExcludedRelCols:  excludedCols,
+				InputCol:         fromCol,
+				MinHops:          minHops,
+				MaxHops:          maxHops,
+				Direction:        dir,
+				PruneToEndpoints: bopts != nil && bopts.pruneVLE[p],
+			}), nil
+		}
+
 		cfg := exec.VarLengthConfig{
 			Direction:       dir,
 			EdgeType:        edgeType,
@@ -28564,6 +28579,28 @@ func buildShortestPathWithPred(
 	maxHops := p.MaxDepth
 	if maxHops == math.MaxInt {
 		maxHops = 0
+	}
+
+	// The paged engine (task 3454) searches through relationship-traversal
+	// cursors, its predecessor and frontier state charged to the statement's
+	// memory account.
+	if ps := pagedOf(g); ps != nil {
+		if p.All {
+			op := exec.NewPagedAllShortestPaths(child, ps, p.RelTypes, dir, srcCol, dstCol).
+				WithHopBounds(p.MinDepth, maxHops).
+				WithOptional(p.Optional)
+			if pathPred != nil {
+				op = op.WithPathPredicate(pathPred).WithElementPredicates(nodePred, relPred, restPred)
+			}
+			return op, nil
+		}
+		op := exec.NewPagedShortestPath(child, ps, p.RelTypes, dir, srcCol, dstCol).
+			WithHopBounds(p.MinDepth, maxHops).
+			WithOptional(p.Optional)
+		if pathPred != nil {
+			op = op.WithPathPredicate(pathPred).WithElementPredicates(nodePred, relPred, restPred)
+		}
+		return op, nil
 	}
 
 	if p.All {

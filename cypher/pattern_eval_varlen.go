@@ -77,6 +77,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
+	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 )
 
 // varLenCtxStride is how many charged slots pass between two cancellation
@@ -108,6 +109,12 @@ type varLenSearch struct {
 	// zero.
 	late          bool
 	remainingLate []bool
+
+	// paged is the view's paged-engine seam, nil on the old engine; mem is then
+	// the search's statement memory account (task 3454,
+	// pattern_eval_varlen_paged.go).
+	paged exec.PagedSource
+	mem   memtrack.Local
 }
 
 // accepts reports whether the hop may end on id. It is a function of the node
@@ -292,6 +299,9 @@ func (pe *patternEvaluator) matchVarLen(ctx context.Context, srcID graph.NodeID,
 		return pe.matchSteps(ctx, end, remaining, row, next)
 	}
 	vs := varLenSearch{s: s, remaining: remaining, row: row, minDepth: minDepth, maxDepth: maxDepth, dir: hopDirection(s.rel), start: srcID}
+	if vs.paged = pe.bindVarLenMemory(ctx, &vs.mem); vs.paged != nil {
+		defer vs.mem.Close()
+	}
 	target, bound, ok := pe.boundEndID(s.node, row)
 	if bound && !ok {
 		return false, nil
@@ -332,13 +342,13 @@ func (pe *patternEvaluator) varLenExists(ctx context.Context, vs *varLenSearch, 
 	if depth >= vs.maxDepth {
 		return false, nil
 	}
-	cands, err := pe.varLenCandidates(ctx, cur, vs.s, vs.dir, used, pe.frameBuffer())
+	cands, err := pe.hopCandidates(ctx, &vs.mem, cur, vs.s, vs.dir, used, pe.frameBuffer())
 	pe.varLenBufs[pe.varLenFrame] = cands
 	if err != nil {
 		return false, err
 	}
 	pe.varLenFrame++
-	defer func() { pe.varLenFrame-- }()
+	defer pe.leaveVarLenFrame(&vs.mem, len(cands))
 	for _, c := range cands {
 		found, err := pe.varLenExists(ctx, vs, c.traversalDst(), depth+1, pushRel(used, c.instance()))
 		if err != nil || found {
@@ -357,6 +367,9 @@ func (pe *patternEvaluator) varLenExists(ctx context.Context, vs *varLenSearch, 
 // from → … → u followed by u → from is a simple cycle, which repeats no
 // relationship, and its length d + 1 ≥ 1 ≥ min.
 func (pe *patternEvaluator) varLenReach(ctx context.Context, vs *varLenSearch, from graph.NodeID, cycle bool) (bool, error) {
+	if vs.paged != nil {
+		return pe.pagedVarLenReach(ctx, vs, from, cycle)
+	}
 	frontier := []patBFSNode{{id: from, depth: 0}}
 	visited := map[graph.NodeID]struct{}{from: {}}
 	mapper := pe.g.AdjList().Mapper()
@@ -435,7 +448,7 @@ func (pe *patternEvaluator) enumerateVarLen(ctx context.Context, srcID graph.Nod
 		}
 		out := cloneRow(row)
 		if s.node != nil && s.node.Variable != nil {
-			out.Set(*s.node.Variable, nodeValueForID(pe.g, end))
+			out.Set(*s.node.Variable, pe.varLenNodeValue(end))
 		}
 		if late {
 			// The maps read the end node the walk has just found (the list itself
@@ -453,6 +466,9 @@ func (pe *patternEvaluator) enumerateVarLen(ctx context.Context, srcID graph.Nod
 	}
 	vs := varLenSearch{s: s, remaining: remaining, row: row, minDepth: minDepth, maxDepth: maxDepth, dir: hopDirection(s.rel), start: srcID,
 		late: late, remainingLate: remainingLate}
+	if vs.paged = pe.bindVarLenMemory(ctx, &vs.mem); vs.paged != nil {
+		defer vs.mem.Close()
+	}
 	return pe.varLenEnum(ctx, &vs, s, srcID, 0, ensureRelPath(used), nil, cb)
 }
 
@@ -469,12 +485,12 @@ func (pe *patternEvaluator) varLenEnum(ctx context.Context, vs *varLenSearch, s 
 	if depth >= vs.minDepth && vs.accepts(pe, cur) {
 		next := cloneRow(vs.row)
 		if n := vs.s.node; n != nil && n.Variable != nil {
-			next.Set(*n.Variable, nodeValueForID(pe.g, cur))
+			next.Set(*n.Variable, pe.varLenNodeValue(cur))
 		}
 		if r := vs.s.rel; r.Variable != nil {
 			rels := make(expr.ListValue, len(hops))
 			for i, h := range hops {
-				rels[i] = relValueFromHop(pe.g, h, r)
+				rels[i] = pe.varLenRelValue(h, r)
 			}
 			next.Set(*r.Variable, rels)
 		}
@@ -494,13 +510,13 @@ func (pe *patternEvaluator) varLenEnum(ctx context.Context, vs *varLenSearch, s 
 	if depth >= vs.maxDepth {
 		return nil
 	}
-	cands, err := pe.varLenCandidates(ctx, cur, vs.s, vs.dir, used, pe.frameBuffer())
+	cands, err := pe.hopCandidates(ctx, &vs.mem, cur, vs.s, vs.dir, used, pe.frameBuffer())
 	pe.varLenBufs[pe.varLenFrame] = cands
 	if err != nil {
 		return err
 	}
 	pe.varLenFrame++
-	defer func() { pe.varLenFrame-- }()
+	defer pe.leaveVarLenFrame(&vs.mem, len(cands))
 	for _, c := range cands {
 		if err := pe.varLenEnum(ctx, vs, s, c.traversalDst(), depth+1, pushRel(used, c.instance()), append(hops, c), cb); err != nil {
 			return err
@@ -522,8 +538,9 @@ func (pe *patternEvaluator) lateVarLenQualifies(ctx context.Context, s step, cur
 	}
 	if rs.props != nil {
 		for _, h := range hops {
-			if !pe.slotPropsMatch(h.srcID, h.dstID, h.srcKey, h.dstKey, h.handle, rs.props) {
-				return false, nil
+			ok, err := pe.varLenPropsMatch(ctx, h, rs.props)
+			if err != nil || !ok {
+				return false, err
 			}
 		}
 	}
@@ -556,12 +573,16 @@ func (pe *patternEvaluator) walkBoundRelList(ctx context.Context, srcID graph.No
 	dir := hopDirection(s.rel)
 	cur := srcID
 	used = ensureRelPath(used)
+	var mem memtrack.Local
+	if pe.bindVarLenMemory(ctx, &mem) != nil {
+		defer mem.Close()
+	}
 	for _, item := range list {
 		rv, ok := item.(expr.RelationshipValue)
 		if !ok {
 			return 0, used, false, nil
 		}
-		cands, err := pe.varLenCandidates(ctx, cur, s, dir, used, pe.frameBuffer())
+		cands, err := pe.hopCandidates(ctx, &mem, cur, s, dir, used, pe.frameBuffer())
 		pe.varLenBufs[pe.varLenFrame] = cands
 		if err != nil {
 			return 0, used, false, err
@@ -575,6 +596,7 @@ func (pe *patternEvaluator) walkBoundRelList(ctx context.Context, srcID graph.No
 				break
 			}
 		}
+		pe.releaseVarLenCandidates(&mem, len(cands))
 		if !matched {
 			return 0, used, false, nil
 		}
