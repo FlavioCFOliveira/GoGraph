@@ -1494,7 +1494,7 @@ func TestStreamComponents_FlippedByteIsCorrupted(t *testing.T) {
 						if !errors.Is(openErr, ErrCorrupted) {
 							t.Fatalf("byte %d: open error %v does not wrap ErrCorrupted", i, openErr)
 						}
-						if comp != CSRFile && !strings.Contains(openErr.Error(), "crc32c=") {
+						if !strings.Contains(openErr.Error(), "crc32c=") {
 							t.Fatalf("byte %d: open error %v does not report the checksum mismatch", i, openErr)
 						}
 					case readErr == nil:
@@ -1510,6 +1510,53 @@ func TestStreamComponents_FlippedByteIsCorrupted(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestStreamComponents_CSROpenFailureReportsChecksumFirst is the regression
+// test of rmp #3500 NOTE 5084 (coordinator decision: option b). A byte flipped
+// in the csr.bin header region fails the open, and that failure must report
+// the checksum mismatch first, as every Read failure does. With a manifest
+// rewritten to match the damaged bytes, the same open fails on the decode
+// error alone.
+func TestStreamComponents_CSROpenFailureReportsChecksumFirst(t *testing.T) {
+	t.Parallel()
+	base := scLoadDir(t, scGraphFixture(t))
+	orig := base.get(filepath.Join(scDir, CSRFile))
+	nE := binary.LittleEndian.Uint64(orig[8:16])
+	cases := []struct {
+		name string
+		off  int
+		want string
+	}{
+		{"vertex count", 7, "implausible vertex/edge count"},
+		{"edge count", 15, "implausible vertex/edge count"},
+		{"weight width", 17, "unknown CSR weight width"},
+		{"handle-block flag", len(orig) - 1 - 8*int(nE), "bad handle-block flag"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			for _, consistent := range []bool{false, true} {
+				m := base.clone()
+				b := slices.Clone(orig)
+				b[tc.off] ^= 0x5A
+				scSetComponent(t, m, CSRFile, b, consistent)
+				_, err := scOpen(t, m).CSR()
+				if !errors.Is(err, ErrCorrupted) || !errors.Is(err, ErrCSRCorrupted) || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("consistent=%v: open error %v, want ErrCorrupted and ErrCSRCorrupted naming %q", consistent, err, tc.want)
+				}
+				if got := strings.Contains(err.Error(), "crc32c="); got == consistent {
+					t.Fatalf("consistent=%v: checksum mismatch reported = %v: %v", consistent, got, err)
+				}
+				if !consistent && strings.Index(err.Error(), "crc32c=") > strings.Index(err.Error(), tc.want) {
+					t.Fatalf("checksum mismatch not reported first: %v", err)
+				}
+				if n := m.open.Load(); n != 0 {
+					t.Fatalf("%d file handles left open", n)
+				}
+			}
+		})
 	}
 }
 

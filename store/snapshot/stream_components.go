@@ -375,7 +375,9 @@ func (s *streamSource) CSR() (snapstream.CSRReader, error) {
 }
 
 // openCSRStream opens csr.bin, validates its header and layout against the
-// file's real size, and positions one cursor per column.
+// file's real size, and positions one cursor per column. A decode failure found
+// here is reported through [csrOpenVerdict], so a checksum mismatch is reported
+// first, as the readers' later failures report it.
 func openCSRStream(fsys fileSystem, path string, e *FileEntry) (*csrStream, error) {
 	r := &csrStream{want: e.CRC32C}
 	ok := false
@@ -384,9 +386,9 @@ func openCSRStream(fsys fileSystem, path string, e *FileEntry) (*csrStream, erro
 			_ = closeAll(r.files) // best-effort: failed open, its error preserved
 		}
 	}()
+	fail := func(decodeErr error) error { return csrOpenVerdict(fsys, path, e.CRC32C, decodeErr) }
 	corrupt := func(format string, args ...any) error {
-		metrics.IncCounter("store.snapshot.StreamComponent.errors", 1)
-		return fmt.Errorf("%w: %w: %s", ErrCorrupted, ErrCSRCorrupted, fmt.Sprintf(format, args...))
+		return fail(fmt.Errorf("%w: %s", ErrCSRCorrupted, fmt.Sprintf(format, args...)))
 	}
 
 	f, err := openComponentAt(fsys, path, 0)
@@ -429,13 +431,16 @@ func openCSRStream(fsys fileSystem, path string, e *FileEntry) (*csrStream, erro
 	case hasW && wsize == weightSizeCodec:
 		ol, err := codecWeightsOffsetsLen(nE, byteBudget)
 		if err != nil {
-			return nil, fmt.Errorf("%w: %w", ErrCorrupted, err)
+			return nil, fail(err)
 		}
 		offLen = uint64(ol) //nolint:gosec // G115: non-negative int
 		if edgeEnd+offLen > uint64(bound) {
 			return nil, corrupt("codec weight offsets end %d past file size %d", edgeEnd+offLen, bound)
 		}
 		total, err := readUint64At(fsys, path, int64(edgeEnd+offLen-8)) //nolint:gosec // G115: < bound
+		if errors.Is(err, ErrCSRCorrupted) {
+			return nil, fail(err)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -448,7 +453,7 @@ func openCSRStream(fsys fileSystem, path string, e *FileEntry) (*csrStream, erro
 	case hasW:
 		wl, err := weightsByteLen(wsize, nE, bound, byteBudget)
 		if err != nil {
-			return nil, fmt.Errorf("%w: %w", ErrCorrupted, err)
+			return nil, fail(err)
 		}
 		weightsEnd = edgeEnd + uint64(wl) //nolint:gosec // G115: non-negative int
 		r.wsize = uint64(wsize)
@@ -524,6 +529,8 @@ func (r *csrStream) cursorAt(fsys fileSystem, path string, off uint64, length, h
 }
 
 // readUint64At reads the little-endian uint64 at offset off of the component.
+// A short read is a decode failure and wraps [ErrCSRCorrupted] alone; the
+// caller reports it through [csrOpenVerdict].
 func readUint64At(fsys fileSystem, path string, off int64) (uint64, error) {
 	f, err := openComponentAt(fsys, path, off)
 	if err != nil {
@@ -533,9 +540,30 @@ func readUint64At(fsys fileSystem, path string, off int64) (uint64, error) {
 	defer func() { _ = f.Close() }()
 	var b [8]byte
 	if _, err := io.ReadFull(f, b[:]); err != nil {
-		return 0, fmt.Errorf("%w: %w: %w", ErrCorrupted, ErrCSRCorrupted, unexpected(err))
+		return 0, fmt.Errorf("%w: %w", ErrCSRCorrupted, unexpected(err))
 	}
 	return binary.LittleEndian.Uint64(b[:]), nil
+}
+
+// csrOpenVerdict is the outcome of a decode failure found while opening
+// csr.bin. The open has read only the header and a few positioned words, so the
+// component's CRC32C is not known yet: on this failure path only, the whole
+// file is read once through the checksum, and the result goes through
+// [streamVerdict], so a mismatch is reported first, as every later failure of
+// the CSR reader and every failure of the single-cursor readers reports it. If
+// the file cannot be read to its end, the decode error is reported alone.
+func csrOpenVerdict(fsys fileSystem, path string, want uint32, decodeErr error) error {
+	f, err := fsys.OpenComponent(path)
+	if err == nil {
+		h := crc32.New(castagnoli)
+		_, err = io.Copy(h, f)
+		_ = f.Close() // best-effort: read-only handle, the verdict below is the error
+		if err == nil {
+			return streamVerdict(CSRFile, h.Sum32(), want, decodeErr, nil)
+		}
+	}
+	metrics.IncCounter("store.snapshot.StreamComponent.errors", 1)
+	return fmt.Errorf("%w: %w", ErrCorrupted, decodeErr)
 }
 
 func (r *csrStream) Info() snapstream.CSRInfo { return r.info }
