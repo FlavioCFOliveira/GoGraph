@@ -234,11 +234,14 @@ func (k *Kernel) IndexSeekCursor() *IndexSeekCursor {
 
 // FindIndex returns the registered property index of entity kind e scoped to
 // token (a label for nodes, a relationship type for relationships) on
-// property key propKey, and true; false when none is registered. It reads the
+// property key propKey, and true; false when none is registered or the one
+// registered is still populating (index.PropIndex.Populating). It reads the
 // registry's immutable snapshot and allocates nothing.
 func (k *Kernel) FindIndex(e index.Entity, token, propKey uint32) (*index.PropIndex, bool) {
 	for _, p := range k.idx.Indexed(e, token) {
-		if p.Def().PropKey == propKey {
+		// A populating index (being built, store/index populate.go) may lack
+		// entries of versions a snapshot sees: no reader seeks it.
+		if p.Def().PropKey == propKey && !p.Populating() {
 			return p, true
 		}
 	}

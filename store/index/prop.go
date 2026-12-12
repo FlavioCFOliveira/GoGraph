@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"sync/atomic"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
@@ -26,6 +27,9 @@ type PropIndex struct {
 	x    *Indexes
 	tree *btree.Tree
 	def  PropDef
+	// populating is set while the index is being built (schema state
+	// POPULATING, populate.go): writers maintain it, readers do not use it.
+	populating atomic.Bool
 }
 
 // Def returns the index definition.

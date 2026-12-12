@@ -235,6 +235,12 @@ func (x *Indexes) RelTypes() *TokenIndex { return &x.types }
 // again returns the registered index when the definition is the same, and an
 // error wrapping ErrInvalidConfig otherwise.
 func (x *Indexes) Register(ctx context.Context, def PropDef) (*PropIndex, error) {
+	return x.register(ctx, def, false)
+}
+
+// register is [Indexes.Register]; a newly registered index starts populating
+// (populate.go) when populating is set.
+func (x *Indexes) register(ctx context.Context, def PropDef, populating bool) (*PropIndex, error) {
 	if !def.Entity.valid() || def.TreeID < btree.FirstUserTree || def.TreeID >= btree.MaxTrees {
 		return nil, fmt.Errorf("%w: property index %+v", ErrInvalidConfig, def)
 	}
@@ -255,6 +261,7 @@ func (x *Indexes) Register(ctx context.Context, def PropDef) (*PropIndex, error)
 		return p, nil
 	}
 	p := &PropIndex{x: x, tree: t, def: def}
+	p.populating.Store(populating)
 	next := old.clone()
 	next.byTree[def.TreeID] = p
 	m := next.byToken[def.Entity-1]

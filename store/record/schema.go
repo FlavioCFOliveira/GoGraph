@@ -491,6 +491,12 @@ func (s *SchemaStore) write(ctx context.Context, w *SchemaWrite, id uint32, chan
 		return err
 	}
 	defer s.release()
+	return s.writeLocked(ctx, w, id, change)
+}
+
+// writeLocked is the body of [SchemaStore.write]; the caller holds the
+// store's write semaphore and has checked w and id.
+func (s *SchemaStore) writeLocked(ctx context.Context, w *SchemaWrite, id uint32, change func(head *SchemaVersion, found bool) (schemaChange, error)) error {
 	sc := s.scratch()
 	defer s.bufs.Put(sc)
 	txid := w.Tx.TxID()
