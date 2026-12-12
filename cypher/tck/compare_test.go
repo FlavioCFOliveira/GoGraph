@@ -133,6 +133,9 @@ func (w *world) whenExecutingQuery(ctx context.Context, query *godog.DocString) 
 			w.result = nil
 		}
 	}()
+	if w.openErr != nil {
+		return w.openErr
+	}
 	// Cancel any previously issued query context so stale goroutines stop.
 	if w.queryCancel != nil {
 		w.queryCancel()

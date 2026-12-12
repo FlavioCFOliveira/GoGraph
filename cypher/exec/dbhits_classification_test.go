@@ -93,6 +93,13 @@ var dbHitsCensus = map[string]struct {
 	"ParallelCountScan":     {classMeasured, "as ParallelScanProject; its worker already accumulates the morsel lengths for the count itself, and publishes the same figure once per morsel (rmp #2762)"},
 	"ShortestPath":          {classMeasured, "reports the adjacency slots every one of its five searches read — the two-sided BFS above all, which is the common path and was uncounted; charged one add per adjacency RUN, whose length is the scan loop's own bound, never per slot (rmp #2763)"},
 	"AllShortestPaths":      {classMeasured, "as ShortestPath, over its four searches; its BFS is level-synchronous rather than two-sided, and its rows mis-estimate the walk in both directions (rmp #2763)"},
+	// The paged engine's operators (sprint 382; census entries added by rmp #3483).
+	"PagedExpand":           {classMeasured, "reports the relationship records its traversal cursor read, kept and rejected alike (op.slots)"},
+	"PagedVarLengthExpand":  {classMeasured, "reports the relationships its traversal read over its life (op.t.reads)"},
+	"PagedShortestPath":     {classMeasured, "reports the relationships its searches read (op.s.t.reads)"},
+	"PagedAllShortestPaths": {classMeasured, "as PagedShortestPath (op.s.t.reads)"},
+	"PagedNodeScan":         {classMeasured, "reports one record read per emitted row (op.rows); the candidates the label-conjunction form reads and discards are not counted"},
+	"PagedNodeCount":        {classMeasured, "reports one count-store read, plus the nodes a declined count scanned (op.hits)"},
 	"AllNodesCountScan": {classMeasured, "PATH-AWARE: one db-hit when the O(1) live-node counter answers — the per-read " +
 		"charge Neo4j 5.26.0 makes for NodeCountFromCountStore (DelegatingQueryContext.scala:596 singleDbHit), adopted " +
 		"as user decision D4 (rmp #2789; it was a measured 0 before) — and one per node id consumed when the counter " +

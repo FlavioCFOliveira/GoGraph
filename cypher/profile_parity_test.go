@@ -69,6 +69,9 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/store"
+	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -159,7 +162,56 @@ func profileCorpusArms(t *testing.T, g *lpg.Graph[string, float64]) []profileCor
 		{"schema-indexes", profileSchemaIndexArm(t)},
 		{"cyclic-intersect", NewEngineWithOptions(g, EngineOptions{EnableCyclicIntersect: true})},
 		{"parallel", NewEngineWithOptions(g, EngineOptions{ParallelScanThreshold: 10})},
+		{"paged", profilePagedArm(t)},
 	}
+}
+
+// profilePagedArm is an engine over a paged store (sprint 382) holding the
+// corpus graph — the same nodes, labels, properties and K relationships as
+// [profileCorpusGraph], written through Cypher — and the indexed arm's
+// indexes, so the corpus reaches the paged engine's operators (PagedNodeScan,
+// PagedExpand, ...) and the parity gates hold on that engine too (rmp #3483).
+// The store closes at cleanup.
+func profilePagedArm(t *testing.T) *Engine {
+	t.Helper()
+	o, err := store.OpenPaged(t.TempDir()+"/db",
+		store.Options[string, float64]{Codec: txn.NewStringCodec()}, &paged.Options{NoSync: true})
+	if err != nil {
+		t.Fatalf("open paged store: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := o.CloseCtx(context.Background()); err != nil {
+			t.Errorf("close paged store: %v", err)
+		}
+	})
+	eng := NewEngineWithOpened(o)
+	n := profileCorpusNodes
+	for _, q := range []string{
+		fmt.Sprintf("UNWIND range(0, %d) AS i CREATE (:P {i: i, age: i %% 40, name: 'nm' + toString(i), "+
+			"score: toFloat(i) / 3.0, big: 100000 + i, bt: i})", n-1),
+		"MATCH (p:P) WHERE p.i % 3 = 0 SET p:Q",
+		fmt.Sprintf("MATCH (a:P) UNWIND [1, 2, 3] AS d MATCH (b:P {i: (a.i + d * 7) %% %d}) "+
+			"CREATE (a)-[:K]->(b)", n),
+		"MATCH (p:P) REMOVE p.i",
+		"CREATE INDEX FOR (p:P) ON (p.name)",
+		"CREATE INDEX FOR (p:P) ON (p.age)",
+		"CREATE INDEX FOR (p:P) ON (p.score)",
+		"CREATE INDEX idx_bt FOR (p:P) ON (p.bt) OPTIONS {indexType: 'btree'}",
+	} {
+		res, err := eng.RunInTxAny(context.Background(), q, nil)
+		if err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+		for res.Next() {
+		}
+		if rerr := res.Err(); rerr != nil {
+			t.Fatalf("%s: %v", q, rerr)
+		}
+		if cerr := res.Close(); cerr != nil {
+			t.Fatalf("%s close: %v", q, cerr)
+		}
+	}
+	return eng
 }
 
 // profileSchemaIndexArm is an engine over its own graph, written through Cypher

@@ -110,11 +110,13 @@ type varLenSearch struct {
 	late          bool
 	remainingLate []bool
 
-	// paged is the view's paged-engine seam, nil on the old engine; mem is then
-	// the search's statement memory account (task 3454,
-	// pattern_eval_varlen_paged.go).
-	paged exec.PagedSource
-	mem   memtrack.Local
+	// The paged engine's seam and the search's statement memory account (task
+	// 3454, pattern_eval_varlen_paged.go) are passed beside the search, never
+	// held by it: both leak to the heap (an interface seam, and an account that
+	// Bind points at the statement tracker), and Go's escape analysis does not
+	// tell fields apart, so a search holding either drags its steps and its row
+	// along — the pattern matcher's step slice then allocated on every
+	// evaluation, on the old engine too (rmp #3341 gate, found by rmp #3483).
 }
 
 // accepts reports whether the hop may end on id. It is a function of the node
@@ -299,8 +301,10 @@ func (pe *patternEvaluator) matchVarLen(ctx context.Context, srcID graph.NodeID,
 		return pe.matchSteps(ctx, end, remaining, row, next)
 	}
 	vs := varLenSearch{s: s, remaining: remaining, row: row, minDepth: minDepth, maxDepth: maxDepth, dir: hopDirection(s.rel), start: srcID}
-	if vs.paged = pe.bindVarLenMemory(ctx, &vs.mem); vs.paged != nil {
-		defer vs.mem.Close()
+	var mem memtrack.Local
+	ps := pe.bindVarLenMemory(ctx, &mem)
+	if ps != nil {
+		defer mem.Close()
 	}
 	target, bound, ok := pe.boundEndID(s.node, row)
 	if bound && !ok {
@@ -322,18 +326,18 @@ func (pe *patternEvaluator) matchVarLen(ctx context.Context, srcID graph.NodeID,
 			// an undirected one is not (a — b — a crosses one relationship twice).
 			cycle := minDepth == 1 && vs.accepts(pe, from)
 			directed := vs.dir == ast.RelDirectionOutgoing || vs.dir == ast.RelDirectionIncoming
-			found, err := pe.varLenReach(ctx, &vs, from, cycle && directed)
+			found, err := pe.varLenReach(ctx, &vs, ps, &mem, from, cycle && directed)
 			if err != nil || found || !cycle || directed {
 				return found, err
 			}
 			vs.onlyStart = true
 		}
 	}
-	return pe.varLenExists(ctx, &vs, from, 0, ensureRelPath(used))
+	return pe.varLenExists(ctx, &vs, &mem, from, 0, ensureRelPath(used))
 }
 
 // varLenExists is the exact existential search from cur at depth hops.
-func (pe *patternEvaluator) varLenExists(ctx context.Context, vs *varLenSearch, cur graph.NodeID, depth int64, used relPath) (bool, error) {
+func (pe *patternEvaluator) varLenExists(ctx context.Context, vs *varLenSearch, mem *memtrack.Local, cur graph.NodeID, depth int64, used relPath) (bool, error) {
 	if depth >= vs.minDepth && vs.accepts(pe, cur) {
 		if ok, err := pe.matchSteps(ctx, cur, vs.remaining, vs.row, used); err != nil || ok {
 			return ok, err
@@ -342,15 +346,15 @@ func (pe *patternEvaluator) varLenExists(ctx context.Context, vs *varLenSearch, 
 	if depth >= vs.maxDepth {
 		return false, nil
 	}
-	cands, err := pe.hopCandidates(ctx, &vs.mem, cur, vs.s, vs.dir, used, pe.frameBuffer())
+	cands, err := pe.hopCandidates(ctx, mem, cur, vs.s, vs.dir, used, pe.frameBuffer())
 	pe.varLenBufs[pe.varLenFrame] = cands
 	if err != nil {
 		return false, err
 	}
 	pe.varLenFrame++
-	defer pe.leaveVarLenFrame(&vs.mem, len(cands))
+	defer pe.leaveVarLenFrame(mem, len(cands))
 	for _, c := range cands {
-		found, err := pe.varLenExists(ctx, vs, c.traversalDst(), depth+1, pushRel(used, c.instance()))
+		found, err := pe.varLenExists(ctx, vs, mem, c.traversalDst(), depth+1, pushRel(used, c.instance()))
 		if err != nil || found {
 			return found, err
 		}
@@ -366,9 +370,9 @@ func (pe *patternEvaluator) varLenExists(ctx context.Context, vs *varLenSearch, 
 // depth d < max carries a qualifying relationship back to from: the shortest path
 // from → … → u followed by u → from is a simple cycle, which repeats no
 // relationship, and its length d + 1 ≥ 1 ≥ min.
-func (pe *patternEvaluator) varLenReach(ctx context.Context, vs *varLenSearch, from graph.NodeID, cycle bool) (bool, error) {
-	if vs.paged != nil {
-		return pe.pagedVarLenReach(ctx, vs, from, cycle)
+func (pe *patternEvaluator) varLenReach(ctx context.Context, vs *varLenSearch, ps exec.PagedSource, mem *memtrack.Local, from graph.NodeID, cycle bool) (bool, error) {
+	if ps != nil {
+		return pe.pagedVarLenReach(ctx, vs, ps, mem, from, cycle)
 	}
 	frontier := []patBFSNode{{id: from, depth: 0}}
 	visited := map[graph.NodeID]struct{}{from: {}}
@@ -466,10 +470,11 @@ func (pe *patternEvaluator) enumerateVarLen(ctx context.Context, srcID graph.Nod
 	}
 	vs := varLenSearch{s: s, remaining: remaining, row: row, minDepth: minDepth, maxDepth: maxDepth, dir: hopDirection(s.rel), start: srcID,
 		late: late, remainingLate: remainingLate}
-	if vs.paged = pe.bindVarLenMemory(ctx, &vs.mem); vs.paged != nil {
-		defer vs.mem.Close()
+	var mem memtrack.Local
+	if pe.bindVarLenMemory(ctx, &mem) != nil {
+		defer mem.Close()
 	}
-	return pe.varLenEnum(ctx, &vs, s, srcID, 0, ensureRelPath(used), nil, cb)
+	return pe.varLenEnum(ctx, &vs, &mem, s, srcID, 0, ensureRelPath(used), nil, cb)
 }
 
 // varLenEnum is the exact enumerating search from cur at depth hops; hops is the
@@ -481,7 +486,7 @@ func (pe *patternEvaluator) enumerateVarLen(ctx context.Context, srcID graph.Nod
 // leaks its pattern pointers, and a pointer loaded from *vs leaking would make
 // escape analysis — which does not tell struct fields apart — leak vs.remaining,
 // and with it move every caller's step slice to the heap.
-func (pe *patternEvaluator) varLenEnum(ctx context.Context, vs *varLenSearch, s step, cur graph.NodeID, depth int64, used relPath, hops []candidateHop, cb func(expr.RowContext) error) error {
+func (pe *patternEvaluator) varLenEnum(ctx context.Context, vs *varLenSearch, mem *memtrack.Local, s step, cur graph.NodeID, depth int64, used relPath, hops []candidateHop, cb func(expr.RowContext) error) error {
 	if depth >= vs.minDepth && vs.accepts(pe, cur) {
 		next := cloneRow(vs.row)
 		if n := vs.s.node; n != nil && n.Variable != nil {
@@ -510,15 +515,15 @@ func (pe *patternEvaluator) varLenEnum(ctx context.Context, vs *varLenSearch, s 
 	if depth >= vs.maxDepth {
 		return nil
 	}
-	cands, err := pe.hopCandidates(ctx, &vs.mem, cur, vs.s, vs.dir, used, pe.frameBuffer())
+	cands, err := pe.hopCandidates(ctx, mem, cur, vs.s, vs.dir, used, pe.frameBuffer())
 	pe.varLenBufs[pe.varLenFrame] = cands
 	if err != nil {
 		return err
 	}
 	pe.varLenFrame++
-	defer pe.leaveVarLenFrame(&vs.mem, len(cands))
+	defer pe.leaveVarLenFrame(mem, len(cands))
 	for _, c := range cands {
-		if err := pe.varLenEnum(ctx, vs, s, c.traversalDst(), depth+1, pushRel(used, c.instance()), append(hops, c), cb); err != nil {
+		if err := pe.varLenEnum(ctx, vs, mem, s, c.traversalDst(), depth+1, pushRel(used, c.instance()), append(hops, c), cb); err != nil {
 			return err
 		}
 	}

@@ -20867,6 +20867,21 @@ func buildIRProjection(
 							// reverse pass still carries the relationship's Type
 							// and Properties.
 							edgeType := capturedMeta.edgeType
+							// Paged engine (rmp #3483): the edge cell is the
+							// relationship-record id (D6b); its endpoints, type and
+							// properties come from the record. The old engine's
+							// mapper below resolves nothing there, which left a
+							// bare `RETURN r` without its type and properties, and
+							// a multi-type pattern with the declared first type.
+							if ps := pagedOf(capturedG); ps != nil {
+								if edgeIDVal < 0 {
+									return expr.Null, nil
+								}
+								if capturedCell != nil {
+									return capturedCell.setRel(edgeID, srcID, dstID, edgeType, "", "", true), nil
+								}
+								return pagedRelValue(ps, edgeID, srcID, dstID, edgeType, nil), nil
+							}
 							var edgeProps expr.MapValue
 							storageStart, storageEnd := srcID, dstID
 							// Look up the edge's labels and properties from the

@@ -163,14 +163,13 @@ func (pe *patternEvaluator) pagedVarLenCandidates(ctx context.Context, ps exec.P
 // pattern_eval_varlen.go states. With cycle set (a directed hop), from is also
 // accepted when a node dequeued at depth d < max carries a qualifying
 // relationship back to it.
-func (pe *patternEvaluator) pagedVarLenReach(ctx context.Context, vs *varLenSearch, from graph.NodeID, cycle bool) (bool, error) {
-	ps := vs.paged
+func (pe *patternEvaluator) pagedVarLenReach(ctx context.Context, vs *varLenSearch, ps exec.PagedSource, mem *memtrack.Local, from graph.NodeID, cycle bool) (bool, error) {
 	types, fillable, err := pagedHopTypes(ctx, ps, vs.s.rel)
 	if err != nil {
 		return false, err
 	}
 	charge := func(n int64) error {
-		if err := vs.mem.Grow(n); err != nil {
+		if err := mem.Grow(n); err != nil {
 			return fmt.Errorf("cypher: variable-length pattern memory: %w", err)
 		}
 		return nil

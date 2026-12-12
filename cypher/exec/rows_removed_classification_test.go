@@ -118,6 +118,13 @@ var rowsRemovedCensus = map[string]struct {
 	"ShortestPath":        {classSilentRemoved, "GAP: its search rejects arcs by type and by the path predicate; it counts the slots it READ (rmp #2763) but not the ones it rejected"},
 	"VarLengthExpand":     {classSilentRemoved, "GAP: its bounded BFS rejects arcs by relationship type and by relationship uniqueness while walking; it counts the slots it READ (its traversal budget) but not the ones it rejected"},
 	"AllShortestPaths":    {classSilentRemoved, "GAP: as ShortestPath"},
+	// The paged engine's operators (sprint 382; census entries added by rmp #3483).
+	"PagedExpand":           {classReportsRemoved, "counts the relationships read and then discarded by its cyphermorphism or far-endpoint gates (op.rejected)"},
+	"PagedVarLengthExpand":  {classSilentRemoved, "GAP: as VarLengthExpand; it counts the relationships it READ, not the ones it rejected"},
+	"PagedShortestPath":     {classSilentRemoved, "GAP: as ShortestPath"},
+	"PagedAllShortestPaths": {classSilentRemoved, "GAP: as ShortestPath"},
+	"PagedNodeScan":         {classSilentRemoved, "GAP: the all-nodes and one-label forms emit every node they read; the label-conjunction form discards the driving label's candidates that lack another label, uncounted"},
+	"PagedNodeCount":        {classSilentRemoved, "emits one count row; it filters nothing"},
 
 	// ── SILENT: drives an inner plan measured in its own right ─────────────────
 	"Apply":           {classSilentRemoved, "drives an inner plan whose operators are wrapped and measured separately"},
@@ -240,6 +247,7 @@ func TestRowsRemovedClassification_ReportingSetIsNotEmpty(t *testing.T) {
 	want := map[string]bool{
 		"Filter": true, "ColumnarFilter": true,
 		"Expand": true, "columnarExpand": true, "OptionalExpand": true,
+		"PagedExpand": true,
 	}
 	got := map[string]bool{}
 	for name, ms := range methods {

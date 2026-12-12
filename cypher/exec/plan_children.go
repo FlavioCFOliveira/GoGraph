@@ -92,6 +92,22 @@ func (op *SetAllProperties) PlanChildren() []Operator { return []Operator{op.chi
 // PlanChildren reports the input whose rows name the nodes it labels.
 func (op *SetLabels) PlanChildren() []Operator { return []Operator{op.child} }
 
+// PlanChildren reports the operator whose rows it searches paths from on the
+// paged engine.
+func (op *PagedAllShortestPaths) PlanChildren() []Operator { return []Operator{op.input} }
+
+// PlanChildren reports the operator whose rows it expands from on the paged
+// engine.
+func (op *PagedExpand) PlanChildren() []Operator { return []Operator{op.input} }
+
+// PlanChildren reports the operator whose rows it searches a path from on the
+// paged engine.
+func (op *PagedShortestPath) PlanChildren() []Operator { return []Operator{op.input} }
+
+// PlanChildren reports the operator whose rows it expands from on the paged
+// engine.
+func (op *PagedVarLengthExpand) PlanChildren() []Operator { return []Operator{op.input} }
+
 // PlanChildren reports the input whose rows name the entities it updates.
 func (op *SetProperty) PlanChildren() []Operator { return []Operator{op.child} }
 

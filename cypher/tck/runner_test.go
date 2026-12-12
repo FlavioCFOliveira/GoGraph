@@ -3,6 +3,7 @@ package tck_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"math"
 	"os"
@@ -2334,8 +2335,7 @@ func initScenario(sc *godog.ScenarioContext) {
 		return ctx, err
 	})
 	sc.After(func(ctx context.Context, _ *godog.Scenario, err error) (context.Context, error) {
-		w.release()
-		return ctx, err
+		return ctx, errors.Join(err, w.release())
 	})
 
 	// ── Given steps ──────────────────────────────────────────────────────────
