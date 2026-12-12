@@ -434,6 +434,9 @@ func FuzzDecodeSchemaValue(f *testing.F) {
 	d := SchemaDef{ID: 4, Name: "idx", TypeText: "", Kind: SchemaIndex, Entity: SchemaNodes, SubKind: 2, State: SchemaOnline, TokenID: 1, PropKeyID: 2, TreeID: 16}
 	v, _ := AppendSchemaValue(nil, Header{Stamp: 3, Flags: FlagInUse}, &d, ChainRef{})
 	f.Add(v, uint32(4))
+	bad := append([]byte(nil), v...)
+	bad[48] = 0xFF // first name byte: invalid UTF-8
+	f.Add(bad, uint32(4))
 	f.Fuzz(func(t *testing.T, v []byte, id uint32) {
 		h, body, err := splitSchemaValue(v)
 		mustCorrupt(t, "splitSchemaValue", err)
@@ -444,6 +447,11 @@ func FuzzDecodeSchemaValue(f *testing.F) {
 		mustCorrupt(t, "decodeSchemaBody", err)
 		if err != nil {
 			return
+		}
+		if ref == nil {
+			if err := def.Validate(); err != nil {
+				t.Fatalf("accepted inline definition fails its own Validate: %v", err)
+			}
 		}
 		var again []byte
 		if ref != nil {
@@ -475,6 +483,37 @@ func FuzzUserKeyValues(f *testing.F) {
 			}
 		} else if !errors.Is(err, ErrInvalidUserKey) {
 			t.Fatalf("checkUserTreeKey error %v", err)
+		}
+	})
+}
+
+func FuzzDecodeKeyByIDValue(f *testing.F) {
+	chain := AppendChainRef(nil, ChainRef{Ptr: PagePtr(30 << 16), Total: KeyByIDInlineMaxBytes + 1})
+	f.Add([]byte("key"), uint8(0))
+	f.Add(chain, uint8(btree.FlagValueChain))
+	f.Add(binary.LittleEndian.AppendUint64(append([]byte(nil), chain...), 1<<63|5), uint8(btree.FlagValueChain))
+	f.Add(binary.LittleEndian.AppendUint64(append([]byte(nil), chain...), 5), uint8(btree.FlagValueChain))
+	f.Fuzz(func(t *testing.T, v []byte, flags uint8) {
+		e, err := decodeKeyByIDValue(v, btree.EntryFlags(flags))
+		mustCorrupt(t, "decodeKeyByIDValue", err)
+		if err != nil {
+			return
+		}
+		switch e.form {
+		case keyByIDInline:
+			if len(e.inline) == 0 || len(e.inline) > KeyByIDInlineMaxBytes {
+				t.Fatalf("inline key of %d bytes", len(e.inline))
+			}
+		case keyByIDChain:
+			if e.ref.Total <= KeyByIDInlineMaxBytes || !bytes.Equal(AppendChainRef(nil, e.ref), v) {
+				t.Fatal("accepted chain reference is not canonical")
+			}
+		case keyByIDCursor:
+			if e.txid < 1<<63 || e.txid == ^uint64(0) {
+				t.Fatalf("accepted cursor txid %#x", e.txid)
+			}
+		default:
+			t.Fatalf("form %d", e.form)
 		}
 	})
 }

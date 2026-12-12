@@ -552,6 +552,18 @@ func (s *UserKeyStore) readKeyByID(ctx context.Context, id uint64, sc *ukScratch
 	if err != nil || !found {
 		return keyByIDEntry{}, err
 	}
+	e, err := decodeKeyByIDValue(v, flags)
+	if err == nil && e.form != keyByIDInline {
+		sc.ref = append(sc.ref, v...)
+	}
+	return e, err
+}
+
+// decodeKeyByIDValue decodes and checks a KEY_BY_ID value with entry flags
+// flags (§12.4, §1.4): an inline key, a chain reference, or a purge cursor
+// whose purgeTxID is a transaction id (bit 63 set, [mvcc.TxIDBase]). The
+// inline key aliases v.
+func decodeKeyByIDValue(v []byte, flags btree.EntryFlags) (keyByIDEntry, error) {
 	switch flags {
 	case 0:
 		if len(v) == 0 || len(v) > keyByIDInlineMaxBytes {
@@ -563,7 +575,6 @@ func (s *UserKeyStore) readKeyByID(ctx context.Context, id uint64, sc *ukScratch
 		if err != nil {
 			return keyByIDEntry{}, err
 		}
-		sc.ref = append(sc.ref, v...)
 		switch len(v) {
 		case ChainRefBytes:
 			if ref.Total <= keyByIDInlineMaxBytes {
@@ -572,8 +583,8 @@ func (s *UserKeyStore) readKeyByID(ctx context.Context, id uint64, sc *ukScratch
 			return keyByIDEntry{form: keyByIDChain, ref: ref}, nil
 		case keyByIDCursorBytes:
 			txid := binary.LittleEndian.Uint64(v[ChainRefBytes:])
-			if txid == 0 {
-				return keyByIDEntry{}, corrupt("KEY_BY_ID purge cursor without its transaction")
+			if txid < mvcc.TxIDBase || txid == mvcc.AbortedTS {
+				return keyByIDEntry{}, corrupt("KEY_BY_ID purge cursor without a transaction id")
 			}
 			return keyByIDEntry{form: keyByIDCursor, ref: ref, txid: txid}, nil
 		}

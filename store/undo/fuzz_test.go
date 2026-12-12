@@ -35,6 +35,9 @@ func FuzzDecodeRecord(f *testing.F) {
 	n, _ := checkUpdate(&u)
 	f.Add(encodeUpdate(nil, testTxID, &u, n), uint16(testStream))
 	f.Add(encodeIndexInsert(nil, testTxID, 7, []byte{1}, IndexInsertBytes(1)), uint16(testStream))
+	withID := encodeUpdate(nil, testTxID, &u, n)
+	withID[24] = 1 // user-key UPDATE with a target id: refused
+	f.Add(withID, uint16(testStream))
 	f.Add(encodeIndexBit(nil, testTxID, 7, 3, 1, 2), uint16(testStream))
 	f.Add(encodeChainAlloc(nil, testTxID, 9<<16, 1), uint16(testStream))
 	f.Fuzz(func(t *testing.T, b []byte, stream uint16) {
@@ -52,8 +55,7 @@ func FuzzDecodeRecord(f *testing.F) {
 			t.Fatalf("accepted %v record does not re-encode identically", r.Kind)
 		}
 		if r.Kind == KindUpdate {
-			if _, err := checkUpdate(&Update{Key: r.Key, Image: r.Image, TargetID: r.TargetID, TargetKind: r.TargetKind, Flags: r.Flags}); err != nil &&
-				(r.TargetID == 0 || r.TargetKind != TargetSchema && r.TargetKind != TargetUserKey) {
+			if _, err := checkUpdate(&Update{Key: r.Key, Image: r.Image, TargetID: r.TargetID, TargetKind: r.TargetKind, Flags: r.Flags}); err != nil {
 				t.Fatalf("accepted UPDATE the encoder refuses: %v", err)
 			}
 		}

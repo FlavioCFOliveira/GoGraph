@@ -845,6 +845,9 @@ func (s *SchemaStore) decodeDef(ctx context.Context, id uint32, body []byte) (Sc
 	if uint64(len(text)) != ref.Total || int(nameBytes) > len(text) {
 		return SchemaDef{}, corrupt("schema text chain length differs from its reference")
 	}
+	if !utf8.Valid(text[:nameBytes]) || !utf8.Valid(text[nameBytes:]) {
+		return SchemaDef{}, corrupt("schema text chain is not valid UTF-8")
+	}
 	def.Name = string(text[:nameBytes])
 	def.TypeText = string(text[nameBytes:])
 	return def, nil
@@ -982,7 +985,11 @@ func decodeSchemaBody(id uint32, b []byte) (SchemaDef, *ChainRef, error) {
 			return SchemaDef{}, nil, corrupt("schema body padding not zero")
 		}
 	}
-	d.Name = string(rest[:n])
-	d.TypeText = string(rest[schemaPad8(n) : schemaPad8(n)+t])
+	name, text := rest[:n], rest[schemaPad8(n):schemaPad8(n)+t]
+	if !utf8.Valid(name) || !utf8.Valid(text) {
+		return SchemaDef{}, nil, corrupt("schema body text is not valid UTF-8")
+	}
+	d.Name = string(name)
+	d.TypeText = string(text)
 	return d, nil, nil
 }

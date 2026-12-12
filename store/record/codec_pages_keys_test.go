@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/store/btree"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 )
@@ -346,6 +347,8 @@ func TestSchemaBodyRejections(t *testing.T) {
 		"type text on an index": func(b []byte) []byte { b[18] = 1; return append(b, 'x', 0, 0, 0, 0, 0, 0, 0) },
 		"name length mismatch":  func(b []byte) []byte { b[16] = 9; return b },
 		"name padding":          func(b []byte) []byte { b[len(b)-1] = 1; return b },
+		"name not UTF-8":        func(b []byte) []byte { b[24] = 0xFF; return b },
+		"name truncated rune":   func(b []byte) []byte { b[26] = 0xC3; return b },
 		"chain flag inline sizes": func(b []byte) []byte {
 			b[20] = 1
 			return append(b[:24], AppendChainRef(nil, ChainRef{Ptr: PagePtr(70 << 16), Total: 3})...)
@@ -469,5 +472,43 @@ func TestChainOwnersAndStatsKey(t *testing.T) {
 	}
 	if StatsInlineMaxBytes != 4048 {
 		t.Fatalf("StatsInlineMaxBytes = %d, want 4048 (§12.8)", StatsInlineMaxBytes)
+	}
+}
+
+// TestKeyByIDValueDecode pins the three KEY_BY_ID value forms of §12.4 and
+// the coordinator's strictness decision on NOTE 5054: a purge cursor's
+// purgeTxID must be a transaction id (bit 63 set).
+func TestKeyByIDValueDecode(t *testing.T) {
+	ref := ChainRef{Ptr: PagePtr(30 << 16), Total: KeyByIDInlineMaxBytes + 1}
+	chain := AppendChainRef(nil, ref)
+	cursor := func(txid uint64) []byte { return binary.LittleEndian.AppendUint64(append([]byte(nil), chain...), txid) }
+	txid := mvcc.MakeTxID(3, 7, 0)
+	if e, err := decodeKeyByIDValue([]byte("key"), 0); err != nil || e.form != keyByIDInline || string(e.inline) != "key" {
+		t.Fatalf("inline = %+v, %v", e, err)
+	}
+	if e, err := decodeKeyByIDValue(chain, btree.FlagValueChain); err != nil || e.form != keyByIDChain || e.ref != ref {
+		t.Fatalf("chain = %+v, %v", e, err)
+	}
+	if e, err := decodeKeyByIDValue(cursor(txid), btree.FlagValueChain); err != nil || e.form != keyByIDCursor || e.txid != txid {
+		t.Fatalf("cursor = %+v, %v", e, err)
+	}
+	small := AppendChainRef(nil, ChainRef{Ptr: PagePtr(30 << 16), Total: KeyByIDInlineMaxBytes})
+	for name, tc := range map[string]struct {
+		v     []byte
+		flags btree.EntryFlags
+	}{
+		"empty inline":             {nil, 0},
+		"inline above max":         {make([]byte, KeyByIDInlineMaxBytes+1), 0},
+		"chain fits inline":        {small, btree.FlagValueChain},
+		"cursor txid 0":            {cursor(0), btree.FlagValueChain},
+		"cursor commit timestamp":  {cursor(5), btree.FlagValueChain},
+		"cursor txid below bit 63": {cursor(mvcc.TxIDBase - 1), btree.FlagValueChain},
+		"cursor aborted marker":    {cursor(mvcc.AbortedTS), btree.FlagValueChain},
+		"chain value of 20 bytes":  {append(append([]byte(nil), chain...), 1, 2, 3, 4), btree.FlagValueChain},
+		"oversize flag":            {[]byte("key"), btree.FlagOversize},
+	} {
+		if _, err := decodeKeyByIDValue(tc.v, tc.flags); !errors.Is(err, ErrCorrupt) {
+			t.Errorf("%s: %v, want ErrCorrupt", name, err)
+		}
 	}
 }

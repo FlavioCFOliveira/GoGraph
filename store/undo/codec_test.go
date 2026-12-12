@@ -232,6 +232,11 @@ func TestDecodeRecordRejections(t *testing.T) {
 		le(c, off, width, v)
 		return c
 	}
+	setTargetID := func(tk TargetKind, key []byte) []byte {
+		su := Update{TargetKind: tk, Key: key}
+		sn, _ := checkUpdate(&su)
+		return set(encodeUpdate(nil, testTxID, &su, sn), 24, 8, 1)
+	}
 	setKeyPad := func() []byte {
 		ku := Update{TargetKind: TargetSchema, Key: []byte{0, 0, 0, 1}}
 		kn, _ := checkUpdate(&ku)
@@ -269,6 +274,8 @@ func TestDecodeRecordRejections(t *testing.T) {
 		{"UPDATE target 0", set(up, 20, 1, 0)},
 		{"too long", append(make([]byte, MaxRecordBytes), make([]byte, 8)...)},
 		{"UPDATE image padding", set(up, 64+3, 1, 1)},
+		{"UPDATE schema with target id", setTargetID(TargetSchema, []byte{0, 0, 0, 1})},
+		{"UPDATE user key with target id", setTargetID(TargetUserKey, []byte("k"))},
 		{"UPDATE key padding", setKeyPad()},
 		{"IDXINS key padding", set(encodeIndexInsert(nil, testTxID, 7, []byte{1}, IndexInsertBytes(1)), 25, 1, 0x30)},
 	}

@@ -547,6 +547,9 @@ func decodeUpdate(b []byte, r *Record) error {
 		return corruptPtr(r.Ptr, "UPDATE target kind or key size out of range")
 	}
 	r.TargetID = binary.LittleEndian.Uint64(b[24:32])
+	if r.TargetID != 0 && (r.TargetKind == TargetSchema || r.TargetKind == TargetUserKey) {
+		return corruptPtr(r.Ptr, "UPDATE target id set for a schema or user-key target")
+	}
 	for i := range r.PrevHeader {
 		r.PrevHeader[i] = binary.LittleEndian.Uint64(b[32+8*i:])
 	}
