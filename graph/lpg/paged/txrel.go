@@ -33,6 +33,9 @@ func (t *Tx[N, W]) encodeWeight(w W) ([]byte, error) {
 // endpoint records, D19), then the relationship-type token index; the count
 // deltas E, D and T follow the endpoints' labels (§12.7).
 func (t *Tx[N, W]) CreateRel(ctx context.Context, src, dst uint64, relType string, w W, props []Property) (uint64, error) {
+	if err := t.validateProps(props); err != nil {
+		return 0, err
+	}
 	if err := t.ensureWriter(ctx); err != nil {
 		return 0, err
 	}
@@ -175,10 +178,14 @@ func (t *Tx[N, W]) SetRelWeight(ctx context.Context, id uint64, w W) error {
 	return t.g.c.RelWriter.SetWeight(ctx, &t.rc, id, weight)
 }
 
-// SetRelProperty sets property key of relationship id to v.
+// SetRelProperty sets property key of relationship id to v. The installed
+// schema validator (validate.go) runs before anything is written.
 func (t *Tx[N, W]) SetRelProperty(ctx context.Context, id uint64, key string, v lpg.PropertyValue) error {
 	if v.Kind() == 0 {
 		return fmt.Errorf("%w: zero property value for key %q", record.ErrInvalidValue, key)
+	}
+	if err := t.validateProp(key, v); err != nil {
+		return err
 	}
 	if err := t.ensureWriter(ctx); err != nil {
 		return err

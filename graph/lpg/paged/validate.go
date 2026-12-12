@@ -1,0 +1,96 @@
+package paged
+
+import (
+	"context"
+	"fmt"
+
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/store/record"
+)
+
+// Schema validator hook (task 3435; graph/lpg validator.go).
+//
+// The validator is the one installed on the graph's lpg skeleton
+// (lpg.Graph.SetValidator on [Graph.LPG]), so code holding the *lpg.Graph
+// installs it exactly as on the current engine. Every property write of a
+// [Tx] — SetNodeProperty, SetRelProperty, and the properties of CreateNode
+// and CreateRel — runs the per-value check before the transaction writes
+// anything for it (writer start, token creation, claim, undo append, in-place
+// write), so a refused value leaves nothing to roll back. Whole-node
+// invariants (required properties) are checked at node finalisation by
+// [Tx.ValidateNode], as lpg.Graph.ValidateNode does on the current engine.
+
+// validateProp runs the installed validator on one property value.
+func (t *Tx[N, W]) validateProp(key string, v lpg.PropertyValue) error {
+	return t.g.skel.ValidateProperty(key, v)
+}
+
+// validateProps runs the installed validator on every property of props, in
+// order; the first refusal is returned.
+func (t *Tx[N, W]) validateProps(props []Property) error {
+	for _, p := range props {
+		if err := t.validateProp(p.Key, p.Value); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ValidateNode enforces the installed validator's whole-node invariants
+// (lpg.NodeValidator, such as required properties) on node id as the
+// transaction sees it, own writes included. It is the node-finalisation hook:
+// a caller building a node (CreateNode, then any AddLabel and SetNodeProperty)
+// calls it once the node is complete and, on a non-nil return, rolls the
+// transaction back. It returns nil when no validator is installed, when the
+// installed validator does not implement lpg.NodeValidator, or when the node
+// does not exist at the transaction's view. It writes nothing.
+func (t *Tx[N, W]) ValidateNode(ctx context.Context, id uint64) error {
+	nv, ok := t.g.skel.Validator().(lpg.NodeValidator)
+	if !ok {
+		return nil
+	}
+	if err := t.checkUsable(ctx); err != nil {
+		return err
+	}
+	toks := t.g.c.Tokens
+	ids, ok, err := t.labelsOf(ctx, id, nil)
+	if err != nil || !ok {
+		return err
+	}
+	labels := make([]string, 0, len(ids))
+	for _, l := range ids {
+		name, found, err := toks.Resolve(ctx, record.TokenLabel, l)
+		if err != nil {
+			return fmt.Errorf("paged: resolve label %d of node %d: %w", l, id, err)
+		}
+		if !found {
+			return fmt.Errorf("%w: label token %d of node %d has no name", record.ErrCorrupt, l, id)
+		}
+		labels = append(labels, name)
+	}
+	pc := t.g.c.Kernel.PropertyCursor()
+	defer pc.Close()
+	if ok, err := pc.InitNode(ctx, t.Snapshot(), id); err != nil || !ok {
+		return err
+	}
+	props := make(map[string]lpg.PropertyValue)
+	for pc.Next() {
+		key := pc.Key()
+		name, found, err := toks.Resolve(ctx, record.TokenPropKey, key)
+		if err != nil {
+			return fmt.Errorf("paged: resolve property key %d of node %d: %w", key, id, err)
+		}
+		if !found {
+			return fmt.Errorf("%w: property key token %d of node %d has no name", record.ErrCorrupt, key, id)
+		}
+		v, err := pc.Value()
+		if err != nil {
+			return err
+		}
+		props[name] = v
+	}
+	if err := pc.Err(); err != nil {
+		return err
+	}
+	return nv.ValidateNode(labels, props)
+}

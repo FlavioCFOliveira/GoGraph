@@ -403,6 +403,9 @@ func (t *Tx[N, W]) labelTokens(ctx context.Context, names []string) ([]uint32, e
 // CreateNode creates a node without a user key, carrying labels (created as
 // tokens when new) and the given properties, and returns its id.
 func (t *Tx[N, W]) CreateNode(ctx context.Context, labels []string, props []Property) (uint64, error) {
+	if err := t.validateProps(props); err != nil {
+		return 0, err
+	}
 	if err := t.ensureWriter(ctx); err != nil {
 		return 0, err
 	}
@@ -419,7 +422,7 @@ func (t *Tx[N, W]) CreateNode(ctx context.Context, labels []string, props []Prop
 		return 0, err
 	}
 	for _, p := range props {
-		if err := t.SetNodeProperty(ctx, id, p.Key, p.Value); err != nil {
+		if err := t.setNodeProperty(ctx, id, p.Key, p.Value); err != nil {
 			return 0, err
 		}
 	}
@@ -518,8 +521,21 @@ func (t *Tx[N, W]) RemoveLabel(ctx context.Context, id uint64, label string) (bo
 	return true, t.relabelCounts(ctx, id)
 }
 
-// SetNodeProperty sets property key of node id to v.
+// SetNodeProperty sets property key of node id to v. The installed schema
+// validator (validate.go) runs before anything is written.
 func (t *Tx[N, W]) SetNodeProperty(ctx context.Context, id uint64, key string, v lpg.PropertyValue) error {
+	if v.Kind() == 0 {
+		return fmt.Errorf("%w: zero property value for key %q", record.ErrInvalidValue, key)
+	}
+	if err := t.validateProp(key, v); err != nil {
+		return err
+	}
+	return t.setNodeProperty(ctx, id, key, v)
+}
+
+// setNodeProperty is SetNodeProperty after validation; it still refuses a
+// zero value (CreateNode's properties reach it directly).
+func (t *Tx[N, W]) setNodeProperty(ctx context.Context, id uint64, key string, v lpg.PropertyValue) error {
 	if v.Kind() == 0 {
 		return fmt.Errorf("%w: zero property value for key %q", record.ErrInvalidValue, key)
 	}

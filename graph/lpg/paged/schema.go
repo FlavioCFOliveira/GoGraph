@@ -47,8 +47,8 @@ func (t *Tx[N, W]) CreateSchema(ctx context.Context, def record.SchemaDef) (uint
 
 // DropSchema drops definition id as part of the transaction (a DELETED schema
 // version); once the transaction commits, the constraint is taken out of force
-// and the property index unregistered. Purge of the committed drop frees the
-// backing tree.
+// and the property index unregistered. Purge of the committed drop
+// (record.SchemaPurger) releases the backing tree and frees the text chain.
 func (t *Tx[N, W]) DropSchema(ctx context.Context, id uint32) error {
 	if err := t.ensureWriter(ctx); err != nil {
 		return err
@@ -78,6 +78,12 @@ func (t *Tx[N, W]) applySchema(ctx context.Context) error {
 		switch {
 		case ch.drop && ch.def.Kind == record.SchemaConstraint:
 			c.Constraints.Remove(ch.def.ID)
+			if ch.def.TreeID != 0 {
+				// A UNIQUE constraint registered its backing index
+				// (index.Constraints.Add); purge of the drop releases the
+				// tree, so no writer may keep maintaining it.
+				c.Indexes.Unregister(ch.def.TreeID)
+			}
 		case ch.drop:
 			if pd, ok := propDefOf(ch.def); ok {
 				c.Indexes.Unregister(pd.TreeID)

@@ -93,3 +93,12 @@ func (a *atomicValidator) store(v SchemaValidator) {
 	}
 	a.p.Store(&validatorHolder{v: v})
 }
+
+// Validator returns the installed [SchemaValidator], or nil when none is
+// installed. A storage backend uses it to run the whole-node check
+// ([NodeValidator]) against a node it reads itself, whose labels and
+// properties this graph's in-memory maps do not hold, so [Graph.ValidateNode]
+// cannot see them.
+//
+// Validator is safe for concurrent use.
+func (g *Graph[N, W]) Validator() SchemaValidator { return g.validator.load() }

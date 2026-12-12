@@ -108,7 +108,7 @@ type Components struct {
 	Checkpoint *checkpoint.Paged
 
 	// purgeActions is the record purger chain (index → user keys → dense →
-	// slots), kept between two assembly steps.
+	// slots → schema), kept between two assembly steps.
 	purgeActions undo.RecordPurger
 	// tempDir is the in-memory mode's directory, deleted by Close.
 	tempDir string
@@ -424,7 +424,11 @@ func (c *Components) assembleIndexes(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("paged: relationship purge target: %w", err)
 	}
-	slots, err := record.NewSlotPurger(record.SlotPurgerConfig{Nodes: c.Nodes, Chains: c.Chains, Free: c.FreeIDs, Undo: c.Undo, Rels: relTarget})
+	schemaPurger, err := record.NewSchemaPurger(c.Schema, c.Directory, nil)
+	if err != nil {
+		return fmt.Errorf("paged: schema purger: %w", err)
+	}
+	slots, err := record.NewSlotPurger(record.SlotPurgerConfig{Nodes: c.Nodes, Chains: c.Chains, Free: c.FreeIDs, Undo: c.Undo, Rels: relTarget, Next: schemaPurger})
 	if err != nil {
 		return fmt.Errorf("paged: slot purger: %w", err)
 	}
