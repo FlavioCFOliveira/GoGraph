@@ -234,6 +234,16 @@ func (e *env) openX(ctx context.Context, page uint64) (fref, error) {
 	return fref{w: e.arena.Words(f), page: page, b: b, f: f, latch: latchX}, nil
 }
 
+// versionOf returns the frame version r's content corresponds to: the
+// optimistic version, or, for a latched reference, the current version, which
+// the latch keeps stable.
+func (e *env) versionOf(r *fref) pagecache.Version {
+	if r.latch == latchNone {
+		return r.v
+	}
+	return pagecache.Version(e.frames.State(r.f).Version())
+}
+
 // valid reports whether r is still consistent: an optimistic reference
 // validates its version; a latched one is always valid.
 func (e *env) valid(r *fref) bool {

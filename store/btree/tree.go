@@ -161,6 +161,10 @@ type step struct {
 	r    fref
 	n    node
 	slot int
+	// lsn is the page LSN read with n: structure modifications use it to
+	// tell a page that changed from one that was only latched since the
+	// descent (lockAt).
+	lsn uint64
 }
 
 // last returns the deepest step.
@@ -313,6 +317,7 @@ func (t *Tree) descend(ctx context.Context, key []byte, toLevel int, mode readMo
 			e.close(parent)
 		}
 		cur.n = cur.r.header()
+		cur.lsn = cur.r.load(wLSN)
 		if reason, ok := cur.n.conforms(t.desc, t.owner, expect); !ok {
 			if d == 0 && detached {
 				return t.staleRoot(ctx, p, failed, reason)

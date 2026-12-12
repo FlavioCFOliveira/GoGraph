@@ -216,8 +216,14 @@ const (
 // then retry, nbtinsert.c:102).
 type UniqueCheck func(existing Entry) UniqueVerdict
 
-// maxEditStack bounds the pooled scratch an entry encoding needs.
-const maxEditStack = MaxEntryBytes
+// maxEditStack bounds the scratch an entry encoding needs: a SLOTTED entry is
+// at most MaxEntryBytes, a FIXED leaf entry at most bodyBytes/4 (Validate).
+const maxEditStack = bodyBytes / 4
+
+// maxKeyBuf bounds the keys of every valid shape: a SLOTTED key is at most
+// MaxKeyBytes, a FIXED key at most bodyBytes/4 − childBytes (Validate), which
+// is larger. Key buffers are sized by it, not by MaxKeyBytes.
+const maxKeyBuf = bodyBytes/4 - childBytes
 
 // lockLeaf returns the exclusively latched, loaded leaf covering key,
 // creating the root leaf of an empty tree first.

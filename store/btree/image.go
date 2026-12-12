@@ -132,6 +132,13 @@ func layoutOfImage(img *[PageSize]byte, want Layout) (count, lower, upper int, e
 	if lower < HeaderBytes || lower > upper || upper > PageSize {
 		return 0, 0, 0, opErr("hole [%d, %d)", lower, upper)
 	}
+	// A SLOTTED page's slot array is exactly [64, lower): the appliers index
+	// slots up to count, so a count the array cannot hold (a damaged page
+	// read from disk) must be refused here, before any slot is read
+	// (§1.4 rule 7; conforms states the same invariant for readers).
+	if want == LayoutSlotted && (count > maxSlotted || lower != pad8(HeaderBytes+2*count)) {
+		return 0, 0, 0, opErr("SLOTTED count %d with lower %d", count, lower)
+	}
 	return count, lower, upper, nil
 }
 
@@ -239,7 +246,7 @@ func applySlotInsert(img *[PageSize]byte, index int, entry []byte) (span, error)
 			return span{}, err
 		}
 		s = cs
-		_, _, upper = holeOf(img)
+		_, upper, _ = holeOf(img)
 	}
 	upper -= e
 	copy(img[upper:], entry)

@@ -30,7 +30,7 @@ type bulkLevel struct {
 type bulk struct {
 	t      *Tree
 	levels [MaxTreeHeight]bulkLevel
-	last   [MaxKeyBytes]byte
+	last   [maxKeyBuf]byte
 	lastN  int
 	any    bool
 }
@@ -42,7 +42,7 @@ func (t *Tree) emptyRoot(ctx context.Context) (uint64, error) {
 	e := t.env
 	var p path
 	failed := pagecache.UnmappedFrame
-	var key [MaxKeyBytes]byte
+	var key [maxKeyBuf]byte
 	k := key[:0]
 	if t.desc.Layout == LayoutFixed {
 		k = key[:t.desc.KeyWidth]
@@ -135,7 +135,11 @@ func (t *Tree) BulkLoad(ctx context.Context, src iter.Seq2[Entry, error]) error 
 			}
 		}
 	}
-	if aerr := b.abort(ctx); aerr != nil {
+	// The abort must run to the end even when ctx ended the load: the pages
+	// built so far are ALLOCATED and unreachable, and only the abort marks
+	// them RETIRED; skipped, they would leak for good (no space-map audit
+	// exists). Its waits are WAL credits and latches of unreachable pages.
+	if aerr := b.abort(context.WithoutCancel(ctx)); aerr != nil {
 		return errors.Join(err, aerr)
 	}
 	return err

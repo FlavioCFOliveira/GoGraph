@@ -29,14 +29,26 @@ func (p *parentFull) Error() string { return "btree: parent needs a split" }
 // hint returns the allocation hint that spreads trees over space-map groups.
 func (t *Tree) hint() uint32 { return uint32(t.owner) ^ t.id } //nolint:gosec // G115: a hint, truncation intended
 
-// lockAt takes the exclusive latch of the page ref was read from and adds it
-// to s, restarting when the frame or its version changed since.
-func (e *env) lockAt(ctx context.Context, s *smo, ref fref) (*pageEdit, error) {
+// lockAt takes the exclusive latch of the page st was read from (a validated
+// optimistic read) and adds it to s, restarting when the page changed since.
+//
+// A changed frame version alone does not prove a change: every exclusive
+// latch release advances it, including the releases of other modifications
+// that latched the page, found it changed and gave up. Comparing versions
+// only made concurrent splitters of one page invalidate each other forever:
+// with root splits serialised by the env's nest token between their descent
+// and this latch, each one found the version moved by the previous one
+// (livelock found by TestConcurrentStress). Every change of a B+tree page is
+// published and logged under its exclusive latch, and the log stamps a new
+// page LSN (a change whose log fails is restored); so with the same frame, an
+// unchanged page LSN means unchanged content.
+func (e *env) lockAt(ctx context.Context, s *smo, st *step) (*pageEdit, error) {
+	ref := st.r
 	r, err := e.openX(ctx, ref.page)
 	if err != nil {
 		return nil, err
 	}
-	if r.f != ref.f || e.frames.State(r.f).Version() != uint64(ref.v) {
+	if r.f != ref.f || (e.frames.State(r.f).Version() != uint64(ref.v) && r.load(wLSN) != st.lsn) {
 		e.close(&r)
 		return nil, errRestart
 	}
@@ -237,27 +249,43 @@ func (t *Tree) appendEntries(dst *pageEdit, src *[PageSize]byte, sn *node, from,
 	return nil
 }
 
+// descendSMO descends optimistically to the page of level lvl covering key
+// for a structure modification and returns the path's depth. An optimistic
+// descent holds no latch; releasePath resets p.depth, so the depth is
+// returned to read the steps, which stay valid as optimistic references. The
+// deepest step is validated here (its ancestors were when their child was
+// entered), so lockAt compares page LSNs that were read consistently.
+func (t *Tree) descendSMO(ctx context.Context, key []byte, lvl int, p *path) (int, error) {
+	e := t.env
+	failed := pagecache.UnmappedFrame
+	err := t.descend(ctx, key, lvl, modeOptimistic, p, &failed)
+	depth := p.depth
+	if err == nil && !e.valid(&p.steps[depth-1].r) {
+		err = errRestart
+	}
+	e.releasePath(p)
+	return depth, err
+}
+
 // splitOnce splits the page of level lvl covering key, once.
 func (t *Tree) splitOnce(ctx context.Context, key []byte, lvl, need int) error {
 	e := t.env
 	var p path
-	failed := pagecache.UnmappedFrame
-	err := t.descend(ctx, key, lvl, modeOptimistic, &p, &failed)
-	e.releasePath(&p)
+	depth, err := t.descendSMO(ctx, key, lvl, &p)
 	if errors.Is(err, errEmpty) {
 		return errDone
 	}
 	if err != nil {
 		return err
 	}
-	ns := *p.last()
+	ns := p.steps[depth-1]
 	if int(ns.n.level) != lvl {
 		return errDone
 	}
-	isRoot := p.depth == 1
+	isRoot := depth == 1
 	var ps step
 	if !isRoot {
-		ps = p.steps[p.depth-2]
+		ps = p.steps[depth-2]
 	}
 	if isRoot && int(ns.n.level)+1 >= MaxTreeHeight {
 		return ErrTooTall
@@ -301,11 +329,11 @@ func (t *Tree) splitOnce(ctx context.Context, key []byte, lvl, need int) error {
 		}
 		var parent *pageEdit
 		if !isRoot {
-			if parent, err = e.lockAt(ctx, s, ps.r); err != nil {
+			if parent, err = e.lockAt(ctx, s, &ps); err != nil {
 				return err
 			}
 		}
-		npe, err := e.lockAt(ctx, s, ns.r)
+		npe, err := e.lockAt(ctx, s, &ns)
 		if err != nil {
 			return err
 		}
@@ -416,26 +444,24 @@ func (t *Tree) merge(ctx context.Context, key []byte, lvl int) error {
 func (t *Tree) mergeOnce(ctx context.Context, key []byte, lvl int) (bool, error) {
 	e := t.env
 	var p path
-	failed := pagecache.UnmappedFrame
-	err := t.descend(ctx, key, lvl, modeOptimistic, &p, &failed)
-	e.releasePath(&p)
+	depth, err := t.descendSMO(ctx, key, lvl, &p)
 	if errors.Is(err, errEmpty) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
 	}
-	ns := *p.last()
+	ns := p.steps[depth-1]
 	if int(ns.n.level) != lvl {
 		return false, nil
 	}
-	if p.depth == 1 {
+	if depth == 1 {
 		if lvl > 0 && ns.n.count == 0 {
 			return false, t.shrinkRoot(ctx, &ns, p.holder.page)
 		}
 		return false, nil
 	}
-	ps := p.steps[p.depth-2]
+	ps := p.steps[depth-2]
 	pcount := int(ps.n.count)
 	// Choose the adjacent pair (L, R) under the parent; j is R's entry.
 	j := ps.slot + 1
@@ -460,7 +486,7 @@ func (t *Tree) mergeOnce(ctx context.Context, key []byte, lvl int) (bool, error)
 			e.retire(retired)
 		}
 	}()
-	parent, err := e.lockAt(ctx, s, ps.r)
+	parent, err := e.lockAt(ctx, s, &ps)
 	if err != nil {
 		return false, err
 	}
@@ -597,7 +623,7 @@ func (t *Tree) shrinkRoot(ctx context.Context, rs *step, holderLeaf uint64) erro
 			e.retire(retired)
 		}
 	}()
-	rpe, err := e.lockAt(ctx, s, rs.r)
+	rpe, err := e.lockAt(ctx, s, rs)
 	if err != nil {
 		return err
 	}

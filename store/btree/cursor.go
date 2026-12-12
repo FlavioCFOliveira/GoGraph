@@ -137,9 +137,9 @@ func copyFrame(r *fref, img *[PageSize]byte) {
 // allocates nothing.
 type Cursor struct {
 	img   [PageSize]byte
-	loBuf [MaxKeyBytes]byte
-	hiBuf [MaxKeyBytes]byte
-	last  [MaxKeyBytes]byte
+	loBuf [maxKeyBuf]byte
+	hiBuf [maxKeyBuf]byte
+	last  [maxKeyBuf]byte
 	ctx   context.Context //nolint:containedctx // a cursor is a scoped iteration bound to its caller's context
 	t     *Tree
 	err   error
@@ -147,7 +147,11 @@ type Cursor struct {
 	val   []byte
 	n     node
 	page  uint64
-	stale uint64 // a right link that failed its check once from page
+	// f and v are the frame and version the current leaf was copied
+	// from: a right sibling whose left link does not name the leaf is
+	// corruption only if the leaf is still unchanged (see moveRight).
+	v     pagecache.Version
+	f     uint32
 	idx   int
 	loN   int
 	hiN   int
@@ -178,7 +182,8 @@ func (t *Tree) Seek(ctx context.Context, lo, hi []byte) *Cursor {
 		c = new(Cursor)
 	}
 	c.ctx, c.t, c.err, c.key, c.val, c.flags = ctx, t, nil, nil, nil, 0
-	c.state, c.page, c.stale, c.idx, c.lastN = cursorStart, 0, 0, 0, 0
+	c.state, c.page, c.idx, c.lastN = cursorStart, 0, 0, 0
+	c.f, c.v = pagecache.UnmappedFrame, 0
 	c.hasLo, c.hasHi = lo != nil, hi != nil
 	if lo != nil {
 		if err := t.checkKey(lo); err != nil {
@@ -256,7 +261,7 @@ func (c *Cursor) seekLeaf(key []byte, after bool) error {
 	t, e := c.t, c.t.env
 	var p path
 	failed := pagecache.UnmappedFrame
-	var zero [MaxKeyBytes]byte
+	var zero [maxKeyBuf]byte
 	if key == nil {
 		key = zero[:0]
 		if t.desc.Layout == LayoutFixed {
@@ -280,6 +285,7 @@ func (c *Cursor) seekLeaf(key []byte, after bool) error {
 			copyFrame(&leaf.r, &c.img)
 			ok := e.valid(&leaf.r)
 			page := leaf.r.page
+			c.f, c.v = leaf.r.f, e.versionOf(&leaf.r)
 			e.releasePath(&p)
 			if !ok {
 				failed, err = leaf.r.f, errRestart
@@ -313,7 +319,12 @@ func (c *Cursor) seekLeaf(key []byte, after bool) error {
 // moveRight copies the right sibling of the current leaf, or ends the cursor
 // at the last leaf. A sibling whose left link does not name the current leaf,
 // or that is no longer a leaf of this tree, makes the cursor re-descend from
-// its last key; the same failure twice from the same leaf is corruption.
+// its last key. It is corruption only when the current leaf is still
+// unchanged since it was copied: every structure modification that changes a
+// leaf's right sibling's left link (a split of the leaf, a merge of either
+// page) also changes the leaf, so an unchanged leaf whose right sibling does
+// not link back is a broken chain. Two concurrent modifications in a row can
+// make the same right page fail twice; that is not corruption.
 func (c *Cursor) moveRight() error {
 	t, e := c.t, c.t.env
 	right := c.n.right
@@ -331,9 +342,27 @@ func (c *Cursor) moveRight() error {
 		if err == nil {
 			copyFrame(&r, &c.img)
 			ok := e.valid(&r)
+			nf, nv := r.f, e.versionOf(&r)
 			e.close(&r)
 			if ok {
-				break
+				// The leaf being left must not have changed since its copy
+				// for a mismatch below to be corruption.
+				unchanged := c.f != pagecache.UnmappedFrame &&
+					e.frames.Holds(c.f, pagecache.MakeBinding(uint8(e.kind), from)) && e.frames.Validate(c.f, c.v)
+				n := imgNode(&c.img)
+				if _, conf := n.conforms(t.desc, t.owner, 0); !conf || n.left != from {
+					if unchanged {
+						return corrupt(e.kind, from, "B+tree right sibling link inconsistent")
+					}
+					if c.lastN == 0 && !c.hasLastKey() {
+						c.state = cursorStart
+					} else {
+						c.state = cursorReseek
+					}
+					return nil
+				}
+				c.page, c.n, c.idx, c.f, c.v = right, n, 0, nf, nv
+				return nil
 			}
 			failed, err = r.f, errRestart
 		}
@@ -344,21 +373,6 @@ func (c *Cursor) moveRight() error {
 			return err
 		}
 	}
-	n := imgNode(&c.img)
-	if _, ok := n.conforms(t.desc, t.owner, 0); !ok || n.left != from {
-		if c.stale == right {
-			return corrupt(e.kind, from, "B+tree right sibling link inconsistent")
-		}
-		c.stale = right
-		if c.lastN == 0 && !c.hasLastKey() {
-			c.state = cursorStart
-		} else {
-			c.state = cursorReseek
-		}
-		return nil
-	}
-	c.stale, c.page, c.n, c.idx = 0, right, n, 0
-	return nil
 }
 
 // hasLastKey reports whether the cursor has returned an entry yet.
