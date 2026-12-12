@@ -138,7 +138,7 @@ func (s *Source) tick(ctx context.Context) error {
 // order. The caller must call [NodeScan.Close].
 func (s *Source) Nodes(ctx context.Context) *NodeScan {
 	cur := s.k.NodeCursor()
-	cur.Scan(ctx, s.snap, 0, 0)
+	cur.Scan(ctx, s.snap, pagefile.FirstID, 0)
 	return &NodeScan{s: s, cur: cur}
 }
 

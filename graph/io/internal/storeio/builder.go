@@ -14,6 +14,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/store/bulk"
+	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
@@ -37,7 +38,9 @@ type builderNode struct {
 // (store/bulk.Build): [Builder.Finish] writes the store and publishes it
 // atomically, so a failed import leaves no store behind.
 //
-// Node ids are assigned 0, 1, 2, … in the order keys first appear. The
+// Node ids are assigned pagefile.FirstID, FirstID+1, … in the order keys
+// first appear — the ids bulk.Build assigns in stream order (id 0 is
+// reserved and names no node). The
 // key → id map and every node's labels and properties stay in RAM until
 // Finish — bounded by the calling reader's input byte cap — while the
 // relationships, the bulk of an edge list, are spooled to a temporary file
@@ -86,12 +89,13 @@ func (b *Builder) Close() error {
 	return errors.Join(err, os.Remove(name))
 }
 
-// node returns the index of the node keyed key, appending it when new.
+// node returns the id of the node keyed key, appending it when new. The node
+// is b.nodes[id-pagefile.FirstID].
 func (b *Builder) node(key string) uint64 {
 	if id, ok := b.ids[key]; ok {
 		return id
 	}
-	id := uint64(len(b.nodes))
+	id := pagefile.FirstID + uint64(len(b.nodes))
 	b.ids[key] = id
 	b.nodes = append(b.nodes, builderNode{key: key})
 	return id
@@ -108,8 +112,7 @@ func (b *Builder) AddLabel(_ context.Context, key, label string) error {
 	if err := lpg.CheckToken("node label", label); err != nil {
 		return err
 	}
-	idx := b.node(key)
-	n := &b.nodes[idx]
+	n := &b.nodes[b.node(key)-pagefile.FirstID]
 	for _, l := range n.labels {
 		if l == label {
 			return nil
@@ -125,8 +128,7 @@ func (b *Builder) SetProperty(_ context.Context, key, name string, v lpg.Propert
 	if err := lpg.CheckToken("property key", name); err != nil {
 		return err
 	}
-	idx := b.node(key)
-	n := &b.nodes[idx]
+	n := &b.nodes[b.node(key)-pagefile.FirstID]
 	for i := range n.props {
 		if n.props[i].Key == name {
 			n.props[i].Value = v
@@ -178,7 +180,8 @@ func (b *Builder) Finish(ctx context.Context) (*bulk.BuildStats, error) {
 	return bulk.Build(ctx, b.dir, in, bulk.BuildOptions{Weight: weight})
 }
 
-// nodeSeq yields the nodes in id order, their keys encoded with the string
+// nodeSeq yields the nodes in id order — b.nodes[i] is node
+// pagefile.FirstID+i, the id bulk.Build assigns to the i-th node — their keys encoded with the string
 // user-key codec.
 func (b *Builder) nodeSeq() iter.Seq2[*bulk.Node, error] {
 	return func(yield func(*bulk.Node, error) bool) {
