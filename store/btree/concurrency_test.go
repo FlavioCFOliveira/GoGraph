@@ -334,3 +334,52 @@ func TestCursorTwoSplitsAheadIsNotCorruption(t *testing.T) {
 		t.Fatalf("cursor read %v, want %v", got, want)
 	}
 }
+
+// TestUpgradeHotLeafProgress checks Tree.upgrade for the restart livelock
+// lockAt had (FINDING on 3477): every writer of one hot leaf descends
+// optimistically, then takes its exclusive latch and restarts when the
+// version moved. Unlike lockAt's window, upgrade's window holds no other wait
+// (no nest token): a writer that descended after the last release and is the
+// next to take the latch succeeds, and restarted writers park on the frame
+// (backoff) until it is released, then descend again. 1 024 writers update
+// keys of a single leaf (same-size values: no split ever) under seeded fsync
+// latency; every update must complete well within the deadline.
+func TestUpgradeHotLeafProgress(t *testing.T) {
+	ctx := testCtx(t, 2*time.Minute)
+	h := newHarness(t, harnessOpts{latency: true})
+	tr := h.userTree(ctx, FirstUserTree)
+	const keys = 8
+	for k := range keys {
+		if err := tr.Insert(ctx, Entry{Key: []byte{byte(k)}, Value: make([]byte, 16)}, h.leafLogger()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	root := mustRoot(ctx, t, h, tr)
+	const g, ops = 1024, 4
+	errs := make(chan error, g)
+	start := make(chan struct{})
+	for w := range g {
+		go func() {
+			<-start
+			lg := h.leafLogger()
+			v := make([]byte, 16)
+			for i := range ops {
+				v[0], v[1] = byte(w), byte(i)
+				if err := tr.Update(ctx, Entry{Key: []byte{byte((w + i) % keys)}, Value: v}, lg); err != nil {
+					errs <- fmt.Errorf("writer %d: %w", w, err)
+					return
+				}
+			}
+			errs <- nil
+		}()
+	}
+	close(start)
+	for range g {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if r := mustRoot(ctx, t, h, tr); r != root {
+		t.Fatalf("root changed from %d to %d: the leaf split, the test lost its single hot leaf", root, r)
+	}
+}

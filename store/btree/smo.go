@@ -590,7 +590,7 @@ func (t *Tree) mergeOnce(ctx context.Context, key []byte, lvl int) (bool, error)
 	}
 	pn2 := parent.node()
 	up, uerr := used(parent, &pn2)
-	if err := e.addRetired(ctx, s, rp); err != nil {
+	if err := e.addRetiredLive(ctx, s, rp); err != nil {
 		return false, err
 	}
 	if err := e.commit(s, t.id, wal.SMOMerge); err != nil {

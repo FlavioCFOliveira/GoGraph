@@ -1,13 +1,19 @@
 package btree
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"math/rand/v2"
+	"runtime"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
+	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
 // fixedKey returns a key of shape d whose first word is w.
@@ -374,5 +380,269 @@ func TestResumeReleases(t *testing.T) {
 				t.Fatalf("pages retired twice: %v", d)
 			}
 		})
+	}
+}
+
+// emptiedMultiLevel builds nodeID's deep sub-tree from the keys of a seeded
+// permutation and deletes them all in key order. With seeds 356 and 370
+// (found by search) the shape left is several levels of empty leaves:
+// merges join siblings of one parent only.
+func emptiedMultiLevel(ctx context.Context, t *testing.T, h *harness, nodeID, seed uint64) *Tree {
+	t.Helper()
+	tr := h.subtree(ctx, nodeID)
+	lg := h.leafLogger()
+	rng := rand.New(rand.NewPCG(seed, 1)) //nolint:gosec // G404: a reproducible tree shape, not a secret
+	n := 1 + rng.IntN(80)
+	v := make([]byte, 8)
+	for _, k := range rng.Perm(n) {
+		if err := tr.Insert(ctx, Entry{Key: fixedKey(deepFixed, uint64(k)), Value: v}, lg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range n {
+		if found, err := tr.Delete(ctx, fixedKey(deepFixed, uint64(i)), lg); !found || err != nil {
+			t.Fatalf("delete %d: %v, %v", i, found, err)
+		}
+	}
+	return tr
+}
+
+// multiLevelSeeds are permutation seeds whose emptied tree keeps levels.
+var multiLevelSeeds = []uint64{356, 370}
+
+// TestDropEmptyMultiLevel is the regression of the coordinator decision on
+// NOTE 5073 (option b): a sub-tree whose leaves are all empty but which kept
+// several levels is dropped by DropEmpty, every page RETIRED in the drop
+// record and handed to the Reclaimer once; a sub-tree holding one entry, or
+// above MaxDropPages pages, is left alone.
+func TestDropEmptyMultiLevel(t *testing.T) {
+	ctx := testCtx(t, time.Minute)
+	h := newHarness(t, harnessOpts{frames: 1024, sub: deepFixed})
+	dense := pagefile.FileKindDense
+	var tr *Tree
+	var pages []uint64
+	for i, seed := range multiLevelSeeds {
+		if tr != nil {
+			break
+		}
+		cand := emptiedMultiLevel(ctx, t, h, uint64(i+1), seed)
+		_, height, err := h.checkSubtree(ctx, cand.node)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p := subtreePages(ctx, t, h, cand.node); height > 1 && len(p) <= MaxDropPages {
+			tr, pages = cand, p
+		}
+	}
+	if tr == nil {
+		t.Fatal("no emptied sub-tree kept more than one level: the case is not exercised")
+	}
+	before := len(h.reclaim.list(dense))
+	if ok, err := h.forest.DropEmpty(ctx, tr.node); !ok || err != nil {
+		t.Fatalf("DropEmpty of an emptied %d-page multi-level sub-tree: %v, %v", len(pages), ok, err)
+	}
+	all, _, err := checkForest(h.liveSource(ctx), h.forest, h.allocs[dense].Extent())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := all[tr.node]; ok {
+		t.Fatal("dropped sub-tree still in the root layer")
+	}
+	if err := checkAllocated(h.liveSource(ctx), dense, pages, pagefile.SpaceRetired); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(h.reclaim.list(dense)) - before; got != len(pages) {
+		t.Fatalf("%d pages handed over, want %d", got, len(pages))
+	}
+	if d := h.reclaim.duplicates(); len(d) > 0 {
+		t.Fatalf("pages retired twice: %v", d)
+	}
+
+	// One entry left: not dropped.
+	kept := emptiedMultiLevel(ctx, t, h, 1000, multiLevelSeeds[1])
+	if err := kept.Insert(ctx, Entry{Key: fixedKey(deepFixed, 7), Value: make([]byte, 8)}, h.leafLogger()); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := h.forest.DropEmpty(ctx, kept.node); ok || err != nil {
+		t.Fatalf("DropEmpty of a sub-tree holding an entry: %v, %v", ok, err)
+	}
+	// Above MaxDropPages pages, all empty: not dropped.
+	big := h.subtree(ctx, 2000)
+	fillFixed(ctx, t, h, big, 200)
+	if p := subtreePages(ctx, t, h, big.node); len(p) <= MaxDropPages {
+		t.Fatalf("sub-tree has %d pages, want > %d", len(p), MaxDropPages)
+	}
+	if ok, err := h.forest.DropEmpty(ctx, big.node); ok || err != nil {
+		t.Fatalf("DropEmpty of a non-empty large sub-tree: %v, %v", ok, err)
+	}
+	if _, _, err := checkForest(h.liveSource(ctx), h.forest, h.allocs[dense].Extent()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestDropEmptyRefusesChangedPage forces a change between DropEmpty's
+// unlatched walk and its latches. The WAL credit pool is held nearly full by
+// the test, so DropEmpty, its walk done, waits for its SMO credits
+// (observed in its goroutine's stack); the test then inserts an entry into
+// the sub-tree (a logged change, new page LSN) and frees the credits.
+// DropEmpty must leave the sub-tree, entry included, in place.
+func TestDropEmptyRefusesChangedPage(t *testing.T) {
+	ctx := testCtx(t, 30*time.Second)
+	h := newHarness(t, harnessOpts{frames: 1024, sub: deepFixed, walBuffer: wal.MinBufferBytes})
+	var tr *Tree
+	for i, seed := range multiLevelSeeds {
+		if tr != nil {
+			break
+		}
+		cand := emptiedMultiLevel(ctx, t, h, uint64(i+1), seed)
+		if _, height, _ := h.checkSubtree(ctx, cand.node); height > 1 && len(subtreePages(ctx, t, h, cand.node)) <= MaxDropPages {
+			tr = cand
+		}
+	}
+	if tr == nil {
+		t.Fatal("no emptied multi-level sub-tree")
+	}
+	var block wal.Credits
+	if err := h.wal.AcquireCredits(ctx, &block, wal.MinBufferBytes/2-smoCredits+1); err != nil {
+		t.Fatal(err)
+	}
+	released := false
+	defer func() {
+		if !released {
+			h.wal.ReleaseCredits(&block)
+		}
+	}()
+	done := make(chan error, 1)
+	var dropped bool
+	go func() {
+		var err error
+		dropped, err = h.forest.DropEmpty(ctx, tr.node)
+		done <- err
+	}()
+	if !waitFor(5*time.Second, func() bool { return stackHas("(*Forest).drop", "(*env).newSMO") }) {
+		t.Fatal("DropEmpty never waited for its SMO credits after its walk")
+	}
+	key := fixedKey(deepFixed, 5)
+	if err := tr.Insert(ctx, Entry{Key: key, Value: make([]byte, 8)}, h.leafLogger()); err != nil {
+		t.Fatal(err)
+	}
+	h.wal.ReleaseCredits(&block)
+	released = true
+	if err := <-done; err != nil || dropped {
+		t.Fatalf("DropEmpty over a changed page: %v, %v; want false, nil", dropped, err)
+	}
+	got, _, err := h.checkSubtree(ctx, tr.node)
+	if err != nil {
+		t.Fatalf("sub-tree after the refused drop: %v", err)
+	}
+	if len(got) != 1 || !bytes.Equal(got[0].k, key) {
+		t.Fatalf("sub-tree holds %d entries, want the inserted one", len(got))
+	}
+}
+
+// stackHas reports whether one goroutine's stack holds every one of frames.
+func stackHas(frames ...string) bool {
+	buf := make([]byte, 1<<20)
+	buf = buf[:runtime.Stack(buf, true)]
+	for _, g := range bytes.Split(buf, []byte("\n\n")) {
+		all := true
+		for _, f := range frames {
+			if !bytes.Contains(g, []byte(f)) {
+				all = false
+				break
+			}
+		}
+		if all {
+			return true
+		}
+	}
+	return false
+}
+
+// TestDropEmptyRacesInserters runs inserters into a sub-tree emptied to
+// several levels while another goroutine calls DropEmpty in a loop. An
+// inserter that finds the sub-tree gone re-creates it and retries. Each
+// inserter then deletes its key: an insert that returned nil must still be
+// there (Delete finds it), so a drop that swallowed a concurrent insert is
+// caught; the tree keeps emptying, so the dropper keeps dropping.
+func TestDropEmptyRacesInserters(t *testing.T) {
+	ctx := testCtx(t, time.Minute)
+	h := newHarness(t, harnessOpts{frames: 2048, sub: deepFixed, latency: true})
+	const node = 77
+	emptiedMultiLevel(ctx, t, h, node, multiLevelSeeds[0])
+	st := h.forest.Subtree(node)
+	const writers, per = 8, 16
+	var drops atomic.Int32
+	stop := make(chan struct{})
+	dropDone := make(chan error, 1)
+	go func() {
+		for {
+			select {
+			case <-stop:
+				dropDone <- nil
+				return
+			default:
+			}
+			ok, err := h.forest.DropEmpty(ctx, node)
+			if err != nil {
+				dropDone <- err
+				return
+			}
+			if ok {
+				drops.Add(1)
+			}
+		}
+	}()
+	errs := make(chan error, writers)
+	for w := range writers {
+		go func() {
+			lg := h.leafLogger()
+			for i := range per {
+				k := fixedKey(deepFixed, uint64(1000+w*per+i))
+				for {
+					err := st.Insert(ctx, Entry{Key: k, Value: make([]byte, 8)}, lg)
+					if errors.Is(err, ErrTreeNotFound) {
+						if cerr := h.forest.Create(ctx, node); cerr != nil && !errors.Is(cerr, ErrTreeExists) {
+							errs <- cerr
+							return
+						}
+						continue
+					}
+					if err != nil {
+						errs <- err
+						return
+					}
+					break
+				}
+				found, err := st.Delete(ctx, k, lg)
+				if err != nil || !found {
+					errs <- fmt.Errorf("key %d inserted, then delete: found %v, %w (a drop lost the insert)", 1000+w*per+i, found, err)
+					return
+				}
+			}
+			errs <- nil
+		}()
+	}
+	var failed error
+	for range writers {
+		if err := <-errs; err != nil && failed == nil {
+			failed = err
+		}
+	}
+	close(stop)
+	if err := <-dropDone; err != nil {
+		t.Fatal(err)
+	}
+	if failed != nil {
+		t.Fatal(failed)
+	}
+	if drops.Load() < 2 {
+		t.Fatalf("%d drops ran: the race is not exercised", drops.Load())
+	}
+	if _, _, err := checkForest(h.liveSource(ctx), h.forest, h.allocs[pagefile.FileKindDense].Extent()); err != nil {
+		t.Fatal(err)
+	}
+	if d := h.reclaim.duplicates(); len(d) > 0 {
+		t.Fatalf("pages retired twice: %v", d)
 	}
 }

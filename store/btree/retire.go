@@ -84,6 +84,39 @@ func (pe *pageEdit) mapRetire(k pagefile.FileKind, page uint64, idempotent bool)
 // after every page s already holds (§15.1: metadata pages last), and marks
 // each page RETIRED in them.
 func (e *env) addRetired(ctx context.Context, s *smo, pages ...uint64) error {
+	if err := e.lockMaps(ctx, s, pages); err != nil {
+		return err
+	}
+	for _, p := range pages {
+		_, mp, _, _ := pagefile.SpaceMapLocate(e.kind, p)
+		if _, err := s.find(mp).mapRetire(e.kind, p, false); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// addRetiredLive is addRetired for the one page a merge unlinks, which may
+// belong to a sub-tree a concurrent Forest.DropEmpty already retired whole:
+// the merge's descent and latches can predate that drop, whose record leaves
+// the sub-tree's non-root pages unchanged. A page already RETIRED therefore
+// means the tree is gone and the merge has nothing to do (errDone), not that
+// the space map is corrupt.
+func (e *env) addRetiredLive(ctx context.Context, s *smo, page uint64) error {
+	if err := e.lockMaps(ctx, s, []uint64{page}); err != nil {
+		return err
+	}
+	_, mp, _, _ := pagefile.SpaceMapLocate(e.kind, page)
+	changed, err := s.find(mp).mapRetire(e.kind, page, true)
+	if err == nil && !changed {
+		return errDone
+	}
+	return err
+}
+
+// lockMaps latches the SPACE_MAP pages of pages inside s, ascending and after
+// every page s already holds (§15.1: metadata pages last).
+func (e *env) lockMaps(ctx context.Context, s *smo, pages []uint64) error {
 	var maps [maxSMOBlocks]uint64
 	n := 0
 	for _, p := range pages {
@@ -103,12 +136,6 @@ func (e *env) addRetired(ctx context.Context, s *smo, pages ...uint64) error {
 	slices.Sort(maps[:n])
 	for _, mp := range maps[:n] {
 		if _, err := e.lockPage(ctx, s, mp); err != nil {
-			return err
-		}
-	}
-	for _, p := range pages {
-		_, mp, _, _ := pagefile.SpaceMapLocate(e.kind, p)
-		if _, err := s.find(mp).mapRetire(e.kind, p, false); err != nil {
 			return err
 		}
 	}
@@ -262,17 +289,74 @@ func (dir *Directory) ResumeReleases(ctx context.Context) error {
 	return nil
 }
 
-// DropEmpty removes nodeID's sub-tree when it is one empty root leaf, and
-// reports whether it did. Under the root page's exclusive latch — the latch
-// every inserter of the sub-tree takes — it checks the root is an empty leaf,
-// clears its ROOT flag (so an inserter that reached it before the drop fails
-// its version check and re-descends) and marks it RETIRED, and deletes the
-// root-layer entry, all in one SMO record (kind 7); then it hands the page to
-// the Reclaimer. A sub-tree that is absent, not a single leaf or not empty is
-// left as it is (false, nil). Purge calls it after removing a dead dense
-// entry (format §12.10).
+// DropEmpty removes nodeID's sub-tree when every one of its leaves is empty
+// and it has at most MaxDropPages pages, and reports whether it did (sprint
+// 382 coordinator decision on task 3477 NOTE 5073: an emptied tree does not
+// always collapse to one leaf, because merges join siblings of one parent and
+// redistribution is not implemented). It reads the sub-tree's pages holding
+// no latch, then takes the exclusive latch of every page — root first, then
+// level by level, left to right (the latch order of structure
+// modifications) — and checks that no page changed since it was read (same
+// page LSN). Under those latches it clears the root's ROOT flag, marks every
+// page RETIRED and deletes the root-layer entry, all in one SMO record (kind
+// 7); then it hands the pages to the Reclaimer. Releasing the latches
+// advances every page's version, so an inserter that reached a page before
+// the drop fails its version check and re-descends, finding no sub-tree. A
+// sub-tree that is absent, holds an entry, exceeds MaxDropPages pages or
+// changed while it was read is left as it is (false, nil). Purge calls it
+// after removing a dead dense entry (format §12.10).
 func (f *Forest) DropEmpty(ctx context.Context, nodeID uint64) (bool, error) {
 	return f.drop(ctx, nodeID, true)
+}
+
+// emptyPage is one page of a sub-tree DropEmpty read: its number and the
+// page LSN it was read at.
+type emptyPage struct {
+	page, lsn uint64
+}
+
+// walkEmpty reads the sub-tree rooted at root level by level, left to right,
+// holding no latch, and returns its pages with their LSNs. ok is false when
+// a leaf holds an entry, the tree has more than MaxDropPages pages, or a page
+// does not read as a page of this tree (it changed during the walk: the
+// caller retries later).
+func (t *Tree) walkEmpty(ctx context.Context, root uint64) ([]emptyPage, bool, error) {
+	e := t.env
+	pe, _ := e.edits.Get().(*pageEdit)
+	if pe == nil {
+		pe = new(pageEdit)
+	}
+	defer e.done(pe)
+	var out []emptyPage
+	first, lvl := root, -1
+	for range MaxTreeHeight {
+		next := uint64(0)
+		for p := first; p != 0; {
+			if len(out) == MaxDropPages || !e.checkPage(p) {
+				return nil, false, nil
+			}
+			if err := t.copyPage(ctx, p, &pe.img); err != nil {
+				return nil, false, err
+			}
+			n := imgNode(&pe.img)
+			if _, ok := n.conforms(t.desc, t.owner, lvl); !ok || (n.isLeaf() && n.count != 0) {
+				return nil, false, nil
+			}
+			if lvl < 0 {
+				lvl = int(n.level)
+			}
+			if p == first {
+				next = n.leftmost
+			}
+			out = append(out, emptyPage{page: p, lsn: le.Uint64(pe.img[:])})
+			p = n.right
+		}
+		if lvl <= 0 {
+			return out, true, nil
+		}
+		first, lvl = next, lvl-1
+	}
+	return nil, false, nil
 }
 
 // drop is Forest.Drop (empty = false) and Forest.DropEmpty (empty = true).
@@ -297,10 +381,19 @@ func (f *Forest) drop(ctx context.Context, nodeID uint64, empty bool) (bool, err
 	}
 	// The sub-tree's pages, read holding no latch: the general drop runs
 	// once no writer can be inside the sub-tree (its caller's contract);
-	// DropEmpty takes only the root and checks it under its latch.
-	pages := []uint64{root}
-	if !empty {
-		pages = pages[:0]
+	// DropEmpty re-checks every page under its latch.
+	var pages []uint64
+	var seen []emptyPage
+	if empty {
+		var ok bool
+		if seen, ok, err = sub.walkEmpty(ctx, root); err != nil || !ok {
+			return false, err
+		}
+		pages = make([]uint64, len(seen))
+		for i := range seen {
+			pages[i] = seen[i].page
+		}
+	} else {
 		err := sub.walkPages(ctx, root, func(b []uint64) error {
 			if len(pages)+len(b) > MaxDropPages {
 				return ErrDropTooLarge
@@ -319,8 +412,17 @@ func (f *Forest) drop(ctx context.Context, nodeID uint64, empty bool) (bool, err
 	if err != nil {
 		return false, err
 	}
-	// Latch order: the sub-tree root, then the root-layer leaf (the order
-	// of a sub-tree root change, Tree.shrinkRoot), then space-map pages.
+	// Latch order: the sub-tree root, then (DropEmpty) its other pages
+	// top-down and left to right, then the root-layer leaf (the order of a
+	// sub-tree root change, Tree.shrinkRoot), then space-map pages. The
+	// non-root pages are held outside the SMO record (it holds at most
+	// maxSMOBlocks pages); they are not changed, only kept from changing.
+	var held []fref
+	defer func() {
+		for i := range held {
+			e.close(&held[i])
+		}
+	}()
 	rpe, err := e.lockPage(ctx, s, root)
 	if err != nil {
 		e.release(s)
@@ -329,14 +431,34 @@ func (f *Forest) drop(ctx context.Context, nodeID uint64, empty bool) (bool, err
 	rn := rpe.node()
 	if reason, ok := rn.conforms(sub.desc, sub.owner, -1); !ok || !rn.isRoot() {
 		e.release(s)
-		if !ok {
+		if !ok && !empty {
 			return false, corrupt(e.kind, root, reason)
+		}
+		if empty {
+			return false, nil
 		}
 		return false, errRestartDrop
 	}
-	if empty && (!rn.isLeaf() || rn.count != 0) {
-		e.release(s)
-		return false, nil
+	if empty {
+		changed := le.Uint64(rpe.img[:]) != seen[0].lsn
+		for _, sp := range seen[1:] {
+			if changed {
+				break
+			}
+			r, err := e.openX(ctx, sp.page)
+			if err != nil {
+				e.release(s)
+				return false, err
+			}
+			held = append(held, r)
+			changed = r.load(wLSN) != sp.lsn
+		}
+		if changed {
+			// A page changed since the walk: an insert or a modification
+			// raced the drop. Leave the sub-tree; purge retries later.
+			e.release(s)
+			return false, nil
+		}
 	}
 	// No root grow inside the SMO (FINDINGS 4652, 4656 on task 3436): an
 	// empty layer means the sub-tree's entry went away since the read.
@@ -395,6 +517,10 @@ func (f *Forest) drop(ctx context.Context, nodeID uint64, empty bool) (bool, err
 	if err != nil {
 		return false, err
 	}
+	for i := range held {
+		e.close(&held[i])
+	}
+	held = nil
 	e.retire(pages...)
 	if uerr == nil && !isRoot && underfull(u) {
 		return true, f.layer.merge(ctx, key[:], 0)

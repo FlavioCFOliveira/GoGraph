@@ -3,8 +3,10 @@ package btree
 import (
 	"context"
 	"errors"
+	"flag"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -12,6 +14,7 @@ import (
 	"go.uber.org/goleak"
 
 	"github.com/FlavioCFOliveira/GoGraph/internal/synclatency"
+	"github.com/FlavioCFOliveira/GoGraph/internal/testlayers"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
@@ -20,9 +23,26 @@ import (
 // TestMain verifies that no goroutine outlives the tests: the harness starts
 // the evictor's and the WAL's goroutines, and every tree operation must leave
 // none behind (CLAUDE.md, goleak in every goroutine-owning package's tests).
+//
+// The short layer runs every rapid property with shortRapidChecks checks
+// instead of rapid's default 100, to stay within the package budget of
+// docs/test-layers.md under -race; the soak layer (and an explicit
+// -rapid.checks) keeps the full count. Every defect these properties found
+// failed within the first 20 checks.
 func TestMain(m *testing.M) {
+	flag.Parse()
+	explicit := false
+	flag.Visit(func(f *flag.Flag) { explicit = explicit || f.Name == "rapid.checks" })
+	if !explicit && !testlayers.IsSoak {
+		if err := flag.Set("rapid.checks", strconv.Itoa(shortRapidChecks)); err != nil {
+			panic(err)
+		}
+	}
 	goleak.VerifyTestMain(m)
 }
+
+// shortRapidChecks is the rapid check count of the short layer.
+const shortRapidChecks = 40
 
 // harnessOpts configures newHarness. The zero value is a 256-frame cache,
 // the default WAL buffer, no fsync latency and unbounded pending allocations.
