@@ -19,30 +19,36 @@ import (
 // streamed (internal/snapstream, CRC32C verified at the end of each) into the
 // external sorts, then the slots are joined with their label-column records.
 //
-// The sorts, and what the old engine's restore made of each record
-// (store/snapshot ApplyLabelsToGraph, internal/snaprestore appliers,
-// graph/lpg edge_slot_reltype*.go, cypher/reltype_instance.go):
+// The sorts, and what the previous engine's restore made of each record
+// (store/snapshot ApplyLabelsToGraph and legacy_undirected.go,
+// internal/snaprestore appliers, graph/lpg edge_slot_reltype*.go and
+// SetEdgeLabel, cypher/reltype_instance.go):
 //
 //   - nodes (oldID ‖ tag ‖ seq): mapper.bin keys, tombstones.bin ids,
 //     labels.bin node labels, properties.bin node properties. A node is an id
 //     the mapper names and no tombstone retires; a later property record of
-//     the same key replaces an earlier one (file order).
+//     the same key replaces an earlier one (file order). A version-1 mapper
+//     holds raw UTF-8 keys, re-encoded with the store codec (string keys
+//     only).
 //   - slots (src ‖ dst ‖ handle ‖ pos): csr.bin edge slots. Within a pair the
 //     order (handle, pos) is the canonical slot order the per-slot label
-//     ordinals index (graph/lpg canonicalPairSlots: a stable sort of the
-//     pair's slots by handle).
-//   - cells (src ‖ dst ‖ ordinal ‖ seq): labels.bin per-slot relationship
-//     types. The first record of an ordinal fills the slot's cell; a later
-//     record with another name finds the cell occupied and joins the pair's
-//     overflow list (lpgrestore.LabelSlotOccupied); a record whose ordinal
-//     names no slot changes nothing.
-//   - pairs (src ‖ dst ‖ class ‖ …): the pair aggregates (overflow types,
-//     cell types, properties.bin edge records) and, per handle,
+//     ordinals index (graph/lpg canonicalPairSlots). A legacy undirected
+//     csr.bin without a handle column first gets the mirror handles the
+//     previous engine's loader assigned (mirror.go).
+//   - cells (src ‖ dst ‖ ordinal ‖ seq): version-2 labels.bin per-slot types.
+//     The first record of an ordinal fills the slot's cell; a later record
+//     with another name finds the cell occupied and joins the pair's overflow
+//     list (lpgrestore.LabelSlotOccupied); a record naming no slot changes
+//     nothing. A version-1 labels.bin names pairs instead (pair kind
+//     kindPairLabel): its first type fills every cell of the pair, every later
+//     distinct one joins the overflow list (graph/lpg setEdgeLabelLocked).
+//   - pairs (a ‖ b ‖ class ‖ …): the pair aggregates and, per handle, the
 //     edgehandles.bin records and the slots with their cells.
 type pipeline[N comparable, W any] struct {
+	codec  txn.Codec[N]
 	wcodec txn.WeightCodec[W]
 	src    snapstream.Source
-	refs   map[uint64]uint64
+	refs   map[uint64][]RelRef
 	stats  *Report
 	ns     *sorter // node facts
 	ss     *sorter // slots
@@ -52,8 +58,23 @@ type pipeline[N comparable, W any] struct {
 	idPath string
 	rec    []byte
 	wbuf   []byte
-	chunk  int
-	seq    uint64
+	kbuf   []byte
+	// conflicts names the first legacyConflictLimit folding conflicts;
+	// nConflicts counts them all.
+	conflicts  []string
+	nConflicts int
+	chunk      int
+	seq        uint64
+	// fold selects the legacy undirected fold: pair records keyed by the
+	// unordered pair, the direction in each record.
+	fold bool
+	// slotProps is the properties.bin edge rule of manifest version 6 on:
+	// pair records describe the slots without a handle only. Before, they
+	// describe every slot of the pair.
+	slotProps bool
+	// compat reports a history written before rmp #3138, whose folding also
+	// compares the two directions' pair properties.
+	compat bool
 }
 
 // streamBatch is the number of records one reader call returns.
@@ -65,7 +86,8 @@ func (p *pipeline[N, W]) nextSeq() uint64 {
 	return p.seq
 }
 
-// newSorts creates the four sorts of the streaming step.
+// newSorts creates the four sorts of the streaming step. A sort holds no
+// memory until records reach it.
 func (p *pipeline[N, W]) newSorts() error {
 	var err error
 	if p.ns, err = newSorter(p.runDir, "nodes", p.chunk, compareRecords); err != nil {
@@ -90,13 +112,15 @@ func (p *pipeline[N, W]) release() {
 	}
 }
 
-// stream reads every component of the snapshot into the sorts.
+// stream reads every component of the snapshot into the sorts. csr.bin goes
+// first: the mirror-handle rebuild runs its own sorts while the others are
+// still empty, so at most three sort buffers are filled at once.
 func (p *pipeline[N, W]) stream(ctx context.Context) error {
 	if p.src == nil {
 		return nil
 	}
 	steps := []func(context.Context) error{
-		p.streamMapper, p.streamTombstones, p.streamLabels, p.streamProperties, p.streamEdgeHandles, p.streamCSR,
+		p.streamCSR, p.streamMapper, p.streamTombstones, p.streamLabels, p.streamProperties, p.streamEdgeHandles,
 	}
 	for _, step := range steps {
 		if err := ctx.Err(); err != nil {
@@ -109,6 +133,15 @@ func (p *pipeline[N, W]) stream(ctx context.Context) error {
 	return nil
 }
 
+// pairOf returns the pair key and the direction of the directed pair
+// (src, dst): itself, or, when folding, the unordered pair.
+func (p *pipeline[N, W]) pairOf(src, dst uint64) (a, b uint64, dir byte) {
+	if p.fold && src > dst {
+		return dst, src, dirRev
+	}
+	return src, dst, dirFwd
+}
+
 // nodeRec starts a node-fact record.
 func (p *pipeline[N, W]) nodeRec(id graph.NodeID, tag byte) []byte {
 	b := appendU64(p.rec[:0], uint64(id))
@@ -116,12 +149,26 @@ func (p *pipeline[N, W]) nodeRec(id graph.NodeID, tag byte) []byte {
 	return appendU64(b, p.nextSeq())
 }
 
-// pairRec starts a pair-fact record of class classPair.
-func (p *pipeline[N, W]) pairRec(src, dst graph.NodeID, kind byte) []byte {
-	b := appendU64(p.rec[:0], uint64(src))
-	b = appendU64(b, uint64(dst))
-	b = append(b, classPair, kind)
+// pairRec starts a pair-fact record of class classPair for the directed pair
+// (src, dst).
+func (p *pipeline[N, W]) pairRec(src, dst uint64, kind byte) []byte {
+	a, c, dir := p.pairOf(src, dst)
+	b := appendU64(p.rec[:0], a)
+	b = appendU64(b, c)
+	b = append(b, classPair, kind, dir)
 	return appendU64(b, p.nextSeq())
+}
+
+// handleRec starts a handle-fact record of class classHandle for the directed
+// pair (src, dst); ord is the record's sequence number or the slot position.
+func (p *pipeline[N, W]) handleRec(src, dst, handle uint64, kind byte, ord uint64) []byte {
+	a, c, dir := p.pairOf(src, dst)
+	b := appendU64(p.rec[:0], a)
+	b = appendU64(b, c)
+	b = append(b, classHandle)
+	b = appendU64(b, handle)
+	b = append(b, kind, dir)
+	return appendU64(b, ord)
 }
 
 // add adds rec to s and keeps rec's backing array for reuse.
@@ -159,18 +206,41 @@ func (p *pipeline[N, W]) streamMapper(ctx context.Context) (err error) {
 		return fmt.Errorf("migrate: open mapper.bin: %w", err)
 	}
 	defer func() { err = errors.Join(err, r.Close()) }()
-	if v := r.Info().Version; v != mapperKeyCodecVersion {
+	v := r.Info().Version
+	if v != mapperRawKeyVersion && v != mapperKeyCodecVersion {
 		return fmt.Errorf("%w: mapper.bin version %d", ErrSourceInvalid, v)
 	}
 	return readAll(ctx, r.Read, func(recs []snapstream.MapperRecord) error {
 		for i := range recs {
+			key := recs[i].Key
+			if v == mapperRawKeyVersion {
+				var err error
+				if key, err = p.encodeRawKey(key); err != nil {
+					return err
+				}
+			}
 			b := p.nodeRec(recs[i].ID, tagNodeKey)
-			if err := p.add(p.ns, append(b, recs[i].Key...)); err != nil {
+			if err := p.add(p.ns, append(b, key...)); err != nil {
 				return err
 			}
 		}
 		return nil
 	})
+}
+
+// encodeRawKey re-encodes a version-1 mapper key, raw UTF-8, with the store
+// codec. Version 1 predates key codecs and held string keys only.
+func (p *pipeline[N, W]) encodeRawKey(raw []byte) ([]byte, error) {
+	n, ok := any(string(raw)).(N)
+	if !ok {
+		return nil, fmt.Errorf("%w: mapper.bin version 1 holds string keys, the store key type is not string", ErrSourceInvalid)
+	}
+	out, err := p.codec.Encode(p.kbuf[:0], n)
+	if err != nil {
+		return nil, fmt.Errorf("%w: encode key: %w", ErrSourceInvalid, err)
+	}
+	p.kbuf = out
+	return out, nil
 }
 
 // streamTombstones streams tombstones.bin.
@@ -191,16 +261,15 @@ func (p *pipeline[N, W]) streamTombstones(ctx context.Context) (err error) {
 }
 
 // streamLabels streams labels.bin: node labels to the node sort, per-slot
-// relationship types to the cell sort, overflow types to the pair sort.
+// relationship types to the cell sort, overflow and version-1 pair types to
+// the pair sort.
 func (p *pipeline[N, W]) streamLabels(ctx context.Context) (err error) {
 	r, err := p.src.Labels()
 	if err != nil {
 		return fmt.Errorf("migrate: open labels.bin: %w", err)
 	}
 	defer func() { err = errors.Join(err, r.Close()) }()
-	if !r.Info().PerSlot {
-		return fmt.Errorf("%w: labels.bin version %d has no per-slot records", ErrSourceInvalid, r.Info().Version)
-	}
+	perSlot := r.Info().PerSlot
 	err = readAll(ctx, r.ReadNodes, func(recs []snapstream.NodeLabel) error {
 		for i := range recs {
 			b := appendStr(p.nodeRec(recs[i].ID, tagNodeLabel), recs[i].Label)
@@ -216,17 +285,20 @@ func (p *pipeline[N, W]) streamLabels(ctx context.Context) (err error) {
 	return readAll(ctx, r.ReadEdges, func(recs []snapstream.EdgeLabel) error {
 		for i := range recs {
 			el := &recs[i]
-			if el.Slot == snapstream.EdgeLabelSlotOverflow {
-				if err := p.add(p.rs, appendStr(p.pairRec(el.Src, el.Dst, kindOverflow), el.Label)); err != nil {
-					return err
-				}
-				continue
+			src, dst := uint64(el.Src), uint64(el.Dst)
+			switch {
+			case !perSlot:
+				err = p.add(p.rs, appendStr(p.pairRec(src, dst, kindPairLabel), el.Label))
+			case el.Slot == snapstream.EdgeLabelSlotOverflow:
+				err = p.add(p.rs, appendStr(p.pairRec(src, dst, kindOverflow), el.Label))
+			default:
+				b := appendU64(p.rec[:0], src)
+				b = appendU64(b, dst)
+				b = appendU32(b, el.Slot)
+				b = appendU64(b, p.nextSeq())
+				err = p.add(p.ls, appendStr(b, el.Label))
 			}
-			b := appendU64(p.rec[:0], uint64(el.Src))
-			b = appendU64(b, uint64(el.Dst))
-			b = appendU32(b, el.Slot)
-			b = appendU64(b, p.nextSeq())
-			if err := p.add(p.ls, appendStr(b, el.Label)); err != nil {
+			if err != nil {
 				return err
 			}
 		}
@@ -263,7 +335,7 @@ func (s *propSink[N, W]) EdgeProperty(src, dst graph.NodeID, key string, v lpg.P
 		return
 	}
 	s.n++
-	b, err := appendProp(s.p.pairRec(src, dst, kindPairProp), key, v)
+	b, err := appendProp(s.p.pairRec(uint64(src), uint64(dst), kindPairProp), key, v)
 	if err == nil {
 		err = s.p.add(s.p.rs, b)
 	}
@@ -305,16 +377,11 @@ func (s handleSink[N, W]) EdgeHandle(src, dst graph.NodeID, handle uint64, label
 		return nil // the old restore ignores such a record
 	}
 	if len(labels) > 0 {
-		if err := p.add(p.rs, appendStr(p.pairRec(src, dst, kindUnion), labels[0])); err != nil {
+		if err := p.add(p.rs, appendStr(p.pairRec(uint64(src), uint64(dst), kindUnion), labels[0])); err != nil {
 			return err
 		}
 	}
-	b := appendU64(p.rec[:0], uint64(src))
-	b = appendU64(b, uint64(dst))
-	b = append(b, classHandle)
-	b = appendU64(b, handle)
-	b = append(b, kindRecord)
-	b = appendU64(b, p.nextSeq())
+	b := p.handleRec(uint64(src), uint64(dst), handle, kindRecord, p.nextSeq())
 	b = binary.AppendUvarint(b, uint64(len(labels)))
 	for _, l := range labels {
 		b = appendStr(b, l)
@@ -344,7 +411,10 @@ func (p *pipeline[N, W]) streamEdgeHandles(ctx context.Context) error {
 }
 
 // streamCSR streams csr.bin into the slot sort, each weight converted to the
-// paged store's encoding.
+// paged store's encoding. A legacy undirected csr.bin without a handle column
+// goes through the mirror-handle rebuild first (mirror.go); any other
+// handle-less csr.bin keeps handle 0 on every slot, as the previous engine's
+// loader did.
 func (p *pipeline[N, W]) streamCSR(ctx context.Context) (err error) {
 	r, err := p.src.CSR()
 	if err != nil {
@@ -352,8 +422,8 @@ func (p *pipeline[N, W]) streamCSR(ctx context.Context) (err error) {
 	}
 	defer func() { err = errors.Join(err, r.Close()) }()
 	info := r.Info()
-	if !info.HasHandles {
-		return fmt.Errorf("%w: csr.bin carries no handle column", ErrSourceInvalid)
+	if p.fold && !info.HasHandles {
+		return p.rebuildMirrorHandles(ctx, r, &info)
 	}
 	return readAll(ctx, r.Read, func(edges []snapstream.CSREdge) error {
 		for i := range edges {
@@ -362,16 +432,21 @@ func (p *pipeline[N, W]) streamCSR(ctx context.Context) (err error) {
 			if err != nil {
 				return err
 			}
-			b := appendU64(p.rec[:0], uint64(e.Src))
-			b = appendU64(b, uint64(e.Dst))
-			b = appendU64(b, e.Handle)
-			b = appendU64(b, e.Slot)
-			if err := p.add(p.ss, append(b, w...)); err != nil {
+			if err := p.addSlot(uint64(e.Src), uint64(e.Dst), e.Handle, e.Slot, w); err != nil {
 				return err
 			}
 		}
 		return nil
 	})
+}
+
+// addSlot adds one slot to the slot sort: src ‖ dst ‖ handle ‖ pos ‖ weight.
+func (p *pipeline[N, W]) addSlot(src, dst, handle, pos uint64, weight []byte) error {
+	b := appendU64(p.rec[:0], src)
+	b = appendU64(b, dst)
+	b = appendU64(b, handle)
+	b = appendU64(b, pos)
+	return p.add(p.ss, append(b, weight...))
 }
 
 // weight converts one csr.bin weight to the bytes of the paged store's weight
@@ -438,6 +513,7 @@ func (p *pipeline[N, W]) joinSlots(ctx context.Context) (err error) {
 			copy(pair[:], rec[:pairKeyLen])
 			have, ordinal = true, 0
 		}
+		src, dst := binary.BigEndian.Uint64(pair[:8]), binary.BigEndian.Uint64(pair[8:])
 		// Skip the cell records of earlier pairs and earlier ordinals: they
 		// name no slot.
 		for lc.valid && cellBefore(lc.rec, pair[:], ordinal) {
@@ -456,33 +532,19 @@ func (p *pipeline[N, W]) joinSlots(ctx context.Context) (err error) {
 				cell = append(cell, name...)
 				hasCell = true
 			case !bytes.Equal(name, cell):
-				b := p.rec[:0]
-				b = append(b, pair[:]...)
-				b = append(b, classPair, kindOverflow)
-				b = appendU64(b, p.nextSeq())
-				if err := p.add(p.rs, appendBlob(b, name)); err != nil {
+				if err := p.add(p.rs, appendBlob(p.pairRec(src, dst, kindOverflow), name)); err != nil {
 					return err
 				}
 			}
 			lc.advance()
 		}
 		if hasCell {
-			b := p.rec[:0]
-			b = append(b, pair[:]...)
-			b = append(b, classPair, kindUnion)
-			b = appendU64(b, p.nextSeq())
-			if err := p.add(p.rs, appendBlob(b, cell)); err != nil {
+			if err := p.add(p.rs, appendBlob(p.pairRec(src, dst, kindUnion), cell)); err != nil {
 				return err
 			}
 		}
-		// The slot: src ‖ dst ‖ classHandle ‖ handle ‖ kindSlot ‖ pos ‖
-		// hasCell ‖ cell ‖ weight.
-		b := p.rec[:0]
-		b = append(b, pair[:]...)
-		b = append(b, classHandle)
-		b = append(b, rec[16:24]...) // handle
-		b = append(b, kindSlot)
-		b = append(b, rec[24:32]...) // pos
+		// The slot: … ‖ hasCell ‖ cell ‖ weight.
+		b := p.handleRec(src, dst, binary.BigEndian.Uint64(rec[16:24]), kindSlot, binary.BigEndian.Uint64(rec[24:32]))
 		if hasCell {
 			b = append(b, 1)
 		} else {

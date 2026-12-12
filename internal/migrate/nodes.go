@@ -26,6 +26,10 @@ import (
 // codec's bytes, the user-key bytes of the paged store.
 const mapperKeyCodecVersion = 2
 
+// mapperRawKeyVersion is the mapper.bin version whose keys are raw UTF-8
+// strings (written before key codecs).
+const mapperRawKeyVersion = 1
+
 // nodes returns the node stream of the build. It must be read to the end
 // before [pipeline.rels] runs: it writes the identity file.
 func (p *pipeline[N, W]) nodes(ctx context.Context) iter.Seq2[*bulk.Node, error] {

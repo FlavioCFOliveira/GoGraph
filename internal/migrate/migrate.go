@@ -30,8 +30,7 @@ import (
 //  1. Gate ([CrashpointGate]): resume an interrupted publication, take the
 //     source's lock, remove stale staging, open the snapshot, scan the WAL
 //     tail ([ScanTail]), check the free space, and normalise through the
-//     previous engine's recovery when the streaming path cannot read the
-//     store (normalize.go).
+//     previous engine's recovery when the tail needs it (normalize.go).
 //  2. Stream ([CrashpointStream]): every snapshot component into the
 //     external sorts.
 //  3. Sort ([CrashpointSort]): the slots joined with their label cells.
@@ -145,9 +144,10 @@ type Report struct {
 	// live node (tombstoned or never named by the mapper); the previous
 	// engine resolved no such relationship.
 	DroppedRels uint64
-	// MultiTypedRels counts relationships the previous engine reported with
-	// more than one type; each keeps the one type(r) returned (the smallest).
-	MultiTypedRels uint64
+	// SplitRels counts old relationships the previous engine reported with
+	// more than one type; each became one paged relationship per type (user
+	// decision 551), which adds SplitAddedRels relationships in all.
+	SplitRels, SplitAddedRels uint64
 	// TailTxns is the number of old WAL transactions replayed.
 	TailTxns int
 	// Duration is the wall time.
@@ -284,7 +284,7 @@ func Migrate[N comparable, W any](ctx context.Context, cfg Config[N, W]) (rep *R
 	crashpoint.Breakpoint(CrashpointPublish)
 	rep.Duration = time.Since(start)
 	cfg.Logger.Info("migrate: published", "dir", dir, "backup", backup, "nodes", rep.Nodes, "rels", rep.Rels,
-		"dropped_rels", rep.DroppedRels, "multi_typed_rels", rep.MultiTypedRels, "duration", rep.Duration)
+		"dropped_rels", rep.DroppedRels, "split_rels", rep.SplitRels, "split_added_rels", rep.SplitAddedRels, "duration", rep.Duration)
 	return rep, nil
 }
 
@@ -364,7 +364,6 @@ func openGate[N comparable, W any](ctx context.Context, cfg *Config[N, W], dir, 
 			WALPath: filepath.Join(dir, "wal"), Manifest: m,
 		},
 	}
-	why := ""
 	if src != nil {
 		g.tcfg.SnapshotDir = snapDir
 		u, s := src.LegacyShape()
@@ -372,18 +371,12 @@ func openGate[N comparable, W any](ctx context.Context, cfg *Config[N, W], dir, 
 		if err := seedSchema(src, &g.tcfg); err != nil {
 			return nil, err
 		}
-		if why, err = shapeGap(src, m); err != nil {
-			return nil, err
-		}
 	}
-	if err := checkSpace(dir, work, m, why != ""); err != nil {
-		return nil, err
-	}
+	why := ""
 	switch {
-	case why != "":
 	case !hasWAL(dir):
 		// A snapshot-only store (cmd/gograph-import writes one): no tail.
-		g.tail = TailReport{Refs: map[uint64]uint64{}, Constraints: g.tcfg.Constraints, Indexes: g.tcfg.Indexes}
+		g.tail = TailReport{Refs: map[uint64][]RelRef{}, Constraints: g.tcfg.Constraints, Indexes: g.tcfg.Indexes}
 		if m != nil {
 			g.tail.SnapshotCommitTS = m.CommitTS
 		}
@@ -397,6 +390,9 @@ func openGate[N comparable, W any](ctx context.Context, cfg *Config[N, W], dir, 
 		case g.tail.ConstraintDDL > 0:
 			why = "the WAL tail changes the constraint set"
 		}
+	}
+	if err := checkSpace(dir, work, m, why != ""); err != nil {
+		return nil, err
 	}
 	if why == "" {
 		return g, nil
@@ -464,52 +460,6 @@ func seedSchema[N comparable, W any](src snapstream.Source, tcfg *TailConfig[N, 
 	}
 	tcfg.Constraints, tcfg.Indexes = constraintRecords(cr.Specs), indexRecords(ir.Specs)
 	return nil
-}
-
-// shapeGap returns why the streaming path cannot read the snapshot, "" when
-// it can: the record formats it reads are those of a current-format snapshot
-// of a directed multigraph.
-func shapeGap(src snapstream.Source, m *snapshot.Manifest) (why string, err error) {
-	if u, s := src.LegacyShape(); u || s {
-		return "legacy undirected or simple-graph store", nil
-	}
-	if m.Version < snapshot.ManifestVersionSlotProps {
-		return fmt.Sprintf("manifest version %d", m.Version), nil
-	}
-	mr, err := src.Mapper()
-	if err != nil {
-		return "", fmt.Errorf("migrate: open mapper.bin: %w", err)
-	}
-	mv := mr.Info().Version
-	if err := mr.Close(); err != nil {
-		return "", fmt.Errorf("migrate: close mapper.bin: %w", err)
-	}
-	if mv != mapperKeyCodecVersion {
-		return fmt.Sprintf("mapper.bin version %d", mv), nil
-	}
-	lr, err := src.Labels()
-	if err != nil {
-		return "", fmt.Errorf("migrate: open labels.bin: %w", err)
-	}
-	perSlot := lr.Info().PerSlot
-	if err := lr.Close(); err != nil {
-		return "", fmt.Errorf("migrate: close labels.bin: %w", err)
-	}
-	if !perSlot {
-		return "labels.bin without per-slot records", nil
-	}
-	cr, err := src.CSR()
-	if err != nil {
-		return "", fmt.Errorf("migrate: open csr.bin: %w", err)
-	}
-	handles := cr.Info().HasHandles
-	if err := cr.Close(); err != nil {
-		return "", fmt.Errorf("migrate: close csr.bin: %w", err)
-	}
-	if !handles {
-		return "csr.bin without a handle column", nil
-	}
-	return "", nil
 }
 
 // checkSpace checks, before anything is written, that the scratch and the
@@ -605,8 +555,13 @@ func build[N comparable, W any](ctx context.Context, cfg *Config[N, W], g *gate[
 	}
 	share := cfg.MemoryBytes / 2
 	p := &pipeline[N, W]{
-		wcodec: cfg.WeightCodec, src: g.src, refs: g.tail.Refs, stats: rep,
-		runDir: runDir, chunk: int(min(share/4, 1<<30)),
+		codec: cfg.Codec, wcodec: cfg.WeightCodec, src: g.src, refs: g.tail.Refs, stats: rep,
+		runDir: runDir, chunk: int(min(share/4, 1<<30)), compat: g.tail.Compat, slotProps: true,
+	}
+	if g.src != nil {
+		undirected, _ := g.src.LegacyShape()
+		p.fold = undirected
+		p.slotProps = g.src.ManifestVersion() >= snapshot.ManifestVersionSlotProps
 	}
 	defer p.release()
 	if err := p.newSorts(); err != nil {
@@ -629,7 +584,7 @@ func build[N comparable, W any](ctx context.Context, cfg *Config[N, W], g *gate[
 		return fmt.Errorf("migrate: bulk build: %w", err)
 	}
 	cfg.Logger.Info("migrate: paged store built", "nodes", stats.Nodes, "rels", stats.Rels,
-		"dropped_rels", rep.DroppedRels, "multi_typed_rels", rep.MultiTypedRels)
+		"dropped_rels", rep.DroppedRels, "split_rels", rep.SplitRels, "split_added_rels", rep.SplitAddedRels)
 	return nil
 }
 

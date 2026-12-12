@@ -17,14 +17,18 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/store/snapshot"
 )
 
-// normalize.go — the previous engine's recovery, embedded for the stores the
-// streaming path cannot read (user decision of 2026-12-12).
+// normalize.go — the previous engine's recovery, embedded for the WAL tails
+// only it can replay (user decision of 2026-12-12).
 //
-// A legacy undirected or simple-graph store, a history written before rmp
-// #3138, a snapshot without a WAL redo position, a snapshot in a format
-// older than the current one (manifest before version 6, labels.bin without
-// per-slot records, csr.bin without handles, mapper.bin with raw keys), and a
-// tail that changes the constraint set are first normalised: the source
+// Every snapshot format, legacy undirected and simple-graph stores included,
+// is migrated by the streaming path (decision 543: mirror handles rebuilt by
+// external sort, mirror.go; the fold, relations.go). Normalisation is kept
+// for the tails that genuinely need the previous engine: a committed
+// transaction above a legacy undirected or simple-graph snapshot (old edge
+// semantics), in a history written before rmp #3138, or above a snapshot
+// without a WAL redo position ([ErrTailNeedsOldRecovery]); and a tail that
+// changes the constraint set (its final state must be validated by the bulk
+// build). Such a store is first normalised: the source
 // directory is copied to the scratch directory (the source is never written),
 // the previous engine's recovery opens the copy — replaying the tail with the
 // old semantics, migrating a legacy shape — and the recovered graph is

@@ -29,20 +29,31 @@ const (
 )
 
 // Relationship-fact classes and kinds (the pair sort, keyed
-// src ‖ dst ‖ class ‖ …). Class pairFacts sorts before class handleFacts, so
-// a pair's aggregate is complete before its first slot.
+// a ‖ b ‖ class ‖ …, where (a, b) is the directed pair (src, dst), or, for a
+// legacy undirected store being folded, the unordered pair (lo, hi) with the
+// direction in the record). Class classPair sorts before class classHandle,
+// so a pair's aggregates are complete before its first slot.
 const (
 	classPair   byte = 0
 	classHandle byte = 1
 
-	// Pair kinds (src ‖ dst ‖ classPair ‖ kind ‖ seq ‖ payload).
-	kindOverflow byte = 0 // a type of the pair's overflow list
-	kindUnion    byte = 1 // a type of one of the pair's slot cells
-	kindPairProp byte = 2 // a properties.bin edge record
+	// Pair kinds (a ‖ b ‖ classPair ‖ kind ‖ dir ‖ seq ‖ payload).
+	kindOverflow  byte = 0 // a type of the pair's overflow list
+	kindUnion     byte = 1 // a type of one of the pair's slot cells
+	kindPairProp  byte = 2 // a properties.bin edge record
+	kindPairLabel byte = 3 // a labels.bin version-1 pair type (SetEdgeLabel)
 
-	// Handle kinds (src ‖ dst ‖ classHandle ‖ handle ‖ kind ‖ seq|pos ‖ payload).
+	// Handle kinds (a ‖ b ‖ classHandle ‖ handle ‖ kind ‖ dir ‖ seq|pos ‖
+	// payload): every record of a handle before its slots.
 	kindRecord byte = 0 // an edgehandles.bin record
 	kindSlot   byte = 1 // a csr.bin slot
+)
+
+// Directions of a folded pair's records: dirFwd is lo→hi (and every record of
+// a store that is not folded), dirRev is hi→lo.
+const (
+	dirFwd byte = 0
+	dirRev byte = 1
 )
 
 // pairKeyLen is the length of the src ‖ dst prefix of a pair-keyed record.

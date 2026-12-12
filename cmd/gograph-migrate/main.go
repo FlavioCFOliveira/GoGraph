@@ -16,7 +16,8 @@
 // Node and relationship ids are not preserved: the paged store assigns dense
 // ids, so id(n) and id(r) change while every relationship keeps its endpoints,
 // type, weight and properties. A relationship the previous engine reported
-// with several types keeps the one type(r) returned.
+// with several types becomes one relationship per type, each with the same
+// endpoints, weight and properties.
 //
 // The store's node keys are strings and its weights float64, the
 // configuration the Cypher engine and store.Open use.
@@ -81,9 +82,9 @@ func run(ctx context.Context, args []string, out, logw io.Writer) error {
 	}
 	_, err = fmt.Fprintf(out,
 		"migrated %s in %v: %d nodes, %d relationships, %d tail transactions replayed; "+
-			"%d relationships without a live endpoint dropped, %d multi-typed relationships reduced to one type; "+
+			"%d relationships without a live endpoint dropped, %d multi-typed relationships split into one per type (%d added); "+
 			"normalised through the previous engine: %t; backup %s\n",
-		rep.Dir, rep.Duration, rep.Nodes, rep.Rels, rep.TailTxns, rep.DroppedRels, rep.MultiTypedRels,
+		rep.Dir, rep.Duration, rep.Nodes, rep.Rels, rep.TailTxns, rep.DroppedRels, rep.SplitRels, rep.SplitAddedRels,
 		rep.Normalized, rep.BackupDir)
 	return err
 }

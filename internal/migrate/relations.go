@@ -7,34 +7,54 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"slices"
+	"strings"
 
 	"github.com/FlavioCFOliveira/GoGraph/internal/crashpoint"
 	"github.com/FlavioCFOliveira/GoGraph/store/bulk"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
+	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
 )
 
 // relations.go — step 4 (identity) and the relationship stream of the build.
 //
-// The pair sort is scanned in (src, dst) order. Each slot becomes one
-// relationship whose type and properties are what the old engine reported
-// for it (cypher/reltype_instance.go, the snaprestore appliers):
+// The pair sort is scanned in pair order. Each old relationship becomes one
+// paged relationship per type it carried (user decision 551): same endpoints,
+// weight and properties. Its types and properties are what the previous
+// engine reported for it (cypher/reltype_instance.go, the snaprestore
+// appliers):
 //
-//   - type: from the slot's edgehandles.bin record when it carries a type;
-//     else, for a slot with a handle, from its cell type and the pair's
-//     overflow types; else (handle 0) from every cell type of the pair and its
-//     overflow types. A relationship of the paged engine has exactly one type,
-//     so the type is the one type(r) returned — the smallest name of the set
-//     (cypher pickEdgeType) — and a set of more than one name is counted in
-//     [Report.MultiTypedRels]. No type at all is the empty type, as the paged
-//     engine stores an untyped edge (paged.DefaultRelType).
+//   - types: the types of its edgehandles.bin record when it has any; else,
+//     for a slot with a handle, its cell type (a per-slot record, or the
+//     first version-1 pair type) and the pair's overflow types; else
+//     (handle 0) every cell type of the pair and its overflow types. No type
+//     at all is the empty type, as the paged engine stores an untyped edge
+//     (paged.DefaultRelType). A relationship with n > 1 types is counted in
+//     [Report.SplitRels] and adds n-1 to [Report.SplitAddedRels].
 //   - properties: the edgehandles.bin record's set (it replaces the slot's);
-//     else, for a slot without a handle, the pair's properties.bin edge
-//     records (a later record of a key replacing an earlier one); else none.
+//     else the pair's properties.bin edge records (a later record of a key
+//     replacing an earlier one) for a slot without a handle, or for every
+//     slot before manifest version 6; else none.
+//
+// A legacy undirected store is folded as the previous engine's recovery did
+// (store/recovery legacy_fold.go): per unordered pair lo < hi and handle, one
+// relationship lo→hi — the lo→hi arc, or the hi→lo arc re-oriented when it
+// has no lo→hi mirror — whose types, properties and overflow types are the
+// lo→hi direction's, completed by the hi→lo direction's where lo→hi holds
+// none. Two directions that both hold a value and disagree (a cell type, a
+// record's type set, the overflow set, a property of one relationship, or,
+// for a history written before rmp #3138, a pair property) fail the
+// migration with an error wrapping recovery.ErrLegacyMirrorConflict, as that
+// recovery refuses the store. A self-loop has one direction.
 //
 // Endpoints are translated to paged ids by walking the identity file twice:
-// once in source order during the scan, once in target order after a sort by
-// target. A relationship with an endpoint that is no live node is dropped and
-// counted in [Report.DroppedRels].
+// once in source order during the scan (the source of every relationship is
+// the pair's first id), once in target order after a sort by target. A
+// relationship with an endpoint that is no live node is dropped and counted
+// in [Report.DroppedRels].
+
+// legacyConflictLimit bounds how many folding conflicts the error names.
+const legacyConflictLimit = 16
 
 // rels returns the relationship stream of the build. It runs after the node
 // stream completed.
@@ -44,34 +64,6 @@ func (p *pipeline[N, W]) rels(ctx context.Context) iter.Seq2[*bulk.Rel, error] {
 			yield(nil, err)
 		}
 	}
-}
-
-// pairState is the aggregate of the pair being scanned.
-type pairState struct {
-	overflow map[string]struct{}
-	union    map[string]struct{}
-	propAt   map[string]int
-	props    []bulk.Property
-	srcNew   uint64
-	srcLive  bool
-}
-
-// reset empties the state for a new pair.
-func (s *pairState) reset() {
-	clear(s.overflow)
-	clear(s.union)
-	clear(s.propAt)
-	clear(s.props)
-	s.props = s.props[:0]
-}
-
-// handleRecord is the last edgehandles.bin record of the handle being
-// scanned.
-type handleRecord struct {
-	labels []string
-	props  []bulk.Property
-	handle uint64
-	valid  bool
 }
 
 // emitRels runs the relationship stream.
@@ -120,8 +112,8 @@ func (p *pipeline[N, W]) emitRels(ctx context.Context, yield func(*bulk.Rel, err
 		}
 		rel.Dst, rel.Props = dstNew, props
 		if handle != 0 {
-			if _, ok := p.refs[handle]; ok {
-				p.refs[handle] = next
+			if refs, ok := p.refs[handle]; ok {
+				p.refs[handle] = append(refs, RelRef{ID: next, Type: rel.Type})
 			}
 		}
 		next++
@@ -139,8 +131,61 @@ func (p *pipeline[N, W]) emitRels(ctx context.Context, yield func(*bulk.Rel, err
 	return c.err
 }
 
-// resolveSources scans the pair sort, resolves every slot to one
-// relationship, translates its source, and returns the sort of the
+// side is one direction's aggregate of the pair being scanned (a pair that
+// is not folded has only side dirFwd).
+type side struct {
+	overflow map[string]struct{}
+	union    map[string]struct{}
+	propAt   map[string]int
+	props    []bulk.Property
+	// first is the first version-1 pair type, which fills every cell.
+	first    string
+	hasFirst bool
+}
+
+// reset empties the side for a new pair.
+func (s *side) reset() {
+	clear(s.overflow)
+	clear(s.union)
+	clear(s.propAt)
+	clear(s.props)
+	s.props = s.props[:0]
+	s.first, s.hasFirst = "", false
+}
+
+// handleRecord is the last edgehandles.bin record of one direction of the
+// handle being scanned.
+type handleRecord struct {
+	labels []string
+	props  []bulk.Property
+	valid  bool
+}
+
+// arc is the first slot of one direction of the handle being folded.
+type arc struct {
+	cell    string
+	weight  []byte
+	hasCell bool
+	valid   bool
+}
+
+// scanState is the state of one pair-sort scan.
+type scanState struct {
+	out    *sorter
+	sides  [2]side
+	hr     [2]handleRecord
+	arcs   [2]arc
+	types  []string
+	props  []bulk.Property
+	a, b   uint64
+	srcNew uint64
+	handle uint64
+	live   bool
+	inGrp  bool
+}
+
+// resolveSources scans the pair sort, resolves every slot to its
+// relationships, translates their source, and returns the sort of the
 // relationships by target.
 func (p *pipeline[N, W]) resolveSources(ctx context.Context) (s *sorter, err error) {
 	c, err := p.rs.finish(ctx)
@@ -163,15 +208,15 @@ func (p *pipeline[N, W]) resolveSources(ctx context.Context) (s *sorter, err err
 			out.release()
 		}
 	}()
-	ps := pairState{
-		overflow: make(map[string]struct{}),
-		union:    make(map[string]struct{}),
-		propAt:   make(map[string]int),
+	st := &scanState{out: out}
+	for d := range st.sides {
+		st.sides[d] = side{
+			overflow: make(map[string]struct{}), union: make(map[string]struct{}), propAt: make(map[string]int),
+		}
 	}
 	var (
 		pair [pairKeyLen]byte
 		have bool
-		hr   handleRecord
 		n    uint64
 	)
 	for c.valid {
@@ -180,71 +225,24 @@ func (p *pipeline[N, W]) resolveSources(ctx context.Context) (s *sorter, err err
 			return nil, fmt.Errorf("%w: pair record of %d bytes", ErrScratchCorrupt, len(rec))
 		}
 		if !have || !bytes.Equal(rec[:pairKeyLen], pair[:]) {
+			if have {
+				if err := p.endPair(st); err != nil {
+					return nil, err
+				}
+			}
 			copy(pair[:], rec[:pairKeyLen])
 			have = true
-			ps.reset()
-			hr.valid = false
-			ps.srcNew, ps.srcLive = ids.lookup(binary.BigEndian.Uint64(pair[:8]))
+			st.a, st.b = binary.BigEndian.Uint64(pair[:8]), binary.BigEndian.Uint64(pair[8:])
+			for d := range st.sides {
+				st.sides[d].reset()
+			}
+			st.srcNew, st.live = ids.lookup(st.a)
 			if ids.err != nil {
 				return nil, ids.err
 			}
 		}
-		r := recReader{b: rec[pairKeyLen:]}
-		switch class := r.u8(); class {
-		case classPair:
-			kind := r.u8()
-			_ = r.u64() // seq: order only
-			switch kind {
-			case kindOverflow:
-				ps.overflow[r.str()] = struct{}{}
-			case kindUnion:
-				ps.union[r.str()] = struct{}{}
-			case kindPairProp:
-				k := r.str()
-				v := r.value()
-				if i, ok := ps.propAt[k]; ok {
-					ps.props[i].Value = v
-				} else if r.err == nil {
-					ps.propAt[k] = len(ps.props)
-					ps.props = append(ps.props, bulk.Property{Key: k, Value: v})
-				}
-			default:
-				return nil, fmt.Errorf("%w: pair fact kind %d", ErrScratchCorrupt, kind)
-			}
-		case classHandle:
-			handle := r.u64()
-			kind := r.u8()
-			_ = r.u64() // seq or pos: order only
-			switch kind {
-			case kindRecord:
-				hr.handle, hr.valid = handle, true
-				hr.labels = hr.labels[:0]
-				for i := decodeCount(&r); i > 0 && r.err == nil; i-- {
-					hr.labels = append(hr.labels, r.str())
-				}
-				hr.props = decodeProps(&r, hr.props[:0])
-			case kindSlot:
-				hasCell := r.u8() == 1
-				cell := r.str()
-				w := r.blob()
-				if r.err != nil {
-					return nil, r.err
-				}
-				var rec *handleRecord
-				if hr.valid && hr.handle == handle {
-					rec = &hr
-				}
-				if err := p.emitSlot(out, &ps, pair[:], handle, rec, hasCell, cell, w); err != nil {
-					return nil, err
-				}
-			default:
-				return nil, fmt.Errorf("%w: handle fact kind %d", ErrScratchCorrupt, kind)
-			}
-		default:
-			return nil, fmt.Errorf("%w: pair fact class %d", ErrScratchCorrupt, class)
-		}
-		if r.err != nil {
-			return nil, r.err
+		if err := p.scanRecord(st, rec[pairKeyLen:]); err != nil {
+			return nil, err
 		}
 		n++
 		if n%4096 == 0 {
@@ -257,113 +255,358 @@ func (p *pipeline[N, W]) resolveSources(ctx context.Context) (s *sorter, err err
 	if c.err != nil {
 		return nil, c.err
 	}
+	if have {
+		if err := p.endPair(st); err != nil {
+			return nil, err
+		}
+	}
+	if p.nConflicts > 0 {
+		msg := strings.Join(p.conflicts, "; ")
+		if more := p.nConflicts - len(p.conflicts); more > 0 {
+			msg = fmt.Sprintf("%s; and %d more", msg, more)
+		}
+		return nil, fmt.Errorf("migrate: %w: %d conflicts: %s", recovery.ErrLegacyMirrorConflict, p.nConflicts, msg)
+	}
 	return out, nil
 }
 
-// emitSlot resolves one slot of the pair to its relationship and adds it to
-// the by-target sort: dst ‖ seq ‖ srcNew ‖ handle ‖ type ‖ weight ‖ props.
-func (p *pipeline[N, W]) emitSlot(out *sorter, ps *pairState, pair []byte, handle uint64, hr *handleRecord, hasCell bool, cell string, weight []byte) error {
-	if !ps.srcLive {
+// scanRecord applies one pair-sort record (after its pair key) to st.
+func (p *pipeline[N, W]) scanRecord(st *scanState, body []byte) error {
+	r := recReader{b: body}
+	switch class := r.u8(); class {
+	case classPair:
+		kind, dir := r.u8(), r.u8()
+		_ = r.u64() // seq: order only
+		if dir > dirRev {
+			return fmt.Errorf("%w: direction %d", ErrScratchCorrupt, dir)
+		}
+		sd := &st.sides[dir]
+		switch kind {
+		case kindOverflow:
+			sd.overflow[r.str()] = struct{}{}
+		case kindUnion:
+			sd.union[r.str()] = struct{}{}
+		case kindPairProp:
+			k := r.str()
+			v := r.value()
+			if i, ok := sd.propAt[k]; ok {
+				sd.props[i].Value = v
+			} else if r.err == nil {
+				sd.propAt[k] = len(sd.props)
+				sd.props = append(sd.props, bulk.Property{Key: k, Value: v})
+			}
+		case kindPairLabel:
+			name := r.str()
+			switch {
+			case !sd.hasFirst:
+				sd.first, sd.hasFirst = name, true
+				sd.union[name] = struct{}{}
+			case name != sd.first:
+				sd.overflow[name] = struct{}{}
+			}
+		default:
+			return fmt.Errorf("%w: pair fact kind %d", ErrScratchCorrupt, kind)
+		}
+	case classHandle:
+		handle := r.u64()
+		kind, dir := r.u8(), r.u8()
+		_ = r.u64() // seq or pos: order only
+		if dir > dirRev {
+			return fmt.Errorf("%w: direction %d", ErrScratchCorrupt, dir)
+		}
+		if !st.inGrp || st.handle != handle {
+			if err := p.endGroup(st); err != nil {
+				return err
+			}
+			st.inGrp, st.handle = true, handle
+		}
+		switch kind {
+		case kindRecord:
+			hr := &st.hr[dir]
+			hr.valid = true
+			hr.labels = hr.labels[:0]
+			for i := decodeCount(&r); i > 0 && r.err == nil; i-- {
+				hr.labels = append(hr.labels, r.str())
+			}
+			hr.props = decodeProps(&r, hr.props[:0])
+		case kindSlot:
+			hasCell := r.u8() == 1
+			cell := r.str()
+			w := r.blob()
+			if r.err != nil {
+				return r.err
+			}
+			if err := p.slot(st, dir, hasCell, cell, w); err != nil {
+				return err
+			}
+		default:
+			return fmt.Errorf("%w: handle fact kind %d", ErrScratchCorrupt, kind)
+		}
+	default:
+		return fmt.Errorf("%w: pair fact class %d", ErrScratchCorrupt, class)
+	}
+	return r.err
+}
+
+// slot handles one slot of the current handle group.
+func (p *pipeline[N, W]) slot(st *scanState, dir byte, hasCell bool, cell string, w []byte) error {
+	if !p.fold || st.handle == 0 || st.a == st.b {
+		// Not folded (an ordinary pair, a handle-less arc, a self-loop): the
+		// slot is one relationship, oriented a→b.
+		st.types = p.sideTypes(st, dir, hasCell, cell, st.types[:0])
+		return p.emit(st, st.types, w, p.sideProps(st, dir))
+	}
+	a := &st.arcs[dir]
+	if a.valid {
+		// A second arc of one direction with the same handle: the previous
+		// engine's fold keyed arcs by handle and kept one; it is kept here as
+		// its own relationship rather than lost.
+		st.types = p.sideTypes(st, dir, hasCell, cell, st.types[:0])
+		return p.emit(st, st.types, w, p.sideProps(st, dir))
+	}
+	a.valid, a.hasCell, a.cell = true, hasCell, cell
+	a.weight = append(a.weight[:0], w...)
+	return nil
+}
+
+// endGroup completes the handle group being scanned: the fold of its two
+// directions, then the reset.
+func (p *pipeline[N, W]) endGroup(st *scanState) error {
+	if !st.inGrp {
+		return nil
+	}
+	var err error
+	if f, r := &st.arcs[dirFwd], &st.arcs[dirRev]; f.valid || r.valid {
+		err = p.foldGroup(st)
+	}
+	for d := range st.hr {
+		st.hr[d].valid = false
+		st.arcs[d].valid = false
+	}
+	st.inGrp = false
+	return err
+}
+
+// endPair completes the pair being scanned: its last handle group and, when
+// folding, the pair-level conflict checks.
+func (p *pipeline[N, W]) endPair(st *scanState) error {
+	if err := p.endGroup(st); err != nil {
+		return err
+	}
+	if !p.fold || st.a == st.b {
+		return nil
+	}
+	f, r := &st.sides[dirFwd], &st.sides[dirRev]
+	if len(f.overflow) > 0 && len(r.overflow) > 0 && !sameSet(f.overflow, r.overflow) {
+		p.conflict(st, "relationship types")
+	}
+	if p.compat {
+		for _, k := range conflictingProps(f.props, r.props) {
+			p.conflict(st, fmt.Sprintf("property %q", k))
+		}
+	}
+	return nil
+}
+
+// conflict records one folding conflict of the current pair.
+func (p *pipeline[N, W]) conflict(st *scanState, what string) {
+	p.nConflicts++
+	if len(p.conflicts) < legacyConflictLimit {
+		p.conflicts = append(p.conflicts, fmt.Sprintf("(%d)-(%d) %s", st.a, st.b, what))
+	}
+}
+
+// cellType returns the cell type of a slot of direction dir: its per-slot
+// cell, or the first version-1 pair type.
+func (st *scanState) cellType(dir byte, hasCell bool, cell string) (string, bool) {
+	if hasCell {
+		return cell, true
+	}
+	sd := &st.sides[dir]
+	return sd.first, sd.hasFirst
+}
+
+// sideTypes appends to dst the types the previous engine reported for one
+// slot of direction dir of the current handle group, unfolded.
+func (p *pipeline[N, W]) sideTypes(st *scanState, dir byte, hasCell bool, cell string, dst []string) []string {
+	sd := &st.sides[dir]
+	if hr := &st.hr[dir]; hr.valid && len(hr.labels) > 0 {
+		return append(dst, hr.labels...)
+	}
+	if st.handle != 0 {
+		if t, ok := st.cellType(dir, hasCell, cell); ok {
+			dst = append(dst, t)
+		}
+		for t := range sd.overflow {
+			dst = append(dst, t)
+		}
+		return dst
+	}
+	for t := range sd.union {
+		dst = append(dst, t)
+	}
+	for t := range sd.overflow {
+		dst = append(dst, t)
+	}
+	return dst
+}
+
+// sideProps returns the properties the previous engine held for one slot of
+// direction dir of the current handle group.
+func (p *pipeline[N, W]) sideProps(st *scanState, dir byte) []bulk.Property {
+	switch {
+	case st.hr[dir].valid:
+		return st.hr[dir].props
+	case st.handle == 0 || !p.slotProps:
+		return st.sides[dir].props
+	}
+	return nil
+}
+
+// foldGroup folds the two directions of the current handle group, h ≠ 0 of
+// an unordered pair lo < hi, into one relationship lo→hi (legacy_fold.go
+// foldLegacyPair), after the conflict checks of legacyConflicts.
+func (p *pipeline[N, W]) foldGroup(st *scanState) error {
+	f, r := &st.arcs[dirFwd], &st.arcs[dirRev]
+	var (
+		ht    [2][]string
+		ct    [2]string
+		props [2][]bulk.Property
+	)
+	for d, a := range []*arc{f, r} {
+		if !a.valid {
+			continue
+		}
+		if hr := &st.hr[d]; hr.valid {
+			ht[d] = hr.labels
+		}
+		ct[d], _ = st.cellType(byte(d), a.hasCell, a.cell)
+		props[d] = p.sideProps(st, byte(d))
+	}
+	if f.valid && r.valid {
+		if (ct[0] != "" && ct[1] != "" && ct[0] != ct[1]) ||
+			(len(ht[0]) > 0 && len(ht[1]) > 0 && !sameList(ht[0], ht[1])) {
+			p.conflict(st, fmt.Sprintf("relationship %d type", st.handle))
+		}
+		for _, k := range conflictingProps(props[0], props[1]) {
+			p.conflict(st, fmt.Sprintf("property %q", k))
+		}
+	}
+	weight := f.weight
+	if !f.valid {
+		weight = r.weight
+	}
+	types := st.types[:0]
+	switch {
+	case len(ht[0]) > 0:
+		types = append(types, ht[0]...)
+	case len(ht[1]) > 0:
+		types = append(types, ht[1]...)
+	default:
+		if ct[0] != "" {
+			types = append(types, ct[0])
+		} else if ct[1] != "" {
+			types = append(types, ct[1])
+		}
+		overflow := st.sides[dirFwd].overflow
+		if len(overflow) == 0 {
+			overflow = st.sides[dirRev].overflow
+		}
+		for t := range overflow {
+			types = append(types, t)
+		}
+	}
+	st.types = types
+	merged := st.props[:0]
+	merged = append(merged, props[0]...)
+	for _, pr := range props[1] {
+		if !slices.ContainsFunc(props[0], func(x bulk.Property) bool { return x.Key == pr.Key }) {
+			merged = append(merged, pr)
+		}
+	}
+	st.props = merged
+	return p.emit(st, types, weight, merged)
+}
+
+// emit adds one old relationship of the current pair, a→b, to the by-target
+// sort: one record per distinct type, in ascending type order, each
+// dst ‖ seq ‖ srcNew ‖ handle ‖ type ‖ weight ‖ props.
+func (p *pipeline[N, W]) emit(st *scanState, types []string, weight []byte, props []bulk.Property) error {
+	if !st.live {
 		p.stats.DroppedRels++
 		return nil
 	}
-	var (
-		typ   string
-		names int
-	)
-	switch {
-	case hr != nil && len(hr.labels) > 0:
-		typ, names = typeOfList(hr.labels)
-	case handle != 0:
-		typ, names = typeOfSets(cell, hasCell, ps.overflow, nil)
-	default:
-		typ, names = typeOfSets("", false, ps.union, ps.overflow)
+	slices.Sort(types)
+	types = slices.Compact(types)
+	if len(types) == 0 {
+		types = append(types, "")
 	}
-	if names > 1 {
-		p.stats.MultiTypedRels++
+	if len(types) > 1 {
+		p.stats.SplitRels++
+		p.stats.SplitAddedRels += uint64(len(types) - 1) //nolint:gosec // G115: len(types) > 1, checked above
 	}
-	var props []bulk.Property
-	switch {
-	case hr != nil:
-		props = hr.props
-	case handle == 0:
-		props = ps.props
-	}
-	b := p.rec[:0]
-	b = append(b, pair[8:16]...)
-	b = appendU64(b, p.nextSeq())
-	b = appendU64(b, ps.srcNew)
-	b = appendU64(b, handle)
-	b = appendStr(b, typ)
-	b = appendBlob(b, weight)
-	b = binary.AppendUvarint(b, uint64(len(props)))
-	for i := range props {
-		var err error
-		if b, err = appendProp(b, props[i].Key, props[i].Value); err != nil {
+	for _, t := range types {
+		b := appendU64(p.rec[:0], st.b)
+		b = appendU64(b, p.nextSeq())
+		b = appendU64(b, st.srcNew)
+		b = appendU64(b, st.handle)
+		b = appendStr(b, t)
+		b = appendBlob(b, weight)
+		b = binary.AppendUvarint(b, uint64(len(props)))
+		for i := range props {
+			var err error
+			if b, err = appendProp(b, props[i].Key, props[i].Value); err != nil {
+				return err
+			}
+		}
+		if err := p.add(st.out, b); err != nil {
 			return err
 		}
 	}
-	return p.add(out, b)
+	return nil
 }
 
-// minName folds name into the running minimum best (found: best is set).
-func minName(best string, found bool, name string) (string, bool) {
-	if !found || name < best {
-		return name, true
+// sameSet reports whether a and b hold the same names.
+func sameSet(a, b map[string]struct{}) bool {
+	if len(a) != len(b) {
+		return false
 	}
-	return best, found
+	for k := range a {
+		if _, ok := b[k]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
-// typeOfList returns the smallest name of list and its number of distinct
-// names (a record's types: a handful, compared pairwise).
-func typeOfList(list []string) (string, int) {
-	var (
-		best  string
-		found bool
-		n     int
-	)
-	for i, name := range list {
-		best, found = minName(best, found, name)
-		dup := false
-		for _, prev := range list[:i] {
-			if prev == name {
-				dup = true
-				break
+// sameList reports whether a and b hold the same set of names.
+func sameList(a, b []string) bool {
+	for _, x := range a {
+		if !slices.Contains(b, x) {
+			return false
+		}
+	}
+	for _, y := range b {
+		if !slices.Contains(a, y) {
+			return false
+		}
+	}
+	return true
+}
+
+// conflictingProps returns, sorted, the keys a and b both hold with
+// different values.
+func conflictingProps(a, b []bulk.Property) []string {
+	var out []string
+	for _, x := range a {
+		for _, y := range b {
+			if x.Key == y.Key && !sameValue(x.Value, y.Value) {
+				out = append(out, x.Key)
 			}
 		}
-		if !dup {
-			n++
-		}
 	}
-	return best, n
-}
-
-// typeOfSets returns the smallest name of own (when hasOwn), a and b together,
-// and their number of distinct names.
-func typeOfSets(own string, hasOwn bool, a, b map[string]struct{}) (string, int) {
-	var (
-		best  string
-		found bool
-	)
-	n := len(a)
-	for name := range a {
-		best, found = minName(best, found, name)
-	}
-	for name := range b {
-		if _, dup := a[name]; !dup {
-			n++
-			best, found = minName(best, found, name)
-		}
-	}
-	if hasOwn {
-		_, inA := a[own]
-		_, inB := b[own]
-		if !inA && !inB {
-			n++
-		}
-		best, _ = minName(best, found, own)
-	}
-	return best, n
+	slices.Sort(out)
+	return out
 }
 
 // decodeCount reads a uvarint element count, bounded by the record's

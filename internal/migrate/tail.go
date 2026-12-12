@@ -1,9 +1,11 @@
 package migrate
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
@@ -44,10 +46,16 @@ var (
 // local handle never equals the id of an existing relationship.
 const localHandleBit uint64 = 1 << 63
 
-// AbsentRel is the value of a [TailReport.Refs] entry whose old handle names
-// no relationship of the migrated snapshot. It is above every relationship-
-// record id, so it is never the id of a paged relationship.
-const AbsentRel uint64 = ^uint64(0)
+// RelRef is one paged relationship an old edge handle was migrated to. An
+// old relationship with several types became one paged relationship per type
+// (user decision 551), so one handle may map to several. A RelRef is a plain
+// value.
+type RelRef struct {
+	// Type is the relationship's type.
+	Type string
+	// ID is the paged relationship id.
+	ID uint64
+}
 
 // TailConfig names the old store's WAL tail and how to decode it.
 //
@@ -88,14 +96,15 @@ type TailConfig[N comparable, W any] struct {
 // Refs is filled by [ScanTail]: one entry per old edge handle that a committed
 // transaction names by handle without an earlier transaction of the tail
 // having created it — the snapshot relationships the tail references, bounded
-// by the tail. ScanTail sets every value to [AbsentRel]; the migration then
-// sets the value of each handle it finds in the snapshot to the paged
-// relationship id the bulk build gave that relationship (ids are not
-// preserved), and [ReplayTail] resolves those references through it.
+// by the tail. ScanTail leaves every value empty; the migration appends the
+// paged relationships the bulk build gave each handle it finds in the
+// snapshot (ids are not preserved), and [ReplayTail] resolves those
+// references through it. An empty value names no relationship. Compat
+// reports a history written before rmp #3138.
 //
 // A TailReport is a plain value; Refs is not safe for concurrent mutation.
 type TailReport struct {
-	Refs             map[uint64]uint64
+	Refs             map[uint64][]RelRef
 	Constraints      []recovery.ConstraintRecord
 	Indexes          []recovery.IndexRecord
 	End              int64
@@ -104,6 +113,7 @@ type TailReport struct {
 	ConstraintDDL    int
 	MaxCommitTS      uint64
 	SnapshotCommitTS uint64
+	Compat           bool
 }
 
 // Floor returns the commit-timestamp floor the paged store needs before the
@@ -127,7 +137,7 @@ func ScanTail[N comparable, W any](ctx context.Context, cfg TailConfig[N, W]) (T
 	if err := cfg.check(); err != nil {
 		return TailReport{}, err
 	}
-	refs := make(map[uint64]uint64)
+	refs := make(map[uint64][]RelRef)
 	created := make(map[uint64]struct{})
 	ddl := 0
 	rep, err := scan(ctx, &cfg, func(_ context.Context, t *recovery.TailTxn[N, W]) error {
@@ -141,7 +151,7 @@ func ScanTail[N comparable, W any](ctx context.Context, cfg TailConfig[N, W]) (T
 			case txn.OpSetEdgeLabelByHandle, txn.OpSetEdgePropertyByHandle, txn.OpDelEdgePropertyByHandle,
 				txn.OpRemoveEdgeInstanceByHandle, txn.OpRemoveEdgeByHandle:
 				if _, ok := created[op.Handle]; !ok {
-					refs[op.Handle] = AbsentRel
+					refs[op.Handle] = nil
 				}
 			}
 		}
@@ -163,9 +173,18 @@ func ScanTail[N comparable, W any](ctx context.Context, cfg TailConfig[N, W]) (T
 // becomes one transaction of g, applied and made durable by the paged commit
 // path (pagedcommit): it is visible whole once its commit returns, and a
 // failure leaves nothing of it. Ops name nodes by user key; a relationship of
-// the snapshot by the paged id gate.Refs maps its old handle to (ids are not
+// the snapshot by the paged ids gate.Refs maps its old handle to (ids are not
 // preserved: the bulk build assigned them); a relationship created by an
-// earlier replayed transaction by the id the paged engine gave it. An op whose
+// earlier replayed transaction by the id the paged engine gave it.
+//
+// An old relationship split into one paged relationship per type (user
+// decision 551) is resolved by this rule: a property write, a property
+// removal and a deletion by its handle apply to every relationship it was
+// split into, which shared its one property set and its one existence; a
+// type assertion (OpSetEdgeLabelByHandle) applies to the relationship of that
+// type, else to the one of the smallest type (which fails as a type change,
+// as it would on an unsplit relationship); a metadata-only removal applies to
+// the one of the smallest type. An op whose
 // handle names no relationship the replay knows — absent from the snapshot, or
 // deleted earlier in the tail — changes nothing, as the previous engine's
 // replay of a handle naming no slot changed nothing; it is counted under
@@ -199,11 +218,18 @@ func ReplayTail[N comparable, W any](ctx context.Context, cfg TailConfig[N, W], 
 	r := &replayer[N, W]{
 		backend: backend,
 		remap:   make(map[uint64]uint64, len(gate.Refs)),
+		splits:  make(map[uint64][]RelRef),
 		inBatch: make(map[uint64]uint64),
 	}
-	for h, id := range gate.Refs {
-		if id != AbsentRel {
-			r.remap[h] = id
+	for h, refs := range gate.Refs {
+		if len(refs) == 0 {
+			continue
+		}
+		refs = slices.Clone(refs)
+		slices.SortFunc(refs, func(a, b RelRef) int { return cmp.Or(cmp.Compare(a.Type, b.Type), cmp.Compare(a.ID, b.ID)) })
+		r.remap[h] = refs[0].ID
+		if len(refs) > 1 {
+			r.splits[h] = refs
 		}
 	}
 	rep, err := scan(ctx, &cfg, r.commit)
@@ -262,6 +288,7 @@ func scan[N comparable, W any](ctx context.Context, cfg *TailConfig[N, W], fn fu
 		return fn(ctx, t)
 	})
 	rep := TailReport{
+		Compat:      src.NeedsCompat(),
 		Constraints: res.Constraints, Indexes: res.Indexes,
 		End: res.End, Txns: res.Txns, Ops: res.Ops, MaxCommitTS: res.MaxCommitTS,
 	}
@@ -286,6 +313,10 @@ type replayer[N comparable, W any] struct {
 	// (seeded from the gate's Refs) and those a committed replayed transaction
 	// created; an entry is removed when a replayed transaction deletes it.
 	remap map[uint64]uint64
+	// splits holds, for a referenced snapshot handle split into several
+	// relationships, all of them in ascending type order (remap holds the
+	// first).
+	splits map[uint64][]RelRef
 	// inBatch maps the old handle of each relationship the transaction being
 	// replayed creates to its local handle; localOld is the inverse, indexed
 	// by the local sequence minus one. removed lists the old handles of
@@ -314,22 +345,38 @@ func (r *replayer[N, W]) commit(ctx context.Context, t *recovery.TailTxn[N, W]) 
 			local := localHandleBit | uint64(len(r.localOld))
 			r.inBatch[op.Handle] = local
 			op.Handle = local
-		case txn.OpSetEdgeLabelByHandle, txn.OpSetEdgePropertyByHandle, txn.OpDelEdgePropertyByHandle,
-			txn.OpRemoveEdgeInstanceByHandle:
+		case txn.OpSetEdgeLabelByHandle, txn.OpRemoveEdgeInstanceByHandle:
 			h, ok := r.resolve(op.Handle)
 			if !ok {
 				metrics.IncCounter("internal.migrate.ReplayTail.absentHandle", 1)
 				continue
+			}
+			if refs, split := r.splits[op.Handle]; split && op.Kind == txn.OpSetEdgeLabelByHandle {
+				for _, ref := range refs {
+					if ref.Type == op.Label {
+						h = ref.ID
+						break
+					}
+				}
 			}
 			op.Handle = h
-		case txn.OpRemoveEdgeByHandle:
+		case txn.OpSetEdgePropertyByHandle, txn.OpDelEdgePropertyByHandle, txn.OpRemoveEdgeByHandle:
 			h, ok := r.resolve(op.Handle)
 			if !ok {
 				metrics.IncCounter("internal.migrate.ReplayTail.absentHandle", 1)
 				continue
 			}
-			if _, local := r.inBatch[op.Handle]; !local {
-				r.removed = append(r.removed, op.Handle)
+			if op.Kind == txn.OpRemoveEdgeByHandle {
+				if _, local := r.inBatch[op.Handle]; !local {
+					r.removed = append(r.removed, op.Handle)
+				}
+			}
+			if refs, split := r.splits[op.Handle]; split {
+				for _, ref := range refs {
+					op.Handle = ref.ID
+					ops = append(ops, op)
+				}
+				continue
 			}
 			op.Handle = h
 		}
@@ -346,6 +393,7 @@ func (r *replayer[N, W]) commit(ctx context.Context, t *recovery.TailTxn[N, W]) 
 	}
 	for _, h := range r.removed {
 		delete(r.remap, h)
+		delete(r.splits, h)
 	}
 	metrics.IncCounter("internal.migrate.ReplayTail.txns", 1)
 	return nil

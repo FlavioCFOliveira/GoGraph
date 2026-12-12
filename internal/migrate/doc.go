@@ -8,9 +8,11 @@
 // This package owns the migration's orchestration ([Migrate]): the gate, the
 // external sorts that turn the snapshot's components into the bulk builder's
 // node and relationship streams, the identity map from old NodeIDs to the
-// paged ids, the WAL tail step ([ScanTail], [ReplayTail]), the crash-safe
-// publication, and the normalisation of stores the streaming path cannot read
-// through the previous engine's recovery. It owns no record layout: snapshot
+// paged ids, the legacy undirected fold and its mirror-handle rebuild, the
+// split of multi-typed relationships into one relationship per type, the WAL
+// tail step ([ScanTail], [ReplayTail]), the crash-safe publication, and the
+// normalisation, through the previous engine's recovery, of the tails only it
+// can replay. It owns no record layout: snapshot
 // components are decoded by store/snapshot (through internal/snapstream),
 // frames and op bodies by store/recovery ([recovery.ScanTail]); the paged
 // store is written by store/bulk and graph/lpg/paged, and every replayed
@@ -27,11 +29,12 @@
 // to sorted runs on the scratch directory), half for the bulk build, then for
 // the staged store's page cache. Per node and per relationship pair it holds
 // one entity's facts: its labels and properties, and the pair's distinct
-// overflow and cell types (schema-sized). The tail step holds one old
-// transaction at a time plus one map entry per relationship the tail creates
-// and per snapshot relationship it references, bounded by the tail. A store
-// that must be normalised is recovered whole in RAM by the previous engine,
-// as it was when in service.
+// overflow and cell types (schema-sized), per direction when folding, and one
+// handle's two arcs. The tail step holds one old transaction at a time plus
+// one map entry per relationship the tail creates and per snapshot
+// relationship it references, bounded by the tail. A store whose tail must be
+// normalised is recovered whole in RAM by the previous engine, as it was when
+// in service.
 //
 // # Concurrency
 //
