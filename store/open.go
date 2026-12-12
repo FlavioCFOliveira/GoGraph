@@ -180,8 +180,12 @@ type Options[N comparable, W any] struct {
 	// has grown: 0 selects paged.DefaultCheckpointInterval (5 min); not
 	// negative.
 	CheckpointInterval time.Duration
-	// CheckpointRateBytesPerSec caps the checkpoint's page write-back rate in
-	// bytes per second (D27): 0 leaves it unbounded; not negative.
+	// CheckpointRateBytesPerSec caps the page write-back rate of background
+	// checkpoints in bytes per second (D27): 0 selects
+	// paged.DefaultCheckpointRateBytesPerSec (32 MiB/s); a negative value
+	// leaves them unbounded. Only background checkpoints (the WAL-size and age
+	// triggers) are paced; Close's final checkpoint and the WAL's truncation
+	// checkpoints are not.
 	CheckpointRateBytesPerSec int64
 	// WALBufferBytes is the in-memory WAL buffer in bytes, charged to the
 	// memory budget: 0 selects wal.DefaultBufferBytes (16 MiB); otherwise in

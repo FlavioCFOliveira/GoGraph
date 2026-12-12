@@ -43,6 +43,11 @@ type stmtLife struct {
 	owns bool
 	// released makes release idempotent.
 	released bool
+	// pv is the paged read seam of the view the statement's reads go
+	// through, nil on the in-memory engine (task 3458). The paged
+	// materialisers record read failures on it ([exec.PagedSource.PagedReadFailed])
+	// instead of returning them; check surfaces the first one.
+	pv exec.PagedSource
 
 	// The three fields below are set only for a streamed Result.
 	//
@@ -72,9 +77,23 @@ func (l *stmtLife) borrow(snap *lpg.Snapshot) {
 
 // check validates every read made through the snapshot so far: nil proves they
 // were exact, and [lpg.ErrSnapshotTooOld] means the snapshot was revoked and the
-// results must be discarded ([lpg.Graph.CheckSnapshot]).
+// results must be discarded ([lpg.Graph.CheckSnapshot]). On the paged engine it
+// also returns the first read failure recorded on the statement's view (an I/O
+// or corruption error, a cancelled cursor, or a revoked snapshot), so a row
+// whose reads failed is never delivered as exact.
 func (l *stmtLife) check() error {
+	if v, ok := l.pv.(pagedViewErr); ok {
+		if err := v.Err(); err != nil {
+			return err
+		}
+	}
 	return l.g.CheckSnapshot(l.snap)
+}
+
+// pagedViewErr is the failure report of a paged read view
+// (graph/lpg/paged ReadView.Err): the first read failure recorded on it.
+type pagedViewErr interface {
+	Err() error
 }
 
 // release ends an owned snapshot, exactly once. Releasing a borrowed snapshot,

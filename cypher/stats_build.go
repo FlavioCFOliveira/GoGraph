@@ -81,6 +81,9 @@ func (e *Engine) RefreshStatisticsLocked(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if pg := pagedGraphOf(e.g); pg != nil {
+		return e.refreshPagedStatistics(ctx, pg)
+	}
 	start := time.Now()
 	byKey, labelN, generation, scanErr := e.scanStatsLocked(ctx)
 	if scanErr != nil {
@@ -119,6 +122,11 @@ func (e *Engine) RefreshStatisticsLocked(ctx context.Context) error {
 func (e *Engine) RefreshStatistics(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if pg := pagedGraphOf(e.g); pg != nil {
+		// Store-backed engine (task 3458): a bounded block sample, persisted
+		// before it is published (refreshStatisticsPaged).
+		return e.refreshPagedStatistics(ctx, pg)
 	}
 	start := time.Now()
 	snap, err := e.buildStatsSnapshot(ctx)

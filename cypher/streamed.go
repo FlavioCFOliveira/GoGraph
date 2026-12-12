@@ -128,7 +128,7 @@ func (e *Engine) runReadStreamed(ctx context.Context, entry *planCacheEntry, pla
 		}
 	}()
 	var hintNotes []Notification
-	op, cols, err := e.buildReadPhysicalNotes(ctx, entry, plan, params, queryReg, nil, life.snap, nil, &hintNotes, nil, true)
+	op, cols, err := e.buildReadPhysicalNotes(ctx, entry, plan, params, queryReg, nil, life.snap, nil, &hintNotes, nil, true, life)
 	if err != nil {
 		return nil, fmt.Errorf("cypher: build plan: %w", err)
 	}

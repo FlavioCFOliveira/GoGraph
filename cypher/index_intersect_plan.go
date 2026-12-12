@@ -197,7 +197,7 @@ func tryIndexIntersectionSeek(
 			}
 			continue
 		}
-		part, recognised := recogniseIndexedConjunct(e, nodeVar, lblScan.Label, idxMgr, budget, params, prefixSeek, pending)
+		part, recognised := recogniseIndexedConjunct(e, nodeVar, lblScan.Label, idxMgr, budget, params, prefixSeek, pending, pagedOf(g))
 		if !recognised || len(parts) == len(partBuf) {
 			continue
 		}
@@ -262,6 +262,11 @@ func tryIndexIntersectionSeek(
 // against and the early-exit limit the count is taken with, so a conjunct too
 // broad to be admitted is refused after O(budget) cardinality probes instead of
 // after walking its whole range (#2266).
+//
+// ps is the paged read seam of the build's view, nil on the in-memory engine.
+// On the paged engine the catalogued index is an empty descriptor, so the
+// in-range count is the paged index's at the reader's snapshot (task 3458); a
+// count the paged index cannot give exactly declines the conjunct.
 func recogniseIndexedConjunct(
 	e ast.Expression,
 	nodeVar, label string,
@@ -270,12 +275,23 @@ func recogniseIndexedConjunct(
 	params map[string]expr.Value,
 	prefixSeek bool,
 	pending *pendingIndexDelta,
+	ps exec.PagedSource,
 ) (indexRangeConjunct, bool) {
 	// String / prefix conjunct over a bound string btree.
 	if pred, ok := extractSingleStringCmp(e, nodeVar, params, prefixSeek); ok {
 		if sub, found := findBoundStringBTree(idxMgr, label, pred.propKey, pending); found {
 			lo, hi := boundsOf(pred.lo, pred.hi)
-			count, exact := budgetedStringRangeCount(sub, pred, budget)
+			var count uint64
+			var exact bool
+			if ps != nil {
+				plo, okLo := pagedStringRangeBound(pred.lo)
+				phi, okHi := pagedStringRangeBound(pred.hi)
+				if okLo && okHi {
+					count, exact = pagedRangeCountFn(ps, label, pred.propKey, plo, phi)(budget)
+				}
+			} else {
+				count, exact = budgetedStringRangeCount(sub, pred, budget)
+			}
 			if rangeCountWithinBudget(count, exact, budget) {
 				return indexRangeConjunct{
 					propKey: pred.propKey,
@@ -290,8 +306,14 @@ func recogniseIndexedConjunct(
 	// Numeric conjunct over the unified float64 companion.
 	if pred, ok := extractSingleNumericCmp(e, nodeVar, params); ok {
 		if sub, found := findBoundNumericRange(idxMgr, label, pred.propKey, pending); found {
-			lo, hi := rangeBoundFloats(pred)
-			count, exact := sub.RangeCount(lo, hi, budget)
+			var count uint64
+			var exact bool
+			if ps != nil {
+				count, exact = pagedRangeCountFn(ps, label, pred.propKey, pagedNumericBound(pred.lo), pagedNumericBound(pred.hi))(budget)
+			} else {
+				lo, hi := rangeBoundFloats(pred)
+				count, exact = sub.RangeCount(lo, hi, budget)
+			}
 			if rangeCountWithinBudget(count, exact, budget) {
 				loB, hiB := exec.RangeBound{}, exec.RangeBound{}
 				if pred.lo != nil {

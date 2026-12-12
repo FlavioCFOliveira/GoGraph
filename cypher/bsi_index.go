@@ -671,6 +671,12 @@ func (s *pagedBSIAggSource) Aggregate(ctx context.Context) (exec.Row, bool, erro
 		return nil, false, err
 	}
 	pidx, ok, err := s.idx.Resolve(ctx)
+	if errors.Is(err, exec.ErrPagedIndexUnavailable) {
+		// The index cannot be sought at this snapshot (populating, ONLINE
+		// after the snapshot started, or dropped): the fallback pipeline
+		// answers.
+		return nil, false, nil
+	}
 	if err != nil {
 		return nil, false, err
 	}

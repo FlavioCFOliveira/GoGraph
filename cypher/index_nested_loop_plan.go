@@ -54,6 +54,8 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/procs"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	sindex "github.com/FlavioCFOliveira/GoGraph/store/index"
 )
 
 // indexNestedLoopBuildCount counts how many times the planner has substituted an
@@ -218,7 +220,13 @@ func tryBuildIndexNestedLoopJoin(
 	// because its per-row proof fails for the same reason. A build with no proof (no
 	// snapshot-bound view) keeps the unguarded behaviour, as every other access
 	// path does.
-	if !numericIndexCoversScan(numIdx, innerRows) {
+	var covered bool
+	if ps := pagedOf(lw.g); ps != nil {
+		covered = pagedNumericIndexCoversScan(ctx, ps, innerLabel, propKey, innerRows)
+	} else {
+		covered = numericIndexCoversScan(numIdx, innerRows)
+	}
+	if !covered {
 		return nil, false, nil
 	}
 	coverageProven := coverageDescribesSnapshot(bopts.idxSnap)
@@ -342,6 +350,36 @@ func numericIndexCoversScan(numIdx boundNumericRange, scanRows int) bool {
 		return false
 	}
 	return entries >= uint64(scanRows)
+}
+
+// pagedNumericIndexCoversScan is [numericIndexCoversScan] on the paged engine
+// (task 3458): the catalogued companion is an empty descriptor there, so the
+// coverage count is the paged index's on (label, prop) at the reader's
+// snapshot, over its numeric key ranges — every INTEGER, then every FLOAT from
+// −∞ to +∞ (the two classes are distinct ranges of the ordered key, D10a).
+// NaN is not counted, which can only make the proof fail. An index the paged
+// store cannot serve at the snapshot, or a read failure, reports no coverage,
+// which keeps the hash join.
+func pagedNumericIndexCoversScan(ctx context.Context, ps exec.PagedSource, label, prop string, scanRows int) bool {
+	if scanRows <= 0 {
+		return false
+	}
+	budget := uint64(scanRows) + 1
+	idx := exec.NewPagedNodeIndex(ps, label, prop, nil)
+	ints, exact, err := idx.CountRange(ctx,
+		&sindex.Bound{Value: lpg.Int64Value(math.MinInt64)}, &sindex.Bound{Value: lpg.Int64Value(math.MaxInt64)}, budget)
+	if err != nil || !exact {
+		return false
+	}
+	if ints >= uint64(scanRows) {
+		return true
+	}
+	floats, exact, err := idx.CountRange(ctx,
+		&sindex.Bound{Value: lpg.Float64Value(math.Inf(-1))}, &sindex.Bound{Value: lpg.Float64Value(math.Inf(1))}, budget-ints)
+	if err != nil || !exact {
+		return false
+	}
+	return ints+floats >= uint64(scanRows)
 }
 
 // coverageDescribesSnapshot reports whether a coverage count just read from a

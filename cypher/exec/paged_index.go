@@ -18,7 +18,19 @@ package exec
 // matching the seek. A seek therefore never returns an entity whose snapshot
 // state does not satisfy the predicate, and an entry for an old value finds the
 // entity for a reader whose snapshot predates the change. Nothing here asks the
-// old engine's DescribesSnapshot proof, and nothing falls back to a label scan.
+// old engine's DescribesSnapshot proof.
+//
+// # Index not usable at the snapshot
+//
+// The planner's catalogue may name an index the store cannot serve at the
+// reader's snapshot: still populating, made ONLINE after the snapshot started
+// (store/kernel Kernel.FindIndex, sprint DECISION 554), or dropped meanwhile.
+// The seeks and range lookups then answer by a scan of the scoping label's or
+// relationship type's token index at the snapshot, every candidate rechecked
+// and its value compared under openCypher equality or ordering
+// ([PagedPropIndex.scanSeek]): the same answer, at scan cost. A count
+// ([PagedPropIndex.CountRange]) reports itself inexact instead, which makes the
+// cost gates keep the scan plan.
 //
 // # Index kinds (D10a)
 //
@@ -28,6 +40,7 @@ package exec
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 
@@ -114,6 +127,9 @@ func (p *PagedPropIndex) Snapshot() mvcc.Snapshot { return p.src.PagedSnapshot()
 // selects an equality seek of v; otherwise the seek is the range [lo, hi].
 func (p *PagedPropIndex) appendSeek(ctx context.Context, eq bool, v lpg.PropertyValue, lo, hi *index.Bound, dst []uint64) ([]uint64, error) {
 	idx, ok, err := p.Resolve(ctx)
+	if errors.Is(err, ErrPagedIndexUnavailable) {
+		return p.scanSeek(ctx, newSeekMatch(eq, v, lo, hi), dst, nil)
+	}
 	if err != nil || !ok {
 		return dst, err
 	}
@@ -277,9 +293,15 @@ func (p *PagedPropIndex) SeekRangeAppend(ctx context.Context, lo, hi *index.Boun
 
 // CountRange counts the entities between lo and hi at the current snapshot,
 // stopping past budget; see index.PropIndex.CountRange. A missing token
-// counts zero.
+// counts zero; an index not usable at the snapshot reports an inexact count
+// and no error.
 func (p *PagedPropIndex) CountRange(ctx context.Context, lo, hi *index.Bound, budget uint64) (uint64, bool, error) {
 	idx, ok, err := p.Resolve(ctx)
+	if errors.Is(err, ErrPagedIndexUnavailable) {
+		// Not usable at this snapshot: no count is known, so the cost gates
+		// keep the scan plan.
+		return 0, false, nil
+	}
 	if err != nil || !ok {
 		return 0, err == nil, err
 	}
@@ -342,6 +364,13 @@ func (p *PagedPropIndex) RelHitsRange(ctx context.Context, lo, hi *index.Bound) 
 // relHits runs one relationship property seek.
 func (p *PagedPropIndex) relHits(ctx context.Context, eq bool, v lpg.PropertyValue, lo, hi *index.Bound) ([]RelIndexHit, error) {
 	idx, ok, err := p.Resolve(ctx)
+	if errors.Is(err, ErrPagedIndexUnavailable) {
+		var hits []RelIndexHit
+		if _, serr := p.scanSeek(ctx, newSeekMatch(eq, v, lo, hi), nil, &hits); serr != nil {
+			return nil, serr
+		}
+		return hits, nil
+	}
 	if err != nil || !ok {
 		return nil, err
 	}
@@ -434,4 +463,187 @@ func rangeBitmap(ctx context.Context, idx rangeLookup, lo, hi expr.Value) (*roar
 		return c.RangeBitmapContext(ctx, lo, hi)
 	}
 	return idx.RangeBitmap(lo, hi), nil
+}
+
+// seekMatch is the predicate of one seek, evaluated on a value read from the
+// store by [PagedPropIndex.scanSeek]: openCypher equality with target, or the
+// range between lo and hi under openCypher ordering (a bound of another type
+// class admits nothing, as the comparison is null). It is a plain value.
+type seekMatch struct {
+	eq     bool
+	target expr.Value
+	lo, hi expr.Value
+	loExcl bool
+	hiExcl bool
+	// none reports a seek no value can satisfy (a value or bound with no
+	// expression form).
+	none bool
+}
+
+// newSeekMatch returns the predicate of an equality seek of v (eq) or of the
+// range [lo, hi].
+func newSeekMatch(eq bool, v lpg.PropertyValue, lo, hi *index.Bound) seekMatch {
+	m := seekMatch{eq: eq}
+	if eq {
+		t, ok := lpgPropToExprBinding(v)
+		m.target, m.none = t, !ok
+		return m
+	}
+	if lo != nil {
+		b, ok := lpgPropToExprBinding(lo.Value)
+		m.lo, m.loExcl, m.none = b, lo.Exclusive, m.none || !ok
+	}
+	if hi != nil {
+		b, ok := lpgPropToExprBinding(hi.Value)
+		m.hi, m.hiExcl, m.none = b, hi.Exclusive, m.none || !ok
+	}
+	return m
+}
+
+// sameOrderClass reports whether a and b are ordered against each other by
+// openCypher's comparison operators: two numbers, or two values of one kind.
+func sameOrderClass(a, b expr.Value) bool {
+	ka, kb := a.Kind(), b.Kind()
+	num := func(k expr.Kind) bool { return k == expr.KindInteger || k == expr.KindFloat }
+	return ka == kb || (num(ka) && num(kb))
+}
+
+// matches reports whether stored value pv satisfies the seek.
+func (m *seekMatch) matches(pv lpg.PropertyValue) bool {
+	if m.none {
+		return false
+	}
+	v, ok := lpgPropToExprBinding(pv)
+	if !ok || v.Kind() == expr.KindNull {
+		return false
+	}
+	if m.eq {
+		return expr.IsTruthy(v.Equal(m.target))
+	}
+	if m.lo != nil {
+		if !sameOrderClass(v, m.lo) {
+			return false
+		}
+		if c := expr.Compare(v, m.lo); c < 0 || (c == 0 && m.loExcl) {
+			return false
+		}
+	}
+	if m.hi != nil {
+		if !sameOrderClass(v, m.hi) {
+			return false
+		}
+		if c := expr.Compare(v, m.hi); c > 0 || (c == 0 && m.hiExcl) {
+			return false
+		}
+	}
+	return true
+}
+
+// scanSeek answers a seek of p without its index: a scan of the scoping
+// label's (nodes) or relationship type's (relationships) token index at the
+// current snapshot, every candidate rechecked — it exists, carries the token
+// and the extra labels — and its value of the property compared by m. Node
+// ids are appended to dst in ascending order; relationship hits are appended
+// to *hits (dst is then unused). It reads every entity of the token: the cost
+// of the scan the index would have avoided.
+func (p *PagedPropIndex) scanSeek(ctx context.Context, m seekMatch, dst []uint64, hits *[]RelIndexHit) ([]uint64, error) {
+	ts := p.src.PagedTokens()
+	kind := record.TokenLabel
+	if p.entity == index.EntityRel {
+		kind = record.TokenRelType
+	}
+	tok, ok, err := pagedToken(ctx, ts, kind, p.token)
+	if err != nil || !ok {
+		return dst, err
+	}
+	key, ok, err := pagedToken(ctx, ts, record.TokenPropKey, p.prop)
+	if err != nil || !ok {
+		return dst, err
+	}
+	k := p.src.PagedKernel()
+	snap := p.src.PagedSnapshot()
+	lc := k.LabelScanCursor()
+	defer lc.Close()
+	pc := k.PropertyCursor()
+	defer pc.Close()
+	// value reads the property of the entity pc was positioned on and reports
+	// whether it satisfies m.
+	value := func(id uint64) (bool, error) {
+		found, ferr := pc.Find(key)
+		if ferr != nil || !found {
+			return false, ferr
+		}
+		pv, verr := pc.Value()
+		if verr != nil {
+			return false, fmt.Errorf("exec: paged property %s of entity %d: %w", p.prop, id, verr)
+		}
+		return m.matches(pv), nil
+	}
+	from := len(dst)
+	if p.entity == index.EntityRel {
+		rc := k.RelCursor()
+		defer rc.Close()
+		lc.InitRelType(ctx, snap, tok, 0, 0)
+		for lc.Next() {
+			id := lc.ID()
+			found, serr := rc.Single(ctx, snap, id)
+			if serr != nil {
+				return dst, fmt.Errorf("exec: paged scan of %s(%s): %w", p.token, p.prop, serr)
+			}
+			if !found || rc.Type() != tok {
+				continue
+			}
+			if perr := rc.Properties(pc); perr != nil {
+				return dst, fmt.Errorf("exec: paged scan of %s(%s): %w", p.token, p.prop, perr)
+			}
+			keep, verr := value(id)
+			if verr != nil {
+				return dst, verr
+			}
+			if keep {
+				*hits = append(*hits, RelIndexHit{Handle: id, Start: graph.NodeID(rc.Source()), End: graph.NodeID(rc.Target())})
+			}
+		}
+		if err := lc.Err(); err != nil {
+			return dst, fmt.Errorf("exec: paged scan of %s(%s): %w", p.token, p.prop, err)
+		}
+		return dst, nil
+	}
+	extra, err := p.extraLabels(ctx)
+	if err != nil {
+		return dst, err
+	}
+	if extra == nil && len(p.extra) > 0 {
+		return dst, nil // an extra label never created is carried by no node
+	}
+	labels := make([]uint32, 0, len(extra)+1)
+	labels = append(labels, tok)
+	labels = append(labels, extra...)
+	nc := k.NodeCursor()
+	defer nc.Close()
+	lc.InitLabel(ctx, snap, tok, 0, 0)
+	for lc.Next() {
+		id := lc.ID()
+		keep, cerr := carriesLabels(ctx, nc, snap, id, labels)
+		if cerr != nil {
+			return dst[:from], cerr
+		}
+		if !keep {
+			continue
+		}
+		if perr := nc.Properties(pc); perr != nil {
+			return dst[:from], fmt.Errorf("exec: paged scan of %s(%s): %w", p.token, p.prop, perr)
+		}
+		if keep, err = value(id); err != nil {
+			return dst[:from], err
+		}
+		if keep {
+			dst = append(dst, id)
+		}
+	}
+	if err := lc.Err(); err != nil {
+		return dst[:from], fmt.Errorf("exec: paged scan of %s(%s): %w", p.token, p.prop, err)
+	}
+	slices.Sort(dst[from:])
+	return dst, nil
 }

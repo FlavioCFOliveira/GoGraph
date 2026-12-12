@@ -137,6 +137,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/internal/planseam"
 	"github.com/FlavioCFOliveira/GoGraph/internal/scalarseam"
 	"github.com/FlavioCFOliveira/GoGraph/internal/temporalprop"
+	"github.com/FlavioCFOliveira/GoGraph/store/record"
 	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
 	"github.com/FlavioCFOliveira/GoGraph/store/snapshot"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
@@ -848,6 +849,19 @@ func rollUpItemsFromBopts(bopts *buildOpts) int {
 // after passing it to [NewEngineWithOptions] (the constructor copies the
 // fields it needs, but the shared Registry and Store it references carry
 // their own concurrency contracts).
+//
+// # Store-backed engine (paged graph)
+//
+// On a graph that carries the paged storage backend ([lpg.Graph.Backend],
+// graph/lpg/paged, task 3458) the schema, the counts and the statistics are
+// durable in the store, and the following fields configure in-memory
+// structures that engine does not build; they are ignored: Store (the paged
+// graph is its own durable store, and schema changes go through it),
+// RecoveredConstraints, RecoveredIndexes and RecoveredIndexPayloads (the
+// definitions are read from the store's schema at construction, and nothing
+// is hydrated or backfilled), MaxLabelRecountEdges (counts come from the
+// durable count store) and DisableParallelBackfill (no index is backfilled by
+// the engine).
 type EngineOptions struct {
 	// Registry, when non-nil, overrides the default built-in function
 	// registry used to resolve scalar function calls.
@@ -2025,6 +2039,20 @@ type Engine struct {
 	// display-only.
 	statsCollector atomic.Pointer[statsCollector]
 
+	// pagedStats is the durable statistics set of a store-backed engine
+	// (task 3458): loaded into statsCollector on the planner's first use
+	// ([stats.Store.EnsureLoaded]) and replaced by [Engine.RefreshStatistics]
+	// (persisted, then published). nil on an in-memory engine, and on a paged
+	// engine whose statistics account could not be opened (the planner then
+	// runs without statistics).
+	pagedStats *stats.Store[expr.Value]
+	// pagedDDL serialises the schema statements of a store-backed engine
+	// (capacity 1; the wait honours ctx): the name checks, the store's online
+	// build and the catalogue registration of one statement form one step
+	// against the others. It excludes no reader and no writer. nil on an
+	// in-memory engine.
+	pagedDDL chan struct{}
+
 	// misestimated is the set of tracked (label, property) pairs a PROFILE has
 	// caught predicting badly (rmp #2767, [Engine.StatsMisestimatedPairs]). It is
 	// written only from the PROFILE path and cleared by a successful
@@ -2246,9 +2274,18 @@ func NewEngineWithOptions(g *lpg.Graph[string, float64], opts EngineOptions) *En
 	// return null because the per-row schema upgrade does not fire on
 	// function-produced values.
 	reg = newGraphAwareRegistry(reg, g.ReadAt(nil))
+	// A store-backed graph (task 3458) is its own durable store: the WAL
+	// store wrapper refuses schema operations, and every write path diverts
+	// to the paged graph before it would read e.store, so the engine keeps no
+	// WAL store (see EngineOptions, "Store-backed engine").
+	pg := pagedGraphOf(g)
+	walStore := opts.Store
+	if pg != nil {
+		walStore = nil
+	}
 	e := &Engine{
 		g:                      g,
-		store:                  opts.Store,
+		store:                  walStore,
 		reg:                    reg,
 		constraintReg:          exec.NewConstraintRegistry(),
 		indexDefReg:            newIndexDefRegistry(),
@@ -2317,7 +2354,7 @@ func NewEngineWithOptions(g *lpg.Graph[string, float64], opts EngineOptions) *En
 	// recommended NewEngineWithStoreAndSchema preserves the original names AND
 	// re-registers secondary index definitions (which the store-direct set cannot
 	// reconstruct). A caller that threaded constraints explicitly is untouched.
-	if opts.Store != nil && len(opts.RecoveredConstraints) == 0 && g.HasConstraints() {
+	if pg == nil && opts.Store != nil && len(opts.RecoveredConstraints) == 0 && g.HasConstraints() {
 		if sc := g.StoreConstraints(); len(sc) > 0 {
 			auto := make([]ConstraintDef, 0, len(sc))
 			for _, c := range sc {
@@ -2338,6 +2375,43 @@ func NewEngineWithOptions(g *lpg.Graph[string, float64], opts EngineOptions) *En
 					"cypher.NewEngineWithStoreAndSchema passing recovery.Result.Constraints/.Indexes"))
 		}
 	}
+	if pg != nil {
+		// Store-backed engine (task 3458): construction reads no graph data.
+		// The planner catalogue is loaded from the store's schema definitions
+		// (O(definitions)), the statistics are bound to the store's persisted
+		// set and loaded on first use, and the counts are the durable count
+		// store's; no constraint is re-registered from recovery, no index is
+		// hydrated or backfilled and no count is recomputed.
+		e.initPaged(pg)
+	} else {
+		e.initInMemory(&opts)
+	}
+	if gl := resolveGlobalMaxResultBytesReserved(opts.GlobalMaxResultBytes, pageCacheBytes(g)); gl > 0 {
+		e.globalMem = &globalMemBudget{limit: gl}
+	}
+	e.memPool, e.maxStmtMemory = newStmtMemoryPool(any(g), &opts)
+	if e.memPool != nil {
+		e.memAdmissionWait = opts.MemoryAdmissionWait
+		if e.memAdmissionWait == 0 {
+			e.memAdmissionWait = defaultMemoryAdmissionWait
+		}
+	}
+	// PUBLISH. Every recovered index has been populated and registered by now, so
+	// drop the payload source — releasing its bytes, which are a real fraction of
+	// the index memory for a large graph — and close the hydration window. A
+	// hydration attempted from here on panics rather than silently degrading to a
+	// backfill: hash.Index.Deserialize replaces shards sequentially, so running
+	// it once a reader can reach the index would expose a half-replaced index.
+	e.recoveredIndexPayloads = nil
+	e.published = true
+	return e
+}
+
+// initInMemory runs the construction steps of an engine over an in-memory
+// graph: the recovered schema is re-registered (constraints first, since a
+// UNIQUE constraint also claims its backing index name) and the derived
+// relationship count store is recomputed. opts is only read.
+func (e *Engine) initInMemory(opts *EngineOptions) {
 	// Re-register constraints recovered from disk and re-seed each UNIQUE
 	// value-set by scanning the recovered graph, so a constraint declared
 	// before a crash is enforced again after recovery (audit gap H1). Without
@@ -2358,25 +2432,6 @@ func NewEngineWithOptions(g *lpg.Graph[string, float64], opts EngineOptions) *En
 	// diverge because the counts are a pure function of the graph. It is a no-op
 	// on a store-less engine over an empty graph (the write-path benchmark).
 	e.recomputeCountStore()
-	if gl := resolveGlobalMaxResultBytesReserved(opts.GlobalMaxResultBytes, pageCacheBytes(g)); gl > 0 {
-		e.globalMem = &globalMemBudget{limit: gl}
-	}
-	e.memPool, e.maxStmtMemory = newStmtMemoryPool(any(g), &opts)
-	if e.memPool != nil {
-		e.memAdmissionWait = opts.MemoryAdmissionWait
-		if e.memAdmissionWait == 0 {
-			e.memAdmissionWait = defaultMemoryAdmissionWait
-		}
-	}
-	// PUBLISH. Every recovered index has been populated and registered by now, so
-	// drop the payload source — releasing its bytes, which are a real fraction of
-	// the index memory for a large graph — and close the hydration window. A
-	// hydration attempted from here on panics rather than silently degrading to a
-	// backfill: hash.Index.Deserialize replaces shards sequentially, so running
-	// it once a reader can reach the index would expose a half-replaced index.
-	e.recoveredIndexPayloads = nil
-	e.published = true
-	return e
 }
 
 // registerRecoveredConstraints re-registers each recovered constraint in the
@@ -3278,7 +3333,7 @@ func (e *Engine) runReadMode(ctx context.Context, query string, params map[strin
 	// throttle, same convergence, none of it on the query.
 	func() {
 		var hintNotes []Notification
-		op, cols, err := e.buildReadPhysicalNotes(ctx, entry, plan, params, queryReg, nil, snap, nil, &hintNotes, nil, false)
+		op, cols, err := e.buildReadPhysicalNotes(ctx, entry, plan, params, queryReg, nil, snap, nil, &hintNotes, nil, false, &life)
 		if err != nil {
 			buildErr = err
 			return
@@ -3351,7 +3406,7 @@ func (e *Engine) buildReadPhysical(
 	snap *lpg.Snapshot,
 	estimates *planEstimateSink,
 ) (exec.Operator, []string, error) {
-	return e.buildReadPhysicalNotes(ctx, entry, plan, params, queryReg, prof, snap, estimates, nil, nil, false)
+	return e.buildReadPhysicalNotes(ctx, entry, plan, params, queryReg, prof, snap, estimates, nil, nil, false, nil)
 }
 
 // buildReadPhysicalNotes is [Engine.buildReadPhysical] that also reports, into
@@ -3366,6 +3421,11 @@ func (e *Engine) buildReadPhysical(
 // whole statement, built after the last batch, and its IN TRANSACTIONS node
 // emits the batches' rows. Neither build uses the entry's memos, which are
 // keyed to whole-plan builds, and both share the statement's one hint state.
+//
+// life, when non-nil, is the statement's lifecycle: it receives the paged read
+// seam of the view every read of the build goes through (nil on the in-memory
+// engine, task 3458) and checks it for the read failures the materialisers
+// record on it ([stmtLife.check]).
 func (e *Engine) buildReadPhysicalNotes(
 	ctx context.Context,
 	entry *planCacheEntry,
@@ -3378,11 +3438,15 @@ func (e *Engine) buildReadPhysicalNotes(
 	notes *[]Notification,
 	inTx *inTxBuild,
 	streamed bool,
+	life *stmtLife,
 ) (exec.Operator, []string, error) {
 	// EVERY read this build binds goes through rv, so the whole query observes
 	// ONE instant (rmp #2289). A nil snapshot yields a view of the current
 	// value, which is what the rendering paths pass and what a writer needs.
 	rv := e.g.ReadAt(snap)
+	if life != nil {
+		life.pv = pagedOf(rv)
+	}
 	// ONE heap object for the per-execution build objects (rmp #2693): the
 	// walker, the label resolver and the build options, which have exactly the
 	// same lifetime and are mutually reachable. The subquery evaluator (EXISTS { … }
@@ -4363,6 +4427,11 @@ func (e *Engine) runDDL(ctx context.Context, query string, params map[string]exp
 	ddlPlan, err := ir.ParseDDL(query)
 	if err != nil {
 		return nil, fmt.Errorf("cypher: DDL parse: %w", err)
+	}
+	// A store-backed engine (task 3458) changes and lists the store's schema;
+	// see paged_ddl.go.
+	if pg := pagedGraphOf(e.g); pg != nil {
+		return e.runPagedDDL(ctx, pg, ddlPlan, params)
 	}
 	idxMgr := e.g.IndexManager()
 	switch p := ddlPlan.(type) {
@@ -8913,14 +8982,28 @@ func (s *lpgLabelResolver) Statistics() *statsCollector {
 	if s.eng == nil {
 		return nil
 	}
+	if pagedOf(s.g) != nil {
+		// Store-backed engine (task 3458): the persisted statistics are loaded
+		// on the planner's first lookup.
+		return s.eng.pagedStatisticsCollector(s.resolverCtx())
+	}
 	return s.eng.statsCollector.Load()
 }
+
+// pagedStatistics reports whether the resolver reads a store-backed engine,
+// whose statistics are the paged store's durable set ([durableStats]).
+func (s *lpgLabelResolver) pagedStatistics() bool { return pagedOf(s.g) != nil }
 
 // ResolvePropertyID reports the stable interned id of a property-key name, used by
 // the statistics providers to key into the collector. The lookup is non-mutating
 // (it never interns a new id), so it is safe on the read path; ok is false for a
 // property key that was never interned (which necessarily has no statistics).
 func (s *lpgLabelResolver) ResolvePropertyID(name string) (uint32, bool) {
+	if ps := pagedOf(s.g); ps != nil {
+		// Paged engine (task 3458): the statistics are keyed by the store's
+		// property-key token.
+		return s.pagedTokenID(ps, record.TokenPropKey, name)
+	}
 	pid, ok := s.g.PropertyKeys().Lookup(name)
 	if !ok {
 		return 0, false
@@ -8964,6 +9047,42 @@ func (s *lpgLabelResolver) ResolveLabelBitmapContext(ctx context.Context, name s
 		return nil, err
 	}
 	return s.memo.put(lid, bm), nil
+}
+
+// resolverCtx returns the statement context the resolver carries, or one that
+// is never cancelled for a resolver built without one.
+func (s *lpgLabelResolver) resolverCtx() context.Context {
+	if s.ctx == nil {
+		return context.Background()
+	}
+	return s.ctx
+}
+
+// pagedTokenID resolves name to its token of kind in the paged store; ok is
+// false for a name never created or a token read that failed (recorded on the
+// view, which fails the statement).
+func (s *lpgLabelResolver) pagedTokenID(ps exec.PagedSource, kind record.TokenKind, name string) (uint32, bool) {
+	id, ok, err := ps.PagedTokens().Lookup(s.resolverCtx(), kind, name)
+	if err != nil {
+		ps.PagedReadFailed(fmt.Errorf("cypher: resolve %s token %q: %w", kind, name, err))
+		return 0, false
+	}
+	return id, ok
+}
+
+// pagedExactLabelCount returns the exact number of nodes carrying name at the
+// view's snapshot on the paged engine: the durable counter when it answers,
+// otherwise the cardinality of the label's rechecked token-index scan, read
+// under ctx. It never declines; ctx's error or a read failure is returned.
+func (s *lpgLabelResolver) pagedExactLabelCount(ctx context.Context, ps exec.PagedSource, name string) (int64, bool, error) {
+	if n, ok := pagedNodeCount(ctx, ps, name); ok {
+		return n, true, nil
+	}
+	bm, err := pagedLabelBitmap(ctx, ps, []string{name})
+	if err != nil {
+		return 0, false, err
+	}
+	return int64(bm.GetCardinality()), true, nil
 }
 
 // statementLabelBitmap resolves name under the statement context the resolver
@@ -9022,6 +9141,13 @@ func (s *lpgLabelResolver) HasLabelByID(id uint64, name string) bool {
 // registry, in which case the caller must not treat the count as authoritative.
 func (s *lpgLabelResolver) ResolveLabelsCardinality(names []string) (uint64, bool) {
 	if len(names) < 2 {
+		return 0, false
+	}
+	if pagedOf(s.g) != nil {
+		// Paged engine (task 3458): the count store holds no conjunction count,
+		// and the paged intersection scans the first label and rechecks the
+		// others — the min-label scan's own work — so no intersection saves
+		// rows. Declining keeps the min-label plan.
 		return 0, false
 	}
 	lids := make([]lpg.LabelID, 0, len(names))
@@ -9107,6 +9233,11 @@ func (s *lpgLabelResolver) ResolveLabelsBitmapContext(ctx context.Context, names
 // only live nodes — the exact number of rows a [exec.NodeByLabelScan] over the
 // same label would emit.
 func (s *lpgLabelResolver) ResolveLabelCount(name string) (int64, bool) {
+	if ps := pagedOf(s.g); ps != nil {
+		// Paged engine (task 3458): the durable N(label) counter at the view's
+		// snapshot; a declined counter (D24) declines.
+		return pagedNodeCount(s.resolverCtx(), ps, name)
+	}
 	lid, ok := s.g.Registry().Lookup(name)
 	if !ok {
 		return 0, true
@@ -9146,6 +9277,9 @@ func (s *lpgLabelResolver) ResolveLabelCountAsOf(name string) (int64, bool) {
 // correction (rmp #3010). A label this statement has already resolved is counted
 // from the memoised bitmap (rmp #3011).
 func (s *lpgLabelResolver) ResolveLabelCountAsOfContext(ctx context.Context, name string) (int64, bool, error) {
+	if ps := pagedOf(s.g); ps != nil {
+		return s.pagedExactLabelCount(ctx, ps, name)
+	}
 	lid, ok := s.g.Registry().Lookup(name)
 	if !ok {
 		return 0, true, nil
@@ -9166,6 +9300,17 @@ func (s *lpgLabelResolver) ResolveLabelCountAsOfContext(ctx context.Context, nam
 // while the graph's history backlog is at most [planExactBacklog]; otherwise —
 // or when the statement is cancelled meanwhile — the O(1) upper bound.
 func (s *lpgLabelResolver) ResolveLabelCountPlan(name string) (int64, bool) {
+	if ps := pagedOf(s.g); ps != nil {
+		// Paged engine (task 3458): the durable counter, or — when it declines
+		// (its RAM log was trimmed above the snapshot, D24, which is rare) — the
+		// exact count of the label's token-index scan; a scan that fails or is
+		// cancelled reports an unbounded, inexact figure.
+		n, ok, err := s.pagedExactLabelCount(s.resolverCtx(), ps, name)
+		if err != nil || !ok {
+			return math.MaxInt64, false
+		}
+		return n, true
+	}
 	lid, ok := s.g.Registry().Lookup(name)
 	if !ok {
 		return 0, true
@@ -9195,6 +9340,14 @@ func (s *lpgLabelResolver) ResolveLabelCountPlan(name string) (int64, bool) {
 //
 // See [lpg.Graph.LabelCountBound] for why the bound is sound.
 func (s *lpgLabelResolver) ResolveLabelCountBound(name string) (int64, bool) {
+	if ps := pagedOf(s.g); ps != nil {
+		// Paged engine (task 3458): the durable counter is exact; when it
+		// declines no cheap bound exists, and the sound answer is unbounded.
+		if n, ok := pagedNodeCount(s.resolverCtx(), ps, name); ok {
+			return n, true
+		}
+		return math.MaxInt64, false
+	}
 	lid, ok := s.g.Registry().Lookup(name)
 	if !ok {
 		return 0, true
@@ -9209,6 +9362,11 @@ func (s *lpgLabelResolver) ResolveLabelCountBound(name string) (int64, bool) {
 // syntactic-index tie-break. The lookup is non-mutating (it never interns a new
 // id), so it is safe on the read path.
 func (s *lpgLabelResolver) ResolveLabelID(name string) (uint32, bool) {
+	if ps := pagedOf(s.g); ps != nil {
+		// Paged engine (task 3458): the store's label token, which also keys
+		// the paged statistics.
+		return s.pagedTokenID(ps, record.TokenLabel, name)
+	}
 	lid, ok := s.g.Registry().Lookup(name)
 	if !ok {
 		return 0, false
@@ -11773,6 +11931,12 @@ func buildRowCtxFromMutator(row exec.Row, ms mutatorRowSchema, mutator exec.Grap
 	var view *lpg.ReadView[string, float64]
 	if tv, ok := mutator.(txReadViewer); ok {
 		view = tv.txReadView()
+	}
+	if pagedOf(view) != nil {
+		// A paged statement (task 3458): the view's lpg accessors read the
+		// in-memory skeleton, which holds nothing; the paged mutator's own
+		// accessors read the transaction's state, so they serve the reads.
+		view = nil
 	}
 	for i, w := range ms.rs.walk {
 		varName, colIdx := w.name, w.col

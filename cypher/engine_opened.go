@@ -21,6 +21,11 @@ import "github.com/FlavioCFOliveira/GoGraph/store"
 // keeps the recovery result from being dropped between the open and the
 // engine.
 //
+// On a paged store ([store.Opened.IsPaged]) the engine is built over the
+// store-backed graph: the schema, the counts and the statistics are read from
+// the store, and the recovery result, which is empty there, is ignored (see
+// [EngineOptions], "Store-backed engine").
+//
 // o must not be nil. The Engine does not own o: closing the store remains the
 // caller's job, through o.Close.
 func NewEngineWithOpened(o *store.Opened[string, float64]) *Engine {

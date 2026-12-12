@@ -626,6 +626,7 @@ func reorderStatsFreshness(src statsSource, label, prop string, pop labelPopulat
 	if !ok {
 		return estimate{rows: e.rows, source: estFallback}
 	}
+	pop.durable = durableStats(src)
 	if !statsSnapshotFresh(st, pop) {
 		return estimate{rows: e.rows, source: estFallback}
 	}

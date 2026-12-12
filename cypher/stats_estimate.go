@@ -121,6 +121,19 @@ type labelPopulation struct {
 	n float64
 	// known reports whether n was obtained at all.
 	known bool
+	// durable reports that the statistic being judged belongs to a paged
+	// store (task 3458): its Δ restarts at the persisted value on open and the
+	// paged write path does not bump it, so the population drift counts growth
+	// as well as shrinkage ([stats.Stats.PopulationDrift]).
+	durable bool
+}
+
+// durableStats reports whether src reads the statistics of a paged store,
+// whose staleness check uses [stats.Stats.PopulationDrift] (task 3458, NOTE
+// 4838 of task 3443).
+func durableStats(src statsSource) bool {
+	d, ok := src.(interface{ pagedStatistics() bool })
+	return ok && d.pagedStatistics()
 }
 
 // resolveLabelPopulation resolves N for label, and is the ONLY place the exact
@@ -369,8 +382,13 @@ func statsSnapshotFresh(st *stats.Stats[expr.Value], pop labelPopulation) bool {
 		if pop.n < n {
 			n = pop.n
 		}
-		if shrink := n0 - pop.n; shrink > 0 {
-			drift += shrink
+		switch {
+		case pop.durable:
+			// A paged store's bundle: Δ misses every write since the refresh
+			// that built it, so growth counts as well as shrinkage.
+			drift += float64(st.PopulationDrift(int64(pop.n)))
+		case n0-pop.n > 0:
+			drift += n0 - pop.n
 		}
 	}
 	if n <= 0 {
@@ -457,6 +475,7 @@ func statsEqualityEstimateInner(src statsSource, label, prop string, literal exp
 			// when it was done by removing the LABEL rather than the property.
 			return estimate{rows: float64(cnt), source: estFallback}, statsFallbackEmptyLabel
 		}
+		pop.durable = durableStats(src)
 		if !statsSnapshotFresh(st, pop) {
 			// A demoted count keeps its number, exactly as [statsRangeEstimateInner]
 			// keeps its computed rows: estFallback is what stops the figure being

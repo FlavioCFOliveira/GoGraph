@@ -65,9 +65,11 @@ type PagedSource interface {
 }
 
 // ErrPagedIndexUnavailable reports a property index that the planner's
-// catalogue names but the paged store has not registered: the paged seek
-// cannot be served, and answering from anything else would be a silent wrong
-// answer, so the operator fails instead.
+// catalogue names but the paged store cannot serve at the reader's snapshot:
+// not registered, still populating, or made ONLINE after the snapshot started
+// (store/kernel Kernel.FindIndex). [PagedPropIndex.Resolve] returns it; the
+// seeks of [PagedPropIndex] then answer by a rechecked token-index scan and its
+// counts report themselves inexact, so no operator fails on it.
 var ErrPagedIndexUnavailable = errors.New("exec: property index is not registered in the paged store")
 
 // pagedTokens resolves names of one token kind to token ids, appending them to
