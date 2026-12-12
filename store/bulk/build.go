@@ -164,8 +164,9 @@ type Node struct {
 	// Props are the properties; keys must be distinct.
 	Props []Property
 	// ID is the node id when BuildOptions.PreserveIDs is set: strictly
-	// ascending across the stream, at most record.MaxNodeID. Ignored
-	// otherwise (ids are assigned 0, 1, 2, … in stream order).
+	// ascending across the stream, from pagefile.FirstID (id 0 is reserved,
+	// format §5.4) to record.MaxNodeID. Ignored otherwise (ids are assigned
+	// 1, 2, 3, … in stream order).
 	ID uint64
 }
 
@@ -183,10 +184,13 @@ type Rel struct {
 	// Props are the properties; keys must be distinct.
 	Props []Property
 	// ID is the relationship id when BuildOptions.PreserveIDs is set:
-	// strictly ascending, at most record.MaxRelID. Ignored otherwise.
+	// strictly ascending, from pagefile.FirstID (id 0 is reserved) to
+	// record.MaxRelID. Ignored otherwise (ids are assigned 1, 2, 3, … in
+	// stream order).
 	ID uint64
-	// Src and Dst are the node ids of the endpoints (the ids Build assigns or
-	// preserves); equal for a self-loop.
+	// Src and Dst are the node ids of the endpoints (the ids Build assigns,
+	// from 1, or preserves); equal for a self-loop. Id 0 names no node and is
+	// refused.
 	Src, Dst uint64
 }
 

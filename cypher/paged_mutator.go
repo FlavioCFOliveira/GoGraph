@@ -38,11 +38,17 @@ package cypher
 // A relationship's identity — the handle of the operators' contract — is its
 // relationship id (D6b), and its type is fixed when it is created
 // ([exec.TypedRelCreator]); the in-memory engine's typing and multiplicity
-// calls are accepted as no-ops. Relationship id 0 exists, while the operators
-// read handle 0 as "no handle" and fall back to the per-pair surface; every
-// per-pair method therefore acts on the pair's relationship id 0 when it has
-// one, else on its first relationship in traversal order, which makes the
-// fallback exact for the only id that reaches it.
+// calls are accepted as no-ops. Id 0 is reserved in both id spaces (format
+// §5.4), so a handle the operators read as "no handle" never names a
+// relationship; the per-pair methods act on the pair's first relationship in
+// traversal order.
+//
+// # Creation
+//
+// CREATE writes a node with its labels and properties, and a relationship
+// with its type and properties, as one record version
+// ([exec.NodeCreator], [exec.TypedRelCreator]); UNIQUE values are inserted
+// after that write (the write-before-index protocol).
 //
 // # Visibility
 //
@@ -85,26 +91,10 @@ import (
 // minted key another node already holds.
 var errPagedUnknownNode = errors.New("cypher: node key is not known to the paged write transaction")
 
-// errPagedUniqueUnavailable reports a UNIQUE constraint the paged write path
-// cannot enforce because the storage transaction offers no UNIQUE insert
-// ([pagedUniqueInserter]). The write is refused (fail closed) rather than
-// admitted unchecked.
-var errPagedUniqueUnavailable = errors.New("cypher: the paged storage transaction does not offer the UNIQUE insert (paged.Tx.InsertUnique)")
-
 // errPagedRelTypeImmutable reports a request to give a relationship a type
 // other than the one it was created with: on the paged engine a type is part
 // of the relationship record and never changes (D6b).
 var errPagedRelTypeImmutable = errors.New("cypher: a relationship's type is fixed when it is created")
-
-// pagedUniqueInserter is the storage-transaction capability UNIQUE enforcement
-// needs: store/index.Constraints.InsertUnique with the transaction's own index
-// writer and claimant, which only the transaction holds (task 3441 NOTE 4752).
-// [paged.Tx] is asserted against it at each use, so the write path enforces
-// UNIQUE as soon as the transaction offers the method and refuses a
-// constrained write until then.
-type pagedUniqueInserter interface {
-	InsertUnique(ctx context.Context, k *pagedindex.Constraint, v lpg.PropertyValue, id uint64) error
-}
 
 // pagedGraphOf returns the store-backed graph g is the skeleton of, or nil for
 // an in-memory graph (D16a: the old write path then runs unchanged).
@@ -370,14 +360,16 @@ type pagedMutatorAdapter struct {
 		ok  bool
 	}
 	// Scratch reused across calls.
-	lbl  []uint32
-	rels []uint64
+	lbl    []uint32
+	rels   []uint64
+	pprops []paged.Property
 }
 
 // Optional capabilities the write operators and the engine assert.
 var (
 	_ exec.GraphMutator             = (*pagedMutatorAdapter)(nil)
 	_ exec.TypedRelCreator          = (*pagedMutatorAdapter)(nil)
+	_ exec.NodeCreator              = (*pagedMutatorAdapter)(nil)
 	_ exec.EffectCountingSuppressor = (*pagedMutatorAdapter)(nil)
 	_ writtenNodeSource             = (*pagedMutatorAdapter)(nil)
 )
@@ -703,9 +695,9 @@ func (a *pagedMutatorAdapter) IsTombstoned(id graph.NodeID) bool {
 
 // ─── node writes ────────────────────────────────────────────────────────────
 
-// AddNode implements [exec.GraphMutator]: a synthetic key creates an unkeyed
-// node, a user key interns (or revives) the keyed node, and a canonical key
-// names an existing node.
+// AddNode implements [exec.GraphMutator]: a synthetic key creates the node
+// keyed by it, a user key interns (or revives) the keyed node, and a
+// canonical key names an existing node.
 func (a *pagedMutatorAdapter) AddNode(n string) (graph.NodeID, error) {
 	if id, ok := pagedKeyID(n); ok {
 		exists, err := a.nodeExists(id)
@@ -751,6 +743,86 @@ func (a *pagedMutatorAdapter) AddNode(n string) (graph.NodeID, error) {
 		a.touchNode(id)
 	}
 	return graph.NodeID(id), nil
+}
+
+// AddNodeWith implements [exec.NodeCreator]. A synthetic key the statement has
+// not used yet creates the node keyed by it with its labels and properties as
+// one record version ([paged.Tx.CreateKeyedNode]); then the node's values are
+// inserted under its labels' UNIQUE constraints. The effect counters are
+// those of the calls it replaces: one node created, one label added per
+// distinct label, one property set per entry. Any other key takes the
+// sequential route: AddNode, SetNodeLabel per label, SetNodeProperty per
+// entry.
+func (a *pagedMutatorAdapter) AddNodeWith(key string, labels []string, props []exec.PropEntry) (graph.NodeID, error) {
+	if _, used := a.minted.lookup(key); used || !strings.HasPrefix(key, synthkey.Prefix) {
+		return a.addNodeSequential(key, labels, props)
+	}
+	for _, l := range labels {
+		if err := lpg.CheckToken("node label", l); err != nil {
+			return 0, err
+		}
+	}
+	for i := range props {
+		if err := lpg.CheckToken("node property key", props[i].Key); err != nil {
+			return 0, err
+		}
+	}
+	ps := a.storageProps(props)
+	id, created, err := a.tx.CreateKeyedNode(a.ctx, key, labels, ps)
+	clear(ps)
+	if err != nil {
+		return 0, err
+	}
+	if !created {
+		// mintNodeKey probed the key free; a node already holding it is a key
+		// written outside the sequence, never taken over.
+		return 0, fmt.Errorf("%w: synthetic key already held by node %d", errPagedUnknownNode, id)
+	}
+	if a.minted == nil {
+		a.minted = &pagedMintRing{}
+	}
+	a.minted.add(key, id)
+	a.counters.NodesCreated++
+	for i, l := range labels {
+		if !slices.Contains(labels[:i], l) {
+			a.countLabelAdded()
+		}
+	}
+	for range props {
+		a.countPropertySet()
+	}
+	a.touchNode(id)
+	if len(props) > 0 && a.pg.Constraints().AnyUnique() {
+		for i, l := range labels {
+			if slices.Contains(labels[:i], l) {
+				continue
+			}
+			if err := a.uniqueOnLabel(id, l); err != nil {
+				return 0, err
+			}
+		}
+	}
+	return graph.NodeID(id), nil
+}
+
+// addNodeSequential is AddNodeWith's route for a key that is not a fresh
+// synthetic key: the calls the one-write creation replaces, in order.
+func (a *pagedMutatorAdapter) addNodeSequential(key string, labels []string, props []exec.PropEntry) (graph.NodeID, error) {
+	id, err := a.AddNode(key)
+	if err != nil {
+		return 0, err
+	}
+	for _, l := range labels {
+		if err := a.SetNodeLabel(key, l); err != nil {
+			return 0, err
+		}
+	}
+	for i := range props {
+		if err := a.SetNodeProperty(key, props[i].Key, props[i].Value); err != nil {
+			return 0, err
+		}
+	}
+	return id, nil
 }
 
 // SetNodeLabel implements [exec.GraphMutator]. A label the node gains puts the
@@ -884,14 +956,11 @@ func (a *pagedMutatorAdapter) insertUnique(k *pagedindex.Constraint, v lpg.Prope
 	return pagedInsertUnique(a.ctx, a.tx, k, v, id, a.names())
 }
 
-// pagedInsertUnique is the UNIQUE insert of tx ([pagedUniqueInserter]); it
-// refuses the write when tx offers none.
+// pagedInsertUnique is the UNIQUE insert of tx ([paged.Tx.InsertUnique]),
+// a violation rendered as the engine's constraint error. A conflict with a
+// transaction still in flight is returned as it is (retriable).
 func pagedInsertUnique(ctx context.Context, tx *paged.Tx[string, float64], k *pagedindex.Constraint, v lpg.PropertyValue, id uint64, names pagedConstraintNames) error {
-	ui, ok := any(tx).(pagedUniqueInserter)
-	if !ok {
-		return fmt.Errorf("%w: constraint %q", errPagedUniqueUnavailable, k.Name)
-	}
-	if err := ui.InsertUnique(ctx, k, v, id); err != nil {
+	if err := tx.InsertUnique(ctx, k, v, id); err != nil {
 		return exec.FromPagedConstraintError(err, names)
 	}
 	return nil
@@ -979,6 +1048,36 @@ func (a *pagedMutatorAdapter) uniqueOnRelSet(relID uint64, key string, v lpg.Pro
 	return nil
 }
 
+// uniqueOnRel inserts the values relationship relID holds under every UNIQUE
+// constraint of its type relType, after the relationship was created with its
+// properties.
+func (a *pagedMutatorAdapter) uniqueOnRel(relID uint64, relType string) error {
+	c := a.pg.Constraints()
+	if !c.AnyUnique() {
+		return nil
+	}
+	tok, ok, err := a.pg.Tokens().Lookup(a.ctx, record.TokenRelType, relType)
+	if err != nil || !ok {
+		return err
+	}
+	for _, k := range c.For(pagedindex.EntityRel, tok) {
+		if k.Kind != pagedindex.ConstraintUnique {
+			continue
+		}
+		v, has, err := pagedEntityProp(a.ctx, a.kernel(), a.tx.Snapshot(), pagedindex.EntityRel, relID, k.PropKey)
+		if err != nil {
+			return err
+		}
+		if !has {
+			continue
+		}
+		if err := a.insertUnique(k, v, relID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // notNullOnRemove refuses the removal of property key from entity id of kind
 // e when a NOT NULL constraint of one of its tokens covers key
 // ([pagedindex.Constraints.CheckSet], the write-time "value is null").
@@ -1014,29 +1113,21 @@ func (a *pagedMutatorAdapter) notNullOnRemove(e pagedindex.Entity, id uint64, ke
 // ─── relationship reads ─────────────────────────────────────────────────────
 
 // pairRel returns the relationship of the stored pair (s, d) the per-pair
-// surface acts on: relationship id 0 when the pair holds it, else the pair's
-// first relationship in traversal order (see the file comment).
+// surface acts on: the pair's first relationship in traversal order (see the
+// file comment).
 func (a *pagedMutatorAdapter) pairRel(s, d uint64) (uint64, bool, error) {
 	cur := a.kernel().RelTraversalCursor()
 	defer cur.Close()
 	cur.InitInto(a.ctx, a.tx.Snapshot(), s, record.Outgoing, nil, d)
-	var first uint64
-	found := false
 	for cur.Next() {
-		if cur.Source() != s || cur.Target() != d {
-			continue
-		}
-		if cur.RelID() == 0 {
-			return 0, true, nil
-		}
-		if !found {
-			first, found = cur.RelID(), true
+		if cur.Source() == s && cur.Target() == d {
+			return cur.RelID(), true, nil
 		}
 	}
 	if err := cur.Err(); err != nil {
 		return 0, false, fmt.Errorf("cypher: paged relationships %d->%d: %w", s, d, err)
 	}
-	return first, found, nil
+	return 0, false, nil
 }
 
 // pairOf resolves both keys of a pair; ok is false when either is unknown.
@@ -1141,24 +1232,18 @@ func (a *pagedMutatorAdapter) EdgeHandles(src, dst string, buf []uint64) []uint6
 }
 
 // FirstEdgeHandle implements [exec.GraphMutator]: the first relationship stored
-// from src to dst. Relationship id 0 reports false, as a handle-less slot
-// does, so the caller takes the per-pair surface, which names it.
+// from src to dst (its id, never 0: id 0 is reserved).
 func (a *pagedMutatorAdapter) FirstEdgeHandle(src, dst string) (uint64, bool) {
 	s, d, ok := a.pairOf(src, dst)
 	if !ok {
 		return 0, false
 	}
-	cur := a.kernel().RelTraversalCursor()
-	defer cur.Close()
-	cur.InitInto(a.ctx, a.tx.Snapshot(), s, record.Outgoing, nil, d)
-	for cur.Next() {
-		if cur.Source() == s && cur.Target() == d {
-			id := cur.RelID()
-			return id, id != 0
-		}
+	id, found, err := a.pairRel(s, d)
+	if err != nil {
+		a.readFail(err)
+		return 0, false
 	}
-	a.readFail(cur.Err())
-	return 0, false
+	return id, found
 }
 
 // HasEdgeHandle implements [exec.GraphMutator]: whether relationship handle is
@@ -1342,8 +1427,22 @@ func (a *pagedMutatorAdapter) endpoint(n string) (uint64, error) {
 // AddEdgeTyped implements [exec.TypedRelCreator]: one relationship record of
 // type relType (D6b), its id the relationship's identity.
 func (a *pagedMutatorAdapter) AddEdgeTyped(src, dst string, w float64, relType string) (graph.NodeID, graph.NodeID, uint64, error) {
+	return a.AddEdgeTypedWith(src, dst, w, relType, nil)
+}
+
+// AddEdgeTypedWith implements [exec.TypedRelCreator]: one relationship record
+// of type relType carrying props, written as one version
+// ([paged.Tx.CreateRel]); then its values are inserted under the type's
+// UNIQUE constraints. Each entry counts as one property set, as the by-handle
+// writes it replaces did.
+func (a *pagedMutatorAdapter) AddEdgeTypedWith(src, dst string, w float64, relType string, props []exec.PropEntry) (graph.NodeID, graph.NodeID, uint64, error) {
 	if err := lpg.CheckToken("relationship type", relType); err != nil {
 		return 0, 0, 0, err
+	}
+	for i := range props {
+		if err := lpg.CheckToken("edge property key", props[i].Key); err != nil {
+			return 0, 0, 0, err
+		}
 	}
 	s, err := a.endpoint(src)
 	if err != nil {
@@ -1353,14 +1452,34 @@ func (a *pagedMutatorAdapter) AddEdgeTyped(src, dst string, w float64, relType s
 	if err != nil {
 		return 0, 0, 0, err
 	}
-	id, err := a.tx.CreateRel(a.ctx, s, d, relType, w, nil)
+	ps := a.storageProps(props)
+	id, err := a.tx.CreateRel(a.ctx, s, d, relType, w, ps)
+	clear(ps)
 	if err != nil {
 		return 0, 0, 0, err
 	}
 	a.counters.RelationshipsCreated++
+	for range props {
+		a.countPropertySet()
+	}
 	a.touchRel(id)
 	a.lastRel.id, a.lastRel.typ, a.lastRel.ok = id, relType, true
+	if len(props) > 0 {
+		if err := a.uniqueOnRel(id, relType); err != nil {
+			return 0, 0, 0, err
+		}
+	}
 	return graph.NodeID(s), graph.NodeID(d), id, nil
+}
+
+// storageProps converts props into the adapter's reusable property buffer.
+func (a *pagedMutatorAdapter) storageProps(props []exec.PropEntry) []paged.Property {
+	ps := a.pprops[:0]
+	for i := range props {
+		ps = append(ps, paged.Property{Key: props[i].Key, Value: props[i].Value})
+	}
+	a.pprops = ps
+	return ps
 }
 
 // AddEdge implements [exec.GraphMutator]: a relationship of

@@ -94,8 +94,11 @@ type Graph[N comparable, W any] struct {
 	closeErr  error
 }
 
-// lpg.Graph's backend contract.
-var _ lpg.Backend[string, float64] = (*Graph[string, float64])(nil)
+// lpg.Graph's backend contract, and the session frontier capability.
+var (
+	_ lpg.Backend[string, float64] = (*Graph[string, float64])(nil)
+	_ lpg.BackendFrontier          = (*Graph[string, float64])(nil)
+)
 
 // New builds the store-backed graph over the started components c and
 // attaches it as the backend of a new lpg.Graph skeleton ([Graph.LPG]). The
@@ -434,6 +437,14 @@ func (g *Graph[N, W]) begin(ctx context.Context, flags uint64, inherited mvcc.Wa
 // other error of fn or of the commit is returned after the rollback. fn must
 // not keep tx after it returns and must be safe to run more than once.
 func (g *Graph[N, W]) Update(ctx context.Context, fn func(tx *Tx[N, W]) error) error {
+	_, err := g.UpdateTS(ctx, fn)
+	return err
+}
+
+// UpdateTS is [Graph.Update] returning the commit timestamp of the attempt
+// that committed ([Tx.CommitTS]): 0 when that attempt wrote nothing or when
+// an error is returned before any commit was published.
+func (g *Graph[N, W]) UpdateTS(ctx context.Context, fn func(tx *Tx[N, W]) error) (uint64, error) {
 	g.c.Waits.YieldToHandoffs()
 	deadline := time.Now().Add(mvcc.DefaultWaitBudget)
 	var (
@@ -443,29 +454,31 @@ func (g *Graph[N, W]) Update(ctx context.Context, fn func(tx *Tx[N, W]) error) e
 	for attempt := 0; ; attempt++ {
 		// The attempt consumes the inherited queue (WaitTable.Enter or
 		// HandOff); a woken waiter owes its hand-off token once it has run.
-		err := g.attempt(ctx, fn, inherited)
+		ts, err := g.attempt(ctx, fn, inherited)
 		if woken {
 			g.c.Waits.HandoffDone()
 		}
-		if err == nil {
-			return nil
+		if err == nil || ts != 0 {
+			// Committed: a schema-apply error after the publish is returned
+			// with the timestamp, never re-run.
+			return ts, err
 		}
 		var c *mvcc.Conflict
 		if !errors.As(err, &c) || !g.c.Status.MayWait(c.HeadTS) {
-			return err
+			return 0, err
 		}
 		var retry bool
 		var werr error
 		inherited, retry, woken, werr = g.c.Waits.Wait(ctx, g.c.Status, c.HeadTS, deadline)
 		if werr != nil {
-			return werr
+			return 0, werr
 		}
 		if !retry {
 			if woken {
 				g.c.Waits.HandoffDone()
 			}
 			g.c.Waits.HandOff(inherited)
-			return err
+			return 0, err
 		}
 		if c.HeadTS == mvcc.AbortedTS {
 			if berr := g.c.Waits.Backoff(ctx, attempt); berr != nil {
@@ -473,24 +486,37 @@ func (g *Graph[N, W]) Update(ctx context.Context, fn func(tx *Tx[N, W]) error) e
 				if woken {
 					g.c.Waits.HandoffDone()
 				}
-				return berr
+				return 0, berr
 			}
 		}
 	}
 }
 
 // attempt runs fn once in a fresh bounded transaction and commits it, or
-// rolls it back on fn's error.
-func (g *Graph[N, W]) attempt(ctx context.Context, fn func(tx *Tx[N, W]) error, inherited mvcc.WaitQueue) error {
+// rolls it back on fn's error. It returns the commit timestamp
+// ([Tx.CommitTS]).
+func (g *Graph[N, W]) attempt(ctx context.Context, fn func(tx *Tx[N, W]) error, inherited mvcc.WaitQueue) (uint64, error) {
 	tx, err := g.begin(ctx, mvcc.ImplicitTxBit|mvcc.BoundedTxBit, inherited)
 	if err != nil {
 		g.c.Waits.HandOff(inherited)
-		return err
+		return 0, err
 	}
 	if err := fn(tx); err != nil {
-		return errors.Join(err, tx.Rollback(context.WithoutCancel(ctx)))
+		return 0, errors.Join(err, tx.Rollback(context.WithoutCancel(ctx)))
 	}
-	return tx.Commit(ctx)
+	return tx.CommitTS(ctx)
+}
+
+// AwaitVisible blocks until every commit at or below ts is visible — until a
+// snapshot taken next observes it — or until ctx finishes, and returns ctx's
+// error then. A ts of 0, or one the frontier has passed, returns at once
+// after one atomic load. It implements lpg.BackendFrontier: an lpg.Session
+// over this graph waits here for its own commits (read-your-own-writes)
+// before its next operation takes a snapshot.
+//
+// Safe for concurrent use.
+func (g *Graph[N, W]) AwaitVisible(ctx context.Context, ts uint64) error {
+	return g.c.Clock.AwaitVisible(ctx, ts)
 }
 
 // relCountKeys returns the counters a relationship of type t from a node

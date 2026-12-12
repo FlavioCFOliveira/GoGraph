@@ -542,8 +542,9 @@ func (b *builder) flushFree(f *freeWords) error {
 }
 
 // nextID returns the id of the next record of a stream: the preserved id,
-// checked ascending and within maxID, or the next dense id. holes receives
-// the ids skipped since the previous record.
+// checked ascending and within [pagefile.FirstID, maxID], or the next dense
+// id. *hw starts at pagefile.FirstID (id 0 is reserved, format §5.4). holes
+// receives the ids skipped since the previous record.
 func (b *builder) nextID(preserved, maxID uint64, hw *uint64, free *freeWords, what string) (uint64, error) {
 	if !b.cfg.preserveIDs {
 		id := *hw
@@ -554,6 +555,8 @@ func (b *builder) nextID(preserved, maxID uint64, hw *uint64, free *freeWords, w
 		return id, nil
 	}
 	switch {
+	case preserved < pagefile.FirstID:
+		return 0, fmt.Errorf("%w: preserved %s id 0 is reserved", ErrInvalidInput, what)
 	case preserved > maxID:
 		return 0, fmt.Errorf("%w: preserved %s id %d above %d", ErrInvalidInput, what, preserved, maxID)
 	case preserved < *hw:
@@ -593,7 +596,7 @@ func (b *builder) buildNodes(ctx context.Context) error {
 // nodeLoop reads the node stream and processes each node.
 func (b *builder) nodeLoop(ctx context.Context, sw *spoolWriter) error {
 	b.freeNode.tree = uint16(btree.TreeFreeNodeIDs)
-	var hw uint64
+	hw := pagefile.FirstID // id 0 is reserved
 	var n uint64
 	for nd, err := range b.in.Nodes {
 		if err != nil {

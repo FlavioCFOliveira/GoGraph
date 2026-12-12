@@ -35,6 +35,14 @@ import (
 //     the id is handed out, scanning with a rotating cursor in ascending id
 //     order (§12.9, §7.5).
 //
+// # Reserved id 0
+//
+// Id 0 is never allocated, in either id space ([FirstID]; sprint 382 user
+// decision "reserve id 0", format §5.4): 0 always means "no node" or "no
+// relationship". The first extent of a fresh store starts at id 1 (slot 0 of
+// record page 2 stays unused), Preserve refuses id 0 and returns no hole
+// below 1, and the free-id trees never hold it.
+//
 // # Invariant
 //
 // An IDAllocator never hands out an id that is live or visible to any
@@ -59,6 +67,10 @@ const (
 	// IDRel is the relationship id space (rels.bin, FREE_REL_IDS).
 	IDRel IDKind = 2
 )
+
+// FirstID is the lowest id an [IDAllocator] hands out, in both id spaces: id 0
+// is reserved and means "none" (format §5.4).
+const FirstID uint64 = 1
 
 // FreeIDBits is the number of ids one free-id tree entry covers: entry
 // id >> 6 holds a 64-bit bitset, bit id & 63 set when the id is free (§12.9).
@@ -170,7 +182,8 @@ type IDAllocatorConfig struct {
 	Log IDLog
 	// HighWater is the durable idHighWater restored at open (meta slot 0 of
 	// Kind's file after recovery, §5.2, §15.7): every id at or above it was
-	// never handed out.
+	// never handed out. A fresh store's 0 is read as [FirstID]: id 0 is
+	// reserved.
 	HighWater uint64
 	// Streams is the number of undo streams, each with its own extent and
 	// reuse cache; it must lie in [1, MaxUndoStreams].
@@ -292,7 +305,9 @@ func NewIDAllocator(cfg IDAllocatorConfig) (*IDAllocator, error) {
 		streams: make([]idStream, cfg.Streams),
 		pfresh:  cfg.HighWater == 0,
 	}
-	a.hw.Store(cfg.HighWater)
+	// Id 0 is reserved: the first extent of a fresh store starts at FirstID.
+	a.hw.Store(max(cfg.HighWater, FirstID))
+	a.pnext = FirstID
 	a.releases.Store(1)
 	a.pbuf = a.pbufBack[:0]
 	return a, nil
@@ -376,7 +391,7 @@ func (a *IDAllocator) refill(ctx context.Context, st *idStream) error {
 				return fmt.Errorf("pagefile: take free %s ids: log returned %d ids for a cache of %d", a.kind, len(ids), a.cache)
 			}
 			for _, id := range ids {
-				if id > a.maxID || id >= a.hw.Load() {
+				if id < FirstID || id > a.maxID || id >= a.hw.Load() {
 					return fmt.Errorf("pagefile: take free %s ids: id %d outside the allocated range", a.kind, id)
 				}
 			}
@@ -428,10 +443,10 @@ func (a *IDAllocator) takeExtent(ctx context.Context) (start, end uint64, err er
 // Release is purge's notification that the free bit of id was set in a PURGE
 // record (format §12.9, §15.6): the free set grew, so the next allocation
 // that finds its cache empty scans the free-id tree. It does not hand id out
-// by itself and never blocks. Ids of another kind or above the high-water are
-// ignored.
+// by itself and never blocks. Ids of another kind, the reserved id 0 and ids
+// above the high-water are ignored.
 func (a *IDAllocator) Release(id uint64) {
-	if id >= a.hw.Load() {
+	if id < FirstID || id >= a.hw.Load() {
 		return
 	}
 	a.releases.Add(1)
@@ -439,10 +454,11 @@ func (a *IDAllocator) Release(id uint64) {
 
 // Preserve accepts an id carried over by migration (gap analysis §13.3 step
 // 4: old idx<<8|shard node ids and edge handles keep their value). Ids must be
-// preserved in strictly ascending order, on a store that had no id at open and
-// before any [IDAllocator.Allocate]. Preserve raises the durable high-water
-// past id (to the end of id's extent) and returns every id between the
-// previous preserved id and id — a hole — to the free-id tree.
+// preserved in strictly ascending order, from [FirstID] (id 0 is reserved and
+// refused with [ErrIDOrder]), on a store that had no id at open and before any
+// [IDAllocator.Allocate]. Preserve raises the durable high-water past id (to
+// the end of id's extent) and returns every id between the previous preserved
+// id (or FirstID) and id — a hole — to the free-id tree.
 //
 // Preserve is serialised with FinishPreserve; it must not run concurrently
 // with Allocate. It fails with [ErrIDPreserve], [ErrIDOrder],
@@ -455,6 +471,9 @@ func (a *IDAllocator) Preserve(ctx context.Context, id uint64) error {
 	}
 	if id > a.maxID {
 		return fmt.Errorf("%w: preserved %s id %d", ErrIDsExhausted, a.kind, id)
+	}
+	if id < FirstID {
+		return fmt.Errorf("%w: %s id 0 is reserved", ErrIDOrder, a.kind)
 	}
 	if id < a.pnext {
 		return fmt.Errorf("%w: %s id %d after %d", ErrIDOrder, a.kind, id, a.pnext-1)

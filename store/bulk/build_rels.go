@@ -79,7 +79,8 @@ func (b *builder) buildRels(ctx context.Context) error {
 	}
 	b.freeRel.tree = uint16(btree.TreeFreeRelIDs)
 	page := &recordPage{kind: pagefile.FileKindRels}
-	var hw, n uint64
+	hw := pagefile.FirstID // id 0 is reserved
+	var n uint64
 	if b.in.Rels != nil {
 		var img record.RelSlotImage
 		for r, serr := range b.in.Rels {
@@ -120,6 +121,9 @@ func (b *builder) buildRels(ctx context.Context) error {
 func (b *builder) rel(ctx context.Context, page *recordPage, img *record.RelSlotImage, id uint64, r *Rel) error {
 	if r.Src > record.MaxNodeID || r.Dst > record.MaxNodeID {
 		return fmt.Errorf("%w: relationship %d endpoint above %d", ErrInvalidInput, id, uint64(record.MaxNodeID))
+	}
+	if r.Src < pagefile.FirstID || r.Dst < pagefile.FirstID {
+		return fmt.Errorf("%w: relationship %d endpoint is the reserved node id 0", ErrInvalidInput, id)
 	}
 	t, err := b.intern(record.TokenRelType, r.Type)
 	if err != nil {

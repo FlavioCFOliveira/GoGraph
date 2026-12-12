@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/store/index"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
@@ -270,45 +271,60 @@ func (t *Tx[N, W]) leaveWaits(txid uint64) {
 // commit is neither published nor rolled back, and every later operation is
 // refused with an error wrapping pagefile.ErrStoreUnavailable.
 //
-// The transaction ends whatever Commit returns.
+// The transaction ends whatever Commit returns. [Tx.CommitTS] is Commit
+// reporting the commit timestamp.
 func (t *Tx[N, W]) Commit(ctx context.Context) error {
+	_, err := t.CommitTS(ctx)
+	return err
+}
+
+// CommitTS is [Tx.Commit] returning the transaction's commit timestamp: the
+// instant a session records so that its next operation waits for the
+// frontier to reach it (lpg.Session, [Graph.AwaitVisible]). It is 0 when the
+// transaction wrote nothing (it published no instant) and when the commit
+// failed. Once the commit is published the timestamp is non-zero, even when
+// a schema change the transaction carried then fails to apply: that error is
+// returned with the timestamp, because the commit stands.
+//
+// The transaction ends whatever CommitTS returns.
+func (t *Tx[N, W]) CommitTS(ctx context.Context) (uint64, error) {
 	if t.done {
-		return ErrTxDone
+		return 0, ErrTxDone
 	}
 	defer t.finish()
 	if err := t.ReadFailure(); err != nil {
-		return errors.Join(fmt.Errorf("%w: %w", ErrReadFailed, err), t.rollback(context.WithoutCancel(ctx)))
+		return 0, errors.Join(fmt.Errorf("%w: %w", ErrReadFailed, err), t.rollback(context.WithoutCancel(ctx)))
 	}
 	if d := t.claimant.Doomed(); d != nil {
-		return errors.Join(d, t.rollback(context.WithoutCancel(ctx)))
+		return 0, errors.Join(d, t.rollback(context.WithoutCancel(ctx)))
 	}
 	if t.utx == nil {
-		return nil
+		return 0, nil
 	}
 	g := t.g
 	txid := t.txid.Load()
 	if err := g.c.Counts.Prepare(&t.deltas); err != nil {
-		return errors.Join(err, t.rollback(context.WithoutCancel(ctx)))
+		return 0, errors.Join(err, t.rollback(context.WithoutCancel(ctx)))
 	}
 	t.prepared = true
 	if err := g.c.Status.AwaitCommitSlot(ctx, g.c.Clock); err != nil {
-		return errors.Join(err, t.rollback(context.WithoutCancel(ctx)))
+		return 0, errors.Join(err, t.rollback(context.WithoutCancel(ctx)))
 	}
 	ts := g.c.Clock.AllocateFor(t.info, false)
 	t.walDeltas = t.deltas.AppendWAL(t.walDeltas[:0])
 	lsn, err := t.utx.LogCommit(ctx, ts, t.walDeltas)
 	if err != nil {
 		g.c.Clock.AbandonCommit(t.info, ts)
-		return errors.Join(err, t.rollback(context.WithoutCancel(ctx)))
+		return 0, errors.Join(err, t.rollback(context.WithoutCancel(ctx)))
 	}
 	if err := g.c.WAL.SyncGroup(lsn); err != nil {
 		g.c.Clock.AbandonCommit(t.info, ts)
 		g.c.Counts.Abandon(&t.deltas)
 		t.prepared = false
-		return g.failStop(fmt.Errorf("commit record not durable: %w", err))
+		return 0, g.failStop(fmt.Errorf("commit record not durable: %w", err))
 	}
 	if err := g.c.Status.Commit(txid, ts); err != nil {
-		return g.failStop(fmt.Errorf("publish commit: %w", err))
+		return 0, g.failStop(fmt.Errorf("publish commit: %w", err))
 	}
 	g.c.Counts.Apply(t.utx.Stream(), ts, &t.deltas)
 	t.prepared = false
@@ -321,9 +337,25 @@ func (t *Tx[N, W]) Commit(ctx context.Context) error {
 	g.counters.EndWriter(txid)
 	g.c.Purger.Notify()
 	if rerr != nil {
-		return g.failStop(fmt.Errorf("release stream: %w", rerr))
+		return 0, g.failStop(fmt.Errorf("release stream: %w", rerr))
 	}
-	return t.applySchema(ctx)
+	return ts, t.applySchema(ctx)
+}
+
+// InsertUnique inserts (v, id) into the backing index of UNIQUE constraint k
+// as a write of this transaction: index.Constraints.InsertUnique with the
+// transaction's index writer and claimant, which only the transaction holds
+// (task 3441). It makes the transaction a writer first, because the insert
+// is stamped with its txid. The caller writes the entity's record before it
+// (the write-before-index protocol). A null v is not constrained. A
+// duplicate committed or written by this transaction is an
+// index.ConstraintError (ReasonDuplicate); one held by a transaction still in
+// flight is a *mvcc.Conflict, which [Graph.Update] waits out and re-runs.
+func (t *Tx[N, W]) InsertUnique(ctx context.Context, k *index.Constraint, v lpg.PropertyValue, id uint64) error {
+	if err := t.ensureWriter(ctx); err != nil {
+		return err
+	}
+	return t.g.c.Constraints.InsertUnique(ctx, k, &t.iw, &t.claimant, v, id)
 }
 
 // Rollback aborts the transaction (format §15.5): its writes are undone by

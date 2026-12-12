@@ -87,8 +87,11 @@ const (
 // nodeEdit describes one node record write. Label and property-key fields are
 // token ids (from 1); zero means none.
 type nodeEdit struct {
-	op          nodeOp
-	labels      []uint32 // opCreate: the initial labels, strictly ascending
+	op     nodeOp
+	labels []uint32 // opCreate, opRevive: the initial labels, strictly ascending
+	// props is the initial property block of opCreate and opRevive (§8.4,
+	// encoded by encodeProps for the node's id), nil for none.
+	props       []byte
 	addLabel    uint32
 	removeLabel uint32
 	propKey     uint32
@@ -234,7 +237,7 @@ func (t *Tx[N, W]) editSpec(ctx context.Context, id uint64, spec *record.NodeBod
 		sc.newLbl = append(sc.newLbl[:0], e.labels...)
 		labelsChanged = true
 	case opRevive:
-		sc.newLbl = sc.newLbl[:0]
+		sc.newLbl = append(sc.newLbl[:0], e.labels...)
 		labelsChanged, purge = true, true
 		spec.Props, spec.PropsChain = nil, record.ChainRef{}
 		changed = true
@@ -265,6 +268,18 @@ func (t *Tx[N, W]) editSpec(ctx context.Context, id uint64, spec *record.NodeBod
 			spec.Labels, spec.LabelCount = nil, len(sc.newLbl)
 		} else {
 			spec.Labels, spec.LabelChain, spec.LabelCount = sc.newLbl, record.ChainRef{}, 0
+		}
+	}
+	if (e.op == opCreate || e.op == opRevive) && len(e.props) > 0 {
+		// The initial property block of a created or revived node: the version
+		// carries its labels and properties together (one record write).
+		if record.NeedsBlockChain(len(e.props)) {
+			if spec.PropsChain, err = t.writeChain(ctx, id, e.props); err != nil {
+				return false, false, err
+			}
+			spec.Props = nil
+		} else {
+			spec.Props, spec.PropsChain = e.props, record.ChainRef{}
 		}
 	}
 	if e.setProp || e.removeProp {
@@ -401,7 +416,8 @@ func (t *Tx[N, W]) labelTokens(ctx context.Context, names []string) ([]uint32, e
 }
 
 // CreateNode creates a node without a user key, carrying labels (created as
-// tokens when new) and the given properties, and returns its id.
+// tokens when new) and the given properties, as one record version, and
+// returns its id. A repeated property key keeps its last value.
 func (t *Tx[N, W]) CreateNode(ctx context.Context, labels []string, props []Property) (uint64, error) {
 	if err := t.validateProps(props); err != nil {
 		return 0, err
@@ -409,30 +425,68 @@ func (t *Tx[N, W]) CreateNode(ctx context.Context, labels []string, props []Prop
 	if err := t.ensureWriter(ctx); err != nil {
 		return 0, err
 	}
-	ids, err := t.labelTokens(ctx, labels)
+	lbl, err := t.labelTokens(ctx, labels)
 	if err != nil {
 		return 0, err
 	}
-	lbl := append([]uint32(nil), ids...)
 	id, err := t.g.c.NodeIDs.Allocate(ctx, t.utx.Stream())
 	if err != nil {
 		return 0, err
 	}
-	if err := t.createNode(ctx, id, opCreate, lbl); err != nil {
+	if err := t.createNode(ctx, id, opCreate, lbl, props); err != nil {
 		return 0, err
-	}
-	for _, p := range props {
-		if err := t.setNodeProperty(ctx, id, p.Key, p.Value); err != nil {
-			return 0, err
-		}
 	}
 	return id, nil
 }
 
-// createNode writes a created or revived node record and records its count
-// and token-index changes.
-func (t *Tx[N, W]) createNode(ctx context.Context, id uint64, op nodeOp, labels []uint32) error {
-	if _, err := t.writeNode(ctx, id, mvcc.StoreNodeExistence, &nodeEdit{op: op, labels: labels}); err != nil {
+// CreateKeyedNode creates the node keyed key, carrying labels (created as
+// tokens when new) and the given properties, as one record version: the
+// user-key insert, then the node record with its labels and properties. A
+// key whose node was deleted and not yet purged revives that node with a new
+// version holding exactly labels and props (InternRevived, task 3424).
+// created is false — and nothing is written — when a node visible to the
+// transaction already holds key; id is then that node's. A repeated property
+// key keeps its last value. The installed schema validator runs on every
+// property before anything is written.
+func (t *Tx[N, W]) CreateKeyedNode(ctx context.Context, key N, labels []string, props []Property) (id uint64, created bool, err error) {
+	if err := t.validateProps(props); err != nil {
+		return 0, false, err
+	}
+	if err := t.ensureWriter(ctx); err != nil {
+		return 0, false, err
+	}
+	id, out, err := t.g.keys.Intern(ctx, &t.ukw, key)
+	if err != nil {
+		return 0, false, err
+	}
+	op := opCreate
+	switch out {
+	case record.InternCreated:
+	case record.InternRevived:
+		op = opRevive
+	default:
+		return id, false, nil
+	}
+	lbl, err := t.labelTokens(ctx, labels)
+	if err != nil {
+		return 0, false, err
+	}
+	return id, true, t.createNode(ctx, id, op, lbl, props)
+}
+
+// createNode writes a created or revived node record carrying labels and
+// props, and records its count and token-index changes. labels may be the
+// transaction's label scratch: nothing here rebuilds it.
+func (t *Tx[N, W]) createNode(ctx context.Context, id uint64, op nodeOp, labels []uint32, props []Property) error {
+	e := nodeEdit{op: op, labels: labels}
+	if len(props) > 0 {
+		block, err := t.encodeProps(ctx, id, props)
+		if err != nil {
+			return err
+		}
+		e.props = block
+	}
+	if _, err := t.writeNode(ctx, id, mvcc.StoreNodeExistence, &e); err != nil {
 		return err
 	}
 	t.deltas.Add(count.NodesKey(), 1)
@@ -461,9 +515,9 @@ func (t *Tx[N, W]) MergeNode(ctx context.Context, key N) (id uint64, created boo
 	}
 	switch out {
 	case record.InternCreated:
-		return id, true, t.createNode(ctx, id, opCreate, nil)
+		return id, true, t.createNode(ctx, id, opCreate, nil, nil)
 	case record.InternRevived:
-		return id, true, t.createNode(ctx, id, opRevive, nil)
+		return id, true, t.createNode(ctx, id, opRevive, nil, nil)
 	default:
 		return id, false, nil
 	}

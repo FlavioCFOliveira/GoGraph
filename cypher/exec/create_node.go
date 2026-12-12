@@ -194,6 +194,9 @@ type CreateNode struct {
 	// on the branch that hands the child's row straight out, so the caller's row
 	// and this scratch never alias past the return.
 	childRow Row
+	// propScratch is the conversion buffer of the one-write creation
+	// ([addNodeWith]), reused across rows.
+	propScratch []PropEntry
 }
 
 // propLiteral is a pre-parsed key/value pair from a literal property map
@@ -326,25 +329,17 @@ func (op *CreateNode) Next(out *Row) (bool, error) {
 	}
 
 	// UNIQUE is reserved inside SetNodeProperty, at the mutator choke point
-	// (rmp #2358). The labels are attached BEFORE any property is written, below,
-	// so the property write sees the node's full label set and reserves under
-	// exactly the constraints the new node is subject to. A violation aborts the
-	// statement and the undo log removes the partially built node, so the CREATE is
-	// still all-or-nothing.
+	// (rmp #2358). The labels are attached BEFORE any property is written
+	// ([addNodeWith]), so the property write sees the node's full label set and
+	// reserves under exactly the constraints the new node is subject to. A
+	// violation aborts the statement and the undo log (the storage abort on the
+	// paged engine, which writes the node, its labels and its properties as one
+	// record version) removes the partially built node, so the CREATE is still
+	// all-or-nothing.
 	nodeKey := op.freshNodeKey()
-	nodeID, err := op.mutator.AddNode(nodeKey)
+	nodeID, err := addNodeWith(op.mutator, nodeKey, op.labels, props, &op.propScratch)
 	if err != nil {
 		return false, err
-	}
-	for _, lbl := range op.labels {
-		if err := op.mutator.SetNodeLabel(nodeKey, lbl); err != nil {
-			return false, err
-		}
-	}
-	for _, p := range props {
-		if err := op.mutator.SetNodeProperty(nodeKey, p.key, p.value); err != nil {
-			return false, err
-		}
 	}
 
 	// Build output row: child columns + optional NodeID column.

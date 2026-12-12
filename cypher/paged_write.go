@@ -25,12 +25,23 @@ package cypher
 // the storage transaction's abort undoes every write, its UNIQUE entries
 // included.
 //
+// # Sessions
+//
+// A statement or explicit transaction run through a caller's [lpg.Session]
+// waits, before its storage transaction takes its snapshot, for the frontier
+// to reach the session's floor ([lpg.Session.Await], which waits on
+// [paged.Graph.AwaitVisible]), and records its commit timestamp on the
+// session once it commits ([paged.Tx.CommitTS], [lpg.Session.Observe]), so
+// read-your-own-writes holds across a session's statements under concurrent
+// writers.
+//
 // # Constraints
 //
 // UNIQUE is enforced at the write ([pagedMutatorAdapter], InsertUnique after
 // the record write) and NOT NULL's null write at the write (CheckSet). At
 // commit, every entity the transaction wrote is checked in its final state
-// (CheckEntity: NOT NULL and PROPERTY TYPE), and a UNIQUE constraint added
+// (CheckEntity: NOT NULL and PROPERTY TYPE — the in-memory engine checks both
+// on the final state at commit too, cypher/constraint_check.go), and a UNIQUE constraint added
 // since the transaction started is applied to the entities it wrote, because
 // the constraint's validation could not see them (the in-memory engine's
 // straddle validation). Violations are rendered by
@@ -287,13 +298,21 @@ func (at *pagedAttempt) discard() {
 func (e *Engine) runPagedAttempts(
 	ctx context.Context,
 	pg *paged.Graph[string, float64],
+	sess *lpg.Session[string, float64],
 	stmtNow time.Time,
 	entrypoint string,
 	run func(a *pagedMutatorAdapter, queryReg expr.FunctionRegistry) (*Result, []Notification, error),
 	before func() error,
 ) (*pagedAttempt, error) {
 	at := &pagedAttempt{}
-	err := pg.Update(ctx, func(tx *paged.Tx[string, float64]) (ferr error) {
+	// Read-your-own-writes: the first attempt's snapshot is taken after the
+	// session's own commits are visible; a re-run's snapshot is newer still.
+	if sess != nil {
+		if err := sess.Await(ctx); err != nil {
+			return at, err
+		}
+	}
+	ts, err := pg.UpdateTS(ctx, func(tx *paged.Tx[string, float64]) (ferr error) {
 		at.discard()
 		defer func() {
 			if p := recover(); p != nil {
@@ -324,6 +343,10 @@ func (e *Engine) runPagedAttempts(
 		at.counters = a.counters
 		return nil
 	})
+	if sess != nil {
+		// A published commit is recorded even when an error follows it.
+		sess.Observe(ts)
+	}
 	return at, err
 }
 
@@ -332,8 +355,9 @@ func (e *Engine) runPagedAttempts(
 // back with its error. A statement whose pipeline failed is returned as a
 // Result carrying the error, as on the in-memory engine; a build error, a
 // commit-time violation and a storage failure are returned as the error.
-func (e *Engine) runInTxPaged(ctx context.Context, pg *paged.Graph[string, float64], entry *planCacheEntry, params map[string]expr.Value, prof *exec.Profiler, stmtNow time.Time) (*Result, error) {
-	at, err := e.runPagedAttempts(ctx, pg, stmtNow, "cypher.RunInTx",
+// sess is the caller's session, or nil.
+func (e *Engine) runInTxPaged(ctx context.Context, pg *paged.Graph[string, float64], sess *lpg.Session[string, float64], entry *planCacheEntry, params map[string]expr.Value, prof *exec.Profiler, stmtNow time.Time) (*Result, error) {
+	at, err := e.runPagedAttempts(ctx, pg, sess, stmtNow, "cypher.RunInTx",
 		func(a *pagedMutatorAdapter, queryReg expr.FunctionRegistry) (*Result, []Notification, error) {
 			return e.execPagedStatement(ctx, a, entry.plan, queryReg, params, prof,
 				newHintState(entry.hints, entry.hintJoins), nil, e.maxResultRows, e.maxResultBytes)
@@ -370,13 +394,14 @@ func (e *Engine) runInTxPaged(ctx context.Context, pg *paged.Graph[string, float
 }
 
 // runInTxBatchPaged is [Engine.runInTxBatch] on the paged engine: one batch of
-// a CALL { … } IN TRANSACTIONS statement as its own storage transaction.
-func (e *Engine) runInTxBatchPaged(ctx context.Context, pg *paged.Graph[string, float64], cs *ir.CallSubquery, st *inTxBuild, params map[string]expr.Value, stmtNow time.Time) ([]exec.Row, *exec.QueryCounters, error) {
+// a CALL { … } IN TRANSACTIONS statement as its own storage transaction, under
+// the statement's session lsess (each batch sees the batches before it).
+func (e *Engine) runInTxBatchPaged(ctx context.Context, pg *paged.Graph[string, float64], lsess *lpg.Session[string, float64], cs *ir.CallSubquery, st *inTxBuild, params map[string]expr.Value, stmtNow time.Time) ([]exec.Row, *exec.QueryCounters, error) {
 	var dry func() error
 	if st.dry {
 		dry = func() error { return errPagedDryBatch }
 	}
-	at, err := e.runPagedAttempts(ctx, pg, stmtNow, "cypher.RunInTx",
+	at, err := e.runPagedAttempts(ctx, pg, lsess, stmtNow, "cypher.RunInTx",
 		func(a *pagedMutatorAdapter, queryReg expr.FunctionRegistry) (*Result, []Notification, error) {
 			return e.execPagedStatement(ctx, a, cs, queryReg, params, nil, nil, st, st.maxRows, st.maxBytes)
 		}, dry)
@@ -401,8 +426,16 @@ func (e *Engine) runInTxBatchPaged(ctx context.Context, pg *paged.Graph[string, 
 
 // beginPagedTx is [Engine.beginTxSession] on the paged engine: an explicit
 // storage transaction, refused at once by a writer it would have to wait for
-// ([paged.Graph.Begin]).
+// ([paged.Graph.Begin]). With a session, its snapshot is taken after the
+// session's own commits are visible, and its commit is recorded on the
+// session ([ExplicitTx.commitPaged]).
 func (e *Engine) beginPagedTx(ctx context.Context, pg *paged.Graph[string, float64], sess *lpg.Session[string, float64]) (*ExplicitTx, error) {
+	if sess != nil {
+		if err := sess.Await(ctx); err != nil {
+			cmetrics.IncCounter("cypher.BeginTx.errors", 1)
+			return nil, err
+		}
+	}
 	ptx, err := pg.Begin(ctx)
 	if err != nil {
 		cmetrics.IncCounter("cypher.BeginTx.errors", 1)
@@ -479,7 +512,12 @@ func (tx *ExplicitTx) commitPaged() (err error) {
 		return cerr
 	}
 	ended = true
-	if cerr := p.tx.Commit(ctx); cerr != nil {
+	ts, cerr := p.tx.CommitTS(ctx)
+	if tx.sess != nil {
+		// A published commit is recorded even when an error follows it.
+		tx.sess.Observe(ts)
+	}
+	if cerr != nil {
 		if errors.Is(cerr, ErrSerializationConflict) {
 			cmetrics.IncCounter("cypher.ExplicitTx.serializationConflicts", 1)
 		}

@@ -126,7 +126,14 @@ func (t *Tx[N, W]) encodeProps(ctx context.Context, owner uint64, props []Proper
 		out = append(out, ps[i])
 	}
 	t.scratch.props = out
-	return record.EncodeProps(ctx, t.scratch.block[:0], out, &record.ChainTx{Store: t.g.c.Chains, W: t.chainWrite(owner)})
+	b, err := record.EncodeProps(ctx, t.scratch.block[:0], out, &record.ChainTx{Store: t.g.c.Chains, W: t.chainWrite(owner)})
+	if err != nil {
+		return nil, err
+	}
+	// Keep the grown buffer; the block is consumed by the record write that
+	// follows, before the next use of the scratch.
+	t.scratch.block = b[:0]
+	return b, nil
 }
 
 // DeleteRel deletes relationship id: its delete stamp, then the removal of

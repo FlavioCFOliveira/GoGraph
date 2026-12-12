@@ -50,6 +50,9 @@ type CreateRelationship struct {
 	// pull receives every child Next call of this operator (see nextRow), so the
 	// per-row pull does not heap-allocate its receiver.
 	pull Row
+	// propScratch is the conversion buffer of the one-write creation
+	// ([addEdgeTypedWith]), reused across rows.
+	propScratch []PropEntry
 }
 
 // NewCreateRelationship creates a CreateRelationship operator.
@@ -163,7 +166,15 @@ func (op *CreateRelationship) Next(out *Row) (bool, error) {
 	// CSR-slot index the old read path re-derived. Every AddEdgeH that
 	// returns here stamped its handle on a real slot, which is why the
 	// emitted row's identity (below) is this handle.
-	actualSrcID, actualDstID, handle, err := addEdgeTyped(op.mutator, srcLabel, dstLabel, 0, op.relType)
+	//
+	// The properties are evaluated before the relationship is created, so a
+	// mutator that writes a relationship as one record (the paged engine) writes
+	// its type and properties together ([addEdgeTypedWith]).
+	props, mErr := mergeProps(op.props, op.propsExprFn, childRow)
+	if mErr != nil {
+		return false, mErr
+	}
+	actualSrcID, actualDstID, handle, propsWritten, err := addEdgeTypedWith(op.mutator, srcLabel, dstLabel, 0, op.relType, props, &op.propScratch)
 	if err != nil {
 		return false, fmt.Errorf("exec: CreateRelationship AddEdge: %w", err)
 	}
@@ -185,16 +196,13 @@ func (op *CreateRelationship) Next(out *Row) (bool, error) {
 		}
 	}
 
-	props, mErr := mergeProps(op.props, op.propsExprFn, childRow)
-	if mErr != nil {
-		return false, mErr
-	}
-
 	// Each property is written to THIS relationship only, by its handle: its
 	// value is the cell of the relationship's adjacency slot, the one home of an
 	// edge property (rmp #3137). A per-pair write would fan the value out onto
-	// every parallel relationship of the pair.
-	for _, p := range props {
+	// every parallel relationship of the pair. A relationship created with its
+	// properties already holds them.
+	for i := 0; i < len(props) && !propsWritten; i++ {
+		p := &props[i]
 		if err := op.mutator.SetEdgePropertyAt(srcLabel, dstLabel, instanceIdx, p.key, p.value); err != nil {
 			return false, fmt.Errorf("exec: CreateRelationship SetEdgePropertyAt %q: %w", p.key, err)
 		}

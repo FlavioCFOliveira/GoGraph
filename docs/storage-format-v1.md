@@ -262,8 +262,8 @@ Common header with `pageType = 2`. Bytes 32–63 reserved (0). Bytes `[64, 576)`
 
 | File | Slot | Meaning |
 |---|---|---|
-| nodes.bin | 0 | `idHighWater`: every node id ≥ it was never allocated |
-| rels.bin | 0 | `idHighWater` for relationship ids |
+| nodes.bin | 0 | `idHighWater`: every node id ≥ it was never allocated; 0 on a fresh store (no id allocated; id 0 is reserved, §5.4) |
+| rels.bin | 0 | `idHighWater` for relationship ids; 0 on a fresh store (id 0 is reserved, §5.4) |
 | dense.bin | 0 | root-layer tree root page (0 = no dense node yet) |
 | index.bin | 0 | label token id high-water |
 | index.bin | 1 | relationship-type token id high-water |
@@ -289,6 +289,8 @@ These positions are reserved by rule, whatever the space map says; the allocator
 
 ### 5.4 Id high-water and extents [c4300]
 A writing transaction's undo stream takes fresh ids in extents of `IdExtentPages` = 1 whole record page (127 node ids, 255 relationship ids), aligned to the page, by one `META_SET` advancing `idHighWater` (3390 C16: concurrent creators write disjoint record pages and distinct token-index bitset words). Reused ids come from the free-id trees (§12.9). A crash leaks at most one partly used extent per stream; Close returns unused extent ids to the free-id trees. Ids are never handed out twice (3416).
+
+**Reserved id 0** [D550, 3450]. Id 0 is never allocated in either id space, so 0 always means "no node" or "no relationship". The first id is 1: on a fresh store (`idHighWater` = 0) the first extent is `[1, perPage)` and slot 0 of record page 2 stays unused (all-zero, §1.8); the bulk builder assigns dense ids from 1 and refuses a preserved id 0 or a relationship endpoint 0. No free-id tree entry ever sets the bit of id 0 (§12.9); a free id 0 read back is corruption.
 
 ---
 
