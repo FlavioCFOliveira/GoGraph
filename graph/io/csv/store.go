@@ -40,8 +40,9 @@ var (
 // The rows are read at one snapshot, pinned for the whole export, so the
 // output is a transactionally consistent image of the store whatever writers
 // run concurrently. Rows come in node-id order of the source and, within a
-// source, in the store's traversal order (relationship type, then target id,
-// then relationship id). Every node must carry a user key; otherwise the
+// source, in the store's traversal order (relationship type, then the
+// relationships to other nodes before the self-loops, then target id, then
+// relationship id). Every node must carry a user key; otherwise the
 // export stops with [ErrUnkeyedNode]. Memory is independent of the graph's
 // size.
 //
@@ -187,8 +188,10 @@ func (rw *rowWriter) flush() error {
 // row is committed at once; on any error — a reader guard, a write
 // conflict with a concurrent writer (*mvcc.Conflict; the input is not
 // replayed, so the import fails instead of waiting), or the store's undo
-// space being exhausted (an error wrapping undo.ErrUndoSpace; the
-// transaction's size is bounded by disk, not RAM) — nothing is committed and
+// limits being reached (an error wrapping undo.ErrTxUndoLimit for the
+// per-transaction bound, paged.Options.MaxTxUndoBytes, or undo.ErrUndoSpace
+// for the live undo space; the transaction's size is bounded by disk, not
+// RAM) — nothing is committed and
 // the returned count is 0. RAM is independent of the input's size. It
 // returns the number of rows imported.
 //

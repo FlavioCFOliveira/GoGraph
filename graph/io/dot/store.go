@@ -30,7 +30,8 @@ var (
 // a transactionally consistent image of the store whatever writers run
 // concurrently. Edge statements come in node-id order of the source and,
 // within a source, in the store's traversal order (relationship type, then
-// target id, then relationship id); bare node statements in node-id order.
+// the relationships to other nodes before the self-loops, then target id,
+// then relationship id); bare node statements in node-id order.
 // Every node must carry a user key; otherwise the export stops with
 // [ErrUnkeyedNode]. Memory is independent of the graph's size: isolated nodes
 // are found by a second node scan, not a per-node table.

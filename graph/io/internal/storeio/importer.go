@@ -31,9 +31,10 @@ type Sink interface {
 // Importer imports elements into an open paged store in one write
 // transaction: each element is written as it arrives, so the import holds no
 // buffer of pending elements and its RAM is independent of the input's size;
-// the transaction's size is bounded by the store's undo space on disk (D1a),
-// and an import that exceeds it fails with an error wrapping
-// undo.ErrUndoSpace. [Importer.Commit] publishes every element at once;
+// the transaction's size is bounded by the store's undo limits on disk (D1a),
+// and an import that exceeds them fails with an error wrapping
+// undo.ErrTxUndoLimit (the per-transaction bound) or undo.ErrUndoSpace (the
+// live undo space). [Importer.Commit] publishes every element at once;
 // [Importer.Rollback] discards them all, so an import is all-or-nothing.
 //
 // The transaction is explicit (paged.Graph.Begin): a concurrent writer that

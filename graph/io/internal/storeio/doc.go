@@ -11,7 +11,8 @@
 //     in the horizon for the whole export, and the cursor loops over it —
 //     keyed nodes in ascending node-id order ([NodeScan]), each node's
 //     out-relationships in the kernel traversal order (relationship type,
-//     then neighbour id, then relationship id) with their int64 weights
+//     then the OUT segment before the LOOP segment, then neighbour id, then
+//     relationship id) with their int64 weights
 //     decoded by the store's own weight codec,
 //     each node's labels and properties sorted by name;
 //   - [Importer]: an all-or-nothing import into an open store, written as

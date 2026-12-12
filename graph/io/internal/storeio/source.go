@@ -154,7 +154,8 @@ func (s *Source) HasRels(ctx context.Context, node uint64) (bool, error) {
 
 // OutRels calls fn with the key and weight of every out-relationship of node
 // at the snapshot (self-loops once), in the kernel traversal order: type,
-// then neighbour id, then relationship id. It stops at fn's first error and
+// then the OUT segment before the LOOP segment (self-loops last), then
+// neighbour id, then relationship id. It stops at fn's first error and
 // returns it; a neighbour without a user key fails with [ErrUnkeyedNode].
 func (s *Source) OutRels(ctx context.Context, node uint64, fn func(dst string, w int64) error) error {
 	s.trav.Init(ctx, s.snap, node, record.Outgoing, nil)
