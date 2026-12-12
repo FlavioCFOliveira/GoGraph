@@ -63,7 +63,7 @@ func TestRandom_RMAT_Invariants(t *testing.T) {
 			n := uint64(1) << c.scale
 			m := uint64(c.edgeFactor) * n
 			assertOrder(t, g, n)
-			gotSize := g.AdjList().Size()
+			gotSize := mustSize(t, g)
 			if gotSize > m {
 				t.Fatalf("Size = %d, exceeds upper bound m = %d", gotSize, m)
 			}
@@ -123,7 +123,7 @@ func TestRandom_RMAT_Determinism(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build #2: %v", err)
 	}
-	if got, want := formatAdjacency(g1), formatAdjacency(g2); got != want {
+	if got, want := formatAdjacency(t, g1), formatAdjacency(t, g2); got != want {
 		t.Fatalf("Build is not deterministic:\n--- got ---\n%s\n--- want ---\n%s", got, want)
 	}
 }
@@ -164,7 +164,7 @@ func TestRandom_RMAT_EdgeCountWithinTolerance(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
-			gotSize := g.AdjList().Size()
+			gotSize := mustSize(t, g)
 			if gotSize < floor {
 				t.Fatalf("Size = %d, below 0.80 * m = %d (m = %d)", gotSize, floor, m)
 			}
@@ -182,7 +182,7 @@ func TestRandom_RMAT_GoldenScale5(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	randomGolden(t, "rmat-scale5-ef4-seed42.txt", formatAdjacency(g))
+	randomGolden(t, "rmat-scale5-ef4-seed42.txt", formatAdjacency(t, g))
 }
 
 // TestRandom_RMAT_GoldenScale6 pins RMAT(6, 8, 57, 19, 19, 5, 42).
@@ -192,7 +192,7 @@ func TestRandom_RMAT_GoldenScale6(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	randomGolden(t, "rmat-scale6-ef8-seed42.txt", formatAdjacency(g))
+	randomGolden(t, "rmat-scale6-ef8-seed42.txt", formatAdjacency(t, g))
 }
 
 // TestRandom_RMAT_ShardFullPropagates exercises the AddEdge error
@@ -290,10 +290,10 @@ func TestRandom_RMAT_Properties_RapidSweep(t *testing.T) {
 		}
 		n := uint64(1) << scale
 		m := uint64(edgeFactor) * n
-		if got := g.AdjList().Order(); got != n {
+		if got := mustOrder(t, g); got != n {
 			t.Fatalf("Order = %d, want %d", got, n)
 		}
-		if got := g.AdjList().Size(); got > m {
+		if got := mustSize(t, g); got > m {
 			t.Fatalf("Size = %d, exceeds m = %d", got, m)
 		}
 	})
@@ -323,10 +323,10 @@ func TestRandom_RMAT_Soak(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	if got := g.AdjList().Order(); got != n {
+	if got := mustOrder(t, g); got != n {
 		t.Fatalf("Order = %d, want %d", got, n)
 	}
-	gotSize := g.AdjList().Size()
+	gotSize := mustSize(t, g)
 	if gotSize < floor {
 		t.Fatalf("Size = %d, below 0.80 * m = %d", gotSize, floor)
 	}

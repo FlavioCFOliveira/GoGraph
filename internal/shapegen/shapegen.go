@@ -36,6 +36,7 @@
 package shapegen
 
 import (
+	"errors"
 	"fmt"
 	"sync"
 
@@ -93,6 +94,63 @@ type Shape[N comparable, W any] interface {
 	Name() string
 	Build(cfg adjlist.Config) (*lpg.Graph[N, W], error)
 	Knobs() []Knob
+}
+
+// GraphConstructor creates the empty graph a catalogue Shape builds into, from
+// the caller's adjacency-list configuration. [lpg.New] is the default; a
+// store-backed constructor (the paged engine's in-memory mode, D3a) builds the
+// same shape on the paged engine. The constructor must be safe for concurrent
+// use when the Shape is built concurrently.
+type GraphConstructor[N comparable, W any] func(cfg adjlist.Config) (*lpg.Graph[N, W], error)
+
+// ErrConstructorUnsupported is returned by [BuildWith] for a Shape that does
+// not come from this package's catalogue and therefore cannot build on a
+// caller-supplied constructor.
+var ErrConstructorUnsupported = errors.New("shapegen: shape does not accept a graph constructor")
+
+// constructorBuilder is implemented by every catalogue Shape: Build on the
+// graph newGraph constructs.
+type constructorBuilder[N comparable, W any] interface {
+	buildWith(newGraph GraphConstructor[N, W], cfg adjlist.Config) (*lpg.Graph[N, W], error)
+}
+
+// newLPG is the default [GraphConstructor]: the in-memory engine of [lpg.New].
+func newLPG[N comparable, W any](cfg adjlist.Config) (*lpg.Graph[N, W], error) {
+	return lpg.New[N, W](cfg), nil
+}
+
+// BuildWith builds s exactly as s.Build(cfg) does, but into the graph that
+// newGraph constructs instead of one from [lpg.New]. It is a pure function of
+// its inputs and safe for concurrent use under the same terms as Build.
+//
+// When the build fails, BuildWith closes the graph it constructed and returns
+// (nil, err), so a store-backed graph never outlives a failed build. It returns
+// [ErrConstructorUnsupported] for a Shape that is not from this package, and
+// an error for a nil newGraph.
+func BuildWith[N comparable, W any](s Shape[N, W], newGraph GraphConstructor[N, W], cfg adjlist.Config) (*lpg.Graph[N, W], error) {
+	if newGraph == nil {
+		return nil, errors.New("shapegen: BuildWith received a nil GraphConstructor")
+	}
+	b, ok := s.(constructorBuilder[N, W])
+	if !ok {
+		return nil, fmt.Errorf("%w: %T", ErrConstructorUnsupported, s)
+	}
+	var built *lpg.Graph[N, W]
+	tracked := func(c adjlist.Config) (*lpg.Graph[N, W], error) {
+		g, err := newGraph(c)
+		built = g
+		return g, err
+	}
+	g, err := b.buildWith(tracked, cfg)
+	if err != nil {
+		if built != nil {
+			if cerr := built.Close(); cerr != nil {
+				err = errors.Join(err, fmt.Errorf("shapegen: closing the graph of a failed build: %w", cerr))
+			}
+		}
+		return nil, err
+	}
+	return g, nil
 }
 
 // MakeKnobValues draws one integer for each knob in knobs using the
@@ -229,6 +287,11 @@ func (NilShape) Name() string { return "nil" }
 // Build returns an empty LPG specialised on (string, int64).
 func (NilShape) Build(cfg adjlist.Config) (*lpg.Graph[string, int64], error) {
 	return lpg.New[string, int64](cfg), nil
+}
+
+// buildWith returns the empty graph newGraph constructs; see [BuildWith].
+func (NilShape) buildWith(newGraph GraphConstructor[string, int64], cfg adjlist.Config) (*lpg.Graph[string, int64], error) {
+	return newGraph(cfg)
 }
 
 // Knobs reports that NilShape has no tunable parameters.

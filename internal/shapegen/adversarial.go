@@ -1,11 +1,12 @@
 package shapegen
 
 import (
+	"context"
+	"fmt"
 	"math"
 	"strings"
 	"time"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
@@ -166,22 +167,34 @@ const (
 	AdvKeyBool   = "adv.bool"
 )
 
-// ApplyAdversarialProps decorates every node and edge of g with a
-// deterministic selection of adversarial properties chosen by mix.
-// Calling this function a second time with the same (g, mix) is a
-// no-op (idempotent): every (key, value) pair is recomputed
-// deterministically from the node id and the edge iteration index,
-// so re-writing yields the same shard contents.
+// ApplyAdversarialProps decorates every node of keys, and every outgoing edge
+// of those nodes in g, with a deterministic selection of adversarial
+// properties chosen by mix. keys is the caller's node set in a stable order
+// (for a catalogue shape, its canonical keys in interning order): the graph
+// read API offers no node enumeration, so the caller supplies it. A key that
+// is not a node of g receives the node properties the write API gives it.
 //
-// Node bucket: AdversarialXxx()[id % len(corpus)].
-// Edge bucket: AdversarialXxx()[(srcID*7 + edgeIdx) % len(corpus)],
-// where edgeIdx walks the in-iteration order of
-// [adjlist.AdjList.Neighbours]. Multiplying by 7 mixes the source
-// id into the edge bucket so adjacent edges of the same source
-// do not all collide on the same corpus entry.
-func ApplyAdversarialProps[N comparable, W any](g *lpg.Graph[N, W], mix Mix) {
+// Calling this function a second time with the same (g, keys, mix) is a no-op
+// (idempotent): every (key, value) pair is recomputed deterministically from
+// the key's position in keys and the edge iteration index, so re-writing
+// yields the same contents.
+//
+// Node bucket: AdversarialXxx()[idx % len(corpus)], idx the position in keys.
+// Edge bucket: AdversarialXxx()[(srcIdx*7 + edgeIdx) % len(corpus)], where
+// edgeIdx walks the order of [graph.View.Neighbours]. Multiplying by 7 mixes
+// the source position into the edge bucket so adjacent edges of the same
+// source do not all collide on the same corpus entry.
+//
+// The out-neighbours are read through one [graph.View] of g, released before
+// any property is written. A read failure of that view is returned and no
+// property is written; a nil g is a no-op returning nil.
+func ApplyAdversarialProps[N comparable, W any](ctx context.Context, g *lpg.Graph[N, W], keys []N, mix Mix) error {
 	if g == nil {
-		return
+		return nil
+	}
+	out, err := outNeighbours(ctx, g, keys)
+	if err != nil {
+		return err
 	}
 	ints := AdversarialIntWeights()
 	floats := AdversarialFloatWeights()
@@ -189,26 +202,35 @@ func ApplyAdversarialProps[N comparable, W any](g *lpg.Graph[N, W], mix Mix) {
 	bs := AdversarialBytes()
 	times := AdversarialTimes()
 	bools := AdversarialBools()
-	adj := g.AdjList()
-	maxID := uint64(adj.MaxNodeID())
-	keys := make([]N, 0, maxID)
-	for id := uint64(0); id < maxID; id++ {
-		k, ok := adj.Mapper().Resolve(graph.NodeID(id))
-		if !ok {
-			continue
-		}
-		keys = append(keys, k)
-	}
 	for idx, key := range keys {
 		applyAdversarialNode(g, key, idx, mix, ints, floats, strs, bs, times, bools)
 	}
 	for srcIdx, src := range keys {
-		edgeIdx := 0
-		for dst := range adj.Neighbours(src) {
+		for edgeIdx, dst := range out[srcIdx] {
 			applyAdversarialEdge(g, src, dst, srcIdx, edgeIdx, mix, ints, floats, strs, bs, times, bools)
-			edgeIdx++
 		}
 	}
+	return nil
+}
+
+// outNeighbours returns, for each key of keys, its out-neighbours in g in
+// [graph.View.Neighbours] order, read at one pinned instant.
+func outNeighbours[N comparable, W any](ctx context.Context, g *lpg.Graph[N, W], keys []N) ([][]N, error) {
+	v, err := g.View(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("shapegen: open view: %w", err)
+	}
+	defer v.Close()
+	out := make([][]N, len(keys))
+	for i, k := range keys {
+		for dst := range v.Neighbours(ctx, k) {
+			out[i] = append(out[i], dst)
+		}
+		if err := v.Err(); err != nil {
+			return nil, fmt.Errorf("shapegen: neighbours of %v: %w", k, err)
+		}
+	}
+	return out, nil
 }
 
 // applyAdversarialNode stamps one node with the per-kind

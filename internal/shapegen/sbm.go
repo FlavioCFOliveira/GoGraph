@@ -128,7 +128,7 @@ var ErrSBMProbOutOfRange = errors.New("shapegen: SBM probPercent entry outside [
 // families.
 type sbmBase struct {
 	name  string
-	build func(adjlist.Config) (*lpg.Graph[int, int64], error)
+	build func(GraphConstructor[int, int64], adjlist.Config) (*lpg.Graph[int, int64], error)
 	knobs []Knob
 }
 
@@ -141,7 +141,12 @@ func (s sbmBase) Knobs() []Knob { return s.knobs }
 // Build delegates to the per-generator closure after applying the
 // configuration override policy documented at the head of this file.
 func (s sbmBase) Build(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-	return s.build(cfg)
+	return s.build(newLPG[int, int64], cfg)
+}
+
+// buildWith is [sbmBase.Build] on the graph newGraph constructs; see [BuildWith].
+func (s sbmBase) buildWith(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+	return s.build(newGraph, cfg)
 }
 
 // SBM returns a Shape that builds a stochastic block model graph
@@ -231,6 +236,12 @@ func (s sbmBase) Build(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
 //
 // paramTypeCombine: signature is pinned by the brief (blockSizes []int, probPercent [][]int, seed uint64).
 func SBM(blockSizes []int, probPercent [][]int, seed uint64) Shape[int, int64] {
+	return newSBM(blockSizes, probPercent, seed)
+}
+
+// newSBM is [SBM] returning its concrete family type, so [PlantedPartition]
+// can reuse its build closure.
+func newSBM(blockSizes []int, probPercent [][]int, seed uint64) sbmBase {
 	for i, size := range blockSizes {
 		if size < 0 {
 			panic(fmt.Sprintf("shapegen: SBM blockSizes[%d] = %d, must be >= 0", i, size))
@@ -248,8 +259,11 @@ func SBM(blockSizes []int, probPercent [][]int, seed uint64) Shape[int, int64] {
 	}
 	return sbmBase{
 		name: "random.sbm",
-		build: func(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-			g := lpg.New[int, int64](cfg)
+		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+			g, err := newGraph(cfg)
+			if err != nil {
+				return nil, err
+			}
 			return g, buildSBM(g, ownedSizes, ownedProb, seed)
 		},
 	}
@@ -341,7 +355,7 @@ func PlantedPartition(k, blockSize, pInPercent, pOutPercent int, seed uint64) Sh
 			}
 		}
 	}
-	inner := SBM(blockSizes, probPercent, seed)
+	inner := newSBM(blockSizes, probPercent, seed)
 	return sbmBase{
 		name: "random.planted-partition",
 		knobs: []Knob{
@@ -350,7 +364,7 @@ func PlantedPartition(k, blockSize, pInPercent, pOutPercent int, seed uint64) Sh
 			{Name: "pIn", Min: 0, Max: 100, Default: 50},
 			{Name: "pOut", Min: 0, Max: 100, Default: 1},
 		},
-		build: inner.Build,
+		build: inner.build,
 	}
 }
 

@@ -62,10 +62,10 @@ func TestRandom_WattsStrogatz_Invariants(t *testing.T) {
 			// edges. uniqueUndirectedPairs is defined in
 			// erdos_renyi_test.go and shared across the random
 			// family.
-			if hasSelfLoop(g) {
+			if hasSelfLoop(t, g) {
 				t.Fatal("graph contains a self-loop, violating the simple-graph contract")
 			}
-			pairs := uniqueUndirectedPairs(g)
+			pairs := uniqueUndirectedPairs(t, g)
 			if uint64(len(pairs)) != wantSize {
 				t.Fatalf("uniqueUndirectedPairs = %d, Size = %d (parallel edges detected)", len(pairs), wantSize)
 			}
@@ -118,7 +118,7 @@ func TestRandom_WattsStrogatz_Determinism(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build #2: %v", err)
 	}
-	if got, want := formatAdjacency(g1), formatAdjacency(g2); got != want {
+	if got, want := formatAdjacency(t, g1), formatAdjacency(t, g2); got != want {
 		t.Fatalf("Build is not deterministic:\n--- got ---\n%s\n--- want ---\n%s", got, want)
 	}
 }
@@ -143,7 +143,7 @@ func TestRandom_WattsStrogatz_RingLatticeAtBeta0(t *testing.T) {
 		{4, 5}: {},
 		{0, 5}: {},
 	}
-	got := uniqueUndirectedPairs(g)
+	got := uniqueUndirectedPairs(t, g)
 	if len(got) != len(want) {
 		t.Fatalf("|got| = %d, want %d", len(got), len(want))
 	}
@@ -166,7 +166,7 @@ func TestRandom_WattsStrogatz_Golden_N6_K2_Beta0(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	randomGolden(t, "watts-strogatz-n6-k2-b0-seed42.txt", formatAdjacency(g))
+	randomGolden(t, "watts-strogatz-n6-k2-b0-seed42.txt", formatAdjacency(t, g))
 }
 
 // TestRandom_WattsStrogatz_Golden_N8_K4_Beta50 pins
@@ -177,7 +177,7 @@ func TestRandom_WattsStrogatz_Golden_N8_K4_Beta50(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	randomGolden(t, "watts-strogatz-n8-k4-b50-seed42.txt", formatAdjacency(g))
+	randomGolden(t, "watts-strogatz-n8-k4-b50-seed42.txt", formatAdjacency(t, g))
 }
 
 // TestRandom_WattsStrogatz_PreservesMaxShardCapacity confirms the
@@ -262,17 +262,17 @@ func TestRandom_WattsStrogatz_Properties_RapidSweep(t *testing.T) {
 		if err != nil {
 			t.Fatalf("n=%d k=%d beta=%d: Build: %v", n, k, beta, err)
 		}
-		if got := g.AdjList().Order(); got != uint64(n) {
+		if got := mustOrder(t, g); got != uint64(n) {
 			t.Fatalf("Order = %d, want %d", got, n)
 		}
 		wantSize := uint64(n * k / 2)
-		if got := g.AdjList().Size(); got != wantSize {
+		if got := mustSize(t, g); got != wantSize {
 			t.Fatalf("Size = %d, want %d", got, wantSize)
 		}
-		if hasSelfLoop(g) {
+		if hasSelfLoop(t, g) {
 			t.Fatal("graph contains a self-loop")
 		}
-		if pairs := uniqueUndirectedPairs(g); uint64(len(pairs)) != wantSize {
+		if pairs := uniqueUndirectedPairs(t, g); uint64(len(pairs)) != wantSize {
 			t.Fatalf("uniqueUndirectedPairs = %d, want %d (parallel edges detected)", len(pairs), wantSize)
 		}
 	})
@@ -297,17 +297,17 @@ func TestRandom_WattsStrogatz_Soak(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	if got := g.AdjList().Order(); got != uint64(n) {
+	if got := mustOrder(t, g); got != uint64(n) {
 		t.Fatalf("Order = %d, want %d", got, n)
 	}
 	wantSize := uint64(n * k / 2)
-	if got := g.AdjList().Size(); got != wantSize {
+	if got := mustSize(t, g); got != wantSize {
 		t.Fatalf("Size = %d, want %d", got, wantSize)
 	}
-	if hasSelfLoop(g) {
+	if hasSelfLoop(t, g) {
 		t.Fatal("graph contains a self-loop")
 	}
-	if pairs := uniqueUndirectedPairs(g); uint64(len(pairs)) != wantSize {
+	if pairs := uniqueUndirectedPairs(t, g); uint64(len(pairs)) != wantSize {
 		t.Fatalf("uniqueUndirectedPairs = %d, want %d (parallel edges detected)", len(pairs), wantSize)
 	}
 }
@@ -389,7 +389,7 @@ func TestRandom_WattsStrogatz_UniformAtBeta100ChiSquared(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Build at seed=%d: %v", seed, err)
 		}
-		for p := range uniqueUndirectedPairs(g) {
+		for p := range uniqueUndirectedPairs(t, g) {
 			bins[p]++
 		}
 	}
@@ -451,7 +451,7 @@ func TestRandom_WattsStrogatz_ClusteringDecreasesMonotonically(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Build at beta=%d: %v", beta, err)
 		}
-		coeffs[i] = globalClusteringCoefficient(g)
+		coeffs[i] = globalClusteringCoefficient(t, g)
 		t.Logf("beta=%d: global clustering coefficient = %.4f", beta, coeffs[i])
 	}
 	for i := 1; i < len(coeffs); i++ {
@@ -478,13 +478,12 @@ func TestRandom_WattsStrogatz_ClusteringDecreasesMonotonically(t *testing.T) {
 // C(deg, 2); they are excluded from the average. The helper returns
 // 0 when no node has degree >= 2 (a degenerate case the catalogue
 // does not produce at the soak target).
-func globalClusteringCoefficient(g *lpg.Graph[int, int64]) float64 {
-	adj := g.AdjList()
-	maxID := int(adj.MaxNodeID())
+func globalClusteringCoefficient(t fataler, g *lpg.Graph[int, int64]) float64 {
+	maxID := len(nodeKeys(t, g, 0))
 	neigh := make([]map[int]struct{}, maxID)
 	for u := 0; u < maxID; u++ {
 		set := make(map[int]struct{})
-		for v := range adj.Neighbours(u) {
+		for v := range mustNeighbours(t, g, u) {
 			set[v] = struct{}{}
 		}
 		neigh[u] = set

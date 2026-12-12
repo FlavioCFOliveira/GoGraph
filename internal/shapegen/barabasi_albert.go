@@ -63,7 +63,7 @@ import (
 // across families.
 type barabasiAlbertBase struct {
 	name  string
-	build func(adjlist.Config) (*lpg.Graph[int, int64], error)
+	build func(GraphConstructor[int, int64], adjlist.Config) (*lpg.Graph[int, int64], error)
 	knobs []Knob
 }
 
@@ -76,7 +76,12 @@ func (s barabasiAlbertBase) Knobs() []Knob { return s.knobs }
 // Build delegates to the per-generator closure after applying the
 // configuration override policy documented at the head of this file.
 func (s barabasiAlbertBase) Build(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-	return s.build(cfg)
+	return s.build(newLPG[int, int64], cfg)
+}
+
+// buildWith is [barabasiAlbertBase.Build] on the graph newGraph constructs; see [BuildWith].
+func (s barabasiAlbertBase) buildWith(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+	return s.build(newGraph, cfg)
 }
 
 // BarabasiAlbert returns a Shape that builds a Barabási-Albert
@@ -160,8 +165,11 @@ func BarabasiAlbert(n int, m0 int, seed uint64) Shape[int, int64] {
 			{Name: "n", Min: 2, Max: 100_000, Default: 50},
 			{Name: "m0", Min: 1, Max: 50, Default: 3},
 		},
-		build: func(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-			g := lpg.New[int, int64](cfg)
+		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+			g, err := newGraph(cfg)
+			if err != nil {
+				return nil, err
+			}
 			return g, buildBarabasiAlbert(g, n, m0, seed)
 		},
 	}

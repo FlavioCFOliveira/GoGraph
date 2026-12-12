@@ -60,15 +60,15 @@ func TestRandom_Regular_Invariants(t *testing.T) {
 			assertOrder(t, g, uint64(c.n))
 			wantSize := uint64(c.n * c.d / 2)
 			assertSize(t, g, wantSize)
-			if hasSelfLoop(g) {
+			if hasSelfLoop(t, g) {
 				t.Fatal("graph contains a self-loop, violating the simple-graph contract")
 			}
-			pairs := uniqueUndirectedPairs(g)
+			pairs := uniqueUndirectedPairs(t, g)
 			if uint64(len(pairs)) != wantSize {
 				t.Fatalf("uniqueUndirectedPairs = %d, Size = %d (parallel edges detected)", len(pairs), wantSize)
 			}
 			// AC #1: every node has degree exactly d.
-			degs := nodeDegreesUndirected(g)
+			degs := nodeDegreesUndirected(t, g)
 			for i := 0; i < c.n; i++ {
 				if degs[i] != c.d {
 					t.Fatalf("deg(%d) = %d, want %d (degree sequence = %v)", i, degs[i], c.d, degs)
@@ -123,7 +123,7 @@ func TestRandom_Regular_Determinism(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build #2: %v", err)
 	}
-	if got, want := formatAdjacency(g1), formatAdjacency(g2); got != want {
+	if got, want := formatAdjacency(t, g1), formatAdjacency(t, g2); got != want {
 		t.Fatalf("Build is not deterministic:\n--- got ---\n%s\n--- want ---\n%s", got, want)
 	}
 }
@@ -142,7 +142,7 @@ func TestRandom_Regular_DZero_Isolated(t *testing.T) {
 			}
 			assertOrder(t, g, uint64(n))
 			assertSize(t, g, 0)
-			if hasSelfLoop(g) {
+			if hasSelfLoop(t, g) {
 				t.Fatal("d=0 graph contains a self-loop")
 			}
 		})
@@ -158,7 +158,7 @@ func TestRandom_Regular_Golden_N10_D3(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	randomGolden(t, "regular-n10-d3-seed42.txt", formatAdjacency(g))
+	randomGolden(t, "regular-n10-d3-seed42.txt", formatAdjacency(t, g))
 }
 
 // TestRandom_Regular_PreservesMaxShardCapacity confirms the generator
@@ -281,20 +281,20 @@ func TestRandom_Regular_Properties_RapidSweep(t *testing.T) {
 		if err != nil {
 			t.Fatalf("n=%d d=%d: Build: %v", n, d, err)
 		}
-		if got := g.AdjList().Order(); got != uint64(n) {
+		if got := mustOrder(t, g); got != uint64(n) {
 			t.Fatalf("Order = %d, want %d", got, n)
 		}
 		wantSize := uint64(n * d / 2)
-		if got := g.AdjList().Size(); got != wantSize {
+		if got := mustSize(t, g); got != wantSize {
 			t.Fatalf("Size = %d, want %d", got, wantSize)
 		}
-		if hasSelfLoop(g) {
+		if hasSelfLoop(t, g) {
 			t.Fatal("graph contains a self-loop")
 		}
-		if pairs := uniqueUndirectedPairs(g); uint64(len(pairs)) != wantSize {
+		if pairs := uniqueUndirectedPairs(t, g); uint64(len(pairs)) != wantSize {
 			t.Fatalf("uniqueUndirectedPairs = %d, want %d (parallel edges detected)", len(pairs), wantSize)
 		}
-		degs := nodeDegreesUndirected(g)
+		degs := nodeDegreesUndirected(t, g)
 		for i := 0; i < n; i++ {
 			if degs[i] != d {
 				t.Fatalf("n=%d d=%d seed=%d: deg(%d) = %d, want %d", n, d, seed, i, degs[i], d)
@@ -349,7 +349,7 @@ func TestRandom_Configuration_Invariants(t *testing.T) {
 			// AC #2: in multigraph mode the degree sequence is
 			// preserved exactly; in simple-graph mode it is at most
 			// the input componentwise.
-			degs := nodeDegreesUndirectedWithSelfLoops(g)
+			degs := nodeDegreesUndirectedWithSelfLoops(t, g)
 			if c.allowMulti {
 				// Total edges (counting self-loops as one edge each)
 				// equals sum(degSeq) / 2 exactly.
@@ -357,7 +357,7 @@ func TestRandom_Configuration_Invariants(t *testing.T) {
 				for _, d := range c.degSeq {
 					total += d
 				}
-				if got := g.AdjList().Size(); got != uint64(total/2) {
+				if got := mustSize(t, g); got != uint64(total/2) {
 					t.Fatalf("multigraph Size = %d, want %d", got, total/2)
 				}
 				for i, want := range c.degSeq {
@@ -439,7 +439,7 @@ func TestRandom_Configuration_Determinism(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Build #2: %v", err)
 			}
-			if got, want := formatAdjacency(g1), formatAdjacency(g2); got != want {
+			if got, want := formatAdjacency(t, g1), formatAdjacency(t, g2); got != want {
 				t.Fatalf("Build is not deterministic:\n--- got ---\n%s\n--- want ---\n%s", got, want)
 			}
 		})
@@ -458,7 +458,7 @@ func TestRandom_Configuration_DefensiveCopy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	if got := g.AdjList().Order(); got != 4 {
+	if got := mustOrder(t, g); got != 4 {
 		t.Fatalf("Order = %d, want 4 (caller mutation must not leak)", got)
 	}
 }
@@ -473,7 +473,7 @@ func TestRandom_Configuration_Golden_DegSeq2222Multi(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	randomGolden(t, "configuration-degseq-2-2-2-2-multi-seed42.txt", formatAdjacency(g))
+	randomGolden(t, "configuration-degseq-2-2-2-2-multi-seed42.txt", formatAdjacency(t, g))
 }
 
 // TestRandom_Configuration_MultigraphAllowsParallelEdges exercises
@@ -511,7 +511,7 @@ func TestRandom_Configuration_SimpleErasesDuplicatesAndSelfLoops(t *testing.T) {
 	}
 	assertOrder(t, g, 2)
 	assertSize(t, g, 1)
-	if hasSelfLoop(g) {
+	if hasSelfLoop(t, g) {
 		t.Fatal("simple graph contains a self-loop")
 	}
 }
@@ -591,10 +591,10 @@ func TestRandom_Configuration_Properties_RapidSweep(t *testing.T) {
 		if err != nil {
 			t.Fatalf("degSeq=%v allowMulti=%v: Build: %v", degSeq, allowMulti, err)
 		}
-		if got := g.AdjList().Order(); got != uint64(len(degSeq)) {
+		if got := mustOrder(t, g); got != uint64(len(degSeq)) {
 			t.Fatalf("Order = %d, want %d", got, len(degSeq))
 		}
-		degs := nodeDegreesUndirectedWithSelfLoops(g)
+		degs := nodeDegreesUndirectedWithSelfLoops(t, g)
 		if allowMulti {
 			for i, want := range degSeq {
 				if degs[i] != want {
@@ -602,7 +602,7 @@ func TestRandom_Configuration_Properties_RapidSweep(t *testing.T) {
 				}
 			}
 		} else {
-			if hasSelfLoop(g) {
+			if hasSelfLoop(t, g) {
 				t.Fatalf("simple graph contains a self-loop (degSeq=%v, seed=%d)", degSeq, seed)
 			}
 			for i, want := range degSeq {
@@ -636,17 +636,17 @@ func TestRandom_Regular_Soak(t *testing.T) {
 		if err != nil {
 			t.Fatalf("seed=%d: Build: %v", s, err)
 		}
-		if got := g.AdjList().Order(); got != uint64(n) {
+		if got := mustOrder(t, g); got != uint64(n) {
 			t.Fatalf("seed=%d: Order = %d, want %d", s, got, n)
 		}
 		wantSize := uint64(n * d / 2)
-		if got := g.AdjList().Size(); got != wantSize {
+		if got := mustSize(t, g); got != wantSize {
 			t.Fatalf("seed=%d: Size = %d, want %d", s, got, wantSize)
 		}
-		if hasSelfLoop(g) {
+		if hasSelfLoop(t, g) {
 			t.Fatalf("seed=%d: graph contains a self-loop", s)
 		}
-		degs := nodeDegreesUndirected(g)
+		degs := nodeDegreesUndirected(t, g)
 		for i := 0; i < n; i++ {
 			if degs[i] != d {
 				t.Fatalf("seed=%d: deg(%d) = %d, want %d", s, i, degs[i], d)
@@ -672,10 +672,10 @@ func TestRandom_Configuration_Soak(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
-			if got := g.AdjList().Order(); got != uint64(n) {
+			if got := mustOrder(t, g); got != uint64(n) {
 				t.Fatalf("Order = %d, want %d", got, n)
 			}
-			degs := nodeDegreesUndirectedWithSelfLoops(g)
+			degs := nodeDegreesUndirectedWithSelfLoops(t, g)
 			if allowMulti {
 				for i := 0; i < n; i++ {
 					if degs[i] != 4 {
@@ -713,12 +713,11 @@ func newDeterministicRand(seed uint64) *rand.Rand {
 // self-loops (callers should verify this via [hasSelfLoop] first);
 // every stored arc (u, v) is one edge and contributes one to the
 // degree of each endpoint.
-func nodeDegreesUndirected(g *lpg.Graph[int, int64]) []int {
-	adj := g.AdjList()
-	maxID := int(adj.MaxNodeID())
+func nodeDegreesUndirected(t fataler, g *lpg.Graph[int, int64]) []int {
+	maxID := len(nodeKeys(t, g, 0))
 	degs := make([]int, maxID)
 	for u := 0; u < maxID; u++ {
-		for v := range adj.Neighbours(u) {
+		for v := range mustNeighbours(t, g, u) {
 			degs[u]++
 			degs[v]++
 		}
@@ -735,12 +734,11 @@ func nodeDegreesUndirected(g *lpg.Graph[int, int64]) []int {
 // Every edge is stored as one arc (u, v) and contributes one to the
 // degree of each endpoint, so a self-loop (i, i) contributes two to
 // node i, which is the configuration-model convention.
-func nodeDegreesUndirectedWithSelfLoops(g *lpg.Graph[int, int64]) []int {
-	adj := g.AdjList()
-	maxID := int(adj.MaxNodeID())
+func nodeDegreesUndirectedWithSelfLoops(t fataler, g *lpg.Graph[int, int64]) []int {
+	maxID := len(nodeKeys(t, g, 0))
 	degs := make([]int, maxID)
 	for u := 0; u < maxID; u++ {
-		for v := range adj.Neighbours(u) {
+		for v := range mustNeighbours(t, g, u) {
 			degs[u]++
 			degs[v]++
 		}

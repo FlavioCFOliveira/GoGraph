@@ -53,7 +53,7 @@ import (
 // Knobs, Build) carry the exact same semantics.
 type structuredBase struct {
 	name  string
-	build func(adjlist.Config) (*lpg.Graph[int, int64], error)
+	build func(GraphConstructor[int, int64], adjlist.Config) (*lpg.Graph[int, int64], error)
 	knobs []Knob
 }
 
@@ -66,7 +66,12 @@ func (s structuredBase) Knobs() []Knob { return s.knobs }
 // Build delegates to the per-generator closure after applying the
 // configuration override policy documented at the head of this file.
 func (s structuredBase) Build(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-	return s.build(cfg)
+	return s.build(newLPG[int, int64], cfg)
+}
+
+// buildWith is [structuredBase.Build] on the graph newGraph constructs; see [BuildWith].
+func (s structuredBase) buildWith(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+	return s.build(newGraph, cfg)
 }
 
 // Hypercube returns a Shape that builds the d-dimensional hypercube
@@ -101,8 +106,11 @@ func Hypercube(d int) Shape[int, int64] {
 	return structuredBase{
 		name:  "structured.hypercube",
 		knobs: []Knob{{Name: "d", Min: 0, Max: 24, Default: 3}},
-		build: func(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-			g := lpg.New[int, int64](cfg)
+		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+			g, err := newGraph(cfg)
+			if err != nil {
+				return nil, err
+			}
 			return g, buildHypercube(g, d)
 		},
 	}
@@ -173,8 +181,11 @@ func Grid(m, n int, eightNeighbour bool) Shape[int, int64] {
 			{Name: "m", Min: 0, Max: 1000, Default: 3},
 			{Name: "n", Min: 0, Max: 1000, Default: 3},
 		},
-		build: func(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-			g := lpg.New[int, int64](cfg)
+		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+			g, err := newGraph(cfg)
+			if err != nil {
+				return nil, err
+			}
 			return g, buildGrid(g, m, n, eightNeighbour)
 		},
 	}
@@ -247,8 +258,11 @@ func Torus(m, n int) Shape[int, int64] {
 			{Name: "m", Min: 1, Max: 1000, Default: 3},
 			{Name: "n", Min: 1, Max: 1000, Default: 3},
 		},
-		build: func(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-			g := lpg.New[int, int64](cfg)
+		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+			g, err := newGraph(cfg)
+			if err != nil {
+				return nil, err
+			}
 			return g, buildTorus(g, m, n)
 		},
 	}
@@ -321,8 +335,11 @@ func Rook(n int) Shape[int, int64] {
 	return structuredBase{
 		name:  "structured.rook",
 		knobs: []Knob{{Name: "n", Min: 1, Max: 1000, Default: 3}},
-		build: func(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-			g := lpg.New[int, int64](cfg)
+		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+			g, err := newGraph(cfg)
+			if err != nil {
+				return nil, err
+			}
 			return g, buildRook(g, n)
 		},
 	}
@@ -378,8 +395,11 @@ func Mobius(n int) Shape[int, int64] {
 	return structuredBase{
 		name:  "structured.mobius",
 		knobs: []Knob{{Name: "n", Min: 2, Max: 1000, Default: 3}},
-		build: func(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-			g := lpg.New[int, int64](cfg)
+		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+			g, err := newGraph(cfg)
+			if err != nil {
+				return nil, err
+			}
 			return g, buildMobius(g, n)
 		},
 	}
@@ -432,8 +452,11 @@ func Ladder(n int) Shape[int, int64] {
 	return structuredBase{
 		name:  "structured.ladder",
 		knobs: []Knob{{Name: "n", Min: 1, Max: 1000, Default: 3}},
-		build: func(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-			g := lpg.New[int, int64](cfg)
+		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+			g, err := newGraph(cfg)
+			if err != nil {
+				return nil, err
+			}
 			return g, buildLadder(g, n)
 		},
 	}
@@ -485,8 +508,11 @@ func Prism(n int) Shape[int, int64] {
 	return structuredBase{
 		name:  "structured.prism",
 		knobs: []Knob{{Name: "n", Min: 3, Max: 1000, Default: 3}},
-		build: func(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-			g := lpg.New[int, int64](cfg)
+		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+			g, err := newGraph(cfg)
+			if err != nil {
+				return nil, err
+			}
 			return g, buildPrism(g, n)
 		},
 	}
@@ -568,8 +594,11 @@ func Theta(a, b, c int) Shape[int, int64] {
 			{Name: "b", Min: 1, Max: 1000, Default: 3},
 			{Name: "c", Min: 1, Max: 1000, Default: 4},
 		},
-		build: func(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-			g := lpg.New[int, int64](cfg)
+		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+			g, err := newGraph(cfg)
+			if err != nil {
+				return nil, err
+			}
 			return g, buildTheta(g, a, b, c)
 		},
 	}

@@ -70,7 +70,7 @@ var ErrCycleTooSmall = errors.New("shapegen: cycle requires n >= 3 (undirected) 
 // Build) carry the exact same semantics.
 type classicBase struct {
 	name  string
-	build func(adjlist.Config) (*lpg.Graph[int, int64], error)
+	build func(GraphConstructor[int, int64], adjlist.Config) (*lpg.Graph[int, int64], error)
 	knobs []Knob
 }
 
@@ -83,7 +83,12 @@ func (s classicBase) Knobs() []Knob { return s.knobs }
 // Build delegates to the per-generator closure after applying the
 // configuration override policy documented at the head of this file.
 func (s classicBase) Build(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-	return s.build(cfg)
+	return s.build(newLPG[int, int64], cfg)
+}
+
+// buildWith is [classicBase.Build] on the graph newGraph constructs; see [BuildWith].
+func (s classicBase) buildWith(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+	return s.build(newGraph, cfg)
 }
 
 // classicNodeKnob is the canonical knob for shapes parameterised by a
@@ -124,8 +129,11 @@ func Path(n int) Shape[int, int64] {
 	return classicBase{
 		name:  "classic.path",
 		knobs: []Knob{classicNodeKnob(5)},
-		build: func(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-			g := lpg.New[int, int64](cfg)
+		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+			g, err := newGraph(cfg)
+			if err != nil {
+				return nil, err
+			}
 			return g, buildPath(g, n)
 		},
 	}
@@ -185,14 +193,17 @@ func Cycle(n int, directed bool) Shape[int, int64] {
 	return classicBase{
 		name:  "classic.cycle",
 		knobs: []Knob{classicNodeKnob(5)},
-		build: func(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
 			if directed && n < 1 {
 				return nil, fmt.Errorf("%w: directed cycle, got n=%d", ErrCycleTooSmall, n)
 			}
 			if !directed && n < 3 {
 				return nil, fmt.Errorf("%w: undirected cycle, got n=%d", ErrCycleTooSmall, n)
 			}
-			g := lpg.New[int, int64](cfg)
+			g, err := newGraph(cfg)
+			if err != nil {
+				return nil, err
+			}
 			return g, addCycleEdges(g, n)
 		},
 	}
@@ -237,8 +248,11 @@ func Star(n int, outgoing bool) Shape[int, int64] {
 	return classicBase{
 		name:  "classic.star",
 		knobs: []Knob{classicNodeKnob(5)},
-		build: func(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-			g := lpg.New[int, int64](cfg)
+		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+			g, err := newGraph(cfg)
+			if err != nil {
+				return nil, err
+			}
 			return g, buildStar(g, n, outgoing)
 		},
 	}
@@ -290,8 +304,11 @@ func DoubleStar(k1, k2 int) Shape[int, int64] {
 			{Name: "k1", Min: 0, Max: 50_000, Default: 3},
 			{Name: "k2", Min: 0, Max: 50_000, Default: 3},
 		},
-		build: func(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-			g := lpg.New[int, int64](cfg)
+		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+			g, err := newGraph(cfg)
+			if err != nil {
+				return nil, err
+			}
 			return g, buildDoubleStar(g, k1, k2)
 		},
 	}
@@ -346,8 +363,11 @@ func Complete(n int, directed bool) Shape[int, int64] {
 	return classicBase{
 		name:  "classic.complete",
 		knobs: []Knob{classicNodeKnob(5)},
-		build: func(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-			g := lpg.New[int, int64](cfg)
+		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+			g, err := newGraph(cfg)
+			if err != nil {
+				return nil, err
+			}
 			return g, buildComplete(g, n, directed)
 		},
 	}
@@ -411,8 +431,11 @@ func CompleteBipartite(m, n int) Shape[int, int64] {
 			{Name: "m", Min: 0, Max: 1000, Default: 5},
 			{Name: "n", Min: 0, Max: 1000, Default: 5},
 		},
-		build: func(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-			g := lpg.New[int, int64](cfg)
+		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+			g, err := newGraph(cfg)
+			if err != nil {
+				return nil, err
+			}
 			return g, buildBipartite(g, m, n)
 		},
 	}
@@ -463,8 +486,11 @@ func Multipartite(parts []int) Shape[int, int64] {
 	copy(owned, parts)
 	return classicBase{
 		name: "classic.multipartite",
-		build: func(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-			g := lpg.New[int, int64](cfg)
+		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+			g, err := newGraph(cfg)
+			if err != nil {
+				return nil, err
+			}
 			return g, buildMultipartite(g, owned)
 		},
 	}

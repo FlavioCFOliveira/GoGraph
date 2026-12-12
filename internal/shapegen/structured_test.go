@@ -85,7 +85,7 @@ func TestStructured_Hypercube_Invariants(t *testing.T) {
 			assertSize(t, g, wantSize)
 			// d-regular: every node has degree d.
 			for v := 0; v < 1<<d; v++ {
-				if got := degreeUndirected(g, v); got != d {
+				if got := degreeUndirected(t, g, v); got != d {
 					t.Fatalf("Q_%d: deg(%d) = %d, want %d", d, v, got, d)
 				}
 			}
@@ -129,7 +129,7 @@ func TestStructured_Hypercube_Goldens(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
-			structuredGolden(t, fmt.Sprintf("hypercube-d%d.txt", d), formatAdjacency(g))
+			structuredGolden(t, fmt.Sprintf("hypercube-d%d.txt", d), formatAdjacency(t, g))
 		})
 	}
 }
@@ -203,7 +203,7 @@ func TestStructured_Grid_Goldens(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Build: %v", err)
 		}
-		structuredGolden(t, "grid-3x3.txt", formatAdjacency(g))
+		structuredGolden(t, "grid-3x3.txt", formatAdjacency(t, g))
 	})
 	t.Run("3x3_eight", func(t *testing.T) {
 		t.Parallel()
@@ -211,7 +211,7 @@ func TestStructured_Grid_Goldens(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Build: %v", err)
 		}
-		structuredGolden(t, "grid-3x3-eight.txt", formatAdjacency(g))
+		structuredGolden(t, "grid-3x3-eight.txt", formatAdjacency(t, g))
 	})
 }
 
@@ -246,7 +246,7 @@ func TestStructured_Torus_Invariants(t *testing.T) {
 			assertSize(t, g, 2*uint64(p.m)*uint64(p.n))
 			// 4-regular: every node has degree 4.
 			for v := 0; v < p.m*p.n; v++ {
-				if got := degreeUndirected(g, v); got != 4 {
+				if got := degreeUndirected(t, g, v); got != 4 {
 					t.Fatalf("T_{%d,%d}: deg(%d) = %d, want 4", p.m, p.n, v, got)
 				}
 			}
@@ -280,7 +280,7 @@ func TestStructured_Torus_Golden(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	structuredGolden(t, "torus-3x3.txt", formatAdjacency(g))
+	structuredGolden(t, "torus-3x3.txt", formatAdjacency(t, g))
 }
 
 // -------------------------------------------------------------------
@@ -313,7 +313,7 @@ func TestStructured_Rook_Invariants(t *testing.T) {
 			// 2(n-1)-regular: every node has degree 2(n-1).
 			for v := 0; v < n*n; v++ {
 				want := 2 * (n - 1)
-				if got := degreeUndirected(g, v); got != want {
+				if got := degreeUndirected(t, g, v); got != want {
 					t.Fatalf("R_%d: deg(%d) = %d, want %d", n, v, got, want)
 				}
 			}
@@ -345,7 +345,7 @@ func TestStructured_Rook_Golden(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	structuredGolden(t, "rook-3.txt", formatAdjacency(g))
+	structuredGolden(t, "rook-3.txt", formatAdjacency(t, g))
 }
 
 // -------------------------------------------------------------------
@@ -375,7 +375,7 @@ func TestStructured_Mobius_Invariants(t *testing.T) {
 			assertSize(t, g, uint64(3*n))
 			// 3-regular.
 			for v := 0; v < 2*n; v++ {
-				if got := degreeUndirected(g, v); got != 3 {
+				if got := degreeUndirected(t, g, v); got != 3 {
 					t.Fatalf("M_%d: deg(%d) = %d, want 3", n, v, got)
 				}
 			}
@@ -401,7 +401,7 @@ func TestStructured_Mobius_Golden(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	structuredGolden(t, "mobius-n3.txt", formatAdjacency(g))
+	structuredGolden(t, "mobius-n3.txt", formatAdjacency(t, g))
 }
 
 // -------------------------------------------------------------------
@@ -452,7 +452,7 @@ func TestStructured_Ladder_Golden(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	structuredGolden(t, "ladder-n3.txt", formatAdjacency(g))
+	structuredGolden(t, "ladder-n3.txt", formatAdjacency(t, g))
 }
 
 // -------------------------------------------------------------------
@@ -481,7 +481,7 @@ func TestStructured_Prism_Invariants(t *testing.T) {
 			assertOrder(t, g, uint64(2*n))
 			assertSize(t, g, uint64(3*n))
 			for v := 0; v < 2*n; v++ {
-				if got := degreeUndirected(g, v); got != 3 {
+				if got := degreeUndirected(t, g, v); got != 3 {
 					t.Fatalf("Y_%d: deg(%d) = %d, want 3", n, v, got)
 				}
 			}
@@ -507,7 +507,7 @@ func TestStructured_Prism_Golden(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	structuredGolden(t, "prism-n3.txt", formatAdjacency(g))
+	structuredGolden(t, "prism-n3.txt", formatAdjacency(t, g))
 }
 
 // -------------------------------------------------------------------
@@ -578,7 +578,7 @@ func TestStructured_Theta_Golden(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	structuredGolden(t, "theta-2-3-4.txt", formatAdjacency(g))
+	structuredGolden(t, "theta-2-3-4.txt", formatAdjacency(t, g))
 }
 
 // -------------------------------------------------------------------
@@ -602,19 +602,19 @@ func TestStructured_Properties_RapidSweep(t *testing.T) {
 			if err != nil {
 				t.Fatalf("d=%d: Build: %v", d, err)
 			}
-			if got := g.AdjList().Order(); got != uint64(1<<d) {
+			if got := mustOrder(t, g); got != uint64(1<<d) {
 				t.Fatalf("d=%d: Order = %d, want %d", d, got, 1<<d)
 			}
 			wantSize := uint64(0)
 			if d >= 1 {
 				wantSize = uint64(d) * uint64(1<<(d-1))
 			}
-			if got := g.AdjList().Size(); got != wantSize {
+			if got := mustSize(t, g); got != wantSize {
 				t.Fatalf("d=%d: Size = %d, want %d", d, got, wantSize)
 			}
 			// d-regular.
 			for v := 0; v < 1<<d; v++ {
-				if got := degreeUndirected(g, v); got != d {
+				if got := degreeUndirected(t, g, v); got != d {
 					t.Fatalf("d=%d: deg(%d) = %d, want %d", d, v, got, d)
 				}
 			}
@@ -630,11 +630,11 @@ func TestStructured_Properties_RapidSweep(t *testing.T) {
 			if err != nil {
 				t.Fatalf("m=%d n=%d: Build: %v", m, n, err)
 			}
-			if got := g.AdjList().Order(); got != uint64(m*n) {
+			if got := mustOrder(t, g); got != uint64(m*n) {
 				t.Fatalf("m=%d n=%d: Order = %d, want %d", m, n, got, m*n)
 			}
 			want := uint64((m-1)*n + m*(n-1))
-			if got := g.AdjList().Size(); got != want {
+			if got := mustSize(t, g); got != want {
 				t.Fatalf("m=%d n=%d: Size = %d, want %d", m, n, got, want)
 			}
 		})
@@ -666,10 +666,10 @@ func TestStructured_Properties_RapidSweep(t *testing.T) {
 			if err != nil {
 				t.Fatalf("a=%d b=%d c=%d: Build: %v", a, b, c, err)
 			}
-			if got := g.AdjList().Order(); got != uint64(a+b+c-1) {
+			if got := mustOrder(t, g); got != uint64(a+b+c-1) {
 				t.Fatalf("a=%d b=%d c=%d: Order = %d, want %d", a, b, c, got, a+b+c-1)
 			}
-			if got := g.AdjList().Size(); got != uint64(a+b+c) {
+			if got := mustSize(t, g); got != uint64(a+b+c) {
 				t.Fatalf("a=%d b=%d c=%d: Size = %d, want %d", a, b, c, got, a+b+c)
 			}
 		})
@@ -730,11 +730,11 @@ func TestStructured_Hypercube_Soak(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	if got := g.AdjList().Order(); got != uint64(1<<d) {
+	if got := mustOrder(t, g); got != uint64(1<<d) {
 		t.Fatalf("Order = %d, want %d", got, 1<<d)
 	}
 	want := uint64(d) * uint64(1<<(d-1))
-	if got := g.AdjList().Size(); got != want {
+	if got := mustSize(t, g); got != want {
 		t.Fatalf("Size = %d, want %d", got, want)
 	}
 }
@@ -749,11 +749,11 @@ func TestStructured_Hypercube_Nightly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	if got := g.AdjList().Order(); got != uint64(1<<d) {
+	if got := mustOrder(t, g); got != uint64(1<<d) {
 		t.Fatalf("Order = %d, want %d", got, 1<<d)
 	}
 	want := uint64(d) * uint64(1<<(d-1))
-	if got := g.AdjList().Size(); got != want {
+	if got := mustSize(t, g); got != want {
 		t.Fatalf("Size = %d, want %d", got, want)
 	}
 }

@@ -34,10 +34,10 @@ func TestNilShape_BuildRoundTrip(t *testing.T) {
 	if g == nil {
 		t.Fatal("NilShape.Build returned nil graph")
 	}
-	if got := g.AdjList().Order(); got != 0 {
+	if got := mustOrder(t, g); got != 0 {
 		t.Fatalf("fresh NilShape graph Order() = %d, want 0", got)
 	}
-	if got := g.AdjList().Size(); got != 0 {
+	if got := mustSize(t, g); got != 0 {
 		t.Fatalf("fresh NilShape graph Size() = %d, want 0", got)
 	}
 }

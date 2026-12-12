@@ -10,7 +10,6 @@ import (
 
 	"pgregory.net/rapid"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testlayers"
@@ -69,18 +68,8 @@ func specialsGolden(t *testing.T, name, got string) {
 // invoked on graphs with at most a few thousand vertices (the
 // Kneser short-layer ceiling is C(16, 8) = 12_870), so the
 // quadratic constant factor is acceptable.
-func undirectedAdj(g *lpg.Graph[int, int64]) map[int][]int {
-	adj := g.AdjList()
-	maxID := uint64(adj.MaxNodeID())
-	nodes := make([]int, 0, maxID)
-	mapper := adj.Mapper()
-	for id := uint64(0); id < maxID; id++ {
-		v, ok := mapper.Resolve(graph.NodeID(id))
-		if !ok {
-			continue
-		}
-		nodes = append(nodes, v)
-	}
+func undirectedAdj(t fataler, g *lpg.Graph[int, int64]) map[int][]int {
+	nodes := nodeKeys(t, g, 0)
 	sym := make(map[int]map[int]struct{}, len(nodes))
 	ensure := func(u int) map[int]struct{} {
 		m := sym[u]
@@ -92,7 +81,7 @@ func undirectedAdj(g *lpg.Graph[int, int64]) map[int][]int {
 	}
 	for _, u := range nodes {
 		ensure(u) // make sure isolated nodes still appear
-		for v := range adj.Neighbours(u) {
+		for v := range mustNeighbours(t, g, u) {
 			ensure(u)[v] = struct{}{}
 			ensure(v)[u] = struct{}{}
 		}
@@ -125,8 +114,8 @@ func undirectedAdj(g *lpg.Graph[int, int64]) map[int][]int {
 //
 // Complexity is O(V * (V + E)). On the catalogue's named specials
 // (V <= 20) the runtime is negligible.
-func girth(g *lpg.Graph[int, int64]) int {
-	adj := undirectedAdj(g)
+func girth(t fataler, g *lpg.Graph[int, int64]) int {
+	adj := undirectedAdj(t, g)
 	if len(adj) == 0 {
 		return 0
 	}
@@ -172,7 +161,7 @@ func girth(g *lpg.Graph[int, int64]) int {
 // explicit guidance for AC #1 / AC #4.
 func hasNoMonochromaticEdge(t *testing.T, g *lpg.Graph[int, int64], colour map[int]int) {
 	t.Helper()
-	adj := undirectedAdj(g)
+	adj := undirectedAdj(t, g)
 	for u, nbrs := range adj {
 		cu, ok := colour[u]
 		if !ok {
@@ -210,13 +199,13 @@ func hasNoMonochromaticEdge(t *testing.T, g *lpg.Graph[int, int64], colour map[i
 func isSimplicial3Tree(t *testing.T, g *lpg.Graph[int, int64], wantOrder int) {
 	t.Helper()
 	want3nm6 := uint64(3*wantOrder - 6)
-	if got := g.AdjList().Size(); got != want3nm6 {
+	if got := mustSize(t, g); got != want3nm6 {
 		t.Fatalf("Size = %d, want 3n-6 = %d", got, want3nm6)
 	}
 	// Local mutable adjacency copy as a map[int]map[int]struct{} so
 	// "remove neighbour" is O(1) and "is triangle?" is O(d^2) on the
 	// candidate's neighbour list.
-	src := undirectedAdj(g)
+	src := undirectedAdj(t, g)
 	adj := make(map[int]map[int]struct{}, len(src))
 	for u, nbrs := range src {
 		m := make(map[int]struct{}, len(nbrs))
@@ -296,13 +285,13 @@ func TestSpecials_Petersen_Invariants(t *testing.T) {
 	assertOrder(t, g, 10)
 	assertSize(t, g, 15)
 	// 3-regular.
-	adj := undirectedAdj(g)
+	adj := undirectedAdj(t, g)
 	for v := 0; v < 10; v++ {
 		if got := len(adj[v]); got != 3 {
 			t.Fatalf("Petersen deg(%d) = %d, want 3", v, got)
 		}
 	}
-	if got := girth(g); got != 5 {
+	if got := girth(t, g); got != 5 {
 		t.Fatalf("Petersen girth = %d, want 5", got)
 	}
 	// Verify literature labels are attached.
@@ -350,7 +339,7 @@ func TestSpecials_Petersen_Golden(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	specialsGolden(t, "petersen.txt", formatAdjacency(g))
+	specialsGolden(t, "petersen.txt", formatAdjacency(t, g))
 }
 
 // TestSpecials_Petersen_KneserEquivalence checks the semantic
@@ -369,13 +358,13 @@ func TestSpecials_Petersen_KneserEquivalence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Kneser(5,2) Build: %v", err)
 	}
-	if got, want := gP.AdjList().Order(), gK.AdjList().Order(); got != want {
+	if got, want := mustOrder(t, gP), mustOrder(t, gK); got != want {
 		t.Fatalf("Order: Petersen=%d, Kneser(5,2)=%d", got, want)
 	}
-	if got, want := gP.AdjList().Size(), gK.AdjList().Size(); got != want {
+	if got, want := mustSize(t, gP), mustSize(t, gK); got != want {
 		t.Fatalf("Size: Petersen=%d, Kneser(5,2)=%d", got, want)
 	}
-	if !sameDegreeDistribution(gP, gK) {
+	if !sameDegreeDistribution(t, gP, gK) {
 		t.Fatal("Petersen and Kneser(5,2) have differing degree distributions")
 	}
 }
@@ -384,9 +373,9 @@ func TestSpecials_Petersen_KneserEquivalence(t *testing.T) {
 // Both must be undirected; the helper iterates each graph's
 // vertices via the mapper, computes degrees via undirectedAdj, and
 // asserts the resulting sorted degree sequences match.
-func sameDegreeDistribution(a, b *lpg.Graph[int, int64]) bool {
+func sameDegreeDistribution(t fataler, a, b *lpg.Graph[int, int64]) bool {
 	deg := func(g *lpg.Graph[int, int64]) []int {
-		adj := undirectedAdj(g)
+		adj := undirectedAdj(t, g)
 		out := make([]int, 0, len(adj))
 		for _, nbrs := range adj {
 			out = append(out, len(nbrs))
@@ -428,14 +417,14 @@ func TestSpecials_Dodecahedral_Invariants(t *testing.T) {
 	}
 	assertOrder(t, g, 20)
 	assertSize(t, g, 30)
-	adj := undirectedAdj(g)
+	adj := undirectedAdj(t, g)
 	for v := 0; v < 20; v++ {
 		if got := len(adj[v]); got != 3 {
 			t.Fatalf("Dodecahedral deg(%d) = %d, want 3", v, got)
 		}
 	}
 	// Standard girth of the dodecahedral graph is 5.
-	if got := girth(g); got != 5 {
+	if got := girth(t, g); got != 5 {
 		t.Fatalf("Dodecahedral girth = %d, want 5", got)
 	}
 	// Verify literature labels.
@@ -454,7 +443,7 @@ func TestSpecials_Dodecahedral_Golden(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	specialsGolden(t, "dodecahedral.txt", formatAdjacency(g))
+	specialsGolden(t, "dodecahedral.txt", formatAdjacency(t, g))
 }
 
 // -------------------------------------------------------------------
@@ -495,7 +484,7 @@ func TestSpecials_GoldnerHarary_Golden(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	specialsGolden(t, "goldner-harary.txt", formatAdjacency(g))
+	specialsGolden(t, "goldner-harary.txt", formatAdjacency(t, g))
 }
 
 // -------------------------------------------------------------------
@@ -554,7 +543,7 @@ func TestSpecials_MoserSpindle_Golden(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	specialsGolden(t, "moser-spindle.txt", formatAdjacency(g))
+	specialsGolden(t, "moser-spindle.txt", formatAdjacency(t, g))
 }
 
 // -------------------------------------------------------------------
@@ -610,7 +599,7 @@ func TestSpecials_Kneser_Invariants(t *testing.T) {
 			wantDeg := kneserExpectedDegree(c.n, c.k)
 			wantSize := uint64(wantDeg) * wantOrder / 2
 			assertSize(t, g, wantSize)
-			adj := undirectedAdj(g)
+			adj := undirectedAdj(t, g)
 			for v := 0; v < int(wantOrder); v++ {
 				if got := len(adj[v]); got != wantDeg {
 					t.Fatalf("Kneser(%d,%d) deg(%d) = %d, want %d", c.n, c.k, v, got, wantDeg)
@@ -713,7 +702,7 @@ func TestSpecials_Kneser_Goldens(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
-			specialsGolden(t, c.name, formatAdjacency(g))
+			specialsGolden(t, c.name, formatAdjacency(t, g))
 		})
 	}
 }
@@ -732,12 +721,12 @@ func TestSpecials_Kneser_Properties_RapidSweep(t *testing.T) {
 			t.Fatalf("n=%d k=%d: Build: %v", n, k, err)
 		}
 		wantOrder := uint64(binomial(n, k))
-		if got := g.AdjList().Order(); got != wantOrder {
+		if got := mustOrder(t, g); got != wantOrder {
 			t.Fatalf("n=%d k=%d: Order = %d, want %d", n, k, got, wantOrder)
 		}
 		wantDeg := kneserExpectedDegree(n, k)
 		wantSize := uint64(wantDeg) * wantOrder / 2
-		if got := g.AdjList().Size(); got != wantSize {
+		if got := mustSize(t, g); got != wantSize {
 			t.Fatalf("n=%d k=%d: Size = %d, want %d", n, k, got, wantSize)
 		}
 	})
@@ -962,12 +951,12 @@ func TestSpecials_Kneser_Soak(t *testing.T) {
 		t.Fatalf("Build: %v", err)
 	}
 	wantOrder := uint64(binomial(16, 8))
-	if got := g.AdjList().Order(); got != wantOrder {
+	if got := mustOrder(t, g); got != wantOrder {
 		t.Fatalf("Order = %d, want %d", got, wantOrder)
 	}
 	wantDeg := binomial(16-8, 8)
 	wantSize := uint64(wantDeg) * wantOrder / 2
-	if got := g.AdjList().Size(); got != wantSize {
+	if got := mustSize(t, g); got != wantSize {
 		t.Fatalf("Size = %d, want %d", got, wantSize)
 	}
 }

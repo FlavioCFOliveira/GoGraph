@@ -72,7 +72,7 @@ import (
 // helpers (Name, Knobs, Build) carry the exact same semantics.
 type treesBase struct {
 	name  string
-	build func(adjlist.Config) (*lpg.Graph[int, int64], error)
+	build func(GraphConstructor[int, int64], adjlist.Config) (*lpg.Graph[int, int64], error)
 	knobs []Knob
 }
 
@@ -85,7 +85,12 @@ func (s treesBase) Knobs() []Knob { return s.knobs }
 // Build delegates to the per-generator closure after applying the
 // configuration override policy documented at the head of this file.
 func (s treesBase) Build(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-	return s.build(cfg)
+	return s.build(newLPG[int, int64], cfg)
+}
+
+// buildWith is [treesBase.Build] on the graph newGraph constructs; see [BuildWith].
+func (s treesBase) buildWith(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+	return s.build(newGraph, cfg)
 }
 
 // BalancedBinary returns a Shape that builds the perfect (a.k.a.
@@ -119,8 +124,11 @@ func BalancedBinary(depth int) Shape[int, int64] {
 	return treesBase{
 		name:  "trees.balanced-binary",
 		knobs: []Knob{{Name: "depth", Min: 0, Max: 20, Default: 3}},
-		build: func(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-			g := lpg.New[int, int64](cfg)
+		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+			g, err := newGraph(cfg)
+			if err != nil {
+				return nil, err
+			}
 			return g, buildBalancedBinary(g, depth)
 		},
 	}
@@ -179,8 +187,11 @@ func CompleteKAry(k, depth int) Shape[int, int64] {
 			{Name: "k", Min: 1, Max: 10, Default: 3},
 			{Name: "depth", Min: 0, Max: 12, Default: 2},
 		},
-		build: func(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-			g := lpg.New[int, int64](cfg)
+		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+			g, err := newGraph(cfg)
+			if err != nil {
+				return nil, err
+			}
 			return g, buildCompleteKAry(g, k, depth)
 		},
 	}
@@ -265,8 +276,11 @@ func PruferTree(n int, seed uint64) Shape[int, int64] {
 	return treesBase{
 		name:  "trees.prufer",
 		knobs: []Knob{{Name: "n", Min: 2, Max: 5000, Default: 10}},
-		build: func(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-			g := lpg.New[int, int64](cfg)
+		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+			g, err := newGraph(cfg)
+			if err != nil {
+				return nil, err
+			}
 			return g, buildPruferTree(g, n, seed)
 		},
 	}
@@ -466,8 +480,11 @@ func Caterpillar(spine int, leafDist []int) Shape[int, int64] {
 	return treesBase{
 		name:  "trees.caterpillar",
 		knobs: []Knob{{Name: "spine", Min: 1, Max: 1000, Default: 3}},
-		build: func(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-			g := lpg.New[int, int64](cfg)
+		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+			g, err := newGraph(cfg)
+			if err != nil {
+				return nil, err
+			}
 			return g, buildCaterpillar(g, spine, owned)
 		},
 	}
@@ -534,8 +551,11 @@ func Spider(legs, legLen int) Shape[int, int64] {
 			{Name: "legs", Min: 1, Max: 100, Default: 3},
 			{Name: "legLen", Min: 1, Max: 100, Default: 2},
 		},
-		build: func(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-			g := lpg.New[int, int64](cfg)
+		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+			g, err := newGraph(cfg)
+			if err != nil {
+				return nil, err
+			}
 			return g, buildSpider(g, legs, legLen)
 		},
 	}
@@ -606,8 +626,11 @@ func Lobster(depths []int) Shape[int, int64] {
 	copy(owned, depths)
 	return treesBase{
 		name: "trees.lobster",
-		build: func(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-			g := lpg.New[int, int64](cfg)
+		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+			g, err := newGraph(cfg)
+			if err != nil {
+				return nil, err
+			}
 			return g, buildLobster(g, owned)
 		},
 	}

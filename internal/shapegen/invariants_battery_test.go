@@ -15,6 +15,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
@@ -84,11 +85,8 @@ func TestInvariants_AssertDistanceBound_OnUnitPath(t *testing.T) {
 		}
 	}
 
-	c := csr.BuildFromAdjList(g.AdjList()).BuildSymmetric()
-	src, ok := g.AdjList().Mapper().Lookup(0)
-	if !ok {
-		t.Fatal("source node 0 not found in mapper")
-	}
+	c := pathCSR(t, g, n).BuildSymmetric()
+	src := graph.NodeID(0)
 
 	depths, err := invariants.BuildBFSDepths[int64](context.Background(), c, src)
 	if err != nil {
@@ -105,4 +103,41 @@ func TestInvariants_AssertDistanceBound_OnUnitPath(t *testing.T) {
 	if len(depths) != n {
 		t.Fatalf("BFS reached %d nodes, want %d", len(depths), n)
 	}
+}
+
+// pathCSR projects the unit path g, keyed 0..n-1, onto a CSR whose NodeID i
+// is key i. It reads g through the fallible read API (graph.View), so the
+// projection does not depend on the engine's internal adjacency list.
+func pathCSR(t *testing.T, g *lpg.Graph[int, int64], n int) *csr.CSR[int64] {
+	t.Helper()
+	ctx := t.Context()
+	v, err := g.View(ctx)
+	if err != nil {
+		t.Fatalf("View: %v", err)
+	}
+	defer v.Close()
+	vertices := make([]uint64, 0, n+1)
+	var (
+		edges   []graph.NodeID
+		weights []int64
+	)
+	for u := range n {
+		vertices = append(vertices, uint64(len(edges)))
+		for dst, w := range v.Neighbours(ctx, u) {
+			if dst < 0 || dst >= n {
+				t.Fatalf("edge %d -> %d leaves the key range [0, %d)", u, dst, n)
+			}
+			edges = append(edges, graph.NodeID(dst))
+			weights = append(weights, w)
+		}
+	}
+	if err := v.Err(); err != nil {
+		t.Fatalf("Neighbours: %v", err)
+	}
+	vertices = append(vertices, uint64(len(edges)))
+	c := csr.FromArrays(vertices, edges, weights, uint64(n), uint64(len(edges)))
+	if err := c.Validate(); err != nil {
+		t.Fatalf("CSR: %v", err)
+	}
+	return c
 }

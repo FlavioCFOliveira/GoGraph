@@ -69,7 +69,7 @@ func canonicalNode(i int) int { return i }
 // helpers like Knobs delegate to a per-generator slice.
 type trivialBase struct {
 	name  string
-	build func(adjlist.Config) (*lpg.Graph[int, int64], error)
+	build func(GraphConstructor[int, int64], adjlist.Config) (*lpg.Graph[int, int64], error)
 	knobs []Knob
 }
 
@@ -83,7 +83,12 @@ func (s trivialBase) Knobs() []Knob { return s.knobs }
 // configuration override policy documented at the head of this file.
 // The closure is responsible for any topology-specific cfg overrides.
 func (s trivialBase) Build(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-	return s.build(cfg)
+	return s.build(newLPG[int, int64], cfg)
+}
+
+// buildWith is [trivialBase.Build] on the graph newGraph constructs; see [BuildWith].
+func (s trivialBase) buildWith(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+	return s.build(newGraph, cfg)
 }
 
 // EmptyGraph returns a Shape that builds the empty graph E0: zero
@@ -99,8 +104,8 @@ func (s trivialBase) Build(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
 func EmptyGraph() Shape[int, int64] {
 	return trivialBase{
 		name: "trivial.empty",
-		build: func(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-			return lpg.New[int, int64](cfg), nil
+		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+			return newGraph(cfg)
 		},
 	}
 }
@@ -124,9 +129,12 @@ func EmptyGraph() Shape[int, int64] {
 func SingleNode() Shape[int, int64] {
 	return trivialBase{
 		name: "trivial.k1",
-		build: func(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-			g := lpg.New[int, int64](cfg)
-			err := g.AddNode(canonicalNode(0))
+		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+			g, err := newGraph(cfg)
+			if err != nil {
+				return nil, err
+			}
+			err = g.AddNode(canonicalNode(0))
 			return g, err
 		},
 	}
@@ -168,18 +176,24 @@ func SingleEdge(weighted, selfLoop bool) Shape[int, int64] {
 	if selfLoop {
 		return trivialBase{
 			name: "trivial.k1.selfloop",
-			build: func(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-				g := lpg.New[int, int64](cfg)
-				err := g.AddEdge(canonicalNode(0), canonicalNode(0), w)
+			build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+				g, err := newGraph(cfg)
+				if err != nil {
+					return nil, err
+				}
+				err = g.AddEdge(canonicalNode(0), canonicalNode(0), w)
 				return g, err
 			},
 		}
 	}
 	return trivialBase{
 		name: "trivial.k2",
-		build: func(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-			g := lpg.New[int, int64](cfg)
-			err := g.AddEdge(canonicalNode(0), canonicalNode(1), w)
+		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+			g, err := newGraph(cfg)
+			if err != nil {
+				return nil, err
+			}
+			err = g.AddEdge(canonicalNode(0), canonicalNode(1), w)
 			return g, err
 		},
 	}
@@ -220,8 +234,11 @@ func ParallelDigon(k int) Shape[int, int64] {
 		knobs: []Knob{
 			{Name: "k", Min: 1, Max: 1000, Default: 2},
 		},
-		build: func(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-			g := lpg.New[int, int64](cfg)
+		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+			g, err := newGraph(cfg)
+			if err != nil {
+				return nil, err
+			}
 			return g, addParallelEdges(g, canonicalNode(0), canonicalNode(1), unweightedSentinel, k)
 		},
 	}
@@ -274,8 +291,11 @@ func IsolatedOnly(n int) Shape[int, int64] {
 		knobs: []Knob{
 			{Name: "n", Min: 0, Max: 1000, Default: 5},
 		},
-		build: func(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-			g := lpg.New[int, int64](cfg)
+		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+			g, err := newGraph(cfg)
+			if err != nil {
+				return nil, err
+			}
 			return g, addNodesRange(g, n)
 		},
 	}
@@ -325,8 +345,11 @@ func UniversalSelfLoops(n int, weighted bool) Shape[int, int64] {
 		knobs: []Knob{
 			{Name: "n", Min: 0, Max: 1000, Default: 4},
 		},
-		build: func(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-			g := lpg.New[int, int64](cfg)
+		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+			g, err := newGraph(cfg)
+			if err != nil {
+				return nil, err
+			}
 			return g, addSelfLoops(g, n, w)
 		},
 	}

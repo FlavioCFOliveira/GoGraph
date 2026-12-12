@@ -58,13 +58,13 @@ func TestRandom_RGG_Invariants(t *testing.T) {
 				t.Fatalf("Build: %v", err)
 			}
 			assertOrder(t, g, uint64(c.n))
-			if hasSelfLoop(g) {
+			if hasSelfLoop(t, g) {
 				t.Fatal("graph contains a self-loop, violating the simple-graph contract")
 			}
-			pairs := uniqueUndirectedPairs(g)
-			if uint64(len(pairs)) != g.AdjList().Size() {
+			pairs := uniqueUndirectedPairs(t, g)
+			if uint64(len(pairs)) != mustSize(t, g) {
 				t.Fatalf("uniqueUndirectedPairs = %d, Size = %d (parallel edges detected)",
-					len(pairs), g.AdjList().Size())
+					len(pairs), mustSize(t, g))
 			}
 		})
 	}
@@ -113,7 +113,7 @@ func TestRandom_RGG_Determinism(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build #2: %v", err)
 	}
-	if got, want := formatAdjacency(g1), formatAdjacency(g2); got != want {
+	if got, want := formatAdjacency(t, g1), formatAdjacency(t, g2); got != want {
 		t.Fatalf("Build is not deterministic:\n--- got ---\n%s\n--- want ---\n%s", got, want)
 	}
 }
@@ -133,10 +133,10 @@ func TestRandom_RGG_EmptyAtRadius0(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
-			if got := g.AdjList().Order(); got != 50 {
+			if got := mustOrder(t, g); got != 50 {
 				t.Fatalf("Order = %d, want 50", got)
 			}
-			if got := g.AdjList().Size(); got != 0 {
+			if got := mustSize(t, g); got != 0 {
 				t.Fatalf("Size = %d, want 0 at radiusPercent=0", got)
 			}
 		})
@@ -178,7 +178,7 @@ func TestRandom_RGG_NearCompleteAtFullRadius(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
-			gotSize := g.AdjList().Size()
+			gotSize := mustSize(t, g)
 			if gotSize < floor {
 				t.Fatalf("Size = %d, below 0.85 * C(n, 2) = %d (n=%d, maxPairs=%d)",
 					gotSize, floor, n, maxPairs)
@@ -216,7 +216,7 @@ func TestRandom_RGG_EdgeCountMonotoneInRadius(t *testing.T) {
 				if err != nil {
 					t.Fatalf("Build at r=%d: %v", r, err)
 				}
-				sizes[i] = g.AdjList().Size()
+				sizes[i] = mustSize(t, g)
 			}
 			t.Logf("dim=%d sizes across radii %v: %v", dim, radii, sizes)
 			for i := 1; i < len(sizes); i++ {
@@ -345,7 +345,7 @@ func TestRandom_RGG_EdgesRespectRadius(t *testing.T) {
 		coords[i*dim] = xf
 		coords[i*dim+1] = yf
 	}
-	edges := uniqueUndirectedPairs(g)
+	edges := uniqueUndirectedPairs(t, g)
 	for i := 0; i < n; i++ {
 		for j := i + 1; j < n; j++ {
 			dx := coords[i*dim] - coords[j*dim]
@@ -371,7 +371,7 @@ func TestRandom_RGG_Golden_N10_R30_D2(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	randomGolden(t, "rgg-n10-r30-d2-seed42.txt", formatAdjacency(g))
+	randomGolden(t, "rgg-n10-r30-d2-seed42.txt", formatAdjacency(t, g))
 }
 
 // TestRandom_RGG_Golden_N5_R50_D3 pins RGG(5, 50, 3, 42) — a
@@ -382,7 +382,7 @@ func TestRandom_RGG_Golden_N5_R50_D3(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	randomGolden(t, "rgg-n5-r50-d3-seed42.txt", formatAdjacency(g))
+	randomGolden(t, "rgg-n5-r50-d3-seed42.txt", formatAdjacency(t, g))
 }
 
 // TestRandom_RGG_PreservesMaxShardCapacity confirms the generator
@@ -437,20 +437,20 @@ func TestRandom_RGG_Properties_RapidSweep(t *testing.T) {
 		if err != nil {
 			t.Fatalf("n=%d r=%d dim=%d: Build: %v", n, radiusPercent, dim, err)
 		}
-		if got := g.AdjList().Order(); got != uint64(n) {
+		if got := mustOrder(t, g); got != uint64(n) {
 			t.Fatalf("Order = %d, want %d", got, n)
 		}
-		if hasSelfLoop(g) {
+		if hasSelfLoop(t, g) {
 			t.Fatal("graph contains a self-loop")
 		}
-		pairs := uniqueUndirectedPairs(g)
-		if uint64(len(pairs)) != g.AdjList().Size() {
+		pairs := uniqueUndirectedPairs(t, g)
+		if uint64(len(pairs)) != mustSize(t, g) {
 			t.Fatalf("uniqueUndirectedPairs = %d, Size = %d (parallel edges detected)",
-				len(pairs), g.AdjList().Size())
+				len(pairs), mustSize(t, g))
 		}
 		maxPairs := uint64(n*(n-1)) / 2
-		if g.AdjList().Size() > maxPairs {
-			t.Fatalf("Size = %d, exceeds C(n, 2) = %d", g.AdjList().Size(), maxPairs)
+		if mustSize(t, g) > maxPairs {
+			t.Fatalf("Size = %d, exceeds C(n, 2) = %d", mustSize(t, g), maxPairs)
 		}
 	})
 }

@@ -95,10 +95,10 @@ func TestSNAP_ParseHandCraftedArchive(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parseSNAPArchive: %v", err)
 	}
-	if got, want := g.AdjList().Order(), uint64(4); got != want {
+	if got, want := mustOrder(t, g), uint64(4); got != want {
 		t.Errorf("Order = %d, want %d", got, want)
 	}
-	if got, want := g.AdjList().Size(), uint64(5); got != want {
+	if got, want := mustSize(t, g), uint64(5); got != want {
 		t.Errorf("Size = %d, want %d", got, want)
 	}
 }

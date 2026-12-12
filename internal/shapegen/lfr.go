@@ -125,7 +125,7 @@ var ErrLFRAssignmentFailed = errors.New("shapegen: LFR node-to-community assignm
 // (Name, Knobs, Build) carry the exact same semantics across families.
 type lfrBase struct {
 	name  string
-	build func(adjlist.Config) (*lpg.Graph[int, int64], error)
+	build func(GraphConstructor[int, int64], adjlist.Config) (*lpg.Graph[int, int64], error)
 	knobs []Knob
 }
 
@@ -138,7 +138,12 @@ func (s lfrBase) Knobs() []Knob { return s.knobs }
 // Build delegates to the per-generator closure after applying the
 // configuration override policy documented at the head of this file.
 func (s lfrBase) Build(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-	return s.build(cfg)
+	return s.build(newLPG[int, int64], cfg)
+}
+
+// buildWith is [lfrBase.Build] on the graph newGraph constructs; see [BuildWith].
+func (s lfrBase) buildWith(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+	return s.build(newGraph, cfg)
 }
 
 // LFR returns a Shape that builds a simplified LFR community
@@ -218,8 +223,11 @@ func LFR(n, gammaPercent, betaPercent, avgDeg, maxDeg, minCom, maxCom, muPercent
 			{Name: "maxCom", Min: 10, Max: 1000, Default: 50},
 			{Name: "mu", Min: 0, Max: 100, Default: 30},
 		},
-		build: func(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-			g := lpg.New[int, int64](cfg)
+		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+			g, err := newGraph(cfg)
+			if err != nil {
+				return nil, err
+			}
 			return g, buildLFR(g, n, gammaPercent, betaPercent, avgDeg, maxDeg, minCom, maxCom, muPercent, seed)
 		},
 	}

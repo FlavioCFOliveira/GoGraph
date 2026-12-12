@@ -82,7 +82,7 @@ import (
 // exact same semantics across families.
 type wattsStrogatzBase struct {
 	name  string
-	build func(adjlist.Config) (*lpg.Graph[int, int64], error)
+	build func(GraphConstructor[int, int64], adjlist.Config) (*lpg.Graph[int, int64], error)
 	knobs []Knob
 }
 
@@ -95,7 +95,12 @@ func (s wattsStrogatzBase) Knobs() []Knob { return s.knobs }
 // Build delegates to the per-generator closure after applying the
 // configuration override policy documented at the head of this file.
 func (s wattsStrogatzBase) Build(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-	return s.build(cfg)
+	return s.build(newLPG[int, int64], cfg)
+}
+
+// buildWith is [wattsStrogatzBase.Build] on the graph newGraph constructs; see [BuildWith].
+func (s wattsStrogatzBase) buildWith(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+	return s.build(newGraph, cfg)
 }
 
 // WattsStrogatz returns a Shape that builds a Watts-Strogatz
@@ -205,8 +210,11 @@ func WattsStrogatz(n, k, betaPercent int, seed uint64) Shape[int, int64] {
 			{Name: "k", Min: 2, Max: 50, Default: 4},
 			{Name: "beta", Min: 0, Max: 100, Default: 10},
 		},
-		build: func(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-			g := lpg.New[int, int64](cfg)
+		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+			g, err := newGraph(cfg)
+			if err != nil {
+				return nil, err
+			}
 			return g, buildWattsStrogatz(g, n, k, betaPercent, seed)
 		},
 	}

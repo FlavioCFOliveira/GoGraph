@@ -24,10 +24,10 @@ func TestSNAP_CitHepPh_Soak(t *testing.T) {
 		t.Fatalf("CitHepPh: %v", err)
 	}
 	ds := SNAPDatasets["cit-HepPh"]
-	if got := g.AdjList().Order(); got != ds.Nodes {
+	if got := mustOrder(t, g); got != ds.Nodes {
 		t.Errorf("Order = %d, want %d (SNAP-published)", got, ds.Nodes)
 	}
-	if got := g.AdjList().Size(); got != ds.Edges {
+	if got := mustSize(t, g); got != ds.Edges {
 		t.Errorf("Size = %d, want %d (SNAP-published)", got, ds.Edges)
 	}
 	// Cache-replay: cache file must exist and the next invocation
@@ -54,10 +54,10 @@ func TestSNAP_WebGoogle_Soak(t *testing.T) {
 		t.Fatalf("WebGoogle: %v", err)
 	}
 	ds := SNAPDatasets["web-Google"]
-	if got := g.AdjList().Order(); got != ds.Nodes {
+	if got := mustOrder(t, g); got != ds.Nodes {
 		t.Errorf("Order = %d, want %d (SNAP-published)", got, ds.Nodes)
 	}
-	if got := g.AdjList().Size(); got != ds.Edges {
+	if got := mustSize(t, g); got != ds.Edges {
 		t.Errorf("Size = %d, want %d (SNAP-published)", got, ds.Edges)
 	}
 }

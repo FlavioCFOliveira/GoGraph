@@ -64,11 +64,11 @@ func randomGolden(t *testing.T, name, got string) {
 // unordered pairs found in g's adjacency. The helper is used to
 // verify the "no parallel edges" invariant: if Size() == m and the
 // set has m members, every edge is a distinct unordered pair.
-func uniqueUndirectedPairs(g *lpg.Graph[int, int64]) map[[2]int]struct{} {
-	adj := g.AdjList()
+func uniqueUndirectedPairs(t fataler, g *lpg.Graph[int, int64]) map[[2]int]struct{} {
+	maxID := len(nodeKeys(t, g, 0))
 	pairs := make(map[[2]int]struct{})
-	for u := 0; u < int(adj.MaxNodeID()); u++ {
-		for v := range adj.Neighbours(u) {
+	for u := 0; u < maxID; u++ {
+		for v := range mustNeighbours(t, g, u) {
 			a, b := u, v
 			if a > b {
 				a, b = b, a
@@ -81,10 +81,10 @@ func uniqueUndirectedPairs(g *lpg.Graph[int, int64]) map[[2]int]struct{} {
 
 // hasSelfLoop reports whether g contains any (v, v) edge. The helper
 // is used to verify the "no self-loops" invariant.
-func hasSelfLoop(g *lpg.Graph[int, int64]) bool {
-	adj := g.AdjList()
-	for u := 0; u < int(adj.MaxNodeID()); u++ {
-		for v := range adj.Neighbours(u) {
+func hasSelfLoop(t fataler, g *lpg.Graph[int, int64]) bool {
+	maxID := len(nodeKeys(t, g, 0))
+	for u := 0; u < maxID; u++ {
+		for v := range mustNeighbours(t, g, u) {
 			if u == v {
 				return true
 			}
@@ -135,7 +135,7 @@ func TestRandom_ErdosRenyiNP_Invariants(t *testing.T) {
 			}
 			assertOrder(t, g, uint64(c.n))
 			maxEdges := uint64(c.n * (c.n - 1) / 2)
-			gotSize := g.AdjList().Size()
+			gotSize := mustSize(t, g)
 			if c.pPercent == 0 && gotSize != 0 {
 				t.Fatalf("pPercent=0: Size = %d, want 0", gotSize)
 			}
@@ -146,10 +146,10 @@ func TestRandom_ErdosRenyiNP_Invariants(t *testing.T) {
 				t.Fatalf("Size = %d, exceeds upper bound %d", gotSize, maxEdges)
 			}
 			// Simple-graph invariants: no self-loops, no parallel edges.
-			if hasSelfLoop(g) {
+			if hasSelfLoop(t, g) {
 				t.Fatal("graph contains a self-loop, violating the simple-graph contract")
 			}
-			pairs := uniqueUndirectedPairs(g)
+			pairs := uniqueUndirectedPairs(t, g)
 			if uint64(len(pairs)) != gotSize {
 				t.Fatalf("uniqueUndirectedPairs = %d, Size = %d (parallel edges detected)", len(pairs), gotSize)
 			}
@@ -197,7 +197,7 @@ func TestRandom_ErdosRenyiNP_Determinism(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build #2: %v", err)
 	}
-	if got, want := formatAdjacency(g1), formatAdjacency(g2); got != want {
+	if got, want := formatAdjacency(t, g1), formatAdjacency(t, g2); got != want {
 		t.Fatalf("Build is not deterministic:\n--- got ---\n%s\n--- want ---\n%s", got, want)
 	}
 }
@@ -240,7 +240,7 @@ func TestRandom_ErdosRenyiNP_ExpectedEdgeCount(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Build at seed=%d: %v", seed, err)
 		}
-		totalEdges += float64(g.AdjList().Size())
+		totalEdges += float64(mustSize(t, g))
 	}
 	sampleMean := totalEdges / float64(samples)
 	if math.Abs(sampleMean-mean) > tolerance {
@@ -256,7 +256,7 @@ func TestRandom_ErdosRenyiNP_Golden(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	randomGolden(t, "erdos-renyi-np-n10-p50-seed42.txt", formatAdjacency(g))
+	randomGolden(t, "erdos-renyi-np-n10-p50-seed42.txt", formatAdjacency(t, g))
 }
 
 // TestRandom_ErdosRenyiNP_ShardFullPropagates exercises the AddEdge
@@ -326,10 +326,10 @@ func TestRandom_ErdosRenyiNM_Invariants(t *testing.T) {
 			assertSize(t, g, uint64(c.m))
 			// AC #3: exactly m unique unordered edges, no parallel
 			// edges, no self-loops.
-			if hasSelfLoop(g) {
+			if hasSelfLoop(t, g) {
 				t.Fatal("graph contains a self-loop, violating the simple-graph contract")
 			}
-			pairs := uniqueUndirectedPairs(g)
+			pairs := uniqueUndirectedPairs(t, g)
 			if len(pairs) != c.m {
 				t.Fatalf("uniqueUndirectedPairs = %d, want exactly %d (parallel edges or missing edges detected)", len(pairs), c.m)
 			}
@@ -412,7 +412,7 @@ func TestRandom_ErdosRenyiNM_Determinism(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build #2: %v", err)
 	}
-	if got, want := formatAdjacency(g1), formatAdjacency(g2); got != want {
+	if got, want := formatAdjacency(t, g1), formatAdjacency(t, g2); got != want {
 		t.Fatalf("Build is not deterministic:\n--- got ---\n%s\n--- want ---\n%s", got, want)
 	}
 }
@@ -424,7 +424,7 @@ func TestRandom_ErdosRenyiNM_Golden(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	randomGolden(t, "erdos-renyi-nm-n10-m20-seed42.txt", formatAdjacency(g))
+	randomGolden(t, "erdos-renyi-nm-n10-m20-seed42.txt", formatAdjacency(t, g))
 }
 
 // TestRandom_ErdosRenyiNM_ShardFullPropagates exercises the AddEdge
@@ -482,7 +482,7 @@ func TestRandom_ErdosRenyiNM_UniformSamplingChiSquared(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Build at seed=%d: %v", seed, err)
 		}
-		set := uniqueUndirectedPairs(g)
+		set := uniqueUndirectedPairs(t, g)
 		if len(set) != 1 {
 			t.Fatalf("seed=%d: produced %d unique pairs, want 1", seed, len(set))
 		}
@@ -629,14 +629,14 @@ func TestRandom_Properties_RapidSweep(t *testing.T) {
 			if err != nil {
 				t.Fatalf("n=%d p=%d: Build: %v", n, pPercent, err)
 			}
-			if got := g.AdjList().Order(); got != uint64(n) {
+			if got := mustOrder(t, g); got != uint64(n) {
 				t.Fatalf("Order = %d, want %d", got, n)
 			}
 			maxSize := uint64(n * (n - 1) / 2)
-			if got := g.AdjList().Size(); got > maxSize {
+			if got := mustSize(t, g); got > maxSize {
 				t.Fatalf("Size = %d, exceeds max %d", got, maxSize)
 			}
-			if hasSelfLoop(g) {
+			if hasSelfLoop(t, g) {
 				t.Fatal("graph contains a self-loop")
 			}
 		})
@@ -653,16 +653,16 @@ func TestRandom_Properties_RapidSweep(t *testing.T) {
 			if err != nil {
 				t.Fatalf("n=%d m=%d: Build: %v", n, m, err)
 			}
-			if got := g.AdjList().Order(); got != uint64(n) {
+			if got := mustOrder(t, g); got != uint64(n) {
 				t.Fatalf("Order = %d, want %d", got, n)
 			}
-			if got := g.AdjList().Size(); got != uint64(m) {
+			if got := mustSize(t, g); got != uint64(m) {
 				t.Fatalf("Size = %d, want %d", got, m)
 			}
-			if hasSelfLoop(g) {
+			if hasSelfLoop(t, g) {
 				t.Fatal("graph contains a self-loop")
 			}
-			if pairs := uniqueUndirectedPairs(g); len(pairs) != m {
+			if pairs := uniqueUndirectedPairs(t, g); len(pairs) != m {
 				t.Fatalf("uniqueUndirectedPairs = %d, want %d", len(pairs), m)
 			}
 		})
@@ -687,14 +687,14 @@ func TestRandom_ErdosRenyiNP_Soak(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	if got := g.AdjList().Order(); got != uint64(n) {
+	if got := mustOrder(t, g); got != uint64(n) {
 		t.Fatalf("Order = %d, want %d", got, n)
 	}
 	maxEdges := uint64(n * (n - 1) / 2)
-	if got := g.AdjList().Size(); got > maxEdges {
+	if got := mustSize(t, g); got > maxEdges {
 		t.Fatalf("Size = %d, exceeds max %d", got, maxEdges)
 	}
-	if hasSelfLoop(g) {
+	if hasSelfLoop(t, g) {
 		t.Fatal("graph contains a self-loop")
 	}
 }
@@ -711,16 +711,16 @@ func TestRandom_ErdosRenyiNM_Soak(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	if got := g.AdjList().Order(); got != uint64(n) {
+	if got := mustOrder(t, g); got != uint64(n) {
 		t.Fatalf("Order = %d, want %d", got, n)
 	}
-	if got := g.AdjList().Size(); got != uint64(m) {
+	if got := mustSize(t, g); got != uint64(m) {
 		t.Fatalf("Size = %d, want %d", got, m)
 	}
-	if hasSelfLoop(g) {
+	if hasSelfLoop(t, g) {
 		t.Fatal("graph contains a self-loop")
 	}
-	if pairs := uniqueUndirectedPairs(g); len(pairs) != m {
+	if pairs := uniqueUndirectedPairs(t, g); len(pairs) != m {
 		t.Fatalf("uniqueUndirectedPairs = %d, want %d (parallel edges detected)", len(pairs), m)
 	}
 }

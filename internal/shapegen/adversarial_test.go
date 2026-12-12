@@ -2,6 +2,7 @@ package shapegen
 
 import (
 	"bytes"
+	"context"
 	"math"
 	"reflect"
 	"testing"
@@ -278,7 +279,9 @@ func TestAdversarial_ApplyNilGraphIsNoOp(t *testing.T) {
 			t.Fatalf("ApplyAdversarialProps(nil, _) panicked: %v", r)
 		}
 	}()
-	ApplyAdversarialProps[int, int64](nil, AllMix())
+	if err := ApplyAdversarialProps[int, int64](context.Background(), nil, nil, AllMix()); err != nil {
+		t.Fatalf("ApplyAdversarialProps(nil): %v", err)
+	}
 }
 
 // TestAdversarial_ApplyIsIdempotent exercises the AC #2 property
@@ -292,10 +295,15 @@ func TestAdversarial_ApplyIsIdempotent(t *testing.T) {
 		n := rapid.IntRange(2, 12).Draw(r, "n")
 		mix := drawMix(r)
 		g1 := buildAdversarialFixture(t, n)
-		ApplyAdversarialProps(g1, mix)
-		snapshotA := snapshotAllProps(g1, n)
-		ApplyAdversarialProps(g1, mix)
-		snapshotB := snapshotAllProps(g1, n)
+		keys := nodeKeys(r, g1, 0)
+		if err := ApplyAdversarialProps(context.Background(), g1, keys, mix); err != nil {
+			r.Fatalf("ApplyAdversarialProps: %v", err)
+		}
+		snapshotA := snapshotAllProps(r, g1, n)
+		if err := ApplyAdversarialProps(context.Background(), g1, keys, mix); err != nil {
+			r.Fatalf("ApplyAdversarialProps: %v", err)
+		}
+		snapshotB := snapshotAllProps(r, g1, n)
 		if !propsEqual(snapshotA, snapshotB) {
 			t.Fatalf("ApplyAdversarialProps not idempotent for n=%d, mix=%+v", n, mix)
 		}
@@ -358,7 +366,9 @@ func TestAdversarial_ApplyStampsExpectedKeys(t *testing.T) {
 	t.Parallel()
 	const n = 4
 	g := buildAdversarialFixture(t, n)
-	ApplyAdversarialProps(g, AllMix())
+	if err := ApplyAdversarialProps(t.Context(), g, nodeKeys(t, g, 0), AllMix()); err != nil {
+		t.Fatalf("ApplyAdversarialProps: %v", err)
+	}
 	wantKeys := []string{AdvKeyInt, AdvKeyFloat, AdvKeyString, AdvKeyBytes, AdvKeyTime, AdvKeyBool}
 	for v := 0; v < n; v++ {
 		for _, k := range wantKeys {
@@ -367,10 +377,9 @@ func TestAdversarial_ApplyStampsExpectedKeys(t *testing.T) {
 			}
 		}
 	}
-	adj := g.AdjList()
 	saw := 0
 	for v := 0; v < n; v++ {
-		for w := range adj.Neighbours(v) {
+		for w := range mustNeighbours(t, g, v) {
 			for _, k := range wantKeys {
 				if _, ok := g.GetEdgeProperty(v, w, k); !ok {
 					t.Errorf("edge (%d,%d) missing %s", v, w, k)
@@ -416,16 +425,15 @@ type propSnapshot struct {
 
 // snapshotAllProps returns a deep copy of every node and edge
 // property bag in g, keyed by (node id) and (src, dst).
-func snapshotAllProps(g *lpg.Graph[int, int64], n int) propSnapshot {
+func snapshotAllProps(t fataler, g *lpg.Graph[int, int64], n int) propSnapshot {
 	out := propSnapshot{
 		nodes: make(map[int]map[string]lpg.PropertyValue, n),
 		edges: make(map[[2]int]map[string]lpg.PropertyValue, n),
 	}
-	adj := g.AdjList()
 	for v := 0; v < n; v++ {
 		bag := g.NodeProperties(v)
 		out.nodes[v] = bag
-		for w := range adj.Neighbours(v) {
+		for w := range mustNeighbours(t, g, v) {
 			out.edges[[2]int{v, w}] = g.EdgeProperties(v, w)
 		}
 	}

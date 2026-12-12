@@ -9,7 +9,6 @@ import (
 
 	"pgregory.net/rapid"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testlayers"
@@ -80,17 +79,7 @@ func assertTreeInvariants(t *testing.T, g *lpg.Graph[int, int64], wantOrder uint
 	// with N nodes and N-1 edges that is connected and acyclic is a
 	// tree; conversely, any tree has N-1 edges and is acyclic. We
 	// check both connectedness and acyclicity in one pass.
-	adj := g.AdjList()
-	mapper := adj.Mapper()
-	maxID := uint64(adj.MaxNodeID())
-	nodes := make([]int, 0, maxID)
-	for id := uint64(0); id < maxID; id++ {
-		v, ok := mapper.Resolve(graph.NodeID(id))
-		if !ok {
-			continue
-		}
-		nodes = append(nodes, v)
-	}
+	nodes := nodeKeys(t, g, 0)
 	if uint64(len(nodes)) != wantOrder {
 		t.Fatalf("mapper Resolve recovered %d nodes, want %d", len(nodes), wantOrder)
 	}
@@ -111,7 +100,7 @@ func assertTreeInvariants(t *testing.T, g *lpg.Graph[int, int64], wantOrder uint
 		return m
 	}
 	for _, u := range nodes {
-		for v := range adj.Neighbours(u) {
+		for v := range mustNeighbours(t, g, u) {
 			ensure(u)[v] = struct{}{}
 			ensure(v)[u] = struct{}{}
 		}
@@ -207,7 +196,7 @@ func TestTrees_BalancedBinary_Golden(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	treesGolden(t, "balanced-binary-d3.txt", formatAdjacency(g))
+	treesGolden(t, "balanced-binary-d3.txt", formatAdjacency(t, g))
 }
 
 // -------------------------------------------------------------------
@@ -282,7 +271,7 @@ func TestTrees_CompleteKAry_Golden(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	treesGolden(t, "complete-kary-k3-d2.txt", formatAdjacency(g))
+	treesGolden(t, "complete-kary-k3-d2.txt", formatAdjacency(t, g))
 }
 
 // -------------------------------------------------------------------
@@ -355,7 +344,7 @@ func TestTrees_PruferTree_Determinism(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build #2: %v", err)
 	}
-	if got, want := formatAdjacency(g1), formatAdjacency(g2); got != want {
+	if got, want := formatAdjacency(t, g1), formatAdjacency(t, g2); got != want {
 		t.Fatalf("adjacency listings differ across builds with same seed")
 	}
 }
@@ -367,7 +356,7 @@ func TestTrees_PruferTree_Golden(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	treesGolden(t, "prufer-n5-seed42.txt", formatAdjacency(g))
+	treesGolden(t, "prufer-n5-seed42.txt", formatAdjacency(t, g))
 }
 
 // TestTrees_PruferTree_ShardFullPropagates exercises the decoder
@@ -432,7 +421,7 @@ func TestTrees_PruferTree_Distribution(t *testing.T) {
 		// min/max canonicalisation recovers the undirected set.
 		seen := make(map[[2]int]bool, n-1)
 		for u := 0; u < n; u++ {
-			for v := range g.AdjList().Neighbours(u) {
+			for v := range mustNeighbours(t, g, u) {
 				a, b := u, v
 				if a > b {
 					a, b = b, a
@@ -516,13 +505,13 @@ func TestTrees_PathDegenerate_DelegatesToClassic(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Path: %v", err)
 			}
-			if got, want := gTree.AdjList().Order(), gClassic.AdjList().Order(); got != want {
+			if got, want := mustOrder(t, gTree), mustOrder(t, gClassic); got != want {
 				t.Fatalf("Order: PathDegenerate=%d, Path=%d", got, want)
 			}
-			if got, want := gTree.AdjList().Size(), gClassic.AdjList().Size(); got != want {
+			if got, want := mustSize(t, gTree), mustSize(t, gClassic); got != want {
 				t.Fatalf("Size: PathDegenerate=%d, Path=%d", got, want)
 			}
-			if got, want := formatAdjacency(gTree), formatAdjacency(gClassic); got != want {
+			if got, want := formatAdjacency(t, gTree), formatAdjacency(t, gClassic); got != want {
 				t.Fatalf("adjacency listings differ:\n--- PathDegenerate ---\n%s\n--- Path ---\n%s", got, want)
 			}
 		})
@@ -536,7 +525,7 @@ func TestTrees_PathDegenerate_Golden(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	treesGolden(t, "path-degenerate-n5.txt", formatAdjacency(g))
+	treesGolden(t, "path-degenerate-n5.txt", formatAdjacency(t, g))
 }
 
 // -------------------------------------------------------------------
@@ -630,7 +619,7 @@ func TestTrees_Caterpillar_OwnsLeafDist(t *testing.T) {
 		t.Fatalf("Build: %v", err)
 	}
 	// Original N was 3 + (1+2+1) = 7.
-	if got := g.AdjList().Order(); got != 7 {
+	if got := mustOrder(t, g); got != 7 {
 		t.Fatalf("Order = %d, want 7 (mutation of leafDist leaked into Build)", got)
 	}
 }
@@ -642,7 +631,7 @@ func TestTrees_Caterpillar_Golden(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	treesGolden(t, "caterpillar-spine3-leaves-1-2-1.txt", formatAdjacency(g))
+	treesGolden(t, "caterpillar-spine3-leaves-1-2-1.txt", formatAdjacency(t, g))
 }
 
 // -------------------------------------------------------------------
@@ -679,7 +668,7 @@ func TestTrees_Spider_Invariants(t *testing.T) {
 			wantN := uint64(1 + c.legs*c.legLen)
 			assertTreeInvariants(t, g, wantN)
 			// Centre node has out-degree == legs (one edge per leg).
-			if got := degreeOut(g, 0); got != c.legs {
+			if got := degreeOut(t, g, 0); got != c.legs {
 				t.Fatalf("centre out-deg = %d, want %d", got, c.legs)
 			}
 		})
@@ -716,7 +705,7 @@ func TestTrees_Spider_Golden(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	treesGolden(t, "spider-legs3-len2.txt", formatAdjacency(g))
+	treesGolden(t, "spider-legs3-len2.txt", formatAdjacency(t, g))
 }
 
 // -------------------------------------------------------------------
@@ -769,10 +758,10 @@ func TestTrees_Lobster_PinnedExample(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	if got, want := g.AdjList().Order(), uint64(7); got != want {
+	if got, want := mustOrder(t, g), uint64(7); got != want {
 		t.Fatalf("Order = %d, want %d", got, want)
 	}
-	if got, want := g.AdjList().Size(), uint64(6); got != want {
+	if got, want := mustSize(t, g), uint64(6); got != want {
 		t.Fatalf("Size = %d, want %d", got, want)
 	}
 }
@@ -815,7 +804,7 @@ func TestTrees_Lobster_OwnsDepths(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	if got := g.AdjList().Order(); got != 7 {
+	if got := mustOrder(t, g); got != 7 {
 		t.Fatalf("Order = %d, want 7 (mutation of depths leaked into Build)", got)
 	}
 }
@@ -827,7 +816,7 @@ func TestTrees_Lobster_Golden(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	treesGolden(t, "lobster-1-2-1.txt", formatAdjacency(g))
+	treesGolden(t, "lobster-1-2-1.txt", formatAdjacency(t, g))
 }
 
 // -------------------------------------------------------------------
@@ -888,10 +877,10 @@ func TestTrees_Properties_RapidSweep(t *testing.T) {
 				t.Fatalf("d=%d: Build: %v", d, err)
 			}
 			wantN := uint64((1 << (d + 1)) - 1)
-			if got := g.AdjList().Order(); got != wantN {
+			if got := mustOrder(t, g); got != wantN {
 				t.Fatalf("d=%d: Order = %d, want %d", d, got, wantN)
 			}
-			if got := g.AdjList().Size(); got != wantN-1 {
+			if got := mustSize(t, g); got != wantN-1 {
 				t.Fatalf("d=%d: Size = %d, want %d", d, got, wantN-1)
 			}
 		})
@@ -907,14 +896,14 @@ func TestTrees_Properties_RapidSweep(t *testing.T) {
 				t.Fatalf("k=%d d=%d: Build: %v", k, d, err)
 			}
 			wantN := uint64(completeKAryOrder(k, d))
-			if got := g.AdjList().Order(); got != wantN {
+			if got := mustOrder(t, g); got != wantN {
 				t.Fatalf("k=%d d=%d: Order = %d, want %d", k, d, got, wantN)
 			}
 			wantSize := uint64(0)
 			if wantN >= 1 {
 				wantSize = wantN - 1
 			}
-			if got := g.AdjList().Size(); got != wantSize {
+			if got := mustSize(t, g); got != wantSize {
 				t.Fatalf("k=%d d=%d: Size = %d, want %d", k, d, got, wantSize)
 			}
 		})
@@ -929,10 +918,10 @@ func TestTrees_Properties_RapidSweep(t *testing.T) {
 			if err != nil {
 				t.Fatalf("n=%d seed=%d: Build: %v", n, seed, err)
 			}
-			if got := g.AdjList().Order(); got != uint64(n) {
+			if got := mustOrder(t, g); got != uint64(n) {
 				t.Fatalf("n=%d: Order = %d, want %d", n, got, n)
 			}
-			if got := g.AdjList().Size(); got != uint64(n-1) {
+			if got := mustSize(t, g); got != uint64(n-1) {
 				t.Fatalf("n=%d: Size = %d, want %d", n, got, n-1)
 			}
 		})
@@ -954,10 +943,10 @@ func TestTrees_Properties_RapidSweep(t *testing.T) {
 			for _, l := range leafDist {
 				total += l
 			}
-			if got := g.AdjList().Order(); got != uint64(total) {
+			if got := mustOrder(t, g); got != uint64(total) {
 				t.Fatalf("Order = %d, want %d", got, total)
 			}
-			if got := g.AdjList().Size(); got != uint64(total-1) {
+			if got := mustSize(t, g); got != uint64(total-1) {
 				t.Fatalf("Size = %d, want %d", got, total-1)
 			}
 		})
@@ -973,10 +962,10 @@ func TestTrees_Properties_RapidSweep(t *testing.T) {
 				t.Fatalf("legs=%d legLen=%d: Build: %v", legs, legLen, err)
 			}
 			wantN := uint64(1 + legs*legLen)
-			if got := g.AdjList().Order(); got != wantN {
+			if got := mustOrder(t, g); got != wantN {
 				t.Fatalf("Order = %d, want %d", got, wantN)
 			}
-			if got := g.AdjList().Size(); got != wantN-1 {
+			if got := mustSize(t, g); got != wantN-1 {
 				t.Fatalf("Size = %d, want %d", got, wantN-1)
 			}
 		})
@@ -998,10 +987,10 @@ func TestTrees_Properties_RapidSweep(t *testing.T) {
 			for _, d := range depths {
 				total += d
 			}
-			if got := g.AdjList().Order(); got != uint64(total) {
+			if got := mustOrder(t, g); got != uint64(total) {
 				t.Fatalf("Order = %d, want %d", got, total)
 			}
-			if got := g.AdjList().Size(); got != uint64(total-1) {
+			if got := mustSize(t, g); got != uint64(total-1) {
 				t.Fatalf("Size = %d, want %d", got, total-1)
 			}
 		})
@@ -1028,10 +1017,10 @@ func TestTrees_BalancedBinary_Soak(t *testing.T) {
 		t.Fatalf("Build: %v", err)
 	}
 	wantN := uint64((1 << (d + 1)) - 1)
-	if got := g.AdjList().Order(); got != wantN {
+	if got := mustOrder(t, g); got != wantN {
 		t.Fatalf("Order = %d, want %d", got, wantN)
 	}
-	if got := g.AdjList().Size(); got != wantN-1 {
+	if got := mustSize(t, g); got != wantN-1 {
 		t.Fatalf("Size = %d, want %d", got, wantN-1)
 	}
 }
@@ -1049,10 +1038,10 @@ func TestTrees_PruferTree_Soak(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	if got := g.AdjList().Order(); got != uint64(n) {
+	if got := mustOrder(t, g); got != uint64(n) {
 		t.Fatalf("Order = %d, want %d", got, n)
 	}
-	if got := g.AdjList().Size(); got != uint64(n-1) {
+	if got := mustSize(t, g); got != uint64(n-1) {
 		t.Fatalf("Size = %d, want %d", got, n-1)
 	}
 }
@@ -1068,10 +1057,10 @@ func TestTrees_PathDegenerate_Soak(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	if got := g.AdjList().Order(); got != uint64(n) {
+	if got := mustOrder(t, g); got != uint64(n) {
 		t.Fatalf("Order = %d, want %d", got, n)
 	}
-	if got := g.AdjList().Size(); got != uint64(n-1) {
+	if got := mustSize(t, g); got != uint64(n-1) {
 		t.Fatalf("Size = %d, want %d", got, n-1)
 	}
 }

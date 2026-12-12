@@ -72,7 +72,7 @@ var ErrEdgeCountTooHigh = errors.New("shapegen: edge count exceeds C(n, 2)")
 // families.
 type erdosRenyiBase struct {
 	name  string
-	build func(adjlist.Config) (*lpg.Graph[int, int64], error)
+	build func(GraphConstructor[int, int64], adjlist.Config) (*lpg.Graph[int, int64], error)
 	knobs []Knob
 }
 
@@ -85,7 +85,12 @@ func (s erdosRenyiBase) Knobs() []Knob { return s.knobs }
 // Build delegates to the per-generator closure after applying the
 // configuration override policy documented at the head of this file.
 func (s erdosRenyiBase) Build(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-	return s.build(cfg)
+	return s.build(newLPG[int, int64], cfg)
+}
+
+// buildWith is [erdosRenyiBase.Build] on the graph newGraph constructs; see [BuildWith].
+func (s erdosRenyiBase) buildWith(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+	return s.build(newGraph, cfg)
 }
 
 // ErdosRenyiNP returns a Shape that builds an Erdős-Rényi G(n, p)
@@ -142,8 +147,11 @@ func ErdosRenyiNP(n int, pPercent int, seed uint64) Shape[int, int64] {
 			{Name: "n", Min: 0, Max: 1000, Default: 50},
 			{Name: "p", Min: 0, Max: 100, Default: 10},
 		},
-		build: func(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-			g := lpg.New[int, int64](cfg)
+		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+			g, err := newGraph(cfg)
+			if err != nil {
+				return nil, err
+			}
 			return g, buildErdosRenyiNP(g, n, pPercent, seed)
 		},
 	}
@@ -236,12 +244,15 @@ func ErdosRenyiNM(n, m int, seed uint64) Shape[int, int64] {
 			{Name: "n", Min: 0, Max: 1000, Default: 50},
 			{Name: "m", Min: 0, Max: 499_500, Default: 50},
 		},
-		build: func(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
 			maxEdges := n * (n - 1) / 2
 			if m > maxEdges {
 				return nil, fmt.Errorf("%w: requested m=%d, C(n=%d, 2)=%d", ErrEdgeCountTooHigh, m, n, maxEdges)
 			}
-			g := lpg.New[int, int64](cfg)
+			g, err := newGraph(cfg)
+			if err != nil {
+				return nil, err
+			}
 			return g, buildErdosRenyiNM(g, n, m, seed)
 		},
 	}

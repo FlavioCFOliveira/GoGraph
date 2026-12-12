@@ -127,7 +127,7 @@ const randomRegularRetryBudget = 100
 // (Name, Knobs, Build) carry the exact same semantics across families.
 type configModelBase struct {
 	name  string
-	build func(adjlist.Config) (*lpg.Graph[int, int64], error)
+	build func(GraphConstructor[int, int64], adjlist.Config) (*lpg.Graph[int, int64], error)
 	knobs []Knob
 }
 
@@ -140,7 +140,12 @@ func (s configModelBase) Knobs() []Knob { return s.knobs }
 // Build delegates to the per-generator closure after applying the
 // configuration override policy documented at the head of this file.
 func (s configModelBase) Build(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-	return s.build(cfg)
+	return s.build(newLPG[int, int64], cfg)
+}
+
+// buildWith is [configModelBase.Build] on the graph newGraph constructs; see [BuildWith].
+func (s configModelBase) buildWith(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+	return s.build(newGraph, cfg)
 }
 
 // RandomRegular returns a Shape that builds a uniformly-random
@@ -222,8 +227,11 @@ func RandomRegular(n, d int, seed uint64) Shape[int, int64] {
 			{Name: "n", Min: 1, Max: 1000, Default: 20},
 			{Name: "d", Min: 0, Max: 50, Default: 3},
 		},
-		build: func(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-			g := lpg.New[int, int64](cfg)
+		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+			g, err := newGraph(cfg)
+			if err != nil {
+				return nil, err
+			}
 			return g, buildRandomRegular(g, n, d, seed)
 		},
 	}
@@ -433,8 +441,11 @@ func ConfigurationModel(degSeq []int, allowMulti bool, seed uint64) Shape[int, i
 	copy(owned, degSeq)
 	return configModelBase{
 		name: "random.configuration",
-		build: func(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-			g := lpg.New[int, int64](cfg)
+		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+			g, err := newGraph(cfg)
+			if err != nil {
+				return nil, err
+			}
 			return g, buildConfigurationModel(g, owned, allowMulti, seed)
 		},
 	}

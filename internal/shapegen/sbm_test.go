@@ -94,13 +94,13 @@ func TestRandom_SBM_Invariants(t *testing.T) {
 				total += sz
 			}
 			assertOrder(t, g, uint64(total))
-			if hasSelfLoop(g) {
+			if hasSelfLoop(t, g) {
 				t.Fatal("graph contains a self-loop, violating the simple-graph contract")
 			}
-			pairs := uniqueUndirectedPairs(g)
-			if uint64(len(pairs)) != g.AdjList().Size() {
+			pairs := uniqueUndirectedPairs(t, g)
+			if uint64(len(pairs)) != mustSize(t, g) {
 				t.Fatalf("uniqueUndirectedPairs = %d, Size = %d (parallel edges detected)",
-					len(pairs), g.AdjList().Size())
+					len(pairs), mustSize(t, g))
 			}
 			// Every node carries its zero-based block index as a
 			// "block_id" Int64Value property.
@@ -210,7 +210,7 @@ func TestRandom_SBM_Determinism(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build #2: %v", err)
 	}
-	if got, want := formatAdjacency(g1), formatAdjacency(g2); got != want {
+	if got, want := formatAdjacency(t, g1), formatAdjacency(t, g2); got != want {
 		t.Fatalf("Build is not deterministic:\n--- got ---\n%s\n--- want ---\n%s", got, want)
 	}
 }
@@ -233,7 +233,7 @@ func TestRandom_SBM_DefensiveCopy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	if got := g.AdjList().Order(); got != 4 {
+	if got := mustOrder(t, g); got != 4 {
 		t.Fatalf("Order = %d, want 4 (caller mutation must not leak)", got)
 	}
 }
@@ -279,7 +279,7 @@ func TestRandom_SBM_Golden_Blocks33Pin50Pout5(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	randomGolden(t, "sbm-blocks-3-3-pin-50-pout-5-seed42.txt", formatAdjacency(g))
+	randomGolden(t, "sbm-blocks-3-3-pin-50-pout-5-seed42.txt", formatAdjacency(t, g))
 }
 
 // TestRandom_SBM_PreservesMaxShardCapacity confirms the generator
@@ -355,20 +355,20 @@ func TestRandom_SBM_Properties_RapidSweep(t *testing.T) {
 		for _, sz := range blockSizes {
 			total += sz
 		}
-		if got := g.AdjList().Order(); got != uint64(total) {
+		if got := mustOrder(t, g); got != uint64(total) {
 			t.Fatalf("Order = %d, want %d", got, total)
 		}
-		if hasSelfLoop(g) {
+		if hasSelfLoop(t, g) {
 			t.Fatal("graph contains a self-loop")
 		}
-		pairs := uniqueUndirectedPairs(g)
-		if uint64(len(pairs)) != g.AdjList().Size() {
+		pairs := uniqueUndirectedPairs(t, g)
+		if uint64(len(pairs)) != mustSize(t, g) {
 			t.Fatalf("uniqueUndirectedPairs = %d, Size = %d (parallel edges detected)",
-				len(pairs), g.AdjList().Size())
+				len(pairs), mustSize(t, g))
 		}
 		maxPairs := uint64(total*(total-1)) / 2
-		if g.AdjList().Size() > maxPairs {
-			t.Fatalf("Size = %d, exceeds C(n, 2) = %d", g.AdjList().Size(), maxPairs)
+		if mustSize(t, g) > maxPairs {
+			t.Fatalf("Size = %d, exceeds C(n, 2) = %d", mustSize(t, g), maxPairs)
 		}
 		// Every node carries a "block_id" Int64Value in [0, k).
 		offsets, _ := sbmBlockOffsets(blockSizes)
@@ -434,13 +434,13 @@ func TestRandom_PlantedPartition_Invariants(t *testing.T) {
 				t.Fatalf("Build: %v", err)
 			}
 			assertOrder(t, g, uint64(c.k*c.blockSize))
-			if hasSelfLoop(g) {
+			if hasSelfLoop(t, g) {
 				t.Fatal("graph contains a self-loop")
 			}
-			pairs := uniqueUndirectedPairs(g)
-			if uint64(len(pairs)) != g.AdjList().Size() {
+			pairs := uniqueUndirectedPairs(t, g)
+			if uint64(len(pairs)) != mustSize(t, g) {
 				t.Fatalf("uniqueUndirectedPairs = %d, Size = %d (parallel edges detected)",
-					len(pairs), g.AdjList().Size())
+					len(pairs), mustSize(t, g))
 			}
 			// Every node carries a block_id in [0, k).
 			for b := 0; b < c.k; b++ {
@@ -508,7 +508,7 @@ func TestRandom_PlantedPartition_Determinism(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build #2: %v", err)
 	}
-	if got, want := formatAdjacency(g1), formatAdjacency(g2); got != want {
+	if got, want := formatAdjacency(t, g1), formatAdjacency(t, g2); got != want {
 		t.Fatalf("Build is not deterministic:\n--- got ---\n%s\n--- want ---\n%s", got, want)
 	}
 }
@@ -537,7 +537,7 @@ func TestRandom_PlantedPartition_MatchesSBM(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SBM Build: %v", err)
 	}
-	if got, want := formatAdjacency(gPP), formatAdjacency(gSBM); got != want {
+	if got, want := formatAdjacency(t, gPP), formatAdjacency(t, gSBM); got != want {
 		t.Fatalf("PlantedPartition deviates from equivalent SBM:\n--- planted-partition ---\n%s\n--- sbm ---\n%s", got, want)
 	}
 }
@@ -551,7 +551,7 @@ func TestRandom_PlantedPartition_Golden_K3Bs4Pin50Pout5(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	randomGolden(t, "planted-k3-bs4-pin-50-pout-5-seed42.txt", formatAdjacency(g))
+	randomGolden(t, "planted-k3-bs4-pin-50-pout-5-seed42.txt", formatAdjacency(t, g))
 }
 
 // TestRandom_PlantedPartition_PreservesMaxShardCapacity confirms the
@@ -621,7 +621,7 @@ func TestRandom_SBM_BlockEdgeSums_Soak(t *testing.T) {
 		if err != nil {
 			t.Fatalf("seed=%d: Build: %v", s, err)
 		}
-		intra0, intra1, inter := countSBMBlockEdges(g, blockSizes)
+		intra0, intra1, inter := countSBMBlockEdges(t, g, blockSizes)
 		sumIntra0 += intra0
 		sumIntra1 += intra1
 		sumInter += inter
@@ -707,7 +707,7 @@ func TestRandom_PlantedPartition_Recoverability_Soak(t *testing.T) {
 		if err != nil {
 			t.Fatalf("seed=%d: Build: %v", s, err)
 		}
-		intra, inter := countPlantedPartitionBlockEdges(g, blockSizes)
+		intra, inter := countPlantedPartitionBlockEdges(t, g, blockSizes)
 		for _, got := range intra {
 			sumIntraTotal += float64(got)
 		}
@@ -763,10 +763,10 @@ func bernoulliMeanSigma(m int, p float64) (mean, sigma float64) {
 // and inter-block (between blocks 0 and 1). The helper assumes
 // blockSizes has exactly two entries and is used by the soak-layer
 // two-block test.
-func countSBMBlockEdges(g *lpg.Graph[int, int64], blockSizes []int) (intra0, intra1, inter int) {
+func countSBMBlockEdges(t fataler, g *lpg.Graph[int, int64], blockSizes []int) (intra0, intra1, inter int) {
 	offsets, total := sbmBlockOffsets(blockSizes)
 	blocks := sbmNodeBlocks(blockSizes, offsets, total)
-	pairs := uniqueUndirectedPairs(g)
+	pairs := uniqueUndirectedPairs(t, g)
 	for p := range pairs {
 		bu, bv := blocks[p[0]], blocks[p[1]]
 		switch {
@@ -786,12 +786,12 @@ func countSBMBlockEdges(g *lpg.Graph[int, int64], blockSizes []int) (intra0, int
 // the count of edges with both endpoints in block b; inter[(b1, b2)]
 // (with b1 < b2) is the count of edges with one endpoint in each of
 // b1 and b2. The helper is used by the soak-layer recoverability test.
-func countPlantedPartitionBlockEdges(g *lpg.Graph[int, int64], blockSizes []int) (intra map[int]int, inter map[[2]int]int) {
+func countPlantedPartitionBlockEdges(t fataler, g *lpg.Graph[int, int64], blockSizes []int) (intra map[int]int, inter map[[2]int]int) {
 	offsets, total := sbmBlockOffsets(blockSizes)
 	blocks := sbmNodeBlocks(blockSizes, offsets, total)
 	intra = make(map[int]int, len(blockSizes))
 	inter = make(map[[2]int]int)
-	pairs := uniqueUndirectedPairs(g)
+	pairs := uniqueUndirectedPairs(t, g)
 	for p := range pairs {
 		bu, bv := blocks[p[0]], blocks[p[1]]
 		if bu == bv {

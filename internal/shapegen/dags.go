@@ -74,7 +74,7 @@ import (
 // carry the exact same semantics across families.
 type dagsBase struct {
 	name  string
-	build func(adjlist.Config) (*lpg.Graph[int, int64], error)
+	build func(GraphConstructor[int, int64], adjlist.Config) (*lpg.Graph[int, int64], error)
 	knobs []Knob
 }
 
@@ -87,7 +87,12 @@ func (s dagsBase) Knobs() []Knob { return s.knobs }
 // Build delegates to the per-generator closure after applying the
 // configuration override policy documented at the head of this file.
 func (s dagsBase) Build(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-	return s.build(cfg)
+	return s.build(newLPG[int, int64], cfg)
+}
+
+// buildWith is [dagsBase.Build] on the graph newGraph constructs; see [BuildWith].
+func (s dagsBase) buildWith(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+	return s.build(newGraph, cfg)
 }
 
 // TransitiveTournament returns a Shape that builds the transitive
@@ -122,8 +127,11 @@ func TransitiveTournament(n int) Shape[int, int64] {
 	return dagsBase{
 		name:  "dags.transitive-tournament",
 		knobs: []Knob{{Name: "n", Min: 0, Max: 200, Default: 5}},
-		build: func(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-			g := lpg.New[int, int64](cfg)
+		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+			g, err := newGraph(cfg)
+			if err != nil {
+				return nil, err
+			}
 			return g, buildTransitiveTournament(g, n)
 		},
 	}
@@ -192,8 +200,11 @@ func Diamond(k int) Shape[int, int64] {
 	return dagsBase{
 		name:  "dags.diamond",
 		knobs: []Knob{{Name: "k", Min: 0, Max: 1000, Default: 3}},
-		build: func(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-			g := lpg.New[int, int64](cfg)
+		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+			g, err := newGraph(cfg)
+			if err != nil {
+				return nil, err
+			}
 			return g, buildDiamond(g, k)
 		},
 	}
@@ -317,8 +328,11 @@ func Layered(L, w, density int, seed uint64) Shape[int, int64] {
 			{Name: "w", Min: 1, Max: 100, Default: 3},
 			{Name: "density", Min: 0, Max: 100, Default: 50},
 		},
-		build: func(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-			g := lpg.New[int, int64](cfg)
+		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+			g, err := newGraph(cfg)
+			if err != nil {
+				return nil, err
+			}
 			return g, buildLayered(g, L, w, density, seed)
 		},
 	}
@@ -434,8 +448,11 @@ var lengauerTarjanLabels = [...]string{
 func LengauerTarjanExample() Shape[int, int64] {
 	return dagsBase{
 		name: "dags.lengauer-tarjan",
-		build: func(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-			g := lpg.New[int, int64](cfg)
+		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+			g, err := newGraph(cfg)
+			if err != nil {
+				return nil, err
+			}
 			return g, buildLengauerTarjan(g)
 		},
 	}
@@ -517,8 +534,11 @@ func BuildDepDAG(depth, fanIn, fanOut int, seed uint64) Shape[int, int64] {
 			{Name: "fanIn", Min: 1, Max: 10, Default: 2},
 			{Name: "fanOut", Min: 1, Max: 10, Default: 2},
 		},
-		build: func(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-			g := lpg.New[int, int64](cfg)
+		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+			g, err := newGraph(cfg)
+			if err != nil {
+				return nil, err
+			}
 			return g, buildDepDAG(g, depth, fanIn, fanOut, seed)
 		},
 	}
@@ -643,8 +663,11 @@ func NegativeWeightAcyclic(n, signMix int, seed uint64) Shape[int, int64] {
 			{Name: "n", Min: 0, Max: 100, Default: 5},
 			{Name: "signMix", Min: 0, Max: 100, Default: 50},
 		},
-		build: func(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-			g := lpg.New[int, int64](cfg)
+		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+			g, err := newGraph(cfg)
+			if err != nil {
+				return nil, err
+			}
 			return g, buildNegativeWeightAcyclic(g, n, signMix, seed)
 		},
 	}

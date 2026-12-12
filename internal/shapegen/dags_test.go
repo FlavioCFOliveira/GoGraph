@@ -9,7 +9,6 @@ import (
 
 	"pgregory.net/rapid"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testlayers"
@@ -71,29 +70,42 @@ func dagsGolden(t *testing.T, name, got string) {
 // slices). The trees/specials test files use a symmetric closure
 // over the adjacency; this family preserves direction because the
 // AC checks require directedness explicitly.
-func dagNodesAndOutAdj(g *lpg.Graph[int, int64]) (nodes []int, outAdj map[int][]int) {
-	adj := g.AdjList()
-	mapper := adj.Mapper()
-	maxID := uint64(adj.MaxNodeID())
-	nodes = make([]int, 0, maxID)
-	for id := uint64(0); id < maxID; id++ {
-		v, ok := mapper.Resolve(graph.NodeID(id))
-		if !ok {
-			continue
-		}
-		nodes = append(nodes, v)
-	}
+func dagNodesAndOutAdj(t fataler, g *lpg.Graph[int, int64]) (nodes []int, outAdj map[int][]int) {
+	t.Helper()
+	nodes = nodeKeys(t, g, dagFirstKey(t, g))
 	sortInts(nodes)
 	outAdj = make(map[int][]int, len(nodes))
 	for _, u := range nodes {
 		var nbrs []int
-		for v := range adj.Neighbours(u) {
+		for v := range mustNeighbours(t, g, u) {
 			nbrs = append(nbrs, v)
 		}
 		sortInts(nbrs)
 		outAdj[u] = nbrs
 	}
 	return nodes, outAdj
+}
+
+// dagFirstKey returns the first canonical key of a DAG-family graph: 1 for
+// [LengauerTarjanExample], whose keys are 1..Order, and 0 for every other
+// generator. Key Order is a node only in the 1-based layout, and there it is
+// an edge endpoint (the fixture has no isolated node), so a graph whose key
+// Order has an out- or in-edge is 1-based; [nodeKeys] then verifies the range.
+func dagFirstKey(t fataler, g *lpg.Graph[int, int64]) int {
+	t.Helper()
+	order := int(mustOrder(t, g))
+	if order == 0 {
+		return 0
+	}
+	for range mustNeighbours(t, g, order) {
+		return 1
+	}
+	for u := 1; u < order; u++ {
+		if mustHasEdge(t, g, u, order) {
+			return 1
+		}
+	}
+	return 0
 }
 
 // kahnTopoOrder runs Kahn's algorithm on g and returns a topological
@@ -105,8 +117,8 @@ func dagNodesAndOutAdj(g *lpg.Graph[int, int64]) (nodes []int, outAdj map[int][]
 //
 // The algorithm runs in O(V + E) time and space, using only
 // allocations bounded by the graph itself.
-func kahnTopoOrder(g *lpg.Graph[int, int64]) []int {
-	nodes, outAdj := dagNodesAndOutAdj(g)
+func kahnTopoOrder(t fataler, g *lpg.Graph[int, int64]) []int {
+	nodes, outAdj := dagNodesAndOutAdj(t, g)
 	if len(nodes) == 0 {
 		return []int{}
 	}
@@ -161,8 +173,8 @@ func kahnTopoOrder(g *lpg.Graph[int, int64]) []int {
 // layer ceilings (e.g. TransitiveTournament(200) has 200 nodes and
 // 19_900 edges, well inside any stack-safe budget, but the iterative
 // form keeps the helper allocation-bounded regardless).
-func tarjanSCCs(g *lpg.Graph[int, int64]) [][]int {
-	nodes, outAdj := dagNodesAndOutAdj(g)
+func tarjanSCCs(t fataler, g *lpg.Graph[int, int64]) [][]int {
+	nodes, outAdj := dagNodesAndOutAdj(t, g)
 	state := newTarjanState(len(nodes))
 	for _, v := range nodes {
 		if _, seen := state.index[v]; !seen {
@@ -282,15 +294,15 @@ func (ts *tarjanState) emitComponent(root int) {
 // flowgraph, not a DAG.
 func assertAcyclicAndSingletonSCCs(t *testing.T, g *lpg.Graph[int, int64]) {
 	t.Helper()
-	order := kahnTopoOrder(g)
+	order := kahnTopoOrder(t, g)
 	if order == nil {
 		t.Fatal("kahnTopoOrder returned nil — graph contains a cycle (AC #1 violation)")
 	}
-	if want := int(g.AdjList().Order()); len(order) != want {
+	if want := int(mustOrder(t, g)); len(order) != want {
 		t.Fatalf("kahnTopoOrder produced %d nodes, want %d", len(order), want)
 	}
-	sccs := tarjanSCCs(g)
-	if want := int(g.AdjList().Order()); len(sccs) != want {
+	sccs := tarjanSCCs(t, g)
+	if want := int(mustOrder(t, g)); len(sccs) != want {
 		t.Fatalf("tarjanSCCs returned %d components, want %d singletons (AC #2 violation)", len(sccs), want)
 	}
 	for i, comp := range sccs {
@@ -357,7 +369,7 @@ func TestDAGs_TransitiveTournament_Golden(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	dagsGolden(t, "transitive-tournament-n5.txt", formatAdjacency(g))
+	dagsGolden(t, "transitive-tournament-n5.txt", formatAdjacency(t, g))
 }
 
 // -------------------------------------------------------------------
@@ -395,7 +407,7 @@ func TestDAGs_Diamond_Invariants(t *testing.T) {
 			assertAcyclicAndSingletonSCCs(t, g)
 			if k >= 1 {
 				// AC #3: exactly 2 paths from source (0) to sink (2k+1).
-				count := countPaths(g, 0, 2*k+1)
+				count := countPaths(t, g, 0, 2*k+1)
 				if count != 2 {
 					t.Fatalf("Diamond(%d) source->sink path count = %d, want 2", k, count)
 				}
@@ -409,13 +421,13 @@ func TestDAGs_Diamond_Invariants(t *testing.T) {
 // topological order: paths(src) = 1, paths(v) = sum over predecessors
 // u of paths(u). Only used on small DAGs (Diamond at k <= 6) so the
 // O(V + E) cost is trivial.
-func countPaths(g *lpg.Graph[int, int64], src, dst int) int {
-	order := kahnTopoOrder(g)
+func countPaths(t fataler, g *lpg.Graph[int, int64], src, dst int) int {
+	order := kahnTopoOrder(t, g)
 	if order == nil {
 		return 0
 	}
 	// Build a predecessor map for each node.
-	_, outAdj := dagNodesAndOutAdj(g)
+	_, outAdj := dagNodesAndOutAdj(t, g)
 	pred := make(map[int][]int, len(order))
 	for u, nbrs := range outAdj {
 		for _, v := range nbrs {
@@ -462,7 +474,7 @@ func TestDAGs_Diamond_Golden(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	dagsGolden(t, "diamond-k3.txt", formatAdjacency(g))
+	dagsGolden(t, "diamond-k3.txt", formatAdjacency(t, g))
 }
 
 // -------------------------------------------------------------------
@@ -505,7 +517,7 @@ func TestDAGs_Layered_Invariants(t *testing.T) {
 				t.Fatalf("Build: %v", err)
 			}
 			assertOrder(t, g, uint64(c.L*c.w))
-			gotSize := g.AdjList().Size()
+			gotSize := mustSize(t, g)
 			if c.density == 0 && gotSize != 0 {
 				t.Fatalf("density=0: Size = %d, want 0", gotSize)
 			}
@@ -562,7 +574,7 @@ func TestDAGs_Layered_Determinism(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build #2: %v", err)
 	}
-	if got, want := formatAdjacency(g1), formatAdjacency(g2); got != want {
+	if got, want := formatAdjacency(t, g1), formatAdjacency(t, g2); got != want {
 		t.Fatalf("Build is not deterministic:\n--- got ---\n%s\n--- want ---\n%s", got, want)
 	}
 }
@@ -574,7 +586,7 @@ func TestDAGs_Layered_Golden(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	dagsGolden(t, "layered-L3-w3-d50-seed42.txt", formatAdjacency(g))
+	dagsGolden(t, "layered-L3-w3-d50-seed42.txt", formatAdjacency(t, g))
 }
 
 // -------------------------------------------------------------------
@@ -628,10 +640,10 @@ func TestDAGs_LengauerTarjanExample_IsCyclic(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	if order := kahnTopoOrder(g); order != nil {
+	if order := kahnTopoOrder(t, g); order != nil {
 		t.Fatalf("L-T fixture topologically sorted to %v but should be cyclic", order)
 	}
-	sccs := tarjanSCCs(g)
+	sccs := tarjanSCCs(t, g)
 	largest := 0
 	for _, c := range sccs {
 		if len(c) > largest {
@@ -663,7 +675,7 @@ func TestDAGs_LengauerTarjanExample_DominatorTree(t *testing.T) {
 		t.Fatalf("Build: %v", err)
 	}
 	const root = 1 // R
-	idom := computeIDom(g, root)
+	idom := computeIDom(t, g, root)
 	want := map[int]int{
 		2:  1, // A -> R
 		3:  1, // B -> R
@@ -711,8 +723,8 @@ func TestDAGs_LengauerTarjanExample_DominatorTree(t *testing.T) {
 // The implementation uses node user-keys directly; nodes are keyed
 // by int throughout. The cost is O((V + E) * d) where d is the
 // dominator-tree depth, well inside the L-T fixture's budget.
-func computeIDom(g *lpg.Graph[int, int64], root int) map[int]int {
-	_, outAdj := dagNodesAndOutAdj(g)
+func computeIDom(t fataler, g *lpg.Graph[int, int64], root int) map[int]int {
+	_, outAdj := dagNodesAndOutAdj(t, g)
 	// Build reverse-postorder over the nodes reachable from root.
 	post := reversePostorder(root, outAdj)
 	// Position map: rpo[v] = index of v in post (smaller is earlier
@@ -851,7 +863,7 @@ func TestDAGs_LengauerTarjanExample_Golden(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	dagsGolden(t, "lengauer-tarjan.txt", formatAdjacency(g))
+	dagsGolden(t, "lengauer-tarjan.txt", formatAdjacencyFrom(t, g, 1))
 }
 
 // -------------------------------------------------------------------
@@ -892,7 +904,7 @@ func TestDAGs_BuildDepDAG_Invariants(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
-			if got := g.AdjList().Order(); got < 1 {
+			if got := mustOrder(t, g); got < 1 {
 				t.Fatalf("Order = %d, want >= 1 (root always present)", got)
 			}
 			assertAcyclicAndSingletonSCCs(t, g)
@@ -942,7 +954,7 @@ func TestDAGs_BuildDepDAG_Determinism(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build #2: %v", err)
 	}
-	if got, want := formatAdjacency(g1), formatAdjacency(g2); got != want {
+	if got, want := formatAdjacency(t, g1), formatAdjacency(t, g2); got != want {
 		t.Fatalf("Build is not deterministic:\n--- got ---\n%s\n--- want ---\n%s", got, want)
 	}
 }
@@ -966,7 +978,7 @@ func TestDAGs_BuildDepDAG_Golden(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	dagsGolden(t, "build-dep-d3-fi2-fo2-seed42.txt", formatAdjacency(g))
+	dagsGolden(t, "build-dep-d3-fi2-fo2-seed42.txt", formatAdjacency(t, g))
 }
 
 // TestDAGs_BuildDepDAG_WidthCapEngages exercises the width cap
@@ -985,7 +997,7 @@ func TestDAGs_BuildDepDAG_WidthCapEngages(t *testing.T) {
 		t.Fatalf("Build: %v", err)
 	}
 	// Walk the topological order layer by layer using BFS distances.
-	_, outAdj := dagNodesAndOutAdj(g)
+	_, outAdj := dagNodesAndOutAdj(t, g)
 	dist := map[int]int{0: 0}
 	queue := []int{0}
 	for len(queue) > 0 {
@@ -1051,9 +1063,8 @@ func TestDAGs_NegativeWeightAcyclic_Invariants(t *testing.T) {
 			assertSize(t, g, uint64(c.n*(c.n-1)/2))
 			assertAcyclicAndSingletonSCCs(t, g)
 			// Verify every edge weight is in [-1000, -1] or [1, 1000].
-			adj := g.AdjList()
 			for u := 0; u < c.n; u++ {
-				for v, w := range adj.Neighbours(u) {
+				for v, w := range mustNeighbours(t, g, u) {
 					if w == 0 {
 						t.Fatalf("edge (%d,%d) has weight 0; the catalogue contract excludes 0", u, v)
 					}
@@ -1113,7 +1124,7 @@ func TestDAGs_NegativeWeightAcyclic_Determinism(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build #2: %v", err)
 	}
-	if got, want := formatAdjacency(g1), formatAdjacency(g2); got != want {
+	if got, want := formatAdjacency(t, g1), formatAdjacency(t, g2); got != want {
 		t.Fatalf("Build is not deterministic:\n--- got ---\n%s\n--- want ---\n%s", got, want)
 	}
 }
@@ -1126,7 +1137,7 @@ func TestDAGs_NegativeWeightAcyclic_Golden(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	dagsGolden(t, "negative-weight-n5-mix50-seed42.txt", formatAdjacency(g))
+	dagsGolden(t, "negative-weight-n5-mix50-seed42.txt", formatAdjacency(t, g))
 }
 
 // -------------------------------------------------------------------
@@ -1252,10 +1263,10 @@ func TestDAGs_Properties_RapidSweep(t *testing.T) {
 			if err != nil {
 				t.Fatalf("n=%d: Build: %v", n, err)
 			}
-			if got := g.AdjList().Order(); got != uint64(n) {
+			if got := mustOrder(t, g); got != uint64(n) {
 				t.Fatalf("n=%d: Order = %d, want %d", n, got, n)
 			}
-			if got := g.AdjList().Size(); got != uint64(n*(n-1)/2) {
+			if got := mustSize(t, g); got != uint64(n*(n-1)/2) {
 				t.Fatalf("n=%d: Size = %d, want %d", n, got, n*(n-1)/2)
 			}
 		})
@@ -1270,21 +1281,21 @@ func TestDAGs_Properties_RapidSweep(t *testing.T) {
 				t.Fatalf("k=%d: Build: %v", k, err)
 			}
 			if k == 0 {
-				if got := g.AdjList().Order(); got != 2 {
+				if got := mustOrder(t, g); got != 2 {
 					t.Fatalf("k=0: Order = %d, want 2", got)
 				}
-				if got := g.AdjList().Size(); got != 1 {
+				if got := mustSize(t, g); got != 1 {
 					t.Fatalf("k=0: Size = %d, want 1", got)
 				}
 				return
 			}
-			if got := g.AdjList().Order(); got != uint64(2*k+2) {
+			if got := mustOrder(t, g); got != uint64(2*k+2) {
 				t.Fatalf("k=%d: Order = %d, want %d", k, got, 2*k+2)
 			}
-			if got := g.AdjList().Size(); got != uint64(2*(k+1)) {
+			if got := mustSize(t, g); got != uint64(2*(k+1)) {
 				t.Fatalf("k=%d: Size = %d, want %d", k, got, 2*(k+1))
 			}
-			if got := countPaths(g, 0, 2*k+1); got != 2 {
+			if got := countPaths(t, g, 0, 2*k+1); got != 2 {
 				t.Fatalf("k=%d: path count = %d, want 2", k, got)
 			}
 		})
@@ -1301,11 +1312,11 @@ func TestDAGs_Properties_RapidSweep(t *testing.T) {
 			if err != nil {
 				t.Fatalf("L=%d w=%d density=%d: Build: %v", L, w, density, err)
 			}
-			if got := g.AdjList().Order(); got != uint64(L*w) {
+			if got := mustOrder(t, g); got != uint64(L*w) {
 				t.Fatalf("Order = %d, want %d", got, L*w)
 			}
 			maxSize := uint64((L - 1) * w * w)
-			if got := g.AdjList().Size(); got > maxSize {
+			if got := mustSize(t, g); got > maxSize {
 				t.Fatalf("Size = %d, exceeds max %d", got, maxSize)
 			}
 		})
@@ -1322,10 +1333,10 @@ func TestDAGs_Properties_RapidSweep(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
-			if got := g.AdjList().Order(); got < 1 {
+			if got := mustOrder(t, g); got < 1 {
 				t.Fatalf("Order = %d, want >= 1", got)
 			}
-			if order := kahnTopoOrder(g); order == nil {
+			if order := kahnTopoOrder(t, g); order == nil {
 				t.Fatal("BuildDepDAG produced a cyclic graph (AC #1 violation)")
 			}
 		})
@@ -1341,10 +1352,10 @@ func TestDAGs_Properties_RapidSweep(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Build: %v", err)
 			}
-			if got := g.AdjList().Order(); got != uint64(n) {
+			if got := mustOrder(t, g); got != uint64(n) {
 				t.Fatalf("Order = %d, want %d", got, n)
 			}
-			if got := g.AdjList().Size(); got != uint64(n*(n-1)/2) {
+			if got := mustSize(t, g); got != uint64(n*(n-1)/2) {
 				t.Fatalf("Size = %d, want %d", got, n*(n-1)/2)
 			}
 		})
@@ -1364,10 +1375,10 @@ func TestDAGs_TransitiveTournament_Soak(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	if got := g.AdjList().Order(); got != uint64(n) {
+	if got := mustOrder(t, g); got != uint64(n) {
 		t.Fatalf("Order = %d, want %d", got, n)
 	}
-	if got := g.AdjList().Size(); got != uint64(n*(n-1)/2) {
+	if got := mustSize(t, g); got != uint64(n*(n-1)/2) {
 		t.Fatalf("Size = %d, want %d", got, n*(n-1)/2)
 	}
 }
@@ -1380,10 +1391,10 @@ func TestDAGs_Layered_Soak(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	if got := g.AdjList().Order(); got != 10_000 {
+	if got := mustOrder(t, g); got != 10_000 {
 		t.Fatalf("Order = %d, want 10000", got)
 	}
-	if order := kahnTopoOrder(g); order == nil {
+	if order := kahnTopoOrder(t, g); order == nil {
 		t.Fatal("soak-layer Layered produced a cyclic graph")
 	}
 }
@@ -1396,10 +1407,10 @@ func TestDAGs_BuildDepDAG_Soak(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	if got := g.AdjList().Order(); got < 1 {
+	if got := mustOrder(t, g); got < 1 {
 		t.Fatalf("Order = %d, want >= 1", got)
 	}
-	if order := kahnTopoOrder(g); order == nil {
+	if order := kahnTopoOrder(t, g); order == nil {
 		t.Fatal("soak-layer BuildDepDAG produced a cyclic graph")
 	}
 }
@@ -1413,10 +1424,10 @@ func TestDAGs_NegativeWeightAcyclic_Soak(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	if got := g.AdjList().Order(); got != uint64(n) {
+	if got := mustOrder(t, g); got != uint64(n) {
 		t.Fatalf("Order = %d, want %d", got, n)
 	}
-	if got := g.AdjList().Size(); got != uint64(n*(n-1)/2) {
+	if got := mustSize(t, g); got != uint64(n*(n-1)/2) {
 		t.Fatalf("Size = %d, want %d", got, n*(n-1)/2)
 	}
 }

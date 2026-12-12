@@ -87,7 +87,7 @@ import (
 // carry the exact same semantics across families.
 type rggBase struct {
 	name  string
-	build func(adjlist.Config) (*lpg.Graph[int, int64], error)
+	build func(GraphConstructor[int, int64], adjlist.Config) (*lpg.Graph[int, int64], error)
 	knobs []Knob
 }
 
@@ -100,7 +100,12 @@ func (s rggBase) Knobs() []Knob { return s.knobs }
 // Build delegates to the per-generator closure after applying the
 // configuration override policy documented at the head of this file.
 func (s rggBase) Build(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-	return s.build(cfg)
+	return s.build(newLPG[int, int64], cfg)
+}
+
+// buildWith is [rggBase.Build] on the graph newGraph constructs; see [BuildWith].
+func (s rggBase) buildWith(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+	return s.build(newGraph, cfg)
 }
 
 // RGG returns a Shape that builds a random geometric graph on n
@@ -186,8 +191,11 @@ func RGG(n, radiusPercent, dim int, seed uint64) Shape[int, int64] {
 			{Name: "r", Min: 0, Max: 100, Default: 30},
 			{Name: "dim", Min: 2, Max: 3, Default: 2},
 		},
-		build: func(cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
-			g := lpg.New[int, int64](cfg)
+		build: func(newGraph GraphConstructor[int, int64], cfg adjlist.Config) (*lpg.Graph[int, int64], error) {
+			g, err := newGraph(cfg)
+			if err != nil {
+				return nil, err
+			}
 			return g, buildRGG(g, n, radiusPercent, dim, seed)
 		},
 	}
