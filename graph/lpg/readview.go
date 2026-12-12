@@ -88,6 +88,10 @@ type ReadView[N comparable, W any] struct {
 	// ([ReadView.visibleVerdict]), built on first use so a per-row existence
 	// check does not allocate it per call.
 	inVisible atomic.Pointer[func(*commitInfo, uint64) bool]
+
+	// paged is the storage backend's view bound to snap ([Backend.PagedView]),
+	// or nil for the in-memory engine ([ReadView.Paged]).
+	paged any
 }
 
 // ReadAt binds g to snap, returning a view whose every read is resolved at that
@@ -97,7 +101,11 @@ type ReadView[N comparable, W any] struct {
 // allocates a physical operator tree. The alternative — a value type — would be
 // copied at every call site that stores it in a struct.
 func (g *Graph[N, W]) ReadAt(snap *Snapshot) *ReadView[N, W] {
-	return &ReadView[N, W]{g: g, snap: snap}
+	v := &ReadView[N, W]{g: g, snap: snap}
+	if g.backend != nil {
+		v.paged = g.backend.PagedView(snap)
+	}
+	return v
 }
 
 // Raw returns the underlying graph, unbound.

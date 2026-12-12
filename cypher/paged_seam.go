@@ -7,15 +7,17 @@ package cypher
 // # What selects the paged path
 //
 // A statement reads the paged engine when the read view its build reads
-// through, *lpg.ReadView[string, float64], implements [exec.PagedSource]
-// (PagedKernel, PagedSnapshot, PagedTokens, PagedCountDeltas, PagedReadFailed).
-// The store-backed lpg.Graph of task 3434 provides that view; until it does,
-// [pagedOf] reports false for every view and every operator and materialiser
-// keeps its old-engine code path unchanged (D16a).
+// through, *lpg.ReadView[string, float64], carries a storage backend's view
+// ([lpg.ReadView.Paged]) that implements [exec.PagedSource] (PagedKernel,
+// PagedSnapshot, PagedTokens, PagedCountDeltas, PagedReadFailed). The
+// store-backed graph of graph/lpg/paged (task 3434) attaches that backend to
+// the lpg.Graph; a graph without one yields a nil view, and every operator and
+// materialiser keeps its old-engine code path unchanged (D16a).
 //
-// The seam is asserted on the view, never on the graph, because the view carries
-// the reader's snapshot. [walkMutatorNodeIDs], whose caller holds only the
-// graph, asserts it on *lpg.Graph.
+// The seam is taken from the view, never from the graph, because the view
+// carries the reader's snapshot. [walkMutatorNodeIDs], whose caller holds only
+// the graph, takes it from [lpg.Graph.Paged], which reads the newest committed
+// state.
 //
 // # Identity mapping
 //
@@ -52,7 +54,7 @@ func pagedOf(g *lpg.ReadView[string, float64]) exec.PagedSource {
 	if g == nil {
 		return nil
 	}
-	if ps, ok := any(g).(exec.PagedSource); ok {
+	if ps, ok := g.Paged().(exec.PagedSource); ok {
 		return ps
 	}
 	return nil

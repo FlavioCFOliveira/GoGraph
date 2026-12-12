@@ -1,0 +1,674 @@
+package paged
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"slices"
+
+	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/store/record"
+	"github.com/FlavioCFOliveira/GoGraph/store/undo"
+)
+
+// Property is one property of a node or relationship to write: its key name
+// and value. It is a plain value.
+type Property struct {
+	Key   string
+	Value lpg.PropertyValue
+}
+
+// maxRetainedScratch bounds the bytes a pooled transaction keeps in one
+// scratch buffer; a buffer grown past it by one large write is dropped when
+// the transaction ends.
+const maxRetainedScratch = 256 << 10
+
+// scratch is a transaction's reusable working memory for record edits.
+type scratch struct {
+	body     []byte
+	block    []byte
+	chain    []byte
+	labels   []uint32
+	dense    []uint32
+	oldLbl   []uint32
+	newLbl   []uint32
+	otherLbl []uint32
+	props    []record.Prop
+	rels     []uint64
+	weight   []byte
+	srcLbl   []uint32
+	dstLbl   []uint32
+}
+
+// init pre-sizes the scratch for the common record.
+func (s *scratch) init() {
+	s.body = make([]byte, 0, record.MaxNodeBodyBytes)
+	s.labels = make([]uint32, 0, record.MaxInlineLabels)
+	s.dense = make([]uint32, 0, 2*record.MaxDenseTypes)
+}
+
+// trim drops buffers that grew past [maxRetainedScratch].
+func (s *scratch) trim() {
+	if cap(s.block) > maxRetainedScratch {
+		s.block = nil
+	}
+	if cap(s.chain) > maxRetainedScratch {
+		s.chain = nil
+	}
+	if cap(s.rels)*8 > maxRetainedScratch {
+		s.rels = nil
+	}
+	if cap(s.oldLbl)*4 > maxRetainedScratch || cap(s.srcLbl)*4 > maxRetainedScratch || cap(s.dstLbl)*4 > maxRetainedScratch {
+		s.oldLbl, s.newLbl, s.otherLbl, s.srcLbl, s.dstLbl = nil, nil, nil, nil, nil
+	}
+	if cap(s.props) > 1024 {
+		s.props = nil
+	}
+}
+
+// nodeOp is the kind of a node record write.
+type nodeOp uint8
+
+const (
+	// opEdit changes the labels or properties of an existing node.
+	opEdit nodeOp = iota + 1
+	// opCreate writes a new node into a free slot.
+	opCreate
+	// opRevive writes a new, empty version over a node's delete stamp
+	// (user-key revival, task 3424).
+	opRevive
+	// opDelete writes the node's delete stamp.
+	opDelete
+)
+
+// nodeEdit describes one node record write. Label and property-key fields are
+// token ids (from 1); zero means none.
+type nodeEdit struct {
+	op          nodeOp
+	labels      []uint32 // opCreate: the initial labels, strictly ascending
+	addLabel    uint32
+	removeLabel uint32
+	propKey     uint32
+	propVal     lpg.PropertyValue
+	setProp     bool
+	removeProp  bool
+}
+
+// writeNode applies e to node id as one record version (format §8, §15.1).
+//
+// Holding no latch it reads the newest version, rules on it (the claim,
+// first-updater-wins), computes the new body — writing any label or property
+// chain it needs, recorded for rollback by CHAINALLOC undo — then calls
+// record.NodeStore.Write with a plan that accepts only the version it computed
+// from. It reports whether a version was written: an edit that changes nothing
+// writes nothing. After it returns, t.scratch.oldLbl and newLbl hold the
+// node's label sets before and after.
+func (t *Tx[N, W]) writeNode(ctx context.Context, id uint64, store string, e *nodeEdit) (bool, error) {
+	g := t.g
+	rec, err := g.c.Nodes.Read(ctx, id, &t.nbuf)
+	if err != nil {
+		return false, err
+	}
+	deleted := rec.Slot.Header.Has(record.FlagDeleted)
+	switch {
+	case e.op == opCreate && rec.InUse():
+		return false, fmt.Errorf("%w: allocated node id %d is in use", record.ErrInvalidNode, id)
+	case e.op == opRevive && (!rec.InUse() || !deleted):
+		return false, fmt.Errorf("%w: revived node %d carries no delete stamp", record.ErrInvalidNode, id)
+	case (e.op == opEdit || e.op == opDelete) && (!rec.InUse() || deleted):
+		return false, fmt.Errorf("%w: node %d", ErrNodeNotFound, id)
+	}
+	if err := t.claims.Node(store, rec); err != nil {
+		return false, err
+	}
+	entryBytes := g.c.Nodes.EntryBytes()
+	sc := &t.scratch
+	var spec record.NodeBodySpec
+	sc.oldLbl = sc.oldLbl[:0]
+	if rec.InUse() {
+		body, err := rec.Parse(entryBytes)
+		if err != nil {
+			return false, err
+		}
+		spec = body.Spec(sc.labels[:0], sc.dense[:0])
+		if sc.oldLbl, err = t.nodeLabels(ctx, id, &body, &spec, sc.oldLbl); err != nil {
+			return false, err
+		}
+	} else {
+		spec.Adjacency = record.EmptyAdjBlock(entryBytes)
+	}
+
+	changed, purge, err := t.editSpec(ctx, id, &spec, e)
+	if err != nil || !changed {
+		return changed, err
+	}
+	bodyBytes, desc, err := record.AppendNodeBody(sc.body[:0], &spec)
+	if errors.Is(err, record.ErrBodyTooLarge) && len(spec.Props) > 0 {
+		// The inline property block does not fit beside the adjacency:
+		// store it whole in a chain (PROPS_CHAIN) and encode again.
+		if spec.PropsChain, err = t.writeChain(ctx, id, spec.Props); err != nil {
+			return false, err
+		}
+		spec.Props = nil
+		purge = true
+		bodyBytes, desc, err = record.AppendNodeBody(sc.body[:0], &spec)
+	}
+	if err != nil {
+		return false, err
+	}
+	sc.body = bodyBytes[:0]
+
+	flags := rec.Slot.Header.Flags & (record.FlagDeleted | record.FlagHasDense)
+	var epoch uint32
+	switch e.op {
+	case opCreate:
+		flags, epoch = 0, record.NextEpoch(rec.Slot.Header.Epoch)
+	case opRevive:
+		flags &^= record.FlagDeleted
+	case opDelete:
+		flags |= record.FlagDeleted
+	}
+	var undoFlags undo.Flags
+	if purge {
+		undoFlags = undo.FlagPurgeAction
+	}
+	want := rec.Slot
+	wantInUse := rec.InUse()
+	plan := func(cur *record.NodeRecord, next *record.NodeUpdate) error {
+		if cur.InUse() != wantInUse || !sameNodeVersion(cur.Slot, want) {
+			if err := t.claims.Node(store, cur); err != nil {
+				return err
+			}
+			return t.claimant.Doom(mvcc.NewConflict(store, cur.Slot.Header.Stamp, t.startTS, t.txid.Load()))
+		}
+		next.Body, next.Desc, next.Flags, next.Epoch, next.UndoFlags = bodyBytes, desc, flags, epoch, undoFlags
+		return nil
+	}
+	if _, err := g.c.Nodes.Write(ctx, &t.nw, id, plan); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// sameNodeVersion reports whether two slots hold the same record version: a
+// stamp hint (txid → commit timestamp) leaves the version unchanged.
+func sameNodeVersion(a, b record.NodeSlot) bool {
+	ha, hb := a.Header, b.Header
+	return ha.UndoPtr == hb.UndoPtr && ha.CID == hb.CID && ha.Flags == hb.Flags &&
+		ha.Epoch == hb.Epoch && a.Desc == b.Desc && a.DynRef == b.DynRef
+}
+
+// nodeLabels appends the labels of body to dst, reading a label chain.
+func (t *Tx[N, W]) nodeLabels(ctx context.Context, id uint64, body *record.NodeBody, spec *record.NodeBodySpec, dst []uint32) ([]uint32, error) {
+	ref, chained := body.LabelChain()
+	if !chained {
+		return append(dst, spec.Labels...), nil
+	}
+	var err error
+	if t.scratch.chain, err = t.g.c.Chains.ReadChain(ctx, ref, id, t.scratch.chain[:0]); err != nil {
+		return dst, err
+	}
+	b := t.scratch.chain
+	if len(b)%4 != 0 {
+		return dst, fmt.Errorf("%w: label chain of node %d is %d bytes", record.ErrCorrupt, id, len(b))
+	}
+	for i := 0; i < len(b); i += 4 {
+		dst = append(dst, binary.LittleEndian.Uint32(b[i:]))
+	}
+	return dst, nil
+}
+
+// editSpec applies e to spec, whose labels t.scratch.oldLbl holds. It reports
+// whether the body changes and whether purge has work for the replaced
+// version (a label removed, a property replaced or removed, a chain
+// dropped).
+func (t *Tx[N, W]) editSpec(ctx context.Context, id uint64, spec *record.NodeBodySpec, e *nodeEdit) (changed, purge bool, err error) {
+	sc := &t.scratch
+	sc.newLbl = append(sc.newLbl[:0], sc.oldLbl...)
+	labelsChanged := false
+	switch e.op {
+	case opCreate:
+		sc.newLbl = append(sc.newLbl[:0], e.labels...)
+		labelsChanged = true
+	case opRevive:
+		sc.newLbl = sc.newLbl[:0]
+		labelsChanged, purge = true, true
+		spec.Props, spec.PropsChain = nil, record.ChainRef{}
+		changed = true
+	case opDelete:
+		changed, purge = true, true
+	}
+	if e.addLabel != 0 {
+		if i, found := slices.BinarySearch(sc.newLbl, e.addLabel); !found {
+			sc.newLbl = slices.Insert(sc.newLbl, i, e.addLabel)
+			labelsChanged = true
+		}
+	}
+	if e.removeLabel != 0 {
+		if i, found := slices.BinarySearch(sc.newLbl, e.removeLabel); found {
+			sc.newLbl = slices.Delete(sc.newLbl, i, i+1)
+			labelsChanged, purge = true, true
+		}
+	}
+	if labelsChanged {
+		changed = true
+		if _, wasChained := chainOf(spec.LabelChain); wasChained {
+			purge = true
+		}
+		if record.NeedsLabelChain(len(sc.newLbl)) {
+			if spec.LabelChain, err = t.writeChain(ctx, id, record.AppendLabelList(nil, sc.newLbl)); err != nil {
+				return false, false, err
+			}
+			spec.Labels, spec.LabelCount = nil, len(sc.newLbl)
+		} else {
+			spec.Labels, spec.LabelChain, spec.LabelCount = sc.newLbl, record.ChainRef{}, 0
+		}
+	}
+	if e.setProp || e.removeProp {
+		block, err := t.currentBlock(ctx, id, spec)
+		if err != nil {
+			return false, false, err
+		}
+		nb, propChanged, dropped, err := t.spliceProps(ctx, id, block, e)
+		if err != nil {
+			return false, false, err
+		}
+		if propChanged {
+			changed = true
+			if _, wasChained := chainOf(spec.PropsChain); wasChained || dropped {
+				purge = true
+			}
+			if record.NeedsBlockChain(len(nb)) {
+				if spec.PropsChain, err = t.writeChain(ctx, id, nb); err != nil {
+					return false, false, err
+				}
+				spec.Props = nil
+			} else {
+				spec.Props, spec.PropsChain = nb, record.ChainRef{}
+			}
+		}
+	}
+	return changed, purge, nil
+}
+
+// chainOf reports whether ref names a chain.
+func chainOf(ref record.ChainRef) (record.ChainRef, bool) { return ref, ref.Ptr != 0 }
+
+// currentBlock returns the property block of spec: inline, or read from its
+// chain into the transaction's chain scratch.
+func (t *Tx[N, W]) currentBlock(ctx context.Context, owner uint64, spec *record.NodeBodySpec) ([]byte, error) {
+	if spec.PropsChain.Ptr == 0 {
+		return spec.Props, nil
+	}
+	b, err := t.g.c.Chains.ReadChain(ctx, spec.PropsChain, owner, t.scratch.chain[:0])
+	if err != nil {
+		return nil, err
+	}
+	t.scratch.chain = b
+	return b, nil
+}
+
+// spliceProps builds into the block scratch the property block of old with
+// e's property set or removed, copying every other entry as it is stored (an
+// out-of-line value keeps its chain). A new value too large to stay inline is
+// written to a chain owned by owner. changed reports a different block;
+// dropped that the replaced or removed entry held an out-of-line value.
+func (t *Tx[N, W]) spliceProps(ctx context.Context, owner uint64, old []byte, e *nodeEdit) (nb []byte, changed, dropped bool, err error) {
+	return spliceBlock(ctx, t.scratch.block[:0], old, e.propKey, e.propVal, e.setProp, &record.ChainTx{Store: t.g.c.Chains, W: t.chainWrite(owner)}, &t.scratch.block)
+}
+
+// spliceBlock is the body of spliceProps: dst receives the new block of old
+// with key set to v (set) or removed (!set); keep receives dst's final
+// buffer for reuse.
+func spliceBlock(ctx context.Context, dst, old []byte, key uint32, v lpg.PropertyValue, set bool, sp record.Spiller, keep *[]byte) (nb []byte, changed, dropped bool, err error) {
+	it := record.NewPropIter(old)
+	inserted := false
+	for it.Next() {
+		ent := it.Entry()
+		if ent.Key == key {
+			dropped = ent.OutOfLine
+			changed = true
+			continue
+		}
+		if set && !inserted && ent.Key > key {
+			if dst, err = record.EncodeProps(ctx, dst, []record.Prop{{Key: key, Value: v}}, sp); err != nil {
+				return nil, false, false, err
+			}
+			inserted = true
+		}
+		dst = appendRawEntry(dst, ent)
+	}
+	if err := it.Err(); err != nil {
+		return nil, false, false, err
+	}
+	if set && !inserted {
+		if dst, err = record.EncodeProps(ctx, dst, []record.Prop{{Key: key, Value: v}}, sp); err != nil {
+			return nil, false, false, err
+		}
+	}
+	if set {
+		changed = true
+	}
+	*keep = dst[:0]
+	return dst, changed, dropped, nil
+}
+
+// outOfLineBit marks a VE1 kind byte whose value lives in a chain (§8.4).
+const outOfLineBit = 0x80
+
+// appendRawEntry appends ent to dst exactly as a property block stores it:
+// the key as a uvarint, then the VE1 kind byte and inline bytes, or the kind
+// byte with the out-of-line bit and the 16-byte chain reference.
+func appendRawEntry(dst []byte, ent record.PropEntry) []byte {
+	dst = binary.AppendUvarint(dst, uint64(ent.Key))
+	if ent.OutOfLine {
+		dst = append(dst, byte(ent.Kind)|outOfLineBit)
+		return record.AppendChainRef(dst, ent.Chain)
+	}
+	dst = append(dst, byte(ent.Kind))
+	return append(dst, ent.Data...)
+}
+
+// writeChain writes data as a new overflow chain owned by owner in this
+// transaction (its pages are freed by rollback, CHAINALLOC undo).
+func (t *Tx[N, W]) writeChain(ctx context.Context, owner uint64, data []byte) (record.ChainRef, error) {
+	return t.g.c.Chains.WriteChain(ctx, t.chainWrite(owner), data)
+}
+
+// token returns the token of name of kind, creating it (D22: never undone).
+func (t *Tx[N, W]) token(ctx context.Context, kind record.TokenKind, name string) (uint32, error) {
+	return t.g.c.Tokens.Create(ctx, kind, name)
+}
+
+// labelTokens returns the strictly ascending, deduplicated label tokens of
+// names in the scratch.
+func (t *Tx[N, W]) labelTokens(ctx context.Context, names []string) ([]uint32, error) {
+	ids := t.scratch.otherLbl[:0]
+	for _, n := range names {
+		id, err := t.token(ctx, record.TokenLabel, n)
+		if err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	ids = slices.Compact(ids)
+	t.scratch.otherLbl = ids
+	return ids, nil
+}
+
+// CreateNode creates a node without a user key, carrying labels (created as
+// tokens when new) and the given properties, and returns its id.
+func (t *Tx[N, W]) CreateNode(ctx context.Context, labels []string, props []Property) (uint64, error) {
+	if err := t.ensureWriter(ctx); err != nil {
+		return 0, err
+	}
+	ids, err := t.labelTokens(ctx, labels)
+	if err != nil {
+		return 0, err
+	}
+	lbl := append([]uint32(nil), ids...)
+	id, err := t.g.c.NodeIDs.Allocate(ctx, t.utx.Stream())
+	if err != nil {
+		return 0, err
+	}
+	if err := t.createNode(ctx, id, opCreate, lbl); err != nil {
+		return 0, err
+	}
+	for _, p := range props {
+		if err := t.SetNodeProperty(ctx, id, p.Key, p.Value); err != nil {
+			return 0, err
+		}
+	}
+	return id, nil
+}
+
+// createNode writes a created or revived node record and records its count
+// and token-index changes.
+func (t *Tx[N, W]) createNode(ctx context.Context, id uint64, op nodeOp, labels []uint32) error {
+	if _, err := t.writeNode(ctx, id, mvcc.StoreNodeExistence, &nodeEdit{op: op, labels: labels}); err != nil {
+		return err
+	}
+	t.deltas.Add(count.NodesKey(), 1)
+	for _, l := range labels {
+		t.deltas.Add(count.NodesByLabelKey(l), 1)
+		if err := t.g.c.Indexes.Labels().Add(ctx, &t.iw, l, id); err != nil {
+			return err
+		}
+	}
+	t.createdIDs = append(t.createdIDs, id)
+	return nil
+}
+
+// MergeNode returns the node keyed key, creating it when no node visible to
+// the transaction has that key: a new id and record (InternCreated), or — when
+// the key's node was deleted and not yet purged — a new, empty version of the
+// same node over its delete stamp (InternRevived, task 3424). created reports
+// either.
+func (t *Tx[N, W]) MergeNode(ctx context.Context, key N) (id uint64, created bool, err error) {
+	if err := t.ensureWriter(ctx); err != nil {
+		return 0, false, err
+	}
+	id, out, err := t.g.keys.Intern(ctx, &t.ukw, key)
+	if err != nil {
+		return 0, false, err
+	}
+	switch out {
+	case record.InternCreated:
+		return id, true, t.createNode(ctx, id, opCreate, nil)
+	case record.InternRevived:
+		return id, true, t.createNode(ctx, id, opRevive, nil)
+	default:
+		return id, false, nil
+	}
+}
+
+// NodeID returns the id of the node keyed key as the transaction sees it.
+func (t *Tx[N, W]) NodeID(ctx context.Context, key N) (uint64, bool, error) {
+	if t.done {
+		return 0, false, ErrTxDone
+	}
+	return t.g.keys.Resolve(ctx, key, t.Snapshot(), &t.vb)
+}
+
+// NodeKey returns the user key of node id, or false for a node without one.
+func (t *Tx[N, W]) NodeKey(ctx context.Context, id uint64) (N, bool, error) {
+	return t.g.keys.KeyOf(ctx, id)
+}
+
+// AddLabel adds label to node id; it reports false when the node already
+// carries it.
+func (t *Tx[N, W]) AddLabel(ctx context.Context, id uint64, label string) (bool, error) {
+	if err := t.ensureWriter(ctx); err != nil {
+		return false, err
+	}
+	tok, err := t.token(ctx, record.TokenLabel, label)
+	if err != nil {
+		return false, err
+	}
+	changed, err := t.writeNode(ctx, id, mvcc.StoreNodeLabels, &nodeEdit{op: opEdit, addLabel: tok})
+	if err != nil || !changed {
+		return false, err
+	}
+	t.deltas.Add(count.NodesByLabelKey(tok), 1)
+	if err := t.relabelCounts(ctx, id); err != nil {
+		return true, err
+	}
+	return true, t.g.c.Indexes.Labels().Add(ctx, &t.iw, tok, id)
+}
+
+// RemoveLabel removes label from node id; it reports false when the node does
+// not carry it.
+func (t *Tx[N, W]) RemoveLabel(ctx context.Context, id uint64, label string) (bool, error) {
+	if err := t.ensureWriter(ctx); err != nil {
+		return false, err
+	}
+	tok, ok, err := t.g.c.Tokens.Lookup(ctx, record.TokenLabel, label)
+	if err != nil || !ok {
+		return false, err
+	}
+	changed, err := t.writeNode(ctx, id, mvcc.StoreNodeLabels, &nodeEdit{op: opEdit, removeLabel: tok})
+	if err != nil || !changed {
+		return false, err
+	}
+	t.deltas.Add(count.NodesByLabelKey(tok), -1)
+	return true, t.relabelCounts(ctx, id)
+}
+
+// SetNodeProperty sets property key of node id to v.
+func (t *Tx[N, W]) SetNodeProperty(ctx context.Context, id uint64, key string, v lpg.PropertyValue) error {
+	if v.Kind() == 0 {
+		return fmt.Errorf("%w: zero property value for key %q", record.ErrInvalidValue, key)
+	}
+	if err := t.ensureWriter(ctx); err != nil {
+		return err
+	}
+	tok, err := t.token(ctx, record.TokenPropKey, key)
+	if err != nil {
+		return err
+	}
+	_, err = t.writeNode(ctx, id, mvcc.StoreNodeProperties, &nodeEdit{op: opEdit, propKey: tok, propVal: v, setProp: true})
+	return err
+}
+
+// RemoveNodeProperty removes property key of node id; it reports false when
+// the node has none.
+func (t *Tx[N, W]) RemoveNodeProperty(ctx context.Context, id uint64, key string) (bool, error) {
+	if err := t.ensureWriter(ctx); err != nil {
+		return false, err
+	}
+	tok, ok, err := t.g.c.Tokens.Lookup(ctx, record.TokenPropKey, key)
+	if err != nil || !ok {
+		return false, err
+	}
+	return t.writeNode(ctx, id, mvcc.StoreNodeProperties, &nodeEdit{op: opEdit, propKey: tok, removeProp: true})
+}
+
+// DeleteNode deletes node id, which must have no relationship visible to the
+// transaction ([ErrNodeHasRelationships]; see [Tx.DetachDeleteNode]). Its
+// user key is delete-stamped first (so purge releases the key before the id,
+// task 3424), then the node's delete stamp is written, then its dense entries
+// are ruled on (record.Claims.CheckDenseDelete, task 3436).
+func (t *Tx[N, W]) DeleteNode(ctx context.Context, id uint64) error {
+	if err := t.ensureWriter(ctx); err != nil {
+		return err
+	}
+	has, err := t.hasRelationships(ctx, id)
+	if err != nil {
+		return err
+	}
+	if has {
+		return fmt.Errorf("%w: node %d", ErrNodeHasRelationships, id)
+	}
+	if _, err := t.g.c.UserKeys.Delete(ctx, &t.ukw, id); err != nil {
+		return err
+	}
+	if _, err := t.writeNode(ctx, id, mvcc.StoreNodeExistence, &nodeEdit{op: opDelete}); err != nil {
+		return err
+	}
+	if err := t.claims.CheckDenseDelete(ctx, id); err != nil {
+		return err
+	}
+	t.deltas.Add(count.NodesKey(), -1)
+	for _, l := range t.scratch.oldLbl {
+		t.deltas.Add(count.NodesByLabelKey(l), -1)
+	}
+	return nil
+}
+
+// DetachDeleteNode deletes every relationship of node id visible to the
+// transaction, then the node.
+func (t *Tx[N, W]) DetachDeleteNode(ctx context.Context, id uint64) error {
+	if err := t.ensureWriter(ctx); err != nil {
+		return err
+	}
+	cur := t.g.c.Kernel.RelTraversalCursor()
+	cur.Init(ctx, t.Snapshot(), id, record.Both, nil)
+	rels := t.scratch.rels[:0]
+	for cur.Next() {
+		rels = append(rels, cur.RelID())
+	}
+	err := cur.Err()
+	cur.Close()
+	t.scratch.rels = rels
+	if err != nil {
+		return err
+	}
+	for _, r := range rels {
+		if err := t.DeleteRel(ctx, r); err != nil {
+			return err
+		}
+	}
+	return t.DeleteNode(ctx, id)
+}
+
+// hasRelationships reports whether node id has a relationship the
+// transaction sees.
+func (t *Tx[N, W]) hasRelationships(ctx context.Context, id uint64) (bool, error) {
+	cur := t.g.c.Kernel.RelTraversalCursor()
+	defer cur.Close()
+	cur.Init(ctx, t.Snapshot(), id, record.Both, nil)
+	has := cur.Next()
+	return has, cur.Err()
+}
+
+// labelsOf appends the labels of node id as the transaction sees it to dst;
+// ok is false when the node does not exist at the transaction's snapshot.
+func (t *Tx[N, W]) labelsOf(ctx context.Context, id uint64, dst []uint32) ([]uint32, bool, error) {
+	cur := t.g.c.Kernel.NodeCursor()
+	defer cur.Close()
+	ok, err := cur.Single(ctx, t.Snapshot(), id)
+	if err != nil || !ok {
+		return dst, false, err
+	}
+	out, err := cur.Labels(dst)
+	return out, err == nil, err
+}
+
+// relabelCounts moves the relationship counters of node id's relationships
+// from its old label set to its new one (t.scratch.oldLbl → newLbl): each
+// relationship's D and T counters are retracted under the old labels and
+// added under the new ones (§12.7). It reads the node's relationships at the
+// transaction's snapshot: O(degree).
+func (t *Tx[N, W]) relabelCounts(ctx context.Context, id uint64) error {
+	oldL := append([]uint32(nil), t.scratch.oldLbl...)
+	newL := append([]uint32(nil), t.scratch.newLbl...)
+	cur := t.g.c.Kernel.RelTraversalCursor()
+	defer cur.Close()
+	cur.Init(ctx, t.Snapshot(), id, record.Both, nil)
+	var other []uint32
+	for cur.Next() {
+		src, dst, rt := cur.Source(), cur.Target(), cur.Type()
+		var srcOld, srcNew, dstOld, dstNew []uint32
+		if src == dst {
+			srcOld, srcNew, dstOld, dstNew = oldL, newL, oldL, newL
+		} else {
+			var ok bool
+			var err error
+			nb := dst
+			if dst == id {
+				nb = src
+			}
+			if other, ok, err = t.labelsOf(ctx, nb, other[:0]); err != nil {
+				return err
+			} else if !ok {
+				return fmt.Errorf("%w: endpoint %d of relationship %d", ErrNodeNotFound, nb, cur.RelID())
+			}
+			if src == id {
+				srcOld, srcNew, dstOld, dstNew = oldL, newL, other, other
+			} else {
+				srcOld, srcNew, dstOld, dstNew = other, other, oldL, newL
+			}
+		}
+		for k := range relCountKeys(srcOld, rt, dstOld, false) {
+			t.deltas.Add(k, -1)
+		}
+		for k := range relCountKeys(srcNew, rt, dstNew, false) {
+			t.deltas.Add(k, 1)
+		}
+	}
+	return cur.Err()
+}

@@ -26275,7 +26275,7 @@ func (a *lpgMutatorAdapter) WalkNodeIDs(fn func(graph.NodeID) bool) {
 // call back into the adapter, and writes fn makes carry a later cid that the
 // scan does not observe.
 func walkMutatorNodeIDs(g *lpg.Graph[string, float64], fn func(graph.NodeID) bool) {
-	if ps, ok := any(g).(exec.PagedSource); ok {
+	if ps, ok := g.Paged().(exec.PagedSource); ok {
 		pagedWalkNodeIDs(ps, fn)
 		return
 	}

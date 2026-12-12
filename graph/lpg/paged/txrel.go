@@ -1,0 +1,276 @@
+package paged
+
+import (
+	"context"
+	"fmt"
+	"slices"
+
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/store/record"
+	"github.com/FlavioCFOliveira/GoGraph/store/undo"
+)
+
+// encodeWeight returns the stored form of w (record.RelRecord.Weight): the
+// weight codec's encoding, or nothing for a weightless store. The bytes live
+// in the transaction's scratch until its next encodeWeight; the record writes
+// borrow them for one call.
+func (t *Tx[N, W]) encodeWeight(w W) ([]byte, error) {
+	if t.g.wcodec == nil {
+		return nil, nil
+	}
+	b, err := t.g.wcodec.Encode(t.scratch.weight[:0], w)
+	if err == nil {
+		t.scratch.weight = b[:0]
+	}
+	return b, err
+}
+
+// CreateRel creates a relationship of type relType (created as a token when
+// new) from node src to node dst with weight w and the given properties, and
+// returns its id. Both endpoints must exist at the transaction's snapshot.
+// The record is written first, then both endpoints' adjacency (claiming the
+// endpoint records, D19), then the relationship-type token index; the count
+// deltas E, D and T follow the endpoints' labels (§12.7).
+func (t *Tx[N, W]) CreateRel(ctx context.Context, src, dst uint64, relType string, w W, props []Property) (uint64, error) {
+	if err := t.ensureWriter(ctx); err != nil {
+		return 0, err
+	}
+	srcL, ok, err := t.labelsOf(ctx, src, t.scratch.srcLbl[:0])
+	t.scratch.srcLbl = srcL
+	if err != nil {
+		return 0, err
+	}
+	if !ok {
+		return 0, fmt.Errorf("%w: source %d", ErrNodeNotFound, src)
+	}
+	dstL, ok, err := t.labelsOf(ctx, dst, t.scratch.dstLbl[:0])
+	t.scratch.dstLbl = dstL
+	if err != nil {
+		return 0, err
+	}
+	if !ok {
+		return 0, fmt.Errorf("%w: target %d", ErrNodeNotFound, dst)
+	}
+	tok, err := t.token(ctx, record.TokenRelType, relType)
+	if err != nil {
+		return 0, err
+	}
+	weight, err := t.encodeWeight(w)
+	if err != nil {
+		return 0, fmt.Errorf("paged: encode weight: %w", err)
+	}
+	id, err := t.g.c.RelIDs.Allocate(ctx, t.utx.Stream())
+	if err != nil {
+		return 0, err
+	}
+	nr := record.NewRel{Weight: weight, Src: src, Dst: dst, Type: tok}
+	if len(props) > 0 {
+		block, err := t.encodeProps(ctx, id, props)
+		if err != nil {
+			return 0, err
+		}
+		if record.NeedsBlockChain(len(block)) {
+			if nr.PropsChain, err = t.writeChain(ctx, id, block); err != nil {
+				return 0, err
+			}
+		} else {
+			nr.Props = block
+		}
+	}
+	if err := t.g.c.RelWriter.Create(ctx, &t.rc, id, &nr); err != nil {
+		return 0, err
+	}
+	if err := t.g.c.Indexes.RelTypes().Add(ctx, &t.iw, tok, id); err != nil {
+		return 0, err
+	}
+	for k := range relCountKeys(srcL, tok, dstL, true) {
+		t.deltas.Add(k, 1)
+	}
+	return id, nil
+}
+
+// encodeProps encodes props as the property block of record owner, values
+// too large to stay inline spilled to chains owned by owner.
+func (t *Tx[N, W]) encodeProps(ctx context.Context, owner uint64, props []Property) ([]byte, error) {
+	ps := t.scratch.props[:0]
+	for _, p := range props {
+		if p.Value.Kind() == 0 {
+			return nil, fmt.Errorf("%w: zero property value for key %q", record.ErrInvalidValue, p.Key)
+		}
+		k, err := t.token(ctx, record.TokenPropKey, p.Key)
+		if err != nil {
+			return nil, err
+		}
+		ps = append(ps, record.Prop{Key: k, Value: p.Value})
+	}
+	slices.SortStableFunc(ps, func(a, b record.Prop) int {
+		switch {
+		case a.Key < b.Key:
+			return -1
+		case a.Key > b.Key:
+			return 1
+		}
+		return 0
+	})
+	// The last value of a repeated key wins, as with successive sets.
+	out := ps[:0]
+	for i := range ps {
+		if len(out) > 0 && out[len(out)-1].Key == ps[i].Key {
+			out[len(out)-1] = ps[i]
+			continue
+		}
+		out = append(out, ps[i])
+	}
+	t.scratch.props = out
+	return record.EncodeProps(ctx, t.scratch.block[:0], out, &record.ChainTx{Store: t.g.c.Chains, W: t.chainWrite(owner)})
+}
+
+// DeleteRel deletes relationship id: its delete stamp, then the removal of
+// both endpoints' adjacency entries; the count deltas follow the endpoints'
+// labels.
+func (t *Tx[N, W]) DeleteRel(ctx context.Context, id uint64) error {
+	if err := t.ensureWriter(ctx); err != nil {
+		return err
+	}
+	cur := t.g.c.Kernel.RelCursor()
+	found, err := cur.Single(ctx, t.Snapshot(), id)
+	src, dst, rt := cur.Source(), cur.Target(), cur.Type()
+	cur.Close()
+	if err != nil {
+		return err
+	}
+	if !found {
+		return fmt.Errorf("%w: %d", ErrRelNotFound, id)
+	}
+	srcL, _, err := t.labelsOf(ctx, src, t.scratch.srcLbl[:0])
+	t.scratch.srcLbl = srcL
+	if err != nil {
+		return err
+	}
+	dstL, _, err := t.labelsOf(ctx, dst, t.scratch.dstLbl[:0])
+	t.scratch.dstLbl = dstL
+	if err != nil {
+		return err
+	}
+	if err := t.g.c.RelWriter.Delete(ctx, &t.rc, id); err != nil {
+		return err
+	}
+	for k := range relCountKeys(srcL, rt, dstL, true) {
+		t.deltas.Add(k, -1)
+	}
+	return nil
+}
+
+// SetRelWeight replaces the weight of relationship id (and its D18 copies in
+// both endpoints' adjacency entries).
+func (t *Tx[N, W]) SetRelWeight(ctx context.Context, id uint64, w W) error {
+	if err := t.ensureWriter(ctx); err != nil {
+		return err
+	}
+	weight, err := t.encodeWeight(w)
+	if err != nil {
+		return fmt.Errorf("paged: encode weight: %w", err)
+	}
+	return t.g.c.RelWriter.SetWeight(ctx, &t.rc, id, weight)
+}
+
+// SetRelProperty sets property key of relationship id to v.
+func (t *Tx[N, W]) SetRelProperty(ctx context.Context, id uint64, key string, v lpg.PropertyValue) error {
+	if v.Kind() == 0 {
+		return fmt.Errorf("%w: zero property value for key %q", record.ErrInvalidValue, key)
+	}
+	if err := t.ensureWriter(ctx); err != nil {
+		return err
+	}
+	tok, err := t.token(ctx, record.TokenPropKey, key)
+	if err != nil {
+		return err
+	}
+	_, err = t.writeRelProps(ctx, id, tok, v, true)
+	return err
+}
+
+// RemoveRelProperty removes property key of relationship id; it reports false
+// when the relationship has none.
+func (t *Tx[N, W]) RemoveRelProperty(ctx context.Context, id uint64, key string) (bool, error) {
+	if err := t.ensureWriter(ctx); err != nil {
+		return false, err
+	}
+	tok, ok, err := t.g.c.Tokens.Lookup(ctx, record.TokenPropKey, key)
+	if err != nil || !ok {
+		return false, err
+	}
+	return t.writeRelProps(ctx, id, tok, lpg.PropertyValue{}, false)
+}
+
+// writeRelProps writes a version of relationship id with property key set
+// to v (set) or removed, keeping its endpoints, type and weight. Like
+// writeNode it reads and rules on the newest version holding no latch,
+// prepares the new block (and any chain), and writes with a plan that accepts
+// only that version.
+func (t *Tx[N, W]) writeRelProps(ctx context.Context, id uint64, key uint32, v lpg.PropertyValue, set bool) (bool, error) {
+	g := t.g
+	rec, err := g.c.Rels.Read(ctx, id, &t.rbuf)
+	if err != nil {
+		return false, err
+	}
+	if !rec.InUse() || rec.Deleted() {
+		return false, fmt.Errorf("%w: %d", ErrRelNotFound, id)
+	}
+	if err := t.claims.Rel(mvcc.StoreAdjacency, rec); err != nil {
+		return false, err
+	}
+	old, err := rec.PropBlock(ctx, g.c.Chains, t.scratch.chain[:0])
+	if err != nil {
+		return false, err
+	}
+	if rec.PropsChain.Ptr != 0 {
+		t.scratch.chain = old
+	}
+	sp := &record.ChainTx{Store: g.c.Chains, W: t.chainWrite(id)}
+	nb, changed, dropped, err := spliceBlock(ctx, t.scratch.block[:0], old, key, v, set, sp, &t.scratch.block)
+	if err != nil || !changed {
+		return false, err
+	}
+	var upd record.RelUpdate
+	if record.NeedsBlockChain(len(nb)) {
+		if upd.PropsChain, err = t.writeChain(ctx, id, nb); err != nil {
+			return false, err
+		}
+	} else {
+		upd.Props = nb
+	}
+	if dropped || rec.PropsChain.Ptr != 0 {
+		upd.UndoFlags = undo.FlagPurgeAction
+	}
+	want := rec.Slot.Header
+	plan := func(cur *record.RelRecord, next *record.RelUpdate) error {
+		h := cur.Slot.Header
+		if !cur.InUse() || h.UndoPtr != want.UndoPtr || h.CID != want.CID || h.Flags != want.Flags || h.Epoch != want.Epoch {
+			if err := t.claims.Rel(mvcc.StoreAdjacency, cur); err != nil {
+				return err
+			}
+			return t.claimant.Doom(mvcc.NewConflict(mvcc.StoreAdjacency, h.Stamp, t.startTS, t.txid.Load()))
+		}
+		*next = upd
+		next.Weight, next.Src, next.Dst, next.Type = cur.Weight, cur.Slot.Src, cur.Slot.Dst, cur.Slot.Type
+		return nil
+	}
+	if _, err := g.c.Rels.Write(ctx, &t.rw, id, plan); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// firstRel returns the first relationship from src to dst in traversal order
+// as the transaction sees it.
+func (t *Tx[N, W]) firstRel(ctx context.Context, src, dst uint64) (uint64, bool, error) {
+	cur := t.g.c.Kernel.RelTraversalCursor()
+	defer cur.Close()
+	cur.InitInto(ctx, t.Snapshot(), src, record.Outgoing, nil, dst)
+	if cur.Next() {
+		return cur.RelID(), true, nil
+	}
+	return 0, false, cur.Err()
+}

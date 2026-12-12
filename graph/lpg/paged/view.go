@@ -1,0 +1,324 @@
+package paged
+
+import (
+	"context"
+	"encoding/binary"
+	"fmt"
+	"iter"
+	"sync/atomic"
+
+	"github.com/FlavioCFOliveira/GoGraph/graph"
+	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
+	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/store/kernel"
+	"github.com/FlavioCFOliveira/GoGraph/store/record"
+)
+
+// scanCheckEvery is how many records a counting scan reads between two checks
+// of its ctx and of the view's revocation.
+const scanCheckEvery = 1024
+
+// ReadView is a read view of the store-backed graph at one snapshot: a reader
+// pinned in the horizon ([Graph.BeginRead], [Graph.View]) or a write
+// transaction's current statement ([Tx.View]). It is the Cypher paged read
+// seam (PagedKernel, PagedSnapshot, PagedTokens, PagedCountDeltas,
+// PagedReadFailed) and implements graph.View.
+//
+// A ReadView is safe for concurrent use by any number of goroutines (a
+// statement's morsel workers share one), except Close, which must not run
+// concurrently with any other method.
+type ReadView[N comparable, W any] struct {
+	g    *Graph[N, W]
+	tx   *Tx[N, W]
+	snap mvcc.Snapshot
+	// slot is the horizon slot the view owns (graph.View), released by
+	// Close; -1 when the snapshot's owner releases it.
+	slot   int
+	err    atomic.Pointer[error]
+	closed atomic.Bool
+}
+
+// graph.View contract.
+var _ graph.View[string, float64] = (*ReadView[string, float64])(nil)
+
+// PagedKernel returns the store's kernel.
+func (v *ReadView[N, W]) PagedKernel() *kernel.Kernel { return v.g.c.Kernel }
+
+// PagedSnapshot returns the snapshot the view reads at: for a transaction's
+// view its start, its txid and its CURRENT statement cid, so a later call in
+// the same statement sees the writes of earlier statements only; for a
+// reader's view its start. A revoked revocable reader records
+// mvcc.ErrSnapshotTooOld as its read failure.
+func (v *ReadView[N, W]) PagedSnapshot() mvcc.Snapshot {
+	if v.tx != nil {
+		return v.tx.statementSnapshot()
+	}
+	if v.slot >= 0 && v.g.c.Horizon.Revoked(v.slot) {
+		v.PagedReadFailed(mvcc.ErrSnapshotTooOld)
+	}
+	return v.snap
+}
+
+// PagedTokens returns the store's token store.
+func (v *ReadView[N, W]) PagedTokens() *record.TokenStore { return v.g.c.Tokens }
+
+// PagedCountDeltas returns the transaction's uncommitted count deltas, or nil
+// for a reader's view and a transaction that changed no counter.
+func (v *ReadView[N, W]) PagedCountDeltas() *count.TxDeltas {
+	if v.tx == nil {
+		return nil
+	}
+	return v.tx.CountDeltas()
+}
+
+// PagedReadFailed records err, the first read failure of the view; a
+// transaction's view also records it on the transaction, which then refuses
+// to commit ([ErrReadFailed]). [ReadView.Err] returns it.
+func (v *ReadView[N, W]) PagedReadFailed(err error) {
+	if err == nil {
+		return
+	}
+	v.err.CompareAndSwap(nil, &err)
+	if v.tx != nil {
+		v.tx.recordReadFailure(err)
+	}
+}
+
+// Err returns the first read failure recorded by the view, including a
+// failed or cancelled iterator, or nil.
+func (v *ReadView[N, W]) Err() error {
+	if p := v.err.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+// Snapshot returns the snapshot of the view's reads (PagedSnapshot without
+// side effects).
+func (v *ReadView[N, W]) Snapshot() mvcc.Snapshot {
+	if v.tx != nil {
+		return v.tx.statementSnapshot()
+	}
+	return v.snap
+}
+
+// MarkRevocable makes a reader's view revocable: when live undo exceeds the
+// retention budget, purge may revoke it, and its reads then fail with
+// mvcc.ErrSnapshotTooOld instead of holding the undo back. It must be called
+// before the view is shared; it does nothing on a transaction's view or a
+// view whose snapshot it does not own.
+func (v *ReadView[N, W]) MarkRevocable() {
+	if v.tx == nil && v.slot >= 0 {
+		v.g.c.Horizon.MarkRevocable(v.slot)
+	}
+}
+
+// check returns the error a read through the view starts with: ctx's, the
+// view closed, or a revoked snapshot.
+func (v *ReadView[N, W]) check(ctx context.Context) error {
+	if v.closed.Load() {
+		return graph.ErrViewClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if v.tx == nil && v.slot >= 0 {
+		if err := v.g.c.Retention.Check(v.slot); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Close implements graph.View: it releases the snapshot the view owns. It is
+// idempotent.
+func (v *ReadView[N, W]) Close() {
+	if !v.closed.CompareAndSwap(false, true) {
+		return
+	}
+	if v.slot >= 0 {
+		v.g.unpin(v.slot)
+	}
+}
+
+// Order implements graph.View: the number of nodes at the view's snapshot,
+// from the count store when it is exact there (D24), else by a node scan.
+func (v *ReadView[N, W]) Order(ctx context.Context) (uint64, error) {
+	if err := v.check(ctx); err != nil {
+		return 0, err
+	}
+	s := v.Snapshot()
+	n, exact, err := v.g.c.Kernel.Counts(s, v.PagedCountDeltas()).Nodes(ctx, count.AnyLabel)
+	if err != nil {
+		return 0, err
+	}
+	if exact {
+		return nonNegative(n), nil
+	}
+	cur := v.g.c.Kernel.NodeCursor()
+	defer cur.Close()
+	cur.Scan(ctx, s, 0, 0)
+	var c uint64
+	for cur.Next() {
+		c++
+		if c%scanCheckEvery == 0 {
+			if err := v.check(ctx); err != nil {
+				return 0, err
+			}
+		}
+	}
+	return c, cur.Err()
+}
+
+// Size implements graph.View: the number of relationships at the view's
+// snapshot, from the count store when exact, else by a relationship scan.
+func (v *ReadView[N, W]) Size(ctx context.Context) (uint64, error) {
+	if err := v.check(ctx); err != nil {
+		return 0, err
+	}
+	s := v.Snapshot()
+	n, exact, err := v.g.c.Kernel.Counts(s, v.PagedCountDeltas()).Relationships(ctx, count.AnyLabel, count.AnyType, count.AnyLabel)
+	if err != nil {
+		return 0, err
+	}
+	if exact {
+		return nonNegative(n), nil
+	}
+	cur := v.g.c.Kernel.RelCursor()
+	defer cur.Close()
+	cur.Scan(ctx, s, 0, 0)
+	var c uint64
+	for cur.Next() {
+		c++
+		if c%scanCheckEvery == 0 {
+			if err := v.check(ctx); err != nil {
+				return 0, err
+			}
+		}
+	}
+	return c, cur.Err()
+}
+
+// nonNegative converts an exact count, never negative in a consistent store,
+// to uint64.
+func nonNegative(n int64) uint64 {
+	if n < 0 {
+		return 0
+	}
+	return uint64(n)
+}
+
+// resolve returns the node id of key at the view's snapshot.
+func (v *ReadView[N, W]) resolve(ctx context.Context, key N) (uint64, bool, error) {
+	var vb record.VisBuffer
+	return v.g.keys.Resolve(ctx, key, v.Snapshot(), &vb)
+}
+
+// HasEdge implements graph.View: whether a relationship from src to dst exists
+// at the view's snapshot; false when either key is unknown there.
+func (v *ReadView[N, W]) HasEdge(ctx context.Context, src, dst N) (bool, error) {
+	if err := v.check(ctx); err != nil {
+		return false, err
+	}
+	s, ok, err := v.resolve(ctx, src)
+	if err != nil || !ok {
+		return false, err
+	}
+	d, ok, err := v.resolve(ctx, dst)
+	if err != nil || !ok {
+		return false, err
+	}
+	cur := v.g.c.Kernel.RelTraversalCursor()
+	defer cur.Close()
+	cur.InitInto(ctx, v.Snapshot(), s, record.Outgoing, nil, d)
+	has := cur.Next()
+	return has, cur.Err()
+}
+
+// Neighbours implements graph.View: the out-neighbours of n at the view's
+// snapshot and each connecting relationship's weight, in traversal order
+// (type, then neighbour, then relationship id). Neighbours without a user key
+// are skipped: graph.View addresses nodes by key. A failed read stops the
+// iteration and is reported by [ReadView.Err].
+func (v *ReadView[N, W]) Neighbours(ctx context.Context, n N) iter.Seq2[N, W] {
+	return func(yield func(N, W) bool) {
+		if err := v.check(ctx); err != nil {
+			v.PagedReadFailed(err)
+			return
+		}
+		id, ok, err := v.resolve(ctx, n)
+		if err != nil {
+			v.PagedReadFailed(err)
+			return
+		}
+		if !ok {
+			return
+		}
+		s := v.Snapshot()
+		cur := v.g.c.Kernel.RelTraversalCursor()
+		defer cur.Close()
+		var rc *kernel.RelCursor
+		defer func() {
+			if rc != nil {
+				rc.Close()
+			}
+		}()
+		cur.Init(ctx, s, id, record.Outgoing, nil)
+		for i := 0; cur.Next(); i++ {
+			if i%scanCheckEvery == scanCheckEvery-1 {
+				if err := v.check(ctx); err != nil {
+					v.PagedReadFailed(err)
+					return
+				}
+			}
+			key, keyed, err := v.g.keys.KeyOf(ctx, cur.Other())
+			if err != nil {
+				v.PagedReadFailed(err)
+				return
+			}
+			if !keyed {
+				continue
+			}
+			w, err := v.weightOf(ctx, s, cur, &rc)
+			if err != nil {
+				v.PagedReadFailed(err)
+				return
+			}
+			if !yield(key, w) {
+				return
+			}
+		}
+		if err := cur.Err(); err != nil {
+			v.PagedReadFailed(err)
+		}
+	}
+}
+
+// weightOf decodes the weight of the traversal cursor's relationship: from
+// the D18 copy in the adjacency entry when the store keeps one, else from the
+// relationship record (opening *rc on first use).
+func (v *ReadView[N, W]) weightOf(ctx context.Context, s mvcc.Snapshot, cur *kernel.RelTraversalCursor, rc **kernel.RelCursor) (W, error) {
+	var zero W
+	g := v.g
+	if g.wcodec == nil {
+		return zero, nil
+	}
+	if word, ok := cur.Weight(); ok {
+		var b [8]byte
+		binary.LittleEndian.PutUint64(b[:], word)
+		w, _, err := g.wcodec.Decode(b[:g.weight.Width])
+		return w, err
+	}
+	if *rc == nil {
+		*rc = g.c.Kernel.RelCursor()
+	}
+	found, err := (*rc).Single(ctx, s, cur.RelID())
+	if err != nil {
+		return zero, err
+	}
+	if !found {
+		return zero, fmt.Errorf("%w: relationship %d of an adjacency entry", ErrRelNotFound, cur.RelID())
+	}
+	w, _, err := g.wcodec.Decode((*rc).Weight())
+	return w, err
+}

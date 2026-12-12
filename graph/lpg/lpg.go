@@ -440,6 +440,10 @@ func (sh *edgeLabelShard) clearOverflow(k edgeKey) int {
 // docs/benchmarks/node-growth-peak-2026-11-23.md and the bench/nodegrowth
 // benchmark.
 type Graph[N comparable, W any] struct {
+	// backend is the storage backend of a graph built by graph/lpg/paged, nil
+	// for the in-memory engine; see backend.go. Set once, before sharing.
+	backend Backend[N, W]
+
 	adj     *adjlist.AdjList[N, W]
 	reg     *LabelRegistry
 	pkeys   *PropertyKeyRegistry
@@ -2479,6 +2483,9 @@ func (g *Graph[N, W]) refuseIndexedRawEdgeWrite() error {
 // transaction holds an uncommitted write on the existence of the node it would
 // create or revive. The refusal is retryable. See [ErrDirectWriteConflict].
 func (g *Graph[N, W]) AddNode(n N) error {
+	if g.backend != nil {
+		return g.backend.AddNode(n)
+	}
 	if err := g.refuseIndexedRawWrite(); err != nil {
 		if id, ok := g.adj.Mapper().Lookup(n); ok && g.IsTombstonedStored(id) {
 			return err
@@ -2881,6 +2888,9 @@ func (g *Graph[N, W]) reviveInfo(n N, tx *writeCtx) {
 // transaction holds an uncommitted write on either endpoint's existence or
 // adjacency. The refusal is retryable. See [ErrDirectWriteConflict].
 func (g *Graph[N, W]) AddEdge(src, dst N, w W) error {
+	if g.backend != nil {
+		return g.backend.AddEdge(src, dst, w)
+	}
 	if err := g.refuseIndexedRawEdgeWrite(); err != nil {
 		return err
 	}
@@ -3243,6 +3253,9 @@ func (g *Graph[N, W]) NextEdgeHandle() uint64 { return g.nextEdgeHandle() }
 // entry the removal replaces, or any per-edge record of the pair. The refusal is
 // retryable. See [ErrDirectWriteConflict].
 func (g *Graph[N, W]) RemoveEdge(src, dst N) error {
+	if g.backend != nil {
+		return g.backend.RemoveEdge(src, dst)
+	}
 	if err := g.refuseIndexedRawEdgeWrite(); err != nil {
 		return err
 	}

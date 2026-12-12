@@ -1,0 +1,386 @@
+package paged
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync/atomic"
+
+	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
+	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/store/index"
+	"github.com/FlavioCFOliveira/GoGraph/store/record"
+	"github.com/FlavioCFOliveira/GoGraph/store/undo"
+	"github.com/FlavioCFOliveira/GoGraph/store/wal"
+)
+
+// Tx is one storage transaction of the paged engine: a snapshot registered in
+// the horizon, a write sequence (cid) per statement, and — from its first
+// write — a txid, an undo stream and the claim state of first-updater-wins.
+// Every write stamps the newest version of a record in place with the txid
+// (D1a) and appends the previous version to the undo stream; [Tx.Commit]
+// publishes them all at once (format §15.4) and [Tx.Rollback] undoes them
+// (format §15.5).
+//
+// # Boundary with store/txn (task 3445)
+//
+// Tx owns the storage-level transaction: claims, stamped writes, undo, the
+// commit record, the durability wait and publication. store/txn keeps its
+// public Op-buffering API and applies the buffer through a Tx at commit.
+//
+// # Statements
+//
+// Writes carry the transaction's current cid; [Tx.NextStatement] advances it.
+// A statement's reads ([Tx.View]) see the transaction's writes of earlier
+// statements only (gap analysis §13.7); the direct reads of this type
+// ([Tx.NodeID], [Tx.Snapshot]) see every own write.
+//
+// A Tx is owned by one goroutine; only its view's seam methods may be called
+// by the goroutines of its statement. It must not be used after Commit or
+// Rollback.
+type Tx[N comparable, W any] struct {
+	g *Graph[N, W]
+
+	flags     uint64
+	inherited mvcc.WaitQueue
+	entered   bool
+	slot      int
+	startTS   uint64
+	done      bool
+
+	txid atomic.Uint64
+	cid  atomic.Uint32
+	info *mvcc.CommitInfo
+	utx  *undo.Tx
+
+	claimant mvcc.Claimant
+	claims   *record.Claims
+	deltas   count.TxDeltas
+	prepared bool
+	// readErr is the first read failure recorded by the transaction's views;
+	// the transaction cannot commit once it is set.
+	readErr atomic.Pointer[error]
+
+	nw  record.NodeWrite
+	rw  record.RelWrite
+	rc  record.RelChange
+	ukw record.UserKeyWrite
+	iw  index.Writer
+	vb  record.VisBuffer
+
+	nbuf record.NodeBuffer
+	rbuf record.RelBuffer
+
+	scratch    scratch
+	walDeltas  []wal.CountDelta
+	schema     []schemaChange
+	createdIDs []uint64
+}
+
+// newTx returns an unstarted transaction of g with its working memory.
+func newTx[N comparable, W any](g *Graph[N, W]) *Tx[N, W] {
+	t := &Tx[N, W]{g: g}
+	t.claims = record.NewClaims(&t.claimant, g.c.Dense)
+	t.scratch.init()
+	return t
+}
+
+// start begins the transaction: register the snapshot (register before
+// reading the clock, mvcc.Horizon.EnterHolding), reset the claim state, cid 1.
+func (t *Tx[N, W]) start(flags uint64, inherited mvcc.WaitQueue) {
+	t.flags, t.inherited, t.entered, t.done = flags, inherited, false, false
+	t.slot = t.g.c.Horizon.EnterHolding()
+	t.startTS = t.g.c.Clock.ReadTS()
+	t.g.c.Horizon.Publish(t.slot, t.startTS)
+	t.claimant.Reset(t.g.c.Status, t.startTS)
+	t.claims.Reset(&t.claimant)
+	t.txid.Store(0)
+	t.cid.Store(1)
+	t.info, t.utx, t.prepared = nil, nil, false
+	t.readErr.Store(nil)
+	t.deltas.Reset()
+	t.schema = t.schema[:0]
+	t.createdIDs = t.createdIDs[:0]
+}
+
+// StartTS returns the transaction's snapshot timestamp.
+func (t *Tx[N, W]) StartTS() uint64 { return t.startTS }
+
+// TxID returns the transaction's txid, or 0 before its first write.
+func (t *Tx[N, W]) TxID() uint64 { return t.txid.Load() }
+
+// CID returns the current statement's write sequence.
+func (t *Tx[N, W]) CID() uint32 { return t.cid.Load() }
+
+// NextStatement starts the transaction's next statement: its writes carry a
+// new cid, and its view sees every write of the statements before it. It
+// returns the new cid.
+func (t *Tx[N, W]) NextStatement() uint32 { return t.cid.Add(1) }
+
+// Snapshot returns the snapshot the transaction's own direct reads use: its
+// start, its txid and every own write.
+func (t *Tx[N, W]) Snapshot() mvcc.Snapshot {
+	return mvcc.Snapshot{StartTS: t.startTS, TxID: t.txid.Load(), CID: mvcc.AllOwnWrites}
+}
+
+// statementSnapshot is the snapshot of the current statement's reads: own
+// writes of earlier statements only.
+func (t *Tx[N, W]) statementSnapshot() mvcc.Snapshot {
+	return mvcc.Snapshot{StartTS: t.startTS, TxID: t.txid.Load(), CID: t.cid.Load()}
+}
+
+// CountDeltas returns the transaction's uncommitted count deltas, or nil when
+// it has none.
+func (t *Tx[N, W]) CountDeltas() *count.TxDeltas {
+	if t.deltas.Len() == 0 {
+		return nil
+	}
+	return &t.deltas
+}
+
+// Doomed returns the conflict that doomed the transaction, or nil.
+func (t *Tx[N, W]) Doomed() *mvcc.Conflict { return t.claimant.Doomed() }
+
+// View returns the read view of the transaction's current statement: the
+// Cypher paged read seam over the transaction's snapshot and cid. It stays
+// valid until the transaction ends.
+func (t *Tx[N, W]) View() *ReadView[N, W] {
+	return &ReadView[N, W]{g: t.g, tx: t, slot: -1}
+}
+
+// recordReadFailure records the first read failure of the transaction.
+func (t *Tx[N, W]) recordReadFailure(err error) {
+	if err != nil {
+		t.readErr.CompareAndSwap(nil, &err)
+	}
+}
+
+// ReadFailure returns the first read failure recorded by the transaction's
+// views, or nil.
+func (t *Tx[N, W]) ReadFailure() error {
+	if p := t.readErr.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+// AddDegree implements record.DegreeDeltas: the dense degree counters of
+// the transaction's adjacency writes.
+func (t *Tx[N, W]) AddDegree(node uint64, relType uint32, d record.Dir, delta int64) {
+	t.deltas.Add(count.DegreeKey(node, relType, keyDir(d)), delta)
+}
+
+// keyDir maps an adjacency direction code to a count-key direction code.
+func keyDir(d record.Dir) count.KeyDir {
+	switch d {
+	case record.DirLoop:
+		return count.DirLoop
+	case record.DirIn:
+		return count.DirIn
+	default:
+		return count.DirOut
+	}
+}
+
+// checkUsable refuses a write of an ended, doomed or failed transaction.
+func (t *Tx[N, W]) checkUsable(ctx context.Context) error {
+	if t.done {
+		return ErrTxDone
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if d := t.claimant.Doomed(); d != nil {
+		return d
+	}
+	if err := t.ReadFailure(); err != nil {
+		return err
+	}
+	return t.g.usable()
+}
+
+// ensureWriter makes the transaction a writer at its first write: it mints
+// the txid on an undo stream (mvcc.CommitStatus.Begin), enters the wait table
+// when bounded (before the first stamp reaches a page), binds the claim state
+// and starts the undo side, then sets the cid of every working write.
+func (t *Tx[N, W]) ensureWriter(ctx context.Context) error {
+	if err := t.checkUsable(ctx); err != nil {
+		return err
+	}
+	if t.utx != nil {
+		t.setCID()
+		return nil
+	}
+	g := t.g
+	txid, info, err := g.c.Status.Begin(ctx, t.flags&(mvcc.ImplicitTxBit|mvcc.BoundedTxBit))
+	if err != nil {
+		return fmt.Errorf("paged: begin write transaction: %w", err)
+	}
+	if t.flags&mvcc.BoundedTxBit != 0 {
+		g.c.Waits.Enter(txid, t.inherited)
+		t.inherited, t.entered = mvcc.WaitQueue{}, true
+	}
+	utx, err := g.c.Undo.Begin(ctx, txid)
+	if err != nil {
+		// Nothing was stamped: give the stream back as an empty abort.
+		aerr := g.c.Status.Abort(txid, g.c.Clock.ReadTS())
+		t.leaveWaits(txid)
+		return errors.Join(fmt.Errorf("paged: begin undo stream: %w", err), aerr)
+	}
+	t.txid.Store(txid)
+	t.info, t.utx = info, utx
+	t.claimant.Bind(txid)
+	g.counters.BeginWriter(txid)
+	stream := uint32(utx.Stream())
+	t.nw.Tx, t.rw.Tx = utx, utx
+	t.rc.Tx, t.rc.RelClaim, t.rc.NodeClaim, t.rc.Degrees = utx, t.claims.RelClaim(), t.claims.NodeClaim(), t
+	t.ukw = record.UserKeyWrite{Tx: utx, Claims: &t.claimant, Chain: utx.ChainUndo(), Hint: stream}
+	t.iw.Tx = utx
+	t.setCID()
+	return nil
+}
+
+// setCID stamps the current cid on every working write.
+func (t *Tx[N, W]) setCID() {
+	cid := t.cid.Load()
+	t.nw.CID, t.rw.CID, t.rc.CID, t.ukw.CID, t.iw.CID = cid, cid, cid, cid, cid
+}
+
+// chainWrite names a chain written for record owner in this transaction.
+func (t *Tx[N, W]) chainWrite(owner uint64) record.ChainWrite {
+	return record.ChainWrite{Undo: t.utx.ChainUndo(), TxID: t.txid.Load(), Owner: owner, Hint: t.ukw.Hint}
+}
+
+// leaveWaits removes a bounded transaction from the wait table, after its
+// commit-status entry was published.
+func (t *Tx[N, W]) leaveWaits(txid uint64) {
+	if t.entered {
+		t.g.c.Waits.Leave(txid)
+		t.entered = false
+	}
+}
+
+// Commit commits the transaction (format §15.4): refuse when a read failed or
+// a conflict doomed it (rolled back), reserve the count deltas, allocate the
+// commit timestamp before the WAL force, append the COMMIT record carrying
+// the deltas, wait for it to be durable (group commit), then publish —
+// COMMITTED in the commit-status table, the deltas in the count store, the
+// frontier — and release the stream. A transaction that wrote nothing only
+// releases its snapshot. A durability failure fail-stops the store: the
+// commit is neither published nor rolled back, and every later operation is
+// refused with an error wrapping pagefile.ErrStoreUnavailable.
+//
+// The transaction ends whatever Commit returns.
+func (t *Tx[N, W]) Commit(ctx context.Context) error {
+	if t.done {
+		return ErrTxDone
+	}
+	defer t.finish()
+	if err := t.ReadFailure(); err != nil {
+		return errors.Join(fmt.Errorf("%w: %w", ErrReadFailed, err), t.rollback(context.WithoutCancel(ctx)))
+	}
+	if d := t.claimant.Doomed(); d != nil {
+		return errors.Join(d, t.rollback(context.WithoutCancel(ctx)))
+	}
+	if t.utx == nil {
+		return nil
+	}
+	g := t.g
+	txid := t.txid.Load()
+	if err := g.c.Counts.Prepare(&t.deltas); err != nil {
+		return errors.Join(err, t.rollback(context.WithoutCancel(ctx)))
+	}
+	t.prepared = true
+	if err := g.c.Status.AwaitCommitSlot(ctx, g.c.Clock); err != nil {
+		return errors.Join(err, t.rollback(context.WithoutCancel(ctx)))
+	}
+	ts := g.c.Clock.AllocateFor(t.info, false)
+	t.walDeltas = t.deltas.AppendWAL(t.walDeltas[:0])
+	lsn, err := t.utx.LogCommit(ctx, ts, t.walDeltas)
+	if err != nil {
+		g.c.Clock.AbandonCommit(t.info, ts)
+		return errors.Join(err, t.rollback(context.WithoutCancel(ctx)))
+	}
+	if err := g.c.WAL.SyncGroup(lsn); err != nil {
+		g.c.Clock.AbandonCommit(t.info, ts)
+		g.c.Counts.Abandon(&t.deltas)
+		t.prepared = false
+		return g.failStop(fmt.Errorf("commit record not durable: %w", err))
+	}
+	if err := g.c.Status.Commit(txid, ts); err != nil {
+		return g.failStop(fmt.Errorf("publish commit: %w", err))
+	}
+	g.c.Counts.Apply(t.utx.Stream(), ts, &t.deltas)
+	t.prepared = false
+	g.c.Clock.PublishCommit(t.info, ts)
+	t.utx.Release()
+	t.utx = nil
+	rerr := g.c.Status.Release(txid)
+	t.leaveWaits(txid)
+	g.counters.Commit(txid)
+	g.counters.EndWriter(txid)
+	g.c.Purger.Notify()
+	if rerr != nil {
+		return g.failStop(fmt.Errorf("release stream: %w", rerr))
+	}
+	return t.applySchema(ctx)
+}
+
+// Rollback aborts the transaction (format §15.5): its writes are undone by
+// the undo rollback pool — the commit-status entry goes ABORTING, every undo
+// record becomes a CLR, END closes it, the entry becomes ABORTED — and the
+// waiters it blocked are released. When ctx ends first the rest of the
+// rollback is finished by the background pool and Rollback returns ctx's
+// error; the transaction stays invisible throughout. The transaction ends
+// whatever Rollback returns.
+func (t *Tx[N, W]) Rollback(ctx context.Context) error {
+	if t.done {
+		return ErrTxDone
+	}
+	defer t.finish()
+	return t.rollback(ctx)
+}
+
+// rollback is the body of [Tx.Rollback], also run by a failed Commit.
+func (t *Tx[N, W]) rollback(ctx context.Context) error {
+	g := t.g
+	if t.prepared {
+		g.c.Counts.Abandon(&t.deltas)
+		t.prepared = false
+	}
+	if d := t.claimant.Doomed(); d != nil {
+		g.counters.Conflict(mvcc.ConflictStoreIndex(d.Store))
+	}
+	if t.utx == nil {
+		return nil
+	}
+	txid := t.txid.Load()
+	utx := t.utx
+	t.utx = nil
+	err := g.c.Rollback.Rollback(ctx, utx)
+	if errors.Is(err, undo.ErrTxState) {
+		// The undo side was not rolled back (an applied, unlogged record:
+		// the store has failed). Release it; the store refuses further work.
+		utx.Release()
+		err = g.failStop(err)
+	}
+	t.leaveWaits(txid)
+	g.counters.Abort(txid)
+	g.counters.EndWriter(txid)
+	g.c.Purger.Notify()
+	return err
+}
+
+// finish releases the snapshot, hands an unused inherited wait queue on and
+// returns the transaction to the pool.
+func (t *Tx[N, W]) finish() {
+	t.done = true
+	t.g.c.Waits.HandOff(t.inherited)
+	t.inherited = mvcc.WaitQueue{}
+	t.g.unpin(t.slot)
+	t.scratch.trim()
+	t.g.txPool.Put(t)
+}
+
+// CreatedNodes appends the ids of the nodes the transaction created to dst.
+func (t *Tx[N, W]) CreatedNodes(dst []uint64) []uint64 { return append(dst, t.createdIDs...) }

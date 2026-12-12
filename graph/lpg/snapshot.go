@@ -136,6 +136,9 @@ type Snapshot struct {
 	// walks therefore promise each object's committed state as of its visit,
 	// not one instant for the whole walk.
 	owned [4]pinnedVerdict
+	// backend is the storage backend's state of a snapshot built by
+	// [NewBackendSnapshot]; nil for the in-memory engine's snapshots.
+	backend any
 }
 
 // snapMemo is a shared snapshot's verdict memo; see [Snapshot.memo].
@@ -304,6 +307,9 @@ func (s *Snapshot) TxID() uint64 { return s.txID }
 //
 // Safe for concurrent use.
 func (g *Graph[N, W]) BeginRead() *Snapshot {
+	if g.backend != nil {
+		return g.backend.BeginRead()
+	}
 	if !g.mvccArmed {
 		return nil
 	}
@@ -366,6 +372,10 @@ func (s *Snapshot) InternWatermark() *graph.MapperWatermark {
 // Safe for concurrent use.
 func (g *Graph[N, W]) EndRead(s *Snapshot) {
 	if s == nil {
+		return
+	}
+	if g.backend != nil {
+		g.backend.EndRead(s)
 		return
 	}
 	g.horizon.Leave(s.slot)

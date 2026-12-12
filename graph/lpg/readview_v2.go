@@ -42,6 +42,9 @@ const liveScanChunk = 1024
 //
 // Safe for concurrent use.
 func (g *Graph[N, W]) Order(ctx context.Context) (uint64, error) {
+	if g.backend != nil {
+		return g.backend.Order(ctx)
+	}
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
@@ -59,6 +62,9 @@ func (g *Graph[N, W]) Order(ctx context.Context) (uint64, error) {
 //
 // Safe for concurrent use.
 func (g *Graph[N, W]) Size(ctx context.Context) (uint64, error) {
+	if g.backend != nil {
+		return g.backend.Size(ctx)
+	}
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
@@ -73,6 +79,9 @@ func (g *Graph[N, W]) Size(ctx context.Context) (uint64, error) {
 //
 // Safe for concurrent use.
 func (g *Graph[N, W]) HasEdge(ctx context.Context, src, dst N) (bool, error) {
+	if g.backend != nil {
+		return g.backend.HasEdge(ctx, src, dst)
+	}
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
@@ -92,6 +101,9 @@ func (g *Graph[N, W]) HasEdge(ctx context.Context, src, dst N) (bool, error) {
 //
 // Safe for concurrent use.
 func (g *Graph[N, W]) View(ctx context.Context) (graph.View[N, W], error) {
+	if g.backend != nil {
+		return g.backend.View(ctx)
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

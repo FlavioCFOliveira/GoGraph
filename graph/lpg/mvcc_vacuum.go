@@ -388,6 +388,20 @@ func (g *Graph[N, W]) Close() error { return g.CloseCtx(context.Background()) }
 // line between the part of a teardown that must always run and the part a caller
 // may bound.
 func (g *Graph[N, W]) CloseCtx(ctx context.Context) error {
+	if g.backend != nil {
+		// A backed graph's skeleton vacuum is closed first; the backend then
+		// stops its own goroutines and closes its files.
+		if err := g.closeVacuum(ctx); err != nil {
+			return err
+		}
+		return g.backend.Close(ctx)
+	}
+	return g.closeVacuum(ctx)
+}
+
+// closeVacuum is the in-memory engine's part of [Graph.CloseCtx]: it stops
+// the vacuum and waits, bounded by ctx, for its goroutine to exit.
+func (g *Graph[N, W]) closeVacuum(ctx context.Context) error {
 	g.vac.closeOnce.Do(func() {
 		g.vac.mu.Lock()
 		g.vac.closed = true
