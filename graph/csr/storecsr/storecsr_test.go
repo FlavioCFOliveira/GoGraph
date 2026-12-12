@@ -627,6 +627,11 @@ func (c *errCtx) Err() error {
 // TestBuildCancel proves cancellation at every point the build observes it:
 // whichever ctx poll first reports cancellation, Build returns
 // context.Canceled and no CSR, with every reservation released.
+//
+// The number of polls is not fixed: page faults and optimistic-read retries
+// in the cursors poll ctx too, so two builds of one snapshot may differ by a
+// few polls. A build that completed without reaching poll from never observed
+// the cancellation and is not a failure; a build that reached it must fail.
 func TestBuildCancel(t *testing.T) {
 	l := loadShape(t, shapegen.Star(40, true), modes[1])
 	src := pin(t, l.g, int64Decoder())
@@ -643,9 +648,18 @@ func TestBuildCancel(t *testing.T) {
 	}
 	for from := int64(1); from <= polls; from++ {
 		acct := newAccount(t, 0)
-		c, err := storecsr.Build(&errCtx{Context: context.Background(), from: from}, src, f, acct)
+		ec := &errCtx{Context: context.Background(), from: from}
+		c, err := storecsr.Build(ec, src, f, acct)
+		if err == nil && ec.n < from {
+			// This build made fewer polls than the probe: poll from never happened.
+			c.Release()
+			if acct.Used() != 0 {
+				t.Fatalf("released build at poll %d: Used %d", from, acct.Used())
+			}
+			continue
+		}
 		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("cancelled at poll %d of %d: err = %v", from, polls, err)
+			t.Fatalf("cancelled at poll %d of %d (this build polled %d times): err = %v", from, polls, ec.n, err)
 		}
 		if c != nil || acct.Used() != 0 {
 			t.Fatalf("cancelled at poll %d: CSR %v, Used %d", from, c != nil, acct.Used())
