@@ -62,7 +62,8 @@ func touchAll() []pOp {
 
 // TestCommitOps_FailureBeforeCommitLeavesNothing: a buffer that writes every
 // seeded record and then fails — by a refused op, a constraint of the record
-// model, a missing relationship, or a cancelled context — returns the error,
+// model, an unknown handle, a nested list value, or a cancelled context —
+// returns the error,
 // leaves no write visible to a new snapshot, restores every touched record
 // (abort via undo), leaves the count store as it was, and keeps the store
 // usable.
@@ -79,7 +80,9 @@ func TestCommitOps_FailureBeforeCommitLeavesNothing(t *testing.T) {
 		{name: "refused-second-type", last: []pOp{opEdge("r", "p", 0), opEdgeLabel("r", "p", "X"), opEdgeLabel("r", "p", "Y")}, want: txn.ErrNotSupportedByPagedStore},
 		{name: "refused-retype", last: []pOp{opEdgeLabel("p", "q", "Other")}, want: txn.ErrNotSupportedByPagedStore},
 		{name: "node-with-relationships", last: []pOp{opRemoveNode("q")}, want: paged.ErrNodeHasRelationships},
-		{name: "missing-relationship", last: []pOp{opEdgeProp("r", "q", "k", 1)}, want: paged.ErrRelNotFound},
+		{name: "nested-list-node", last: []pOp{{Kind: txn.OpSetNodeProperty, Src: "p", Key: "k", Value: nestedList()}}, want: txn.ErrNestedPropertyList},
+		{name: "nested-list-new-edge", last: []pOp{opEdge("r", "q", 0), {Kind: txn.OpSetEdgeProperty, Src: "r", Dst: "q", Key: "k", Value: nestedList()}}, want: txn.ErrNestedPropertyList},
+		{name: "nested-list-edge-handle", last: []pOp{{Kind: txn.OpSetEdgePropertyByHandle, Src: "p", Dst: "q", Handle: 1, Key: "k", Value: nestedList()}}, want: txn.ErrNestedPropertyList},
 		{name: "unknown-handle", last: []pOp{opEdgePropH("p", "q", 1<<40, "k", 1)}, want: paged.ErrRelNotFound},
 		{name: "cancelled-context", ctx: func(ctx context.Context) context.Context {
 			c, cancel := context.WithCancel(ctx)
@@ -617,4 +620,35 @@ func TestNewStore_Wiring(t *testing.T) {
 	if err := e.s.Begin().Commit(); err != nil {
 		t.Fatalf("empty Commit = %v", err)
 	}
+}
+
+// nestedList is a list property value holding a list: not a property value.
+func nestedList() lpg.PropertyValue {
+	return lpg.ListValue([]lpg.PropertyValue{lpg.ListValue([]lpg.PropertyValue{lpg.Int64Value(1)})})
+}
+
+// TestCommitOps_EdgeOpOnAbsentPairIsNoOp: an edge label or property op on a
+// (src, dst) pair with no relationship — endpoints absent, or present and
+// unlinked — is a no-op, as in the in-memory engine; the rest of the buffer
+// commits and no node is created for an absent endpoint.
+func TestCommitOps_EdgeOpOnAbsentPairIsNoOp(t *testing.T) {
+	t.Parallel()
+	e := openEnv(t)
+	before := seed(t, e)
+	e.commitOps(t,
+		opEdgeLabel("ghost", "phantom", "X"),
+		opEdgeProp("ghost", "phantom", "k", 1),
+		opEdgeLabel("r", "q", "X"),
+		opEdgeProp("r", "q", "k", 1),
+		opProp("r", "after", 1),
+	)
+	after := readState(t, e.g)
+	want := slices.Clone(before.lines)
+	for i, l := range want {
+		if l == "N r [] {}" {
+			want[i] = "N r [] {after=i1}"
+		}
+	}
+	sameLines(t, "after the no-op edge ops", want, after.lines)
+	checkCounts(t, e.g, after)
 }

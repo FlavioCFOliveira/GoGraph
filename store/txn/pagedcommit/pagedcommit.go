@@ -28,7 +28,11 @@
 //     type of the paged engine is fixed at creation.
 //   - A handle names the relationship an [txn.OpAddEdgeH] earlier in the buffer
 //     created, or else an existing relationship's record id. A (src, dst) pair
-//     names the first relationship from src to dst the transaction sees.
+//     names the first relationship from src to dst the transaction sees; a
+//     label or property op on a pair with no relationship is a no-op, as in
+//     the in-memory engine.
+//   - A property value that is a list holding a list is refused with an error
+//     wrapping [txn.ErrNestedPropertyList], as in the in-memory engine.
 //   - A label op on an existing relationship succeeds only when it names the
 //     relationship's type; [txn.OpRemoveEdgeInstanceByHandle] (metadata
 //     without adjacency) and the schema-DDL ops are refused with an error
@@ -253,6 +257,12 @@ func (a *applier[N, W]) apply(ctx context.Context, tx *paged.Tx[N, W], ops []txn
 
 // applyOp writes one op.
 func (a *applier[N, W]) applyOp(ctx context.Context, op *txn.Op[N, W]) error {
+	switch op.Kind {
+	case txn.OpSetNodeProperty, txn.OpSetEdgeProperty, txn.OpSetEdgePropertyByHandle:
+		if err := checkFlatList(op.Value); err != nil {
+			return err
+		}
+	}
 	if done, err := a.applyEdgeOp(ctx, op); done {
 		return err
 	}
@@ -304,11 +314,8 @@ func (a *applier[N, W]) edgeOp(ctx context.Context, op *txn.Op[N, W]) error {
 			return err
 		}
 		id, ok, err := a.pairRel(ctx, op.Src, op.Dst)
-		if err != nil {
+		if err != nil || !ok {
 			return err
-		}
-		if !ok {
-			return fmt.Errorf("%w: no relationship between the endpoints", paged.ErrRelNotFound)
 		}
 		return a.checkType(ctx, id, op.Label)
 
@@ -330,11 +337,8 @@ func (a *applier[N, W]) edgeOp(ctx context.Context, op *txn.Op[N, W]) error {
 			return err
 		}
 		id, ok, err := a.pairRel(ctx, op.Src, op.Dst)
-		if err != nil {
+		if err != nil || !ok {
 			return err
-		}
-		if !ok {
-			return fmt.Errorf("%w: no relationship between the endpoints", paged.ErrRelNotFound)
 		}
 		return a.tx.SetRelProperty(ctx, id, op.Key, op.Value)
 
@@ -542,6 +546,23 @@ func (a *applier[N, W]) flush(ctx context.Context) error {
 	}
 	if p.handle != 0 {
 		a.handles[p.handle] = id
+	}
+	return nil
+}
+
+// checkFlatList refuses a list property value with a list element, with an
+// error wrapping [txn.ErrNestedPropertyList] — the in-memory engine's refusal
+// (store/txn checkFlatPropertyList), so a caller tests one sentinel on both
+// engines. It inspects only the first level: any list element is refused.
+func checkFlatList(v lpg.PropertyValue) error {
+	if v.Kind() != lpg.PropList {
+		return nil
+	}
+	elems, _ := v.List()
+	for i := range elems {
+		if elems[i].Kind() == lpg.PropList {
+			return fmt.Errorf("%w: element %d of the list is itself a list", txn.ErrNestedPropertyList, i)
+		}
 	}
 	return nil
 }

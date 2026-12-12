@@ -169,9 +169,21 @@ func (w *AdjWrite) check() error {
 	return nil
 }
 
-// conflict returns the serialization conflict of node.
+// conflict returns the serialization conflict of node when no single
+// version blocks the write: the adjacency kept changing form under the
+// writer's retries.
 func conflict(node uint64) error {
 	return fmt.Errorf("%w: node %d", mvcc.ErrSerializationConflict, node)
+}
+
+// blockedBy returns the serialization conflict of w's transaction on node
+// whose write is refused by the version stamped stamp — another transaction's
+// txid while it is in flight. The [*mvcc.Conflict] names that writer
+// (HeadTS), so the engine's write loop can wait it out and re-run
+// (mvcc.CommitStatus.MayWait; task 3498). Its StartTS is 0: the record layer
+// does not know the writer's snapshot.
+func blockedBy(w *AdjWrite, node, stamp uint64) error {
+	return fmt.Errorf("%w: node %d", mvcc.NewConflict(mvcc.StoreAdjacency, stamp, 0, w.Tx.TxID()), node)
 }
 
 // settled reports whether a version stamped stamp is committed or the
@@ -208,7 +220,7 @@ func (s *DenseStore) copyStamp(node, stamp, own uint64) (uint64, error) {
 	case mvcc.StatusInvalid:
 		return 0, corrupt("version stamped by a txid never minted")
 	}
-	return 0, conflict(node)
+	return 0, fmt.Errorf("%w: node %d", mvcc.NewConflict(mvcc.StoreAdjacency, stamp, 0, own), node)
 }
 
 // denseHere reports whether type t of node is dense for w's transaction: t is
@@ -230,7 +242,7 @@ func (s *DenseStore) denseHere(ctx context.Context, w *AdjWrite, rec *NodeRecord
 	node, stamp, ptr := rec.ID, h.Stamp, h.UndoPtr
 	for range denseWalkMax {
 		if ptr.IsNull() {
-			return false, conflict(node) // the node was created in flight
+			return false, blockedBy(w, node, stamp) // the node was created in flight
 		}
 		if err := ctx.Err(); err != nil {
 			return false, err
@@ -240,7 +252,7 @@ func (s *DenseStore) denseHere(ctx context.Context, w *AdjWrite, rec *NodeRecord
 			return false, err
 		}
 		if u.Flags&undo.FlagInserted != 0 {
-			return false, conflict(node)
+			return false, blockedBy(w, node, stamp)
 		}
 		prev := HeaderFromWords(u.PrevHeader)
 		if prev.Stamp == stamp {
@@ -252,7 +264,7 @@ func (s *DenseStore) denseHere(ctx context.Context, w *AdjWrite, rec *NodeRecord
 			return false, err
 		}
 		if !img.Slot.Header.InUse() {
-			return false, conflict(node)
+			return false, blockedBy(w, node, stamp)
 		}
 		b, err := s.nodes.VersionBody(ctx, node, &img, &w.node.cur)
 		if err != nil {
@@ -263,11 +275,11 @@ func (s *DenseStore) denseHere(ctx context.Context, w *AdjWrite, rec *NodeRecord
 			return false, err
 		}
 		if !pb.IsDenseType(t) {
-			return false, conflict(node)
+			return false, blockedBy(w, node, stamp)
 		}
 		return true, nil
 	}
-	return false, conflict(node)
+	return false, blockedBy(w, node, stamp)
 }
 
 // placement reads node's newest version into w.node.cur and reports whether
@@ -288,7 +300,7 @@ func (s *DenseStore) placement(ctx context.Context, w *AdjWrite, node uint64, t 
 			return false, err
 		}
 		if !ok {
-			return false, conflict(node)
+			return false, blockedBy(w, node, rec.Slot.Header.Stamp)
 		}
 		return false, fmt.Errorf("%w: node %d is deleted", ErrInvalidNode, node)
 	}
@@ -401,7 +413,7 @@ func (s *DenseStore) updateEntry(ctx context.Context, w *AdjWrite, node uint64, 
 		return false, err
 	}
 	if !ok {
-		return false, conflict(node)
+		return false, blockedBy(w, node, cur.Header.Stamp)
 	}
 	if cur.Deleted() {
 		return false, nil
@@ -738,7 +750,7 @@ func (s *DenseStore) recheckNode(ctx context.Context, w *AdjWrite, node uint64) 
 	if h.Stamp == w.Tx.TxID() {
 		return fmt.Errorf("%w: node %d is deleted", ErrInvalidNode, node)
 	}
-	return conflict(node)
+	return blockedBy(w, node, h.Stamp)
 }
 
 // planInline is the node plan of a change of one inline entry: claim, then

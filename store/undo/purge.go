@@ -373,6 +373,10 @@ type Purger struct {
 	lag           atomic.Uint64
 
 	starts, exits, passes, txs, recs, actionsN, ids, advances, pagesFreed, deferred, busy atomic.Uint64
+
+	// loadFault is a test seam (export_test.go): when set, loadPage calls it
+	// before copying a page and returns its error. Nil outside tests.
+	loadFault atomic.Pointer[func(page uint64) error]
 }
 
 // freePage is one page an ADVANCE frees.
@@ -1012,6 +1016,11 @@ func (p *Purger) loadPage(ctx context.Context, page uint64, i int, fresh bool) (
 	if err := p.s.checkPage(page); err != nil {
 		return nil, p.s.fail(err)
 	}
+	if f := p.loadFault.Load(); f != nil {
+		if err := (*f)(page); err != nil {
+			return nil, err
+		}
+	}
 	if err := p.copy(ctx, page, 8, p.img[8:], &p.hdr, true); err != nil {
 		return nil, err
 	}
@@ -1205,7 +1214,16 @@ func (p *Purger) purgeHead(ctx context.Context, i int, budget *int) (fin bool, e
 // the end; false when the budget ran out (ps.walk holds the resume position) or
 // the end is a full page's end not yet followed by a page (ps.end is then that
 // position, which fails shapeOK).
-func (p *Purger) walk(ctx context.Context, i int, budget *int) (bool, error) {
+//
+// Every return with an error leaves ps.walk at the first record not yet
+// handed to the RecordPurger (the failing record itself when its purge
+// failed), so the next pass never hands a record twice. A record handed twice
+// is not harmless at runtime: the guard of a rolled-back insert (slot free,
+// free bit clear) also holds once an allocator has taken the released id and
+// not yet written its slot, and the second release would hand the id out
+// twice (task 3498 FINDING; a busy page latch under pagecache.TryOnly made
+// this routine).
+func (p *Purger) walk(ctx context.Context, i int, budget *int) (found bool, err error) {
 	ps := &p.streams[i]
 	tx := PurgeTx{TxID: ps.txid, State: ps.state}
 	if ps.state == TxCommitted {
@@ -1216,6 +1234,11 @@ func (p *Purger) walk(ctx context.Context, i int, budget *int) (bool, error) {
 	if pos == 0 {
 		pos = MakePtr(ps.tx.Page(), ps.tx.Offset()+TxHdrBytes)
 	}
+	defer func() {
+		if err != nil {
+			ps.walk = pos
+		}
+	}()
 	refreshed := false
 	for {
 		if *budget <= 0 {
@@ -1223,7 +1246,6 @@ func (p *Purger) walk(ctx context.Context, i int, budget *int) (bool, error) {
 			return false, nil
 		}
 		if err := ctx.Err(); err != nil {
-			ps.walk = pos
 			return false, err
 		}
 		page, off := pos.Page(), int(pos.Offset())
@@ -1257,7 +1279,6 @@ func (p *Purger) walk(ctx context.Context, i int, budget *int) (bool, error) {
 			}
 			if needRecords && kind == KindUpdate {
 				if err := p.visit(ctx, i, tx, page, off, n); err != nil {
-					ps.walk = pos
 					return false, err
 				}
 			}

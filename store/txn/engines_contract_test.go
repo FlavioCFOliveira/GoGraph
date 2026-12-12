@@ -556,9 +556,9 @@ func TestEngines_NoPartialTransactionObservable(t *testing.T) {
 }
 
 // Ports TestCommitRefusesNestedPropertyList_NothingDurable_2783 (observable
-// half): a nested list is not a property value; its commit is refused and
-// writes nothing. The error identity differs by engine: txn.ErrNestedPropertyList
-// on v4, the record layer's invalid-value error on the paged engine.
+// half): a nested list is not a property value; its commit is refused with an
+// error wrapping txn.ErrNestedPropertyList on both engines (coordinator
+// decision on task 3498) and writes nothing.
 func TestEngines_NestedListRefused(t *testing.T) {
 	t.Parallel()
 	nested := lpg.ListValue([]lpg.PropertyValue{lpg.ListValue([]lpg.PropertyValue{lpg.Int64Value(1)})})
@@ -582,12 +582,57 @@ func TestEngines_NestedListRefused(t *testing.T) {
 			if err == nil {
 				t.Fatalf("edge=%v: a nested list property was accepted", edge)
 			}
-			if e.name == "v4" && !errors.Is(err, txn.ErrNestedPropertyList) {
-				t.Fatalf("edge=%v: v4 error = %v, want ErrNestedPropertyList", edge, err)
+			if !errors.Is(err, txn.ErrNestedPropertyList) {
+				t.Fatalf("edge=%v: error = %v, want ErrNestedPropertyList", edge, err)
 			}
 			f.read(t, func(v engineView) {
 				if v.labels("a") != nil || v.edges("a", "b") != nil {
 					t.Fatalf("edge=%v: a refused commit wrote", edge)
+				}
+			})
+		}
+	})
+}
+
+// Ports TestTx_SetEdgeLabel_NoEdge: an edge label or property op on a pair
+// with no relationship — endpoints absent, or present and unlinked — commits
+// as a no-op with the rest of its buffer on both engines (coordinator decision
+// on task 3498).
+func TestEngines_EdgeOpOnAbsentPairIsNoOp(t *testing.T) {
+	t.Parallel()
+	eachEngine(t, func(t *testing.T, e engine) {
+		f := e.open(t, 0)
+		commit(t, f.s, func(tx *txn.Tx[string, int64]) {
+			must(t, "SetNodeLabel a", tx.SetNodeLabel("a", "L"))
+			must(t, "SetNodeLabel b", tx.SetNodeLabel("b", "L"))
+		})
+		cases := []struct {
+			name string
+			op   func(tx *txn.Tx[string, int64]) error
+		}{
+			{"label-absent-endpoints", func(tx *txn.Tx[string, int64]) error { return tx.SetEdgeLabel("ghost", "phantom", "KNOWS") }},
+			{"label-unlinked-endpoints", func(tx *txn.Tx[string, int64]) error { return tx.SetEdgeLabel("a", "b", "KNOWS") }},
+			{"property-absent-endpoints", func(tx *txn.Tx[string, int64]) error {
+				return tx.SetEdgeProperty("ghost", "phantom", "k", lpg.Int64Value(1))
+			}},
+			{"property-unlinked-endpoints", func(tx *txn.Tx[string, int64]) error {
+				return tx.SetEdgeProperty("a", "b", "k", lpg.Int64Value(1))
+			}},
+		}
+		for i, c := range cases {
+			commit(t, f.s, func(tx *txn.Tx[string, int64]) {
+				must(t, c.name, c.op(tx))
+				must(t, "SetNodeProperty", tx.SetNodeProperty("a", "n", lpg.Int64Value(int64(i))))
+			})
+			f.read(t, func(v engineView) {
+				if v.edges("a", "b") != nil || v.edges("ghost", "phantom") != nil {
+					t.Fatalf("%s: a relationship appeared", c.name)
+				}
+				if v.labels("ghost") != nil || len(v.props("ghost")) != 0 {
+					t.Fatalf("%s: an absent endpoint was written", c.name)
+				}
+				if got := v.props("a")["n"]; got != lpg.Int64Value(int64(i)) {
+					t.Fatalf("%s: the rest of the buffer did not commit: n = %v", c.name, got)
 				}
 			})
 		}
