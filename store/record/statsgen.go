@@ -305,12 +305,17 @@ func (s *StatsStore) Read(ctx context.Context, maxBytes uint64, yield func(Stats
 // Atomicity: a failure or crash before the META_SET record leaves the previous
 // set current and the partial new one reclaimable (it is retired by the next
 // Replace or Recover); once that record is durable the new set is current.
-// An error wrapping [ErrStatsCleanup] means the new set is current and only
-// the retirement of the replaced one is pending. Every other error leaves the
-// previous set current.
+// Durability: Replace forces the WAL past the META_SET record before it
+// retires the replaced generation, so a nil return or an error wrapping
+// [ErrStatsCleanup] means the new set survives a crash. An error wrapping
+// [ErrStatsCleanup] means the new set is current and only the retirement of
+// the replaced one is pending. A failure of that WAL force poisons the log and
+// stops the store: which set recovery finds current is then undetermined.
+// Every other error leaves the previous set current.
 //
 // Replace spawns no goroutine; it waits on the store's semaphore and on WAL
-// credits honouring ctx. It reads the STATS entries of the non-current
+// credits honouring ctx, and on one WAL group fsync that does not honour ctx
+// (the published record cannot be withdrawn). It reads the STATS entries of the non-current
 // generations and their chains, and writes one SYS record per inline bundle,
 // one per chain page plus one per chained bundle, one META_SET, and per
 // retired entry one PAGE_RETIRE per space-map page plus one delete.
@@ -350,6 +355,20 @@ func (s *StatsStore) Replace(ctx context.Context, bundles iter.Seq2[StatsBundle,
 		// The partial generation is not current; retire it now when
 		// possible, else the next Replace or Recover does.
 		return errors.Join(werr, s.retireAllBut(ctx, cur))
+	}
+	// Force the log past the META_SET record before reporting success
+	// (sprint DECISION 559): the records are redo-only and nothing else
+	// forces them, so without this a crash after a successful return would
+	// reopen with generation cur. InsertPos, read after the append, is at or
+	// past the record's LSN, so SyncGroup's one group fsync covers it (and at
+	// most later frames of concurrent appenders). SyncGroup does not take ctx
+	// on purpose, as on the commit path: the record is in the log buffer and
+	// cannot be withdrawn, so abandoning the wait would report a failure for
+	// a generation that may still become durable. A failure poisons the
+	// writer; the store fail-stops and recovery decides which generation is
+	// current.
+	if err := s.env.wal.SyncGroup(s.env.wal.InsertPos()); err != nil {
+		return fmt.Errorf("record: statistics generation %d not durable: %w", next, err)
 	}
 	if err := s.retireAllBut(ctx, next); err != nil {
 		return fmt.Errorf("%w: %w", ErrStatsCleanup, err)

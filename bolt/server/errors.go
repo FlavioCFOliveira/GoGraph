@@ -80,6 +80,10 @@ func FailureCode(err error) string {
 	//     nothing acknowledged, so a retry can succeed: Request.ResourceExhaustion
 	//     (Status.java:100, TransientError).
 	//
+	// [mvcc.ErrNoUndoStream] (every undo stream busy or its commit-status ring
+	// full) is a load-dependent concurrency bound in the same class (sprint 382
+	// DECISION 560): a retry succeeds once other transactions end.
+	//
 	// [undo.ErrUndoSpace] has no row in DECISION 4183; its classification is
 	// recorded on task 3471. Neo4j has no undo space. Its nearest mechanism, the
 	// DBMS-wide cap on off-heap transaction state
@@ -104,8 +108,17 @@ func FailureCode(err error) string {
 	}
 	if errors.Is(err, store.ErrCacheExhausted) ||
 		errors.Is(err, store.ErrDiskFull) ||
-		errors.Is(err, undo.ErrUndoSpace) {
+		errors.Is(err, undo.ErrUndoSpace) ||
+		errors.Is(err, mvcc.ErrNoUndoStream) {
 		return "Neo.TransientError.Request.ResourceExhaustion"
+	}
+	// A transaction whose undo would exceed its own size bound
+	// ([undo.ErrTxUndoLimit], sprint 382 DECISION 560) is deterministic for
+	// the same transaction and data, so it is a CLIENT error the driver must
+	// not retry (split the transaction): the code of the per-statement memory
+	// bound and of txn.ErrTransactionTooLarge below.
+	if errors.Is(err, undo.ErrTxUndoLimit) {
+		return "Neo.ClientError.General.TransactionOutOfMemoryError"
 	}
 
 	// Auth / session errors from this package.

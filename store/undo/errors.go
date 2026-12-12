@@ -12,8 +12,10 @@ import (
 // fails a structural check, or of an undo record whose owner or target does not
 // match the chain link a reader followed (docs/storage-format-v1.md §7.2, §17).
 // It is fail-stop: the store is never repaired in place. Every error of this
-// class also satisfies errors.Is(err, pagefile.ErrCorrupt).
-var ErrCorrupt = errors.New("undo: corrupt undo data")
+// class also satisfies errors.Is(err, pagefile.ErrCorrupt): ErrCorrupt itself
+// wraps it, so the storage-neutral corruption mapping (store.ErrCorruption)
+// matches the bare sentinel too.
+var ErrCorrupt = fmt.Errorf("undo: corrupt undo data: %w", pagefile.ErrCorrupt)
 
 // CorruptError describes a failed undo check. It satisfies
 // errors.Is(err, ErrCorrupt) and errors.Is(err, pagefile.ErrCorrupt).

@@ -71,11 +71,17 @@ func TestFailureCode_PagedStorageErrors_3490(t *testing.T) {
 		{name: "decoder bounds (ErrOutOfBounds)", err: pagefile.ErrOutOfBounds, code: codeUnknown},
 		{name: "ErrIOFailure", err: store.ErrIOFailure, code: codeUnknown},
 		{name: "corruption beside cache exhaustion", err: errors.Join(store.ErrCacheExhausted, store.ErrCorruption), code: codeUnknown},
+		{name: "undo.ErrCorrupt (bare sentinel)", err: undo.ErrCorrupt, code: codeUnknown},
+		{name: "undo.CorruptError", err: &undo.CorruptError{Reason: "bad record kind", Page: 3}, code: codeUnknown},
 		// Resource exhaustion: retryable.
 		{name: "ErrCacheExhausted", err: store.ErrCacheExhausted, code: codeResourceExhaustion, transient: true},
 		{name: "ErrDiskFull", err: store.ErrDiskFull, code: codeResourceExhaustion, transient: true},
 		{name: "ENOSPC classified as disk full", err: pagefile.WrapDiskFull(enospc), code: codeResourceExhaustion, transient: true},
 		{name: "ErrUndoSpace", err: undo.ErrUndoSpace, code: codeResourceExhaustion, transient: true},
+		{name: "mvcc.ErrNoUndoStream", err: mvcc.ErrNoUndoStream, code: codeResourceExhaustion, transient: true},
+		// Transaction undo above its own bound: a client error, not retried
+		// (sprint 382 DECISION 560).
+		{name: "undo.ErrTxUndoLimit", err: undo.ErrTxUndoLimit, code: codeTxOutOfMemory, forwarded: true},
 		// Memory pools.
 		{name: "memtrack.ErrPoolExhausted", err: memtrack.ErrPoolExhausted, code: codeMemoryPool, transient: true},
 		{name: "memtrack.ErrStatementExceeded", err: memtrack.ErrStatementExceeded, code: codeTxOutOfMemory, forwarded: true},
@@ -144,6 +150,7 @@ func TestPagedErrorReExports_3490(t *testing.T) {
 		{"lpg.ErrCacheExhausted", lpg.ErrCacheExhausted, pagecache.ErrCacheExhausted},
 		{"pagecache.ErrFailed is a fail-stop", pagecache.ErrFailed, pagefile.ErrStoreUnavailable},
 		{"undo.ErrFailed is a fail-stop", undo.ErrFailed, pagefile.ErrStoreUnavailable},
+		{"undo.ErrCorrupt is a corruption", undo.ErrCorrupt, pagefile.ErrCorrupt},
 	} {
 		if !errors.Is(tc.got, tc.want) {
 			t.Errorf("%s does not match %v", tc.name, tc.want)

@@ -198,31 +198,28 @@ func TestStatsReplaceAtomic(t *testing.T) {
 		t.Fatal(err)
 	}
 	persisted := o.Paged().Components().Stats
-	// Replace appends redo-only SYS records and does not force them (task
-	// 3502 FINDING: a successful refresh is not durable until a later WAL
-	// force), so each image is taken after an explicit WAL sync: the image
-	// then holds every record appended so far, the worst case for atomicity.
+	// The image in the middle is taken after an explicit WAL sync: it then
+	// holds every record appended so far, the worst case for atomicity.
 	wal := o.Paged().Components().WAL
-	syncedCopy := func(dst string) {
-		t.Helper()
-		if err := wal.Sync(); err != nil {
-			t.Fatal(err)
-		}
-		crashCopy(t, dir, dst)
-	}
 
 	mid := filepath.Join(base, "mid")
 	err := persisted.Replace(ctx, bundlesOf(t, makeSet(2), func(i int) error {
 		if i == 1 { // two bundles of generation 2 written, the third not
-			syncedCopy(mid)
+			if err := wal.Sync(); err != nil {
+				return err
+			}
+			crashCopy(t, dir, mid)
 		}
 		return nil
 	}))
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The image after the replacement is taken WITHOUT a WAL sync: a
+	// successful Replace is durable on return (sprint DECISION 559, task
+	// 3502 FINDING 5196), so the image must reopen with generation 2.
 	after := filepath.Join(base, "after")
-	syncedCopy(after)
+	crashCopy(t, dir, after)
 
 	errRefresh := errors.New("refresh failed")
 	err = persisted.Replace(ctx, bundlesOf(t, makeSet(3), func(i int) error {
