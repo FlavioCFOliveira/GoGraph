@@ -38,6 +38,17 @@
 // (the unsafe direction) and are tracked separately ([Stats.RecordDelete]) to
 // force a rebuild once they exceed a small tolerance of N.
 //
+// # Persistence (paged engine)
+//
+// [AppendBundle] and [DecodeBundle] are the bundle v1 codec of
+// docs/storage-format-v1.md §12.8, the value of a STATS tree entry keyed by
+// [AppendKey]. [Store] reads the persisted set from the STATS tree lazily, on
+// the first [Store.EnsureLoaded], bounded by a bundle count and a bundle size
+// and charged to a memtrack account; it never reads statistics at open.
+// [Stats.PopulationDrift] is the drift term a staleness check adds for a
+// loaded bundle, whose write-path counters missed the writes made before the
+// store reopened.
+//
 // # Value-domain neutrality
 //
 // The package is generic over the value type T and never imports the Cypher
