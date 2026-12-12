@@ -1125,7 +1125,7 @@ func (op *MergePattern) createChain(childRow Row) (binding, error) {
 		hop := &op.hops[i]
 		srcIdx, dstIdx := hop.storageOrder(i)
 		srcKey, dstKey := keys[srcIdx], keys[dstIdx]
-		_, _, handle, err := op.mutator.AddEdgeH(srcKey, dstKey, 0)
+		_, _, handle, err := addEdgeTyped(op.mutator, srcKey, dstKey, 0, hop.relType)
 		if err != nil {
 			return nil, fmt.Errorf("AddEdge: %w", err)
 		}

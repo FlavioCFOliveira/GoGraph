@@ -3,6 +3,13 @@ package exec
 // constraint_journal.go — a rolled-back statement releases exactly ITS OWN
 // constraint reservations (rmp #2321, audit finding E10's remaining half).
 //
+// This journal belongs to the in-memory engine's registry. On the paged engine
+// (sprint 382 task 3450) a UNIQUE reservation is an entry of the constraint's
+// B+tree written by the storage transaction (store/index
+// Constraints.InsertUnique) and removed by its abort, so the paged write
+// adapter implements neither [constraintJournal] nor [constraintTxnHolder] and
+// nothing is journaled here.
+//
 // # What this replaces, and why the thing it replaces was wrong
 //
 // A UNIQUE constraint is enforced against a value-set on the [ConstraintRegistry]

@@ -369,6 +369,13 @@ type ExplicitTx struct {
 	// Commit/Rollback — returns it. A slot that is never returned pins the
 	// watermark for the life of the process.
 	view *pinnedView
+
+	// paged is the handle's state on the paged engine (sprint 382 task 3450):
+	// its storage transaction and the state its statements share. Non-nil
+	// exactly when the engine's graph is store-backed; every other field above
+	// is then unused, and Exec, Commit and Rollback take the paged path
+	// (cypher/paged_write.go).
+	paged *pagedExplicit
 }
 
 // BeginTx opens an explicit, multi-statement transaction bound to ctx. It acquires
@@ -430,6 +437,10 @@ func (e *Engine) beginTxSession(ctx context.Context, sess *lpg.Session[string, f
 	if err := e.failStopped(); err != nil {
 		cmetrics.IncCounter("cypher.BeginTx.errors", 1)
 		return nil, err
+	}
+	// The paged engine opens one storage transaction for the handle (task 3450).
+	if pg := pagedGraphOf(e.g); pg != nil {
+		return e.beginPagedTx(ctx, pg, sess)
 	}
 	// NO writer serialisation is acquired (rmp #2306). BEGIN used to take the
 	// engine's writer mutex here and hold it until COMMIT or ROLLBACK, which made a
@@ -730,6 +741,12 @@ func (tx *ExplicitTx) Exec(query string, params map[string]expr.Value) (res *Res
 		return nil, err
 	}
 
+	// The paged engine runs the statement on the handle's storage transaction
+	// (task 3450).
+	if tx.paged != nil {
+		return tx.execPaged(entry, queryReg, params, prof)
+	}
+
 	// Build the mutator over the SHARED buf / walTx / undo so this statement's
 	// mutations accumulate into the transaction. The adapter only captures
 	// references; no graph reads happen until execUnderBarrier runs it under visMu.
@@ -853,6 +870,10 @@ func (tx *ExplicitTx) Commit() (err error) {
 	}
 	if tx.failed {
 		return ErrTxPoisoned
+	}
+	// The paged engine commits its storage transaction (task 3450).
+	if tx.paged != nil {
+		return tx.commitPaged()
 	}
 	// A FAIL-STOPPED ENGINE COMMITS NOTHING: its indexes may be wrong, and a
 	// commit would write into them. The transaction is rolled back instead, so
@@ -1082,6 +1103,10 @@ func (tx *ExplicitTx) Rollback() (err error) {
 		cmetrics.IncCounter("cypher.ExplicitTx.rolledBack", 1)
 		return nil
 	}
+	// The paged engine aborts its storage transaction (task 3450).
+	if tx.paged != nil {
+		return tx.rollbackPaged()
+	}
 	defer tx.recoverFinishPanic(&err)
 	defer tx.release()
 
@@ -1229,6 +1254,16 @@ func (tx *ExplicitTx) release() {
 //nolint:gocritic // ptrToRefParam: errp must be the caller's named-return pointer
 func (tx *ExplicitTx) recoverExecPanic(errp *error) {
 	if r := recover(); r != nil {
+		if tx.paged != nil {
+			// The storage transaction is aborted and the handle finished, so a
+			// later Rollback is ErrTxFinished (task 3450).
+			if !tx.finished {
+				tx.finished = true
+				_ = tx.paged.tx.Rollback(context.WithoutCancel(tx.ctx)) // converting the panic; nothing further is actionable
+			}
+			convertQueryPanic(r, errp, "cypher.ExplicitTx.Exec", "cypher.ExplicitTx.Exec.panics")
+			return
+		}
 		if tx.walTx != nil {
 			_ = tx.walTx.Rollback() // rollback error is not actionable while converting a panic
 		}

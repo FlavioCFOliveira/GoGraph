@@ -33,6 +33,15 @@ package cypher
 // undo on ROLLBACK) can accumulate entries across statements by sharing one
 // undoLog instance — no per-statement reset is required, only a single replay
 // at rollback time.
+//
+// # The paged engine does not use it
+//
+// On a store-backed graph (graph/lpg/paged, sprint 382 task 3450) every write
+// is an in-place stamped write of the storage transaction with its
+// before-image in the transaction's undo pages, and a failed statement, a
+// panic and Rollback abort that transaction (format §15.5). The paged write
+// adapter (cypher/paged_mutator.go) records nothing here, and the paged
+// statement paths (cypher/paged_write.go) never open an undoLog.
 
 import (
 	"errors"

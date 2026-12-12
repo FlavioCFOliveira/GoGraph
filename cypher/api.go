@@ -24384,6 +24384,12 @@ func (e *Engine) runInTxAttempt(ctx context.Context, sess *lpg.Session[string, f
 	}
 	defer e.schemaGate.WeakUnlock(schemaTok)
 
+	// The paged engine runs the statement in its own storage transaction,
+	// committed or rolled back as a whole, with no undo log (task 3450).
+	if pg := pagedGraphOf(e.g); pg != nil {
+		return e.runInTxPaged(ctx, pg, entry, params, prof, stmtNow)
+	}
+
 	touched, stampCon := e.autocommitConstraintState()
 
 	// The WAL transaction is opened OUTSIDE the visibility barrier: BeginCtx

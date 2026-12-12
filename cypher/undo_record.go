@@ -19,6 +19,10 @@ package cypher
 // embedded by value in each adapter; a nil undo makes every record* a no-op
 // (read-only adapters, or the not-yet-wired in-memory path), so the helpers are
 // always safe to call.
+//
+// The paged engine's write adapter (cypher/paged_mutator.go, task 3450) calls
+// none of these: its writes are undone by the storage transaction's abort
+// (see the paged note in undo.go).
 
 import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"

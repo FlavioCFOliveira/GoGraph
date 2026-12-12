@@ -365,6 +365,10 @@ func (e *Engine) runInTransactions(ctx context.Context, sess *lpg.Session[string
 // positional and laid out as st.outSchema records. On any failure the batch is
 // rolled back before runInTxBatch returns.
 func (e *Engine) runInTxBatch(ctx context.Context, lsess *lpg.Session[string, float64], cs *ir.CallSubquery, st *inTxBuild, params map[string]expr.Value, stmtNow time.Time) (rows []exec.Row, counters *exec.QueryCounters, err error) {
+	// The paged engine runs the batch in its own storage transaction (task 3450).
+	if pg := pagedGraphOf(e.g); pg != nil {
+		return e.runInTxBatchPaged(ctx, pg, cs, st, params, stmtNow)
+	}
 	var walTx *txn.Tx[string, float64]
 	// A panic past Begin must release the batch's writer registration; the
 	// enclosing statement's recover boundary converts the panic itself.

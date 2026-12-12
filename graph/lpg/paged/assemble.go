@@ -428,7 +428,7 @@ func (c *Components) assembleIndexes(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("paged: schema purger: %w", err)
 	}
-	slots, err := record.NewSlotPurger(record.SlotPurgerConfig{Nodes: c.Nodes, Chains: c.Chains, Free: c.FreeIDs, Undo: c.Undo, Rels: relTarget, Next: schemaPurger})
+	slots, err := record.NewSlotPurger(record.SlotPurgerConfig{Nodes: c.Nodes, Chains: c.Chains, Free: c.FreeIDs, Undo: c.Undo, Rels: relTarget, Next: schemaPurger, Status: c.Status})
 	if err != nil {
 		return fmt.Errorf("paged: slot purger: %w", err)
 	}

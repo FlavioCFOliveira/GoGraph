@@ -429,7 +429,7 @@ func (op *MergeRelationship) Next(out *Row) (bool, error) {
 	// CREATE does. The per-pair SetEdgeLabel is retained so the match path
 	// above (edgeHasRequestedType, which reads the pair union) keeps
 	// recognising the type on a subsequent idempotent MERGE.
-	_, _, handle, addErr := op.mutator.AddEdgeH(srcKey, dstKey, 0)
+	_, _, handle, addErr := addEdgeTyped(op.mutator, srcKey, dstKey, 0, op.relType)
 	if addErr != nil {
 		return false, fmt.Errorf("exec: MergeRelationship: AddEdge: %w", addErr)
 	}

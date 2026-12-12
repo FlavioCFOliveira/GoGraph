@@ -163,7 +163,7 @@ func (op *CreateRelationship) Next(out *Row) (bool, error) {
 	// CSR-slot index the old read path re-derived. Every AddEdgeH that
 	// returns here stamped its handle on a real slot, which is why the
 	// emitted row's identity (below) is this handle.
-	actualSrcID, actualDstID, handle, err := op.mutator.AddEdgeH(srcLabel, dstLabel, 0)
+	actualSrcID, actualDstID, handle, err := addEdgeTyped(op.mutator, srcLabel, dstLabel, 0, op.relType)
 	if err != nil {
 		return false, fmt.Errorf("exec: CreateRelationship AddEdge: %w", err)
 	}
