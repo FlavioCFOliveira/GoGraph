@@ -190,6 +190,7 @@ type pendingEdge[N comparable, W any] struct {
 	src, dst uint64
 	w        W
 	handle   uint64 // 0 for a handle-less creation
+	snap     uint64 // the transaction's snapshot when the edge began
 	relType  string
 	typed    bool
 	props    []paged.Property
@@ -244,13 +245,30 @@ func (a *applier[N, W]) reset(tx *paged.Tx[N, W]) {
 	a.pending = pendingEdge[N, W]{props: a.pending.props[:0]}
 }
 
-// apply writes ops, in order, through tx.
+// apply writes ops, in order, through tx. Each op is a statement at the
+// latest published commit (sprint decision D574): before it, the transaction's
+// snapshot advances ([paged.Tx.AdvanceSnapshot]), so a commit that lands
+// between two ops is read by the next one instead of refusing its writes, and
+// a write still refuses a version committed after the op began (snapshot
+// isolation within the op). Nothing read by an earlier op is written after the
+// snapshot moved: the key-to-id cache is dropped, and a pending edge resolves
+// its endpoints again ([applier.flush]).
 func (a *applier[N, W]) apply(ctx context.Context, tx *paged.Tx[N, W], ops []txn.Op[N, W]) error {
 	a.reset(tx)
 	for i := range ops {
+		moved, err := tx.AdvanceSnapshot()
+		if err != nil {
+			return err
+		}
+		if moved {
+			clear(a.ids)
+		}
 		if err := a.applyOp(ctx, &ops[i]); err != nil {
 			return fmt.Errorf("pagedcommit: op %d (kind %d): %w", i, ops[i].Kind, err)
 		}
+	}
+	if _, err := tx.AdvanceSnapshot(); err != nil {
+		return err
 	}
 	return a.flush(ctx)
 }
@@ -482,6 +500,7 @@ func (a *applier[N, W]) beginEdge(ctx context.Context, srcKey, dstKey N, w W, ha
 	a.pending = pendingEdge[N, W]{
 		active: true, srcKey: srcKey, dstKey: dstKey, src: src, dst: dst,
 		w: w, handle: handle, relType: paged.DefaultRelType, props: props,
+		snap: a.tx.StartTS(),
 	}
 	return nil
 }
@@ -538,6 +557,18 @@ func (a *applier[N, W]) flush(ctx context.Context) error {
 		return nil
 	}
 	p.active = false
+	if a.tx.StartTS() != p.snap {
+		// The snapshot moved since the edge began: an endpoint resolved then
+		// may have been deleted since. Resolve both again at this statement's
+		// snapshot (an absent endpoint is created, as at the edge's start).
+		var err error
+		if p.src, err = a.merge(ctx, p.srcKey); err != nil {
+			return err
+		}
+		if p.dst, err = a.merge(ctx, p.dstKey); err != nil {
+			return err
+		}
+	}
 	id, err := a.tx.CreateRel(ctx, p.src, p.dst, p.relType, p.w, p.props)
 	clear(p.props)
 	p.props = p.props[:0]

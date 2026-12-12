@@ -77,6 +77,17 @@ func (c *Claimant) Reset(status *CommitStatus, startTS uint64) {
 	c.doom.Store(nil)
 }
 
+// Advance moves the snapshot c rules against to startTS when startTS is
+// later: a transaction whose next statement reads at a later instant (sprint
+// decision D574, paged.Tx.AdvanceSnapshot). Writes already granted keep their
+// claims; later checks refuse only versions committed after startTS or still
+// in flight. It must not run concurrently with [Claimant.Check].
+func (c *Claimant) Advance(startTS uint64) {
+	if startTS > c.startTS {
+		c.startTS = startTS
+	}
+}
+
 // Bind records the txid [CommitStatus.Begin] minted for the transaction at
 // its first write; from then on its own stamps never conflict.
 func (c *Claimant) Bind(txID uint64) { c.txID.Store(txID) }

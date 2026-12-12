@@ -193,9 +193,22 @@ func (rw *RelWriter) Create(ctx context.Context, c *RelChange, id uint64, r *New
 	return nil
 }
 
-// relLive returns an error unless cur is a live relationship record.
-func relLive(cur *RelRecord) error {
-	if !cur.InUse() || cur.Deleted() {
+// relClaimLive rules on a write over relationship version cur: a free slot is
+// [ErrInvalidRel]; otherwise the claim rules first, so a delete stamp of a
+// transaction still in flight or committed after the writer's snapshot is the
+// claim's conflict, and only a delete the claim accepts (the writer's own, or
+// one committed at or before its snapshot) is [ErrInvalidRel] (3476 FINDING:
+// a DETACH DELETE racing a committed DELETE of one of the node's
+// relationships returned "relationship does not exist" instead of a
+// serialization conflict).
+func relClaimLive(c *RelChange, cur *RelRecord) error {
+	if !cur.InUse() {
+		return fmt.Errorf("%w: relationship %d does not exist", ErrInvalidRel, cur.ID)
+	}
+	if err := c.RelClaim(cur); err != nil {
+		return err
+	}
+	if cur.Deleted() {
 		return fmt.Errorf("%w: relationship %d does not exist", ErrInvalidRel, cur.ID)
 	}
 	return nil
@@ -221,10 +234,7 @@ func (rw *RelWriter) Delete(ctx context.Context, c *RelChange, id uint64) error 
 	var src, dst uint64
 	var t uint32
 	if _, err := rw.rels.Write(ctx, &c.rel, id, func(cur *RelRecord, next *RelUpdate) error {
-		if err := relLive(cur); err != nil {
-			return err
-		}
-		if err := c.RelClaim(cur); err != nil {
+		if err := relClaimLive(c, cur); err != nil {
 			return err
 		}
 		src, dst, t = cur.Slot.Src, cur.Slot.Dst, cur.Slot.Type
@@ -280,10 +290,7 @@ func (rw *RelWriter) SetWeight(ctx context.Context, c *RelChange, id uint64, wei
 	var src, dst uint64
 	var t uint32
 	if _, err := rw.rels.Write(ctx, &c.rel, id, func(cur *RelRecord, next *RelUpdate) error {
-		if err := relLive(cur); err != nil {
-			return err
-		}
-		if err := c.RelClaim(cur); err != nil {
+		if err := relClaimLive(c, cur); err != nil {
 			return err
 		}
 		src, dst, t = cur.Slot.Src, cur.Slot.Dst, cur.Slot.Type

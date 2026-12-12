@@ -122,11 +122,19 @@ func (t *Tx[N, W]) writeNode(ctx context.Context, id uint64, store string, e *no
 		return false, fmt.Errorf("%w: allocated node id %d is in use", record.ErrInvalidNode, id)
 	case e.op == opRevive && (!rec.InUse() || !deleted):
 		return false, fmt.Errorf("%w: revived node %d carries no delete stamp", record.ErrInvalidNode, id)
-	case (e.op == opEdit || e.op == opDelete) && (!rec.InUse() || deleted):
+	case (e.op == opEdit || e.op == opDelete) && !rec.InUse():
 		return false, fmt.Errorf("%w: node %d", ErrNodeNotFound, id)
 	}
+	// The claim rules first, the delete stamp included: a delete written by a
+	// transaction still in flight, or committed after this transaction's
+	// snapshot, is a write-write conflict on a node the snapshot sees, never
+	// a missing node (3476 FINDING: a SET racing a committed DETACH DELETE
+	// returned ErrNodeNotFound instead of a serialization conflict).
 	if err := t.claims.Node(store, rec); err != nil {
 		return false, err
+	}
+	if (e.op == opEdit || e.op == opDelete) && deleted {
+		return false, fmt.Errorf("%w: node %d", ErrNodeNotFound, id)
 	}
 	entryBytes := g.c.Nodes.EntryBytes()
 	sc := &t.scratch

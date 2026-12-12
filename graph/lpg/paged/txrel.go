@@ -238,11 +238,16 @@ func (t *Tx[N, W]) writeRelProps(ctx context.Context, id uint64, key uint32, v l
 	if err != nil {
 		return false, err
 	}
-	if !rec.InUse() || rec.Deleted() {
+	if !rec.InUse() {
 		return false, fmt.Errorf("%w: %d", ErrRelNotFound, id)
 	}
+	// The claim rules first, the delete stamp included (as writeNode): a
+	// delete newer than the snapshot is a conflict, not a missing record.
 	if err := t.claims.Rel(mvcc.StoreAdjacency, rec); err != nil {
 		return false, err
+	}
+	if rec.Deleted() {
+		return false, fmt.Errorf("%w: %d", ErrRelNotFound, id)
 	}
 	old, err := rec.PropBlock(ctx, g.c.Chains, t.scratch.chain[:0])
 	if err != nil {

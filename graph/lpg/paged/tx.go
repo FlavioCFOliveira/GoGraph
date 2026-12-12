@@ -107,6 +107,41 @@ func (t *Tx[N, W]) start(flags uint64, inherited mvcc.WaitQueue) {
 // StartTS returns the transaction's snapshot timestamp.
 func (t *Tx[N, W]) StartTS() uint64 { return t.startTS }
 
+// AdvanceSnapshot moves the snapshot of a bounded transaction (one run by
+// [Graph.Update]) to the latest published commit, and reports whether it
+// moved: the statement-level snapshot of a READ COMMITTED writer (sprint
+// decision D574). Reads after the call see every commit published before it;
+// write-write checks after it refuse only versions committed after the new
+// snapshot or still in flight. The records the transaction already wrote keep
+// their claims, and the horizon stays at the instant the transaction began,
+// which still protects every version a read at the new snapshot needs.
+//
+// The caller must not carry a value read before the call into a write after
+// it: anything it read earlier may have changed. A bounded transaction whose
+// writes depend only on what each statement reads (store/txn/pagedcommit,
+// whose op buffer reads nothing of its own) calls it between statements, so
+// a commit landing between two statements is no longer a write-write
+// conflict that ends the whole attempt.
+//
+// It returns [ErrTxDone] after the transaction ended and an error wrapping
+// [ErrInvalidConfig] for a transaction that is not bounded: an explicit
+// transaction keeps one snapshot (snapshot isolation, first updater wins).
+func (t *Tx[N, W]) AdvanceSnapshot() (bool, error) {
+	if t.done {
+		return false, ErrTxDone
+	}
+	if t.flags&mvcc.BoundedTxBit == 0 {
+		return false, fmt.Errorf("%w: only a bounded transaction advances its snapshot", ErrInvalidConfig)
+	}
+	ts := t.g.c.Clock.ReadTS()
+	if ts <= t.startTS {
+		return false, nil
+	}
+	t.startTS = ts
+	t.claimant.Advance(ts)
+	return true, nil
+}
+
 // TxID returns the transaction's txid, or 0 before its first write.
 func (t *Tx[N, W]) TxID() uint64 { return t.txid.Load() }
 

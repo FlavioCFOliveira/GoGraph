@@ -302,6 +302,14 @@ func (s *DenseStore) placement(ctx context.Context, w *AdjWrite, node uint64, t 
 		if !ok {
 			return false, blockedBy(w, node, rec.Slot.Header.Stamp)
 		}
+		// A settled delete committed after the writer's snapshot is a
+		// write-write conflict on a node the snapshot sees; the claim refuses
+		// it. Only a delete the claim accepts is a missing endpoint (3476
+		// FINDING: CREATE of a relationship to a node a concurrent transaction
+		// deleted and committed returned ErrInvalidNode).
+		if err := w.Claim(rec); err != nil {
+			return false, err
+		}
 		return false, fmt.Errorf("%w: node %d is deleted", ErrInvalidNode, node)
 	}
 	body, err := rec.Parse(s.nodes.EntryBytes())
@@ -550,11 +558,15 @@ func firstGroupType(blk AdjBlock) uint32 {
 // record image (§8.6 page-fit guard).
 func (s *DenseStore) planAdd(w *AdjWrite, cur *NodeRecord, next *NodeUpdate, t uint32, d Dir, e AdjEntry) error {
 	w.moved, w.movedTypes, w.newInline = w.moved[:0], w.movedTypes[:0], false
-	if !cur.InUse() || cur.Slot.Header.Has(FlagDeleted) {
+	if !cur.InUse() {
 		return fmt.Errorf("%w: node %d does not exist or is deleted", ErrInvalidNode, cur.ID)
 	}
+	// The claim rules first, the delete stamp included (see placement).
 	if err := w.Claim(cur); err != nil {
 		return err
+	}
+	if cur.Slot.Header.Has(FlagDeleted) {
+		return fmt.Errorf("%w: node %d does not exist or is deleted", ErrInvalidNode, cur.ID)
 	}
 	body, err := cur.Parse(s.nodes.EntryBytes())
 	if err != nil {
