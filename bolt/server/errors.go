@@ -14,7 +14,9 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/sema"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/store"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
+	"github.com/FlavioCFOliveira/GoGraph/store/undo"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
@@ -52,6 +54,58 @@ func FailureCode(err error) string {
 	}
 	if errors.Is(err, context.Canceled) {
 		return "Neo.ClientError.Transaction.Terminated"
+	}
+
+	// Paged-engine storage errors (rmp #3471). The table is task 3393 DECISION
+	// 4183, verified against neo4j/neo4j 5.26.35
+	// community/common/src/main/java/org/neo4j/kernel/api/exceptions/Status.java
+	// (insight only: Neo4j is GPLv3 and no code is taken). Bolt 5.6 and below
+	// carry the code only; GQLSTATUS is out of scope.
+	//
+	// They are tested before every statement-level rule because a storage
+	// failure can surface wrapped inside any of them, and the order among them
+	// is fixed by task 3433 DECISION 4789:
+	//
+	//  1. Fail-stop first. A stopped store wraps both [store.ErrStoreUnavailable]
+	//     and its cause (a corruption, an I/O failure, a WAL durability failure),
+	//     and returns that same error to every later caller; reporting the cause
+	//     would hide forever that the database is unavailable. Neo4j answers a
+	//     database it has stopped with General.DatabaseUnavailable (Status.java
+	//     :655, TransientError).
+	//  2. Corruption and I/O failure: General.UnknownError (Status.java:626,
+	//     DatabaseError), never retried by a driver. Tested before the transient
+	//     resource classes so a permanent fault is never reported as retryable.
+	//  3. Resource exhaustion: a page cache with no evictable frame, a full data
+	//     device and an undo space at its limit are load-dependent and lose
+	//     nothing acknowledged, so a retry can succeed: Request.ResourceExhaustion
+	//     (Status.java:100, TransientError).
+	//
+	// [undo.ErrUndoSpace] has no row in DECISION 4183; its classification is
+	// recorded on task 3471. Neo4j has no undo space. Its nearest mechanism, the
+	// DBMS-wide cap on off-heap transaction state
+	// (CapacityLimitingBlockAllocatorDecorator, raising General.TransactionMemoryLimit),
+	// was rejected because that code's description directs the operator to a
+	// memory setting while undo space is disk; ResourceExhaustion keeps it in
+	// the class of [store.ErrDiskFull], a storage-space bound, and both codes are
+	// TransientError, so the driver's retry decision is the same.
+	//
+	// The engine-wide and per-statement memory budgets (memtrack.ErrPoolExhausted,
+	// memtrack.ErrStatementExceeded) and mvcc.ErrSnapshotTooOld keep their arms
+	// below: cypher.ErrMemoryPoolExhausted and cypher.ErrStatementMemoryExceeded
+	// are those memtrack sentinels. None of these messages is forwarded to the
+	// client: none is a client fault, so [Session.sanitiseErr] replaces it with
+	// the generic text and the cause, which can name a file or a page, stays in
+	// the server log.
+	if errors.Is(err, store.ErrStoreUnavailable) {
+		return "Neo.TransientError.General.DatabaseUnavailable"
+	}
+	if errors.Is(err, store.ErrCorruption) || errors.Is(err, store.ErrIOFailure) {
+		return "Neo.DatabaseError.General.UnknownError"
+	}
+	if errors.Is(err, store.ErrCacheExhausted) ||
+		errors.Is(err, store.ErrDiskFull) ||
+		errors.Is(err, undo.ErrUndoSpace) {
+		return "Neo.TransientError.Request.ResourceExhaustion"
 	}
 
 	// Auth / session errors from this package.
