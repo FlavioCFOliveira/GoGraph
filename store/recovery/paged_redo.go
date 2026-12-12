@@ -49,11 +49,17 @@ type redoer struct {
 	stats  *PagedStats
 	words  [pageWordCount]uint64
 	page   [pagefile.PageSize]byte
+	// named[k] is one past the highest page of file kind k a block named
+	// (0: none); [coverRedone] raises the allocators' extents to it.
+	named [pagefile.FileKindUndo + 1]uint64
 }
 
 // block redoes one block of the record that starts at pos and ends at lsn.
 func (r *redoer) block(ctx context.Context, b wal.BlockView, pos, lsn uint64) error {
 	k := pagefile.FileKind(b.FileKind)
+	if k.Valid() {
+		r.named[k] = max(r.named[k], b.PageNo+1)
+	}
 	switch {
 	case b.Flags&wal.BlockImage != 0:
 		if err := b.RestoreImage(r.page[:]); err != nil {

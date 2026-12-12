@@ -235,7 +235,7 @@ func (c *Components) assemble(ctx context.Context, o *Options) error {
 			fsys = noSyncDataFS{inner: osfs}
 		}
 	}
-	if c.Files, err = pagefile.OpenAll(c.Dir, pagefile.OpenOptions{FS: fsys, IOMode: o.IOMode, StoreID: c.WAL.StoreID(), Weight: o.Weight}); err != nil {
+	if c.Files, err = pagefile.OpenAll(c.Dir, pagefile.OpenOptions{FS: fsys, IOMode: *o.IOMode, StoreID: c.WAL.StoreID(), Weight: o.Weight}); err != nil {
 		return fmt.Errorf("paged: open data files: %w", err)
 	}
 	c.add(c.Files.Close)
@@ -244,7 +244,7 @@ func (c *Components) assemble(ctx context.Context, o *Options) error {
 	c.Horizon = &mvcc.Horizon{}
 	cache, err := NewCache(&CacheConfig{
 		Files: c.Files, WAL: c.WAL, Budget: c.Budget, Account: "pagecache.metadata",
-		PageCacheBytes: o.PageCacheBytes, EvictionReserve: o.EvictionReserve,
+		PageCacheBytes: o.PageCacheBytes, EvictionReserve: o.EvictionReserve, WriteBackWorkers: o.WriteBackWorkers,
 		Horizon: c.Horizon, Clock: c.Clock,
 	})
 	if err != nil {
@@ -291,11 +291,15 @@ func (c *Components) openWAL(o *Options) error {
 	if err != nil {
 		return err
 	}
-	if err := wacct.Reserve(wal.DefaultBufferBytes); err != nil {
+	bufBytes := o.WALBufferBytes
+	if err := wacct.Reserve(bufBytes); err != nil {
 		return fmt.Errorf("paged: WAL buffer: %w", err)
 	}
-	c.add(func() error { wacct.Release(wal.DefaultBufferBytes); return nil })
-	walOpts := wal.Options{FrameVersion: wal.PagedVersion, StoreID: ctl.StoreID, RefuseUncleanTail: true}
+	c.add(func() error { wacct.Release(bufBytes); return nil })
+	walOpts := wal.Options{
+		FrameVersion: wal.PagedVersion, StoreID: ctl.StoreID, RefuseUncleanTail: true,
+		BufferBytes: bufBytes, SyncLatency: o.SyncLatency,
+	}
 	if o.NoSync {
 		c.WAL, err = wal.OpenFSWithOptions(noSyncWALFS{}, c.WALPath, walOpts)
 	} else {
@@ -335,6 +339,7 @@ func (c *Components) assembleTx(o *Options) error {
 	if c.Undo, err = undo.New(&undo.Config{
 		Arena: c.Arena, Frames: c.Frames, Pager: c.Pager, Logger: c.Logger, WAL: c.WAL,
 		Alloc: c.Allocs[pagefile.FileKindUndo], Acct: uacct, Streams: c.Status.Streams(), ATT: c.ATT,
+		MaxTxUndoBytes: o.MaxTxUndoBytes, UndoSpaceLimit: o.UndoSpaceLimit,
 	}); err != nil {
 		return fmt.Errorf("paged: undo store: %w", err)
 	}
@@ -390,7 +395,7 @@ func (c *Components) recover(ctx context.Context) error {
 		WALPath: c.WALPath, Pager: c.Pager, Frames: c.Frames, Arena: c.Arena,
 		Status: c.Status, Clock: c.Clock, ATT: c.ATT, Rollback: c.Rollback, Counts: c.Counts,
 		Directory: c.Directory, Reclaimer: c.Reclaimer, Acct: racct,
-		BeforeReclaim: c.recoverStats,
+		BeforeReclaim: c.recoverStats, Allocators: c.Allocs[:],
 	})
 	if err != nil {
 		return fmt.Errorf("paged: recover %s: %w", c.Dir, err)
@@ -593,7 +598,7 @@ func (c *Components) assembleServices(_ context.Context, o *Options) error {
 	if c.Retention, err = undo.NewRetention(&undo.RetentionConfig{Store: c.Undo, Horizon: c.Horizon, Clock: c.Clock, Bytes: o.UndoRetentionBytes}); err != nil {
 		return fmt.Errorf("paged: undo retention: %w", err)
 	}
-	if c.Prefetch, err = pagecache.NewPrefetcher(&pagecache.PrefetcherConfig{Pager: c.Pager}); err != nil {
+	if c.Prefetch, err = pagecache.NewPrefetcher(&pagecache.PrefetcherConfig{Pager: c.Pager, Workers: o.PrefetchWorkers, QueueLen: o.PrefetchQueueLen}); err != nil {
 		return fmt.Errorf("paged: prefetcher: %w", err)
 	}
 	c.add(func() error { c.Prefetch.Close(); return nil })
@@ -609,7 +614,7 @@ func (c *Components) assembleServices(_ context.Context, o *Options) error {
 		return fmt.Errorf("paged: WAL checkpoint hook: %w", err)
 	}
 	c.add(func() error { return c.WAL.SetCheckpointHook(nil) })
-	if err := c.finishPurge(); err != nil {
+	if err := c.finishPurge(o); err != nil {
 		return err
 	}
 	return c.assembleMetrics(o)
@@ -638,8 +643,8 @@ func (c *Components) assembleMetrics(o *Options) error {
 }
 
 // finishPurge builds the purger over the record purger chain, with the id
-// allocators and the page reclaimer as its hooks.
-func (c *Components) finishPurge() error {
+// allocators and the page reclaimer as its hooks, and o's pass bounds.
+func (c *Components) finishPurge(o *Options) error {
 	ring, err := pagecache.NewRing(&pagecache.RingConfig{Pager: c.Pager, Evictor: c.Evictor, Strategy: pagecache.Vacuum})
 	if err != nil {
 		return fmt.Errorf("paged: purge ring: %w", err)
@@ -653,7 +658,7 @@ func (c *Components) finishPurge() error {
 		Store: c.Undo, Status: c.Status, Horizon: c.Horizon, Clock: c.Clock, Ring: ring,
 		Actions:   c.purgeActions,
 		Hooks:     []undo.PurgeHook{undo.IDReleaseHook{Nodes: c.NodeIDs, Rels: c.RelIDs}, c.Reclaimer},
-		Retention: c.Retention, Acct: pacct,
+		Retention: c.Retention, Acct: pacct, MaxTxs: o.PurgeMaxTxs, MaxRecords: o.PurgeMaxRecords,
 	}); err != nil {
 		ring.Close() // the purger owns the ring only once it is built
 		return fmt.Errorf("paged: purger: %w", err)
@@ -677,6 +682,9 @@ type CacheConfig struct {
 	// EvictionReserve is the evictor's free-frame reserve; 0 selects the
 	// page cache's default.
 	EvictionReserve int
+	// WriteBackWorkers is the evictor's write-back goroutine count; 0
+	// selects pagecache.DefaultWriteBackWorkers.
+	WriteBackWorkers int
 	// Horizon and Clock are the store's reader horizon and MVCC clock, which
 	// the page reclaimer stamps retired pages with.
 	Horizon *mvcc.Horizon
@@ -741,7 +749,7 @@ func (c *Cache) build(cfg *CacheConfig) error {
 	if c.Pages, err = pagecache.NewPageTable(len(c.Allocs), acct); err != nil {
 		return fmt.Errorf("paged: page table: %w", err)
 	}
-	if c.Evictor, err = pagecache.NewEvictor(&pagecache.EvictorConfig{Frames: c.Frames, Pages: c.Pages, Reserve: cfg.EvictionReserve, Acct: acct}); err != nil {
+	if c.Evictor, err = pagecache.NewEvictor(&pagecache.EvictorConfig{Frames: c.Frames, Pages: c.Pages, Reserve: cfg.EvictionReserve, WriteBackWorkers: cfg.WriteBackWorkers, Acct: acct}); err != nil {
 		return fmt.Errorf("paged: evictor: %w", err)
 	}
 	kinds := pagefile.FileKinds()
@@ -869,18 +877,41 @@ func (c *Components) Start(ctx context.Context) error {
 	return nil
 }
 
-// loadSchema registers the committed constraints and property indexes.
+// loadSchema registers the committed constraints and property indexes. A
+// POPULATING property index — a build a crash interrupted — and the backing
+// index of a POPULATING UNIQUE constraint are registered populating
+// (index.Indexes.RegisterPopulating): writers maintain them, readers do not
+// seek them until their build or validation makes them ONLINE
+// ([Graph.PopulateIndex]; never run from open). The backing indexes are
+// registered before [index.Constraints.Load], whose Register then returns
+// them unchanged. A FAILED definition registers nothing.
 func (c *Components) loadSchema(ctx context.Context) error {
-	if err := c.Constraints.Load(ctx, c.Schema); err != nil {
-		return fmt.Errorf("paged: load constraints: %w", err)
-	}
 	for def, err := range c.Schema.All(ctx) {
 		if err != nil {
 			return fmt.Errorf("paged: read schema: %w", err)
 		}
-		if err := registerIndex(ctx, c.Indexes, def); err != nil {
-			return err
+		switch def.State {
+		case record.SchemaFailed:
+			continue
+		case record.SchemaPopulating:
+			if !needsTree(&def) {
+				continue
+			}
+			pd, ok := treeDefOf(&def)
+			if !ok {
+				continue
+			}
+			if _, err := c.Indexes.RegisterPopulating(ctx, pd); err != nil {
+				return fmt.Errorf("paged: register populating index of %q: %w", def.Name, err)
+			}
+		default:
+			if err := registerIndex(ctx, c.Indexes, def); err != nil {
+				return err
+			}
 		}
+	}
+	if err := c.Constraints.Load(ctx, c.Schema); err != nil {
+		return fmt.Errorf("paged: load constraints: %w", err)
 	}
 	return nil
 }

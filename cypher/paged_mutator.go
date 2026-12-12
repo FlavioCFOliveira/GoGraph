@@ -747,8 +747,9 @@ func (a *pagedMutatorAdapter) AddNode(n string) (graph.NodeID, error) {
 
 // AddNodeWith implements [exec.NodeCreator]. A synthetic key the statement has
 // not used yet creates the node keyed by it with its labels and properties as
-// one record version ([paged.Tx.CreateKeyedNode]); then the node's values are
-// inserted under its labels' UNIQUE constraints. The effect counters are
+// one record version ([paged.Tx.CreateKeyedNode], which also inserts the
+// node's values into its labels' indexes and UNIQUE constraints, task 3444).
+// The effect counters are
 // those of the calls it replaces: one node created, one label added per
 // distinct label, one property set per entry. Any other key takes the
 // sequential route: AddNode, SetNodeLabel per label, SetNodeProperty per
@@ -771,7 +772,7 @@ func (a *pagedMutatorAdapter) AddNodeWith(key string, labels []string, props []e
 	id, created, err := a.tx.CreateKeyedNode(a.ctx, key, labels, ps)
 	clear(ps)
 	if err != nil {
-		return 0, err
+		return 0, exec.FromPagedConstraintError(err, a.names())
 	}
 	if !created {
 		// mintNodeKey probed the key free; a node already holding it is a key
@@ -792,16 +793,6 @@ func (a *pagedMutatorAdapter) AddNodeWith(key string, labels []string, props []e
 		a.countPropertySet()
 	}
 	a.touchNode(id)
-	if len(props) > 0 && a.pg.Constraints().AnyUnique() {
-		for i, l := range labels {
-			if slices.Contains(labels[:i], l) {
-				continue
-			}
-			if err := a.uniqueOnLabel(id, l); err != nil {
-				return 0, err
-			}
-		}
-	}
 	return graph.NodeID(id), nil
 }
 
@@ -826,8 +817,9 @@ func (a *pagedMutatorAdapter) addNodeSequential(key string, labels []string, pro
 }
 
 // SetNodeLabel implements [exec.GraphMutator]. A label the node gains puts the
-// node under that label's UNIQUE constraints, so its constrained values are
-// inserted after the record write (the write-before-index protocol).
+// node under that label's indexes and UNIQUE constraints: [paged.Tx.AddLabel]
+// inserts its values after the record write (the write-before-index
+// protocol).
 func (a *pagedMutatorAdapter) SetNodeLabel(n, label string) error {
 	if err := lpg.CheckToken("node label", label); err != nil {
 		return err
@@ -838,14 +830,14 @@ func (a *pagedMutatorAdapter) SetNodeLabel(n, label string) error {
 	}
 	added, err := a.tx.AddLabel(a.ctx, id, label)
 	if err != nil {
-		return err
+		return exec.FromPagedConstraintError(err, a.names())
 	}
 	if !added {
 		return nil
 	}
 	a.countLabelAdded()
 	a.touchNode(id)
-	return a.uniqueOnLabel(id, label)
+	return nil
 }
 
 // RemoveNodeLabel implements [exec.GraphMutator]. During a DELETE's teardown
@@ -911,11 +903,11 @@ func (a *pagedMutatorAdapter) SetNodeProperty(n, key string, value lpg.PropertyV
 		return err
 	}
 	if err := a.tx.SetNodeProperty(a.ctx, id, key, value); err != nil {
-		return err
+		return exec.FromPagedConstraintError(err, a.names())
 	}
 	a.countPropertySet()
 	a.touchNode(id)
-	return a.uniqueOnNodeSet(id, key, value)
+	return nil
 }
 
 // DelNodeProperty implements [exec.GraphMutator]. A removal under a NOT NULL
@@ -949,131 +941,12 @@ func (a *pagedMutatorAdapter) DelNodeProperty(n, key string) error {
 
 // ─── constraints at the write ───────────────────────────────────────────────
 
-// insertUnique inserts (v, id) into UNIQUE constraint k's backing index
-// through the storage transaction, rendering a violation as the engine's
-// constraint error.
-func (a *pagedMutatorAdapter) insertUnique(k *pagedindex.Constraint, v lpg.PropertyValue, id uint64) error {
-	return pagedInsertUnique(a.ctx, a.tx, k, v, id, a.names())
-}
-
 // pagedInsertUnique is the UNIQUE insert of tx ([paged.Tx.InsertUnique]),
 // a violation rendered as the engine's constraint error. A conflict with a
 // transaction still in flight is returned as it is (retriable).
 func pagedInsertUnique(ctx context.Context, tx *paged.Tx[string, float64], k *pagedindex.Constraint, v lpg.PropertyValue, id uint64, names pagedConstraintNames) error {
 	if err := tx.InsertUnique(ctx, k, v, id); err != nil {
 		return exec.FromPagedConstraintError(err, names)
-	}
-	return nil
-}
-
-// uniqueOnLabel inserts the values node id holds under the UNIQUE constraints
-// of label, which it has just gained.
-func (a *pagedMutatorAdapter) uniqueOnLabel(id uint64, label string) error {
-	c := a.pg.Constraints()
-	if !c.AnyUnique() {
-		return nil
-	}
-	tok, ok, err := a.pg.Tokens().Lookup(a.ctx, record.TokenLabel, label)
-	if err != nil || !ok {
-		return err
-	}
-	for _, k := range c.For(pagedindex.EntityNode, tok) {
-		if k.Kind != pagedindex.ConstraintUnique {
-			continue
-		}
-		v, has, err := pagedEntityProp(a.ctx, a.kernel(), a.tx.Snapshot(), pagedindex.EntityNode, id, k.PropKey)
-		if err != nil {
-			return err
-		}
-		if !has {
-			continue
-		}
-		if err := a.insertUnique(k, v, id); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// uniqueOnNodeSet inserts the value just written as node id's key under every
-// UNIQUE constraint of the node's labels on that key.
-func (a *pagedMutatorAdapter) uniqueOnNodeSet(id uint64, key string, v lpg.PropertyValue) error {
-	c := a.pg.Constraints()
-	if !c.AnyUnique() {
-		return nil
-	}
-	keyTok, ok, err := a.pg.Tokens().Lookup(a.ctx, record.TokenPropKey, key)
-	if err != nil || !ok {
-		return err
-	}
-	toks, exists, err := a.nodeLabelTokens(id)
-	if err != nil || !exists {
-		return err
-	}
-	for _, t := range toks {
-		for _, k := range c.For(pagedindex.EntityNode, t) {
-			if k.Kind != pagedindex.ConstraintUnique || k.PropKey != keyTok {
-				continue
-			}
-			if err := a.insertUnique(k, v, id); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-// uniqueOnRelSet is uniqueOnNodeSet for relationship relID and its type.
-func (a *pagedMutatorAdapter) uniqueOnRelSet(relID uint64, key string, v lpg.PropertyValue) error {
-	c := a.pg.Constraints()
-	if !c.AnyUnique() {
-		return nil
-	}
-	keyTok, ok, err := a.pg.Tokens().Lookup(a.ctx, record.TokenPropKey, key)
-	if err != nil || !ok {
-		return err
-	}
-	_, _, typ, exists, err := pagedRelInfo(a.ctx, a.kernel(), a.tx.Snapshot(), relID)
-	if err != nil || !exists {
-		return err
-	}
-	for _, k := range c.For(pagedindex.EntityRel, typ) {
-		if k.Kind != pagedindex.ConstraintUnique || k.PropKey != keyTok {
-			continue
-		}
-		if err := a.insertUnique(k, v, relID); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// uniqueOnRel inserts the values relationship relID holds under every UNIQUE
-// constraint of its type relType, after the relationship was created with its
-// properties.
-func (a *pagedMutatorAdapter) uniqueOnRel(relID uint64, relType string) error {
-	c := a.pg.Constraints()
-	if !c.AnyUnique() {
-		return nil
-	}
-	tok, ok, err := a.pg.Tokens().Lookup(a.ctx, record.TokenRelType, relType)
-	if err != nil || !ok {
-		return err
-	}
-	for _, k := range c.For(pagedindex.EntityRel, tok) {
-		if k.Kind != pagedindex.ConstraintUnique {
-			continue
-		}
-		v, has, err := pagedEntityProp(a.ctx, a.kernel(), a.tx.Snapshot(), pagedindex.EntityRel, relID, k.PropKey)
-		if err != nil {
-			return err
-		}
-		if !has {
-			continue
-		}
-		if err := a.insertUnique(k, v, relID); err != nil {
-			return err
-		}
 	}
 	return nil
 }
@@ -1456,7 +1329,7 @@ func (a *pagedMutatorAdapter) AddEdgeTypedWith(src, dst string, w float64, relTy
 	id, err := a.tx.CreateRel(a.ctx, s, d, relType, w, ps)
 	clear(ps)
 	if err != nil {
-		return 0, 0, 0, err
+		return 0, 0, 0, exec.FromPagedConstraintError(err, a.names())
 	}
 	a.counters.RelationshipsCreated++
 	for range props {
@@ -1464,11 +1337,6 @@ func (a *pagedMutatorAdapter) AddEdgeTypedWith(src, dst string, w float64, relTy
 	}
 	a.touchRel(id)
 	a.lastRel.id, a.lastRel.typ, a.lastRel.ok = id, relType, true
-	if len(props) > 0 {
-		if err := a.uniqueOnRel(id, relType); err != nil {
-			return 0, 0, 0, err
-		}
-	}
 	return graph.NodeID(s), graph.NodeID(d), id, nil
 }
 
@@ -1611,18 +1479,18 @@ func (a *pagedMutatorAdapter) SetEdgeLabelByHandle(src, dst string, handle uint6
 	return a.checkRelType(src, dst, handle, label)
 }
 
-// setRelProp writes key = value on relationship id and inserts it under the
-// relationship type's UNIQUE constraints.
+// setRelProp writes key = value on relationship id; [paged.Tx.SetRelProperty]
+// inserts it into the relationship type's indexes and UNIQUE constraints.
 func (a *pagedMutatorAdapter) setRelProp(id uint64, key string, value lpg.PropertyValue) error {
 	if err := lpg.CheckToken("edge property key", key); err != nil {
 		return err
 	}
 	if err := a.tx.SetRelProperty(a.ctx, id, key, value); err != nil {
-		return err
+		return exec.FromPagedConstraintError(err, a.names())
 	}
 	a.countPropertySet()
 	a.touchRel(id)
-	return a.uniqueOnRelSet(id, key, value)
+	return nil
 }
 
 // delRelProp removes key from relationship id, refusing it under a NOT NULL

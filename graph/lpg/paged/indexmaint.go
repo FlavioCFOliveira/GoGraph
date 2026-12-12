@@ -30,8 +30,10 @@ import (
 //  3. a version that drops an indexed value — a label or relationship whose
 //     index covers the property removed, the property replaced or removed —
 //     is written with undo.FlagPurgeAction, so purge visits its undo record
-//     and removes the stale entry ([Tx.keyIndexed]); a label removal already
-//     carries it.
+//     and removes the stale entry ([Tx.keyIndexed]); a label removal and a
+//     delete already carry it. An index whose build has begun counts as
+//     indexed before it is registered (indexbuild.go), so the entries its
+//     bulk load takes from versions replaced meanwhile are purged too.
 //
 // Inserting an entry already present writes nothing (no IDXINS undo), so a
 // rollback never removes an entry another version needs. Populating indexes
@@ -139,14 +141,23 @@ func (t *Tx[N, W]) indexLabelAdded(ctx context.Context, id uint64, label uint32)
 }
 
 // keyIndexed reports whether property key of an entity of kind e carrying
-// tokens is covered by a registered property index: a version that replaces
-// or removes the property leaves an entry purge must remove, so it is written
-// with undo.FlagPurgeAction. One registry load per token, no allocation.
+// tokens is covered by a registered property index, or by one whose build has
+// begun and that is not yet registered ([Graph.PopulateIndex]'s building
+// set): a version that replaces or removes the property leaves an entry purge
+// must remove, so it is written with undo.FlagPurgeAction. One registry load
+// per token and one load of the building set, no allocation.
 func (t *Tx[N, W]) keyIndexed(e index.Entity, tokens []uint32, key uint32) bool {
 	x := t.g.c.Indexes
 	for _, tok := range tokens {
 		for _, p := range x.Indexed(e, tok) {
 			if p.Def().PropKey == key {
+				return true
+			}
+		}
+	}
+	if b := t.g.building.Load(); b != nil {
+		for _, d := range *b {
+			if d.Entity == e && d.PropKey == key && slices.Contains(tokens, d.Token) {
 				return true
 			}
 		}

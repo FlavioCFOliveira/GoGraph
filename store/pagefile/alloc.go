@@ -224,6 +224,27 @@ func (a *Allocator) Alloc(ctx context.Context, hint uint32, apply func(Allocatio
 	return al.Page, nil
 }
 
+// Cover makes page lie inside the extent: when page is at or beyond it, the
+// file is extended by whole [FileGrowthBytes] chunks, as [Allocator.Alloc]
+// extends it, and the extent raised. Recovery calls it after redo for the
+// highest page each data file's redo named (store/recovery.RecoverPaged):
+// NewAllocator reads the file size before redo, and a page redo rebuilt past
+// the durable end of the file (its size change not yet covered by a
+// checkpoint's fsync) must be inside the extent before anything frees it or
+// checks a page number against [Allocator.Extent]. Cover never shrinks the
+// file and issues no fsync, for the reasons grow states. It fails with an
+// error wrapping [ErrNotAllocatable] for a page past the 48-bit range, and
+// with the errors of the file's Stat and Truncate.
+func (a *Allocator) Cover(page uint64) error {
+	if page < a.extent.Load() {
+		return nil
+	}
+	if page > maxPageNo {
+		return fmt.Errorf("%w: %s page %d is past the largest page number", ErrNotAllocatable, a.kind, page)
+	}
+	return a.grow(page)
+}
+
 // Free returns pageNo to the FREE state through apply, which must, in one
 // WAL record (SYS PAGE_FREE or PURGE, §14.5) and under the SPACE_MAP page's
 // exclusive latch, check that the field is [SpaceAllocated] or [SpaceOpen]

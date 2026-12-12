@@ -751,6 +751,19 @@ const DefaultMaxInboundDecodeBytes int64 = 1 << 30 // 1 GiB
 // fraction (the result ceiling already claims half; inbound decode is
 // transient).
 func resolveMaxInboundDecodeBytes(opt int64) int64 {
+	return resolveMaxInboundDecodeBytesReserved(opt, 0)
+}
+
+// resolveMaxInboundDecodeBytesReserved is [resolveMaxInboundDecodeBytes] for a
+// server whose engine runs over a store with a page cache of pageCacheBytes
+// (0 for none; cypher.Engine.PageCacheBytes). When the default is derived
+// from a cgroup bound rather than from GOMEMLIMIT, the bound is
+// memlimit.Remaining(pageCacheBytes): the arena is off-heap memory of the same
+// process (sprint 382 D17a, task 3449), so it is subtracted, which can only
+// lower the ceiling. A page cache at or above the bound leaves no memory to
+// decode into: the ceiling is then 1 byte, so every inbound decode that needs
+// budget is refused instead of the fixed default raising the ceiling.
+func resolveMaxInboundDecodeBytesReserved(opt, pageCacheBytes int64) int64 {
 	switch {
 	case opt == MaxInboundDecodeBytesUnlimited:
 		return 0
@@ -771,11 +784,23 @@ func resolveMaxInboundDecodeBytes(opt int64) int64 {
 		// resolveGlobalMaxResultBytes for the full reasoning (rmp #2421); this
 		// keeps the one-eighth fraction, and like it can only ever LOWER the
 		// ceiling.
-		if avail, ok := memlimit.Available(); ok {
+		if avail, ok := memlimit.Remaining(pageCacheBytes); ok {
+			if pageCacheBytes > 0 && avail/8 == 0 {
+				return 1
+			}
 			return inboundCeilingFromAvailable(avail)
 		}
 		return DefaultMaxInboundDecodeBytes
 	}
+}
+
+// enginePageCacheBytes returns the page-cache arena of eng's store, or 0 for a
+// nil engine or one without a page cache.
+func enginePageCacheBytes(eng *cypher.Engine) int64 {
+	if eng == nil {
+		return 0
+	}
+	return eng.PageCacheBytes()
 }
 
 // inboundCeilingFromAvailable derives the engine-wide inbound-decode ceiling from
@@ -926,7 +951,7 @@ func NewServer(eng *cypher.Engine, opts Options) (*Server, error) {
 		closer:  opts.Closer,
 		txQuota: newTxQuota(opts.MaxOpenTxPerPrincipal),
 		txReg:   newTxRegistry(clock.Real()),
-		inbound: packstream.NewInboundBudget(resolveMaxInboundDecodeBytes(opts.MaxInboundDecodeBytes)),
+		inbound: packstream.NewInboundBudget(resolveMaxInboundDecodeBytesReserved(opts.MaxInboundDecodeBytes, enginePageCacheBytes(eng))),
 	}, nil
 }
 

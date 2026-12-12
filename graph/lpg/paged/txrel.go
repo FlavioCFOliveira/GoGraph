@@ -7,6 +7,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/store/index"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 	"github.com/FlavioCFOliveira/GoGraph/store/undo"
 )
@@ -86,6 +87,14 @@ func (t *Tx[N, W]) CreateRel(ctx context.Context, src, dst uint64, relType strin
 	}
 	if err := t.g.c.Indexes.RelTypes().Add(ctx, &t.iw, tok, id); err != nil {
 		return 0, err
+	}
+	if len(props) > 0 {
+		// encodeProps left the properties, sorted and deduplicated, in the
+		// props scratch.
+		types := [1]uint32{tok}
+		if err := t.indexEntity(ctx, index.EntityRel, id, types[:], t.scratch.props); err != nil {
+			return 0, err
+		}
 	}
 	for k := range relCountKeys(srcL, tok, dstL, true) {
 		t.deltas.Add(k, 1)
@@ -243,10 +252,11 @@ func (t *Tx[N, W]) writeRelProps(ctx context.Context, id uint64, key uint32, v l
 		t.scratch.chain = old
 	}
 	sp := &record.ChainTx{Store: g.c.Chains, W: t.chainWrite(id)}
-	nb, changed, dropped, err := spliceBlock(ctx, t.scratch.block[:0], old, key, v, set, sp, &t.scratch.block)
+	nb, changed, replaced, dropped, err := spliceBlock(ctx, t.scratch.block[:0], old, key, v, set, sp, &t.scratch.block)
 	if err != nil || !changed {
 		return false, err
 	}
+	types := [1]uint32{rec.Slot.Type}
 	var upd record.RelUpdate
 	if record.NeedsBlockChain(len(nb)) {
 		if upd.PropsChain, err = t.writeChain(ctx, id, nb); err != nil {
@@ -255,7 +265,9 @@ func (t *Tx[N, W]) writeRelProps(ctx context.Context, id uint64, key uint32, v l
 	} else {
 		upd.Props = nb
 	}
-	if dropped || rec.PropsChain.Ptr != 0 {
+	// A dropped chain, or the entry of a replaced or removed indexed value
+	// (indexmaint.go), is purge's.
+	if dropped || rec.PropsChain.Ptr != 0 || (replaced && t.keyIndexed(index.EntityRel, types[:], key)) {
 		upd.UndoFlags = undo.FlagPurgeAction
 	}
 	want := rec.Slot.Header
@@ -273,6 +285,11 @@ func (t *Tx[N, W]) writeRelProps(ctx context.Context, id uint64, key uint32, v l
 	}
 	if _, err := g.c.Rels.Write(ctx, &t.rw, id, plan); err != nil {
 		return false, err
+	}
+	if set {
+		if err := t.indexValue(ctx, index.EntityRel, id, types[:], key, v); err != nil {
+			return true, err
+		}
 	}
 	return true, nil
 }

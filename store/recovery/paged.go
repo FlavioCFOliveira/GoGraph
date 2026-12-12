@@ -47,6 +47,10 @@ import (
 //     above their shard's capture position;
 //     - COMMIT records raise the commit-timestamp floor and keep their count
 //     deltas for step 4.
+//
+//     After the pass, the extent of each page allocator in
+//     [PagedConfig.Allocators] is raised over the highest page redo named in
+//     its file (pagefile.Allocator.Cover; FINDING 4952 on task 3448).
 //  3. The clock floor and the per-stream txid sequences are restored
 //     ([mvcc.CommitStatus.RestoreFloor]).
 //  4. Count replay: every kept COMMIT delta goes through [count.Counts.Replay]
@@ -125,6 +129,15 @@ type PagedConfig struct {
 	// [record.PageReclaimer.Recover] so that no page is queued twice. An
 	// error fails RecoverPaged.
 	BeforeReclaim func(ctx context.Context) error
+	// Allocators, when set, are the page allocators of the data files with a
+	// space map (nil entries are skipped). Right after redo, each one's
+	// extent is raised to cover the highest page redo named in its file
+	// (pagefile.Allocator.Cover): the allocators read the file sizes before
+	// redo, and a page redo rebuilt past the durable end of a file must be
+	// inside the extent before loser rollback, the tree releases and the
+	// reclaimer free pages or check page numbers against it. The store open
+	// passes every allocator it built.
+	Allocators []*pagefile.Allocator
 	// Acct, when non-nil, is charged for the recovery-time tables (stream
 	// tracking, undo-page positions, kept count deltas) and released when
 	// RecoverPaged returns.
@@ -263,6 +276,9 @@ func RecoverPaged(ctx context.Context, cfg *PagedConfig) (*PagedOutcome, error) 
 	if err := sc.run(ctx, log); err != nil {
 		return nil, err
 	}
+	if err := coverRedone(cfg.Allocators, sc.rd); err != nil {
+		return nil, err
+	}
 	out.End = sc.end
 	out.TailErr = sc.tailErr
 	out.CheckpointFound = sc.ckptFound
@@ -313,6 +329,24 @@ func RecoverPaged(ctx context.Context, cfg *PagedConfig) (*PagedOutcome, error) 
 		metrics.IncCounter("store.recovery.paged.unclean", 1)
 	}
 	return out, nil
+}
+
+// coverRedone raises the extent of every allocator in allocs to cover the
+// highest page redo named in its file.
+func coverRedone(allocs []*pagefile.Allocator, rd *redoer) error {
+	for _, a := range allocs {
+		if a == nil {
+			continue
+		}
+		k := a.Kind()
+		if !k.Valid() || rd.named[k] == 0 {
+			continue
+		}
+		if err := a.Cover(rd.named[k] - 1); err != nil {
+			return fmt.Errorf("recovery: extend %s over the pages redo rebuilt: %w", k, err)
+		}
+	}
+	return nil
 }
 
 // registerLoser records loser e ABORTING in the active-transaction table and in

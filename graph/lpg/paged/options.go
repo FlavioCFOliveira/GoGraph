@@ -4,13 +4,19 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
+	"github.com/FlavioCFOliveira/GoGraph/store/record"
+	"github.com/FlavioCFOliveira/GoGraph/store/undo"
+	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
-// Defaults of [Options]. Task 3449 (paged-engine options) surfaces these
-// values on store.Options and lpg.Config and may retune them; they are the
-// values the assembly uses when a field is zero.
+// Defaults of [Options] (task 3449, paged-engine options). They are the values
+// the assembly uses when a field is zero; the defaults owned by a component
+// (eviction reserve, write-back and prefetch workers, undo limits, purge
+// batch, WAL buffer) stay with that component and are named on the field.
 const (
 	// DefaultPageCacheBytes is the page-cache arena of a store opened without
 	// a size: 64 MiB.
@@ -27,45 +33,110 @@ const (
 	DefaultCheckpointInterval = 5 * time.Minute
 )
 
-// Options configures [Assemble]. The zero value of every field selects its
-// documented default. Options is a plain value; Assemble does not retain it.
+// Options configures [Assemble] and [OpenInMemory]. The zero value of every
+// field selects its documented default; [Options.Validate] (run by Assemble)
+// refuses a value out of range with an error wrapping [ErrInvalidOptions].
+//
+// Options is a plain value; Assemble does not retain it. It is safe for
+// concurrent reads once built.
 type Options struct {
 	// FS is the data-file filesystem; nil selects the operating-system
-	// filesystem (or its no-sync form when NoSync is set).
+	// filesystem (or its no-sync form when NoSync is set). Read when the data
+	// files are opened.
 	FS pagefile.FS
 	// NoSync elides every fsync of the data files and the WAL. It is the
 	// in-memory mode (D3a) and is valid only for a store whose directory is
 	// deleted at Close: a crash loses everything in it.
 	NoSync bool
-	// IOMode is the data files' I/O mode; zero selects pagefile.DefaultIOMode.
-	IOMode pagefile.IOMode
+	// IOMode is the data files' I/O mode (pagefile.Buffered, NoCache or
+	// DirectIO), passed to the filesystem when each data file is opened. Nil
+	// selects pagefile.DefaultIOMode (task 3384 DECISION 4206: NoCache on
+	// Darwin, Buffered elsewhere); a pointer because Buffered is the zero
+	// IOMode. A mode the platform has no primitive for is served buffered, as
+	// pagefile.OSFS documents; an undefined mode is refused.
+	IOMode *pagefile.IOMode
+	// PageSize is the data-file page size in bytes. The storage format fixes
+	// it at compile time to pagefile.PageSize (16 KiB, D15b, task 3387); zero
+	// selects it and any other value is refused.
+	PageSize int
 	// PageCacheBytes is the page-cache arena size in bytes, fixed at open and
 	// rounded down to whole frames; zero selects [DefaultPageCacheBytes]; at
-	// least [MinPageCacheBytes].
+	// least [MinPageCacheBytes] after rounding. Read by the arena and the
+	// memory budget.
 	PageCacheBytes int64
-	// MemoryBudgetBytes is the one memory budget (D17a): the arena plus the
-	// remainder shared by query memory and RAM metadata. Zero tracks memory
-	// without refusing; otherwise it must exceed PageCacheBytes.
+	// MemoryBudgetBytes is the one memory budget in bytes (D17a, task 3406):
+	// the arena plus the remainder shared by query memory and RAM metadata.
+	// Zero tracks memory without refusing; otherwise the remainder above
+	// PageCacheBytes must hold at least the WAL buffer (WALBufferBytes), the
+	// one fixed reservation made at open.
 	MemoryBudgetBytes int64
 	// Streams is the number of undo streams, 1..mvcc.MaxUndoStreams; zero
-	// selects [DefaultStreams].
+	// selects [DefaultStreams]. Read by the commit-status table, the undo
+	// store and the id allocators.
 	Streams int
 	// EvictionReserve is the number of free frames the background evictor
-	// keeps; zero selects the page cache's default.
+	// keeps (task 3402); zero selects pagecache.DefaultEvictionReserve of the
+	// frame count; at most max(1, frames/2).
 	EvictionReserve int
+	// WriteBackWorkers is the number of the evictor's background write-back
+	// goroutines (task 3402); zero selects pagecache.DefaultWriteBackWorkers;
+	// at most pagecache.MaxWriteBackWorkers.
+	WriteBackWorkers int
+	// PrefetchWorkers is the number of prefetch goroutines (task 3404); zero
+	// selects pagecache.DefaultPrefetchWorkers; at most
+	// pagecache.MaxPrefetchWorkers.
+	PrefetchWorkers int
+	// PrefetchQueueLen is the capacity of the prefetch request queue; zero
+	// selects pagecache.DefaultPrefetchQueue; at most
+	// pagecache.MaxPrefetchQueue.
+	PrefetchQueueLen int
+	// MaxTxUndoBytes bounds one transaction's undo bytes (undo store); zero
+	// selects undo.DefaultMaxTxUndoBytes (2 GiB), or a quarter of a smaller
+	// UndoSpaceLimit; at most UndoSpaceLimit.
+	MaxTxUndoBytes int64
+	// UndoSpaceLimit bounds the live undo space in bytes (undo store); zero
+	// selects undo.DefaultUndoSpaceLimit (8 GiB); at least one page and at
+	// least MaxTxUndoBytes.
+	UndoSpaceLimit int64
 	// UndoRetentionBytes is the live undo above which the oldest revocable
-	// reader is revoked (mvcc.ErrSnapshotTooOld): positive sets it, zero
-	// selects the undo space limit, negative disables revocation.
+	// reader is revoked (mvcc.ErrSnapshotTooOld, task 3429): positive sets
+	// it, zero selects the undo space limit, negative disables revocation.
 	UndoRetentionBytes int64
-	// CheckpointWALBytes is the WAL growth that triggers a checkpoint; zero
-	// selects [DefaultCheckpointWALBytes].
+	// PurgeMaxTxs bounds the transactions one purge pass purges (task 3428);
+	// zero selects undo.DefaultPurgeMaxTxs; not negative.
+	PurgeMaxTxs int
+	// PurgeMaxRecords bounds the undo records one purge pass visits; zero
+	// selects undo.DefaultPurgeMaxRecords; not negative.
+	PurgeMaxRecords int
+	// CheckpointWALBytes is the WAL growth in bytes that triggers a
+	// checkpoint (task 3446); zero selects [DefaultCheckpointWALBytes]; not
+	// negative.
 	CheckpointWALBytes int64
-	// CheckpointInterval is the age that triggers a checkpoint; zero selects
-	// [DefaultCheckpointInterval].
+	// CheckpointInterval is the age that triggers a checkpoint once the WAL
+	// has grown (task 3446); zero selects [DefaultCheckpointInterval]; not
+	// negative.
 	CheckpointInterval time.Duration
-	// CheckpointRateBytesPerSec caps the checkpoint's page write-back rate
-	// (D27); zero leaves it unbounded.
+	// CheckpointRateBytesPerSec caps the checkpoint's page write-back rate in
+	// bytes per second (D27, task 3446); zero leaves it unbounded, as the
+	// checkpointer documents; not negative.
 	CheckpointRateBytesPerSec int64
+	// WALBufferBytes is the size of the in-memory WAL buffer, allocated once
+	// at open and charged to the memory budget (task 3448); zero selects
+	// wal.DefaultBufferBytes (16 MiB); otherwise in
+	// [wal.MinBufferBytes, wal.MaxBufferBytes].
+	WALBufferBytes int64
+	// SyncLatency, when non-nil, delays every WAL fsync by a seeded random
+	// duration (wal.SyncLatency, rmp #3022). It is a TESTING instrument that
+	// restores a real device's fsync window on a RAM drive; leave it nil in
+	// production. It has no effect with NoSync.
+	SyncLatency *wal.SyncLatency
+	// WeightCopy selects whether edge weights are copied into adjacency
+	// entries (D18). It is read only by the constructors that create a store
+	// ([OpenInMemory], store.OpenPagedCtx), which derive the weight encoding
+	// from it; the zero value record.WeightCopyDefault copies a fixed-width
+	// weight of at most 8 bytes (sprint DECISION 543). Reopening a store with
+	// another choice is refused.
+	WeightCopy record.WeightCopy
 	// Weight is the weight encoding the caller opens the store with; a store
 	// created with another one is refused. Nil accepts the store's.
 	Weight *pagefile.WeightEncoding
@@ -73,41 +144,103 @@ type Options struct {
 	Label string
 }
 
+// OptionsFromConfig returns the options that the storage-neutral cfg selects
+// (D30): the page cache, memory budget, page size and eviction reserve. The
+// weight encoding (cfg.Weightless) is carried by [Config] instead. Every
+// other field is zero, selecting its default.
+func OptionsFromConfig(cfg lpg.Config) *Options {
+	return &Options{
+		PageCacheBytes:    cfg.PageCacheBytes,
+		MemoryBudgetBytes: cfg.MemoryBudgetBytes,
+		PageSize:          cfg.PageSize,
+		EvictionReserve:   cfg.EvictionReserve,
+	}
+}
+
+// Validate reports whether every field of o is in range, with an error
+// wrapping [ErrInvalidOptions] naming the first one that is not. A nil o is
+// valid (every default). Validate does not modify o.
+func (o *Options) Validate() error {
+	_, err := o.withDefaults()
+	return err
+}
+
 // withDefaults returns a copy of o (the zero Options for nil) with every
-// zero field replaced by its default, or an error wrapping
+// zero field the assembly reads replaced by its default, or an error wrapping
 // [ErrInvalidOptions] for a value out of range.
-func (p *Options) withDefaults() (Options, error) {
-	var o Options
-	if p != nil {
-		o = *p
+func (o *Options) withDefaults() (Options, error) {
+	var d Options
+	if o != nil {
+		d = *o
 	}
-	if o.PageCacheBytes == 0 {
-		o.PageCacheBytes = DefaultPageCacheBytes
+	if d.PageCacheBytes == 0 {
+		d.PageCacheBytes = DefaultPageCacheBytes
 	}
-	if o.Streams == 0 {
-		o.Streams = DefaultStreams
+	d.PageCacheBytes = d.PageCacheBytes / pagefile.PageSize * pagefile.PageSize
+	if d.Streams == 0 {
+		d.Streams = DefaultStreams
 	}
-	if o.IOMode == 0 {
-		o.IOMode = pagefile.DefaultIOMode
+	mode := pagefile.DefaultIOMode
+	if d.IOMode != nil {
+		mode = *d.IOMode
 	}
-	if o.CheckpointWALBytes == 0 {
-		o.CheckpointWALBytes = DefaultCheckpointWALBytes
+	d.IOMode = &mode
+	if d.CheckpointWALBytes == 0 {
+		d.CheckpointWALBytes = DefaultCheckpointWALBytes
 	}
-	if o.CheckpointInterval == 0 {
-		o.CheckpointInterval = DefaultCheckpointInterval
+	if d.CheckpointInterval == 0 {
+		d.CheckpointInterval = DefaultCheckpointInterval
 	}
-	if o.Label == "" {
-		o.Label = "paged"
+	if d.WALBufferBytes == 0 {
+		d.WALBufferBytes = wal.DefaultBufferBytes
 	}
+	if d.UndoSpaceLimit == 0 {
+		d.UndoSpaceLimit = undo.DefaultUndoSpaceLimit
+	}
+	if d.MaxTxUndoBytes == 0 {
+		d.MaxTxUndoBytes = min(undo.DefaultMaxTxUndoBytes, d.UndoSpaceLimit/4)
+	}
+	if d.Label == "" {
+		d.Label = "paged"
+	}
+	err := checkOptions(&d)
+	return d, err
+}
+
+// checkOptions validates the defaulted options d.
+func checkOptions(d *Options) error {
+	frames := d.PageCacheBytes / pagefile.PageSize
 	switch {
-	case o.PageCacheBytes < MinPageCacheBytes:
-		return o, fmt.Errorf("%w: page cache %d bytes, at least %d", ErrInvalidOptions, o.PageCacheBytes, MinPageCacheBytes)
-	case o.MemoryBudgetBytes < 0, o.MemoryBudgetBytes != 0 && o.MemoryBudgetBytes <= o.PageCacheBytes:
-		return o, fmt.Errorf("%w: memory budget %d bytes must be 0 or exceed the page cache (%d bytes)", ErrInvalidOptions, o.MemoryBudgetBytes, o.PageCacheBytes)
-	case o.Streams < 1 || o.Streams > mvcc.MaxUndoStreams:
-		return o, fmt.Errorf("%w: %d undo streams, want 1..%d", ErrInvalidOptions, o.Streams, mvcc.MaxUndoStreams)
-	case o.EvictionReserve < 0, o.CheckpointWALBytes < 0, o.CheckpointInterval < 0, o.CheckpointRateBytesPerSec < 0:
-		return o, fmt.Errorf("%w: negative eviction reserve or checkpoint trigger", ErrInvalidOptions)
+	case !d.IOMode.Valid():
+		return fmt.Errorf("%w: I/O mode %v", ErrInvalidOptions, *d.IOMode)
+	case d.PageSize != 0 && d.PageSize != pagefile.PageSize:
+		return fmt.Errorf("%w: page size %d bytes, the storage format fixes %d", ErrInvalidOptions, d.PageSize, pagefile.PageSize)
+	case d.PageCacheBytes < MinPageCacheBytes:
+		return fmt.Errorf("%w: page cache %d bytes, at least %d", ErrInvalidOptions, d.PageCacheBytes, MinPageCacheBytes)
+	case d.WALBufferBytes < wal.MinBufferBytes || d.WALBufferBytes > wal.MaxBufferBytes:
+		return fmt.Errorf("%w: WAL buffer %d bytes, want %d..%d", ErrInvalidOptions, d.WALBufferBytes, wal.MinBufferBytes, wal.MaxBufferBytes)
+	case d.MemoryBudgetBytes < 0, d.MemoryBudgetBytes != 0 && d.MemoryBudgetBytes-d.PageCacheBytes < d.WALBufferBytes:
+		return fmt.Errorf("%w: memory budget %d bytes must be 0 or exceed the page cache (%d bytes) by at least the WAL buffer (%d bytes)",
+			ErrInvalidOptions, d.MemoryBudgetBytes, d.PageCacheBytes, d.WALBufferBytes)
+	case d.Streams < 1 || d.Streams > mvcc.MaxUndoStreams:
+		return fmt.Errorf("%w: %d undo streams, want 1..%d", ErrInvalidOptions, d.Streams, mvcc.MaxUndoStreams)
+	case d.EvictionReserve < 0 || int64(d.EvictionReserve) > max(1, frames/2):
+		return fmt.Errorf("%w: eviction reserve %d frames, want 0..%d", ErrInvalidOptions, d.EvictionReserve, max(1, frames/2))
+	case d.WriteBackWorkers < 0 || d.WriteBackWorkers > pagecache.MaxWriteBackWorkers:
+		return fmt.Errorf("%w: %d write-back workers, want 0..%d", ErrInvalidOptions, d.WriteBackWorkers, pagecache.MaxWriteBackWorkers)
+	case d.PrefetchWorkers < 0 || d.PrefetchWorkers > pagecache.MaxPrefetchWorkers:
+		return fmt.Errorf("%w: %d prefetch workers, want 0..%d", ErrInvalidOptions, d.PrefetchWorkers, pagecache.MaxPrefetchWorkers)
+	case d.PrefetchQueueLen < 0 || d.PrefetchQueueLen > pagecache.MaxPrefetchQueue:
+		return fmt.Errorf("%w: prefetch queue %d, want 0..%d", ErrInvalidOptions, d.PrefetchQueueLen, pagecache.MaxPrefetchQueue)
+	case d.UndoSpaceLimit < pagefile.PageSize, d.MaxTxUndoBytes < 0, d.MaxTxUndoBytes > d.UndoSpaceLimit:
+		return fmt.Errorf("%w: undo space limit %d bytes must be at least one page and at least the transaction undo bound (%d bytes)",
+			ErrInvalidOptions, d.UndoSpaceLimit, d.MaxTxUndoBytes)
+	case d.PurgeMaxTxs < 0, d.PurgeMaxRecords < 0:
+		return fmt.Errorf("%w: negative purge batch (%d transactions, %d records)", ErrInvalidOptions, d.PurgeMaxTxs, d.PurgeMaxRecords)
+	case d.CheckpointWALBytes < 0, d.CheckpointInterval < 0, d.CheckpointRateBytesPerSec < 0:
+		return fmt.Errorf("%w: negative checkpoint trigger or rate", ErrInvalidOptions)
+	case d.WeightCopy > record.WeightCopyOff:
+		return fmt.Errorf("%w: weight-copy mode %d", ErrInvalidOptions, d.WeightCopy)
 	}
-	return o, nil
+	return nil
 }

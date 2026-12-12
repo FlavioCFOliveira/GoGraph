@@ -194,11 +194,17 @@ func OpenPaged[N comparable, W any](dir string, opts Options[N, W], popts *paged
 // OpenPagedCtx opens the paged store in dir, creating it when dir is absent
 // or empty, and returns it ready for reading and writing.
 //
-// popts configures the paged engine (page cache, memory budget, undo
-// streams, checkpoint triggers; nil selects every default); its Weight field
-// is set from opts.WeightCodec. Of opts, Codec, WeightCodec, MaxTxnOps,
-// AllowUnclean and CloseOptions apply; ReplayMaxTxnOps, ResumeTxnSeq and
-// SyncLatency belong to the current engine and are ignored.
+// The paged engine is configured by the paged-engine fields of opts (page
+// cache, memory budget, I/O mode, eviction, undo, purge, checkpoint, WAL
+// buffer, weight copy, SyncLatency) together with popts (nil for none, which
+// also carries the undo stream count and the goroutine label): a zero field
+// of popts takes the value of opts, and a field set to different non-zero
+// values in both is refused. The merged options are validated before
+// anything is read or written (an error wrapping paged.ErrInvalidOptions).
+// The Weight field is set from opts.WeightCodec and the weight copy choice.
+// Of the other fields of opts, Codec, WeightCodec, MaxTxnOps, AllowUnclean
+// and CloseOptions apply; ReplayMaxTxnOps and ResumeTxnSeq belong to the
+// current engine and are ignored.
 //
 // The format gate (storage format §3.3) runs first and writes nothing:
 //   - WAL control file version 3 and pages/: the store is opened;
@@ -258,6 +264,10 @@ func openPaged[N comparable, W any](ctx context.Context, dir string, opts Option
 	if opts.Codec == nil {
 		return nil, fmt.Errorf("store: open %q: nil codec", dir)
 	}
+	po, err := pagedOptions(&opts, popts)
+	if err != nil {
+		return nil, fmt.Errorf("store: open %q: %w", dir, err)
+	}
 	f, version, err := inspectFormat(dir)
 	if err != nil {
 		return nil, err
@@ -266,7 +276,7 @@ func openPaged[N comparable, W any](ctx context.Context, dir string, opts Option
 	if opts.WeightCodec != nil {
 		enc = opts.WeightCodec
 	}
-	weight, werr := record.DetectWeightEncoding[W](enc, record.WeightCopyDefault)
+	weight, werr := record.DetectWeightEncoding[W](enc, po.WeightCopy)
 	switch f {
 	case formatPaged:
 		if werr != nil {
@@ -288,10 +298,6 @@ func openPaged[N comparable, W any](ctx context.Context, dir string, opts Option
 		if err := createPaged(ctx, dir, weight); err != nil {
 			return nil, err
 		}
-	}
-	var po paged.Options
-	if popts != nil {
-		po = *popts
 	}
 	po.Weight = &weight
 	c, err := paged.Assemble(ctx, dir, &po)

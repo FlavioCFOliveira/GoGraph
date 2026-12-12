@@ -89,6 +89,14 @@ type Graph[N comparable, W any] struct {
 	// later write refuses with it.
 	failed atomic.Pointer[error]
 
+	// building lists the property indexes whose build has begun and that
+	// are not yet registered (indexbuild.go): an immutable slice replaced
+	// under buildMu, read by writers with one atomic load (nil when no build
+	// runs). It holds at most one entry per [Graph.PopulateIndex] in
+	// progress.
+	building atomic.Pointer[[]index.PropDef]
+	buildMu  sync.Mutex
+
 	txPool    sync.Pool // *Tx[N, W]
 	closeOnce sync.Once
 	closeErr  error
@@ -136,15 +144,23 @@ func New[N comparable, W any](c *Components, cfg Config[N, W]) (*Graph[N, W], er
 
 // OpenInMemory returns the in-memory mode of the paged engine (D3a): a fresh
 // store in a private temporary directory, run with no fsync (opts.NoSync is
-// forced; a nil opts selects every default), started, and deleted when the
-// graph is closed. Nothing in it
+// forced; a nil opts selects every default; opts.WeightCopy selects the
+// weight encoding, and invalid options are refused before any file is
+// created), started, and deleted when the graph is closed. Nothing in it
 // survives a crash or Close.
 func OpenInMemory[N comparable, W any](ctx context.Context, cfg Config[N, W], opts *Options) (*Graph[N, W], error) {
 	var enc record.WeightEncoder[W]
 	if cfg.WeightCodec != nil {
 		enc = cfg.WeightCodec
 	}
-	weight, err := record.DetectWeightEncoding[W](enc, record.WeightCopyDefault)
+	mode := record.WeightCopyDefault
+	if opts != nil {
+		if err := opts.Validate(); err != nil {
+			return nil, err
+		}
+		mode = opts.WeightCopy
+	}
+	weight, err := record.DetectWeightEncoding[W](enc, mode)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
 	}

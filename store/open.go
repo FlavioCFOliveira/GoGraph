@@ -5,10 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
+	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
+	"github.com/FlavioCFOliveira/GoGraph/store/record"
 	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
@@ -113,6 +116,84 @@ type Options[N comparable, W any] struct {
 	// drive (rmp #3022); leave it nil in production, where it costs one
 	// nil-pointer test per fsync.
 	SyncLatency *wal.SyncLatency
+
+	// The fields below configure the paged engine (task 3449). They are read
+	// only when the store is opened by the paged engine ([OpenPagedCtx], or
+	// [OpenCtx] on a paged directory); the current engine ignores them. Zero
+	// selects the documented default; an out-of-range value fails the open
+	// with an error wrapping paged.ErrInvalidOptions before any file is
+	// created or opened. Each maps to the paged.Options field of the same
+	// name, which documents the component that reads it.
+
+	// IOMode is the data files' I/O mode (pagefile.Buffered, NoCache or
+	// DirectIO). Nil selects pagefile.DefaultIOMode (task 3384: NoCache on
+	// Darwin, Buffered elsewhere); an undefined mode is refused.
+	IOMode *pagefile.IOMode
+	// PageSize is the data-file page size in bytes: 0 or pagefile.PageSize
+	// (16 KiB, fixed by the storage format, D15b); any other value is refused.
+	PageSize int
+	// PageCacheBytes is the page-cache arena in bytes, fixed at open and
+	// rounded down to whole pages: 0 selects paged.DefaultPageCacheBytes
+	// (64 MiB); at least paged.MinPageCacheBytes (64 pages).
+	PageCacheBytes int64
+	// MemoryBudgetBytes is the one memory budget in bytes (D17a): 0 tracks
+	// without refusing; otherwise it must exceed PageCacheBytes by at least
+	// WALBufferBytes. The remainder serves query memory and RAM metadata.
+	MemoryBudgetBytes int64
+	// EvictionReserve is the number of free page frames the background
+	// evictor keeps: 0 selects pagecache.DefaultEvictionReserve (5 % of the
+	// frames, bounded); at most max(1, frames/2).
+	EvictionReserve int
+	// WriteBackWorkers is the number of background write-back goroutines: 0
+	// selects pagecache.DefaultWriteBackWorkers; at most
+	// pagecache.MaxWriteBackWorkers.
+	WriteBackWorkers int
+	// PrefetchWorkers is the number of prefetch goroutines: 0 selects
+	// pagecache.DefaultPrefetchWorkers; at most pagecache.MaxPrefetchWorkers.
+	PrefetchWorkers int
+	// PrefetchQueueLen is the prefetch request queue capacity in requests: 0
+	// selects pagecache.DefaultPrefetchQueue; at most
+	// pagecache.MaxPrefetchQueue.
+	PrefetchQueueLen int
+	// MaxTxUndoBytes bounds one transaction's undo in bytes: 0 selects
+	// undo.DefaultMaxTxUndoBytes (2 GiB) or a quarter of a smaller
+	// UndoSpaceLimit; at most UndoSpaceLimit.
+	MaxTxUndoBytes int64
+	// UndoSpaceLimit bounds the live undo space in bytes: 0 selects
+	// undo.DefaultUndoSpaceLimit (8 GiB); at least one page.
+	UndoSpaceLimit int64
+	// UndoRetentionBytes is the live undo in bytes above which the oldest
+	// revocable reader is revoked (mvcc.ErrSnapshotTooOld): positive sets it,
+	// 0 selects UndoSpaceLimit, negative disables revocation.
+	UndoRetentionBytes int64
+	// PurgeMaxTxs bounds the transactions one purge pass purges: 0 selects
+	// undo.DefaultPurgeMaxTxs (256); not negative.
+	PurgeMaxTxs int
+	// PurgeMaxRecords bounds the undo records one purge pass visits: 0
+	// selects undo.DefaultPurgeMaxRecords (16 384); not negative.
+	PurgeMaxRecords int
+	// CheckpointWALBytes is the WAL growth in bytes that triggers a
+	// checkpoint: 0 selects paged.DefaultCheckpointWALBytes (256 MiB); not
+	// negative.
+	CheckpointWALBytes int64
+	// CheckpointInterval is the age that triggers a checkpoint once the WAL
+	// has grown: 0 selects paged.DefaultCheckpointInterval (5 min); not
+	// negative.
+	CheckpointInterval time.Duration
+	// CheckpointRateBytesPerSec caps the checkpoint's page write-back rate in
+	// bytes per second (D27): 0 leaves it unbounded; not negative.
+	CheckpointRateBytesPerSec int64
+	// WALBufferBytes is the in-memory WAL buffer in bytes, charged to the
+	// memory budget: 0 selects wal.DefaultBufferBytes (16 MiB); otherwise in
+	// [wal.MinBufferBytes, wal.MaxBufferBytes] (4 MiB to 1 GiB).
+	WALBufferBytes int64
+	// WeightCopy selects whether edge weights are copied into adjacency
+	// entries (D18): the zero value record.WeightCopyDefault copies a
+	// fixed-width weight of at most 8 bytes (sprint DECISION 543),
+	// record.WeightCopyOn requires the copy, record.WeightCopyOff disables
+	// it. It fixes the weight encoding at creation; reopening a store with
+	// another choice is refused.
+	WeightCopy record.WeightCopy
 }
 
 // Opened is a durable store directory opened for reading and writing by [Open]

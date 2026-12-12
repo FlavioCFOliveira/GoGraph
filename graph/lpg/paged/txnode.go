@@ -10,6 +10,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/store/index"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 	"github.com/FlavioCFOliveira/GoGraph/store/undo"
 )
@@ -287,13 +288,18 @@ func (t *Tx[N, W]) editSpec(ctx context.Context, id uint64, spec *record.NodeBod
 		if err != nil {
 			return false, false, err
 		}
-		nb, propChanged, dropped, err := t.spliceProps(ctx, id, block, e)
+		nb, propChanged, replaced, dropped, err := t.spliceProps(ctx, id, block, e)
 		if err != nil {
 			return false, false, err
 		}
 		if propChanged {
 			changed = true
 			if _, wasChained := chainOf(spec.PropsChain); wasChained || dropped {
+				purge = true
+			}
+			// The entry of a replaced or removed indexed value is purge's
+			// (indexmaint.go).
+			if replaced && t.keyIndexed(index.EntityNode, sc.oldLbl, e.propKey) {
 				purge = true
 			}
 			if record.NeedsBlockChain(len(nb)) {
@@ -330,45 +336,46 @@ func (t *Tx[N, W]) currentBlock(ctx context.Context, owner uint64, spec *record.
 // e's property set or removed, copying every other entry as it is stored (an
 // out-of-line value keeps its chain). A new value too large to stay inline is
 // written to a chain owned by owner. changed reports a different block;
+// replaced that old held the property (its value is replaced or removed);
 // dropped that the replaced or removed entry held an out-of-line value.
-func (t *Tx[N, W]) spliceProps(ctx context.Context, owner uint64, old []byte, e *nodeEdit) (nb []byte, changed, dropped bool, err error) {
+func (t *Tx[N, W]) spliceProps(ctx context.Context, owner uint64, old []byte, e *nodeEdit) (nb []byte, changed, replaced, dropped bool, err error) {
 	return spliceBlock(ctx, t.scratch.block[:0], old, e.propKey, e.propVal, e.setProp, &record.ChainTx{Store: t.g.c.Chains, W: t.chainWrite(owner)}, &t.scratch.block)
 }
 
 // spliceBlock is the body of spliceProps: dst receives the new block of old
 // with key set to v (set) or removed (!set); keep receives dst's final
-// buffer for reuse.
-func spliceBlock(ctx context.Context, dst, old []byte, key uint32, v lpg.PropertyValue, set bool, sp record.Spiller, keep *[]byte) (nb []byte, changed, dropped bool, err error) {
+// buffer for reuse. replaced reports that old held key.
+func spliceBlock(ctx context.Context, dst, old []byte, key uint32, v lpg.PropertyValue, set bool, sp record.Spiller, keep *[]byte) (nb []byte, changed, replaced, dropped bool, err error) {
 	it := record.NewPropIter(old)
 	inserted := false
 	for it.Next() {
 		ent := it.Entry()
 		if ent.Key == key {
 			dropped = ent.OutOfLine
-			changed = true
+			changed, replaced = true, true
 			continue
 		}
 		if set && !inserted && ent.Key > key {
 			if dst, err = record.EncodeProps(ctx, dst, []record.Prop{{Key: key, Value: v}}, sp); err != nil {
-				return nil, false, false, err
+				return nil, false, false, false, err
 			}
 			inserted = true
 		}
 		dst = appendRawEntry(dst, ent)
 	}
 	if err := it.Err(); err != nil {
-		return nil, false, false, err
+		return nil, false, false, false, err
 	}
 	if set && !inserted {
 		if dst, err = record.EncodeProps(ctx, dst, []record.Prop{{Key: key, Value: v}}, sp); err != nil {
-			return nil, false, false, err
+			return nil, false, false, false, err
 		}
 	}
 	if set {
 		changed = true
 	}
 	*keep = dst[:0]
-	return dst, changed, dropped, nil
+	return dst, changed, replaced, dropped, nil
 }
 
 // outOfLineBit marks a VE1 kind byte whose value lives in a chain (§8.4).
@@ -489,6 +496,13 @@ func (t *Tx[N, W]) createNode(ctx context.Context, id uint64, op nodeOp, labels 
 	if _, err := t.writeNode(ctx, id, mvcc.StoreNodeExistence, &e); err != nil {
 		return err
 	}
+	if len(props) > 0 {
+		// encodeProps left the version's properties, sorted and deduplicated,
+		// in the props scratch; nothing since rebuilt it.
+		if err := t.indexEntity(ctx, index.EntityNode, id, labels, t.scratch.props); err != nil {
+			return err
+		}
+	}
 	t.deltas.Add(count.NodesKey(), 1)
 	for _, l := range labels {
 		t.deltas.Add(count.NodesByLabelKey(l), 1)
@@ -554,7 +568,10 @@ func (t *Tx[N, W]) AddLabel(ctx context.Context, id uint64, label string) (bool,
 	if err := t.relabelCounts(ctx, id); err != nil {
 		return true, err
 	}
-	return true, t.g.c.Indexes.Labels().Add(ctx, &t.iw, tok, id)
+	if err := t.g.c.Indexes.Labels().Add(ctx, &t.iw, tok, id); err != nil {
+		return true, err
+	}
+	return true, t.indexLabelAdded(ctx, id, tok)
 }
 
 // RemoveLabel removes label from node id; it reports false when the node does
@@ -600,8 +617,12 @@ func (t *Tx[N, W]) setNodeProperty(ctx context.Context, id uint64, key string, v
 	if err != nil {
 		return err
 	}
-	_, err = t.writeNode(ctx, id, mvcc.StoreNodeProperties, &nodeEdit{op: opEdit, propKey: tok, propVal: v, setProp: true})
-	return err
+	changed, err := t.writeNode(ctx, id, mvcc.StoreNodeProperties, &nodeEdit{op: opEdit, propKey: tok, propVal: v, setProp: true})
+	if err != nil || !changed {
+		return err
+	}
+	// writeNode left the node's labels in the newLbl scratch.
+	return t.indexValue(ctx, index.EntityNode, id, t.scratch.newLbl, tok, v)
 }
 
 // RemoveNodeProperty removes property key of node id; it reports false when

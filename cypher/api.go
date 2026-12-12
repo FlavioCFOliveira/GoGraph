@@ -2358,7 +2358,7 @@ func NewEngineWithOptions(g *lpg.Graph[string, float64], opts EngineOptions) *En
 	// diverge because the counts are a pure function of the graph. It is a no-op
 	// on a store-less engine over an empty graph (the write-path benchmark).
 	e.recomputeCountStore()
-	if gl := resolveGlobalMaxResultBytes(opts.GlobalMaxResultBytes); gl > 0 {
+	if gl := resolveGlobalMaxResultBytesReserved(opts.GlobalMaxResultBytes, pageCacheBytes(g)); gl > 0 {
 		e.globalMem = &globalMemBudget{limit: gl}
 	}
 	e.memPool, e.maxStmtMemory = newStmtMemoryPool(any(g), &opts)
@@ -2575,6 +2575,25 @@ func IndexDefsFromRecovery(recovered []recovery.IndexRecord) []IndexDef {
 // uses it to warn when handed an uncapped engine.
 func (e *Engine) ResultRowCap() int64 {
 	return e.maxResultRows
+}
+
+// PageCacheBytes returns the page-cache arena size in bytes of the store the
+// engine runs over (the paged engine's one memory budget, D17a), or 0 when
+// the engine's graph has no page cache. The Bolt server subtracts it from the
+// process memory bound when it derives its default inbound-decode ceiling.
+// Safe for concurrent use: the value is fixed when the store is opened.
+func (e *Engine) PageCacheBytes() int64 { return pageCacheBytes(e.g) }
+
+// pageCacheBytes returns the page-cache arena of g's storage backend, or 0
+// for a graph without one.
+func pageCacheBytes(g *lpg.Graph[string, float64]) int64 {
+	if g == nil {
+		return 0
+	}
+	if b := g.SharedMemoryBudget(); b != nil {
+		return b.PageCacheBytes()
+	}
+	return 0
 }
 
 // Constraints returns a structured snapshot of every schema constraint
@@ -5985,6 +6004,19 @@ func (b *globalMemBudget) release(n int64) {
 //   - [GlobalMaxResultBytesUnlimited]  → 0 (unlimited, the explicit opt-out)
 //   - a positive value                 → used verbatim (bytes)
 func resolveGlobalMaxResultBytes(opt int64) int64 {
+	return resolveGlobalMaxResultBytesReserved(opt, 0)
+}
+
+// resolveGlobalMaxResultBytesReserved is [resolveGlobalMaxResultBytes] for an
+// engine over a store with a page cache of pageCacheBytes (0 for none). When
+// the default is derived from a cgroup bound rather than from GOMEMLIMIT, the
+// bound is memlimit.Remaining(pageCacheBytes): the arena is an anonymous
+// mapping outside the Go heap that occupies the same process memory (sprint
+// 382 D17a, task 3449), so it is subtracted, which can only lower the
+// ceiling. A page cache at or above the bound leaves no memory for results:
+// the ceiling is then 1 byte, so every result is refused with a typed error
+// instead of the fixed default raising the ceiling above the container.
+func resolveGlobalMaxResultBytesReserved(opt, pageCacheBytes int64) int64 {
 	switch {
 	case opt == GlobalMaxResultBytesUnlimited:
 		return 0
@@ -6006,7 +6038,10 @@ func resolveGlobalMaxResultBytes(opt int64) int64 {
 		// A cgroup limit, when there is one, is a real bound on this process and
 		// takes precedence — but only ever to LOWER the ceiling, never to raise it
 		// above what an unconstrained host already gets.
-		if avail, ok := memlimit.Available(); ok {
+		if avail, ok := memlimit.Remaining(pageCacheBytes); ok {
+			if pageCacheBytes > 0 && avail/2 == 0 {
+				return 1
+			}
 			return globalCeilingFromAvailable(avail)
 		}
 		return DefaultGlobalMaxResultBytes

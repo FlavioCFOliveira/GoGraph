@@ -24,6 +24,13 @@ import (
 //     tree (Tx.CreateSchema: tree id allocated and named by the SCHEMA
 //     version, then the empty tree created). Nothing registers it, so no
 //     writer touches the tree.
+//  1a. The index joins the graph's building set: from then on every writer
+//     that replaces or removes a value it covers writes that version with
+//     undo.FlagPurgeAction ([Tx.keyIndexed]), without inserting any entry.
+//     A fence transaction (POPULATING → POPULATING) commits at F, and the
+//     build waits until no snapshot older than F is registered: every
+//     writer that decided its purge flag without the building set has
+//     ended.
 //  2. Bulk phase: one sequential scan at one pinned snapshot S through the
 //     kernel's scan cursors (store/kernel NodeCursor/RelCursor.Scan, which
 //     read through the page cache's BulkRead ring), the entries externally
@@ -31,7 +38,9 @@ import (
 //     bottom-up (btree.Tree.BulkLoad, PostgreSQL REL_18_7 nbtsort.c).
 //  3. The index is registered as populating (index.Indexes.RegisterPopulating):
 //     every writer whose maintenance runs after this maintains it
-//     (indexmaint.go); no reader seeks it (store/kernel FindIndex).
+//     (indexmaint.go); no reader seeks it (store/kernel FindIndex). S stays
+//     pinned until the registration returns, then the index leaves the
+//     building set.
 //  4. A state transaction (POPULATING → POPULATING) commits at ts B; the
 //     build waits until no snapshot older than B is registered
 //     ([Graph.awaitSnapshotsFrom]). Every transaction whose maintenance may
@@ -46,21 +55,30 @@ import (
 //  6. DDL transaction: the definition becomes ONLINE; once it commits the
 //     populating mark is cleared and readers use the index.
 //
-// The correctness of the result never depends on step 2: when the tree is
-// not empty (a populating index registered again at open after a crash,
-// whose writers already inserted entries) BulkLoad refuses
-// (btree.ErrNotEmpty) and step 5 inserts everything.
+// The correctness of the result never depends on step 2: an index already
+// registered — a populating index registered again at open after a crash
+// (Components.Start), whose writers maintain it — skips steps 1a–3, because
+// BulkLoad must not run beside the tree's writers, and step 5 inserts
+// everything; a tree that is not empty makes BulkLoad refuse
+// (btree.ErrNotEmpty) and is likewise left to step 5.
 //
-// Entries of versions superseded between S and step 3 stay as stale
-// candidates (D9a: every seek rechecks them); purge removes the entries of
-// versions retired after step 3.
+// # Stale entries
+//
+// An entry the bulk load takes from a version V visible at S is stale once a
+// writer T replaced V. T committed after S, so T started after F (step 1a)
+// and wrote its version with FlagPurgeAction (a label removal and a delete
+// always carry it); and T's purge cannot run before S is released, which is
+// after the registration, so it finds the index in the registry and removes
+// the entry once no version justifies it. Entries of later versions are
+// purged like those of any registered index.
 //
 // # Constraint ([Graph.CreateConstraint])
 //
 // A constraint is put in force when its POPULATING definition commits
 // (index.Constraints.Add, task 3441: writers running during validation
 // already respect it; a UNIQUE backing index is registered populating
-// first). After the wait of step 4 for that commit, the pre-existing data is
+// first). After a fence commit that follows that registration, and the wait
+// of step 4 for the fence, the pre-existing data is
 // validated at the newest committed state: UNIQUE by inserting every value
 // through index.Constraints.InsertUnique in bounded id-range transactions
 // (a duplicate is a violation; a transaction it waits for is waited out by
@@ -87,6 +105,9 @@ var (
 	// ErrNotPopulating reports a [Graph.PopulateIndex] of a definition that
 	// is not a POPULATING property index.
 	ErrNotPopulating = errors.New("paged: schema definition is not a populating property index")
+	// ErrBuildInProgress reports a [Graph.PopulateIndex] of an index whose
+	// build another PopulateIndex is running.
+	ErrBuildInProgress = errors.New("paged: the index build is already in progress")
 )
 
 const (
@@ -220,9 +241,10 @@ func (g *Graph[N, W]) schemaTokens(ctx context.Context, def *record.SchemaDef, t
 }
 
 // PopulateIndex builds the POPULATING property index schema id and makes it
-// ONLINE (steps 2–6 of the file comment). [Graph.CreateIndex] runs it; the
+// ONLINE (steps 1a–6 of the file comment). [Graph.CreateIndex] runs it; the
 // engine may also run it — never on the open path — for a POPULATING index a
 // crash interrupted. It fails with ErrNotPopulating for any other definition,
+// with ErrBuildInProgress while another PopulateIndex of the same index runs,
 // and with the errors of the scan, the sort, the budget, the tree and the
 // transactions; the definition then stays POPULATING (unused by readers) for
 // the caller to drop or populate again.
@@ -236,12 +258,11 @@ func (g *Graph[N, W]) PopulateIndex(ctx context.Context, id uint32) error {
 	if !ok || def.Kind != record.SchemaIndex || def.State != record.SchemaPopulating || !hasTree {
 		return fmt.Errorf("%w: schema id %d", ErrNotPopulating, id)
 	}
-	if err := g.bulkPhase(ctx, pd); err != nil {
-		return err
-	}
-	p, err := c.Indexes.RegisterPopulating(ctx, pd)
-	if err != nil {
-		return err
+	p, registered := c.Indexes.Property(pd.TreeID)
+	if !registered {
+		if p, err = g.buildAndRegister(ctx, id, pd); err != nil {
+			return err
+		}
 	}
 	ts, err := g.UpdateTS(ctx, func(tx *Tx[N, W]) error {
 		return tx.SetSchemaState(ctx, id, record.SchemaPopulating)
@@ -262,9 +283,78 @@ func (g *Graph[N, W]) PopulateIndex(ctx context.Context, id uint32) error {
 	})
 }
 
-// bulkPhase fills the empty tree of pd from one scan at a pinned snapshot,
-// sorted and bulk-loaded. A tree that is not empty is left to the catch-up.
-func (g *Graph[N, W]) bulkPhase(ctx context.Context, pd index.PropDef) (err error) {
+// buildAndRegister runs steps 1a–3 of the file comment for the unregistered
+// index pd of definition id and returns the registered, populating index.
+func (g *Graph[N, W]) buildAndRegister(ctx context.Context, id uint32, pd index.PropDef) (*index.PropIndex, error) {
+	if err := g.addBuilding(pd); err != nil {
+		return nil, fmt.Errorf("%w: schema id %d", err, id)
+	}
+	defer g.removeBuilding(pd.TreeID)
+	fence, err := g.UpdateTS(ctx, func(tx *Tx[N, W]) error {
+		return tx.SetSchemaState(ctx, id, record.SchemaPopulating)
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := g.awaitSnapshotsFrom(ctx, fence); err != nil {
+		return nil, err
+	}
+	// S stays pinned until the index is registered: no transaction that
+	// committed after S is purged before purge can see the index.
+	slot, snap := g.pin()
+	defer g.unpin(slot)
+	if err := g.bulkPhase(ctx, pd, snap); err != nil {
+		return nil, err
+	}
+	return g.c.Indexes.RegisterPopulating(ctx, pd)
+}
+
+// addBuilding adds pd to the building set; it fails with ErrBuildInProgress
+// when pd's tree is already in it.
+func (g *Graph[N, W]) addBuilding(pd index.PropDef) error {
+	g.buildMu.Lock()
+	defer g.buildMu.Unlock()
+	var cur []index.PropDef
+	if b := g.building.Load(); b != nil {
+		cur = *b
+	}
+	for _, d := range cur {
+		if d.TreeID == pd.TreeID {
+			return ErrBuildInProgress
+		}
+	}
+	next := make([]index.PropDef, len(cur), len(cur)+1)
+	copy(next, cur)
+	next = append(next, pd)
+	g.building.Store(&next)
+	return nil
+}
+
+// removeBuilding removes tree treeID from the building set.
+func (g *Graph[N, W]) removeBuilding(treeID uint32) {
+	g.buildMu.Lock()
+	defer g.buildMu.Unlock()
+	b := g.building.Load()
+	if b == nil {
+		return
+	}
+	next := make([]index.PropDef, 0, len(*b))
+	for _, d := range *b {
+		if d.TreeID != treeID {
+			next = append(next, d)
+		}
+	}
+	if len(next) == 0 {
+		g.building.Store(nil)
+		return
+	}
+	g.building.Store(&next)
+}
+
+// bulkPhase fills the empty tree of pd from one scan at snapshot snap, which
+// the caller keeps pinned, sorted and bulk-loaded. A tree that is not empty
+// is left to the catch-up.
+func (g *Graph[N, W]) bulkPhase(ctx context.Context, pd index.PropDef, snap mvcc.Snapshot) (err error) {
 	c := g.c
 	tree, err := c.Directory.Open(ctx, pd.TreeID)
 	if err != nil {
@@ -288,7 +378,6 @@ func (g *Graph[N, W]) bulkPhase(ctx context.Context, pd index.PropDef) (err erro
 			err = rerr
 		}
 	}()
-	slot, snap := g.pin()
 	var key []byte
 	err = g.scanEntities(ctx, pd, snap, 0, 0, func(id uint64, v lpg.PropertyValue) error {
 		var flags btree.EntryFlags
@@ -299,7 +388,6 @@ func (g *Graph[N, W]) bulkPhase(ctx context.Context, pd index.PropDef) (err erro
 		}
 		return s.add(key, flags)
 	})
-	g.unpin(slot)
 	if err != nil {
 		return err
 	}
@@ -476,21 +564,32 @@ func (g *Graph[N, W]) CreateConstraint(ctx context.Context, spec ConstraintSpec)
 		// Committed, but not put in force: drop it.
 		return 0, errors.Join(err, g.dropFailed(ctx, id))
 	}
-	if err := g.validateConstraint(ctx, id, ts); err != nil {
+	if err := g.validateConstraint(ctx, id); err != nil {
 		return 0, errors.Join(err, g.dropFailed(ctx, id))
 	}
 	return id, nil
 }
 
 // validateConstraint validates the pre-existing data against constraint id,
-// in force since the commit at ts, then makes it ONLINE.
-func (g *Graph[N, W]) validateConstraint(ctx context.Context, id uint32, ts uint64) error {
+// put in force by its creating commit, then makes it ONLINE.
+func (g *Graph[N, W]) validateConstraint(ctx context.Context, id uint32) error {
 	c := g.c
 	k, ok := c.Constraints.ByID(id)
 	if !ok {
 		return fmt.Errorf("paged: constraint %d is not in force", id)
 	}
-	if err := g.awaitSnapshotsFrom(ctx, ts); err != nil {
+	// The creating commit puts the constraint (and its backing index) in
+	// force after its timestamp is published (Tx.applySchema), so a
+	// transaction that started in between neither respects nor maintains
+	// it, and waiting for snapshots older than that timestamp misses it. A
+	// fence commit after the registration bounds every such transaction.
+	fence, err := g.UpdateTS(ctx, func(tx *Tx[N, W]) error {
+		return tx.SetSchemaState(ctx, id, record.SchemaPopulating)
+	})
+	if err != nil {
+		return err
+	}
+	if err := g.awaitSnapshotsFrom(ctx, fence); err != nil {
 		return err
 	}
 	pd := index.PropDef{Token: k.Token, PropKey: k.PropKey, Entity: k.Entity}
