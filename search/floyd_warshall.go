@@ -6,7 +6,9 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
+	"github.com/FlavioCFOliveira/GoGraph/search/internal/storeproj"
 )
 
 // APSP is an all-pairs shortest-paths distance matrix.
@@ -283,4 +285,51 @@ func floydHasNegativeCycle[W Weight](out *APSP[W], live int) bool {
 		}
 	}
 	return false
+}
+
+// FloydWarshallStore is [FloydWarshallCtx] over the outgoing projection of
+// the paged store, built from src through filter and run under the shared budget
+// (D11a). Weights are those src.Decode decodes; the matrix is queried with
+// store node ids.
+//
+// Working state reserved before the run: the live mask (n bytes), the
+// compact index (8n bytes), the distance and reachability matrices
+// (live² · (sizeof W + 1) bytes), which the returned [APSP] keeps, and the
+// row and column buffers (2 · live · (sizeof W + 1) bytes).
+//
+// Errors: [ErrNoBudget] for a nil budget; an error wrapping
+// memtrack.ErrPoolExhausted, with nothing allocated past the refusal, when
+// budget refuses the projection or the working state; the projection's errors (cancellation, a revoked
+// snapshot wrapping mvcc.ErrSnapshotTooOld, a nil kernel wrapping
+// csr.ErrProjectionConfig); and the errors of [FloydWarshallCtx].
+//
+// Concurrency: safe to call concurrently with itself, with any other
+// store-backed entry point and with writers of the store; the projection is
+// private to the call and released, with the working-state reservation,
+// before it returns. The result is not charged after return.
+func FloydWarshallStore[W Weight](ctx context.Context, src csr.StoreSource[W], filter csr.StoreFilter,
+	budget *memtrack.Account) (*APSP[W], error) {
+	var out *APSP[W]
+	err := storeproj.Run(ctx, src, filter, storeproj.Outgoing, budget,
+		func(c *csr.CSR[W], ws *storeproj.WorkingSet) {
+			n, live, _ := storeproj.Dims(c)
+			floydState[W](ws, n, live)
+		},
+		func(c *csr.CSR[W]) error {
+			var rerr error
+			out, rerr = FloydWarshallCtx(ctx, c)
+			return rerr
+		})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// floydState declares the state of [FloydWarshallCtx] and
+// [FloydWarshallParallelCtx]: the all-pairs matrices and the row and column
+// buffers.
+func floydState[W Weight](ws *storeproj.WorkingSet, n, live uint64) {
+	apspState[W](ws, n, live)
+	ws.Matrix(2, live, elemSize[W]()+sizeBool)
 }

@@ -8,7 +8,9 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
+	"github.com/FlavioCFOliveira/GoGraph/search/internal/storeproj"
 )
 
 // Diameter returns the exact diameter of one connected component of c —
@@ -410,4 +412,43 @@ func bfsFarthest(verts []uint64, edges []graph.NodeID, src graph.NodeID, dist []
 		}
 	}
 	return farthest, farD, dist, queue
+}
+
+// DiameterStore is [DiameterCtx] over the undirected projection of the paged
+// store, built from src through filter and run under the shared budget (D11a).
+//
+// Working state reserved before the run: one BFS distance array and one
+// queue (8n bytes each) per sweep slot, one slot per GOMAXPROCS worker
+// (GOMAXPROCS capped at n); the candidate list (8n bytes) and the lower and upper
+// eccentricity bounds (4n bytes each); and the picked sources.
+//
+// Errors: [ErrNoBudget] for a nil budget; an error wrapping
+// memtrack.ErrPoolExhausted, with nothing allocated past the refusal, when
+// budget refuses the projection or the working state; the projection's errors (cancellation, a revoked
+// snapshot wrapping mvcc.ErrSnapshotTooOld, a nil kernel wrapping
+// csr.ErrProjectionConfig); and the errors of [DiameterCtx].
+//
+// Concurrency: safe to call concurrently with itself, with any other
+// store-backed entry point and with writers of the store; the projection is
+// private to the call and released, with the working-state reservation,
+// before it returns. The result is not charged after return.
+func DiameterStore[W any](ctx context.Context, src csr.StoreSource[W], filter csr.StoreFilter,
+	budget *memtrack.Account) (lo, hi int, exact bool, err error) {
+	err = storeproj.Run(ctx, src, filter, storeproj.Undirected, budget,
+		func(c *csr.CSR[W], ws *storeproj.WorkingSet) {
+			n, _, _ := storeproj.Dims(c)
+			w := storeproj.Workers(0, n)
+			ws.Matrix(w, n, 2*sizeInt)
+			ws.Array(n, sizeInt+2*sizeInt4)
+			ws.Array(w, sizeInt)
+		},
+		func(c *csr.CSR[W]) error {
+			var rerr error
+			lo, hi, exact, rerr = DiameterCtx(ctx, c)
+			return rerr
+		})
+	if err != nil {
+		return 0, 0, false, err
+	}
+	return lo, hi, exact, nil
 }

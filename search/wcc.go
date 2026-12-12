@@ -5,7 +5,9 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/ds"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
+	"github.com/FlavioCFOliveira/GoGraph/search/internal/storeproj"
 )
 
 // WCC computes the weakly-connected components of c — equivalence
@@ -142,4 +144,52 @@ func wccRelabel(uf *ds.UnionFindSlice, dense []int, maxID, live int) (component 
 		component[i] = id
 	}
 	return component, next
+}
+
+// WCCStore is [WCCCtx] over the outgoing projection of the paged store
+// (weak connectivity does not depend on arc direction), built from src
+// through filter and run under the shared budget (D11a). Component labels are
+// indexed by store node id.
+//
+// Working state reserved before the run: the live mask (n bytes), the dense
+// index and the component labels (8n bytes each), the union-find over the
+// live nodes (9 bytes each) and the root remap (a map of live entries), where
+// n and live are those of the projection (n its node-id range, live its projected node count).
+//
+// Errors: [ErrNoBudget] for a nil budget; an error wrapping
+// memtrack.ErrPoolExhausted, with nothing allocated past the refusal, when
+// budget refuses the projection or the working state; the projection's errors (cancellation, a revoked
+// snapshot wrapping mvcc.ErrSnapshotTooOld, a nil kernel wrapping
+// csr.ErrProjectionConfig); and the errors of [WCCCtx].
+//
+// Concurrency: safe to call concurrently with itself, with any other
+// store-backed entry point and with writers of the store; the projection is
+// private to the call and released, with the working-state reservation,
+// before it returns. The result is not charged after return.
+func WCCStore[W any](ctx context.Context, src csr.StoreSource[W], filter csr.StoreFilter,
+	budget *memtrack.Account) (component []int, k int, err error) {
+	err = storeproj.Run(ctx, src, filter, storeproj.Outgoing, budget,
+		func(c *csr.CSR[W], ws *storeproj.WorkingSet) {
+			n, live, _ := storeproj.Dims(c)
+			wccState(ws, n, live, 1)
+		},
+		func(c *csr.CSR[W]) error {
+			var rerr error
+			component, k, rerr = WCCCtx(ctx, c)
+			return rerr
+		})
+	if err != nil {
+		return nil, 0, err
+	}
+	return component, k, nil
+}
+
+// wccState declares the working state of [WCCCtx] and [WCCParallelCtx]:
+// the live mask, the dense index, the component labels, forests union-finds
+// over the live nodes and the root remap.
+func wccState(ws *storeproj.WorkingSet, n, live, forests uint64) {
+	ws.Array(n, sizeBool)
+	ws.Array(n, 2*sizeInt)
+	ws.Matrix(forests, live, sizeInt+sizeBool)
+	ws.Map(live, 2*sizeInt)
 }

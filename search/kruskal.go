@@ -7,7 +7,9 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/ds"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
+	"github.com/FlavioCFOliveira/GoGraph/search/internal/storeproj"
 )
 
 // MSTEdge identifies one edge in a minimum-spanning-tree result.
@@ -138,4 +140,45 @@ func KruskalMSTCtx[W Weight](ctx context.Context, c *csr.CSR[W]) (edges []MSTEdg
 		}
 	}
 	return out, totalWeight, nil
+}
+
+// KruskalMSTStore is [KruskalMSTCtx] over the undirected projection of the
+// paged store, built from src through filter and run under the shared budget (D11a).
+// Weights are those src.Decode decodes; the edges list store node ids.
+//
+// Working state reserved before the run: the live mask (n bytes) and the
+// dense index (8n bytes), the candidate edges (one MSTEdge per arc), the
+// union-find over the live nodes (9 bytes each) and the forest (one MSTEdge
+// per live node).
+//
+// Errors: [ErrNoBudget] for a nil budget; an error wrapping
+// memtrack.ErrPoolExhausted, with nothing allocated past the refusal, when
+// budget refuses the projection or the working state; the projection's errors (cancellation, a revoked
+// snapshot wrapping mvcc.ErrSnapshotTooOld, a nil kernel wrapping
+// csr.ErrProjectionConfig); and the errors of [KruskalMSTCtx].
+//
+// Concurrency: safe to call concurrently with itself, with any other
+// store-backed entry point and with writers of the store; the projection is
+// private to the call and released, with the working-state reservation,
+// before it returns. The result is not charged after return.
+func KruskalMSTStore[W Weight](ctx context.Context, src csr.StoreSource[W], filter csr.StoreFilter,
+	budget *memtrack.Account) (edges []MSTEdge[W], totalWeight W, err error) {
+	err = storeproj.Run(ctx, src, filter, storeproj.Undirected, budget,
+		func(c *csr.CSR[W], ws *storeproj.WorkingSet) {
+			n, live, e := storeproj.Dims(c)
+			edge := elemSize[MSTEdge[W]]()
+			ws.Array(n, sizeBool+sizeInt)
+			ws.Array(e, edge)
+			ws.Array(live, sizeInt+sizeBool+edge)
+		},
+		func(c *csr.CSR[W]) error {
+			var rerr error
+			edges, totalWeight, rerr = KruskalMSTCtx(ctx, c)
+			return rerr
+		})
+	if err != nil {
+		var zero W
+		return nil, zero, err
+	}
+	return edges, totalWeight, nil
 }

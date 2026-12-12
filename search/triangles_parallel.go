@@ -8,7 +8,9 @@ import (
 	"sync"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
+	"github.com/FlavioCFOliveira/GoGraph/search/internal/storeproj"
 )
 
 // CountTrianglesParallel returns the total number of triangles in the
@@ -123,6 +125,44 @@ func CountTrianglesParallelCtx[W any](ctx context.Context, c *csr.CSR[W], numWor
 		for i := 0; i < n; i++ {
 			perNode[i] += results[w].perNode[i]
 		}
+	}
+	return total, perNode, nil
+}
+
+// CountTrianglesParallelStore is [CountTrianglesParallelCtx] over the
+// undirected projection of the paged store, built from src through filter
+// and run under the shared budget (D11a). perNode is indexed by store node id;
+// numWorkers is as for [CountTrianglesParallel]. The simple-graph caveat of
+// [CountTrianglesStore] applies.
+//
+// Working state reserved before the run: that of [CountTrianglesStore] plus
+// one private per-node buffer (8n bytes) per worker, the worker count being
+// numWorkers (GOMAXPROCS when ≤ 0) capped at n.
+//
+// Errors: [ErrNoBudget] for a nil budget; an error wrapping
+// memtrack.ErrPoolExhausted, with nothing allocated past the refusal, when
+// budget refuses the projection or the working state; the projection's errors (cancellation, a revoked
+// snapshot wrapping mvcc.ErrSnapshotTooOld, a nil kernel wrapping
+// csr.ErrProjectionConfig); and the errors of [CountTrianglesParallelCtx].
+//
+// Concurrency: safe to call concurrently with itself, with any other
+// store-backed entry point and with writers of the store; the projection is
+// private to the call and released, with the working-state reservation,
+// before it returns. The result is not charged after return.
+func CountTrianglesParallelStore[W any](ctx context.Context, src csr.StoreSource[W], filter csr.StoreFilter,
+	budget *memtrack.Account, numWorkers int) (total int64, perNode []int64, err error) {
+	err = storeproj.Run(ctx, src, filter, storeproj.Undirected, budget,
+		func(c *csr.CSR[W], ws *storeproj.WorkingSet) {
+			n, _, e := storeproj.Dims(c)
+			trianglesState(ws, n, e, storeproj.Workers(numWorkers, n))
+		},
+		func(c *csr.CSR[W]) error {
+			var rerr error
+			total, perNode, rerr = CountTrianglesParallelCtx(ctx, c, numWorkers)
+			return rerr
+		})
+	if err != nil {
+		return 0, nil, err
 	}
 	return total, perNode, nil
 }

@@ -6,7 +6,10 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
+	"github.com/FlavioCFOliveira/GoGraph/search"
+	"github.com/FlavioCFOliveira/GoGraph/search/internal/storeproj"
 )
 
 // Harmonic computes harmonic centrality over the immutable snapshot c,
@@ -97,4 +100,44 @@ func (b *bfsScratch) runHarmonic(verts []uint64, edges []graph.NodeID, src int) 
 		}
 	}
 	return sum
+}
+
+// HarmonicStore is [HarmonicCtx] over a projection of the paged store, built
+// from src through filter and run under the shared budget (D11a); proj selects the convention the
+// [csr.CSR] entry point leaves to its caller: [search.ProjectOutgoing] for
+// the CSR as stored, [search.ProjectIncoming] for its reverse,
+// [search.ProjectUndirected] for its symmetric closure.
+// Scores are indexed by store node id.
+//
+// Working state reserved before the run: the score vector (8n bytes) and the
+// BFS distance, queue and stamp arrays (4n bytes each).
+//
+// Errors: [search.ErrNoBudget] for a nil budget; [search.ErrProjection] for
+// an undeclared projection; an error wrapping memtrack.ErrPoolExhausted,
+// with nothing allocated past the refusal, when budget refuses the
+// projection or the working state; the projection's errors (cancellation, a revoked
+// snapshot wrapping mvcc.ErrSnapshotTooOld, a nil kernel wrapping
+// csr.ErrProjectionConfig); and the errors of [HarmonicCtx].
+//
+// Concurrency: safe to call concurrently with itself, with any other
+// store-backed entry point and with writers of the store; the projection is
+// private to the call and released, with the working-state reservation,
+// before it returns. The result is not charged after return.
+func HarmonicStore[W any](ctx context.Context, src csr.StoreSource[W], filter csr.StoreFilter,
+	proj search.Projection, budget *memtrack.Account) ([]float64, error) {
+	var out []float64
+	err := storeproj.Run(ctx, src, filter, storeproj.Projection(proj), budget,
+		func(c *csr.CSR[W], ws *storeproj.WorkingSet) {
+			n, _, _ := storeproj.Dims(c)
+			ws.Array(n, stateWord+3*stateHalf)
+		},
+		func(c *csr.CSR[W]) error {
+			var rerr error
+			out, rerr = HarmonicCtx(ctx, c)
+			return rerr
+		})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }

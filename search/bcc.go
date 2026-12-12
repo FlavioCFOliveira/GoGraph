@@ -5,7 +5,9 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
+	"github.com/FlavioCFOliveira/GoGraph/search/internal/storeproj"
 )
 
 // BCCResult bundles every output of [HopcroftTarjanBCC]: the
@@ -212,4 +214,47 @@ func dedupe(in []graph.NodeID) []graph.NodeID {
 		out = append(out, n)
 	}
 	return out
+}
+
+// HopcroftTarjanBCCStore is [HopcroftTarjanBCCCtx] over the undirected
+// projection of the paged store, built from src through filter and run under the
+// shared budget (D11a). The result lists store node ids.
+//
+// Working state reserved before the run: the discovery and low arrays (8n
+// bytes each) and the articulation flags (n bytes); grown by append, the DFS
+// frame stack and the articulation list (per live node), the edge stack, the
+// component scratch, the deduplicated components and the bridges (per arc);
+// and the deduplication map (two entries per arc).
+//
+// Errors: [ErrNoBudget] for a nil budget; an error wrapping
+// memtrack.ErrPoolExhausted, with nothing allocated past the refusal, when
+// budget refuses the projection or the working state; the projection's errors (cancellation, a revoked
+// snapshot wrapping mvcc.ErrSnapshotTooOld, a nil kernel wrapping
+// csr.ErrProjectionConfig); and the errors of [HopcroftTarjanBCCCtx].
+//
+// Concurrency: safe to call concurrently with itself, with any other
+// store-backed entry point and with writers of the store; the projection is
+// private to the call and released, with the working-state reservation,
+// before it returns. The result is not charged after return.
+func HopcroftTarjanBCCStore[W any](ctx context.Context, src csr.StoreSource[W], filter csr.StoreFilter,
+	budget *memtrack.Account) (BCCResult, error) {
+	var out BCCResult
+	err := storeproj.Run(ctx, src, filter, storeproj.Undirected, budget,
+		func(c *csr.CSR[W], ws *storeproj.WorkingSet) {
+			n, live, e := storeproj.Dims(c)
+			const pair = 2 * sizeInt // one [2]graph.NodeID
+			ws.Array(n, 2*sizeInt+sizeBool)
+			ws.Grown(live, 3*sizeInt+sizeInt+elemSize[[]graph.NodeID]())
+			ws.Grown(e, 4*pair)
+			ws.Map(2*e, sizeInt)
+		},
+		func(c *csr.CSR[W]) error {
+			var rerr error
+			out, rerr = HopcroftTarjanBCCCtx(ctx, c)
+			return rerr
+		})
+	if err != nil {
+		return BCCResult{}, err
+	}
+	return out, nil
 }

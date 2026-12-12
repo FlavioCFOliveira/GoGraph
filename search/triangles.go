@@ -7,7 +7,9 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
+	"github.com/FlavioCFOliveira/GoGraph/search/internal/storeproj"
 )
 
 // CountTriangles returns the total number of triangles in the
@@ -203,4 +205,54 @@ func countTrianglesVertex(ctx context.Context, p trianglePlan, v int, total *int
 		}
 	}
 	return nil
+}
+
+// CountTrianglesStore is [CountTrianglesCtx] over the undirected projection
+// of the paged store, built from src through filter and run under the shared budget
+// (D11a). perNode is indexed by store node id.
+//
+// The simple-graph contract of [CountTriangles] applies to the projection:
+// reciprocal relationships (a→b and b→a) and parallel relationships between
+// two nodes become parallel arcs, which over-count the triangles they lie
+// on. Project a filter whose relationships are simple when exact counts are
+// required.
+//
+// Working state reserved before the run: the sorted adjacency copy (8 bytes
+// per arc) and the degree, rank, order and per-node count arrays (8n bytes
+// each).
+//
+// Errors: [ErrNoBudget] for a nil budget; an error wrapping
+// memtrack.ErrPoolExhausted, with nothing allocated past the refusal, when
+// budget refuses the projection or the working state; the projection's errors (cancellation, a revoked
+// snapshot wrapping mvcc.ErrSnapshotTooOld, a nil kernel wrapping
+// csr.ErrProjectionConfig); and the errors of [CountTrianglesCtx].
+//
+// Concurrency: safe to call concurrently with itself, with any other
+// store-backed entry point and with writers of the store; the projection is
+// private to the call and released, with the working-state reservation,
+// before it returns. The result is not charged after return.
+func CountTrianglesStore[W any](ctx context.Context, src csr.StoreSource[W], filter csr.StoreFilter,
+	budget *memtrack.Account) (total int64, perNode []int64, err error) {
+	err = storeproj.Run(ctx, src, filter, storeproj.Undirected, budget,
+		func(c *csr.CSR[W], ws *storeproj.WorkingSet) {
+			n, _, e := storeproj.Dims(c)
+			trianglesState(ws, n, e, 0)
+		},
+		func(c *csr.CSR[W]) error {
+			var rerr error
+			total, perNode, rerr = CountTrianglesCtx(ctx, c)
+			return rerr
+		})
+	if err != nil {
+		return 0, nil, err
+	}
+	return total, perNode, nil
+}
+
+// trianglesState declares the working state of the triangle counters: the
+// triangle plan (sorted adjacency copy, degree, rank and order), the
+// per-node result, and workers private per-node buffers.
+func trianglesState(ws *storeproj.WorkingSet, n, e, workers uint64) {
+	ws.Array(e, sizeInt)
+	ws.Matrix(4+workers, n, sizeInt)
 }

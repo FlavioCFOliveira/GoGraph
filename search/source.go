@@ -31,6 +31,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
+	"github.com/FlavioCFOliveira/GoGraph/search/internal/storeproj"
 	"github.com/FlavioCFOliveira/GoGraph/store/kernel"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
@@ -46,7 +47,7 @@ var (
 	ErrNoReverse = errors.New("search: adjacency source has no reverse adjacency")
 	// ErrNoBudget is returned by a *Source entry point given a nil memory
 	// account: algorithm state must be charged to the shared budget (D11a).
-	ErrNoBudget = errors.New("search: nil memory account")
+	ErrNoBudget = storeproj.ErrNoBudget
 	// ErrSourceConfig is returned by [NewCursorSource] for a missing kernel.
 	ErrSourceConfig = errors.New("search: invalid adjacency source configuration")
 )

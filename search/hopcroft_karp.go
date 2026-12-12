@@ -6,7 +6,9 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
+	"github.com/FlavioCFOliveira/GoGraph/search/internal/storeproj"
 )
 
 // Matching is the result of [HopcroftKarp].
@@ -176,4 +178,45 @@ func dfsAugment(src graph.NodeID, matchL, matchR []graph.NodeID, dist []int, ver
 		}
 	next:
 	}
+}
+
+// HopcroftKarpStore is [HopcroftKarpCtx] over the outgoing projection of the
+// paged store, built from src through filter and run under the shared budget (D11a).
+// The left side is the store node ids [0, nLeft), the right side every other
+// id; arcs run from left to right, as for [HopcroftKarp].
+//
+// Working state reserved before the run: the right matching (8n bytes) and,
+// per left node, the left matching and BFS layer (8 bytes each) and the DFS
+// stack and BFS queue, grown by append; nLeft is capped at n for sizing.
+//
+// Errors: [ErrNoBudget] for a nil budget; an error wrapping
+// memtrack.ErrPoolExhausted, with nothing allocated past the refusal, when
+// budget refuses the projection or the working state; the projection's errors (cancellation, a revoked
+// snapshot wrapping mvcc.ErrSnapshotTooOld, a nil kernel wrapping
+// csr.ErrProjectionConfig); and the errors of [HopcroftKarpCtx] (an nLeft outside [0, MaxNodeID] wraps [ErrInvalidInput]).
+//
+// Concurrency: safe to call concurrently with itself, with any other
+// store-backed entry point and with writers of the store; the projection is
+// private to the call and released, with the working-state reservation,
+// before it returns. The result is not charged after return.
+func HopcroftKarpStore[W any](ctx context.Context, src csr.StoreSource[W], filter csr.StoreFilter,
+	budget *memtrack.Account, nLeft int) (Matching, error) {
+	var out Matching
+	err := storeproj.Run(ctx, src, filter, storeproj.Outgoing, budget,
+		func(c *csr.CSR[W], ws *storeproj.WorkingSet) {
+			n, _, _ := storeproj.Dims(c)
+			left := min(uint64(max(nLeft, 0)), n)
+			ws.Array(n, sizeInt)
+			ws.Array(left, 2*sizeInt)
+			ws.Grown(left, elemSize[hkFrame]()+sizeInt)
+		},
+		func(c *csr.CSR[W]) error {
+			var rerr error
+			out, rerr = HopcroftKarpCtx(ctx, c, nLeft)
+			return rerr
+		})
+	if err != nil {
+		return Matching{}, err
+	}
+	return out, nil
 }

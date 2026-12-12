@@ -9,7 +9,10 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
+	"github.com/FlavioCFOliveira/GoGraph/search"
+	"github.com/FlavioCFOliveira/GoGraph/search/internal/storeproj"
 )
 
 // Betweenness computes the exact betweenness centrality of every
@@ -236,4 +239,61 @@ func brandesSource(s, maxID int, verts []uint64, edges []graph.NodeID, sigma []f
 		}
 	}
 	return queue, stack
+}
+
+// BetweennessStore is [BetweennessCtx] over a projection of the paged store,
+// built from src through filter and run under the shared budget (D11a); proj selects the convention the
+// [csr.CSR] entry point leaves to its caller: [search.ProjectOutgoing] for
+// the CSR as stored, [search.ProjectIncoming] for its reverse,
+// [search.ProjectUndirected] for its symmetric closure.
+// Scores are indexed by store node id.
+//
+// Working state reserved before the run: the score, sigma, distance and
+// delta vectors (8n bytes each), the in-degrees and the predecessor arena
+// (8(2n+1) bytes plus 8 bytes per arc), and the BFS queue and stack (8n
+// bytes each).
+//
+// Errors: [search.ErrNoBudget] for a nil budget; [search.ErrProjection] for
+// an undeclared projection; an error wrapping memtrack.ErrPoolExhausted,
+// with nothing allocated past the refusal, when budget refuses the
+// projection or the working state; the projection's errors (cancellation, a revoked
+// snapshot wrapping mvcc.ErrSnapshotTooOld, a nil kernel wrapping
+// csr.ErrProjectionConfig); and the errors of [BetweennessCtx].
+//
+// Concurrency: safe to call concurrently with itself, with any other
+// store-backed entry point and with writers of the store; the projection is
+// private to the call and released, with the working-state reservation,
+// before it returns. The result is not charged after return.
+func BetweennessStore[W any](ctx context.Context, src csr.StoreSource[W], filter csr.StoreFilter,
+	proj search.Projection, budget *memtrack.Account) ([]float64, error) {
+	var out []float64
+	err := storeproj.Run(ctx, src, filter, storeproj.Projection(proj), budget,
+		func(c *csr.CSR[W], ws *storeproj.WorkingSet) {
+			n, _, e := storeproj.Dims(c)
+			ws.Array(n, stateWord) // in-degrees
+			brandesState(ws, 1, n, e, 0)
+		},
+		func(c *csr.CSR[W]) error {
+			var rerr error
+			out, rerr = BetweennessCtx(ctx, c)
+			return rerr
+		})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// brandesState declares the per-source-sweep state of workers concurrent
+// Brandes sweeps over n ids and e arcs: the score, sigma, distance and delta
+// vectors, the predecessor arena, the queue and stack (8n bytes each), and a
+// heap of heapItem-byte entries (one per arc plus one, grown by append from
+// an n-entry hint) when heapItem is not zero.
+func brandesState(ws *storeproj.WorkingSet, workers, n, e, heapItem uint64) {
+	ws.Matrix(workers, n, 4*stateWord+2*stateWord+2*stateWord)
+	ws.Matrix(workers, 1, stateWord)
+	ws.Matrix(workers, e, stateWord)
+	if heapItem > 0 {
+		ws.Matrix(workers, n+2*(e+1), heapItem)
+	}
 }

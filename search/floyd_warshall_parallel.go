@@ -6,7 +6,9 @@ import (
 	"sync"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
+	"github.com/FlavioCFOliveira/GoGraph/search/internal/storeproj"
 )
 
 // floydParallelMinDim is the smallest live-node matrix dimension for
@@ -159,4 +161,41 @@ func floydRunDPParallel[W Weight](ctx context.Context, out *APSP[W], live, numWo
 		wg.Wait()
 	}
 	return nil
+}
+
+// FloydWarshallParallelStore is [FloydWarshallParallelCtx] over the outgoing
+// projection of the paged store, built from src through filter and run under the
+// shared budget (D11a). Weights are those src.Decode decodes; numWorkers is as
+// for [FloydWarshallParallel].
+//
+// Working state reserved before the run: that of [FloydWarshallStore]; the
+// workers share the matrices and the row and column buffers.
+//
+// Errors: [ErrNoBudget] for a nil budget; an error wrapping
+// memtrack.ErrPoolExhausted, with nothing allocated past the refusal, when
+// budget refuses the projection or the working state; the projection's errors (cancellation, a revoked
+// snapshot wrapping mvcc.ErrSnapshotTooOld, a nil kernel wrapping
+// csr.ErrProjectionConfig); and the errors of [FloydWarshallParallelCtx].
+//
+// Concurrency: safe to call concurrently with itself, with any other
+// store-backed entry point and with writers of the store; the projection is
+// private to the call and released, with the working-state reservation,
+// before it returns. The result is not charged after return.
+func FloydWarshallParallelStore[W Weight](ctx context.Context, src csr.StoreSource[W], filter csr.StoreFilter,
+	budget *memtrack.Account, numWorkers int) (*APSP[W], error) {
+	var out *APSP[W]
+	err := storeproj.Run(ctx, src, filter, storeproj.Outgoing, budget,
+		func(c *csr.CSR[W], ws *storeproj.WorkingSet) {
+			n, live, _ := storeproj.Dims(c)
+			floydState[W](ws, n, live)
+		},
+		func(c *csr.CSR[W]) error {
+			var rerr error
+			out, rerr = FloydWarshallParallelCtx(ctx, c, numWorkers)
+			return rerr
+		})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }

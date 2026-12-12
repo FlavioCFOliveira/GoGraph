@@ -6,7 +6,9 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
+	"github.com/FlavioCFOliveira/GoGraph/search/internal/storeproj"
 )
 
 // ErrCycle is returned by algorithms that require a directed acyclic
@@ -109,6 +111,42 @@ func TopologicalSortCtx[W any](ctx context.Context, c *csr.CSR[W]) ([]graph.Node
 	if emitted != totalLive {
 		metrics.IncCounter("search.TopologicalSortCtx.errors", 1)
 		return nil, ErrCycle
+	}
+	return out, nil
+}
+
+// TopologicalSortStore is [TopologicalSortCtx] over the outgoing projection
+// of the paged store, built from src through filter and run under the shared budget
+// (D11a). The order lists store node ids; a cycle returns [ErrCycle].
+//
+// Working state reserved before the run: the in-degree, queue and output
+// arrays (8n bytes each) and the live flags (n bytes).
+//
+// Errors: [ErrNoBudget] for a nil budget; an error wrapping
+// memtrack.ErrPoolExhausted, with nothing allocated past the refusal, when
+// budget refuses the projection or the working state; the projection's errors (cancellation, a revoked
+// snapshot wrapping mvcc.ErrSnapshotTooOld, a nil kernel wrapping
+// csr.ErrProjectionConfig); and the errors of [TopologicalSortCtx].
+//
+// Concurrency: safe to call concurrently with itself, with any other
+// store-backed entry point and with writers of the store; the projection is
+// private to the call and released, with the working-state reservation,
+// before it returns. The result is not charged after return.
+func TopologicalSortStore[W any](ctx context.Context, src csr.StoreSource[W], filter csr.StoreFilter,
+	budget *memtrack.Account) ([]graph.NodeID, error) {
+	var out []graph.NodeID
+	err := storeproj.Run(ctx, src, filter, storeproj.Outgoing, budget,
+		func(c *csr.CSR[W], ws *storeproj.WorkingSet) {
+			n, _, _ := storeproj.Dims(c)
+			ws.Array(n, 3*sizeInt+sizeBool)
+		},
+		func(c *csr.CSR[W]) error {
+			var rerr error
+			out, rerr = TopologicalSortCtx(ctx, c)
+			return rerr
+		})
+	if err != nil {
+		return nil, err
 	}
 	return out, nil
 }

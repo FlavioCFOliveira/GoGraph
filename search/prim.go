@@ -5,7 +5,9 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
+	"github.com/FlavioCFOliveira/GoGraph/search/internal/storeproj"
 )
 
 // PrimMST computes a minimum spanning tree of c rooted at src using
@@ -99,6 +101,45 @@ func PrimMSTCtx[W Weight](ctx context.Context, c *csr.CSR[W], src graph.NodeID) 
 				h.push(w, nb)
 			}
 		}
+	}
+	return parent, found, totalWeight, nil
+}
+
+// PrimMSTStore is [PrimMSTCtx] over the undirected projection of the paged
+// store, built from src through filter and run under the shared budget (D11a). src
+// and the results are store node ids; weights are those src.Decode decodes.
+// The parameter named src of [PrimMSTCtx] is root here.
+//
+// Working state reserved before the run: the parent, found, in-tree and
+// minimum-edge arrays ((9 + sizeof W)·n + n bytes) and the lazy-deletion heap
+// (one entry per arc plus one, grown by append from an n-entry hint).
+//
+// Errors: [ErrNoBudget] for a nil budget; an error wrapping
+// memtrack.ErrPoolExhausted, with nothing allocated past the refusal, when
+// budget refuses the projection or the working state; the projection's errors (cancellation, a revoked
+// snapshot wrapping mvcc.ErrSnapshotTooOld, a nil kernel wrapping
+// csr.ErrProjectionConfig); and the errors of [PrimMSTCtx].
+//
+// Concurrency: safe to call concurrently with itself, with any other
+// store-backed entry point and with writers of the store; the projection is
+// private to the call and released, with the working-state reservation,
+// before it returns. The result is not charged after return.
+func PrimMSTStore[W Weight](ctx context.Context, src csr.StoreSource[W], filter csr.StoreFilter,
+	budget *memtrack.Account, root graph.NodeID) (parent []graph.NodeID, found []bool, totalWeight W, err error) {
+	err = storeproj.Run(ctx, src, filter, storeproj.Undirected, budget,
+		func(c *csr.CSR[W], ws *storeproj.WorkingSet) {
+			n, _, e := storeproj.Dims(c)
+			ws.Array(n, sizeInt+2*sizeBool+elemSize[W]())
+			ws.Array(n+2*(e+1), elemSize[dijkItem[W]]())
+		},
+		func(c *csr.CSR[W]) error {
+			var rerr error
+			parent, found, totalWeight, rerr = PrimMSTCtx(ctx, c, root)
+			return rerr
+		})
+	if err != nil {
+		var zero W
+		return nil, nil, zero, err
 	}
 	return parent, found, totalWeight, nil
 }
