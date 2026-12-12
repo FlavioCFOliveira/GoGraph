@@ -22983,6 +22983,14 @@ func buildColumnarPredicateAt(
 	bopts *buildOpts,
 	anyCol bool,
 ) (exec.ChunkPredicate, bool) {
+	// The typed leaves read the old engine's property and label stores
+	// ([lpg.ReadView.NodePropertyScalarByID], [lpg.ReadView.HasNodeLabelByID]),
+	// which are empty on the paged engine, and decide an absent property as a
+	// drop: on a paged view every row would be dropped (rmp #3483). The boxed
+	// predicate reads through the paged resolver instead.
+	if pagedOf(g) != nil {
+		return nil, false
+	}
 	tp, ok := parseTypedPredicate(predExpr, schema, params, reg, bopts, anyCol, false)
 	if !ok {
 		return nil, false
@@ -23522,7 +23530,9 @@ type rowTypedPredicate struct {
 // newRowTypedPredicate parses predExpr into the typed grammar against bp's frozen
 // schema and binds every receiver to its row-walk entry, or reports false.
 func newRowTypedPredicate(predExpr ast.Expression, bp *rowBindPlan, params map[string]expr.Value, reg expr.FunctionRegistry) (*rowTypedPredicate, bool) {
-	if bp.g == nil {
+	// A paged view declines for the reason [buildColumnarPredicateAt] does: the
+	// typed leaves read the old engine's stores, empty on the paged engine.
+	if bp.g == nil || pagedOf(bp.g) != nil {
 		return nil, false
 	}
 	tp, ok := parseTypedPredicate(predExpr, bp.rs.cols, params, reg, bp.bopts, true, true)
