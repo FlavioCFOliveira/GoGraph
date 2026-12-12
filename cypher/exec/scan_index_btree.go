@@ -173,7 +173,10 @@ func NewNodeByIndexIntersectionScan(idx rangeLookup, lo, hi RangeBound, parts []
 // when this is a composed scan (#2134) — and initialises the bitmap iterator.
 func (op *NodeByIndexRangeScan) Init(ctx context.Context) error {
 	op.ctx = ctx
-	bm := op.idx.RangeBitmap(op.lo.Value, op.hi.Value)
+	bm, err := rangeBitmap(ctx, op.idx, op.lo.Value, op.hi.Value)
+	if err != nil {
+		return err
+	}
 	for i := range op.extra {
 		if bm.IsEmpty() {
 			// Early exit: an empty intermediate cannot grow, so the remaining
@@ -181,7 +184,10 @@ func (op *NodeByIndexRangeScan) Init(ctx context.Context) error {
 			// applies to the label AND.
 			break
 		}
-		other := op.extra[i].Index.RangeBitmap(op.extra[i].Lo.Value, op.extra[i].Hi.Value)
+		other, perr := rangeBitmap(ctx, op.extra[i].Index, op.extra[i].Lo.Value, op.extra[i].Hi.Value)
+		if perr != nil {
+			return perr
+		}
 		bm.And(other)
 	}
 	// Asked AFTER every range lookup; see [SnapshotProof]. The label bitmap is the

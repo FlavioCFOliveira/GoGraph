@@ -352,10 +352,16 @@ func buildLabelIntersectionIfEnabled(
 	if !ok || bopts.hints.forbidsIndex(nodeVar) {
 		return nil, false, nil
 	}
-	adapter := &execLabelAdapter{labelSrc: labelSrc}
 	// Bind the node at the next free schema slot — identical to what the default
 	// NodeByLabelScan build leaves, so anything above reads the same column.
 	schema[nodeVar] = schemaWidth(schema)
+	// The paged engine (task 3451): the smallest label drives a token-index scan
+	// and every candidate is rechecked for the other labels at the snapshot.
+	if ps := pagedOfLabelSrc(labelSrc); ps != nil {
+		labelIntersectBuildCount.Add(1)
+		return exec.NewPagedLabelScan(ps, ordered), true, nil
+	}
+	adapter := &execLabelAdapter{labelSrc: labelSrc}
 	op := exec.NewNodeByLabelIntersectionScan(ordered, adapter)
 	labelIntersectBuildCount.Add(1)
 	return op, true, nil
@@ -393,6 +399,12 @@ func parallelIntersectionSource(
 	bopts *buildOpts,
 ) (walker *lpgLabelWalker, card uint64, ok bool) {
 	if bopts == nil || !bopts.bitmapIntersectEnabled || sel == nil {
+		return nil, 0, false
+	}
+	// The paged engine (task 3451) has no exact conjunction cardinality to gate a
+	// parallel leaf on without scanning the conjunction; it keeps the serial
+	// PagedNodeScan conjunction.
+	if pagedOfLabelSrc(labelSrc) != nil {
 		return nil, 0, false
 	}
 	counter, canCount := labelSrc.(labelCardinalitySource)

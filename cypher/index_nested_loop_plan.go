@@ -155,6 +155,11 @@ func tryBuildIndexNestedLoopJoin(
 	if !ok {
 		return nil, false, nil
 	}
+	// The paged engine (task 3455) seeks the paged index on (innerLabel, propKey)
+	// under openCypher numeric equality, every candidate rechecked (D9a).
+	if ps := pagedOf(lw.g); ps != nil {
+		pointIdx = exec.NewPagedNodeIndex(ps, innerLabel, propKey, nil).NumericPoint()
+	}
 
 	// ── The cost gate ──
 	//
@@ -342,7 +347,15 @@ func numericIndexCoversScan(numIdx boundNumericRange, scanRows int) bool {
 // coverageDescribesSnapshot reports whether a coverage count just read from a
 // property index may stand for the reader's snapshot: true for a build with no
 // proof to ask, otherwise the proof's verdict, asked after the read (rmp #3013).
+//
+// A paged build (sprint 382 task 3455) reports false: the coverage count is read
+// from the old engine's catalogued index, which does not describe the paged
+// store, so the non-numeric-key shortcut is not licensed and such a key takes
+// the operator's scan fallback, which reads the snapshot.
 func coverageDescribesSnapshot(snap seekSnapshot) bool {
+	if snap.paged != nil {
+		return false
+	}
 	return !snap.guarded() || snap.proof.DescribesSnapshot(snap.startTS)
 }
 

@@ -376,8 +376,16 @@ func tryStringRangeSeek(
 	// The label the replaced scan leaf carried must still restrict the result
 	// (rmp #2423): the residual Selection filter re-checks the PROPERTY, never the
 	// label, so without this the scan admits nodes that lost it.
-	op := exec.NewNodeByIndexRangeScan(exec.NewStringRangeIndex(sub), loB, hiB).
-		RestrictToLabel(labelBitmapOf(g, lblScan.Label))
+	//
+	// The paged engine (task 3455) reads its range through the paged index, whose
+	// recheck guarantees the label (D9a), so it needs no label bitmap.
+	var op *exec.NodeByIndexRangeScan
+	if ps := pagedOf(g); ps != nil {
+		op = pagedRangeScan(ps, lblScan.Label, pred.propKey, loB, hiB)
+	} else {
+		op = exec.NewNodeByIndexRangeScan(exec.NewStringRangeIndex(sub), loB, hiB).
+			RestrictToLabel(labelBitmapOf(g, lblScan.Label))
+	}
 	schema[nodeVar] = schemaWidth(schema)
 	return op, true
 }
@@ -907,8 +915,14 @@ func tryNumericRangeSeek(
 		hiB = exec.RangeBound{Value: expr.FloatValue(pred.hi.value), Include: true}
 	}
 	// See the string path: the label must still restrict the result (rmp #2423).
-	op := exec.NewNodeByIndexRangeScan(exec.NewFloat64RangeIndex(sub), loB, hiB).
-		RestrictToLabel(labelBitmapOf(g, lblScan.Label))
+	// On the paged engine (task 3455) the paged index's recheck guarantees it.
+	var op *exec.NodeByIndexRangeScan
+	if ps := pagedOf(g); ps != nil {
+		op = pagedRangeScan(ps, lblScan.Label, pred.propKey, loB, hiB)
+	} else {
+		op = exec.NewNodeByIndexRangeScan(exec.NewFloat64RangeIndex(sub), loB, hiB).
+			RestrictToLabel(labelBitmapOf(g, lblScan.Label))
+	}
 	schema[nodeVar] = schemaWidth(schema)
 	return op, true
 }

@@ -308,6 +308,12 @@ func buildSeekSetOperator(
 		if !mergedPostingCountWithinBudget(card, keys, budget) {
 			return nil, false
 		}
+		if guard.snap.paged != nil && guard.label != "" && guard.key != "" {
+			// Paged engine (task 3455): the paged index rechecks the label and every
+			// leaf label per candidate; no proof, no admit closure.
+			schema[nodeVar] = schemaWidth(schema)
+			return newPagedSeekSet(keys, budget, guard), true
+		}
 		op := exec.NewNodeByIndexSeekSet(exec.NewStringHashIndex(sl), keys, budget)
 		if guard.snapshotBound() {
 			op.AtSnapshot(guard.snap.residualFor(guard.label, guard.key, guard.leaf), guard.snap.proof, guard.snap.startTS)

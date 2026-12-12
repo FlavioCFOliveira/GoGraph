@@ -226,16 +226,27 @@ func tryIndexIntersectionSeek(
 		return parts[a].propKey < parts[b].propKey
 	})
 
+	// The paged engine (task 3455) probes every conjunct through the paged index on
+	// (label, property): same bounds, every candidate rechecked (D9a).
+	ps := pagedOf(g)
+	if ps != nil {
+		for i := range parts {
+			parts[i].index.Index = exec.NewPagedNodeIndex(ps, lblScan.Label, parts[i].propKey, nil)
+		}
+	}
 	extra := make([]exec.IndexRangePart, 0, len(parts)-1)
 	for _, p := range parts[1:] {
 		extra = append(extra, p.index)
 	}
 	// The label restriction the replaced scan leaf carried (rmp #2423). The residual
 	// Selection filter re-checks every PROPERTY conjunct and no label, so without
-	// this the composition admits nodes that lost the label.
+	// this the composition admits nodes that lost the label. A paged index's
+	// recheck already guarantees the label.
 	op := exec.NewNodeByIndexIntersectionScan(
-		parts[0].index.Index, parts[0].index.Lo, parts[0].index.Hi, extra).
-		RestrictToLabel(labelBitmapOf(g, lblScan.Label))
+		parts[0].index.Index, parts[0].index.Lo, parts[0].index.Hi, extra)
+	if ps == nil {
+		op.RestrictToLabel(labelBitmapOf(g, lblScan.Label))
+	}
 	schema[nodeVar] = schemaWidth(schema)
 	indexIntersectBuildCount.Add(1)
 	return op, true

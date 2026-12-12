@@ -33,6 +33,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/bsi"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	sindex "github.com/FlavioCFOliveira/GoGraph/store/index"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
 
@@ -590,7 +591,9 @@ func tryBuildBSIAggregation(
 	// Read path only: a statement that reads a pinned snapshot, whose index
 	// proof can hold. A writer's view has no snapshot, so its proof never holds
 	// and the leaf would always fall back.
-	if bopts == nil || !bopts.rangeSeekEnabled || !bopts.pinnedRead || bopts.bsiAggSkip == p || !bopts.idxSnap.guarded() {
+	// A paged build carries no proof: its index answers at the snapshot (D9a).
+	if bopts == nil || !bopts.rangeSeekEnabled || !bopts.pinnedRead || bopts.bsiAggSkip == p ||
+		(!bopts.idxSnap.guarded() && bopts.idxSnap.paged == nil) {
 		return nil, false, nil
 	}
 	lw, ok := walker.(*lpgNodeWalker)
@@ -616,15 +619,148 @@ func tryBuildBSIAggregation(
 		}
 		cols[i] = c
 	}
+	bsiAggregationBuildCount.Add(1)
+	bopts.hints.claimIndex(shape.nodeVar, shape.label, shape.prop)
+	if ps := bopts.idxSnap.paged; ps != nil {
+		// Paged engine (task 3455, NOTE 4712): the BSI definition is served by
+		// the paged property index on (label, prop); no label bitmap, no proof.
+		psrc := &pagedBSIAggSource{
+			shape: shape,
+			idx:   exec.NewPagedNodeIndex(ps, shape.label, shape.prop, nil),
+			cols:  cols,
+			width: schemaWidth(schema),
+		}
+		return exec.NewNodeIndexAggregation(psrc, fallback, "index="+shape.name+" (bsi)"), true, nil
+	}
 	src := &bsiAggSource{
 		shape:   shape,
 		labelBM: labelBitmapOf(lw.g, shape.label),
 		cols:    cols,
 		width:   schemaWidth(schema),
 	}
-	bsiAggregationBuildCount.Add(1)
-	bopts.hints.claimIndex(shape.nodeVar, shape.label, shape.prop)
 	op := exec.NewNodeIndexAggregation(src, fallback, "index="+shape.name+" (bsi)").
 		AtSnapshot(bopts.idxSnap.proof, bopts.idxSnap.startTS)
 	return op, true, nil
+}
+
+// pagedBSIAggSource is [bsiAggSource] on the paged engine (sprint 382 task
+// 3455, NOTE 4712): the aggregates of one BSI shape answered by the paged
+// property index on the shape's (label, property) at the reader's snapshot,
+// every candidate rechecked (D9a), so the label needs no bitmap.
+//
+//   - the non-INTEGER guard is [sindex.PropIndex.HasNonInt];
+//   - sums, count, min and max of a ranged or value-reading shape are one
+//     [sindex.PropIndex.IntAggregate] over [lo, hi] (MinInt64..MaxInt64 when
+//     unranged);
+//   - a lone unranged count is [sindex.PropIndex.CountRange] over every value.
+//
+// It declines, exactly as bsiAggSource does, whenever the aggregate cannot be
+// answered exactly from INTEGER values, and the fallback pipeline runs.
+//
+// A pagedBSIAggSource is read-only after construction and owned by its operator.
+type pagedBSIAggSource struct {
+	shape bsiAggShape
+	idx   *exec.PagedPropIndex
+	cols  []int
+	width int
+}
+
+// Aggregate implements [exec.IndexAggregateSource].
+func (s *pagedBSIAggSource) Aggregate(ctx context.Context) (exec.Row, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	pidx, ok, err := s.idx.Resolve(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	row := make(exec.Row, s.width)
+	if !ok {
+		// The label or the property key was never created: the aggregates of an
+		// empty set.
+		for i, k := range s.shape.kinds {
+			if k == bsiAggCount {
+				row[s.cols[i]] = expr.IntegerValue(0)
+			} else {
+				row[s.cols[i]] = expr.Null
+			}
+		}
+		return row, true, nil
+	}
+	snap := s.idx.Snapshot()
+	onlyCount := true
+	for _, k := range s.shape.kinds {
+		if k != bsiAggCount {
+			onlyCount = false
+		}
+	}
+	if !s.shape.ranged && onlyCount {
+		n, _, cerr := pidx.CountRange(ctx, nil, nil, snap, math.MaxUint64)
+		if cerr != nil {
+			return nil, false, cerr
+		}
+		for i := range s.shape.kinds {
+			row[s.cols[i]] = expr.IntegerValue(int64(n))
+		}
+		return row, true, nil
+	}
+	others, err := pidx.HasNonInt(ctx, snap)
+	if err != nil {
+		return nil, false, err
+	}
+	if others {
+		return nil, false, nil
+	}
+	agg, err := pidx.IntAggregate(ctx, s.shape.lo, s.shape.hi, snap)
+	if err != nil {
+		return nil, false, err
+	}
+	sm := agg.Sums
+	for i, k := range s.shape.kinds {
+		var out expr.Value
+		switch k {
+		case bsiAggCount:
+			out = expr.IntegerValue(int64(sm.Count))
+		case bsiAggSum:
+			if !sm.NoPartialOverflow() {
+				return nil, false, nil
+			}
+			total, exact := exactIntSum(sm)
+			if !exact {
+				return nil, false, nil
+			}
+			out = expr.IntegerValue(total)
+		case bsiAggAvg:
+			if !sm.FloatExact() {
+				return nil, false, nil
+			}
+			if sm.Count == 0 {
+				out = expr.Null
+				break
+			}
+			total, exact := exactIntSum(sm)
+			if !exact {
+				return nil, false, nil
+			}
+			out = expr.FloatValue(float64(total) / float64(sm.Count))
+		case bsiAggMin, bsiAggMax:
+			switch {
+			case sm.Count == 0:
+				out = expr.Null
+			case k == bsiAggMin:
+				out = expr.IntegerValue(agg.Min)
+			default:
+				out = expr.IntegerValue(agg.Max)
+			}
+		}
+		row[s.cols[i]] = out
+	}
+	return row, true, nil
+}
+
+// exactIntSum is [exactInt64] for the paged index's sums: the total and true
+// when it fits int64, false when the aggregate must decline to the fallback.
+func exactIntSum(s sindex.IntSums) (int64, bool) {
+	v, err := s.Int64()
+	return v, err == nil
 }

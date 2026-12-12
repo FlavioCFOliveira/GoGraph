@@ -337,7 +337,15 @@ func (op *IndexNestedLoopJoin) advanceOuter() error {
 		op.innerLive = true
 		return nil
 	}
-	op.ids = op.idx.LookupAppend(f, op.idbuf[:0])
+	if c, ok := op.idx.(numericPointLookupContext); ok {
+		ids, err := c.LookupAppendContext(op.ctx, f, op.idbuf[:0])
+		if err != nil {
+			return err
+		}
+		op.ids = ids
+	} else {
+		op.ids = op.idx.LookupAppend(f, op.idbuf[:0])
+	}
 	// Asked AFTER the lookup; see [SnapshotProof]. A lookup the proof cannot vouch
 	// for is discarded and this row takes the fallback, which reads the inner arm at
 	// the reader's snapshot (rmp #2937).

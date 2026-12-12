@@ -8528,6 +8528,12 @@ type lpgNodeWalker struct {
 // StreamsNodeIDs reports whether [lpgNodeWalker.NextNodeIDs] may be used instead
 // of WalkNodeIDs: a whole-graph walker on the read path at a pinned snapshot.
 func (w *lpgNodeWalker) StreamsNodeIDs() bool {
+	if pagedOf(w.g) != nil {
+		// A paged whole-graph scan is built as exec.PagedNodeScan, never as an
+		// AllNodesScan over this walker (task 3451); the Mapper cursor of
+		// NextNodeIDs does not exist there.
+		return false
+	}
 	return w.stream && w.morsel == nil && w.g.Snapshot() != nil
 }
 
@@ -8556,7 +8562,19 @@ func (w *lpgNodeWalker) NextNodeIDs(cur *graph.MapperCursor, dst []graph.NodeID)
 // an upper bound on what a streamed walk at the snapshot can yield, because every
 // id visible at the snapshot was interned before it began.
 func (w *lpgNodeWalker) NodeIDUpperBound() int {
+	if ps := pagedOf(w.g); ps != nil {
+		return w.pagedOrderHint(ps)
+	}
 	return w.g.AdjList().Mapper().Len()
+}
+
+// pagedOrderHint is the paged pre-sizing hint of a whole-graph walk: the
+// durable node count when it is exact for the snapshot, else 0 (no hint).
+func (w *lpgNodeWalker) pagedOrderHint(ps exec.PagedSource) int {
+	if n, ok := pagedNodeCount(context.Background(), ps, ""); ok && n > 0 {
+		return int(n)
+	}
+	return 0
 }
 
 // LiveOrderHint returns an upper-bound estimate of how many NodeIDs
@@ -8568,6 +8586,9 @@ func (w *lpgNodeWalker) NodeIDUpperBound() int {
 func (w *lpgNodeWalker) LiveOrderHint() int {
 	if w.morsel != nil {
 		return len(w.morsel)
+	}
+	if ps := pagedOf(w.g); ps != nil {
+		return w.pagedOrderHint(ps)
 	}
 	return int(w.g.LiveOrder())
 }
@@ -8582,6 +8603,10 @@ func (w *lpgNodeWalker) LiveOrderHint() int {
 func (w *lpgNodeWalker) LiveNodeCount() (int64, bool) {
 	if w.morsel != nil {
 		return 0, false
+	}
+	if ps := pagedOf(w.g); ps != nil {
+		// The durable counter, exact for the snapshot or declined (D24).
+		return pagedNodeCount(context.Background(), ps, "")
 	}
 	// EXACT for this query's instant, or nothing. The live count is read from
 	// the present, so a node born or removed after this read started would make
@@ -8603,6 +8628,22 @@ func (w *lpgNodeWalker) LiveNodeCount() (int64, bool) {
 // tombstones, so a morsel collected before a concurrent in-barrier tombstone
 // cannot resurrect a deleted node).
 func (w *lpgNodeWalker) WalkNodeIDs(fn func(graph.NodeID) bool) {
+	if ps := pagedOf(w.g); ps != nil {
+		// Paged engine (task 3451). A morsel holds ids its leader collected at the
+		// statement's snapshot, which does not move while the statement reads, so
+		// they need no second visibility check; a whole-graph walk is one kernel
+		// node scan in ascending id (page) order.
+		if w.morsel != nil {
+			for _, id := range w.morsel {
+				if !fn(id) {
+					return
+				}
+			}
+			return
+		}
+		pagedWalkNodeIDs(ps, fn)
+		return
+	}
 	if w.morsel != nil {
 		for _, id := range w.morsel {
 			if w.g.IsTombstoned(id) {
@@ -8642,11 +8683,19 @@ func (w *lpgNodeWalker) WalkNodeIDs(fn func(graph.NodeID) bool) {
 type lpgLabelWalker struct {
 	bm   *roaring64.Bitmap
 	card int
+	// paged and label, set instead of bm on the paged engine (task 3451), walk the
+	// label through the token index at the statement's snapshot.
+	paged exec.PagedSource
+	label string
 }
 
 // WalkNodeIDs calls fn with every NodeID carrying the label, in ascending order,
 // stopping early when fn returns false. It implements [nodeWalkerIface].
 func (w *lpgLabelWalker) WalkNodeIDs(fn func(graph.NodeID) bool) {
+	if w.paged != nil {
+		pagedWalkLabel(w.paged, w.label, fn)
+		return
+	}
 	if w.bm == nil {
 		return
 	}
@@ -8668,6 +8717,16 @@ func (w *lpgLabelWalker) LiveOrderHint() int { return w.card }
 func newLabelWalker(labelName string, labelSrc labelResolverIface) (*lpgLabelWalker, uint64, bool) {
 	if labelSrc == nil || labelName == "" {
 		return nil, 0, false
+	}
+	if ps := pagedOfLabelSrc(labelSrc); ps != nil {
+		// Paged engine (task 3451): the cardinality that gates the parallel leaf is
+		// the durable counter; a declined counter keeps the serial build rather
+		// than paying a whole label scan to decide.
+		n, exact := pagedNodeCount(context.Background(), ps, labelName)
+		if !exact {
+			return nil, 0, false
+		}
+		return &lpgLabelWalker{paged: ps, label: labelName, card: int(n)}, uint64(n), true
 	}
 	bm := labelSrc.ResolveLabelBitmap(labelName)
 	if bm == nil {
@@ -8849,6 +8908,11 @@ func (s *lpgLabelResolver) ResolveLabelBitmap(name string) *roaring64.Bitmap {
 // #3010). A label already resolved by this statement is answered from the memo
 // (rmp #3011).
 func (s *lpgLabelResolver) ResolveLabelBitmapContext(ctx context.Context, name string) (*roaring64.Bitmap, error) {
+	if ps := pagedOf(s.g); ps != nil {
+		// Paged engine (task 3451): the token-index scan at the snapshot, every
+		// candidate rechecked (D9a), for the consumers that still take a bitmap.
+		return pagedLabelBitmap(ctx, ps, []string{name})
+	}
 	lid, ok := s.g.Registry().Lookup(name)
 	if !ok {
 		return roaring64.New(), nil
@@ -8887,6 +8951,16 @@ func (s *lpgLabelResolver) statementLabelBitmap(name string) (*roaring64.Bitmap,
 // membership. The label index over-reports while a removal is deferred, and this is
 // the only thing that filters it on the seek path.
 func (s *lpgLabelResolver) HasLabelByID(id uint64, name string) bool {
+	if ps := pagedOf(s.g); ps != nil {
+		// Paged engine (task 3455): the node version the snapshot sees.
+		r := pagedReader(ps)
+		ok, err := r.nodeHasLabel(id, name)
+		if err != nil {
+			_ = r.fail(err) // recorded on the view, which fails the statement
+			return false
+		}
+		return ok
+	}
 	return s.g.HasNodeLabelByID(graph.NodeID(id), name)
 }
 
@@ -8972,6 +9046,11 @@ func (s *lpgLabelResolver) ResolveLabelsBitmap(names []string) *roaring64.Bitmap
 func (s *lpgLabelResolver) ResolveLabelsBitmapContext(ctx context.Context, names []string) (*roaring64.Bitmap, error) {
 	if len(names) == 0 {
 		return roaring64.New(), nil
+	}
+	if ps := pagedOf(s.g); ps != nil {
+		// Paged engine (task 3451): the first label's token-index scan, the others
+		// rechecked per candidate.
+		return pagedLabelBitmap(ctx, ps, names)
 	}
 	ids := make([]lpg.LabelID, 0, len(names))
 	for _, n := range names {
@@ -9131,6 +9210,12 @@ func useParallelScan(walker nodeWalkerIface, bopts *buildOpts) bool {
 	lw, ok := walker.(*lpgNodeWalker)
 	if !ok {
 		return false
+	}
+	if ps := pagedOf(lw.g); ps != nil {
+		// The paged gate reads the durable node count (task 3451); a declined
+		// counter keeps the serial path.
+		n, exact := pagedNodeCount(context.Background(), ps, "")
+		return exact && n > 0 && useParallelScanForRows(uint64(n), bopts)
 	}
 	return useParallelScanForRows(lw.g.LiveOrder(), bopts)
 }
@@ -10421,6 +10506,11 @@ func buildOperatorWriteRec(
 		// probe itself declines whenever it cannot prove its answer complete for
 		// this transaction (see merge_index_probe.go).
 		prober := mergeIndexProberFor(mutator, bopts)
+		if ps := pagedOfLabelSrc(labelSrc); ps != nil {
+			// Paged engine (task 3455): the MERGE lookup is the paged seek with its
+			// recheck at the transaction's current snapshot.
+			prober = pagedMergeProber{ps: ps}
+		}
 		searchFn, sfErr := exec.NewMergeSearchFnWithProbe(labels, props, params, mutator, mergeLabelSource(labelSrc), prober)
 		if sfErr != nil {
 			return nil, sfErr
@@ -12517,10 +12607,22 @@ func buildOperatorRec(
 		// benchmarked as a regression rather than a win. Only the group-by-less
 		// count fast path is parallelised, in buildEagerAggregation via
 		// tryBuildParallelCountScan (#1672).
+		//
+		// The paged engine (sprint 382 task 3451) scans through a kernel node
+		// cursor; a morsel walker keeps its id list, which a worker owns.
+		if lw, ok := walker.(*lpgNodeWalker); ok && lw.morsel == nil {
+			if ps := pagedOf(lw.g); ps != nil {
+				return exec.NewPagedAllNodesScan(ps), nil
+			}
+		}
 		return exec.NewAllNodesScan(walker), nil
 
 	case *ir.NodeByLabelScan:
 		schema[p.NodeVar] = schemaWidth(schema)
+		// The paged engine scans the token index (task 3451, D9a recheck).
+		if ps := pagedOfLabelSrc(labelSrc); ps != nil && p.Label != "" {
+			return exec.NewPagedLabelScan(ps, []string{p.Label}), nil
+		}
 		// Adapt lpgLabelResolver to exec.labelResolver; both have the same
 		// method signature so a direct wrapper suffices.
 		src := &execLabelAdapter{labelSrc: labelSrc}
@@ -12955,6 +13057,28 @@ func buildOperatorRec(
 			if col, ok := schema[name]; ok {
 				cfg.RelCols = append(cfg.RelCols, col)
 			}
+		}
+		// The paged engine (task 3453) expands through a relationship-traversal
+		// cursor per source node: no CSR pair, no live-topology journal. A hop
+		// whose destination is already bound — including the closing hop of a
+		// cycle, which the old engine fuses into an ExpandIntersect over the CSR
+		// — seeks that neighbour's run with InitInto instead of walking the
+		// adjacency, so the fused intersection is not built on this path.
+		if ps := pagedOf(g); ps != nil {
+			pexp := exec.NewPagedExpand(child, ps, exec.PagedExpandConfig{
+				Types:         p.RelTypes,
+				RelCols:       cfg.RelCols,
+				InputCol:      fromCol,
+				Direction:     dir,
+				EmitStoredDir: cfg.EmitStoredDir,
+				EdgeIDUnread:  cfg.EdgeIDUnread,
+			})
+			if p.IntoVar != "" {
+				if intoCol, bound := schema[p.IntoVar]; bound {
+					pexp = pexp.WithExpandInto(intoCol)
+				}
+			}
+			return pexp, nil
 		}
 		// Fused cyclic expand (#2157): when this hop closes a cycle and its child is
 		// the cycle's OPEN middle hop, the two together compute
@@ -13648,6 +13772,17 @@ func buildOperatorRec(
 		}
 
 		dir := irDirToExec(p.Direction)
+
+		// The paged engine expands through a relationship-traversal cursor per
+		// source node, NULL-extending a row with no match (task 3453).
+		if ps := pagedOf(g); ps != nil {
+			return exec.NewPagedExpand(child, ps, exec.PagedExpandConfig{
+				Types:     p.RelTypes,
+				InputCol:  fromCol,
+				Direction: dir,
+				Optional:  true,
+			}), nil
+		}
 
 		cfg := exec.ExpandConfig{
 			Direction: dir,
@@ -15220,6 +15355,22 @@ func tryBuildAllNodesCountScan(
 
 	installCountAggSchema(schema, agg.OutputName, bopts)
 	allNodesCountScanBuildCount.Add(1)
+	// The paged engine (task 3451) answers from the durable count store when the
+	// counter is exact for the snapshot (D24) and counts through a node-cursor
+	// scan, or the same morsel-parallel walk, when it declines (rmp #2688).
+	if ps := pagedOf(lw.g); ps != nil {
+		pop := exec.NewPagedAllNodesCount(ps)
+		if useParallelScan(walker, bopts) {
+			gov := bopts.parallelGov
+			pop.SetParallelWalk(func() *exec.ParallelCountScan {
+				allNodesCountParallelWalkCount.Add(1)
+				src := withSerialPlan(walker, p, walker, labelSrc, reg, params, idxMgr, procReg, bopts)
+				return exec.NewParallelCountScan(src, 0, gov)
+			})
+		}
+		claimCountStoreLeaf(bopts, pop)
+		return pop, true
+	}
 	op := exec.NewAllNodesCountScan(lw)
 	if useParallelScan(walker, bopts) {
 		gov := bopts.parallelGov
@@ -15362,6 +15513,13 @@ func tryBuildLabelCountScan(
 
 	installCountAggSchema(schema, agg.OutputName, bopts)
 	labelCountScanBuildCount.Add(1)
+	// The paged engine (task 3451): the durable counter when exact for the
+	// snapshot (D24), a token-index scan when it declines (rmp #2688).
+	if ps := pagedOfLabelSrc(labelSrc); ps != nil {
+		pop := exec.NewPagedLabelCount(ps, scan.Label)
+		claimCountStoreLeaf(bopts, pop)
+		return pop, true
+	}
 	op := exec.NewLabelCountScan(scan.Label, &execLabelAdapter{labelSrc: labelSrc})
 	claimCountStoreLeaf(bopts, op)
 	return op, true
@@ -17123,6 +17281,9 @@ func tryNewHashSeek(sub index.Subscriber, seekVal expr.Value, admit func(uint64)
 // graph would — rather than building a seek that fails at Init with
 // [exec.ErrIndexTypeMismatch].
 func tryNewHashSeekGuarded(sub index.Subscriber, seekVal expr.Value, guard *hashSeekGuard) (*exec.NodeByIndexSeek, bool) {
+	if guard.snap.paged != nil && guard.label != "" && guard.key != "" {
+		return newPagedHashSeek(sub, seekVal, guard)
+	}
 	if sl, ok := sub.(hashStringLookup); ok {
 		if seekVal.Kind() != expr.KindString {
 			return nil, false
@@ -17338,6 +17499,17 @@ func edgePropsToExprMap(g *lpg.ReadView[string, float64], srcKey, dstKey string)
 // Isolation: it reads one adjacency entry version at g's instant and returns a
 // freshly owned map. Safe for concurrent use.
 func edgePropsByHandleToExprMap(g *lpg.ReadView[string, float64], srcKey, dstKey string, handle uint64) (props expr.MapValue, found bool) {
+	if ps := pagedOf(g); ps != nil {
+		// Paged engine (task 3452): handle is the relationship-record id (D6b),
+		// which names one relationship whatever its endpoints.
+		r := pagedReader(ps)
+		rv, ok, err := r.rel(handle, propsAll, nil)
+		if err != nil {
+			_ = r.fail(err) // recorded on the view, which fails the statement
+			return nil, false
+		}
+		return rv.Properties, ok
+	}
 	if handle == 0 {
 		return nil, false
 	}
@@ -17363,6 +17535,17 @@ func edgePropsByHandleToExprMap(g *lpg.ReadView[string, float64], srcKey, dstKey
 // handle at g's instant: whether the relationship's properties are its own
 // slot's cells. It allocates nothing.
 func relHasHandleSlot(g *lpg.ReadView[string, float64], srcKey, dstKey string, handle uint64) bool {
+	if ps := pagedOf(g); ps != nil {
+		// Paged engine (task 3452): a relationship's properties are always its
+		// own record's (D6b).
+		r := pagedReader(ps)
+		_, _, ok, err := r.relEndpoints(handle)
+		if err != nil {
+			_ = r.fail(err) // recorded on the view, which fails the statement
+			return false
+		}
+		return ok
+	}
 	if handle == 0 {
 		return false
 	}
@@ -17514,6 +17697,10 @@ func buildUnwindOperator(
 func upgradeNodeIDToValue(v expr.Value, g *lpg.ReadView[string, float64]) expr.Value {
 	if g == nil {
 		return v
+	}
+	if ps := pagedOf(g); ps != nil {
+		// Paged engine (task 3452): existence at the snapshot gates identity.
+		return pagedUpgradeNodeID(ps, v)
 	}
 	iv, ok := v.(expr.IntegerValue)
 	if !ok {
@@ -18230,12 +18417,21 @@ func (r lazyNodeResolver) HasNodeLabel(id uint64, label string) bool {
 // is the cold path and never the per-row hot path, which always carries bopts.
 func lazyResolver(bopts *buildOpts, g *lpg.ReadView[string, float64]) expr.NodeResolver {
 	if bopts == nil {
-		return lazyNodeResolver{g: g}
+		return newLazyNodeResolver(g)
 	}
 	if bopts.nodeResolver == nil {
-		bopts.nodeResolver = lazyNodeResolver{g: g}
+		bopts.nodeResolver = newLazyNodeResolver(g)
 	}
 	return bopts.nodeResolver
+}
+
+// newLazyNodeResolver returns the node resolver of g: the paged resolver on the
+// paged engine (task 3452), the view's otherwise.
+func newLazyNodeResolver(g *lpg.ReadView[string, float64]) expr.NodeResolver {
+	if ps := pagedOf(g); ps != nil {
+		return pagedNodeResolver{ps: ps}
+	}
+	return lazyNodeResolver{g: g}
 }
 
 // lazyRelResolver adapts a pinned [lpg.ReadView] to
@@ -18299,12 +18495,22 @@ func (r lazyRelResolver) RelProperty(src expr.RelSource, key string) (expr.Value
 // carries bopts. Mirrors [lazyResolver].
 func lazyRelResolverFor(bopts *buildOpts, g *lpg.ReadView[string, float64]) expr.RelationshipResolver {
 	if bopts == nil {
-		return lazyRelResolver{g: g}
+		return newLazyRelResolver(g)
 	}
 	if bopts.relResolver == nil {
-		bopts.relResolver = lazyRelResolver{g: g}
+		bopts.relResolver = newLazyRelResolver(g)
 	}
 	return bopts.relResolver
+}
+
+// newLazyRelResolver returns the relationship resolver of g: the paged resolver,
+// which reads the relationship record named by the source's handle, on the paged
+// engine (task 3452), the view's otherwise.
+func newLazyRelResolver(g *lpg.ReadView[string, float64]) expr.RelationshipResolver {
+	if ps := pagedOf(g); ps != nil {
+		return pagedRelResolver{ps: ps}
+	}
+	return lazyRelResolver{g: g}
 }
 
 // relLazyRoute decides whether the bound relationship may be materialised as an
@@ -18399,6 +18605,17 @@ func upgradeNodeIDToValuePartial(v expr.Value, g *lpg.ReadView[string, float64],
 		return v
 	}
 	id := graph.NodeID(iv)
+	if ps := pagedOf(g); ps != nil {
+		// Paged engine (task 3452): a lazy node over the paged resolver; the
+		// batch prefetch reads the old engine's property stream and is not used.
+		if iv < 0 || !pagedNodeExists(ps, id) {
+			return v
+		}
+		if arena != nil {
+			return arena.borrowLazy(uint64(id), lazyResolver(bopts, g))
+		}
+		return expr.NewLazyNodeValue(uint64(id), lazyResolver(bopts, g))
+	}
 	if !g.AdjList().Mapper().Exists(id) {
 		return v
 	}
@@ -18450,6 +18667,9 @@ func buildPartialNodeValueForFn(v expr.Value, g *lpg.ReadView[string, float64], 
 	if g == nil {
 		return expr.NodeValue{}, false
 	}
+	if ps := pagedOf(g); ps != nil {
+		return pagedPartialNode(ps, v, use) // task 3452
+	}
 	iv, ok := v.(expr.IntegerValue)
 	if !ok {
 		return expr.NodeValue{}, false
@@ -18495,6 +18715,9 @@ func buildPartialNodeValueForFn(v expr.Value, g *lpg.ReadView[string, float64], 
 func buildNodeValueFromID(id graph.NodeID, g *lpg.ReadView[string, float64]) expr.NodeValue {
 	if g == nil {
 		return expr.NodeValue{ID: uint64(id)}
+	}
+	if ps := pagedOf(g); ps != nil {
+		return pagedNodeValue(ps, id) // node and property cursors (task 3452)
 	}
 	if !g.AdjList().Mapper().Exists(id) {
 		return expr.NodeValue{ID: uint64(id)}
@@ -19161,7 +19384,9 @@ func buildVLERelListFromRow(row exec.Row, rmeta vleRelInfo, g *lpg.ReadView[stri
 // projection rel-list fast path, so the two stay congruent. declaredType /
 // accepted are the segment's relationship-type fallback and accepted-type
 // filter. A hop whose triple is not all integers is skipped, matching the prior
-// per-pair behaviour.
+// per-pair behaviour. On the paged engine (sprint 382 task 3452) the hop's edge
+// cell is a relationship-record id, which [resolveHopRel] decodes from the
+// record; no slot position is read.
 func decodeVLEHops(lv expr.ListValue, g *lpg.ReadView[string, float64], bopts *buildOpts, declaredType string, accepted []string) expr.ListValue {
 	nHops := (len(lv) - 1) / exec.VLEHopStride
 	rels := make(expr.ListValue, 0, nHops)
@@ -19234,6 +19459,9 @@ func decodeVLEHops(lv expr.ListValue, g *lpg.ReadView[string, float64], bopts *b
 // is indistinguishable from its reciprocal by identity, so the topology answer
 // is the only one available and the pre-#2504 behaviour is kept exactly.
 func relStoredInverted(g *lpg.ReadView[string, float64], srcID, dstID graph.NodeID, srcKey, dstKey string, handle uint64) bool {
+	if ps := pagedOf(g); ps != nil {
+		return pagedRelInverted(ps, srcID, dstID, handle) // task 3452
+	}
 	if handle != 0 {
 		if g.HasEdgeHandleLabelRecordByID(srcID, dstID, handle) {
 			return false
@@ -19261,6 +19489,17 @@ func relStoredInverted(g *lpg.ReadView[string, float64], srcID, dstID graph.Node
 // no handle column at all, which leaves [relStoredInverted] on its topology
 // answer.
 func slotHoldsHandle(g *lpg.ReadView[string, float64], srcID, dstID graph.NodeID, handle uint64) bool {
+	if ps := pagedOf(g); ps != nil {
+		// Paged engine (task 3452): the relationship record of handle is stored
+		// srcID -> dstID.
+		r := pagedReader(ps)
+		src, dst, ok, err := r.relEndpoints(handle)
+		if err != nil {
+			_ = r.fail(err) // recorded on the view, which fails the statement
+			return false
+		}
+		return ok && src == uint64(srcID) && dst == uint64(dstID)
+	}
 	ev := g.EntryView(srcID)
 	if ev.Handles == nil {
 		return false
@@ -19339,6 +19578,15 @@ func buildRelationshipValueFromRow(row exec.Row, meta *edgeVarInfo, g *lpg.ReadV
 		}
 	}
 	edgeType := meta.edgeType
+	// Paged engine (task 3452): the edge cell is the relationship-record id
+	// (D6b); endpoints, type and properties come from the record, so no stored
+	// orientation has to be recovered and no slot or handle is read.
+	if ps := pagedOf(g); ps != nil {
+		if edgeIDVal < 0 {
+			return nil, false
+		}
+		return pagedRelValue(ps, uint64(edgeIDVal), srcID, dstID, edgeType, relUse), true
+	}
 	var edgeProps expr.MapValue
 	storageStart, storageEnd := srcID, dstID
 	if g != nil {
@@ -19528,6 +19776,25 @@ func resolveHopRel(_ *buildOpts, g *lpg.ReadView[string, float64], prevID, dstID
 	if g == nil {
 		return rel
 	}
+	if ps := pagedOf(g); ps != nil {
+		// Paged engine (task 3452): the hop carries the relationship-record id
+		// (D6b); its record gives the stored endpoints, type and properties, so
+		// reversed and the by-handle probes are not needed. A relationship absent
+		// at the snapshot keeps the traversal-order value above.
+		r := pagedReader(ps)
+		pv, ok, err := r.rel(fwdPos, propsAll, nil)
+		if err != nil {
+			_ = r.fail(err) // recorded on the view, which fails the statement
+			return rel
+		}
+		if !ok {
+			return rel
+		}
+		if pv.Type == "" {
+			pv.Type = declaredType
+		}
+		return pv
+	}
 	prevKey, prevOK := g.AdjList().Mapper().Resolve(graph.NodeID(prevID))
 	dstKey, dstOK := g.AdjList().Mapper().Resolve(graph.NodeID(dstID))
 	if !prevOK || !dstOK {
@@ -19602,6 +19869,9 @@ func resolveHopRel(_ *buildOpts, g *lpg.ReadView[string, float64], prevID, dstID
 func pathHopStoredInverted(g *lpg.ReadView[string, float64], prevID, dstID, handle uint64) bool {
 	if g == nil {
 		return false
+	}
+	if ps := pagedOf(g); ps != nil {
+		return pagedRelInverted(ps, graph.NodeID(prevID), graph.NodeID(dstID), handle) // task 3452
 	}
 	mapper := g.AdjList().Mapper()
 	prevKey, prevOK := mapper.Resolve(graph.NodeID(prevID))
@@ -22229,11 +22499,17 @@ func buildScalarPassthroughChunkFiller(srcCol int) exec.ChunkColumnFiller {
 // row-at-a-time eval, matching [buildScalarPropertyFiller]'s fallback exactly.
 func buildScalarPropertyChunkFiller(nodeChunkCol int, propName string, g *lpg.ReadView[string, float64], fallback func(exec.Row) (expr.Value, error)) exec.ChunkColumnFiller {
 	var boxScratch exec.Row // reused across calls for the rare fallback path
+	ps := pagedOf(g)
 	return func(src *exec.Chunk, srcRow int, dst *exec.Chunk, dstCol int) error {
 		if src.IsInt64Column(nodeChunkCol) {
 			if id64, valid := src.Int64(nodeChunkCol, srcRow); valid {
 				id := graph.NodeID(id64)
-				if g.AdjList().Mapper().Exists(id) {
+				if ps != nil {
+					// Paged engine (task 3452): one property-cursor read.
+					if handled, err := pagedFillScalarProperty(ps, dst, dstCol, id, propName); err != nil || handled {
+						return err
+					}
+				} else if g.AdjList().Mapper().Exists(id) {
 					fillScalarProperty(dst, dstCol, g, id, propName)
 					return nil
 				}
@@ -22312,7 +22588,12 @@ func (s scalarPropFills) fillRow(row exec.Row, dst *exec.Chunk, col int) error {
 	if it.nodeCol < len(row) {
 		if iv, isInt := row[it.nodeCol].(expr.IntegerValue); isInt {
 			id := graph.NodeID(iv)
-			if it.g.AdjList().Mapper().Exists(id) {
+			if ps := pagedOf(it.g); ps != nil {
+				// Paged engine (task 3452): one property-cursor read.
+				if handled, err := pagedFillScalarProperty(ps, dst, col, id, it.propName); err != nil || handled {
+					return err
+				}
+			} else if it.g.AdjList().Mapper().Exists(id) {
 				fillScalarProperty(dst, col, it.g, id, it.propName)
 				return nil
 			}
@@ -22342,7 +22623,12 @@ func (c *scalarPropChunkFills) fillChunk(src *exec.Chunk, srcRow int, dst *exec.
 	if src.IsInt64Column(it.nodeCol) {
 		if id64, valid := src.Int64(it.nodeCol, srcRow); valid {
 			id := graph.NodeID(id64)
-			if it.g.AdjList().Mapper().Exists(id) {
+			if ps := pagedOf(it.g); ps != nil {
+				// Paged engine (task 3452): one property-cursor read.
+				if handled, err := pagedFillScalarProperty(ps, dst, dstCol, id, it.propName); err != nil || handled {
+					return err
+				}
+			} else if it.g.AdjList().Mapper().Exists(id) {
 				fillScalarProperty(dst, dstCol, it.g, id, it.propName)
 				return nil
 			}
@@ -23249,7 +23535,14 @@ func rowNodeID(row exec.Row, b *boundVar, bp *rowBindPlan) (graph.NodeID, bool) 
 	}
 	id := graph.NodeID(iv)
 	// The identity gate both node upgrades apply: an unresolved integer stays an
-	// integer in the boxed path, which the typed leaves do not model.
+	// integer in the boxed path, which the typed leaves do not model. On the
+	// paged engine (task 3452) identity is existence at the snapshot.
+	if ps := pagedOf(bp.g); ps != nil {
+		if iv < 0 || !pagedNodeExists(ps, id) {
+			return 0, false
+		}
+		return id, true
+	}
 	if !bp.g.AdjList().Mapper().Exists(id) {
 		return 0, false
 	}
@@ -23667,11 +23960,17 @@ func isNonNodeVar(name string, bopts *buildOpts) bool {
 // NodeValue, a non-node integer, a NULL) falls back to the item's row-at-a-time
 // eval, which is byte-identical to the pre-change path.
 func buildScalarPropertyFiller(nodeCol int, propName string, g *lpg.ReadView[string, float64], fallback func(exec.Row) (expr.Value, error)) exec.ColumnFiller {
+	ps := pagedOf(g)
 	return func(row exec.Row, dst *exec.Chunk, col int) error {
 		if nodeCol < len(row) {
 			if iv, isInt := row[nodeCol].(expr.IntegerValue); isInt {
 				id := graph.NodeID(iv)
-				if g.AdjList().Mapper().Exists(id) {
+				if ps != nil {
+					// Paged engine (task 3452): one property-cursor read.
+					if handled, err := pagedFillScalarProperty(ps, dst, col, id, propName); err != nil || handled {
+						return err
+					}
+				} else if g.AdjList().Mapper().Exists(id) {
 					fillScalarProperty(dst, col, g, id, propName)
 					return nil
 				}
@@ -25955,7 +26254,16 @@ func (a *lpgMutatorAdapter) WalkNodeIDs(fn func(graph.NodeID) bool) {
 //
 // The id buffer is pooled ([walkIDPool]), so the collection costs no allocation
 // in the steady state.
+//
+// On the paged engine (task 3451) the walk is one kernel node scan at the
+// graph's paged snapshot; the cursor holds no latch between rows, so fn may
+// call back into the adapter, and writes fn makes carry a later cid that the
+// scan does not observe.
 func walkMutatorNodeIDs(g *lpg.Graph[string, float64], fn func(graph.NodeID) bool) {
+	if ps, ok := any(g).(exec.PagedSource); ok {
+		pagedWalkNodeIDs(ps, fn)
+		return
+	}
 	mapper := g.AdjList().Mapper()
 	bp := getWalkIDs(mapper.Len())
 	defer putWalkIDs(bp)

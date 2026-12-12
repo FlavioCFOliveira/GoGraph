@@ -68,6 +68,11 @@ type seekSnapshot struct {
 	// view is the reader's view, which the equality and key-set seeks read their
 	// label check and their fallback through.
 	view *lpg.ReadView[string, float64]
+	// paged is the paged-engine seam of view, nil on the old engine (sprint 382
+	// task 3455). A paged build carries no proof: its index lookups recheck every
+	// candidate against the reader's snapshot (D9a), so there is nothing to prove
+	// and no label scan to fall back to.
+	paged exec.PagedSource
 }
 
 // guarded reports whether the access paths must ask for the proof.
@@ -80,6 +85,9 @@ func (s seekSnapshot) guarded() bool { return s.proof != nil }
 func indexSeekSnapshotOf(g *lpg.ReadView[string, float64], trustIndex bool) seekSnapshot {
 	if g == nil {
 		return seekSnapshot{}
+	}
+	if ps := pagedOf(g); ps != nil {
+		return seekSnapshot{view: g, paged: ps}
 	}
 	if trustIndex {
 		return seekSnapshot{proof: trustedIndexProof{}, view: g}

@@ -127,7 +127,7 @@ func NewNodeByIndexSeekAtSnapshot(idx HashLookup, seekValue expr.Value, residual
 // inline idbuf, so a seek allocates nothing after the buffer is established.
 func (op *NodeByIndexSeek) Init(ctx context.Context) error {
 	op.ctx = ctx
-	ids, err := op.idx.LookupAppend(op.seek, op.idbuf[:0])
+	ids, err := lookupAppend(ctx, op.idx, op.seek, op.idbuf[:0])
 	if err != nil {
 		return err
 	}
