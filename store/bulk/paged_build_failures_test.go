@@ -122,25 +122,39 @@ func TestBuildBudgetRefusal(t *testing.T) {
 			}
 		}
 	}
+	small := func(shared int64) bulk.BuildOptions {
+		return bulk.BuildOptions{MemoryBytes: bulk.MinBuildPageCacheBytes + shared, PageCacheBytes: bulk.MinBuildPageCacheBytes}
+	}
 	for _, tc := range []struct {
 		name  string
 		opts  bulk.BuildOptions
-		nodes iter.Seq2[*bulk.Node, error]
+		nodes iter.Seq2[*bulk.Node, error] // nil: a stream that must not be read
 	}{
-		{"page-cache-below-minimum", bulk.BuildOptions{MemoryBytes: 64 * mib, PageCacheBytes: bulk.MinBuildPageCacheBytes - pagefile.PageSize}, nodesOf(3, "A")},
-		{"page-cache-takes-everything", bulk.BuildOptions{MemoryBytes: 16 * mib, PageCacheBytes: 16 * mib}, nodesOf(3, "A")},
-		{"default-memory-below-cache", bulk.BuildOptions{PageCacheBytes: bulk.DefaultBuildMemoryBytes}, nodesOf(3, "A")},
-		{"sort-buffers-below-minimum", bulk.BuildOptions{MemoryBytes: bulk.MinBuildPageCacheBytes + 400<<10, PageCacheBytes: bulk.MinBuildPageCacheBytes}, nodesOf(3, "A")},
-		{"sort-reservation-during-build", bulk.BuildOptions{MemoryBytes: bulk.MinBuildPageCacheBytes + 512<<10, PageCacheBytes: bulk.MinBuildPageCacheBytes}, nodesOf(3, "A")},
-		{"token-dictionary", bulk.BuildOptions{MemoryBytes: bulk.MinBuildPageCacheBytes + 2*mib, PageCacheBytes: bulk.MinBuildPageCacheBytes}, longLabels},
+		{"page-cache-below-minimum", bulk.BuildOptions{MemoryBytes: 64 * mib, PageCacheBytes: bulk.MinBuildPageCacheBytes - pagefile.PageSize}, nil},
+		{"page-cache-takes-everything", bulk.BuildOptions{MemoryBytes: 16 * mib, PageCacheBytes: 16 * mib}, nil},
+		{"default-memory-below-cache", bulk.BuildOptions{PageCacheBytes: bulk.DefaultBuildMemoryBytes}, nil},
+		{"sort-buffers-below-minimum", small(400 << 10), nil},
+		// NOTE 5161 regression: sort buffers that pass the share rule but do
+		// not fit beside the page cache's bookkeeping are refused before
+		// step 1 reads the input (they used to fail in step 2 or 3).
+		{"cache-bookkeeping-512KiB", small(512 << 10), nil},
+		{"cache-bookkeeping-1MiB", small(1 * mib), nil},
+		{"token-dictionary", small(2 * mib), longLabels},
 	} {
 		for _, tg := range targets {
 			t.Run(tc.name+"/"+tg.name, func(t *testing.T) {
 				t.Parallel()
 				dir := tg.prepare(t)
-				_, err := bulk.Build(t.Context(), dir, &bulk.Input{Nodes: tc.nodes}, tc.opts)
+				nodes, read := tc.nodes, false
+				if nodes == nil {
+					nodes = func(func(*bulk.Node, error) bool) { read = true }
+				}
+				_, err := bulk.Build(t.Context(), dir, &bulk.Input{Nodes: nodes}, tc.opts)
 				if !errors.Is(err, bulk.ErrBuildBudget) || !errors.Is(err, memtrack.ErrPoolExhausted) {
 					t.Fatalf("Build = %v, want an error wrapping ErrBuildBudget and memtrack.ErrPoolExhausted", err)
+				}
+				if read {
+					t.Fatalf("Build read the input before refusing the budget: %v", err)
 				}
 				tg.assertCleaned(t, dir)
 			})
