@@ -60,6 +60,8 @@ type Config struct {
 
 	// Pager and Evictor, when both set, give every scan its own
 	// pagecache.BulkRead ring; nil scans fault through the shared pool.
+	// Pager must be the pager Nodes and Rels were built over: scans read
+	// their records through rings over it (record.NodeStore.ReadVia).
 	Pager *pagecache.Pager
 	// Evictor is Pager's frame source.
 	Evictor *pagecache.Evictor

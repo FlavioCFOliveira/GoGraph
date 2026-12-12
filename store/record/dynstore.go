@@ -134,8 +134,9 @@ func (s *DynStore) isRunPage(page uint64) bool {
 // (DynRunHeaderBytes+payloadBytes+7)/8 words. It validates the page, the run
 // header (owner, kind, payload length, unit count) and the bitmap span, and
 // returns the run's unit count. A failed check returns an error wrapping
-// [ErrCorrupt].
-func (s *DynStore) readRun(ctx context.Context, ref PagePtr, owner uint64, kind OwnerKind, payloadBytes int,
+// [ErrCorrupt]. The page is faulted through ring r when r is not nil
+// ([frameIO.copyWordsVia]).
+func (s *DynStore) readRun(ctx context.Context, r *pagecache.Ring, ref PagePtr, owner uint64, kind OwnerKind, payloadBytes int,
 	head *[dynHeadWords]uint64, dst []uint64,
 ) (int, error) {
 	page, unit, ok := runLocation(ref)
@@ -152,7 +153,7 @@ func (s *DynStore) readRun(ctx context.Context, ref PagePtr, owner uint64, kind 
 	if err := s.checkRunPage(page); err != nil {
 		return 0, err
 	}
-	if err := s.io.copyWords(ctx, pagefile.FileKindProps, page, head[:], runWord(unit), dst[:n]); err != nil {
+	if err := s.io.copyWordsVia(ctx, r, pagefile.FileKindProps, page, head[:], runWord(unit), dst[:n]); err != nil {
 		return 0, err
 	}
 	_, h, err := checkRun(head, page, unit, dst[0], dst[1])

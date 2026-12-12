@@ -23,7 +23,8 @@ type RelCursor struct {
 	//nolint:containedctx // the context of the current Single or Scan, honoured by every Next and accessor
 	ctx  context.Context
 	snap mvcc.Snapshot
-	vb   record.VisBuffer
+	rb   record.RelBuffer // newest version, read through the scan's ring
+	vb   record.VisBuffer // version walk and older versions
 	rec  *record.RelRecord
 	scan idScan
 	err  error
@@ -107,9 +108,17 @@ func (c *RelCursor) fail(err error) bool {
 }
 
 // load reads the version of relationship id visible to the cursor's
-// snapshot and positions the cursor on it when it exists.
+// snapshot and positions the cursor on it when it exists. The newest version
+// is read through the scan's ring while a scan runs (nil for Single: the
+// default strategy); the version walk reads undo records and older versions
+// through the default strategy.
 func (c *RelCursor) load(id uint64) (bool, error) {
-	rec, ok, err := c.k.vis.Rel(c.ctx, id, c.snap, &c.vb)
+	cur, err := c.k.rels.ReadVia(c.ctx, c.scan.ring, id, &c.rb)
+	if err != nil {
+		c.rec = nil
+		return false, err
+	}
+	rec, ok, err := c.k.vis.RelVersion(c.ctx, cur, c.snap, &c.vb)
 	if err != nil || !ok {
 		c.rec = nil
 		return false, err

@@ -158,6 +158,23 @@ func slotWord(slot int) int { return NodeSlotOffset(slot) / 8 }
 // wrapping [ErrCorrupt] for a slot or run that fails a decoder check while
 // the slot is unchanged, ctx's error, and the page cache's errors.
 func (s *NodeStore) Read(ctx context.Context, id uint64, buf *NodeBuffer) (*NodeRecord, error) {
+	return s.ReadVia(ctx, nil, id, buf)
+}
+
+// ReadVia is [NodeStore.Read] with every page fault — the node page and the
+// page of a body's dynamic run — taken through ring r
+// ([pagecache.Ring.Fault]) when r is not nil, else through the pager's
+// default strategy as Read does. It is the read of a large sequential
+// operation (a scan, task 3403): a page the operation brings in fills a frame
+// the ring recycles, and the many slot reads of one page raise its frame's
+// usage to 1 at most, so the scan does not make its pages look hot to CLOCK
+// eviction. The read itself is unchanged: the same optimistic copies,
+// validation, retries and errors as Read, plus [pagecache.ErrClosed] for a
+// closed ring.
+//
+// r must be a ring over the [pagecache.Pager] the store was built with, and
+// is used only by the goroutine that owns it ([pagecache.Ring]).
+func (s *NodeStore) ReadVia(ctx context.Context, r *pagecache.Ring, id uint64, buf *NodeBuffer) (*NodeRecord, error) {
 	page, slot, ok := NodeLocation(id)
 	if !ok {
 		return nil, fmt.Errorf("%w: node id %d above %d", ErrInvalidNode, id, uint64(MaxNodeID))
@@ -167,7 +184,7 @@ func (s *NodeStore) Read(ctx context.Context, id uint64, buf *NodeBuffer) (*Node
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if err := s.io.copyWords(ctx, pagefile.FileKindNodes, page, nil, slotWord(slot), rec.words[:]); err != nil {
+		if err := s.io.copyWordsVia(ctx, r, pagefile.FileKindNodes, page, nil, slotWord(slot), rec.words[:]); err != nil {
 			return nil, err
 		}
 		sl, err := DecodeNodeSlot(&rec.words)
@@ -183,11 +200,11 @@ func (s *NodeStore) Read(ctx context.Context, id uint64, buf *NodeBuffer) (*Node
 			rec.Body = wordsToBytes(buf.body[:0], rec.words[nodeBodyWord:], n)
 			return rec, nil
 		}
-		units, rerr := s.dyn.readRun(ctx, sl.DynRef, id, OwnerNode, n, &buf.head, buf.run[:])
+		units, rerr := s.dyn.readRun(ctx, r, sl.DynRef, id, OwnerNode, n, &buf.head, buf.run[:])
 		if rerr != nil && !errors.Is(rerr, ErrCorrupt) && !errors.Is(rerr, pagefile.ErrCorrupt) {
 			return nil, rerr
 		}
-		if err := s.io.copyWords(ctx, pagefile.FileKindNodes, page, nil, slotWord(slot), buf.check[:]); err != nil {
+		if err := s.io.copyWordsVia(ctx, r, pagefile.FileKindNodes, page, nil, slotWord(slot), buf.check[:]); err != nil {
 			return nil, err
 		}
 		if buf.check != rec.words {
@@ -213,7 +230,7 @@ func (s *NodeStore) VersionBody(ctx context.Context, id uint64, img *NodeImage, 
 		return img.Body, nil
 	}
 	n := int(img.Slot.Desc.BodyBytes)
-	if _, err := s.dyn.readRun(ctx, img.Slot.DynRef, id, OwnerNode, n, &buf.head, buf.run[:]); err != nil {
+	if _, err := s.dyn.readRun(ctx, nil, img.Slot.DynRef, id, OwnerNode, n, &buf.head, buf.run[:]); err != nil {
 		return nil, err
 	}
 	return wordsToBytes(buf.body[:0], buf.run[DynRunHeaderBytes/8:], n), nil

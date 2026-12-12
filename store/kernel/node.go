@@ -28,7 +28,8 @@ type NodeCursor struct {
 	//nolint:containedctx // the context of the current Single or Scan, honoured by every Next and accessor
 	ctx   context.Context
 	snap  mvcc.Snapshot
-	vb    record.VisBuffer
+	nb    record.NodeBuffer // newest version, read through the scan's ring
+	vb    record.VisBuffer  // version walk and older bodies
 	body  record.NodeBody
 	scan  idScan
 	err   error
@@ -116,10 +117,17 @@ func (c *NodeCursor) fail(err error) bool {
 }
 
 // load reads the version of node id visible to the cursor's snapshot and
-// positions the cursor on it when it exists.
+// positions the cursor on it when it exists. The newest version is read
+// through the scan's ring while a scan runs (nil for Single: the default
+// strategy); the version walk reads undo records and older bodies through
+// the default strategy.
 func (c *NodeCursor) load(id uint64) (bool, error) {
 	c.positioned, c.chainRead = false, false
-	view, ok, err := c.k.vis.Node(c.ctx, id, c.snap, &c.vb)
+	rec, err := c.k.nodes.ReadVia(c.ctx, c.scan.ring, id, &c.nb)
+	if err != nil {
+		return false, err
+	}
+	view, ok, err := c.k.vis.NodeVersion(c.ctx, rec, c.snap, &c.vb)
 	if err != nil || !ok {
 		return false, err
 	}

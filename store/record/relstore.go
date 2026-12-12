@@ -185,6 +185,23 @@ type RelBuffer struct {
 // [ErrCorrupt] for a slot or run that fails a decoder check while the slot is
 // unchanged, ctx's error, and the page cache's errors.
 func (s *RelStore) Read(ctx context.Context, id uint64, buf *RelBuffer) (*RelRecord, error) {
+	return s.ReadVia(ctx, nil, id, buf)
+}
+
+// ReadVia is [RelStore.Read] with every page fault — the relationship page
+// and the page of a body's dynamic run — taken through ring r
+// ([pagecache.Ring.Fault]) when r is not nil, else through the pager's
+// default strategy as Read does. It is the read of a large sequential
+// operation (a scan, task 3403): a page the operation brings in fills a frame
+// the ring recycles, and the many slot reads of one page raise its frame's
+// usage to 1 at most, so the scan does not make its pages look hot to CLOCK
+// eviction. The read itself is unchanged: the same optimistic copies,
+// validation, retries and errors as Read, plus [pagecache.ErrClosed] for a
+// closed ring.
+//
+// r must be a ring over the [pagecache.Pager] the store was built with, and
+// is used only by the goroutine that owns it ([pagecache.Ring]).
+func (s *RelStore) ReadVia(ctx context.Context, r *pagecache.Ring, id uint64, buf *RelBuffer) (*RelRecord, error) {
 	page, slot, ok := RelLocation(id)
 	if !ok {
 		return nil, fmt.Errorf("%w: relationship id %d above %d", ErrInvalidRel, id, uint64(MaxRelID))
@@ -194,7 +211,7 @@ func (s *RelStore) Read(ctx context.Context, id uint64, buf *RelBuffer) (*RelRec
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if err := s.io.copyWords(ctx, pagefile.FileKindRels, page, nil, relSlotWord(slot), rec.words[:]); err != nil {
+		if err := s.io.copyWordsVia(ctx, r, pagefile.FileKindRels, page, nil, relSlotWord(slot), rec.words[:]); err != nil {
 			return nil, err
 		}
 		sl, err := DecodeRelSlot(&rec.words, s.weight)
@@ -209,11 +226,11 @@ func (s *RelStore) Read(ctx context.Context, id uint64, buf *RelBuffer) (*RelRec
 			rec.Weight, rec.Props, rec.PropsChain, err = relSplit(&rec.Slot, nil, s.weight)
 			return rec, err
 		}
-		body, units, rerr := s.readBody(ctx, sl.DynRef, id, buf)
+		body, units, rerr := s.readBody(ctx, r, sl.DynRef, id, buf)
 		if rerr != nil && !errors.Is(rerr, ErrCorrupt) && !errors.Is(rerr, pagefile.ErrCorrupt) {
 			return nil, rerr
 		}
-		if err := s.io.copyWords(ctx, pagefile.FileKindRels, page, nil, relSlotWord(slot), buf.check[:]); err != nil {
+		if err := s.io.copyWordsVia(ctx, r, pagefile.FileKindRels, page, nil, relSlotWord(slot), buf.check[:]); err != nil {
 			return nil, err
 		}
 		if buf.check != rec.words {
@@ -231,8 +248,8 @@ func (s *RelStore) Read(ctx context.Context, id uint64, buf *RelBuffer) (*RelRec
 // readBody copies the body run ref of relationship id into buf and returns the
 // body bytes and the run's unit count. The run's payload length is read from
 // its header first (the slot does not record it), then the run is copied and
-// validated as one image.
-func (s *RelStore) readBody(ctx context.Context, ref PagePtr, id uint64, buf *RelBuffer) ([]byte, int, error) {
+// validated as one image. Both copies fault through ring r when r is not nil.
+func (s *RelStore) readBody(ctx context.Context, r *pagecache.Ring, ref PagePtr, id uint64, buf *RelBuffer) ([]byte, int, error) {
 	page, unit, ok := runLocation(ref)
 	if !ok {
 		return nil, 0, corrupt("run reference malformed")
@@ -241,7 +258,7 @@ func (s *RelStore) readBody(ctx context.Context, ref PagePtr, id uint64, buf *Re
 		return nil, 0, err
 	}
 	var rw [2]uint64
-	if err := s.dyn.io.copyWords(ctx, pagefile.FileKindProps, page, buf.head[:], runWord(unit), rw[:]); err != nil {
+	if err := s.dyn.io.copyWordsVia(ctx, r, pagefile.FileKindProps, page, buf.head[:], runWord(unit), rw[:]); err != nil {
 		return nil, 0, err
 	}
 	_, h, err := checkRun(&buf.head, page, unit, rw[0], rw[1])
@@ -251,7 +268,7 @@ func (s *RelStore) readBody(ctx context.Context, ref PagePtr, id uint64, buf *Re
 	if h.owner != id || h.kind != OwnerRel {
 		return nil, 0, dynCorrupt(page, "run does not belong to the record that references it")
 	}
-	units, err := s.dyn.readRun(ctx, ref, id, OwnerRel, h.payload, &buf.head, buf.run[:])
+	units, err := s.dyn.readRun(ctx, r, ref, id, OwnerRel, h.payload, &buf.head, buf.run[:])
 	if err != nil {
 		return nil, 0, err
 	}
@@ -276,7 +293,7 @@ func (s *RelStore) ReadVersion(ctx context.Context, id uint64, prev Header, img 
 	}
 	var body []byte
 	if prev.Flags&FlagHasDyn != 0 {
-		if body, rec.RunUnits, err = s.readBody(ctx, im.Slot.DynRef, id, buf); err != nil {
+		if body, rec.RunUnits, err = s.readBody(ctx, nil, im.Slot.DynRef, id, buf); err != nil {
 			return nil, err
 		}
 	}

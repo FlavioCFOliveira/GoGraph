@@ -11,10 +11,12 @@ import (
 // idScan walks the ids [next, end) of one id-addressed record file (nodes.bin
 // or rels.bin) in ascending order, page by page (§5.3 places id/slotsPerPage
 // on page 2 + id/slotsPerPage). At every new page it checks the scan's
-// context, faults the page through the scan's BulkRead ring and, half a ring
-// ahead, hints the prefetcher (tasks 3403, 3404), so that the record read
-// that follows hits a resident page without the scan claiming frames of the
-// shared CLOCK pool.
+// context and, half a ring ahead, hints the prefetcher (tasks 3403, 3404).
+// The cursor reads each record through the scan's BulkRead ring
+// (record.NodeStore.ReadVia, record.RelStore.ReadVia): the first read of a
+// page faults it into a frame the ring recycles, and the slot reads that
+// follow raise the frame's usage to 1 at most, so a scan neither claims
+// frames of the shared CLOCK pool nor makes its pages look hot.
 //
 // An idScan is owned by its cursor's goroutine; it is not safe for concurrent
 // use. The zero value is an ended scan.
@@ -78,7 +80,7 @@ func (s *idScan) start(k *Kernel, kind pagefile.FileKind, from, to, hw uint64) e
 }
 
 // step returns the next id of the scan and true, or false at its end. It
-// returns ctx's error, checked once per page, and the ring's fault errors.
+// returns ctx's error, checked once per page.
 func (s *idScan) step(ctx context.Context) (uint64, bool, error) {
 	if s.next >= s.end {
 		s.stop()
@@ -104,14 +106,10 @@ func (s *idScan) step(ctx context.Context) (uint64, bool, error) {
 	}
 	if page >= s.prefetchAt && page < s.lastPage {
 		ahead := min(uint64(max(1, s.ring.Len()/2)), s.lastPage-page)
-		// A dropped hint only costs the read-ahead; the fault below still
-		// makes the page resident.
+		// A dropped hint only costs the read-ahead; the record read through
+		// the ring still makes the page resident.
 		s.ring.Prefetch(s.kind, page+1, ahead)
 		s.prefetchAt = page + max(1, ahead/2)
-	}
-	if _, err := s.ring.Fault(ctx, s.kind, page); err != nil {
-		s.stop()
-		return 0, false, err
 	}
 	return id, true, nil
 }

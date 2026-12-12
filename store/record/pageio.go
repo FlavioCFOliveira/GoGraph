@@ -27,9 +27,17 @@ type frameIO struct {
 // under the shared latch. first+len(dst) must not exceed the page; the caller
 // checks it against validated values before calling (§1.4 rule 2).
 func (io *frameIO) copyWords(ctx context.Context, k pagefile.FileKind, page uint64, head []uint64, first int, dst []uint64) error {
+	return io.copyWordsVia(ctx, nil, k, page, head, first, dst)
+}
+
+// copyWordsVia is copyWords with every fault taken through ring r when r is
+// not nil ([pagecache.Ring.Fault]: a miss fills a frame the ring recycles, a
+// hit raises the frame's usage to 1 at most), else through the pager's
+// default strategy. r must be a ring over io.pager.
+func (io *frameIO) copyWordsVia(ctx context.Context, r *pagecache.Ring, k pagefile.FileKind, page uint64, head []uint64, first int, dst []uint64) error {
 	b := pagecache.MakeBinding(uint8(k), page)
 	for attempt := 0; ; attempt++ {
-		f, err := io.pager.Fault(ctx, k, page)
+		f, err := io.fault(ctx, r, k, page)
 		if err != nil {
 			return err
 		}
@@ -58,6 +66,15 @@ func (io *frameIO) copyWords(ctx context.Context, k pagefile.FileKind, page uint
 		}
 		attempt = -1 // rebound: fault again, optimistically first
 	}
+}
+
+// fault makes page of file k resident through ring r, or through the pager's
+// default strategy when r is nil, and returns its frame.
+func (io *frameIO) fault(ctx context.Context, r *pagecache.Ring, k pagefile.FileKind, page uint64) (uint32, error) {
+	if r != nil {
+		return r.Fault(ctx, k, page)
+	}
+	return io.pager.Fault(ctx, k, page)
 }
 
 // latchX makes page of file k resident and returns its frame with the
