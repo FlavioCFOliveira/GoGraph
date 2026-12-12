@@ -435,6 +435,7 @@ func (t *FrameTable) ExclusiveAcquireBound(ctx context.Context, f uint32, b Bind
 // gives up (false, nil) once f stops holding want.
 func (t *FrameTable) exclusiveAcquire(ctx context.Context, f uint32, want Binding) (bool, error) {
 	w := &t.state[f]
+	parked := false
 	for spins := 0; ; spins++ {
 		s := w.Load()
 		if !exclusiveBlocked(s) {
@@ -445,6 +446,12 @@ func (t *FrameTable) exclusiveAcquire(ctx context.Context, f uint32, want Bindin
 		}
 		if want != anyBinding {
 			if !t.Holds(f, want) {
+				if parked {
+					// An earlier park set X_PENDING; a waiter that gives up
+					// withdraws it, or shared acquirers of the frame's next
+					// page would wait for a writer that never comes.
+					t.dropPending(f)
+				}
 				return false, nil
 			}
 			if tryOnly(ctx) {
@@ -463,8 +470,18 @@ func (t *FrameTable) exclusiveAcquire(ctx context.Context, f uint32, want Bindin
 			}
 			return false, err
 		}
+		parked = true
 		spins = 0
 	}
+}
+
+// dropPending withdraws an exclusive waiter of frame f that gave up after a
+// park: X_PENDING is cleared unless another exclusive waiter of f is parked.
+func (t *FrameTable) dropPending(f uint32) {
+	sh := &t.waits.shards[f&(waitShards-1)]
+	sh.mu.Lock()
+	t.dropPendingLocked(sh, f)
+	sh.mu.Unlock()
 }
 
 // ExclusiveRelease releases the exclusive latch of frame f and bumps its

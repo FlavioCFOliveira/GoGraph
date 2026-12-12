@@ -768,7 +768,17 @@ func (e *Evictor) pass(ctx context.Context) {
 		}
 	}
 	e.stats.evictions.Add(freed)
-	e.stalled.Store(freed == 0 && e.inflight.Load() <= 0 && e.free.len() == 0)
+	inflight := e.inflight.Load()
+	e.stalled.Store(freed == 0 && inflight <= 0 && e.free.len() == 0)
+	if freed == 0 && inflight > 0 {
+		// Nothing to report yet: the write-backs in flight signal as they
+		// complete. A signal now would only spend one of a waiter's bounded
+		// rounds (maxWaitRounds), and a crowd of such empty passes would end
+		// a fault with ErrCacheExhausted while its frames are being written
+		// back. A waiter registered before this pass also receives every
+		// completion signal, so it cannot miss the progress.
+		return
+	}
 	e.signalProgress()
 }
 

@@ -336,6 +336,10 @@ func (p *Pager) prefetch(r *Ring, k pagefile.FileKind, page uint64) prefetchResu
 		}
 		return prefetchNoFrame
 	}
+	// FILLING before the page-table entry is visible, as in fault: a
+	// concurrent faulter that finds the entry waits for this read
+	// ([FrameTable.Holds]) instead of spinning on a FREE frame.
+	p.frames.SetFrameState(f, FrameFilling)
 	_, installed, err := p.pages.Bind(fileIdx, page, f)
 	if err != nil || !installed {
 		p.drop(f, r, slot)
@@ -344,7 +348,6 @@ func (p *Pager) prefetch(r *Ring, k pagefile.FileKind, page uint64) prefetchResu
 		}
 		return prefetchResident
 	}
-	p.frames.SetFrameState(f, FrameFilling)
 	if err := p.fillSlot(ioSlot, f, file, k, page); err != nil {
 		p.pages.Unbind(fileIdx, page, f)
 		p.drop(f, r, slot)
