@@ -54,6 +54,12 @@ type Options struct {
 	// filesystem (or its no-sync form when NoSync is set). Read when the data
 	// files are opened.
 	FS pagefile.FS
+	// WALFS is the filesystem of the write-ahead log (control file and
+	// segments); nil selects the operating-system filesystem (or its no-sync
+	// form when NoSync is set). When set it is used as given, NoSync or not,
+	// and the control-file probe and the recovery scan read through it.
+	// Read by [Assemble].
+	WALFS WALFS
 	// NoSync elides every fsync of the data files and the WAL. It is the
 	// in-memory mode (D3a) and is valid only for a store whose directory is
 	// deleted at Close: a crash loses everything in it.

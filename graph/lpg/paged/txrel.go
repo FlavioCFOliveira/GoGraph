@@ -273,7 +273,7 @@ func (t *Tx[N, W]) writeRelProps(ctx context.Context, id uint64, key uint32, v l
 	want := rec.Slot.Header
 	plan := func(cur *record.RelRecord, next *record.RelUpdate) error {
 		h := cur.Slot.Header
-		if !cur.InUse() || h.UndoPtr != want.UndoPtr || h.CID != want.CID || h.Flags != want.Flags || h.Epoch != want.Epoch {
+		if !cur.InUse() || !sameHeadVersion(h, want) {
 			if err := t.claims.Rel(mvcc.StoreAdjacency, cur); err != nil {
 				return err
 			}

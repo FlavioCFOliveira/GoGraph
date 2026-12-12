@@ -175,23 +175,63 @@ func (s simWALFS) MkdirAll(dir string) error { return s.disk.MkdirAll(dir, 0) }
 // [pagefile.IOMode] is validated and then treated as buffered: the simulated
 // disk has no OS page cache to bypass.
 //
+// A SimPageFS belongs to one process incarnation: the one current when
+// [SimDisk.PageFS] built it. After a crash of either kind every operation
+// through it — and through every file it opened — fails with
+// [ErrCrashedDisk], so a store abandoned by a crash can be closed (its
+// goroutines stopped) without any of its I/O reaching the image the crash
+// left. A reopen takes a new SimPageFS.
+//
 // Concurrency: safe for concurrent use; every operation serialises on the
 // disk's own lock.
 //
 //nolint:revive // "Sim" prefix is intentional (see SimDisk).
-type SimPageFS struct{ disk *SimDisk }
+type SimPageFS struct {
+	disk *SimDisk
+	gen  uint64
+}
 
 var _ pagefile.FS = SimPageFS{}
 
-// PageFS returns the store/pagefile seam over d.
-func (d *SimDisk) PageFS() SimPageFS { return SimPageFS{disk: d} }
+// PageFS returns the store/pagefile seam over d, bound to the current process
+// incarnation (see [SimPageFS]).
+func (d *SimDisk) PageFS() SimPageFS {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return SimPageFS{disk: d, gen: d.crashGen}
+}
+
+// live runs op while no crash can intervene, or returns [ErrCrashedDisk]
+// when the incarnation s belongs to has crashed.
+func (s SimPageFS) live(op func() error) error {
+	return s.disk.inIncarnation(s.gen, op)
+}
+
+// inIncarnation runs op holding the incarnation lock shared, after checking
+// that no crash happened since crash generation gen; otherwise it returns
+// [ErrCrashedDisk] and runs nothing.
+func (d *SimDisk) inIncarnation(gen uint64, op func() error) error {
+	d.incarnation.RLock()
+	defer d.incarnation.RUnlock()
+	d.mu.Lock()
+	cur := d.crashGen
+	d.mu.Unlock()
+	if cur != gen {
+		return ErrCrashedDisk
+	}
+	return op()
+}
 
 // OpenFile opens path on the simulated disk with flag; mode must be valid.
 func (s SimPageFS) OpenFile(path string, flag int, mode pagefile.IOMode) (pagefile.File, error) {
 	if !mode.Valid() {
 		return nil, fmt.Errorf("sim: open %q: invalid I/O mode %d", path, uint8(mode))
 	}
-	h, err := s.disk.OpenFile(path, flag)
+	var h *SimFileHandle
+	err := s.live(func() (err error) {
+		h, err = s.disk.OpenFile(path, flag)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -199,17 +239,27 @@ func (s SimPageFS) OpenFile(path string, flag int, mode pagefile.IOMode) (pagefi
 }
 
 // Remove deletes path.
-func (s SimPageFS) Remove(path string) error { return s.disk.Remove(path) }
+func (s SimPageFS) Remove(path string) error {
+	return s.live(func() error { return s.disk.Remove(path) })
+}
 
 // Rename moves oldPath onto newPath; the new name is durable only after a
 // SyncDir of its parent.
-func (s SimPageFS) Rename(oldPath, newPath string) error { return s.disk.Rename(oldPath, newPath) }
+func (s SimPageFS) Rename(oldPath, newPath string) error {
+	return s.live(func() error { return s.disk.Rename(oldPath, newPath) })
+}
 
-// SyncDir makes the entries of dir durable ([SimDisk.DirSync]).
-func (s SimPageFS) SyncDir(dir string) error { return s.disk.DirSync(dir) }
+// SyncDir makes the entries of dir durable ([SimDisk.DirSync]). A directory
+// fsync gate armed on dir must be released before a crash: the crash waits
+// for the gated call to return.
+func (s SimPageFS) SyncDir(dir string) error {
+	return s.live(func() error { return s.disk.DirSync(dir) })
+}
 
 // MkdirAll creates dir and any missing parent.
-func (s SimPageFS) MkdirAll(dir string) error { return s.disk.MkdirAll(dir, 0) }
+func (s SimPageFS) MkdirAll(dir string) error {
+	return s.live(func() error { return s.disk.MkdirAll(dir, 0) })
+}
 
 // SimPageFile is a data file opened by [SimPageFS]. It implements
 // [pagefile.File] over a [SimFileHandle], whose I/O is sequential: ReadAt and

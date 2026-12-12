@@ -36,6 +36,11 @@ var (
 	ErrInvalidOptions = errors.New("paged: invalid options")
 	// ErrClosed reports an operation on a store after Close began.
 	ErrClosed = errors.New("paged: store closed")
+	// ErrTransactionsRemain reports a Close whose ctx ended while a reader
+	// or a write transaction was still registered (§15.8 step 2); the error
+	// also wraps ctx's error. Close then releases the store anyway, and the
+	// transactions left open fail on their next use.
+	ErrTransactionsRemain = errors.New("paged: close while transactions remain")
 	// ErrNotCommitted reports a directory without the WAL control file of a
 	// paged store (version 3): a creation that never reached its commit
 	// point (storage format §3.2, §3.3), or no paged store at all. Assemble
@@ -133,6 +138,9 @@ type Components struct {
 	router *record.RollbackRouter
 	// tempDir is the in-memory mode's directory, deleted by Close.
 	tempDir string
+	// walLog is the read view of [Options.WALFS]; nil reads the WAL from the
+	// operating-system filesystem.
+	walLog wal.LogFS
 	// populating lists the ids of the definitions [Components.Start] loaded
 	// POPULATING — an index build or a constraint validation a crash
 	// interrupted — in schema order, for [New] to resume (task 3458). Set
@@ -283,7 +291,17 @@ func (c *Components) assemble(ctx context.Context, o *Options) error {
 // openWAL checks the control file, charges the WAL buffer to the budget and
 // opens the paged WAL writer.
 func (c *Components) openWAL(o *Options) error {
-	ctl, ok, err := wal.ReadControl(c.WALPath)
+	var (
+		ctl wal.Control
+		ok  bool
+		err error
+	)
+	if o.WALFS != nil {
+		c.walLog = walLogFS{fsys: o.WALFS}
+		ctl, ok, err = wal.ReadControlFS(c.walLog, c.WALPath)
+	} else {
+		ctl, ok, err = wal.ReadControl(c.WALPath)
+	}
 	switch {
 	case err != nil:
 		return fmt.Errorf("paged: read WAL control file: %w", err)
@@ -305,9 +323,12 @@ func (c *Components) openWAL(o *Options) error {
 		FrameVersion: wal.PagedVersion, StoreID: ctl.StoreID, RefuseUncleanTail: true,
 		BufferBytes: bufBytes, SyncLatency: o.SyncLatency,
 	}
-	if o.NoSync {
+	switch {
+	case o.WALFS != nil:
+		c.WAL, err = wal.OpenFSWithOptions(o.WALFS, c.WALPath, walOpts)
+	case o.NoSync:
 		c.WAL, err = wal.OpenFSWithOptions(noSyncWALFS{}, c.WALPath, walOpts)
-	} else {
+	default:
 		c.WAL, err = wal.OpenWithOptions(c.WALPath, walOpts)
 	}
 	if err != nil {
@@ -397,7 +418,7 @@ func (c *Components) recover(ctx context.Context) error {
 		return err
 	}
 	out, err := recovery.RecoverPaged(ctx, &recovery.PagedConfig{
-		WALPath: c.WALPath, Pager: c.Pager, Frames: c.Frames, Arena: c.Arena,
+		WALPath: c.WALPath, LogFS: c.walLog, Pager: c.Pager, Frames: c.Frames, Arena: c.Arena,
 		Status: c.Status, Clock: c.Clock, ATT: c.ATT, Rollback: c.Rollback, Counts: c.Counts,
 		Directory: c.Directory, Reclaimer: c.Reclaimer, Acct: racct,
 		BeforeReclaim: c.recoverStats, Allocators: c.Allocs[:],
@@ -1044,7 +1065,7 @@ func (c *Components) awaitQuiescent(ctx context.Context) error {
 	for c.Horizon.Active() != 0 || c.Horizon.Unregistered() != 0 {
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("paged: close while transactions remain: %w", ctx.Err())
+			return fmt.Errorf("%w: %w", ErrTransactionsRemain, ctx.Err())
 		case <-t.C:
 		}
 	}

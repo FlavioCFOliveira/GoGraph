@@ -443,6 +443,17 @@ type SimDisk struct {
 	// the difference between an oracle that can fail and one that cannot.
 	lastCrashKind           CrashKind
 	lastCrashDiscardedBytes int64
+	// lastCrashTornSectors is the number of sectors the most recent crash
+	// kept from written-but-unsynced bytes ([SimDisk.CrashHostTorn]); zero
+	// after any other crash. Mutated only under d.mu.
+	lastCrashTornSectors int64
+	// incarnation orders a crash against the path operations of a
+	// process-bound filesystem view ([SimDisk.PageFS], the paged WAL view):
+	// such an operation holds it shared while it checks that its process is
+	// alive (crashGen unchanged) and runs, and a crash holds it exclusively,
+	// so a dead process can never create, rename, remove or fsync a name on
+	// the image the crash left. It is always taken before d.mu.
+	incarnation sync.RWMutex
 }
 
 // CrashKind identifies which crash primitive a [SimDisk] last ran. It is the
@@ -2784,10 +2795,13 @@ func (d *SimDisk) Crash() { d.CrashHost() }
 // stable storage, so a LATER [SimDisk.CrashHost] can still lose them. It must be
 // driven from the single simulation goroutine.
 func (d *SimDisk) CrashProcess() {
+	d.incarnation.Lock()
+	defer d.incarnation.Unlock()
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.lastCrashKind = CrashKindProcess
 	d.lastCrashDiscardedBytes = 0
+	d.lastCrashTornSectors = 0
 	// Every file descriptor the dead process held is gone with it (rmp #2544).
 	d.crashGen++
 	// The undo log is untouched, but the shape observables still report what this
@@ -2880,9 +2894,18 @@ func (d *SimDisk) CrashProcess() {
 // generation stamp on the in-flight fsync (see [SimDisk.completeSync]) is what
 // stops the parked call from re-hardening bytes this crash has just discarded.
 func (d *SimDisk) CrashHost() {
+	d.incarnation.Lock()
+	defer d.incarnation.Unlock()
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.crashHostLocked()
+}
+
+// crashHostLocked is the body of [SimDisk.CrashHost]; the caller holds
+// d.incarnation exclusively and d.mu.
+func (d *SimDisk) crashHostLocked() {
 	d.lastCrashKind = CrashKindHost
+	d.lastCrashTornSectors = 0
 	// Invalidate every fsync currently in flight before anything else: the power
 	// went out with the write-back incomplete.
 	d.hostCrashGen++

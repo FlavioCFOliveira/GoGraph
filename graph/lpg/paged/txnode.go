@@ -197,12 +197,41 @@ func (t *Tx[N, W]) writeNode(ctx context.Context, id uint64, store string, e *no
 	return true, nil
 }
 
-// sameNodeVersion reports whether two slots hold the same record version: a
-// stamp hint (txid → commit timestamp) leaves the version unchanged.
-func sameNodeVersion(a, b record.NodeSlot) bool {
-	ha, hb := a.Header, b.Header
-	return ha.UndoPtr == hb.UndoPtr && ha.CID == hb.CID && ha.Flags == hb.Flags &&
-		ha.Epoch == hb.Epoch && a.Desc == b.Desc && a.DynRef == b.DynRef
+// sameNodeVersion reports whether the slot cur holds the record version read
+// as want ([sameHeadVersion]) with the same body descriptor and dynamic
+// reference.
+func sameNodeVersion(cur, want record.NodeSlot) bool {
+	return sameHeadVersion(cur.Header, want.Header) && cur.Desc == want.Desc && cur.DynRef == want.DynRef
+}
+
+// sameHeadVersion reports whether the record header cur, latched for a
+// write, belongs to the version whose header want was read and ruled on by
+// the writer's claim (record.Claims): same CID, flags and epoch, and either
+// the same undo pointer — undo positions are unique while their page is
+// live — or want's undo pointer cut to zero by purge, with want's stamp kept
+// or hinted (a txid rewritten to its commit timestamp or FrozenTS, §7.4).
+//
+// The claim passed only if want is the writer's own version or a committed
+// version its snapshot sees, and the writer holds the purge horizon at or
+// below its snapshot. So a head with a zero undo pointer where want had one
+// can only be want cut by purge's overwrite (record.SlotPurger, format
+// §15.6), which creates no version: a version written after the read commits
+// above the snapshot and cannot be purged yet, and a rollback restores only
+// under an uncommitted version. Without this case a write that raced purge
+// was refused with a spurious serialization conflict against a version its
+// snapshot sees (task 3475 FINDING 5180). The status table cannot decide the
+// stamp: purge may forget want's txid before the writer latches.
+func sameHeadVersion(cur, want record.Header) bool {
+	if cur.CID != want.CID || cur.Flags != want.Flags || cur.Epoch != want.Epoch {
+		return false
+	}
+	if cur.UndoPtr == want.UndoPtr {
+		return true
+	}
+	if cur.UndoPtr != 0 {
+		return false
+	}
+	return cur.Stamp == want.Stamp || (want.Stamp >= mvcc.TxIDBase && cur.Stamp < mvcc.TxIDBase)
 }
 
 // nodeLabels appends the labels of body to dst, reading a label chain.

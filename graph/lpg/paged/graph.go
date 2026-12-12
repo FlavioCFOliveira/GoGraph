@@ -249,7 +249,13 @@ func (g *Graph[N, W]) WriteCounts() mvcc.WriteCounts { return g.counters.Load() 
 func (g *Graph[N, W]) SharedMemoryBudget() *memtrack.Budget { return g.c.Budget }
 
 // Close closes the store (format §15.8) and the lpg skeleton's vacuum; it is
-// [lpg.Graph.CloseCtx]'s backend half and is idempotent.
+// [lpg.Graph.CloseCtx]'s backend half and is idempotent. It first waits for
+// every reader and write transaction to end, bounded by ctx: a ctx without a
+// deadline waits for an explicit transaction the caller never ends. When ctx
+// ends first, Close still releases the store and returns an error wrapping
+// [ErrTransactionsRemain] and ctx's error (with any later step's error); the
+// transactions left open fail on their next use, and a repeated Close returns
+// the same error.
 func (g *Graph[N, W]) Close(ctx context.Context) error {
 	g.closeOnce.Do(func() {
 		g.stopResume()
@@ -425,10 +431,10 @@ func (g *Graph[N, W]) HasEdge(ctx context.Context, src, dst N) (ok bool, err err
 }
 
 // AddNode implements graph.GraphV2: it creates the node keyed n when no node
-// has that key, as one bounded write transaction.
+// has that key, as one implicit single write ([Graph.implicitWrite]).
 func (g *Graph[N, W]) AddNode(n N) error {
 	ctx := context.Background()
-	return g.Update(ctx, func(tx *Tx[N, W]) error {
+	return g.implicitWrite(ctx, func(tx *Tx[N, W]) error {
 		_, _, err := tx.MergeNode(ctx, n)
 		return err
 	})
@@ -436,10 +442,11 @@ func (g *Graph[N, W]) AddNode(n N) error {
 
 // AddEdge implements graph.GraphV2: it creates both endpoints when missing
 // and a relationship of [DefaultRelType] from src to dst with weight w, as
-// one bounded write transaction. Parallel relationships are allowed.
+// one implicit single write ([Graph.implicitWrite]). Parallel relationships
+// are allowed.
 func (g *Graph[N, W]) AddEdge(src, dst N, w W) error {
 	ctx := context.Background()
-	return g.Update(ctx, func(tx *Tx[N, W]) error {
+	return g.implicitWrite(ctx, func(tx *Tx[N, W]) error {
 		s, _, err := tx.MergeNode(ctx, src)
 		if err != nil {
 			return err
@@ -454,11 +461,11 @@ func (g *Graph[N, W]) AddEdge(src, dst N, w W) error {
 }
 
 // RemoveEdge implements graph.GraphV2: it deletes one relationship from src
-// to dst — the first in traversal order — when one exists, as one bounded
-// write transaction; it is a no-op otherwise.
+// to dst — the first in traversal order — when one exists, as one implicit
+// single write ([Graph.implicitWrite]); it is a no-op otherwise.
 func (g *Graph[N, W]) RemoveEdge(src, dst N) error {
 	ctx := context.Background()
-	return g.Update(ctx, func(tx *Tx[N, W]) error {
+	return g.implicitWrite(ctx, func(tx *Tx[N, W]) error {
 		s, ok, err := tx.NodeID(ctx, src)
 		if err != nil || !ok {
 			return err
@@ -473,6 +480,36 @@ func (g *Graph[N, W]) RemoveEdge(src, dst N) error {
 		}
 		return tx.DeleteRel(ctx, rel)
 	})
+}
+
+// implicitWrite runs fn as [Graph.Update] does and runs it again on a fresh
+// snapshot, paced by [mvcc.WaitTable.Backoff], when Update returns a
+// serialization conflict a new attempt may cure: a version committed after
+// the attempt's snapshot (first-committer-wins: an [mvcc.Conflict] whose
+// blocker is not in flight), or a conflict the record layer reports without
+// an [mvcc.Conflict] (the dense adjacency store's in-flight checks), which
+// Update cannot wait out. It stops when fn commits or fails otherwise, when
+// ctx ends, or once [mvcc.DefaultWaitBudget] has passed since the first
+// attempt, returning the last refusal. A refusal by an explicit transaction
+// still in flight (an mvcc.Conflict Update neither waited out nor re-ran) is
+// returned at once. The graph.GraphV2 writes use it: like the old engine's
+// direct writes, a single write the caller cannot re-run itself does not
+// surface a conflict a fresh snapshot cures (sprint decision 557, task 3477
+// NOTE 5115). Explicit transactions ([Graph.Begin]) and Update are unchanged.
+func (g *Graph[N, W]) implicitWrite(ctx context.Context, fn func(tx *Tx[N, W]) error) error {
+	deadline := time.Now().Add(mvcc.DefaultWaitBudget)
+	for attempt := 0; ; attempt++ {
+		err := g.Update(ctx, fn)
+		if err == nil || !errors.Is(err, mvcc.ErrSerializationConflict) || !time.Now().Before(deadline) {
+			return err
+		}
+		if c := (*mvcc.Conflict)(nil); errors.As(err, &c) && c.ConcurrentWriter() {
+			return err
+		}
+		if berr := g.c.Waits.Backoff(ctx, attempt); berr != nil {
+			return errors.Join(err, berr)
+		}
+	}
 }
 
 // Begin starts an explicit write transaction: its snapshot is taken now and
