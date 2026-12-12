@@ -294,6 +294,65 @@ func AssertShapeEqual[N comparable, W any](t testing.TB, a, b *lpg.Graph[N, W]) 
 	})
 }
 
+// AssertViewShapeEqual fails t when the graph view v — typically a snapshot
+// of a store-backed graph such as the paged engine's (graph.GraphV2.View) —
+// does not have the same Order, Size and per-(u,v) edge multiplicities as
+// the in-memory oracle a. Edge weights are ignored, as in [AssertShapeEqual].
+// A read error of v (v.Err) is a failure. v is read at ctx; it is not closed.
+//
+// It is the bridge that lets a property test run the same workload on both
+// engines and use the in-memory graph as the oracle of a pinned snapshot.
+func AssertViewShapeEqual[N comparable, W any](ctx context.Context, t testing.TB, a *lpg.Graph[N, W], v graph.View[N, W]) {
+	t.Helper()
+	aa := a.AdjList()
+	order, err := v.Order(ctx)
+	if err != nil {
+		t.Errorf("invariants.AssertViewShapeEqual: view Order: %v", err)
+		return
+	}
+	size, err := v.Size(ctx)
+	if err != nil {
+		t.Errorf("invariants.AssertViewShapeEqual: view Size: %v", err)
+		return
+	}
+	if uint64(aa.Order()) != order || uint64(aa.Size()) != size {
+		t.Errorf("invariants.AssertViewShapeEqual: Order/Size mismatch: graph=%d/%d view=%d/%d",
+			aa.Order(), aa.Size(), order, size)
+		return
+	}
+	m := aa.Mapper()
+	m.Walk(func(id graph.NodeID, n N) bool {
+		want := map[N]int{}
+		nbs, _ := aa.LoadEntry(id)
+		for _, dstID := range nbs {
+			if dst, ok := m.Resolve(dstID); ok {
+				want[dst]++
+			}
+		}
+		got := map[N]int{}
+		for dst := range v.Neighbours(ctx, n) {
+			got[dst]++
+		}
+		if err := v.Err(); err != nil {
+			t.Errorf("invariants.AssertViewShapeEqual: neighbours of %v: %v", n, err)
+			return false
+		}
+		for dst, c := range want {
+			if got[dst] != c {
+				t.Errorf("invariants.AssertViewShapeEqual: edge (%v → %v): count in graph=%d, in view=%d", n, dst, c, got[dst])
+				return false
+			}
+		}
+		for dst, c := range got {
+			if want[dst] == 0 {
+				t.Errorf("invariants.AssertViewShapeEqual: edge (%v → %v) ×%d in the view but not in the graph", n, dst, c)
+				return false
+			}
+		}
+		return true
+	})
+}
+
 // BuildBFSDepths runs BFS from src on c and returns a map from
 // NodeID to BFS depth (number of hops). This is a convenience helper
 // for preparing the bfsDepths argument of [AssertDistanceBound].
