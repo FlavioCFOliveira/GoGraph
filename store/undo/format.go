@@ -563,6 +563,9 @@ func decodeUpdate(b []byte, r *Record) error {
 	}
 	keyOff := UpdateFixedBytes - 8
 	imgOff := keyOff + pad8(keyBytes)
+	if !zeroPadding(b[keyOff+keyBytes:imgOff]) || !zeroPadding(b[imgOff+int(imageBytes):n-8]) {
+		return corruptPtr(r.Ptr, "UPDATE padding not zero")
+	}
 	r.Key = b[keyOff : keyOff+keyBytes : keyOff+keyBytes]
 	r.Image = b[imgOff : imgOff+int(imageBytes) : imgOff+int(imageBytes)]
 	return nil
@@ -584,8 +587,23 @@ func decodeIndexInsert(b []byte, r *Record) error {
 	case keyBytes == 0 || keyBytes > MaxIndexKeyBytes || IndexInsertBytes(keyBytes) != n:
 		return corruptPtr(r.Ptr, "IDXINS key size out of range")
 	}
+	if !zeroPadding(b[24+keyBytes : n-8]) {
+		return corruptPtr(r.Ptr, "IDXINS padding not zero")
+	}
 	r.Key = b[24 : 24+keyBytes : 24+keyBytes]
 	return nil
+}
+
+// zeroPadding reports whether every byte of the padding b is zero (§1.1: all
+// padding bytes are zero), so an accepted record is exactly the bytes its
+// encoder writes.
+func zeroPadding(b []byte) bool {
+	for _, c := range b {
+		if c != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func decodeIndexBit(b []byte, r *Record) error {

@@ -542,7 +542,7 @@ func encodeRel(we pagefile.WeightEncoding, t uint32, weight, props []byte, chain
 	body := bodyBuf[:0]
 	f := pf
 	if weightInBody(we) {
-		f = RelWeightInBody
+		f |= RelWeightInBody // keeps PROPS_CHAIN (pf): a chained block may follow a body weight
 		body = binary.AppendUvarint(body, uint64(len(weight)))
 		body = append(body, weight...)
 	} else {
