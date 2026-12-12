@@ -127,11 +127,15 @@ func (s *Session[N, W]) await(ctx context.Context) error {
 	if floor == 0 {
 		return nil
 	}
-	if s.g.mvccArmed {
-		return s.g.mvccClock.AwaitVisible(ctx, floor)
-	}
+	// The backend's frontier first: a store-backed graph keeps an armed
+	// in-memory clock that its commits never advance (the paged engine
+	// publishes on its own clock), so waiting on that clock would block the
+	// session's next operation forever (rmp #3490).
 	if bf, ok := s.g.backend.(BackendFrontier); ok {
 		return bf.AwaitVisible(ctx, floor)
+	}
+	if s.g.mvccArmed {
+		return s.g.mvccClock.AwaitVisible(ctx, floor)
 	}
 	return nil
 }
