@@ -1064,6 +1064,14 @@ func (l *ukWriteLog) LogLeaf(c pagecache.PageChange) error {
 	return err
 }
 
+// HeldCredits implements [btree.CreditHolder]: a split of ID_BY_KEY or
+// KEY_BY_ID before the leaf write returns the record credits the caller took
+// to the WAL while the split takes its own, and takes them back after (sprint
+// 382 task 3436, FINDING 4652). The write and purge paths take their credits
+// after the key stripe, so none of them waits for the stripe holding credits.
+// A user-key write is never nested inside another tree's LogLeaf.
+func (l *ukWriteLog) HeldCredits() *wal.Credits { return l.credits }
+
 // writeEntry inserts (insert) or replaces the ID_BY_KEY entry u.Key with the
 // version hdr mapping to id, its undo record u prepared under the leaf latch.
 // The caller holds the key's stripe.

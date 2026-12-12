@@ -435,6 +435,12 @@ func (l *writeLog) LogLeaf(c pagecache.PageChange) error {
 	return err
 }
 
+// HeldCredits implements [btree.CreditHolder]: a split before the leaf write
+// returns the record credits of [Writer.begin] to the WAL while the split
+// takes its own, and takes them back after (sprint 382 task 3436, FINDING
+// 4652). An index write is never nested inside another tree's LogLeaf.
+func (l *writeLog) HeldCredits() *wal.Credits { return l.credits }
+
 // purgeLog builds the btree.RecordLogger of one PURGE REMOVE record of
 // transaction txid (§14.5), with credits taken by the caller.
 func (x *Indexes) purgeLog(lg *btree.RecordLogger, cr *wal.Credits, txid uint64) {
@@ -443,6 +449,7 @@ func (x *Indexes) purgeLog(lg *btree.RecordLogger, cr *wal.Credits, txid uint64)
 }
 
 var (
-	_ btree.Logger      = (*writeLog)(nil)
-	_ btree.ValueFiller = (*writeLog)(nil)
+	_ btree.Logger       = (*writeLog)(nil)
+	_ btree.ValueFiller  = (*writeLog)(nil)
+	_ btree.CreditHolder = (*writeLog)(nil)
 )

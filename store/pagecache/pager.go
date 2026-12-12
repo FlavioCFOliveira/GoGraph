@@ -569,14 +569,14 @@ func (p *Pager) zero(f uint32) {
 }
 
 // WriteBack writes dirty frame f to its data file (§15.1): it takes an I/O
-// slot, takes the frame's shared latch, and returns nil at once when the
-// frame is not BOUND or not dirty. Otherwise it copies the page into the
-// slot's buffer, releases the latch, calls [WALGate.EnsureDurable] with the
-// copy's page LSN, sets the checksum on the copy (a stable image, PostgreSQL
-// PageSetChecksumCopy, bufpage.c:1509) and writes it; it then clears DIRTY
-// only if no exclusive latch was taken since the copy
-// ([FrameTable.CleanIfUnchanged]). No latch is held across the WAL force or
-// the write.
+// slot and the frame's shared latch together ([Pager.slotAndShared]), and
+// returns nil at once when the frame is not BOUND or not dirty. Otherwise it
+// copies the page into the slot's buffer, releases the latch, calls
+// [WALGate.EnsureDurable] with the copy's page LSN, sets the checksum on the
+// copy (a stable image, PostgreSQL PageSetChecksumCopy, bufpage.c:1509) and
+// writes it; it then clears DIRTY only if no exclusive latch was taken since
+// the copy ([FrameTable.CleanIfUnchanged]). No latch is held across the WAL
+// force or the write, and no I/O slot is held while it waits for the latch.
 //
 // It honours ctx while it waits for the slot and the latch; once the copy is
 // taken it completes. ENOSPC yields an error wrapping [pagefile.ErrDiskFull]
@@ -586,14 +586,11 @@ func (p *Pager) WriteBack(ctx context.Context, f uint32) error {
 	if err := p.Err(); err != nil {
 		return err
 	}
-	slot, err := p.acquireSlot(ctx)
+	slot, err := p.slotAndShared(ctx, f)
 	if err != nil {
 		return err
 	}
 	defer p.releaseSlot(slot)
-	if err := p.frames.SharedAcquire(ctx, f); err != nil {
-		return err
-	}
 	b := p.frames.Binding(f)
 	st := p.frames.State(f)
 	if b == Unbound || st.FrameState() != FrameBound || !st.Dirty() {
@@ -627,6 +624,42 @@ func (p *Pager) WriteBack(ctx context.Context, f uint32) error {
 	p.frames.CleanIfUnchanged(f, v)
 	p.stats.pagesWritten.Add(1)
 	return nil
+}
+
+// slotAndShared returns an I/O slot with frame f's shared latch held, never
+// waiting for one of the two while it holds the other.
+//
+// The order matters (sprint 382 task 3436, I/O-slot deadlock): a page fill
+// waits for a slot while it holds its frame's exclusive latch, and its caller
+// may hold further page latches (latch coupling, §15.1). Were a write-back to
+// wait for a shared latch while holding a slot, the slots could all be held
+// by write-backs waiting on latches whose holders wait for a slot. So the
+// rule is: an I/O slot holder never waits for a page latch. Every slot holder
+// (a fill, a prefetch read, the copy of a write-back) then releases its slot
+// after I/O alone, and a waiter for a slot always progresses.
+//
+// It takes a slot (holding nothing) and try-acquires the latch; when the
+// latch is busy it gives the slot back, waits for the latch (holding no
+// slot), and try-takes a slot; when none is free it gives the latch back and
+// starts again. An uncontended call costs what slot-then-latch cost.
+func (p *Pager) slotAndShared(ctx context.Context, f uint32) (uint32, error) {
+	for {
+		slot, err := p.acquireSlot(ctx)
+		if err != nil {
+			return 0, err
+		}
+		if p.frames.SharedTryAcquire(f) {
+			return slot, nil
+		}
+		p.releaseSlot(slot)
+		if err := p.frames.SharedAcquire(ctx, f); err != nil {
+			return 0, err
+		}
+		if slot, ok := p.tryAcquireSlot(); ok {
+			return slot, nil
+		}
+		p.frames.SharedRelease(f)
+	}
 }
 
 // SyncFile fsyncs data file k (Darwin F_FULLFSYNC through os.File.Sync). The
