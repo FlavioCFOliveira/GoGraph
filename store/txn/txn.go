@@ -59,6 +59,13 @@
 //     [OpAddEdgeWeighted] for every [Tx.AddEdge] call (the weight payload
 //     is written even when the caller passes the zero value of W, so the
 //     wire shape stays unambiguous).
+//
+// # Paged store
+//
+// [NewPagedStore] builds a Store over the paged storage engine (D16a): the same
+// Begin / mutator / Commit / Rollback surface, but Commit applies the buffer
+// through one storage transaction of a [PagedBackend] and commits it there;
+// [Tx.CommitWALOnly] is refused with [ErrNotSupportedByPagedStore].
 package txn
 
 import (
@@ -586,7 +593,12 @@ type Store[N comparable, W any] struct {
 	applyWaiters map[uint64]chan struct{}
 
 	g   *lpg.Graph[N, W]
-	wal *wal.Writer // nil only when readOnly
+	wal *wal.Writer // nil when readOnly or paged
+
+	// paged is the paged storage engine the store commits through
+	// ([NewPagedStore], task 3445); nil for an in-memory store. Fixed at
+	// construction, so it is read without synchronisation.
+	paged PagedBackend[N, W]
 
 	// ids records the graph mapper's node id reservations in the WAL (WAL v2
 	// step 4, idreserve.go). nil for a store without a WAL or a graph.
@@ -1232,6 +1244,9 @@ type Tx[N comparable, W any] struct {
 	// created ids become the commit marker's id annex (WAL v2 step 3).
 	wtx         lpg.WriteTx
 	wtxAttached bool
+	// localHandles counts the edge handles minted by this transaction of a
+	// paged store ([Tx.nextEdgeHandle]).
+	localHandles uint64
 }
 
 // takeApplyTurn blocks until this transaction's minted sequence is next in the
@@ -1368,11 +1383,11 @@ func (t *Tx[N, W]) AddEdge(src, dst N, w W) error {
 		if !isZero(w) {
 			return ErrNoWeightCodec
 		}
-		handle := t.store.g.NextEdgeHandle()
+		handle := t.nextEdgeHandle()
 		t.ops = append(t.ops, Op[N, W]{Kind: OpAddEdgeH, Src: src, Dst: dst, Handle: handle})
 		return nil
 	}
-	handle := t.store.g.NextEdgeHandle()
+	handle := t.nextEdgeHandle()
 	t.ops = append(t.ops, Op[N, W]{Kind: OpAddEdgeH, Src: src, Dst: dst, Weight: w, Handle: handle})
 	return nil
 }
@@ -2006,6 +2021,16 @@ func (t *Tx[N, W]) CommitCtx(ctx context.Context) error {
 		return ErrReadOnlyStore
 	}
 
+	if t.store.paged != nil {
+		// A paged store applies and commits through its backend (task 3445);
+		// no sequence is minted and no WAL frame of this package is written.
+		if err := t.commitPaged(ctx); err != nil {
+			metrics.IncCounter("store.txn.Commit.errors", 1)
+			return err
+		}
+		return nil
+	}
+
 	if len(t.ops) == 0 {
 		// Empty commit: no sequence is minted and nothing is applied. It still
 		// flushes any prior buffered tail. SyncBuffered, not SyncGroup: this
@@ -2263,6 +2288,17 @@ func (t *Tx[N, W]) CommitWALOnly(commitTS uint64) error {
 		}
 		metrics.IncCounter("store.txn.CommitWALOnly.errors", 1)
 		return ErrReadOnlyStore
+	}
+
+	if t.store.paged != nil {
+		// The paged engine logs page records at modification time and has no
+		// WAL-only commit of an eagerly applied buffer. An empty one is a no-op.
+		t.markFinished()
+		if len(t.ops) == 0 {
+			return nil
+		}
+		metrics.IncCounter("store.txn.CommitWALOnly.errors", 1)
+		return ErrNotSupportedByPagedStore
 	}
 
 	hasSeq, mark, appendErr := t.appendOnly(commitTS)
