@@ -118,7 +118,7 @@ func (r *redoer) applyBlock(ctx context.Context, k pagefile.FileKind, b wal.Bloc
 		r.stats.Skipped++
 		return nil
 	}
-	for i, w := range r.words {
+	for i, w := range &r.words { // &: ranging over the array would copy 16 KiB
 		binary.LittleEndian.PutUint64(r.page[8*i:], w)
 	}
 	width := fixedEntryWidth(&r.page)
@@ -325,7 +325,7 @@ func applyAppend(k pagefile.FileKind, pageNo uint64, page *[pagefile.PageSize]by
 		return redoCorrupt(k, pageNo, "APPEND overflows the undo page item count")
 	}
 	copy(page[lower:], op.Data)
-	binary.LittleEndian.PutUint16(page[offLower:], uint16(lower+n))
+	binary.LittleEndian.PutUint16(page[offLower:], uint16(lower+n)) //nolint:gosec // G115: lower+n <= upper == PageSize, checked above
 	binary.LittleEndian.PutUint16(page[offUpper:], pagefile.PageSize)
 	binary.LittleEndian.PutUint16(page[offItemCount:], items+1)
 	binary.LittleEndian.PutUint16(page[offReserved:], 0)

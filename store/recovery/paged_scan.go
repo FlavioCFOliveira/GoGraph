@@ -342,7 +342,7 @@ func (sc *pagedScan) trackUndo(b wal.BlockView, pos uint64) (uint64, appendState
 				return 0, appendNone, pagedCorrupt(pos, fmt.Sprintf("undo append overruns undo page %d", page), nil)
 			}
 			ptr, state = uint64(undo.MakePtr(page, lower)), appendKnown
-			lower += uint16(len(op.Data))
+			lower += uint16(len(op.Data)) //nolint:gosec // G115: len(op.Data) <= PageSize-lower, checked above
 		}
 	}
 	if !known {
@@ -381,7 +381,7 @@ func (sc *pagedScan) keepDeltas(main []byte) error {
 		sc.deltas = next
 	}
 	sc.deltas = append(sc.deltas, main...)
-	sc.deltaLens = append(sc.deltaLens, uint32(len(main)))
+	sc.deltaLens = append(sc.deltaLens, uint32(len(main))) //nolint:gosec // G115: len(main) <= MaxUint32, checked above
 	return nil
 }
 
@@ -390,8 +390,10 @@ func (sc *pagedScan) keepDeltas(main []byte) error {
 // high-waters: both only need to be at or above what was allocated.
 func (sc *pagedScan) checkpoint(v wal.CheckpointView, pos uint64) error {
 	sc.maxCommitTS = max(sc.maxCommitTS, v.MaxCommitTS())
-	for s := range min(v.StreamCount(), len(sc.ckptHW)) {
-		sc.ckptHW[s] = max(sc.ckptHW[s], v.StreamHighWater(s))
+	for i := range v.HighWaterCount() {
+		if s, hw := v.HighWater(i); s < len(sc.ckptHW) {
+			sc.ckptHW[s] = max(sc.ckptHW[s], hw)
+		}
 	}
 	if v.RedoLSN() != sc.p0 || sc.ckptFound {
 		return nil

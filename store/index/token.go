@@ -303,12 +303,18 @@ func (x *Indexes) UndoInsert(ctx context.Context, rec *undo.Record, lg btree.Log
 	if rec == nil || rec.Kind != undo.KindIndexInsert {
 		return false, ErrInvalidConfig
 	}
-	if len(rec.Key) <= idBytes {
+	if len(rec.Key) < idBytes {
 		return false, corrupt("IDXINS undo record key shorter than an entity id")
 	}
 	id := binary.BigEndian.Uint64(rec.Key[len(rec.Key)-idBytes:])
 	var tree *btree.Tree
 	if p, ok := x.Property(rec.TreeID); ok {
+		// A property-index key is a value followed by the entity id. An
+		// unregistered tree may be a system tree whose key is the id alone
+		// (KEY_BY_ID, logged by record.UserKeyStore).
+		if len(rec.Key) == idBytes {
+			return false, corrupt("IDXINS undo record of a property index without a value")
+		}
 		tree = p.tree
 		mu := x.lockEntity(p.def.Entity, id)
 		defer mu.Unlock()
