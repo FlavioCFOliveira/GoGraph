@@ -10,11 +10,24 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/crashpoint"
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
+)
+
+// Crashpoints of purge (internal/crashpoint; crash battery, sprint 382 task
+// 3480). No-ops without the gograph_crashinject build tag.
+const (
+	// CrashpointRecordPurged is hit after the RecordPurger finished one
+	// record's data-side work and its id, if any, was released, before the
+	// stream head moves past the record.
+	CrashpointRecordPurged = "undo.purge.record-purged"
+	// CrashpointAdvanceLogged is hit after a PURGE ADVANCE record moved a
+	// stream head and freed its pages.
+	CrashpointAdvanceLogged = "undo.purge.advance-logged"
 )
 
 // purge.go — undo purge, the successor of the current engine's vacuum (sprint
@@ -377,6 +390,11 @@ type Purger struct {
 	// loadFault is a test seam (export_test.go): when set, loadPage calls it
 	// before copying a page and returns its error. Nil outside tests.
 	loadFault atomic.Pointer[func(page uint64) error]
+	// readyFault is a test seam (export_test.go): when set and it returns
+	// true for a head transaction's txid, ready reports that head not yet
+	// released, as between a commit's publication and its stream release.
+	// Nil outside tests.
+	readyFault atomic.Pointer[func(txid uint64) bool]
 }
 
 // freePage is one page an ADVANCE frees.
@@ -666,6 +684,16 @@ func (p *Purger) pass(ctx context.Context) (progress, more bool, err error) {
 			break
 		}
 		if !ps.done && !p.ready(i) {
+			if ps.state == TxCommitted {
+				// Commit order: a committed head that has not yet released
+				// its stream (published, not released) blocks every later
+				// commit. Later transactions' versions sit above its own in
+				// the same version chains; purging them first would free
+				// their undo pages while a newer version still links to
+				// them, and this head's superseded walk would follow that
+				// link into a freed page (task 3474 FINDING).
+				break
+			}
 			p.heapRemove(i)
 			ps.class = classPending
 			continue
@@ -747,6 +775,9 @@ func (p *Purger) ready(i int) bool {
 	ps := &p.streams[i]
 	if ps.absent {
 		return true
+	}
+	if f := p.readyFault.Load(); f != nil && (*f)(ps.txid) {
+		return false
 	}
 	if p.s.streams[i].owner.Load() == ps.txid || p.status.Info(ps.txid) != nil {
 		return false
@@ -1066,8 +1097,21 @@ func (p *Purger) decodeAt(page uint64, off, n, i int) (Record, error) {
 
 // refresh resolves stream i's head transaction and files the stream: idle (no
 // ended transaction at the head), in the heap, or pending.
-func (p *Purger) refresh(ctx context.Context, i int) error {
+//
+// A refresh that fails — a busy page latch under pagecache.TryOnly, most
+// often — files the stream pending, so the next pass refreshes it again
+// whatever its generation. Left idle, a stream whose ended head was out of the
+// heap would stay out until its next commit while later commits of other
+// streams were purged: their undo pages freed under version chains the
+// skipped head's purge still walks (fail-stop "undo record size out of
+// range", task 3428 FINDING on TestBackend_ConcurrentCommits).
+func (p *Purger) refresh(ctx context.Context, i int) (err error) {
 	ps := &p.streams[i]
+	defer func() {
+		if err != nil {
+			ps.class = classPending
+		}
+	}()
 	if ps.hpos >= 0 {
 		p.heapRemove(i)
 	}
@@ -1363,6 +1407,7 @@ func (p *Purger) visit(ctx context.Context, i int, tx PurgeTx, page uint64, off,
 			h.IDReleased(rel.Kind, rel.ID)
 		}
 	}
+	crashpoint.Breakpoint(CrashpointRecordPurged)
 	return nil
 }
 
@@ -1596,6 +1641,7 @@ func (p *Purger) logAdvance(ctx context.Context, i int, txid uint64, newHead Ptr
 	if err != nil {
 		return s.fail(fmt.Errorf("log PURGE ADVANCE of stream %d: %w", i, err))
 	}
+	crashpoint.Breakpoint(CrashpointAdvanceLogged)
 	return nil
 }
 

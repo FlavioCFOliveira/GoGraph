@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/FlavioCFOliveira/GoGraph/internal/crashpoint"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
@@ -15,6 +16,12 @@ import (
 // header and block references, the 8-byte main data and the frame header
 // (format §14.7).
 const clrCredits = 3*(pagefile.PageSize+64) + 64 + 8 + wal.HeaderSizeV2
+
+// CrashpointCLRLogged is the crashpoint (internal/crashpoint) hit after each
+// CLR is logged and its ABORTING entry recorded: a rollback, by a caller or by
+// the restart rollback pool, killed between two of its steps (crash battery,
+// sprint 382 task 3480). A no-op without the gograph_crashinject build tag.
+const CrashpointCLRLogged = "undo.rollback.clr-logged"
 
 // CreditTaker is implemented by [CLRLogger]. A restore that takes a lock of
 // its own — a key stripe, an entity stripe, a write semaphore — calls
@@ -149,5 +156,6 @@ func (l *CLRLogger) LogChanges(changes []pagecache.PageChange) error {
 		return s.fail(fmt.Errorf("log CLR of %#x: %w", l.txid, err))
 	}
 	l.logged = true
+	crashpoint.Breakpoint(CrashpointCLRLogged)
 	return nil
 }

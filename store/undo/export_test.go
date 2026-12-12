@@ -10,3 +10,15 @@ func SetPurgeLoadFault(p *Purger, f func(page uint64) error) {
 	}
 	p.loadFault.Store(&f)
 }
+
+// SetPurgeReadyFault installs f as the purge worker's readiness fault: a head
+// transaction whose txid f reports true is treated as not yet having released
+// its stream (the window between a commit's publication and its release). A
+// nil f removes it. Test-only seam (task 3474).
+func SetPurgeReadyFault(p *Purger, f func(txid uint64) bool) {
+	if f == nil {
+		p.readyFault.Store(nil)
+		return
+	}
+	p.readyFault.Store(&f)
+}

@@ -170,6 +170,12 @@ func run() int {
 		case workloadHubByHandle:
 			runHubByHandleWriters(dir, scenario)
 			return 0
+		case workloadPagedWriters, workloadPagedRollback, workloadPagedLoser, workloadPagedReopen,
+			workloadPagedPurge, workloadPagedAbort, workloadPagedBulk, workloadPagedMigrate:
+			// The disk-primary engine (paged.go): the scenario names the
+			// crashpoint, the workload the engine path driven into it.
+			runPaged(dir, w)
+			return 0
 		default:
 			fmt.Fprintf(os.Stderr, "crashinject-helper: unknown workload %q\n", w)
 			return 1
