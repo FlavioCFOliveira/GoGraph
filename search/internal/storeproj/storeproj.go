@@ -39,6 +39,7 @@ import (
 	"runtime"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/graph/csr/storecsr"
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 )
 
@@ -61,7 +62,7 @@ type Projection uint8
 
 const (
 	// Outgoing projects each relationship as one arc from its source to its
-	// target ([csr.BuildFromStore]).
+	// target ([storecsr.Build]).
 	Outgoing Projection = iota
 	// Incoming projects each relationship as one arc from its target to its
 	// source ([csr.CSR.BuildReverseBudget] of the outgoing projection).
@@ -159,7 +160,7 @@ func (s *WorkingSet) Bytes() (int64, error) {
 // Steps, in order:
 //
 //  1. builds the outgoing projection of src through filter with
-//     [csr.BuildFromStore], charged to budget;
+//     [storecsr.Build], charged to budget;
 //  2. for [Incoming] or [Undirected], builds the reverse or the symmetric
 //     projection with [csr.CSR.BuildReverseBudget] or
 //     [csr.CSR.BuildSymmetricBudget], charged to budget, and then releases
@@ -184,9 +185,9 @@ func (s *WorkingSet) Bytes() (int64, error) {
 // unchanged.
 //
 // Concurrency: Run is safe to call concurrently with itself and with writers
-// of the store, as [csr.BuildFromStore] is; budget is safe for concurrent
+// of the store, as [storecsr.Build] is; budget is safe for concurrent
 // use. state and run are called on the calling goroutine.
-func Run[W any](ctx context.Context, src csr.StoreSource[W], filter csr.StoreFilter, proj Projection,
+func Run[W any](ctx context.Context, src storecsr.Source[W], filter storecsr.Filter, proj Projection,
 	budget *memtrack.Account, state func(c *csr.CSR[W], ws *WorkingSet), run func(c *csr.CSR[W]) error) error {
 	if budget == nil {
 		return ErrNoBudget
@@ -194,11 +195,11 @@ func Run[W any](ctx context.Context, src csr.StoreSource[W], filter csr.StoreFil
 	if proj > Undirected {
 		return fmt.Errorf("%w: %s", ErrProjection, proj)
 	}
-	c, err := csr.BuildFromStore(ctx, src, filter, budget)
+	c, err := storecsr.Build(ctx, src, filter, budget)
 	if err != nil {
 		return fmt.Errorf("search: project store: %w", err)
 	}
-	// A projection built by BuildFromStore is never marked symmetric, so the
+	// A projection built by storecsr.Build is never marked symmetric, so the
 	// reverse and symmetric builders below allocate (and charge) their own
 	// arrays and the outgoing projection can be released at once.
 	switch proj {

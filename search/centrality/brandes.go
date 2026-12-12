@@ -9,6 +9,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/graph/csr/storecsr"
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	"github.com/FlavioCFOliveira/GoGraph/search"
@@ -264,7 +265,7 @@ func brandesSource(s, maxID int, verts []uint64, edges []graph.NodeID, sigma []f
 // store-backed entry point and with writers of the store; the projection is
 // private to the call and released, with the working-state reservation,
 // before it returns. The result is not charged after return.
-func BetweennessStore[W any](ctx context.Context, src csr.StoreSource[W], filter csr.StoreFilter,
+func BetweennessStore[W any](ctx context.Context, src storecsr.Source[W], filter storecsr.Filter,
 	proj search.Projection, budget *memtrack.Account) ([]float64, error) {
 	var out []float64
 	err := storeproj.Run(ctx, src, filter, storeproj.Projection(proj), budget,

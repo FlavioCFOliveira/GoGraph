@@ -7,6 +7,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/graph/csr/storecsr"
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	"github.com/FlavioCFOliveira/GoGraph/search/internal/storeproj"
@@ -231,7 +232,7 @@ func countTrianglesVertex(ctx context.Context, p trianglePlan, v int, total *int
 // store-backed entry point and with writers of the store; the projection is
 // private to the call and released, with the working-state reservation,
 // before it returns. The result is not charged after return.
-func CountTrianglesStore[W any](ctx context.Context, src csr.StoreSource[W], filter csr.StoreFilter,
+func CountTrianglesStore[W any](ctx context.Context, src storecsr.Source[W], filter storecsr.Filter,
 	budget *memtrack.Account) (total int64, perNode []int64, err error) {
 	err = storeproj.Run(ctx, src, filter, storeproj.Undirected, budget,
 		func(c *csr.CSR[W], ws *storeproj.WorkingSet) {

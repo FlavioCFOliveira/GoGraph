@@ -46,10 +46,10 @@ type CSR[W any] struct {
 	symmetric bool
 
 	// res is the memory reservation a budgeted build charged for the arrays
-	// above ([BuildFromStore], [CSR.BuildReverseBudget],
+	// above ([FromRunsBudget], [CSR.BuildReverseBudget],
 	// [CSR.BuildSymmetricBudget]); nil for every unbudgeted builder.
 	// [CSR.Release] returns it. Set once at construction.
-	res *reservation
+	res *Reservation
 }
 
 // BuildFromAdjList constructs an immutable CSR snapshot of the
@@ -731,10 +731,10 @@ func (c *CSR[W]) BuildReverse() *CSR[W] {
 // before it is allocated; a nil r charges nothing and never fails, which is the
 // unbudgeted path. On error nothing is returned and r keeps what it reserved:
 // the caller releases it.
-func (c *CSR[W]) buildReverse(r *reservation) (*CSR[W], error) {
+func (c *CSR[W]) buildReverse(r *Reservation) (*CSR[W], error) {
 	maxID := uint64(c.MaxNodeID())
 	if maxID == 0 {
-		if err := r.reserveArray(1, sizeU64); err != nil {
+		if err := r.ReserveArray(1, sizeU64); err != nil {
 			return nil, err
 		}
 		return &CSR[W]{vertices: []uint64{0}}, nil
@@ -748,7 +748,7 @@ func (c *CSR[W]) buildReverse(r *reservation) (*CSR[W], error) {
 	// internal/sim).
 	//
 	// Pass 1: count incoming edges per destination into revVerts[v].
-	if err := r.reserveArray(maxID+1, sizeU64); err != nil {
+	if err := r.ReserveArray(maxID+1, sizeU64); err != nil {
 		return nil, err
 	}
 	revVerts := make([]uint64, maxID+1)
@@ -774,7 +774,7 @@ func (c *CSR[W]) buildReverse(r *reservation) (*CSR[W], error) {
 	}
 	totalEdges := revVerts[maxID-1]
 	revVerts[maxID] = totalEdges
-	if err := r.reserveColumns(totalEdges, c.weights != nil, c.handles != nil, sizeOf[W]()); err != nil {
+	if err := r.ReserveColumns(totalEdges, c.weights != nil, c.handles != nil, sizeOf[W]()); err != nil {
 		return nil, err
 	}
 	revEdges := make([]graph.NodeID, totalEdges)
@@ -879,9 +879,9 @@ func (c *CSR[W]) BuildSymmetric() *CSR[W] {
 // charged to r before it is allocated; a nil r charges nothing and never fails,
 // which is the unbudgeted path. On error nothing is returned and r keeps what it
 // reserved: the caller releases it.
-func (c *CSR[W]) buildSymmetric(r *reservation) (*CSR[W], error) {
+func (c *CSR[W]) buildSymmetric(r *Reservation) (*CSR[W], error) {
 	if len(c.vertices) < 2 {
-		if err := r.reserveArray(1, sizeU64); err != nil {
+		if err := r.ReserveArray(1, sizeU64); err != nil {
 			return nil, err
 		}
 		return &CSR[W]{vertices: []uint64{0}, order: c.order, symmetric: true}, nil
@@ -890,7 +890,7 @@ func (c *CSR[W]) buildSymmetric(r *reservation) (*CSR[W], error) {
 
 	// Pass 1: count each node's symmetric degree into verts[x], then turn the
 	// counts into inclusive prefix sums, so verts[x] is the END of x's run.
-	if err := r.reserveArray(maxID+1, sizeU64); err != nil {
+	if err := r.ReserveArray(maxID+1, sizeU64); err != nil {
 		return nil, err
 	}
 	verts := make([]uint64, maxID+1)
@@ -908,7 +908,7 @@ func (c *CSR[W]) buildSymmetric(r *reservation) (*CSR[W], error) {
 	total := verts[maxID-1]
 	verts[maxID] = total
 
-	if err := r.reserveColumns(total, c.weights != nil, c.handles != nil, sizeOf[W]()); err != nil {
+	if err := r.ReserveColumns(total, c.weights != nil, c.handles != nil, sizeOf[W]()); err != nil {
 		return nil, err
 	}
 	edges := make([]graph.NodeID, total)

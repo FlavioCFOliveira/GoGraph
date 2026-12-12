@@ -29,6 +29,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/graph/csr/storecsr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/search/internal/storeproj"
@@ -201,7 +202,7 @@ type CursorConfig[W any] struct {
 	// Decode decodes relationship weights (D18: from the adjacency copy word
 	// when the store copies weights, from the relationship record
 	// otherwise). nil yields the zero W and reads no weight.
-	Decode csr.WeightDecoder[W]
+	Decode storecsr.WeightDecoder[W]
 	// Revoked, optional, reports whether the snapshot has been revoked by the
 	// undo retention budget. The source validates after reading: each arc and
 	// each Has answer is checked before it is handed on, and a revoked
@@ -224,7 +225,7 @@ type CursorSource[W any] struct {
 	k       *kernel.Kernel
 	snap    mvcc.Snapshot
 	types   []uint32
-	decode  csr.WeightDecoder[W]
+	decode  storecsr.WeightDecoder[W]
 	revoked func() bool
 
 	nc   *kernel.NodeCursor

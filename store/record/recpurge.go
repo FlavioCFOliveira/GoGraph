@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sync/atomic"
 
+	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/undo"
@@ -191,6 +192,11 @@ type SlotPurgerConfig struct {
 	// schema records, user keys: tasks 3425, 3438); nil refuses them with
 	// ErrPurgeUnsupported.
 	Next undo.RecordPurger
+	// Status, optional, is the commit-status table. When set, an overwrite
+	// purge that already holds the record page's exclusive latch hints the
+	// head's stamp (txid → commit timestamp or FrozenTS, §7.4, [HintStamp]);
+	// nil applies no hint, which changes no answer of any reader.
+	Status *mvcc.CommitStatus
 }
 
 // PurgeStats is a point-in-time view of a [SlotPurger]. It is a plain
@@ -206,6 +212,8 @@ type PurgeStats struct {
 	// DenseRemoved dense entries of deleted relationships removed before
 	// their ids were released.
 	Slots, Released, Runs, ChainPages, Retired, Cuts, WalkLimit, DenseRemoved uint64
+	// Hinted counts head stamps rewritten by the §7.4 hint.
+	Hinted uint64
 }
 
 // SlotPurger implements [undo.RecordPurger] for node and relationship
@@ -222,6 +230,7 @@ type SlotPurger struct {
 	node   nodeTarget
 	rels   PurgeTarget
 	next   undo.RecordPurger
+	status *mvcc.CommitStatus // nil: no stamp hint
 
 	// Scratch, owned by the calling goroutine.
 	head, prev PurgeVersion
@@ -242,7 +251,7 @@ type SlotPurger struct {
 	nretired   int
 
 	removed, skipped, slots, released, runsFreed, chainFreed atomic.Uint64
-	retiredN, cuts, walkLimit, denseRemoved                  atomic.Uint64
+	retiredN, cuts, walkLimit, denseRemoved, hinted          atomic.Uint64
 }
 
 // purgeMap is one props.bin SPACE_MAP page of a PURGE REMOVE record: the
@@ -261,7 +270,7 @@ func NewSlotPurger(cfg SlotPurgerConfig) (*SlotPurger, error) {
 	if cfg.Nodes == nil || cfg.Chains == nil || cfg.Free == nil || cfg.Undo == nil {
 		return nil, fmt.Errorf("%w: record purger needs the node store, chain store, free-id trees and undo store", ErrInvalidConfig)
 	}
-	p := &SlotPurger{nodes: cfg.Nodes, chains: cfg.Chains, free: cfg.Free, undo: cfg.Undo, rels: cfg.Rels, next: cfg.Next}
+	p := &SlotPurger{nodes: cfg.Nodes, chains: cfg.Chains, free: cfg.Free, undo: cfg.Undo, rels: cfg.Rels, next: cfg.Next, status: cfg.Status}
 	p.node = nodeTarget{s: cfg.Nodes, cs: cfg.Chains, buf: new(NodeBuffer)}
 	return p, nil
 }
@@ -272,7 +281,7 @@ func (p *SlotPurger) Stats() PurgeStats {
 		Removed: p.removed.Load(), Skipped: p.skipped.Load(), Slots: p.slots.Load(),
 		Released: p.released.Load(), Runs: p.runsFreed.Load(), ChainPages: p.chainFreed.Load(),
 		Retired: p.retiredN.Load(), Cuts: p.cuts.Load(), WalkLimit: p.walkLimit.Load(),
-		DenseRemoved: p.denseRemoved.Load(),
+		DenseRemoved: p.denseRemoved.Load(), Hinted: p.hinted.Load(),
 	}
 }
 
@@ -920,6 +929,14 @@ func (p *SlotPurger) applySlot(df uint32, word, words int, deleting bool, ops *w
 	} else {
 		atomic.StoreUint64(&dw[word+1], 0)
 		ops.Zero(slotOff+8, 8)
+		// §7.4: purge holds the page's exclusive latch for its own change,
+		// so it may hint the head's stamp (T's txid; T is committed at or
+		// below the horizon). The hint is not part of the op stream: both
+		// stamp forms answer every snapshot alike, and the guard accepts
+		// either on a re-run ([VersionGuard]).
+		if p.status != nil && HintStamp(p.status, dw, word) {
+			p.hinted.Add(1)
+		}
 	}
 	return p.appendChange(df, ops)
 }

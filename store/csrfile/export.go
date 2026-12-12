@@ -103,7 +103,7 @@ type StoreExport[W any] struct {
 //     id, relationship id) — the per-run (destination, handle) order of every
 //     CSR graph/csr builds (csr.OrderRuns), with relationship ids as the
 //     handles — so the file is byte-identical to WriteToFile of the
-//     csr.BuildFromStore projection of the same snapshot and filter; a
+//     storecsr.Build projection of the same snapshot and filter; a
 //     self-loop appears once.
 //   - The weight kind is [WeightAbsent] for a weightless store, for W =
 //     struct{}, and when no relationship is exported (as WriteToFile

@@ -105,6 +105,10 @@ const (
 	// maxSchemaVersionSteps bounds a walk back through uncommitted versions
 	// (§1.4 rule 4).
 	maxSchemaVersionSteps = 1 << 20
+	// maxSchemaHeadAttempts bounds the reads of [SchemaStore.Head] when the
+	// version it read changes under it; a definition changes only through
+	// writers serialised on the store's semaphore, so a few attempts suffice.
+	maxSchemaHeadAttempts = 4
 )
 
 // Errors of the schema store.
@@ -630,11 +634,60 @@ func (s *SchemaStore) Restore(ctx context.Context, rec *undo.Record, lg btree.Lo
 // Head returns the newest version of definition id, whatever its stamp
 // (uncommitted and delete stamps included), and true; false when the id has
 // no entry. It takes no lock.
+//
+// Without a lock, the text chain of the version Head read may be freed while
+// Head reads it: by the purge of a committed DROP or by the rollback of a
+// CREATE, each of which removes the SCHEMA entry no later than it frees the
+// chain (one PURGE REMOVE record; the restore CLR before the CHAINALLOC undo).
+// A chain page freed and reused carries another owner, so the read fails
+// rather than returning foreign text. On such a failure Head reads the entry
+// again: gone, the definition no longer exists and Head returns false; the
+// same version, the failure is genuine and is returned; another version, it
+// retries, at most maxSchemaHeadAttempts times.
 func (s *SchemaStore) Head(ctx context.Context, id uint32) (SchemaVersion, bool, error) {
 	sc := s.scratch()
 	defer s.bufs.Put(sc)
-	v, _, found, err := s.head(ctx, id, sc)
-	return v, found, err
+	var (
+		prev    Header
+		readErr error
+	)
+	for attempt := range maxSchemaHeadAttempts {
+		h, body, found, err := s.headValue(ctx, id, sc)
+		if err != nil || !found {
+			return SchemaVersion{}, false, err
+		}
+		if attempt > 0 && h == prev {
+			return SchemaVersion{}, false, readErr // the entry did not change: a genuine failure
+		}
+		def, err := s.decodeDef(ctx, id, body)
+		if err == nil {
+			return SchemaVersion{Def: def, Header: h}, true, nil
+		}
+		if ctx.Err() != nil {
+			return SchemaVersion{}, false, err
+		}
+		prev, readErr = h, err
+	}
+	return SchemaVersion{}, false, readErr
+}
+
+// headValue reads the SCHEMA entry of id and splits it into its header and
+// its value from offset 24 (aliasing sc.val); it decodes no text chain.
+func (s *SchemaStore) headValue(ctx context.Context, id uint32, sc *schemaScratch) (Header, []byte, bool, error) {
+	key := schemaKey(id)
+	v, flags, found, err := s.tree.Get(ctx, key[:], sc.val[:0])
+	sc.val = v[:0]
+	if err != nil || !found {
+		return Header{}, nil, false, err
+	}
+	if flags != 0 {
+		return Header{}, nil, false, corrupt("SCHEMA entry carries entry flags")
+	}
+	h, body, err := splitSchemaValue(v)
+	if err != nil {
+		return Header{}, nil, false, err
+	}
+	return h, body, true, nil
 }
 
 // Committed returns the newest committed state of definition id: the newest
@@ -696,17 +749,8 @@ func (s *SchemaStore) All(ctx context.Context) iter.Seq2[SchemaDef, error] {
 // head reads and decodes the newest version of id. prevBody is the version's
 // value from offset 24 (aliasing sc.val).
 func (s *SchemaStore) head(ctx context.Context, id uint32, sc *schemaScratch) (SchemaVersion, []byte, bool, error) {
-	key := schemaKey(id)
-	v, flags, found, err := s.tree.Get(ctx, key[:], sc.val[:0])
-	sc.val = v[:0]
+	h, body, found, err := s.headValue(ctx, id, sc)
 	if err != nil || !found {
-		return SchemaVersion{}, nil, false, err
-	}
-	if flags != 0 {
-		return SchemaVersion{}, nil, false, corrupt("SCHEMA entry carries entry flags")
-	}
-	h, body, err := splitSchemaValue(v)
-	if err != nil {
 		return SchemaVersion{}, nil, false, err
 	}
 	def, err := s.decodeDef(ctx, id, body)

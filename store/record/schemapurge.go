@@ -59,10 +59,9 @@ import (
 // writers and rollback restores on the store's write semaphore, which it only
 // try-acquires (purge is a background path, §15.1): a busy store returns
 // pagecache.ErrWouldBlock, which makes purge retry the record at its next
-// pass. [SchemaStore.Head], which takes no lock, may report a chain error for
-// a definition whose drop is being purged at that moment; the committed reads
-// ([SchemaStore.Committed], [SchemaStore.All]) never read a dropped
-// definition's chain.
+// pass. [SchemaStore.Head], which takes no lock, re-reads the entry when the
+// chain of a definition whose drop is being purged fails under it, and then
+// reports the definition absent.
 type SchemaPurger struct {
 	s    *SchemaStore
 	dir  *btree.Directory

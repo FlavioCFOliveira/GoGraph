@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/graph/csr/storecsr"
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	"github.com/FlavioCFOliveira/GoGraph/search/internal/storeproj"
@@ -155,7 +156,7 @@ func JohnsonAPSPParallelCtx[W Weight](ctx context.Context, c *csr.CSR[W], numWor
 // store-backed entry point and with writers of the store; the projection is
 // private to the call and released, with the working-state reservation,
 // before it returns. The result is not charged after return.
-func JohnsonAPSPParallelStore[W Weight](ctx context.Context, src csr.StoreSource[W], filter csr.StoreFilter,
+func JohnsonAPSPParallelStore[W Weight](ctx context.Context, src storecsr.Source[W], filter storecsr.Filter,
 	budget *memtrack.Account, numWorkers int) (*APSP[W], error) {
 	var out *APSP[W]
 	err := storeproj.Run(ctx, src, filter, storeproj.Outgoing, budget,

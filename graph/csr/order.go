@@ -98,7 +98,7 @@ func OrderRuns[W any](vertices []uint64, edges []graph.NodeID, weights []W, hand
 // before they are allocated and released when the ordering returns; a nil r
 // charges nothing and never fails. On a refused reservation no run has been
 // touched and the error is returned.
-func orderRuns[W any](vertices []uint64, edges []graph.NodeID, weights []W, handles []uint64, r *reservation) error {
+func orderRuns[W any](vertices []uint64, edges []graph.NodeID, weights []W, handles []uint64, r *Reservation) error {
 	if len(vertices) < 2 {
 		return nil
 	}
@@ -127,10 +127,10 @@ func orderRuns[W any](vertices []uint64, edges []graph.NodeID, weights []W, hand
 		if err != nil {
 			return err
 		}
-		if err := r.reserve(scratch); err != nil {
+		if err := r.Reserve(scratch); err != nil {
 			return err
 		}
-		defer r.release(scratch)
+		defer r.Release(scratch)
 	}
 	var scratchD []graph.NodeID
 	var scratchW []W
