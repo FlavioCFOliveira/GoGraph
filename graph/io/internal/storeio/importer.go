@@ -7,12 +7,10 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 )
 
-// ImportBatchOps is the number of element operations — node, label,
-// property or relationship — an [Importer] commits per write transaction.
-// It is far below txn.DefaultMaxTxnOps, so a batch never meets the
-// transaction cap, and it bounds both the importer's buffer and the undo a
-// batch holds.
-const ImportBatchOps = 4096
+// importKeyCache is the bound of an [Importer]'s key → node-id cache. The
+// cache is cleared when it reaches the bound; a miss costs one user-key
+// lookup in the transaction.
+const importKeyCache = 4096
 
 // Sink receives the elements a reader decodes, in input order. [Importer]
 // and [Builder] implement it. A Sink is owned by the reader's goroutine.
@@ -30,141 +28,133 @@ type Sink interface {
 	AddEdge(ctx context.Context, src, dst string, w int64) error
 }
 
-type opKind uint8
-
-const (
-	opNode opKind = iota
-	opLabel
-	opProp
-	opEdge
-)
-
-// op is one buffered element operation.
-type op struct {
-	a, b string // key; label / property name / edge target
-	v    lpg.PropertyValue
-	w    int64
-	kind opKind
-}
-
-// Importer imports elements into an open paged store in bounded write
-// transactions: operations are buffered and committed [ImportBatchOps] at a
-// time through paged.Graph.Update, which re-runs a batch refused by a
-// concurrent writer it may wait out. Atomicity is per batch: when an import
-// fails, the batches committed before the failure stay committed and
-// [Importer.Committed] reports how many operations they held.
+// Importer imports elements into an open paged store in one write
+// transaction: each element is written as it arrives, so the import holds no
+// buffer of pending elements and its RAM is independent of the input's size;
+// the transaction's size is bounded by the store's undo space on disk (D1a),
+// and an import that exceeds it fails with an error wrapping
+// undo.ErrUndoSpace. [Importer.Commit] publishes every element at once;
+// [Importer.Rollback] discards them all, so an import is all-or-nothing.
+//
+// The transaction is explicit (paged.Graph.Begin): a concurrent writer that
+// holds a version the import must write refuses it at once with an
+// *mvcc.Conflict instead of parking it, since the input cannot be replayed.
 //
 // An Importer is owned by one goroutine and is not safe for concurrent use.
-// Its memory is the buffer of at most ImportBatchOps operations and the
-// per-batch key → node-id cache.
+// Its memory is the transaction's own state and a key → node-id cache of at
+// most importKeyCache entries.
 type Importer struct {
-	g         *Graph
-	ops       []op
-	ids       map[string]uint64
-	committed int
+	g   *Graph
+	tx  *paged.Tx[string, int64]
+	ids map[string]uint64
+	ops int
 }
 
-// NewImporter returns an Importer writing into g.
+// NewImporter returns an Importer writing into g. The transaction starts at
+// the first element.
 func NewImporter(g *Graph) (*Importer, error) {
 	if g == nil {
 		return nil, ErrNilGraph
 	}
-	return &Importer{
-		g:   g,
-		ops: make([]op, 0, ImportBatchOps),
-		ids: make(map[string]uint64, ImportBatchOps),
-	}, nil
+	return &Importer{g: g, ids: make(map[string]uint64, importKeyCache)}, nil
 }
 
-// Committed returns the number of operations committed so far.
-func (im *Importer) Committed() int { return im.committed }
+// Ops returns the number of element operations written so far in the
+// import's transaction.
+func (im *Importer) Ops() int { return im.ops }
 
 // AddNode implements [Sink].
 func (im *Importer) AddNode(ctx context.Context, key string) error {
-	return im.push(ctx, op{kind: opNode, a: key})
+	_, err := im.node(ctx, key)
+	return im.count(err)
 }
 
 // AddLabel implements [Sink].
 func (im *Importer) AddLabel(ctx context.Context, key, label string) error {
-	return im.push(ctx, op{kind: opLabel, a: key, b: label})
+	id, err := im.node(ctx, key)
+	if err == nil {
+		_, err = im.tx.AddLabel(ctx, id, label)
+	}
+	return im.count(err)
 }
 
 // SetProperty implements [Sink].
 func (im *Importer) SetProperty(ctx context.Context, key, name string, v lpg.PropertyValue) error {
-	return im.push(ctx, op{kind: opProp, a: key, b: name, v: v})
+	id, err := im.node(ctx, key)
+	if err == nil {
+		err = im.tx.SetNodeProperty(ctx, id, name, v)
+	}
+	return im.count(err)
 }
 
 // AddEdge implements [Sink].
 func (im *Importer) AddEdge(ctx context.Context, src, dst string, w int64) error {
-	return im.push(ctx, op{kind: opEdge, a: src, b: dst, w: w})
-}
-
-func (im *Importer) push(ctx context.Context, o op) error {
-	im.ops = append(im.ops, o)
-	if len(im.ops) >= ImportBatchOps {
-		return im.Flush(ctx)
-	}
-	return nil
-}
-
-// Flush commits the buffered operations as one write transaction. A failed
-// batch is rolled back whole and its operations are discarded.
-func (im *Importer) Flush(ctx context.Context) error {
-	if len(im.ops) == 0 {
-		return nil
-	}
-	err := im.g.Update(ctx, func(tx *paged.Tx[string, int64]) error { return im.apply(ctx, tx) })
-	n := len(im.ops)
-	clear(im.ops)
-	im.ops = im.ops[:0]
+	s, err := im.node(ctx, src)
 	if err != nil {
 		return err
 	}
-	im.committed += n
-	return nil
-}
-
-// apply writes the buffered operations in tx. It is safe to run more than
-// once: the key cache is rebuilt by every attempt.
-func (im *Importer) apply(ctx context.Context, tx *paged.Tx[string, int64]) error {
-	clear(im.ids)
-	for i := range im.ops {
-		o := &im.ops[i]
-		id, err := im.node(ctx, tx, o.a)
-		if err != nil {
-			return err
-		}
-		switch o.kind {
-		case opNode:
-		case opLabel:
-			if _, err := tx.AddLabel(ctx, id, o.b); err != nil {
-				return err
-			}
-		case opProp:
-			if err := tx.SetNodeProperty(ctx, id, o.b, o.v); err != nil {
-				return err
-			}
-		case opEdge:
-			dst, err := im.node(ctx, tx, o.b)
-			if err != nil {
-				return err
-			}
-			if _, err := tx.CreateRel(ctx, id, dst, paged.DefaultRelType, o.w, nil); err != nil {
-				return err
-			}
-		}
+	d, err := im.node(ctx, dst)
+	if err == nil {
+		_, err = im.tx.CreateRel(ctx, s, d, paged.DefaultRelType, w, nil)
 	}
-	return nil
+	return im.count(err)
 }
 
-// node returns the id of the node keyed key in tx, creating it when missing.
-func (im *Importer) node(ctx context.Context, tx *paged.Tx[string, int64], key string) (uint64, error) {
+// count records one written operation when err is nil and returns err.
+func (im *Importer) count(err error) error {
+	if err == nil {
+		im.ops++
+	}
+	return err
+}
+
+// Commit commits the import's transaction: every element becomes visible at
+// once, durably. An import with no element commits nothing. The Importer is
+// finished whatever Commit returns; on an error nothing is committed.
+func (im *Importer) Commit(ctx context.Context) error {
+	if im.tx == nil {
+		return nil
+	}
+	tx := im.tx
+	im.tx = nil
+	clear(im.ids)
+	return tx.Commit(ctx)
+}
+
+// Rollback discards the import's transaction and every element written in
+// it. It runs to completion even when ctx has ended, so the caller's
+// cancellation cannot leave the rollback to the background pool. It is a
+// no-op after Commit or a previous Rollback.
+func (im *Importer) Rollback(ctx context.Context) error {
+	if im.tx == nil {
+		return nil
+	}
+	tx := im.tx
+	im.tx = nil
+	clear(im.ids)
+	im.ops = 0
+	return tx.Rollback(context.WithoutCancel(ctx))
+}
+
+// node returns the id of the node keyed key in the import's transaction,
+// starting the transaction on first use and creating the node when missing.
+func (im *Importer) node(ctx context.Context, key string) (uint64, error) {
+	if im.tx == nil {
+		tx, err := im.g.Begin(ctx)
+		if err != nil {
+			return 0, err
+		}
+		im.tx = tx
+	}
 	if id, ok := im.ids[key]; ok {
 		return id, nil
 	}
-	id, _, err := tx.MergeNode(ctx, key)
+	id, _, err := im.tx.MergeNode(ctx, key)
 	if err != nil {
 		return 0, err
+	}
+	if len(im.ids) >= importKeyCache {
+		clear(im.ids)
 	}
 	im.ids[key] = id
 	return id, nil

@@ -18,7 +18,7 @@ import (
 
 // Store-backed entry points (sprint 382 task 3459, D16a): the edge list of a
 // paged store is exported from one read snapshot through store/kernel
-// cursors, and imported into an open store in bounded transactions or into a
+// cursors, and imported into an open store in one transaction or into a
 // new store through the bulk builder. The adjlist entry points above are
 // unchanged.
 
@@ -27,14 +27,10 @@ var (
 	// snapshot; the CSV edge list cannot name it, so [WriteStore] fails
 	// closed.
 	ErrUnkeyedNode = storeio.ErrUnkeyedNode
-	// ErrUnsupportedWeight reports a store whose weights cannot be read as
-	// int64 (a fixed-width weight encoding).
+	// ErrUnsupportedWeight reports a store whose weights cannot be decoded
+	// with the graph's weight codec (a weight encoding without a codec).
 	ErrUnsupportedWeight = storeio.ErrUnsupportedWeight
 )
-
-// ImportBatchOps is the number of edges [ImportStore] commits per write
-// transaction.
-const ImportBatchOps = storeio.ImportBatchOps
 
 // WriteStore streams every relationship of the paged store g to w as
 // src,dst,weight rows, in the same cell encoding as [Write] (delimiter,
@@ -48,6 +44,13 @@ const ImportBatchOps = storeio.ImportBatchOps
 // then relationship id). Every node must carry a user key; otherwise the
 // export stops with [ErrUnkeyedNode]. Memory is independent of the graph's
 // size.
+//
+// The paged store keeps no insertion order, so this order — node id, then the
+// store's relationship order — can differ from the order [Write] emits for
+// the same graph built in memory; each record's bytes are identical. Weights
+// are decoded with the store's own weight codec (paged.Graph.WeightCodec),
+// whatever the store's weight encoding — codec bytes or fixed width; a
+// weightless store exports weight 0.
 //
 // Concurrency: WriteStore is safe to call concurrently with any reader or
 // writer of g.
@@ -180,27 +183,34 @@ func (rw *rowWriter) flush() error {
 // paged store g: each row creates its missing endpoints and one relationship
 // of type paged.DefaultRelType with the row's weight.
 //
-// Rows are committed in write transactions of [ImportBatchOps] rows. The
-// import is atomic per batch, not as a whole: on an error the batches
-// committed before it stay in g, and the returned count is the number of rows
-// committed.
+// The import runs in one write transaction and is atomic: on success every
+// row is committed at once; on any error — a reader guard, a write
+// conflict with a concurrent writer (*mvcc.Conflict; the input is not
+// replayed, so the import fails instead of waiting), or the store's undo
+// space being exhausted (an error wrapping undo.ErrUndoSpace; the
+// transaction's size is bounded by disk, not RAM) — nothing is committed and
+// the returned count is 0. RAM is independent of the input's size. It
+// returns the number of rows imported.
 //
 // Concurrency: ImportStore is safe to call concurrently with any reader or
-// writer of g; each batch is serialisable against them.
+// writer of g; the import is serialisable against them.
 func ImportStore(ctx context.Context, r io.Reader, g *paged.Graph[string, int64], opts Options) (int, error) {
 	defer metrics.Time("graph.io.csv.ImportStore").Stop()
 	im, err := storeio.NewImporter(g)
 	if err != nil {
 		return 0, err
 	}
-	_, err = readEdges(ctx, r, opts, im)
+	rows, err := readEdges(ctx, r, opts, im)
 	if err == nil {
-		err = im.Flush(ctx)
+		err = im.Commit(ctx)
+	} else {
+		err = errors.Join(err, im.Rollback(ctx))
 	}
 	if err != nil {
 		metrics.IncCounter("graph.io.csv.ImportStore.errors", 1)
+		return 0, err
 	}
-	return im.Committed(), err
+	return rows, nil
 }
 
 // BuildStore reads a CSV edge list from r — the format and every guard of

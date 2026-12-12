@@ -31,10 +31,10 @@ var (
 	// snapshot: none of the interchange formats can name it, so the export
 	// fails closed instead of dropping it and its relationships.
 	ErrUnkeyedNode = errors.New("graph/io: node has no user key and cannot be exported")
-	// ErrUnsupportedWeight reports a store whose weight encoding is neither
-	// none nor the codec encoding of txn.NewInt64WeightCodec, so its weights
-	// cannot be read as int64.
-	ErrUnsupportedWeight = errors.New("graph/io: store weight encoding is not readable as int64")
+	// ErrUnsupportedWeight reports a store whose weights cannot be decoded:
+	// it has a weight encoding but the graph carries no weight codec, or a
+	// fixed-width adjacency copy wider than one 64-bit word.
+	ErrUnsupportedWeight = errors.New("graph/io: store weights cannot be decoded")
 	// ErrNilGraph reports a nil store.
 	ErrNilGraph = errors.New("graph/io: nil store")
 )
@@ -77,14 +77,15 @@ func Open(ctx context.Context, g *Graph) (*Source, error) {
 	if g == nil {
 		return nil, ErrNilGraph
 	}
-	weight := g.Components().Files.Weight()
-	var codec txn.WeightCodec[int64]
-	switch weight.Kind {
-	case pagefile.WeightNone:
-	case pagefile.WeightCodec:
-		codec = txn.NewInt64WeightCodec()
-	default:
-		return nil, fmt.Errorf("%w: fixed width %d", ErrUnsupportedWeight, weight.Width)
+	weight := g.WeightEncoding()
+	codec := g.WeightCodec()
+	switch {
+	case weight.Kind == pagefile.WeightNone:
+		codec = nil
+	case codec == nil:
+		return nil, fmt.Errorf("%w: weight kind %d without a codec", ErrUnsupportedWeight, weight.Kind)
+	case weight.Kind == pagefile.WeightFixed && weight.Copy && weight.Width > pagefile.MaxCopiedWeightWidth:
+		return nil, fmt.Errorf("%w: copied fixed width %d", ErrUnsupportedWeight, weight.Width)
 	}
 	v, err := g.View(ctx)
 	if err != nil {
@@ -179,15 +180,15 @@ func (s *Source) OutRels(ctx context.Context, node uint64, fn func(dst string, w
 	return s.trav.Err()
 }
 
-// weightOf decodes the weight of the traversal cursor's relationship: 0 in a
-// weightless store, else the codec bytes of the relationship record.
+// weightOf decodes the weight of the traversal cursor's relationship with the
+// store's weight codec: 0 in a weightless store, else the D18 copy in the
+// adjacency entry when a fixed encoding keeps one (Width ≤ 8, checked by
+// Open), else the weight bytes of the relationship record.
 func (s *Source) weightOf(ctx context.Context) (int64, error) {
 	if s.codec == nil {
 		return 0, nil
 	}
 	if word, ok := s.trav.Weight(); ok {
-		// Only a fixed encoding carries the D18 copy, and Open refuses fixed
-		// encodings; decode defensively all the same.
 		var b [8]byte
 		binary.LittleEndian.PutUint64(b[:], word)
 		w, _, err := s.codec.Decode(b[:s.weight.Width])

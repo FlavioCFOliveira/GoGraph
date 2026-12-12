@@ -16,8 +16,8 @@ var (
 	// ErrUnkeyedNode reports a node without a user key at the export's
 	// snapshot; DOT cannot name it, so [WriteStore] fails closed.
 	ErrUnkeyedNode = storeio.ErrUnkeyedNode
-	// ErrUnsupportedWeight reports a store whose weights cannot be read as
-	// int64 (a fixed-width weight encoding).
+	// ErrUnsupportedWeight reports a store whose weights cannot be decoded
+	// with the graph's weight codec (a weight encoding without a codec).
 	ErrUnsupportedWeight = storeio.ErrUnsupportedWeight
 )
 
@@ -34,6 +34,13 @@ var (
 // Every node must carry a user key; otherwise the export stops with
 // [ErrUnkeyedNode]. Memory is independent of the graph's size: isolated nodes
 // are found by a second node scan, not a per-node table.
+//
+// The paged store keeps no insertion order, so this order — node id, then the
+// store's relationship order — can differ from the order [Write] emits for
+// the same graph built in memory; each record's bytes are identical. Weights
+// are decoded with the store's own weight codec (paged.Graph.WeightCodec),
+// whatever the store's weight encoding — codec bytes or fixed width; a
+// weightless store exports weight 0.
 //
 // Concurrency: WriteStore is safe to call concurrently with any reader or
 // writer of g.

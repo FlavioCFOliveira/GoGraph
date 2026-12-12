@@ -11,10 +11,11 @@
 //     in the horizon for the whole export, and the cursor loops over it —
 //     keyed nodes in ascending node-id order ([NodeScan]), each node's
 //     out-relationships in the kernel traversal order (relationship type,
-//     then neighbour id, then relationship id) with their int64 weights,
+//     then neighbour id, then relationship id) with their int64 weights
+//     decoded by the store's own weight codec,
 //     each node's labels and properties sorted by name;
-//   - [Importer]: an incremental import into an open store, buffered into
-//     bounded write transactions of [ImportBatchOps] operations each;
+//   - [Importer]: an all-or-nothing import into an open store, written as
+//     the elements arrive into one write transaction;
 //   - [Builder]: an import into a new store directory through the paged bulk
 //     builder (store/bulk.Build).
 //
@@ -29,8 +30,9 @@
 // # Resources
 //
 // A Source holds one snapshot and a fixed set of pooled cursors: its memory is
-// independent of the graph's size. An Importer buffers at most
-// [ImportBatchOps] operations. A Builder holds the key → node-id map and the
+// independent of the graph's size. An Importer buffers no element: its RAM
+// is a bounded key cache, and its transaction's size is bounded by the
+// store's undo space on disk. A Builder holds the key → node-id map and the
 // nodes' labels and properties in RAM — bounded by the input byte cap of the
 // calling reader — and spools relationships to a temporary file (mode 0600)
 // next to the target directory.
