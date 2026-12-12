@@ -59,51 +59,12 @@ func opKey[N comparable](op *Op, endpoint uint64, codec txn.Codec[N]) (N, error)
 // transaction as it always has ([ErrCommittedTxnCorruptOp]) without binding any of
 // its keys into the recovered graph.
 func placeAnnex[N comparable, W any](g *lpg.Graph[N, W], committed []Op, annex []byte, codec txn.Codec[N], check func(graph.NodeID) error) (*annexPlacements[N], error) {
-	n, read := binary.Uvarint(annex)
-	if read <= 0 || n > uint64(len(annex)) {
-		return nil, fmt.Errorf("%w: entry count", ErrCommitAnnexCorrupt)
+	entries, skip, err := decodeAnnex(committed, annex, codec)
+	if err != nil {
+		return nil, err
 	}
-	annex = annex[read:]
-	entries := make([]annexPlacement[N], 0, n)
-	for i := uint64(0); i < n; i++ {
-		ref, r := binary.Uvarint(annex)
-		if r <= 0 {
-			return nil, fmt.Errorf("%w: entry %d ref", ErrCommitAnnexCorrupt, i)
-		}
-		annex = annex[r:]
-		var key N
-		if ref == 0 {
-			k, rest, err := codec.Decode(annex)
-			if err != nil {
-				return nil, fmt.Errorf("%w: entry %d inline key: %w", ErrCommitAnnexCorrupt, i, err)
-			}
-			key, annex = k, rest
-		} else {
-			opIdx, endpoint := (ref-1)/2, (ref-1)%2
-			if opIdx >= uint64(len(committed)) {
-				return nil, fmt.Errorf("%w: entry %d names op %d of %d", ErrCommitAnnexCorrupt, i, opIdx, len(committed))
-			}
-			src, dst := committed[opIdx].Kind.NodeKeySlots()
-			if (endpoint == 0 && !src) || (endpoint == 1 && !dst) {
-				return nil, fmt.Errorf("%w: entry %d names a slot of op kind %d that holds no node", ErrCommitAnnexCorrupt, i, committed[opIdx].Kind)
-			}
-			k, err := opKey(&committed[opIdx], endpoint, codec)
-			if err != nil {
-				// The referenced op is itself undecodable; see above. Its own apply
-				// reports it, so the annex is skipped rather than failed.
-				return nil, nil //nolint:nilerr // deliberate: the op's replay classifies this corruption
-			}
-			key = k
-		}
-		raw, r2 := binary.Uvarint(annex)
-		if r2 <= 0 {
-			return nil, fmt.Errorf("%w: entry %d id", ErrCommitAnnexCorrupt, i)
-		}
-		annex = annex[r2:]
-		entries = append(entries, annexPlacement[N]{key: key, id: graph.NodeID(raw)})
-	}
-	if len(annex) != 0 {
-		return nil, fmt.Errorf("%w: %d trailing bytes", ErrCommitAnnexCorrupt, len(annex))
+	if skip {
+		return nil, nil
 	}
 	if check != nil {
 		for _, e := range entries {
@@ -216,4 +177,58 @@ func replayCommitAnnex[N comparable, W any](g *lpg.Graph[N, W], committed []Op, 
 		return nil, nil
 	}
 	return placeAnnex(g, committed, annex, codec, check)
+}
+
+// decodeAnnex decodes a commit marker's id annex against the transaction's ops
+// without placing anything: the decode half of [placeAnnex], shared with the
+// migration tail scan ([ScanTail]). skip reports an entry that refers to an op
+// whose own body does not decode; the annex is then skipped, as placeAnnex
+// documents. Every count and length is bounded by the annex bytes.
+func decodeAnnex[N comparable](committed []Op, annex []byte, codec txn.Codec[N]) (entries []annexPlacement[N], skip bool, err error) {
+	n, read := binary.Uvarint(annex)
+	if read <= 0 || n > uint64(len(annex)) {
+		return nil, false, fmt.Errorf("%w: entry count", ErrCommitAnnexCorrupt)
+	}
+	annex = annex[read:]
+	entries = make([]annexPlacement[N], 0, n)
+	for i := uint64(0); i < n; i++ {
+		ref, r := binary.Uvarint(annex)
+		if r <= 0 {
+			return nil, false, fmt.Errorf("%w: entry %d ref", ErrCommitAnnexCorrupt, i)
+		}
+		annex = annex[r:]
+		var key N
+		if ref == 0 {
+			k, rest, err := codec.Decode(annex)
+			if err != nil {
+				return nil, false, fmt.Errorf("%w: entry %d inline key: %w", ErrCommitAnnexCorrupt, i, err)
+			}
+			key, annex = k, rest
+		} else {
+			opIdx, endpoint := (ref-1)/2, (ref-1)%2
+			if opIdx >= uint64(len(committed)) {
+				return nil, false, fmt.Errorf("%w: entry %d names op %d of %d", ErrCommitAnnexCorrupt, i, opIdx, len(committed))
+			}
+			src, dst := committed[opIdx].Kind.NodeKeySlots()
+			if (endpoint == 0 && !src) || (endpoint == 1 && !dst) {
+				return nil, false, fmt.Errorf("%w: entry %d names a slot of op kind %d that holds no node", ErrCommitAnnexCorrupt, i, committed[opIdx].Kind)
+			}
+			k, err := opKey(&committed[opIdx], endpoint, codec)
+			if err != nil {
+				// The referenced op is itself undecodable; its own apply reports it.
+				return nil, true, nil //nolint:nilerr // deliberate: the op's replay classifies this corruption
+			}
+			key = k
+		}
+		raw, r2 := binary.Uvarint(annex)
+		if r2 <= 0 {
+			return nil, false, fmt.Errorf("%w: entry %d id", ErrCommitAnnexCorrupt, i)
+		}
+		annex = annex[r2:]
+		entries = append(entries, annexPlacement[N]{key: key, id: graph.NodeID(raw)})
+	}
+	if len(annex) != 0 {
+		return nil, false, fmt.Errorf("%w: %d trailing bytes", ErrCommitAnnexCorrupt, len(annex))
+	}
+	return entries, false, nil
 }

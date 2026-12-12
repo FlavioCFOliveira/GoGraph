@@ -107,6 +107,37 @@ func (b *Backend[N, W]) CommitOps(ctx context.Context, ops []txn.Op[N, W]) error
 	return err
 }
 
+// CommitOpsCreated is [Backend.CommitOps] that also reports, once the
+// transaction has committed, the record id of every relationship an
+// [txn.OpAddEdgeH] in ops created and the transaction did not delete again:
+// created is called once per such relationship with the op's handle and the
+// id, from the calling goroutine, before CommitOpsCreated returns. Nothing is
+// reported when the commit fails. A nil created makes it CommitOps.
+//
+// It exists for the offline migration (internal/migrate, task 3464), whose
+// later transactions name a relationship created by an earlier one by the
+// handle the old store gave it.
+func (b *Backend[N, W]) CommitOpsCreated(ctx context.Context, ops []txn.Op[N, W], created func(handle, id uint64)) error {
+	if len(ops) == 0 {
+		return nil
+	}
+	a, ok := b.pool.Get().(*applier[N, W])
+	if !ok {
+		a = &applier[N, W]{g: b.g}
+	}
+	err := b.g.Update(ctx, func(tx *paged.Tx[N, W]) error { return a.apply(ctx, tx, ops) })
+	if err == nil && created != nil {
+		// a.handles holds the creations of the attempt that committed: Update
+		// reruns apply on a fresh transaction, and reset clears the map.
+		for h, id := range a.handles {
+			created(h, id)
+		}
+	}
+	a.trim()
+	b.pool.Put(a)
+	return err
+}
+
 // pendingEdge is an edge creation held back so the label and property ops
 // that follow it on the same edge are written with it.
 type pendingEdge[N comparable, W any] struct {
