@@ -12,9 +12,9 @@ package sim
 //
 // # The inventory, and why it is not a name pattern
 //
-// There are 59 such entry points, not the "about 35" the gap was filed as and
-// not the 53 a `...Ctx` name search finds. Enumerating on the NAME misses six,
-// and they are not marginal:
+// There were 59 such entry points before sprint 382 task 3461, not the "about
+// 35" the gap was filed as and not the 53 a `...Ctx` name search finds.
+// Enumerating on the NAME misses six, and they are not marginal:
 //
 //   - [search.KShortestPathsLooplessCtxWithOpts] is THE implementation. Both
 //     [search.KShortestPathsLooplessCtx] and the deprecated
@@ -34,11 +34,21 @@ package sim
 // below disagree in either direction. A hand-maintained list rots the moment the
 // API grows; that test is the whole basis of the coverage claim.
 //
+// Task 3461 added 47 more, none named `...Ctx`: 31 store-backed `*Store`
+// entry points (a [storecsr] projection of the paged store, then the `...Ctx`
+// algorithm), 10 adjacency-source `*Source` entry points, and the Has/In/Out
+// methods of [search.CSRSource] and [search.CursorSource]. They are the rows of
+// [ctxStoreEntries], driven over paged-store copies of the CSR fixtures, which
+// brings the table to 106 rows. The three CSRSource methods never read their
+// context (it bounds I/O, and a CSR read does none), so they assert the
+// [ctx-ignored] contract instead of cancel-err and cancel-val; see [ctxEntry].
+//
 // One more name-shaped assumption fails for a different reason:
 // [search.DiameterCtx] spawns worker goroutines without carrying "Parallel" in
-// its name, so scoping the teardown arm by name would have missed it. Ten rows
-// spawn goroutines and the table marks each of them explicitly rather than
-// inferring it.
+// its name, so scoping the teardown arm by name would have missed it, nor does
+// [search.DiameterStore] or [centrality.PageRankStore]. Eighteen rows spawn
+// goroutines and the table marks each of them explicitly rather than inferring
+// it.
 //
 // # The two regimes this file asserts
 //
@@ -228,7 +238,7 @@ package sim
 //     nil error under that fake. A counted mid-run arm built on it would assert
 //     Canceled and receive nil, and would have been a clause that cannot fail.
 //
-//   - THE TEARDOWN ARM PROVES NO LEAK, NOT PROMPT JOINING. Ten rows start
+//   - THE TEARDOWN ARM PROVES NO LEAK, NOT PROMPT JOINING. Eighteen rows start
 //     goroutines. [TestSearchCtxCancel_NoGoroutineLeak] drives them all under
 //     both regimes inside [goleak], which proves the pools do not leak
 //     indefinitely. It does NOT prove they are joined before the call returns:
@@ -262,10 +272,13 @@ package sim
 //     indistinguishable to this family.
 //
 //   - THE FIXTURES ARE SMALL BY DESIGN, WHICH BOUNDS WHAT THE ARMS SEE. Each is a
-//     few tens of nodes, so the whole 59-way sweep costs ~10-25 ms and runs on the
-//     search battery's cadence. That is enough for the pre-cancelled regime
-//     wherever the entry point polls before doing work, which after rmp #2593 is
-//     all 59. A poll that exists only behind a 4096-unit stride is still not
+//     few tens of nodes, so the whole 106-way sweep costs ~20 ms without the race
+//     detector (measured: 12 sweeps in 0.25 s, most of it opening and loading
+//     the six paged stores) and runs on the search battery's cadence. That is
+//     enough for the pre-cancelled regime wherever the entry point polls before
+//     doing work, which after rmp #2593 is all 59 `...Ctx` rows, and every
+//     `*Store` and `*Source` row through its projection's or its first read's
+//     poll. A poll that exists only behind a 4096-unit stride is still not
 //     reached, and reaching it is a mid-run question, not a pre-cancelled one.
 //     Sizing up is not free either:
 //     [search.FloydWarshallCtx] alone costs ~9.6 s at MaxNodeID 4352.
@@ -281,12 +294,18 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/graph/csr/storecsr"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/search"
 	"github.com/FlavioCFOliveira/GoGraph/search/centrality"
 	"github.com/FlavioCFOliveira/GoGraph/search/community"
 	"github.com/FlavioCFOliveira/GoGraph/search/extern"
 	"github.com/FlavioCFOliveira/GoGraph/search/flow"
 	"github.com/FlavioCFOliveira/GoGraph/store/csrfile"
+	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
 
 // ctxCancelSalt is XORed with the tick to derive this family's seed, keeping its
@@ -370,6 +389,17 @@ const (
 // spawns marks the entry points that start goroutines, and is what scopes the
 // goleak teardown arm. It is NOT derivable from the name: [search.DiameterCtx]
 // fans out across workers without carrying `Parallel` in its name.
+//
+// ctxIgnored marks an entry point whose declaration never reads its context:
+// the parameter is blank (`_ context.Context`). The three [search.CSRSource]
+// methods are the case: [search.AdjacencySource] documents that ctx bounds the
+// I/O a read performs, and a CSRSource reads an in-RAM CSR with no I/O, no
+// wait and work bounded by one node's degree. For such a row cancel-err and
+// cancel-val cannot hold by design, so the pre-cancelled arm asserts the
+// documented contract instead — [ctx-ignored]: a nil error and the
+// uncancelled values. The flag is pinned to the source in both directions by
+// [TestSearchCtxCancel_CtxIgnoredMatchesSource], so it can neither excuse an
+// entry point that reads its context nor go missing from one that does not.
 
 type ctxEntry struct {
 	run                 func(ctx context.Context, f *ctxFixtures) (string, error)
@@ -381,6 +411,7 @@ type ctxEntry struct {
 	twinIsDelegation    bool
 	concurrentReduction bool
 	spawns              bool
+	ctxIgnored          bool
 }
 
 // ctxEntryKey is the "family.Name" key the coverage tripwire matches against the
@@ -605,7 +636,7 @@ func ctxSample(s string) string {
 // ---------------------------------------------------------------------------
 
 // Fixture size bounds. Every one is small and fixed: the digests of the
-// all-pairs entry points are quadratic in the node count, and the whole 59-way
+// all-pairs entry points are quadratic in the node count, and the whole 106-way
 // sweep runs on the search battery's cadence, so the fixtures are sized for
 // cheapness and for guaranteeing a NON-DEGENERATE answer (see [ctxFixtures]),
 // not for reaching size-gated inner poll strides.
@@ -620,7 +651,7 @@ const (
 	ctxFixWeightMax = 9
 )
 
-// ctxFixtures is the complete, deterministic input set the 59 entry points are
+// ctxFixtures is the complete, deterministic input set the 106 entry points are
 // driven over. It is built once per family invocation by [newCtxFixtures].
 //
 // Every graph fixture is chosen so that the entry points reading it return a
@@ -650,6 +681,17 @@ type ctxFixtures struct {
 	bip *csr.CSR[float64]
 
 	reader *csrfile.Reader
+
+	// The paged-store fixtures of the store-backed (`*Store`) and
+	// adjacency-source (`*Source`, [search.CursorSource]) rows: one in-memory
+	// paged store per CSR fixture, loaded with the same nodes (dense ids, so a
+	// store id IS the CSR id), arcs and weights, and read at one pinned
+	// snapshot. See [ctxLoadStore].
+	stDir, stSym, stDag, stEulerDir, stEulerUndir, stBip *ctxStore
+	// budget is the memory account every store-backed and adjacency-source
+	// row charges its projection and working state to. It tracks without
+	// refusing, so a refusal can never be what ends a row.
+	budget *memtrack.Account
 
 	hungCost  []float64
 	flowEdges []flowEdge
@@ -843,6 +885,12 @@ func newCtxFixtures(tick int64) (*ctxFixtures, func(), []Violation) {
 		return nil, func() {}, []Violation{ctxCancelDeviate(tick, "extern:tempdir", fmt.Sprintf("MkdirTemp: %v", err))}
 	}
 	cleanup := func() {
+		// Each store is closed (its read snapshot ended, its private directory
+		// deleted) before the csrfile tree goes. A close error here has no
+		// caller to reach and leaves nothing behind that the next tick reads.
+		for _, st := range []*ctxStore{f.stDir, f.stSym, f.stDag, f.stEulerDir, f.stEulerUndir, f.stBip} {
+			st.close()
+		}
 		if f.reader != nil {
 			_ = f.reader.Close()
 		}
@@ -859,7 +907,164 @@ func newCtxFixtures(tick int64) (*ctxFixtures, func(), []Violation) {
 		return nil, func() {}, []Violation{ctxCancelDeviate(tick, "extern:open", fmt.Sprintf("Open: %v", err))}
 	}
 	f.reader = r
+
+	// --- paged stores for the *Store and *Source rows ----------------------
+	bud, err := memtrack.NewBudget(0, 0)
+	if err != nil {
+		cleanup()
+		return nil, func() {}, []Violation{ctxCancelDeviate(tick, "store:budget", fmt.Sprintf("NewBudget: %v", err))}
+	}
+	if f.budget, err = bud.Account("sim-ctxcancel"); err != nil {
+		cleanup()
+		return nil, func() {}, []Violation{ctxCancelDeviate(tick, "store:budget", fmt.Sprintf("Account: %v", err))}
+	}
+	// half: the store-backed entry points that read these fixtures project
+	// Undirected themselves, so each undirected pair is stored once; storing
+	// both directions would project as parallel arcs and change the answer.
+	for _, l := range []struct {
+		dst  **ctxStore
+		c    *csr.CSR[float64]
+		name string
+		half bool
+	}{
+		{&f.stDir, f.dir, "dir", false},
+		{&f.stSym, f.sym, "sym", true},
+		{&f.stDag, f.dag, "dag", false},
+		{&f.stEulerDir, f.eulerDir, "euler-dir", false},
+		{&f.stEulerUndir, f.eulerUndir, "euler-undir", true},
+		{&f.stBip, f.bip, "bip", false},
+	} {
+		st, err := ctxLoadStore(context.Background(), l.c, l.half)
+		if err != nil {
+			cleanup()
+			return nil, func() {}, []Violation{ctxCancelDeviate(tick, "store:"+l.name, err.Error())}
+		}
+		*l.dst = st
+	}
 	return f, cleanup, nil
+}
+
+// ctxStore is one fixture CSR loaded into an in-memory paged store, with the
+// read snapshot every row reads it at.
+type ctxStore struct {
+	g    *paged.Graph[int, float64]
+	rs   *lpg.Snapshot
+	snap mvcc.Snapshot
+	base uint64 // store id of CSR id 0
+	n    uint64 // CSR node count
+}
+
+// id maps a CSR id of the loaded fixture to its store id.
+func (st *ctxStore) id(v graph.NodeID) graph.NodeID { return graph.NodeID(st.base + uint64(v)) }
+
+// span is the node-id range of a projection of the store, which starts at 0
+// whatever base is: the ids below base are absent and project as isolated.
+func (st *ctxStore) span() uint64 { return st.base + st.n }
+
+// ctxLoadStore loads c into a fresh in-memory paged store: one node per CSR id,
+// in id order, and one relationship per arc carrying the arc's weight (0 for a
+// weightless CSR). With half set it keeps only the arcs u→v with u <= v, the
+// one-direction form of a symmetric CSR.
+//
+// A fresh store does not allocate node id 0 (its first id is 1, measured), so
+// CSR id i becomes store id base+i, and it fails unless the ids it is given
+// are dense from base: the rows map sources, roots and the bipartite split
+// through [ctxStore.id], and a projection's ids below base are isolated
+// nodes, which leave every fixture's answer valid and non-zero.
+//
+// The store's files live under TMPDIR ([paged.OpenInMemory]) and are deleted
+// by [ctxStore.close]; on an error the partly built store is closed here.
+func ctxLoadStore(ctx context.Context, c *csr.CSR[float64], half bool) (*ctxStore, error) {
+	g, err := paged.OpenInMemory(ctx,
+		paged.Config[int, float64]{Codec: txn.NewIntCodec(), WeightCodec: txn.NewFloat64WeightCodec()},
+		&paged.Options{PageCacheBytes: paged.MinPageCacheBytes})
+	if err != nil {
+		return nil, fmt.Errorf("OpenInMemory: %w", err)
+	}
+	n := uint64(c.MaxNodeID())
+	st := &ctxStore{g: g, n: n}
+	verts, edges, weights := c.VerticesSlice(), c.EdgesSlice(), c.WeightsSlice()
+	err = g.Update(ctx, func(tx *paged.Tx[int, float64]) error {
+		for i := uint64(0); i < n; i++ {
+			tx.NextStatement()
+			id, err := tx.CreateNode(ctx, nil, nil)
+			if err != nil {
+				return err
+			}
+			if i == 0 {
+				st.base = id
+			} else if id != st.base+i {
+				return fmt.Errorf("node %d was given id %d after base %d: the rows need dense store ids", i, id, st.base)
+			}
+		}
+		for u := uint64(0); u < n; u++ {
+			for k := verts[u]; k < verts[u+1]; k++ {
+				v := uint64(edges[k])
+				if half && v < u {
+					continue
+				}
+				var w float64
+				if weights != nil {
+					w = weights[k]
+				}
+				tx.NextStatement()
+				if _, err := tx.CreateRel(ctx, st.base+u, st.base+v, "R", w, nil); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		st.close()
+		return nil, fmt.Errorf("load: %w", err)
+	}
+	st.rs = g.BeginRead()
+	v, ok := g.PagedView(st.rs).(*paged.ReadView[int, float64])
+	if !ok {
+		st.close()
+		return nil, fmt.Errorf("PagedView is %T", g.PagedView(st.rs))
+	}
+	st.snap = v.PagedSnapshot()
+	return st, nil
+}
+
+// close ends the store's read snapshot and closes the store, deleting its
+// directory. It is safe on a nil or partly built store.
+func (st *ctxStore) close() {
+	if st == nil || st.g == nil {
+		return
+	}
+	if st.rs != nil {
+		st.g.EndRead(st.rs)
+		st.rs = nil
+	}
+	// The store is in-memory mode and deleted at Close; there is no caller
+	// for its error and nothing of it outlives the call.
+	_ = st.g.Close(context.Background())
+	st.g = nil
+}
+
+// src returns the storecsr source of the store at its snapshot, weights
+// decoded.
+func (st *ctxStore) src() storecsr.Source[float64] {
+	codec := st.g.WeightCodec()
+	return storecsr.Source[float64]{
+		Kernel: st.g.Kernel(), Snapshot: st.snap,
+		Decode: func(b []byte) (float64, error) {
+			w, _, err := codec.Decode(b)
+			return w, err
+		},
+	}
+}
+
+// cursor returns a fresh [search.CursorSource] over the store at its
+// snapshot, weights decoded. A source holds one iteration at a time and is
+// not safe for concurrent use, so every call of a row takes its own and
+// closes it.
+func (st *ctxStore) cursor() (*search.CursorSource[float64], error) {
+	s := st.src()
+	return search.NewCursorSource(search.CursorConfig[float64]{Kernel: s.Kernel, Snapshot: s.Snapshot, Decode: s.Decode})
 }
 
 // ctxWeightedCSR builds a directed CSR[float64] over n dense NodeIDs from a
@@ -995,8 +1200,9 @@ func ctxIntoBuffers(maxID uint64) (dist []float64, parent []graph.NodeID, found 
 	return make([]float64, maxID), make([]graph.NodeID, maxID), make([]bool, maxID)
 }
 
-// ctxEntries returns the table of every public `...Ctx` entry point in the five
-// families, together with how to drive it and how to drive its non-Ctx twin.
+// ctxEntries returns the table of every public context-accepting entry point in
+// the five families, together with how to drive it and how to drive its non-Ctx
+// twin: the `...Ctx` rows below, then the rows of [ctxStoreEntries].
 //
 // The table is the family's coverage claim, and
 // [TestSearchCtxCancel_TableCoversEveryEntryPoint] is what turns that claim into
@@ -1005,10 +1211,9 @@ func ctxIntoBuffers(maxID uint64) (dist []float64, parent []graph.NodeID, found 
 // absent in — this table. A hand-maintained list would silently rot as the API
 // grows; the tripwire is what stops it.
 //
-// The order is fixed (family, then declaration name ascending) so a report is
-// reproducible.
+// The order is fixed so a report is reproducible.
 func ctxEntries() []ctxEntry {
-	return []ctxEntry{
+	return append([]ctxEntry{
 		// ---------------------------------------------------------------- search
 		{
 			Name: "AStarCtx", Family: famSearch, twinReportsErr: true, twinIsDelegation: true,
@@ -1696,6 +1901,457 @@ func ctxEntries() []ctxEntry {
 				return ctxFloats(v) + "/" + strconv.Itoa(it), err
 			},
 		},
+	}, ctxStoreEntries()...)
+}
+
+// ctxSourceDistances renders a [search.SourceDistances] over the ids [0, maxID)
+// losslessly — reach count, then each reached node's distance and path — and
+// releases its reservation. A nil result renders as "nil".
+func ctxSourceDistances(d *search.SourceDistances[float64], maxID uint64) string {
+	if d == nil {
+		return "nil"
+	}
+	defer d.Release()
+	var b strings.Builder
+	fmt.Fprintf(&b, "src=%d len=%d", uint64(d.Source()), d.Len())
+	for i := uint64(0); i < maxID; i++ {
+		if w, ok := d.Distance(graph.NodeID(i)); ok {
+			fmt.Fprintf(&b, " %d:%s%s", i, ctxF(w), ctxIDs(d.Path(graph.NodeID(i))))
+		}
+	}
+	return b.String()
+}
+
+// ctxNodeFloats renders a sparse per-node score map over the ids [0, maxID) in
+// ascending order, with its size so a key outside the range is not lost. A nil
+// map renders as "nil".
+func ctxNodeFloats(m map[graph.NodeID]float64, maxID uint64) string {
+	if m == nil {
+		return "nil"
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "len=%d", len(m))
+	for i := uint64(0); i < maxID; i++ {
+		if v, ok := m[graph.NodeID(i)]; ok {
+			fmt.Fprintf(&b, " %d:%s", i, ctxF(v))
+		}
+	}
+	return b.String()
+}
+
+// ctxArcs drains one [search.AdjacencySource] iteration and renders its arcs
+// in the yielded order, returning the source's Err once the sequence ends.
+func ctxArcs(s search.AdjacencySource[float64], seq func(func(search.Arc[float64]) bool)) (string, error) {
+	var b strings.Builder
+	b.WriteByte('[')
+	n := 0
+	for a := range seq {
+		if n > 0 {
+			b.WriteByte(',')
+		}
+		n++
+		fmt.Fprintf(&b, "%d@%s#%d", uint64(a.To), ctxF(a.Weight), a.Rel)
+	}
+	b.WriteByte(']')
+	return b.String(), s.Err()
+}
+
+// ctxWithCursor runs fn over a fresh [search.CursorSource] of st, closing it
+// afterwards. A source is single-owner, so no two calls share one.
+func ctxWithCursor(st *ctxStore, fn func(s *search.CursorSource[float64]) (string, error)) (string, error) {
+	s, err := st.cursor()
+	if err != nil {
+		return "", err
+	}
+	defer s.Close()
+	return fn(s)
+}
+
+// ctxStoreEntries returns the rows of the store-backed (`*Store`) and
+// adjacency-source (`*Source`) entry points of sprint 382 task 3461, and of the
+// methods of the two [search.AdjacencySource] implementations.
+//
+// Every `*Store` row reads the paged-store twin of the CSR fixture its `...Ctx`
+// sibling reads, through [storecsr.Source] with an empty filter, so its answer
+// is non-zero for the same reason. Every `*Source` row, and every
+// [search.CursorSource] method row, reads the dir store through a fresh
+// [search.CursorSource]; the [search.CSRSource] method rows read f.dir and
+// f.dirRev.
+//
+// None of these rows has an identity counterpart (twin == nil): no `*Store` or
+// `*Source` entry point has a sibling that delegates to it with
+// [context.Background], and comparing one against its `...Ctx` sibling would
+// compare two projections whose arc order (storecsr's run order versus the
+// fixture's insertion order) legitimately differs. What every row asserts is
+// the cancellation contract: bg-err, cancel-err and cancel-val.
+func ctxStoreEntries() []ctxEntry {
+	noFilter := storecsr.Filter{}
+	undirected := search.ProjectUndirected
+	return []ctxEntry{
+		// ------------------------------------------------- search: *Source
+		{
+			Name: "AStarSource", Family: famSearch,
+			run: func(ctx context.Context, f *ctxFixtures) (string, error) {
+				return ctxWithCursor(f.stDir, func(s *search.CursorSource[float64]) (string, error) {
+					p, cost, err := search.AStarSource(ctx, s, f.stDir.id(f.dirSrc), f.stDir.id(f.dirDst), ctxZeroH, f.budget)
+					return ctxIDs(p) + "/" + ctxF(cost), err
+				})
+			},
+		},
+		{
+			Name: "BFSSource", Family: famSearch,
+			run: func(ctx context.Context, f *ctxFixtures) (string, error) {
+				return ctxWithCursor(f.stDir, func(s *search.CursorSource[float64]) (string, error) {
+					var t ctxVisitTrace
+					err := search.BFSSource(ctx, s, f.stDir.id(f.dirSrc), f.budget, t.visit)
+					return t.String(), err
+				})
+			},
+		},
+		{
+			Name: "BellmanFordSource", Family: famSearch,
+			run: func(ctx context.Context, f *ctxFixtures) (string, error) {
+				return ctxWithCursor(f.stDir, func(s *search.CursorSource[float64]) (string, error) {
+					d, err := search.BellmanFordSource(ctx, s, f.stDir.id(f.dirSrc), f.budget)
+					return ctxSourceDistances(d, f.stDir.span()), err
+				})
+			},
+		},
+		{
+			Name: "BiBFSSource", Family: famSearch,
+			run: func(ctx context.Context, f *ctxFixtures) (string, error) {
+				return ctxWithCursor(f.stDir, func(s *search.CursorSource[float64]) (string, error) {
+					p, err := search.BiBFSSource(ctx, s, f.stDir.id(f.dirSrc), f.stDir.id(f.dirDst), f.budget)
+					return ctxIDs(p), err
+				})
+			},
+		},
+		{
+			Name: "BidirectionalDijkstraSource", Family: famSearch,
+			run: func(ctx context.Context, f *ctxFixtures) (string, error) {
+				return ctxWithCursor(f.stDir, func(s *search.CursorSource[float64]) (string, error) {
+					p, cost, err := search.BidirectionalDijkstraSource(ctx, s, f.stDir.id(f.dirSrc), f.stDir.id(f.dirDst), f.budget)
+					return ctxIDs(p) + "/" + ctxF(cost), err
+				})
+			},
+		},
+		{
+			Name: "DFSSource", Family: famSearch,
+			run: func(ctx context.Context, f *ctxFixtures) (string, error) {
+				return ctxWithCursor(f.stDir, func(s *search.CursorSource[float64]) (string, error) {
+					var t ctxVisitTrace
+					err := search.DFSSource(ctx, s, f.stDir.id(f.dirSrc), f.budget, t.visit)
+					return t.String(), err
+				})
+			},
+		},
+		{
+			Name: "DijkstraSource", Family: famSearch,
+			run: func(ctx context.Context, f *ctxFixtures) (string, error) {
+				return ctxWithCursor(f.stDir, func(s *search.CursorSource[float64]) (string, error) {
+					d, err := search.DijkstraSource(ctx, s, f.stDir.id(f.dirSrc), f.budget)
+					return ctxSourceDistances(d, f.stDir.span()), err
+				})
+			},
+		},
+		{
+			Name: "KShortestPathsLooplessSource", Family: famSearch,
+			run: func(ctx context.Context, f *ctxFixtures) (string, error) {
+				return ctxWithCursor(f.stDir, func(s *search.CursorSource[float64]) (string, error) {
+					p, err := search.KShortestPathsLooplessSource(ctx, s, f.stDir.id(f.dirSrc), f.stDir.id(f.dirDst), 3, search.KShortestPathsLooplessOpts{}, f.budget)
+					return ctxYenPaths(p), err
+				})
+			},
+		},
+		{
+			Name: "YenKShortestSource", Family: famSearch,
+			run: func(ctx context.Context, f *ctxFixtures) (string, error) {
+				return ctxWithCursor(f.stDir, func(s *search.CursorSource[float64]) (string, error) {
+					p, err := search.YenKShortestSource(ctx, s, f.stDir.id(f.dirSrc), f.stDir.id(f.dirDst), 3, f.budget)
+					return ctxYenPaths(p), err
+				})
+			},
+		},
+
+		// ------------------------------------- search: AdjacencySource methods
+		{
+			Name: "CSRSource.Has", Family: famSearch, ctxIgnored: true,
+			run: func(ctx context.Context, f *ctxFixtures) (string, error) {
+				ok, err := search.NewCSRSource(f.dir, f.dirRev).Has(ctx, f.dirSrc)
+				return strconv.FormatBool(ok), err
+			},
+		},
+		{
+			Name: "CSRSource.In", Family: famSearch, ctxIgnored: true,
+			run: func(ctx context.Context, f *ctxFixtures) (string, error) {
+				s := search.NewCSRSource(f.dir, f.dirRev)
+				return ctxArcs(s, s.In(ctx, f.dirDst))
+			},
+		},
+		{
+			Name: "CSRSource.Out", Family: famSearch, ctxIgnored: true,
+			run: func(ctx context.Context, f *ctxFixtures) (string, error) {
+				s := search.NewCSRSource(f.dir, f.dirRev)
+				return ctxArcs(s, s.Out(ctx, f.dirSrc))
+			},
+		},
+		{
+			Name: "CursorSource.Has", Family: famSearch,
+			run: func(ctx context.Context, f *ctxFixtures) (string, error) {
+				return ctxWithCursor(f.stDir, func(s *search.CursorSource[float64]) (string, error) {
+					ok, err := s.Has(ctx, f.stDir.id(f.dirSrc))
+					return strconv.FormatBool(ok), err
+				})
+			},
+		},
+		{
+			Name: "CursorSource.In", Family: famSearch,
+			run: func(ctx context.Context, f *ctxFixtures) (string, error) {
+				return ctxWithCursor(f.stDir, func(s *search.CursorSource[float64]) (string, error) {
+					return ctxArcs(s, s.In(ctx, f.stDir.id(f.dirDst)))
+				})
+			},
+		},
+		{
+			Name: "CursorSource.Out", Family: famSearch,
+			run: func(ctx context.Context, f *ctxFixtures) (string, error) {
+				return ctxWithCursor(f.stDir, func(s *search.CursorSource[float64]) (string, error) {
+					return ctxArcs(s, s.Out(ctx, f.stDir.id(f.dirSrc)))
+				})
+			},
+		},
+
+		// -------------------------------------------------- search: *Store
+		{
+			Name: "CountTrianglesParallelStore", Family: famSearch, spawns: true,
+			run: func(ctx context.Context, f *ctxFixtures) (string, error) {
+				total, per, err := search.CountTrianglesParallelStore(ctx, f.stSym.src(), noFilter, f.budget, ctxCancelWorkers)
+				return strconv.FormatInt(total, 10) + "/" + ctxInt64s(per), err
+			},
+		},
+		{
+			Name: "CountTrianglesStore", Family: famSearch,
+			run: func(ctx context.Context, f *ctxFixtures) (string, error) {
+				total, per, err := search.CountTrianglesStore(ctx, f.stSym.src(), noFilter, f.budget)
+				return strconv.FormatInt(total, 10) + "/" + ctxInt64s(per), err
+			},
+		},
+		{
+			Name: "DiameterStore", Family: famSearch, spawns: true,
+			run: func(ctx context.Context, f *ctxFixtures) (string, error) {
+				lo, hi, exact, err := search.DiameterStore(ctx, f.stSym.src(), noFilter, f.budget)
+				return fmt.Sprintf("%d/%d/%t", lo, hi, exact), err
+			},
+		},
+		{
+			Name: "DijkstraAPSPStore", Family: famSearch,
+			run: func(ctx context.Context, f *ctxFixtures) (string, error) {
+				a, err := search.DijkstraAPSPStore(ctx, f.stDir.src(), noFilter, f.budget)
+				return ctxAPSP(a, f.stDir.span()), err
+			},
+		},
+		{
+			Name: "FloydWarshallParallelStore", Family: famSearch, spawns: true,
+			run: func(ctx context.Context, f *ctxFixtures) (string, error) {
+				a, err := search.FloydWarshallParallelStore(ctx, f.stDir.src(), noFilter, f.budget, ctxCancelWorkers)
+				return ctxAPSP(a, f.stDir.span()), err
+			},
+		},
+		{
+			Name: "FloydWarshallStore", Family: famSearch,
+			run: func(ctx context.Context, f *ctxFixtures) (string, error) {
+				a, err := search.FloydWarshallStore(ctx, f.stDir.src(), noFilter, f.budget)
+				return ctxAPSP(a, f.stDir.span()), err
+			},
+		},
+		{
+			Name: "HierholzerStore", Family: famSearch,
+			run: func(ctx context.Context, f *ctxFixtures) (string, error) {
+				tr, err := search.HierholzerStore(ctx, f.stEulerDir.src(), noFilter, f.budget)
+				return ctxIDs(tr), err
+			},
+		},
+		{
+			Name: "HierholzerUndirectedStore", Family: famSearch,
+			run: func(ctx context.Context, f *ctxFixtures) (string, error) {
+				tr, err := search.HierholzerUndirectedStore(ctx, f.stEulerUndir.src(), noFilter, f.budget)
+				return ctxIDs(tr), err
+			},
+		},
+		{
+			Name: "HopcroftKarpStore", Family: famSearch,
+			run: func(ctx context.Context, f *ctxFixtures) (string, error) {
+				m, err := search.HopcroftKarpStore(ctx, f.stBip.src(), noFilter, f.budget, int(f.stBip.id(graph.NodeID(f.bipLeft))))
+				return fmt.Sprintf("size=%d L=%s R=%s", m.Size, ctxIDs(m.MatchL), ctxIDs(m.MatchR)), err
+			},
+		},
+		{
+			Name: "HopcroftTarjanBCCStore", Family: famSearch,
+			run: func(ctx context.Context, f *ctxFixtures) (string, error) {
+				r, err := search.HopcroftTarjanBCCStore(ctx, f.stSym.src(), noFilter, f.budget)
+				return ctxBCC(r), err
+			},
+		},
+		{
+			Name: "JohnsonAPSPParallelStore", Family: famSearch, spawns: true,
+			run: func(ctx context.Context, f *ctxFixtures) (string, error) {
+				a, err := search.JohnsonAPSPParallelStore(ctx, f.stDir.src(), noFilter, f.budget, ctxCancelWorkers)
+				return ctxAPSP(a, f.stDir.span()), err
+			},
+		},
+		{
+			Name: "JohnsonAPSPStore", Family: famSearch,
+			run: func(ctx context.Context, f *ctxFixtures) (string, error) {
+				a, err := search.JohnsonAPSPStore(ctx, f.stDir.src(), noFilter, f.budget)
+				return ctxAPSP(a, f.stDir.span()), err
+			},
+		},
+		{
+			Name: "KCoreStore", Family: famSearch,
+			run: func(ctx context.Context, f *ctxFixtures) (string, error) {
+				k, err := search.KCoreStore(ctx, f.stSym.src(), noFilter, f.budget)
+				return ctxInts(k), err
+			},
+		},
+		{
+			Name: "KruskalMSTStore", Family: famSearch,
+			run: func(ctx context.Context, f *ctxFixtures) (string, error) {
+				es, total, err := search.KruskalMSTStore(ctx, f.stSym.src(), noFilter, f.budget)
+				return ctxMSTEdges(es) + "/" + ctxF(total), err
+			},
+		},
+		{
+			Name: "PrimMSTStore", Family: famSearch,
+			run: func(ctx context.Context, f *ctxFixtures) (string, error) {
+				parent, found, total, err := search.PrimMSTStore(ctx, f.stSym.src(), noFilter, f.budget, f.stSym.id(0))
+				return ctxIDs(parent) + "/" + ctxBools(found) + "/" + ctxF(total), err
+			},
+		},
+		{
+			Name: "TarjanSCCStore", Family: famSearch,
+			run: func(ctx context.Context, f *ctxFixtures) (string, error) {
+				cs, err := search.TarjanSCCStore(ctx, f.stDir.src(), noFilter, f.budget)
+				return ctxComponents(cs), err
+			},
+		},
+		{
+			Name: "TopologicalSortStore", Family: famSearch,
+			run: func(ctx context.Context, f *ctxFixtures) (string, error) {
+				o, err := search.TopologicalSortStore(ctx, f.stDag.src(), noFilter, f.budget)
+				return ctxIDs(o), err
+			},
+		},
+		{
+			Name: "TransitiveClosureStore", Family: famSearch,
+			run: func(ctx context.Context, f *ctxFixtures) (string, error) {
+				t, err := search.TransitiveClosureStore(ctx, f.stDir.src(), noFilter, f.budget)
+				return ctxTC(t, f.stDir.span()), err
+			},
+		},
+		{
+			Name: "WCCParallelStore", Family: famSearch, spawns: true,
+			run: func(ctx context.Context, f *ctxFixtures) (string, error) {
+				comp, k, err := search.WCCParallelStore(ctx, f.stSym.src(), noFilter, f.budget, ctxCancelWorkers)
+				return ctxInts(comp) + "/" + strconv.Itoa(k), err
+			},
+		},
+		{
+			Name: "WCCStore", Family: famSearch,
+			run: func(ctx context.Context, f *ctxFixtures) (string, error) {
+				comp, k, err := search.WCCStore(ctx, f.stSym.src(), noFilter, f.budget)
+				return ctxInts(comp) + "/" + strconv.Itoa(k), err
+			},
+		},
+
+		// ------------------------------------------------- search/centrality
+		{
+			Name: "BetweennessParallelStore", Family: famCentrality, spawns: true,
+			run: func(ctx context.Context, f *ctxFixtures) (string, error) {
+				v, err := centrality.BetweennessParallelStore(ctx, f.stSym.src(), noFilter, undirected, f.budget, ctxCancelWorkers)
+				return ctxFloats(v), err
+			},
+		},
+		{
+			Name: "BetweennessStore", Family: famCentrality,
+			run: func(ctx context.Context, f *ctxFixtures) (string, error) {
+				v, err := centrality.BetweennessStore(ctx, f.stSym.src(), noFilter, undirected, f.budget)
+				return ctxFloats(v), err
+			},
+		},
+		{
+			Name: "ClosenessStore", Family: famCentrality,
+			run: func(ctx context.Context, f *ctxFixtures) (string, error) {
+				v, err := centrality.ClosenessStore(ctx, f.stSym.src(), noFilter, undirected, f.budget)
+				return ctxFloats(v), err
+			},
+		},
+		{
+			Name: "EigenvectorStore", Family: famCentrality,
+			run: func(ctx context.Context, f *ctxFixtures) (string, error) {
+				v, it, err := centrality.EigenvectorStore(ctx, f.stSym.src(), noFilter, undirected, f.budget, centrality.DefaultEigenvectorOptions())
+				return ctxFloats(v) + "/" + strconv.Itoa(it), err
+			},
+		},
+		{
+			Name: "HarmonicStore", Family: famCentrality,
+			run: func(ctx context.Context, f *ctxFixtures) (string, error) {
+				v, err := centrality.HarmonicStore(ctx, f.stSym.src(), noFilter, undirected, f.budget)
+				return ctxFloats(v), err
+			},
+		},
+		{
+			Name: "KatzStore", Family: famCentrality,
+			run: func(ctx context.Context, f *ctxFixtures) (string, error) {
+				v, it, err := centrality.KatzStore(ctx, f.stSym.src(), noFilter, undirected, f.budget, centrality.DefaultKatzOptions())
+				return ctxFloats(v) + "/" + strconv.Itoa(it), err
+			},
+		},
+		{
+			Name: "PageRankStore", Family: famCentrality, spawns: true,
+			run: func(ctx context.Context, f *ctxFixtures) (string, error) {
+				v, it, err := centrality.PageRankStore(ctx, f.stDir.src(), noFilter, f.budget, centrality.DefaultPageRankOptions())
+				return ctxFloats(v) + "/" + strconv.Itoa(it), err
+			},
+		},
+		{
+			Name: "PersonalisedPushPageRankSource", Family: famCentrality,
+			run: func(ctx context.Context, f *ctxFixtures) (string, error) {
+				return ctxWithCursor(f.stDir, func(s *search.CursorSource[float64]) (string, error) {
+					m, err := centrality.PersonalisedPushPageRankSource(ctx, s, f.stDir.id(f.dirSrc), centrality.DefaultPPRPushOptions(), f.budget)
+					return ctxNodeFloats(m, f.stDir.span()), err
+				})
+			},
+		},
+		{
+			Name: "WeightedBetweennessParallelStore", Family: famCentrality, spawns: true,
+			run: func(ctx context.Context, f *ctxFixtures) (string, error) {
+				v, err := centrality.WeightedBetweennessParallelStore(ctx, f.stSym.src(), noFilter, undirected, f.budget, ctxCancelWorkers)
+				return ctxFloats(v), err
+			},
+		},
+		{
+			Name: "WeightedBetweennessStore", Family: famCentrality,
+			run: func(ctx context.Context, f *ctxFixtures) (string, error) {
+				v, err := centrality.WeightedBetweennessStore(ctx, f.stSym.src(), noFilter, undirected, f.budget)
+				return ctxFloats(v), err
+			},
+		},
+
+		// -------------------------------------------------- search/community
+		{
+			Name: "LabelPropagationStore", Family: famCommunity,
+			run: func(ctx context.Context, f *ctxFixtures) (string, error) {
+				p, err := community.LabelPropagationStore(ctx, f.stSym.src(), noFilter, f.budget, community.DefaultLabelPropagationOptions())
+				return ctxInts(p.Community) + "/" + strconv.Itoa(p.NumCommunities), err
+			},
+		},
+		{
+			Name: "LeidenStore", Family: famCommunity,
+			run: func(ctx context.Context, f *ctxFixtures) (string, error) {
+				p, err := community.LeidenStore(ctx, f.stSym.src(), noFilter, f.budget, community.DefaultLeidenOptions())
+				return ctxInts(p.Community) + "/" + strconv.Itoa(p.NumCommunities), err
+			},
+		},
 	}
 }
 
@@ -1990,6 +2646,19 @@ func ctxCancelCheckEntry(tick int64, e *ctxEntry, f *ctxFixtures) []Violation {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	got, gotErr := e.run(ctx, f)
+
+	if e.ctxIgnored {
+		// The declaration never reads its context (see [ctxEntry]), so the
+		// contract under a dead context is the uncancelled one: no error and
+		// the same values. Either difference means the entry point started
+		// reading its context and the row's flag is stale.
+		if gotErr != nil || got != bg {
+			vs = append(vs, ctxCancelDiverge(tick, e, fmt.Sprintf(
+				"[ctx-ignored] the entry point is marked as never reading its context, but a context cancelled BEFORE the call changed its result: err=%v.\n  uncancelled: %s\n  cancelled:   %s",
+				gotErr, ctxSample(bg), ctxSample(got))))
+		}
+		return vs
+	}
 
 	// errors.Is, never ==: four centrality entry points wrap the context error
 	// (closeness, harmonic, eigenvector, katz), so an identity comparison would

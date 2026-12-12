@@ -487,8 +487,11 @@ func (g *Graph[N, W]) RemoveEdge(src, dst N) error {
 // serialization conflict a new attempt may cure: a version committed after
 // the attempt's snapshot (first-committer-wins: an [mvcc.Conflict] whose
 // blocker is not in flight), or a conflict the record layer reports without
-// an [mvcc.Conflict] (the dense adjacency store's in-flight checks), which
-// Update cannot wait out. It stops when fn commits or fails otherwise, when
+// an [mvcc.Conflict], which Update cannot wait out: the dense adjacency
+// store's when a node's adjacency kept changing form through all its retry
+// attempts. A dense-store write blocked by an in-flight writer is instead
+// refused with an [mvcc.Conflict] naming that writer, as any other
+// in-flight conflict. It stops when fn commits or fails otherwise, when
 // ctx ends, or once [mvcc.DefaultWaitBudget] has passed since the first
 // attempt, returning the last refusal. A refusal by an explicit transaction
 // still in flight (an mvcc.Conflict Update neither waited out nor re-ran) is

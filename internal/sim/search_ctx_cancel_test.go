@@ -41,6 +41,7 @@ type ctxSourceDecl struct {
 	key      string // "Name" or "Receiver.Name"
 	file     string
 	firstCtx bool // first parameter is a context.Context
+	ctxBlank bool // ...and is blank or unnamed, so the body cannot read it
 	lastErr  bool // last result is an error
 }
 
@@ -89,6 +90,7 @@ func ctxParseFamily(t *testing.T, dir string) map[string]ctxSourceDecl {
 				key:      key,
 				file:     name,
 				firstCtx: ctxFirstParamIsContext(fn),
+				ctxBlank: ctxFirstParamIsContext(fn) && ctxFirstParamIsBlank(fn),
 				lastErr:  ctxLastResultIsError(fn),
 			}
 		}
@@ -134,6 +136,16 @@ func ctxFirstParamIsContext(fn *ast.FuncDecl) bool {
 	}
 	x, ok := sel.X.(*ast.Ident)
 	return ok && x.Name == "context" && sel.Sel.Name == "Context"
+}
+
+// ctxFirstParamIsBlank reports whether fn's first parameter is unnamed or
+// named `_`, so that fn's body cannot refer to it.
+func ctxFirstParamIsBlank(fn *ast.FuncDecl) bool {
+	if fn.Type.Params == nil || len(fn.Type.Params.List) == 0 {
+		return false
+	}
+	names := fn.Type.Params.List[0].Names
+	return len(names) == 0 || names[0].Name == "_"
 }
 
 // ctxLastResultIsError reports whether fn's last result is an error.
@@ -213,6 +225,39 @@ func TestSearchCtxCancel_TableCoversEveryEntryPoint(t *testing.T) {
 		"the pre-cancelled arm's value clause cannot fail on it), or delete the stale ones. "+
 		"Do NOT relax this test: it is the whole basis of the family's coverage claim.",
 		len(missing), missing, len(extra), extra)
+}
+
+// TestSearchCtxCancel_CtxIgnoredMatchesSource pins the ctxIgnored flag to the
+// source in both directions. The flag replaces a row's cancel-err and
+// cancel-val clauses with the [ctx-ignored] clause, so it must be set exactly on
+// the entry points whose context parameter is blank or unnamed: set on one that
+// can read its context, it would excuse that entry point from the cancellation
+// contract; missing from one that cannot, the row would fail on a contract the
+// declaration provably cannot honour.
+func TestSearchCtxCancel_CtxIgnoredMatchesSource(t *testing.T) {
+	t.Parallel()
+	parsed := map[ctxFamily]map[string]ctxSourceDecl{}
+	for fam, dir := range ctxCancelPkgDirs {
+		parsed[fam] = ctxParseFamily(t, dir)
+	}
+	ignored := 0
+	for _, e := range ctxEntries() {
+		decl, ok := parsed[e.Family][e.Name]
+		if !ok {
+			continue // reported by TestSearchCtxCancel_TableCoversEveryEntryPoint
+		}
+		if e.ctxIgnored != decl.ctxBlank {
+			t.Errorf("%s: ctxIgnored=%t but its declaration (%s) %s its context parameter",
+				ctxEntryKey(&e), e.ctxIgnored, decl.file,
+				map[bool]string{true: "blanks", false: "names, and so may read,"}[decl.ctxBlank])
+		}
+		if e.ctxIgnored {
+			ignored++
+		}
+	}
+	if ignored == 0 {
+		t.Error("no row is marked ctxIgnored: the [ctx-ignored] clause covers nothing and this tripwire watches one direction only")
+	}
 }
 
 // ctxSetDiff returns the elements of a that are absent from b.
@@ -558,6 +603,40 @@ func TestSearchCtxCancel_EveryClauseCanFail(t *testing.T) {
 		},
 	}
 
+	cases = append(cases,
+		struct {
+			name   string
+			entry  ctxEntry
+			clause string
+		}{
+			name:   "ctx-ignored fires when a row marked as never reading its context errors under cancellation",
+			clause: "[ctx-ignored]",
+			entry: ctxEntry{
+				Name: "ProbeCtx", Family: famSearch, ctxIgnored: true,
+				run: func(ctx context.Context, _ *ctxFixtures) (string, error) { return "v", ctx.Err() },
+			},
+		},
+		struct {
+			name   string
+			entry  ctxEntry
+			clause string
+		}{
+			name:   "ctx-ignored fires when a row marked as never reading its context changes its value under cancellation",
+			clause: "[ctx-ignored]",
+			entry: ctxEntry{
+				Name: "ProbeCtx", Family: famSearch, ctxIgnored: true,
+				run: func(ctx context.Context, _ *ctxFixtures) (string, error) {
+					select {
+					case <-ctx.Done():
+						return "", nil // the value changes; the error stays nil
+					default:
+						return "v", nil
+					}
+				},
+			},
+		},
+	)
+
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -583,6 +662,13 @@ func TestSearchCtxCancel_EveryClauseCanFail(t *testing.T) {
 	}
 	if got := ctxRenderViolations(ctxCancelCheckEntry(11, &clean, f)); got != "" {
 		t.Errorf("a compliant entry point produced violations, so the clauses fire unconditionally:\n%s", got)
+	}
+	cleanIgnored := ctxEntry{
+		Name: "ProbeCtx", Family: famSearch, ctxIgnored: true,
+		run: func(context.Context, *ctxFixtures) (string, error) { return "answer", nil },
+	}
+	if got := ctxRenderViolations(ctxCancelCheckEntry(11, &cleanIgnored, f)); got != "" {
+		t.Errorf("an entry point that never reads its context produced violations, so [ctx-ignored] fires unconditionally:\n%s", got)
 	}
 }
 
@@ -644,9 +730,10 @@ func TestSearchCtxCancel_TableSanityClausesCanFail(t *testing.T) {
 
 // TestSearchCtxCancel_NoGoroutineLeak is the teardown arm.
 //
-// Nine of the entry points start goroutines, and the set is NOT derivable from
-// the name: search.DiameterCtx fans out across workers without carrying
-// "Parallel" in its name, and both PageRank implementations start a worker pool.
+// Eighteen of the entry points start goroutines, and the set is NOT derivable
+// from the name: search.DiameterCtx and search.DiameterStore fan out across
+// workers without carrying "Parallel" in their names, and every PageRank
+// implementation starts a worker pool.
 // This test drives every such row under Background AND under a pre-cancelled
 // context, then requires the process to be back to its baseline goroutine set.
 //
