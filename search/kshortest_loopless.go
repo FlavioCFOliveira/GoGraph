@@ -3,9 +3,11 @@ package search
 import (
 	"context"
 	"errors"
+	"unsafe"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
@@ -310,4 +312,106 @@ func (h *looplessPQ[W]) popItem() looplessItem[W] {
 	}
 	h.items = s
 	return top
+}
+
+// KShortestPathsLooplessSource is [KShortestPathsLooplessCtxWithOpts] over an
+// [AdjacencySource]: up to k edge-distinct loopless paths from src to dst over
+// s's out-arcs by best-first expansion of the loopless-path tree, with the
+// same multigraph semantics, resource guards (opts) and return conventions
+// (the paths found so far with [ErrResourceBudgetExceeded] or the ctx error;
+// nil when none). It returns nil when either endpoint is absent from s.
+//
+// Weights are checked as they are met: the first NaN or ±Inf weight returns
+// [ErrInvalidInput] with the paths found so far.
+//
+// Every queued path is charged to budget before it is queued and uncharged
+// when it is dropped; a refusal returns the paths found so far with an error
+// wrapping memtrack.ErrPoolExhausted. Everything charged is released on
+// return; the returned paths are the caller's, bounded by k. A nil budget
+// returns [ErrNoBudget]. ctx is checked on entry and every 4096 pops and
+// bounds the reads.
+//
+// Concurrency: KShortestPathsLooplessSource owns s for its duration.
+func KShortestPathsLooplessSource[W Weight](ctx context.Context, s AdjacencySource[W], src, dst graph.NodeID, k int,
+	opts KShortestPathsLooplessOpts, budget *memtrack.Account) ([]YenPath[W], error) {
+	defer metrics.Time("search.KShortestPathsLooplessSource").Stop()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	sb, err := newStateBudget(budget)
+	if err != nil {
+		return nil, err
+	}
+	defer sb.release()
+	if k <= 0 {
+		return nil, nil
+	}
+	for _, n := range [2]graph.NodeID{src, dst} {
+		ok, err := s.Has(ctx, n)
+		if err != nil || !ok {
+			return nil, err
+		}
+	}
+	if src == dst {
+		return []YenPath[W]{{Nodes: []graph.NodeID{src}, Cost: 0}}, nil
+	}
+	itemBytes := func(pathLen int) int64 {
+		return int64(pathLen)*int64(unsafe.Sizeof(graph.NodeID(0))) + sliceUnit[looplessItem[W]]()
+	}
+	if err := sb.charge(itemBytes(1)); err != nil {
+		return nil, err
+	}
+	pq := &looplessPQ[W]{}
+	pq.pushItem(looplessItem[W]{path: []graph.NodeID{src}})
+	pq.totalPathLen = 1
+	result := make([]YenPath[W], 0, k)
+	tick := 0
+	for pq.Len() > 0 && len(result) < k {
+		if tick&0xFFF == 0 {
+			if err := ctx.Err(); err != nil {
+				return partialOrNil(result), err
+			}
+		}
+		tick++
+		if opts.MaxPops > 0 && tick > opts.MaxPops {
+			return partialOrNil(result), ErrResourceBudgetExceeded
+		}
+		top := pq.popItem()
+		pq.totalPathLen -= int64(len(top.path))
+		last := top.path[len(top.path)-1]
+		if last == dst {
+			// The path moves to the result; its charge stays until return.
+			result = append(result, YenPath[W]{Nodes: top.path, Cost: top.cost})
+			continue
+		}
+		var err error
+		for a := range s.Out(ctx, last) {
+			if pathContains(top.path, a.To) {
+				continue
+			}
+			if floatInvalid(a.Weight) {
+				err = ErrInvalidInput
+				break
+			}
+			if err = sb.charge(itemBytes(len(top.path) + 1)); err != nil {
+				break
+			}
+			newPath := make([]graph.NodeID, len(top.path)+1)
+			copy(newPath, top.path)
+			newPath[len(top.path)] = a.To
+			pq.pushItem(looplessItem[W]{cost: top.cost + a.Weight, path: newPath})
+			pq.totalPathLen += int64(len(newPath))
+		}
+		if err == nil {
+			err = s.Err()
+		}
+		if err != nil {
+			return partialOrNil(result), err
+		}
+		sb.uncharge(itemBytes(len(top.path)))
+		if opts.MaxQueueBytes > 0 && pq.totalPathLen*8 > opts.MaxQueueBytes {
+			return partialOrNil(result), ErrResourceBudgetExceeded
+		}
+	}
+	return partialOrNil(result), nil
 }

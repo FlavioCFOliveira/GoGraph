@@ -2,9 +2,11 @@ package search
 
 import (
 	"context"
+	"iter"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
@@ -241,4 +243,150 @@ func BidirectionalDijkstraOnCtx[W Weight](ctx context.Context, c, rev *csr.CSR[W
 		cur = rSt.parent[uint64(cur)]
 	}
 	return out, bestCost, nil
+}
+
+// biDijkSide is one side of [BidirectionalDijkstraSource]: its labels
+// (srcEntry.done marks a settled node), its heap and the entry counts already
+// charged for them.
+type biDijkSide[W Weight] struct {
+	m     map[graph.NodeID]srcEntry[W]
+	h     dijkHeap[W]
+	peakM int
+	peakH int
+}
+
+// BidirectionalDijkstraSource is [BidirectionalDijkstraOnCtx] over an
+// [AdjacencySource]: a forward search from src over s's out-arcs and a
+// backward search from dst over its in-arcs, with the same termination rule.
+// It returns the path (both endpoints included) and its cost, or [ErrNoPath]
+// when either endpoint is absent from s or dst is unreachable.
+//
+// Weights are checked as they are relaxed: the first NaN or ±Inf weight met
+// returns [ErrInvalidInput], the first negative one [ErrNegativeWeight].
+//
+// Both sides' label maps and heaps are charged to budget before they grow; a
+// refusal returns an error wrapping memtrack.ErrPoolExhausted. Everything
+// charged is released on return. A nil budget returns [ErrNoBudget]. ctx is
+// checked every 4096 heap pops and bounds the reads.
+//
+// Concurrency: BidirectionalDijkstraSource owns s for its duration.
+func BidirectionalDijkstraSource[W Weight](ctx context.Context, s AdjacencySource[W], src, dst graph.NodeID,
+	budget *memtrack.Account) ([]graph.NodeID, W, error) {
+	defer metrics.Time("search.BidirectionalDijkstraSource").Stop()
+	var zero W
+	sb, err := newStateBudget(budget)
+	if err != nil {
+		return nil, zero, err
+	}
+	defer sb.release()
+	path, cost, err := biDijkstraSourceCore(ctx, s, src, dst, &sb)
+	if err != nil {
+		metrics.IncCounter("search.BidirectionalDijkstraSource.errors", 1)
+		return nil, zero, err
+	}
+	return path, cost, nil
+}
+
+// biDijkstraSourceCore is the body of [BidirectionalDijkstraSource].
+func biDijkstraSourceCore[W Weight](ctx context.Context, s AdjacencySource[W], src, dst graph.NodeID,
+	sb *stateBudget) ([]graph.NodeID, W, error) {
+	var zero W
+	for _, n := range [2]graph.NodeID{src, dst} {
+		ok, err := s.Has(ctx, n)
+		if err != nil {
+			return nil, zero, err
+		}
+		if !ok {
+			return nil, zero, ErrNoPath
+		}
+	}
+	if src == dst {
+		return []graph.NodeID{src}, zero, nil
+	}
+	unitM, unitH := mapUnit[srcEntry[W]](), sliceUnit[dijkItem[W]]()
+	if err := sb.charge(2 * (unitM + unitH)); err != nil {
+		return nil, zero, err
+	}
+	f := &biDijkSide[W]{m: map[graph.NodeID]srcEntry[W]{src: {parent: src}}, peakM: 1, peakH: 1}
+	r := &biDijkSide[W]{m: map[graph.NodeID]srcEntry[W]{dst: {parent: dst}}, peakM: 1, peakH: 1}
+	f.h.push(zero, src)
+	r.h.push(zero, dst)
+
+	var (
+		bestKnown bool
+		bestCost  W
+		meet      graph.NodeID
+	)
+	for pops := 0; f.h.len() > 0 && r.h.len() > 0; pops++ {
+		if pops&0xFFF == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, zero, err
+			}
+		}
+		if bestKnown && f.h.items[0].dist+r.h.items[0].dist >= bestCost {
+			break
+		}
+		forward := f.h.items[0].dist <= r.h.items[0].dist
+		same, other := r, f
+		if forward {
+			same, other = f, r
+		}
+		top := same.h.pop()
+		e := same.m[top.node]
+		if e.done {
+			continue
+		}
+		e.done = true
+		same.m[top.node] = e
+		var seq iter.Seq[Arc[W]]
+		if forward {
+			seq = s.Out(ctx, top.node)
+		} else {
+			seq = s.In(ctx, top.node)
+		}
+		var err error
+		for a := range seq {
+			if err = checkArcWeight(a.Weight); err != nil {
+				break
+			}
+			cand := top.dist + a.Weight
+			nb, known := same.m[a.To]
+			if !known || cand < nb.dist {
+				if !known {
+					if err = sb.admit(len(same.m)+1, &same.peakM, unitM); err != nil {
+						break
+					}
+				}
+				if err = sb.admit(same.h.len()+1, &same.peakH, unitH); err != nil {
+					break
+				}
+				nb.dist, nb.parent = cand, top.node
+				same.m[a.To] = nb
+				same.h.push(cand, a.To)
+			}
+			if o, hit := other.m[a.To]; hit {
+				if total := cand + o.dist; !bestKnown || total < bestCost {
+					bestKnown, bestCost, meet = true, total, a.To
+				}
+			}
+		}
+		if err == nil {
+			err = s.Err()
+		}
+		if err != nil {
+			return nil, zero, err
+		}
+	}
+	if !bestKnown {
+		return nil, zero, ErrNoPath
+	}
+	// src … meet through the forward predecessors, then meet … dst through
+	// the backward ones (a backward predecessor is a forward successor).
+	parent := func(e srcEntry[W]) graph.NodeID { return e.parent }
+	path := pathFromParents(f.m, parent, src, meet)
+	for cur := meet; cur != dst; {
+		cur = r.m[cur].parent
+		path = append(path, cur)
+	}
+	return path, bestCost, nil
 }

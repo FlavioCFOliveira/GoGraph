@@ -3,9 +3,11 @@ package search
 import (
 	"context"
 	"errors"
+	"unsafe"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
@@ -232,6 +234,179 @@ func bellmanFordCore[W Weight](
 					inQueue[nb] = true
 				}
 			}
+		}
+	}
+	return nil
+}
+
+// BellmanFordSource is [BellmanFordCtx] over an [AdjacencySource]: SPFA with
+// SLF deque ordering over s's out-arcs from src, accepting negative weights
+// and returning [ErrNegativeCycle] when a negative cycle is reachable from
+// src. A src that s does not hold reaches nothing (an empty result).
+//
+// Negative-cycle detection counts the times each node is queued, as
+// [BellmanFordCtx] does, against the number of nodes reached so far — which
+// bounds the length of any simple path in the explored subgraph — instead of
+// the CSR's id-space bound. Weights are checked as they are relaxed: the first
+// NaN or ±Inf weight met returns [ErrInvalidInput]. The integer-overflow
+// precondition of [BellmanFord] applies unchanged.
+//
+// The distance map and the deque are charged to budget before they grow; a
+// refusal returns an error wrapping memtrack.ErrPoolExhausted. The deque's
+// reservation is released on return; the map's is handed to the result,
+// which holds it until [SourceDistances.Release]. On error everything is
+// released. A nil budget returns [ErrNoBudget]. ctx is checked every 4096
+// dequeues and bounds the reads.
+//
+// Concurrency: BellmanFordSource owns s for its duration; the result is
+// immutable.
+func BellmanFordSource[W Weight](ctx context.Context, s AdjacencySource[W], src graph.NodeID, budget *memtrack.Account) (*SourceDistances[W], error) {
+	defer metrics.Time("search.BellmanFordSource").Stop()
+	mb, err := newStateBudget(budget)
+	if err != nil {
+		return nil, err
+	}
+	defer mb.release()
+	qb := stateBudget{acct: budget}
+	defer qb.release()
+	m := make(map[graph.NodeID]srcEntry[W])
+	if err := bellmanFordSourceCore(ctx, s, src, m, &mb, &qb); err != nil {
+		metrics.IncCounter("search.BellmanFordSource.errors", 1)
+		return nil, err
+	}
+	return newSourceDistances(src, m, &mb), nil
+}
+
+// nodeRing is a growable circular deque of node ids, charged to its budget
+// before it grows.
+type nodeRing struct {
+	buf  []graph.NodeID // length a power of two, or 0
+	head int
+	n    int
+}
+
+// grow doubles the ring (minimum 8 slots), charging the new backing first.
+func (q *nodeRing) grow(b *stateBudget) error {
+	size := max(2*len(q.buf), 8)
+	if err := b.charge(int64(size) * int64(unsafe.Sizeof(graph.NodeID(0)))); err != nil {
+		return err
+	}
+	nb := make([]graph.NodeID, size)
+	for i := range q.n {
+		nb[i] = q.buf[(q.head+i)&(len(q.buf)-1)]
+	}
+	b.uncharge(int64(len(q.buf)) * int64(unsafe.Sizeof(graph.NodeID(0))))
+	q.buf, q.head = nb, 0
+	return nil
+}
+
+func (q *nodeRing) pushBack(b *stateBudget, v graph.NodeID) error {
+	if q.n == len(q.buf) {
+		if err := q.grow(b); err != nil {
+			return err
+		}
+	}
+	q.buf[(q.head+q.n)&(len(q.buf)-1)] = v
+	q.n++
+	return nil
+}
+
+func (q *nodeRing) pushFront(b *stateBudget, v graph.NodeID) error {
+	if q.n == len(q.buf) {
+		if err := q.grow(b); err != nil {
+			return err
+		}
+	}
+	q.head = (q.head - 1) & (len(q.buf) - 1)
+	q.buf[q.head] = v
+	q.n++
+	return nil
+}
+
+func (q *nodeRing) front() graph.NodeID { return q.buf[q.head] }
+
+func (q *nodeRing) popFront() graph.NodeID {
+	v := q.buf[q.head]
+	q.head = (q.head + 1) & (len(q.buf) - 1)
+	q.n--
+	return v
+}
+
+// bellmanFordSourceCore is the SPFA body of [BellmanFordSource]: srcEntry.done
+// marks a queued node and srcEntry.count its queue count.
+func bellmanFordSourceCore[W Weight](ctx context.Context, s AdjacencySource[W], src graph.NodeID,
+	m map[graph.NodeID]srcEntry[W], mb, qb *stateBudget) error {
+	ok, err := s.Has(ctx, src)
+	if err != nil || !ok {
+		return err
+	}
+	unitM := mapUnit[srcEntry[W]]()
+	if err := mb.charge(unitM); err != nil {
+		return err
+	}
+	m[src] = srcEntry[W]{parent: src, done: true, count: 1}
+	var q nodeRing
+	if err := q.pushBack(qb, src); err != nil {
+		return err
+	}
+	for deq := 0; q.n > 0; deq++ {
+		if deq&0xFFF == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		v := q.popFront()
+		ev := m[v]
+		ev.done = false
+		m[v] = ev
+		dv := ev.dist
+		var err error
+		for a := range s.Out(ctx, v) {
+			w := a.Weight
+			if floatInvalid(w) {
+				err = ErrInvalidInput
+				break
+			}
+			cand := dv + w
+			assertNoRelaxOverflow(dv, w, cand)
+			e, known := m[a.To]
+			if known && !(cand < e.dist) {
+				continue
+			}
+			if !known {
+				if err = mb.charge(unitM); err != nil {
+					break
+				}
+			}
+			e.dist, e.parent = cand, v
+			if !e.done {
+				e.count++
+				reached := len(m)
+				if !known {
+					reached++ // a.To is being reached now
+				}
+				if int(e.count) > reached {
+					err = ErrNegativeCycle
+					break
+				}
+				// SLF: a label smaller than the front's goes to the front.
+				if q.n > 0 && cand < m[q.front()].dist {
+					err = q.pushFront(qb, a.To)
+				} else {
+					err = q.pushBack(qb, a.To)
+				}
+				if err != nil {
+					break
+				}
+				e.done = true
+			}
+			m[a.To] = e
+		}
+		if err == nil {
+			err = s.Err()
+		}
+		if err != nil {
+			return err
 		}
 	}
 	return nil

@@ -91,8 +91,16 @@ const runOrderInsertionCutoff = 32
 // when the longest run exceeds [radixSortCutoff]; a CSR whose longest run is
 // within [runOrderInsertionCutoff] allocates nothing at all.
 func OrderRuns[W any](vertices []uint64, edges []graph.NodeID, weights []W, handles []uint64) {
+	_ = orderRuns(vertices, edges, weights, handles, nil) // a nil reservation never refuses, so the error is always nil
+}
+
+// orderRuns is the body of [OrderRuns]. The scratch buffers are charged to r
+// before they are allocated and released when the ordering returns; a nil r
+// charges nothing and never fails. On a refused reservation no run has been
+// touched and the error is returned.
+func orderRuns[W any](vertices []uint64, edges []graph.NodeID, weights []W, handles []uint64, r *reservation) error {
 	if len(vertices) < 2 {
-		return
+		return nil
 	}
 
 	// Size the scratch from the LONGEST run, in one cheap pass over the offsets
@@ -112,7 +120,17 @@ func OrderRuns[W any](vertices []uint64, edges []graph.NodeID, weights []W, hand
 		}
 	}
 	if longest < 2 {
-		return // every source has at most one neighbour: nothing to order
+		return nil // every source has at most one neighbour: nothing to order
+	}
+	if r != nil {
+		scratch, err := orderScratchBytes(longest, weights != nil, handles != nil, sizeOf[W]())
+		if err != nil {
+			return err
+		}
+		if err := r.reserve(scratch); err != nil {
+			return err
+		}
+		defer r.release(scratch)
 	}
 	var scratchD []graph.NodeID
 	var scratchW []W
@@ -182,6 +200,7 @@ func OrderRuns[W any](vertices []uint64, edges []graph.NodeID, weights []W, hand
 		}
 		mergeSortRun(e, w, h, scratchD, scratchW, scratchH)
 	}
+	return nil
 }
 
 // RunsOrdered reports whether every source's neighbour run is ordered by the

@@ -44,6 +44,12 @@ type CSR[W any] struct {
 	// construction and never changed, so it needs no synchronisation. false
 	// means "not known to be symmetric", never "asymmetric".
 	symmetric bool
+
+	// res is the memory reservation a budgeted build charged for the arrays
+	// above ([BuildFromStore], [CSR.BuildReverseBudget],
+	// [CSR.BuildSymmetricBudget]); nil for every unbudgeted builder.
+	// [CSR.Release] returns it. Set once at construction.
+	res *reservation
 }
 
 // BuildFromAdjList constructs an immutable CSR snapshot of the
@@ -716,9 +722,22 @@ func (c *CSR[W]) BuildReverse() *CSR[W] {
 	if c.symmetric {
 		return c
 	}
+	rv, _ := c.buildReverse(nil) // a nil reservation never refuses, so the error is always nil
+	return rv
+}
+
+// buildReverse is the body of [CSR.BuildReverse] and [CSR.BuildReverseBudget]
+// for a CSR that is not known to be symmetric. Every array is charged to r
+// before it is allocated; a nil r charges nothing and never fails, which is the
+// unbudgeted path. On error nothing is returned and r keeps what it reserved:
+// the caller releases it.
+func (c *CSR[W]) buildReverse(r *reservation) (*CSR[W], error) {
 	maxID := uint64(c.MaxNodeID())
 	if maxID == 0 {
-		return &CSR[W]{vertices: []uint64{0}}
+		if err := r.reserveArray(1, sizeU64); err != nil {
+			return nil, err
+		}
+		return &CSR[W]{vertices: []uint64{0}}, nil
 	}
 	// The offsets array is the ONLY NodeID-indexed allocation: the in-degree
 	// counts and the scatter cursors live in it too. A separate inDeg and
@@ -729,6 +748,9 @@ func (c *CSR[W]) BuildReverse() *CSR[W] {
 	// internal/sim).
 	//
 	// Pass 1: count incoming edges per destination into revVerts[v].
+	if err := r.reserveArray(maxID+1, sizeU64); err != nil {
+		return nil, err
+	}
 	revVerts := make([]uint64, maxID+1)
 	for u := uint64(0); u+1 < uint64(len(c.vertices)); u++ {
 		for k := c.vertices[u]; k < c.vertices[u+1]; k++ {
@@ -752,6 +774,9 @@ func (c *CSR[W]) BuildReverse() *CSR[W] {
 	}
 	totalEdges := revVerts[maxID-1]
 	revVerts[maxID] = totalEdges
+	if err := r.reserveColumns(totalEdges, c.weights != nil, c.handles != nil, sizeOf[W]()); err != nil {
+		return nil, err
+	}
 	revEdges := make([]graph.NodeID, totalEdges)
 	var revWeights []W
 	if c.weights != nil {
@@ -794,7 +819,7 @@ func (c *CSR[W]) BuildReverse() *CSR[W] {
 		handles:  revHandles,
 		order:    c.order,
 		size:     c.size,
-	}
+	}, nil
 }
 
 // BuildSymmetric returns a fresh symmetric CSR: the undirected view of c,
@@ -845,13 +870,29 @@ func (c *CSR[W]) BuildReverse() *CSR[W] {
 // plus at most one [OrderRuns] scratch buffer per column. No allocation is
 // made per arc.
 func (c *CSR[W]) BuildSymmetric() *CSR[W] {
+	s, _ := c.buildSymmetric(nil) // a nil reservation never refuses, so the error is always nil
+	return s
+}
+
+// buildSymmetric is the body of [CSR.BuildSymmetric] and
+// [CSR.BuildSymmetricBudget]. Every array, the [OrderRuns] scratch included, is
+// charged to r before it is allocated; a nil r charges nothing and never fails,
+// which is the unbudgeted path. On error nothing is returned and r keeps what it
+// reserved: the caller releases it.
+func (c *CSR[W]) buildSymmetric(r *reservation) (*CSR[W], error) {
 	if len(c.vertices) < 2 {
-		return &CSR[W]{vertices: []uint64{0}, order: c.order, symmetric: true}
+		if err := r.reserveArray(1, sizeU64); err != nil {
+			return nil, err
+		}
+		return &CSR[W]{vertices: []uint64{0}, order: c.order, symmetric: true}, nil
 	}
 	maxID := uint64(len(c.vertices) - 1)
 
 	// Pass 1: count each node's symmetric degree into verts[x], then turn the
 	// counts into inclusive prefix sums, so verts[x] is the END of x's run.
+	if err := r.reserveArray(maxID+1, sizeU64); err != nil {
+		return nil, err
+	}
 	verts := make([]uint64, maxID+1)
 	for u := range maxID {
 		for k := c.vertices[u]; k < c.vertices[u+1]; k++ {
@@ -867,6 +908,9 @@ func (c *CSR[W]) BuildSymmetric() *CSR[W] {
 	total := verts[maxID-1]
 	verts[maxID] = total
 
+	if err := r.reserveColumns(total, c.weights != nil, c.handles != nil, sizeOf[W]()); err != nil {
+		return nil, err
+	}
 	edges := make([]graph.NodeID, total)
 	var weights []W
 	if c.weights != nil {
@@ -906,7 +950,9 @@ func (c *CSR[W]) BuildSymmetric() *CSR[W] {
 
 	// Pass 3: order each run by (destination, handle), the invariant every CSR
 	// this package builds carries. See order.go.
-	OrderRuns(verts, edges, weights, handles)
+	if err := orderRuns(verts, edges, weights, handles, r); err != nil {
+		return nil, err
+	}
 
 	return &CSR[W]{
 		vertices:  verts,
@@ -916,7 +962,7 @@ func (c *CSR[W]) BuildSymmetric() *CSR[W] {
 		order:     c.order,
 		size:      total,
 		symmetric: true,
-	}
+	}, nil
 }
 
 // KnownSymmetric reports, in O(1), whether c is symmetric by construction:
