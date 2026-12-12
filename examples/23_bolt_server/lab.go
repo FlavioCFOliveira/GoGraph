@@ -21,8 +21,8 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/examples/internal/exprof"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
 
 // Artefact basenames. They are fixed, never configurable, for the same reason
@@ -41,6 +41,11 @@ const (
 	ladderFileName       = "ladder.json"
 	runLogName           = "run.log"
 )
+
+// pageCacheBytes is the page-cache arena of the rung's paged store: 64 MiB,
+// the engine's default, which holds the default social graph resident so the
+// rung measures the Bolt path, not page faults.
+const pageCacheBytes = 64 << 20
 
 const (
 	// artefactDirPerm and artefactFilePerm keep the evidence owner-and-group
@@ -195,7 +200,7 @@ const childPerRungNote = "each rung runs in a fresh child process: the mutex, bl
 // admitted. A saturation rung (cfg.expectRejections) deliberately loses the
 // queries of the connections the server refuses, so its queries.ok is an
 // observation, not an invariant.
-func runRung(ctx context.Context, w io.Writer, cfg *config) error {
+func runRung(ctx context.Context, w io.Writer, cfg *config) (err error) {
 	fmt.Fprintf(w, "config.nodes=%d\n", cfg.nodes)
 	fmt.Fprintf(w, "config.knows=[%d,%d]\n", cfg.knowsMin, cfg.knowsMax)
 	fmt.Fprintf(w, "config.queries=%d\n", cfg.queries)
@@ -207,13 +212,28 @@ func runRung(ctx context.Context, w io.Writer, cfg *config) error {
 	fmt.Fprintf(w, "config.workload=%s\n", cfg.workloadKind())
 	fmt.Fprintf(w, "config.rows_per_query=%d\n", cfg.rowsPerQuery())
 
-	// Engine over an in-memory labelled property graph, seeded from cfg.
-	// The graph is a directed multigraph, the openCypher storage model —
-	// relationships are directed, and CREATE always adds a relationship,
-	// including a parallel edge between an existing node pair. Weightless drops the per-node edge-weight
-	// column: Cypher has no edge-weight concept, so the []float64 holds no
-	// information (every relationship is recorded with the zero weight).
-	g := lpg.New[string, float64](adjlist.Config{Weightless: true})
+	// Engine over a labelled property graph on the paged engine's in-memory
+	// mode (paged.OpenInMemory: a private temporary store with no fsync,
+	// removed when the graph closes), seeded from cfg. The graph is a
+	// directed multigraph, the openCypher storage model — relationships are
+	// directed, and CREATE always adds a relationship, including a parallel
+	// edge between an existing node pair. The store is weightless: Cypher has
+	// no edge-weight concept, so a weight would hold no information. The
+	// graph is closed only after the server has shut down (deferred first,
+	// so it runs last).
+	pg, err := paged.OpenInMemory(ctx, paged.Config[string, float64]{
+		Codec:      txn.NewStringCodec(),
+		Weightless: true,
+	}, &paged.Options{PageCacheBytes: pageCacheBytes})
+	if err != nil {
+		return fmt.Errorf("open paged graph: %w", err)
+	}
+	g := pg.LPG()
+	defer func() {
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		err = errors.Join(err, g.CloseCtx(cctx))
+	}()
 	eng := cypher.NewEngine(g)
 	stats, err := seed(ctx, g, cfg)
 	if err != nil {

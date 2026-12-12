@@ -7,7 +7,10 @@ turned into a controlled instrument for the one question the wire path has
 never had a reproducible answer for: **what does it cost the server to hold,
 dispatch for, and refuse a very large number of concurrent connections?**
 
-It starts the embedded `bolt/server` over an in-memory graph, connects the
+It starts the embedded `bolt/server` over a graph on the paged engine's
+in-memory mode (`paged.OpenInMemory`: a private temporary store with no fsync,
+removed at close, its 64 MiB page cache holding the default graph resident),
+connects the
 official `neo4j-go-driver/v5` as a real client, drives Cypher over the wire at
 a chosen number of concurrent connections, and shuts the server down cleanly
 with no goroutine left behind. With `-artifact-dir` it writes every profile,
@@ -447,8 +450,9 @@ assume otherwise.
 - `bolt/server.NewServer` / `Server.Serve` / `Server.Shutdown` — start the Bolt v5 TCP server on a listener and tear it down gracefully, draining every per-connection goroutine.
 - `bolt/server.Options` — bound concurrent connections (`MaxConnections`) and set the per-connection idle deadline (`ConnTimeout`).
 - `bolt/server` metrics — `bolt.server.conn.accepted` / `.rejected` / `.closed`, read through the `internal/metrics` backend this example installs.
-- `cypher.NewEngine` — build the query engine over the in-memory graph the server serves.
-- `graph/lpg.New` / `Graph.AddEdgeLabeled` / `Graph.SetEdgeProperty` — seed the labelled property graph with `:Person` nodes and dated `:KNOWS` edges.
+- `paged.OpenInMemory` / `paged.Graph.LPG` — open the weightless paged store the server serves and its `*lpg.Graph` façade.
+- `cypher.NewEngine` — build the query engine over that graph.
+- `Graph.AddEdgeLabeled` / `Graph.SetEdgeProperty` — seed the labelled property graph with `:Person` nodes and dated `:KNOWS` edges.
 - `examples/internal/exprof` — the shared `-profile-dir` / `-trace` contract; the laboratory drives it per rung for `cpu.pprof`, `heap.pprof`, and `trace.out`.
 - `github.com/neo4j/neo4j-go-driver/v5/neo4j` — the official Bolt client: `NewDriverWithContext`, `VerifyConnectivity`, `NewSession`, `Session.Run`, `Result.Single`, and clean `Close` on teardown.
 

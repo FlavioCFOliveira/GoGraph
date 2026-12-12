@@ -8,11 +8,11 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"runtime"
 	"sort"
 	"sync"
@@ -22,12 +22,21 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/examples/internal/exprof"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/store"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
+)
+
+const (
+	// pageCacheBytes is the page-cache arena of the example's paged store:
+	// 64 MiB holds the default accounts resident, so the phases measure
+	// concurrency, not page faults.
+	pageCacheBytes = 64 << 20
+	// closeTimeout bounds the store's close (final checkpoint included).
+	closeTimeout = 60 * time.Second
+	// seedBatch is the number of accounts committed per seed transaction.
+	seedBatch = 1000
 )
 
 // config is the example's tunable surface.
@@ -107,7 +116,7 @@ type result struct {
 	writes     int64
 }
 
-func run(ctx context.Context, w io.Writer, cfg config) error {
+func run(ctx context.Context, w io.Writer, cfg config) (err error) {
 	if err := cfg.validate(); err != nil {
 		return fmt.Errorf("config: %w", err)
 	}
@@ -120,11 +129,15 @@ func run(ctx context.Context, w io.Writer, cfg config) error {
 	}
 	defer func() { _ = os.RemoveAll(dir) }()
 
-	eng, g, closeFn, err := openDurable(dir, cfg.nodes)
+	eng, o, err := openDurable(ctx, dir, cfg.nodes)
 	if err != nil {
 		return err
 	}
-	defer closeFn()
+	defer func() {
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), closeTimeout)
+		defer cancel()
+		err = errors.Join(err, o.CloseCtx(cctx))
+	}()
 
 	// The short read must be a SEEK, not a scan. Without the index it is an
 	// unindexed filter over every node, which costs enough that its own barrier
@@ -189,12 +202,16 @@ func run(ctx context.Context, w io.Writer, cfg config) error {
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
 	fmt.Fprintf(w, "# heap.alloc_bytes=%d\n", ms.HeapAlloc)
-	// MVCC telemetry. Both are zero while the substrate ships inert; they
-	// become the memory the design owes a reclamation phase once it is armed,
-	// which is why the example reports them from the first day rather than
-	// waiting until there is something to show.
-	fmt.Fprintf(w, "# mvcc.label_deltas=%d\n", g.LabelDeltaCount())
-	fmt.Fprintf(w, "# mvcc.prop_deltas=%d\n", g.PropDeltaCount())
+	// MVCC telemetry. On the paged engine the newest version of a record is
+	// written in place and every older version a reader may still need lives
+	// in undo pages until purge frees it, so the live undo space is the memory
+	// the versioning substrate holds; the commit counters show how many
+	// storage transactions the run committed and aborted.
+	pg := o.Paged()
+	fmt.Fprintf(w, "# mvcc.undo_live_bytes=%d\n", pg.Components().Undo.LiveUndoBytes())
+	wc := pg.WriteCounts()
+	fmt.Fprintf(w, "# mvcc.commits=%d\n", wc.Commits)
+	fmt.Fprintf(w, "# mvcc.aborts=%d\n", wc.Aborts)
 	fmt.Fprintf(w, "phases_measured=%d\n", len(results))
 	return nil
 }
@@ -300,37 +317,41 @@ func drain(ctx context.Context, eng *cypher.Engine, q string, params map[string]
 	return res.Close()
 }
 
-// openDurable builds a WAL-backed engine and seeds it, so writes take the
-// exclusive visibility barrier and pay a real fsync — the configuration the
-// effect under measurement depends on.
-func openDurable(dir string, nodes int) (*cypher.Engine, *lpg.Graph[string, float64], func(), error) {
-	wlog, err := wal.Open(filepath.Join(dir, "wal"))
-	if err != nil {
-		return nil, nil, nil, fmt.Errorf("wal.Open: %w", err)
-	}
-	g := lpg.New[string, float64](adjlist.Config{})
-	g.SetIndexManager(index.NewManager())
-	for i := 0; i < nodes; i++ {
-		k := fmt.Sprintf("a%d", i)
-		if err := g.AddNode(k); err != nil {
-			return nil, nil, nil, fmt.Errorf("AddNode: %w", err)
-		}
-		if err := g.SetNodeLabel(k, "Account"); err != nil {
-			return nil, nil, nil, fmt.Errorf("SetNodeLabel: %w", err)
-		}
-		if err := g.SetNodeProperty(k, "id", lpg.Int64Value(int64(i))); err != nil {
-			return nil, nil, nil, fmt.Errorf("SetNodeProperty: %w", err)
-		}
-		if err := g.SetNodeProperty(k, "balance", lpg.Int64Value(int64(1000+i))); err != nil {
-			return nil, nil, nil, fmt.Errorf("SetNodeProperty: %w", err)
-		}
-	}
-	st := txn.NewStoreWithOptions[string, float64](g, wlog, txn.Options[string, float64]{
+// openDurable opens a new paged store in dir — every commit pays a real WAL
+// fsync, the configuration the effect under measurement depends on — seeds
+// it with nodes :Account nodes through committed transactions of seedBatch
+// accounts, and returns a Cypher engine whose writes run as storage
+// transactions of that store.
+func openDurable(ctx context.Context, dir string, nodes int) (*cypher.Engine, *store.Opened[string, float64], error) {
+	o, err := store.OpenPagedCtx(ctx, dir, store.Options[string, float64]{
 		Codec:       txn.NewStringCodec(),
 		WeightCodec: txn.NewFloat64WeightCodec(),
-	})
-	db := store.New(wlog, store.WithQuiesce(st.RunUnderCommitLock))
-	return cypher.NewEngineWithStore(st), g, func() { _ = db.Close() }, nil
+	}, &paged.Options{PageCacheBytes: pageCacheBytes})
+	if err != nil {
+		return nil, nil, fmt.Errorf("store.OpenPaged: %w", err)
+	}
+	fail := func(err error) (*cypher.Engine, *store.Opened[string, float64], error) {
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), closeTimeout)
+		defer cancel()
+		return nil, nil, errors.Join(err, o.CloseCtx(cctx))
+	}
+	for lo := 0; lo < nodes; lo += seedBatch {
+		tx := o.Store().Begin()
+		for i := lo; i < min(lo+seedBatch, nodes); i++ {
+			k := fmt.Sprintf("a%d", i)
+			if err := errors.Join(
+				tx.SetNodeLabel(k, "Account"),
+				tx.SetNodeProperty(k, "id", lpg.Int64Value(int64(i))),
+				tx.SetNodeProperty(k, "balance", lpg.Int64Value(int64(1000+i))),
+			); err != nil {
+				return fail(errors.Join(fmt.Errorf("seed %s: %w", k, err), tx.Rollback()))
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return fail(fmt.Errorf("seed commit at %d: %w", lo, err))
+		}
+	}
+	return cypher.NewEngineWithOptions(o.Graph(), cypher.EngineOptions{Store: o.Store()}), o, nil
 }
 
 func boolToInt(b bool) int {

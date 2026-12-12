@@ -77,6 +77,7 @@ package main
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -93,7 +94,18 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/search"
+	"github.com/FlavioCFOliveira/GoGraph/store/txn"
+)
+
+const (
+	// pageCacheBytes is the page-cache arena of the example's paged store:
+	// 64 MiB, the engine's default, which holds the default graph resident.
+	pageCacheBytes = 64 << 20
+	// closeTimeout bounds the graph's close (final checkpoint and store
+	// removal).
+	closeTimeout = 30 * time.Second
 )
 
 // Node labels, relationship types, and property keys. Centralised so the
@@ -195,7 +207,7 @@ func main() {
 // output goes to w so a test can capture and assert on the deterministic
 // lines. run honours ctx cancellation and returns wrapped errors rather
 // than terminating the process.
-func run(ctx context.Context, w io.Writer, cfg config) error {
+func run(ctx context.Context, w io.Writer, cfg config) (err error) {
 	if err := cfg.validate(); err != nil {
 		return fmt.Errorf("config: %w", err)
 	}
@@ -208,21 +220,29 @@ func run(ctx context.Context, w io.Writer, cfg config) error {
 
 	// The graph is a directed multigraph, the openCypher storage model: CREATE
 	// always adds a relationship, including a parallel edge between an
-	// existing node pair.
-	g := lpg.New[string, float64](adjlist.Config{})
+	// existing node pair. It lives on the paged engine's in-memory mode
+	// (paged.OpenInMemory: a private temporary store with no fsync, removed
+	// when the graph closes); every write below is a storage transaction.
+	pg, err := paged.OpenInMemory(ctx, paged.Config[string, float64]{
+		Codec:       txn.NewStringCodec(),
+		WeightCodec: txn.NewFloat64WeightCodec(),
+	}, &paged.Options{PageCacheBytes: pageCacheBytes})
+	if err != nil {
+		return fmt.Errorf("open paged graph: %w", err)
+	}
+	g := pg.LPG()
+	defer func() {
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), closeTimeout)
+		defer cancel()
+		err = errors.Join(err, g.CloseCtx(cctx))
+	}()
 	stats, err := build(ctx, g, cfg)
 	if err != nil {
 		return fmt.Errorf("build: %w", err)
 	}
-
-	// Build-then-query workload: the graph is fully assembled above and
-	// only read from here on (until the single CREATE). Compact right-sizes
-	// the adjacency backing arrays so the live-heap telemetry reflects the
-	// tight arrays the query phase runs against.
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	g.AdjList().Compact(ctx)
 
 	fmt.Fprintf(w, "nodes.users=%d\n", stats.users)
 	fmt.Fprintf(w, "edges.knows=%d\n", stats.knowsEdges)
@@ -245,6 +265,7 @@ func run(ctx context.Context, w io.Writer, cfg config) error {
 type buildStats struct {
 	anchorName string // name of userIDs[0]; unique, used to anchor a sample read
 	anchorID   string // id of userIDs[0]; unique, anchors the shortestPath source
+	userIDs    []string
 	users      int
 	knowsEdges int
 	elapsed    time.Duration
@@ -317,6 +338,7 @@ func build(ctx context.Context, g *lpg.Graph[string, float64], cfg config) (buil
 		knowsEdges: knowsEdges,
 		anchorName: names[0],
 		anchorID:   userIDs[0],
+		userIDs:    userIDs,
 		elapsed:    time.Since(start),
 	}, nil
 }
@@ -580,7 +602,7 @@ func queryKnows(ctx context.Context, eng *cypher.Engine, stats buildStats, w io.
 // a fact (sp.len_matches_bibfs=0) and surfaced as an error. allShortestPaths is
 // checked for the invariant that every returned path is a shortest one.
 func queryShortestPaths(ctx context.Context, eng *cypher.Engine, g *lpg.Graph[string, float64], cfg config, stats buildStats, w io.Writer) error {
-	oracle, oracleCSR, err := buildUndirectedKnows(ctx, g)
+	oracle, oracleCSR, err := buildUndirectedKnows(ctx, g, stats.userIDs)
 	if err != nil {
 		return fmt.Errorf("shortest_path oracle: %w", err)
 	}
@@ -667,37 +689,33 @@ func queryShortestPaths(ctx context.Context, eng *cypher.Engine, g *lpg.Graph[st
 // currently stored in g, and the symmetric projection of its CSR
 // (csr.CSR.BuildSymmetric), in which each relationship is reachable from both
 // endpoints — the view the undirected pattern -[:KNOWS*..n]- matches. It reads
-// the same adjacency the engine queries, so a search over it exercises the
-// identical edge set on an independent code path. The adjacency is returned
-// for its Mapper, which resolves the CSR's NodeIDs back to user ids.
-func buildUndirectedKnows(ctx context.Context, g *lpg.Graph[string, float64]) (*adjlist.AdjList[string, float64], *csr.CSR[float64], error) {
+// every user's out-relationships through one graph.View of g (the store's
+// fallible read contract, pinned at one snapshot), so a search over it
+// exercises the identical edge set on an independent code path. At this point
+// of the run the graph holds only users and KNOWS relationships, so users
+// lists every node. The adjacency is returned for its Mapper, which resolves
+// the CSR's NodeIDs back to user ids.
+func buildUndirectedKnows(ctx context.Context, g *lpg.Graph[string, float64], users []string) (*adjlist.AdjList[string, float64], *csr.CSR[float64], error) {
 	oracle := adjlist.New[string, float64](adjlist.Config{})
-	adj := g.AdjList()
-	var walkErr error
-	visited := 0
-	adj.Mapper().Walk(func(nid graph.NodeID, key string) bool {
-		if visited%checkEvery == 0 {
+	v, err := g.View(ctx)
+	if err != nil {
+		return nil, nil, fmt.Errorf("view: %w", err)
+	}
+	defer v.Close()
+	for i, key := range users {
+		if i%checkEvery == 0 {
 			if err := ctx.Err(); err != nil {
-				walkErr = err
-				return false
+				return nil, nil, err
 			}
 		}
-		visited++
-		neighbours, _ := adj.LoadEntry(nid)
-		for _, nb := range neighbours {
-			nbKey, ok := adj.Mapper().Resolve(nb)
-			if !ok {
-				continue
-			}
+		for nbKey := range v.Neighbours(ctx, key) {
 			if err := oracle.AddEdge(key, nbKey, 1); err != nil {
-				walkErr = fmt.Errorf("AddEdge %s-%s: %w", key, nbKey, err)
-				return false
+				return nil, nil, fmt.Errorf("AddEdge %s-%s: %w", key, nbKey, err)
 			}
 		}
-		return true
-	})
-	if walkErr != nil {
-		return nil, nil, walkErr
+	}
+	if err := v.Err(); err != nil {
+		return nil, nil, fmt.Errorf("read neighbours: %w", err)
 	}
 	return oracle, csr.BuildSymmetricFromAdjList(oracle), nil
 }

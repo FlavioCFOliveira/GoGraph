@@ -1,6 +1,6 @@
 # GoGraph examples
 
-This directory contains 37 runnable, self-documenting examples of
+This directory contains 38 runnable, self-documenting examples of
 GoGraph — from a shortest-path query to a persistent, `kill -9`-safe REST
 service. Each example serves the two objectives the project sets for
 examples: it **demonstrates** a capability in a realistic end-to-end
@@ -42,11 +42,12 @@ see [`../docs/examples-standard.md`](../docs/examples-standard.md).
 
 | Example | What it demonstrates | Evidence reported |
 |---|---|---|
-| [04_persistence](04_persistence/README.md) | The full durability path over a seeded graph: WAL-committed transactions, a v2 snapshot (CSR + labels + properties), then rebuild from disk with `recovery.Open`. | Commit throughput, WAL/snapshot bytes on disk, recovery time, heap before/after. |
+| [04_persistence](04_persistence/README.md) | The full durability path over a seeded graph on a paged store: committed transactions, a clean close (final checkpoint), then a reopen that recovers the WAL tail; plus a committed-vs-rolled-back atomicity contrast proven in the WAL. | Commit throughput, WAL and data-file bytes on disk, recovery time and work, heap before/after. |
 | [05_out_of_core](05_out_of_core/README.md) | Tier 2 external memory: persist a seeded CSR snapshot as a `csrfile`, re-open it by `mmap`, and run semi-external PageRank over the mapped adjacency. | On-disk size vs resident heap (the out-of-core advantage), mmap and query time. |
 | [17_transactional_log](17_transactional_log/README.md) | WAL-backed store over a seeded financial ledger with a background checkpointer that folds the log into a self-sufficient snapshot, plus recovery after a simulated crash. | Write throughput, WAL bytes folded, snapshot bytes, checkpoint count, recovery time. |
 | [18_oocore_pipeline](18_oocore_pipeline/README.md) | The full out-of-core pipeline over a seeded graph: CSV → CSR → `csrfile` → `mmap`, then semi-external BFS and PageRank over the mapped region. | Per-stage timing (parse/build/write/mmap/BFS/PageRank), on-disk size vs heap. |
-| [21_typed_recovery](21_typed_recovery/README.md) | Generic `recovery.Open[N, W]` over a seeded `(int64, float64)` graph: round-trip edges (bit-exact float weights), labels, and typed properties through a v2 snapshot. | Snapshot bytes, recovery time, heap, and a bit-exact float64 round-trip verification. |
+| [21_typed_recovery](21_typed_recovery/README.md) | Generic `store.OpenPaged[N, W]` over a seeded `(int64, float64)` graph: round-trip edges (bit-exact float weights), labels, and typed properties through a close and a reopen. | Data and WAL bytes, recovery time and work, heap, and a bit-exact float64 round-trip verification. |
+| [38_larger_than_cache](38_larger_than_cache/README.md) | A durable paged store many times larger than its page cache: load a seeded citation network, reopen with a small cold cache, and verify a random-access read workload that must fault pages in and evict others. | Page-cache faults, hits and evictions; data bytes on disk vs cache; peak RSS and heap; read amplification; every value verified. |
 
 ## Cypher and Bolt
 

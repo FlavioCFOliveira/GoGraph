@@ -155,15 +155,21 @@ oracle over the same edges, so a divergence between two GoGraph subsystems
 surfaces as a failed run rather than a silent wrong answer. Scale `-users` up
 and the latency lines show how each query class — label scan, `WHERE` filter,
 relationship pattern, bidirectional path search, and the write transactions —
-responds as the graph grows, while the heap figure tracks the in-memory
-footprint. (The traversal cross-check builds a transient copy of the KNOWS
+responds as the graph grows, while the heap figure tracks the Go heap (the
+paged engine's page cache is an off-heap arena and is not part of it). (The traversal cross-check builds a transient copy of the KNOWS
 relationships and its symmetric projection; both are released after the
 check.)
 
 ## Key APIs
 
-- `graph/lpg.New` / `Graph.AddNode` / `SetNodeLabel` / `SetNodeProperty` /
-  `AddEdgeLabeled` / `SetEdgeProperty` — build the labelled property graph.
+- `paged.OpenInMemory` / `paged.Graph.LPG` — open the graph on the paged
+  engine's in-memory mode (a private temporary store with no fsync, removed
+  at close) and take its `*lpg.Graph` façade.
+- `lpg.Graph.AddNode` / `SetNodeLabel` / `SetNodeProperty` /
+  `AddEdgeLabeled` / `SetEdgeProperty` — build the labelled property graph;
+  each call is one storage transaction.
+- `lpg.Graph.View` / `graph.View.Neighbours` — read every user's
+  relationships at one snapshot for the traversal oracle.
 - `cypher.NewEngine` — bind the graph to a query engine.
 - `cypher.Engine.Run` — execute a read query (the scan, filter,
   relationship-pattern, `shortestPath` and `allShortestPaths` queries).
@@ -174,7 +180,7 @@ check.)
 - `cypher/expr.StringValue` / `expr.IntegerValue` / `expr.ListValue` /
   `expr.MapValue` — the runtime value types passed as parameters (the `UNWIND`
   list-of-maps and the `MERGE` scalars) and returned in result records.
-- `graph/adjlist.New` / `graph/csr.BuildFromAdjList` / `CSR.BuildSymmetric` /
+- `graph/adjlist.New` / `graph/csr.BuildSymmetricFromAdjList` /
   `search.BiBFS` — copy the KNOWS relationships, project them to the
   undirected oracle, and search it to cross-check the engine's `shortestPath`
   length.

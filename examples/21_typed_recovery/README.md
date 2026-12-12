@@ -2,17 +2,17 @@
 
 ## What it demonstrates
 
-Durable recovery of a typed `(int64, float64)` graph through the canonical
-`recovery.Open[N, W]` path. It builds a seeded, scale-parametrised weighted
-network with numeric node IDs and real-valued edge weights, persists it to a
-v6 snapshot, drops every in-memory reference, then rebuilds the graph from
-disk with the matching codec pair — confirming that edges (with **bit-exact**
-float64 weights), labels, and four kinds of typed property all survive the
-round-trip, and that `Result.SnapshotSchemaVersion` reports the on-disk schema
-so callers can branch on it without re-opening the manifest. Because it is a
-persistence example, it also reports the evidence that matters for the subject:
-on-disk snapshot bytes, recovery wall-clock, and live heap before versus after
-recovery.
+Durable recovery of a typed `(int64, float64)` graph through the generic
+`store.OpenPaged[N, W]` path. It builds a seeded, scale-parametrised weighted
+network with numeric node IDs and real-valued edge weights on a paged store
+(data files of 16 KiB pages, a bounded page cache and a write-ahead log),
+closes it (the final checkpoint writes every dirty page back), then reopens it
+from disk with the matching codec pair — the reopen recovers the WAL tail after
+the checkpoint without loading the graph into memory — confirming that edges
+(with **bit-exact** float64 weights), labels, and four kinds of typed property
+all survive the round-trip. Because it is a persistence example, it also
+reports the evidence that matters for the subject: on-disk bytes, recovery
+wall-clock and work, and live heap before versus after the reopen.
 
 ## Domain / scenario
 
@@ -34,15 +34,12 @@ Every node carries three typed properties — `name` (string), `zone` (int64),
 weights are drawn to exercise the IEEE-754 round-trip: most are
 transcendental-scaled (full 52-bit mantissa), with a guaranteed exact integer
 and a guaranteed denormal-adjacent (`1e-300`) value sprinkled in, so the
-bit-exact check has something non-trivial to verify. A node and all its
-out-edges are committed in a single transaction through a typed `txn.Store`;
-the graph is then snapshotted and recovered into fresh process state.
-
-`WriteSnapshotFull` stamps every manifest it writes with
-`snapshot.ManifestVersion`, which is **6**, so `v6` is the expected on-disk
-version here. The version does not depend on the key type: which components a
-snapshot carries (for example a `mapper.bin` sidecar) is read from its file
-list, never from its version.
+bit-exact check has something non-trivial to verify. The nodes and
+their labels are committed in one transaction, their properties in a second,
+and each node's out-edges — with their road classes and typed properties — in
+one transaction per node, through the typed `txn.Store` of the paged store
+(`Opened.Store`). The store fixes its weight encoding at creation from the
+weight codec, and a reopen with another codec is refused.
 
 ## How to run
 
@@ -62,7 +59,7 @@ go run ./examples/21_typed_recovery -nodes 500000 -fanout-max 12 -seed 7  # obse
 | `-seed` | RNG seed (fixes the data shape exactly) | `1` | `7` |
 
 The default is tiny so `go test` stays far under the 60 s short-test budget;
-the large run is where the snapshot footprint and recovery cost become
+the large run is where the on-disk footprint and the commit cost become
 observable.
 
 ## Expected output
@@ -73,31 +70,33 @@ config.fanout=[3,6]
 config.seed=1
 recovered.nodes=256
 recovered.edges=1139
-recovered.label_records=1395
-recovered.property_records=768
-recovered.schema_version=v6
+recovered.labels_in_use=2
+recovered.node_properties=768
+recovered.rel_properties=3417
+recovered.checkpoint_found=true
 weights.verified=1139
 weights.bit_exact=true
 sample.node_name=Northmoor
 sample.node_zone=8
 sample.edge_distance_bits=0x40629773ae3dcb2a
 sample.edge_toll=false
-# build.elapsed=1.58s
-# snapshot.write_elapsed=26ms
-# disk.snapshot_bytes=178.20 KiB
-# disk.wal_bytes=119.05 KiB
-# recovery.elapsed=2.2ms
-# recovery.ops=2790
-# mem.heap_before_recovery=273.26 KiB
-# mem.heap_after_recovery=1015.66 KiB
-# mem.heap_growth=742.40 KiB
+# build.elapsed=95.951ms
+# close.elapsed=3.02ms
+# disk.data_bytes=24.25 MiB
+# disk.wal_bytes=3.24 MiB
+# recovery.elapsed=5.748ms
+# recovery.wal_records=41
+# recovery.redo_applied=39
+# mem.heap_before_recovery=21.76 MiB
+# mem.heap_after_recovery=20.43 MiB
+# mem.heap_growth=0 B
 ```
 
 The bare lines are deterministic **facts** pinned by the regression test;
-`recovered.property_records` counts the records of `properties.bin`: the `256*3`
-node properties. Every edge here is a relationship with a handle, so since
-manifest version 6 its `1139*3` properties are stored once, in its
-`edgehandles.bin` record, and not in `properties.bin`. The lines prefixed with `# ` are volatile **telemetry** —
+`recovered.node_properties` and `recovered.rel_properties` are counted by a scan
+of every node and every relationship of the recovered store with the kernel's
+cursors: `256*3` node properties and `1139*3` relationship properties. The
+lines prefixed with `# ` are volatile **telemetry** —
 durations, on-disk bytes, and heap — that vary per run and per machine and are
 never pinned. The example persists to an `os.MkdirTemp` directory removed on
 exit, and that absolute path is deliberately kept out of the report so the
@@ -107,30 +106,37 @@ deterministic output stays byte-stable.
 
 For a persistence subject the example reports the recovery footprint and cost:
 
-- **on-disk bytes** — `disk.snapshot_bytes` (the snapshot directory) and
-  `disk.wal_bytes` (the write-ahead log);
-- **recovery wall-clock** — `recovery.elapsed` and the number of WAL ops
-  replayed (`recovery.ops`);
-- **live heap before versus after recovery** — `mem.heap_before_recovery`,
+- **on-disk bytes** — `disk.data_bytes` (the paged data files) and
+  `disk.wal_bytes` (the write-ahead log segments and control file), apparent
+  file sizes: both are allocated in large units, so the small default is
+  dominated by the fixed allocation;
+- **close and recovery wall-clock** — `close.elapsed` (the final checkpoint),
+  `recovery.elapsed`, the WAL records scanned from the checkpoint's redo
+  position (`recovery.wal_records`) and the redo blocks applied
+  (`recovery.redo_applied`);
+- **live heap before versus after the reopen** — `mem.heap_before_recovery`,
   `mem.heap_after_recovery`, and their `mem.heap_growth`, each measured after a
-  forced GC so the figure reflects reachable bytes.
+  forced GC so the figure reflects reachable bytes. The reopen loads no graph
+  into the heap: pages are read on demand through the off-heap page cache.
 
-Scale `-nodes` up and watch the snapshot bytes and recovery time grow roughly
-linearly while `weights.bit_exact` stays `true` — the durability and the
-bit-exact codec contract hold at any size.
+Scale `-nodes` up and watch the data bytes grow with the graph while the
+recovery work stays bounded by the WAL tail after the last checkpoint, and
+`weights.bit_exact` stays `true` — the durability and the bit-exact codec
+contract hold at any size.
 
 ## Key APIs
 
-- `store/recovery.OpenCtx[N, W]` / `recovery.Options[N, W]` — recover a typed graph from a WAL + snapshot directory using a codec pair, honouring context cancellation.
-- `store/recovery.Result` — recovery report: `Graph`, `WALOps`, `SnapshotHit`, `SnapshotSchemaVersion`, `SnapshotLabels`, `SnapshotProperties`, and `IsClean()`.
-- `store/txn.NewStoreWithOptions` / `txn.NewInt64Codec` / `txn.NewFloat64WeightCodec` — the typed store and the codecs that make int64 keys and float64 weights round-trip bit-for-bit.
-- `store/snapshot.WriteSnapshotFullCtx` — write the full snapshot; stamps the manifest with `snapshot.ManifestVersion` (6).
-- `graph/lpg.New` / `lpg.Float64Value` / `lpg.Int64Value` / `lpg.StringValue` / `lpg.BoolValue` — the in-memory labelled property graph and its typed property constructors.
+- `store.OpenPagedCtx[N, W]` / `store.Options[N, W]` — create, or reopen and recover, a typed paged store with a codec pair, honouring context cancellation; `Opened.PagedRecovery` reports `IsClean`, `CheckpointFound` and the recovery `Stats`.
+- `store/txn.Store.Begin` / `Tx.Commit` (`Opened.Store`) / `txn.NewInt64Codec` / `txn.NewFloat64WeightCodec` — the typed transactional store and the codecs that make int64 keys and float64 weights round-trip bit-for-bit.
+- `DB.CloseCtx` (embedded in `store.Opened`) — final checkpoint, then the WAL.
+- `lpg.Graph.View` / `graph.View.Neighbours` — read every relationship weight at one snapshot for the bit-exact check.
+- `lpg.Graph.NodePropertyCtx` / `EdgePropertyCtx` and `lpg.Float64Value` / `lpg.Int64Value` / `lpg.StringValue` / `lpg.BoolValue` — the error-returning readers and the typed property constructors.
+- `paged.Graph.BeginRead` / `PagedView` and `kernel.NodeCursor` / `kernel.RelCursor` / `kernel.PropertyCursor` — count the recovered properties by a scan at one snapshot.
 
 ## Further reading
 
-- [`store/recovery`](../../store/recovery) — the typed recovery package documentation
-- [`store/snapshot`](../../store/snapshot) — snapshot format and the manifest versions
+- [`store`](../../store) — the paged store's open, close and format gate
+- [`store/recovery`](../../store/recovery) — WAL-tail recovery of a paged store
 - [`store/txn`](../../store/txn) — the transactional store and codec API
 - [Example 04 — persistence](../04_persistence) — the string-keyed persistence round-trip
 - [Example 17 — transactional log](../17_transactional_log) — WAL + background checkpoint flow

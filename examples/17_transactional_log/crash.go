@@ -26,10 +26,10 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/internal/waltest"
-	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
+	"github.com/FlavioCFOliveira/GoGraph/store"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
@@ -57,7 +57,7 @@ const tornFramePayloadLen = 100
 // bytes replayed). Any lost committed transfer, resurrected uncommitted
 // transfer, or accepted torn frame is a module durability defect and is
 // returned as an error whose message is a deterministic repro recipe.
-func runRealCrashDemo(ctx context.Context, w io.Writer, cfg config, crashCommitted int, selfBin string) error {
+func runRealCrashDemo(ctx context.Context, w io.Writer, cfg config, crashCommitted int, selfBin string) (err error) {
 	if !crashDemoSupported {
 		return errCrashUnsupported
 	}
@@ -95,11 +95,19 @@ func runRealCrashDemo(ctx context.Context, w io.Writer, cfg config, crashCommitt
 	// Parent recovery: rebuild the ledger from disk alone (WAL only — the child
 	// runs no checkpointer, so every committed transfer is replayed from the WAL
 	// and none comes from a snapshot).
+	// Read the WAL the child left, before the reopen touches it: the open's WAL
+	// writer discards a benign torn final frame before recovery scans the log,
+	// so the scan here is where the torn tail is observed.
+	tornDetected, err := walEndsTorn(filepath.Join(dir, paged.WALFileName))
+	if err != nil {
+		return err
+	}
+
 	start := time.Now()
-	res, err := recovery.OpenCtx[string, int64](ctx, dir, recovery.Options[string, int64]{
+	o, err := store.OpenPagedCtx(ctx, dir, store.Options[string, int64]{
 		Codec:       txn.NewStringCodec(),
 		WeightCodec: txn.NewInt64WeightCodec(),
-	})
+	}, &paged.Options{PageCacheBytes: pageCacheBytes})
 	recElapsed := time.Since(start)
 	if err != nil {
 		// A benign torn tail (the crash artefact) must NOT fail-stop recovery.
@@ -108,12 +116,14 @@ func runRealCrashDemo(ctx context.Context, w io.Writer, cfg config, crashCommitt
 		return fmt.Errorf("DURABILITY: recovery fail-stopped on a benign torn tail after kill -9 (repro: -real-crash -seed %d -accounts %d -crash-committed %d): %w",
 			cfg.seed, cfg.accounts, crashCommitted, err)
 	}
-	if !res.IsClean() {
-		return fmt.Errorf("DURABILITY: recovery reports unclean — the torn tail was treated as corruption (repro: -real-crash -seed %d -accounts %d -crash-committed %d): %w",
-			cfg.seed, cfg.accounts, crashCommitted, res.TailErr)
+	defer func() { err = errors.Join(err, closeLedgerStore(ctx, o)) }()
+	res := o.PagedRecovery()
+	if res == nil || !res.IsClean() {
+		return fmt.Errorf("DURABILITY: recovery reports unclean — the torn tail was treated as corruption (repro: -real-crash -seed %d -accounts %d -crash-committed %d): %v",
+			cfg.seed, cfg.accounts, crashCommitted, res)
 	}
 
-	rec, err := verifyRecoveredLedger(res.Graph, plan, cfg, crashCommitted)
+	rec, err := verifyRecoveredLedger(ctx, o.Graph(), plan, cfg, crashCommitted)
 	if err != nil {
 		return err
 	}
@@ -122,7 +132,6 @@ func runRealCrashDemo(ctx context.Context, w io.Writer, cfg config, crashCommitt
 	conserved := rec.accountsReconciled && rec.amountSum == plannedSum
 	// TailErr is non-nil exactly when recovery observed the torn frame the child
 	// left behind; IsClean already guaranteed it was the benign torn-tail kind.
-	tornDetected := res.TailErr != nil
 
 	// Deterministic facts.
 	fmt.Fprintf(w, "crash.committed_before_kill=%d\n", crashCommitted)
@@ -133,9 +142,10 @@ func runRealCrashDemo(ctx context.Context, w io.Writer, cfg config, crashCommitt
 
 	// Volatile telemetry.
 	fmt.Fprintf(w, "# recovery.elapsed=%s\n", recElapsed.Round(time.Microsecond))
-	fmt.Fprintf(w, "# recovery.wal_bytes_replayed=%s\n", humanBytes(walOffsetBytes(res.WALEnd)))
-	fmt.Fprintf(w, "# recovery.wal_ops=%d\n", res.WALOps)
-	fmt.Fprintf(w, "# recovery.snapshot_hit=%t\n", res.SnapshotHit)
+	fmt.Fprintf(w, "# recovery.wal_bytes_scanned=%s\n", humanBytes(res.End-res.RedoLSN))
+	fmt.Fprintf(w, "# recovery.wal_records=%d\n", res.Stats.Records)
+	fmt.Fprintf(w, "# recovery.wal_commits=%d\n", res.Stats.Commits)
+	fmt.Fprintf(w, "# recovery.losers=%d\n", len(res.Losers))
 
 	if !conserved {
 		return fmt.Errorf("DURABILITY: ledger not conserved after crash recovery: debit=%d credit=%d recovered_sum=%d planned_sum=%d (repro: -real-crash -seed %d -accounts %d -crash-committed %d)",
@@ -206,24 +216,22 @@ func runCrashChild(ctx context.Context, cfg config, crashChildDir string, crashC
 		return fmt.Errorf("generate: %w", err)
 	}
 
-	walPath := filepath.Join(crashChildDir, "wal")
-	wlog, err := wal.Open(walPath)
-	if err != nil {
-		return fmt.Errorf("open WAL: %w", err)
-	}
-
-	g := lpg.New[string, int64](adjlist.Config{})
-	store := txn.NewStoreWithOptions(g, wlog, txn.Options[string, int64]{
+	walPath := filepath.Join(crashChildDir, paged.WALFileName)
+	o, err := store.OpenPagedCtx(ctx, crashChildDir, store.Options[string, int64]{
 		Codec:       txn.NewStringCodec(),
 		WeightCodec: txn.NewInt64WeightCodec(),
-	})
+	}, &paged.Options{PageCacheBytes: pageCacheBytes})
+	if err != nil {
+		return fmt.Errorf("open store: %w", err)
+	}
 
-	// Commit exactly crashCommitted transfers. Each Commit fsyncs its WAL frames
-	// before returning (Tx.Commit's group-commit SyncGroup), so on return these
-	// transfers are durable.
+	// Commit exactly crashCommitted transfers. Each Commit fsyncs the WAL
+	// before returning, so on return these transfers are durable. The store is
+	// never closed: the process is killed with it open, and nothing but the
+	// committed transfers is guaranteed on disk.
 	for i := 0; i < crashCommitted; i++ {
 		t := plan.transfers[i]
-		if err := commitTransfer(store, plan.accountIDs[t.src], plan.accountIDs[t.dst], t.amount); err != nil {
+		if err := commitTransfer(o.Store(), plan.accountIDs[t.src], plan.accountIDs[t.dst], t.amount); err != nil {
 			return fmt.Errorf("commit transfer %d: %w", i, err)
 		}
 	}
@@ -244,18 +252,18 @@ func runCrashChild(ctx context.Context, cfg config, crashChildDir string, crashC
 // transfers present with its bit-exact amount, the interrupted transfer absent,
 // and no spurious edge conjured from the torn frame. Any violation is a module
 // durability defect and is returned with a deterministic repro recipe.
-func verifyRecoveredLedger(g *lpg.Graph[string, int64], plan ledgerPlan, cfg config, crashCommitted int) (recoveryStats, error) {
+func verifyRecoveredLedger(ctx context.Context, g *lpg.Graph[string, int64], plan ledgerPlan, cfg config, crashCommitted int) (recoveryStats, error) {
+	weights, _, rels, unknown, err := readLedger(ctx, g, plan.accountIDs)
+	if err != nil {
+		return recoveryStats{}, fmt.Errorf("read recovered ledger: %w", err)
+	}
 	var rec recoveryStats
 	for i := 0; i < crashCommitted; i++ {
 		t := plan.transfers[i]
 		src, dst := plan.accountIDs[t.src], plan.accountIDs[t.dst]
-		if !g.AdjList().HasEdge(src, dst) {
-			return recoveryStats{}, fmt.Errorf("DURABILITY: recovery lost committed transfer %d (%s->%s) after kill -9 (repro: -real-crash -seed %d -accounts %d -crash-committed %d)",
-				i, src, dst, cfg.seed, cfg.accounts, crashCommitted)
-		}
-		got, ok := g.EdgeWeight(src, dst)
+		got, ok := weights[src][dst]
 		if !ok {
-			return recoveryStats{}, fmt.Errorf("DURABILITY: recovery lost the weight of committed transfer %d (%s->%s) (repro: -real-crash -seed %d -accounts %d -crash-committed %d)",
+			return recoveryStats{}, fmt.Errorf("DURABILITY: recovery lost committed transfer %d (%s->%s) after kill -9 (repro: -real-crash -seed %d -accounts %d -crash-committed %d)",
 				i, src, dst, cfg.seed, cfg.accounts, crashCommitted)
 		}
 		if got != t.amount {
@@ -266,33 +274,43 @@ func verifyRecoveredLedger(g *lpg.Graph[string, int64], plan ledgerPlan, cfg con
 		rec.amountSum += got
 	}
 
-	// The interrupted (never-committed) transfer must NOT have survived — not as
-	// its intended edge, nor as any spurious edge conjured from the torn frame.
 	inflight := plan.transfers[crashCommitted]
 	ifSrc, ifDst := plan.accountIDs[inflight.src], plan.accountIDs[inflight.dst]
-	if g.AdjList().HasEdge(ifSrc, ifDst) {
+	if _, ok := weights[ifSrc][ifDst]; ok {
 		return recoveryStats{}, fmt.Errorf("DURABILITY: recovery resurrected the uncommitted in-flight transfer (%s->%s) after kill -9 (repro: -real-crash -seed %d -accounts %d -crash-committed %d)",
 			ifSrc, ifDst, cfg.seed, cfg.accounts, crashCommitted)
 	}
 	wantEdges := uint64(crashCommitted) //nolint:gosec // G115: crashCommitted is a small positive count
-	if size := g.AdjList().Size(); size != wantEdges {
-		return recoveryStats{}, fmt.Errorf("DURABILITY: recovered edge count = %d, want %d — a torn-tail frame was accepted as data (repro: -real-crash -seed %d -accounts %d -crash-committed %d)",
-			size, crashCommitted, cfg.seed, cfg.accounts, crashCommitted)
+	if rels != wantEdges {
+		return recoveryStats{}, fmt.Errorf("DURABILITY: recovered relationship count = %d, want %d — a torn-tail frame was accepted as data (repro: -real-crash -seed %d -accounts %d -crash-committed %d)",
+			rels, crashCommitted, cfg.seed, cfg.accounts, crashCommitted)
 	}
 
-	// Double-entry reconciliation over exactly the transfers committed before
-	// the kill, read from the recovered graph itself (see reconcileNetPositions).
-	rec.debitSum, rec.creditSum, rec.accountsReconciled = reconcileNetPositions(g, plan.accountIDs, plan.transfers[:crashCommitted])
+	rec.debitSum, rec.creditSum, rec.accountsReconciled = reconcileNetPositions(weights, rels, unknown, plan.accountIDs, plan.transfers[:crashCommitted])
 	return rec, nil
 }
 
-// appendTornFrame appends a deliberately incomplete WAL frame to the tail
-// segment of the WAL at walPath: the magic, version, flags and half of a
-// payload-length field, with the rest of the header and the payload never
-// written. A wal.Reader stops at this torn tail with wal.ErrTornFrame — the
-// benign crash-after-last-fsync case recovery treats as a clean cut. It opens a
-// fresh fd (the WAL's exclusive lock is on a separate LOCK file, not the data
-// file), so it is safe alongside the still-open store writer.
+// walEndsTorn scans the paged WAL at walPath and reports whether it ends in a
+// torn final frame (wal.ErrTornFrame), the benign tail an interrupted append
+// leaves. Any other scan error is returned.
+func walEndsTorn(walPath string) (torn bool, err error) {
+	l, err := wal.OpenLogWithOptions(walPath, wal.LogOptions{FrameVersion: wal.PagedVersion})
+	if err != nil {
+		return false, fmt.Errorf("open WAL for inspection: %w", err)
+	}
+	defer func() { err = errors.Join(err, l.Close()) }()
+	for range l.Frames() {
+	}
+	switch tail := l.TailError(); {
+	case tail == nil:
+		return false, nil
+	case errors.Is(tail, wal.ErrTornFrame):
+		return true, nil
+	default:
+		return false, fmt.Errorf("WAL scan: %w", tail)
+	}
+}
+
 func appendTornFrame(walPath string) error {
 	seg, err := waltest.TailSegmentPath(walPath)
 	if err != nil {
@@ -306,7 +324,7 @@ func appendTornFrame(walPath string) error {
 	// the reader is left short of a full header.
 	partial := make([]byte, 10)
 	copy(partial[0:4], wal.Magic[:])
-	binary.LittleEndian.PutUint16(partial[4:6], wal.CurrentVersion)
+	binary.LittleEndian.PutUint16(partial[4:6], wal.PagedVersion)
 	binary.LittleEndian.PutUint16(partial[8:10], tornFramePayloadLen&0xFFFF)
 	if _, err := f.Write(partial); err != nil {
 		_ = f.Close()

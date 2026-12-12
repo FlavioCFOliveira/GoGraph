@@ -11,12 +11,15 @@ and a structural-analytics pass over the [`search`](../../search) package:
 k-core decomposition ([`search.KCore`](../../search)), the global triangle
 count and clustering coefficient ([`search.CountTriangles`](../../search)),
 the diameter ([`search.Diameter`](../../search)), and the reachable set from
-the seed user ([`search.TransitiveClosure`](../../search)). The graph is
-frozen into an immutable CSR snapshot and projected to its symmetric
-(undirected) view with `csr.CSR.BuildSymmetric` for the centrality,
-community, and structural algorithms, while the recommendation runs the
-Cypher pattern `(s)-[:FRIEND]-(f)-[:FRIEND]-(c)` over the live graph and is
-cross-checked against a manual two-hop walk over the symmetric snapshot.
+the seed user ([`search.TransitiveClosure`](../../search)). The graph lives on
+the paged engine's in-memory mode (`paged.OpenInMemory`: a private temporary
+store with no fsync, removed at close). For the centrality, community, and
+structural algorithms one snapshot of the store is projected into an
+immutable CSR (`storecsr.Build`) and then into its symmetric (undirected) view
+(`CSR.BuildSymmetricBudget`), both charged to the store's shared memory
+budget; the recommendation runs the Cypher pattern
+`(s)-[:FRIEND]-(f)-[:FRIEND]-(c)` over the store and is cross-checked against a
+manual two-hop walk over the symmetric projection.
 
 ## Domain / scenario
 
@@ -116,13 +119,14 @@ Interleaved with the facts are volatile **telemetry** lines, prefixed with
 `# `, that vary per run and per machine and are never pinned by the test:
 
 ```
-# build.elapsed=830µs
-# influence.pagerank.elapsed=186µs
+# build.elapsed=23.457ms
+# projection.elapsed=494µs
+# influence.pagerank.elapsed=75µs
 # influence.pagerank.iterations=34
-# communities.leiden.elapsed=332µs
-# communities.modularity_exact=0.724035
-# fof.walk.elapsed=32µs
-# mem.heap_alloc=488.67 KiB
+# communities.leiden.elapsed=161µs
+# communities.modularity_exact=0.726108
+# fof.walk.elapsed=2.671ms
+# mem.heap_alloc=22.22 MiB
 ```
 
 The exact PageRank float scores and the modularity to six decimals are
@@ -135,7 +139,8 @@ pins the influencer *identities*, the community-count band, and a modularity
 
 From the centrality/community row of the evidence taxonomy:
 
-- **Per-stage wall-clock** — `build.elapsed`, `influence.pagerank.elapsed`,
+- **Per-stage wall-clock** — `build.elapsed`, `projection.elapsed` (the
+  store-to-CSR projection), `influence.pagerank.elapsed`,
   `communities.leiden.elapsed`, `fof.walk.elapsed`, and the structural
   analytics (`core.kcore.elapsed`, `triangles.count.elapsed`,
   `diameter.elapsed`, `reach.tc.elapsed`).
@@ -144,7 +149,9 @@ From the centrality/community row of the evidence taxonomy:
   `diameter.allocs`, `reach.tc.allocs` (mallocs delta per analysis; note the
   `TransitiveClosure` bit-matrix is O(V²) and dominates on dense graphs).
 - **Live heap** — `mem.heap_alloc` and `mem.heap_growth` (after a forced GC,
-  so they reflect reachable bytes).
+  so they reflect reachable bytes). The store's pages live in the off-heap
+  page-cache arena; the heap holds the engine's fixed buffers (the 16 MiB WAL
+  buffer above all) and, during the analytics, the CSR projection.
 - **Result separation** — the influencer scores (`influence.rank.N.score`)
   show how cleanly the BA hubs separate from the tail.
 - **Structure** — `core.degeneracy`/`core.size` (the dense k-core),
@@ -154,20 +161,21 @@ From the centrality/community row of the evidence taxonomy:
 
 When scaling up, watch how PageRank's iteration count and wall-clock grow
 with `-users`, how the recovered community count tracks `-communities`, how
-the `TransitiveClosure` allocation grows with V², and how `mem.heap_alloc`
-grows with the edge count (≈ `users × m`).
+the `TransitiveClosure` allocation grows with V², and how the projection's
+time and size grow with the edge count (≈ `users × m`).
 
 ## Key APIs
 
-- `graph/lpg.New` / `Graph.AddNode` / `Graph.SetNodeLabel` / `Graph.SetNodeProperty` — build the labelled property graph (`User` nodes with `id`, `name`, `community`).
+- `graph/lpg/paged.OpenInMemory` / `paged.Graph.LPG` — open the graph on the paged engine and take its `*lpg.Graph` façade.
+- `lpg.Graph.AddNode` / `Graph.SetNodeLabel` / `Graph.SetNodeProperty` — build the labelled property graph (`User` nodes with `id`, `name`, `community`).
 - `graph/lpg.Graph.AddEdgeLabeled` — add each unweighted `FRIEND` relationship once, in one direction.
-- `graph/adjlist.AdjList.Compact` — right-size the adjacency arrays after the bulk build, before the read phase.
-- `graph/csr.BuildFromAdjList` / `CSR.BuildSymmetric` — freeze the live adjacency list into an immutable CSR snapshot and project it to the symmetric (undirected) snapshot the analytics read.
+- `paged.Graph.BeginRead` / `PagedView` / `ReadView.PagedSnapshot` / `ReadView.NodeIDOf` — pin one snapshot of the store and resolve user ids to store node ids.
+- `graph/csr/storecsr.Build` / `CSR.BuildSymmetricBudget` / `CSR.Release` — project the snapshot into an immutable CSR and its symmetric (undirected) form, each array charged to an account of `paged.Graph.SharedMemoryBudget` before it is allocated, and return the reservation when the analytics end.
 - `search/centrality.PageRankCtx` / `DefaultPageRankOptions` — rank users by influence; context-aware, NodeID-indexed result.
 - `search/community.LeidenCtx` / `DefaultLeidenOptions` — detect communities; the result's `Community` slice maps each `NodeID` to a cluster id.
 - `cypher.NewEngine` / `Engine.Run` — run the undirected friend-of-friend query `MATCH (s:User {id: $id})-[:FRIEND]-(f:User)-[:FRIEND]-(c:User) WHERE c <> s AND NOT (s)-[:FRIEND]-(c) RETURN c.id AS id, count(*) AS shared`.
-- `graph/adjlist.AdjList.Mapper` (`Resolve`, `Lookup`) / `CSR.NeighboursByID` — translate between ids and `NodeID`s and walk the symmetric snapshot for the independent friend-of-friend cross-check.
-- `graph/adjlist.AdjList.Neighbours` / `InNeighbours` / `HasEdge` — find the seed user's friends in both directions and skip a bridge between existing friends while building.
+- `CSR.NeighboursByID` — walk the symmetric projection for the independent friend-of-friend cross-check.
+- `lpg.Graph.HasEdge` and the undirected Cypher pattern `(:User {id:$id})-[:FRIEND]-(f:User)` — skip a bridge between existing friends and find the seed user's friends in both directions while building.
 - `search.KCoreCtx` — k-core decomposition; the graph degeneracy and the size of the densest core.
 - `search.CountTrianglesCtx` — the global triangle total, from which the clustering coefficient (transitivity) is derived.
 - `search.DiameterCtx` — the exact diameter (2-sweep lower bound + iFUB upper bound) that underwrites the small-world claim.

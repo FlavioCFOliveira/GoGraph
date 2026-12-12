@@ -1,32 +1,35 @@
 // Example 04_persistence — the full GoGraph durability path on a real
 // directory, driven at a configurable, reproducible scale.
 //
-// It builds a seeded software-supply-chain graph entirely through
-// WAL-committed transactions, takes a v2 snapshot (CSR + labels.bin +
-// properties.bin), drops every in-memory reference, then rebuilds the
-// graph from disk with [recovery.Open] and verifies the data survived.
+// It builds a seeded software-supply-chain graph entirely through committed
+// transactions on a paged store ([store.OpenPaged]: data files of 16 KiB
+// pages, a bounded page cache and a write-ahead log), closes the store, then
+// reopens it from disk and verifies the data survived.
 //
-//  1. Every mutation — nodes, labels, edges, edge labels, typed node
-//     properties, typed edge properties — is appended to the WAL and
-//     applied to the in-memory LPG inside a committed transaction, so
-//     the whole graph is durable, not just its topology.
-//  2. snapshot.WriteSnapshotFull persists the CSR view, labels.bin and
-//     properties.bin atomically alongside the WAL — a checkpoint of the
-//     label and typed-property state.
-//  3. The process "restarts": every in-memory reference is dropped and
-//     recovery.Open rebuilds the graph from the snapshot plus the WAL
-//     tail. The recovered graph is then queried back through the LPG
-//     read API to confirm counts and sample property values round-trip.
+//  1. Every mutation — nodes, labels, edges, edge types, typed node
+//     properties, typed edge properties — is buffered by a store/txn
+//     transaction and applied at commit as one storage transaction: its page
+//     changes are logged to the WAL and the commit is durable (fsync) before
+//     Commit returns, so the whole graph is durable, not just its topology.
+//  2. Close runs the store's final checkpoint: every dirty page is written
+//     back to the data files and a checkpoint record bounds the WAL tail a
+//     reopen must redo.
+//  3. The process "restarts": the store is reopened with store.OpenPaged,
+//     which recovers the WAL tail after the last checkpoint (redo, then undo
+//     of any transaction that never committed) without loading the graph into
+//     memory. The recovered store is then read back at one snapshot to confirm
+//     counts and sample property values round-trip.
 //  4. Atomicity on the abort path is demonstrated deliberately: two extra
-//     transactions run on the same store just before the snapshot — a
+//     transactions run on the same store just before the close — a
 //     committed "survivor" publication that must persist, and a "phantom"
 //     publication whose release accidentally declares a DEPENDS_ON its own
 //     owning package (a self-dependency the supply-chain invariant forbids),
 //     so it is intentionally aborted with Tx.Rollback instead of committed.
 //     After the reopen the recovered graph must equal the pre-transaction
 //     state exactly: the survivor is present, none of the phantom's nodes,
-//     edges, labels or properties are, and the WAL holds no OpCommit marker
-//     (and not one byte) of the aborted transaction. A rolled-back mutation
+//     edges, labels or properties are, and the WAL holds no COMMIT record
+//     (and not one byte) of the aborted transaction: a store/txn transaction
+//     buffers its ops and a rollback before commit never reaches the store. A rolled-back mutation
 //     that survived would be an Atomicity violation and is surfaced as a
 //     fatal error, not hidden.
 //
@@ -41,19 +44,18 @@
 // and each Release declares a random number of DEPENDS_ON edges to other
 // packages, each carrying a semver-style version constraint string and an
 // int64 weight (the declared dependency rank). PUBLISHED and DEPENDS_ON edges
-// both carry a durable int64 weight, so the WAL exercises OpAddEdgeWeighted
-// and the typed-property path carries strings, int64s and a timestamp.
+// both carry a durable int64 weight, stored in the relationship record, and
+// the typed-property path carries strings, int64s and a timestamp.
 //
 // All node and edge properties are written inside the transaction, so they
-// travel through the WAL (OpSetNodeProperty / OpSetEdgeProperty) and are
-// replayed on recovery — the v2 snapshot's labels.bin / properties.bin is the
-// checkpoint that lets recovery start from a compacted base rather than
-// replaying the whole log.
+// reach the data pages through WAL-logged page changes and are redone on
+// recovery when their pages were not yet written back; the checkpoint lets
+// recovery start at its redo position rather than at the start of the log.
 //
 // # Scale
 //
 // Run with no flags, the example builds a small, deterministic default
-// (300 packages) that persists, snapshots and recovers well under a second,
+// (300 packages) that persists, checkpoints and recovers well under a second,
 // so `go test` stays comfortably inside the short-layer budget. Every
 // dimension is a flag, so the same binary scales up to a size where the
 // persistence cost is observable:
@@ -63,7 +65,7 @@
 // The deterministic data shape — recovered node, edge and label counts and
 // the sampled property values — is reproducible for a fixed -seed; only the
 // telemetry (lines prefixed with "# ": throughput, on-disk bytes, recovery
-// wall-clock and live heap) varies between runs and machines. The store is
+// wall-clock and work, live heap) varies between runs and machines. The store is
 // written to a directory created with [os.MkdirTemp] whose path differs every
 // run and is deliberately never printed, so the report stays stable.
 package main
@@ -71,6 +73,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -82,15 +85,38 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/examples/internal/exprof"
-	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
-	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
-	"github.com/FlavioCFOliveira/GoGraph/store/snapshot"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/store"
+	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
+
+const (
+	// pageCacheBytes is the page-cache arena of the example's paged store:
+	// 16 MiB holds the default graph resident.
+	pageCacheBytes = 16 << 20
+	// closeTimeout bounds a store's close (final checkpoint included).
+	closeTimeout = 60 * time.Second
+)
+
+// openStore opens, or creates, the paged store in dir: string node keys,
+// int64 relationship weights.
+func openStore(ctx context.Context, dir string) (*store.Opened[string, int64], error) {
+	return store.OpenPagedCtx(ctx, dir, store.Options[string, int64]{
+		Codec:       txn.NewStringCodec(),
+		WeightCodec: txn.NewInt64WeightCodec(),
+	}, &paged.Options{PageCacheBytes: pageCacheBytes})
+}
+
+// closeStore closes o — final checkpoint, then the WAL — bounded by
+// closeTimeout.
+func closeStore(ctx context.Context, o *store.Opened[string, int64]) error {
+	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), closeTimeout)
+	defer cancel()
+	return o.CloseCtx(cctx)
+}
 
 // Node labels and relationship types. Centralised so the model is
 // described in exactly one place and a rename surfaces as a compile
@@ -159,7 +185,7 @@ type config struct {
 // defaultConfig returns a small, deterministic configuration whose
 // recovered facts the regression test pins. Persistence I/O makes a run
 // markedly slower than an in-memory build, so the default is kept modest:
-// it persists, snapshots and recovers in well under a second, leaving the
+// it persists, checkpoints and recovers in well under a second, leaving the
 // short-layer 60 s package budget untouched.
 func defaultConfig() config {
 	return config{
@@ -205,8 +231,8 @@ func main() {
 	}
 }
 
-// run drives the full persistence walk-through — WAL-committed
-// transactions, a v2 snapshot, then recovery from disk — and writes a
+// run drives the full persistence walk-through — committed transactions on
+// a paged store, a clean close, then recovery from disk — and writes a
 // report to w. Bare lines carry deterministic facts (recovered counts and
 // sampled property values, reproducible for a fixed seed); lines prefixed
 // with "# " carry volatile telemetry (throughput, on-disk bytes, recovery
@@ -241,7 +267,7 @@ func run(ctx context.Context, w io.Writer, cfg config) error {
 		return err
 	}
 
-	// Phase 2: drop every in-memory reference and rebuild from disk, proving
+	// Phase 2: reopen the closed store from disk, proving
 	// the committed data survived and the aborted transaction left no trace.
 	if err := restore(ctx, dir, &stats, &rb, w); err != nil {
 		return fmt.Errorf("restore: %w", err)
@@ -263,14 +289,14 @@ type commitStats struct {
 	commits     int
 	elapsed     time.Duration
 	walBytes    uint64
-	snapBytes   uint64
+	dataBytes   uint64
 	sampleDls   int64 // package[0].downloads, asserted after recovery
 }
 
 // rollbackStats captures the atomicity demonstration: the committed survivor,
 // the intentionally aborted phantom, the pre-transaction baseline the abort
 // must not disturb, and the WAL's structural proof that the abort wrote
-// nothing. The pre-tx baseline is snapshotted from the in-memory graph after
+// nothing. The pre-tx baseline is read from the store at one snapshot after
 // the survivor commit and before the phantom transaction, so it is the durable
 // state as of the last commit — exactly what the recovered graph must equal.
 type rollbackStats struct {
@@ -278,22 +304,28 @@ type rollbackStats struct {
 	phantomDep  string // the (self-referential) DEPENDS_ON target of the phantom
 
 	opsAttempted  int // mutations buffered by the aborted phantom transaction (K)
-	walMarkers    int // OpCommit markers in the WAL (genesis commits + survivor)
+	walMarkers    int // COMMIT records in the WAL (genesis commits + survivor)
 	phantomFrames int // WAL frames whose payload contains the phantom name (must be 0)
 
-	preNodes     uint64 // in-memory node count at the pre-tx baseline
-	preEdges     uint64 // in-memory edge count at the pre-tx baseline
-	preLabels    int    // distinct node labels in use at the pre-tx baseline
-	preNodeProps int    // total node properties at the pre-tx baseline
+	pre storeState // the store's state at the pre-tx baseline
 }
 
-// commit builds the seeded supply-chain graph entirely through WAL
-// transactions -- one committed transaction per package (package node,
-// release node, and their PUBLISHED/DEPENDS_ON edges) -- then runs the
-// committed-survivor / aborted-phantom atomicity contrast on the same store,
-// and takes a v2 snapshot. It returns the realised shape, the atomicity
-// demonstration's facts, and the on-disk byte footprint. The write loop polls
-// ctx for cancellation every cfg.batch packages.
+// storeState is the shape of a store at one snapshot: node and relationship
+// counts, distinct labels in use, and the total of node properties.
+type storeState struct {
+	nodes     uint64
+	edges     uint64
+	labels    int
+	nodeProps int
+}
+
+// commit builds the seeded supply-chain graph entirely through committed
+// transactions on a new paged store in dir -- one transaction per package
+// (package node, release node, and their PUBLISHED/DEPENDS_ON edges) -- then
+// runs the committed-survivor / aborted-phantom atomicity contrast on the same
+// store, and closes it (final checkpoint). It returns the realised shape, the
+// atomicity demonstration's facts, and the on-disk byte footprint. The write
+// loop polls ctx for cancellation every cfg.batch packages.
 //
 // one linear build pipeline: nodes+labels+props, then edges+props, one tx per package.
 func commit(ctx context.Context, dir string, cfg config, w io.Writer) (commitStats, rollbackStats, error) {
@@ -302,16 +334,12 @@ func commit(ctx context.Context, dir string, cfg config, w io.Writer) (commitSta
 	rng := rand.New(rand.NewSource(cfg.seed))
 	start := time.Now()
 
-	walPath := filepath.Join(dir, "wal")
-	wl, err := wal.Open(walPath)
+	walPath := filepath.Join(dir, paged.WALFileName)
+	o, err := openStore(ctx, dir)
 	if err != nil {
-		return commitStats{}, rollbackStats{}, fmt.Errorf("wal.Open: %w", err)
+		return commitStats{}, rollbackStats{}, fmt.Errorf("store.OpenPaged: %w", err)
 	}
-	g := lpg.New[string, int64](adjlist.Config{})
-	store := txn.NewStoreWithOptions(g, wl, txn.Options[string, int64]{
-		Codec:       txn.NewStringCodec(),
-		WeightCodec: txn.NewInt64WeightCodec(),
-	})
+	ts := o.Store()
 
 	// Pre-draw the package facts so dependency edges (added in the same
 	// pass) can reference any other package's stable key by index.
@@ -334,25 +362,24 @@ func commit(ctx context.Context, dir string, cfg config, w io.Writer) (commitSta
 	for i := 0; i < cfg.packages; i++ {
 		if i%cfg.batch == 0 {
 			if err := ctx.Err(); err != nil {
-				_ = wl.Close()
-				return commitStats{}, rollbackStats{}, err
+				return commitStats{}, rollbackStats{}, errors.Join(err, closeStore(ctx, o))
 			}
 		}
-		tx := store.Begin()
+		tx := ts.Begin()
 
 		// Package node, its label and typed properties.
 		pkg, rel := pkgKeys[i], relKeys[i]
 		if err := txSetNode(tx, pkg, labelPackage); err != nil {
-			return commitStats{}, rollbackStats{}, abort(tx, wl, err)
+			return commitStats{}, rollbackStats{}, abort(ctx, tx, o, err)
 		}
 		if err := tx.SetNodeProperty(pkg, propName, lpg.StringValue(pkg)); err != nil {
-			return commitStats{}, rollbackStats{}, abort(tx, wl, fmt.Errorf("set %s.name: %w", pkg, err))
+			return commitStats{}, rollbackStats{}, abort(ctx, tx, o, fmt.Errorf("set %s.name: %w", pkg, err))
 		}
 		if err := tx.SetNodeProperty(pkg, propLanguage, lpg.StringValue(languages[i%len(languages)])); err != nil {
-			return commitStats{}, rollbackStats{}, abort(tx, wl, fmt.Errorf("set %s.language: %w", pkg, err))
+			return commitStats{}, rollbackStats{}, abort(ctx, tx, o, fmt.Errorf("set %s.language: %w", pkg, err))
 		}
 		if err := tx.SetNodeProperty(pkg, propDownloads, lpg.Int64Value(downloads[i])); err != nil {
-			return commitStats{}, rollbackStats{}, abort(tx, wl, fmt.Errorf("set %s.downloads: %w", pkg, err))
+			return commitStats{}, rollbackStats{}, abort(ctx, tx, o, fmt.Errorf("set %s.downloads: %w", pkg, err))
 		}
 
 		// Release node, its label and typed properties.
@@ -361,21 +388,21 @@ func commit(ctx context.Context, dir string, cfg config, w io.Writer) (commitSta
 			st.samplePub = published
 		}
 		if err := txSetNode(tx, rel, labelRelease); err != nil {
-			return commitStats{}, rollbackStats{}, abort(tx, wl, err)
+			return commitStats{}, rollbackStats{}, abort(ctx, tx, o, err)
 		}
 		if err := tx.SetNodeProperty(rel, propCoord, lpg.StringValue(rel)); err != nil {
-			return commitStats{}, rollbackStats{}, abort(tx, wl, fmt.Errorf("set %s.coord: %w", rel, err))
+			return commitStats{}, rollbackStats{}, abort(ctx, tx, o, fmt.Errorf("set %s.coord: %w", rel, err))
 		}
 		if err := tx.SetNodeProperty(rel, propVersion, lpg.StringValue(versionOf(rel))); err != nil {
-			return commitStats{}, rollbackStats{}, abort(tx, wl, fmt.Errorf("set %s.version: %w", rel, err))
+			return commitStats{}, rollbackStats{}, abort(ctx, tx, o, fmt.Errorf("set %s.version: %w", rel, err))
 		}
 		if err := tx.SetNodeProperty(rel, propPublishedt, lpg.TimeValue(published)); err != nil {
-			return commitStats{}, rollbackStats{}, abort(tx, wl, fmt.Errorf("set %s.published: %w", rel, err))
+			return commitStats{}, rollbackStats{}, abort(ctx, tx, o, fmt.Errorf("set %s.published: %w", rel, err))
 		}
 
 		// PUBLISHED edge: the package owns its release (weight = 1).
 		if err := txAddLabeledEdge(tx, pkg, rel, 1, relPublished); err != nil {
-			return commitStats{}, rollbackStats{}, abort(tx, wl, err)
+			return commitStats{}, rollbackStats{}, abort(ctx, tx, o, err)
 		}
 		st.publishedE++
 
@@ -393,18 +420,17 @@ func commit(ctx context.Context, dir string, cfg config, w io.Writer) (commitSta
 		rank := int64(1)
 		for j := range deps {
 			if err := txAddLabeledEdge(tx, rel, pkgKeys[j], rank, relDependsOn); err != nil {
-				return commitStats{}, rollbackStats{}, abort(tx, wl, err)
+				return commitStats{}, rollbackStats{}, abort(ctx, tx, o, err)
 			}
 			if err := tx.SetEdgeProperty(rel, pkgKeys[j], propConstraint, lpg.StringValue(constraintOf(rng))); err != nil {
-				return commitStats{}, rollbackStats{}, abort(tx, wl, fmt.Errorf("set constraint: %w", err))
+				return commitStats{}, rollbackStats{}, abort(ctx, tx, o, fmt.Errorf("set constraint: %w", err))
 			}
 			st.dependsOnE++
 			rank++
 		}
 
 		if err := tx.Commit(); err != nil {
-			_ = wl.Close()
-			return commitStats{}, rollbackStats{}, fmt.Errorf("commit tx at package %d: %w", i, err)
+			return commitStats{}, rollbackStats{}, errors.Join(fmt.Errorf("commit tx at package %d: %w", i, err), closeStore(ctx, o))
 		}
 		st.commits++
 	}
@@ -413,26 +439,22 @@ func commit(ctx context.Context, dir string, cfg config, w io.Writer) (commitSta
 	// publication, then attempt a phantom publication that violates the
 	// supply-chain invariant and abort it with Rollback. The survivor must
 	// survive the reopen; the phantom must leave no trace.
-	rb, err := demonstrateAtomicRollback(store, g, pkgKeys[0])
+	rb, err := demonstrateAtomicRollback(ctx, o, pkgKeys[0])
 	if err != nil {
-		_ = wl.Close()
-		return commitStats{}, rollbackStats{}, fmt.Errorf("atomic-rollback demo: %w", err)
+		return commitStats{}, rollbackStats{}, errors.Join(fmt.Errorf("atomic-rollback demo: %w", err), closeStore(ctx, o))
 	}
 	st.commits++ // the committed survivor transaction
-	_ = wl.Close()
 
-	// Take a v2 snapshot (CSR + labels.bin + properties.bin) as a checkpoint
-	// alongside the WAL, the same protocol a background checkpointer uses. It
-	// reflects the graph after the survivor commit and the phantom rollback, so
-	// the phantom is absent from the checkpoint by construction.
-	cs := csr.BuildFromAdjList(g.AdjList())
-	snapDir := filepath.Join(dir, "snapshot")
-	if err := snapshot.WriteSnapshotFull(snapDir, cs, g); err != nil {
-		return commitStats{}, rollbackStats{}, fmt.Errorf("WriteSnapshotFull: %w", err)
+	// Close: the final checkpoint writes every dirty page back to the data
+	// files and logs a checkpoint record; then the WAL closes. It reflects the
+	// graph after the survivor commit and the phantom rollback, so the phantom
+	// is absent from the data files by construction.
+	if err := closeStore(ctx, o); err != nil {
+		return commitStats{}, rollbackStats{}, fmt.Errorf("close: %w", err)
 	}
 
-	// Structural proof, read straight from the closed WAL: exactly one OpCommit
-	// marker per committed transaction (genesis + survivor) and not a single
+	// Structural proof, read straight from the closed WAL: exactly one COMMIT
+	// record per committed transaction (genesis + survivor) and not a single
 	// byte of the aborted phantom anywhere in the log.
 	rb.walMarkers, rb.phantomFrames, err = inspectWAL(walPath, phantomPkgKey)
 	if err != nil {
@@ -440,8 +462,8 @@ func commit(ctx context.Context, dir string, cfg config, w io.Writer) (commitSta
 	}
 
 	st.elapsed = time.Since(start)
-	st.walBytes = fileSize(walPath)
-	st.snapBytes = dirSize(snapDir)
+	st.walBytes = dirSize(wal.SegmentDir(walPath)) + fileSize(walPath)
+	st.dataBytes = dirSize(filepath.Join(dir, pagefile.PagesDir))
 
 	// Deterministic facts: the realised shape the recovery phase must match.
 	fmt.Fprintf(w, "nodes.packages=%d\n", st.packages)
@@ -455,12 +477,12 @@ func commit(ctx context.Context, dir string, cfg config, w io.Writer) (commitSta
 	fmt.Fprintf(w, "wal.commit_markers=%d\n", rb.walMarkers)
 	fmt.Fprintf(w, "wal.phantom_frames=%d\n", rb.phantomFrames)
 
-	// Fail-stop: the WAL must carry one marker per committed transaction and no
+	// Fail-stop: the WAL must carry one COMMIT per committed transaction and no
 	// trace of the aborted one. A mismatch means the rolled-back transaction
 	// leaked to the durable log — an Atomicity violation, surfaced, not hidden.
 	if rb.walMarkers != st.commits {
 		return commitStats{}, rollbackStats{}, fmt.Errorf(
-			"ATOMICITY VIOLATION: WAL holds %d OpCommit markers, want %d (one per committed transaction); the aborted transaction may have leaked a marker",
+			"ATOMICITY VIOLATION: WAL holds %d COMMIT records, want %d (one per committed transaction); the aborted transaction may have leaked one",
 			rb.walMarkers, st.commits)
 	}
 	if rb.phantomFrames != 0 {
@@ -475,77 +497,82 @@ func commit(ctx context.Context, dir string, cfg config, w io.Writer) (commitSta
 	fmt.Fprintf(w, "# commit.tx_rate=%.0f tx/s\n", rate(st.commits, st.elapsed))
 	fmt.Fprintf(w, "# commit.edge_rate=%.0f edges/s\n", rate(edges, st.elapsed))
 	fmt.Fprintf(w, "# disk.wal_bytes=%s\n", humanBytes(st.walBytes))
-	fmt.Fprintf(w, "# disk.snapshot_bytes=%s\n", humanBytes(st.snapBytes))
-	fmt.Fprintf(w, "# disk.bytes_per_edge=%.1f\n", safeDiv(float64(st.walBytes+st.snapBytes), float64(edges)))
+	fmt.Fprintf(w, "# disk.data_bytes=%s\n", humanBytes(st.dataBytes))
+	fmt.Fprintf(w, "# disk.bytes_per_edge=%.1f\n", safeDiv(float64(st.walBytes+st.dataBytes), float64(edges)))
 	return st, rb, nil
 }
 
-// restore drops the in-memory graph, rebuilds it from disk with
-// recovery.Open, and verifies the recovered shape and a few sampled
-// property values against the write phase. Deterministic facts are the
-// recovered counts and sampled values; telemetry is the recovery
-// wall-clock and the live heap before vs after recovery.
+// restore reopens the store from disk with store.OpenPaged — which recovers
+// the WAL tail after the last checkpoint — and verifies the recovered shape
+// and a few sampled property values against the write phase. Deterministic
+// facts are the recovered counts and sampled values; telemetry is the
+// recovery wall-clock, its work, and the live heap before vs after the open.
 //
 // the recovery-verification step is a flat sequence of independent property round-trip checks.
-func restore(ctx context.Context, dir string, st *commitStats, rb *rollbackStats, w io.Writer) error {
+func restore(ctx context.Context, dir string, st *commitStats, rb *rollbackStats, w io.Writer) (err error) {
 	before := readMem()
 
 	start := time.Now()
-	res, err := recovery.OpenCtx[string, int64](ctx, dir, recovery.Options[string, int64]{
-		Codec:       txn.NewStringCodec(),
-		WeightCodec: txn.NewInt64WeightCodec(),
-	})
+	o, err := openStore(ctx, dir)
 	if err != nil {
-		return fmt.Errorf("recovery.OpenCtx: %w", err)
-	}
-	// A corrupt WAL is fail-stop: recovery returns a non-nil error (handled
-	// above) and IsClean reports false. Refuse to build on a corrupt log
-	// rather than silently proceeding with a damaged prefix.
-	if !res.IsClean() {
-		return fmt.Errorf("recovery: corrupt WAL: %w", res.TailErr)
+		return fmt.Errorf("store.OpenPaged: %w", err)
 	}
 	elapsed := time.Since(start)
+	defer func() { err = errors.Join(err, closeStore(ctx, o)) }()
 	after := readMem()
+	// A damaged WAL is fail-stop: the open refuses it (handled above); the
+	// outcome's IsClean reports a benign torn final frame as clean.
+	out := o.PagedRecovery()
+	if out == nil {
+		return errors.New("recovery: no paged recovery outcome")
+	}
+	if !out.IsClean() {
+		return fmt.Errorf("recovery: unclean WAL: %w", out.TailErr)
+	}
 
-	g := res.Graph
-	adj := g.AdjList()
+	pg := o.Paged()
+	g := o.Graph()
+	rec, err := readState(ctx, pg)
+	if err != nil {
+		return fmt.Errorf("read recovered state: %w", err)
+	}
 
 	// Deterministic facts: the recovered shape must match what was committed.
-	fmt.Fprintf(w, "recovered.nodes=%d\n", adj.Order())
-	fmt.Fprintf(w, "recovered.edges=%d\n", adj.Size())
-	fmt.Fprintf(w, "recovered.labels=%d\n", len(g.NodeLabelsInUse()))
-	fmt.Fprintf(w, "recovered.snapshot_hit=%t\n", res.SnapshotHit)
+	fmt.Fprintf(w, "recovered.nodes=%d\n", rec.nodes)
+	fmt.Fprintf(w, "recovered.edges=%d\n", rec.edges)
+	fmt.Fprintf(w, "recovered.labels=%d\n", rec.labels)
+	fmt.Fprintf(w, "recovered.checkpoint_found=%t\n", out.CheckpointFound)
 
 	// Sampled property round-trip: prove typed values of three kinds
-	// (string, int64, timestamp) survived the full WAL -> snapshot ->
+	// (string, int64, timestamp) survived the commit -> checkpoint ->
 	// recovery cycle. These are deterministic for a fixed seed.
 	pkg := nameOf(st.sampleCoord)
-	if !g.HasNodeLabel(pkg, labelPackage) {
-		return fmt.Errorf("recovered package %q lost its %s label", pkg, labelPackage)
+	if err := wantLabel(ctx, g, pkg, labelPackage); err != nil {
+		return err
 	}
-	if !g.HasNodeLabel(st.sampleCoord, labelRelease) {
-		return fmt.Errorf("recovered release %q lost its %s label", st.sampleCoord, labelRelease)
+	if err := wantLabel(ctx, g, st.sampleCoord, labelRelease); err != nil {
+		return err
 	}
-	if !g.HasEdgeLabel(pkg, st.sampleCoord, relPublished) {
-		return fmt.Errorf("recovered edge %q-[%s]->%q lost its label", pkg, relPublished, st.sampleCoord)
+	if ok, err := relOfType(ctx, pg, pkg, st.sampleCoord, relPublished); err != nil || !ok {
+		return errors.Join(fmt.Errorf("recovered edge %q-[%s]->%q lost its type", pkg, relPublished, st.sampleCoord), err)
 	}
 
-	if err := wantString(g, pkg, propName, pkg); err != nil {
+	if err := wantString(ctx, g, pkg, propName, pkg); err != nil {
 		return err
 	}
 	fmt.Fprintf(w, "recovered.sample_name=%s\n", pkg)
 
-	if err := wantInt64(g, pkg, propDownloads, st.sampleDls); err != nil {
+	if err := wantInt64(ctx, g, pkg, propDownloads, st.sampleDls); err != nil {
 		return err
 	}
 	fmt.Fprintf(w, "recovered.sample_downloads=%d\n", st.sampleDls)
 
-	if err := wantString(g, st.sampleCoord, propCoord, st.sampleCoord); err != nil {
+	if err := wantString(ctx, g, st.sampleCoord, propCoord, st.sampleCoord); err != nil {
 		return err
 	}
 	fmt.Fprintf(w, "recovered.sample_coord=%s\n", st.sampleCoord)
 
-	if err := wantTime(g, st.sampleCoord, propPublishedt, st.samplePub); err != nil {
+	if err := wantTime(ctx, g, st.sampleCoord, propPublishedt, st.samplePub); err != nil {
 		return err
 	}
 	fmt.Fprintf(w, "recovered.sample_published=%s\n", st.samplePub.UTC().Format("2006-01-02"))
@@ -554,20 +581,22 @@ func restore(ctx context.Context, dir string, st *commitStats, rb *rollbackStats
 	// Count how many of the phantom transaction's entities (nodes, labels, node
 	// property, both edges, edge property) survived into the recovered graph.
 	// Atomicity on the abort path demands zero.
-	applied := countPhantomSurvivors(g, adj, rb)
+	applied, err := countPhantomSurvivors(ctx, pg, g, rb)
+	if err != nil {
+		return err
+	}
 	fmt.Fprintf(w, "rollback.applied_after_reopen=%d\n", applied)
 
 	// The recovered graph must equal the pre-transaction baseline exactly —
 	// same node, edge, label and node-property counts.
-	recProps := countNodeProperties(g, adj)
-	matches := adj.Order() == rb.preNodes &&
-		adj.Size() == rb.preEdges &&
-		len(g.NodeLabelsInUse()) == rb.preLabels &&
-		recProps == rb.preNodeProps
+	matches := rec == rb.pre
 	fmt.Fprintf(w, "state.matches_pre_tx=%d\n", b2i(matches))
 
 	// The committed survivor, by contrast, must be fully present.
-	survived := survivorPresent(g, adj, rb)
+	survived, err := survivorPresent(ctx, pg, g, rb)
+	if err != nil {
+		return err
+	}
 	fmt.Fprintf(w, "survivor.present=%d\n", b2i(survived))
 
 	// Fail-stop: a rolled-back mutation that survived, a pre-tx baseline that
@@ -581,20 +610,24 @@ func restore(ctx context.Context, dir string, st *commitStats, rb *rollbackStats
 	if !matches {
 		return fmt.Errorf(
 			"ATOMICITY VIOLATION: recovered state diverged from the pre-tx baseline (nodes %d want %d, edges %d want %d, labels %d want %d, node-props %d want %d)",
-			adj.Order(), rb.preNodes, adj.Size(), rb.preEdges,
-			len(g.NodeLabelsInUse()), rb.preLabels, recProps, rb.preNodeProps)
+			rec.nodes, rb.pre.nodes, rec.edges, rb.pre.edges,
+			rec.labels, rb.pre.labels, rec.nodeProps, rb.pre.nodeProps)
 	}
 	if !survived {
 		return fmt.Errorf(
 			"DURABILITY VIOLATION: the committed survivor %q was lost after reopen", survivorPkgKey)
 	}
 
-	// Volatile telemetry: recovery cost and the live-heap footprint of the
-	// recovered graph (after a forced GC, so it reflects reachable bytes).
+	// Volatile telemetry: recovery cost and work, and the live heap before and
+	// after the open (after a forced GC, so it reflects reachable bytes). The
+	// recovered graph is not loaded into memory: its pages are read on demand
+	// through the page cache.
 	fmt.Fprintf(w, "# recovery.elapsed=%s\n", elapsed.Round(time.Microsecond))
-	fmt.Fprintf(w, "# recovery.wal_ops=%d\n", res.WALOps)
-	fmt.Fprintf(w, "# recovery.snapshot_labels=%d\n", res.SnapshotLabels)
-	fmt.Fprintf(w, "# recovery.snapshot_properties=%d\n", res.SnapshotProperties)
+	fmt.Fprintf(w, "# recovery.wal_records=%d\n", out.Stats.Records)
+	fmt.Fprintf(w, "# recovery.wal_commits=%d\n", out.Stats.Commits)
+	fmt.Fprintf(w, "# recovery.redo_applied=%d\n", out.Stats.Applied)
+	fmt.Fprintf(w, "# recovery.redo_skipped=%d\n", out.Stats.Skipped)
+	fmt.Fprintf(w, "# recovery.losers=%d\n", len(out.Losers))
 	fmt.Fprintf(w, "# mem.heap_before=%s\n", humanBytes(before.HeapAlloc))
 	fmt.Fprintf(w, "# mem.heap_after=%s\n", humanBytes(after.HeapAlloc))
 	fmt.Fprintf(w, "# mem.heap_growth=%s\n",
@@ -602,11 +635,28 @@ func restore(ctx context.Context, dir string, st *commitStats, rb *rollbackStats
 	return nil
 }
 
+// wantLabel returns an error when node does not carry label in the store.
+func wantLabel(ctx context.Context, g *lpg.Graph[string, int64], node, label string) error {
+	labels, err := g.NodeLabelsCtx(ctx, node)
+	if err != nil {
+		return fmt.Errorf("read labels of %q: %w", node, err)
+	}
+	for _, l := range labels {
+		if l == label {
+			return nil
+		}
+	}
+	return fmt.Errorf("recovered node %q lost its %s label", node, label)
+}
+
 // wantString reads a recovered string node property and returns an error
 // when it is missing or does not equal want — i.e. when the value failed to
-// round-trip through WAL replay and the snapshot.
-func wantString(g *lpg.Graph[string, int64], node, key, want string) error {
-	v, ok := g.GetNodeProperty(node, key)
+// round-trip through the store.
+func wantString(ctx context.Context, g *lpg.Graph[string, int64], node, key, want string) error {
+	v, ok, err := g.NodePropertyCtx(ctx, node, key)
+	if err != nil {
+		return fmt.Errorf("read %s.%s: %w", node, key, err)
+	}
 	if !ok {
 		return fmt.Errorf("recovered node %q lost its %s property", node, key)
 	}
@@ -618,8 +668,11 @@ func wantString(g *lpg.Graph[string, int64], node, key, want string) error {
 
 // wantInt64 reads a recovered int64 node property and returns an error when
 // it is missing or does not equal want.
-func wantInt64(g *lpg.Graph[string, int64], node, key string, want int64) error {
-	v, ok := g.GetNodeProperty(node, key)
+func wantInt64(ctx context.Context, g *lpg.Graph[string, int64], node, key string, want int64) error {
+	v, ok, err := g.NodePropertyCtx(ctx, node, key)
+	if err != nil {
+		return fmt.Errorf("read %s.%s: %w", node, key, err)
+	}
 	if !ok {
 		return fmt.Errorf("recovered node %q lost its %s property", node, key)
 	}
@@ -631,8 +684,11 @@ func wantInt64(g *lpg.Graph[string, int64], node, key string, want int64) error 
 
 // wantTime reads a recovered timestamp node property and returns an error
 // when it is missing or does not equal want.
-func wantTime(g *lpg.Graph[string, int64], node, key string, want time.Time) error {
-	v, ok := g.GetNodeProperty(node, key)
+func wantTime(ctx context.Context, g *lpg.Graph[string, int64], node, key string, want time.Time) error {
+	v, ok, err := g.NodePropertyCtx(ctx, node, key)
+	if err != nil {
+		return fmt.Errorf("read %s.%s: %w", node, key, err)
+	}
 	if !ok {
 		return fmt.Errorf("recovered node %q lost its %s property", node, key)
 	}
@@ -657,8 +713,9 @@ func txSetNode(tx *txn.Tx[string, int64], key, label string) error {
 }
 
 // txAddLabeledEdge adds a weighted directed edge and tags it with relType,
-// both inside the transaction. AddEdge persists the int64 weight through
-// OpAddEdgeWeighted; SetEdgeLabel records the relationship type.
+// both inside the transaction. The store/txn commit folds the two ops into one
+// relationship created with its type and int64 weight: a paged store fixes a
+// relationship's type at creation.
 func txAddLabeledEdge(tx *txn.Tx[string, int64], src, dst string, weight int64, relType string) error {
 	if err := tx.AddEdge(src, dst, weight); err != nil {
 		return fmt.Errorf("AddEdge %s-[%s]->%s: %w", src, relType, dst, err)
@@ -669,13 +726,11 @@ func txAddLabeledEdge(tx *txn.Tx[string, int64], src, dst string, weight int64, 
 	return nil
 }
 
-// abort rolls the transaction back and closes the WAL, wrapping the
-// triggering error so a mid-batch failure leaves the half-built tx undone
-// (Atomicity) and the WAL handle released.
-func abort(tx *txn.Tx[string, int64], wl *wal.Writer, cause error) error {
-	_ = tx.Rollback()
-	_ = wl.Close()
-	return cause
+// abort rolls the transaction back and closes the store, joining the
+// triggering error with any rollback or close error, so a mid-batch failure
+// leaves the half-built tx undone (Atomicity) and the store closed.
+func abort(ctx context.Context, tx *txn.Tx[string, int64], o *store.Opened[string, int64], cause error) error {
+	return errors.Join(cause, tx.Rollback(), closeStore(ctx, o))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -683,34 +738,35 @@ func abort(tx *txn.Tx[string, int64], wl *wal.Writer, cause error) error {
 // ─────────────────────────────────────────────────────────────────────────────
 
 // demonstrateAtomicRollback runs the committed-survivor / aborted-phantom
-// contrast on store, sharing the same WAL as the genesis build. It commits a
-// well-formed "survivor" publication (which must persist), snapshots the
-// in-memory graph as the pre-transaction baseline, then buffers a "phantom"
+// contrast on the store o, sharing the same WAL as the genesis build. It
+// commits a well-formed "survivor" publication (which must persist), reads
+// the store's state as the pre-transaction baseline, then buffers a "phantom"
 // publication and aborts it with Rollback because its release declares a
 // DEPENDS_ON its own owning package — a self-dependency the supply-chain
 // invariant forbids. survivorDep is an existing package the survivor legitimately
 // depends on (genesis package 0). It returns the demonstration's facts; the WAL
 // marker/phantom-frame counts are filled in by the caller after the WAL closes.
-func demonstrateAtomicRollback(store *txn.Store[string, int64], g *lpg.Graph[string, int64], survivorDep string) (rollbackStats, error) {
+func demonstrateAtomicRollback(ctx context.Context, o *store.Opened[string, int64], survivorDep string) (rollbackStats, error) {
 	rb := rollbackStats{survivorDep: survivorDep, phantomDep: phantomPkgKey}
+	ts := o.Store()
 
 	// (a) The committed survivor — a routine publication that satisfies every
 	// invariant, so it commits and must survive the reopen.
-	if err := commitSurvivor(store, survivorDep); err != nil {
+	if err := commitSurvivor(ts, survivorDep); err != nil {
 		return rollbackStats{}, fmt.Errorf("survivor: %w", err)
 	}
 
 	// Capture the pre-transaction baseline: the durable state as of the last
 	// commit, against which the aborted transaction must leave no trace.
-	adj := g.AdjList()
-	rb.preNodes = adj.Order()
-	rb.preEdges = adj.Size()
-	rb.preLabels = len(g.NodeLabelsInUse())
-	rb.preNodeProps = countNodeProperties(g, adj)
+	pre, err := readState(ctx, o.Paged())
+	if err != nil {
+		return rollbackStats{}, fmt.Errorf("baseline: %w", err)
+	}
+	rb.pre = pre
 
 	// (b) The aborted phantom — a publication buffered in full, then rolled
 	// back because it violates the supply-chain invariant.
-	k, err := attemptPhantom(store, phantomPkgKey, rb.phantomDep)
+	k, err := attemptPhantom(ts, phantomPkgKey, rb.phantomDep)
 	if err != nil {
 		return rollbackStats{}, fmt.Errorf("phantom: %w", err)
 	}
@@ -830,106 +886,195 @@ func buildPublication(tx *txn.Tx[string, int64], pkg, rel string, downloads int6
 }
 
 // inspectWAL reads the closed WAL back frame by frame and returns the number of
-// OpCommit markers it holds and the number of frames whose raw payload contains
+// COMMIT records it holds and the number of frames whose raw payload contains
 // phantom (the aborted transaction's package name — the string codec stores raw
-// UTF-8, so a committed phantom op would leave its bytes here). For a correct
-// module the marker count equals the number of committed transactions and the
-// phantom-frame count is zero: the aborted transaction wrote neither a marker
-// nor a single op frame.
+// UTF-8, so any page change carrying the phantom's key or name would leave its
+// bytes here). For a correct module the COMMIT count equals the number of
+// committed transactions and the phantom-frame count is zero: the aborted
+// transaction was buffered in its store/txn op buffer and rolled back before
+// commit, so it never began a storage transaction and wrote nothing.
 func inspectWAL(walPath, phantom string) (markers, phantomFrames int, err error) {
-	r, err := wal.OpenReader(walPath)
+	l, err := wal.OpenLogWithOptions(walPath, wal.LogOptions{FrameVersion: wal.PagedVersion})
 	if err != nil {
-		return 0, 0, fmt.Errorf("wal.OpenReader: %w", err)
+		return 0, 0, fmt.Errorf("wal.OpenLogWithOptions: %w", err)
 	}
-	defer func() { _ = r.Close() }()
+	defer func() { err = errors.Join(err, l.Close()) }()
 
 	needle := []byte(phantom)
-	for f := range r.Frames() {
-		if op, derr := recovery.Decode(f.Payload); derr == nil && op.Kind == txn.OpCommit {
+	for f := range l.Frames() {
+		rec, derr := wal.DecodeRecord(f.Payload)
+		if derr != nil {
+			return markers, phantomFrames, fmt.Errorf("decode WAL record: %w", derr)
+		}
+		if rec.Type() == wal.RecCommit {
 			markers++
 		}
 		if bytes.Contains(f.Payload, needle) {
 			phantomFrames++
 		}
 	}
-	if te := r.TailError(); te != nil {
+	if te := l.TailError(); te != nil {
 		return markers, phantomFrames, fmt.Errorf("wal tail: %w", te)
 	}
 	return markers, phantomFrames, nil
 }
 
-// countNodeProperties returns the total number of node properties in g, walking
-// every interned node via the mapper. It is used to snapshot the pre-tx
-// baseline and to confirm the recovered graph carries exactly the same number
-// of node properties — a rolled-back property write would inflate the count.
-func countNodeProperties(g *lpg.Graph[string, int64], adj *adjlist.AdjList[string, int64]) int {
-	total := 0
-	adj.Mapper().Walk(func(id graph.NodeID, _ string) bool {
-		g.NodePropertiesByIDFunc(id, func(string, lpg.PropertyValue) { total++ })
-		return true
+// readState reads the shape of the store pg at one snapshot: the node and
+// relationship counts, the distinct labels in use, and the total of node
+// properties, counted by one scan of every node with its property cursor. It
+// is used for the pre-tx baseline and for the recovered graph, which must
+// carry exactly the same figures — a rolled-back write would inflate one.
+func readState(ctx context.Context, pg *paged.Graph[string, int64]) (st storeState, err error) {
+	snap := pg.BeginRead()
+	defer pg.EndRead(snap)
+	v, ok := pg.PagedView(snap).(*paged.ReadView[string, int64])
+	if !ok {
+		return st, fmt.Errorf("paged view: unexpected type %T", pg.PagedView(snap))
+	}
+	if st.nodes, err = v.Order(ctx); err != nil {
+		return st, fmt.Errorf("order: %w", err)
+	}
+	if st.edges, err = v.Size(ctx); err != nil {
+		return st, fmt.Errorf("size: %w", err)
+	}
+	labels, err := v.LabelsInUse(ctx)
+	if err != nil {
+		return st, fmt.Errorf("labels in use: %w", err)
+	}
+	st.labels = len(labels)
+
+	k := pg.Kernel()
+	nc, pc := k.NodeCursor(), k.PropertyCursor()
+	defer nc.Close()
+	defer pc.Close()
+	nc.Scan(ctx, v.PagedSnapshot(), 0, 0)
+	for nc.Next() {
+		if err := nc.Properties(pc); err != nil {
+			return st, fmt.Errorf("properties of node %d: %w", nc.ID(), err)
+		}
+		for pc.Next() {
+			st.nodeProps++
+		}
+		if err := pc.Err(); err != nil {
+			return st, fmt.Errorf("properties of node %d: %w", nc.ID(), err)
+		}
+	}
+	if err := nc.Err(); err != nil {
+		return st, fmt.Errorf("node scan: %w", err)
+	}
+	return st, nil
+}
+
+// withView runs fn on a read view of pg pinned at one snapshot.
+func withView(pg *paged.Graph[string, int64], fn func(v *paged.ReadView[string, int64]) error) error {
+	snap := pg.BeginRead()
+	defer pg.EndRead(snap)
+	v, ok := pg.PagedView(snap).(*paged.ReadView[string, int64])
+	if !ok {
+		return fmt.Errorf("paged view: unexpected type %T", pg.PagedView(snap))
+	}
+	return fn(v)
+}
+
+// relOfType reports whether a relationship of type typ runs from src to dst.
+func relOfType(ctx context.Context, pg *paged.Graph[string, int64], src, dst, typ string) (found bool, err error) {
+	err = withView(pg, func(v *paged.ReadView[string, int64]) error {
+		s, okS, err := v.NodeIDOf(ctx, src)
+		if err != nil || !okS {
+			return err
+		}
+		d, okD, err := v.NodeIDOf(ctx, dst)
+		if err != nil || !okD {
+			return err
+		}
+		rels, err := v.RelsBetween(ctx, s, d)
+		if err != nil {
+			return err
+		}
+		for _, r := range rels {
+			if r.Type == typ {
+				found = true
+			}
+		}
+		return nil
 	})
-	return total
+	return found, err
+}
+
+// nodeExists reports whether a node keyed key exists in pg.
+func nodeExists(ctx context.Context, pg *paged.Graph[string, int64], key string) (ok bool, err error) {
+	err = withView(pg, func(v *paged.ReadView[string, int64]) error {
+		_, ok, err = v.NodeIDOf(ctx, key)
+		return err
+	})
+	return ok, err
+}
+
+// hasLabel reports whether node carries label; an absent node has none.
+func hasLabel(ctx context.Context, g *lpg.Graph[string, int64], node, label string) (bool, error) {
+	labels, err := g.NodeLabelsCtx(ctx, node)
+	if err != nil {
+		return false, err
+	}
+	for _, l := range labels {
+		if l == label {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // countPhantomSurvivors counts how many of the aborted phantom transaction's
 // entities are present in the recovered graph: the two nodes, the node label,
 // a node property, both edges, and the edge property. Atomicity on the abort
 // path requires the result to be zero.
-func countPhantomSurvivors(g *lpg.Graph[string, int64], adj *adjlist.AdjList[string, int64], rb *rollbackStats) int {
+func countPhantomSurvivors(ctx context.Context, pg *paged.Graph[string, int64], g *lpg.Graph[string, int64], rb *rollbackStats) (int, error) {
 	n := 0
-	if _, ok := adj.Mapper().Lookup(phantomPkgKey); ok {
-		n++ // phantom package node
+	var errs []error
+	count := func(present bool, err error) {
+		errs = append(errs, err)
+		if present && err == nil {
+			n++
+		}
 	}
-	if _, ok := adj.Mapper().Lookup(phantomRelKey); ok {
-		n++ // phantom release node
+	count(nodeExists(ctx, pg, phantomPkgKey)) // phantom package node
+	count(nodeExists(ctx, pg, phantomRelKey)) // phantom release node
+	count(hasLabel(ctx, g, phantomPkgKey, labelPackage))
+	_, ok, err := g.NodePropertyCtx(ctx, phantomPkgKey, propName)
+	count(ok, err)                                      // phantom node property
+	count(g.HasEdge(ctx, phantomPkgKey, phantomRelKey)) // phantom PUBLISHED edge
+	count(g.HasEdge(ctx, phantomRelKey, rb.phantomDep)) // phantom DEPENDS_ON (self-dependency) edge
+	_, ok, err = g.EdgePropertyCtx(ctx, phantomRelKey, rb.phantomDep, propConstraint)
+	count(ok, err) // phantom edge property
+	if err := errors.Join(errs...); err != nil {
+		return 0, fmt.Errorf("probe phantom: %w", err)
 	}
-	if g.HasNodeLabel(phantomPkgKey, labelPackage) {
-		n++ // phantom node label
-	}
-	if _, ok := g.GetNodeProperty(phantomPkgKey, propName); ok {
-		n++ // phantom node property
-	}
-	if adj.HasEdge(phantomPkgKey, phantomRelKey) {
-		n++ // phantom PUBLISHED edge
-	}
-	if adj.HasEdge(phantomRelKey, rb.phantomDep) {
-		n++ // phantom DEPENDS_ON (self-dependency) edge
-	}
-	if _, ok := g.GetEdgeProperty(phantomRelKey, rb.phantomDep, propConstraint); ok {
-		n++ // phantom edge property
-	}
-	return n
+	return n, nil
 }
 
 // survivorPresent reports whether every entity of the committed survivor
 // transaction is present in the recovered graph — the two nodes, both labels,
-// a node property, both edges, and the edge property.
-func survivorPresent(g *lpg.Graph[string, int64], adj *adjlist.AdjList[string, int64], rb *rollbackStats) bool {
-	if _, ok := adj.Mapper().Lookup(survivorPkgKey); !ok {
-		return false
+// a node property, both edges with their types, and the edge property.
+func survivorPresent(ctx context.Context, pg *paged.Graph[string, int64], g *lpg.Graph[string, int64], rb *rollbackStats) (bool, error) {
+	all := true
+	var errs []error
+	need := func(present bool, err error) {
+		errs = append(errs, err)
+		all = all && present && err == nil
 	}
-	if !g.HasNodeLabel(survivorPkgKey, labelPackage) {
-		return false
+	need(nodeExists(ctx, pg, survivorPkgKey))
+	need(hasLabel(ctx, g, survivorPkgKey, labelPackage))
+	_, ok, err := g.NodePropertyCtx(ctx, survivorPkgKey, propName)
+	need(ok, err)
+	need(hasLabel(ctx, g, survivorRelKey, labelRelease))
+	need(relOfType(ctx, pg, survivorPkgKey, survivorRelKey, relPublished))
+	need(relOfType(ctx, pg, survivorRelKey, rb.survivorDep, relDependsOn))
+	_, ok, err = g.EdgePropertyCtx(ctx, survivorRelKey, rb.survivorDep, propConstraint)
+	need(ok, err)
+	if err := errors.Join(errs...); err != nil {
+		return false, fmt.Errorf("probe survivor: %w", err)
 	}
-	if _, ok := g.GetNodeProperty(survivorPkgKey, propName); !ok {
-		return false
-	}
-	if !g.HasNodeLabel(survivorRelKey, labelRelease) {
-		return false
-	}
-	if !adj.HasEdge(survivorPkgKey, survivorRelKey) { // PUBLISHED
-		return false
-	}
-	if !g.HasEdgeLabel(survivorPkgKey, survivorRelKey, relPublished) {
-		return false
-	}
-	if !adj.HasEdge(survivorRelKey, rb.survivorDep) { // DEPENDS_ON
-		return false
-	}
-	if _, ok := g.GetEdgeProperty(survivorRelKey, rb.survivorDep, propConstraint); !ok {
-		return false
-	}
-	return true
+	return all, nil
 }
 
 // b2i maps a boolean invariant to a deterministic 1/0 fact value.
@@ -1097,7 +1242,7 @@ func fileSize(path string) uint64 {
 }
 
 // dirSize returns the total size in bytes of every regular file under dir,
-// or 0 on error. Used for the on-disk snapshot footprint telemetry.
+// or 0 on error. Used for the on-disk footprint telemetry.
 func dirSize(dir string) uint64 {
 	var total uint64
 	_ = filepath.Walk(dir, func(_ string, info os.FileInfo, err error) error {

@@ -11,9 +11,9 @@ production deployment rather than a stress case:
   path: a few microseconds, and users wait on it.
 - **Analytics** — one goroutine running a reporting query, an unbounded
   self-join over every account. Seconds, not microseconds.
-- **Ingest** — a writer committing a node every 100 ms through the WAL-backed
-  engine, so each write takes the exclusive visibility barrier and pays a real
-  `fsync`.
+- **Ingest** — a writer committing a node every 100 ms through a durable
+  paged store (`store.OpenPaged`), so each write is a storage transaction that
+  pays a real WAL `fsync`.
 
 ## Objective
 
@@ -31,12 +31,14 @@ one role blocking another rather than of shared CPU.
 This is the instrument for rmp **#2274** and the acceptance evidence for the
 MVCC programme in [`docs/design-mvcc-delta-chains.md`](../../docs/design-mvcc-delta-chains.md).
 
-`Engine.Run` holds the graph read barrier across a query's whole execution, a
-write takes that barrier exclusively, and Go's `sync.RWMutex` prefers a waiting
-writer — so once the writer queues behind the long read, every reader arriving
-after it parks until the long read finishes. When the programme's phase P4
-retires the read barrier, the numbers below should change and this example is
-how that is demonstrated.
+On the in-memory engine `Engine.Run` held the graph read barrier across a
+query's whole execution, a write took that barrier exclusively, and Go's
+`sync.RWMutex` prefers a waiting writer — so once the writer queued behind the
+long read, every reader arriving after it parked until the long read finished
+(`readers_starved=1`). The example now runs on the paged engine, where a read
+pins an MVCC snapshot and takes no graph-wide barrier, and a write is a storage
+transaction that claims only the records it changes: the measurement below
+shows the combination no longer starves the point readers.
 
 No other example covers this. Example 27 certifies transactional isolation —
 *correctness* under concurrency; example 20 measures read scaling over an
@@ -52,37 +54,39 @@ in which the effect cannot appear.
 | analytical query duration | the effect lasts exactly as long as this, so it is reported, not assumed |
 | writes completed | confirms the ingest role really ran |
 | `verdict.worst_read_vs_analytics` | the ratio that names the defect: ≈1 means the point query waited out the whole report |
-| `mvcc.label_deltas`, `mvcc.prop_deltas` | the versioning substrate's live records — the memory a reclamation phase owes |
+| `mvcc.undo_live_bytes` | the paged engine's live undo space — the older record versions kept for readers, the memory purge owes back |
+| `mvcc.commits`, `mvcc.aborts` | storage transactions committed and refused during the run |
 | heap bytes | the resource axis |
 
 ## Running it
 
 ```bash
 cd examples/35_mvcc_mixed_workload
-go run .                      # ~4 s
+go run .                      # ~5 s
 go run . -nodes 20000         # the analytical query grows to ~95 s
 go run . -readers 16 -phase-window 2s
 ```
 
-Sample output (Apple M4, 10 cores, defaults):
+Sample output on the paged engine (Apple M4, 10 cores, defaults, store on a
+RAM drive, a loaded host):
 
 ```
-# analytics.duration=402ms
-# phase.baseline.throughput_ops=450867.1          max=991µs
-# phase.analytics_only.throughput_ops=372998.6    max=355µs
-# phase.writer_only.throughput_ops=422962.9       max=11.133ms
-# phase.analytics_and_writer.throughput_ops=40914.3   max=799.871ms
-# verdict.throughput_collapse=11.0x
-# verdict.max_latency_amplification=807.3x
-# verdict.worst_read_vs_analytics=1.99
-readers_starved=1
+# analytics.duration=1.803s
+# phase.baseline.throughput_ops=162382.9              max=32.87ms
+# phase.analytics_only.throughput_ops=143614.3        max=37.853ms
+# phase.writer_only.throughput_ops=168291.4           max=39.698ms
+# phase.analytics_and_writer.throughput_ops=133238.6  max=24.622ms
+# verdict.throughput_collapse=1.2x
+# verdict.max_latency_amplification=0.7x
+# verdict.worst_read_vs_analytics=0.01
+readers_starved=0
 ```
 
-Read the middle two rows first: **each role alone is nearly free.** A concurrent
-analytical query costs the readers nothing; a concurrent writer costs them
-nothing. Only together do they collapse — and the worst point read grows to
-about twice the analytical query's duration, meaning it waited out two of them
-back to back.
+Read the middle two rows first: each role alone costs the readers little. On
+the in-memory engine only the combination collapsed (11.0x throughput, 807.3x
+worst latency, the worst read about twice the analytical query); on the paged
+engine the combination costs about what the roles cost alone, and the worst
+point read is about 1 % of the analytical query.
 
 ## Two notes on the measurement
 

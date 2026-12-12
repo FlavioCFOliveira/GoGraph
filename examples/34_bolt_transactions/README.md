@@ -28,9 +28,12 @@ handler — so a real credential handler is wired here rather than `NoAuth`.
 ## Domain / scenario
 
 A small user directory: `-persons` deterministically-named `:Person` nodes in
-an in-memory multigraph engine. Each scenario is driven once, in sequence, so
-the node-count assertions around the committed and rolled-back writes are
-deterministic.
+a graph on the paged engine's in-memory mode (`paged.OpenInMemory`: a private
+temporary store with no fsync, removed when the graph closes). Each Bolt
+transaction is a storage transaction of that engine, so the rolled-back
+`CREATE` is undone by the engine's abort. Each scenario is driven once, in
+sequence, so the node-count assertions around the committed and rolled-back
+writes are deterministic.
 
 ## How to run
 

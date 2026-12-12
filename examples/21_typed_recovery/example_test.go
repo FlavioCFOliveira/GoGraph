@@ -27,9 +27,10 @@ func TestRun(t *testing.T) {
 		"config.seed":                "1",
 		"recovered.nodes":            "256",
 		"recovered.edges":            "1139",
-		"recovered.label_records":    "1395",
-		"recovered.property_records": "768",  // properties.bin: 256*3 node props; the 1139*3 edge props are in edgehandles.bin (v6)
-		"recovered.schema_version":   "v6",   // snapshot.ManifestVersion, stamped on every manifest
+		"recovered.labels_in_use":    "2",    // STATION and HUB
+		"recovered.node_properties":  "768",  // 256 nodes x 3 typed properties
+		"recovered.rel_properties":   "3417", // 1139 relationships x 3 typed properties
+		"recovered.checkpoint_found": "true", // the reopen started at the close's checkpoint
 		"weights.verified":           "1139", // every recovered edge checked
 		"weights.bit_exact":          "true", // float64 weights survived bit-for-bit
 	}
@@ -81,8 +82,8 @@ func TestRunBitExactScaled(t *testing.T) {
 		t.Errorf("weights.verified (%s) != recovered.edges (%s)",
 			facts["weights.verified"], facts["recovered.edges"])
 	}
-	if facts["recovered.schema_version"] != "v6" {
-		t.Errorf("recovered.schema_version = %q, want v6", facts["recovered.schema_version"])
+	if facts["recovered.checkpoint_found"] != "true" {
+		t.Errorf("recovered.checkpoint_found = %q, want true", facts["recovered.checkpoint_found"])
 	}
 }
 

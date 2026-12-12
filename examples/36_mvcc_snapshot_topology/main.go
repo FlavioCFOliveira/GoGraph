@@ -22,8 +22,18 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/examples/internal/exprof"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/store/txn"
+)
+
+const (
+	// pageCacheBytes is the page-cache arena of the example's paged store.
+	// The graph holds one hub and a few hundred spokes, so 4 MiB keeps every
+	// page resident: the instrument measures isolation, not I/O.
+	pageCacheBytes = 4 << 20
+	// closeTimeout bounds the graph's close (final checkpoint and store
+	// removal).
+	closeTimeout = 30 * time.Second
 )
 
 // config is the example's tunable surface.
@@ -250,7 +260,11 @@ type stats struct {
 	haveViolation  bool
 	elapsed        time.Duration
 	readLatencies  []time.Duration
-	versionsPeak   int64
+	// undoPeak is the largest live undo space the readers sampled: on the
+	// paged engine the newest version of a record is stored in place and
+	// every older version a reader may still need lives in undo pages, so
+	// live undo bytes are the memory the version substrate holds.
+	undoPeak int64
 	// readErrors counts observation queries that FAILED, which is a distinct
 	// finding from one that returned an illegal answer.
 	readErrors   int64
@@ -265,13 +279,30 @@ type stats struct {
 	churnDeletes int64
 }
 
-func run(ctx context.Context, w io.Writer, cfg config) error {
+func run(ctx context.Context, w io.Writer, cfg config) (err error) {
 	if err := cfg.validate(); err != nil {
 		return err
 	}
 	base := readMem()
 
-	g := lpg.New[string, float64](adjlist.Config{})
+	// The graph lives on the paged engine's in-memory mode: a private
+	// temporary store with no fsync, removed when the graph closes. Every
+	// Cypher statement below is a storage transaction of that engine, and
+	// every read runs at a snapshot of its MVCC clock.
+	pg, err := paged.OpenInMemory(ctx, paged.Config[string, float64]{
+		Codec:       txn.NewStringCodec(),
+		WeightCodec: txn.NewFloat64WeightCodec(),
+	}, &paged.Options{PageCacheBytes: pageCacheBytes})
+	if err != nil {
+		return fmt.Errorf("open paged graph: %w", err)
+	}
+	g := pg.LPG()
+	defer func() {
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), closeTimeout)
+		defer cancel()
+		err = errors.Join(err, g.CloseCtx(cctx))
+	}()
+	undoStore := pg.Components().Undo
 	eng := cypher.NewEngine(g)
 
 	// An index on :Hub(id) so the observation query anchors by seek rather than
@@ -392,8 +423,8 @@ func run(ctx context.Context, w io.Writer, cfg config) error {
 				if o.violates() && !st.haveViolation {
 					st.haveViolation, st.firstViolation = true, o
 				}
-				if v := g.VersionCount(); v > st.versionsPeak {
-					st.versionsPeak = v
+				if v := undoStore.LiveUndoBytes(); v > st.undoPeak {
+					st.undoPeak = v
 				}
 				mu.Unlock()
 			}
@@ -567,7 +598,7 @@ func report(ctx context.Context, w io.Writer, eng *cypher.Engine, cfg config, st
 	}{{"p50", 0.50}, {"p99", 0.99}, {"max", 1.0}} {
 		fmt.Fprintf(w, "# reader.%s=%s\n", q.name, percentile(st.readLatencies, q.p).Round(time.Nanosecond))
 	}
-	fmt.Fprintf(w, "# mvcc.versions_peak=%d\n", st.versionsPeak)
+	fmt.Fprintf(w, "# mvcc.undo_live_bytes_peak=%d\n", st.undoPeak)
 	fmt.Fprintf(w, "# mem.heap_alloc=%s\n", humanBytes(after.HeapAlloc))
 	fmt.Fprintf(w, "# mem.heap_growth=%s\n", humanBytes(saturatingSub(after.HeapAlloc, base.HeapAlloc)))
 

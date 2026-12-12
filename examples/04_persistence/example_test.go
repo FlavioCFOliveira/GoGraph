@@ -93,7 +93,7 @@ func TestRun(t *testing.T) {
 	if got := facts["rollback.ops_attempted"]; got != phantomOps {
 		t.Errorf("rollback.ops_attempted = %d, want %d", got, phantomOps)
 	}
-	// The WAL holds one OpCommit marker per committed transaction — every
+	// The WAL holds one COMMIT record per committed transaction — every
 	// genesis commit plus the single survivor — and none for the aborted one.
 	if got, want := facts["wal.commit_markers"], int64(cfg.packages+1); got != want {
 		t.Errorf("wal.commit_markers = %d, want %d (genesis + survivor, phantom leaves none)", got, want)
@@ -123,9 +123,10 @@ func TestRun(t *testing.T) {
 		t.Errorf("recovered.labels = %d, want 2", got)
 	}
 
-	// Recovery hit the snapshot rather than replaying from an empty base.
-	if !boolFact(t, out, "recovered.snapshot_hit") {
-		t.Error("recovered.snapshot_hit = false, want true")
+	// Recovery started from the close's checkpoint rather than from the
+	// start of the log.
+	if !boolFact(t, out, "recovered.checkpoint_found") {
+		t.Error("recovered.checkpoint_found = false, want true")
 	}
 
 	// Sampled string and int64 property values round-tripped. The concrete

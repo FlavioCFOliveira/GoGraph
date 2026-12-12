@@ -6,8 +6,17 @@
 // example 26: it models a realistic employee directory at a configurable
 // scale, drives it through the [graph/query] engine's index-backed
 // predicates, and reports the evidence that matters for an LPG — build
-// throughput, index-backed query latency, live heap and bytes per node — while
-// pinning the deterministic shape with a regression test.
+// throughput, index-backed query latency, live heap and the store's on-disk
+// bytes per node — while pinning the deterministic shape with a regression
+// test.
+//
+// # Engine
+//
+// The graph lives on the paged engine's in-memory mode (paged.OpenInMemory: a
+// private temporary store with no fsync, removed when the graph closes). Every
+// lpg.Graph write is one storage transaction; the queries run on the
+// store-backed query engine (query.NewStore), which reads one snapshot through
+// the store's cursors.
 //
 // # Model
 //
@@ -35,9 +44,10 @@
 //
 // # Queries
 //
-// The label index (Roaring bitmaps over labels) and the per-property value
-// index back four representative point lookups, each reported as a
-// deterministic match count plus a volatile latency line:
+// The label token index and two property indexes (Person.dept and
+// Person.active, created before the build and maintained by every write) back
+// four representative point lookups, each reported as a deterministic match
+// count plus a volatile latency line:
 //
 //	MATCH (p:Person)                            -> count of persons
 //	MATCH (p:Person:Manager)                    -> count of managers (label intersection)
@@ -46,7 +56,7 @@
 //	MATCH (m:Manager)-->(o:Org)                 -> orgs reachable one hop from a manager
 //
 // For a fixed sample person the example then reads its five typed properties
-// back out through [lpg.Graph.GetNodeProperty], demonstrating typed property
+// back out through [lpg.Graph.NodePropertyCtx], demonstrating typed property
 // RETRIEVAL — the other half of the round trip.
 //
 // # Scale
@@ -64,21 +74,38 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"math/rand"
 	"os"
+	"path/filepath"
 	"runtime"
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/examples/internal/exprof"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/schema"
 	"github.com/FlavioCFOliveira/GoGraph/graph/query"
+	"github.com/FlavioCFOliveira/GoGraph/store/record"
+	"github.com/FlavioCFOliveira/GoGraph/store/txn"
+)
+
+const (
+	// pageCacheBytes is the page-cache arena of the example's paged store:
+	// 64 MiB, the engine's default, which holds the default directory
+	// resident.
+	pageCacheBytes = 64 << 20
+	// closeTimeout bounds the graph's close (final checkpoint and store
+	// removal).
+	closeTimeout = 30 * time.Second
+	// indexKindBTree is the ordered property index kind (storage format
+	// §12.3 subKind 2, cypher.IndexKind numbering).
+	indexKindBTree = 2
 )
 
 // Node labels, relationship type, and property keys. Centralised so the model
@@ -187,7 +214,7 @@ func main() {
 // carry volatile telemetry (durations, throughput, heap figures) that vary per
 // run and per machine. All output goes to w so a test can capture and assert
 // on the deterministic lines.
-func run(ctx context.Context, w io.Writer, cfg config) error {
+func run(ctx context.Context, w io.Writer, cfg config) (err error) {
 	if err := cfg.validate(); err != nil {
 		return fmt.Errorf("config: %w", err)
 	}
@@ -201,7 +228,18 @@ func run(ctx context.Context, w io.Writer, cfg config) error {
 
 	base := readMem()
 
-	g := lpg.New[string, int64](adjlist.Config{})
+	pg, err := openGraph(ctx)
+	if err != nil {
+		return err
+	}
+	g := pg.LPG()
+	defer func() { err = errors.Join(err, closeGraph(ctx, g)) }()
+
+	// The two property indexes the queries seek through. Created on the empty
+	// store, they are ONLINE at once and every write below maintains them.
+	if err := createIndexes(ctx, pg); err != nil {
+		return err
+	}
 
 	// Optional schema: declare the labels and the typed property keys, then
 	// install it as the graph's validator so every property write is
@@ -218,13 +256,10 @@ func run(ctx context.Context, w io.Writer, cfg config) error {
 	}
 
 	// This is a build-then-query workload: the graph is fully assembled above
-	// and only read from here on. Compact right-sizes the adjacency backing
-	// arrays so the resident-heap figures below reflect the tight arrays the
-	// query phase runs against.
+	// and only read from here on.
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	g.AdjList().Compact(ctx)
 
 	fmt.Fprintf(w, "nodes.persons=%d\n", stats.persons)
 	fmt.Fprintf(w, "nodes.orgs=%d\n", stats.orgs)
@@ -238,29 +273,91 @@ func run(ctx context.Context, w io.Writer, cfg config) error {
 	fmt.Fprintf(w, "# mem.heap_growth=%s\n", humanBytes(built.HeapAlloc-base.HeapAlloc))
 	fmt.Fprintf(w, "# mem.total_alloc=%s\n", humanBytes(built.TotalAlloc-base.TotalAlloc))
 	fmt.Fprintf(w, "# mem.num_gc=%d\n", built.NumGC-base.NumGC)
-	fmt.Fprintf(w, "# bytes_per_node=%.1f\n",
-		safeDiv(float64(built.HeapAlloc-base.HeapAlloc), float64(totalNodes)))
+	// The graph's records live in the store's data files (cached in the
+	// off-heap page-cache arena), not on the Go heap, so its footprint is the
+	// store directory's size.
+	disk, err := dirBytes(pg.Components().Dir)
+	if err != nil {
+		return fmt.Errorf("store size: %w", err)
+	}
+	fmt.Fprintf(w, "# store.disk_bytes=%s\n", humanBytes(disk))
+	fmt.Fprintf(w, "# store.disk_bytes_per_node=%.1f\n", safeDiv(float64(disk), float64(totalNodes)))
 
-	// Freeze the live graph into the immutable CSR snapshot the query engine
-	// reads for adjacency, then run the index-backed query battery.
-	c := csr.BuildFromAdjList(g.AdjList())
-	eng := query.New(g, c)
+	// Run the index-backed query battery on the store-backed query engine.
+	eng := query.NewStore(pg)
 	if err := runQueries(ctx, eng, w); err != nil {
 		return fmt.Errorf("queries: %w", err)
 	}
 
 	// Typed property read-back for a fixed sample person.
-	if err := readBack(g, stats.samplePerson, w); err != nil {
+	if err := readBack(ctx, g, stats.samplePerson, w); err != nil {
 		return fmt.Errorf("read-back: %w", err)
 	}
 	return nil
 }
 
+// openGraph opens the example's graph on the paged engine's in-memory mode:
+// a private temporary store with no fsync, removed when the graph closes.
+func openGraph(ctx context.Context) (*paged.Graph[string, int64], error) {
+	pg, err := paged.OpenInMemory(ctx, paged.Config[string, int64]{
+		Codec:       txn.NewStringCodec(),
+		WeightCodec: txn.NewInt64WeightCodec(),
+	}, &paged.Options{PageCacheBytes: pageCacheBytes})
+	if err != nil {
+		return nil, fmt.Errorf("open paged graph: %w", err)
+	}
+	return pg, nil
+}
+
+// closeGraph closes g, which closes its paged store and removes its
+// directory, bounded by closeTimeout.
+func closeGraph(ctx context.Context, g *lpg.Graph[string, int64]) error {
+	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), closeTimeout)
+	defer cancel()
+	return g.CloseCtx(cctx)
+}
+
+// createIndexes creates the ordered property indexes on Person.dept and
+// Person.active that the two property lookups seek through.
+func createIndexes(ctx context.Context, pg *paged.Graph[string, int64]) error {
+	for _, key := range []string{propDept, propActive} {
+		if _, err := pg.CreateIndex(ctx, paged.IndexSpec{
+			Name:    "person_" + key,
+			Token:   labelPerson,
+			PropKey: key,
+			Entity:  record.SchemaNodes,
+			Kind:    indexKindBTree,
+		}); err != nil {
+			return fmt.Errorf("create index on :%s(%s): %w", labelPerson, key, err)
+		}
+	}
+	return nil
+}
+
+// dirBytes returns the total size of the regular files under dir.
+func dirBytes(dir string) (uint64, error) {
+	var total uint64
+	err := filepath.WalkDir(dir, func(_ string, d fs.DirEntry, err error) error {
+		if err != nil || !d.Type().IsRegular() {
+			return err
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		total += uint64(info.Size()) //nolint:gosec // G115: a regular file's size is never negative.
+		return nil
+	})
+	return total, err
+}
+
 // installSchema declares the labels and the typed property keys of the model
 // and installs the schema as the graph's runtime validator, so every property
-// write is type-checked before it is applied.
+// write is type-checked before it is applied. The schema keeps its own label
+// and property-key registries: it validates by name, and the paged store
+// keeps its own token ids.
 func installSchema(g *lpg.Graph[string, int64]) error {
-	s := schema.New(g.Registry(), g.PropertyKeys())
+	s := schema.New(lpg.NewLabelRegistry(), lpg.NewPropertyKeyRegistry())
 	for _, l := range []string{labelPerson, labelManager, labelOrg} {
 		if _, err := s.RegisterLabel(l); err != nil {
 			return fmt.Errorf("register label %q: %w", l, err)
@@ -403,68 +500,68 @@ func roundCents(v float64) float64 {
 
 // runQueries executes the index-backed point lookups against eng, printing one
 // deterministic count line and one volatile latency line ("# ...") per query.
-// Each count is produced by the label/property index (Roaring bitmaps over
-// labels and per-property value indexes), exercising the indexed-lookup path
-// rather than a full scan.
-func runQueries(ctx context.Context, eng *query.Engine[string, int64], w io.Writer) error {
-	// Label scan: count of persons.
-	count(w, "persons", func() uint64 {
-		return eng.Match().
-			Vertex(query.WithLabel[string, int64](labelPerson)).
-			Cardinality()
-	})
-
-	// Label intersection: persons that are also managers.
-	count(w, "managers", func() uint64 {
-		return eng.Match().
-			Vertex(
-				query.WithLabel[string, int64](labelPerson),
-				query.WithLabel[string, int64](labelManager),
-			).
-			Cardinality()
-	})
-
-	// Indexed lookup by string property: persons in Engineering.
-	count(w, "dept_engineering", func() uint64 {
-		return eng.Match().
-			Vertex(
-				query.WithLabel[string, int64](labelPerson),
-				query.WithProperty[string, int64](propDept, lpg.StringValue(departments[0])),
-			).
-			Cardinality()
-	})
-
-	// Indexed lookup by bool property: active persons.
-	count(w, "active", func() uint64 {
-		return eng.Match().
-			Vertex(
-				query.WithLabel[string, int64](labelPerson),
-				query.WithProperty[string, int64](propActive, lpg.BoolValue(true)),
-			).
-			Cardinality()
-	})
-
-	// One-hop expansion from the label index: distinct orgs reachable from a
-	// manager. WORKS_AT is the only Person->Org edge, so the out-neighbours of
-	// the managers are exactly the orgs that employ at least one manager.
-	count(w, "manager_orgs", func() uint64 {
-		return eng.Match().
-			Vertex(query.WithLabel[string, int64](labelManager)).
-			Out().
-			Cardinality()
-	})
-
+// Label seeds come from the store's label token index and the two property
+// lookups seek the Person.dept and Person.active indexes; every match is
+// rechecked against the snapshot, so the counts never depend on an index.
+func runQueries(ctx context.Context, eng *query.StoreEngine[string, int64], w io.Writer) error {
+	person := query.WithLabel[string, int64](labelPerson)
+	manager := query.WithLabel[string, int64](labelManager)
+	queries := []struct {
+		name string
+		run  func(p *query.StorePattern[string, int64]) *query.StorePattern[string, int64]
+	}{
+		// Label scan: count of persons.
+		{"persons", func(p *query.StorePattern[string, int64]) *query.StorePattern[string, int64] {
+			return p.Vertex(ctx, person)
+		}},
+		// Label intersection: persons that are also managers.
+		{"managers", func(p *query.StorePattern[string, int64]) *query.StorePattern[string, int64] {
+			return p.Vertex(ctx, person, manager)
+		}},
+		// Indexed lookup by string property: persons in Engineering.
+		{"dept_engineering", func(p *query.StorePattern[string, int64]) *query.StorePattern[string, int64] {
+			return p.Vertex(ctx, person, query.WithProperty[string, int64](propDept, lpg.StringValue(departments[0])))
+		}},
+		// Indexed lookup by bool property: active persons.
+		{"active", func(p *query.StorePattern[string, int64]) *query.StorePattern[string, int64] {
+			return p.Vertex(ctx, person, query.WithProperty[string, int64](propActive, lpg.BoolValue(true)))
+		}},
+		// One-hop expansion from the label index: distinct orgs reachable
+		// from a manager. WORKS_AT is the only Person->Org edge, so the
+		// out-neighbours of the managers are exactly the orgs that employ at
+		// least one manager.
+		{"manager_orgs", func(p *query.StorePattern[string, int64]) *query.StorePattern[string, int64] {
+			return p.Vertex(ctx, manager).Out(ctx)
+		}},
+	}
+	for _, q := range queries {
+		if err := count(ctx, eng, w, q.name, q.run); err != nil {
+			return fmt.Errorf("q.%s: %w", q.name, err)
+		}
+	}
 	return ctx.Err()
 }
 
-// count runs one indexed query, timing it, and prints the deterministic match
-// count as a fact line and the volatile latency as a "# " telemetry line.
-func count(w io.Writer, name string, fn func() uint64) {
+// count runs one indexed query at a fresh snapshot, timing it, and prints the
+// deterministic match count as a fact line and the volatile latency as a "# "
+// telemetry line.
+func count(ctx context.Context, eng *query.StoreEngine[string, int64], w io.Writer, name string,
+	build func(p *query.StorePattern[string, int64]) *query.StorePattern[string, int64],
+) error {
 	start := time.Now()
-	n := fn()
+	p, err := eng.Match(ctx)
+	if err != nil {
+		return err
+	}
+	defer p.Close()
+	n, err := build(p).Cardinality()
+	if err != nil {
+		return err
+	}
 	d := time.Since(start)
 	fmt.Fprintf(w, "q.%s=%d\n", name, n)
 	fmt.Fprintf(w, "# q.%s.latency=%s\n", name, d.Round(time.Nanosecond))
+	return nil
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -472,27 +569,27 @@ func count(w io.Writer, name string, fn func() uint64) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 // readBack fetches the five typed properties of the sample person back out of
-// the graph through lpg.Graph.GetNodeProperty, demonstrating typed property
+// the graph through lpg.Graph.NodePropertyCtx, demonstrating typed property
 // RETRIEVAL — the read half of the round trip. Each value is printed as a
 // deterministic fact line (reproducible for a fixed seed).
-func readBack(g *lpg.Graph[string, int64], key string, w io.Writer) error {
-	name, err := stringProp(g, key, propName)
+func readBack(ctx context.Context, g *lpg.Graph[string, int64], key string, w io.Writer) error {
+	name, err := stringProp(ctx, g, key, propName)
 	if err != nil {
 		return err
 	}
-	age, err := int64Prop(g, key, propAge)
+	age, err := int64Prop(ctx, g, key, propAge)
 	if err != nil {
 		return err
 	}
-	salary, err := float64Prop(g, key, propSalary)
+	salary, err := float64Prop(ctx, g, key, propSalary)
 	if err != nil {
 		return err
 	}
-	active, err := boolProp(g, key, propActive)
+	active, err := boolProp(ctx, g, key, propActive)
 	if err != nil {
 		return err
 	}
-	dept, err := stringProp(g, key, propDept)
+	dept, err := stringProp(ctx, g, key, propDept)
 	if err != nil {
 		return err
 	}
@@ -508,8 +605,11 @@ func readBack(g *lpg.Graph[string, int64], key string, w io.Writer) error {
 // stringProp reads a string-typed property off node key, returning an error if
 // the property is missing or not a string — either of which would mean the
 // graph does not match the schema this example declares.
-func stringProp(g *lpg.Graph[string, int64], key, prop string) (string, error) {
-	pv, ok := g.GetNodeProperty(key, prop)
+func stringProp(ctx context.Context, g *lpg.Graph[string, int64], key, prop string) (string, error) {
+	pv, ok, err := g.NodePropertyCtx(ctx, key, prop)
+	if err != nil {
+		return "", fmt.Errorf("read %q of node %q: %w", prop, key, err)
+	}
 	if !ok {
 		return "", fmt.Errorf("node %q has no %q property", key, prop)
 	}
@@ -521,8 +621,11 @@ func stringProp(g *lpg.Graph[string, int64], key, prop string) (string, error) {
 }
 
 // int64Prop reads an int64-typed property off node key.
-func int64Prop(g *lpg.Graph[string, int64], key, prop string) (int64, error) {
-	pv, ok := g.GetNodeProperty(key, prop)
+func int64Prop(ctx context.Context, g *lpg.Graph[string, int64], key, prop string) (int64, error) {
+	pv, ok, err := g.NodePropertyCtx(ctx, key, prop)
+	if err != nil {
+		return 0, fmt.Errorf("read %q of node %q: %w", prop, key, err)
+	}
 	if !ok {
 		return 0, fmt.Errorf("node %q has no %q property", key, prop)
 	}
@@ -534,8 +637,11 @@ func int64Prop(g *lpg.Graph[string, int64], key, prop string) (int64, error) {
 }
 
 // float64Prop reads a float64-typed property off node key.
-func float64Prop(g *lpg.Graph[string, int64], key, prop string) (float64, error) {
-	pv, ok := g.GetNodeProperty(key, prop)
+func float64Prop(ctx context.Context, g *lpg.Graph[string, int64], key, prop string) (float64, error) {
+	pv, ok, err := g.NodePropertyCtx(ctx, key, prop)
+	if err != nil {
+		return 0, fmt.Errorf("read %q of node %q: %w", prop, key, err)
+	}
 	if !ok {
 		return 0, fmt.Errorf("node %q has no %q property", key, prop)
 	}
@@ -547,8 +653,11 @@ func float64Prop(g *lpg.Graph[string, int64], key, prop string) (float64, error)
 }
 
 // boolProp reads a bool-typed property off node key.
-func boolProp(g *lpg.Graph[string, int64], key, prop string) (bool, error) {
-	pv, ok := g.GetNodeProperty(key, prop)
+func boolProp(ctx context.Context, g *lpg.Graph[string, int64], key, prop string) (bool, error) {
+	pv, ok, err := g.NodePropertyCtx(ctx, key, prop)
+	if err != nil {
+		return false, fmt.Errorf("read %q of node %q: %w", prop, key, err)
+	}
 	if !ok {
 		return false, fmt.Errorf("node %q has no %q property", key, prop)
 	}

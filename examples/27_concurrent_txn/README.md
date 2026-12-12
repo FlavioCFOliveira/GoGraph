@@ -2,8 +2,10 @@
 
 ## What it demonstrates
 
-Transactional **isolation**, **atomicity**, and **consistency** of the
-WAL-backed Cypher engine, certified under concurrency and the race detector.
+Transactional **isolation**, **atomicity**, and **consistency** of a Cypher
+engine over a durable paged store (`store.OpenPaged`: every commit is a storage
+transaction made durable by a WAL fsync), certified under concurrency and the
+race detector.
 Many writer goroutines move money between accounts while many reader goroutines
 continuously observe an invariant that can only hold if the engine isolates
 in-flight transactions from readers and never loses a concurrent update. It is
@@ -238,7 +240,8 @@ therefore built to be *attributable*, not merely loud.
 
 ## Key APIs
 
-- `cypher.NewEngineWithStore` — a WAL-backed engine over a `txn.Store`.
+- `store.OpenPagedCtx` / `cypher.NewEngineWithOptions` with `EngineOptions.Store`
+  — a Cypher engine over the durable paged store and its `txn.Store`.
 - `cypher.Engine.NewSession` — one `cypher.Session` per writer goroutine. A writer's
   next transfer reads balances its own earlier transfers wrote, and the bare
   `Engine` does not promise a statement observes the caller's own earlier commit

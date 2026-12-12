@@ -121,11 +121,10 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/examples/internal/exprof"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/store"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
 // labelAccount is the node label for ledger accounts. Centralised so the model
@@ -275,7 +274,7 @@ func main() {
 // All output goes to w so a test can capture and assert on the deterministic
 // lines. run returns wrapped errors instead of terminating so a test can drive
 // it and honours ctx cancellation throughout; only main exits.
-func run(ctx context.Context, w io.Writer, cfg *config) error {
+func run(ctx context.Context, w io.Writer, cfg *config) (err error) {
 	if err := cfg.validate(); err != nil {
 		return fmt.Errorf("config: %w", err)
 	}
@@ -299,13 +298,14 @@ func run(ctx context.Context, w io.Writer, cfg *config) error {
 	fmt.Fprintf(w, "transfers.single_statement=%d\n", plan.total-plan.multiStatement)
 	fmt.Fprintf(w, "initial_total=%d\n", plan.initialTotal)
 
-	// Open a WAL-backed engine in a fresh temp directory. The WAL is the only
-	// resource that must be released; closeFn does it (and removes the dir).
+	// Open an engine over a durable paged store in a fresh temp directory. The
+	// store is the only resource that must be released; closeFn closes it (and
+	// removes the dir).
 	eng, closeFn, err := openEngine(ctx, "gograph-ex27-")
 	if err != nil {
 		return err
 	}
-	defer closeFn()
+	defer func() { err = errors.Join(err, closeFn()) }()
 
 	// Declare the id index on the empty graph, then seed the accounts through the
 	// engine so the index is maintained incrementally.
@@ -522,32 +522,40 @@ func generatePlan(cfg *config) plan {
 // Engine lifecycle
 // ─────────────────────────────────────────────────────────────────────────────
 
-// openEngine creates a fresh temp directory with the given prefix, opens a WAL
-// inside it, builds a WAL-backed txn.Store and a Cypher engine over it, and
-// returns the engine plus a cleanup function that closes the WAL and removes the
-// directory. The cleanup is safe to call once via defer.
-func openEngine(_ context.Context, prefix string) (*cypher.Engine, func(), error) {
+// pageCacheBytes is the page-cache arena of each paged store the example opens:
+// 16 MiB holds the ledger resident, so the run measures concurrency control,
+// not page faults.
+const pageCacheBytes = 16 << 20
+
+// closeTimeout bounds a store's close (final checkpoint included).
+const closeTimeout = 60 * time.Second
+
+// openEngine creates a fresh temp directory with the given prefix, opens a
+// durable paged store inside it (store.OpenPaged: every commit is a storage
+// transaction made durable by a WAL fsync before it returns), and returns a
+// Cypher engine whose writes run as storage transactions of that store, plus a
+// cleanup function that closes the store and removes the directory. The cleanup
+// must be called exactly once.
+func openEngine(ctx context.Context, prefix string) (*cypher.Engine, func() error, error) {
 	dir, err := os.MkdirTemp("", prefix)
 	if err != nil {
 		return nil, nil, fmt.Errorf("mkdir temp: %w", err)
 	}
-	wlog, err := wal.Open(filepath.Join(dir, "wal"))
-	if err != nil {
-		_ = os.RemoveAll(dir)
-		return nil, nil, fmt.Errorf("open WAL: %w", err)
-	}
 	// This model has no relationships at all (accounts carry their balance as
-	// a property), so the zero Config — a directed multigraph — is immaterial
-	// beyond being the storage model the Cypher engine expects.
-	g := lpg.New[string, float64](adjlist.Config{})
-	store := txn.NewStoreWithOptions(g, wlog, txn.Options[string, float64]{
+	// a property); a paged store is the directed multigraph the Cypher engine
+	// expects.
+	o, err := store.OpenPagedCtx(ctx, filepath.Join(dir, "store"), store.Options[string, float64]{
 		Codec:       txn.NewStringCodec(),
 		WeightCodec: txn.NewFloat64WeightCodec(),
-	})
-	eng := cypher.NewEngineWithStore(store)
-	cleanup := func() {
-		_ = wlog.Close()
-		_ = os.RemoveAll(dir)
+	}, &paged.Options{PageCacheBytes: pageCacheBytes})
+	if err != nil {
+		return nil, nil, errors.Join(fmt.Errorf("open paged store: %w", err), os.RemoveAll(dir))
+	}
+	eng := cypher.NewEngineWithOptions(o.Graph(), cypher.EngineOptions{Store: o.Store()})
+	cleanup := func() error {
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), closeTimeout)
+		defer cancel()
+		return errors.Join(o.CloseCtx(cctx), os.RemoveAll(dir))
 	}
 	return eng, cleanup, nil
 }
@@ -1415,10 +1423,10 @@ func diffAgainstExpected(observed, expected []int64) (lostUpdates int, minBalanc
 // scalingSweep runs an identical fixed workload of cfg.sweepOps transfers at a
 // sweep of writer counts (1, 2, 4 … capped at both cfg.writers and GOMAXPROCS),
 // each on a fresh ephemeral store, and prints the achieved transfer throughput
-// per level as telemetry. Because writers serialise on the single-writer mutex,
-// throughput that stays flat as the writer count climbs is the observable
-// signature of the isolation design. Each level is verified to conserve the
-// total before its store is torn down.
+// per level as telemetry. On the paged store writers run concurrently and
+// conflict only on the records they share, so the throughput across levels shows
+// how far concurrent commits (and their group-committed fsyncs) overlap. Each
+// level is verified to conserve the total before its store is torn down.
 func scalingSweep(ctx context.Context, w io.Writer, cfg *config) error {
 	maxWorkers := cfg.writers
 	if procs := runtime.GOMAXPROCS(0); procs < maxWorkers {
@@ -1436,28 +1444,26 @@ func scalingSweep(ctx context.Context, w io.Writer, cfg *config) error {
 			return err
 		}
 		if err := runWrite(ctx, eng, ddlIndex, nil); err != nil {
-			closeFn()
-			return fmt.Errorf("sweep index: %w", err)
+			return errors.Join(fmt.Errorf("sweep index: %w", err), closeFn())
 		}
 		if err := seedAccounts(ctx, eng, levelPlan.accounts); err != nil {
-			closeFn()
-			return fmt.Errorf("sweep seed: %w", err)
+			return errors.Join(fmt.Errorf("sweep seed: %w", err), closeFn())
 		}
 
 		start := time.Now()
 		stats, err := runConcurrent(ctx, eng, &levelPlan)
 		elapsed := time.Since(start)
 		if err != nil {
-			closeFn()
-			return fmt.Errorf("sweep workers=%d: %w", workers, err)
+			return errors.Join(fmt.Errorf("sweep workers=%d: %w", workers, err), closeFn())
 		}
 
 		total, _, err := readTotalRun(ctx, eng, levelPlan.initialTotal)
 		if err != nil {
-			closeFn()
-			return fmt.Errorf("sweep read total: %w", err)
+			return errors.Join(fmt.Errorf("sweep read total: %w", err), closeFn())
 		}
-		closeFn()
+		if err := closeFn(); err != nil {
+			return fmt.Errorf("sweep close: %w", err)
+		}
 		if total != levelPlan.initialTotal {
 			return fmt.Errorf("sweep conservation violation at workers=%d: %d != %d", workers, total, levelPlan.initialTotal)
 		}

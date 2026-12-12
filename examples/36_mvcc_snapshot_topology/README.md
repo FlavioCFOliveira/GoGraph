@@ -18,6 +18,12 @@ which is the shape that drives the forward/reverse CSR pair and the per-arc
 relationship-type filter derived from it. An untyped or unanchored variant
 exercises neither, and would observe nothing.
 
+The graph runs on the paged engine's in-memory mode (`paged.OpenInMemory`: a
+private temporary store with no fsync, removed when the graph closes). Each
+statement is a storage transaction of that engine: the newest version of a
+record is written in place, older versions live in undo pages, and a read
+reconstructs the version its snapshot sees.
+
 ## Objective
 
 Answer one question with evidence: **does a read observe a structurally
@@ -240,8 +246,9 @@ Lines prefixed with `# ` are **volatile telemetry** and are never pinned.
 | `snapshot_topology_invariant_holds` | the headline verdict |
 
 Telemetry covers reader latency (p50/p99/max), writer throughput, the peak live
-MVCC version count, and heap allocation and growth, so the isolation guarantee
-can be read together with what it costs.
+undo space (`mvcc.undo_live_bytes_peak`: the bytes of older record versions the
+engine keeps for readers), and heap allocation and growth, so the isolation
+guarantee can be read together with what it costs.
 
 ### Deeper measurement
 
@@ -256,7 +263,7 @@ go tool pprof -http=:0 cpu.out
 go test -run TestRun -trace trace.out ./examples/36_mvcc_snapshot_topology/
 go tool trace trace.out
 
-# GC behaviour while the version chains fill and are reclaimed.
+# GC behaviour while undo space fills and is purged.
 GODEBUG=gctrace=1 go run ./examples/36_mvcc_snapshot_topology/ -spokes 4000
 
 # Which GoGraph paths this example actually drives.

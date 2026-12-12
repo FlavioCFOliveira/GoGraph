@@ -5,14 +5,20 @@
 Building a labelled property graph (LPG) with an **optional type schema**,
 attaching labels and typed properties spanning all four scalar kinds (string,
 int64, float64, bool), running **label- and property-indexed `MATCH`-style
-queries** through the [`graph/query`](../../graph/query) engine, and — the other
-half of the round trip — reading the typed properties back out of a matched
-node with `lpg.Graph.GetNodeProperty`.
+queries** through the store-backed [`graph/query`](../../graph/query) engine,
+and — the other half of the round trip — reading the typed properties back out
+of a matched node with `lpg.Graph.NodePropertyCtx`.
+
+The graph lives on the paged engine's in-memory mode (`paged.OpenInMemory`: a
+private temporary store with no fsync, removed when the graph closes). Every
+`lpg.Graph` write is one storage transaction, and every query reads one
+snapshot of the store through its cursors.
 
 It is the property-graph counterpart to the scale benchmark in
 [example 26](../26_social_scale_bench): a seeded, scale-parametrised dataset
-that reports build throughput, index-backed query latency, live heap and bytes
-per node, with a deterministic data shape pinned by a regression test.
+that reports build throughput, index-backed query latency, live heap and the
+store's bytes per node, with a deterministic data shape pinned by a regression
+test.
 
 ## Domain / scenario
 
@@ -87,11 +93,11 @@ Interleaved with the facts the run also prints `# `-prefixed **telemetry**, for
 example:
 
 ```
-# build.elapsed=10.724ms
-# build.node_rate=191156 nodes/s
-# mem.heap_alloc=1.79 MiB
-# bytes_per_node=815.0
-# q.dept_engineering.latency=399µs
+# build.elapsed=146.661ms
+# mem.heap_alloc=22.62 MiB
+# store.disk_bytes=43.42 MiB
+# store.disk_bytes_per_node=22209.3
+# q.dept_engineering.latency=378.292µs
 ```
 
 Telemetry varies per run and per machine and is **never** pinned by the test —
@@ -103,26 +109,34 @@ This is a graph-structure (`lpg`) plus indexed-query example, so it reports the
 dimensions from that row of the evidence taxonomy:
 
 - **Build throughput** — `# build.node_rate` (nodes/s) and `# build.elapsed`.
-- **Live heap and bytes per node** — `# mem.heap_alloc`, `# mem.heap_growth`,
-  `# mem.total_alloc`, `# mem.num_gc`, `# bytes_per_node`.
+- **Live heap** — `# mem.heap_alloc`, `# mem.heap_growth`, `# mem.total_alloc`,
+  `# mem.num_gc`. The graph's records are not on the Go heap: they live in the
+  store's data files, cached in the off-heap page-cache arena (64 MiB here).
+  The heap holds the engine's fixed buffers (the 16 MiB WAL buffer above all).
+- **Storage footprint** — `# store.disk_bytes` and `# store.disk_bytes_per_node`:
+  the apparent size of the store directory's files (data files and WAL
+  segments, which are allocated in 16 MiB units), so at the small default the
+  fixed WAL allocation dominates the per-node figure.
 - **Index-backed query latency** — one `# q.<name>.latency` line per query.
 - **Count of nodes matching each indexed predicate** — the `q.persons`,
   `q.managers`, `q.dept_engineering`, `q.active`, `q.manager_orgs` fact lines.
 
-When you scale it up, watch how the bytes-per-node figure settles and how the
-index-backed point-lookup latencies stay flat as the population grows — that is
-the label/property index doing its job instead of a full scan.
+When you scale it up, watch how the bytes-per-node figure settles as the fixed
+WAL allocation is amortised, and how the index-backed point-lookup latencies
+grow with the size of the matched set rather than with the population — that is
+the label token index and the property indexes doing their job instead of a
+full scan.
 
 ## Key APIs
 
-- `graph/lpg.New` — build a labelled property graph over the mutable adjacency-list backend.
+- `graph/lpg/paged.OpenInMemory` / `paged.Graph.LPG` — open the graph on the paged engine's in-memory mode and take its `*lpg.Graph` façade.
+- `paged.Graph.CreateIndex` — create the ordered property indexes on `:Person(dept)` and `:Person(active)`.
 - `graph/lpg/schema.New` / `Schema.RegisterLabel` / `Schema.RegisterProperty` and `lpg.Graph.SetValidator` — declare and install the optional type schema enforced on the write path.
 - `graph/lpg.Graph.SetNodeLabel` / `SetNodeProperty` / `AddEdgeLabeled` — attach labels, typed property values, and a typed edge.
 - `graph/lpg.StringValue` / `Int64Value` / `Float64Value` / `BoolValue` — construct the four scalar typed property values.
-- `graph/lpg.Graph.GetNodeProperty` and `PropertyValue.String` / `Int64` / `Float64` / `Bool` — read the typed properties back off each matched node.
-- `graph/csr.BuildFromAdjList` — freeze the live graph into the immutable CSR snapshot the query engine reads.
-- `graph/query.New` / `Engine.Match` / `Pattern.Vertex` / `Pattern.Out` / `Pattern.Cardinality` — run the index-backed `MATCH`-style queries.
-- `graph/query.WithLabel` / `WithProperty` — the label and property predicates that drive the indexed match (Roaring label bitmaps + per-property value index).
+- `graph/lpg.Graph.NodePropertyCtx` and `PropertyValue.String` / `Int64` / `Float64` / `Bool` — read the typed properties back off each matched node.
+- `graph/query.NewStore` / `StoreEngine.Match` / `StorePattern.Vertex` / `StorePattern.Out` / `StorePattern.Cardinality` / `StorePattern.Close` — run the index-backed `MATCH`-style queries, each at one pinned snapshot.
+- `graph/query.WithLabel` / `WithProperty` — the label and property predicates that drive the indexed match (label token index seed, property index seek, per-node recheck).
 
 ## Further reading
 

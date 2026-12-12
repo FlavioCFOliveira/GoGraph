@@ -1,12 +1,12 @@
-// Example 17_transactional_log — a durable financial ledger: a WAL-backed
-// store with a background checkpointer that folds the log into a
-// self-sufficient on-disk snapshot, plus recovery after a simulated crash.
+// Example 17_transactional_log — a durable financial ledger: a paged store
+// whose background fuzzy checkpointer writes dirty pages back and reclaims
+// the write-ahead log, plus recovery after a simulated and after a real crash.
 //
-// The flow: open a write-ahead log, build a [txn.Store] over it with a node
-// codec and an int64 weight codec, commit a seeded stream of ledger transfers
-// — one transaction each — while a background checkpointer folds the WAL tail
-// into a self-sufficient snapshot and truncates the log, then simulate a
-// crash (every in-memory reference is abandoned) and recover the ledger from
+// The flow: open a paged store ([store.OpenPagedCtx]) with a string node codec
+// and an int64 weight codec, commit a seeded stream of ledger transfers — one
+// transaction each, through its [txn.Store] — while the store's background
+// checkpointer writes dirty pages back to the data files and reclaims the WAL
+// below each checkpoint's redo point, then close the store and reopen it from
 // disk alone, verifying that every committed transfer comes back with its
 // exact amount.
 //
@@ -17,18 +17,17 @@
 //
 // A transfer is a directed edge whose WEIGHT carries the transfer amount in
 // minor currency units (integer cents). The amount is therefore part of the
-// durable record: it is committed via [txn.Tx.AddEdge] (which a weight-codec
-// store emits as an [txn.OpAddEdgeH] frame carrying the int64 amount through
-// the [txn.WeightCodec]) and read back after recovery with
-// [lpg.Graph.EdgeWeight]. No redundant "amount" property is stored — the edge
-// weight is the single source of truth, so the example exercises the WAL
-// weighted-edge op and the weight-codec recovery path end to end.
+// durable record: it is committed via [txn.Tx.AddEdge], stored in the
+// relationship record through the int64 weight encoding the store fixes at
+// creation, and read back after recovery through a graph.View. No redundant
+// "amount" property is stored — the edge weight is the single source of truth,
+// so the example exercises the weighted relationship and the weight encoding
+// end to end.
 //
 // The ledger is a SIMPLE directed graph: at most one transfer per ordered
 // (src, dst) pair and no self-loops. That keeps the per-amount verification
-// unambiguous — EdgeWeight returns the weight of the first edge for a pair, so
-// one edge per pair means EdgeWeight(src, dst) is exactly that transfer's
-// amount.
+// unambiguous — one edge per pair means the weight read for (src, dst) is
+// exactly that transfer's amount.
 //
 // After recovery the example runs a double-entry reconciliation
 // (reconcileNetPositions) that reconstructs each account's net position —
@@ -43,29 +42,28 @@
 //
 // # ACID coordination
 //
-// The checkpointer snapshots the live graph; if it read concurrently with a
-// transaction's in-memory apply it could persist a partially-applied
-// transaction and violate Atomicity. This example drives the [txn.Store]
-// directly, so it hands the checkpointer the store's own commit serialiser via
-// [checkpoint.WithCommitSerialiser] ([txn.Store.RunUnderCommitLock]): the
-// checkpointer runs its snapshot-capture and WAL-truncate critical section
-// under the store's private single-writer lock, so no transaction can be
-// between Begin and Commit while a snapshot is taken or the WAL is truncated.
-// [checkpoint.WithMapperCodec] persists the NodeID->key mapper so the
-// string-keyed snapshot is self-sufficient and the WAL can be safely truncated
-// after each checkpoint.
+// The paged engine's checkpointer is fuzzy: it runs beside committing
+// transactions without stopping them. Every page change is logged to the WAL
+// before the page is written back (WAL-first), so a checkpoint may write back a
+// page holding an uncommitted change: recovery redoes the log from the
+// checkpoint's redo point and undoes every transaction without a COMMIT record,
+// so atomicity holds whatever the checkpoint captured. The WAL below a
+// checkpoint's redo point is reclaimed only once every page it describes is on
+// disk. The example therefore needs no lock of its own around the checkpointer;
+// it sets the checkpoint triggers (-checkpoint-every, and a small WAL-growth
+// threshold) so several checkpoints run during the commit stream.
 //
 // # Crash modes
 //
 // The example ships two crash demonstrations. The default is an in-process
-// crash: run drives the commit stream, abandons every in-memory reference, and
-// reopens the store from disk. It is fast and deterministic, so the regression
+// crash: run drives the commit stream, closes the store, and reopens it from
+// disk. It is fast and deterministic, so the regression
 // test pins it — but it never exercises OS-level torn-frame handling, because
 // nothing was interrupted mid-write. The -real-crash flag instead re-execs this
 // binary as a child process (runRealCrashDemo): the child commits
 // -crash-committed transfers, each fsynced, appends a torn partial WAL frame
 // modelling an interrupted next commit, and hard-kills itself with SIGKILL; the
-// parent then reopens the data directory with recovery.OpenCtx and proves the
+// parent then reopens the data directory with store.OpenPagedCtx and proves the
 // ledger balances to exactly the durably-committed prefix — no committed
 // transfer lost, no uncommitted or torn frame accepted. The real-crash path
 // needs SIGKILL and degrades to a no-op on platforms that lack it.
@@ -87,6 +85,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -94,17 +93,14 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
-	"sync"
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/examples/internal/exprof"
-	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
-	"github.com/FlavioCFOliveira/GoGraph/store/checkpoint"
-	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/store"
+	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
 // Node label for the ledger accounts. Centralised so the model is described
@@ -121,10 +117,11 @@ type config struct {
 	maxAmount int64 // maximum transfer amount in cents (inclusive)
 	seed      int64 // RNG seed; fixes the deterministic data shape
 
-	// checkpointEvery is the background checkpointer's age threshold: a
-	// checkpoint fires once this much wall-clock time has elapsed since the
-	// previous one. It controls how often the WAL is folded into the snapshot
-	// during the commit stream; it does not change the recovered facts.
+	// checkpointEvery is the background checkpointer's age threshold: once
+	// the WAL has grown, a checkpoint fires when this much wall-clock time has
+	// elapsed since the previous one. It controls how often dirty pages are
+	// written back and the WAL reclaimed during the commit stream; it does
+	// not change the recovered facts.
 	checkpointEvery time.Duration
 }
 
@@ -133,9 +130,9 @@ type config struct {
 // value type passed by value throughout the in-process flow.
 
 // defaultConfig returns the small, deterministic ledger the regression test
-// pins: 100 accounts, 600 transfers, amounts in [1.00, 10000.00], folded by a
-// checkpointer firing roughly every 5 ms so dozens of checkpoints occur during
-// the commit stream. The default commits one fsynced transaction per transfer,
+// pins: 100 accounts, 600 transfers, amounts in [1.00, 10000.00], with the
+// checkpointer eligible every 5 ms once the WAL has grown past
+// checkpointWALBytes, so several checkpoints run during the commit stream. The default commits one fsynced transaction per transfer,
 // so it stays comfortably under the 60 s per-package short-test budget while
 // still exercising the WAL, the background checkpointer, and recovery for real.
 func defaultConfig() config {
@@ -180,7 +177,7 @@ func main() {
 	flag.Int64Var(&cfg.maxAmount, "max-amount", cfg.maxAmount, "maximum transfer amount in cents")
 	flag.Int64Var(&cfg.seed, "seed", cfg.seed, "RNG seed (fixes the deterministic data shape)")
 	flag.DurationVar(&cfg.checkpointEvery, "checkpoint-every", cfg.checkpointEvery,
-		"background checkpointer age threshold (how often the WAL is folded into the snapshot)")
+		"background checkpointer age threshold (once the WAL has grown, how often dirty pages are written back)")
 
 	// Real-crash knobs are plain locals (not config fields) so config stays a
 	// compact by-value type. realCrash selects the demo; crashCommitted sizes
@@ -274,12 +271,13 @@ func run(ctx context.Context, w io.Writer, cfg config) error {
 	fmt.Fprintf(w, "# commit.elapsed=%s\n", stats.commitElapsed.Round(time.Microsecond))
 	fmt.Fprintf(w, "# commit.tx_rate=%.0f tx/s\n", rate(len(plan.transfers), stats.commitElapsed))
 	fmt.Fprintf(w, "# checkpoint.count=%d\n", stats.checkpoints)
-	fmt.Fprintf(w, "# checkpoint.wal_bytes_folded=%s\n", humanBytes(stats.walBytesFolded))
-	fmt.Fprintf(w, "# checkpoint.snapshot_bytes=%s\n", humanBytes(stats.snapshotBytes))
+	fmt.Fprintf(w, "# checkpoint.pages_flushed=%d\n", stats.pagesFlushed)
+	fmt.Fprintf(w, "# checkpoint.wal_bytes_reclaimed=%s\n", humanBytes(stats.walBytesReclaimed))
+	fmt.Fprintf(w, "# disk.data_bytes=%s\n", humanBytes(stats.dataBytes))
 
-	// Simulate a crash: abandon every in-memory reference and rebuild the
-	// ledger from disk alone (snapshot + any WAL tail). Nothing from the write
-	// phase is touched after this point.
+	// The store is closed; reopen the ledger from disk alone (data files plus
+	// the WAL tail after the last checkpoint). Nothing from the write phase is
+	// touched after this point.
 	rec, err := recoverLedger(ctx, dir, plan, w)
 	if err != nil {
 		return err
@@ -367,12 +365,46 @@ func generateLedger(ctx context.Context, cfg config) (ledgerPlan, error) {
 }
 
 // commitStats reports the volatile cost of the durable write phase plus the
-// checkpointer's lifetime counters and the on-disk snapshot footprint.
+// checkpointer's lifetime counters and the data files' footprint.
 type commitStats struct {
-	commitElapsed  time.Duration
-	checkpoints    uint64
-	walBytesFolded uint64
-	snapshotBytes  uint64
+	commitElapsed     time.Duration
+	checkpoints       uint64
+	pagesFlushed      uint64
+	walBytesReclaimed uint64
+	dataBytes         uint64
+}
+
+const (
+	// pageCacheBytes is the page-cache arena of the example's paged store.
+	pageCacheBytes = 16 << 20
+	// checkpointWALBytes is the WAL growth that makes the background
+	// checkpointer eligible to run: small, so several checkpoints run during
+	// the default commit stream.
+	checkpointWALBytes = 256 << 10
+	// closeTimeout bounds a store's close (final checkpoint included).
+	closeTimeout = 60 * time.Second
+)
+
+// openLedgerStore opens, or creates, the paged ledger store in dir: string
+// account keys, int64 amounts as relationship weights, and the checkpoint
+// triggers of cfg.
+func openLedgerStore(ctx context.Context, dir string, cfg config) (*store.Opened[string, int64], error) {
+	return store.OpenPagedCtx(ctx, dir, store.Options[string, int64]{
+		Codec:       txn.NewStringCodec(),
+		WeightCodec: txn.NewInt64WeightCodec(),
+	}, &paged.Options{
+		PageCacheBytes:     pageCacheBytes,
+		CheckpointInterval: cfg.checkpointEvery,
+		CheckpointWALBytes: checkpointWALBytes,
+	})
+}
+
+// closeLedgerStore closes o — final checkpoint, then the WAL — bounded by
+// closeTimeout.
+func closeLedgerStore(ctx context.Context, o *store.Opened[string, int64]) error {
+	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), closeTimeout)
+	defer cancel()
+	return o.CloseCtx(cctx)
 }
 
 // checkEvery bounds how often the generator and commit loop poll ctx for
@@ -380,60 +412,29 @@ type commitStats struct {
 // enough that the check is free relative to the surrounding work.
 const checkEvery = 1024
 
-// commitLedger opens the WAL, builds a weight-codec store over it, starts the
-// background checkpointer, and commits every transfer in the plan as its own
-// transaction. The checkpointer folds the WAL into the snapshot on its timer
-// throughout the stream; it is cleanly stopped before the WAL is closed so no
-// goroutine leaks. It returns the write-phase telemetry.
+// commitLedger opens a new paged store in dir — whose background checkpointer
+// starts with it — and commits every transfer in the plan as its own
+// transaction. It then reads the checkpointer's lifetime counters and closes
+// the store (the final checkpoint runs, then the WAL closes; every engine
+// goroutine stops). It returns the write-phase telemetry.
 func commitLedger(ctx context.Context, dir string, cfg config, plan ledgerPlan, w io.Writer) (commitStats, error) {
-	walPath := filepath.Join(dir, "wal")
-	wlog, err := wal.Open(walPath)
+	o, err := openLedgerStore(ctx, dir, cfg)
 	if err != nil {
-		return commitStats{}, fmt.Errorf("open WAL: %w", err)
+		return commitStats{}, fmt.Errorf("open store: %w", err)
 	}
 
-	g := lpg.New[string, int64](adjlist.Config{})
-	store := txn.NewStoreWithOptions(g, wlog, txn.Options[string, int64]{
-		Codec:       txn.NewStringCodec(),
-		WeightCodec: txn.NewInt64WeightCodec(),
-	})
-
-	// Background checkpointer. Because the store is driven directly here, the
-	// checkpointer is wired with the store's own commit serialiser
-	// (RunUnderCommitLock) rather than a shared mutex: it runs its
-	// snapshot-capture + WAL-truncate critical section under the store's
-	// private single-writer lock, so a snapshot can never capture a
-	// half-applied transaction and the WAL is never truncated mid-commit (the
-	// Atomicity + Durability contract on checkpoint.New, docs/acid-audit.md
-	// F3.5). WithMapperCodec persists the NodeID->key mapper so the snapshot is
-	// self-sufficient and the WAL can be truncated after each checkpoint.
-	var unusedMu sync.Mutex // unused: WithCommitSerialiser supersedes storeMu.
-	cp := checkpoint.New(checkpoint.Config{
-		Dir:      dir,
-		MaxAge:   cfg.checkpointEvery,
-		Interval: cfg.checkpointEvery / 4,
-	}, g, wlog, &unusedMu,
-		checkpoint.WithCommitSerialiser[string, int64](store.RunUnderCommitLock),
-		checkpoint.WithMapperCodec[string, int64](store.Codec()))
-	cpCtx, cancelCP := context.WithCancel(ctx)
-	cp.Start(cpCtx)
-
 	// Commit the workload, one transaction per transfer. On any failure the
-	// checkpointer is stopped and the WAL closed before returning, so no
-	// goroutine or file handle leaks on the error path.
+	// store is still closed before returning, so no goroutine or file handle
+	// leaks on the error path.
 	start := time.Now()
-	commitErr := commitTransfers(ctx, store, plan)
+	commitErr := commitTransfers(ctx, o.Store(), plan)
 	commitElapsed := time.Since(start)
 
-	// Quiesce the checkpointer before reading its final stats and closing the
-	// WAL: Stop blocks until the goroutine has exited, so Stats() below is a
-	// stable terminal snapshot and the WAL is closed with no checkpoint in
-	// flight.
-	cancelCP()
-	cp.Stop()
-	cpStats := cp.Stats()
-	if closeErr := wlog.Close(); closeErr != nil && commitErr == nil {
-		commitErr = fmt.Errorf("close WAL: %w", closeErr)
+	// The checkpointer's counters before the close's final checkpoint: what
+	// the background checkpoints did during the commit stream.
+	cpStats := o.Paged().Components().Checkpoint.Stats()
+	if closeErr := closeLedgerStore(ctx, o); closeErr != nil {
+		commitErr = errors.Join(commitErr, fmt.Errorf("close store: %w", closeErr))
 	}
 	if commitErr != nil {
 		return commitStats{}, commitErr
@@ -442,10 +443,11 @@ func commitLedger(ctx context.Context, dir string, cfg config, plan ledgerPlan, 
 	fmt.Fprintf(w, "# checkpoint.last_error=%q\n", cpStats.LastError)
 
 	return commitStats{
-		commitElapsed:  commitElapsed,
-		checkpoints:    cpStats.Checkpoints,
-		walBytesFolded: cpStats.WALTruncBytes,
-		snapshotBytes:  snapshotBytes(dir),
+		commitElapsed:     commitElapsed,
+		checkpoints:       cpStats.Checkpoints,
+		pagesFlushed:      cpStats.PagesFlushed,
+		walBytesReclaimed: cpStats.WALReclaimedBytes,
+		dataBytes:         dirBytes(filepath.Join(dir, pagefile.PagesDir)),
 	}, nil
 }
 
@@ -454,14 +456,14 @@ func commitLedger(ctx context.Context, dir string, cfg config, plan ledgerPlan, 
 // (the amount is the durable edge weight), and commits — so the WAL gains one
 // fsynced transaction per transfer. It honours ctx cancellation on a coarse
 // interval between transactions.
-func commitTransfers(ctx context.Context, store *txn.Store[string, int64], plan ledgerPlan) error {
+func commitTransfers(ctx context.Context, ts *txn.Store[string, int64], plan ledgerPlan) error {
 	for i, t := range plan.transfers {
 		if i%checkEvery == 0 {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
 		}
-		if err := commitTransfer(store, plan.accountIDs[t.src], plan.accountIDs[t.dst], t.amount); err != nil {
+		if err := commitTransfer(ts, plan.accountIDs[t.src], plan.accountIDs[t.dst], t.amount); err != nil {
 			return fmt.Errorf("commit transfer %d (%s->%s): %w", i, plan.accountIDs[t.src], plan.accountIDs[t.dst], err)
 		}
 	}
@@ -473,8 +475,8 @@ func commitTransfers(ctx context.Context, store *txn.Store[string, int64], plan 
 // adds the directed transfer edge whose weight is the amount in cents. The
 // whole batch is made durable atomically — recovery replays all of it or none
 // of it.
-func commitTransfer(store *txn.Store[string, int64], src, dst string, amount int64) error {
-	tx := store.Begin()
+func commitTransfer(ts *txn.Store[string, int64], src, dst string, amount int64) error {
+	tx := ts.Begin()
 	if err := tx.AddNode(src); err != nil {
 		_ = tx.Rollback()
 		return fmt.Errorf("add node %s: %w", src, err)
@@ -518,46 +520,78 @@ type recoveryStats struct {
 	accountsReconciled bool
 }
 
+// readLedger reads every account's out-relationships, with their weights,
+// through one graph.View of the recovered store: weights[src][dst] is the
+// amount of the transfer src->dst. It also reports the store's node and
+// relationship counts at the same snapshot, so a node or relationship that is
+// not reachable from a known account still shows as a count mismatch. A
+// recovered relationship to an unknown account is returned in unknown.
+func readLedger(ctx context.Context, g *lpg.Graph[string, int64], accountIDs []string) (weights map[string]map[string]int64, nodes, rels uint64, unknown int, err error) {
+	v, err := g.View(ctx)
+	if err != nil {
+		return nil, 0, 0, 0, fmt.Errorf("view: %w", err)
+	}
+	defer v.Close()
+	if nodes, err = v.Order(ctx); err != nil {
+		return nil, 0, 0, 0, fmt.Errorf("order: %w", err)
+	}
+	if rels, err = v.Size(ctx); err != nil {
+		return nil, 0, 0, 0, fmt.Errorf("size: %w", err)
+	}
+	known := make(map[string]bool, len(accountIDs))
+	for _, id := range accountIDs {
+		known[id] = true
+	}
+	weights = make(map[string]map[string]int64, len(accountIDs))
+	for i, src := range accountIDs {
+		if i%checkEvery == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, 0, 0, 0, err
+			}
+		}
+		for dst, wgt := range v.Neighbours(ctx, src) {
+			if !known[dst] {
+				unknown++
+				continue
+			}
+			if weights[src] == nil {
+				weights[src] = make(map[string]int64)
+			}
+			weights[src][dst] += wgt
+		}
+		if err := v.Err(); err != nil {
+			return nil, 0, 0, 0, fmt.Errorf("transfers of %s: %w", src, err)
+		}
+	}
+	return weights, nodes, rels, unknown, nil
+}
+
 // reconcileNetPositions performs a double-entry reconciliation of the recovered
-// ledger, read directly from the graph's own adjacency rather than from the
-// plan. It walks every recovered node and its out-edges, attributing each edge
+// ledger, read from the recovered relationships (weights, as readLedger
+// returns them) rather than from the plan. It attributes each relationship's
 // weight as a debit to its source account and a credit to its destination
 // account, then compares each account's net position (credit minus debit) to
 // the net position obtained by replaying want (the transfers a sound recovery
 // must reproduce). It returns the per-source debit total, the per-destination
 // credit total (genuinely distinct aggregations, unlike a single accumulator
-// counted twice), and whether every account reconciled AND the observed edge
-// count matched len(want). It therefore fails if a recovered edge is spurious,
-// duplicated, missing, or attributed to the wrong endpoint — corruption the
-// per-transfer point probe cannot see.
-func reconcileNetPositions(g *lpg.Graph[string, int64], accountIDs []string, want []transfer) (debitSum, creditSum int64, reconciled bool) {
+// counted twice), and whether every account reconciled AND the observed
+// relationship count matched len(want) with no relationship to an unknown
+// account. It therefore fails if a recovered edge is spurious, duplicated,
+// missing, or attributed to the wrong endpoint — corruption the per-transfer
+// point probe cannot see.
+func reconcileNetPositions(weights map[string]map[string]int64, rels uint64, unknown int, accountIDs []string, want []transfer) (debitSum, creditSum int64, reconciled bool) {
 	idxOf := make(map[string]int, len(accountIDs))
 	for i, id := range accountIDs {
 		idxOf[id] = i
 	}
 	debit := make([]int64, len(accountIDs))
 	credit := make([]int64, len(accountIDs))
-	edges := 0
-	anomaly := false // a recovered node/edge referencing an unknown account id
-	adj := g.AdjList()
-	adj.Mapper().Walk(func(_ graph.NodeID, srcKey string) bool {
-		si, ok := idxOf[srcKey]
-		if !ok {
-			anomaly = true
-			return true
+	for src, out := range weights {
+		for dst, wgt := range out {
+			debit[idxOf[src]] += wgt
+			credit[idxOf[dst]] += wgt
 		}
-		for dstKey, wgt := range adj.Neighbours(srcKey) {
-			di, ok := idxOf[dstKey]
-			if !ok {
-				anomaly = true
-				continue
-			}
-			debit[si] += wgt
-			credit[di] += wgt
-			edges++
-		}
-		return true
-	})
+	}
 	for i := range accountIDs {
 		debitSum += debit[i]
 		creditSum += credit[i]
@@ -567,7 +601,7 @@ func reconcileNetPositions(g *lpg.Graph[string, int64], accountIDs []string, wan
 		expectedNet[t.src] -= t.amount
 		expectedNet[t.dst] += t.amount
 	}
-	reconciled = !anomaly && edges == len(want)
+	reconciled = unknown == 0 && rels == uint64(len(want)) //nolint:gosec // G115: len is non-negative.
 	for a := range expectedNet {
 		if credit[a]-debit[a] != expectedNet[a] {
 			reconciled = false
@@ -576,44 +610,44 @@ func reconcileNetPositions(g *lpg.Graph[string, int64], accountIDs []string, wan
 	return debitSum, creditSum, reconciled
 }
 
-// recoverLedger reopens the store from disk alone (snapshot + any WAL tail),
-// then verifies every committed transfer survived with its exact amount. It
-// checks, per transfer, that the recovered edge exists and that
-// EdgeWeight(src, dst) equals the committed amount — a bit-exact verification
-// of the durable weight-codec path. It then runs a separate, graph-driven
-// double-entry reconciliation (reconcileNetPositions) that reconstructs each
-// account's net position from the recovered graph's own edges and checks it
-// against the plan replay. A corrupt WAL is fail-stop: recovery returns a
-// non-nil error and IsClean reports false, and the run refuses to proceed
-// onto a damaged prefix.
-func recoverLedger(ctx context.Context, dir string, plan ledgerPlan, w io.Writer) (recoveryStats, error) {
+// recoverLedger reopens the store from disk alone (data files plus the WAL
+// tail after the last checkpoint), then verifies every committed transfer
+// survived with its exact amount: per transfer, the recovered relationship
+// exists and its weight equals the committed amount — a bit-exact
+// verification of the durable weight path. It then runs a separate,
+// relationship-driven double-entry reconciliation (reconcileNetPositions). A
+// WAL that does not end cleanly is fail-stop: the open refuses it, and the run
+// refuses to proceed onto a damaged prefix.
+func recoverLedger(ctx context.Context, dir string, plan ledgerPlan, w io.Writer) (_ recoveryStats, err error) {
 	start := time.Now()
-	res, err := recovery.OpenCtx[string, int64](ctx, dir, recovery.Options[string, int64]{
+	o, err := store.OpenPagedCtx(ctx, dir, store.Options[string, int64]{
 		Codec:       txn.NewStringCodec(),
 		WeightCodec: txn.NewInt64WeightCodec(),
-	})
+	}, &paged.Options{PageCacheBytes: pageCacheBytes})
 	recoveryElapsed := time.Since(start)
 	if err != nil {
 		return recoveryStats{}, fmt.Errorf("recovery open: %w", err)
 	}
-	if !res.IsClean() {
-		return recoveryStats{}, fmt.Errorf("recovery: refusing to use a corrupt WAL: %w", res.TailErr)
+	defer func() { err = errors.Join(err, closeLedgerStore(ctx, o)) }()
+	out := o.PagedRecovery()
+	if out == nil || !out.IsClean() {
+		return recoveryStats{}, fmt.Errorf("recovery: refusing to use an unclean WAL: %v", out)
 	}
 
 	fmt.Fprintf(w, "# recovery.elapsed=%s\n", recoveryElapsed.Round(time.Microsecond))
-	fmt.Fprintf(w, "# recovery.snapshot_hit=%t\n", res.SnapshotHit)
-	fmt.Fprintf(w, "# recovery.wal_ops=%d\n", res.WALOps)
+	fmt.Fprintf(w, "# recovery.checkpoint_found=%t\n", out.CheckpointFound)
+	fmt.Fprintf(w, "# recovery.wal_records=%d\n", out.Stats.Records)
 
-	g := res.Graph
+	weights, nodes, rels, unknown, err := readLedger(ctx, o.Graph(), plan.accountIDs)
+	if err != nil {
+		return recoveryStats{}, err
+	}
 	var rec recoveryStats
 	for i, t := range plan.transfers {
 		src, dst := plan.accountIDs[t.src], plan.accountIDs[t.dst]
-		if !g.AdjList().HasEdge(src, dst) {
-			return recoveryStats{}, fmt.Errorf("recovery lost committed transfer %d: %s->%s", i, src, dst)
-		}
-		got, ok := g.EdgeWeight(src, dst)
+		got, ok := weights[src][dst]
 		if !ok {
-			return recoveryStats{}, fmt.Errorf("recovery lost weight of transfer %d: %s->%s", i, src, dst)
+			return recoveryStats{}, fmt.Errorf("recovery lost committed transfer %d: %s->%s", i, src, dst)
 		}
 		if got != t.amount {
 			return recoveryStats{}, fmt.Errorf("recovery corrupted transfer %d amount: %s->%s got %d, want %d", i, src, dst, got, t.amount)
@@ -622,36 +656,30 @@ func recoverLedger(ctx context.Context, dir string, plan ledgerPlan, w io.Writer
 		rec.amountSum += got
 	}
 
-	// Double-entry reconciliation, computed independently of the per-transfer
-	// probe above by walking the recovered graph's own edges. debitSum (per
-	// source) and creditSum (per destination) are genuinely distinct sums here,
-	// and accountsReconciled verifies each account's net position matches the
+	// Double-entry reconciliation over the recovered relationships, computed
+	// independently of the per-transfer probe above. debitSum (per source) and
+	// creditSum (per destination) are genuinely distinct sums here, and
+	// accountsReconciled verifies each account's net position matches the
 	// plan replay — a check that fails on a misattributed or spurious edge.
-	rec.debitSum, rec.creditSum, rec.accountsReconciled = reconcileNetPositions(g, plan.accountIDs, plan.transfers)
+	rec.debitSum, rec.creditSum, rec.accountsReconciled = reconcileNetPositions(weights, rels, unknown, plan.accountIDs, plan.transfers)
 
-	// Account count is reported by the live graph after recovery rather than
+	// Account count is the recovered store's node count rather than a figure
 	// re-derived from the plan, so a lost or spurious node surfaces as a
-	// mismatch the test pins. LiveOrder counts non-tombstoned interned nodes;
-	// the ledger never removes a node, so it equals the account total.
-	rec.accounts = int(g.LiveOrderStored()) //nolint:gosec // G115: account count is bounded by cfg.accounts (an int), no realistic overflow
-
+	// mismatch the test pins; the ledger never removes a node.
+	rec.accounts = int(nodes) //nolint:gosec // G115: the node count is bounded by cfg.accounts (an int).
 	return rec, nil
 }
 
-// snapshotBytes returns the total on-disk size of the snapshot the
-// checkpointer writes — every component file (csr.bin, mapper.bin, labels.bin,
-// the manifest, …) under the "snapshot" subdirectory of dir — or 0 if no
-// snapshot was written. It is telemetry only: the figure depends on whether
-// and when the background checkpointer fired, so it is never asserted.
-func snapshotBytes(dir string) uint64 {
+// dirBytes returns the total size of the regular files under dir, or 0 if it
+// cannot be walked. It is telemetry only and never asserted.
+func dirBytes(dir string) uint64 {
 	var total uint64
-	snapDir := filepath.Join(dir, "snapshot")
-	_ = filepath.WalkDir(snapDir, func(_ string, d os.DirEntry, err error) error {
+	_ = filepath.WalkDir(dir, func(_ string, d os.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
-			return nil //nolint:nilerr // a missing snapshot dir means 0 bytes, not a failure
+			return nil //nolint:nilerr // best-effort byte accounting for telemetry only
 		}
 		if info, statErr := d.Info(); statErr == nil && info.Size() > 0 {
-			total += uint64(info.Size()) //nolint:gosec // G115: guarded info.Size() > 0, so the int64->uint64 conversion is safe
+			total += uint64(info.Size()) //nolint:gosec // G115: guarded info.Size() > 0
 		}
 		return nil
 	})

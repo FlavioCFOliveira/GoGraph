@@ -7,7 +7,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
@@ -111,7 +110,16 @@ func TestRunWithoutSchema(t *testing.T) {
 // declaration is rejected before it lands. This is the enforcement half of the
 // optional-schema demonstration.
 func TestSchemaRejectsBadType(t *testing.T) {
-	g := lpg.New[string, int64](adjlist.Config{})
+	pg, err := openGraph(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := pg.LPG()
+	t.Cleanup(func() {
+		if err := closeGraph(context.Background(), g); err != nil {
+			t.Errorf("close: %v", err)
+		}
+	})
 	if err := installSchema(g); err != nil {
 		t.Fatalf("installSchema: %v", err)
 	}

@@ -53,8 +53,9 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/bolt/server"
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/examples/internal/exprof"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 
 	"github.com/neo4j/neo4j-go-driver/v5/neo4j"
 )
@@ -62,6 +63,14 @@ import (
 const (
 	labelPerson = "Person"
 	principal   = "neo4j"
+
+	// pageCacheBytes is the page-cache arena of the example's paged store:
+	// the minimum the engine accepts (64 frames of 16 KiB), ample for a few
+	// hundred :Person records.
+	pageCacheBytes = paged.MinPageCacheBytes
+	// closeTimeout bounds the graph's close (final checkpoint and store
+	// removal).
+	closeTimeout = 30 * time.Second
 )
 
 // config captures the scale and shape knobs.
@@ -103,13 +112,17 @@ func main() {
 // run seeds the directory, starts a Bolt server with credential auth, drives
 // the write/transaction/failure scenarios over the wire, then repeats a query
 // over TLS. Bare lines carry deterministic facts; "# " lines carry telemetry.
-func run(ctx context.Context, w io.Writer, cfg config) error {
+func run(ctx context.Context, w io.Writer, cfg config) (err error) {
 	if err := cfg.validate(); err != nil {
 		return fmt.Errorf("config: %w", err)
 	}
 	fmt.Fprintf(w, "config.persons=%d\n", cfg.persons)
 
-	eng := newEngine(cfg)
+	eng, closeGraph, err := newEngine(ctx, cfg)
+	if err != nil {
+		return fmt.Errorf("seed: %w", err)
+	}
+	defer func() { err = errors.Join(err, closeGraph()) }()
 
 	auth := server.BasicAuthHandler{Validate: server.ConstantTimeValidate(principal, cfg.password)}
 	addr, stop, err := startBolt(ctx, eng, auth, nil)
@@ -222,13 +235,18 @@ func authRejected(ctx context.Context, uri, wrongPassword string) (bool, error) 
 
 // driveTLS starts a second server over TLS with a self-signed certificate and
 // runs one authenticated read over an encrypted bolt+ssc connection.
-func driveTLS(ctx context.Context, cfg config) (bool, error) {
+func driveTLS(ctx context.Context, cfg config) (_ bool, err error) {
 	tlsCfg, err := selfSignedTLS()
 	if err != nil {
 		return false, fmt.Errorf("self-signed cert: %w", err)
 	}
 	auth := server.BasicAuthHandler{Validate: server.ConstantTimeValidate(principal, cfg.password)}
-	addr, stop, err := startBolt(ctx, newEngine(cfg), auth, tlsCfg)
+	eng, closeGraph, err := newEngine(ctx, cfg)
+	if err != nil {
+		return false, fmt.Errorf("seed: %w", err)
+	}
+	defer func() { err = errors.Join(err, closeGraph()) }()
+	addr, stop, err := startBolt(ctx, eng, auth, tlsCfg)
 	if err != nil {
 		return false, err
 	}
@@ -267,17 +285,35 @@ func count(ctx context.Context, sess neo4j.SessionWithContext) (int64, error) {
 	return n, nil
 }
 
-// newEngine builds an in-memory multigraph engine seeded with cfg.persons
-// deterministically-named :Person nodes.
-func newEngine(cfg config) *cypher.Engine {
-	g := lpg.New[string, float64](adjlist.Config{})
+// newEngine seeds cfg.persons deterministically-named :Person nodes into a
+// graph on the paged engine's in-memory mode (paged.OpenInMemory: a private
+// temporary store with no fsync, deleted at close) and returns a Cypher engine
+// over it, plus the function that closes the graph and removes its store. The
+// caller closes the graph only after the Bolt server using the engine stops.
+func newEngine(ctx context.Context, cfg config) (*cypher.Engine, func() error, error) {
+	pg, err := paged.OpenInMemory(ctx, paged.Config[string, float64]{
+		Codec:       txn.NewStringCodec(),
+		WeightCodec: txn.NewFloat64WeightCodec(),
+	}, &paged.Options{PageCacheBytes: pageCacheBytes})
+	if err != nil {
+		return nil, nil, fmt.Errorf("open paged graph: %w", err)
+	}
+	g := pg.LPG()
+	closeGraph := func() error {
+		cctx, cancel := context.WithTimeout(context.Background(), closeTimeout)
+		defer cancel()
+		return g.CloseCtx(cctx)
+	}
 	for i := 0; i < cfg.persons; i++ {
 		id := fmt.Sprintf("p%06d", i)
-		_ = g.AddNode(id)
-		_ = g.SetNodeLabel(id, labelPerson)
-		_ = g.SetNodeProperty(id, "name", lpg.StringValue(fmt.Sprintf("person-%06d", i)))
+		if err := g.SetNodeLabel(id, labelPerson); err != nil {
+			return nil, nil, errors.Join(fmt.Errorf("label %s: %w", id, err), closeGraph())
+		}
+		if err := g.SetNodeProperty(id, "name", lpg.StringValue(fmt.Sprintf("person-%06d", i))); err != nil {
+			return nil, nil, errors.Join(fmt.Errorf("property %s: %w", id, err), closeGraph())
+		}
 	}
-	return cypher.NewEngine(g)
+	return cypher.NewEngine(g), closeGraph, nil
 }
 
 // startBolt starts a Bolt server (optionally over tlsCfg) on a kernel-assigned

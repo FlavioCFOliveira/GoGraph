@@ -1,14 +1,15 @@
 // Example 21_typed_recovery — durable recovery of a typed
-// (int64, float64) graph through the canonical recovery.Open[N, W] path.
+// (int64, float64) graph through the generic store.OpenPaged[N, W] path.
 //
 // It builds a seeded, scale-parametrised weighted routing network with
 // numeric station IDs (int64) and real-valued edge distances (float64),
-// commits it through a typed txn.Store, takes a v6 snapshot, drops every
-// in-memory reference, then rebuilds the graph from disk via
-// recovery.OpenCtx instantiated with the matching codec pair. It then
-// proves the round-trip preserved the data and reports the evidence that
-// matters for a persistence subject — on-disk snapshot bytes, recovery
-// wall-clock, and live heap before versus after recovery.
+// commits it through the typed txn.Store of a paged store, closes the store
+// (final checkpoint), then reopens it from disk via store.OpenPagedCtx
+// instantiated with the matching codec pair — the reopen recovers the WAL tail
+// after the checkpoint. It then proves the round-trip preserved the data and
+// reports the evidence that matters for a persistence subject — on-disk
+// bytes, recovery wall-clock and work, and live heap before versus after the
+// reopen.
 //
 // # Model
 //
@@ -39,15 +40,17 @@
 //   - every float64 weight survives bit-for-bit through
 //     txn.NewFloat64WeightCodec (weights.bit_exact=true plus the count of
 //     weights verified by comparing math.Float64bits before and after);
-//   - typed properties (string / int64 / float64 / bool) attached before
-//     the snapshot survive recovery;
-//   - Result.SnapshotSchemaVersion reports the manifest version (v6, the
-//     snapshot.ManifestVersion stamped on every manifest), so callers can branch on the on-disk schema without
-//     re-opening the manifest.
+//   - typed properties (string / int64 / float64 / bool) committed before
+//     the close survive recovery: the node and relationship property
+//     totals, counted by a scan of the recovered store, match what was
+//     written;
+//   - the reopen started from the close's checkpoint
+//     (recovered.checkpoint_found).
 //
 // This is the same flow the production restart path uses; the only thing
 // that changes from one (N, W) instantiation to another is the codec pair
-// passed to recovery.Options.
+// passed to store.Options. The weight encoding is fixed at creation and a
+// reopen with another codec is refused.
 //
 // # Scale
 //
@@ -68,6 +71,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -80,14 +84,39 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/examples/internal/exprof"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
-	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
-	"github.com/FlavioCFOliveira/GoGraph/store/snapshot"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/store"
+	"github.com/FlavioCFOliveira/GoGraph/store/kernel"
+	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
+
+const (
+	// pageCacheBytes is the page-cache arena of the example's paged store:
+	// 16 MiB holds the default network resident.
+	pageCacheBytes = 16 << 20
+	// closeTimeout bounds a store's close (final checkpoint included).
+	closeTimeout = 60 * time.Second
+)
+
+// openStore opens, or creates, the paged store in dir with the (int64,
+// float64) codec pair.
+func openStore(ctx context.Context, dir string) (*store.Opened[int64, float64], error) {
+	return store.OpenPagedCtx(ctx, dir, store.Options[int64, float64]{
+		Codec:       txn.NewInt64Codec(),
+		WeightCodec: txn.NewFloat64WeightCodec(),
+	}, &paged.Options{PageCacheBytes: pageCacheBytes})
+}
+
+// closeStore closes o — final checkpoint, then the WAL — bounded by
+// closeTimeout.
+func closeStore(ctx context.Context, o *store.Opened[int64, float64]) error {
+	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), closeTimeout)
+	defer cancel()
+	return o.CloseCtx(cctx)
+}
 
 // Node labels and relationship types, plus the property keys. Centralised
 // so the model is described in exactly one place and a rename surfaces as
@@ -178,15 +207,15 @@ func main() {
 	}
 }
 
-// run builds the routing network described by cfg, persists it to a v6
-// snapshot, recovers it through recovery.OpenCtx, verifies the round-trip,
+// run builds the routing network described by cfg on a paged store, closes
+// it, reopens it through store.OpenPagedCtx, verifies the round-trip,
 // and writes a report to w. Bare lines carry deterministic facts (counts,
 // the bit-exact verdict, sampled property values — reproducible for a
 // fixed seed); lines prefixed with "# " carry volatile telemetry
 // (durations, on-disk bytes, heap figures) that vary per run and per
 // machine. All output goes to w so a test can capture and assert on the
 // deterministic lines.
-func run(ctx context.Context, w io.Writer, cfg config) error {
+func run(ctx context.Context, w io.Writer, cfg config) (err error) {
 	if err := cfg.validate(); err != nil {
 		return fmt.Errorf("config: %w", err)
 	}
@@ -201,42 +230,44 @@ func run(ctx context.Context, w io.Writer, cfg config) error {
 	}
 	defer func() { _ = os.RemoveAll(dir) }()
 
-	// === Phase 1: build + commit the typed graph through a v6 snapshot ===
+	// === Phase 1: build + commit the typed graph, then close the store ===
 	gen, err := buildAndPersist(ctx, dir, cfg, w)
 	if err != nil {
 		return err
 	}
 
-	// === Phase 2: drop in-memory references and recover from disk ===
+	// === Phase 2: reopen the store from disk (recovery of the WAL tail) ===
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	base := readMem()
 	start := time.Now()
-	res, err := recovery.OpenCtx[int64, float64](ctx, dir, recovery.Options[int64, float64]{
-		Codec:       txn.NewInt64Codec(),
-		WeightCodec: txn.NewFloat64WeightCodec(),
-	})
+	o, err := openStore(ctx, dir)
 	if err != nil {
-		return fmt.Errorf("recovery.OpenCtx: %w", err)
+		return fmt.Errorf("store.OpenPagedCtx: %w", err)
 	}
 	elapsed := time.Since(start)
+	defer func() { err = errors.Join(err, closeStore(ctx, o)) }()
 	recovered := readMem()
 
-	// A corrupt WAL is fail-stop: recovery returns a non-nil error (handled
-	// above) and res.IsClean() reports false. Refuse to proceed onto a
-	// corrupt log rather than silently building on a damaged prefix.
-	if !res.IsClean() {
-		return fmt.Errorf("recovery: refusing to use a corrupt WAL: %w", res.TailErr)
+	// A damaged WAL is fail-stop: the open refuses it (handled above), and
+	// the outcome's IsClean reports only a benign torn final frame as clean.
+	out := o.PagedRecovery()
+	if out == nil || !out.IsClean() {
+		return fmt.Errorf("recovery: refusing to use an unclean WAL: %v", out)
 	}
 
 	// === Phase 3: deterministic facts about the recovered graph ===
-	adj := res.Graph.AdjList()
-	fmt.Fprintf(w, "recovered.nodes=%d\n", adj.Order())
-	fmt.Fprintf(w, "recovered.edges=%d\n", adj.Size())
-	fmt.Fprintf(w, "recovered.label_records=%d\n", res.SnapshotLabels)
-	fmt.Fprintf(w, "recovered.property_records=%d\n", res.SnapshotProperties)
-	fmt.Fprintf(w, "recovered.schema_version=v%d\n", res.SnapshotSchemaVersion)
+	shape, err := readShape(ctx, o.Paged())
+	if err != nil {
+		return fmt.Errorf("read recovered shape: %w", err)
+	}
+	fmt.Fprintf(w, "recovered.nodes=%d\n", shape.nodes)
+	fmt.Fprintf(w, "recovered.edges=%d\n", shape.edges)
+	fmt.Fprintf(w, "recovered.labels_in_use=%d\n", shape.labels)
+	fmt.Fprintf(w, "recovered.node_properties=%d\n", shape.nodeProps)
+	fmt.Fprintf(w, "recovered.rel_properties=%d\n", shape.relProps)
+	fmt.Fprintf(w, "recovered.checkpoint_found=%t\n", out.CheckpointFound)
 
 	// === Phase 4: bit-exact float64 weight verification ===
 	// Compare math.Float64bits of every weight captured at generation time
@@ -245,7 +276,7 @@ func run(ctx context.Context, w io.Writer, cfg config) error {
 	// were checked. Using the weights captured during the build (rather than
 	// re-deriving them from the seed) makes the check robust: it asserts the
 	// on-disk codec preserved exactly what was committed.
-	verified, allExact, err := verifyWeights(ctx, res.Graph, gen.expectedWeights)
+	verified, allExact, err := verifyWeights(ctx, o.Graph(), gen.expectedWeights)
 	if err != nil {
 		return fmt.Errorf("verify weights: %w", err)
 	}
@@ -253,25 +284,31 @@ func run(ctx context.Context, w io.Writer, cfg config) error {
 	fmt.Fprintf(w, "weights.bit_exact=%t\n", allExact)
 
 	// === Phase 5: sampled typed-property values (one per type) ===
-	if err := reportSampleProperties(w, res.Graph, gen); err != nil {
+	if err := reportSampleProperties(ctx, w, o.Graph(), gen); err != nil {
 		return err
 	}
 
 	// === Phase 6: volatile telemetry (subject = persistence/recovery) ===
-	snapBytes, err := dirSize(filepath.Join(dir, "snapshot"))
+	dataBytes, err := dirSize(filepath.Join(dir, pagefile.PagesDir))
 	if err != nil {
-		return fmt.Errorf("snapshot size: %w", err)
+		return fmt.Errorf("data size: %w", err)
 	}
-	walBytes, err := fileSize(filepath.Join(dir, "wal"))
+	walPath := filepath.Join(dir, paged.WALFileName)
+	walSegBytes, err := dirSize(wal.SegmentDir(walPath))
 	if err != nil {
 		return fmt.Errorf("wal size: %w", err)
 	}
+	walCtlBytes, err := fileSize(walPath)
+	if err != nil {
+		return fmt.Errorf("wal control size: %w", err)
+	}
 	fmt.Fprintf(w, "# build.elapsed=%s\n", gen.buildElapsed.Round(time.Microsecond))
-	fmt.Fprintf(w, "# snapshot.write_elapsed=%s\n", gen.snapElapsed.Round(time.Microsecond))
-	fmt.Fprintf(w, "# disk.snapshot_bytes=%s\n", humanBytes(snapBytes))
-	fmt.Fprintf(w, "# disk.wal_bytes=%s\n", humanBytes(walBytes))
+	fmt.Fprintf(w, "# close.elapsed=%s\n", gen.closeElapsed.Round(time.Microsecond))
+	fmt.Fprintf(w, "# disk.data_bytes=%s\n", humanBytes(dataBytes))
+	fmt.Fprintf(w, "# disk.wal_bytes=%s\n", humanBytes(walSegBytes+walCtlBytes))
 	fmt.Fprintf(w, "# recovery.elapsed=%s\n", elapsed.Round(time.Microsecond))
-	fmt.Fprintf(w, "# recovery.ops=%d\n", res.WALOps)
+	fmt.Fprintf(w, "# recovery.wal_records=%d\n", out.Stats.Records)
+	fmt.Fprintf(w, "# recovery.redo_applied=%d\n", out.Stats.Applied)
 	fmt.Fprintf(w, "# mem.heap_before_recovery=%s\n", humanBytes(base.HeapAlloc))
 	fmt.Fprintf(w, "# mem.heap_after_recovery=%s\n", humanBytes(recovered.HeapAlloc))
 	fmt.Fprintf(w, "# mem.heap_growth=%s\n", humanBytes(saturatingSub(recovered.HeapAlloc, base.HeapAlloc)))
@@ -287,8 +324,8 @@ type edgeKey struct {
 // edgeSpec is one fully-drawn out-edge from a source node: its destination,
 // float64 weight (== distance_km), road-class label, and the two further
 // typed edge properties. All fields are drawn from the seeded RNG up front
-// so the dataset is fixed by the seed, then written in two passes (the WAL
-// commit, then the post-commit property attach).
+// so the dataset is fixed by the seed, then written in one transaction per
+// source node.
 type edgeSpec struct {
 	class  string
 	dst    int64
@@ -311,27 +348,27 @@ type genResult struct {
 	sampleSrc       int64 // a fixed edge's endpoints, for the edge-property sample
 	sampleDst       int64
 	buildElapsed    time.Duration
-	snapElapsed     time.Duration
+	closeElapsed    time.Duration
 }
 
 // buildAndPersist materialises the routing network described by cfg into a
-// fresh typed graph behind a WAL-backed store, commits every node and edge
-// through transactions, attaches typed properties on the in-memory graph
-// (properties flush through the snapshot, not the WAL), writes a v6
-// snapshot, and closes the WAL. It returns the realised shape so the
-// caller can verify the recovery against it. ctx cancellation is honoured
-// between phases and on a periodic check inside the loops.
-func buildAndPersist(ctx context.Context, dir string, cfg config, _ io.Writer) (genResult, error) {
-	walPath := filepath.Join(dir, "wal")
-	wl, err := wal.Open(walPath)
+// new paged store in dir, commits every node, edge and typed property through
+// transactions, and closes the store (final checkpoint). It returns the
+// realised shape so the caller can verify the recovery against it. ctx
+// cancellation is honoured between phases and on a periodic check inside the
+// loops.
+func buildAndPersist(ctx context.Context, dir string, cfg config, _ io.Writer) (_ genResult, err error) {
+	o, err := openStore(ctx, dir)
 	if err != nil {
-		return genResult{}, fmt.Errorf("wal.Open: %w", err)
+		return genResult{}, fmt.Errorf("store.OpenPagedCtx: %w", err)
 	}
-	g := lpg.New[int64, float64](adjlist.Config{})
-	store := txn.NewStoreWithOptions[int64, float64](g, wl, txn.Options[int64, float64]{
-		Codec:       txn.NewInt64Codec(),
-		WeightCodec: txn.NewFloat64WeightCodec(),
-	})
+	closed := false
+	defer func() {
+		if !closed {
+			err = errors.Join(err, closeStore(ctx, o))
+		}
+	}()
+	ts := o.Store()
 
 	//nolint:gosec // G404: a seeded math/rand is intentional here — the example
 	// must reproduce a fixed dataset for a given -seed; crypto/rand would defeat that.
@@ -352,9 +389,8 @@ func buildAndPersist(ctx context.Context, dir string, cfg config, _ io.Writer) (
 	// edge targets exist before the edge phase references them. Batching the
 	// node creation into a single atomic commit (rather than one fsync per
 	// node) is both realistic — "load the full station list" — and keeps the
-	// build fast. The typed node properties are then set on the in-memory
-	// graph; they flush through the snapshot, not the WAL.
-	if err := commitTx(store, func(tx *txn.Tx[int64, float64]) error {
+	// build fast. The typed node properties follow in a second transaction.
+	if err := commitTx(ts, func(tx *txn.Tx[int64, float64]) error {
 		for i := 0; i < cfg.nodes; i++ {
 			if i%checkEvery == 0 {
 				if err := ctx.Err(); err != nil {
@@ -377,10 +413,15 @@ func buildAndPersist(ctx context.Context, dir string, cfg config, _ io.Writer) (
 	}); err != nil {
 		return genResult{}, err
 	}
-	for i := 0; i < cfg.nodes; i++ {
-		if err := setNodeProps(g, stationBase+int64(i), rng, isHub[i]); err != nil {
-			return genResult{}, err
+	if err := commitTx(ts, func(tx *txn.Tx[int64, float64]) error {
+		for i := 0; i < cfg.nodes; i++ {
+			if err := setNodeProps(tx, stationBase+int64(i), rng, isHub[i]); err != nil {
+				return err
+			}
 		}
+		return nil
+	}); err != nil {
+		return genResult{}, err
 	}
 
 	// Edges. Each node gets a random out-degree in [fanoutMin, fanoutMax] to
@@ -394,6 +435,7 @@ func buildAndPersist(ctx context.Context, dir string, cfg config, _ io.Writer) (
 	expected := make(map[edgeKey]float64, cfg.nodes*cfg.fanoutMax)
 	targets := make(map[int]struct{}, cfg.fanoutMax)
 	specs := make([]edgeSpec, 0, cfg.fanoutMax)
+	sampleDst := int64(-1)
 	for i := 0; i < cfg.nodes; i++ {
 		if i%checkEvery == 0 {
 			if err := ctx.Err(); err != nil {
@@ -426,8 +468,12 @@ func buildAndPersist(ctx context.Context, dir string, cfg config, _ io.Writer) (
 				toll:   rng.Float64() < tollFrac,
 			})
 		}
-		// Commit this source's edges + labels atomically.
-		err := commitTx(store, func(tx *txn.Tx[int64, float64]) error {
+		// Commit this source's edges, their road classes and their typed
+		// properties atomically. The commit folds each AddEdge with the
+		// SetEdgeLabel and SetEdgeProperty ops that follow it into one
+		// relationship created with its type and properties: a paged store
+		// fixes a relationship's type at creation.
+		err := commitTx(ts, func(tx *txn.Tx[int64, float64]) error {
 			for _, s := range specs {
 				if err := tx.AddEdge(src, s.dst, s.weight); err != nil {
 					return fmt.Errorf("AddEdge %d->%d: %w", src, s.dst, err)
@@ -435,47 +481,43 @@ func buildAndPersist(ctx context.Context, dir string, cfg config, _ io.Writer) (
 				if err := tx.SetEdgeLabel(src, s.dst, s.class); err != nil {
 					return fmt.Errorf("SetEdgeLabel %d->%d: %w", src, s.dst, err)
 				}
+				if err := setEdgeProps(tx, src, s.dst, s.weight, s.lanes, s.toll); err != nil {
+					return err
+				}
 			}
 			return nil
 		})
 		if err != nil {
 			return genResult{}, err
 		}
-		// Edge properties are set on the in-memory graph after the edges exist
-		// (the transaction has committed); they flush through the snapshot.
 		for _, s := range specs {
-			if err := setEdgeProps(g, src, s.dst, s.weight, s.lanes, s.toll); err != nil {
-				return genResult{}, err
-			}
 			expected[edgeKey{src, s.dst}] = s.weight
 			edges++
 		}
+		// A fixed sample edge: the first out-edge of node 0 in ascending
+		// target order, which for fanoutMin >= 1 always exists. Its endpoints
+		// anchor the edge-property sample in the report.
+		if i == 0 && len(specs) > 0 {
+			sampleDst = specs[0].dst
+		}
 	}
-	_ = g.AdjList() // touch the adjacency list to materialise the mapper
 	buildElapsed := time.Since(start)
+	if sampleDst < 0 {
+		return genResult{}, fmt.Errorf("node %d has no out-edge to sample", stationBase)
+	}
 
-	// Persist the snapshot. WriteSnapshotFull stamps every manifest with
-	// snapshot.ManifestVersion (6), whatever the key type.
+	// Close the store: the final checkpoint writes every dirty page back to
+	// the data files and logs a checkpoint record, then the WAL closes.
 	if err := ctx.Err(); err != nil {
 		return genResult{}, err
 	}
-	snapStart := time.Now()
-	cs := csr.BuildFromAdjList(g.AdjList())
-	if err := snapshot.WriteSnapshotFullCtx(ctx, filepath.Join(dir, "snapshot"), cs, g); err != nil {
-		return genResult{}, fmt.Errorf("snapshot.WriteSnapshotFullCtx: %w", err)
+	closeStart := time.Now()
+	closed = true
+	if err := closeStore(ctx, o); err != nil {
+		return genResult{}, fmt.Errorf("close: %w", err)
 	}
-	snapElapsed := time.Since(snapStart)
-	if err := wl.Close(); err != nil {
-		return genResult{}, fmt.Errorf("wal.Close: %w", err)
-	}
-
-	// A fixed sample edge: the first out-edge committed from node 0, which
-	// for fanoutMin >= 1 always exists. Its endpoints anchor the
-	// edge-property sample in the report.
-	sampleSrc, sampleDst, err := firstOutEdge(g, stationBase)
-	if err != nil {
-		return genResult{}, err
-	}
+	closeElapsed := time.Since(closeStart)
+	sampleSrc := stationBase
 	return genResult{
 		nodes:           cfg.nodes,
 		edges:           edges,
@@ -485,7 +527,7 @@ func buildAndPersist(ctx context.Context, dir string, cfg config, _ io.Writer) (
 		sampleSrc:       sampleSrc,
 		sampleDst:       sampleDst,
 		buildElapsed:    buildElapsed,
-		snapElapsed:     snapElapsed,
+		closeElapsed:    closeElapsed,
 	}, nil
 }
 
@@ -501,11 +543,10 @@ const checkEvery = 4096
 // out-edges into one commit. The float64 edge weights it writes are encoded
 // by txn.NewFloat64WeightCodec, whose bit-exact survival the example
 // verifies after recovery.
-func commitTx(store *txn.Store[int64, float64], fn func(tx *txn.Tx[int64, float64]) error) error {
-	tx := store.Begin()
+func commitTx(ts *txn.Store[int64, float64], fn func(tx *txn.Tx[int64, float64]) error) error {
+	tx := ts.Begin()
 	if err := fn(tx); err != nil {
-		_ = tx.Rollback()
-		return err
+		return errors.Join(err, tx.Rollback())
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit: %w", err)
@@ -513,10 +554,9 @@ func commitTx(store *txn.Store[int64, float64], fn func(tx *txn.Tx[int64, float6
 	return nil
 }
 
-// setNodeProps attaches the three typed node properties on the in-memory
-// graph: name (string), zone (int64), and elevation_m (float64). These
-// flush through the snapshot.
-func setNodeProps(g *lpg.Graph[int64, float64], id int64, rng *rand.Rand, hub bool) error {
+// setNodeProps records the three typed node properties in tx: name (string),
+// zone (int64), and elevation_m (float64).
+func setNodeProps(g *txn.Tx[int64, float64], id int64, rng *rand.Rand, hub bool) error {
 	name := stationName(rng, hub)
 	if err := g.SetNodeProperty(id, propName, lpg.StringValue(name)); err != nil {
 		return fmt.Errorf("SetNodeProperty %s %d: %w", propName, id, err)
@@ -532,14 +572,12 @@ func setNodeProps(g *lpg.Graph[int64, float64], id int64, rng *rand.Rand, hub bo
 	return nil
 }
 
-// setEdgeProps attaches the three typed edge properties on the in-memory
-// graph: distance_km (float64, the same value as the weight), lanes
-// (int64), and toll (bool). distance_km is stored bit-for-bit identical to
-// the weight so a reader can recover the distance from either tier. It must
-// run after the edge exists on g (i.e. after the transaction that added it
-// has committed), since properties are attached to the live graph and flush
-// through the snapshot.
-func setEdgeProps(g *lpg.Graph[int64, float64], src, dst int64, weight float64, lanes int64, toll bool) error {
+// setEdgeProps records the three typed edge properties in tx: distance_km
+// (float64, the same value as the weight), lanes (int64), and toll (bool).
+// distance_km is stored bit-for-bit identical to the weight so a reader can
+// recover the distance from either tier. It must follow the AddEdge of the
+// same (src, dst) in the transaction.
+func setEdgeProps(g *txn.Tx[int64, float64], src, dst int64, weight float64, lanes int64, toll bool) error {
 	if err := g.SetEdgeProperty(src, dst, propDistance, lpg.Float64Value(weight)); err != nil {
 		return fmt.Errorf("SetEdgeProperty %s %d->%d: %w", propDistance, src, dst, err)
 	}
@@ -553,18 +591,24 @@ func setEdgeProps(g *lpg.Graph[int64, float64], src, dst int64, weight float64, 
 }
 
 // verifyWeights confirms every weight captured at generation time survived
-// the snapshot+recovery round-trip bit-for-bit. For each recorded edge it
-// reads the weight back from the recovered graph and compares
-// math.Float64bits of the two. It returns how many weights it checked
-// (every recorded edge) and whether all of them matched exactly. Because
-// the comparison is against the values committed — not a re-derivation from
-// the seed — it directly asserts that txn.NewFloat64WeightCodec preserved
-// what was written.
+// the close+recovery round-trip bit-for-bit. It reads every recorded
+// source's out-relationships, with their weights, through one graph.View of
+// the recovered store and compares math.Float64bits of each with the value
+// written. It returns how many weights it checked (every recorded edge) and
+// whether all of them matched exactly. Because the comparison is against the
+// values committed — not a re-derivation from the seed — it directly asserts
+// that the store's float64 weight encoding preserved what was written.
 func verifyWeights(ctx context.Context, g *lpg.Graph[int64, float64], expected map[edgeKey]float64) (int, bool, error) {
+	v, err := g.View(ctx)
+	if err != nil {
+		return 0, false, fmt.Errorf("view: %w", err)
+	}
+	defer v.Close()
 	// Index the recovered weights once: iterate each source's neighbours and
 	// record the weight per (src, dst). This is O(edges) total, rather than
 	// an O(degree) scan per expected edge.
 	got := make(map[edgeKey]float64, len(expected))
+	seenSrc := make(map[int64]bool)
 	checked := 0
 	for k := range expected {
 		if checked%checkEvery == 0 {
@@ -573,11 +617,15 @@ func verifyWeights(ctx context.Context, g *lpg.Graph[int64, float64], expected m
 			}
 		}
 		checked++
-		if _, seen := got[k]; seen {
+		if seenSrc[k.src] {
 			continue
 		}
-		for n, wgt := range g.AdjList().Neighbours(k.src) {
+		seenSrc[k.src] = true
+		for n, wgt := range v.Neighbours(ctx, k.src) {
 			got[edgeKey{k.src, n}] = wgt
+		}
+		if err := v.Err(); err != nil {
+			return 0, false, fmt.Errorf("neighbours of %d: %w", k.src, err)
 		}
 	}
 
@@ -600,10 +648,31 @@ func verifyWeights(ctx context.Context, g *lpg.Graph[int64, float64], expected m
 // int64, float64, and bool — so the test can pin a concrete value for each
 // without depending on the volatile telemetry. The chosen node and edge
 // are fixed by the seed (node 0 and its first out-edge).
-func reportSampleProperties(w io.Writer, g *lpg.Graph[int64, float64], gen genResult) error {
-	name, ok := g.GetNodeProperty(gen.sampleNode, propName)
-	if !ok {
-		return fmt.Errorf("recovered graph missing node %d.%s", gen.sampleNode, propName)
+func reportSampleProperties(ctx context.Context, w io.Writer, g *lpg.Graph[int64, float64], gen genResult) error {
+	nodeProp := func(key string) (lpg.PropertyValue, error) {
+		v, ok, err := g.NodePropertyCtx(ctx, gen.sampleNode, key)
+		if err != nil {
+			return v, fmt.Errorf("read node %d.%s: %w", gen.sampleNode, key, err)
+		}
+		if !ok {
+			return v, fmt.Errorf("recovered graph missing node %d.%s", gen.sampleNode, key)
+		}
+		return v, nil
+	}
+	edgeProp := func(key string) (lpg.PropertyValue, error) {
+		v, ok, err := g.EdgePropertyCtx(ctx, gen.sampleSrc, gen.sampleDst, key)
+		if err != nil {
+			return v, fmt.Errorf("read edge (%d,%d).%s: %w", gen.sampleSrc, gen.sampleDst, key, err)
+		}
+		if !ok {
+			return v, fmt.Errorf("recovered graph missing edge (%d,%d).%s", gen.sampleSrc, gen.sampleDst, key)
+		}
+		return v, nil
+	}
+
+	name, err := nodeProp(propName)
+	if err != nil {
+		return err
 	}
 	// Assert the recovered value round-trips as the type it was written with:
 	// a discarded conversion ok would let a type regression print a zero value
@@ -614,9 +683,9 @@ func reportSampleProperties(w io.Writer, g *lpg.Graph[int64, float64], gen genRe
 	}
 	fmt.Fprintf(w, "sample.node_name=%s\n", ns)
 
-	zone, ok := g.GetNodeProperty(gen.sampleNode, propZone)
-	if !ok {
-		return fmt.Errorf("recovered graph missing node %d.%s", gen.sampleNode, propZone)
+	zone, err := nodeProp(propZone)
+	if err != nil {
+		return err
 	}
 	zi, ok := zone.Int64()
 	if !ok {
@@ -624,9 +693,9 @@ func reportSampleProperties(w io.Writer, g *lpg.Graph[int64, float64], gen genRe
 	}
 	fmt.Fprintf(w, "sample.node_zone=%d\n", zi)
 
-	dist, ok := g.GetEdgeProperty(gen.sampleSrc, gen.sampleDst, propDistance)
-	if !ok {
-		return fmt.Errorf("recovered graph missing edge (%d,%d).%s", gen.sampleSrc, gen.sampleDst, propDistance)
+	dist, err := edgeProp(propDistance)
+	if err != nil {
+		return err
 	}
 	df, ok := dist.Float64()
 	if !ok {
@@ -637,9 +706,9 @@ func reportSampleProperties(w io.Writer, g *lpg.Graph[int64, float64], gen genRe
 	// fact, not telemetry.
 	fmt.Fprintf(w, "sample.edge_distance_bits=%#016x\n", math.Float64bits(df))
 
-	toll, ok := g.GetEdgeProperty(gen.sampleSrc, gen.sampleDst, propToll)
-	if !ok {
-		return fmt.Errorf("recovered graph missing edge (%d,%d).%s", gen.sampleSrc, gen.sampleDst, propToll)
+	toll, err := edgeProp(propToll)
+	if err != nil {
+		return err
 	}
 	tb, ok := toll.Bool()
 	if !ok {
@@ -649,19 +718,76 @@ func reportSampleProperties(w io.Writer, g *lpg.Graph[int64, float64], gen genRe
 	return nil
 }
 
-// firstOutEdge returns the first neighbour of src in the in-memory graph,
-// used to fix a deterministic sample edge for the property report.
-func firstOutEdge(g *lpg.Graph[int64, float64], src int64) (int64, int64, error) {
-	best := int64(-1)
-	for n := range g.AdjList().Neighbours(src) {
-		if best == -1 || n < best {
-			best = n
+// shape is the recovered store's shape at one snapshot.
+type shape struct {
+	nodes, edges        uint64
+	labels              int
+	nodeProps, relProps int
+}
+
+// readShape reads the shape of pg at one snapshot: node and relationship
+// counts, the distinct labels in use, and the totals of node and
+// relationship properties, counted by one scan of every node and every
+// relationship with the kernel's cursors.
+func readShape(ctx context.Context, pg *paged.Graph[int64, float64]) (sh shape, err error) {
+	snap := pg.BeginRead()
+	defer pg.EndRead(snap)
+	v, ok := pg.PagedView(snap).(*paged.ReadView[int64, float64])
+	if !ok {
+		return sh, fmt.Errorf("paged view: unexpected type %T", pg.PagedView(snap))
+	}
+	if sh.nodes, err = v.Order(ctx); err != nil {
+		return sh, fmt.Errorf("order: %w", err)
+	}
+	if sh.edges, err = v.Size(ctx); err != nil {
+		return sh, fmt.Errorf("size: %w", err)
+	}
+	labels, err := v.LabelsInUse(ctx)
+	if err != nil {
+		return sh, fmt.Errorf("labels in use: %w", err)
+	}
+	sh.labels = len(labels)
+
+	k := pg.Kernel()
+	pc := k.PropertyCursor()
+	defer pc.Close()
+	countProps := func(position func(*kernel.PropertyCursor) error) (int, error) {
+		if err := position(pc); err != nil {
+			return 0, err
 		}
+		n := 0
+		for pc.Next() {
+			n++
+		}
+		return n, pc.Err()
 	}
-	if best == -1 {
-		return 0, 0, fmt.Errorf("node %d has no out-edge to sample", src)
+	nc := k.NodeCursor()
+	defer nc.Close()
+	nc.Scan(ctx, v.PagedSnapshot(), 0, 0)
+	for nc.Next() {
+		n, err := countProps(nc.Properties)
+		if err != nil {
+			return sh, fmt.Errorf("properties of node %d: %w", nc.ID(), err)
+		}
+		sh.nodeProps += n
 	}
-	return src, best, nil
+	if err := nc.Err(); err != nil {
+		return sh, fmt.Errorf("node scan: %w", err)
+	}
+	rc := k.RelCursor()
+	defer rc.Close()
+	rc.Scan(ctx, v.PagedSnapshot(), 0, 0)
+	for rc.Next() {
+		n, err := countProps(rc.Properties)
+		if err != nil {
+			return sh, fmt.Errorf("properties of relationship %d: %w", rc.ID(), err)
+		}
+		sh.relProps += n
+	}
+	if err := rc.Err(); err != nil {
+		return sh, fmt.Errorf("relationship scan: %w", err)
+	}
+	return sh, nil
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -745,7 +871,7 @@ func saturatingSub(a, b uint64) uint64 {
 }
 
 // dirSize returns the total size in bytes of every regular file under dir
-// (recursively). Used to report the on-disk snapshot footprint. A regular
+// (recursively). Used to report the on-disk footprint. A regular
 // file's size is non-negative, so the running total is accumulated as a
 // uint64; any (impossible) negative size is treated as zero.
 func dirSize(dir string) (uint64, error) {
@@ -799,7 +925,7 @@ func humanBytes(n uint64) string {
 
 // bitsEqual returns true iff a and b have identical IEEE-754
 // representations. Used to confirm a float weight survived the
-// snapshot+recovery round-trip without rounding.
+// close+recovery round-trip without rounding.
 func bitsEqual(a, b float64) bool {
 	return math.Float64bits(a) == math.Float64bits(b)
 }

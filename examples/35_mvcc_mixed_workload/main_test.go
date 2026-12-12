@@ -28,11 +28,9 @@ func TestMain(m *testing.M) {
 // is genuinely long, and all four phases ran. Those are the three ways this
 // example could silently stop being evidence.
 //
-// What is NOT asserted is `readers_starved`. It reads 1 today and must read 0
-// once phase P4 of the MVCC programme retires the read barrier, so pinning it
-// would either go red on success or have to be edited in the same commit that
-// fixes the defect — and on a loaded machine a throughput ratio is not a sound
-// gate anyway. The gate for the defect is the soak-layer test in
+// What is NOT asserted is `readers_starved`. It read 1 on the in-memory engine
+// and reads 0 on the paged engine, whose reads take no graph-wide barrier; on
+// a loaded machine a throughput ratio is not a sound gate anyway. The gate for the defect is the soak-layer test in
 // bench/mtaudit/fairness_soak_test.go, which asserts against a calibrated
 // multi-second read; this example is the instrument that shows the shape.
 func TestRun(t *testing.T) {
@@ -66,11 +64,12 @@ func TestRun(t *testing.T) {
 	switch facts["readers_starved"] {
 	case "0":
 		t.Logf("readers_starved=0 — the point query kept its latency beside an analytical " +
-			"query and a writer. If phase P4 has landed this is the expected result; " +
+			"query and a writer, the expected result on the paged engine; " +
 			"bench/mtaudit/fairness_soak_test.go is the gate that confirms it.")
 	case "1":
-		t.Logf("readers_starved=1 — the known defect (rmp #2274) is still present, as expected " +
-			"before phase P4.")
+		t.Logf("readers_starved=1 — the point query waited out the analytical query " +
+			"(the in-memory engine's rmp #2274 signature); on the paged engine this is " +
+			"a finding to investigate, or a loaded host.")
 	default:
 		t.Fatalf("readers_starved is %q, want 0 or 1 — the example produced no verdict",
 			facts["readers_starved"])

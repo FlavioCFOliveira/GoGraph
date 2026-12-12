@@ -39,9 +39,19 @@
 // directed FRIEND relationship. Every reader treats it as undirected: the
 // friend-of-friend recommendation queries the undirected pattern
 // -[:FRIEND]-, and PageRank, Leiden and the structural analytics run over
-// the symmetric projection built by [csr.CSR.BuildSymmetric] (each stored
-// relationship becomes one entry at each endpoint), where degree
-// heterogeneity still yields a meaningful centrality.
+// the symmetric projection of the store (each stored relationship becomes
+// one entry at each endpoint), where degree heterogeneity still yields a
+// meaningful centrality.
+//
+// # Engine
+//
+// The graph lives on the paged engine's in-memory mode (paged.OpenInMemory: a
+// private temporary store with no fsync, removed when the graph closes). The
+// analytics run over an in-RAM CSR projected from one snapshot of the store
+// (graph/csr/storecsr.Build, then CSR.BuildSymmetricBudget), every array of
+// which is charged to the store's shared memory budget before it is
+// allocated and released when the analytics end. CSR node ids are the store's
+// node ids; a key index built from one read view resolves them to user ids.
 //
 // # Topology — per-community Barabási–Albert blocks + a sparse bridge layer
 //
@@ -104,6 +114,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -119,12 +130,26 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/examples/internal/exprof"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/graph/csr/storecsr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/search"
 	"github.com/FlavioCFOliveira/GoGraph/search/centrality"
 	"github.com/FlavioCFOliveira/GoGraph/search/community"
+	"github.com/FlavioCFOliveira/GoGraph/store/txn"
+)
+
+const (
+	// pageCacheBytes is the page-cache arena of the example's paged store:
+	// 64 MiB, the engine's default, which holds the default network resident.
+	pageCacheBytes = 64 << 20
+	// closeTimeout bounds the graph's close (final checkpoint and store
+	// removal).
+	closeTimeout = 30 * time.Second
+	// projectionAccount names the memory account the CSR projection is
+	// charged to, inside the store's shared memory budget.
+	projectionAccount = "example-11-projection"
 )
 
 // Node label and relationship type, plus the node property keys.
@@ -239,7 +264,7 @@ func main() {
 // per machine. All output goes to w so a test can capture and assert on the
 // deterministic lines. run honours ctx cancellation between phases and on a
 // periodic check inside the generator.
-func run(ctx context.Context, w io.Writer, cfg config) error {
+func run(ctx context.Context, w io.Writer, cfg config) (err error) {
 	if err := cfg.validate(); err != nil {
 		return fmt.Errorf("config: %w", err)
 	}
@@ -253,20 +278,29 @@ func run(ctx context.Context, w io.Writer, cfg config) error {
 
 	base := readMem()
 
-	g := lpg.New[string, float64](adjlist.Config{})
+	pg, err := paged.OpenInMemory(ctx, paged.Config[string, float64]{
+		Codec:       txn.NewStringCodec(),
+		WeightCodec: txn.NewFloat64WeightCodec(),
+	}, &paged.Options{PageCacheBytes: pageCacheBytes})
+	if err != nil {
+		return fmt.Errorf("open paged graph: %w", err)
+	}
+	g := pg.LPG()
+	defer func() {
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), closeTimeout)
+		defer cancel()
+		err = errors.Join(err, g.CloseCtx(cctx))
+	}()
 	stats, err := build(ctx, g, cfg)
 	if err != nil {
 		return fmt.Errorf("build: %w", err)
 	}
 
 	// Build-then-analyse workload: the graph is fully assembled above and
-	// only read from here on. Compact right-sizes the adjacency backing
-	// arrays before the CSR snapshot is taken so the resident-heap figures
-	// reflect the tight arrays the analysis runs against.
+	// only read from here on.
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	g.AdjList().Compact(ctx)
 
 	fmt.Fprintf(w, "nodes.users=%d\n", stats.users)
 	fmt.Fprintf(w, "edges.friend=%d\n", stats.friendEdges)
@@ -277,10 +311,15 @@ func run(ctx context.Context, w io.Writer, cfg config) error {
 	fmt.Fprintf(w, "# mem.heap_alloc=%s\n", humanBytes(built.HeapAlloc))
 	fmt.Fprintf(w, "# mem.heap_growth=%s\n", humanBytes(saturatingSub(built.HeapAlloc, base.HeapAlloc)))
 
-	// One stored FRIEND relationship per friendship; BuildSymmetric projects
-	// it to the undirected view every analytic below is defined on.
-	c := csr.BuildSymmetricFromAdjList(g.AdjList())
-	mapper := g.AdjList().Mapper()
+	// One stored FRIEND relationship per friendship; the symmetric projection
+	// is the undirected view every analytic below is defined on.
+	projStart := time.Now()
+	c, mapper, err := project(ctx, pg, stats.userIDs)
+	if err != nil {
+		return fmt.Errorf("project: %w", err)
+	}
+	defer c.Release()
+	fmt.Fprintf(w, "# projection.elapsed=%s\n", time.Since(projStart).Round(time.Microsecond))
 
 	if err := reportInfluence(ctx, w, c, mapper, stats.idComm, cfg); err != nil {
 		return fmt.Errorf("influence: %w", err)
@@ -301,13 +340,13 @@ func run(ctx context.Context, w io.Writer, cfg config) error {
 // edge total is not known until the graph is materialised) plus the
 // wall-clock cost and the per-user community label.
 //
-// The community label is keyed by user id, NOT by NodeID: the adjacency
-// Mapper assigns FNV-1a-sharded NodeIDs that are neither contiguous nor
-// equal to the creation index, so community[] could not be indexed by
-// NodeID. Resolving a NodeID back to its id (via the Mapper) and looking it
-// up here is the correct, sharding-agnostic path.
+// The community label is keyed by user id, NOT by NodeID: the store assigns
+// node ids, so community[] is not indexed by NodeID. Resolving a NodeID back
+// to its id (via the key index) and looking it up here is the correct,
+// id-assignment-agnostic path.
 type buildStats struct {
 	idComm      map[string]int // user id -> planted community in [0,K)
+	userIDs     []string       // every user id, in creation order
 	seedUser    string         // the fixed user the FoF recommendation anchors on
 	users       int
 	friendEdges int
@@ -318,10 +357,8 @@ type buildStats struct {
 // build materialises the social network described by cfg into g. It lays
 // down K per-community Barabási–Albert blocks (heavy-tailed degree within
 // each community) and then a sparse bridge layer between communities,
-// following the regime in the package doc comment. Nodes are added in
-// creation order so user i has NodeID i, which lets community[] be indexed
-// directly by NodeID later. The build honours ctx cancellation on a
-// periodic check.
+// following the regime in the package doc comment. The build honours ctx
+// cancellation on a periodic check.
 func build(ctx context.Context, g *lpg.Graph[string, float64], cfg config) (buildStats, error) {
 	//nolint:gosec // G404: a seeded math/rand is intentional here — the example
 	// must reproduce a fixed social network for a given -seed; crypto/rand would
@@ -382,6 +419,7 @@ func build(ctx context.Context, g *lpg.Graph[string, float64], cfg config) (buil
 		users:       cfg.users,
 		friendEdges: friendEdges,
 		idComm:      idComm,
+		userIDs:     userIDs,
 		seedUser:    userIDs[0],
 		seedComm:    idComm[userIDs[0]],
 		elapsed:     time.Since(start),
@@ -502,15 +540,12 @@ func buildBridges(ctx context.Context, g *lpg.Graph[string, float64], bounds []i
 	k := cfg.communities
 	// Endpoints that a bridge must not touch: the seed user and its direct
 	// friends, all of which live in community 0. A friend is linked by one
-	// stored relationship in either direction, so both the out- and the
-	// in-neighbours are collected. Tracked by string id (both iterators yield
-	// ids) so no NodeID conversion is needed.
-	forbidden := map[string]struct{}{userID(0): {}}
-	for v := range g.AdjList().Neighbours(userID(0)) {
-		forbidden[v] = struct{}{}
-	}
-	for _, v := range g.AdjList().InNeighbours(userID(0)) {
-		forbidden[v] = struct{}{}
+	// stored relationship in either direction, so the undirected Cypher
+	// pattern collects both the out- and the in-neighbours. Tracked by string
+	// id so no NodeID conversion is needed.
+	forbidden, err := seedNeighbourhood(ctx, g, userID(0))
+	if err != nil {
+		return 0, err
 	}
 
 	pick := func(block int) (int, bool) {
@@ -532,8 +567,14 @@ func buildBridges(ctx context.Context, g *lpg.Graph[string, float64], bounds []i
 			return false, nil // skip a bridge we cannot place without touching the seed neighbourhood
 		}
 		sa, sb := userID(ua), userID(ub)
-		if g.AdjList().HasEdge(sa, sb) || g.AdjList().HasEdge(sb, sa) {
-			return false, nil // the pair is already friends; one relationship per friendship
+		for _, p := range [2][2]string{{sa, sb}, {sb, sa}} {
+			linked, err := g.HasEdge(ctx, p[0], p[1])
+			if err != nil {
+				return false, fmt.Errorf("HasEdge %s-%s: %w", p[0], p[1], err)
+			}
+			if linked {
+				return false, nil // the pair is already friends; one relationship per friendship
+			}
 		}
 		return true, g.AddEdgeLabeled(sa, sb, 1, relFriend)
 	}
@@ -570,6 +611,101 @@ func buildBridges(ctx context.Context, g *lpg.Graph[string, float64], bounds []i
 		}
 	}
 	return edges, nil
+}
+
+// seedNeighbourhood returns the set of user ids a bridge must not touch: seed
+// itself and every user linked to it by a FRIEND relationship in either
+// direction, read with one undirected Cypher pattern.
+func seedNeighbourhood(ctx context.Context, g *lpg.Graph[string, float64], seed string) (map[string]struct{}, error) {
+	res, err := cypher.NewEngine(g).Run(ctx,
+		"MATCH (:"+labelUser+" {"+propID+": $id})-[:"+relFriend+"]-(f:"+labelUser+") RETURN f."+propID+" AS id",
+		map[string]expr.Value{"id": expr.StringValue(seed)})
+	if err != nil {
+		return nil, fmt.Errorf("seed neighbourhood: %w", err)
+	}
+	defer func() { _ = res.Close() }() // a Close error after a full read carries nothing Err does not
+	out := map[string]struct{}{seed: {}}
+	for res.Next() {
+		id, ok := res.Record()["id"].(expr.StringValue)
+		if !ok {
+			return nil, fmt.Errorf("seed neighbourhood: column id is %T, want expr.StringValue", res.Record()["id"])
+		}
+		out[string(id)] = struct{}{}
+	}
+	if err := res.Err(); err != nil {
+		return nil, fmt.Errorf("seed neighbourhood: %w", err)
+	}
+	return out, nil
+}
+
+// keyIndex resolves the store's node ids to user ids and back: the CSR the
+// analytics run over is indexed by store node id.
+type keyIndex struct {
+	ids  map[string]graph.NodeID
+	keys map[graph.NodeID]string
+}
+
+// Lookup returns the store node id of user key.
+func (k *keyIndex) Lookup(key string) (graph.NodeID, bool) {
+	id, ok := k.ids[key]
+	return id, ok
+}
+
+// Resolve returns the user id of store node id.
+func (k *keyIndex) Resolve(id graph.NodeID) (string, bool) {
+	key, ok := k.keys[id]
+	return key, ok
+}
+
+// project pins one read snapshot of pg, projects it into the symmetric CSR
+// the analytics run over — the outgoing projection (storecsr.Build), then its
+// symmetric form (CSR.BuildSymmetricBudget), both charged to an account of
+// the store's shared memory budget — and builds the key index for users from
+// the same snapshot. The caller releases the CSR (CSR.Release).
+func project(ctx context.Context, pg *paged.Graph[string, float64], users []string) (*csr.CSR[float64], *keyIndex, error) {
+	acct, err := pg.SharedMemoryBudget().Account(projectionAccount)
+	if err != nil {
+		return nil, nil, fmt.Errorf("memory account: %w", err)
+	}
+	snap := pg.BeginRead()
+	defer pg.EndRead(snap)
+	v, ok := pg.PagedView(snap).(*paged.ReadView[string, float64])
+	if !ok {
+		return nil, nil, fmt.Errorf("paged view: unexpected type %T", pg.PagedView(snap))
+	}
+	codec := txn.NewFloat64WeightCodec()
+	out, err := storecsr.Build(ctx, storecsr.Source[float64]{
+		Kernel:   pg.Kernel(),
+		Snapshot: v.PagedSnapshot(),
+		Decode: func(enc []byte) (float64, error) {
+			w, _, err := codec.Decode(enc)
+			return w, err
+		},
+	}, storecsr.Filter{}, acct)
+	if err != nil {
+		return nil, nil, err
+	}
+	sym, err := out.BuildSymmetricBudget(acct)
+	out.Release()
+	if err != nil {
+		return nil, nil, err
+	}
+	idx := &keyIndex{ids: make(map[string]graph.NodeID, len(users)), keys: make(map[graph.NodeID]string, len(users))}
+	for i, key := range users {
+		if i%checkEvery == 0 {
+			if err := ctx.Err(); err != nil {
+				sym.Release()
+				return nil, nil, err
+			}
+		}
+		id, ok, err := v.NodeIDOf(ctx, key)
+		if err != nil || !ok {
+			sym.Release()
+			return nil, nil, errors.Join(fmt.Errorf("node id of %q: present=%t", key, ok), err)
+		}
+		idx.ids[key], idx.keys[id] = id, key
+	}
+	return sym, idx, nil
 }
 
 // userID renders user index i as a stable, zero-padded id. Creation order
@@ -612,7 +748,7 @@ func addUser(g *lpg.Graph[string, float64], id, name string, comm int) error {
 // because the topology grows one BA hub per community, a clean influencer
 // set with several communities represented is the expected, separable
 // result.
-func reportInfluence(ctx context.Context, w io.Writer, c *csr.CSR[float64], mapper *graph.Mapper[string], idComm map[string]int, cfg config) error {
+func reportInfluence(ctx context.Context, w io.Writer, c *csr.CSR[float64], mapper *keyIndex, idComm map[string]int, cfg config) error {
 	start := time.Now()
 	ranks, iters, err := centrality.PageRankCtx(ctx, c, centrality.DefaultPageRankOptions())
 	if err != nil {
@@ -625,15 +761,15 @@ func reportInfluence(ctx context.Context, w io.Writer, c *csr.CSR[float64], mapp
 		comm int
 		rank float64
 	}
-	// The Mapper assigns FNV-1a-sharded NodeIDs, so MaxNodeID() is padded and
-	// the live NodeIDs are sparse: resolve each id back to its user id and
-	// look its community up by id (never index a per-node slice by NodeID).
-	// ranks is NodeID-indexed and safe to index by id directly.
+	// Store node ids start at 1 and MaxNodeID() is the high-water plus one, so
+	// the id range holds slots that are no user: resolve each id back to its
+	// user id and look its community up by id (never index a per-node slice
+	// by NodeID). ranks is NodeID-indexed and safe to index by id directly.
 	ordered := make([]ranked, 0, len(idComm))
 	for id := graph.NodeID(0); id < c.MaxNodeID(); id++ {
 		name, ok := mapper.Resolve(id)
 		if !ok {
-			continue // ghost slot from sharded packing
+			continue // no user at this id (id 0 is reserved)
 		}
 		ordered = append(ordered, ranked{name, idComm[name], ranks[id]})
 	}
@@ -704,8 +840,8 @@ func reportCommunities(ctx context.Context, w io.Writer, c *csr.CSR[float64]) er
 // (Newman & Girvan, Phys. Rev. E 69, 026113, 2004). The symmetric CSR holds
 // each stored relationship as two directed entries, so m is the total directed entry
 // count halved and L_c counts only the u<v direction of an intra-community
-// adjacency. Ghost NodeID slots (community -1 from sharded packing) are
-// skipped. Runs in O(V + E). Mirrors example 09's computeModularity, adapted
+// adjacency. NodeID slots that hold no node (community -1: the reserved id 0
+// and any id hole) are skipped. Runs in O(V + E). Mirrors example 09's computeModularity, adapted
 // to the int64 edge-weight type used here.
 func computeModularity(c *csr.CSR[float64], part community.Partition) float64 {
 	offsets := c.VerticesSlice() // len == MaxNodeID()+1
@@ -726,7 +862,7 @@ func computeModularity(c *csr.CSR[float64], part community.Partition) float64 {
 	for u := graph.NodeID(0); u < maxID; u++ {
 		cu := part.Community[u]
 		if cu < 0 {
-			continue // ghost slot
+			continue // no node at this id
 		}
 		dc[cu] += offsets[u+1] - offsets[u]
 		for e := offsets[u]; e < offsets[u+1]; e++ {
@@ -770,7 +906,7 @@ const fofQuery = "MATCH (s:User {id: $id})-[:FRIEND]-(f:User)-[:FRIEND]-(c:User)
 // against friendsOfFriends, an independent walk over the symmetric CSR
 // projection c; any difference is returned as an error. The query timing is
 // telemetry.
-func reportRecommendations(ctx context.Context, w io.Writer, g *lpg.Graph[string, float64], c *csr.CSR[float64], mapper *graph.Mapper[string], stats buildStats, cfg config) error {
+func reportRecommendations(ctx context.Context, w io.Writer, g *lpg.Graph[string, float64], c *csr.CSR[float64], mapper *keyIndex, stats buildStats, cfg config) error {
 	eng := cypher.NewEngine(g)
 	start := time.Now()
 	recs, err := queryFriendsOfFriends(ctx, eng, stats.seedUser)
@@ -789,8 +925,8 @@ func reportRecommendations(ctx context.Context, w io.Writer, g *lpg.Graph[string
 
 	allSameComm := true
 	for _, r := range recs {
-		// Community is keyed by id (the Mapper's NodeIDs are sharded, not a
-		// creation index), so the check is a plain map lookup.
+		// Community is keyed by user id (NodeIDs are store-assigned), so the
+		// check is a plain map lookup.
 		if stats.idComm[r.id] != stats.seedComm {
 			allSameComm = false
 			break
@@ -859,7 +995,7 @@ func queryFriendsOfFriends(ctx context.Context, eng *cypher.Engine, src string) 
 // Cypher engine and serves as the independent oracle for fofQuery: each
 // (src, f, w) path through two relationships counts once, exactly as the
 // query's count(*) does.
-func friendsOfFriends(c *csr.CSR[float64], mapper *graph.Mapper[string], src string) ([]recommendation, error) {
+func friendsOfFriends(c *csr.CSR[float64], mapper *keyIndex, src string) ([]recommendation, error) {
 	srcID, ok := mapper.Lookup(src)
 	if !ok {
 		return nil, fmt.Errorf("fof oracle: seed user %q not interned", src)
@@ -926,8 +1062,8 @@ const tcLiveCap = 20000
 // per-node total; the reported diameter upper bound must not fall below an
 // observed shortest-path length (the seed user's eccentricity); and the
 // transitive-closure reachable count must equal the BFS reachable count.
-func reportStructure(ctx context.Context, w io.Writer, c *csr.CSR[float64], mapper *graph.Mapper[string], stats buildStats) error {
-	live := c.LiveNodes() // sorted NodeIDs with >=1 incident edge; excludes ghost slots
+func reportStructure(ctx context.Context, w io.Writer, c *csr.CSR[float64], mapper *keyIndex, stats buildStats) error {
+	live := c.LiveNodes() // sorted NodeIDs with >=1 incident edge; excludes empty id slots
 	liveCount := len(live)
 	verts := c.VerticesSlice() // CSR row offsets: a vertex degree is the gap between consecutive offsets
 
@@ -941,8 +1077,8 @@ func reportStructure(ctx context.Context, w io.Writer, c *csr.CSR[float64], mapp
 	kcoreElapsed := time.Since(t0)
 	kcoreAllocs := heapObjects() - m0
 
-	// core is NodeID-indexed (len == MaxNodeID, padded by the sharded Mapper);
-	// iterate only live nodes so ghost slots (coreness 0) cannot skew the
+	// core is NodeID-indexed (len == MaxNodeID, which counts the reserved id 0);
+	// iterate only live nodes so empty id slots (coreness 0) cannot skew the
 	// maximum or the count. degeneracy = max coreness; coreSize = the number of
 	// vertices whose coreness equals it — the maximal (densest) k-core.
 	degeneracy := 0
