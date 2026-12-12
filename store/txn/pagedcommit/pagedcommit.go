@@ -42,9 +42,12 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
@@ -91,7 +94,9 @@ func NewStore[N comparable, W any](g *paged.Graph[N, W], opts txn.Options[N, W],
 // CommitOps implements [txn.PagedBackend]: it applies ops in one bounded
 // storage transaction of the paged graph ([paged.Graph.Update], which waits
 // out and reruns a first-updater-wins conflict with another bounded writer)
-// and commits it ([paged.Tx.Commit]). Any error rolls the transaction back
+// and commits it ([paged.Tx.Commit]); an attempt refused by a version
+// committed after its snapshot is re-run on a fresh snapshot, within
+// [mvcc.DefaultWaitBudget]. Any error rolls the transaction back
 // ([paged.Tx.Rollback]); nothing of it is then visible.
 func (b *Backend[N, W]) CommitOps(ctx context.Context, ops []txn.Op[N, W]) error {
 	if len(ops) == 0 {
@@ -101,7 +106,7 @@ func (b *Backend[N, W]) CommitOps(ctx context.Context, ops []txn.Op[N, W]) error
 	if !ok {
 		a = &applier[N, W]{g: b.g}
 	}
-	err := b.g.Update(ctx, func(tx *paged.Tx[N, W]) error { return a.apply(ctx, tx, ops) })
+	err := b.update(ctx, a, ops)
 	a.trim()
 	b.pool.Put(a)
 	return err
@@ -125,7 +130,7 @@ func (b *Backend[N, W]) CommitOpsCreated(ctx context.Context, ops []txn.Op[N, W]
 	if !ok {
 		a = &applier[N, W]{g: b.g}
 	}
-	err := b.g.Update(ctx, func(tx *paged.Tx[N, W]) error { return a.apply(ctx, tx, ops) })
+	err := b.update(ctx, a, ops)
 	if err == nil && created != nil {
 		// a.handles holds the creations of the attempt that committed: Update
 		// reruns apply on a fresh transaction, and reset clears the map.
@@ -136,6 +141,40 @@ func (b *Backend[N, W]) CommitOpsCreated(ctx context.Context, ops []txn.Op[N, W]
 	a.trim()
 	b.pool.Put(a)
 	return err
+}
+
+// update applies ops in one bounded storage transaction and commits it
+// ([paged.Graph.UpdateTS], which waits out a transaction still writing what
+// the attempt writes). An attempt refused because a version it overwrites was
+// committed after its snapshot (first-committer-wins: [mvcc.Conflict] with a
+// committed head) is re-run whole on a fresh snapshot, paced by
+// [mvcc.WaitTable.Backoff], until it commits, fails otherwise, ctx ends, or
+// [mvcc.DefaultWaitBudget] has passed — then the conflict is returned. The
+// re-run is safe because an op buffer reads nothing: each op names its target
+// by user key, handle or record id, so a re-run applies the same ops to the
+// newest committed state, as the in-memory engine's commit re-runs its apply
+// (txn.Tx.CommitCtx; sprint decision 557). A committed attempt is never
+// re-run.
+func (b *Backend[N, W]) update(ctx context.Context, a *applier[N, W], ops []txn.Op[N, W]) error {
+	fn := func(tx *paged.Tx[N, W]) error { return a.apply(ctx, tx, ops) }
+	deadline := time.Now().Add(mvcc.DefaultWaitBudget)
+	for attempt := 0; ; attempt++ {
+		ts, err := b.g.UpdateTS(ctx, fn)
+		if err == nil || ts != 0 || !staleSnapshot(err) || !time.Now().Before(deadline) {
+			return err
+		}
+		metrics.IncCounter("store.txn.pagedcommit.rerun", 1)
+		if berr := b.g.Components().Waits.Backoff(ctx, attempt); berr != nil {
+			return errors.Join(err, berr)
+		}
+	}
+}
+
+// staleSnapshot reports whether err is a write refused by a version committed
+// after the writer's snapshot.
+func staleSnapshot(err error) bool {
+	var c *mvcc.Conflict
+	return errors.As(err, &c) && !c.ConcurrentWriter()
 }
 
 // pendingEdge is an edge creation held back so the label and property ops

@@ -79,6 +79,12 @@ func (float64WeightCodec) Encode(buf []byte, w float64) ([]byte, error) {
 	return binary.LittleEndian.AppendUint64(buf, math.Float64bits(w)), nil
 }
 
+// FixedWidth reports the codec's fixed encoding width, 8 bytes. It is the
+// record.FixedWidther capability: a store whose weights use this codec stores
+// them with the fixed encoding and, by default, copies them into adjacency
+// entries (D18, sprint decision 543).
+func (float64WeightCodec) FixedWidth() int { return 8 }
+
 func (float64WeightCodec) Decode(buf []byte) (value float64, rest []byte, err error) {
 	if len(buf) < 8 {
 		return 0, buf, fmt.Errorf("%w: float64 weight body (want 8, have %d)", ErrCodecDecode, len(buf))
