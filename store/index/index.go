@@ -1,0 +1,448 @@
+package index
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math/bits"
+	"slices"
+	"sync"
+	"sync/atomic"
+
+	"github.com/FlavioCFOliveira/GoGraph/store/btree"
+	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
+	"github.com/FlavioCFOliveira/GoGraph/store/record"
+	"github.com/FlavioCFOliveira/GoGraph/store/undo"
+	"github.com/FlavioCFOliveira/GoGraph/store/wal"
+)
+
+// Stripe bounds.
+const (
+	// DefaultStripes is the default number of entity stripes per entity
+	// kind.
+	DefaultStripes = 1024
+	// MaxStripes bounds Config.Stripes.
+	MaxStripes = 1 << 16
+	// cacheLine pads each stripe mutex to its own cache line.
+	cacheLine = 64
+	// maxRetainedBytes bounds the scratch capacity a pooled cursor or the
+	// purger keeps between uses; a larger buffer (a huge value) is dropped.
+	maxRetainedBytes = 64 << 10
+)
+
+// recordCredits is the WAL credit one index record takes, holding no latch,
+// before the tree latches its leaf (§15.1, 3390 C8): one B+tree leaf block and
+// the undo tail of a WRITE record (§14.7 MaxWriteRecordBytes), or the single
+// leaf block of a PURGE record, plus the frame header.
+const recordCredits = wal.MaxWriteRecordBytes + wal.HeaderSizeV2
+
+// Errors.
+var (
+	// ErrInvalidConfig reports a [Config] or [PropDef] the indexes cannot run
+	// with.
+	ErrInvalidConfig = errors.New("index: invalid configuration")
+	// ErrUnsupportedSeek reports a seek the index cannot answer exactly: a
+	// range over a kind openCypher does not order (lists, points, durations,
+	// byte arrays), or an equality on a list holding numbers (whose integer
+	// and float elements compare equal across kinds while their encodings
+	// differ). The caller scans instead.
+	ErrUnsupportedSeek = errors.New("index: seek not supported by the index")
+)
+
+// corrupt returns the corruption error of a structure check that failed in
+// this package. It satisfies errors.Is(err, record.ErrCorrupt) and therefore
+// errors.Is(err, pagefile.ErrCorrupt).
+func corrupt(reason string) error {
+	return fmt.Errorf("%w: index: %s", record.ErrCorrupt, reason)
+}
+
+// Entity is the kind of record an index covers.
+//
+// Entity is a plain value and safe for concurrent use.
+type Entity uint8
+
+// Entity kinds.
+const (
+	// EntityNode: entries are keyed by node id.
+	EntityNode Entity = 1
+	// EntityRel: entries are keyed by relationship id.
+	EntityRel Entity = 2
+)
+
+// valid reports whether e is a known entity kind.
+func (e Entity) valid() bool { return e == EntityNode || e == EntityRel }
+
+// PropDef is the definition of one property index: its backing tree (a user
+// tree of index.bin, §12.1, created by the schema layer), the entity kind it
+// covers, the label or relationship type that scopes it, and the indexed
+// property key (§12.3 SCHEMA tokenID, propKeyID, treeID).
+//
+// A PropDef is a plain value and safe for concurrent use.
+type PropDef struct {
+	// TreeID is the backing tree id (btree.FirstUserTree and up).
+	TreeID uint32
+	// Token is the label (EntityNode) or relationship type (EntityRel).
+	Token uint32
+	// PropKey is the property-key token id.
+	PropKey uint32
+	// Entity is the entity kind.
+	Entity Entity
+}
+
+// PropertyDescriptor returns the shape of every property-index tree: a
+// SLOTTED BYTES user tree (§12.1, §12.6). The schema layer creates the tree
+// with it before registering the index.
+func PropertyDescriptor() btree.Descriptor {
+	return btree.Descriptor{Layout: btree.LayoutSlotted, KeyFormat: btree.KeyBytes}
+}
+
+// Config configures [New]. Every field is required.
+//
+// A Config is a plain value; New keeps the pointers, which it uses but does
+// not own.
+type Config struct {
+	// Dir is the root directory of index.bin; New opens (creating on first
+	// use) LABEL_INDEX and RELTYPE_INDEX, and Register opens property trees.
+	Dir *btree.Directory
+	// Logger appends the PURGE records of index entries.
+	Logger *pagecache.PageLogger
+	// WAL supplies the credits of every index record.
+	WAL *wal.Writer
+	// Undo reads the version chains purge walks.
+	Undo *undo.Store
+	// Vis resolves the version a reader's snapshot sees (D9a recheck).
+	Vis *record.Visibility
+	// Nodes, Rels and Chains read node and relationship versions, their
+	// chained label lists and property blocks and out-of-line values.
+	Nodes  *record.NodeStore
+	Rels   *record.RelStore
+	Chains *record.ChainStore
+	// Stripes is the number of entity stripes per entity kind, a power of two
+	// in [1, MaxStripes]; 0 selects DefaultStripes.
+	Stripes int
+}
+
+// stripe is one entity-range mutex, padded to a cache line.
+type stripe struct {
+	mu sync.Mutex
+	_  [cacheLine - 8]byte
+}
+
+// catalog is an immutable view of the registered property indexes.
+type catalog struct {
+	byTree map[uint32]*PropIndex
+	// byToken lists, per entity kind and token, the indexes scoped to it.
+	byToken [2]map[uint32][]*PropIndex
+}
+
+// Indexes is the token index of labels and relationship types and the set of
+// registered property indexes of one paged store (docs/storage-format-v1.md
+// §12.5, §12.6), with the entity stripes that serialise every change of their
+// entries (see doc.go).
+//
+// Indexes is safe for concurrent use by any number of goroutines. Reads of
+// the registry are one atomic load; Register and Unregister serialise on a
+// mutex no reader or writer of entries takes.
+type Indexes struct {
+	dir     *btree.Directory
+	logger  *pagecache.PageLogger
+	wal     *wal.Writer
+	undo    *undo.Store
+	vis     *record.Visibility
+	nodes   *record.NodeStore
+	rels    *record.RelStore
+	chains  *record.ChainStore
+	labels  TokenIndex
+	types   TokenIndex
+	stripes [2][]stripe
+	mask    uint64
+
+	regMu sync.Mutex
+	cat   atomic.Pointer[catalog]
+
+	tokCursors  sync.Pool // *TokenCursor
+	propCursors sync.Pool // *PropCursor
+	lookups     sync.Pool // *lookup
+}
+
+// New returns the indexes of the store cfg describes, opening LABEL_INDEX and
+// RELTYPE_INDEX (creating each, one SMO record, the first time). It fails
+// with an error wrapping [ErrInvalidConfig] for a missing component or an
+// invalid stripe count, and with the directory's errors.
+func New(ctx context.Context, cfg Config) (*Indexes, error) {
+	if cfg.Dir == nil || cfg.Logger == nil || cfg.WAL == nil || cfg.Undo == nil || cfg.Vis == nil ||
+		cfg.Nodes == nil || cfg.Rels == nil || cfg.Chains == nil {
+		return nil, fmt.Errorf("%w: indexes need the directory, page logger, WAL, undo store, visibility, node, relationship and chain stores", ErrInvalidConfig)
+	}
+	n := cfg.Stripes
+	if n == 0 {
+		n = DefaultStripes
+	}
+	if n < 1 || n > MaxStripes || bits.OnesCount(uint(n)) != 1 {
+		return nil, fmt.Errorf("%w: %d stripes (a power of two in [1, %d])", ErrInvalidConfig, cfg.Stripes, MaxStripes)
+	}
+	x := &Indexes{
+		dir: cfg.Dir, logger: cfg.Logger, wal: cfg.WAL, undo: cfg.Undo, vis: cfg.Vis,
+		nodes: cfg.Nodes, rels: cfg.Rels, chains: cfg.Chains,
+		mask: uint64(n - 1),
+	}
+	x.stripes[0] = make([]stripe, n)
+	x.stripes[1] = make([]stripe, n)
+	lt, err := openSystemTree(ctx, cfg.Dir, btree.TreeLabelIndex)
+	if err != nil {
+		return nil, err
+	}
+	rt, err := openSystemTree(ctx, cfg.Dir, btree.TreeRelTypeIndex)
+	if err != nil {
+		return nil, err
+	}
+	x.labels = TokenIndex{x: x, tree: lt, treeID: btree.TreeLabelIndex, entity: EntityNode}
+	x.types = TokenIndex{x: x, tree: rt, treeID: btree.TreeRelTypeIndex, entity: EntityRel}
+	x.cat.Store(&catalog{byTree: map[uint32]*PropIndex{}, byToken: [2]map[uint32][]*PropIndex{{}, {}}})
+	x.tokCursors.New = func() any { return new(TokenCursor) }
+	x.propCursors.New = func() any { return new(PropCursor) }
+	x.lookups.New = func() any { return new(lookup) }
+	return x, nil
+}
+
+// openSystemTree opens system tree id, creating it (one SMO record) the first
+// time; a concurrent creation is tolerated.
+func openSystemTree(ctx context.Context, dir *btree.Directory, id uint32) (*btree.Tree, error) {
+	t, err := dir.Open(ctx, id)
+	if err == nil {
+		return t, nil
+	}
+	if !errors.Is(err, btree.ErrTreeNotFound) {
+		return nil, err
+	}
+	d, _ := btree.SystemDescriptor(id)
+	if err := dir.Create(ctx, id, d); err != nil && !errors.Is(err, btree.ErrTreeExists) {
+		return nil, err
+	}
+	return dir.Open(ctx, id)
+}
+
+// Labels returns the token index of node labels (LABEL_INDEX, tree 6).
+func (x *Indexes) Labels() *TokenIndex { return &x.labels }
+
+// RelTypes returns the token index of relationship types (RELTYPE_INDEX,
+// tree 7).
+func (x *Indexes) RelTypes() *TokenIndex { return &x.types }
+
+// Register opens the property index def describes and adds it to the
+// registry, which writers ([Indexes.Indexed]), purge and rollback consult. The
+// tree must exist with [PropertyDescriptor]'s shape. Registering a tree id
+// again returns the registered index when the definition is the same, and an
+// error wrapping ErrInvalidConfig otherwise.
+func (x *Indexes) Register(ctx context.Context, def PropDef) (*PropIndex, error) {
+	if !def.Entity.valid() || def.TreeID < btree.FirstUserTree || def.TreeID >= btree.MaxTrees {
+		return nil, fmt.Errorf("%w: property index %+v", ErrInvalidConfig, def)
+	}
+	t, err := x.dir.Open(ctx, def.TreeID)
+	if err != nil {
+		return nil, err
+	}
+	if t.Descriptor() != PropertyDescriptor() {
+		return nil, fmt.Errorf("%w: tree %d has shape %+v", ErrInvalidConfig, def.TreeID, t.Descriptor())
+	}
+	x.regMu.Lock()
+	defer x.regMu.Unlock()
+	old := x.cat.Load()
+	if p, ok := old.byTree[def.TreeID]; ok {
+		if p.def != def {
+			return nil, fmt.Errorf("%w: tree %d already registered as %+v", ErrInvalidConfig, def.TreeID, p.def)
+		}
+		return p, nil
+	}
+	p := &PropIndex{x: x, tree: t, def: def}
+	next := old.clone()
+	next.byTree[def.TreeID] = p
+	m := next.byToken[def.Entity-1]
+	m[def.Token] = append(slices.Clip(m[def.Token]), p)
+	x.cat.Store(next)
+	return p, nil
+}
+
+// Unregister removes property index treeID from the registry; the schema
+// layer calls it before it drops the tree. Writers that loaded the registry
+// earlier may still finish an insert into the tree, which the drop then
+// discards. Unregistering an unknown id does nothing.
+func (x *Indexes) Unregister(treeID uint32) {
+	x.regMu.Lock()
+	defer x.regMu.Unlock()
+	old := x.cat.Load()
+	p, ok := old.byTree[treeID]
+	if !ok {
+		return
+	}
+	next := old.clone()
+	delete(next.byTree, treeID)
+	m := next.byToken[p.def.Entity-1]
+	list := slices.DeleteFunc(slices.Clone(m[p.def.Token]), func(q *PropIndex) bool { return q == p })
+	if len(list) == 0 {
+		delete(m, p.def.Token)
+	} else {
+		m[p.def.Token] = list
+	}
+	x.cat.Store(next)
+}
+
+// clone copies c's maps (the index pointers are shared; slices are copied on
+// write by the caller).
+func (c *catalog) clone() *catalog {
+	n := &catalog{byTree: make(map[uint32]*PropIndex, len(c.byTree)+1)}
+	for k, v := range c.byTree {
+		n.byTree[k] = v
+	}
+	for i := range n.byToken {
+		n.byToken[i] = make(map[uint32][]*PropIndex, len(c.byToken[i])+1)
+		for k, v := range c.byToken[i] {
+			n.byToken[i][k] = v
+		}
+	}
+	return n
+}
+
+// Property returns the registered property index of tree treeID.
+func (x *Indexes) Property(treeID uint32) (*PropIndex, bool) {
+	p, ok := x.cat.Load().byTree[treeID]
+	return p, ok
+}
+
+// Indexed returns the property indexes registered for entity kind e and token
+// (a label or relationship type). The slice is shared and must not be
+// modified; it stays valid after a later Register or Unregister.
+func (x *Indexes) Indexed(e Entity, token uint32) []*PropIndex {
+	if !e.valid() {
+		return nil
+	}
+	return x.cat.Load().byToken[e-1][token]
+}
+
+// lockEntity takes the stripe of entity id of kind e and returns it.
+func (x *Indexes) lockEntity(e Entity, id uint64) *sync.Mutex {
+	mu := &x.stripes[e-1][(id>>6)&x.mask].mu
+	mu.Lock()
+	return mu
+}
+
+// Writer is a writing transaction's working memory for index writes: its
+// undo handle, the write sequence of its current statement, the WAL credits
+// and the key scratch. A transaction keeps one Writer and reuses it; nothing
+// is allocated per write once its scratch has grown.
+//
+// A Writer is owned by the goroutine of its transaction; it is not safe for
+// concurrent use.
+type Writer struct {
+	// Tx is the transaction's undo side; required.
+	Tx *undo.Tx
+	// CID is the write sequence of the current statement; every record an
+	// index write logs carries it.
+	CID uint32
+
+	credits wal.Credits
+	log     writeLog
+	key     []byte
+	tok     [tokenKeyBytes]byte
+	val     [tokenValueBytes]byte
+}
+
+// begin takes the record's undo reservation of n bytes and its WAL credits,
+// holding no latch and no stripe (§15.1, 3390 C8).
+func (w *Writer) begin(ctx context.Context, x *Indexes, n int) error {
+	if w == nil || w.Tx == nil {
+		return fmt.Errorf("%w: an index write needs the transaction's undo handle", ErrInvalidConfig)
+	}
+	if err := w.Tx.Reserve(ctx, n); err != nil {
+		return err
+	}
+	if need := recordCredits - w.credits.Bytes(); need > 0 {
+		if err := x.wal.AcquireCredits(ctx, &w.credits, need); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// end returns the credits w did not use.
+func (w *Writer) end(x *Indexes) {
+	w.log.reset()
+	x.wal.ReleaseCredits(&w.credits)
+}
+
+// writeKind is the undo record a writeLog prepares.
+type writeKind uint8
+
+const (
+	writeInsert writeKind = iota + 1 // IDXINS
+	writeBit                         // IDXBIT
+)
+
+// writeLog is the btree.Logger and btree.ValueFiller of an index write: under
+// the leaf's exclusive latch it prepares the IDXINS or IDXBIT undo record
+// (latching the undo tail after the leaf, §15.1, DECISION 543); then it logs
+// the leaf change and the undo record in one WRITE record (§14.5).
+type writeLog struct {
+	tx       *undo.Tx
+	credits  *wal.Credits
+	key      []byte
+	w0, w1   uint64
+	data     [1]pagecache.PageChange
+	treeID   uint32
+	cid      uint32
+	bit      uint8
+	kind     writeKind
+	prepared bool
+	called   bool
+}
+
+// reset drops the references of a finished write.
+func (l *writeLog) reset() { *l = writeLog{} }
+
+// FillValue implements [btree.ValueFiller]: it prepares the undo record; the
+// entry value is not changed.
+func (l *writeLog) FillValue(ctx context.Context, _ []byte) error {
+	var err error
+	switch l.kind {
+	case writeInsert:
+		_, err = l.tx.PrepareIndexInsert(ctx, l.treeID, l.key)
+	case writeBit:
+		_, err = l.tx.PrepareIndexBit(ctx, l.treeID, l.bit, l.w0, l.w1)
+	default:
+		err = fmt.Errorf("%w: index write without an undo kind", ErrInvalidConfig)
+	}
+	if err != nil {
+		return err
+	}
+	l.prepared = true
+	return nil
+}
+
+// AbandonFill implements [btree.ValueFiller].
+func (l *writeLog) AbandonFill() {
+	if l.prepared && !l.called {
+		l.tx.Cancel()
+	}
+	l.prepared = false
+}
+
+// LogLeaf implements [btree.Logger].
+func (l *writeLog) LogLeaf(c pagecache.PageChange) error {
+	l.called = true
+	l.data[0] = c
+	_, err := l.tx.LogWrite(l.credits, l.data[:], l.cid)
+	l.data[0] = pagecache.PageChange{}
+	return err
+}
+
+// purgeLog builds the btree.RecordLogger of one PURGE REMOVE record of
+// transaction txid (§14.5), with credits taken by the caller.
+func (x *Indexes) purgeLog(lg *btree.RecordLogger, cr *wal.Credits, txid uint64) {
+	lg.Logger, lg.Credits, lg.TxID, lg.Type = x.logger, cr, txid, wal.RecPurge
+	lg.Main = wal.AppendPurgeMain(lg.Main[:0], wal.PurgeRemove, nil)
+}
+
+var (
+	_ btree.Logger      = (*writeLog)(nil)
+	_ btree.ValueFiller = (*writeLog)(nil)
+)
