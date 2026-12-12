@@ -12,8 +12,12 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"math"
+	"slices"
+	"unsafe"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	"github.com/FlavioCFOliveira/GoGraph/store/kernel"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
@@ -74,6 +78,13 @@ type StoreExport[W any] struct {
 	// Types, when non-empty, exports only the relationships of these type
 	// token ids.
 	Types []uint32
+	// Budget, optional, is charged before every growth of the per-node arc
+	// buffer (one node's exported relationships, sorted before they are
+	// written) and released when the export returns. A refusal fails the
+	// export with an error wrapping memtrack.ErrPoolExhausted and publishes
+	// nothing. nil charges nothing; the buffer is then bounded by the largest
+	// exported degree only.
+	Budget *memtrack.Account
 }
 
 // ExportFromStore writes the directed out-adjacency of x.Snapshot to a csrfile
@@ -88,10 +99,12 @@ type StoreExport[W any] struct {
 //     visible at the snapshot, plus two (one for an empty snapshot). Ids the
 //     snapshot does not see, and nodes the label filter drops, have degree 0.
 //   - A relationship is exported when its type passes x.Types and both of its
-//     endpoints pass x.Labels. Each node's edges come in the kernel's
-//     traversal order for record.Outgoing (type ascending, then outgoing
-//     before self-loop, then neighbour id, then relationship id); a self-loop
-//     appears once.
+//     endpoints pass x.Labels. Each node's edges are ordered by (neighbour
+//     id, relationship id) — the per-run (destination, handle) order of every
+//     CSR graph/csr builds (csr.OrderRuns), with relationship ids as the
+//     handles — so the file is byte-identical to WriteToFile of the
+//     csr.BuildFromStore projection of the same snapshot and filter; a
+//     self-loop appears once.
 //   - The weight kind is [WeightAbsent] for a weightless store, for W =
 //     struct{}, and when no relationship is exported (as WriteToFile
 //     downgrades a CSR without weights); otherwise it is W's kind, and each
@@ -110,9 +123,11 @@ type StoreExport[W any] struct {
 //
 // # Resources
 //
-// Memory is O(1) in the graph's size: a 256 KiB staging buffer, a 4 096-value
-// weight buffer, the publish path's 1 MiB write buffer and the pooled kernel
-// cursors. Nothing is sized by the number of vertices or edges. The cost is
+// Memory is independent of the number of vertices and edges: a 256 KiB
+// staging buffer, a 4 096-value weight buffer, the publish path's 1 MiB write
+// buffer, the pooled kernel cursors, and one node's exported relationships
+// (16 bytes plus one W each), buffered to sort them and bounded by the largest
+// exported degree; that buffer is charged to x.Budget when set. The cost is
 // I/O: every pass re-reads the snapshot's nodes and outgoing adjacency; a label
 // filter adds one node read per relationship examined; a weighted store
 // without the D18 weight copy adds one relationship read per exported edge in
@@ -163,6 +178,7 @@ func exportFromStore[W any](ctx context.Context, fsys fs, path string, x *StoreE
 
 	e := newStoreExporter(ctx, x)
 	defer e.close()
+	defer e.releaseArcs()
 
 	idSpace, nEdges, err := e.count()
 	if err != nil {
@@ -216,6 +232,105 @@ type storeExporter[W any] struct {
 
 	src  uint64
 	word [8]byte
+
+	// arcs is the current node's exported relationships, sorted by (nbr,
+	// rel) before they are written; it keeps the largest degree seen, whose
+	// bytes are charged to x.Budget (charged).
+	arcs    []exportArc[W]
+	charged int64
+}
+
+// exportArc is one exported relationship of the scanned node: its neighbour,
+// its relationship id and, in the weights pass, its decoded weight.
+type exportArc[W any] struct {
+	nbr, rel uint64
+	w        W
+}
+
+// cmpExportArc orders arcs by (neighbour, relationship id). The relationship
+// ids of one node's arcs are distinct, so the order is total and an unstable
+// sort yields the one permutation csr.OrderRuns yields.
+func cmpExportArc[W any](a, b exportArc[W]) int {
+	switch {
+	case a.nbr != b.nbr:
+		if a.nbr < b.nbr {
+			return -1
+		}
+		return 1
+	case a.rel < b.rel:
+		return -1
+	case a.rel > b.rel:
+		return 1
+	}
+	return 0
+}
+
+// arcInitCap is the arc buffer's first capacity.
+const arcInitCap = 64
+
+// growArcs doubles the arc buffer's capacity, charging the new backing to
+// x.Budget before allocating it and releasing the old one's charge after.
+func (e *storeExporter[W]) growArcs() error {
+	old := cap(e.arcs)
+	n := max(arcInitCap, 2*old)
+	elem := int64(unsafe.Sizeof(exportArc[W]{})) //nolint:gosec // G115: a struct of two uint64 and one W (a numeric weight), far below MaxInt64; sizes the charge only, no pointer is converted
+	if int64(n) > math.MaxInt64/elem {
+		return fmt.Errorf("csrfile: export arc buffer of %d relationships: %w", n, memtrack.ErrPoolExhausted)
+	}
+	bytes := int64(n) * elem
+	if b := e.x.Budget; b != nil {
+		if err := b.Reserve(bytes); err != nil {
+			return fmt.Errorf("csrfile: export arc buffer: %w", err)
+		}
+	}
+	grown := make([]exportArc[W], len(e.arcs), n)
+	copy(grown, e.arcs)
+	e.arcs = grown
+	if b := e.x.Budget; b != nil {
+		b.Release(e.charged)
+		e.charged = bytes
+	}
+	return nil
+}
+
+// releaseArcs drops the arc buffer and returns its charge.
+func (e *storeExporter[W]) releaseArcs() {
+	e.arcs = nil
+	if e.charged > 0 {
+		e.x.Budget.Release(e.charged)
+		e.charged = 0
+	}
+}
+
+// collectArcs fills e.arcs with the exported relationships of node id, which
+// the label filter kept, decoding their weights when weights is set, and
+// sorts them by (neighbour, relationship id).
+func (e *storeExporter[W]) collectArcs(id uint64, weights bool) error {
+	e.arcs = e.arcs[:0]
+	e.beginNode(id)
+	for {
+		ok, err := e.nextEdge()
+		if err != nil {
+			return err
+		}
+		if !ok {
+			break
+		}
+		a := exportArc[W]{nbr: e.trav.Target(), rel: e.trav.RelID()}
+		if weights {
+			if a.w, err = e.weight(); err != nil {
+				return err
+			}
+		}
+		if len(e.arcs) == cap(e.arcs) {
+			if err := e.growArcs(); err != nil {
+				return err
+			}
+		}
+		e.arcs = append(e.arcs, a)
+	}
+	slices.SortFunc(e.arcs, cmpExportArc[W])
+	return nil
 }
 
 // newStoreExporter takes the cursors of an export of x.
@@ -423,7 +538,7 @@ func (e *storeExporter[W]) writeOffsets(sw *sectionWriter, idSpace, nEdges uint6
 }
 
 // writeEdges is pass 3: the target of every exported relationship, in node-id
-// order.
+// order and, within a node, in (neighbour, relationship id) order.
 func (e *storeExporter[W]) writeEdges(sw *sectionWriter, idSpace, nEdges uint64) error {
 	var n uint64
 	scanning := e.scanTo(idSpace)
@@ -435,20 +550,15 @@ func (e *storeExporter[W]) writeEdges(sw *sectionWriter, idSpace, nEdges uint64)
 		if !kept {
 			continue
 		}
-		e.beginNode(e.nodes.ID())
-		for {
-			ok, err := e.nextEdge()
-			if err != nil {
-				return err
-			}
-			if !ok {
-				break
-			}
-			n++
-			if n > nEdges {
-				return errPassMismatch("edges reach", n, nEdges)
-			}
-			if err := sw.u64(e.trav.Target()); err != nil {
+		if err := e.collectArcs(e.nodes.ID(), false); err != nil {
+			return err
+		}
+		n += uint64(len(e.arcs))
+		if n > nEdges {
+			return errPassMismatch("edges reach", n, nEdges)
+		}
+		for i := range e.arcs {
+			if err := sw.u64(e.arcs[i].nbr); err != nil {
 				return err
 			}
 		}
@@ -476,24 +586,15 @@ func (e *storeExporter[W]) writeWeights(sw *sectionWriter, idSpace, nEdges uint6
 		if !kept {
 			continue
 		}
-		e.beginNode(e.nodes.ID())
-		for {
-			ok, err := e.nextEdge()
-			if err != nil {
-				return err
-			}
-			if !ok {
-				break
-			}
-			n++
-			if n > nEdges {
-				return errPassMismatch("weights reach", n, nEdges)
-			}
-			v, err := e.weight()
-			if err != nil {
-				return err
-			}
-			buf = append(buf, v)
+		if err := e.collectArcs(e.nodes.ID(), true); err != nil {
+			return err
+		}
+		n += uint64(len(e.arcs))
+		if n > nEdges {
+			return errPassMismatch("weights reach", n, nEdges)
+		}
+		for i := range e.arcs {
+			buf = append(buf, e.arcs[i].w)
 			if len(buf) == cap(buf) {
 				if err := sw.bytes(weightsAsBytes(buf, size)); err != nil {
 					return err
@@ -511,8 +612,9 @@ func (e *storeExporter[W]) writeWeights(sw *sectionWriter, idSpace, nEdges uint6
 	return sw.bytes(weightsAsBytes(buf, size))
 }
 
-// weight returns the decoded weight of the current relationship: from its
-// adjacency entry under the D18 weight copy, otherwise from its record.
+// weight returns the decoded weight of the current traversal relationship:
+// from its adjacency entry under the D18 weight copy, otherwise from its
+// record.
 func (e *storeExporter[W]) weight() (W, error) {
 	var zero W
 	var enc []byte

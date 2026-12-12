@@ -152,6 +152,20 @@ func New(cfg *Config) (*Kernel, error) {
 // record.
 func (k *Kernel) WeightCopy() bool { return k.weightCopy }
 
+// NodeIDHighWater returns the node id allocator's high-water: no node id at or
+// above it was ever handed out, so no snapshot sees a node there.
+//
+// It is an upper bound for scans, never a count. Read after a reader's
+// snapshot is established (start timestamp taken, statement cid fixed), it is
+// greater than every node id that snapshot can see, so the ids [0, hw) cover
+// every node the snapshot holds and disjoint sub-ranges of it can be scanned
+// by distinct cursors ([NodeCursor.Scan]). The value is monotone and moves with
+// concurrent allocations, so two reads at one snapshot may differ; a caller
+// that needs one bound for several passes reads it once.
+//
+// It is a single atomic load: safe for concurrent use, allocation-free.
+func (k *Kernel) NodeIDHighWater() uint64 { return k.nodeIDs.HighWater() }
+
 // NodeCursor returns an unpositioned node cursor from the kernel's pool.
 // The caller owns it until [NodeCursor.Close].
 func (k *Kernel) NodeCursor() *NodeCursor {

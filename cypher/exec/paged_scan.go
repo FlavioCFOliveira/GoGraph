@@ -23,7 +23,10 @@ package exec
 //     rechecking every surviving candidate.
 //
 // Every form accepts an id range [from, to) (to = 0: unbounded), so disjoint
-// ranges can be scanned by distinct cursors (morsels of node-page ranges).
+// ranges can be scanned by distinct cursors. [PagedNodeRanges] is that split
+// for the morsel-parallel leaves: the id space below the kernel's node id
+// high-water is cut into ranges of whole node pages, and each worker scans the
+// ranges it takes with its own cursor, so no goroutine collects the scan's ids.
 //
 // # Statement stability
 //
@@ -40,8 +43,11 @@ package exec
 import (
 	"context"
 	"fmt"
+	"math"
+	"sync/atomic"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
+	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/store/kernel"
@@ -428,3 +434,221 @@ func (op *PagedNodeCount) Next(out *Row) (bool, error) {
 
 // Close releases nothing: Init holds no resource past its return.
 func (op *PagedNodeCount) Close() error { return nil }
+
+// PagedNodeRanges is the range-partitioned form of a paged node scan — every
+// node, or the nodes of one label — that the morsel-parallel leaves
+// ([ParallelScanProject], [ParallelAggregateScan], [ParallelCountScan]) split
+// into disjoint node-id ranges, so that no goroutine collects the scan's ids:
+// each worker scans the ranges it takes with a cursor of its own (task 3451).
+//
+// It captures the reader's snapshot when it is made — the leaf's Init, which
+// is the statement stability point (gap analysis §13.7) — and then the
+// kernel's node id high-water ([kernel.Kernel.NodeIDHighWater]), which bounds
+// every node id that snapshot can see. Every range scan reads at that one
+// snapshot, so the union of the ranges is exactly the serial scan's ids.
+//
+// A PagedNodeRanges is immutable after construction and safe for concurrent
+// use; each [PagedNodeRanges.AppendRange] call takes and returns its own
+// pooled cursor.
+type PagedNodeRanges struct {
+	k       *kernel.Kernel
+	snap    mvcc.Snapshot
+	hw      uint64
+	label   uint32
+	byLabel bool
+}
+
+// NewPagedNodeRanges returns the ranges of a scan of every node visible at
+// src's current snapshot.
+func NewPagedNodeRanges(src PagedSource) *PagedNodeRanges {
+	k := src.PagedKernel()
+	r := &PagedNodeRanges{k: k, snap: src.PagedSnapshot()}
+	r.hw = k.NodeIDHighWater() // read after the snapshot: an upper bound for it
+	return r
+}
+
+// NewPagedLabelRanges returns the ranges of a scan of the nodes carrying label
+// at src's current snapshot, read through the token index (candidates
+// rechecked, D9a). A label never created yields no range. It fails only when
+// the label cannot be resolved.
+func NewPagedLabelRanges(ctx context.Context, src PagedSource, label string) (*PagedNodeRanges, error) {
+	k := src.PagedKernel()
+	r := &PagedNodeRanges{k: k, snap: src.PagedSnapshot()}
+	tok, ok, err := pagedToken(ctx, src.PagedTokens(), record.TokenLabel, label)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return r, nil // high-water 0: a label never created is carried by no node
+	}
+	r.label, r.byLabel = tok, true
+	r.hw = k.NodeIDHighWater()
+	return r, nil
+}
+
+// HighWater returns the exclusive upper bound of the node ids the ranges
+// cover: every id the snapshot can see is below it.
+func (r *PagedNodeRanges) HighWater() uint64 { return r.hw }
+
+// AppendRange appends to dst, in ascending order, the ids in [from, to) of the
+// nodes the scan selects at the captured snapshot, and returns the extended
+// slice. An empty range (from >= to) appends nothing. The scan reads through
+// the kernel's BulkRead ring and checks ctx at every page; a cursor error is
+// returned wrapped, with the ids appended before it.
+func (r *PagedNodeRanges) AppendRange(ctx context.Context, from, to uint64, dst []graph.NodeID) ([]graph.NodeID, error) {
+	if from >= to { // also keeps to > 0, which the kernel reads as no bound
+		return dst, nil
+	}
+	if r.byLabel {
+		lc := r.k.LabelScanCursor()
+		defer lc.Close()
+		lc.InitLabel(ctx, r.snap, r.label, from, to)
+		for lc.Next() {
+			dst = append(dst, graph.NodeID(lc.ID()))
+		}
+		if err := lc.Err(); err != nil {
+			return dst, fmt.Errorf("exec: paged label range [%d, %d): %w", from, to, err)
+		}
+		return dst, nil
+	}
+	nc := r.k.NodeCursor()
+	defer nc.Close()
+	nc.Scan(ctx, r.snap, from, to)
+	for nc.Next() {
+		dst = append(dst, graph.NodeID(nc.ID()))
+	}
+	if err := nc.Err(); err != nil {
+		return dst, fmt.Errorf("exec: paged node range [%d, %d): %w", from, to, err)
+	}
+	return dst, nil
+}
+
+// countRange returns the number of nodes [PagedNodeRanges.AppendRange] would
+// append for [from, to), without buffering their ids.
+func (r *PagedNodeRanges) countRange(ctx context.Context, from, to uint64) (int64, error) {
+	if from >= to {
+		return 0, nil
+	}
+	var n int64
+	if r.byLabel {
+		lc := r.k.LabelScanCursor()
+		defer lc.Close()
+		lc.InitLabel(ctx, r.snap, r.label, from, to)
+		for lc.Next() {
+			n++
+		}
+		if err := lc.Err(); err != nil {
+			return n, fmt.Errorf("exec: paged label range [%d, %d): %w", from, to, err)
+		}
+		return n, nil
+	}
+	nc := r.k.NodeCursor()
+	defer nc.Close()
+	nc.Scan(ctx, r.snap, from, to)
+	for nc.Next() {
+		n++
+	}
+	if err := nc.Err(); err != nil {
+		return n, fmt.Errorf("exec: paged node range [%d, %d): %w", from, to, err)
+	}
+	return n, nil
+}
+
+// nodeRangeSource is implemented by a morsel leaf's node source when its ids
+// can be scanned by disjoint id ranges ([PagedNodeRanges]). PagedNodeRanges
+// returns nil (and no error) when the source cannot: an old-engine walker, or
+// a morsel walker. Like [morselRebinder] the interface is unexported with an
+// exported method, so the planner's source types can satisfy it. It is called
+// once per leaf Init, on the goroutine that drives the leaf.
+type nodeRangeSource interface {
+	PagedNodeRanges(ctx context.Context) (*PagedNodeRanges, error)
+}
+
+// nodeRangeMorsels hands the ranges of a [PagedNodeRanges] to a leaf's
+// workers. The id space [0, hw) is cut into consecutive ranges of span ids, a
+// whole number of node pages (§5.3: id/NodeSlotsPerPage is the page), so two
+// workers never scan the same page. Workers take ranges in ascending order
+// through one atomic index: no lock, no channel, O(1) memory whatever hw is.
+//
+// A nodeRangeMorsels is safe for concurrent use by the leaf's workers.
+type nodeRangeMorsels struct {
+	r    *PagedNodeRanges
+	span uint64
+	n    uint64 // number of ranges
+	next atomic.Uint64
+}
+
+// rangeMorselsOf returns the range morsels of g for a leaf of morselSize ids
+// per morsel, or nil when g offers no ranges.
+func rangeMorselsOf(ctx context.Context, g nodeWalker, morselSize int) (*nodeRangeMorsels, error) {
+	src, ok := g.(nodeRangeSource)
+	if !ok {
+		return nil, nil
+	}
+	r, err := src.PagedNodeRanges(ctx)
+	if err != nil || r == nil {
+		return nil, err
+	}
+	size := uint64(max(morselSize, 1))
+	span := (size + record.NodeSlotsPerPage - 1) / record.NodeSlotsPerPage * record.NodeSlotsPerPage
+	return &nodeRangeMorsels{r: r, span: span, n: (r.hw + span - 1) / span}, nil
+}
+
+// count returns the number of ranges, for the worker budget.
+func (m *nodeRangeMorsels) count() int {
+	return int(min(m.n, math.MaxInt))
+}
+
+// bounds returns range i, [i·span, min((i+1)·span, hw)); i < m.n.
+func (m *nodeRangeMorsels) bounds(i uint64) (from, to uint64) {
+	from = i * m.span // < hw, so no overflow
+	return from, min(from+m.span, m.r.hw)
+}
+
+// fill scans range i into dst[:0] and returns the ids.
+func (m *nodeRangeMorsels) fill(ctx context.Context, i uint64, dst []graph.NodeID) ([]graph.NodeID, error) {
+	from, to := m.bounds(i)
+	return m.r.AppendRange(ctx, from, to, dst[:0])
+}
+
+// rangeFeed is one worker's view of a [nodeRangeMorsels]: its own id buffer
+// (at most one range) and the next non-empty range it takes. It is owned by
+// one worker goroutine.
+type rangeFeed struct {
+	m   *nodeRangeMorsels
+	buf []graph.NodeID
+}
+
+// feed returns a worker's feed over m.
+func (m *nodeRangeMorsels) feed() *rangeFeed {
+	return &rangeFeed{m: m}
+}
+
+// nextMorsel takes the next range with at least one selected node, scans it
+// into the feed's buffer and returns its ids and its first id (the morsel's
+// scan base, see [ParallelAggregateScan]). ok is false once every range is
+// taken. The ids are valid until the next call: a worker calls it only after
+// its sub-plan has drained the previous morsel, and rebinds the sub-plan
+// before the next Init.
+func (f *rangeFeed) nextMorsel(ctx context.Context) (ids []graph.NodeID, base int64, ok bool, err error) {
+	if f.buf == nil {
+		f.buf = make([]graph.NodeID, 0, f.m.span)
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, 0, false, err
+		}
+		i := f.m.next.Add(1) - 1
+		if i >= f.m.n {
+			return nil, 0, false, nil
+		}
+		f.buf, err = f.m.fill(ctx, i, f.buf)
+		if err != nil {
+			return nil, 0, false, err
+		}
+		if len(f.buf) > 0 {
+			from, _ := f.m.bounds(i)
+			return f.buf, int64(from), true, nil
+		}
+	}
+}

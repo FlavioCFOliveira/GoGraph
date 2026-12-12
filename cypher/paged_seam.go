@@ -696,3 +696,51 @@ func pagedRelInverted(ps exec.PagedSource, src, dst graph.NodeID, relID uint64) 
 	}
 	return ok && s != t && s == uint64(dst) && t == uint64(src)
 }
+
+// PagedNodeRanges returns the id ranges of the walker's whole-graph scan on the
+// paged engine, captured at its current snapshot, so a morsel-parallel leaf
+// over it scans disjoint ranges with one cursor per worker instead of
+// collecting every id (task 3451). It returns nil for an old-engine view and
+// for a morsel walker. It satisfies exec's range-source seam.
+func (w *lpgNodeWalker) PagedNodeRanges(_ context.Context) (*exec.PagedNodeRanges, error) {
+	if w.morsel != nil {
+		return nil, nil
+	}
+	ps := pagedOf(w.g)
+	if ps == nil {
+		return nil, nil
+	}
+	return exec.NewPagedNodeRanges(ps), nil
+}
+
+// PagedNodeRanges returns the id ranges of the paged label scan at the
+// statement's current snapshot (task 3451), or nil on the old engine.
+func (w *lpgLabelWalker) PagedNodeRanges(ctx context.Context) (*exec.PagedNodeRanges, error) {
+	if w.paged == nil {
+		return nil, nil
+	}
+	return exec.NewPagedLabelRanges(ctx, w.paged, w.label)
+}
+
+// pagedRangesOf forwards the range-source seam of a wrapped leaf source, nil
+// when it offers none.
+func pagedRangesOf(ctx context.Context, src nodeWalkerIface) (*exec.PagedNodeRanges, error) {
+	if r, ok := src.(interface {
+		PagedNodeRanges(ctx context.Context) (*exec.PagedNodeRanges, error)
+	}); ok {
+		return r.PagedNodeRanges(ctx)
+	}
+	return nil, nil
+}
+
+// PagedNodeRanges forwards the wrapped source's id ranges; the embedded
+// interface does not carry the method.
+func (s *serialPlanSource) PagedNodeRanges(ctx context.Context) (*exec.PagedNodeRanges, error) {
+	return pagedRangesOf(ctx, s.nodeWalkerIface)
+}
+
+// PagedNodeRanges forwards the wrapped source's id ranges; the embedded
+// interface does not carry the method.
+func (s *leafColumnsSource) PagedNodeRanges(ctx context.Context) (*exec.PagedNodeRanges, error) {
+	return pagedRangesOf(ctx, s.nodeWalkerIface)
+}

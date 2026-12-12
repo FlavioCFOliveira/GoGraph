@@ -33,12 +33,11 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/store/kernel"
-	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
 
 // ErrProjectionConfig reports a budgeted build called with a missing input: a
-// nil memory account, kernel or node id allocator.
+// nil memory account or kernel.
 var ErrProjectionConfig = errors.New("csr: invalid projection configuration")
 
 // sizeU64 is the size of one uint64 or graph.NodeID element.
@@ -264,10 +263,6 @@ type StoreSource[W any] struct {
 	// Snapshot is the reader's snapshot. The caller pins it (holds its
 	// reclamation-horizon slot) for the whole build.
 	Snapshot mvcc.Snapshot
-	// NodeIDs is the store's node id allocator; its high-water, read once
-	// when the build starts, sizes the offsets array and bounds both scans.
-	// Required.
-	NodeIDs *pagefile.IDAllocator
 	// Decode decodes relationship weights. nil projects no weights (the
 	// result's weights column is nil and reads as the zero W), as does a
 	// zero-size W.
@@ -301,9 +296,9 @@ type StoreFilter struct {
 //   - node ids are the store's: the offsets array has one entry per id up to
 //     the largest node id the snapshot holds, plus the end offset (length
 //     largest id + 2; 1 for a store with no node), so MaxNodeID is that id + 1;
-//     ids that are holes or not projected have empty runs. src.NodeIDs's
-//     high-water, read once when the build starts, bounds the scans and sizes
-//     (and charges) the backing;
+//     ids that are holes or not projected have empty runs. The kernel's node
+//     id high-water ([kernel.Kernel.NodeIDHighWater]), read once when the
+//     build starts, bounds the scans and sizes (and charges) the backing;
 //   - a node is projected when filter selects it ([StoreFilter.Labels]); a
 //     relationship is projected when its type is selected
 //     ([StoreFilter.Types]) and both endpoints are projected — arcs to
@@ -334,8 +329,8 @@ type StoreFilter struct {
 // on I/O. src.Revoked is polled at the same cadence and after the last read; a
 // revoked snapshot returns an error wrapping mvcc.ErrSnapshotTooOld.
 //
-// The result owns its reservation until [CSR.Release]. A nil budget, kernel
-// or node allocator returns an error wrapping [ErrProjectionConfig].
+// The result owns its reservation until [CSR.Release]. A nil budget or kernel
+// returns an error wrapping [ErrProjectionConfig].
 //
 // Concurrency: BuildFromStore is safe to call concurrently with any number of
 // other builds and with writers of the store; each build uses its own cursors
@@ -351,8 +346,6 @@ func BuildFromStore[W any](ctx context.Context, src StoreSource[W], filter Store
 		return nil, fmt.Errorf("%w: nil memory account", ErrProjectionConfig)
 	case src.Kernel == nil:
 		return nil, fmt.Errorf("%w: nil kernel", ErrProjectionConfig)
-	case src.NodeIDs == nil:
-		return nil, fmt.Errorf("%w: nil node id allocator", ErrProjectionConfig)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -362,7 +355,7 @@ func BuildFromStore[W any](ctx context.Context, src StoreSource[W], filter Store
 		src:      &src,
 		filter:   &filter,
 		res:      &reservation{acct: budget},
-		hw:       src.NodeIDs.HighWater(),
+		hw:       src.Kernel.NodeIDHighWater(),
 		weighted: src.Decode != nil && hasWeights[W](),
 	}
 	c, err := b.build()
