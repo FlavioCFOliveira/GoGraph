@@ -22,43 +22,45 @@ import (
 
 // User-key store (sprint 382 task 3424, catalogue need N41;
 // docs/storage-format-v1.md §7.1, §12.1 trees 4 and 5, §12.4, §12.6 D21 form,
-// §13.3; decisions D5b, D21, D23). It is the paged engine's successor of
-// graph.Mapper for stored graphs: a user key of generic type N, encoded with
-// its txn.Codec[N], maps to a dense node id from the node id allocator, and
-// the node id maps back to the key.
+// §13.3; decisions D5b, D21, D23 and the user decisions of 2026-12-11). It is
+// the paged engine's successor of graph.Mapper for stored graphs: a user key
+// of generic type N, encoded with its txn.Codec[N], maps to a dense node id
+// from the node id allocator, and the node id maps back to the key.
 //
-//   - ID_BY_KEY (tree 5): key = the encoded user key when its entry fits
-//     (len ≤ [MaxUserKeyShortBytes]), else the D21 form
-//     enc[0:256] ‖ SHA-256(enc)[0:16] ‖ nodeID u64 BE with entry flag
-//     OVERSIZE; value = record header (§7.1) ‖ nodeID u64. Entries are
-//     versioned records (D23): their stamps are resolved by [Visibility], an
-//     entry written by an uncommitted creator is unborn to every other
-//     transaction (graph/lpg/lpg.go:565-575, rmp #2947), and rollback removes
-//     it through its UPDATE undo record (target kind user key, before-image
-//     nodeID).
+//   - ID_BY_KEY (tree 5): key = 0x00 ‖ the encoded user key when its entry
+//     fits (len ≤ [MaxUserKeyShortBytes]), else the D21 form
+//     0x80 ‖ enc[0:256] ‖ SHA-256(enc)[0:16] ‖ nodeID u64 BE with entry flag
+//     OVERSIZE; the first byte makes the two forms disjoint. Value = record
+//     header (§7.1) ‖ nodeID u64. Entries are versioned records (D23): their
+//     stamps are resolved by [Visibility], an entry written by an uncommitted
+//     creator is unborn to every other transaction (graph/lpg/lpg.go:565-575,
+//     rmp #2947), and rollback undoes a version through its UPDATE undo record
+//     (target kind user key, before-image nodeID). Every version of one entry
+//     maps the same node id.
 //   - KEY_BY_ID (tree 4): key = nodeID u64 BE; value = the encoded user key,
-//     or a props.bin chain reference (VAL_CHAIN) when it exceeds
-//     [keyByIDInlineMaxBytes]. It is unversioned: inserted by the creating
-//     transaction with an IDXINS undo record (rollback deletes it) and removed
-//     by purge of the key's committed delete (userkeypurge.go), before node
-//     purge releases the id.
+//     or a props.bin chain reference (VAL_CHAIN, 16 B) when it exceeds
+//     [keyByIDInlineMaxBytes], or — only while purge frees that chain over
+//     several records — a purge cursor (VAL_CHAIN, 24 B, userkeypurge.go). It
+//     is unversioned: inserted by the creating transaction with an IDXINS undo
+//     record (rollback deletes it) and removed by purge of the key's committed
+//     delete, before node purge releases the id.
 //
 // # Versions of one key
 //
 // A key's ID_BY_KEY entry is created INSERTED by [UserKeyStore.Intern] and
-// delete-stamped by [UserKeyStore.Delete] when its node is deleted. Once that
-// delete is committed and visible to a writer, Intern maps the key to a new
-// node id: for a short key as a new version of the same entry (before-image:
-// the old id), for a long key as a new entry (its tree key embeds the id). A
-// key is never re-mapped to its deleted id, because node purge releases that
-// id independently of the key entry.
+// delete-stamped by [UserKeyStore.Delete] when its node is deleted. While that
+// entry exists (its delete not yet purged), Intern by a writer that sees the
+// delete revives the key: a new version of the same entry maps it to the same
+// node id ([InternRevived]), as graph/lpg revives a removed node under its
+// stable id. Once purge has removed the entry, Intern maps the key to a new
+// node id.
 //
 // # Concurrency
 //
 // Readers ([UserKeyStore.Resolve], [UserKeyStore.KeyOf]) take no lock: they
 // read with the B+tree's optimistic lock coupling and resolve stamps through
-// the commit-status table. Every write of one key's ID_BY_KEY entries —
-// creation, re-mapping, delete, rollback restore and purge — holds that key's
+// the commit-status table. Every write of one key's ID_BY_KEY entry —
+// creation, revival, delete, rollback restore and purge — holds that key's
 // stripe, one of a bounded set of ctx-aware semaphores selected by a seeded
 // hash of the first [userKeyStripeBytes] bytes of the tree key (identical for
 // every entry of one key). Under the stripe a key's entries cannot change, so
@@ -67,53 +69,57 @@ import (
 // transactions are write claims ([mvcc.Claimant.Check], attributed to
 // [mvcc.StoreNodeExistence]): an in-flight or later-committed head dooms the
 // caller with a [*mvcc.Conflict], which the engine waits out or returns.
-//
-// # Known format gap (task 3424 FINDING)
-//
-// A short key of exactly [userKeyLongBytes] bytes can equal the D21 form of a
-// long key byte for byte, so the two cannot both be stored. The store fails
-// closed: such a write returns [ErrUserKeyCollision], and no read ever answers
-// with the other key's id.
 
 // User-key layout constants (§12.1, §12.4, §12.6).
 const (
-	// MaxUserKeyShortBytes is the longest encoded user key stored as is in
-	// ID_BY_KEY: the largest key whose entry (8-byte entry header, key, 32-byte
-	// value) fits btree.MaxEntryBytes. Longer keys take the D21 form.
-	MaxUserKeyShortBytes = btree.MaxEntryBytes - 8 - userKeyValueBytes
-	// MaxUserKeyBytes bounds an encoded user key: the KEY_BY_ID chain of the
-	// longest key is freed by one PURGE record (task 3424 DECISION).
-	MaxUserKeyBytes = 16 << 20
+	// MaxUserKeyShortBytes is the longest encoded user key stored in the short
+	// ID_BY_KEY form: the largest key whose entry (8-byte entry header, marker
+	// byte, key, 32-byte value) fits btree.MaxEntryBytes. Longer keys take the
+	// D21 form.
+	MaxUserKeyShortBytes = btree.MaxEntryBytes - 8 - userKeyValueBytes - 1
+	// MaxUserKeyBytes bounds an encoded user key: the longest value a props.bin
+	// chain holds (MaxValueBytes, 4 GiB − 1), the bound of the current engine's
+	// codecs (user decision 2026-12-11: no new key-size limit).
+	MaxUserKeyBytes = MaxValueBytes
 	// DefaultUserKeyStripes is the default number of key stripes.
 	DefaultUserKeyStripes = 1024
 	// MaxUserKeyStripes bounds UserKeyStoreConfig.Stripes.
 	MaxUserKeyStripes = 1 << 16
 
+	// userKeyShort and userKeyLong are the first byte of a short and of a D21
+	// ID_BY_KEY key (§12.1, as TOKEN_NAMES' kind and kind | 0x80).
+	userKeyShort byte = 0x00
+	userKeyLong  byte = 0x80
 	// userKeyValueBytes is the ID_BY_KEY value: record header and nodeID.
 	userKeyValueBytes = RecordHeaderBytes + 8
 	// userKeyImageBytes is the before-image of a user-key UPDATE record: the
 	// replaced version's nodeID (§13.3).
 	userKeyImageBytes = 8
+	// maxUserTreeKeyBytes is the longest ID_BY_KEY key: marker and the longest
+	// short key.
+	maxUserTreeKeyBytes = 1 + MaxUserKeyShortBytes
 	// userKeyStripeBytes is the prefix of the tree key that selects a key's
-	// stripe: the D21 prefix and hash, shared by every entry of a long key.
-	userKeyStripeBytes = pagefile.IndexPrefixBytes + pagefile.IndexHashBytes
-	// userKeyLongBytes is the D21 tree key: prefix, hash and nodeID u64 BE.
+	// stripe: the marker, D21 prefix and hash, shared by every entry of a long
+	// key.
+	userKeyStripeBytes = 1 + pagefile.IndexPrefixBytes + pagefile.IndexHashBytes
+	// userKeyLongBytes is the D21 tree key: marker, prefix, hash and nodeID
+	// u64 BE.
 	userKeyLongBytes = userKeyStripeBytes + 8
 	// keyByIDKeyBytes is the KEY_BY_ID key: nodeID u64 BE.
 	keyByIDKeyBytes = 8
 	// keyByIDInlineMaxBytes is the longest key a KEY_BY_ID value holds inline:
 	// the largest SLOTTED entry less its header and the padded 8-byte key.
 	keyByIDInlineMaxBytes = btree.MaxEntryBytes - 8 - keyByIDKeyBytes
+	// keyByIDCursorBytes is a KEY_BY_ID purge cursor: chainRef u64 of the
+	// first unfreed chain page, remainingBytes u64, purgeTxID u64.
+	keyByIDCursorBytes = ChainRefBytes + 8
 	// userKeyChainOwnerBit separates the owner ids of user-key chains from
 	// node and relationship ids (below 2^56), schema (1<<40 | id) and token
 	// chains.
 	userKeyChainOwnerBit = uint64(1) << 62
 	// maxUserKeyCandidates bounds the ID_BY_KEY entries one long-key lookup
-	// examines (§1.4 rule 4): the entries of one key awaiting purge and the
-	// keys sharing its D21 prefix and hash.
+	// examines (§1.4 rule 4): the keys sharing its D21 prefix and hash.
 	maxUserKeyCandidates = 1 << 16
-	// maxUserKeyChainPages bounds the pages of one KEY_BY_ID chain.
-	maxUserKeyChainPages = MaxUserKeyBytes/ChainPayloadBytes + 1
 )
 
 // Errors of the user-key store.
@@ -121,14 +127,36 @@ var (
 	// ErrInvalidUserKey reports an encoded user key that is empty or longer
 	// than MaxUserKeyBytes, or an undo record that is not a user-key UPDATE.
 	ErrInvalidUserKey = errors.New("record: invalid user key")
-	// ErrUserKeyCollision reports a short key whose bytes equal the D21 form
-	// of a stored long key, or the reverse (see userkeys.go). Nothing was
-	// written for the key.
-	ErrUserKeyCollision = errors.New("record: user key collides with the D21 form of another key")
+	// ErrUserKeyCollision reports an ID_BY_KEY entry whose form contradicts
+	// its key: an OVERSIZE entry under a short key, a short entry inside a D21
+	// range, or an existing entry under a newly built D21 key. The marker byte
+	// (§12.1) makes the two key forms disjoint, so this is corruption: it
+	// wraps [ErrCorrupt].
+	ErrUserKeyCollision = fmt.Errorf("record: user-key entry contradicts its key form: %w", ErrCorrupt)
 	// ErrIncompleteIntern reports a key entry of the calling transaction
 	// whose KEY_BY_ID entry is missing: an earlier Intern of the transaction
 	// failed between its two inserts. The transaction must roll back.
 	ErrIncompleteIntern = errors.New("record: the transaction holds an incomplete user-key entry")
+)
+
+// InternOutcome reports what [UserKeyStore.Intern] did. It is a plain value.
+type InternOutcome uint8
+
+// Outcomes of [UserKeyStore.Intern].
+const (
+	// InternExisting: the key already maps to a node the writer sees; nothing
+	// was written.
+	InternExisting InternOutcome = iota + 1
+	// InternCreated: the key was mapped to a newly allocated node id. The
+	// caller writes that node record as an INSERTED version in the same
+	// transaction.
+	InternCreated
+	// InternRevived: the key's node was deleted by a transaction the writer
+	// sees and is not yet purged; the key maps again to the same node id. The
+	// caller writes that node record as a new version over its delete stamp
+	// in the same transaction, so node purge of the delete finds a newer head
+	// and does not release the id.
+	InternRevived
 )
 
 // UserKeyStoreConfig configures [NewUserKeyStore]. Every field but Stripes and
@@ -189,12 +217,12 @@ type UserKeyWrite struct {
 // UserKeyStats is a point-in-time view of a [UserKeyStore]. It is a plain
 // value.
 type UserKeyStats struct {
-	// Created counts keys mapped to a new node id (creations and re-mappings
-	// after a delete); Deleted delete stamps written; Restored rollback
-	// restores.
-	Created, Deleted, Restored uint64
-	// Purged counts PURGE REMOVE records; PurgeSkipped guarded purges that
-	// changed nothing; ChainPages chain pages freed.
+	// Created counts keys mapped to a new node id; Revived keys mapped again
+	// to their deleted, unpurged node id; Deleted delete stamps written;
+	// Restored rollback restores.
+	Created, Revived, Deleted, Restored uint64
+	// Purged counts PURGE REMOVE records; PurgeSkipped purges that changed
+	// nothing; ChainPages chain pages freed.
 	Purged, PurgeSkipped, ChainPages uint64
 	// Stripes is the number of key stripes.
 	Stripes int
@@ -224,7 +252,7 @@ type UserKeyStore struct {
 	bufs    sync.Pool
 	failed  atomic.Pointer[userKeyFailure]
 
-	created, deleted, restored, purged, purgeSkipped, chainFreed atomic.Uint64
+	created, revived, deleted, restored, purged, purgeSkipped, chainFreed atomic.Uint64
 }
 
 // userKeyFailure is the fail-stop cause of a UserKeyStore.
@@ -242,15 +270,15 @@ type userKeyEntry struct {
 type ukScratch struct {
 	val     []byte // ID_BY_KEY value
 	kv      []byte // KEY_BY_ID value
-	key     []byte // full key read from a chain
 	tkey    []byte // tree key
-	ref     []byte // encoded chain reference
+	ref     []byte // encoded chain reference or purge cursor
 	cands   []userKeyEntry
 	pages   []uint64
 	maps    []ukMap
 	ops     []wal.OpBuffer
 	changes []pagecache.PageChange
 	frames  []uint32
+	pg      *ukPage
 	log     pagecache.LogBuffer
 	main    []byte
 	credits wal.Credits
@@ -326,7 +354,7 @@ func (s *UserKeyStore) fail(cause error) error {
 // Stats returns the counters of s. It takes no lock.
 func (s *UserKeyStore) Stats() UserKeyStats {
 	return UserKeyStats{
-		Created: s.created.Load(), Deleted: s.deleted.Load(), Restored: s.restored.Load(),
+		Created: s.created.Load(), Revived: s.revived.Load(), Deleted: s.deleted.Load(), Restored: s.restored.Load(),
 		Purged: s.purged.Load(), PurgeSkipped: s.purgeSkipped.Load(), ChainPages: s.chainFreed.Load(),
 		Stripes: len(s.stripes),
 	}
@@ -341,7 +369,7 @@ func (s *UserKeyStore) scratch() *ukScratch {
 	return sc
 }
 
-// stripe returns the stripe of the tree key (or D21 prefix) k.
+// stripe returns the stripe of the tree key (or D21 key prefix) k.
 func (s *UserKeyStore) stripe(k []byte) chan struct{} {
 	if len(k) > userKeyStripeBytes {
 		k = k[:userKeyStripeBytes]
@@ -366,8 +394,8 @@ func ukLock(ctx context.Context, st chan struct{}) error {
 
 // checkUserKey validates an encoded user key.
 func checkUserKey(enc []byte) error {
-	if len(enc) == 0 || len(enc) > MaxUserKeyBytes {
-		return fmt.Errorf("%w: encoded key of %d bytes (1 to %d)", ErrInvalidUserKey, len(enc), MaxUserKeyBytes)
+	if len(enc) == 0 || uint64(len(enc)) > MaxUserKeyBytes {
+		return fmt.Errorf("%w: encoded key of %d bytes (1 to %d)", ErrInvalidUserKey, len(enc), uint64(MaxUserKeyBytes))
 	}
 	return nil
 }
@@ -380,9 +408,27 @@ func checkWrite(w *UserKeyWrite) error {
 	return nil
 }
 
-// userKeyLongPrefix appends the D21 prefix of enc (longer than
-// MaxUserKeyShortBytes) to dst: enc[0:256] ‖ SHA-256(enc)[0:16].
-func userKeyLongPrefix(dst, enc []byte) []byte {
+// checkUserTreeKey checks the form of an ID_BY_KEY key read from an undo
+// record and reports whether it is the D21 form.
+func checkUserTreeKey(k []byte) (long bool, err error) {
+	switch {
+	case len(k) >= 2 && len(k) <= maxUserTreeKeyBytes && k[0] == userKeyShort:
+		return false, nil
+	case len(k) == userKeyLongBytes && k[0] == userKeyLong:
+		return true, nil
+	}
+	return false, fmt.Errorf("%w: malformed ID_BY_KEY key in a user-key undo record", ErrInvalidUserKey)
+}
+
+// userKeyTreePrefix appends to dst the ID_BY_KEY key of enc without its node
+// id: 0x00 ‖ enc for a short key, 0x80 ‖ enc[0:256] ‖ SHA-256(enc)[0:16] for
+// a long one (whose entries append nodeID u64 BE).
+func userKeyTreePrefix(dst, enc []byte) []byte {
+	if len(enc) <= MaxUserKeyShortBytes {
+		dst = append(dst, userKeyShort)
+		return append(dst, enc...)
+	}
+	dst = append(dst, userKeyLong)
 	dst = append(dst, enc[:pagefile.IndexPrefixBytes]...)
 	sum := sha256.Sum256(enc)
 	return append(dst, sum[:pagefile.IndexHashBytes]...)
@@ -391,10 +437,10 @@ func userKeyLongPrefix(dst, enc []byte) []byte {
 // userTreeKey appends the ID_BY_KEY key of enc mapped to id to dst and
 // reports whether it is the D21 long form.
 func userTreeKey(dst, enc []byte, id uint64) ([]byte, bool) {
+	dst = userKeyTreePrefix(dst, enc)
 	if len(enc) <= MaxUserKeyShortBytes {
-		return append(dst, enc...), false
+		return dst, false
 	}
-	dst = userKeyLongPrefix(dst, enc)
 	return binary.BigEndian.AppendUint64(dst, id), true
 }
 
@@ -452,6 +498,18 @@ func decodeUserKeyImage(img []byte) (uint64, error) {
 	return id, nil
 }
 
+// checkEntryForm checks the entry flags of the ID_BY_KEY entry found under
+// key k of the given form.
+func checkEntryForm(flags btree.EntryFlags, long bool) error {
+	switch {
+	case long && flags == btree.FlagOversize, !long && flags == 0:
+		return nil
+	case flags&^(btree.FlagOversize) == 0:
+		return ErrUserKeyCollision
+	}
+	return corrupt("ID_BY_KEY entry carries unknown entry flags")
+}
+
 // prefixSuccessor returns the smallest key greater than every key that starts
 // with p, or nil when there is none (p is all 0xFF).
 func prefixSuccessor(p []byte) []byte {
@@ -466,89 +524,131 @@ func prefixSuccessor(p []byte) []byte {
 	return nil
 }
 
+// keyByIDForm is the form of a KEY_BY_ID entry.
+type keyByIDForm uint8
+
+const (
+	keyByIDAbsent keyByIDForm = iota
+	keyByIDInline             // value = the encoded key
+	keyByIDChain              // value = chain reference (16 B)
+	keyByIDCursor             // value = purge cursor (24 B)
+)
+
+// keyByIDEntry is a decoded KEY_BY_ID entry.
+type keyByIDEntry struct {
+	form   keyByIDForm
+	inline []byte   // keyByIDInline: aliases the scratch's kv buffer
+	ref    ChainRef // keyByIDChain: the chain; keyByIDCursor: first unfreed page and remaining bytes
+	txid   uint64   // keyByIDCursor: the purging transaction
+}
+
+// readKeyByID reads and checks the KEY_BY_ID entry of id (§1.4). It leaves the
+// raw value of a chain reference or cursor in sc.ref.
+func (s *UserKeyStore) readKeyByID(ctx context.Context, id uint64, sc *ukScratch) (keyByIDEntry, error) {
+	k := keyByIDKey(id)
+	v, flags, found, err := s.byID.Get(ctx, k[:], sc.kv[:0])
+	sc.kv = v[:0]
+	sc.ref = sc.ref[:0]
+	if err != nil || !found {
+		return keyByIDEntry{}, err
+	}
+	switch flags {
+	case 0:
+		if len(v) == 0 || len(v) > keyByIDInlineMaxBytes {
+			return keyByIDEntry{}, corrupt("KEY_BY_ID inline key has the wrong length")
+		}
+		return keyByIDEntry{form: keyByIDInline, inline: v}, nil
+	case btree.FlagValueChain:
+		ref, err := DecodeChainRef(v)
+		if err != nil {
+			return keyByIDEntry{}, err
+		}
+		sc.ref = append(sc.ref, v...)
+		switch len(v) {
+		case ChainRefBytes:
+			if ref.Total <= keyByIDInlineMaxBytes {
+				return keyByIDEntry{}, corrupt("KEY_BY_ID chain reference to a key that fits inline")
+			}
+			return keyByIDEntry{form: keyByIDChain, ref: ref}, nil
+		case keyByIDCursorBytes:
+			txid := binary.LittleEndian.Uint64(v[ChainRefBytes:])
+			if txid == 0 {
+				return keyByIDEntry{}, corrupt("KEY_BY_ID purge cursor without its transaction")
+			}
+			return keyByIDEntry{form: keyByIDCursor, ref: ref, txid: txid}, nil
+		}
+		return keyByIDEntry{}, corrupt("KEY_BY_ID chain value has the wrong length")
+	}
+	return keyByIDEntry{}, corrupt("KEY_BY_ID entry carries unknown entry flags")
+}
+
 // KeyOf appends the encoded user key of node id to dst and returns it with
-// true, or dst unchanged and false when id has no key. The caller asks only
-// for ids its snapshot sees: KEY_BY_ID is unversioned and holds the key of
-// every node record not yet purged. It takes no lock.
+// true, or dst unchanged and false when id has no key (a node purge is
+// removing counts as none). The caller asks only for ids its snapshot sees:
+// KEY_BY_ID is unversioned and holds the key of every node record not yet
+// purged. It takes no lock.
 func (s *UserKeyStore) KeyOf(ctx context.Context, id uint64, dst []byte) ([]byte, bool, error) {
 	if id > MaxNodeID {
 		return dst, false, nil
 	}
 	sc := s.scratch()
 	defer s.bufs.Put(sc)
-	key, found, err := s.keyOf(ctx, id, dst, sc)
-	if err != nil || !found {
+	e, err := s.readKeyByID(ctx, id, sc)
+	if err != nil {
 		return dst, false, err
 	}
-	return key, true, nil
-}
-
-// keyOf reads the KEY_BY_ID entry of id and appends its key to dst. For a
-// chained key it also returns, in sc.ref, the 16-byte chain reference.
-func (s *UserKeyStore) keyOf(ctx context.Context, id uint64, dst []byte, sc *ukScratch) ([]byte, bool, error) {
-	k := keyByIDKey(id)
-	v, flags, found, err := s.byID.Get(ctx, k[:], sc.kv[:0])
-	sc.kv = v[:0]
-	sc.ref = sc.ref[:0]
-	if err != nil || !found {
-		return dst, false, err
-	}
-	switch flags {
-	case 0:
-		if len(v) == 0 || len(v) > keyByIDInlineMaxBytes {
-			return dst, false, corrupt("KEY_BY_ID inline key has the wrong length")
-		}
-		return append(dst, v...), true, nil
-	case btree.FlagValueChain:
-		ref, err := DecodeChainRef(v)
-		if err != nil {
-			return dst, false, err
-		}
-		if len(v) != ChainRefBytes || ref.Total <= keyByIDInlineMaxBytes || ref.Total > MaxUserKeyBytes {
-			return dst, false, corrupt("KEY_BY_ID chain reference malformed")
-		}
-		sc.ref = append(sc.ref, v...)
+	switch e.form {
+	case keyByIDInline:
+		return append(dst, e.inline...), true, nil
+	case keyByIDChain:
 		start := len(dst)
-		out, err := s.chains.ReadChain(ctx, ref, userKeyChainOwner(id), dst)
+		out, err := s.chains.ReadChain(ctx, e.ref, userKeyChainOwner(id), dst)
 		if err != nil {
 			return dst, false, err
 		}
-		if uint64(len(out)-start) != ref.Total { //nolint:gosec // G115: len(out) >= start, a non-negative int
+		if uint64(len(out)-start) != e.ref.Total { //nolint:gosec // G115: len(out) >= start, a non-negative int
 			return dst, false, corrupt("KEY_BY_ID chain length differs from its reference")
 		}
 		return out, true, nil
 	}
-	return dst, false, corrupt("KEY_BY_ID entry carries unknown entry flags")
+	return dst, false, nil
 }
 
 // keyIs reports whether the KEY_BY_ID entry of id holds enc; present is false
-// when id has no entry.
+// when id has no entry. A chained key is compared page by page, never copied
+// whole.
 func (s *UserKeyStore) keyIs(ctx context.Context, id uint64, enc []byte, sc *ukScratch) (same, present bool, err error) {
-	k, found, err := s.keyOf(ctx, id, sc.key[:0], sc)
-	sc.key = k[:0]
-	if err != nil || !found {
+	e, err := s.readKeyByID(ctx, id, sc)
+	if err != nil {
 		return false, false, err
 	}
-	return bytes.Equal(k, enc), true, nil
+	switch e.form {
+	case keyByIDAbsent:
+		return false, false, nil
+	case keyByIDInline:
+		return bytes.Equal(e.inline, enc), true, nil
+	case keyByIDChain:
+		same, err := s.chainEquals(ctx, e.ref, id, enc, sc)
+		return same, true, err
+	}
+	return false, false, corrupt("ID_BY_KEY entry whose KEY_BY_ID entry is a purge cursor")
 }
 
-// entries collects in sc.cands the ID_BY_KEY entries of key enc: the entry of
-// a short key, or every D21 entry whose KEY_BY_ID entry holds enc (and, marked
-// unverified, those whose KEY_BY_ID entry is missing while their head is
-// uncommitted: a creator between its two inserts, which may be enc's).
+// entries collects in sc.cands the ID_BY_KEY entries of key enc, whose tree
+// key prefix (userKeyTreePrefix) is in sc.tkey: the entry of a short key, or
+// every D21 entry whose KEY_BY_ID entry holds enc (and, marked unverified,
+// those whose KEY_BY_ID entry is missing while their head is uncommitted: a
+// creator between its two inserts, which may be enc's).
 func (s *UserKeyStore) entries(ctx context.Context, enc []byte, sc *ukScratch) error {
 	sc.cands = sc.cands[:0]
 	if len(enc) <= MaxUserKeyShortBytes {
-		v, flags, found, err := s.byKey.Get(ctx, enc, sc.val[:0])
+		v, flags, found, err := s.byKey.Get(ctx, sc.tkey, sc.val[:0])
 		sc.val = v[:0]
 		if err != nil || !found {
 			return err
 		}
-		if flags&btree.FlagOversize != 0 {
-			return fmt.Errorf("%w: short key of %d bytes", ErrUserKeyCollision, len(enc))
-		}
-		if flags != 0 {
-			return corrupt("short ID_BY_KEY entry carries entry flags")
+		if err := checkEntryForm(flags, false); err != nil {
+			return err
 		}
 		h, id, err := decodeUserKeyValue(v)
 		if err != nil {
@@ -557,7 +657,6 @@ func (s *UserKeyStore) entries(ctx context.Context, enc []byte, sc *ukScratch) e
 		sc.cands = append(sc.cands, userKeyEntry{hdr: h, id: id})
 		return nil
 	}
-	sc.tkey = userKeyLongPrefix(sc.tkey[:0], enc)
 	c := s.byKey.Seek(ctx, sc.tkey, prefixSuccessor(sc.tkey))
 	n := 0
 	for c.Next() {
@@ -566,14 +665,12 @@ func (s *UserKeyStore) entries(ctx context.Context, enc []byte, sc *ukScratch) e
 			c.Close()
 			return corrupt("more ID_BY_KEY entries share a D21 prefix than the lookup bound")
 		}
-		e, ok, err := longCandidate(c.Key(), c.Value(), c.Flags())
+		e, err := longCandidate(c.Key(), c.Value(), c.Flags())
 		if err != nil {
 			c.Close()
 			return err
 		}
-		if ok {
-			sc.cands = append(sc.cands, e)
-		}
+		sc.cands = append(sc.cands, e)
 	}
 	err := c.Err()
 	c.Close()
@@ -600,23 +697,23 @@ func (s *UserKeyStore) entries(ctx context.Context, enc []byte, sc *ukScratch) e
 	return nil
 }
 
-// longCandidate decodes an entry found in a D21 prefix range. ok is false for
-// a short key that merely shares the prefix bytes.
-func longCandidate(k, v []byte, flags btree.EntryFlags) (userKeyEntry, bool, error) {
-	if flags&btree.FlagOversize == 0 {
-		return userKeyEntry{}, false, nil
+// longCandidate decodes an entry found in a D21 prefix range, which holds
+// only D21 entries (the marker byte excludes short keys).
+func longCandidate(k, v []byte, flags btree.EntryFlags) (userKeyEntry, error) {
+	if err := checkEntryForm(flags, true); err != nil {
+		return userKeyEntry{}, err
 	}
-	if flags != btree.FlagOversize || len(k) != userKeyLongBytes {
-		return userKeyEntry{}, false, corrupt("D21 ID_BY_KEY entry malformed")
+	if len(k) != userKeyLongBytes {
+		return userKeyEntry{}, corrupt("D21 ID_BY_KEY key has the wrong length")
 	}
 	h, id, err := decodeUserKeyValue(v)
 	if err != nil {
-		return userKeyEntry{}, false, err
+		return userKeyEntry{}, err
 	}
 	if binary.BigEndian.Uint64(k[userKeyStripeBytes:]) != id {
-		return userKeyEntry{}, false, corrupt("D21 ID_BY_KEY key and value name different node ids")
+		return userKeyEntry{}, corrupt("D21 ID_BY_KEY key and value name different node ids")
 	}
-	return userKeyEntry{hdr: h, id: id, long: true}, true, nil
+	return userKeyEntry{hdr: h, id: id, long: true}, nil
 }
 
 // Resolve returns the node id key enc maps to at snapshot snap and true, or
@@ -630,38 +727,33 @@ func (s *UserKeyStore) Resolve(ctx context.Context, enc []byte, snap mvcc.Snapsh
 	}
 	sc := s.scratch()
 	defer s.bufs.Put(sc)
+	sc.tkey = userKeyTreePrefix(sc.tkey[:0], enc)
 	if len(enc) <= MaxUserKeyShortBytes {
-		v, flags, found, err := s.byKey.Get(ctx, enc, sc.val[:0])
+		v, flags, found, err := s.byKey.Get(ctx, sc.tkey, sc.val[:0])
 		sc.val = v[:0]
-		if err != nil || !found || flags&btree.FlagOversize != 0 {
-			// An OVERSIZE entry is another key's D21 form: enc was never
-			// stored (ErrUserKeyCollision).
+		if err != nil || !found {
 			return 0, false, err
 		}
-		if flags != 0 {
-			return 0, false, corrupt("short ID_BY_KEY entry carries entry flags")
+		if err := checkEntryForm(flags, false); err != nil {
+			return 0, false, err
 		}
 		h, id, err := decodeUserKeyValue(v)
 		if err != nil {
 			return 0, false, err
 		}
-		return s.visibleID(ctx, h, id, enc, false, snap, b)
+		return s.visibleID(ctx, h, id, sc.tkey, snap, b)
 	}
-	sc.tkey = userKeyLongPrefix(sc.tkey[:0], enc)
 	c := s.byKey.Seek(ctx, sc.tkey, prefixSuccessor(sc.tkey))
 	defer c.Close()
 	for n := 1; c.Next(); n++ {
 		if n > maxUserKeyCandidates {
 			return 0, false, corrupt("more ID_BY_KEY entries share a D21 prefix than the lookup bound")
 		}
-		e, ok, err := longCandidate(c.Key(), c.Value(), c.Flags())
+		e, err := longCandidate(c.Key(), c.Value(), c.Flags())
 		if err != nil {
 			return 0, false, err
 		}
-		if !ok {
-			continue
-		}
-		id, vis, err := s.visibleID(ctx, e.hdr, e.id, c.Key(), true, snap, b)
+		id, vis, err := s.visibleID(ctx, e.hdr, e.id, c.Key(), snap, b)
 		if err != nil {
 			return 0, false, err
 		}
@@ -685,7 +777,7 @@ func (s *UserKeyStore) Resolve(ctx context.Context, enc []byte, snap mvcc.Snapsh
 
 // visibleID resolves the version of the entry with tree key tkey whose head is
 // h (mapping to id) visible at snap, and returns its node id.
-func (s *UserKeyStore) visibleID(ctx context.Context, h Header, id uint64, tkey []byte, long bool, snap mvcc.Snapshot, b *VisBuffer) (uint64, bool, error) {
+func (s *UserKeyStore) visibleID(ctx context.Context, h Header, id uint64, tkey []byte, snap mvcc.Snapshot, b *VisBuffer) (uint64, bool, error) {
 	ver, err := s.vis.Resolve(ctx, h, Target{Kind: undo.TargetUserKey, Key: tkey}, snap, b)
 	if err != nil || !ver.Exists {
 		return 0, false, err
@@ -697,120 +789,135 @@ func (s *UserKeyStore) visibleID(ctx context.Context, h Header, id uint64, tkey 
 	if err != nil {
 		return 0, false, err
 	}
-	if long && old != id {
-		return 0, false, corrupt("D21 ID_BY_KEY version names another node id")
+	if old != id {
+		return 0, false, corrupt("ID_BY_KEY version names another node id")
 	}
-	return old, true, nil
+	return id, true, nil
 }
 
-// Intern returns the node id key enc maps to for w's transaction, creating
-// the mapping when the key has none: never interned, its only creation rolled
-// back (unborn), or its node deleted by a committed transaction the writer
-// sees. created reports a new mapping; the caller then writes the node record
-// of id as an INSERTED version in the same transaction (its rollback purge
-// releases the id, D5b). An id allocated by an Intern that fails is leaked,
-// never handed out twice.
+// Intern returns the node id key enc maps to for w's transaction and what it
+// did ([InternOutcome]):
+//
+//   - [InternExisting]: the key maps to a node the writer sees;
+//   - [InternRevived]: the key's node was deleted by a transaction the writer
+//     sees (or by the writer) and the delete is not purged; a new version of
+//     the key's entry maps it again to the same id (user decision
+//     2026-12-11; graph/lpg revives a removed node under its stable id);
+//   - [InternCreated]: the key has no entry — never interned, its only
+//     creation rolled back (unborn), or its delete purged — and maps to a
+//     newly allocated id. An id allocated by an Intern that fails is leaked,
+//     never handed out twice.
+//
+// The caller then writes the node record as the outcome requires (see the
+// outcome constants), in the same transaction.
 //
 // A head written by another transaction in flight, rolling back, or committed
 // after the transaction's snapshot is a conflict: the transaction is doomed
 // through w.Claims and the [*mvcc.Conflict] is returned (the engine waits it
 // out per [mvcc.CommitStatus.MayWait] and retries).
 //
-// The creation is two WRITE records: the ID_BY_KEY entry with its UPDATE undo
+// A creation is two WRITE records: the ID_BY_KEY entry with its UPDATE undo
 // record, then the KEY_BY_ID entry with its IDXINS undo record (a long key's
-// chain first, with CHAINALLOC undo). Any error after the first leaves the
-// transaction needing rollback.
+// chain first, with CHAINALLOC undo). A revival is one WRITE record (the
+// KEY_BY_ID entry still holds the key). Any error after the first record
+// leaves the transaction needing rollback.
 //
-// Errors: ErrInvalidUserKey, ErrUserKeyCollision, ErrIncompleteIntern,
-// ErrInvalidConfig, the conflict, the allocator's, undo store's, page cache's
-// and WAL's errors, corruption, the store's fail-stop error and ctx's error.
-func (s *UserKeyStore) Intern(ctx context.Context, w *UserKeyWrite, enc []byte) (id uint64, created bool, err error) {
+// Errors: ErrInvalidUserKey, ErrIncompleteIntern, ErrInvalidConfig, the
+// conflict, the allocator's, undo store's, page cache's and WAL's errors,
+// corruption (ErrUserKeyCollision included), the store's fail-stop error and
+// ctx's error.
+func (s *UserKeyStore) Intern(ctx context.Context, w *UserKeyWrite, enc []byte) (uint64, InternOutcome, error) {
 	if err := checkWrite(w); err != nil {
-		return 0, false, err
+		return 0, 0, err
 	}
 	if err := checkUserKey(enc); err != nil {
-		return 0, false, err
+		return 0, 0, err
 	}
 	if err := s.Err(); err != nil {
-		return 0, false, err
+		return 0, 0, err
 	}
 	sc := s.scratch()
 	defer s.bufs.Put(sc)
-	st := s.stripeOfKey(enc, sc)
+	sc.tkey = userKeyTreePrefix(sc.tkey[:0], enc)
+	long := len(enc) > MaxUserKeyShortBytes
+	st := s.stripe(sc.tkey)
 	if err := ukLock(ctx, st); err != nil {
-		return 0, false, err
+		return 0, 0, err
 	}
 	defer func() { <-st }()
 
 	if err := s.entries(ctx, enc, sc); err != nil {
-		return 0, false, err
+		return 0, 0, err
 	}
 	txid := w.Tx.TxID()
-	var live, dead *userKeyEntry
+	var cur *userKeyEntry
 	for i := range sc.cands {
 		e := &sc.cands[i]
 		if e.unver && e.hdr.Stamp == txid {
-			return 0, false, ErrIncompleteIntern
+			return 0, 0, ErrIncompleteIntern
 		}
 		if err := w.Claims.Check(mvcc.StoreNodeExistence, e.hdr.Stamp); err != nil {
-			return 0, false, err
+			return 0, 0, err
 		}
 		switch {
 		case e.unver:
-			return 0, false, corrupt("unverified ID_BY_KEY entry passed a write claim")
-		case !e.hdr.Has(FlagDeleted):
-			if live != nil {
-				return 0, false, corrupt("two live ID_BY_KEY entries for one key")
-			}
-			live = e
-		case !e.long:
-			dead = e
+			return 0, 0, corrupt("unverified ID_BY_KEY entry passed a write claim")
+		case cur != nil:
+			return 0, 0, corrupt("two ID_BY_KEY entries for one key")
 		}
+		cur = e
 	}
-	if live != nil {
-		return live.id, false, nil
-	}
-
-	id, err = s.ids.Allocate(ctx, w.Tx.Stream())
-	if err != nil {
-		return 0, false, err
-	}
-	key, long := userTreeKey(sc.tkey[:0], enc, id)
-	sc.tkey = key
 	var eflags btree.EntryFlags
 	if long {
 		eflags = btree.FlagOversize
 	}
-	u := undo.Update{Key: key, TargetKind: undo.TargetUserKey, CID: w.CID}
-	hdr := Header{Stamp: txid, CID: w.CID, Flags: FlagInUse}
-	var img [userKeyImageBytes]byte
-	if dead == nil {
-		hdr.Flags |= FlagInserted
-		u.Flags = undo.FlagInserted
-	} else {
-		// A short key whose node a committed delete removed: a new version
-		// of its entry maps it to the new id.
-		binary.LittleEndian.PutUint64(img[:], dead.id)
-		u.Image = img[:]
-		u.PrevHeader = dead.hdr.Words()
+	if cur != nil {
+		if !cur.hdr.Has(FlagDeleted) {
+			return cur.id, InternExisting, nil
+		}
+		// Revival: a new version of the same entry maps the key to the same
+		// id; KEY_BY_ID(id) still holds the key (purge has not started while
+		// the entry exists). entries verified it for a long key.
+		if !long {
+			kbi, err := s.readKeyByID(ctx, cur.id, sc)
+			if err != nil {
+				return 0, 0, err
+			}
+			if kbi.form != keyByIDInline || !bytes.Equal(kbi.inline, enc) {
+				return 0, 0, corrupt("deleted ID_BY_KEY entry whose KEY_BY_ID entry does not hold its key")
+			}
+		}
+		if long {
+			sc.tkey = binary.BigEndian.AppendUint64(sc.tkey, cur.id)
+		}
+		var img [userKeyImageBytes]byte
+		binary.LittleEndian.PutUint64(img[:], cur.id)
+		u := undo.Update{Key: sc.tkey, Image: img[:], PrevHeader: cur.hdr.Words(), TargetKind: undo.TargetUserKey, CID: w.CID}
+		hdr := Header{Stamp: txid, CID: w.CID, Flags: FlagInUse}
+		if err := s.writeEntry(ctx, w, &u, hdr, cur.id, eflags, false); err != nil {
+			return 0, 0, err
+		}
+		s.revived.Add(1)
+		return cur.id, InternRevived, nil
 	}
-	if err := s.writeEntry(ctx, w, &u, hdr, id, eflags, dead == nil); err != nil {
-		return 0, false, err
+
+	id, err := s.ids.Allocate(ctx, w.Tx.Stream())
+	if err != nil {
+		return 0, 0, err
+	}
+	if long {
+		sc.tkey = binary.BigEndian.AppendUint64(sc.tkey, id)
+	}
+	u := undo.Update{Key: sc.tkey, TargetKind: undo.TargetUserKey, CID: w.CID, Flags: undo.FlagInserted}
+	hdr := Header{Stamp: txid, CID: w.CID, Flags: FlagInUse | FlagInserted}
+	if err := s.writeEntry(ctx, w, &u, hdr, id, eflags, true); err != nil {
+		return 0, 0, err
 	}
 	if err := s.insertKeyByID(ctx, w, id, enc, sc); err != nil {
-		return 0, false, err
+		return 0, 0, err
 	}
 	s.created.Add(1)
-	return id, true, nil
-}
-
-// stripeOfKey returns the stripe of encoded key enc.
-func (s *UserKeyStore) stripeOfKey(enc []byte, sc *ukScratch) chan struct{} {
-	if len(enc) <= MaxUserKeyShortBytes {
-		return s.stripe(enc)
-	}
-	sc.tkey = userKeyLongPrefix(sc.tkey[:0], enc)
-	return s.stripe(sc.tkey)
+	return id, InternCreated, nil
 }
 
 // Delete writes the delete stamp of the key of node id for w's transaction
@@ -820,7 +927,8 @@ func (s *UserKeyStore) stripeOfKey(enc []byte, sc *ukScratch) chan struct{} {
 // path calls it BEFORE it writes the node's delete stamp, so purge — which
 // walks a transaction's undo records forward — removes the KEY_BY_ID entry
 // before node purge releases the id. Rollback restores the entry; purge of
-// the committed delete removes it (userkeypurge.go).
+// the committed delete removes it (userkeypurge.go). A chained key's tree key
+// is rebuilt by streaming its chain, never by copying it whole.
 //
 // Errors are those of [UserKeyStore.Intern].
 func (s *UserKeyStore) Delete(ctx context.Context, w *UserKeyWrite, id uint64) (bool, error) {
@@ -835,13 +943,23 @@ func (s *UserKeyStore) Delete(ctx context.Context, w *UserKeyWrite, id uint64) (
 	}
 	sc := s.scratch()
 	defer s.bufs.Put(sc)
-	enc, found, err := s.keyOf(ctx, id, sc.key[:0], sc)
-	sc.key = enc[:0]
-	if err != nil || !found {
+	e, err := s.readKeyByID(ctx, id, sc)
+	if err != nil {
 		return false, err
 	}
-	key, long := userTreeKey(sc.tkey[:0], enc, id)
-	sc.tkey = key
+	var long bool
+	switch e.form {
+	case keyByIDInline:
+		sc.tkey, long = userTreeKey(sc.tkey[:0], e.inline, id)
+	case keyByIDChain:
+		if sc.tkey, err = s.chainTreeKey(ctx, e.ref, id, sc.tkey[:0], sc); err != nil {
+			return false, err
+		}
+		long = true
+	default:
+		return false, nil
+	}
+	key := sc.tkey
 	st := s.stripe(key)
 	if err := ukLock(ctx, st); err != nil {
 		return false, err
@@ -856,12 +974,8 @@ func (s *UserKeyStore) Delete(ctx context.Context, w *UserKeyWrite, id uint64) (
 	if !found {
 		return false, corrupt("KEY_BY_ID entry without its ID_BY_KEY entry")
 	}
-	want := btree.EntryFlags(0)
-	if long {
-		want = btree.FlagOversize
-	}
-	if flags != want {
-		return false, corrupt("ID_BY_KEY entry flags do not match its key form")
+	if err := checkEntryForm(flags, long); err != nil {
+		return false, err
 	}
 	h, eid, err := decodeUserKeyValue(v)
 	if err != nil {
@@ -975,8 +1089,8 @@ func (s *UserKeyStore) writeEntry(ctx context.Context, w *UserKeyWrite, u *undo.
 	lg.AbandonFill()
 	switch {
 	case errors.Is(err, btree.ErrKeyExists) && eflags&btree.FlagOversize != 0:
-		// A short key with the D21 form's exact bytes holds the slot.
-		return fmt.Errorf("%w: D21 key of node %d", ErrUserKeyCollision, id)
+		// The D21 key embeds the newly allocated id: no entry can hold it.
+		return fmt.Errorf("%w: D21 key of node %d already present", ErrUserKeyCollision, id)
 	case errors.Is(err, btree.ErrKeyExists), errors.Is(err, btree.ErrKeyNotFound):
 		return corrupt("ID_BY_KEY entry changed under its key stripe")
 	}
@@ -1020,17 +1134,21 @@ func (s *UserKeyStore) insertKeyByID(ctx context.Context, w *UserKeyWrite, id ui
 
 // Restore undoes the user-key write recorded by rec, an UPDATE undo record of
 // target kind user key read by rollback or recovery (§15.5): an entry created
-// by the write (FlagInserted) is removed, any other version is replaced by the
-// one rec holds (prevHeader and the nodeID before-image). The leaf change is
-// logged through lg, which the caller builds to log the CLR record. The
-// entry's head must be the version rec's write produced; anything else is
-// corruption. The KEY_BY_ID entry and chain of a rolled-back creation are
-// removed by their own IDXINS and CHAINALLOC records. Restore holds the key's
-// stripe, never allocates and never writes undo.
+// by the write (FlagInserted) is removed, any other version — a delete stamp
+// or a revival — is replaced by the one rec holds (prevHeader and the nodeID
+// before-image). The leaf change is logged through lg, which the caller
+// builds to log the CLR record. The entry's head must be the version rec's
+// write produced; anything else is corruption. The KEY_BY_ID entry and chain
+// of a rolled-back creation are removed by their own IDXINS and CHAINALLOC
+// records. Restore holds the key's stripe, never allocates and never writes
+// undo.
 func (s *UserKeyStore) Restore(ctx context.Context, rec *undo.Record, lg btree.Logger) error {
-	if rec == nil || rec.Kind != undo.KindUpdate || rec.TargetKind != undo.TargetUserKey ||
-		len(rec.Key) == 0 || len(rec.Key) > MaxUserKeyShortBytes || rec.TargetID != 0 {
+	if rec == nil || rec.Kind != undo.KindUpdate || rec.TargetKind != undo.TargetUserKey || rec.TargetID != 0 {
 		return fmt.Errorf("%w: not a user-key UPDATE undo record", ErrInvalidUserKey)
+	}
+	long, err := checkUserTreeKey(rec.Key)
+	if err != nil {
+		return err
 	}
 	if err := s.Err(); err != nil {
 		return err
@@ -1050,9 +1168,8 @@ func (s *UserKeyStore) Restore(ctx context.Context, rec *undo.Record, lg btree.L
 	if !found {
 		return corrupt("user-key entry to restore is absent")
 	}
-	long := flags&btree.FlagOversize != 0
-	if (long && (flags != btree.FlagOversize || len(rec.Key) != userKeyLongBytes)) || (!long && flags != 0) {
-		return corrupt("ID_BY_KEY entry flags malformed")
+	if err := checkEntryForm(flags, long); err != nil {
+		return err
 	}
 	h, id, err := decodeUserKeyValue(v)
 	if err != nil {
@@ -1082,8 +1199,8 @@ func (s *UserKeyStore) Restore(ctx context.Context, rec *undo.Record, lg btree.L
 	if err != nil {
 		return err
 	}
-	if long && prevID != id {
-		return corrupt("D21 user-key before-image names another node id")
+	if prevID != id {
+		return corrupt("user-key before-image names another node id")
 	}
 	var value [userKeyValueBytes]byte
 	putUserKeyValue(value[:], prev, prevID)
@@ -1099,7 +1216,7 @@ func (s *UserKeyStore) Restore(ctx context.Context, rec *undo.Record, lg btree.L
 
 // UserKeys is the typed view of a [UserKeyStore] for user keys of type N,
 // encoded with a [txn.Codec] (§12.1 tree 5: ID_BY_KEY keys are txn.Codec[N]
-// bytes).
+// bytes behind the form marker).
 //
 // UserKeys is safe for concurrent use by any number of goroutines when its
 // codec is (the codecs of store/txn are stateless).
@@ -1140,13 +1257,22 @@ func (u *UserKeys[N]) encode(key N) (*userKeyBuf, error) {
 	return b, nil
 }
 
+// put returns b to the pool unless it grew past the largest short key: a
+// chained key's buffer is not kept alive by the pool.
+func (u *UserKeys[N]) put(b *userKeyBuf) {
+	if cap(b.b) > keyByIDInlineMaxBytes {
+		return
+	}
+	u.bufs.Put(b)
+}
+
 // Intern is [UserKeyStore.Intern] for key.
-func (u *UserKeys[N]) Intern(ctx context.Context, w *UserKeyWrite, key N) (uint64, bool, error) {
+func (u *UserKeys[N]) Intern(ctx context.Context, w *UserKeyWrite, key N) (uint64, InternOutcome, error) {
 	b, err := u.encode(key)
 	if err != nil {
-		return 0, false, err
+		return 0, 0, err
 	}
-	defer u.bufs.Put(b)
+	defer u.put(b)
 	return u.s.Intern(ctx, w, b.b)
 }
 
@@ -1156,7 +1282,7 @@ func (u *UserKeys[N]) Resolve(ctx context.Context, key N, snap mvcc.Snapshot, vb
 	if err != nil {
 		return 0, false, err
 	}
-	defer u.bufs.Put(b)
+	defer u.put(b)
 	return u.s.Resolve(ctx, b.b, snap, vb)
 }
 
@@ -1169,7 +1295,7 @@ func (u *UserKeys[N]) KeyOf(ctx context.Context, id uint64) (N, bool, error) {
 	if !ok {
 		b = new(userKeyBuf)
 	}
-	defer u.bufs.Put(b)
+	defer u.put(b)
 	enc, found, err := u.s.KeyOf(ctx, id, b.b[:0])
 	b.b = enc[:0]
 	if err != nil || !found {

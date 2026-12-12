@@ -4,7 +4,7 @@ rmp task 3394 (catalogue need N11), sprint 382, target R1. Status: **DRAFT — a
 
 This document is normative for every Phase 1 encoder and decoder of the paged engine: page cache arena (3395), page header codec (3398), data files (3408), page allocator (3409), WAL payload v5 (3410), FPI (3412), commit-status table (3413), undo pages (3414), B+tree (3415), records (3416–3424), indexes (3437–3442), checkpoint (3446) and recovery (3447). Decisions are recorded on task 3394 as comments 4270–4337; each section cites the comment that fixed it as `[c<id>]`.
 
-**Amendments.** Sprint 382 DECISION 542 (user, 2026-12-11; tasks 3423, 3436) and DECISION 543 (user, 2026-12-11; tasks 3417, 3418, 3422) amend this format; each amended item cites `[D542]` or `[D543]` and its task. Two wording corrections are folded in: §15.1 undo-tail reservation (task 3414, DECISION 4464) and §14.7 WRITE credits (task 3420, FINDING 4514).
+**Amendments.** Sprint 382 DECISION 542 (user, 2026-12-11; tasks 3423, 3436), DECISION 543 (user, 2026-12-11; tasks 3417, 3418, 3422) and DECISION 544 (user, 2026-12-11; task 3424) amend this format; each amended item cites `[D542]`, `[D543]` or `[D544]` and its task. Two wording corrections are folded in: §15.1 undo-tail reservation (task 3414, DECISION 4464) and §14.7 WRITE credits (task 3420, FINDING 4514).
 
 Out of scope: Go code; final documentation (task "Finalise storage format v1"); the WAL control file and frame header, which are reused unchanged from `store/wal/FORMAT.md` except where §3 and §14 say otherwise.
 
@@ -514,7 +514,7 @@ Entries of `entryWidth` W bytes, sorted, contiguous from offset 64; `itemCount` 
 
 ### 11.3 SLOTTED layout
 * Slot array of u16 entry offsets from offset 64, sorted by key; `lower = 64 + 2·itemCount` rounded up to 8; entries grow downward from `PageSize`; `upper` = lowest entry offset.
-* Entry (8-aligned): header u64 = `keyBytes u16 | valBytes u16 | entryFlags u16 | reserved u16`, then key (pad8), then value (pad8). `entryFlags`: bit 0 `OVERSIZE` (D21 key form), bit 1 `VAL_CHAIN` (value = `chainRef u64` + `totalBytes u64`).
+* Entry (8-aligned): header u64 = `keyBytes u16 | valBytes u16 | entryFlags u16 | reserved u16`, then key (pad8), then value (pad8). `entryFlags`: bit 0 `OVERSIZE` (D21 key form), bit 1 `VAL_CHAIN` (value = `chainRef u64` + `totalBytes u64`; in KEY_BY_ID also the 24 B purge cursor of §12.4 [D544, 3424]).
 * Internal entries: value = child page u64.
 * Dead space from deletes stays until compaction; an insert that does not fit in `[lower, upper)` but fits after compaction first compacts (rewrite live entries packed from `PageSize` downward in slot order, zero the hole). Compaction is a deterministic part of the op, so redo reproduces it.
 * Entry size ≤ `BTreeMaxEntryBytes` (4 072 B): at least 4 entries fit every page.
@@ -555,8 +555,8 @@ System trees (index.bin):
 | 1 | TOKENS | SLOTTED BYTES | `kind u8 ‖ tokenID u32 BE` | token record §12.2 |
 | 2 | TOKEN_NAMES | SLOTTED BYTES | `kind u8 ‖ name`; long names: `(kind \| 0x80) u8 ‖ name[0:255] ‖ SHA-256(kind ‖ name)[0:16] ‖ tokenID u64 BE` (§12.2) | `tokenID u32`, reserved u32 |
 | 3 | SCHEMA | SLOTTED BYTES | `schemaID u32 BE` | schema record §12.3 |
-| 4 | KEY_BY_ID | SLOTTED BYTES | `nodeID u64 BE` | encoded user key (VAL_CHAIN when long) |
-| 5 | ID_BY_KEY | SLOTTED BYTES | `txn.Codec[N]` key bytes (D21 form when long) | `nodeID u64` + record header |
+| 4 | KEY_BY_ID | SLOTTED BYTES | `nodeID u64 BE` | encoded user key; VAL_CHAIN when long; purge cursor while purge frees the chain (§12.4) |
+| 5 | ID_BY_KEY | SLOTTED BYTES | `0x00 ‖ enc`; long keys: `0x80 ‖ enc[0:256] ‖ SHA-256(enc)[0:16] ‖ nodeID u64 BE` (§12.4) [D544, 3424] | record header + `nodeID u64` |
 | 6 | LABEL_INDEX | FIXED WORDS, key 16, W 24 | §12.5 | bitset u64 |
 | 7 | RELTYPE_INDEX | FIXED WORDS, key 16, W 24 | §12.5 | bitset u64 |
 | 8 | COUNTS | FIXED WORDS, key 24, W 40 | §12.7 | `count u64`, `lastChangeTS u64` |
@@ -604,6 +604,22 @@ DDL undo record: an UPDATE undo record (§13.3) with `targetKind = 4` (SCHEMA), 
 ### 12.4 User keys (D23) [c4285]
 ID_BY_KEY entries are versioned (`nodeID` + record header); an entry stamped by an uncommitted creator is unborn for other transactions. KEY_BY_ID is unversioned and lives exactly as long as the node record.
 
+Amendment [D544, 3424]:
+* **Encoded key.** `enc` = the `txn.Codec[N]` bytes of the user key, 1 to `MaxUserKeyBytes` = 4 294 967 295 B (`MaxValueBytes`, the longest chain; no limit beyond the current engine's codecs).
+* **ID_BY_KEY key.** Short form, when `len(enc) ≤ MaxUserKeyShortBytes` = `BTreeMaxEntryBytes − 8 − 32 − 1` = 4 031: `0x00 ‖ enc`, `entryFlags` 0. Long (D21) form otherwise: `0x80 ‖ enc[0:256] ‖ SHA-256(enc)[0:16] ‖ nodeID u64 BE` (281 B), `entryFlags.OVERSIZE`, rechecked through KEY_BY_ID. The first byte makes the two forms disjoint, as in TOKEN_NAMES (§12.2) with kind 0, so no key can block another; an entry whose form contradicts its first byte is corruption.
+* **ID_BY_KEY value** (32 B): record header §7.1 (offset 0), `nodeID u64` (offset 24). Every version of one entry maps the same `nodeID`; the before-image of its UPDATE undo record (§13.3) is that `nodeID`.
+* **Versions.** Creation writes an `INSERTED` version; a node delete writes a `DELETED` version (UPDATE undo with `DELETE | PURGE_ACTION`). While the entry exists, a writer that sees the delete and interns the key again **revives** it: a new version of the same entry maps the same `nodeID` (graph/lpg revival), and the caller writes a new version of the node record over its delete stamp. After purge has removed the entry, interning the key allocates a new id.
+* **KEY_BY_ID value**, one of: the encoded key inline (`entryFlags` 0, 1 to `MaxIndexValueBytes` = 4 056 B); a chain reference (`VAL_CHAIN`, 16 B: `chainRef u64`, `totalBytes u64`, chain owner `1<<62 | nodeID`, `totalBytes` > 4 056); or, only while purge frees that chain, a **purge cursor** (`VAL_CHAIN`, 24 B):
+
+| Off | Width | Type | Field |
+|---|---|---|---|
+| 0 | 8 | u64 | `chainRef`: `PagePtr(page, 0)` of the first chain page not yet freed |
+| 8 | 8 | u64 | `remainingBytes`: payload bytes held by that page and its successors (≥ 1) |
+| 16 | 8 | u64 | `purgeTxID`: txid of the transaction whose delete is being purged |
+
+* **Cursor rules.** The value length (16 or 24) tells a reference from a cursor. The page a cursor names is not a chain's first page, so its `totalBytes` field is 0 (§10.3). A KEY_BY_ID cursor never coexists with the ID_BY_KEY entry of its key. A cursor's node id is not live: a lookup of its key finds nothing.
+* **Purge of a committed delete** of key entry K, node X, by T (§15.6): one or more `PURGE REMOVE` records, txid T, each holding the KEY_BY_ID leaf, the ID_BY_KEY leaf when it changes, and the props.bin SPACE_MAP pages of the chain pages it frees (`MAP_SET` FREE, at most 1 024 chain pages and 16 SPACE_MAP pages per record). Record 1 applies only while K's head is T's delete stamp (head undo pointer = the purged record): it deletes the ID_BY_KEY entry K and either deletes KEY_BY_ID(X) (inline key, or chain freed whole) or frees the first pages and replaces KEY_BY_ID(X) by a cursor with `purgeTxID` = T. Each later record applies only while KEY_BY_ID(X) is a cursor with `purgeTxID` = T: it frees the next pages and advances the cursor (`SLOT_REPLACE`), and the record that frees the last page deletes KEY_BY_ID(X). When K's head is not T's delete (revived, or deleted again by a later transaction) and no cursor of T exists, T's purge changes nothing. Every record changes what the next guard reads, so a re-run after a crash continues where the last durable record stopped. KEY_BY_ID(X) is gone before node purge of T releases X (the key's delete stamp precedes the node's in T's undo, and purge walks it forward).
+
 ### 12.5 Token index (N54) [c4286]
 Key: `w0 = tokenID << 32 | stripe` (stripe = 0 in v1; reserved for 3390 C16 measured striping), `w1 = id >> 6`. Value: bit `id & 63` set = candidate (D9a, rechecked against the record). Bits are set by the writing transaction (IDXBIT undo only on a 0 → 1 flip, FINDING 4274) and cleared by purge.
 
@@ -624,7 +640,7 @@ Entry key (non-oversize): `enc(value) ‖ entityID u64 BE`; value empty. `enc` i
 
 Int64 and Float64 are separate classes; seeks that cross numeric kinds run one range per class and every hit is rechecked against the record at the reader's snapshot (D9a). Which kinds an index accepts and the seek ranges are task 3438's.
 
-**Oversize form (D21):** when `len(enc(values)) > MaxIndexValueBytes` (4 056 B): key = `enc[0:256] ‖ SHA-256(enc)[0:16] ‖ entityID u64 BE`, `entryFlags.OVERSIZE = 1`. Equality seeks for an oversized value match `prefix ‖ hash` and recheck; range seeks include every entry whose 256 B prefix lies within the truncated bounds and recheck; no write is refused for key size. The same form, with recheck through TOKENS/KEY_BY_ID, serves TOKEN_NAMES and ID_BY_KEY.
+**Oversize form (D21):** when `len(enc(values)) > MaxIndexValueBytes` (4 056 B): key = `enc[0:256] ‖ SHA-256(enc)[0:16] ‖ entityID u64 BE`, `entryFlags.OVERSIZE = 1`. Equality seeks for an oversized value match `prefix ‖ hash` and recheck; range seeks include every entry whose 256 B prefix lies within the truncated bounds and recheck; no write is refused for key size. The same form, with recheck through TOKENS/KEY_BY_ID, serves TOKEN_NAMES and ID_BY_KEY, each behind its own first byte (§12.2, §12.4).
 
 ### 12.7 Count store (D24) [c4296] [c4297]
 Key (3 words):
@@ -818,7 +834,7 @@ A block carries `IMAGE` iff the page's LSN ≤ the FPI horizon at reservation ti
 | 0x06 | UNDO_PAGE_INIT | T | new undo page (`INIT`), previous tail (`PUT nextPage`), directory page, space map | `stream u16` |
 | 0x07 | SMO | 0 | every page of the modification + space map + root directory/meta | `treeID u32`, `smoKind u8` (1 split, 2 merge, 3 redistribute, 4 root grow, 5 root shrink, 6 sub-tree create, 7 sub-tree drop) |
 | 0x08 | SYS | 0 or T | per kind | `sysKind u8`: 1 TOKEN_CREATE, 2 META_SET, 3 ID_TAKE, 4 COUNT_FOLD, 5 STATS_PUT, 6 OVF_WRITE (chain pages, `INIT` with payload), 7 PAGE_FREE (RETIRED → FREE), 8 ID_RETURN (never-used ids returned to a free-id tree; free-id leaf blocks; empty body) [D542, 3436], 9 PAGE_RETIRE (SPACE_MAP blocks with `MAP_SET` ALLOCATED → RETIRED; empty body) [D542, 3436] |
-| 0x09 | PURGE | purged T | per kind | `purgeKind u8`: 1 REMOVE (slot clear, free-id bit, run/chain free, `DYN_RETIRE` of an emptied dynamic page, stale index entries, dead dense entry; guarded by "head still denotes T's version", or — for a version superseded before purge — by the back-link of the superseding undo record, which it cuts, §13.3) [D542], 2 ADVANCE (directory entry + freed undo pages) |
+| 0x09 | PURGE | purged T | per kind | `purgeKind u8`: 1 REMOVE (slot clear, free-id bit, run/chain free, `DYN_RETIRE` of an emptied dynamic page, stale index entries, dead dense entry, user-key entries and KEY_BY_ID purge cursor (§12.4) [D544, 3424]; guarded by "head still denotes T's version", or — for a version superseded before purge — by the back-link of the superseding undo record, which it cuts, §13.3) [D542], 2 ADVANCE (directory entry + freed undo pages) |
 | 0x0A | CHECKPOINT | 0 | none | §14.6 |
 
 ### 14.6 CHECKPOINT main data
@@ -871,6 +887,7 @@ Runtime abort and loser undo share one path: from `undoNxtPtr` (if a CLR exists)
 * Node and relationship ids, pages and chains freed by T return to their free sets only after purge has passed T's commit ts; freed slots keep `epoch`; reuse increments it (an insert into a free slot must carry `epoch + 1`, nodes and relationships alike).
 * Superseded versions [D542, 3436]: when the head no longer carries the version T's UPDATE R produced, purge walks the undo chain from the head (bounded) to the UPDATE R2 whose `prevHeader.undoPtr` is R, frees what R's before-image references and R2's before-image does not, and cuts R2's back-link in the same `PURGE REMOVE` record (§13.3).
 * Emptied dynamic pages return to FREE (`DYN_RETIRE`, §10.1); retired B+tree pages are freed RETIRED → FREE by `SYS PAGE_FREE` once no reader began before their retirement (§6).
+* User keys [D544, 3424]: a long key's KEY_BY_ID chain is freed by several `PURGE REMOVE` records whose progress is the KEY_BY_ID purge cursor (§12.4); purge of one delete stamp logs them in order before it moves to the next undo record. A delete superseded by a revival (§12.4) frees nothing, and node purge's head guard keeps the revived id allocated.
 
 ### 15.7 Recovery and Open (open item 1) [c4303]
 1. Read `wal.control` (v3); P0 = `checkpointRedoPos` — the only recovery start point.
@@ -966,7 +983,7 @@ No required change was rejected.
 
 * **User approval of this draft** (task AC; to be recorded as a DECISION).
 * **D19 flag** (3388): `bench/contention/dst-mvcc-sessions` +3.308 pp. Applied as accepted (DECISION 4252). A user override toward per-slot stamps would change §8.5 entries and §8.6 before approval.
-* **UNMEASURED constants**, to be confirmed by benchmark/acceptance tasks 3484/3486 and N100: `BigValueBytes`, `PropBlockMaxBytes`, `DefaultUndoSpaceLimit`, `DefaultMaxTxUndoBytes`, `IdExtentPages`, per-allocation space-map latch (3390 C16 modification), `InlineAdjBudgetBytes` 4 096 vs 8 192 (3386 honest limit).
+* **UNMEASURED constants**, to be confirmed by benchmark/acceptance tasks 3484/3486 and N100: `BigValueBytes`, `PropBlockMaxBytes`, `DefaultUndoSpaceLimit`, `DefaultMaxTxUndoBytes`, `IdExtentPages`, per-allocation space-map latch (3390 C16 modification), `InlineAdjBudgetBytes` 4 096 vs 8 192 (3386 honest limit), user-key purge batch (1 024 chain pages, 16 SPACE_MAP pages per record, §12.4) [D544, 3424].
 * **UNVERIFIED** (D33): Linux `O_DIRECT` alignment and cost; Linux `MADV_DONTNEED` release.
 * **UNVERIFIED cost**: SHA-256 of oversized keys (> 4 KiB values only) not measured in GoGraph.
 * The FPI-horizon argument (FINDING 4271) is analysis backed by PostgreSQL's design (`xlog.c:7058,7072,7213`; `bufmgr.c:3367,3422`), not by a GoGraph crash test; the crash battery (3480) must include a torn write after a checkpoint.

@@ -3,6 +3,7 @@ package record
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"slices"
@@ -16,31 +17,45 @@ import (
 )
 
 // Purge of user-key entries (sprint 382 task 3424; docs/storage-format-v1.md
-// §12.4, §14.5 PURGE REMOVE, §15.6; undo design §4.2 step 3).
+// §12.4, §14.5 PURGE REMOVE, §15.6; undo design §4.2 step 3; user decisions
+// of 2026-12-11).
 //
 // The only user-key UPDATE records with FlagPurgeAction are the delete stamps
 // [UserKeyStore.Delete] writes. For such a record R of a committed
 // transaction T, naming tree key K and node id X (its before-image), purge
-// logs one PURGE REMOVE record (txid T) holding, in latch order (§15.1): the
-// KEY_BY_ID leaf (tree 4) without X's entry, the ID_BY_KEY leaf (tree 5)
-// without K's entry when that entry's head is still T's delete stamp
-// ([VersionGuard]), and the props.bin SPACE_MAP pages that free the KEY_BY_ID
-// chain of a long key.
+// logs one or more PURGE REMOVE records (txid T). Each holds, in latch order
+// (§15.1): the KEY_BY_ID leaf (tree 4), the ID_BY_KEY leaf (tree 5) when it
+// changes, and the props.bin SPACE_MAP pages of the chain pages it frees.
+//
+//   - Record 1, guarded by "the ID_BY_KEY head of K is still T's delete"
+//     ([VersionGuard]): removes K's ID_BY_KEY entry and, for an inline key,
+//     KEY_BY_ID(X). For a chained key it frees the first batch of chain pages
+//     and either removes KEY_BY_ID(X) (chain exhausted) or replaces its value
+//     by a purge cursor: VAL_CHAIN, 24 B = chainRef u64 of the first unfreed
+//     page, remainingBytes u64, purgeTxID u64 = T.
+//   - Records 2…n, guarded by "KEY_BY_ID(X) is a purge cursor of T": free the
+//     next batch and advance the cursor; the last removes KEY_BY_ID(X).
+//
+// A batch holds at most [userKeyPurgeBatchPages] chain pages and
+// [userKeyPurgeBatchMaps] space-map pages, so a key of any length (up to
+// MaxUserKeyBytes) is freed by records of bounded size.
 //
 // # Guard and idempotency
 //
-// The work is done while KEY_BY_ID(X) exists and holds the key whose tree
-// key, mapped to X, is K. The record removes KEY_BY_ID(X), so a re-run after a
-// crash finds the guard false and changes nothing. KEY_BY_ID(X) holding
-// another key means X was released by node purge and reused after an earlier
-// run: nothing to do. When the ID_BY_KEY head is no longer T's delete — a
-// short key re-mapped to a new id by a later transaction — the entry stays
-// (it is that transaction's) and only KEY_BY_ID(X) goes.
+// Every record changes the state its successor's guard reads, so a re-run —
+// after a crash, a ctx cancellation or a failure between records — continues
+// from the last logged record and changes nothing once the purge is complete.
+// When K's head is not T's delete — revived by a later Intern (same id, user
+// decision 2026-12-11) or deleted again by a later transaction — and
+// KEY_BY_ID(X) is not T's cursor, T's purge changes nothing: KEY_BY_ID(X) and
+// its chain belong to the newer version, and node purge's own [VersionGuard]
+// keeps X allocated. Another transaction's cursor is left to that
+// transaction's purge.
 //
 // The node-delete path writes the key's delete stamp before the node's, and
-// purge walks T's records forward, so KEY_BY_ID(X) is removed before node
-// purge (W13's SlotPurger) releases X: a reused X never meets a stale
-// KEY_BY_ID entry.
+// purge walks T's records forward and completes every batch of R before
+// returning, so KEY_BY_ID(X) is removed before node purge (W13's SlotPurger)
+// releases X: a reused X never meets a stale KEY_BY_ID entry.
 //
 // # Wiring (task 3424 NOTE)
 //
@@ -48,6 +63,16 @@ import (
 // delegates every other record to its configured Next. The engine places it in
 // the chain behind SlotPurger: SlotPurgerConfig.Next = the user-key store
 // (whose Next is the dense/schema purger, when one exists).
+
+// Purge batch bounds (UNMEASURED; task 3424 DECISION 4664).
+const (
+	// userKeyPurgeBatchPages bounds the chain pages one PURGE REMOVE record
+	// frees (16 MiB of key).
+	userKeyPurgeBatchPages = 1024
+	// userKeyPurgeBatchMaps bounds the props.bin SPACE_MAP pages one record
+	// holds, hence its blocks: two leaves plus this many maps.
+	userKeyPurgeBatchMaps = 16
+)
 
 // ukMap is one props.bin SPACE_MAP page of a user-key PURGE REMOVE record:
 // the chain pages it frees.
@@ -67,6 +92,11 @@ const ukPurgeBlockCredits = pagefile.PageSize + 64 + wal.BlockRefBytes
 // stamps of user-key entries (see userkeypurge.go) and hands every record of
 // another target kind to the configured Next (ErrPurgeUnsupported without
 // one). It returns no released id: node purge releases the node id.
+//
+// A chained key is freed by several PURGE REMOVE records. An error after the
+// first of them leaves a purge cursor that the retried call continues from:
+// ctx's error (purge retries the record at its next pass) is safe at every
+// point.
 func (s *UserKeyStore) PurgeRecord(ctx context.Context, tx undo.PurgeTx, rec *undo.Record) (undo.ReleasedID, error) {
 	if rec == nil {
 		return undo.ReleasedID{}, fmt.Errorf("%w: nil undo record", ErrInvalidConfig)
@@ -80,12 +110,16 @@ func (s *UserKeyStore) PurgeRecord(ctx context.Context, tx undo.PurgeTx, rec *un
 	if tx.State != undo.TxCommitted || rec.Flags&undo.FlagPurgeAction == 0 {
 		return undo.ReleasedID{}, nil
 	}
-	if rec.Flags&undo.FlagDelete == 0 || len(rec.Key) == 0 || len(rec.Key) > MaxUserKeyShortBytes || rec.TargetID != 0 {
+	long, err := checkUserTreeKey(rec.Key)
+	if err != nil || rec.Flags&undo.FlagDelete == 0 || rec.TargetID != 0 {
 		return undo.ReleasedID{}, corrupt("user-key purge action on a record that is not a delete stamp")
 	}
 	id, err := decodeUserKeyImage(rec.Image)
 	if err != nil {
 		return undo.ReleasedID{}, err
+	}
+	if long && binary.BigEndian.Uint64(rec.Key[userKeyStripeBytes:]) != id {
+		return undo.ReleasedID{}, corrupt("user-key delete stamp whose D21 key names another node id")
 	}
 	if err := s.Err(); err != nil {
 		return undo.ReleasedID{}, err
@@ -98,55 +132,91 @@ func (s *UserKeyStore) PurgeRecord(ctx context.Context, tx undo.PurgeTx, rec *un
 	sc := s.scratch()
 	defer s.bufs.Put(sc)
 
-	// Guard: KEY_BY_ID(id) still holds the key of rec.Key.
-	enc, found, err := s.keyOf(ctx, id, sc.key[:0], sc)
-	sc.key = enc[:0]
-	if err != nil {
-		return undo.ReleasedID{}, err
+	for step := 0; ; step++ {
+		if err := ctx.Err(); err != nil {
+			return undo.ReleasedID{}, err
+		}
+		done, logged, err := s.purgeStep(ctx, tx, rec, id, long, sc)
+		if err != nil {
+			return undo.ReleasedID{}, err
+		}
+		if step == 0 && !logged {
+			s.purgeSkipped.Add(1)
+		}
+		if done {
+			return undo.ReleasedID{}, nil
+		}
 	}
-	if !found {
-		s.purgeSkipped.Add(1)
-		return undo.ReleasedID{}, nil
-	}
-	tk, _ := userTreeKey(sc.tkey[:0], enc, id)
-	sc.tkey = tk
-	if !bytes.Equal(tk, rec.Key) {
-		s.purgeSkipped.Add(1)
-		return undo.ReleasedID{}, nil
-	}
+}
 
-	// The ID_BY_KEY entry goes too while its head is the purged delete.
-	v, _, efound, err := s.byKey.Get(ctx, rec.Key, sc.val[:0])
+// purgeStep logs the next PURGE REMOVE record of the purge of delete stamp
+// rec (node id, key form long), if its guard holds. done reports that nothing
+// is left to do; logged that a record was logged. Every step that is not done
+// frees at least one chain page, so the loop of PurgeRecord ends after at
+// most ChainPages(MaxUserKeyBytes) steps.
+func (s *UserKeyStore) purgeStep(ctx context.Context, tx undo.PurgeTx, rec *undo.Record, id uint64, long bool, sc *ukScratch) (done, logged bool, err error) {
+	kbi, err := s.readKeyByID(ctx, id, sc)
+	if err != nil {
+		return false, false, err
+	}
+	v, flags, efound, err := s.byKey.Get(ctx, rec.Key, sc.val[:0])
 	sc.val = v[:0]
 	if err != nil {
-		return undo.ReleasedID{}, err
+		return false, false, err
 	}
 	delEntry := false
 	if efound {
+		if err := checkEntryForm(flags, long); err != nil {
+			return false, false, err
+		}
 		h, eid, err := decodeUserKeyValue(v)
 		if err != nil {
-			return undo.ReleasedID{}, err
+			return false, false, err
 		}
 		if delEntry, err = VersionGuard(h, tx, rec.Ptr); err != nil {
-			return undo.ReleasedID{}, err
+			return false, false, err
 		}
 		if delEntry && (eid != id || !h.Has(FlagDeleted)) {
-			return undo.ReleasedID{}, corrupt("user-key delete undo record whose head is not that delete stamp")
+			return false, false, corrupt("user-key delete undo record whose head is not that delete stamp")
 		}
 	}
 
-	// The chain pages of a long key, grouped by space-map page.
+	var pos ukChainPos
+	switch {
+	case delEntry:
+		switch kbi.form {
+		case keyByIDInline:
+			tk, _ := userTreeKey(sc.tkey[:0], kbi.inline, id)
+			sc.tkey = tk
+			if !bytes.Equal(tk, rec.Key) {
+				return false, false, corrupt("KEY_BY_ID entry does not hold the key of its ID_BY_KEY delete stamp")
+			}
+		case keyByIDChain:
+			if !long {
+				return false, false, corrupt("short ID_BY_KEY key whose KEY_BY_ID entry is a chain")
+			}
+			pos = chainStart(kbi.ref)
+		default:
+			return false, false, corrupt("ID_BY_KEY delete stamp whose KEY_BY_ID entry is absent or a purge cursor")
+		}
+	case kbi.form == keyByIDCursor && kbi.txid == tx.TxID:
+		if !long {
+			return false, false, corrupt("KEY_BY_ID purge cursor of a short key")
+		}
+		pos = ukChainPos{page: kbi.ref.Page(), remaining: kbi.ref.Total}
+	default:
+		// Revived, deleted again, another transaction's cursor, or done.
+		return true, false, nil
+	}
+
 	sc.pages = sc.pages[:0]
 	sc.maps = sc.maps[:0]
-	if len(sc.ref) == ChainRefBytes {
-		ref, err := DecodeChainRef(sc.ref)
-		if err != nil {
-			return undo.ReleasedID{}, err
-		}
-		if err := s.collectChain(ctx, ref, id, sc); err != nil {
-			return undo.ReleasedID{}, err
+	if pos.remaining > 0 {
+		if err := s.collectBatch(ctx, &pos, id, sc); err != nil {
+			return false, false, err
 		}
 	}
+	last := pos.remaining == 0
 
 	blocks := 1 + len(sc.maps)
 	if delEntry {
@@ -156,7 +226,7 @@ func (s *UserKeyStore) PurgeRecord(ctx context.Context, tx undo.PurgeTx, rec *un
 	credited := true
 	if err := s.env.wal.AcquireCredits(ctx, &sc.credits, n); err != nil {
 		if !errors.Is(err, wal.ErrCreditsTooLarge) {
-			return undo.ReleasedID{}, fmt.Errorf("record: user-key purge record credits: %w", err)
+			return false, false, fmt.Errorf("record: user-key purge record credits: %w", err)
 		}
 		credited = false // appended without credits (§15.1 allows the wait)
 	}
@@ -164,54 +234,81 @@ func (s *UserKeyStore) PurgeRecord(ctx context.Context, tx undo.PurgeTx, rec *un
 
 	k := keyByIDKey(id)
 	outer := ukPurgeOuter{s: s, ctx: ctx, sc: sc, tx: tx, key: rec.Key, delEntry: delEntry, credited: credited}
-	removed, err := s.byID.Delete(ctx, k[:], &outer)
-	switch {
-	case err == nil && !removed:
-		return undo.ReleasedID{}, corrupt("KEY_BY_ID entry vanished under its key stripe")
-	case err != nil && !outer.logged:
-		return undo.ReleasedID{}, err
+	if last {
+		removed, derr := s.byID.Delete(ctx, k[:], &outer)
+		if derr == nil && !removed {
+			return false, false, corrupt("KEY_BY_ID entry vanished under its key stripe")
+		}
+		err = derr
+	} else {
+		ptr, ok := MakePagePtr(pos.page, 0)
+		if !ok || ptr.IsNull() {
+			return false, false, chainCorrupt(pos.page, "chain link outside the PagePtr range")
+		}
+		sc.ref = AppendChainRef(sc.ref[:0], ChainRef{Ptr: ptr, Total: pos.remaining})
+		sc.ref = binary.LittleEndian.AppendUint64(sc.ref, tx.TxID)
+		err = s.byID.Update(ctx, btree.Entry{Key: k[:], Value: sc.ref, Flags: btree.FlagValueChain}, &outer)
+		if errors.Is(err, btree.ErrKeyNotFound) {
+			return false, false, corrupt("KEY_BY_ID entry vanished under its key stripe")
+		}
 	}
-	// The record is logged; a merge error of either tree is reported after.
+	if err != nil && !outer.logged {
+		return false, false, err
+	}
+	// The record is logged; a merge or split error of either tree is
+	// reported after it.
 	s.purged.Add(1)
 	s.chainFreed.Add(uint64(len(sc.pages)))
 	if err != nil {
-		return undo.ReleasedID{}, err
+		return false, true, err
 	}
-	return undo.ReleasedID{}, outer.mergeErr
+	if outer.mergeErr != nil {
+		return false, true, outer.mergeErr
+	}
+	return last, true, nil
 }
 
-// collectChain walks the KEY_BY_ID chain ref of node id holding no latch,
-// collects its pages ascending in sc.pages and groups them by props.bin
-// space-map page in sc.maps.
-func (s *UserKeyStore) collectChain(ctx context.Context, ref ChainRef, id uint64, sc *ukScratch) error {
-	var werr error
-	err := s.chains.WalkChain(ctx, ref, userKeyChainOwner(id), func(page uint64) bool {
-		if len(sc.pages) == maxUserKeyChainPages {
-			werr = corrupt("KEY_BY_ID chain longer than the longest user key")
-			return false
-		}
-		sc.pages = append(sc.pages, page)
-		return true
-	})
+// collectBatch walks the chain of node id from pos, holding no latch, for at
+// most userKeyPurgeBatchPages pages on at most userKeyPurgeBatchMaps
+// space-map pages; it advances pos past them, collects them ascending in
+// sc.pages and groups them by props.bin space-map page in sc.maps. It
+// collects at least one page.
+func (s *UserKeyStore) collectBatch(ctx context.Context, pos *ukChainPos, id uint64, sc *ukScratch) error {
+	n, err := s.checkChainBound(pos)
 	if err != nil {
 		return err
 	}
-	if werr != nil {
-		return werr
+	pg := sc.page()
+	var mapPages [userKeyPurgeBatchMaps]uint64
+	nm := 0
+	for range min(n, userKeyPurgeBatchPages) {
+		if err := s.checkChainLink(pos); err != nil {
+			return err
+		}
+		_, mp, _, ok := pagefile.SpaceMapLocate(pagefile.FileKindProps, pos.page)
+		if !ok {
+			return chainCorrupt(pos.page, "chain page outside the space-map range")
+		}
+		if !slices.Contains(mapPages[:nm], mp) {
+			if nm == len(mapPages) {
+				break
+			}
+			mapPages[nm] = mp
+			nm++
+		}
+		page, _, err := s.chainStep(ctx, pos, id, pg)
+		if err != nil {
+			return err
+		}
+		sc.pages = append(sc.pages, page)
 	}
 	slices.Sort(sc.pages)
-	for i, pg := range sc.pages {
-		if i > 0 && pg == sc.pages[i-1] {
-			return chainCorrupt(pg, "chain page listed twice")
+	for i, p := range sc.pages {
+		if i > 0 && p == sc.pages[i-1] {
+			return chainCorrupt(p, "chain page listed twice")
 		}
-		g, mp, _, ok := pagefile.SpaceMapLocate(pagefile.FileKindProps, pg)
-		if !ok {
-			return chainCorrupt(pg, "chain page outside the space-map range")
-		}
+		g, mp, _, _ := pagefile.SpaceMapLocate(pagefile.FileKindProps, p)
 		if len(sc.maps) == 0 || sc.maps[len(sc.maps)-1].page != mp {
-			if len(sc.maps) == wal.MaxBlocks-2 {
-				return fmt.Errorf("%w: KEY_BY_ID chain spans more space-map pages than one record holds", ErrPurgeTooLarge)
-			}
 			sc.maps = append(sc.maps, ukMap{page: mp, group: g, first: i, frame: pagecache.UnmappedFrame})
 		}
 		sc.maps[len(sc.maps)-1].n++
@@ -225,7 +322,7 @@ func (s *UserKeyStore) collectChain(ctx context.Context, ref ChainRef, id uint64
 // logger completes and logs the record.
 type ukPurgeOuter struct {
 	s        *UserKeyStore
-	ctx      context.Context //nolint:containedctx // scoped to one PurgeRecord call
+	ctx      context.Context //nolint:containedctx // scoped to one purge step
 	sc       *ukScratch
 	key      []byte
 	mergeErr error
