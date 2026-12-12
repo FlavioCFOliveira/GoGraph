@@ -505,8 +505,20 @@ func (c *Paged) loop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case reply := <-c.triggerCh:
+			// select picks at random among ready cases: once ctx is
+			// cancelled (Stop, Close), a trigger or a tick that is also
+			// ready must not start a checkpoint — it would raise the FPI
+			// horizon and fail, or complete after Stop returned to its
+			// caller's knowledge. The deferred drain answers the request.
+			if ctx.Err() != nil {
+				reply <- ErrCheckpointerStopped
+				return
+			}
 			reply <- c.RunOnce(ctx)
 		case <-ticker.C():
+			if ctx.Err() != nil {
+				return
+			}
 			if c.due() {
 				// A background checkpoint: the only one paced (DECISION
 				// 553). The error is recorded in Stats (LastError,
