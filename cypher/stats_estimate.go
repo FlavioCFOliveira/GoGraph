@@ -463,6 +463,12 @@ func statsEqualityEstimateInner(src statsSource, label, prop string, literal exp
 			// RENDERED and what makes [planStaysDefault] hold the default plan.
 			return estimate{rows: float64(cnt), source: estFallback}, statsFallbackStale
 		}
+		if st.Sampled() {
+			// A bundle built from a page sample (the paged engine's refresh, sprint
+			// 382 task 3443 FINDING 4781) holds an MCV count scaled from the sample:
+			// an estimate with no certified error bound, never an exact count.
+			return estimate{rows: float64(cnt), source: estHeuristic}, statsFallbackNone
+		}
 		return estimate{rows: float64(cnt), source: estExact}, statsFallbackNone
 	}
 	// 1/NDV heuristic. Round D̂ to an integer ≥ 1 and guard 1/D̂ (design §5.3).

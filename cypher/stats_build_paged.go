@@ -65,19 +65,8 @@ func (statsValueConverter) FromProperty(pv lpg.PropertyValue) expr.Value {
 	return lpgPropToExpr(pv)
 }
 
-// statsSetWriter persists a refreshed statistics set to the STATS tree of the
-// paged store. ReplaceStats replaces the persisted set with set as one unit;
-// its crash-atomicity and the life cycle of the replaced bundles' overflow
-// chains are fixed by the STATS write protocol of the storage format (task
-// 3443 FINDING 4763 raises that protocol; docs/storage-format-v1.md §12.8).
-//
-// Implementations must be safe for concurrent use.
-type statsSetWriter interface {
-	ReplaceStats(ctx context.Context, set map[stats.Key]*stats.Stats[expr.Value]) error
-}
-
 // pagedStatsSource is the paged store a statistics refresh reads and writes.
-// Kernel, NodeIDs, Store and Writer are required.
+// Kernel, NodeIDs and Store are required.
 //
 // A pagedStatsSource is a plain value; it is not safe for concurrent mutation,
 // and the objects it names are safe for concurrent use.
@@ -87,10 +76,9 @@ type pagedStatsSource struct {
 	// NodeIDs is the node id allocator; its high-water bounds the node pages
 	// the sample is drawn from.
 	NodeIDs *pagefile.IDAllocator
-	// Store is the durable statistics set the refresh publishes through.
+	// Store persists the refreshed set (one generation swap of the STATS
+	// tree, sprint DECISION 545) and then publishes it.
 	Store *stats.Store[expr.Value]
-	// Writer persists the refreshed set before it is published.
-	Writer statsSetWriter
 	// MaxPages bounds the node record pages one refresh reads; 0 means
 	// pagedStatsDefaultMaxPages.
 	MaxPages int
@@ -108,14 +96,20 @@ type pagedStatsReport struct {
 	// which the refresh does not read.
 	OutOfLineSkipped uint64
 	// Scaled reports whether the store was sampled (PagesRead < TotalPages),
-	// so MCV counts and histogram depths are estimates scaled to N0.
+	// so MCV counts and histogram depths are estimates scaled to N0; every
+	// bundle of such a refresh is marked stats.Stats.Sampled (bundleFlags
+	// SAMPLED, §12.8).
 	Scaled bool
 }
 
 // refreshStatisticsPaged rebuilds the planner statistics of the paged store at
-// snapshot s, persists them through src.Writer and publishes them into c
-// through src.Store, in that order: a failed or cancelled refresh persists
-// and publishes nothing, and the statistics already published stay.
+// snapshot s, then persists them and publishes them into c through
+// src.Store.ReplaceStats, in that order: a failed or cancelled refresh
+// persists and publishes nothing, and the statistics already persisted and
+// published stay. Persisting is one generation swap (all-or-nothing on disk,
+// record.StatsStore.Replace); an error wrapping record.ErrStatsCleanup means
+// the new set was persisted and published and only the retirement of the
+// replaced generation is pending.
 //
 // # Page-read bound
 //
@@ -142,9 +136,11 @@ type pagedStatsReport struct {
 // caller's pinned snapshot s, which the caller keeps registered for the
 // duration of the call, so concurrent writers are neither blocked nor seen.
 // It honours ctx between pages and returns ctx.Err() without persisting or
-// publishing. Concurrent refreshes are safe; the last to publish wins.
+// publishing. Concurrent refreshes are safe: their persist-and-publish steps
+// serialise in src.Store, so the set published last is the set persisted
+// last.
 func refreshStatisticsPaged(ctx context.Context, src *pagedStatsSource, s mvcc.Snapshot, c *statsCollector) (pagedStatsReport, error) {
-	if src == nil || src.Kernel == nil || src.NodeIDs == nil || src.Store == nil || src.Writer == nil || c == nil {
+	if src == nil || src.Kernel == nil || src.NodeIDs == nil || src.Store == nil || c == nil {
 		return pagedStatsReport{}, fmt.Errorf("cypher: paged statistics refresh: incomplete source")
 	}
 	if err := ctx.Err(); err != nil {
@@ -154,10 +150,9 @@ func refreshStatisticsPaged(ctx context.Context, src *pagedStatsSource, s mvcc.S
 	if err != nil {
 		return rep, err
 	}
-	if err := src.Writer.ReplaceStats(ctx, set); err != nil {
-		return rep, fmt.Errorf("cypher: persisting statistics: %w", err)
+	if err := src.Store.ReplaceStats(ctx, c, set); err != nil {
+		return rep, fmt.Errorf("cypher: paged statistics refresh: %w", err)
 	}
-	src.Store.Publish(c, set)
 	return rep, nil
 }
 
@@ -275,7 +270,11 @@ func buildPagedStats(ctx context.Context, src *pagedStatsSource, s mvcc.Snapshot
 				acc.scale(float64(labelN[k.Label]) / float64(r))
 			}
 		}
-		out[k] = acc.finalize(s.StartTS, labelN[k.Label])
+		st := acc.finalize(s.StartTS, labelN[k.Label])
+		if rep.Scaled {
+			st = st.AsSampled()
+		}
+		out[k] = st
 	}
 	return out, rep, nil
 }

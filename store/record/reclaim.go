@@ -40,13 +40,19 @@ import (
 // The free is one redo-only SYS PAGE_FREE record per space-map page (MAP_SET
 // RETIRED → FREE for each page, §6, §14.5).
 //
+// The same gate frees the props.bin overflow-chain pages of a replaced
+// statistics generation (task 3443, sprint DECISION 545; statsgen.go): the
+// statistics store marks them RETIRED in SYS PAGE_RETIRE records and hands
+// them over through [PageReclaimer.Retire] with kind props.bin.
+//
 // # Durable retired list (DECISION 542, closing 3415 FINDING 4474)
 //
 // The record that unlinks a page marks it RETIRED (space-map code 3,
 // [pagefile.SpaceRetired]; store/btree retire.go), so the space maps are the
 // durable retired list and the RAM queue only its working copy. After
-// recovery, [PageReclaimer.Recover] scans the SPACE_MAP pages of the B+tree
-// files (one page per 1 022 MiB of file: well inside the open budget, D29)
+// recovery, [PageReclaimer.Recover] scans the SPACE_MAP pages of the
+// reclaimer's files (one page per 1 022 MiB of file: well inside the open
+// budget, D29)
 // and queues every RETIRED page with stamp 0 — no reader of the crashed
 // process survives — so it is freed by the first pass. A retirement dropped
 // because the queue was full stays RETIRED and is recovered at the next open.
@@ -88,8 +94,8 @@ type PageReclaimerConfig struct {
 	// WAL supplies the credits of each record.
 	WAL *wal.Writer
 	// Allocators are the page allocators of the files whose pages may be
-	// retired: index.bin and dense.bin (the B+tree files). At least one;
-	// one per file kind.
+	// retired: index.bin and dense.bin (the B+tree files) and props.bin
+	// (statistics chains, [StatsStore]). At least one; one per file kind.
 	Allocators []*pagefile.Allocator
 	// Horizon and Clock give the reuse gate.
 	Horizon *mvcc.Horizon
@@ -506,8 +512,10 @@ func (r *PageReclaimer) freeGroup(ctx context.Context, k pagefile.FileKind, mapP
 // Recover queues every page the space maps of the reclaimer's files mark
 // RETIRED (DECISION 542): the retirements a crash left unfreed. The engine
 // calls it once after recovery, after btree.Directory.ResumeReleases (so no
-// page of a tree still named by a RELEASING entry is queued) and before
-// [PageReclaimer.Start]. It reads each SPACE_MAP page within the files'
+// page of a tree still named by a RELEASING entry is queued) and
+// [StatsStore.Recover] (whose Retire calls queue the RETIRED chain pages it
+// finds; Recover skips pages already queued, while Retire does not, so the
+// reverse order would queue them twice), and before [PageReclaimer.Start]. It reads each SPACE_MAP page within the files'
 // extents as a consistent image, holding no latch, and queues each RETIRED
 // page not already queued, with stamp 0 (no reader of the crashed process
 // survives), up to the queue bound; pages beyond it stay RETIRED for the next

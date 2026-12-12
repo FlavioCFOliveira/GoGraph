@@ -4,7 +4,7 @@ rmp task 3394 (catalogue need N11), sprint 382, target R1. Status: **DRAFT — a
 
 This document is normative for every Phase 1 encoder and decoder of the paged engine: page cache arena (3395), page header codec (3398), data files (3408), page allocator (3409), WAL payload v5 (3410), FPI (3412), commit-status table (3413), undo pages (3414), B+tree (3415), records (3416–3424), indexes (3437–3442), checkpoint (3446) and recovery (3447). Decisions are recorded on task 3394 as comments 4270–4337; each section cites the comment that fixed it as `[c<id>]`.
 
-**Amendments.** Sprint 382 DECISION 542 (user, 2026-12-11; tasks 3423, 3436), DECISION 543 (user, 2026-12-11; tasks 3417, 3418, 3422) and DECISION 544 (user, 2026-12-11; task 3424) amend this format; each amended item cites `[D542]`, `[D543]` or `[D544]` and its task. Two wording corrections are folded in: §15.1 undo-tail reservation (task 3414, DECISION 4464) and §14.7 WRITE credits (task 3420, FINDING 4514).
+**Amendments.** Sprint 382 DECISION 542 (user, 2026-12-11; tasks 3423, 3436), DECISION 543 (user, 2026-12-11; tasks 3417, 3418, 3422), DECISION 544 (user, 2026-12-11; task 3424) and DECISION 545 (user, 2026-12-12; task 3443) amend this format; each amended item cites `[D542]`, `[D543]`, `[D544]` or `[D545]` and its task. Two wording corrections are folded in: §15.1 undo-tail reservation (task 3414, DECISION 4464) and §14.7 WRITE credits (task 3420, FINDING 4514).
 
 Out of scope: Go code; final documentation (task "Finalise storage format v1"); the WAL control file and frame header, which are reused unchanged from `store/wal/FORMAT.md` except where §3 and §14 say otherwise.
 
@@ -270,7 +270,9 @@ Common header with `pageType = 2`. Bytes 32–63 reserved (0). Bytes `[64, 576)`
 | index.bin | 2 | property-key token id high-water |
 | index.bin | 3 | schema id high-water |
 | index.bin | 4 | user tree id high-water (first user tree id = 16) |
-| undo.bin, props.bin | — | no slot used in v1 |
+| index.bin | 5 | `statsGeneration`: the current statistics generation (§12.8); 0 = no set persisted [D545, 3443] |
+| props.bin | 0 | `statsPendingChain`: head page of the statistics chain being written (§12.8); 0 = none [D545, 3443] |
+| undo.bin | — | no slot used in v1 |
 
 ### 5.3 Fixed page positions
 
@@ -294,11 +296,11 @@ A writing transaction's undo stream takes fresh ids in extents of `IdExtentPages
 
 * Files props.bin, dense.bin, index.bin, undo.bin. Group g covers pages `[g·G, (g+1)·G)`, `G = 65 408`. Its SPACE_MAP page is page 2 when g = 0, page `g·G` when g ≥ 1.
 * Page layout: common header (`owner` = g), then 2 bits per page of the group starting at byte 32: page `g·G + i` uses bits `2·(i mod 4)` of byte `32 + i/4`.
-* Codes: `0` FREE, `1` ALLOCATED, `2` OPEN (a DYNAMIC page with ≥ 1/4 free units, accepting new runs), `3` RETIRED [D542, 3436]: a B+tree page (dense.bin, index.bin) unlinked from its tree and not yet free. The allocator takes FREE pages only, so a RETIRED page is never handed out.
+* Codes: `0` FREE, `1` ALLOCATED, `2` OPEN (a DYNAMIC page with ≥ 1/4 free units, accepting new runs), `3` RETIRED [D542, 3436]: a B+tree page (dense.bin, index.bin) unlinked from its tree, or a chain page (props.bin) of a retired statistics generation (§12.8) [D545, 3443], and not yet free. The allocator takes FREE pages only, so a RETIRED page is never handed out.
 * An all-zero map page is valid: every non-reserved page of the group is FREE. Map pages are never explicitly initialised.
 * Allocation: the bit changes in the **same WAL record** as the `INIT` of the page (op `MAP_SET`), so a crash never leaks a page. Per-stream batches (3390 C16) are RAM reservations of FREE pages taken from distinct groups; the map page X latch is held only for the bit change.
 * Free: a page freed by purge or B+tree merge returns to FREE only after purge has passed the commit ts of the transaction that freed it (3436), in a `PURGE` or `SYS` record.
-* Retirement [D542, 3436]: the record that unlinks a B+tree page also sets its field ALLOCATED → RETIRED (§11.5); a `SYS PAGE_FREE` record sets RETIRED → FREE once no reader can hold the page number. The space maps are therefore the durable retired list: after recovery the reclaimer scans the SPACE_MAP pages of dense.bin and index.bin (one per 1 022 MiB of file) and queues every RETIRED page (§15.7).
+* Retirement [D542, 3436]: the record that unlinks a B+tree page also sets its field ALLOCATED → RETIRED (§11.5); a `SYS PAGE_FREE` record sets RETIRED → FREE once no reader can hold the page number. The space maps are therefore the durable retired list: after recovery the reclaimer scans the SPACE_MAP pages of dense.bin, index.bin and props.bin [D545, 3443] (one per 1 022 MiB of file) and queues every RETIRED page (§15.7).
 * Dynamic-page retirement [D542, 3436]: when purge frees the last run of a DYNAMIC page, the same `PURGE REMOVE` record applies `DYN_RETIRE` to the page (§10.1, §14.4) and sets its field OPEN/ALLOCATED → FREE. Under churn every emptied dynamic page returns to FREE.
 * Growth: when allocation needs a page ≥ EOF, the file is extended by `FileGrowthBytes` (8 MiB) with `ftruncate`; reads past EOF are all-zero; the checkpoint `fsync` covers the size change.
 
@@ -473,6 +475,8 @@ A dynamic page is `OPEN` in the space map while ≥ 64 units are free, else `ALL
 
 Chains are copy-on-write: written once by the creating transaction after a `CHAINALLOC` undo record (§13.3), never modified, freed by purge after the version that references them is purged (or by rollback of the creator). Long labels, property blocks, big values, schema text, statistics bundles and long user keys use chains.
 
+System chains are written by redo-only `SYS OVF_WRITE` records (txid 0, one per page, last page first, no `CHAINALLOC`) for data no transaction rolls back: long token names (§12.2, never freed) and statistics bundles [D545, 3443] (owner `1<<61 | generation`; freed by retirement, §12.8). Owner bit 61 is set by no other chain owner (node and relationship ids < 2^56, tokens `kind<<32 | id`, schema `1<<40 | id`, user keys `1<<62 | nodeID`).
+
 ### 10.4 Value encoding VE1 [c4289]
 
 | Kind (u8) | `lpg.PropertyKind` | Value bytes |
@@ -560,7 +564,7 @@ System trees (index.bin):
 | 6 | LABEL_INDEX | FIXED WORDS, key 16, W 24 | §12.5 | bitset u64 |
 | 7 | RELTYPE_INDEX | FIXED WORDS, key 16, W 24 | §12.5 | bitset u64 |
 | 8 | COUNTS | FIXED WORDS, key 24, W 40 | §12.7 | `count u64`, `lastChangeTS u64` |
-| 9 | STATS | SLOTTED BYTES | `labelID u32 BE ‖ propKeyID u32 BE` | bundle §12.8 |
+| 9 | STATS | SLOTTED BYTES | `generation u64 BE ‖ labelID u32 BE ‖ propKeyID u32 BE` [D545, 3443] | bundle §12.8 |
 | 10 | FREE_NODE_IDS | FIXED WORDS, key 8, W 16 | `id >> 6` | free bitset u64 |
 | 11 | FREE_REL_IDS | FIXED WORDS, key 8, W 16 | `id >> 6` | free bitset u64 |
 | 12–15 | reserved | — | — | — |
@@ -657,14 +661,14 @@ Key (3 words):
 Value: `count u64` (value folded so far), `lastChangeTS u64` (largest commit ts folded into it). Deltas travel in COMMIT records (§14.5) and are folded by the checkpoint (§15.3); recovery replays a COMMIT delta into RAM iff its commit ts > the entry's `lastChangeTS` (§15.7). DEGREE counters exist only for dense groups: degree(OUT) = OUT + LOOP, degree(IN) = IN + LOOP, degree(BOTH) = OUT + LOOP + IN (3391 open question) [c4298]. Snapshot exactness: §15.9.
 
 ### 12.8 Statistics bundle v1 [c4299]
-STATS value, inline when it fits `BTreeMaxEntryBytes − 16`, else `VAL_CHAIN`:
+STATS value, inline when it fits `BTreeMaxEntryBytes − 24` (4 048 B: entry header 8 B, key 16 B), else `VAL_CHAIN` [D545, 3443]:
 
 | Off | Width | Type | Field |
 |---|---|---|---|
 | 0 | 1 | u8 | `bundleVersion` = 1 |
 | 1 | 1 | u8 | `hllMode`: 0 none, 1 sparse, 2 dense |
 | 2 | 1 | u8 | `domainCount` |
-| 3 | 1 | — | reserved 0 |
+| 3 | 1 | u8 | `bundleFlags`: bit 0 `SAMPLED` (built from a page sample: MCV counts and histogram depths are estimates scaled to `n0`, never exact counts); rest 0 [D545, 3443 FINDING 4781] |
 | 4 | 4 | u32 | `mcvCount` |
 | 8 | 8 | u64 | `g0` (graph generation at build) |
 | 16 | 8 | i64 | `n0` (exact label count at build) |
@@ -676,7 +680,14 @@ STATS value, inline when it fits `BTreeMaxEntryBytes − 16`, else `VAL_CHAIN`:
 | — | — | — | MCV: `mcvCount × (hash u64, count i64, VE1 value)` |
 | — | — | — | per domain: `domain u8`, `total varint`, `b uvarint`, `bucketCount uvarint`, buckets `(count varint, cum varint, singleton u8, VE1 upper)` |
 
-Written by a redo-only `SYS` record at statistics refresh; never versioned.
+Never versioned. **Generation swap** [D545, 3443] — a statistics set is the entries of one generation; index.bin meta slot 5 `statsGeneration` = G names the current one (0: none):
+
+1. **Write.** A refresh writes every bundle of the new set under generation G + 1 beside G. An inline bundle is one `SYS STATS_PUT` record (the STATS leaf). A chained bundle is a system chain (§10.3) of owner `1<<61 | (G + 1)`: each page's `SYS OVF_WRITE` record holds the page's `INIT`, its SPACE_MAP `MAP_SET` ALLOCATED and the props.bin meta `META_SET` moving `statsPendingChain` from the head written before (0 for the first page written) to the page; then one `SYS STATS_PUT` record holds the STATS leaf insert and the `META_SET` clearing `statsPendingChain`. Every statistics chain page is thereby reachable, at every durable point, from `statsPendingChain` or from a STATS entry.
+2. **Publish.** One `SYS META_SET` record sets `statsGeneration` G → G + 1. Before it is durable a crash leaves G current; after, G + 1.
+3. **Retire.** For each entry of a generation other than the current one: a `SYS PAGE_RETIRE` record per props.bin SPACE_MAP page marks its chain pages ALLOCATED → RETIRED (a page already RETIRED is skipped); a `SYS STATS_PUT` record deletes the entry; the pages go to the reclaimer, which frees them (`SYS PAGE_FREE`, §6) once no reader registered before their retirement remains. A non-zero `statsPendingChain` names an unreferenced partial chain (written last page first, so it links to `nextPage` 0): its pages are retired the same way, then a `SYS META_SET` clears the slot.
+4. **Read.** A reader registers in the horizon, reads `statsGeneration` G, reads the entries in `[G ‖ 0, G + 1 ‖ 0)` and their chains, and re-reads `statsGeneration`; a change means a refresh retired G during the read, and the reader discards what it read and reads again. A reader therefore sees exactly one complete set.
+
+A refresh retires every non-current generation and the pending chain before it writes (step 3), so the leftovers of a failed refresh are freed by the next one; after a crash they are retired at Open (§15.7 step 7a). Refreshes serialise.
 
 ### 12.9 Free ids [c4300]
 Bit `id & 63` of entry `id >> 6` = 1 means the id is free. Purge sets it in the same `PURGE` record that clears the slot; allocation clears it in a redo-only `SYS` record. Allocation scans with a rotating cursor in ascending id order.
@@ -833,7 +844,7 @@ A block carries `IMAGE` iff the page's LSN ≤ the FPI horizon at reservation ti
 | 0x05 | END | T | TXHDR page (`PUT` state ROLLED_BACK) | `txHdrPtr u64` |
 | 0x06 | UNDO_PAGE_INIT | T | new undo page (`INIT`), previous tail (`PUT nextPage`), directory page, space map | `stream u16` |
 | 0x07 | SMO | 0 | every page of the modification + space map + root directory/meta | `treeID u32`, `smoKind u8` (1 split, 2 merge, 3 redistribute, 4 root grow, 5 root shrink, 6 sub-tree create, 7 sub-tree drop) |
-| 0x08 | SYS | 0 or T | per kind | `sysKind u8`: 1 TOKEN_CREATE, 2 META_SET, 3 ID_TAKE, 4 COUNT_FOLD, 5 STATS_PUT, 6 OVF_WRITE (chain pages, `INIT` with payload), 7 PAGE_FREE (RETIRED → FREE), 8 ID_RETURN (never-used ids returned to a free-id tree; free-id leaf blocks; empty body) [D542, 3436], 9 PAGE_RETIRE (SPACE_MAP blocks with `MAP_SET` ALLOCATED → RETIRED; empty body) [D542, 3436] |
+| 0x08 | SYS | 0 or T | per kind | `sysKind u8`: 1 TOKEN_CREATE, 2 META_SET, 3 ID_TAKE, 4 COUNT_FOLD, 5 STATS_PUT (STATS leaf insert or delete; for a chained bundle's insert also the props.bin meta page clearing `statsPendingChain`, §12.8) [D545, 3443], 6 OVF_WRITE (chain pages, `INIT` with payload; for a statistics chain also the props.bin meta page moving `statsPendingChain`, §12.8 [D545, 3443]), 7 PAGE_FREE (RETIRED → FREE), 8 ID_RETURN (never-used ids returned to a free-id tree; free-id leaf blocks; empty body) [D542, 3436], 9 PAGE_RETIRE (SPACE_MAP blocks with `MAP_SET` ALLOCATED → RETIRED, in dense.bin, index.bin, and props.bin for statistics chains [D545, 3443]; empty body) [D542, 3436]. Every statistics record has an empty body |
 | 0x09 | PURGE | purged T | per kind | `purgeKind u8`: 1 REMOVE (slot clear, free-id bit, run/chain free, `DYN_RETIRE` of an emptied dynamic page, stale index entries, dead dense entry, user-key entries and KEY_BY_ID purge cursor (§12.4) [D544, 3424]; guarded by "head still denotes T's version", or — for a version superseded before purge — by the back-link of the superseding undo record, which it cuts, §13.3) [D542], 2 ADVANCE (directory entry + freed undo pages) |
 | 0x0A | CHECKPOINT | 0 | none | §14.6 |
 
@@ -886,7 +897,7 @@ Runtime abort and loser undo share one path: from `undoNxtPtr` (if a CLR exists)
 * An ABORTED entry and its undo are freed only when `Horizon.Oldest > freeTS` or no reader is registered at a check that starts after END (3390 C10).
 * Node and relationship ids, pages and chains freed by T return to their free sets only after purge has passed T's commit ts; freed slots keep `epoch`; reuse increments it (an insert into a free slot must carry `epoch + 1`, nodes and relationships alike).
 * Superseded versions [D542, 3436]: when the head no longer carries the version T's UPDATE R produced, purge walks the undo chain from the head (bounded) to the UPDATE R2 whose `prevHeader.undoPtr` is R, frees what R's before-image references and R2's before-image does not, and cuts R2's back-link in the same `PURGE REMOVE` record (§13.3).
-* Emptied dynamic pages return to FREE (`DYN_RETIRE`, §10.1); retired B+tree pages are freed RETIRED → FREE by `SYS PAGE_FREE` once no reader began before their retirement (§6).
+* Emptied dynamic pages return to FREE (`DYN_RETIRE`, §10.1); retired B+tree pages and the retired chain pages of a statistics generation [D545, 3443] are freed RETIRED → FREE by `SYS PAGE_FREE` once no reader began before their retirement (§6, §12.8).
 * User keys [D544, 3424]: a long key's KEY_BY_ID chain is freed by several `PURGE REMOVE` records whose progress is the KEY_BY_ID purge cursor (§12.4); purge of one delete stamp logs them in order before it moves to the next undo record. A delete superseded by a revival (§12.4) frees nothing, and node purge's head guard keeps the revived id allocated.
 
 ### 15.7 Recovery and Open (open item 1) [c4303]
@@ -897,7 +908,7 @@ Runtime abort and loser undo share one path: from `undoNxtPtr` (if a CLR exists)
 5. Restore the clock (`maxCommitTS`) and `next(s)` per stream (I5).
 6. Count replay: a COMMIT delta enters the RAM delta log iff its commit ts > the entry's `lastChangeTS`.
 7. Insert every loser (ATT survivor) into the commit-status table as **ABORTING**, keeping its stream, and queue its rollback (from `undoNxtPtr`, else `lastUndoPtr`) to the bounded rollback pool.
-7a. [D542, 3436] Complete every RELEASING root-directory entry (§12.1), then scan the SPACE_MAP pages of dense.bin and index.bin and queue every RETIRED page for freeing (no reader of the crashed process survives). Both read only metadata pages (5 directory pages, one map page per 1 022 MiB), which keeps D29.
+7a. [D542, 3436] Complete every RELEASING root-directory entry (§12.1); then [D545, 3443] retire every statistics generation other than `statsGeneration` and the `statsPendingChain` chain (§12.8 step 3; the pages they name are intact because nothing is freed before this step); then scan the SPACE_MAP pages of dense.bin, index.bin and props.bin and queue every RETIRED page not already queued for freeing (no reader of the crashed process survives). The first and last read only metadata pages (5 directory pages, one map page per 1 022 MiB); the statistics step reads only the entries and chains of an interrupted refresh (none after a completed one, at most one statistics set otherwise), which keeps D29.
 8. Open returns. Losers are rolled back in the background: their stamps resolve ABORTING (invisible to readers, which follow `undoPtr`), and writers wait on their txid. Undo invariant I4 becomes: *every loser is in the commit-status table as ABORTING before Open returns*. Open reads page 0/1 of each file, the pages touched by the WAL tail and the COUNTS entries of replayed deltas, which keeps D29 (< 1 % of pages) independent of loser size.
 
 ### 15.8 Close (3390 C12, C15; 3392 R6)

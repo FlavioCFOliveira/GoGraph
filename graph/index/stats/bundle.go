@@ -20,7 +20,8 @@ import (
 //	0    1      bundleVersion = 1
 //	1    1      hllMode: 0 none, 1 sparse, 2 dense
 //	2    1      domainCount
-//	3    1      reserved 0
+//	3    1      bundleFlags: bit 0 SAMPLED (built from a page sample, so
+//	            MCV counts and histogram depths are scaled estimates); rest 0
 //	4    4      mcvCount u32
 //	8    8      g0 u64
 //	16   8      n0 i64
@@ -49,6 +50,10 @@ const (
 	hllModeNone   = 0
 	hllModeSparse = 1
 	hllModeDense  = 2
+
+	// bundleFlagSampled is bundleFlags bit 0: the bundle was built from a
+	// page sample (task 3443 FINDING 4781).
+	bundleFlagSampled = 1 << 0
 
 	// sparseEntryBytes is one sparse HLL register: index u16, rank u8.
 	sparseEntryBytes = 3
@@ -140,6 +145,9 @@ func appendBundle[T any](dst []byte, s *Stats[T], conv ValueConverter[T]) ([]byt
 	h[0] = BundleVersion
 	h[1] = mode
 	h[2] = byte(len(s.hists))
+	if s.sampled {
+		h[3] = bundleFlagSampled
+	}
 	binary.LittleEndian.PutUint32(h[4:], uint32(len(mcv))) //nolint:gosec // G115: bounded by MaxUint32 above
 	binary.LittleEndian.PutUint64(h[8:], s.g0)
 	binary.LittleEndian.PutUint64(h[16:], uint64(s.n0))        //nolint:gosec // G115: i64 field stored as its two's-complement bits (§12.8)
@@ -243,7 +251,7 @@ func DecodeBundle[T any](src []byte, conv ValueConverter[T]) (*Stats[T], error) 
 	if len(src) < bundleHeaderBytes {
 		return nil, bundleCorrupt("short header")
 	}
-	version, mode, domN, reserved := src[0], src[1], int(src[2]), src[3]
+	version, mode, domN, flags := src[0], src[1], int(src[2]), src[3]
 	mcvN := binary.LittleEndian.Uint32(src[4:])
 	g0 := binary.LittleEndian.Uint64(src[8:])
 	n0 := int64(binary.LittleEndian.Uint64(src[16:])) //nolint:gosec // G115: i64 field read from its bits
@@ -254,8 +262,8 @@ func DecodeBundle[T any](src []byte, conv ValueConverter[T]) (*Stats[T], error) 
 	switch {
 	case version != BundleVersion:
 		return nil, bundleCorrupt("unknown bundle version")
-	case reserved != 0:
-		return nil, bundleCorrupt("reserved byte not zero")
+	case flags&^bundleFlagSampled != 0:
+		return nil, bundleCorrupt("unknown bundle flag")
 	case mode > hllModeDense:
 		return nil, bundleCorrupt("unknown HLL mode")
 	case mode != hllModeSparse && sparseN != 0:
@@ -410,12 +418,13 @@ func DecodeBundle[T any](src []byte, conv ValueConverter[T]) (*Stats[T], error) 
 	}
 
 	s := &Stats[T]{
-		NDV:   ndv,
-		MCV:   &MCVList[T]{entries: entries},
-		hists: hists,
-		g0:    g0,
-		n0:    n0,
-		b:     int(b),
+		NDV:     ndv,
+		MCV:     &MCVList[T]{entries: entries},
+		hists:   hists,
+		g0:      g0,
+		n0:      n0,
+		b:       int(b),
+		sampled: flags&bundleFlagSampled != 0,
 	}
 	s.dirty.Store(dirty)
 	s.deletes.Store(deletes)

@@ -13,9 +13,10 @@ import (
 )
 
 // This file holds the page-cache plumbing shared by the token store
-// (tokens.go) and the schema store (schema.go): opening their system trees of
-// index.bin and reading and changing the id high-water slots of index.bin's
-// meta page (docs/storage-format-v1.md §5.2, §12.1, §14.4).
+// (tokens.go), the schema store (schema.go) and the statistics store
+// (statsgen.go): opening their system trees of index.bin and reading and
+// changing the slots of a data file's meta page (docs/storage-format-v1.md
+// §5.2, §12.1, §14.4).
 
 // sysRecordCredits is the WAL credit a token or schema store takes, holding no
 // latch, before each record it logs (§15.1, 3390 C8). Every such record has at
@@ -67,20 +68,30 @@ func sysOpenTree(ctx context.Context, dir *btree.Directory, id uint32) (*btree.T
 
 // sysMetaCorrupt returns the corruption error of index.bin's meta page.
 func sysMetaCorrupt(reason string) error {
-	return &pagefile.CorruptError{File: pagefile.FileKindIndex, Page: pagefile.MetaPageNo, Reason: reason}
+	return metaCorruptOf(pagefile.FileKindIndex, reason)
+}
+
+// metaCorruptOf returns the corruption error of the meta page of data file k.
+func metaCorruptOf(k pagefile.FileKind, reason string) error {
+	return &pagefile.CorruptError{File: k, Page: pagefile.MetaPageNo, Reason: reason}
 }
 
 // readMetaSlots copies a consistent image of index.bin's meta page and returns
 // the values of slots, in order, into dst. The page must be an initialised
 // meta page (§5.2); anything else is corruption.
 func (e *sysEnv) readMetaSlots(ctx context.Context, slots []int, dst []uint64) error {
+	return e.readMetaSlotsOf(ctx, pagefile.FileKindIndex, slots, dst)
+}
+
+// readMetaSlotsOf is readMetaSlots for the meta page of data file k.
+func (e *sysEnv) readMetaSlotsOf(ctx context.Context, k pagefile.FileKind, slots []int, dst []uint64) error {
 	var words [pagefile.PageSize / 8]uint64
-	if err := e.pager.ReadPage(ctx, pagefile.FileKindIndex, pagefile.MetaPageNo, &words); err != nil {
+	if err := e.pager.ReadPage(ctx, k, pagefile.MetaPageNo, &words); err != nil {
 		return err
 	}
 	h := pagefile.HeaderFromWords([4]uint64{words[0], words[1], words[2], words[3]})
 	if h.Type != pagefile.PageTypeMeta || h.FormatVersion != pagefile.PageFormatVersion {
-		return sysMetaCorrupt("index.bin page 1 is not a meta page")
+		return metaCorruptOf(k, "page 1 is not a meta page")
 	}
 	for i, slot := range slots {
 		w, ok := pagefile.MetaSlotWord(slot)
@@ -117,11 +128,16 @@ type sysMetaEdit struct {
 // change (one META_SET op built in ops). The caller logs the change in its
 // record, then calls [sysMetaEdit.done] with the logging error.
 func (e *sysEnv) setMeta(ctx context.Context, slot int, want, v uint64, ops *wal.OpBuffer) (*sysMetaEdit, pagecache.PageChange, error) {
+	return e.setMetaOf(ctx, pagefile.FileKindIndex, slot, want, v, ops)
+}
+
+// setMetaOf is setMeta for the meta page of data file k.
+func (e *sysEnv) setMetaOf(ctx context.Context, k pagefile.FileKind, slot int, want, v uint64, ops *wal.OpBuffer) (*sysMetaEdit, pagecache.PageChange, error) {
 	w, ok := pagefile.MetaSlotWord(slot)
 	if !ok {
 		return nil, pagecache.PageChange{}, fmt.Errorf("%w: meta slot %d", ErrInvalidConfig, slot)
 	}
-	f, err := e.latchX(ctx, pagefile.FileKindIndex, pagefile.MetaPageNo)
+	f, err := e.latchX(ctx, k, pagefile.MetaPageNo)
 	if err != nil {
 		return nil, pagecache.PageChange{}, err
 	}
@@ -132,12 +148,12 @@ func (e *sysEnv) setMeta(ctx context.Context, slot int, want, v uint64, ops *wal
 	})
 	if h.Type != pagefile.PageTypeMeta {
 		e.frames.ExclusiveRelease(f)
-		return nil, pagecache.PageChange{}, sysMetaCorrupt("index.bin page 1 is not a meta page")
+		return nil, pagecache.PageChange{}, metaCorruptOf(k, "page 1 is not a meta page")
 	}
 	cur := atomic.LoadUint64(&words[w])
 	if cur != want {
 		e.frames.ExclusiveRelease(f)
-		return nil, pagecache.PageChange{}, sysMetaCorrupt("meta high-water slot changed outside its store")
+		return nil, pagecache.PageChange{}, metaCorruptOf(k, "meta slot changed outside its store")
 	}
 	ops.Reset()
 	ops.MetaSet(uint8(slot), v) //nolint:gosec // G115: slot < pagefile.MetaSlots, checked by MetaSlotWord
@@ -165,13 +181,18 @@ func (m *sysMetaEdit) done(logErr error) {
 // txid 0) advancing slot from want to v. It takes the record's WAL credits
 // before it latches the meta page.
 func (e *sysEnv) logMetaSet(ctx context.Context, slot int, want, v uint64) error {
+	return e.logMetaSetOf(ctx, pagefile.FileKindIndex, slot, want, v)
+}
+
+// logMetaSetOf is logMetaSet for the meta page of data file k.
+func (e *sysEnv) logMetaSetOf(ctx context.Context, k pagefile.FileKind, slot int, want, v uint64) error {
 	var cr wal.Credits
 	if err := e.wal.AcquireCredits(ctx, &cr, sysRecordCredits); err != nil {
 		return err
 	}
 	defer e.wal.ReleaseCredits(&cr)
 	var ops wal.OpBuffer
-	me, change, err := e.setMeta(ctx, slot, want, v, &ops)
+	me, change, err := e.setMetaOf(ctx, k, slot, want, v, &ops)
 	if err != nil {
 		return err
 	}
