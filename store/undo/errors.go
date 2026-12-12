@@ -2,6 +2,7 @@ package undo
 
 import (
 	"errors"
+	"fmt"
 	"strconv"
 
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
@@ -88,6 +89,8 @@ var (
 	// ErrFailed is the fail-stop state of the store: an undo page change was
 	// applied in memory but its WAL record could not be appended, or undo
 	// data failed a structural check. Every later call returns an error
-	// wrapping ErrFailed and the original cause.
-	ErrFailed = errors.New("undo: undo store failed; store stopped")
+	// wrapping ErrFailed and the original cause. ErrFailed wraps
+	// pagefile.ErrStoreUnavailable, so every undo fail-stop error satisfies
+	// errors.Is(err, pagefile.ErrStoreUnavailable).
+	ErrFailed = fmt.Errorf("undo: undo store failed; store stopped: %w", pagefile.ErrStoreUnavailable)
 )

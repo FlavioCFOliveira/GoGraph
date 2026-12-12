@@ -92,6 +92,36 @@ func WrapDiskFull(err error) error {
 	return fmt.Errorf("%w: %w", ErrDiskFull, err)
 }
 
+// ErrIOFailure is the I/O-failure class of the data files: a page read, a page
+// write, an fsync, a size query or an extension of a data file failed for a
+// reason other than a full device (that is [ErrDiskFull]). The error wrapping
+// it also wraps the operating-system cause. A failed write or fsync also
+// fail-stops the store, so the error a caller receives then satisfies
+// [ErrStoreUnavailable] as well.
+var ErrIOFailure = errors.New("pagefile: data-file I/O failed")
+
+// wrapIO returns err classified for a data-file operation: wrapped with
+// [ErrDiskFull] when it reports ENOSPC, with [ErrIOFailure] otherwise; nil
+// stays nil and an already classified error is returned unchanged.
+func wrapIO(err error) error {
+	if err == nil || errors.Is(err, ErrDiskFull) || errors.Is(err, ErrIOFailure) {
+		return err
+	}
+	if errors.Is(err, syscall.ENOSPC) {
+		return fmt.Errorf("%w: %w", ErrDiskFull, err)
+	}
+	return fmt.Errorf("%w: %w", ErrIOFailure, err)
+}
+
+// ErrStoreUnavailable is the fail-stop class of docs/storage-format-v1.md §17:
+// the store stopped after a failure it cannot recover from in place (a page
+// that failed verification, a failed data-file write or fsync, a WAL append or
+// force failure, corrupt undo data). Every later operation on the store
+// returns an error satisfying it until the store is closed and reopened, which
+// runs recovery. The layers that fail-stop wrap it in their own fail-stop
+// sentinel (pagecache.ErrFailed, undo.ErrFailed), together with the cause.
+var ErrStoreUnavailable = errors.New("pagefile: store unavailable after a fail-stop")
+
 // ErrStoreExists is returned by [Create] when the store directory already
 // holds committed data files (a pages directory).
 var ErrStoreExists = fmt.Errorf("pagefile: data files already exist: %w", fs.ErrExist)

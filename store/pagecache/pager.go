@@ -63,7 +63,9 @@ const optimisticRetries = 4
 // or the WAL gate reported its sticky failure. Every later call returns an
 // error wrapping ErrFailed and the original cause; the store reports itself
 // unavailable (docs/storage-format-v1.md §17) and is never repaired in place.
-var ErrFailed = errors.New("pagecache: page I/O failed; store stopped")
+// ErrFailed wraps [pagefile.ErrStoreUnavailable], so every Pager fail-stop
+// error satisfies errors.Is(err, pagefile.ErrStoreUnavailable).
+var ErrFailed = fmt.Errorf("pagecache: page I/O failed; store stopped: %w", pagefile.ErrStoreUnavailable)
 
 // PagerConfig configures [NewPager]. The Pager uses, but does not own, the
 // arena, frame table, page table and files: their owner closes them after
@@ -338,9 +340,9 @@ func (p *Pager) touch(f uint32, r *Ring) {
 // Fault honours ctx while it waits for a frame, for an I/O slot, or for a
 // concurrent fault of the same page. It fails with ctx's error, the frame
 // source's error, an error wrapping [ErrPageOutOfRange] for an unregistered
-// file or a page above [MaxPageNo], the read error of the file (the Pager stays
-// healthy), or [ErrFailed] when the page fails verification or the Pager has
-// failed.
+// file or a page above [MaxPageNo], the read error of the file wrapped with
+// [pagefile.ErrIOFailure] (the Pager stays healthy), or [ErrFailed] when the
+// page fails verification or the Pager has failed.
 func (p *Pager) Fault(ctx context.Context, k pagefile.FileKind, page uint64) (uint32, error) {
 	return p.fault(ctx, k, page, nil)
 }
@@ -462,7 +464,7 @@ func (p *Pager) fillSlot(slot, f uint32, file pagefile.File, k pagefile.FileKind
 	}
 	n, err := file.ReadAt(dst, int64(page)*pagefile.PageSize) //nolint:gosec // G115: page <= MaxPageNo (2^48-1), so the offset is below 2^62.
 	if err != nil && !errors.Is(err, io.EOF) {
-		return fmt.Errorf("pagecache: read %s page %d: %w", k, page, err)
+		return fmt.Errorf("pagecache: read %s page %d: %w: %w", k, page, pagefile.ErrIOFailure, err)
 	}
 	p.stats.pagesRead.Add(1)
 	// Bytes past the end of the file read as zero (§1.8); a page cut short by
@@ -619,7 +621,7 @@ func (p *Pager) WriteBack(ctx context.Context, f uint32) error {
 		if wrapped := pagefile.WrapDiskFull(err); errors.Is(wrapped, pagefile.ErrDiskFull) {
 			return fmt.Errorf("pagecache: write %s page %d: %w", k, page, wrapped)
 		}
-		return p.fail(fmt.Errorf("write %s page %d: %w", k, page, err))
+		return p.fail(fmt.Errorf("write %s page %d: %w: %w", k, page, pagefile.ErrIOFailure, err))
 	}
 	p.frames.CleanIfUnchanged(f, v)
 	p.stats.pagesWritten.Add(1)
@@ -675,7 +677,7 @@ func (p *Pager) SyncFile(k pagefile.FileKind) error {
 		return fmt.Errorf("%w: data file %s not registered", ErrPageOutOfRange, k)
 	}
 	if err := p.files[k].Sync(); err != nil {
-		return p.fail(fmt.Errorf("fsync %s: %w", k, err))
+		return p.fail(fmt.Errorf("fsync %s: %w: %w", k, pagefile.ErrIOFailure, err))
 	}
 	return nil
 }

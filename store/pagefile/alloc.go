@@ -141,7 +141,7 @@ func NewAllocator(cfg AllocatorConfig) (*Allocator, error) {
 	}
 	fi, err := cfg.File.Stat()
 	if err != nil {
-		return nil, fmt.Errorf("pagefile: allocator %s: stat: %w", cfg.Kind, err)
+		return nil, fmt.Errorf("pagefile: allocator %s: stat: %w", cfg.Kind, wrapIO(err))
 	}
 	a := &Allocator{
 		kind:    cfg.Kind,
@@ -188,9 +188,10 @@ func (a *Allocator) Extent() uint64 { return a.extent.Load() }
 //
 // Alloc waits, honouring ctx, while [AllocatorConfig.MaxPending] allocations
 // are in flight. It fails with an error wrapping [ErrDiskFull] when the file
-// cannot grow (ENOSPC) or the 48-bit page range is exhausted, with a
-// *[CorruptError] for a malformed space-map image, and with the reader's
-// error.
+// cannot grow (ENOSPC) or the 48-bit page range is exhausted, with an error
+// wrapping [ErrIOFailure] when the file's size cannot be read or extended for
+// another reason, with a *[CorruptError] for a malformed space-map image, and
+// with the reader's error.
 func (a *Allocator) Alloc(ctx context.Context, hint uint32, apply func(Allocation) error) (uint64, error) {
 	select {
 	case a.pending <- struct{}{}:
@@ -388,7 +389,7 @@ func (a *Allocator) grow(page uint64) error {
 	}
 	fi, err := a.file.Stat()
 	if err != nil {
-		return fmt.Errorf("pagefile: allocator %s: stat: %w", a.kind, err)
+		return fmt.Errorf("pagefile: allocator %s: stat: %w", a.kind, wrapIO(err))
 	}
 	const chunk = FileGrowthBytes / PageSize
 	target := min((page/chunk+1)*chunk, maxPageNo+1)
@@ -397,7 +398,7 @@ func (a *Allocator) grow(page uint64) error {
 		return nil
 	}
 	if err := a.file.Truncate(int64(target) * PageSize); err != nil {
-		return fmt.Errorf("pagefile: allocator %s: extend to %d pages: %w", a.kind, target, WrapDiskFull(err))
+		return fmt.Errorf("pagefile: allocator %s: extend to %d pages: %w", a.kind, target, wrapIO(err))
 	}
 	a.extent.Store(target)
 	return nil

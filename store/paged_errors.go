@@ -1,0 +1,57 @@
+package store
+
+import (
+	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
+	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
+)
+
+// The error classes of the paged engine (sprint 382, docs/storage-format-v1.md
+// §17). Each is declared once, in the package that raises it, and re-exported
+// here; lower layers wrap it with %w, so match it with errors.Is. The
+// classification and the Neo4j status each maps to are those of task 3393
+// DECISION 4183.
+//
+// A fail-stop error wraps both [ErrStoreUnavailable] and its cause (for
+// example [ErrCorruption] or [ErrIOFailure]); a caller that classifies errors
+// tests [ErrStoreUnavailable] first, because the store refuses every later
+// operation until it is reopened.
+//
+// The reused classes keep their own sentinels: memtrack.ErrPoolExhausted
+// (transient: engine-wide memory pool), memtrack.ErrStatementExceeded (client
+// error: per-statement limit), [github.com/FlavioCFOliveira/GoGraph/graph/mvcc.ErrSnapshotTooOld]
+// (transient: revoked snapshot) and
+// [github.com/FlavioCFOliveira/GoGraph/graph/mvcc.ErrSerializationConflict]
+// (transient: write-write conflict).
+var (
+	// ErrCacheExhausted reports that a page fault found no frame to use after
+	// bounded eviction laps: every frame was pinned, latched or dirty. It is
+	// transient (Neo.TransientError.Request.ResourceExhaustion); a retry may
+	// succeed once other operations release their frames. It is
+	// [pagecache.ErrCacheExhausted].
+	ErrCacheExhausted = pagecache.ErrCacheExhausted
+
+	// ErrIOFailure reports a data-file read, write, fsync, size query or
+	// extension that failed for a reason other than a full device. It is a
+	// database error (Neo.DatabaseError.General.UnknownError). It is
+	// [pagefile.ErrIOFailure].
+	ErrIOFailure = pagefile.ErrIOFailure
+
+	// ErrCorruption reports a page or record that failed its checksum, a
+	// structural check or a decoder bound. It is a database error
+	// (Neo.DatabaseError.General.UnknownError) and fail-stops the store. It is
+	// [pagefile.ErrCorrupt].
+	ErrCorruption = pagefile.ErrCorrupt
+
+	// ErrDiskFull reports that a data file could not be extended or written
+	// because the device is full, or reached its largest page number. It is
+	// transient (Neo.TransientError.Request.ResourceExhaustion): nothing
+	// acknowledged was lost. A full device under the WAL is not this class:
+	// the WAL fails stop on it. It is [pagefile.ErrDiskFull].
+	ErrDiskFull = pagefile.ErrDiskFull
+
+	// ErrStoreUnavailable reports a store stopped by a fail-stop; every later
+	// operation returns it until the store is closed and reopened. It is
+	// transient (Neo.TransientError.General.DatabaseUnavailable). It is
+	// [pagefile.ErrStoreUnavailable].
+	ErrStoreUnavailable = pagefile.ErrStoreUnavailable
+)
