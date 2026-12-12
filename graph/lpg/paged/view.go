@@ -24,6 +24,12 @@ const scanCheckEvery = 1024
 // seam (PagedKernel, PagedSnapshot, PagedTokens, PagedCountDeltas,
 // PagedReadFailed) and implements graph.View.
 //
+// A reader's view opened by [Graph.BeginRead] is ONE per snapshot: every
+// [Graph.PagedView] of that snapshot returns it, so a read failure recorded
+// through any of them (one statement's operators, another statement of the
+// same read transaction) is seen by all, and every one detects the
+// snapshot's revocation.
+//
 // A ReadView is safe for concurrent use by any number of goroutines (a
 // statement's morsel workers share one), except Close, which must not run
 // concurrently with any other method.
@@ -31,9 +37,12 @@ type ReadView[N comparable, W any] struct {
 	g    *Graph[N, W]
 	tx   *Tx[N, W]
 	snap mvcc.Snapshot
-	// slot is the horizon slot the view owns (graph.View), released by
-	// Close; -1 when the snapshot's owner releases it.
+	// slot is the horizon slot of the view's reader, checked for revocation;
+	// -1 when the view has none (a transaction's view, an unregistered
+	// view). owns reports that Close releases it (graph.View); a snapshot's
+	// shared view leaves it to [Graph.EndRead].
 	slot   int
+	owns   bool
 	err    atomic.Pointer[error]
 	closed atomic.Bool
 }
@@ -53,7 +62,7 @@ func (v *ReadView[N, W]) PagedSnapshot() mvcc.Snapshot {
 	if v.tx != nil {
 		return v.tx.statementSnapshot()
 	}
-	if v.slot >= 0 && v.g.c.Horizon.Revoked(v.slot) {
+	if v.slot >= 0 && !v.closed.Load() && v.g.c.Horizon.Revoked(v.slot) {
 		v.PagedReadFailed(mvcc.ErrSnapshotTooOld)
 	}
 	return v.snap
@@ -105,12 +114,27 @@ func (v *ReadView[N, W]) Snapshot() mvcc.Snapshot {
 // MarkRevocable makes a reader's view revocable: when live undo exceeds the
 // retention budget, purge may revoke it, and its reads then fail with
 // mvcc.ErrSnapshotTooOld instead of holding the undo back. It must be called
-// before the view is shared; it does nothing on a transaction's view or a
-// view whose snapshot it does not own.
+// by the snapshot's owner before the view is shared; it does nothing on a
+// transaction's view or a view with no horizon slot.
 func (v *ReadView[N, W]) MarkRevocable() {
 	if v.tx == nil && v.slot >= 0 {
 		v.g.c.Horizon.MarkRevocable(v.slot)
 	}
+}
+
+// checkRevoked returns mvcc.ErrSnapshotTooOld, also recorded as the view's
+// read failure, when the view's revocable reader has been revoked, and nil
+// otherwise. A nil result proves every read made through the view before
+// the call was exact. One atomic load.
+func (v *ReadView[N, W]) checkRevoked() error {
+	if v.tx != nil || v.slot < 0 || v.closed.Load() {
+		return nil
+	}
+	if err := v.g.c.Retention.Check(v.slot); err != nil {
+		v.PagedReadFailed(err)
+		return err
+	}
+	return nil
 }
 
 // check returns the error a read through the view starts with: ctx's, the
@@ -122,21 +146,17 @@ func (v *ReadView[N, W]) check(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if v.tx == nil && v.slot >= 0 {
-		if err := v.g.c.Retention.Check(v.slot); err != nil {
-			return err
-		}
-	}
-	return nil
+	return v.checkRevoked()
 }
 
 // Close implements graph.View: it releases the snapshot the view owns. It is
-// idempotent.
+// idempotent. On a snapshot's shared view it only refuses further reads;
+// [Graph.EndRead] releases the snapshot.
 func (v *ReadView[N, W]) Close() {
 	if !v.closed.CompareAndSwap(false, true) {
 		return
 	}
-	if v.slot >= 0 {
+	if v.owns && v.slot >= 0 {
 		v.g.unpin(v.slot)
 	}
 }

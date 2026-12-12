@@ -229,11 +229,19 @@ func (g *Graph[N, W]) BeginReadRevocable() *Snapshot {
 //
 // A nil snapshot is a no-op, and so is one that found no horizon slot: such a
 // reader suspends reclamation altogether and cannot be revoked individually.
+// On a graph with a storage backend it routes to the backend's revocation
+// ([BackendRevocation]); a backend without that capability never revokes.
 func (g *Graph[N, W]) MarkRevocable(s *Snapshot) {
 	if s == nil {
 		return
 	}
 	s.revocable = true
+	if g.backend != nil {
+		if br, ok := g.backend.(BackendRevocation); ok {
+			br.MarkRevocable(s)
+		}
+		return
+	}
 	g.horizon.MarkRevocable(s.slot)
 }
 
@@ -242,9 +250,21 @@ func (g *Graph[N, W]) MarkRevocable(s *Snapshot) {
 // through s BEFORE the call was exact. A snapshot that is not revocable, or nil,
 // always yields nil.
 //
+// On a graph with a storage backend it routes to the backend's revocation
+// ([BackendRevocation]).
+//
 // One atomic load. Safe for concurrent use.
 func (g *Graph[N, W]) CheckSnapshot(s *Snapshot) error {
-	if s == nil || !s.revocable || !g.horizon.Revoked(s.slot) {
+	if s == nil || !s.revocable {
+		return nil
+	}
+	if g.backend != nil {
+		if br, ok := g.backend.(BackendRevocation); ok {
+			return br.CheckSnapshot(s)
+		}
+		return nil
+	}
+	if !g.horizon.Revoked(s.slot) {
 		return nil
 	}
 	return ErrSnapshotTooOld

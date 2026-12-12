@@ -75,10 +75,6 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
 
-// pagedStatsAccount is the name of the memory account the loaded statistics of
-// a store-backed engine are charged to (stats.StoreConfig.Account).
-const pagedStatsAccount = "planner-statistics"
-
 // Index kinds as the paged schema stores them (record.SchemaDef.SubKind,
 // storage format §12.3), numbered as [IndexKind].
 const (
@@ -103,7 +99,10 @@ func (e *Engine) initPaged(pg *paged.Graph[string, float64]) {
 	e.pagedDDL = make(chan struct{}, 1)
 	c := pg.Components()
 	if c.Stats != nil && c.Budget != nil {
-		acct, err := c.Budget.Account(pagedStatsAccount)
+		// One account per store, shared by every engine over it
+		// (paged.Graph.PlannerStatsAccount): a per-engine account would
+		// collide on its name, and account names form a closed set.
+		acct, err := pg.PlannerStatsAccount()
 		if err == nil {
 			e.pagedStats, err = stats.NewStore(stats.StoreConfig[expr.Value]{
 				Persisted: c.Stats,
@@ -117,8 +116,11 @@ func (e *Engine) initPaged(pg *paged.Graph[string, float64]) {
 		}
 	}
 	// The engine is not published yet: the catalogue is loaded without the
-	// schema gate. Construction has no caller context.
+	// schema gate. Construction has no caller context. The generation is
+	// read BEFORE the schema, so a definition committed during the load is
+	// caught by the first statement's resync (syncPagedSchema).
 	ctx := context.Background()
+	e.pagedSchemaSeen.Store(pg.SchemaGeneration())
 	for def, err := range c.Schema.All(ctx) {
 		if err != nil {
 			slog.Default().Warn("cypher: reading the paged schema failed; the planner catalogue is incomplete",
@@ -261,6 +263,13 @@ func pagedKindOfExec(k exec.ConstraintKind) pagedindex.ConstraintKind {
 func (e *Engine) registerPagedIndexCatalogue(p *ir.CreateIndex) error {
 	idxMgr := e.g.IndexManager()
 	if _, err := idxMgr.GetIndex(p.Name); err == nil {
+		// The graph's index manager is shared by every engine over the
+		// graph: another engine registered the descriptor. Record the
+		// definition in this engine's registry, which is its own.
+		if _, recorded := e.indexDefReg.get(p.Name); !recorded {
+			e.recordPagedIndexDef(p)
+			e.ClearPlanCache()
+		}
 		return nil
 	}
 	view := e.g.ReadAt(nil)
@@ -269,7 +278,7 @@ func (e *Engine) registerPagedIndexCatalogue(p *ir.CreateIndex) error {
 		if err := idxMgr.CreateIndex(p.Name, newRelIndex(e.g, kind, p.Label, p.Property)); err != nil {
 			return fmt.Errorf("exec: CreateIndex %q: %w", p.Name, err)
 		}
-		e.recordRelIndexDef(p.Name, kind, p.Label, p.Property)
+		e.recordPagedIndexDef(p)
 		e.ClearPlanCache()
 		return nil
 	}
@@ -297,19 +306,29 @@ func (e *Engine) registerPagedIndexCatalogue(p *ir.CreateIndex) error {
 	if err := idxMgr.CreateIndex(p.Name, sub); err != nil {
 		return fmt.Errorf("exec: CreateIndex %q: %w", p.Name, err)
 	}
-	switch p.Type {
-	case ir.IndexTypeBSI:
-		e.recordBSIIndexDef(p.Name, p.Label, p.Property)
-	default:
+	if p.Type != ir.IndexTypeBSI {
 		// The numeric companion the numeric seeks look up (#1652, #2226);
 		// shared by every index on the pair, so ErrIndexExists is absorbed.
 		if num, err := newBoundNodeBTreeIndexNumeric(view, p.Label, p.Property); err == nil {
 			_ = idxMgr.CreateIndex(numericBTreeName(p.Label, p.Property), num) // shared companion: ErrIndexExists absorbed
 		}
-		e.recordIndexDef(p.Name, p.Type == ir.IndexTypeHash, p.Label, p.Property)
 	}
+	e.recordPagedIndexDef(p)
 	e.ClearPlanCache()
 	return nil
+}
+
+// recordPagedIndexDef records the definition of the index p describes in this
+// engine's index-definition registry.
+func (e *Engine) recordPagedIndexDef(p *ir.CreateIndex) {
+	switch {
+	case p.Entity == ir.EntityRelationship:
+		e.recordRelIndexDef(p.Name, relKindOfIR(p.Type), p.Label, p.Property)
+	case p.Type == ir.IndexTypeBSI:
+		e.recordBSIIndexDef(p.Name, p.Label, p.Property)
+	default:
+		e.recordIndexDef(p.Name, p.Type == ir.IndexTypeHash, p.Label, p.Property)
+	}
 }
 
 // unregisterPagedIndexCatalogue removes the catalogue entry of index name, with
@@ -318,7 +337,14 @@ func (e *Engine) registerPagedIndexCatalogue(p *ir.CreateIndex) error {
 func (e *Engine) unregisterPagedIndexCatalogue(name string) bool {
 	idxMgr := e.g.IndexManager()
 	if _, err := idxMgr.GetIndex(name); err != nil {
-		return false
+		// Another engine over the graph dropped the shared descriptor: only
+		// this engine's own definition remains to forget.
+		if _, recorded := e.indexDefReg.get(name); !recorded {
+			return false
+		}
+		e.forgetIndexDef(name)
+		e.ClearPlanCache()
+		return true
 	}
 	lbl, prop, hadCoverage := indexCoverage(idxMgr, name)
 	_ = idxMgr.DropIndex(name) // present: checked above, under the DDL serialiser
@@ -336,6 +362,20 @@ func (e *Engine) unregisterPagedIndexCatalogue(name string) bool {
 // write path passes no registry.
 func (e *Engine) registerPagedConstraintCatalogue(name, label, prop string, kind exec.ConstraintKind, ptype string) error {
 	defer e.syncConstraintCount()
+	if kind == exec.ConstraintUnique {
+		backing := exec.UniqueIndexName(label, prop)
+		if _, err := e.g.IndexManager().GetIndex(backing); err == nil {
+			// The backing descriptor is in the graph's shared index manager
+			// (another engine over the graph registered it): register this
+			// engine's own constraint entry only.
+			if !e.constraintReg.HasUnique(label, prop) {
+				e.constraintReg.RegisterUnique(label, prop, backing)
+				e.constraintReg.SetConstraintName(true, label, prop, name)
+				e.ClearPlanCache()
+			}
+			return nil
+		}
+	}
 	op := exec.NewCreateConstraintOp(name, label, prop, kind, true, e.g.IndexManager(), e.constraintReg, e.ClearPlanCache).
 		WithPropertyType(ptype)
 	if kind == exec.ConstraintUnique {

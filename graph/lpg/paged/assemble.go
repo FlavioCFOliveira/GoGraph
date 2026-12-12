@@ -133,6 +133,11 @@ type Components struct {
 	router *record.RollbackRouter
 	// tempDir is the in-memory mode's directory, deleted by Close.
 	tempDir string
+	// populating lists the ids of the definitions [Components.Start] loaded
+	// POPULATING — an index build or a constraint validation a crash
+	// interrupted — in schema order, for [New] to resume (task 3458). Set
+	// once by Start, read once by New.
+	populating []populatingDef
 	// life is the lifetime context of the background goroutines; stop
 	// cancels it at Close.
 	life context.Context //nolint:containedctx // the goroutines' lifetime, cancelled by Close
@@ -894,6 +899,9 @@ func (c *Components) loadSchema(ctx context.Context) error {
 		case record.SchemaFailed:
 			continue
 		case record.SchemaPopulating:
+			if def.Kind == record.SchemaConstraint || (def.Kind == record.SchemaIndex && needsTree(&def)) {
+				c.populating = append(c.populating, populatingDef{id: def.ID, constraint: def.Kind == record.SchemaConstraint})
+			}
 			if !needsTree(&def) {
 				continue
 			}

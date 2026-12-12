@@ -203,6 +203,11 @@ func (t *Tx[N, W]) applySchema(ctx context.Context, ts uint64) error {
 			}
 		}
 	}
+	if len(t.schema) > 0 {
+		// After the registries: an engine that observes the new generation
+		// reads the committed definitions this transaction changed.
+		t.g.schemaGen.Add(1)
+	}
 	t.schema = t.schema[:0]
 	return errors.Join(errs...)
 }

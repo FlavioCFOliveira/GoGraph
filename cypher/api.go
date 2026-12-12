@@ -2052,6 +2052,11 @@ type Engine struct {
 	// against the others. It excludes no reader and no writer. nil on an
 	// in-memory engine.
 	pagedDDL chan struct{}
+	// pagedSchemaSeen is the paged schema generation
+	// (paged.Graph.SchemaGeneration) the planner catalogue of a store-backed
+	// engine was last reconciled at; a statement that sees another reconciles
+	// first ([Engine.syncPagedSchema]). Unused on an in-memory engine.
+	pagedSchemaSeen atomic.Uint64
 
 	// misestimated is the set of tracked (label, property) pairs a PROFILE has
 	// caught predicting badly (rmp #2767, [Engine.StatsMisestimatedPairs]). It is
@@ -2323,11 +2328,22 @@ func NewEngineWithOptions(g *lpg.Graph[string, float64], opts EngineOptions) *En
 		// the Engine is returned (see the publish step at the end).
 		recoveredIndexPayloads: opts.RecoveredIndexPayloads,
 	}
+	// On a store-backed graph the lpg skeleton holds nothing: the name
+	// procedures read the paged store instead (task 3458, same in-use
+	// semantics; see paged_introspect.go).
+	var labelsCtx, relTypesCtx, propKeysCtx func(context.Context) ([]string, error)
+	if pg != nil {
+		pi := pagedIntrospect{pg: pg}
+		labelsCtx, relTypesCtx, propKeysCtx = pi.labels, pi.relationshipTypes, pi.propertyKeys
+	}
 	procs.RegisterBuiltins(e.procReg, g.IndexManager(), procs.BuiltinSources{
-		ListConstraints:   func() [][]expr.Value { return e.constraintReg.ListConstraintRows() },
-		Labels:            g.NodeLabelsInUse,
-		RelationshipTypes: g.RelationshipTypesInUse,
-		PropertyKeys:      g.PropertyKeysInUse,
+		ListConstraints:      func() [][]expr.Value { return e.constraintReg.ListConstraintRows() },
+		Labels:               g.NodeLabelsInUse,
+		RelationshipTypes:    g.RelationshipTypesInUse,
+		PropertyKeys:         g.PropertyKeysInUse,
+		LabelsCtx:            labelsCtx,
+		RelationshipTypesCtx: relTypesCtx,
+		PropertyKeysCtx:      propKeysCtx,
 		// db.stats.refresh() (#2196): the statistics maintenance entry point has
 		// existed since #2098 but was reachable only from Go, so a Bolt client could
 		// not refresh them at all. The procedure is rate-limited (see
@@ -3925,10 +3941,15 @@ func (e *Engine) profileMaterialised(
 		snap = e.g.BeginReadRevocable() // validated after the drain (rmp #3141)
 		defer e.g.EndRead(snap)
 	}
+	// life borrows snap so the post-drain validation is runRead's own
+	// (stmtLife.check): on the paged engine it also surfaces the first read
+	// failure recorded on the statement's view (task 3458).
+	life := stmtLife{g: e.g}
+	life.borrow(snap)
 	func() {
 		prof := exec.NewProfiler()
 		est := planEstimatesFor(entry.plan)
-		op, cols, berr := e.buildReadPhysical(ctx, entry, entry.plan, params, queryReg, prof, snap, est)
+		op, cols, berr := e.buildReadPhysicalNotes(ctx, entry, entry.plan, params, queryReg, prof, snap, est, nil, nil, false, &life)
 		if berr != nil {
 			buildErr = berr
 			return
@@ -3952,7 +3973,7 @@ func (e *Engine) profileMaterialised(
 	if buildErr != nil {
 		return nil, exec.PlanNode{}, fmt.Errorf("cypher: build plan: %w", buildErr)
 	}
-	if serr := e.g.CheckSnapshot(snap); serr != nil {
+	if serr := life.check(); serr != nil {
 		_ = res.Close()
 		cmetrics.IncCounter("cypher.snapshotTooOld", 1)
 		return nil, exec.PlanNode{}, fmt.Errorf("cypher: %w", serr)
@@ -6898,6 +6919,10 @@ func (e *Engine) parseAndAnalyseContext(ctx context.Context, query string) (*pla
 	if err := e.failStopped(); err != nil {
 		return nil, nil, err
 	}
+	// A store-backed engine first catches up with schema changes made through
+	// other engines over the same store (task 3458): one atomic load when
+	// there are none.
+	e.syncPagedSchema(ctx)
 	if !e.literalExtractionOff {
 		if stripped, hoisted, ok := parser.StripLiterals(query); ok {
 			if v, hit := e.cache.lookup(stripped); hit {

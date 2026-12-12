@@ -97,6 +97,20 @@ type Graph[N comparable, W any] struct {
 	building atomic.Pointer[[]index.PropDef]
 	buildMu  sync.Mutex
 
+	// schemaGen counts the committed transactions that changed a schema
+	// definition ([Graph.SchemaGeneration]).
+	schemaGen atomic.Uint64
+	// resumeStop cancels the resumer of crash-interrupted schema work
+	// (resume.go) and resumeDone is closed when it has returned; both nil
+	// when nothing was POPULATING at open.
+	resumeStop context.CancelFunc
+	resumeDone chan struct{}
+	// statsAcct is the store's one planner-statistics memory account
+	// ([Graph.PlannerStatsAccount]), created once.
+	statsAcctOnce sync.Once
+	statsAcct     *memtrack.Account
+	statsAcctErr  error
+
 	txPool    sync.Pool // *Tx[N, W]
 	closeOnce sync.Once
 	closeErr  error
@@ -106,6 +120,7 @@ type Graph[N comparable, W any] struct {
 var (
 	_ lpg.Backend[string, float64] = (*Graph[string, float64])(nil)
 	_ lpg.BackendFrontier          = (*Graph[string, float64])(nil)
+	_ lpg.BackendRevocation        = (*Graph[string, float64])(nil)
 )
 
 // New builds the store-backed graph over the started components c and
@@ -139,6 +154,7 @@ func New[N comparable, W any](c *Components, cfg Config[N, W]) (*Graph[N, W], er
 	if err := g.skel.AttachBackend(g); err != nil {
 		return nil, err
 	}
+	g.startResume()
 	return g, nil
 }
 
@@ -235,7 +251,10 @@ func (g *Graph[N, W]) SharedMemoryBudget() *memtrack.Budget { return g.c.Budget 
 // Close closes the store (format §15.8) and the lpg skeleton's vacuum; it is
 // [lpg.Graph.CloseCtx]'s backend half and is idempotent.
 func (g *Graph[N, W]) Close(ctx context.Context) error {
-	g.closeOnce.Do(func() { g.closeErr = g.c.Close(ctx) })
+	g.closeOnce.Do(func() {
+		g.stopResume()
+		g.closeErr = g.c.Close(ctx)
+	})
 	return g.closeErr
 }
 
@@ -260,10 +279,14 @@ func (g *Graph[N, W]) failStop(err error) error {
 }
 
 // readState is the backend state of an lpg snapshot opened by
-// [Graph.BeginRead]: its horizon slot, released once.
-type readState struct {
+// [Graph.BeginRead]: its horizon slot, released once, and the snapshot's one
+// read view, which every [Graph.PagedView] of the snapshot returns (task
+// 3458), so the snapshot's read failures and its revocation are shared by
+// every statement reading through it.
+type readState[N comparable, W any] struct {
 	slot     int
 	released atomic.Bool
+	view     *ReadView[N, W]
 }
 
 // pin registers a reader in the horizon, then reads the visible frontier
@@ -283,31 +306,64 @@ func (g *Graph[N, W]) unpin(slot int) {
 }
 
 // BeginRead implements lpg.Backend: a snapshot of the newest committed state,
-// registered in the horizon until [Graph.EndRead].
+// registered in the horizon until [Graph.EndRead], with its one shared read
+// view.
 func (g *Graph[N, W]) BeginRead() *lpg.Snapshot {
 	slot, s := g.pin()
-	return lpg.NewBackendSnapshot(s.StartTS, 0, &readState{slot: slot})
+	st := &readState[N, W]{slot: slot}
+	st.view = &ReadView[N, W]{g: g, snap: s, slot: slot}
+	return lpg.NewBackendSnapshot(s.StartTS, 0, st)
 }
 
 // EndRead implements lpg.Backend. A snapshot not opened by BeginRead is
-// ignored; a second EndRead of one snapshot releases nothing.
+// ignored; a second EndRead of one snapshot releases nothing. The snapshot's
+// view refuses every read from then on (graph.ErrViewClosed), so a late read
+// can never consult a horizon slot another reader has taken since.
 func (g *Graph[N, W]) EndRead(s *lpg.Snapshot) {
-	st, ok := s.BackendState().(*readState)
+	st, ok := s.BackendState().(*readState[N, W])
 	if !ok || !st.released.CompareAndSwap(false, true) {
 		return
 	}
+	st.view.closed.Store(true)
 	g.unpin(st.slot)
 }
 
-// PagedView implements lpg.Backend: the paged read view bound to s, which
-// must have been opened by [Graph.BeginRead] (its lifetime is s's). For a nil
-// s it returns nil: a view of "the newest state" would read unregistered in
-// the horizon, which purge may overtake, so the callers that hold only the
-// graph keep their old-engine path until they carry a snapshot (NOTE on task
-// 3434 for task 3450).
+// MarkRevocable implements lpg.BackendRevocation: it opts the reader of s, a
+// snapshot opened by [Graph.BeginRead], in to revocation (see
+// [ReadView.MarkRevocable]). Any other snapshot is ignored. It must be called
+// by the snapshot's owner before the snapshot is shared.
+func (g *Graph[N, W]) MarkRevocable(s *lpg.Snapshot) {
+	if st, ok := s.BackendState().(*readState[N, W]); ok {
+		st.view.MarkRevocable()
+	}
+}
+
+// CheckSnapshot implements lpg.BackendRevocation: mvcc.ErrSnapshotTooOld when
+// the revocable reader of s has been revoked (recorded as the read failure of
+// s's view as well), nil otherwise and for a snapshot not opened by
+// [Graph.BeginRead]. One atomic load.
+func (g *Graph[N, W]) CheckSnapshot(s *lpg.Snapshot) error {
+	if st, ok := s.BackendState().(*readState[N, W]); ok {
+		return st.view.checkRevoked()
+	}
+	return nil
+}
+
+// PagedView implements lpg.Backend: the read view of s. For a snapshot opened
+// by [Graph.BeginRead] it is the snapshot's one shared view (its lifetime is
+// s's). For another non-nil snapshot (one built by lpg.NewBackendSnapshot
+// elsewhere) it is a fresh view at s's instant that owns no horizon slot and
+// detects no revocation: its reader must hold the instant registered by
+// other means. For a nil s it returns nil: a view of "the newest state" would
+// read unregistered in the horizon, which purge may overtake, so the callers
+// that hold only the graph keep their old-engine path until they carry a
+// snapshot (NOTE on task 3434 for task 3450).
 func (g *Graph[N, W]) PagedView(s *lpg.Snapshot) any {
 	if s == nil {
 		return nil
+	}
+	if st, ok := s.BackendState().(*readState[N, W]); ok {
+		return st.view
 	}
 	return &ReadView[N, W]{g: g, snap: mvcc.Snapshot{StartTS: s.StartTS()}, slot: -1}
 }
@@ -322,7 +378,7 @@ func (g *Graph[N, W]) View(ctx context.Context) (graph.View[N, W], error) {
 		return nil, err
 	}
 	slot, s := g.pin()
-	return &ReadView[N, W]{g: g, snap: s, slot: slot}, nil
+	return &ReadView[N, W]{g: g, snap: s, slot: slot, owns: true}, nil
 }
 
 // withRead runs fn on a view pinned for its duration.

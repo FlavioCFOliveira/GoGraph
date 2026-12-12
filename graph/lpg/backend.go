@@ -51,7 +51,10 @@ type Backend[N comparable, W any] interface {
 	EndRead(s *Snapshot)
 	// PagedView returns the backend's read view bound to s — a value that
 	// implements the Cypher paged read seam — or, for a nil s, a view that
-	// reads the newest committed state at each call.
+	// reads the newest committed state at each call. For a snapshot its
+	// BeginRead opened it returns the same view at every call, so the read
+	// failures recorded through it and the snapshot's revocation are seen by
+	// every reader of s.
 	PagedView(s *Snapshot) any
 	// SharedMemoryBudget returns the backend's one memory budget (D17a), or
 	// nil.
@@ -59,6 +62,23 @@ type Backend[N comparable, W any] interface {
 	// Close releases the backend: it stops its goroutines and closes its
 	// files. It is idempotent.
 	Close(ctx context.Context) error
+}
+
+// BackendRevocation is the optional capability of a storage [Backend] whose
+// read snapshots can be revoked by its own retention budget: [Graph.MarkRevocable]
+// and [Graph.CheckSnapshot] route to it for the snapshots its BeginRead
+// opened, instead of to the in-memory engine's horizon, which a backend
+// snapshot is not registered in.
+//
+// Implementations are safe for concurrent use.
+type BackendRevocation interface {
+	// MarkRevocable opts the reader of s in to revocation; it is called by
+	// the snapshot's owner before s is shared.
+	MarkRevocable(s *Snapshot)
+	// CheckSnapshot returns an error matching [ErrSnapshotTooOld] when the
+	// reader of s has been revoked, and nil otherwise; a nil result proves
+	// every read made through s before the call was exact.
+	CheckSnapshot(s *Snapshot) error
 }
 
 // AttachBackend makes b the storage backend of g. It must be called once,
