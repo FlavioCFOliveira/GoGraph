@@ -115,18 +115,20 @@ func TestControlVersion_LegacyConversionStaysLegacyUntilMarked(t *testing.T) {
 	}
 }
 
-// TestControlVersion_DecodeAcceptsOneAndTwoOnly pins the decoder: versions 1 and
-// 2 decode with their version reported, any other is ErrControlCorrupt.
-func TestControlVersion_DecodeAcceptsOneAndTwoOnly(t *testing.T) {
+// TestControlVersion_DecodeAcceptsKnownVersionsOnly pins the decoder: versions
+// 1, 2 and 3 (the paged engine's, storage format §3.1) decode with their
+// version reported, any other is ErrControlCorrupt. Which engine may open a
+// version is the separate gate of ErrEngineMismatch.
+func TestControlVersion_DecodeAcceptsKnownVersionsOnly(t *testing.T) {
 	t.Parallel()
-	for _, v := range []uint16{ControlVersionLegacy, ControlVersion} {
+	for _, v := range []uint16{ControlVersionLegacy, ControlVersion, ControlVersionPaged} {
 		b := encodeControl(Control{StoreID: 7, PrevFramePosAtOR: NoFramePos, Version: v})
 		c, err := decodeControl(b[:])
 		if err != nil || c.Version != v {
 			t.Fatalf("version %d: decoded %+v, err %v", v, c, err)
 		}
 	}
-	for _, v := range []uint16{0, 3, 0xFFFF} {
+	for _, v := range []uint16{0, ControlVersionPaged + 1, 0xFFFF} {
 		b := encodeControl(Control{StoreID: 7, PrevFramePosAtOR: NoFramePos})
 		binary.LittleEndian.PutUint16(b[4:6], v)
 		binary.LittleEndian.PutUint32(b[56:60], crc32.Checksum(b[0:56], castagnoli))

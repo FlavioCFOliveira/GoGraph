@@ -295,9 +295,12 @@ func RecordSize(r *Record) (int, error) {
 			return 0, recordInvalid("block %d: WILL_INIT ops start with 0x%02x, want INIT", i, b.Ops[0])
 		}
 		size += len(b.Ops)
-		if size > maxFrameSize {
-			return 0, recordInvalid("record exceeds the frame cap of %d bytes", maxFrameSize)
-		}
+	}
+	// Checked after the blocks so a record without blocks — main data alone,
+	// up to the cap, plus its header — is bounded too. size cannot overflow:
+	// at most MaxBlocks blocks of a page image and a capped op stream each.
+	if size > maxFrameSize {
+		return 0, recordInvalid("record of %d bytes exceeds the frame cap of %d bytes", size, maxFrameSize)
 	}
 	return size, nil
 }
