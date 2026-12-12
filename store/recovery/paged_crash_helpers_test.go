@@ -367,10 +367,6 @@ func (w *workload) op(ctx context.Context, tx *paged.Tx[string, float64], m *mod
 	if len(keys) < 2 {
 		kind = 0
 	}
-	// Every operation is a statement of its own: a writer overwrites only
-	// versions visible to it (store/record visibility chain order; FINDING
-	// 5106 on task 3481).
-	defer tx.NextStatement()
 	switch kind {
 	case 0, 1, 2:
 		return w.createNode(ctx, tx, m)
@@ -502,7 +498,6 @@ func (w *workload) beginLoser(t *testing.T, n int) *loser {
 		if err := tx.SetNodeProperty(ctx, id, "v", lpg.Int64Value(-1)); err != nil {
 			t.Fatalf("loser update %s: %v", y, err)
 		}
-		tx.NextStatement()
 		if _, err := tx.AddLabel(ctx, id, "LOSER"); err != nil {
 			t.Fatalf("loser label %s: %v", y, err)
 		}
@@ -524,13 +519,11 @@ func (w *workload) loserWrite(t *testing.T, l *loser, n int) {
 			t.Fatalf("loser create %s: %v", key, err)
 		}
 		l.ids = append(l.ids, id)
-		l.tx.NextStatement()
 	}
 	if k := len(l.ids); k >= 2 {
 		if _, err := l.tx.CreateRel(ctx, l.ids[k-2], l.ids[k-1], "T1", 0, nil); err != nil {
 			t.Fatalf("loser rel: %v", err)
 		}
-		l.tx.NextStatement()
 	}
 }
 

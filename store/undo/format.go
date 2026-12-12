@@ -425,6 +425,11 @@ type Record struct {
 	KeyWords [2]uint64
 	// Ptr is where the record was read.
 	Ptr Ptr
+	// PageSeq is the sequence of the undo page the record was read from
+	// (§13.1 pageSeq), set by [Store.Read]: (PageSeq, Ptr.Offset) strictly
+	// increases along a stream in append order, whereas Ptr does not (purge
+	// frees undo pages and the allocator reuses them at lower page numbers).
+	PageSeq uint64
 	// TxID is the owning transaction (every kind).
 	TxID uint64
 	// CommitTS is the TXHDR commit timestamp (0 until COMMIT).

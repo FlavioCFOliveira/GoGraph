@@ -856,10 +856,10 @@ A block carries `IMAGE` iff the page's LSN ≤ the FPI horizon at reservation ti
 |---|---|---|---|
 | 0 | 8 | u64 | `redoLSN` (= P0) |
 | 8 | 8 | u64 | `maxCommitTS` |
-| 16 | 2 | u16 | `streamCount` (4 096) |
+| 16 | 2 | u16 | `hwCount`: streams with a non-zero txid sequence high-water (≤ 4 096) [D556] |
 | 18 | 2 | u16 | `attShardCount` |
 | 20 | 4 | u32 | `attEntryCount` |
-| 24 | 8·streamCount | u64[] | per-stream txid sequence high-water (I5) |
+| 24 | 10·hwCount | — | high-water entries (I5), strictly ascending `stream`: `stream u16` (< 4 096), `highWater u64` (≠ 0); a stream without an entry has high-water 0 [D556] |
 | … | 8·attShardCount | u64[] | per-shard `capturePos` (≥ `redoLSN`) |
 | … | 40·attEntryCount | — | ATT entries: `txid u64`, `txHdrPtr u64`, `lastUndoPtr u64`, `undoNxtPtr u64` (0 = none), `state u8` (1 ACTIVE, 2 ABORTING), reserved u8, `shard u16`, reserved u32 |
 

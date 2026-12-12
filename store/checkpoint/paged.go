@@ -170,7 +170,10 @@ type PagedConfig struct {
 	// one and the WAL has grown since; 0 disables the age trigger.
 	MaxAge time.Duration
 	// WALBytes triggers a checkpoint once the WAL has grown by this many
-	// bytes past the last redo point; 0 disables the size trigger.
+	// bytes past the last redo point and something was appended after the
+	// last CHECKPOINT record (that record alone never re-arms the trigger,
+	// task 3499 NOTE 5112, sprint decision 557 option b); 0 disables the size
+	// trigger.
 	WALBytes int64
 	// Interval is the trigger poll interval; 0 selects MaxAge/4 (at least
 	// 1 ms) or [DefaultPagedInterval] when MaxAge is 0.
@@ -531,13 +534,19 @@ func (c *Paged) loop(ctx context.Context) {
 }
 
 // due reports whether a size or age trigger has fired. An idle log — nothing
-// appended since the last CHECKPOINT record — never triggers by age.
+// appended since the last CHECKPOINT record — triggers neither: the growth
+// that ends at that record is the checkpoint's own (its record, its count
+// fold) and would otherwise re-arm the size trigger forever when WALBytes is
+// below one checkpoint's log volume.
 func (c *Paged) due() bool {
 	pos := c.wlog.InsertPos()
+	if pos == c.lastRecEnd.Load() {
+		return false
+	}
 	if c.walBytes > 0 && pos-c.lastRedo.Load() >= c.walBytes {
 		return true
 	}
-	if c.maxAge <= 0 || pos == c.lastRecEnd.Load() {
+	if c.maxAge <= 0 {
 		return false
 	}
 	return c.clk.Now().UnixNano()-c.lastAt.Load() >= int64(c.maxAge)

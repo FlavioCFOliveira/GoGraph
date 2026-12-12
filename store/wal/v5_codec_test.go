@@ -739,7 +739,7 @@ func TestV5CheckpointMain(t *testing.T) {
 		m := &CheckpointMain{
 			RedoLSN:         redo,
 			MaxCommitTS:     rapid.Uint64().Draw(t, "ts"),
-			StreamHighWater: rapid.SliceOfN(rapid.Uint64(), 0, 8).Draw(t, "hw"),
+			StreamHighWater: rapid.SliceOfN(rapid.SampledFrom([]uint64{0, 1, 7, 1<<49 - 1, ^uint64(0)}), 0, 8).Draw(t, "hw"),
 			CapturePos:      rapid.SliceOfN(rapid.Uint64Range(redo, 1<<41), 0, 4).Draw(t, "capture"),
 		}
 		if len(m.CapturePos) > 0 {
@@ -762,13 +762,22 @@ func TestV5CheckpointMain(t *testing.T) {
 		if err != nil {
 			t.Fatalf("DecodeCheckpointMain: %v", err)
 		}
-		if v.RedoLSN() != m.RedoLSN || v.MaxCommitTS() != m.MaxCommitTS || v.StreamCount() != len(m.StreamHighWater) ||
+		var want [][2]uint64 // (stream, high-water) of every non-zero high-water
+		for s, hw := range m.StreamHighWater {
+			if hw != 0 {
+				want = append(want, [2]uint64{uint64(s), hw})
+			}
+		}
+		if v.RedoLSN() != m.RedoLSN || v.MaxCommitTS() != m.MaxCommitTS || v.HighWaterCount() != len(want) ||
 			v.ShardCount() != len(m.CapturePos) || v.ATTCount() != len(m.ATT) {
 			t.Fatalf("view counts differ from %+v", m)
 		}
-		for i, hw := range m.StreamHighWater {
-			if v.StreamHighWater(i) != hw {
-				t.Fatalf("stream %d high-water %d, want %d", i, v.StreamHighWater(i), hw)
+		if len(b) != checkpointFixedBytes+checkpointHWBytes*len(want)+8*len(m.CapturePos)+attEntryBytes*len(m.ATT) {
+			t.Fatalf("encoded %d bytes; zero high-waters must not be encoded", len(b))
+		}
+		for i, e := range want {
+			if s, hw := v.HighWater(i); uint64(s) != e[0] || hw != e[1] {
+				t.Fatalf("high-water entry %d = (%d, %d), want (%d, %d)", i, s, hw, e[0], e[1])
 			}
 		}
 		for i, p := range m.CapturePos {
@@ -781,7 +790,9 @@ func TestV5CheckpointMain(t *testing.T) {
 				t.Fatalf("ATT %d: %+v, want %+v", i, got, e)
 			}
 		}
-		if _, ok := v.ATT(len(m.ATT)); ok || v.StreamHighWater(-1) != 0 || v.CapturePos(len(m.CapturePos)) != 0 {
+		s0, hw0 := v.HighWater(-1)
+		s1, hw1 := v.HighWater(len(want))
+		if _, ok := v.ATT(len(m.ATT)); ok || s0 != -1 || hw0 != 0 || s1 != -1 || hw1 != 0 || v.CapturePos(len(m.CapturePos)) != 0 {
 			t.Fatal("an out-of-range accessor reports a value")
 		}
 		for n := range len(b) {
@@ -792,7 +803,7 @@ func TestV5CheckpointMain(t *testing.T) {
 	})
 
 	valid := func() *CheckpointMain {
-		return &CheckpointMain{RedoLSN: 100, CapturePos: []uint64{100}, ATT: []ATTEntry{{TxID: 1, State: ATTActive}}}
+		return &CheckpointMain{RedoLSN: 100, StreamHighWater: []uint64{0, 7, 0, 9}, CapturePos: []uint64{100}, ATT: []ATTEntry{{TxID: 1, State: ATTActive}}}
 	}
 	encodeInvalid := []struct {
 		name   string
@@ -818,13 +829,23 @@ func TestV5CheckpointMain(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AppendCheckpointMain: %v", err)
 	}
-	att := checkpointFixedBytes + 8 // one shard, no streams
+	hw := checkpointFixedBytes          // two high-water entries: streams 1 and 3
+	capture := hw + 2*checkpointHWBytes // one shard
+	att := capture + 8                  // one ATT entry
 	decodeInvalid := []struct {
 		name   string
 		mutate func([]byte)
 	}{
-		{"stream count 4097", func(b []byte) { binary.LittleEndian.PutUint16(b[16:], maxUndoStreams+1) }},
-		{"capture below redo", func(b []byte) { binary.LittleEndian.PutUint64(b[checkpointFixedBytes:], 99) }},
+		{"high-water count 4097", func(b []byte) { binary.LittleEndian.PutUint16(b[16:], maxUndoStreams+1) }},
+		{"high-water count understated", func(b []byte) { binary.LittleEndian.PutUint16(b[16:], 1) }},
+		{"high-water zero", func(b []byte) { clear(b[hw+checkpointHWBytes+2 : hw+2*checkpointHWBytes]) }},
+		{"high-water streams equal", func(b []byte) { binary.LittleEndian.PutUint16(b[hw+checkpointHWBytes:], 1) }},
+		{"high-water streams descending", func(b []byte) {
+			binary.LittleEndian.PutUint16(b[hw:], 3)
+			binary.LittleEndian.PutUint16(b[hw+checkpointHWBytes:], 1)
+		}},
+		{"high-water stream 4096", func(b []byte) { binary.LittleEndian.PutUint16(b[hw+checkpointHWBytes:], maxUndoStreams) }},
+		{"capture below redo", func(b []byte) { binary.LittleEndian.PutUint64(b[capture:], 99) }},
 		{"ATT txid 0", func(b []byte) { clear(b[att : att+8]) }},
 		{"ATT state 3", func(b []byte) { b[att+32] = 3 }},
 		{"ATT reserved byte", func(b []byte) { b[att+33] = 1 }},

@@ -428,6 +428,7 @@ func (s *Store) Read(ctx context.Context, p Ptr, want Expect, buf *ReadBuffer) (
 	if err := want.check(&r); err != nil {
 		return Record{}, s.fail(err)
 	}
+	r.PageSeq = pi.Seq
 	return r, nil
 }
 

@@ -256,8 +256,10 @@ func readLog(t testing.TB, walPath string) ([]logRecord, []ckptRecord) {
 			t.Fatalf("decode CHECKPOINT at %d: %v", f.Pos, err)
 		}
 		c := ckptRecord{pos: f.Pos, redo: v.RedoLSN(), maxCommitTS: v.MaxCommitTS()}
-		for i := range v.StreamCount() {
-			c.hw = append(c.hw, v.StreamHighWater(i))
+		c.hw = make([]uint64, pagefile.MaxUndoStreams) // dense: absent streams are 0 (§14.6)
+		for i := range v.HighWaterCount() {
+			s, hw := v.HighWater(i)
+			c.hw[s] = hw
 		}
 		for i := range v.ShardCount() {
 			c.capture = append(c.capture, v.CapturePos(i))

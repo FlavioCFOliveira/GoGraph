@@ -42,12 +42,19 @@ import (
 // # Chain order (termination and corruption)
 //
 // Writers overwrite only versions visible to them (first-updater-wins), so
-// along a chain the versions strictly descend by (commit ts, cid): a
-// version's predecessor is an earlier write of the same transaction (smaller
-// cid) or a committed version with a smaller commit timestamp. The walk checks
-// this at every step; a violation is [ErrCorrupt]. Every chain therefore ends
-// after finitely many steps without an arbitrary cap, and a stale or cyclic
-// pointer fails stop instead of looping or answering with a wrong version.
+// along a chain the versions descend by (commit ts, cid): a version's
+// predecessor is an earlier write of the same transaction (smaller or equal
+// cid) or a committed version with a smaller commit timestamp. Equal
+// (commit ts, cid) is an earlier write of the same statement: a statement may
+// write one record several times, and every write stamps the statement's cid.
+// Such versions are ordered by the position of their UPDATE undo records in
+// the transaction's undo stream, (page sequence, offset)
+// ([undo.Record.PageSeq]), which strictly increases in append order; the raw
+// undo pointer does not, because purged undo pages are reused at lower page
+// numbers (task 3503, decision 5105). The walk checks both orders at every
+// step; a violation is [ErrCorrupt]. Every chain therefore ends after finitely
+// many steps without an arbitrary cap, and a stale or cyclic pointer fails
+// stop instead of looping or answering with a wrong version.
 //
 // The walk follows an undo pointer only while the purge horizon protects it:
 // a version a registered snapshot cannot see was written by a transaction not
@@ -213,6 +220,11 @@ func (v *Visibility) Resolve(ctx context.Context, h Header, t Target, s mvcc.Sna
 		prevTS       uint64
 		prevCID      uint32
 		prevAssigned bool
+		// sameStmt reports that h has the (commit ts, cid) of its successor;
+		// prevSeq and prevOff locate the successor's UPDATE undo record.
+		sameStmt bool
+		prevSeq  uint64
+		prevOff  uint16
 	)
 	for {
 		if !h.InUse() {
@@ -226,6 +238,7 @@ func (v *Visibility) Resolve(ctx context.Context, h Header, t Target, s mvcc.Sna
 			if err := chainOrder(prevTS, prevCID, ts, h.CID); err != nil {
 				return Version{}, err
 			}
+			sameStmt = ts == prevTS && h.CID == prevCID
 		}
 		if s.SeesTS(ts, h.CID) {
 			ver := Version{Header: h, Older: older, Exists: !h.Has(FlagDeleted)}
@@ -251,6 +264,11 @@ func (v *Visibility) Resolve(ctx context.Context, h Header, t Target, s mvcc.Sna
 		if err != nil {
 			return Version{}, err
 		}
+		if sameStmt {
+			if err := undoOrder(prevSeq, prevOff, rec.PageSeq, rec.Ptr.Offset()); err != nil {
+				return Version{}, err
+			}
+		}
 		if !h.Uncommitted() {
 			// A rewritten stamp (§7.4): the owner is checked through the
 			// commit-ts index while the writer's entry is unpurged.
@@ -268,6 +286,7 @@ func (v *Visibility) Resolve(ctx context.Context, h Header, t Target, s mvcc.Sna
 		}
 		b.rec = rec
 		prevTS, prevCID, prevAssigned = ts, h.CID, true
+		prevSeq, prevOff = rec.PageSeq, rec.Ptr.Offset()
 		h = HeaderFromWords(rec.PrevHeader)
 		if err := h.Validate(); err != nil {
 			return Version{}, err
@@ -278,10 +297,11 @@ func (v *Visibility) Resolve(ctx context.Context, h Header, t Target, s mvcc.Sna
 
 // chainOrder checks that the version (ts, cid) may precede the version
 // (prevTS, prevCID) in a chain: both mapped by [mvcc.CommitStatus.StampTS].
+// Equal (ts, cid) is accepted here; [undoOrder] then orders the two versions.
 func chainOrder(prevTS uint64, prevCID uint32, ts uint64, cid uint32) error {
 	switch {
 	case ts == prevTS:
-		if cid < prevCID {
+		if cid <= prevCID {
 			return nil
 		}
 	case prevTS >= mvcc.TxIDBase:
@@ -293,6 +313,16 @@ func chainOrder(prevTS uint64, prevCID uint32, ts uint64, cid uint32) error {
 		return nil
 	}
 	return corrupt("version chain out of order")
+}
+
+// undoOrder checks that the UPDATE undo record at (seq, off) — page sequence
+// and offset in its stream — was appended before the one at (prevSeq,
+// prevOff): the order of two versions written by one statement.
+func undoOrder(prevSeq uint64, prevOff uint16, seq uint64, off uint16) error {
+	if seq < prevSeq || (seq == prevSeq && off < prevOff) {
+		return nil
+	}
+	return corrupt("version chain out of order: same-statement undo record not older than its successor's")
 }
 
 // Node returns the version of node id visible to s and true, or false when

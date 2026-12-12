@@ -22,7 +22,10 @@ const (
 	undoPageInitMainBytes = 2
 	smoMainBytes          = 5
 	checkpointFixedBytes  = 24
-	attEntryBytes         = 40
+	// checkpointHWBytes is one high-water entry of a CHECKPOINT record:
+	// stream u16, high-water u64 (storage format §14.6, D556).
+	checkpointHWBytes = 10
+	attEntryBytes     = 40
 	// maxUndoStreams is MaxUndoStreams of storage format §2.1: the checkpoint's
 	// stream count never exceeds it.
 	maxUndoStreams = 4096
@@ -344,7 +347,9 @@ type ATTEntry struct {
 // safe for concurrent mutation.
 type CheckpointMain struct {
 	// StreamHighWater holds, per undo stream, the txid sequence high-water
-	// (invariant I5); its length is the stream count (≤ 4 096).
+	// (invariant I5), indexed by stream; its length is at most 4 096, and a
+	// stream past its end has high-water 0. Only the non-zero high-waters are
+	// encoded (§14.6, D556).
 	StreamHighWater []uint64
 	// CapturePos holds, per ATT shard, the log position its capture covers
 	// (each ≥ RedoLSN).
@@ -359,9 +364,10 @@ type CheckpointMain struct {
 }
 
 // checkpointSize returns the encoded size of a checkpoint with the given
-// counts, or false when it exceeds the frame cap.
-func checkpointSize(streams, shards, entries int64) (int, bool) {
-	n := checkpointFixedBytes + 8*streams + 8*shards + attEntryBytes*entries
+// counts — hws non-zero stream high-waters — or false when it exceeds the
+// frame cap.
+func checkpointSize(hws, shards, entries int64) (int, bool) {
+	n := checkpointFixedBytes + checkpointHWBytes*hws + 8*shards + attEntryBytes*entries
 	if n > maxFrameSize {
 		return 0, false
 	}
@@ -376,7 +382,13 @@ func AppendCheckpointMain(dst []byte, m *CheckpointMain) ([]byte, error) {
 	if len(m.StreamHighWater) > maxUndoStreams || len(m.CapturePos) > math.MaxUint16 || int64(len(m.ATT)) > math.MaxUint32 {
 		return dst, recordInvalid("checkpoint with %d streams, %d shards, %d ATT entries", len(m.StreamHighWater), len(m.CapturePos), len(m.ATT))
 	}
-	size, ok := checkpointSize(int64(len(m.StreamHighWater)), int64(len(m.CapturePos)), int64(len(m.ATT)))
+	hws := 0
+	for _, v := range m.StreamHighWater {
+		if v != 0 {
+			hws++
+		}
+	}
+	size, ok := checkpointSize(int64(hws), int64(len(m.CapturePos)), int64(len(m.ATT)))
 	if !ok {
 		return dst, recordInvalid("checkpoint exceeds the frame cap")
 	}
@@ -395,11 +407,14 @@ func AppendCheckpointMain(dst []byte, m *CheckpointMain) ([]byte, error) {
 	dst = growBytes(dst, size)
 	dst = binary.LittleEndian.AppendUint64(dst, m.RedoLSN)
 	dst = binary.LittleEndian.AppendUint64(dst, m.MaxCommitTS)
-	dst = binary.LittleEndian.AppendUint16(dst, uint16(len(m.StreamHighWater))) //nolint:gosec // G115: <= maxUndoStreams checked above
-	dst = binary.LittleEndian.AppendUint16(dst, uint16(shards))                 //nolint:gosec // G115: <= MaxUint16 checked above
-	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(m.ATT)))             //nolint:gosec // G115: <= MaxUint32 checked above
-	for _, v := range m.StreamHighWater {
-		dst = binary.LittleEndian.AppendUint64(dst, v)
+	dst = binary.LittleEndian.AppendUint16(dst, uint16(hws))        // hws <= len(StreamHighWater) <= maxUndoStreams, checked above
+	dst = binary.LittleEndian.AppendUint16(dst, uint16(shards))     //nolint:gosec // G115: <= MaxUint16 checked above
+	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(m.ATT))) //nolint:gosec // G115: <= MaxUint32 checked above
+	for s, v := range m.StreamHighWater {
+		if v != 0 {
+			dst = binary.LittleEndian.AppendUint16(dst, uint16(s)) // s < maxUndoStreams, checked above
+			dst = binary.LittleEndian.AppendUint64(dst, v)
+		}
 	}
 	for _, v := range m.CapturePos {
 		dst = binary.LittleEndian.AppendUint64(dst, v)
@@ -424,30 +439,39 @@ func AppendCheckpointMain(dst []byte, m *CheckpointMain) ([]byte, error) {
 // A CheckpointView is an immutable value: it is safe for concurrent reads.
 type CheckpointView struct {
 	main    []byte
-	streams int
+	hws     int
 	shards  int
 	entries int
 }
 
 // DecodeCheckpointMain validates a CHECKPOINT record's main data: exact length,
-// stream count ≤ 4 096, every capture position ≥ the redo LSN, and every ATT
-// entry's txid, state, shard and reserved bytes.
+// high-water count ≤ 4 096 with streams strictly ascending, each below 4 096
+// and with a non-zero high-water, every capture position ≥ the redo LSN, and
+// every ATT entry's txid, state, shard and reserved bytes.
 func DecodeCheckpointMain(main []byte) (CheckpointView, error) {
 	if len(main) < checkpointFixedBytes {
 		return CheckpointView{}, recordCorrupt("CHECKPOINT main data of %d bytes", len(main))
 	}
-	streams := int(binary.LittleEndian.Uint16(main[16:18]))
+	hws := int(binary.LittleEndian.Uint16(main[16:18]))
 	shards := int(binary.LittleEndian.Uint16(main[18:20]))
 	entries := int64(binary.LittleEndian.Uint32(main[20:24]))
-	if streams > maxUndoStreams {
-		return CheckpointView{}, recordCorrupt("CHECKPOINT stream count %d exceeds %d", streams, maxUndoStreams)
+	if hws > maxUndoStreams {
+		return CheckpointView{}, recordCorrupt("CHECKPOINT high-water count %d exceeds %d", hws, maxUndoStreams)
 	}
-	size, ok := checkpointSize(int64(streams), int64(shards), entries)
+	size, ok := checkpointSize(int64(hws), int64(shards), entries)
 	if !ok || size != len(main) {
-		return CheckpointView{}, recordCorrupt("CHECKPOINT counts (%d, %d, %d) do not match %d bytes", streams, shards, entries, len(main))
+		return CheckpointView{}, recordCorrupt("CHECKPOINT counts (%d, %d, %d) do not match %d bytes", hws, shards, entries, len(main))
 	}
 	// entries is bounded by the size check: entries*40 <= len(main).
-	v := CheckpointView{main: main, streams: streams, shards: shards, entries: int(entries)}
+	v := CheckpointView{main: main, hws: hws, shards: shards, entries: int(entries)}
+	prev := -1
+	for i := range hws {
+		s, hw := v.HighWater(i)
+		if s <= prev || s >= maxUndoStreams || hw == 0 {
+			return CheckpointView{}, recordCorrupt("CHECKPOINT high-water entry %d (stream %d, %d) is malformed", i, s, hw)
+		}
+		prev = s
+	}
 	redo := v.RedoLSN()
 	for i := range v.shards {
 		if v.CapturePos(i) < redo {
@@ -474,16 +498,19 @@ func (v CheckpointView) RedoLSN() uint64 { return binary.LittleEndian.Uint64(v.m
 // checkpoint.
 func (v CheckpointView) MaxCommitTS() uint64 { return binary.LittleEndian.Uint64(v.main[8:16]) }
 
-// StreamCount returns the number of per-stream high-waters.
-func (v CheckpointView) StreamCount() int { return v.streams }
+// HighWaterCount returns the number of streams with a non-zero txid
+// sequence high-water; every other stream's high-water is 0.
+func (v CheckpointView) HighWaterCount() int { return v.hws }
 
-// StreamHighWater returns stream s's txid sequence high-water; 0 when s is out
-// of range.
-func (v CheckpointView) StreamHighWater(s int) uint64 {
-	if s < 0 || s >= v.streams {
-		return 0
+// HighWater returns entry i: a stream and its non-zero txid sequence
+// high-water, in strictly ascending stream order; (-1, 0) when i is out of
+// range.
+func (v CheckpointView) HighWater(i int) (stream int, hw uint64) {
+	if i < 0 || i >= v.hws {
+		return -1, 0
 	}
-	return binary.LittleEndian.Uint64(v.main[checkpointFixedBytes+8*s:])
+	e := v.main[checkpointFixedBytes+checkpointHWBytes*i:]
+	return int(binary.LittleEndian.Uint16(e[0:2])), binary.LittleEndian.Uint64(e[2:10])
 }
 
 // ShardCount returns the number of ATT shards.
@@ -494,7 +521,7 @@ func (v CheckpointView) CapturePos(i int) uint64 {
 	if i < 0 || i >= v.shards {
 		return 0
 	}
-	return binary.LittleEndian.Uint64(v.main[checkpointFixedBytes+8*v.streams+8*i:])
+	return binary.LittleEndian.Uint64(v.main[checkpointFixedBytes+checkpointHWBytes*v.hws+8*i:])
 }
 
 // ATTCount returns the number of active-transaction-table entries.
@@ -517,4 +544,6 @@ func (v CheckpointView) ATT(i int) (ATTEntry, bool) {
 }
 
 // attBase is the offset of the first ATT entry.
-func (v CheckpointView) attBase() int { return checkpointFixedBytes + 8*v.streams + 8*v.shards }
+func (v CheckpointView) attBase() int {
+	return checkpointFixedBytes + checkpointHWBytes*v.hws + 8*v.shards
+}

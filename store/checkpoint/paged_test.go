@@ -443,6 +443,25 @@ func TestPagedTriggers(t *testing.T) {
 				t.Fatalf("idle log checkpointed %d more times by age", got-n)
 			}
 		}},
+		{"idle log never triggers by size", checkpoint.PagedConfig{WALBytes: 1, Interval: time.Millisecond}, func(t *testing.T, s *store, cp *checkpoint.Paged) {
+			// WALBytes below one checkpoint's own log volume: before the fix
+			// each CHECKPOINT record re-armed the size trigger, so an idle
+			// store checkpointed back to back forever (task 3499 NOTE 5112).
+			commitNodes(t, s.g, 2, 10)
+			waitFor(t, 10*time.Second, "the WAL-size trigger", func() bool { return cp.Stats().Checkpoints > 0 })
+			waitFor(t, 5*time.Second, "an idle log", func() bool {
+				n, pos := cp.Stats().Checkpoints, s.c.WAL.InsertPos()
+				time.Sleep(20 * time.Millisecond)
+				return cp.Stats().Checkpoints == n && s.c.WAL.InsertPos() == pos
+			})
+			n := cp.Stats().Checkpoints
+			time.Sleep(30 * time.Millisecond) // thirty polls
+			if got := cp.Stats().Checkpoints; got != n {
+				t.Fatalf("idle log checkpointed %d more times by size", got-n)
+			}
+			commitNodes(t, s.g, 1, 1)
+			waitFor(t, 10*time.Second, "the WAL-size trigger after new growth", func() bool { return cp.Stats().Checkpoints > n })
+		}},
 		{"explicit trigger", checkpoint.PagedConfig{}, func(t *testing.T, s *store, cp *checkpoint.Paged) {
 			commitNodes(t, s.g, 2, 10)
 			if err := cp.Trigger(); err != nil {
@@ -906,6 +925,9 @@ func TestPagedNoCheckpointAfterCancel(t *testing.T) {
 	s := newStore(t)
 	cp := ownCheckpointer(t, s, &checkpoint.PagedConfig{WALBytes: 1, TimeSource: readyClock{clock.Real()}})
 	for round := range 20 {
+		// New log growth arms the size trigger for this round: the previous
+		// round's CHECKPOINT record alone does not (idle log, decision 557).
+		commitNodes(t, s.g, 1, 1)
 		blocked, release := make(chan struct{}), make(chan struct{})
 		var once sync.Once
 		s.fs.set(&ioHooks{onSync: func(string) error {

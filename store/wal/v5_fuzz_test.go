@@ -141,8 +141,13 @@ func v5FuzzMain(t *testing.T, typ RecordType, main []byte) {
 		var v CheckpointView
 		if v, err = DecodeCheckpointMain(main); err == nil {
 			m := &CheckpointMain{RedoLSN: v.RedoLSN(), MaxCommitTS: v.MaxCommitTS()}
-			for i := range v.StreamCount() {
-				m.StreamHighWater = append(m.StreamHighWater, v.StreamHighWater(i))
+			if k := v.HighWaterCount(); k > 0 {
+				last, _ := v.HighWater(k - 1)
+				m.StreamHighWater = make([]uint64, last+1)
+				for i := range k {
+					s, hw := v.HighWater(i)
+					m.StreamHighWater[s] = hw
+				}
 			}
 			for i := range v.ShardCount() {
 				m.CapturePos = append(m.CapturePos, v.CapturePos(i))
