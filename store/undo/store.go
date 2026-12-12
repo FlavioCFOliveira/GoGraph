@@ -55,6 +55,31 @@ type Config struct {
 	// DefaultUndoSpaceLimit. It must be at least MaxTxUndoBytes. See
 	// space.go for the enforcement ladder.
 	UndoSpaceLimit int64
+	// ATT is the active-transaction table the fuzzy checkpoint captures
+	// (*checkpoint.ATT). Required: every record that changes a
+	// transaction's undo chain head — TX_BEGIN, WRITE, the end of the
+	// transaction — updates it under its shard latch (see ActiveTxTable).
+	ATT ActiveTxTable
+}
+
+// ActiveTxTable is the active-transaction table of the paged engine as the
+// undo store maintains it (format §14.6, §15.3 step 4, §15.7 step 3; 3390
+// C6). *checkpoint.ATT implements it; the interface keeps store/undo free of
+// the checkpoint package.
+//
+// Latch protocol: the undo store calls LockTx(txid) after every page latch of
+// the record (data pages, undo tail, space maps) and before the WAL
+// reservation of the append, holds it across the append, then records the
+// transaction's new chain head with SetLocked — or removes it with
+// ClearLocked when the record ends the transaction (COMMIT, END) — and calls
+// UnlockTx. The section under the lock does no I/O.
+//
+// Implementations are safe for concurrent use by any number of goroutines.
+type ActiveTxTable interface {
+	LockTx(txid uint64)
+	UnlockTx(txid uint64)
+	SetLocked(e wal.ATTEntry) error
+	ClearLocked(txid uint64)
 }
 
 // stream is the RAM state of one undo stream. owner is the only shared field;
@@ -107,6 +132,7 @@ type Store struct {
 	logger *pagecache.PageLogger
 	wal    *wal.Writer
 	alloc  *pagefile.Allocator
+	att    ActiveTxTable
 
 	streams    []stream
 	maxTxBytes int64
@@ -143,8 +169,8 @@ func New(cfg *Config) (*Store, error) {
 	switch {
 	case cfg == nil:
 		return nil, fmt.Errorf("%w: nil configuration", ErrInvalidConfig)
-	case cfg.Arena == nil || cfg.Frames == nil || cfg.Pager == nil || cfg.Logger == nil || cfg.WAL == nil || cfg.Alloc == nil:
-		return nil, fmt.Errorf("%w: arena, frame table, pager, page logger, WAL and allocator are required", ErrInvalidConfig)
+	case cfg.Arena == nil || cfg.Frames == nil || cfg.Pager == nil || cfg.Logger == nil || cfg.WAL == nil || cfg.Alloc == nil || cfg.ATT == nil:
+		return nil, fmt.Errorf("%w: arena, frame table, pager, page logger, WAL, allocator and ATT are required", ErrInvalidConfig)
 	case cfg.Alloc.Kind() != pagefile.FileKindUndo:
 		return nil, fmt.Errorf("%w: allocator serves %s, want undo.bin", ErrInvalidConfig, cfg.Alloc.Kind())
 	case cfg.Arena.PageSize() != pagefile.PageSize || cfg.Frames.NumFrames() != cfg.Arena.NumFrames():
@@ -174,6 +200,7 @@ func New(cfg *Config) (*Store, error) {
 		logger:     cfg.Logger,
 		wal:        cfg.WAL,
 		alloc:      cfg.Alloc,
+		att:        cfg.ATT,
 		maxTxBytes: maxTx,
 		spaceLimit: limit,
 		acct:       cfg.Acct,
@@ -260,24 +287,12 @@ func (s *Store) checkPtr(p Ptr) error {
 	return s.checkPage(p.Page())
 }
 
-// latchX makes page resident and takes its exclusive latch, retrying when the
-// frame is rebound between the fault and the acquisition. It returns the
-// frame; ctx bounds every wait.
+// latchX makes page resident and takes its exclusive latch with the binding
+// checked ([pagecache.Pager.LatchExclusive]): the wait gives up and faults
+// again when eviction hands the frame to another page (FINDING 4651 on task
+// 3436). It returns the frame; ctx bounds every wait.
 func (s *Store) latchX(ctx context.Context, page uint64) (uint32, error) {
-	b := pagecache.MakeBinding(undoFile, page)
-	for {
-		f, err := s.pager.Fault(ctx, pagefile.FileKindUndo, page)
-		if err != nil {
-			return pagecache.UnmappedFrame, err
-		}
-		if err := s.frames.ExclusiveAcquire(ctx, f); err != nil {
-			return pagecache.UnmappedFrame, err
-		}
-		if s.frames.Binding(f) == b && s.frames.State(f).FrameState() == pagecache.FrameBound {
-			return f, nil
-		}
-		s.frames.ExclusiveRelease(f)
-	}
+	return s.pager.LatchExclusive(ctx, pagefile.FileKindUndo, page)
 }
 
 // copyWords copies, as one consistent image, the eight header words of page
@@ -301,15 +316,16 @@ func (s *Store) copyWords(ctx context.Context, page uint64, first int, dst []uin
 					return nil
 				}
 			}
-			if err := s.frames.WaitUnlocked(ctx, f); err != nil {
+			if err := s.frames.WaitUnlockedBound(ctx, f, b); err != nil {
 				return err
 			}
 			continue
 		}
-		if err := s.frames.SharedAcquire(ctx, f); err != nil {
+		ok, err := s.frames.SharedAcquireBound(ctx, f, b)
+		if err != nil {
 			return err
 		}
-		if s.frames.Binding(f) == b && s.frames.State(f).FrameState() == pagecache.FrameBound {
+		if ok {
 			s.arena.CopyWords(f, 0, hdr[:])
 			if len(dst) > 0 {
 				s.arena.CopyWords(f, first, dst)
@@ -317,7 +333,6 @@ func (s *Store) copyWords(ctx context.Context, page uint64, first int, dst []uin
 			s.frames.SharedRelease(f)
 			return nil
 		}
-		s.frames.SharedRelease(f)
 		attempt = -1 // rebound: fault again, optimistically first
 	}
 }

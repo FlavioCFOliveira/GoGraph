@@ -450,6 +450,10 @@ func (l *schemaWriteLog) AbandonFill() {
 	}
 }
 
+// HeldCredits implements [btree.CreditHolder]: a split before the leaf change
+// yields the record's credits (FINDING 4652 on task 3436).
+func (l *schemaWriteLog) HeldCredits() *wal.Credits { return l.credits }
+
 // LogLeaf implements [btree.Logger].
 func (l *schemaWriteLog) LogLeaf(c pagecache.PageChange) error {
 	l.called = true

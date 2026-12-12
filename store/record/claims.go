@@ -97,9 +97,11 @@ func (k *Claims) RelClaim() RelClaim { return k.rel }
 // dense insert that reads the node after the stamp landed is refused by
 // [DenseStore.AddAdj] itself, and one that inserted before this scan is seen
 // by it. An insert that read the node before the stamp landed and inserts
-// after this scan is caught only if the insert re-reads the node header after
-// inserting its entry; [DenseStore.AddAdj] does not do that re-read yet (task
-// 3426 NOTE names the change).
+// after this scan is caught by its own re-read: [DenseStore.AddAdj] re-reads
+// the node header after the entry is in (recheckNode) and refuses a node
+// delete-stamped meanwhile, so the delete and the insert are write-then-check
+// on both sides (3426 FINDING 4614). The delete path must call this method for
+// that guarantee to hold; no production caller does yet (task 3434).
 //
 // It reads the whole sub-tree (none for a node that never went dense), checks
 // ctx every [claimScanCheck] entries, and returns ctx's error, the conflict,

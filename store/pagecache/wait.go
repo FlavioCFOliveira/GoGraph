@@ -135,7 +135,10 @@ func (wt *waitTable) wakeAll(f uint32) {
 
 // park blocks the caller until frame f's state may let mode m proceed, or ctx
 // ends. It returns nil to make the caller retry its CAS (a wake-up is a hint,
-// never a grant) and ctx's error otherwise.
+// never a grant) and ctx's error otherwise. With want other than anyBinding it
+// returns errRebound, without parking, once f stops holding want
+// ([FrameTable.Holds]); [FrameTable.Bind] wakes parked waiters so they see a
+// rebinding.
 //
 // Lost wake-ups are excluded by ordering: under the shard mutex the waiter sets
 // WAITERS (and X_PENDING for a writer) with a CAS on a state that still blocks
@@ -143,7 +146,7 @@ func (wt *waitTable) wakeAll(f uint32) {
 // if that CAS saw WAITERS, wakes under the same mutex. Either the waiter's CAS
 // sees the release and it does not park, or the releaser's CAS sees WAITERS and
 // finds the waiter queued.
-func (t *FrameTable) park(ctx context.Context, f uint32, m waitMode) error {
+func (t *FrameTable) park(ctx context.Context, f uint32, m waitMode, want Binding) error {
 	word := &t.state[f]
 	sh := &t.waits.shards[f&(waitShards-1)]
 	if err := ctx.Err(); err != nil {
@@ -173,6 +176,16 @@ func (t *FrameTable) park(ctx context.Context, f uint32, m waitMode) error {
 		if s&set == set || word.CompareAndSwap(s, s|set) {
 			break
 		}
+	}
+	// WAITERS is set: a Bind after this check finds it and wakes the queue,
+	// which this waiter joins before it releases the shard mutex.
+	if want != anyBinding && !t.Holds(f, want) {
+		if m == waitExclusive {
+			t.dropPendingLocked(sh, f)
+		}
+		sh.mu.Unlock()
+		t.waits.put(w)
+		return errRebound
 	}
 	sh.pushLocked(w)
 	sh.mu.Unlock()

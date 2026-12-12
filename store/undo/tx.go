@@ -20,7 +20,7 @@ type pending struct {
 	frame   uint32
 	purge   bool
 	active  bool
-	applied bool // the record is in the frame; only Finish may end it
+	applied bool // the record is in the frame; only LogApplied or Finish may end it
 }
 
 // Tx is the undo side of one writing transaction: it holds the transaction's
@@ -46,7 +46,8 @@ type Tx struct {
 	purgeWork bool // an UPDATE carried FlagPurgeAction
 	committed bool
 
-	pend pending
+	pend       pending
+	pendChange pagecache.PageChange // the applied record's tail change
 
 	credits wal.Credits // WAL credits for the Tx's own records
 
@@ -141,7 +142,13 @@ func (tx *Tx) begin(ctx context.Context) error {
 	tx.changes = append(tx.changes[:0], pagecache.PageChange{Ops: ob, Frame: f})
 	s.logger.BeginChange(f)
 	s.applyAppend(f, off, rec, first)
+	// The ATT shard after the undo latch, across the append (3390 C6).
+	s.att.LockTx(tx.txid)
 	_, err = tx.logRecord(&tx.credits, wal.RecTxBegin)
+	if err == nil {
+		err = s.att.SetLocked(wal.ATTEntry{TxID: tx.txid, TxHdrPtr: uint64(ptr), LastUndoPtr: uint64(ptr), State: wal.ATTActive})
+	}
+	s.att.UnlockTx(tx.txid)
 	s.frames.ExclusiveRelease(f)
 	if err != nil {
 		return s.fail(fmt.Errorf("log TX_BEGIN of %#x: %w", tx.txid, err))
@@ -196,6 +203,19 @@ func (tx *Tx) usable() error {
 // prepared or after commit, and with the errors of the page cache, the
 // allocator and the store's fail-stop state.
 func (tx *Tx) Reserve(ctx context.Context, n int) error {
+	return tx.ReserveHolding(ctx, n, nil)
+}
+
+// ReserveHolding is [Tx.Reserve] for a caller that already holds WAL credits
+// in held (taken for its own record, holding no latch). When the reservation
+// must link a new undo page, whose UNDO_PAGE_INIT record takes the Tx's own
+// credits, held is first returned to the WAL and the same amount is taken back
+// after the link, holding no latch at either point: no goroutine asks the WAL
+// for credits while it holds credits (sprint 382 task 3436, FINDING 4652).
+// When no page is linked, held is untouched. A nil or empty held is Reserve.
+// Errors are those of Reserve and of wal.Writer.AcquireCredits; after an
+// error held may be empty.
+func (tx *Tx) ReserveHolding(ctx context.Context, n int, held *wal.Credits) error {
 	if err := tx.usable(); err != nil {
 		return err
 	}
@@ -208,8 +228,19 @@ func (tx *Tx) Reserve(ctx context.Context, n int) error {
 	if tx.bytes+int64(n) > tx.s.maxTxBytes {
 		return ErrTxUndoLimit
 	}
+	var yielded int64
+	if held != nil && tx.needsLink(n) {
+		if yielded = held.Bytes(); yielded > 0 {
+			tx.s.wal.ReleaseCredits(held)
+		}
+	}
 	if err := tx.ensureSpace(ctx, n); err != nil {
 		return err
+	}
+	if yielded > 0 {
+		if err := tx.s.wal.AcquireCredits(ctx, held, yielded); err != nil {
+			return err
+		}
 	}
 	if err := tx.pinTail(ctx); err != nil {
 		return err
@@ -218,10 +249,15 @@ func (tx *Tx) Reserve(ctx context.Context, n int) error {
 	return nil
 }
 
+// needsLink reports whether a record of n bytes needs a new tail page.
+func (tx *Tx) needsLink(n int) bool {
+	st := tx.st
+	return st.tailPage == 0 || pagefile.PageSize-int(st.lower) < n
+}
+
 // ensureSpace links a new tail page when the tail has fewer than n free bytes.
 func (tx *Tx) ensureSpace(ctx context.Context, n int) error {
-	st := tx.st
-	if st.tailPage != 0 && pagefile.PageSize-int(st.lower) >= n {
+	if !tx.needsLink(n) {
 		return nil
 	}
 	if tx.s.overSpace() {
@@ -426,17 +462,56 @@ func (tx *Tx) LogWrite(c *wal.Credits, data []pagecache.PageChange, cid uint32) 
 		return 0, fmt.Errorf("%w: WRITE record with %d data blocks", ErrInvalidRecord, len(data))
 	}
 	p := tx.pend
-	undo, err := tx.ApplyPrepared()
-	if err != nil {
+	if _, err := tx.ApplyPrepared(); err != nil {
 		return 0, err
 	}
-	tx.changes = append(append(tx.changes[:0], data...), undo)
 	tx.main = wal.AppendWriteMain(tx.main[:0], wal.WriteMain{UndoPtr: uint64(p.ptr), CID: cid})
-	lsn, err := tx.logRecord(c, wal.RecWrite)
-	if err != nil {
-		err = fmt.Errorf("log WRITE of %#x: %w", tx.txid, err)
+	return tx.LogApplied(c, wal.RecWrite, tx.main, data)
+}
+
+// LogApplied logs the record applied by [Tx.ApplyPrepared] as one WAL record
+// of type typ with main data main whose blocks are data — the caller's page
+// changes, in latch order — followed by the undo tail page's change, then
+// ends it: the tail latch is released and, on success, the record becomes
+// the transaction's newest ([Tx.Last]). It returns the record's LSN. The
+// caller holds every page latch of the record (data pages, then the undo
+// tail, then space maps) and c holds the WAL credits it took before latching
+// (3390 C8); a nil c appends without credits and may wait. main may alias the
+// Tx's own buffer.
+//
+// Under the ATT shard latch, taken after every page latch and held across the
+// append (3390 C6), the active-transaction table records the new chain head,
+// so a fuzzy checkpoint never captures a head older than a record it does not
+// cover. A WAL failure fail-stops the store (the undo page changed); the
+// caller must treat its own data changes as unlogged and fail-stop too.
+// It fails with [ErrTxState] when no applied record is pending and with
+// [ErrInvalidRecord] for more blocks than a record holds (fail-stop: the
+// applied record cannot be logged).
+func (tx *Tx) LogApplied(c *wal.Credits, typ wal.RecordType, main []byte, data []pagecache.PageChange) (int64, error) {
+	if tx.s == nil || !tx.pend.active || !tx.pend.applied {
+		return 0, ErrTxState
 	}
-	if ferr := tx.Finish(err); ferr != nil {
+	s, p := tx.s, tx.pend
+	if len(data) >= wal.MaxBlocks {
+		return 0, tx.finish(fmt.Errorf("%w: record with %d data blocks", ErrInvalidRecord, len(data)))
+	}
+	undoChange := tx.pendChange
+	tx.changes = append(append(tx.changes[:0], data...), undoChange)
+	if len(main) == 0 || len(tx.main) == 0 || &main[0] != &tx.main[0] {
+		tx.main = append(tx.main[:0], main...) // main is the caller's buffer
+	} else {
+		tx.main = main
+	}
+	s.att.LockTx(tx.txid)
+	lsn, err := tx.logRecord(c, typ)
+	if err == nil {
+		err = s.att.SetLocked(wal.ATTEntry{TxID: tx.txid, TxHdrPtr: uint64(tx.txHdr), LastUndoPtr: uint64(p.ptr), State: wal.ATTActive})
+	}
+	s.att.UnlockTx(tx.txid)
+	if err != nil {
+		err = fmt.Errorf("log record type %d of %#x: %w", typ, tx.txid, err)
+	}
+	if ferr := tx.finish(err); ferr != nil {
 		return 0, ferr
 	}
 	return lsn, nil
@@ -445,12 +520,12 @@ func (tx *Tx) LogWrite(c *wal.Credits, data []pagecache.PageChange, cid uint32) 
 // ApplyPrepared appends the prepared record to the tail page in memory —
 // pagecache.PageLogger.BeginChange on the tail frame, then the bytes, lower
 // and itemCount that the APPEND op redoes — and returns the tail page's change
-// (one APPEND op) for a WAL record the caller logs itself: the record of a page
-// change that is not a WRITE, such as the chain-page record of an overflow
-// write that carries a CHAINALLOC (store/record ChainUndo). The tail latch
-// stays held: after the record is logged — or failed — the caller calls
-// [Tx.Finish] with the logging error. [Tx.LogWrite] is ApplyPrepared, one
-// WRITE record and Finish.
+// (one APPEND op), for a record that is not a WRITE, such as the chain-page
+// record of an overflow write that carries a CHAINALLOC (store/record
+// ChainUndo). The tail latch stays held: the caller latches the rest of the
+// record's pages (space maps) and logs it with [Tx.LogApplied], or, when it
+// cannot, abandons it with [Tx.Finish] (fail-stop). [Tx.LogWrite] is
+// ApplyPrepared then LogApplied of one WRITE record.
 //
 // It fails with [ErrTxState] when no record is prepared or it was already
 // applied, and with the store's fail-stop error; the prepared record is then
@@ -477,15 +552,28 @@ func (tx *Tx) ApplyPrepared() (pagecache.PageChange, error) {
 	s.logger.BeginChange(p.frame)
 	s.applyAppend(p.frame, p.ptr.Offset(), rec, false)
 	tx.pend.applied = true
-	return pagecache.PageChange{Ops: ob, Frame: p.frame}, nil
+	tx.pendChange = pagecache.PageChange{Ops: ob, Frame: p.frame}
+	return tx.pendChange, nil
 }
 
-// Finish ends an applied record (see [Tx.ApplyPrepared]): it releases the tail
-// page's latch and, when logErr is nil, makes the record the transaction's
-// newest ([Tx.Last]). A non-nil logErr means the undo page changed in memory
-// without its WAL record: the store fail-stops and Finish returns its error.
-// Finish returns [ErrTxState] when no applied record is pending.
-func (tx *Tx) Finish(logErr error) error {
+// Finish abandons an applied record (see [Tx.ApplyPrepared]) that cannot be
+// logged, for cause: the undo page changed in memory without its WAL record,
+// so the store fail-stops; Finish releases the tail page's latch and returns
+// the store's error. An applied record is logged only through
+// [Tx.LogApplied], which maintains the active-transaction table under its
+// latch protocol. Finish returns [ErrTxState] when no applied record is
+// pending or cause is nil.
+func (tx *Tx) Finish(cause error) error {
+	if cause == nil {
+		return ErrTxState
+	}
+	return tx.finish(cause)
+}
+
+// finish ends an applied record: it releases the tail page's latch and, when
+// logErr is nil, makes the record the transaction's newest ([Tx.Last]); a
+// non-nil logErr fail-stops the store.
+func (tx *Tx) finish(logErr error) error {
 	if tx.s == nil || !tx.pend.active || !tx.pend.applied {
 		return ErrTxState
 	}
@@ -509,7 +597,7 @@ func (tx *Tx) Finish(logErr error) error {
 // Cancel abandons the prepared record, if any, before it is applied: the tail
 // page's latch is released with nothing changed and the reservation stays
 // available to the next Prepare. An applied record is ended only by
-// [Tx.Finish].
+// [Tx.LogApplied] or [Tx.Finish].
 func (tx *Tx) Cancel() {
 	if tx.s == nil || !tx.pend.active || tx.pend.applied {
 		return
@@ -594,7 +682,14 @@ func (tx *Tx) logTxHdrState(ctx context.Context, typ wal.RecordType, state TxSta
 	s.logger.BeginChange(f)
 	atomic.StoreUint64(&words[base+2], commitTS)
 	atomic.StoreUint64(&words[base+4], uint64(state)|uint64(flags)<<8)
+	// The record ends the transaction: its ATT entry goes, under the shard
+	// latch held across the append (3390 C6).
+	s.att.LockTx(tx.txid)
 	lsn, err := tx.logRecord(&tx.credits, typ)
+	if err == nil {
+		s.att.ClearLocked(tx.txid)
+	}
+	s.att.UnlockTx(tx.txid)
 	s.frames.ExclusiveRelease(f)
 	if err != nil {
 		return 0, s.fail(fmt.Errorf("log TXHDR state %d of %#x: %w", state, tx.txid, err))
@@ -638,7 +733,7 @@ func (tx *Tx) Release() {
 	if tx.pend.applied {
 		// An applied record that the caller never finished: its WAL record
 		// is unknown, so the store fail-stops.
-		_ = tx.Finish(fmt.Errorf("undo record of %#x released unfinished", tx.txid)) // the store's fail-stop error is reported by every later call
+		_ = tx.finish(fmt.Errorf("undo record of %#x released unfinished", tx.txid)) // the store's fail-stop error is reported by every later call
 	}
 	tx.Cancel()
 	tx.unpin()

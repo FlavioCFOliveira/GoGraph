@@ -484,6 +484,17 @@ type tokenCreateLog struct {
 	nameExists bool
 }
 
+// HeldCredits implements [btree.CreditHolder]: a split of TOKENS before the
+// outer leaf change yields the record's credits (FINDING 4652 on task 3436).
+// The nested TOKEN_NAMES insert runs under the outer leaf's latch, where
+// credits must not be re-acquired, so it reports none.
+func (l *tokenCreateLog) HeldCredits() *wal.Credits {
+	if l.inner {
+		return nil
+	}
+	return l.credits
+}
+
 // LogLeaf implements [btree.Logger].
 func (l *tokenCreateLog) LogLeaf(c pagecache.PageChange) error {
 	if !l.inner {

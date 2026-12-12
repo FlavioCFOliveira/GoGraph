@@ -71,10 +71,19 @@ func (f *Forest) Create(ctx context.Context, nodeID uint64) error {
 	key := nodeKey(nodeID)
 	for {
 		err := f.createOnce(ctx, nodeID, key[:])
-		if !errors.Is(err, errNeedSplit) {
+		switch {
+		case errors.Is(err, errNeedSplit):
+			err = f.layer.split(ctx, key[:], 0, int(f.layer.desc.EntryWidth))
+		case errors.Is(err, errEmpty):
+			// The root layer has no root yet: grow it here, holding no
+			// SMO credits and no allocator slot (FINDINGS 4652, 4656).
+			if err = f.layer.growRoot(ctx, 0); errors.Is(err, errDone) {
+				err = nil
+			}
+		default:
 			return err
 		}
-		if err := f.layer.split(ctx, key[:], 0, int(f.layer.desc.EntryWidth)); err != nil {
+		if err != nil {
 			return err
 		}
 	}
@@ -93,9 +102,9 @@ func (f *Forest) createOnce(ctx context.Context, nodeID uint64, key []byte) erro
 		if err != nil {
 			return err
 		}
-		lpe, err := f.layer.lockLeaf(ctx, key)
+		lpe, err := f.layer.lockLeafIn(ctx, key, false)
 		if err != nil {
-			return err
+			return err // errEmpty: Create grows the layer's root, then retries
 		}
 		if err := e.adopt(s, lpe); err != nil {
 			f.layer.abandon(lpe)

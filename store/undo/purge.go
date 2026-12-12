@@ -178,8 +178,16 @@ type ReleasedID struct {
 //
 // It returns the id whose free bit it set, if any; purge then notifies its
 // [PurgeHook]s. rec's Key and Image alias purge's buffer and are valid only
-// during the call. An error means nothing was logged: ctx's error makes purge
-// retry the record at its next pass, any other error fail-stops purge.
+// during the call.
+//
+// An error does not mean that nothing was logged: a purge that needs several
+// WAL records (a chained user key freed batch by batch, with a resumable
+// purge cursor in its KEY_BY_ID entry) may fail after some of them are
+// durable. Purge retries the record from the start, so implementations must
+// be idempotent and resumable: a retry finds the progress already logged and
+// completes the rest. ctx's error and pagecache.ErrWouldBlock (a busy page
+// latch; purge runs under pagecache.TryOnly, format §15.1) make purge retry
+// the record at its next pass; any other error fail-stops purge.
 //
 // The data-side implementation belongs to the record and index layers (tasks
 // 3436 slot free, epoch, chain and page frees; 3425 version guard; 3438 index
@@ -298,6 +306,9 @@ type PurgeStats struct {
 	// Advances counts ADVANCE records; PagesFreed the undo pages they freed;
 	// Deferred the head advances deferred at a full page.
 	Advances, PagesFreed, Deferred uint64
+	// Busy counts passes a busy page latch ended early (try-acquisition,
+	// format §15.1); the pass resumes at its next run.
+	Busy uint64
 	// PurgedThrough is the purged-through commit timestamp.
 	PurgedThrough uint64
 	// History is the number of streams whose head transaction has ended and
@@ -361,7 +372,7 @@ type Purger struct {
 	history       atomic.Int64
 	lag           atomic.Uint64
 
-	starts, exits, passes, txs, recs, actionsN, ids, advances, pagesFreed, deferred atomic.Uint64
+	starts, exits, passes, txs, recs, actionsN, ids, advances, pagesFreed, deferred, busy atomic.Uint64
 }
 
 // freePage is one page an ADVANCE frees.
@@ -548,6 +559,7 @@ func (p *Purger) Stats() PurgeStats {
 		Advances:      p.advances.Load(),
 		PagesFreed:    p.pagesFreed.Load(),
 		Deferred:      p.deferred.Load(),
+		Busy:          p.busy.Load(),
 		PurgedThrough: p.purgedThrough.Load(),
 		History:       int(p.history.Load()),
 		LagTS:         p.lag.Load(),
@@ -571,6 +583,12 @@ func (p *Purger) run(ctx context.Context) {
 		start := time.Now()
 		progress, more, err := p.pass(ctx)
 		metrics.ObserveLatency("undo.purge.pass", time.Since(start))
+		if errors.Is(err, pagecache.ErrWouldBlock) {
+			// A page latch was busy: the pass stopped holding nothing, at a
+			// position it resumes from (format §15.1 try-acquisition).
+			p.busy.Add(1)
+			progress, more, err = false, false, nil
+		}
 		if err != nil {
 			if ctx.Err() != nil {
 				return
@@ -602,7 +620,14 @@ func (p *Purger) run(ctx context.Context) {
 
 // pass runs one purge pass. progress reports that something was purged or
 // freed; more that a bound stopped the pass with work left.
+//
+// The pass runs under pagecache.TryOnly: purge is a background path, so every
+// page latch it takes — its own and those of the RecordPurger and the B+trees
+// it calls — is try-acquired (format §15.1; task 3436 DECISION 4660). A busy
+// latch ends the pass with pagecache.ErrWouldBlock, nothing held and every
+// stream at a position it resumes from.
 func (p *Purger) pass(ctx context.Context) (progress, more bool, err error) {
+	ctx = pagecache.TryOnly(ctx)
 	p.passes.Add(1)
 	if err := p.s.Err(); err != nil {
 		return false, false, err
@@ -956,15 +981,16 @@ func (p *Purger) copy(ctx context.Context, page uint64, first int, dst []uint64,
 					return nil
 				}
 			}
-			if err := s.frames.WaitUnlocked(ctx, f); err != nil {
+			if err := s.frames.WaitUnlockedBound(ctx, f, b); err != nil {
 				return err
 			}
 			continue
 		}
-		if err := s.frames.SharedAcquire(ctx, f); err != nil {
+		ok, err := s.frames.SharedAcquireBound(ctx, f, b)
+		if err != nil {
 			return err
 		}
-		if s.frames.Binding(f) == b && s.frames.State(f).FrameState() == pagecache.FrameBound {
+		if ok {
 			s.arena.CopyWords(f, 0, hdr[:])
 			if len(dst) > 0 {
 				s.arena.CopyWords(f, first, dst)
@@ -972,7 +998,6 @@ func (p *Purger) copy(ctx context.Context, page uint64, first int, dst []uint64,
 			s.frames.SharedRelease(f)
 			return nil
 		}
-		s.frames.SharedRelease(f)
 		attempt = -1
 	}
 }
@@ -1301,8 +1326,8 @@ func (p *Purger) visit(ctx context.Context, i int, tx PurgeTx, page uint64, off,
 	}
 	rel, err := p.actions.PurgeRecord(ctx, tx, &r)
 	if err != nil {
-		if ctx.Err() != nil {
-			return err
+		if ctx.Err() != nil || errors.Is(err, pagecache.ErrWouldBlock) {
+			return err // retried at the next pass, from this record
 		}
 		return p.failWith(fmt.Errorf("purge record %#x of %#x: %w", uint64(r.Ptr), tx.TxID, err))
 	}

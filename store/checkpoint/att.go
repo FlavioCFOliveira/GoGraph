@@ -154,6 +154,30 @@ func (s ATTShard) Unlock() {
 	s.att.shards[s.index].mu.Unlock()
 }
 
+// LockTx locks the shard serving txid's stream: [ATT.Latch] in the form the
+// undo store consumes through its ActiveTxTable interface (store/undo cannot
+// name this package's ATTShard; the txid selects the shard again in every
+// call, so no handle is boxed or allocated). The caller follows the latch
+// protocol of the file comment and releases with [ATT.UnlockTx].
+func (a *ATT) LockTx(txid uint64) {
+	a.shards[mvcc.TxIDStream(txid)%a.n].mu.Lock()
+}
+
+// UnlockTx releases the shard LockTx(txid) locked.
+func (a *ATT) UnlockTx(txid uint64) {
+	a.shards[mvcc.TxIDStream(txid)%a.n].mu.Unlock()
+}
+
+// SetLocked is [ATTShard.Set] for a caller holding LockTx(e.TxID).
+func (a *ATT) SetLocked(e wal.ATTEntry) error {
+	return ATTShard{att: a, index: mvcc.TxIDStream(e.TxID) % a.n}.Set(e)
+}
+
+// ClearLocked is [ATTShard.Clear] for a caller holding LockTx(txid).
+func (a *ATT) ClearLocked(txid uint64) {
+	ATTShard{att: a, index: mvcc.TxIDStream(txid) % a.n}.Clear(txid)
+}
+
 // Capture appends every entry to dst and, per shard, the capture position to
 // pos (pos[i] for shard i), and returns both extended slices. Each shard is
 // captured under its latch, and insertPos — the WAL insert position — is read

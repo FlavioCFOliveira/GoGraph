@@ -425,9 +425,10 @@ func (s *RelStore) layout(w *RelWrite, cur *RelRecord) (relLayout, error) {
 //     stream's home page, an adopted OPEN page, or a fresh page) and the WAL
 //     credits (§15.1, 3390 C8);
 //  2. latch the relationship page exclusively and check that the slot is
-//     unchanged (else start again at 1); latch the new run's dynamic page; for
-//     a fresh page all of this runs inside [pagefile.Allocator.Alloc], whose
-//     new page is latched first (no other goroutine can reach it);
+//     unchanged (else start again at 1); latch the new run's dynamic page —
+//     always after the relationship page, a fresh page too (format §15.1;
+//     FINDING 4650 on task 3436); for a fresh page all of this runs inside
+//     [pagefile.Allocator.Alloc];
 //  3. prepare the UPDATE undo record, latch the space-map page when the
 //     page's space class changes, apply the run, the class and the slot to the
 //     frames, and log one WRITE record through [undo.Tx.LogWrite]; release the
@@ -474,7 +475,7 @@ func (s *RelStore) Write(ctx context.Context, w *RelWrite, id uint64, plan RelPl
 		if w.enc.inRun && w.space.fresh {
 			lsn, err = s.writeFresh(ctx, w, cur, &l, page, slot)
 		} else {
-			lsn, err = s.writeLatched(ctx, w, cur, &l, page, slot, pagecache.UnmappedFrame)
+			lsn, err = s.writeLatched(ctx, w, cur, &l, page, slot, false)
 		}
 		if errors.Is(err, errRetry) || errors.Is(err, errSpaceLost) {
 			continue
@@ -493,7 +494,9 @@ func (s *RelStore) endWrite(w *RelWrite) {
 // prepare runs step 1 after the plan: undo reservation, pin, run place and
 // WAL credits. It holds no latch.
 func (s *RelStore) prepare(ctx context.Context, w *RelWrite, cur *RelRecord, page uint64) error {
-	if err := w.Tx.Reserve(ctx, undo.UpdateBytes(0, RelImageBytes(cur.Slot.Header))); err != nil {
+	// w.credits may be held from an earlier attempt of this write: an undo
+	// page link yields them (FINDING 4652 on task 3436).
+	if err := w.Tx.ReserveHolding(ctx, undo.UpdateBytes(0, RelImageBytes(cur.Slot.Header)), &w.credits); err != nil {
 		return err
 	}
 	w.pin.release(&s.io)
@@ -521,7 +524,8 @@ func (s *RelStore) prepare(ctx context.Context, w *RelWrite, cur *RelRecord, pag
 // writeFresh runs the latched part of a write whose body goes to a fresh
 // dynamic page inside the allocator's apply step, so the page's INIT, its
 // space-map MAP_SET and the relationship change are one WRITE record (§6,
-// §14.5).
+// §14.5). writeLatched binds the fresh page after it latched the relationship
+// page.
 func (s *RelStore) writeFresh(ctx context.Context, w *RelWrite, cur *RelRecord, l *relLayout, page uint64, slot int) (int64, error) {
 	var lsn int64
 	stream := uint32(w.Tx.Stream()) //nolint:gosec // G115: stream < MaxUndoStreams
@@ -530,12 +534,9 @@ func (s *RelStore) writeFresh(ctx context.Context, w *RelWrite, cur *RelRecord, 
 		if _, err := s.dyn.io.pager.Fault(ctx, pagefile.FileKindProps, al.MapPage); err != nil {
 			return err
 		}
-		df, err := s.dyn.io.pager.NewPage(ctx, pagefile.FileKindProps, al.Page)
-		if err != nil {
-			return err
-		}
 		w.space.page, w.space.mapPage, w.space.first = al.Page, al.MapPage, 0
-		lsn, err = s.writeLatched(ctx, w, cur, l, page, slot, df)
+		var err error
+		lsn, err = s.writeLatched(ctx, w, cur, l, page, slot, true)
 		return err
 	})
 	if err != nil {
@@ -545,14 +546,16 @@ func (s *RelStore) writeFresh(ctx context.Context, w *RelWrite, cur *RelRecord, 
 	return lsn, nil
 }
 
-// writeLatched runs steps 2 and 3 of [RelStore.Write]. freshFrame is the
-// exclusively latched frame of a fresh dynamic page (writeFresh), else
-// UnmappedFrame; writeLatched releases it on every path.
+// writeLatched runs steps 2 and 3 of [RelStore.Write]. fresh reports a body
+// that goes to the fresh dynamic page w.space.page (writeFresh): it is bound
+// with pagecache.Pager.NewPage after the relationship page is latched, the
+// one order every path follows (§15.1; FINDING 4650 on task 3436). Every
+// latch is released on every path.
 func (s *RelStore) writeLatched(ctx context.Context, w *RelWrite, cur *RelRecord, l *relLayout,
-	page uint64, slot int, freshFrame uint32,
+	page uint64, slot int, fresh bool,
 ) (int64, error) {
 	frames := s.io.frames
-	df, mf := freshFrame, pagecache.UnmappedFrame
+	df, mf := pagecache.UnmappedFrame, pagecache.UnmappedFrame
 	release := func() {
 		if mf != pagecache.UnmappedFrame {
 			frames.ExclusiveRelease(mf)
@@ -583,12 +586,18 @@ func (s *RelStore) writeLatched(ctx context.Context, w *RelWrite, cur *RelRecord
 
 	// The new run's dynamic page, latched after the relationship page
 	// (§15.1).
-	fresh := freshFrame != pagecache.UnmappedFrame
 	var dh dynHead
 	var want pagefile.SpaceCode
 	needMap := false
 	if w.enc.inRun {
-		if !fresh {
+		if fresh {
+			df, err = s.dyn.io.pager.NewPage(ctx, pagefile.FileKindProps, w.space.page)
+			if err != nil {
+				df = pagecache.UnmappedFrame
+				release()
+				return 0, err
+			}
+		} else {
 			df, dh, err = s.dyn.latchPlace(ctx, &w.space)
 			if err != nil {
 				release()

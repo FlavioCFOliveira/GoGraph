@@ -262,11 +262,20 @@ func (t *Tree) openRoot(ctx context.Context, mode readMode, p *path, failed *uin
 
 // descend walks from the root to the page of level toLevel (0: leaf) whose
 // key range covers key. Every visited page is entered before its parent is
-// validated (optimistic lock coupling); in shared mode each page is S-latched
-// before its parent is released. On success the path's deepest step is open
-// (optimistic or S) and every ancestor has been validated or released. A tree
-// lower than toLevel stops at its root. errEmpty reports a tree without root
-// (the holder is open).
+// validated (optimistic lock coupling); in shared mode each page below the
+// root is S-latched before its parent is released. On success the path's
+// deepest step is open (optimistic or S) and every ancestor has been validated
+// or released. A tree lower than toLevel stops at its root. errEmpty reports a
+// tree without root (the holder is open).
+//
+// In shared mode the root holder is released before the root is latched:
+// structure modifications latch the root before its holder (format §15.1,
+// shared metadata last), so holding the holder's S latch while waiting for
+// the root's would close a cycle with a root split, a root shrink or a forest
+// drop (FINDING 4649 on task 3436). The root page number read under the
+// holder may then be stale; a latched root that no longer conforms or lost its
+// ROOT flag restarts the descent when the holder names another root now, and
+// is corruption only when the holder still names it ([Tree.staleRoot]).
 func (t *Tree) descend(ctx context.Context, key []byte, toLevel int, mode readMode, p *path, failed *uint32) error {
 	e := t.env
 	p.depth = 0
@@ -277,6 +286,11 @@ func (t *Tree) descend(ctx context.Context, key []byte, toLevel int, mode readMo
 		return errEmpty
 	}
 	page, parent, expect := p.root, &p.holder, -1
+	detached := p.holder.latch == latchS
+	if detached {
+		e.close(&p.holder)
+		parent = nil
+	}
 	for d := range MaxTreeHeight {
 		var r fref
 		if p.own != nil && page == p.own.page {
@@ -291,17 +305,26 @@ func (t *Tree) descend(ctx context.Context, key []byte, toLevel int, mode readMo
 		p.steps[d] = step{r: r, slot: -1}
 		p.depth = d + 1
 		cur := &p.steps[d]
-		if !e.valid(parent) {
-			*failed = parent.f
-			return errRestart
+		if parent != nil {
+			if !e.valid(parent) {
+				*failed = parent.f
+				return errRestart
+			}
+			e.close(parent)
 		}
-		e.close(parent)
 		cur.n = cur.r.header()
 		if reason, ok := cur.n.conforms(t.desc, t.owner, expect); !ok {
+			if d == 0 && detached {
+				return t.staleRoot(ctx, p, failed, reason)
+			}
 			return e.failOrRestart(&cur.r, failed, reason)
 		}
 		if cur.n.isRoot() != (d == 0) {
-			return e.failOrRestart(&cur.r, failed, "B+tree ROOT flag does not match the page's position")
+			const reason = "B+tree ROOT flag does not match the page's position"
+			if d == 0 && detached {
+				return t.staleRoot(ctx, p, failed, reason)
+			}
+			return e.failOrRestart(&cur.r, failed, reason)
 		}
 		if int(cur.n.level) <= toLevel {
 			return nil
@@ -317,6 +340,29 @@ func (t *Tree) descend(ctx context.Context, key []byte, toLevel int, mode readMo
 		page, parent, expect = child, &cur.r, int(cur.n.level)-1
 	}
 	return e.failOrRestart(&p.steps[p.depth-1].r, failed, "B+tree deeper than MaxTreeHeight")
+}
+
+// staleRoot resolves a failed check on the root page of a shared-mode descent
+// that released the root holder before latching the root (see
+// [Tree.descend]). It releases the path, re-reads the root page number
+// optimistically, and returns errRestart when the holder no longer names the
+// page — a split, shrink or drop changed the root meanwhile — or cannot be
+// read consistently now; it reports corruption only when the holder still
+// names the page that failed the check (§1.4 rule 7).
+func (t *Tree) staleRoot(ctx context.Context, p *path, failed *uint32, reason string) error {
+	e := t.env
+	page := p.steps[0].r.page
+	*failed = p.steps[0].r.f
+	e.releasePath(p)
+	var q path
+	var qf uint32
+	err := t.openRoot(ctx, modeOptimistic, &q, &qf)
+	same := err == nil && q.root == page && e.valid(&q.holder)
+	e.releasePath(&q)
+	if !same {
+		return errRestart
+	}
+	return corrupt(e.kind, page, reason)
 }
 
 // ---- reading entries from a frame (atomic loads, §1.3) ----

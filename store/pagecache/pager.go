@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"runtime"
 	"sync/atomic"
 
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
@@ -344,6 +345,30 @@ func (p *Pager) Fault(ctx context.Context, k pagefile.FileKind, page uint64) (ui
 	return p.fault(ctx, k, page, nil)
 }
 
+// LatchExclusive makes page of data file k resident and returns its frame with
+// the exclusive latch held and the binding checked: the fault, then
+// [FrameTable.ExclusiveAcquireBound], faulting again whenever the frame was
+// rebound meanwhile. It is the one way to latch a page while other latches are
+// held: the wait never lands on a frame eviction gave to another page (sprint
+// 382 task 3436, FINDING 4651). Under a [TryOnly] context a held latch fails
+// with [ErrWouldBlock]. Errors are those of [Pager.Fault] and ctx's.
+func (p *Pager) LatchExclusive(ctx context.Context, k pagefile.FileKind, page uint64) (uint32, error) {
+	b := MakeBinding(uint8(k), page)
+	for {
+		f, err := p.fault(ctx, k, page, nil)
+		if err != nil {
+			return UnmappedFrame, err
+		}
+		ok, err := p.frames.ExclusiveAcquireBound(ctx, f, b)
+		if err != nil {
+			return UnmappedFrame, err
+		}
+		if ok {
+			return f, nil
+		}
+	}
+}
+
 // fault is [Pager.Fault] for the default access strategy (r == nil) or for
 // scan ring r ([Ring.Fault]): with a ring, a hit raises the usage counter to
 // 1 at most and a miss fills a frame recycled by the ring (task 3403).
@@ -367,9 +392,15 @@ func (p *Pager) fault(ctx context.Context, k pagefile.FileKind, page uint64, r *
 				return f, nil
 			}
 			// Another goroutine is filling the frame (or eviction is detaching
-			// it): wait for its exclusive latch, then look again.
-			if err := p.frames.WaitUnlocked(ctx, f); err != nil {
+			// it): wait for its exclusive latch, then look again. The wait
+			// ends early when the frame passes to another page, so a caller
+			// holding a latch never waits on an unrelated page.
+			if err := p.frames.WaitUnlockedBound(ctx, f, b); err != nil {
 				return UnmappedFrame, err
+			}
+			if !p.frames.Holds(f, b) {
+				// A stale entry that eviction is removing: let it finish.
+				runtime.Gosched()
 			}
 			continue
 		}
@@ -377,6 +408,10 @@ func (p *Pager) fault(ctx context.Context, k pagefile.FileKind, page uint64, r *
 		if err != nil {
 			return UnmappedFrame, err
 		}
+		// FILLING before the page-table entry is visible: a concurrent
+		// faulter that finds the entry waits for this fill
+		// ([FrameTable.Holds]) instead of spinning on a FREE frame.
+		p.frames.SetFrameState(f, FrameFilling)
 		got, installed, err := p.pages.Bind(fileIdx, page, f)
 		if err != nil {
 			p.drop(f, r, slot)
@@ -385,12 +420,11 @@ func (p *Pager) fault(ctx context.Context, k pagefile.FileKind, page uint64, r *
 		if !installed {
 			// A concurrent fault of the same page won: share its read.
 			p.drop(f, r, slot)
-			if err := p.frames.WaitUnlocked(ctx, got); err != nil {
+			if err := p.frames.WaitUnlockedBound(ctx, got, b); err != nil {
 				return UnmappedFrame, err
 			}
 			continue
 		}
-		p.frames.SetFrameState(f, FrameFilling)
 		if err := p.fill(ctx, f, file, k, page); err != nil {
 			p.pages.Unbind(fileIdx, page, f)
 			p.drop(f, r, slot)
@@ -484,21 +518,27 @@ func (p *Pager) newPage(ctx context.Context, k pagefile.FileKind, page uint64, r
 			return UnmappedFrame, err
 		}
 		if f, ok := p.pages.Lookup(fileIdx, page); ok {
-			if err := p.frames.ExclusiveAcquire(ctx, f); err != nil {
+			got, err := p.frames.ExclusiveAcquireBound(ctx, f, b)
+			if err != nil {
 				return UnmappedFrame, err
 			}
-			if p.frames.Binding(f) == b && p.frames.State(f).FrameState() == FrameBound {
+			if got {
 				p.zero(f)
 				p.touch(f, r)
 				return f, nil
 			}
-			p.frames.ExclusiveRelease(f)
+			if !p.frames.Holds(f, b) {
+				// The entry was stale or is being removed: let its owner
+				// finish before looking again.
+				runtime.Gosched()
+			}
 			continue
 		}
 		f, slot, err := p.acquire(ctx, r)
 		if err != nil {
 			return UnmappedFrame, err
 		}
+		p.frames.SetFrameState(f, FrameFilling) // see fault
 		_, installed, err := p.pages.Bind(fileIdx, page, f)
 		if err != nil {
 			p.drop(f, r, slot)
@@ -628,20 +668,20 @@ func (p *Pager) ReadPage(ctx context.Context, k pagefile.FileKind, page uint64, 
 					return nil
 				}
 			}
-			if err := p.frames.WaitUnlocked(ctx, f); err != nil {
+			if err := p.frames.WaitUnlockedBound(ctx, f, b); err != nil {
 				return err
 			}
 			continue
 		}
-		if err := p.frames.SharedAcquire(ctx, f); err != nil {
+		ok, err := p.frames.SharedAcquireBound(ctx, f, b)
+		if err != nil {
 			return err
 		}
-		if p.frames.Binding(f) == b && p.frames.State(f).FrameState() == FrameBound {
+		if ok {
 			p.arena.CopyWords(f, 0, dst[:])
 			p.frames.SharedRelease(f)
 			return nil
 		}
-		p.frames.SharedRelease(f)
 		attempt = -1 // the frame was rebound: fault again, optimistically first
 	}
 }

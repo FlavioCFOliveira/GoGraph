@@ -127,6 +127,9 @@ func (t *Tree) growRoot(ctx context.Context, _ uint64) error {
 	if t.where == rootInLayer {
 		return corrupt(e.kind, 0, "dense sub-tree without a root page")
 	}
+	if err := e.prefaultMaps(ctx, t.holderMeta()); err != nil {
+		return err
+	}
 	s, err := e.newSMO(ctx)
 	if err != nil {
 		return err
@@ -276,6 +279,8 @@ func (t *Tree) splitOnce(ctx context.Context, key []byte, lvl, need int) error {
 			if _, err := e.pager.Fault(ctx, e.kind, holderLeaf); err != nil {
 				return err
 			}
+		} else if err := e.prefaultMaps(ctx, t.holderMeta()); err != nil {
+			return err
 		}
 	}
 	s, err := e.newSMO(ctx)
@@ -440,6 +445,10 @@ func (t *Tree) mergeOnce(ctx context.Context, key []byte, lvl int) (bool, error)
 	if j < 0 || j >= pcount {
 		return pcount == 0, nil
 	}
+	// R, the page the merge retires, is the node or its right sibling.
+	if err := e.prefaultMaps(ctx, 0, ns.r.page, ns.n.right); err != nil {
+		return false, err
+	}
 	s, err := e.newSMO(ctx)
 	if err != nil {
 		return false, err
@@ -569,6 +578,14 @@ func (t *Tree) mergeOnce(ctx context.Context, key []byte, lvl int) (bool, error)
 // child (SMO root shrink).
 func (t *Tree) shrinkRoot(ctx context.Context, rs *step, holderLeaf uint64) error {
 	e := t.env
+	if err := e.prefaultMaps(ctx, t.holderMeta(), rs.r.page); err != nil {
+		return err
+	}
+	if t.where == rootInLayer {
+		if _, err := e.pager.Fault(ctx, e.kind, holderLeaf); err != nil {
+			return err
+		}
+	}
 	s, err := e.newSMO(ctx)
 	if err != nil {
 		return err

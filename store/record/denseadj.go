@@ -114,6 +114,10 @@ func (l *denseLog) AbandonFill() {
 	}
 }
 
+// HeldCredits implements [btree.CreditHolder]: a split before the leaf change
+// yields the record's credits (FINDING 4652 on task 3436).
+func (l *denseLog) HeldCredits() *wal.Credits { return l.credits }
+
 // LogLeaf implements [btree.Logger].
 func (l *denseLog) LogLeaf(c pagecache.PageChange) error {
 	l.called = true
@@ -331,7 +335,9 @@ func (s *DenseStore) insertEntry(ctx context.Context, w *AdjWrite, node uint64, 
 	k.put(&w.key)
 	tree := s.forest.Subtree(node)
 	for attempt := 0; ; attempt++ {
-		if err := w.Tx.Reserve(ctx, undo.UpdateBytes(DenseKeyBytes, 0)); err != nil {
+		// w.credits may be held from an earlier record of this AddAdj: an
+		// undo page link yields them (FINDING 4652 on task 3436).
+		if err := w.Tx.ReserveHolding(ctx, undo.UpdateBytes(DenseKeyBytes, 0), &w.credits); err != nil {
 			return err
 		}
 		if err := s.topUpCredits(ctx, w); err != nil {
@@ -353,6 +359,9 @@ func (s *DenseStore) insertEntry(ctx context.Context, w *AdjWrite, node uint64, 
 		case errors.Is(err, btree.ErrKeyExists):
 			return fmt.Errorf("%w: dense entry of node %d relationship %d", ErrDuplicateEntry, node, k.RelID)
 		case errors.Is(err, btree.ErrTreeNotFound) && attempt < denseCreateAttempts:
+			// The sub-tree create is an SMO that takes its own credits:
+			// hold none meanwhile (FINDING 4652); the next attempt tops up.
+			s.wal.ReleaseCredits(&w.credits)
 			if cerr := s.forest.Create(ctx, node); cerr != nil && !errors.Is(cerr, btree.ErrTreeExists) {
 				return cerr
 			}
@@ -410,7 +419,7 @@ func (s *DenseStore) updateEntry(ctx context.Context, w *AdjWrite, node uint64, 
 		nw = weight
 	}
 	k.put(&w.key)
-	if err := w.Tx.Reserve(ctx, undo.UpdateBytes(DenseKeyBytes, len(image))); err != nil {
+	if err := w.Tx.ReserveHolding(ctx, undo.UpdateBytes(DenseKeyBytes, len(image)), &w.credits); err != nil {
 		return false, err
 	}
 	if err := s.topUpCredits(ctx, w); err != nil {
@@ -673,6 +682,7 @@ func (s *DenseStore) AddAdj(ctx context.Context, w *AdjWrite, node uint64, t uin
 // w.blockStamp) and, when it did not stay inline, the new entry k, then
 // records the degree deltas.
 func (s *DenseStore) finishMove(ctx context.Context, w *AdjWrite, node uint64, k DenseKey, weight uint64) error {
+	s.wal.ReleaseCredits(&w.credits) // the create SMO takes its own (FINDING 4652)
 	if err := s.forest.Create(ctx, node); err != nil && !errors.Is(err, btree.ErrTreeExists) {
 		return err
 	}

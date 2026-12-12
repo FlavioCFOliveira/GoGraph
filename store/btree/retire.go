@@ -312,6 +312,9 @@ func (f *Forest) drop(ctx context.Context, nodeID uint64, empty bool) (bool, err
 			return false, err
 		}
 	}
+	if err := e.prefaultMaps(ctx, 0, pages...); err != nil {
+		return false, err
+	}
 	s, err := e.newSMO(ctx)
 	if err != nil {
 		return false, err
@@ -335,10 +338,18 @@ func (f *Forest) drop(ctx context.Context, nodeID uint64, empty bool) (bool, err
 		e.release(s)
 		return false, nil
 	}
-	lpe, err := f.layer.lockLeaf(ctx, key[:])
+	// No root grow inside the SMO (FINDINGS 4652, 4656 on task 3436): an
+	// empty layer means the sub-tree's entry went away since the read.
+	lpe, err := f.layer.lockLeafIn(ctx, key[:], false)
 	if err != nil {
 		e.release(s)
-		return false, err
+		if !errors.Is(err, errEmpty) {
+			return false, err
+		}
+		if empty {
+			return false, nil
+		}
+		return false, fmt.Errorf("%w: dense node %d changed during its drop", ErrTreeNotFound, nodeID)
 	}
 	if err := e.adopt(s, lpe); err != nil {
 		f.layer.abandon(lpe)

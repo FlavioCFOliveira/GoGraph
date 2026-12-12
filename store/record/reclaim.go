@@ -113,8 +113,9 @@ type ReclaimStats struct {
 	// Retired counts pages handed in; Freed pages returned to FREE; Dropped
 	// retirements not queued because the queue was full (they stay RETIRED
 	// and are found by the next Recover); Recovered RETIRED pages queued by
-	// Recover; Records the PAGE_FREE records appended.
-	Retired, Freed, Dropped, Recovered, Records uint64
+	// Recover; Records the PAGE_FREE records appended; Busy the passes a
+	// busy space-map latch ended (try-acquisition, format §15.1).
+	Retired, Freed, Dropped, Recovered, Records, Busy uint64
 	// Running reports whether the worker goroutine is alive.
 	Running bool
 }
@@ -162,7 +163,7 @@ type PageReclaimer struct {
 	credits wal.Credits
 	changes [1]pagecache.PageChange
 
-	retired, freed, dropped, recovered, records atomic.Uint64
+	retired, freed, dropped, recovered, records, busy atomic.Uint64
 }
 
 // NewPageReclaimer returns the reclaimer over cfg. It fails with an error
@@ -313,7 +314,7 @@ func (r *PageReclaimer) Stats() ReclaimStats {
 	return ReclaimStats{
 		Queued: q, Capacity: r.max,
 		Retired: r.retired.Load(), Freed: r.freed.Load(), Dropped: r.dropped.Load(),
-		Recovered: r.recovered.Load(), Records: r.records.Load(),
+		Recovered: r.recovered.Load(), Records: r.records.Load(), Busy: r.busy.Load(),
 		Running: r.running.Load(),
 	}
 }
@@ -333,7 +334,14 @@ func (r *PageReclaimer) run(ctx context.Context) {
 			r.wakePending.Store(false)
 		case <-timer.C:
 		}
-		n, err := r.pass(ctx, reclaimPassPages)
+		// Background path: every page latch is try-acquired (format §15.1,
+		// task 3436 DECISION 4660). A busy map page requeues its batch
+		// (pass) and the worker backs off.
+		n, err := r.pass(pagecache.TryOnly(ctx), reclaimPassPages)
+		if errors.Is(err, pagecache.ErrWouldBlock) {
+			r.busy.Add(1)
+			n, err = 0, nil
+		}
 		if err != nil {
 			if ctx.Err() != nil {
 				return

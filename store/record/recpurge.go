@@ -605,6 +605,11 @@ type purgeLeafLogger struct {
 	leafOnly bool
 }
 
+// HeldCredits implements btree.CreditHolder: a split of the free-id tree
+// before the leaf change yields the record's credits (FINDING 4652 on task
+// 3436).
+func (l *purgeLeafLogger) HeldCredits() *wal.Credits { return &l.p.credits }
+
 // LogLeaf implements btree.Logger.
 func (l *purgeLeafLogger) LogLeaf(change pagecache.PageChange) error {
 	if l.leafOnly {

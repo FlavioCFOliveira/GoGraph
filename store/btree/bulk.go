@@ -391,6 +391,9 @@ func (t *Tree) retireLevel(ctx context.Context, first uint64, lvl int) error {
 // publishRoot sets t's root from old to root in one SMO record (root grow).
 func (t *Tree) publishRoot(ctx context.Context, old, root uint64) error {
 	e := t.env
+	if err := e.prefaultMaps(ctx, t.holderMeta(), old); err != nil {
+		return err
+	}
 	s, err := e.newSMO(ctx)
 	if err != nil {
 		return err
@@ -399,7 +402,10 @@ func (t *Tree) publishRoot(ctx context.Context, old, root uint64) error {
 	var holder *pageEdit
 	if t.where == rootInLayer {
 		key := nodeKey(t.node)
-		lpe, err := t.forest.layer.lockLeaf(ctx, key[:])
+		lpe, err := t.forest.layer.lockLeafIn(ctx, key[:], false)
+		if errors.Is(err, errEmpty) {
+			return fmt.Errorf("%w: dense node %d", ErrTreeNotFound, t.node)
+		}
 		if err != nil {
 			return err
 		}

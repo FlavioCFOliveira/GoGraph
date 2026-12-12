@@ -41,42 +41,31 @@ func (io *frameIO) copyWords(ctx context.Context, k pagefile.FileKind, page uint
 					return nil
 				}
 			}
-			if err := io.frames.WaitUnlocked(ctx, f); err != nil {
+			if err := io.frames.WaitUnlockedBound(ctx, f, b); err != nil {
 				return err
 			}
 			continue
 		}
-		if err := io.frames.SharedAcquire(ctx, f); err != nil {
+		ok, err := io.frames.SharedAcquireBound(ctx, f, b)
+		if err != nil {
 			return err
 		}
-		if io.frames.Binding(f) == b && io.frames.State(f).FrameState() == pagecache.FrameBound {
+		if ok {
 			io.arena.CopyWords(f, 0, head)
 			io.arena.CopyWords(f, first, dst)
 			io.frames.SharedRelease(f)
 			return nil
 		}
-		io.frames.SharedRelease(f)
 		attempt = -1 // rebound: fault again, optimistically first
 	}
 }
 
 // latchX makes page of file k resident and returns its frame with the
-// exclusive latch held, faulting again when the frame was rebound meanwhile.
+// exclusive latch held ([pagecache.Pager.LatchExclusive]): the wait gives up
+// and faults again when eviction hands the frame to another page, so a caller
+// holding other latches never waits on an unrelated page (FINDING 4651).
 func (io *frameIO) latchX(ctx context.Context, k pagefile.FileKind, page uint64) (uint32, error) {
-	b := pagecache.MakeBinding(uint8(k), page)
-	for {
-		f, err := io.pager.Fault(ctx, k, page)
-		if err != nil {
-			return pagecache.UnmappedFrame, err
-		}
-		if err := io.frames.ExclusiveAcquire(ctx, f); err != nil {
-			return pagecache.UnmappedFrame, err
-		}
-		if io.frames.Binding(f) == b && io.frames.State(f).FrameState() == pagecache.FrameBound {
-			return f, nil
-		}
-		io.frames.ExclusiveRelease(f)
-	}
+	return io.pager.LatchExclusive(ctx, k, page)
 }
 
 // pin faults page of file k and pins its frame, so it stays resident until

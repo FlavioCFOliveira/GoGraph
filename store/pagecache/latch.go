@@ -2,6 +2,7 @@ package pagecache
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"runtime"
@@ -139,10 +140,42 @@ func (t *FrameTable) Validate(f uint32, v Version) bool {
 // It is the fallback of an optimistic reader that failed its bounded retries
 // (3390 C4): the reader then retries optimistically, and takes the shared latch
 // only after a bounded number of such park cycles.
+//
+// WaitUnlocked waits on the frame whatever page it holds. A caller that holds
+// another latch and found f through a page-table lookup or a fault uses
+// [FrameTable.WaitUnlockedBound] instead: eviction may hand f to another page
+// meanwhile, whose holder may wait for the caller's latch.
 func (t *FrameTable) WaitUnlocked(ctx context.Context, f uint32) error {
+	_, err := t.waitUnlocked(ctx, f, anyBinding)
+	return err
+}
+
+// WaitUnlockedBound is [FrameTable.WaitUnlocked] for a frame the caller
+// expects to hold page b: it also returns, with nil, as soon as f neither
+// holds b nor is being filled ([FrameTable.Holds]). The caller then looks the
+// page up again. A goroutine that holds a latch never waits on a frame that
+// eviction gave to another page (sprint 382 task 3436, FINDING 4651).
+func (t *FrameTable) WaitUnlockedBound(ctx context.Context, f uint32, b Binding) error {
+	_, err := t.waitUnlocked(ctx, f, b)
+	return err
+}
+
+// waitUnlocked is WaitUnlocked; with want other than anyBinding it stops
+// (false, nil) once f stops holding want.
+func (t *FrameTable) waitUnlocked(ctx context.Context, f uint32, want Binding) (bool, error) {
 	for spins := 0; ; spins++ {
-		if t.state[f].Load()&bitX == 0 {
-			return nil
+		if want != anyBinding && !t.Holds(f, want) {
+			return false, nil
+		}
+		st := t.state[f].Load()
+		if st&bitX == 0 {
+			return true, nil
+		}
+		if want != anyBinding && st&frameStateMask != uint64(FrameFilling)<<frameStateShift && tryOnly(ctx) {
+			// A try-only caller does not wait for a latch holder; it retries
+			// (and, past its optimistic attempts, try-acquires) instead. A
+			// fill is I/O, not a latch hold, and is waited for.
+			return true, nil
 		}
 		if spins < spinAttempts {
 			if spins > 0 {
@@ -150,11 +183,71 @@ func (t *FrameTable) WaitUnlocked(ctx context.Context, f uint32) error {
 			}
 			continue
 		}
-		if err := t.park(ctx, f, waitUnlocked); err != nil {
-			return err
+		if err := t.park(ctx, f, waitUnlocked, want); err != nil {
+			if errors.Is(err, errRebound) {
+				return false, nil
+			}
+			return false, err
 		}
 		spins = 0
 	}
+}
+
+// ErrWouldBlock is returned by a binding-checked page-latch acquisition
+// ([FrameTable.ExclusiveAcquireBound], [FrameTable.SharedAcquireBound],
+// [Pager.LatchExclusive], [Pager.NewPage] on a resident page) made under a
+// [TryOnly] context when the latch is held: nothing is held then. The
+// background caller releases everything it holds and retries later.
+var ErrWouldBlock = errors.New("pagecache: page latch busy (try-only acquisition)")
+
+// tryOnlyKey is the context key of [TryOnly].
+type tryOnlyKey struct{}
+
+// TryOnly returns a copy of ctx under which every binding-checked page-latch
+// acquisition of this package is a try-acquisition: it fails at once with
+// [ErrWouldBlock] instead of spinning or parking behind a holder, and
+// [FrameTable.WaitUnlockedBound] returns at once instead of waiting for a
+// latch holder (a page being filled is still waited for: the fill is I/O, not
+// a latch hold). Background paths — purge, page reclamation, undo purge — run
+// under it, as format §15.1 requires ("background paths use try-acquisition
+// only"; sprint 382 task 3436, coordinator DECISION 4660), so they never wait
+// on a foreground writer while holding latches. Faults, I/O slots and free
+// frames are still waited for, honouring ctx.
+//
+// The mode is a property of the whole background operation, carried as a
+// context value like its deadline; it is read only on the blocked path, so an
+// uncontended acquisition pays nothing for it.
+func TryOnly(ctx context.Context) context.Context {
+	return context.WithValue(ctx, tryOnlyKey{}, true)
+}
+
+// IsTryOnly reports whether ctx was derived from [TryOnly].
+func IsTryOnly(ctx context.Context) bool { return tryOnly(ctx) }
+
+func tryOnly(ctx context.Context) bool {
+	v, _ := ctx.Value(tryOnlyKey{}).(bool)
+	return v
+}
+
+// anyBinding is the binding argument of a wait that does not depend on the
+// page a frame holds. Its reserved bits (56-63) are not all ones, so it is
+// neither a page binding nor [Unbound].
+const anyBinding = Binding(^uint64(0) &^ (uint64(1) << 63))
+
+// errRebound is the internal result of a park whose frame stopped holding the
+// page the waiter expects.
+var errRebound = errors.New("pagecache: frame rebound")
+
+// Holds reports whether frame f holds page b, or is being filled (FILLING,
+// not yet bound): a frame a goroutine may wait on for b without risking a
+// wait on an unrelated page. A fill holds only its frame's exclusive latch
+// and an I/O slot, so waiting on any filling frame ends when its read ends.
+func (t *FrameTable) Holds(f uint32, b Binding) bool {
+	got := Binding(t.binding[f].Load())
+	if got == b {
+		return true
+	}
+	return got == Unbound && t.state[f].Load()&frameStateMask == uint64(FrameFilling)<<frameStateShift
 }
 
 // --- shared mode -----------------------------------------------------------
@@ -187,16 +280,50 @@ func (t *FrameTable) SharedTryAcquire(f uint32) bool {
 // The shared latch is not the routine read path (optimistic reads are); it
 // serves write-back copies, hint writes and readers past their park cycles.
 // A holder must check [FrameTable.Binding] after acquiring: the frame may have
-// been rebound before the acquisition.
+// been rebound before the acquisition. A caller that holds another latch uses
+// [FrameTable.SharedAcquireBound].
 func (t *FrameTable) SharedAcquire(ctx context.Context, f uint32) error {
+	_, err := t.sharedAcquire(ctx, f, anyBinding)
+	return err
+}
+
+// SharedAcquireBound takes the shared latch of frame f for page b. It returns
+// true holding the latch when f is BOUND to b; false, holding nothing, when f
+// stopped holding b before or while it waited — eviction detached it, and it
+// may now hold another page whose holder waits for the caller's latches
+// (sprint 382 task 3436, FINDING 4651). The caller then faults the page again.
+// It returns ctx's error if ctx ends first; nothing is held then.
+func (t *FrameTable) SharedAcquireBound(ctx context.Context, f uint32, b Binding) (bool, error) {
+	ok, err := t.sharedAcquire(ctx, f, b)
+	if !ok || err != nil {
+		return false, err
+	}
+	if !t.boundTo(f, b) {
+		t.SharedRelease(f)
+		return false, nil
+	}
+	return true, nil
+}
+
+// sharedAcquire is SharedAcquire; with want other than anyBinding it gives up
+// (false, nil) once f stops holding want.
+func (t *FrameTable) sharedAcquire(ctx context.Context, f uint32, want Binding) (bool, error) {
 	w := &t.state[f]
 	for spins := 0; ; spins++ {
 		s := w.Load()
 		if !sharedBlocked(s) {
 			if w.CompareAndSwap(s, s+sharedOne) {
-				return nil
+				return true, nil
 			}
 			continue
+		}
+		if want != anyBinding {
+			if !t.Holds(f, want) {
+				return false, nil
+			}
+			if tryOnly(ctx) {
+				return false, ErrWouldBlock
+			}
 		}
 		if spins < spinAttempts {
 			if spins > 0 {
@@ -204,11 +331,19 @@ func (t *FrameTable) SharedAcquire(ctx context.Context, f uint32) error {
 			}
 			continue
 		}
-		if err := t.park(ctx, f, waitShared); err != nil {
-			return err
+		if err := t.park(ctx, f, waitShared, want); err != nil {
+			if errors.Is(err, errRebound) {
+				return false, nil
+			}
+			return false, err
 		}
 		spins = 0
 	}
+}
+
+// boundTo reports whether frame f, latched by the caller, is BOUND to b.
+func (t *FrameTable) boundTo(f uint32, b Binding) bool {
+	return Binding(t.binding[f].Load()) == b && t.state[f].Load()&frameStateMask == uint64(FrameBound)<<frameStateShift
 }
 
 // SharedRelease releases one shared latch of frame f. It wakes the frame's
@@ -264,16 +399,57 @@ func (t *FrameTable) ExclusiveTryAcquire(f uint32) bool {
 //
 // A holder must check [FrameTable.Binding] after acquiring, as for the shared
 // latch. Per §15.1 and 3390 C8, nothing that can wait (I/O, a WAL force, a free
-// frame) is awaited while X is held, except along the fixed latch order.
+// frame) is awaited while X is held, except along the fixed latch order. A
+// caller that holds another latch, or addresses a page rather than a free
+// frame, uses [FrameTable.ExclusiveAcquireBound] or [Pager.LatchExclusive].
 func (t *FrameTable) ExclusiveAcquire(ctx context.Context, f uint32) error {
+	_, err := t.exclusiveAcquire(ctx, f, anyBinding)
+	return err
+}
+
+// ExclusiveAcquireBound takes the exclusive latch of frame f for page b. It
+// returns true holding the latch when f is BOUND to b; false, holding
+// nothing, when f stopped holding b before or while it waited (see
+// [FrameTable.SharedAcquireBound]); ctx's error if ctx ends first.
+//
+// A frame index found by a fault or a page-table lookup is only a hint: once
+// the caller stops looking, eviction may detach the frame and hand it, still
+// exclusively latched, to another page's NewPage or fault. A plain
+// [FrameTable.ExclusiveAcquire] would then wait on that other page, whose
+// holder may wait for a latch the caller holds (sprint 382 task 3436,
+// FINDING 4651). Eviction's rebinding wakes this waiter ([FrameTable.Bind]),
+// which then gives up.
+func (t *FrameTable) ExclusiveAcquireBound(ctx context.Context, f uint32, b Binding) (bool, error) {
+	ok, err := t.exclusiveAcquire(ctx, f, b)
+	if !ok || err != nil {
+		return false, err
+	}
+	if !t.boundTo(f, b) {
+		t.ExclusiveRelease(f)
+		return false, nil
+	}
+	return true, nil
+}
+
+// exclusiveAcquire is ExclusiveAcquire; with want other than anyBinding it
+// gives up (false, nil) once f stops holding want.
+func (t *FrameTable) exclusiveAcquire(ctx context.Context, f uint32, want Binding) (bool, error) {
 	w := &t.state[f]
 	for spins := 0; ; spins++ {
 		s := w.Load()
 		if !exclusiveBlocked(s) {
 			if w.CompareAndSwap(s, (s|bitX)&^bitXPending) {
-				return nil
+				return true, nil
 			}
 			continue
+		}
+		if want != anyBinding {
+			if !t.Holds(f, want) {
+				return false, nil
+			}
+			if tryOnly(ctx) {
+				return false, ErrWouldBlock
+			}
 		}
 		if spins < spinAttempts {
 			if spins > 0 {
@@ -281,8 +457,11 @@ func (t *FrameTable) ExclusiveAcquire(ctx context.Context, f uint32) error {
 			}
 			continue
 		}
-		if err := t.park(ctx, f, waitExclusive); err != nil {
-			return err
+		if err := t.park(ctx, f, waitExclusive, want); err != nil {
+			if errors.Is(err, errRebound) {
+				return false, nil
+			}
+			return false, err
 		}
 		spins = 0
 	}
@@ -321,7 +500,20 @@ func (t *FrameTable) SetFrameState(f uint32, st FrameState) {
 // Bind records that frame f holds page b ([Unbound] to detach it). The caller
 // holds the exclusive latch, so the version bump of its release invalidates
 // every optimistic section that saw the previous binding (3390 C3).
-func (t *FrameTable) Bind(f uint32, b Binding) { t.binding[f].Store(uint64(b)) }
+//
+// Bind wakes the goroutines parked on f: a binding-checked waiter
+// ([FrameTable.ExclusiveAcquireBound], [FrameTable.SharedAcquireBound],
+// [FrameTable.WaitUnlockedBound]) that expects another page then gives up
+// instead of waiting for the new holder's release. A parked waiter set WAITERS
+// before it re-checked the binding, and Bind stores the binding before it
+// reads WAITERS, so one of the two sees the other (sequentially consistent
+// atomics).
+func (t *FrameTable) Bind(f uint32, b Binding) {
+	t.binding[f].Store(uint64(b))
+	if t.state[f].Load()&bitWaiters != 0 {
+		t.waits.wakeAll(f)
+	}
+}
 
 // --- pins ------------------------------------------------------------------
 

@@ -45,17 +45,25 @@ func ChainPages(total uint64) uint64 {
 //  2. AppendChainAlloc, holding the chain page's exclusive latch: latch the
 //     undo tail page exclusively (latch order §15.1: data page, then undo
 //     tail, then space map), call [pagecache.PageLogger.BeginChange] on its
-//     frame, append CHAINALLOC{firstPage: PagePtr(page, 0), pageCount: 1} and
-//     return the tail page's change (an APPEND op) together with the function
-//     that releases its latch. The chain store puts the change in the same WAL
-//     record as the page's INIT and MAP_SET, then calls release after the
-//     record is logged. On error nothing has changed and no latch is held.
+//     frame and append CHAINALLOC{firstPage: PagePtr(page, 0), pageCount: 1}
+//     in memory (undo.Tx.PrepareChainAlloc then undo.Tx.ApplyPrepared). On
+//     error nothing has changed and no latch is held;
+//  3. after the chain store latched the space-map page, exactly one of:
+//     LogChainAlloc logs one record of type typ with main data main whose
+//     blocks are data (the chain page's INIT and the MAP_SET) followed by the
+//     undo tail's APPEND, with the WAL credits c, under the active-transaction
+//     table's latch protocol, and releases the tail latch
+//     (undo.Tx.LogApplied); AbandonChainAlloc, when the record cannot be
+//     logged, fail-stops with cause and releases the tail latch
+//     (undo.Tx.Finish).
 //
 // An implementation is owned by the transaction that writes the chain; it is
 // not required to be safe for concurrent use.
 type ChainUndo interface {
 	PrepareChainAlloc(ctx context.Context) error
-	AppendChainAlloc(ctx context.Context, page uint64) (pagecache.PageChange, func(), error)
+	AppendChainAlloc(ctx context.Context, page uint64) error
+	LogChainAlloc(c *wal.Credits, typ wal.RecordType, main []byte, data []pagecache.PageChange) error
+	AbandonChainAlloc(cause error) error
 }
 
 // ChainWrite names the transaction and the record a chain is written for.
@@ -89,6 +97,9 @@ type ChainStoreConfig struct {
 	Logger *pagecache.PageLogger
 	// Alloc is the page allocator of props.bin.
 	Alloc *pagefile.Allocator
+	// WAL is the paged write-ahead log Logger appends to: each chain page's
+	// record takes its credits from it before any latch (§15.1, 3390 C8).
+	WAL *wal.Writer
 }
 
 // ChainStore writes, reads and walks the overflow chains of props.bin
@@ -106,12 +117,14 @@ type ChainStore struct {
 	arena  *pagecache.Arena
 	logger *pagecache.PageLogger
 	alloc  *pagefile.Allocator
+	wal    *wal.Writer
 	pool   sync.Pool
 }
 
 // chainScratch is the per-call working memory of a ChainStore: one page image
 // in byte and word form and the buffers of one WAL record.
 type chainScratch struct {
+	credits wal.Credits // the current page record's WAL credits
 	log     pagecache.LogBuffer
 	main    []byte
 	changes [3]pagecache.PageChange
@@ -124,8 +137,8 @@ type chainScratch struct {
 // wrapping [ErrInvalidConfig] when a field is missing or the allocator does
 // not serve props.bin.
 func NewChainStore(cfg ChainStoreConfig) (*ChainStore, error) {
-	if cfg.Pager == nil || cfg.Frames == nil || cfg.Arena == nil || cfg.Logger == nil || cfg.Alloc == nil {
-		return nil, fmt.Errorf("%w: chain store needs a pager, frame table, arena, page logger and allocator", ErrInvalidConfig)
+	if cfg.Pager == nil || cfg.Frames == nil || cfg.Arena == nil || cfg.Logger == nil || cfg.Alloc == nil || cfg.WAL == nil {
+		return nil, fmt.Errorf("%w: chain store needs a pager, frame table, arena, page logger, allocator and WAL", ErrInvalidConfig)
 	}
 	if cfg.Alloc.Kind() != pagefile.FileKindProps {
 		return nil, fmt.Errorf("%w: chain store allocator serves %s, not props.bin", ErrInvalidConfig, cfg.Alloc.Kind())
@@ -133,7 +146,7 @@ func NewChainStore(cfg ChainStoreConfig) (*ChainStore, error) {
 	if cfg.Arena.PageSize() != pagefile.PageSize {
 		return nil, fmt.Errorf("%w: arena page size %d is not %d", ErrInvalidConfig, cfg.Arena.PageSize(), pagefile.PageSize)
 	}
-	s := &ChainStore{pager: cfg.Pager, frames: cfg.Frames, arena: cfg.Arena, logger: cfg.Logger, alloc: cfg.Alloc}
+	s := &ChainStore{pager: cfg.Pager, frames: cfg.Frames, arena: cfg.Arena, logger: cfg.Logger, alloc: cfg.Alloc, wal: cfg.WAL}
 	s.pool.New = func() any { return new(chainScratch) }
 	return s, nil
 }
@@ -186,9 +199,16 @@ func (s *ChainStore) WriteChain(ctx context.Context, w ChainWrite, data []byte) 
 		if err := w.Undo.PrepareChainAlloc(ctx); err != nil {
 			return ChainRef{}, err
 		}
+		// The page record's WAL credits, taken holding no latch and no
+		// other credits, before the allocation (§15.1, 3390 C8; FINDING
+		// 4653 on task 3436).
+		if err := s.wal.AcquireCredits(ctx, &sc.credits, chainRecordCredits); err != nil {
+			return ChainRef{}, fmt.Errorf("record: chain page record credits: %w", err)
+		}
 		page, err := s.alloc.Alloc(ctx, w.Hint, func(a pagefile.Allocation) error {
 			return s.writePage(ctx, nc, sc, &w, a, next, pageTotal, payload)
 		})
+		s.wal.ReleaseCredits(&sc.credits)
 		if err != nil {
 			return ChainRef{}, err
 		}
@@ -215,26 +235,30 @@ func (s *ChainStore) writePage(ctx, nc context.Context, sc *chainScratch, w *Cha
 		return err
 	}
 	defer s.frames.ExclusiveRelease(f)
-	undoChange, undoRelease, err := w.Undo.AppendChainAlloc(ctx, a.Page)
-	if err != nil {
+	if err := w.Undo.AppendChainAlloc(ctx, a.Page); err != nil {
 		return err
 	}
-	defer undoRelease()
-
-	// The undo tail is changed: the record must now complete.
+	// The undo tail is changed: the record must now complete, or the
+	// transaction's undo side fail-stops.
+	abandon := func(cause error) error {
+		if aerr := w.Undo.AbandonChainAlloc(cause); aerr != nil {
+			return aerr
+		}
+		return cause
+	}
 	mf, err := s.latchExclusive(nc, pagefile.FileKindProps, a.MapPage)
 	if err != nil {
-		return err
+		return abandon(err)
 	}
 	defer s.frames.ExclusiveRelease(mf)
 	word, shift, ok := pagefile.SpaceMapField(a.PageInGroup)
 	if !ok {
-		return chainCorrupt(a.MapPage, "space-map field out of range")
+		return abandon(chainCorrupt(a.MapPage, "space-map field out of range"))
 	}
 	mwords := s.arena.Words(mf)
 	mw := atomic.LoadUint64(&mwords[word])
 	if pagefile.SpaceCodeAt(mw, shift) != pagefile.SpaceFree {
-		return chainCorrupt(a.MapPage, "allocated chain page is not FREE in the space map")
+		return abandon(chainCorrupt(a.MapPage, "allocated chain page is not FREE in the space map"))
 	}
 
 	// Chain page: the whole image, header and payload, stored with atomic
@@ -262,24 +286,32 @@ func (s *ChainStore) writePage(ctx, nc context.Context, sc *chainScratch, w *Cha
 	ops[0].Hdr(lower, pagefile.PageSize, 0)
 	chainOps, err := ops[0].Bytes()
 	if err != nil {
-		return err
+		return abandon(err)
 	}
 	ops[1].Reset()
 	ops[1].MapSet(a.PageInGroup, uint8(pagefile.SpaceAllocated))
 	mapOps, err := ops[1].Bytes()
 	if err != nil {
-		return err
+		return abandon(err)
 	}
 	sc.main = wal.AppendSysMain(sc.main[:0], wal.SysOvfWrite, nil)
 	sc.changes = [3]pagecache.PageChange{
 		{Frame: f, Ops: chainOps, WillInit: true},
-		undoChange,
 		{Frame: mf, Ops: mapOps},
 	}
-	rec := pagecache.PageRecord{Type: wal.RecSys, TxID: w.TxID, Main: sc.main, Changes: sc.changes[:]}
-	_, err = s.logger.Log(&sc.log, &rec)
-	return err
+	// One record: chain page INIT, MAP_SET, then the undo tail's APPEND
+	// (appended by the undo side under its ATT latch protocol). With the
+	// credits taken before Alloc, the append never waits for WAL I/O while
+	// the chain page, the undo tail and the map page are latched.
+	return w.Undo.LogChainAlloc(&sc.credits, wal.RecSys, sc.main, sc.changes[:2])
 }
+
+// chainRecordCredits is the WAL space of one chain page's SYS OVF_WRITE
+// record: the chain page's INIT (at most one page), the undo tail's APPEND and
+// the map page's MAP_SET (each at most one full-page image) — within
+// wal.MaxWriteRecordBytes, three page images plus headers — and its frame
+// header.
+const chainRecordCredits = wal.MaxWriteRecordBytes + wal.HeaderSizeV2
 
 // encodeChainPage builds the chain page image in sc.page and sc.words: common
 // header (LSN 0, CRC 0, set later by the logger and the write-back), nextPage,
@@ -310,22 +342,10 @@ func encodeChainPage(sc *chainScratch, owner, next, total uint64, payload []byte
 }
 
 // latchExclusive makes page of file k resident and returns its frame with the
-// exclusive latch held, faulting again when the frame was rebound meanwhile.
+// exclusive latch held and the binding checked
+// ([pagecache.Pager.LatchExclusive], FINDING 4651).
 func (s *ChainStore) latchExclusive(ctx context.Context, k pagefile.FileKind, page uint64) (uint32, error) {
-	b := pagecache.MakeBinding(uint8(k), page)
-	for {
-		f, err := s.pager.Fault(ctx, k, page)
-		if err != nil {
-			return pagecache.UnmappedFrame, err
-		}
-		if err := s.frames.ExclusiveAcquire(ctx, f); err != nil {
-			return pagecache.UnmappedFrame, err
-		}
-		if s.frames.Binding(f) == b && s.frames.State(f).FrameState() == pagecache.FrameBound {
-			return f, nil
-		}
-		s.frames.ExclusiveRelease(f)
-	}
+	return s.pager.LatchExclusive(ctx, k, page)
 }
 
 // ReadChain appends the bytes of the chain ref, owned by record owner, to dst

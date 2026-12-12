@@ -382,9 +382,11 @@ const creditBlockBytes = pagefile.PageSize + 64
 //     (the stream's home page, an adopted OPEN page, or a fresh page) and the
 //     WAL credits (§15.1, 3390 C8);
 //  2. latch the node page exclusively and check that the slot is unchanged
-//     (else start again at 1); latch the body's dynamic page; for a fresh page
-//     all of this runs inside [pagefile.Allocator.Alloc], whose new page is
-//     latched first (no other goroutine can reach it);
+//     (else start again at 1); latch the body's dynamic page — always after
+//     the node page, a fresh page too (format §15.1 data → dynamic; FINDING
+//     4650 on task 3436: a stale run reservation can still reach a page the
+//     allocator hands out as fresh); for a fresh page all of this runs inside
+//     [pagefile.Allocator.Alloc];
 //  3. prepare the UPDATE undo record with the before-image ([AppendNodeImage]),
 //     latch the space-map page when the page's space class changes, apply the
 //     run, the class and the slot to the frames, and log one WRITE record
@@ -432,7 +434,7 @@ func (s *NodeStore) Write(ctx context.Context, w *NodeWrite, id uint64, plan Nod
 		if l.mode == modeNewRun && w.space.fresh {
 			lsn, err = s.writeFresh(ctx, w, cur, &l, page, slot)
 		} else {
-			lsn, err = s.writeLatched(ctx, w, cur, &l, page, slot, pagecache.UnmappedFrame)
+			lsn, err = s.writeLatched(ctx, w, cur, &l, page, slot, false)
 		}
 		if errors.Is(err, errRetry) || errors.Is(err, errSpaceLost) {
 			continue
@@ -457,7 +459,9 @@ func (s *NodeStore) prepare(ctx context.Context, w *NodeWrite, cur *NodeRecord, 
 	if cur.InUse() {
 		w.img = AppendNodeImage(w.img, cur.Slot, cur.Body, l.mode == modeInPlace)
 	}
-	if err := w.Tx.Reserve(ctx, undo.UpdateBytes(0, len(w.img))); err != nil {
+	// w.credits may be held from an earlier attempt of this write: an undo
+	// page link yields them (FINDING 4652 on task 3436).
+	if err := w.Tx.ReserveHolding(ctx, undo.UpdateBytes(0, len(w.img)), &w.credits); err != nil {
 		return err
 	}
 	for i := range w.pins {
@@ -494,6 +498,7 @@ func (s *NodeStore) prepare(ctx context.Context, w *NodeWrite, cur *NodeRecord, 
 // writeFresh runs the latched part of a write whose body goes to a fresh
 // dynamic page inside the allocator's apply step, so the page's INIT, its
 // space-map MAP_SET and the node change are one WRITE record (§6, §14.5).
+// writeLatched binds the fresh page after it latched the node page.
 func (s *NodeStore) writeFresh(ctx context.Context, w *NodeWrite, cur *NodeRecord, l *nodeLayout, page uint64, slot int) (int64, error) {
 	var lsn int64
 	stream := uint32(w.Tx.Stream()) //nolint:gosec // G115: stream < MaxUndoStreams
@@ -502,12 +507,9 @@ func (s *NodeStore) writeFresh(ctx context.Context, w *NodeWrite, cur *NodeRecor
 		if _, err := s.io.pager.Fault(ctx, pagefile.FileKindProps, al.MapPage); err != nil {
 			return err
 		}
-		df, err := s.io.pager.NewPage(ctx, pagefile.FileKindProps, al.Page)
-		if err != nil {
-			return err
-		}
 		w.space.page, w.space.mapPage, w.space.first = al.Page, al.MapPage, 0
-		lsn, err = s.writeLatched(ctx, w, cur, l, page, slot, df)
+		var err error
+		lsn, err = s.writeLatched(ctx, w, cur, l, page, slot, true)
 		return err
 	})
 	if err != nil {
@@ -517,14 +519,18 @@ func (s *NodeStore) writeFresh(ctx context.Context, w *NodeWrite, cur *NodeRecor
 	return lsn, nil
 }
 
-// writeLatched runs steps 2 and 3 of [NodeStore.Write]. freshFrame is the
-// exclusively latched frame of a fresh dynamic page (writeFresh), else
-// UnmappedFrame; writeLatched releases it on every path.
+// writeLatched runs steps 2 and 3 of [NodeStore.Write]. fresh reports a body
+// that goes to the fresh dynamic page w.space.page (writeFresh, inside its
+// allocation): writeLatched binds it with pagecache.Pager.NewPage after it
+// latched the node page, the one order every path follows (§15.1: data page,
+// then dynamic page; FINDING 4650 on task 3436). The NewPage wait for a frame
+// happens under the node latch, as the fault of an existing dynamic page
+// does. Every latch is released on every path.
 func (s *NodeStore) writeLatched(ctx context.Context, w *NodeWrite, cur *NodeRecord, l *nodeLayout,
-	page uint64, slot int, freshFrame uint32,
+	page uint64, slot int, fresh bool,
 ) (int64, error) {
 	frames := s.io.frames
-	df, mf := freshFrame, pagecache.UnmappedFrame
+	df, mf := pagecache.UnmappedFrame, pagecache.UnmappedFrame
 	release := func() {
 		if mf != pagecache.UnmappedFrame {
 			frames.ExclusiveRelease(mf)
@@ -554,14 +560,20 @@ func (s *NodeStore) writeLatched(ctx context.Context, w *NodeWrite, cur *NodeRec
 	}
 
 	// The body's dynamic page, latched after the node page (§15.1).
-	fresh := freshFrame != pagecache.UnmappedFrame
 	body := w.next.Body
 	var dh dynHead
 	var rh runHeader
 	var runUnit int
 	switch l.mode {
 	case modeNewRun:
-		if !fresh {
+		if fresh {
+			df, err = s.io.pager.NewPage(ctx, pagefile.FileKindProps, w.space.page)
+			if err != nil {
+				df = pagecache.UnmappedFrame
+				release()
+				return 0, err
+			}
+		} else {
 			df, dh, err = s.dyn.latchPlace(ctx, &w.space)
 			if err != nil {
 				release()

@@ -93,22 +93,10 @@ func (e *sysEnv) readMetaSlots(ctx context.Context, slots []int, dst []uint64) e
 }
 
 // latchX makes page of file k resident and returns its frame with the
-// exclusive latch held, faulting again when the frame was rebound meanwhile.
+// exclusive latch held and the binding checked
+// ([pagecache.Pager.LatchExclusive], FINDING 4651).
 func (e *sysEnv) latchX(ctx context.Context, k pagefile.FileKind, page uint64) (uint32, error) {
-	b := pagecache.MakeBinding(uint8(k), page)
-	for {
-		f, err := e.pager.Fault(ctx, k, page)
-		if err != nil {
-			return pagecache.UnmappedFrame, err
-		}
-		if err := e.frames.ExclusiveAcquire(ctx, f); err != nil {
-			return pagecache.UnmappedFrame, err
-		}
-		if e.frames.Binding(f) == b && e.frames.State(f).FrameState() == pagecache.FrameBound {
-			return f, nil
-		}
-		e.frames.ExclusiveRelease(f)
-	}
+	return e.pager.LatchExclusive(ctx, k, page)
 }
 
 // sysMetaEdit is one META_SET applied to index.bin's meta page under its

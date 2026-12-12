@@ -332,6 +332,16 @@ type ukPurgeOuter struct {
 	logged   bool
 }
 
+// HeldCredits implements [btree.CreditHolder]: a split or merge of KEY_BY_ID
+// around the leaf change yields the record's credits (FINDING 4652 on task
+// 3436). The nested ID_BY_KEY change (ukPurgeInner) reports none.
+func (l *ukPurgeOuter) HeldCredits() *wal.Credits {
+	if !l.credited {
+		return nil
+	}
+	return &l.sc.credits
+}
+
 // LogLeaf implements [btree.Logger].
 func (l *ukPurgeOuter) LogLeaf(c pagecache.PageChange) error {
 	if !l.delEntry {
@@ -391,9 +401,19 @@ func (s *UserKeyStore) finishPurge(ctx context.Context, sc *ukScratch, tx undo.P
 		sc.frames = sc.frames[:0]
 	}()
 	ext := s.props.Extent()
+	// Purge is a background path: the map latches, taken while two leaf
+	// latches are held, are try-acquired (format §15.1; task 3436 DECISION
+	// 4660). The undo purge pass already runs under pagecache.TryOnly; this
+	// keeps the rule whoever calls PurgeRecord. A busy map page returns
+	// pagecache.ErrWouldBlock before any map change: the trees restore their
+	// leaves and purge retries the record later.
+	tctx := ctx
+	if !pagecache.IsTryOnly(ctx) {
+		tctx = pagecache.TryOnly(ctx)
+	}
 	for mi := range sc.maps {
 		m := &sc.maps[mi]
-		f, err := s.env.latchX(ctx, pagefile.FileKindProps, m.page)
+		f, err := s.env.latchX(tctx, pagefile.FileKindProps, m.page)
 		if err != nil {
 			return err
 		}

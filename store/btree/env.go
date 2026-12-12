@@ -70,6 +70,10 @@ type env struct {
 	edits sync.Pool // *pageEdit
 	smos  sync.Pool // *smo
 	scans sync.Pool // *scan
+
+	// nest admits one two-page allocation at a time to the window in which
+	// it holds one allocator slot and waits for a second (newPages).
+	nest chan struct{}
 }
 
 // newEnv validates cfg for data file kind k.
@@ -88,6 +92,7 @@ func newEnv(cfg Config, k pagefile.FileKind) (*env, error) {
 		pager: cfg.Pager, arena: cfg.Arena, frames: cfg.Frames, logger: cfg.Logger, wal: cfg.WAL,
 		alloc: cfg.Alloc, reclaim: cfg.Reclaim, kind: k,
 	}
+	e.nest = make(chan struct{}, 1)
 	e.edits.New = func() any { return new(pageEdit) }
 	e.smos.New = func() any { return new(smo) }
 	e.scans.New = func() any { return new(scan) }
@@ -200,12 +205,15 @@ func (e *env) open(ctx context.Context, page uint64, mode readMode, failed *uint
 		r.v = v
 		return r, nil
 	}
-	if err := e.frames.SharedAcquire(ctx, f); err != nil {
+	// Binding-checked: in shared mode the parent is S-latched while the child
+	// is opened, so the wait must not land on a frame eviction gave to
+	// another page (FINDING 4651 on task 3436).
+	ok, err := e.frames.SharedAcquireBound(ctx, f, b)
+	if err != nil {
 		return fref{}, err
 	}
-	if e.frames.Binding(f) != b || e.frames.State(f).FrameState() != pagecache.FrameBound {
-		e.frames.SharedRelease(f)
-		*failed = f
+	if !ok {
+		*failed = pagecache.UnmappedFrame
 		return fref{}, errRestart
 	}
 	r.latch = latchS
@@ -213,24 +221,17 @@ func (e *env) open(ctx context.Context, page uint64, mode readMode, failed *uint
 }
 
 // openX makes page resident and takes its exclusive latch, checking the
-// binding. It is used only before any latch of a higher latch-order position
-// is held, or along the latch order (§15.1).
+// binding ([pagecache.Pager.LatchExclusive]: the wait gives up when eviction
+// hands the frame to another page, FINDING 4651 on task 3436). It is used only
+// before any latch of a higher latch-order position is held, or along the
+// latch order (§15.1).
 func (e *env) openX(ctx context.Context, page uint64) (fref, error) {
-	for range optimisticAttempts {
-		f, err := e.pager.Fault(ctx, e.kind, page)
-		if err != nil {
-			return fref{}, err
-		}
-		if err := e.frames.ExclusiveAcquire(ctx, f); err != nil {
-			return fref{}, err
-		}
-		b := pagecache.MakeBinding(uint8(e.kind), page)
-		if e.frames.Binding(f) == b && e.frames.State(f).FrameState() == pagecache.FrameBound {
-			return fref{w: e.arena.Words(f), page: page, b: b, f: f, latch: latchX}, nil
-		}
-		e.frames.ExclusiveRelease(f)
+	f, err := e.pager.LatchExclusive(ctx, e.kind, page)
+	if err != nil {
+		return fref{}, err
 	}
-	return fref{}, errRestart
+	b := pagecache.MakeBinding(uint8(e.kind), page)
+	return fref{w: e.arena.Words(f), page: page, b: b, f: f, latch: latchX}, nil
 }
 
 // valid reports whether r is still consistent: an optimistic reference
@@ -266,10 +267,16 @@ func (e *env) upgrade(ctx context.Context, r *fref) error {
 		r.v = pagecache.Version(e.frames.State(r.f).Version())
 		e.close(r)
 	}
-	if err := e.frames.ExclusiveAcquire(ctx, r.f); err != nil {
+	// Binding-checked: the frame came from an optimistic descent, and the
+	// caller may hold other latches (FINDING 4651 on task 3436).
+	ok, err := e.frames.ExclusiveAcquireBound(ctx, r.f, r.b)
+	if err != nil {
 		return err
 	}
-	if e.frames.Binding(r.f) != r.b || e.frames.State(r.f).Version() != uint64(r.v) {
+	if !ok {
+		return errRestart
+	}
+	if e.frames.State(r.f).Version() != uint64(r.v) {
 		e.frames.ExclusiveRelease(r.f)
 		return errRestart
 	}
@@ -671,14 +678,49 @@ func (e *env) release(s *smo) {
 // allocations' apply functions: fn's SMO record must set the pages' space-map
 // fields (pageEdit.mapAllocate). When fn returns an error every allocation is
 // cancelled and the error returned; the zeroed frames are released.
+//
+// A two-page allocation (root split) holds the first allocation's pending
+// slot while the second Alloc waits for one (pagefile.Allocator.Alloc nests).
+// If every pending slot were held by such a first allocation, none would be
+// released (FINDING 4656 on task 3436). The env's nest token admits one
+// goroutine at a time to that window: it is taken before the first Alloc,
+// holding no slot, and returned as soon as the second Alloc's apply runs (its
+// slot granted), so at most one slot holder ever waits for a slot and the
+// bound holds for any MaxPending of at least 2. The window covers the first
+// page's reservation and NewPage and the second's reservation; the SMO's
+// latches are taken after it.
 func (e *env) newPages(ctx context.Context, hint uint32, n int, fn func(pages []allocPage) error) error {
 	var pages [2]allocPage
+	nested := false
+	if n == 2 {
+		select {
+		case e.nest <- struct{}{}:
+			nested = true
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	leave := func() {
+		if nested {
+			nested = false
+			<-e.nest
+		}
+	}
+	defer leave()
 	var run func(i int) error
 	run = func(i int) error {
 		if i == n {
 			return fn(pages[:n])
 		}
 		_, err := e.alloc.Alloc(ctx, hint, func(al pagefile.Allocation) error {
+			if i == n-1 {
+				leave() // every slot this call needs is held
+			}
+			// The page's SPACE_MAP page is latched last by the SMO; make
+			// it resident now (FINDING 4657 on task 3436).
+			if _, err := e.pager.Fault(ctx, e.kind, al.MapPage); err != nil {
+				return err
+			}
 			f, err := e.pager.NewPage(ctx, e.kind, al.Page)
 			if err != nil {
 				return err
@@ -758,6 +800,36 @@ func (e *env) addMeta(ctx context.Context, s *smo, pages []allocPage, extra []ui
 		out[i] = s.find(p)
 	}
 	return out[:len(extra)], nil
+}
+
+// prefaultMaps makes resident, holding no latch, the SPACE_MAP pages that
+// record pages (pages a structure modification may retire) and the metadata
+// pages meta (root directory or meta page, 0 ignored), so that the
+// modification's metadata latches, taken last, do not wait for a read while
+// its tree pages are latched (§15.1; FINDING 4657 on task 3436). Pages outside
+// the space map are left to the modification, which reports them. A page
+// evicted again before its latch is faulted under the latch, as before.
+func (e *env) prefaultMaps(ctx context.Context, meta uint64, pages ...uint64) error {
+	if meta != 0 {
+		if _, err := e.pager.Fault(ctx, e.kind, meta); err != nil {
+			return err
+		}
+	}
+	var last uint64
+	for _, p := range pages {
+		if p == 0 || !e.checkPage(p) {
+			continue
+		}
+		_, mp, _, ok := pagefile.SpaceMapLocate(e.kind, p)
+		if !ok || mp == last {
+			continue
+		}
+		if _, err := e.pager.Fault(ctx, e.kind, mp); err != nil {
+			return err
+		}
+		last = mp
+	}
+	return nil
 }
 
 // retire hands pages to the reclaimer.

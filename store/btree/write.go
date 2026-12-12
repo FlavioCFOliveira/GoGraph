@@ -62,6 +62,64 @@ type ValueFiller interface {
 	AbandonFill()
 }
 
+// CreditHolder is an optional capability of a [Logger] whose caller took its
+// record's WAL credits before the tree call (3390 C8). When the write must run
+// a structure modification first — a split before an insert or a growing
+// update, a merge after a delete — the tree returns those credits to the WAL
+// before the modification takes its own, and takes the same amount back
+// afterwards, holding no latch at either point. No goroutine then asks the
+// WAL for credits while it holds credits: with every holder of the bounded
+// credit pool waiting for a second grant, nobody would release (sprint 382
+// task 3436, FINDING 4652).
+//
+// HeldCredits returns the credits to yield, or nil when there are none or
+// when the write is nested inside another tree's LogLeaf (the outer leaf is
+// latched, so the credits must not be re-acquired there).
+type CreditHolder interface {
+	HeldCredits() *wal.Credits
+}
+
+// yieldCredits returns the record credits lg's caller holds to the WAL before
+// a structure modification and reports them with the amount to take back.
+func (t *Tree) yieldCredits(lg Logger) (*wal.Credits, int64) {
+	ch, ok := lg.(CreditHolder)
+	if !ok {
+		return nil, 0
+	}
+	c := ch.HeldCredits()
+	if c == nil {
+		return nil, 0
+	}
+	n := c.Bytes()
+	if n <= 0 {
+		return nil, 0
+	}
+	t.env.wal.ReleaseCredits(c)
+	return c, n
+}
+
+// retakeCredits takes back the n bytes of credits yieldCredits returned,
+// holding no latch.
+func (t *Tree) retakeCredits(ctx context.Context, c *wal.Credits, n int64) error {
+	if c == nil {
+		return nil
+	}
+	if err := t.env.wal.AcquireCredits(ctx, c, n); err != nil {
+		return fmt.Errorf("btree: WAL credits: %w", err)
+	}
+	return nil
+}
+
+// splitYielding runs t.split with lg's caller credits yielded (see
+// [CreditHolder]).
+func (t *Tree) splitYielding(ctx context.Context, lg Logger, key []byte, need int) error {
+	c, n := t.yieldCredits(lg)
+	if err := t.split(ctx, key, 0, need); err != nil {
+		return err
+	}
+	return t.retakeCredits(ctx, c, n)
+}
+
 // fillValue calls lg's FillValue on the value of the encoded leaf entry ent
 // with key length keyLen, when lg implements [ValueFiller].
 func (t *Tree) fillValue(ctx context.Context, lg Logger, ent []byte, keyLen int) error {
@@ -92,7 +150,7 @@ func (t *Tree) leafValue(ent []byte, keyLen int) []byte {
 
 // RecordLogger is the [Logger] of a record whose only block is the leaf
 // change: a redo-only SYS or PURGE record, for example. LSN holds the record's
-// LSN after a successful LogLeaf.
+// LSN after a successful LogLeaf. It implements [CreditHolder] with Credits.
 //
 // A RecordLogger is owned by one goroutine; it is not safe for concurrent use.
 type RecordLogger struct {
@@ -111,6 +169,9 @@ type RecordLogger struct {
 	Type    wal.RecordType
 	changes [1]pagecache.PageChange
 }
+
+// HeldCredits implements [CreditHolder].
+func (l *RecordLogger) HeldCredits() *wal.Credits { return l.Credits }
 
 // LogLeaf implements [Logger].
 func (l *RecordLogger) LogLeaf(change pagecache.PageChange) error {
@@ -161,6 +222,15 @@ const maxEditStack = MaxEntryBytes
 // lockLeaf returns the exclusively latched, loaded leaf covering key,
 // creating the root leaf of an empty tree first.
 func (t *Tree) lockLeaf(ctx context.Context, key []byte) (*pageEdit, error) {
+	return t.lockLeafIn(ctx, key, true)
+}
+
+// lockLeafIn is lockLeaf; with grow false an empty tree returns errEmpty,
+// holding nothing, instead of growing a root. Callers inside a structure
+// modification use it: a root grow there would take a second SMO's WAL
+// credits and a second allocator slot while the first are held (FINDINGS
+// 4652, 4656 on task 3436).
+func (t *Tree) lockLeafIn(ctx context.Context, key []byte, grow bool) (*pageEdit, error) {
 	e := t.env
 	var p path
 	failed := pagecache.UnmappedFrame
@@ -173,6 +243,9 @@ func (t *Tree) lockLeaf(ctx context.Context, key []byte) (*pageEdit, error) {
 			if !ok {
 				failed, err = p.holder.f, errRestart
 				break
+			}
+			if !grow {
+				return nil, errEmpty
 			}
 			if err = t.growRoot(ctx, 0); err == nil || errors.Is(err, errDone) {
 				continue
@@ -313,7 +386,7 @@ func (t *Tree) Insert(ctx context.Context, e Entry, lg Logger) error {
 		}
 		if !fits {
 			t.abandon(pe)
-			if err := t.split(ctx, e.Key, 0, len(ent)); err != nil {
+			if err := t.splitYielding(ctx, lg, e.Key, len(ent)); err != nil {
 				return err
 			}
 			continue
@@ -382,7 +455,7 @@ func (t *Tree) Update(ctx context.Context, e Entry, lg Logger) error {
 			}
 			if pad8(HeaderBytes+2*int(n.count)) > PageSize-(live-old)-len(ent) {
 				t.abandon(pe)
-				if err := t.split(ctx, e.Key, 0, len(ent)); err != nil {
+				if err := t.splitYielding(ctx, lg, e.Key, len(ent)); err != nil {
 					return err
 				}
 				continue
@@ -440,7 +513,13 @@ func (t *Tree) Delete(ctx context.Context, key []byte, lg Logger) (bool, error) 
 		return false, err
 	}
 	if uerr == nil && !root && underfull(u) {
-		return true, t.merge(ctx, key, 0)
+		c, cn := t.yieldCredits(lg)
+		if err := t.merge(ctx, key, 0); err != nil && !errors.Is(err, pagecache.ErrWouldBlock) {
+			return true, err
+		}
+		// A try-only caller (purge, format §15.1) that found a latch busy
+		// leaves the merge, an optimisation, to a later delete.
+		return true, t.retakeCredits(ctx, c, cn)
 	}
 	return true, nil
 }
@@ -478,7 +557,7 @@ func (t *Tree) InsertUnique(ctx context.Context, e Entry, prefixLen int, check U
 				return err
 			}
 		case need > 0:
-			if err := t.split(ctx, e.Key, 0, need); err != nil {
+			if err := t.splitYielding(ctx, lg, e.Key, need); err != nil {
 				return err
 			}
 		default:
