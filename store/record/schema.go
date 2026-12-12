@@ -351,7 +351,9 @@ func (s *SchemaStore) NextID(ctx context.Context) (uint32, error) {
 
 // Create writes def as a new definition of w's transaction: an INSERTED
 // version stamped with its txid and an UPDATE undo record with FlagInserted
-// (§12.3, §13.3), so its rollback removes it. def.ID comes from
+// (§12.3, §13.3), so its rollback removes it. When def names a backing tree
+// (def.TreeID != 0) the record's image is the created value, which purge of a
+// rolled-back CREATE reads to release the tree ([SchemaPurger]). def.ID comes from
 // [SchemaStore.NextID]. Texts longer together than SchemaTextInlineMaxBytes
 // are first written to an overflow chain by the transaction (CHAINALLOC undo
 // through w.Chain).
@@ -539,9 +541,16 @@ func (s *SchemaStore) write(ctx context.Context, w *SchemaWrite, id uint32, chan
 
 	var image []byte
 	var prevHdr [RecordHeaderWords]uint64
-	if !ch.insert {
+	switch {
+	case !ch.insert:
 		image = prevBody
 		prevHdr = head.Header.Words()
+	case ch.def.TreeID != 0:
+		// A CREATE naming a backing tree keeps the created value in its
+		// INSERTED record, so purge of a rolled-back CREATE can name the tree
+		// to release once rollback has removed the entry (§12.3, §13.3;
+		// DECISION 548, task 3436).
+		image = body
 	}
 	if err := w.Tx.Reserve(ctx, undo.UpdateBytes(schemaKeyBytes, len(image))); err != nil {
 		return err

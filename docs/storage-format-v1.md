@@ -603,7 +603,7 @@ SCHEMA value (versioned):
 | 46 | 2 | — | reserved 0 |
 | 48 | — | — | name (pad8) then type text (pad8); or `chainRef u64` + `totalBytes u64` when `TEXT_CHAIN` (combined text > 512 B) |
 
-DDL undo record: an UPDATE undo record (§13.3) with `targetKind = 4` (SCHEMA), key = `schemaID u32 BE`, `prevHeader`, before-image = previous value bytes from offset 24 (absent with `INSERTED` for CREATE). DROP writes a `DELETED` version. Backing trees are created by `SMO`/`SYS` records and freed through `PURGE_ACTION` when a DROP is purged or a CREATE is rolled back and purged.
+DDL undo record: an UPDATE undo record (§13.3) with `targetKind = 4` (SCHEMA), key = `schemaID u32 BE`, `prevHeader`, before-image = previous value bytes from offset 24. CREATE sets `INSERTED`; its image is absent when the definition names no backing tree (`treeID` = 0), and is otherwise the created value from offset 24, the one exception to "an `INSERTED` record carries no image" [D548, 3436]. DROP writes a `DELETED` version. Backing trees are created by `SMO`/`SYS` records and freed by purge: of a committed DROP through its `PURGE_ACTION` record, and of a rolled-back CREATE through its `INSERTED` record's image, which names the tree once rollback has removed the entry (§15.6) [D548, 3436].
 
 ### 12.4 User keys (D23) [c4285]
 ID_BY_KEY entries are versioned (`nodeID` + record header); an entry stamped by an uncommitted creator is unborn for other transactions. KEY_BY_ID is unversioned and lives exactly as long as the node record.
@@ -751,10 +751,10 @@ Common frame: header u64 = `kind u8 | flags u8 | reserved u16 | bytes u32` (tota
 | 22 | 2 | u16 | `keyBytes` (dense 24, schema 4, user key ≤ 4 056; 0 for node/relationship) |
 | 24 | 8 | u64 | `targetID` (node/relationship id; owning node id for dense; else 0) |
 | 32 | 24 | — | `prevHeader` (record header of the replaced version) |
-| 56 | 4 | u32 | `imageBytes` (0 when the predecessor is absent) |
+| 56 | 4 | u32 | `imageBytes` (0 when the predecessor is absent, except a SCHEMA CREATE naming a backing tree, §12.3 [D548, 3436]) |
 | 60 | 4 | — | reserved 0 |
 | 64 | pad8 | — | key |
-| … | pad8 | — | before-image: the whole previous record without its header (node: descriptor + body + dynRef; relationship: bytes 24–63 + body; dense: weight; schema: value from 24; user key: `nodeID`) |
+| … | pad8 | — | before-image: the whole previous record without its header (node: descriptor + body + dynRef; relationship: bytes 24–63 + body; dense: weight; schema: value from 24; user key: `nodeID`); for a SCHEMA CREATE (`INSERTED`) naming a backing tree, the created value from 24 [D548, 3436] |
 | … | 8 | — | trailer |
 
 Flags: bit 0 `PURGE_ACTION`, 1 `INSERTED`, 2 `DELETE`, 3 `NEW_RUN` (the write moved the body to a new run; rollback frees the run named by the current record).
@@ -898,6 +898,7 @@ Runtime abort and loser undo share one path: from `undoNxtPtr` (if a CLR exists)
 * Node and relationship ids, pages and chains freed by T return to their free sets only after purge has passed T's commit ts; freed slots keep `epoch`; reuse increments it (an insert into a free slot must carry `epoch + 1`, nodes and relationships alike).
 * Superseded versions [D542, 3436]: when the head no longer carries the version T's UPDATE R produced, purge walks the undo chain from the head (bounded) to the UPDATE R2 whose `prevHeader.undoPtr` is R, frees what R's before-image references and R2's before-image does not, and cuts R2's back-link in the same `PURGE REMOVE` record (§13.3).
 * Emptied dynamic pages return to FREE (`DYN_RETIRE`, §10.1); retired B+tree pages and the retired chain pages of a statistics generation [D545, 3443] are freed RETIRED → FREE by `SYS PAGE_FREE` once no reader began before their retirement (§6, §12.8).
+* Rolled-back schema CREATE [D548, 3436]: purge of a rolled-back T visits each SCHEMA `INSERTED` record that carries an image (§12.3). Guard: no SCHEMA entry exists for its `schemaID` (rollback removed it; schema ids are never reused, so a present entry is corruption). Unless another SCHEMA entry names the image's `treeID`, purge drops the tree (`SMO`, DROPPED; already DROPPED accepted) and releases it as §12.1 describes; a cleared directory entry means an earlier run completed it, so a re-run after a crash is idempotent. Tree id reuse: an id is handed out only when its directory entry is clear and no SCHEMA entry names it, and the SCHEMA entry naming a new tree is written before the tree is created, so a re-run never drops a tree another definition owns.
 * User keys [D544, 3424]: a long key's KEY_BY_ID chain is freed by several `PURGE REMOVE` records whose progress is the KEY_BY_ID purge cursor (§12.4); purge of one delete stamp logs them in order before it moves to the next undo record. A delete superseded by a revival (§12.4) frees nothing, and node purge's head guard keeps the revived id allocated.
 
 ### 15.7 Recovery and Open (open item 1) [c4303]

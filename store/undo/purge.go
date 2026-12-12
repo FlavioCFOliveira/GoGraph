@@ -1321,7 +1321,11 @@ func (p *Purger) visit(ctx context.Context, i int, tx PurgeTx, page uint64, off,
 	if r.TxID != tx.TxID {
 		return p.s.fail(corruptPtr(r.Ptr, "undo record owner is not the purged transaction"))
 	}
-	if tx.State == TxRolledBack && r.TargetKind != TargetNode && r.TargetKind != TargetRel {
+	if tx.State == TxRolledBack && r.TargetKind != TargetNode && r.TargetKind != TargetRel &&
+		(r.TargetKind != TargetSchema || len(r.Image) == 0) {
+		// Rollback restored everything else; a rolled-back schema CREATE
+		// whose record carries the created value named a backing tree, which
+		// only purge frees (§12.3, §15.6; DECISION 548, task 3436).
 		return nil
 	}
 	rel, err := p.actions.PurgeRecord(ctx, tx, &r)

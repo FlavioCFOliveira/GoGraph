@@ -173,7 +173,10 @@ const (
 	// entry, overflow chain to free, id to release).
 	FlagPurgeAction Flags = 1 << 0
 	// FlagInserted: the write created the record; its predecessor is absent
-	// and the before-image is empty.
+	// and the before-image is empty, except for a SCHEMA target whose created
+	// definition names a backing tree: its image is then the created value
+	// from offset 24, which purge of a rolled-back CREATE reads to release the
+	// tree (§12.3, §13.3; sprint 382 DECISION 548, task 3436).
 	FlagInserted Flags = 1 << 1
 	// FlagDelete: the write is a delete stamp.
 	FlagDelete Flags = 1 << 2
@@ -291,7 +294,8 @@ type Update struct {
 	// 24-byte dense key, the 4-byte schema id, or the user key (§13.3).
 	Key []byte
 	// Image is the before-image: the whole previous record without its
-	// header (§13.3); empty when Flags has FlagInserted.
+	// header (§13.3); empty when Flags has FlagInserted, except for a SCHEMA
+	// CREATE naming a backing tree (the created value, see [FlagInserted]).
 	Image []byte
 	// PrevHeader is the record header (§7.1) of the version being replaced,
 	// as its three little-endian 8-byte words. Its layout belongs to
@@ -320,7 +324,7 @@ func checkUpdate(u *Update) (int, error) {
 		return 0, fmt.Errorf("%w: UPDATE key of %d bytes for target kind %d", ErrInvalidRecord, len(u.Key), u.TargetKind)
 	case len(u.Image) > MaxImageBytes:
 		return 0, fmt.Errorf("%w: UPDATE before-image of %d bytes", ErrInvalidRecord, len(u.Image))
-	case u.Flags&FlagInserted != 0 && len(u.Image) != 0:
+	case u.Flags&FlagInserted != 0 && len(u.Image) != 0 && u.TargetKind != TargetSchema:
 		return 0, fmt.Errorf("%w: INSERTED UPDATE carries a before-image", ErrInvalidRecord)
 	case (u.TargetKind == TargetSchema || u.TargetKind == TargetUserKey) && u.TargetID != 0:
 		return 0, fmt.Errorf("%w: UPDATE target id %d for target kind %d", ErrInvalidRecord, u.TargetID, u.TargetKind)
@@ -411,7 +415,8 @@ type Record struct {
 	// Key is the UPDATE target key or the IDXINS index key.
 	Key []byte
 	// Image is the UPDATE before-image (empty when the predecessor is
-	// absent).
+	// absent, except for a SCHEMA CREATE naming a backing tree: the created
+	// value, see [FlagInserted]).
 	Image []byte
 	// PrevHeader is the UPDATE prevHeader: the replaced version's record
 	// header (§7.1) as three little-endian words.
@@ -550,7 +555,7 @@ func decodeUpdate(b []byte, r *Record) error {
 	if w7>>32 != 0 || imageBytes > MaxImageBytes {
 		return corruptPtr(r.Ptr, "UPDATE before-image size out of range")
 	}
-	if r.Flags&FlagInserted != 0 && imageBytes != 0 {
+	if r.Flags&FlagInserted != 0 && imageBytes != 0 && r.TargetKind != TargetSchema {
 		return corruptPtr(r.Ptr, "INSERTED UPDATE carries a before-image")
 	}
 	if UpdateBytes(keyBytes, int(imageBytes)) != n {

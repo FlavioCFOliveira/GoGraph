@@ -41,16 +41,27 @@ import (
 // idempotently and completes step 2; once step 2 is durable the guard finds no
 // entry and the purge changes nothing.
 //
+// A rolled-back CREATE of a definition that names a backing tree (sprint 382
+// DECISION 548, task 3436; §12.3, §15.6): rollback removed the SCHEMA entry
+// (and the CHAINALLOC undo freed its text chain), so the tree is named only by
+// the INSERTED undo record, whose image is the created value. Purge of the
+// rolled-back transaction checks that the entry is gone and releases the tree
+// as step 1 does, unless another entry names it. Drop and Release are
+// idempotent, so a re-run after a crash repeats them harmlessly.
+//
 // Tree id reuse: a user tree id is reused only after purge has freed the
-// dropped tree (§12.1). The id becomes free in step 1, while the definition's
-// entry still names it; a re-run of step 1 after a crash must not meet a new
-// tree under that id. The tree-id allocator (tasks 3444/3458) must therefore
-// hand out an id only when no SCHEMA entry names it; the scan of step 1 also
-// refuses to drop a tree another entry names.
+// dropped tree (§12.1). The id's directory entry is cleared in step 1 (or in
+// the rolled-back release), while a re-run after a crash may still repeat
+// that step; it must not meet a new tree under the id that no SCHEMA entry
+// names. The tree-id allocator and the DDL (tasks 3444/3458) must therefore
+// hand out an id only when its directory entry is clear and no SCHEMA entry
+// names it, and write the SCHEMA entry naming a new tree before creating the
+// tree; the scan of [SchemaPurger.releaseTree] refuses to drop a tree another
+// entry names.
 
 // SchemaPurger implements [undo.RecordPurger] for the committed DROP records
-// of the schema store (target kind SCHEMA) and passes every other record to
-// Next. Plug it in as SlotPurgerConfig.Next, at the end of the record purger
+// and the rolled-back tree-naming CREATE records of the schema store (target
+// kind SCHEMA) and passes every other record to Next. Plug it in as SlotPurgerConfig.Next, at the end of the record purger
 // chain.
 //
 // SchemaPurger is called by one goroutine at a time, as undo.RecordPurger
@@ -81,7 +92,7 @@ type SchemaPurger struct {
 
 	failed atomic.Pointer[schemaPurgeFailure]
 
-	removed, trees, shared, chainPages, skipped atomic.Uint64
+	removed, trees, shared, chainPages, skipped, rolledBack atomic.Uint64
 }
 
 // schemaPurgeFailure is the fail-stop cause of a SchemaPurger.
@@ -93,8 +104,9 @@ type SchemaPurgeStats struct {
 	// Removed counts SCHEMA entries removed; Trees backing trees released;
 	// Shared backing trees left in place because another entry names them;
 	// ChainPages text chain pages freed; Skipped records whose entry was
-	// already gone.
-	Removed, Trees, Shared, ChainPages, Skipped uint64
+	// already gone; RolledBack rolled-back CREATE records whose backing tree
+	// purge released (or found released or shared).
+	Removed, Trees, Shared, ChainPages, Skipped, RolledBack uint64
 }
 
 // NewSchemaPurger returns the schema purger over s, releasing backing trees
@@ -111,7 +123,7 @@ func NewSchemaPurger(s *SchemaStore, dir *btree.Directory, next undo.RecordPurge
 func (p *SchemaPurger) Stats() SchemaPurgeStats {
 	return SchemaPurgeStats{
 		Removed: p.removed.Load(), Trees: p.trees.Load(), Shared: p.shared.Load(),
-		ChainPages: p.chainPages.Load(), Skipped: p.skipped.Load(),
+		ChainPages: p.chainPages.Load(), Skipped: p.skipped.Load(), RolledBack: p.rolledBack.Load(),
 	}
 }
 
@@ -141,9 +153,16 @@ func (p *SchemaPurger) PurgeRecord(ctx context.Context, tx undo.PurgeTx, rec *un
 		}
 		return p.next.PurgeRecord(ctx, tx, rec)
 	}
+	if tx.State == undo.TxRolledBack {
+		if rec.Flags&undo.FlagInserted == 0 || len(rec.Image) == 0 {
+			// Restored by rollback; a CREATE naming no tree holds nothing.
+			return undo.ReleasedID{}, nil
+		}
+		return undo.ReleasedID{}, p.purgeRolledBackCreate(ctx, rec)
+	}
 	if tx.State != undo.TxCommitted || rec.Flags&undo.FlagPurgeAction == 0 {
-		// Only a committed DROP leaves schema work: a rolled-back write was
-		// restored by rollback, and a CREATE or state change frees nothing.
+		// Only a committed DROP leaves schema work among committed writes:
+		// a CREATE or state change frees nothing.
 		return undo.ReleasedID{}, nil
 	}
 	if rec.Flags&undo.FlagDelete == 0 || len(rec.Key) != schemaKeyBytes {
@@ -207,6 +226,51 @@ func (p *SchemaPurger) PurgeRecord(ctx context.Context, tx undo.PurgeTx, rec *un
 		}
 	}
 	return undo.ReleasedID{}, p.remove(ctx, tx, key[:])
+}
+
+// purgeRolledBackCreate releases the backing tree of a rolled-back CREATE,
+// named by rec's image (the created value from offset 24). Guard: the SCHEMA
+// entry of the id is gone — rollback removed it before its END, and schema
+// ids are never reused, so a present entry is corruption.
+func (p *SchemaPurger) purgeRolledBackCreate(ctx context.Context, rec *undo.Record) error {
+	if len(rec.Key) != schemaKeyBytes {
+		return corrupt("rolled-back schema CREATE record with a malformed key")
+	}
+	if err := p.Err(); err != nil {
+		return err
+	}
+	id := binary.BigEndian.Uint32(rec.Key)
+	def, _, err := decodeSchemaBody(id, rec.Image)
+	if err != nil {
+		return err
+	}
+	if def.TreeID == 0 {
+		return corrupt("rolled-back schema CREATE image names no backing tree")
+	}
+	s := p.s
+	select {
+	case s.sem <- struct{}{}:
+	default:
+		return pagecache.ErrWouldBlock
+	}
+	defer s.release()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	key := schemaKey(id)
+	v, _, found, err := s.tree.Get(ctx, key[:], p.val[:0])
+	p.val = v[:0]
+	if err != nil {
+		return err
+	}
+	if found {
+		return corrupt("rolled-back schema CREATE still holds its SCHEMA entry")
+	}
+	if err := p.releaseTree(ctx, id, def.TreeID); err != nil {
+		return err
+	}
+	p.rolledBack.Add(1)
+	return nil
 }
 
 // releaseTree drops and releases tree, the backing tree of definition id,
