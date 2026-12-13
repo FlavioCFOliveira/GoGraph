@@ -109,6 +109,10 @@ type RollbackConfig struct {
 	// Workers is the number of background rollback goroutines; 0 selects
 	// DefaultRollbackWorkers; at most MaxRollbackWorkers.
 	Workers int
+	// Label names the store in its goroutines' pprof labels ("store"), so
+	// the goroutines of two stores in one process are told apart; empty
+	// selects "paged".
+	Label string
 }
 
 // RollbackStats is a point-in-time view of the rollback pool. It is a plain
@@ -151,6 +155,7 @@ type rollbackBuffers struct {
 // Rollback, RecoverLoser, Stats and Err may be called concurrently; Start and
 // Close are serialised by an internal mutex.
 type RollbackPool struct {
+	label    string // pprof "store" label
 	s        *Store
 	status   *mvcc.CommitStatus
 	clock    *mvcc.Clock
@@ -187,16 +192,16 @@ func NewRollbackPool(cfg *RollbackConfig) (*RollbackPool, error) {
 		return nil, fmt.Errorf("%w: %d workers outside [1, %d]", ErrRollbackConfig, cfg.Workers, MaxRollbackWorkers)
 	}
 	p := &RollbackPool{
-		s: cfg.Store, status: cfg.Status, clock: cfg.Clock, restorer: cfg.Restorer,
+		s: cfg.Store, status: cfg.Status, clock: cfg.Clock, restorer: cfg.Restorer, label: storeLabel(cfg.Label),
 		queue: make(chan rollbackJob, cfg.Store.Streams()), workers: w,
 	}
 	p.bufs.New = func() any { return new(rollbackBuffers) }
 	return p, nil
 }
 
-// Start launches the background goroutines (labelled gograph=undo-rollback),
-// which run queued rollbacks until [RollbackPool.Close] or ctx's
-// cancellation. Open calls it after recovery has queued its losers
+// Start launches the background goroutines (labelled gograph=undo-rollback
+// and store=<Label>), which run queued rollbacks until [RollbackPool.Close] or
+// ctx's cancellation. Open calls it after recovery has queued its losers
 // ([RollbackPool.RecoverLoser]). It returns [ErrRollbackClosed] after Close and
 // does nothing when already started.
 func (p *RollbackPool) Start(ctx context.Context) error {
@@ -213,7 +218,7 @@ func (p *RollbackPool) Start(ctx context.Context) error {
 	for range p.workers {
 		p.wg.Add(1)
 		p.alive.Add(1)
-		go pprof.Do(lctx, pprof.Labels("gograph", "undo-rollback"), func(ctx context.Context) {
+		go pprof.Do(lctx, pprof.Labels("gograph", "undo-rollback", "store", p.label), func(ctx context.Context) {
 			defer func() {
 				p.alive.Add(-1)
 				p.wg.Done()

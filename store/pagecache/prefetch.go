@@ -54,6 +54,10 @@ type PrefetcherConfig struct {
 	// QueueLen is the capacity of the request queue; 0 selects
 	// [DefaultPrefetchQueue]. At most [MaxPrefetchQueue].
 	QueueLen int
+	// Label names the store in its goroutines' pprof labels ("store"), so
+	// the goroutines of two stores in one process are told apart; empty
+	// selects "paged".
+	Label string
 }
 
 // PrefetcherStats is a snapshot of a [Prefetcher]'s counters, for the
@@ -116,8 +120,8 @@ type prefetchCounters struct {
 // would.
 //
 // Life cycle: [Prefetcher.Start] starts the goroutines, labelled
-// gograph=pagecache-prefetch; they exit on [Prefetcher.Close] or when Start's
-// context is cancelled. The store stops the prefetcher first in its Close
+// gograph=pagecache-prefetch and store=<PrefetcherConfig.Label>; they exit on
+// [Prefetcher.Close] or when Start's context is cancelled. The store stops the prefetcher first in its Close
 // sequence (§15.8).
 //
 // Prefetcher is safe for concurrent use by any number of goroutines, except
@@ -127,6 +131,7 @@ type Prefetcher struct {
 	pager   *Pager
 	workers int
 	queue   chan prefetchRequest
+	label   string // pprof "store" label
 
 	stats prefetchCounters
 
@@ -166,6 +171,7 @@ func NewPrefetcher(cfg *PrefetcherConfig) (*Prefetcher, error) {
 		pager:   cfg.Pager,
 		workers: workers,
 		queue:   make(chan prefetchRequest, queueLen),
+		label:   storeLabel(cfg.Label),
 		stop:    make(chan struct{}),
 	}, nil
 }
@@ -186,7 +192,7 @@ func (pf *Prefetcher) Start(ctx context.Context) error {
 	pf.cancel = cancel
 	pf.wg.Add(pf.workers)
 	for i := range pf.workers {
-		go pprof.Do(ctx, pprof.Labels("gograph", "pagecache-prefetch", "worker", strconv.Itoa(i)), pf.loop)
+		go pprof.Do(ctx, pprof.Labels("gograph", "pagecache-prefetch", "worker", strconv.Itoa(i), "store", pf.label), pf.loop)
 	}
 	pf.started.Store(true)
 	return nil

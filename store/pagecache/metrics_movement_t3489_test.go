@@ -494,10 +494,11 @@ func TestT3489GoroutineGaugesFallOnClose(t *testing.T) {
 
 // TestT3489GoroutineLabels: every goroutine the evictor and the prefetcher run
 // carries its pprof label (CLAUDE.md observability: every long-lived goroutine
-// is named), so a goroutine profile attributes it.
+// is named) and the store label of its configuration, so a goroutine profile
+// attributes it to its store (coordinator decision on the 3489 gaps, item 4).
 func TestT3489GoroutineLabels(t *testing.T) {
-	c := newCache(t, cacheOpts{frames: 32, writers: 2, start: true})
-	pf, err := NewPrefetcher(&PrefetcherConfig{Pager: c.pager, Workers: 2})
+	c := newCache(t, cacheOpts{frames: 32, writers: 2, start: true, label: "t3489-pc"})
+	pf, err := NewPrefetcher(&PrefetcherConfig{Pager: c.pager, Workers: 2, Label: "t3489-pc"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -507,9 +508,9 @@ func TestT3489GoroutineLabels(t *testing.T) {
 	}
 	waitFor(t, "goroutines", func() bool { return c.ev.Stats().Goroutines == 3 && pf.Stats().Goroutines == 2 })
 	want := map[string]int{
-		`"gograph":"pagecache-evictor"`:   1,
-		`"gograph":"pagecache-writeback"`: 2,
-		`"gograph":"pagecache-prefetch"`:  2,
+		`"gograph":"pagecache-evictor"` + t3489And + `"store":"t3489-pc"`:   1,
+		`"gograph":"pagecache-writeback"` + t3489And + `"store":"t3489-pc"`: 2,
+		`"gograph":"pagecache-prefetch"` + t3489And + `"store":"t3489-pc"`:  2,
 	}
 	got := t3489LabelCounts(t, want)
 	for label, n := range want {
@@ -526,8 +527,13 @@ func TestT3489GoroutineLabels(t *testing.T) {
 	}
 }
 
+// t3489And joins label pairs in a key of t3489LabelCounts: a goroutine
+// counts for the key when its label set holds every pair.
+const t3489And = " & "
+
 // t3489LabelCounts returns, for each label of want, the number of goroutines
-// of the debug=1 goroutine profile whose label set holds it.
+// of the debug=1 goroutine profile whose label set holds it (every pair of a
+// key joined by t3489And).
 func t3489LabelCounts(t *testing.T, want map[string]int) map[string]int {
 	t.Helper()
 	var buf bytes.Buffer
@@ -550,10 +556,14 @@ func t3489LabelCounts(t *testing.T, want map[string]int) map[string]int {
 		if !strings.HasPrefix(line, "# labels: ") {
 			continue
 		}
+	next:
 		for label := range want {
-			if strings.Contains(line, label) {
-				got[label] += count
+			for pair := range strings.SplitSeq(label, t3489And) {
+				if !strings.Contains(line, pair) {
+					continue next
+				}
 			}
+			got[label] += count
 		}
 	}
 	return got

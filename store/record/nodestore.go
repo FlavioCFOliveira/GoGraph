@@ -338,6 +338,47 @@ type nodeLayout struct {
 	flags undo.Flags
 	epoch uint32
 	mode  nodeMode
+	// coalesce: the write rewrites, in place and with no new undo record, a
+	// version its transaction wrote in the same statement (D570).
+	coalesce bool
+}
+
+// coalescible reports whether a write of layout l over cur may rewrite cur in
+// place with no new undo record (sprint decision D570): cur is a live version
+// the writer wrote in the same statement — same txid and same cid, so the undo
+// record cur names already holds the before-image every reader at a later cid,
+// statement rollback and transaction rollback need (cid visibility, §13.7) —
+// and the rewrite leaves nothing behind that only a dropped intermediate
+// version referenced: the body stays inline or in the same run, cur names no
+// overflow chain, and the plan reports no purge work (FlagPurgeAction: a stale
+// index entry or chain) and no delete. A version of an earlier statement keeps
+// its before-image.
+func (s *NodeStore) coalescible(w *NodeWrite, cur *NodeRecord, l *nodeLayout) (bool, error) {
+	h := cur.Slot.Header
+	switch {
+	case !cur.InUse(), h.Has(FlagDeleted), w.next.Flags&FlagDeleted != 0, w.next.UndoFlags != 0,
+		h.Stamp != w.Tx.TxID(), h.CID != w.CID, h.UndoPtr.IsNull():
+		return false, nil
+	case l.mode == modeInline && h.Flags&FlagHasDyn != 0, l.mode == modeNewRun:
+		return false, nil
+	}
+	nb, err := cur.Parse(s.entryBytes)
+	if err != nil {
+		return false, err
+	}
+	if _, ok := nb.LabelChain(); ok {
+		return false, nil
+	}
+	if _, ok := nb.PropsChain(); ok {
+		return false, nil
+	}
+	it := NewPropIter(nb.PropBlock())
+	for it.Next() {
+		if it.Entry().OutOfLine {
+			return false, nil
+		}
+	}
+	return true, it.Err()
 }
 
 // layout validates next against cur and decides the body placement, the
@@ -415,6 +456,14 @@ const creditBlockBytes = pagefile.PageSize + 64
 // run untouched for older snapshots and rollback; purge frees it
 // (FlagPurgeAction).
 //
+// A write over a version w.Tx wrote with the same cid (an earlier write of the
+// same statement) is coalesced when nothing but the slot and its run would
+// change (see coalescible; sprint decision D570): step 3 prepares no undo
+// record, the header keeps the undo pointer and FlagInserted of the version it
+// replaces, and the WRITE record carries no undo block
+// ([undo.Tx.LogOverwrite]). The undo record of the statement's first write
+// keeps the before-image.
+//
 // It returns plan's error unchanged; [ErrInvalidNode] for an update the format
 // refuses; ctx's error and the errors of the page cache, allocator, undo store
 // and WAL while nothing changed; and, when logging fails after a frame
@@ -442,6 +491,9 @@ func (s *NodeStore) Write(ctx context.Context, w *NodeWrite, id uint64, plan Nod
 		}
 		l, err := layout(cur, &w.next)
 		if err != nil {
+			return 0, err
+		}
+		if l.coalesce, err = s.coalescible(w, cur, &l); err != nil {
 			return 0, err
 		}
 		if err := s.prepare(ctx, w, cur, &l, page); err != nil {
@@ -473,13 +525,18 @@ func (s *NodeStore) endWrite(w *NodeWrite) {
 // run place and WAL credits. It holds no latch.
 func (s *NodeStore) prepare(ctx context.Context, w *NodeWrite, cur *NodeRecord, l *nodeLayout, page uint64) error {
 	w.img = w.img[:0]
-	if cur.InUse() {
-		w.img = AppendNodeImage(w.img, cur.Slot, cur.Body, l.mode == modeInPlace)
-	}
-	// w.credits may be held from an earlier attempt of this write: an undo
-	// page link yields them (FINDING 4652 on task 3436).
-	if err := w.Tx.ReserveHolding(ctx, undo.UpdateBytes(0, len(w.img)), &w.credits); err != nil {
-		return err
+	blocks := int64(2) // node page, undo tail
+	if l.coalesce {
+		blocks = 1 // no undo record (D570)
+	} else {
+		if cur.InUse() {
+			w.img = AppendNodeImage(w.img, cur.Slot, cur.Body, l.mode == modeInPlace)
+		}
+		// w.credits may be held from an earlier attempt of this write: an
+		// undo page link yields them (FINDING 4652 on task 3436).
+		if err := w.Tx.ReserveHolding(ctx, undo.UpdateBytes(0, len(w.img)), &w.credits); err != nil {
+			return err
+		}
 	}
 	for i := range w.pins {
 		w.pins[i].release(&s.io)
@@ -489,7 +546,6 @@ func (s *NodeStore) prepare(ctx context.Context, w *NodeWrite, cur *NodeRecord, 
 		return err
 	}
 	w.pins[0] = heldPin{frame: f, held: held}
-	blocks := int64(2) // node page, undo tail
 	switch l.mode {
 	case modeInPlace:
 		runPage, _, _ := runLocation(cur.Slot.DynRef)
@@ -629,17 +685,21 @@ func (s *NodeStore) writeLatched(ctx context.Context, w *NodeWrite, cur *NodeRec
 	}
 
 	tx := w.Tx
-	ptr, err := tx.PrepareUpdate(ctx, &undo.Update{
-		TargetKind: undo.TargetNode,
-		TargetID:   cur.ID,
-		PrevHeader: cur.Slot.Header.Words(),
-		Image:      w.img,
-		CID:        w.CID,
-		Flags:      l.flags,
-	})
-	if err != nil {
-		release()
-		return 0, err
+	// A coalesced rewrite keeps the undo record cur names (D570).
+	ptr := cur.Slot.Header.UndoPtr
+	if !l.coalesce {
+		ptr, err = tx.PrepareUpdate(ctx, &undo.Update{
+			TargetKind: undo.TargetNode,
+			TargetID:   cur.ID,
+			PrevHeader: cur.Slot.Header.Words(),
+			Image:      w.img,
+			CID:        w.CID,
+			Flags:      l.flags,
+		})
+		if err != nil {
+			release()
+			return 0, err
+		}
 	}
 	for i := range w.ops {
 		w.ops[i].Reset()
@@ -667,7 +727,7 @@ func (s *NodeStore) writeLatched(ctx context.Context, w *NodeWrite, cur *NodeRec
 		Epoch:   l.epoch,
 		Flags:   FlagInUse | w.next.Flags,
 	}
-	if !cur.InUse() {
+	if !cur.InUse() || l.coalesce && cur.Slot.Header.Has(FlagInserted) {
 		h.Flags |= FlagInserted
 	}
 	var ref PagePtr
@@ -714,7 +774,12 @@ func (s *NodeStore) writeLatched(ctx context.Context, w *NodeWrite, cur *NodeRec
 		release()
 		return 0, s.fail(oerr)
 	}
-	lsn, err := tx.LogWrite(&w.credits, changes, w.CID)
+	var lsn int64
+	if l.coalesce {
+		lsn, err = tx.LogOverwrite(&w.credits, changes, w.CID)
+	} else {
+		lsn, err = tx.LogWrite(&w.credits, changes, w.CID)
+	}
 	release()
 	if err != nil {
 		return 0, s.fail(err)

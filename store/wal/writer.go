@@ -341,6 +341,10 @@ type Writer struct {
 	// [Options.RefuseUncleanTail]; both read only during open.
 	wantStoreID   uint64
 	refuseUnclean bool
+	// discardedTail is the benign torn-tail error ([ErrTornFrame]) whose
+	// bytes the open truncated, nil when the log ended cleanly; written once
+	// during open, read-only afterwards ([Writer.DiscardedTail]).
+	discardedTail error
 	// ckptHook is the checkpoint a [PagedVersion] writer's [Writer.Truncate]
 	// runs ([Writer.SetCheckpointHook]); nil until set.
 	ckptHook atomic.Pointer[func() error]
@@ -725,6 +729,7 @@ func (w *Writer) attachSegments(lfs LogFS) error {
 		if err := truncateDurably(w.fsys, act.path, keep); err != nil {
 			return fmt.Errorf("wal: discard torn tail of segment %d: %w", act.no, err)
 		}
+		w.discardedTail = tailErr
 		metrics.IncCounter("store.wal.Open.tornTailDiscarded", 1)
 	}
 	f, err := w.fsys.OpenFile(act.path, os.O_RDWR|os.O_APPEND)
@@ -1156,6 +1161,13 @@ func (w *Writer) AppendRun(fn func(emit func([]byte) error) error) (int64, error
 // on a writer whose frame version is not [PagedVersion]: a v5 record must never
 // be stamped as a frame of the current engine's log.
 var ErrNotPaged = errors.New("wal: v5 records need a writer opened with FrameVersion = PagedVersion")
+
+// DiscardedTail returns the error of the benign torn final frame whose bytes
+// the open of a segmented writer truncated (it wraps [ErrTornFrame]), or nil
+// when the log ended cleanly. A reader opened after the writer finds a clean
+// end, so recovery reports the discarded tail through this value. It is set
+// once by the open and safe for concurrent reads.
+func (w *Writer) DiscardedTail() error { return w.discardedTail }
 
 // FrameVersion returns the version the writer stamps on every frame:
 // [CurrentVersion], or [PagedVersion] for the paged engine's log. It is fixed at

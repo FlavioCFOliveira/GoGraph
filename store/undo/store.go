@@ -116,6 +116,10 @@ type Stats struct {
 	Transactions uint64
 	// Commits counts TXHDRs marked committed since New.
 	Commits uint64
+	// Overwrites counts undo-less WRITE records ([Tx.LogOverwrite]) since
+	// New: rewrites of a version its transaction wrote in the same statement,
+	// which append no undo record (D570).
+	Overwrites uint64
 }
 
 // Store is the undo store of one paged store: undo.bin's streams, their append
@@ -159,6 +163,7 @@ type Store struct {
 	bytes        atomic.Uint64
 	transactions atomic.Uint64
 	commits      atomic.Uint64
+	overwrites   atomic.Uint64
 }
 
 // New returns the undo store over cfg. It validates the configuration
@@ -248,6 +253,7 @@ func (s *Store) Stats() Stats {
 		Bytes:            s.bytes.Load(),
 		Transactions:     s.transactions.Load(),
 		Commits:          s.commits.Load(),
+		Overwrites:       s.overwrites.Load(),
 	}
 }
 

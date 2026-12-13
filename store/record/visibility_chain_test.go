@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -24,7 +26,9 @@ import (
 
 // sameStatementChain writes node 1's property "p" writes times in one
 // statement of one transaction, after a committed version, while a reader
-// snapshot taken before the transaction is pinned. It returns the pinned
+// snapshot taken before the transaction is pinned. Each value is out of line
+// (an overflow chain): a version naming a chain is never coalesced (D570), so
+// every write keeps its own UPDATE undo record at the statement's cid. It returns the pinned
 // snapshot's view, the committed version's property block and the node id.
 func sameStatementChain(ctx context.Context, t *testing.T, g *paged.Graph[int, float64], writes int) (old *paged.ReadView[int, float64], baseProps []byte, id uint64) {
 	t.Helper()
@@ -47,7 +51,7 @@ func sameStatementChain(ctx context.Context, t *testing.T, g *paged.Graph[int, f
 	err = g.Update(ctx, func(tx *paged.Tx[int, float64]) error {
 		cid := tx.CID()
 		for i := range writes {
-			if err := tx.SetNodeProperty(ctx, id, "p", lpg.Int64Value(int64(i+1))); err != nil {
+			if err := tx.SetNodeProperty(ctx, id, "p", sameStatementValue(i+1)); err != nil {
 				return err
 			}
 		}
@@ -60,6 +64,11 @@ func sameStatementChain(ctx context.Context, t *testing.T, g *paged.Graph[int, f
 		t.Fatalf("same-statement update: %v", err)
 	}
 	return old, baseProps, id
+}
+
+// sameStatementValue is an out-of-line string value depending on i.
+func sameStatementValue(i int) lpg.PropertyValue {
+	return lpg.StringValue(strconv.Itoa(i) + strings.Repeat("v", record.BigValueBytes))
 }
 
 // newestProps returns a copy of the property block of node id's newest

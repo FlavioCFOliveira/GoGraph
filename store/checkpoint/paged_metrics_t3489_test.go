@@ -189,7 +189,7 @@ func t3489CheckpointGoroutines(t *testing.T) int {
 			}
 			continue
 		}
-		if strings.HasPrefix(line, "# labels: ") && strings.Contains(line, `"goroutine":"checkpoint-paged"`) && strings.Contains(line, `"store":"t3489"`) {
+		if strings.HasPrefix(line, "# labels: ") && strings.Contains(line, `"gograph":"checkpoint-paged"`) && strings.Contains(line, `"store":"t3489"`) {
 			n += count
 		}
 	}

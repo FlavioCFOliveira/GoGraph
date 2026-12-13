@@ -345,7 +345,7 @@ func NewPaged(cfg *PagedConfig) (*Paged, error) {
 }
 
 // Start launches the trigger loop on one goroutine labelled
-// goroutine=checkpoint-paged and store=<Label> (3390 C13). The goroutine stops
+// gograph=checkpoint-paged and store=<Label> (3390 C13). The goroutine stops
 // on [Paged.Stop], [Paged.Close] or ctx's cancellation. Start returns
 // [ErrPagedClosed] after Close and does nothing when already started.
 func (c *Paged) Start(ctx context.Context) error {
@@ -362,7 +362,7 @@ func (c *Paged) Start(ctx context.Context) error {
 	c.cancel = cancel
 	c.doneCh = make(chan struct{})
 	done := c.doneCh
-	labels := pprof.Labels("goroutine", "checkpoint-paged", "store", c.label)
+	labels := pprof.Labels("gograph", "checkpoint-paged", "store", c.label)
 	go pprof.Do(lctx, labels, func(ctx context.Context) {
 		defer close(done)
 		c.loop(ctx)

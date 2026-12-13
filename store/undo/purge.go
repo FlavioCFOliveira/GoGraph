@@ -100,8 +100,9 @@ const (
 //
 // # Goroutine
 //
-// One purge worker per store (3390 C13), labelled gograph=undo-purge, started
-// by [Purger.Start] and stopped by [Purger.Close] or its context. It wakes on
+// One purge worker per store (3390 C13), labelled gograph=undo-purge and
+// store=<PurgeConfig.Label>, started by [Purger.Start] and stopped by
+// [Purger.Close] or its context. It wakes on
 // [Purger.Notify] (the commit path, space pressure) and otherwise backs off
 // from 1 ms to 100 ms between passes that freed nothing, the bounds of the
 // current engine's vacuum (graph/lpg/mvcc_vacuum.go). A pass is bounded by
@@ -273,6 +274,10 @@ type PurgeConfig struct {
 	Acct *memtrack.Account
 	// MaxTxs and MaxRecords bound one pass; 0 selects the defaults.
 	MaxTxs, MaxRecords int
+	// Label names the store in its goroutines' pprof labels ("store"), so
+	// the goroutines of two stores in one process are told apart; empty
+	// selects "paged".
+	Label string
 }
 
 // Stream classes of purge state.
@@ -340,6 +345,7 @@ type PurgeStats struct {
 // [Purger.Start] and [Purger.Close] are serialised by an internal mutex. All
 // purge state is owned by the worker goroutine.
 type Purger struct {
+	label   string // pprof "store" label
 	s       *Store
 	status  *mvcc.CommitStatus
 	horizon *mvcc.Horizon
@@ -431,6 +437,7 @@ func NewPurger(cfg *PurgeConfig) (*Purger, error) {
 	}
 	n := cfg.Store.Streams()
 	p := &Purger{
+		label:   storeLabel(cfg.Label),
 		s:       cfg.Store,
 		status:  cfg.Status,
 		horizon: cfg.Horizon,
@@ -474,8 +481,8 @@ func NewPurger(cfg *PurgeConfig) (*Purger, error) {
 // Start loads every stream's purge state — its directory entry, its head
 // transaction and the undo pages a crash left to free — adds the undo pages
 // that survived the restart to the store's live count, and launches the worker
-// goroutine (labelled gograph=undo-purge), which runs until [Purger.Close] or
-// ctx's cancellation.
+// goroutine (labelled gograph=undo-purge and store=<Label>), which runs until
+// [Purger.Close] or ctx's cancellation.
 //
 // Start must run at open, after recovery and before the first transaction
 // writes (format §15.7): the live page count it adds would otherwise double
@@ -505,7 +512,7 @@ func (p *Purger) Start(ctx context.Context) error {
 	done := p.done
 	p.starts.Add(1)
 	p.running.Store(true)
-	go pprof.Do(lctx, pprof.Labels("gograph", "undo-purge"), func(ctx context.Context) {
+	go pprof.Do(lctx, pprof.Labels("gograph", "undo-purge", "store", p.label), func(ctx context.Context) {
 		defer func() {
 			p.running.Store(false)
 			p.exits.Add(1)

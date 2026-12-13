@@ -724,14 +724,11 @@ func TestPagedCrashBulkBuild(t *testing.T) {
 			runPagedChild(t, dir, pagedRun{workload: "paged-bulk", point: point, env: []string{"GOGRAPH_PAGED_TXS=" + strconv.Itoa(groups)}}, o, pagedSeed(t))
 			sdir := filepath.Join(dir, pagedStoreSub)
 			if point != bulk.CrashpointPublished {
-				// Before the commit point every open refuses the directory and
-				// writes nothing: with data files as an uncommitted creation;
-				// with only the staging WAL (killed while the build created
-				// it, before any data file) as a non-empty build target.
+				// Before the commit point every open refuses the directory as
+				// an uncommitted creation and writes nothing: with data files,
+				// and with only the staging directory (killed while the build
+				// created its WAL, before any data file; D572).
 				want := store.ErrUncommittedStore
-				if strings.HasPrefix(point, "wal.") {
-					want = bulk.ErrTargetNotEmpty
-				}
 				before := treeListing(t, sdir)
 				opts, popts := pagedOpts()
 				if _, err := store.OpenPaged(sdir, opts, popts); !errors.Is(err, want) {

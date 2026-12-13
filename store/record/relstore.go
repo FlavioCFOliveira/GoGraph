@@ -382,6 +382,31 @@ type RelWrite struct {
 type relLayout struct {
 	flags undo.Flags
 	epoch uint32
+	// coalesce: the write rewrites, in place and with no new undo record, a
+	// version its transaction wrote in the same statement (D570).
+	coalesce bool
+}
+
+// coalescible reports whether the write w encoded over cur may rewrite cur in
+// place with no new undo record (sprint decision D570; the node store's
+// coalescible states the rule): cur is a live version w.Tx wrote with w.CID,
+// both versions are held in the slot (no run), cur names no overflow chain,
+// and the plan reports no purge work and no delete.
+func relCoalescible(w *RelWrite, cur *RelRecord) (bool, error) {
+	h := cur.Slot.Header
+	switch {
+	case !cur.InUse(), h.Has(FlagDeleted), w.next.Flags&FlagDeleted != 0, w.next.UndoFlags != 0,
+		h.Stamp != w.Tx.TxID(), h.CID != w.CID, h.UndoPtr.IsNull(),
+		h.Flags&FlagHasDyn != 0, w.enc.inRun, !cur.PropsChain.Ptr.IsNull():
+		return false, nil
+	}
+	it := NewPropIter(cur.Props)
+	for it.Next() {
+		if it.Entry().OutOfLine {
+			return false, nil
+		}
+	}
+	return true, it.Err()
 }
 
 // layout validates next against cur, encodes it into w.enc and decides the
@@ -454,7 +479,9 @@ func (s *RelStore) layout(w *RelWrite, cur *RelRecord) (relLayout, error) {
 // The new header is stamped with w.Tx's txid, w.CID and the undo record's
 // pointer; FlagInserted is set when the slot was free and FlagHasDyn when the
 // body is in a run. A body that leaves a run leaves the run untouched for
-// older snapshots and rollback; purge frees it (FlagPurgeAction).
+// older snapshots and rollback; purge frees it (FlagPurgeAction). A write over
+// a version w.Tx wrote with the same cid is coalesced as [NodeStore.Write]
+// coalesces it (relCoalescible; sprint decision D570).
 //
 // It returns plan's error unchanged; [ErrInvalidRel] or [ErrRelBodyTooLarge]
 // for an update the format refuses; ctx's error and the errors of the page
@@ -485,7 +512,10 @@ func (s *RelStore) Write(ctx context.Context, w *RelWrite, id uint64, plan RelPl
 		if err != nil {
 			return 0, err
 		}
-		if err := s.prepare(ctx, w, cur, page); err != nil {
+		if l.coalesce, err = relCoalescible(w, cur); err != nil {
+			return 0, err
+		}
+		if err := s.prepare(ctx, w, cur, &l, page); err != nil {
 			return 0, err
 		}
 		var lsn int64
@@ -510,10 +540,13 @@ func (s *RelStore) endWrite(w *RelWrite) {
 
 // prepare runs step 1 after the plan: undo reservation, pin, run place and
 // WAL credits. It holds no latch.
-func (s *RelStore) prepare(ctx context.Context, w *RelWrite, cur *RelRecord, page uint64) error {
-	// w.credits may be held from an earlier attempt of this write: an undo
-	// page link yields them (FINDING 4652 on task 3436).
-	if err := w.Tx.ReserveHolding(ctx, undo.UpdateBytes(0, RelImageBytes(cur.Slot.Header)), &w.credits); err != nil {
+func (s *RelStore) prepare(ctx context.Context, w *RelWrite, cur *RelRecord, l *relLayout, page uint64) error {
+	blocks := int64(2) // relationship page, undo tail
+	if l.coalesce {
+		blocks = 1 // no undo record (D570)
+	} else if err := w.Tx.ReserveHolding(ctx, undo.UpdateBytes(0, RelImageBytes(cur.Slot.Header)), &w.credits); err != nil {
+		// w.credits may be held from an earlier attempt of this write: an
+		// undo page link yields them (FINDING 4652 on task 3436).
 		return err
 	}
 	w.pin.release(&s.io)
@@ -522,7 +555,6 @@ func (s *RelStore) prepare(ctx context.Context, w *RelWrite, cur *RelRecord, pag
 		return err
 	}
 	w.pin = heldPin{frame: f, held: held}
-	blocks := int64(2) // relationship page, undo tail
 	if w.enc.inRun {
 		if err := s.dyn.reserve(ctx, uint32(w.Tx.Stream()), RunUnits(len(w.enc.body)), &w.space); err != nil { //nolint:gosec // G115: stream < MaxUndoStreams
 			return err
@@ -640,22 +672,26 @@ func (s *RelStore) writeLatched(ctx context.Context, w *RelWrite, cur *RelRecord
 		}
 	}
 
-	var img []byte
-	if cur.InUse() {
-		img = AppendRelImage(w.img[:0], &cur.words)
-	}
 	tx := w.Tx
-	ptr, err := tx.PrepareUpdate(ctx, &undo.Update{
-		TargetKind: undo.TargetRel,
-		TargetID:   cur.ID,
-		PrevHeader: cur.Slot.Header.Words(),
-		Image:      img,
-		CID:        w.CID,
-		Flags:      l.flags,
-	})
-	if err != nil {
-		release()
-		return 0, err
+	// A coalesced rewrite keeps the undo record cur names (D570).
+	ptr := cur.Slot.Header.UndoPtr
+	if !l.coalesce {
+		var img []byte
+		if cur.InUse() {
+			img = AppendRelImage(w.img[:0], &cur.words)
+		}
+		ptr, err = tx.PrepareUpdate(ctx, &undo.Update{
+			TargetKind: undo.TargetRel,
+			TargetID:   cur.ID,
+			PrevHeader: cur.Slot.Header.Words(),
+			Image:      img,
+			CID:        w.CID,
+			Flags:      l.flags,
+		})
+		if err != nil {
+			release()
+			return 0, err
+		}
 	}
 	for i := range w.ops {
 		w.ops[i].Reset()
@@ -682,7 +718,7 @@ func (s *RelStore) writeLatched(ctx context.Context, w *RelWrite, cur *RelRecord
 		Epoch:   l.epoch,
 		Flags:   FlagInUse | w.next.Flags,
 	}
-	if !cur.InUse() {
+	if !cur.InUse() || l.coalesce && cur.Slot.Header.Has(FlagInserted) {
 		h.Flags |= FlagInserted
 	}
 	tail := w.enc.tail
@@ -729,7 +765,12 @@ func (s *RelStore) writeLatched(ctx context.Context, w *RelWrite, cur *RelRecord
 		release()
 		return 0, s.fail(oerr)
 	}
-	lsn, err := tx.LogWrite(&w.credits, changes, w.CID)
+	var lsn int64
+	if l.coalesce {
+		lsn, err = tx.LogOverwrite(&w.credits, changes, w.CID)
+	} else {
+		lsn, err = tx.LogWrite(&w.credits, changes, w.CID)
+	}
 	release()
 	if err != nil {
 		return 0, s.fail(err)

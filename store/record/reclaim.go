@@ -102,6 +102,10 @@ type PageReclaimerConfig struct {
 	Clock   *mvcc.Clock
 	// MaxRetired bounds the waiting pages; 0 selects DefaultMaxRetired.
 	MaxRetired int
+	// Label names the store in its goroutines' pprof labels ("store"), so
+	// the goroutines of two stores in one process are told apart; empty
+	// selects "paged".
+	Label string
 }
 
 // retiredPage is one page waiting to be freed.
@@ -136,6 +140,7 @@ type ReclaimStats struct {
 // mutex held only to append or detach entries. [PageReclaimer.Start] and
 // [PageReclaimer.Close] are serialised by an internal mutex.
 type PageReclaimer struct {
+	label   string // pprof "store" label
 	io      frameIO
 	logger  *pagecache.PageLogger
 	wal     *wal.Writer
@@ -191,6 +196,10 @@ func NewPageReclaimer(cfg *PageReclaimerConfig) (*PageReclaimer, error) {
 		clock:   cfg.Clock,
 		max:     cfg.MaxRetired,
 		wake:    make(chan struct{}, 1),
+		label:   cfg.Label,
+	}
+	if r.label == "" {
+		r.label = "paged"
 	}
 	if r.max == 0 {
 		r.max = DefaultMaxRetired
@@ -249,8 +258,9 @@ func (r *PageReclaimer) Notify() {
 	}
 }
 
-// Start starts the worker goroutine (labelled gograph=page-reclaim). It is
-// idempotent and fails with [ErrReclaimClosed] after Close.
+// Start starts the worker goroutine (labelled gograph=page-reclaim and
+// store=<Label>). It is idempotent and fails with [ErrReclaimClosed] after
+// Close.
 func (r *PageReclaimer) Start(ctx context.Context) error {
 	r.lifeMu.Lock()
 	defer r.lifeMu.Unlock()
@@ -264,7 +274,7 @@ func (r *PageReclaimer) Start(ctx context.Context) error {
 	r.started, r.cancel, r.done = true, cancel, make(chan struct{})
 	done := r.done
 	r.running.Store(true)
-	go pprof.Do(lctx, pprof.Labels("gograph", "page-reclaim"), func(ctx context.Context) {
+	go pprof.Do(lctx, pprof.Labels("gograph", "page-reclaim", "store", r.label), func(ctx context.Context) {
 		defer func() {
 			r.running.Store(false)
 			close(done)

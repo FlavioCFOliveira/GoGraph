@@ -158,6 +158,7 @@ type cacheOpts struct {
 	writers int
 	start   bool // start the evictor's goroutines
 	acct    *memtrack.Account
+	label   string // EvictorConfig.Label
 }
 
 // cache is a complete page cache over one in-memory nodes file.
@@ -191,7 +192,7 @@ func newCache(t *testing.T, o cacheOpts) *cache {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ev, err := NewEvictor(&EvictorConfig{Frames: ft, Pages: pt, Reserve: o.reserve, WriteBackWorkers: o.writers, Acct: o.acct})
+	ev, err := NewEvictor(&EvictorConfig{Frames: ft, Pages: pt, Reserve: o.reserve, WriteBackWorkers: o.writers, Acct: o.acct, Label: o.label})
 	if err != nil {
 		t.Fatal(err)
 	}

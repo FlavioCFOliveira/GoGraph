@@ -37,7 +37,8 @@ import (
 //     run and chains of the before-image that the head does not reference are
 //     freed (§10.1: a moved body's old run; §10.3: a replaced big value).
 //   - Rolled-back T, R an insert (FlagInserted): rollback cleared the slot;
-//     the id's free bit is set.
+//     the id's free bit is set and, in the same record, the free slot's epoch
+//     is bumped (sprint decision D558).
 //
 // # Guard and idempotency
 //
@@ -48,8 +49,15 @@ import (
 // incarnation, §7.4); any other stamp with that pointer is corruption. The
 // PURGE REMOVE record changes the head (slot zeroed, or undo pointer 0), so a
 // re-run after a crash finds the guard false and changes nothing. A rolled-
-// back insert is guarded by "slot free and free bit clear"; the free bit is
-// the marker.
+// back insert is guarded by "slot free with the epoch rollback left": the
+// inserted version's epoch, [NextEpoch] of the free slot's epoch the undo
+// record's prevHeader holds. Its PURGE REMOVE record sets the free bit and
+// bumps that epoch together, so the epoch is the marker (D558): a re-walk of
+// the transaction after a restart — when the record was durable and the
+// stream head's ADVANCE was not — finds a different epoch and changes
+// nothing, even when an allocator already took the id again (ID_TAKE
+// cleared the bit) and has not yet written the slot. The free bit alone
+// cannot be the marker: it is clear again once the id is taken.
 //
 // # Superseded versions (DECISION 542, FINDING 4596)
 //
@@ -335,6 +343,9 @@ const (
 	// applySuperseded changes no slot: it cuts the back-link of the undo
 	// record that superseded T's version.
 	applySuperseded
+	// applyReleaseInsert bumps the epoch of the free slot a rolled-back
+	// insert left (D558); the slot stays free.
+	applyReleaseInsert
 )
 
 // cutSpec names the back-link a superseded purge cuts: the UPDATE record at
@@ -438,36 +449,59 @@ func (p *SlotPurger) purgeCommitted(ctx context.Context, t PurgeTarget, tx undo.
 }
 
 // purgeRolledBackInsert sets the free bit of an id whose insert was rolled
-// back, when its slot is free and its bit clear.
+// back, when its slot is free with the epoch rollback left, and bumps that
+// epoch in the same PURGE REMOVE record (D558; see the file comment).
 func (p *SlotPurger) purgeRolledBackInsert(ctx context.Context, t PurgeTarget, tx undo.PurgeTx, rec *undo.Record) (undo.ReleasedID, error) {
 	_, idKind, _ := t.PurgeKinds()
 	id := rec.TargetID
-	p.head.reset()
-	if err := t.PurgeHead(ctx, id, &p.head); err != nil {
-		return undo.ReleasedID{}, err
-	}
-	if p.head.Header.InUse() {
-		if p.head.Header.Stamp == tx.TxID {
-			return undo.ReleasedID{}, corrupt("rolled-back insert still holds its slot")
+	// The insert took the free slot of epoch prev.Epoch and wrote NextEpoch of
+	// it; rollback cleared the slot keeping that epoch (§7.5).
+	left := NextEpoch(HeaderFromWords(rec.PrevHeader).Epoch)
+	for attempt := 0; attempt < maxPurgeAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return undo.ReleasedID{}, err
 		}
-		p.skipped.Add(1)
-		return undo.ReleasedID{}, nil
+		p.head.reset()
+		if err := t.PurgeHead(ctx, id, &p.head); err != nil {
+			return undo.ReleasedID{}, err
+		}
+		if p.head.Header.InUse() {
+			if p.head.Header.Stamp == tx.TxID {
+				return undo.ReleasedID{}, corrupt("rolled-back insert still holds its slot")
+			}
+			p.skipped.Add(1)
+			return undo.ReleasedID{}, nil
+		}
+		if p.head.Header.Epoch != left {
+			// An earlier run released the id and bumped the epoch: a re-walk
+			// changes nothing, whoever holds the id now.
+			p.skipped.Add(1)
+			return undo.ReleasedID{}, nil
+		}
+		// Nothing of the record's storage is freed: the record is the free-id
+		// leaf and the record page.
+		p.nruns, p.chainPages, p.maps = 0, p.chainPages[:0], p.maps[:0]
+		if err := p.takeCredits(ctx, 2); err != nil {
+			return undo.ReleasedID{}, err
+		}
+		lg := purgeLeafLogger{p: p, ctx: ctx, t: t, tx: tx, id: id, mode: applyReleaseInsert}
+		err := p.free.releaseNested(ctx, idKind, id, &lg)
+		p.wal().ReleaseCredits(&p.credits)
+		switch {
+		case errors.Is(err, errRetry):
+			continue
+		case errors.Is(err, errNoFreeBit):
+			// The bit is set although the epoch was never bumped: an id
+			// returned free by another path; nothing to release.
+			p.skipped.Add(1)
+			return undo.ReleasedID{}, nil
+		case err != nil:
+			return undo.ReleasedID{}, err
+		}
+		p.released.Add(1)
+		return undo.ReleasedID{Kind: idKind, ID: id}, nil
 	}
-	if err := p.takeCredits(ctx, 1); err != nil {
-		return undo.ReleasedID{}, err
-	}
-	defer p.wal().ReleaseCredits(&p.credits)
-	lg := purgeLeafLogger{p: p, ctx: ctx, t: t, tx: tx, id: id, leafOnly: true}
-	err := p.free.releaseNested(ctx, idKind, id, &lg)
-	switch {
-	case errors.Is(err, errNoFreeBit):
-		p.skipped.Add(1)
-		return undo.ReleasedID{}, nil
-	case err != nil:
-		return undo.ReleasedID{}, err
-	}
-	p.released.Add(1)
-	return undo.ReleasedID{Kind: idKind, ID: id}, nil
+	return undo.ReleasedID{}, fmt.Errorf("record: purge of %d: the record kept changing under purge", id)
 }
 
 // wal returns the WAL writer of the records.
@@ -605,13 +639,12 @@ func (p *SlotPurger) distinctRunPages() int {
 // purgeLeafLogger is the btree.Logger of a free-id leaf change that leads a
 // PURGE REMOVE record: LogLeaf latches the rest of the record and logs it.
 type purgeLeafLogger struct {
-	p        *SlotPurger
-	ctx      context.Context //nolint:containedctx // scoped to one PurgeRecord call
-	t        PurgeTarget
-	tx       undo.PurgeTx
-	id       uint64
-	mode     applyMode
-	leafOnly bool
+	p    *SlotPurger
+	ctx  context.Context //nolint:containedctx // scoped to one PurgeRecord call
+	t    PurgeTarget
+	tx   undo.PurgeTx
+	id   uint64
+	mode applyMode
 }
 
 // HeldCredits implements btree.CreditHolder: a split of the free-id tree
@@ -621,9 +654,6 @@ func (l *purgeLeafLogger) HeldCredits() *wal.Credits { return &l.p.credits }
 
 // LogLeaf implements btree.Logger.
 func (l *purgeLeafLogger) LogLeaf(change pagecache.PageChange) error {
-	if l.leafOnly {
-		return l.p.logRecord(l.tx, []pagecache.PageChange{change})
-	}
 	return l.p.apply(l.ctx, l.t, l.tx, l.id, l.mode, &change, nil)
 }
 
@@ -769,7 +799,7 @@ func (p *SlotPurger) apply(ctx context.Context, t PurgeTarget, tx undo.PurgeTx, 
 	}
 	opi := 0
 	if mode != applySuperseded {
-		if err := p.applySlot(df, word, words, mode == applyDelete, &p.ops[opi]); err != nil {
+		if err := p.applySlot(df, word, words, mode, &p.ops[opi]); err != nil {
 			return err
 		}
 		opi++
@@ -905,16 +935,24 @@ func (p *SlotPurger) latchMapPages(ctx context.Context, rps []purgeRunPage) erro
 	return nil
 }
 
-// applySlot applies the slot change to the latched record page frame df: the
-// slot zeroed except its epoch (deleting), or the head's undo pointer cut.
-func (p *SlotPurger) applySlot(df uint32, word, words int, deleting bool, ops *wal.OpBuffer) error {
+// applySlot applies the slot change of mode to the latched record page frame
+// df: the slot zeroed except its epoch (applyDelete), the free slot zeroed
+// with its epoch bumped (applyReleaseInsert, D558), or the head's undo
+// pointer cut (applyOverwrite).
+func (p *SlotPurger) applySlot(df uint32, word, words int, mode applyMode, ops *wal.OpBuffer) error {
 	io := &p.nodes.io
 	ops.Reset()
 	p.nodes.logger.BeginChange(df)
 	slotOff := uint16(word * 8) //nolint:gosec // G115: slot word < PageSize/8
 	dw := io.arena.Words(df)
-	if deleting {
-		epoch := uint64(p.head.Header.Epoch&MaxEpoch) << hdrEpochShift
+	if mode == applyDelete || mode == applyReleaseInsert {
+		e := p.head.Header.Epoch
+		if mode == applyReleaseInsert {
+			e = NextEpoch(e)
+		} else {
+			p.slots.Add(1)
+		}
+		epoch := uint64(e&MaxEpoch) << hdrEpochShift
 		for i := range words {
 			atomic.StoreUint64(&dw[word+i], 0)
 		}
@@ -925,7 +963,6 @@ func (p *SlotPurger) applySlot(df uint32, word, words int, deleting bool, ops *w
 			binary.LittleEndian.PutUint64(b[:], epoch)
 			ops.Put(slotOff+16, b[:])
 		}
-		p.slots.Add(1)
 	} else {
 		atomic.StoreUint64(&dw[word+1], 0)
 		ops.Zero(slotOff+8, 8)

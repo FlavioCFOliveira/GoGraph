@@ -126,6 +126,10 @@ type EvictorConfig struct {
 	// Acct, when non-nil, is charged for the evictor's RAM metadata (free-list
 	// links, 4 bytes per frame; the write-back queue bitmap, 1 bit per frame).
 	Acct *memtrack.Account
+	// Label names the store in its goroutines' pprof labels ("store"), so
+	// the goroutines of two stores in one process are told apart; empty
+	// selects "paged".
+	Label string
 }
 
 // EvictorStats is a snapshot of an [Evictor]'s counters, for the page-cache
@@ -243,7 +247,8 @@ func (p *progress) signal() {
 // Life cycle: NewEvictor seeds the free list with every FREE frame. AcquireFree
 // works from then on (cooperatively only). [Evictor.Start] binds the Pager and
 // starts the goroutines, labelled gograph=pagecache-evictor and
-// gograph=pagecache-writeback; [Evictor.Close] stops them and waits for them to
+// gograph=pagecache-writeback, each with store=<EvictorConfig.Label>;
+// [Evictor.Close] stops them and waits for them to
 // exit. The store stops the evictor before it closes the WAL (§15.8).
 //
 // Evictor is safe for concurrent use by any number of goroutines, except that
@@ -259,6 +264,7 @@ type Evictor struct {
 	reserve  int64
 	lowWater int64 // per-stripe level below which a pop wakes the evictor
 	writers  int
+	label    string // pprof "store" label
 
 	free freeList
 	hand paddedHand
@@ -337,6 +343,7 @@ func NewEvictor(cfg *EvictorConfig) (*Evictor, error) {
 		reserve:   int64(reserve),
 		lowWater:  (int64(reserve) + int64(stripes) - 1) / int64(stripes),
 		writers:   writers,
+		label:     storeLabel(cfg.Label),
 		wake:      make(chan struct{}, 1),
 		queued:    make([]atomic.Uint64, bitmapWords),
 		queue:     make(chan uint32, writers*sweepBatch),
@@ -394,9 +401,9 @@ func (e *Evictor) Start(p *Pager) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	e.pager, e.cancel = p, cancel
 	e.wg.Add(1 + e.writers)
-	go pprof.Do(ctx, pprof.Labels("gograph", "pagecache-evictor"), e.run)
+	go pprof.Do(ctx, pprof.Labels("gograph", "pagecache-evictor", "store", e.label), e.run)
 	for i := range e.writers {
-		go pprof.Do(ctx, pprof.Labels("gograph", "pagecache-writeback", "worker", strconv.Itoa(i)), e.writeBackLoop)
+		go pprof.Do(ctx, pprof.Labels("gograph", "pagecache-writeback", "worker", strconv.Itoa(i), "store", e.label), e.writeBackLoop)
 	}
 	e.started.Store(true)
 	if e.free.len() < e.reserve {

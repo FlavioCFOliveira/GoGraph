@@ -61,15 +61,18 @@ func (e *LegacyFormatError) Error() string {
 func (e *LegacyFormatError) Unwrap() error { return ErrLegacyFormat }
 
 // ErrUncommittedStore is wrapped by [*UncommittedStoreError]: the directory
-// holds paged data files but no WAL control file, so the creation of the
-// store (by the bulk builder or by [OpenPagedCtx]) never reached its commit
-// point (storage format §3.2). Test for it with errors.Is.
+// holds paged data files, or the bulk builder's staging directory, but no WAL
+// control file, so the creation of the store (by the bulk builder or by
+// [OpenPagedCtx]) never reached its commit point (storage format §3.2). Test
+// for it with errors.Is.
 var ErrUncommittedStore = errors.New("store: the directory holds paged data files without a WAL control file: the store's creation was never committed")
 
 // UncommittedStoreError reports that an open refused a half-built store: data
-// files (pages/ or pages.tmp/) without the WAL control file whose durable
-// rename commits a creation. The open never repairs it and writes nothing;
-// remove the directory and build the store again. It wraps
+// files (pages/ or pages.tmp/), or only the bulk builder's staging directory
+// (bulk.StagingDirName: a creation killed while it created its WAL, sprint
+// decision D572), without the WAL control file whose durable rename commits a
+// creation. The open never repairs it and writes nothing; its message tells
+// the operator to remove the directory and create the store again. It wraps
 // [ErrUncommittedStore].
 //
 // Concurrency: an UncommittedStoreError is read-only once returned and safe
@@ -81,7 +84,7 @@ type UncommittedStoreError struct {
 
 // Error implements error.
 func (e *UncommittedStoreError) Error() string {
-	return fmt.Sprintf("store: open %q: %v", e.Dir, ErrUncommittedStore)
+	return fmt.Sprintf("store: open %q: %v; remove the directory and create the store again", e.Dir, ErrUncommittedStore)
 }
 
 // Unwrap returns [ErrUncommittedStore].
@@ -125,7 +128,8 @@ const (
 	// formatLegacy: the current engine's format (control version 1 or 2, or
 	// a WAL without a control file).
 	formatLegacy
-	// formatUncommitted: data files without a control file.
+	// formatUncommitted: data files, or the bulk staging directory, without
+	// a control file.
 	formatUncommitted
 	// formatLostData: control file version 3 without pages/.
 	formatLostData
@@ -153,11 +157,17 @@ func inspectFormat(dir string) (f dirFormat, version uint16, err error) {
 			return formatPaged, ctl.Version, nil
 		}
 	}
-	tmp, err := pathExists(filepath.Join(dir, pagefile.PagesTmpDir))
-	if err != nil {
-		return 0, 0, err
+	for _, p := range [2]string{pagefile.PagesTmpDir, bulk.StagingDirName} {
+		// pages.tmp/: data files of a creation never committed; .bulk-build/:
+		// a creation killed while its builder created the WAL, before any
+		// data file (D572).
+		staged, err := pathExists(filepath.Join(dir, p))
+		if err != nil {
+			return 0, 0, err
+		}
+		pages = pages || staged
 	}
-	if pages || tmp {
+	if pages {
 		return formatUncommitted, 0, nil
 	}
 	for _, p := range [2]string{walPath, wal.SegmentDir(walPath)} {
@@ -210,9 +220,9 @@ func OpenPaged[N comparable, W any](dir string, opts Options[N, W], popts *paged
 //   - WAL control file version 3 and pages/: the store is opened;
 //   - a store of the current engine (control version 1 or 2, or a legacy
 //     WAL): refused with a [*LegacyFormatError] naming cmd/gograph-migrate;
-//   - data files without a control file: refused with an
-//     [*UncommittedStoreError] (a creation that never committed; never
-//     repaired);
+//   - data files, or the bulk builder's staging directory, without a
+//     control file: refused with an [*UncommittedStoreError] (a creation that
+//     never committed; never repaired);
 //   - control version 3 without pages/: refused as corruption
 //     ([ErrCorruption]);
 //   - nothing: a new, empty store is created by the bulk builder

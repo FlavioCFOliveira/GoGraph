@@ -309,6 +309,20 @@ func (m *MetricsExporter) Snapshot() CacheStats {
 	return s
 }
 
+// PublishGoroutines emits only the goroutine gauges
+// (store.pagecache.goroutines{component=evictor|prefetch}) from the evictor's
+// and the prefetcher's live counts. It reads nothing but their counters, so it
+// may run after the page cache was closed: the store calls it once the evictor
+// and the prefetcher stopped, so the gauges read zero after Close.
+func (m *MetricsExporter) PublishGoroutines() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	metrics.SetGaugeLabelled(metricGoroutines, labelsGoroutinesEvictor, float64(m.ev.Stats().Goroutines))
+	if m.pf != nil {
+		metrics.SetGaugeLabelled(metricGoroutines, labelsGoroutinesPrefetch, float64(m.pf.Stats().Goroutines))
+	}
+}
+
 // Publish takes a snapshot, emits it through the current internal/metrics
 // backend, and returns it. Its cost is O(frames) (the frame census) plus a
 // fixed number of emissions; the store calls it on its metrics interval, not

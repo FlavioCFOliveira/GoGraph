@@ -469,11 +469,16 @@ func prepareTarget(dir string) (created bool, err error) {
 	return false, nil
 }
 
+// StagingDirName is the directory inside a build target that holds the
+// build's WAL until the commit rename and its scratch files. A target that
+// holds it without a WAL control file is a creation that never committed: the
+// store open refuses it (store.ErrUncommittedStore, sprint decision D572).
+const StagingDirName = ".bulk-build"
+
 // Names inside the target directory.
 const (
-	// stagingDirName holds the build's WAL until the commit rename and its
-	// scratch files.
-	stagingDirName = ".bulk-build"
+	// stagingDirName is [StagingDirName].
+	stagingDirName = StagingDirName
 	// scratchDirName is the scratch directory inside the staging directory.
 	scratchDirName = "scratch"
 	// walBaseName is the WAL base path name (wal.control, wal.d, wal.lock).

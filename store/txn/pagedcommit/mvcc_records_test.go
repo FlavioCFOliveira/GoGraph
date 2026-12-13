@@ -390,7 +390,11 @@ func TestRollback_OneCLRPerUndoRecord(t *testing.T) {
 			if ends != 0 || clrs != 0 {
 				t.Fatal("a WRITE of the transaction follows its rollback")
 			}
-			writes++
+			// A coalesced rewrite (D570) appends no undo record: rollback
+			// has nothing to undo for it.
+			if r.undo {
+				writes++
+			}
 		case wal.RecCLR:
 			clrs++
 		case wal.RecEnd:
@@ -398,7 +402,7 @@ func TestRollback_OneCLRPerUndoRecord(t *testing.T) {
 		}
 	}
 	if writes == 0 || clrs != writes || clrs != dCLRs || ends != 1 {
-		t.Fatalf("WAL of %#x: %d WRITE, %d CLR, %d END (pool counted %d CLRs); want one CLR per WRITE and one END",
+		t.Fatalf("WAL of %#x: %d WRITE, %d CLR, %d END (pool counted %d CLRs); want one CLR per WRITE carrying an undo record and one END",
 			txid, writes, clrs, ends, dCLRs)
 	}
 }

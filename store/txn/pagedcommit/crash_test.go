@@ -353,6 +353,10 @@ type walRec struct {
 	pos, end uint64
 	typ      wal.RecordType
 	txid     uint64
+	// undo reports a record carrying an undo.bin block: a WRITE that
+	// appended an UPDATE undo record (a coalesced rewrite of the same
+	// statement carries none, sprint decision D570).
+	undo bool
 }
 
 // scanWAL returns the records of the paged WAL of dir.
@@ -369,7 +373,12 @@ func scanWAL(t *testing.T, dir string) []walRec {
 		if err != nil {
 			t.Fatalf("decode record at %d: %v", f.Pos, err)
 		}
-		out = append(out, walRec{pos: f.Pos, end: f.Pos + wal.HeaderSizeV2 + uint64(len(f.Payload)), typ: rv.Type(), txid: rv.TxID()})
+		r := walRec{pos: f.Pos, end: f.Pos + wal.HeaderSizeV2 + uint64(len(f.Payload)), typ: rv.Type(), txid: rv.TxID()}
+		bc := rv.Blocks()
+		for b, ok := bc.Next(); ok; b, ok = bc.Next() {
+			r.undo = r.undo || pagefile.FileKind(b.FileKind) == pagefile.FileKindUndo
+		}
+		out = append(out, r)
 	}
 	if err := log.TailError(); err != nil && !errors.Is(err, wal.ErrTornFrame) {
 		t.Fatalf("log tail: %v", err)

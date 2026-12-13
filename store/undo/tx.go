@@ -471,6 +471,40 @@ func (tx *Tx) LogWrite(c *wal.Credits, data []pagecache.PageChange, cid uint32) 
 	return tx.LogApplied(c, wal.RecWrite, tx.main, data)
 }
 
+// LogOverwrite logs one WRITE record (format §14.5) whose blocks are data
+// only — the caller's data-page changes, in latch order — and that appends no
+// undo record: the in-place rewrite of a version this transaction already
+// wrote in the same statement (same txid and cid), whose undo record keeps the
+// before-image every reader and rollback needs (sprint decision D570). Its
+// main data carries cid and the transaction's newest undo record ([Tx.Last]),
+// so recovery's analysis keeps the transaction's chain head unchanged; the
+// active-transaction table is not touched, because the head did not move.
+// The caller holds the exclusive latch of every page in data, has called
+// pagecache.PageLogger.BeginChange on each and applied its change, and c holds
+// the WAL credits it took before latching (a nil c appends without credits).
+//
+// It fails with [ErrTxState] while a record is prepared or before the
+// transaction wrote any undo record, and with [ErrInvalidRecord] for no block
+// or more blocks than a record holds; nothing was logged then. A WAL failure
+// fail-stops the store: the caller must treat its data changes as unlogged and
+// fail-stop too.
+func (tx *Tx) LogOverwrite(c *wal.Credits, data []pagecache.PageChange, cid uint32) (int64, error) {
+	if tx.s == nil || tx.pend.active || tx.last.IsNull() {
+		return 0, ErrTxState
+	}
+	if len(data) == 0 || len(data) >= wal.MaxBlocks {
+		return 0, fmt.Errorf("%w: undo-less WRITE record with %d data blocks", ErrInvalidRecord, len(data))
+	}
+	tx.changes = append(tx.changes[:0], data...)
+	tx.main = wal.AppendWriteMain(tx.main[:0], wal.WriteMain{UndoPtr: uint64(tx.last), CID: cid})
+	lsn, err := tx.logRecord(c, wal.RecWrite)
+	if err != nil {
+		return 0, tx.s.fail(fmt.Errorf("log undo-less WRITE of %#x: %w", tx.txid, err))
+	}
+	tx.s.overwrites.Add(1)
+	return lsn, nil
+}
+
 // LogApplied logs the record applied by [Tx.ApplyPrepared] as one WAL record
 // of type typ with main data main whose blocks are data — the caller's page
 // changes, in latch order — followed by the undo tail page's change, then

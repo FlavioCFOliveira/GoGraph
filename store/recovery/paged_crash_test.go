@@ -677,8 +677,10 @@ func buildLargeStore(t *testing.T, dir string) {
 // the minimum size, so eviction writes pages back between the redo position
 // and the crash, and cuts the image at or above the highest page LSN on disk.
 // Each cut is recovered twice in a minimum cache whose data writes fail —
-// at once, then after four page writes: a crash during redo, after eviction
-// wrote some redone pages — and then recovered to the end: every recovery
+// at once, then after four page writes: a crash during redo or during the
+// write-back of the redone pages (a checkpoint follows an open that
+// completed), after eviction wrote some of them — and then recovered to the
+// end: every recovery
 // converges to the cut's committed state. (Redo installs every page's first
 // image after the redo position without reading the disk copy, so the
 // page-LSN guard skips nothing here: Stats.Skipped is 0.)
@@ -709,20 +711,30 @@ func TestPagedRecovery_RedoOverWrittenPages(t *testing.T) {
 			dir := filepath.Join(root, fmt.Sprintf("cut%d", i))
 			copyDir(t, img, dir)
 			cutWAL(t, dir, recs, c)
-			// Crash during redo: data writes fail after k page writes.
+			// Crash during write-back of redone pages: data writes fail after
+			// k page writes. Whether the open itself writes a page back
+			// depends on background eviction (task 3480 FINDING 5314), so an
+			// open that completes is followed by a checkpoint, which must
+			// write back every page redo dirtied: the failure is then
+			// deterministic for k = 0, and the store is abandoned as after a
+			// crash.
 			for _, k := range []int{0, 4} {
 				fsys := testfs.NewFS(testfs.FSOptions{})
 				fsys.Arm(testfs.Rule{Ops: testfs.Ops(testfs.OpWrite), Path: testfs.PathBase("*.bin"), Err: testfs.ErrInjected, Skip: k})
 				popts := pagedOpts(paged.MinPageCacheBytes)
 				popts.FS = testfs.NewPageFS(fsys)
 				o, err := openPagedStore(t.Context(), dir, popts)
-				_ = fsys.Close()
 				if err == nil {
+					err = o.Paged().Components().Checkpoint.RunOnce(t.Context())
+					// The store's writes fail: its close error is expected.
 					_ = o.CloseCtx(context.Background())
-					t.Fatalf("k=%d: recovery completed although every data write after %d failed", k, k)
 				}
-				if len(fsys.Injected()) == 0 {
-					t.Fatalf("k=%d: the open failed without an injected write: %v", k, err)
+				_ = fsys.Close()
+				if k == 0 && err == nil {
+					t.Fatalf("k=0: recovery and a checkpoint completed although every data write failed")
+				}
+				if err != nil && len(fsys.Injected()) == 0 {
+					t.Fatalf("k=%d: the open or its checkpoint failed without an injected write: %v", k, err)
 				}
 			}
 			r := mustOpenPaged(t, dir, pagedOpts(paged.MinPageCacheBytes))
