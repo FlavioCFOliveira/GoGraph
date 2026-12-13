@@ -643,7 +643,16 @@ func (g *Graph[N, W]) LatestViewOf(tx WriteTx, withOwn bool) *ReadView[N, W] {
 //
 // Any other caller must use the handle [Graph.ApplyVersioned] gave it. This one
 // is correct by virtue of the exclusive hold and by nothing else.
-func (g *Graph[N, W]) AmbientWriteTx() WriteTx { return WriteTx{w: g.writeTx.Load()} }
+//
+// On a graph with a storage backend there is no barrier transaction: it
+// returns a WriteTx that refuses every write, and reports through
+// [WriteTx.Err], with [ErrBackendUnsupported] (see [Graph.LockBarrier]).
+func (g *Graph[N, W]) AmbientWriteTx() WriteTx {
+	if g.bdata != nil {
+		return WriteTx{b: &backendWriteTx{err: lockedBracketUnsupported("AmbientWriteTx")}}
+	}
+	return WriteTx{w: g.writeTx.Load()}
+}
 
 // RestoreMVCCClock raises this graph's MVCC clock so every instant it subsequently
 // allocates, and every instant a new reader starts at, is at or above floor. It

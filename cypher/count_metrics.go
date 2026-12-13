@@ -54,7 +54,20 @@ const (
 // express as a gauge (task #2087); it returns 0 for an engine without a count
 // store. Safe for concurrent use — it reads the store under its own shard read
 // locks.
+//
+// On a store-backed engine (the paged engine) the count store is the store's
+// durable one (D575): it reports the counters that store holds in RAM — node
+// and relationship counters alike, each a cell until a fold persists it and
+// evicts it ([count.CountsStats].Cells) — which is that store's footprint
+// indicator. The in-memory count store the engine also allocates is not
+// maintained there and is not read.
 func (e *Engine) CountStoreCells() int {
+	if pg := pagedGraphOf(e.g); pg != nil {
+		if c := pg.Components().Counts; c != nil {
+			return int(c.Stats().Cells)
+		}
+		return 0
+	}
 	if e.countStore == nil {
 		return 0
 	}

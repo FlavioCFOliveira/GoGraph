@@ -1982,6 +1982,13 @@ func (g *Graph[N, W]) applyVersionedInstant(ctx context.Context, fn func(WriteTx
 // deadlocks.
 // LockBarrier waits for the barrier however long it takes. Prefer
 // [Graph.LockBarrierCtx], which bounds the wait by a context.
+//
+// On a graph with a storage backend ([BackendData]) there is no barrier to
+// take: LockBarrier does nothing, [Graph.LockBarrierCtx] returns
+// [ErrBackendUnsupported], [Graph.ApplyInsideLockedTx] refuses with it and
+// [Graph.UnlockBarrier] does nothing. Running the bracket's writes as separate
+// storage transactions would break the atomicity the bracket promises; an
+// atomic batch on such a graph is [Graph.ApplyAtomicallyTx].
 func (g *Graph[N, W]) LockBarrier() {
 	// context.Background() never finishes, so Acquire reduces to the blocking
 	// acquire this method has always performed and cannot return an error.
@@ -2005,6 +2012,9 @@ func (g *Graph[N, W]) LockBarrier() {
 // an abandoned request is withdrawn. (It used to say "Graph.View readers hold the barrier's read side";
 // rmp #2344 removed Graph.View and reads take no barrier at all.)
 func (g *Graph[N, W]) LockBarrierCtx(ctx context.Context) error {
+	if g.bdata != nil {
+		return lockedBracketUnsupported("LockBarrierCtx")
+	}
 	gid := g.barrier.checkWriter() // panics on re-entry from this goroutine
 	if err := g.visGate.StrongLockCtx(ctx); err != nil {
 		return err
@@ -2042,6 +2052,9 @@ func (g *Graph[N, W]) LockBarrierCtx(ctx context.Context) error {
 // "concurrent Graph.View readers may proceed" as well; rmp #2344 removed that
 // reader, and a snapshot reader never waited on this barrier in the first place.)
 func (g *Graph[N, W]) UnlockBarrier() {
+	if g.bdata != nil {
+		return // LockBarrier took nothing on a storage-backed graph
+	}
 	gid := g.barrier.currentGID()
 	// The transaction this barrier opened, read back off the slot the exclusive
 	// hold makes unambiguous; see the note in [Graph.LockBarrierCtx].
@@ -2125,8 +2138,20 @@ func (g *Graph[N, W]) ApplyAtomicallyTx(fn func(WriteTx) error) error {
 //
 // Calling it without holding the barrier via LockBarrier yields undefined
 // behaviour, exactly as with ApplyInsideLocked.
+//
+// On a graph with a storage backend it runs nothing and returns
+// [ErrBackendUnsupported] (see [Graph.LockBarrier]).
 func (g *Graph[N, W]) ApplyInsideLockedTx(fn func(WriteTx) error) error {
+	if g.bdata != nil {
+		return lockedBracketUnsupported("ApplyInsideLockedTx")
+	}
 	return fn(g.AmbientWriteTx())
+}
+
+// lockedBracketUnsupported is the refusal of the explicit-transaction barrier
+// bracket on a graph with a storage backend.
+func lockedBracketUnsupported(op string) error {
+	return fmt.Errorf("%w: %s: the barrier bracket would run each write as its own storage transaction; use ApplyAtomicallyTx", ErrBackendUnsupported, op)
 }
 
 // Graph.View was REMOVED in rmp #2344.
@@ -2228,6 +2253,26 @@ func (g *Graph[N, W]) ValidateNode(n N) error {
 	nv, ok := v.(NodeValidator)
 	if !ok {
 		return nil
+	}
+	if g.bdata != nil {
+		// A storage-backed graph: the node lives in the store, not in the
+		// in-memory mapper (which would answer "never interned" and skip the
+		// check). An absent node reads as no labels and no properties, which
+		// requires nothing (3476 FINDING: ValidateNode on a paged graph
+		// reported every node clean).
+		ctx := context.Background()
+		labels, err := g.NodeLabelsCtx(ctx, n)
+		if err != nil {
+			return err
+		}
+		props, err := g.NodePropertiesCtx(ctx, n)
+		if err != nil {
+			return err
+		}
+		if props == nil {
+			props = map[string]PropertyValue{}
+		}
+		return nv.ValidateNode(labels, props)
 	}
 	id, ok := g.adj.Mapper().Lookup(n)
 	if !ok {

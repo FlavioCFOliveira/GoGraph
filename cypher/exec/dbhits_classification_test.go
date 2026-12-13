@@ -95,6 +95,8 @@ var dbHitsCensus = map[string]struct {
 	"AllShortestPaths":      {classMeasured, "as ShortestPath, over its four searches; its BFS is level-synchronous rather than two-sided, and its rows mis-estimate the walk in both directions (rmp #2763)"},
 	// The paged engine's operators (sprint 382; census entries added by rmp #3483).
 	"PagedExpand":           {classMeasured, "reports the relationship records its traversal cursor read, kept and rejected alike (op.slots)"},
+	"columnarPagedExpand":   {classMeasured, "embeds *PagedExpand and inherits its counter"},
+	"PagedExpandIntersect":  {classMeasured, "reports the adjacency entries both traversal cursors read: N_in(a) collected and N_out(b) walked (op.slots)"},
 	"PagedVarLengthExpand":  {classMeasured, "reports the relationships its traversal read over its life (op.t.reads)"},
 	"PagedShortestPath":     {classMeasured, "reports the relationships its searches read (op.s.t.reads)"},
 	"PagedAllShortestPaths": {classMeasured, "as PagedShortestPath (op.s.t.reads)"},

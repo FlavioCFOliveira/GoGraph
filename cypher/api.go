@@ -3463,6 +3463,7 @@ func (e *Engine) buildReadPhysicalNotes(
 	if life != nil {
 		life.pv = pagedOf(rv)
 	}
+	queryReg = pagedStatementRegistry(queryReg, rv)
 	// ONE heap object for the per-execution build objects (rmp #2693): the
 	// walker, the label resolver and the build options, which have exactly the
 	// same lifetime and are mutually reachable. The subquery evaluator (EXISTS { … }
@@ -3487,9 +3488,18 @@ func (e *Engine) buildReadPhysicalNotes(
 		// estimate a physical operator carries is the same number the logical table
 		// prints for the node it came from. Two allocations on a rendering build; none
 		// at all on the query path, which passes no sink.
+		// On the paged engine the build's own view is that resolver: the store has
+		// no view of the present ([Engine.liveEstimateView]), and its durable
+		// counters are exact at the snapshot, so the reason the in-memory engine
+		// reads live (an exact count that declines under MVCC history) does not
+		// arise there (D575).
+		estView := rv
+		if pagedOf(rv) == nil {
+			estView = e.g.ReadAt(nil)
+		}
 		bopts.estimates = &planEstimateCollector{
 			into: estimates,
-			src:  &lpgLabelResolver{g: e.g.ReadAt(nil), eng: e, ctx: ctx},
+			src:  &lpgLabelResolver{g: estView, eng: e, ctx: ctx},
 		}
 	}
 	// Point the build at this plan's cross-execution analysis memo (rmp #2383).
@@ -3574,7 +3584,7 @@ func (e *Engine) buildReadPhysicalNotes(
 	// multiset; SuppressReorder (baked into the candidate set) guarantees no
 	// downstream operator observes the change.
 	if e.joinReorderEnabled && len(entry.reorderCandidates) > 0 {
-		swaps, err := computeReorderSwaps(ctx, entry.reorderCandidates, labelSrc, params, int64(e.g.LiveOrderStored()))
+		swaps, err := computeReorderSwaps(ctx, entry.reorderCandidates, labelSrc, params, liveNodeTotal(ctx, rv))
 		if err != nil {
 			return nil, nil, err
 		}
@@ -4034,6 +4044,7 @@ func (e *Engine) ExplainLogicalCtx(ctx context.Context, query string, params map
 	if err != nil {
 		return "", err
 	}
+	defer in.close()
 	plan := in.render(params)
 	if err := ctx.Err(); err != nil {
 		return "", err
@@ -4047,7 +4058,9 @@ func (e *Engine) ExplainLogicalCtx(ctx context.Context, query string, params map
 // back to for a writing statement, whose physical tree is unreachable outside a
 // transaction.
 func (e *Engine) explainLogical(entry *planCacheEntry, params map[string]expr.Value) string {
-	return e.explainInputsFor(entry, params).render(params)
+	in := e.explainInputsFor(entry, params)
+	defer in.close()
+	return in.render(params)
 }
 
 // render renders the logical plan the inputs describe as a tree.
@@ -4091,14 +4104,16 @@ func (e *Engine) explainInputsForCtx(ctx context.Context, entry *planCacheEntry,
 	// (task #2119) and the EXPLAIN requirement of task #2095. The counts are read
 	// live (no View barrier), matching the min-label EXPLAIN path: EXPLAIN is a
 	// diagnostic, so a consistent snapshot is not required for its rendering.
-	labelSrc := &lpgLabelResolver{g: e.g.ReadAt(nil), eng: e}
+	view, release := e.liveEstimateView()
+	labelSrc := &lpgLabelResolver{g: view, eng: e}
 	var reorderSwaps map[*ir.Apply]bool
 	var anchorSwaps map[*ir.Expand]string
 	if e.joinReorderEnabled {
 		if cands := collectReorderCandidates(plan); len(cands) > 0 {
 			var err error
-			reorderSwaps, err = computeReorderSwaps(ctx, cands, labelSrc, params, int64(e.g.LiveOrderStored()))
+			reorderSwaps, err = computeReorderSwaps(ctx, cands, labelSrc, params, liveNodeTotal(ctx, view))
 			if err != nil {
+				release()
 				return explainInputs{}, err
 			}
 		}
@@ -4111,13 +4126,46 @@ func (e *Engine) explainInputsForCtx(ctx context.Context, entry *planCacheEntry,
 	return explainInputs{
 		plan:         plan,
 		idxMgr:       e.g.IndexManager(),
-		graph:        e.g.ReadAt(nil),
+		graph:        view,
 		labelSrc:     labelSrc,
 		reorderSwaps: reorderSwaps,
 		anchorSwaps:  anchorSwaps,
 		seekHints:    entry.pushedSeekHints,
 		prefixSeek:   e.prefixSeekEnabled,
+		release:      release,
 	}, nil
+}
+
+// liveEstimateView returns the view the EXPLAIN renderings and the plan-estimate
+// collector read the estimate providers through, and the function that releases
+// it. On the in-memory engine it is the view of the present (ReadAt(nil)) and
+// release does nothing. A store-backed graph serves no view of the present — its
+// backend binds a view only to a registered snapshot (paged.Graph.PagedView), so
+// ReadAt(nil) would read the empty in-memory skeleton and every estimate would be
+// a fabricated exact zero (D575). There it opens a read snapshot at the newest
+// committed state, and release ends it; the caller calls release once, after its
+// last read through the view.
+func (e *Engine) liveEstimateView() (*lpg.ReadView[string, float64], func()) {
+	if e.g.Backend() == nil {
+		return e.g.ReadAt(nil), func() {}
+	}
+	snap := e.g.BeginRead()
+	return e.g.ReadAt(snap), func() { e.g.EndRead(snap) }
+}
+
+// liveNodeTotal is the live node count the disjoint-component reorder reads for an
+// AllNodesScan component: the in-memory engine's stored live order, or on the
+// paged engine the durable node counter at v's snapshot. A paged counter that
+// declines (D24) yields -1, which the reorder gate reads as an unknown count and
+// keeps the written order ([reorderComponentCardinality]).
+func liveNodeTotal(ctx context.Context, v *lpg.ReadView[string, float64]) int64 {
+	if ps := pagedOf(v); ps != nil {
+		if n, ok := pagedNodeCount(ctx, ps, ""); ok {
+			return n
+		}
+		return -1
+	}
+	return int64(v.Raw().LiveOrderStored())
 }
 
 // explainWithIndexes walks plan and renders operator names, substituting
@@ -13284,11 +13332,14 @@ func buildOperatorRec(
 		}
 		// The paged engine (task 3453) expands through a relationship-traversal
 		// cursor per source node: no CSR pair, no live-topology journal. A hop
-		// whose destination is already bound — including the closing hop of a
-		// cycle, which the old engine fuses into an ExpandIntersect over the CSR
-		// — seeks that neighbour's run with InitInto instead of walking the
-		// adjacency, so the fused intersection is not built on this path.
+		// whose destination is already bound seeks that neighbour's run with
+		// InitInto instead of walking the adjacency. The closing hop of a cycle
+		// over its open middle hop is fused into one PagedExpandIntersect when
+		// the engine enables it (D575), as the old engine fuses it over the CSR.
 		if ps := pagedOf(g); ps != nil {
+			if fused := tryFuseCyclicIntersect(p, child, g, schema, bopts); fused != nil {
+				return fused, nil
+			}
 			pexp := exec.NewPagedExpand(child, ps, exec.PagedExpandConfig{
 				Types:         p.RelTypes,
 				RelCols:       cfg.RelCols,
@@ -13300,6 +13351,9 @@ func buildOperatorRec(
 			if p.IntoVar != "" {
 				if intoCol, bound := schema[p.IntoVar]; bound {
 					pexp = pexp.WithExpandInto(intoCol)
+					if bopts != nil && bopts.expandIntoSeekDisabled {
+						pexp = pexp.WithExpandIntoSeek(false)
+					}
 				}
 			}
 			return pexp, nil
@@ -21922,14 +21976,8 @@ func tryBuildColumnarExpandFilterChain(
 	// (rmp #2665). [exec.Profiler.Wrap] preserves every interface an operator
 	// exposes but cannot preserve its concrete type, so a recogniser that needs the
 	// type asks for the operator itself and re-instruments what it substitutes.
-	expandExec, isExpandExec := exec.UnwrapProfiled(expandOp).(*exec.Expand)
-	if !isExpandExec || bopts.forceColumnarChainDecline {
-		undo.restore(schema, bopts)
-		closeProbe(expandOp)
-		return nil, false, nil
-	}
-	colExp, wrapped := exec.NewColumnarExpand(expandExec)
-	if !wrapped {
+	setDstAdmit, colExp, wrapped := columnarExpandOf(expandOp)
+	if !wrapped || bopts.forceColumnarChainDecline {
 		undo.restore(schema, bopts)
 		closeProbe(expandOp)
 		return nil, false, nil
@@ -21952,7 +22000,7 @@ func tryBuildColumnarExpandFilterChain(
 	if bopts.expandLabelPushEnabled && len(predsInner) == 1 {
 		if labels, pushable := expandDstLabels(predsInner[0], exp); pushable {
 			if admit := makeExpandDstLabelAdmit(labels, g, labelSrc); admit != nil {
-				expandExec.WithDstAdmit(admit)
+				setDstAdmit(admit)
 				expandDstLabelPushCount.Add(1)
 				projOp, perr := buildIRProjection(proj.Items, profileIntermediate(bopts, colExp), schema, g, params, reg, bopts, nil)
 				if perr != nil {
@@ -22161,14 +22209,8 @@ func tryBuildColumnarAggSource(
 	if expandArm != nil {
 		// UNWRAP before the concrete-type assertion: under PROFILE buildOperator returns
 		// the Expand behind a wrapper, and no wrapper is an *exec.Expand (rmp #2665).
-		expandExec, isExpandExec := exec.UnwrapProfiled(leafOp).(*exec.Expand)
-		if !isExpandExec || bopts.forceColumnarChainDecline {
-			undo.restore(schema, bopts)
-			closeProbe(leafOp)
-			return nil, false, nil
-		}
-		colExp, wrapped := exec.NewColumnarExpand(expandExec)
-		if !wrapped {
+		setDstAdmit, colExp, wrapped := columnarExpandOf(leafOp)
+		if !wrapped || bopts.forceColumnarChainDecline {
 			undo.restore(schema, bopts)
 			closeProbe(leafOp)
 			return nil, false, nil
@@ -22185,7 +22227,7 @@ func tryBuildColumnarAggSource(
 		if bopts.expandLabelPushEnabled && len(predsInner) == 1 {
 			if labels, pushable := expandDstLabels(predsInner[0], expandArm); pushable {
 				if admit := makeExpandDstLabelAdmit(labels, g, labelSrc); admit != nil {
-					expandExec.WithDstAdmit(admit)
+					setDstAdmit(admit)
 					expandDstLabelPushCount.Add(1)
 					// The expansion now applies the Selection's whole predicate, so it
 					// emits that Selection's rows and is claimed by it (rmp #2774).
@@ -22998,14 +23040,8 @@ func buildColumnarPredicateAt(
 	bopts *buildOpts,
 	anyCol bool,
 ) (exec.ChunkPredicate, bool) {
-	// The typed leaves read the old engine's property and label stores
-	// ([lpg.ReadView.NodePropertyScalarByID], [lpg.ReadView.HasNodeLabelByID]),
-	// which are empty on the paged engine, and decide an absent property as a
-	// drop: on a paged view every row would be dropped (rmp #3483). The boxed
-	// predicate reads through the paged resolver instead.
-	if pagedOf(g) != nil {
-		return nil, false
-	}
+	// On the paged engine the chunk evaluator reads through the paged seam, not
+	// the old engine's empty stores (rmp #3483, D575): see [typedPred.chunkPredicate].
 	tp, ok := parseTypedPredicate(predExpr, schema, params, reg, bopts, anyCol, false)
 	if !ok {
 		return nil, false
@@ -23321,17 +23357,28 @@ func parseTypedJunction(
 // the state is lent to one caller at a time, and a concurrent caller reads each
 // leaf directly.
 func (tp *typedPred) chunkPredicate(g *lpg.ReadView[string, float64]) exec.ChunkPredicate {
+	if ps := pagedOf(g); ps != nil {
+		// Paged engine (D575): every property and label is read through the
+		// paged seam at the statement's snapshot. The old engine's stores are
+		// empty there, and the view's backend routing is lossy (a storage
+		// failure reads as absent, which this evaluator would decide as a
+		// drop); the seam records a read failure on the view instead, which
+		// fails the statement.
+		return func(src *exec.Chunk, row int) (keep, decided bool) {
+			return tp.evalChunk(src, row, g, ps, nil)
+		}
+	}
 	var specs []readGroupSpec
 	tp.bindReads(&specs)
 	if len(specs) == 0 {
 		return func(src *exec.Chunk, row int) (keep, decided bool) {
-			return tp.evalChunk(src, row, g, nil)
+			return tp.evalChunk(src, row, g, nil, nil)
 		}
 	}
 	box := newPropRowReadsBox(specs)
 	return func(src *exec.Chunk, row int) (keep, decided bool) {
 		r := box.take()
-		keep, decided = tp.evalChunk(src, row, g, r)
+		keep, decided = tp.evalChunk(src, row, g, nil, r)
 		box.give(r)
 		return keep, decided
 	}
@@ -23381,7 +23428,19 @@ func readSlot(specs *[]readGroupSpec, col int, key string) (gi, ki int) {
 // readChunkScalar returns what [lpg.ReadView.NodePropertyScalarByID] returns
 // for the leaf's key of node id: through the evaluator's per-row reads when r
 // is held, directly otherwise.
-func (tp *typedPred) readChunkScalar(g *lpg.ReadView[string, float64], id graph.NodeID, r *propRowReads) (lpg.PropertyScalar, bool) {
+func (tp *typedPred) readChunkScalar(g *lpg.ReadView[string, float64], ps exec.PagedSource, id graph.NodeID, r *propRowReads) (lpg.PropertyScalar, bool) {
+	if ps != nil {
+		rd := pagedReader(ps)
+		pv, found, _, err := rd.nodeProperty(uint64(id), tp.prop)
+		if err != nil {
+			_ = rd.fail(err) // recorded on the view, which fails the statement
+			return lpg.PropertyScalar{}, false
+		}
+		if !found {
+			return lpg.PropertyScalar{}, false
+		}
+		return lpg.ScalarOf(pv), true
+	}
 	if r == nil {
 		return g.NodePropertyScalarByID(id, tp.prop)
 	}
@@ -23421,11 +23480,11 @@ func (tp *typedPred) readChunkScalar(g *lpg.ReadView[string, float64], id graph.
 //     element comparison decided" is a decided drop, and an undecided element
 //     comparison (a kind mismatch the unboxed path will not resolve) leaves the
 //     whole test undecided. The property is read once for all the elements.
-func (tp *typedPred) evalChunk(src *exec.Chunk, row int, g *lpg.ReadView[string, float64], r *propRowReads) (keep, decided bool) {
+func (tp *typedPred) evalChunk(src *exec.Chunk, row int, g *lpg.ReadView[string, float64], ps exec.PagedSource, r *propRowReads) (keep, decided bool) {
 	if tp.kind == typedPredAnd {
 		allDecided := true
 		for i := range tp.kids {
-			k, d := tp.kids[i].evalChunk(src, row, g, r)
+			k, d := tp.kids[i].evalChunk(src, row, g, ps, r)
 			if !d {
 				allDecided = false
 				continue
@@ -23451,13 +23510,25 @@ func (tp *typedPred) evalChunk(src *exec.Chunk, row int, g *lpg.ReadView[string,
 	switch tp.kind {
 	case typedPredLabel:
 		for _, name := range tp.labels {
+			if ps != nil {
+				rd := pagedReader(ps)
+				has, err := rd.nodeHasLabel(uint64(id), name)
+				if err != nil {
+					_ = rd.fail(err) // recorded on the view, which fails the statement
+					return false, true
+				}
+				if !has {
+					return false, true
+				}
+				continue
+			}
 			if !g.HasNodeLabelByID(id, name) {
 				return false, true
 			}
 		}
 		return true, true
 	case typedPredIn:
-		pv, present := tp.readChunkScalar(g, id, r)
+		pv, present := tp.readChunkScalar(g, ps, id, r)
 		if !present {
 			return false, true // NULL IN [non-empty list] is NULL → drop
 		}
@@ -23477,7 +23548,7 @@ func (tp *typedPred) evalChunk(src *exec.Chunk, row int, g *lpg.ReadView[string,
 		}
 		return false, true // every element decided not-equal → FALSE or NULL → drop
 	default: // typedPredCompare
-		pv, present := tp.readChunkScalar(g, id, r)
+		pv, present := tp.readChunkScalar(g, ps, id, r)
 		if !present {
 			// Absent property → NULL comparison → row dropped (three-valued logic),
 			// for every comparison operator.
@@ -28991,13 +29062,28 @@ func tryFuseCyclicIntersect(
 	if mid.ToVar == "" || mid.ToVar != p.FromVar {
 		return nil
 	}
-	midExp, ok := exec.UnwrapProfiled(child).(*exec.Expand)
-	if !ok {
-		return nil
-	}
-	kids := midExp.PlanChildren()
-	if len(kids) != 1 || kids[0] == nil {
-		return nil
+	// The middle hop's input is the fused operator's input. On the paged engine
+	// (D575) the middle hop is a plain outgoing [exec.PagedExpand].
+	ps := pagedOf(g)
+	var input exec.Operator
+	if ps != nil {
+		pmid, okMid := exec.UnwrapProfiled(child).(*exec.PagedExpand)
+		if !okMid {
+			return nil
+		}
+		if input, ok = pmid.CyclicMidInput(); !ok || input == nil {
+			return nil
+		}
+	} else {
+		midExp, okMid := exec.UnwrapProfiled(child).(*exec.Expand)
+		if !okMid {
+			return nil
+		}
+		kids := midExp.PlanChildren()
+		if len(kids) != 1 || kids[0] == nil {
+			return nil
+		}
+		input = kids[0]
 	}
 	endCol, ok := schema[p.IntoVar]
 	if !ok {
@@ -29041,20 +29127,32 @@ func tryFuseCyclicIntersect(
 	if midCol < 0 || midCol >= inputWidth || endCol < 0 || endCol >= inputWidth {
 		return nil
 	}
-	cfg := &exec.ExpandIntersectConfig{MidCol: midCol, EndCol: endCol}
+	var relCols []int
+	for _, name := range mid.SiblingRelVars {
+		if col, okCol := schema[name]; okCol {
+			relCols = append(relCols, col)
+		}
+	}
+	if ps != nil {
+		// Both legs' type names are resolved to tokens at Init, against the
+		// statement's snapshot.
+		return exec.NewPagedExpandIntersect(input, ps, &exec.PagedExpandIntersectConfig{
+			MidTypes: mid.RelTypes,
+			EndTypes: p.RelTypes,
+			RelCols:  relCols,
+			MidCol:   midCol,
+			EndCol:   endCol,
+		})
+	}
+	cfg := &exec.ExpandIntersectConfig{MidCol: midCol, EndCol: endCol, RelCols: relCols}
 	if len(mid.RelTypes) > 0 {
 		cfg.MidEdgeType = mid.RelTypes[0]
 	}
 	if len(p.RelTypes) > 0 {
 		cfg.EndEdgeType = p.RelTypes[0]
 	}
-	for _, name := range mid.SiblingRelVars {
-		if col, okCol := schema[name]; okCol {
-			cfg.RelCols = append(cfg.RelCols, col)
-		}
-	}
 	// Both filters travel with the adjacency, all resolved at execution time.
-	return exec.NewExpandIntersect(kids[0], intersectAdjacencySource(bopts, g, mid.RelTypes, p.RelTypes), cfg)
+	return exec.NewExpandIntersect(input, intersectAdjacencySource(bopts, g, mid.RelTypes, p.RelTypes), cfg)
 }
 
 // storedOutNeighbours returns the out-neighbour keys of n in the STORED

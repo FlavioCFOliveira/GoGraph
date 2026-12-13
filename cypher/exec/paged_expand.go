@@ -86,8 +86,15 @@ type PagedExpand struct {
 	cfg   PagedExpandConfig
 	dir   record.Direction
 
-	intoCol  int
-	dstAdmit DstAdmit
+	intoCol int
+	// intoFilter selects the enumerate-and-filter form of expand-into: the
+	// cursor walks the whole adjacency and keeps the relationships landing on
+	// the bound node (EngineOptions.DisableExpandIntoSeek); intoDst is that node
+	// for the current row, valid when intoOn is set.
+	intoFilter bool
+	intoOn     bool
+	intoDst    uint64
+	dstAdmit   DstAdmit
 
 	ctx   context.Context //nolint:containedctx // stored for the per-Next ctx check
 	snap  mvcc.Snapshot
@@ -108,6 +115,15 @@ type PagedExpand struct {
 
 	slots    int64 // relationships read, for the db-hits cell
 	rejected int64 // relationships read and discarded
+
+	// Column-major state, used only when [NewColumnarPagedExpand] presented the
+	// operator as a [ChunkProducer] (paged_expand_chunk.go). cRow is the current
+	// row of the child batch cScratch, -1 from Init until the first batch.
+	chunkChild  ChunkProducer
+	cScratch    *Chunk
+	cScratchLen int
+	cRow        int
+	cScanDone   bool
 }
 
 // NewPagedExpand returns the expansion of input's rows over src.
@@ -133,6 +149,38 @@ func (op *PagedExpand) WithExpandInto(col int) *PagedExpand {
 	return op
 }
 
+// WithExpandIntoSeek selects how an expand-into hop reaches the bound node: a
+// neighbour-range seek (true, the default) or a walk of the whole adjacency
+// filtered to it (false), as [Expand.WithExpandIntoSeek] does. Both emit the
+// same rows.
+func (op *PagedExpand) WithExpandIntoSeek(seek bool) *PagedExpand {
+	op.intoFilter = !seek
+	return op
+}
+
+// PlanDetail names the expand-into access path, as [Expand.PlanDetail] does: ""
+// for an ordinary hop.
+func (op *PagedExpand) PlanDetail() string {
+	if op.intoCol < 0 {
+		return ""
+	}
+	if op.intoFilter {
+		return "ExpandInto filter"
+	}
+	return "ExpandInto seek"
+}
+
+// startCursor initialises the cursor on src, seeking dst or walking the whole
+// adjacency to filter it when an expand-into node is bound (hasDst).
+func (op *PagedExpand) startCursor(src, dst uint64, hasDst bool) {
+	op.intoOn, op.intoDst = hasDst && op.intoFilter, dst
+	if hasDst && !op.intoFilter {
+		op.tc.InitInto(op.ctx, op.snap, src, op.dir, op.types, dst)
+		return
+	}
+	op.tc.Init(op.ctx, op.snap, src, op.dir, op.types)
+}
+
 // WithDstAdmit installs the far-endpoint predicate; see [DstAdmit].
 func (op *PagedExpand) WithDstAdmit(fn DstAdmit) *PagedExpand {
 	op.dstAdmit = fn
@@ -147,6 +195,7 @@ func (op *PagedExpand) Init(ctx context.Context) error {
 	op.emitted = false
 	op.inputRow = nil
 	op.noType = false
+	op.cRow, op.cScratchLen, op.cScanDone = -1, 0, false
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -229,11 +278,8 @@ func (op *PagedExpand) begin(row Row) bool {
 	if op.noType {
 		return true // nextRel reports the source exhausted at once
 	}
-	if dst, ok := op.boundInto(); ok {
-		op.tc.InitInto(op.ctx, op.snap, op.srcID, op.dir, op.types, dst)
-	} else {
-		op.tc.Init(op.ctx, op.snap, op.srcID, op.dir, op.types)
-	}
+	dst, ok := op.boundInto()
+	op.startCursor(op.srcID, dst, ok)
 	return true
 }
 
@@ -260,6 +306,10 @@ func (op *PagedExpand) nextRel(out *Row) (bool, error) {
 		op.slots++
 		rel := op.tc.RelID()
 		other := op.tc.Other()
+		if op.intoOn && other != op.intoDst {
+			op.rejected++
+			continue
+		}
 		if !op.passesRelMorphism(rel) {
 			op.rejected++
 			continue

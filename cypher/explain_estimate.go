@@ -33,6 +33,7 @@ package cypher
 // providers under its View, exactly as their design mandates.
 
 import (
+	"context"
 	"fmt"
 	"math"
 
@@ -108,6 +109,16 @@ func scanEstimate(plan ir.LogicalPlan, labelSrc *lpgLabelResolver, g *lpg.ReadVi
 	case *ir.AllNodesScan:
 		if g == nil {
 			return estimate{}, "", false
+		}
+		if ps := pagedOf(g); ps != nil {
+			// Paged engine (D575): the durable node counter at the view's
+			// snapshot; a declined counter (D24) renders no annotation.
+			n, ok := pagedNodeCount(context.Background(), ps, "")
+			if !ok {
+				return estimate{}, "", false
+			}
+			e := estimate{rows: float64(n), source: estExact}
+			return e, estimateAnnotation(e), true
 		}
 		e := estimate{rows: float64(g.LiveOrder()), source: estExact}
 		return e, estimateAnnotation(e), true
@@ -343,8 +354,21 @@ func rangeSeekInRangeCount(sel *ir.Selection, idxMgr *index.Manager, g *lpg.Read
 	const fullBudget = ^uint64(0) // never early-exit: count the whole (selective) range.
 
 	// String range over a bound string btree.
+	ps := pagedOf(g)
 	if pred, okPred := extractStringRangePred(sel.PredicateExpr, lblScan.NodeVar, params, prefixSeek); okPred {
 		if sub, okSub := findBoundStringBTree(idxMgr, lblScan.Label, pred.propKey, nil); okSub {
+			if ps != nil {
+				// Paged engine (D575): the catalogued index has no in-memory
+				// content; count the paged index at the view's snapshot, as the
+				// seek's own selectivity gate does ([tryStringRangeSeek]).
+				lo, okLo := pagedStringRangeBound(pred.lo)
+				hi, okHi := pagedStringRangeBound(pred.hi)
+				if !okLo || !okHi {
+					return 0, false
+				}
+				cnt, exact := pagedRangeCountFn(ps, lblScan.Label, pred.propKey, lo, hi)(fullBudget)
+				return int64(cnt), exact
+			}
 			lo := ""
 			if pred.lo != nil {
 				if sv, okSv := pred.lo.Value.(expr.StringValue); okSv {
@@ -368,6 +392,10 @@ func rangeSeekInRangeCount(sel *ir.Selection, idxMgr *index.Manager, g *lpg.Read
 	// Numeric range over the unified float64 btree companion.
 	if pred, okPred := extractNumericRangePred(sel.PredicateExpr, lblScan.NodeVar, params); okPred {
 		if sub, okSub := findBoundNumericRange(idxMgr, lblScan.Label, pred.propKey, nil); okSub {
+			if ps != nil {
+				cnt, exact := pagedRangeCountFn(ps, lblScan.Label, pred.propKey, pagedNumericBound(pred.lo), pagedNumericBound(pred.hi))(fullBudget)
+				return int64(cnt), exact
+			}
 			lo, hi := rangeBoundFloats(pred)
 			if cnt, exact := sub.RangeCount(lo, hi, fullBudget); exact {
 				return int64(cnt), true

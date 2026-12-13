@@ -22,6 +22,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/store"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
+	"github.com/FlavioCFOliveira/GoGraph/store/undo"
 )
 
 // Sprint 382 task 3489 ("Test goroutine leaks and metrics"), proving task
@@ -150,11 +151,13 @@ var t3489StoreGoroutines = []struct {
 	labels []string
 	n      int
 }{
-	{"evictor", []string{`"gograph":"pagecache-evictor"`}, 1},
-	{"write-back", []string{`"gograph":"pagecache-writeback"`}, 2},
-	{"prefetch", []string{`"gograph":"pagecache-prefetch"`}, 2},
-	{"purge", []string{`"gograph":"undo-purge"`}, 1},
-	{"checkpointer", []string{`"goroutine":"checkpoint-paged"`, `"store":"t3489"`}, 1},
+	{"evictor", []string{`"gograph":"pagecache-evictor"`, `"store":"t3489"`}, 1},
+	{"write-back", []string{`"gograph":"pagecache-writeback"`, `"store":"t3489"`}, 2},
+	{"prefetch", []string{`"gograph":"pagecache-prefetch"`, `"store":"t3489"`}, 2},
+	{"purge", []string{`"gograph":"undo-purge"`, `"store":"t3489"`}, 1},
+	{"rollback", []string{`"gograph":"undo-rollback"`, `"store":"t3489"`}, undo.DefaultRollbackWorkers},
+	{"page reclaimer", []string{`"gograph":"page-reclaim"`, `"store":"t3489"`}, 1},
+	{"checkpointer", []string{`"gograph":"checkpoint-paged"`, `"store":"t3489"`}, 1},
 	{"metrics publisher", []string{`"gograph":"metrics-publisher"`, `"store":"t3489"`}, 1},
 }
 
@@ -298,12 +301,18 @@ func TestT3489PagedStoreGoroutinesAndMetrics(t *testing.T) {
 	if err := o.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	// Close stopped every goroutine the store counts. (Its final publication
-	// runs before the evictor and the prefetcher stop, format §15.8, so the
-	// published goroutine gauges keep their running values: reported to the
-	// coordinator, not asserted here.)
+	// Close stopped every goroutine the store counts, and the published
+	// goroutine gauges read zero once the evictor and the prefetcher stopped
+	// (coordinator decision on the 3489 gaps, item 1: the final publication
+	// runs before they stop, format §15.8, so Close publishes them again).
 	if n, m := comp.Evictor.Stats().Goroutines, comp.Prefetch.Stats().Goroutines; n != 0 || m != 0 {
 		t.Errorf("after Close: %d evictor and %d prefetch goroutines", n, m)
+	}
+	for _, c := range []string{"evictor", "prefetch"} {
+		name := "store.pagecache.goroutines" + metrics.NewLabels(metrics.Label{Name: "component", Value: c}).String()
+		if v, peak, ok := rb.gauge(name); !ok || v != 0 || peak == 0 {
+			t.Errorf("gauge %s after Close = %v (peak %v, published %v), want 0 after a non-zero peak", name, v, peak, ok)
+		}
 	}
 }
 

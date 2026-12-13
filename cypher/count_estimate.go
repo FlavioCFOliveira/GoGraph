@@ -53,6 +53,9 @@ func relCardinalityEstimate(src countSource, relType string) estimate {
 	if src == nil {
 		return estimate{rows: 0, source: estFallback}
 	}
+	if ps := pagedSeamOf(src); ps != nil {
+		return pagedRelCountEstimate(ps, "", relType, "")
+	}
 	cs := src.Counts()
 	if cs == nil {
 		return estimate{rows: 0, source: estFallback}
@@ -74,6 +77,12 @@ func relCardinalityEstimate(src countSource, relType string) estimate {
 func degreeCardinalityEstimate(src countSource, label, relType string, dir count.Direction) estimate {
 	if src == nil {
 		return estimate{rows: 0, source: estFallback}
+	}
+	if ps := pagedSeamOf(src); ps != nil {
+		if dir == count.In {
+			return pagedRelCountEstimate(ps, "", relType, label)
+		}
+		return pagedRelCountEstimate(ps, label, relType, "")
 	}
 	cs := src.Counts()
 	if cs == nil {
@@ -99,6 +108,9 @@ func degreeCardinalityEstimate(src countSource, label, relType string, dir count
 func tripleCardinalityEstimate(src countSource, labelA, relType, labelB string) estimate {
 	if src == nil {
 		return estimate{rows: 0, source: estFallback}
+	}
+	if ps := pagedSeamOf(src); ps != nil {
+		return pagedRelCountEstimate(ps, labelA, relType, labelB)
 	}
 	cs := src.Counts()
 	if cs == nil {

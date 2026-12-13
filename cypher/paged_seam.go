@@ -746,3 +746,37 @@ func (s *serialPlanSource) PagedNodeRanges(ctx context.Context) (*exec.PagedNode
 func (s *leafColumnsSource) PagedNodeRanges(ctx context.Context) (*exec.PagedNodeRanges, error) {
 	return pagedRangesOf(ctx, s.nodeWalkerIface)
 }
+
+// columnarExpandOf presents the expansion op (behind any profiling wrapper) as
+// a column-major [exec.ChunkOperator] when its child is a chunk producer: the
+// in-memory [exec.Expand] through [exec.NewColumnarExpand], the paged
+// [exec.PagedExpand] through [exec.NewColumnarPagedExpand] (D575). setDstAdmit
+// installs a far-endpoint predicate on the expansion. ok is false for any other
+// operator or a row-mode child.
+func columnarExpandOf(op exec.Operator) (setDstAdmit func(exec.DstAdmit), col exec.ChunkOperator, ok bool) {
+	switch exp := exec.UnwrapProfiled(op).(type) {
+	case *exec.Expand:
+		col, ok = exec.NewColumnarExpand(exp)
+		return func(a exec.DstAdmit) { exp.WithDstAdmit(a) }, col, ok
+	case *exec.PagedExpand:
+		col, ok = exec.NewColumnarPagedExpand(exp)
+		return func(a exec.DstAdmit) { exp.WithDstAdmit(a) }, col, ok
+	}
+	return nil, nil, false
+}
+
+// pagedStatementRegistry returns reg overlaid with the graph-aware startNode
+// and endNode bound to the statement's view v when v reads the paged engine,
+// and reg unchanged otherwise. The engine-wide overlay ([newGraphAwareRegistry])
+// reads a view with no snapshot, which on a store-backed graph has no paged
+// seam: it read the empty in-memory skeleton, so startNode(r).name was null
+// (FINDING 5342). Bound to the statement's view, the endpoint is materialised
+// through the paged seam at the statement's snapshot and command id, so it sees
+// the statement's own earlier writes. It costs one allocation per paged
+// statement and nothing on the in-memory engine.
+func pagedStatementRegistry(reg expr.FunctionRegistry, v *lpg.ReadView[string, float64]) expr.FunctionRegistry {
+	if pagedOf(v) == nil {
+		return reg
+	}
+	return newGraphAwareRegistry(reg, v)
+}

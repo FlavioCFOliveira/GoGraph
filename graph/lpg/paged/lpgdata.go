@@ -13,12 +13,14 @@ package paged
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/store/index"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
 
@@ -44,8 +46,18 @@ func (g *Graph[N, W]) ReadData(ctx context.Context, s *lpg.Snapshot, fn func(lpg
 // transaction that commits when fn returns nil and rolls back otherwise, run
 // again on a fresh snapshot when a conflict a new attempt may cure refused it
 // ([Graph.implicitWrite]). fn must be safe to run more than once.
+//
+// The store's schema constraints are checked on the entities fn wrote before
+// the commit ([lpgTx.checkConstraints]); a violation rolls the transaction
+// back and is returned.
 func (g *Graph[N, W]) WriteImplicit(ctx context.Context, fn func(lpg.BackendWriter[N, W]) error) error {
-	return g.implicitWrite(ctx, func(tx *Tx[N, W]) error { return fn(&lpgTx[N, W]{t: tx}) })
+	return g.implicitWrite(ctx, func(tx *Tx[N, W]) error {
+		x := newLPGTx(tx)
+		if err := fn(x); err != nil {
+			return err
+		}
+		return x.checkConstraints(ctx)
+	})
 }
 
 // BeginWrite implements lpg.BackendData: an explicit transaction
@@ -55,7 +67,7 @@ func (g *Graph[N, W]) BeginWrite(ctx context.Context) (lpg.BackendTx[N, W], erro
 	if err != nil {
 		return nil, err
 	}
-	return &lpgTx[N, W]{t: t}, nil
+	return newLPGTx(t), nil
 }
 
 // ── reads ────────────────────────────────────────────────────────────────────
@@ -400,7 +412,125 @@ func (g *Graph[N, W]) tokenNames(ctx context.Context, kind record.TokenKind, tok
 type lpgTx[N comparable, W any] struct {
 	t     *Tx[N, W]
 	ended bool
+	// conGen is the constraint catalogue generation at the transaction's
+	// start; nodes and rels are the entities it wrote, which its commit
+	// checks against the store's constraints (checkConstraints).
+	conGen      uint64
+	nodes, rels []uint64
 }
+
+// newLPGTx returns t seen through lpg.BackendTx.
+func newLPGTx[N comparable, W any](t *Tx[N, W]) *lpgTx[N, W] {
+	return &lpgTx[N, W]{t: t, conGen: t.g.c.Constraints.Generation()}
+}
+
+// checkConstraints enforces the store's schema constraints on the entities x
+// wrote, before its commit: the lpg write surface keeps no constraint
+// registry of its own (WriteView.NoteConstraintTouch is a no-op on a
+// storage-backed graph), so the transaction checks the store's (coordinator
+// follow-up to D565, task 3434). A UNIQUE constraint added since the
+// transaction started is applied to the entities it wrote — the write-time
+// index maintenance ran before it was in force — then every NOT NULL and
+// PROPERTY TYPE constraint is checked on their final state
+// ([index.Constraints.CheckEntity]), as the Cypher write path does
+// (cypher/paged_write.go). It returns the first violation, an error wrapping
+// index.ErrConstraintViolation, or a *mvcc.Conflict from a UNIQUE insert that
+// [Graph.Update] may wait out.
+func (x *lpgTx[N, W]) checkConstraints(ctx context.Context) error {
+	c := x.t.g.c.Constraints
+	if !c.Any() || len(x.nodes)+len(x.rels) == 0 {
+		return nil
+	}
+	slices.Sort(x.nodes)
+	x.nodes = slices.Compact(x.nodes)
+	slices.Sort(x.rels)
+	x.rels = slices.Compact(x.rels)
+	s := x.t.Snapshot()
+	if c.Generation() != x.conGen {
+		for _, con := range c.Since(x.conGen, nil) {
+			if con.Kind != index.ConstraintUnique {
+				continue
+			}
+			ids := x.nodes
+			if con.Entity == index.EntityRel {
+				ids = x.rels
+			}
+			for _, id := range ids {
+				v, has, err := x.constrainedValue(ctx, s, con, id)
+				if err != nil {
+					return err
+				}
+				if has {
+					if err := x.t.InsertUnique(ctx, con, v, id); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
+	if !c.AnyChecked() {
+		return nil
+	}
+	for _, id := range x.nodes {
+		if err := c.CheckEntity(ctx, index.EntityNode, id, s); err != nil {
+			return err
+		}
+	}
+	for _, id := range x.rels {
+		if err := c.CheckEntity(ctx, index.EntityRel, id, s); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// constrainedValue returns the value of con's property on entity id at s when
+// the entity carries con's token (label or relationship type); has is false
+// otherwise.
+func (x *lpgTx[N, W]) constrainedValue(ctx context.Context, s mvcc.Snapshot, con *index.Constraint, id uint64) (v lpg.PropertyValue, has bool, err error) {
+	k := x.t.g.c.Kernel
+	if con.Entity == index.EntityRel {
+		rc := k.RelCursor()
+		ok, err := rc.Single(ctx, s, id)
+		typ := rc.Type()
+		rc.Close()
+		if err != nil || !ok || typ != con.Token {
+			return v, false, err
+		}
+	} else {
+		nc := k.NodeCursor()
+		ok, err := nc.Single(ctx, s, id)
+		var labels []uint32
+		if err == nil && ok {
+			labels, err = nc.Labels(nil)
+		}
+		nc.Close()
+		if err != nil || !ok || !slices.Contains(labels, con.Token) {
+			return v, false, err
+		}
+	}
+	pc := k.PropertyCursor()
+	defer pc.Close()
+	var exists bool
+	if con.Entity == index.EntityRel {
+		exists, err = pc.InitRel(ctx, s, id)
+	} else {
+		exists, err = pc.InitNode(ctx, s, id)
+	}
+	if err != nil || !exists {
+		return v, false, err
+	}
+	found, err := pc.Find(con.PropKey)
+	if err != nil || !found {
+		return v, false, err
+	}
+	v, err = pc.Value()
+	return v, err == nil, err
+}
+
+// noteNode and noteRel record an entity x wrote, for checkConstraints.
+func (x *lpgTx[N, W]) noteNode(id uint64) { x.nodes = append(x.nodes, id) }
+func (x *lpgTx[N, W]) noteRel(id uint64)  { x.rels = append(x.rels, id) }
 
 // check refuses a use after the transaction ended or on a cancelled ctx.
 func (x *lpgTx[N, W]) check(ctx context.Context) error {
@@ -489,6 +619,9 @@ func (x *lpgTx[N, W]) MergeNode(ctx context.Context, n N) (graph.NodeID, error) 
 		return 0, ErrTxDone
 	}
 	id, _, err := x.t.MergeNode(ctx, n)
+	if err == nil {
+		x.noteNode(id)
+	}
 	return graph.NodeID(id), err
 }
 
@@ -506,6 +639,7 @@ func (x *lpgTx[N, W]) AddLabel(ctx context.Context, id graph.NodeID, name string
 		return ErrTxDone
 	}
 	_, err := x.t.AddLabel(ctx, uint64(id), name)
+	x.noteNode(uint64(id))
 	return err
 }
 
@@ -523,6 +657,7 @@ func (x *lpgTx[N, W]) SetNodeProperty(ctx context.Context, id graph.NodeID, key 
 	if x.ended {
 		return ErrTxDone
 	}
+	x.noteNode(uint64(id))
 	return x.t.SetNodeProperty(ctx, uint64(id), key, v)
 }
 
@@ -532,6 +667,7 @@ func (x *lpgTx[N, W]) RemoveNodeProperty(ctx context.Context, id graph.NodeID, k
 		return ErrTxDone
 	}
 	_, err := x.t.RemoveNodeProperty(ctx, uint64(id), key)
+	x.noteNode(uint64(id))
 	return err
 }
 
@@ -548,7 +684,11 @@ func (x *lpgTx[N, W]) CreateRel(ctx context.Context, src, dst graph.NodeID, w W,
 			pp[i] = Property{Key: p.Key, Value: p.Value}
 		}
 	}
-	return x.t.CreateRel(ctx, uint64(src), uint64(dst), relType, w, pp)
+	rel, err := x.t.CreateRel(ctx, uint64(src), uint64(dst), relType, w, pp)
+	if err == nil {
+		x.noteRel(rel)
+	}
+	return rel, err
 }
 
 // DeleteRel implements lpg.BackendWriter ([Tx.DeleteRel]).
@@ -564,6 +704,7 @@ func (x *lpgTx[N, W]) SetRelProperty(ctx context.Context, rel uint64, key string
 	if x.ended {
 		return ErrTxDone
 	}
+	x.noteRel(rel)
 	return x.t.SetRelProperty(ctx, rel, key, v)
 }
 
@@ -573,6 +714,7 @@ func (x *lpgTx[N, W]) RemoveRelProperty(ctx context.Context, rel uint64, key str
 		return ErrTxDone
 	}
 	_, err := x.t.RemoveRelProperty(ctx, rel, key)
+	x.noteRel(rel)
 	return err
 }
 
@@ -607,13 +749,17 @@ func (x *lpgTx[N, W]) View() any {
 	return x
 }
 
-// Commit implements lpg.BackendTx ([Tx.CommitTS]); the transaction ends
-// whatever it returns.
+// Commit implements lpg.BackendTx ([Tx.CommitTS]) after the constraint
+// checks (checkConstraints): a violation rolls the transaction back and is
+// returned. The transaction ends whatever it returns.
 func (x *lpgTx[N, W]) Commit(ctx context.Context) (uint64, error) {
 	if x.ended {
 		return 0, ErrTxDone
 	}
 	x.ended = true
+	if err := x.checkConstraints(ctx); err != nil {
+		return 0, errors.Join(err, x.t.Rollback(context.WithoutCancel(ctx)))
+	}
 	return x.t.CommitTS(ctx)
 }
 

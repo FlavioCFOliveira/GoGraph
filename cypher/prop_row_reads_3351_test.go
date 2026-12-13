@@ -100,8 +100,8 @@ func TestTypedChunk_Q027OneBagResolutionPerRow(t *testing.T) {
 	kept := 0
 	for row := range src.Len() {
 		r.nextRow()
-		k, d := tp.evalChunk(src, row, view, r)
-		wk, wd := tp.evalChunk(src, row, view, nil)
+		k, d := tp.evalChunk(src, row, view, nil, r)
+		wk, wd := tp.evalChunk(src, row, view, nil, nil)
 		if k != wk || d != wd {
 			t.Fatalf("row %d: grouped (%v, %v), direct (%v, %v)", row, k, d, wk, wd)
 		}
@@ -266,8 +266,8 @@ func TestPropRowReads_MatchesDirectReads(t *testing.T) {
 				src.PutInt64(0, int64(p[0]))
 				src.PutInt64(1, int64(p[1]))
 				r.nextRow()
-				k, d := tp.evalChunk(src, 0, view, r)
-				wk, wd := tp.evalChunk(src, 0, view, nil)
+				k, d := tp.evalChunk(src, 0, view, nil, r)
+				wk, wd := tp.evalChunk(src, 0, view, nil, nil)
 				if k != wk || d != wd {
 					rt.Fatalf("%q snap=%v row %d: chunk grouped (%v, %v), direct (%v, %v)", predText, s != nil, i, k, d, wk, wd)
 				}

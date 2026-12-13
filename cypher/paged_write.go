@@ -107,6 +107,7 @@ func (e *Engine) execPagedStatement(
 	// transaction sees.
 	snap := lpg.NewBackendSnapshot(a.tx.StartTS(), a.tx.TxID(), nil)
 	wv := e.g.ReadAtBackendView(snap, &a.src)
+	queryReg = pagedStatementRegistry(queryReg, wv)
 	walker, labelSrc := a.buildScratch.bind(wv)
 	var evals writeEvalScaffold
 	evals.init(ctx, e, wv, walker, labelSrc, queryReg)

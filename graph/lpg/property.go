@@ -190,6 +190,12 @@ func (p PropertyScalar) Bool() (val, ok bool) {
 	return p.num != 0, true
 }
 
+// ScalarOf returns the unboxed form of v: what [ReadView.NodePropertyScalarByID]
+// returns for a stored v. It allocates nothing. A storage backend's readers
+// (the Cypher paged read seam, D575) use it to hand the unboxed evaluators the
+// value they read from the store.
+func ScalarOf(v PropertyValue) PropertyScalar { return scalarOf(v) }
+
 // scalarOf converts a boxed value into its unboxed form; reading the interface
 // allocates nothing. A non-scalar kind yields the kind alone.
 func scalarOf(v PropertyValue) PropertyScalar {

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
@@ -120,10 +121,14 @@ type Components struct {
 	Checkpoint *checkpoint.Paged
 
 	// Exporter publishes the page cache's metrics; Publisher runs it, the
-	// page logger's and the budget's publication on a timer from Start to
-	// Close.
+	// page logger's, the budget's and the write counters' publication on a
+	// timer from Start to Close.
 	Exporter  *pagecache.MetricsExporter
 	Publisher *metrics.Publisher
+	// Writes counts the store's write-transaction outcomes (commits, aborts,
+	// conflicts); the [Graph] built over these components counts into it, and
+	// Publisher exports it as the lpg.mvcc write-side gauges (D575).
+	Writes *mvcc.WriteCounters
 
 	// Recovery is the outcome of the recovery Assemble ran, nil for a store
 	// whose log held no frame (nothing to recover).
@@ -258,7 +263,7 @@ func (c *Components) assemble(ctx context.Context, o *Options) error {
 	cache, err := NewCache(&CacheConfig{
 		Files: c.Files, WAL: c.WAL, Budget: c.Budget, Account: "pagecache.metadata",
 		PageCacheBytes: o.PageCacheBytes, EvictionReserve: o.EvictionReserve, WriteBackWorkers: o.WriteBackWorkers,
-		Horizon: c.Horizon, Clock: c.Clock,
+		Horizon: c.Horizon, Clock: c.Clock, Label: o.Label,
 	})
 	if err != nil {
 		return err
@@ -274,7 +279,7 @@ func (c *Components) assemble(ctx context.Context, o *Options) error {
 	// whole state (a just-created store), and absent system trees may be
 	// created. Otherwise nothing is written before recovery has run.
 	fresh := c.WAL.InsertPos() == 0
-	if err := c.assembleRecoveryInputs(ctx, fresh); err != nil {
+	if err := c.assembleRecoveryInputs(ctx, fresh, o.Label); err != nil {
 		return err
 	}
 	if !fresh {
@@ -374,12 +379,13 @@ func (c *Components) assembleTx(o *Options) error {
 }
 
 // assembleRecoveryInputs builds what recovery writes through besides the
-// page cache: the count store over the COUNTS tree and the rollback pool,
-// whose router is filled once the record stores exist. Before recovery the
-// COUNTS tree is only opened, never created (fresh is false): every committed
-// store holds its system trees in its data files (the creation of a store
-// writes and checkpoints them before its commit point).
-func (c *Components) assembleRecoveryInputs(ctx context.Context, fresh bool) error {
+// page cache: the count store over the COUNTS tree and the rollback pool
+// (its goroutines labelled store=label), whose router is filled once the
+// record stores exist. Before recovery the COUNTS tree is only opened, never
+// created (fresh is false): every committed store holds its system trees in
+// its data files (the creation of a store writes and checkpoints them before
+// its commit point).
+func (c *Components) assembleRecoveryInputs(ctx context.Context, fresh bool, label string) error {
 	var (
 		countsTree *btree.Tree
 		err        error
@@ -400,7 +406,7 @@ func (c *Components) assembleRecoveryInputs(ctx context.Context, fresh bool) err
 		return fmt.Errorf("paged: count store: %w", err)
 	}
 	c.router = &record.RollbackRouter{}
-	if c.Rollback, err = undo.NewRollbackPool(&undo.RollbackConfig{Store: c.Undo, Status: c.Status, Clock: c.Clock, Restorer: c.router}); err != nil {
+	if c.Rollback, err = undo.NewRollbackPool(&undo.RollbackConfig{Store: c.Undo, Status: c.Status, Clock: c.Clock, Restorer: c.router, Label: label}); err != nil {
 		return fmt.Errorf("paged: rollback pool: %w", err)
 	}
 	c.add(func() error { c.Rollback.Close(); return nil })
@@ -428,6 +434,12 @@ func (c *Components) recover(ctx context.Context) error {
 	}
 	if !out.IsClean() {
 		return fmt.Errorf("paged: recover %s: %w", c.Dir, &wal.UncleanTailError{Err: out.TailErr})
+	}
+	if out.TailErr == nil {
+		// The WAL writer opened first and truncated a benign torn final
+		// frame, so the scan found a clean end: the outcome reports the
+		// discarded tail, as PagedOutcome.TailErr documents.
+		out.TailErr = c.WAL.DiscardedTail()
 	}
 	c.Recovery = out
 	return nil
@@ -624,7 +636,7 @@ func (c *Components) assembleServices(_ context.Context, o *Options) error {
 	if c.Retention, err = undo.NewRetention(&undo.RetentionConfig{Store: c.Undo, Horizon: c.Horizon, Clock: c.Clock, Bytes: o.UndoRetentionBytes}); err != nil {
 		return fmt.Errorf("paged: undo retention: %w", err)
 	}
-	if c.Prefetch, err = pagecache.NewPrefetcher(&pagecache.PrefetcherConfig{Pager: c.Pager, Workers: o.PrefetchWorkers, QueueLen: o.PrefetchQueueLen}); err != nil {
+	if c.Prefetch, err = pagecache.NewPrefetcher(&pagecache.PrefetcherConfig{Pager: c.Pager, Workers: o.PrefetchWorkers, QueueLen: o.PrefetchQueueLen, Label: o.Label}); err != nil {
 		return fmt.Errorf("paged: prefetcher: %w", err)
 	}
 	c.add(func() error { c.Prefetch.Close(); return nil })
@@ -653,12 +665,17 @@ func (c *Components) assembleMetrics(o *Options) error {
 	if c.Exporter, err = pagecache.NewMetricsExporter(c.Pager, c.Evictor, c.Prefetch); err != nil {
 		return fmt.Errorf("paged: page-cache metrics: %w", err)
 	}
-	exp, logger, budget := c.Exporter, c.Logger, c.Budget
+	c.Writes = new(mvcc.WriteCounters)
+	exp, logger, budget, writes := c.Exporter, c.Logger, c.Budget, c.Writes
 	if c.Publisher, err = metrics.NewPublisher(&metrics.PublisherConfig{
 		Sources: []func(){
 			func() { exp.Publish() },
 			func() { logger.Publish() },
 			budget.Publish,
+			func() {
+				w := writes.Load()
+				lpg.PublishWriteCounts(&w)
+			},
 		},
 		Label: o.Label,
 	}); err != nil {
@@ -685,6 +702,7 @@ func (c *Components) finishPurge(o *Options) error {
 		Actions:   c.purgeActions,
 		Hooks:     []undo.PurgeHook{undo.IDReleaseHook{Nodes: c.NodeIDs, Rels: c.RelIDs}, c.Reclaimer},
 		Retention: c.Retention, Acct: pacct, MaxTxs: o.PurgeMaxTxs, MaxRecords: o.PurgeMaxRecords,
+		Label: o.Label,
 	}); err != nil {
 		ring.Close() // the purger owns the ring only once it is built
 		return fmt.Errorf("paged: purger: %w", err)
@@ -715,6 +733,10 @@ type CacheConfig struct {
 	// the page reclaimer stamps retired pages with.
 	Horizon *mvcc.Horizon
 	Clock   *mvcc.Clock
+	// Label names the store in the pprof labels of the evictor's, the
+	// write-back workers' and the page reclaimer's goroutines ("store");
+	// empty selects "paged".
+	Label string
 }
 
 // Cache is the page cache of a paged store and the page-level services built
@@ -775,7 +797,7 @@ func (c *Cache) build(cfg *CacheConfig) error {
 	if c.Pages, err = pagecache.NewPageTable(len(c.Allocs), acct); err != nil {
 		return fmt.Errorf("paged: page table: %w", err)
 	}
-	if c.Evictor, err = pagecache.NewEvictor(&pagecache.EvictorConfig{Frames: c.Frames, Pages: c.Pages, Reserve: cfg.EvictionReserve, WriteBackWorkers: cfg.WriteBackWorkers, Acct: acct}); err != nil {
+	if c.Evictor, err = pagecache.NewEvictor(&pagecache.EvictorConfig{Frames: c.Frames, Pages: c.Pages, Reserve: cfg.EvictionReserve, WriteBackWorkers: cfg.WriteBackWorkers, Acct: acct, Label: cfg.Label}); err != nil {
 		return fmt.Errorf("paged: evictor: %w", err)
 	}
 	kinds := pagefile.FileKinds()
@@ -808,7 +830,7 @@ func (c *Cache) build(cfg *CacheConfig) error {
 	if c.Reclaimer, err = record.NewPageReclaimer(&record.PageReclaimerConfig{
 		Pager: c.Pager, Frames: c.Frames, Arena: c.Arena, Logger: c.Logger, WAL: cfg.WAL,
 		Allocators: []*pagefile.Allocator{c.Allocs[pagefile.FileKindIndex], c.Allocs[pagefile.FileKindDense], c.Allocs[pagefile.FileKindProps]},
-		Horizon:    cfg.Horizon, Clock: cfg.Clock,
+		Horizon:    cfg.Horizon, Clock: cfg.Clock, Label: cfg.Label,
 	}); err != nil {
 		return fmt.Errorf("paged: page reclaimer: %w", err)
 	}
@@ -1058,6 +1080,12 @@ func (c *Components) doClose(ctx context.Context) error {
 		c.stop()
 	}
 	errs = append(errs, c.release())
+	if c.Exporter != nil {
+		// The final publication ran while the evictor and the prefetcher
+		// still ran (§15.8): publish their goroutine gauges again now that
+		// both have stopped, so the gauges read zero after Close.
+		c.Exporter.PublishGoroutines()
+	}
 	if err := removeTempDir(c.tempDir); err != nil {
 		errs = append(errs, fmt.Errorf("paged: remove in-memory directory: %w", err))
 	}

@@ -120,6 +120,8 @@ var rowsRemovedCensus = map[string]struct {
 	"AllShortestPaths":    {classSilentRemoved, "GAP: as ShortestPath"},
 	// The paged engine's operators (sprint 382; census entries added by rmp #3483).
 	"PagedExpand":           {classReportsRemoved, "counts the relationships read and then discarded by its cyphermorphism or far-endpoint gates (op.rejected)"},
+	"columnarPagedExpand":   {classReportsRemoved, "embeds *PagedExpand and inherits its counter"},
+	"PagedExpandIntersect":  {classReportsRemoved, "counts the middle-leg relationships whose neighbour does not close the cycle and the legs refused by cyphermorphism (op.reject)"},
 	"PagedVarLengthExpand":  {classSilentRemoved, "GAP: as VarLengthExpand; it counts the relationships it READ, not the ones it rejected"},
 	"PagedShortestPath":     {classSilentRemoved, "GAP: as ShortestPath"},
 	"PagedAllShortestPaths": {classSilentRemoved, "GAP: as ShortestPath"},
@@ -247,7 +249,7 @@ func TestRowsRemovedClassification_ReportingSetIsNotEmpty(t *testing.T) {
 	want := map[string]bool{
 		"Filter": true, "ColumnarFilter": true,
 		"Expand": true, "columnarExpand": true, "OptionalExpand": true,
-		"PagedExpand": true,
+		"PagedExpand": true, "columnarPagedExpand": true, "PagedExpandIntersect": true,
 	}
 	got := map[string]bool{}
 	for name, ms := range methods {

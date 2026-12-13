@@ -83,8 +83,9 @@ type Graph[N comparable, W any] struct {
 	weight pagefile.WeightEncoding
 
 	// counters counts write outcomes; each doomed transaction counts its
-	// conflict once (Claimant.Doomed).
-	counters mvcc.WriteCounters
+	// conflict once (Claimant.Doomed). It is the components' Writes, which
+	// their metrics publisher exports (D575).
+	counters *mvcc.WriteCounters
 	// failed is the fail-stop cause once a commit's durability failed; every
 	// later write refuses with it.
 	failed atomic.Pointer[error]
@@ -143,12 +144,17 @@ func New[N comparable, W any](c *Components, cfg Config[N, W]) (*Graph[N, W], er
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
 	}
+	if c.Writes == nil {
+		// Components assembled without metrics still count write outcomes.
+		c.Writes = new(mvcc.WriteCounters)
+	}
 	g := &Graph[N, W]{
-		c:      c,
-		skel:   lpg.New[N, W](adjlist.Config{Weightless: cfg.Weightless}),
-		keys:   keys,
-		wcodec: cfg.WeightCodec,
-		weight: weight,
+		c:        c,
+		skel:     lpg.New[N, W](adjlist.Config{Weightless: cfg.Weightless}),
+		keys:     keys,
+		wcodec:   cfg.WeightCodec,
+		weight:   weight,
+		counters: c.Writes,
 	}
 	g.txPool.New = func() any { return newTx(g) }
 	if err := g.skel.AttachBackend(g); err != nil {
@@ -548,6 +554,12 @@ func (g *Graph[N, W]) begin(ctx context.Context, flags uint64, inherited mvcc.Wa
 // version being withdrawn — and run again, within mvcc.DefaultWaitBudget. Any
 // other error of fn or of the commit is returned after the rollback. fn must
 // not keep tx after it returns and must be safe to run more than once.
+//
+// A commit is returned only once it is visible to new snapshots — once every
+// commit below its timestamp has been published too ([Graph.AwaitVisible]) —
+// so the caller's next operation sees it without waiting itself (sprint
+// decision D577). When ctx ends during that wait the commit stands: the error
+// wraps ctx's error and [Graph.UpdateTS] still reports the timestamp.
 func (g *Graph[N, W]) Update(ctx context.Context, fn func(tx *Tx[N, W]) error) error {
 	_, err := g.UpdateTS(ctx, fn)
 	return err
@@ -572,7 +584,13 @@ func (g *Graph[N, W]) UpdateTS(ctx context.Context, fn func(tx *Tx[N, W]) error)
 		}
 		if err == nil || ts != 0 {
 			// Committed: a schema-apply error after the publish is returned
-			// with the timestamp, never re-run.
+			// with the timestamp, never re-run. The commit is returned only
+			// once a new snapshot sees it (D577).
+			if ts != 0 {
+				if werr := g.c.Clock.AwaitVisible(ctx, ts); werr != nil && err == nil {
+					err = fmt.Errorf("paged: commit %d is durable but not yet visible: %w", ts, werr)
+				}
+			}
 			return ts, err
 		}
 		var c *mvcc.Conflict

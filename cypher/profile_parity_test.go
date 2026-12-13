@@ -156,13 +156,16 @@ func profileCorpusArms(t *testing.T, g *lpg.Graph[string, float64]) []profileCor
 			t.Fatalf("%s close: %v", ddl, cerr)
 		}
 	}
+	pagedEng, pagedGraph := profilePagedArm(t)
 	return []profileCorpusArm{
 		{"plain", NewEngine(g)},
 		{"indexed+parallel", indexed},
 		{"schema-indexes", profileSchemaIndexArm(t)},
 		{"cyclic-intersect", NewEngineWithOptions(g, EngineOptions{EnableCyclicIntersect: true})},
 		{"parallel", NewEngineWithOptions(g, EngineOptions{ParallelScanThreshold: 10})},
-		{"paged", profilePagedArm(t)},
+		{"paged", pagedEng},
+		// The fused cyclic expand over paged cursors (D575).
+		{"paged-cyclic-intersect", NewEngineWithOptions(pagedGraph, EngineOptions{EnableCyclicIntersect: true})},
 	}
 }
 
@@ -171,8 +174,9 @@ func profileCorpusArms(t *testing.T, g *lpg.Graph[string, float64]) []profileCor
 // [profileCorpusGraph], written through Cypher — and the indexed arm's
 // indexes, so the corpus reaches the paged engine's operators (PagedNodeScan,
 // PagedExpand, ...) and the parity gates hold on that engine too (rmp #3483).
-// The store closes at cleanup.
-func profilePagedArm(t *testing.T) *Engine {
+// It also returns the store-backed graph, for engines with other options over
+// the same store. The store closes at cleanup.
+func profilePagedArm(t *testing.T) (*Engine, *lpg.Graph[string, float64]) {
 	t.Helper()
 	o, err := store.OpenPaged(t.TempDir()+"/db",
 		store.Options[string, float64]{Codec: txn.NewStringCodec()}, &paged.Options{NoSync: true})
@@ -211,7 +215,7 @@ func profilePagedArm(t *testing.T) *Engine {
 			t.Fatalf("%s close: %v", q, cerr)
 		}
 	}
-	return eng
+	return eng, o.Paged().LPG()
 }
 
 // profileSchemaIndexArm is an engine over its own graph, written through Cypher

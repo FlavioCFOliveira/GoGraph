@@ -359,19 +359,7 @@ func (g *Graph[N, W]) publishMVCCMetrics() {
 	metrics.SetGauge("lpg.mvcc.retention.held_by_plain_reader", float64(s.RetentionHeldByPlainReader))
 	metrics.SetGauge("lpg.mvcc.retention.suspended", float64(s.RetentionSuspended))
 	// ── the write side (rmp #2312) ──────────────────────────────────────────────
-	metrics.SetGauge("lpg.mvcc.writers.active", float64(s.Write.Writers))
-	metrics.SetGauge("lpg.mvcc.commits", float64(s.Write.Commits))
-	metrics.SetGauge("lpg.mvcc.aborts", float64(s.Write.Aborts))
-	// The conflict TOTALS are gauges here as well as counters at the detection site.
-	// They are not a second name for one quantity: the counter is the event, and this
-	// is the level the substrate is holding, published from the same sample as the
-	// commit count so an operator can divide the two without racing two scrapes.
-	metrics.SetGauge("lpg.mvcc.conflicts.total", float64(s.Write.Conflicts))
-	metrics.SetGauge("lpg.mvcc.conflict_rate", s.Write.ConflictRate())
-	for i := range s.Write.ByStore {
-		// Precomputed names; see mvcc_metricnames.go for the allocation this closed.
-		metrics.SetGauge(conflictStoreSeries[i], float64(s.Write.ByStore[i]))
-	}
+	PublishWriteCounts(&s.Write)
 	// ── the retained-chain distribution (rmp #2312) ─────────────────────────────
 	for i := range s.ChainDepth.Buckets {
 		metrics.SetGauge(chainDepthBucketSeries[i], float64(s.ChainDepth.Buckets[i]))
@@ -384,5 +372,28 @@ func (g *Graph[N, W]) publishMVCCMetrics() {
 		d := g.chainDepth[i].Load()
 		metrics.SetGauge(chainDepthStoreDeepest[i], float64(d.Deepest))
 		metrics.SetGauge(chainDepthStoreChains[i], float64(d.Chains()))
+	}
+}
+
+// PublishWriteCounts exports the write-side MVCC outcomes w as the gauges
+// lpg.mvcc.writers.active, lpg.mvcc.commits, lpg.mvcc.aborts,
+// lpg.mvcc.conflicts.total, lpg.mvcc.conflict_rate and
+// lpg.mvcc.conflicts.total.store.<store> through the module's metrics backend.
+// Both engines publish their write counters through it, so the in-memory engine
+// and the paged engine (graph/lpg/paged, D575) export one quantity under one
+// name. It allocates nothing. Safe for concurrent use.
+func PublishWriteCounts(w *mvcc.WriteCounts) {
+	metrics.SetGauge("lpg.mvcc.writers.active", float64(w.Writers))
+	metrics.SetGauge("lpg.mvcc.commits", float64(w.Commits))
+	metrics.SetGauge("lpg.mvcc.aborts", float64(w.Aborts))
+	// The conflict TOTALS are gauges here as well as counters at the detection site.
+	// They are not a second name for one quantity: the counter is the event, and this
+	// is the level the substrate is holding, published from the same sample as the
+	// commit count so an operator can divide the two without racing two scrapes.
+	metrics.SetGauge("lpg.mvcc.conflicts.total", float64(w.Conflicts))
+	metrics.SetGauge("lpg.mvcc.conflict_rate", w.ConflictRate())
+	for i := range w.ByStore {
+		// Precomputed names; see mvcc_metricnames.go for the allocation this closed.
+		metrics.SetGauge(conflictStoreSeries[i], float64(w.ByStore[i]))
 	}
 }
