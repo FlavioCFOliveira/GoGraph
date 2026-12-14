@@ -111,10 +111,9 @@ type Scenario struct {
 	// run gets a fresh, seed-parameterised mix.
 	Workload func(*Seed) *Workload
 	// Checkpoint configures deterministic in-loop checkpointing (ModeDeterministic):
-	// the store is opened in full-stack mode (WAL + snapshot) and the loop
-	// publishes a real snapshot + truncates the WAL prefix on the configured
-	// cadence, so a subsequent crash recovers via the full snapshot+WAL path. The
-	// zero value disables it. See [CheckpointConfig].
+	// the loop checkpoints the paged store on the configured cadence, so a
+	// subsequent crash recovers through checkpoint + redo. The zero value
+	// disables it. See [CheckpointConfig].
 	Checkpoint CheckpointConfig
 	// Name is the stable catalogue key (kebab-case).
 	Name string

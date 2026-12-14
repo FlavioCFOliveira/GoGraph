@@ -343,5 +343,5 @@ func runTornScenario(t *testing.T, arm bool) *SimDisk {
 // and what recovery reads.
 func tornWALImage(t *testing.T, disk *SimDisk) []byte {
 	t.Helper()
-	return tornRead(t, disk, simWALPath)
+	return tornRead(t, disk, simStoreWALPath(defaultSimStoreConfig()))
 }

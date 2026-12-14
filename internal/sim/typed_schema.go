@@ -1035,7 +1035,7 @@ func (s *typedSchemaSide) readCross(t *tsTarget, path tsPath, key string) (lpg.P
 // numbers rather than on the mere absence of a violation, and so the report
 // prints what actually happened.
 //
-// Following the shape [FluentQueryEvidence] uses, the checker itself IS the
+// The checker itself IS the
 // record: the non-vacuity gates in [TypedSchemaEvidence.Finish] read these very
 // fields, so a test asserting on them cannot drift from what the gates enforce.
 type TypedSchemaEvidence struct {
@@ -1351,7 +1351,7 @@ func tsDigest(h uint64, tick int64, clause string, a, b int) uint64 {
 // TypedSchemaProbes is NOT safe for concurrent use. It draws from a [Seed] and
 // issues reads that need a quiescent view of the graph, so it must be driven
 // from the single simulation goroutine — the same contract [CheckSearch] and
-// [FluentQueryProbes] carry, and for the same reason.
+// the other scenario probes carry, and for the same reason.
 type TypedSchemaProbes struct {
 	seed *Seed
 	ev   *TypedSchemaEvidence
@@ -1764,38 +1764,29 @@ type typedSchemaSubstrate struct {
 // satisfying [graph.Mapper.Walk]'s re-entrancy contract; the property and
 // tombstone reads happen after Walk returns.
 func newTypedSchemaSubstrate(g *lpg.Graph[string, float64]) *typedSchemaSubstrate {
-	type entry struct {
-		key string
-		id  graph.NodeID
-	}
-	var entries []entry
-	g.AdjList().Mapper().Walk(func(id graph.NodeID, key string) bool {
-		entries = append(entries, entry{key: key, id: id})
-		return true
-	})
 	s := &typedSchemaSubstrate{
-		keyOf:   make(map[string]string, len(entries)),
-		propsOf: make(map[string]map[string]lpg.PropertyValue, len(entries)),
+		keyOf:   make(map[string]string),
+		propsOf: make(map[string]map[string]lpg.PropertyValue),
 	}
-	for _, e := range entries {
-		if g.IsTombstonedStored(e.id) {
-			continue
-		}
-		props := g.NodePropertiesByID(e.id)
+	// A walk error leaves the substrate partial; the clauses that read it then
+	// report the missing nodes, so the failure is surfaced, not swallowed.
+	_ = simWalkLiveNodes(g, func(id graph.NodeID, key string) bool {
+		props := g.NodePropertiesByID(id)
 		if props == nil {
-			continue
+			return true
 		}
 		nv, ok := props[tsEngineKeyName]
 		if !ok {
-			continue
+			return true
 		}
 		name, ok := nv.String()
 		if !ok {
-			continue
+			return true
 		}
-		s.keyOf[name] = e.key
+		s.keyOf[name] = key
 		s.propsOf[name] = props
-	}
+		return true
+	})
 	return s
 }
 
@@ -2302,21 +2293,22 @@ func (o tsPureStoreObservation) String() string {
 // rejection during the post-fsync apply does to the durable image.
 //
 // It runs on its OWN [SimDisk] so nothing it does can touch the scenario's
-// durable store, and it uses [openSimTypedStore] rather than [OpenSimStore]
-// because it needs the [txn.Store] itself: the Cypher engine's adapter validates
-// BEFORE buffering the WAL op and therefore cannot reach this ordering at all.
+// durable store, and it drives the store's [txn.Store] ([SimStore.Store])
+// rather than its engine: the Cypher engine's adapter validates BEFORE
+// buffering the WAL op and therefore cannot reach this ordering at all.
 func typedSchemaPureStoreArm(seed *Seed) (tsPureStoreObservation, error) {
 	var obs tsPureStoreObservation
 	nonce := seed.IntN(1_000_000)
 	disk := NewSimDisk(NewSeed(uint64(nonce)^typedSchemaPureSeedMix), 0)
 	cfg := simulatorStoreConfig()
 	cfg.dir = defaultCheckpointDir
+	ctx := context.Background()
 
-	st, err := openSimTypedStore(disk, cfg, txn.NewStringCodec(), txn.NewFloat64WeightCodec())
+	st, err := OpenSimStore(disk, cfg)
 	if err != nil {
 		return obs, fmt.Errorf("sim: typed-schema pure-store open: %w", err)
 	}
-	if _, _, err := typedSchemaInstall(st.graph, typedSchemaEngineDecls(),
+	if _, _, err := typedSchemaInstall(st.Store().Graph(), typedSchemaEngineDecls(),
 		map[string][]string{tsEngineLabel: {tsEngineKeyName}}); err != nil {
 		st.Crash()
 		return obs, err
@@ -2327,7 +2319,7 @@ func typedSchemaPureStoreArm(seed *Seed) (tsPureStoreObservation, error) {
 	acceptedAge := int64(100 + nonce%100)
 	poison := fmt.Sprintf("ps-poison-%d", nonce)
 
-	acceptTx := st.store.Begin()
+	acceptTx := st.Store().Begin()
 	if err := acceptTx.AddNode(goodName); err != nil {
 		st.Crash()
 		return obs, fmt.Errorf("sim: typed-schema pure-store AddNode: %w", err)
@@ -2339,7 +2331,7 @@ func typedSchemaPureStoreArm(seed *Seed) (tsPureStoreObservation, error) {
 	acceptErr := acceptTx.Commit()
 	obs.acceptErr = fmt.Sprint(acceptErr)
 
-	rejectTx := st.store.Begin()
+	rejectTx := st.Store().Begin()
 	if err := rejectTx.AddNode(badName); err != nil {
 		st.Crash()
 		return obs, fmt.Errorf("sim: typed-schema pure-store AddNode: %w", err)
@@ -2362,24 +2354,35 @@ func typedSchemaPureStoreArm(seed *Seed) (tsPureStoreObservation, error) {
 	if commitErr != nil && !obs.notApplied {
 		obs.rejectErr += " | commit: " + fmt.Sprint(commitErr)
 	}
-	_, liveHad := st.graph.GetNodeProperty(badName, tsEngineKeyAge)
+	_, liveHad, err := simNodeProperty(ctx, st.Paged(), badName, tsEngineKeyAge)
+	if err != nil {
+		st.Crash()
+		return obs, fmt.Errorf("sim: typed-schema pure-store live read: %w", err)
+	}
 	obs.liveAbsent = !liveHad
 
 	// A HOST crash: no graceful close, so only the fsync'd WAL prefix survives —
 	// which is exactly the prefix the refused commit's own fsync created.
 	st.Crash()
-	st2, err := openSimTypedStore(disk, cfg, txn.NewStringCodec(), txn.NewFloat64WeightCodec())
+	st2, err := OpenSimStore(disk, cfg)
 	if err != nil {
 		return obs, fmt.Errorf("sim: typed-schema pure-store reopen: %w", err)
 	}
 	defer func() { _ = st2.Close() }()
-	obs.walOps = st2.schema.walOps
-	if v, had := st2.graph.GetNodeProperty(goodName, tsEngineKeyAge); had {
+	obs.walOps = st2.WALOps()
+	v, had, err := simNodeProperty(ctx, st2.Paged(), goodName, tsEngineKeyAge)
+	if err != nil {
+		return obs, fmt.Errorf("sim: typed-schema pure-store recovered read: %w", err)
+	}
+	if had {
 		if i, ok := v.Int64(); ok && i == acceptedAge {
 			obs.acceptedSurvived = true
 		}
 	}
-	stored, had := st2.graph.GetNodeProperty(badName, tsEngineKeyAge)
+	stored, had, err := simNodeProperty(ctx, st2.Paged(), badName, tsEngineKeyAge)
+	if err != nil {
+		return obs, fmt.Errorf("sim: typed-schema pure-store recovered read: %w", err)
+	}
 	obs.resurrected = had
 	obs.stored = tsRender(stored, had)
 	if had {
@@ -2565,8 +2568,8 @@ func DefaultTypedSchemaConfig(seed uint64) TypedSchemaConfig {
 		WitnessEvery: typedSchemaWitnessEvery,
 		Crash:        CrashConfig{Enabled: true, CrashProb: 1.0 / 70.0, StabilityWindow: 25},
 		// Comfortably inside the crash stability window, so most crashes follow at
-		// least one snapshot+WAL-truncate and the post-recovery clauses adjudicate a
-		// graph that came back through the SNAPSHOT path rather than only the WAL.
+		// least one checkpoint and the post-recovery clauses adjudicate a graph that
+		// came back through the data files rather than only the WAL.
 		Checkpoint: CheckpointConfig{Enabled: true, Every: 45},
 	}
 }
@@ -2705,7 +2708,7 @@ func typedSchemaLoop(
 
 		// Checkpoint BEFORE the crash decision, matching [Simulator.Run]: a
 		// checkpoint that lands just before a crash is the realistic ordering the
-		// snapshot+WAL recovery path must survive.
+		// checkpoint + redo recovery path must survive.
 		if err := sm.maybeCheckpoint(tick); err != nil {
 			return nil, err
 		}

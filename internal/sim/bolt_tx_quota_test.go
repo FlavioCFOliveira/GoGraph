@@ -121,7 +121,7 @@ func TestBoltTxQuota_RefusalNamesWhoAndHowMany(t *testing.T) {
 // the other three was tested at all, and the third — a LOGOFF sent with the
 // transaction open, which Bolt 5.1 refuses by rolling the transaction back and
 // closing the connection (rmp #3188) — is the clause rmp #2482 carries over from the #2481
-// security review: the auth scenario's WAL-frame and ghost-node oracles are
+// security review: the auth scenario's commit and ghost-node oracles are
 // satisfied whether or not the refusal RECLAIMED the transaction, because a
 // refusal that skipped enterFailed writes nothing either.
 func TestBoltTxQuota_SlotsComeBackByThreeRoutes(t *testing.T) {
@@ -214,12 +214,12 @@ func TestBoltTxQuota_Deterministic(t *testing.T) {
 	}
 	for i := range first.Windows {
 		a, b := &first.Windows[i], &second.Windows[i]
-		if a.framesAppended() != b.framesAppended() {
-			t.Errorf("window %q appended %d frame(s) then %d", a.Name, a.framesAppended(), b.framesAppended())
+		if a.commitsPublished() != b.commitsPublished() {
+			t.Errorf("window %q appended %d frame(s) then %d", a.Name, a.commitsPublished(), b.commitsPublished())
 		}
-		if a.bytesAppended() == 0 || b.bytesAppended() == 0 {
-			t.Errorf("window %q appended %d then %d WAL byte(s); a window that writes nothing is not an instrument",
-				a.Name, a.bytesAppended(), b.bytesAppended())
+		if a.clockAdvance() == 0 || b.clockAdvance() == 0 {
+			t.Errorf("window %q advanced the MVCC clock by %d then %d; a window that writes nothing is not an instrument",
+				a.Name, a.clockAdvance(), b.clockAdvance())
 		}
 	}
 	if first.Nows == 0 || second.Nows == 0 {
@@ -304,14 +304,14 @@ func cleanTxQuotaEvidence() BoltTxQuotaEvidence {
 		}
 		ev.Begins = append(ev.Begins, b)
 	}
-	var frames, bytes uint64
+	var commits, clock uint64
 	for _, name := range []string{txWindowBefore, txWindowAfter} {
 		w := BoltTxWriteWindow{
 			Name: name, Node: "honest-" + name, Committed: true,
-			FramesBefore: frames, BytesBefore: bytes,
+			CommitsBefore: commits, ClockBefore: clock,
 		}
-		frames, bytes = frames+4, bytes+200
-		w.FramesAfter, w.BytesAfter = frames, bytes
+		commits, clock = commits+1, clock+1
+		w.CommitsAfter, w.ClockAfter = commits, clock
 		ev.Windows = append(ev.Windows, w)
 	}
 	ev.HonestLive, ev.HonestRecovered = len(ev.Windows), len(ev.Windows)
@@ -521,8 +521,8 @@ func TestBoltTxQuota_OracleCanFail(t *testing.T) {
 		},
 		{
 			name:    "an acknowledged honest write never reached the log",
-			mutate:  func(e *BoltTxQuotaEvidence) { e.Windows[0].FramesAfter = e.Windows[0].FramesBefore },
-			wantSub: "appended NO WAL frame",
+			mutate:  func(e *BoltTxQuotaEvidence) { e.Windows[0].CommitsAfter = e.Windows[0].CommitsBefore },
+			wantSub: "published NO commit",
 		},
 		{
 			name:    "an honest write is missing from the live engine",
@@ -679,10 +679,10 @@ func TestBoltTxQuota_NonVacuityCanFail(t *testing.T) {
 			wantSub: "measured the total-lifetime reaper",
 		},
 		{
-			name: "no honest window appended a WAL frame",
+			name: "no honest window published a commit",
 			mutate: func(e *BoltTxQuotaEvidence) {
 				for i := range e.Windows {
-					e.Windows[i].FramesAfter = e.Windows[i].FramesBefore
+					e.Windows[i].CommitsAfter = e.Windows[i].CommitsBefore
 				}
 			},
 			wantSub: "not a live instrument",

@@ -44,12 +44,9 @@ func constraintEnforceSchemaModel() *SchemaModel {
 // every route/outcome arm to have actually occurred. It is bit-reproducible.
 //
 // Checkpointing is enabled (rmp #2464) so the constraint DECLARATIONS cross the
-// snapshot boundary: a checkpoint truncates the WAL prefix holding the
-// OpCreateConstraint frames, after which a recovered constraint can only have
-// come from the snapshot's constraints.bin — the loss mode #1334/#1464 exists
-// to prevent. Before that this scenario ran WAL-only, so every post-recovery
-// enforcement check validated a REPLAYED constraint rather than a
-// snapshot-loaded one.
+// checkpoint boundary: a checkpoint moves the redo position past the records
+// that declared them, after which a recovered constraint can only have come
+// from the data files — the loss mode #1334/#1464 exists to prevent.
 func constraintEnforceScenario() Scenario {
 	return Scenario{
 		Name:        ScenarioConstraintEnforce,
@@ -62,7 +59,7 @@ func constraintEnforceScenario() Scenario {
 		// recovery boundaries are exercised within the budget.
 		Crash: CrashConfig{Enabled: true, CrashProb: 1.0 / 90.0, StabilityWindow: 25},
 		// Comfortably inside the crash stability window, so most crashes follow a
-		// snapshot+WAL-truncate and recover the constraints from constraints.bin.
+		// checkpoint and recover the constraints from the data files.
 		Checkpoint: CheckpointConfig{Enabled: true, Every: 60},
 		run:        runConstraintEnforce,
 	}
@@ -107,9 +104,9 @@ func runConstraintEnforceCfg(ctx context.Context, cfg Config) (*SimReport, error
 	if report != nil {
 		return report, nil
 	}
-	// Checkpoint non-vacuity (rmp #2464): without a published snapshot the
-	// constraints never crossed the snapshot boundary and every post-recovery
-	// enforcement check above merely re-validated a WAL replay. The gate lives
+	// Checkpoint non-vacuity (rmp #2464): without a checkpoint the constraints
+	// never crossed the checkpoint boundary and every post-recovery enforcement
+	// check above merely re-validated a redo. The gate lives
 	// HERE rather than inside runConstraintLoop so the enforcement-gap
 	// meta-tests — which drive the loop directly, deliberately without DDL —
 	// keep isolating the per-op adjudicator.

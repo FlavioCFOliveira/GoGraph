@@ -80,17 +80,12 @@ package sim
 // contains-updates: true}` and a bookmark, and the node is present both in the
 // live engine and in a graph reopened through real WAL recovery after a crash.
 //
-// # Seed-purity: counts, not byte totals
+// # The in-flight brackets
 //
 // The in-flight arm brackets each transaction between two readings of
-// wal.Writer.Stats. Frame COUNTS are a pure function of the seed; byte totals are
-// not, because a created node's hidden internal key is minted by cypher/exec as
-// "__cx_"+hex(n) from a PROCESS-GLOBAL counter, so the same seed yields frames of
-// different widths depending on how many nodes every other test in the process
-// created first (the same limitation documented in bolt_auth_surface.go and
-// schema_mutation.go). The refused half therefore asserts bytes+0 — zero is zero
-// at any width — while the committed half asserts only that frames MOVED, and no
-// byte total is rendered for it.
+// [simCommitCounters]: the store's published-commit count and its MVCC clock
+// (sprint 382 decision D569). The doomed transaction must move neither; the
+// committed one must publish a commit.
 
 import (
 	"context"
@@ -160,7 +155,7 @@ const (
 	// DISCARDed. It must SURVIVE: DISCARD drops rows, not writes.
 	boltStreamDiscardLabel = "StreamDiscarded"
 	// boltStreamCommitLabel is written by the transaction that stays under the cap
-	// and COMMITs. It must survive too, and it is what proves the WAL bracket is a
+	// and COMMITs. It must survive too, and it is what proves the commit bracket is a
 	// live instrument rather than a constant zero.
 	boltStreamCommitLabel = "StreamCommitted"
 	// boltStreamDoomedLabel is written by the transaction whose next RUN breaches
@@ -251,17 +246,17 @@ type BoltStreamRefusal struct {
 }
 
 // BoltStreamTxArm is one explicit transaction driven either to COMMIT under the
-// in-flight cursor cap or to the cap's refusal, bracketed by the WAL counters.
+// in-flight cursor cap or to the cap's refusal, bracketed by the commit counters.
 type BoltStreamTxArm struct {
 	// Name identifies the arm.
 	Name string
 	// RefusalCode / RefusalMessage are the typed FAILURE the over-cap RUN drew.
 	RefusalCode, RefusalMessage string
-	// FramesBefore / FramesAfter bracket the arm with wal.Stats.Frames.
-	FramesBefore, FramesAfter uint64
-	// BytesBefore / BytesAfter bracket it with wal.Stats.Bytes. Only a ZERO delta
-	// is adjudicated or rendered; see the file comment on seed-purity.
-	BytesBefore, BytesAfter uint64
+	// CommitsBefore / CommitsAfter bracket the arm with the store's published-commit count ([simCommitCounters]).
+	CommitsBefore, CommitsAfter uint64
+	// ClockBefore / ClockAfter bracket it with the MVCC clock's read timestamp
+	// ([simCommitCounters]).
+	ClockBefore, ClockAfter uint64
 	// Cycles is how many RUN+PULL cycles the server accepted inside the
 	// transaction. Each accepted RUN appends one cursor to tx.results.
 	Cycles int
@@ -277,14 +272,14 @@ type BoltStreamTxArm struct {
 	Committed bool
 }
 
-// framesAppended reports how many WAL frames the arm appended. The receiver is a
+// commitsPublished reports how many commits the store published during the arm. The receiver is a
 // pointer because a BoltStreamTxArm is well past the 80-byte threshold gocritic
 // flags for a value receiver, and these are called per arm in both the
 // adjudicator and the renderer.
-func (a *BoltStreamTxArm) framesAppended() uint64 { return a.FramesAfter - a.FramesBefore }
+func (a *BoltStreamTxArm) commitsPublished() uint64 { return a.CommitsAfter - a.CommitsBefore }
 
-// bytesAppended reports how many WAL bytes the arm appended.
-func (a *BoltStreamTxArm) bytesAppended() uint64 { return a.BytesAfter - a.BytesBefore }
+// clockAdvance reports how far the MVCC clock advanced during the arm.
+func (a *BoltStreamTxArm) clockAdvance() uint64 { return a.ClockAfter - a.ClockBefore }
 
 // BoltStreamEvidence is everything one run observed. It holds OBSERVATIONS only:
 // every expectation is derived by the checkers from the reference drain, which is
@@ -438,8 +433,7 @@ type BoltStreamEvidence struct {
 //
 // It is bit-reproducible from seed: every arm is a fixed lock-step script on its
 // own connection, the page sizes are drawn from one seeded stream in a fixed
-// order, and the only other seeded component is the SimDisk the WAL lives on. No
-// field it records is a byte total of a committed write; see the file comment.
+// order, and the only other seeded component is the SimDisk the store lives on.
 //
 // The returned error is reserved for harness failures (the store would not open,
 // a dial was refused, a reply did not arrive inside boltStreamReplyBound). A
@@ -923,13 +917,13 @@ func (r *boltStreamRunner) statementAcked(c *WireClient) (bool, error) {
 }
 
 // armInFlight drives the two halves of the cursor-accumulation contract, each on
-// its own connection and each bracketed by the WAL counters.
+// its own connection and each bracketed by the commit counters.
 //
 // The COMMITTED half runs exactly boltStreamInFlightCap RUN+PULL cycles inside one
 // explicit transaction and commits. It is the non-vacuity witness in two senses:
 // it proves the cap admits accumulation up to its bound (so the refusal below is
 // about the bound and not about transactions in general), and it is the run in
-// which the WAL frame counter is observed MOVING, without which "the doomed
+// which the commit counter is observed MOVING, without which "the doomed
 // transaction appended no frame" would be a statement about a dead instrument.
 //
 // The DOOMED half runs the same cap cycles and then one more RUN. That RUN must
@@ -953,7 +947,7 @@ func (r *boltStreamRunner) armInFlightCommitted(ctx context.Context) error {
 	defer func() { _ = c.Close() }()
 
 	arm := BoltStreamTxArm{Name: "cursors-under-cap"}
-	arm.FramesBefore, arm.BytesBefore = r.walCounters()
+	arm.CommitsBefore, arm.ClockBefore = r.commitCounters()
 
 	if resp, err := c.Begin(); err != nil {
 		return fmt.Errorf("sim: bolt-stream committed BEGIN: %w", err)
@@ -975,7 +969,7 @@ func (r *boltStreamRunner) armInFlightCommitted(ctx context.Context) error {
 		return fmt.Errorf("sim: bolt-stream committed COMMIT: %w", err)
 	}
 	arm.Committed = isSuccess(commit)
-	arm.FramesAfter, arm.BytesAfter = r.walCounters()
+	arm.CommitsAfter, arm.ClockAfter = r.commitCounters()
 	arm.CursorsAtRefusal = -1 // no refusal in this half
 	r.ev.TxArms = append(r.ev.TxArms, arm)
 	return nil
@@ -990,7 +984,7 @@ func (r *boltStreamRunner) armInFlightDoomed(ctx context.Context) error {
 	defer func() { _ = c.Close() }()
 
 	arm := BoltStreamTxArm{Name: "cursors-over-cap", CursorsAtRefusal: -1}
-	arm.FramesBefore, arm.BytesBefore = r.walCounters()
+	arm.CommitsBefore, arm.ClockBefore = r.commitCounters()
 
 	if resp, err := c.Begin(); err != nil {
 		return fmt.Errorf("sim: bolt-stream doomed BEGIN: %w", err)
@@ -1026,7 +1020,7 @@ func (r *boltStreamRunner) armInFlightDoomed(ctx context.Context) error {
 	arm.RefusalMessage = failureMessage(resp)
 	arm.CursorsAtRefusal = boltStreamParseOpen(arm.RefusalMessage)
 
-	arm.FramesAfter, arm.BytesAfter = r.walCounters()
+	arm.CommitsAfter, arm.ClockAfter = r.commitCounters()
 	r.ev.TxArms = append(r.ev.TxArms, arm)
 	return nil
 }
@@ -1050,10 +1044,10 @@ func (r *boltStreamRunner) txCycle(c *WireClient, label string, i int) (bool, er
 	return true, nil
 }
 
-// walCounters reads the live WAL transaction frame/byte counters
-// ([simTxnWALCounters]).
-func (r *boltStreamRunner) walCounters() (frames, bytes uint64) {
-	return simTxnWALCounters(r.st.WAL())
+// commitCounters reads the store's published-commit count and MVCC clock
+// ([simCommitCounters]).
+func (r *boltStreamRunner) commitCounters() (commits, readTS uint64) {
+	return simCommitCounters(r.st)
 }
 
 // censusLive counts each arm's label in the live engine, over the genuine wire.
@@ -1713,7 +1707,7 @@ func checkBoltStreamInFlight(e *BoltStreamEvidence) []Violation {
 
 // checkBoltStreamInFlightUnder adjudicates the transaction that stayed under the
 // cap: cursors accumulate across sequential RUNs, the COMMIT is acknowledged, and
-// every write is durable. It is also where the WAL counter is shown MOVING.
+// every write is durable. It is also where the commit counter is shown MOVING.
 func checkBoltStreamInFlightUnder(e *BoltStreamEvidence, a *BoltStreamTxArm) []Violation {
 	var v []Violation
 	if a.Cycles != boltStreamInFlightCap {
@@ -1726,11 +1720,11 @@ func checkBoltStreamInFlightUnder(e *BoltStreamEvidence, a *BoltStreamTxArm) []V
 		v = append(v, boltStreamViolation(ViolationOracleDeviation, "inflight-commit",
 			"the under-cap transaction's COMMIT was not acknowledged"))
 	}
-	if a.framesAppended() == 0 {
+	if a.commitsPublished() == 0 {
 		v = append(v, boltStreamViolation(ViolationACIDDurability, "inflight-admit-frames",
-			fmt.Sprintf("the committed transaction appended NO WAL frame (frames stuck at %d): the "+
+			fmt.Sprintf("the committed transaction published NO commit (commits stuck at %d): the "+
 				"commit was acknowledged without reaching the log, and the counter the over-cap arm "+
-				"reads is not a live instrument", a.FramesBefore)))
+				"reads is not a live instrument", a.CommitsBefore)))
 	}
 	if e.CommittedLive != boltStreamInFlightCap {
 		v = append(v, boltStreamViolation(ViolationACIDAtomicity, "inflight-committed-live",
@@ -1777,15 +1771,15 @@ func checkBoltStreamInFlightOver(e *BoltStreamEvidence, a *BoltStreamTxArm) []Vi
 				"cycle(s): two independent accountings of the same quantity disagree",
 				a.CursorsAtRefusal, a.Cycles)))
 	}
-	if n := a.framesAppended(); n != 0 {
+	if n := a.commitsPublished(); n != 0 {
 		v = append(v, boltStreamViolation(ViolationACIDDurability, "inflight-doomed-frames",
-			fmt.Sprintf("the doomed transaction appended %d WAL frame(s) (%d -> %d): a transaction "+
+			fmt.Sprintf("the doomed transaction published %d commit(s) (%d -> %d): a transaction "+
 				"reclaimed by the cap breach must reach the log with nothing",
-				n, a.FramesBefore, a.FramesAfter)))
+				n, a.CommitsBefore, a.CommitsAfter)))
 	}
-	if n := a.bytesAppended(); n != 0 {
+	if n := a.clockAdvance(); n != 0 {
 		v = append(v, boltStreamViolation(ViolationACIDDurability, "inflight-doomed-bytes",
-			fmt.Sprintf("the doomed transaction appended %d WAL byte(s)", n)))
+			fmt.Sprintf("the doomed transaction advanced the MVCC clock by %d", n)))
 	}
 	if e.DoomedLive != 0 {
 		v = append(v, boltStreamViolation(ViolationACIDAtomicity, "inflight-doomed-live",
@@ -1904,9 +1898,9 @@ func checkBoltStreamSemanticsNonVacuity(e *BoltStreamEvidence) []Violation {
 			"the discarded statement reported no write counter, so it had no EFFECT to confirm and "+
 				"\"DISCARD abandons delivery, not the statement\" is a claim about a read"))
 	}
-	if under := boltStreamTxArm(e, "cursors-under-cap"); under == nil || under.framesAppended() == 0 {
+	if under := boltStreamTxArm(e, "cursors-under-cap"); under == nil || under.commitsPublished() == 0 {
 		v = append(v, boltStreamViolation(ViolationVacuousRun, "nonvacuity-wal-instrument",
-			"no transaction was observed appending a WAL frame: the frame counter is not a live "+
+			"no transaction was observed publishing a commit: the commit counter is not a live "+
 				"instrument, so \"the doomed transaction appended none\" proves nothing"))
 	}
 	return v
@@ -2055,11 +2049,9 @@ func checkBoltStreamStallNonVacuity(e *BoltStreamEvidence) []Violation {
 // String renders the evidence for a report.
 //
 // It carries no session id, no connection id, no address and no timing, and it
-// renders no WAL BYTE total that could be non-zero: byte totals embed a created
-// node's "__cx_"+hex(n) internal key, whose width depends on a process-global
-// counter, so a rendering containing one is not byte-identical across two runs of
-// the same seed. Frame COUNTS are seed-pure and are rendered. Every map is walked
-// in sorted key order for the same reason.
+// renders the commit and clock deltas, which are seed-pure. Every map is walked
+// in sorted key order, so the rendering is byte-identical across two runs of the
+// same seed.
 //
 // The receiver is a pointer because a BoltStreamEvidence is far past the size at
 // which gocritic flags a value copy, and the renderer is called on every failing
@@ -2096,10 +2088,10 @@ func (e *BoltStreamEvidence) String() string {
 	}
 	for i := range e.TxArms {
 		a := &e.TxArms[i]
-		fmt.Fprintf(&b, "\n  inflight %-18s cycles=%d open=%s committed=%v frames+%d",
-			a.Name, a.Cycles, boltStreamRenderOpen(a.CursorsAtRefusal), a.Committed, a.framesAppended())
+		fmt.Fprintf(&b, "\n  inflight %-18s cycles=%d open=%s committed=%v commits+%d",
+			a.Name, a.Cycles, boltStreamRenderOpen(a.CursorsAtRefusal), a.Committed, a.commitsPublished())
 		if a.RefusalCode != "" {
-			fmt.Fprintf(&b, " refused=%q bytes+%d", a.RefusalCode, a.bytesAppended())
+			fmt.Fprintf(&b, " refused=%q bytes+%d", a.RefusalCode, a.clockAdvance())
 		}
 	}
 	fmt.Fprintf(&b, "\n  census: committed live=%d recovered=%d | doomed live=%d recovered=%d | discarded live=%d recovered=%d",

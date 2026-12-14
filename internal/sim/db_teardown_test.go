@@ -1,17 +1,16 @@
 package sim
 
 // db_teardown_test.go — the wiring and the falsifiability proofs for the
-// composed-teardown variant oracles (rmp #2475).
+// paged store's teardown variant oracles (rmp #2475, re-targeted by sprint 382
+// task 3476).
 //
 // None of these tests calls t.Parallel: [RunDBTeardown] installs the GLOBAL
-// metrics sink (as the group-commit oracle does), so they must not run beside
-// other metrics-emitting work.
+// metrics sink, so they must not run beside other metrics-emitting work.
 //
-// Every gate here is proved falsifiable as well as satisfied. Two of the proofs
-// drive the real defect rather than a doctored value: the seam that withholds the
-// checkpointer from the DB reproduces the goroutine leak the composed teardown
-// exists to prevent, and the armed fsync fault produces the failing teardown
-// whose published error the identity clause is there to pin.
+// Every gate here is proved falsifiable as well as satisfied: the armed fsync
+// fault produces the failing teardown whose published error the identity
+// clause pins, and the verdict and non-vacuity clauses are each fired on
+// doctored evidence.
 
 import (
 	"context"
@@ -42,16 +41,13 @@ func runDBTeardownArm(t *testing.T, cfg DBTeardownConfig) *DBTeardownEvidence {
 }
 
 // TestDBTeardown_CancelledContextStillJoinsAndCloses is the cancelled-context
-// arm. store/db.go documents that ctx bounds ONLY the optional final checkpoint:
-// the checkpoint goroutine must still be joined, the WAL must still be closed
-// durably, and every commit acknowledged before the close must still be
-// recoverable. A cancellation that skipped steps 2 and 3 would reintroduce the
-// goroutine and file-handle leak the type exists to prevent.
+// arm. The paged store's Close documents that ctx bounds its waits: with no
+// transaction open, a cancelled context must still stop every goroutine and
+// close the store, its only admissible error is the cancellation, and every
+// commit acknowledged before the close must still be recoverable.
 //
-// What the cancellation does to step 1 is LOGGED, not asserted: TriggerCtx
-// submits into a select in which both the buffered submit and ctx.Done() are
-// ready, so whether the final fold happens is Go's uniform choice and pinning
-// either outcome would be flaky (see db_teardown.go).
+// Whether the final checkpoint completes under the cancelled context is
+// LOGGED, not asserted (FinalCheckpointFolded).
 func TestDBTeardown_CancelledContextStillJoinsAndCloses(t *testing.T) {
 	defer goleak.VerifyNone(t)
 
@@ -60,10 +56,9 @@ func TestDBTeardown_CancelledContextStillJoinsAndCloses(t *testing.T) {
 		Arm:               ArmDBTeardownCancelledCtx,
 		Closers:           1,
 		CancelBeforeClose: true,
-		FinalCheckpoint:   true,
 	})
-	t.Logf("witness: the cancelled final checkpoint folded=%t (checkpoints %d -> %d, TriggerCtx errors=%d)",
-		ev.FinalCheckpointFolded(), ev.CheckpointsBefore, ev.CheckpointsAfter, ev.TriggerCtxErrors)
+	t.Logf("witness: the final checkpoint under a cancelled context folded=%t (checkpoints %d -> %d)",
+		ev.FinalCheckpointFolded(), ev.CheckpointsBefore, ev.CheckpointsAfter)
 
 	for _, viol := range checkDBTeardown(ev) {
 		t.Errorf("%s", viol)
@@ -71,10 +66,8 @@ func TestDBTeardown_CancelledContextStillJoinsAndCloses(t *testing.T) {
 }
 
 // TestDBTeardown_ConcurrentClosersObserveOneResult is the clean concurrent arm:
-// 16 goroutines mixing Close and CloseCtx, plus the two serial follow-ups that
-// pin the "Close after CloseCtx" and "CloseCtx after Close" orderings. The
-// teardown body must run once, every caller must observe the same value, and no
-// caller may be handed a spurious wal.ErrWriterClosed.
+// 16 goroutines mixing the io.Closer and the context-taking Close, plus the two
+// serial follow-ups. Every caller must observe the same value.
 func TestDBTeardown_ConcurrentClosersObserveOneResult(t *testing.T) {
 	defer goleak.VerifyNone(t)
 
@@ -92,14 +85,10 @@ func TestDBTeardown_ConcurrentClosersObserveOneResult(t *testing.T) {
 }
 
 // TestDBTeardown_ConcurrentClosersShareTheFailedResult is the arm that makes the
-// identity clause discriminating. A one-shot fsync fault on the WAL close's own
-// fsync gives the teardown a NON-NIL result, and the quiesce callback allocates
-// its wrapper freshly per invocation — so a body that ran per caller would hand
-// out N distinct values (and a second wal.Close would additionally return
-// wal.ErrWriterClosed). Every caller must observe the one published value.
-//
-// The durability half matters at least as much: the close FAILED, and every
-// commit acknowledged before it must still be recoverable.
+// identity clause discriminating: a one-shot fsync fault inside the close gives
+// the teardown a NON-NIL result, and every caller must observe the one
+// published value. The durability half matters at least as much: the close
+// FAILED, and every commit acknowledged before it must still be recoverable.
 func TestDBTeardown_ConcurrentClosersShareTheFailedResult(t *testing.T) {
 	defer goleak.VerifyNone(t)
 
@@ -113,7 +102,7 @@ func TestDBTeardown_ConcurrentClosersShareTheFailedResult(t *testing.T) {
 		t.Fatal("the faulted teardown published nil: this arm cannot show error-value publication")
 	}
 	if ev.DistinctCloseErrs != 1 {
-		t.Errorf("%d distinct error values across %d callers; the sync.Once must publish exactly one",
+		t.Errorf("%d distinct error values across %d callers; the close must publish exactly one",
 			ev.DistinctCloseErrs, ev.Closers+ev.SerialClosers)
 	}
 	for _, viol := range checkDBTeardown(ev) {
@@ -123,9 +112,9 @@ func TestDBTeardown_ConcurrentClosersShareTheFailedResult(t *testing.T) {
 
 // TestDBTeardown_CloseWaitsForACommitInsideItsFsync is the boundary arm: the
 // closers run while one commit is parked INSIDE its WAL fsync (a SimDisk sync
-// gate), which is the point at which a non-quiescing close would flush and close
-// the file under the committer. The closers must block until it finishes, the
-// commit must be acknowledged rather than failed, and it must be recoverable.
+// gate). The paged store's Close waits for every transaction to end, so the
+// closers must block until it finishes, the commit must be acknowledged rather
+// than failed, and it must be recoverable.
 func TestDBTeardown_CloseWaitsForACommitInsideItsFsync(t *testing.T) {
 	defer goleak.VerifyNone(t)
 
@@ -143,59 +132,6 @@ func TestDBTeardown_CloseWaitsForACommitInsideItsFsync(t *testing.T) {
 	}
 }
 
-// TestDBTeardown_UnjoinedCheckpointLoopIsCaught is the SENSITIVITY proof for the
-// join clause, and it drives the real defect: the DB is built WITHOUT the
-// checkpointer, which is exactly the hand-wired teardown store.DB exists to
-// replace. The loop then survives the close and reaches a CLOSED WAL, and the
-// clause must fire.
-//
-// It doubles as the standing proof that goleak actually covers this path. The
-// probe runs at the instant the teardown claims the goroutine is joined and
-// requires goleak to SEE the checkpoint loop — so a future change that stopped
-// the loop by accident, or a goleak configuration that stopped watching it, fails
-// here loudly instead of leaving the join clause guarding nothing. The run stops
-// the loop itself afterwards, which is why the deferred VerifyNone still passes.
-func TestDBTeardown_UnjoinedCheckpointLoopIsCaught(t *testing.T) {
-	defer goleak.VerifyNone(t)
-
-	var probeErr error
-	ev, err := RunDBTeardown(context.Background(), DBTeardownConfig{
-		Seed:                    0x2475_5EA3_C0,
-		Arm:                     ArmDBTeardownConcurrentClosers,
-		Closers:                 dbTeardownMinClosers,
-		SkipCheckpointerHandoff: true,
-		Probe:                   func() { probeErr = goleak.Find() },
-	})
-	if err != nil {
-		t.Fatalf("RunDBTeardown(seam): %v", err)
-	}
-	t.Log(ev.String())
-
-	if probeErr == nil {
-		t.Error("goleak found nothing running after a teardown that joined no checkpoint goroutine: " +
-			"the leak this clause guards against is invisible to the package's leak detector")
-	} else if !strings.Contains(probeErr.Error(), "checkpoint") {
-		t.Errorf("goleak did not report the checkpoint loop, so it is not what the join clause is watching:\n%v", probeErr)
-	}
-
-	if ev.LoopStoppedAfterClose {
-		t.Fatal("the checkpoint loop was reported joined although the DB was never given it: the join probe cannot fail")
-	}
-	v := checkDBTeardown(&ev)
-	if len(v) == 0 {
-		t.Fatal("a teardown that joined no checkpoint goroutine passed: the join clause cannot fail and proves nothing")
-	}
-	found := false
-	for _, viol := range v {
-		if strings.Contains(viol.Message, "still alive after the teardown") {
-			found = true
-		}
-	}
-	if !found {
-		t.Errorf("no violation names the unjoined checkpoint loop:\n%v", v)
-	}
-}
-
 // healthyDBTeardownEvidence is the shape of a clean concurrent run, taken from
 // the arm's own contract, so each sensitivity case below perturbs exactly one
 // fact.
@@ -204,20 +140,15 @@ func healthyDBTeardownEvidence() DBTeardownEvidence {
 		Arm:                    ArmDBTeardownConcurrentClosers,
 		Closers:                dbTeardownClosers,
 		SerialClosers:          2,
-		CloseCalls:             dbTeardownClosers + 2,
-		TeardownBodyRuns:       1,
 		DistinctCloseErrs:      1,
 		CloseErrNil:            true,
 		AckedCommits:           dbTeardownCommits + dbTeardownWALCommits,
 		AckedAfterCheckpoint:   dbTeardownWALCommits,
 		AckedKeys:              []string{"acked-0000"},
-		WALBytes:               1024,
-		RecoveredWALOps:        2 * dbTeardownWALCommits,
-		SnapshotPublished:      true,
+		CheckpointFound:        true,
 		LoopAliveBeforeClose:   true,
 		LoopStoppedAfterClose:  true,
 		PostCloseCommitRefused: true,
-		CheckpointerOwned:      true,
 		ReopenClean:            true,
 	}
 }
@@ -238,18 +169,6 @@ func TestDBTeardown_ClausesFire(t *testing.T) {
 		want   string
 	}{
 		{
-			name:   "the teardown body ran twice",
-			mutate: func(e *DBTeardownEvidence) { e.TeardownBodyRuns = 2 },
-			kind:   ViolationOracleDeviation,
-			want:   "must run it exactly once",
-		},
-		{
-			name:   "the DB counted two errors for one teardown",
-			mutate: func(e *DBTeardownEvidence) { e.CloseErrorMetric = 2 },
-			kind:   ViolationOracleDeviation,
-			want:   "own error counter",
-		},
-		{
 			name: "the callers observed different error values",
 			mutate: func(e *DBTeardownEvidence) {
 				e.DistinctCloseErrs = 2
@@ -261,48 +180,26 @@ func TestDBTeardown_ClausesFire(t *testing.T) {
 			want: "distinct error VALUES",
 		},
 		{
-			name: "a caller was handed ErrWriterClosed",
-			mutate: func(e *DBTeardownEvidence) {
-				e.WriterClosedClosers = 1
-				e.DistinctCloseErrs = 2
-				e.CloseErrNil = false
-				e.FaultArmed = true
-				e.CloseErrIsSimFault = true
-			},
-			kind: ViolationOracleDeviation,
-			want: "second WAL close",
-		},
-		{
-			name:   "the checkpoint goroutine was not joined",
+			name:   "the checkpoint loop was not stopped",
 			mutate: func(e *DBTeardownEvidence) { e.LoopStoppedAfterClose = false },
 			kind:   ViolationOracleDeviation,
-			want:   "still alive after the teardown",
+			want:   "answered after the teardown returned",
 		},
 		{
-			name:   "the WAL was left open",
+			name:   "the store was left open",
 			mutate: func(e *DBTeardownEvidence) { e.PostCloseCommitRefused = false },
 			kind:   ViolationACIDDurability,
-			want:   "did not close the WAL",
+			want:   "did not close the store",
 		},
 		{
-			name: "the cancellation became the close's error",
+			name: "a cancelled close failed for another reason",
 			mutate: func(e *DBTeardownEvidence) {
 				e.CtxCancelled = true
-				e.CloseErrIsCtx = true
 				e.CloseErrNil = false
-				e.CloseErr = "context canceled"
+				e.CloseErr = "some other failure"
 			},
 			kind: ViolationOracleDeviation,
-			want: "bounds ONLY the final checkpoint",
-		},
-		{
-			name: "the cancellation was counted as a checkpoint failure",
-			mutate: func(e *DBTeardownEvidence) {
-				e.CtxCancelled = true
-				e.FinalCheckpointErrorMetric = 1
-			},
-			kind: ViolationOracleDeviation,
-			want: "counted as a genuine failure",
+			want: "fault-free teardown returned",
 		},
 		{
 			name: "a fault-free teardown failed",
@@ -339,7 +236,7 @@ func TestDBTeardown_ClausesFire(t *testing.T) {
 				e.InFlightGated = true
 				e.GateFired = true
 				e.CloseBlockedOnInFlight = true
-				e.InFlightCommitErr = "wal: writer is closed"
+				e.InFlightCommitErr = "paged: store is closed"
 			},
 			kind: ViolationACIDDurability,
 			want: "must let it finish",
@@ -404,22 +301,17 @@ func TestDBTeardownNonVacuity_ClausesFire(t *testing.T) {
 	}
 
 	// Vacuous in every general respect at once, yet a perfectly clean teardown:
-	// nothing acknowledged, nothing durable, nothing replayed from the WAL, no
-	// loop to join, and fewer calls than the arm claims.
+	// nothing acknowledged and no loop to stop.
 	vacuous := healthyDBTeardownEvidence()
 	vacuous.AckedCommits = 0
 	vacuous.AckedAfterCheckpoint = 0
 	vacuous.AckedKeys = nil
-	vacuous.WALBytes = 0
-	vacuous.RecoveredWALOps = 0
-	vacuous.SnapshotPublished = false
 	vacuous.LoopAliveBeforeClose = false
-	vacuous.CloseCalls = 1
 	v := checkDBTeardownNonVacuity(&vacuous)
-	if len(v) != 5 {
-		t.Fatalf("non-vacuity reported %d violation(s); want 5 (acked, post-checkpoint acked, nothing replayed or folded, live loop, call count):\n%v", len(v), v)
+	if len(v) != 3 {
+		t.Fatalf("non-vacuity reported %d violation(s); want 3 (acked, post-checkpoint acked, live loop):\n%v", len(v), v)
 	}
-	for _, want := range []string{"empty set", "already in the snapshot", "unaccounted for", "no goroutine to join", "Close call"} {
+	for _, want := range []string{"empty set", "already flushed", "no goroutine to stop"} {
 		found := false
 		for _, viol := range v {
 			if strings.Contains(viol.Message, want) {
@@ -451,7 +343,6 @@ func TestDBTeardownNonVacuity_ClausesFire(t *testing.T) {
 	// The arm-specific floors.
 	thin := healthyDBTeardownEvidence()
 	thin.Closers = 2
-	thin.CloseCalls = 4
 	if nv := checkDBTeardownNonVacuity(&thin); !violationsMention(nv, "concurrent closer") {
 		t.Errorf("a 2-closer concurrent arm passed the concurrency floor:\n%v", nv)
 	}
@@ -475,8 +366,8 @@ func TestDBTeardownNonVacuity_ClausesFire(t *testing.T) {
 // VALUES, and only the value comparison can tell one publication from N
 // re-derivations.
 func TestDBTeardown_IdentityIsNotClassEquality(t *testing.T) {
-	a := fmt.Errorf("sim: db-teardown WAL close: %w", ErrSimFault)
-	b := fmt.Errorf("sim: db-teardown WAL close: %w", ErrSimFault)
+	a := fmt.Errorf("sim: db-teardown close: %w", ErrSimFault)
+	b := fmt.Errorf("sim: db-teardown close: %w", ErrSimFault)
 	if a.Error() != b.Error() {
 		t.Fatalf("the two probes do not render identically (%q vs %q), so this test does not pin what it claims", a, b)
 	}

@@ -58,7 +58,7 @@ package sim
 //     COMMIT can follow it. That is the clause rmp #2482 carries over from the
 //     #2481 security review: a de-authorisation that left the transaction OPEN
 //     with its quota slot held and its registry entry live would satisfy the
-//     auth scenario's WAL-frame and ghost-node oracles, because it would write
+//     auth scenario's commit and ghost-node oracles, because it would write
 //     nothing either. Only the registry and the quota can tell the two apart.
 
 import (
@@ -127,7 +127,7 @@ const (
 	// refused LOGOFF rolls back. It must be absent live and after recovery.
 	txQuotaGhostLabel = "TxQuotaGhost"
 	// txQuotaHonestLabel is carried by the autocommit writes bracketing the run,
-	// which prove the WAL frame counter and the engine are live instruments.
+	// which prove the commit counter and the engine are live instruments.
 	txQuotaHonestLabel = "TxQuotaHonest"
 )
 
@@ -265,9 +265,8 @@ type BoltTxQuotaBegin struct {
 // verdict. The checkers are pure functions of it.
 //
 // Every field is seed-pure except Nows (it counts how often the HARNESS polled
-// the registry) and the honest windows' byte deltas (the frame payload embeds a
-// node key from a process-global counter). Neither is rendered as a number by
-// [BoltTxQuotaEvidence.String].
+// the registry). It and the honest windows' clock deltas are rendered as
+// presence, not as numbers, by [BoltTxQuotaEvidence.String].
 type BoltTxQuotaEvidence struct {
 	// Arm names the arm; Seed is the seed it was built from.
 	Arm  string
@@ -1027,14 +1026,14 @@ func wireClosedByPeer(err error) bool {
 }
 
 // honestWindow drives one autocommit write on the honest connection, bracketed by
-// the WAL counters. It is AUTOCOMMIT so it neither registers a transaction, nor
+// the commit counters. It is AUTOCOMMIT so it neither registers a transaction, nor
 // arms a timer, nor consumes one of the honest connection's own quota slots.
 func (r *boltTxQuotaRunner) honestWindow(name string) error {
 	open := len(r.srv.Server().Transactions())
 	w := BoltTxWriteWindow{Name: name, Node: "honest-" + name, OpenTx: open}
-	w.FramesBefore, w.BytesBefore = r.walCounters()
+	w.CommitsBefore, w.ClockBefore = r.commitCounters()
 	err := r.runAutocommit(fmt.Sprintf("CREATE (:%s {name: %q})", txQuotaHonestLabel, w.Node))
-	w.FramesAfter, w.BytesAfter = r.walCounters()
+	w.CommitsAfter, w.ClockAfter = r.commitCounters()
 	if err != nil {
 		if !isWireRefusal(err) {
 			return fmt.Errorf("sim: bolt-tx-quota honest window %q: %w", name, err)
@@ -1058,10 +1057,10 @@ func (r *boltTxQuotaRunner) runAutocommit(query string) error {
 	return clearTxReadDeadline(r.honest)
 }
 
-// walCounters reads the live WAL transaction frame/byte counters
-// ([simTxnWALCounters]).
-func (r *boltTxQuotaRunner) walCounters() (frames, bytes uint64) {
-	return simTxnWALCounters(r.st.WAL())
+// commitCounters reads the store's published-commit count and MVCC clock
+// ([simCommitCounters]).
+func (r *boltTxQuotaRunner) commitCounters() (commits, readTS uint64) {
+	return simCommitCounters(r.st)
 }
 
 // -----------------------------------------------------------------------------
@@ -1322,7 +1321,7 @@ func checkBoltTxQuotaReclamation(e *BoltTxQuotaEvidence) []Violation {
 		v = append(v, Violation{
 			Kind: ViolationOracleDeviation, Op: txOp(e.Arm, "logoff-reclaim"),
 			Message: "the logged-off session's transaction was still listed after its LOGOFF was refused: the " +
-				"refusal did not RECLAIM the transaction, only declined the message. The WAL-frame and ghost-node " +
+				"refusal did not RECLAIM the transaction, only declined the message. The commit and ghost-node " +
 				"oracles cannot see this — a refusal that skipped enterFailed writes nothing either — so the registry " +
 				"and the quota are the only instruments that can",
 		})
@@ -1473,10 +1472,10 @@ func checkBoltTxQuotaNonVacuity(e *BoltTxQuotaEvidence) []Violation {
 	}
 	var appended uint64
 	for i := range e.Windows {
-		appended += e.Windows[i].framesAppended()
+		appended += e.Windows[i].commitsPublished()
 	}
 	if appended == 0 {
-		shortfall("nonvacuity-wal", "no honest window appended a WAL frame: the frame counter is not a live instrument "+
+		shortfall("nonvacuity-wal", "no honest window published a commit: the commit counter is not a live instrument "+
 			"here, so \"the staged write never reached the log\" proves nothing")
 	}
 	if e.HonestLive == 0 {
@@ -1529,8 +1528,8 @@ func (e *BoltTxQuotaEvidence) String() string {
 	b.WriteString("\n  honest windows:")
 	for i := range e.Windows {
 		w := &e.Windows[i]
-		fmt.Fprintf(&b, "\n    %-12s openTx=%d committed=%t frames+%d bytes-moved=%t",
-			w.Name, w.OpenTx, w.Committed, w.framesAppended(), w.bytesAppended() > 0)
+		fmt.Fprintf(&b, "\n    %-12s openTx=%d committed=%t commits+%d clock-moved=%t",
+			w.Name, w.OpenTx, w.Committed, w.commitsPublished(), w.clockAdvance() > 0)
 	}
 	fmt.Fprintf(&b, "\n  census: ghosts=%d honest=%d | after recovery: ghosts=%d honest=%d",
 		e.GhostsLive, e.HonestLive, e.GhostsRecovered, e.HonestRecovered)

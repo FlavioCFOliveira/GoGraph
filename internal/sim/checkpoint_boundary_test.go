@@ -13,93 +13,73 @@ import (
 // the boundary oracle's own sensitivity
 // ─────────────────────────────────────────────────────────────────────────────
 
-// cleanSnapshotBoundary is the evidence of a crossing that really proves
-// snapshot-sourced recovery: a published manifest, a WAL that held bytes and
-// was emptied, and a replay that contributed nothing.
-func cleanSnapshotBoundary() snapshotBoundary {
-	return snapshotBoundary{
-		label:             "probe",
-		walBefore:         4096,
-		walAfter:          0,
-		walOpsReplayed:    0,
-		snapshotPublished: true,
-		crossed:           true,
-	}
+// cleanCheckpointBoundary is the evidence of a crossing that really proves
+// checkpoint-sourced recovery: a recovery that found the checkpoint and redid
+// no committed transaction (background maintenance blocks may still apply).
+func cleanCheckpointBoundary() checkpointBoundary {
+	return checkpointBoundary{label: "probe", crossed: true, recovered: true, checkpointFound: true, records: 12, applied: 10, images: 2}
 }
 
-// TestSnapshotSourcedRecovery_OracleDiscriminates proves the boundary oracle can
-// FAIL. Every clause of [checkSnapshotSourcedRecovery] describes a way a
-// crossing could complete while proving nothing, so each is perturbed
-// independently and must fire; the unperturbed control must stay silent, or the
-// four failures above would only show the oracle rejects everything.
-func TestSnapshotSourcedRecovery_OracleDiscriminates(t *testing.T) {
-	if v := checkSnapshotSourcedRecovery(1, cleanSnapshotBoundary()); len(v) > 0 {
-		t.Fatalf("the control (WAL 4096 -> 0, 0 ops replayed, manifest published) fired: %v", v)
+// TestCheckpointSourcedRecovery_OracleDiscriminates proves the boundary oracle
+// can FAIL: every clause of [checkCheckpointSourcedRecovery] is perturbed
+// independently and must fire; the unperturbed control must stay silent.
+func TestCheckpointSourcedRecovery_OracleDiscriminates(t *testing.T) {
+	if v := checkCheckpointSourcedRecovery(1, cleanCheckpointBoundary()); len(v) > 0 {
+		t.Fatalf("the control (checkpoint found, no commit redone) fired: %v", v)
 	}
 	for _, tc := range []struct {
-		perturb func(*snapshotBoundary)
+		perturb func(*checkpointBoundary)
 		name    string
 	}{
-		{name: "never crossed", perturb: func(b *snapshotBoundary) { b.crossed = false }},
-		{name: "no manifest published", perturb: func(b *snapshotBoundary) { b.snapshotPublished = false }},
-		{name: "WAL already empty before the checkpoint", perturb: func(b *snapshotBoundary) { b.walBefore = 0 }},
-		{name: "checkpoint refused to truncate", perturb: func(b *snapshotBoundary) { b.walAfter = 4096 }},
-		{name: "recovery replayed WAL ops", perturb: func(b *snapshotBoundary) { b.walOpsReplayed = 7 }},
+		{name: "never crossed", perturb: func(b *checkpointBoundary) { b.crossed = false }},
+		{name: "no recovery ran", perturb: func(b *checkpointBoundary) { b.recovered = false }},
+		{name: "no checkpoint record found", perturb: func(b *checkpointBoundary) { b.checkpointFound = false }},
+		{name: "redo redid a committed transaction", perturb: func(b *checkpointBoundary) { b.commits = 1 }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			b := cleanSnapshotBoundary()
+			b := cleanCheckpointBoundary()
 			tc.perturb(&b)
-			if v := checkSnapshotSourcedRecovery(1, b); len(v) == 0 {
+			if v := checkCheckpointSourcedRecovery(1, b); len(v) == 0 {
 				t.Fatalf("the oracle accepted a crossing that proves nothing: %s", b.summary())
 			}
 		})
 	}
 }
 
-// TestCrossSnapshotBoundary_RefusesAWALOnlyStore proves the crossing fails LOUDLY
-// rather than silently degrading when the simulator has no full-stack store: a
-// WAL-only store has no snapshot directory, so nothing it recovered could have
-// come from a snapshot. This is the misconfiguration guard for the trap rmp
-// #2464 found — recovery aimed at the wrong durable layout.
-func TestCrossSnapshotBoundary_RefusesAWALOnlyStore(t *testing.T) {
-	// Crashes enabled but checkpointing disabled: a durable store opens, and it
-	// is WAL-only (no checkpoint dir).
-	sm, err := New(Config{
-		Seed: 11, MaxTicks: 1, Workload: edgePropertiesWorkload(NewSeed(11)),
-		Crash: CrashConfig{Enabled: true, CrashProb: 0},
-	})
+// TestCrossCheckpointBoundary_RefusesWithoutAStore proves the crossing fails
+// LOUDLY when the simulator has no durable store: an in-memory run has no
+// checkpoint to cross.
+func TestCrossCheckpointBoundary_RefusesWithoutAStore(t *testing.T) {
+	sm, err := New(Config{Seed: 11, MaxTicks: 1, Workload: edgePropertiesWorkload(NewSeed(11))})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
 	t.Cleanup(func() { _ = sm.Close() })
-	if sm.store == nil {
-		t.Fatal("no durable store opened: the fixture cannot test what it claims")
+	if sm.store != nil {
+		t.Fatal("a durable store opened: the fixture cannot test what it claims")
 	}
-	if got := sm.store.Config().dir; got != "" {
-		t.Fatalf("store dir = %q, want empty (a WAL-only store): the fixture is not WAL-only", got)
-	}
-	err = sm.crossSnapshotBoundary("probe")
+	err = sm.crossCheckpointBoundary("probe")
 	if err == nil {
-		t.Fatal("crossing a WAL-only store succeeded: a run could claim snapshot-sourced recovery with no snapshot")
+		t.Fatal("crossing without a durable store succeeded: a run could claim checkpoint-sourced recovery with no store")
 	}
-	if !strings.Contains(err.Error(), "WAL-only") {
+	if !strings.Contains(err.Error(), "no durable store") {
 		t.Fatalf("error does not name the cause: %v", err)
 	}
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// type-coverage: the typed matrix through the snapshot codec
+// type-coverage: the typed matrix through the checkpoint boundary
 // ─────────────────────────────────────────────────────────────────────────────
 
-// assertTypeCoverageSnapshotSourcedRecoveryMeasured is the evidence check for the
+// assertTypeCoverageCheckpointSourcedRecoveryMeasured is the evidence check for the
 // type-coverage half of rmp #2468. It runs the scenario and asserts on the
 // MEASURED durable image rather than on the run merely passing: the terminal
-// checkpoint must have emptied a non-empty WAL, and the recovery that followed
-// the crash must have replayed ZERO ops — so the full typed matrix the run then
+// checkpoint must have been taken, and the recovery that followed
+// the crash must have redone no committed transaction — so the full typed matrix the run then
 // re-verified (string, integer, float, boolean, list, the plain-ISO control, the
 // six temporals and the absent key, each on its expr KIND) can only have come
-// out of the snapshot codec.
-func assertTypeCoverageSnapshotSourcedRecoveryMeasured(t *testing.T, sm *Simulator, report *SimReport) {
+// out of the data files.
+func assertTypeCoverageCheckpointSourcedRecoveryMeasured(t *testing.T, sm *Simulator, report *SimReport) {
 	t.Helper()
 	if report != nil {
 		t.Fatalf("type-coverage reported a violation:\n%s", report)
@@ -107,7 +87,7 @@ func assertTypeCoverageSnapshotSourcedRecoveryMeasured(t *testing.T, sm *Simulat
 	t.Logf("type-coverage terminal boundary: %s", sm.boundary.summary())
 	t.Logf("type-coverage run: checkpoints=%d crashes=%d replayedWALOps(total)=%d typedNodes=%d",
 		sm.CheckpointCount(), sm.CrashCount(), sm.ReplayedOps(), len(sm.oracle.TypedIDs()))
-	assertSnapshotSourced(t, sm, "type-coverage")
+	assertCheckpointSourced(t, sm, "type-coverage")
 
 	// In-loop checkpointing must have fired on its own: the forced crossing adds
 	// exactly one, so a count of 1 would mean the loop never called
@@ -121,7 +101,7 @@ func assertTypeCoverageSnapshotSourcedRecoveryMeasured(t *testing.T, sm *Simulat
 	}
 
 	// Sensitivity: the post-boundary parity check must be able to FAIL on the
-	// snapshot-recovered graph. Perturb the MODEL (the engine holds the real
+	// checkpoint-recovered graph. Perturb the MODEL (the engine holds the real
 	// values) and the typed battery must fire.
 	ids := sm.oracle.TypedIDs()
 	props, ok := sm.oracle.TypedNode(ids[0])
@@ -132,8 +112,8 @@ func assertTypeCoverageSnapshotSourcedRecoveryMeasured(t *testing.T, sm *Simulat
 	props["s"] = "perturbed-by-the-test"
 	defer func() { props["s"] = origS }()
 	if v := checkTypedAll(1, sm.oracle, sm.engine); len(v) == 0 {
-		t.Fatal("the typed battery accepted a perturbed model on the SNAPSHOT-recovered graph:" +
-			" a value the snapshot codec dropped or corrupted would pass unnoticed")
+		t.Fatal("the typed battery accepted a perturbed model on the CHECKPOINT-recovered graph:" +
+			" a value the data files dropped or corrupted would pass unnoticed")
 	}
 }
 
@@ -147,7 +127,7 @@ func TestTypeCoverage_CheckpointGateWired(t *testing.T) {
 	sc := typeCoverageScenario()
 	cfg := sc.DeterministicConfig(sc.DefaultSeed)
 	cfg.MaxTicks = 120
-	cfg.Checkpoint = CheckpointConfig{} // disabled: no snapshot can be published
+	cfg.Checkpoint = CheckpointConfig{} // disabled: no checkpoint runs
 
 	sm, report, err := runTypeCoverageWith(context.Background(), cfg)
 	if sm != nil {
@@ -165,22 +145,20 @@ func TestTypeCoverage_CheckpointGateWired(t *testing.T) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// edge-properties: per-instance maps through the snapshot codec
+// edge-properties: per-instance maps through the checkpoint boundary
 // ─────────────────────────────────────────────────────────────────────────────
 
-// TestEdgeProperties_SnapshotSourcedRecoveryMeasured is the evidence test for the
+// TestEdgeProperties_CheckpointSourcedRecoveryMeasured is the evidence test for the
 // edge-properties half of rmp #2468: the per-instance property maps of parallel
-// KNOWS twins must survive a recovery the WAL contributed nothing to, so they
-// come out of the snapshot's per-handle component (edgehandles.bin) rather than
-// out of the per-pair union labels.bin/properties.bin collapse parallel edges
-// onto.
-func TestEdgeProperties_SnapshotSourcedRecoveryMeasured(t *testing.T) {
+// KNOWS twins must survive a recovery redo contributed nothing to, so they come
+// out of the relationship records in the data files, one per instance.
+func TestEdgeProperties_CheckpointSourcedRecoveryMeasured(t *testing.T) {
 	sc := edgePropertiesScenario()
 	cfg := sc.DeterministicConfig(sc.DefaultSeed)
 	// Record every SCHEDULED crash so the in-loop half of the coverage can be
 	// asserted too: a crash after the first checkpoint recovers through
-	// recovery.OpenFS (snapshot + WAL tail), which is a different path from both
-	// the WAL-only replay before it and the pure-snapshot terminal crossing.
+	// checkpoint + redo, a different path from both the redo-only recovery
+	// before it and the pure-checkpoint terminal crossing.
 	// The hook takes no draws, so the run stays bit-reproducible.
 	var crashTicks []int64
 	cfg.OnCrash = func(tick int64, _ int) { crashTicks = append(crashTicks, tick) }
@@ -201,11 +179,11 @@ func TestEdgeProperties_SnapshotSourcedRecoveryMeasured(t *testing.T) {
 		sm.CheckpointCount(), sm.CrashCount(), sm.ReplayedOps(), len(insts), countParallelPairs(insts))
 	t.Logf("edge-properties scheduled crash ticks=%v (first checkpoint at tick %d)",
 		crashTicks, edgePropertiesCheckpointEvery)
-	assertSnapshotSourced(t, sm, "edge-properties")
+	assertCheckpointSourced(t, sm, "edge-properties")
 
 	// The in-loop half: at least one scheduled crash must land AFTER the first
-	// checkpoint, so the run also exercises the snapshot + WAL-tail recovery
-	// (recovery.OpenFS) and not only the WAL-only replay that preceded #2468.
+	// checkpoint, so the run also exercises the checkpoint + redo recovery and
+	// not only the redo-only recovery before it.
 	postCheckpointCrashes := 0
 	for _, tk := range crashTicks {
 		if tk > edgePropertiesCheckpointEvery {
@@ -214,7 +192,7 @@ func TestEdgeProperties_SnapshotSourcedRecoveryMeasured(t *testing.T) {
 	}
 	if postCheckpointCrashes == 0 {
 		t.Fatalf("no scheduled crash landed after the first checkpoint (crash ticks %v):"+
-			" every in-loop recovery was a WAL-only replay", crashTicks)
+			" every in-loop recovery was a redo-only recovery", crashTicks)
 	}
 
 	if sm.CheckpointCount() < 2 {
@@ -225,16 +203,16 @@ func TestEdgeProperties_SnapshotSourcedRecoveryMeasured(t *testing.T) {
 	// Non-vacuity of the property under test: a parallel pair must have SURVIVED
 	// to the boundary, or the per-handle bag was never the thing being recovered.
 	if got := countParallelPairs(insts); got == 0 {
-		t.Fatal("no parallel-edge pair survived to the snapshot boundary:" +
+		t.Fatal("no parallel-edge pair survived to the checkpoint boundary:" +
 			" the by-handle bag versus per-pair aggregate distinction was never exercised")
 	}
 
-	// Sensitivity on the SNAPSHOT-recovered graph: perturb one instance's
+	// Sensitivity on the CHECKPOINT-recovered graph: perturb one instance's
 	// modelled map and the read-back must fire.
 	perturbOneKnowsInstance(t, sm)
 	if v := CheckEdgeProperties(1, sm.oracle, sm.engine); len(v) == 0 {
-		t.Fatal("the edge-property check accepted a perturbed model on the SNAPSHOT-recovered graph:" +
-			" a per-instance map the snapshot codec collapsed would pass unnoticed")
+		t.Fatal("the edge-property check accepted a perturbed model on the CHECKPOINT-recovered graph:" +
+			" a per-instance map the data files collapsed would pass unnoticed")
 	}
 }
 
@@ -247,7 +225,7 @@ func TestEdgeProperties_CheckpointGateWired(t *testing.T) {
 	sc := edgePropertiesScenario()
 	cfg := sc.DeterministicConfig(sc.DefaultSeed)
 	cfg.MaxTicks = 150
-	cfg.Checkpoint = CheckpointConfig{} // disabled: no snapshot can be published
+	cfg.Checkpoint = CheckpointConfig{} // disabled: no checkpoint runs
 
 	sm, report, err := runEdgePropertiesWith(context.Background(), cfg)
 	if sm != nil {
@@ -265,14 +243,14 @@ func TestEdgeProperties_CheckpointGateWired(t *testing.T) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// the typed value matrix ON AN EDGE INSTANCE, through the snapshot codec
+// the typed value matrix ON AN EDGE INSTANCE, through the data files
 // ─────────────────────────────────────────────────────────────────────────────
 
 // tmplCreateKnowsTyped links two Persons with a KNOWS instance carrying a value
 // of every round-tripping non-temporal kind. It exists only for the
-// snapshot-codec probe below: the scenario workload deliberately keeps its
+// checkpoint probe below: the scenario workload deliberately keeps its
 // three-key shape so the per-op counters oracle stays pinned, while this
-// template widens the value matrix the per-handle component must carry.
+// template widens the value matrix the relationship records must carry.
 //
 // The value parameters are named pS/pI/pF/pB/pL rather than after their property
 // keys because $a and $b already bind the two endpoint NAMES: a `$b` carrying
@@ -301,25 +279,21 @@ var knowsTypedExpectKind = map[string]expr.Kind{
 	"lst": expr.KindList,
 }
 
-// TestEdgeProperties_TypedMatrixThroughSnapshotCodec drives the full
+// TestEdgeProperties_TypedMatrixThroughCheckpoint drives the full
 // non-temporal value matrix — string, integer, float, boolean, list — onto TWO
 // PARALLEL KNOWS instances between the same endpoints, with a DIFFERENT value of
-// each kind per instance, then forces the run across the snapshot boundary and
+// each kind per instance, then forces the run across the checkpoint boundary and
 // reads each instance back pinned by its eid.
 //
-// The parallel pair is the point. labels.bin and properties.bin collapse
-// parallel edges onto one (src, dst) record, so the per-instance maps have no
-// home in a snapshot except the per-handle component (edgehandles.bin), which
-// carries its own kind byte per property and is emitted ONLY when the graph
-// holds per-handle metadata. A snapshot that omitted or mis-encoded it would
-// hand both twins the per-pair union — which the cross-check at the end proves
-// this probe would catch.
-func TestEdgeProperties_TypedMatrixThroughSnapshotCodec(t *testing.T) {
+// The parallel pair is the point: each instance is its own relationship record
+// with its own property chain, and a store that merged them would hand both
+// twins one map — which the cross-check at the end proves this probe would
+// catch.
+func TestEdgeProperties_TypedMatrixThroughCheckpoint(t *testing.T) {
 	ctx := context.Background()
 	sm, err := New(Config{
 		Seed: 21, MaxTicks: 1, Workload: edgePropertiesWorkload(NewSeed(21)),
-		// Full-stack durable store: WAL at db/wal, snapshot at db/snapshot. The
-		// cadence is irrelevant — this probe has no tick loop and checkpoints by
+		// Durable paged store. The cadence is irrelevant — this probe has no tick loop and checkpoints by
 		// crossing the boundary explicitly.
 		Checkpoint: CheckpointConfig{Enabled: true, Every: 1_000_000},
 	})
@@ -356,31 +330,31 @@ func TestEdgeProperties_TypedMatrixThroughSnapshotCodec(t *testing.T) {
 		t.Fatalf("engine holds %d KNOWS edges, want 2 (a parallel pair): the fixture built nothing to test", n)
 	}
 	// Baseline BEFORE the boundary: the matrix must already round-trip on the
-	// live engine, so a failure afterwards is unambiguously a snapshot defect.
+	// live engine, so a failure afterwards is unambiguously a checkpoint/recovery defect.
 	for _, eid := range []int64{1, 2} {
 		if diffs := diffTypedKnows(t, sm, eid, want[eid]); len(diffs) > 0 {
-			t.Fatalf("pre-snapshot baseline for eid=%d: %s", eid, strings.Join(diffs, "; "))
+			t.Fatalf("pre-checkpoint baseline for eid=%d: %s", eid, strings.Join(diffs, "; "))
 		}
 	}
 
-	if err := sm.crossSnapshotBoundary("typed edge matrix probe"); err != nil {
-		t.Fatalf("crossSnapshotBoundary: %v", err)
+	if err := sm.crossCheckpointBoundary("typed edge matrix probe"); err != nil {
+		t.Fatalf("crossCheckpointBoundary: %v", err)
 	}
 	t.Logf("typed edge matrix boundary: %s", sm.boundary.summary())
-	if v := checkSnapshotSourcedRecovery(1, sm.boundary); len(v) > 0 {
-		t.Fatalf("the crossing does not prove snapshot-sourced recovery: %v", v)
+	if v := checkCheckpointSourcedRecovery(1, sm.boundary); len(v) > 0 {
+		t.Fatalf("the crossing does not prove checkpoint-sourced recovery: %v", v)
 	}
 
-	// Post-boundary: the WAL is empty and replayed nothing, so every value below
-	// was reconstructed by the snapshot codec alone.
+	// Post-boundary: recovery redid no committed transaction, so every value
+	// below was decoded from the data files alone.
 	for _, eid := range []int64{1, 2} {
 		if diffs := diffTypedKnows(t, sm, eid, want[eid]); len(diffs) > 0 {
-			t.Errorf("eid=%d did NOT round-trip through the snapshot codec: %s", eid, strings.Join(diffs, "; "))
+			t.Errorf("eid=%d did NOT round-trip through the data files: %s", eid, strings.Join(diffs, "; "))
 		}
 	}
 
 	// The probe must DISCRIMINATE: compare each instance against its twin's
-	// expectations. If the snapshot had collapsed both onto a per-pair union (or
+	// expectations. If the store had collapsed both onto a per-pair union (or
 	// the probe were reading the wrong instance), this cross-check would pass —
 	// so requiring it to fail is what makes the two checks above evidence.
 	if diffs := diffTypedKnows(t, sm, 1, want[2]); len(diffs) == 0 {
@@ -431,33 +405,13 @@ func diffTypedKnows(t *testing.T, sm *Simulator, eid int64, want map[string]any)
 // shared helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-// assertSnapshotSourced fails the test unless the simulator's terminal boundary
-// really put the snapshot codec between the writes and the read-back: a
-// published manifest, a WAL that held bytes and was emptied, and a recovery that
-// replayed none of them.
-func assertSnapshotSourced(t *testing.T, sm *Simulator, what string) {
+// assertCheckpointSourced fails the test unless the simulator's terminal
+// boundary really put the data files between the writes and the read-back: a
+// recovery that found the checkpoint and applied no redo op block.
+func assertCheckpointSourced(t *testing.T, sm *Simulator, what string) {
 	t.Helper()
-	b := sm.boundary
-	if !b.crossed {
-		t.Fatalf("%s: the run never crossed the snapshot boundary", what)
-	}
-	if !b.snapshotPublished {
-		t.Fatalf("%s: no snapshot manifest was published (%s)", what, b.summary())
-	}
-	if b.walBefore <= 0 {
-		t.Fatalf("%s: the WAL was empty before the checkpoint, so its truncation proves nothing (%s)",
-			what, b.summary())
-	}
-	if b.walAfter != 0 {
-		t.Fatalf("%s: the checkpoint left %d WAL bytes on disk, so recovery could still replay them (%s)",
-			what, b.walAfter, b.summary())
-	}
-	if b.walOpsReplayed != 0 {
-		t.Fatalf("%s: recovery replayed %d WAL ops, so the read-back is not snapshot-sourced (%s)",
-			what, b.walOpsReplayed, b.summary())
-	}
-	if v := checkSnapshotSourcedRecovery(1, b); len(v) > 0 {
-		t.Fatalf("%s: the boundary oracle disagrees with the assertions above: %v", what, v)
+	if v := checkCheckpointSourcedRecovery(1, sm.boundary); len(v) > 0 {
+		t.Fatalf("%s: %v", what, v)
 	}
 }
 

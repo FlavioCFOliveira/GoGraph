@@ -57,13 +57,6 @@ func TestVacuousRunIsNotAnEngineDeviation(t *testing.T) {
 				return k.Finish(2)
 			},
 		},
-		{
-			name: "MVCC substrate never sampled",
-			fire: func(t *testing.T) []Violation {
-				t.Helper()
-				return checkMVCCSubstrateNonVacuity(1, &mvccSubstrateEvidence{label: "unsampled"})
-			},
-		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

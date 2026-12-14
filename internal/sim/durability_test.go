@@ -201,7 +201,7 @@ func TestCheckDurability_RealWALTruncationLosesCommittedOps(t *testing.T) {
 
 	// Injected durability fault: truncate the durable WAL image so a committed
 	// suffix is permanently lost (as a torn-but-undetected drop would).
-	seg, ok := simWALTailSegment(disk, simWALPath)
+	seg, ok := simWALTailSegment(disk, simStoreWALPath(defaultSimStoreConfig()))
 	if !ok {
 		t.Fatal("no WAL segment holds a frame")
 	}

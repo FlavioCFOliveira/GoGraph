@@ -6,20 +6,8 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
-	"github.com/FlavioCFOliveira/GoGraph/store/checkpoint"
 	"github.com/FlavioCFOliveira/GoGraph/store/csrfile"
 )
-
-// TestDiskFS_CheckpointOptionAccepts asserts at compile + run time that
-// simCheckpointBackend satisfies the checkpoint package's (unexported) snapshot
-// backend interface: WithSnapshotFS would not compile otherwise. This pins the
-// cross-package seam so a drift in either side fails the build here.
-func TestDiskFS_CheckpointOptionAccepts(t *testing.T) {
-	disk := NewSimDisk(NewSeed(1), 0)
-	// The option is generic on the store's key/weight; the simulator store is
-	// string/float64. Constructing it proves the adapter satisfies the seam.
-	_ = checkpoint.WithSnapshotFS[string, float64](simCheckpointBackend[string, float64]{disk: disk})
-}
 
 // TestDiskFS_CSRFileRoundTripOnSimDisk exercises the csrfile write+read seam on
 // the in-memory backend: WriteToFileWith publishes a bulk CSR through SimDisk,
@@ -60,3 +48,6 @@ func TestDiskFS_CSRFileRoundTripOnSimDisk(t *testing.T) {
 		t.Fatalf("edges after round-trip = %d, want 4", got)
 	}
 }
+
+// nodeKey names the i-th node of a CSR fixture.
+func nodeKey(i int) string { return "n" + itoa(i) }

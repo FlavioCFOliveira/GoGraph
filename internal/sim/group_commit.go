@@ -115,6 +115,10 @@ type GroupCommitConfig struct {
 	OpsPerConn int
 }
 
+// groupCommitLatencySeedMix decorrelates the fsync-latency stream from the
+// run's other seeded streams.
+const groupCommitLatencySeedMix uint64 = 0x6C0A_1E5C_E5EE_D001
+
 // groupCommitDefaultConns / groupCommitDefaultOps size the short-layer arm. They
 // mirror the shape of the rmp #2347 measurement (12 concurrent writers) so the
 // gate observes the same path that measurement did.
@@ -179,7 +183,13 @@ func RunGroupCommitCoalescing(ctx context.Context, cfg GroupCommitConfig) (Group
 	}
 
 	disk := NewSimDisk(NewSeed(cfg.Seed^durableDiskSeedMix), 0) // faultRate 0: this arm injects nothing
-	st, err := OpenSimStore(disk, durableStoreConfig())
+	// A seeded fsync window (1-3 ms): the in-memory disk's fsync returns
+	// at once, and on the paged store no two commits then ever wait on one
+	// fsync (MEASURED under -race: 483 leaders, 0 followers in 480 commits).
+	// A real device's fsync window is what group commit exists for.
+	scfg := durableStoreConfig()
+	scfg.syncLatency = wal.NewSyncLatency(cfg.Seed^groupCommitLatencySeedMix, time.Millisecond, 3*time.Millisecond)
+	st, err := OpenSimStore(disk, scfg)
 	if err != nil {
 		return GroupCommitEvidence{}, fmt.Errorf("sim: group-commit open store: %w", err)
 	}

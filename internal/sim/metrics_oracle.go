@@ -439,3 +439,53 @@ func RunSwarmWithMetricsOracle(ctx context.Context, sw *Swarm, goroutineSlack in
 	after := oracle.Snapshot()
 	return res, oracle.CheckGoroutineBaseline(before, after, goroutineSlack), nil
 }
+
+// executeOnEngine runs op against the engine via the read or write path and
+// reports whether a write committed cleanly, mirroring [Simulator.execute]. It
+// is the shared write/read primitive the upgrade and metrics harnesses drive.
+func executeOnEngine(ctx context.Context, eng *EngineAdapter, op Op) bool {
+	var (
+		res Result
+		err error
+	)
+	if op.Kind.IsWrite() {
+		res, err = eng.RunWrite(ctx, op.Cypher, op.Params)
+	} else {
+		res, err = eng.Run(ctx, op.Cypher, op.Params)
+	}
+	if err != nil {
+		return false
+	}
+	for res.Next() {
+	}
+	drainErr := res.Err()
+	_ = res.Close()
+	return drainErr == nil
+}
+
+// applyOpToOracle advances the oracle for op exactly as [Simulator.applyToOracle]
+// does, shared by the upgrade and metrics harnesses.
+func applyOpToOracle(oracle *GraphOracle, op Op, committed bool) {
+	switch op.Kind {
+	case OpCreate:
+		if committed {
+			oracle.ApplyCreate(op.Cypher, op.Params)
+		}
+	case OpMerge:
+		if committed {
+			oracle.ApplyMerge(op.Cypher, op.Params)
+		}
+	case OpDelete:
+		if committed {
+			oracle.ApplyDelete(op.Cypher, op.Params)
+		}
+	case OpUpdate:
+		if committed {
+			oracle.ApplyMatch(op.Cypher, op.Params)
+		}
+	case OpMatch:
+		oracle.ApplyMatch(op.Cypher, op.Params)
+	case OpMalformed:
+		oracle.ApplyMalformed(op.Cypher, op.Params)
+	}
+}

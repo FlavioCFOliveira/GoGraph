@@ -78,10 +78,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/internal/clock"
-	"github.com/FlavioCFOliveira/GoGraph/store"
-	"github.com/FlavioCFOliveira/GoGraph/store/checkpoint"
 )
 
 // Standard names for the concurrent-durable scenarios (sprint 270).
@@ -90,7 +87,7 @@ const (
 	// Bolt commits with a mid-flight WAL fsync fault, then a crash and recovery.
 	ScenarioDurableCommitCrash = "durable-commit-crash"
 	// ScenarioCheckpointTeardown is ST3: a background checkpointer racing
-	// concurrent committers, torn down via the crash-safe store.DB shutdown
+	// concurrent committers, torn down via the crash-safe paged shutdown
 	// order.
 	ScenarioCheckpointTeardown = "checkpoint-teardown"
 	// ScenarioReadTxIsolation is ST7: read-only transactions under concurrent
@@ -123,24 +120,13 @@ const (
 // without sharing low-order bits with the connection/op sub-stream.
 const durableDiskSeedMix uint64 = 0x5715_D157_0DD_F00D
 
-// durableStoreConfig is the WAL-only durable layout ST2 and ST7 drive: a
-// directed multigraph (openCypher additive-CREATE semantics, matching the
-// SimServer engine) recovered via the WAL-only path ([recovery.ReplayWAL]).
-func durableStoreConfig() simStoreConfig {
-	return simStoreConfig{
-		graphConfig: adjlist.Config{},
-	}
-}
+// durableStoreConfig is the store ST2 and ST7 drive: the paged store in the
+// default directory, recovered by the engine's own recovery.
+func durableStoreConfig() simStoreConfig { return defaultSimStoreConfig() }
 
-// fullStackStoreConfig is the checkpoint-backed layout ST3 drives: the WAL lives
-// at db/wal and a published snapshot sits at db/snapshot, so recovery goes
-// through the full snapshot+WAL path ([recovery.OpenFS]).
-func fullStackStoreConfig() simStoreConfig {
-	return simStoreConfig{
-		graphConfig: adjlist.Config{},
-		dir:         "db",
-	}
-}
+// fullStackStoreConfig is the store ST3 drives, in the directory "db"; its
+// checkpoints flush data pages and release the WAL prefix they cover.
+func fullStackStoreConfig() simStoreConfig { return simStoreConfig{dir: "db"} }
 
 // -----------------------------------------------------------------------------
 // ST2 — concurrent durable commits + mid-flight fault + crash recovery
@@ -334,16 +320,16 @@ func (r durableCommitResult) violations(faultReq bool) []Violation {
 // -----------------------------------------------------------------------------
 
 // checkpointTeardownThreshold is how many WAL syncs (durable commits) must land
-// before the teardown fires, so the crash-safe store.DB shutdown genuinely races
+// before the teardown fires, so the crash-safe paged shutdown genuinely races
 // a fleet of in-flight commits (the remaining ~180) rather than starting on an
 // almost-empty store.
 const checkpointTeardownThreshold = 4
 
-// checkpointTeardownScenario is ST3. It runs a background
-// [checkpoint.Checkpointer] against a full-stack durable store while concurrent
+// checkpointTeardownScenario is ST3. It hammers the paged engine's background
+// checkpointer ([checkpoint.Paged]) of a durable store while concurrent
 // writers commit over the Bolt wire, then tears the store down through the
-// crash-safe [store.DB] shutdown order (final checkpoint -> stop checkpointer ->
-// close WAL under the commit-lock quiesce) — racing the close against a fleet of
+// crash-safe paged shutdown order (final checkpoint -> stop goroutines ->
+// close WAL) — racing the close against a fleet of
 // in-flight commits. It reopens through real recovery and asserts every
 // acknowledged commit survived (recovered ⊇ acked) with no phantom, that the
 // checkpointer goroutine joined (goleak, in the test wrapper), and that no
@@ -353,7 +339,7 @@ const checkpointTeardownThreshold = 4
 func checkpointTeardownScenario() Scenario {
 	return Scenario{
 		Name:        ScenarioCheckpointTeardown,
-		Description: "background checkpointer racing committers, torn down via store.DB crash-safe order (recovered ⊇ acked; no ErrWriterClosed into an ack)",
+		Description: "background checkpointer racing committers, torn down via the paged crash-safe shutdown (recovered ⊇ acked; no ErrWriterClosed into an ack)",
 		Mode:        ModeConcurrent,
 		DefaultSeed: 0xC4EC_0117,
 		Connections: durableConns,
@@ -421,7 +407,7 @@ func (r checkpointTeardownResult) violations(requireAcked bool) []Violation {
 // runCheckpointTeardown performs one ST3 run. A background checkpointer is
 // hammered by a controller goroutine so checkpoints fire back-to-back while
 // concurrent committers write; once a handful of commits are durable the store
-// is torn down through the crash-safe [store.DB] order, racing the WAL close
+// is torn down through the paged shutdown ([SimStore.Close]), racing the WAL close
 // against the still-running committers. When faultAtTeardown is true a one-shot
 // fsync fault is armed at the instant of teardown so it lands on the final
 // checkpoint or a racing commit; the teardown's own close error is then
@@ -441,36 +427,11 @@ func runCheckpointTeardown(ctx context.Context, seed uint64, faultAtTeardown boo
 		return checkpointTeardownResult{}, fmt.Errorf("sim: ST3 server: %w", err)
 	}
 
-	// Background checkpointer wired with the SAME seams SimStore.Checkpoint uses:
-	// the store's commit serialiser (which also drains in-flight group commits),
-	// the mapper codec, the SimDisk snapshot backend, and the engine's constraint
-	// / index specs — so a checkpoint that truncates the WAL prefix cannot lose a
-	// constraint or index. Config carries no MaxAge, so the loop fires only on an
-	// explicit Trigger (driven by the controller below), keeping the cadence
-	// controlled rather than wall-clock-dependent.
-	var unusedMu sync.Mutex
-	cp := checkpoint.New[string, float64](
-		checkpoint.Config{Dir: cfg.dir}, st.graph, st.wlog, &unusedMu,
-		checkpoint.WithCommitSerialiser[string, float64](st.store.RunUnderCommitLock),
-		checkpoint.WithMapperCodec[string, float64](st.store.Codec()),
-		checkpoint.WithWeightCodec[string, float64](st.store.WeightCodec()),
-		checkpoint.WithSnapshotFS[string, float64](simCheckpointBackend[string, float64]{disk: disk}),
-		checkpoint.WithConstraintSpecs[string, float64](st.engine.ConstraintSpecsForSnapshot),
-		checkpoint.WithIndexSpecs[string, float64](st.engine.IndexSpecsForSnapshot),
-	)
-	cpCtx, cpCancel := context.WithCancel(context.Background())
-	defer cpCancel()
-	cp.Start(cpCtx)
-
-	// The crash-safe teardown owner: final checkpoint (best-effort) -> stop the
-	// checkpointer (so no later WAL call can race) -> close the WAL under the
-	// store's commit-lock quiesce (so an in-flight commit finishes durably before
-	// the flush, and any commit that starts after gets a clean ErrWriterClosed).
-	db := store.New(st.wlog,
-		store.WithCheckpointer(cp),
-		store.WithFinalCheckpoint(),
-		store.WithQuiesce(st.store.RunUnderCommitLock),
-	)
+	// The paged engine's own background checkpointer: its trigger loop is
+	// started with the store, and the controller below requests checkpoints
+	// back-to-back. The teardown is the store's shutdown (storage format §15.8:
+	// final checkpoint, goroutines stopped, WAL closed), racing the committers.
+	cp := st.Paged().Components().Checkpoint
 
 	// Committers: concurrent writer connections over the Bolt wire, launched in a
 	// goroutine so the teardown can race them mid-flight.
@@ -487,13 +448,16 @@ func runCheckpointTeardown(ctx context.Context, seed uint64, faultAtTeardown boo
 			Connections: durableConns,
 			OpsPerConn:  durableOps,
 			Mix:         &ConcurrentMix{WriterWeight: durableWriters},
+			// The store is torn down while the committers run; the recovered
+			// image is verified through a reopen below.
+			SkipQuiescenceReads: true,
 		})
 		close(committersDone)
 	}()
 
-	// Controller: hammer checkpoints back-to-back so a snapshot publish + WAL
-	// prefix-truncate races the committers continuously. Trigger returns
-	// ErrCheckpointerStopped once db.Close stops the loop, which ends the loop.
+	// Controller: hammer checkpoints back-to-back so a page flush + WAL prefix
+	// release races the committers continuously. Trigger fails once the store
+	// is shut down, which ends the loop.
 	stopTrigger := make(chan struct{})
 	var ctrlWG sync.WaitGroup
 	ctrlWG.Add(1)
@@ -506,7 +470,7 @@ func runCheckpointTeardown(ctx context.Context, seed uint64, faultAtTeardown boo
 			default:
 			}
 			if err := cp.Trigger(); err != nil {
-				return // ErrCheckpointerStopped: the loop is gone
+				return // ErrPagedClosed / ErrCheckpointerStopped: the store is shut down
 			}
 		}
 	}()
@@ -524,7 +488,7 @@ func runCheckpointTeardown(ctx context.Context, seed uint64, faultAtTeardown boo
 	// Tear down, RACING the in-flight committers + checkpointer. The close error
 	// is tolerated when a fault was injected (a poisoned WAL or a failed final
 	// checkpoint does not endanger already-acked commits).
-	closeErr := db.CloseCtx(ctx)
+	closeErr := st.Close()
 	if closeErr != nil && !faultAtTeardown {
 		// A clean teardown must not error.
 		close(stopTrigger)
@@ -546,8 +510,7 @@ func runCheckpointTeardown(ctx context.Context, seed uint64, faultAtTeardown boo
 	}
 	_ = srv.Close()
 
-	// Reopen through real recovery (snapshot + WAL suffix, or WAL-only if no
-	// snapshot published) and read the recovered graph.
+	// Reopen through real recovery and read the recovered graph.
 	st2, err := OpenSimStore(disk, cfg)
 	if err != nil {
 		return checkpointTeardownResult{}, fmt.Errorf("sim: ST3 reopen: %w", err)

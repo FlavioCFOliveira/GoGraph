@@ -112,78 +112,6 @@ func TestMetricsRequiredCounters_ShapeGateHoldsForEveryDeclaration(t *testing.T)
 	}
 }
 
-// TestMetricsRequiredCounters_CSRFilePublishFault adjudicates the ST4
-// declaration: the ENOSPC bound, the armed Sync fault, the truncation battery and
-// the byte-backed hint must each move the csrfile counter that names it. Before
-// rmp #2532 this arm could only declare metrics-blindness; see
-// [csrFilePublishFaultDecl].
-func TestMetricsRequiredCounters_CSRFilePublishFault(t *testing.T) {
-	defer goleak.VerifyNone(t)
-	sc := csrfilePublishFaultScenario()
-	obs := observeScenarioRun(t, &sc)
-	adjudicateCounterDecl(t, declFor(t, ScenarioCSRFilePublishFault), obs)
-}
-
-// TestMetricsRequiredCounters_WALCorruption adjudicates the ST5 declaration: the
-// interior-frame CRC failure must move the WAL decoder's error counter.
-func TestMetricsRequiredCounters_WALCorruption(t *testing.T) {
-	defer goleak.VerifyNone(t)
-	sc := walCorruptionFailStopScenario()
-	obs := observeScenarioRun(t, &sc)
-	adjudicateCounterDecl(t, declFor(t, ScenarioWALCorruptionFailStop), obs)
-}
-
-// TestMetricsRequiredCounters_CheckpointDirFsyncFault adjudicates the ST6
-// declaration: the failed prefix truncate AND the three-way poison signature it
-// leaves on the writer.
-func TestMetricsRequiredCounters_CheckpointDirFsyncFault(t *testing.T) {
-	defer goleak.VerifyNone(t)
-	sc := checkpointDirFsyncFaultScenario()
-	obs := observeScenarioRun(t, &sc)
-	adjudicateCounterDecl(t, declFor(t, ScenarioCheckpointDirFsyncFault), obs)
-}
-
-// TestMetricsRequiredCounters_CheckpointCrashStorm adjudicates the storm
-// declaration: one aborted checkpoint per publish window, each failing inside the
-// publish, and at least one interrupted-publish repair on the recovery side.
-func TestMetricsRequiredCounters_CheckpointCrashStorm(t *testing.T) {
-	defer goleak.VerifyNone(t)
-
-	sc := checkpointCrashStormScenario()
-	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
-	defer cancel()
-
-	var report *SimReport
-	obs, err := ObserveMetrics(func() error {
-		var rerr error
-		report, rerr = runCheckpointCrashStorm(ctx, sc.DefaultSeed, shortCheckpointStorm())
-		return rerr
-	})
-	if err != nil {
-		t.Fatalf("runCheckpointCrashStorm: %v", err)
-	}
-	if report != nil {
-		t.Fatalf("%s reported a violation:\n%s", sc.Name, report)
-	}
-	adjudicateCounterDecl(t, declFor(t, ScenarioCheckpointCrashStorm), obs)
-}
-
-// TestMetricsRequiredCounters_SnapshotCorruption adjudicates the snapshot-
-// corruption declaration: the aggregates at one per component, plus the eight
-// per-component decoder counters that say the damage was detected where it was
-// done.
-func TestMetricsRequiredCounters_SnapshotCorruption(t *testing.T) {
-	defer goleak.VerifyNone(t)
-	sc := snapshotCorruptionFailStopScenario()
-	obs := observeScenarioRun(t, &sc)
-	adjudicateCounterDecl(t, declFor(t, ScenarioSnapshotCorruptionFailStop), obs)
-
-	// The mapper gap, logged so it stays visible rather than being inferred from
-	// the declaration's silence. See [snapshotCorruptionDecl].
-	t.Logf("witness: store.snapshot.ReadMapperString.errors = %d (the mapper arm has no per-component witness; it is covered only by the aggregates)",
-		obs.Counter("store.snapshot.ReadMapperString.errors"))
-}
-
 // TestMetricsRequiredCounters_DBTeardownFaultOnClose adjudicates the db-teardown
 // fault arm. [RunDBTeardown] installs the sink itself, so the observation is read
 // off its evidence rather than through [ObserveMetrics] — nesting the two would
@@ -201,26 +129,6 @@ func TestMetricsRequiredCounters_DBTeardownFaultOnClose(t *testing.T) {
 		t.Fatalf("RunDBTeardown(fault-on-close): %v", err)
 	}
 	adjudicateCounterDecl(t, declFor(t, DeclDBTeardownFaultOnClose), ev.Counters)
-}
-
-// TestMetricsRequiredCounters_CheckpointCadenceTransientFault adjudicates the
-// cadence transient-failure arm: exactly one periodic fire failing inside its
-// snapshot publish.
-func TestMetricsRequiredCounters_CheckpointCadenceTransientFault(t *testing.T) {
-	defer goleak.VerifyNone(t)
-
-	obs, err := ObserveMetrics(func() error {
-		_, rerr := RunCheckpointCadence(context.Background(), CheckpointCadenceConfig{
-			Seed:               0x2479_FA01_7ED,
-			Arm:                ArmCheckpointCadenceTransientFault,
-			FaultOnCadenceFire: true,
-		})
-		return rerr
-	})
-	if err != nil {
-		t.Fatalf("RunCheckpointCadence(transient-fault): %v", err)
-	}
-	adjudicateCounterDecl(t, declFor(t, DeclCheckpointCadenceTransientFault), obs)
 }
 
 // -----------------------------------------------------------------------------
@@ -247,46 +155,6 @@ func requireDeclFires(t *testing.T, decl ScenarioCounterDecl, obs MetricsObserva
 	}
 }
 
-// TestMetricsRequiredCounters_WALCorruptionControlWithdrawsTheFault is the
-// discriminator the ST5 declaration names, and the proof that the declaration is
-// load-bearing.
-//
-// "store.wal.Decode.errors" is emitted for a BENIGN torn tail as well as for
-// genuine corruption (store/wal/format.go raises it on the io.EOF path that
-// yields [wal.ErrTornFrame]), so the counter moving does not by itself say the
-// interior frame was corrupted. This control runs the IDENTICAL scenario with the
-// byte flip withheld — same commits, same clean close, same clean and prefix
-// replays, same reopen — and requires the counter to stay at ZERO. Nothing but
-// the corruption can move it, and without the corruption the declaration fires.
-//
-// The run's own report is expected to be non-nil (the scenario's oracles correctly
-// object that nothing was corrupted); this arm reads the metrics, not the verdict.
-func TestMetricsRequiredCounters_WALCorruptionControlWithdrawsTheFault(t *testing.T) {
-	defer goleak.VerifyNone(t)
-
-	sc := walCorruptionFailStopScenario()
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-
-	var report *SimReport
-	obs, err := ObserveMetrics(func() error {
-		var rerr error
-		report, rerr = runWALCorruptionFailStopWith(ctx, sc.DefaultSeed, walCorruptionOptions{skipCorruption: true})
-		return rerr
-	})
-	if err != nil {
-		t.Fatalf("runWALCorruptionFailStopWith(skipCorruption): %v", err)
-	}
-	if report == nil {
-		t.Fatal("the control run passed the scenario's own oracles with nothing corrupted: the run is not the control it claims to be")
-	}
-	if got := obs.Counter("store.wal.Decode.errors"); got != 0 {
-		t.Errorf("store.wal.Decode.errors = %d with no corruption injected, want 0: something OTHER than the injected fault moves the counter the declaration relies on",
-			got)
-	}
-	requireDeclFires(t, declFor(t, ScenarioWALCorruptionFailStop), obs)
-}
-
 // TestMetricsRequiredCounters_DBTeardownCleanArmWithdrawsTheFault is the second
 // disable-a-fault proof, on a different scenario. The identical teardown with
 // FaultOnClose withheld moves neither declared counter, so the declaration fires.
@@ -306,24 +174,4 @@ func TestMetricsRequiredCounters_DBTeardownCleanArmWithdrawsTheFault(t *testing.
 		t.Fatalf("the control teardown published %q: it is not the clean arm it claims to be", ev.CloseErr)
 	}
 	requireDeclFires(t, declFor(t, DeclDBTeardownFaultOnClose), ev.Counters)
-}
-
-// TestMetricsRequiredCounters_CadenceCleanArmWithdrawsTheFault is the third
-// disable-a-fault proof, and the discriminator the cadence declaration names. The
-// clean arm runs the same geometry and the same commits with no fault; both
-// declared counters stay at zero, so the declaration fires.
-func TestMetricsRequiredCounters_CadenceCleanArmWithdrawsTheFault(t *testing.T) {
-	defer goleak.VerifyNone(t)
-
-	obs, err := ObserveMetrics(func() error {
-		_, rerr := RunCheckpointCadence(context.Background(), CheckpointCadenceConfig{
-			Seed: 0x2479_C1EA_11,
-			Arm:  ArmCheckpointCadenceClean,
-		})
-		return rerr
-	})
-	if err != nil {
-		t.Fatalf("RunCheckpointCadence(clean control): %v", err)
-	}
-	requireDeclFires(t, declFor(t, DeclCheckpointCadenceTransientFault), obs)
 }

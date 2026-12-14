@@ -674,11 +674,11 @@ func typedValueDesc(v expr.Value) string {
 // only read back whole. It is bit-reproducible.
 //
 // Checkpointing is enabled (rmp #2457) so the temporals are proven across BOTH
-// durable paths: a crash before the next checkpoint recovers them by replaying
-// the WAL, and a crash after one recovers them from the published snapshot (the
-// checkpoint truncates the WAL prefix it folded, so the snapshot is the only
-// source for the folded ops). A tag lost by either serialiser would surface as
-// a kind violation at the post-recovery check.
+// durable paths: a crash before the next checkpoint recovers them by redoing
+// the WAL, and a crash after one recovers them from the data files (redo
+// starts at the checkpoint, so the pages are the only source for the earlier
+// writes). A tag lost by either encoding would surface as a kind violation at
+// the post-recovery check.
 func typeCoverageScenario() Scenario {
 	return Scenario{
 		Name:        ScenarioTypeCoverage,
@@ -803,7 +803,7 @@ func runTypeCoverageWith(ctx context.Context, cfg Config) (*Simulator, *SimRepor
 		return sm, rep, nil
 	}
 
-	// ── the snapshot boundary, forced and measured (rmp #2468) ───────────────
+	// ── the checkpoint boundary, forced and measured ───────────────
 	// The gate runs FIRST: the forced crossing publishes a checkpoint of its
 	// own, so running it afterwards would let a loop that never calls
 	// maybeCheckpoint pass on the strength of the crossing alone.
@@ -811,21 +811,20 @@ func runTypeCoverageWith(ctx context.Context, cfg Config) (*Simulator, *SimRepor
 		rep := sm.report(lastTick, lastOp, v)
 		return sm, rep, nil
 	}
-	if err := sm.crossSnapshotBoundary("type-coverage terminal snapshot boundary"); err != nil {
+	if err := sm.crossCheckpointBoundary("type-coverage terminal checkpoint boundary"); err != nil {
 		return sm, nil, err
 	}
-	if v := checkSnapshotSourcedRecovery(lastTick, sm.boundary); len(v) > 0 {
+	if v := checkCheckpointSourcedRecovery(lastTick, sm.boundary); len(v) > 0 {
 		rep := sm.report(lastTick, lastOp, v)
 		return sm, rep, nil
 	}
-	// Everything the engine now serves was reconstructed by the snapshot codec
-	// from properties.bin / labels.bin / csr.bin alone — the WAL is empty and
-	// the replay contributed nothing. The general durability oracle first (every
+	// Everything the engine now serves was decoded from the data files alone:
+	// recovery redid no committed transaction. The general durability oracle first (every
 	// ACKed op survived), then the full typed matrix: string, integer, float,
 	// boolean, list, the plain-ISO control, all six temporals and the absent key
 	// must each come back with their KIND intact.
 	if v := sm.checker.CheckDurability(lastTick, sm.oracle, sm.engine); len(v) > 0 {
-		rep := sm.report(lastTick, Op{Kind: OpMatch, Cypher: "<post-snapshot durability>"}, v)
+		rep := sm.report(lastTick, Op{Kind: OpMatch, Cypher: "<post-checkpoint durability>"}, v)
 		return sm, rep, nil
 	}
 	if v := checkTypedAll(lastTick, sm.oracle, sm.engine); len(v) > 0 {

@@ -59,6 +59,13 @@ type ConcurrentConfig struct {
 	// history for linearizability. Off by default: a caller that does not check
 	// the history pays neither its memory nor the extra counter reads.
 	RecordHistory bool
+	// SkipQuiescenceReads omits the quiescence reads over the server (the
+	// transaction-marker verification and the node count), leaving
+	// TxMissingAcked, TxPhantomRefused, ContendedFinal and EngineNodeCount zero.
+	// It is for a caller that closes the store DURING the run (ST3): a closed
+	// paged store refuses every read, so that caller verifies through a reopen
+	// instead.
+	SkipQuiescenceReads bool
 }
 
 // ConcurrentMix is the per-connection actor selection for a concurrent run. Each
@@ -539,6 +546,10 @@ func RunConcurrent(ctx context.Context, srv *SimServer, cfg ConcurrentConfig) (C
 	// vacuous: it has no node, so it reads 0, which is exactly its acknowledged
 	// total — and a counter that nonetheless holds a value nobody acknowledged is
 	// now caught instead of never being looked at.
+	if cfg.SkipQuiescenceReads {
+		res.FinalRoutines = runtime.NumGoroutine()
+		return res, nil
+	}
 	var finalCall int64
 	if histClock != nil {
 		finalCall = histClock.Add(1)
@@ -1046,7 +1057,7 @@ func queryNodeCount(srv *SimServer) (int64, error) {
 		return 0, err
 	}
 	if len(records) != 1 || len(records[0].Data) != 1 {
-		return 0, fmt.Errorf("sim: node-count query shape unexpected")
+		return 0, fmt.Errorf("sim: node-count query shape unexpected: %d record(s) %v", len(records), records)
 	}
 	n, ok := records[0].Data[0].(int64)
 	if !ok {

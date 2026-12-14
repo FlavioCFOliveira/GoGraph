@@ -10,7 +10,6 @@ import (
 	"go.uber.org/goleak"
 
 	"github.com/FlavioCFOliveira/GoGraph/internal/clock"
-	"github.com/FlavioCFOliveira/GoGraph/store/checkpoint"
 )
 
 // durableTestSeeds are a small, fixed spread of run seeds so the concurrent-
@@ -222,11 +221,13 @@ func TestST3_FaultAtTeardown(t *testing.T) {
 	}
 }
 
-// TestST3_CheckpointerStopTerminates is the design's open-hypothesis probe:
-// while a controller hammers checkpoints back-to-back (so a RunCheckpoint is in
-// flight), Checkpointer.Stop() must always return promptly, never deadlock. A
-// watchdog fails the test if Stop does not join within the deadline. Run under
-// -race -count=2 this exercises the Stop-vs-in-flight-checkpoint interleaving.
+// TestST3_CheckpointerStopTerminates is the design's open-hypothesis probe on
+// the paged engine: while a controller hammers checkpoints back-to-back (so a
+// checkpoint is in flight), the store's shutdown — which stops the checkpoint
+// loop and runs the final checkpoint — must always return promptly, never
+// deadlock. A watchdog fails the test if Close does not return within the
+// deadline. Run under -race -count=2 this exercises the
+// shutdown-vs-in-flight-checkpoint interleaving.
 func TestST3_CheckpointerStopTerminates(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	for iter := 0; iter < 3; iter++ {
@@ -235,22 +236,11 @@ func TestST3_CheckpointerStopTerminates(t *testing.T) {
 		if err != nil {
 			t.Fatalf("iter %d OpenSimStore: %v", iter, err)
 		}
-		// Seed some content so a checkpoint snapshots a non-empty graph.
+		// Seed some content so a checkpoint has dirty pages to flush.
 		for i := 0; i < 10; i++ {
 			runWrite(t, st, "CREATE (:Person {name:'seed', age:1})")
 		}
-
-		var unusedMu sync.Mutex
-		cp := checkpoint.New[string, float64](
-			checkpoint.Config{Dir: st.Config().dir}, st.graph, st.wlog, &unusedMu,
-			checkpoint.WithCommitSerialiser[string, float64](st.store.RunUnderCommitLock),
-			checkpoint.WithMapperCodec[string, float64](st.store.Codec()),
-			checkpoint.WithSnapshotFS[string, float64](simCheckpointBackend[string, float64]{disk: disk}),
-			checkpoint.WithConstraintSpecs[string, float64](st.engine.ConstraintSpecsForSnapshot),
-			checkpoint.WithIndexSpecs[string, float64](st.engine.IndexSpecsForSnapshot),
-		)
-		cpCtx, cpCancel := context.WithCancel(context.Background())
-		cp.Start(cpCtx)
+		cp := st.Paged().Components().Checkpoint
 
 		stopHammer := make(chan struct{})
 		var hwg sync.WaitGroup
@@ -264,13 +254,13 @@ func TestST3_CheckpointerStopTerminates(t *testing.T) {
 				default:
 				}
 				if err := cp.Trigger(); err != nil {
-					return // ErrCheckpointerStopped
+					return // ErrPagedClosed: the store is shut down
 				}
 			}
 		}()
 
 		// Wait until at least one checkpoint has completed, so the loop is actively
-		// checkpointing when Stop races it.
+		// checkpointing when the shutdown races it.
 		deadline := time.Now().Add(20 * time.Second)
 		for cp.Stats().Checkpoints == 0 {
 			if time.Now().After(deadline) {
@@ -279,20 +269,18 @@ func TestST3_CheckpointerStopTerminates(t *testing.T) {
 			time.Sleep(time.Millisecond)
 		}
 
-		stopped := make(chan struct{})
-		go func() { cp.Stop(); close(stopped) }()
+		closed := make(chan error, 1)
+		go func() { closed <- st.Close() }()
 		select {
-		case <-stopped:
+		case err := <-closed:
+			if err != nil {
+				t.Fatalf("iter %d st.Close: %v", iter, err)
+			}
 		case <-time.After(15 * time.Second):
-			t.Fatalf("iter %d: Checkpointer.Stop did not return within 15s during in-flight checkpoints (deadlock)", iter)
+			t.Fatalf("iter %d: the store's Close did not return within 15s during in-flight checkpoints (deadlock)", iter)
 		}
-
 		close(stopHammer)
 		hwg.Wait()
-		cpCancel()
-		if err := st.Close(); err != nil {
-			t.Fatalf("iter %d st.Close: %v", iter, err)
-		}
 	}
 }
 

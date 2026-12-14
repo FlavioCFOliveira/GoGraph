@@ -5,14 +5,12 @@ import (
 	"testing"
 )
 
-// This file covers rmp #1740 (DST G9): the crash-storm scenario now exercises
-// the FULL snapshot + WAL crash-recovery path on the in-memory SimDisk. The
-// simulator periodically drives a real checkpoint.Checkpointer over the SimDisk
-// (publishing a self-sufficient snapshot at db/snapshot and prefix-truncating
-// the WAL at db/wal), so a crash that follows a checkpoint recovers by
-// reconstructing the graph from the snapshot and replaying only the WAL suffix
-// through recovery.OpenFS. The ACID-D durability oracle is asserted after every
-// recovery, so a snapshot+WAL recovery that lost a committed op fails the run.
+// This file covers rmp #1740 (DST G9): the crash-storm scenario exercises the
+// checkpoint + redo crash-recovery path of the paged store on the in-memory
+// SimDisk. The simulator periodically checkpoints the store, so a crash that
+// follows a checkpoint recovers from the data files plus the redo of the WAL
+// after it. The ACID-D durability oracle is asserted after every recovery, so a
+// recovery that lost a committed op fails the run.
 
 // runFullStackSim builds and runs a checkpoint+crash simulation to completion,
 // closing the store afterwards, and returns the simulator for assertions. It
@@ -36,7 +34,7 @@ func runFullStackSim(t *testing.T, cfg Config) *Simulator {
 
 // fullStackConfig is a checkpoint+crash configuration small enough for the short
 // layer under -race yet dense enough that several checkpoints AND several crashes
-// fire, so a crash recovery genuinely runs the full snapshot+WAL path.
+// fire, so a crash recovery genuinely runs the checkpoint + redo path.
 func fullStackConfig(seed uint64) Config {
 	return Config{
 		Seed:       seed,
@@ -50,15 +48,15 @@ func fullStackConfig(seed uint64) Config {
 
 // TestSimulator_FullStackCheckpointCrashRecovery is the #1740 acceptance test:
 // with in-loop checkpointing enabled the simulator runs a crash storm to
-// completion with no durability violation, having published real snapshots and
-// recovered across crashes through the full snapshot+WAL path. The durability
+// completion with no durability violation, having checkpointed and recovered
+// across crashes through the checkpoint + redo path. The durability
 // oracle inside the run guarantees every ACKed-committed op survived each
-// recovery, whether it came from the snapshot or the WAL suffix.
+// recovery, whether it came from the data files or the redo of the WAL.
 func TestSimulator_FullStackCheckpointCrashRecovery(t *testing.T) {
 	s := runFullStackSim(t, fullStackConfig(0xF0FA))
 
 	if s.CheckpointCount() == 0 {
-		t.Fatal("expected at least one in-loop checkpoint to publish a snapshot")
+		t.Fatal("expected at least one in-loop checkpoint")
 	}
 	if s.CrashCount() == 0 {
 		t.Fatal("expected at least one crash+recovery cycle")
@@ -66,19 +64,18 @@ func TestSimulator_FullStackCheckpointCrashRecovery(t *testing.T) {
 	if s.Oracle().NodeCount() == 0 {
 		t.Fatal("write-heavy full-stack run created no surviving nodes")
 	}
-	// A durable snapshot directory must exist on the SimDisk: the checkpoints
-	// published it, and (because the run survived crashes after them) recovery
-	// loaded it. Its presence is the non-vacuity guard that the full snapshot+WAL
-	// path — not WAL-only replay — was actually exercised.
-	if !s.Disk().Exists("db/snapshot/manifest.json") {
-		t.Fatal("no snapshot manifest on disk after checkpoints: the full snapshot+WAL path was not exercised")
+	// At least one crash must have followed an in-loop checkpoint: the
+	// non-vacuity guard that the checkpoint + redo path — not only a redo from
+	// the store's creation — was actually exercised.
+	if s.CheckpointedCrashCount() == 0 {
+		t.Fatal("no crash followed an in-loop checkpoint: the checkpoint + redo path was not exercised")
 	}
 }
 
 // TestSimulator_FullStackReproducible verifies the checkpoint+crash run is a pure
 // function of the seed: two runs reach identical surviving state and identical
-// checkpoint/crash counts. Checkpoints publish snapshots and truncate the WAL on
-// the SimDisk, so this also proves that machinery is deterministic.
+// checkpoint/crash counts, so this also proves the checkpoint machinery is
+// deterministic in what it preserves.
 func TestSimulator_FullStackReproducible(t *testing.T) {
 	a := runFullStackSim(t, fullStackConfig(0xBEEF))
 	b := runFullStackSim(t, fullStackConfig(0xBEEF))
@@ -97,11 +94,11 @@ func TestSimulator_FullStackReproducible(t *testing.T) {
 	}
 }
 
-// TestSimulator_CheckpointDisabledNoSnapshot is the contrast/non-vacuity arm:
-// with checkpointing disabled the SAME crash storm recovers WAL-only and never
-// writes a snapshot directory, confirming the snapshot in the enabled run came
-// from the new checkpoint path and is not an artefact of the harness.
-func TestSimulator_CheckpointDisabledNoSnapshot(t *testing.T) {
+// TestSimulator_CheckpointDisabledNoCheckpointedCrash is the contrast/non-vacuity
+// arm: with checkpointing disabled the SAME crash storm never recovers after an
+// in-loop checkpoint, confirming the checkpointed recoveries of the enabled run
+// came from the checkpoint path and are not an artefact of the harness.
+func TestSimulator_CheckpointDisabledNoCheckpointedCrash(t *testing.T) {
 	cfg := fullStackConfig(0xF0FA)
 	cfg.Checkpoint = CheckpointConfig{} // disabled
 	s := runFullStackSim(t, cfg)
@@ -109,14 +106,14 @@ func TestSimulator_CheckpointDisabledNoSnapshot(t *testing.T) {
 	if s.CheckpointCount() != 0 {
 		t.Fatalf("checkpointing disabled but %d checkpoints ran", s.CheckpointCount())
 	}
-	if s.Disk().Exists("db/snapshot/manifest.json") {
-		t.Fatal("checkpointing disabled but a snapshot manifest appeared on disk")
+	if s.CheckpointedCrashCount() != 0 {
+		t.Fatalf("checkpointing disabled but %d crash(es) followed an in-loop checkpoint", s.CheckpointedCrashCount())
 	}
 }
 
 // TestScenarioCrashStorm_FullStackRunsClean runs the catalogue crash-storm
-// scenario end to end at its default seed and asserts it passes, that it now
-// publishes snapshots (#1740 wiring), and recovers across crashes — the
+// scenario end to end at its default seed and asserts it passes, that it
+// checkpoints (#1740 wiring), and recovers across crashes — the
 // integration-level guarantee the catalogue smoke relies on.
 func TestScenarioCrashStorm_FullStackRunsClean(t *testing.T) {
 	reg, err := DefaultRegistry()

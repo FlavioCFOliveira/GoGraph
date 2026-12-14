@@ -20,41 +20,24 @@ package sim
 // [github.com/FlavioCFOliveira/GoGraph/bolt/server.ConstantTimeValidate]) and
 // drives the whole surface over the genuine wire in lock-step.
 //
-// # The oracle: the WAL is the witness, not the reply
+// # The oracle: the store is the witness, not the reply
 //
 // A refusal that is only observed as a FAILURE message proves the server SAID no.
 // It does not prove nothing happened. The load-bearing oracle here is therefore
-// the durable log: the server is backed by a real [SimStore] — a WAL-backed
-// [github.com/FlavioCFOliveira/GoGraph/store/txn.Store] over a [SimDisk] — and
-// every arm is bracketed between two readings of
-// [github.com/FlavioCFOliveira/GoGraph/store/wal.Writer.Stats]. A refused arm must
-// leave the frame and byte counters EXACTLY where it found them, and the sentinel
-// node its statement would have created must be absent from the graph.
+// the store: the server is backed by a real [SimStore] — the paged engine over a
+// [SimDisk] — and every arm is bracketed between two readings of
+// [simCommitCounters], the store's published-commit count and its MVCC clock
+// (sprint 382 decision D569). A refused arm must leave both EXACTLY where it
+// found them, and the sentinel node its statement would have created must be
+// absent from the graph, live and after a crash and recovery. The write-ahead
+// log is not the observable: the paged engine logs uncommitted changes and
+// rollback compensation records, so the log may grow for a refused transaction.
 //
 // That oracle is worthless unless the counter can move, so two arms are ADMIT
 // arms: an honest authenticated write, and a write after re-authenticating
-// following LOGOFF. Both must advance the WAL counters. This is the
+// following LOGOFF. Both must publish a commit. This is the
 // assert-something-was-seen discipline: the same instrument that reports "no
-// frames appended" is shown, in the same run, reporting frames appended.
-//
-// # The one thing the seed does not reach: WAL BYTE totals
-//
-// The frame COUNT is a pure function of the seed; the byte count is not, and the
-// difference was measured rather than assumed. A created node's hidden internal
-// key is minted by cypher/exec as "__cx_"+hex(n) from a PROCESS-GLOBAL counter
-// (see cypher/exec/create_node.go), and that key travels inside the WAL frame. Its
-// hex width therefore depends on how many nodes every OTHER test in the process
-// created first, so the same seed can produce frames of different sizes: measured
-// 183 bytes for the honest write when the run stood alone and 186 when it followed
-// the rest of the package, because the key gained one hex digit in each of three
-// frames.
-//
-// Two consequences, both deliberate. The refused arms still assert bytes+0 — zero
-// is zero at any width — so the load-bearing oracle is untouched. And the
-// determinism test compares every seed-reachable field but skips the byte delta of
-// an ADMIT arm, because asserting it would be asserting the process history. The
-// same limitation, from the same counter, is documented for the schema-mutation
-// scenario in schema_mutation.go.
+// commit published" is shown, in the same run, reporting commits published.
 //
 // # Both authentication entry points
 //
@@ -108,7 +91,7 @@ func boltAuthCreate(label, name string) string {
 }
 
 // BoltAuthArm is one probe of the authentication surface: what it did, whether
-// the server admitted it, the failure code it was told, and the WAL counters
+// the server admitted it, the failure code it was told, and the commit counters
 // bracketing it.
 type BoltAuthArm struct {
 	// Name identifies the arm in a violation message.
@@ -137,10 +120,10 @@ type BoltAuthArm struct {
 	// check for arms whose refusal is not a failTransition (a credential rejection).
 	GotMessage         string
 	WantStateInMessage string
-	// FramesBefore/FramesAfter bracket the arm with [wal.Stats.Frames].
-	FramesBefore, FramesAfter uint64
-	// BytesBefore/BytesAfter bracket the arm with [wal.Stats.Bytes].
-	BytesBefore, BytesAfter uint64
+	// CommitsBefore/CommitsAfter bracket the arm with the store's published-commit count ([simCommitCounters]).
+	CommitsBefore, CommitsAfter uint64
+	// ClockBefore/ClockAfter bracket the arm with the MVCC clock's read timestamp ([simCommitCounters]).
+	ClockBefore, ClockAfter uint64
 	// Admit records the arm's INTENT: true when the server is expected to accept
 	// the operation and append to the WAL, false when it must refuse it and
 	// append nothing.
@@ -150,13 +133,13 @@ type BoltAuthArm struct {
 	Accepted bool
 }
 
-// framesAppended reports how many WAL frames the arm appended. The receiver is a
+// commitsPublished reports how many commits the store published during the arm. The receiver is a
 // pointer because a BoltAuthArm is 104 bytes and these are called per arm in the
 // adjudicator and the renderer.
-func (a *BoltAuthArm) framesAppended() uint64 { return a.FramesAfter - a.FramesBefore }
+func (a *BoltAuthArm) commitsPublished() uint64 { return a.CommitsAfter - a.CommitsBefore }
 
-// bytesAppended reports how many WAL bytes the arm appended.
-func (a *BoltAuthArm) bytesAppended() uint64 { return a.BytesAfter - a.BytesBefore }
+// clockAdvance reports how far the MVCC clock advanced during the arm.
+func (a *BoltAuthArm) clockAdvance() uint64 { return a.ClockAfter - a.ClockBefore }
 
 // BoltAuthEvidence is everything one [RunBoltAuthSurface] observed. It is a plain
 // value so the checkers are pure functions of it — which is what lets a test
@@ -255,30 +238,30 @@ func RunBoltAuthSurface(ctx context.Context, seed uint64) (BoltAuthEvidence, err
 
 // boltAuthRunner threads the server, the store and the accumulating evidence
 // through the arms. It exists so each arm is a short method that brackets itself
-// with the WAL counters and cannot forget to.
+// with the commit counters and cannot forget to.
 type boltAuthRunner struct {
 	srv *SimServer
 	st  *SimStore
 	ev  *BoltAuthEvidence
 }
 
-// walCounters reads the live WAL transaction frame/byte counters
-// ([simTxnWALCounters]).
-func (r *boltAuthRunner) walCounters() (frames, bytes uint64) {
-	return simTxnWALCounters(r.st.WAL())
+// commitCounters reads the store's published-commit count and MVCC clock
+// ([simCommitCounters]).
+func (r *boltAuthRunner) commitCounters() (commits, readTS uint64) {
+	return simCommitCounters(r.st)
 }
 
-// arm runs one probe, bracketing it between two readings of the WAL counters and
+// arm runs one probe, bracketing it between two readings of the commit counters and
 // appending the result to the evidence. body reports whether the server accepted
 // the arm's decisive message, plus the failure code it was told and any note.
 func (r *boltAuthRunner) arm(name, wantCode, wantState string, admit bool, body func() (accepted bool, code, message, detail string, err error)) error {
 	a := BoltAuthArm{Name: name, WantCode: wantCode, WantStateInMessage: wantState, Admit: admit}
-	a.FramesBefore, a.BytesBefore = r.walCounters()
+	a.CommitsBefore, a.ClockBefore = r.commitCounters()
 	accepted, code, message, detail, err := body()
 	if err != nil {
 		return fmt.Errorf("sim: bolt-auth arm %q: %w", name, err)
 	}
-	a.FramesAfter, a.BytesAfter = r.walCounters()
+	a.CommitsAfter, a.ClockAfter = r.commitCounters()
 	a.Accepted, a.GotCode, a.GotMessage, a.Detail = accepted, code, message, detail
 	r.ev.Arms = append(r.ev.Arms, a)
 	return nil
@@ -707,7 +690,7 @@ func (r *boltAuthRunner) armReauthWrongPasswordNoLogoff(ctx context.Context) err
 
 // armRouteAfterLogoff completes the roster of auth-gated verbs. ROUTE is the
 // fifth verb the CWE-306 gate covers (RUN, BEGIN, COMMIT, ROLLBACK, ROUTE) and it
-// is the ONE whose violation neither the WAL counter nor the ghost census could
+// is the ONE whose violation neither the commit counter nor the ghost census could
 // ever see: a leaked ROUTE writes nothing. It therefore needs its own assertion,
 // or the invariant this file names is covered four-fifths and claimed whole.
 func (r *boltAuthRunner) armRouteAfterLogoff(ctx context.Context) error {
@@ -801,7 +784,7 @@ func (r *boltAuthRunner) armLogoffInTxStreaming(ctx context.Context) error {
 // the arm stays traceable across runs.
 //
 // It is driven as a REFUSE-shaped arm on the FOLLOW-UP message — a bare LOGON,
-// which is illegal in READY — so its WAL bracket must stay at zero: the staged
+// which is illegal in READY — so its commit bracket must stay at zero: the staged
 // write is discarded, not committed.
 func (r *boltAuthRunner) armResetAfterLogoffWithOpenTx(ctx context.Context) error {
 	return r.arm("reset-after-logoff-open-tx", authCodeRequestInvalid, "state READY", false, func() (bool, string, string, string, error) {
@@ -1160,29 +1143,29 @@ func checkBoltAuthArm(a *BoltAuthArm) []Violation {
 	}
 	if !a.Admit {
 		// The load-bearing oracle: a refusal must leave the durable log untouched.
-		if n := a.framesAppended(); n != 0 {
+		if n := a.commitsPublished(); n != 0 {
 			v = append(v, Violation{
 				Kind: ViolationACIDDurability, Op: "<bolt-auth:" + a.Name + ">",
-				Message: fmt.Sprintf("refused arm %q appended %d WAL frame(s) (%d -> %d)",
-					a.Name, n, a.FramesBefore, a.FramesAfter),
+				Message: fmt.Sprintf("refused arm %q published %d commit(s) (%d -> %d)",
+					a.Name, n, a.CommitsBefore, a.CommitsAfter),
 			})
 		}
-		if n := a.bytesAppended(); n != 0 {
+		if n := a.clockAdvance(); n != 0 {
 			v = append(v, Violation{
 				Kind: ViolationACIDDurability, Op: "<bolt-auth:" + a.Name + ">",
-				Message: fmt.Sprintf("refused arm %q appended %d WAL byte(s) (%d -> %d)",
-					a.Name, n, a.BytesBefore, a.BytesAfter),
+				Message: fmt.Sprintf("refused arm %q advanced the MVCC clock by %d (%d -> %d)",
+					a.Name, n, a.ClockBefore, a.ClockAfter),
 			})
 		}
 		return v
 	}
 	// An ADMIT arm must reach the log: this is what makes the counter a live
 	// instrument rather than a constant zero.
-	if a.framesAppended() == 0 {
+	if a.commitsPublished() == 0 {
 		v = append(v, Violation{
 			Kind: ViolationACIDDurability, Op: "<bolt-auth:" + a.Name + ">",
-			Message: fmt.Sprintf("admitted arm %q appended NO WAL frame (frames stuck at %d): the write was acknowledged without reaching the log",
-				a.Name, a.FramesBefore),
+			Message: fmt.Sprintf("admitted arm %q published NO commit (commits stuck at %d): the write was acknowledged without reaching the log",
+				a.Name, a.CommitsBefore),
 		})
 	}
 	return v
@@ -1201,7 +1184,7 @@ func boltAuthAdmitArms(e BoltAuthEvidence) int {
 
 // checkBoltAuthSurfaceNonVacuity proves the run actually exercised the surface,
 // so a green verdict cannot come from a battery that quietly did nothing: the
-// full arm roster ran, refusals and admissions both occurred, the WAL counter was
+// full arm roster ran, refusals and admissions both occurred, the commit counter was
 // observed MOVING, and all three distinct failure codes were seen.
 func checkBoltAuthSurfaceNonVacuity(e BoltAuthEvidence) []Violation {
 	var v []Violation
@@ -1218,13 +1201,13 @@ func checkBoltAuthSurfaceNonVacuity(e BoltAuthEvidence) []Violation {
 		}
 	}
 	var admitted, refused int
-	var framesFromAdmit uint64
+	var commitsFromAdmit uint64
 	codes := make(map[string]bool)
 	for i := range e.Arms {
 		a := &e.Arms[i]
 		if a.Admit {
 			admitted++
-			framesFromAdmit += a.framesAppended()
+			commitsFromAdmit += a.commitsPublished()
 			continue
 		}
 		refused++
@@ -1238,10 +1221,10 @@ func checkBoltAuthSurfaceNonVacuity(e BoltAuthEvidence) []Violation {
 			Message: fmt.Sprintf("run observed %d admitted and %d refused arm(s); both must be non-zero or the oracle cannot fail", admitted, refused),
 		})
 	}
-	if framesFromAdmit == 0 {
+	if commitsFromAdmit == 0 {
 		v = append(v, Violation{
 			Kind: ViolationVacuousRun, Op: "<bolt-auth-nonvacuity>",
-			Message: "no arm appended a WAL frame: the frame counter is not a live instrument, so \"no frames appended\" proves nothing",
+			Message: "no arm published a commit: the commit counter is not a live instrument, so \"no commit published\" proves nothing",
 		})
 	}
 	for _, want := range []string{authCodeUnauthorized, authCodeProviderFailed, authCodeRequestInvalid} {
@@ -1265,8 +1248,8 @@ func (e BoltAuthEvidence) String() string {
 		if a.Accepted {
 			verdict = "ADMITTED"
 		}
-		out += fmt.Sprintf("\n  %-28s %-8s code=%-45q frames+%d bytes+%d",
-			a.Name, verdict, a.GotCode, a.framesAppended(), a.bytesAppended())
+		out += fmt.Sprintf("\n  %-28s %-8s code=%-45q commits+%d clock+%d",
+			a.Name, verdict, a.GotCode, a.commitsPublished(), a.clockAdvance())
 		if a.Detail != "" {
 			out += " (" + a.Detail + ")"
 		}
@@ -1288,7 +1271,7 @@ const boltAuthDefaultSeed = 0xB017_A17
 func boltAuthSurfaceScenario() Scenario {
 	return Scenario{
 		Name:        ScenarioBoltAuth,
-		Description: "Bolt auth surface: wrong credentials, unknown scheme, LOGOFF gates, re-auth — no statement and no WAL frame without a successful LOGON",
+		Description: "Bolt auth surface: wrong credentials, unknown scheme, LOGOFF gates, re-auth — no statement and no published commit without a successful LOGON",
 		Mode:        ModeDeterministic,
 		DefaultSeed: boltAuthDefaultSeed,
 		run:         runBoltAuthSurfaceScenario,

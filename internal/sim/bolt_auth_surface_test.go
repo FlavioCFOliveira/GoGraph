@@ -36,17 +36,9 @@ func TestBoltAuthSurface_Clean(t *testing.T) {
 // TestBoltAuthSurface_Deterministic asserts the same seed produces the same
 // evidence, which is what makes a failure replayable.
 //
-// It compares field by field rather than by rendering, because ONE field is not
-// reachable from the seed: the byte delta of an ADMIT arm. A created node's hidden
-// key is "__cx_"+hex(n) from a process-global counter in cypher/exec, and that key
-// sits inside the WAL frame, so the frame's SIZE depends on how many nodes the rest
-// of the process created first — measured 183 bytes standing alone and 186 after
-// the rest of the package, the key having gained one hex digit in three frames.
-// The frame COUNT, every verdict, every code and every census are seed-pure and are
-// compared; a refused arm's byte delta is compared too, since zero is zero at any
-// width. Asserting an admitted arm's byte total would be asserting the process
-// history, which is how this test failed in the full-suite run that found the
-// limitation.
+// It compares field by field: the commit count, every verdict, every code and
+// every census are compared, and a refused arm's clock delta too. An admitted
+// arm's clock delta is not compared, as when it was a WAL byte delta.
 func TestBoltAuthSurface_Deterministic(t *testing.T) {
 	defer goleak.VerifyNone(t)
 
@@ -66,12 +58,12 @@ func TestBoltAuthSurface_Deterministic(t *testing.T) {
 		a, b := &first.Arms[i], &second.Arms[i]
 		if a.Name != b.Name || a.Admit != b.Admit || a.Accepted != b.Accepted ||
 			a.GotCode != b.GotCode || a.GotMessage != b.GotMessage || a.Detail != b.Detail ||
-			a.framesAppended() != b.framesAppended() {
+			a.commitsPublished() != b.commitsPublished() {
 			t.Errorf("arm %d diverged across two runs of seed %d:\n first=%+v\nsecond=%+v", i, seed, *a, *b)
 		}
 		// A refused arm appended nothing in both runs; that is width-independent.
-		if !a.Admit && a.bytesAppended() != b.bytesAppended() {
-			t.Errorf("refused arm %q byte delta diverged: %d vs %d", a.Name, a.bytesAppended(), b.bytesAppended())
+		if !a.Admit && a.clockAdvance() != b.clockAdvance() {
+			t.Errorf("refused arm %q clock delta diverged: %d vs %d", a.Name, a.clockAdvance(), b.clockAdvance())
 		}
 	}
 	if first.GhostNodes != second.GhostNodes || first.HonestNodes != second.HonestNodes ||
@@ -104,8 +96,8 @@ func TestBoltAuthSurface_ScenarioPasses(t *testing.T) {
 
 // cleanAuthEvidence returns a hand-built evidence value that both checkers pass,
 // so a perturbation test can attribute any violation to the field it changed.
-// Every arm in the roster is present, refusals append nothing, and the two ADMIT
-// arms append frames.
+// Every arm in the roster is present, refusals publish nothing, and the two
+// ADMIT arms publish commits.
 func cleanAuthEvidence() BoltAuthEvidence {
 	// Per refusing arm: the code it must be told and, where the refusal comes from
 	// the AUTHENTICATION gate rather than a credential check, the session state its
@@ -127,12 +119,12 @@ func cleanAuthEvidence() BoltAuthEvidence {
 		"second-message-after-refusal":    {authCodeRequestInvalid, "state FAILED"},
 	}
 	ev := BoltAuthEvidence{Seed: 1}
-	var frames, bytes uint64
+	var commits, readTS uint64
 	for _, name := range boltAuthExpectedArms {
 		ref, refuse := refusals[name]
 		a := BoltAuthArm{
-			Name: name, FramesBefore: frames, BytesBefore: bytes,
-			FramesAfter: frames, BytesAfter: bytes,
+			Name: name, CommitsBefore: commits, ClockBefore: readTS,
+			CommitsAfter: commits, ClockAfter: readTS,
 		}
 		if refuse {
 			a.WantCode, a.GotCode = ref.code, ref.code
@@ -144,8 +136,8 @@ func cleanAuthEvidence() BoltAuthEvidence {
 			}
 		} else {
 			a.Admit, a.Accepted = true, true
-			frames, bytes = frames+4, bytes+180
-			a.FramesAfter, a.BytesAfter = frames, bytes
+			commits, readTS = commits+1, readTS+1
+			a.CommitsAfter, a.ClockAfter = commits, readTS
 		}
 		ev.Arms = append(ev.Arms, a)
 	}
@@ -196,18 +188,18 @@ func TestBoltAuthSurface_OracleCanFail(t *testing.T) {
 			wantSub: "must be refused",
 		},
 		{
-			name: "refused arm leaked a WAL frame",
+			name: "refused arm published a commit",
 			mutate: func(e *BoltAuthEvidence) {
-				e.Arms[armIndex(e, "commit-after-logoff")].FramesAfter++
+				e.Arms[armIndex(e, "commit-after-logoff")].CommitsAfter++
 			},
-			wantSub: "appended 1 WAL frame",
+			wantSub: "published 1 commit",
 		},
 		{
-			name: "refused arm leaked WAL bytes",
+			name: "refused arm advanced the MVCC clock",
 			mutate: func(e *BoltAuthEvidence) {
-				e.Arms[armIndex(e, "logoff-then-run")].BytesAfter += 64
+				e.Arms[armIndex(e, "logoff-then-run")].ClockAfter += 64
 			},
-			wantSub: "appended 64 WAL byte",
+			wantSub: "advanced the MVCC clock by 64",
 		},
 		{
 			name: "unknown scheme mapped onto the wrong code",
@@ -226,12 +218,12 @@ func TestBoltAuthSurface_OracleCanFail(t *testing.T) {
 			wantSub: "was REFUSED",
 		},
 		{
-			name: "admitted write never reached the WAL",
+			name: "admitted write never published a commit",
 			mutate: func(e *BoltAuthEvidence) {
 				i := armIndex(e, "reauth-then-write")
-				e.Arms[i].FramesAfter = e.Arms[i].FramesBefore
+				e.Arms[i].CommitsAfter = e.Arms[i].CommitsBefore
 			},
-			wantSub: "appended NO WAL frame",
+			wantSub: "published NO commit",
 		},
 		{
 			name: "the state machine refused it, not the authentication gate",
@@ -278,7 +270,7 @@ func TestBoltAuthSurface_OracleCanFail(t *testing.T) {
 
 // TestBoltAuthSurface_NonVacuityCanFail proves the non-vacuity gate itself is
 // falsifiable: a battery that skipped an arm, never admitted anything, or never
-// moved the WAL counter must be reported rather than pass quietly.
+// moved the commit counter must be reported rather than pass quietly.
 func TestBoltAuthSurface_NonVacuityCanFail(t *testing.T) {
 	t.Parallel()
 
@@ -306,10 +298,10 @@ func TestBoltAuthSurface_NonVacuityCanFail(t *testing.T) {
 			wantSub: "both must be non-zero",
 		},
 		{
-			name: "the WAL counter never moved",
+			name: "the commit counter never moved",
 			mutate: func(e *BoltAuthEvidence) {
 				for i := range e.Arms {
-					e.Arms[i].FramesAfter = e.Arms[i].FramesBefore
+					e.Arms[i].CommitsAfter = e.Arms[i].CommitsBefore
 				}
 			},
 			wantSub: "not a live instrument",

@@ -14,18 +14,17 @@ package sim
 //	same-connection RYOW probes, plain writers/readers and overload traffic) →
 //	CHECKPOINT while that traffic is in flight → join every client and the
 //	server → CRASH the disk (a HOST crash, [SimDisk.CrashHost]) → reopen through real recovery
-//	(snapshot + WAL tail) → adjudicate → commit post-recovery beacons.
+//	(checkpoint + redo of the WAL tail) → adjudicate → commit post-recovery beacons.
 //
-// The run then forces ONE pure-snapshot crossing (rmp #2468): a checkpoint that
-// folds every committed op and empties the WAL, a crash, and a reopen that
-// replays nothing.
+// The run then forces ONE pure-checkpoint crossing: a checkpoint with nothing
+// committed after it, a crash, and a reopen whose redo applies nothing.
 //
 // # Why the checkpoint is in the cycle (rmp #2469)
 //
-// Without it every recovery re-derives the MVCC clock from a COMPLETE WAL, so
-// the case that matters is never entered: the prefix carrying the early
-// timestamps truncated away, leaving the snapshot manifest's recorded instant as
-// the only durable record of them. The checkpoint runs CONCURRENTLY with the
+// Without it every recovery re-derives the MVCC clock from a complete WAL, so
+// the case that matters is never entered: the commits before the checkpoint's
+// redo position are no longer scanned, leaving the checkpoint record's clock
+// floor as their only durable record. The checkpoint runs CONCURRENTLY with the
 // MVCC traffic — a checkpoint taken over a quiesced store proves nothing about a
 // production one — and the overlap is measured (the MVCC clock advances by one
 // per published commit) rather than assumed.
@@ -136,7 +135,7 @@ func productionProfileScenario() Scenario {
 		Name: ScenarioProductionProfile,
 		Description: "production profile: mixed transactional/batch/reader/overload population over the durable store, " +
 			"with crash cycles, checkpoints taken inside live traffic, transaction-granular durability adjudication, " +
-			"and MVCC clock/sequence recovery across the snapshot boundary",
+			"and MVCC clock recovery across the checkpoint boundary",
 		Mode:        ModeConcurrent,
 		DefaultSeed: 0x9600D0C5,
 		Connections: shortProductionProfile().connections,
@@ -162,13 +161,6 @@ type productionProfileCycleEvidence struct {
 	// question, and it holds even in the cycle where no commit happened to land
 	// inside the window.
 	clientsRunningAfterCheckpoint bool
-	// walBeforeCheckpoint / walAfterCheckpoint are the durable WAL byte lengths
-	// either side of the checkpoint: the prefix it reclaimed is the record it
-	// removed from the next recovery's reach.
-	walBeforeCheckpoint int64
-	walAfterCheckpoint  int64
-	// snapshotInstant is the MVCC instant the published image recorded.
-	snapshotInstant uint64
 	// contendedConnections is how many of this cycle's connections drew the
 	// contended-writer role. The draw is seeded, so a cycle can legitimately get
 	// NONE — the case that used to crash the process at the counter adjudication
@@ -183,30 +175,18 @@ type productionProfileCycleEvidence struct {
 	// the names the adjudication LOOKS UP.
 	contendedAcked int64
 	// recovery is what the post-crash reopen measured (rmp #2469).
-	recovery mvccRecoveryEvidence
-	// substrate is the MVCC-substrate telemetry watched across this cycle's
-	// RECOVERED store (rmp #2470): read once the reopen is complete and again
-	// after the post-recovery commits, both at genuinely quiescent points.
-	//
-	// It is scoped to ONE store instance deliberately. A crash replaces the graph
-	// wholesale and the substrate's counters — commits, the watermark, the vacuum's
-	// pass count — restart at zero with it, so folding readings from either side of
-	// a crash into one record would show the watermark moving BACKWARDS and the
-	// commit count collapsing, and would report the harness's own bookkeeping as an
-	// isolation defect.
-	substrate mvccSubstrateEvidence
+	recovery pagedClockRecovery
 }
 
 // productionProfileEvidence is what one profile run measured, across its crash
 // cycles and its forced pure-snapshot crossing.
 type productionProfileEvidence struct {
 	cycles []productionProfileCycleEvidence
-	// boundary is the measured pure-snapshot crossing (rmp #2468).
-	boundary snapshotBoundary
-	// crossing is the MVCC clock and sequence evidence of the recovery that
-	// crossing produced — the pure-snapshot case, which no MVCC scenario entered
-	// before rmp #2469.
-	crossing mvccRecoveryEvidence
+	// boundary is the measured pure-checkpoint crossing.
+	boundary checkpointBoundary
+	// crossing is the MVCC clock evidence of the recovery that crossing
+	// produced.
+	crossing pagedClockRecovery
 }
 
 // runProductionProfile executes the profile once and returns a report (nil ==
@@ -219,12 +199,12 @@ func runProductionProfile(ctx context.Context, seed uint64, size productionProfi
 // runProductionProfileEvidence is the body of [runProductionProfile], returning
 // the measurements as well as the verdict so a test can assert the run was not
 // vacuous — that a checkpoint really overlapped live MVCC traffic, that a
-// recovery really went through snapshot-plus-WAL-tail, and that one really went
-// through the snapshot alone.
+// recovery really went through checkpoint plus redo, and that one really went
+// through the checkpoint alone.
 func runProductionProfileEvidence(ctx context.Context, seed uint64, size productionProfileConfig) (*SimReport, productionProfileEvidence, error) {
 	disk := NewSimDisk(NewSeed(seed^durableDiskSeedMix), 0)
-	// FULL-STACK, not WAL-only: the cycle checkpoints, so the WAL prefix is
-	// truncated and recovery goes through the snapshot+WAL path (rmp #2469).
+	// The cycle checkpoints, so recovery starts at a checkpoint and redoes the
+	// WAL tail after it (rmp #2469).
 	cfg := fullStackStoreConfig()
 	var ev productionProfileEvidence
 
@@ -344,8 +324,8 @@ func runProductionProfileEvidence(ctx context.Context, seed uint64, size product
 		_ = srv.Close()
 		st.Crash()
 
-		// Reopen through real recovery — a published snapshot plus the WAL tail
-		// the checkpoint did not fold — and adjudicate at transaction
+		// Reopen through real recovery — the checkpointed data files plus the
+		// redo of the WAL tail after the checkpoint — and adjudicate at transaction
 		// granularity: acked ⊆ recovered ⊆ issued, refused ∩ recovered = ∅.
 		st2, err := OpenSimStore(disk, cfg)
 		if err != nil {
@@ -353,15 +333,7 @@ func runProductionProfileEvidence(ctx context.Context, seed uint64, size product
 		}
 		// Measured BEFORE any post-recovery commit: the image this recovery read
 		// and the clock and sequence it came up on (rmp #2469).
-		cyc.recovery, err = measureMVCCRecovery(disk, st2, fmt.Sprintf("cycle %d recovery", cycle))
-		if err != nil {
-			_ = st2.Close()
-			return nil, ev, err
-		}
-		// The recovered store is quiescent here: the reopen has completed and no
-		// client has been pointed at it yet (rmp #2470).
-		cyc.substrate.label = fmt.Sprintf("cycle %d recovered-store substrate", cycle)
-		cyc.substrate.observe(st2.Graph(), "post-recovery, before any commit", true)
+		cyc.recovery = measurePagedClockRecovery(st2, fmt.Sprintf("cycle %d recovery", cycle))
 		recovered, partial, err := recoveredPersonNames(ctx, st2.Engine())
 		if err != nil {
 			_ = st2.Close()
@@ -400,31 +372,24 @@ func runProductionProfileEvidence(ctx context.Context, seed uint64, size product
 			}
 		}
 
-		// Post-recovery commits, then adjudicate the MVCC clock and the
-		// transaction sequence against what the image carried (rmp #2469).
-		if err := cyc.recovery.observePostRecoveryCommits(ctx, disk, st2, mvccPostRecoveryBeacons); err != nil {
+		// Post-recovery commits, then adjudicate the MVCC clock against the floor
+		// the recovery restored (rmp #2469).
+		if err := cyc.recovery.observePostRecoveryCommits(ctx, st2, pagedClockBeacons); err != nil {
 			_ = st2.Close()
 			return nil, ev, err
 		}
-		violations = append(violations, checkMVCCRecovery(int64(cycle), &cyc.recovery)...)
-		// The beacons have returned, so the recovered store is quiescent again:
-		// in-flight commits must have drained back to zero, the watermark must have
-		// followed the commits that just published, and the integrity counters must
-		// still be zero (rmp #2470).
-		cyc.substrate.observe(st2.Graph(), "post-recovery, after beacon commits", true)
-		violations = append(violations, checkMVCCSubstrate(int64(cycle), &cyc.substrate)...)
+		violations = append(violations, checkPagedClockRecovery(int64(cycle), &cyc.recovery)...)
 		ev.cycles = append(ev.cycles, cyc)
 		_ = st2.Close()
 	}
 
-	// ONE forced pure-snapshot crossing (rmp #2468): a checkpoint that folds
-	// every committed op and empties the WAL, a crash, and a reopen that replays
-	// nothing — so the clock floor it comes up on can only have been reconciled
-	// from the instant the manifest recorded. No crash cycle can reach this
-	// state: which crash lands after which checkpoint, and how many WAL bytes it
-	// leaves, are properties of the seed.
+	// ONE forced pure-checkpoint crossing: a checkpoint with nothing committed
+	// after it, a crash, and a reopen whose redo applies nothing — so the clock
+	// floor it comes up on can only have come from the checkpoint record. No
+	// crash cycle can reach this state: which crash lands after which
+	// checkpoint is a property of the seed.
 	if len(violations) == 0 {
-		if err := crossProductionProfileSnapshot(ctx, disk, cfg, &violations, int64(size.cycles), &ev); err != nil {
+		if err := crossProductionProfileCheckpoint(ctx, disk, cfg, &violations, int64(size.cycles), &ev); err != nil {
 			return nil, ev, err
 		}
 	}
@@ -438,7 +403,7 @@ func runProductionProfileEvidence(ctx context.Context, seed uint64, size product
 			if c.commitsDuringCheckpoint > 0 {
 				overlapped++
 			}
-			if c.recovery.snapshotPlusWALTail() {
+			if c.recovery.checkpointPlusRedo() {
 				tails++
 			}
 		}
@@ -447,11 +412,11 @@ func runProductionProfileEvidence(ctx context.Context, seed uint64, size product
 				" taken over a quiesced store, so nothing was proven about a concurrent one")
 		}
 		if tails == 0 {
-			fail("snapshot+WAL-tail recovery", "no cycle recovered through a snapshot PLUS a replayed WAL tail:"+
+			fail("checkpoint+redo recovery", "no cycle recovered through a checkpoint PLUS a redone WAL tail:"+
 				" every recovery took a single path, so the two were never both exercised")
 		}
-		if !ev.crossing.pureSnapshot() {
-			fail("pure-snapshot recovery", "the forced crossing did not produce a pure-snapshot recovery (%s)",
+		if !ev.crossing.pureCheckpoint() {
+			fail("pure-checkpoint recovery", "the forced crossing did not produce a pure-checkpoint recovery (%s)",
 				ev.crossing.summary())
 		}
 	}
@@ -479,19 +444,13 @@ func runProductionProfileEvidence(ctx context.Context, seed uint64, size product
 // The wait for durable progress puts the checkpoint inside the traffic instead
 // of ahead of it; the MVCC clock either side of the call counts the commits that
 // were published while it ran; and the non-blocking read of committersDone
-// records that the population had not drained. The WAL lengths either side are
-// the prefix the checkpoint removed from the next recovery's reach.
+// records that the population had not drained.
 func productionProfileCheckpoint(disk *SimDisk, st *SimStore, cycle int, committersDone <-chan struct{}) (productionProfileCycleEvidence, error) {
 	cyc := productionProfileCycleEvidence{cycle: cycle}
-	dir := st.Config().dir
 
 	deadline := time.Now().Add(productionProfileWaitBudget)
 	waitForSyncProgress(disk, disk.SyncCount()+productionProfileCheckpointLead, deadline)
 
-	var err error
-	if cyc.walBeforeCheckpoint, err = simWALSize(disk, dir); err != nil {
-		return cyc, fmt.Errorf("WAL size before checkpoint: %w", err)
-	}
 	clockBefore := st.ClockNow()
 	if cpErr := st.Checkpoint(); cpErr != nil {
 		return cyc, cpErr
@@ -502,21 +461,15 @@ func productionProfileCheckpoint(disk *SimDisk, st *SimStore, cycle int, committ
 	default:
 		cyc.clientsRunningAfterCheckpoint = true
 	}
-	if cyc.walAfterCheckpoint, err = simWALSize(disk, dir); err != nil {
-		return cyc, fmt.Errorf("WAL size after checkpoint: %w", err)
-	}
-	if cyc.snapshotInstant, _, err = simSnapshotInstant(disk, dir); err != nil {
-		return cyc, err
-	}
 	return cyc, nil
 }
 
-// crossProductionProfileSnapshot performs the run's single forced crossing of
-// the snapshot boundary and adjudicates both halves of it: that the recovery
-// really was snapshot-sourced ([checkSnapshotSourcedRecovery], rmp #2468), and
-// that the MVCC clock and the transaction sequence it came up on were reconciled
-// against the image ([checkMVCCRecovery], rmp #2469).
-func crossProductionProfileSnapshot(
+// crossProductionProfileCheckpoint performs the run's single forced crossing of
+// the checkpoint boundary and adjudicates both halves of it: that the recovery
+// really was checkpoint-sourced ([checkCheckpointSourcedRecovery]), and that
+// the MVCC clock it came up on is at or above the restored floor
+// ([checkPagedClockRecovery], rmp #2469).
+func crossProductionProfileCheckpoint(
 	ctx context.Context,
 	disk *SimDisk,
 	cfg simStoreConfig,
@@ -528,24 +481,122 @@ func crossProductionProfileSnapshot(
 	if err != nil {
 		return fmt.Errorf("sim: production profile crossing open: %w", err)
 	}
-	// crossSnapshotBoundaryOn crashes st and returns its replacement.
-	st2, boundary, err := crossSnapshotBoundaryOn(disk, st, "production profile pure-snapshot crossing")
+	// crossCheckpointBoundaryOn crashes st and returns its replacement.
+	st2, boundary, err := crossCheckpointBoundaryOn(st, "production profile pure-checkpoint crossing")
 	if err != nil {
 		return err
 	}
 	defer func() { _ = st2.Close() }()
 	ev.boundary = boundary
-	*violations = append(*violations, checkSnapshotSourcedRecovery(tick, boundary)...)
+	*violations = append(*violations, checkCheckpointSourcedRecovery(tick, boundary)...)
 
-	ev.crossing, err = measureMVCCRecovery(disk, st2, "pure-snapshot crossing")
-	if err != nil {
+	ev.crossing = measurePagedClockRecovery(st2, "pure-checkpoint crossing")
+	if err := ev.crossing.observePostRecoveryCommits(ctx, st2, pagedClockBeacons); err != nil {
 		return err
 	}
-	if err := ev.crossing.observePostRecoveryCommits(ctx, disk, st2, mvccPostRecoveryBeacons); err != nil {
-		return err
-	}
-	*violations = append(*violations, checkMVCCRecovery(tick, &ev.crossing)...)
+	*violations = append(*violations, checkPagedClockRecovery(tick, &ev.crossing)...)
 	return nil
+}
+
+// pagedClockBeacons is how many transactions a scenario commits after a reopen
+// to observe the instants the recovered store publishes.
+const pagedClockBeacons = 4
+
+// tmplCreateMVCCBeacon is the post-recovery beacon write.
+const tmplCreateMVCCBeacon = "CREATE (n:MVCCBeacon {name:$name})"
+
+// pagedClockRecovery is the MVCC clock evidence of one reopen of a paged store
+// (rmp #2469): what the recovery restored, the clock the store came up on, and
+// the instants the first commits after it published.
+type pagedClockRecovery struct {
+	label string
+	// recovered, checkpointFound, commits and applied are the recovery's report:
+	// COMMIT records redone and op blocks applied.
+	recovered       bool
+	checkpointFound bool
+	commits         uint64
+	applied         uint64
+	// floor is the restored clock floor: the highest durable commit timestamp.
+	floor uint64
+	// atOpen is the clock's read timestamp right after the reopen.
+	atOpen uint64
+	// post holds the read timestamp after each post-recovery commit.
+	post []uint64
+}
+
+// measurePagedClockRecovery records what the reopen of st restored, before any
+// commit.
+func measurePagedClockRecovery(st *SimStore, label string) pagedClockRecovery {
+	e := pagedClockRecovery{label: label, floor: st.RecoveredMaxCommitTS(), atOpen: st.ClockNow()}
+	if out := st.Recovery(); out != nil {
+		e.recovered, e.checkpointFound = true, out.CheckpointFound
+		e.commits, e.applied = out.Stats.Commits, out.Stats.Applied
+	}
+	return e
+}
+
+// observePostRecoveryCommits commits n beacons through st's engine and records
+// the clock after each.
+func (e *pagedClockRecovery) observePostRecoveryCommits(ctx context.Context, st *SimStore, n int) error {
+	adapter := NewEngineAdapter(st.Engine())
+	for i := range n {
+		res, err := adapter.RunWrite(ctx, tmplCreateMVCCBeacon, map[string]any{"name": fmt.Sprintf("mvcc-beacon-%s-%d", e.label, i)})
+		if err != nil {
+			return fmt.Errorf("sim: %s: post-recovery commit %d: %w", e.label, i, err)
+		}
+		if err := res.Close(); err != nil {
+			return fmt.Errorf("sim: %s: post-recovery commit %d close: %w", e.label, i, err)
+		}
+		e.post = append(e.post, st.ClockNow())
+	}
+	return nil
+}
+
+// checkpointPlusRedo reports a recovery that started at a checkpoint and
+// redid committed work after it.
+func (e *pagedClockRecovery) checkpointPlusRedo() bool {
+	return e.recovered && e.checkpointFound && e.commits > 0
+}
+
+// pureCheckpoint reports a recovery that started at a checkpoint and redid
+// nothing.
+func (e *pagedClockRecovery) pureCheckpoint() bool {
+	return e.recovered && e.checkpointFound && e.commits == 0
+}
+
+// summary renders the evidence for a failure message.
+func (e *pagedClockRecovery) summary() string {
+	return fmt.Sprintf("%s: recovered=%t checkpoint found=%t commits redone=%d op blocks applied=%d floor=%d clock at open=%d post=%v",
+		e.label, e.recovered, e.checkpointFound, e.commits, e.applied, e.floor, e.atOpen, e.post)
+}
+
+// checkPagedClockRecovery adjudicates the recovered MVCC clock: a store must
+// come up reading at or above every durable commit timestamp (a lower clock
+// would let a new snapshot miss a recovered commit, or a new commit reuse a
+// durable instant), and every post-recovery commit must publish an instant
+// strictly above the floor and above the previous one.
+func checkPagedClockRecovery(tick int64, e *pagedClockRecovery) []Violation {
+	var vs []Violation
+	fail := func(format string, args ...any) {
+		vs = append(vs, Violation{
+			Kind: ViolationACIDDurability, Tick: tick, Op: "MVCC clock recovery",
+			Message: fmt.Sprintf(format, args...) + " (" + e.summary() + ")",
+		})
+	}
+	if e.atOpen < e.floor {
+		fail("the recovered clock reads %d, below the durable floor %d", e.atOpen, e.floor)
+	}
+	if len(e.post) == 0 {
+		fail("no post-recovery commit was observed")
+	}
+	prev := e.floor
+	for i, ts := range e.post {
+		if ts <= prev {
+			fail("post-recovery commit %d published at %d, not above %d", i, ts, prev)
+		}
+		prev = ts
+	}
+	return vs
 }
 
 // foldContendedCounters folds one cycle's acknowledged contended increments

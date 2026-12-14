@@ -1,43 +1,30 @@
 package sim
 
-// ddl_checkpoint_crash.go — DDL across the checkpoint/snapshot boundary
-// (rmp #2464).
+// ddl_checkpoint_crash.go — DDL across the checkpoint boundary of the paged
+// engine (rmp #2464, re-targeted by sprint 382 task 3476).
 //
-// Every scenario that issued DDL before this one ran WAL-ONLY, so recovery
-// always REPLAYED the OpCreateIndex/OpCreateConstraint frames and the snapshot
-// schema components (store/snapshot/constraints.go, indexdefs.go, indexes.go)
-// were never the source of a recovered index or constraint. That left the
-// single highest-value durability gap in the DST: the loss mode the
-// checkpointer's phase-3 self-sufficiency re-verification exists to prevent
-// (#1464/#1755 — truncating the WAL prefix that first DECLARED a constraint or
-// an index) was never exercised.
+// In each phase the scenario
 //
-// This scenario occupies exactly that intersection. In each phase it
-//
-//	issues DDL → writes data → publishes a real checkpoint that truncates the
-//	WAL prefix holding the DDL frames → crashes → reopens through real recovery
+//	issues DDL → writes data → runs a real checkpoint that moves the redo
+//	position past the DDL records → crashes → reopens through recovery
 //
 // and then adjudicates the recovered schema on four independent surfaces: the
 // index-vs-base-data seek/scan oracle ([CheckIndexConsistency]), the
 // schema-introspection oracle ([CheckSchemaIntrospection], rmp #2455 — SHOW
 // INDEXES / SHOW CONSTRAINTS and db.indexes() / db.constraints() against the
-// harness's own DDL model), the UNIQUE accept/reject adjudicator (modelled on
-// the per-op comparison [Simulator.runConstraintLoop] performs), and the
+// harness's own DDL model), the UNIQUE accept/reject adjudicator, and the
 // durable-image evidence itself.
 //
-// The last one is what separates testing the INTENDED path from testing that
-// it works somehow: the run measures the WAL byte image on the [SimDisk] before
-// and after every checkpoint and requires the reclaimed prefix to COVER the
-// offset at which the DDL frames ended, so the DDL is demonstrably gone from
-// the WAL before the crash. The pure-snapshot phase additionally requires the
-// reopen to replay ZERO WAL ops: the constraint and the indexes it then
-// enforces and serves can only have come from the published snapshot.
+// The last one separates testing the INTENDED path from testing that it works
+// somehow: the run records the WAL position the DDL records end at and
+// requires the recovery's redo position to lie at or past it, so the DDL is
+// never replayed — the schema the reopened store enforces was read from its
+// data files. The pure-checkpoint phase additionally requires recovery to
+// apply no redo op block at all.
 
 import (
 	"context"
 	"fmt"
-
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 )
 
 // ScenarioDDLCheckpointCrash is the catalogue key of the DDL-across-the-
@@ -52,11 +39,11 @@ const ddlCheckpointDiskSeedMix uint64 = 0xDD1C_9E67_0117_5A0F
 // The DDL this scenario declares. The constraint uses the modern
 // FOR … REQUIRE grammar and the two indexes cover both kinds — a default
 // (hash) index on a string property and an explicit btree index on a numeric
-// one — so the snapshot's indexdefs.bin round-trip is proven for each.
+// one — so both kinds are proven to survive the checkpoint boundary.
 //
 // ddlCheckpointCityIndexDDL and the constraint are declared in phase 1, BEFORE
-// the first snapshot; ddlCheckpointAgeIndexDDL is declared in phase 2, AFTER
-// it, so the second snapshot must fold a schema that the first one did not
+// the first checkpoint; ddlCheckpointAgeIndexDDL is declared in phase 2, AFTER
+// it, so the second checkpoint must flush a schema that the first one did not
 // carry.
 const (
 	ddlCheckpointConstraintDDL = "CREATE CONSTRAINT ddl_person_key_unique FOR (n:Person) REQUIRE n.key IS UNIQUE"
@@ -79,7 +66,7 @@ const ddlCheckpointCreate = "CREATE (:Person {key:$key, city:$city, age:$age})"
 
 // ddlCheckpointBatch is how many Persons each write burst commits. It is small
 // deliberately: the scenario's cost is dominated by the per-value index-seek
-// battery, and the property under test (schema surviving the snapshot
+// battery, and the property under test (schema surviving the checkpoint
 // boundary) does not grow more true with more rows.
 const ddlCheckpointBatch = 40
 
@@ -88,72 +75,40 @@ const ddlCheckpointBatch = 40
 // then diverge from the full scan.
 const ddlCheckpointCities = 5
 
-// ddlCheckpointStoreConfig is the FULL-STACK durable layout the scenario needs:
-// the WAL at db/wal and a published snapshot at db/snapshot, so a checkpoint
-// can truncate the WAL prefix and recovery goes through the full
-// [recovery.OpenFS] snapshot+WAL path. The graph is a SIMPLE directed graph,
-// matching the simulator's own durable shape.
+// ddlCheckpointStoreConfig is the store the scenario drives, in the
+// simulator's checkpoint directory.
 func ddlCheckpointStoreConfig() simStoreConfig {
-	return simStoreConfig{
-		graphConfig: adjlist.Config{},
-		dir:         defaultCheckpointDir,
-	}
+	return simStoreConfig{dir: defaultCheckpointDir}
 }
 
 // ddlCheckpointCrashScenario verifies that a schema declared BEFORE a
-// checkpoint survives the checkpoint's WAL-prefix truncation and a subsequent
-// crash — recovered from the snapshot's constraints.bin / indexdefs.bin /
-// indexes components rather than replayed from the WAL. It is deterministic
+// checkpoint survives a subsequent crash, recovered from the data files rather
+// than replayed from the WAL. It is deterministic
 // and bit-reproducible: single goroutine, no wall clock, every draw from the
 // run seed.
 func ddlCheckpointCrashScenario() Scenario {
 	return Scenario{
 		Name: ScenarioDDLCheckpointCrash,
-		Description: "DDL across the checkpoint/snapshot boundary: a UNIQUE constraint and two indexes declared before a " +
-			"checkpoint that truncates the WAL prefix declaring them, then crash + recovery from the snapshot alone",
+		Description: "DDL across the checkpoint boundary: a UNIQUE constraint and two indexes declared before a " +
+			"checkpoint that moves the redo position past them, then crash + recovery from the data files",
 		Mode:        ModeDeterministic,
 		DefaultSeed: 0xDD1C4B00,
 		run:         runDDLCheckpointCrash,
 	}
 }
 
-// ddlCheckpointOptions parameterises one run. The zero value is NOT the
-// scenario's configuration; use [defaultDDLCheckpointOptions].
+// ddlCheckpointOptions parameterises one run. The zero value is the
+// scenario's configuration.
 type ddlCheckpointOptions struct {
-	// damageSnapshot, when non-nil, is invoked on the durable image
-	// immediately after each checkpoint published its snapshot and before the
-	// crash. It is the second SENSITIVITY SEAM (rmp #2464): a test uses it to
-	// remove a published snapshot COMPONENT, so recovery is fed a snapshot
-	// that cannot carry the schema and the post-recovery oracles must fire.
-	// Nil — the scenario's own configuration — leaves the image untouched.
-	//
-	// An injector that removes something MUST declare the removal durable with
-	// [SimDisk.ArmRemoveWritebackForPath]. Since rmp #2536 an ordinary removal is
-	// reversible until its parent directory is fsync'd, and this seam runs BEFORE
-	// the crash, so an unarmed removal is liable to be undone by that very crash —
-	// which restores the component and leaves the sensitivity proof asserting
-	// nothing.
-	damageSnapshot func(disk *SimDisk, dir string)
 	// phases overrides the fixed phase plan. Nil selects [ddlCheckpointPhases],
 	// the scenario's own plan; a test supplies a DEGENERATE plan to prove the
 	// terminal non-vacuity gate is really wired into the run.
 	phases []ddlCheckpointPhase
-	// wireSchemaSpecs selects whether each checkpoint is published with the
-	// engine's constraint/index spec providers wired ([SimStore.Checkpoint]) or
-	// DELIBERATELY unwired ([SimStore.checkpointWithoutSchemaSpecs]). False is
-	// the first sensitivity seam: an unwired checkpoint publishes a snapshot
-	// with no constraints.bin / indexdefs.bin, the checkpointer's phase-3
-	// self-sufficiency re-verification then correctly REFUSES to truncate, and
-	// the WAL-prefix oracle below must fire.
-	wireSchemaSpecs bool
 }
 
-// defaultDDLCheckpointOptions is the scenario's own configuration: schema specs
-// wired, exactly as the production engine wiring does; the fixed phase plan;
-// and an undamaged durable image.
-func defaultDDLCheckpointOptions() ddlCheckpointOptions {
-	return ddlCheckpointOptions{wireSchemaSpecs: true}
-}
+// defaultDDLCheckpointOptions is the scenario's own configuration: the fixed
+// phase plan.
+func defaultDDLCheckpointOptions() ddlCheckpointOptions { return ddlCheckpointOptions{} }
 
 // plan returns the phase plan this run drives.
 func (o ddlCheckpointOptions) plan() []ddlCheckpointPhase {
@@ -175,26 +130,26 @@ type ddlCheckpointPhase struct {
 	// cross-check from this phase onwards, cumulative.
 	specs []IndexSpec
 	// tailWrites is how many Persons are committed AFTER the checkpoint and
-	// before the crash. Zero makes the reopen a PURE snapshot recovery (an
-	// empty WAL, zero ops replayed); a positive value leaves a genuine WAL
-	// suffix so the reopen exercises snapshot + WAL-tail recovery instead.
+	// before the crash. Zero makes the reopen a PURE checkpoint recovery (no
+	// committed transaction redone); a positive value leaves a genuine WAL suffix so the
+	// reopen exercises checkpoint + redo recovery instead.
 	tailWrites int
 }
 
 // ddlCheckpointPhases is the fixed, deterministic plan. Phase 1 declares the
-// constraint and the hash index before the first snapshot and crashes with an
-// EMPTY WAL, so the recovered schema can only have come from the snapshot.
-// Phase 2 declares a second (btree, numeric) index AFTER that snapshot and
-// crashes with a non-empty WAL suffix, so the mixed snapshot+WAL recovery path
-// is exercised too — and the second snapshot must fold a schema the first did
-// not carry.
+// constraint and the hash index before the first checkpoint and crashes with
+// nothing committed after it, so the recovered schema can only have come from
+// the data files. Phase 2 declares a second (btree, numeric) index AFTER that
+// checkpoint and crashes with a committed WAL suffix, so the checkpoint + redo
+// path is exercised too — and the second checkpoint must flush a schema the
+// first did not hold.
 func ddlCheckpointPhases() []ddlCheckpointPhase {
 	cityIdx := IndexSpec{Label: "Person", Property: "city"}
 	keyIdx := IndexSpec{Label: "Person", Property: "key"}
 	ageIdx := IndexSpec{Label: "Person", Property: "age", Numeric: true}
 	return []ddlCheckpointPhase{
 		{
-			name: "pure-snapshot",
+			name: "pure-checkpoint",
 			ddl:  []string{ddlCheckpointConstraintDDL, ddlCheckpointCityIndexDDL},
 			applyModel: func(m *SchemaModel) {
 				m.AddUniqueConstraint(ddlCheckpointConstraintName, "Person", "key")
@@ -204,7 +159,7 @@ func ddlCheckpointPhases() []ddlCheckpointPhase {
 			tailWrites: 0,
 		},
 		{
-			name: "snapshot+wal-tail",
+			name: "checkpoint+redo-tail",
 			ddl:  []string{ddlCheckpointAgeIndexDDL},
 			applyModel: func(m *SchemaModel) {
 				m.AddIndex(ddlCheckpointAgeIndexName, SchemaIndexBTree, "Person", "age")
@@ -216,36 +171,37 @@ func ddlCheckpointPhases() []ddlCheckpointPhase {
 }
 
 // ddlCheckpointCycleEvidence records what one phase actually did to the durable
-// image, so the oracles adjudicate MEASURED bytes rather than an assumption
-// that the machinery ran.
+// image, so the oracles adjudicate MEASURED positions rather than an
+// assumption that the machinery ran.
 type ddlCheckpointCycleEvidence struct {
 	// name is the phase name.
 	name string
-	// walBeforeDDL / walAfterDDL bracket the DDL statements: their difference
-	// is the durable byte range the OpCreateIndex/OpCreateConstraint frames
-	// occupy, and walAfterDDL is therefore the offset the checkpoint's
-	// reclaimed prefix must COVER for the DDL to be gone from the WAL.
-	walBeforeDDL int64
-	walAfterDDL  int64
-	// walBeforeCheckpoint / walAfterCheckpoint bracket the checkpoint.
-	walBeforeCheckpoint int64
-	walAfterCheckpoint  int64
-	// walOpsReplayed is how many WAL ops the post-crash reopen replayed. Zero
-	// on the pure-snapshot phase (everything came from the snapshot), positive
-	// on the phase that leaves a tail.
-	walOpsReplayed int
+	// ddlStart / ddlEnd bracket the DDL statements: the durable WAL position
+	// before and after them. ddlEnd is the position the recovery's redo
+	// position must reach for the DDL never to be replayed.
+	ddlStart int64
+	ddlEnd   int64
+	// checkpointed records that the phase's checkpoint completed.
+	checkpointed bool
+	// recovered, checkpointFound, redoLSN, commits and applied are the
+	// post-crash recovery's report: whether it ran, whether it started at a
+	// checkpoint record, its redo position, the committed transactions it
+	// redid, and the op blocks it applied (background maintenance included).
+	recovered       bool
+	checkpointFound bool
+	redoLSN         uint64
+	commits         uint64
+	applied         uint64
 	// dupRejected / freshAccepted count the two arms of the post-recovery
 	// UNIQUE adjudication.
 	dupRejected   int
 	freshAccepted int
-	// snapshotPublished records that the snapshot manifest existed on the
-	// SimDisk after the checkpoint.
-	snapshotPublished bool
 }
 
-// reclaimed is the number of WAL bytes the phase's checkpoint truncated away.
-func (c *ddlCheckpointCycleEvidence) reclaimed() int64 {
-	return c.walBeforeCheckpoint - c.walAfterCheckpoint
+// pure reports whether the phase's recovery started at a checkpoint and
+// redid no committed transaction: everything came from the data files.
+func (c *ddlCheckpointCycleEvidence) pure() bool {
+	return c.recovered && c.checkpointFound && c.commits == 0
 }
 
 // ddlCheckpointEvidence is the whole run's evidence, handed back to tests so
@@ -295,7 +251,7 @@ func runDDLCheckpointCrashWith(
 		next, cyc, report, err := runDDLCheckpointPhase(ctx, &env, &phase, &written)
 		st = next
 		ev.cycles = append(ev.cycles, cyc)
-		if cyc.reclaimed() > 0 {
+		if cyc.checkpointed {
 			ev.checkpoints++
 		}
 		if err != nil {
@@ -306,8 +262,8 @@ func runDDLCheckpointCrashWith(
 		}
 	}
 
-	// Assert-something-was-seen: the run must have published real checkpoints
-	// that really reclaimed WAL bytes, exercised BOTH recovery paths, and
+	// Assert-something-was-seen: the run must have run real checkpoints,
+	// exercised BOTH recovery paths, and
 	// driven both arms of the constraint adjudicator.
 	if v := checkDDLCheckpointNonVacuity(int64(len(ev.cycles)), len(plan), ev); len(v) > 0 {
 		return ev, ddlCheckpointReport(seed, int64(len(ev.cycles)), v), nil
@@ -345,53 +301,32 @@ func runDDLCheckpointPhase(
 	tick := int64(env.index)
 	report := func(v []Violation) *SimReport { return ddlCheckpointReport(env.seed, tick, v) }
 
-	// --- declare the schema, bracketed by the durable WAL image ---
-	before, err := simWALSize(disk, cfg.dir)
-	if err != nil {
-		return st, cyc, nil, fmt.Errorf("WAL size before DDL: %w", err)
-	}
-	cyc.walBeforeDDL = before
+	// --- declare the schema, bracketed by the durable WAL position ---
+	cyc.ddlStart = st.WAL().DurablePos()
 	for _, ddl := range phase.ddl {
 		if err := engineRunDDLOn(ctx, engine, ddl); err != nil {
 			return st, cyc, nil, fmt.Errorf("DDL %q: %w", ddl, err)
 		}
 	}
 	phase.applyModel(model)
-	if cyc.walAfterDDL, err = simWALSize(disk, cfg.dir); err != nil {
-		return st, cyc, nil, fmt.Errorf("WAL size after DDL: %w", err)
-	}
+	cyc.ddlEnd = st.WAL().DurablePos()
 
 	// --- write data the schema must maintain ---
 	if err := ddlCheckpointWriteBatch(ctx, engine, rnd, written, ddlCheckpointBatch); err != nil {
 		return st, cyc, nil, err
 	}
-	// Baseline BEFORE any snapshot: the schema must already be correct here, so
+	// Baseline BEFORE any checkpoint: the schema must already be correct here, so
 	// a post-recovery failure is unambiguously a checkpoint/recovery defect and
 	// not a DDL that never worked.
 	if v := ddlCheckpointAdjudicateSchema(tick, model, engine, phase.specs); len(v) > 0 {
 		return st, cyc, report(v), nil
 	}
 
-	// --- publish a real checkpoint and measure the WAL prefix it reclaims ---
-	if cyc.walBeforeCheckpoint, err = simWALSize(disk, cfg.dir); err != nil {
-		return st, cyc, nil, fmt.Errorf("WAL size before checkpoint: %w", err)
-	}
-	if err := ddlCheckpointPublish(st, env.opts); err != nil {
+	// --- run a real checkpoint ---
+	if err := st.Checkpoint(); err != nil {
 		return st, cyc, nil, fmt.Errorf("checkpoint: %w", err)
 	}
-	if cyc.walAfterCheckpoint, err = simWALSize(disk, cfg.dir); err != nil {
-		return st, cyc, nil, fmt.Errorf("WAL size after checkpoint: %w", err)
-	}
-	cyc.snapshotPublished = disk.Exists(cfg.dir + "/" + simSnapshotName + "/manifest.json")
-	if v := checkDDLFramesReclaimed(tick, &cyc); len(v) > 0 {
-		return st, cyc, report(v), nil
-	}
-	// Sensitivity seam only: remove a published snapshot component so recovery
-	// is fed an image that cannot carry the schema (see
-	// [ddlCheckpointOptions.damageSnapshot]).
-	if env.opts.damageSnapshot != nil {
-		env.opts.damageSnapshot(disk, cfg.dir)
-	}
+	cyc.checkpointed = true
 
 	// --- optional WAL tail, then the crash ---
 	if phase.tailWrites > 0 {
@@ -407,10 +342,16 @@ func runDDLCheckpointPhase(
 	if err != nil {
 		return nil, cyc, nil, fmt.Errorf("reopen after crash: %w", err)
 	}
-	cyc.walOpsReplayed = next.WALOps()
+	if out := next.Recovery(); out != nil {
+		cyc.recovered, cyc.checkpointFound, cyc.redoLSN = true, out.CheckpointFound, out.RedoLSN
+		cyc.commits, cyc.applied = out.Stats.Commits, out.Stats.Applied
+	}
 	engine = NewEngineAdapter(next.Engine())
 
 	// --- adjudicate the RECOVERED schema ---
+	if v := checkDDLBeforeRedo(tick, &cyc); len(v) > 0 {
+		return next, cyc, report(v), nil
+	}
 	if v := checkDDLRecoverySource(tick, phase.tailWrites == 0, &cyc); len(v) > 0 {
 		return next, cyc, report(v), nil
 	}
@@ -426,15 +367,6 @@ func runDDLCheckpointPhase(
 	}
 	*written++ // the accepted fresh key consumed one id
 	return next, cyc, nil, nil
-}
-
-// ddlCheckpointPublish runs one checkpoint, wired or (for the sensitivity seam)
-// deliberately unwired.
-func ddlCheckpointPublish(st *SimStore, opts ddlCheckpointOptions) error {
-	if opts.wireSchemaSpecs {
-		return st.Checkpoint()
-	}
-	return st.checkpointWithoutSchemaSpecs()
 }
 
 // ddlCheckpointAdjudicateSchema runs the two independent read-back oracles over
@@ -509,56 +441,39 @@ func runWriteCommitted(ctx context.Context, engine *EngineAdapter, query string,
 // oracles
 // ─────────────────────────────────────────────────────────────────────────────
 
-// checkDDLFramesReclaimed asserts the checkpoint truncated a WAL prefix that
-// COVERS the DDL frames — the difference between proving recovery used the
-// snapshot and merely observing that it worked somehow.
-//
-// The DDL frames occupy [walBeforeDDL, walAfterDDL) of the WAL, so a reclaimed
-// prefix of at least walAfterDDL bytes leaves none of them on disk. When the
-// checkpointer refuses to truncate — which is exactly what its phase-3
-// self-sufficiency re-verification does when the snapshot carries no
-// constraints.bin/indexdefs.bin for a graph that has constraints or indexes
-// (#1464/#1755) — the reclaimed prefix is 0 and this fires.
-func checkDDLFramesReclaimed(tick int64, cyc *ddlCheckpointCycleEvidence) []Violation {
-	const op = "DDL WAL-prefix reclamation"
+// checkDDLBeforeRedo asserts the recovery's redo position lies at or past the
+// end of the DDL records — the difference between proving the recovered schema
+// was read from the data files and merely observing that it worked somehow.
+func checkDDLBeforeRedo(tick int64, cyc *ddlCheckpointCycleEvidence) []Violation {
+	const op = "DDL before the redo position"
 	fail := func(format string, args ...any) []Violation {
 		return []Violation{{
 			Kind: ViolationACIDDurability, Tick: tick, Op: op,
 			Message: fmt.Sprintf("%s: ", cyc.name) + fmt.Sprintf(format, args...),
 		}}
 	}
-	if !cyc.snapshotPublished {
-		return fail("no snapshot manifest was published: the checkpoint never produced a durable image")
-	}
-	if cyc.walAfterDDL <= cyc.walBeforeDDL {
-		return fail("the DDL appended no durable WAL bytes (WAL %d -> %d): there is no DDL prefix to reclaim,"+
-			" so this phase would prove nothing", cyc.walBeforeDDL, cyc.walAfterDDL)
-	}
-	if cyc.walBeforeCheckpoint <= 0 {
-		return fail("the WAL was empty before the checkpoint: nothing could be truncated")
-	}
-	if cyc.reclaimed() <= 0 {
-		return fail("the checkpoint reclaimed 0 WAL bytes (WAL %d -> %d): the prefix that DECLARED the schema is"+
-			" still on disk, so a recovery would REPLAY the DDL instead of loading it from the snapshot",
-			cyc.walBeforeCheckpoint, cyc.walAfterCheckpoint)
-	}
-	if cyc.reclaimed() < cyc.walAfterDDL {
-		return fail("the checkpoint reclaimed %d WAL bytes but the DDL frames end at offset %d:"+
-			" the frames that declared the constraint/index survive in the WAL and would be replayed",
-			cyc.reclaimed(), cyc.walAfterDDL)
+	switch {
+	case !cyc.checkpointed:
+		return fail("the checkpoint never completed")
+	case cyc.ddlEnd <= cyc.ddlStart:
+		return fail("the DDL made no WAL position durable (%d -> %d): there is no DDL record to keep out of redo,"+
+			" so this phase would prove nothing", cyc.ddlStart, cyc.ddlEnd)
+	case !cyc.recovered || !cyc.checkpointFound:
+		return fail("the reopen did not recover from a checkpoint record (recovered=%t, found=%t)",
+			cyc.recovered, cyc.checkpointFound)
+	case cyc.redoLSN < uint64(cyc.ddlEnd):
+		return fail("recovery started redo at %d, before the DDL records end at %d: the schema was replayed,"+
+			" not read from the data files", cyc.redoLSN, cyc.ddlEnd)
 	}
 	return nil
 }
 
 // checkDDLRecoverySource asserts the reopen took the recovery path the phase
-// was built to exercise.
-//
-// pureSnapshot phases crash with an EMPTY WAL, so recovery must replay ZERO
-// ops: every label, property, index definition and constraint the recovered
-// engine then serves can only have come from the published snapshot. The
-// other phase deliberately leaves a WAL tail, so a zero replay there would mean
-// the tail was silently lost.
-func checkDDLRecoverySource(tick int64, pureSnapshot bool, cyc *ddlCheckpointCycleEvidence) []Violation {
+// was built to exercise: a pure phase redoes no committed transaction, so every
+// label, property, index and constraint the recovered engine serves came from
+// the data files; the other phase deliberately leaves a committed tail, so no
+// redone commit there would mean the tail was silently lost.
+func checkDDLRecoverySource(tick int64, pureCheckpoint bool, cyc *ddlCheckpointCycleEvidence) []Violation {
 	const op = "recovery source"
 	fail := func(format string, args ...any) []Violation {
 		return []Violation{{
@@ -566,20 +481,16 @@ func checkDDLRecoverySource(tick int64, pureSnapshot bool, cyc *ddlCheckpointCyc
 			Message: fmt.Sprintf("%s: ", cyc.name) + fmt.Sprintf(format, args...),
 		}}
 	}
-	if pureSnapshot {
-		if cyc.walAfterCheckpoint != 0 {
-			return fail("the WAL still holds %d bytes after the checkpoint, so this phase is not a PURE snapshot"+
-				" recovery and the zero-replay claim below would be meaningless", cyc.walAfterCheckpoint)
-		}
-		if cyc.walOpsReplayed != 0 {
-			return fail("recovery replayed %d WAL ops after a checkpoint that emptied the WAL:"+
-				" the graph did not come from the snapshot alone", cyc.walOpsReplayed)
+	if pureCheckpoint {
+		if !cyc.pure() {
+			return fail("recovery redid %d committed transaction(s) after a checkpoint with nothing committed"+
+				" after it: the graph did not come from the data files alone", cyc.commits)
 		}
 		return nil
 	}
-	if cyc.walOpsReplayed <= 0 {
-		return fail("recovery replayed %d WAL ops although the phase committed a post-checkpoint tail:"+
-			" the snapshot+WAL-tail path was NOT exercised (or the tail was lost)", cyc.walOpsReplayed)
+	if cyc.commits == 0 {
+		return fail("recovery redid no committed transaction although the phase committed a post-checkpoint tail:" +
+			" the checkpoint + redo path was NOT exercised (or the tail was lost)")
 	}
 	return nil
 }
@@ -588,7 +499,7 @@ func checkDDLRecoverySource(tick int64, pureSnapshot bool, cyc *ddlCheckpointCyc
 // and adjudicates the engine's accept/reject outcome against the harness's
 // prediction — the same comparison [Simulator.runConstraintLoop] makes per op,
 // narrowed to the one question this scenario asks: does the constraint that
-// crossed the snapshot boundary still bite?
+// crossed the checkpoint boundary still bite?
 //
 //   - heldKey is a key the recovered graph already carries, so the CREATE MUST
 //     be rejected and must leave exactly one node carrying it (an atomic
@@ -611,7 +522,7 @@ func checkUniqueStillEnforced(
 	dup := map[string]any{"key": heldKey, "city": "dup", "age": int64(0)}
 	if runWriteCommitted(ctx, engine, ddlCheckpointCreate, dup) {
 		fail("UNIQUE enforcement gap after recovery: a duplicate CREATE for the held key %q COMMITTED;"+
-			" the constraint did not survive the checkpoint/snapshot boundary", heldKey)
+			" the constraint did not survive the checkpoint boundary", heldKey)
 	} else {
 		rejected++
 	}
@@ -655,9 +566,8 @@ func ddlCheckpointCountByKey(ctx context.Context, engine *EngineAdapter, key str
 }
 
 // checkDDLCheckpointNonVacuity is the terminal assert-something-was-seen gate:
-// it requires the run to have published real checkpoints that really reclaimed
-// WAL bytes, to have exercised BOTH the pure-snapshot and the snapshot+WAL-tail
-// recovery paths, and to have driven both arms of the UNIQUE adjudicator. A run
+// it requires the run to have run real checkpoints, to have exercised BOTH the
+// pure-checkpoint and the checkpoint+redo recovery paths, and to have driven both arms of the UNIQUE adjudicator. A run
 // that silently exercised none of that would otherwise pass by doing nothing.
 func checkDDLCheckpointNonVacuity(tick int64, wantPhases int, ev *ddlCheckpointEvidence) []Violation {
 	const op = "ddl-checkpoint non-vacuity"
@@ -673,24 +583,24 @@ func checkDDLCheckpointNonVacuity(tick int64, wantPhases int, ev *ddlCheckpointE
 		return vs
 	}
 	if ev.checkpoints == 0 {
-		fail("no checkpoint reclaimed any WAL bytes: the snapshot path was never exercised")
+		fail("no checkpoint completed: the checkpoint path was never exercised")
 	}
 	var pure, tailed, dup, fresh int
 	for _, c := range ev.cycles {
-		if c.walAfterCheckpoint == 0 && c.walOpsReplayed == 0 {
+		if c.pure() {
 			pure++
 		}
-		if c.walOpsReplayed > 0 {
+		if c.commits > 0 {
 			tailed++
 		}
 		dup += c.dupRejected
 		fresh += c.freshAccepted
 	}
 	if pure == 0 {
-		fail("no phase recovered from the snapshot ALONE (an empty WAL and zero replayed ops)")
+		fail("no phase recovered from the data files ALONE (a checkpoint found and no committed transaction redone)")
 	}
 	if tailed == 0 {
-		fail("no phase recovered through the snapshot + WAL-tail path")
+		fail("no phase recovered through the checkpoint + redo path")
 	}
 	if dup == 0 {
 		fail("no duplicate was ever rejected after recovery: the UNIQUE constraint never bit")

@@ -27,7 +27,7 @@ func mvccCrashConfig(seed uint64) MVCCSessionsConfig {
 // TestMVCCSessionsCrash_Deterministic: same seed, same crash points, same
 // outcome — byte for byte — and the run is clean and non-vacuous.
 func TestMVCCSessionsCrash_Deterministic(t *testing.T) {
-	defer goleak.VerifyNone(t)
+	t.Cleanup(func() { goleak.VerifyNone(t) }) // registered first: runs after the stores closed by later cleanups
 	ctx := context.Background()
 	for _, seed := range []uint64{1, 7, 42} {
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
@@ -58,7 +58,7 @@ func TestMVCCSessionsCrash_Deterministic(t *testing.T) {
 // the auto-commit durability bracket structurally cannot produce), committed
 // pairs surviving recovery whole, and zero violations on HEAD.
 func TestMVCCSessionsCrash_TenCrashesOverlapping(t *testing.T) {
-	defer goleak.VerifyNone(t)
+	t.Cleanup(func() { goleak.VerifyNone(t) }) // registered first: runs after the stores closed by later cleanups
 	res, err := RunMVCCSessions(context.Background(), mvccCrashConfig(7))
 	if err != nil {
 		t.Fatalf("run: %v", err)
@@ -87,7 +87,7 @@ func TestMVCCSessionsCrash_TenCrashesOverlapping(t *testing.T) {
 // bookkeeping holds as committed exists on the engine — half a multi-statement
 // transaction, the state a broken replay would produce.
 func TestMVCCSessionsCrash_TornTransactionInjection(t *testing.T) {
-	defer goleak.VerifyNone(t)
+	t.Cleanup(func() { goleak.VerifyNone(t) }) // registered first: runs after the stores closed by later cleanups
 	h, s := injectionHarness(t)
 	mustExecCommit(t, s.sess, "CREATE (n:Person {name:'mv-s0-pa0', age:1})", nil)
 	h.pairs = append(h.pairs, mvccPair{a: "mv-s0-pa0", b: "mv-s0-pb0", foldSeq: 0})
@@ -109,7 +109,7 @@ func TestMVCCSessionsCrash_TornTransactionInjection(t *testing.T) {
 // whole transaction the engine does not (an acknowledged commit lost by
 // recovery).
 func TestMVCCSessionsCrash_LostCommittedTransactionInjection(t *testing.T) {
-	defer goleak.VerifyNone(t)
+	t.Cleanup(func() { goleak.VerifyNone(t) }) // registered first: runs after the stores closed by later cleanups
 	h, _ := injectionHarness(t)
 	// The oracle acknowledges a transaction the engine never saw.
 	h.oracle.ApplyCreate(tmplCreatePerson, map[string]any{"name": "ghost", "age": int64(1)})
@@ -142,7 +142,7 @@ func TestMVCCSessionsCrash_LostCommittedTransactionInjection(t *testing.T) {
 // seeds 500 and 572 run the SAME shape with crash injection OFF, which is what
 // proves the finding was never crash-specific.
 func TestMVCCSessionsCrash_ValuePreservingSetSeeds(t *testing.T) {
-	defer goleak.VerifyNone(t)
+	t.Cleanup(func() { goleak.VerifyNone(t) }) // registered first: runs after the stores closed by later cleanups
 	ctx := context.Background()
 	for _, tc := range []struct {
 		name string
@@ -219,7 +219,7 @@ func mvccDeepConfig(seed uint64) MVCCSessionsConfig {
 // NO TICK IS ASSERTED, for the reason given on
 // [TestMVCCSessionsCrash_SplitLifePairSeeds].
 func TestMVCCSessionsCrash_InboundArcLeakSeeds(t *testing.T) {
-	defer goleak.VerifyNone(t)
+	t.Cleanup(func() { goleak.VerifyNone(t) }) // registered first: runs after the stores closed by later cleanups
 	ctx := context.Background()
 	for _, seed := range []uint64{447, 760} {
 		t.Run(fmt.Sprintf("nocrash/seed=%d", seed), func(t *testing.T) {
@@ -273,7 +273,7 @@ func TestMVCCSessionsCrash_InboundArcLeakSeeds(t *testing.T) {
 // rollback here — as the two sibling gates do, correctly, for their own
 // mechanisms — would gate on the wrong outcome.
 func TestMVCCSessionsCrash_RefusedNodeRemovalSeeds(t *testing.T) {
-	defer goleak.VerifyNone(t)
+	t.Cleanup(func() { goleak.VerifyNone(t) }) // registered first: runs after the stores closed by later cleanups
 	ctx := context.Background()
 	for _, seed := range []uint64{790} {
 		t.Run(fmt.Sprintf("crash/seed=%d", seed), func(t *testing.T) {
@@ -288,10 +288,11 @@ func TestMVCCSessionsCrash_RefusedNodeRemovalSeeds(t *testing.T) {
 				t.Fatalf("violations=%v", res.Violations)
 			}
 			// Non-vacuity: the run must have reached the far end of its tick
-			// budget, must have crashed, and must have DOOMED a transaction —
-			// a refused removal on a doomed transaction is the whole mechanism,
-			// so a schedule with no conflicts cannot exercise it.
-			if res.TxCommitted == 0 || res.TxConflicted == 0 || res.TxDoomed == 0 ||
+			// budget, must have crashed, and must have refused a transaction
+			// with a conflict. (On the paged engine a refused write fails its
+			// own statement, so no transaction runs on doomed and TxDoomed stays
+			// 0; the refused removal is exercised as a conflicted transaction.)
+			if res.TxCommitted == 0 || res.TxConflicted == 0 ||
 				res.Crashes == 0 || res.Statements < 400 {
 				t.Fatalf("run did not exercise the reproducer: %+v", res)
 			}
@@ -300,7 +301,7 @@ func TestMVCCSessionsCrash_RefusedNodeRemovalSeeds(t *testing.T) {
 }
 
 func TestMVCCSessionsCrash_SplitLifePairSeeds(t *testing.T) {
-	defer goleak.VerifyNone(t)
+	t.Cleanup(func() { goleak.VerifyNone(t) }) // registered first: runs after the stores closed by later cleanups
 	ctx := context.Background()
 	for _, tc := range []struct {
 		name string

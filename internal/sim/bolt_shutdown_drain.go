@@ -18,19 +18,19 @@ package sim
 //
 // [server.Server.Shutdown] was likewise never called: [SimServer.Close] cancels
 // the serve context and closes the listener, which is the OTHER documented stop
-// path, and ST3 ([checkpointTeardownScenario]) closes the store directly with
-// db.CloseCtx while the server keeps serving — deliberately racing the close
-// against in-flight commits to exercise store.DB's own quiesce. ST3 is therefore
+// path, and ST3 ([checkpointTeardownScenario]) closes the store directly while
+// the server keeps serving — deliberately racing the close against in-flight
+// commits to exercise the paged store's own wait for transactions. ST3 is therefore
 // the INVERSE of this file and is left exactly as it is: it tests what happens
 // when the store is torn down UNDER a live server, and this file tests the
 // ordering that stops that from happening.
 //
 // # What is already covered elsewhere, and is not re-covered here
 //
-//   - db_teardown.go (rmp #2475) drives store.DB's OWN teardown variants: a
-//     cancelled context, N concurrent Close/CloseCtx callers, a commit parked
+//   - db_teardown.go (rmp #2475) drives the paged store's OWN teardown
+//     variants: a cancelled context, N concurrent closers, a commit parked
 //     inside its fsync, and the identity of the value the sync.Once publishes.
-//     Every one of those is a property of store.DB, reached without a server.
+//     Every one of those is a property of the store, reached without a server.
 //   - bolt/server/shutdown_closer_test.go drains an IDLE connection set and then
 //     asserts the WAL is closed; serve_ctx_cancel_closer_test.go does the same
 //     for ctx cancellation and counts the closer's Close calls.
@@ -173,9 +173,9 @@ package sim
 //     control produces it deliberately by closing the store with a live client
 //     mid-session, which is what proves the clause can fail.
 //   - at the STORE, the identity of the error is checkable: after the teardown the
-//     arm attempts one commit through the transaction layer and requires
-//     errors.Is(err, wal.ErrWriterClosed). That is both the proof the WAL really
-//     closed and the proof the writer-closed detector is not blind.
+//     arm attempts one commit through the transaction layer and requires a
+//     closed store's refusal ([simStoreClosedErr]). That is both the proof the
+//     store really closed and the proof the closed-store detector is not blind.
 //
 // # Determinism
 //
@@ -194,6 +194,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"regexp"
 	"runtime"
 	"slices"
 	"sort"
@@ -204,7 +205,6 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/internal/clock"
-	"github.com/FlavioCFOliveira/GoGraph/store"
 	"github.com/FlavioCFOliveira/GoGraph/store/checkpoint"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
@@ -269,7 +269,7 @@ const (
 	boltDrainPhasePre = "pre"
 	// boltDrainPhaseWALSuffix is a statement committed AFTER the arm's one
 	// checkpoint, so it lives only in the WAL suffix. It is what stops the
-	// durability clause being answered by the published snapshot underneath it.
+	// durability clause being answered by the checkpointed data files alone.
 	boltDrainPhaseWALSuffix = "wal-suffix"
 	// boltDrainPhaseInFlight is the statement parked inside its WAL fsync when the
 	// teardown began.
@@ -433,8 +433,8 @@ type boltDrainCloseBody struct {
 	AfterShutdownReturned bool
 }
 
-// boltDrainCloser is the [io.Closer] the server owns. It wraps the real
-// [store.DB] teardown and records, per invocation, who called it and what the
+// boltDrainCloser is the [io.Closer] the server owns. It wraps the paged
+// store's real shutdown and records, per invocation, who called it and what the
 // connection drain looked like at that instant.
 //
 // # Concurrency contract
@@ -630,9 +630,9 @@ type BoltDrainEvidence struct {
 
 	// AckedAfterCheckpoint is how many acknowledged commits landed after the arm's
 	// one checkpoint and therefore live ONLY in the WAL suffix. Without at least
-	// one, every acked name could come back from the published snapshot and a WAL
-	// close that flushed nothing would satisfy the durability clause — the same
-	// measurement db_teardown.go records for its own arms.
+	// one, every acked name could come back from the checkpointed data files and
+	// a close that secured nothing would satisfy the durability clause — the
+	// same measurement db_teardown.go records for its own arms.
 	AckedAfterCheckpoint int
 
 	// ConnsAccepted / ConnsClosed / ConnsPeak / ConnsLiveAtEnd are the connection
@@ -712,18 +712,17 @@ type BoltDrainEvidence struct {
 
 	// PostCloseCommitErr renders what a commit attempted through the transaction
 	// layer AFTER the teardown returned, and PostCloseCommitRefused whether it was
-	// refused with [wal.ErrWriterClosed]. This is the one place the writer-closed
-	// error is identifiable at all (over the wire it is sanitised), so it is both
-	// the proof the WAL closed and the proof the detector is not blind.
+	// refused as a closed store's ([simStoreClosedErr]). This is the one place the
+	// closed-store error is identifiable at all (over the wire it is sanitised),
+	// so it is both the proof the store closed and the proof the detector is not
+	// blind.
 	PostCloseCommitErr     string
 	PostCloseCommitRefused bool
 
 	// LoopAliveBeforeTeardown is the liveness probe taken BEFORE the teardown (a
 	// checkpoint request succeeded, so there was a goroutine to join), and
 	// LoopStoppedAfterTeardown the join verdict (a request afterwards returned
-	// [checkpoint.ErrCheckpointerStopped]). A WAL-closed error instead would mean
-	// the loop outlived the WAL — the failure the composed teardown exists to
-	// prevent.
+	// [checkpoint.ErrPagedClosed]).
 	LoopAliveBeforeTeardown  bool
 	LoopStoppedAfterTeardown bool
 
@@ -753,10 +752,11 @@ type BoltDrainEvidence struct {
 	// created first. The same limitation, from the same counter, is documented in
 	// bolt_auth_surface.go and schema_mutation.go.
 	WALBytes int
-	// SnapshotPublished records whether a snapshot manifest sits beside the WAL,
-	// and ReopenClean whether recovery reported a clean image.
-	SnapshotPublished bool
-	ReopenClean       bool
+	// CheckpointFound records whether the reopen's recovery started at a
+	// checkpoint record, and ReopenClean whether recovery reported a clean
+	// image.
+	CheckpointFound bool
+	ReopenClean     bool
 }
 
 // String renders the evidence for a failure message or a test log.
@@ -808,8 +808,12 @@ func (e *BoltDrainEvidence) String() string {
 	fmt.Fprintf(&b, "\n  shutdown: calls=%d distinct-errs=%d first-nil=%t drain-timeout=%t ctx=%t close-fault=%t budget=%s by-cancel=%t",
 		e.ShutdownCalls, e.DistinctShutdownErrs, e.ShutdownFirstNil, e.ShutdownErrIsDrainTimeout,
 		e.ShutdownErrIsCtx, e.ShutdownErrIsCloseFault, e.ShutdownExpiryBudget, e.ShutdownExpiryByCancel)
-	fmt.Fprintf(&b, "\n    errs=%q", e.ShutdownErrs)
-	fmt.Fprintf(&b, "\n  serve exit: err=%q close-fault=%t", e.ServeExitErr, e.ServeExitErrIsCloseFault)
+	errs := make([]string, len(e.ShutdownErrs))
+	for i, s := range e.ShutdownErrs {
+		errs[i] = boltDrainSeedPureErr(s)
+	}
+	fmt.Fprintf(&b, "\n    errs=%q", errs)
+	fmt.Fprintf(&b, "\n  serve exit: err=%q close-fault=%t", boltDrainSeedPureErr(e.ServeExitErr), e.ServeExitErrIsCloseFault)
 	b.WriteString("\n  commits:")
 	for i := range e.Commits {
 		c := &e.Commits[i]
@@ -826,8 +830,8 @@ func (e *BoltDrainEvidence) String() string {
 		e.LoopAliveBeforeTeardown, e.LoopStoppedAfterTeardown)
 	fmt.Fprintf(&b, "\n  durability: issued=%d acked=%d recovered=%d missing=%v phantom=%v partial=%v",
 		len(e.IssuedNames), len(e.AckedNames), len(e.RecoveredNames), e.MissingAcked, e.PhantomNames, e.PartialNames)
-	fmt.Fprintf(&b, "\n    wal-image-nonempty=%t wal-ops-replayed=%d snapshot=%t reopen-clean=%t",
-		e.WALBytes > 0, e.RecoveredWALOps, e.SnapshotPublished, e.ReopenClean)
+	fmt.Fprintf(&b, "\n    wal-image-nonempty=%t wal-records-scanned=%d checkpoint=%t reopen-clean=%t",
+		e.WALBytes > 0, e.RecoveredWALOps, e.CheckpointFound, e.ReopenClean)
 	return b.String()
 }
 
@@ -913,15 +917,6 @@ type BoltDrainConfig struct {
 	// Fleet drives several concurrent committers instead of the deterministic
 	// single-commit geometry. NOT bit-reproducible.
 	Fleet bool
-	// SkipCheckpointer stands the store up with NO checkpointer at all: no loop, no
-	// published snapshot, and recovery through WAL replay alone. It is the A/B seam
-	// for attributing a lost commit to the checkpoint interaction rather than to the
-	// drain, and it is deliberately a configuration rather than a separate code path
-	// so the two sides differ in exactly one thing.
-	//
-	// It is not a shipped arm: with no snapshot and no loop to join, the coverage gate
-	// fires on nonvacuity-snapshot and nonvacuity-loop by design.
-	SkipCheckpointer bool
 }
 
 // boltDrainArmConfig returns the canonical configuration for a named arm, so the
@@ -967,20 +962,20 @@ var boltDrainArms = []string{
 // boltDrainRunner owns one arm's durable stack, its server, and the evidence it
 // is filling in.
 type boltDrainRunner struct {
-	cfg      BoltDrainConfig
-	scfg     simStoreConfig
-	disk     *SimDisk
-	st       *SimStore
-	cp       *checkpoint.Checkpointer[string, float64]
-	cpCancel context.CancelFunc
-	db       *store.DB
-	probe    *boltDrainCloser
-	conns    *boltDrainConnTracker
-	srv      *SimServer
-	seed     *Seed
-	ev       *BoltDrainEvidence
-	idle     []*WireClient
-	gate     *SyncGate
+	cfg     BoltDrainConfig
+	scfg    simStoreConfig
+	disk    *SimDisk
+	st      *SimStore
+	cp      *checkpoint.Paged
+	walPath string
+	db      io.Closer
+	probe   *boltDrainCloser
+	conns   *boltDrainConnTracker
+	srv     *SimServer
+	seed    *Seed
+	ev      *BoltDrainEvidence
+	idle    []*WireClient
+	gate    *SyncGate
 	// shutdownErrs are the errors every Shutdown call returned, in call order. They
 	// are kept as VALUES (not rendered text) because the identity clause compares
 	// them by pointer.
@@ -1018,14 +1013,9 @@ func RunBoltShutdownDrain(ctx context.Context, cfg BoltDrainConfig) (*BoltDrainE
 	return r.ev, nil
 }
 
-// openBoltDrainRunner stands up the durable stack: a full-stack store on a fresh
-// SimDisk, a checkpointer started over it with the same seams
-// [SimStore.Checkpoint] uses, the composed [store.DB] that owns their teardown,
-// and a server that owns the DB.
-//
-// The checkpointer's Config carries no MaxAge and no Interval, so the loop fires
-// only on an explicit Trigger. That is what makes the fsync ordinals exact: no
-// background publish can consume the Sync a gate or a fault is waiting on.
+// openBoltDrainRunner stands up the durable stack: a paged store on a fresh
+// SimDisk, its checkpointer, and a server that owns the store's shutdown as its
+// Closer.
 func openBoltDrainRunner(cfg BoltDrainConfig) (*boltDrainRunner, error) {
 	scfg := fullStackStoreConfig()
 	disk := NewSimDisk(NewSeed(cfg.Seed^boltDrainDiskSeedMix), 0) // faultRate 0: only an armed fault fires
@@ -1034,49 +1024,26 @@ func openBoltDrainRunner(cfg BoltDrainConfig) (*boltDrainRunner, error) {
 		return nil, fmt.Errorf("sim: bolt-drain[%s] open store: %w", cfg.Arm, err)
 	}
 
-	var cp *checkpoint.Checkpointer[string, float64]
-	var cpCancel context.CancelFunc
-	if !cfg.SkipCheckpointer {
-		var unusedMu sync.Mutex
-		cp = checkpoint.New[string, float64](
-			checkpoint.Config{Dir: scfg.dir}, st.graph, st.wlog, &unusedMu,
-			checkpoint.WithCommitSerialiser[string, float64](st.store.RunUnderCommitLock),
-			checkpoint.WithMapperCodec[string, float64](st.store.Codec()),
-			checkpoint.WithWeightCodec[string, float64](st.store.WeightCodec()),
-			checkpoint.WithSnapshotFS[string, float64](simCheckpointBackend[string, float64]{disk: disk}),
-			checkpoint.WithConstraintSpecs[string, float64](st.engine.ConstraintSpecsForSnapshot),
-			checkpoint.WithIndexSpecs[string, float64](st.engine.IndexSpecsForSnapshot),
-		)
-		var cpCtx context.Context
-		cpCtx, cpCancel = context.WithCancel(context.Background())
-		cp.Start(cpCtx)
-	}
-
-	// The crash-safe teardown owner, wired exactly as an embedder would: stop the
-	// checkpoint goroutine, then close the WAL under the store's commit-lock
-	// quiesce. No WithFinalCheckpoint: this arm's subject is the WAL close, and a
-	// final checkpoint would fold the whole WAL suffix into a fresh snapshot and
-	// leave the durability clause answered by the snapshot instead (the same
-	// measurement db_teardown.go records for its own arms).
-	dbOpts := []store.Option{store.WithQuiesce(st.store.RunUnderCommitLock)}
-	if cp != nil {
-		dbOpts = append(dbOpts, store.WithCheckpointer(cp))
-	}
-	db := store.New(st.wlog, dbOpts...)
+	// The paged engine's own checkpointer: its loop runs with the store and
+	// fires on an explicit Trigger only (the store's checkpoint interval and WAL
+	// threshold are out of reach of a run), so no background checkpoint can
+	// consume the Sync a gate or a fault is waiting on. The crash-safe teardown
+	// owner is the paged store's own shutdown (storage format §15.8: final
+	// checkpoint, goroutines stopped, WAL closed), handed to the server as its
+	// Closer.
+	cp := st.Paged().Components().Checkpoint
+	db := simPagedCloser{g: st.Paged()}
 
 	conns := &boltDrainConnTracker{}
 	probe := &boltDrainCloser{inner: db, conns: conns, failCloses: cfg.FailClose}
 	srv, err := NewSimServerOwnedCloser(st.Engine(), clock.Real(), probe, conns.wrap)
 	if err != nil {
-		if cpCancel != nil {
-			cpCancel()
-		}
 		_ = st.Close()
 		return nil, fmt.Errorf("sim: bolt-drain[%s] server: %w", cfg.Arm, err)
 	}
 
 	return &boltDrainRunner{
-		cfg: cfg, scfg: scfg, disk: disk, st: st, cp: cp, cpCancel: cpCancel,
+		cfg: cfg, scfg: scfg, disk: disk, st: st, cp: cp, walPath: st.WALPath(),
 		db: db, probe: probe, conns: conns, srv: srv,
 		seed: NewSeed(cfg.Seed),
 		ev: &BoltDrainEvidence{
@@ -1103,12 +1070,6 @@ func (r *boltDrainRunner) release() {
 		r.gate.Release()
 	}
 	_ = r.srv.Close()
-	if r.cp != nil {
-		r.cp.Stop()
-	}
-	if r.cpCancel != nil {
-		r.cpCancel()
-	}
 	_ = r.db.Close()
 	_ = r.st.Close()
 }
@@ -1605,9 +1566,6 @@ func (r *boltDrainRunner) joinServe() {
 // teardown, so "the loop was joined" is not a statement about a loop that never
 // started.
 func (r *boltDrainRunner) probeLoopAlive() {
-	if r.cp == nil {
-		return // no checkpointer wired: nothing to probe and nothing to join
-	}
 	r.ev.LoopAliveBeforeTeardown = r.cp.Trigger() == nil
 }
 
@@ -1622,13 +1580,11 @@ func (r *boltDrainRunner) finish(ctx context.Context) error {
 	r.ev.ConnsLiveAtEnd = r.conns.live.Load()
 
 	r.probeDialAfterTeardown()
-	if r.cp != nil {
-		r.ev.LoopStoppedAfterTeardown = errors.Is(r.cp.Trigger(), checkpoint.ErrCheckpointerStopped)
-	}
+	r.ev.LoopStoppedAfterTeardown = errors.Is(r.cp.Trigger(), checkpoint.ErrPagedClosed)
 
 	postErr := r.postCloseCommit(ctx)
 	r.ev.PostCloseCommitErr = errText(postErr)
-	r.ev.PostCloseCommitRefused = errors.Is(postErr, wal.ErrWriterClosed)
+	r.ev.PostCloseCommitRefused = simStoreClosedErr(postErr)
 
 	for i := range r.ev.Commits {
 		c := &r.ev.Commits[i]
@@ -1650,14 +1606,24 @@ func (r *boltDrainRunner) finish(ctx context.Context) error {
 	return r.readRecovered(ctx)
 }
 
+// boltDrainFrameIndex matches the page-cache frame index a paged store's
+// write-back error names ("write back frame 10").
+var boltDrainFrameIndex = regexp.MustCompile(`frame \d+`)
+
+// boltDrainSeedPureErr renders a teardown error for the evidence with the
+// page-cache frame index masked: which frame a faulted final checkpoint was
+// writing back depends on the cache's frame placement, not on the seed, so an
+// unmasked rendering is not byte-identical across two runs of one seed.
+func boltDrainSeedPureErr(s string) string { return boltDrainFrameIndex.ReplaceAllString(s, "frame N") }
+
 // postCloseCommit attempts one commit through the transaction layer after the
 // teardown. It goes to the STORE, not over the wire, because the wire cannot
-// carry the answer: [wal.ErrWriterClosed] is sanitised into a generic
-// internal-error message before a client sees it (bolt/server/session.go:1945).
-// Here the error's identity is checkable, which is what makes the writer-closed
-// detector demonstrably able to see one.
+// carry the answer: a store error is sanitised into a generic internal-error
+// message before a client sees it (bolt/server/session.go:1945). Here the
+// error's identity is checkable, which is what makes the closed-store detector
+// demonstrably able to see one.
 func (r *boltDrainRunner) postCloseCommit(ctx context.Context) error {
-	tx, err := r.st.store.BeginCtx(ctx)
+	tx, err := r.st.Store().BeginCtx(ctx)
 	if err != nil {
 		return err
 	}
@@ -1668,20 +1634,19 @@ func (r *boltDrainRunner) postCloseCommit(ctx context.Context) error {
 	return tx.Commit()
 }
 
-// readRecovered reopens the SimDisk image through real recovery (snapshot + WAL
-// suffix, or WAL-only when no snapshot was published) and records what came back.
+// readRecovered reopens the SimDisk image through real recovery and records
+// what came back.
 // The reference for the durability clause is the harness's OWN acked set, never
 // the engine's view of itself.
 func (r *boltDrainRunner) readRecovered(ctx context.Context) error {
-	walPath := walPathFor(r.scfg.dir)
-	if r.disk.Exists(walPath) {
+	walPath := r.walPath
+	if r.disk.Exists(wal.ControlPath(walPath)) {
 		image, rerr := simWALFrameImage(r.disk, walPath, r.disk.ReadFile)
 		if rerr != nil {
 			return fmt.Errorf("sim: bolt-drain[%s] read WAL image: %w", r.cfg.Arm, rerr)
 		}
 		r.ev.WALBytes = len(image)
 	}
-	r.ev.SnapshotPublished = hasDurableSnapshot(r.disk, r.scfg.dir)
 
 	st2, err := OpenSimStore(r.disk, r.scfg)
 	if err != nil {
@@ -1690,6 +1655,7 @@ func (r *boltDrainRunner) readRecovered(ctx context.Context) error {
 	defer func() { _ = st2.Close() }()
 	r.ev.RecoveredWALOps = st2.WALOps()
 	r.ev.ReopenClean = st2.Clean()
+	r.ev.CheckpointFound = st2.Recovery() != nil && st2.Recovery().CheckpointFound
 
 	names, partial, err := boltDrainRecoveredNames(ctx, st2)
 	if err != nil {
@@ -2229,7 +2195,7 @@ func checkBoltDrainDurability(e *BoltDrainEvidence) []Violation {
 		v = append(v, Violation{
 			Kind: ViolationACIDConsistency, Op: boltDrainOp(e.Arm, "reopen-unclean"),
 			Message: fmt.Sprintf("recovery reported a NON-CLEAN durable image after the teardown "+
-				"(%d WAL ops replayed, snapshot=%t)", e.RecoveredWALOps, e.SnapshotPublished),
+				"(%d WAL records scanned, checkpoint=%t)", e.RecoveredWALOps, e.CheckpointFound),
 		})
 	}
 	return v
@@ -2242,7 +2208,7 @@ func checkBoltDrainResidue(e *BoltDrainEvidence) []Violation {
 	if !e.LoopStoppedAfterTeardown {
 		v = append(v, Violation{
 			Kind: ViolationOracleDeviation, Op: boltDrainOp(e.Arm, "checkpointer-join"),
-			Message: "a checkpoint request after the teardown did not report checkpoint.ErrCheckpointerStopped: " +
+			Message: "a checkpoint request after the teardown did not report checkpoint.ErrPagedClosed: " +
 				"the checkpoint goroutine outlived the store it writes through, which is the leak the composed " +
 				"teardown exists to prevent",
 		})
@@ -2251,7 +2217,7 @@ func checkBoltDrainResidue(e *BoltDrainEvidence) []Violation {
 		v = append(v, Violation{
 			Kind: ViolationOracleDeviation, Op: boltDrainOp(e.Arm, "wal-closed"),
 			Message: fmt.Sprintf("a commit attempted through the transaction layer after the teardown returned %q, "+
-				"want wal.ErrWriterClosed: without it the teardown did not actually close the WAL, and the "+
+				"want the store's closed refusal: without it the teardown did not actually close the store, and the "+
 				"writer-closed detector every other clause relies on is never shown to see one",
 				e.PostCloseCommitErr),
 		})
@@ -2299,16 +2265,12 @@ func checkBoltShutdownDrainNonVacuity(e *BoltDrainEvidence) []Violation {
 	}
 	if e.AckedAfterCheckpoint == 0 {
 		shortfall("nonvacuity-wal-suffix", "no commit was acknowledged AFTER the arm's checkpoint: every acked name "+
-			"could then come back from the published snapshot, and a WAL close that flushed nothing would satisfy "+
+			"could then come back from the checkpointed data files, and a close that secured nothing would satisfy "+
 			"the durability clause")
 	}
-	if e.RecoveredWALOps == 0 {
-		shortfall("nonvacuity-wal-replay", fmt.Sprintf("recovery replayed %d WAL op(s): the durability clause was "+
-			"answered by the snapshot, not by the WAL the teardown closed", e.RecoveredWALOps))
-	}
-	if !e.SnapshotPublished {
-		shortfall("nonvacuity-snapshot", "no snapshot manifest was published, so the reopen did not exercise the "+
-			"full snapshot+WAL recovery path this arm's store is laid out for")
+	if !e.CheckpointFound {
+		shortfall("nonvacuity-checkpoint", "the reopen's recovery did not start at a checkpoint record, so the "+
+			"checkpoint + redo recovery path this arm's store is laid out for was not exercised")
 	}
 	if !e.LoopAliveBeforeTeardown {
 		shortfall("nonvacuity-loop", "no checkpoint request succeeded before the teardown, so \"the checkpoint "+

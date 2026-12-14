@@ -1,19 +1,16 @@
 package sim
 
 import (
-	"context"
 	"errors"
-	"fmt"
-	"strings"
 	"testing"
 )
 
 // This file pins the FAULT half of the SimDisk directory-fsync model (rmp
 // #2537). Until it was written, [SimDisk.DirSync] ended in an unconditional
 // return nil while its sibling [SimDisk.ParentDirSync] already consulted an arm:
-// the two primitives had silently diverged, and the four snapshot
-// directory-fsync error branches audit finding F3 names were therefore
-// unreachable.
+// the two primitives had silently diverged. (The snapshot directory-fsync
+// branches audit finding F3 named were retired with the snapshot engine,
+// sprint 382 task 3476.)
 //
 // Every oracle here follows the project's three-gate pattern: an UNCONDITIONAL
 // verdict gate, a SEPARATE shape-only non-vacuity gate proving the fault really
@@ -234,159 +231,4 @@ func TestSimDisk_DirSyncFault_SharedByBothEntryPoints(t *testing.T) {
 		t.Fatalf("DirSyncFaultCount=%d on the child-keyed disk, want exactly 1", got)
 	}
 	t.Logf("witness: directory-keyed arm fired through ParentDirSync; child-keyed arm survived 2 non-matching directory fsyncs and fired on its own")
-}
-
-// -----------------------------------------------------------------------------
-// Reachability of the snapshot staging-fsync branches (the point of the task)
-// -----------------------------------------------------------------------------
-
-// dirSyncFaultTxns is how many single-node transactions the two full-stack
-// reachability gates commit before the faulted checkpoint. Modest, so the short
-// layer stays well inside its budget.
-const dirSyncFaultTxns = 8
-
-// dirSyncFaultIndexDDL registers a serialisable secondary index, so the
-// checkpoint's capture carries an indexes/ component and the publish reaches
-// writeCapturedIndexes — the store/snapshot/full.go:913 branch.
-const dirSyncFaultIndexDDL = "CREATE INDEX dirsync_person_age FOR (n:Person) ON (n.age) OPTIONS {indexType:'btree'}"
-
-// seedDirSyncFaultStore opens a full-stack SimStore over disk, optionally
-// creates the index, and commits dirSyncFaultTxns Person transactions. It
-// returns the store and the committed name set.
-func seedDirSyncFaultStore(t *testing.T, disk *SimDisk, withIndex bool) (*SimStore, map[string]struct{}) {
-	t.Helper()
-	ctx := context.Background()
-	st, err := OpenSimStore(disk, fullStackStoreConfig())
-	if err != nil {
-		t.Fatalf("OpenSimStore: %v", err)
-	}
-	if withIndex {
-		adapter := NewEngineAdapter(st.Engine())
-		res, derr := adapter.RunWrite(ctx, dirSyncFaultIndexDDL, nil)
-		if derr != nil {
-			t.Fatalf("CREATE INDEX: %v", derr)
-		}
-		_ = res.Close()
-	}
-	committed := make(map[string]struct{}, dirSyncFaultTxns)
-	for i := 0; i < dirSyncFaultTxns; i++ {
-		name := fmt.Sprintf("cp%d", i)
-		if err := commitCreatePerson(ctx, st.Engine(), name, i); err != nil {
-			t.Fatalf("commit %d: %v", i, err)
-		}
-		committed[name] = struct{}{}
-	}
-	return st, committed
-}
-
-// assertNothingPublished is the shared post-state verdict of both reachability
-// gates: the abort left NO snapshot at the live name and NO staging tree behind.
-func assertNothingPublished(t *testing.T, disk *SimDisk) {
-	t.Helper()
-	for _, p := range []string{
-		"db/snapshot/manifest.json",
-		"db/snapshot/csr.bin",
-		"db/snapshot.tmp/manifest.json",
-		"db/snapshot.tmp/csr.bin",
-		"db/snapshot.tmp/indexes/dirsync_person_age.bin",
-	} {
-		if disk.Exists(p) {
-			t.Fatalf("%q exists after a staging-fsync abort: the publish went ahead over an unsynced staging tree, or the staging tree was not cleaned up", p)
-		}
-	}
-}
-
-// assertRecoversAll reopens the store over the same durable image after a HOST
-// crash and asserts recovery restores exactly the committed set — the proof that
-// the aborted checkpoint truncated no WAL prefix and damaged no durable state.
-func assertRecoversAll(t *testing.T, disk *SimDisk, committed map[string]struct{}) {
-	t.Helper()
-	ctx := context.Background()
-	st, err := OpenSimStore(disk, fullStackStoreConfig())
-	if err != nil {
-		t.Fatalf("reopen after the aborted checkpoint: %v", err)
-	}
-	defer func() { _ = st.Close() }()
-	recovered, partial, err := recoveredPersonNames(ctx, st.Engine())
-	if err != nil {
-		t.Fatalf("read recovered graph: %v", err)
-	}
-	if missing := setMinus(committed, recovered); len(missing) > 0 {
-		t.Fatalf("committed nodes lost after the aborted checkpoint: %v (recovered=%d committed=%d)", missing, len(recovered), len(committed))
-	}
-	if phantom := setMinus(recovered, committed); len(phantom) > 0 {
-		t.Fatalf("nodes recovered that were never committed: %v", phantom)
-	}
-	if len(partial) > 0 {
-		t.Fatalf("torn transactions resurrected: %v", partial)
-	}
-}
-
-// TestSimStore_StagingDirFsyncFault_AbortsBeforePublish drives
-// store/snapshot/full.go writeCaptureCore's staging-directory fsync branch — the
-// LAST durability gate before the publish renames, and the branch F3 identified
-// as never having executed under simulation. The staging fsync fails; the writer
-// must RemoveAll the staging tree and abort BEFORE the archive and publish
-// renames, leaving nothing published and every committed transaction recoverable.
-func TestSimStore_StagingDirFsyncFault_AbortsBeforePublish(t *testing.T) {
-	disk := NewSimDisk(NewSeed(0xD125F00D), 0) // faultRate 0: only the armed fault fires
-	st, committed := seedDirSyncFaultStore(t, disk, false)
-
-	disk.ArmDirSyncFaultForPath("db/snapshot.tmp")
-	cpErr := st.Checkpoint()
-
-	// Verdict 1: the checkpoint fails rather than publishing an unsynced tree.
-	if cpErr == nil {
-		st.Crash()
-		t.Fatal("the checkpoint SUCCEEDED with the staging-directory fsync faulted: an unsynced staging tree was published")
-	}
-	// Verdict 2: nothing published, nothing stranded.
-	assertNothingPublished(t, disk)
-	// Non-vacuity (shape only): the fault fired exactly once, and it fired on the
-	// staging fsync rather than on some other directory fsync of the publish.
-	if got := disk.DirSyncFaultCount(); got != 1 {
-		t.Fatalf("DirSyncFaultCount=%d, want 1: the checkpoint failed for a reason other than the armed staging fsync", got)
-	}
-	if !strings.Contains(cpErr.Error(), "staging dir fsync") {
-		t.Fatalf("checkpoint error = %v; want it to name the staging dir fsync — the branch under test", cpErr)
-	}
-	// Verdict 3: the durable state is intact — a host crash and a reopen through
-	// real recovery restore exactly what was committed.
-	st.Crash()
-	assertRecoversAll(t, disk, committed)
-	t.Logf("witness: checkpoint aborted with %q; 0 snapshots published; %d committed transactions recovered after a host crash", cpErr, len(committed))
-}
-
-// TestSimStore_IndexesDirFsyncFault_AbortsBeforePublish drives
-// store/snapshot/full.go writeCapturedIndexes' indexes/ fsync branch. The
-// checkpoint's capture carries a serialisable index, so the publish fsyncs
-// <staging>/indexes; that fsync fails, and the writer must remove the staging
-// tree and abort with nothing published.
-func TestSimStore_IndexesDirFsyncFault_AbortsBeforePublish(t *testing.T) {
-	disk := NewSimDisk(NewSeed(0xD125F00E), 0)
-	st, committed := seedDirSyncFaultStore(t, disk, true)
-
-	disk.ArmDirSyncFaultForPath("db/snapshot.tmp/indexes")
-	cpErr := st.Checkpoint()
-
-	// Verdict 1: the checkpoint fails.
-	if cpErr == nil {
-		st.Crash()
-		t.Fatal("the checkpoint SUCCEEDED with the indexes/ directory fsync faulted: index dirents were published without ever being made durable")
-	}
-	// Verdict 2: nothing published, nothing stranded.
-	assertNothingPublished(t, disk)
-	// Non-vacuity (shape only): the fault fired — which is also the proof that the
-	// capture really carried an index, since the writer skips the whole indexes/
-	// step (and never fsyncs that directory) when it carries none.
-	if got := disk.DirSyncFaultCount(); got != 1 {
-		t.Fatalf("DirSyncFaultCount=%d, want 1: the indexes/ fsync was never issued, so the branch under test did not execute", got)
-	}
-	if !strings.Contains(cpErr.Error(), "fsync indexes dir") {
-		t.Fatalf("checkpoint error = %v; want it to name the indexes dir fsync — the branch under test", cpErr)
-	}
-	// Verdict 3: the durable state is intact.
-	st.Crash()
-	assertRecoversAll(t, disk, committed)
-	t.Logf("witness: checkpoint aborted with %q; 0 snapshots published; %d committed transactions recovered after a host crash", cpErr, len(committed))
 }

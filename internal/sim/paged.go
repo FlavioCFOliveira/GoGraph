@@ -9,7 +9,10 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 
+	"github.com/FlavioCFOliveira/GoGraph/graph"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/store/bulk"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
@@ -218,4 +221,153 @@ func OpenSimPaged[N comparable, W any](ctx context.Context, d *SimDisk, dir stri
 		return nil, errors.Join(fmt.Errorf("sim: open paged store %s: graph: %w", dir, err), c.Close(closeCtx))
 	}
 	return g, nil
+}
+
+// simLiveNode is a node visible to a new snapshot of a paged store: its user
+// key (empty for a node created without one, as Cypher creates them) and its
+// label names.
+type simLiveNode struct {
+	id     uint64
+	key    string
+	keyed  bool
+	labels []string
+}
+
+// hasLabel reports whether the node carries label.
+func (n simLiveNode) hasLabel(label string) bool { return slices.Contains(n.labels, label) }
+
+// simLiveNodes scans the nodes visible to a new read-only transaction of g and
+// returns them in id order, with their user keys and sorted label names.
+func simLiveNodes(ctx context.Context, g *paged.Graph[string, float64]) (out []simLiveNode, err error) {
+	tx, err := g.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("sim: scan nodes: begin: %w", err)
+	}
+	defer func() { err = errors.Join(err, tx.Rollback(context.WithoutCancel(ctx))) }()
+	snap := tx.Snapshot()
+	nc := g.Kernel().NodeCursor()
+	defer nc.Close()
+	nc.Scan(ctx, snap, 0, 0)
+	var ids []uint32
+	for nc.Next() {
+		n := simLiveNode{id: nc.ID()}
+		if ids, err = nc.Labels(ids[:0]); err != nil {
+			return nil, fmt.Errorf("sim: scan nodes: labels of %d: %w", n.id, err)
+		}
+		for _, l := range ids {
+			name, ok, rerr := g.Tokens().Resolve(ctx, record.TokenLabel, l)
+			if rerr != nil || !ok {
+				return nil, fmt.Errorf("sim: scan nodes: resolve label %d: %w (found %t)", l, rerr, ok)
+			}
+			n.labels = append(n.labels, name)
+		}
+		slices.Sort(n.labels)
+		if n.key, n.keyed, err = tx.NodeKey(ctx, n.id); err != nil {
+			return nil, fmt.Errorf("sim: scan nodes: key of %d: %w", n.id, err)
+		}
+		out = append(out, n)
+	}
+	if err := nc.Err(); err != nil {
+		return nil, fmt.Errorf("sim: scan nodes: %w", err)
+	}
+	return out, nil
+}
+
+// simNodeProperty reads property prop of the node with user key key, as a new
+// read-only transaction of g sees it: found is false when the node or the
+// property is absent.
+func simNodeProperty(ctx context.Context, g *paged.Graph[string, float64], key, prop string) (v lpg.PropertyValue, found bool, err error) {
+	tx, err := g.Begin(ctx)
+	if err != nil {
+		return v, false, fmt.Errorf("sim: read property: begin: %w", err)
+	}
+	defer func() { err = errors.Join(err, tx.Rollback(context.WithoutCancel(ctx))) }()
+	id, ok, err := tx.NodeID(ctx, key)
+	if err != nil || !ok {
+		return v, false, err
+	}
+	pk, ok, err := g.TokenIDs().PropertyKey(ctx, prop)
+	if err != nil || !ok {
+		return v, false, err
+	}
+	pc := g.Kernel().PropertyCursor()
+	defer pc.Close()
+	if ok, err := pc.InitNode(ctx, tx.Snapshot(), id); err != nil || !ok {
+		return v, false, err
+	}
+	// Token ids are lpg ids + 1 (paged.Tokens).
+	if ok, err := pc.Find(uint32(pk) + 1); err != nil || !ok {
+		return v, false, err
+	}
+	v, err = pc.Value()
+	return v, err == nil, err
+}
+
+// simNodeProps reads every property of node id, as a new read-only
+// transaction of g sees it; an absent node has none.
+func simNodeProps(ctx context.Context, g *paged.Graph[string, float64], id uint64) (out map[string]lpg.PropertyValue, err error) {
+	tx, err := g.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("sim: read properties: begin: %w", err)
+	}
+	defer func() { err = errors.Join(err, tx.Rollback(context.WithoutCancel(ctx))) }()
+	pc := g.Kernel().PropertyCursor()
+	defer pc.Close()
+	if ok, err := pc.InitNode(ctx, tx.Snapshot(), id); err != nil || !ok {
+		return nil, err
+	}
+	out = map[string]lpg.PropertyValue{}
+	for pc.Next() {
+		v, err := pc.Value()
+		if err != nil {
+			return nil, err
+		}
+		name, ok, err := g.Tokens().Resolve(ctx, record.TokenPropKey, pc.Key())
+		if err != nil || !ok {
+			return nil, fmt.Errorf("sim: resolve property key %d: %w (found %t)", pc.Key(), err, ok)
+		}
+		out[name] = v
+	}
+	return out, pc.Err()
+}
+
+// simWalkLiveNodes calls fn with the id and user key of every live node of g,
+// in id order, until fn returns false. A graph backed by the paged engine is
+// read from the store (a new read-only transaction of [simLiveNodes]; unkeyed
+// nodes are skipped); an in-memory graph is walked through its key mapper,
+// skipping tombstoned ids. It is how a substrate oracle enumerates the nodes
+// the engine holds without going through Cypher.
+func simWalkLiveNodes(g *lpg.Graph[string, float64], fn func(id graph.NodeID, key string) bool) error {
+	if pg, ok := g.Backend().(*paged.Graph[string, float64]); ok && pg != nil {
+		nodes, err := simLiveNodes(context.Background(), pg)
+		if err != nil {
+			return err
+		}
+		for _, n := range nodes {
+			if n.keyed && !fn(graph.NodeID(n.id), n.key) {
+				return nil
+			}
+		}
+		return nil
+	}
+	type entry struct {
+		key string
+		id  graph.NodeID
+	}
+	var entries []entry
+	// Collected first and tested after the walk: the walk must not re-enter
+	// the mapper (graph.Mapper.Walk).
+	g.AdjList().Mapper().Walk(func(id graph.NodeID, key string) bool {
+		entries = append(entries, entry{key: key, id: id})
+		return true
+	})
+	for _, e := range entries {
+		if g.IsTombstonedStored(e.id) {
+			continue
+		}
+		if !fn(e.id, e.key) {
+			return nil
+		}
+	}
+	return nil
 }

@@ -3,11 +3,6 @@ package sim
 import (
 	"context"
 	"testing"
-
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
-	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
 // ============================================================================
@@ -60,16 +55,10 @@ func TestCrossLayer_AckedCommitSurvivesCrash(t *testing.T) {
 		t.Fatalf("pre-crash counts: nodes=%d edges=%d, want %d,%d", preN, preE, nPeople, nEdges)
 	}
 
-	// CRASH: drop the live stack without graceful close. (We intentionally do NOT
-	// call store.Close(); we drop references and reopen, modelling kill -9 — a
-	// PROCESS crash, so the SimDisk itself is deliberately left alone and only
-	// the WAL's in-process bufio buffer is lost. See [SimDisk.CrashProcess] for
-	// the primitive that names this level; a power failure would additionally
-	// discard everything written through to the disk but never fsync'd.)
-	//nolint:wastedassign // dropping the reference IS the modelled kill -9: the
-	// live store object must become unreachable before the reopen below, so the
-	// assignment is the test's crash primitive, not a stray write.
-	store = nil
+	// CRASH: kill -9 — a PROCESS crash ([SimStore.CrashProcess]): every byte
+	// written survives, fsynced or not, and the process's in-memory state (the
+	// WAL buffer, the page cache) is lost.
+	store.CrashProcess()
 
 	// RECOVER from a fresh store object reading the same SimDisk image.
 	store2, err := OpenSimStore(disk, simulatorStoreConfig())
@@ -105,16 +94,15 @@ func TestCrossLayer_AckedCommitSurvivesCrash(t *testing.T) {
 	t.Logf("VERIFIED: %d acked nodes + %d acked edges survived a full-stack crash+recovery", nPeople, nEdges)
 }
 
-// TestCrossLayer_ReplayIdempotence re-verifies, with a fresh angle, that WAL
-// replay is idempotent and order-faithful: replaying the SAME committed WAL byte
-// image into TWO independent freshly-built graphs yields identical node/edge
-// counts (replay-twice == replay-once). A replay that double-applied an op
-// (non-idempotent) or dropped one (non-faithful) would diverge.
+// TestCrossLayer_ReplayIdempotence re-verifies that recovery is idempotent and
+// order-faithful: recovering the SAME durable image twice — the second time
+// after a crash that followed the first recovery with no write in between —
+// yields identical node and edge counts. A recovery that double-applied a redo
+// record or dropped one would diverge.
 func TestCrossLayer_ReplayIdempotence(t *testing.T) {
 	disk := NewSimDisk(NewSeed(0x6B22), 0)
 	ctx := context.Background()
 
-	// Produce a committed WAL via the real engine.
 	store, err := OpenSimStore(disk, simulatorStoreConfig())
 	if err != nil {
 		t.Fatalf("OpenSimStore: %v", err)
@@ -134,54 +122,35 @@ func TestCrossLayer_ReplayIdempotence(t *testing.T) {
 		}
 		drain(res)
 	}
-	if err := store.Close(); err != nil { // graceful: flush+fsync everything
-		t.Fatalf("close: %v", err)
-	}
+	store.CrashHost() // nothing checkpointed: every write is recovered by redo
 
-	// replayOnce replays the committed WAL image into an independent fresh graph
-	// via ReplayWAL, then reports the recovered live-node count and the WAL op
-	// count replay folded. Each call builds a brand-new graph, so two calls
-	// replaying the SAME committed bytes must agree exactly — a non-idempotent or
-	// non-faithful replay would diverge.
-	replayOnce := func() (int, int) {
-		g := lpg.New[string, float64](simulatorStoreConfig().graphConfig)
-		reader, err := wal.OpenLogFS(simLogFS{disk: disk}, simWALPath)
+	recoverOnce := func() (int64, int64, int) {
+		st, err := OpenSimStore(disk, simulatorStoreConfig())
 		if err != nil {
-			t.Fatalf("open WAL: %v", err)
+			t.Fatalf("reopen: %v", err)
 		}
-		rr, err := recovery.ReplayWAL[string, float64](
-			ctx, reader, g, txn.NewStringCodec(), txn.NewFloat64WeightCodec(),
-			txn.DefaultMaxTxnOps,
-		)
-		_ = reader.Close()
-		if err != nil {
-			t.Fatalf("ReplayWAL: %v", err)
+		a := NewEngineAdapter(st.Engine())
+		n, nerr := a.NodeCount()
+		e, eerr := a.EdgeCount()
+		if nerr != nil || eerr != nil {
+			t.Fatalf("counts: %v %v", nerr, eerr)
 		}
-		if !rr.IsClean() {
-			t.Fatalf("replay not clean: %v", rr.TailErr)
-		}
-		return int(g.LiveOrder()), rr.WALOps
+		ops := st.WALOps()
+		st.CrashHost()
+		return n, e, ops
 	}
-
-	n1, ops1 := replayOnce()
-	n2, ops2 := replayOnce()
-	if n1 != n2 || ops1 != ops2 {
-		t.Fatalf("REPLAY NON-DETERMINISM: first=(nodes%d,walops%d) second=(nodes%d,walops%d)", n1, ops1, n2, ops2)
+	n1, e1, ops1 := recoverOnce()
+	n2, e2, ops2 := recoverOnce()
+	if n1 != n2 || e1 != e2 {
+		t.Fatalf("RECOVERY NON-DETERMINISM: first=(nodes %d, edges %d) second=(nodes %d, edges %d)", n1, e1, n2, e2)
 	}
-	if n1 != 15 {
-		t.Fatalf("replay produced wrong node count: %d, want 15", n1)
+	if n1 != 15 || e1 != 7 {
+		t.Fatalf("recovery produced nodes=%d edges=%d, want 15 and 7", n1, e1)
 	}
-	// Cross-check the edge dimension through a full SimStore reopen (engine count).
-	store2, err := OpenSimStore(disk, simulatorStoreConfig())
-	if err != nil {
-		t.Fatalf("reopen for edge check: %v", err)
+	if ops1 == 0 {
+		t.Fatal("the first recovery scanned no WAL record: the writes were not recovered by redo, so idempotence is untested")
 	}
-	defer func() { _ = store2.Close() }()
-	gotE, _ := NewEngineAdapter(store2.Engine()).EdgeCount()
-	if gotE != 7 {
-		t.Fatalf("recovered edge count=%d, want 7", gotE)
-	}
-	t.Logf("VERIFIED: replay-twice == replay-once == (nodes=%d, walops=%d), edges=%d; idempotent + order-faithful", n1, ops1, gotE)
+	t.Logf("VERIFIED: recover-twice == recover-once == (nodes=%d, edges=%d); records scanned %d then %d", n1, e1, ops1, ops2)
 }
 
 // nameAt produces a deterministic, distinct Person name for index i.

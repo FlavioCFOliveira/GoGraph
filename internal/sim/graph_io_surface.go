@@ -2250,3 +2250,49 @@ func CheckGraphIOGuardDeclShape(decls []GraphIOGuardDecl) []Violation {
 	}
 	return v
 }
+
+// edgeTriples builds the name-keyed edge multiset of a, so two graphs can be
+// compared for edge-set identity independently of internal NodeID assignment.
+// The key is src\x00dst\x00weight; the value is the multiplicity (always 1 for a
+// simple graph, but a multiset keeps the comparison correct for any config).
+func edgeTriples(a *adjlist.AdjList[string, int64]) map[string]int {
+	names := make(map[graph.NodeID]string)
+	a.Mapper().Walk(func(id graph.NodeID, name string) bool {
+		names[id] = name
+		return true
+	})
+	triples := make(map[string]int)
+	maxID := uint64(a.MaxNodeID())
+	for id := uint64(0); id < maxID; id++ {
+		src, ok := names[graph.NodeID(id)]
+		if !ok {
+			continue
+		}
+		nb, ws := a.LoadEntry(graph.NodeID(id))
+		for i, n := range nb {
+			dst, ok := names[n]
+			if !ok {
+				continue
+			}
+			var w int64
+			if ws != nil {
+				w = ws[i]
+			}
+			triples[src+"\x00"+dst+"\x00"+strconv.FormatInt(w, 10)]++
+		}
+	}
+	return triples
+}
+
+// triplesEqual reports whether two edge multisets are identical.
+func triplesEqual(a, b map[string]int) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, na := range a {
+		if b[k] != na {
+			return false
+		}
+	}
+	return true
+}

@@ -286,8 +286,9 @@ func TestEdgeProperties_ScriptedParallelPair_SurvivesCrash(t *testing.T) {
 
 	// HOST crash ([SimDisk.Crash] is [SimDisk.CrashHost]), then reopen through
 	// real WAL recovery — exactly what Simulator.maybeCrash does.
-	sm.disk.Crash()
-	store, err := OpenSimStore(sm.disk, sm.store.Config())
+	storeCfg := sm.store.Config()
+	sm.store.CrashHost()
+	store, err := OpenSimStore(sm.disk, storeCfg)
 	if err != nil {
 		t.Fatalf("recovery reopen: %v", err)
 	}

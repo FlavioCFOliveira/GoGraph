@@ -385,10 +385,8 @@ func TestBoltTxRegistryAbandoned_Clean(t *testing.T) {
 // [BoltTxRegistryEvidence.String] deliberately renders only what is seed-pure: no
 // raw transaction id (the prefix is crypto/rand), no Now count (it counts how
 // often the harness polled the registry, which is scheduling-dependent), and no
-// honest-window byte total (the frame embeds a node key drawn from a
-// process-global counter, so its WIDTH depends on how many nodes the rest of the
-// process created first — the limitation the auth-surface arm measured at 183 vs
-// 186 bytes for the same frame). Everything else is compared, and the two
+// honest-window clock delta (rendered as presence). Everything else is compared,
+// and the two
 // excluded quantities are asserted to be PRESENT rather than equal, so a field
 // that silently stopped being collected is still caught.
 func TestBoltTxRegistryAbandoned_Deterministic(t *testing.T) {
@@ -431,9 +429,9 @@ func TestBoltTxRegistryAbandoned_Deterministic(t *testing.T) {
 		first.Refused != second.Refused || first.Reaped != second.Reaped {
 		t.Errorf("registry counters diverged: first=%+v second=%+v", first, second)
 	}
-	if first.ReapFrames != second.ReapFrames || first.ReapBytes != second.ReapBytes {
-		t.Errorf("reap WAL bracket diverged: first(frames %d bytes %d) second(frames %d bytes %d)",
-			first.ReapFrames, first.ReapBytes, second.ReapFrames, second.ReapBytes)
+	if first.ReapCommits != second.ReapCommits || first.ReapClock != second.ReapClock {
+		t.Errorf("reap commit bracket diverged: first(commits %d clock %d) second(commits %d clock %d)",
+			first.ReapCommits, first.ReapClock, second.ReapCommits, second.ReapClock)
 	}
 	if first.SnapshotsBaseline != second.SnapshotsBaseline || first.SnapshotsPeak != second.SnapshotsPeak ||
 		first.SnapshotsFinal != second.SnapshotsFinal {
@@ -470,12 +468,12 @@ func TestBoltTxRegistryAbandoned_Deterministic(t *testing.T) {
 	}
 	for i := range first.Windows {
 		a, b := &first.Windows[i], &second.Windows[i]
-		if a.framesAppended() != b.framesAppended() {
-			t.Errorf("window %q appended %d frame(s) then %d", a.Name, a.framesAppended(), b.framesAppended())
+		if a.commitsPublished() != b.commitsPublished() {
+			t.Errorf("window %q appended %d frame(s) then %d", a.Name, a.commitsPublished(), b.commitsPublished())
 		}
-		if a.bytesAppended() == 0 || b.bytesAppended() == 0 {
-			t.Errorf("window %q appended %d then %d WAL byte(s); a window that writes nothing cannot witness the "+
-				"reap bracket being zero", a.Name, a.bytesAppended(), b.bytesAppended())
+		if a.clockAdvance() == 0 || b.clockAdvance() == 0 {
+			t.Errorf("window %q advanced the MVCC clock by %d then %d; a window that writes nothing cannot witness the "+
+				"reap bracket being zero", a.Name, a.clockAdvance(), b.clockAdvance())
 		}
 	}
 	if first.Nows == 0 || second.Nows == 0 {
@@ -588,15 +586,15 @@ func cleanTxRegistryEvidence() BoltTxRegistryEvidence {
 		txWindowBefore: 0, txWindowAtCap: 0, txWindowDuring: 8, txWindowAfter: 10,
 	}
 	ev.Windows = make([]BoltTxWriteWindow, 0, len(txAbandonWindows))
-	var frames, bytes uint64
+	var commits, readTS uint64
 	for _, name := range txAbandonWindows {
 		w := BoltTxWriteWindow{
 			Name: name, Node: "honest-" + name, Committed: true,
 			OpenTx: openAt[name], Ordinal: ordinalAt[name],
-			FramesBefore: frames, BytesBefore: bytes,
+			CommitsBefore: commits, ClockBefore: readTS,
 		}
-		frames, bytes = frames+4, bytes+200
-		w.FramesAfter, w.BytesAfter = frames, bytes
+		commits, readTS = commits+1, readTS+1
+		w.CommitsAfter, w.ClockAfter = commits, readTS
 		ev.Windows = append(ev.Windows, w)
 	}
 	ev.HonestLive, ev.HonestRecovered = len(ev.Windows), len(ev.Windows)
@@ -769,14 +767,14 @@ func TestBoltTxRegistry_OracleCanFail(t *testing.T) {
 			wantSub: "survived WAL replay",
 		},
 		{
-			name:    "the reap appended a WAL frame",
-			mutate:  func(e *BoltTxRegistryEvidence) { e.ReapFrames = 1 },
-			wantSub: "a rollback must append neither",
+			name:    "the reap published a commit",
+			mutate:  func(e *BoltTxRegistryEvidence) { e.ReapCommits = 1 },
+			wantSub: "a rollback must do neither",
 		},
 		{
-			name:    "the reap appended WAL bytes",
-			mutate:  func(e *BoltTxRegistryEvidence) { e.ReapBytes = 64 },
-			wantSub: "a rollback must append neither",
+			name:    "the reap advanced the MVCC clock",
+			mutate:  func(e *BoltTxRegistryEvidence) { e.ReapClock = 64 },
+			wantSub: "a rollback must do neither",
 		},
 		{
 			name:    "a reaped transaction is still pinning the horizon",
@@ -793,8 +791,8 @@ func TestBoltTxRegistry_OracleCanFail(t *testing.T) {
 		},
 		{
 			name:    "an acknowledged honest write never reached the log",
-			mutate:  func(e *BoltTxRegistryEvidence) { e.Windows[2].FramesAfter = e.Windows[2].FramesBefore },
-			wantSub: "appended NO WAL frame",
+			mutate:  func(e *BoltTxRegistryEvidence) { e.Windows[2].CommitsAfter = e.Windows[2].CommitsBefore },
+			wantSub: "published NO commit",
 		},
 		{
 			name:    "an honest write is missing from the live engine",
@@ -928,10 +926,10 @@ func TestBoltTxRegistry_NonVacuityCanFail(t *testing.T) {
 			wantSub: "not bracketed by writes on both sides",
 		},
 		{
-			name: "no honest window appended a WAL frame",
+			name: "no honest window published a commit",
 			mutate: func(e *BoltTxRegistryEvidence) {
 				for i := range e.Windows {
-					e.Windows[i].FramesAfter = e.Windows[i].FramesBefore
+					e.Windows[i].CommitsAfter = e.Windows[i].CommitsBefore
 				}
 			},
 			wantSub: "not a live instrument",

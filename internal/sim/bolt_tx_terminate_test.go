@@ -54,10 +54,9 @@ func TestBoltTxTerminate_Clean(t *testing.T) {
 // The decisive comparison is of the RENDERED evidence, because
 // [BoltTxTerminateEvidence.String] deliberately renders only what is seed-pure:
 // no raw transaction id (the prefix is crypto/rand), no Now count (it counts how
-// often the harness polled the registry), and no honest-window byte total (the
-// frame embeds a node key drawn from a process-global counter in cypher/exec, so
-// its WIDTH depends on how many nodes the rest of the process created first).
-// Those two are asserted to be PRESENT rather than equal, so a field that
+// often the harness polled the registry), and no honest-window clock delta
+// (rendered as presence). Those two are asserted to be PRESENT rather than
+// equal, so a field that
 // silently stopped being collected is still caught.
 func TestBoltTxTerminate_Deterministic(t *testing.T) {
 	defer goleak.VerifyNone(t)
@@ -101,12 +100,12 @@ func TestBoltTxTerminate_Deterministic(t *testing.T) {
 	}
 	for i := range first.Windows {
 		a, b := &first.Windows[i], &second.Windows[i]
-		if a.framesAppended() != b.framesAppended() {
-			t.Errorf("window %q appended %d frame(s) then %d", a.Name, a.framesAppended(), b.framesAppended())
+		if a.commitsPublished() != b.commitsPublished() {
+			t.Errorf("window %q appended %d frame(s) then %d", a.Name, a.commitsPublished(), b.commitsPublished())
 		}
-		if a.bytesAppended() == 0 || b.bytesAppended() == 0 {
-			t.Errorf("window %q appended %d then %d WAL byte(s); a window that writes nothing cannot witness the "+
-				"termination bracket being zero", a.Name, a.bytesAppended(), b.bytesAppended())
+		if a.clockAdvance() == 0 || b.clockAdvance() == 0 {
+			t.Errorf("window %q advanced the MVCC clock by %d then %d; a window that writes nothing cannot witness the "+
+				"termination bracket being zero", a.Name, a.clockAdvance(), b.clockAdvance())
 		}
 	}
 	if first.Nows == 0 || second.Nows == 0 {
@@ -178,7 +177,7 @@ func cleanTxTerminateEvidence() BoltTxTerminateEvidence {
 		VictimCode:    txTerminateFailureCode,
 		VictimMessage: txTerminateFailureMessage,
 		// A termination is a rollback: it appends nothing.
-		TermFrames: 0, TermBytes: 0,
+		TermCommits: 0, TermClock: 0,
 		SuccessorSuffix: "-4", WantSuccessorSuffix: "-4",
 		SuccessorListed: true, BystanderListed: true,
 		GhostsLive: 0, GhostsRecovered: 0,
@@ -204,14 +203,14 @@ func cleanTxTerminateEvidence() BoltTxTerminateEvidence {
 		{Name: txTermCallStaleCommitted, Target: "-3", Got: txTermOutcomeNoSuchTx, Want: txTermOutcomeNoSuchTx},
 		{Name: txTermCallStaleVsSuccessor, Target: "-1", Got: txTermOutcomeNoSuchTx, Want: txTermOutcomeNoSuchTx},
 	}
-	var frames, bytes uint64
+	var commits, clock uint64
 	for _, name := range []string{txWindowBefore, txWindowAfter} {
 		w := BoltTxWriteWindow{
 			Name: name, Node: "honest-" + name, Committed: true,
-			FramesBefore: frames, BytesBefore: bytes,
+			CommitsBefore: commits, ClockBefore: clock,
 		}
-		frames, bytes = frames+4, bytes+200
-		w.FramesAfter, w.BytesAfter = frames, bytes
+		commits, clock = commits+1, clock+1
+		w.CommitsAfter, w.ClockAfter = commits, clock
 		ev.Windows = append(ev.Windows, w)
 	}
 	ev.HonestLive, ev.HonestRecovered = len(ev.Windows), len(ev.Windows)
@@ -327,14 +326,14 @@ func TestBoltTxTerminate_OracleCanFail(t *testing.T) {
 			wantSub: "reached the durable log",
 		},
 		{
-			name:    "the termination appended a WAL frame",
-			mutate:  func(e *BoltTxTerminateEvidence) { e.TermFrames = 1 },
-			wantSub: "a rollback must append neither",
+			name:    "the termination published a commit",
+			mutate:  func(e *BoltTxTerminateEvidence) { e.TermCommits = 1 },
+			wantSub: "a rollback must do neither",
 		},
 		{
-			name:    "the termination appended WAL bytes",
-			mutate:  func(e *BoltTxTerminateEvidence) { e.TermBytes = 64 },
-			wantSub: "a rollback must append neither",
+			name:    "the termination advanced the MVCC clock",
+			mutate:  func(e *BoltTxTerminateEvidence) { e.TermClock = 64 },
+			wantSub: "a rollback must do neither",
 		},
 		{
 			name: "an unrelated writer was refused while transactions sat open",
@@ -346,8 +345,8 @@ func TestBoltTxTerminate_OracleCanFail(t *testing.T) {
 		},
 		{
 			name:    "an acknowledged honest write never reached the log",
-			mutate:  func(e *BoltTxTerminateEvidence) { e.Windows[0].FramesAfter = e.Windows[0].FramesBefore },
-			wantSub: "appended NO WAL frame",
+			mutate:  func(e *BoltTxTerminateEvidence) { e.Windows[0].CommitsAfter = e.Windows[0].CommitsBefore },
+			wantSub: "published NO commit",
 		},
 		{
 			name:    "an honest write is missing from the live engine",
@@ -487,10 +486,10 @@ func TestBoltTxTerminate_NonVacuityCanFail(t *testing.T) {
 			wantSub: "never probed",
 		},
 		{
-			name: "no honest window appended a WAL frame",
+			name: "no honest window published a commit",
 			mutate: func(e *BoltTxTerminateEvidence) {
 				for i := range e.Windows {
-					e.Windows[i].FramesAfter = e.Windows[i].FramesBefore
+					e.Windows[i].CommitsAfter = e.Windows[i].CommitsBefore
 				}
 			},
 			wantSub: "not a live instrument",

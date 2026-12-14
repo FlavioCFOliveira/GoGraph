@@ -95,7 +95,7 @@ const (
 	// reopened through real recovery: a termination is a rollback.
 	txTerminateGhostLabel = "TxTerminateGhost"
 	// txTerminateHonestLabel is carried by the autocommit writes that bracket the
-	// termination. They are what proves the WAL frame counter moves at all, so
+	// termination. They are what proves the commit counter moves at all, so
 	// "the termination appended nothing" is a statement about the server.
 	txTerminateHonestLabel = "TxTerminateHonest"
 	// txTerminateCommittedLabel is carried by the write the COMMITTED transaction
@@ -221,10 +221,9 @@ type BoltTxTerminateCall struct {
 //
 // Every field is seed-pure except Nows, which counts how many times the HARNESS
 // polled the registry (txRegistry.list reads the clock once per call,
-// bolt/server/txregistry.go:174) and is therefore scheduling-dependent, and the
-// honest windows' byte deltas, whose frame payload embeds a node key drawn from
-// a process-global counter in cypher/exec. Neither is rendered as a number by
-// [BoltTxTerminateEvidence.String].
+// bolt/server/txregistry.go:174) and is therefore scheduling-dependent. The
+// honest windows' clock deltas are rendered as presence, not as numbers, by
+// [BoltTxTerminateEvidence.String], as they were when they were WAL byte deltas.
 type BoltTxTerminateEvidence struct {
 	// Arm names the arm; Seed is the seed it was built from.
 	Arm  string
@@ -281,10 +280,10 @@ type BoltTxTerminateEvidence struct {
 	VictimCode    string
 	VictimMessage string
 
-	// TermFrames and TermBytes bracket the termination itself with [wal.Stats].
+	// TermCommits and TermClock bracket the termination itself with [simCommitCounters].
 	// A rollback must append neither.
-	TermFrames uint64
-	TermBytes  uint64
+	TermCommits uint64
+	TermClock   uint64
 
 	// Windows are the honest autocommit writes that bracket the termination.
 	Windows []BoltTxWriteWindow
@@ -575,9 +574,9 @@ func (r *boltTxTerminateRunner) beginAndRun(c *WireClient, mode, query, role str
 }
 
 // terminateLive terminates the victim while the registry is listing it, brackets
-// the call with the WAL counters, and records which ids survived it.
+// the call with the commit counters, and records which ids survived it.
 func (r *boltTxTerminateRunner) terminateLive() error {
-	framesBefore, bytesBefore := r.walCounters()
+	commitsBefore, clockBefore := r.commitCounters()
 	r.call(txTermCallLive, r.opts.TargetRole, txTermOutcomeOK)
 
 	target := txIDSuffix(r.ids[r.opts.TargetRole])
@@ -590,9 +589,9 @@ func (r *boltTxTerminateRunner) terminateLive() error {
 	r.notePeak(len(txs))
 	r.ev.ListedAfterTerminate = txSortedSuffixes(txs)
 
-	framesAfter, bytesAfter := r.walCounters()
-	r.ev.TermFrames = framesAfter - framesBefore
-	r.ev.TermBytes = bytesAfter - bytesBefore
+	commitsAfter, clockAfter := r.commitCounters()
+	r.ev.TermCommits = commitsAfter - commitsBefore
+	r.ev.TermClock = clockAfter - clockBefore
 	return nil
 }
 
@@ -717,16 +716,16 @@ func (r *boltTxTerminateRunner) successor() error {
 }
 
 // honestWindow drives one autocommit write on the honest connection, bracketed
-// by the WAL counters. It is AUTOCOMMIT so it registers no transaction and arms
+// by the commit counters. It is AUTOCOMMIT so it registers no transaction and arms
 // no timer of its own, leaving the arm's counted registrations attributable to
 // the ledger alone.
 func (r *boltTxTerminateRunner) honestWindow(name string) error {
 	open := len(r.srv.Server().Transactions())
 	r.notePeak(open)
 	w := BoltTxWriteWindow{Name: name, Node: "honest-" + name, OpenTx: open}
-	w.FramesBefore, w.BytesBefore = r.walCounters()
+	w.CommitsBefore, w.ClockBefore = r.commitCounters()
 	err := r.runAutocommit(fmt.Sprintf("CREATE (:%s {name: %q})", txTerminateHonestLabel, w.Node))
-	w.FramesAfter, w.BytesAfter = r.walCounters()
+	w.CommitsAfter, w.ClockAfter = r.commitCounters()
 	if err != nil {
 		if !isWireRefusal(err) {
 			return fmt.Errorf("sim: bolt-tx-terminate honest window %q: %w", name, err)
@@ -750,10 +749,10 @@ func (r *boltTxTerminateRunner) runAutocommit(query string) error {
 	return clearTxReadDeadline(r.honest)
 }
 
-// walCounters reads the live WAL transaction frame/byte counters
-// ([simTxnWALCounters]).
-func (r *boltTxTerminateRunner) walCounters() (frames, bytes uint64) {
-	return simTxnWALCounters(r.st.WAL())
+// commitCounters reads the store's published-commit count and MVCC clock
+// ([simCommitCounters]).
+func (r *boltTxTerminateRunner) commitCounters() (commits, readTS uint64) {
+	return simCommitCounters(r.st)
 }
 
 // notePeak folds one listing size into the running maximum.
@@ -922,7 +921,7 @@ func checkBoltTxTerminateCalls(e *BoltTxTerminateEvidence) []Violation {
 }
 
 // checkBoltTxTerminateResidue adjudicates what a termination leaves behind: no
-// ghost anywhere, no WAL frame charged to it, and every honest and committed
+// ghost anywhere, no commit charged to it, and every honest and committed
 // write durable.
 func checkBoltTxTerminateResidue(e *BoltTxTerminateEvidence) []Violation {
 	var v []Violation
@@ -940,11 +939,11 @@ func checkBoltTxTerminateResidue(e *BoltTxTerminateEvidence) []Violation {
 				"write reached the durable log", e.GhostsRecovered, txTerminateGhostLabel),
 		})
 	}
-	if e.TermFrames != 0 || e.TermBytes != 0 {
+	if e.TermCommits != 0 || e.TermClock != 0 {
 		v = append(v, Violation{
 			Kind: ViolationACIDDurability, Op: txOp(e.Arm, "terminate-wal"),
-			Message: fmt.Sprintf("the termination appended %d WAL frame(s) and %d byte(s); a rollback must append neither",
-				e.TermFrames, e.TermBytes),
+			Message: fmt.Sprintf("the termination published %d commit(s) and advanced the MVCC clock by %d; a rollback must do neither",
+				e.TermCommits, e.TermClock),
 		})
 	}
 	for i := range e.Windows {
@@ -1062,10 +1061,10 @@ func checkBoltTxTerminateNonVacuity(e *BoltTxTerminateEvidence) []Violation {
 	}
 	var appended uint64
 	for i := range e.Windows {
-		appended += e.Windows[i].framesAppended()
+		appended += e.Windows[i].commitsPublished()
 	}
 	if appended == 0 {
-		shortfall("nonvacuity-wal", "no honest window appended a WAL frame: the frame counter is not a live instrument "+
+		shortfall("nonvacuity-wal", "no honest window published a commit: the commit counter is not a live instrument "+
 			"here, so \"the termination appended none\" proves nothing")
 	}
 	if e.CommittedLive == 0 {
@@ -1118,12 +1117,12 @@ func (e *BoltTxTerminateEvidence) String() string {
 		e.SuccessorSuffix, e.WantSuccessorSuffix, e.SuccessorListed, e.BystanderListed)
 	fmt.Fprintf(&b, "\n  attribution: code=%s message-as-pinned=%t",
 		e.VictimCode, e.VictimMessage == txTerminateFailureMessage)
-	fmt.Fprintf(&b, "\n  terminate bracket: frames+%d bytes+%d", e.TermFrames, e.TermBytes)
+	fmt.Fprintf(&b, "\n  terminate bracket: commits+%d clock+%d", e.TermCommits, e.TermClock)
 	b.WriteString("\n  honest windows:")
 	for i := range e.Windows {
 		w := &e.Windows[i]
-		fmt.Fprintf(&b, "\n    %-12s openTx=%d committed=%t frames+%d bytes-moved=%t",
-			w.Name, w.OpenTx, w.Committed, w.framesAppended(), w.bytesAppended() > 0)
+		fmt.Fprintf(&b, "\n    %-12s openTx=%d committed=%t commits+%d clock-moved=%t",
+			w.Name, w.OpenTx, w.Committed, w.commitsPublished(), w.clockAdvance() > 0)
 	}
 	fmt.Fprintf(&b, "\n  census: ghosts=%d honest=%d committed=%d | after recovery: ghosts=%d honest=%d committed=%d",
 		e.GhostsLive, e.HonestLive, e.CommittedLive,

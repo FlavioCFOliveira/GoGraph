@@ -134,19 +134,19 @@ func TestBoltStreamSemantics_Measurements(t *testing.T) {
 	if under == nil || over == nil {
 		t.Fatalf("in-flight arms missing: %+v", ev.TxArms)
 	}
-	if under.framesAppended() == 0 {
-		t.Error("the committed transaction appended no WAL frame: the counter is not a live instrument")
+	if under.commitsPublished() == 0 {
+		t.Error("the committed transaction published no commit: the counter is not a live instrument")
 	}
-	if over.framesAppended() != 0 || over.bytesAppended() != 0 {
-		t.Errorf("the doomed transaction appended frames+%d bytes+%d, want 0/0",
-			over.framesAppended(), over.bytesAppended())
+	if over.commitsPublished() != 0 || over.clockAdvance() != 0 {
+		t.Errorf("the doomed transaction appended commits+%d clock+%d, want 0/0",
+			over.commitsPublished(), over.clockAdvance())
 	}
 	if over.CursorsAtRefusal != boltStreamInFlightCap {
 		t.Errorf("the refusal reported open=%d, want %d", over.CursorsAtRefusal, boltStreamInFlightCap)
 	}
-	t.Logf("inflight: under-cap cycles=%d committed=%v frames+%d | over-cap cycles=%d open=%d frames+%d bytes+%d code=%q",
-		under.Cycles, under.Committed, under.framesAppended(),
-		over.Cycles, over.CursorsAtRefusal, over.framesAppended(), over.bytesAppended(), over.RefusalCode)
+	t.Logf("inflight: under-cap cycles=%d committed=%v commits+%d | over-cap cycles=%d open=%d commits+%d clock+%d code=%q",
+		under.Cycles, under.Committed, under.commitsPublished(),
+		over.Cycles, over.CursorsAtRefusal, over.commitsPublished(), over.clockAdvance(), over.RefusalCode)
 	t.Logf("census: committed live=%d recovered=%d | doomed live=%d recovered=%d | discarded live=%d recovered=%d",
 		ev.CommittedLive, ev.CommittedRecovered, ev.DoomedLive, ev.DoomedRecovered,
 		ev.EffectLive, ev.EffectRecovered)
@@ -158,10 +158,7 @@ func TestBoltStreamSemantics_Measurements(t *testing.T) {
 //
 // The rendering is the strong form of the claim: it covers the page plan, every
 // page's shape, the window, the refusal codes and messages, the qid census, the
-// cursor counts and the frame deltas at once. What it deliberately excludes is any
-// WAL BYTE total that could be non-zero — see [BoltStreamEvidence.String] for why a
-// committed write's byte count is a function of process history rather than of the
-// seed.
+// cursor counts and the commit deltas at once.
 func TestBoltStreamSemantics_Determinism(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	const seed = 0x2484_D371
@@ -596,7 +593,7 @@ func healthyBoltStreamEvidence() *BoltStreamEvidence {
 			{
 				Name: "cursors-under-cap", Cycles: boltStreamInFlightCap, Committed: true,
 				CursorsAtRefusal: -1,
-				FramesBefore:     0, FramesAfter: 10, BytesBefore: 0, BytesAfter: 500,
+				CommitsBefore:    0, CommitsAfter: 10, ClockBefore: 0, ClockAfter: 500,
 			},
 			{
 				Name: "cursors-over-cap", Cycles: boltStreamInFlightCap,
@@ -604,7 +601,7 @@ func healthyBoltStreamEvidence() *BoltStreamEvidence {
 				RefusalCode: streamCodeLimitExceeded,
 				RefusalMessage: "bolt: per-connection in-flight cursor cap reached (cap=3, open=3); " +
 					"commit/rollback or pull/discard before issuing more queries",
-				FramesBefore: 10, FramesAfter: 10, BytesBefore: 500, BytesAfter: 500,
+				CommitsBefore: 10, CommitsAfter: 10, ClockBefore: 500, ClockAfter: 500,
 			},
 		},
 		CommittedLive: boltStreamInFlightCap, CommittedRecovered: boltStreamInFlightCap,
@@ -822,8 +819,8 @@ func TestBoltStreamSemantics_ContractFalsifiability(t *testing.T) {
 		{"the under-cap COMMIT was not acknowledged", "inflight-commit", func(e *BoltStreamEvidence) {
 			e.TxArms[0].Committed = false
 		}},
-		{"the committed transaction reached no WAL frame", "inflight-admit-frames", func(e *BoltStreamEvidence) {
-			e.TxArms[0].FramesAfter = e.TxArms[0].FramesBefore
+		{"the committed transaction published no commit", "inflight-admit-frames", func(e *BoltStreamEvidence) {
+			e.TxArms[0].CommitsAfter = e.TxArms[0].CommitsBefore
 		}},
 		{"a committed write is missing from the live engine", "inflight-committed-live", func(e *BoltStreamEvidence) {
 			e.CommittedLive = boltStreamInFlightCap - 1
@@ -846,11 +843,11 @@ func TestBoltStreamSemantics_ContractFalsifiability(t *testing.T) {
 		{"the server's own cursor count disagreed", "inflight-open-count", func(e *BoltStreamEvidence) {
 			e.TxArms[1].CursorsAtRefusal = boltStreamInFlightCap + 1
 		}},
-		{"the doomed transaction appended a WAL frame", "inflight-doomed-frames", func(e *BoltStreamEvidence) {
-			e.TxArms[1].FramesAfter++
+		{"the doomed transaction published a commit", "inflight-doomed-frames", func(e *BoltStreamEvidence) {
+			e.TxArms[1].CommitsAfter++
 		}},
-		{"the doomed transaction appended WAL bytes", "inflight-doomed-bytes", func(e *BoltStreamEvidence) {
-			e.TxArms[1].BytesAfter += 183
+		{"the doomed transaction advanced the MVCC clock", "inflight-doomed-bytes", func(e *BoltStreamEvidence) {
+			e.TxArms[1].ClockAfter += 183
 		}},
 		{"a doomed write is visible in the live engine", "inflight-doomed-live", func(e *BoltStreamEvidence) {
 			e.DoomedLive = 1
@@ -913,8 +910,8 @@ func TestBoltStreamSemantics_NonVacuityFalsifiability(t *testing.T) {
 		{"the discarded statement had no effect to confirm", "nonvacuity-effect", func(e *BoltStreamEvidence) {
 			e.EffectStats = nil
 		}},
-		{"no transaction was seen reaching the WAL", "nonvacuity-wal-instrument", func(e *BoltStreamEvidence) {
-			e.TxArms[0].FramesAfter = e.TxArms[0].FramesBefore
+		{"no transaction was seen publishing a commit", "nonvacuity-wal-instrument", func(e *BoltStreamEvidence) {
+			e.TxArms[0].CommitsAfter = e.TxArms[0].CommitsBefore
 		}},
 		{"a refusal probe did not run", "nonvacuity-refusal-roster", func(e *BoltStreamEvidence) {
 			e.Refusals = e.Refusals[:3]

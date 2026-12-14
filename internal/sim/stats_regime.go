@@ -276,6 +276,27 @@ func (k *StatsRegime) CheckRecovered(tick int64, engine StatsEngine) []Violation
 	return nil
 }
 
+// CheckRecoveredDurable pins the post-crash statistics regime of a paged
+// store, whose planner statistics persist (sprint 382 decision D545:
+// generation swap, recovered with the data files): the recovered engine may
+// report the persisted pairs, but never more (label, property) pairs than any
+// pre-crash rebuild ever tracked — a recovery that fabricated statistics would.
+// [StatsRegime.CheckRecovered] is the in-memory engine's clause (statistics not
+// rebuilt by recovery, so the collector starts empty).
+func (k *StatsRegime) CheckRecoveredDurable(tick int64, engine StatsEngine) []Violation {
+	if tracked := engine.StatsTrackedPairs(); tracked > k.maxTracked {
+		return []Violation{{
+			Kind: ViolationOracleDeviation,
+			Tick: tick,
+			Op:   statsRegimeOp,
+			Message: fmt.Sprintf("a recovered engine reports %d tracked (label, property) statistics "+
+				"pairs, above the %d any rebuild before the crash tracked: recovery produced statistics "+
+				"nothing persisted", tracked, k.maxTracked),
+		}}
+	}
+	return nil
+}
+
 // Finish asserts non-vacuity over the whole run: at least one completed
 // rebuild left a non-zero tracked-pairs observable, and at least one refusal
 // exercised the rate limit. A run that never engaged the statistics path — or

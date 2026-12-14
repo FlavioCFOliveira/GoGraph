@@ -635,6 +635,9 @@ func (p *pagedLog) syncTo(target int64) error {
 		return ErrWriterClosed
 	}
 	if target <= w.durableAt.Load() {
+		// Another round's fsync already covered target: a coalesced follower,
+		// counted as on the under-lock path below.
+		metrics.IncCounter("store.wal.SyncGroup.coalesced", 1)
 		return nil
 	}
 	if err := p.err(); err != nil {
@@ -658,7 +661,14 @@ func (p *pagedLog) syncTo(target int64) error {
 	if err := p.writeLocked(p.drain()); err != nil {
 		return err
 	}
-	return p.syncLocked()
+	if err := p.syncLocked(); err != nil {
+		return err
+	}
+	// The round that fsynced is the group's leader: counted as the segmented
+	// writer's SyncGroup counts it, so leaders + coalesced followers account for
+	// every round on either writer kind.
+	metrics.IncCounter("store.wal.SyncGroup.leader", 1)
+	return nil
 }
 
 // appendRun is [Writer.AppendRun] on a paged writer: every emitted payload is

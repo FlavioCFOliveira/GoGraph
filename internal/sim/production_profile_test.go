@@ -95,21 +95,13 @@ func assertProductionProfileCrossesTheSnapshotBoundary(
 	var overlapped, tails int
 	for i := range ev.cycles {
 		c := &ev.cycles[i]
-		t.Logf("cycle %d: %d commits published during the checkpoint (clients still running=%t), "+
-			"WAL %d -> %d bytes, snapshot instant %d | %s",
-			c.cycle, c.commitsDuringCheckpoint, c.clientsRunningAfterCheckpoint,
-			c.walBeforeCheckpoint, c.walAfterCheckpoint, c.snapshotInstant, c.recovery.summary())
+		t.Logf("cycle %d: %d commits published during the checkpoint (clients still running=%t) | %s",
+			c.cycle, c.commitsDuringCheckpoint, c.clientsRunningAfterCheckpoint, c.recovery.summary())
 		if c.commitsDuringCheckpoint > 0 {
 			overlapped++
 		}
-		if c.recovery.snapshotPlusWALTail() {
+		if c.recovery.checkpointPlusRedo() {
 			tails++
-		}
-		// The sequence must have resumed from what the image carried, not
-		// restarted: the reopened store continues at the image maximum.
-		if c.recovery.resumedTxnSeq != c.recovery.imageMaxSeq {
-			t.Errorf("cycle %d resumed from sequence %d, want the image maximum %d",
-				c.cycle, c.recovery.resumedTxnSeq, c.recovery.imageMaxSeq)
 		}
 		if len(c.recovery.post) == 0 {
 			t.Errorf("cycle %d observed no post-recovery commit", c.cycle)
@@ -119,29 +111,26 @@ func assertProductionProfileCrossesTheSnapshotBoundary(
 		t.Fatal("no checkpoint was overlapped by a published commit: the checkpoints ran over a quiesced store")
 	}
 	if tails == 0 {
-		t.Fatal("no cycle recovered through a snapshot plus a replayed WAL tail")
+		t.Fatal("no cycle recovered through a checkpoint plus a redone WAL tail")
 	}
 
-	// The forced crossing: the WAL emptied, nothing replayed, and a clock floor
-	// that can only have come from the instant the manifest recorded.
+	// The forced crossing: a recovery that started at the checkpoint and applied
+	// nothing, and a clock floor that can only have come from the checkpoint
+	// record.
 	t.Logf("crossing: %s", ev.boundary.summary())
 	t.Logf("crossing: %s", ev.crossing.summary())
-	if !ev.crossing.pureSnapshot() {
-		t.Fatalf("the forced crossing did not produce a pure-snapshot recovery: %s", ev.crossing.summary())
+	if !ev.crossing.pureCheckpoint() {
+		t.Fatalf("the forced crossing did not produce a pure-checkpoint recovery: %s", ev.crossing.summary())
 	}
-	if ev.boundary.walBefore <= 0 || ev.boundary.walAfter != 0 || ev.boundary.walOpsReplayed != 0 {
-		t.Fatalf("the crossing did not truncate the WAL to nothing: %s", ev.boundary.summary())
+	if v := checkCheckpointSourcedRecovery(1, ev.boundary); len(v) > 0 {
+		t.Fatalf("the crossing does not prove checkpoint-sourced recovery: %v", v)
 	}
-	if ev.crossing.recoveredMaxTS != ev.crossing.snapshotInstant {
-		t.Fatalf("the pure-snapshot recovery derived maximum instant %d from an image recording %d",
-			ev.crossing.recoveredMaxTS, ev.crossing.snapshotInstant)
+	if ev.crossing.floor == 0 {
+		t.Fatal("the recovery restored no clock floor: the floor oracle would be vacuous")
 	}
-	if ev.crossing.snapshotInstant == 0 {
-		t.Fatal("the published image recorded no MVCC instant: the floor oracle would be vacuous")
-	}
-	if ev.crossing.post[0].ts <= ev.crossing.snapshotInstant {
-		t.Fatalf("the first post-recovery commit was made visible at instant %d, at or below the instant %d the "+
-			"image records", ev.crossing.post[0].ts, ev.crossing.snapshotInstant)
+	if ev.crossing.post[0] <= ev.crossing.floor {
+		t.Fatalf("the first post-recovery commit published at %d, at or below the restored floor %d",
+			ev.crossing.post[0], ev.crossing.floor)
 	}
 }
 

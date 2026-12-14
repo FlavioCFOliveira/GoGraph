@@ -10,35 +10,30 @@ package sim
 // owns that question — and is not compared here.
 
 import (
+	"context"
 	"fmt"
 	"sort"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 )
 
-// liveNodeIDs returns key -> id for every node g holds alive now.
-func liveNodeIDs(g *lpg.Graph[string, float64]) map[string]graph.NodeID {
+// liveNodeIDs returns key -> id for every keyed node g holds alive now. A
+// node without a user key has no identity independent of its id and is not
+// compared. A nil graph, or a scan that fails, yields nil: the durability
+// oracle owns a store that cannot be read.
+func liveNodeIDs(g *paged.Graph[string, float64]) map[string]graph.NodeID {
 	if g == nil {
 		return nil
 	}
-	var pairs []struct {
-		k  string
-		id graph.NodeID
+	nodes, err := simLiveNodes(context.Background(), g)
+	if err != nil {
+		return nil
 	}
-	// Collected first and tested after the walk: the walk must not re-enter the
-	// mapper (see graph.Mapper.Walk).
-	g.AdjList().Mapper().Walk(func(id graph.NodeID, k string) bool {
-		pairs = append(pairs, struct {
-			k  string
-			id graph.NodeID
-		}{k, id})
-		return true
-	})
-	out := make(map[string]graph.NodeID, len(pairs))
-	for _, p := range pairs {
-		if g.NodeExistsAsOf(p.id, nil) {
-			out[p.k] = p.id
+	out := make(map[string]graph.NodeID, len(nodes))
+	for _, n := range nodes {
+		if n.keyed {
+			out[n.key] = graph.NodeID(n.id)
 		}
 	}
 	return out
@@ -46,7 +41,7 @@ func liveNodeIDs(g *lpg.Graph[string, float64]) map[string]graph.NodeID {
 
 // checkNodeIDStability compares the ids of the nodes alive on both sides of a
 // recovery and reports every one that moved. It returns the number compared.
-func checkNodeIDStability(tick int64, before map[string]graph.NodeID, after *lpg.Graph[string, float64]) (int, []Violation) {
+func checkNodeIDStability(tick int64, before map[string]graph.NodeID, after *paged.Graph[string, float64]) (int, []Violation) {
 	now := liveNodeIDs(after)
 	var moved []string
 	compared := 0
