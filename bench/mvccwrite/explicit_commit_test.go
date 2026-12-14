@@ -22,8 +22,9 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
+
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
 // explicitCreate runs BEGIN; CREATE (:U {k: k}); COMMIT, rolling back on any
@@ -52,7 +53,7 @@ func BenchmarkExplicitCommit(b *testing.B) {
 		for _, writers := range []int{1, 8} {
 			b.Run(fmt.Sprintf("%s/writers=%d", schema, writers), func(b *testing.B) {
 				ctx := context.Background()
-				eng := cypher.NewEngine(lpg.New[string, float64](contentionAdjConfig()))
+				eng := cypher.NewEngine(fixture.TestStringGraph(b))
 				if schema == "unique" {
 					if err := drainResult(eng.RunAny(ctx, "CREATE CONSTRAINT u FOR (n:U) REQUIRE n.k IS UNIQUE", nil)); err != nil {
 						b.Fatal(err)

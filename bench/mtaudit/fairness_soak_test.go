@@ -74,7 +74,6 @@ package mtaudit_test
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"path/filepath"
 	"sync"
@@ -82,15 +81,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
+
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testlayers"
 	"github.com/FlavioCFOliveira/GoGraph/store"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
 // fairnessNodes is the fixture size. It is chosen so the calibration query
@@ -107,24 +104,23 @@ const maxToleratedCollapse = 4.0
 
 // durableEngine wires a Cypher engine to a real WAL-backed store, so writes
 // take the exclusive barrier and pay a genuine fsync.
-func durableEngine(t *testing.T, g *lpg.Graph[string, float64]) (*cypher.Engine, func()) {
+func durableEngine(t *testing.T) (*lpg.Graph[string, float64], *cypher.Engine, func()) {
 	t.Helper()
-	w, err := wal.Open(filepath.Join(t.TempDir(), "wal"))
+	// A durable paged store (sprint 382): every commit is forced to its WAL.
+	o, err := store.OpenPagedCtx(context.Background(), filepath.Join(t.TempDir(), "db"), fixture.StoreOptions(nil), nil)
 	if err != nil {
-		t.Fatalf("wal.Open: %v", err)
+		t.Fatalf("store.OpenPagedCtx: %v", err)
 	}
-	t.Cleanup(func() { // close before the directory is removed (rmp #3095)
-		if err := w.Close(); err != nil && !errors.Is(err, wal.ErrWriterClosed) {
-			t.Errorf("wal.Close: %v", err)
-		}
-	})
-	g.SetIndexManager(index.NewManager())
-	st := txn.NewStoreWithOptions[string, float64](g, w, txn.Options[string, float64]{
-		Codec:       txn.NewStringCodec(),
-		WeightCodec: txn.NewFloat64WeightCodec(),
-	})
-	db := store.New(w, store.WithQuiesce(st.RunUnderCommitLock))
-	return cypher.NewEngineWithStore(st), func() { _ = db.Close() }
+	var once sync.Once
+	closeFn := func() {
+		once.Do(func() {
+			if err := o.Close(); err != nil {
+				t.Errorf("store close: %v", err)
+			}
+		})
+	}
+	t.Cleanup(closeFn) // close before the directory is removed (rmp #3095)
+	return o.Graph(), cypher.NewEngine(o.Graph()), closeFn
 }
 
 // fairnessCell is one measured combination.
@@ -138,7 +134,8 @@ type fairnessCell struct {
 func TestFairScheduling_LongReadPlusWriterDoesNotStarveReaders(t *testing.T) {
 	testlayers.RequireSoak(t)
 
-	g := lpg.New[string, float64](adjlist.Config{})
+	g, eng, closeFn := durableEngine(t)
+	defer closeFn()
 	for i := 0; i < fairnessNodes; i++ {
 		k := fmt.Sprintf("n%d", i)
 		if err := g.AddNode(k); err != nil {
@@ -151,8 +148,6 @@ func TestFairScheduling_LongReadPlusWriterDoesNotStarveReaders(t *testing.T) {
 			t.Fatalf("SetNodeProperty: %v", err)
 		}
 	}
-	eng, closeFn := durableEngine(t, g)
-	defer closeFn()
 
 	// The short read must be a genuine point SEEK. Without the index it is an
 	// unindexed filter over the whole fixture at 0.68 ms per call, long enough

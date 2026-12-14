@@ -29,9 +29,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
+
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
@@ -78,7 +78,7 @@ func TestWikidata_VarlenMatch_Nightly(t *testing.T) {
 	)
 
 	// ── Build the LPG ─────────────────────────────────────────────────────────
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := fixture.TestStringGraph(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 

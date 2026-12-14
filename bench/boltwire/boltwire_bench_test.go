@@ -45,12 +45,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
+
 	"github.com/neo4j/neo4j-go-driver/v5/neo4j"
 	"github.com/neo4j/neo4j-go-driver/v5/neo4j/config"
 
 	"github.com/FlavioCFOliveira/GoGraph/bolt/server"
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics/prometheus"
@@ -100,7 +101,7 @@ func newRig(tb testing.TB, opts rigOptions) *rig {
 		metrics.SetBackend(prometheus.New())
 	}
 
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := fixture.TestStringGraph(tb)
 	for i := range opts.seedNodes {
 		id := fmt.Sprintf("n%d", i)
 		if err := g.AddNode(id); err != nil {

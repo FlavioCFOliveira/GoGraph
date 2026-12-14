@@ -269,31 +269,27 @@ func engineSpec(rc *perf.RunContext, target string) (fixture.Spec, fixture.Opene
 // openEngine opens the fixture (fixture.Opener.Open) and engine of a
 // CypherEngine execution. The caller verifies the fixture (fixture.VerifyRun)
 // and takes the graph's baseline counts (graphCounts) after the clock stops.
-func openEngine(ctx context.Context, op fixture.Opener, spec fixture.Spec, cold, csrCache bool) (*engineState, error) {
+func openEngine(ctx context.Context, op fixture.Opener, spec fixture.Spec, cold bool) (*engineState, error) {
 	f, err := op.Open(ctx, spec)
 	if err != nil {
 		return nil, err
 	}
-	opts := cypher.EngineOptions{DisableCSRPairCache: !csrCache}
-	if o := f.Opened(); o != nil {
-		// A fixture is bulk-imported: it carries no constraint and no index,
-		// so the recovered schema the store constructors re-register is empty.
-		opts.Store = o.Store()
-	}
-	return &engineState{fix: f, eng: cypher.NewEngineWithOptions(f.Graph(), opts), cold: cold, expected: make(map[string]golden)}, nil
+	// The fixture's graph is backed by the paged engine, which is its own
+	// durable store: the engine reads and writes it through the backend hook
+	// and ignores EngineOptions.Store (cypher.NewEngineWithOptions).
+	return &engineState{fix: f, eng: cypher.NewEngineWithOptions(f.Graph(), cypher.EngineOptions{}), cold: cold, expected: make(map[string]golden)}, nil
 }
 
 func registerRead(reg *perf.Registry, k keys) error {
 	newEngine := func(p perf.Params) (perf.Task, error) {
 		pc, err1 := p.Str("plancache")
-		cc, err2 := p.Str("csrpaircache")
-		target, err3 := p.Str("target")
-		if err := errors.Join(err1, err2, err3); err != nil {
+		target, err2 := p.Str("target")
+		if err := errors.Join(err1, err2); err != nil {
 			return nil, err
 		}
-		if (pc != "warm" && pc != "cold") || (cc != "on" && cc != "off") || (target != "store" && target != "memory") {
-			return nil, fmt.Errorf("%w: CypherEngine(plancache: %q, csrpaircache: %q, target: %q): want warm|cold, on|off, store|memory",
-				perf.ErrInvalidValue, pc, cc, target)
+		if (pc != "warm" && pc != "cold") || (target != "store" && target != "memory") {
+			return nil, fmt.Errorf("%w: CypherEngine(plancache: %q, target: %q): want warm|cold, store|memory",
+				perf.ErrInvalidValue, pc, target)
 		}
 		// Setup reads the fixture spec and properties; Do opens the fixture
 		// and the engine; Verify, after the clock stops,
@@ -314,13 +310,17 @@ func registerRead(reg *perf.Registry, k keys) error {
 			},
 			do: func(ctx context.Context, rc *perf.RunContext, _ perf.Worker) (perf.Result, error) {
 				var err error
-				if s, err = openEngine(ctx, op, spec, pc == "cold", cc == "on"); err != nil {
+				if s, err = openEngine(ctx, op, spec, pc == "cold"); err != nil {
 					return perf.Result{}, err
 				}
 				if err := k.engine.Put(rc, s); err != nil {
 					return perf.Result{}, errors.Join(err, s.Close(), s.Erase())
 				}
-				return perf.Result{Count: int64(s.fix.Graph().LiveOrder())}, nil //nolint:gosec // G115: node count
+				n, err := s.fix.Graph().Order(ctx)
+				if err != nil {
+					return perf.Result{}, errors.Join(err, s.Close(), s.Erase())
+				}
+				return perf.Result{Count: int64(n)}, nil //nolint:gosec // G115: node count
 			},
 			verify: func(ctx context.Context, rc *perf.RunContext, _ perf.Worker, _ perf.Result) (uint64, error) {
 				if err := fixture.VerifyRun(rc, s.fix); err != nil {
@@ -332,7 +332,7 @@ func registerRead(reg *perf.Registry, k keys) error {
 				}
 				return s.fix.Fingerprint().Logical, errors.Join(
 					rc.Annotate("cypher/plan_cache", map[string]any{"enabled": true, "state": pc, "capacity": cypher.DefaultPlanCacheCapacity}),
-					rc.Annotate("cypher/csr_pair_cache", map[string]any{"enabled": cc == "on"}),
+					rc.Annotate("storage/engine", "paged"),
 				)
 			},
 		}, nil
@@ -372,10 +372,9 @@ func registerRead(reg *perf.Registry, k keys) error {
 	}
 	return errors.Join(
 		reg.Register(&perf.TaskType{
-			Name: "CypherEngine", Unit: "node", Fixture: true, Packages: []string{"cypher", "bench/perf/fixture", "store"},
+			Name: "CypherEngine", Unit: "node", Fixture: true, Packages: []string{"cypher", "bench/perf/fixture", "store", "graph/lpg/paged"},
 			Params: []perf.ParamSpec{
 				{Name: "plancache", Kind: perf.KindString, Default: "warm", Doc: "warm (read with CypherQuery) or cold (read with CypherQueryCold)"},
-				{Name: "csrpaircache", Kind: perf.KindString, Default: "on", Doc: "on or off (EngineOptions.DisableCSRPairCache)"},
 				{Name: "target", Kind: perf.KindString, Default: "store", Doc: "fixture target: store or memory"},
 			},
 			Check: checkVia(newEngine), New: newEngine,

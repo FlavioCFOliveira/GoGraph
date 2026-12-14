@@ -21,8 +21,9 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
+
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
@@ -39,8 +40,8 @@ const hjBenchMod = 100
 
 // buildHashJoinBenchGraph seeds two disconnected labelled node sets joined by an
 // integer key property.
-func buildHashJoinBenchGraph() *lpg.Graph[string, float64] {
-	g := lpg.New[string, float64](adjlist.Config{})
+func buildHashJoinBenchGraph(tb testing.TB) *lpg.Graph[string, float64] {
+	g := fixture.TestStringGraph(tb)
 	for i := 0; i < hjBenchSide; i++ {
 		k := fmt.Sprintf("hja%d", i)
 		_ = g.AddNode(k)
@@ -63,7 +64,7 @@ const hashJoinBenchQuery = "MATCH (a:HJA),(b:HJB) WHERE a.k = b.k RETURN a.k AS 
 // enabled or disabled, on a freshly-seeded graph.
 func benchHashJoin(b *testing.B, enabled bool) {
 	b.Helper()
-	g := buildHashJoinBenchGraph()
+	g := buildHashJoinBenchGraph(b)
 	engine := cypher.NewEngineWithOptions(g, cypher.EngineOptions{
 		DisableHashJoin: !enabled,
 		// The result is |A|/mod * |B|/mod * mod = 500*500/100 = 2500 rows; lift
@@ -104,7 +105,7 @@ func BenchmarkHashJoinDisconnectedEquiJoin_NestedLoop(b *testing.B) {
 // layer: it confirms the benchmark query returns the identical row count under
 // both plans, so the benchmark compares like with like.
 func TestHashJoinBench_ResultsMatch(t *testing.T) {
-	g := buildHashJoinBenchGraph()
+	g := buildHashJoinBenchGraph(t)
 	on := cypher.NewEngineWithOptions(g, cypher.EngineOptions{MaxResultRows: cypher.MaxResultRowsUnlimited})
 	off := cypher.NewEngineWithOptions(g, cypher.EngineOptions{DisableHashJoin: true, MaxResultRows: cypher.MaxResultRowsUnlimited})
 	count := func(e *cypher.Engine) int {

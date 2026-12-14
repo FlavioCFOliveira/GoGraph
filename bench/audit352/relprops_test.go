@@ -11,8 +11,9 @@ import (
 	"log"
 	"testing"
 
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
+
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
@@ -25,11 +26,11 @@ var relGraph *lpg.Graph[string, float64]
 
 const relNodes = 4000
 
-func buildRelGraph() *lpg.Graph[string, float64] {
+func buildRelGraph(tb testing.TB) *lpg.Graph[string, float64] {
 	if relGraph != nil {
 		return relGraph
 	}
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := fixture.SharedStringGraph(tb) // cached across tests; closed by TestMain
 	eng := cypher.NewEngine(g)
 	for i := 0; i < relNodes; i++ {
 		if _, err := eng.RunAny(context.Background(), fmt.Sprintf(
@@ -67,7 +68,7 @@ var relShapes = []struct{ name, query string }{
 }
 
 func BenchmarkRelationshipProps(b *testing.B) {
-	g := buildRelGraph()
+	g := buildRelGraph(b)
 	engine := cypher.NewEngine(g)
 	for _, s := range relShapes {
 		s := s
@@ -86,7 +87,7 @@ var subqueryShapes = []struct{ name, query string }{
 }
 
 func BenchmarkSubqueryShape(b *testing.B) {
-	g := buildRelGraph()
+	g := buildRelGraph(b)
 	engine := cypher.NewEngine(g)
 	for _, s := range subqueryShapes {
 		s := s

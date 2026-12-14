@@ -26,8 +26,9 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
+
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
@@ -50,8 +51,8 @@ const joinReorderBenchQuery = "MATCH (a:Big), (b:Small) RETURN count(*) AS c"
 // buildJoinReorderBenchGraph seeds jrBenchBigPop :Big nodes and jrBenchSmallPop
 // :Small nodes, each with a unique integer key. Node counts are the exact base
 // cardinalities the peephole reads from the label index.
-func buildJoinReorderBenchGraph() *lpg.Graph[string, float64] {
-	g := lpg.New[string, float64](adjlist.Config{})
+func buildJoinReorderBenchGraph(tb testing.TB) *lpg.Graph[string, float64] {
+	g := fixture.TestStringGraph(tb)
 	k := 0
 	for i := 0; i < jrBenchBigPop; i++ {
 		key := fmt.Sprintf("n%d", k)
@@ -75,7 +76,7 @@ func buildJoinReorderBenchGraph() *lpg.Graph[string, float64] {
 // enabled or disabled, on a freshly-seeded graph.
 func benchJoinReorder(b *testing.B, enabled bool) {
 	b.Helper()
-	g := buildJoinReorderBenchGraph()
+	g := buildJoinReorderBenchGraph(b)
 	engine := cypher.NewEngineWithOptions(g, cypher.EngineOptions{
 		DisableJoinReorder: !enabled,
 		MaxResultRows:      cypher.MaxResultRowsUnlimited,
@@ -116,7 +117,7 @@ func BenchmarkJoinReorderDisjoint_Written(b *testing.B) {
 // layer: it confirms the benchmark query returns the identical count under both
 // plans, so the benchmark compares like with like.
 func TestJoinReorderBench_ResultsMatch(t *testing.T) {
-	g := buildJoinReorderBenchGraph()
+	g := buildJoinReorderBenchGraph(t)
 	on := cypher.NewEngineWithOptions(g, cypher.EngineOptions{MaxResultRows: cypher.MaxResultRowsUnlimited})
 	off := cypher.NewEngineWithOptions(g, cypher.EngineOptions{DisableJoinReorder: true, MaxResultRows: cypher.MaxResultRowsUnlimited})
 	countVal := func(e *cypher.Engine) string {

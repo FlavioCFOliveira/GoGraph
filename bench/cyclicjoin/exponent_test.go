@@ -56,6 +56,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
+
 	"github.com/FlavioCFOliveira/GoGraph/bench/cyclicjoin"
 	"github.com/FlavioCFOliveira/GoGraph/bench/expandinto"
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
@@ -177,6 +179,7 @@ func runCyclicSweep(t *testing.T, timedRuns int) *cyclicSweep {
 		if err != nil {
 			t.Fatalf("SeedUniform(%d, %d): %v", cyclicSweepNodes, d, err)
 		}
+		fixture.CloseAtCleanup(t, g)
 		// Each node contributes d forward edges plus one back-edge.
 		sw.ms = append(sw.ms, cyclicSweepNodes*(d+1))
 

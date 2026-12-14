@@ -2,16 +2,16 @@ package contention
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strconv"
 
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
+
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/store"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
 // seedGraph builds a directed multigraph of n labelled nodes, each carrying an
@@ -21,8 +21,20 @@ import (
 //
 // It is a multigraph so the engine does not emit its non-multigraph warning,
 // matching bench/mvccwrite's rig.
-func seedGraph(n int) (*lpg.Graph[string, float64], error) {
-	g := lpg.New[string, float64](adjlist.Config{})
+// seedGraph returns a graph of n labelled nodes on the paged engine's
+// in-memory mode (fixture.NewStringGraph); the caller closes it.
+func seedGraph(n int) (g *lpg.Graph[string, float64], err error) {
+	opened, err := fixture.NewStringGraph(context.Background())
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err != nil { // close the graph this call opened; the result is nil on error
+			err = errors.Join(err, opened.Close())
+			g = nil
+		}
+	}()
+	g = opened
 	for i := 0; i < n; i++ {
 		id := fmt.Sprintf("n%d", i)
 		if err := g.AddNode(id); err != nil {
@@ -62,7 +74,7 @@ func readWorkload(name, surface string, n, ops int, query string, rows, sum uint
 			op := func(ctx context.Context, _, _ int) (Out, error) {
 				return cypherRows(ctx, eng, query)
 			}
-			return Fixture{Op: op, Check: checkRows(rows, sum), Teardown: noTeardown}, nil
+			return Fixture{Op: op, Check: checkRows(rows, sum), Teardown: g.Close}, nil
 		},
 	}
 }
@@ -128,9 +140,22 @@ func lpgNeighboursOp(g *lpg.Graph[string, float64], ids []string, worker, iter i
 	// 7919 is prime and coprime with n, so successive iterations stride the
 	// whole node space instead of re-reading one cache-hot node.
 	id := ids[(worker*7919+iter)%lpgNeighboursNodes]
-	deg, ok := g.OutDegree(id)
-	if !ok {
-		return Out{}, fmt.Errorf("OutDegree(%s): node absent", id)
+	// The degree is read through the graph's fallible view (the paged engine's
+	// traversal cursor at one snapshot); lpg.Graph.OutDegree reads the
+	// in-memory engine's adjacency, which a paged graph does not populate.
+	ctx := context.Background()
+	view, err := g.View(ctx)
+	if err != nil {
+		return Out{}, err
+	}
+	deg := 0
+	for range view.Neighbours(ctx, id) {
+		deg++
+	}
+	err = view.Err()
+	view.Close()
+	if err != nil {
+		return Out{}, fmt.Errorf("Neighbours(%s): %w", id, err)
 	}
 	labels := g.NodeLabels(id)
 	p, ok := g.GetNodeProperty(id, "v")
@@ -230,7 +255,7 @@ func coreWorkloads() []Workload {
 					// data conflicts between writers.
 					return cypherCreate(ctx, eng, ps, worker, createID(worker, iter))
 				}
-				return Fixture{Prepare: ps.prepareCreate, Op: op, Check: checkCreate, Teardown: noTeardown}, nil
+				return Fixture{Prepare: ps.prepareCreate, Op: op, Check: checkCreate, Teardown: g.Close}, nil
 			},
 		},
 
@@ -242,20 +267,13 @@ func coreWorkloads() []Workload {
 			Ops:     4000,
 			// Output: Out{Key: id written, Val: packed write counters}.
 			Setup: func(dir string) (Fixture, error) {
-				g, err := seedGraph(0)
+				// A durable paged store: every commit forced to its WAL.
+				o, err := store.OpenPagedCtx(context.Background(), filepath.Join(dir, "db"), fixture.StoreOptions(nil), nil)
 				if err != nil {
-					return Fixture{}, err
+					return Fixture{}, fmt.Errorf("store.OpenPagedCtx: %w", err)
 				}
-				wr, err := wal.Open(filepath.Join(dir, "wal"))
-				if err != nil {
-					return Fixture{}, fmt.Errorf("wal.Open: %w", err)
-				}
-				st := txn.NewStoreWithOptions[string, float64](g, wr, txn.Options[string, float64]{
-					Codec:       txn.NewStringCodec(),
-					WeightCodec: txn.NewFloat64WeightCodec(),
-				})
-				db := store.New(wr, store.WithQuiesce(st.RunUnderCommitLock))
-				eng := cypher.NewEngineWithStore(st)
+				db := o.DB
+				eng := cypher.NewEngine(o.Graph())
 				ps := newIDParams()
 				op := func(ctx context.Context, worker, iter int) (Out, error) {
 					return cypherCreate(ctx, eng, ps, worker, createID(worker, iter))
@@ -287,7 +305,7 @@ func coreWorkloads() []Workload {
 				op := func(ctx context.Context, worker, iter int) (Out, error) {
 					return mixedOp(ctx, eng, ps, worker, iter)
 				}
-				return Fixture{Prepare: mixedPrepare(ps), Op: op, Check: checkMixed, Teardown: noTeardown}, nil
+				return Fixture{Prepare: mixedPrepare(ps), Op: op, Check: checkMixed, Teardown: g.Close}, nil
 			},
 		},
 
@@ -307,7 +325,7 @@ func coreWorkloads() []Workload {
 				op := func(_ context.Context, worker, iter int) (Out, error) {
 					return lpgNeighboursOp(g, ids, worker, iter)
 				}
-				return Fixture{Op: op, Check: checkLPGNeighbours, Teardown: noTeardown}, nil
+				return Fixture{Op: op, Check: checkLPGNeighbours, Teardown: g.Close}, nil
 			},
 		},
 	}

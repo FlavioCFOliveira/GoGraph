@@ -42,12 +42,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
+
 	"go.uber.org/goleak"
 
 	"github.com/FlavioCFOliveira/GoGraph/bolt/server"
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
@@ -117,7 +117,7 @@ func TestLatencyP99_Stable(t *testing.T) {
 		dur, windowSize, nGoroutines, int(dur/windowSize), p99WarmupWindows, minRegressionPoints)
 
 	// ── Build server ──────────────────────────────────────────────────────────
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := fixture.TestStringGraph(t)
 	eng := cypher.NewEngine(g)
 	for i := range 16 {
 		res, err := eng.RunInTx(context.Background(),

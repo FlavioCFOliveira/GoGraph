@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"runtime"
 
@@ -21,9 +20,6 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics/prometheus"
 	"github.com/FlavioCFOliveira/GoGraph/internal/sim"
-	"github.com/FlavioCFOliveira/GoGraph/store"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
 // # Ceiling arms
@@ -230,6 +226,11 @@ func cypherEngineReplica(nodes int) func(int, string) (*cypher.Engine, error) {
 
 func noRelease[T any](T) error { return nil }
 
+// closeEngine releases a replica engine: Engine.Close closes its graph, the
+// paged engine's in-memory store (stopping its goroutines, deleting its
+// directory).
+func closeEngine(e *cypher.Engine) error { return e.Close() }
+
 // fixedCheck adapts a [Check] that reads no fixture state to [ceilingArm].
 func fixedCheck[T any](c Check) func(func(int) T) Check {
 	return func(func(int) T) Check { return c }
@@ -256,7 +257,7 @@ func withPrepare(w Workload, prep Prepare) Workload {
 
 func cypherWriteMemCeiling() Workload {
 	ps := newIDParams()
-	return withPrepare(ceilingArm("cypher-write-mem", cypherEngineReplica(0), noRelease[*cypher.Engine],
+	return withPrepare(ceilingArm("cypher-write-mem", cypherEngineReplica(0), closeEngine,
 		func(ctx context.Context, eng *cypher.Engine, worker, iter int) (Out, error) {
 			return cypherCreate(ctx, eng, ps, worker, createID(worker, iter))
 		},
@@ -264,7 +265,7 @@ func cypherWriteMemCeiling() Workload {
 }
 
 func cypherReadLabelSmallCeiling() Workload {
-	return ceilingArm("cypher-read-label-small", cypherEngineReplica(2000), noRelease[*cypher.Engine],
+	return ceilingArm("cypher-read-label-small", cypherEngineReplica(2000), closeEngine,
 		func(ctx context.Context, eng *cypher.Engine, _, _ int) (Out, error) {
 			return cypherRows(ctx, eng, "MATCH (n:N) RETURN count(n)")
 		},
@@ -273,7 +274,7 @@ func cypherReadLabelSmallCeiling() Workload {
 
 func cypherMixedRWCeiling() Workload {
 	ps := newIDParams()
-	return withPrepare(ceilingArm("cypher-mixed-rw", cypherEngineReplica(mixedLabelNodes), noRelease[*cypher.Engine],
+	return withPrepare(ceilingArm("cypher-mixed-rw", cypherEngineReplica(mixedLabelNodes), closeEngine,
 		func(ctx context.Context, eng *cypher.Engine, worker, iter int) (Out, error) {
 			return mixedOp(ctx, eng, ps, worker, iter)
 		}, fixedCheck[*cypher.Engine](checkMixed)), mixedPrepare(ps))
@@ -295,7 +296,7 @@ func mvccSessionWriteCeiling() Workload {
 			}
 			return &replica{eng: cypher.NewEngine(g), sessions: newPerWorker[*cypher.Session]()}, nil
 		},
-		noRelease[*replica],
+		func(r *replica) error { return r.eng.Close() },
 		func(r *replica, worker, iter int) error {
 			return sessionPrepare(r.eng, r.sessions, ps, worker, iter)
 		},
@@ -309,7 +310,7 @@ func lpgNeighboursReadCeiling() Workload {
 	ids := lpgNeighbourIDs()
 	return ceilingArm("lpg-neighbours-read",
 		func(_ int, _ string) (*lpg.Graph[string, float64], error) { return seedGraph(lpgNeighboursNodes) },
-		noRelease[*lpg.Graph[string, float64]],
+		func(g *lpg.Graph[string, float64]) error { return g.Close() },
 		func(_ context.Context, g *lpg.Graph[string, float64], worker, iter int) (Out, error) {
 			return lpgNeighboursOp(g, ids, worker, iter)
 		},
@@ -502,35 +503,20 @@ func dstConcurrentCeiling() Workload {
 
 func dstDiskCeiling() Workload {
 	type replica struct {
-		eng *cypher.Engine
-		db  *store.DB
+		eng   *cypher.Engine
+		close func() error
 	}
 	ps := newIDParams()
 	return withPrepare(ceilingArm(dstDiskCleanName,
 		func(i int, _ string) (*replica, error) {
-			g, err := seedGraph(0)
+			disk := sim.NewSimDisk(sim.NewSeed(dstDiskFaultSeed+uint64(i)), 0) //nolint:gosec // G115: i is a bounded loop index
+			eng, closeFn, err := openSimEngine(disk)
 			if err != nil {
 				return nil, err
 			}
-			disk := sim.NewSimDisk(sim.NewSeed(dstDiskFaultSeed+uint64(i)), 0) //nolint:gosec // G115: i is a bounded loop index
-			h, err := disk.OpenFile(simWALName, os.O_CREATE|os.O_RDWR)
-			if err != nil {
-				return nil, fmt.Errorf("sim disk open: %w", err)
-			}
-			wr, err := wal.OpenWith(h)
-			if err != nil {
-				return nil, fmt.Errorf("wal.OpenWith: %w", err)
-			}
-			st := txn.NewStoreWithOptions[string, float64](g, wr, txn.Options[string, float64]{
-				Codec:       txn.NewStringCodec(),
-				WeightCodec: txn.NewFloat64WeightCodec(),
-			})
-			return &replica{
-				eng: cypher.NewEngineWithStore(st),
-				db:  store.New(wr, store.WithQuiesce(st.RunUnderCommitLock)),
-			}, nil
+			return &replica{eng: eng, close: closeFn}, nil
 		},
-		func(r *replica) error { return r.db.Close() },
+		func(r *replica) error { return r.close() },
 		func(ctx context.Context, r *replica, worker, iter int) (Out, error) {
 			return cypherCreate(ctx, r.eng, ps, worker, createID(worker, iter))
 		},

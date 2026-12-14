@@ -26,6 +26,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
+
 	"github.com/FlavioCFOliveira/GoGraph/bench/expandinto"
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 )
@@ -76,6 +78,7 @@ func sweepExponent(t *testing.T, q string, degrees []int, seek bool) (float64, [
 		if err != nil {
 			t.Fatalf("SeedRing(%d, %d): %v", exponentNodes, d, err)
 		}
+		fixture.CloseAtCleanup(t, g)
 		eng := cypher.NewEngineWithOptions(g, cypher.EngineOptions{DisableExpandIntoSeek: !seek})
 		costs = append(costs, float64(bestOf(t, eng, q, 3).Nanoseconds()))
 	}

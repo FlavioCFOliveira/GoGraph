@@ -5,10 +5,15 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
+	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/internal/sim"
 	"github.com/FlavioCFOliveira/GoGraph/store"
+	"github.com/FlavioCFOliveira/GoGraph/store/record"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
@@ -197,8 +202,69 @@ const (
 	dstDiskFaultName = "dst-disk-fault-wal"
 )
 
-// simWALName is the in-memory disk key the WAL file lives under.
-const simWALName = "wal.log"
+// simStoreDir is the in-memory disk directory the paged store lives under.
+const simStoreDir = "store"
+
+// openLegacyWALEngine is the faulted arm's wiring, kept on the in-memory
+// engine with only its WAL on disk: SimDisk's fault rate applies to every
+// I/O of the disk, so a paged store on a faulting disk fail-stops while
+// recovery reads its first data page (measured: "paged: read rels.bin meta
+// page: pagecache: page I/O failed"), and the arm could not measure faulted
+// commits at all. It moves to the paged engine when SimDisk can scope
+// injected faults to the WAL (reported to the coordinator, rmp #3505).
+func openLegacyWALEngine(disk *sim.SimDisk) (*cypher.Engine, func() error, error) {
+	// The name is a key rather than a path, and it is deliberately
+	// ROOT-LEVEL: SimDisk treats a root-level name as durably linked on
+	// creation, which is the model the WAL-only crash path uses.
+	h, err := disk.OpenFile("wal.log", os.O_CREATE|os.O_RDWR)
+	if err != nil {
+		return nil, nil, fmt.Errorf("sim disk open: %w", err)
+	}
+	wr, err := wal.OpenWith(h)
+	if err != nil {
+		return nil, nil, fmt.Errorf("wal.OpenWith: %w", err)
+	}
+	st := txn.NewStoreWithOptions[string, float64](lpg.New[string, float64](adjlist.Config{}), wr, txn.Options[string, float64]{
+		Codec:       txn.NewStringCodec(),
+		WeightCodec: txn.NewFloat64WeightCodec(),
+	})
+	db := store.New(wr, store.WithQuiesce(st.RunUnderCommitLock))
+	return cypher.NewEngineWithStore(st), func() error {
+		if err := db.Close(); err != nil && !errors.Is(err, sim.ErrSimFault) {
+			return err
+		}
+		return nil
+	}, nil
+}
+
+// openSimEngine lays an empty paged store on disk (sim.CreatePagedStore) and
+// opens it there (sim.OpenSimPaged): data files and WAL both live on the
+// simulated disk, so its injected faults reach the paged write path. The
+// checkpointer is held off, as internal/sim's own store does, so the window
+// measures commits. close closes the graph; a fault met while closing is the
+// injector working and is not returned.
+func openSimEngine(disk *sim.SimDisk) (eng *cypher.Engine, closeFn func() error, err error) {
+	ctx := context.Background()
+	weight, err := record.DetectWeightEncoding[float64](txn.NewFloat64WeightCodec(), record.WeightCopyDefault)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := sim.CreatePagedStore(ctx, disk, simStoreDir, weight); err != nil {
+		return nil, nil, fmt.Errorf("sim.CreatePagedStore: %w", err)
+	}
+	g, err := sim.OpenSimPaged(ctx, disk, simStoreDir,
+		paged.Config[string, float64]{Codec: txn.NewStringCodec(), WeightCodec: txn.NewFloat64WeightCodec()},
+		&paged.Options{PageCacheBytes: 8 << 20, CheckpointInterval: 1000 * time.Hour, CheckpointWALBytes: 1 << 40, Label: "contention-sim"})
+	if err != nil {
+		return nil, nil, fmt.Errorf("sim.OpenSimPaged: %w", err)
+	}
+	return cypher.NewEngine(g.LPG()), func() error {
+		if err := g.Close(ctx); err != nil && !errors.Is(err, sim.ErrSimFault) {
+			return err
+		}
+		return nil
+	}, nil
+}
 
 // dstDiskWorkload drives concurrent durable Cypher writes over a WAL whose file
 // is a [sim.SimDisk] handle, at the given per-Sync fault probability.
@@ -262,7 +328,7 @@ func dstDiskWorkloadWithFaultCount(name string, faultRate float64) (Workload, *f
 	faults := &faultCount{}
 	return Workload{
 		Name: name,
-		Surface: "internal/sim.SimDisk, store/wal, store/txn, cypher write path" +
+		Surface: "internal/sim.SimDisk, paged engine (data files and WAL on the sim disk), cypher write path" +
 			faultSurfaceSuffix(faultRate),
 		// The simulated disk's fsync is a memory write, so this path is two
 		// orders of magnitude faster than the real-WAL workload beside it:
@@ -272,31 +338,23 @@ func dstDiskWorkloadWithFaultCount(name string, faultRate float64) (Workload, *f
 		// Output: Out{Key: id written, Val: packed write counters, or
 		// dstFaultVal when the simulated disk refused the commit}.
 		Setup: func(_ string) (Fixture, error) {
-			g, err := seedGraph(0)
+			faults.reset()
+			// The disk is in memory: the paged store's data files and WAL
+			// both live on it, so it takes no directory from the harness.
+			disk := sim.NewSimDisk(sim.NewSeed(dstDiskFaultSeed), faultRate)
+			var (
+				eng         *cypher.Engine
+				closeEngine func() error
+				err         error
+			)
+			if faultRate > 0 {
+				eng, closeEngine, err = openLegacyWALEngine(disk)
+			} else {
+				eng, closeEngine, err = openSimEngine(disk)
+			}
 			if err != nil {
 				return Fixture{}, err
 			}
-			faults.reset()
-			disk := sim.NewSimDisk(sim.NewSeed(dstDiskFaultSeed), faultRate)
-			// The disk is in memory, so the name is a key rather than a path,
-			// and it is deliberately ROOT-LEVEL: SimDisk treats a root-level
-			// name as durably linked on creation, which is the model the
-			// WAL-only crash path uses. It takes no directory from the
-			// harness for the same reason.
-			h, err := disk.OpenFile(simWALName, os.O_CREATE|os.O_RDWR)
-			if err != nil {
-				return Fixture{}, fmt.Errorf("sim disk open: %w", err)
-			}
-			wr, err := wal.OpenWith(h)
-			if err != nil {
-				return Fixture{}, fmt.Errorf("wal.OpenWith: %w", err)
-			}
-			st := txn.NewStoreWithOptions[string, float64](g, wr, txn.Options[string, float64]{
-				Codec:       txn.NewStringCodec(),
-				WeightCodec: txn.NewFloat64WeightCodec(),
-			})
-			db := store.New(wr, store.WithQuiesce(st.RunUnderCommitLock))
-			eng := cypher.NewEngineWithStore(st)
 
 			ps := newIDParams()
 			op := func(ctx context.Context, worker, iter int) (Out, error) {
@@ -316,12 +374,7 @@ func dstDiskWorkloadWithFaultCount(name string, faultRate float64) (Workload, *f
 				out := Out{Key: uint64(id), Val: packCounters(res.Counters())} //nolint:gosec // G115: non-negative
 				return out, res.Close()
 			}
-			teardown := func() error {
-				if err := db.Close(); err != nil && !errors.Is(err, sim.ErrSimFault) {
-					return err
-				}
-				return nil
-			}
+			teardown := closeEngine
 			check := checkCreate
 			if faultRate > 0 {
 				check = checkFaultableCreate

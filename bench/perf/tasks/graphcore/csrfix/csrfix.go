@@ -493,20 +493,34 @@ func genDAG(spec Spec) (*Graph, error) {
 		return nil, err
 	}
 	defer lg.Close() //nolint:errcheck // in-memory graph: Close releases nothing that can fail here
-	adj := lg.AdjList()
+	// The generator is read through its fallible graph.View (engine-neutral);
+	// BuildDepDAG keys its nodes 0 .. order-1.
+	ctx := context.Background()
+	v, err := lg.View(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer v.Close()
+	order, err := v.Order(ctx)
+	if err != nil {
+		return nil, err
+	}
+	n := int(order) //nolint:gosec // G115: shapegen orders are small
 	var src, dst []graph.NodeID
 	var w []float64
-	n := 0
-	adj.Mapper().Walk(func(_ graph.NodeID, key int) bool {
-		n = max(n, key+1)
-		for d, wt := range adj.Neighbours(key) {
+	for key := range n {
+		for d, wt := range v.Neighbours(ctx, key) {
+			if d < 0 || d >= n {
+				return nil, fmt.Errorf("csrfix: dag arc %d -> %d leaves the key range [0, %d)", key, d, n)
+			}
 			src = append(src, graph.NodeID(key)) //nolint:gosec // G115: shapegen keys are >= 0
 			dst = append(dst, graph.NodeID(d))   //nolint:gosec // G115: shapegen keys are >= 0
 			w = append(w, float64(wt))
-			n = max(n, d+1)
 		}
-		return true
-	})
+	}
+	if err := v.Err(); err != nil {
+		return nil, err
+	}
 	return FromArcs(spec, n, src, dst, w)
 }
 

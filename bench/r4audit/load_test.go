@@ -8,8 +8,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
+
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
@@ -69,7 +70,7 @@ func TestEdgeLoadDecomposition(t *testing.T) {
 // batch of `batch` row maps naming existing keys, mirroring the harness.
 func seedForLoad(tb testing.TB, n, batch int) (*cypher.Engine, []any) {
 	tb.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := fixture.TestSeedStringGraph(tb)
 	g.SetIndexManager(index.NewManager())
 	for i := 0; i < n; i++ {
 		key := fmt.Sprintf("n%d", i)

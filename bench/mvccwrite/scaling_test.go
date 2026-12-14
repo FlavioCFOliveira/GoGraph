@@ -132,7 +132,6 @@ package mvccwrite
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"path/filepath"
 	"sync"
@@ -140,12 +139,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
+
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/store"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
@@ -176,34 +174,34 @@ type rig struct {
 	wr *wal.Writer
 }
 
-// newRig builds an engine in the requested wiring. The graph is a multigraph so
-// the engine does not emit the non-multigraph warning, and both wirings are
-// otherwise identical, so a difference between them is a difference in the
-// concurrency-control path and not in the graph.
+// newRig builds an engine in the requested wiring, on the paged engine
+// (sprint 382): wiringMem is its in-memory mode (fixture.TestStringGraph, no
+// fsync), wiringWAL a durable paged store (store.OpenPagedCtx) whose every
+// commit is forced to the WAL before it is visible. Both run the same engine
+// over the same empty graph, so a difference between them is the durability
+// path and not the graph.
 func newRig(tb testing.TB, w wiring) *rig {
 	tb.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
 	switch w {
 	case wiringMem:
-		return &rig{eng: cypher.NewEngine(g), close: func() error { return nil }}
+		return &rig{eng: cypher.NewEngine(fixture.TestStringGraph(tb)), close: func() error { return nil }}
 	case wiringWAL:
-		wr, err := wal.Open(filepath.Join(tb.TempDir(), "wal"))
+		o, err := store.OpenPagedCtx(context.Background(), filepath.Join(tb.TempDir(), "db"), fixture.StoreOptions(nil), nil)
+		if err != nil {
+			tb.Fatalf("store.OpenPagedCtx: %v", err)
+		}
+		var once sync.Once
+		var cerr error
+		closeDB := func() error {
+			once.Do(func() { cerr = o.Close() })
+			return cerr
+		}
 		tb.Cleanup(func() { // close before the directory is removed (rmp #3095)
-			if err := wr.Close(); err != nil && !errors.Is(err, wal.ErrWriterClosed) {
-				tb.Errorf("wal.Close: %v", err)
+			if err := closeDB(); err != nil {
+				tb.Errorf("store close: %v", err)
 			}
 		})
-		if err != nil {
-			tb.Fatalf("wal.Open: %v", err)
-		}
-		st := txn.NewStoreWithOptions[string, float64](g, wr, txn.Options[string, float64]{
-			Codec:       txn.NewStringCodec(),
-			WeightCodec: txn.NewFloat64WeightCodec(),
-		})
-		// WithQuiesce closes the WAL under the store's commit lock, so Close
-		// cannot race an in-flight commit's fsync.
-		db := store.New(wr, store.WithQuiesce(st.RunUnderCommitLock))
-		return &rig{eng: cypher.NewEngineWithStore(st), close: db.Close, wr: wr}
+		return &rig{eng: cypher.NewEngine(o.Graph()), close: closeDB, wr: o.WAL()}
 	default:
 		tb.Fatalf("unknown wiring %q", w)
 		return nil

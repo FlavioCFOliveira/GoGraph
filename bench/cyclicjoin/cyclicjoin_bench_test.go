@@ -17,6 +17,8 @@ import (
 	"context"
 	"testing"
 
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
+
 	"github.com/FlavioCFOliveira/GoGraph/bench/cyclicjoin"
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
@@ -116,6 +118,7 @@ func BenchmarkCyclic_Triangle_Uniform(b *testing.B) {
 		if err != nil {
 			b.Fatalf("SeedUniform(%d, %d): %v", shortNodes, degree, err)
 		}
+		fixture.CloseAtCleanup(b, g)
 		benchBothArms(b, g, cyclicjoin.TriangleQuery, "d="+itoaBench(degree))
 	}
 }
@@ -130,6 +133,7 @@ func BenchmarkCyclic_Triangle_SmallDegree(b *testing.B) {
 		if err != nil {
 			b.Fatalf("SeedUniform(%d, %d): %v", shortNodes, degree, err)
 		}
+		fixture.CloseAtCleanup(b, g)
 		benchBothArms(b, g, cyclicjoin.TriangleQuery, "d="+itoaBench(degree))
 	}
 }
@@ -141,6 +145,7 @@ func BenchmarkCyclic_Triangle_PowerLaw(b *testing.B) {
 	if err != nil {
 		b.Fatalf("SeedPowerLaw: %v", err)
 	}
+	fixture.CloseAtCleanup(b, g)
 	benchBothArms(b, g, cyclicjoin.TriangleQuery, "powerlaw")
 }
 
@@ -151,6 +156,7 @@ func BenchmarkCyclic_TwoCycle(b *testing.B) {
 	if err != nil {
 		b.Fatalf("SeedUniform: %v", err)
 	}
+	fixture.CloseAtCleanup(b, g)
 	benchBothArms(b, g, cyclicjoin.ClosingQuery, "d=16")
 }
 
@@ -162,6 +168,7 @@ func BenchmarkCyclic_Square(b *testing.B) {
 	if err != nil {
 		b.Fatalf("SeedUniform: %v", err)
 	}
+	fixture.CloseAtCleanup(b, g)
 	benchBothArms(b, g, cyclicjoin.SquareQuery, "d=8")
 }
 
@@ -174,6 +181,7 @@ func BenchmarkCyclic_NonQualifying(b *testing.B) {
 	if err != nil {
 		b.Fatalf("SeedUniform: %v", err)
 	}
+	fixture.CloseAtCleanup(b, g)
 	benchBothArms(b, g, cyclicjoin.LabelledTriangleQuery, "labelled")
 	benchBothArms(b, g, cyclicjoin.AcyclicQuery, "acyclic")
 }

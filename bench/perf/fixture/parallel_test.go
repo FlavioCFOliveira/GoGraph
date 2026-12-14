@@ -3,33 +3,48 @@ package fixture
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph"
+	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
-	"github.com/FlavioCFOliveira/GoGraph/store/bulkimport"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/store"
 )
 
-// parallelPair builds a two-node graph through bulkimport (the fixture
-// builder) with one KNOWS edge a→b per value of since, in that order.
+// parallelPair builds a two-node paged store through publish (the fixture
+// builder) with one KNOWS relationship a→b per value of since, in that
+// order, and opens it; the store is closed at the end of the test.
 func parallelPair(t *testing.T, since ...int64) *lpg.Graph[string, float64] {
 	t.Helper()
-	b := bulkimport.New[float64](bulkimport.Options{ExpectNodes: 2})
-	if err := b.AddNodes([]bulkimport.Node{{Key: "a", Labels: []string{"P"}}, {Key: "b", Labels: []string{"P"}}}); err != nil {
-		t.Fatal(err)
-	}
-	edges := make([]bulkimport.Edge[float64], 0, len(since))
+	ctx := context.Background()
+	nodes := []Node{{Key: "a", Labels: []string{"P"}}, {Key: "b", Labels: []string{"P"}}}
+	edges := make([]Edge, 0, len(since))
 	for _, s := range since {
-		edges = append(edges, bulkimport.Edge[float64]{Src: "a", Dst: "b", Type: "KNOWS",
+		edges = append(edges, Edge{Src: "a", Dst: "b", Type: "KNOWS",
 			Properties: map[string]lpg.PropertyValue{"since": lpg.Int64Value(s)}})
 	}
-	if err := b.AddEdges(edges); err != nil {
+	dir := filepath.Join(t.TempDir(), "store")
+	if err := publish(ctx, dir, nodes, edges); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := b.Finish(); err != nil {
+	o, err := store.OpenPagedCtx(ctx, dir, StoreOptions(nil), &paged.Options{NoSync: true})
+	if err != nil {
 		t.Fatal(err)
 	}
-	return b.Graph()
+	t.Cleanup(func() {
+		if err := o.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	want, err := logicalOfRecords(nodes, edges)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := logical(t, o.Graph()); got != want {
+		t.Fatalf("store logical %016x, records %016x", got, want)
+	}
+	return o.Graph()
 }
 
 func logical(t *testing.T, g *lpg.Graph[string, float64]) uint64 {
@@ -42,9 +57,10 @@ func logical(t *testing.T, g *lpg.Graph[string, float64]) uint64 {
 }
 
 // TestLogicalDistinguishesParallelEdges (rmp #3280): fixtures that differ
-// only in the multiplicity or the properties of parallel edges have different
-// logical fingerprints, and the fingerprint does not depend on the order the
-// parallel edges were inserted in.
+// only in the multiplicity or the properties of parallel relationships have
+// different logical fingerprints, and the fingerprint does not depend on the
+// order the parallel relationships were inserted in. parallelPair also
+// proves the store's fingerprint equals the records' (logicalOfRecords).
 func TestLogicalDistinguishesParallelEdges(t *testing.T) {
 	t.Parallel()
 	one, two := logical(t, parallelPair(t, 2001)), logical(t, parallelPair(t, 2001, 2001))
@@ -60,44 +76,12 @@ func TestLogicalDistinguishesParallelEdges(t *testing.T) {
 	}
 }
 
-// TestFixtureEdgesCarryHandles (rmp #3280): every edge of a built and of a
-// reopened store fixture carries an edge handle, so Logical reads each
-// parallel edge's own labels and properties (EdgeLabelsByHandleID) and never
-// the pair-level fallback, which coalesces parallel edges. The LDBC fixture
-// holds parallel KNOWS edges, so the check covers the case.
-func TestFixtureEdgesCarryHandles(t *testing.T) {
+// TestLogicalRefusesALegacyGraph: Logical reads the paged store only.
+func TestLogicalRefusesALegacyGraph(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
-	f, err := Open(ctx, t.TempDir(), specs[0], OpenOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := errors.Join(f.Close(), f.Erase()); err != nil {
-			t.Error(err)
-		}
-	})
-	adj := f.Graph().AdjList()
-	var edges, zero, parallel int
-	adj.Mapper().Walk(func(id graph.NodeID, _ string) bool {
-		nbrs, _, hs := adj.LoadEntryH(id)
-		seen := make(map[graph.NodeID]bool, len(nbrs))
-		for j, d := range nbrs {
-			edges++
-			if j >= len(hs) || hs[j] == 0 {
-				zero++
-			}
-			if seen[d] {
-				parallel++
-			}
-			seen[d] = true
-		}
-		return true
-	})
-	if edges == 0 || parallel == 0 {
-		t.Fatalf("fixture %s: %d edges, %d parallel; the check needs parallel edges", specs[0].Key(), edges, parallel)
-	}
-	if zero != 0 {
-		t.Fatalf("fixture %s: %d of %d edges carry no handle", specs[0].Key(), zero, edges)
+	g := lpg.New[string, float64](adjlist.Config{})
+	t.Cleanup(func() { _ = g.Close() }) // in-memory legacy graph; nothing to persist
+	if _, err := Logical(g); !errors.Is(err, ErrNotPaged) {
+		t.Fatalf("Logical(legacy) = %v, want ErrNotPaged", err)
 	}
 }

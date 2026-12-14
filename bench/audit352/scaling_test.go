@@ -7,8 +7,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
+
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testlayers"
 )
@@ -26,8 +27,8 @@ import (
 // that cost ~20 s under -race and is no part of what the sweep measures. The
 // graph is the same: label P, an int64 sid of 100000+i on node i, and one
 // :R {w: 500000+i} relationship from node i to node (i+7) mod n.
-func buildRelGraphN(n int) *lpg.Graph[string, float64] {
-	g := lpg.New[string, float64](adjlist.Config{})
+func buildRelGraphN(tb testing.TB, n int) *lpg.Graph[string, float64] {
+	g := fixture.TestStringGraph(tb)
 	key := func(i int) string { return "p" + strconv.Itoa(i) }
 	for i := 0; i < n; i++ {
 		k := key(i)
@@ -128,7 +129,7 @@ func runScalingSweep(t *testing.T, reps int) map[scalingKey]float64 {
 	t.Helper()
 	timings := map[scalingKey]float64{}
 	for _, n := range scalingSizes {
-		g := buildRelGraphN(n)
+		g := buildRelGraphN(t, n)
 		engine := cypher.NewEngine(g)
 		ctx := context.Background()
 		for _, s := range scalingShapes {

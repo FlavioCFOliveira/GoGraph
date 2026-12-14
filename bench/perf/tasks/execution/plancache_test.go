@@ -73,18 +73,3 @@ func TestPlanTasksMeasureAWarmCache(t *testing.T) {
 		}
 	}
 }
-
-// TestReadQueriesUseTheCSRPairCache: the read queries expand relationships
-// through the engine's CSR pair cache, which the header declares on: every
-// execution consults it at least once. The label scans the set replaced
-// consulted it never (rmp #3278, F6).
-func TestReadQueriesUseTheCSRPairCache(t *testing.T) {
-	consults := func(b *counterBackend) uint64 {
-		return b.get("cypher.csr_pair_cache.hits") + b.get("cypher.csr_pair_cache.misses")
-	}
-	c0 := consults(countersOf(t, ""))
-	const executions = 8
-	if d := consults(countersOf(t, "{ CypherQuery } : *\n")) - c0; d < executions {
-		t.Fatalf("%d executions consulted the CSR pair cache %d times; want at least once each", executions, d)
-	}
-}

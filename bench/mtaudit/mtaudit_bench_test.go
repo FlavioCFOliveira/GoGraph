@@ -10,16 +10,17 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
+
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
 // seed builds a directed graph of n labelled nodes, each carrying an Int64
 // property "v". Labelling exercises the LabelRegistry path; the property
 // exercises the PropertyKeyRegistry path.
-func seed(n int) *lpg.Graph[string, float64] {
-	g := lpg.New[string, float64](adjlist.Config{})
+func seed(tb testing.TB, n int) *lpg.Graph[string, float64] {
+	g := fixture.TestStringGraph(tb)
 	for i := 0; i < n; i++ {
 		id := fmt.Sprintf("n%d", i)
 		if err := g.AddNode(id); err != nil {
@@ -34,7 +35,7 @@ func seed(n int) *lpg.Graph[string, float64] {
 }
 
 func runRead(b *testing.B, n int, q string) {
-	g := seed(n)
+	g := seed(b, n)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 	b.ReportAllocs()
@@ -88,7 +89,7 @@ func BenchmarkEngReadProjectLarge(b *testing.B) {
 // wall-clock versus the former parallel path — the scalar projection is
 // allocation-bound, so the de-boxed columnar chain stays competitive single-core.
 func BenchmarkEngReadProjectLargeSerial(b *testing.B) {
-	g := seed(60000)
+	g := seed(b, 60000)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 	q := "MATCH (n) WHERE n.v >= 0 RETURN n.v"
@@ -105,7 +106,7 @@ func BenchmarkEngReadProjectLargeSerial(b *testing.B) {
 
 // Autocommit write — expected flat (single-writer serialization).
 func BenchmarkEngWriteAutocommit(b *testing.B) {
-	g := seed(0)
+	g := seed(b, 0)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 	b.ReportAllocs()
@@ -121,7 +122,7 @@ func BenchmarkEngWriteAutocommit(b *testing.B) {
 
 // N readers contend with one steady explicit-tx writer — visMu penalty (M2b).
 func BenchmarkEngReadUnderWriter(b *testing.B) {
-	g := seed(2000)
+	g := seed(b, 2000)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 	q := "MATCH (n) RETURN count(n)"

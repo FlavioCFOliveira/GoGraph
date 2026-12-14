@@ -333,7 +333,7 @@ func registerBuiltins(reg *perf.Registry, k keys) error {
 			},
 		})),
 		reg.Register(withCheck(&perf.TaskType{
-			Name: "FluentQuery", Unit: "rows", Packages: []string{"graph/query", "graph/lpg"},
+			Name: "FluentQuery", Unit: "rows", Packages: []string{"graph/query", "graph/lpg/paged", "store/kernel"},
 			Params: []perf.ParamSpec{{Name: "shape", Kind: perf.KindString, Required: true, Doc: "person-label, city-label or active-property"}},
 			New: func(p perf.Params) (perf.Task, error) {
 				shape, err := p.Str("shape")
@@ -346,7 +346,7 @@ func registerBuiltins(reg *perf.Registry, k keys) error {
 				}
 				var (
 					s    *engineState
-					fe   *query.Engine[string, float64]
+					fe   *query.StoreEngine[string, float64]
 					want golden
 					r    renderer
 					ids  []uint64
@@ -365,15 +365,26 @@ func registerBuiltins(reg *perf.Registry, k keys) error {
 						return nil
 					},
 					// Do's timed region contains exactly the match and the
-					// consumption of its result: Match().Vertex(preds...),
-					// which evaluates the predicates into the result bitmap,
-					// then iterating every id of NodeIDs over that bitmap into
-					// the reused buffer. Verify renders and digests the ids
-					// after the clock stops.
-					do: func(context.Context, *perf.RunContext, perf.Worker) (perf.Result, error) {
+					// consumption of its result: Match pins a snapshot,
+					// Vertex(preds...) seeds from the label token index (or a
+					// node scan) and rechecks the predicates through the
+					// kernel cursors, then every id of NodeIDs is copied into
+					// the reused buffer and the pattern closed. Verify renders
+					// and digests the ids after the clock stops.
+					do: func(ctx context.Context, _ *perf.RunContext, _ perf.Worker) (perf.Result, error) {
 						ids = ids[:0]
-						for id := range fe.Match().Vertex(preds...).NodeIDs() {
-							ids = append(ids, uint64(id))
+						p, err := fe.Match(ctx)
+						if err != nil {
+							return perf.Result{}, err
+						}
+						v := p.Vertex(ctx, preds...)
+						for id := range v.NodeIDs() {
+							ids = append(ids, id)
+						}
+						err = v.Err()
+						p.Close()
+						if err != nil {
+							return perf.Result{}, err
 						}
 						return perf.Result{Count: int64(len(ids))}, nil
 					},

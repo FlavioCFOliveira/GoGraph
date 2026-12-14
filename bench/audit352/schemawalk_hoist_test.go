@@ -69,8 +69,9 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
+
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
@@ -156,7 +157,7 @@ func walkShapeEngine(tb testing.TB, n int) *cypher.Engine {
 	if e, ok := walkEngines[n]; ok {
 		return e
 	}
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := fixture.SharedStringGraph(tb) // cached across tests; closed by TestMain
 	for i := 0; i < n; i++ {
 		key := fmt.Sprintf("n%d", i)
 		if err := g.AddNode(key); err != nil {

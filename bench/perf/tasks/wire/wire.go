@@ -52,12 +52,12 @@ import (
 	"github.com/neo4j/neo4j-go-driver/v5/neo4j/config"
 
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf"
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
 	"github.com/FlavioCFOliveira/GoGraph/bolt/packstream"
 	"github.com/FlavioCFOliveira/GoGraph/bolt/proto"
 	"github.com/FlavioCFOliveira/GoGraph/bolt/server"
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/clock"
 	"github.com/FlavioCFOliveira/GoGraph/internal/sim"
@@ -684,9 +684,14 @@ type BoltServer struct {
 	closed bool
 }
 
-// NewBoltServer builds the graph and the engine; no transport is started.
+// NewBoltServer builds the graph, on the paged engine's in-memory mode
+// (fixture.NewStringGraph), and the engine; no transport is started. Close
+// closes the engine and with it the graph.
 func NewBoltServer(nodes int) (*BoltServer, error) {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g, err := fixture.NewStringGraph(context.Background())
+	if err != nil {
+		return nil, err
+	}
 	for i := range nodes {
 		id := "n" + strconv.Itoa(i)
 		err := g.AddNode(id)
@@ -700,7 +705,7 @@ func NewBoltServer(nodes int) (*BoltServer, error) {
 			err = g.SetNodeProperty(id, "name", lpg.StringValue(id))
 		}
 		if err != nil {
-			return nil, err
+			return nil, errors.Join(err, g.Close())
 		}
 	}
 	eng := cypher.NewEngineWithOptions(g, cypher.EngineOptions{MaxResultRows: 1_000_000})
@@ -787,6 +792,10 @@ func (s *BoltServer) Close() error {
 	if s.sim != nil {
 		errs = append(errs, s.sim.Close())
 		s.sim = nil
+	}
+	if s.eng != nil {
+		errs = append(errs, s.eng.Close())
+		s.eng = nil
 	}
 	return errors.Join(errs...)
 }

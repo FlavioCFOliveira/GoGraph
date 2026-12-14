@@ -8,8 +8,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
+
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
@@ -24,7 +25,7 @@ import (
 // A the write was a full label scan while the read was a range seek.
 func TestW1PartA_GatesEngage(t *testing.T) {
 	seed := func(n int) *cypher.Engine {
-		g := lpg.New[string, float64](adjlist.Config{})
+		g := fixture.TestSeedStringGraph(t)
 		g.SetIndexManager(index.NewManager())
 		for i := 0; i < n; i++ {
 			key := fmt.Sprintf("n%d", i)

@@ -20,8 +20,9 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
+
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
@@ -38,7 +39,7 @@ const rsBenchQuery = `MATCH (p:RSPerson) WHERE p.name >= "name00000" AND p.name 
 // INDEX path (the only way to get a self-maintaining, backfilled btree).
 func buildRangeSeekBenchEngine(b *testing.B, disableSeek bool) *cypher.Engine {
 	b.Helper()
-	g := lpg.New[string, float64](adjlist.Config{})
+	g := fixture.TestStringGraph(b)
 	for i := 0; i < rsBenchPop; i++ {
 		k := fmt.Sprintf("p%05d", i)
 		_ = g.AddNode(k)
@@ -94,7 +95,7 @@ func BenchmarkRangeSeekSelective_LabelScan(b *testing.B) {
 // plans, so the benchmark compares like with like.
 func TestRangeSeekBench_ResultsMatch(t *testing.T) {
 	build := func(disable bool) *cypher.Engine {
-		g := lpg.New[string, float64](adjlist.Config{})
+		g := fixture.TestStringGraph(t)
 		for i := 0; i < 4000; i++ {
 			k := fmt.Sprintf("p%05d", i)
 			_ = g.AddNode(k)

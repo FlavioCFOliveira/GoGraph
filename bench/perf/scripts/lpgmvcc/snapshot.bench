@@ -17,7 +17,6 @@ MVCCOpen
   }
   SnapshotRelease
   [ { "SnapshotRead" SnapshotRead(n: 128) > : 8 ] : ${workers}
-  Vacuum
   MVCCVerify
   NewRound
 } : 5

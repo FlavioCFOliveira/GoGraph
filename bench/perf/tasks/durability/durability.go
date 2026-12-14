@@ -1,13 +1,14 @@
-// Package durability is the benchmark task family of the durable store: WAL
-// appends, transaction commits (serial and group commit), checkpoint folds,
-// snapshot writes and reads, recovery replay and store open. Every run that
-// opens a store proves durability before it ends: StoreOpen closes the store,
-// reopens it from disk, and fails the run unless every acknowledged commit is
-// recovered, no unacknowledged one is, and the recovered graph's logical
-// fingerprint equals the in-memory graph's before the close.
+// Package durability is the benchmark task family of the durable paged store
+// (sprint 382, D16a): WAL appends, transaction commits (serial and group
+// commit), fuzzy checkpoints, recovery replay of a crash image and store
+// open. Every run that opens a store proves durability before it ends:
+// StoreOpen closes the store, reopens it from disk, and fails the run unless
+// every acknowledged commit is recovered, no unacknowledged one is, and the
+// recovered graph's logical fingerprint equals the one read before the close.
 //
-// Responsibility: task types over store, store/wal, store/txn,
-// store/checkpoint, store/snapshot and store/recovery. It does not build
+// Responsibility: task types over store (store.OpenPagedCtx), store/wal,
+// store/txn, store/checkpoint (the paged checkpointer) and store/recovery
+// (the paged recovery the open runs). It does not build
 // fixtures (bench/perf/fixture), run tasks (bench/perf) or report
 // (bench/perf/report). Crash injection (internal/crashinject) and real-disk
 // fsync measurement are out of scope.
@@ -26,14 +27,12 @@
 // /Volumes/DataAUX/refs/lucene-benchmark-study.md §11 #8, #19, #21.
 //
 // Concurrency: task instances are per worker (perf.Task). The StoreDB, WALOpen
-// and RecoveryLog states are shared through the RunContext. Commit, WALAppend,
-// StoreSnapshotRead and Recovery executions are safe from any number of
-// workers; Checkpoint and StoreSnapshotWrite are serialised by the state;
-// StoreOpen swaps the opened store and must not overlap any other task of its
-// state (a script error, which fails loudly with wal.ErrWriterClosed).
-//
-// Task names are global to a registry: the snapshot tasks are StoreSnapshotWrite
-// and StoreSnapshotRead because SnapshotRead belongs to the lpgmvcc family.
+// and RecoveryLog states are shared through the RunContext. Commit and
+// WALAppend executions are safe from any number of workers; Checkpoint runs
+// the paged checkpointer, which serialises itself; each Recovery execution
+// opens its own copy of the crash image; StoreOpen swaps the opened store and
+// must not overlap any other task of its state (a script error, which fails
+// loudly with a closed-store error).
 package durability
 
 import (
@@ -50,16 +49,10 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf"
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
-	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/internal/synclatency"
 	"github.com/FlavioCFOliveira/GoGraph/store"
-	"github.com/FlavioCFOliveira/GoGraph/store/checkpoint"
-	"github.com/FlavioCFOliveira/GoGraph/store/recovery"
-	"github.com/FlavioCFOliveira/GoGraph/store/snapshot"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
@@ -241,14 +234,10 @@ func openOptions(lat *wal.SyncLatency) store.Options[string, float64] {
 	return fixture.StoreOptions(lat)
 }
 
-// generation is one opened instance of the store and the checkpointer bound
-// to it. The checkpointer is built on first use and never started: Checkpoint
-// drives it synchronously, so it owns no goroutine.
+// generation is one opened instance of the store.
 type generation struct {
 	opened *store.Opened[string, float64]
 	own    bool // opened by StoreOpen, not by the fixture
-	cpMu   sync.Mutex
-	cp     *checkpoint.Checkpointer[string, float64]
 }
 
 // External is a commit ledger kept by code outside this package that commits
@@ -278,48 +267,38 @@ type External interface {
 // Concurrency: Commit, PlanCommit, RunCommit, Ack and Abandon are safe from
 // any number of goroutines (an atomic generation pointer and atomic counters;
 // Abandon takes a mutex). Opened, Spec, Graph, Acknowledged and AddExternal
-// are safe from any number of goroutines. Checkpoint serialises itself;
-// WriteSnapshot and the snapshot steps write each snapshot to a directory of
-// its own and publish it under a mutex. Reopen, Verify, Close
-// and Erase must not run concurrently with any other method.
+// are safe from any number of goroutines. Checkpoint runs the paged
+// checkpointer, which serialises itself. Reopen, Verify, Close and Erase must
+// not run concurrently with any other method.
 type StoreDB struct {
-	fx       *fixture.Fixture
-	lat      *wal.SyncLatency
-	drop     int64
-	base     uint64 // LiveOrder at open
-	baseE    uint64 // edge count at open
-	cur      atomic.Pointer[generation]
-	next     atomic.Uint64 // sequence numbers allocated
-	acked    atomic.Uint64 // commits acknowledged
-	snapRoot string
-	snapSeq  atomic.Uint64 // snapshot directories allocated
-	snapMu   sync.Mutex
-	snapCur  string        // directory of the last published snapshot ("": none); guarded by snapMu
-	snapN    atomic.Uint64 // node count of the last written snapshot
-	snapE    atomic.Uint64 // edge count of the last written snapshot
-	abandMu  sync.Mutex
-	aband    map[uint64]bool // sequence numbers allocated but never committed; guarded by abandMu
-	preLog   uint64          // logical fingerprint before the last close
-	extMu    sync.Mutex
-	ext      []External // ledgers of commits made by other code
+	fx      *fixture.Fixture
+	lat     *wal.SyncLatency
+	drop    int64
+	base    uint64 // node count at open
+	baseE   uint64 // relationship count at open
+	cur     atomic.Pointer[generation]
+	next    atomic.Uint64 // sequence numbers allocated
+	acked   atomic.Uint64 // commits acknowledged
+	abandMu sync.Mutex
+	aband   map[uint64]bool // sequence numbers allocated but never committed; guarded by abandMu
+	preLog  uint64          // logical fingerprint before the last close
+	extMu   sync.Mutex
+	ext     []External // ledgers of commits made by other code
 }
 
 // StoreDBPlan is what opening a StoreDB needs from the run, read and
 // prepared by PlanStoreDB in an unmeasured Setup: the fixture spec and opener,
-// the fsync latency, the fault hook and the snapshot directory.
+// the fsync latency and the fault hook.
 //
 // A StoreDBPlan is a plain value; Open must be called once.
 type StoreDBPlan struct {
-	spec     fixture.Spec
-	open     fixture.Opener
-	lat      *wal.SyncLatency
-	drop     int64
-	snapRoot string
+	spec fixture.Spec
+	open fixture.Opener
+	lat  *wal.SyncLatency
+	drop int64
 }
 
-// PlanStoreDB reads the run's fixture, fsync and fault properties and creates
-// the snapshot directory beside the fixture's private copy. Remove releases
-// the directory of a plan that is never opened.
+// PlanStoreDB reads the run's fixture, fsync and fault properties.
 func PlanStoreDB(rc *perf.RunContext, spec fixture.Spec) (StoreDBPlan, error) {
 	lat, err := syncLatency(rc)
 	if err != nil {
@@ -336,30 +315,25 @@ func PlanStoreDB(rc *perf.RunContext, spec fixture.Spec) (StoreDBPlan, error) {
 	if op.DataDir() == "" {
 		return StoreDBPlan{}, fixture.ErrNoDataDir
 	}
-	proc := fixture.ProcDir(op.DataDir())
-	if err := os.MkdirAll(proc, 0o750); err != nil {
-		return StoreDBPlan{}, err
-	}
-	snapRoot, err := os.MkdirTemp(proc, "snapshot-")
-	if err != nil {
-		return StoreDBPlan{}, err
-	}
-	return StoreDBPlan{spec: spec, open: op, lat: lat, drop: drop, snapRoot: snapRoot}, nil
+	return StoreDBPlan{spec: spec, open: op, lat: lat, drop: drop}, nil
 }
 
-// Remove deletes the snapshot directory of a plan that was never opened.
-func (p *StoreDBPlan) Remove() error { return os.RemoveAll(p.snapRoot) }
-
-// Open opens the store fixture of the plan (fixture.Opener.Open): the measured
-// body of StoreDB. The caller verifies the fixture with fixture.VerifyRun
-// after the clock stops and records the Notice annotation. A failed Open
-// removes the snapshot directory.
+// Open opens the store fixture of the plan (fixture.Opener.Open) and reads its
+// node and relationship counts: the measured body of StoreDB. The caller
+// verifies the fixture with fixture.VerifyRun after the clock stops and
+// records the Notice annotation.
 func (p *StoreDBPlan) Open(ctx context.Context) (*StoreDB, error) {
 	fx, err := p.open.Open(ctx, p.spec)
 	if err != nil {
-		return nil, errors.Join(err, p.Remove())
+		return nil, err
 	}
-	s := &StoreDB{fx: fx, lat: p.lat, drop: p.drop, base: fx.Graph().LiveOrder(), baseE: fx.Graph().AdjList().Size(), snapRoot: p.snapRoot}
+	g := fx.Graph()
+	n, err1 := g.Order(ctx)
+	e, err2 := g.Size(ctx)
+	if err := errors.Join(err1, err2); err != nil {
+		return nil, errors.Join(err, fx.Close(), fx.Erase())
+	}
+	s := &StoreDB{fx: fx, lat: p.lat, drop: p.drop, base: n, baseE: e}
 	s.cur.Store(&generation{opened: fx.Opened()})
 	return s, nil
 }
@@ -508,107 +482,15 @@ func (s *StoreDB) Abandon(p *CommitPlan) {
 	s.abandMu.Unlock()
 }
 
-// Checkpoint runs one synchronous checkpoint fold of the opened store.
-func (s *StoreDB) Checkpoint() error {
+// Checkpoint runs one fuzzy checkpoint of the opened store synchronously
+// (checkpoint.Paged.RunOnce): dirty pages written back up to the redo
+// position, the CHECKPOINT record forced, the WAL truncated behind it.
+func (s *StoreDB) Checkpoint(ctx context.Context) error {
 	g, err := s.gen()
 	if err != nil {
 		return err
 	}
-	g.cpMu.Lock()
-	defer g.cpMu.Unlock()
-	if g.cp == nil {
-		var unused sync.Mutex // superseded by the commit serialiser
-		g.cp = checkpoint.New(checkpoint.Config{Dir: s.fx.Dir()}, g.opened.Graph(), g.opened.WAL(), &unused,
-			checkpoint.WithCommitSerialiser[string, float64](g.opened.Store().RunUnderCommitLock),
-			checkpoint.WithMapperCodec[string, float64](txn.NewStringCodec()),
-			checkpoint.WithWeightCodec[string, float64](g.opened.Store().WeightCodec()))
-	}
-	return g.cp.RunCheckpoint()
-}
-
-// newSnapDir returns a fresh snapshot directory path under the state's
-// snapshot root; nothing is created.
-func (s *StoreDB) newSnapDir() string {
-	return filepath.Join(s.snapRoot, "snap-"+strconv.FormatUint(s.snapSeq.Add(1), 10))
-}
-
-// curSnapDir returns the directory of the last published snapshot ("":
-// none).
-func (s *StoreDB) curSnapDir() string {
-	s.snapMu.Lock()
-	defer s.snapMu.Unlock()
-	return s.snapCur
-}
-
-// WriteSnapshot captures the graph at one MVCC instant and publishes it,
-// replacing the previous snapshot. It returns the node and edge counts of the
-// image.
-func (s *StoreDB) WriteSnapshot() (nodes, edges uint64, err error) {
-	dir := s.newSnapDir()
-	if nodes, edges, err = s.captureTo(dir); err != nil {
-		return 0, 0, errors.Join(err, os.RemoveAll(dir))
-	}
-	return nodes, edges, s.publishSnap(dir, nodes, edges)
-}
-
-// captureTo captures the graph at one MVCC instant and writes the image to
-// dir, which must not exist: the measured snapshot write. It returns the node
-// and edge counts of the image.
-func (s *StoreDB) captureTo(dir string) (nodes, edges uint64, err error) {
-	g, err := s.gen()
-	if err != nil {
-		return 0, 0, err
-	}
-	lg := g.opened.Graph()
-	var cs *csr.CSR[float64]
-	at := lg.BeginCaptureRead()
-	if at != nil {
-		cs = csr.BuildFromAdjListAsOf(lg.AdjList(), func(id graph.NodeID) bool { return lg.NodeExistsAsOf(id, at) }, at.StartTS(), at.TxID())
-	} else {
-		cs = csr.BuildFromAdjList(lg.AdjList())
-	}
-	capt, err := snapshot.CaptureGraph(lg, cs, txn.NewStringCodec(), at)
-	if at != nil {
-		lg.EndRead(at)
-	}
-	if err != nil {
-		return 0, 0, err
-	}
-	if err := snapshot.WriteCapture(dir, capt, nil, nil); err != nil {
-		return 0, 0, err
-	}
-	return cs.Order(), cs.Size(), nil
-}
-
-// publishSnap makes dir the current snapshot, records its counts and removes
-// the previous one.
-func (s *StoreDB) publishSnap(dir string, nodes, edges uint64) error {
-	s.snapMu.Lock()
-	old := s.snapCur
-	s.snapCur = dir
-	s.snapN.Store(nodes)
-	s.snapE.Store(edges)
-	s.snapMu.Unlock()
-	if old == "" {
-		return nil
-	}
-	return os.RemoveAll(old)
-}
-
-// ReadSnapshot loads the last written snapshot and returns its node count
-// (the mapper's entries) and edge count.
-func (s *StoreDB) ReadSnapshot() (nodes, edges uint64, err error) {
-	return readSnap(s.curSnapDir())
-}
-
-// readSnap loads the snapshot in dir and returns its node count (the mapper's
-// entries) and edge count: the measured snapshot read.
-func readSnap(dir string) (nodes, edges uint64, err error) {
-	ls, err := snapshot.LoadSnapshotFull(dir)
-	if err != nil {
-		return 0, 0, err
-	}
-	return uint64(len(ls.Mapper.Pairs) + len(ls.Mapper.RawPairs)), uint64(len(ls.CSR.Edges)), nil
+	return g.opened.Paged().Components().Checkpoint.RunOnce(ctx)
 }
 
 // closeGen closes the opened store, if any.
@@ -623,8 +505,8 @@ func (s *StoreDB) closeGen() error {
 	return s.fx.Close()
 }
 
-// prepareReopen records the in-memory logical fingerprint and closes the
-// store.
+// prepareReopen records the logical fingerprint of the opened store and
+// closes it.
 func (s *StoreDB) prepareReopen() error {
 	g, err := s.gen()
 	if err != nil {
@@ -638,7 +520,7 @@ func (s *StoreDB) prepareReopen() error {
 
 // reopen opens the store directory again with the same options.
 func (s *StoreDB) reopen(ctx context.Context) error {
-	o, err := store.OpenCtx(ctx, s.fx.Dir(), openOptions(s.lat))
+	o, err := store.OpenPagedCtx(ctx, s.fx.Dir(), openOptions(s.lat), nil)
 	if err != nil {
 		return err
 	}
@@ -653,7 +535,7 @@ func (s *StoreDB) reopen(ctx context.Context) error {
 // is the fixture's plus the edges of every External ledger, the logical
 // fingerprint equals the one taken before the close, and every External
 // ledger verifies the reopened graph.
-func (s *StoreDB) Verify() error {
+func (s *StoreDB) Verify(ctx context.Context) error {
 	g, err := s.gen()
 	if err != nil {
 		return err
@@ -680,13 +562,16 @@ func (s *StoreDB) Verify() error {
 		extNodes += e.Nodes()
 		extEdges += e.Edges()
 	}
-	if got, want := lg.LiveOrder(), s.base+acked+extNodes; got != want {
-		return fmt.Errorf("%w: recovered %d nodes, want %d (fixture %d + %d commits + %d external nodes)", ErrDurability, got, want, s.base, acked, extNodes)
+	order, err1 := lg.Order(ctx)
+	size, err2 := lg.Size(ctx)
+	if err := errors.Join(err1, err2); err != nil {
+		return err
 	}
-	// AdjList.Size reads the stored state, which is the committed state of a
-	// freshly recovered store with no writer.
-	if got, want := lg.AdjList().Size(), s.baseE+extEdges; got != want {
-		return fmt.Errorf("%w: recovered %d edges, want %d (fixture %d + %d external edges)", ErrDurability, got, want, s.baseE, extEdges)
+	if want := s.base + acked + extNodes; order != want {
+		return fmt.Errorf("%w: recovered %d nodes, want %d (fixture %d + %d commits + %d external nodes)", ErrDurability, order, want, s.base, acked, extNodes)
+	}
+	if want := s.baseE + extEdges; size != want {
+		return fmt.Errorf("%w: recovered %d edges, want %d (fixture %d + %d external edges)", ErrDurability, size, want, s.baseE, extEdges)
 	}
 	logical, err := fixture.Logical(lg)
 	if err != nil {
@@ -708,16 +593,15 @@ func (s *StoreDB) Usage() (disk, walN int64, err error) {
 	if disk, err = dirBytes(s.fx.Dir()); err != nil {
 		return 0, 0, err
 	}
-	walN, err = walBytes(filepath.Join(s.fx.Dir(), "wal"))
+	walN, err = walBytes(filepath.Join(s.fx.Dir(), paged.WALFileName))
 	return disk, walN, err
 }
 
 // Close closes the opened store.
 func (s *StoreDB) Close() error { return errors.Join(s.closeGen(), s.fx.Close()) }
 
-// Erase deletes the private copy and the snapshot directory; call it after
-// Close.
-func (s *StoreDB) Erase() error { return errors.Join(s.fx.Erase(), os.RemoveAll(s.snapRoot)) }
+// Erase deletes the private copy; call it after Close.
+func (s *StoreDB) Erase() error { return s.fx.Erase() }
 
 // WALLog is the state of a raw write-ahead log opened under data.dir.
 //
@@ -736,26 +620,51 @@ func (l *WALLog) Close() error { return l.w.Close() }
 // Erase deletes the log directory; call it after Close.
 func (l *WALLog) Erase() error { return os.RemoveAll(l.dir) }
 
-// RecoveryLog is the state of a closed store directory holding Txs committed
-// transactions, which Recovery replays.
+// RecoveryLog is the state of a crash image of a paged store holding Txs
+// committed transactions that no checkpoint covers: the files of a store
+// copied while it was open, after its last commit and with its checkpointer
+// held off, as a kill -9 at that instant leaves them. Recovery opens a fresh
+// copy of the image, whose open replays the WAL tail.
 //
 // Concurrency: read-only after creation; Recovery may run from any number of
-// goroutines. Erase must run alone.
+// goroutines (each on its own copy). Erase must run alone.
 type RecoveryLog struct {
-	dir     string
+	dir     string // private directory; the image is dir/image
 	txs     uint64
 	ops     int
-	logical uint64 // set by reference, in RecoveryLog's Verify
+	copies  atomic.Uint64 // copies made for Recovery executions
+	logical uint64        // set by reference, in RecoveryLog's Verify
 }
 
-// Close does nothing: the store is already closed.
+func (r *RecoveryLog) image() string { return filepath.Join(r.dir, "image") }
+
+// newCopy copies the crash image to a fresh directory under r.dir and returns
+// it: the unmeasured preparation of one Recovery execution.
+func (r *RecoveryLog) newCopy() (string, error) {
+	dst := filepath.Join(r.dir, "copy-"+strconv.FormatUint(r.copies.Add(1), 10))
+	if err := os.CopyFS(dst, os.DirFS(r.image())); err != nil {
+		return "", errors.Join(err, os.RemoveAll(dst))
+	}
+	return dst, nil
+}
+
+// Close does nothing: the source store is already closed.
 func (r *RecoveryLog) Close() error { return nil }
 
-// Erase deletes the store directory.
+// Erase deletes the image and its copies.
 func (r *RecoveryLog) Erase() error { return os.RemoveAll(r.dir) }
 
+// noCheckpoint holds the paged checkpointer off for the life of a store: no
+// WAL-size or age trigger fires, so every commit stays in the WAL tail.
+var noCheckpoint = paged.Options{CheckpointWALBytes: 1 << 62, CheckpointInterval: 1 << 62}
+
+// buildRecoveryLog commits txs transactions into a new paged store under
+// dir/src with its checkpointer held off, copies the store's files to
+// dir/image while it is still open (the crash image), then closes and deletes
+// the source.
 func buildRecoveryLog(ctx context.Context, dir string, txs, ops int) (*RecoveryLog, error) {
-	o, err := store.OpenCtx(ctx, dir, openOptions(nil))
+	src := filepath.Join(dir, "src")
+	o, err := store.OpenPagedCtx(ctx, src, openOptions(nil), &noCheckpoint)
 	if err != nil {
 		return nil, err
 	}
@@ -781,39 +690,69 @@ func buildRecoveryLog(ctx context.Context, dir string, txs, ops int) (*RecoveryL
 			return nil, errors.Join(err, o.Close())
 		}
 	}
-	if err := o.Close(); err != nil {
+	r := &RecoveryLog{dir: dir, txs: uint64(txs), ops: ops} //nolint:gosec // G115: txs > 0
+	cerr := os.CopyFS(r.image(), os.DirFS(src))
+	if err := errors.Join(cerr, o.Close(), os.RemoveAll(src)); err != nil {
 		return nil, err
 	}
-	return &RecoveryLog{dir: dir, txs: uint64(txs), ops: ops}, nil //nolint:gosec // G115: txs > 0
+	return r, nil
 }
 
 // reference computes r.logical outside the timed region: the logical
 // fingerprint of the content buildRecoveryLog committed, built independently
-// of the store through the lpg write API: Txs nodes keyPrefix+i, each labelled
-// commitLabel and carrying ops-2 properties p<j> = i.
+// of the crash image, in one transaction of a fresh in-memory paged graph
+// (paged.Tx): Txs nodes keyPrefix+i, each labelled commitLabel and carrying
+// ops-2 properties p<j> = i.
 func (r *RecoveryLog) reference(ctx context.Context) error {
-	g := lpg.New[string, float64](adjlist.Config{})
+	g, err := fixture.NewStringGraph(ctx)
+	if err != nil {
+		return err
+	}
 	props := propNames(r.ops)
-	err := g.ApplyVersionedCtx(ctx, func(tx lpg.WriteTx) error {
-		wv := g.Writer(tx)
+	err = fixture.PagedOf(g).Update(ctx, func(tx *paged.Tx[string, float64]) error {
+		ps := make([]paged.Property, 0, len(props))
 		for i := range r.txs {
-			key := keyPrefix + strconv.FormatUint(i, 10)
-			err := errors.Join(wv.AddNode(key), wv.SetNodeLabel(key, commitLabel))
-			for j := 0; err == nil && j < len(props); j++ {
-				err = wv.SetNodeProperty(key, props[j], lpg.Int64Value(int64(i)))
+			ps = ps[:0]
+			for _, p := range props {
+				ps = append(ps, paged.Property{Key: p, Value: lpg.Int64Value(int64(i))})
 			}
-			if err != nil {
-				tx.Abandon()
+			if _, _, err := tx.CreateKeyedNode(ctx, keyPrefix+strconv.FormatUint(i, 10), []string{commitLabel}, ps); err != nil {
 				return err
 			}
 		}
-		return tx.Err()
+		return nil
 	})
-	if err != nil {
-		return errors.Join(err, g.Close())
+	if err == nil {
+		r.logical, err = fixture.Logical(g)
 	}
-	r.logical, err = fixture.Logical(g)
 	return errors.Join(err, g.Close())
+}
+
+// check verifies a recovered copy: a clean recovery that found the WAL tail
+// uncovered by any checkpoint, Txs nodes, and the reference content.
+func (r *RecoveryLog) check(ctx context.Context, o *store.Opened[string, float64]) error {
+	out := o.PagedRecovery()
+	if !out.IsClean() {
+		return fmt.Errorf("%w: recovery not clean: %w", ErrDurability, out.TailErr)
+	}
+	if out.Stats.Commits < r.txs {
+		return fmt.Errorf("%w: recovery scanned %d commits, the image holds %d", ErrDurability, out.Stats.Commits, r.txs)
+	}
+	got, err := o.Graph().Order(ctx)
+	if err != nil {
+		return err
+	}
+	if got != r.txs {
+		return fmt.Errorf("%w: recovered %d nodes, want %d", ErrDurability, got, r.txs)
+	}
+	logical, err := fixture.Logical(o.Graph())
+	if err != nil {
+		return err
+	}
+	if logical != r.logical {
+		return fmt.Errorf("%w: recovered logical %016x, committed %016x", ErrDurability, logical, r.logical)
+	}
+	return nil
 }
 
 func propNames(ops int) []string {
@@ -944,9 +883,8 @@ func taskTypes(k Keys) []*perf.TaskType {
 				if err := errors.Join(err1, err2); err != nil {
 					return nil, err
 				}
-				// Setup reads the properties and creates the snapshot
-				// directory (PlanStoreDB); Do opens the store fixture and
-				// registers it.
+				// Setup reads the properties (PlanStoreDB); Do opens the
+				// store fixture, reads its counts and registers it.
 				var (
 					db   *StoreDB
 					plan StoreDBPlan
@@ -989,7 +927,7 @@ func taskTypes(k Keys) []*perf.TaskType {
 		commitType("TxCommit", "operations per transaction (node, label, ops-2 properties)", k.Store, "8"),
 		commitType("GroupCommit", "operations per transaction; run under '[ … ] : ${workers}' to measure group commit", k.Store, "2"),
 		{
-			Name: "Checkpoint", Unit: "fold", Packages: []string{"store/checkpoint", "store/snapshot", "store/wal"},
+			Name: "Checkpoint", Unit: "checkpoint", Packages: []string{"store/checkpoint", "store/pagecache", "store/wal"},
 			New: func(perf.Params) (perf.Task, error) {
 				var s *StoreDB
 				return &task{
@@ -997,8 +935,8 @@ func taskTypes(k Keys) []*perf.TaskType {
 						s, err = storeOf(rc, k.Store)
 						return err
 					},
-					do: func(context.Context, *perf.RunContext, perf.Worker) (perf.Result, error) {
-						if err := s.Checkpoint(); err != nil {
+					do: func(ctx context.Context, _ *perf.RunContext, _ perf.Worker) (perf.Result, error) {
+						if err := s.Checkpoint(ctx); err != nil {
 							return perf.Result{}, err
 						}
 						return perf.Result{Count: 1}, nil
@@ -1007,85 +945,7 @@ func taskTypes(k Keys) []*perf.TaskType {
 			},
 		},
 		{
-			Name: "StoreSnapshotWrite", Unit: "node", Packages: []string{"store/snapshot", "graph/csr"},
-			New: func(perf.Params) (perf.Task, error) {
-				var s *StoreDB
-				var dir string
-				var n, e uint64
-				written := false
-				// Setup picks a fresh directory; Do captures and writes the
-				// snapshot there; Verify digests it and Teardown publishes it
-				// (removing the previous one), after the clock stops.
-				return &task{
-					setup: func(_ context.Context, rc *perf.RunContext) (err error) {
-						if s, err = storeOf(rc, k.Store); err != nil {
-							return err
-						}
-						dir = s.newSnapDir()
-						return nil
-					},
-					do: func(context.Context, *perf.RunContext, perf.Worker) (perf.Result, error) {
-						var err error
-						if n, e, err = s.captureTo(dir); err != nil {
-							return perf.Result{}, err
-						}
-						return perf.Result{Count: int64(n)}, nil //nolint:gosec // G115: node count
-					},
-					// The engine calls verify only after Do succeeded (no
-					// expected error): it marks the snapshot written.
-					verify: func(context.Context, *perf.RunContext, perf.Worker, perf.Result) (uint64, error) {
-						written = true
-						return mix(n<<32 ^ e), nil
-					},
-					teardown: func(context.Context, *perf.RunContext, perf.Result) error {
-						if !written {
-							return os.RemoveAll(dir) // not written, or written in part
-						}
-						written = false
-						return s.publishSnap(dir, n, e)
-					},
-				}, nil
-			},
-		},
-		{
-			Name: "StoreSnapshotRead", Unit: "node", Packages: []string{"store/snapshot"},
-			New: func(perf.Params) (perf.Task, error) {
-				var s *StoreDB
-				var dir string
-				var n, e, wantN, wantE uint64
-				// Setup resolves the published snapshot; Do loads it; Verify
-				// checks its counts against the write's and digests them.
-				return &task{
-					setup: func(_ context.Context, rc *perf.RunContext) (err error) {
-						if s, err = storeOf(rc, k.Store); err != nil {
-							return err
-						}
-						s.snapMu.Lock()
-						dir, wantN, wantE = s.snapCur, s.snapN.Load(), s.snapE.Load()
-						s.snapMu.Unlock()
-						if dir == "" {
-							return fmt.Errorf("%w: run StoreSnapshotWrite before StoreSnapshotRead", ErrNoState)
-						}
-						return nil
-					},
-					do: func(context.Context, *perf.RunContext, perf.Worker) (perf.Result, error) {
-						var err error
-						if n, e, err = readSnap(dir); err != nil {
-							return perf.Result{}, err
-						}
-						return perf.Result{Count: int64(n)}, nil //nolint:gosec // G115: node count
-					},
-					verify: func(context.Context, *perf.RunContext, perf.Worker, perf.Result) (uint64, error) {
-						if n != wantN || e != wantE {
-							return 0, fmt.Errorf("%w: snapshot read %d nodes %d edges, written %d and %d", ErrDurability, n, e, wantN, wantE)
-						}
-						return mix(n<<32 ^ e), nil
-					},
-				}, nil
-			},
-		},
-		{
-			Name: "StoreOpen", Unit: "open", Packages: []string{"store", "store/recovery", "store/snapshot", "store/wal"},
+			Name: "StoreOpen", Unit: "open", Packages: []string{"store", "store/recovery", "graph/lpg/paged", "store/wal"},
 			New: func(perf.Params) (perf.Task, error) {
 				var s *StoreDB
 				return &task{
@@ -1101,11 +961,12 @@ func taskTypes(k Keys) []*perf.TaskType {
 						}
 						return perf.Result{Count: 1}, nil
 					},
-					verify: func(context.Context, *perf.RunContext, perf.Worker, perf.Result) (uint64, error) {
-						return mix(s.Graph().LiveOrder()), nil
+					verify: func(ctx context.Context, _ *perf.RunContext, _ perf.Worker, _ perf.Result) (uint64, error) {
+						n, err := s.Graph().Order(ctx)
+						return mix(n), err
 					},
-					teardown: func(_ context.Context, rc *perf.RunContext, _ perf.Result) error {
-						if err := s.Verify(); err != nil {
+					teardown: func(ctx context.Context, rc *perf.RunContext, _ perf.Result) error {
+						if err := s.Verify(ctx); err != nil {
 							return err
 						}
 						return usageAnnotate(rc, s)
@@ -1247,7 +1108,7 @@ func taskTypes(k Keys) []*perf.TaskType {
 			},
 		},
 		{
-			Name: "RecoveryLog", Unit: "tx", Fixture: true, Packages: []string{"store", "store/txn", "store/wal"},
+			Name: "RecoveryLog", Unit: "tx", Fixture: true, Packages: []string{"store", "store/txn", "store/wal", "graph/lpg/paged"},
 			Params: []perf.ParamSpec{
 				{Name: "txs", Kind: perf.KindInt, Default: "0", Doc: "committed transactions in the log (0: by scale)"},
 				{Name: "ops", Kind: perf.KindInt, Default: "4", Doc: "operations per transaction"},
@@ -1299,47 +1160,52 @@ func taskTypes(k Keys) []*perf.TaskType {
 			},
 		},
 		{
-			Name: "Recovery", Unit: "op", Packages: []string{"store/recovery", "store/wal"},
+			Name: "Recovery", Unit: "tx", Packages: []string{"store", "store/recovery", "store/wal", "graph/lpg/paged"},
 			New: func(perf.Params) (perf.Task, error) {
 				var (
 					r   *RecoveryLog
-					res recovery.Result[string, float64]
+					dir string
+					o   *store.Opened[string, float64]
 				)
+				// Setup copies the crash image (unmeasured); Do opens the
+				// copy, whose open recovers the WAL tail; Verify digests the
+				// recovered node count and the image's logical fingerprint
+				// (the WAL records scanned vary with the engine's background
+				// work at the instant of the copy, so they are no digest
+				// input); Teardown
+				// checks the recovery and the content, then closes and
+				// deletes the copy.
 				return &task{
 					setup: func(_ context.Context, rc *perf.RunContext) error {
 						var ok bool
 						if r, ok = k.Recovery.Get(rc); !ok {
 							return fmt.Errorf("%w: run RecoveryLog first", ErrNoState)
 						}
-						return nil
+						var err error
+						dir, err = r.newCopy()
+						return err
 					},
 					do: func(ctx context.Context, _ *perf.RunContext, _ perf.Worker) (perf.Result, error) {
 						var err error
-						res, err = recovery.OpenCtx(ctx, r.dir, recovery.Options[string, float64]{Codec: txn.NewStringCodec()})
-						if err != nil {
+						if o, err = store.OpenPagedCtx(ctx, dir, openOptions(nil), nil); err != nil {
 							return perf.Result{}, err
 						}
-						return perf.Result{Count: int64(res.WALOps)}, nil
+						if o.PagedRecovery() == nil {
+							return perf.Result{}, fmt.Errorf("%w: the crash image held no WAL to recover", ErrDurability)
+						}
+						return perf.Result{Count: int64(r.txs)}, nil //nolint:gosec // G115: transaction count
 					},
-					verify: func(context.Context, *perf.RunContext, perf.Worker, perf.Result) (uint64, error) {
-						return mix(res.Graph.LiveOrder()<<32 ^ uint64(res.WALOps)), nil //nolint:gosec // G115: op count
+					verify: func(ctx context.Context, _ *perf.RunContext, _ perf.Worker, _ perf.Result) (uint64, error) {
+						n, err := o.Graph().Order(ctx)
+						return mix(n) ^ mix(r.logical), err
 					},
-					teardown: func(context.Context, *perf.RunContext, perf.Result) error {
-						defer func() { res = recovery.Result[string, float64]{} }()
-						if !res.IsClean() {
-							return fmt.Errorf("%w: recovery not clean: %w", ErrDurability, res.TailErr)
+					teardown: func(ctx context.Context, _ *perf.RunContext, _ perf.Result) error {
+						if o == nil {
+							return os.RemoveAll(dir)
 						}
-						if got := res.Graph.LiveOrder(); got != r.txs {
-							return fmt.Errorf("%w: recovered %d nodes, want %d", ErrDurability, got, r.txs)
-						}
-						logical, err := fixture.Logical(res.Graph)
-						if err != nil {
-							return err
-						}
-						if logical != r.logical {
-							return fmt.Errorf("%w: recovered logical %016x, committed %016x", ErrDurability, logical, r.logical)
-						}
-						return nil
+						err := errors.Join(r.check(ctx, o), o.Close(), os.RemoveAll(dir))
+						o = nil
+						return err
 					},
 				}, nil
 			},

@@ -36,10 +36,13 @@
 package expandinto
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"math"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
+
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
@@ -69,8 +72,19 @@ const OpenControlQuery = `MATCH (a:P)-[:K]->(b:P)-[:K]->(c:P) RETURN count(*) AS
 // benchmark measures the wasted enumeration only. Both are worth measuring: pass
 // false for the pure-waste worst case (the audit's own fixture) and true for a
 // fixture that also emits rows.
-func SeedRing(n, degree int, mutual bool) (*lpg.Graph[string, float64], error) {
-	s := seeder{g: lpg.New[string, float64](adjlist.Config{})}
+func SeedRing(n, degree int, mutual bool) (g *lpg.Graph[string, float64], err error) {
+	opened, err := fixture.NewSeedStringGraph(context.Background())
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err != nil { // close the graph this call opened; the result is nil on error
+			err = errors.Join(err, opened.Close())
+			g = nil
+		}
+	}()
+	g = opened
+	s := seeder{g: g}
 	keys := make([]string, n)
 	for i := 0; i < n; i++ {
 		k := "n" + itoa(i)
@@ -97,8 +111,19 @@ func SeedRing(n, degree int, mutual bool) (*lpg.Graph[string, float64], error) {
 // one of its out-edges. Re-rooting onto Leaf walks the single in-edge instead, at
 // the price of scanning nLeaf nodes and probing the Hub's forward range for that
 // edge. Before #2150 that re-rooting was vetoed for being reverse-introducing.
-func SeedReverseHub(hubOut, nLeaf int) (*lpg.Graph[string, float64], error) {
-	s := seeder{g: lpg.New[string, float64](adjlist.Config{})}
+func SeedReverseHub(hubOut, nLeaf int) (g *lpg.Graph[string, float64], err error) {
+	opened, err := fixture.NewSeedStringGraph(context.Background())
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err != nil { // close the graph this call opened; the result is nil on error
+			err = errors.Join(err, opened.Close())
+			g = nil
+		}
+	}()
+	g = opened
+	s := seeder{g: g}
 	s.node("hub", "Hub")
 	s.intProperty("hub", "tag", 0)
 	for i := 0; i < hubOut-1; i++ {
@@ -155,12 +180,10 @@ func (s *seeder) edge(src, dst, label string) {
 	if s.err != nil {
 		return
 	}
-	if err := s.g.AddEdge(src, dst, 1.0); err != nil {
-		s.err = fmt.Errorf("AddEdge(%s->%s): %w", src, dst, err)
-		return
-	}
-	if err := s.g.SetEdgeLabel(src, dst, label); err != nil {
-		s.err = fmt.Errorf("SetEdgeLabel(%s->%s, %s): %w", src, dst, label, err)
+	// The type is set at creation: a stored relationship's type is immutable
+	// on the paged engine (D565).
+	if err := s.g.AddEdgeLabeled(src, dst, 1.0, label); err != nil {
+		s.err = fmt.Errorf("AddEdgeLabeled(%s->%s, %s): %w", src, dst, label, err)
 	}
 }
 

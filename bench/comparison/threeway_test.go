@@ -39,6 +39,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
+
 	"github.com/neo4j/neo4j-go-driver/v5/neo4j"
 	"github.com/neo4j/neo4j-go-driver/v5/neo4j/config"
 
@@ -48,8 +50,6 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/store"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
 // ── dataset ──────────────────────────────────────────────────────────────────
@@ -498,32 +498,25 @@ type embeddedTarget struct {
 // traversal losses. newEmbeddedDurableTarget is the paired variant that puts the
 // durability axis back, exactly as gograph-embedded versus gograph-bolt separates
 // transport cost. Report both or neither (rmp #2223).
-func newEmbeddedTarget(edgeKey string) *embeddedTarget {
-	g := lpg.New[string, float64](adjlist.Config{})
-	g.SetIndexManager(index.NewManager())
-	return &embeddedTarget{eng: cypher.NewEngine(g), name: "gograph-embedded", edgeKey: edgeKey}
+//
+// The graph is the paged engine's in-memory mode (fixture.TestStringGraph:
+// a store run without fsync), closed in tb's cleanup.
+func newEmbeddedTarget(tb testing.TB, edgeKey string) *embeddedTarget {
+	return &embeddedTarget{eng: cypher.NewEngine(fixture.TestStringGraph(tb)), name: "gograph-embedded", edgeKey: edgeKey}
 }
 
-// newEmbeddedDurableTarget drives GoGraph in-process over a real store.DB: a
-// WAL-backed txn.Store whose every commit is made durable before it becomes
-// visible. It is the target that makes the write comparison honest.
+// newEmbeddedDurableTarget drives GoGraph in-process over a durable paged
+// store (store.OpenPagedCtx in dir/db): every commit is made durable in the
+// WAL before it becomes visible. It is the target that makes the write
+// comparison honest.
 func newEmbeddedDurableTarget(dir, edgeKey string) (*embeddedTarget, error) {
-	w, err := wal.Open(filepath.Join(dir, "wal"))
+	o, err := store.OpenPagedCtx(context.Background(), filepath.Join(dir, "db"), fixture.StoreOptions(nil), nil)
 	if err != nil {
-		return nil, fmt.Errorf("wal.Open: %w", err)
+		return nil, fmt.Errorf("store.OpenPagedCtx: %w", err)
 	}
-	g := lpg.New[string, float64](adjlist.Config{})
-	g.SetIndexManager(index.NewManager())
-	st := txn.NewStoreWithOptions[string, float64](g, w, txn.Options[string, float64]{
-		Codec:       txn.NewStringCodec(),
-		WeightCodec: txn.NewFloat64WeightCodec(),
-	})
-	// WithQuiesce closes the WAL under the store's commit lock, so Close cannot
-	// race an in-flight commit's fsync.
-	db := store.New(w, store.WithQuiesce(st.RunUnderCommitLock))
 	return &embeddedTarget{
-		eng:     cypher.NewEngineWithStore(st),
-		db:      db,
+		eng:     cypher.NewEngine(o.Graph()),
+		db:      o.DB,
 		name:    "gograph-embedded-durable",
 		edgeKey: edgeKey,
 	}, nil
@@ -800,7 +793,7 @@ func TestThreeWay(t *testing.T) {
 	var targets []built
 
 	if targetEnabled("gograph-embedded") {
-		emb := newEmbeddedTarget("sid")
+		emb := newEmbeddedTarget(t, "sid")
 		lt, err := emb.Load(ctx, dsData)
 		if err != nil {
 			t.Fatalf("embedded load: %v", err)
@@ -840,7 +833,7 @@ func TestThreeWay(t *testing.T) {
 	// both keys take the same plan for a bulk UNWIND load, so this target proves
 	// the parity instead of the comment asserting it.
 	if targetEnabled("gograph-embedded-numkey") {
-		num := newEmbeddedTarget("id")
+		num := newEmbeddedTarget(t, "id")
 		lt, err := num.Load(ctx, dsData)
 		if err != nil {
 			t.Fatalf("embedded numeric-key load: %v", err)

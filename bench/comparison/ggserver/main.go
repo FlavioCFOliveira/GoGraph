@@ -43,11 +43,10 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
+
 	"github.com/FlavioCFOliveira/GoGraph/bolt/server"
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-	"github.com/FlavioCFOliveira/GoGraph/graph/index"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
 // serveDebug exposes the Go runtime's own memory accounting so that a
@@ -145,9 +144,14 @@ func run() error {
 		}
 	}
 
-	g := lpg.New[string, float64](adjlist.Config{})
-	g.SetIndexManager(index.NewManager())
+	// The served graph is the paged engine's in-memory mode (a store run
+	// without fsync, deleted at Close).
+	g, err := fixture.NewStringGraph(context.Background())
+	if err != nil {
+		return err
+	}
 	eng := cypher.NewEngine(g)
+	defer eng.Close() //nolint:errcheck // shutdown path; closes the non-durable in-memory store
 
 	// MaxOpenTxPerPrincipal must be raised explicitly. Its zero value applies
 	// DefaultMaxOpenTxPerPrincipal = 16, which rejects the sweep's upper

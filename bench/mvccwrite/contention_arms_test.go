@@ -205,6 +205,8 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
+
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
@@ -235,7 +237,34 @@ type contentionWorkload struct {
 	unit func(ctx context.Context, eng *cypher.Engine, w, i int) error
 	// observe names the substrate counters this arm must move, and is what stops a
 	// "no change" result from being an unobservability artefact.
-	observe func(before, after lpg.MVCCStats) error
+	observe func(before, after armStats) error
+}
+
+// armStats is what a contention arm can move on the paged engine (sprint 382):
+// the node and relationship counts, the undo records written (every update,
+// label change and delete writes the before-image of the record it changes,
+// format §11), and the write outcomes.
+type armStats struct {
+	Nodes, Rels int64
+	UndoRecords int64
+	Write       mvcc.WriteCounts
+}
+
+// readArmStats reads armStats from the paged graph behind g.
+func readArmStats(tb testing.TB, g *lpg.Graph[string, float64]) armStats {
+	tb.Helper()
+	ctx := context.Background()
+	n, err1 := g.Order(ctx)
+	r, err2 := g.Size(ctx)
+	if err := errors.Join(err1, err2); err != nil {
+		tb.Fatalf("read counts: %v", err)
+	}
+	pg := fixture.PagedOf(g)
+	return armStats{
+		Nodes: int64(n), Rels: int64(r),
+		UndoRecords: int64(pg.Components().Undo.Stats().Records),
+		Write:       pg.WriteCounts(),
+	}
 }
 
 // key packs a writer's id space so the ranges are disjoint, exactly as the
@@ -398,7 +427,7 @@ var contentionWorkloads = []contentionWorkload{
 			return runOne(ctx, eng, `CREATE (n:Account {id: $id})`,
 				map[string]expr.Value{"id": expr.IntegerValue(int64(w)<<40 | int64(i))})
 		},
-		observe: func(b, a lpg.MVCCStats) error { return grew("NodeLifeRecords", b.NodeLifeRecords, a.NodeLifeRecords) },
+		observe: func(b, a armStats) error { return grew("Nodes", b.Nodes, a.Nodes) },
 	},
 	{
 		// PROPERTY STORE, update direction. A create writes a first version; only an
@@ -413,7 +442,7 @@ var contentionWorkloads = []contentionWorkload{
 					"v": expr.IntegerValue(int64(i)),
 				})
 		},
-		observe: func(b, a lpg.MVCCStats) error { return grew("PropDeltas", b.PropDeltas, a.PropDeltas) },
+		observe: func(b, a armStats) error { return grew("UndoRecords", b.UndoRecords, a.UndoRecords) },
 	},
 	{
 		// LABEL STORE, both directions. The node-only create never removes a label, so
@@ -440,7 +469,7 @@ var contentionWorkloads = []contentionWorkload{
 			}
 			return drainResult(s.RunInTx(ctx, `MATCH (n:Account {k: $k}) REMOVE n:Hot`, id))
 		},
-		observe: func(b, a lpg.MVCCStats) error { return grew("LabelDeltas", b.LabelDeltas, a.LabelDeltas) },
+		observe: func(b, a armStats) error { return grew("UndoRecords", b.UndoRecords, a.UndoRecords) },
 	},
 	{
 		// ADJACENCY, the per-edge SIDE STORES and the COUNT STORE — none of which a
@@ -470,11 +499,8 @@ var contentionWorkloads = []contentionWorkload{
 					"amt": expr.IntegerValue(int64(i)),
 				})
 		},
-		observe: func(b, a lpg.MVCCStats) error {
-			if err := grew("AdjVersions", b.AdjVersions, a.AdjVersions); err != nil {
-				return err
-			}
-			return grew("EdgeSideVersions", b.EdgeSideVersions, a.EdgeSideVersions)
+		observe: func(b, a armStats) error {
+			return grew("Rels", b.Rels, a.Rels)
 		},
 	},
 	{
@@ -502,11 +528,11 @@ var contentionWorkloads = []contentionWorkload{
 					})
 			}
 		},
-		observe: func(b, a lpg.MVCCStats) error {
-			if err := grew("PropDeltas", b.PropDeltas, a.PropDeltas); err != nil {
+		observe: func(b, a armStats) error {
+			if err := grew("UndoRecords", b.UndoRecords, a.UndoRecords); err != nil {
 				return err
 			}
-			return grew("AdjVersions", b.AdjVersions, a.AdjVersions)
+			return grew("Rels", b.Rels, a.Rels)
 		},
 	},
 }
@@ -524,7 +550,7 @@ var contentionWorkloads = []contentionWorkload{
 func TestWriteContentionArms_TouchTheirTargets(t *testing.T) {
 	for _, wl := range contentionWorkloads {
 		t.Run(wl.name, func(t *testing.T) {
-			g := lpg.New[string, float64](contentionAdjConfig())
+			g := fixture.TestStringGraph(t)
 			eng := cypher.NewEngine(g)
 			ctx := context.Background()
 			const writers, iters = 2, 8
@@ -534,7 +560,7 @@ func TestWriteContentionArms_TouchTheirTargets(t *testing.T) {
 					t.Fatalf("setup: %v", err)
 				}
 			}
-			before := g.MVCCStats()
+			before := readArmStats(t, g)
 			for w := 0; w < writers; w++ {
 				for i := 0; i < iters; i++ {
 					if err := wl.unit(ctx, eng, w, i); err != nil {
@@ -542,7 +568,7 @@ func TestWriteContentionArms_TouchTheirTargets(t *testing.T) {
 					}
 				}
 			}
-			after := g.MVCCStats()
+			after := readArmStats(t, g)
 			if err := wl.observe(before, after); err != nil {
 				t.Errorf("arm %q is BLIND: %v", wl.name, err)
 			}
@@ -567,7 +593,7 @@ func BenchmarkWriteContention(b *testing.B) {
 			var base float64
 			for _, writers := range scalingWriters {
 				b.Run(fmt.Sprintf("writers=%d", writers), func(b *testing.B) {
-					g := lpg.New[string, float64](contentionAdjConfig())
+					g := fixture.TestStringGraph(b)
 					eng := cypher.NewEngine(g)
 					ctx := context.Background()
 					if wl.setup != nil {
@@ -638,7 +664,7 @@ func contentionAdjConfig() adjlist.Config {
 func TestLabelToggle_PerWriterSessionMakesProgress(t *testing.T) {
 	const writers, rounds, maxRetry = 8, 40, 64
 
-	g := lpg.New[string, float64](contentionAdjConfig())
+	g := fixture.TestStringGraph(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 	if err := seedPool(ctx, eng, writers); err != nil {
@@ -662,7 +688,7 @@ func TestLabelToggle_PerWriterSessionMakesProgress(t *testing.T) {
 	}
 
 	var retries atomic.Int64
-	before := g.MVCCStats().Write.Conflicts
+	before := fixture.PagedOf(g).WriteCounts().Conflicts
 	got, err := runArm(writers, rounds, func(w, i int) error {
 		k := map[string]expr.Value{"k": expr.StringValue(contentionKey(w, i))}
 		for _, q := range []string{
@@ -688,7 +714,7 @@ func TestLabelToggle_PerWriterSessionMakesProgress(t *testing.T) {
 		}
 		return nil
 	})
-	conflicts := g.MVCCStats().Write.Conflicts - before
+	conflicts := fixture.PagedOf(g).WriteCounts().Conflicts - before
 	t.Logf("per-writer Sessions: commits=%d retries=%d conflicts=%d err=%v",
 		got.commits, retries.Load(), conflicts, err)
 	if err != nil {

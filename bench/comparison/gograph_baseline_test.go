@@ -9,7 +9,6 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
 	"github.com/FlavioCFOliveira/GoGraph/search"
 	"github.com/FlavioCFOliveira/GoGraph/search/centrality"
@@ -20,23 +19,37 @@ const (
 	cmpE = 4 * cmpN
 )
 
+// buildComparisonGraph builds the comparison graph's CSR directly from its
+// arcs over node ids 0 .. cmpN-1 (csr.FromArrays after csr.OrderRuns, the
+// ordering BuildFromAdjList produces), so a node's id is its key: the
+// algorithms run on the CSR and need no storage engine or key mapper. The arc
+// stream is the same seeded draw as before.
 func buildComparisonGraph(tb testing.TB) (c *csr.CSR[int64], src graph.NodeID) {
 	tb.Helper()
-	a := adjlist.New[int, int64](adjlist.Config{})
 	r := rand.New(rand.NewPCG(31, 1)) //nolint:gosec // deterministic seed
-	for i := 0; i < cmpN; i++ {
-		if err := a.AddNode(i); err != nil {
-			tb.Fatalf("AddNode: %v", err)
-		}
-	}
+	from := make([]int, cmpE)
+	to := make([]int, cmpE)
+	ws := make([]int64, cmpE)
 	for i := 0; i < cmpE; i++ {
-		if err := a.AddEdge(r.IntN(cmpN), r.IntN(cmpN), int64(r.IntN(100)+1)); err != nil {
-			tb.Fatalf("AddEdge: %v", err)
-		}
+		from[i], to[i], ws[i] = r.IntN(cmpN), r.IntN(cmpN), int64(r.IntN(100)+1)
 	}
-	c = csr.BuildFromAdjList(a)
-	src, _ = a.Mapper().Lookup(0)
-	return c, src
+	vertices := make([]uint64, cmpN+1)
+	for _, s := range from {
+		vertices[s+1]++
+	}
+	for i := 1; i <= cmpN; i++ {
+		vertices[i] += vertices[i-1]
+	}
+	next := append([]uint64(nil), vertices[:cmpN]...)
+	edges := make([]graph.NodeID, cmpE)
+	weights := make([]int64, cmpE)
+	for i, s := range from {
+		at := next[s]
+		next[s]++
+		edges[at], weights[at] = graph.NodeID(to[i]), ws[i]
+	}
+	csr.OrderRuns(vertices, edges, weights, nil)
+	return csr.FromArrays(vertices, edges, weights, cmpN, cmpE), 0
 }
 
 func BenchmarkComparison_BFS(b *testing.B) {
