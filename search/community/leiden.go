@@ -5,12 +5,16 @@
 //   - [Leiden] — Traag-Waltman-van Eck 2019, modularity-optimising
 //     community detection with the modularity-and-connectivity
 //     guarantees the canonical Louvain algorithm lacks.
+//   - [WeightedLeiden] — Leiden with positive edge strengths.
 //   - [LabelPropagation] — Raghavan-Albert-Kumara 2007, the
 //     near-linear-time simple counterpart.
 package community
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"math"
 	"runtime"
 	"sync"
 
@@ -70,9 +74,8 @@ type Partition struct {
 // weight type W: the modularity objective is computed over unweighted
 // degrees and edge counts. The generic parameter W is accepted only so
 // the same entry point works for any CSR instantiation; the edge weights
-// in c.WeightsSlice() are NOT consulted. Callers that need weighted
-// community detection must not rely on Leiden to honour weights — there
-// is no weighted variant at present. (Reliability audit #1758.)
+// in c.WeightsSlice() are NOT consulted. Use [WeightedLeiden] to
+// optimise weighted modularity. (Reliability audit #1758.)
 //
 // Three phases per pass:
 //  1. Local moving — each node greedily moves to the community that
@@ -122,11 +125,79 @@ func Leiden[W any](c *csr.CSR[W], opts LeidenOptions) Partition {
 
 // LeidenCtx is the context-aware variant of [Leiden]. ctx.Err() is
 // checked at every pass boundary; on cancellation returns (zero
-// Partition, wrapped ctx.Err()).
-//
-// canonical Leiden: defaults + pass loop dispatches three phases through helpers
+// Partition, ctx.Err()).
 func LeidenCtx[W any](ctx context.Context, c *csr.CSR[W], opts LeidenOptions) (Partition, error) {
 	defer metrics.Time("search.community.LeidenCtx").Stop()
+	out, err := leiden(ctx, c, opts, nil)
+	if err != nil {
+		metrics.IncCounter("search.community.LeidenCtx.errors", 1)
+	}
+	return out, err
+}
+
+// ErrInvalidWeight indicates a missing or invalid edge strength in [WeightedLeiden].
+var ErrInvalidWeight = errors.New("community: expected a finite positive weight per edge")
+
+// WeightedLeiden runs [Leiden] with weighted modularity. Supply an undirected
+// CSR with matching weights in both directions. Larger weights indicate
+// stronger connections, not longer distances. Each stored arc contributes
+// its weight to the source degree, including parallel arcs and self-loops.
+//
+// Every arc must have a finite, strictly positive weight. Missing weights,
+// invalid values and weights that underflow to zero when divided by the
+// largest weight return [ErrInvalidWeight]. Omit absent edges from the CSR.
+// Like [Leiden], this function is safe for concurrent use on a shared CSR.
+func WeightedLeiden(c *csr.CSR[float64], opts LeidenOptions) (Partition, error) {
+	defer metrics.Time("search.community.WeightedLeiden").Stop()
+	return WeightedLeidenCtx(context.Background(), c, opts)
+}
+
+// WeightedLeidenCtx is [WeightedLeiden] with cancellation checked before
+// validation and at every pass boundary. Errors return a zero Partition.
+func WeightedLeidenCtx(ctx context.Context, c *csr.CSR[float64], opts LeidenOptions) (Partition, error) {
+	defer metrics.Time("search.community.WeightedLeidenCtx").Stop()
+	if err := ctx.Err(); err != nil {
+		metrics.IncCounter("search.community.WeightedLeidenCtx.errors", 1)
+		return Partition{}, err
+	}
+	weights, err := leidenWeights(c)
+	if err != nil {
+		metrics.IncCounter("search.community.WeightedLeidenCtx.errors", 1)
+		return Partition{}, err
+	}
+	out, err := leiden(ctx, c, opts, weights)
+	if err != nil {
+		metrics.IncCounter("search.community.WeightedLeidenCtx.errors", 1)
+	}
+	return out, err
+}
+
+func leidenWeights(c *csr.CSR[float64]) ([]float64, error) {
+	raw := c.WeightsSlice()
+	if len(raw) != len(c.EdgesSlice()) {
+		return nil, fmt.Errorf("%w: got %d weights for %d arcs", ErrInvalidWeight, len(raw), len(c.EdgesSlice()))
+	}
+	var largest float64
+	for i, w := range raw {
+		if w <= 0 || math.IsNaN(w) || math.IsInf(w, 0) {
+			return nil, fmt.Errorf("%w at arc %d: %g", ErrInvalidWeight, i, w)
+		}
+		largest = max(largest, w)
+	}
+	// Uniform scaling preserves modularity and keeps m2 and its reciprocal
+	// in range. Own this slice: retired levels can be reused as writable
+	// aggregate buffers, including by a subsequent call on another CSR.
+	weights := make([]float64, len(raw))
+	for i, w := range raw {
+		weights[i] = w / largest
+		if weights[i] == 0 {
+			return nil, fmt.Errorf("%w at arc %d: %g underflows after scaling", ErrInvalidWeight, i, w)
+		}
+	}
+	return weights, nil
+}
+
+func leiden[W any](ctx context.Context, c *csr.CSR[W], opts LeidenOptions, weights []float64) (Partition, error) {
 	if opts.MaxIterations <= 0 {
 		opts.MaxIterations = 64
 	}
@@ -161,7 +232,7 @@ func LeidenCtx[W any](ctx context.Context, c *csr.CSR[W], opts LeidenOptions) (P
 	defer releaseBufFreeList(free)
 
 	// Build the compact aggregation-graph view of c.
-	g, idMap := aggGraphFromCSR(c, mask)
+	g, idMap := aggGraphFromCSR(c, mask, weights)
 	if g.n == 0 {
 		return Partition{Community: makeAllMinusOne(maxID), NumCommunities: 0}, nil
 	}
@@ -175,7 +246,6 @@ func LeidenCtx[W any](ctx context.Context, c *csr.CSR[W], opts LeidenOptions) (P
 	prevQ := g.modularity(comm, opts.Resolution)
 	for pass := 0; pass < opts.MaxPasses; pass++ {
 		if err := ctx.Err(); err != nil {
-			metrics.IncCounter("search.community.LeidenCtx.errors", 1)
 			return Partition{}, err
 		}
 		runtime.Gosched()
@@ -206,7 +276,7 @@ func LeidenCtx[W any](ctx context.Context, c *csr.CSR[W], opts LeidenOptions) (P
 			continue
 		}
 		// Walk the chain of compact mappings: original -> level-0 idMap[origID]
-		// -> ... -> final super-node. idMap is the inverse: idMap[level0] = origID.
+		// -> ... -> final super-node.
 		// We maintain the projection through a running per-pass mapping inside
 		// aggregate(); after the loop, comm[finalNodeIdx] holds the partition
 		// id, and the per-original-node mapping is stored on g.lifted.
@@ -295,7 +365,7 @@ type aggGraph struct {
 	verts []int // length n+1, CSR-style offsets
 	edges []int // adjacency (compact node IDs)
 	// weights is parallel to edges. A nil weights means every edge has the
-	// implicit unit weight 1.0 — this is the level-0 (unweighted) graph,
+	// implicit unit weight 1.0 — only for the unweighted level-0 graph,
 	// whose 8·E-byte all-ones array carries no information and is elided.
 	// Read it only through weightAt, never by direct index. Aggregated
 	// levels (≥1) always carry a real, non-nil weights array.
@@ -317,10 +387,10 @@ type aggGraph struct {
 }
 
 // aggGraphFromCSR builds the initial aggGraph from c (using only live
-// NodeIDs). idMap[level0Compact] returns the original CSR NodeID.
+// NodeIDs). idMap[originalID] returns the compact level-0 index.
 //
 // two-pass CSR build + degree + identity-lift initialisation
-func aggGraphFromCSR[W any](c *csr.CSR[W], mask []bool) (g *aggGraph, idMap []int) {
+func aggGraphFromCSR[W any](c *csr.CSR[W], mask []bool, weights []float64) (g *aggGraph, idMap []int) {
 	maxID := int(c.MaxNodeID())
 	compact := make([]int, maxID)
 	level0Order := make([]int, 0, maxID)
@@ -355,9 +425,8 @@ func aggGraphFromCSR[W any](c *csr.CSR[W], mask []bool) (g *aggGraph, idMap []in
 		verts[i] += verts[i-1]
 	}
 	edges := make([]int, verts[n])
-	// The level-0 graph is unweighted: every edge carries weight 1.0. We do
-	// not materialise an 8·E-byte all-ones weights array — g.weights stays
-	// nil and weightAt returns 1.0 for it. Reads go through weightAt.
+	// LiveMask includes both endpoints of every arc. Compacting away
+	// ghost vertices preserves the CSR arc order and weight alignment.
 	cursor := make([]int, n)
 	for src := 0; src < maxID; src++ {
 		if !mask[src] {
@@ -379,19 +448,19 @@ func aggGraphFromCSR[W any](c *csr.CSR[W], mask []bool) (g *aggGraph, idMap []in
 	loop := make([]float64, n)
 	var m2 float64
 	for v := 0; v < n; v++ {
-		// Each level-0 edge weighs exactly 1.0, so the incident-weight sum
-		// is the out-degree count. Summing N ones equals float64(N) exactly
-		// for any realistic N (well within IEEE-754 integer exactness), so
-		// this is bit-identical to deg[v] += weights[k] over the all-ones
-		// array it replaces.
-		deg[v] = float64(verts[v+1] - verts[v])
+		if weights == nil {
+			deg[v] = float64(verts[v+1] - verts[v])
+		} else {
+			for _, w := range weights[verts[v]:verts[v+1]] {
+				deg[v] += w
+			}
+		}
 		m2 += deg[v]
 	}
 	lifted := make([]int, n)
 	for i := range lifted {
 		lifted[i] = i
 	}
-	// idMap from level-0 compact -> original NodeID; level-0 compact is identity here.
 	idMap = make([]int, maxID)
 	for i := range idMap {
 		idMap[i] = -1
@@ -403,7 +472,7 @@ func aggGraphFromCSR[W any](c *csr.CSR[W], mask []bool) (g *aggGraph, idMap []in
 		n:       n,
 		verts:   verts,
 		edges:   edges,
-		weights: nil, // level-0 is unweighted; weightAt yields 1.0
+		weights: weights,
 		deg:     deg,
 		loop:    loop,
 		m2:      m2,
@@ -412,14 +481,8 @@ func aggGraphFromCSR[W any](c *csr.CSR[W], mask []bool) (g *aggGraph, idMap []in
 	return g, idMap
 }
 
-// weightAt returns the weight of edge k. When g.weights is nil (the
-// level-0 unweighted graph) every edge has the implicit unit weight 1.0;
-// otherwise it indexes the real weights array. The nil-or-not state is
-// fixed for the whole life of a given g (nil only at level 0, non-nil at
-// every aggregated level), so the branch is perfectly predicted and adds
-// no measurable cost to the inner loops. It returns exactly 1.0 at level
-// 0, making the modularity / local-move / refine / aggregate arithmetic
-// bit-identical to the previous explicit all-ones array.
+// weightAt uses implicit unit weights only at the unweighted entry point.
+// Weighted input and all aggregated levels carry explicit weights.
 func (g *aggGraph) weightAt(k int) float64 {
 	if g.weights == nil {
 		return 1.0
@@ -867,13 +930,8 @@ func releaseAggScratch(sc *aggScratch) {
 // touched-list coalesce are both stable in emission order), so the per
 // (a,b) sum is bit-identical. The resulting adjacency is ordered by
 // first-emission within each source — a fixed deterministic order, unlike
-// the map version's iteration-order-dependent layout. Because Leiden's
-// edge weights are exact integers (every aggGraph edge starts at 1.0 and
-// only ever accumulates integer sums), the downstream modularity and
-// local-move/refine results are invariant to this within-source ordering;
-// see the determinism note on [LeidenCtx]. A future weighted-Leiden
-// variant with non-integer weights would make the chosen order
-// load-bearing, which this canonical (first-emission) order already pins.
+// the map version's iteration-order-dependent layout. This order also fixes the summation order for
+// non-integer weights in [WeightedLeiden].
 //
 // canonical aggregation: dense renumber + counting-sort super-edge coalesce + lifted projection
 func (g *aggGraph) aggregate(parent, refined []int, out *graphBufs) (newG *aggGraph, newComm []int) {
