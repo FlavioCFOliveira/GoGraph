@@ -12,12 +12,9 @@ p
 (1 row)
 step s1x: COMMIT
 step s2r: MATCH (n:R {name:'r0'}) REMOVE n.p RETURN n.p AS p
-p
--
-0
-(1 row)
+ERROR: exec: constraint violation: NOT NULL constraint on (R).p: value is null
 step s2x: COMMIT
-ERROR: serialization conflict
+ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
 final final: MATCH (n:R) RETURN n.name AS name, n.p AS p ORDER BY name
 name|p
 ----+-
@@ -31,13 +28,10 @@ p
 1
 (1 row)
 step s2r: MATCH (n:R {name:'r0'}) REMOVE n.p RETURN n.p AS p
-p
--
-0
-(1 row)
+ERROR: exec: constraint violation: NOT NULL constraint on (R).p: value is null
 step s1x: COMMIT
 step s2x: COMMIT
-ERROR: serialization conflict
+ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
 final final: MATCH (n:R) RETURN n.name AS name, n.p AS p ORDER BY name
 name|p
 ----+-
@@ -51,12 +45,9 @@ p
 1
 (1 row)
 step s2r: MATCH (n:R {name:'r0'}) REMOVE n.p RETURN n.p AS p
-p
--
-0
-(1 row)
+ERROR: exec: constraint violation: NOT NULL constraint on (R).p: value is null
 step s2x: COMMIT
-ERROR: serialization conflict
+ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
 step s1x: COMMIT
 final final: MATCH (n:R) RETURN n.name AS name, n.p AS p ORDER BY name
 name|p
@@ -66,48 +57,43 @@ name|p
 
 starting permutation: s2r s1s s1x s2x
 step s2r: MATCH (n:R {name:'r0'}) REMOVE n.p RETURN n.p AS p
-p   
-----
-null
-(1 row)
+ERROR: exec: constraint violation: NOT NULL constraint on (R).p: value is null
 step s1s: MATCH (n:R {name:'r0'}) SET n.p = 1 RETURN n.p AS p
-ERROR: serialization conflict
+p
+-
+1
+(1 row)
 step s1x: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
 step s2x: COMMIT
-ERROR: exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
+ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
 final final: MATCH (n:R) RETURN n.name AS name, n.p AS p ORDER BY name
 name|p
 ----+-
-"r0"|0
+"r0"|1
 (1 row)
 
 starting permutation: s2r s1s s2x s1x
 step s2r: MATCH (n:R {name:'r0'}) REMOVE n.p RETURN n.p AS p
-p   
-----
-null
-(1 row)
+ERROR: exec: constraint violation: NOT NULL constraint on (R).p: value is null
 step s1s: MATCH (n:R {name:'r0'}) SET n.p = 1 RETURN n.p AS p
-ERROR: serialization conflict
+p
+-
+1
+(1 row)
 step s2x: COMMIT
-ERROR: exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
-step s1x: COMMIT
 ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+step s1x: COMMIT
 final final: MATCH (n:R) RETURN n.name AS name, n.p AS p ORDER BY name
 name|p
 ----+-
-"r0"|0
+"r0"|1
 (1 row)
 
 starting permutation: s2r s2x s1s s1x
 step s2r: MATCH (n:R {name:'r0'}) REMOVE n.p RETURN n.p AS p
-p   
-----
-null
-(1 row)
+ERROR: exec: constraint violation: NOT NULL constraint on (R).p: value is null
 step s2x: COMMIT
-ERROR: exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
+ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
 step s1s: MATCH (n:R {name:'r0'}) SET n.p = 1 RETURN n.p AS p
 p
 -

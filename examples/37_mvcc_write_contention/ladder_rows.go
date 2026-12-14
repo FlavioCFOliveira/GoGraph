@@ -17,7 +17,6 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
@@ -1340,34 +1339,45 @@ func rowMergeStorm(ctx context.Context, lc *ladderConfig, out *ladderOut, level 
 	return nil
 }
 
-// countDangling walks every interned node at a fresh snapshot and counts the live
-// arcs and the arcs that touch a node not alive there (catalogue §9 point 3).
-// The adjacency is read below Cypher on purpose: a Cypher pattern binds only live
-// nodes, so a dangling arc would vanish from a MATCH instead of showing in it.
-func countDangling(g *lpg.Graph[string, float64]) (arcs, dead int) {
+// countDangling scans every relationship that exists at a fresh snapshot of
+// the paged store and counts the live arcs and the arcs that touch a node not
+// alive there (catalogue §9 point 3). The store is read below Cypher on
+// purpose, through the storage kernel: a Cypher pattern binds only live nodes,
+// so a dangling arc would vanish from a MATCH instead of showing in it.
+func countDangling(g *lpg.Graph[string, float64]) (arcs, dead int, err error) {
+	pg, ok := g.Backend().(*paged.Graph[string, float64])
+	if !ok {
+		return 0, 0, errors.New("dangling-edge count: the graph has no paged backend")
+	}
+	ctx := context.Background()
 	snap := g.BeginRead()
 	defer g.EndRead(snap)
-	view := g.ReadAt(snap)
-	// Walk must not re-enter the Mapper: collect the ids, then read.
-	var ids []graph.NodeID
-	g.AdjList().Mapper().Walk(func(id graph.NodeID, _ string) bool {
-		ids = append(ids, id)
-		return true
-	})
-	for _, id := range ids {
-		srcLive := view.Exists(id)
-		for _, dst := range view.EntryView(id).Neighbours {
-			if srcLive && view.Exists(dst) {
-				arcs++
-			} else {
-				dead++
-			}
+	s := mvcc.Snapshot{StartTS: snap.StartTS()}
+	rc := pg.Kernel().RelCursor()
+	defer rc.Close()
+	nc := pg.Kernel().NodeCursor()
+	defer nc.Close()
+	rc.Scan(ctx, s, 0, 0)
+	for rc.Next() {
+		src, dst := rc.Source(), rc.Target()
+		srcLive, err := nc.Single(ctx, s, src)
+		if err != nil {
+			return 0, 0, fmt.Errorf("dangling-edge count: node %d: %w", src, err)
 		}
-		if !srcLive {
-			dead += len(g.InNeighbourIDsAsOf(id, snap))
+		dstLive, err := nc.Single(ctx, s, dst)
+		if err != nil {
+			return 0, 0, fmt.Errorf("dangling-edge count: node %d: %w", dst, err)
+		}
+		if srcLive && dstLive {
+			arcs++
+		} else {
+			dead++
 		}
 	}
-	return arcs, dead
+	if err := rc.Err(); err != nil {
+		return 0, 0, fmt.Errorf("dangling-edge count: relationship scan: %w", err)
+	}
+	return arcs, dead, nil
 }
 
 func rowHubChurn(ctx context.Context, lc *ladderConfig, out *ladderOut, level int) error {
@@ -1511,7 +1521,10 @@ func rowHubChurn(ctx context.Context, lc *ladderConfig, out *ladderOut, level in
 	if err != nil {
 		return err
 	}
-	arcs, dead := countDangling(m.g)
+	arcs, dead, err := countDangling(m.g)
+	if err != nil {
+		return err
+	}
 	reportTx(out, "L15", level, "sessionless", &st, elapsed)
 	out.tele("L15", level, "live_arcs", arcs, "dangling_arcs", dead)
 	out.check("L15", level, "no_dangling_edge", dead == 0, "%d arcs touch a dead node", dead)
@@ -1827,7 +1840,10 @@ func rowAbortHeavy(ctx context.Context, lc *ladderConfig, out *ladderOut, level 
 			unwritable++
 		}
 	}
-	arcs, dead := countDangling(m.g)
+	arcs, dead, err := countDangling(m.g)
+	if err != nil {
+		return err
+	}
 	reportTx(out, "L18", level, "sessionless", &st, elapsed)
 	out.tele("L18", level, "live_arcs", arcs, "dangling_arcs", dead, "unwritable_nodes", unwritable)
 	out.check("L18", level, "rollbacks_ran", st.rolledBack.Load() > 0, "no transaction was rolled back")

@@ -1102,11 +1102,13 @@ without it.
 ## Phase 8 — node identity across processes (GG07, rmp #3015)
 
 Catalogue row GG07: node identity under concurrent `CREATE`, rollback and store reopen
-(`identity.go`). A `CREATE` gets a hidden node key from a counter that is process-wide,
-so the scenario needs fresh processes: every workload runs in a child — this binary
-with `-identity-child`, or the test binary re-executed — whose counter starts at zero,
-as a restarted application's would. The stores are persisted (`store.Open`) under
-`TMPDIR`.
+(`identity.go`). A `CREATE` gets a hidden node key from the graph's key sequence. On the
+paged engine the sequence starts at the store's durable synthetic-key high-water
+(decision D585; `docs/storage-format-v1.md` §5.2, index.bin meta slot 6), which is
+raised and synced before any key above it is written, so a key is never handed out
+twice over the store's life. The scenario needs fresh processes: every workload runs
+in a child — this binary with `-identity-child`, or the test binary re-executed — as a
+restarted application would. The stores are paged stores under `TMPDIR`.
 
 ### Workload
 
@@ -1119,15 +1121,14 @@ as a restarted application's would. The stores are persisted (`store.Open`) unde
 - **reopen** — child 1 writes store R; child 2 reopens R and runs the workload again.
 - **two_stores** — child 1 writes store B; child 2 runs one `CREATE` in a fresh store A,
   then opens B and runs the workload on A and B at the same time.
-- **memory** — child 2 runs one `CREATE` in a fresh in-memory graph, then recovers B
-  into a second in-memory graph (`recovery.Open`, read-only) and runs the workload on
+- **memory** — child 2 runs one `CREATE` in a fresh in-memory paged graph, then opens a
+  private copy of B (the paged engine has no read-only open) and runs the workload on
   both at the same time. It checks both graphs itself, because they end with it.
 
-Each arm makes its collision certain rather than likely. A seeding child runs four
-committed anchor `CREATE`s before its sessions, so keys 1 to 4 of its store are live,
-and the first `CREATE` on the second graph after the one-shot seed draws key 2. The
-seeding child also commits and then deletes one last `CREATE`, so the largest key of
-its store belongs to a deleted node.
+Each arm makes a key collision certain rather than likely. A seeding child runs four
+committed anchor `CREATE`s before its sessions, and also commits and then deletes one
+last `CREATE`, so the largest key its store has handed out belongs to a deleted node:
+a sequence restarted from the live keys would hand it out again.
 
 ### Gates
 
@@ -1138,30 +1139,28 @@ and gates, for every arm:
 | Check | Holds when |
 |---|---|
 | `exercised` | the store has commits, rollbacks and deletes |
-| `keys_distinct` | no hidden key was given to two acknowledged `CREATE`s over the store's history, deleted nodes included |
-| `acked_ids_distinct_in_process` | no `id()` or `elementId()` was given to two acknowledged `CREATE`s of one process |
+| `keys_distinct` | no hidden key was given to two acknowledged `CREATE`s over the store's history, deleted nodes included, across every restart |
+| `ids_unique_among_live` | an `id()` or `elementId()` given to two acknowledged `CREATE`s passed from the first to the second only after the first node's delete was acknowledged |
 | `acked_present_once` | every acknowledged, undeleted `CREATE` is present exactly once |
 | `nothing_else_present` | no other node is present (rolled-back and deleted nodes absent) |
 | `no_merged_identity` | every node has only its own two labels and three properties |
 | `ids_distinct` | the live nodes' `id()` and `elementId()` values are all distinct |
+| `ids_moved_across_processes` | every live node still has the `id()` and `elementId()` its `CREATE` returned |
 
-With the fix reverted (`go test -overlay` over `cypher/exec/create_node.go`, `merge.go`
-and `merge_pattern.go`), `keys_distinct` failed in every arm, and `acked_present_once`,
-`nothing_else_present` and `no_merged_identity` failed in two_stores and memory, in 5
-of 5 runs. With the fix, the gate passed in 30 of 30 runs. The defect is D8 under
-phase 5's "Defects found".
+### Identity: hidden keys are durable, ids are reused (D586)
 
-### Gated since WAL v2 step 3
+Node and element ids are unique among live entities only. The paged store returns the
+id of a deleted node to its free-id trees once purge has released it
+(`docs/storage-format-v1.md` §5.4, §12.9), and a later `CREATE` — in the same process
+or after a restart — may receive it. The gates therefore never require an id to be
+unique over the store's history; `ids_unique_among_live` requires only that no id is
+given to a second node while its first holder is live. Durable identity over the
+store's life is the hidden key, which `keys_distinct` gates across every restart.
 
-`ids_reused_across_processes` and `ids_moved_across_processes` compare `id()` and
-`elementId()` across processes: an id given to `CREATE`s in two different processes,
-and a live node whose id differs from the one its `CREATE` returned. Before WAL v2 step 3
-(rmp #3021 A) they were reported, not gated: `id()` was not stable across a reopen when
-rolled-back `CREATE`s preceded committed ones in a mapper shard, because a rolled-back
-`CREATE` kept its position in the process that ran it while recovery appended only
-committed keys. In one probe, 62 of 200 committed nodes came back with a different
-`id()`. Every commit marker now names the exact id of each node its transaction created,
-recovery places each key at that id, and both are gates at 0.
+Before D585 the paged engine seeded the key sequence at 0 on every open and relied on
+the mint probe, which skips only keys the store still holds: the keys of deleted nodes
+were handed out again by a later process, and `keys_distinct` failed (task 3488,
+FINDING 5409).
 
 ### Running
 

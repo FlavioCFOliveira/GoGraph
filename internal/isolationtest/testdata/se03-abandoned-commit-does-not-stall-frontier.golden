@@ -13,10 +13,10 @@ name
 (1 row)
 step s0c: COMMIT
 ERROR: exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
-step s0st: <vacuum drain; MVCCStats>
-versions|active_snapshots|index_removal_backlog|in_flight_commits
---------+----------------+---------------------+-----------------
-0       |1               |0                    |0                
+step s0st: <purge drain; undo and purge counters>
+pending_purge|undo_streams_held|active_snapshots|purge_lag
+-------------+-----------------+----------------+---------
+1            |0                |1               |1        
 (1 row)
 step s1w: MATCH (n:Item {name:'x'}) SET n.v = 1 RETURN n.v AS v
 v
@@ -29,10 +29,10 @@ v
 -
 1
 (1 row)
-final fst: <vacuum drain; MVCCStats>
-versions|active_snapshots|index_removal_backlog|in_flight_commits
---------+----------------+---------------------+-----------------
-0       |0               |0                    |0                
+final fst: <purge drain; undo and purge counters>
+pending_purge|undo_streams_held|active_snapshots|purge_lag
+-------------+-----------------+----------------+---------
+0            |0                |0               |0        
 (1 row)
 final fr: MATCH (n:R) RETURN count(n) AS r
 r
@@ -53,10 +53,10 @@ v
 -
 1
 (1 row)
-step s0st: <vacuum drain; MVCCStats>
-versions|active_snapshots|index_removal_backlog|in_flight_commits
---------+----------------+---------------------+-----------------
-1       |1               |0                    |0                
+step s0st: <purge drain; undo and purge counters>
+pending_purge|undo_streams_held|active_snapshots|purge_lag
+-------------+-----------------+----------------+---------
+2            |1                |1               |1        
 (1 row)
 step s1c: COMMIT
 step s1r: <sessionless> MATCH (n:Item {name:'x'}) RETURN n.v AS v
@@ -64,10 +64,10 @@ v
 -
 1
 (1 row)
-final fst: <vacuum drain; MVCCStats>
-versions|active_snapshots|index_removal_backlog|in_flight_commits
---------+----------------+---------------------+-----------------
-0       |0               |0                    |0                
+final fst: <purge drain; undo and purge counters>
+pending_purge|undo_streams_held|active_snapshots|purge_lag
+-------------+-----------------+----------------+---------
+0            |0                |0               |0        
 (1 row)
 final fr: MATCH (n:R) RETURN count(n) AS r
 r
@@ -89,20 +89,20 @@ v
 1
 (1 row)
 step s1c: COMMIT
-step s0st: <vacuum drain; MVCCStats>
-versions|active_snapshots|index_removal_backlog|in_flight_commits
---------+----------------+---------------------+-----------------
-0       |0               |0                    |0                
+step s0st: <purge drain; undo and purge counters>
+pending_purge|undo_streams_held|active_snapshots|purge_lag
+-------------+-----------------+----------------+---------
+0            |0                |0               |0        
 (1 row)
 step s1r: <sessionless> MATCH (n:Item {name:'x'}) RETURN n.v AS v
 v
 -
 1
 (1 row)
-final fst: <vacuum drain; MVCCStats>
-versions|active_snapshots|index_removal_backlog|in_flight_commits
---------+----------------+---------------------+-----------------
-0       |0               |0                    |0                
+final fst: <purge drain; undo and purge counters>
+pending_purge|undo_streams_held|active_snapshots|purge_lag
+-------------+-----------------+----------------+---------
+0            |0                |0               |0        
 (1 row)
 final fr: MATCH (n:R) RETURN count(n) AS r
 r
@@ -129,15 +129,15 @@ v
 -
 1
 (1 row)
-step s0st: <vacuum drain; MVCCStats>
-versions|active_snapshots|index_removal_backlog|in_flight_commits
---------+----------------+---------------------+-----------------
-0       |0               |0                    |0                
+step s0st: <purge drain; undo and purge counters>
+pending_purge|undo_streams_held|active_snapshots|purge_lag
+-------------+-----------------+----------------+---------
+0            |0                |0               |0        
 (1 row)
-final fst: <vacuum drain; MVCCStats>
-versions|active_snapshots|index_removal_backlog|in_flight_commits
---------+----------------+---------------------+-----------------
-0       |0               |0                    |0                
+final fst: <purge drain; undo and purge counters>
+pending_purge|undo_streams_held|active_snapshots|purge_lag
+-------------+-----------------+----------------+---------
+0            |0                |0               |0        
 (1 row)
 final fr: MATCH (n:R) RETURN count(n) AS r
 r
@@ -158,10 +158,10 @@ v
 (1 row)
 step s0c: COMMIT
 ERROR: exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
-step s0st: <vacuum drain; MVCCStats>
-versions|active_snapshots|index_removal_backlog|in_flight_commits
---------+----------------+---------------------+-----------------
-1       |1               |0                    |0                
+step s0st: <purge drain; undo and purge counters>
+pending_purge|undo_streams_held|active_snapshots|purge_lag
+-------------+-----------------+----------------+---------
+2            |1                |1               |1        
 (1 row)
 step s1c: COMMIT
 step s1r: <sessionless> MATCH (n:Item {name:'x'}) RETURN n.v AS v
@@ -169,10 +169,10 @@ v
 -
 1
 (1 row)
-final fst: <vacuum drain; MVCCStats>
-versions|active_snapshots|index_removal_backlog|in_flight_commits
---------+----------------+---------------------+-----------------
-0       |0               |0                    |0                
+final fst: <purge drain; undo and purge counters>
+pending_purge|undo_streams_held|active_snapshots|purge_lag
+-------------+-----------------+----------------+---------
+0            |0                |0               |0        
 (1 row)
 final fr: MATCH (n:R) RETURN count(n) AS r
 r
@@ -194,20 +194,20 @@ v
 step s0c: COMMIT
 ERROR: exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
 step s1c: COMMIT
-step s0st: <vacuum drain; MVCCStats>
-versions|active_snapshots|index_removal_backlog|in_flight_commits
---------+----------------+---------------------+-----------------
-0       |0               |0                    |0                
+step s0st: <purge drain; undo and purge counters>
+pending_purge|undo_streams_held|active_snapshots|purge_lag
+-------------+-----------------+----------------+---------
+0            |0                |0               |0        
 (1 row)
 step s1r: <sessionless> MATCH (n:Item {name:'x'}) RETURN n.v AS v
 v
 -
 1
 (1 row)
-final fst: <vacuum drain; MVCCStats>
-versions|active_snapshots|index_removal_backlog|in_flight_commits
---------+----------------+---------------------+-----------------
-0       |0               |0                    |0                
+final fst: <purge drain; undo and purge counters>
+pending_purge|undo_streams_held|active_snapshots|purge_lag
+-------------+-----------------+----------------+---------
+0            |0                |0               |0        
 (1 row)
 final fr: MATCH (n:R) RETURN count(n) AS r
 r
@@ -234,15 +234,15 @@ v
 -
 1
 (1 row)
-step s0st: <vacuum drain; MVCCStats>
-versions|active_snapshots|index_removal_backlog|in_flight_commits
---------+----------------+---------------------+-----------------
-0       |0               |0                    |0                
+step s0st: <purge drain; undo and purge counters>
+pending_purge|undo_streams_held|active_snapshots|purge_lag
+-------------+-----------------+----------------+---------
+0            |0                |0               |0        
 (1 row)
-final fst: <vacuum drain; MVCCStats>
-versions|active_snapshots|index_removal_backlog|in_flight_commits
---------+----------------+---------------------+-----------------
-0       |0               |0                    |0                
+final fst: <purge drain; undo and purge counters>
+pending_purge|undo_streams_held|active_snapshots|purge_lag
+-------------+-----------------+----------------+---------
+0            |0                |0               |0        
 (1 row)
 final fr: MATCH (n:R) RETURN count(n) AS r
 r
@@ -264,20 +264,20 @@ v
 step s1c: COMMIT
 step s0c: COMMIT
 ERROR: exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
-step s0st: <vacuum drain; MVCCStats>
-versions|active_snapshots|index_removal_backlog|in_flight_commits
---------+----------------+---------------------+-----------------
-0       |0               |0                    |0                
+step s0st: <purge drain; undo and purge counters>
+pending_purge|undo_streams_held|active_snapshots|purge_lag
+-------------+-----------------+----------------+---------
+0            |0                |0               |0        
 (1 row)
 step s1r: <sessionless> MATCH (n:Item {name:'x'}) RETURN n.v AS v
 v
 -
 1
 (1 row)
-final fst: <vacuum drain; MVCCStats>
-versions|active_snapshots|index_removal_backlog|in_flight_commits
---------+----------------+---------------------+-----------------
-0       |0               |0                    |0                
+final fst: <purge drain; undo and purge counters>
+pending_purge|undo_streams_held|active_snapshots|purge_lag
+-------------+-----------------+----------------+---------
+0            |0                |0               |0        
 (1 row)
 final fr: MATCH (n:R) RETURN count(n) AS r
 r
@@ -304,15 +304,15 @@ v
 -
 1
 (1 row)
-step s0st: <vacuum drain; MVCCStats>
-versions|active_snapshots|index_removal_backlog|in_flight_commits
---------+----------------+---------------------+-----------------
-0       |0               |0                    |0                
+step s0st: <purge drain; undo and purge counters>
+pending_purge|undo_streams_held|active_snapshots|purge_lag
+-------------+-----------------+----------------+---------
+0            |0                |0               |0        
 (1 row)
-final fst: <vacuum drain; MVCCStats>
-versions|active_snapshots|index_removal_backlog|in_flight_commits
---------+----------------+---------------------+-----------------
-0       |0               |0                    |0                
+final fst: <purge drain; undo and purge counters>
+pending_purge|undo_streams_held|active_snapshots|purge_lag
+-------------+-----------------+----------------+---------
+0            |0                |0               |0        
 (1 row)
 final fr: MATCH (n:R) RETURN count(n) AS r
 r
@@ -339,15 +339,15 @@ v
 (1 row)
 step s0c: COMMIT
 ERROR: exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
-step s0st: <vacuum drain; MVCCStats>
-versions|active_snapshots|index_removal_backlog|in_flight_commits
---------+----------------+---------------------+-----------------
-0       |0               |0                    |0                
+step s0st: <purge drain; undo and purge counters>
+pending_purge|undo_streams_held|active_snapshots|purge_lag
+-------------+-----------------+----------------+---------
+0            |0                |0               |0        
 (1 row)
-final fst: <vacuum drain; MVCCStats>
-versions|active_snapshots|index_removal_backlog|in_flight_commits
---------+----------------+---------------------+-----------------
-0       |0               |0                    |0                
+final fst: <purge drain; undo and purge counters>
+pending_purge|undo_streams_held|active_snapshots|purge_lag
+-------------+-----------------+----------------+---------
+0            |0                |0               |0        
 (1 row)
 final fr: MATCH (n:R) RETURN count(n) AS r
 r
@@ -368,10 +368,10 @@ name
 (1 row)
 step s0c: COMMIT
 ERROR: exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
-step s0st: <vacuum drain; MVCCStats>
-versions|active_snapshots|index_removal_backlog|in_flight_commits
---------+----------------+---------------------+-----------------
-1       |1               |0                    |0                
+step s0st: <purge drain; undo and purge counters>
+pending_purge|undo_streams_held|active_snapshots|purge_lag
+-------------+-----------------+----------------+---------
+2            |1                |1               |1        
 (1 row)
 step s1c: COMMIT
 step s1r: <sessionless> MATCH (n:Item {name:'x'}) RETURN n.v AS v
@@ -379,10 +379,10 @@ v
 -
 1
 (1 row)
-final fst: <vacuum drain; MVCCStats>
-versions|active_snapshots|index_removal_backlog|in_flight_commits
---------+----------------+---------------------+-----------------
-0       |0               |0                    |0                
+final fst: <purge drain; undo and purge counters>
+pending_purge|undo_streams_held|active_snapshots|purge_lag
+-------------+-----------------+----------------+---------
+0            |0                |0               |0        
 (1 row)
 final fr: MATCH (n:R) RETURN count(n) AS r
 r
@@ -404,20 +404,20 @@ name
 step s0c: COMMIT
 ERROR: exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
 step s1c: COMMIT
-step s0st: <vacuum drain; MVCCStats>
-versions|active_snapshots|index_removal_backlog|in_flight_commits
---------+----------------+---------------------+-----------------
-0       |0               |0                    |0                
+step s0st: <purge drain; undo and purge counters>
+pending_purge|undo_streams_held|active_snapshots|purge_lag
+-------------+-----------------+----------------+---------
+0            |0                |0               |0        
 (1 row)
 step s1r: <sessionless> MATCH (n:Item {name:'x'}) RETURN n.v AS v
 v
 -
 1
 (1 row)
-final fst: <vacuum drain; MVCCStats>
-versions|active_snapshots|index_removal_backlog|in_flight_commits
---------+----------------+---------------------+-----------------
-0       |0               |0                    |0                
+final fst: <purge drain; undo and purge counters>
+pending_purge|undo_streams_held|active_snapshots|purge_lag
+-------------+-----------------+----------------+---------
+0            |0                |0               |0        
 (1 row)
 final fr: MATCH (n:R) RETURN count(n) AS r
 r
@@ -444,15 +444,15 @@ v
 -
 1
 (1 row)
-step s0st: <vacuum drain; MVCCStats>
-versions|active_snapshots|index_removal_backlog|in_flight_commits
---------+----------------+---------------------+-----------------
-0       |0               |0                    |0                
+step s0st: <purge drain; undo and purge counters>
+pending_purge|undo_streams_held|active_snapshots|purge_lag
+-------------+-----------------+----------------+---------
+0            |0                |0               |0        
 (1 row)
-final fst: <vacuum drain; MVCCStats>
-versions|active_snapshots|index_removal_backlog|in_flight_commits
---------+----------------+---------------------+-----------------
-0       |0               |0                    |0                
+final fst: <purge drain; undo and purge counters>
+pending_purge|undo_streams_held|active_snapshots|purge_lag
+-------------+-----------------+----------------+---------
+0            |0                |0               |0        
 (1 row)
 final fr: MATCH (n:R) RETURN count(n) AS r
 r
@@ -474,20 +474,20 @@ name
 step s1c: COMMIT
 step s0c: COMMIT
 ERROR: exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
-step s0st: <vacuum drain; MVCCStats>
-versions|active_snapshots|index_removal_backlog|in_flight_commits
---------+----------------+---------------------+-----------------
-0       |0               |0                    |0                
+step s0st: <purge drain; undo and purge counters>
+pending_purge|undo_streams_held|active_snapshots|purge_lag
+-------------+-----------------+----------------+---------
+0            |0                |0               |0        
 (1 row)
 step s1r: <sessionless> MATCH (n:Item {name:'x'}) RETURN n.v AS v
 v
 -
 1
 (1 row)
-final fst: <vacuum drain; MVCCStats>
-versions|active_snapshots|index_removal_backlog|in_flight_commits
---------+----------------+---------------------+-----------------
-0       |0               |0                    |0                
+final fst: <purge drain; undo and purge counters>
+pending_purge|undo_streams_held|active_snapshots|purge_lag
+-------------+-----------------+----------------+---------
+0            |0                |0               |0        
 (1 row)
 final fr: MATCH (n:R) RETURN count(n) AS r
 r
@@ -514,15 +514,15 @@ v
 -
 1
 (1 row)
-step s0st: <vacuum drain; MVCCStats>
-versions|active_snapshots|index_removal_backlog|in_flight_commits
---------+----------------+---------------------+-----------------
-0       |0               |0                    |0                
+step s0st: <purge drain; undo and purge counters>
+pending_purge|undo_streams_held|active_snapshots|purge_lag
+-------------+-----------------+----------------+---------
+0            |0                |0               |0        
 (1 row)
-final fst: <vacuum drain; MVCCStats>
-versions|active_snapshots|index_removal_backlog|in_flight_commits
---------+----------------+---------------------+-----------------
-0       |0               |0                    |0                
+final fst: <purge drain; undo and purge counters>
+pending_purge|undo_streams_held|active_snapshots|purge_lag
+-------------+-----------------+----------------+---------
+0            |0                |0               |0        
 (1 row)
 final fr: MATCH (n:R) RETURN count(n) AS r
 r
@@ -549,15 +549,15 @@ v
 (1 row)
 step s0c: COMMIT
 ERROR: exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
-step s0st: <vacuum drain; MVCCStats>
-versions|active_snapshots|index_removal_backlog|in_flight_commits
---------+----------------+---------------------+-----------------
-0       |0               |0                    |0                
+step s0st: <purge drain; undo and purge counters>
+pending_purge|undo_streams_held|active_snapshots|purge_lag
+-------------+-----------------+----------------+---------
+0            |0                |0               |0        
 (1 row)
-final fst: <vacuum drain; MVCCStats>
-versions|active_snapshots|index_removal_backlog|in_flight_commits
---------+----------------+---------------------+-----------------
-0       |0               |0                    |0                
+final fst: <purge drain; undo and purge counters>
+pending_purge|undo_streams_held|active_snapshots|purge_lag
+-------------+-----------------+----------------+---------
+0            |0                |0               |0        
 (1 row)
 final fr: MATCH (n:R) RETURN count(n) AS r
 r
@@ -579,20 +579,20 @@ name
 (1 row)
 step s0c: COMMIT
 ERROR: exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
-step s0st: <vacuum drain; MVCCStats>
-versions|active_snapshots|index_removal_backlog|in_flight_commits
---------+----------------+---------------------+-----------------
-0       |0               |0                    |0                
+step s0st: <purge drain; undo and purge counters>
+pending_purge|undo_streams_held|active_snapshots|purge_lag
+-------------+-----------------+----------------+---------
+0            |0                |0               |0        
 (1 row)
 step s1r: <sessionless> MATCH (n:Item {name:'x'}) RETURN n.v AS v
 v
 -
 1
 (1 row)
-final fst: <vacuum drain; MVCCStats>
-versions|active_snapshots|index_removal_backlog|in_flight_commits
---------+----------------+---------------------+-----------------
-0       |0               |0                    |0                
+final fst: <purge drain; undo and purge counters>
+pending_purge|undo_streams_held|active_snapshots|purge_lag
+-------------+-----------------+----------------+---------
+0            |0                |0               |0        
 (1 row)
 final fr: MATCH (n:R) RETURN count(n) AS r
 r
@@ -619,15 +619,15 @@ v
 -
 1
 (1 row)
-step s0st: <vacuum drain; MVCCStats>
-versions|active_snapshots|index_removal_backlog|in_flight_commits
---------+----------------+---------------------+-----------------
-0       |0               |0                    |0                
+step s0st: <purge drain; undo and purge counters>
+pending_purge|undo_streams_held|active_snapshots|purge_lag
+-------------+-----------------+----------------+---------
+0            |0                |0               |0        
 (1 row)
-final fst: <vacuum drain; MVCCStats>
-versions|active_snapshots|index_removal_backlog|in_flight_commits
---------+----------------+---------------------+-----------------
-0       |0               |0                    |0                
+final fst: <purge drain; undo and purge counters>
+pending_purge|undo_streams_held|active_snapshots|purge_lag
+-------------+-----------------+----------------+---------
+0            |0                |0               |0        
 (1 row)
 final fr: MATCH (n:R) RETURN count(n) AS r
 r
@@ -654,15 +654,15 @@ v
 (1 row)
 step s0c: COMMIT
 ERROR: exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
-step s0st: <vacuum drain; MVCCStats>
-versions|active_snapshots|index_removal_backlog|in_flight_commits
---------+----------------+---------------------+-----------------
-0       |0               |0                    |0                
+step s0st: <purge drain; undo and purge counters>
+pending_purge|undo_streams_held|active_snapshots|purge_lag
+-------------+-----------------+----------------+---------
+0            |0                |0               |0        
 (1 row)
-final fst: <vacuum drain; MVCCStats>
-versions|active_snapshots|index_removal_backlog|in_flight_commits
---------+----------------+---------------------+-----------------
-0       |0               |0                    |0                
+final fst: <purge drain; undo and purge counters>
+pending_purge|undo_streams_held|active_snapshots|purge_lag
+-------------+-----------------+----------------+---------
+0            |0                |0               |0        
 (1 row)
 final fr: MATCH (n:R) RETURN count(n) AS r
 r
@@ -689,15 +689,15 @@ name
 (1 row)
 step s0c: COMMIT
 ERROR: exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
-step s0st: <vacuum drain; MVCCStats>
-versions|active_snapshots|index_removal_backlog|in_flight_commits
---------+----------------+---------------------+-----------------
-0       |0               |0                    |0                
+step s0st: <purge drain; undo and purge counters>
+pending_purge|undo_streams_held|active_snapshots|purge_lag
+-------------+-----------------+----------------+---------
+0            |0                |0               |0        
 (1 row)
-final fst: <vacuum drain; MVCCStats>
-versions|active_snapshots|index_removal_backlog|in_flight_commits
---------+----------------+---------------------+-----------------
-0       |0               |0                    |0                
+final fst: <purge drain; undo and purge counters>
+pending_purge|undo_streams_held|active_snapshots|purge_lag
+-------------+-----------------+----------------+---------
+0            |0                |0               |0        
 (1 row)
 final fr: MATCH (n:R) RETURN count(n) AS r
 r

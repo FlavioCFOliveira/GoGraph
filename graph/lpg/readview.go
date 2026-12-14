@@ -40,6 +40,7 @@ package lpg
 // each is marked below so none is mistaken for a finished one.
 
 import (
+	"context"
 	"fmt"
 	"slices"
 	"sync/atomic"
@@ -635,14 +636,34 @@ func (v *ReadView[N, W]) AnyEdgeHandlePropertyEverWritten() bool {
 
 // EntryView returns every column of id's adjacency entry at this view's
 // instant, resolved from ONE entry so the columns are mutually consistent.
+//
+// On a graph with a storage backend it returns the zero EntryView: the store
+// keeps no adjacency entry of that shape ([ErrBackendUnsupported] class, D567);
+// read relationships through the backend reader ([ReadView.Paged]).
 func (v *ReadView[N, W]) EntryView(id graph.NodeID) adjlist.EntryView[W] {
+	if v.g.bdata != nil {
+		return adjlist.EntryView[W]{}
+	}
 	return v.g.EntryViewAsOf(id, v.snap)
 }
 
 // InNeighbours returns the keys of the distinct nodes holding an edge into n at
 // this view's instant, excluding n itself, in [graph.Mapper.Walk] order. Keys
 // the Mapper can no longer resolve are skipped. See [Graph.InNeighbourIDsAsOf].
+//
+// On a graph with a storage backend it reads the store, in traversal order,
+// and is lossy: a storage failure yields the empty result (D564).
 func (v *ReadView[N, W]) InNeighbours(n N) []N {
+	if v.g.bdata != nil {
+		var out []N
+		if v.g.bread(v.snap, v.paged, func(ctx context.Context, r BackendReader[N]) (err error) {
+			out, err = bInNeighbours(ctx, r, n)
+			return err
+		}) != nil {
+			return nil
+		}
+		return out
+	}
 	m := v.g.adj.Mapper()
 	id, ok := m.Lookup(n)
 	if !ok {
@@ -662,8 +683,27 @@ func (v *ReadView[N, W]) InNeighbours(n N) []N {
 }
 
 // HasInNeighbour reports whether any node held an edge into n at this view's
-// instant, n itself excluded. See [Graph.HasInNeighbourAsOf].
+// instant, n itself excluded. See [Graph.HasInNeighbourAsOf]. On a graph with
+// a storage backend it reads the store and is lossy (D564).
 func (v *ReadView[N, W]) HasInNeighbour(n N) bool {
+	if v.g.bdata != nil {
+		has := false
+		_ = v.g.bread(v.snap, v.paged, func(ctx context.Context, r BackendReader[N]) error {
+			id, ok, err := r.NodeIDOf(ctx, n)
+			if err != nil || !ok {
+				return err
+			}
+			rels, err := r.RelsTo(ctx, id)
+			for _, rel := range rels {
+				if rel.Source != id {
+					has = true
+					break
+				}
+			}
+			return err
+		}) // lossy by contract: a failed read reports false
+		return has
+	}
 	id, ok := v.g.adj.Mapper().Lookup(n)
 	if !ok {
 		return false
@@ -672,8 +712,23 @@ func (v *ReadView[N, W]) HasInNeighbour(n N) bool {
 }
 
 // OutDegree returns how many outgoing edge slots n had at this view's instant,
-// counting parallel edges and self-loops, or zero when n is unknown.
+// counting parallel edges and self-loops, or zero when n is unknown. On a
+// graph with a storage backend it counts n's outgoing relationships in the
+// store and is lossy (D564).
 func (v *ReadView[N, W]) OutDegree(n N) int {
+	if v.g.bdata != nil {
+		deg := 0
+		_ = v.g.bread(v.snap, v.paged, func(ctx context.Context, r BackendReader[N]) error {
+			id, ok, err := r.NodeIDOf(ctx, n)
+			if err != nil || !ok {
+				return err
+			}
+			rels, err := r.RelsFrom(ctx, id)
+			deg = len(rels)
+			return err
+		}) // lossy by contract
+		return deg
+	}
 	id, ok := v.g.adj.Mapper().Lookup(n)
 	if !ok {
 		return 0
@@ -681,34 +736,109 @@ func (v *ReadView[N, W]) OutDegree(n N) int {
 	return len(v.g.EntryViewAsOf(id, v.snap).Neighbours)
 }
 
-// HasEdge reports whether a directed edge existed at this view's instant.
-func (v *ReadView[N, W]) HasEdge(src, dst N) bool { return v.g.HasEdgeAsOf(src, dst, v.snap) }
+// HasEdge reports whether a directed edge existed at this view's instant. On a
+// graph with a storage backend it reads the store and is lossy (D564).
+func (v *ReadView[N, W]) HasEdge(src, dst N) bool {
+	if v.g.bdata != nil {
+		_, ok := v.bFirstRel(func(ctx context.Context, r BackendReader[N]) ([]BackendRel, error) {
+			return bwPairRelsR(ctx, r, src, dst)
+		})
+		return ok
+	}
+	return v.g.HasEdgeAsOf(src, dst, v.snap)
+}
 
 // HasEdgeByID is [ReadView.HasEdge] keyed by NodeIDs.
 func (v *ReadView[N, W]) HasEdgeByID(srcID, dstID graph.NodeID) bool {
+	if v.g.bdata != nil {
+		_, ok := v.bFirstRel(func(ctx context.Context, r BackendReader[N]) ([]BackendRel, error) {
+			return r.RelsBetween(ctx, srcID, dstID)
+		})
+		return ok
+	}
 	return v.g.HasEdgeByIDAsOf(srcID, dstID, v.snap)
 }
 
+// bFirstRel returns the first relationship rels reads through the view's
+// backend reader; ok is false when there is none or the read failed (lossy,
+// D564).
+func (v *ReadView[N, W]) bFirstRel(rels func(context.Context, BackendReader[N]) ([]BackendRel, error)) (BackendRel, bool) {
+	var first BackendRel
+	found := false
+	_ = v.g.bread(v.snap, v.paged, func(ctx context.Context, r BackendReader[N]) error {
+		rs, err := rels(ctx, r)
+		if err == nil && len(rs) > 0 {
+			first, found = rs[0], true
+		}
+		return err
+	}) // lossy by contract
+	return first, found
+}
+
 // EdgeWeight returns the first matching edge's weight at this view's instant.
+//
+// On a graph with a storage backend it returns the zero weight and false: the
+// backend reader does not carry weights ([ErrBackendUnsupported] class, D567);
+// read weights through [Graph.View] instead.
 func (v *ReadView[N, W]) EdgeWeight(src, dst N) (W, bool) {
+	if v.g.bdata != nil {
+		var zero W
+		return zero, false
+	}
 	return v.g.EdgeWeightAsOf(src, dst, v.snap)
 }
 
 // FirstEdgeHandle returns the first matching slot's stable handle at this
 // view's instant.
+//
+// On a graph with a storage backend the handle is the first relationship id
+// from src to dst in the store (lossy, D564).
 func (v *ReadView[N, W]) FirstEdgeHandle(src, dst N) (uint64, bool) {
+	if v.g.bdata != nil {
+		rel, ok := v.bFirstRel(func(ctx context.Context, r BackendReader[N]) ([]BackendRel, error) {
+			return bwPairRelsR(ctx, r, src, dst)
+		})
+		return rel.Handle, ok
+	}
 	return v.g.FirstEdgeHandleAsOf(src, dst, v.snap)
 }
 
 // OutDegreeBoundedByID counts id's live out-edges at this view's instant,
 // capped at limit.
+//
+// On a graph with a storage backend it counts id's outgoing relationships in
+// the store, capped at limit; ok is false when id does not exist or the read
+// failed (lossy, D564).
 func (v *ReadView[N, W]) OutDegreeBoundedByID(id graph.NodeID, limit int) (int, bool) {
+	if v.g.bdata != nil {
+		n, ok := 0, false
+		_ = v.g.bread(v.snap, v.paged, func(ctx context.Context, r BackendReader[N]) error {
+			exists, err := r.NodeExists(ctx, id)
+			if err != nil || !exists {
+				return err
+			}
+			rels, err := r.RelsFrom(ctx, id)
+			if err != nil {
+				return err
+			}
+			n, ok = min(len(rels), max(limit, 0)), true
+			return nil
+		}) // lossy by contract
+		return n, ok
+	}
 	return v.g.OutDegreeBoundedByIDAsOf(id, limit, v.snap)
 }
 
 // OutDegreeByTypeBoundedByID counts id's live typed out-edges at this view's
 // instant, capped at limit.
+//
+// On a graph with a storage backend it returns 0 and false: relType is an id
+// of the in-memory engine's label registry, which the store does not use
+// ([ErrBackendUnsupported] class, D567).
 func (v *ReadView[N, W]) OutDegreeByTypeBoundedByID(id graph.NodeID, relType LabelID, limit int) (int, bool) {
+	if v.g.bdata != nil {
+		return 0, false
+	}
 	return v.g.OutDegreeByTypeBoundedByIDAsOf(id, relType, limit, v.snap)
 }
 
@@ -717,6 +847,9 @@ func (v *ReadView[N, W]) OutDegreeByTypeBoundedByID(id graph.NodeID, relType Lab
 func (v *ReadView[N, W]) OutDegreeMatchingBoundedByID(
 	id graph.NodeID, relType LabelID, typed bool, limit int, farOK func(graph.NodeID) bool,
 ) (int, bool) {
+	if v.g.bdata != nil {
+		return 0, false // relType is an in-memory registry id (D567), as OutDegreeByTypeBoundedByID
+	}
 	return v.g.OutDegreeMatchingBoundedByIDAsOf(id, relType, typed, limit, farOK, v.snap)
 }
 
@@ -753,16 +886,38 @@ func (v *ReadView[N, W]) AdjList() *adjlist.AdjList[N, W] { return v.g.AdjList()
 // (rmp #2290): a node created after this view started reads as absent, and one
 // deleted after it reads as present — the tombstone bitmap alone can express
 // neither.
+//
+// On a graph with a storage backend it reads the store; a failed read reports
+// the node as tombstoned (lossy, D564).
 func (v *ReadView[N, W]) IsTombstoned(id graph.NodeID) bool {
-	return !v.g.NodeExistsAsOf(id, v.snap)
+	return !v.Exists(id)
 }
 
 // Exists is [ReadView.IsTombstoned] the way round the question is usually
 // asked.
-func (v *ReadView[N, W]) Exists(id graph.NodeID) bool { return v.g.NodeExistsAsOf(id, v.snap) }
+func (v *ReadView[N, W]) Exists(id graph.NodeID) bool {
+	if v.g.bdata != nil {
+		return v.bExists(id)
+	}
+	return v.g.NodeExistsAsOf(id, v.snap)
+}
 
-// LiveNodeFilter returns the liveness predicate at this view's instant.
+// bExists is the lossy existence read of node id through the backend.
+func (v *ReadView[N, W]) bExists(id graph.NodeID) bool {
+	exists := false
+	_ = v.g.bread(v.snap, v.paged, func(ctx context.Context, r BackendReader[N]) (err error) {
+		exists, err = r.NodeExists(ctx, id)
+		return err
+	}) // lossy by contract
+	return exists
+}
+
+// LiveNodeFilter returns the liveness predicate at this view's instant. On a
+// graph with a storage backend the predicate reads the store (lossy, D564).
 func (v *ReadView[N, W]) LiveNodeFilter() func(graph.NodeID) bool {
+	if v.g.bdata != nil {
+		return v.bExists
+	}
 	if v.snap == nil {
 		return v.g.LiveNodeFilterStored()
 	}
@@ -791,7 +946,13 @@ func (v *ReadView[N, W]) LiveOrder() uint64 { return v.g.LiveOrderStored() }
 // Without this the O(1) count pushdown answers `MATCH (n) RETURN count(*)` from
 // the present while every other clause of the same query answers from the
 // snapshot.
+//
+// On a graph with a storage backend it returns 0 and false: the caller counts
+// by scanning.
 func (v *ReadView[N, W]) LiveNodeCountExact() (uint64, bool) {
+	if v.g.bdata != nil {
+		return 0, false
+	}
 	if !v.g.LiveCountExactAsOf(v.snap) {
 		return 0, false
 	}

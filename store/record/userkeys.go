@@ -992,11 +992,20 @@ func (s *UserKeyStore) Delete(ctx context.Context, w *UserKeyWrite, id uint64) (
 	if err != nil {
 		return false, err
 	}
-	if eid != id || h.Has(FlagDeleted) {
+	if eid != id {
 		return false, nil
 	}
+	// The claim is ruled on before the delete flag is read: a delete stamp
+	// of another transaction still in flight, or committed after this
+	// snapshot, is a write-write conflict, never "already deleted". Treating it
+	// as deleted let this transaction delete the node while its key survived
+	// the peer's rollback, so purge released the id with its KEY_BY_ID entry
+	// still present (example 37 L15, task 3488).
 	if err := w.Claims.Check(mvcc.StoreNodeExistence, h.Stamp); err != nil {
 		return false, err
+	}
+	if h.Has(FlagDeleted) {
+		return false, nil
 	}
 	var img [userKeyImageBytes]byte
 	binary.LittleEndian.PutUint64(img[:], id)

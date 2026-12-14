@@ -37,7 +37,7 @@ v
 "s1"
 (1 row)
 step s2r: CREATE (n:K {k:'u', v:'s2'}) RETURN n.v AS v
-ERROR: exec: constraint violation: UNIQUE constraint on (K).k: value "u" already exists
+ERROR: serialization conflict
 step s1c: COMMIT
 final final: MATCH (n:K) RETURN n.k AS k, n.v AS v ORDER BY k, v
 k  |v   
@@ -52,7 +52,7 @@ deleted
 1      
 (1 row)
 step s2r: CREATE (n:K {k:'u', v:'s2'}) RETURN n.v AS v
-ERROR: exec: constraint violation: UNIQUE constraint on (K).k: value "u" already exists
+ERROR: serialization conflict
 step s1r: CREATE (n:K {k:'u', v:'s1'}) RETURN n.v AS v
 v   
 ----

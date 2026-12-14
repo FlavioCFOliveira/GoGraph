@@ -97,7 +97,7 @@ seek|scan
 0   |0   
 (1 row)
 step s2u: CREATE (k:K {k:'r1'}) RETURN k.k AS k
-ERROR: exec: constraint violation: UNIQUE constraint on (K).k: value "r1" already exists
+ERROR: serialization conflict
 step s1rb: ROLLBACK
 step s1dr: <vacuum drain>
 final fcount: MATCH (n:L) WITH count(n) AS seek OPTIONAL MATCH (m) WHERE 'L' IN labels(m) RETURN seek, count(m) AS scan
@@ -173,7 +173,7 @@ c
 100
 (1 row)
 step s2u: CREATE (k:K {k:'r1'}) RETURN k.k AS k
-ERROR: exec: constraint violation: UNIQUE constraint on (K).k: value "r1" already exists
+ERROR: serialization conflict
 step s1rb: ROLLBACK
 step s1dr: <vacuum drain>
 final fcount: MATCH (n:L) WITH count(n) AS seek OPTIONAL MATCH (m) WHERE 'L' IN labels(m) RETURN seek, count(m) AS scan

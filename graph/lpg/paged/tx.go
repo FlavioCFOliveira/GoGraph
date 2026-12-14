@@ -260,6 +260,7 @@ func (t *Tx[N, W]) ensureWriter(ctx context.Context) error {
 	if err != nil {
 		// Nothing was stamped: give the stream back as an empty abort.
 		aerr := g.c.Status.Abort(txid, g.c.Clock.ReadTS())
+		g.c.Clock.Tick() // later readers do not pin the entry (mvcc.Clock.Tick)
 		t.leaveWaits(txid)
 		return errors.Join(fmt.Errorf("paged: begin undo stream: %w", err), aerr)
 	}
@@ -357,6 +358,9 @@ func (t *Tx[N, W]) CommitTS(ctx context.Context) (uint64, error) {
 		g.c.Counts.Abandon(&t.deltas)
 		t.prepared = false
 		return 0, g.failStop(fmt.Errorf("commit record not durable: %w", err))
+	}
+	if h := g.c.commitHooks; h != nil && h.AfterDurable != nil {
+		h.AfterDurable(txid, ts) // test seam (D591); nil in production
 	}
 	if err := g.c.Status.Commit(txid, ts); err != nil {
 		return 0, g.failStop(fmt.Errorf("publish commit: %w", err))

@@ -8,8 +8,8 @@ starting permutation: s1x s1c s2x s2c
 step s1x: lpg: RemoveNodeLabel(n, Flag)
 step s1c: lpg: Session.EndVersionedTx
 step s2x: lpg: RemoveNodeLabel(n, Flag)
-step s2c: lpg: Session.EndVersionedTx
 ERROR: serialization conflict
+step s2c: lpg: Session.EndVersionedTx
 final final: MATCH (n:Item {name:'n'}) RETURN n:Flag AS flagged
 flagged
 -------
@@ -19,9 +19,9 @@ false
 starting permutation: s1x s2x s1c s2c
 step s1x: lpg: RemoveNodeLabel(n, Flag)
 step s2x: lpg: RemoveNodeLabel(n, Flag)
+ERROR: serialization conflict
 step s1c: lpg: Session.EndVersionedTx
 step s2c: lpg: Session.EndVersionedTx
-ERROR: serialization conflict
 final final: MATCH (n:Item {name:'n'}) RETURN n:Flag AS flagged
 flagged
 -------
@@ -31,8 +31,8 @@ false
 starting permutation: s1x s2x s2c s1c
 step s1x: lpg: RemoveNodeLabel(n, Flag)
 step s2x: lpg: RemoveNodeLabel(n, Flag)
-step s2c: lpg: Session.EndVersionedTx
 ERROR: serialization conflict
+step s2c: lpg: Session.EndVersionedTx
 step s1c: lpg: Session.EndVersionedTx
 final final: MATCH (n:Item {name:'n'}) RETURN n:Flag AS flagged
 flagged
@@ -43,8 +43,8 @@ false
 starting permutation: s2x s1x s1c s2c
 step s2x: lpg: RemoveNodeLabel(n, Flag)
 step s1x: lpg: RemoveNodeLabel(n, Flag)
-step s1c: lpg: Session.EndVersionedTx
 ERROR: serialization conflict
+step s1c: lpg: Session.EndVersionedTx
 step s2c: lpg: Session.EndVersionedTx
 final final: MATCH (n:Item {name:'n'}) RETURN n:Flag AS flagged
 flagged
@@ -55,9 +55,9 @@ false
 starting permutation: s2x s1x s2c s1c
 step s2x: lpg: RemoveNodeLabel(n, Flag)
 step s1x: lpg: RemoveNodeLabel(n, Flag)
+ERROR: serialization conflict
 step s2c: lpg: Session.EndVersionedTx
 step s1c: lpg: Session.EndVersionedTx
-ERROR: serialization conflict
 final final: MATCH (n:Item {name:'n'}) RETURN n:Flag AS flagged
 flagged
 -------
@@ -68,8 +68,8 @@ starting permutation: s2x s2c s1x s1c
 step s2x: lpg: RemoveNodeLabel(n, Flag)
 step s2c: lpg: Session.EndVersionedTx
 step s1x: lpg: RemoveNodeLabel(n, Flag)
-step s1c: lpg: Session.EndVersionedTx
 ERROR: serialization conflict
+step s1c: lpg: Session.EndVersionedTx
 final final: MATCH (n:Item {name:'n'}) RETURN n:Flag AS flagged
 flagged
 -------

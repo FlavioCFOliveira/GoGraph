@@ -258,10 +258,13 @@ func (tx WriteTx) CreatedNodes(dst []graph.NodeID) []graph.NodeID {
 // transaction to name and every write is committed as it is made.
 //
 // On a graph with a storage backend it is true while the storage transaction
-// is open and opened without error.
+// is open: opened without error and not yet ended. A transaction doomed by a
+// void primitive's failure ([WriteTx.Err]) is still open — it holds its
+// stream and snapshot until [Graph.EndVersionedTx] rolls it back — so it stays
+// valid: a caller that ends only valid transactions must still end it.
 func (tx WriteTx) Valid() bool {
 	if tx.b != nil {
-		return tx.b.tx != nil && tx.b.err == nil && !tx.b.ended
+		return tx.b.tx != nil && !tx.b.ended
 	}
 	return tx.w != nil
 }
@@ -460,8 +463,11 @@ func (tx WriteTx) SetCommitApplier(a CommitApplier) {
 //
 // On a graph with a storage backend it returns the failure that opened or
 // ended the storage transaction — a failed begin, or a failed commit reported
-// after [Graph.EndVersionedTx] — and nil otherwise; a write's own failure is
-// returned by that write.
+// after [Graph.EndVersionedTx] — or the failure of a write through a void
+// [WriteView] primitive (RemoveEdge, RemoveEdgeByHandle, RemoveAllEdgesFrom),
+// which dooms the transaction: its end rolls it back and returns that failure.
+// It is nil otherwise; the failure of a write that returns an error is
+// returned by that write and does not doom the transaction.
 func (tx WriteTx) Err() error {
 	if tx.b != nil {
 		return tx.b.err

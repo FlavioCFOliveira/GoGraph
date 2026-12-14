@@ -42,10 +42,13 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/commithold"
 	"github.com/FlavioCFOliveira/GoGraph/internal/isolationtest"
 )
 
@@ -84,6 +87,11 @@ type world struct {
 	// sessions are the lpg-driver session states of the spec, reset for every
 	// permutation so no transaction or snapshot survives into the next one.
 	sessions []*lpgSession
+	// hold is the commit the next commit-path hook holds after its WAL fsync
+	// (catalogue_dnv.go, D591); nil when none is armed.
+	hold atomic.Pointer[heldCommit]
+	// heldTx is the commit a holdCommit step holds, until it is released.
+	heldTx *heldCommit
 	// perKeySnapshot is the negative-control seam: when set, every lpg-driver
 	// read takes a FRESH snapshot instead of reading at its transaction's
 	// snapshot, which is the defect class "each key is read at its own instant".
@@ -91,10 +99,19 @@ type world struct {
 	perKeySnapshot bool
 }
 
+// paged returns the paged store behind the permutation's graph.
+func (w *world) paged() (*paged.Graph[string, float64], error) {
+	pg, ok := w.g.Backend().(*paged.Graph[string, float64])
+	if !ok {
+		return nil, errors.New("the graph has no paged backend")
+	}
+	return pg, nil
+}
+
 // engine is the isolationtest.EngineFactory: a new graph and a Cypher engine
 // over it, and every lpg-driver session state reset.
 func (w *world) engine() (*isolationtest.Engine, error) {
-	g, err := newGraph()
+	g, err := newGraphWith(&commithold.Hooks{AfterDurable: w.afterDurable})
 	if err != nil {
 		return nil, err
 	}
@@ -549,12 +566,12 @@ func catalogue() []scenario {
 		{ID: "RO02", Driver: driverLPG, build: ro02LPG},
 		{ID: "RO03", Driver: driverCypher, build: ro03, check: fastPathEqualsScan},
 		{ID: "SE01", Driver: driverCypher, build: se01},
-		{ID: "SE02", Driver: driverCypher, build: se02Cypher, check: parkedIn("s1wait", se02Held)},
-		{ID: "SE02", Driver: driverLPG, build: se02LPG, check: parkedIn("s1wait", "s0w s0a s1w s1lag0 s1lag s1fr s1aw s1wait s0p s1rel s1seen")},
+		{ID: "SE02", Driver: driverCypher, build: dnvSpec("se02-straggler-holds-frontier", dnvSE02Doc, false), check: durableNotVisible},
+		{ID: "SE02", Driver: driverLPG, build: dnvSpec("se02-straggler-holds-frontier-lpg", dnvSE02Doc, true), check: durableNotVisible},
 		{ID: "SE03", Driver: driverCypher, build: se03},
-		{ID: "SE03", Driver: driverCypher, build: se03Fsync},
-		{ID: "SE04", Driver: driverCypher, build: se04Cypher, check: parkedIn("s1wait", "s0w s0a s1w s1sl s1aw s1wait s0p s1rel")},
-		{ID: "SE04", Driver: driverLPG, build: se04LPG, check: parkedIn("s1wait", "s0w s0a s1w s1c s1sl s1aw s1wait s0p s1rel")},
+		{ID: "SE03", Driver: driverCypher, build: dnvSpec("se03-abandoned-fsync-does-not-stall-frontier", dnvSE03Doc, false), check: durableNotVisible},
+		{ID: "SE04", Driver: driverCypher, build: dnvSpec("se04-self-conflict-through-frontier", dnvSE04Doc, false), check: durableNotVisible},
+		{ID: "SE04", Driver: driverLPG, build: dnvSpec("se04-self-conflict-through-frontier-lpg", dnvSE04Doc, true), check: durableNotVisible},
 		{ID: "RI01", Driver: driverCypher, build: ri01Cypher, check: noDanglingEdge},
 		{ID: "RI01", Driver: driverLPG, build: ri01LPG, check: noDanglingEdge},
 		{ID: "RI02", Driver: driverCypher, build: ri02IntoCypher, check: noDanglingEdge},
@@ -588,11 +605,11 @@ func catalogue() []scenario {
 		{ID: "GG06", Driver: driverLPG, build: gg06SameLPG, check: noDanglingEdge},
 		{ID: "GG06", Driver: driverCypher, build: gg06SelfLoop, check: noDanglingEdge},
 		{ID: "GG06", Driver: driverLPG, build: gg06SelfLoopLPG, check: noDanglingEdge},
-		{ID: "FP01", Driver: driverCypher, build: fp01Cypher},
-		{ID: "FP01", Driver: driverLPG, build: fp01LPG},
-		{ID: "FP02", Driver: driverLPG, build: fp02, check: fp02Released},
-		{ID: "FP03", Driver: driverCypher, build: fp03Cypher},
-		{ID: "FP03", Driver: driverLPG, build: fp03LPG},
+		{ID: "FP01", Driver: driverCypher, build: dnvSpec("fp01-later-commits-ack-behind-held-straggler", dnvFP01Doc, false), check: durableNotVisible},
+		{ID: "FP01", Driver: driverLPG, build: dnvSpec("fp01-later-commits-ack-behind-held-straggler-lpg", dnvFP01Doc, true), check: durableNotVisible},
+		{ID: "FP02", Driver: driverLPG, build: dnvSpec("fp02-straggler-abandons-lpg", dnvFP02Doc, true), check: durableNotVisible},
+		{ID: "FP03", Driver: driverCypher, build: dnvSpec("fp03-session-read-bounded-by-context", dnvFP03Doc, false), check: durableNotVisible},
+		{ID: "FP03", Driver: driverLPG, build: dnvSpec("fp03-session-wait-bounded-by-context-lpg", dnvFP03Doc, true), check: durableNotVisible},
 	}
 }
 

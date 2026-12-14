@@ -106,6 +106,14 @@ type BackendReader[N comparable] interface {
 	// RelsFrom returns the outgoing relationships of src, in a stable
 	// traversal order.
 	RelsFrom(ctx context.Context, src graph.NodeID) ([]BackendRel, error)
+	// RelsTo returns the incoming relationships of dst, in a stable
+	// traversal order.
+	RelsTo(ctx context.Context, dst graph.NodeID) ([]BackendRel, error)
+	// NodeExists reports whether node id exists.
+	NodeExists(ctx context.Context, id graph.NodeID) (bool, error)
+	// NodeKeyOf returns the user key of node id; ok is false when it has
+	// none.
+	NodeKeyOf(ctx context.Context, id graph.NodeID) (N, bool, error)
 	// RelPropertiesOf returns the properties of relationship rel, nil when
 	// none.
 	RelPropertiesOf(ctx context.Context, rel uint64) (map[string]PropertyValue, error)
@@ -412,6 +420,47 @@ func (g *Graph[N, W]) bread(s *Snapshot, pv any, fn func(ctx context.Context, r 
 		bs = NewBackendSnapshot(s.startTS, s.txID, st)
 	}
 	return g.bdata.ReadData(ctx, bs, func(r BackendReader[N]) error { return fn(ctx, r) })
+}
+
+// ── topology reads of a ReadView (task 3488) ────────────────────────────────
+
+// bInNeighbours returns the keys of the distinct nodes other than n holding a
+// relationship into n, in traversal order.
+func bInNeighbours[N comparable](ctx context.Context, r BackendReader[N], n N) ([]N, error) {
+	id, ok, err := r.NodeIDOf(ctx, n)
+	if err != nil || !ok {
+		return nil, err
+	}
+	rels, err := r.RelsTo(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	var out []N
+	seen := map[graph.NodeID]bool{id: true}
+	for _, rel := range rels {
+		if seen[rel.Source] {
+			continue
+		}
+		seen[rel.Source] = true
+		k, ok, err := r.NodeKeyOf(ctx, rel.Source)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			out = append(out, k)
+		}
+	}
+	return out, nil
+}
+
+// bwPairRelsR is [bwPairRels] for a reader: the relationships from the node
+// keyed src to the node keyed dst.
+func bwPairRelsR[N comparable](ctx context.Context, r BackendReader[N], src, dst N) ([]BackendRel, error) {
+	s, d, ok, err := bPair[N](ctx, r, src, dst)
+	if err != nil || !ok {
+		return nil, err
+	}
+	return r.RelsBetween(ctx, s, d)
 }
 
 // bLabels is the lossy label read of the node keyed n.
@@ -884,6 +933,20 @@ type backendWriteTx struct {
 	ended   bool
 }
 
+// doom records err, the failure of a write made through a [WriteView]
+// primitive that reports a bool and so cannot return it (RemoveEdge,
+// RemoveEdgeByHandle, RemoveAllEdgesFrom): the transaction is doomed — every
+// later write through it and its end are refused with err, the end rolls it
+// back, and [WriteTx.Err] reports err. Otherwise a write-write conflict such a
+// primitive hit would be dropped and the transaction would commit without it,
+// unreported (rmp #2354; task 3488). A nil b (a direct write, its own
+// transaction) or a nil err records nothing; the first failure is kept.
+func (b *backendWriteTx) doom(err error) {
+	if b != nil && err != nil && b.err == nil && !b.ended {
+		b.err = err
+	}
+}
+
 // writer returns the BackendTx of b, or nil when b has none.
 func writerOf[N comparable, W any](b *backendWriteTx) BackendTx[N, W] {
 	if b == nil || b.tx == nil {
@@ -924,8 +987,8 @@ func (g *Graph[N, W]) bBegin(ctx context.Context) *backendWriteTx {
 	return &backendWriteTx{tx: t}
 }
 
-// bEnd ends b: it commits unless b was abandoned or failErr is non-nil, and
-// rolls back otherwise. It returns the commit timestamp and the first error.
+// bEnd ends b: it commits unless b was abandoned or doomed ([backendWriteTx.doom])
+// or failErr is non-nil, and rolls back otherwise. It returns the commit timestamp and the first error.
 // A second end does nothing.
 func (b *backendWriteTx) bEnd(ctx context.Context, failErr error) (uint64, error) {
 	if b == nil || b.ended || b.tx == nil {
@@ -935,6 +998,9 @@ func (b *backendWriteTx) bEnd(ctx context.Context, failErr error) (uint64, error
 		return 0, nil
 	}
 	b.ended = true
+	if failErr == nil && b.err != nil {
+		failErr = b.err // doomed by a void primitive's failure (doom)
+	}
 	if failErr != nil || b.abandon {
 		if err := b.tx.Rollback(context.WithoutCancel(ctx)); err != nil {
 			b.err = err

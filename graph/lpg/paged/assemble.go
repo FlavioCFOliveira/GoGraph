@@ -12,6 +12,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/commithold"
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	"github.com/FlavioCFOliveira/GoGraph/store/btree"
@@ -52,6 +53,12 @@ var (
 // closeWaitPoll is the interval at which Close re-checks that every reader
 // and writer has left (§15.8 step 2).
 const closeWaitPoll = time.Millisecond
+
+// DefaultCloseQuiesceWait bounds Close's wait for registered readers and
+// writers when its ctx has no deadline: a transaction its owner never ends
+// must not block Close forever (task 3488). Close then reports
+// [ErrTransactionsRemain] and releases the store.
+const DefaultCloseQuiesceWait = 30 * time.Second
 
 // Components is one assembled paged store: every component of the paged
 // engine, built over the store's data files and WAL and recovered by
@@ -109,6 +116,9 @@ type Components struct {
 	Schema    *record.SchemaStore
 	UserKeys  *record.UserKeyStore
 	Stats     *record.StatsStore
+	// SynthKeys is the durable high-water of the synthetic node keys the
+	// Cypher engine mints (D585).
+	SynthKeys *record.SynthKeyCounter
 
 	Indexes     *index.Indexes
 	Constraints *index.Constraints
@@ -134,6 +144,10 @@ type Components struct {
 	// whose log held no frame (nothing to recover).
 	Recovery *recovery.PagedOutcome
 
+	// commitHooks is Options.CommitHooks (test seam, D591).
+	commitHooks *commithold.Hooks
+	// quiesceWait overrides DefaultCloseQuiesceWait; set only by tests.
+	quiesceWait time.Duration
 	// purgeActions is the record purger chain (index → user keys → dense →
 	// slots → schema), kept between two assembly steps.
 	purgeActions undo.RecordPurger
@@ -206,7 +220,7 @@ func Assemble(ctx context.Context, dir string, opts *Options) (*Components, erro
 	if err != nil {
 		return nil, err
 	}
-	c := &Components{Dir: dir, WALPath: filepath.Join(dir, WALFileName)}
+	c := &Components{Dir: dir, WALPath: filepath.Join(dir, WALFileName), commitHooks: o.CommitHooks}
 	if err := c.assemble(ctx, &o); err != nil {
 		return nil, errors.Join(err, c.release())
 	}
@@ -515,6 +529,11 @@ func (c *Components) assembleRecords(ctx context.Context, o *Options) error {
 		Pager: c.Pager, Frames: c.Frames, Arena: c.Arena, Logger: c.Logger, WAL: c.WAL,
 	}); err != nil {
 		return fmt.Errorf("paged: schema store: %w", err)
+	}
+	if c.SynthKeys, err = record.NewSynthKeyCounter(ctx, record.SynthKeyCounterConfig{
+		Pager: c.Pager, Frames: c.Frames, Arena: c.Arena, Logger: c.Logger, WAL: c.WAL,
+	}); err != nil {
+		return fmt.Errorf("paged: synthetic-key counter: %w", err)
 	}
 	return c.assembleIndexes(ctx)
 }
@@ -1039,7 +1058,8 @@ func openSystemTree(ctx context.Context, dir *btree.Directory, id uint32) (*btre
 func (c *Components) Closing() bool { return c.closing.Load() }
 
 // Close shuts the store down in the order of format §15.8: refuse new work;
-// wait, bounded by ctx, until no reader or writer remains registered; stop the
+// wait, bounded by ctx — or by [DefaultCloseQuiesceWait] when ctx has no
+// deadline — until no reader or writer remains registered; stop the
 // metrics publisher, the prefetcher, purge and the rollback pool (pending
 // rollbacks stay ABORTING for the next open); return the id allocators'
 // unused extents; stop the page reclaimer; run the final checkpoint; then
@@ -1058,7 +1078,17 @@ func (c *Components) Close(ctx context.Context) error {
 func (c *Components) doClose(ctx context.Context) error {
 	c.closing.Store(true)
 	var errs []error
-	if err := c.awaitQuiescent(ctx); err != nil {
+	qctx := ctx
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		wait := DefaultCloseQuiesceWait
+		if c.quiesceWait > 0 {
+			wait = c.quiesceWait
+		}
+		qctx, cancel = context.WithTimeout(ctx, wait)
+		defer cancel()
+	}
+	if err := c.awaitQuiescent(qctx); err != nil {
 		errs = append(errs, err)
 	}
 	if c.started.Load() {

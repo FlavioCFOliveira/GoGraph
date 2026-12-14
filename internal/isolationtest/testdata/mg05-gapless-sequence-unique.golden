@@ -77,7 +77,7 @@ m
 1
 (1 row)
 step s2w: MATCH (i:Inv {y:2026}) WITH max(i.n) AS m CREATE (j:Inv {y:2026, n:m + 1}) RETURN j.n AS n
-ERROR: exec: constraint violation: UNIQUE constraint on (Inv).n: value 2 already exists
+ERROR: serialization conflict
 step s1c: COMMIT
 step s2c: COMMIT
 ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
@@ -105,7 +105,7 @@ m
 1
 (1 row)
 step s2w: MATCH (i:Inv {y:2026}) WITH max(i.n) AS m CREATE (j:Inv {y:2026, n:m + 1}) RETURN j.n AS n
-ERROR: exec: constraint violation: UNIQUE constraint on (Inv).n: value 2 already exists
+ERROR: serialization conflict
 step s2c: COMMIT
 ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
 step s1c: COMMIT
@@ -161,7 +161,7 @@ n
 2
 (1 row)
 step s2w: MATCH (i:Inv {y:2026}) WITH max(i.n) AS m CREATE (j:Inv {y:2026, n:m + 1}) RETURN j.n AS n
-ERROR: exec: constraint violation: UNIQUE constraint on (Inv).n: value 2 already exists
+ERROR: serialization conflict
 step s1c: COMMIT
 step s2c: COMMIT
 ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
@@ -189,7 +189,7 @@ n
 2
 (1 row)
 step s2w: MATCH (i:Inv {y:2026}) WITH max(i.n) AS m CREATE (j:Inv {y:2026, n:m + 1}) RETURN j.n AS n
-ERROR: exec: constraint violation: UNIQUE constraint on (Inv).n: value 2 already exists
+ERROR: serialization conflict
 step s2c: COMMIT
 ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
 step s1c: COMMIT
@@ -217,7 +217,7 @@ n
 2
 (1 row)
 step s1w: MATCH (i:Inv {y:2026}) WITH max(i.n) AS m CREATE (j:Inv {y:2026, n:m + 1}) RETURN j.n AS n
-ERROR: exec: constraint violation: UNIQUE constraint on (Inv).n: value 2 already exists
+ERROR: serialization conflict
 step s1c: COMMIT
 ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
 step s2c: COMMIT
@@ -245,7 +245,7 @@ n
 2
 (1 row)
 step s1w: MATCH (i:Inv {y:2026}) WITH max(i.n) AS m CREATE (j:Inv {y:2026, n:m + 1}) RETURN j.n AS n
-ERROR: exec: constraint violation: UNIQUE constraint on (Inv).n: value 2 already exists
+ERROR: serialization conflict
 step s2c: COMMIT
 step s1c: COMMIT
 ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
@@ -329,7 +329,7 @@ n
 2
 (1 row)
 step s2w: MATCH (i:Inv {y:2026}) WITH max(i.n) AS m CREATE (j:Inv {y:2026, n:m + 1}) RETURN j.n AS n
-ERROR: exec: constraint violation: UNIQUE constraint on (Inv).n: value 2 already exists
+ERROR: serialization conflict
 step s1c: COMMIT
 step s2c: COMMIT
 ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
@@ -357,7 +357,7 @@ n
 2
 (1 row)
 step s2w: MATCH (i:Inv {y:2026}) WITH max(i.n) AS m CREATE (j:Inv {y:2026, n:m + 1}) RETURN j.n AS n
-ERROR: exec: constraint violation: UNIQUE constraint on (Inv).n: value 2 already exists
+ERROR: serialization conflict
 step s2c: COMMIT
 ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
 step s1c: COMMIT
@@ -385,7 +385,7 @@ n
 2
 (1 row)
 step s1w: MATCH (i:Inv {y:2026}) WITH max(i.n) AS m CREATE (j:Inv {y:2026, n:m + 1}) RETURN j.n AS n
-ERROR: exec: constraint violation: UNIQUE constraint on (Inv).n: value 2 already exists
+ERROR: serialization conflict
 step s1c: COMMIT
 ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
 step s2c: COMMIT
@@ -413,7 +413,7 @@ n
 2
 (1 row)
 step s1w: MATCH (i:Inv {y:2026}) WITH max(i.n) AS m CREATE (j:Inv {y:2026, n:m + 1}) RETURN j.n AS n
-ERROR: exec: constraint violation: UNIQUE constraint on (Inv).n: value 2 already exists
+ERROR: serialization conflict
 step s2c: COMMIT
 step s1c: COMMIT
 ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
@@ -469,7 +469,7 @@ m
 1
 (1 row)
 step s1w: MATCH (i:Inv {y:2026}) WITH max(i.n) AS m CREATE (j:Inv {y:2026, n:m + 1}) RETURN j.n AS n
-ERROR: exec: constraint violation: UNIQUE constraint on (Inv).n: value 2 already exists
+ERROR: serialization conflict
 step s1c: COMMIT
 ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
 step s2c: COMMIT
@@ -497,7 +497,7 @@ m
 1
 (1 row)
 step s1w: MATCH (i:Inv {y:2026}) WITH max(i.n) AS m CREATE (j:Inv {y:2026, n:m + 1}) RETURN j.n AS n
-ERROR: exec: constraint violation: UNIQUE constraint on (Inv).n: value 2 already exists
+ERROR: serialization conflict
 step s2c: COMMIT
 step s1c: COMMIT
 ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback

@@ -186,15 +186,22 @@ func (e *sysEnv) logMetaSet(ctx context.Context, slot int, want, v uint64) error
 
 // logMetaSetOf is logMetaSet for the meta page of data file k.
 func (e *sysEnv) logMetaSetOf(ctx context.Context, k pagefile.FileKind, slot int, want, v uint64) error {
+	_, err := e.logMetaSetAt(ctx, k, slot, want, v)
+	return err
+}
+
+// logMetaSetAt is logMetaSetOf returning the record's LSN, for a caller that
+// must make the record durable before it acts on the new value.
+func (e *sysEnv) logMetaSetAt(ctx context.Context, k pagefile.FileKind, slot int, want, v uint64) (int64, error) {
 	var cr wal.Credits
 	if err := e.wal.AcquireCredits(ctx, &cr, sysRecordCredits); err != nil {
-		return err
+		return 0, err
 	}
 	defer e.wal.ReleaseCredits(&cr)
 	var ops wal.OpBuffer
 	me, change, err := e.setMetaOf(ctx, k, slot, want, v, &ops)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	var buf pagecache.LogBuffer
 	changes := [1]pagecache.PageChange{change}
@@ -203,9 +210,9 @@ func (e *sysEnv) logMetaSetOf(ctx context.Context, k pagefile.FileKind, slot int
 		Main:    wal.AppendSysMain(nil, wal.SysMetaSet, nil),
 		Changes: changes[:],
 	}
-	_, err = e.logger.LogWith(&cr, &buf, &rec)
+	lsn, err := e.logger.LogWith(&cr, &buf, &rec)
 	me.done(err)
-	return err
+	return lsn, err
 }
 
 // sysNextID returns the first id to allocate from a token or schema

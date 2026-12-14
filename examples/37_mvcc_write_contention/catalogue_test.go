@@ -19,6 +19,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -86,15 +87,30 @@ func TestCatalogue(t *testing.T) {
 	}
 }
 
-// TestCatalogueNeverBlocks asserts the F7 property over the whole catalogue from
-// the golden transcripts themselves, and that every catalogue golden belongs to a
-// scenario — a golden whose spec was renamed or removed would otherwise sit there
-// asserting nothing.
+// TestCatalogueNeverBlocks asserts, from the golden transcripts themselves,
+// the blocking contract of D590 (F7 refined), and that every catalogue golden
+// belongs to a scenario — a golden whose spec was renamed or removed would
+// otherwise sit there asserting nothing.
+//
+// DML never blocks. DDL may wait for older snapshots (the paged engine's
+// CREATE INDEX and CREATE CONSTRAINT wait until every snapshot older than the
+// statement has ended), and only for them:
+//
+//  1. a waiting step is a DDL statement, and at least one other session held
+//     a transaction open when it started (it waits only for transactions older
+//     than itself);
+//  2. it completes only after the last of those transactions ended, and in
+//     the same permutation (the wait ends when they end);
+//  3. no step never completes (no deadlock). A permutation the runner reports
+//     invalid — its script hands a step to a session still waiting — is
+//     accepted only when that session waits on such a DDL step: the
+//     interleaving cannot happen, nothing is stuck.
 func TestCatalogueNeverBlocks(t *testing.T) {
 	t.Parallel()
 	want := map[string]bool{}
 	for _, sc := range catalogue() {
-		name := sc.specName()
+		spec := sc.build(&world{})
+		name := spec.Name
 		want[name+".golden"] = true
 		// #nosec G304 -- a fixed fixture directory and a spec name from the catalogue.
 		b, err := os.ReadFile(filepath.Join(goldenDir, name+".golden"))
@@ -102,8 +118,8 @@ func TestCatalogueNeverBlocks(t *testing.T) {
 			t.Errorf("scenario %s %s has no golden: %v", sc.ID, name, err)
 			continue
 		}
-		if n := blockedSteps(string(b)); n != 0 {
-			t.Errorf("golden %s records %d blocked steps", name, n)
+		for _, v := range ddlWaitViolations(spec, string(b)) {
+			t.Errorf("golden %s: %s", name, v)
 		}
 	}
 	entries, err := os.ReadDir(goldenDir)
@@ -115,6 +131,127 @@ func TestCatalogueNeverBlocks(t *testing.T) {
 			t.Errorf("%s/%s belongs to no catalogue scenario", goldenDir, e.Name())
 		}
 	}
+}
+
+// isDDL reports whether query is a schema statement.
+var isDDL = regexp.MustCompile(`(?i)^\s*(CREATE|DROP)\s+(INDEX|CONSTRAINT)\b`)
+
+// txEffect reports how step st changes its session's open-transaction state:
+// +1 opens one, -1 ends it, 0 neither.
+func txEffect(st isolationtest.Step) int {
+	switch st.Ctl {
+	case isolationtest.Begin, isolationtest.BeginRead:
+		return 1
+	case isolationtest.Commit, isolationtest.Rollback:
+		return -1
+	}
+	switch {
+	case strings.HasPrefix(st.Label, "lpg: Session.BeginVersionedTx"), strings.HasPrefix(st.Label, "lpg: Graph.BeginRead"):
+		return 1
+	case strings.HasPrefix(st.Label, "lpg: Session.EndVersionedTx"), strings.HasPrefix(st.Label, "lpg: Graph.EndRead"),
+		strings.HasPrefix(st.Label, "lpg: WriteTx.Abandon"):
+		return -1
+	}
+	return 0
+}
+
+// ddlWaitViolations checks golden, the transcript of spec, against the D590
+// contract (see TestCatalogueNeverBlocks) and returns every violation.
+func ddlWaitViolations(spec *isolationtest.Spec, golden string) []string {
+	owner := map[string]int{}
+	byName := map[string]isolationtest.Step{}
+	initialOpen := map[int]bool{}
+	for si, sess := range spec.Sessions {
+		for _, st := range sess.Setup {
+			if txEffect(st) > 0 {
+				initialOpen[si] = true
+			}
+		}
+		for _, st := range sess.Steps {
+			owner[st.Name], byName[st.Name] = si, st
+		}
+	}
+	var out []string
+	var (
+		perm    string
+		open    map[int]bool
+		waiting map[string]map[int]bool // waiting DDL step -> older open sessions not yet ended
+	)
+	reset := func(p string) {
+		perm, open, waiting = p, map[int]bool{}, map[string]map[int]bool{}
+		for si := range initialOpen {
+			open[si] = true
+		}
+	}
+	finish := func() {
+		for st := range waiting {
+			out = append(out, fmt.Sprintf("permutation %q: DDL step %s never completed", perm, st))
+		}
+	}
+	for _, line := range strings.Split(golden, "\n") {
+		if p, ok := strings.CutPrefix(line, "starting permutation: "); ok {
+			finish()
+			reset(p)
+			continue
+		}
+		rest, ok := strings.CutPrefix(line, "step ")
+		if !ok {
+			continue
+		}
+		name, body, _ := strings.Cut(rest, ": ")
+		switch {
+		case strings.Contains(body, "INVALID PERMUTATION"):
+			// The script hands a step to a session still waiting: the runner
+			// abandons the interleaving as impossible (as PostgreSQL's
+			// isolation tester does). Legitimate only when the wait is a DDL
+			// waiting for an older transaction; the permutation ends here.
+			_, blockedOn, _ := strings.Cut(body, "still blocked on ")
+			if _, ok := waiting[strings.TrimSpace(blockedOn)]; !ok {
+				out = append(out, fmt.Sprintf("permutation %q: step %s: %s", perm, name, body))
+			}
+			waiting = map[string]map[int]bool{}
+		case strings.Contains(body, "NEVER COMPLETED"):
+			out = append(out, fmt.Sprintf("permutation %q: step %s: %s", perm, name, body))
+		case body == "<... completed>":
+			if older := waiting[name]; len(older) != 0 {
+				out = append(out, fmt.Sprintf("permutation %q: DDL step %s completed while an older transaction was open", perm, name))
+			}
+			delete(waiting, name)
+		case strings.HasSuffix(body, "<waiting ...>"):
+			st := byName[name]
+			if !isDDL.MatchString(st.Query) {
+				out = append(out, fmt.Sprintf("permutation %q: non-DDL step %s blocked", perm, name))
+				continue
+			}
+			older := map[int]bool{}
+			for si := range open {
+				if si != owner[name] {
+					older[si] = true
+				}
+			}
+			if len(older) == 0 {
+				out = append(out, fmt.Sprintf("permutation %q: DDL step %s waited with no older transaction open", perm, name))
+			}
+			waiting[name] = older
+		default:
+			st, known := byName[name]
+			if !known {
+				continue
+			}
+			si := owner[name]
+			switch txEffect(st) {
+			case 1:
+				open[si] = true
+			case -1:
+				delete(open, si)
+				for _, older := range waiting {
+					delete(older, si)
+				}
+			}
+		}
+	}
+	finish()
+	return out
 }
 
 // TestCatalogueSpecNamesAreUnique guards the golden-file mapping: two scenarios
@@ -349,5 +486,31 @@ func TestReadSkewNegativeControl(t *testing.T) {
 	}
 	if healthy := run(false); len(healthy) != 0 {
 		t.Errorf("without the seam the read-skew row reported %d violations: %v", len(healthy), healthy)
+	}
+}
+
+// TestDDLWaitViolationsHasTeeth proves the D590 checker rejects each breach it
+// guards: a DML step that waits, a DDL that waits with no older transaction
+// open, a DDL that completes while the older transaction is still open, and a
+// wait that never completes.
+func TestDDLWaitViolationsHasTeeth(t *testing.T) {
+	t.Parallel()
+	spec := &isolationtest.Spec{Name: "teeth", Sessions: []*isolationtest.Session{
+		{Name: "s1", Setup: steps(begin("s1b")), Steps: steps(q("s1w", "MATCH (n) SET n.v = 1"), commit("s1c"))},
+		{Name: "s2", Steps: steps(q("s2ix", "CREATE INDEX i FOR (n:L) ON (n.s)"), q("s2w", "MATCH (n) SET n.v = 2"))},
+	}}
+	good := "starting permutation: s1w s2ix s1c s2w\nstep s1w: x\nstep s2ix: CREATE INDEX <waiting ...>\nstep s1c: COMMIT\nstep s2ix: <... completed>\nstep s2w: y\n"
+	if v := ddlWaitViolations(spec, good); len(v) != 0 {
+		t.Fatalf("a legitimate DDL wait was refused: %v", v)
+	}
+	for name, golden := range map[string]string{
+		"dml waits":       "starting permutation: p\nstep s2w: MATCH <waiting ...>\nstep s2w: <... completed>\n",
+		"no older open":   "starting permutation: p\nstep s1c: COMMIT\nstep s2ix: CREATE INDEX <waiting ...>\nstep s2ix: <... completed>\n",
+		"early complete":  "starting permutation: p\nstep s2ix: CREATE INDEX <waiting ...>\nstep s2ix: <... completed>\nstep s1c: COMMIT\n",
+		"never completes": "starting permutation: p\nstep s2ix: CREATE INDEX <waiting ...>\nstep s1c: COMMIT\n",
+	} {
+		if v := ddlWaitViolations(spec, golden); len(v) == 0 {
+			t.Errorf("%s: no violation reported", name)
+		}
 	}
 }

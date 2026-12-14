@@ -54,11 +54,16 @@ func TestChainWalkDuringRollbackIsNotCorruption(t *testing.T) {
 			pc := pg.Kernel().PropertyCursor()
 			defer pc.Close()
 			for !stop.Load() {
-				s := mvcc.Snapshot{StartTS: pg.Components().Clock.ReadTS()}
+				// A registered snapshot, as every engine reader takes one: purge
+				// frees the undo of a rolled-back writer once no registered
+				// reader can still walk into it.
+				snap := pg.BeginRead()
+				s := mvcc.Snapshot{StartTS: snap.StartTS()}
 				exists, err := pc.InitNode(ctx, s, id)
 				if err == nil && exists {
 					_, err = pc.Find(tok)
 				}
+				pg.EndRead(snap)
 				if err != nil {
 					firstErr.CompareAndSwap(nil, &err)
 					return

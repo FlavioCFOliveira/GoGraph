@@ -589,6 +589,9 @@ func (p *RollbackPool) end(ctx context.Context, j *rollbackJob) error {
 	if err := p.status.Abort(txid, p.clock.ReadTS()); err != nil {
 		return s.fail(fmt.Errorf("abort %#x after its END record: %w", txid, err))
 	}
+	// Readers that begin from here on start above freeTS and do not pin the
+	// entry (mvcc.Clock.Tick).
+	p.clock.Tick()
 	s.wakePurge()
 	p.completed.Add(1)
 	metrics.IncCounter("undo.rollback.completed", 1)

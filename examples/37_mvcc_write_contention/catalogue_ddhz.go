@@ -32,7 +32,9 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/procs"
+	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/internal/isolationtest"
 )
@@ -158,25 +160,89 @@ func (w *world) schema(name string) isolationtest.Step {
 	}}
 }
 
-// stats reports MVCCStats fields after draining the vacuum, so the reading is the
-// settled state at this point of the interleaving and not the vacuum's timing.
+// stats reports the paged store's undo and purge counters after a purge
+// drain (D592), so the reading is the settled state at this point of the
+// interleaving and not purge's timing:
+//
+//   - pending_purge: transactions that wrote undo and that purge has not
+//     purged yet (undo TXHDRs appended minus transactions purged), in-flight
+//     writers included;
+//   - undo_streams_held: undo streams held by a writer in flight;
+//   - active_snapshots: readers registered with the horizon;
+//   - purge_lag: the visible frontier minus the purge horizon reached
+//     (undo.Purger.PurgedThrough), 0 when purge is caught up.
 func (w *world) stats(name string) isolationtest.Step {
-	return isolationtest.Step{Name: name, Label: "<vacuum drain; MVCCStats>",
-		Probe: func(context.Context) ([]string, [][]string, error) {
-			w.g.ReclaimNow()
-			st := w.g.MVCCStats()
-			return []string{"versions", "active_snapshots", "index_removal_backlog", "in_flight_commits"},
-				[][]string{{strconv.FormatInt(st.Total, 10), strconv.Itoa(st.ActiveSnapshots),
-					strconv.FormatInt(st.IndexRemovalBacklog, 10), strconv.FormatUint(st.InFlightCommits, 10)}}, nil
+	return isolationtest.Step{Name: name, Label: "<purge drain; undo and purge counters>",
+		Probe: func(ctx context.Context) ([]string, [][]string, error) {
+			pg, err := w.paged()
+			if err != nil {
+				return nil, nil, err
+			}
+			c := pg.Components()
+			if err := drainPurge(ctx, c); err != nil {
+				return nil, nil, err
+			}
+			pending := purgeBacklog(c)
+			frontier, through := c.Clock.ReadTS(), c.Purger.PurgedThrough()
+			lag := uint64(0)
+			if frontier > through {
+				lag = frontier - through
+			}
+			return []string{"pending_purge", "undo_streams_held", "active_snapshots", "purge_lag"},
+				[][]string{{strconv.FormatUint(pending, 10), strconv.Itoa(c.Undo.Stats().StreamsHeld),
+					strconv.Itoa(c.Horizon.Active()), strconv.FormatUint(lag, 10)}}, nil
 		}}
 }
 
-// snapshots reports how many snapshots are registered with the horizon. No
-// drain: the registration count does not depend on the vacuum.
+// purgeBacklog returns the transactions that wrote undo and that purge has
+// not purged yet.
+func purgeBacklog(c *paged.Components) uint64 {
+	u, p := c.Undo.Stats(), c.Purger.Stats()
+	return u.Transactions - min(p.Transactions, u.Transactions)
+}
+
+// drainPurge wakes purge until a full pass changes nothing: the backlog and
+// the purge horizon read the same across two completed passes. Bounded by
+// ctx and 10 s.
+func drainPurge(ctx context.Context, c *paged.Components) error {
+	deadline := time.Now().Add(10 * time.Second)
+	type state struct{ pending, through, rollbacks uint64 }
+	read := func() state {
+		return state{purgeBacklog(c), c.Purger.PurgedThrough(), uint64(c.Rollback.Stats().Queued)}
+	}
+	last, stable := read(), 0
+	for stable < 2 || last.rollbacks != 0 {
+		passes := c.Purger.Stats().Passes
+		c.Purger.Notify()
+		for c.Purger.Stats().Passes == passes {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if time.Now().After(deadline) {
+				return errors.New("purge drain: no purge pass completed within 10 s")
+			}
+			time.Sleep(200 * time.Microsecond)
+		}
+		if cur := read(); cur == last {
+			stable++
+		} else {
+			last, stable = cur, 0
+		}
+	}
+	return nil
+}
+
+// snapshots reports how many readers are registered with the paged store's
+// horizon (mvcc.Horizon.Active). No drain: the registration count does not
+// depend on purge. The label keeps the in-memory engine's name of the count.
 func (w *world) snapshots(name string) isolationtest.Step {
 	return isolationtest.Step{Name: name, Label: "<MVCCStats.ActiveSnapshots>",
 		Probe: func(context.Context) ([]string, [][]string, error) {
-			return []string{"active_snapshots"}, [][]string{{strconv.Itoa(w.g.MVCCStats().ActiveSnapshots)}}, nil
+			pg, err := w.paged()
+			if err != nil {
+				return nil, nil, err
+			}
+			return []string{"active_snapshots"}, [][]string{{strconv.Itoa(pg.Components().Horizon.Active())}}, nil
 		}}
 }
 
@@ -304,7 +370,7 @@ func (s *lpgSession) removeNode(name, key string) isolationtest.Step {
 // exists reports whether node key exists at the session's instant, and its v.
 func (s *lpgSession) exists(name, key string) isolationtest.Step {
 	return isolationtest.Step{Name: name, Label: "lpg: exists " + key + ", " + key + ".v",
-		Probe: func(context.Context) ([]string, [][]string, error) {
+		Probe: func(ctx context.Context) ([]string, [][]string, error) {
 			g := s.w.g
 			var view *lpg.ReadView[string, float64]
 			var snap *lpg.Snapshot
@@ -318,8 +384,18 @@ func (s *lpgSession) exists(name, key string) isolationtest.Step {
 				defer g.EndRead(snap)
 				view = g.ReadAt(snap)
 			}
-			id, interned := g.AdjList().Mapper().Lookup(key)
-			alive := interned && !view.IsTombstoned(id)
+			// The node exists when its key resolves through the paged view the
+			// session reads at: its snapshot, or its transaction's own writes.
+			r, ok := view.Paged().(interface {
+				NodeIDOf(context.Context, string) (graph.NodeID, bool, error)
+			})
+			if !ok {
+				return nil, nil, errors.New("the session's view has no paged reader")
+			}
+			_, alive, err := r.NodeIDOf(ctx, key)
+			if err != nil {
+				return nil, nil, err
+			}
 			v := "null"
 			if alive {
 				pv, ok := view.GetNodeProperty(key, "v")
@@ -988,9 +1064,9 @@ func hz01Cypher(w *world) *isolationtest.Spec {
 	return &isolationtest.Spec{
 		Name: "hz01-long-reader-retains-versions",
 		Doc: "HZ01. s1 is a read-only transaction pinned at BEGIN; s2 commits ten SETs of x.v.\n" +
-			"Each MVCCStats reading drains the vacuum first, so it is the settled state at that\n" +
-			"point. The versions retained rise while s1 holds its snapshot, s1 still reads\n" +
-			"v = 0, and after s1 ends a drain reclaims them (F13).",
+			"Each counter reading drains purge first, so it is the settled state at that point.\n" +
+			"The purge backlog (pending_purge, live_undo_records, purge_lag) rises while s1\n" +
+			"holds its snapshot, s1 still reads v = 0, and after s1 ends a drain purges it (F13).",
 		Setup: steps(q("mk", "CREATE (:Item {name:'x', v:0})")),
 		Sessions: []*isolationtest.Session{
 			{Name: "s1", Steps: steps(beginRead("s1b"), q("s1r", read), q("s1r2", read), commit("s1c"))},
@@ -1006,8 +1082,8 @@ func hz01LPG(w *world) *isolationtest.Spec {
 	return &isolationtest.Spec{
 		Name: "hz01-long-reader-retains-versions-lpg",
 		Doc: "HZ01 through the lpg API: s1 pins Graph.BeginRead; s2 commits ten SETs of x.v; s1\n" +
-			"reads x.v before and after them and releases its snapshot. The drained version\n" +
-			"count rises while the snapshot is held and falls after it is released.",
+			"reads x.v before and after them and releases its snapshot. The drained purge\n" +
+			"backlog rises while the snapshot is held and falls after it is released.",
 		Setup: steps(w.lpgFixture(lpgNode{key: "x", labels: []string{"Item"}, props: map[string]int64{"v": 0}})),
 		Sessions: []*isolationtest.Session{
 			{Name: "s1", Steps: steps(s1.beginRead("s1b"), s1.read("s1r", "x.v"), s1.read("s1r2", "x.v"), s1.endRead("s1c"))},
@@ -1019,12 +1095,13 @@ func hz01LPG(w *world) *isolationtest.Spec {
 }
 
 // retainedThenReclaimed asserts HZ01's property per permutation: the drained
-// version count while the reader holds its snapshot (s2st1) is above the count
-// before (s2st0), and the count after it ends (s2st2) is below it.
+// purge backlog (pending_purge) while the reader holds its snapshot (s2st1) is
+// above the backlog before (s2st0), and the backlog after it ends (s2st2) is
+// below it.
 func retainedThenReclaimed() isolationtest.Observer {
 	seen := map[string]map[string]int{}
 	return func(o isolationtest.Observation) error {
-		if len(o.Rows) != 1 || len(o.Cols) == 0 || o.Cols[0] != "versions" {
+		if len(o.Rows) != 1 || len(o.Cols) == 0 || o.Cols[0] != "pending_purge" {
 			return nil
 		}
 		n, err := strconv.Atoi(o.Rows[0][0])
@@ -1040,11 +1117,11 @@ func retainedThenReclaimed() isolationtest.Observer {
 		switch o.Step {
 		case "s2st1":
 			if n <= m["s2st0"] {
-				return fmt.Errorf("versions %d while the reader is held, not above %d before it", n, m["s2st0"])
+				return fmt.Errorf("pending purge %d while the reader is held, not above %d before it", n, m["s2st0"])
 			}
 		case "s2st2":
 			if n >= m["s2st1"] {
-				return fmt.Errorf("versions %d after the reader ended, not below %d while it was held", n, m["s2st1"])
+				return fmt.Errorf("pending purge %d after the reader ended, not below %d while it was held", n, m["s2st1"])
 			}
 		}
 		return nil

@@ -6,6 +6,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/commithold"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
@@ -86,6 +87,9 @@ type Options struct {
 	// PageCacheBytes must hold at least the WAL buffer (WALBufferBytes), the
 	// one fixed reservation made at open.
 	MemoryBudgetBytes int64
+	// CommitHooks is a test seam (internal/commithold, D591): nil in
+	// production. Only this module can build one.
+	CommitHooks *commithold.Hooks
 	// Streams is the number of undo streams, 1..mvcc.MaxUndoStreams; zero
 	// selects [DefaultStreams]. Read by the commit-status table, the undo
 	// store and the id allocators.

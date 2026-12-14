@@ -825,8 +825,10 @@ Measured:
 - Red without the annex (an overlay that writes none): the commit-order, rollback and
   undone-creation store tests fail; the Cypher `id()` tests move 26–102 of 300 ids (restart test) and 89 of 200 (statement-undo
   test); the
-  multi-session DST oracle reports moved ids on seed 1; GG07 `ids_reused_across_processes`
-  fails in 6 of 20 runs. With the annex: all green, GG07 0 of 13 runs failing.
+  multi-session DST oracle reports moved ids on seed 1; GG07's cross-process id check
+  fails in 6 of 20 runs. With the annex: all green, GG07 0 of 13 runs failing. (That
+  check has since been replaced by `ids_unique_among_live`: node ids are unique among
+  live nodes only, D586.)
 
 ### Step 4 — reservations and high-water marks (#3021 B)
 

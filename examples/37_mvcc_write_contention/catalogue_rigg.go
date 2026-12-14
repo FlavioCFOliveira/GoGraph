@@ -25,29 +25,22 @@ package main
 // bulk delete, so an lpg arm would test a re-implementation in this file instead
 // of the engine.
 //
-// # The commit hold (FP01-FP03)
+// # The commit hold (FP01-FP03, SE02, SE03 fsync arm, SE04)
 //
-// lpg.Graph.AllocateCommitTS reserves a transaction's commit instant without
-// publishing it: it is the first half of the WAL commit path, which allocates
-// before its fsync and publishes after it. Called on an in-memory graph and
-// followed by a later step's EndVersionedTx, it holds a commit between timestamp
-// allocation and publication at a fixed point of the interleaving — the seam the
-// FP rows and SE02, SE04 and SE03's fsync arm need. The straggler is therefore
-// always an lpg transaction; the later commits and the reads that observe the
-// frontier run through either driver.
+// Those rows test durable-not-visible on the paged engine (D591); they live in
+// catalogue_dnv.go.
 
 import (
 	"context"
 	"errors"
 	"fmt"
 	"strconv"
-	"sync"
-	"time"
 
-	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/internal/isolationtest"
+	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
 
 // ---------------------------------------------------------------------------
@@ -62,7 +55,10 @@ const danglingStep = "dangling"
 func (w *world) dangling(name string) isolationtest.Step {
 	return isolationtest.Step{Name: name, Label: "<lpg: arcs touching a dead node, at a fresh snapshot>",
 		Probe: func(context.Context) ([]string, [][]string, error) {
-			arcs, dead := countDangling(w.g)
+			arcs, dead, err := countDangling(w.g)
+			if err != nil {
+				return nil, nil, err
+			}
 			return []string{"live_arcs", "dangling"}, [][]string{{strconv.Itoa(arcs), strconv.Itoa(dead)}}, nil
 		}}
 }
@@ -248,25 +244,38 @@ func (s *lpgSession) setLabel(name, key, lbl string) isolationtest.Step {
 		}}
 }
 
-// labelled returns the names of the nodes carrying lbl at the session's read
-// snapshot, sorted by the Mapper walk then rendered as one count and one list.
+// labelled counts the nodes carrying lbl at the session's read snapshot,
+// through a node scan of the paged store's kernel.
 func (s *lpgSession) labelled(name, lbl string) isolationtest.Step {
 	return isolationtest.Step{Name: name, Label: "lpg: live nodes labelled " + lbl + " at the pinned snapshot",
-		Probe: func(context.Context) ([]string, [][]string, error) {
-			g := s.w.g
+		Probe: func(ctx context.Context) ([]string, [][]string, error) {
 			if s.snap == nil {
 				return nil, nil, errors.New("lpg session holds no read snapshot")
 			}
-			view := g.ReadAt(s.snap)
-			var ids []graph.NodeID
-			g.AdjList().Mapper().Walk(func(id graph.NodeID, _ string) bool {
-				ids = append(ids, id)
-				return true
-			})
+			pg, err := s.w.paged()
+			if err != nil {
+				return nil, nil, err
+			}
 			n := 0
-			for _, id := range ids {
-				if view.Exists(id) && view.HasNodeLabelByID(id, lbl) {
-					n++
+			tok, ok, err := pg.Tokens().Lookup(ctx, record.TokenLabel, lbl)
+			if err != nil {
+				return nil, nil, err
+			}
+			if ok {
+				nc := pg.Kernel().NodeCursor()
+				defer nc.Close()
+				nc.Scan(ctx, mvcc.Snapshot{StartTS: s.snap.StartTS()}, 0, 0)
+				for nc.Next() {
+					has, herr := nc.HasLabel(tok)
+					if herr != nil {
+						return nil, nil, herr
+					}
+					if has {
+						n++
+					}
+				}
+				if err := nc.Err(); err != nil {
+					return nil, nil, err
 				}
 			}
 			return []string{"labelled"}, [][]string{{strconv.Itoa(n)}}, nil
@@ -281,36 +290,40 @@ type lpgEdge struct {
 	id       int64
 }
 
-// lpgGraphFixture builds :N nodes named by key and the edges given, through the
-// lpg API, and records every edge's handle in h. It runs once per permutation, so
-// h always names the handles of the graph in force.
+// lpgGraphFixture builds :N nodes named by key and the edges given, as one
+// storage transaction of the paged store, and records every edge's handle (its
+// relationship id) in h. Each edge is created with its type R in one write:
+// the store fixes a relationship's type when it is created
+// (lpg.ErrRelTypeImmutable). It runs once per permutation, so h always names
+// the handles of the graph in force.
 func (w *world) lpgGraphFixture(h map[string]uint64, nodes []string, edges ...lpgEdge) isolationtest.Step {
-	return isolationtest.Step{Name: "mk", Label: "<lpg fixture: nodes and typed edges>", Hook: func(context.Context) error {
-		return w.g.ApplyVersioned(func(tx lpg.WriteTx) error {
-			wv := w.g.Writer(tx)
+	return isolationtest.Step{Name: "mk", Label: "<lpg fixture: nodes and typed edges>", Hook: func(ctx context.Context) error {
+		pg, err := w.paged()
+		if err != nil {
+			return err
+		}
+		return pg.WriteImplicit(ctx, func(bw lpg.BackendWriter[string, float64]) error {
+			ids := make(map[string]graph.NodeID, len(nodes))
 			for _, n := range nodes {
-				if err := wv.AddNode(n); err != nil {
+				id, err := bw.MergeNode(ctx, n)
+				if err != nil {
 					return err
 				}
-				if err := wv.SetNodeLabel(n, "N"); err != nil {
+				ids[n] = id
+				if err := bw.AddLabel(ctx, id, "N"); err != nil {
 					return err
 				}
-				if err := wv.SetNodeProperty(n, "name", lpg.StringValue(n)); err != nil {
+				if err := bw.SetNodeProperty(ctx, id, "name", lpg.StringValue(n)); err != nil {
 					return err
 				}
 			}
 			for _, e := range edges {
-				hd, err := wv.AddEdgeH(e.src, e.dst, 1)
+				hd, err := bw.CreateRel(ctx, ids[e.src], ids[e.dst], 1, "R",
+					[]lpg.BackendProp{{Key: "id", Value: lpg.Int64Value(e.id)}})
 				if err != nil {
 					return err
 				}
 				h[e.name] = hd
-				if err := wv.SetEdgeLabelByHandle(e.src, e.dst, hd, "R"); err != nil {
-					return err
-				}
-				if err := wv.SetEdgePropertyByHandle(e.src, e.dst, hd, "id", lpg.Int64Value(e.id)); err != nil {
-					return err
-				}
 			}
 			return nil
 		})
@@ -785,590 +798,3 @@ var (
 	gg06SameLPG     = gg06LPG("gg06-delete-same-edge-instance-lpg", "same instance", 1, 1)
 	gg06SelfLoopLPG = gg06LPG("gg06-delete-self-loop-and-parallel-edge-lpg", "self-loop and parallel edge", 3, 1)
 )
-
-// ---------------------------------------------------------------------------
-// §5 FP01-FP03: the commit frontier behind a held straggler.
-
-// allocate is the commit hold: it reserves the open transaction's commit instant
-// without publishing it. The transaction's later commit step publishes it.
-func (s *lpgSession) allocate(name string) isolationtest.Step {
-	return isolationtest.Step{Name: name, Label: "lpg: Graph.AllocateCommitTS (instant reserved, not published)",
-		Hook: func(context.Context) error {
-			if !s.tx.Valid() {
-				return errors.New("lpg session has no open transaction")
-			}
-			if s.w.g.AllocateCommitTS(s.tx) == 0 {
-				return errors.New("AllocateCommitTS returned no instant")
-			}
-			return nil
-		}}
-}
-
-// await waits, bounded by d, for the frontier to reach the session's own commits.
-func (s *lpgSession) await(name string, d time.Duration) isolationtest.Step {
-	return isolationtest.Step{Name: name, Label: fmt.Sprintf("lpg: Session.Await, deadline %s", d),
-		Hook: func(ctx context.Context) error {
-			if s.sess == nil {
-				return errors.New("lpg session has made no commit")
-			}
-			actx, cancel := context.WithTimeout(ctx, d)
-			defer cancel()
-			return s.sess.Await(actx)
-		}}
-}
-
-// frontier reports the frontier counters. No drain: none depends on the vacuum.
-func (w *world) frontier(name string) isolationtest.Step {
-	return isolationtest.Step{Name: name, Label: "<MVCCStats: in_flight_commits, sessions_waiting>",
-		Probe: func(context.Context) ([]string, [][]string, error) {
-			st := w.g.MVCCStats()
-			return []string{"in_flight_commits", "sessions_waiting"},
-				[][]string{{strconv.FormatUint(st.InFlightCommits, 10), strconv.FormatInt(st.SessionsWaiting, 10)}}, nil
-		}}
-}
-
-// fpWriters and fpCommits are FP01's fan: fpWriters goroutines, each committing
-// fpCommits single-node transactions. Every commit creates its own node, so no
-// commit conflicts with another — a sessionless rewrite of one node would be
-// refused while the frontier hides its own previous commit (SE04's shape).
-const (
-	fpWriters = 8
-	fpCommits = 256
-)
-
-// fanLPG commits fpWriters x fpCommits lpg transactions, sessionless, from
-// fpWriters goroutines, and returns once every commit has returned. A commit that
-// waited on the held straggler would hold the step past the block timeout and
-// show as <waiting ...>.
-func (w *world) fanLPG(name string) isolationtest.Step {
-	return w.fan(name, fmt.Sprintf("<%d goroutines x %d lpg commits, each creating one :W node>", fpWriters, fpCommits),
-		func(ctx context.Context, i, j int) error {
-			key := fmt.Sprintf("w-%d-%d", i, j)
-			return w.g.ApplyVersionedCtx(ctx, func(tx lpg.WriteTx) error {
-				wv := w.g.Writer(tx)
-				if err := wv.AddNode(key); err != nil {
-					return err
-				}
-				return wv.SetNodeLabel(key, "W")
-			})
-		})
-}
-
-// fanCypher is fanLPG through sessionless autocommit Cypher statements.
-func (w *world) fanCypher(name string) isolationtest.Step {
-	return w.fan(name, fmt.Sprintf("<%d goroutines x %d autocommit CREATE (:W)>", fpWriters, fpCommits),
-		func(ctx context.Context, i, j int) error {
-			res, err := w.eng.RunInTx(ctx, fmt.Sprintf("CREATE (:W {g:%d, i:%d})", i, j), nil)
-			if err != nil {
-				return err
-			}
-			return errors.Join(res.Err(), res.Close())
-		})
-}
-
-func (w *world) fan(name, label string, commit func(ctx context.Context, i, j int) error) isolationtest.Step {
-	return isolationtest.Step{Name: name, Label: label, Hook: func(ctx context.Context) error {
-		errs := make([]error, fpWriters)
-		var wg sync.WaitGroup
-		for i := range fpWriters {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				for j := range fpCommits {
-					if err := commit(ctx, i, j); err != nil {
-						errs[i] = fmt.Errorf("writer %d commit %d: %w", i, j, err)
-						return
-					}
-				}
-			}()
-		}
-		wg.Wait()
-		return errors.Join(errs...)
-	}}
-}
-
-const fpVisible = "MATCH (n:W) RETURN count(n) AS visible"
-
-// fpNodes lists every node of an FP02/FP03 graph: s (label S) and t1, which the
-// lpg createNode step gives no label and no name.
-const fpNodes = "MATCH (n) RETURN labels(n) AS labels, n.name AS name, n.v AS v ORDER BY v, size(labels(n))"
-
-const fp01Doc = "FP01. s0 writes s and reserves its commit instant without publishing it (the commit\n" +
-	"hold). s1 then commits %d single-node transactions from %d goroutines%s: every one\n" +
-	"returns while s0 is held (no step <waiting ...>), and none is visible to a sessionless\n" +
-	"reader, because a commit above an in-flight one is invisible until it publishes (F11).\n" +
-	"When s0 publishes, the frontier catches up in one step: all of them become visible\n" +
-	"together. The control interleaving runs the fan before the hold."
-
-func fp01(name, via string, fanStep func(*world) isolationtest.Step) func(*world) *isolationtest.Spec {
-	return func(w *world) *isolationtest.Spec {
-		s0 := w.lpgSession()
-		return &isolationtest.Spec{
-			Name:  name,
-			Doc:   fmt.Sprintf(fp01Doc, fpWriters*fpCommits, fpWriters, via),
-			Setup: steps(w.lpgFixture(lpgNode{key: "s", labels: []string{"S"}, props: map[string]int64{"v": 0}})),
-			Sessions: []*isolationtest.Session{
-				{Name: "s0", Setup: steps(s0.begin("s0b")), Steps: steps(
-					s0.set("s0w", "s", "v", 1), s0.allocate("s0a"), s0.commit("s0p"))},
-				{Name: "s1", Steps: steps(fanStep(w), w.sessionless("s1lag", fpVisible), w.frontier("s1fr"),
-					w.sessionless("s1seen", fpVisible))},
-			},
-			Permutations: perms(
-				"s0w s0a s1fan s1lag s1fr s0p s1seen",
-				"s1fan s1lag s1fr s0w s0a s0p s1seen",
-			),
-			Final: steps(w.frontier("ffr"), q("final", "MATCH (n:S {name:'s'}) RETURN n.v AS v")),
-		}
-	}
-}
-
-func fanLPGStep(w *world) isolationtest.Step    { return w.fanLPG("s1fan") }
-func fanCypherStep(w *world) isolationtest.Step { return w.fanCypher("s1fan") }
-
-var (
-	fp01Cypher = fp01("fp01-later-commits-ack-behind-held-straggler", " through autocommit Cypher", fanCypherStep)
-	fp01LPG    = fp01("fp01-later-commits-ack-behind-held-straggler-lpg", " through the lpg API", fanLPGStep)
-)
-
-// awaiter is a session wait running in the background, so a step can observe it
-// in flight and a later step can collect what it returned.
-type awaiter struct {
-	done   chan error
-	cancel context.CancelFunc
-	// cols and rows are what a background statement returned ([awaiter.sessionQuery]).
-	cols []string
-	rows [][]string
-}
-
-func (w *world) newAwaiter() *awaiter {
-	a := &awaiter{}
-	w.closers = append(w.closers, a.stop)
-	return a
-}
-
-// stop ends a wait a permutation left in flight.
-func (a *awaiter) stop() {
-	if a.cancel != nil {
-		a.cancel()
-		// The wait was abandoned and cancelled on purpose: its result is that
-		// cancellation, and the receive only joins its goroutine.
-		err := <-a.done
-		_ = err
-		a.cancel = nil
-	}
-}
-
-// awaitOpen is a generous bound for a wait that must END because a peer acts,
-// not because time passes: it only keeps a defect from hanging the test.
-const awaitOpen = 30 * time.Second
-
-// start launches s's Session.Await on its own goroutine.
-func (a *awaiter) start(name string, s *lpgSession) isolationtest.Step {
-	return isolationtest.Step{Name: name, Label: "<start lpg: Session.Await in the background>", Hook: func(context.Context) error {
-		if s.sess == nil {
-			return errors.New("lpg session has made no commit")
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), awaitOpen)
-		a.done, a.cancel = make(chan error, 1), cancel
-		sess := s.sess
-		go func() { a.done <- sess.Await(ctx) }()
-		return nil
-	}}
-}
-
-// waiting reports where the background wait stands: it polls until the wait has
-// either registered in MVCCStats.SessionsWaiting or returned — one of the two is
-// the wait's settled state, whichever goroutine schedule ran it — and reports
-// both.
-func (a *awaiter) waiting(name string, w *world) isolationtest.Step {
-	return isolationtest.Step{Name: name, Label: "<background wait: sessions_waiting, returned>",
-		Probe: func(ctx context.Context) ([]string, [][]string, error) {
-			deadline := time.Now().Add(awaitOpen)
-			for w.g.MVCCStats().SessionsWaiting < 1 && len(a.done) == 0 && time.Now().Before(deadline) {
-				select {
-				case <-ctx.Done():
-					return nil, nil, ctx.Err()
-				case <-time.After(time.Millisecond):
-				}
-			}
-			returned := len(a.done) != 0
-			return []string{"sessions_waiting", "returned"},
-				[][]string{{strconv.FormatInt(w.g.MVCCStats().SessionsWaiting, 10), strconv.FormatBool(returned)}}, nil
-		}}
-}
-
-// result collects what the background wait returned.
-func (a *awaiter) result(name string) isolationtest.Step {
-	return isolationtest.Step{Name: name, Label: "<collect the background wait's result>", Hook: func(context.Context) error {
-		if a.cancel == nil {
-			return errors.New("no background wait")
-		}
-		err := <-a.done
-		a.cancel()
-		a.cancel = nil
-		return err
-	}}
-}
-
-func fp02(w *world) *isolationtest.Spec {
-	s0, s1 := w.lpgSession(), w.lpgSession()
-	a := w.newAwaiter()
-	return &isolationtest.Spec{
-		Name: "fp02-straggler-abandons-lpg",
-		Doc: "FP02. s0 writes s and reserves its commit instant (the commit hold); s1 then commits\n" +
-			"t1 and waits, in the background, for its own commit to become visible: the wait is\n" +
-			"parked behind s0 (sessions_waiting = 1). s0 then ABANDONS — the fsync-failure path:\n" +
-			"WriteTx.Abandon, then EndVersionedTx — and the frontier passes its instant: s1's\n" +
-			"wait is released with no error, t1 is visible, s's write is not, and no commit is\n" +
-			"left in flight. The control interleaving abandons before s1 commits.",
-		Setup: steps(w.lpgFixture(lpgNode{key: "s", labels: []string{"S"}, props: map[string]int64{"v": 0}})),
-		Sessions: []*isolationtest.Session{
-			{Name: "s0", Setup: steps(s0.begin("s0b")), Steps: steps(s0.set("s0w", "s", "v", 1), s0.allocate("s0a"), s0.abort("s0x"))},
-			{Name: "s1", Steps: steps(s1.begin("s1b"), s1.createNode("s1w", "t1", 1), s1.commit("s1c"),
-				a.start("s1aw", s1), a.waiting("s1wait", w), a.result("s1rel"),
-				w.sessionless("s1r", fpNodes))},
-		},
-		Permutations: perms(
-			"s0w s0a s1b s1w s1c s1aw s1wait s0x s1rel s1r",
-			"s0w s0a s0x s1b s1w s1c s1aw s1wait s1rel s1r",
-		),
-		Final: steps(w.frontier("ffr")),
-	}
-}
-
-// fp02Released asserts the parked wait was observed parked in the held
-// interleaving: the probe saw it registered and not returned.
-func fp02Released() isolationtest.Observer {
-	return parkedIn("s1wait", "s0w s0a s1b s1w s1c s1aw s1wait s0x s1rel s1r")()
-}
-
-// parkedIn returns a property asserting that the waiting probe step, in the
-// interleaving perm, saw the background wait registered and not returned.
-func parkedIn(step, perm string) func() isolationtest.Observer {
-	return func() isolationtest.Observer {
-		return func(o isolationtest.Observation) error {
-			if o.Step != step || o.Permutation != perm {
-				return nil
-			}
-			if o.Err != nil {
-				return fmt.Errorf("the wait probe failed: %w", o.Err)
-			}
-			if len(o.Rows) != 1 || o.Rows[0][0] != "1" || o.Rows[0][1] != "false" {
-				return fmt.Errorf("the wait behind the held straggler was not parked: %v", o.Rows)
-			}
-			return nil
-		}
-	}
-}
-
-const fp03Doc = "FP03. s0 writes s and reserves its commit instant (the commit hold); s1 commits t1%s\n" +
-	"and then waits for its own commit with a 50 ms deadline: the wait returns the context\n" +
-	"error instead of hanging (CLAUDE.md, context-aware blocking). After s0 publishes, the\n" +
-	"same wait returns at once. The control interleaving publishes s0 before s1 commits."
-
-// fp03Deadline is FP03's bound on a wait that cannot end before it expires.
-const fp03Deadline = 50 * time.Millisecond
-
-func fp03LPG(w *world) *isolationtest.Spec {
-	s0, s1 := w.lpgSession(), w.lpgSession()
-	return &isolationtest.Spec{
-		Name:  "fp03-session-wait-bounded-by-context-lpg",
-		Doc:   fmt.Sprintf(fp03Doc, " through a lpg.Session"),
-		Setup: steps(w.lpgFixture(lpgNode{key: "s", labels: []string{"S"}, props: map[string]int64{"v": 0}})),
-		Sessions: []*isolationtest.Session{
-			{Name: "s0", Setup: steps(s0.begin("s0b")), Steps: steps(s0.set("s0w", "s", "v", 1), s0.allocate("s0a"), s0.commit("s0p"))},
-			{Name: "s1", Steps: steps(s1.begin("s1b"), s1.createNode("s1w", "t1", 1), s1.commit("s1c"),
-				s1.await("s1aw", fp03Deadline), s1.await("s1aw2", awaitOpen))},
-		},
-		Permutations: perms(
-			"s0w s0a s1b s1w s1c s1aw s0p s1aw2",
-			"s0w s0a s0p s1b s1w s1c s1aw s1aw2",
-		),
-		Final: steps(w.frontier("ffr"), w.sessionless("final", fpNodes)),
-	}
-}
-
-// cypherSession is a cypher.Session bound to the engine of the permutation in
-// force.
-type cypherSession struct{ s *cypher.Session }
-
-func (w *world) cypherSession() *cypherSession {
-	cs := &cypherSession{}
-	w.resets = append(w.resets, func() { cs.s = w.eng.NewSession() })
-	return cs
-}
-
-// run runs query through the session, bounded by d.
-func (cs *cypherSession) run(name, query string, d time.Duration) isolationtest.Step {
-	return isolationtest.Step{Name: name, Label: fmt.Sprintf("<cypher.Session, deadline %s> %s", d, query),
-		Probe: func(ctx context.Context) ([]string, [][]string, error) {
-			rctx, cancel := context.WithTimeout(ctx, d)
-			defer cancel()
-			res, err := cs.s.RunInTx(rctx, query, nil)
-			if err != nil {
-				return nil, nil, err
-			}
-			cols := res.Columns()
-			var rows [][]string
-			for res.Next() {
-				row := make([]string, len(cols))
-				for i := range cols {
-					if v := res.ValueAt(i); v != nil {
-						row[i] = v.String()
-					} else {
-						row[i] = "null"
-					}
-				}
-				rows = append(rows, row)
-			}
-			return cols, rows, errors.Join(res.Err(), res.Close())
-		}}
-}
-
-func fp03Cypher(w *world) *isolationtest.Spec {
-	s0 := w.lpgSession()
-	cs := w.cypherSession()
-	const read = "MATCH (n {name:'t1'}) RETURN n.name AS name"
-	return &isolationtest.Spec{
-		Name:  "fp03-session-read-bounded-by-context",
-		Doc:   fmt.Sprintf(fp03Doc, " through a cypher.Session (autocommit CREATE)"),
-		Setup: steps(w.lpgFixture(lpgNode{key: "s", labels: []string{"S"}, props: map[string]int64{"v": 0}})),
-		Sessions: []*isolationtest.Session{
-			{Name: "s0", Setup: steps(s0.begin("s0b")), Steps: steps(s0.set("s0w", "s", "v", 1), s0.allocate("s0a"), s0.commit("s0p"))},
-			{Name: "s1", Steps: steps(cs.run("s1w", "CREATE (n:N {name:'t1'}) RETURN n.name AS name", awaitOpen),
-				cs.run("s1r", read, fp03Deadline), cs.run("s1r2", read, awaitOpen))},
-		},
-		Permutations: perms(
-			"s0w s0a s1w s1r s0p s1r2",
-			"s0w s0a s0p s1w s1r s1r2",
-		),
-		Final: steps(w.frontier("ffr"), w.sessionless("final", "MATCH (n) RETURN n.name AS name, n.v AS v ORDER BY name")),
-	}
-}
-
-// ---------------------------------------------------------------------------
-// §1.7 SE02, SE04 and SE03's fsync arm, on the commit hold.
-
-// launch starts fn on its own goroutine, bounded by awaitOpen, so a later step
-// can observe it parked ([awaiter.waiting]) and collect what it returned
-// ([awaiter.result], [awaiter.collect]).
-func (a *awaiter) launch(fn func(ctx context.Context) error) {
-	ctx, cancel := context.WithTimeout(context.Background(), awaitOpen)
-	a.done, a.cancel = make(chan error, 1), cancel
-	go func() { a.done <- fn(ctx) }()
-}
-
-// sessionQuery launches query through the cypher.Session cs in the background
-// and keeps its rows for [awaiter.collect]. The session waits for its own
-// commits to become visible before the statement takes its snapshot (F11).
-func (a *awaiter) sessionQuery(name string, cs *cypherSession, query string) isolationtest.Step {
-	return isolationtest.Step{Name: name, Label: "<start cypher.Session in the background> " + query,
-		Hook: func(context.Context) error {
-			sess := cs.s
-			a.launch(func(ctx context.Context) error {
-				res, err := sess.RunInTx(ctx, query, nil)
-				if err != nil {
-					return err
-				}
-				// Written before the send on a.done that collect receives.
-				a.cols, a.rows = renderRows(res)
-				return errors.Join(res.Err(), res.Close())
-			})
-			return nil
-		}}
-}
-
-// sessionSet launches key.prop = v through s's lpg.Session in the background: a
-// write transaction that waits for the session's own commits first (F11).
-func (a *awaiter) sessionSet(name string, s *lpgSession, key, prop string, v int64) isolationtest.Step {
-	label := fmt.Sprintf("<start lpg: Session.ApplyVersionedCtx in the background> SetNodeProperty(%s, %s, %d)", key, prop, v)
-	return isolationtest.Step{Name: name, Label: label, Hook: func(context.Context) error {
-		if s.sess == nil {
-			return errors.New("lpg session has made no commit")
-		}
-		sess, g := s.sess, s.w.g
-		a.launch(func(ctx context.Context) error {
-			return sess.ApplyVersionedCtx(ctx, func(tx lpg.WriteTx) error {
-				return g.Writer(tx).SetNodeProperty(key, prop, lpg.Int64Value(v))
-			})
-		})
-		return nil
-	}}
-}
-
-// collect waits for the background statement and reports its rows and error.
-func (a *awaiter) collect(name string) isolationtest.Step {
-	return isolationtest.Step{Name: name, Label: "<collect the background statement's rows>",
-		Probe: func(context.Context) ([]string, [][]string, error) {
-			if a.cancel == nil {
-				return nil, nil, errors.New("no background statement")
-			}
-			err := <-a.done
-			a.cancel()
-			a.cancel = nil
-			return a.cols, a.rows, err
-		}}
-}
-
-// renderRows drains res into rendered rows, as the sessionless step does.
-func renderRows(res *cypher.Result) ([]string, [][]string) {
-	cols := res.Columns()
-	var rows [][]string
-	for res.Next() {
-		row := make([]string, len(cols))
-		for i := range cols {
-			if v := res.ValueAt(i); v != nil {
-				row[i] = v.String()
-			} else {
-				row[i] = "null"
-			}
-		}
-		rows = append(rows, row)
-	}
-	return cols, rows
-}
-
-// seNodes lists every node of an SE graph by name.
-const seNodes = "MATCH (n) RETURN n.name AS name, n.v AS v ORDER BY name"
-
-// se02Held and se02Control are SE02's named interleavings: the held
-// one runs s1 entirely behind s0's reserved instant and publishes s0 while s1's
-// session statement is parked; the control publishes s0 before s1 starts.
-const (
-	se02Held    = "s0w s0a s1w s1lag s1fr s1aw s1wait s0p s1rel s1seen"
-	se02Control = "s0w s0a s0p s1w s1lag s1fr s1aw s1wait s1rel s1seen"
-)
-
-const se02Doc = "SE02. s0 writes s and reserves its commit instant without publishing it (the commit\n" +
-	"hold, the straggler). s1 then commits t1%s: the commit acknowledges without\n" +
-	"waiting on s0. A sessionless read excludes t1 (the frontier is held below it), and\n" +
-	"in_flight_commits is 2. s1's session read waits in the background for its own\n" +
-	"commit (sessions_waiting = 1) and returns only when s0 publishes; then s's write and\n" +
-	"t1 become visible in one step (F11). The control interleaving publishes s0 first."
-
-func se02Cypher(w *world) *isolationtest.Spec {
-	s0, cs := w.lpgSession(), w.cypherSession()
-	a := w.newAwaiter()
-	return &isolationtest.Spec{
-		Name:  "se02-straggler-holds-frontier",
-		Doc:   fmt.Sprintf(se02Doc, " through a cypher.Session (autocommit CREATE)"),
-		Setup: steps(w.lpgFixture(lpgNode{key: "s", labels: []string{"S"}, props: map[string]int64{"v": 0}})),
-		Sessions: []*isolationtest.Session{
-			{Name: "s0", Setup: steps(s0.begin("s0b")), Steps: steps(s0.set("s0w", "s", "v", 1), s0.allocate("s0a"), s0.commit("s0p"))},
-			{Name: "s1", Steps: steps(
-				cs.run("s1w", "CREATE (n:N {name:'t1', v:1}) RETURN n.name AS name", awaitOpen),
-				w.sessionless("s1lag", seNodes), w.frontier("s1fr"),
-				a.sessionQuery("s1aw", cs, seNodes), a.waiting("s1wait", w), a.collect("s1rel"),
-				w.sessionless("s1seen", seNodes))},
-		},
-		Permutations: perms(se02Held, se02Control),
-		Final:        steps(w.frontier("ffr")),
-	}
-}
-
-func se02LPG(w *world) *isolationtest.Spec {
-	s0, s1 := w.lpgSession(), w.lpgSession()
-	a := w.newAwaiter()
-	return &isolationtest.Spec{
-		Name:  "se02-straggler-holds-frontier-lpg",
-		Doc:   fmt.Sprintf(se02Doc, " through a lpg.Session") + "\nThe session read is lpg Session.Await.",
-		Setup: steps(w.lpgFixture(lpgNode{key: "s", labels: []string{"S"}, props: map[string]int64{"v": 0}})),
-		Sessions: []*isolationtest.Session{
-			{Name: "s0", Setup: steps(s0.begin("s0b")), Steps: steps(s0.set("s0w", "s", "v", 1), s0.allocate("s0a"), s0.commit("s0p"))},
-			{Name: "s1", Setup: steps(s1.begin("s1b")), Steps: steps(
-				s1.createNode("s1w", "t1", 1), s1.commit("s1lag0"),
-				w.sessionless("s1lag", seNodes), w.frontier("s1fr"),
-				a.start("s1aw", s1), a.waiting("s1wait", w), a.result("s1rel"),
-				w.sessionless("s1seen", seNodes))},
-		},
-		Permutations: perms(
-			"s0w s0a s1w s1lag0 s1lag s1fr s1aw s1wait s0p s1rel s1seen",
-			"s0w s0a s0p s1w s1lag0 s1lag s1fr s1aw s1wait s1rel s1seen",
-		),
-		Final: steps(w.frontier("ffr")),
-	}
-}
-
-const se04Doc = "SE04. s0 holds its commit instant (the commit hold). s1 sets t.v = 1%s and the\n" +
-	"commit acknowledges. s1 then rewrites its own node twice: SESSIONLESS (t.v = 2), whose\n" +
-	"snapshot is the held frontier, below s1's own commit, so it finds s1's version\n" +
-	"committed after its snapshot and is refused (first-updater-wins, F2); and through\n" +
-	"its SESSION (t.v = 3), which waits in the background for its own commit and, once\n" +
-	"s0 publishes, is not refused. The control interleaving publishes s0 first: both\n" +
-	"rewrites succeed."
-
-func se04Fixture(w *world) isolationtest.Step {
-	return w.lpgFixture(
-		lpgNode{key: "s", labels: []string{"S"}, props: map[string]int64{"v": 0}},
-		lpgNode{key: "t", labels: []string{"T"}, props: map[string]int64{"v": 0}})
-}
-
-func se04Cypher(w *world) *isolationtest.Spec {
-	s0, cs := w.lpgSession(), w.cypherSession()
-	a := w.newAwaiter()
-	return &isolationtest.Spec{
-		Name:  "se04-self-conflict-through-frontier",
-		Doc:   fmt.Sprintf(se04Doc, " through a cypher.Session"),
-		Setup: steps(se04Fixture(w)),
-		Sessions: []*isolationtest.Session{
-			{Name: "s0", Setup: steps(s0.begin("s0b")), Steps: steps(s0.set("s0w", "s", "v", 1), s0.allocate("s0a"), s0.commit("s0p"))},
-			{Name: "s1", Steps: steps(
-				cs.run("s1w", "MATCH (n:T {name:'t'}) SET n.v = 1 RETURN n.v AS v", awaitOpen),
-				w.sessionless("s1sl", "MATCH (n:T {name:'t'}) SET n.v = 2 RETURN n.v AS v"),
-				a.sessionQuery("s1aw", cs, "MATCH (n:T {name:'t'}) SET n.v = 3 RETURN n.v AS v"),
-				a.waiting("s1wait", w), a.collect("s1rel"))},
-		},
-		Permutations: perms(
-			"s0w s0a s1w s1sl s1aw s1wait s0p s1rel",
-			"s0w s0a s0p s1w s1sl s1aw s1wait s1rel",
-		),
-		Final: steps(w.frontier("ffr"), w.sessionless("final", seNodes)),
-	}
-}
-
-func se04LPG(w *world) *isolationtest.Spec {
-	s0, s1 := w.lpgSession(), w.lpgSession()
-	a := w.newAwaiter()
-	return &isolationtest.Spec{
-		Name:  "se04-self-conflict-through-frontier-lpg",
-		Doc:   fmt.Sprintf(se04Doc, " through a lpg.Session") + "\nThe sessionless rewrite is Graph.ApplyVersionedCtx; the session rewrite is Session.ApplyVersionedCtx.",
-		Setup: steps(se04Fixture(w)),
-		Sessions: []*isolationtest.Session{
-			{Name: "s0", Setup: steps(s0.begin("s0b")), Steps: steps(s0.set("s0w", "s", "v", 1), s0.allocate("s0a"), s0.commit("s0p"))},
-			{Name: "s1", Setup: steps(s1.begin("s1b")), Steps: steps(
-				s1.set("s1w", "t", "v", 1), s1.commit("s1c"),
-				s1.set("s1sl", "t", "v", 2),
-				a.sessionSet("s1aw", s1, "t", "v", 3), a.waiting("s1wait", w), a.result("s1rel"))},
-		},
-		Permutations: perms(
-			"s0w s0a s1w s1c s1sl s1aw s1wait s0p s1rel",
-			"s0w s0a s0p s1w s1c s1sl s1aw s1wait s1rel",
-		),
-		Final: steps(w.frontier("ffr"), w.sessionless("final", seNodes)),
-	}
-}
-
-func se03Fsync(w *world) *isolationtest.Spec {
-	s0 := w.lpgSession()
-	return &isolationtest.Spec{
-		Name: "se03-abandoned-fsync-does-not-stall-frontier",
-		Doc: "SE03, fsync arm. s0 writes s, reserves its commit instant (the WAL commit path's\n" +
-			"allocation, before its fsync) and then abandons it — the fsync-failure path:\n" +
-			"WriteTx.Abandon, then EndVersionedTx. s1 commits x.v = 1 in an explicit Cypher\n" +
-			"transaction. In every interleaving a sessionless read sees s1's commit unless s0's\n" +
-			"reserved instant is below it and not yet abandoned, and no commit is left in\n" +
-			"flight (in_flight_commits = 0) once s0 has abandoned: the abandoned commit does\n" +
-			"not hold the frontier. s's write is never visible.",
-		Setup: steps(w.lpgFixture(
-			lpgNode{key: "s", labels: []string{"S"}, props: map[string]int64{"v": 0}},
-			lpgNode{key: "x", labels: []string{"Item"}, props: map[string]int64{"v": 0}})),
-		Sessions: []*isolationtest.Session{
-			{Name: "s0", Setup: steps(s0.begin("s0b")), Steps: steps(
-				s0.set("s0w", "s", "v", 1), s0.allocate("s0a"), s0.abort("s0x"), w.frontier("s0fr"))},
-			{Name: "s1", Setup: steps(begin("s1b")), Steps: steps(
-				q("s1w", "MATCH (n:Item {name:'x'}) SET n.v = 1 RETURN n.v AS v"), commit("s1c"),
-				w.sessionless("s1r", "MATCH (n:Item {name:'x'}) RETURN n.v AS v"))},
-		},
-		Final: steps(w.frontier("ffr"), w.sessionless("final", seNodes)),
-	}
-}

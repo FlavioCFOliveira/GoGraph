@@ -25,10 +25,35 @@
 // Everything here is immutable and safe for concurrent use.
 package synthkey
 
-import "strings"
+import (
+	"strconv"
+	"strings"
+)
 
 // Prefix is the fixed prefix of every synthetic node key.
 const Prefix = "__cx_"
 
 // Is reports whether k is a synthetic node key.
 func Is(k string) bool { return strings.HasPrefix(k, Prefix) }
+
+// MergeInfix is the operator infix of the keys MERGE mints.
+const MergeInfix = "merge_"
+
+// Value returns the sequence value of synthetic key k: the hexadecimal
+// suffix after Prefix and an optional MergeInfix. ok is false when k is not
+// a synthetic key or its suffix is not a hexadecimal uint64.
+func Value(k string) (v uint64, ok bool) {
+	suffix, found := strings.CutPrefix(k, Prefix)
+	if !found {
+		return 0, false
+	}
+	suffix = strings.TrimPrefix(suffix, MergeInfix)
+	if suffix == "" {
+		return 0, false
+	}
+	v, err := strconv.ParseUint(suffix, 16, 64)
+	if err != nil {
+		return 0, false
+	}
+	return v, true
+}

@@ -12,7 +12,6 @@ step s1c: lpg: Session.EndVersionedTx
 step s2e: lpg: AddEdge(b, a)
 ERROR: serialization conflict
 step s2c: lpg: Session.EndVersionedTx
-ERROR: serialization conflict
 final final: MATCH (n) RETURN n.name AS name ORDER BY name
 name
 ----
@@ -34,7 +33,6 @@ step s2e: lpg: AddEdge(b, a)
 ERROR: serialization conflict
 step s1c: lpg: Session.EndVersionedTx
 step s2c: lpg: Session.EndVersionedTx
-ERROR: serialization conflict
 final final: MATCH (n) RETURN n.name AS name ORDER BY name
 name
 ----
@@ -55,7 +53,6 @@ step s1d: lpg: detach-delete b (RemoveEdge of each in-arc, RemoveAllEdgesFrom, R
 step s2e: lpg: AddEdge(b, a)
 ERROR: serialization conflict
 step s2c: lpg: Session.EndVersionedTx
-ERROR: serialization conflict
 step s1c: lpg: Session.EndVersionedTx
 final final: MATCH (n) RETURN n.name AS name ORDER BY name
 name
@@ -77,7 +74,6 @@ step s2e: lpg: AddEdge(b, a)
 step s1d: lpg: detach-delete b (RemoveEdge of each in-arc, RemoveAllEdgesFrom, RemoveNode)
 ERROR: serialization conflict
 step s1c: lpg: Session.EndVersionedTx
-ERROR: serialization conflict
 step s2c: lpg: Session.EndVersionedTx
 final final: MATCH (n) RETURN n.name AS name ORDER BY name
 name
@@ -102,7 +98,6 @@ step s1d: lpg: detach-delete b (RemoveEdge of each in-arc, RemoveAllEdgesFrom, R
 ERROR: serialization conflict
 step s2c: lpg: Session.EndVersionedTx
 step s1c: lpg: Session.EndVersionedTx
-ERROR: serialization conflict
 final final: MATCH (n) RETURN n.name AS name ORDER BY name
 name
 ----
@@ -126,7 +121,6 @@ step s2c: lpg: Session.EndVersionedTx
 step s1d: lpg: detach-delete b (RemoveEdge of each in-arc, RemoveAllEdgesFrom, RemoveNode)
 ERROR: serialization conflict
 step s1c: lpg: Session.EndVersionedTx
-ERROR: serialization conflict
 final final: MATCH (n) RETURN n.name AS name ORDER BY name
 name
 ----

@@ -57,7 +57,7 @@ deleted
 (1 row)
 step s2b: BEGIN
 step s2r: CREATE (n:K {k:'u', v:'s2'}) RETURN n.v AS v
-ERROR: exec: constraint violation: UNIQUE constraint on (K).k: value "u" already exists
+ERROR: serialization conflict
 step s1c: COMMIT
 step s2c: COMMIT
 ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
@@ -75,7 +75,7 @@ deleted
 (1 row)
 step s2b: BEGIN
 step s2r: CREATE (n:K {k:'u', v:'s2'}) RETURN n.v AS v
-ERROR: exec: constraint violation: UNIQUE constraint on (K).k: value "u" already exists
+ERROR: serialization conflict
 step s2c: COMMIT
 ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
 step s1c: COMMIT
@@ -114,7 +114,7 @@ deleted
 1      
 (1 row)
 step s2r: CREATE (n:K {k:'u', v:'s2'}) RETURN n.v AS v
-ERROR: exec: constraint violation: UNIQUE constraint on (K).k: value "u" already exists
+ERROR: serialization conflict
 step s1c: COMMIT
 step s2c: COMMIT
 ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
@@ -132,7 +132,7 @@ deleted
 1      
 (1 row)
 step s2r: CREATE (n:K {k:'u', v:'s2'}) RETURN n.v AS v
-ERROR: exec: constraint violation: UNIQUE constraint on (K).k: value "u" already exists
+ERROR: serialization conflict
 step s2c: COMMIT
 ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
 step s1c: COMMIT
@@ -225,7 +225,7 @@ deleted
 1      
 (1 row)
 step s2r: CREATE (n:K {k:'u', v:'s2'}) RETURN n.v AS v
-ERROR: exec: constraint violation: UNIQUE constraint on (K).k: value "u" already exists
+ERROR: serialization conflict
 step s1c: COMMIT
 step s2c: COMMIT
 ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
@@ -243,7 +243,7 @@ deleted
 1      
 (1 row)
 step s2r: CREATE (n:K {k:'u', v:'s2'}) RETURN n.v AS v
-ERROR: exec: constraint violation: UNIQUE constraint on (K).k: value "u" already exists
+ERROR: serialization conflict
 step s2c: COMMIT
 ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
 step s1c: COMMIT

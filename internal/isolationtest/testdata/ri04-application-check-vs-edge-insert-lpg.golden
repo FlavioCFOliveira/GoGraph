@@ -17,7 +17,6 @@ step s1c: lpg: Session.EndVersionedTx
 step s2e: lpg: AddEdge(a, b)
 ERROR: serialization conflict
 step s2c: lpg: Session.EndVersionedTx
-ERROR: serialization conflict
 final final: MATCH (n) RETURN n.name AS name ORDER BY name
 name
 ----
@@ -43,7 +42,6 @@ step s2e: lpg: AddEdge(a, b)
 ERROR: serialization conflict
 step s1c: lpg: Session.EndVersionedTx
 step s2c: lpg: Session.EndVersionedTx
-ERROR: serialization conflict
 final final: MATCH (n) RETURN n.name AS name ORDER BY name
 name
 ----
@@ -68,7 +66,6 @@ deleted
 step s2e: lpg: AddEdge(a, b)
 ERROR: serialization conflict
 step s2c: lpg: Session.EndVersionedTx
-ERROR: serialization conflict
 step s1c: lpg: Session.EndVersionedTx
 final final: MATCH (n) RETURN n.name AS name ORDER BY name
 name
@@ -90,7 +87,6 @@ step s2e: lpg: AddEdge(a, b)
 step s1d: lpg: if InNeighbours(b) is empty, detach-delete b
 ERROR: serialization conflict
 step s1c: lpg: Session.EndVersionedTx
-ERROR: serialization conflict
 step s2c: lpg: Session.EndVersionedTx
 final final: MATCH (n) RETURN n.name AS name ORDER BY name
 name
@@ -115,7 +111,6 @@ step s1d: lpg: if InNeighbours(b) is empty, detach-delete b
 ERROR: serialization conflict
 step s2c: lpg: Session.EndVersionedTx
 step s1c: lpg: Session.EndVersionedTx
-ERROR: serialization conflict
 final final: MATCH (n) RETURN n.name AS name ORDER BY name
 name
 ----
@@ -139,7 +134,6 @@ step s2c: lpg: Session.EndVersionedTx
 step s1d: lpg: if InNeighbours(b) is empty, detach-delete b
 ERROR: serialization conflict
 step s1c: lpg: Session.EndVersionedTx
-ERROR: serialization conflict
 final final: MATCH (n) RETURN n.name AS name ORDER BY name
 name
 ----

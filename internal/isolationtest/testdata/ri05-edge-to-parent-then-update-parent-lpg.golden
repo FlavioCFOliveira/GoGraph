@@ -15,7 +15,6 @@ ERROR: serialization conflict
 step s2u: lpg: SetNodeProperty(p, n, 2)
 ERROR: serialization conflict
 step s2c: lpg: Session.EndVersionedTx
-ERROR: serialization conflict
 final parent: MATCH (p:N {name:'p'}) RETURN p.n AS n
 n
 -
@@ -48,7 +47,6 @@ step s1c: lpg: Session.EndVersionedTx
 step s2u: lpg: SetNodeProperty(p, n, 2)
 ERROR: serialization conflict
 step s2c: lpg: Session.EndVersionedTx
-ERROR: serialization conflict
 final parent: MATCH (p:N {name:'p'}) RETURN p.n AS n
 n
 -
@@ -81,7 +79,6 @@ step s2u: lpg: SetNodeProperty(p, n, 2)
 ERROR: serialization conflict
 step s1c: lpg: Session.EndVersionedTx
 step s2c: lpg: Session.EndVersionedTx
-ERROR: serialization conflict
 final parent: MATCH (p:N {name:'p'}) RETURN p.n AS n
 n
 -
@@ -113,7 +110,6 @@ ERROR: serialization conflict
 step s2u: lpg: SetNodeProperty(p, n, 2)
 ERROR: serialization conflict
 step s2c: lpg: Session.EndVersionedTx
-ERROR: serialization conflict
 step s1c: lpg: Session.EndVersionedTx
 final parent: MATCH (p:N {name:'p'}) RETURN p.n AS n
 n
@@ -147,7 +143,6 @@ step s1c: lpg: Session.EndVersionedTx
 step s2u: lpg: SetNodeProperty(p, n, 2)
 ERROR: serialization conflict
 step s2c: lpg: Session.EndVersionedTx
-ERROR: serialization conflict
 final parent: MATCH (p:N {name:'p'}) RETURN p.n AS n
 n
 -
@@ -180,7 +175,6 @@ step s2u: lpg: SetNodeProperty(p, n, 2)
 ERROR: serialization conflict
 step s1c: lpg: Session.EndVersionedTx
 step s2c: lpg: Session.EndVersionedTx
-ERROR: serialization conflict
 final parent: MATCH (p:N {name:'p'}) RETURN p.n AS n
 n
 -
@@ -212,7 +206,6 @@ step s1u: lpg: SetNodeProperty(p, n, 1)
 step s2u: lpg: SetNodeProperty(p, n, 2)
 ERROR: serialization conflict
 step s2c: lpg: Session.EndVersionedTx
-ERROR: serialization conflict
 step s1c: lpg: Session.EndVersionedTx
 final parent: MATCH (p:N {name:'p'}) RETURN p.n AS n
 n
@@ -246,7 +239,6 @@ ERROR: serialization conflict
 step s1u: lpg: SetNodeProperty(p, n, 1)
 step s1c: lpg: Session.EndVersionedTx
 step s2c: lpg: Session.EndVersionedTx
-ERROR: serialization conflict
 final parent: MATCH (p:N {name:'p'}) RETURN p.n AS n
 n
 -
@@ -278,7 +270,6 @@ step s2u: lpg: SetNodeProperty(p, n, 2)
 ERROR: serialization conflict
 step s1u: lpg: SetNodeProperty(p, n, 1)
 step s2c: lpg: Session.EndVersionedTx
-ERROR: serialization conflict
 step s1c: lpg: Session.EndVersionedTx
 final parent: MATCH (p:N {name:'p'}) RETURN p.n AS n
 n
@@ -310,7 +301,6 @@ ERROR: serialization conflict
 step s2u: lpg: SetNodeProperty(p, n, 2)
 ERROR: serialization conflict
 step s2c: lpg: Session.EndVersionedTx
-ERROR: serialization conflict
 step s1u: lpg: SetNodeProperty(p, n, 1)
 step s1c: lpg: Session.EndVersionedTx
 final parent: MATCH (p:N {name:'p'}) RETURN p.n AS n
@@ -343,7 +333,6 @@ ERROR: serialization conflict
 step s1u: lpg: SetNodeProperty(p, n, 1)
 ERROR: serialization conflict
 step s1c: lpg: Session.EndVersionedTx
-ERROR: serialization conflict
 step s2u: lpg: SetNodeProperty(p, n, 2)
 step s2c: lpg: Session.EndVersionedTx
 final parent: MATCH (p:N {name:'p'}) RETURN p.n AS n
@@ -377,7 +366,6 @@ step s1u: lpg: SetNodeProperty(p, n, 1)
 ERROR: serialization conflict
 step s2u: lpg: SetNodeProperty(p, n, 2)
 step s1c: lpg: Session.EndVersionedTx
-ERROR: serialization conflict
 step s2c: lpg: Session.EndVersionedTx
 final parent: MATCH (p:N {name:'p'}) RETURN p.n AS n
 n
@@ -411,7 +399,6 @@ ERROR: serialization conflict
 step s2u: lpg: SetNodeProperty(p, n, 2)
 step s2c: lpg: Session.EndVersionedTx
 step s1c: lpg: Session.EndVersionedTx
-ERROR: serialization conflict
 final parent: MATCH (p:N {name:'p'}) RETURN p.n AS n
 n
 -
@@ -443,7 +430,6 @@ step s2u: lpg: SetNodeProperty(p, n, 2)
 step s1u: lpg: SetNodeProperty(p, n, 1)
 ERROR: serialization conflict
 step s1c: lpg: Session.EndVersionedTx
-ERROR: serialization conflict
 step s2c: lpg: Session.EndVersionedTx
 final parent: MATCH (p:N {name:'p'}) RETURN p.n AS n
 n
@@ -477,7 +463,6 @@ step s1u: lpg: SetNodeProperty(p, n, 1)
 ERROR: serialization conflict
 step s2c: lpg: Session.EndVersionedTx
 step s1c: lpg: Session.EndVersionedTx
-ERROR: serialization conflict
 final parent: MATCH (p:N {name:'p'}) RETURN p.n AS n
 n
 -
@@ -510,7 +495,6 @@ step s2c: lpg: Session.EndVersionedTx
 step s1u: lpg: SetNodeProperty(p, n, 1)
 ERROR: serialization conflict
 step s1c: lpg: Session.EndVersionedTx
-ERROR: serialization conflict
 final parent: MATCH (p:N {name:'p'}) RETURN p.n AS n
 n
 -
@@ -542,7 +526,6 @@ ERROR: serialization conflict
 step s1u: lpg: SetNodeProperty(p, n, 1)
 ERROR: serialization conflict
 step s1c: lpg: Session.EndVersionedTx
-ERROR: serialization conflict
 step s2c: lpg: Session.EndVersionedTx
 final parent: MATCH (p:N {name:'p'}) RETURN p.n AS n
 n
@@ -576,7 +559,6 @@ step s1u: lpg: SetNodeProperty(p, n, 1)
 ERROR: serialization conflict
 step s2c: lpg: Session.EndVersionedTx
 step s1c: lpg: Session.EndVersionedTx
-ERROR: serialization conflict
 final parent: MATCH (p:N {name:'p'}) RETURN p.n AS n
 n
 -
@@ -609,7 +591,6 @@ step s2c: lpg: Session.EndVersionedTx
 step s1u: lpg: SetNodeProperty(p, n, 1)
 ERROR: serialization conflict
 step s1c: lpg: Session.EndVersionedTx
-ERROR: serialization conflict
 final parent: MATCH (p:N {name:'p'}) RETURN p.n AS n
 n
 -
@@ -642,7 +623,6 @@ ERROR: serialization conflict
 step s1u: lpg: SetNodeProperty(p, n, 1)
 ERROR: serialization conflict
 step s1c: lpg: Session.EndVersionedTx
-ERROR: serialization conflict
 final parent: MATCH (p:N {name:'p'}) RETURN p.n AS n
 n
 -

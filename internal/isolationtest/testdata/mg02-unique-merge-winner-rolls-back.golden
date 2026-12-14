@@ -35,7 +35,7 @@ v
 "s1"
 (1 row)
 step s2m: MERGE (p:K {k:'a'}) ON CREATE SET p.v = 's2' RETURN p.v AS v
-ERROR: exec: Merge: ON CREATE SetNodeProperty: exec: constraint violation: UNIQUE constraint on (K).k: value "a" already exists
+ERROR: serialization conflict
 step s1rb: ROLLBACK
 step s1dr: <vacuum drain>
 step s2c: COMMIT
@@ -52,7 +52,7 @@ v
 "s1"
 (1 row)
 step s2m: MERGE (p:K {k:'a'}) ON CREATE SET p.v = 's2' RETURN p.v AS v
-ERROR: exec: Merge: ON CREATE SetNodeProperty: exec: constraint violation: UNIQUE constraint on (K).k: value "a" already exists
+ERROR: serialization conflict
 step s2c: COMMIT
 ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
 step s1rb: ROLLBACK
@@ -69,7 +69,7 @@ v
 "s2"
 (1 row)
 step s1m: MERGE (p:K {k:'a'}) ON CREATE SET p.v = 's1' RETURN p.v AS v
-ERROR: exec: Merge: ON CREATE SetNodeProperty: exec: constraint violation: UNIQUE constraint on (K).k: value "a" already exists
+ERROR: serialization conflict
 step s1rb: ROLLBACK
 step s1dr: <vacuum drain>
 step s2c: COMMIT
@@ -86,7 +86,7 @@ v
 "s2"
 (1 row)
 step s1m: MERGE (p:K {k:'a'}) ON CREATE SET p.v = 's1' RETURN p.v AS v
-ERROR: exec: Merge: ON CREATE SetNodeProperty: exec: constraint violation: UNIQUE constraint on (K).k: value "a" already exists
+ERROR: serialization conflict
 step s2c: COMMIT
 step s1rb: ROLLBACK
 step s1dr: <vacuum drain>

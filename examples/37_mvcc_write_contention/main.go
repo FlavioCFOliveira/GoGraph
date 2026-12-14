@@ -38,6 +38,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/commithold"
 	"github.com/FlavioCFOliveira/GoGraph/store"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
@@ -294,11 +295,15 @@ func parseLevels(s string) ([]int, error) {
 // newGraph builds a graph for one phase on the paged engine's in-memory mode
 // (paged.OpenInMemory: a private temporary store with no fsync, removed when
 // the graph closes). The caller closes it (lpg.Graph.Close).
-func newGraph() (*lpg.Graph[string, float64], error) {
+func newGraph() (*lpg.Graph[string, float64], error) { return newGraphWith(nil) }
+
+// newGraphWith is newGraph with the commit-path test hooks of the catalogue's
+// commit hold (internal/commithold, D591); nil for none.
+func newGraphWith(hooks *commithold.Hooks) (*lpg.Graph[string, float64], error) {
 	pg, err := paged.OpenInMemory(context.Background(), paged.Config[string, float64]{
 		Codec:       txn.NewStringCodec(),
 		WeightCodec: txn.NewFloat64WeightCodec(),
-	}, &paged.Options{PageCacheBytes: phasePageCacheBytes})
+	}, &paged.Options{PageCacheBytes: phasePageCacheBytes, CommitHooks: hooks})
 	if err != nil {
 		return nil, fmt.Errorf("open paged graph: %w", err)
 	}

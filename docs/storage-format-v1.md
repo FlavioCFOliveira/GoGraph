@@ -271,8 +271,11 @@ Common header with `pageType = 2`. Bytes 32–63 reserved (0). Bytes `[64, 576)`
 | index.bin | 3 | schema id high-water |
 | index.bin | 4 | user tree id high-water (first user tree id = 16) |
 | index.bin | 5 | `statsGeneration`: the current statistics generation (§12.8); 0 = no set persisted [D545, 3443] |
+| index.bin | 6 | `synthKeyHighWater`: the largest synthetic node-key value that may have been handed out; 0 = none [D585, 3488] |
 | props.bin | 0 | `statsPendingChain`: head page of the statistics chain being written (§12.8); 0 = none [D545, 3443] |
 | undo.bin | — | no slot used in v1 |
+
+**Synthetic node-key high-water** [D585, 3488]. The Cypher engine gives every node its CREATE or MERGE makes a hidden user key `__cx_<hex>` or `__cx_merge_<hex>`, whose value it draws from one sequence per graph. Slot 6 bounds that sequence: no value above it has been handed out. Before a key whose value exceeds the slot is written, one redo-only `SYS` record (sysKind 2 META_SET, txid 0, §14.5) raises the slot to the value rounded up to a multiple of `SynthKeyBlock` = 1 024, and the WAL is synced through that record; only then is the key written. An open (crash recovery included) starts the sequence at the slot's value, so a key is never handed out twice over the store's life; a crash can skip up to one block of values, never reuse one. A `__cx_` key written through the lpg API, outside the sequence, does not raise the slot; the engine's mint probe skips a key the store already holds.
 
 ### 5.3 Fixed page positions
 

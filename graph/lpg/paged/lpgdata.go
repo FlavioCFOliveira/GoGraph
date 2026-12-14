@@ -21,6 +21,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/store/index"
+	"github.com/FlavioCFOliveira/GoGraph/store/kernel"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
 
@@ -124,6 +125,33 @@ func (v *ReadView[N, W]) RelsFrom(ctx context.Context, src graph.NodeID) ([]lpg.
 		return nil, err
 	}
 	return v.g.relsAt(ctx, v.Snapshot(), src, 0, false)
+}
+
+// RelsTo implements lpg.BackendReader: the incoming relationships of dst at
+// the view's snapshot, in traversal order.
+func (v *ReadView[N, W]) RelsTo(ctx context.Context, dst graph.NodeID) ([]lpg.BackendRel, error) {
+	if err := v.check(ctx); err != nil {
+		return nil, err
+	}
+	return v.g.relsInto(ctx, v.Snapshot(), dst)
+}
+
+// NodeKeyOf implements lpg.BackendReader: the user key of node id.
+func (v *ReadView[N, W]) NodeKeyOf(ctx context.Context, id graph.NodeID) (N, bool, error) {
+	if err := v.check(ctx); err != nil {
+		var zero N
+		return zero, false, err
+	}
+	return v.g.keys.KeyOf(ctx, uint64(id))
+}
+
+// NodeExists implements lpg.BackendReader: whether node id exists at the
+// view's snapshot.
+func (v *ReadView[N, W]) NodeExists(ctx context.Context, id graph.NodeID) (bool, error) {
+	if err := v.check(ctx); err != nil {
+		return false, err
+	}
+	return v.g.nodeExistsAt(ctx, v.Snapshot(), id)
 }
 
 // RelPropertiesOf implements lpg.BackendReader: the properties of
@@ -273,6 +301,26 @@ func (g *Graph[N, W]) relsAt(ctx context.Context, s mvcc.Snapshot, src, dst grap
 	} else {
 		cur.Init(ctx, s, uint64(src), record.Outgoing, nil)
 	}
+	return g.collectRels(ctx, cur)
+}
+
+// relsInto returns the incoming relationships of dst at s.
+func (g *Graph[N, W]) relsInto(ctx context.Context, s mvcc.Snapshot, dst graph.NodeID) ([]lpg.BackendRel, error) {
+	cur := g.c.Kernel.RelTraversalCursor()
+	defer cur.Close()
+	cur.Init(ctx, s, uint64(dst), record.Incoming, nil)
+	return g.collectRels(ctx, cur)
+}
+
+// nodeExistsAt reports whether node id exists at s.
+func (g *Graph[N, W]) nodeExistsAt(ctx context.Context, s mvcc.Snapshot, id graph.NodeID) (bool, error) {
+	cur := g.c.Kernel.NodeCursor()
+	defer cur.Close()
+	return cur.Single(ctx, s, uint64(id))
+}
+
+// collectRels drains cur into BackendRels with their type names.
+func (g *Graph[N, W]) collectRels(ctx context.Context, cur *kernel.RelTraversalCursor) ([]lpg.BackendRel, error) {
 	var out []lpg.BackendRel
 	var lastTok uint32
 	var lastName string
@@ -586,6 +634,31 @@ func (x *lpgTx[N, W]) RelsFrom(ctx context.Context, src graph.NodeID) ([]lpg.Bac
 		return nil, err
 	}
 	return x.t.g.relsAt(ctx, x.t.Snapshot(), src, 0, false)
+}
+
+// RelsTo implements lpg.BackendReader at the transaction's snapshot.
+func (x *lpgTx[N, W]) RelsTo(ctx context.Context, dst graph.NodeID) ([]lpg.BackendRel, error) {
+	if err := x.check(ctx); err != nil {
+		return nil, err
+	}
+	return x.t.g.relsInto(ctx, x.t.Snapshot(), dst)
+}
+
+// NodeKeyOf implements lpg.BackendReader: the user key of node id.
+func (x *lpgTx[N, W]) NodeKeyOf(ctx context.Context, id graph.NodeID) (N, bool, error) {
+	if err := x.check(ctx); err != nil {
+		var zero N
+		return zero, false, err
+	}
+	return x.t.g.keys.KeyOf(ctx, uint64(id))
+}
+
+// NodeExists implements lpg.BackendReader at the transaction's snapshot.
+func (x *lpgTx[N, W]) NodeExists(ctx context.Context, id graph.NodeID) (bool, error) {
+	if err := x.check(ctx); err != nil {
+		return false, err
+	}
+	return x.t.g.nodeExistsAt(ctx, x.t.Snapshot(), id)
 }
 
 // RelPropertiesOf implements lpg.BackendReader at the transaction's snapshot.

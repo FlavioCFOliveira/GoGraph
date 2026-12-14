@@ -245,6 +245,9 @@ func (g *Graph[N, W]) Tokens() *record.TokenStore { return g.c.Tokens }
 // that enforce constraints (tasks 3435, 3450).
 func (g *Graph[N, W]) Constraints() *index.Constraints { return g.c.Constraints }
 
+// SynthKeys returns the store's durable synthetic-key high-water (D585).
+func (g *Graph[N, W]) SynthKeys() *record.SynthKeyCounter { return g.c.SynthKeys }
+
 // UserKeys returns the store's user-key map of N.
 func (g *Graph[N, W]) UserKeys() *record.UserKeys[N] { return g.keys }
 

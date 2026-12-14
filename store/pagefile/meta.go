@@ -43,6 +43,9 @@ const (
 	MetaSlotSchemaHighWater = 3
 	// MetaSlotUserTreeHighWater (index.bin): user tree id high-water.
 	MetaSlotUserTreeHighWater = 4
+	// MetaSlotSynthKeyHighWater (index.bin): the largest synthetic node-key
+	// value the store may have handed out; 0 = none (D585, task 3488).
+	MetaSlotSynthKeyHighWater = 6
 	// FirstUserTreeID is the first user tree id (§5.2).
 	FirstUserTreeID = 16
 )

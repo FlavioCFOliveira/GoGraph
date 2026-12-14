@@ -377,10 +377,12 @@ var (
 // newPagedMutator returns the adapter of one statement of tx under ctx. st is
 // the transaction's cross-statement state, or nil for an autocommit statement,
 // whose state the adapter holds inline. The graph's synthetic-key sequence is
-// marked seeded without the in-memory engine's scan over every node: on a
-// store larger than RAM that scan is a full node-file read, and uniqueness
-// does not rest on the seed but on [exec]'s mint probe, which skips every key
-// the user-key store holds (ResolveNodeID) with a doubling stride.
+// seeded from the store's durable synthetic-key high-water (D585), not by the
+// in-memory engine's scan over every node: on a store larger than RAM that
+// scan is a full node-file read, and it cannot see the keys of deleted nodes.
+// A minted key is written only after [pagedMutatorAdapter.reserveSynthKey]
+// made the high-water cover it, so no key is handed out twice over the
+// store's life, restarts and crash recovery included.
 func newPagedMutator(ctx context.Context, e *Engine, pg *paged.Graph[string, float64], tx *paged.Tx[string, float64], st *pagedTxState) *pagedMutatorAdapter {
 	a := &pagedMutatorAdapter{eng: e, pg: pg, tx: tx, ctx: ctx}
 	a.src.init(tx)
@@ -390,8 +392,22 @@ func newPagedMutator(ctx context.Context, e *Engine, pg *paged.Graph[string, flo
 	}
 	a.st = st
 	a.counters = &a.countersStore
-	e.g.KeySequence().SeedOnce(func() uint64 { return 0 })
+	e.g.KeySequence().SeedOnce(pg.SynthKeys().HighWater)
 	return a
+}
+
+// reserveSynthKey makes the store's synthetic-key high-water cover key before
+// the key is written (D585). A key whose suffix is not a sequence value
+// reserves nothing.
+func (a *pagedMutatorAdapter) reserveSynthKey(key string) error {
+	v, ok := synthkey.Value(key)
+	if !ok {
+		return nil
+	}
+	if err := a.pg.SynthKeys().Reserve(a.ctx, v); err != nil {
+		return fmt.Errorf("cypher: reserve synthetic node key: %w", err)
+	}
+	return nil
 }
 
 // names returns the token-name resolver of constraint violations.
@@ -717,6 +733,9 @@ func (a *pagedMutatorAdapter) AddNode(n string) (graph.NodeID, error) {
 		// engine (graph/io exporters address nodes by key, task 3459). The
 		// user-key insert is a write of the transaction, so an abort removes
 		// it with the node.
+		if err := a.reserveSynthKey(n); err != nil {
+			return 0, err
+		}
 		id, created, err := a.tx.MergeNode(a.ctx, n)
 		if err != nil {
 			return 0, err
@@ -767,6 +786,9 @@ func (a *pagedMutatorAdapter) AddNodeWith(key string, labels []string, props []e
 		if err := lpg.CheckToken("node property key", props[i].Key); err != nil {
 			return 0, err
 		}
+	}
+	if err := a.reserveSynthKey(key); err != nil {
+		return 0, err
 	}
 	ps := a.storageProps(props)
 	id, created, err := a.tx.CreateKeyedNode(a.ctx, key, labels, ps)

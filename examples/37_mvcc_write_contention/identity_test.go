@@ -5,7 +5,7 @@ package main
 //
 // Every workload runs in a child: this test binary re-executed with
 // -test.run=^TestIdentityChild$ and the child's spec in the environment, so
-// each child's process-wide node-key counter starts at zero.
+// each child opens its stores as a restarted application would.
 
 import (
 	"bytes"

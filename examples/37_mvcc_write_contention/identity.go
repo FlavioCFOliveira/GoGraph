@@ -3,12 +3,12 @@ package main
 // identity.go — phase 8, GG07: node identity under concurrent CREATE, rollback
 // and store reopen (rmp #3015; docs/mvcc-scenario-catalogue.md, GG07).
 //
-// A CREATE is given a hidden node key drawn from a counter that is
-// PROCESS-WIDE and seeded once per process, from the first graph a write
-// operator runs against. The keys a store holds were minted by whichever
-// process wrote them. So the scenario needs fresh processes: every workload
-// below runs in a child — this binary, or the test binary, re-executed — whose
-// counter starts at zero, exactly as a restarted application's would.
+// A CREATE gives its node a hidden key drawn from the graph's key sequence. On
+// the paged engine the sequence starts at the store's durable synthetic-key
+// high-water (D585, docs/storage-format-v1.md §5.2 slot 6), which is raised
+// and synced before any key above it is written. The scenario needs fresh
+// processes, so every workload below runs in a child — this binary, or the
+// test binary, re-executed — exactly as a restarted application would.
 //
 // Three arms, each a gate:
 //
@@ -16,32 +16,33 @@ package main
 //     transactions rolled back, a quarter of the commits deleted, the last
 //     key minted deleted); child 2 reopens R and runs the same workload.
 //   - two_stores: child 1 writes store B; child 2 opens a fresh store A,
-//     CREATEs one node in it (the one-shot seed reads A), then opens B and
-//     runs the workload on A and B at the same time.
-//   - memory: the in-memory engine. Child 2 CREATEs one node in a fresh
-//     in-memory graph, then recovers B into a second in-memory graph
-//     (recovery.Open, read-only) and runs the workload on both at once.
+//     CREATEs one node in it, then opens B and runs the workload on A and B at
+//     the same time.
+//   - memory: child 2 CREATEs one node in a fresh in-memory paged graph, then
+//     opens a private copy of B (the paged engine has no read-only open) and
+//     runs the workload on both at once.
 //
 // Every acknowledged CREATE reports the hidden key, the id() and the
 // elementId() it was given, read in the process that committed it. The parent
 // reopens each persisted store and requires that every committed CREATE is a
 // distinct node: no hidden key handed to two acknowledged CREATEs over the
 // store's whole history (a deleted node's included), no id() or elementId()
-// handed to two acknowledged CREATEs of one process, every acknowledged and
-// undeleted CREATE present exactly once with its own labels and properties,
-// nothing else present, and every live node's id() and elementId() distinct.
-// The in-memory arm is held to the same checks inside its child, whose graphs
-// die with it.
+// handed to a CREATE while an earlier holder of it was still live, every
+// acknowledged and undeleted CREATE present exactly once with its own labels
+// and properties, nothing else present, every live node's id() and
+// elementId() distinct, and every live node still carrying the id() its
+// CREATE returned. The in-memory arm is held to the same checks inside its
+// child, whose graphs die with it.
 //
-// id() and elementId() are compared ACROSS processes too, and gated since WAL v2
-// step 3 (rmp #3021 A): every commit marker names the exact ids its transaction
-// created, so a reopen reproduces them (README, phase 8).
+// Node and element ids are unique among live entities only (D586): the store
+// reuses the id of a deleted node once purge has released it, in the same
+// process or a later one. Durable identity is the hidden key.
 //
-// Each arm makes the collision it tests DETERMINISTIC rather than likely: a
-// seeding child CREATEs four committed anchors before its concurrent sessions,
-// so B's keys 1 to 4 are live, and the first CREATE a second graph receives
-// after the one-shot seed draws key 2. The reopen arm's seeding child deletes
-// the last key it minted, so the largest key of R is a deleted one.
+// Each arm makes a key collision DETERMINISTIC rather than likely: a seeding
+// child CREATEs four committed anchors before its concurrent sessions, and
+// commits and then deletes one last CREATE, so the largest key the store has
+// handed out belongs to a deleted node; a sequence restarted from the live
+// keys would hand it out again.
 
 import (
 	"bufio"
@@ -95,23 +96,44 @@ type idKey struct {
 	s, i int64
 }
 
-// idAck is an acknowledged CREATE and the identity it was given in process proc.
-type idAck struct {
-	k    idKey
-	proc int
-	id   int64
-	eid  string
-	key  string
+// idPos is where an event was reported: the process (children run one after
+// another, so a lower proc is earlier) and the line of its output.
+type idPos struct{ proc, line int }
+
+// before reports whether p was reported before q.
+func (p idPos) before(q idPos) bool {
+	return p.proc < q.proc || p.proc == q.proc && p.line < q.line
 }
 
-// idLedger is everything the children reported about one graph.
+// idAck is an acknowledged CREATE and the identity it was given, reported at
+// at (at.proc is the process).
+type idAck struct {
+	k   idKey
+	at  idPos
+	id  int64
+	eid string
+	key string
+}
+
+// idLedger is everything the children reported about one graph. deleted maps
+// a deleted CREATE to where its delete was reported.
 type idLedger struct {
 	acks       []idAck
-	deleted    map[idKey]bool
+	deleted    map[idKey]idPos
 	rolledBack int
 }
 
-func newIDLedger() *idLedger { return &idLedger{deleted: make(map[idKey]bool)} }
+func newIDLedger() *idLedger { return &idLedger{deleted: make(map[idKey]idPos)} }
+
+// setProc moves every event of l to process proc, keeping their order.
+func (l *idLedger) setProc(proc int) {
+	for i := range l.acks {
+		l.acks[i].at.proc = proc
+	}
+	for k, p := range l.deleted {
+		l.deleted[k] = idPos{proc: proc, line: p.line}
+	}
+}
 
 // idGraph is one graph a child writes: its event name, its engine, and the
 // graph whose Mapper resolves an id() to its hidden key.
@@ -371,7 +393,7 @@ func idMemory(ctx context.Context, sink *idSink, dirB string) error {
 func parseIDEvents(r io.Reader, proc int) (map[string]*idLedger, error) {
 	out := make(map[string]*idLedger)
 	sc := bufio.NewScanner(r)
-	for sc.Scan() {
+	for line := 0; sc.Scan(); line++ {
 		f := strings.Fields(sc.Text())
 		if len(f) < 5 || (f[0] != "A" && f[0] != "B" && f[0] != "D") {
 			continue
@@ -391,7 +413,7 @@ func parseIDEvents(r io.Reader, proc int) (map[string]*idLedger, error) {
 		case "B":
 			l.rolledBack++
 		case "D":
-			l.deleted[k] = true
+			l.deleted[k] = idPos{proc: proc, line: line}
 		case "A":
 			if len(f) != 8 {
 				return nil, fmt.Errorf("event %q: want 8 fields", sc.Text())
@@ -400,7 +422,7 @@ func parseIDEvents(r io.Reader, proc int) (map[string]*idLedger, error) {
 			if err != nil {
 				return nil, fmt.Errorf("event %q: %w", sc.Text(), err)
 			}
-			l.acks = append(l.acks, idAck{k: k, proc: proc, id: id, eid: f[6], key: f[7]})
+			l.acks = append(l.acks, idAck{k: k, at: idPos{proc: proc, line: line}, id: id, eid: f[6], key: f[7]})
 		}
 	}
 	return out, sc.Err()
@@ -418,8 +440,8 @@ func mergeIDLedgers(ls ...*idLedger) *idLedger {
 	for _, l := range ls {
 		out.acks = append(out.acks, l.acks...)
 		out.rolledBack += l.rolledBack
-		for k := range l.deleted {
-			out.deleted[k] = true
+		for k, p := range l.deleted {
+			out.deleted[k] = p
 		}
 	}
 	return out
@@ -434,12 +456,16 @@ type idCheck struct {
 	detail string
 }
 
-// idCheckNames are the gated checks [verifyIdentity] reports, in order.
+// idCheckNames are the gated checks [verifyIdentity] reports, in order; the
+// first idLedgerChecks read the ledger only.
 var idCheckNames = []string{
-	"exercised", "keys_distinct", "acked_ids_distinct_in_process", "ids_reused_across_processes",
+	"exercised", "keys_distinct", "ids_unique_among_live",
 	"acked_present_once", "nothing_else_present", "no_merged_identity", "ids_distinct",
 	"ids_moved_across_processes",
 }
+
+// idLedgerChecks is how many of idCheckNames read the ledger only.
+const idLedgerChecks = 3
 
 // verifyIdentity holds eng's graph to l: every committed CREATE a distinct node.
 func verifyIdentity(ctx context.Context, eng *cypher.Engine, l *idLedger) []idCheck {
@@ -451,19 +477,14 @@ func verifyIdentity(ctx context.Context, eng *cypher.Engine, l *idLedger) []idCh
 		"acked=%d deleted=%d rolled_back=%d", len(l.acks), len(l.deleted), l.rolledBack)
 
 	// No hidden key handed to two acknowledged CREATEs over the store's whole
-	// history, a deleted node's included: the property rmp #3015 restored.
+	// history, a deleted node's included: the property rmp #3015 restored, kept
+	// across restarts by the store's durable key high-water (D585).
 	byKey := make(map[string]idKey, len(l.acks))
 	var keyDup []string
-	// No id() or elementId() handed to two acknowledged CREATEs of one process.
-	type procID struct {
-		proc int
-		v    string
-	}
-	inProc := make(map[procID]idKey, 2*len(l.acks))
-	var procDup []string
-	// The same across processes (see the file comment).
-	acrossID, acrossEID := make(map[int64]idKey, len(l.acks)), make(map[string]idKey, len(l.acks))
-	var crossDup []string
+	// id() and elementId() are unique among live nodes only (D586): the store
+	// reuses the id of a deleted node, so a value may pass from a CREATE to a
+	// later one only after the earlier node's delete was acknowledged.
+	byID := make(map[string][]idAck, 2*len(l.acks))
 	want := make(map[idKey]idAck, len(l.acks))
 	for _, a := range l.acks {
 		if p, dup := byKey[a.key]; dup {
@@ -471,34 +492,41 @@ func verifyIdentity(ctx context.Context, eng *cypher.Engine, l *idLedger) []idCh
 		}
 		byKey[a.key] = a.k
 		for _, v := range []string{"id " + strconv.FormatInt(a.id, 10), "elementId " + a.eid} {
-			if p, dup := inProc[procID{a.proc, v}]; dup {
-				procDup = append(procDup, fmt.Sprintf("%s: %v and %v", v, p, a.k))
-			}
-			inProc[procID{a.proc, v}] = a.k
+			byID[v] = append(byID[v], a)
 		}
-		if p, dup := acrossID[a.id]; dup {
-			crossDup = append(crossDup, fmt.Sprintf("id %d: %v and %v", a.id, p, a.k))
-		}
-		if p, dup := acrossEID[a.eid]; dup {
-			crossDup = append(crossDup, fmt.Sprintf("elementId %s: %v and %v", a.eid, p, a.k))
-		}
-		acrossID[a.id], acrossEID[a.eid] = a.k, a.k
-		if !l.deleted[a.k] {
+		if _, deleted := l.deleted[a.k]; !deleted {
 			want[a.k] = a
 		}
 	}
-	for _, s := range [][]string{keyDup, procDup, crossDup} {
+	var liveDup []string
+	for v, as := range byID {
+		slices.SortFunc(as, func(x, y idAck) int {
+			if x.at.before(y.at) {
+				return -1
+			}
+			if y.at.before(x.at) {
+				return 1
+			}
+			return 0
+		})
+		for i := 1; i < len(as); i++ {
+			prev, next := as[i-1], as[i]
+			if del, deleted := l.deleted[prev.k]; !deleted || !del.before(next.at) {
+				liveDup = append(liveDup, fmt.Sprintf("%s: %v given again to %v while live", v, prev.k, next.k))
+			}
+		}
+	}
+	for _, s := range [][]string{keyDup, liveDup} {
 		sort.Strings(s)
 	}
 	add("keys_distinct", len(keyDup) == 0, "%d reused: %s", len(keyDup), strings.Join(first(keyDup, 4), "; "))
-	add("acked_ids_distinct_in_process", len(procDup) == 0, "%d reused: %s",
-		len(procDup), strings.Join(first(procDup, 4), "; "))
-	add("ids_reused_across_processes", len(crossDup) == 0, "%d %s", len(crossDup), strings.Join(first(crossDup, 4), "; "))
+	add("ids_unique_among_live", len(liveDup) == 0, "%d reused while live: %s",
+		len(liveDup), strings.Join(first(liveDup, 4), "; "))
 
 	rows, err := drain(eng.Run(ctx, "MATCH (n) RETURN n.tag, n.s, n.i, id(n), elementId(n), "+
 		"size(labels(n)) = 2 AND 'P' IN labels(n) AND ('T_' + n.tag) IN labels(n) AND size(keys(n)) = 3", nil))
 	if err != nil {
-		for _, n := range idCheckNames[4:] {
+		for _, n := range idCheckNames[idLedgerChecks:] {
 			add(n, false, "read: %v", err)
 		}
 		return out
@@ -639,9 +667,7 @@ func phaseIdentity(ctx context.Context, w io.Writer, ic *identityConfig) (*ladde
 	}
 	// B's history: its seeding child (process 0), then the two_stores child.
 	two := ledgerFor(ev2[0], "B")
-	for i := range two.acks {
-		two.acks[i].proc = 1
-	}
+	two.setProc(1)
 	if err := idVerifyStore(ctx, out, "two_stores", b, mergeIDLedgers(ledgerFor(evB, "B"), two)); err != nil {
 		return nil, err
 	}

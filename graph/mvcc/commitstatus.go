@@ -306,6 +306,15 @@ type CommitStatus struct {
 
 	acquireWaits, acquireFailures   atomic.Uint64
 	commitSlotWaits, indexOverwrite atomic.Uint64
+
+	// turn is the waiting writers' turnstile (capacity 1): the writer that
+	// holds it is the only one retrying acquisition, and the others are
+	// queued on it in arrival order (a blocked channel send is served first in,
+	// first out). queued counts the writers waiting or holding it; while it is
+	// non-zero a newcomer queues instead of taking the fast path, so a
+	// released stream goes to the oldest waiter (task 3488).
+	turn   chan struct{}
+	queued atomic.Int64
 }
 
 // NewCommitStatus returns a table configured by cfg, with its memory charged to
@@ -349,6 +358,7 @@ func NewCommitStatus(cfg CommitStatusConfig) (*CommitStatus, error) {
 		bytes:      bytes,
 		acqWait:    cfg.AcquireWait,
 		commitWait: cfg.CommitSlotWait,
+		turn:       make(chan struct{}, 1),
 	}
 	if t.acqWait == 0 {
 		t.acqWait = DefaultStreamAcquireWait
@@ -393,15 +403,30 @@ func (t *CommitStatus) slot(key uint64) *statusSlot {
 // by ctx — and then returns [ErrNoUndoStream] or the context's error. It is one
 // of the two back-pressure points of the commit path (3390 C9); the caller holds
 // no latch while it waits.
+//
+// Waiters are served first in, first out: while any writer waits, a newcomer
+// queues behind it rather than taking a stream a waiter is due. A waiter's
+// snapshot pins the commit-status entries of every rollback that ended after it
+// began (3390 C10); a waiter overtaken by a stream of newer writers would pin the
+// very ring slots it waits for until its bound expired (task 3488).
 func (t *CommitStatus) Begin(ctx context.Context, flags uint64) (uint64, *CommitInfo, error) {
 	if flags&^txFlagBits != 0 {
 		return 0, nil, fmt.Errorf("%w: txid flags %#x", ErrCommitStatusConfig, flags)
 	}
-	if txid, info, ok, err := t.tryBegin(flags); ok || err != nil {
-		return txid, info, err
+	if t.queued.Load() == 0 {
+		if txid, info, ok, err := t.tryBegin(flags); ok || err != nil {
+			return txid, info, err
+		}
 	}
 	t.acquireWaits.Add(1)
 	deadline := time.Now().Add(t.acqWait)
+	t.queued.Add(1)
+	defer t.queued.Add(-1)
+	if err := t.takeTurn(ctx, deadline); err != nil {
+		t.acquireFailures.Add(1)
+		return 0, nil, err
+	}
+	defer func() { <-t.turn }()
 	sleep := minWaitSleep
 	for i := 0; ; i++ {
 		if err := ctx.Err(); err != nil {
@@ -430,6 +455,26 @@ func (t *CommitStatus) Begin(ctx context.Context, flags uint64) (uint64, *Commit
 		if txid, info, ok, err := t.tryBegin(flags); ok || err != nil {
 			return txid, info, err
 		}
+	}
+}
+
+// takeTurn waits until the calling writer holds the turnstile, bounded by
+// deadline ([ErrNoUndoStream]) and ctx (its error).
+func (t *CommitStatus) takeTurn(ctx context.Context, deadline time.Time) error {
+	select {
+	case t.turn <- struct{}{}:
+		return nil
+	default:
+	}
+	timer := time.NewTimer(time.Until(deadline))
+	defer timer.Stop()
+	select {
+	case t.turn <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return ErrNoUndoStream
 	}
 }
 

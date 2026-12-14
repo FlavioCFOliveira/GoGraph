@@ -483,10 +483,12 @@ func (wv WriteView[N, W]) AddEdgeHIfAbsent(src, dst N, w W, handle uint64) (bool
 // [ErrDirectWriteConflict] (rmp #2947), in which case it changed nothing.
 func (wv WriteView[N, W]) RemoveEdge(src, dst N) bool {
 	if wv.g.bdata != nil {
-		return wv.g.bwTx(wv.b, func(ctx context.Context, w BackendWriter[N, W]) error {
+		err := wv.g.bwTx(wv.b, func(ctx context.Context, w BackendWriter[N, W]) error {
 			_, err := bwRemoveEdgeByHandle(ctx, w, src, dst, 0)
 			return err
-		}) == nil
+		})
+		wv.b.doom(err)
+		return err == nil
 	}
 	if wv.w == nil {
 		applied := false
@@ -511,6 +513,7 @@ func (wv WriteView[N, W]) RemoveEdgeByHandle(src, dst N, handle uint64) bool {
 			removed, err = bwRemoveEdgeByHandle(ctx, w, src, dst, handle)
 			return err
 		})
+		wv.b.doom(err)
 		return err == nil && removed
 	}
 	if wv.w == nil {
@@ -537,7 +540,9 @@ func (wv WriteView[N, W]) RemoveEdgeByHandle(src, dst N, handle uint64) bool {
 // [WriteView.RemoveEdge] does.
 func (wv WriteView[N, W]) RemoveAllEdgesFrom(src N) bool {
 	if wv.g.bdata != nil {
-		return wv.g.bwTx(wv.b, func(ctx context.Context, w BackendWriter[N, W]) error { return bwRemoveAllEdgesFrom(ctx, w, src) }) == nil
+		err := wv.g.bwTx(wv.b, func(ctx context.Context, w BackendWriter[N, W]) error { return bwRemoveAllEdgesFrom(ctx, w, src) })
+		wv.b.doom(err)
+		return err == nil
 	}
 	if wv.w == nil {
 		applied := false

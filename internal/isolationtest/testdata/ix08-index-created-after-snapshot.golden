@@ -49,13 +49,14 @@ seek|scan
 ----+----
 1   |1   
 (1 row)
-step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s)
+step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s) <waiting ...>
 step s1c: COMMIT
 step s3w: CREATE (n:L {name:'x2', s:'x'}) RETURN n.name AS name
 name
 ----
 "x2"
 (1 row)
+step s2ix: <... completed>
 final final: MATCH (n:L {s:'x'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'x' RETURN seek, count(m) AS scan
 seek|scan
 ----+----
@@ -68,13 +69,14 @@ seek|scan
 ----+----
 1   |1   
 (1 row)
-step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s)
+step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s) <waiting ...>
 step s3w: CREATE (n:L {name:'x2', s:'x'}) RETURN n.name AS name
 name
 ----
 "x2"
 (1 row)
 step s1c: COMMIT
+step s2ix: <... completed>
 final final: MATCH (n:L {s:'x'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'x' RETURN seek, count(m) AS scan
 seek|scan
 ----+----
@@ -111,8 +113,9 @@ name
 ----
 "x2"
 (1 row)
-step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s)
+step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s) <waiting ...>
 step s1c: COMMIT
+step s2ix: <... completed>
 final final: MATCH (n:L {s:'x'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'x' RETURN seek, count(m) AS scan
 seek|scan
 ----+----
@@ -120,7 +123,7 @@ seek|scan
 (1 row)
 
 starting permutation: s2ix s1r s1c s3w
-step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s)
+step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s) <waiting ...>
 step s1r: MATCH (n:L {s:'x'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'x' RETURN seek, count(m) AS scan
 seek|scan
 ----+----
@@ -132,6 +135,7 @@ name
 ----
 "x2"
 (1 row)
+step s2ix: <... completed>
 final final: MATCH (n:L {s:'x'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'x' RETURN seek, count(m) AS scan
 seek|scan
 ----+----
@@ -139,7 +143,7 @@ seek|scan
 (1 row)
 
 starting permutation: s2ix s1r s3w s1c
-step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s)
+step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s) <waiting ...>
 step s1r: MATCH (n:L {s:'x'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'x' RETURN seek, count(m) AS scan
 seek|scan
 ----+----
@@ -151,6 +155,7 @@ name
 "x2"
 (1 row)
 step s1c: COMMIT
+step s2ix: <... completed>
 final final: MATCH (n:L {s:'x'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'x' RETURN seek, count(m) AS scan
 seek|scan
 ----+----
@@ -158,7 +163,7 @@ seek|scan
 (1 row)
 
 starting permutation: s2ix s3w s1r s1c
-step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s)
+step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s) <waiting ...>
 step s3w: CREATE (n:L {name:'x2', s:'x'}) RETURN n.name AS name
 name
 ----
@@ -170,6 +175,7 @@ seek|scan
 1   |1   
 (1 row)
 step s1c: COMMIT
+step s2ix: <... completed>
 final final: MATCH (n:L {s:'x'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'x' RETURN seek, count(m) AS scan
 seek|scan
 ----+----
@@ -206,8 +212,9 @@ seek|scan
 ----+----
 1   |1   
 (1 row)
-step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s)
+step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s) <waiting ...>
 step s1c: COMMIT
+step s2ix: <... completed>
 final final: MATCH (n:L {s:'x'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'x' RETURN seek, count(m) AS scan
 seek|scan
 ----+----
@@ -220,13 +227,14 @@ name
 ----
 "x2"
 (1 row)
-step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s)
+step s2ix: CREATE INDEX l_s FOR (n:L) ON (n.s) <waiting ...>
 step s1r: MATCH (n:L {s:'x'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'x' RETURN seek, count(m) AS scan
 seek|scan
 ----+----
 1   |1   
 (1 row)
 step s1c: COMMIT
+step s2ix: <... completed>
 final final: MATCH (n:L {s:'x'}) WITH count(n) AS seek OPTIONAL MATCH (m:L) WHERE m.s + '' = 'x' RETURN seek, count(m) AS scan
 seek|scan
 ----+----

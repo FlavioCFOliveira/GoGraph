@@ -14,10 +14,7 @@ x
 1
 (1 row)
 step s2d: MATCH (n:Item {name:'n'}) DETACH DELETE n RETURN count(*) AS deleted
-deleted
--------
-1      
-(1 row)
+ERROR: serialization conflict
 step s2rb: ROLLBACK
 step s2dr: <vacuum drain>
 final final: MATCH (n:Item) RETURN n.name AS name, n.x AS x ORDER BY name

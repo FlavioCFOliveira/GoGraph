@@ -14,7 +14,6 @@ step s1c: lpg: Session.EndVersionedTx
 step s2e: lpg: AddEdge(x, t2)
 ERROR: serialization conflict
 step s2c: lpg: Session.EndVersionedTx
-ERROR: serialization conflict
 final final: MATCH (n) RETURN n.name AS name ORDER BY name
 name
 ----
@@ -39,7 +38,6 @@ step s2e: lpg: AddEdge(x, t2)
 ERROR: serialization conflict
 step s1c: lpg: Session.EndVersionedTx
 step s2c: lpg: Session.EndVersionedTx
-ERROR: serialization conflict
 final final: MATCH (n) RETURN n.name AS name ORDER BY name
 name
 ----
@@ -63,7 +61,6 @@ step s1e: lpg: AddEdge(x, t1)
 step s2e: lpg: AddEdge(x, t2)
 ERROR: serialization conflict
 step s2c: lpg: Session.EndVersionedTx
-ERROR: serialization conflict
 step s1c: lpg: Session.EndVersionedTx
 final final: MATCH (n) RETURN n.name AS name ORDER BY name
 name
@@ -88,7 +85,6 @@ step s2e: lpg: AddEdge(x, t2)
 step s1e: lpg: AddEdge(x, t1)
 ERROR: serialization conflict
 step s1c: lpg: Session.EndVersionedTx
-ERROR: serialization conflict
 step s2c: lpg: Session.EndVersionedTx
 final final: MATCH (n) RETURN n.name AS name ORDER BY name
 name
@@ -114,7 +110,6 @@ step s1e: lpg: AddEdge(x, t1)
 ERROR: serialization conflict
 step s2c: lpg: Session.EndVersionedTx
 step s1c: lpg: Session.EndVersionedTx
-ERROR: serialization conflict
 final final: MATCH (n) RETURN n.name AS name ORDER BY name
 name
 ----
@@ -139,7 +134,6 @@ step s2c: lpg: Session.EndVersionedTx
 step s1e: lpg: AddEdge(x, t1)
 ERROR: serialization conflict
 step s1c: lpg: Session.EndVersionedTx
-ERROR: serialization conflict
 final final: MATCH (n) RETURN n.name AS name ORDER BY name
 name
 ----

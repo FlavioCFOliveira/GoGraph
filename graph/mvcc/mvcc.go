@@ -432,6 +432,25 @@ func (c *Clock) PublishCommit(info *CommitInfo, ts uint64) { c.finishCommitTS(ts
 // leaving the obligation undocumented for whoever next writes such a path.
 func (c *Clock) AbandonCommitTS(ts uint64) { c.finishCommitTS(ts, nil) }
 
+// Tick advances the visible frontier past one empty timestamp: it allocates
+// the next commit timestamp and finishes it at once, with no commit behind it.
+// It returns that timestamp; the frontier passes it once every earlier
+// allocation has finished.
+//
+// The paged engine ticks after a rollback ends (task 3488). The rollback's
+// commit-status entry is reclaimable only once every registered reader began
+// after the rollback ended — its snapshot above the frontier read at the end
+// (3390 C10, [AbortedEntryReclaimable]) — and a rollback alone never moves the
+// frontier: without the tick, under a stream of rollbacks and no commit, every
+// later reader starts at that same frontier and the entry is never reclaimed.
+//
+// Safe for concurrent use.
+func (c *Clock) Tick() uint64 {
+	ts := c.NextCommitTS()
+	c.AbandonCommitTS(ts)
+	return ts
+}
+
 // AbandonCommit is [Clock.AbandonCommitTS] for an owner that holds the record it
 // registered for ts, for the reason [Clock.PublishCommit] gives.
 func (c *Clock) AbandonCommit(info *CommitInfo, ts uint64) { c.finishCommitTS(ts, info) }
